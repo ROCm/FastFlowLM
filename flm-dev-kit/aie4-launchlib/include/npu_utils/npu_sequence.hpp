@@ -97,12 +97,19 @@ public:
   }
 
   /// Queue one DDR<->array transfer.  Does not wait -- see npu_dma_wait.
-  void npu_dma_memcpy_nd(const ShimTransfer &kt) {
+  void npu_dma_memcpy_nd(const ShimTransfer &t) {
+    npu_dma_write_bd(t);
+    add<npu_write_cmd>(shim_dma_queue_address(t.column, t.channel, t.direction),
+                       queue_command(t.bd_id, /*repeat_count=*/0, t.issue_token));
+  }
+
+  /// npu_dma_memcpy_nd without the push: something else starts the BD.
+  void npu_dma_write_bd(const ShimTransfer &kt) {
     const ShimTransfer t = bound(kt);
     check_transfer(t);
     const unsigned index = next_data_index_++;
 
-    // Patch the template's address first: the push copies those words.
+    // Patch the template's address first: the block write copies those words.
     add<npu_ddr_cmd>(index, (uint16_t)t.arg_index);
     add<npu_dma_block_cmd>(index, t);
 
@@ -111,8 +118,6 @@ public:
     add<npu_maskwrite_cmd>(
         shim_dma_control_address(t.column, t.channel, t.direction),
         kControllerIdMask, (uint32_t)t.column << kControllerIdShift);
-    add<npu_write_cmd>(shim_dma_queue_address(t.column, t.channel, t.direction),
-                       queue_command(t.bd_id, /*repeat_count=*/0, t.issue_token));
 
     arg_count_ = std::max(arg_count_, t.arg_index + 1u);
     in_flight_.push_back(t);
