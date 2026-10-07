@@ -48,6 +48,13 @@ struct PdiLoad {
   bool force;      ///< must run even if it repeats the last LOAD_PDI id
 };
 
+/// Where a kernel-local argument lands when stages share one argument list:
+/// the dispatch argument and a byte offset into it.
+struct ArgBinding {
+  uint32_t arg = 0;
+  uint64_t byte_offset = 0;
+};
+
 /// One LOAD_PDI as emitted: its id and section label.
 struct PdiSection {
   uint32_t id;
@@ -82,8 +89,16 @@ public:
     ++version_;
   }
 
+  /// Bind the argument indices of the transfers that follow: a kernel's arg i
+  /// becomes `bindings[i]`.  Lets several kernels, each written against its
+  /// own argument list, share one dispatch's buffers.  Empty: no remapping.
+  void bind_args(std::vector<ArgBinding> bindings) {
+    bindings_ = std::move(bindings);
+  }
+
   /// Queue one DDR<->array transfer.  Does not wait -- see npu_dma_wait.
-  void npu_dma_memcpy_nd(const ShimTransfer &t) {
+  void npu_dma_memcpy_nd(const ShimTransfer &kt) {
+    const ShimTransfer t = bound(kt);
     check_transfer(t);
     const unsigned index = next_data_index_++;
 
@@ -149,6 +164,27 @@ public:
   }
 
 private:
+  ShimTransfer bound(const ShimTransfer &kt) const {
+    if (bindings_.empty())
+      return kt;
+    if (kt.arg_index >= bindings_.size())
+      throw std::out_of_range("transfer names argument " +
+                              std::to_string(kt.arg_index) +
+                              ", which has no binding");
+    const ArgBinding &b = bindings_[kt.arg_index];
+    if (b.byte_offset * 8 % kt.element_bits != 0)
+      throw std::invalid_argument("argument binding offset is not a whole "
+                                  "number of elements");
+    ShimTransfer t = kt;
+    t.arg_index = b.arg;
+    const uint64_t off =
+        t.offset_elements + b.byte_offset * 8 / kt.element_bits;
+    if (off * kt.element_bits / 8 > 0xffffffffull)
+      throw std::out_of_range("argument binding offset past 4 GB");
+    t.offset_elements = (uint32_t)off;
+    return t;
+  }
+
   template <typename Cmd, typename... Args> void add(Args &&...args) {
     cmds_.push_back(std::make_unique<Cmd>(std::forward<Args>(args)...));
     ++version_;
@@ -235,6 +271,7 @@ private:
 
   std::vector<std::unique_ptr<npu_cmd>> cmds_;
   std::vector<PdiLoad> loads_;
+  std::vector<ArgBinding> bindings_;
   /// Transfers queued since the last load and not yet waited for.
   std::vector<ShimTransfer> in_flight_;
   unsigned next_data_index_ = 0;
