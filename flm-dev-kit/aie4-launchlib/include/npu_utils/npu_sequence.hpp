@@ -33,6 +33,7 @@
 #include "instr_utils/npu_cmd_write.hpp"
 #include "instr_utils/npu_cmd_write_dma.hpp"
 #include "array_addresses.hpp"
+#include "ctrl_packet.hpp"
 #include "shim_bd.hpp"
 
 #include <algorithm>
@@ -47,6 +48,15 @@ struct PdiLoad {
   unsigned at;     ///< index into the command list
   uint32_t pdi_id; ///< the id register_asm() returned
   bool force;      ///< must run even if it repeats the last LOAD_PDI id
+};
+
+/// Where npu_dma_queue_by_ctrl_packets finds its packets: control channel,
+/// its first of two BDs, kernel argument and word offset.
+struct CtrlPacketSource {
+  int channel = 0;
+  uint32_t bd_id = 0;
+  uint32_t arg_index = 0;
+  uint32_t offset_words = 0;
 };
 
 /// Where a kernel-local argument lands when stages share one argument list:
@@ -122,6 +132,32 @@ public:
 
     arg_count_ = std::max(arg_count_, t.arg_index + 1u);
     in_flight_.push_back(t);
+  }
+
+  /// Write `t`'s BD; shim_offset_queue_packets words at `src` offset and push
+  /// it.  Waits for the packets, not for `t`: queue other transfers first.
+  void npu_dma_queue_by_ctrl_packets(const ShimTransfer &t,
+                                     const CtrlPacketSource &src) {
+    npu_dma_write_bd(t);
+
+    // One BD per packet: only the end of a BD ends a packet.
+    ShimTransfer offset;
+    offset.column = t.column;
+    offset.channel = src.channel;
+    offset.direction = CTRL_MM2S;
+    offset.bd_id = src.bd_id;
+    offset.sizes = {1, 1, 1, kOffsetPacketWords};
+    offset.offset_elements = src.offset_words;
+    offset.arg_index = src.arg_index;
+    ShimTransfer queue = offset;
+    queue.bd_id = src.bd_id + 1;
+    queue.sizes = {1, 1, 1, kQueuePacketWords};
+    queue.offset_elements = src.offset_words + kOffsetPacketWords;
+
+    npu_dma_memcpy_nd(offset);
+    npu_dma_memcpy_nd(queue);
+    npu_dma_wait(offset);
+    npu_dma_wait(queue);
   }
 
   /// Block until this transfer's completion token arrives.
@@ -228,8 +264,14 @@ private:
                               ", outside the partition");
     // Two in-flight transfers on one shim sharing a bd_id overwrite each
     // other's descriptor -- an intermittent wrong answer, so refuse it here.
+    // A control channel's BDs are its own, so they clash only with each other.
+    auto same_pool = [&](const ShimTransfer &o) {
+      if ((o.direction == CTRL_MM2S) != (t.direction == CTRL_MM2S))
+        return false;
+      return t.direction != CTRL_MM2S || o.channel == t.channel;
+    };
     for (const ShimTransfer &other : in_flight_)
-      if (other.column == t.column && other.bd_id == t.bd_id)
+      if (other.column == t.column && other.bd_id == t.bd_id && same_pool(other))
         throw std::invalid_argument(
             "two transfers on column " + std::to_string(t.column) +
             " share bd_id " + std::to_string(t.bd_id) +
