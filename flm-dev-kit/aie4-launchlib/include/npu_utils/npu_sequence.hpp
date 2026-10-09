@@ -28,6 +28,7 @@
 #include "instr_utils/npu_cmd.hpp"
 #include "instr_utils/npu_cmd_ddr.hpp"
 #include "instr_utils/npu_cmd_maskwrite.hpp"
+#include "instr_utils/npu_cmd_read.hpp"
 #include "instr_utils/npu_cmd_wait.hpp"
 #include "instr_utils/npu_cmd_write.hpp"
 #include "instr_utils/npu_cmd_write_dma.hpp"
@@ -134,6 +135,10 @@ public:
     retire(t);
   }
 
+  /// Forget the oldest in-flight transfer on `t`'s channel without waiting:
+  /// for a BD pushed with no token whose end another wait already covers.
+  void npu_dma_done(const ShimTransfer &t) { retire(t); }
+
   /// Raw register writes.  Value before mask, as in FastFlowLM.
   void npu_write32(uint32_t address, uint32_t value) {
     add<npu_write_cmd>(address, value);
@@ -141,6 +146,20 @@ public:
 
   void npu_maskwrite(uint32_t address, uint32_t value, uint32_t mask) {
     add<npu_maskwrite_cmd>(address, mask, value);
+  }
+
+  /// READ_32: array register `address` into uC register `reg`.  Only the
+  /// job-private r0..r7, and the next command is the one that uses it: a page
+  /// is a job, and the two are kept on one page.
+  void npu_read32(uint32_t address, uint32_t reg) {
+    check_local_register(reg);
+    add<npu_read_cmd>(address, reg);
+  }
+
+  /// WRITE_32_D: uC register `reg` to array address `address`.
+  void npu_write32_reg(uint32_t address, uint32_t reg) {
+    check_local_register(reg);
+    add<npu_write_reg_cmd>(address, reg);
   }
 
   /// Emit the sequence as pages: one per load, and one or more per run of
@@ -188,6 +207,13 @@ private:
       throw std::out_of_range("argument binding offset past 4 GB");
     t.offset_elements = (uint32_t)off;
     return t;
+  }
+
+  // r8..r23 are shared by every job on the uC (isa-spec.yaml): not ours.
+  static void check_local_register(uint32_t reg) {
+    if (reg > 7)
+      throw std::invalid_argument("uC register r" + std::to_string(reg) +
+                                  " is global; use a job-local r0..r7");
   }
 
   template <typename Cmd, typename... Args> void add(Args &&...args) {
