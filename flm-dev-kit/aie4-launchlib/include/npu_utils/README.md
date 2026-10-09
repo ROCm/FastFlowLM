@@ -34,6 +34,11 @@ The sequence reads like the IRON `runtime_sequence` it replaces.
 
 `run` dispatches and waits; `safe_run` also syncs every buffer to the device
 before and back after.
+`create_run` binds the buffers and returns an `xrt::run` that has not
+started, to `start()`/`wait()` later or add to an `xrt::runlist`.
+With no buffers it binds nothing; `set_arg(i, buf.bo())` before `start()`.
+For repeat dispatches, make the run once and only `start()`/`wait()` it:
+a new `xrt::run` per dispatch costs 25-85 us.
 
 ## Several sequences, one context
 
