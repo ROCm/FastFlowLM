@@ -20,6 +20,13 @@
 // sequence.  Queue every transfer before waiting on any, or they run one at
 // a time; anything that must follow a transfer goes after its wait.
 //
+// A uC register lasts one job and a page is one job, so a READ_32 and the
+// WRITE_32_D that uses it share a group (docs/cert_registers.html):
+//
+//   seq.force_one_page_begin();
+//   seq.npu_read32(src, 0);  seq.npu_write32_reg(dst, 0);
+//   seq.force_one_page_end();
+//
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -37,6 +44,8 @@
 #include "shim_bd.hpp"
 
 #include <algorithm>
+#include <iterator>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -94,6 +103,9 @@ public:
   /// after the load, so the load must really run each dispatch; the
   /// sequence then ends with a LOAD_PDI of an empty image.
   void load_pdi(uint32_t pdi_id, bool force = false) {
+    if (group_open())
+      throw std::logic_error("load_pdi inside a force_one_page group: a load "
+                             "is a page of its own");
     loads_.push_back(PdiLoad{(unsigned)cmds_.size(), pdi_id, force});
     // The previous stage's BDs are gone, so bd ids may repeat from here.
     in_flight_.clear();
@@ -184,25 +196,50 @@ public:
     add<npu_maskwrite_cmd>(address, mask, value);
   }
 
-  /// READ_32: array register `address` into uC register `reg`.  Only the
-  /// job-private r0..r7, and the next command is the one that uses it: a page
-  /// is a job, and the two are kept on one page.
-  void npu_read32(uint32_t address, uint32_t reg) {
-    check_local_register(reg);
-    add<npu_read_cmd>(address, reg);
+  /// Keep every command queued until force_one_page_end() on one page, as a
+  /// unit: a page is one job, and a job's r0..r7 do not reach the next.
+  void force_one_page_begin() {
+    if (group_open())
+      throw std::logic_error("force_one_page_begin: a group is already open");
+    group_begin_ = cmds_.size();
+    loaded_regs_ = 0;
+    ++version_;
   }
 
-  /// WRITE_32_D: uC register `reg` to array address `address`.  Right after
-  /// the npu_read32 that loaded `reg`: only then are the two on one page (one
-  /// job, whose r0..r7 are its own) however long the sequence grows.
+  void force_one_page_end() {
+    if (!group_open())
+      throw std::logic_error("force_one_page_end without force_one_page_begin");
+    const size_t from = group_begin_;
+    group_begin_ = kNoGroup;
+    loaded_regs_ = 0;
+    size_t bytes = 0;
+    for (size_t i = from; i < cmds_.size(); ++i)
+      bytes += cmds_[i]->cert_bytes();
+    if (bytes > cert::job_budget())
+      throw std::length_error(
+          "force_one_page group needs " + std::to_string(bytes) +
+          " bytes and a page holds " + std::to_string(cert::job_budget()));
+    if (cmds_.size() > from)
+      groups_[from] = cmds_.size();
+    ++version_;
+  }
+
+  /// READ_32: array register `address` into uC register `reg`, r0..r7 only.
+  /// Inside a force_one_page group, with the npu_write32_reg that uses it.
+  void npu_read32(uint32_t address, uint32_t reg) {
+    check_group_register("npu_read32", reg);
+    add<npu_read_cmd>(address, reg);
+    loaded_regs_ |= 1u << reg;
+  }
+
+  /// WRITE_32_D: uC register `reg` to array address `address`.  `reg` must be
+  /// loaded by an npu_read32 earlier in the same group.
   void npu_write32_reg(uint32_t address, uint32_t reg) {
-    check_local_register(reg);
-    const auto *read = cmds_.empty() ? nullptr
-                                     : dynamic_cast<const npu_read_cmd *>(cmds_.back().get());
-    if (!read || read->reg != reg ||
-        (!loads_.empty() && loads_.back().at == cmds_.size()))
+    check_group_register("npu_write32_reg", reg);
+    if (!(loaded_regs_ & (1u << reg)))
       throw std::logic_error("npu_write32_reg of r" + std::to_string(reg) +
-                             " must come right after the npu_read32 that loads it");
+                             " with no npu_read32 of it earlier in this "
+                             "force_one_page group");
     add<npu_write_reg_cmd>(address, reg);
   }
 
@@ -215,6 +252,9 @@ public:
                  const std::vector<PdiSection> &sections) const {
     if (sections.size() < loads_.size())
       throw std::invalid_argument("emit_pages needs one section per load");
+    if (group_open())
+      throw std::logic_error("sequence compiled with a force_one_page group "
+                             "still open");
 
     int job_id = first_job_id;
     size_t done = 0; // commands emitted so far
@@ -253,11 +293,38 @@ private:
     return t;
   }
 
-  // r8..r23 are shared by every job on the uC (isa-spec.yaml): not ours.
-  static void check_local_register(uint32_t reg) {
+  static constexpr size_t kNoGroup = ~size_t(0);
+
+  bool group_open() const { return group_begin_ != kNoGroup; }
+
+  // r8..r23 are global, and READ_32 into one asserts the firmware on npu3
+  // (docs/cert_registers.html).
+  void check_group_register(const char *what, uint32_t reg) const {
+    if (!group_open())
+      throw std::logic_error(std::string(what) +
+                             " outside a force_one_page group: the register "
+                             "does not outlive its page");
     if (reg > 7)
       throw std::invalid_argument("uC register r" + std::to_string(reg) +
                                   " is global; use a job-local r0..r7");
+  }
+
+  /// The last command of the unit starting at `i`: a group, or a command
+  /// bound to the next one, is cut with what it holds.
+  size_t unit_last(size_t i, size_t to) const {
+    size_t last = i;
+    for (;;) {
+      auto g = groups_.upper_bound(last);
+      if (g != groups_.begin() && std::prev(g)->second - 1 > last) {
+        last = std::prev(g)->second - 1;
+        continue;
+      }
+      if (last + 1 < to && cmds_[last]->binds_next()) {
+        ++last;
+        continue;
+      }
+      return last;
+    }
   }
 
   template <typename Cmd, typename... Args> void add(Args &&...args) {
@@ -327,16 +394,13 @@ private:
     };
 
     for (size_t i = from; i < to; ++i) {
-      // A command bound to the next one is cut as a unit with it.
-      size_t last = i;
-      while (last + 1 < to && cmds_[last]->binds_next())
-        ++last;
+      const size_t last = unit_last(i, to);
       size_t bytes = 0;
       for (size_t j = i; j <= last; ++j)
         bytes += cmds_[j]->cert_bytes();
       if (bytes > cert::job_budget())
         throw std::length_error(
-            "one command needs " + std::to_string(bytes) +
+            "one unit of commands needs " + std::to_string(bytes) +
             " bytes and a page holds " + std::to_string(cert::job_budget()) +
             ": it cannot be split");
       if (!page.empty() && used + bytes > cert::job_budget())
@@ -355,6 +419,11 @@ private:
   std::vector<ArgBinding> bindings_;
   /// Transfers queued since the last load and not yet waited for.
   std::vector<ShimTransfer> in_flight_;
+  /// force_one_page groups: first command -> one past the last.
+  std::map<size_t, size_t> groups_;
+  size_t group_begin_ = kNoGroup;
+  /// r0..r7 an npu_read32 has loaded in the open group.
+  uint32_t loaded_regs_ = 0;
   unsigned next_data_index_ = 0;
   unsigned arg_count_ = 0;
   uint64_t version_ = 0;

@@ -128,8 +128,8 @@ directories stay two images.
 | `shim_bd.hpp` | `ShimTransfer` (what a caller describes) → the 9 words a shim BD is |
 | `cert_asm.hpp` | CERT assembly as text, at the compiler's exact column layout |
 | `instr_utils/npu_cmd.hpp` | the `npu_cmd` base class |
-| `instr_utils/npu_cmd_*.hpp` | one file per primitive: `write`, `maskwrite`, `write_dma`, `ddr`, `wait` |
-| `npu_sequence.hpp` | `npu_sequence` — `load_pdi`, `npu_dma_memcpy_nd`, `npu_dma_wait`, `npu_write32`, `npu_maskwrite` |
+| `instr_utils/npu_cmd_*.hpp` | one file per primitive: `write`, `maskwrite`, `write_dma`, `ddr`, `wait`, `read` |
+| `npu_sequence.hpp` | `npu_sequence` — `load_pdi`, `npu_dma_memcpy_nd`, `npu_dma_wait`, `npu_write32`, `npu_maskwrite`, `npu_read32` / `npu_write32_reg`, `force_one_page_begin` / `_end` |
 | `array_reset.hpp` | the hand-over between images: `dma_channel_reset`, `reset_all_dmas`, `set_lock`, `reset_routes` |
 | `pdi_images.hpp` | `PdiRegistry`, and `build_pdi_program` — a sequence → its CERT asm |
 | `cert_encode.hpp` | CERT assembly → 8 KB pages; one parser for our sequences and aiecc's images |
@@ -141,6 +141,7 @@ directories stay two images.
 | `npu_context.hpp` | `npu_context` — the sequences, the ELF, the hardware context, `run` |
 | `npu_elf.hpp` | the aiebu path, kept only for `elf_check` |
 | `CERT_ELF_FORMAT.md` | the page and container layout, decoded from aiebu's own output |
+| `docs/cert_registers.html` | the uC's registers: which a sequence may use, and the hardware evidence |
 
 The five primitives, and what each becomes:
 
@@ -151,6 +152,8 @@ The five primitives, and what each becomes:
 | `npu_dma_block_cmd` | `npu.blockwrite` | `uC_DMA_WRITE_DES_SYNC` |
 | `npu_ddr_cmd` | `npu.address_patch` | `APPLY_OFFSET_57` |
 | `npu_wait_cmd` | `npu.sync` | `WAIT_TCTS` |
+| `npu_read_cmd` | — | `READ_32` (array register to uC register) |
+| `npu_write_reg_cmd` | — | `WRITE_32_D` (uC register to array register) |
 
 One `npu_dma_memcpy_nd` is four of them: patch the BD template's address,
 push the template into the shim, name the controller its token goes to (a
@@ -181,6 +184,14 @@ evidence.
   one page would have given them. Measured on hardware at 12 cores: two
   command pages per stage, 8/8 dispatches correct, and the extra page costs
   nothing visible.
+- **A uC register lasts one job, and a page is one job.** `npu_read32` and
+  `npu_write32_reg` work only inside `force_one_page_begin()` /
+  `force_one_page_end()`, whose commands the pager keeps on one page; a write
+  must use a register a read loaded earlier in the same group. A group may not
+  hold a `load_pdi`, must fit one page, and must be closed before the ELF is
+  built. Only r0..r7: `READ_32` into r8..r23 asserts the firmware. A job's
+  r0..r7 are not cleared when it starts: it sees what the same job left on
+  the previous dispatch of that context. Measured on hardware; see `docs/cert_registers.html`.
 - **The firmware skips a LOAD_PDI whose id equals the last one it executed.**
   Whatever image the id names, and across dispatches: the memory outlives a
   dispatch (a fresh context's first load has always run). A skipped load writes nothing — no lock
