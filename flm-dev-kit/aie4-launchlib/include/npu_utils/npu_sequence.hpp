@@ -192,9 +192,17 @@ public:
     add<npu_read_cmd>(address, reg);
   }
 
-  /// WRITE_32_D: uC register `reg` to array address `address`.
+  /// WRITE_32_D: uC register `reg` to array address `address`.  Right after
+  /// the npu_read32 that loaded `reg`: only then are the two on one page (one
+  /// job, whose r0..r7 are its own) however long the sequence grows.
   void npu_write32_reg(uint32_t address, uint32_t reg) {
     check_local_register(reg);
+    const auto *read = cmds_.empty() ? nullptr
+                                     : dynamic_cast<const npu_read_cmd *>(cmds_.back().get());
+    if (!read || read->reg != reg ||
+        (!loads_.empty() && loads_.back().at == cmds_.size()))
+      throw std::logic_error("npu_write32_reg of r" + std::to_string(reg) +
+                             " must come right after the npu_read32 that loads it");
     add<npu_write_reg_cmd>(address, reg);
   }
 
