@@ -82,6 +82,37 @@ only `aiebu-dump` reads — and the three that shift because it is missing.
 That check (`npu_elf.hpp`) is the only thing in the tree that links the
 assembler.
 
+## Order across columns: the column scheduler
+
+One uC runs the sequence and a `WAIT_TCTS` blocks it, so written column by
+column the columns would run one after another. `emit_pages` interleaves
+them (flm-aie-next `seq_order_bf16`: 5.6 ms -> 2.1 ms on three columns). No
+command is added or dropped; only the order across columns changes:
+
+1. Within a column, call order. A command bound to the next goes with it.
+2. Across columns only these order commands: a `load_pdi`; `fence(cols)`;
+   a raw register command (`npu_write32`, `npu_maskwrite`,
+   `npu_read32`, `npu_write32_reg`) or a `force_one_page` group, which fences every column and runs alone;
+   `npu_dma_done(t)` / `npu_dma_assume_done(t)`, after which t's column
+   waits for the columns whose waits were written since t's push; a DDR hazard (overlapping bytes of the same argument, after `bind_args`, either
+   transfer writing), which waits for the other column so far.
+3. A wait stays after every push written between its transfer's push and
+   itself, on any column (y pushed, then the x that feeds it, then y waited).
+4. Every ready push goes before any wait; the wait chosen is the one whose
+   transfer went out first.
+
+`fence()` what it cannot see: arguments aliasing one buffer, a transfer that
+needs another column's push written before its own. A design whose streams
+are paced by when the shims are armed rather than by locks needs
+`set_column_reorder(false)`, which emits call order exactly (byte for byte
+the old output): qwen3.6's `layer_block` (a core stream straight into a shim
+S2MM, a broadcast y) failed about half of `bench check --L 16` reordered.
+The engine reorders only the batched MoE's job sequences (`moe_gu*`,
+`moe_dn*`: different expert jobs per column); every other sequence calls
+`set_column_reorder(false)`. Reordering the prefill stages too gave 2 of 26
+failures at `check --L 40`; none in 26 without.
+
+
 ## What is fixed once the ELF is built
 
 CERT has no data-dependent branch: across all 51 opcodes, control flow is
@@ -129,7 +160,7 @@ directories stay two images.
 | `cert_asm.hpp` | CERT assembly as text, at the compiler's exact column layout |
 | `instr_utils/npu_cmd.hpp` | the `npu_cmd` base class |
 | `instr_utils/npu_cmd_*.hpp` | one file per primitive: `write`, `maskwrite`, `write_dma`, `ddr`, `wait`, `read` |
-| `npu_sequence.hpp` | `npu_sequence` — `load_pdi`, `npu_dma_memcpy_nd`, `npu_dma_wait`, `npu_write32`, `npu_maskwrite`, `npu_read32` / `npu_write32_reg`, `force_one_page_begin` / `_end` |
+| `npu_sequence.hpp` | `npu_sequence` — `load_pdi`, `load_pdi_chain`, `npu_dma_memcpy_nd`, `npu_dma_wait`, `npu_write32`, `npu_maskwrite`, `npu_read32` / `npu_write32_reg`, `force_one_page_begin` / `_end` |
 | `array_reset.hpp` | the hand-over between images: `dma_channel_reset`, `reset_all_dmas`, `set_lock`, `reset_routes` |
 | `pdi_images.hpp` | `PdiRegistry`, and `build_pdi_program` — a sequence → its CERT asm |
 | `cert_encode.hpp` | CERT assembly → 8 KB pages; one parser for our sequences and aiecc's images |
@@ -216,6 +247,14 @@ evidence.
   writing after it. Topping the credits up anyway is not harmless: a running
   S2MM holds its current credit and takes one more ahead, so a
   `set_lock(free, 1)` after the load is a second credit for a one-slot buffer.
+- **`load_pdi_chain(img, chain)` loads once for a run of dispatches.** Every
+  sequence of chain `chain` loads `img` under one LOAD_PDI id
+  (`kChainIdBase + chain`), across entry points, so back-to-back dispatches
+  of the chain skip every load after the first and run on the array as the
+  previous one left it: they must not hand over. A last dispatch of the same
+  chain with `force` hands over and ends on another id. The aie_next engine's
+  batched MoE runs each job stage this way (a dequant_mm image load is
+  ~0.3 ms; 20-30 job dispatches a layer).
 - **Every LOAD_PDI needs its own section.** aiebu enforces it (`load_pdi
   location '@vadd' is not unique in column 0`), and including one file under
   two labels fails too (`duplicate asm file name`). So loading an image twice
@@ -234,11 +273,13 @@ evidence.
 - **Job ids are page-unique labels, not an order.** `AIETargetUcCert.cpp` says
   so outright: the uC runs pages as written. The compiler's numbering is
   reproduced only so a generated program compares cleanly against aiecc's.
-- **Commands run in call order**, as in an IRON runtime sequence. Queue every
-  transfer before waiting on any so they overlap, and put anything that must
-  follow a transfer -- a hand-over, a BD slot reused -- after its wait. An
-  earlier version grouped each page into descriptors, then starts, then waits;
-  that hoisted BD writes above the waits that protected them, and
+- **Commands run in call order within a column**, as in an IRON runtime
+  sequence; across columns the column scheduler interleaves them (see
+  `npu_sequence.hpp`'s header for the rules). Queue every transfer before
+  waiting on any so they overlap, and put anything that must follow a
+  transfer -- a hand-over, a BD slot reused -- after its wait. An earlier
+  version grouped each page into descriptors, then starts, then waits; that
+  hoisted BD writes above the waits that protected them, and
   `Gemm_bf16_2col`'s ping-pong BDs overwrote each other.
 
 ## How the hardware constants are kept honest
