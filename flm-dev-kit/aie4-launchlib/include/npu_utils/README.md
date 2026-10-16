@@ -151,12 +151,43 @@ it just changed — `Label imganot present in label list`), non-alphanumerics
 replaced, and collisions suffixed, so two `vadd.asm` from different
 directories stay two images.
 
+## Making a transfer
+
+Three steps: where it runs, which buffer, how it walks the buffer.
+
+```cpp
+ShimTransfer x{.column = 0, .channel = 1, .direction = MM2S, .bd_id = 3};
+x.assign_buffer(/*arg=*/0, /*offset=*/row0 * 8192, {L, 8192}, /*bits=*/16)
+ .make_dim("r (s c) -> r c, s = 4");
+```
+
+The first is a designated initializer: column, channel, direction, BD, and
+optionally `issue_token`, `packet_id` and `enqueue` (false: written, not
+pushed).  `assign_buffer` takes the kernel argument (or an `ArgBinding`), the
+offset and shape of the view, in elements of `bits`.  `make_dim` reads an
+einops-style pattern:
+
+- the left splits each dim of the view into axes, row-major; one size per dim
+  may be left to infer; sizes that multiply to less than the dim take its start
+- the right lists up to 4 dims, outermost first; `(a b)` merges axes that
+  follow each other in memory; `1` pads
+- an axis only on the right repeats (stride 0); one only on the left is taken
+  at index 0, so the offset picks it
+- sizes come after the pattern (`, m = 256`) or as `{{"m", 256}}`
+
+The result is in 32-bit words, so the innermost dim must be a run of whole
+words.  `{1024, 1024}` with `"(p m) (q n) -> p q m n, m = 256, n = 256"` gives
+sizes `{4, 4, 256, 256}`, strides `{262144, 256, 1024, 1}`.  What no view
+describes -- windows that overlap -- is still set on `sizes` / `strides` by
+hand after `make_dim`.
+
 ## Files
 
 | file | role |
 |---|---|
 | `array_addresses.hpp` | the aie_next address map: tiles, shim BDs, DMA control/queue registers, TCT actors, switch master ports, locks |
-| `shim_bd.hpp` | `ShimTransfer` (what a caller describes) → the 9 words a shim BD is |
+| `shim_transfer.hpp` | `ShimTransfer`: where a transfer runs, `assign_buffer`, `make_dim`; `ArgBinding` |
+| `shim_bd.hpp` | a `ShimTransfer` → the 9 words a shim BD is |
 | `cert_asm.hpp` | CERT assembly as text, at the compiler's exact column layout |
 | `instr_utils/npu_cmd.hpp` | the `npu_cmd` base class |
 | `instr_utils/npu_cmd_*.hpp` | one file per primitive: `write`, `maskwrite`, `write_dma`, `ddr`, `wait`, `read` |

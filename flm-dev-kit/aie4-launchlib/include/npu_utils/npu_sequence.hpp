@@ -101,12 +101,6 @@ struct CtrlPacketSource {
   uint32_t offset_words = 0;
 };
 
-/// Where a kernel-local argument lands when stages share one argument list:
-/// the dispatch argument and a byte offset into it.
-struct ArgBinding {
-  uint32_t arg = 0;
-  uint64_t byte_offset = 0;
-};
 
 /// One LOAD_PDI as emitted: its id and section label.
 struct PdiSection {
@@ -189,8 +183,11 @@ public:
   }
 
   /// Queue one DDR<->array transfer.  Does not wait -- see npu_dma_wait.
+  /// t.enqueue = false only writes the BD: something else starts it.
   void npu_dma_memcpy_nd(const ShimTransfer &t) {
     npu_dma_write_bd(t);
+    if (!t.enqueue)
+      return;
     in_flight_.back().push = cmds_.size();
     add<npu_write_cmd>(kind::push, t.column,
                        shim_dma_queue_address(t.column, t.channel, t.direction),
@@ -227,18 +224,10 @@ public:
     npu_dma_write_bd(t);
 
     // One BD per packet: only the end of a BD ends a packet.
-    ShimTransfer offset;
-    offset.column = t.column;
-    offset.channel = src.channel;
-    offset.direction = CTRL_MM2S;
-    offset.bd_id = src.bd_id;
-    offset.sizes = {1, 1, 1, kOffsetPacketWords};
-    offset.offset_elements = src.offset_words;
-    offset.arg_index = src.arg_index;
-    ShimTransfer queue = offset;
-    queue.bd_id = src.bd_id + 1;
-    queue.sizes = {1, 1, 1, kQueuePacketWords};
-    queue.offset_elements = src.offset_words + kOffsetPacketWords;
+    ShimTransfer offset{.column = t.column, .channel = src.channel, .direction = CTRL_MM2S, .bd_id = src.bd_id};
+    offset.assign_buffer(src.arg_index, src.offset_words, {kOffsetPacketWords}).make_dim("w -> w");
+    ShimTransfer queue{.column = t.column, .channel = src.channel, .direction = CTRL_MM2S, .bd_id = src.bd_id + 1};
+    queue.assign_buffer(src.arg_index, src.offset_words + kOffsetPacketWords, {kQueuePacketWords}).make_dim("w -> w");
 
     npu_dma_memcpy_nd(offset);
     npu_dma_memcpy_nd(queue);
