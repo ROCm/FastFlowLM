@@ -191,7 +191,7 @@ public:
     in_flight_.back().push = cmds_.size();
     add<npu_write_cmd>(kind::push, t.column,
                        shim_dma_queue_address(t.column, t.channel, t.direction),
-                       queue_command(t.bd_id, /*repeat_count=*/0, t.issue_token));
+                       queue_command(t.bd_id, t.repeat_count, t.issue_token));
   }
 
   /// npu_dma_memcpy_nd without the push: something else starts the BD.
@@ -468,6 +468,9 @@ private:
       throw std::out_of_range("transfer names column " +
                               std::to_string(t.column) +
                               ", outside the partition");
+    if (t.repeat_count > 0xfff)
+      throw std::invalid_argument("repeat_count " + std::to_string(t.repeat_count) +
+                                  " is past the queue's 12-bit field");
     // Two in-flight transfers on one shim sharing a bd_id overwrite each
     // other's descriptor -- an intermittent wrong answer, so refuse it here.
     // A control channel's BDs are its own, so they clash only with each other.
