@@ -5,3 +5,4 @@
 #pragma once
 #include "npu_device.hpp"
 #include "npu_context.hpp"
+#include "array_tiles.hpp"
