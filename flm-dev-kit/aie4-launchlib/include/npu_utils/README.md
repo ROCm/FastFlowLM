@@ -178,8 +178,9 @@ einops-style pattern:
 The result is in 32-bit words, so the innermost dim must be a run of whole
 words.  `{1024, 1024}` with `"(p m) (q n) -> p q m n, m = 256, n = 256"` gives
 sizes `{4, 4, 256, 256}`, strides `{262144, 256, 1024, 1}`.  What no view
-describes -- windows that overlap -- is still set on `sizes` / `strides` by
-hand after `make_dim`.
+describes -- windows that overlap -- takes the backward-compatible form,
+`make_dim({sizes}, {strides}, offset)`: the BD's fields as given, the offset
+added to `assign_buffer`'s.
 
 ## Files
 
