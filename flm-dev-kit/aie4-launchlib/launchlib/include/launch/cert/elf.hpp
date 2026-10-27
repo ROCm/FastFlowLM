@@ -91,7 +91,7 @@ inline std::string asm_group(const Program &p, const std::string &head, size_t &
         std::format_to(out, "  REMOTE_BARRIER         $rb{}, {}\n", op.id, op.mask);
       },
       [&](const Read32 &op) { std::format_to(out, "  READ_32                $r{}, {:#010x}\n", op.reg, op.addr); },
-      [&](const Write32D &op) { std::format_to(out, "  WRITE_32_D             1, {:#010x}, {}\n", op.addr, op.reg); },
+      [&](const Write32D &op) { std::format_to(out, "  WRITE_32_D             {}, {:#010x}, {}\n", Write32D::kFlags, op.addr, op.reg); },
   };
   for (size_t i = 0; i < p.jobs.size(); ++i) {
     std::format_to(out, "{}START_JOB {}\n", align, ++job);

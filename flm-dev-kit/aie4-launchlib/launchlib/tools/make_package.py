@@ -12,8 +12,9 @@ For each design the folder PKG_DIR/NAME/ gets:
     manifest.txt              names and sizes (see below)
 
 Bank 0 is the ELF of aiecc, linked again with the same BCF, so that all files
-come from one tool. The link is the `bridge` command of aiecc (its header is
-in project/elfs_*/*.elf.map) with a BCF that has two changed lines:
+come from one tool. The link is the link command of aiecc (`xchesscc_wrapper
+aie4 ... +l <bcf>`; chess runs `bridge` with the license setup of aietools)
+with a BCF that has two changed lines:
 `_symbol _main_init <base>` and `_reserved PM 0x0 <base>` (MEASURED: for the
 three fp32 designs the code bytes are the same at each base and only the jump
 table in the DM changes, by +base. Both banks are linked, not derived from one
@@ -64,7 +65,7 @@ of each transfer (`ShimChannel`; the `aie.shim_dma_allocation` names are not
 in the manifest).
 The chess link logs and maps are in `--work DIR` (default: `work/` next to PKG_DIR).
 Environment: source util-scripts/setup-mlir-environment.sh and
-mlir-aie/activate-env.sh first (AIETOOLS_ROOT).
+mlir-aie/activate-env.sh first (xchesscc_wrapper and xchesscc on PATH).
 """
 import argparse
 import os
@@ -93,13 +94,6 @@ def die(msg):
     sys.exit("make_package: " + msg)
 
 
-def aietools():
-    root = os.environ.get("AIETOOLS_ROOT", "")
-    if not os.path.isdir(root):
-        die("aietools not found at '%s'. Set AIETOOLS_ROOT (source the environment)." % root)
-    return root
-
-
 def rebase_bcf(text, base):
     if base % PC_ALIGN:
         die("PM base %#x is not a multiple of %d" % (base, PC_ALIGN))
@@ -113,27 +107,12 @@ def rebase_bcf(text, base):
     return text
 
 
-def bridge_command(objs, bcf, out_elf, workdir):
-    a = aietools()
-    lib = a + "/data/aie4/lib"
-    return [
-        a + "/tps/lnx64/target_aie4/bin/LNa64bin/bridge",
-        "-o" + out_elf,
-        "-I" + lib, "-I%s/isg" % lib, "-I%s/include" % a,
-        "-I%s/../lib/runtime_cxx/libcxx-lite/include" % lib,
-        "-I%s/../lib/runtime_cxx/libs/libcxx-16/include" % lib,
-        "-I%s/../lib/runtime_cxx/libs/libcxxabi-16/include" % lib,
-        "-I%s/../lib/runtime/include" % lib, "-I" + lib, "-I%s/../lib" % lib,
-        "-D__AIENGINE__", "-D__AIE_API_AIE_ADF_HPP__", "-D__tct_tgt__=251009",
-        "-c" + bcf,
-        "-L%s/Release" % lib, "-L%s/runtime/lib/Release" % lib,
-        "-L%s/softfloat/lib/Release" % lib, "-L%s/runtime_cxx/lib/Release_LLVM" % lib,
-        "-lme", "-lc", "-lm", "-lc++lite", "-lsoftfloat",
-        *objs,
-        "-S", "-export-locals", "-iconfig", "extra_memories.bcf",
-        "-yTM,SSMEM,SSMEM_tlast,SSMEM_nb_sc,SSMEM_cf,SSMEM_uf,SSMEM_tk",
-        "-m", "-fC", "-fS", "-fH", "+m", "-T", "+work", workdir, "-pme",
-    ]
+def link_command(objs, bcf, out_elf, workdir):
+    """The link of aiecc (the `elfs_main_core_*` step of `aiecc -v`)."""
+    if not shutil.which("xchesscc_wrapper"):
+        die("xchesscc_wrapper is not on PATH (source the environment).")
+    return ["xchesscc_wrapper", "aie4", "+w", os.path.join(workdir, "w"), "-d", "-f",
+            *objs, "+l", bcf, "-o", out_elf]
 
 
 # ---- the images of a core ELF ------------------------------------------------
@@ -303,15 +282,13 @@ def relink(root, col, row, base, workdir):
     os.makedirs(workdir)
     bcf = os.path.join(workdir, "main_core_%s.bcf" % tag)
     open(bcf, "w").write(rebase_bcf(text, base))
-    env = dict(os.environ)
-    env["PATH"] = aietools() + "/tps/lnx64/target_aie4/bin/LNa64bin:" + env.get("PATH", "")
     out_elf = os.path.join(workdir, "core.elf")
-    cmd = bridge_command(objs, bcf, out_elf, workdir)
-    log = os.path.join(workdir, "bridge.log")
+    cmd = link_command(objs, bcf, out_elf, workdir)
+    log = os.path.join(workdir, "link.log")
     with open(log, "w") as f:
-        rc = subprocess.call(cmd, env=env, stdout=f, stderr=subprocess.STDOUT)
+        rc = subprocess.call(cmd, stdout=f, stderr=subprocess.STDOUT)
     if rc:
-        die("bridge failed for core %s base %#x. Log: %s\n%s" % (tag, base, log, "".join(open(log).readlines()[-15:])))
+        die("link failed for core %s base %#x. Log: %s\n%s" % (tag, base, log, "".join(open(log).readlines()[-15:])))
     return out_elf
 
 

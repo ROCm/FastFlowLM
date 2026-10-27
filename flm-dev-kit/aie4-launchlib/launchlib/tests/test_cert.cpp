@@ -1,4 +1,4 @@
-// Test of cert.hpp and verify.hpp: the page split (append, cut),
+// Test of cert.hpp and verify.hpp: the page split (append),
 // the checks V1, V2, V5..V7 and the multi-group text (Writers, ProgramSet).
 
 #include "launch/cert/cert.hpp"
@@ -17,7 +17,7 @@ static Bundle writes(size_t n) {
   return b;
 }
 
-static void test_append_cut() {
+static void test_append() {
   const size_t budget = 36; // 3 WRITE_32
 
   // Exact fit: 2 + 1 writes fill one job.
@@ -34,18 +34,6 @@ static void test_append_cut() {
     append(jobs, writes(1), budget - 1);
     CHECK(jobs.size() == 2 && jobs[0].bytes() == 24 && jobs[1].bytes() == 12, "1 byte over: %zu jobs",
           jobs.size());
-  }
-  // cut on no job and on an empty job: no empty job is made.
-  {
-    std::vector<Job> jobs;
-    cut(jobs);
-    CHECK(jobs.empty(), "cut on no job made a job");
-    append(jobs, writes(1), budget);
-    cut(jobs);
-    cut(jobs);
-    CHECK(jobs.size() == 2 && jobs[1].bundles.empty(), "cut twice: %zu jobs", jobs.size());
-    append(jobs, writes(1), budget);
-    CHECK(jobs.size() == 2 && jobs[1].bytes() == 12, "after cut: %zu jobs", jobs.size());
   }
   // A bundle larger than the budget throws; one of exactly the budget does not.
   {
@@ -291,7 +279,7 @@ static void test_multi_uc() {
 }
 
 int main() {
-  test_append_cut();
+  test_append();
   test_verify();
   test_multi_uc();
   return done("TEST_CERT");

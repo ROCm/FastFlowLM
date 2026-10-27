@@ -132,10 +132,14 @@ struct Read32 {
   uint32_t reg = 0, addr = 0;
   size_t bytes() const { return op_size(kCode); }
 };
-/// WRITE_32_D 1, addr, reg: write $r<reg> to the register `addr` (flags 1: the
-/// address is immediate, the value is a register).
+/// WRITE_32_D 2, addr, reg: write $r<reg> to the register `addr`.
+/// Flags: bit 0 = the address is a register, bit 1 = the value is a register.
+/// The aiebu aie2ps isa-spec table says the inverse; it is wrong. MEASURED on
+/// the device: mlir-aie/test/npu-xrt/npu3_cert_read_write32d. Flags 1 makes
+/// the uC read the address as a register number and hang (CTRL_HANG).
 struct Write32D {
   static constexpr Opcode kCode = Opcode::write_32_d;
+  static constexpr uint8_t kFlags = 2; ///< address immediate, value in $r<reg>
   uint32_t addr = 0, reg = 0;
   size_t bytes() const { return op_size(kCode); }
 };

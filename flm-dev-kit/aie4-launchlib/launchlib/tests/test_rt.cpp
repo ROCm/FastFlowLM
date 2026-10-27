@@ -116,12 +116,13 @@ int main() {
   bad_line("core column 200", "core 200 2\n", "column 200");
   // The `route` line: a known bundle on a tile that has it, channel 0 or 1, a packet id of 5 bits.
   for (const char *good : {"route 26 0 0 DMAControl 1 0 1 TileControl 0\n", "route 0 2 5 Control32 1 0 0 DMATrace 0\n",
-                           "route 31 1 0 Control32 0 0 0 Controller32 0\n"})
+                           "route 31 1 0 Control32 0 0 0 Controller32 0\n", "route 20 0 2 DMA 0 0 0 TileControl 0\n",
+                           "route 21 0 2 DMA 0 0 0 DMA 0\n", "route 3 0 1 South 3 0 2 Core 0\n"})
     CHECK(parse_manifest(std::string("design t\n") + good, "t").routes.size() == 1, "a route line: %s", good);
   CHECK(parse_manifest("design t\nroute 5 0 2 Control32 0 0 0 DMATrace 0\nroute 5 0 2 Control32 0 1 0 DMATrace 0\n",
                        "t").routes.size() == 2,
         "two dests of one flow: two route lines");
-  bad_line("unknown bundle", "route 1 0 0 South 0 0 2 TileControl 0\n", "bundle 'South' is not one that");
+  bad_line("unknown bundle", "route 1 0 0 Bogus 0 0 2 TileControl 0\n", "bundle 'Bogus' is not one that");
   bad_line("DMAControl of a core tile", "route 1 0 2 DMAControl 0 0 2 TileControl 0\n", "is a port of a shim tile");
   bad_line("DMATrace of a mem tile", "route 1 0 2 Control32 0 0 1 DMATrace 0\n", "is a port of a shim tile");
   bad_line("channel 2", "route 1 0 0 DMAControl 2 0 2 TileControl 0\n", "channel 2 does not exist");

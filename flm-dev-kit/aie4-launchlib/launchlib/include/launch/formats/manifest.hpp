@@ -24,8 +24,8 @@
 //                                   id ID (0 to 31) go from the first port (tile,
 //                                   bundle, channel) to the second. One line for
 //                                   each source and dest of an `aie.packet_flow(ID)`.
-//                                   BUNDLE is the MLIR name (DMAControl, TileControl,
-//                                   Control32, Controller32, DMATrace). The library
+//                                   BUNDLE is the MLIR `WireBundle` name (any of
+//                                   kBundleNames: DMAControl, TileControl, DMA, ...). The library
 //                                   looks up the ids of its control packets, answers
 //                                   and tokens here (Package::route_from/route_to),
 //                                   so no packet id is in C++.
@@ -61,12 +61,42 @@
 
 namespace launch {
 
-/// The stream-switch bundles that the library uses (the MLIR `WireBundle` names in kBundleNames).
-enum class Bundle { dma_control, tile_control, control32, controller32, dma_trace };
+/// The stream-switch bundles: all of the MLIR `WireBundle` (mlir-aie
+/// include/aie/Dialect/AIE/IR/AIEAttrs.td), in its order. A design may route
+/// any of them. The library itself uses only dma_control, tile_control,
+/// control32, controller32 and dma_trace.
+enum class Bundle {
+  core, dma, fifo, south, west, north, east, plio, noc, trace, tile_control, north_control, south_control,
+  switch32, control32, trace32, south32, west32, north32, east32, plio32, switch512, controller32, dma_trace,
+  dma_control
+};
 
 inline constexpr std::pair<Bundle, const char *> kBundleNames[] = {
-    {Bundle::dma_control, "DMAControl"}, {Bundle::tile_control, "TileControl"}, {Bundle::control32, "Control32"},
-    {Bundle::controller32, "Controller32"}, {Bundle::dma_trace, "DMATrace"}};
+    {Bundle::core, "Core"},
+    {Bundle::dma, "DMA"},
+    {Bundle::fifo, "FIFO"},
+    {Bundle::south, "South"},
+    {Bundle::west, "West"},
+    {Bundle::north, "North"},
+    {Bundle::east, "East"},
+    {Bundle::plio, "PLIO"},
+    {Bundle::noc, "NOC"},
+    {Bundle::trace, "Trace"},
+    {Bundle::tile_control, "TileControl"},
+    {Bundle::north_control, "NorthControl"},
+    {Bundle::south_control, "SouthControl"},
+    {Bundle::switch32, "Switch32"},
+    {Bundle::control32, "Control32"},
+    {Bundle::trace32, "Trace32"},
+    {Bundle::south32, "South32"},
+    {Bundle::west32, "West32"},
+    {Bundle::north32, "North32"},
+    {Bundle::east32, "East32"},
+    {Bundle::plio32, "PLIO32"},
+    {Bundle::switch512, "Switch512"},
+    {Bundle::controller32, "Controller32"},
+    {Bundle::dma_trace, "DMATrace"},
+    {Bundle::dma_control, "DMAControl"}};
 
 inline const char *bundle_name(Bundle b) {
   for (const auto &[bundle, name] : kBundleNames)
@@ -168,11 +198,14 @@ inline Manifest parse_manifest(const std::string &text, const std::string &name)
                                       [&](const auto &n) { return b == n.second; });
         if (it == std::end(kBundleNames))
           bad("bundle '" + b + "' is not one that the launch library knows");
-        const bool shim_only = it->first != Bundle::tile_control && it->first != Bundle::control32;
+        // Checks only for the bundles that the library uses; the others are the design's.
+        const Bundle k = it->first;
+        const bool shim_only = k == Bundle::dma_control || k == Bundle::controller32 || k == Bundle::dma_trace;
+        const bool used = shim_only || k == Bundle::tile_control || k == Bundle::control32;
         if (shim_only && t.kind() != Kind::shim)
           bad(b + " is a port of a shim tile, not of the " + t.describe());
-        if (chan != 0 && chan != 1)
-          bad("channel " + std::to_string(chan) + " does not exist (0 or 1)");
+        if (chan < 0 || (used && chan > 1))
+          bad("channel " + std::to_string(chan) + " does not exist");
         return Port{t, it->first, chan};
       };
       int id;

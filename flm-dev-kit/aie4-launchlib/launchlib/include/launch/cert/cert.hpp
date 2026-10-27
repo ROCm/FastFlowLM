@@ -18,7 +18,7 @@
 //   ops.hpp       The ops: Opcode, op_size, Write32 .. RemoteBarrier, Op.
 //                 BD format, patch.
 //   program.hpp   The model: Bundle, Job, Program, ProgramSet. Page layout,
-//                 page split (append, cut, job_budget).
+//                 page split (append, job_budget).
 //   writer.hpp    The builder: Writer (one uC), Writers (all uCs).
 //   verify.hpp    Checks V1..V7 of a program before aiebu.
 //   elf.hpp       Assembly text and the ELF (aiebu).

@@ -95,7 +95,7 @@ int main(int argc, char **argv) {
                          },
                          [&](const RemoteBarrier &o) { line(o.kCode, o.id, o.mask, 0); },
                          [&](const Read32 &o) { line(o.kCode, o.reg, o.addr, 0); },
-                         [&](const Write32D &o) { line(o.kCode, 1, o.addr, o.reg); },
+                         [&](const Write32D &o) { line(o.kCode, 2, o.addr, o.reg); }, // flags 2: value is a register (device-measured)
                      },
                      op);
       line(Opcode::end_job, 0, 0, 0);

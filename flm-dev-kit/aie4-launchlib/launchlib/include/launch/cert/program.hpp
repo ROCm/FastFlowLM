@@ -9,7 +9,7 @@
 //===----------------------------------------------------------------------===//
 //
 // The data model of a kernel: Bundle, Job, Program, ProgramSet, and the page
-// split (append, cut).
+// split (append).
 //
 // A Program is a list of jobs. A job is a list of bundles. A bundle is a list
 // of ops. A DesSync holds its BDs and their words, so there are no labels in
@@ -33,8 +33,9 @@
 //     * Each call makes one Bundle (its ops, and the size of its data) and
 //       gives it to append().
 //     * If the bundle does not fit in the last job, append() starts a new
-//       job. cut() ends the last job.
-//     * A bundle is never split.
+//       job.
+//     * A bundle is never split. To keep ops in one job, put them in one
+//       bundle (Writers::core_bundle).
 //     * A bundle larger than job_budget() throws std::length_error.
 //   job_budget() = 8192 - 16 (header) - 8 (START_JOB) - 4 (END_JOB) - 4 (EOF)
 //                  - 16 (fill) = 8144 B.
@@ -116,13 +117,6 @@ inline void append(std::vector<Job> &jobs, Bundle b, size_t budget = job_budget(
   if (jobs.empty() || (!jobs.back().bundles.empty() && jobs.back().bytes() + n > budget))
     jobs.emplace_back();
   jobs.back().bundles.push_back(std::move(b));
-}
-
-/// End the last job: the next append() starts a new job. Does nothing if there
-/// is no job or the last job is empty (no empty jobs).
-inline void cut(std::vector<Job> &jobs) {
-  if (!jobs.empty() && !jobs.back().bundles.empty())
-    jobs.emplace_back();
 }
 
 /// The control program of one uC of a kernel. `name` is the prefix of its labels.

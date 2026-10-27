@@ -212,7 +212,7 @@ The control plan (channel, answer id) is not in `hw/`. It comes from the routes 
 
 #### 3.1.1 Core images
 
-Each bank is a separate link. It uses the same `bridge` command as `aiecc`.
+Each bank is a separate link. It uses the same link command as `aiecc` (`xchesscc_wrapper aie4 ... +l <bcf>`).
 The BCF has two changed lines: `_symbol _main_init <base>` and `_reserved PM 0x0 <base>`.
 Thus a design with a global jump operates correctly from each bank.
 For the three fp32 designs, the code bytes are the same in the two banks.
