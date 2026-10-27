@@ -1,0 +1,262 @@
+//===- transport/packets_strategy.hpp - the control packets transport -*- C++ -*-===//
+//
+// This file is licensed under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+// Copyright (C) 2026, Advanced Micro Devices, Inc.
+//
+//===----------------------------------------------------------------------===//
+//
+// The shim control DMA sends control packets (rt/packets.hpp) from a host
+// buffer (kernel argument kPacketArg) to the tiles. Each tile with state gets
+// one STREAM. It ends with the start of the tile (start queues, then
+// Core_Control), so each tile starts as soon as its own state is in place.
+//
+// `send` sends a batch of streams (the app, or the PM of the next app):
+//   1. The major uC of each column (per_column: uC 0, 2, 4): a token mask-write on the
+//      trace channel of each column of the batch.
+//   2. At the same time, the minor uC of each column (kBdSplit): ONE
+//      ucdma_spread call. It writes the shim BDs of the batch, each patched
+//      with the address of the packet buffer: one answer BD per column, one
+//      control BD per stream. Then it pushes them. A push is a copy to a
+//      start queue, so it comes after its BD.
+//   3. A barrier joins all uCs (rb2 app, rb3 next PM).
+// The other inline ops (waits, shim starts) run on uC 0 (kSplit).
+// `load` sends the app, waits for the answer token of each column (every tile
+// is started), then writes the start queues of the shims inline. The shims get
+// no control packets, so a shim BD or lock write fails (aiecc puts the shim BDs
+// in the runtime sequence).
+// `write_next_pm` sends the PM of the next app, before the runtime sequence;
+// `wait_next_pm` waits for its answers after it.
+//
+// ANSWERS. Each stream is acknowledged once and makes ONE answer word. The
+// tiles of a column answer to the trace S2MM channel of the shim of that column
+// (iron/launch_routes.py), so each column has its own answer BD and token. An
+// answer BD takes as many words as its column has streams, at the start of the
+// packet buffer. Nobody reads them, so the two answer BDs share the words: the
+// trace channel runs BD 1 only after BD 0.
+//
+// STATE.
+//   pbuf_       one build    the packet buffer: all kernels share it
+//   free_bd_    one kernel   (column, channel) -> the next free control BD id;
+//                            the next PM takes the ids that the app left
+//   next_cols_  one kernel   the columns that write_next_pm sent to
+// `load` resets the state of one kernel.
+//
+//===----------------------------------------------------------------------===//
+
+#pragma once
+
+#include "launch/rt/packets.hpp"
+#include "launch/transport/strategy.hpp"
+
+#include <algorithm>
+#include <format>
+#include <map>
+#include <optional>
+#include <utility>
+#include <vector>
+
+namespace launch::detail {
+
+class PacketsStrategy final : public TransportStrategy {
+public:
+  void load(KernelContext &k) override {
+    free_bd_.clear();
+    next_cols_.clear();
+    check_shims(k);
+    const std::vector<pkt::PacketStream> app = app_streams(k);
+    send(k, app, kAppAnswerBd, cert::Barrier::rb2);
+    wait_answers(k, answer_columns(app)); // every tile is started
+    start_shims(k);
+  }
+
+  /// The PM of the next app goes now, before the runtime sequence, so it runs
+  /// at the same time as the data.
+  void write_next_pm(KernelContext &k) override {
+    const std::vector<pkt::PacketStream> next = next_pm_streams(k);
+    send(k, next, kNextPmAnswerBd, cert::Barrier::rb3);
+    next_cols_ = answer_columns(next);
+  }
+
+  void wait_next_pm(KernelContext &k) override { wait_answers(k, next_cols_); }
+
+  std::optional<PacketBuffer> packet_buffer() const override { return PacketBuffer{kPacketArg, pbuf_.bytes()}; }
+
+private:
+  using Copies = std::vector<cert::Copy>;
+
+  // --- load ------------------------------------------------------------------
+
+  /// The shims take no control packets: they may only have start queues (written inline).
+  static void check_shims(const KernelContext &k) {
+    for (const auto &[tile, shim] : k.run.shims)
+      if (!shim.init.bd.empty() || !shim.init.lock.empty())
+        k.fail(std::format("the {} has BD or lock writes, but the shims get no control packets", tile.describe()));
+  }
+
+  /// The streams of the app, in the order of (column, row): PM and DM images
+  /// (cores), BDs, locks, start queues, then Core_Control = 1. A tile with no
+  /// state to load (only switches) gets no stream; one with state must have routes.
+  std::vector<pkt::PacketStream> app_streams(const KernelContext &k) {
+    std::vector<std::pair<Tile, std::vector<uint32_t>>> tiles; // the words of each tile
+    for (const auto &[tile, core] : k.run.cores) {
+      if (!core.program && !has_init(core.init))
+        continue;
+      std::vector<uint32_t> &words = tiles.emplace_back(tile, std::vector<uint32_t>{}).second;
+      for (const Image &im : core.bank[k.c.run.bank])
+        if (!im.pm || k.load_pm)
+          pkt::put_block(words, (im.pm ? CoreTile::kPmOffset : 0u) + im.offset, im.words);
+      add_init(words, tile, core.init);
+      if (core.program)
+        pkt::put_block(words, tile.offset_of(tile.core_control()), {hw::kCoreControlEnable});
+    }
+    for (const auto &[tile, mem] : k.run.mems)
+      if (has_init(mem.init))
+        add_init(tiles.emplace_back(tile, std::vector<uint32_t>{}).second, tile, mem.init);
+    std::vector<pkt::PacketStream> out = streams(k.run, tiles);
+    if (out.empty())
+      k.fail("the app has no state to load");
+    std::sort(out.begin(), out.end(), [](const pkt::PacketStream &a, const pkt::PacketStream &b) {
+      return a.request().dst.tile < b.request().dst.tile;
+    });
+    return out;
+  }
+
+  /// The shims take no control packets: their start queues are inline writes.
+  static void start_shims(KernelContext &k) {
+    std::vector<cert::CoreOp> ops;
+    for (const auto &[tile, shim] : k.run.shims)
+      for (const CdoWrite &q : shim.init.start_queue)
+        ops.push_back(cert::Write32{q.addr, q.data[0]});
+    k.w.core_spread(kSplit, ops);
+  }
+
+  // --- next_pm ---------------------------------------------------------------
+
+  /// The PM of the next app: one stream for each core with a program, on the
+  /// routes of the app that runs now.
+  std::vector<pkt::PacketStream> next_pm_streams(const KernelContext &k) {
+    std::vector<std::pair<Tile, std::vector<uint32_t>>> tiles; // the words of each tile
+    for (const auto &[tile, core] : k.next->cores) {
+      if (!core.program)
+        continue;
+      std::vector<uint32_t> &words = tiles.emplace_back(tile, std::vector<uint32_t>{}).second;
+      for (const Image &im : core.bank[k.c.next->bank])
+        if (im.pm)
+          pkt::put_block(words, CoreTile::kPmOffset + im.offset, im.words);
+    }
+    return streams(k.run, tiles);
+  }
+
+  // --- both ------------------------------------------------------------------
+
+  /// Send `batch`: the token of each column (per_column: one uC per column),
+  /// and at the same time in one ucdma call (kBdSplit: the minor uC of each
+  /// column) the answer BD `answer_bd` of each column, a control BD per
+  /// stream, and the pushes of all of them. Then barrier `rb` joins all uCs.
+  void send(KernelContext &k, const std::vector<pkt::PacketStream> &batch, unsigned answer_bd, cert::Barrier rb) {
+    std::vector<cert::CoreOp> tokens;
+    Copies bds, pushes;
+    for (const auto &[col, n] : answers_per_column(batch)) {
+      const ShimTile shim(col);
+      if (n > pbuf_.answer_words())
+        k.fail(std::format("column {}: {} answers > {} words (kAnswerWords)", col, n, pbuf_.answer_words()));
+      tokens.push_back(cert::MaskWrite32{shim.chan(DmaDir::trace_s2mm, 0).ctrl, ShimTile::kTokenMask,
+                                         ShimTile::token_field(k.run.route_from({shim, Bundle::control32, 0}).id)});
+      bds.push_back(pkt::answer_bd(shim, answer_bd, n, kPacketArg));
+      pushes.push_back(pkt::answer_push(shim, answer_bd));
+    }
+    for (const pkt::PacketStream &stream : batch) {
+      const Port &src = stream.request().src;
+      const unsigned id = free_bd_[{src.tile.col(), src.chan}]++;
+      bds.push_back(pkt::ctrl_bd(stream, id, kPacketArg));
+      pushes.push_back(pkt::ctrl_push(stream, id));
+    }
+    bds.insert(bds.end(), pushes.begin(), pushes.end());
+    k.w.core_spread(cert::UcSplit::per_column, tokens);
+    k.w.ucdma_spread(kBdSplit, bds);
+    k.w.barrier(rb, cert::UcSplit::all);
+  }
+
+  /// Wait for the answer token of each column in `cols`.
+  static void wait_answers(KernelContext &k, const std::vector<int> &cols) {
+    std::vector<cert::CoreOp> waits;
+    for (const int col : cols)
+      waits.push_back(cert::WaitTcts{ShimTile(col).wait_tile(), kAnswerActor, 1});
+    k.w.core_spread(kSplit, waits);
+  }
+
+  /// One stream for each tile of `tiles` that has words, in that order, on the
+  /// routes of `p` (request to its TileControl, answer from its Control32; throws
+  /// if `p` has none). Each is put in the packet buffer.
+  std::vector<pkt::PacketStream> streams(const Package &p,
+                                         std::vector<std::pair<Tile, std::vector<uint32_t>>> &tiles) {
+    std::vector<pkt::PacketStream> out;
+    for (auto &[tile, words] : tiles) {
+      if (words.empty())
+        continue;
+      out.emplace_back(p.route_to({tile, Bundle::tile_control, 0}), p.route_from({tile, Bundle::control32, 0}),
+                       std::move(words));
+      pbuf_.add(out.back());
+    }
+    return out;
+  }
+
+  static bool has_init(const TileInit &init) {
+    return !init.bd.empty() || !init.lock.empty() || !init.start_queue.empty();
+  }
+
+  /// Append the packets of the init writes of `tile` to `words`: BDs, locks, start queues.
+  static void add_init(std::vector<uint32_t> &words, const Tile &tile, const TileInit &init) {
+    for (const CdoWrite &b : init.bd)
+      pkt::put_block(words, tile.offset_of(b.addr), b.data);
+    for (const CdoWrite &l : init.lock)
+      pkt::put_block(words, tile.offset_of(l.addr), l.data);
+    for (const CdoWrite &q : init.start_queue)
+      pkt::put_block(words, tile.offset_of(q.addr), {q.data[0]});
+  }
+
+  /// Column -> the number of answer words it gets (one per stream of `v`).
+  static std::map<int, uint32_t> answers_per_column(const std::vector<pkt::PacketStream> &v) {
+    std::map<int, uint32_t> n;
+    for (const pkt::PacketStream &stream : v)
+      ++n[stream.answer().dst.tile.col()];
+    return n;
+  }
+
+  /// The columns that get an answer from `v`, in order.
+  static std::vector<int> answer_columns(const std::vector<pkt::PacketStream> &v) {
+    std::vector<int> out;
+    for (const auto &[col, _] : answers_per_column(v))
+      out.push_back(col);
+    return out;
+  }
+
+  /// The waits and shim starts run on uC 0. The tokens of `send` use
+  /// per_column.
+  static constexpr cert::UcSplit kSplit = cert::UcSplit::one;
+  /// The shim BDs and pushes of `send`: the minor uC of each column.
+  static constexpr cert::UcSplit kBdSplit = cert::UcSplit::per_column_minor;
+
+  static_assert(cert::kHasMinorUc, "packets: the BD writes need a minor uC in each column");
+  static_assert(!(cert::uc_mask(kBdSplit) & 1u), "packets: the BD uCs must not include uC 0");
+  // The BD uCs must be in the barriers of the reset part.
+  static_assert((cert::uc_mask(kBdSplit) & ~cert::uc_mask(cert::UcSplit::all)) == 0,
+                "packets: the BD uCs need the reset barriers");
+  static constexpr unsigned kPacketArg = 4;     ///< the packet buffer is kernel argument 4
+  // TODO: auto increment in packetBuf?
+  static constexpr uint32_t kAnswerWords = 256; ///< the area for the answers, at the start of the packet buffer
+  /// The actor of the token of the answers: the trace S2MM channel of the shim tile.
+  static constexpr uint32_t kAnswerActor = ShimTile::actor(DmaDir::trace_s2mm, 0);
+  /// The answer BD of each batch on the trace S2MM channel of a shim.
+  static constexpr unsigned kAppAnswerBd = 0;
+  static constexpr unsigned kNextPmAnswerBd = 1;
+
+  pkt::PacketBuf pbuf_{kAnswerWords};
+  std::map<std::pair<int, int>, unsigned> free_bd_;
+  std::vector<int> next_cols_;
+};
+
+} // namespace launch::detail
