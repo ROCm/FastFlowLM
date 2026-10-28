@@ -35,7 +35,7 @@
 //     * If the bundle does not fit in the last job, append() starts a new
 //       job.
 //     * A bundle is never split. To keep ops in one job, put them in one
-//       bundle (Writers::core_bundle).
+//       bundle (Writers::bundle).
 //     * A bundle larger than job_budget() throws std::length_error.
 //   job_budget() = 8192 - 16 (header) - 8 (START_JOB) - 4 (END_JOB) - 4 (EOF)
 //                  - 16 (fill) = 8144 B.
@@ -44,7 +44,7 @@
 //   The sizes are the same: START_JOB 8 B, END_JOB 4 B, BD 16 B, word 4 B.
 //   aiecc builds a full page and cuts it at an op. The Writer cuts only between
 //   calls. aiecc keeps a patch and all later copies of its block in one page.
-//   Writer::ucdma does the same. aiecc also keeps the ops of a local barrier,
+//   Writer::spread does the same. aiecc also keeps the ops of a local barrier,
 //   and the jobs that use the local registers r0..r7, in one page. This
 //   library uses neither.
 //

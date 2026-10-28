@@ -31,7 +31,7 @@
 //                                    shim tile.
 //   aiebu writes one relocation for each APPLY_OFFSET_57. XRT patches the block
 //   at launch. The patch op and the copy op must be in the same page, because
-//   each page has its own copy of the block. Writer::ucdma puts both ops
+//   each page has its own copy of the block. Writer::spread puts both ops
 //   of a patched copy in one Bundle.
 //
 //===----------------------------------------------------------------------===//
@@ -65,6 +65,9 @@ namespace cert {
 ///                           reached the barrier of the same id (rb0..rb6).
 ///   READ_32                 The core reads one register into $r<n>.
 ///   WRITE_32_D              The core writes $r<n> to one register.
+///   MASK_POLL_32            The core reads one register again and again
+///                           until (read & mask) == value. Only this job
+///                           waits.
 ///
 /// REGISTERS  (aiebu isa-spec.yaml aie2ps, READ_32 / WRITE_32_D)
 ///   $r0..$r7 are local to a job (one page). The ops that set and use one
@@ -80,6 +83,7 @@ enum class Opcode : uint8_t {
   read_32 = 0x0c,
   apply_offset_57 = 0x0e,
   remote_barrier = 0x12,
+  mask_poll_32 = 0x14,
   eof = 0xff,
 };
 
@@ -97,6 +101,7 @@ inline size_t op_size(Opcode code) {
   case Opcode::read_32:               return 8;  // one pair adds 20 B
   case Opcode::apply_offset_57:       return 8;
   case Opcode::remote_barrier:        return 8;
+  case Opcode::mask_poll_32:          return 16; // pad16, address, mask, value
   case Opcode::eof:                   return 4;
   }
   throw std::runtime_error("cert: no size for opcode");
@@ -143,41 +148,49 @@ struct Write32D {
   uint32_t addr = 0, reg = 0;
   size_t bytes() const { return op_size(kCode); }
 };
+/// One uC-DMA BD of a chain: copy `words` to the array address `dst`. If
+/// `patch_arg` is set, the block holds a shim BD: the printer writes
+/// APPLY_OFFSET_57 @blk, 1, arg before the op of the chain, and XRT patches
+/// the block with the address of that kernel argument at launch (see PATCH).
+/// Used by DesSync, and later by the async op (UC_DMA_WRITE_DES) too.
+struct UcDmaBd {
+  uint32_t dst = 0;
+  std::vector<uint32_t> words;
+  std::optional<uint32_t> patch_arg;
+
+  /// Size of one uC-BD (spec 8.2.4, Table 8-7 "uC-BD format (16B)", p.395).
+  static constexpr size_t kSize = 16;
+
+  /// The BD, its block of words, and APPLY_OFFSET_57 if patched.
+  size_t bytes() const {
+    return kSize + sizeof(uint32_t) * words.size() + (patch_arg ? op_size(Opcode::apply_offset_57) : 0);
+  }
+};
+
 /// uC_DMA_WRITE_DES_SYNC: give the chain `bds` to the DMA and wait. The DMA
 /// runs the BDs in order. The op holds its own data: the printer names the
 /// chain and the blocks (<prefix>_chn<N>, <prefix>_blk<N>).
 struct DesSync {
   static constexpr Opcode kCode = Opcode::uc_dma_write_des_sync;
 
-  /// One BD: copy `words` to the array address `dst`. If `patch_arg` is set,
-  /// the block holds a shim BD: the printer writes APPLY_OFFSET_57 @blk, 1, arg
-  /// before the DES_SYNC, and XRT patches the block with the address of that
-  /// kernel argument at launch (see PATCH).
-  struct Bd {
-    uint32_t dst = 0;
-    std::vector<uint32_t> words;
-    std::optional<uint32_t> patch_arg;
-
-    /// Size of one uC-BD (spec 8.2.4, Table 8-7 "uC-BD format (16B)", p.395).
-    static constexpr size_t kSize = 16;
-
-    /// The BD, its block of words, and APPLY_OFFSET_57 if patched.
-    size_t bytes() const {
-      return kSize + sizeof(uint32_t) * words.size() +
-             (patch_arg ? op_size(Opcode::apply_offset_57) : 0);
-    }
-  };
-
-  std::vector<Bd> bds;
+  std::vector<UcDmaBd> bds;
 
   /// DES_SYNC + the bytes of each BD.
   size_t bytes() const {
     size_t n = op_size(kCode);
-    for (const Bd &bd : bds)
+    for (const UcDmaBd &bd : bds)
       n += bd.bytes();
     return n;
   }
 };
+
+// LATER (async copy, not used yet; aiebu isa-spec aie2ps):
+//   UC_DMA_WRITE_DES $rH, @chain (0x01)  give the chain to the DMA, do not wait.
+//   WAIT_UC_DMA $rH                      wait for that chain.
+// $rH is local to a job, like the $r<n> of READ_32: both ops must be in one
+// Bundle (aiecc AIECertVerify G-uchandle). Planned shape:
+//   struct Des       { uint32_t handle; std::vector<UcDmaBd> bds; };
+//   struct WaitUcDma { uint32_t handle; };
 /// REMOTE_BARRIER $rb<id>, mask: wait for the uCs of `mask` (bit G = uC G).
 /// The uC that runs it must be in `mask`. verify.hpp V5 checks the order.
 struct RemoteBarrier {
@@ -186,7 +199,17 @@ struct RemoteBarrier {
   size_t bytes() const { return op_size(kCode); }
 };
 
-using Op = std::variant<Write32, MaskWrite32, WaitTcts, DesSync, RemoteBarrier, Read32, Write32D>;
+/// MASK_POLL_32 addr, mask, value: read `addr` until (read & mask) == value
+/// (aiebu isa-spec.yaml aie2ps, opcode 0x14). Each read is a new read, so a
+/// poll on a Lock_Request acquire address (rt/detail.hpp lock_request_addr) tries
+/// the acquire until it succeeds (bit 0 = 1).
+struct MaskPoll32 {
+  static constexpr Opcode kCode = Opcode::mask_poll_32;
+  uint32_t addr = 0, mask = 0, value = 0;
+  size_t bytes() const { return op_size(kCode); }
+};
+
+using Op = std::variant<Write32, MaskWrite32, WaitTcts, DesSync, RemoteBarrier, Read32, Write32D, MaskPoll32>;
 
 /// Bytes of an op in a page: its text and its data.
 inline size_t bytes(const Op &op) {

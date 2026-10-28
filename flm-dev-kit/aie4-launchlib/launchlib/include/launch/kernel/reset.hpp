@@ -25,12 +25,12 @@
 //
 //   HOW they are written  the same for every scope (`reset_part`). Each
 //   stage function returns its copies (`Stage`, one copy per run of
-//   consecutive registers) for the whole array; `cert::Writers::ucdma_spread`
+//   consecutive registers) for the whole array; `cert::Writers::spread`
 //   splits each stage by uC (`cert::UcSplit::all: uC 2*col the
 //   core tiles, uC 2*col+1 the mem and shim tiles of column col, all in
-//   parallel; UcSplit::one and per_column also work). A tile stays on one uC,
+//   parallel; UcSplit::uc_<g> and per_column also work). A tile stays on one uC,
 //   so its stages keep their order without a barrier. Every stage is uC-DMA,
-//   one `Writer::ucdma` call per stage and uC. A DES_SYNC ends each call, and
+//   one chain call per stage and uC. A DES_SYNC ends each call, and
 //   the uC-DMA signals a task done only when every write has its response
 //   (SPEC 8.2.5, p.395), so a stage has landed before the next one starts: no
 //   extra wait is needed. The order of the stages matters (DMA reset then
@@ -69,7 +69,7 @@
 //     B2                  barrier rb1: every uC is done before uC 0 goes
 //                          on (load and sequence: they stay on uC 0).
 //
-//   The barriers hold every uC of the split (none for UcSplit::one).
+//   The barriers hold every uC of the split (none for UcSplit::uc_<g>).
 //
 // Each register is written once with its final value (switches) or pulsed
 // (cores, DMA), so the control-packet routes of `run` are never cut: they are
@@ -170,7 +170,7 @@ inline ResetTargets reset_targets(ResetScope scope, const KernelContext &k) {
 // --- How they are written --------------------------------------------------
 
 /// The writes of one stage: one copy per run of consecutive registers.
-using Stage = std::vector<cert::Copy>;
+using Stage = std::vector<cert::DmaSyncCopy>;
 
 /// The cores of `run` that have a program.
 inline std::vector<CoreTile> run_cores(const KernelContext &k) {
@@ -259,20 +259,20 @@ inline Stage enable_processor_bus(const KernelContext &k) {
 /// The reset part: stage 1, barrier rb0, stages 2..6, barrier rb1 (see the
 /// top of this file). It writes the routes and Core_Processor_Bus before the
 /// load part: the packets transport needs them to reach a tile.
-/// Each stage is split over the uCs by Writers::ucdma_spread (`s`); the
-/// barriers hold every uC of `s` (none for UcSplit::one). ResetScope::none
+/// Each stage is split over the uCs by Writers::spread (`s`); the
+/// barriers hold every uC of `s` (none for UcSplit::uc_<g>). ResetScope::none
 /// writes nothing.
 inline void reset_part(KernelContext &k, ResetScope scope, cert::UcSplit s = cert::UcSplit::all) {
   if (scope == ResetScope::none)
     return;
   const ResetTargets t = reset_targets(scope, k);
-  k.w.ucdma_spread(s, reset_cores(t)); // 1
+  k.w.spread(s, reset_cores(t)); // 1
   k.w.barrier(cert::Barrier::rb0, s); // B1
   for (const Stage &st : {disable_cores(t), reset_dma(t),
                     clear_dma(t),
                     reset_switches(k, t), set_core_pc(k),
                           enable_processor_bus(k)}) // 2..6
-    k.w.ucdma_spread(s, st);
+    k.w.spread(s, st);
   k.w.barrier(cert::Barrier::rb1, s); // B2
 }
 

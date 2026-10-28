@@ -39,17 +39,17 @@ namespace launch::detail {
 class UcdmaStrategy final : public TransportStrategy {
 public:
   void load(KernelContext &k) override {
-    k.w.ucdma_spread(kLoadSplit, load_copies(k));
+    k.w.spread(kLoadSplit, load_copies(k));
     k.w.barrier(cert::Barrier::rb2, kLoadSplit); // every tile is in place
     start_cores(k);
   }
 
-  void write_next_pm(KernelContext &k) override { k.w.ucdma_spread(kNextPmSplit, next_pm_copies(k)); }
+  void write_next_pm(KernelContext &k) override { k.w.spread(kNextPmSplit, next_pm_copies(k)); }
 
   void wait_next_pm(KernelContext &k) override { k.w.barrier(cert::Barrier::rb3, kNextPmSplit, {true}); } // + uC 0
 
 private:
-  using Copies = std::vector<cert::Copy>;
+  using Copies = std::vector<cert::DmaSyncCopy>;
 
   /// The state of the app, in this order, so on each uC a tile gets its
   /// images, BDs and locks before its start queues.
@@ -76,11 +76,11 @@ private:
 
   /// Core_Control = 1 of each core with a program, on uC 0.
   static void start_cores(KernelContext &k) {
-    std::vector<cert::CoreOp> ops;
+    std::vector<cert::Action> ops;
     for (const auto &[tile, core] : k.run.cores)
       if (core.program)
         ops.push_back(cert::Write32{tile.core_control(), hw::kCoreControlEnable});
-    k.w.core_spread(cert::UcSplit::one, ops);
+    k.w.spread(cert::UcSplit::uc_0, ops);
   }
 
   /// The PM images of the next app, in its bank.

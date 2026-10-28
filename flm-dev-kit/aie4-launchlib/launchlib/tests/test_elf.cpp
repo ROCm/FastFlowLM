@@ -26,12 +26,12 @@ static ProgramSet only_uc0(Writer &w) {
 
 static ProgramSet prog_a(const std::string &pre) {
   Writer w(pre);
-  w.core(Write32{0x00008000, 0});
-  w.core(MaskWrite32{0x006a3000, 1, 1});
-  w.ucdma({{0x00600c00, {1, 2, 3, 4, 5}}});
-  w.ucdma({{0x00018000, bd(0x400), 0}});
-  w.core(Write32{0x00018004, 0x80000002});
-  w.core(WaitTcts{0, 0, 1});
+  w.spread({Write32{0x00008000, 0}});
+  w.spread({MaskWrite32{0x006a3000, 1, 1}});
+  w.spread({DmaSyncCopy{0x00600c00, {1, 2, 3, 4, 5}}});
+  w.spread({DmaSyncCopy{0x00018000, bd(0x400), 0}});
+  w.spread({Write32{0x00018004, 0x80000002}});
+  w.spread({WaitTcts{0, 0, 1}});
   return only_uc0(w);
 }
 
@@ -39,23 +39,25 @@ static ProgramSet prog_a(const std::string &pre) {
 static ProgramSet prog_b(const std::string &pre) {
   Writer w(pre);
   for (uint32_t i = 0; i < 1500; ++i)
-    w.core(Write32{0x00120000 + 4 * i, i});
-  w.ucdma({{0x00680000, std::vector<uint32_t>(300, 0x1234)}});
-  w.ucdma({{0x00018000, bd(16), 3}});
-  w.ucdma({{0x00018030, bd(32), 3}});
-  w.ucdma({{0x00018060, bd(64), 1}});
-  w.core(WaitTcts{0, 16, 1});
+    w.spread({Write32{0x00120000 + 4 * i, i}});
+  w.spread({DmaSyncCopy{0x00680000, std::vector<uint32_t>(300, 0x1234)}});
+  w.spread({DmaSyncCopy{0x00018000, bd(16), 3}});
+  w.spread({DmaSyncCopy{0x00018030, bd(32), 3}});
+  w.spread({DmaSyncCopy{0x00018060, bd(64), 1}});
+  w.spread({WaitTcts{0, 16, 1}});
   return only_uc0(w);
 }
 
 // A chain of several descriptors; no patched buffer.
 static ProgramSet prog_c(const std::string &pre) {
   Writer w(pre);
-  w.core(Write32{0x00008000, 7});
-  w.core(Write32{0x00008004, 8});
-  w.ucdma({{0x00700000, {1, 2, 3}}, {0x00700100, {4, 5}}});
+  w.spread({Write32{0x00008000, 7}});
+  w.spread({Write32{0x00008004, 8}});
+  w.spread({DmaSyncCopy{0x00700000, {1, 2, 3}}, DmaSyncCopy{0x00700100, {4, 5}}});
   // READ_32 / WRITE_32_D in one Bundle: a shim BD address to a core word.
-  w.core({Read32{0, 0x00018004}, Read32{1, 0x00018000}, Write32D{0x00280000, 0}, Write32D{0x00280004, 1}});
+  w.bundle({Read32{0, 0x00018004}, Read32{1, 0x00018000}, Write32D{0x00280000, 0}, Write32D{0x00280004, 1}});
+  // MASK_POLL_32: acquire core lock 4 (Lock_Request, acquire, change -1) until bit 0 is 1.
+  w.spread({MaskPoll32{0x002b13fc, 1, 1}});
   return only_uc0(w);
 }
 
@@ -89,13 +91,14 @@ int main(int argc, char **argv) {
                          // one APPLY_OFFSET_57 for each patched BD; the page carries the
                          // argument as a word index
                          [&](const DesSync &o) {
-                           for (const DesSync::Bd &bd : o.bds)
+                           for (const UcDmaBd &bd : o.bds)
                              if (bd.patch_arg)
                                line(Opcode::apply_offset_57, 1, 2 * *bd.patch_arg, 0);
                          },
                          [&](const RemoteBarrier &o) { line(o.kCode, o.id, o.mask, 0); },
                          [&](const Read32 &o) { line(o.kCode, o.reg, o.addr, 0); },
                          [&](const Write32D &o) { line(o.kCode, 2, o.addr, o.reg); }, // flags 2: value is a register (device-measured)
+                         [&](const MaskPoll32 &o) { line(o.kCode, o.addr, o.mask, o.value); },
                      },
                      op);
       line(Opcode::end_job, 0, 0, 0);

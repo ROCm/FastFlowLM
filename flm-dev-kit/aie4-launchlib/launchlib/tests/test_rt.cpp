@@ -9,6 +9,7 @@
 //   `ShimChannel`, not from the manifest. `Arg` has no default size (tests/test_no_compile.py).
 //   A buffer name that is not in the package stops the call.
 
+#include "launch/rt/actions.hpp"
 #include "launch/rt/packets.hpp"
 #include "launch/rt/rt.hpp"
 #include "check.hpp"
@@ -36,6 +37,7 @@ static Waits wt(uint32_t tile, uint32_t actor, uint32_t count) { return {{tile, 
 struct Seen {
   Writes writes, masks; ///< masks: the MASK_WRITE_32 ops (address, value)
   Waits waits;
+  std::vector<std::array<uint32_t, 3>> polls; ///< MASK_POLL_32: address, mask, value
 };
 static Seen run(const Package &m, const std::function<void(Rt &)> &f) {
   cert::Writers w("t");
@@ -52,6 +54,8 @@ static Seen run(const Package &m, const std::function<void(Rt &)> &f) {
           s.masks.push_back({m->addr, m->value});
         if (const auto *wt = std::get_if<cert::WaitTcts>(&op))
           s.waits.push_back({wt->tile, wt->actor, wt->count});
+        if (const auto *p = std::get_if<cert::MaskPoll32>(&op))
+          s.polls.push_back({p->addr, p->mask, p->value});
       }
   return s;
 }
@@ -95,6 +99,41 @@ static Package package(const std::string &text, std::vector<CdoWrite> writes = {
 static CdoWrite write(uint32_t addr, uint32_t value) { return {CdoWrite::write, addr, 0xffffffffu, {value}}; }
 
 int main() {
+  // The helpers of Rt (rt/detail.hpp): pure, so tested alone.
+  {
+    const CoreTile c(0, 2);
+    CHECK(detail::lock_request_addr(c, 4, true, -1) == c.base() + 0xB0000 + (4u << 10) + (1u << 9) + (0x7fu << 2),
+          "lock request: core lock 4, acquire 1 (Table 3-20, p.107)");
+    CHECK(detail::lock_request_addr(c, 5, false, 1) == c.base() + 0xB0000 + (5u << 10) + (1u << 2),
+          "lock request: core lock 5, release 1");
+    bool threw = false;
+    try { detail::lock_request_addr(c, 4, true, 64); } catch (const std::out_of_range &) { threw = true; }
+    CHECK(threw, "lock request: change 64 does not fit 7 bits");
+    threw = false;
+    try { detail::check_data_channel({0, DmaDir::mm2s, 0}, "t"); } catch (const std::exception &) { threw = true; }
+    CHECK(!threw, "mm2s is a data channel");
+
+    // memcpy_bd_words: offset = sum(offsets[d] * strides[d]); stride 0 on dim 3 counts as 1.
+    Memcpy m{.metadata = {0, DmaDir::mm2s, 0}, .mem = {0, 2}};
+    m.offsets = {2, 2, 3, 6}; // bf16: the byte offset must be a whole word
+    m.sizes = {4, 3, 2, 1};
+    m.strides = {1, 8, 64, 0};
+    ShimTransfer t;
+    t.sizes = m.sizes;
+    t.strides = m.strides;
+    t.element_bits = 16;
+    t.offset_elements = 2 * 1 + 2 * 8 + 3 * 64 + 6;
+    CHECK(detail::memcpy_bd_words(m) == build_shim_bd(t), "memcpy BD: offset, stride 0 on dim 3");
+    m.strides[3] = 512;
+    t.strides = m.strides;
+    t.offset_elements = 2 * 1 + 2 * 8 + 3 * 64 + 6 * 512;
+    CHECK(detail::memcpy_bd_words(m) == build_shim_bd(t), "memcpy BD: offset, stride on dim 3");
+    threw = false;
+    m.mem = {0, 0};
+    try { detail::memcpy_bd_words(m); } catch (const std::invalid_argument &) { threw = true; }
+    CHECK(threw, "memcpy BD: element size 0");
+  }
+
   // The manifest.
   const Manifest mf = parse_manifest(kManifest, "t");
   CHECK(mf.cores.size() == 1 && mf.routes.size() == 3, "design, core, routes");
@@ -254,8 +293,7 @@ int main() {
       [&] { at([](Rt &rt) { rt.npu_dma_memcpy_nd({.metadata = {200, DmaDir::mm2s, 0}, .mem = Arg{0, 4}}); }); },
       "column 200");
 
-  // .push = false: the BD, no push. npu_rtp_write_bd_address: READ_32 of BD words 1 and 0 to
-  // r0, r1, then WRITE_32_D to RTP words 1, 2, all in one Bundle.
+  // .push = false: the BD, no push.
   CHECK(at([](Rt &rt) { rt.npu_dma_memcpy_nd({.metadata = A_0, .bd_id = 3, .mem = Arg{0, 4}, .push = false}); })
             .writes.empty(),
         ".push = false pushes nothing");
@@ -268,30 +306,121 @@ int main() {
       },
       "issue_token needs push");
   {
+    const uint32_t bd = ShimTile(0).bd_addr(DmaDir::mm2s, 0, 3);
+    CHECK(bd == 0x00018090u, "BD 3 of shim MM2S 0 at 0x18090 (got %#x)", bd);
+    throws<std::runtime_error>("address of unknown buffer", [&] { at([](Rt &rt) { rt.buffer_addr("nope", 0); }); },
+                               "has no buffer 'nope'");
+  }
+
+  // Lock requests (spec §3.4.4.4 p.106-107): block + id * 0x400, acquire bit 9,
+  // change (7-bit signed) at bit 2. Core block at 0xB0000, mem lock 40 in the
+  // second block (0x58000, id 8).
+  const auto poll = [](uint32_t a) { return std::vector<std::array<uint32_t, 3>>{{a, 1, 1}}; };
+  CHECK(at([](Rt &rt) { rt.lock_acquire("lk", 1); }).polls == poll(0x006B0FFCu),
+        "acquire lock 3 of core (0, 2), change -1");
+  CHECK(at([](Rt &rt) { rt.lock_release("lk", 1); }).polls == poll(0x006B0C04u),
+        "release lock 3 of core (0, 2), change +1");
+  CHECK(at([](Rt &rt) { rt.lock_acquire("lm", 2); }).polls == poll(0x0215A3F8u),
+        "acquire lock 40 of mem tile column 1, change -2");
+  throws<std::invalid_argument>("acquire 0", [&] { at([](Rt &rt) { rt.lock_acquire("lk", 0); }); },
+                                "not 1 or more");
+  throws<std::out_of_range>("acquire 65", [&] { at([](Rt &rt) { rt.lock_acquire("lk", 65); }); }, "");
+  throws<std::runtime_error>("acquire unknown lock", [&] { at([](Rt &rt) { rt.lock_acquire("nope", 1); }); },
+                             "has no lock 'nope'");
+
+  // actions::npu_addr_to_addr: buffer words to a shim BD (READ_32 x n + WRITE_32_D x n, one Bundle).
+  {
+    using Key = std::array<uint32_t, 3>;
+    const auto copy_ops = [](const cert::ProgramSet &set, size_t &bundles) {
+      std::vector<Key> got;
+      bundles = 0;
+      for (const cert::Job &j : set.uc[0].jobs)
+        for (const cert::Bundle &b : j.bundles) {
+          ++bundles;
+          for (const cert::Op &op : b.ops) {
+            if (const auto *r = std::get_if<cert::Read32>(&op))
+              got.push_back({uint32_t(r->kCode), uint32_t(r->reg), r->addr});
+            if (const auto *d = std::get_if<cert::Write32D>(&op))
+              got.push_back({uint32_t(d->kCode), uint32_t(d->reg), d->addr});
+          }
+        }
+      return got;
+    };
+    const uint32_t bd = ShimTile(0).bd_addr(DmaDir::mm2s, 0, 3);
+    {
+      cert::Writers w("t");
+      Rt rt(w, m);
+      CHECK(rt.buffer_addr("rtp", 2, 3) == 0x00600408u && Rt::shim_bd_addr(A_0, 3, 2) == bd + 8, "address helpers");
+      actions::npu_addr_to_addr(rt, rt.buffer_addr("rtp", 2, 3), Rt::shim_bd_addr(A_0, 3), 3);
+      size_t bundles = 0;
+      const std::vector<Key> got = copy_ops(w.finish(), bundles);
+      const std::vector<Key> want = {{0x0c, 0, 0x00600408u}, {0x0c, 1, 0x0060040Cu}, {0x0c, 2, 0x00600410u},
+                                     {0x0b, 0, bd},          {0x0b, 1, bd + 4},      {0x0b, 2, bd + 8}};
+      CHECK(bundles == 1, "addr_to_addr: one Bundle");
+      CHECK(got == want, "addr_to_addr: rtp[2..4] -> r0..r2 -> BD words 0..2");
+    }
+    {
+      cert::Writers w("t");
+      Rt rt(w, m);
+      actions::npu_addr_to_addr(rt, 0x00600400u, 0x00600800u, 9);
+      size_t bundles = 0;
+      const std::vector<Key> got = copy_ops(w.finish(), bundles);
+      CHECK(bundles == 2 && got.size() == 18, "addr_to_addr: 9 words = Bundles of 8 + 1");
+      const Key r8 = {0x0c, 0, 0x00600420u}, w8 = {0x0b, 0, 0x00600820u};
+      CHECK(got[16] == r8 && got[17] == w8, "addr_to_addr: word 8 in $r0");
+    }
+    throws<std::invalid_argument>("uc_dma", [&] { at([](Rt &rt) { actions::npu_addr_to_addr(rt, 0, 4, 1, actions::CopyBy::uc_dma); }); },
+                                  "no uC-DMA read op");
+    throws<std::invalid_argument>("0 words", [&] { at([](Rt &rt) { actions::npu_addr_to_addr(rt, 0, 4, 0); }); }, "0 words");
+    throws<std::invalid_argument>("unaligned", [&] { at([](Rt &rt) { actions::npu_addr_to_addr(rt, 2, 4, 1); }); },
+                                  "not word aligned");
+    throws<std::out_of_range>("past the buffer", [&] { at([](Rt &rt) { rt.buffer_addr("rtp", 14, 3); }); }, "");
+    throws<std::out_of_range>("BD word 9", [&] { Rt::shim_bd_addr(A_0, 3, 9); }, "is not 0..8");
+  }
+  CHECK(at([](Rt &rt) { rt.npu_push_bd(A_0, 3); }).writes == wr(ShimTile(0).chan(DmaDir::mm2s, 0).queue, 3),
+        "npu_push_bd writes the BD id to the queue");
+  // npu_uc_bundle: the ops in one Bundle, in order.
+  {
     cert::Writers w("t");
     Rt rt(w, m);
-    rt.npu_rtp_write_bd_address("rtp", 1, A_0, 3);
+    const uint32_t queue = ShimTile(0).chan(DmaDir::mm2s, 0).queue;
+    rt.npu_uc_bundle({cert::Read32{0, 0x00600404u}, cert::MaskWrite32{0x00600800u, 0xffu, 1},
+                      cert::Write32D{0x00600808u, 0}, cert::Write32{queue, 3}});
     const cert::ProgramSet set = w.finish();
-    const uint32_t bd = ShimTile(0).bd_addr(DmaDir::mm2s, 0, 3);
-    // (opcode, register, address) of each op.
-    using Key = std::array<uint32_t, 3>;
-    const std::vector<Key> want = {{0x0c, 0, bd + 4}, {0x0c, 1, bd}, {0x0b, 0, 0x00600404u}, {0x0b, 1, 0x00600408u}};
-    std::vector<Key> got;
     const auto &jobs = set.uc[0].jobs;
-    for (const cert::Job &j : jobs)
-      for (const cert::Bundle &b : j.bundles)
-        for (const cert::Op &op : b.ops) {
-          if (const auto *r = std::get_if<cert::Read32>(&op))
-            got.push_back({uint32_t(r->kCode), uint32_t(r->reg), r->addr});
-          if (const auto *d = std::get_if<cert::Write32D>(&op))
-            got.push_back({uint32_t(d->kCode), uint32_t(d->reg), d->addr});
-        }
-    CHECK(bd == 0x00018090u, "BD 3 of shim MM2S 0 at 0x18090 (got %#x)", bd);
-    CHECK(jobs.size() == 1 && jobs[0].bundles.size() == 1, "one Bundle");
-    CHECK(got == want, "READ_32 BD w1 -> r0, BD w0 -> r1; WRITE_32_D r0 -> rtp[1], r1 -> rtp[2]");
-    throws<std::runtime_error>("bd address to unknown buffer",
-                               [&] { at([](Rt &rt) { rt.npu_rtp_write_bd_address("nope", 0, A_0, 3); }); },
-                               "has no buffer 'nope'");
+    CHECK(jobs.size() == 1 && jobs[0].bundles.size() == 1 && jobs[0].bundles[0].ops.size() == 4,
+          "uc_bundle: one Bundle of 4 ops");
+    const auto &ops = jobs[0].bundles[0].ops;
+    const auto *r = std::get_if<cert::Read32>(&ops[0]);
+    const auto *mw = std::get_if<cert::MaskWrite32>(&ops[1]);
+    const auto *d = std::get_if<cert::Write32D>(&ops[2]);
+    const auto *p = std::get_if<cert::Write32>(&ops[3]);
+    CHECK(r && r->reg == 0 && r->addr == 0x00600404u, "uc_bundle: READ_32 $r0 first");
+    CHECK(mw && mw->addr == 0x00600800u && mw->mask == 0xffu && mw->value == 1, "uc_bundle: MASK_WRITE_32 second");
+    CHECK(d && d->reg == 0 && d->addr == 0x00600808u, "uc_bundle: WRITE_32_D $r0 third");
+    CHECK(p && p->addr == queue && p->value == 3, "uc_bundle: WRITE_32 last");
+  }
+  // actions::rtp_write_bd_address: BD word 1 -> rtp[index], BD word 0 -> rtp[index + 1], one Bundle.
+  {
+    cert::Writers w("t");
+    Rt rt(w, m);
+    const uint32_t bd = ShimTile(0).bd_addr(DmaDir::mm2s, 0, 3);
+    actions::rtp_write_bd_address(rt, "rtp", 1, A_0, 3);
+    const cert::ProgramSet set = w.finish();
+    const auto &jobs = set.uc[0].jobs;
+    CHECK(jobs.size() == 1 && jobs[0].bundles.size() == 1 && jobs[0].bundles[0].ops.size() == 4,
+          "rtp_write_bd_address: one Bundle of 4 ops");
+    const auto &ops = jobs[0].bundles[0].ops;
+    const auto *r0 = std::get_if<cert::Read32>(&ops[0]);
+    const auto *r1 = std::get_if<cert::Read32>(&ops[1]);
+    const auto *d0 = std::get_if<cert::Write32D>(&ops[2]);
+    const auto *d1 = std::get_if<cert::Write32D>(&ops[3]);
+    CHECK(r0 && r0->reg == 0 && r0->addr == bd + 4 && r1 && r1->reg == 1 && r1->addr == bd,
+          "rtp_write_bd_address: $r0 = BD word 1 (low), $r1 = BD word 0 (high)");
+    CHECK(d0 && d0->reg == 0 && d0->addr == 0x00600404u && d1 && d1->reg == 1 && d1->addr == 0x00600408u,
+          "rtp_write_bd_address: rtp[1] = low, rtp[2] = high");
+    throws<std::out_of_range>("rtp_write_bd_address past the buffer",
+                              [&] { at([](Rt &rt) { actions::rtp_write_bd_address(rt, "rtp", 15, A_0, 3); }); }, "");
   }
 
   // Names.

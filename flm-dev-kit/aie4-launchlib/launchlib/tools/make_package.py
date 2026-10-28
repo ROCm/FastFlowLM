@@ -74,8 +74,10 @@ import shutil
 import struct
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 BASES = {0: 0x0000, 1: 0x4000}
+BANK_BYTES = 0x4000  # one bank = half the PM: a chain loads the next app in the other half
 PC_ALIGN = 16
 MAIN_INIT = re.compile(r"^_symbol _main_init .*$", re.M)
 INCLUDE = re.compile(r"^_include\s+_file\s+(\S+)", re.M)
@@ -100,10 +102,13 @@ def rebase_bcf(text, base):
     if not MAIN_INIT.search(text):
         die("BCF has no '_symbol _main_init' line")
     text = MAIN_INIT.sub("_symbol _main_init %s" % (hex(base) if base else "0"), text)
+    if not text.endswith("\n"):
+        text += "\n"
+    # Keep the code in its bank (the linker fails if it does not fit 16 KB).
     if base:
-        if not text.endswith("\n"):
-            text += "\n"
         text += "_reserved PM 0x0 %#x // keep code out of the lower PM\n" % base
+    else:
+        text += "_reserved PM %#x %#x // keep code out of the upper PM (bank 1)\n" % (BANK_BYTES, BANK_BYTES)
     return text
 
 
@@ -169,6 +174,14 @@ def extract_images(elf, name="elf"):
         if cur:
             blocks.append((space, *cur))
     return blocks
+
+
+def check_bank(blocks, base, name):
+    """The PM blocks of a bank are in [base, base + 16 KB)."""
+    for space, offset, words, _ in blocks:
+        if space == PM and (offset < base or offset + 4 * len(words) > base + BANK_BYTES):
+            die("%s: PM %#x..%#x is not in the bank %#x..%#x (16 KB, half the PM)" %
+                (name, offset, offset + 4 * len(words), base, base + BANK_BYTES))
 
 
 def write_img(path, blocks):
@@ -372,7 +385,7 @@ def manifest(name, root, cores):
     return "\n".join(out) + "\n"
 
 
-def make(name, folder, outdir, keep_elfs=False, workroot=None):
+def make(name, folder, outdir, keep_elfs=False, workroot=None, jobs=1):
     root = os.path.realpath(folder)
     project = os.path.join(root, "project")
     if not os.path.isdir(project):
@@ -393,15 +406,24 @@ def make(name, folder, outdir, keep_elfs=False, workroot=None):
     if workroot is None:
         workroot = os.path.join(os.path.dirname(os.path.abspath(outdir)), "work")
     work = os.path.join(workroot, name)
+    # The links are independent: run `jobs` at a time (each is one xchesscc process).
+    def link(job):
+        c, r, bank = job
+        workdir = os.path.join(work, "%d_%d_b%d" % (c, r, bank))
+        elf = os.path.join(workdir, "core.elf")
+        if not (keep_elfs and os.path.exists(elf)):
+            elf = relink(root, c, r, BASES[bank], workdir)
+        return elf
+    todo = [(c, r, bank) for c, r in cores for bank in BASES]
+    with ThreadPoolExecutor(max(1, jobs)) as pool:
+        elfs = dict(zip(todo, pool.map(link, todo)))
     elf_val, elf_mask = {}, {}
     for c, r in cores:
         for bank, base in BASES.items():
-            workdir = os.path.join(work, "%d_%d_b%d" % (c, r, bank))
-            elf = os.path.join(workdir, "core.elf")
-            if not (keep_elfs and os.path.exists(elf)):
-                elf = relink(root, c, r, base, workdir)
+            elf = elfs[(c, r, bank)]
             tag = "%s core %d_%d bank %d" % (name, c, r, bank)
             blocks = extract_images(open(elf, "rb").read(), tag)
+            check_bank(blocks, base, tag)
             write_img(os.path.join(d, "core_%d_%d_b%d.img" % (c, r, bank)), blocks)
             if bank == 0:
                 add_bank0_words(elf_val, elf_mask, c, r, blocks)
@@ -415,6 +437,7 @@ def main():
     ap.add_argument("-o", "--out", required=True)
     ap.add_argument("--work", help="folder of the chess links (default: work/ next to the -o folder)")
     ap.add_argument("--keep-elfs", action="store_true", help="do not link again a core ELF that exists in work/")
+    ap.add_argument("-j", "--jobs", type=int, default=2, help="links to run at the same time (default 2)")
     ap.add_argument("designs", nargs="+", metavar="NAME=FOLDER")
     a = ap.parse_args()
     names = []
@@ -422,12 +445,13 @@ def main():
         if "=" not in spec:
             die("bad design '%s': use NAME=FOLDER" % spec)
         name, folder = spec.split("=", 1)
-        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", name) or name == "main":
-            die("bad design name '%s': use letters and digits, not 'main'" % name)
+        # The name is a folder name and an ELF instance name ([A-Za-z0-9_.-]+, cert/elf.hpp).
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", name) or name == "main":
+            die("bad design name '%s': use letters, digits and '_', not 'main'" % name)
         if name in names:
             die("duplicate design name " + name)
         names.append(name)
-        make(name, folder, a.out, a.keep_elfs, a.work)
+        make(name, folder, a.out, a.keep_elfs, a.work, a.jobs)
 
 
 if __name__ == "__main__":

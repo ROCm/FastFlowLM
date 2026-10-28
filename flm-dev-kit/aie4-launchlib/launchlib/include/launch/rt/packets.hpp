@@ -192,7 +192,7 @@ private:
 
 /// The control BD `bd_id` of the shim and channel where the request route of
 /// `s` starts: the words of `s` in the packet buffer go out with the id of the route.
-inline cert::Copy ctrl_bd(const PacketStream &s, unsigned bd_id, unsigned arg) {
+inline cert::DmaSyncCopy ctrl_bd(const PacketStream &s, unsigned bd_id, unsigned arg) {
   const Port &src = s.request().src;
   ShimTransfer x;
   x.sizes = {1, 1, 1, (uint32_t)s.words().size()};
@@ -201,20 +201,20 @@ inline cert::Copy ctrl_bd(const PacketStream &s, unsigned bd_id, unsigned arg) {
   const ShimBdWords bw = build_shim_bd(x);
   return {src.tile.as_shim()->bd_addr(DmaDir::control_mm2s, src.chan, bd_id), {bw.begin(), bw.end()}, arg};
 }
-inline cert::Copy ctrl_push(const PacketStream &s, unsigned bd_id) {
+inline cert::DmaSyncCopy ctrl_push(const PacketStream &s, unsigned bd_id) {
   const Port &src = s.request().src;
   return {src.tile.as_shim()->chan(DmaDir::control_mm2s, src.chan).queue, {bd_id}};
 }
 
 /// The trace BD `bd_id` of `shim`: it takes `n_words` answers into the start of
 /// the packet buffer. Its push asks for a task-complete token (bit 31).
-inline cert::Copy answer_bd(const ShimTile &shim, unsigned bd_id, uint32_t n_words, unsigned arg) {
+inline cert::DmaSyncCopy answer_bd(const ShimTile &shim, unsigned bd_id, uint32_t n_words, unsigned arg) {
   ShimTransfer x;
   x.sizes = {1, 1, 1, n_words};
   const ShimBdWords bw = build_shim_bd(x);
   return {shim.bd_addr(DmaDir::trace_s2mm, 0, bd_id), {bw.begin(), bw.end()}, arg};
 }
-inline cert::Copy answer_push(const ShimTile &shim, unsigned bd_id) {
+inline cert::DmaSyncCopy answer_push(const ShimTile &shim, unsigned bd_id) {
   return {shim.chan(DmaDir::trace_s2mm, 0).queue, {0x80000000u | bd_id}};
 }
 

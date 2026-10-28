@@ -50,7 +50,7 @@ using Apps = std::map<std::string, Package>;
 /// the `Config`, to know if the app is there; for its bank it reads
 /// `c.next->bank`.
 struct KernelContext {
-  cert::Writers &w; ///< one Writer per uC; the reset spreads over uCs by tile (cert::UcSplit, reset.hpp); the other steps use UcSplit::one (uC 0)
+  cert::Writers &w; ///< one Writer per uC; the reset spreads over uCs by tile (cert::UcSplit, reset.hpp); the other steps use UcSplit::uc_0 (uC 0)
   const Config &c;
   const Package &run;            ///< the package of `c.run.app`; an empty package for `reset`
   const Package *next = nullptr; ///< the package of `c.next->app` (chain_start, warm)

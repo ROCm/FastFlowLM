@@ -17,7 +17,7 @@
 //   1. The major uC of each column (per_column: uC 0, 2, 4): a token mask-write on the
 //      trace channel of each column of the batch.
 //   2. At the same time, the minor uC of each column (kBdSplit): ONE
-//      ucdma_spread call. It writes the shim BDs of the batch, each patched
+//      spread call. It writes the shim BDs of the batch, each patched
 //      with the address of the packet buffer: one answer BD per column, one
 //      control BD per stream. Then it pushes them. A push is a copy to a
 //      start queue, so it comes after its BD.
@@ -85,7 +85,7 @@ public:
   std::optional<PacketBuffer> packet_buffer() const override { return PacketBuffer{kPacketArg, pbuf_.bytes()}; }
 
 private:
-  using Copies = std::vector<cert::Copy>;
+  using Copies = std::vector<cert::DmaSyncCopy>;
 
   // --- load ------------------------------------------------------------------
 
@@ -126,11 +126,11 @@ private:
 
   /// The shims take no control packets: their start queues are inline writes.
   static void start_shims(KernelContext &k) {
-    std::vector<cert::CoreOp> ops;
+    std::vector<cert::Action> ops;
     for (const auto &[tile, shim] : k.run.shims)
       for (const CdoWrite &q : shim.init.start_queue)
         ops.push_back(cert::Write32{q.addr, q.data[0]});
-    k.w.core_spread(kSplit, ops);
+    k.w.spread(kSplit, ops);
   }
 
   // --- next_pm ---------------------------------------------------------------
@@ -153,11 +153,11 @@ private:
   // --- both ------------------------------------------------------------------
 
   /// Send `batch`: the token of each column (per_column: one uC per column),
-  /// and at the same time in one ucdma call (kBdSplit: the minor uC of each
+  /// and at the same time in one spread call (kBdSplit: the minor uC of each
   /// column) the answer BD `answer_bd` of each column, a control BD per
   /// stream, and the pushes of all of them. Then barrier `rb` joins all uCs.
   void send(KernelContext &k, const std::vector<pkt::PacketStream> &batch, unsigned answer_bd, cert::Barrier rb) {
-    std::vector<cert::CoreOp> tokens;
+    std::vector<cert::Action> tokens;
     Copies bds, pushes;
     for (const auto &[col, n] : answers_per_column(batch)) {
       const ShimTile shim(col);
@@ -175,17 +175,17 @@ private:
       pushes.push_back(pkt::ctrl_push(stream, id));
     }
     bds.insert(bds.end(), pushes.begin(), pushes.end());
-    k.w.core_spread(cert::UcSplit::per_column, tokens);
-    k.w.ucdma_spread(kBdSplit, bds);
+    k.w.spread(cert::UcSplit::per_column, tokens);
+    k.w.spread(kBdSplit, bds);
     k.w.barrier(rb, cert::UcSplit::all);
   }
 
   /// Wait for the answer token of each column in `cols`.
   static void wait_answers(KernelContext &k, const std::vector<int> &cols) {
-    std::vector<cert::CoreOp> waits;
+    std::vector<cert::Action> waits;
     for (const int col : cols)
       waits.push_back(cert::WaitTcts{ShimTile(col).wait_tile(), kAnswerActor, 1});
-    k.w.core_spread(kSplit, waits);
+    k.w.spread(kSplit, waits);
   }
 
   /// One stream for each tile of `tiles` that has words, in that order, on the
@@ -236,7 +236,7 @@ private:
 
   /// The waits and shim starts run on uC 0. The tokens of `send` use
   /// per_column.
-  static constexpr cert::UcSplit kSplit = cert::UcSplit::one;
+  static constexpr cert::UcSplit kSplit = cert::UcSplit::uc_0;
   /// The shim BDs and pushes of `send`: the minor uC of each column.
   static constexpr cert::UcSplit kBdSplit = cert::UcSplit::per_column_minor;
 

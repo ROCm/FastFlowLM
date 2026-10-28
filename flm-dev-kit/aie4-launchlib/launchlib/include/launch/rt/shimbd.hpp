@@ -15,7 +15,8 @@
 //   0 base address high      1 base address low (bytes)   2 buffer length (words)
 //   3 burst [25:24], D1_Wrap [23:12], D2_Wrap [11:0]
 //   4 D0_Wrap [30:19]        5 Enable_Packet [31], D1_Stepsize [21:0]
-//   6 D2_Stepsize [21:0]     7 iteration (unused)
+//   6 D2_Stepsize [21:0], Iteration_Current [29:24]
+//   7 Iteration_Stepsize [21:0], Iteration_Wrap [27:22] (0 here)
 //   8 D3_Stepsize [31:10], Packet_ID [4:0]
 //
 //===----------------------------------------------------------------------===//

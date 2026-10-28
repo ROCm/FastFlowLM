@@ -16,7 +16,7 @@ sys.path.insert(0, HERE)
 import elfsec  # noqa: E402
 
 # Opcode -> encoded size (aiebu).
-SIZE = {0x00: 8, 0x03: 16, 0x05: 12, 0x06: 8, 0x07: 4, 0x09: 4, 0x0B: 12, 0x0C: 8, 0x0E: 8, 0xFF: 4}
+SIZE = {0x00: 8, 0x03: 16, 0x05: 12, 0x06: 8, 0x07: 4, 0x09: 4, 0x0B: 12, 0x0C: 8, 0x0E: 8, 0x14: 16, 0xFF: 4}
 
 
 def decode(page):
@@ -47,6 +47,8 @@ def decode(page):
             out.append((op, page[p + 2], u32(4), 0))
         elif op == 0x0E:
             out.append((op, u16(4), u16(6), 0))
+        elif op == 0x14:  # MASK_POLL_32 address, mask, value
+            out.append((op, u32(4), u32(8), u32(12)))
         p += SIZE[op]
 
 

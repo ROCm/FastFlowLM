@@ -70,6 +70,7 @@ struct KernelStats {
   size_t jobs = 0, write32 = 0, maskwrite32 = 0, ucdma = 0, patches = 0, waits = 0;
   size_t barriers = 0; ///< REMOTE_BARRIER ops (all uCs)
   size_t read32 = 0;   ///< READ_32 ops; write32 also counts WRITE_32_D
+  size_t polls = 0;    ///< MASK_POLL_32 ops
 };
 
 struct Result {
@@ -107,13 +108,14 @@ inline KernelStats count_ops(const std::string &name, const cert::ProgramSet &s)
                          [&](const cert::MaskWrite32 &) { ++k.maskwrite32; },
                          [&](const cert::DesSync &d) {
                            ++k.ucdma;
-                           for (const cert::DesSync::Bd &bd : d.bds)
+                           for (const cert::UcDmaBd &bd : d.bds)
                              k.patches += bd.patch_arg ? 1 : 0;
                          },
                          [&](const cert::WaitTcts &) { ++k.waits; },
                          [&](const cert::RemoteBarrier &) { ++k.barriers; },
                          [&](const cert::Read32 &) { ++k.read32; },
                          [&](const cert::Write32D &) { ++k.write32; },
+                         [&](const cert::MaskPoll32 &) { ++k.polls; },
                      },
                      op);
   }

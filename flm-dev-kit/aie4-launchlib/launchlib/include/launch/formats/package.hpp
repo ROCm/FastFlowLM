@@ -279,6 +279,13 @@ inline Package load_package(const std::string &package_dir, const std::string &n
     for (int b = 0; b < 2; ++b) {
       const std::string f = std::format("core_{}_{}_b{}.img", tile.col(), tile.row(), b);
       images[tile][b] = parse_images(read_file(dir + "/" + f), name + "/" + f);
+      // A chain loads the next app into the other bank while this one runs:
+      // the code of bank b must stay in its half of the PM (16 KB).
+      const uint32_t lo = b * kBank1PmBase, hi = lo + kBank1PmBase;
+      for (const Image &im : images[tile][b])
+        if (im.pm && (im.offset < lo || im.offset + 4 * im.words.size() > hi))
+          throw std::runtime_error(std::format("{}/{}: PM {:#x}..{:#x} is not in bank {} ({:#x}..{:#x})", name, f,
+                                               im.offset, im.offset + 4 * im.words.size(), b, lo, hi));
     }
   return assemble_package(name, parse_cdo(read_file(dir + "/init.cdo"), name + "/init.cdo"), m, std::move(images));
 }

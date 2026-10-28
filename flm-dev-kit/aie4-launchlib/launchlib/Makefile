@@ -23,6 +23,8 @@ CXXFLAGS := -std=c++20 -O1 -g -Wall -Wextra -I$(here)/include
 hdrs := $(shell find $(here)/include/launch -name '*.hpp') $(here)/tests/check.hpp
 tests := cert elf img rt tile packets config
 
+MAKEFLAGS += -j4
+
 all: test
 
 $(b):

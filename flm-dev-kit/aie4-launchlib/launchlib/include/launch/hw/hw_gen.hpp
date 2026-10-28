@@ -137,6 +137,16 @@ inline constexpr RegArray kShimTraceBds[] = {{0, 4, 0x018480, 0x30}};  // shim ^
 inline constexpr RegArray kShimLocks[] = {{0, 16, 0x010000, 0x10}, {16, 16, 0x050000, 0x10}};  // shim ^Lock(\d+)_value$
 inline constexpr RegArray kMemLocks[] = {{0, 32, 0x010000, 0x10}, {32, 32, 0x050000, 0x10}};  // mem ^Lock(\d+)_value$
 inline constexpr RegArray kCoreLocks[] = {{0, 16, 0x0ae000, 0x10}};  // core ^Lock(\d+)_value$
+/// Lock requests: a READ of the address of lock N asks for one change of lock N (ro registers;
+/// the read returns bit 0 = 1 if the request succeeded). Add to the address of the lock:
+/// kLockRequestAcquire for an acquire (else a release) and the signed change, two's complement,
+/// in kLockRequestValueBits bits at kLockRequestValueShift.
+inline constexpr RegArray kShimLockRequests[] = {{0, 16, 0x014000, 0x400}, {16, 16, 0x054000, 0x400}};  // shim Lock_Request_A Lock_Request_B
+inline constexpr RegArray kMemLockRequests[] = {{0, 32, 0x018000, 0x400}, {32, 32, 0x058000, 0x400}};  // mem Lock_Request_A Lock_Request_B
+inline constexpr RegArray kCoreLockRequests[] = {{0, 16, 0x0b0000, 0x400}};  // core Lock_Request
+inline constexpr uint32_t kLockRequestAcquire = 1u << 9;  // Acq/nRel
+inline constexpr unsigned kLockRequestValueShift = 2;  // Change_Value
+inline constexpr unsigned kLockRequestValueBits = 7;
 
 // --- 5. DMA channels ---
 /// The direction of a shim DMA channel (the word of `aie.shim_dma_allocation`).
@@ -261,12 +271,13 @@ struct KindInfo {
   std::span<const uint32_t> sw;       ///< kSw_<kind>
   std::span<const uint32_t> dma_ctrl; ///< kDmaCtrl_<kind>
   std::span<const RegArray> locks;    ///< k<Kind>Locks
+  std::span<const RegArray> lock_requests; ///< k<Kind>LockRequests
   Memory dm, pm;
 };
 inline constexpr KindInfo kKindInfo[] = {
-    {kSw_shim, kDmaCtrl_shim, kShimLocks, {0x000000, 0x0}, {0x000000, 0x0}},
-    {kSw_mem, kDmaCtrl_mem, kMemLocks, {0x100000, 0x400000}, {0x000000, 0x0}},
-    {kSw_core, kDmaCtrl_core, kCoreLocks, {0x000000, 0x20000}, {0x080000, 0x8000}},
+    {kSw_shim, kDmaCtrl_shim, kShimLocks, kShimLockRequests, {0x000000, 0x0}, {0x000000, 0x0}},
+    {kSw_mem, kDmaCtrl_mem, kMemLocks, kMemLockRequests, {0x100000, 0x400000}, {0x000000, 0x0}},
+    {kSw_core, kDmaCtrl_core, kCoreLocks, kCoreLockRequests, {0x000000, 0x20000}, {0x080000, 0x8000}},
 };
 constexpr const KindInfo &info(Kind k) { return kKindInfo[(int)k]; }
 

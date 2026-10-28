@@ -91,7 +91,7 @@ inline void v2_chains(const Program &p) {
           fail(2, std::format("{}: job {}: a DES_SYNC has {} BDs (1..{})", p.name, j + 1, d->bds.size(),
                               kUcdmaChainMax));
         size_t words = 0;
-        for (const DesSync::Bd &bd : d->bds) {
+        for (const UcDmaBd &bd : d->bds) {
           if (bd.words.empty())
             fail(2, std::format("{}: job {}: a BD has no word", p.name, j + 1));
           words += bd.words.size();

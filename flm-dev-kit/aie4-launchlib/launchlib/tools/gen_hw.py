@@ -121,6 +121,18 @@ ARRAYS = [
     ("kCoreLocks", "core", r"^Lock(\d+)_value$"),
 ]
 LOCKS = {"shim": "kShimLocks", "mem": "kMemLocks", "core": "kCoreLocks"}
+# The lock request registers of each kind, one per block of locks (in the order of the blocks of
+# LOCKS). A read of one of them asks for one lock change; the address bits name the lock, the kind
+# (acquire or release) and the change. The bits come from the description of the register.
+LOCK_REQUESTS = [
+    ("kShimLockRequests", "shim", ["Lock_Request_A", "Lock_Request_B"]),
+    ("kMemLockRequests", "mem", ["Lock_Request_A", "Lock_Request_B"]),
+    ("kCoreLockRequests", "core", ["Lock_Request"]),
+]
+LOCK_REQUEST_OF = {kind: cpp for cpp, kind, _ in LOCK_REQUESTS}
+LOCK_REQ_ID = re.compile(r"Lock_Id \[(\d+):(\d+)\]")
+LOCK_REQ_ACQ = re.compile(r"Acq/nRel \(Acq=1, Rel=0\) \((\d+)\)")
+LOCK_REQ_VALUE = re.compile(r"Change_Value \[(\d+):(\d+)\]")
 # The BDs of each shim DMA channel (by direction; %d is the channel). The data channels share theirs.
 SHIM_BDS = {"mm2s": "kShimDataBds", "s2mm": "kShimDataBds", "control_mm2s": "kShimCtrl%dBds",
             "trace_s2mm": "kShimTraceBds"}
@@ -198,6 +210,7 @@ def build():
     check_device()
     rows = load()
     regs = {}  # (kind, name) -> offset
+    descs = {}  # (kind, name) -> description of the register
     fields = {}  # (kind, register, field) -> bits
     mems = {}  # (kind, name) -> (offset, description)
     for r in rows:
@@ -206,6 +219,7 @@ def build():
         kind = KIND[r["tile"]]
         if r["kind"] == "register":
             regs[(kind, r["#name"])] = int(r["address"], 16)
+            descs[(kind, r["#name"])] = r["description"]
         elif r["kind"] == "field":
             fields[(kind, r["parent"], r["#name"])] = r["bits"]
         elif r["kind"] == "memory":
@@ -304,6 +318,31 @@ def build():
             fail("shim channel %s %d: no BD list %s" % (d, n, name))
         chan_bds[(d, n)] = name
 
+    # --- lock requests: one RegArray per block of locks; the lock id is at the stride
+    lock_reqs = {}
+    req_bits = set()  # (acquire bit, value shift, value bits), the same in every kind
+    for cpp, kind, names in LOCK_REQUESTS:
+        blocks = arrays[LOCKS[kind]]
+        if len(blocks) != len(names):
+            fail("%s: %d lock blocks, %d lock request registers" % (kind, len(blocks), len(names)))
+        lock_reqs[cpp] = []
+        for (first, count, _, _), name in zip(blocks, names):
+            if (kind, name) not in regs:
+                fail("%s has no register %s" % (kind, name))
+            d = descs[(kind, name)]
+            mi, ma, mv = LOCK_REQ_ID.search(d), LOCK_REQ_ACQ.search(d), LOCK_REQ_VALUE.search(d)
+            if not (mi and ma and mv):
+                fail("%s %s: the description has no Lock_Id, Acq/nRel or Change_Value bits: %r" % (kind, name, d))
+            id_hi, id_lo = int(mi.group(1)), int(mi.group(2))
+            if count > 1 << (id_hi - id_lo + 1):
+                fail("%s %s: Lock_Id [%d:%d] cannot name %d locks" % (kind, name, id_hi, id_lo, count))
+            v_hi, v_lo = int(mv.group(1)), int(mv.group(2))
+            req_bits.add((int(ma.group(1)), v_lo, v_hi - v_lo + 1))
+            lock_reqs[cpp].append((first, count, regs[(kind, name)], 1 << id_lo))
+    if len(req_bits) != 1:
+        fail("the lock request bits differ between the kinds: %s" % req_bits)
+    req_acq, req_shift, req_bits = req_bits.pop()
+
     # --- write
     lines = []
     w = lines.append
@@ -359,6 +398,16 @@ def build():
     for cpp, kind, pat in ARRAYS:
         w("inline constexpr RegArray %s[] = {%s};  // %s %s" % (
             cpp, ", ".join("{%d, %d, 0x%06x, 0x%x}" % tuple(b) for b in arrays[cpp]), kind, pat))
+    w("/// Lock requests: a READ of the address of lock N asks for one change of lock N (ro registers;")
+    w("/// the read returns bit 0 = 1 if the request succeeded). Add to the address of the lock:")
+    w("/// kLockRequestAcquire for an acquire (else a release) and the signed change, two's complement,")
+    w("/// in kLockRequestValueBits bits at kLockRequestValueShift.")
+    for cpp, kind, names in LOCK_REQUESTS:
+        w("inline constexpr RegArray %s[] = {%s};  // %s %s" % (
+            cpp, ", ".join("{%d, %d, 0x%06x, 0x%x}" % b for b in lock_reqs[cpp]), kind, " ".join(names)))
+    w("inline constexpr uint32_t kLockRequestAcquire = 1u << %d;  // Acq/nRel" % req_acq)
+    w("inline constexpr unsigned kLockRequestValueShift = %d;  // Change_Value" % req_shift)
+    w("inline constexpr unsigned kLockRequestValueBits = %d;" % req_bits)
     w("")
     w("// --- 5. DMA channels ---")
     w("/// The direction of a shim DMA channel (the word of `aie.shim_dma_allocation`).")
@@ -396,14 +445,15 @@ def build():
     w("  std::span<const uint32_t> sw;       ///< kSw_<kind>")
     w("  std::span<const uint32_t> dma_ctrl; ///< kDmaCtrl_<kind>")
     w("  std::span<const RegArray> locks;    ///< k<Kind>Locks")
+    w("  std::span<const RegArray> lock_requests; ///< k<Kind>LockRequests")
     w("  Memory dm, pm;")
     w("};")
     w("inline constexpr KindInfo kKindInfo[] = {")
     for kind in KINDS:
         dm = memory.get((kind, "dm"), (0, 0))
         pm = memory.get((kind, "pm"), (0, 0))
-        w("    {kSw_%s, kDmaCtrl_%s, %s, {0x%06x, 0x%x}, {0x%06x, 0x%x}}," % (
-            kind, kind, LOCKS[kind], dm[0], dm[1], pm[0], pm[1]))
+        w("    {kSw_%s, kDmaCtrl_%s, %s, %s, {0x%06x, 0x%x}, {0x%06x, 0x%x}}," % (
+            kind, kind, LOCKS[kind], LOCK_REQUEST_OF[kind], dm[0], dm[1], pm[0], pm[1]))
     w("};")
     w("constexpr const KindInfo &info(Kind k) { return kKindInfo[(int)k]; }")
     w("")

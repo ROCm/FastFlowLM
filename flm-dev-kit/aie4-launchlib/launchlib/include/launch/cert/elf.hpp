@@ -74,7 +74,7 @@ inline std::string asm_group(const Program &p, const std::string &head, size_t &
         const std::string chn = std::format("{}_chn{}", p.name, next_chain++);
         chains += "  " + align + chn + ":\n";
         for (size_t i = 0; i < op.bds.size(); ++i) {
-          const DesSync::Bd &bd = op.bds[i];
+          const UcDmaBd &bd = op.bds[i];
           const std::string blk = std::format("{}_blk{}", p.name, next_block++);
           if (bd.patch_arg)
             std::format_to(out, "  APPLY_OFFSET_57        @{}, 1, {}\n", blk, *bd.patch_arg);
@@ -92,6 +92,9 @@ inline std::string asm_group(const Program &p, const std::string &head, size_t &
       },
       [&](const Read32 &op) { std::format_to(out, "  READ_32                $r{}, {:#010x}\n", op.reg, op.addr); },
       [&](const Write32D &op) { std::format_to(out, "  WRITE_32_D             {}, {:#010x}, {}\n", Write32D::kFlags, op.addr, op.reg); },
+      [&](const MaskPoll32 &op) {
+        std::format_to(out, "  MASK_POLL_32           {:#010x}, {:#010x}, {:#010x}\n", op.addr, op.mask, op.value);
+      },
   };
   for (size_t i = 0; i < p.jobs.size(); ++i) {
     std::format_to(out, "{}START_JOB {}\n", align, ++job);
