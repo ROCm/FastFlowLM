@@ -184,11 +184,12 @@ struct DesSync {
   }
 };
 
-// LATER (async copy, not used yet; aiebu isa-spec aie2ps):
+// NOT USED (async copy; measured slower than DES_SYNC, see writer.hpp;
+// aiebu isa-spec aie2ps):
 //   UC_DMA_WRITE_DES $rH, @chain (0x01)  give the chain to the DMA, do not wait.
 //   WAIT_UC_DMA $rH                      wait for that chain.
 // $rH is local to a job, like the $r<n> of READ_32: both ops must be in one
-// Bundle (aiecc AIECertVerify G-uchandle). Planned shape:
+// Bundle (aiecc AIECertVerify G-uchandle). Shape tried:
 //   struct Des       { uint32_t handle; std::vector<UcDmaBd> bds; };
 //   struct WaitUcDma { uint32_t handle; };
 /// REMOTE_BARRIER $rb<id>, mask: wait for the uCs of `mask` (bit G = uC G).

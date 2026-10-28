@@ -16,8 +16,8 @@
 //                                    size table of ops.hpp) is at most
 //                                    job_budget()
 //   V2    Program   v2_chains        a DesSync has 1..kUcdmaChainMax BDs, each
-//                                    of at least 1 word, at most
-//                                    kUcdmaChunkWords words in total
+//                                    of at least 1 word (V1 bounds the
+//                                    words: a chain is in one page)
 //   V3, V4          (the printed text: not checked; the ELF tests check
 //                    the decoded ops)
 //   V5    set       v5_barriers      a barrier has id 0..6 (rb0..rb6) and a
@@ -78,8 +78,7 @@ inline void v1_jobs(const Program &p) {
   }
 }
 
-/// V2: each DesSync has 1..kUcdmaChainMax BDs of at least 1 word, and at most
-/// kUcdmaChunkWords words in total.
+/// V2: each DesSync has 1..kUcdmaChainMax BDs of at least 1 word.
 inline void v2_chains(const Program &p) {
   for (size_t j = 0; j < p.jobs.size(); ++j)
     for (const Bundle &b : p.jobs[j].bundles)
@@ -90,15 +89,9 @@ inline void v2_chains(const Program &p) {
         if (d->bds.empty() || d->bds.size() > kUcdmaChainMax)
           fail(2, std::format("{}: job {}: a DES_SYNC has {} BDs (1..{})", p.name, j + 1, d->bds.size(),
                               kUcdmaChainMax));
-        size_t words = 0;
-        for (const UcDmaBd &bd : d->bds) {
+        for (const UcDmaBd &bd : d->bds)
           if (bd.words.empty())
             fail(2, std::format("{}: job {}: a BD has no word", p.name, j + 1));
-          words += bd.words.size();
-        }
-        if (words > kUcdmaChunkWords)
-          fail(2, std::format("{}: job {}: a DES_SYNC copies {} words (at most {})", p.name, j + 1, words,
-                              kUcdmaChunkWords));
       }
 }
 

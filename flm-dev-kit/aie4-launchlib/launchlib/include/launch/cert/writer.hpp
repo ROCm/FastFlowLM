@@ -34,18 +34,18 @@
 //                                              array address of its BD.
 //   WRITE_32 uses 12 B for each word. One copy by the DMA uses 20 B (op and BD)
 //   and 4 B for each word. For one copy, the DMA is smaller from 3 words.
-//   spread splits large copies and limits a chain to kUcdmaChainMax (8) BDs
-//   and kUcdmaChunkWords (1536) words. bundle does not split a copy: the
-//   consecutive copies of a bundle are one DES_SYNC.
+//   spread fills each page: a chain takes the room left in the page (at most
+//   kUcdmaChainMax BDs) and a large copy is split where the page ends (see
+//   chain()). bundle does not split a copy: the consecutive copies of a
+//   bundle are one DES_SYNC.
 //
-// LATER: DmaAsyncCopy  (not written yet)
+// NOT USED: UC_DMA_WRITE_DES (async)
 //   UC_DMA_WRITE_DES $rH starts a chain and does not wait; WAIT_UC_DMA $rH
-//   waits (ops.hpp LATER). $rH is local to a job, so both must be in one
-//   bundle(); spread() will throw on them. Plan: add
-//     struct DmaAsyncCopy { dst, words, patch_arg, handle };
-//     struct WaitDma      { handle };
-//   to Action. In bundle, consecutive DmaAsyncCopy of one handle become one
-//   Des op, as consecutive DmaSyncCopy become one DesSync.
+//   waits. Tried and removed (no op type in ops.hpp). MEASURED (vadd,
+//   vmul, vminus): chains in flight on handles $r0..$r<D-1>, D = 1..7, were
+//   2..4 us SLOWER per launch than DES_SYNC; D = 7 with 64 BDs per chain
+//   only matched it. Likely reason (not measured): the uC DMA runs one
+//   chain at a time, so async gains no overlap and adds the WAIT_UC_DMA ops.
 //
 // CALLERS  (kernel/pipeline.hpp, kernel/reset.hpp, transport/, rt/)
 //   Writers::spread   The start of the cores and shims, the tokens and waits
@@ -83,22 +83,17 @@
 
 namespace cert {
 
-/// Writer::spread (a chain of copies): the most words in one chain, and the most BDs in one
-/// chain. Both are library choices, not hardware limits.
-///
-/// kUcdmaChunkWords: 1536 words = 6 KiB. A BD and its data block must sit in
-///   the same page, so one chain must fit job_budget() (8144 B). One full
-///   chain is 4 + 8*16 + 1536*4 = 6276 B, which fits with room to spare.
-///   Nothing requires exactly 1536. The spec BD length range is
-///   [1, 32KiB-16] words (AIE4 ArchSpec v1.6, Table 8-7, p.394).
-/// kUcdmaChainMax: 8 is an arbitrary choice that stays under the limit of 16
-///   outstanding BDs per channel (§8.2.5, p.395). aiecc (AIENpuToCert.cpp)
-///   has no BD-count limit either; it splits only by bytes
-///   (cert_page_size = 8000, halving large block writes).
-///
-/// Changing these only changes how copies are grouped into chains.
-inline constexpr size_t kUcdmaChunkWords = 1536;
-inline constexpr size_t kUcdmaChainMax = 8;
+/// The most BDs in one chain (one DES_SYNC). A library choice: the DMA runs
+/// the BDs of a chain one after the other. Measured on the device (vadd,
+/// vmul, vminus, us per launch): 8 -> 64 BDs saves about 1 us on every
+/// launch (fewer DES_SYNC round trips); 16..128 are within noise, 256 is a
+/// little slower. aiecc (AIENpuToCert.cpp) has no BD-count limit; it splits
+/// only by bytes.
+inline constexpr size_t kUcdmaChainMax = 64;
+
+/// The fewest words that spread puts in a new chain on the room left in a
+/// page. Less room than that: the chain starts a new page instead.
+inline constexpr size_t kUcdmaMinFillWords = 64;
 
 /// One copy by the uC DMA, and the uC waits until it is done
 /// (uC_DMA_WRITE_DES_SYNC): `words` to the array address `dst`. With
@@ -112,12 +107,11 @@ struct DmaSyncCopy {
 };
 
 /// One action of spread and bundle: an inline op, or a DmaSyncCopy.
-/// LATER: + DmaAsyncCopy, WaitDma (see LATER at the top).
 using Action = std::variant<Write32, MaskWrite32, WaitTcts, Read32, Write32D, MaskPoll32, DmaSyncCopy>;
 
 /// Builds a Program. Each Bundle is given to append(), so it never crosses a
 /// page. append() does not split: a Bundle larger than a page throws. Only
-/// spread splits a copy, by kUcdmaChunkWords.
+/// spread splits a copy, where the page ends.
 ///
 /// Size in the page (N = words, k = BDs of one chain, p = patched BDs):
 ///   action               text                              data
@@ -212,41 +206,69 @@ private:
         a);
   }
 
+  /// Bytes left in the last job (job_budget() when it is empty).
+  size_t room() const {
+    if (prog_.jobs.empty() || prog_.jobs.back().bundles.empty())
+      return job_budget();
+    return job_budget() - std::min(job_budget(), prog_.jobs.back().bytes());
+  }
+
   /// Copy each of `copies`, in order. The uC waits until all are done.
-  /// Splits a copy into pieces of at most kUcdmaChunkWords, then puts the
-  /// pieces in chains of at most kUcdmaChainMax BDs and kUcdmaChunkWords words
-  /// (one DES_SYNC each, one Bundle each). A patched copy stays whole: the
+  /// Page fill: each chain (one DES_SYNC, one Bundle) takes the room left in
+  /// the current job, so a page holds as many words as it can and the
+  /// launch has fewer pages and fewer DES_SYNC. A chain ends when it has
+  /// kUcdmaChainMax BDs or the page is full; a copy is split where the page
+  /// ends. A new chain on less room than kUcdmaMinFillWords (or than a whole
+  /// patched copy) starts a new job instead. A patched copy stays whole: the
   /// patch is at a fixed place in the BD, so a piece of it cannot be patched.
   ///
-  /// A BD joins the current chain when the chain still has room (fewer DES_SYNC
-  /// ops), else it starts a new chain.
-  /// Example: copies of 9 (patched), 4000 and 20 words give 4 chains:
-  ///   [9]  [1536]  [1536]  [928, 20]
-  /// 9 + 1536 > 1536, so the first 1536 piece starts a new chain. 928 + 20
-  /// fits, so the 20 joins the 928.
+  /// Example: three copies, A = 9 words (patched), B = 4000, C = 20, start
+  /// on an empty job. A job holds 8144 B. Costs: DES_SYNC 4 B, each BD 16 B,
+  /// APPLY_OFFSET_57 8 B, each word 4 B. Result: 2 chains (test_cert "fill").
+  ///   job 1, chain 1: BDs [A 9, B 2016]
+  ///     4 + (16 + 8 + 4 * 9) + (16 + 4 * 2016) = 8144 B: the job is full.
+  ///     2016 is the most words of B that fit after A, so B is split there.
+  ///   job 2, chain 2: BDs [B 1984 (the rest of B), C 20]
+  ///     4 + (16 + 4 * 1984) + (16 + 4 * 20) = 8052 B.
+  /// Without page fill, B alone would need its own chains and pages.
+  /// Measured on the device against fixed 1536-word chains of 8 BDs: up to
+  /// 4 us less per launch for the ucdma transport (vadd 33.9 -> 30.4 us).
   void chain(const std::vector<DmaSyncCopy> &copies) {
-    DesSync chain; // the BDs of the next DES_SYNC
-    size_t words = 0; // the words of these BDs
-    // Give `chain` to the job as one DES_SYNC, then start an empty chain.
+    const size_t des = op_size(Opcode::uc_dma_write_des_sync);
+    const size_t patch = op_size(Opcode::apply_offset_57);
+    DesSync chain;
+    size_t used = 0, limit = 0; // bytes of chain, its byte limit
     auto flush = [&] {
       if (chain.bds.empty())
         return;
       put({{std::move(chain)}});
       chain = {};
-      words = 0;
+    };
+    // Start a chain that can take `need` bytes (one BD and its words).
+    auto start = [&](size_t need) {
+      limit = room();
+      if (limit < des + need)
+        limit = job_budget();
+      used = des;
     };
     for (const DmaSyncCopy &c : copies) {
-      // Piece size: kUcdmaChunkWords, or the whole copy when it is patched.
-      const size_t step = c.patch_arg ? c.words.size() : kUcdmaChunkWords;
-      for (size_t at = 0; at < c.words.size(); at += step) {
-        const size_t n = std::min(step, c.words.size() - at);
-        // No room in the chain for one more BD or for n more words.
-        if (chain.bds.size() == kUcdmaChainMax || words + n > kUcdmaChunkWords)
+      for (size_t at = 0; at < c.words.size();) {
+        const size_t left = c.words.size() - at;
+        const size_t pbytes = c.patch_arg ? patch : 0;
+        // The smallest BD we accept now: the whole patched copy, else
+        // min(left, kUcdmaMinFillWords) words.
+        const size_t min_n = c.patch_arg ? left : std::min(left, kUcdmaMinFillWords);
+        const size_t min_need = UcDmaBd::kSize + pbytes + 4 * min_n;
+        if (!chain.bds.empty() && (chain.bds.size() == kUcdmaChainMax || used + min_need > limit))
           flush();
-        // One BD: piece [at, at + n) of the copy, to dst + 4 * at.
+        if (chain.bds.empty())
+          start(min_need);
+        // A patched copy that is larger than a job: append() throws.
+        const size_t n = c.patch_arg ? left : std::min(left, (limit - used - UcDmaBd::kSize) / 4);
         chain.bds.push_back({c.dst + (uint32_t)(sizeof(uint32_t) * at),
                              {c.words.begin() + at, c.words.begin() + at + n}, c.patch_arg});
-        words += n;
+        used += UcDmaBd::kSize + pbytes + 4 * n;
+        at += n;
       }
     }
     flush();

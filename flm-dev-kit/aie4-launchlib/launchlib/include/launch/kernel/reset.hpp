@@ -24,49 +24,56 @@
 //                  kernel must follow a kernel of `prev`.
 //
 //   HOW they are written  the same for every scope (`reset_part`). Each
-//   stage function returns its copies (`Stage`, one copy per run of
-//   consecutive registers) for the whole array; `cert::Writers::spread`
-//   splits each stage by uC (`cert::UcSplit::all: uC 2*col the
-//   core tiles, uC 2*col+1 the mem and shim tiles of column col, all in
-//   parallel; UcSplit::uc_<g> and per_column also work). A tile stays on one uC,
-//   so its stages keep their order without a barrier. Every stage is uC-DMA,
-//   one chain call per stage and uC. A DES_SYNC ends each call, and
-//   the uC-DMA signals a task done only when every write has its response
-//   (SPEC 8.2.5, p.395), so a stage has landed before the next one starts: no
-//   extra wait is needed. The order of the stages matters (DMA reset then
-//   clear; the PC write after the release, with stages between); only the
-//   split over the uCs is free:
+//   stage function returns its writes (`RegWrites`, address -> value) for
+//   the whole array. The stages are put in three groups (`reset_groups`);
+//   the stages of one group are merged into one sorted list (`merge`: an
+//   address in one stage only), then cut into blocks of consecutive
+//   registers (`contiguous_runs`; a block of 1 is a single write).
+//   `cert::Writers::spread` splits each group by uC (`cert::UcSplit::all`:
+//   uC 2*col the core tiles, uC 2*col+1 the mem and shim tiles of column
+//   col, all in parallel; UcSplit::uc_<g> and per_column also work). A tile
+//   stays on one uC, so its groups keep their order without a barrier. Every
+//   group is uC-DMA, one chain call per group and uC. A DES_SYNC ends each
+//   call, and the uC-DMA signals a task done only when every write has its
+//   response (SPEC 8.2.5, p.395), so a group has landed before the next one
+//   starts. Inside a group the writes have NO order (many BDs, many
+//   outstanding writes), so two writes that must be ordered go in two groups:
 //
-//     1 `reset_cores`     Core_Control = 2 (reset).
-//     B1                  barrier rb0: every core of the array is in reset
-//                          before any uC changes routes and DMAs (a stream
-//                          can cross columns; SPEC p.283: a core in reset
-//                          puts no stream data).
-//     2 `disable_cores`   Core_Control = 0 (release; Enable = 0, the core
+//   G1  1 `reset_cores`   Core_Control = 2 (reset).
+//       3a `reset_dma`    DMA_<dir>_<n>_Ctrl = 2 (Reset). Shim channels are
+//                          not reset: the runtime sequence drives them.
+//   B1                    barrier rb0: every core of the array is in reset
+//                          before any uC changes routes (a stream can cross
+//                          columns; SPEC p.283: a core in reset puts no
+//                          stream data).
+//   G2  2 `disable_cores` Core_Control = 0 (release; Enable = 0, the core
 //                          stays paused).
-//     3 `reset_dma`, `clear_dma`  DMA_<dir>_<n>_Ctrl = 2 (Reset), then = 0. A full
-//                          word: the other fields (FoT_Mode, Controller_ID,
-//                          Enable_Out_of_Order) go back to their reset value
-//                          0 (registers.tsv); no init CDO writes them
-//                          (formats/package.hpp). Shim channels are not reset:
-//                          the runtime sequence drives them.
-//     4 `reset_switches`  each switch register: the value of `run`, or 0 (one
-//                          copy per run of consecutive registers). The reset
-//                          value of every routing register is 0
+//       3b `clear_dma`    DMA_<dir>_<n>_Ctrl = 0, after the reset of G1. A
+//                          full word: the other fields (FoT_Mode,
+//                          Controller_ID, Enable_Out_of_Order) go back to
+//                          their reset value 0 (registers.tsv); no init CDO
+//                          writes them (formats/package.hpp).
+//       4 `reset_switches` each switch register: the value of `run`, or 0.
+//                          The reset value of every routing register is 0
 //                          (registers.tsv), and 0 disables the port (bit 31)
 //                          and the slot (bit 8). A warm kernel skips a
 //                          register that `prev` already set to the same value.
-//     5 `set_core_pc`     Core_PC = 0x4000 for each core of `run` if it runs
-//                          from bank 1. Stages 3 and 4 are between the
-//                          release and the PC write (SPEC 5.13.2.2: a PC write
-//                          right after the release can be lost). A write of 0
-//                          to Core_PC hangs the launch (MEASURED), so bank 0
-//                          writes none.
-//     6 `enable_processor_bus`  Core_Processor_Bus = 1 for each core of
-//                          `run`: a core takes control packets and uC writes
-//                          only with it (MEASURED; the init CDO writes the
-//                          same 1, formats/package.hpp checks it).
-//     B2                  barrier rb1: every uC is done before uC 0 goes
+//   G3  5 `set_core_pc`   Core_PC = 0x4000 for each core of `run` if it runs
+//                          from bank 1. It must land after the release (G2):
+//                          in one group with it, the PC write (0x95540 sorts
+//                          before Core_Control 0xA3000) can land while the
+//                          core is in reset (probably lost); the bank-1 kernel
+//                          (cold_vadd_b0_prep_vmul) then times out (MEASURED).
+//                          SPEC 5.13.2.2 also says a PC write right after the
+//                          release can be lost: the rest of G2 and its
+//                          DES_SYNC are between. A write of 0 to Core_PC
+//                          hangs the launch (MEASURED), so bank 0 writes none.
+//       6 `enable_processor_bus`  Core_Processor_Bus = 1 for each core of
+//                          `run`, after the release: a core takes control
+//                          packets and uC writes only with it (MEASURED; the
+//                          init CDO writes the same 1, formats/package.hpp
+//                          checks it).
+//   B2                    barrier rb1: every uC is done before uC 0 goes
 //                          on (load and sequence: they stay on uC 0).
 //
 //   The barriers hold every uC of the split (none for UcSplit::uc_<g>).
@@ -88,6 +95,8 @@
 #include "launch/hw/tile.hpp"
 
 #include <cstdint>
+#include <format>
+#include <initializer_list>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -169,7 +178,10 @@ inline ResetTargets reset_targets(ResetScope scope, const KernelContext &k) {
 
 // --- How they are written --------------------------------------------------
 
-/// The writes of one stage: one copy per run of consecutive registers.
+/// The writes of one stage: address -> value, sorted, each address once.
+using RegWrites = std::map<uint32_t, uint32_t>;
+
+/// The copies of one group: one copy per run of consecutive registers.
 using Stage = std::vector<cert::DmaSyncCopy>;
 
 /// The cores of `run` that have a program.
@@ -184,7 +196,7 @@ inline std::vector<CoreTile> run_cores(const KernelContext &k) {
 /// address -> value, to one copy per run of consecutive words. Only real
 /// registers are written: a hole in the register table ends a run, so a run
 /// never leaves its tile.
-inline Stage contiguous_runs(const std::map<uint32_t, uint32_t> &av) {
+inline Stage contiguous_runs(const RegWrites &av) {
   Stage runs;
   for (const auto &[a, v] : av) {
     if (runs.empty() || runs.back().dst + 4 * runs.back().words.size() != a)
@@ -196,36 +208,48 @@ inline Stage contiguous_runs(const std::map<uint32_t, uint32_t> &av) {
 
 /// `value` at each address of `addrs`.
 template <class Addrs>
-inline Stage fill(const Addrs &addrs, uint32_t value) {
-  std::map<uint32_t, uint32_t> av;
+inline RegWrites fill(const Addrs &addrs, uint32_t value) {
+  RegWrites av;
   for (uint32_t a : addrs)
     av[a] = value;
-  return contiguous_runs(av);
+  return av;
+}
+
+/// The writes of the stages of one group, as one sorted list. The writes of a
+/// group have no order among them (one uC-DMA chain, see the top of this
+/// file), so an address may be in one stage only.
+inline RegWrites merge(std::initializer_list<RegWrites> stages) {
+  RegWrites out;
+  for (const RegWrites &st : stages)
+    for (const auto &[a, v] : st)
+      if (!out.emplace(a, v).second)
+        throw std::logic_error(std::format("reset: two stages of one group write 0x{:08x}", a));
+  return out;
 }
 
 /// Stage 1: reset the cores.
-inline Stage reset_cores(const ResetTargets &t) { return fill(t.core_ctrl, hw::kCoreControlReset); }
+inline RegWrites reset_cores(const ResetTargets &t) { return fill(t.core_ctrl, hw::kCoreControlReset); }
 
 /// Stage 2: release the cores (paused).
-inline Stage disable_cores(const ResetTargets &t) { return fill(t.core_ctrl, 0x0);  }
+inline RegWrites disable_cores(const ResetTargets &t) { return fill(t.core_ctrl, 0x0); }
 
 /// Stage 3a: reset the array DMA channels (Reset = 1).
-inline Stage reset_dma(const ResetTargets &t) { return fill(t.dma_ctrl, hw::kDmaCtrlReset); }
+inline RegWrites reset_dma(const ResetTargets &t) { return fill(t.dma_ctrl, hw::kDmaCtrlReset); }
 
 /// Stage 3b: then all fields 0.
-inline Stage clear_dma(const ResetTargets &t) { return fill(t.dma_ctrl, 0x0); }
+inline RegWrites clear_dma(const ResetTargets &t) { return fill(t.dma_ctrl, 0x0); }
 
 /// Stage 4: each switch register gets the value of `run`, or 0. A warm kernel
 /// runs just after `prev` (the contract of the chain), so a register that
 /// `prev` routes to the same value is left out. (The switch writes are most of
 /// the reset part. MEASURED, 3 columns: 215..349 of 551..623 registers change.)
-inline Stage reset_switches(const KernelContext &k, const ResetTargets &t) {
+inline RegWrites reset_switches(const KernelContext &k, const ResetTargets &t) {
   std::map<uint32_t, uint32_t> own; // the switch values of `run`, from all its tiles
   for_each_init(k.run, [&](const TileInit &i) { own.insert(i.sw.begin(), i.sw.end()); });
   std::map<uint32_t, uint32_t> before; // the switch values that `prev` wrote (warm only)
   if (k.prev)
     for_each_init(*k.prev, [&](const TileInit &i) { before.insert(i.sw.begin(), i.sw.end()); });
-  std::map<uint32_t, uint32_t> out;
+  RegWrites out;
   for (uint32_t a : t.sw) {
     const auto it = own.find(a);
     const uint32_t v = it == own.end() ? 0 : it->second;
@@ -234,11 +258,11 @@ inline Stage reset_switches(const KernelContext &k, const ResetTargets &t) {
       continue;
     out[a] = v;
   }
-  return contiguous_runs(out);
+  return out;
 }
 
 /// Stage 5: Core_PC = kBank1PmBase (0x4000) for the cores of `run`, if `run` runs from bank 1.
-inline Stage set_core_pc(const KernelContext &k) {
+inline RegWrites set_core_pc(const KernelContext &k) {
   if (!k.c.run.bank)
     return {};
   std::vector<uint32_t> pcs;
@@ -249,31 +273,39 @@ inline Stage set_core_pc(const KernelContext &k) {
 
 /// Stage 6: Core_Processor_Bus = 1 for the cores of `run`. It does not depend
 /// on the scope: only `run` is enabled.
-inline Stage enable_processor_bus(const KernelContext &k) {
+inline RegWrites enable_processor_bus(const KernelContext &k) {
   std::vector<uint32_t> buses;
   for (const CoreTile &c : run_cores(k))
     buses.push_back(c.core_processor_bus());
   return fill(buses, 1);
 }
 
-/// The reset part: stage 1, barrier rb0, stages 2..6, barrier rb1 (see the
-/// top of this file). It writes the routes and Core_Processor_Bus before the
-/// load part: the packets transport needs them to reach a tile.
-/// Each stage is split over the uCs by Writers::spread (`s`); the
-/// barriers hold every uC of `s` (none for UcSplit::uc_<g>). ResetScope::none
-/// writes nothing.
+/// The groups of the reset part, in order (see the top of this file). Each
+/// group is the sorted writes of its stages; `reset_part` cuts it into blocks.
+inline std::vector<RegWrites> reset_groups(const KernelContext &k, const ResetTargets &t) {
+  return {
+      merge({reset_cores(t), reset_dma(t)}),                                    // G1 (then rb0)
+      merge({disable_cores(t), clear_dma(t), reset_switches(k, t)}),            // G2
+      merge({set_core_pc(k), enable_processor_bus(k)}),                         // G3 (then rb1)
+  };
+}
+
+/// The reset part: G1, barrier rb0, G2, G3, barrier rb1 (see the top of this
+/// file). It writes the routes and Core_Processor_Bus before the load part:
+/// the packets transport needs them to reach a tile. Each group is cut into
+/// blocks of consecutive registers (`contiguous_runs`) and split over the uCs
+/// by Writers::spread (`s`); the barriers hold every uC of `s` (none for
+/// UcSplit::uc_<g>). ResetScope::none writes nothing.
 inline void reset_part(KernelContext &k, ResetScope scope, cert::UcSplit s = cert::UcSplit::all) {
   if (scope == ResetScope::none)
     return;
   const ResetTargets t = reset_targets(scope, k);
-  k.w.spread(s, reset_cores(t)); // 1
-  k.w.barrier(cert::Barrier::rb0, s); // B1
-  for (const Stage &st : {disable_cores(t), reset_dma(t),
-                    clear_dma(t),
-                    reset_switches(k, t), set_core_pc(k),
-                          enable_processor_bus(k)}) // 2..6
-    k.w.spread(s, st);
-  k.w.barrier(cert::Barrier::rb1, s); // B2
+  const std::vector<RegWrites> g = reset_groups(k, t);
+  k.w.spread(s, contiguous_runs(g[0])); // G1
+  k.w.barrier(cert::Barrier::rb0, s);   // B1
+  k.w.spread(s, contiguous_runs(g[1])); // G2
+  k.w.spread(s, contiguous_runs(g[2])); // G3
+  k.w.barrier(cert::Barrier::rb1, s);   // B2
 }
 
 } // namespace launch::detail

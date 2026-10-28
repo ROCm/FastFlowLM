@@ -85,19 +85,19 @@ static void test_verify() {
       q.jobs[0].bundles.push_back(writes(1));
     CHECK(fails(1, [&] { verify(q); }), "V1: job of %zu bytes passed", q.jobs[0].bytes());
   }
-  // V2: 0 BDs, 9 BDs, a BD of 0 words, 1537 words.
+  // V2: 0 BDs, kUcdmaChainMax + 1 BDs, a BD of 0 words; a full page of words passes.
   {
     const auto one = [](DesSync d) { return Program{"t", {Job{{Bundle{{std::move(d)}}}}}}; };
     CHECK(fails(2, [&] { verify(one(DesSync{})); }), "V2: 0 BDs passed");
-    DesSync nine;
-    for (int i = 0; i < 9; ++i)
-      nine.bds.push_back(UcDmaBd{0, {1}, {}});
-    CHECK(fails(2, [&] { verify(one(nine)); }), "V2: 9 BDs passed");
+    DesSync many;
+    for (size_t i = 0; i < kUcdmaChainMax + 1; ++i)
+      many.bds.push_back(UcDmaBd{0, {1}, {}});
+    CHECK(fails(2, [&] { verify(one(many)); }), "V2: kUcdmaChainMax + 1 BDs passed");
+    many.bds.pop_back();
+    CHECK(!fails(2, [&] { verify(one(many)); }), "V2: kUcdmaChainMax BDs failed");
     CHECK(fails(2, [&] { verify(one(DesSync{{UcDmaBd{0, {}, {}}}})); }), "V2: 0 words passed");
-    CHECK(fails(2, [&] { verify(one(DesSync{{UcDmaBd{0, std::vector<uint32_t>(1537, 0), {}}}})); }),
-          "V2: 1537 words passed");
-    CHECK(!fails(2, [&] { verify(one(DesSync{{UcDmaBd{0, std::vector<uint32_t>(1536, 0), {}}}})); }),
-          "V2: 1536 words failed");
+    CHECK(!fails(2, [&] { verify(one(DesSync{{UcDmaBd{0, std::vector<uint32_t>(2031, 0), {}}}})); }),
+          "V2: 2031 words failed");
   }
   // V8: WRITE_32_D needs a READ_32 of its register before it, in its Bundle; registers 0..7.
   {
@@ -301,10 +301,52 @@ static void test_multi_uc() {
           "mixed bundle: wrong ops");
     CHECK(!fails(8, [&] { verify(sv.uc[0]); }), "mixed bundle: V8 failed");
     Writers t("x");
-    std::vector<Action> nine;
-    for (int i = 0; i < 9; ++i)
-      nine.push_back(DmaSyncCopy{0x100, {1}});
-    throws<std::length_error>("bundle: 9 copies", [&] { t.bundle(UcSplit::uc_0, nine); });
+    std::vector<Action> many;
+    for (size_t i = 0; i < kUcdmaChainMax + 1; ++i)
+      many.push_back(DmaSyncCopy{0x100, {1}});
+    throws<std::length_error>("bundle: kUcdmaChainMax + 1 copies", [&] { t.bundle(UcSplit::uc_0, many); });
+  }
+  // spread page fill (the example of Writer::chain): copies of 9 (patched),
+  // 4000 and 20 words give [9, 2016] in job 1 and [1984, 20] in job 2.
+  {
+    const auto shape = [](const ProgramSet &s) {
+      std::vector<std::vector<size_t>> out; // one entry per DES_SYNC: its BD sizes
+      for (const Job &j : s.uc[0].jobs)
+        for (const Bundle &b : j.bundles)
+          for (const Op &op : b.ops)
+            if (const auto *d = std::get_if<DesSync>(&op)) {
+              out.emplace_back();
+              for (const UcDmaBd &bd : d->bds)
+                out.back().push_back(bd.words.size());
+            }
+      return out;
+    };
+    Writers w("f");
+    w.spread(UcSplit::uc_0, {DmaSyncCopy{0x100, std::vector<uint32_t>(9, 1), 3},
+                             DmaSyncCopy{0x1000, std::vector<uint32_t>(4000, 2)},
+                             DmaSyncCopy{0x9000, std::vector<uint32_t>(20, 3)}});
+    const ProgramSet s = w.finish();
+    CHECK(s.uc[0].jobs.size() == 2 && s.uc[0].jobs[0].bytes() == job_budget() && s.uc[0].jobs[1].bytes() == 8052,
+          "fill: jobs wrong");
+    CHECK((shape(s) == std::vector<std::vector<size_t>>{{9, 2016}, {1984, 20}}), "fill: chains wrong");
+    const auto &d1 = std::get<DesSync>(s.uc[0].jobs[1].bundles[0].ops[0]).bds;
+    CHECK(d1[0].dst == 0x1000 + 4 * 2016 && d1[0].words[0] == 2, "fill: split piece dst wrong");
+    CHECK(!error_of<std::runtime_error>([&] { verify(s); }), "fill: verify failed");
+    // After WRITE_32s: less than kUcdmaMinFillWords of room starts a new job;
+    // more room is filled.
+    Writers t("f");
+    for (int i = 0; i < 676; ++i) // 676 * 12 = 8112 B: 32 B left
+      t.spread(UcSplit::uc_0, {Write32{0x10, (uint32_t)i}});
+    t.spread(UcSplit::uc_0, {DmaSyncCopy{0x1000, std::vector<uint32_t>(100, 0)}});
+    const ProgramSet st = t.finish();
+    CHECK(st.uc[0].jobs.size() == 2 && shape(st) == std::vector<std::vector<size_t>>{{100}}, "fill: small room used");
+    Writers u("f");
+    for (int i = 0; i < 600; ++i) // 7200 B: 944 B left = 231 words after DES_SYNC and BD
+      u.spread(UcSplit::uc_0, {Write32{0x10, (uint32_t)i}});
+    u.spread(UcSplit::uc_0, {DmaSyncCopy{0x1000, std::vector<uint32_t>(1000, 0)}});
+    const ProgramSet su = u.finish();
+    CHECK(su.uc[0].jobs.size() == 2 && (shape(su) == std::vector<std::vector<size_t>>{{231}, {769}}),
+          "fill: room not filled");
   }
 }
 

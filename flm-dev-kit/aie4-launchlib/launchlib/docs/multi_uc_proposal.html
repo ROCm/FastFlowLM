@@ -136,7 +136,7 @@ ISA: <code>mlir-aie/third_party/aiebu/specification/aie2ps/isa-spec.md</code>. O
   <div class="page"><div class="lbl">page 0</div><div class="row"><div class="bx">W</div><div class="bx">W</div><div class="bx data">6 KiB</div></div></div>
   <div class="page"><div class="lbl">page 1 (capacity)</div><div class="row"><div class="bx data">9 w, patch</div><div class="bx">WAIT_TCTS</div></div></div>
 </div>
-<p class="muted"><code>job_budget()</code> = 8192 − header 16 − START_JOB − END_JOB − EOF − fill 16. <code>Writer::ucdma</code> splits a large copy: at most <code>kUcdmaChainMax</code> (8) BDs and <code>kUcdmaChunkWords</code> (1536) words per chain. A patched copy stays whole. Both limits are library choices, not hardware limits.</p>
+<p class="muted"><code>job_budget()</code> = 8192 − header 16 − START_JOB − END_JOB − EOF − fill 16. <code>Writer::chain</code> fills each page: a copy takes the room left in the current job and goes on in the next one. A chain has at most <code>kUcdmaChainMax</code> (64) BDs. A new job is started when less than <code>kUcdmaMinFillWords</code> (64) words fit. A patched copy stays whole. These limits are library choices, not hardware limits.</p>
 <div class="card warn"><b>Assumption A1</b>: on one uC, the job of page <i>n+1</i> starts only after the job of page <i>n</i> ends. So a page border keeps the order. The ISA does not say this (Q4). All device runs agree.</div>
 </section>
 
