@@ -23,8 +23,8 @@
 // A reset, cold or chain_start kernel resets the whole array, so it can follow
 // any kernel; cold and chain_start then load their app. A warm kernel resets
 // only what `prev` and its own app use, so the host must launch it right after
-// a kernel of `prev`. A warm_no_pm_load kernel runs only the runtime
-// sequence of the app that is in the array. The design is:
+// a kernel of `prev`. A rerun kernel runs only the runtime sequence of the
+// app that is in the array. The design is:
 //
 //   kernel/pipeline.hpp  `KernelPipeline::build_kernel`: the parts of a kernel, in a
 //                        fixed order; `recipe` (a table) says which parts each kind has

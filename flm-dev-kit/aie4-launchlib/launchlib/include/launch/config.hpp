@@ -12,7 +12,7 @@
 // structure with two ways in:
 //
 //   * C++: fill the structure with `reset()`, `cold()`, `chain_start()`, `warm()`,
-//     `warm_no_pm_load()`, `cycle()`;
+//     `rerun()`, `cycle()`;
 //   * JSON: `config_from_json(text)` makes the same structure.
 //     `config_to_json()` writes it back.
 //
@@ -26,7 +26,7 @@
 //       { "kind": "chain_start", "run": {"app": "vadd", "bank": 0},
 //                                "next": {"app": "vmul", "bank": 1} },
 //       { "kind": "warm",        "prev": "vadd", "run": {...}, "next": {...}, "name": "x" },
-//       { "kind": "warm_no_pm_load", "app": "vmul" } ] }
+//       { "kind": "rerun",       "app": "vmul" } ] }
 //
 // `package_dir` and `transport` ("packets", the default, or "ucdma") are
 // optional. An entry may have a `name`; it replaces the default name.
@@ -34,12 +34,12 @@
 // One entry is one kernel of the ELF. The parts of each kind are its recipe
 // (kernel/pipeline.hpp, `recipe`):
 //
-//   kind             reset scope        PM of `run`               PM of `next`  default name
-//   reset            whole array        -                         -             reset
-//   cold             whole array        loaded (bank 0)           not written   cold_<app>
-//   chain_start      whole array        loaded                    written       cold_<run>_b<bank>_prep_<next>
-//   warm             used by prev, run  not loaded (in its bank)  written       <prev>_then_<run>_b<bank>_prep_<next>
-//   warm_no_pm_load  no reset           not loaded, no state      not written   rerun_<app>
+//   kind         reset scope        PM of `run`               PM of `next`  default name
+//   reset        whole array        -                         -             reset
+//   cold         whole array        loaded (bank 0)           not written   cold_<app>
+//   chain_start  whole array        loaded                    written       cold_<run>_b<bank>_prep_<next>
+//   warm         used by prev, run  not loaded (in its bank)  written       <prev>_then_<run>_b<bank>_prep_<next>
+//   rerun        no reset           not loaded, no state      not written   rerun_<app>
 //
 // Bank 0 is PM base 0x0000. Bank 1 is 0x4000. `run.bank` and `next.bank` differ.
 //
@@ -50,8 +50,8 @@
 // The host must keep that order. A warm kernel resets and clears what `prev`
 // and `run` use (kernel/reset.hpp).
 //
-// `warm_no_pm_load` runs only the runtime sequence of `app`. The cores of
-// `app` must still run from the kernel before it; nothing is reset or written.
+// `rerun` runs only the runtime sequence of `app`. The cores of `app` must
+// still run from the kernel before it; nothing is reset or written.
 //
 //===----------------------------------------------------------------------===//
 
@@ -83,7 +83,7 @@ struct AppBank {
 
 /// One entry of the list: one kernel.
 struct Config {
-  enum class Kind { reset, cold, chain_start, warm, warm_no_pm_load };
+  enum class Kind { reset, cold, chain_start, warm, rerun };
   Kind kind = Kind::cold;
   AppBank run;                 ///< the app that this kernel runs (empty for reset)
   std::optional<AppBank> next; ///< the app whose PM this kernel writes
@@ -108,7 +108,7 @@ inline std::string default_name(const Config &c) {
   switch (c.kind) {
   case Config::Kind::reset:
     return "reset";
-  case Config::Kind::warm_no_pm_load:
+  case Config::Kind::rerun:
     return "rerun_" + c.run.app;
   case Config::Kind::cold:
     return "cold_" + c.run.app;
@@ -129,9 +129,9 @@ inline Config reset(const std::string &name = "") {
 }
 
 /// Run only the runtime sequence of `app` again (no reset, no state, no PM).
-inline Config warm_no_pm_load(const std::string &app, const std::string &name = "") {
+inline Config rerun(const std::string &app, const std::string &name = "") {
   Config c;
-  c.kind = Config::Kind::warm_no_pm_load;
+  c.kind = Config::Kind::rerun;
   c.run = {app, 0};
   c.name = name.empty() ? default_name(c) : name;
   return c;
@@ -213,9 +213,9 @@ inline void validate(const ConfigList &list) {
       continue;
     }
     bank_ok(c.run);
-    if (c.kind == Config::Kind::warm_no_pm_load) {
+    if (c.kind == Config::Kind::rerun) {
       if (c.next || !c.prev.empty())
-        err("a warm_no_pm_load kernel has no next app and no previous app");
+        err("a rerun kernel has no next app and no previous app");
       continue;
     }
     if (c.kind == Config::Kind::cold) {
@@ -312,10 +312,10 @@ inline ConfigList config_from_json(const std::string &text) {
       if (e.contains("app") || e.contains("run") || e.contains("next"))
         fail("a reset kernel has no app");
       out.configs.push_back(reset(name));
-    } else if (kind == "warm_no_pm_load") {
+    } else if (kind == "rerun") {
       if (e.contains("run") || e.contains("next"))
-        fail("a warm_no_pm_load kernel has only 'app'");
-      out.configs.push_back(warm_no_pm_load(str_of(e, "app"), name));
+        fail("a rerun kernel has only 'app'");
+      out.configs.push_back(rerun(str_of(e, "app"), name));
     } else if (kind == "cold") {
       out.configs.push_back(cold(str_of(e, "app"), name));
     } else if (kind == "chain_start") {
@@ -326,7 +326,7 @@ inline ConfigList config_from_json(const std::string &text) {
       const AppBank run = app_bank("run"), next = app_bank("next");
       out.configs.push_back(warm(prev, run, next, name));
     } else {
-      fail("kind '" + kind + "' is not reset, cold, chain_start, warm or warm_no_pm_load");
+      fail("kind '" + kind + "' is not reset, cold, chain_start, warm or rerun");
     }
   }
   validate(out);
@@ -348,8 +348,8 @@ inline std::string config_to_json(const ConfigList &list) {
       e["kind"] = "reset";
       break;
     case Config::Kind::cold:
-    case Config::Kind::warm_no_pm_load:
-      e["kind"] = c.kind == Config::Kind::cold ? "cold" : "warm_no_pm_load";
+    case Config::Kind::rerun:
+      e["kind"] = c.kind == Config::Kind::cold ? "cold" : "rerun";
       e["app"] = c.run.app;
       break;
     case Config::Kind::chain_start:

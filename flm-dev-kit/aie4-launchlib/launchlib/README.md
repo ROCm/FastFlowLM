@@ -139,7 +139,7 @@ flowchart TD
 | `kernel/pipeline.hpp` | Context of the strategy | `Recipe`, `recipe(kind)` (the table of section 4), `KernelPipeline::build_kernel` (the parts in a fixed order), `run_sequence`. |
 | `kernel/context.hpp` | Shared data | `Apps`, `KernelContext` (the one argument of a part: the Writer, the entry, and the packages `run`, `next`, `prev`, found once by name). |
 | `kernel/reset.hpp` | Reset part | `ResetTargets`; WHICH registers (`ResetScope`: `none`, `whole_array`, `used_by`; `reset_targets`); HOW (`reset_part`: five stages `reset_cores`, `disable_cores`, `reset_dma`, `reset_switches`, `enable_processor_bus`; the switches go by uC-DMA: `switch_values`, `contiguous_runs`, `cert::Writers::spread`). The same for every transport; `pipeline.hpp` calls it. |
-| `config.hpp` | Input | `ConfigList`, `Config`, `AppBank`, `Transport`. The functions `reset()`, `cold()`, `chain_start()`, `warm()`, `warm_no_pm_load()`, `cycle()`, `validate()`, and the JSON form `config_from_json()`, `config_to_json()`. This is the only file that includes nlohmann. |
+| `config.hpp` | Input | `ConfigList`, `Config`, `AppBank`, `Transport`. The functions `reset()`, `cold()`, `chain_start()`, `warm()`, `rerun()`, `cycle()`, `validate()`, and the JSON form `config_from_json()`, `config_to_json()`. This is the only file that includes nlohmann. |
 | `transport/strategy.hpp` | Strategy (interface) | `TransportStrategy` (lives for one `build()`: `load`, `write_next_pm`, `wait_next_pm` (by default does nothing), `packet_buffer`). `PacketBuffer`. The header gives the order of the calls. |
 | `transport/packets_strategy.hpp` | Strategy | Load with control packets, answers and a barrier. |
 | `transport/ucdma_strategy.hpp` | Strategy | Load with uC-DMA chains. |
@@ -265,7 +265,7 @@ One configuration gives one kernel. In `chain_start` and `warm`, `run.bank` and 
 | `cold` (`app`, bank 0) | Loaded | Not written | `cold_<app>` |
 | `chain_start` (`run`, `next`) | Loaded | Written | `cold_<run>_b<bank>_prep_<next>` |
 | `warm` (`prev`, `run`, `next`) | Not loaded. It is already in its bank. | Written | `<prev>_then_<run>_b<bank>_prep_<next>` |
-| `warm_no_pm_load` (`app`) | Not loaded. The app is still in the array. | Not written | `rerun_<app>` |
+| `rerun` (`app`) | Not loaded. The app is still in the array. | Not written | `rerun_<app>` |
 
 ```json
 { "package_dir": "build/pkg", "transport": "packets",
@@ -283,7 +283,7 @@ The host must keep this order. The ELF does not check it.
 A `cold` or `chain_start` kernel resets only the registers of its own app.
 Thus the host must launch a `reset` kernel first if another app ran before it.
 
-A `warm_no_pm_load` kernel runs only the runtime sequence of `app`.
+A `rerun` kernel runs only the runtime sequence of `app`.
 The kernel before it must leave `app` running in the array.
 
 `package_dir` and `transport` are optional. The default transport is `packets`. The other value is `ucdma`.
@@ -317,7 +317,7 @@ The kind of the kernel says which parts it has: its recipe (`pipeline.hpp`, `rec
 | `cold` | `whole_array` | x | | x |
 | `chain_start` | `whole_array` | x | x | x |
 | `warm` | `used_by` (prev, run) | x | x | x |
-| `warm_no_pm_load` | | | | x |
+| `rerun` | | | | x |
 
 The load part also starts the app. Each transport starts it its own way (section 4.3).
 
@@ -582,7 +582,7 @@ Example: a `warm` kernel after a `chain_start` that wrote a different app gives 
 
 - **More than one column.** The code gets the column from the manifest. But the control plan and the one answer shim are for one column (see R7).
 - **The Q4K design** (RTP writes, lock writes). The calls are in `Rt`. They are not tested on the device.
-- ~~A `warm` kernel without `next`~~: done as `warm_no_pm_load` (only the runtime sequence). Not run by `host_test` yet.
+- ~~A `warm` kernel without `next`~~: done as `rerun` (only the runtime sequence). Not run by `host_test` yet.
 - **A check of the launch order in the ELF.** The host must keep the order.
 - **The time of each part** of the 50 &micro;s (`SAVE_TIMESTAMPS`).
 - **Debug options.** The first version had options: packets to one tile only, answer-only streams, a kernel with only the barrier.

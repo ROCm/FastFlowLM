@@ -11,12 +11,12 @@
 // A kernel is made of the same parts, always in the same order. The kind of the
 // kernel only says which parts it has: its `Recipe`, one row of this table.
 //
-//   kind             reset        load  load_pm  next_pm  sequence
-//   reset            whole_array
-//   cold             whole_array  x     x                 x
-//   chain_start      whole_array  x     x        x        x
-//   warm             used_by      x              x        x
-//   warm_no_pm_load                                       x
+//   kind         reset        load  load_pm  next_pm  sequence
+//   reset        whole_array
+//   cold         whole_array  x     x                 x
+//   chain_start  whole_array  x     x        x        x
+//   warm         used_by      x              x        x
+//   rerun                                             x
 //
 // `KernelPipeline::build_kernel` runs the parts of the recipe in this order.
 // The reset and sequence parts are the same for every transport; the other
@@ -38,9 +38,8 @@
 //             BDs and waits
 //
 // warm has no load_pm: the next_pm part of the kernel before (chain_start or
-// warm) put its PM in place. warm_no_pm_load
-// runs the app that the kernel before left in the array again: only its
-// runtime sequence.
+// warm) put its PM in place. rerun runs the app that the kernel before left in
+// the array again: only its runtime sequence.
 //
 // A new kind is a new row of `recipe`. A new transport is a new
 // `TransportStrategy` (transport/strategy.hpp).
@@ -79,7 +78,7 @@ inline Recipe recipe_row(Config::Kind kind) {
   case K::cold:            return {S::whole_array, true,  true,  false, true};
   case K::chain_start:     return {S::whole_array, true,  true,  true,  true};
   case K::warm:            return {S::used_by,     true,  false, true,  true};
-  case K::warm_no_pm_load: return {S::none,        false, false, false, true};
+  case K::rerun:           return {S::none,        false, false, false, true};
   }
   throw std::logic_error("recipe: unknown kind");
 }
