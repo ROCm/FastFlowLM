@@ -34,14 +34,19 @@
 // One entry is one kernel of the ELF. The parts of each kind are its recipe
 // (kernel/pipeline.hpp, `recipe`):
 //
-//   kind         reset scope        PM of `run`               PM of `next`  default name
-//   reset        whole array        -                         -             reset
-//   cold         whole array        loaded (bank 0)           not written   cold_<app>
-//   chain_start  whole array        loaded                    written       cold_<run>_b<bank>_prep_<next>
-//   warm         used by prev, run  not loaded (in its bank)  written       <prev>_then_<run>_b<bank>_prep_<next>
-//   rerun        no reset           not loaded, no state      not written   rerun_<app>
+//   kind           reset scope        PM of `run`               PM of `next`  default name
+//   reset          whole array        -                         -             reset
+//   cold           whole array        loaded (bank 0)           not written   cold_<app>
+//   chain_start    whole array        loaded                    written       cold_<run>_b<bank>_prep_<next>
+//   warm           used by prev, run  not loaded (in its bank)  written       <prev>_then_<run>_b<bank>_prep_<next>
+//   warm, no next  used by prev, run  not loaded (in its bank)  -             <prev>_then_<run>_b<bank>
+//   rerun          no reset           not loaded, no state      not written   rerun_<app>
 //
 // Bank 0 is PM base 0x0000. Bank 1 is 0x4000. `run.bank` and `next.bank` differ.
+// `next` is optional in a warm kernel: without it the kernel writes no PM. It
+// runs an app whose PM is already in its bank. Example: chain_start(A b0, next
+// B b1), then warm(A, B b1) and warm(B, A b0) in turn: two apps take turns
+// with no PM load (host_test/ping_pong.json).
 //
 // `reset` has no app. It resets every core, array DMA channel and switch
 // routing register of the array (hw::kCols columns).
@@ -86,7 +91,7 @@ struct Config {
   enum class Kind { reset, cold, chain_start, warm, rerun };
   Kind kind = Kind::cold;
   AppBank run;                 ///< the app that this kernel runs (empty for reset)
-  std::optional<AppBank> next; ///< the app whose PM this kernel writes
+  std::optional<AppBank> next; ///< the app whose PM this kernel writes (optional in warm)
   std::string prev;            ///< warm only: the app of the kernel just before this one
   std::string name;            ///< the kernel name, without `main:`
   bool operator==(const Config &) const = default;
@@ -115,7 +120,8 @@ inline std::string default_name(const Config &c) {
   case Config::Kind::chain_start:
     return "cold_" + c.run.app + "_b" + std::to_string(c.run.bank) + "_prep_" + c.next->app;
   case Config::Kind::warm:
-    return c.prev + "_then_" + c.run.app + "_b" + std::to_string(c.run.bank) + "_prep_" + c.next->app;
+    return c.prev + "_then_" + c.run.app + "_b" + std::to_string(c.run.bank) +
+           (c.next ? "_prep_" + c.next->app : "");
   }
   return "";
 }
@@ -154,7 +160,9 @@ inline Config chain_start(AppBank run, AppBank next, const std::string &name = "
   return c;
 }
 
-inline Config warm(std::string prev, AppBank run, AppBank next, const std::string &name = "") {
+/// `next` = std::nullopt: the kernel writes no PM (`run` must already be in its bank).
+inline Config warm(std::string prev, AppBank run, std::optional<AppBank> next,
+                   const std::string &name = "") {
   Config c;
   c.kind = Config::Kind::warm;
   c.prev = std::move(prev);
@@ -162,6 +170,12 @@ inline Config warm(std::string prev, AppBank run, AppBank next, const std::strin
   c.next = std::move(next);
   c.name = name.empty() ? default_name(c) : name;
   return c;
+}
+
+/// The same, so that `warm(prev, {"vadd", 0}, {"vmul", 1})` compiles (a braced
+/// list does not convert to std::optional).
+inline Config warm(std::string prev, AppBank run, AppBank next, const std::string &name = "") {
+  return warm(std::move(prev), std::move(run), std::optional<AppBank>(std::move(next)), name);
 }
 
 /// A fixed cycle of apps: one `chain_start`, then `warm` kernels. The banks
@@ -230,6 +244,8 @@ inline void validate(const ConfigList &list) {
     } else if (!c.prev.empty()) {
       err("only a warm kernel has a previous app");
     }
+    if (c.kind == Config::Kind::warm && !c.next)
+      continue; // no PM to write
     if (c.kind != Config::Kind::cold) {
       if (!c.next)
         err("needs a next app");
@@ -323,7 +339,10 @@ inline ConfigList config_from_json(const std::string &text) {
       out.configs.push_back(chain_start(run, next, name));
     } else if (kind == "warm") {
       const std::string prev = str_of(e, "prev");
-      const AppBank run = app_bank("run"), next = app_bank("next");
+      const AppBank run = app_bank("run");
+      std::optional<AppBank> next; // optional: no next = no PM written
+      if (e.contains("next"))
+        next = app_bank("next");
       out.configs.push_back(warm(prev, run, next, name));
     } else {
       fail("kind '" + kind + "' is not reset, cold, chain_start, warm or rerun");
@@ -358,7 +377,8 @@ inline std::string config_to_json(const ConfigList &list) {
       if (c.kind == Config::Kind::warm)
         e["prev"] = c.prev;
       e["run"] = ab(c.run);
-      e["next"] = ab(*c.next);
+      if (c.next)
+        e["next"] = ab(*c.next);
       break;
     }
     e["name"] = c.name;

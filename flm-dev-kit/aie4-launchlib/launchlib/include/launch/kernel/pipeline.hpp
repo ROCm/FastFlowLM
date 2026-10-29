@@ -32,7 +32,8 @@
 //             then the cores
 //   next_pm   write the PM of the next app now, and      write_next_pm,
 //             wait for it after the sequence. Skipped    wait_next_pm
-//             if the next app has no PM
+//             if there is no next app (a warm kernel
+//             without next) or it has no PM
 //             (KernelContext::has_next_pm)
 //   sequence  the runtime sequence of the host: shim     `run_sequence`
 //             BDs and waits

@@ -2,7 +2,7 @@
 //   1. a list made with the C++ calls equals the list that the JSON text makes;
 //   2. a list written as JSON and read again is the same list;
 //   3. cycle() makes the kernels (and the names) that the designs use;
-//   4. a wrong list stops with an error that names the entry;
+//   4. a wrong list stops with an error that names the entry; a warm kernel without next;
 //   5. package.hpp assemble_package: a Core_Processor_Bus write of the CDO other than one
 //      write of 1 stops (the reset step writes 1 in its place).
 #include "launch/config.hpp"
@@ -72,7 +72,10 @@ int main() {
   bad_json("unknown top key", "{\"configs\":[],\"x\":1}", "unknown key 'x'");
   bad_json("unknown kind", R"({"configs":[{"kind":"hot","app":"vadd"}]})", "configs[0]: kind 'hot'");
   bad_json("unknown entry key", R"({"configs":[{"kind":"cold","app":"vadd","bnak":1}]})", "unknown key 'bnak'");
-  bad_json("missing next", R"({"configs":[{"kind":"warm","prev":"vmul","run":{"app":"vadd","bank":0}}]})",
+  bad_json("chain_start without next", R"({"configs":[{"kind":"chain_start","run":{"app":"vadd","bank":0}}]})",
+           "configs[0]: 'next' must be an object");
+  bad_json("warm, next not an object",
+           R"({"configs":[{"kind":"warm","prev":"vmul","run":{"app":"vadd","bank":0},"next":1}]})",
            "configs[0]: 'next' must be an object");
   bad_json("missing prev", R"({"configs":[{"kind":"warm","run":{"app":"vadd","bank":0},"next":{"app":"vmul","bank":1}}]})",
            "configs[0]: 'prev' must be a string");
@@ -98,6 +101,18 @@ int main() {
   ConfigList c2;
   c2.configs = {cold("a"), cold("a")};
   throws("C++ list, double name", [&] { validate(c2); }, "two configurations are named 'cold_a'");
+
+  // 4b. a warm kernel without next: no PM written, no '_prep_' in the name
+  const ConfigList end_json = config_from_json(
+      R"({"configs":[{"kind":"warm","prev":"vmul","run":{"app":"vminus","bank":0}}]})");
+  ConfigList end_cpp;
+  end_cpp.configs = {warm("vmul", {"vminus", 0}, std::nullopt)};
+  CHECK(end_json == end_cpp, "warm without next: the C++ list and the JSON list differ");
+  CHECK(!end_json.configs[0].next, "warm without next: next is set");
+  CHECK(end_json.configs[0].name == "vmul_then_vminus_b0", "warm without next: name '%s'",
+        end_json.configs[0].name.c_str());
+  CHECK(config_from_json(config_to_json(end_json)) == end_json, "warm without next: round trip");
+  CHECK(config_to_json(end_json).find("\"next\"") == std::string::npos, "warm without next: 'next' written");
 
   // 5. Core_Processor_Bus of core (0, 2): 0x006a3060
   const uint32_t pbus = 0x006a3060u;

@@ -265,6 +265,7 @@ One configuration gives one kernel. In `chain_start` and `warm`, `run.bank` and 
 | `cold` (`app`, bank 0) | Loaded | Not written | `cold_<app>` |
 | `chain_start` (`run`, `next`) | Loaded | Written | `cold_<run>_b<bank>_prep_<next>` |
 | `warm` (`prev`, `run`, `next`) | Not loaded. It is already in its bank. | Written | `<prev>_then_<run>_b<bank>_prep_<next>` |
+| `warm` (`prev`, `run`), no `next` | Not loaded. It is already in its bank. | Not written | `<prev>_then_<run>_b<bank>` |
 | `rerun` (`app`) | Not loaded. The app is still in the array. | Not written | `rerun_<app>` |
 
 ```json
@@ -279,6 +280,17 @@ One configuration gives one kernel. In `chain_start` and `warm`, `run.bank` and 
 `prev` (only for `warm`) is the app of the kernel that the host runs just before this kernel.
 The reset part of a `warm` kernel resets and clears only the registers of `prev` and `run` (section 4).
 The host must keep this order. The ELF does not check it.
+
+`next` is optional in a `warm` kernel. Without it the kernel writes no PM. The banks keep their PM.
+Example: two apps that take turns with no PM load (`host_test/ping_pong.json`):
+
+```json
+{ "kind": "chain_start",          "run": {"app": "vadd", "bank": 0}, "next": {"app": "vmul", "bank": 1} },
+{ "kind": "warm", "prev": "vadd", "run": {"app": "vmul", "bank": 1} },
+{ "kind": "warm", "prev": "vmul", "run": {"app": "vadd", "bank": 0} }
+```
+
+The host starts the chain start one time, then the two warm kernels in turn, again and again.
 
 A `cold` or `chain_start` kernel resets only the registers of its own app.
 Thus the host must launch a `reset` kernel first if another app ran before it.
@@ -296,7 +308,7 @@ The host starts kernel 1 one time. Then it starts kernels 2 to 7 again and again
 - the kind,
 - the bank (0 or 1),
 - the same bank for `run` and `next`,
-- a `cold` kernel with a `next`,
+- a `cold` kernel with a `next`, a `chain_start` kernel without `next` (a `warm` kernel may have none),
 - a `warm` kernel without `prev`, and a `cold` or `chain_start` kernel with `prev`,
 - two configurations with the same name,
 - an empty list.
@@ -443,7 +455,7 @@ Thus a write of 0 is the correct "off" state.
 | reset | 4 `reset_switches` | For each switch routing register of the reset set: write the value of this app, or 0. | uC-DMA chains |
 | reset | 5 `enable_processor_bus` | `Core_Processor_Bus` = 1 for each core of the app (`assemble_package` checks that the CDO writes the same 1). | `WRITE_32` |
 | load | `TransportStrategy::load` | **Packets:** all on uC 0. Write the token (one `MASK_WRITE_32` per column). Then ONE `Writers::spread` call writes the shim BDs of the app and pushes them: the answer BD (id 0) of each column and one control BD per tile stream. Each BD carries `patch_arg`, so the printer puts its `APPLY_OFFSET_57` before the `DES_SYNC`. The stream of a tile is PM (not for `warm`), DM, BDs, locks, then the start: the start queues of the tile, then `Core_Control` = 1 (core with a program). Wait for the answer of each column (the barrier). Then write the start queues of the shim (a shim takes no control packets). **ucdma:** copy the same data with uC-DMA chains on all 6 uCs, barrier, then `Core_Control` = 1 on uC 0. | patched BD, `WRITE_32`, `WAIT_TCTS` |
-| next_pm | `TransportStrategy::write_next_pm` | Write the PM of the next app into the other bank. Skipped if the next app has no PM (`KernelContext::has_next_pm`). Packets: the same `send` as `load`: token, then one `Writers::spread` call with the answer BD (id 1) and the control BDs (the BD ids that the app left). ucdma: uC-DMA chains on the minor uC of each column, before the sequence. | patched BD, `WRITE_32` |
+| next_pm | `TransportStrategy::write_next_pm` | Write the PM of the next app into the other bank. Skipped if there is no next app (a `warm` kernel without `next`) or it has no PM (`KernelContext::has_next_pm`). Packets: the same `send` as `load`: token, then one `Writers::spread` call with the answer BD (id 1) and the control BDs (the BD ids that the app left). ucdma: uC-DMA chains on the minor uC of each column, before the sequence. | patched BD, `WRITE_32` |
 | sequence | `KernelPipeline::run_sequence` | The runtime sequence writes the shim BDs and queues for A, B, C, and waits for C. | patched BD, `WRITE_32`, `WAIT_TCTS` |
 | next_pm | `TransportStrategy::wait_next_pm` | Packets: wait for the answers of the PM write. ucdma: barrier rb3 (uC 0 and the helpers). | `WAIT_TCTS`, barrier |
 
@@ -582,7 +594,7 @@ Example: a `warm` kernel after a `chain_start` that wrote a different app gives 
 
 - **More than one column.** The code gets the column from the manifest. But the control plan and the one answer shim are for one column (see R7).
 - **The Q4K design** (RTP writes, lock writes). The calls are in `Rt`. They are not tested on the device.
-- ~~A `warm` kernel without `next`~~: done as `rerun` (only the runtime sequence). Not run by `host_test` yet.
+- ~~A `warm` kernel without `next`~~: done. It writes no PM. `host_test` runs two of them in turn after a chain start (row `<chain start>, 2 warm no PM write`; `ping_pong.json`). Running only the runtime sequence again is the kind `rerun`.
 - **A check of the launch order in the ELF.** The host must keep the order.
 - **The time of each part** of the 50 &micro;s (`SAVE_TIMESTAMPS`).
 - **Debug options.** The first version had options: packets to one tile only, answer-only streams, a kernel with only the barrier.
