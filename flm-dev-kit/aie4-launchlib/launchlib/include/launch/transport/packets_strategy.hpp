@@ -9,7 +9,7 @@
 //===----------------------------------------------------------------------===//
 //
 // The shim control DMA sends control packets (rt/packets.hpp) from a host
-// buffer (kernel argument kPacketArg) to the tiles. Each tile with state gets
+// buffer (kernel argument packet_arg_) to the tiles. Each tile with state gets
 // one STREAM. It ends with the start of the tile (start queues, then
 // Core_Control), so each tile starts as soon as its own state is in place.
 //
@@ -62,6 +62,9 @@ namespace launch::detail {
 
 class PacketsStrategy final : public TransportStrategy {
 public:
+  /// `packet_arg`: the kernel argument of the packet buffer (ConfigList::packet_arg).
+  explicit PacketsStrategy(unsigned packet_arg) : packet_arg_(packet_arg) {}
+
   void load(KernelContext &k) override {
     free_bd_.clear();
     next_cols_.clear();
@@ -82,7 +85,9 @@ public:
 
   void wait_next_pm(KernelContext &k) override { wait_answers(k, next_cols_); }
 
-  std::optional<PacketBuffer> packet_buffer() const override { return PacketBuffer{kPacketArg, pbuf_.bytes()}; }
+  std::optional<unsigned> reserved_arg() const override { return packet_arg_; }
+
+  std::optional<std::vector<char>> packet_buffer() const override { return pbuf_.bytes(); }
 
 private:
   using Copies = std::vector<cert::DmaSyncCopy>;
@@ -121,7 +126,7 @@ private:
       if (!core.program && !has_init(core.init))
         continue;
       std::vector<uint32_t> &words = tiles.emplace_back(tile, std::vector<uint32_t>{}).second;
-      const std::vector<Image> &images = core.bank[k.c.run.bank];
+      const std::vector<Image> &images = core.bank[k.run_bank];
       if (k.load_pm)
         put_pm(words, images);
       bool has_dm = false;
@@ -167,7 +172,7 @@ private:
     for (const auto &[tile, core] : k.next->cores) {
       if (!core.program)
         continue;
-      put_pm(tiles.emplace_back(tile, std::vector<uint32_t>{}).second, core.bank[k.c.next->bank]);
+      put_pm(tiles.emplace_back(tile, std::vector<uint32_t>{}).second, core.bank[k.next_bank]);
     }
     return streams(k.run, tiles);
   }
@@ -187,13 +192,13 @@ private:
         k.fail(std::format("column {}: {} answers > {} words (kAnswerWords)", col, n, pbuf_.answer_words()));
       tokens.push_back(cert::MaskWrite32{shim.chan(DmaDir::trace_s2mm, 0).ctrl, ShimTile::kTokenMask,
                                          ShimTile::token_field(k.run.route_from({shim, Bundle::control32, 0}).id)});
-      bds.push_back(pkt::answer_bd(shim, answer_bd, n, kPacketArg));
+      bds.push_back(pkt::answer_bd(shim, answer_bd, n, packet_arg_));
       pushes.push_back(pkt::answer_push(shim, answer_bd));
     }
     for (const pkt::PacketStream &stream : batch) {
       const Port &src = stream.request().src;
       const unsigned id = free_bd_[{src.tile.col(), src.chan}]++;
-      bds.push_back(pkt::ctrl_bd(stream, id, kPacketArg));
+      bds.push_back(pkt::ctrl_bd(stream, id, packet_arg_));
       pushes.push_back(pkt::ctrl_push(stream, id));
     }
     bds.insert(bds.end(), pushes.begin(), pushes.end());
@@ -268,7 +273,7 @@ private:
   // The BD uCs must be in the barriers of the reset part.
   static_assert((cert::uc_mask(kBdSplit) & ~cert::uc_mask(cert::UcSplit::all)) == 0,
                 "packets: the BD uCs need the reset barriers");
-  static constexpr unsigned kPacketArg = 4;     ///< the packet buffer is kernel argument 4
+  const unsigned packet_arg_;                   ///< the kernel argument of the packet buffer (ConfigList::packet_arg)
   // TODO: auto increment in packetBuf?
   static constexpr uint32_t kAnswerWords = 256; ///< the area for the answers, at the start of the packet buffer
   /// The actor of the token of the answers: the trace S2MM channel of the shim tile.

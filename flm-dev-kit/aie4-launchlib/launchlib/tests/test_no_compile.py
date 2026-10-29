@@ -3,6 +3,7 @@
   * tile.hpp: an aspect of one kind (a PM address, a shim DMA channel, a lock) exists only on
     that kind, and a view does not convert to another kind.
   * rt.hpp: `Arg` has no default element size, and a copy needs `.mem`.
+  * config.hpp: each kind of `Config` has only its own fields (a cold kernel has no `next`).
 
 Each case is a small C++ file that is only parsed (-fsyntax-only). The cases that must compile
 prove that the include path and the flags are right. A case that must not compile names a word
@@ -19,6 +20,7 @@ CXX = os.environ.get("CXX", "g++")
 
 TILE = '#include "launch/hw/tile.hpp"\nusing namespace launch;\n'
 RT = '#include "launch/rt/rt.hpp"\nusing namespace launch;\nconstexpr ShimChannel A_0{0, DmaDir::mm2s, 0};\n'
+CONFIG = '#include "launch/config.hpp"\nusing namespace launch;\n'
 
 # (name, prefix, body, word in the error message, or None when it must compile)
 CASES = [
@@ -51,6 +53,13 @@ CASES = [
     ("Arg a", RT, "void f() { Arg a; (void)a; }", "Arg"),
     ("Arg a{}", RT, "void f() { Arg a{}; (void)a; }", "Arg"),
     ("no .mem", RT, "void f(Rt &rt) { rt.npu_dma_memcpy_nd({.metadata = A_0}); }", "mem"),
+    # config.hpp: must compile
+    ("a warm kernel with next", CONFIG,
+     "Config f() { return Config{Config::Warm{\"a\", {\"b\", 0}, AppBank{\"a\", 1}}, \"w\", \"\"}; }", None),
+    # config.hpp: a field of another kind
+    ("next of a cold kernel", CONFIG, "void f(Config::Cold c) { (void)c.next; }", "next"),
+    ("prev of a chain_start kernel", CONFIG, "void f(Config::ChainStart c) { (void)c.prev; }", "prev"),
+    ("run of a reset kernel", CONFIG, "void f(Config::Reset c) { (void)c.run; }", "run"),
 ]
 
 

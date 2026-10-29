@@ -12,9 +12,14 @@
 // structure with two ways in:
 //
 //   * C++: fill the structure with `reset()`, `cold()`, `chain_start()`, `warm()`,
-//     `warm_no_pm_load()`, `cycle()`;
+//     `rerun()`, `cycle()`;
 //   * JSON: `config_from_json(text)` makes the same structure.
 //     `config_to_json()` writes it back.
+//
+// `Config::spec` is a variant of one struct per kind (`Config::Reset`, `Cold`,
+// `ChainStart`, `Warm`, `Rerun`). Each struct has only the fields of its kind,
+// so a wrong field does not compile (tests/test_no_compile.py). In JSON a key of
+// another kind is an error.
 //
 // The JSON form (nlohmann/json, package `nlohmann-json3-dev`, header only):
 //
@@ -26,22 +31,31 @@
 //       { "kind": "chain_start", "run": {"app": "vadd", "bank": 0},
 //                                "next": {"app": "vmul", "bank": 1} },
 //       { "kind": "warm",        "prev": "vadd", "run": {...}, "next": {...}, "name": "x" },
-//       { "kind": "warm_no_pm_load", "app": "vmul" } ] }
+//       { "kind": "rerun",       "app": "vmul" } ] }
 //
-// `package_dir` and `transport` ("packets", the default, or "ucdma") are
-// optional. An entry may have a `name`; it replaces the default name.
+// `package_dir`, `transport` ("packets", the default, or "ucdma") and
+// `packet_arg` (the kernel argument of the packet buffer, default 4) are
+// optional. An entry may have a `name`; it replaces the default name. An
+// entry (not reset) may have a `sequence`: the key of its runtime sequence in
+// the SequenceMap (default: the app name), e.g. "vadd_big" for a second
+// sequence of vadd.
 //
 // One entry is one kernel of the ELF. The parts of each kind are its recipe
 // (kernel/pipeline.hpp, `recipe`):
 //
-//   kind             reset scope        PM of `run`               PM of `next`  default name
-//   reset            whole array        -                         -             reset
-//   cold             whole array        loaded (bank 0)           not written   cold_<app>
-//   chain_start      whole array        loaded                    written       cold_<run>_b<bank>_prep_<next>
-//   warm             used by prev, run  not loaded (in its bank)  written       <prev>_then_<run>_b<bank>_prep_<next>
-//   warm_no_pm_load  no reset           not loaded, no state      not written   rerun_<app>
+//   kind           reset scope        PM of `run`               PM of `next`  default name
+//   reset          whole array        -                         -             reset
+//   cold           whole array        loaded (bank 0)           not written   cold_<app>
+//   chain_start    whole array        loaded                    written       cold_<run>_b<bank>_prep_<next>
+//   warm           used by prev, run  not loaded (in its bank)  written       <prev>_then_<run>_b<bank>_prep_<next>
+//   warm, no next  used by prev, run  not loaded (in its bank)  -             <prev>_then_<run>_b<bank>
+//   rerun          no reset           not loaded, no state      not written   rerun_<app>
 //
 // Bank 0 is PM base 0x0000. Bank 1 is 0x4000. `run.bank` and `next.bank` differ.
+// `next` is optional in a warm kernel: without it the kernel writes no PM. It
+// runs an app whose PM is already in its bank. Example: chain_start(A b0, next
+// B b1), then warm(A, B b1) and warm(B, A b0) in turn: two apps take turns
+// with no PM load (host_test/ping_pong.json).
 //
 // `reset` has no app. It resets every core, array DMA channel and switch
 // routing register of the array (hw::kCols columns).
@@ -50,8 +64,8 @@
 // The host must keep that order. A warm kernel resets and clears what `prev`
 // and `run` use (kernel/reset.hpp).
 //
-// `warm_no_pm_load` runs only the runtime sequence of `app`. The cores of
-// `app` must still run from the kernel before it; nothing is reset or written.
+// `rerun` runs only the runtime sequence of `app`. The cores of `app` must
+// still run from the kernel before it; nothing is reset or written.
 //
 //===----------------------------------------------------------------------===//
 
@@ -59,14 +73,20 @@
 
 #include <nlohmann/json.hpp>
 
+#include <map>
 #include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace launch {
+
+/// The kernel argument of the packet buffer when the list does not name one.
+inline constexpr unsigned kDefaultPacketArg = 4;
 
 /// How the load step of a kernel moves the state of an app into the tiles.
 enum class Transport {
@@ -82,21 +102,98 @@ struct AppBank {
 };
 
 /// One entry of the list: one kernel.
+///
+/// `spec` holds one struct per kind, with only the fields of that kind, so a
+/// cold kernel cannot have a `next` and a reset kernel cannot have an app.
+/// `run()` and `next()` are read-only views for the code that does not care
+/// about the kind.
 struct Config {
-  enum class Kind { reset, cold, chain_start, warm, warm_no_pm_load };
-  Kind kind = Kind::cold;
-  AppBank run;                 ///< the app that this kernel runs (empty for reset)
-  std::optional<AppBank> next; ///< the app whose PM this kernel writes
-  std::string prev;            ///< warm only: the app of the kernel just before this one
-  std::string name;            ///< the kernel name, without `main:`
+  enum class Kind { reset, cold, chain_start, warm, rerun }; ///< the order of `Spec`
+
+  struct Reset {
+    bool operator==(const Reset &) const = default;
+  };
+  struct Cold { ///< runs from bank 0
+    std::string app;
+    bool operator==(const Cold &) const = default;
+  };
+  struct ChainStart {
+    AppBank run, next;
+    bool operator==(const ChainStart &) const = default;
+  };
+  struct Warm {
+    std::string prev;            ///< the app of the kernel just before this one
+    AppBank run;
+    std::optional<AppBank> next; ///< nothing: the kernel writes no PM
+    bool operator==(const Warm &) const = default;
+  };
+  struct Rerun { ///< the app that runs now; bank 0 is not used
+    std::string app;
+    bool operator==(const Rerun &) const = default;
+  };
+  using Spec = std::variant<Reset, Cold, ChainStart, Warm, Rerun>;
+
+  Spec spec;
+  std::string name; ///< the kernel name, without `main:`
+  /// The key of the runtime sequence in the SequenceMap; empty: the run app.
+  /// One app can have several sequences (other shapes, other buffers).
+  std::string sequence;
+
+  Kind kind() const { return static_cast<Kind>(spec.index()); }
+
+  /// The app that this kernel runs and its bank; empty for reset.
+  AppBank run() const {
+    switch (kind()) {
+    case Kind::reset: return {};
+    case Kind::cold: return {std::get<Cold>(spec).app, 0};
+    case Kind::chain_start: return std::get<ChainStart>(spec).run;
+    case Kind::warm: return std::get<Warm>(spec).run;
+    case Kind::rerun: return {std::get<Rerun>(spec).app, 0};
+    }
+    return {};
+  }
+
+  /// The app whose PM this kernel writes: chain_start, warm with next.
+  std::optional<AppBank> next() const {
+    if (const auto *c = std::get_if<ChainStart>(&spec))
+      return c->next;
+    if (const auto *w = std::get_if<Warm>(&spec))
+      return w->next;
+    return std::nullopt;
+  }
+
+  /// Every app that the kernel reads (run, next, prev), without repeats.
+  std::set<std::string> apps() const {
+    std::set<std::string> out;
+    if (kind() != Kind::reset)
+      out.insert(run().app);
+    if (const auto n = next())
+      out.insert(n->app);
+    if (const auto *w = std::get_if<Warm>(&spec))
+      out.insert(w->prev);
+    return out;
+  }
+
+  std::string sequence_key() const { return sequence.empty() ? run().app : sequence; }
   bool operator==(const Config &) const = default;
 };
+
+static_assert(std::is_same_v<std::variant_alternative_t<size_t(Config::Kind::reset), Config::Spec>, Config::Reset> &&
+                  std::is_same_v<std::variant_alternative_t<size_t(Config::Kind::cold), Config::Spec>, Config::Cold> &&
+                  std::is_same_v<std::variant_alternative_t<size_t(Config::Kind::chain_start), Config::Spec>,
+                                 Config::ChainStart> &&
+                  std::is_same_v<std::variant_alternative_t<size_t(Config::Kind::warm), Config::Spec>, Config::Warm> &&
+                  std::is_same_v<std::variant_alternative_t<size_t(Config::Kind::rerun), Config::Spec>, Config::Rerun>,
+              "Config::Kind and Config::Spec must list the kinds in the same order");
 
 /// Everything that `build()` needs, as data.
 struct ConfigList {
   std::string package_dir;
   Transport transport = Transport::packets;
   std::vector<Config> configs;
+  /// packets transport: the kernel argument of the packet buffer. The runtime
+  /// sequences must not use it (`build` checks).
+  unsigned packet_arg = kDefaultPacketArg;
   bool operator==(const ConfigList &) const = default;
 };
 
@@ -105,63 +202,56 @@ struct ConfigList {
 //===----------------------------------------------------------------------===//
 
 inline std::string default_name(const Config &c) {
-  switch (c.kind) {
-  case Config::Kind::reset:
-    return "reset";
-  case Config::Kind::warm_no_pm_load:
-    return "rerun_" + c.run.app;
-  case Config::Kind::cold:
-    return "cold_" + c.run.app;
-  case Config::Kind::chain_start:
-    return "cold_" + c.run.app + "_b" + std::to_string(c.run.bank) + "_prep_" + c.next->app;
-  case Config::Kind::warm:
-    return c.prev + "_then_" + c.run.app + "_b" + std::to_string(c.run.bank) + "_prep_" + c.next->app;
+  using K = Config::Kind;
+  const AppBank run = c.run();
+  const std::string prep = c.next() ? "_prep_" + c.next()->app : "";
+  switch (c.kind()) {
+  case K::reset: return "reset";
+  case K::rerun: return "rerun_" + run.app;
+  case K::cold: return "cold_" + run.app;
+  case K::chain_start: return "cold_" + run.app + "_b" + std::to_string(run.bank) + prep;
+  case K::warm:
+    return std::get<Config::Warm>(c.spec).prev + "_then_" + run.app + "_b" + std::to_string(run.bank) + prep;
   }
   return "";
 }
 
-/// Reset the whole array. No app.
-inline Config reset(const std::string &name = "") {
-  Config c;
-  c.kind = Config::Kind::reset;
-  c.name = name.empty() ? default_name(c) : name;
+namespace detail {
+/// A Config with the default name when `name` is empty.
+inline Config named(Config::Spec spec, const std::string &name) {
+  Config c{std::move(spec), name, ""};
+  if (c.name.empty())
+    c.name = default_name(c);
   return c;
 }
+} // namespace detail
+
+/// Reset the whole array. No app.
+inline Config reset(const std::string &name = "") { return detail::named(Config::Reset{}, name); }
 
 /// Run only the runtime sequence of `app` again (no reset, no state, no PM).
-inline Config warm_no_pm_load(const std::string &app, const std::string &name = "") {
-  Config c;
-  c.kind = Config::Kind::warm_no_pm_load;
-  c.run = {app, 0};
-  c.name = name.empty() ? default_name(c) : name;
-  return c;
+inline Config rerun(const std::string &app, const std::string &name = "") {
+  return detail::named(Config::Rerun{app}, name);
 }
 
 inline Config cold(const std::string &app, const std::string &name = "") {
-  Config c;
-  c.kind = Config::Kind::cold;
-  c.run = {app, 0};
-  c.name = name.empty() ? default_name(c) : name;
-  return c;
+  return detail::named(Config::Cold{app}, name);
 }
 
 inline Config chain_start(AppBank run, AppBank next, const std::string &name = "") {
-  Config c;
-  c.kind = Config::Kind::chain_start;
-  c.run = std::move(run);
-  c.next = std::move(next);
-  c.name = name.empty() ? default_name(c) : name;
-  return c;
+  return detail::named(Config::ChainStart{std::move(run), std::move(next)}, name);
 }
 
+/// `next` = std::nullopt: the kernel writes no PM (`run` must already be in its bank).
+inline Config warm(std::string prev, AppBank run, std::optional<AppBank> next,
+                   const std::string &name = "") {
+  return detail::named(Config::Warm{std::move(prev), std::move(run), std::move(next)}, name);
+}
+
+/// The same, so that `warm(prev, {"vadd", 0}, {"vmul", 1})` compiles (a braced
+/// list does not convert to std::optional).
 inline Config warm(std::string prev, AppBank run, AppBank next, const std::string &name = "") {
-  Config c;
-  c.kind = Config::Kind::warm;
-  c.prev = std::move(prev);
-  c.run = std::move(run);
-  c.next = std::move(next);
-  c.name = name.empty() ? default_name(c) : name;
-  return c;
+  return warm(std::move(prev), std::move(run), std::optional<AppBank>(std::move(next)), name);
 }
 
 /// A fixed cycle of apps: one `chain_start`, then `warm` kernels. The banks
@@ -201,40 +291,24 @@ inline void validate(const ConfigList &list) {
     auto err = [&](const std::string &m) {
       throw std::invalid_argument("configuration '" + c.name + "': " + m);
     };
+    // The fields of each kind are fixed by its struct; only the values are checked.
     auto bank_ok = [&](const AppBank &a) {
       if (a.app.empty())
         err("an app has no name");
       if (a.bank != 0 && a.bank != 1)
         err("bank must be 0 or 1");
     };
-    if (c.kind == Config::Kind::reset) {
-      if (!c.run.app.empty() || c.next || !c.prev.empty())
-        err("a reset kernel has no app");
+    if (c.kind() == Config::Kind::reset) {
+      if (!c.sequence.empty())
+        err("a reset kernel has no app and no sequence");
       continue;
     }
-    bank_ok(c.run);
-    if (c.kind == Config::Kind::warm_no_pm_load) {
-      if (c.next || !c.prev.empty())
-        err("a warm_no_pm_load kernel has no next app and no previous app");
-      continue;
-    }
-    if (c.kind == Config::Kind::cold) {
-      if (c.next)
-        err("a cold kernel has no next app");
-      if (c.run.bank != 0)
-        err("a cold kernel runs from bank 0");
-    }
-    if (c.kind == Config::Kind::warm) {
-      if (c.prev.empty())
-        err("a warm kernel needs the previous app ('prev')");
-    } else if (!c.prev.empty()) {
-      err("only a warm kernel has a previous app");
-    }
-    if (c.kind != Config::Kind::cold) {
-      if (!c.next)
-        err("needs a next app");
-      bank_ok(*c.next);
-      if (c.run.bank == c.next->bank)
+    bank_ok(c.run());
+    if (const auto *w = std::get_if<Config::Warm>(&c.spec); w && w->prev.empty())
+      err("a warm kernel needs the previous app ('prev')");
+    if (const auto next = c.next()) {
+      bank_ok(*next);
+      if (c.run().bank == next->bank)
         err("run and next must use different banks");
     }
   }
@@ -256,7 +330,7 @@ inline ConfigList config_from_json(const std::string &text) {
   if (!root.is_object())
     throw std::runtime_error("config: the top level must be an object");
   for (auto it = root.begin(); it != root.end(); ++it)
-    if (it.key() != "package_dir" && it.key() != "transport" && it.key() != "configs")
+    if (it.key() != "package_dir" && it.key() != "transport" && it.key() != "packet_arg" && it.key() != "configs")
       throw std::runtime_error("config: unknown key '" + it.key() + "'");
 
   ConfigList out;
@@ -273,6 +347,11 @@ inline ConfigList config_from_json(const std::string &text) {
       out.transport = Transport::ucdma;
     else
       throw std::runtime_error("config: 'transport' must be \"packets\" or \"ucdma\"");
+  }
+  if (root.contains("packet_arg")) {
+    if (!root["packet_arg"].is_number_unsigned())
+      throw std::runtime_error("config: 'packet_arg' must be an unsigned number");
+    out.packet_arg = root["packet_arg"].get<unsigned>();
   }
   if (!root.contains("configs") || !root["configs"].is_array())
     throw std::runtime_error("config: 'configs' must be an array");
@@ -298,24 +377,34 @@ inline ConfigList config_from_json(const std::string &text) {
         fail(std::string("'") + key + ".bank' must be an integer");
       return AppBank{str_of(j, "app"), j["bank"].get<int>()};
     };
+    // The keys of each kind (the fields of its Config struct). A key of another
+    // kind is an error, not ignored.
+    static const std::map<std::string, std::set<std::string>> kKindKeys = {
+        {"reset", {}},
+        {"cold", {"app"}},
+        {"rerun", {"app"}},
+        {"chain_start", {"run", "next"}},
+        {"warm", {"prev", "run", "next"}},
+    };
+    static const std::set<std::string> kCommonKeys = {"kind", "name", "sequence"};
+    static const std::set<std::string> kSpecKeys = {"app", "run", "next", "prev"};
     for (auto it = e.begin(); it != e.end(); ++it)
-      if (it.key() != "kind" && it.key() != "name" && it.key() != "app" && it.key() != "run" &&
-          it.key() != "next" && it.key() != "prev")
+      if (!kCommonKeys.count(it.key()) && !kSpecKeys.count(it.key()))
         fail("unknown key '" + it.key() + "'");
     const std::string kind = str_of(e, "kind");
+    const auto keys = kKindKeys.find(kind);
+    if (keys == kKindKeys.end())
+      fail("kind '" + kind + "' is not reset, cold, chain_start, warm or rerun");
+    for (const std::string &key : kSpecKeys)
+      if (e.contains(key) && !keys->second.count(key))
+        fail("a " + kind + " kernel has no '" + key + "'");
     const std::string name = e.contains("name") ? str_of(e, "name") : "";
-    if (kind != "warm" && e.contains("prev"))
-      fail("only a warm kernel has a previous app ('prev')");
     // One key at a time, so that the first missing key is the one in the error
     // (the order of the arguments of a call is not specified).
     if (kind == "reset") {
-      if (e.contains("app") || e.contains("run") || e.contains("next"))
-        fail("a reset kernel has no app");
       out.configs.push_back(reset(name));
-    } else if (kind == "warm_no_pm_load") {
-      if (e.contains("run") || e.contains("next"))
-        fail("a warm_no_pm_load kernel has only 'app'");
-      out.configs.push_back(warm_no_pm_load(str_of(e, "app"), name));
+    } else if (kind == "rerun") {
+      out.configs.push_back(rerun(str_of(e, "app"), name));
     } else if (kind == "cold") {
       out.configs.push_back(cold(str_of(e, "app"), name));
     } else if (kind == "chain_start") {
@@ -323,11 +412,14 @@ inline ConfigList config_from_json(const std::string &text) {
       out.configs.push_back(chain_start(run, next, name));
     } else if (kind == "warm") {
       const std::string prev = str_of(e, "prev");
-      const AppBank run = app_bank("run"), next = app_bank("next");
+      const AppBank run = app_bank("run");
+      std::optional<AppBank> next; // optional: no next = no PM written
+      if (e.contains("next"))
+        next = app_bank("next");
       out.configs.push_back(warm(prev, run, next, name));
-    } else {
-      fail("kind '" + kind + "' is not reset, cold, chain_start, warm or warm_no_pm_load");
     }
+    if (e.contains("sequence"))
+      out.configs.back().sequence = str_of(e, "sequence");
   }
   validate(out);
   return out;
@@ -339,29 +431,31 @@ inline std::string config_to_json(const ConfigList &list) {
   ordered_json j;
   j["package_dir"] = list.package_dir;
   j["transport"] = list.transport == Transport::packets ? "packets" : "ucdma";
+  if (list.packet_arg != kDefaultPacketArg)
+    j["packet_arg"] = list.packet_arg;
   j["configs"] = ordered_json::array();
   auto ab = [](const AppBank &a) { return ordered_json{{"app", a.app}, {"bank", a.bank}}; };
+  using K = Config::Kind;
   for (const Config &c : list.configs) {
     ordered_json e;
-    switch (c.kind) {
-    case Config::Kind::reset:
-      e["kind"] = "reset";
-      break;
-    case Config::Kind::cold:
-    case Config::Kind::warm_no_pm_load:
-      e["kind"] = c.kind == Config::Kind::cold ? "cold" : "warm_no_pm_load";
-      e["app"] = c.run.app;
-      break;
-    case Config::Kind::chain_start:
-    case Config::Kind::warm:
-      e["kind"] = c.kind == Config::Kind::warm ? "warm" : "chain_start";
-      if (c.kind == Config::Kind::warm)
-        e["prev"] = c.prev;
-      e["run"] = ab(c.run);
-      e["next"] = ab(*c.next);
-      break;
+    switch (c.kind()) {
+    case K::reset: e["kind"] = "reset"; break;
+    case K::cold: e["kind"] = "cold"; break;
+    case K::chain_start: e["kind"] = "chain_start"; break;
+    case K::warm: e["kind"] = "warm"; break;
+    case K::rerun: e["kind"] = "rerun"; break;
     }
+    if (const auto *w = std::get_if<Config::Warm>(&c.spec))
+      e["prev"] = w->prev;
+    if (c.kind() == K::cold || c.kind() == K::rerun)
+      e["app"] = c.run().app;
+    if (c.kind() == K::chain_start || c.kind() == K::warm)
+      e["run"] = ab(c.run());
+    if (const auto next = c.next())
+      e["next"] = ab(*next);
     e["name"] = c.name;
+    if (!c.sequence.empty())
+      e["sequence"] = c.sequence;
     j["configs"].push_back(e);
   }
   return j.dump(2);
