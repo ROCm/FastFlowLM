@@ -87,11 +87,12 @@ LISTS = [("sw", "Sw"), ("dma_ctrl", "DmaCtrl")]
 MEMS = [("core", "dm", "DataMemory"), ("core", "pm", "Program_Memory"), ("mem", "dm", "DataMemory")]
 MERGE_GAP = 0x40  # registers of one class closer than this make one range
 
-# Registers the library names: (kind, register name, C++ name).
+# Registers the library names: (kind, module, register name, C++ name). The
+# module tells apart registers of one name in a tile (Spare_Reg is in two).
 NAMED = [
-    ("core", "Core_Control", "kCoreControl"),
-    ("core", "Core_PC", "kCorePc"),
-    ("core", "Core_Processor_Bus", "kCoreProcessorBus"),
+    ("core", "aie4_core_module", "Core_Control", "kCoreControl"),
+    ("core", "aie4_core_internal_module", "Core_PC", "kCorePc"),
+    ("core", "aie4_core_module", "Core_Processor_Bus", "kCoreProcessorBus"),
 ]
 # Fields of the core registers that the library writes: (register, field, C++ name).
 CORE_FIELDS = [
@@ -213,12 +214,14 @@ def build():
     descs = {}  # (kind, name) -> description of the register
     fields = {}  # (kind, register, field) -> bits
     mems = {}  # (kind, name) -> (offset, description)
+    by_module = {}  # (kind, module, name) -> offset
     for r in rows:
         if r["tile"] not in KIND:
             continue
         kind = KIND[r["tile"]]
         if r["kind"] == "register":
             regs[(kind, r["#name"])] = int(r["address"], 16)
+            by_module[(kind, r["module"], r["#name"])] = int(r["address"], 16)
             descs[(kind, r["#name"])] = r["description"]
         elif r["kind"] == "field":
             fields[(kind, r["parent"], r["#name"])] = r["bits"]
@@ -384,8 +387,10 @@ def build():
     w("};")
     w("")
     w("// --- 3. Core registers (offsets in the core tile) ---")
-    for kind, name, cpp in NAMED:
-        w("inline constexpr uint32_t %s = 0x%06x;  // %s" % (cpp, regs[(kind, name)], name))
+    for kind, module, name, cpp in NAMED:
+        if (kind, module, name) not in by_module:
+            fail("no register %s in %s %s" % (name, kind, module))
+        w("inline constexpr uint32_t %s = 0x%06x;  // %s" % (cpp, by_module[(kind, module, name)], name))
     for reg, field, cpp in CORE_FIELDS:
         if ("core", reg, field) not in fields:
             fail("core %s has no field %s" % (reg, field))

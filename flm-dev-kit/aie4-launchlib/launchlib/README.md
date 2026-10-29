@@ -61,7 +61,7 @@ A full host program is `../pm_runtime_load_singletile/host_test/test.cpp`.
 flowchart LR
   subgraph Offline["Offline (Python)"]
     LP[iron/launch_plan.py<br/>packet ids, channels] --> LR[iron/launch_routes.py<br/>routes in the design]
-    LR --> AIECC[aiecc + chess<br/>design build]
+    LR --> AIECC[aiecc + Peano<br/>design build]
     AIECC --> MP[tools/make_package.py]
     LP --> MP
   end
@@ -166,7 +166,7 @@ They do not read files. They do not use one another.
 | `iron/launch_plan.py` | **The control plan.** It is the one table of packet ids and channels. One `TileRoute` for each tile (for example `TileRoute(column=0, row=2, request_id=27, chan=0)`). One `AnswerRoute` for each column (`AnswerRoute(column=0, answer_id=1)`). No number of the plan is in C++. |
 | `iron/launch_routes.py` | `launch_routes(shim, mem, computes, COL)`. A design calls it in its `device_body`. It adds the request routes, the answer routes and their shim allocations. |
 | `iron/README.md` | How to change a native IRON design for the launch library. |
-| `tools/make_package.py` | Makes the package. It links each core at PM base 0 and at `0x4000` with chess. It writes the control plan into `manifest.txt`. |
+| `tools/make_package.py` | Makes the package. It links each core at PM base 0 and at `0x4000` with the Peano linker. It writes the control plan into `manifest.txt`. |
 | `tools/gen_hw.py` | Makes `hw/hw_gen.hpp` from `registers.tsv` of the knowledge base and from `tools/device_npu9.py` (the device facts that are not registers: array size, address fields, token actors, each with its source). It checks the table (no overlap, every range in its window, the same Ctrl->queue distance and field bits on every channel). `--check` compares the file with a new output. |
 | `tests/` | Section 8. |
 | `docs/multi_uc_proposal.html` | Design of the control program: IR, job borders, the 6 uCs (`UcSplit`, barriers rb0..rb3), barrier device tests. |
@@ -212,11 +212,12 @@ The control plan (channel, answer id) is not in `hw/`. It comes from the routes 
 
 #### 3.1.1 Core images
 
-Each bank is a separate link. It uses the same link command as `aiecc` (`xchesscc_wrapper aie4 ... +l <bcf>`).
-The BCF has two changed lines: `_symbol _main_init <base>` and `_reserved PM 0x0 <base>`.
-Thus a design with a global jump operates correctly from each bank.
-For the three fp32 designs, the code bytes are the same in the two banks.
-Only 31 DM words (the jump table) are different, by `+0x4000`.
+Each bank is a separate link. It uses the same link command as `aiecc` (Peano `clang` with `ld.lld`
+and the linker script `project/ldScripts_main_core_<c>_<r>.ld.script`).
+The script has two changed lines: `program (RX) : ORIGIN = <base>, LENGTH = 0x4000` and `. = <base>;`.
+Thus a design with a global jump or call operates correctly from each bank.
+Peano puts no data in DM, so the images have PM blocks only.
+Between the two banks, 6 to 18 PM words are different (absolute addresses in the code).
 
 The linked ELF stays in `work/<design>/<c>_<r>_b<bank>/core.elf`. The image format is:
 
@@ -329,6 +330,20 @@ Each step of the strategy takes the `KernelContext` of the kernel. `UcdmaStrateg
 `PacketsStrategy` keeps the packet buffer (all kernels) and the state of one kernel (the free BD ids, the columns of the
 next PM); `load` resets the state of one kernel, so none leaks to the next kernel.
 The reset part and the runtime sequence are the same for every transport. They are not in the strategy.
+
+Two rules found on the NPU (packets transport and PM banks):
+
+- In a core stream, a PM write packet must not be followed directly by a BD write packet
+  (0xAC000): the tile then stops taking packets (BDs, Core_Control and the answer are never
+  applied) and the app hangs. Chess has the same hang when its DM image is moved after the BDs;
+  it never showed before because the chess DM image (0xC00) always sat between PM and BDs, and
+  Peano images have no DM data.
+  `PacketsStrategy::add_init` writes the locks before the BDs, so in an app stream the PM is
+  followed by DM or lock writes (tested: PM then BDs hangs; PM then locks passes). `app_streams`
+  fails for a core with BDs but no locks or DM. The next-PM streams are PM only (they pass).
+- A bank image must end at least 256 B before the end of its bank (`BANK_TAIL_FREE` in
+  `tools/make_package.py`, which checks it). A bank-1 image with code up to 0x7FE0 hangs the core;
+  the same code up to 0x7EE0 runs. The core likely fetches past the end of the PM.
 
 ```mermaid
 classDiagram

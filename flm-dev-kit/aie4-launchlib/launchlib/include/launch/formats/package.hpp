@@ -8,7 +8,7 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// The build of a design (aiecc, chess) leaves files. tools/make_package.py turns
+// The build of a design (aiecc, Peano) leaves files. tools/make_package.py turns
 // them into a package folder with one sub-folder for each app:
 //
 //   init.cdo                 formats/cdo.hpp       the register writes of the setup

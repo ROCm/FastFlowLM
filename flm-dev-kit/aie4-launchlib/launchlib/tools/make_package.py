@@ -11,14 +11,15 @@ For each design the folder PKG_DIR/NAME/ gets:
     core_<c>_<r>_b1.img       the same, linked at PM base 0x4000
     manifest.txt              names and sizes (see below)
 
-Bank 0 is the ELF of aiecc, linked again with the same BCF, so that all files
-come from one tool. The link is the link command of aiecc (`xchesscc_wrapper
-aie4 ... +l <bcf>`; chess runs `bridge` with the license setup of aietools)
-with a BCF that has two changed lines:
-`_symbol _main_init <base>` and `_reserved PM 0x0 <base>` (MEASURED: for the
-three fp32 designs the code bytes are the same at each base and only the jump
-table in the DM changes, by +base. Both banks are linked, not derived from one
-another: a design with a global jump would differ in the code too).
+The designs are built with `aiecc --peano` (Peano, the LLVM compiler of
+aietools; no chess license). Bank 0 is the ELF of aiecc, linked again, so that
+all files come from one tool. The link is the link command of aiecc (Peano
+`clang ... -fuse-ld=ld.lld <core .o> -Wl,-T,<linker script>`) with the linker
+script `project/ldScripts_main_core_<c>_<r>.ld.script` of aiecc, changed in
+two places: the `program` memory is `ORIGIN = <base>, LENGTH = 16 KB`, and
+the `. = 0x0;` before `.text` is `. = <base>;`. So `__start` (crt0) is at the
+base, where the core starts (Core_PC). Both banks are linked, not derived from
+one another: the code has absolute addresses (calls, jumps).
 
 The core ELFs stay in `work/<design>/<c>_<r>_b<bank>/core.elf`. The package has
 only what the C++ library reads: the images. The ELF is read here, once
@@ -63,9 +64,10 @@ one gets a package too. What only the sequence knows is in the C++ sequence:
 the element size of a kernel argument (`Arg::elem_bytes`) and the shim channel
 of each transfer (`ShimChannel`; the `aie.shim_dma_allocation` names are not
 in the manifest).
-The chess link logs and maps are in `--work DIR` (default: `work/` next to PKG_DIR).
+The link scripts and logs are in `--work DIR` (default: `work/` next to PKG_DIR).
+Peano: `--peano DIR`, else $PEANO, else $AIETOOLS_ROOT/lnx64.o/tools/peano.
 Environment: source util-scripts/setup-mlir-environment.sh and
-mlir-aie/activate-env.sh first (xchesscc_wrapper and xchesscc on PATH).
+mlir-aie/activate-env.sh first.
 """
 import argparse
 import os
@@ -78,10 +80,15 @@ from concurrent.futures import ThreadPoolExecutor
 
 BASES = {0: 0x0000, 1: 0x4000}
 BANK_BYTES = 0x4000  # one bank = half the PM: a chain loads the next app in the other half
+# Free bytes at the end of each bank. Found on the NPU: a bank-1 image whose
+# code ends at 0x7FE0 (32 B before the end of the PM) hangs the core; the same
+# code ending at 0x7EE0 runs. The core likely fetches past the end of the PM.
+# Keep the same rule for bank 0, so both banks hold the same images.
+BANK_TAIL_FREE = 0x100
 PC_ALIGN = 16
-MAIN_INIT = re.compile(r"^_symbol _main_init .*$", re.M)
-INCLUDE = re.compile(r"^_include\s+_file\s+(\S+)", re.M)
-BCF = re.compile(r"main_core_(\d+)_(\d+)\.bcf$")
+LDSCRIPT = re.compile(r"^ldScripts_main_core_(\d+)_(\d+)\.ld\.script$")
+PROGRAM = re.compile(r"^(\s*program\s*\(RX\)\s*:\s*)ORIGIN\s*=\s*0\s*,\s*LENGTH\s*=\s*0x8000\s*$", re.M)
+TEXT_START = re.compile(r"^(\s*)\.\s*=\s*0x0\s*;(\s*\n\s*\.text\s*:)", re.M)
 
 IMG_MAGIC = 0x474D4941  # 'AIMG'
 PM, DM = 0, 1
@@ -96,28 +103,35 @@ def die(msg):
     sys.exit("make_package: " + msg)
 
 
-def rebase_bcf(text, base):
+def rebase_ldscript(text, base):
+    """The linker script of aiecc with the code in the bank at `base` (16 KB).
+    The linker fails if the code does not fit."""
     if base % PC_ALIGN:
         die("PM base %#x is not a multiple of %d" % (base, PC_ALIGN))
-    if not MAIN_INIT.search(text):
-        die("BCF has no '_symbol _main_init' line")
-    text = MAIN_INIT.sub("_symbol _main_init %s" % (hex(base) if base else "0"), text)
-    if not text.endswith("\n"):
-        text += "\n"
-    # Keep the code in its bank (the linker fails if it does not fit 16 KB).
-    if base:
-        text += "_reserved PM 0x0 %#x // keep code out of the lower PM\n" % base
-    else:
-        text += "_reserved PM %#x %#x // keep code out of the upper PM (bank 1)\n" % (BANK_BYTES, BANK_BYTES)
+    text, n = PROGRAM.subn(r"\g<1>ORIGIN = %#x, LENGTH = %#x" % (base, BANK_BYTES), text)
+    if n != 1:
+        die("linker script: no single 'program (RX) : ORIGIN = 0, LENGTH = 0x8000' line")
+    text, n = TEXT_START.subn(r"\g<1>. = %#x;\g<2>" % base, text)
+    if n != 1:
+        die("linker script: no single '. = 0x0;' before '.text'")
     return text
 
 
-def link_command(objs, bcf, out_elf, workdir):
-    """The link of aiecc (the `elfs_main_core_*` step of `aiecc -v`)."""
-    if not shutil.which("xchesscc_wrapper"):
-        die("xchesscc_wrapper is not on PATH (source the environment).")
-    return ["xchesscc_wrapper", "aie4", "+w", os.path.join(workdir, "w"), "-d", "-f",
-            *objs, "+l", bcf, "-o", out_elf]
+def find_peano(arg):
+    p = arg or os.environ.get("PEANO")
+    if not p and os.environ.get("AIETOOLS_ROOT"):
+        p = os.path.join(os.environ["AIETOOLS_ROOT"], "lnx64.o", "tools", "peano")
+    if not p or not os.path.exists(os.path.join(p, "bin", "ld.lld")):
+        die("Peano not found (use --peano DIR, or set PEANO or AIETOOLS_ROOT).")
+    return os.path.realpath(p)
+
+
+def link_command(peano, obj, script, out_elf):
+    """The link of aiecc (the `elfs_main_core_*` step of `aiecc -v --peano`)."""
+    return [os.path.join(peano, "bin", "clang"), "-O2", "--target=aie4-none-unknown-elf",
+            "-fuse-ld=" + os.path.join(peano, "bin", "ld.lld"), obj,
+            "-Wl,--gc-sections", "-Wl,--emit-relocs", "-Wl,--orphan-handling=error",
+            "-Wl,-T," + script, "-o", out_elf]
 
 
 # ---- the images of a core ELF ------------------------------------------------
@@ -177,11 +191,13 @@ def extract_images(elf, name="elf"):
 
 
 def check_bank(blocks, base, name):
-    """The PM blocks of a bank are in [base, base + 16 KB)."""
+    """The PM blocks of a bank are in [base, base + 16 KB - BANK_TAIL_FREE)."""
+    end = base + BANK_BYTES - BANK_TAIL_FREE
     for space, offset, words, _ in blocks:
-        if space == PM and (offset < base or offset + 4 * len(words) > base + BANK_BYTES):
-            die("%s: PM %#x..%#x is not in the bank %#x..%#x (16 KB, half the PM)" %
-                (name, offset, offset + 4 * len(words), base, base + BANK_BYTES))
+        if space == PM and (offset < base or offset + 4 * len(words) > end):
+            die("%s: PM %#x..%#x is not in %#x..%#x (16 KB bank, half the PM, "
+                "minus %d free bytes at the end: see BANK_TAIL_FREE)" %
+                (name, offset, offset + 4 * len(words), base, end, BANK_TAIL_FREE))
 
 
 def write_img(path, blocks):
@@ -279,24 +295,23 @@ def check_against_cdo(name, project, elf_val, elf_mask):
     return len(elf_val)
 
 
-def relink(root, col, row, base, workdir):
+def relink(root, col, row, base, workdir, peano):
     """Link the core at PM base `base`. Returns the path of the ELF in `workdir`."""
     project = os.path.join(root, "project")
     tag = "%d_%d" % (col, row)
-    bcf_path = os.path.join(project, "main_core_%s.bcf" % tag)
-    text = open(bcf_path).read()
-    objs = [os.path.join(project, "objects_main_core_%s" % tag, "objects_main_core_%s.o" % tag)]
-    objs += [os.path.realpath(os.path.join(root, m)) for m in INCLUDE.findall(text)]
-    for o in objs:
+    text = open(os.path.join(project, "ldScripts_main_core_%s.ld.script" % tag)).read()
+    # The script names the kernel objects with INPUT(<absolute path>).
+    obj = os.path.join(project, "objects_main_core_%s" % tag, "objects_main_core_%s.o" % tag)
+    for o in [obj] + re.findall(r"^INPUT\((\S+)\)", text, re.M):
         if not os.path.exists(o):
             die("missing object %s" % o)
     if os.path.isdir(workdir):
         shutil.rmtree(workdir)
     os.makedirs(workdir)
-    bcf = os.path.join(workdir, "main_core_%s.bcf" % tag)
-    open(bcf, "w").write(rebase_bcf(text, base))
+    script = os.path.join(workdir, "main_core_%s.ld.script" % tag)
+    open(script, "w").write(rebase_ldscript(text, base))
     out_elf = os.path.join(workdir, "core.elf")
-    cmd = link_command(objs, bcf, out_elf, workdir)
+    cmd = link_command(peano, obj, script, out_elf)
     log = os.path.join(workdir, "link.log")
     with open(log, "w") as f:
         rc = subprocess.call(cmd, stdout=f, stderr=subprocess.STDOUT)
@@ -385,15 +400,16 @@ def manifest(name, root, cores):
     return "\n".join(out) + "\n"
 
 
-def make(name, folder, outdir, keep_elfs=False, workroot=None, jobs=1):
+def make(name, folder, outdir, keep_elfs=False, workroot=None, jobs=1, peano=None):
     root = os.path.realpath(folder)
     project = os.path.join(root, "project")
     if not os.path.isdir(project):
         die("%s: no project/ folder. Run `make` in the design folder." % name)
     cores = sorted((int(m.group(1)), int(m.group(2)))
-                   for f in os.listdir(project) if (m := BCF.search(f)))
+                   for f in os.listdir(project) if (m := LDSCRIPT.match(f)))
     if not cores:
-        die("%s: no project/main_core_*.bcf" % name)
+        die("%s: no project/ldScripts_main_core_*.ld.script (build with aiecc --peano)" % name)
+    peano = find_peano(peano)
     d = os.path.join(outdir, name)
     os.makedirs(d, exist_ok=True)
     cdo = os.path.join(project, "cdo_main", "main_aie_cdo_init.bin")
@@ -406,36 +422,42 @@ def make(name, folder, outdir, keep_elfs=False, workroot=None, jobs=1):
     if workroot is None:
         workroot = os.path.join(os.path.dirname(os.path.abspath(outdir)), "work")
     work = os.path.join(workroot, name)
-    # The links are independent: run `jobs` at a time (each is one xchesscc process).
+    # The links are independent: run `jobs` at a time (each is one clang/lld process).
     def link(job):
         c, r, bank = job
         workdir = os.path.join(work, "%d_%d_b%d" % (c, r, bank))
         elf = os.path.join(workdir, "core.elf")
         if not (keep_elfs and os.path.exists(elf)):
-            elf = relink(root, c, r, BASES[bank], workdir)
+            elf = relink(root, c, r, BASES[bank], workdir, peano)
         return elf
     todo = [(c, r, bank) for c, r in cores for bank in BASES]
     with ThreadPoolExecutor(max(1, jobs)) as pool:
         elfs = dict(zip(todo, pool.map(link, todo)))
     elf_val, elf_mask = {}, {}
+    pm_end = 0  # end of the largest bank-0 PM image
     for c, r in cores:
         for bank, base in BASES.items():
             elf = elfs[(c, r, bank)]
             tag = "%s core %d_%d bank %d" % (name, c, r, bank)
             blocks = extract_images(open(elf, "rb").read(), tag)
             check_bank(blocks, base, tag)
+            if bank == 0:
+                pm_end = max([pm_end] + [o + 4 * len(w) for s, o, w, _ in blocks if s == PM])
             write_img(os.path.join(d, "core_%d_%d_b%d.img" % (c, r, bank)), blocks)
             if bank == 0:
                 add_bank0_words(elf_val, elf_mask, c, r, blocks)
     words = check_against_cdo(name, project, elf_val, elf_mask)
     open(os.path.join(d, "manifest.txt"), "w").write(manifest(name, root, cores))
-    print("package %s: %d cores, bank 0 equals the elfs CDO of aiecc (%d words)" % (name, len(cores), words))
+    print("package %s: %d cores, bank 0 equals the elfs CDO of aiecc (%d words); "
+          "largest PM image %d B, %d B free in the bank" %
+          (name, len(cores), words, pm_end, BANK_BYTES - BANK_TAIL_FREE - pm_end))
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("-o", "--out", required=True)
-    ap.add_argument("--work", help="folder of the chess links (default: work/ next to the -o folder)")
+    ap.add_argument("--work", help="folder of the links (default: work/ next to the -o folder)")
+    ap.add_argument("--peano", help="Peano install folder (default: $PEANO, else $AIETOOLS_ROOT/lnx64.o/tools/peano)")
     ap.add_argument("--keep-elfs", action="store_true", help="do not link again a core ELF that exists in work/")
     ap.add_argument("-j", "--jobs", type=int, default=2, help="links to run at the same time (default 2)")
     ap.add_argument("designs", nargs="+", metavar="NAME=FOLDER")
@@ -451,7 +473,7 @@ def main():
         if name in names:
             die("duplicate design name " + name)
         names.append(name)
-        make(name, folder, a.out, a.keep_elfs, a.work, a.jobs)
+        make(name, folder, a.out, a.keep_elfs, a.work, a.jobs, a.peano)
 
 
 if __name__ == "__main__":

@@ -96,8 +96,24 @@ private:
         k.fail(std::format("the {} has BD or lock writes, but the shims get no control packets", tile.describe()));
   }
 
-  /// The streams of the app, in the order of (column, row): PM and DM images
-  /// (cores), BDs, locks, start queues, then Core_Control = 1. A tile with no
+  /// Write the PM images of `images` to `words`.
+  ///
+  /// Found on the NPU (not in the spec): when a PM write packet is followed
+  /// directly by a DMA BD write packet (0xAC000), the core tile stops taking
+  /// packets: the BDs, Core_Control and the answer are never applied, and the
+  /// app hangs. Proven with both compilers (2026-10-28): chess hangs the same
+  /// way when its DM image is moved after the BDs. Chess never hit it before
+  /// because its DM image (0xC00) always sat between PM and BDs; Peano images
+  /// have no DM data. So add_init writes the locks before the BDs, and
+  /// app_streams fails for a core with BDs but no locks or DM.
+  static void put_pm(std::vector<uint32_t> &words, const std::vector<Image> &images) {
+    for (const Image &im : images)
+      if (im.pm)
+        pkt::put_block(words, CoreTile::kPmOffset + im.offset, im.words);
+  }
+
+  /// The streams of the app, in the order of (column, row): PM images (put_pm),
+  /// DM images, locks, BDs, start queues, then Core_Control = 1. A tile with no
   /// state to load (only switches) gets no stream; one with state must have routes.
   std::vector<pkt::PacketStream> app_streams(const KernelContext &k) {
     std::vector<std::pair<Tile, std::vector<uint32_t>>> tiles; // the words of each tile
@@ -105,9 +121,18 @@ private:
       if (!core.program && !has_init(core.init))
         continue;
       std::vector<uint32_t> &words = tiles.emplace_back(tile, std::vector<uint32_t>{}).second;
-      for (const Image &im : core.bank[k.c.run.bank])
-        if (!im.pm || k.load_pm)
-          pkt::put_block(words, (im.pm ? CoreTile::kPmOffset : 0u) + im.offset, im.words);
+      const std::vector<Image> &images = core.bank[k.c.run.bank];
+      if (k.load_pm)
+        put_pm(words, images);
+      bool has_dm = false;
+      for (const Image &im : images)
+        if (!im.pm) {
+          pkt::put_block(words, im.offset, im.words);
+          has_dm = true;
+        }
+      if (k.load_pm && !has_dm && core.init.lock.empty() && !core.init.bd.empty())
+        k.fail(std::format("the {} has BDs but no locks or DM: a BD write would follow the PM (see put_pm)",
+                           tile.describe()));
       add_init(words, tile, core.init);
       if (core.program)
         pkt::put_block(words, tile.offset_of(tile.core_control()), {hw::kCoreControlEnable});
@@ -142,10 +167,7 @@ private:
     for (const auto &[tile, core] : k.next->cores) {
       if (!core.program)
         continue;
-      std::vector<uint32_t> &words = tiles.emplace_back(tile, std::vector<uint32_t>{}).second;
-      for (const Image &im : core.bank[k.c.next->bank])
-        if (im.pm)
-          pkt::put_block(words, CoreTile::kPmOffset + im.offset, im.words);
+      put_pm(tiles.emplace_back(tile, std::vector<uint32_t>{}).second, core.bank[k.c.next->bank]);
     }
     return streams(k.run, tiles);
   }
@@ -208,12 +230,13 @@ private:
     return !init.bd.empty() || !init.lock.empty() || !init.start_queue.empty();
   }
 
-  /// Append the packets of the init writes of `tile` to `words`: BDs, locks, start queues.
+  /// Append the packets of the init writes of `tile` to `words`: locks, BDs, start queues.
+  /// Locks come first so a PM block is never followed directly by a BD write (see put_pm).
   static void add_init(std::vector<uint32_t> &words, const Tile &tile, const TileInit &init) {
-    for (const CdoWrite &b : init.bd)
-      pkt::put_block(words, tile.offset_of(b.addr), b.data);
     for (const CdoWrite &l : init.lock)
       pkt::put_block(words, tile.offset_of(l.addr), l.data);
+    for (const CdoWrite &b : init.bd)
+      pkt::put_block(words, tile.offset_of(b.addr), b.data);
     for (const CdoWrite &q : init.start_queue)
       pkt::put_block(words, tile.offset_of(q.addr), {q.data[0]});
   }
