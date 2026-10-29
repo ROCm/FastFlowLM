@@ -83,7 +83,12 @@ int main() {
            R"({"configs":[{"kind":"warm","prev":"","run":{"app":"vadd","bank":0},"next":{"app":"vmul","bank":1}}]})",
            "needs the previous app");
   bad_json("prev on cold", R"({"configs":[{"kind":"cold","app":"vadd","prev":"vmul"}]})",
-           "only a warm kernel has a previous app");
+           "a cold kernel has no 'prev'");
+  bad_json("next on cold", R"({"configs":[{"kind":"cold","app":"vadd","next":{"app":"vmul","bank":1}}]})",
+           "a cold kernel has no 'next'");
+  bad_json("app on warm", R"({"configs":[{"kind":"warm","prev":"a","app":"vadd","run":{"app":"vadd","bank":0}}]})",
+           "a warm kernel has no 'app'");
+  bad_json("app on reset", R"({"configs":[{"kind":"reset","app":"vadd"}]})", "a reset kernel has no 'app'");
   bad_json("bad transport", R"({"transport":"dma","configs":[{"kind":"cold","app":"vadd"}]})", "transport");
   bad_json("same banks",
            R"({"configs":[{"kind":"warm","prev":"vmul","run":{"app":"vadd","bank":0},"next":{"app":"vmul","bank":0}}]})",
@@ -108,7 +113,7 @@ int main() {
   ConfigList end_cpp;
   end_cpp.configs = {warm("vmul", {"vminus", 0}, std::nullopt)};
   CHECK(end_json == end_cpp, "warm without next: the C++ list and the JSON list differ");
-  CHECK(!end_json.configs[0].next, "warm without next: next is set");
+  CHECK(!end_json.configs[0].next(), "warm without next: next is set");
   CHECK(end_json.configs[0].name == "vmul_then_vminus_b0", "warm without next: name '%s'",
         end_json.configs[0].name.c_str());
   CHECK(config_from_json(config_to_json(end_json)) == end_json, "warm without next: round trip");
@@ -126,6 +131,17 @@ int main() {
     bad_json("sequence not a string", R"({"configs":[{"kind":"cold","app":"vadd","sequence":1}]})",
              "configs[0]: 'sequence' must be a string");
     bad_json("sequence on reset", R"({"configs":[{"kind":"reset","sequence":"x"}]})", "no sequence");
+  }
+
+  // 4d. packet_arg: default 4, written only when not 4
+  {
+    CHECK(end_json.packet_arg == kDefaultPacketArg, "packet_arg default %u", end_json.packet_arg);
+    CHECK(config_to_json(end_json).find("\"packet_arg\"") == std::string::npos, "packet_arg 4 written");
+    const ConfigList p = config_from_json(R"({"packet_arg":3,"configs":[{"kind":"cold","app":"vadd"}]})");
+    CHECK(p.packet_arg == 3, "packet_arg read %u", p.packet_arg);
+    CHECK(config_from_json(config_to_json(p)) == p, "packet_arg: round trip");
+    bad_json("packet_arg not a number", R"({"packet_arg":"4","configs":[]})", "'packet_arg' must be an unsigned number");
+    bad_json("packet_arg negative", R"({"packet_arg":-1,"configs":[]})", "'packet_arg' must be an unsigned number");
   }
 
   // 5. Core_Processor_Bus of core (0, 2): 0x006a3060

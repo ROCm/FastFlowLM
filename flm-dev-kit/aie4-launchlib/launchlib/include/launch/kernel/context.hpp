@@ -48,25 +48,28 @@ using Apps = std::map<std::string, Package>;
 /// name here, one time. `next` and `prev` are null when the entry has no such
 /// app (`next`: cold; `prev`: cold, chain_start). A step tests the pointer, not
 /// the `Config`, to know if the app is there; for its bank it reads
-/// `c.next->bank`.
+/// `run_bank` or `next_bank`.
 struct KernelContext {
   cert::Writers &w; ///< one Writer per uC; the reset spreads over uCs by tile (cert::UcSplit, reset.hpp); the other steps use UcSplit::uc_0 (uC 0)
   const Config &c;
-  const Package &run;            ///< the package of `c.run.app`; an empty package for `reset`
-  const Package *next = nullptr; ///< the package of `c.next->app` (chain_start, warm)
-  const Package *prev = nullptr; ///< the package of `c.prev` (warm)
+  const Package &run;            ///< the package of `c.run().app`; an empty package for `reset`
+  const Package *next = nullptr; ///< the package of `c.next()->app` (chain_start, warm with next)
+  const Package *prev = nullptr; ///< the package of the previous app (warm)
+  const int run_bank;            ///< the PM bank of `run` (0 for reset)
+  const int next_bank;           ///< the PM bank of `next` (0 when there is no `next`)
   const bool load_pm;            ///< the load part writes the PM of the app (`Recipe::load_pm`, pipeline.hpp)
 
   KernelContext(cert::Writers &w, const Apps &apps, const Config &c, bool load_pm)
-      : w(w), c(c), run(c.kind == Config::Kind::reset ? no_app() : find(apps, c, c.run.app)), next(c.next ? &find(apps, c, c.next->app) : nullptr),
-        prev(c.kind == Config::Kind::warm ? &find(apps, c, c.prev) : nullptr), load_pm(load_pm) {}
+      : w(w), c(c), run(c.kind() == Config::Kind::reset ? no_app() : find(apps, c, c.run().app)),
+        next(c.next() ? &find(apps, c, c.next()->app) : nullptr), prev(prev_of(apps, c)), run_bank(c.run().bank),
+        next_bank(c.next() ? c.next()->bank : 0), load_pm(load_pm) {}
 
   /// The next app has a PM image in its bank: the next_pm part has work.
   bool has_next_pm() const {
     if (!next)
       return false;
     for (const auto &[tile, core] : next->cores)
-      for (const Image &im : core.bank[c.next->bank])
+      for (const Image &im : core.bank[next_bank])
         if (im.pm)
           return true;
     return false;
@@ -91,6 +94,11 @@ private:
     if (it == apps.end())
       fail(c, "the package of app '" + app + "' is not loaded");
     return it->second;
+  }
+
+  static const Package *prev_of(const Apps &apps, const Config &c) {
+    const auto *w = std::get_if<Config::Warm>(&c.spec);
+    return w ? &find(apps, c, w->prev) : nullptr;
   }
 };
 

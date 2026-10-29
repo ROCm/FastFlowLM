@@ -24,9 +24,13 @@
 //                                             app (`k.next`) into its bank
 //   wait_next_pm    after the sequence        wait for that write (default:
 //                                             nothing)
-//   packet_buffer   -                         the host buffer of the transport
-//                                             and its kernel argument (nothing
-//                                             for ucdma)
+//   reserved_arg    -                         the kernel argument of the
+//                                             transport's own buffer; no
+//                                             runtime sequence may use it
+//                                             (nothing for ucdma)
+//   packet_buffer   after all kernels         the host buffer of the transport;
+//                                             it goes in `reserved_arg`
+//                                             (nothing for ucdma)
 //
 // For one kernel the pipeline calls: load, write_next_pm, (sequence),
 // wait_next_pm. It calls the next_pm steps only after load of the same kernel
@@ -51,12 +55,6 @@
 
 namespace launch::detail {
 
-/// A host buffer that a transport needs, and the kernel argument it goes in.
-struct PacketBuffer {
-  unsigned arg;
-  std::vector<char> bytes;
-};
-
 class TransportStrategy {
 public:
   virtual ~TransportStrategy() = default;
@@ -73,9 +71,13 @@ public:
   /// sequence.
   virtual void wait_next_pm(KernelContext &) {}
 
-  /// The packet buffer and its kernel argument. Nothing for a transport
-  /// without one. The argument is known before the first kernel is built.
-  virtual std::optional<PacketBuffer> packet_buffer() const { return std::nullopt; }
+  /// The kernel argument that the transport keeps for its own buffer. No
+  /// runtime sequence may use it. Nothing for a transport without one.
+  virtual std::optional<unsigned> reserved_arg() const { return std::nullopt; }
+
+  /// The bytes of the host buffer; it goes in kernel argument `reserved_arg()`.
+  /// Nothing for a transport without one (then `reserved_arg()` is nothing too).
+  virtual std::optional<std::vector<char>> packet_buffer() const { return std::nullopt; }
 };
 
 } // namespace launch::detail

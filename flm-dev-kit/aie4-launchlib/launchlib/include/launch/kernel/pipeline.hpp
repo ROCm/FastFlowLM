@@ -56,6 +56,7 @@
 #include "launch/rt/rt.hpp"
 #include "launch/transport/strategy.hpp"
 
+#include <set>
 #include <stdexcept>
 
 namespace launch::detail {
@@ -98,7 +99,7 @@ inline Recipe recipe(Config::Kind kind) {
 /// The result of one kernel.
 struct KernelBuild {
   cert::ProgramSet program;
-  unsigned arg_count = 0; ///< kernel arguments that the runtime sequence uses
+  std::set<unsigned> args; ///< the kernel arguments that the runtime sequence uses
 };
 
 /// Builds the program of each kernel (Template Method). The parts that depend
@@ -112,7 +113,7 @@ public:
   /// buffer is not counted here (launch.hpp `build` adds it).
   KernelBuild build_kernel(const Config &c) const {
     cert::Writers w(c.name);
-    const Recipe r = recipe(c.kind);
+    const Recipe r = recipe(c.kind());
     KernelContext k(w, apps_, c, r.load_pm);
     const bool next_pm = r.next_pm && k.has_next_pm();
     KernelBuild out;
@@ -123,7 +124,7 @@ public:
     if (next_pm)
       transport_.write_next_pm(k);
     if (r.sequence)
-      out.arg_count = run_sequence(k);
+      run_sequence(k, out);
     if (next_pm)
       transport_.wait_next_pm(k);
 
@@ -132,22 +133,22 @@ public:
   }
 
 private:
-  /// Write the runtime sequence `c.sequence_key()` (default: `run.app`).
-  /// Returns the number of kernel arguments that it uses.
-  unsigned run_sequence(KernelContext &k) const {
+  /// Write the runtime sequence `c.sequence_key()` (default: the run app).
+  /// Puts the kernel arguments that it uses in `out`.
+  void run_sequence(KernelContext &k, KernelBuild &out) const {
     const Config &c = k.c;
-    const std::string &key = c.sequence_key();
+    const std::string key = c.sequence_key();
     const auto seq = seqs_.find(key);
     if (seq == seqs_.end())
       throw std::invalid_argument("configuration '" + c.name + "': no runtime sequence '" + key + "' for app '" +
-                                  c.run.app + "'");
+                                  c.run().app + "'");
     Rt rt(k.w, k.run);
     try {
       seq->second(rt);
     } catch (const std::exception &e) {
       throw std::runtime_error("configuration '" + c.name + "': runtime sequence '" + key + "': " + e.what());
     }
-    return rt.max_arg();
+    out.args = rt.args();
   }
 
   const Apps &apps_;

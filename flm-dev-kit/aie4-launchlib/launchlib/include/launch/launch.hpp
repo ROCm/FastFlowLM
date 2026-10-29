@@ -79,16 +79,17 @@ struct Result {
   std::optional<unsigned> packet_arg;    ///< its kernel argument (packets transport; nothing for ucdma)
   std::vector<std::string> kernel_names; ///< `main:<name>`, in the order of the list
   std::vector<KernelStats> stats;        ///< in the order of the list
-  unsigned arg_count = 0;                ///< kernel arguments: 3, or 4 with packets
+  unsigned arg_count = 0;                ///< kernel arguments: the largest used (sequences, packet_arg) + 1
   double build_ms = 0;
 };
 
 namespace detail {
 
 /// The one place that knows the transports (a factory).
-inline std::unique_ptr<TransportStrategy> make_transport(Transport t) {
+/// `packet_arg`: the kernel argument of the packet buffer (packets only).
+inline std::unique_ptr<TransportStrategy> make_transport(Transport t, unsigned packet_arg) {
   switch (t) {
-  case Transport::packets: return std::make_unique<PacketsStrategy>();
+  case Transport::packets: return std::make_unique<PacketsStrategy>(packet_arg);
   case Transport::ucdma: return std::make_unique<UcdmaStrategy>();
   }
   throw std::invalid_argument("unknown transport");
@@ -136,8 +137,8 @@ inline Result build(const ConfigList &list, const SequenceMap &seqs) {
   // loader also sorts and checks the init CDO.
   Apps apps;
   for (const Config &c : list.configs)
-    for (const std::string &app : {c.run.app, c.next ? c.next->app : c.run.app, c.prev})
-      if (!app.empty() && !apps.count(app)) {
+    for (const std::string &app : c.apps())
+      if (!apps.count(app)) {
         Package p;
         try {
           p = load_package(list.package_dir, app);
@@ -148,22 +149,28 @@ inline Result build(const ConfigList &list, const SequenceMap &seqs) {
       }
 
   // The same pipeline for every kernel; the transport is the strategy.
-  const std::unique_ptr<TransportStrategy> transport = make_transport(list.transport);
+  const std::unique_ptr<TransportStrategy> transport = make_transport(list.transport, list.packet_arg);
   const KernelPipeline pipeline(apps, *transport, seqs);
 
   Result res;
   std::vector<cert::NamedProgram> instances;
+  const std::optional<unsigned> reserved = transport->reserved_arg();
   for (const Config &c : list.configs) {
     KernelBuild b = pipeline.build_kernel(c);
-    res.arg_count = std::max(res.arg_count, b.arg_count);
+    if (reserved && b.args.count(*reserved))
+      throw std::invalid_argument("configuration '" + c.name + "': its runtime sequence uses kernel argument " +
+                                  std::to_string(*reserved) + ", the packet buffer (packet_arg)");
+    if (!b.args.empty())
+      res.arg_count = std::max(res.arg_count, *b.args.rbegin() + 1); // largest + 1: gaps are arguments too
     res.stats.push_back(count_ops(c.name, b.program));
     instances.push_back({c.name, std::move(b.program)});
     res.kernel_names.push_back("main:" + c.name);
   }
+  if (reserved)
+    res.arg_count = std::max(res.arg_count, *reserved + 1);
   if (auto pb = transport->packet_buffer()) {
-    res.arg_count = std::max(res.arg_count, pb->arg + 1);
-    res.packets = std::move(pb->bytes);
-    res.packet_arg = pb->arg;
+    res.packets = std::move(*pb);
+    res.packet_arg = reserved;
   }
   res.elf = cert::write_elf(instances, res.arg_count);
   res.build_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

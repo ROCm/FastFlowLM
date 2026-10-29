@@ -84,6 +84,7 @@
 #include <format>
 #include <map>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -180,7 +181,7 @@ public:
     const ShimBdWords words = detail::memcpy_bd_words(c);
     w_.spread(split_, {cert::DmaSyncCopy{ShimTile(a.col).bd_addr(a.dir, a.channel, c.bd_id),
                                   std::vector<uint32_t>(words.begin(), words.end()), c.mem.index}});
-    max_arg_ = std::max(max_arg_, c.mem.index + 1);
+    args_.insert(c.mem.index);
     if (c.push)
       npu_push_bd(a, c.bd_id, c.issue_token);
   }
@@ -192,8 +193,8 @@ public:
     w_.spread(split_, {cert::WaitTcts{ShimTile(a.col).wait_tile(), ShimTile::actor(a.dir, a.channel), 1}});
   }
 
-  /// The number of kernel arguments that the sequence uses.
-  unsigned max_arg() const { return max_arg_; }
+  /// The kernel arguments that the sequence uses.
+  const std::set<unsigned> &args() const { return args_; }
 
 private:
   /// The address of word `index` of the buffer `name`.
@@ -228,7 +229,7 @@ private:
   /// on different uCs. npu_uc_bundle (and so the actions that use it) is one
   /// Bundle on one uC, so it throws under a split by tile.
   cert::UcSplit split_;
-  unsigned max_arg_ = 0;
+  std::set<unsigned> args_;
 };
 
 /// A runtime sequence: the calls of one design. `sequences()` (the host program's sequence.hpp)

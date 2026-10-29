@@ -39,7 +39,7 @@
 //                 takes the complete words (made by put_block) and makes the
 //                 last packet the write with response. It has its offset after
 //                 `PacketBuf::add`.
-//   PacketBuf     The packet buffer (kernel argument kPacketArg): the answer words (one for
+//   PacketBuf     The packet buffer (kernel argument packet_arg): the answer words (one for
 //                 each acknowledged stream of a kernel), then the streams. It
 //                 stores a stream once, however often it is added.
 //
@@ -142,7 +142,7 @@ private:
 // PacketBuf
 //===----------------------------------------------------------------------===//
 
-/// The packet buffer (kernel argument kPacketArg). Equal streams are stored once. Every
+/// The packet buffer (kernel argument packet_arg). Equal streams are stored once. Every
 /// stream starts at a 64-byte boundary. The first `answer_words` words are the
 /// area for the answers; the host never reads it. Each acknowledged stream of a
 /// kernel makes one answer word, and each kernel uses the area from its start,
