@@ -29,7 +29,10 @@
 //       { "kind": "rerun",       "app": "vmul" } ] }
 //
 // `package_dir` and `transport` ("packets", the default, or "ucdma") are
-// optional. An entry may have a `name`; it replaces the default name.
+// optional. An entry may have a `name`; it replaces the default name. An
+// entry (not reset) may have a `sequence`: the key of its runtime sequence in
+// the SequenceMap (default: the app name), e.g. "vadd_big" for a second
+// sequence of vadd.
 //
 // One entry is one kernel of the ELF. The parts of each kind are its recipe
 // (kernel/pipeline.hpp, `recipe`):
@@ -94,6 +97,10 @@ struct Config {
   std::optional<AppBank> next; ///< the app whose PM this kernel writes (optional in warm)
   std::string prev;            ///< warm only: the app of the kernel just before this one
   std::string name;            ///< the kernel name, without `main:`
+  /// The key of the runtime sequence in the SequenceMap; empty: `run.app`.
+  /// One app can have several sequences (other shapes, other buffers).
+  std::string sequence;
+  const std::string &sequence_key() const { return sequence.empty() ? run.app : sequence; }
   bool operator==(const Config &) const = default;
 };
 
@@ -222,8 +229,8 @@ inline void validate(const ConfigList &list) {
         err("bank must be 0 or 1");
     };
     if (c.kind == Config::Kind::reset) {
-      if (!c.run.app.empty() || c.next || !c.prev.empty())
-        err("a reset kernel has no app");
+      if (!c.run.app.empty() || c.next || !c.prev.empty() || !c.sequence.empty())
+        err("a reset kernel has no app and no sequence");
       continue;
     }
     bank_ok(c.run);
@@ -316,7 +323,7 @@ inline ConfigList config_from_json(const std::string &text) {
     };
     for (auto it = e.begin(); it != e.end(); ++it)
       if (it.key() != "kind" && it.key() != "name" && it.key() != "app" && it.key() != "run" &&
-          it.key() != "next" && it.key() != "prev")
+          it.key() != "next" && it.key() != "prev" && it.key() != "sequence")
         fail("unknown key '" + it.key() + "'");
     const std::string kind = str_of(e, "kind");
     const std::string name = e.contains("name") ? str_of(e, "name") : "";
@@ -347,6 +354,8 @@ inline ConfigList config_from_json(const std::string &text) {
     } else {
       fail("kind '" + kind + "' is not reset, cold, chain_start, warm or rerun");
     }
+    if (e.contains("sequence"))
+      out.configs.back().sequence = str_of(e, "sequence");
   }
   validate(out);
   return out;
@@ -382,6 +391,8 @@ inline std::string config_to_json(const ConfigList &list) {
       break;
     }
     e["name"] = c.name;
+    if (!c.sequence.empty())
+      e["sequence"] = c.sequence;
     j["configs"].push_back(e);
   }
   return j.dump(2);

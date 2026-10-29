@@ -482,6 +482,8 @@ Reasons for this order:
 A runtime sequence is the C++ form of the Python `runtime_sequence` of a design. It uses the same calls and names (`rt/rt.hpp`).
 The host program has one function for each design. A `SequenceMap` maps the app name to the function (`host_test/sequence.hpp`).
 The host gives the map to `build(list, seqs)`. `build` calls the function of the app of each kernel.
+An app can have more than one sequence (other shapes, other buffers): a config with `sequence` (JSON `"sequence": "vadd_rev"`)
+uses that key of the map instead of the app name (`Config::sequence_key()`; `host_test/sequence.json`).
 The library does not know a design.
 
 ```cpp

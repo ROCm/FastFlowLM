@@ -114,6 +114,20 @@ int main() {
   CHECK(config_from_json(config_to_json(end_json)) == end_json, "warm without next: round trip");
   CHECK(config_to_json(end_json).find("\"next\"") == std::string::npos, "warm without next: 'next' written");
 
+  // 4c. the sequence key: empty = run.app
+  {
+    const ConfigList s = config_from_json(
+        R"({"configs":[{"kind":"cold","app":"vadd","name":"a"},)"
+        R"({"kind":"rerun","app":"vadd","name":"b","sequence":"vadd_rev"}]})");
+    CHECK(s.configs[0].sequence_key() == "vadd", "no sequence: key '%s'", s.configs[0].sequence_key().c_str());
+    CHECK(s.configs[1].sequence_key() == "vadd_rev", "sequence: key '%s'", s.configs[1].sequence_key().c_str());
+    CHECK(config_from_json(config_to_json(s)) == s, "sequence: round trip");
+    CHECK(config_to_json(end_json).find("\"sequence\"") == std::string::npos, "no sequence: 'sequence' written");
+    bad_json("sequence not a string", R"({"configs":[{"kind":"cold","app":"vadd","sequence":1}]})",
+             "configs[0]: 'sequence' must be a string");
+    bad_json("sequence on reset", R"({"configs":[{"kind":"reset","sequence":"x"}]})", "no sequence");
+  }
+
   // 5. Core_Processor_Bus of core (0, 2): 0x006a3060
   const uint32_t pbus = 0x006a3060u;
   const Manifest one_core = parse_manifest("design app\ncore 0 2\n", "app");
