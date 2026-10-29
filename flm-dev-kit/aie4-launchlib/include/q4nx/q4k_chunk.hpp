@@ -35,7 +35,7 @@
 #include <cstdint>
 #include <cstring>
 
-namespace q4k_params {
+namespace q4kc {
 
 constexpr int kRows = 64, kK = 256, kGroups = 8, kGroup = 32;
 constexpr int kSOff = 1024, kMOff = 1152, kQOff = 1280;
@@ -229,4 +229,4 @@ inline void quantize(uint8_t *chunk, const float *w, size_t ldw) {
   }
 }
 
-} // namespace q4k_params
+} // namespace q4kc

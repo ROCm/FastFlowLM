@@ -1,0 +1,175 @@
+//===- test_attn_fused.cpp - the attn_fused app against the CPU ---*- C++ -*-===//
+//
+// Copyright (C) 2026, Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+// One decode token in one call: a random qkv row at pos, random cache rows
+// 0..pos-1 (rows past pos NaN). Checked: the cache row pos (k against
+// cpux::qk_norm_rope, v exact) and out against cpux::attention over the
+// CPU's q and the cache with that row. One sequence serves every position;
+// each is one call alone (checked), then a runlist of 16 calls (timed).
+//
+// A position p:off puts rope_offset off in word 1 (rope row p + off).
+//
+//   test_attn_fused.exe --package DIR [--pos p[:off],..] [--iters N] [--max-l N]
+//
+//===----------------------------------------------------------------------===//
+
+#include "attn_fused_seq.hpp"
+#include "cpu_ref.hpp"
+#include "npu_apps/npu_apps.hpp"
+#include "qwen_model.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <random>
+#include <sstream>
+
+using cpux::from_bf16;
+using cpux::to_bf16;
+
+int main(int argc, char **argv) {
+  std::string package, pos_arg = "0,1,63,64,100,383,1000,4000,4095,1000:-300,500:2000";
+  int iters = 20, max_l = 4096;
+  for (int i = 1; i + 1 < argc; i += 2) {
+    const std::string o = argv[i];
+    if (o == "--package") package = argv[i + 1];
+    else if (o == "--pos") pos_arg = argv[i + 1];
+    else if (o == "--iters") iters = std::atoi(argv[i + 1]);
+    else if (o == "--max-l") max_l = std::atoi(argv[i + 1]);
+  }
+  std::vector<std::pair<int, int>> positions;   // cache row, rope offset
+  std::stringstream ss(pos_arg);
+  for (std::string s; std::getline(ss, s, ',');)
+    positions.push_back({std::stoi(s), s.find(':') == std::string::npos ? 0 : std::stoi(s.substr(s.find(':') + 1))});
+  const int kv_rows = kv_cache_rows(max_l);
+  const size_t cache_elems = (size_t)ATT_KV_HEADS * kv_rows * HEAD_DIM;
+
+  xrt::device device(0);
+  npu_apps::npu_app_manager npu(device, package);
+  std::mt19937 gen(9);
+  std::normal_distribution<float> nd(0, 1);
+  std::uniform_real_distribution<float> ud(0.8f, 1.2f);
+
+  xrt::bo qkv = xrt::ext::bo{device, (size_t)ATT_QKV * 2}, norm = xrt::ext::bo{device, 1024};
+  xrt::bo rope = xrt::ext::bo{device, (size_t)kv_rows * 128};
+  xrt::bo k = xrt::ext::bo{device, cache_elems * 2}, v = xrt::ext::bo{device, cache_elems * 2};
+  std::vector<uint16_t> q_norm(256), k_norm(256);
+  for (int i = 0; i < 256; ++i) {
+    norm.map<uint16_t *>()[i] = q_norm[i] = to_bf16(ud(gen));
+    norm.map<uint16_t *>()[256 + i] = k_norm[i] = to_bf16(ud(gen));
+  }
+  for (int i = 0; i < ATT_QKV; ++i) qkv.map<uint16_t *>()[i] = to_bf16(nd(gen));
+  for (int p = 0; p < kv_rows; ++p)
+    for (int j = 0; j < 32; ++j) {
+      const float angle = 1.0f / std::pow(qwen3_5_spec::rope_theta, (float)(2 * j) / 64.0f) * (float)p;
+      rope.map<uint16_t *>()[p * 64 + j] = to_bf16((float)std::cos((double)angle));
+      rope.map<uint16_t *>()[p * 64 + 32 + j] = to_bf16((float)std::sin((double)angle));
+    }
+  uint16_t *kc = k.map<uint16_t *>(), *vc = v.map<uint16_t *>();
+  for (size_t i = 0; i < cache_elems; ++i) {
+    kc[i] = to_bf16(nd(gen));
+    vc[i] = to_bf16(nd(gen));
+  }
+  for (xrt::bo *b : {&qkv, &norm, &rope}) b->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+
+  npu.add_sequence("attn_fused", "attn_fused", [kv_rows](launch::Rt &rt) {
+    using npu_apps::kFirstArg;
+    attn_fused::decode(rt, kv_rows, {kFirstArg, 0}, {kFirstArg + 1, 0}, {kFirstArg + 2, 0}, {kFirstArg + 3, 0},
+                       {kFirstArg + 4, 0}, {kFirstArg + 5, 0}, {kFirstArg + 6, 0});
+  });
+  struct Case {
+    int pos, off;
+    xrt::bo param, out;
+  };
+  std::vector<Case> cases;
+  for (auto [pos, off] : positions) {
+    Case c{pos, off, xrt::ext::bo{device, 4096}, xrt::ext::bo{device, (size_t)DQ * 2}};
+    std::memset(c.param.map<char *>(), 0, 4096);
+    c.param.map<int32_t *>()[0] = pos;
+    c.param.map<int32_t *>()[1] = off;
+    c.param.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    const std::string name = std::format("pos{}:{}", pos, off);
+    npu.runlist("one_" + name).add("attn_fused", {c.param, qkv, norm, rope, k, v, c.out});
+    for (int i = 0; i < 16; ++i) npu.runlist("many_" + name).add("attn_fused", {c.param, qkv, norm, rope, k, v, c.out});
+    cases.push_back(std::move(c));
+  }
+  npu.build();
+  std::printf("ELF: %zu kernels, %zu B; build %.0f ms\n", npu.result().kernel_names.size(), npu.result().elf.size(),
+              npu.build_ms());
+
+  int fails = 0;
+  const uint16_t nan = 0x7fc0;
+  for (Case &c : cases) {
+    std::vector<uint16_t> keep_k((size_t)2 * 130 * 256), keep_v(keep_k.size());
+    for (int h = 0; h < 2; ++h)
+      for (int row = c.pos; row < std::min(kv_rows, c.pos + 130); ++row)
+        for (int d = 0; d < 256; ++d) {
+          const size_t at = kv_at(kv_rows, h, row) + d, i = ((size_t)h * 130 + row - c.pos) * 256 + d;
+          keep_k[i] = kc[at], keep_v[i] = vc[at];
+          kc[at] = vc[at] = nan;   // row pos: the NPU writes it; past it: must be masked
+        }
+    k.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    v.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    std::memset(c.out.map<char *>(), 0xff, (size_t)DQ * 2);
+    c.out.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    const std::string name = std::format("pos{}:{}", c.pos, c.off);
+    npu.runlist("one_" + name).run_ms();
+    c.out.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+    k.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+    v.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+
+    const uint16_t *x = qkv.map<uint16_t *>();
+    std::vector<uint16_t> q_ref(DQ), k_ref(DK), ref(DQ);
+    const int rope_pos = c.pos + c.off;
+    cpux::qk_norm_rope(x, q_norm.data(), k_norm.data(), &rope_pos, 1, q_ref.data(), k_ref.data());
+    double kn = 0, kd = 0;
+    long v_bad = 0, beyond = 0;
+    const int rows = c.pos + 1;
+    std::vector<uint16_t> kr((size_t)rows * DK), vr((size_t)rows * DV);
+    for (int row = 0; row < rows; ++row)
+      for (int h = 0; h < 2; ++h)
+        for (int d = 0; d < 256; ++d) {
+          const size_t at = kv_at(kv_rows, h, row) + d;
+          kr[(size_t)row * DK + h * 256 + d] = row < c.pos ? kc[at] : k_ref[h * 256 + d];
+          vr[(size_t)row * DV + h * 256 + d] = row < c.pos ? vc[at] : x[qwen3_5_spec::attn_v_at + h * 256 + d];
+          if (row == c.pos) {
+            const double a = from_bf16(kc[at]), b = from_bf16(k_ref[h * 256 + d]);
+            kn += (a - b) * (a - b), kd += b * b;
+            v_bad += vc[at] != x[qwen3_5_spec::attn_v_at + h * 256 + d];
+          }
+        }
+    for (int h = 0; h < 2; ++h)   // the row after pos stays as it was (NaN here)
+      if (c.pos + 1 < kv_rows)
+        for (int d = 0; d < 256; ++d) beyond += kc[kv_at(kv_rows, h, c.pos + 1) + d] != nan;
+    cpux::attention(q_ref.data(), x + qwen3_5_spec::attn_gate_at, ATT_QKV, kr.data(), vr.data(), 1, c.pos, ref.data());
+    const uint16_t *out = c.out.map<uint16_t *>();
+    double num = 0, den = 0;
+    int bad = 0;
+    for (int i = 0; i < DQ; ++i) {
+      const double a = from_bf16(out[i]), b = from_bf16(ref[i]);
+      bad += !std::isfinite(a);
+      num += (a - b) * (a - b), den += b * b;
+    }
+    const double rel = std::sqrt(num / den), krel = std::sqrt(kn / kd);
+    const bool ok = rel < 1e-2 && krel < 4e-3 && !bad && !v_bad && !beyond;
+    fails += !ok;
+    npu_apps::npu_runlist &many = npu.runlist("many_" + name);
+    many.run_ms();
+    double best = 1e9, sum = 0;
+    for (int i = 0; i < iters; ++i) {
+      const double t = many.run_ms();
+      best = std::min(best, t), sum += t;
+    }
+    std::printf("fused pos %5d rope %+5d  out rel L2 %.2e  k row rel %.2e  v bad %ld  nonfinite %d  %s   %7.1f us/call (best of %d, "
+                "mean %.1f)\n", c.pos, c.off, rel, krel, v_bad, bad, ok ? "PASS" : "FAIL", best * 1000 / 16, iters,
+                sum / iters * 1000 / 16);
+    for (int h = 0; h < 2; ++h)   // put the rows back for the next case
+      for (int row = c.pos; row < std::min(kv_rows, c.pos + 130); ++row)
+        for (int d = 0; d < 256; ++d) {
+          const size_t at = kv_at(kv_rows, h, row) + d, i = ((size_t)h * 130 + row - c.pos) * 256 + d;
+          kc[at] = keep_k[i], vc[at] = keep_v[i];
+        }
+  }
+  return fails ? 1 : 0;
+}
