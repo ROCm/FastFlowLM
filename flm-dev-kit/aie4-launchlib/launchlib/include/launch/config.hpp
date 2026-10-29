@@ -89,7 +89,11 @@ struct Config {
   std::optional<AppBank> next; ///< the app whose PM this kernel writes
   std::string prev;            ///< warm only: the app of the kernel just before this one
   std::string name;            ///< the kernel name, without `main:`
+  /// The key of the runtime sequence in the SequenceMap; empty: `run.app`.
+  /// One app can have several sequences (other shapes, other buffers).
+  std::string sequence;
   bool operator==(const Config &) const = default;
+  const std::string &sequence_key() const { return sequence.empty() ? run.app : sequence; }
 };
 
 /// Everything that `build()` needs, as data.
@@ -97,6 +101,9 @@ struct ConfigList {
   std::string package_dir;
   Transport transport = Transport::packets;
   std::vector<Config> configs;
+  /// packets transport: the kernel argument of the packet buffer. The runtime
+  /// sequences must not use it.
+  unsigned packet_arg = 4;
   bool operator==(const ConfigList &) const = default;
 };
 
@@ -115,7 +122,7 @@ inline std::string default_name(const Config &c) {
   case Config::Kind::chain_start:
     return "cold_" + c.run.app + "_b" + std::to_string(c.run.bank) + "_prep_" + c.next->app;
   case Config::Kind::warm:
-    return c.prev + "_then_" + c.run.app + "_b" + std::to_string(c.run.bank) + "_prep_" + c.next->app;
+    return c.prev + "_then_" + c.run.app + "_b" + std::to_string(c.run.bank) + (c.next ? "_prep_" + c.next->app : "");
   }
   return "";
 }
@@ -230,6 +237,9 @@ inline void validate(const ConfigList &list) {
     } else if (!c.prev.empty()) {
       err("only a warm kernel has a previous app");
     }
+    // A warm kernel without `next` writes no PM (the last kernel of a runlist).
+    if (c.kind == Config::Kind::warm && !c.next)
+      continue;
     if (c.kind != Config::Kind::cold) {
       if (!c.next)
         err("needs a next app");
@@ -300,7 +310,7 @@ inline ConfigList config_from_json(const std::string &text) {
     };
     for (auto it = e.begin(); it != e.end(); ++it)
       if (it.key() != "kind" && it.key() != "name" && it.key() != "app" && it.key() != "run" &&
-          it.key() != "next" && it.key() != "prev")
+          it.key() != "next" && it.key() != "prev" && it.key() != "sequence")
         fail("unknown key '" + it.key() + "'");
     const std::string kind = str_of(e, "kind");
     const std::string name = e.contains("name") ? str_of(e, "name") : "";
@@ -328,6 +338,8 @@ inline ConfigList config_from_json(const std::string &text) {
     } else {
       fail("kind '" + kind + "' is not reset, cold, chain_start, warm or warm_no_pm_load");
     }
+    if (e.contains("sequence"))
+      out.configs.back().sequence = str_of(e, "sequence");
   }
   validate(out);
   return out;
@@ -358,10 +370,13 @@ inline std::string config_to_json(const ConfigList &list) {
       if (c.kind == Config::Kind::warm)
         e["prev"] = c.prev;
       e["run"] = ab(c.run);
-      e["next"] = ab(*c.next);
+      if (c.next)
+        e["next"] = ab(*c.next);
       break;
     }
     e["name"] = c.name;
+    if (!c.sequence.empty())
+      e["sequence"] = c.sequence;
     j["configs"].push_back(e);
   }
   return j.dump(2);

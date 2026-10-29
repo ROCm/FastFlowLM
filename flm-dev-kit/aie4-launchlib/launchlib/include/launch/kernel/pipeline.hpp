@@ -136,14 +136,14 @@ private:
   /// arguments that it uses.
   unsigned run_sequence(KernelContext &k) const {
     const Config &c = k.c;
-    const auto seq = seqs_.find(c.run.app);
+    const auto seq = seqs_.find(c.sequence_key());
     if (seq == seqs_.end())
-      throw std::invalid_argument("configuration '" + c.name + "': no runtime sequence for app '" + c.run.app + "'");
+      throw std::invalid_argument("configuration '" + c.name + "': no runtime sequence '" + c.sequence_key() + "' for app '" + c.run.app + "'");
     Rt rt(k.w, k.run);
     try {
       seq->second(rt);
     } catch (const std::exception &e) {
-      throw std::runtime_error("configuration '" + c.name + "': runtime sequence of '" + c.run.app + "': " + e.what());
+      throw std::runtime_error("configuration '" + c.name + "': runtime sequence '" + c.sequence_key() + "': " + e.what());
     }
     return rt.max_arg();
   }
