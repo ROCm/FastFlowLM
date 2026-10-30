@@ -86,9 +86,9 @@ struct Result {
 namespace detail {
 
 /// The one place that knows the transports (a factory).
-inline std::unique_ptr<TransportStrategy> make_transport(Transport t) {
+inline std::unique_ptr<TransportStrategy> make_transport(Transport t, unsigned packet_arg = 4) {
   switch (t) {
-  case Transport::packets: return std::make_unique<PacketsStrategy>();
+  case Transport::packets: return std::make_unique<PacketsStrategy>(packet_arg);
   case Transport::ucdma: return std::make_unique<UcdmaStrategy>();
   }
   throw std::invalid_argument("unknown transport");
@@ -148,7 +148,7 @@ inline Result build(const ConfigList &list, const SequenceMap &seqs) {
       }
 
   // The same pipeline for every kernel; the transport is the strategy.
-  const std::unique_ptr<TransportStrategy> transport = make_transport(list.transport);
+  const std::unique_ptr<TransportStrategy> transport = make_transport(list.transport, list.packet_arg);
   const KernelPipeline pipeline(apps, *transport, seqs);
 
   Result res;

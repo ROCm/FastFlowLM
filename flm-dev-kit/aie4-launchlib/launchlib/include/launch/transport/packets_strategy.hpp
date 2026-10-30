@@ -62,6 +62,8 @@ namespace launch::detail {
 
 class PacketsStrategy final : public TransportStrategy {
 public:
+  explicit PacketsStrategy(unsigned packet_arg = 4) : kPacketArg(packet_arg) {}
+
   void load(KernelContext &k) override {
     free_bd_.clear();
     next_cols_.clear();
@@ -245,7 +247,7 @@ private:
   // The BD uCs must be in the barriers of the reset part.
   static_assert((cert::uc_mask(kBdSplit) & ~cert::uc_mask(cert::UcSplit::all)) == 0,
                 "packets: the BD uCs need the reset barriers");
-  static constexpr unsigned kPacketArg = 4;     ///< the packet buffer is kernel argument 4
+  const unsigned kPacketArg;                    ///< the kernel argument of the packet buffer (ConfigList::packet_arg)
   // TODO: auto increment in packetBuf?
   static constexpr uint32_t kAnswerWords = 256; ///< the area for the answers, at the start of the packet buffer
   /// The actor of the token of the answers: the trace S2MM channel of the shim tile.
