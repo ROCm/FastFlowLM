@@ -1,0 +1,56 @@
+# launchlib: header-only C++20 library that builds one ELF of launch kernels. See README.md.
+#
+#   make test    host tests, no device and no design needed:
+#                  the register table is up to date (tools/gen_hw.py --check)
+#                  the page split and the checks of the program (tests/test_cert.cpp)
+#                  the ELF of the aiebu library carries our instructions (tests/test_elf*)
+#                  core ELF -> .img (make_package.py) and the C++ reader of the .img (tests/test_img*)
+#                  the addresses of the tiles (tests/test_tile.cpp)
+#                  PacketStream and PacketBuf (tests/test_packets.cpp)
+#                  wrong uses of tile.hpp and rt.hpp do not compile (tests/test_no_compile.py)
+#                  the manifest; Rt takes the element width from Arg (tests/test_manifest.py, tests/test_rt.cpp)
+#                  the list of configurations: C++ = JSON, errors (tests/test_config.cpp)
+#   make clean
+#
+# Needs: g++ (C++20), nlohmann-json3-dev, python3, and XRT (libaiebu.a and its headers in $(XILINX_XRT); source the environment of util-scripts/README.md).
+# The tests that need the designs are in ../pm_runtime_load_singletile/host_test/checks.
+
+here := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
+b    := $(here)/build
+CXX  ?= g++
+xrt  := $(XILINX_XRT)
+CXXFLAGS := -std=c++20 -O1 -g -Wall -Wextra -I$(here)/include
+hdrs := $(shell find $(here)/include/launch -name '*.hpp') $(here)/tests/check.hpp
+tests := cert elf img rt tile packets config
+
+MAKEFLAGS += -j4
+
+all: test
+
+$(b):
+	mkdir -p $(b)
+
+# elf.hpp calls the aiebu library (XRT): headers in $(xrt)/include, static library libaiebu.a.
+$(b)/test_elf $(b)/test_cert: aiebu = -I$(xrt)/include
+$(b)/test_elf $(b)/test_cert: aiebu_lib = $(xrt)/lib/libaiebu.a
+
+$(b)/test_%: $(here)/tests/test_%.cpp $(hdrs) | $(b)
+	$(CXX) $(CXXFLAGS) $(aiebu) $< $(aiebu_lib) -o $@
+
+test: $(tests:%=$(b)/test_%)
+	python3 $(here)/tools/gen_hw.py --check
+	$(b)/test_cert
+	python3 $(here)/tests/test_elf.py $(b)
+	$(b)/test_img
+	python3 $(here)/tests/test_img.py $(b)
+	python3 $(here)/tests/test_manifest.py
+	$(b)/test_tile
+	$(b)/test_rt
+	$(b)/test_packets
+	CXX=$(CXX) python3 $(here)/tests/test_no_compile.py
+	$(b)/test_config
+
+clean:
+	rm -rf $(b)
+
+.PHONY: all test clean
