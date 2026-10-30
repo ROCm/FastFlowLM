@@ -13,7 +13,10 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <fstream>
 #include <map>
@@ -53,10 +56,15 @@ public:
     fd_ = ::open(path.c_str(), O_RDONLY);
     if (fd_ < 0)
       throw std::runtime_error("cannot open " + path);
+    // the weights stay resident, so the file does not fit in the page cache:
+    // one buffered stream gives ~1 GB/s, direct reads ~2.4 (-1: buffered only)
+    direct_fd_ = ::open(path.c_str(), O_RDONLY | O_DIRECT);
   }
   ~q4nx_file() {
     if (fd_ >= 0)
       ::close(fd_);
+    if (direct_fd_ >= 0)
+      ::close(direct_fd_);
   }
   q4nx_file(const q4nx_file &) = delete;
   q4nx_file &operator=(const q4nx_file &) = delete;
@@ -74,6 +82,8 @@ public:
     if (t.bytes != bytes)
       throw std::runtime_error(name + ": " + std::to_string(t.bytes) + " bytes in the file, " + std::to_string(bytes) +
                                " expected");
+    if (direct_fd_ >= 0 && read_direct(t.offset, (uint8_t *)dst, bytes))
+      return;
     uint64_t got = 0;
     while (got < bytes) {
       const ssize_t r = ::pread(fd_, (char *)dst + got, bytes - got, (off_t)(t.offset + got));
@@ -89,7 +99,37 @@ public:
   }
 
 private:
+  /// [offset, offset + bytes) of the file into dst by O_DIRECT reads of 16 MiB
+  /// through this thread's aligned buffer (a BO's mapping refuses direct I/O).
+  /// False if the device refuses them.
+  bool read_direct(uint64_t offset, uint8_t *dst, uint64_t bytes) const {
+    constexpr uint64_t ALIGN = 4096, BLOCK = 16ull << 20;
+    struct bounce_buffer {
+      uint8_t *p = static_cast<uint8_t *>(std::aligned_alloc(ALIGN, BLOCK));
+      ~bounce_buffer() { std::free(p); }
+    };
+    thread_local bounce_buffer bounce;
+    const uint64_t end = offset + bytes;
+    for (uint64_t at = offset & ~(ALIGN - 1); at < end; at += BLOCK) {
+      const uint64_t want = std::min(BLOCK, (end - at + ALIGN - 1) & ~(ALIGN - 1));
+      uint64_t got = 0;
+      while (got < want) {
+        const ssize_t r = ::pread(direct_fd_, bounce.p + got, want - got, (off_t)(at + got));
+        if (r < 0 && at == (offset & ~(ALIGN - 1)) && got == 0)
+          return false;
+        if (r <= 0)
+          break; // end of file: the tail is shorter than ALIGN
+        got += (uint64_t)r;
+      }
+      const uint64_t from = std::max(at, offset), to = std::min(at + BLOCK, end);
+      if (at + got < to)
+        throw std::runtime_error("short read of " + path_);
+      std::memcpy(dst + (from - offset), bounce.p + (from - at), to - from);
+    }
+    return true;
+  }
+
   std::string path_;
   std::map<std::string, tensor> tensors_;
-  int fd_ = -1;
+  int fd_ = -1, direct_fd_ = -1;
 };
