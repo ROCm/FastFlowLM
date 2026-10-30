@@ -11,12 +11,12 @@
 // A kernel is made of the same parts, always in the same order. The kind of the
 // kernel only says which parts it has: its `Recipe`, one row of this table.
 //
-//   kind             reset        load  load_pm  next_pm  sequence
-//   reset            whole_array
-//   cold             whole_array  x     x                 x
-//   chain_start      whole_array  x     x        x        x
-//   warm             used_by      x              x        x
-//   warm_no_pm_load                                       x
+//   kind         reset        load  load_pm  next_pm  sequence
+//   reset        whole_array
+//   cold         whole_array  x     x                 x
+//   chain_start  whole_array  x     x        x        x
+//   warm         used_by      x              x        x
+//   rerun                                             x
 //
 // `KernelPipeline::build_kernel` runs the parts of the recipe in this order.
 // The reset and sequence parts are the same for every transport; the other
@@ -32,15 +32,15 @@
 //             then the cores
 //   next_pm   write the PM of the next app now, and      write_next_pm,
 //             wait for it after the sequence. Skipped    wait_next_pm
-//             if the next app has no PM
+//             if there is no next app (a warm kernel
+//             without next) or it has no PM
 //             (KernelContext::has_next_pm)
 //   sequence  the runtime sequence of the host: shim     `run_sequence`
 //             BDs and waits
 //
 // warm has no load_pm: the next_pm part of the kernel before (chain_start or
-// warm) put its PM in place. warm_no_pm_load
-// runs the app that the kernel before left in the array again: only its
-// runtime sequence.
+// warm) put its PM in place. rerun runs the app that the kernel before left in
+// the array again: only its runtime sequence.
 //
 // A new kind is a new row of `recipe`. A new transport is a new
 // `TransportStrategy` (transport/strategy.hpp).
@@ -56,6 +56,7 @@
 #include "launch/rt/rt.hpp"
 #include "launch/transport/strategy.hpp"
 
+#include <set>
 #include <stdexcept>
 
 namespace launch::detail {
@@ -79,7 +80,7 @@ inline Recipe recipe_row(Config::Kind kind) {
   case K::cold:            return {S::whole_array, true,  true,  false, true};
   case K::chain_start:     return {S::whole_array, true,  true,  true,  true};
   case K::warm:            return {S::used_by,     true,  false, true,  true};
-  case K::warm_no_pm_load: return {S::none,        false, false, false, true};
+  case K::rerun:           return {S::none,        false, false, false, true};
   }
   throw std::logic_error("recipe: unknown kind");
 }
@@ -98,7 +99,7 @@ inline Recipe recipe(Config::Kind kind) {
 /// The result of one kernel.
 struct KernelBuild {
   cert::ProgramSet program;
-  unsigned arg_count = 0; ///< kernel arguments that the runtime sequence uses
+  std::set<unsigned> args; ///< the kernel arguments that the runtime sequence uses
 };
 
 /// Builds the program of each kernel (Template Method). The parts that depend
@@ -112,7 +113,7 @@ public:
   /// buffer is not counted here (launch.hpp `build` adds it).
   KernelBuild build_kernel(const Config &c) const {
     cert::Writers w(c.name);
-    const Recipe r = recipe(c.kind);
+    const Recipe r = recipe(c.kind());
     KernelContext k(w, apps_, c, r.load_pm);
     const bool next_pm = r.next_pm && k.has_next_pm();
     KernelBuild out;
@@ -123,7 +124,7 @@ public:
     if (next_pm)
       transport_.write_next_pm(k);
     if (r.sequence)
-      out.arg_count = run_sequence(k);
+      run_sequence(k, out);
     if (next_pm)
       transport_.wait_next_pm(k);
 
@@ -132,20 +133,22 @@ public:
   }
 
 private:
-  /// Write the runtime sequence of `run.app`. Returns the number of kernel
-  /// arguments that it uses.
-  unsigned run_sequence(KernelContext &k) const {
+  /// Write the runtime sequence `c.sequence_key()` (default: the run app).
+  /// Puts the kernel arguments that it uses in `out`.
+  void run_sequence(KernelContext &k, KernelBuild &out) const {
     const Config &c = k.c;
-    const auto seq = seqs_.find(c.sequence_key());
+    const std::string key = c.sequence_key();
+    const auto seq = seqs_.find(key);
     if (seq == seqs_.end())
-      throw std::invalid_argument("configuration '" + c.name + "': no runtime sequence '" + c.sequence_key() + "' for app '" + c.run.app + "'");
+      throw std::invalid_argument("configuration '" + c.name + "': no runtime sequence '" + key + "' for app '" +
+                                  c.run().app + "'");
     Rt rt(k.w, k.run);
     try {
       seq->second(rt);
     } catch (const std::exception &e) {
-      throw std::runtime_error("configuration '" + c.name + "': runtime sequence '" + c.sequence_key() + "': " + e.what());
+      throw std::runtime_error("configuration '" + c.name + "': runtime sequence '" + key + "': " + e.what());
     }
-    return rt.max_arg();
+    out.args = rt.args();
   }
 
   const Apps &apps_;

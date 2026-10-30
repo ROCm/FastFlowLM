@@ -9,7 +9,7 @@
 //===----------------------------------------------------------------------===//
 //
 // The shim control DMA sends control packets (rt/packets.hpp) from a host
-// buffer (kernel argument kPacketArg) to the tiles. Each tile with state gets
+// buffer (kernel argument packet_arg_) to the tiles. Each tile with state gets
 // one STREAM. It ends with the start of the tile (start queues, then
 // Core_Control), so each tile starts as soon as its own state is in place.
 //
@@ -62,7 +62,8 @@ namespace launch::detail {
 
 class PacketsStrategy final : public TransportStrategy {
 public:
-  explicit PacketsStrategy(unsigned packet_arg = 4) : kPacketArg(packet_arg) {}
+  /// `packet_arg`: the kernel argument of the packet buffer (ConfigList::packet_arg).
+  explicit PacketsStrategy(unsigned packet_arg) : packet_arg_(packet_arg) {}
 
   void load(KernelContext &k) override {
     free_bd_.clear();
@@ -84,7 +85,9 @@ public:
 
   void wait_next_pm(KernelContext &k) override { wait_answers(k, next_cols_); }
 
-  std::optional<PacketBuffer> packet_buffer() const override { return PacketBuffer{kPacketArg, pbuf_.bytes()}; }
+  std::optional<unsigned> reserved_arg() const override { return packet_arg_; }
+
+  std::optional<std::vector<char>> packet_buffer() const override { return pbuf_.bytes(); }
 
 private:
   using Copies = std::vector<cert::DmaSyncCopy>;
@@ -98,8 +101,24 @@ private:
         k.fail(std::format("the {} has BD or lock writes, but the shims get no control packets", tile.describe()));
   }
 
-  /// The streams of the app, in the order of (column, row): PM and DM images
-  /// (cores), BDs, locks, start queues, then Core_Control = 1. A tile with no
+  /// Write the PM images of `images` to `words`.
+  ///
+  /// Found on the NPU (not in the spec): when a PM write packet is followed
+  /// directly by a DMA BD write packet (0xAC000), the core tile stops taking
+  /// packets: the BDs, Core_Control and the answer are never applied, and the
+  /// app hangs. Proven with both compilers (2026-10-28): chess hangs the same
+  /// way when its DM image is moved after the BDs. Chess never hit it before
+  /// because its DM image (0xC00) always sat between PM and BDs; Peano images
+  /// have no DM data. So add_init writes the locks before the BDs, and
+  /// app_streams fails for a core with BDs but no locks or DM.
+  static void put_pm(std::vector<uint32_t> &words, const std::vector<Image> &images) {
+    for (const Image &im : images)
+      if (im.pm)
+        pkt::put_block(words, CoreTile::kPmOffset + im.offset, im.words);
+  }
+
+  /// The streams of the app, in the order of (column, row): PM images (put_pm),
+  /// DM images, locks, BDs, start queues, then Core_Control = 1. A tile with no
   /// state to load (only switches) gets no stream; one with state must have routes.
   std::vector<pkt::PacketStream> app_streams(const KernelContext &k) {
     std::vector<std::pair<Tile, std::vector<uint32_t>>> tiles; // the words of each tile
@@ -107,9 +126,18 @@ private:
       if (!core.program && !has_init(core.init))
         continue;
       std::vector<uint32_t> &words = tiles.emplace_back(tile, std::vector<uint32_t>{}).second;
-      for (const Image &im : core.bank[k.c.run.bank])
-        if (!im.pm || k.load_pm)
-          pkt::put_block(words, (im.pm ? CoreTile::kPmOffset : 0u) + im.offset, im.words);
+      const std::vector<Image> &images = core.bank[k.run_bank];
+      if (k.load_pm)
+        put_pm(words, images);
+      bool has_dm = false;
+      for (const Image &im : images)
+        if (!im.pm) {
+          pkt::put_block(words, im.offset, im.words);
+          has_dm = true;
+        }
+      if (k.load_pm && !has_dm && core.init.lock.empty() && !core.init.bd.empty())
+        k.fail(std::format("the {} has BDs but no locks or DM: a BD write would follow the PM (see put_pm)",
+                           tile.describe()));
       add_init(words, tile, core.init);
       if (core.program)
         pkt::put_block(words, tile.offset_of(tile.core_control()), {hw::kCoreControlEnable});
@@ -144,10 +172,7 @@ private:
     for (const auto &[tile, core] : k.next->cores) {
       if (!core.program)
         continue;
-      std::vector<uint32_t> &words = tiles.emplace_back(tile, std::vector<uint32_t>{}).second;
-      for (const Image &im : core.bank[k.c.next->bank])
-        if (im.pm)
-          pkt::put_block(words, CoreTile::kPmOffset + im.offset, im.words);
+      put_pm(tiles.emplace_back(tile, std::vector<uint32_t>{}).second, core.bank[k.next_bank]);
     }
     return streams(k.run, tiles);
   }
@@ -167,13 +192,13 @@ private:
         k.fail(std::format("column {}: {} answers > {} words (kAnswerWords)", col, n, pbuf_.answer_words()));
       tokens.push_back(cert::MaskWrite32{shim.chan(DmaDir::trace_s2mm, 0).ctrl, ShimTile::kTokenMask,
                                          ShimTile::token_field(k.run.route_from({shim, Bundle::control32, 0}).id)});
-      bds.push_back(pkt::answer_bd(shim, answer_bd, n, kPacketArg));
+      bds.push_back(pkt::answer_bd(shim, answer_bd, n, packet_arg_));
       pushes.push_back(pkt::answer_push(shim, answer_bd));
     }
     for (const pkt::PacketStream &stream : batch) {
       const Port &src = stream.request().src;
       const unsigned id = free_bd_[{src.tile.col(), src.chan}]++;
-      bds.push_back(pkt::ctrl_bd(stream, id, kPacketArg));
+      bds.push_back(pkt::ctrl_bd(stream, id, packet_arg_));
       pushes.push_back(pkt::ctrl_push(stream, id));
     }
     bds.insert(bds.end(), pushes.begin(), pushes.end());
@@ -210,12 +235,13 @@ private:
     return !init.bd.empty() || !init.lock.empty() || !init.start_queue.empty();
   }
 
-  /// Append the packets of the init writes of `tile` to `words`: BDs, locks, start queues.
+  /// Append the packets of the init writes of `tile` to `words`: locks, BDs, start queues.
+  /// Locks come first so a PM block is never followed directly by a BD write (see put_pm).
   static void add_init(std::vector<uint32_t> &words, const Tile &tile, const TileInit &init) {
-    for (const CdoWrite &b : init.bd)
-      pkt::put_block(words, tile.offset_of(b.addr), b.data);
     for (const CdoWrite &l : init.lock)
       pkt::put_block(words, tile.offset_of(l.addr), l.data);
+    for (const CdoWrite &b : init.bd)
+      pkt::put_block(words, tile.offset_of(b.addr), b.data);
     for (const CdoWrite &q : init.start_queue)
       pkt::put_block(words, tile.offset_of(q.addr), {q.data[0]});
   }
@@ -247,7 +273,7 @@ private:
   // The BD uCs must be in the barriers of the reset part.
   static_assert((cert::uc_mask(kBdSplit) & ~cert::uc_mask(cert::UcSplit::all)) == 0,
                 "packets: the BD uCs need the reset barriers");
-  const unsigned kPacketArg;                    ///< the kernel argument of the packet buffer (ConfigList::packet_arg)
+  const unsigned packet_arg_;                   ///< the kernel argument of the packet buffer (ConfigList::packet_arg)
   // TODO: auto increment in packetBuf?
   static constexpr uint32_t kAnswerWords = 256; ///< the area for the answers, at the start of the packet buffer
   /// The actor of the token of the answers: the trace S2MM channel of the shim tile.

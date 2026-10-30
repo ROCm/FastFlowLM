@@ -263,7 +263,7 @@ inline RegWrites reset_switches(const KernelContext &k, const ResetTargets &t) {
 
 /// Stage 5: Core_PC = kBank1PmBase (0x4000) for the cores of `run`, if `run` runs from bank 1.
 inline RegWrites set_core_pc(const KernelContext &k) {
-  if (!k.c.run.bank)
+  if (!k.run_bank)
     return {};
   std::vector<uint32_t> pcs;
   for (const CoreTile &c : run_cores(k))

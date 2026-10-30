@@ -20,7 +20,7 @@ The design must have a column of 4 core tiles (rows 2 to 5), one mem tile and on
 runtime sequence stays as it is. The call adds: the request routes (shim control DMA to the mem tile and the cores),
 the answer routes (back to the trace S2MM channel of the shim) and their shim allocations.
 
-**2. Make the design** with its own Makefile (`aiecc` and chess, as always). Add the file `launch_routes.py` to the
+**2. Make the design** with its own Makefile (`aiecc` and Peano, as always). Add the file `launch_routes.py` to the
 Makefile dependencies of the `*_placed.mlir` rule so that a change makes it again.
 
 **3. Write its runtime sequence in C++** in the host program's `sequence.hpp` (it is not in the library). One function

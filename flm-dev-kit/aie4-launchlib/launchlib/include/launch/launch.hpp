@@ -23,8 +23,8 @@
 // A reset, cold or chain_start kernel resets the whole array, so it can follow
 // any kernel; cold and chain_start then load their app. A warm kernel resets
 // only what `prev` and its own app use, so the host must launch it right after
-// a kernel of `prev`. A warm_no_pm_load kernel runs only the runtime
-// sequence of the app that is in the array. The design is:
+// a kernel of `prev`. A rerun kernel runs only the runtime sequence of the
+// app that is in the array. The design is:
 //
 //   kernel/pipeline.hpp  `KernelPipeline::build_kernel`: the parts of a kernel, in a
 //                        fixed order; `recipe` (a table) says which parts each kind has
@@ -79,14 +79,15 @@ struct Result {
   std::optional<unsigned> packet_arg;    ///< its kernel argument (packets transport; nothing for ucdma)
   std::vector<std::string> kernel_names; ///< `main:<name>`, in the order of the list
   std::vector<KernelStats> stats;        ///< in the order of the list
-  unsigned arg_count = 0;                ///< kernel arguments: 3, or 4 with packets
+  unsigned arg_count = 0;                ///< kernel arguments: the largest used (sequences, packet_arg) + 1
   double build_ms = 0;
 };
 
 namespace detail {
 
 /// The one place that knows the transports (a factory).
-inline std::unique_ptr<TransportStrategy> make_transport(Transport t, unsigned packet_arg = 4) {
+/// `packet_arg`: the kernel argument of the packet buffer (packets only).
+inline std::unique_ptr<TransportStrategy> make_transport(Transport t, unsigned packet_arg) {
   switch (t) {
   case Transport::packets: return std::make_unique<PacketsStrategy>(packet_arg);
   case Transport::ucdma: return std::make_unique<UcdmaStrategy>();
@@ -136,8 +137,8 @@ inline Result build(const ConfigList &list, const SequenceMap &seqs) {
   // loader also sorts and checks the init CDO.
   Apps apps;
   for (const Config &c : list.configs)
-    for (const std::string &app : {c.run.app, c.next ? c.next->app : c.run.app, c.prev})
-      if (!app.empty() && !apps.count(app)) {
+    for (const std::string &app : c.apps())
+      if (!apps.count(app)) {
         Package p;
         try {
           p = load_package(list.package_dir, app);
@@ -153,17 +154,23 @@ inline Result build(const ConfigList &list, const SequenceMap &seqs) {
 
   Result res;
   std::vector<cert::NamedProgram> instances;
+  const std::optional<unsigned> reserved = transport->reserved_arg();
   for (const Config &c : list.configs) {
     KernelBuild b = pipeline.build_kernel(c);
-    res.arg_count = std::max(res.arg_count, b.arg_count);
+    if (reserved && b.args.count(*reserved))
+      throw std::invalid_argument("configuration '" + c.name + "': its runtime sequence uses kernel argument " +
+                                  std::to_string(*reserved) + ", the packet buffer (packet_arg)");
+    if (!b.args.empty())
+      res.arg_count = std::max(res.arg_count, *b.args.rbegin() + 1); // largest + 1: gaps are arguments too
     res.stats.push_back(count_ops(c.name, b.program));
     instances.push_back({c.name, std::move(b.program)});
     res.kernel_names.push_back("main:" + c.name);
   }
+  if (reserved)
+    res.arg_count = std::max(res.arg_count, *reserved + 1);
   if (auto pb = transport->packet_buffer()) {
-    res.arg_count = std::max(res.arg_count, pb->arg + 1);
-    res.packets = std::move(pb->bytes);
-    res.packet_arg = pb->arg;
+    res.packets = std::move(*pb);
+    res.packet_arg = reserved;
   }
   res.elf = cert::write_elf(instances, res.arg_count);
   res.build_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

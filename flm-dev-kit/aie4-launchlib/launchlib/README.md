@@ -61,7 +61,7 @@ A full host program is `../pm_runtime_load_singletile/host_test/test.cpp`.
 flowchart LR
   subgraph Offline["Offline (Python)"]
     LP[iron/launch_plan.py<br/>packet ids, channels] --> LR[iron/launch_routes.py<br/>routes in the design]
-    LR --> AIECC[aiecc + chess<br/>design build]
+    LR --> AIECC[aiecc + Peano<br/>design build]
     AIECC --> MP[tools/make_package.py]
     LP --> MP
   end
@@ -139,8 +139,8 @@ flowchart TD
 | `kernel/pipeline.hpp` | Context of the strategy | `Recipe`, `recipe(kind)` (the table of section 4), `KernelPipeline::build_kernel` (the parts in a fixed order), `run_sequence`. |
 | `kernel/context.hpp` | Shared data | `Apps`, `KernelContext` (the one argument of a part: the Writer, the entry, and the packages `run`, `next`, `prev`, found once by name). |
 | `kernel/reset.hpp` | Reset part | `ResetTargets`; WHICH registers (`ResetScope`: `none`, `whole_array`, `used_by`; `reset_targets`); HOW (`reset_part`: five stages `reset_cores`, `disable_cores`, `reset_dma`, `reset_switches`, `enable_processor_bus`; the switches go by uC-DMA: `switch_values`, `contiguous_runs`, `cert::Writers::spread`). The same for every transport; `pipeline.hpp` calls it. |
-| `config.hpp` | Input | `ConfigList`, `Config`, `AppBank`, `Transport`. The functions `reset()`, `cold()`, `chain_start()`, `warm()`, `warm_no_pm_load()`, `cycle()`, `validate()`, and the JSON form `config_from_json()`, `config_to_json()`. This is the only file that includes nlohmann. |
-| `transport/strategy.hpp` | Strategy (interface) | `TransportStrategy` (lives for one `build()`: `load`, `write_next_pm`, `wait_next_pm` (by default does nothing), `packet_buffer`). `PacketBuffer`. The header gives the order of the calls. |
+| `config.hpp` | Input | `ConfigList`, `Config`, `AppBank`, `Transport`. The functions `reset()`, `cold()`, `chain_start()`, `warm()`, `rerun()`, `cycle()`, `validate()`, and the JSON form `config_from_json()`, `config_to_json()`. This is the only file that includes nlohmann. |
+| `transport/strategy.hpp` | Strategy (interface) | `TransportStrategy` (lives for one `build()`: `load`, `write_next_pm`, `wait_next_pm` (by default does nothing), `reserved_arg`, `packet_buffer`). The header gives the order of the calls. |
 | `transport/packets_strategy.hpp` | Strategy | Load with control packets, answers and a barrier. |
 | `transport/ucdma_strategy.hpp` | Strategy | Load with uC-DMA chains. |
 | `rt/packets.hpp` | Packets | Control word, `PacketStream`, `PacketBuf` (answer area, then the streams), control BD, answer BD. |
@@ -166,7 +166,7 @@ They do not read files. They do not use one another.
 | `iron/launch_plan.py` | **The control plan.** It is the one table of packet ids and channels. One `TileRoute` for each tile (for example `TileRoute(column=0, row=2, request_id=27, chan=0)`). One `AnswerRoute` for each column (`AnswerRoute(column=0, answer_id=1)`). No number of the plan is in C++. |
 | `iron/launch_routes.py` | `launch_routes(shim, mem, computes, COL)`. A design calls it in its `device_body`. It adds the request routes, the answer routes and their shim allocations. |
 | `iron/README.md` | How to change a native IRON design for the launch library. |
-| `tools/make_package.py` | Makes the package. It links each core at PM base 0 and at `0x4000` with chess. It writes the control plan into `manifest.txt`. |
+| `tools/make_package.py` | Makes the package. It links each core at PM base 0 and at `0x4000` with the Peano linker. It writes the control plan into `manifest.txt`. |
 | `tools/gen_hw.py` | Makes `hw/hw_gen.hpp` from `registers.tsv` of the knowledge base and from `tools/device_npu9.py` (the device facts that are not registers: array size, address fields, token actors, each with its source). It checks the table (no overlap, every range in its window, the same Ctrl->queue distance and field bits on every channel). `--check` compares the file with a new output. |
 | `tests/` | Section 8. |
 | `docs/multi_uc_proposal.html` | Design of the control program: IR, job borders, the 6 uCs (`UcSplit`, barriers rb0..rb3), barrier device tests. |
@@ -212,11 +212,12 @@ The control plan (channel, answer id) is not in `hw/`. It comes from the routes 
 
 #### 3.1.1 Core images
 
-Each bank is a separate link. It uses the same link command as `aiecc` (`xchesscc_wrapper aie4 ... +l <bcf>`).
-The BCF has two changed lines: `_symbol _main_init <base>` and `_reserved PM 0x0 <base>`.
-Thus a design with a global jump operates correctly from each bank.
-For the three fp32 designs, the code bytes are the same in the two banks.
-Only 31 DM words (the jump table) are different, by `+0x4000`.
+Each bank is a separate link. It uses the same link command as `aiecc` (Peano `clang` with `ld.lld`
+and the linker script `project/ldScripts_main_core_<c>_<r>.ld.script`).
+The script has two changed lines: `program (RX) : ORIGIN = <base>, LENGTH = 0x4000` and `. = <base>;`.
+Thus a design with a global jump or call operates correctly from each bank.
+Peano puts no data in DM, so the images have PM blocks only.
+Between the two banks, 6 to 18 PM words are different (absolute addresses in the code).
 
 The linked ELF stays in `work/<design>/<c>_<r>_b<bank>/core.elf`. The image format is:
 
@@ -258,13 +259,19 @@ A name of a buffer or a lock is unique in a design. A tile without a `core` line
 
 One configuration gives one kernel. In `chain_start` and `warm`, `run.bank` and `next.bank` must be different.
 
+In C++, `Config::spec` is a `std::variant` of one struct for each kind (`Config::Reset`, `Cold`, `ChainStart`, `Warm`, `Rerun`).
+Each struct has only the fields of its kind, so a wrong field (a `next` on a cold kernel) does not compile.
+`kind()`, `run()`, `next()` and `apps()` read the fields in the same way for all kinds.
+In JSON, a key of another kind is an error (`a cold kernel has no 'next'`).
+
 | Kind | PM of `run` | PM of `next` | Default name |
 |---|---|---|---|
 | `reset` (no app) | &mdash; | &mdash; | `reset` |
 | `cold` (`app`, bank 0) | Loaded | Not written | `cold_<app>` |
 | `chain_start` (`run`, `next`) | Loaded | Written | `cold_<run>_b<bank>_prep_<next>` |
 | `warm` (`prev`, `run`, `next`) | Not loaded. It is already in its bank. | Written | `<prev>_then_<run>_b<bank>_prep_<next>` |
-| `warm_no_pm_load` (`app`) | Not loaded. The app is still in the array. | Not written | `rerun_<app>` |
+| `warm` (`prev`, `run`), no `next` | Not loaded. It is already in its bank. | Not written | `<prev>_then_<run>_b<bank>` |
+| `rerun` (`app`) | Not loaded. The app is still in the array. | Not written | `rerun_<app>` |
 
 ```json
 { "package_dir": "build/pkg", "transport": "packets",
@@ -279,13 +286,26 @@ One configuration gives one kernel. In `chain_start` and `warm`, `run.bank` and 
 The reset part of a `warm` kernel resets and clears only the registers of `prev` and `run` (section 4).
 The host must keep this order. The ELF does not check it.
 
+`next` is optional in a `warm` kernel. Without it the kernel writes no PM. The banks keep their PM.
+Example: two apps that take turns with no PM load (`host_test/ping_pong.json`):
+
+```json
+{ "kind": "chain_start",          "run": {"app": "vadd", "bank": 0}, "next": {"app": "vmul", "bank": 1} },
+{ "kind": "warm", "prev": "vadd", "run": {"app": "vmul", "bank": 1} },
+{ "kind": "warm", "prev": "vmul", "run": {"app": "vadd", "bank": 0} }
+```
+
+The host starts the chain start one time, then the two warm kernels in turn, again and again.
+
 A `cold` or `chain_start` kernel resets only the registers of its own app.
 Thus the host must launch a `reset` kernel first if another app ran before it.
 
-A `warm_no_pm_load` kernel runs only the runtime sequence of `app`.
+A `rerun` kernel runs only the runtime sequence of `app`.
 The kernel before it must leave `app` running in the array.
 
 `package_dir` and `transport` are optional. The default transport is `packets`. The other value is `ucdma`.
+`packet_arg` (optional, default 4) is the kernel argument of the packet buffer (packets transport).
+The runtime sequences must not use it; `build()` throws if one does. The host puts the buffer in `Result::packet_arg`.
 
 `cycle({"vadd","vmul","vminus"})` makes one `chain_start` and the `warm` kernels of a fixed cycle. It sets `prev` of each `warm` kernel.
 The banks alternate. For 3 apps, the state repeats after 6 kernels. Thus the list has 7 kernels.
@@ -295,8 +315,8 @@ The host starts kernel 1 one time. Then it starts kernels 2 to 7 again and again
 - the kind,
 - the bank (0 or 1),
 - the same bank for `run` and `next`,
-- a `cold` kernel with a `next`,
-- a `warm` kernel without `prev`, and a `cold` or `chain_start` kernel with `prev`,
+- a `warm` kernel with an empty `prev`,
+- (JSON only) a key of another kind, for example `next` on a `cold` kernel; in C++ the types prevent this,
 - two configurations with the same name,
 - an empty list.
 
@@ -316,7 +336,7 @@ The kind of the kernel says which parts it has: its recipe (`pipeline.hpp`, `rec
 | `cold` | `whole_array` | x | | x |
 | `chain_start` | `whole_array` | x | x | x |
 | `warm` | `used_by` (prev, run) | x | x | x |
-| `warm_no_pm_load` | | | | x |
+| `rerun` | | | | x |
 
 The load part also starts the app. Each transport starts it its own way (section 4.3).
 
@@ -329,6 +349,20 @@ Each step of the strategy takes the `KernelContext` of the kernel. `UcdmaStrateg
 `PacketsStrategy` keeps the packet buffer (all kernels) and the state of one kernel (the free BD ids, the columns of the
 next PM); `load` resets the state of one kernel, so none leaks to the next kernel.
 The reset part and the runtime sequence are the same for every transport. They are not in the strategy.
+
+Two rules found on the NPU (packets transport and PM banks):
+
+- In a core stream, a PM write packet must not be followed directly by a BD write packet
+  (0xAC000): the tile then stops taking packets (BDs, Core_Control and the answer are never
+  applied) and the app hangs. Chess has the same hang when its DM image is moved after the BDs;
+  it never showed before because the chess DM image (0xC00) always sat between PM and BDs, and
+  Peano images have no DM data.
+  `PacketsStrategy::add_init` writes the locks before the BDs, so in an app stream the PM is
+  followed by DM or lock writes (tested: PM then BDs hangs; PM then locks passes). `app_streams`
+  fails for a core with BDs but no locks or DM. The next-PM streams are PM only (they pass).
+- A bank image must end at least 256 B before the end of its bank (`BANK_TAIL_FREE` in
+  `tools/make_package.py`, which checks it). A bank-1 image with code up to 0x7FE0 hangs the core;
+  the same code up to 0x7EE0 runs. The core likely fetches past the end of the PM.
 
 ```mermaid
 classDiagram
@@ -353,7 +387,8 @@ classDiagram
     +load(KernelContext)*
     +write_next_pm(KernelContext)*
     +wait_next_pm(KernelContext)
-    +packet_buffer() optional~PacketBuffer~
+    +reserved_arg() optional~unsigned~
+    +packet_buffer() optional~bytes~
   }
   class PacketsStrategy
   class UcdmaStrategy
@@ -363,6 +398,8 @@ classDiagram
     Package run
     Package* next
     Package* prev
+    int run_bank
+    int next_bank
   }
   KernelPipeline ..> Recipe : recipe(kind)
   Recipe --> ResetScope
@@ -376,18 +413,19 @@ classDiagram
 `build_kernel` in short:
 
 ```cpp
-const Recipe r = recipe(c.kind);
+const Recipe r = recipe(c.kind());
 const bool next_pm = r.next_pm && k.has_next_pm();
 reset_part(k, r.reset);
 if (r.load)     transport_.load(k);                 // load and start
 if (next_pm)    transport_.write_next_pm(k);
-if (r.sequence) out.arg_count = run_sequence(k);
+if (r.sequence) run_sequence(k, out);               // out.args: the kernel arguments it uses
 if (next_pm)    transport_.wait_next_pm(k);
 ```
 
 All the work of a part is written before the runtime sequence. Only a wait may go after it (`wait_next_pm`).
 The runtime sequence does not know the transport.
-`build()` takes the largest `arg_count` of all kernels, and adds the argument of the packet buffer.
+`build()` gives the ELF the largest argument used + 1, over all kernels and the `reserved_arg()` of the transport.
+It throws if a runtime sequence uses `reserved_arg()` (the packet buffer).
 
 The recipe gives WHAT and WHEN (the reset scope too). The strategy gives HOW.
 `recipe(kind)` checks that `next_pm` comes with `load`.
@@ -428,7 +466,7 @@ Thus a write of 0 is the correct "off" state.
 | reset | 4 `reset_switches` | For each switch routing register of the reset set: write the value of this app, or 0. | uC-DMA chains |
 | reset | 5 `enable_processor_bus` | `Core_Processor_Bus` = 1 for each core of the app (`assemble_package` checks that the CDO writes the same 1). | `WRITE_32` |
 | load | `TransportStrategy::load` | **Packets:** all on uC 0. Write the token (one `MASK_WRITE_32` per column). Then ONE `Writers::spread` call writes the shim BDs of the app and pushes them: the answer BD (id 0) of each column and one control BD per tile stream. Each BD carries `patch_arg`, so the printer puts its `APPLY_OFFSET_57` before the `DES_SYNC`. The stream of a tile is PM (not for `warm`), DM, BDs, locks, then the start: the start queues of the tile, then `Core_Control` = 1 (core with a program). Wait for the answer of each column (the barrier). Then write the start queues of the shim (a shim takes no control packets). **ucdma:** copy the same data with uC-DMA chains on all 6 uCs, barrier, then `Core_Control` = 1 on uC 0. | patched BD, `WRITE_32`, `WAIT_TCTS` |
-| next_pm | `TransportStrategy::write_next_pm` | Write the PM of the next app into the other bank. Skipped if the next app has no PM (`KernelContext::has_next_pm`). Packets: the same `send` as `load`: token, then one `Writers::spread` call with the answer BD (id 1) and the control BDs (the BD ids that the app left). ucdma: uC-DMA chains on the minor uC of each column, before the sequence. | patched BD, `WRITE_32` |
+| next_pm | `TransportStrategy::write_next_pm` | Write the PM of the next app into the other bank. Skipped if there is no next app (a `warm` kernel without `next`) or it has no PM (`KernelContext::has_next_pm`). Packets: the same `send` as `load`: token, then one `Writers::spread` call with the answer BD (id 1) and the control BDs (the BD ids that the app left). ucdma: uC-DMA chains on the minor uC of each column, before the sequence. | patched BD, `WRITE_32` |
 | sequence | `KernelPipeline::run_sequence` | The runtime sequence writes the shim BDs and queues for A, B, C, and waits for C. | patched BD, `WRITE_32`, `WAIT_TCTS` |
 | next_pm | `TransportStrategy::wait_next_pm` | Packets: wait for the answers of the PM write. ucdma: barrier rb3 (uC 0 and the helpers). | `WAIT_TCTS`, barrier |
 
@@ -455,6 +493,8 @@ Reasons for this order:
 A runtime sequence is the C++ form of the Python `runtime_sequence` of a design. It uses the same calls and names (`rt/rt.hpp`).
 The host program has one function for each design. A `SequenceMap` maps the app name to the function (`host_test/sequence.hpp`).
 The host gives the map to `build(list, seqs)`. `build` calls the function of the app of each kernel.
+An app can have more than one sequence (other shapes, other buffers): a config with `sequence` (JSON `"sequence": "vadd_rev"`)
+uses that key of the map instead of the app name (`Config::sequence_key()`; `host_test/sequence.json`).
 The library does not know a design.
 
 ```cpp
@@ -557,7 +597,7 @@ Example: a `warm` kernel after a `chain_start` that wrote a different app gives 
 
 | Where | What | Requirements |
 |---|---|---|
-| `make test` (this folder) | `gen_hw.py --check`: the hardware table is current. `test_elf.*`: the aiebu ELF has the instances in name order, no `.dump`, and each page decodes to the ops that went in. `test_img.*`: core ELF -> `.img` and the C++ reader. `test_manifest.py`: the manifest and the route table. `test_tile.cpp`: the tile addresses. `test_rt.cpp`: `Rt` and the element size. `test_no_compile.py`: wrong uses of `tile.hpp` and `rt.hpp` do not compile. `test_packets.cpp`: `PacketStream`, `PacketBuf`. `test_config.cpp`: C++ list = JSON list, errors. | XRT (`libaiebu.a`) |
+| `make test` (this folder) | `gen_hw.py --check`: the hardware table is current. `test_elf.*`: the aiebu ELF has the instances in name order, no `.dump`, and each page decodes to the ops that went in. `test_img.*`: core ELF -> `.img` and the C++ reader. `test_manifest.py`: the manifest and the route table. `test_tile.cpp`: the tile addresses. `test_rt.cpp`: `Rt` and the element size. `test_no_compile.py`: wrong uses of `tile.hpp`, `rt.hpp` and `config.hpp` do not compile. `test_packets.cpp`: `PacketStream`, `PacketBuf`. `test_config.cpp`: C++ list = JSON list, errors. | XRT (`libaiebu.a`) |
 | `../pm_runtime_load_singletile/host_test/checks` (`make package`) | Each register of the CDO of each design has a class. Each C++ runtime sequence is equal to the control code of `aiecc`. `make_package.py` compares the core images with the elfs CDO. | The 3 designs |
 | `make test` in `host_test` | The host program makes the ELF in memory, loads it, and runs each kernel on the device. | The device |
 
@@ -567,7 +607,7 @@ Example: a `warm` kernel after a `chain_start` that wrote a different app gives 
 
 - **More than one column.** The code gets the column from the manifest. But the control plan and the one answer shim are for one column (see R7).
 - **The Q4K design** (RTP writes, lock writes). The calls are in `Rt`. They are not tested on the device.
-- ~~A `warm` kernel without `next`~~: done as `warm_no_pm_load` (only the runtime sequence). Not run by `host_test` yet.
+- ~~A `warm` kernel without `next`~~: done. It writes no PM. `host_test` runs two of them in turn after a chain start (row `<chain start>, 2 warm no PM write`; `ping_pong.json`). Running only the runtime sequence again is the kind `rerun`.
 - **A check of the launch order in the ELF.** The host must keep the order.
 - **The time of each part** of the 50 &micro;s (`SAVE_TIMESTAMPS`).
 - **Debug options.** The first version had options: packets to one tile only, answer-only streams, a kernel with only the barrier.

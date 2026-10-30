@@ -56,7 +56,7 @@ private:
   static Copies load_copies(const KernelContext &k) {
     Copies out;
     for (const auto &[tile, core] : k.run.cores)
-      for (const Image &im : core.bank[k.c.run.bank])
+      for (const Image &im : core.bank[k.run_bank])
         if (!im.pm || k.load_pm)
           out.push_back({im.pm ? tile.pm_addr(im.offset) : tile.addr(im.offset), im.words});
     for_each_init(k.run, [&](const TileInit &i) {
@@ -87,7 +87,7 @@ private:
   static Copies next_pm_copies(const KernelContext &k) {
     Copies out;
     for (const auto &[tile, core] : k.next->cores)
-      for (const Image &im : core.bank[k.c.next->bank])
+      for (const Image &im : core.bank[k.next_bank])
         if (im.pm)
           out.push_back({tile.pm_addr(im.offset), im.words});
     return out;
