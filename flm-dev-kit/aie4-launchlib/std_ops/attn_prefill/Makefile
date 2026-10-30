@@ -1,4 +1,4 @@
-##===- ops/attn_prefill/Makefile ---------------------------------------===##
+##===- attn_prefill/Makefile -------------------------------------------===##
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
@@ -14,4 +14,4 @@ OP := attn_prefill
 PROGRAMS := attn_prefill
 # the tests also run these ops' programs
 TEST_OPS := qk_norm_rope attn
-include $(dir $(lastword $(MAKEFILE_LIST)))../../makefiles/op.mk
+include $(dir $(lastword $(MAKEFILE_LIST)))../makefiles/op.mk

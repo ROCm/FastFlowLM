@@ -1,4 +1,4 @@
-##===- ops/mvm/Makefile ------------------------------------------------===##
+##===- mvm/Makefile ----------------------------------------------------===##
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
@@ -14,4 +14,4 @@ OP := mvm
 PROGRAMS := mvm
 # the tests also run these ops' programs
 TEST_OPS := rms
-include $(dir $(lastword $(MAKEFILE_LIST)))../../makefiles/op.mk
+include $(dir $(lastword $(MAKEFILE_LIST)))../makefiles/op.mk

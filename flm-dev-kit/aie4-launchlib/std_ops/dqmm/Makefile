@@ -1,4 +1,4 @@
-##===- ops/dqmm/Makefile -----------------------------------------------===##
+##===- dqmm/Makefile ---------------------------------------------------===##
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
@@ -12,4 +12,4 @@
 
 OP := dqmm
 PROGRAMS := dqmm dqmm_ab dqmm_glu dqmm_glu_m1 dqmm_k4096 dqmm_k512 dqmm_k512_m1
-include $(dir $(lastword $(MAKEFILE_LIST)))../../makefiles/op.mk
+include $(dir $(lastword $(MAKEFILE_LIST)))../makefiles/op.mk

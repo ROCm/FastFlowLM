@@ -1,4 +1,4 @@
-##===- ops/gdn_prefill/Makefile ----------------------------------------===##
+##===- gdn_prefill/Makefile --------------------------------------------===##
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
@@ -14,4 +14,4 @@ OP := gdn_prefill
 PROGRAMS := gdn_prefill
 # the test packs a|b weights with gdn_decode::pack_ab_w (host only)
 HEADER_OPS := gdn_decode
-include $(dir $(lastword $(MAKEFILE_LIST)))../../makefiles/op.mk
+include $(dir $(lastword $(MAKEFILE_LIST)))../makefiles/op.mk

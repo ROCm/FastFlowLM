@@ -1,4 +1,4 @@
-##===- ops/qk_norm_rope/Makefile ---------------------------------------===##
+##===- qk_norm_rope/Makefile -------------------------------------------===##
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
@@ -12,4 +12,4 @@
 
 OP := qk_norm_rope
 PROGRAMS := qk_norm_rope
-include $(dir $(lastword $(MAKEFILE_LIST)))../../makefiles/op.mk
+include $(dir $(lastword $(MAKEFILE_LIST)))../makefiles/op.mk

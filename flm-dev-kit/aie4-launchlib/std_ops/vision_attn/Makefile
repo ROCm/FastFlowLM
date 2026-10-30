@@ -1,4 +1,4 @@
-##===- ops/vision_attn/Makefile ----------------------------------------===##
+##===- vision_attn/Makefile --------------------------------------------===##
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
@@ -12,4 +12,4 @@
 
 OP := vision_attn
 PROGRAMS := vision_attn
-include $(dir $(lastword $(MAKEFILE_LIST)))../../makefiles/op.mk
+include $(dir $(lastword $(MAKEFILE_LIST)))../makefiles/op.mk

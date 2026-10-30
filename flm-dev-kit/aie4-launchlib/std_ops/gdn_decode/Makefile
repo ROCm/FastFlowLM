@@ -1,4 +1,4 @@
-##===- ops/gdn_decode/Makefile -----------------------------------------===##
+##===- gdn_decode/Makefile ---------------------------------------------===##
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
@@ -14,4 +14,4 @@ OP := gdn_decode
 PROGRAMS := gdn_decode
 # the tests also run these ops' programs
 TEST_OPS := conv1d
-include $(dir $(lastword $(MAKEFILE_LIST)))../../makefiles/op.mk
+include $(dir $(lastword $(MAKEFILE_LIST)))../makefiles/op.mk

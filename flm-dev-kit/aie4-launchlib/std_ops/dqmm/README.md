@@ -17,9 +17,9 @@ launchlib: no LOAD_PDI, the shim BDs from the C++ sequence only.
 | `dqmm_ab` | K 2048, bf16 W | a linear layer's alpha \| beta (one 64-wide panel) |
 | `dqmm_glu_m1`, `dqmm_k512_m1` | as above, 32-row L blocks | the MoE's small jobs |
 
-A variant is `ops/dqmm_<v>/`: a design header with its knobs that includes
-`ops/dqmm/kernel/dqmm_design.h`, a `.cc` that includes `dqmm.cc`, and an
-IRON file that calls `ops/dqmm/iron/dqmm_aie.py`'s `make_body`.
+A variant is `dqmm_<v>/`: a design header with its knobs that includes
+`dqmm/kernel/dqmm_design.h`, a `.cc` that includes `dqmm.cc`, and an
+IRON file that calls `dqmm/iron/dqmm_aie.py`'s `make_body`.
 `dqmm::app_name(shape)` names the app of a shape. Program memory ~5 KiB a core.
 
 ## Floorplan (per column, the same for every app)

@@ -6,7 +6,7 @@ out[L][16][256] = sigmoid(gate) * softmax(q K^T / 16, causal) V    token t at ca
 
 FLM_Xclbin_AIE4 `gated_attention`'s 12-core prefill (attn_prefill image),
 made position-independent, on the shared per-block math of
-`ops/attn/kernel/attn_core.hpp`. The cache must already hold this chunk's
+`attn/kernel/attn_core.hpp`. The cache must already hold this chunk's
 k and v (qk_norm_rope writes them).
 
 ## Floorplan
