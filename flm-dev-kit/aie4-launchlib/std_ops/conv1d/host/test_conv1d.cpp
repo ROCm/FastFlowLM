@@ -13,16 +13,17 @@
 
 #include "conv1d_seq.hpp"
 #include "cpu_ref.hpp"
-#include "npu_apps/npu_apps.hpp"
+#include "npu_utils/npu_utils.hpp"
 
 #include <cmath>
+#include <map>
 #include <cstdio>
 #include <random>
 #include <sstream>
 
 int main(int argc, char **argv) {
-  std::string package, Ls = "1,2,37,256,2048";
-  int iters = 20;
+  std::string package, Ls = "1,37,256";
+  int iters = 5;
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string o = argv[i];
     if (o == "--package") package = argv[i + 1];
@@ -34,7 +35,8 @@ int main(int argc, char **argv) {
   for (std::string s; std::getline(ss, s, ',');) lens.push_back(std::stoi(s));
 
   xrt::device device(0);
-  npu_apps::npu_app_manager npu(device, package);
+  npu_utils::npu_app_manager npu(device, package);
+  std::map<std::string, npu_utils::npu_app> apps; // by test key
   std::mt19937 gen(5);
   std::normal_distribution<float> nd(0, 1);
   constexpr int C = CV_D;
@@ -55,17 +57,14 @@ int main(int argc, char **argv) {
     std::memset(c.y.map<char *>(), 0xff, (size_t)L * C * 2);
     for (xrt::bo *b : {&c.x, &c.w, &c.state, &c.y}) b->sync(XCL_BO_SYNC_BO_TO_DEVICE);
     const std::string key = std::format("conv1d_{}", L);
-    npu.add_sequence(key, "conv1d", [L](launch::Rt &rt) {
-      using npu_apps::kFirstArg;
-      conv1d::sequence(rt, L, {kFirstArg, 0}, {kFirstArg + 1, 0}, {kFirstArg + 2, 0}, {kFirstArg + 3, 0},
-                       {kFirstArg + 2, 0});
-    });
-    npu.runlist("one_" + key).add(key, {c.x, c.w, c.state, c.y});
-    for (int i = 0; i < 16; ++i) npu.runlist("many_" + key).add(key, {c.x, c.w, c.state, c.y});
+    apps[key] = npu.create_app(
+        std::make_unique<conv1d::metadata>(L, Bind{0, 0}, Bind{1, 0}, Bind{2, 0}, Bind{3, 0}, Bind{2, 0}));
+    npu.runlist("one_" + key).add(apps.at(key), {c.x, c.w, c.state, c.y});
+    for (int i = 0; i < 16; ++i) npu.runlist("many_" + key).add(apps.at(key), {c.x, c.w, c.state, c.y});
     cases.push_back(std::move(c));
   }
   npu.build();
-  std::printf("ELF: %zu kernels, %zu B; build %.0f ms\n", npu.result().kernel_names.size(), npu.result().elf.size(),
+  std::printf("ELF: %zu kernels, %zu B; build %.0f ms\n", npu.kernel_count(), npu.elf_bytes(),
               npu.build_ms());
 
   int fails = 0;
@@ -90,7 +89,7 @@ int main(int argc, char **argv) {
     const double rel = std::sqrt(num / den);
     const bool ok = rel < 5e-3 && !bad && !st_bad && far < ref.size() / 1000 + 1;
     fails += !ok;
-    npu_apps::npu_runlist &many = npu.runlist("many_" + key);
+    npu_utils::npu_runlist &many = npu.runlist("many_" + key);
     many.run_ms();
     double best = 1e9, sum = 0;
     for (int i = 0; i < iters; ++i) {

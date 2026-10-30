@@ -40,11 +40,11 @@ S' and the tails leave on separate channels.
 
 ## Interface
 
-`include/gdn_decode_seq.hpp`:
+`host/gdn_decode_seq.hpp`:
 
 ```cpp
 void gdn_decode::pack_ab_w(uint32_t *dst, const uint16_t *alpha, const uint16_t *beta, const float *A, const float *dt_bias);
-void gdn_decode::sequence_fused(launch::Rt &rt, Bind qkv_raw, Bind conv_w, Bind conv_state, Bind x, Bind ab_w,
+void gdn_decode::sequence_fused(npu_utils::npu_sequence &seq, Bind qkv_raw, Bind conv_w, Bind conv_state, Bind x, Bind ab_w,
                                 Bind S, Bind z, Bind ssm_norm, Bind y);
 ```
 

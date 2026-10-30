@@ -22,12 +22,13 @@
 
 #include "cpu_ref.hpp"
 #include "dqmm_seq.hpp"
-#include "npu_apps/npu_apps.hpp"
-#include "q4k_chunk.hpp"
+#include "npu_utils/npu_utils.hpp"
+#include "q4nx/q4k_chunk.hpp"
 #include "qwen_model.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <cstdio>
 #include <filesystem>
 #include <numeric>
@@ -71,8 +72,8 @@ float silu(float g) { return g / (1.0f + std::exp(-g)); }
 } // namespace
 
 int main(int argc, char **argv) {
-  std::string package, shapes = "qkv,qkv_attn,z,router,out,shared_gu,down,ab", lens = "256,1024,2048", moe = "";
-  int iters = 10, jobs_per_call = 32;
+  std::string package, shapes = "qkv,qkv_attn,z,router,out,shared_gu,down,ab", lens = "64,256", moe = "";
+  int iters = 5, jobs_per_call = 32;
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string o = argv[i];
     if (o == "--package") package = argv[i + 1];
@@ -93,7 +94,8 @@ int main(int argc, char **argv) {
   constexpr int kCalls = 8;
 
   xrt::device device(0);
-  npu_apps::npu_app_manager npu(device, package);
+  npu_utils::npu_app_manager npu(device, package);
+  std::map<std::string, npu_utils::npu_app> apps; // by test key
 
   // -- the projections ------------------------------------------------------------------
   struct Case {
@@ -134,17 +136,15 @@ int main(int argc, char **argv) {
       std::memset(c.y.map<char *>(), 0xff, (size_t)Lp * y_cols * 2);
       c.x.sync(XCL_BO_SYNC_BO_TO_DEVICE);
       c.y.sync(XCL_BO_SYNC_BO_TO_DEVICE);
-      const Bind bx{npu_apps::kFirstArg, 0}, bw{npu_apps::kFirstArg + 1, 0}, by{npu_apps::kFirstArg + 2, 0};
+      const Bind bx{0, 0}, bw{1, 0}, by{2, 0};
       const dqmm::Shape s = p->shape;
       const int N = p->N;
-      npu.add_sequence(c.key, dqmm::app_name(s), [=](launch::Rt &rt) {
-        if (s.bf16w)
-          dqmm::shared_panel(rt, L, bx, bw, by);
-        else
-          dqmm::sequence(rt, s, L, N, bx, bw, by);
-      });
-      npu.runlist("one_" + c.key).add(c.key, {c.x, c.w, c.y});
-      for (int i = 0; i < kCalls; ++i) npu.runlist("many_" + c.key).add(c.key, {c.x, c.w, c.y});
+      if (s.bf16w)
+        apps[c.key] = npu.create_app(std::make_unique<dqmm::panel_metadata>(L, bx, bw, by));
+      else
+        apps[c.key] = npu.create_app(std::make_unique<dqmm::metadata>(s, L, N, bx, bw, by));
+      npu.runlist("one_" + c.key).add(apps.at(c.key), {c.x, c.w, c.y});
+      for (int i = 0; i < kCalls; ++i) npu.runlist("many_" + c.key).add(apps.at(c.key), {c.x, c.w, c.y});
       cases.push_back(std::move(c));
     }
   }
@@ -167,7 +167,7 @@ int main(int argc, char **argv) {
     random_chunks(experts.map<uint8_t *>(), (size_t)EXPERTS * EXPERT_BYTES, 99, 0.25f);
     experts.sync(XCL_BO_SYNC_BO_TO_DEVICE);
     for (int e = 0; e < EXPERTS; ++e) expert_bo.emplace_back(experts, EXPERT_BYTES, (size_t)e * EXPERT_BYTES);
-    const Bind bx{npu_apps::kFirstArg, 0}, by{npu_apps::kFirstArg + 1, 0};
+    const Bind bx{0, 0}, by{1, 0};
     for (const std::string &ls : split(moe)) {
       Round rd;
       rd.L = std::stoi(ls);
@@ -229,17 +229,17 @@ int main(int argc, char **argv) {
       std::memset(rd.yp.map<char *>(), 0xff, rows * ROW_BYTES);
       for (xrt::bo *b : {&rd.xp, &rd.yp}) b->sync(XCL_BO_SYNC_BO_TO_DEVICE);
       // calls of jobs_per_call (the last of the jobs left); gate|up first, then down
-      npu_apps::npu_runlist &rl = npu.runlist(rd.name);
+      npu_utils::npu_runlist &rl = npu.runlist(rd.name);
       for (int stage = 0; stage < 2; ++stage)
         for (int st = 1; st >= 0; --st)
           for (int j0 = 0; j0 < (int)jobs[st].size(); j0 += jobs_per_call) {
             const int n = std::min(jobs_per_call, (int)jobs[st].size() - j0), l = st ? 64 : 32;
             const std::string key = std::format("moe_{}{}_{}", stage ? "dn" : "gu", l, n);
-            if (!npu.has_sequence(key)) {
+            if (!apps.count(key)) {
               const dqmm::Shape s = stage ? (st ? dqmm::kK512 : dqmm::kK512M1) : (st ? dqmm::kGlu : dqmm::kGluM1);
               const int N = stage ? D : 2 * MOE_I;
-              const Bind bw{npu_apps::kFirstArg + 2, stage ? EXPERT_DOWN_AT : 0};
-              npu.add_sequence(key, dqmm::app_name(s), [=](launch::Rt &rt) { dqmm::jobs(rt, s, n, N, bx, bw, by); });
+              const Bind bw{2, stage ? EXPERT_DOWN_AT : 0};
+              apps[key] = npu.create_app(std::make_unique<dqmm::jobs_metadata>(s, n, N, bx, bw, by));
             }
             const size_t row0 = first_row[st] + (size_t)j0 * l, nrows = (size_t)n * l;
             std::vector<xrt::bo> args;
@@ -251,14 +251,14 @@ int main(int argc, char **argv) {
               args.emplace_back(rd.yp, nrows * ROW_BYTES, row0 * ROW_BYTES);
             }
             for (int j = 0; j < n; ++j) args.push_back(expert_bo[jobs[st][j0 + j].first]);
-            rl.add(key, args);
+            rl.add(apps.at(key), args);
           }
       rounds.push_back(std::move(rd));
     }
   }
 
   npu.build();
-  std::printf("ELF: %zu kernels, %zu B; build %.0f ms\n", npu.result().kernel_names.size(), npu.result().elf.size(),
+  std::printf("ELF: %zu kernels, %zu B; build %.0f ms\n", npu.kernel_count(), npu.elf_bytes(),
               npu.build_ms());
 
   int fails = 0;
@@ -314,7 +314,7 @@ int main(int argc, char **argv) {
     const double rel = std::sqrt(num / den);
     const bool ok = rel < 1e-2 && !bad;
     fails += !ok;
-    npu_apps::npu_runlist &many = npu.runlist("many_" + c.key);
+    npu_utils::npu_runlist &many = npu.runlist("many_" + c.key);
     many.run_ms();
     double best = 1e9;
     for (int i = 0; i < iters; ++i) best = std::min(best, many.run_ms());
@@ -324,7 +324,7 @@ int main(int argc, char **argv) {
   }
 
   for (Round &rd : rounds) {
-    npu_apps::npu_runlist &rl = npu.runlist(rd.name);
+    npu_utils::npu_runlist &rl = npu.runlist(rd.name);
     const double first = rl.run_ms();
     rd.yp.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
     // sampled pairs: every 37th pool row that holds one

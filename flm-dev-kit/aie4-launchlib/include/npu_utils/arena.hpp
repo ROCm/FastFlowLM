@@ -3,15 +3,15 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
-// A sequence names a tensor as (kernel argument, byte offset), so one BO is
-// one argument. Parts are 4 KiB aligned and kept in reserve order, so every
+// A sequence names a tensor as (buffer of the call, byte offset), so one BO is
+// one buffer of the call. Parts are 4 KiB aligned and kept in reserve order, so every
 // layer of a kind has its parts at the same offsets and one sequence serves all.
 //
 //===----------------------------------------------------------------------===//
 
 #pragma once
 
-#include "bind.hpp"
+#include "npu_utils/bind.hpp"
 
 #include <xrt/experimental/xrt_ext.h>
 #include <xrt/xrt_bo.h>
@@ -59,7 +59,7 @@ public:
         return true;
     return false;
   }
-  /// Part `name` as a sequence names it, this arena being kernel argument `arg`.
+  /// Part `name` as a sequence names it, this arena being buffer `arg` of the call.
   Bind bind(unsigned arg, const std::string &name, size_t at_byte = 0) const { return {arg, offset(name) + at_byte}; }
   xrt::bo &bo() { return bo_; }
   size_t total() const { return total_; }

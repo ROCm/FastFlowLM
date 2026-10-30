@@ -3,39 +3,35 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 #
-# Every op is an app that owns the whole array (or at least two columns)
-# while it runs; a token or a prefill chunk is a runlist of them, the
-# programs switched through the two PM banks (launchlib, npu_apps).
+# Every op is a folder of ops/ (kernel/, iron/, host/): its programs own the
+# whole array while they run, its package build/pkg/<op>/ carries them and the
+# op's header (metadata classes + seq_gen). A token or a prefill chunk is a
+# runlist of them, the programs switched through the two PM banks (npu_utils).
 #
-#   make                every app and its package (build/pkg), the test hosts
-#   make mvm            one app (kernels, aiecc, package)
-#   make test_mvm       test/test_mvm.cpp -> build/test_mvm.exe
-#   make run_mvm ARGS=  run it on the NPU (under flock NPU_LOCK)
+#   make                every op's package (one op at a time) and its tests' hosts
+#   make packages       every op's package
+#   make dqmm           one op's package (= make -C ops/dqmm package)
+#   make test_dqmm      one op's tests on the NPU against the CPU (ARGS="..." for options)
 #   make clean
 #
-# Everything needs `source ~/setup.sh` first.
+# Everything but the hosts needs `source ~/setup.sh` first.
 ##===---------------------------------------------------------------------===##
 
 HOME_DIR := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
-include makefiles/common.mk
+OPS := $(sort $(notdir $(patsubst %/,%,$(dir $(wildcard ${HOME_DIR}/ops/*/Makefile)))))
 .DEFAULT_GOAL := all
 
-# every apps/NAME/ with an iron/NAME_aie.py
-APPS := $(patsubst %/,%,$(notdir $(patsubst %/iron/,%,$(dir $(wildcard ${HOME_DIR}/apps/*/iron/*_aie.py)))))
-BUILD_DIR := ${HOME_DIR}/build
-PKG_DIR   := ${BUILD_DIR}/pkg
-
-include makefiles/app.mk
-$(foreach a,${APPS},$(eval $(call app_rules,$(a))))
-include makefiles/host.mk
-
-TESTS := $(patsubst ${HOME_DIR}/test/%.cpp,%,$(wildcard ${HOME_DIR}/test/test_*.cpp))
-$(foreach t,${TESTS},$(eval $(t): ${BUILD_DIR}/$(t).exe))
-$(foreach t,${TESTS},$(eval run_$(patsubst test_%,%,$(t)): ${BUILD_DIR}/$(t).exe ; \
-	LD_LIBRARY_PATH=${XRT_DIR}/lib flock ${NPU_LOCK} $$< --package ${PKG_DIR} $${ARGS}))
-
-.PHONY: all clean ${TESTS}
-all: ${APPS} $(foreach t,${TESTS},${BUILD_DIR}/$(t).exe)
-
+all: packages hosts
+# one op after another: an op's aiecc runs take the machine's 8 threads
+packages:
+	for op in ${OPS}; do $(MAKE) -C ops/$$op package || exit 1; done
+hosts:
+	for op in ${OPS}; do $(MAKE) -C ops/$$op host || exit 1; done
+${OPS}:
+	$(MAKE) -C ops/$@ package
+$(addprefix test_,${OPS}):
+	$(MAKE) -C ops/$(patsubst test_%,%,$@) test ARGS="${ARGS}"
 clean:
-	rm -rf ${BUILD_DIR}
+	rm -rf ${HOME_DIR}/build
+
+.PHONY: all packages hosts clean ${OPS} $(addprefix test_,${OPS})

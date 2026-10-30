@@ -3,7 +3,7 @@
 `y[t][c] = silu(sum_k w[k][c] xs[t+k][c])`, `xs = [state (3 rows); x (L rows)]`,
 8192 channels (q | k | v), kernel 4, `w[3]` on the newest row; the last 3 rows
 of `xs` go back into the conv cache. One app for decode (L = 1) and prefill
-(any L up to 4095). Kernel: FLM_Xclbin_AIE4 `conv1d/kernels/conv1d.cc` (rows in
+(any L up to 4095). Kernel: FLM_Xclbin_AIE4 `conv1d/kernel/conv1d.cc` (rows in
 pairs, VEXP2 SiLU with a cubic reciprocal step); the channel width is a
 constant of each core, L the one RTP word; the fp32 row scratch is a design
 buffer (every call rewrites a core's DM image, statics included).
@@ -25,10 +25,10 @@ The mem tile only merges the 4 cores' rows onto the 2 shim S2MM channels
 
 ## Interface
 
-`include/conv1d_seq.hpp`:
+`host/conv1d_seq.hpp`:
 
 ```cpp
-void conv1d::sequence(launch::Rt &rt, int L, Bind x, Bind w, Bind state_in, Bind y, Bind state_out);
+void conv1d::sequence(npu_utils::npu_sequence &seq, int L, Bind x, Bind w, Bind state_in, Bind y, Bind state_out);
 ```
 
 | Bind | layout |

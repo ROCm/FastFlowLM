@@ -1,6 +1,6 @@
 # mvm — Q4_K matrix-vector product on 12 cores
 
-`kernels/mvm_design.h` has the floorplan and the mem tile channel rules.
+`kernel/mvm_design.h` has the floorplan and the mem tile channel rules.
 
 ## Norm mode (`mvm::sequence_norm`, added 2026-10-29 by the rms agent)
 

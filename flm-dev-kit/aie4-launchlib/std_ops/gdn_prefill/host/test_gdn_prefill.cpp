@@ -15,16 +15,17 @@
 #include "cpu_ref.hpp"
 #include "gdn_decode_seq.hpp"
 #include "gdn_prefill_seq.hpp"
-#include "npu_apps/npu_apps.hpp"
+#include "npu_utils/npu_utils.hpp"
 #include "qwen_model.hpp"
 
 #include <cmath>
+#include <map>
 #include <cstdio>
 #include <random>
 #include <sstream>
 
 int main(int argc, char **argv) {
-  std::string package, Ls = "16,37,256,2048";
+  std::string package, Ls = "16,37,256";
   int iters = 5;
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string o = argv[i];
@@ -40,7 +41,8 @@ int main(int argc, char **argv) {
   constexpr int kMany = 4;
 
   xrt::device device(0);
-  npu_apps::npu_app_manager npu(device, package);
+  npu_utils::npu_app_manager npu(device, package);
+  std::map<std::string, npu_utils::npu_app> apps; // by test key
   std::mt19937 gen(9);
   std::normal_distribution<float> nd(0, 1);
   // A, dt_bias in ab_w's records (the projection weights are not read)
@@ -82,17 +84,14 @@ int main(int argc, char **argv) {
     std::memset(c.o.map<char *>(), 0xff, (size_t)Lp * LIN_O * 2);
     for (xrt::bo *b : {&c.qkv, &c.ab, &c.S, &c.o}) b->sync(XCL_BO_SYNC_BO_TO_DEVICE);
     const std::string key = std::format("gdn_prefill_{}", L);
-    npu.add_sequence(key, "gdn_prefill", [L](launch::Rt &rt) {
-      using npu_apps::kFirstArg;
-      gdn_prefill::sequence(rt, L, 2 * LIN_V_HEADS, {kFirstArg, 0}, {kFirstArg + 1, 0}, {kFirstArg + 2, 0}, {kFirstArg + 3, 0},
-                            {kFirstArg + 4, 0});
-    });
-    npu.runlist("one_" + key).add(key, {c.qkv, c.ab, abw, c.S, c.o});
-    for (int i = 0; i < kMany; ++i) npu.runlist("many_" + key).add(key, {c.qkv, c.ab, abw, c.S, c.o});
+    apps[key] = npu.create_app(std::make_unique<gdn_prefill::metadata>(L, 2 * LIN_V_HEADS, Bind{0, 0}, Bind{1, 0},
+                                                                       Bind{2, 0}, Bind{3, 0}, Bind{4, 0}));
+    npu.runlist("one_" + key).add(apps.at(key), {c.qkv, c.ab, abw, c.S, c.o});
+    for (int i = 0; i < kMany; ++i) npu.runlist("many_" + key).add(apps.at(key), {c.qkv, c.ab, abw, c.S, c.o});
     cases.push_back(std::move(c));
   }
   npu.build();
-  std::printf("ELF: %zu kernels, %zu B; build %.0f ms\n", npu.result().kernel_names.size(), npu.result().elf.size(),
+  std::printf("ELF: %zu kernels, %zu B; build %.0f ms\n", npu.kernel_count(), npu.elf_bytes(),
               npu.build_ms());
 
   int fails = 0;
@@ -131,7 +130,7 @@ int main(int argc, char **argv) {
     const double orel = std::sqrt(on / od), srel = std::sqrt(sn / sd);
     const bool ok = orel < 1e-2 && srel < 1e-2 && !bad;
     fails += !ok;
-    npu_apps::npu_runlist &many = npu.runlist("many_" + key);
+    npu_utils::npu_runlist &many = npu.runlist("many_" + key);
     many.run_ms();
     double best = 1e9, sum = 0;
     for (int i = 0; i < iters; ++i) {

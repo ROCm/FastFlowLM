@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 // The 8-row (one token's 8 q heads of one kv head) attention of
-// FLM_Xclbin_AIE4/qwen3_6_moe/gated_attention/kernels/attn.cc (2026-10-16
+// FLM_Xclbin_AIE4/qwen3_6_moe/gated_attention/kernel/attn.cc (2026-10-16
 // version), unchanged: QK on the MMAC, the online softmax in base 2, PV with
 // V transposed on the MMAC, the sigmoid-gated finalize. Its comments explain
 // the choices. The including kernel defines ATTN_LK_KV_PROD / ATTN_LK_KV_CONS

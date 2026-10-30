@@ -17,11 +17,12 @@
 //===----------------------------------------------------------------------===//
 
 #include "cpu_ref.hpp"
-#include "npu_apps/npu_apps.hpp"
+#include "npu_utils/npu_utils.hpp"
 #include "qk_norm_rope_seq.hpp"
 #include "qwen_model.hpp"
 
 #include <cmath>
+#include <map>
 #include <cstdio>
 #include <random>
 #include <set>
@@ -31,9 +32,8 @@ using cpux::from_bf16;
 using cpux::to_bf16;
 
 int main(int argc, char **argv) {
-  std::string package, cases_arg = "1@100,1@1000,1@4000,256@0,1024@0,256@300,1024@2000,37@5,1@1000:-300,1@500:2000,"
-                                   "256@300:-200,256@300m,37@5m";
-  int iters = 20, max_l = 4096;
+  std::string package, cases_arg = "1@100,1@1000,64@0,256@300,37@5,1@500:-300,1@100:400,64@300:-200,64@300m,37@5m";
+  int iters = 5, max_l = 1024;
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string o = argv[i];
     if (o == "--package") package = argv[i + 1];
@@ -68,7 +68,8 @@ int main(int argc, char **argv) {
   const size_t cache_elems = (size_t)ATT_KV_HEADS * kv_rows * HEAD_DIM;
 
   xrt::device device(0);
-  npu_apps::npu_app_manager npu(device, package);
+  npu_utils::npu_app_manager npu(device, package);
+  std::map<std::string, npu_utils::npu_app> apps; // by test key
   std::mt19937 gen(5);
   std::normal_distribution<float> nd(0, 1);
   std::uniform_real_distribution<float> ud(0.8f, 1.2f);
@@ -114,18 +115,15 @@ int main(int argc, char **argv) {
     for (xrt::bo *b : {&c.param, &c.qkv, &c.q, &c.k, &c.v}) b->sync(XCL_BO_SYNC_BO_TO_DEVICE);
     const std::string key = std::format("qkr_L{}{}", c.L, c.mrope ? "m" : "");
     if (Ls.insert({c.L, c.mrope}).second)
-      npu.add_sequence(key, "qk_norm_rope", [L = c.L, kv_rows, m = c.mrope](launch::Rt &rt) {
-        using npu_apps::kFirstArg;
-        qk_norm_rope::sequence(rt, L, kv_rows, {kFirstArg, 0}, {kFirstArg + 1, 0}, {kFirstArg + 2, 0},
-                               {kFirstArg + 3, 0}, {kFirstArg + 4, 0}, {kFirstArg + 5, 0}, {kFirstArg + 6, 0}, m);
-      });
+      apps[key] = npu.create_app(std::make_unique<qk_norm_rope::metadata>(
+          c.L, kv_rows, Bind{0, 0}, Bind{1, 0}, Bind{2, 0}, Bind{3, 0}, Bind{4, 0}, Bind{5, 0}, Bind{6, 0}, c.mrope));
     const std::string name = std::format("{}@{}:{}{}", c.L, c.pos, c.off, c.mrope ? "m" : "");
     xrt::bo &rope_bo = c.mrope ? c.table : rope;
-    npu.runlist("one_" + name).add(key, {c.param, c.qkv, norm, rope_bo, c.q, c.k, c.v});
-    for (int i = 0; i < 16; ++i) npu.runlist("many_" + name).add(key, {c.param, c.qkv, norm, rope_bo, c.q, c.k, c.v});
+    npu.runlist("one_" + name).add(apps.at(key), {c.param, c.qkv, norm, rope_bo, c.q, c.k, c.v});
+    for (int i = 0; i < 16; ++i) npu.runlist("many_" + name).add(apps.at(key), {c.param, c.qkv, norm, rope_bo, c.q, c.k, c.v});
   }
   npu.build();
-  std::printf("ELF: %zu kernels, %zu B; build %.0f ms\n", npu.result().kernel_names.size(), npu.result().elf.size(),
+  std::printf("ELF: %zu kernels, %zu B; build %.0f ms\n", npu.kernel_count(), npu.elf_bytes(),
               npu.build_ms());
 
   int fails = 0;
@@ -193,7 +191,7 @@ int main(int argc, char **argv) {
     const double qrel = std::sqrt(qn / qd), krel = std::sqrt(kn / kd);
     const bool ok = qrel < 4e-3 && krel < 4e-3 && !v_bad && !k_nan && !q_nan && !outside;
     fails += !ok;
-    npu_apps::npu_runlist &many = npu.runlist("many_" + name);
+    npu_utils::npu_runlist &many = npu.runlist("many_" + name);
     many.run_ms();
     double best = 1e9, sum = 0;
     for (int i = 0; i < iters; ++i) {

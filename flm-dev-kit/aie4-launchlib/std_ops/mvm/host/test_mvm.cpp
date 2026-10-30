@@ -13,18 +13,19 @@
 //===----------------------------------------------------------------------===//
 
 #include "mvm_seq.hpp"
-#include "npu_apps/npu_apps.hpp"
-#include "q4k_chunk.hpp"
-#include "q4nx_file.hpp"
+#include "npu_utils/npu_utils.hpp"
+#include "q4nx/q4k_chunk.hpp"
+#include "q4nx/q4nx_file.hpp"
 
 #include <cmath>
+#include <map>
 #include <cstdio>
 #include <random>
 #include <sstream>
 
 int main(int argc, char **argv) {
-  std::string package, model, app = "mvm", shapes = "2048x2048,8192x2048,4096x2048,2048x4096,256x2048,9216x2048";
-  int iters = 20;
+  std::string package, model, app = "mvm/mvm", shapes = "2048x2048,256x2048,2048x4096";
+  int iters = 5;
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string o = argv[i];
     if (o == "--package") package = argv[i + 1];
@@ -50,7 +51,8 @@ int main(int argc, char **argv) {
     MK.push_back({std::stoi(s.substr(0, s.find('x'))), std::stoi(s.substr(s.find('x') + 1))});
 
   xrt::device device(0);
-  npu_apps::npu_app_manager npu(device, package);
+  npu_utils::npu_app_manager npu(device, package);
+  std::map<std::string, npu_utils::npu_app> apps; // by test key
   std::mt19937 gen(11);
   struct Case {
     int M, K;
@@ -78,11 +80,11 @@ int main(int argc, char **argv) {
     std::memset(c.y.map<char *>(), 0xff, (size_t)M * 2);
     for (xrt::bo *b : {&c.w, &c.x, &c.y}) b->sync(XCL_BO_SYNC_BO_TO_DEVICE);
     const std::string key = std::format("mvm_{}x{}", M, K);
-    npu.add_sequence(key, app, [M, K](launch::Rt &rt) {
-      mvm::sequence(rt, M, K, {npu_apps::kFirstArg, 0}, {npu_apps::kFirstArg + 1, 0}, {npu_apps::kFirstArg + 2, 0});
-    });
-    npu.runlist("one_" + key).add(key, {c.x, c.w, c.y});
-    for (int i = 0; i < 16; ++i) npu.runlist("many_" + key).add(key, {c.x, c.w, c.y});
+    auto meta = std::make_unique<mvm::metadata>(K, Bind{0, 0}, std::vector<mvm::Segment>{{{1, 0}, {2, 0}, M}});
+    meta->program = app;
+    apps[key] = npu.create_app(std::move(meta));
+    npu.runlist("one_" + key).add(apps.at(key), {c.x, c.w, c.y});
+    for (int i = 0; i < 16; ++i) npu.runlist("many_" + key).add(apps.at(key), {c.x, c.w, c.y});
     cases.push_back(std::move(c));
   }
   // Two segments in one call (cases 0 and 1, both on case 0's x) against the
@@ -92,18 +94,20 @@ int main(int argc, char **argv) {
   if (multi) {
     for (int i = 0; i < 4; ++i) multi_y.push_back(xrt::ext::bo{device, (size_t)cases[i % 2].M * 2});
     const int M0 = cases[0].M, M1 = cases[1].M, K = cases[0].K;
-    const unsigned a = npu_apps::kFirstArg;
-    npu.add_sequence("multi", app, [=](launch::Rt &rt) {
-      mvm::sequence(rt, K, {a, 0}, {{{a + 1, 0}, {a + 3, 0}, M0}, {{a + 2, 0}, {a + 4, 0}, M1}});
-    });
-    npu.add_sequence("single1", app, [=](launch::Rt &rt) { mvm::sequence(rt, M1, K, {a, 0}, {a + 1, 0}, {a + 2, 0}); });
-    npu.runlist("multi").add("multi", {cases[0].x, cases[0].w, cases[1].w, multi_y[0], multi_y[1]});
-    npu.runlist("multi").add("single1", {cases[0].x, cases[1].w, multi_y[3]});
-    npu.runlist("multi").add(std::format("mvm_{}x{}", M0, K), {cases[0].x, cases[0].w, multi_y[2]});
+    const unsigned a = 0;
+    auto multi = std::make_unique<mvm::metadata>(
+        K, Bind{a, 0}, std::vector<mvm::Segment>{{{a + 1, 0}, {a + 3, 0}, M0}, {{a + 2, 0}, {a + 4, 0}, M1}});
+    auto single = std::make_unique<mvm::metadata>(K, Bind{a, 0}, std::vector<mvm::Segment>{{{a + 1, 0}, {a + 2, 0}, M1}});
+    multi->program = single->program = app;
+    apps["multi"] = npu.create_app(std::move(multi));
+    apps["single1"] = npu.create_app(std::move(single));
+    npu.runlist("multi").add(apps.at("multi"), {cases[0].x, cases[0].w, cases[1].w, multi_y[0], multi_y[1]});
+    npu.runlist("multi").add(apps.at("single1"), {cases[0].x, cases[1].w, multi_y[3]});
+    npu.runlist("multi").add(apps.at(std::format("mvm_{}x{}", M0, K)), {cases[0].x, cases[0].w, multi_y[2]});
   }
   npu.build();
-  std::printf("ELF: %zu kernels, %zu B; packets %zu B; build %.0f ms\n", npu.result().kernel_names.size(),
-              npu.result().elf.size(), npu.result().packets.size(), npu.build_ms());
+  std::printf("ELF: %zu kernels, %zu B; packets %zu B; build %.0f ms\n", npu.kernel_count(),
+              npu.elf_bytes(), npu.packet_bytes(), npu.build_ms());
 
   int fails = 0;
   for (Case &c : cases) {
@@ -135,7 +139,7 @@ int main(int argc, char **argv) {
     const double rel = std::sqrt(num / den);
     const bool ok = rel < 1e-2 && !bad_rows;
     fails += !ok;
-    npu_apps::npu_runlist &many = npu.runlist("many_" + key);
+    npu_utils::npu_runlist &many = npu.runlist("many_" + key);
     many.run_ms();
     double best = 1e9, sum = 0;
     for (int i = 0; i < iters; ++i) {

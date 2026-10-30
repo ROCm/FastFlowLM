@@ -3,7 +3,7 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
-// y[M] = W[M x K] x[K] on all 12 cores (kernels/mvm_design.h): M / 64 panels
+// y[M] = W[M x K] x[K] on all 12 cores (kernel/mvm_design.h): M / 64 panels
 // in rounds of 4, the rounds split over the columns as evenly as they go.
 // W is [panel][K / 256 chunk][9472 B], x and y bf16.
 // sequence_norm: x = rmsnorm(h + r) w made on the cores (rms Op::add, L = 1,
@@ -13,7 +13,7 @@
 
 #pragma once
 
-#include "bind.hpp"
+#include "npu_utils/bind.hpp"
 #include "mvm_design.h"
 
 #include <format>
@@ -24,7 +24,7 @@
 namespace mvm {
 
 constexpr int kCols = 3, kRows = 4;
-using launch::DmaDir;
+using npu_utils::dma_dir;
 
 /// One matrix of a call: y[M] = W[M x K] x.
 struct Segment {
@@ -52,7 +52,7 @@ struct Norm {
 /// Every segment against the same x, in one call: the segments' rounds are
 /// one list, split over the columns; a column's run can cross segments.
 /// With `norm`, x is h and the cores make x themselves (K = 2048).
-inline void sequence(launch::Rt &rt, int K, Bind x, const std::vector<Segment> &segs, const Norm *norm = nullptr) {
+inline void sequence(npu_utils::npu_sequence &seq, int K, Bind x, const std::vector<Segment> &segs, const Norm *norm = nullptr) {
   int total = 0;
   for (const Segment &s : segs) {
     check(s.M, K);
@@ -73,17 +73,17 @@ inline void sequence(launch::Rt &rt, int K, Bind x, const std::vector<Segment> &
       continue;
     // ahead of row 0's W, the x slot: h, r, w; or x repeated to fill it (K =
     // 4096: x, then its first third again)
-    const launch::ShimChannel xch{c, DmaDir::mm2s, 0};
+    const npu_utils::shim_channel xch{c, dma_dir::mm2s, 0};
     constexpr uint32_t third = MV_X_WORDS / 3;
     if (norm) {
-      shim_linear(rt, xch, 0, x, 0, third);
-      shim_linear(rt, xch, 1, norm->r, 0, third);
-      shim_linear(rt, xch, 2, norm->w, 0, third);
+      shim_linear(seq, xch, 0, x, 0, third);
+      shim_linear(seq, xch, 1, norm->r, 0, third);
+      shim_linear(seq, xch, 2, norm->w, 0, third);
     } else if (K == MV_X_MAX) {
-      shim_linear(rt, xch, 0, x, 0, MV_X_MAX / 2);
-      shim_linear(rt, xch, 1, x, 0, MV_X_WORDS - MV_X_MAX / 2);
+      shim_linear(seq, xch, 0, x, 0, MV_X_MAX / 2);
+      shim_linear(seq, xch, 1, x, 0, MV_X_WORDS - MV_X_MAX / 2);
     } else {
-      shim_copy(rt, xch, 0, x, 0, {1, 1, (uint32_t)(2 * MV_X_WORDS / K), (uint32_t)K / 2}, {0, 0, 0, 1});
+      shim_copy(seq, xch, 0, x, 0, {1, 1, (uint32_t)(2 * MV_X_WORDS / K), (uint32_t)K / 2}, {0, 0, 0, 1});
     }
     std::vector<std::tuple<const Segment *, int, int>> runs; // segment, its first round, rounds
     for (int at = 0, i = 0; i < (int)segs.size(); at += segs[i].M / (MV_PANEL_ROWS * kRows), ++i) {
@@ -94,45 +94,70 @@ inline void sequence(launch::Rt &rt, int K, Bind x, const std::vector<Segment> &
     for (int r = 0; r < kRows; ++r)
       for (size_t i = 0; i < runs.size(); ++i) {
         const auto [sg, lf, cnt] = runs[i];
-        shim_copy(rt, {c, DmaDir::mm2s, r}, kWBd[r] + (uint32_t)i, sg->w, (uint32_t)(4 * lf + r) * panel_words,
+        shim_copy(seq, {c, dma_dir::mm2s, r}, kWBd[r] + (uint32_t)i, sg->w, (uint32_t)(4 * lf + r) * panel_words,
                   {1, (uint32_t)cnt, chunks, MV_CHUNK_WORDS}, {0, 4 * panel_words, MV_CHUNK_WORDS, 1});
       }
     for (size_t i = 0; i < runs.size(); ++i) {
       const auto [sg, lf, cnt] = runs[i];
-      shim_linear(rt, {c, DmaDir::s2mm, MV_SHIM_Y}, kYBd + (uint32_t)i, sg->y, (uint32_t)lf * kRows * MV_Y_WORDS,
+      shim_linear(seq, {c, dma_dir::s2mm, MV_SHIM_Y}, kYBd + (uint32_t)i, sg->y, (uint32_t)lf * kRows * MV_Y_WORDS,
                   (uint32_t)cnt * kRows * MV_Y_WORDS, i + 1 == runs.size());
     }
   }
   if (norm) {
-    shim_linear(rt, {0, DmaDir::s2mm, MV_SHIM_XH}, kXhBd, norm->xh, 0, MV_XH_WORDS, true);
+    shim_linear(seq, {0, dma_dir::s2mm, MV_SHIM_XH}, kXhBd, norm->xh, 0, MV_XH_WORDS, true);
     // lets mem 0 MM2S 9 send [x | h'] (plain mode leaves it in the mem tile)
-    rt.lock_release("mv_mt_xh_full", 1);
+    seq.lock_release("mv_mt_xh_full", 1);
   }
   // The RTP words after the transfers start, so the first W is on its way meanwhile.
   for (int c = 0; c < kCols; ++c) {
     const int n = rounds(total, c).second;
     for (int r = 0; r < kRows; ++r) {
       const std::string id = std::format("{}_{}", c, r);
-      rt.npu_rtp_write("mv_rtp_" + id, 0, chunks | (norm ? MV_NORM : 0));
-      rt.npu_rtp_write("mv_rtp_" + id, 1, n);
-      rt.set_lock_value("mv_rtp_lock_" + id, 1);
+      seq.npu_rtp_write("mv_rtp_" + id, 0, chunks | (norm ? MV_NORM : 0));
+      seq.npu_rtp_write("mv_rtp_" + id, 1, n);
+      seq.set_lock_value("mv_rtp_lock_" + id, 1);
     }
   }
   for (int c = 0; c < kCols; ++c)
     if (rounds(total, c).second)
-      rt.npu_dma_wait({c, DmaDir::s2mm, MV_SHIM_Y});
+      seq.npu_dma_wait({c, dma_dir::s2mm, MV_SHIM_Y});
   if (norm)
-    rt.npu_dma_wait({0, DmaDir::s2mm, MV_SHIM_XH});
+    seq.npu_dma_wait({0, dma_dir::s2mm, MV_SHIM_XH});
 }
 
-inline void sequence(launch::Rt &rt, int M, int K, Bind x, Bind w, Bind y) { sequence(rt, K, x, {{w, y, M}}); }
+inline void sequence(npu_utils::npu_sequence &seq, int M, int K, Bind x, Bind w, Bind y) { sequence(seq, K, x, {{w, y, M}}); }
 
 /// h' = h + r, x = rmsnorm(h') norm_w; xh_out = [x | h'] (rms Op::add, L = 1); then
 /// the segments against x. K = 2048.
-inline void sequence_norm(launch::Rt &rt, int K, Bind h, Bind r, Bind norm_w, Bind xh_out,
+inline void sequence_norm(npu_utils::npu_sequence &seq, int K, Bind h, Bind r, Bind norm_w, Bind xh_out,
                           const std::vector<Segment> &segs) {
   const Norm norm{r, norm_w, xh_out};
-  sequence(rt, K, h, segs, &norm);
+  sequence(seq, K, h, segs, &norm);
 }
+
+/// sequence (every segment against x) as an app's op (program mvm/mvm).
+struct metadata : npu_utils::npu_metadata {
+  metadata(int K, Bind x, std::vector<Segment> segs) : npu_metadata("mvm/mvm", seq_gen), K(K), x(x), segs(std::move(segs)) {}
+  int K;
+  Bind x;
+  std::vector<Segment> segs;
+  static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
+    const metadata &op = npu_utils::metadata_cast<metadata>(meta);
+    sequence(seq, op.K, op.x, op.segs);
+  }
+};
+
+/// sequence_norm as an app's op (program mvm/mvm).
+struct norm_metadata : npu_utils::npu_metadata {
+  norm_metadata(int K, Bind h, Bind r, Bind norm_w, Bind xh_out, std::vector<Segment> segs)
+      : npu_metadata("mvm/mvm", seq_gen), K(K), h(h), r(r), norm_w(norm_w), xh_out(xh_out), segs(std::move(segs)) {}
+  int K;
+  Bind h, r, norm_w, xh_out;
+  std::vector<Segment> segs;
+  static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
+    const norm_metadata &op = npu_utils::metadata_cast<norm_metadata>(meta);
+    sequence_norm(seq, op.K, op.h, op.r, op.norm_w, op.xh_out, op.segs);
+  }
+};
 
 } // namespace mvm

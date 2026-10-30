@@ -6,7 +6,7 @@ out[L][16][256] = sigmoid(gate) * softmax(q K^T / 16, causal) V    token t at ca
 
 FLM_Xclbin_AIE4 `gated_attention`'s 12-core prefill (attn_prefill image),
 made position-independent, on the shared per-block math of
-`apps/attn/kernels/attn_core.hpp`. The cache must already hold this chunk's
+`ops/attn/kernel/attn_core.hpp`. The cache must already hold this chunk's
 k and v (qk_norm_rope writes them).
 
 ## Floorplan
@@ -46,7 +46,7 @@ head (READ_32 / WRITE_32_D), then per item writes the B-BD's static length
 uC waits for the token of the item that used it (2 x 3 items back), so up to 6
 items per column are in flight.
 
-`kernels/attn_prefill.cc` includes `../../attn/kernels/attn_core.hpp`; the
+`kernel/attn_prefill.cc` includes `../../attn/kernel/attn_core.hpp`; the
 Makefile does not track that header for this app: touch attn_prefill.cc after
 changing it.
 

@@ -1,0 +1,17 @@
+##===- ops/attn_prefill/Makefile ---------------------------------------===##
+#
+# Copyright (C) 2026, Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+#
+# attn_prefill: prefill's attention: L rows against the cache.
+#   make package    build/pkg/attn_prefill/: attn_prefill and include/ (the op's header)
+#   make test       the tests on the NPU against the CPU reference (ARGS="..." passes options)
+#   make host       only the tests' hosts
+# Needs `source ~/setup.sh` for package (makefiles/op.mk has the steps).
+##===---------------------------------------------------------------------===##
+
+OP := attn_prefill
+PROGRAMS := attn_prefill
+# the tests also run these ops' programs
+TEST_OPS := qk_norm_rope attn
+include $(dir $(lastword $(MAKEFILE_LIST)))../../makefiles/op.mk

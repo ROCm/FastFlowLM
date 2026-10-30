@@ -15,7 +15,7 @@
 #include "mvm_design.h"
 
 /// slot = [h | r | w] -> [bf16(h' w s) | h'], h' = bf16(h + r), s = 1 / rms(h'):
-/// the rms app's add (apps/rms/kernels/rms.cc), bit for bit.
+/// the rms app's add (ops/rms/kernel/rms.cc), bit for bit.
 static inline __attribute__((always_inline)) void add_norm(bfloat16 *restrict o, const bfloat16 *restrict x,
                                                            const bfloat16 *restrict r, const bfloat16 *restrict w) {
   using v32bf = aie::vector<bfloat16, 32>;

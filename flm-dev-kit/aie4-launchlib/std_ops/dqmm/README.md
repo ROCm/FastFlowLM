@@ -2,7 +2,7 @@
 
 `y[L x N] = x[L x K] W^T`, W in Q4_K chunks (64 rows x 256 k, 9472 B), the
 weights dequantized to bf16 on the core right before the MMAC. The kernel is
-the development tree `dequant_mm`'s (`kernels/dqmm.cc`, unchanged but for the
+the development tree `dequant_mm`'s (`kernel/dqmm.cc`, unchanged but for the
 design header), the array and the sequence its 12-core design ported to
 launchlib: no LOAD_PDI, the shim BDs from the C++ sequence only.
 
@@ -17,9 +17,9 @@ launchlib: no LOAD_PDI, the shim BDs from the C++ sequence only.
 | `dqmm_ab` | K 2048, bf16 W | a linear layer's alpha \| beta (one 64-wide panel) |
 | `dqmm_glu_m1`, `dqmm_k512_m1` | as above, 32-row L blocks | the MoE's small jobs |
 
-A variant is `apps/dqmm_<v>/`: a design header with its knobs that includes
-`apps/dqmm/kernels/dqmm_design.h`, a `.cc` that includes `dqmm.cc`, and an
-IRON file that calls `apps/dqmm/iron/dqmm_aie.py`'s `make_body`.
+A variant is `ops/dqmm_<v>/`: a design header with its knobs that includes
+`ops/dqmm/kernel/dqmm_design.h`, a `.cc` that includes `dqmm.cc`, and an
+IRON file that calls `ops/dqmm/iron/dqmm_aie.py`'s `make_body`.
 `dqmm::app_name(shape)` names the app of a shape. Program memory ~5 KiB a core.
 
 ## Floorplan (per column, the same for every app)
@@ -38,7 +38,7 @@ round); items go to the columns in turn, 4 in flight per column (shim BDs 3s,
 3s+1, 3s+2), the wait for a slot's reuse on its y token. (Mem MM2S 4 reaches
 only the mem tile's north port 0, so W leaves on 1, 2, 3, 5 and y on 4.)
 
-## Sequences (`include/dqmm_seq.hpp`)
+## Sequences (`host/dqmm_seq.hpp`)
 
 ```cpp
 // projections: x [L_pad][K] bf16, w [N/64][K/256][9472 B], y [L_pad][N] (glu: [L_pad][N/2] h)
@@ -54,19 +54,18 @@ dqmm::jobs(rt, dqmm::kGlu /*kK512, kGluM1, kK512M1*/, n_jobs, N, Bind x, Bind w,
 L_pad is L rounded up to 64: rows past L are read (any finite bytes) and
 their y rows written. N is a multiple of 256 and at least 512 (R rounds a fill).
 
-## Batched MoE: how a round maps to npu_apps calls
+## Batched MoE: how a round maps to npu_utils calls
 
 The host groups the (token, slot) pairs by expert (from moe_route's out rows),
 cuts each expert's pairs into 64-row jobs (what is left a 32-row job on the
 m1 apps when it fits) and gathers their x into a pool `[jobs l][2048]`. A call
-is up to J jobs (J = 32 tested, 64 works: 67 arguments): kernel argument
-`kFirstArg` = the call's part of the x pool (a sub-BO), `+1` its part of the h
-(or y) pool, `+2 + j` job j's expert (a sub-BO of `experts_lb` at `e EXPERT_BYTES`,
+is up to J jobs (J = 32 tested, 64 works: 67 arguments): buffer 0 of the
+call = its part of the x pool (a sub-BO), 1 its part of the h (or y) pool,
+2 + j job j's expert (a sub-BO of `experts_lb` at `e EXPERT_BYTES`,
 4 KiB aligned). The round's runlist is every gate|up call (`dqmm_glu`, x -> h),
 then every down call (`dqmm_k512`, h -> y); the host sums `w_k y` per token.
-Every call of J jobs shares one kernel, so the engine can build a round's
-runlist once per job count and re-point its arguments per layer
-(`npu_runlist::run(i).set_arg`). Not done: the grouping and gather on the
+Every call of J jobs shares one kernel (a dynamic app per J); the engine
+fills the `npu_dynamic_list` per layer with each call's buffers. Not done: the grouping and gather on the
 device (BD steering of expert addresses, see `internal notes` / launchlib
 `actions`), so the host still sits between moe_route and the jobs.
 

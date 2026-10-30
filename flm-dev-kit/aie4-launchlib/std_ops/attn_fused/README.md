@@ -5,7 +5,7 @@ qkv row [9216] at pos -> q, k = rope(rmsnorm(.) * norm); K, V cache row pos = k,
 out[16][256] = sigmoid(gate) * softmax(q K[0..pos]^T / 16) V[0..pos]
 ```
 
-apps/qk_norm_rope (L = 1) followed by apps/attn, as one app: it saves one call
+ops/qk_norm_rope (L = 1) followed by ops/attn, as one app: it saves one call
 switch (~13.5 us) and qk_norm_rope's own sequence per attention layer per token.
 The existing apps are unchanged.
 
@@ -15,18 +15,18 @@ The existing apps are unchanged.
   k head g and v head g, the norms and the rope row, all as one mem tile
   buffer. It sends q | k | v back to shim 2 S2MM g: q into `out` (scratch
   until the result lands), k and v into the cache rows at pos.
-- Attention: apps/attn's flash decoding on the other 10 cores, 5 units per kv
+- Attention: ops/attn's flash decoding on the other 10 cores, 5 units per kv
   head. Block b goes to unit b % 5: columns 0 and 1 hold two units each,
   column 2 one. Merge chain: (2, 2g) -> (1, 2g+1) -> (1, 2g) -> (0, 2g+1) -> (0, 2g),
-  and the last core applies the gate. Kernel: `kernels/attn_fused.cc` on
-  `apps/attn/kernels/attn_core.hpp`. PM is 14960 B; the BD words moved to the
+  and the last core applies the gate. Kernel: `kernel/attn_fused.cc` on
+  `ops/attn/kernel/attn_core.hpp`. PM is 14960 B; the BD words moved to the
   norm core.
 
 ```
 shim 2 MM2S 0: pos, q 0..7, k0, v0, norms, rope | q (normed) | K0 -> mem 2 S2MM 0 -> MM2S 1 -> norm core (2, 1)
 shim 2 MM2S 2: q 8..15, k1, v1, norms, rope | K1                 -> mem 2 S2MM 4 -> MM2S 3 -> norm core (2, 3)
 norm core g MM2S 0 -> shim 2 S2MM g: q half -> out, k -> K row pos, v -> V row pos
-other streams: as apps/attn (columns 0, 1: super-blocks of 2 blocks every 5; column 2: one block every 5)
+other streams: as ops/attn (columns 0, 1: super-blocks of 2 blocks every 5; column 2: one block every 5)
 ```
 
 ## Position independence

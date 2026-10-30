@@ -15,18 +15,19 @@
 
 #include "cpu_ref.hpp"
 #include "mvm_seq.hpp"
-#include "npu_apps/npu_apps.hpp"
-#include "q4k_chunk.hpp"
+#include "npu_utils/npu_utils.hpp"
+#include "q4nx/q4k_chunk.hpp"
 #include "rms_seq.hpp"
 
 #include <cmath>
+#include <map>
 #include <cstdio>
 #include <random>
 #include <sstream>
 
 int main(int argc, char **argv) {
   std::string package, seg_list = "8192,4096";
-  int iters = 20;
+  int iters = 5;
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string o = argv[i];
     if (o == "--package") package = argv[i + 1];
@@ -39,7 +40,8 @@ int main(int argc, char **argv) {
   for (std::string s; std::getline(ss, s, ',');) Ms.push_back(std::stoi(s));
 
   xrt::device device(0);
-  npu_apps::npu_app_manager npu(device, package);
+  npu_utils::npu_app_manager npu(device, package);
+  std::map<std::string, npu_utils::npu_app> apps; // by test key
   std::mt19937 gen(5);
   std::normal_distribution<float> nd(0, 1);
   std::uniform_int_distribution<int> byte(0, 255), sm(0, 63);
@@ -72,37 +74,35 @@ int main(int argc, char **argv) {
     }
     wbo.back().sync(XCL_BO_SYNC_BO_TO_DEVICE);
   }
-  // argument kFirstArg: the arena; kFirstArg + 1 + i: segment i's W
-  const unsigned A = npu_apps::kFirstArg;
+  // argument 0: the arena; 1 + i: segment i's W
+  const unsigned A = 0;
   std::vector<mvm::Segment> segs_n, segs_r;
   for (size_t i = 0, at = y_at; i < Ms.size(); at += 4 * (size_t)Ms[i], ++i) {
     segs_n.push_back({{A + 1 + (unsigned)i, 0}, {A, at}, Ms[i]});
     segs_r.push_back({{A + 1 + (unsigned)i, 0}, {A, at + 2 * (size_t)Ms[i]}, Ms[i]});
   }
-  npu.add_sequence("norm_mvm", "mvm", [=](launch::Rt &rt) {
-    mvm::sequence_norm(rt, K, {A, h_at}, {A, r_at}, {A, w_at}, {A, xhn_at}, segs_n);
-  });
-  npu.add_sequence("rms_add", "rms", [=](launch::Rt &rt) {
-    rms::sequence(rt, rms::Op::add, 1, {A, h_at}, {A, r_at}, {A, w_at}, {A, xhr_at});
-  });
-  npu.add_sequence("mvm", "mvm", [=](launch::Rt &rt) { mvm::sequence(rt, K, {A, xhr_at}, segs_r); });
+  apps["norm_mvm"] = npu.create_app(
+      std::make_unique<mvm::norm_metadata>(K, Bind{A, h_at}, Bind{A, r_at}, Bind{A, w_at}, Bind{A, xhn_at}, segs_n));
+  apps["rms_add"] = npu.create_app(std::make_unique<rms::metadata>(rms::Op::add, 1, Bind{A, h_at}, Bind{A, r_at},
+                                                                   Bind{A, w_at}, Bind{A, xhr_at}));
+  apps["mvm"] = npu.create_app(std::make_unique<mvm::metadata>(K, Bind{A, xhr_at}, segs_r));
   std::vector<xrt::bo> args = {arena};
   args.insert(args.end(), wbo.begin(), wbo.end());
-  npu.runlist("check").add("norm_mvm", args);
-  npu.runlist("check").add("rms_add", args);
-  npu.runlist("check").add("mvm", args);
+  npu.runlist("check").add(apps.at("norm_mvm"), args);
+  npu.runlist("check").add(apps.at("rms_add"), args);
+  npu.runlist("check").add(apps.at("mvm"), args);
   for (int i = 0; i < 16; ++i) {
-    npu.runlist("fused").add("norm_mvm", args);
-    npu.runlist("pair").add("rms_add", args);
-    npu.runlist("pair").add("mvm", args);
+    npu.runlist("fused").add(apps.at("norm_mvm"), args);
+    npu.runlist("pair").add(apps.at("rms_add"), args);
+    npu.runlist("pair").add(apps.at("mvm"), args);
   }
   // plain and norm calls in turn, a norm call last (warm after a plain one)
   for (int i = 0; i < 8; ++i) {
-    npu.runlist("mix").add("mvm", args);
-    npu.runlist("mix").add("norm_mvm", args);
+    npu.runlist("mix").add(apps.at("mvm"), args);
+    npu.runlist("mix").add(apps.at("norm_mvm"), args);
   }
   npu.build();
-  std::printf("ELF: %zu kernels; build %.0f ms\n", npu.result().kernel_names.size(), npu.build_ms());
+  std::printf("ELF: %zu kernels; build %.0f ms\n", npu.kernel_count(), npu.build_ms());
 
   int fails = 0;
   // checked after the check runlist, then after 16 fused calls (warm after

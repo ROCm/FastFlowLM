@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 // out = softmax(q k^T / sqrt(72)) v for one image of S tokens and 16 heads
-// (kernels/vision_attn_design.h). A sequence is built for a row count R (a
+// (kernel/vision_attn_design.h). A sequence is built for a row count R (a
 // multiple of 256, R >= S): R / 256 units a head, R / 64 K/V blocks; keys
 // past S are masked in the data (pack_head), q rows past S give finite rows.
 //
@@ -19,7 +19,7 @@
 
 #pragma once
 
-#include "bind.hpp"
+#include "npu_utils/bind.hpp"
 #include "vision_attn_design.h"
 
 #include <algorithm>
@@ -31,7 +31,7 @@
 
 namespace vision_attn {
 
-using launch::DmaDir;
+using npu_utils::dma_dir;
 constexpr int kGroupRows = VA_QROWS * VA_ROWS; // q rows a unit (a column's 4 cores)
 constexpr uint32_t kQWords = VA_Q_BYTES / 4, kKWords = VA_K_BYTES / 4, kVWords = VA_V_BYTES / 4;
 constexpr uint32_t kBlockWords = kKWords + kVWords;
@@ -98,7 +98,7 @@ inline void pack_block(int S, int R, int h, int b, const uint16_t *qkv, size_t s
 }
 
 /// The attention of one image packed for R rows (pack_block, every head and block); out's row stride o_row bf16.
-inline void sequence(launch::Rt &rt, int R, Bind q, Bind kv, Bind out, int o_row) {
+inline void sequence(npu_utils::npu_sequence &seq, int R, Bind q, Bind kv, Bind out, int o_row) {
   if (R <= 0 || R % kGroupRows || o_row % 2 || o_row < VA_HEADS * VA_D)
     throw std::invalid_argument(std::format("vision_attn: R {} a multiple of {}, o_row {}", R, kGroupRows, o_row));
   const int groups = R / kGroupRows, blocks = R / VA_BLK, items = R / VA_QROWS;
@@ -109,17 +109,30 @@ inline void sequence(launch::Rt &rt, int R, Bind q, Bind kv, Bind out, int o_row
       const int c = i % VA_COLS;
       const uint32_t bd = (uint32_t)(issued[c] % VA_SLOTS) * 3;
       if (issued[c]++ >= VA_SLOTS)
-        rt.npu_dma_wait({c, DmaDir::s2mm, VA_SHIM_O});
-      shim_linear(rt, {c, DmaDir::mm2s, VA_SHIM_KV}, bd, kv, (uint32_t)h * blocks * kBlockWords,
+        seq.npu_dma_wait({c, dma_dir::s2mm, VA_SHIM_O});
+      shim_linear(seq, {c, dma_dir::mm2s, VA_SHIM_KV}, bd, kv, (uint32_t)h * blocks * kBlockWords,
                   (uint32_t)blocks * kBlockWords);
-      shim_linear(rt, {c, DmaDir::mm2s, VA_SHIM_Q}, bd + 1, q, ((uint32_t)h * items + g * VA_ROWS) * kQWords,
+      shim_linear(seq, {c, dma_dir::mm2s, VA_SHIM_Q}, bd + 1, q, ((uint32_t)h * items + g * VA_ROWS) * kQWords,
                   VA_ROWS * kQWords);
-      shim_copy(rt, {c, DmaDir::s2mm, VA_SHIM_O}, bd + 2, out, ((uint32_t)g * kGroupRows * o_row + VA_D * h) / 2,
+      shim_copy(seq, {c, dma_dir::s2mm, VA_SHIM_O}, bd + 2, out, ((uint32_t)g * kGroupRows * o_row + VA_D * h) / 2,
                 {1, 1, kGroupRows, VA_D / 2}, {0, 0, (uint32_t)o_row / 2, 1}, true);
     }
   for (int c = 0; c < VA_COLS; ++c)
     for (int k = std::max(0, issued[c] - VA_SLOTS); k < issued[c]; ++k)
-      rt.npu_dma_wait({c, DmaDir::s2mm, VA_SHIM_O});
+      seq.npu_dma_wait({c, dma_dir::s2mm, VA_SHIM_O});
 }
+
+/// sequence as an app's op (program vision_attn/vision_attn).
+struct metadata : npu_utils::npu_metadata {
+  metadata(int R, Bind q, Bind kv, Bind out, int o_row)
+      : npu_metadata("vision_attn/vision_attn", seq_gen), R(R), q(q), kv(kv), out(out), o_row(o_row) {}
+  int R;
+  Bind q, kv, out;
+  int o_row;
+  static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
+    const metadata &op = npu_utils::metadata_cast<metadata>(meta);
+    sequence(seq, op.R, op.q, op.kv, op.out, op.o_row);
+  }
+};
 
 } // namespace vision_attn

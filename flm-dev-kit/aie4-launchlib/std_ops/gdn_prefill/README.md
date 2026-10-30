@@ -8,7 +8,7 @@ decay = exp(A softplus(a + dt_bias)),  beta = sigmoid(b)       (on the cores, fr
 u = beta v - (beta decay) S^T k;   S = decay S + k u^T;   o = S^T q      S fp32 [128 k][128 v]
 ```
 
-Kernel: FLM_Xclbin_AIE4 `gated_deltanet/kernels/gdn.cc` (prefill path: S = c S~
+Kernel: FLM_Xclbin_AIE4 `gated_deltanet/kernel/gdn.cc` (prefill path: S = c S~
 within a unit, 6 MACs a row at II 6, S^T k of the next token in the same pass),
 plus decay / beta / 1/decay per block from decode_block's `ab_finish` (no
 vector exp or log on AIE4: exp2 from mul/add, ln(1+e) as a series).
@@ -38,10 +38,10 @@ d3 dimension stepping the head), 2 per round per S2MM (o, then state) = 27.
 
 ## Interface
 
-`include/gdn_prefill_seq.hpp`:
+`host/gdn_prefill_seq.hpp`:
 
 ```cpp
-void gdn_prefill::sequence(launch::Rt &rt, int L, int ab_row, Bind qkv, Bind ab, Bind ab_w, Bind S, Bind o);
+void gdn_prefill::sequence(npu_utils::npu_sequence &seq, int L, int ab_row, Bind qkv, Bind ab, Bind ab_w, Bind S, Bind o);
 ```
 
 Lp = 16 ceil(L / 16): rows L .. Lp-1 of qkv and ab are read, of o written (zeros).

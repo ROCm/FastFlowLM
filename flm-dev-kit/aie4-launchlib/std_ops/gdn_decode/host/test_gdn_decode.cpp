@@ -19,16 +19,17 @@
 #include "conv1d_seq.hpp"
 #include "cpu_ref.hpp"
 #include "gdn_decode_seq.hpp"
-#include "npu_apps/npu_apps.hpp"
+#include "npu_utils/npu_utils.hpp"
 #include "qwen_model.hpp"
 
 #include <cmath>
+#include <map>
 #include <cstdio>
 #include <random>
 
 int main(int argc, char **argv) {
   std::string package;
-  int iters = 20;
+  int iters = 5;
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string o = argv[i];
     if (o == "--package") package = argv[i + 1];
@@ -37,7 +38,8 @@ int main(int argc, char **argv) {
   constexpr int H = LIN_V_HEADS, DKV = LIN_DK * LIN_DV;
   constexpr size_t kStateFloats = (size_t)H * DKV;
   xrt::device device(0);
-  npu_apps::npu_app_manager npu(device, package);
+  npu_utils::npu_app_manager npu(device, package);
+  std::map<std::string, npu_utils::npu_app> apps; // by test key
   std::mt19937 gen(7);
   std::normal_distribution<float> nd(0, 1);
   // activations: raw | x | z | y; weights: conv_w | ab_w | ssm_norm; cache: conv state | S
@@ -80,25 +82,27 @@ int main(int argc, char **argv) {
   std::memset(y, 0xff, (size_t)LIN_O * 2);
   for (xrt::bo *b : {&act, &wts, &cache}) b->sync(XCL_BO_SYNC_BO_TO_DEVICE);
 
-  npu.add_sequence("gdn_decode", "gdn_decode", [](launch::Rt &rt) {
-    constexpr unsigned A = npu_apps::kFirstArg, W = A + 1, C = A + 2;
-    gdn_decode::sequence_fused(rt, {A, kRaw}, {W, kCw}, {C, kCst}, {A, kX}, {W, kAbw}, {C, kS}, {A, kZ}, {W, kNw},
-                               {A, kY});
-  });
+  {
+    constexpr unsigned A = 0, W = A + 1, C = A + 2;
+    apps["gdn_decode"] = npu.create_app(std::make_unique<gdn_decode::metadata>(
+        Bind{A, kRaw}, Bind{W, kCw}, Bind{C, kCst}, Bind{A, kX}, Bind{W, kAbw}, Bind{C, kS}, Bind{A, kZ}, Bind{W, kNw},
+        Bind{A, kY}));
+  }
   const std::vector<xrt::bo> args{act, wts, cache};
-  npu.runlist("one").add("gdn_decode", args);
+  npu.runlist("one").add(apps.at("gdn_decode"), args);
   // conv1d app: its own copy of the conv state, its output after it
   xrt::bo aux = xrt::ext::bo{device, (size_t)4 * LIN_QKV * 2};
   std::memcpy(aux.map<uint8_t *>(), cst0.data(), cst0.size() * 2);
   aux.sync(XCL_BO_SYNC_BO_TO_DEVICE);
-  npu.add_sequence("conv1d_1", "conv1d", [](launch::Rt &rt) {
-    constexpr unsigned A = npu_apps::kFirstArg, W = A + 1, X = A + 2;
-    conv1d::sequence(rt, 1, {A, kRaw}, {W, kCw}, {X, 0}, {X, 3 * LIN_QKV * 2}, {X, 0});
-  });
-  npu.runlist("conv").add("conv1d_1", {act, wts, aux});
-  for (int i = 0; i < 16; ++i) npu.runlist("many").add("gdn_decode", args);
+  {
+    constexpr unsigned A = 0, W = A + 1, X = A + 2;
+    apps["conv1d_1"] = npu.create_app(std::make_unique<conv1d::metadata>(1, Bind{A, kRaw}, Bind{W, kCw}, Bind{X, 0},
+                                                                         Bind{X, 3 * LIN_QKV * 2}, Bind{X, 0}));
+  }
+  npu.runlist("conv").add(apps.at("conv1d_1"), {act, wts, aux});
+  for (int i = 0; i < 16; ++i) npu.runlist("many").add(apps.at("gdn_decode"), args);
   npu.build();
-  std::printf("ELF: %zu kernels, %zu B; build %.0f ms\n", npu.result().kernel_names.size(), npu.result().elf.size(),
+  std::printf("ELF: %zu kernels, %zu B; build %.0f ms\n", npu.kernel_count(), npu.elf_bytes(),
               npu.build_ms());
 
   npu.runlist("conv").run_ms();
@@ -156,7 +160,7 @@ int main(int argc, char **argv) {
     std::printf("on the NPU's conv: y rel L2 %.2e  S rel L2 %.2e\n", std::sqrt(n1 / d1), std::sqrt(n2 / d2));
   }
   const bool ok = yrel < 1e-2 && srel < 1e-3 && !bad && !st_diff;
-  npu_apps::npu_runlist &many = npu.runlist("many");
+  npu_utils::npu_runlist &many = npu.runlist("many");
   many.run_ms();
   double best = 1e9, sum = 0;
   for (int i = 0; i < iters; ++i) {

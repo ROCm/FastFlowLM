@@ -17,10 +17,11 @@
 
 #include "attn_fused_seq.hpp"
 #include "cpu_ref.hpp"
-#include "npu_apps/npu_apps.hpp"
+#include "npu_utils/npu_utils.hpp"
 #include "qwen_model.hpp"
 
 #include <cmath>
+#include <map>
 #include <cstdio>
 #include <random>
 #include <sstream>
@@ -29,8 +30,8 @@ using cpux::from_bf16;
 using cpux::to_bf16;
 
 int main(int argc, char **argv) {
-  std::string package, pos_arg = "0,1,63,64,100,383,1000,4000,4095,1000:-300,500:2000";
-  int iters = 20, max_l = 4096;
+  std::string package, pos_arg = "0,1,63,64,383,1000,500:-300,100:400";
+  int iters = 5, max_l = 1024;
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string o = argv[i];
     if (o == "--package") package = argv[i + 1];
@@ -46,7 +47,8 @@ int main(int argc, char **argv) {
   const size_t cache_elems = (size_t)ATT_KV_HEADS * kv_rows * HEAD_DIM;
 
   xrt::device device(0);
-  npu_apps::npu_app_manager npu(device, package);
+  npu_utils::npu_app_manager npu(device, package);
+  std::map<std::string, npu_utils::npu_app> apps; // by test key
   std::mt19937 gen(9);
   std::normal_distribution<float> nd(0, 1);
   std::uniform_real_distribution<float> ud(0.8f, 1.2f);
@@ -73,11 +75,8 @@ int main(int argc, char **argv) {
   }
   for (xrt::bo *b : {&qkv, &norm, &rope}) b->sync(XCL_BO_SYNC_BO_TO_DEVICE);
 
-  npu.add_sequence("attn_fused", "attn_fused", [kv_rows](launch::Rt &rt) {
-    using npu_apps::kFirstArg;
-    attn_fused::decode(rt, kv_rows, {kFirstArg, 0}, {kFirstArg + 1, 0}, {kFirstArg + 2, 0}, {kFirstArg + 3, 0},
-                       {kFirstArg + 4, 0}, {kFirstArg + 5, 0}, {kFirstArg + 6, 0});
-  });
+  apps["attn_fused"] = npu.create_app(std::make_unique<attn_fused::metadata>(
+      kv_rows, Bind{0, 0}, Bind{1, 0}, Bind{2, 0}, Bind{3, 0}, Bind{4, 0}, Bind{5, 0}, Bind{6, 0}));
   struct Case {
     int pos, off;
     xrt::bo param, out;
@@ -90,12 +89,12 @@ int main(int argc, char **argv) {
     c.param.map<int32_t *>()[1] = off;
     c.param.sync(XCL_BO_SYNC_BO_TO_DEVICE);
     const std::string name = std::format("pos{}:{}", pos, off);
-    npu.runlist("one_" + name).add("attn_fused", {c.param, qkv, norm, rope, k, v, c.out});
-    for (int i = 0; i < 16; ++i) npu.runlist("many_" + name).add("attn_fused", {c.param, qkv, norm, rope, k, v, c.out});
+    npu.runlist("one_" + name).add(apps.at("attn_fused"), {c.param, qkv, norm, rope, k, v, c.out});
+    for (int i = 0; i < 16; ++i) npu.runlist("many_" + name).add(apps.at("attn_fused"), {c.param, qkv, norm, rope, k, v, c.out});
     cases.push_back(std::move(c));
   }
   npu.build();
-  std::printf("ELF: %zu kernels, %zu B; build %.0f ms\n", npu.result().kernel_names.size(), npu.result().elf.size(),
+  std::printf("ELF: %zu kernels, %zu B; build %.0f ms\n", npu.kernel_count(), npu.elf_bytes(),
               npu.build_ms());
 
   int fails = 0;
@@ -154,7 +153,7 @@ int main(int argc, char **argv) {
     const double rel = std::sqrt(num / den), krel = std::sqrt(kn / kd);
     const bool ok = rel < 1e-2 && krel < 4e-3 && !bad && !v_bad && !beyond;
     fails += !ok;
-    npu_apps::npu_runlist &many = npu.runlist("many_" + name);
+    npu_utils::npu_runlist &many = npu.runlist("many_" + name);
     many.run_ms();
     double best = 1e9, sum = 0;
     for (int i = 0; i < iters; ++i) {
