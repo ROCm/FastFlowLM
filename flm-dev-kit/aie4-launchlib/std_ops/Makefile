@@ -13,7 +13,9 @@
 #   make packages       every op's package
 #   make dqmm           one op's package (= make -C dqmm package)
 #   make test_dqmm      one op's tests on the NPU against the CPU (ARGS="..." for options)
-#   make clean          every op's build/
+#   make route          every op's <op>/build/route/routes.html, and build/routes.html:
+#                       every program's routing on one page (common/route_viz)
+#   make clean          every op's build/ and build/
 #
 # Everything but the hosts needs `source ~/setup.sh` first.
 ##===---------------------------------------------------------------------===##
@@ -32,7 +34,12 @@ ${OPS}:
 	$(MAKE) -C $@ package
 $(addprefix test_,${OPS}):
 	$(MAKE) -C $(patsubst test_%,%,$@) test ARGS="${ARGS}"
+route routes:
+	for op in ${OPS}; do $(MAKE) -C $$op route || exit 1; done
+	mkdir -p build
+	python3 ${HOME_DIR}/../common/route_viz/route_viz.py $(foreach op,${OPS},${op}/build/route/images) \
+		-o build/routes.html --mlir-json build/routes_mlir.json $(if $(wildcard route_tags.json),--tags route_tags.json)
 clean:
-	rm -rf $(foreach op,${OPS},${HOME_DIR}/${op}/build)
+	rm -rf $(foreach op,${OPS},${HOME_DIR}/${op}/build) ${HOME_DIR}/build
 
-.PHONY: all packages hosts clean ${OPS} $(addprefix test_,${OPS})
+.PHONY: all packages hosts route routes clean ${OPS} $(addprefix test_,${OPS})
