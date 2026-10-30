@@ -191,19 +191,14 @@ public:
         std::optional<launch::AppBank> next;
         if (index + 1 < calls.size())
           next = launch::AppBank{apps_[calls[index + 1].app].meta->program, 1 - bank};
-        launch::Config config;
-        if (index == 0) {
-          config = next ? launch::chain_start({program, 0}, *next) : launch::cold(program);
-        } else {
-          config.kind = launch::Config::Kind::warm;
-          config.prev = apps_[calls[index - 1].app].meta->program;
-          config.run = {program, bank};
-          config.next = next;
-        }
+        const std::string prev = index ? apps_[calls[index - 1].app].meta->program : "";
+        launch::Config config = index ? launch::warm(prev, {program, bank}, next)
+                                : next ? launch::chain_start({program, 0}, *next)
+                                       : launch::cold(program);
         config.sequence = apps_[calls[index].app].name;
         const std::string description =
-            std::format("{}|{}|{}|{}|{}|{}|{}", (int)config.kind, config.prev, config.run.app, config.run.bank,
-                        config.next ? config.next->app : "", config.next ? config.next->bank : -1, config.sequence);
+            std::format("{}|{}|{}|{}|{}|{}|{}", (int)config.kind(), prev, program, bank, next ? next->app : "",
+                        next ? next->bank : -1, config.sequence);
         auto found = kernel_of.find(description);
         if (found == kernel_of.end()) {
           config.name = std::format("k{}_{}", list.configs.size(), config.sequence);

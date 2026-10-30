@@ -369,7 +369,7 @@ launch_routes(shim, mem, computes, col)   # in device_body, after the tiles exis
     <tr><td>cold</td><td>whole array</td><td class="x">x</td><td class="x">x</td><td></td><td class="x">x</td><td class="mono">cold_&lt;app&gt;</td></tr>
     <tr><td>chain_start</td><td>whole array</td><td class="x">x</td><td class="x">x</td><td class="x">x</td><td class="x">x</td><td class="mono">cold_&lt;run&gt;_b&lt;bank&gt;_prep_&lt;next&gt;</td></tr>
     <tr><td>warm</td><td>prev + run only</td><td class="x">x</td><td></td><td class="x">x</td><td class="x">x</td><td class="mono">&lt;prev&gt;_then_&lt;run&gt;_b&lt;bank&gt;_prep_&lt;next&gt;</td></tr>
-    <tr><td>warm_no_pm_load</td><td></td><td></td><td></td><td></td><td class="x">x</td><td class="mono">rerun_&lt;app&gt;</td></tr>
+    <tr><td>rerun</td><td></td><td></td><td></td><td></td><td class="x">x</td><td class="mono">rerun_&lt;app&gt;</td></tr>
   </table></div>
 
   <div class="two">
@@ -451,7 +451,7 @@ inline void vadd_sequence(launch::Rt &rt) {
     <tr><td>Load an app</td><td><code>LOAD_PDI</code>: PM, DM, locks, BDs, queues, routes again each time</td><td>Own load: DM, BDs, locks, queues; PM only on cold/chain_start</td></tr>
     <tr><td>PM</td><td>Written in the stage's critical path (PM is about 99% of an image)</td><td>Written into the other bank during the previous runtime sequence</td></tr>
     <tr><td>PM limit per core</td><td>32 KB</td><td>16 KB (one bank)</td></tr>
-    <tr><td>Same app again</td><td>The firmware skips a load with the same id as the last one</td><td><code>warm_no_pm_load</code>: sequence only</td></tr>
+    <tr><td>Same app again</td><td>The firmware skips a load with the same id as the last one</td><td><code>rerun</code>: sequence only</td></tr>
     <tr><td>Clean-up between apps</td><td>Hand-over at the end of a stage: reset mem-tile channels and the routes of every tile used (about 83 ns a write, about 64 µs for 12 cores)</td><td>At the start of the next kernel: DMA ctrl and switch diff, by uC-DMA</td></tr>
     <tr><td>Unit of dispatch</td><td>One sequence with many load_pdi stages</td><td>One app per kernel; a chain is an <code>xrt::runlist</code></td></tr>
     <tr><td>uCs</td><td>uC 0 (engine); optional one uC per column</td><td>6 uCs split by tile, barriers rb0–rb3</td></tr>
