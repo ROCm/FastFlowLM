@@ -2,7 +2,7 @@
 
 The program model of the aie_next NPU, header only (C++20, XRT): create apps,
 add them to runlists, build once. Users see only `npu_utils::`; the launch
-library (`../launchlib`) under it is an implementation detail.
+library (`aie4-launchlib/launchlib` at the repository root) under it is an implementation detail.
 
 | Header | What |
 |---|---|

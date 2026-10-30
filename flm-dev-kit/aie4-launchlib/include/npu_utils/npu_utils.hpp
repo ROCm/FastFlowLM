@@ -38,7 +38,7 @@
 // order; the list is filled, run and cleared again per use.
 //
 // Everything is declared before build(): a new app or runlist afterwards needs
-// a new manager. Implemented on the launch library (launchlib/launch), which
+// a new manager. Implemented on the launch library (aie4-launchlib/launchlib/include/launch), which
 // nothing above this layer names.
 //
 //===----------------------------------------------------------------------===//

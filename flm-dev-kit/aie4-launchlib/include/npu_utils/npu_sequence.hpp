@@ -27,7 +27,7 @@
 //   rtp_write_bd_address("name", index, channel, bd)   a shim BD's DDR address into an RTP
 //   buffer_addr("name", index), shim_bd_addr(channel, bd, word)   array addresses
 //
-// Implemented on the launch library's Rt (launchlib/launch/rt): its README has
+// Implemented on the launch library's Rt (aie4-launchlib/launchlib/include/launch/rt): its README has
 // the rules (one token a wait, the uC has no arithmetic, a buffer or lock name
 // must be in the app's package).
 //
