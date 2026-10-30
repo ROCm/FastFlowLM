@@ -7,15 +7,13 @@
 // CPU (q4kc::dequant, fp64 sums). Each shape is one call alone (checked),
 // then a runlist of 16 calls (timed; a warm kernel after the same app).
 //
-//   test_mvm.exe --package DIR [--shapes MxK,MxK...] [--iters N] [--model model.q4nx]
-//   --model: real tensors instead (lm_head, layer 0's qkv and out projections)
+//   test_mvm.exe --package DIR [--shapes MxK,MxK...] [--iters N]
 //
 //===----------------------------------------------------------------------===//
 
 #include "mvm_seq.hpp"
 #include "npu_utils/npu_utils.hpp"
 #include "q4nx/q4k_chunk.hpp"
-#include "q4nx/q4nx_file.hpp"
 
 #include <cmath>
 #include <map>
@@ -24,26 +22,14 @@
 #include <sstream>
 
 int main(int argc, char **argv) {
-  std::string package, model, app = "mvm/mvm", shapes = "2048x2048,256x2048,2048x4096";
+  std::string package, app = "mvm/mvm", shapes = "2048x2048,256x2048,2048x4096";
   int iters = 5;
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string o = argv[i];
     if (o == "--package") package = argv[i + 1];
     else if (o == "--shapes") shapes = argv[i + 1];
     else if (o == "--iters") iters = std::atoi(argv[i + 1]);
-    else if (o == "--model") model = argv[i + 1];
     else if (o == "--app") app = argv[i + 1]; // another build of the same floorplan (a probe)
-  }
-  const std::vector<std::string> tensors = {"lm_head.q4k.weight", "model.layer.0.linear_attn.qkv_proj.weight",
-                                            "model.layer.0.linear_attn.ssm_out_proj.weight"};
-  std::unique_ptr<q4nx_file> q4nx;
-  if (!model.empty()) {
-    q4nx = std::make_unique<q4nx_file>(model);
-    shapes.clear();
-    for (const std::string &t : tensors) {
-      const auto &sh = q4nx->at(t).shape;
-      shapes += std::format("{}{}x{}", shapes.empty() ? "" : ",", sh[0] * 64, sh[1] * 256);
-    }
   }
   std::vector<std::pair<int, int>> MK;
   std::stringstream ss(shapes);
@@ -64,9 +50,7 @@ int main(int argc, char **argv) {
     Case c{M, K, xrt::ext::bo{device, wb}, xrt::ext::bo{device, (size_t)K * 2}, xrt::ext::bo{device, (size_t)M * 2}};
     uint8_t *w = c.w.map<uint8_t *>();
     std::uniform_int_distribution<int> byte(0, 255), sm(0, 63);
-    if (q4nx)
-      q4nx->read(tensors[cases.size()], w, wb);
-    for (size_t i = 0; i < (q4nx ? 0 : wb); i += q4kc::kChunkBytes) {
+    for (size_t i = 0; i < wb; i += q4kc::kChunkBytes) {
       for (int b = 0; b < q4kc::kSOff; ++b) w[i + b] = (uint8_t)sm(gen);
       uint16_t *S = (uint16_t *)(w + i + q4kc::kSOff), *Mn = (uint16_t *)(w + i + q4kc::kMOff);
       for (int n = 0; n < 64; ++n) {
