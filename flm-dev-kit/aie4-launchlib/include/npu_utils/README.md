@@ -47,8 +47,14 @@ Each app owns the whole array while it runs. `build()` makes one kernel per
 call: the first of a runlist resets the array and loads its program
 (~36 us on 3 x 4 cores); every later call switches through the cores' two
 program-memory banks, its program already written into its bank while the
-call before it ran (~13.5 us), and writes the next call's program into the
-other bank. Equal kernels are made once; one ELF and one hw_context hold
+call before it ran (~13.5 us), and writes the next different program into
+the other bank unless it is there already (programs stay resident: in
+A B C D C C D the last C and D write no program memory). A call right after
+a call of the same program runs only its sequence (launch `rerun`) when both
+apps set `metadata.rerun` (only for programs whose cores loop forever and
+whose tile DMA chains are rings, no once-only BD: rms's weight BD makes a
+rerun hang), else it resets and reloads the state on that bank (no PM
+write). Equal kernels are made once; one ELF and one hw_context hold
 them all. Calls known only at run time go in the `npu_dynamic_list` on
 `create_dynamic_app` apps: each resets and loads by itself, so any order works.
 
