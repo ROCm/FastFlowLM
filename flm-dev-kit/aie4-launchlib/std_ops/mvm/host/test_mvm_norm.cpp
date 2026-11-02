@@ -1,10 +1,10 @@
-//===- test_mvm_norm.cpp - mvm's norm mode against rms + mvm ------*- C++ -*-===//
+//===- test_mvm_norm.cpp - mvm's norm mode against rms_add + mvm --*- C++ -*-===//
 //
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 // mvm::sequence_norm (x = rmsnorm(h + r) w made on the cores, [x | h'] out)
-// against the two calls it replaces: rms Op::add (L = 1), then mvm::sequence
+// against the two calls it replaces: rms_add (L = 1), then mvm::sequence
 // on its x. [x | h'] and every y must be bit-identical; [x | h'] within 1 bf16
 // ulp of cpux::rms_add, y within rel L2 1e-2 of cpux::q4k_mvm. Then runlists
 // of 16 of each, timed.
@@ -17,7 +17,7 @@
 #include "mvm_seq.hpp"
 #include "npu_utils/npu_utils.hpp"
 #include "q4nx/q4k_chunk.hpp"
-#include "rms_seq.hpp"
+#include "rms_add_seq.hpp"
 
 #include <cmath>
 #include <map>
@@ -83,8 +83,8 @@ int main(int argc, char **argv) {
   }
   apps["norm_mvm"] = npu.create_app(
       std::make_unique<mvm::norm_metadata>(K, Bind{A, h_at}, Bind{A, r_at}, Bind{A, w_at}, Bind{A, xhn_at}, segs_n));
-  apps["rms_add"] = npu.create_app(std::make_unique<rms::metadata>(rms::Op::add, 1, Bind{A, h_at}, Bind{A, r_at},
-                                                                   Bind{A, w_at}, Bind{A, xhr_at}));
+  apps["rms_add"] = npu.create_app(std::make_unique<rms_add::metadata>(1, Bind{A, h_at}, Bind{A, r_at}, Bind{A, w_at},
+                                                                       Bind{A, xhr_at}));
   apps["mvm"] = npu.create_app(std::make_unique<mvm::metadata>(K, Bind{A, xhr_at}, segs_r));
   std::vector<xrt::bo> args = {arena};
   args.insert(args.end(), wbo.begin(), wbo.end());
@@ -141,7 +141,7 @@ int main(int argc, char **argv) {
     const double rel = std::sqrt(num / den);
     const bool ok = !xh_diff && !xh_far && !y_diff && rel < 1e-2;
     fails += !ok;
-    std::printf("%-6s [x | h'] %zu differ from rms, %zu > 1 ulp from cpu; y %zu differ from rms + mvm, rel L2 %.2e vs "
+    std::printf("%-6s [x | h'] %zu differ from rms_add, %zu > 1 ulp from cpu; y %zu differ from rms_add + mvm, rel L2 %.2e vs "
                 "cpu  %s\n",
                 rl, xh_diff, xh_far, y_diff, rel, ok ? "PASS" : "FAIL");
   }

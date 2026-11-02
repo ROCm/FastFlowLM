@@ -1,0 +1,14 @@
+# mm/config.toml -- the default model numbers of mm (Qwen3.6-35B-A3B).
+#
+# The mm programs (mm/iron/mm_design.py) read this file. An engine can give
+# its own file: make -C mm package CONFIG=PATH. The file must have each key
+# below and no other key. Each K is a multiple of 512.
+
+# Hidden size: K of mm, mm_cols, mm_glu and mm_glu_cols.
+D = 2048
+
+# Input of out_proj (linear v and attention q): K of mm_k4096.
+V_DIM = 4096
+
+# Expert intermediate size: K of mm_k512 and mm_k512_cols (down).
+MOE_I = 512

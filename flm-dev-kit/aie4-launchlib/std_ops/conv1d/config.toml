@@ -1,0 +1,12 @@
+# conv1d/config.toml -- the default model numbers of conv1d (Qwen3.6-35B-A3B).
+#
+# conv1d/iron/conv1d_design.py reads this file. An engine can give its own
+# file: make -C conv1d package CONFIG=PATH. The file must have each key
+# below and no other key.
+
+# Channels of the conv (q | k | v). A multiple of 32 * 4 (vector * cores in a
+# column).
+D = 8192
+
+# Taps of the conv. The state has TAPS - 1 rows.
+TAPS = 4

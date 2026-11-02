@@ -15,3 +15,6 @@ PROGRAMS := attn_prefill
 # the tests also run these ops' programs
 TEST_OPS := qk_norm_rope attn
 include $(dir $(lastword $(MAKEFILE_LIST)))../makefiles/op.mk
+# the shared attention math (attn/kernel/attn_core.hpp)
+KERNEL_ARGS := -I${HOME_DIR}/attn/kernel
+${KERNEL_OBJS}: $(wildcard ${HOME_DIR}/attn/kernel/*.hpp)

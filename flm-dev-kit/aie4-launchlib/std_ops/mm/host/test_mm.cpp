@@ -99,7 +99,7 @@ int main(int argc, char **argv) {
   for (const std::string &name : split(shapes)) {
     const Proj *p = std::find_if(std::begin(kProjs), std::end(kProjs), [&](const Proj &q) { return name == q.name; });
     if (p == std::end(kProjs)) throw std::invalid_argument("no shape " + name);
-    const int K = p->split.k, N = p->N, y_cols = N / DQ_N * p->split.n_out();
+    const int K = p->split.k, N = p->N, y_cols = N / mm::N_TILE * p->split.n_out();
     xrt::bo w = xrt::ext::bo{device, q4kc::chunk_bytes(N, K)}, wb = xrt::ext::bo{device, dequant::wb_bytes(N, K)};
     random_chunks(w.map<uint8_t *>(), q4kc::chunk_bytes(N, K), 17 + N + K, 0.25f);
     std::memset(wb.map<char *>(), 0xff, dequant::wb_bytes(N, K));
@@ -142,7 +142,7 @@ int main(int argc, char **argv) {
 
   int fails = 0;
   for (Case &c : cases) {
-    const int N = c.p->N, K = c.p->split.k, y_cols = N / DQ_N * c.p->split.n_out();
+    const int N = c.p->N, K = c.p->split.k, y_cols = N / mm::N_TILE * c.p->split.n_out();
     const size_t outputs = (size_t)c.L * y_cols;
     // mm (and *_cols) against dqmm, every row < L, each from a poisoned y
     npu.runlist(std::format("dq_{}", c.p->name)).run_ms();

@@ -31,6 +31,13 @@
 using cpux::from_bf16;
 using cpux::to_bf16;
 
+// The op's config (qk_norm_rope/config.toml) has the Qwen3.6 numbers.
+namespace qs = qwen3_5_spec;
+static_assert(qk_norm_rope::HEAD_DIM == qs::head_dim && qk_norm_rope::Q_HEADS == qs::num_attention_heads &&
+              qk_norm_rope::KV_HEADS == qs::num_key_value_heads && qk_norm_rope::ROPE_DIM == qs::rope_dim &&
+              qk_norm_rope::ROW == qs::attn_qkv_dim && qk_norm_rope::K_AT == qs::attn_k_at &&
+              qk_norm_rope::V_AT == qs::attn_v_at);
+
 int main(int argc, char **argv) {
   std::string package, cases_arg = "1@100,1@1000,64@0,256@300,37@5,1@500:-300,1@100:400,64@300:-200,64@300m,37@5m";
   int iters = 5, max_l = 1024;

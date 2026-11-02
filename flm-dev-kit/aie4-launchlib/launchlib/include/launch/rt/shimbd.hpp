@@ -88,9 +88,29 @@ inline ShimBdWords build_shim_bd(const ShimTransfer &t) {
   w[1] = (uint32_t)(offset_bits / 8);
   w[2] = (uint32_t)(bits / 32);
 
+  // The BD counts 32-bit words: the D0 wrap and the D1..D3 steps (D0 has no
+  // step: it is contiguous). The transfer counts elements. Thus multiply by
+  // element_bits / 32, as getHardwareStridesWraps of mlir-aie does. Only a
+  // count that gives whole words is possible.
+  auto words = [&](uint64_t elements, const char *what, int d) -> uint32_t {
+    const uint64_t b = elements * t.element_bits;
+    if (b % 32)
+      throw std::invalid_argument(std::format("D{} {}: {} elements of {} bits are not whole 32-bit words", d, what,
+                                              elements, t.element_bits));
+    return (uint32_t)(b / 32);
+  };
   const bool linear = is_contiguous(t);
-  auto size = [&](int d) -> uint32_t { return linear ? 0u : t.sizes[3 - d]; };
-  auto stride = [&](int d) -> uint32_t { return linear ? 0u : t.strides[3 - d]; };
+  auto size = [&](int d) -> uint32_t {
+    if (linear)
+      return 0u;
+    return d == 0 ? words(t.sizes[3], "size", 0) : t.sizes[3 - d];
+  };
+  // A step of a dimension that runs once is not used: 0, as in mlir-aie.
+  auto stride = [&](int d) -> uint32_t {
+    if (linear || t.sizes[3 - d] <= 1)
+      return 0u;
+    return words(t.strides[3 - d], "step", d);
+  };
   for (int d = 0; d < 3; ++d)
     if (size(d) > 0xfff)
       throw std::invalid_argument(std::format("D{} size is more than the 12-bit field", d));

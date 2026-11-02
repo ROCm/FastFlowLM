@@ -46,7 +46,7 @@ int main(int argc, char **argv) {
   std::mt19937 gen(9);
   std::normal_distribution<float> nd(0, 1);
   // A, dt_bias in ab_w's records (the projection weights are not read)
-  xrt::bo abw = xrt::ext::bo{device, (size_t)H * GD_ABW_WORDS * 4};
+  xrt::bo abw = xrt::ext::bo{device, (size_t)H * gdn_decode::ABW_WORDS * 4};
   std::vector<float> A(H), dt(H);
   for (int h = 0; h < H; ++h) {
     A[h] = -std::exp(0.7f * nd(gen) - 0.5f);

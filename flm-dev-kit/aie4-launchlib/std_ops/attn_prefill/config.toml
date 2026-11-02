@@ -1,0 +1,15 @@
+# attn_prefill/config.toml -- the default model numbers of attn_prefill
+# (Qwen3.6-35B-A3B).
+#
+# attn_prefill/iron/attn_prefill_design.py reads this file. An engine can give
+# its own file: make -C attn_prefill package CONFIG=PATH. The file must have
+# each key below and no other key.
+
+# Dimension of a head (q, k and v). The design supports 256 only.
+HEAD_DIM = 256
+
+# Query heads. Q_HEADS / KV_HEADS heads share one kv head.
+Q_HEADS = 16
+
+# Key / value heads. The design supports 2 only.
+KV_HEADS = 2

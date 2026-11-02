@@ -13,3 +13,6 @@
 OP := attn_fused
 PROGRAMS := attn_fused
 include $(dir $(lastword $(MAKEFILE_LIST)))../makefiles/op.mk
+# The attention math is the one of attn (attn/kernel/attn_core.hpp).
+KERNEL_ARGS := -I${HOME_DIR}/attn/kernel
+${KERNEL_OBJS}: $(wildcard ${HOME_DIR}/attn/kernel/*.hpp)

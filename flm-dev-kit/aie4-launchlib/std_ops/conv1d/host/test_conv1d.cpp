@@ -13,6 +13,7 @@
 
 #include "conv1d_seq.hpp"
 #include "cpu_ref.hpp"
+#include "qwen_model.hpp"
 #include "npu_utils/npu_utils.hpp"
 
 #include <cmath>
@@ -39,7 +40,8 @@ int main(int argc, char **argv) {
   std::map<std::string, npu_utils::npu_app> apps; // by test key
   std::mt19937 gen(5);
   std::normal_distribution<float> nd(0, 1);
-  constexpr int C = CV_D;
+  constexpr int C = conv1d::D, TAPS = conv1d::TAPS, STATE = conv1d::STATE_ROWS;
+  static_assert(C == LIN_QKV && STATE == qwen3_5_spec::linear_conv_state, "cpux::conv1d_silu has the Qwen3.6 numbers");
   struct Case {
     int L;
     xrt::bo x, w, state, y;
@@ -47,11 +49,11 @@ int main(int argc, char **argv) {
   };
   std::vector<Case> cases;
   for (int L : lens) {
-    Case c{L, xrt::ext::bo{device, (size_t)L * C * 2}, xrt::ext::bo{device, (size_t)4 * C * 2},
-           xrt::ext::bo{device, (size_t)3 * C * 2}, xrt::ext::bo{device, (size_t)L * C * 2}, {}};
+    Case c{L, xrt::ext::bo{device, (size_t)L * C * 2}, xrt::ext::bo{device, (size_t)TAPS * C * 2},
+           xrt::ext::bo{device, (size_t)STATE * C * 2}, xrt::ext::bo{device, (size_t)L * C * 2}, {}};
     for (size_t i = 0; i < (size_t)L * C; ++i) c.x.map<uint16_t *>()[i] = cpux::to_bf16(nd(gen));
-    for (size_t i = 0; i < (size_t)4 * C; ++i) c.w.map<uint16_t *>()[i] = cpux::to_bf16(0.5f * nd(gen));
-    c.state0.resize((size_t)3 * C);
+    for (size_t i = 0; i < (size_t)TAPS * C; ++i) c.w.map<uint16_t *>()[i] = cpux::to_bf16(0.5f * nd(gen));
+    c.state0.resize((size_t)STATE * C);
     for (auto &v : c.state0) v = cpux::to_bf16(nd(gen));
     std::memcpy(c.state.map<uint16_t *>(), c.state0.data(), c.state0.size() * 2);
     std::memset(c.y.map<char *>(), 0xff, (size_t)L * C * 2);

@@ -116,22 +116,37 @@ int main() {
     // memcpy_bd_words: offset = sum(offsets[d] * strides[d]); stride 0 on dim 3 counts as 1.
     Memcpy m{.metadata = {0, DmaDir::mm2s, 0}, .mem = {0, 2}};
     m.offsets = {2, 2, 3, 6}; // bf16: the byte offset must be a whole word
-    m.sizes = {4, 3, 2, 1};
-    m.strides = {1, 8, 64, 0};
+    m.sizes = {4, 3, 2, 2};
+    m.strides = {2, 8, 64, 0};
     ShimTransfer t;
     t.sizes = m.sizes;
     t.strides = m.strides;
     t.element_bits = 16;
-    t.offset_elements = 2 * 1 + 2 * 8 + 3 * 64 + 6;
+    t.offset_elements = 2 * 2 + 2 * 8 + 3 * 64 + 6;
     CHECK(detail::memcpy_bd_words(m) == build_shim_bd(t), "memcpy BD: offset, stride 0 on dim 3");
     m.strides[3] = 512;
     t.strides = m.strides;
-    t.offset_elements = 2 * 1 + 2 * 8 + 3 * 64 + 6 * 512;
+    t.offset_elements = 2 * 2 + 2 * 8 + 3 * 64 + 6 * 512;
     CHECK(detail::memcpy_bd_words(m) == build_shim_bd(t), "memcpy BD: offset, stride on dim 3");
     threw = false;
     m.mem = {0, 0};
     try { detail::memcpy_bd_words(m); } catch (const std::invalid_argument &) { threw = true; }
     CHECK(threw, "memcpy BD: element size 0");
+
+    // A strided bf16 BD has the same words as the fp32 BD of the same bytes:
+    // the BD counts 32-bit words (getHardwareStridesWraps of mlir-aie).
+    ShimTransfer h, f;
+    h.element_bits = 16;
+    h.sizes = {1, 3, 2, 128}; // 3 rows of 2 copies of 128 bf16, rows 1024 bf16 apart
+    h.strides = {0, 1024, 0, 1};
+    f.sizes = {1, 3, 2, 64};
+    f.strides = {0, 512, 0, 1};
+    CHECK(build_shim_bd(h) == build_shim_bd(f), "bf16 BD: D0 wrap and steps in words");
+    CHECK(build_shim_bd(h)[4] == 64u << 19, "bf16 BD: D0 wrap of 128 bf16 is 64 words");
+    threw = false;
+    h.sizes[3] = 127;
+    try { build_shim_bd(h); } catch (const std::invalid_argument &) { threw = true; }
+    CHECK(threw, "bf16 BD: an odd D0 size is not whole words");
   }
 
   // The manifest.

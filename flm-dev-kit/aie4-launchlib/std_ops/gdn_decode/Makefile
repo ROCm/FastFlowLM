@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 #
 # gdn_decode: decode's gated DeltaNet: conv1d, a|b, the delta rule, the gated norm.
-#   make package    build/pkg/gdn_decode/: gdn_decode and include/ (the op's header)
+#   make package    build/pkg/gdn_decode/: gdn_decode and include/ (the params header)
 #   make test       the tests on the NPU against the CPU reference (ARGS="..." passes options)
 #   make host       only the tests' hosts
 # Needs `source ~/setup.sh` for package (makefiles/op.mk has the steps).

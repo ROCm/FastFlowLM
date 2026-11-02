@@ -1,0 +1,15 @@
+# dqmm/config.toml -- the default model numbers of dqmm (Qwen3.6-35B-A3B).
+#
+# The dqmm programs (dqmm/iron/dqmm_design.py) read this file. An engine can
+# give its own file: make -C dqmm package CONFIG=PATH. The file must have
+# each key below and no other key. Each K is a multiple of 512.
+
+# Hidden size: K of dqmm, dqmm_ab, dqmm_glu and dqmm_glu_m1 (qkv, z, router,
+# alpha | beta, the shared expert's gate | up, an expert's gate | up).
+D = 2048
+
+# Input of out_proj (linear v and attention q): K of dqmm_k4096.
+V_DIM = 4096
+
+# Expert intermediate size: K of dqmm_k512 and dqmm_k512_m1 (down).
+MOE_I = 512

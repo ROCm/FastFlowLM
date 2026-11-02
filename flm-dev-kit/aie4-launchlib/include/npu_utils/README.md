@@ -18,20 +18,20 @@ An app is one metadata object; the manager keeps it until `build()` runs
 `seq_gen`.
 
 ```cpp
-// in the op's header (ops/rms/host/rms_seq.hpp, shipped in its package as include/rms_seq.hpp)
+// in the op's header (rms_add/host/rms_add_seq.hpp, shipped in its package as include/rms_add_seq.hpp)
 struct metadata : npu_utils::npu_metadata {
-  metadata(Op op, int L, Bind x, Bind r, Bind w, Bind out)
-      : npu_metadata("rms/rms", seq_gen), op(op), L(L), x(x), r(r), w(w), out(out) {}
-  Op op; int L; Bind x, r, w, out;
+  metadata(int L, Bind x, Bind r, Bind w, Bind out)
+      : npu_metadata("rms_add/rms_add", seq_gen), L(L), x(x), r(r), w(w), out(out) {}
+  int L; Bind x, r, w, out;
   static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
     const metadata &self = npu_utils::metadata_cast<metadata>(meta);
-    sequence(seq, self.op, self.L, self.x, self.r, self.w, self.out);
+    sequence(seq, self.L, self.x, self.r, self.w, self.out);
   }
 };
 
 // on the host
 npu_utils::npu_app_manager npu(device, package_dir);
-npu_utils::npu_app norm = npu.create_app(std::make_unique<rms::metadata>(rms::Op::add, L, x, r, w, out));
+npu_utils::npu_app norm = npu.create_app(std::make_unique<rms_add::metadata>(L, x, r, w, out));
 npu_utils::npu_runlist &layer = npu.runlist("layer");
 layer.add(norm, {activations, tables});   // the sequence's buffers 0 and 1
 npu.build();

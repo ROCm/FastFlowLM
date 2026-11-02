@@ -10,7 +10,7 @@
 # switched through the two PM banks (npu_utils).
 #
 #   make                every op's package (one op at a time) and its tests' hosts
-#   make packages       every op's package
+#   make packages       every op's package (SKIP_OPS="a b": not these ops)
 #   make dqmm           one op's package (= make -C dqmm package)
 #   make test_dqmm      one op's tests on the NPU against the CPU (ARGS="..." for options)
 #   make route          every op's <op>/build/route/routes.html, and build/routes.html:
@@ -26,8 +26,9 @@ OPS := $(sort $(notdir $(patsubst %/,%,$(dir $(wildcard ${HOME_DIR}/*/Makefile))
 
 all: packages hosts
 # one op after another: an op's aiecc runs take the machine's 8 threads
+SKIP_OPS ?=
 packages:
-	for op in ${OPS}; do $(MAKE) -C $$op package || exit 1; done
+	for op in $(filter-out ${SKIP_OPS},${OPS}); do $(MAKE) -C $$op package || exit 1; done
 hosts:
 	for op in ${OPS}; do $(MAKE) -C $$op host || exit 1; done
 ${OPS}:

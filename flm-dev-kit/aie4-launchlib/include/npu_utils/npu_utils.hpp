@@ -12,7 +12,7 @@
 //
 //   npu_utils::npu_app_manager npu(device, "images/qwen3_6_moe");   // the package directory
 //   // an op's metadata: its shapes and buffers (buffer 0 is the call's first BO, 1 its second ...)
-//   npu_utils::npu_app norm = npu.create_app(std::make_unique<rms::metadata>(rms::Op::add, L, x, r, w, out));
+//   npu_utils::npu_app norm = npu.create_app(std::make_unique<rms_add::metadata>(L, x, r, w, out));
 //   npu_utils::npu_app qkv = npu.create_app(std::make_unique<mvm::metadata>(K, x, segments));
 //   npu_utils::npu_runlist &layer = npu.runlist("layer");
 //   layer.add(norm, {activations});

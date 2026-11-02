@@ -44,7 +44,7 @@ int main(int argc, char **argv) {
   std::normal_distribution<float> nd(0, 1);
   // activations: raw | x | z | y; weights: conv_w | ab_w | ssm_norm; cache: conv state | S
   constexpr size_t kRaw = 0, kX = kRaw + LIN_QKV * 2, kZ = kX + D * 2, kY = kZ + LIN_O * 2, kAct = kY + LIN_O * 2;
-  constexpr size_t kCw = 0, kAbw = kCw + 4 * LIN_QKV * 2, kNw = kAbw + (size_t)H * GD_ABW_WORDS * 4,
+  constexpr size_t kCw = 0, kAbw = kCw + 4 * LIN_QKV * 2, kNw = kAbw + (size_t)H * gdn_decode::ABW_WORDS * 4,
                    kWts = kNw + LIN_DV * 2;
   constexpr size_t kCst = 0, kS = kCst + 3 * LIN_QKV * 2, kCache = kS + kStateFloats * 4;
   xrt::bo act = xrt::ext::bo{device, kAct}, wts = xrt::ext::bo{device, kWts}, cache = xrt::ext::bo{device, kCache};

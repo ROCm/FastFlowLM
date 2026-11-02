@@ -14,10 +14,9 @@
 OP := mm
 PROGRAMS := mm mm_cols mm_k4096 mm_glu mm_glu_cols mm_k512 mm_k512_cols
 TEST_OPS := dequant dqmm
-# every program is one design (iron/mm_aie.py); <v>_cols has <v>'s knobs, x per column
-mm_cols_DESIGN := mm_design.h
-mm_glu_cols_DESIGN := mm_glu_design.h
-mm_k512_cols_DESIGN := mm_k512_design.h
 include $(dir $(lastword $(MAKEFILE_LIST)))../makefiles/op.mk
-# the kernel is dqmm's, bf16 W (dqmm/kernel/dqmm.cc)
+# The kernel is the panel kernel of dqmm (dqmm/kernel/dqmm_panel.hpp), BF16W 1.
 KERNEL_ARGS := -I${HOME_DIR}/dqmm/kernel
+${KERNEL_OBJS}: $(wildcard ${HOME_DIR}/dqmm/kernel/*.hpp)
+# The design takes the panel numbers from the dqmm design.
+${GEN_HDRS} $(foreach p,${PROGRAMS},${OP_BLD}/$(p)/$(p).mlir): ${HOME_DIR}/dqmm/iron/dqmm_design.py

@@ -1,0 +1,14 @@
+# mvm/config.toml -- the default model numbers of mvm (Qwen3.6-35B-A3B).
+#
+# mvm/iron/mvm_design.py reads this file. An engine can give its own file:
+# make -C mvm package CONFIG=PATH. The file must have each key below and no
+# other key.
+
+# Hidden size: K of norm mode (x = rmsnorm(h + r) w). A multiple of 512.
+D = 2048
+
+# The largest K. Each K of a call divides K_MAX. A multiple of 512.
+K_MAX = 4096
+
+# Epsilon of the RMS norm in norm mode.
+EPS = 1e-6

@@ -90,7 +90,7 @@ int main(int argc, char **argv) {
       if (!t.empty()) v.push_back(t);
     return v;
   };
-  auto have = [&](const dqmm::Shape &s) { return std::filesystem::exists(package + "/" + dqmm::app_name(s)); };
+  auto have = [&](const dqmm::Shape &s) { return std::filesystem::exists(package + "/dqmm/" + dqmm::app_name(s)); };
   constexpr int kCalls = 8;
 
   xrt::device device(0);
@@ -126,7 +126,7 @@ int main(int argc, char **argv) {
     w.sync(XCL_BO_SYNC_BO_TO_DEVICE);
     for (const std::string &ls : split(lens)) {
       const int L = std::stoi(ls), Lp = dqmm::padded_rows(L);
-      const int y_cols = p->N / DQ_N * p->shape.n_out();
+      const int y_cols = p->N / dqmm::N_TILE * p->shape.n_out();
       Case c{p, L, w, xrt::ext::bo{device, (size_t)Lp * K * 2}, xrt::ext::bo{device, (size_t)Lp * y_cols * 2},
              std::format("{}_{}", p->name, L)};
       std::mt19937 gen(L + K);
@@ -267,7 +267,7 @@ int main(int argc, char **argv) {
     c.y.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
     const dqmm::Shape &s = c.p->shape;
     // ab: one 64-wide panel, y [L_pad][256] holds it once per core: check the first 64
-    const int K = s.k, y_cols = c.p->N / DQ_N * s.n_out(), N = s.bf16w ? DQ_N : c.p->N;
+    const int K = s.k, y_cols = c.p->N / dqmm::N_TILE * s.n_out(), N = s.bf16w ? dqmm::N_TILE : c.p->N;
     // the sampled rows: the first 24 and the last 8
     std::vector<int> rows;
     for (int t = 0; t < c.L; ++t)
@@ -287,7 +287,7 @@ int main(int argc, char **argv) {
     } else {
       cpux::q4_matmul(c.w.map<uint8_t *>(), N, K, xs.data(), R, ref.data());
     }
-    const int cols = s.bf16w ? DQ_N : y_cols;
+    const int cols = s.bf16w ? dqmm::N_TILE : y_cols;
     std::vector<float> want((size_t)R * cols);
     for (int i = 0; i < R; ++i)
       for (int n = 0; n < cols; ++n) {

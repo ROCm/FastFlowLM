@@ -3,7 +3,7 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
-// y[L x N] = x[L x K] W^T on all 12 cores (kernel/dqmm_design.h). Buffers:
+// y[L x N] = x[L x K] W^T on all 12 cores (iron/dqmm_design.py). Buffers:
 //
 //   x  [L_pad][K] bf16, L_pad = L rounded up to 64; rows past L are read
 //   w  [N / 64][K / 256][9472 B] Q4_K chunks (bf16w: [K / 256][8][64][32] bf16, one panel)
@@ -16,14 +16,22 @@
 // last item of an L block starts early and recomputes a round of the one
 // before it: the same bytes to the same place.
 //
-// An app per kernel binary (the knobs): app_name(shape) names it.
+// An app per kernel binary (the knobs): app_name(shape) names it. The
+// generated headers (gen/<app>_params.hpp) give the numbers; the numbers
+// that all apps share come from namespace dqmm.
 //
 //===----------------------------------------------------------------------===//
 
 #pragma once
 
 #include "npu_utils/bind.hpp"
-#include "dqmm_design.h"
+#include "dqmm_params.hpp"
+#include "dqmm_ab_params.hpp"
+#include "dqmm_glu_params.hpp"
+#include "dqmm_glu_m1_params.hpp"
+#include "dqmm_k4096_params.hpp"
+#include "dqmm_k512_params.hpp"
+#include "dqmm_k512_m1_params.hpp"
 
 #include <algorithm>
 #include <format>
@@ -33,35 +41,36 @@
 namespace dqmm {
 
 using npu_utils::dma_dir;
-constexpr int kRoundCols = DQ_N * DQ_ROWS; // output features per round
-constexpr uint32_t kChunkWords = DQ_CHUNK_BYTES / 4;
+constexpr int kRoundCols = ROUND_COLS; // output features per round
 
 /// One app's knobs (its kernel binary): K, GLU, bf16 weights.
 struct Shape {
-  int k = 2048;
+  int k = K_TOTAL;
   bool glu = false;
   bool bf16w = false;
-  int m_tiles = 2;                                       // 1: 32-row L blocks (jobs)
-  int l_block() const { return DQ_M * m_tiles; }
+  int m_tiles = M_TILES;                                 // 1: 32-row L blocks (jobs)
+  const char *app = PROGRAM;
+  int l_block() const { return M * m_tiles; }
   int replays() const { return bf16w ? 1 : 2; }
-  int k_chunks() const { return k / DQ_K_CHUNK; }
-  int n_out() const { return glu ? DQ_N / 2 : DQ_N; } // y columns per panel
-  uint32_t chunk_words() const { return bf16w ? DQ_N * DQ_K_CHUNK / 2 : kChunkWords; }
+  int k_chunks() const { return k / K_CHUNK; }
+  int n_out() const { return glu ? N_TILE / 2 : N_TILE; } // y columns per panel
+  uint32_t chunk_words() const { return bf16w ? N_TILE * K_CHUNK / 2 : CHUNK_WORDS; }
 };
-constexpr Shape kK2048{}, kK4096{.k = 4096}, kK512{.k = 512}, kGlu{.glu = true}, kAb{.bf16w = true};
-constexpr Shape kK512M1{.k = 512, .m_tiles = 1}, kGluM1{.glu = true, .m_tiles = 1};
+
+/// The knobs of the app with the numbers of namespace P.
+#define DQMM_SHAPE(P) Shape{P::K_TOTAL, P::GLU != 0, P::BF16W != 0, P::M_TILES, P::PROGRAM}
+constexpr Shape kK2048 = DQMM_SHAPE(dqmm), kK4096 = DQMM_SHAPE(dqmm_k4096), kK512 = DQMM_SHAPE(dqmm_k512);
+constexpr Shape kGlu = DQMM_SHAPE(dqmm_glu), kAb = DQMM_SHAPE(dqmm_ab);
+constexpr Shape kK512M1 = DQMM_SHAPE(dqmm_k512_m1), kGluM1 = DQMM_SHAPE(dqmm_glu_m1);
+#undef DQMM_SHAPE
 
 /// The app built with `s`'s knobs.
 inline const char *app_name(const Shape &s) {
-  if (s.m_tiles == 1 && s.glu && !s.bf16w && s.k == 2048) return "dqmm_glu_m1";
-  if (s.m_tiles == 1 && !s.glu && !s.bf16w && s.k == 512) return "dqmm_k512_m1";
-  if (s.m_tiles != 2) throw std::invalid_argument("dqmm: m_tiles 1 is glu K 2048 or K 512 only");
-  if (s.bf16w && s.k == 2048) return "dqmm_ab";
-  if (s.glu && s.k == 2048) return "dqmm_glu";
-  if (!s.glu && !s.bf16w && s.k == 2048) return "dqmm";
-  if (!s.glu && !s.bf16w && s.k == 4096) return "dqmm_k4096";
-  if (!s.glu && !s.bf16w && s.k == 512) return "dqmm_k512";
-  throw std::invalid_argument(std::format("dqmm: no app for K {} glu {} bf16w {}", s.k, s.glu, s.bf16w));
+  for (const Shape &a : {kK2048, kK4096, kK512, kGlu, kAb, kK512M1, kGluM1})
+    if (a.k == s.k && a.glu == s.glu && a.bf16w == s.bf16w && a.m_tiles == s.m_tiles)
+      return a.app;
+  throw std::invalid_argument(
+      std::format("dqmm: no app for K {} glu {} bf16w {} m_tiles {}", s.k, s.glu, s.bf16w, s.m_tiles));
 }
 
 /// L rounded up to the 64-row L block of the projections
@@ -95,32 +104,32 @@ inline std::vector<Item> items(const Shape &s, int blocks, int N, Bind w, bool j
 inline void send_items(npu_utils::npu_sequence &seq, const Shape &s, const std::vector<Item> &work, int N, Bind x, Bind y,
                        bool one_panel) {
   const uint32_t cw = s.chunk_words(), kc = s.k_chunks(), R = s.replays();
-  const uint32_t lb_rows = s.l_block(), x_block = lb_rows * s.k / 2, y_row = (uint32_t)(N / DQ_N * s.n_out() / 2);
-  const uint32_t round_w = DQ_ROWS * kc * cw, half_out = (uint32_t)s.n_out() / 2;
-  std::vector<int> issued(DQ_COLS, 0);
+  const uint32_t lb_rows = s.l_block(), x_block = lb_rows * s.k / 2, y_row = (uint32_t)(N / N_TILE * s.n_out() / 2);
+  const uint32_t round_w = ROWS * kc * cw, half_out = (uint32_t)s.n_out() / 2;
+  std::vector<int> issued(COLS, 0);
   for (size_t i = 0; i < work.size(); ++i) {
-    const int c = (int)(i % DQ_COLS);
+    const int c = (int)(i % COLS);
     const Item &it = work[i];
-    const uint32_t bd = (uint32_t)(issued[c] % DQ_SLOTS) * 3;
-    // the slot's last item (kSlots back on this column) is done when its y is
-    if (issued[c]++ >= DQ_SLOTS)
-      seq.npu_dma_wait({c, dma_dir::s2mm, DQ_SHIM_Y});
-    shim_linear(seq, {c, dma_dir::mm2s, DQ_SHIM_X}, bd, x, (uint32_t)it.lb * x_block, x_block);
+    const uint32_t bd = (uint32_t)(issued[c] % SLOTS) * 3;
+    // the slot's last item (SLOTS back on this column) is done when its y is
+    if (issued[c]++ >= SLOTS)
+      seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_Y});
+    shim_linear(seq, {c, dma_dir::mm2s, SHIM_X}, bd, x, (uint32_t)it.lb * x_block, x_block);
     // [round][K chunk][core]: the order the mem tile deals them out in; one_panel:
     // a chunk to every core in 2048-word pieces (D0 is 12 bits)
     if (one_panel)
-      shim_copy(seq, {c, dma_dir::mm2s, DQ_SHIM_W}, bd + 1, it.w, 0, {kc, DQ_ROWS, cw / 2048, 2048}, {cw, 0, 2048, 1});
+      shim_copy(seq, {c, dma_dir::mm2s, SHIM_W}, bd + 1, it.w, 0, {kc, ROWS, cw / 2048, 2048}, {cw, 0, 2048, 1});
     else
-      shim_copy(seq, {c, dma_dir::mm2s, DQ_SHIM_W}, bd + 1, it.w, (uint32_t)it.round * round_w, {R, kc, DQ_ROWS, cw},
+      shim_copy(seq, {c, dma_dir::mm2s, SHIM_W}, bd + 1, it.w, (uint32_t)it.round * round_w, {R, kc, ROWS, cw},
                 {round_w, cw, kc * cw, 1});
     // stream order: round and core (= panel), 64 rows, the panel's n_out columns
-    shim_copy(seq, {c, dma_dir::s2mm, DQ_SHIM_Y}, bd + 2, y,
-              (uint32_t)it.lb * lb_rows * y_row + (uint32_t)it.round * DQ_ROWS * half_out,
-              {1, R * DQ_ROWS, lb_rows, half_out}, {0, half_out, y_row, 1}, true);
+    shim_copy(seq, {c, dma_dir::s2mm, SHIM_Y}, bd + 2, y,
+              (uint32_t)it.lb * lb_rows * y_row + (uint32_t)it.round * ROWS * half_out,
+              {1, R * ROWS, lb_rows, half_out}, {0, half_out, y_row, 1}, true);
   }
-  for (int c = 0; c < DQ_COLS; ++c)
-    for (int i = std::max(0, issued[c] - DQ_SLOTS); i < issued[c]; ++i)
-      seq.npu_dma_wait({c, dma_dir::s2mm, DQ_SHIM_Y});
+  for (int c = 0; c < COLS; ++c)
+    for (int i = std::max(0, issued[c] - SLOTS); i < issued[c]; ++i)
+      seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_Y});
 }
 
 /// y = x W^T: the projections (qkv, z, out, router, the shared expert).

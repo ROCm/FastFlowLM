@@ -7,7 +7,7 @@ dequantized L / 64 times; that is ~77% of its time (~0.106 cycles a weight
 against the MMAC's ~0.031 per 64 rows). With the launch library a program
 switch costs ~13.5 us, so dequant and mm run as two calls.
 
-The kernel is dqmm.cc's with `DQ_BF16W` (`kernel/mm_bf16_design.h`). An item
+The kernel is dqmm.cc's on bf16 W (`kernel/mm.cc`). An item
 is one round (4 panels, one per core of a column) against `MM_W_REPLAYS` = 8
 L blocks of 64 rows: the mem tile holds the round's W and replays core r's
 panel once per L block. x comes in core order (the shim reorders it: [L block][K
@@ -36,15 +36,15 @@ core r MM2S 0 -> y -> mem S2MM 2+r -> MM2S 4 (core by core) -> shim S2MM 0
 
 Sequences and metadata: `host/mm_seq.hpp` (`mm::metadata(shape, L, N, x, wb, y,
 shared = true)`, `mm::kK2048 / kK4096 / kK512 / kGlu`, `app_name(shape, shared)`);
-L is padded to 512 rows (`mm::padded_rows`). `kernel/mm_design.h` has the op's
-numbers without the kernel's knobs, so hosts can include it next to dqmm's;
-`mm_bf16_design.h` and `mm_<v>_design.h` are the programs' knobs.
+L is padded to 512 rows (`mm::padded_rows`). `PROGRAMS` in
+`iron/mm_design.py` has the programs' knobs; each program writes its numbers
+to `gen/<program>_params.hpp`.
 
 **Why K is a program, not an RTP:** the core's K loop could read an RTP, but
 K is also in the mem tile's BDs: the W fill and the 16 replay BDs a channel
 each move one panel (K x 128 B). Rewriting them per call would be ~70 mem
 tile BD writes a column behind sync BDs, more than the program switch they
-save, so each K is a program of one design (iron/mm_aie.py), as in dqmm.
+save, so each K is a program of one design (iron/mm_design.py), as in dqmm.
 `dequant` is runtime-configurable as it is (N and K are the sequence's).
 
 Mem tile notes: a stride-0 (repeat) dimension does not encode (steps are stored

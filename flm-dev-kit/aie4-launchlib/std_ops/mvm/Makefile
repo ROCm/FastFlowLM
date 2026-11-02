@@ -13,5 +13,5 @@
 OP := mvm
 PROGRAMS := mvm
 # the tests also run these ops' programs
-TEST_OPS := rms
+TEST_OPS := rms_add
 include $(dir $(lastword $(MAKEFILE_LIST)))../makefiles/op.mk
