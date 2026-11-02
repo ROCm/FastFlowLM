@@ -209,7 +209,9 @@ public:
           ++ahead;
         const std::string upcoming = ahead < calls.size() ? apps_[calls[ahead].app].meta->program : "";
         launch::Config config;
-        if (!index) {
+        // a call that opens an xrt::runlist (every max_runs_-th: a separate submit) starts the chain
+        // again: a warm call there timed out on Windows (2026-11-02, decode at the chunk starts)
+        if (index % max_runs_ == 0) {
           config = upcoming.empty() ? launch::cold(program) : launch::chain_start({program, 0}, {upcoming, 1});
           resident[0] = program;
           resident[1] = upcoming;
