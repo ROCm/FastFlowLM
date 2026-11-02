@@ -79,17 +79,17 @@ int main(int argc, char **argv) {
     cpux::conv1d_silu(c.x.map<uint16_t *>(), c.w.map<uint16_t *>(), c.L, st.data(), ref.data());
     const uint16_t *y = c.y.map<uint16_t *>(), *s = c.state.map<uint16_t *>();
     double num = 0, den = 0;
-    size_t bad = 0, far = 0;
+    size_t bad = 0, off = 0; // not `far`: a macro of Windows' headers
     for (size_t i = 0; i < ref.size(); ++i) {
       const double a = cpux::from_bf16(y[i]), b = cpux::from_bf16(ref[i]);
       num += (a - b) * (a - b);
       den += b * b;
       bad += !std::isfinite(a);
-      far += std::abs(a - b) > 1e-2 * std::abs(b) + 1e-3;
+      off += std::abs(a - b) > 1e-2 * std::abs(b) + 1e-3;
     }
     const size_t st_bad = std::memcmp(s, st.data(), st.size() * 2) != 0;
     const double rel = std::sqrt(num / den);
-    const bool ok = rel < 5e-3 && !bad && !st_bad && far < ref.size() / 1000 + 1;
+    const bool ok = rel < 5e-3 && !bad && !st_bad && off < ref.size() / 1000 + 1;
     fails += !ok;
     npu_utils::npu_runlist &many = npu.runlist("many_" + key);
     many.run_ms();
@@ -100,7 +100,7 @@ int main(int argc, char **argv) {
       sum += t;
     }
     std::printf("L %5d  y rel L2 %.2e  off %zu  NaN %zu  state %s  %s   %8.1f us/call (best of %d, mean %.1f)\n", c.L,
-                rel, far, bad, st_bad ? "DIFF" : "exact", ok ? "PASS" : "FAIL", best * 1000 / 16, iters,
+                rel, off, bad, st_bad ? "DIFF" : "exact", ok ? "PASS" : "FAIL", best * 1000 / 16, iters,
                 sum / iters * 1000 / 16);
   }
   return fails ? 1 : 0;

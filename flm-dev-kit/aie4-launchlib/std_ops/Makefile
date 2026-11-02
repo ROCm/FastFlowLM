@@ -18,9 +18,23 @@
 #   make clean          every op's build/ and build/
 #
 # Everything but the hosts needs `source ~/setup.sh` first.
+#
+# Windows (GNU make from PowerShell after `. C:\dev\flm-devenv.ps1`): no AIE
+# toolchain, so the kernels and images are not built. The programs are the
+# engine's prebuilt packages, FLM_DLL/detail/aie_next/qwen3_6_moe_npu/pkg
+# (PREBUILT_PKG; makefiles/windows.mk); the same targets then
+#   make                every op's tests' hosts (MSVC), against those packages' headers
+#   make packages       check every op's programs are in the prebuilt packages
+#   make test_dqmm      one op's tests on the NPU against the CPU (ARGS="..." for options)
+#   make tests          every op's tests, one op after another
+#   make clean
+# (make route is Linux only.)
 ##===---------------------------------------------------------------------===##
 
-HOME_DIR := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
+HOME_DIR := $(patsubst %/,%,$(dir $(realpath $(firstword $(MAKEFILE_LIST)))))
+ifeq ($(OS),Windows_NT)
+include ${HOME_DIR}/makefiles/windows.mk
+endif
 OPS := $(sort $(notdir $(patsubst %/,%,$(dir $(wildcard ${HOME_DIR}/*/Makefile)))))
 .DEFAULT_GOAL := all
 
@@ -35,12 +49,19 @@ ${OPS}:
 	$(MAKE) -C $@ package
 $(addprefix test_,${OPS}):
 	$(MAKE) -C $(patsubst test_%,%,$@) test ARGS="${ARGS}"
+tests:
+	for op in ${OPS}; do $(MAKE) -C $$op test ARGS="${ARGS}" || exit 1; done
+ifeq ($(OS),Windows_NT)
+route routes:
+	@echo "route: Linux only (it reads aiecc's CERT scripts of a build)"; exit 1
+else
 route routes:
 	for op in ${OPS}; do $(MAKE) -C $$op route || exit 1; done
 	mkdir -p build
 	python3 ${HOME_DIR}/../common/route_viz/route_viz.py $(foreach op,${OPS},${op}/build/route/images) \
 		-o build/routes.html --mlir-json build/routes_mlir.json $(if $(wildcard route_tags.json),--tags route_tags.json)
+endif
 clean:
 	rm -rf $(foreach op,${OPS},${HOME_DIR}/${op}/build) ${HOME_DIR}/build
 
-.PHONY: all packages hosts route routes clean ${OPS} $(addprefix test_,${OPS})
+.PHONY: all packages hosts tests route routes clean ${OPS} $(addprefix test_,${OPS})
