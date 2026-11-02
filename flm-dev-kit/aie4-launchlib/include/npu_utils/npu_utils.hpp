@@ -131,24 +131,35 @@ private:
   std::vector<xrt::runlist> lists_;
 };
 
-/// Calls made at run time, each on an app of create_dynamic_app.
+#ifdef _WIN32
+/// The Windows driver takes at most 16 runs in one chain: 17 fails the submit
+/// with "cmd_size exceeds max" and leaves the runlist busy (measured 2026-10-30).
+inline constexpr size_t default_max_runs = 16;
+#else
+inline constexpr size_t default_max_runs = 1u << 20;
+#endif
+
+/// Calls made at run time, each on an app of create_dynamic_app (run as one
+/// xrt::runlist, or a few in order, like npu_runlist).
 class npu_dynamic_list {
 public:
   /// Drop the calls of the last use (after wait()).
   void clear() {
-    list_.reset();
+    lists_.clear();
+    in_last_ = 0;
     used_.clear();
   }
   /// Append a call of `app` (a dynamic app) on `buffers`. After build() only.
   void add(const npu_app &app, const std::vector<xrt::bo> &buffers);
   void execute();
-  void wait() { list_->wait(); }
+  void wait() { lists_.back().wait(); }
 
 private:
   friend class npu_app_manager;
   explicit npu_dynamic_list(npu_app_manager &manager) : manager_(manager) {}
   npu_app_manager &manager_;
-  std::optional<xrt::runlist> list_;
+  std::vector<xrt::runlist> lists_;
+  size_t in_last_ = 0; // runs in lists_.back()
   std::map<size_t, size_t> used_;               // [app]: runs taken this use
   std::map<size_t, std::deque<xrt::run>> runs_; // [app]: made on first need, kept
 };
@@ -157,7 +168,7 @@ class npu_app_manager {
 public:
   /// `package_dir`: the apps' array programs (one folder each). `max_runs`: the
   /// most runs one xrt::runlist takes; a longer npu_runlist becomes several.
-  npu_app_manager(xrt::device &device, std::string package_dir, size_t max_runs = 1u << 20)
+  npu_app_manager(xrt::device &device, std::string package_dir, size_t max_runs = default_max_runs)
       : device_(device), package_dir_(std::move(package_dir)), max_runs_(max_runs) {}
   npu_app_manager(const npu_app_manager &) = delete;
   npu_app_manager &operator=(const npu_app_manager &) = delete;
@@ -369,15 +380,22 @@ inline void npu_dynamic_list::add(const npu_app &app, const std::vector<xrt::bo>
     runs.emplace_back(manager_.kernels_[manager_.apps_[index].dynamic_kernel]);
   xrt::run &run = runs[used++];
   manager_.set_buffers(run, buffers);
-  if (!list_)
-    list_.emplace(manager_.context_);
-  list_->add(run);
+  if (lists_.empty() || in_last_ == manager_.max_runs_) {
+    lists_.emplace_back(manager_.context_);
+    in_last_ = 0;
+  }
+  lists_.back().add(run);
+  ++in_last_;
 }
 
 inline void npu_dynamic_list::execute() {
-  if (!list_)
+  if (lists_.empty())
     throw std::logic_error("npu_utils: empty dynamic list");
-  list_->execute();
+  for (size_t index = 0; index + 1 < lists_.size(); ++index) {
+    lists_[index].execute();
+    lists_[index].wait();
+  }
+  lists_.back().execute();
 }
 
 } // namespace npu_utils
