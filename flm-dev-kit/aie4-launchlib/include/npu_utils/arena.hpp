@@ -18,6 +18,9 @@
 #include <xrt/xrt_device.h>
 
 #include <cstring>
+#ifdef _MSC_VER
+#include <immintrin.h>
+#endif
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -28,9 +31,16 @@
 inline void flush_cpu_caches(const void *p, size_t bytes) {
   uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~(uintptr_t)63;
   const uintptr_t end = reinterpret_cast<uintptr_t>(p) + bytes;
+#ifdef _MSC_VER
+  // no inline asm on MSVC x64
+  for (; a < end; a += 64)
+    _mm_clflushopt(reinterpret_cast<void *>(a));
+  _mm_sfence();
+#else
   for (; a < end; a += 64)
     asm volatile("clflushopt %0" : "+m"(*reinterpret_cast<volatile char *>(a)));
   asm volatile("sfence" ::: "memory");
+#endif
 }
 
 class arena {

@@ -17,15 +17,57 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
 #include <fstream>
 #include <map>
 #include <stdexcept>
 #include <string>
-#include <unistd.h>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 class q4nx_file {
+#ifdef _WIN32
+  // FILE_FLAG_NO_BUFFERING is O_DIRECT: sector-aligned offsets, sizes and buffers
+  using file = HANDLE;
+  static inline const file NO_FILE = INVALID_HANDLE_VALUE;
+  static file open_file(const std::string &path, bool direct) {
+    return CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                       direct ? FILE_FLAG_NO_BUFFERING : FILE_ATTRIBUTE_NORMAL, nullptr);
+  }
+  static void close_file(file f) { CloseHandle(f); }
+  static int64_t pread_file(file f, void *dst, uint64_t bytes, uint64_t offset) {
+    OVERLAPPED at{};
+    at.Offset = (DWORD)offset;
+    at.OffsetHigh = (DWORD)(offset >> 32);
+    DWORD got = 0;
+    if (!ReadFile(f, dst, (DWORD)std::min<uint64_t>(bytes, 1u << 30), &got, &at))
+      return GetLastError() == ERROR_HANDLE_EOF ? 0 : -1;
+    return got;
+  }
+  static void *aligned_new(size_t align, size_t bytes) { return _aligned_malloc(bytes, align); }
+  static void aligned_delete(void *p) { _aligned_free(p); }
+#else
+  using file = int;
+  static constexpr file NO_FILE = -1;
+  static file open_file(const std::string &path, bool direct) {
+    return ::open(path.c_str(), direct ? O_RDONLY | O_DIRECT : O_RDONLY);
+  }
+  static void close_file(file f) { ::close(f); }
+  static int64_t pread_file(file f, void *dst, uint64_t bytes, uint64_t offset) {
+    return ::pread(f, dst, bytes, (off_t)offset);
+  }
+  static void *aligned_new(size_t align, size_t bytes) { return std::aligned_alloc(align, bytes); }
+  static void aligned_delete(void *p) { std::free(p); }
+#endif
+
 public:
   struct tensor {
     std::string dtype;
@@ -53,18 +95,18 @@ public:
       t.bytes = off[1] - off[0];
       tensors_.emplace(it.key(), t);
     }
-    fd_ = ::open(path.c_str(), O_RDONLY);
-    if (fd_ < 0)
+    fd_ = open_file(path, false);
+    if (fd_ == NO_FILE)
       throw std::runtime_error("cannot open " + path);
     // the weights stay resident, so the file does not fit in the page cache:
     // one buffered stream gives ~1 GB/s, direct reads ~2.4 (-1: buffered only)
-    direct_fd_ = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+    direct_fd_ = open_file(path, true);
   }
   ~q4nx_file() {
-    if (fd_ >= 0)
-      ::close(fd_);
-    if (direct_fd_ >= 0)
-      ::close(direct_fd_);
+    if (fd_ != NO_FILE)
+      close_file(fd_);
+    if (direct_fd_ != NO_FILE)
+      close_file(direct_fd_);
   }
   q4nx_file(const q4nx_file &) = delete;
   q4nx_file &operator=(const q4nx_file &) = delete;
@@ -82,11 +124,11 @@ public:
     if (t.bytes != bytes)
       throw std::runtime_error(name + ": " + std::to_string(t.bytes) + " bytes in the file, " + std::to_string(bytes) +
                                " expected");
-    if (direct_fd_ >= 0 && read_direct(t.offset, (uint8_t *)dst, bytes))
+    if (direct_fd_ != NO_FILE && read_direct(t.offset, (uint8_t *)dst, bytes))
       return;
     uint64_t got = 0;
     while (got < bytes) {
-      const ssize_t r = ::pread(fd_, (char *)dst + got, bytes - got, (off_t)(t.offset + got));
+      const int64_t r = pread_file(fd_, (char *)dst + got, bytes - got, t.offset + got);
       if (r <= 0)
         throw std::runtime_error("short read of " + name);
       got += (uint64_t)r;
@@ -105,8 +147,8 @@ private:
   bool read_direct(uint64_t offset, uint8_t *dst, uint64_t bytes) const {
     constexpr uint64_t ALIGN = 4096, BLOCK = 16ull << 20;
     struct bounce_buffer {
-      uint8_t *p = static_cast<uint8_t *>(std::aligned_alloc(ALIGN, BLOCK));
-      ~bounce_buffer() { std::free(p); }
+      uint8_t *p = static_cast<uint8_t *>(aligned_new(ALIGN, BLOCK));
+      ~bounce_buffer() { aligned_delete(p); }
     };
     thread_local bounce_buffer bounce;
     const uint64_t end = offset + bytes;
@@ -114,7 +156,7 @@ private:
       const uint64_t want = std::min(BLOCK, (end - at + ALIGN - 1) & ~(ALIGN - 1));
       uint64_t got = 0;
       while (got < want) {
-        const ssize_t r = ::pread(direct_fd_, bounce.p + got, want - got, (off_t)(at + got));
+        const int64_t r = pread_file(direct_fd_, bounce.p + got, want - got, at + got);
         if (r < 0 && at == (offset & ~(ALIGN - 1)) && got == 0)
           return false;
         if (r <= 0)
@@ -131,5 +173,5 @@ private:
 
   std::string path_;
   std::map<std::string, tensor> tensors_;
-  int fd_ = -1, direct_fd_ = -1;
+  file fd_ = NO_FILE, direct_fd_ = NO_FILE;
 };
