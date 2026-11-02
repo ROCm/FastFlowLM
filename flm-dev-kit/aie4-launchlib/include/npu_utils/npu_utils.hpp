@@ -28,9 +28,13 @@
 // loads its program (~36 us on 3 x 4 cores); each later one switches programs
 // through the cores' two program-memory banks, the program of the call already
 // written into its bank by the call before it while that one ran (~13.5 us),
-// and writes the next call's program into the other bank. Equal kernels are
-// made once. A runlist can run again and again, and runlists in any order:
-// each starts from a reset array.
+// and writes the next different program into the other bank unless it is
+// there already. A program stays in its bank while it is not overwritten: in
+// A B C D C C D the last C and D load no program memory. Several apps can run
+// on one program; a call right after a call of the same program runs only its
+// sequence when both apps allow it (npu_metadata::rerun), else it resets and
+// reloads the state on that bank. Equal kernels are made once. A runlist can
+// run again and again, and runlists in any order: each starts from a reset array.
 //
 // Calls known only at run time (count, buffers: a batched MoE's expert jobs)
 // go in the npu_dynamic_list, on apps made with create_dynamic_app: each such
@@ -184,24 +188,48 @@ public:
     std::map<std::string, size_t> kernel_of; // a kernel's description -> its index in the list
     for (auto &runlist : runlists_) {
       std::vector<npu_runlist::call> &calls = runlist->calls_;
+      std::string resident[2]; // the program in each PM bank, along the runlist
       for (size_t index = 0; index < calls.size(); ++index) {
         const std::string &program = apps_[calls[index].app].meta->program;
-        // the banks alternate along the runlist; the last call writes no next program
-        const int bank = (int)(index % 2);
-        std::optional<launch::AppBank> next;
-        if (index + 1 < calls.size())
-          next = launch::AppBank{apps_[calls[index + 1].app].meta->program, 1 - bank};
         const std::string prev = index ? apps_[calls[index - 1].app].meta->program : "";
-        launch::Config config = index ? launch::warm(prev, {program, bank}, next)
-                                : next ? launch::chain_start({program, 0}, *next)
-                                       : launch::cold(program);
+        // the next different program: a repeat of this one writes no PM, so this call preloads it
+        size_t ahead = index + 1;
+        while (ahead < calls.size() && apps_[calls[ahead].app].meta->program == program)
+          ++ahead;
+        const std::string upcoming = ahead < calls.size() ? apps_[calls[ahead].app].meta->program : "";
+        launch::Config config;
+        if (!index) {
+          config = upcoming.empty() ? launch::cold(program) : launch::chain_start({program, 0}, {upcoming, 1});
+          resident[0] = program;
+          resident[1] = upcoming;
+        } else if (program == prev && apps_[calls[index].app].meta->rerun && apps_[calls[index - 1].app].meta->rerun) {
+          // the program is still running from the call before: only its runtime sequence
+          config = launch::rerun(program);
+        } else {
+          // the call before (or the first of its program) preloaded it
+          const int bank = resident[0] == program ? 0 : 1;
+          if (resident[bank] != program)
+            throw std::logic_error("npu_utils: runlist '" + runlist->name() + "': '" + program + "' not in a bank");
+          // a repeat: reset and reload the state on its bank; the first call of the program preloaded the next.
+          // Else preload the next one unless it is already in the other bank.
+          std::optional<launch::AppBank> next;
+          if (program != prev && !upcoming.empty() && resident[1 - bank] != upcoming) {
+            next = launch::AppBank{upcoming, 1 - bank};
+            resident[1 - bank] = upcoming;
+          }
+          config = launch::warm(prev, {program, bank}, next);
+        }
         config.sequence = apps_[calls[index].app].name;
+        const std::optional<launch::AppBank> next = config.next();
         const std::string description =
-            std::format("{}|{}|{}|{}|{}|{}|{}", (int)config.kind(), prev, program, bank, next ? next->app : "",
-                        next ? next->bank : -1, config.sequence);
+            std::format("{}|{}|{}|{}|{}|{}|{}", (int)config.kind(), prev, program, config.run().bank,
+                        next ? next->app : "", next ? next->bank : -1, config.sequence);
         auto found = kernel_of.find(description);
         if (found == kernel_of.end()) {
-          config.name = std::format("k{}_{}", list.configs.size(), config.sequence);
+          // launch's name says the kind, programs and banks (cold_<p>, <prev>_then_<p>_b<bank>_prep_<next>,
+          // rerun_<p>); no '/' of "<op>/<program>" in kernel names
+          config.name = std::format("k{}_{}", list.configs.size(), config.name);
+          std::replace(config.name.begin(), config.name.end(), '/', '_');
           found = kernel_of.emplace(description, list.configs.size()).first;
           list.configs.push_back(config);
         }

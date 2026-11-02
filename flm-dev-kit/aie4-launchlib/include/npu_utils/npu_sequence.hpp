@@ -127,6 +127,12 @@ public:
 
   std::string program; // the array program it runs on: "<op>/<program>" under the package root
   generator seq_gen;   // writes the op's runtime sequence from this metadata
+  // A call right after a call of the same program (both apps with rerun) runs only its sequence: no
+  // reset, no state load. Set it only for a program whose cores never leave their loop and whose
+  // tile DMA chains are rings that a call leaves where the next one starts (no once-only BD, as
+  // rms's weight BD: a rerun of rms hangs), and only for a non-empty sequence. Off: such a call is a
+  // warm kernel on the program's own bank (reset + state, no PM write).
+  bool rerun = false;
 };
 
 /// The metadata object a seq_gen gets as `meta`, as its own class.

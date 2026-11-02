@@ -16,7 +16,15 @@
 // --jobs jobs, each job's weights a kernel argument pointed at its expert.
 // Checked: sampled pairs' y against cpux::expert_ffn (scale 1).
 //
+// chain: the first case of four programs A B C D in one runlist A B C D C' C D'
+// (C', D': a second case of C's and D's program, else the first; the second C
+// writes a y of its own), every output checked; it prints its kernels (each
+// program's PM written once, C and D kept in their banks). --rerun 1
+// (default): the projection apps allow launch's rerun (a repeat runs only its
+// sequence); 0: a repeat is a warm kernel on its bank.
+//
 //   test_dqmm.exe --package DIR [--shapes qkv,z,...] [--L 256,1024,2048] [--moe 1024] [--jobs 32]
+//                 [--rerun 0|1]
 //
 //===----------------------------------------------------------------------===//
 
@@ -33,6 +41,7 @@
 #include <filesystem>
 #include <numeric>
 #include <random>
+#include <set>
 #include <sstream>
 
 namespace {
@@ -74,6 +83,7 @@ float silu(float g) { return g / (1.0f + std::exp(-g)); }
 int main(int argc, char **argv) {
   std::string package, shapes = "qkv,qkv_attn,z,router,out,shared_gu,down,ab", lens = "64,256", moe = "";
   int iters = 5, jobs_per_call = 32;
+  bool rerun = true;
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string o = argv[i];
     if (o == "--package") package = argv[i + 1];
@@ -82,6 +92,7 @@ int main(int argc, char **argv) {
     else if (o == "--moe") moe = argv[i + 1];
     else if (o == "--jobs") jobs_per_call = std::atoi(argv[i + 1]);
     else if (o == "--iters") iters = std::atoi(argv[i + 1]);
+    else if (o == "--rerun") rerun = std::atoi(argv[i + 1]);
   }
   auto split = [](const std::string &s) {
     std::vector<std::string> v;
@@ -96,6 +107,7 @@ int main(int argc, char **argv) {
   xrt::device device(0);
   npu_utils::npu_app_manager npu(device, package);
   std::map<std::string, npu_utils::npu_app> apps; // by test key
+  npu_utils::npu_runlist &chain = npu.runlist("chain"); // first: its kernels come first in the ELF
 
   // -- the projections ------------------------------------------------------------------
   struct Case {
@@ -139,10 +151,13 @@ int main(int argc, char **argv) {
       const Bind bx{0, 0}, bw{1, 0}, by{2, 0};
       const dqmm::Shape s = p->shape;
       const int N = p->N;
+      std::unique_ptr<npu_utils::npu_metadata> meta;
       if (s.bf16w)
-        apps[c.key] = npu.create_app(std::make_unique<dqmm::panel_metadata>(L, bx, bw, by));
+        meta = std::make_unique<dqmm::panel_metadata>(L, bx, bw, by);
       else
-        apps[c.key] = npu.create_app(std::make_unique<dqmm::metadata>(s, L, N, bx, bw, by));
+        meta = std::make_unique<dqmm::metadata>(s, L, N, bx, bw, by);
+      meta->rerun = rerun;
+      apps[c.key] = npu.create_app(std::move(meta));
       npu.runlist("one_" + c.key).add(apps.at(c.key), {c.x, c.w, c.y});
       for (int i = 0; i < kCalls; ++i) npu.runlist("many_" + c.key).add(apps.at(c.key), {c.x, c.w, c.y});
       cases.push_back(std::move(c));
@@ -257,13 +272,32 @@ int main(int argc, char **argv) {
     }
   }
 
+  // A B C D C' C D': the cases by program, in case order
+  std::vector<std::vector<Case *>> by_program;
+  for (Case &c : cases) {
+    auto same = std::find_if(by_program.begin(), by_program.end(),
+                             [&](const auto &v) { return dqmm::app_name(v[0]->p->shape) == dqmm::app_name(c.p->shape); });
+    if (same == by_program.end())
+      by_program.push_back({&c});
+    else
+      same->push_back(&c);
+  }
+  std::vector<Case *> chained;
+  Case again; // the second C: C's first case into a y of its own, so that this call is checked alone
+  if (by_program.size() >= 4) {
+    const auto &C = by_program[2], &D = by_program[3];
+    again = *C[0];
+    again.y = xrt::ext::bo{device, C[0]->y.size()};
+    chained = {by_program[0][0], by_program[1][0], C[0], D[0], C[C.size() > 1], &again, D[D.size() > 1]};
+    for (Case *c : chained) chain.add(apps.at(c->key), {c->x, c->w, c->y});
+  }
+
   npu.build();
   std::printf("ELF: %zu kernels, %zu B; build %.0f ms\n", npu.kernel_count(), npu.elf_bytes(),
               npu.build_ms());
 
-  int fails = 0;
-  for (Case &c : cases) {
-    npu.runlist("one_" + c.key).run_ms();
+  // a case's y against cpux on the sampled rows: rel L2 over them, and whether it passes
+  auto check = [](Case &c) {
     c.y.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
     const dqmm::Shape &s = c.p->shape;
     // ab: one 64-wide panel, y [L_pad][256] holds it once per core: check the first 64
@@ -312,8 +346,15 @@ int main(int argc, char **argv) {
         bad += !std::isfinite(got);
       }
     const double rel = std::sqrt(num / den);
-    const bool ok = rel < 1e-2 && !bad;
+    return std::pair{rel, rel < 1e-2 && !bad};
+  };
+  int fails = 0;
+  for (Case &c : cases) {
+    npu.runlist("one_" + c.key).run_ms();
+    const auto [rel, ok] = check(c);
     fails += !ok;
+    const dqmm::Shape &s = c.p->shape;
+    const int K = s.k, N = s.bf16w ? DQ_N : c.p->N;
     npu_utils::npu_runlist &many = npu.runlist("many_" + c.key);
     many.run_ms();
     double best = 1e9;
@@ -321,6 +362,27 @@ int main(int argc, char **argv) {
     const double us = best * 1000 / kCalls;
     std::printf("%-10s %-10s N %5d K %4d L %5d  rel L2 %.2e  %s  %8.1f us/call  %6.1f TFLOP/s\n", c.p->name,
                 dqmm::app_name(s), N, K, c.L, rel, ok ? "PASS" : "FAIL", us, 2.0 * c.L * N * K / us / 1e6);
+  }
+
+  if (!chained.empty()) {
+    std::printf("chain A B C D C' C D' (%s):\n", rerun ? "rerun" : "no rerun");
+    for (size_t i = 0; i < chained.size(); ++i)
+      std::printf("  %-14s %s\n", chained[i]->key.c_str(), npu.kernel_reports()[i].name.c_str());
+    for (Case *c : chained) {
+      std::memset(c->y.map<char *>(), 0xff, c->y.size());
+      c->y.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    }
+    double first = chain.run_ms(), best = 1e9;
+    std::set<Case *> checked;
+    for (Case *c : chained)
+      if (checked.insert(c).second) {
+        const auto [rel, ok] = check(*c);
+        fails += !ok;
+        std::printf("  %-14s%s rel L2 %.2e  %s\n", c->key.c_str(), c == &again ? " (again)" : "", rel,
+                    ok ? "PASS" : "FAIL");
+      }
+    for (int i = 0; i < iters; ++i) best = std::min(best, chain.run_ms());
+    std::printf("  %.1f us/runlist (best of %d, first %.1f)\n", best * 1000, iters, first * 1000);
   }
 
   for (Round &rd : rounds) {
