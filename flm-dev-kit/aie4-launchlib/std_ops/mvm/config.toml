@@ -7,7 +7,7 @@
 # Hidden size: K of norm mode (x = rmsnorm(h + r) w). A multiple of 512.
 D = 2048
 
-# The largest K. Each K of a call divides K_MAX. A multiple of 512.
+# The largest K. K of a call is a multiple of 256 and at most K_MAX. A multiple of 512.
 K_MAX = 4096
 
 # Epsilon of the RMS norm in norm mode.

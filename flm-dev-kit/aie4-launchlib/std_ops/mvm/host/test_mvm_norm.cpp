@@ -6,10 +6,12 @@
 // mvm::sequence_norm (x = rmsnorm(h + r) w made on the cores, [x | h'] out)
 // against the two calls it replaces: rms_add (L = 1), then mvm::sequence
 // on its x. [x | h'] and every y must be bit-identical; [x | h'] within 1 bf16
-// ulp of cpux::rms_add, y within rel L2 1e-2 of cpux::q4k_mvm. Then runlists
-// of 16 of each, timed.
+// ulp of the CPU, y within rel L2 1e-2 of cpux::q4k_mvm. Then runlists of 16
+// of each, timed. When rms_add has another D, mvm::sequence takes the x of
+// the norm call, and there is no rms_add. --glu 1 (program mvm_glu): each
+// panel is [32 gate | 32 up], y is h = silu(g) u (M / 2) against the CPU only.
 //
-//   test_mvm_norm.exe --package DIR [--segs M,M..] [--iters N]   (K = 2048; default 8192,4096: lin_qkv_z)
+//   test_mvm_norm.exe --package DIR [--segs M,M..] [--iters N] [--glu 1]   (K = mvm::D; default 8192,4096)
 //
 //===----------------------------------------------------------------------===//
 
@@ -28,13 +30,16 @@
 int main(int argc, char **argv) {
   std::string package, seg_list = "8192,4096";
   int iters = 5;
+  bool glu = false;
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string o = argv[i];
     if (o == "--package") package = argv[i + 1];
     else if (o == "--segs") seg_list = argv[i + 1];
     else if (o == "--iters") iters = std::atoi(argv[i + 1]);
+    else if (o == "--glu") glu = std::atoi(argv[i + 1]);
   }
-  constexpr int K = 2048;
+  constexpr int K = mvm::D;
+  constexpr bool pair = rms_add::D == mvm::D; // the rms_add app has the same D
   std::vector<int> Ms;
   std::stringstream ss(seg_list);
   for (std::string s; std::getline(ss, s, ',');) Ms.push_back(std::stoi(s));
@@ -81,20 +86,24 @@ int main(int argc, char **argv) {
     segs_n.push_back({{A + 1 + (unsigned)i, 0}, {A, at}, Ms[i]});
     segs_r.push_back({{A + 1 + (unsigned)i, 0}, {A, at + 2 * (size_t)Ms[i]}, Ms[i]});
   }
-  apps["norm_mvm"] = npu.create_app(
-      std::make_unique<mvm::norm_metadata>(K, Bind{A, h_at}, Bind{A, r_at}, Bind{A, w_at}, Bind{A, xhn_at}, segs_n));
-  apps["rms_add"] = npu.create_app(std::make_unique<rms_add::metadata>(1, Bind{A, h_at}, Bind{A, r_at}, Bind{A, w_at},
-                                                                       Bind{A, xhr_at}));
-  apps["mvm"] = npu.create_app(std::make_unique<mvm::metadata>(K, Bind{A, xhr_at}, segs_r));
+  apps["norm_mvm"] = npu.create_app(std::make_unique<mvm::norm_metadata>(K, Bind{A, h_at}, Bind{A, r_at},
+                                                                         Bind{A, w_at}, Bind{A, xhn_at}, segs_n, glu));
+  if (pair)
+    apps["rms_add"] = npu.create_app(std::make_unique<rms_add::metadata>(1, Bind{A, h_at}, Bind{A, r_at},
+                                                                         Bind{A, w_at}, Bind{A, xhr_at}));
+  apps["mvm"] = npu.create_app(std::make_unique<mvm::metadata>(K, Bind{A, pair ? xhr_at : xhn_at}, segs_r));
   std::vector<xrt::bo> args = {arena};
   args.insert(args.end(), wbo.begin(), wbo.end());
   npu.runlist("check").add(apps.at("norm_mvm"), args);
-  npu.runlist("check").add(apps.at("rms_add"), args);
+  if (pair)
+    npu.runlist("check").add(apps.at("rms_add"), args);
   npu.runlist("check").add(apps.at("mvm"), args);
   for (int i = 0; i < 16; ++i) {
     npu.runlist("fused").add(apps.at("norm_mvm"), args);
-    npu.runlist("pair").add(apps.at("rms_add"), args);
-    npu.runlist("pair").add(apps.at("mvm"), args);
+    if (pair) {
+      npu.runlist("pair").add(apps.at("rms_add"), args);
+      npu.runlist("pair").add(apps.at("mvm"), args);
+    }
   }
   // plain and norm calls in turn, a norm call last (warm after a plain one)
   for (int i = 0; i < 8; ++i) {
@@ -116,13 +125,24 @@ int main(int argc, char **argv) {
     arena.sync(XCL_BO_SYNC_BO_TO_DEVICE);
     npu.runlist(rl).run_ms();
     arena.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+    // want = [x | h'] of cpux::rms_add, for any D: h' = bf16(h + r), fp64 sums
     std::vector<uint16_t> want(2 * K);
-    cpux::rms_add(a + h_at / 2, a + r_at / 2, a + w_at / 2, 1, want.data(), want.data() + K);
+    double sum_squares = 0;
+    for (int i = 0; i < K; ++i) {
+      const float v = q4kc::bf16_to_float(q4kc::float_to_bf16(q4kc::bf16_to_float(a[h_at / 2 + i]) +
+                                                              q4kc::bf16_to_float(a[r_at / 2 + i])));
+      want[K + i] = q4kc::float_to_bf16(v);
+      sum_squares += (double)v * v;
+    }
+    const double inv_rms = 1.0 / std::sqrt(sum_squares / K + mvm::EPS);
+    for (int i = 0; i < K; ++i)
+      want[i] = q4kc::float_to_bf16(
+          (float)((double)q4kc::bf16_to_float(want[K + i]) * q4kc::bf16_to_float(a[w_at / 2 + i]) * inv_rms));
     size_t xh_diff = 0, xh_far = 0;
     for (int i = 0; i < 2 * K; ++i) {
       const uint16_t n = a[xhn_at / 2 + i], r = a[xhr_at / 2 + i];
       auto ord = [](uint16_t b) { return b & 0x8000 ? -(int)(b & 0x7fff) : (int)b; };
-      xh_diff += n != r;
+      xh_diff += pair && n != r;
       xh_far += std::abs(ord(n) - ord(want[i])) > 1;
     }
     size_t y_diff = 0;
@@ -130,10 +150,17 @@ int main(int argc, char **argv) {
     for (size_t i = 0, at = y_at; i < Ms.size(); at += 4 * (size_t)Ms[i], ++i) {
       const uint16_t *yn = a + at / 2, *yr = a + at / 2 + Ms[i];
       std::vector<uint16_t> yc(Ms[i]);
-      cpux::q4k_mvm(wbo[i].map<uint8_t *>(), Ms[i], K, a + xhr_at / 2, yc.data());
-      for (int m = 0; m < Ms[i]; ++m) {
-        y_diff += yn[m] != yr[m];
-        const double g = q4kc::bf16_to_float(yn[m]), e = q4kc::bf16_to_float(yc[m]);
+      cpux::q4k_mvm(wbo[i].map<uint8_t *>(), Ms[i], K, a + xhn_at / 2, yc.data());
+      for (int m = 0; m < (glu ? Ms[i] / 2 : Ms[i]); ++m) {
+        double e = q4kc::bf16_to_float(yc[m]);
+        if (glu) { // h m: gate row 64 (m / 32) + m % 32, up row 32 below it
+          const float g = q4kc::bf16_to_float(yc[m / 32 * 64 + m % 32]);
+          const float u = q4kc::bf16_to_float(yc[m / 32 * 64 + m % 32 + 32]);
+          e = q4kc::bf16_to_float(q4kc::float_to_bf16(q4kc::bf16_to_float(q4kc::float_to_bf16(g / (1 + std::exp(-g)))) * u));
+        } else {
+          y_diff += yn[m] != yr[m];
+        }
+        const double g = q4kc::bf16_to_float(yn[m]);
         num += std::isfinite(g) ? (g - e) * (g - e) : 1e30;
         den += e * e;
       }
@@ -146,6 +173,8 @@ int main(int argc, char **argv) {
                 rl, xh_diff, xh_far, y_diff, rel, ok ? "PASS" : "FAIL");
   }
   for (const char *rl : {"fused", "pair"}) {
+    if (!pair && rl == std::string("pair"))
+      continue;
     double best = 1e9;
     for (int i = 0; i < iters; ++i) best = std::min(best, npu.runlist(rl).run_ms());
     std::printf("%-6s %8.1f us per norm + mvm (best of %d runlists of 16)\n", rl, best * 1000 / 16, iters);

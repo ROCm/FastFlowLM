@@ -354,7 +354,7 @@ int main(int argc, char **argv) {
     const auto [rel, ok] = check(c);
     fails += !ok;
     const dqmm::Shape &s = c.p->shape;
-    const int K = s.k, N = s.bf16w ? DQ_N : c.p->N;
+    const int K = s.k, N = s.bf16w ? dqmm::N_TILE : c.p->N;
     npu_utils::npu_runlist &many = npu.runlist("many_" + c.key);
     many.run_ms();
     double best = 1e9;

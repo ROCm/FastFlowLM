@@ -15,7 +15,7 @@
 //     copies them into the A and B BDs of each column one time. For each item,
 //     the controller writes the fixed B length and pushes A and B. B sends a
 //     token. Before the controller writes a B BD again, it waits for the
-//     token of the item that used it last (2 SLOTS items back).
+//     token of the item that used it last (KV_HEADS SLOTS items back).
 //
 // Buffers: pos   int32 pos at word PARAM_IDX_POS (PARAM_WORDS words are read)
 //          q     [L4][Q_HEADS][HEAD_DIM] bf16 (normed, roped; L4 = L rounded up to TOKENS)

@@ -11,7 +11,8 @@ HEAD_DIM = 256
 # Query heads. Q_HEADS / KV_HEADS heads share one kv head.
 Q_HEADS = 16
 
-# Key / value heads. The design supports 2 only (one norm core for each head).
+# Key / value heads. The design supports 2 (5 units for each head) and 4 (2
+# units for each head).
 KV_HEADS = 2
 
 # Dimensions of a head that get the rope (rotate-half): 64.

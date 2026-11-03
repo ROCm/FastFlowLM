@@ -11,6 +11,10 @@ The existing apps are unchanged.
 
 ## Floorplan
 
+The config sets the heads (`config.toml`: Qwen3.6-35B, 2 kv heads of 8 q
+heads). The design also has a floorplan for 4 kv heads of 4 q heads
+(Qwen3.5-4B, below). The floorplan for 2 kv heads:
+
 - Norm cores (2, 1) and (2, 3), one per kv head g. Each takes its 8 q heads,
   k head g and v head g, the norms and the rope row, all as one mem tile
   buffer. It sends q | k | v back to shim 2 S2MM g: q into `out` (scratch
@@ -28,6 +32,21 @@ shim 2 MM2S 2: q 8..15, k1, v1, norms, rope | K1                 -> mem 2 S2MM 4
 norm core g MM2S 0 -> shim 2 S2MM g: q half -> out, k -> K row pos, v -> V row pos
 other streams: as attn (columns 0, 1: super-blocks of 2 blocks every 5; column 2: one block every 5)
 ```
+
+### 4 kv heads (Qwen3.5-4B)
+
+- Norm cores (2, 1) and (2, 3), two kv heads each (8 q heads, 2 k, 2 v). Each
+  writes q | k | v to shim 2 S2MM i: q into `out`, then 4 cache rows.
+- Attention: 2 units per kv head, both in one column: heads 0, 1 in column 0
+  and heads 2, 3 in column 1, head h of the column on rows 2h, 2h+1. Chain
+  (c, 2h+1) -> (c, 2h) -> shim c S2MM h. Cores (2, 0) and (2, 2) are idle.
+- Each column of attention gets one contiguous K / V stream for each of its 2
+  heads (shim MM2S 0..3). Column 2 has only the norm streams.
+- The kernels take GROUP = 4 q rows. One call does all 4 kv heads.
+
+Columns' heads and units are in `COL_HEAD0`, `COL_UNIT0`, `COL_UNITS`
+(`attn_fused_params.hpp`); the kernel, the norm kernel (K / V lengths) and the
+sequence read them.
 
 ## Position independence
 
@@ -53,10 +72,10 @@ attn_fused::decode(rt, kv_rows, pos, qkv, norm, rope, k_cache, v_cache, out);   
 | Bind | layout |
 |---|---|
 | pos | int32 pos (cache row) at word 0, int32 rope_offset at word 1 (rope row = pos + rope_offset; 0 for plain text); 8 words read |
-| qkv | [9216] bf16: q 16x256, gate 16x256, k 2x256, v 2x256 |
+| qkv | bf16: q [Q_HEADS][256], gate [Q_HEADS][256], k [KV_HEADS][256], v [KV_HEADS][256] (35B: 9216) |
 | norm | [q_norm 256, k_norm 256] bf16 |
 | rope | [>= pos + 1][64] bf16 (cos, sin per position), static |
-| k_cache, v_cache | [2][kv_rows][256] bf16; rows 0..pos-1 read, row pos written; kv_rows % 64 == 0 |
+| k_cache, v_cache | [KV_HEADS][kv_rows][256] bf16; rows 0..pos-1 read, row pos written; kv_rows % 64 == 0 |
 | out | [16][256] bf16 (gated attention); also the q scratch during the call |
 
 ## Measured (2026-10-29, `make run_attn_fused`)
@@ -83,3 +102,23 @@ An empty call of this app costs 13.0 us. The norm stage puts ~10 us of serial
 latency in front of the attention: pos -> BD words -> uC copies -> rope ->
 norm -> cache-row write -> uC wait. At long context, 10 attention cores
 instead of 12 are still DDR-bound.
+
+## Measured: 4 kv heads (2026-11-02, Qwen3.5-4B config)
+
+`make test CONFIG=.../qwen3_5vl_npu/config/attn_fused.toml OP_BLD=...`. The test
+gets the reference from cpux (2 kv heads of 8 q heads): one call for each pair
+of kv heads, each q head two times. One call a token. The chess build of the 4B
+did two calls a token (68 / 104 / 210 us at pos 0 / 1000 / 4000).
+
+| pos | out rel L2 | k row rel L2 | us/call |
+|---:|---:|---:|---:|
+| 0 | 2.8e-3 | 2.5e-4 | 38.2 - 39.4 |
+| 1000 | 3.9e-3 | 1.4e-3 | 67.4 |
+| 4000 | 4.0e-3 | 1.5e-3 | 159.2 |
+| 8000 | 4.1e-3 | 1.3e-3 | 282.4 |
+| 30000 | 5.9e-3 | 1.6e-3 | 931.3 |
+
+At pos 30000 the call reads 123 MB of K / V (2 times the 35B): ~132 GB/s,
+DDR-bound. The out error at long context is larger than for the 35B (4.5e-3):
+a unit sums 2.5 times more blocks (UNITS 2, not 5).
+

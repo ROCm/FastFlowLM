@@ -11,5 +11,6 @@ HEAD_DIM = 256
 # Query heads. Q_HEADS / KV_HEADS heads share one kv head.
 Q_HEADS = 16
 
-# Key / value heads. The design supports 2 only.
+# Key / value heads. The design supports 1 to 4 (the 8 shim BDs of K, or V,
+# hold an A BD and a B BD of each kv head).
 KV_HEADS = 2

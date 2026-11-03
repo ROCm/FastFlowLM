@@ -10,9 +10,13 @@
   python3 mvm_design.py [--config PATH] --header PATH   write mvm_params.hpp
 
 The config (default mvm/config.toml) has the model numbers: D, K_MAX, EPS.
-This file adds the design numbers. The kernel (kernel/mvm.cc,
+This file adds the design numbers. The kernel (kernel/mvm_core.hpp,
 kernel/q4k_kernel.hpp) and the host (host/mvm_seq.hpp) include
-mvm_params.hpp. Do not write its numbers again in C++.
+<program>_params.hpp. Do not write its numbers again in C++.
+
+Programs (PROGRAMS): mvm; mvm_glu (iron/mvm_glu_design.py), where each
+64-row panel of W is [32 gate | 32 up] rows and its y is the 32 values
+h = bf16(bf16(silu(gate)) up) (the dense MLP's gate | up).
 
 y[M] = W[M x K] x[K]. W is in Q4_K chunks of PANEL_ROWS rows x CHUNK_K k
 (CHUNK_WORDS int32). A panel is PANEL_ROWS rows of y. The panels go in
@@ -102,7 +106,7 @@ from aie4_hw import CORE_LOCK_BASE
 # The model numbers in the config: {key: (type, doc)}
 CONFIG = {
     "D": (int, "Hidden size: K of norm mode."),
-    "K_MAX": (int, "The largest K. Each K of a call divides K_MAX."),
+    "K_MAX": (int, "The largest K. K of a call is a multiple of CHUNK_K, at most K_MAX."),
     "EPS": (float, "Epsilon of the RMS norm in norm mode."),
 }
 
@@ -126,10 +130,15 @@ MT_W_BUFS = 4             # W buffers (each has a chunk of each row)
 LOCK_W_PROD, LOCK_W_CONS, LOCK_X_PROD, LOCK_X_CONS, LOCK_Y_PROD, LOCK_Y_CONS, LOCK_XH_PROD, LOCK_XH_CONS = range(8)
 
 
-def make_numbers(config):
-    n = Numbers("mvm", "mvm/iron/mvm_design.py")
+# The knobs of each program: GLU
+PROGRAMS = {"mvm": 0, "mvm_glu": 1}
+
+
+def make_numbers(config, program):
+    n = Numbers(program, f"mvm/iron/{program}_design.py")
     n.load_config(config, CONFIG)
-    n.add("PROGRAM", "mvm", "The name of this program in the package.")
+    n.add("PROGRAM", program, "The name of this program in the package.")
+    n.add("GLU", PROGRAMS[program], "1: a panel is [PANEL_ROWS / 2 gate | PANEL_ROWS / 2 up] rows; y is h = silu(g) u.")
     # The Q4_K chunk (q4nx/q4k_chunk.hpp)
     n.add("PANEL_ROWS", 64, "Rows of a panel and of a chunk (the MMAC lanes).")
     n.add("TILE_K", 32, "k of a group (the MMAC depth).")
@@ -148,9 +157,9 @@ def make_numbers(config):
     assert n.Q_WORDS * 4 == n.TILES * n.Q_GROUP_READS * n.STAGE_BYTES
     # x and y
     n.add("X_WORDS", max(3 * n.D // 2, n.K_MAX // 2),
-          "int32 of the x slot: [h | r | w] in norm mode; else x, sent again to fill the slot.")
+          "int32 of the x slot: [h | r | w] (then h again) in norm mode; else x, sent again to fill the slot.")
     n.add("XH_WORDS", n.D, "int32 of [x | h'] (norm mode).")
-    n.add("Y_WORDS", n.PANEL_ROWS // 2, "int32 of the y of a panel.")
+    n.add("Y_WORDS", n.PANEL_ROWS // (4 if n.GLU else 2), "int32 of the y of a panel.")
     assert n.K_MAX % (2 * n.CHUNK_K) == 0 and n.D % (2 * n.CHUNK_K) == 0
     # RTP buffer of a core (int32): the host writes it for each launch
     n.add("RTP_IDX_CHUNKS", 0, "Index in the RTP buffer: the chunks of a panel (K / CHUNK_K).")
@@ -172,7 +181,7 @@ def make_numbers(config):
     n.add("SHIM_BD_W", (0, 6, 16, 22), "First shim BD of MM2S r (row 0: the x BDs first, then W).")
     n.add("SHIM_BD_Y", 11, "First shim BD of y.")
     n.add("SHIM_BD_XH", 27, "Shim BD of [x | h'].")
-    n.add("MAX_SEGS", 5, "Most segments in a call (the BDs of a channel).")
+    n.add("MAX_SEGS", 5, "Most segments in a call (the BDs of a channel, less the x BDs).")
     return n
 
 
@@ -332,14 +341,14 @@ def design(n):
             pass
 
 
-def main():
+def main(program="mvm"):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", metavar="PATH",
                     default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "config.toml"),
                     help="the model config (TOML); default mvm/config.toml")
     ap.add_argument("--header", metavar="PATH", help="write mvm_params.hpp to PATH, not the design")
     args = ap.parse_args()
-    numbers = make_numbers(args.config)
+    numbers = make_numbers(args.config, program)
     if args.header:
         numbers.write_header(args.header)
     else:

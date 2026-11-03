@@ -4,8 +4,8 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 // A linear layer's middle for one decode token on the NPU (12 cores) against
-// cpux::conv1d_silu, alpha_beta, decay_beta, gdn_recurrence (unscaled) and
-// gated_norm: random qkv row, conv w and state, x, alpha / beta weights,
+// cpux::conv1d_silu, decay_beta, gdn_recurrence (unscaled) and gated_norm, and
+// the a | b projection in the test (cpux::alpha_beta has the 35B's D): random qkv row, conv w and state, x, alpha / beta weights,
 // state S (slab-major), z, ssm_norm. Then a runlist of 16 calls (timed; the
 // states are updated in place by each). The tensors sit in 3 BOs as the
 // engine's arenas (a kernel takes at most 6 arguments). The conv1d app on the
@@ -36,6 +36,9 @@ int main(int argc, char **argv) {
     else if (o == "--iters") iters = std::atoi(argv[i + 1]);
   }
   constexpr int H = LIN_V_HEADS, DKV = LIN_DK * LIN_DV;
+  // x has the D of the package (the config); qwen_model.hpp's D is the 35B's.
+  constexpr int DX = gdn_decode::D;
+  static_assert(gdn_decode::V_HEADS == H && gdn_decode::DK == LIN_DK && gdn_decode::DV == LIN_DV);
   constexpr size_t kStateFloats = (size_t)H * DKV;
   xrt::device device(0);
   npu_utils::npu_app_manager npu(device, package);
@@ -43,7 +46,7 @@ int main(int argc, char **argv) {
   std::mt19937 gen(7);
   std::normal_distribution<float> nd(0, 1);
   // activations: raw | x | z | y; weights: conv_w | ab_w | ssm_norm; cache: conv state | S
-  constexpr size_t kRaw = 0, kX = kRaw + LIN_QKV * 2, kZ = kX + D * 2, kY = kZ + LIN_O * 2, kAct = kY + LIN_O * 2;
+  constexpr size_t kRaw = 0, kX = kRaw + LIN_QKV * 2, kZ = kX + DX * 2, kY = kZ + LIN_O * 2, kAct = kY + LIN_O * 2;
   constexpr size_t kCw = 0, kAbw = kCw + 4 * LIN_QKV * 2, kNw = kAbw + (size_t)H * gdn_decode::ABW_WORDS * 4,
                    kWts = kNw + LIN_DV * 2;
   constexpr size_t kCst = 0, kS = kCst + 3 * LIN_QKV * 2, kCache = kS + kStateFloats * 4;
@@ -53,7 +56,7 @@ int main(int argc, char **argv) {
            *y = (uint16_t *)(pa + kY), *cw = (uint16_t *)(pw + kCw), *nw = (uint16_t *)(pw + kNw),
            *cst = (uint16_t *)(pc + kCst);
   float *S = (float *)(pc + kS);
-  std::vector<uint16_t> alpha((size_t)D * H), beta(alpha.size()), cst0((size_t)3 * LIN_QKV);
+  std::vector<uint16_t> alpha((size_t)DX * H), beta(alpha.size()), cst0((size_t)3 * LIN_QKV);
   std::vector<float> A(H), dt(H), S0(kStateFloats);
   auto fill = [&](uint16_t *b, size_t n, float scale, float bias) {
     for (size_t i = 0; i < n; ++i) b[i] = cpux::to_bf16(bias + scale * nd(gen));
@@ -62,7 +65,7 @@ int main(int argc, char **argv) {
   fill(cw, 4 * LIN_QKV, 0.5f, 0.0f);
   fill(cst, 3 * LIN_QKV, 1.0f, 0.0f);
   std::memcpy(cst0.data(), cst, cst0.size() * 2);
-  fill(x, D, 1.0f, 0.0f);
+  fill(x, DX, 1.0f, 0.0f);
   fill(z, LIN_O, 1.0f, 0.0f);
   fill(nw, LIN_DV, 0.1f, 1.0f);
   for (auto &v : alpha) v = cpux::to_bf16(0.03f * nd(gen));
@@ -112,7 +115,15 @@ int main(int argc, char **argv) {
   std::vector<uint16_t> conv(LIN_QKV), st = cst0, o_ref(LIN_O), y_ref(LIN_O);
   cpux::conv1d_silu(raw, cw, 1, st.data(), conv.data());
   std::vector<float> a(H), b(H), ab((size_t)H * 3);
-  cpux::alpha_beta(x, alpha.data(), beta.data(), 1, a.data(), b.data());
+  for (int k = 0; k < DX; ++k)
+    for (int h = 0; h < H; ++h) {
+      a[h] += cpux::from_bf16(x[k]) * cpux::from_bf16(alpha[(size_t)k * H + h]);
+      b[h] += cpux::from_bf16(x[k]) * cpux::from_bf16(beta[(size_t)k * H + h]);
+    }
+  for (int h = 0; h < H; ++h) {
+    a[h] = cpux::round_to_bf16(a[h]);
+    b[h] = cpux::round_to_bf16(b[h]);
+  }
   cpux::decay_beta(a.data(), b.data(), A.data(), dt.data(), 1, ab.data());
   std::vector<float> S1 = S0;
   cpux::gdn_recurrence(conv.data(), ab.data(), 1, false, S1.data(), o_ref.data());

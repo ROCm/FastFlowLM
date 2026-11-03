@@ -59,10 +59,10 @@ inline uint32_t col_row0(int L, int c) { return (uint32_t)(c * (L / COLS) + std:
 // channel 1: MM2S 0, 1 and S2MM 0 use bank 0, MM2S 2, 3 and S2MM 1 bank 1.
 inline constexpr uint32_t BD_BANK = 16;
 inline constexpr uint32_t BD_Q = 0, BD_Q_NORM = 1, BD_ROPE_Q = 2, BD_Q_OUT = 3;
-inline constexpr uint32_t BD_PARAM = BD_BANK, BD_KV = BD_PARAM + 1; // k heads, then v heads
-inline constexpr uint32_t BD_K_NORM = BD_KV + 2 * KV_HEADS, BD_ROPE_K = BD_K_NORM + 1;
-inline constexpr uint32_t BD_OUT = BD_ROPE_K + 1; // K heads, then V heads
-static_assert(BD_OUT + 2 * KV_HEADS <= 2 * BD_BANK);
+// BD_KV: one BD for the k heads, then the v heads (v follows k in a qkv row).
+inline constexpr uint32_t BD_PARAM = BD_BANK, BD_KV = BD_PARAM + 1, BD_K_NORM = BD_KV + 1;
+inline constexpr uint32_t BD_ROPE_K = BD_K_NORM + 1, BD_OUT = BD_ROPE_K + 1; // K heads, then V heads
+static_assert(BD_OUT + 2 * KV_HEADS <= 2 * BD_BANK && V_AT == K_AT + KV_HEADS * HEAD_DIM);
 
 inline void sequence(npu_utils::npu_sequence &seq, int L, int kv_rows, Bind pos, Bind qkv, Bind norm, Bind rope,
                      Bind q, Bind k, Bind v, bool rope_per_chunk = false) {
@@ -107,11 +107,9 @@ inline void sequence(npu_utils::npu_sequence &seq, int L, int kv_rows, Bind pos,
       continue;
     const shim_channel kin{c, dma_dir::mm2s, SHIM_MM2S_K};
     shim_linear(seq, kin, BD_PARAM, Dtype::i32, pos, 0, PARAM_LEN);
-    // The k heads, then the v heads: n rows of one head each
-    for (int i = 0; i < 2 * KV_HEADS; ++i)
-      shim_copy(seq, kin, BD_KV + i, Dtype::bf16, qkv,
-                r0 * ROW + (i < KV_HEADS ? K_AT : V_AT) + (i % KV_HEADS) * HEAD_DIM, {1, 1, n, HEAD_DIM},
-                {0, 0, ROW, 1});
+    // The k heads, then the v heads: n rows of one head, head by head
+    shim_copy(seq, kin, BD_KV, Dtype::bf16, qkv, r0 * ROW + K_AT, {1, 2 * KV_HEADS, n, HEAD_DIM},
+              {0, HEAD_DIM, ROW, 1});
     shim_linear(seq, ropek_ch(c), BD_K_NORM, Dtype::bf16, norm, HEAD_DIM, HEAD_DIM);
     shim_copy(seq, {c, dma_dir::mm2s, SHIM_MM2S_Q}, BD_Q, Dtype::bf16, qkv, r0 * ROW, {1, 1, n, Q_LEN},
               {0, 0, ROW, 1});

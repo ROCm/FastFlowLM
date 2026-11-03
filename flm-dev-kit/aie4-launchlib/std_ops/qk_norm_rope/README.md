@@ -104,3 +104,14 @@ CPU reference keeps it fp32), as in FLM_Xclbin_AIE4. L = 1024 moves ~20 MB
 (q in / out 16 MB, k, v, rope): ~81 GB/s. An empty call of this app costs
 12.3 us (test_overhead), so L = 1 spends ~10 us on the sequence (the pos ->
 address round trip through core (0, 3) is on its critical path) and the work.
+
+## Other configs (Qwen3.5-4B: KV_HEADS 4, row 10240)
+
+Shim BDs 16..31 (MM2S 2 / 3, S2MM 1) hold param, one k / v input BD (all k
+heads, then all v heads: sizes {2 KV_HEADS, n, HEAD_DIM}), k_norm, k rope and
+2 KV_HEADS output BDs. The test takes its shapes from the op's params.
+
+2026-11-02, `make test CONFIG=FLM_DLL/detail/aie_next/qwen3_5vl_npu/config/qk_norm_rope.toml OP_BLD=...`,
+all PASS (q / k rel L2 0.9-1.5e-3, v exact). us/call: L 1 24-26, L 64 59,
+L 256 108-113, L 1024 360, L 2048 673-678 (pos 0 and 60000). Core 3 does 8
+heads a row (35B: 4), so it is the limit at large L.

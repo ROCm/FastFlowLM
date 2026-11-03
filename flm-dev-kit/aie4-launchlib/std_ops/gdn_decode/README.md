@@ -13,7 +13,8 @@ y        = bf16(rmsnorm_128(o) ssm_norm silu(z_gate))
 Arithmetic: the conv1d app's (fp32 conv, VEXP2 SiLU), decode_block's `gdn.cc` /
 `gdn_stream.hpp` streaming step (loops pipelined, not unrolled: 5.5 KB of
 program) and `ab_finish`, the rms app's gated norm. Model: `cpux::conv1d_silu`,
-`alpha_beta`, `decay_beta`, `gdn_recurrence(scaled = false)`, `gated_norm`.
+`decay_beta`, `gdn_recurrence(scaled = false)`, `gated_norm`, and the a | b
+projection in the test with the D of the config (`cpux::alpha_beta` has D = 2048).
 
 ## Floorplan
 
