@@ -9,10 +9,13 @@
 //===----------------------------------------------------------------------===//
 //
 // `load` copies, for each tile, the PM and DM images, the BDs, the lock values
-// and the start queues of the DMA channels with uC-DMA chains, spread over all
-// 6 uCs by tile (cert::UcSplit::all). A tile always gets the same uC, so its
-// state is in place before its start queues. Barrier rb2 (all uCs) waits for
-// every tile; then uC 0 starts the cores (Core_Control = 1).
+// and the start queues of the DMA channels with uC-DMA chains, spread by tile
+// over the uCs of kLoadSplit (all 6, or the 3 major uCs on Windows). A tile
+// always gets the same uC, so its state is in place before its start queues.
+// Barrier rb2 (the same uCs) waits for every tile; then uC 0 starts the cores.
+//
+// On Windows (cert::kMajorUcsOnly) the reset part uses the major uCs only, so
+// the helpers below are not in rb1. Do not use ucdma on Windows.
 //
 // The PM of the next app is copied by the minor uC of the column of each core
 // (cert::UcSplit::per_column_minor), after rb2, at the same time as the
@@ -93,8 +96,10 @@ private:
     return out;
   }
 
-  /// The uCs of the load: all of them, by tile.
-  static constexpr cert::UcSplit kLoadSplit = cert::UcSplit::all;
+  /// The uCs of the load, by tile: all of them, or the major uCs on Windows
+  /// (same rule as the reset part, kResetSplit).
+  static constexpr cert::UcSplit kLoadSplit =
+      cert::kMajorUcsOnly ? cert::UcSplit::per_column : cert::UcSplit::all;
 
   /// The uCs that copy the PM of the next app: the minor uC of each column.
   /// They have nothing else to do after the reset part, and uC 0 is not one

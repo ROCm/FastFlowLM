@@ -309,19 +309,7 @@ enum class UcSplit {
   per_column,       ///< uC 2*col              (uC 0, 2, 4 for 3 columns)
   per_column_minor, ///< uC 2*col+1            (uC 1, 3, 5 for 3 columns)
   all,              ///< uC 2*col core tiles, uC 2*col+1 mem and shim tiles (6 uCs)
-  pair,             ///< uC 0 core tiles, uC 1 mem and shim tiles, every column (2 uCs)
 };
-
-/// LAUNCH_UCS: how many uCs a kernel uses, 6 (default), 2 or 1. XRT puts one
-/// ert_dpu_data (24 B) per uC with code into every run's command, and the
-/// Windows driver (32.0.20221.4411) fits a chain only while
-/// 120 + 8*n + sum(command bytes) <= 4096: 6 uCs (160 B) fit 23 runs, less than
-/// XRT's 24-run chains; 2 uCs (64 B) fit 55, 1 uC (40 B) 64. Windows builds set it.
-#ifndef LAUNCH_UCS
-#define LAUNCH_UCS 6
-#endif
-static_assert(LAUNCH_UCS == 6 || LAUNCH_UCS == 2 || LAUNCH_UCS == 1, "cert: LAUNCH_UCS must be 6, 2 or 1");
-inline constexpr unsigned kLaunchUcs = LAUNCH_UCS;
 
 // The uC layout. uc_<g> is UcSplit value g, so there is one uc_<g> for each
 // uC: add or remove uc_<g> when kUcCount changes. The masks are uint32_t.
@@ -340,6 +328,14 @@ constexpr std::optional<unsigned> single_uc(UcSplit s) {
 /// and UcSplit::all can be used. Check it with static_assert before you use
 /// them.
 inline constexpr bool kHasMinorUc = kUcPerColumn > 1;
+
+/// Windows: use only the major uC of each column (3 uCs). Each uC with code adds
+/// 24 B to the run command, and 24 runs (one XRT chain) of 6 uCs are too large.
+#ifdef _WIN32
+inline constexpr bool kMajorUcsOnly = true;
+#else
+inline constexpr bool kMajorUcsOnly = false;
+#endif
 
 /// THE rule of UcSplit: the uC that writes the tile (col, kind) under `s`.
 /// Nothing when `s` has no uC for that tile (a column past the device, or no
@@ -369,10 +365,6 @@ constexpr std::optional<unsigned> uc_of_tile(UcSplit s, unsigned col, launch::Ki
   case UcSplit::all:
     if (in_device && kHasMinorUc)
       return kind == launch::Kind::core ? major : minor;
-    return std::nullopt;
-  case UcSplit::pair:
-    if (in_device && kUcCount > 1)
-      return kind == launch::Kind::core ? 0u : 1u;
     return std::nullopt;
   }
   return std::nullopt;

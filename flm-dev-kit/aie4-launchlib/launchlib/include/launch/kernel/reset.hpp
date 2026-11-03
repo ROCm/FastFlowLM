@@ -29,9 +29,9 @@
 //   the stages of one group are merged into one sorted list (`merge`: an
 //   address in one stage only), then cut into blocks of consecutive
 //   registers (`contiguous_runs`; a block of 1 is a single write).
-//   `cert::Writers::spread` splits each group by uC (`cert::UcSplit::all`:
-//   uC 2*col the core tiles, uC 2*col+1 the mem and shim tiles of column
-//   col, all in parallel; UcSplit::uc_<g> and per_column also work). A tile
+//   `cert::Writers::spread` splits each group by uC (`kResetSplit`:
+//   UcSplit::all, uC 2*col the core tiles, uC 2*col+1 the mem and shim tiles
+//   of column col, all in parallel; per_column on Windows). A tile
 //   stays on one uC, so its groups keep their order without a barrier. Every
 //   group is uC-DMA, one chain call per group and uC. A DES_SYNC ends each
 //   call, and the uC-DMA signals a task done only when every write has its
@@ -290,18 +290,14 @@ inline std::vector<RegWrites> reset_groups(const KernelContext &k, const ResetTa
   };
 }
 
-/// The reset's uCs (cert::kLaunchUcs): 6 all (by column), 2 pair (uC 0 the
-/// cores, uC 1 the mem and shim tiles), 1 uC 0 alone.
-inline constexpr cert::UcSplit kResetSplit = cert::kLaunchUcs == 6   ? cert::UcSplit::all
-                                             : cert::kLaunchUcs == 2 ? cert::UcSplit::pair
-                                                                     : cert::UcSplit::uc_0;
-
 /// The reset part: G1, barrier rb0, G2, G3, barrier rb1 (see the top of this
 /// file). It writes the routes and Core_Processor_Bus before the load part:
 /// the packets transport needs them to reach a tile. Each group is cut into
 /// blocks of consecutive registers (`contiguous_runs`) and split over the uCs
 /// by Writers::spread (`s`); the barriers hold every uC of `s` (none for
 /// UcSplit::uc_<g>). ResetScope::none writes nothing.
+inline constexpr cert::UcSplit kResetSplit =
+    cert::kMajorUcsOnly ? cert::UcSplit::per_column : cert::UcSplit::all;
 inline void reset_part(KernelContext &k, ResetScope scope, cert::UcSplit s = kResetSplit) {
   if (scope == ResetScope::none)
     return;

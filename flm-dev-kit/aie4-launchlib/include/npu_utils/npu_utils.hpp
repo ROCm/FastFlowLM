@@ -131,17 +131,9 @@ private:
   std::vector<xrt::runlist> lists_;
 };
 
-#if defined(_WIN32) && (!defined(LAUNCH_UCS) || LAUNCH_UCS == 6)
-/// The Windows driver fits a chain in 4 KiB: 120 + 8*n + the commands' bytes.
-/// With 6 uCs a command is 160 B, so 23 runs fit but not XRT's 24-run chains
-/// ("cmd_size exceeds max", the runlist stays busy). 16 keeps a margin.
-inline constexpr size_t default_max_runs = 16;
-#elif defined(_WIN32)
-/// LAUNCH_UCS 1 or 2: 40 or 64 B commands, XRT's 24-run chains fit, no split.
+/// No limit: XRT cuts a runlist into chains of 24 runs itself. On Windows the
+/// launch library uses 3 uCs (cert::kMajorUcsOnly), so a chain of 24 fits the driver.
 inline constexpr size_t default_max_runs = 1u << 20;
-#else
-inline constexpr size_t default_max_runs = 1u << 20;
-#endif
 
 /// Calls made at run time, each on an app of create_dynamic_app (run as one
 /// xrt::runlist, or a few in order, like npu_runlist).

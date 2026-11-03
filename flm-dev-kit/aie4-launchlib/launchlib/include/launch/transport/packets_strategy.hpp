@@ -14,16 +14,13 @@
 // Core_Control), so each tile starts as soon as its own state is in place.
 //
 // `send` sends a batch of streams (the app, or the PM of the next app):
-//   1. The major uC of each column (per_column: uC 0, 2, 4): a token mask-write on the
-//      trace channel of each column of the batch.
-//   2. At the same time, the minor uC of each column (kBdSplit): ONE
-//      spread call. It writes the shim BDs of the batch, each patched
-//      with the address of the packet buffer: one answer BD per column, one
-//      control BD per stream. Then it pushes them. A push is a copy to a
-//      start queue, so it comes after its BD.
-//   3. A barrier joins all uCs (rb2 app, rb3 next PM).
-// That is LAUNCH_UCS=6 (the default); with 2 or 1 (Windows) the same steps run
-// on uC 0 and 1, or on uC 0 alone (kTokenSplit, kBdSplit, kJoinSplit below).
+//   1. ONE spread call on kSendSplit (the uC of the shim of each column):
+//      a token mask-write on the trace channel of each column of the batch,
+//      then the shim BDs of the batch, each patched with the address of the
+//      packet buffer: one answer BD per column, one control BD per stream.
+//      Then it pushes them. A push is a copy to a start queue, so it comes
+//      after its BD.
+//   2. A barrier on kSendSplit joins the uCs (rb2 app, rb3 next PM).
 // The other inline ops (waits, shim starts) run on uC 0 (kSplit).
 // `load` sends the app, waits for the answer token of each column (every tile
 // is started), then writes the start queues of the shims inline. The shims get
@@ -50,7 +47,6 @@
 
 #pragma once
 
-#include "launch/kernel/reset.hpp"
 #include "launch/rt/packets.hpp"
 #include "launch/transport/strategy.hpp"
 
@@ -182,18 +178,17 @@ private:
 
   // --- both ------------------------------------------------------------------
 
-  /// Send `batch`: the token of each column (per_column: one uC per column),
-  /// and at the same time in one spread call (kBdSplit: the minor uC of each
-  /// column) the answer BD `answer_bd` of each column, a control BD per
-  /// stream, and the pushes of all of them. Then barrier `rb` joins all uCs.
+  /// Send `batch` in one spread call on kSendSplit: the token of each column,
+  /// the answer BD `answer_bd` of each column, a control BD per stream, and
+  /// the pushes of all of them. Then barrier `rb` joins the uCs of kSendSplit.
   void send(KernelContext &k, const std::vector<pkt::PacketStream> &batch, unsigned answer_bd, cert::Barrier rb) {
-    std::vector<cert::Action> tokens;
+    std::vector<cert::Action> ops; // the tokens, then the BDs and pushes
     Copies bds, pushes;
     for (const auto &[col, n] : answers_per_column(batch)) {
       const ShimTile shim(col);
       if (n > pbuf_.answer_words())
         k.fail(std::format("column {}: {} answers > {} words (kAnswerWords)", col, n, pbuf_.answer_words()));
-      tokens.push_back(cert::MaskWrite32{shim.chan(DmaDir::trace_s2mm, 0).ctrl, ShimTile::kTokenMask,
+      ops.push_back(cert::MaskWrite32{shim.chan(DmaDir::trace_s2mm, 0).ctrl, ShimTile::kTokenMask,
                                          ShimTile::token_field(k.run.route_from({shim, Bundle::control32, 0}).id)});
       bds.push_back(pkt::answer_bd(shim, answer_bd, n, packet_arg_));
       pushes.push_back(pkt::answer_push(shim, answer_bd));
@@ -204,10 +199,10 @@ private:
       bds.push_back(pkt::ctrl_bd(stream, id, packet_arg_));
       pushes.push_back(pkt::ctrl_push(stream, id));
     }
-    bds.insert(bds.end(), pushes.begin(), pushes.end());
-    k.w.spread(kTokenSplit, tokens);
-    k.w.spread(kBdSplit, bds);
-    k.w.barrier(rb, kJoinSplit);
+    ops.insert(ops.end(), bds.begin(), bds.end());
+    ops.insert(ops.end(), pushes.begin(), pushes.end());
+    k.w.spread(kSendSplit, ops);
+    k.w.barrier(rb, kSendSplit);
   }
 
   /// Wait for the answer token of each column in `cols`.
@@ -265,27 +260,14 @@ private:
     return out;
   }
 
-  /// The waits and shim starts run on uC 0. The tokens of `send` use
-  /// per_column.
+  /// The waits and shim starts run on uC 0.
   static constexpr cert::UcSplit kSplit = cert::UcSplit::uc_0;
-  /// The uCs of `send` (cert::kLaunchUcs). 6: the tokens on the major uC of
-  /// each column, the shim BDs and pushes on the minor one, a barrier over all.
-  /// 2: tokens on uC 0, BDs on uC 1, a barrier over the two. 1: all on uC 0 in
-  /// order (tokens before the pushes that make the answers), no barrier.
-  static constexpr cert::UcSplit kTokenSplit =
-      cert::kLaunchUcs == 6 ? cert::UcSplit::per_column : cert::UcSplit::uc_0;
-  static constexpr cert::UcSplit kBdSplit = cert::kLaunchUcs == 6   ? cert::UcSplit::per_column_minor
-                                            : cert::kLaunchUcs == 2 ? cert::UcSplit::uc_1
-                                                                    : cert::UcSplit::uc_0;
-  static constexpr cert::UcSplit kJoinSplit = cert::kLaunchUcs == 6   ? cert::UcSplit::all
-                                              : cert::kLaunchUcs == 2 ? cert::UcSplit::pair
-                                                                      : cert::UcSplit::uc_0;
+  /// The tokens, BDs, pushes and barrier of `send`. The same rule as the reset
+  /// part (kResetSplit), so these uCs are in the reset barriers.
+  static constexpr cert::UcSplit kSendSplit =
+      cert::kMajorUcsOnly ? cert::UcSplit::per_column : cert::UcSplit::all;
 
-  static_assert(cert::kHasMinorUc, "packets: the BD writes need a minor uC in each column");
-  static_assert(cert::kLaunchUcs == 1 || !(cert::uc_mask(kBdSplit) & 1u), "packets: the BD uCs must not include uC 0");
-  // The send uCs must be in the barriers of the reset part.
-  static_assert(((cert::uc_mask(kBdSplit) | cert::uc_mask(kTokenSplit)) & ~cert::uc_mask(kResetSplit)) == 0,
-                "packets: the send uCs need the reset barriers");
+  static_assert(cert::kMajorUcsOnly || cert::kHasMinorUc, "packets: UcSplit::all needs a minor uC in each column");
   const unsigned packet_arg_;                   ///< the kernel argument of the packet buffer (ConfigList::packet_arg)
   // TODO: auto increment in packetBuf?
   static constexpr uint32_t kAnswerWords = 256; ///< the area for the answers, at the start of the packet buffer
