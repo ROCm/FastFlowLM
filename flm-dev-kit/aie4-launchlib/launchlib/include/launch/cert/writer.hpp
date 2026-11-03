@@ -316,7 +316,9 @@ enum class UcSplit {
 /// ert_dpu_data (24 B) per uC with code into every run's command, and the
 /// Windows driver (32.0.20221.4411) fits a chain only while
 /// 120 + 8*n + sum(command bytes) <= 4096: 6 uCs (160 B) fit 23 runs, less than
-/// XRT's 24-run chains; 2 uCs (64 B) fit 55, 1 uC (40 B) 64. Windows builds set it.
+/// XRT's 24-run chains; at 2 uCs (64 B) or 1 (40 B) a full chain fits, so a
+/// runlist of any length does (200 runs measured, vadd_vmul_bf16 README). A
+/// rerun kernel has code on 1 uC only. Windows builds set it.
 #ifndef LAUNCH_UCS
 #define LAUNCH_UCS 6
 #endif
