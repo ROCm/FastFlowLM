@@ -71,6 +71,9 @@ struct KernelStats {
   size_t barriers = 0; ///< REMOTE_BARRIER ops (all uCs)
   size_t read32 = 0;   ///< READ_32 ops; write32 also counts WRITE_32_D
   size_t polls = 0;    ///< MASK_POLL_32 ops
+  /// uCs with a job: XRT gives a run one 24 B ert_dpu_data per such uC (a rerun
+  /// is the sequence only, so 1 uC).
+  unsigned ucs = 0;
 };
 
 struct Result {
@@ -101,6 +104,7 @@ inline KernelStats count_ops(const std::string &name, const cert::ProgramSet &s)
   k.name = name;
   for (const cert::Program &p : s.uc) {
     k.jobs += p.jobs.size();
+    k.ucs += p.jobs.empty() ? 0 : 1;
     for (const cert::Job &j : p.jobs)
       for (const cert::Bundle &b : j.bundles)
         for (const cert::Op &op : b.ops)
