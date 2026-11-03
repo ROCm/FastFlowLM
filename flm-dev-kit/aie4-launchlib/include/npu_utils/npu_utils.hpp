@@ -131,10 +131,14 @@ private:
   std::vector<xrt::runlist> lists_;
 };
 
-#ifdef _WIN32
-/// The Windows driver takes at most 16 runs in one chain: 17 fails the submit
-/// with "cmd_size exceeds max" and leaves the runlist busy (measured 2026-10-30).
+#if defined(_WIN32) && (!defined(LAUNCH_UCS) || LAUNCH_UCS == 6)
+/// The Windows driver fits a chain in 4 KiB: 120 + 8*n + the commands' bytes.
+/// With 6 uCs a command is 160 B, so 23 runs fit but not XRT's 24-run chains
+/// ("cmd_size exceeds max", the runlist stays busy). 16 keeps a margin.
 inline constexpr size_t default_max_runs = 16;
+#elif defined(_WIN32)
+/// LAUNCH_UCS 1 or 2: 40 or 64 B commands, XRT's 24-run chains fit, no split.
+inline constexpr size_t default_max_runs = 1u << 20;
 #else
 inline constexpr size_t default_max_runs = 1u << 20;
 #endif

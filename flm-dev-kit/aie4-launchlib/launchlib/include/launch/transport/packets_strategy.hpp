@@ -22,6 +22,8 @@
 //      control BD per stream. Then it pushes them. A push is a copy to a
 //      start queue, so it comes after its BD.
 //   3. A barrier joins all uCs (rb2 app, rb3 next PM).
+// That is LAUNCH_UCS=6 (the default); with 2 or 1 (Windows) the same steps run
+// on uC 0 and 1, or on uC 0 alone (kTokenSplit, kBdSplit, kJoinSplit below).
 // The other inline ops (waits, shim starts) run on uC 0 (kSplit).
 // `load` sends the app, waits for the answer token of each column (every tile
 // is started), then writes the start queues of the shims inline. The shims get
@@ -48,6 +50,7 @@
 
 #pragma once
 
+#include "launch/kernel/reset.hpp"
 #include "launch/rt/packets.hpp"
 #include "launch/transport/strategy.hpp"
 
@@ -202,9 +205,9 @@ private:
       pushes.push_back(pkt::ctrl_push(stream, id));
     }
     bds.insert(bds.end(), pushes.begin(), pushes.end());
-    k.w.spread(cert::UcSplit::per_column, tokens);
+    k.w.spread(kTokenSplit, tokens);
     k.w.spread(kBdSplit, bds);
-    k.w.barrier(rb, cert::UcSplit::all);
+    k.w.barrier(rb, kJoinSplit);
   }
 
   /// Wait for the answer token of each column in `cols`.
@@ -265,14 +268,24 @@ private:
   /// The waits and shim starts run on uC 0. The tokens of `send` use
   /// per_column.
   static constexpr cert::UcSplit kSplit = cert::UcSplit::uc_0;
-  /// The shim BDs and pushes of `send`: the minor uC of each column.
-  static constexpr cert::UcSplit kBdSplit = cert::UcSplit::per_column_minor;
+  /// The uCs of `send` (cert::kLaunchUcs). 6: the tokens on the major uC of
+  /// each column, the shim BDs and pushes on the minor one, a barrier over all.
+  /// 2: tokens on uC 0, BDs on uC 1, a barrier over the two. 1: all on uC 0 in
+  /// order (tokens before the pushes that make the answers), no barrier.
+  static constexpr cert::UcSplit kTokenSplit =
+      cert::kLaunchUcs == 6 ? cert::UcSplit::per_column : cert::UcSplit::uc_0;
+  static constexpr cert::UcSplit kBdSplit = cert::kLaunchUcs == 6   ? cert::UcSplit::per_column_minor
+                                            : cert::kLaunchUcs == 2 ? cert::UcSplit::uc_1
+                                                                    : cert::UcSplit::uc_0;
+  static constexpr cert::UcSplit kJoinSplit = cert::kLaunchUcs == 6   ? cert::UcSplit::all
+                                              : cert::kLaunchUcs == 2 ? cert::UcSplit::pair
+                                                                      : cert::UcSplit::uc_0;
 
   static_assert(cert::kHasMinorUc, "packets: the BD writes need a minor uC in each column");
-  static_assert(!(cert::uc_mask(kBdSplit) & 1u), "packets: the BD uCs must not include uC 0");
-  // The BD uCs must be in the barriers of the reset part.
-  static_assert((cert::uc_mask(kBdSplit) & ~cert::uc_mask(cert::UcSplit::all)) == 0,
-                "packets: the BD uCs need the reset barriers");
+  static_assert(cert::kLaunchUcs == 1 || !(cert::uc_mask(kBdSplit) & 1u), "packets: the BD uCs must not include uC 0");
+  // The send uCs must be in the barriers of the reset part.
+  static_assert(((cert::uc_mask(kBdSplit) | cert::uc_mask(kTokenSplit)) & ~cert::uc_mask(kResetSplit)) == 0,
+                "packets: the send uCs need the reset barriers");
   const unsigned packet_arg_;                   ///< the kernel argument of the packet buffer (ConfigList::packet_arg)
   // TODO: auto increment in packetBuf?
   static constexpr uint32_t kAnswerWords = 256; ///< the area for the answers, at the start of the packet buffer

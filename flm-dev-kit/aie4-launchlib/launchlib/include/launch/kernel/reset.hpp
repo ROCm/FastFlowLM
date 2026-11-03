@@ -290,13 +290,19 @@ inline std::vector<RegWrites> reset_groups(const KernelContext &k, const ResetTa
   };
 }
 
+/// The reset's uCs (cert::kLaunchUcs): 6 all (by column), 2 pair (uC 0 the
+/// cores, uC 1 the mem and shim tiles), 1 uC 0 alone.
+inline constexpr cert::UcSplit kResetSplit = cert::kLaunchUcs == 6   ? cert::UcSplit::all
+                                             : cert::kLaunchUcs == 2 ? cert::UcSplit::pair
+                                                                     : cert::UcSplit::uc_0;
+
 /// The reset part: G1, barrier rb0, G2, G3, barrier rb1 (see the top of this
 /// file). It writes the routes and Core_Processor_Bus before the load part:
 /// the packets transport needs them to reach a tile. Each group is cut into
 /// blocks of consecutive registers (`contiguous_runs`) and split over the uCs
 /// by Writers::spread (`s`); the barriers hold every uC of `s` (none for
 /// UcSplit::uc_<g>). ResetScope::none writes nothing.
-inline void reset_part(KernelContext &k, ResetScope scope, cert::UcSplit s = cert::UcSplit::all) {
+inline void reset_part(KernelContext &k, ResetScope scope, cert::UcSplit s = kResetSplit) {
   if (scope == ResetScope::none)
     return;
   const ResetTargets t = reset_targets(scope, k);
