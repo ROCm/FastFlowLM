@@ -135,6 +135,15 @@ private:
 /// launch library uses 3 uCs (cert::kMajorUcsOnly), so a chain of 24 fits the driver.
 inline constexpr size_t default_max_runs = 1u << 20;
 
+/// Windows: the driver gets XRT's chains of 24 runs as separate submits, and a
+/// warm call at a chain's start hangs at random (wait_tcts, 2026-11-09), so
+/// build() makes every 24th call a chain_start. Linux: no such cut.
+#ifdef _WIN32
+inline constexpr size_t xrt_chain_runs = 24;
+#else
+inline constexpr size_t xrt_chain_runs = 1u << 20;
+#endif
+
 /// Calls made at run time, each on an app of create_dynamic_app (run as one
 /// xrt::runlist, or a few in order, like npu_runlist).
 class npu_dynamic_list {
@@ -205,9 +214,9 @@ public:
           ++ahead;
         const std::string upcoming = ahead < calls.size() ? apps_[calls[ahead].app].meta->program : "";
         launch::Config config;
-        // a call that opens an xrt::runlist (every max_runs_-th: a separate submit) starts the chain
-        // again: a warm call there timed out on Windows (2026-11-02, decode at the chunk starts)
-        if (index % max_runs_ == 0) {
+        // a call that opens a submit (an xrt::runlist, every max_runs_-th, or XRT's chain, every
+        // xrt_chain_runs-th) starts the chain again: a warm call there times out on Windows
+        if (index % max_runs_ == 0 || index % xrt_chain_runs == 0) {
           config = upcoming.empty() ? launch::cold(program) : launch::chain_start({program, 0}, {upcoming, 1});
           resident[0] = program;
           resident[1] = upcoming;
