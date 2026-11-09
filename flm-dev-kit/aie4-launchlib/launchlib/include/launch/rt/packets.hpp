@@ -195,7 +195,7 @@ private:
 inline cert::DmaSyncCopy ctrl_bd(const PacketStream &s, unsigned bd_id, unsigned arg) {
   const Port &src = s.request().src;
   ShimTransfer x;
-  x.sizes = {1, 1, 1, (uint32_t)s.words().size()};
+  x.sizes = {1, 1, 1, 1, (uint32_t)s.words().size()};
   x.offset_elements = s.offset();
   x.packet_id = s.request().id;
   const ShimBdWords bw = build_shim_bd(x);
@@ -210,7 +210,7 @@ inline cert::DmaSyncCopy ctrl_push(const PacketStream &s, unsigned bd_id) {
 /// the packet buffer. Its push asks for a task-complete token (bit 31).
 inline cert::DmaSyncCopy answer_bd(const ShimTile &shim, unsigned bd_id, uint32_t n_words, unsigned arg) {
   ShimTransfer x;
-  x.sizes = {1, 1, 1, n_words};
+  x.sizes = {1, 1, 1, 1, n_words};
   const ShimBdWords bw = build_shim_bd(x);
   return {shim.bd_addr(DmaDir::trace_s2mm, 0, bd_id), {bw.begin(), bw.end()}, arg};
 }

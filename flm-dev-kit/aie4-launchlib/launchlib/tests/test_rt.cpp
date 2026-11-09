@@ -68,7 +68,7 @@ static std::vector<uint32_t> bd_of(const Package &m, Arg mem, uint32_t elements)
   cert::Writers w("t");
   Rt rt(w, m);
   rt.npu_dma_memcpy_nd(
-      {.metadata = A_0, .bd_id = 0, .mem = mem, .sizes = {1, 1, 1, elements}, .strides = {0, 0, 0, 1}});
+      {.metadata = A_0, .bd_id = 0, .mem = mem, .sizes = {1, 1, 1, 1, elements}, .strides = {0, 0, 0, 0, 1}});
   const cert::Program p = w.finish().uc[0];
   for (const cert::Job &j : p.jobs)
     for (const cert::Bundle &b : j.bundles)
@@ -80,8 +80,8 @@ static std::vector<uint32_t> bd_of(const Package &m, Arg mem, uint32_t elements)
 
 static std::vector<uint32_t> expect(uint32_t elements, uint32_t element_bytes) {
   ShimTransfer t;
-  t.sizes = {1, 1, 1, elements};
-  t.strides = {0, 0, 0, 1};
+  t.sizes = {1, 1, 1, 1, elements};
+  t.strides = {0, 0, 0, 0, 1};
   t.element_bits = 8 * element_bytes;
   const ShimBdWords w = build_shim_bd(t);
   return std::vector<uint32_t>(w.begin(), w.end());
@@ -113,21 +113,26 @@ int main() {
     try { detail::check_data_channel({0, DmaDir::mm2s, 0}, "t"); } catch (const std::exception &) { threw = true; }
     CHECK(!threw, "mm2s is a data channel");
 
-    // memcpy_bd_words: offset = sum(offsets[d] * strides[d]); stride 0 on dim 3 counts as 1.
+    // memcpy_bd_words: offset = sum(offsets[d] * strides[d]); stride 0 on dim 4 (D0) counts as 1.
     Memcpy m{.metadata = {0, DmaDir::mm2s, 0}, .mem = {0, 2}};
-    m.offsets = {2, 2, 3, 6}; // bf16: the byte offset must be a whole word
-    m.sizes = {4, 3, 2, 2};
-    m.strides = {2, 8, 64, 0};
+    m.offsets = {0, 2, 2, 3, 6}; // bf16: the byte offset must be a whole word
+    m.sizes = {1, 4, 3, 2, 2};
+    m.strides = {0, 2, 8, 64, 0};
     ShimTransfer t;
     t.sizes = m.sizes;
     t.strides = m.strides;
     t.element_bits = 16;
     t.offset_elements = 2 * 2 + 2 * 8 + 3 * 64 + 6;
-    CHECK(detail::memcpy_bd_words(m) == build_shim_bd(t), "memcpy BD: offset, stride 0 on dim 3");
-    m.strides[3] = 512;
+    CHECK(detail::memcpy_bd_words(m) == build_shim_bd(t), "memcpy BD: offset, stride 0 on D0");
+    m.strides[4] = 512;
     t.strides = m.strides;
     t.offset_elements = 2 * 2 + 2 * 8 + 3 * 64 + 6 * 512;
-    CHECK(detail::memcpy_bd_words(m) == build_shim_bd(t), "memcpy BD: offset, stride on dim 3");
+    CHECK(detail::memcpy_bd_words(m) == build_shim_bd(t), "memcpy BD: offset, stride on D0");
+    m.offsets[0] = 3;
+    m.strides[0] = 4096;
+    t.strides = m.strides;
+    t.offset_elements += 3 * 4096;
+    CHECK(detail::memcpy_bd_words(m) == build_shim_bd(t), "memcpy BD: offset on the iteration");
     threw = false;
     m.mem = {0, 0};
     try { detail::memcpy_bd_words(m); } catch (const std::invalid_argument &) { threw = true; }
@@ -137,16 +142,194 @@ int main() {
     // the BD counts 32-bit words (getHardwareStridesWraps of mlir-aie).
     ShimTransfer h, f;
     h.element_bits = 16;
-    h.sizes = {1, 3, 2, 128}; // 3 rows of 2 copies of 128 bf16, rows 1024 bf16 apart
-    h.strides = {0, 1024, 0, 1};
-    f.sizes = {1, 3, 2, 64};
-    f.strides = {0, 512, 0, 1};
+    h.sizes = {1, 1, 3, 2, 128}; // 3 rows of 2 copies of 128 bf16, rows 1024 bf16 apart
+    h.strides = {0, 0, 1024, 0, 1};
+    f.sizes = {1, 1, 3, 2, 64};
+    f.strides = {0, 0, 512, 0, 1};
     CHECK(build_shim_bd(h) == build_shim_bd(f), "bf16 BD: D0 wrap and steps in words");
     CHECK(build_shim_bd(h)[4] == 64u << 19, "bf16 BD: D0 wrap of 128 bf16 is 64 words");
     threw = false;
-    h.sizes[3] = 127;
+    h.sizes[4] = 127;
     try { build_shim_bd(h); } catch (const std::invalid_argument &) { threw = true; }
     CHECK(threw, "bf16 BD: an odd D0 size is not whole words");
+
+    // The iteration (index 0): with a stride, word 7 has Iteration_Wrap = n - 1 [27:22] and
+    // Iteration_Stepsize in words [21:0]. The buffer length counts one run.
+    ShimTransfer it;
+    it.sizes = {4, 1, 1, 2, 64};
+    it.strides = {1024, 0, 0, 256, 1};
+    ShimTransfer one = it;
+    one.sizes[0] = 1;
+    one.strides[0] = 0;
+    const ShimBdWords wi = build_shim_bd(it), wo = build_shim_bd(one);
+    CHECK(wi[7] == (3u << 22 | 1024u), "iteration: word 7 = wrap 3, step 1024 words (got %#x)", wi[7]);
+    CHECK(wi[2] == wo[2] && wo[7] == 0, "iteration: same buffer length as one run, word 7 is 0 for one run");
+    it.strides[0] = 0;
+    CHECK(build_shim_bd(it)[7] == 3u << 22, "iteration stride 0: word 7 = wrap 3, step 0");
+    it.sizes[0] = 64;
+    it.strides[0] = 1024;
+    CHECK(build_shim_bd(it)[7] == (63u << 22 | 1024u), "iteration 64 fits Iteration_Wrap");
+    threw = false;
+    it.sizes[0] = 65;
+    try { build_shim_bd(it); } catch (const std::invalid_argument &) { threw = true; }
+    CHECK(threw, "iteration 65 does not fit Iteration_Wrap");
+    threw = false;
+    it.sizes = {1, 1, 1, 2, 0};
+    try { build_shim_bd(it); } catch (const std::invalid_argument &) { threw = true; }
+    CHECK(threw, "innermost size 0 (a 4-entry init) is rejected");
+
+    // AxiAttr (rt/axi.hpp): Data_Reuse word 6 [23:22], AxCache word 7 [31:28], IO_Coherence word 8 [9].
+    // Each field changes only its own bits; the default is the reset value (0), so a BD is as before.
+    ShimTransfer ax;
+    ax.sizes = {4, 1, 3, 2, 64}; // every other field of words 6..8 is in use
+    ax.strides = {1024, 0, 512, 256, 1};
+    ax.packet_id = 5;
+    const ShimBdWords base = build_shim_bd(ax);
+    // Golden words, worked out by hand from the word layout (not from build_shim_bd): the default
+    // AxiAttr must give the BD of before this feature existed.
+    //   w2 = 3*2*64 words; w3 = burst 512 (3<<24) | D1 wrap 2 <<12 | D2 wrap 3; w4 = D0 wrap 64 <<19;
+    //   w5 = packet (1<<31) | D1 step 256; w6 = D2 step 512; w7 = iteration wrap 3 <<22 | step 1024;
+    //   w8 = packet id 5.
+    CHECK((base == ShimBdWords{0, 0, 384, 0x03002003, 0x02000000, 0x80000100, 0x200, 0x00C00400, 5}),
+          "golden BD of the default AxiAttr (strided, iteration, packet)");
+    {
+      ShimTransfer lin; // one linear transfer of 64 fp32: only the length and the burst
+      lin.sizes = {1, 1, 1, 1, 64};
+      lin.strides = {0, 0, 0, 0, 1};
+      CHECK((build_shim_bd(lin) == ShimBdWords{0, 0, 64, 0x03000000, 0, 0, 0, 0, 0}),
+            "golden BD of the default AxiAttr (linear)");
+      lin.axi = {.cache = AxCache::normal_non_cacheable, .reuse = DataReuse::last_use,
+                 .coherence = IoCoherence::non_coherent};
+      CHECK((build_shim_bd(lin) == ShimBdWords{0, 0, 64, 0x03000000, 0, 0, 3u << 22, 2u << 28, 1u << 9}),
+            "golden BD of a linear transfer with all three flags");
+    }
+    {
+      // The neighbours of the flags at their maximum: the flags must not touch them, and they not the flags.
+      ShimTransfer mx;
+      mx.sizes = {64, 2, 2, 2, 64};
+      mx.strides = {0x3fffff, 0x3fffff, 0x3fffff, 0x3fffff, 1};
+      mx.axi = {.cache = static_cast<AxCache>(0xf), .reuse = DataReuse::last_use,
+                .coherence = IoCoherence::non_coherent};
+      const ShimBdWords w = build_shim_bd(mx);
+      CHECK(w[6] == (0x3fffffu | 3u << 22) && w[7] == (63u << 22 | 0x3fffffu | 0xfu << 28) &&
+                w[8] == (0x3fffffu << 10 | 1u << 9),
+            "flags next to the largest steps: %#x %#x %#x", w[6], w[7], w[8]);
+    }
+    CHECK(AxiAttr{}.cache == AxCache::device && AxiAttr{}.reuse == DataReuse::regular &&
+              AxiAttr{}.coherence == IoCoherence::coherent,
+          "AxiAttr default is the reset value of the three fields");
+    CHECK((base[6] >> 22 & 3) == 0 && (base[7] >> 28) == 0 && (base[8] >> 9 & 1) == 0,
+          "default AxiAttr: the flag bits are 0");
+    for (DataReuse r : {DataReuse::non_temporal, DataReuse::high_temporal, DataReuse::last_use}) {
+      ShimTransfer x = ax;
+      x.axi.reuse = r;
+      const ShimBdWords w = build_shim_bd(x);
+      CHECK(w[6] == (base[6] | (uint32_t)r << 22), "Data_Reuse %u: word 6 [23:22]", (unsigned)r);
+      CHECK(w[0] == base[0] && w[1] == base[1] && w[2] == base[2] && w[3] == base[3] && w[4] == base[4] &&
+                w[5] == base[5] && w[7] == base[7] && w[8] == base[8],
+            "Data_Reuse %u: the other words do not change", (unsigned)r);
+    }
+    for (uint32_t c : {0x0u, 0x1u, 0x2u, 0x3u, 0x6u, 0x7u, 0xau, 0xbu, 0xeu, 0xfu}) {
+      ShimTransfer x = ax;
+      x.axi.cache = static_cast<AxCache>(c);
+      const ShimBdWords w = build_shim_bd(x);
+      CHECK(w[7] == (base[7] | c << 28), "AxCache %#x: word 7 [31:28] (iteration fields stay)", c);
+      CHECK(w[6] == base[6] && w[8] == base[8] && w[3] == base[3], "AxCache %#x: the other words do not change", c);
+    }
+    {
+      ShimTransfer x = ax;
+      x.axi.coherence = IoCoherence::non_coherent;
+      const ShimBdWords w = build_shim_bd(x);
+      CHECK(w[8] == (base[8] | 1u << 9), "IO_Coherence non_coherent: word 8 bit 9 (D3 step, packet id stay)");
+      CHECK(w[6] == base[6] && w[7] == base[7], "IO_Coherence: the other words do not change");
+    }
+    {
+      ShimTransfer x = ax;
+      x.axi = {.cache = AxCache::normal_non_cacheable, .reuse = DataReuse::last_use,
+               .coherence = IoCoherence::non_coherent};
+      const ShimBdWords w = build_shim_bd(x);
+      CHECK(w[6] == (base[6] | 3u << 22) && w[7] == (base[7] | 2u << 28) && w[8] == (base[8] | 1u << 9),
+            "all three flags together");
+    }
+    for (uint32_t bad : {0x10u, 0x4u, 0x8u, 0xcu, 0xdu, 0x5u}) { // > 4 bits, or allocate without modifiable
+      ShimTransfer x = ax;
+      x.axi.cache = static_cast<AxCache>(bad);
+      threw = false;
+      try { build_shim_bd(x); } catch (const std::invalid_argument &) { threw = true; }
+      CHECK(threw, "AxCache %#x is rejected", bad);
+    }
+    throws<std::invalid_argument>("AxCache 0x10", [] { check_axi({.cache = static_cast<AxCache>(0x10)}); }, "4 bits");
+    throws<std::invalid_argument>("AxCache 0x4", [] { check_axi({.cache = static_cast<AxCache>(0x4)}); },
+                                  "need the modifiable bit");
+    throws<std::invalid_argument>("Data_Reuse 4", [] { check_axi({.reuse = static_cast<DataReuse>(4)}); }, "Data_Reuse");
+    throws<std::invalid_argument>("IO_Coherence 2", [] { check_axi({.coherence = static_cast<IoCoherence>(2)}); },
+                                  "IO_Coherence");
+    {
+      ShimTransfer x = ax;
+      x.axi.reuse = static_cast<DataReuse>(4);
+      threw = false;
+      try { build_shim_bd(x); } catch (const std::invalid_argument &) { threw = true; }
+      CHECK(threw, "Data_Reuse 4 is rejected");
+      x = ax;
+      x.axi.coherence = static_cast<IoCoherence>(2);
+      threw = false;
+      try { build_shim_bd(x); } catch (const std::invalid_argument &) { threw = true; }
+      CHECK(threw, "IO_Coherence 2 is rejected");
+    }
+    {
+      // Memcpy carries the flags to the BD: memcpy_bd_words = build_shim_bd with the same axi.
+      Memcpy m{.metadata = {0, DmaDir::mm2s, 0}, .mem = {0, 4}};
+      m.sizes = {1, 1, 1, 1, 64};
+      m.strides = {0, 0, 0, 0, 1};
+      const ShimBdWords plain = detail::memcpy_bd_words(m);
+      m.axi = {.cache = AxCache::normal_non_cacheable, .reuse = DataReuse::non_temporal,
+               .coherence = IoCoherence::non_coherent};
+      ShimTransfer t;
+      t.sizes = m.sizes;
+      t.strides = m.strides;
+      t.axi = m.axi;
+      CHECK(detail::memcpy_bd_words(m) == build_shim_bd(t), "memcpy BD: axi reaches the BD words");
+      CHECK(detail::memcpy_bd_words(m) != plain, "memcpy BD: axi changes the words");
+      CHECK(plain == build_shim_bd(ShimTransfer{.sizes = m.sizes, .strides = m.strides}),
+            "memcpy BD: the default axi leaves the words as before");
+    }
+    {
+      // Memcpy::burst_bytes reaches word 3 [25:24]: 64 -> 0, 128 -> 1, 256 -> 2, 512 -> 3 (the default).
+      Memcpy m{.metadata = {0, DmaDir::mm2s, 0}, .mem = {0, 4}};
+      m.sizes = {1, 1, 1, 1, 64};
+      m.strides = {0, 0, 0, 0, 1};
+      const ShimBdWords def = detail::memcpy_bd_words(m);
+      CHECK((def[3] >> 24 & 3) == 3, "memcpy BD: the default burst is 512 B (encoding 3)");
+      uint32_t enc = 0;
+      for (uint32_t b : {64u, 128u, 256u, 512u}) {
+        m.burst_bytes = b;
+        const ShimBdWords w = detail::memcpy_bd_words(m);
+        CHECK((w[3] >> 24 & 3) == enc, "memcpy BD: burst %u B -> encoding %u", b, enc);
+        for (int i : {0, 1, 2, 4, 5, 6, 7, 8})
+          CHECK(w[i] == def[i], "memcpy BD: burst %u B leaves word %d unchanged", b, i);
+        CHECK((w[3] & ~(3u << 24)) == (def[3] & ~(3u << 24)), "memcpy BD: burst %u B changes only word 3 [25:24]", b);
+        ++enc;
+      }
+      for (uint32_t bad : {0u, 32u, 100u, 192u, 1024u}) {
+        m.burst_bytes = bad;
+        throws<std::invalid_argument>("memcpy BD: a burst that is not 64, 128, 256 or 512", [&] { detail::memcpy_bd_words(m); },
+                                      "burst");
+      }
+      // The member order keeps older calls: a call with .axi last, with and without .burst_bytes, compiles.
+      const Memcpy o1{.metadata = {0, DmaDir::mm2s, 0}, .mem = {0, 4}, .packet_id = 1, .axi = {.reuse = DataReuse::last_use}};
+      const Memcpy o2{.metadata = {0, DmaDir::mm2s, 0}, .mem = {0, 4}, .packet_id = 1, .burst_bytes = 64, .axi = {}};
+      CHECK(o1.burst_bytes == 512 && o2.burst_bytes == 64, "Memcpy: burst_bytes defaults to 512");
+    }
+    {
+      // An offset of 4 GiB or more does not fit BD word 1: rejected, not wrapped.
+      Memcpy m{.metadata = {0, DmaDir::mm2s, 0}, .mem = {0, 4}};
+      m.sizes = {1, 1, 1, 1, 64};
+      m.strides = {0, 0, 0, 0, 1};
+      m.offsets = {0, 0, 0, 0, 0xffffffffu};
+      throws<std::invalid_argument>("memcpy BD: offset of 4 GiB - 4 B in elements is 16 GiB", [&] { detail::memcpy_bd_words(m); });
+      m.offsets = {0, 0, 0, 0, (1u << 30) - 1};
+      CHECK(detail::memcpy_bd_words(m)[1] == 0xfffffffcu, "memcpy BD: the largest offset that fits is kept (word 1)");
+    }
   }
 
   // The manifest.
@@ -293,8 +476,8 @@ int main() {
   CHECK(at([](Rt &rt) { rt.npu_dma_wait(A_0); }).waits == wt(0, 6, 1), "wait on MM2S 0");
   // The token: its packet id is the one of the route Control32:0 of the shim -> Controller32 (9), in bits
   // 12:8 of the channel control.
-  const auto token = [](Rt &rt) { rt.npu_dma_memcpy_nd({.metadata = C_0, .mem = Arg{0, 4}, .sizes = {1, 1, 1, 4},
-                                                         .strides = {0, 0, 0, 1}, .issue_token = true}); };
+  const auto token = [](Rt &rt) { rt.npu_dma_memcpy_nd({.metadata = C_0, .mem = Arg{0, 4}, .sizes = {1, 1, 1, 1, 4},
+                                                         .strides = {0, 0, 0, 0, 1}, .issue_token = true}); };
   CHECK(at(token).masks == wr(ShimTile(0).chan(DmaDir::s2mm, 0).ctrl, 9u << 8), "the token id of the manifest");
   throws<std::runtime_error>("token on a shim without a token route",
                              [&] { run(package("design t\ncore 0 2\n"), token); },
@@ -319,7 +502,7 @@ int main() {
           rt.npu_dma_memcpy_nd({.metadata = A_0, .mem = Arg{0, 4}, .issue_token = true, .push = false});
         });
       },
-      "issue_token needs push");
+      "need push");
   {
     const uint32_t bd = ShimTile(0).bd_addr(DmaDir::mm2s, 0, 3);
     CHECK(bd == 0x00018090u, "BD 3 of shim MM2S 0 at 0x18090 (got %#x)", bd);
@@ -394,6 +577,24 @@ int main() {
   }
   CHECK(at([](Rt &rt) { rt.npu_push_bd(A_0, 3); }).writes == wr(ShimTile(0).chan(DmaDir::mm2s, 0).queue, 3),
         "npu_push_bd writes the BD id to the queue");
+  CHECK(at([](Rt &rt) { rt.npu_push_bd(A_0, 3, false, 7); }).writes ==
+            wr(ShimTile(0).chan(DmaDir::mm2s, 0).queue, 3 | 7u << 16),
+        "npu_push_bd: repeat_count in bits 27:16 of the queue word");
+  CHECK(at([](Rt &rt) {
+          rt.npu_dma_memcpy_nd({.metadata = A_0, .bd_id = 3, .mem = Arg{0, 4}, .sizes = {5, 1, 1, 1, 8},
+                                .strides = {64, 0, 0, 0, 1}});
+        }).writes == wr(ShimTile(0).chan(DmaDir::mm2s, 0).queue, 3),
+        "npu_dma_memcpy_nd: the iteration size does not change the repeat count");
+  CHECK(at([](Rt &rt) {
+          rt.npu_dma_memcpy_nd({.metadata = A_0, .bd_id = 3, .mem = Arg{0, 4}, .sizes = {1, 1, 1, 1, 8},
+                                .strides = {0, 0, 0, 0, 1}, .repeat_count = 4});
+        }).writes == wr(ShimTile(0).chan(DmaDir::mm2s, 0).queue, 3 | 4u << 16),
+        "npu_dma_memcpy_nd: repeat_count 4 in the queue word");
+  throws<std::invalid_argument>("repeat_count without push", [&] {
+    at([](Rt &rt) { rt.npu_dma_memcpy_nd({.metadata = A_0, .bd_id = 3, .mem = Arg{0, 4}, .repeat_count = 1, .push = false}); });
+  }, "need push");
+  throws<std::invalid_argument>("repeat_count 4096", [&] { at([](Rt &rt) { rt.npu_push_bd(A_0, 3, false, 4096); }); },
+                                "more than 4095");
   // npu_uc_bundle: the ops in one Bundle, in order.
   {
     cert::Writers w("t");

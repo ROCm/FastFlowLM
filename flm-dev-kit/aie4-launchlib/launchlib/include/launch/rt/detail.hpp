@@ -8,8 +8,8 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// NOT PART OF THE API. The helpers that `Rt` (rt.hpp) uses to make its calls.
-// A runtime sequence does not call them. They are in `launch::detail` (as in
+// NOT PART OF THE API. The helpers that `Rt` (rt.hpp) uses to make its calls
+// (token_uc also by the packets transport). A runtime sequence does not call them. They are in `launch::detail` (as in
 // regs.hpp, elf.hpp, verify.hpp) and may change at any time.
 //
 // Why a file and not private members of Rt: they use no state of Rt (no
@@ -24,6 +24,8 @@
 
 #pragma once
 
+#include "launch/cert/writer.hpp"
+#include "launch/formats/package.hpp"
 #include "launch/hw/regs.hpp"
 #include "launch/hw/tile.hpp"
 #include "launch/rt/shimbd.hpp"
@@ -35,6 +37,12 @@
 #include <string>
 
 namespace launch::detail {
+
+/// The uC that gets the task-complete tokens of the shim of column `col`: the
+/// major uC of the token column (verified 2026-11-09, mvm HW run). Throws if no route.
+inline unsigned token_uc(const Package &p, int col) {
+  return *cert::uc_of_tile(cert::UcSplit::per_column, (unsigned)p.token_column(col), Kind::shim);
+}
 
 /// "shim channel {column 0, mm2s 1}", for error messages.
 inline std::string describe(const ShimChannel &a) {
@@ -52,7 +60,7 @@ inline void check_data_channel(const ShimChannel &a, const char *call, const cha
 /// The 9 shim BD words of `c` (npu_dma_memcpy_nd). Throws if the element size
 /// is not a size in bytes.
 /// The offset in elements is sum(offsets[d] * strides[d]), but a stride 0 on
-/// dimension 3 counts as 1 (dimension 3 is then a plain offset).
+/// the innermost dimension (index 4) counts as 1 (it is then a plain offset).
 inline ShimBdWords memcpy_bd_words(const Memcpy &c) {
   if (c.mem.elem_bytes == 0 || c.mem.elem_bytes > UINT32_MAX / 8)
     throw std::invalid_argument(std::format("npu_dma_memcpy_nd: Arg{{{}, {}}}: the element size is not a size in bytes",
@@ -61,9 +69,14 @@ inline ShimBdWords memcpy_bd_words(const Memcpy &c) {
   t.sizes = c.sizes;
   t.strides = c.strides;
   t.element_bits = 8 * c.mem.elem_bytes; // ShimTransfer counts bits
+  t.packet_id = c.packet_id;
+  t.burst_bytes = c.burst_bytes;
+  t.axi = c.axi;
   uint64_t off = 0;
-  for (int d = 0; d < 4; ++d)
-    off += (uint64_t)c.offsets[d] * (d == 3 && !c.strides[3] ? 1u : c.strides[d]);
+  for (int d = 0; d < 5; ++d)
+    off += (uint64_t)c.offsets[d] * (d == 4 && !c.strides[4] ? 1u : c.strides[d]);
+  if (off > UINT32_MAX)
+    throw std::invalid_argument(std::format("npu_dma_memcpy_nd: the offset of {} elements is more than 32 bits", off));
   t.offset_elements = (uint32_t)off;
   return build_shim_bd(t);
 }

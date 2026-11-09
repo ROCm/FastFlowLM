@@ -317,11 +317,12 @@ static_assert(kUcCount >= 1 && kUcCount <= 32 && kUcCount % launch::hw::kCols ==
               "cert: kUcCount must be 1..32 and the same number of uCs in each column");
 static_assert((unsigned)UcSplit::per_column == kUcCount, "cert: UcSplit needs exactly one uc_<g> for each uC");
 
-/// The uC g of a UcSplit::uc_<g>; nothing for a split by tile.
-constexpr std::optional<unsigned> single_uc(UcSplit s) {
-  if ((unsigned)s < kUcCount)
-    return (unsigned)s;
-  return std::nullopt;
+/// The UcSplit::uc_<g> of uC `g`. Throws when there is no uC g.
+/// Example: uc(2 * col) is the major uC of column col.
+inline UcSplit uc(unsigned g) {
+  if (g >= kUcCount)
+    throw std::invalid_argument(std::format("cert: no uC {} (0..{})", g, kUcCount - 1));
+  return (UcSplit)g;
 }
 
 /// True when each column has a second (minor) uC, so UcSplit::per_column_minor
@@ -407,6 +408,14 @@ public:
     uint32_t mask = uc_mask(s);
     for (unsigned g = 0; g < kUcCount; ++g)
       mask |= (uint32_t)extra[g] << g;
+    barrier(id, mask);
+  }
+
+  /// REMOTE_BARRIER $rb<id>, mask on each uC of `mask` (bit G = uC G).
+  /// Less than 2 uCs: nothing. Throws for a bit past the last uC.
+  void barrier(Barrier id, uint32_t mask) {
+    if (mask >> kUcCount)
+      throw std::invalid_argument(std::format("cert: barrier mask {:#x} sets a bit past uC {}", mask, kUcCount - 1));
     if (std::popcount(mask) < 2)
       return;
     for (unsigned g = 0; g < kUcCount; ++g)
@@ -445,11 +454,11 @@ public:
   /// Example: bundle(UcSplit::uc_2, {Read32{0, a}, Write32D{b, 0}}) puts both
   /// on uC 2.
   void bundle(UcSplit uc, const std::vector<Action> &actions) {
-    const std::optional<unsigned> g = single_uc(uc);
-    if (!g)
-      throw std::invalid_argument(std::format("cert: bundle needs one uC (UcSplit::uc_<g>), not split {}", (int)uc));
+    const unsigned g = (unsigned)uc;
+    if (g >= kUcCount)
+      throw std::invalid_argument(std::format("cert: bundle needs one uC (UcSplit::uc_<g>), not split {}", g));
     if (!actions.empty())
-      w_[*g].bundle(actions);
+      w_[g].bundle(actions);
   }
 
   /// Return the programs (no empty job).
