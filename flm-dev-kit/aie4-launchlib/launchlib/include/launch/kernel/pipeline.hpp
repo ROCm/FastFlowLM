@@ -127,6 +127,11 @@ public:
       run_sequence(k, out);
     if (next_pm)
       transport_.wait_next_pm(k);
+    // Windows: every kernel has code on the same uCs. After 3+ reruns (code on
+    // uC 0 only) in a row, a later run's job never reached uCs 2 and 4: uC 0
+    // hung at its first barrier (2026-11-09, vadd_vmul_bf16 mix3, "aaaam" x10).
+    if (cert::kMajorUcsOnly && c.kind() == Config::Kind::rerun)
+      w.barrier(cert::Barrier::rb0, cert::UcSplit::per_column);
 
     out.program = w.finish();
     return out;
