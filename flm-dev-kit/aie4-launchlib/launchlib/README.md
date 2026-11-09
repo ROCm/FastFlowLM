@@ -118,6 +118,7 @@ flowchart TD
   rt --> shimbd[rt/shimbd.hpp]
   pk --> bd
   pk --> shimbd
+  shimbd --> axi[rt/axi.hpp]
   bd --> cdo[formats/cdo.hpp]
   bd --> img[formats/image.hpp]
   bd --> man[formats/manifest.hpp]
@@ -146,6 +147,7 @@ flowchart TD
 | `rt/packets.hpp` | Packets | Control word, `PacketStream`, `PacketBuf` (answer area, then the streams), control BD, answer BD. |
 | `rt/rt.hpp` | Runtime sequence | Class `Rt` (the calls of `aiex.py`), `Arg`, `Memcpy`, `SequenceFn`, `SequenceMap`. The library has no runtime sequence. The host program has them. |
 | `rt/shimbd.hpp` | Runtime sequence | The 9 words of a shim data BD (`build_shim_bd`). Used by `Rt` and by `packets.hpp`. |
+| `rt/axi.hpp` | Runtime sequence | `AxiAttr` = `AxCache`, `DataReuse`, `IoCoherence`: the AXI hints of the DDR access of a shim BD (words 7, 6, 8). `Memcpy::axi` and `ShimTransfer::axi` hold it; the default is the reset value (0), so a BD is as before. `Memcpy::burst_bytes` (64, 128, 256 or 512; default 512) sets the burst length of the BD (word 3). `check_axi` rejects an illegal value. KeyIdx and AxUSER[40:37] (word 0) are not exposed. |
 | `formats/package.hpp` | Loader | `read_file`, `TileInit`, `CoreState`, `MemState`, `ShimState`, `Package`, `for_each_init()`, `assemble_package()`, `load_package()`. This is the only file in `formats/` that reads files or classifies registers. A `Package` holds the facts of each tile, by value: its init writes sorted by class, and for a core or mem tile its control plan, named buffers and named locks. A core tile also has its program (the images of both banks). The header comment gives the reasons for the sort. |
 | `formats/cdo.hpp` | Parser | `init.cdo` -> `CdoWrite`. |
 | `formats/image.hpp` | Parser | `.img` -> `Image`. The library has no ELF reader. `make_package.py` reads the core ELFs. |

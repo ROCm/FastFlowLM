@@ -21,9 +21,11 @@
 //      Then it pushes them. A push is a copy to a start queue, so it comes
 //      after its BD.
 //   2. A barrier on kSendSplit joins the uCs (rb2 app, rb3 next PM).
-// The other inline ops (waits, shim starts) run on uC 0 (kSplit).
+// The waits and shim starts of a column run on the uC that gets the tokens of
+// its shim (rt/detail.hpp token_uc).
 // `load` sends the app, waits for the answer token of each column (every tile
-// is started), then writes the start queues of the shims inline. The shims get
+// is started), then writes the start queues of the shims inline. A barrier
+// then joins those uCs with uC 0, where the runtime sequence starts. The shims get
 // no control packets, so a shim BD or lock write fails (aiecc puts the shim BDs
 // in the runtime sequence).
 // `write_next_pm` sends the PM of the next app, before the runtime sequence;
@@ -47,6 +49,7 @@
 
 #pragma once
 
+#include "launch/rt/detail.hpp"
 #include "launch/rt/packets.hpp"
 #include "launch/transport/strategy.hpp"
 
@@ -70,8 +73,15 @@ public:
     check_shims(k);
     const std::vector<pkt::PacketStream> app = app_streams(k);
     send(k, app, kAppAnswerBd, cert::Barrier::rb2);
-    wait_answers(k, answer_columns(app)); // every tile is started
+    const std::vector<int> cols = answer_columns(app);
+    wait_answers(k, cols); // every tile is started
     start_shims(k);
+    // The sequence starts on uC 0: join it with the uCs that waited (rb2 again, V5 allows it).
+    // Only those uCs: a 1-column app gets no barrier (kSendSplit costs it 0.8 us).
+    uint32_t mask = 1u;
+    for (const int col : cols)
+      mask |= 1u << token_uc(k.run, col);
+    k.w.barrier(cert::Barrier::rb2, mask);
   }
 
   /// The PM of the next app goes now, before the runtime sequence, so it runs
@@ -153,13 +163,12 @@ private:
     return out;
   }
 
-  /// The shims take no control packets: their start queues are inline writes.
+  /// The shims take no control packets: their start queues are inline writes,
+  /// on the uC that waited for the answers of that column (token_uc).
   static void start_shims(KernelContext &k) {
-    std::vector<cert::Action> ops;
     for (const auto &[tile, shim] : k.run.shims)
       for (const CdoWrite &q : shim.init.start_queue)
-        ops.push_back(cert::Write32{q.addr, q.data[0]});
-    k.w.spread(kSplit, ops);
+        k.w.spread(cert::uc(token_uc(k.run, tile.col())), {cert::Write32{q.addr, q.data[0]}});
   }
 
   // --- next_pm ---------------------------------------------------------------
@@ -205,12 +214,11 @@ private:
     k.w.barrier(rb, kSendSplit);
   }
 
-  /// Wait for the answer token of each column in `cols`.
+  /// Wait for the answer token of each column in `cols`, on the uC that gets
+  /// the tokens of that shim (token_uc).
   static void wait_answers(KernelContext &k, const std::vector<int> &cols) {
-    std::vector<cert::Action> waits;
     for (const int col : cols)
-      waits.push_back(cert::WaitTcts{ShimTile(col).wait_tile(), kAnswerActor, 1});
-    k.w.spread(kSplit, waits);
+      k.w.spread(cert::uc(token_uc(k.run, col)), {cert::WaitTcts{ShimTile(col).wait_tile(), kAnswerActor, 1}});
   }
 
   /// One stream for each tile of `tiles` that has words, in that order, on the
@@ -260,8 +268,6 @@ private:
     return out;
   }
 
-  /// The waits and shim starts run on uC 0.
-  static constexpr cert::UcSplit kSplit = cert::UcSplit::uc_0;
   /// The tokens, BDs, pushes and barrier of `send`. The same rule as the reset
   /// part (kResetSplit), so these uCs are in the reset barriers.
   static constexpr cert::UcSplit kSendSplit =

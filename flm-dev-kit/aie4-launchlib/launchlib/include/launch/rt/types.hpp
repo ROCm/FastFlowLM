@@ -18,6 +18,7 @@
 #pragma once
 
 #include "launch/hw/regs.hpp"
+#include "launch/rt/axi.hpp"
 
 #include <array>
 #include <cstdint>
@@ -51,11 +52,16 @@ struct Memcpy {
   ShimChannel metadata; ///< the shim channel of the transfer, for example A_0
   uint32_t bd_id = 0;
   Arg mem;
-  std::array<uint32_t, 4> offsets = {0, 0, 0, 0};
-  std::array<uint32_t, 4> sizes = {1, 1, 1, 1};
-  std::array<uint32_t, 4> strides = {0, 0, 0, 0};
+  /// 5 deep: [iteration, D3, D2, D1, D0], in elements (rt/shimbd.hpp).
+  std::array<uint32_t, 5> offsets = {0, 0, 0, 0, 0};
+  std::array<uint32_t, 5> sizes = {1, 1, 1, 1, 1};
+  std::array<uint32_t, 5> strides = {0, 0, 0, 0, 0};
   bool issue_token = false;
+  uint32_t repeat_count = 0; ///< the pushed BD runs repeat_count + 1 times (0: once); needs push
   bool push = true; ///< false: write the BD only, do not push it to the channel queue
+  int packet_id = -1; ///< >= 0: an MM2S BD sends one packet of this id (ShimTransfer::packet_id)
+  uint32_t burst_bytes = 512; ///< longest AXI burst of the BD: 64, 128, 256 or 512 (ShimTransfer::burst_bytes)
+  AxiAttr axi{};      ///< AxCache, Data_Reuse, IO_Coherence of the DDR access (rt/axi.hpp); default = reset values
 };
 
 } // namespace launch

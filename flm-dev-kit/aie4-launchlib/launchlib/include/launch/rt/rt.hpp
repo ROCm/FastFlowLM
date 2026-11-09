@@ -26,6 +26,29 @@
 //   -                                       rt.shim_bd_addr(A_0, bd_id, word)
 //   -                                       rt.npu_push_bd(A_0, bd_id)
 //   -                                       rt.npu_uc_bundle({cert::Read32{..}, cert::Write32D{..}, ..})
+//   -                                       rt.uc(cert::uc(g))  /  rt.uc(cert::UcSplit::per_column)
+//   -                                       rt.barrier(cert::Barrier::rb4, mask)
+//
+// UC CHOICE  (uc, barrier)
+//   `rt.uc(s)` sets the uC(s) of the next calls (default uc_0). Call it as often
+//   as needed. The calls of one uC run in program order; the calls of
+//   different uCs run in parallel with no order. The sequence must order them:
+//   `rt.barrier(id, mask)` (REMOTE_BARRIER, rb4..rb6; rb0..rb3 are the
+//   library's). Each uC in `mask` must reach the barrier, else the launch hangs.
+//   A wait (npu_dma_wait) must be on the uC that gets the tokens of that shim:
+//   the major uC of the column of the Controller32 of the design's Control32 ->
+//   Controller32 route (detail::token_uc). npu_dma_wait throws if it is not.
+//
+// AXI ATTRIBUTES  (Memcpy::axi, rt/axi.hpp)
+//   `.axi = {.cache = AxCache::.., .reuse = DataReuse::.., .coherence = IoCoherence::..}`
+//   tags the DDR access of the BD (AxCache, Data_Reuse, IO_Coherence). The
+//   default is the reset value of each field, so a call without `.axi` makes
+//   the same BD as before. Put `.axi` last in the braces (C++20 designators keep
+//   the order of the members; `.axi` is the last member of Memcpy, `.burst_bytes`
+//   is the one before it: 64, 128, 256 or 512, default 512).
+//   The flags are in BD words 6..8. A core that rewrites only words 0..2 at run
+//   time (rtp_write_bd_address, vpick) keeps them. A rewrite of words 6..8 must
+//   carry the flags itself.
 //
 // GENERIC CALLS  (npu_uc_bundle, buffer_addr, shim_bd_addr)
 //   This file has only generic calls. An action made of these calls (for
@@ -157,10 +180,24 @@ public:
   /// a split by tile (the uC of the ops is not known).
   void npu_uc_bundle(const std::vector<cert::Action> &ops) { w_.bundle(split_, ops); }
 
+  /// Put the next calls on the uC(s) of `s` (see UC CHOICE above).
+  void uc(cert::UcSplit s) { split_ = s; }
+
+  /// REMOTE_BARRIER `id` on each uC of `mask` (bit G = uC G). Only rb4..rb6:
+  /// rb0..rb3 are for reset, load and the next PM (cert::Barrier).
+  void barrier(cert::Barrier id, uint32_t mask) {
+    if (id < cert::Barrier::rb4)
+      throw std::invalid_argument(std::format("barrier: rb{} is for the library; use rb4..rb6", (uint32_t)id));
+    w_.barrier(id, mask);
+  }
+
   /// Push shim BD `bd_id` to the queue of channel `a` (start it). With
   /// `issue_token`, the channel sends a task-complete token (npu_dma_wait).
-  void npu_push_bd(const ShimChannel &a, uint32_t bd_id, bool issue_token = false) {
+  /// The BD runs `repeat_count` + 1 times (0: once).
+  void npu_push_bd(const ShimChannel &a, uint32_t bd_id, bool issue_token = false, uint32_t repeat_count = 0) {
     detail::check_data_channel(a, "npu_push_bd");
+    if (repeat_count > 0xfff)
+      throw std::invalid_argument(std::format("npu_push_bd: repeat_count {} is more than 4095", repeat_count));
     const ShimTile shim(a.col);
     shim.bd_addr(a.dir, a.channel, bd_id); // throws for a wrong BD
     const ShimTile::Chan ch = shim.chan(a.dir, a.channel);
@@ -168,14 +205,14 @@ public:
     if (issue_token) // set the token route first
       ops.push_back(cert::MaskWrite32{ch.ctrl, ShimTile::kTokenMask,
                                       ShimTile::token_field(p_.route_from({shim, Bundle::control32, 0}).id)});
-    ops.push_back(cert::Write32{ch.queue, (bd_id & 0xf) | (issue_token ? 0x80000000u : 0u)});
+    ops.push_back(cert::Write32{ch.queue, (bd_id & 0xf) | repeat_count << 16 | (issue_token ? 0x80000000u : 0u)});
     w_.spread(split_, ops);
   }
 
   /// Write the BD of `c`. If `c.push`, push it to the channel queue.
   void npu_dma_memcpy_nd(const Memcpy &c) {
-    if (!c.push && c.issue_token)
-      throw std::invalid_argument("npu_dma_memcpy_nd: issue_token needs push");
+    if (!c.push && (c.issue_token || c.repeat_count))
+      throw std::invalid_argument("npu_dma_memcpy_nd: issue_token and repeat_count need push");
     const ShimChannel &a = c.metadata;
     detail::check_data_channel(a, "npu_dma_memcpy_nd");
     const ShimBdWords words = detail::memcpy_bd_words(c);
@@ -183,13 +220,20 @@ public:
                                   std::vector<uint32_t>(words.begin(), words.end()), c.mem.index}});
     args_.insert(c.mem.index);
     if (c.push)
-      npu_push_bd(a, c.bd_id, c.issue_token);
+      npu_push_bd(a, c.bd_id, c.issue_token, c.repeat_count);
   }
 
   /// Wait for one token of the channel `a`. The wait takes the token: a second
-  /// wait for one token hangs the launch.
+  /// wait for one token hangs the launch. Throws if the uC of the wait is not
+  /// the uC that gets the tokens of that shim (detail::token_uc).
   void npu_dma_wait(const ShimChannel &a) {
     detail::check_data_channel(a, "npu_dma_wait", "; it issues no token");
+    const unsigned want = detail::token_uc(p_, a.col);
+    const std::optional<unsigned> got = cert::uc_of_tile(split_, (unsigned)a.col, Kind::shim);
+    if (got != want)
+      throw std::invalid_argument(std::format("npu_dma_wait: the tokens of {} go to uC {}, the wait is on uC {}; "
+                                              "call uc(cert::uc({})) first",
+                                              detail::describe(a), want, got ? std::to_string(*got) : "none", want));
     w_.spread(split_, {cert::WaitTcts{ShimTile(a.col).wait_tile(), ShimTile::actor(a.dir, a.channel), 1}});
   }
 
@@ -223,7 +267,7 @@ private:
 
   cert::Writers &w_;
   const Package &p_;
-  /// The uCs of the sequence. UcSplit::uc_0 (default): all on uC 0, so the
+  /// The uCs of the next calls (uc()). UcSplit::uc_0 (default): all on uC 0, so the
   /// calls run in order with no barrier. uc_<g>: all on uC g. A split by tile
   /// puts each call on the uC of its tile; the caller then orders the calls
   /// on different uCs. npu_uc_bundle (and so the actions that use it) is one

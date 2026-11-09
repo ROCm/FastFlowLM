@@ -123,6 +123,22 @@ struct Package {
   /// The route that ends at `dst`. Throws if there is none, or if two routes end there with other ids.
   const Route &route_to(const Port &dst) const { return find_route(&Route::dst, dst, "to"); }
 
+  /// The column of the Controller32 that gets the task-complete tokens of the
+  /// shim of column `col` (route from its Control32:0). Throws if there is none or two.
+  int token_column(int col) const {
+    const Port src{ShimTile(col), Bundle::control32, 0};
+    std::optional<int> found;
+    for (const Route &r : routes)
+      if (r.src == src && r.dst.bundle == Bundle::controller32) {
+        if (found && *found != r.dst.tile.col())
+          throw std::runtime_error(std::format("design {}: the {} has routes to two Controller32", name, src.describe()));
+        found = r.dst.tile.col();
+      }
+    if (!found)
+      throw std::runtime_error(std::format("design {}: no route from the {} to a Controller32", name, src.describe()));
+    return *found;
+  }
+
   /// The buffer `name` (a name is unique in the design) and its tile, or
   /// nothing if no tile of the app has it.
   std::optional<std::pair<Tile, Buffer>> buffer(const std::string &name) const { return named(&CoreState::buffers, &MemState::buffers, name); }
