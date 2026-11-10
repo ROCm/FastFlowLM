@@ -49,7 +49,18 @@ using shim_channel = launch::ShimChannel;
 /// A buffer of the call {index, element bytes}: offsets, sizes and strides count its elements.
 using buffer_arg = launch::Arg;
 /// The arguments of npu_dma_memcpy_nd: .metadata, .bd_id, .mem, .offsets, .sizes, .strides, .issue_token, .push.
-using dma_memcpy = launch::Memcpy;
+/// 4 deep [D3, D2, D1, D0], as before launch::Memcpy became 5 deep; npu_dma_memcpy_nd adds the
+/// iteration dimension (size 1, stride 0, offset 0) in front. TODO: 5-D when an op needs it.
+struct dma_memcpy {
+  shim_channel metadata;
+  uint32_t bd_id = 0;
+  buffer_arg mem;
+  std::array<uint32_t, 4> offsets = {0, 0, 0, 0};
+  std::array<uint32_t, 4> sizes = {1, 1, 1, 1};
+  std::array<uint32_t, 4> strides = {0, 0, 0, 0};
+  bool issue_token = false;
+  bool push = true;
+};
 /// The uC ops of npu_uc_bundle: READ_32 into $reg, WRITE_32 of a value, WRITE_32_D of $reg.
 using uc_op = cert::Action;
 using uc_read32 = cert::Read32;
@@ -90,9 +101,17 @@ public:
     rt_.npu_push_bd(channel, bd, issue_token);
   }
   /// Write the BD of `transfer` (`.mem` a buffer of the call); push it unless `.push` is false.
-  void npu_dma_memcpy_nd(dma_memcpy transfer) {
-    transfer.mem = buffer_arg{detail::kFirstBufferArg + transfer.mem.index, transfer.mem.elem_bytes};
-    rt_.npu_dma_memcpy_nd(transfer);
+  void npu_dma_memcpy_nd(const dma_memcpy &transfer) {
+    launch::Memcpy c{.metadata = transfer.metadata, .bd_id = transfer.bd_id,
+                     .mem = buffer_arg{detail::kFirstBufferArg + transfer.mem.index, transfer.mem.elem_bytes}};
+    for (int d = 0; d < 4; ++d) {
+      c.offsets[d + 1] = transfer.offsets[d];
+      c.sizes[d + 1] = transfer.sizes[d];
+      c.strides[d + 1] = transfer.strides[d];
+    }
+    c.issue_token = transfer.issue_token;
+    c.push = transfer.push;
+    rt_.npu_dma_memcpy_nd(c);
   }
   /// Take one task-complete token of `channel`: a second wait for one token hangs.
   void npu_dma_wait(const shim_channel &channel) { rt_.npu_dma_wait(channel); }
