@@ -50,6 +50,7 @@
 #pragma once
 
 #include "npu_utils/npu_sequence.hpp"
+#include "npu_utils/submit_log.hpp"
 
 #include "launch/launch.hpp"
 
@@ -135,16 +136,16 @@ private:
 /// launch library uses 3 uCs (cert::kMajorUcsOnly), so a chain of 24 fits the driver.
 inline constexpr size_t default_max_runs = 1u << 20;
 
-/// Windows: after the NPU was idle, a warm call at every 32nd command the driver takes
-/// hangs at random (uC 0 in wait_tcts on a shim's answer; the array state of the call
-/// before is gone). build() makes every 32nd call of a runlist a chain_start instead.
-/// Measured 2026-11-09 (vadd_vmul_bf16 mix3, 50 ms idle between 170-call runlists): the
-/// hang is always call 32, also with own 24-run submits; a chain_start every 32 or 16:
-/// 0 hangs in 9600 idle cycles. Linux: no such cut.
+/// Windows: a warm call at the 9th run of one of XRT's 24-run chains (call 24k + 8 of a
+/// submit from an empty queue) hangs at random after the NPU was idle (uC 0 in wait_tcts
+/// on a shim's answer; the array state of the call before is gone). build() makes those
+/// calls chain_starts. Measured 2026-11-09/10 (internal notes):
+/// vadd_vmul_bf16 mix3 hangs at call 32 (most) and 104; qwen3.6 decode (161 calls, a
+/// chain_start every 32nd) still hung in a chain headed at 48, 72 or 144. Linux: no cut.
 #ifdef _WIN32
-inline constexpr size_t driver_chain_runs = 32;
+inline constexpr size_t xrt_chain_runs = 24, chain_hang_run = 8;
 #else
-inline constexpr size_t driver_chain_runs = 1u << 20;
+inline constexpr size_t xrt_chain_runs = 1u << 20, chain_hang_run = 1u << 20;
 #endif
 
 /// Calls made at run time, each on an app of create_dynamic_app (run as one
@@ -160,7 +161,15 @@ public:
   /// Append a call of `app` (a dynamic app) on `buffers`. After build() only.
   void add(const npu_app &app, const std::vector<xrt::bo> &buffers);
   void execute();
-  void wait() { lists_.back().wait(); }
+  void wait() {
+    try {
+      lists_.back().wait();
+    } catch (const std::exception &e) {
+      detail::submit_log::get().fail("dynamic", e.what());
+      throw;
+    }
+    detail::submit_log::get().done("dynamic");
+  }
 
 private:
   friend class npu_app_manager;
@@ -218,8 +227,8 @@ public:
         const std::string upcoming = ahead < calls.size() ? apps_[calls[ahead].app].meta->program : "";
         launch::Config config;
         // a call that opens an xrt::runlist (every max_runs_-th: a separate submit) or a driver
-        // chain (every driver_chain_runs-th, Windows) starts the chain again: a warm call there hangs
-        if (index % max_runs_ == 0 || index % driver_chain_runs == 0) {
+        // run 8 of an XRT 24-run chain (Windows) starts the chain again: a warm call there hangs
+        if (index % max_runs_ == 0 || index % xrt_chain_runs == chain_hang_run) {
           config = upcoming.empty() ? launch::cold(program) : launch::chain_start({program, 0}, {upcoming, 1});
           resident[0] = program;
           resident[1] = upcoming;
@@ -370,6 +379,7 @@ inline void npu_runlist::add(const npu_app &app, std::vector<xrt::bo> buffers) {
 inline void npu_runlist::execute() {
   if (lists_.empty())
     throw std::logic_error("npu_utils: runlist '" + name_ + "' is not built or is empty");
+  detail::submit_log::get().execute(name_, runs_.size());
   // several lists run in order: each waits for the one before it
   for (size_t index = 0; index + 1 < lists_.size(); ++index) {
     lists_[index].execute();
@@ -378,7 +388,15 @@ inline void npu_runlist::execute() {
   lists_.back().execute();
 }
 
-inline void npu_runlist::wait() { lists_.back().wait(); }
+inline void npu_runlist::wait() {
+  try {
+    lists_.back().wait();
+  } catch (const std::exception &e) {
+    detail::submit_log::get().fail(name_, e.what());
+    throw;
+  }
+  detail::submit_log::get().done(name_);
+}
 
 inline void npu_dynamic_list::add(const npu_app &app, const std::vector<xrt::bo> &buffers) {
   const size_t index = manager_.index_of(app);
@@ -401,6 +419,10 @@ inline void npu_dynamic_list::add(const npu_app &app, const std::vector<xrt::bo>
 inline void npu_dynamic_list::execute() {
   if (lists_.empty())
     throw std::logic_error("npu_utils: empty dynamic list");
+  size_t runs = 0;
+  for (const auto &[app, used] : used_)
+    runs += used;
+  detail::submit_log::get().execute("dynamic", runs);
   for (size_t index = 0; index + 1 < lists_.size(); ++index) {
     lists_[index].execute();
     lists_[index].wait();
