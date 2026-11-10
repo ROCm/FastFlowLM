@@ -135,6 +135,18 @@ private:
 /// launch library uses 3 uCs (cert::kMajorUcsOnly), so a chain of 24 fits the driver.
 inline constexpr size_t default_max_runs = 1u << 20;
 
+/// Windows: after the NPU was idle, a warm call at every 32nd command the driver takes
+/// hangs at random (uC 0 in wait_tcts on a shim's answer; the array state of the call
+/// before is gone). build() makes every 32nd call of a runlist a chain_start instead.
+/// Measured 2026-11-09 (vadd_vmul_bf16 mix3, 50 ms idle between 170-call runlists): the
+/// hang is always call 32, also with own 24-run submits; a chain_start every 32 or 16:
+/// 0 hangs in 9600 idle cycles. Linux: no such cut.
+#ifdef _WIN32
+inline constexpr size_t driver_chain_runs = 32;
+#else
+inline constexpr size_t driver_chain_runs = 1u << 20;
+#endif
+
 /// Calls made at run time, each on an app of create_dynamic_app (run as one
 /// xrt::runlist, or a few in order, like npu_runlist).
 class npu_dynamic_list {
@@ -205,9 +217,9 @@ public:
           ++ahead;
         const std::string upcoming = ahead < calls.size() ? apps_[calls[ahead].app].meta->program : "";
         launch::Config config;
-        // a call that opens an xrt::runlist (every max_runs_-th: a separate submit) starts the chain
-        // again: a warm call there timed out on Windows (2026-11-02, decode at the chunk starts)
-        if (index % max_runs_ == 0) {
+        // a call that opens an xrt::runlist (every max_runs_-th: a separate submit) or a driver
+        // chain (every driver_chain_runs-th, Windows) starts the chain again: a warm call there hangs
+        if (index % max_runs_ == 0 || index % driver_chain_runs == 0) {
           config = upcoming.empty() ? launch::cold(program) : launch::chain_start({program, 0}, {upcoming, 1});
           resident[0] = program;
           resident[1] = upcoming;
