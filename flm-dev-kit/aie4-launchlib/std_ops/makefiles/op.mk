@@ -1,0 +1,184 @@
+# makefiles/op.mk -- one op folder (<op>/): its programs' package, its tests, all built in <op>/build/.
+#
+# Copyright (C) 2026, Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+#
+# An op's Makefile sets OP, PROGRAMS (its array programs, iron/<program>_design.py
+# each) and, if its tests run other ops too, TEST_OPS (their packages are built
+# in their own folders for `make test` and linked into this op's package root;
+# HEADER_OPS: only their headers); then includes this file.
+#
+#   make package   iron/<program>_design.py -> build/gen/<program>_params.hpp
+#                  kernel/*.cc -> build/kernel/*.o (Peano, one object a file)
+#                  iron/<program>_design.py -> build/<program>/<program>.mlir
+#                  aiecc (one at a time) -> build/<program>/<program>.elf
+#                  make_package.py -> build/pkg/<op>/<program>/ (cores at both PM banks)
+#                  host/<op>_seq.hpp + build/gen/*_params.hpp -> build/pkg/<op>/include/
+#   make host      host/test_*.cpp -> build/test_*.exe
+#   make test      package (and TEST_OPS' packages) and host, then every test on
+#                  the NPU against the CPU reference: make test ARGS="--L 64"
+#   make route     build/route/routes.html: every program's stream-switch routing and
+#                  DMA BDs (common/route_viz), from aiecc's CERT script of its image
+#   make clean
+#
+# build/pkg/<op>/ is the op's package: its programs and the header a host
+# compiles against (the op's metadata classes and seq_gen). An app names a
+# program as "<op>/<program>" under a package root: the tests' is build/pkg/,
+# where each TEST_OPS op is a link to <test_op>/build/pkg/<test_op>.
+#
+# iron/<program>_design.py is self-contained. It reads the model numbers from
+# a config (TOML) and is the only place of all the other numbers:
+#   python3 iron/<program>_design.py --config C            -> <program>.mlir
+#   python3 iron/<program>_design.py --config C --header H -> <program>_params.hpp
+# CONFIG (default <op>/config.toml) is copied to ${OP_BLD}/config.toml when its
+# content changes; then the design, the header, the kernels and the package
+# are made again. The header is ${OP_BLD}/gen/<program>_params.hpp: read-only
+# (mode 0444), not in git. The kernel, the host and the package include/ use it.
+# OP_BLD (default <op>/build) lets one op folder build for more configs:
+#   make package CONFIG=/abs/model/rms_add.toml OP_BLD=/abs/out/rms_add
+# Give absolute paths (make -C changes the directory).
+#
+# Windows (makefiles/windows.mk): no AIE toolchain. package checks the op's
+# programs in the prebuilt package root PREBUILT_PKG (the engine's pkg/), host
+# builds the tests with MSVC against its headers (the generated *_params.hpp
+# among them), and test runs them on it:
+#   make test ARGS="--L 64"    (PowerShell, after `. C:\dev\flm-devenv.ps1`)
+# route is Linux only.
+
+OP_DIR   := $(realpath $(dir $(firstword $(MAKEFILE_LIST))))
+HOME_DIR := $(realpath $(dir $(lastword $(MAKEFILE_LIST)))/..)
+include ${HOME_DIR}/makefiles/common.mk
+.DEFAULT_GOAL := package
+
+OP_BLD ?= ${OP_DIR}/build
+CONFIG ?= ${OP_DIR}/config.toml
+# The ops a test runs or includes (TEST_OPS, HEADER_OPS): with the op's own
+# config, their own defaults; with another config, the file of the same name
+# beside it and a build folder beside OP_BLD (an engine's config/ and ops/).
+ifeq ($(abspath ${CONFIG}),$(abspath ${OP_DIR}/config.toml))
+other_config = ${HOME_DIR}/$(1)/config.toml
+other_bld = ${HOME_DIR}/$(1)/build
+else
+other_config = $(dir $(abspath ${CONFIG}))$(1).toml
+other_bld = $(dir $(abspath ${OP_BLD}))$(1)
+endif
+PKG_DIR := ${OP_BLD}/pkg
+OP_PKG  := ${PKG_DIR}/${OP}
+
+# AIECC_J: aiecc compile threads (8 in all: the programs' aiecc runs go one at a time)
+AIECC_J ?= 8
+AIECC_FLAGS := --get-full-elf --peano ${PEANO} --dump-intermediates -j ${AIECC_J}
+KERNEL_CC    = ${PEANO}/bin/clang++ ${PEANO_FLAGS}
+
+KERNEL_SRCS := $(wildcard ${OP_DIR}/kernel/*.cc)
+KERNEL_HDRS := $(wildcard ${OP_DIR}/kernel/*.h ${OP_DIR}/kernel/*.hpp)
+KERNEL_OBJS := $(patsubst ${OP_DIR}/kernel/%.cc,${OP_BLD}/kernel/%.o,${KERNEL_SRCS})
+# the designs and their generated headers
+DESIGN_PYS  := $(wildcard ${OP_DIR}/iron/*_design.py)
+GEN_DIR     := ${OP_BLD}/gen
+GEN_HDRS    := $(patsubst ${OP_DIR}/iron/%_design.py,${GEN_DIR}/%_params.hpp,${DESIGN_PYS})
+OP_HEADERS  := ${OP_DIR}/host/${OP}_seq.hpp ${GEN_HDRS}
+OP_CONFIG   := ${OP_BLD}/config.toml
+DESIGN_PATH := ${HOME_DIR}/common:${LAUNCHLIB}/iron
+# a design can import an other design of the op (dqmm_glu_design.py imports dqmm_design.py)
+DESIGN_DEPS := ${OP_CONFIG} ${DESIGN_PYS} ${HOME_DIR}/common/placed.py ${LAUNCHLIB}/iron/launch_routes.py
+
+# a copy of CONFIG, touched only when its content changes
+${OP_BLD}/config.toml: FORCE
+	@test -f ${CONFIG} || { echo "${OP}: no config ${CONFIG}"; exit 1; }
+	@mkdir -p $(@D)
+	@cmp -s ${CONFIG} $@ || { echo "${OP}: config ${CONFIG}"; cp ${CONFIG} $@; }
+FORCE:
+
+${GEN_DIR}/%_params.hpp: ${OP_DIR}/iron/%_design.py ${DESIGN_DEPS}
+	mkdir -p $(@D)
+	PYTHONPATH=${DESIGN_PATH}:$${PYTHONPATH} python3 $< --config ${OP_CONFIG} --header $@
+
+gen: ${GEN_HDRS}
+
+${OP_BLD}/kernel/%.o: ${OP_DIR}/kernel/%.cc ${KERNEL_HDRS} ${GEN_HDRS}
+	mkdir -p $(@D)
+	cd $(@D) && ${KERNEL_CC} -I${OP_DIR}/kernel -I${GEN_DIR} ${KERNEL_ARGS} -c $(abspath $<) -o $(@F)
+
+# $(call program_rules,PROGRAM,ELF_BEFORE): ELF_BEFORE, the program before it, builds first
+define program_rules
+${OP_BLD}/$(1)/$(1).mlir: ${OP_DIR}/iron/$(1)_design.py ${DESIGN_DEPS}
+	mkdir -p $$(@D)
+	PYTHONPATH=${DESIGN_PATH}:$$$${PYTHONPATH} python3 $$< --config ${OP_CONFIG} > $$@.tmp && mv $$@.tmp $$@
+
+${OP_BLD}/$(1)/$(1).elf: ${OP_BLD}/$(1)/$(1).mlir ${KERNEL_OBJS} | $(2)
+	@# Route first (seconds): a data flow on the 32-bit network moves 4 B/cycle
+	@# instead of 64 (mem tile / shim switch connectivity, AIE4 spec Fig. 6-7, 7-3).
+	aie-opt --aie-create-pathfinder-flows $$< -o $$(@D)/routed.mlir
+	@if grep -nE "connect<(DMA|Core) : [0-9]+, Switch32|Switch32 : [0-9]+, (DMA|Core) :" $$(@D)/routed.mlir; then \
+		echo "$(1): a data flow is routed on the 32-bit stream network (above): pick other channels"; exit 1; fi
+	cp ${KERNEL_OBJS} $$(@D)/
+	cd $$(@D) && aiecc $${AIECC_VERBOSE} --tmpdir=project $${AIECC_FLAGS} --full-elf-name=$$(@F) $$(<F)
+
+${OP_PKG}/$(1)/manifest.txt: ${OP_BLD}/$(1)/$(1).elf ${LAUNCHLIB}/tools/make_package.py
+	rm -rf ${OP_PKG}/$(1)
+	python3 ${LAUNCHLIB}/tools/make_package.py -j 4 -o ${OP_PKG} --work ${OP_BLD}/work $(1)=${OP_BLD}/$(1)
+
+# for route_viz: the image as aiecc's CERT script, and the IRON MLIR with its
+# device named after the program (route_viz finds an image's names by it)
+${OP_BLD}/route/images/$(1).asm: ${OP_BLD}/$(1)/$(1).elf
+	mkdir -p $$(@D) ${OP_BLD}/route/mlir
+	sed 's/aie\.device(\([a-z0-9_]*\)) {/aie.device(\1) @$(1) {/' ${OP_BLD}/$(1)/$(1).mlir > ${OP_BLD}/route/mlir/$(1).mlir
+	cp ${OP_BLD}/$(1)/project/full_elf_cert.mlir.asm $$@
+endef
+ifneq ($(OS),Windows_NT)
+ELF_BEFORE :=
+$(foreach p,${PROGRAMS},$(eval $(call program_rules,$(p),$(ELF_BEFORE)))$(eval ELF_BEFORE := ${OP_BLD}/$(p)/$(p).elf))
+endif
+
+${OP_BLD}/include.stamp: ${OP_HEADERS} ${OP_CONFIG}
+	rm -rf ${OP_PKG}/include
+	mkdir -p ${OP_PKG}/include
+	cp ${OP_HEADERS} ${OP_PKG}/include/
+	cp ${OP_CONFIG} ${OP_PKG}/config.toml
+	@touch $@
+
+TESTS := $(patsubst ${OP_DIR}/host/%.cpp,%,$(wildcard ${OP_DIR}/host/test_*.cpp))
+include ${HOME_DIR}/makefiles/host.mk
+
+clean:
+	rm -rf ${OP_BLD}
+
+ifeq ($(OS),Windows_NT)
+# the generated headers come with the prebuilt package (PREBUILT_PKG/<op>/include)
+host: $(foreach t,${TESTS},${OP_BLD}/$(t).exe)
+# $(call check_pkg,OP,PROGRAMS): the op's programs and header in PREBUILT_PKG
+define check_pkg
+	@test -n "${PREBUILT_PKG}" || { echo "PREBUILT_PKG: no prebuilt package root (FLM_DLL/detail/aie_next/qwen3_6_moe_npu/pkg)"; exit 1; }
+	@for p in $(2) include; do test -e ${PREBUILT_PKG}/$(1)/$$p || \
+		{ echo "$(1)/$$p: not in ${PREBUILT_PKG}; the kernels and images cannot be built on Windows: rebuild it on Linux (the engine's make copy)"; exit 1; }; done
+	@echo "$(1): prebuilt in ${PREBUILT_PKG}/$(1)"
+endef
+package:
+	$(call check_pkg,${OP},${PROGRAMS})
+package_%:
+	$(call check_pkg,$*,$(shell sed -n 's/^PROGRAMS *:= *//p' ${HOME_DIR}/$*/Makefile))
+test: package $(foreach o,${TEST_OPS},package_$(o)) host
+	for t in ${TESTS}; do ${OP_BLD}/$$t.exe --package ${PREBUILT_PKG} ${ARGS} || exit 1; done
+route routes:
+	@echo "route: Linux only (it reads aiecc's CERT scripts of a build)"; exit 1
+
+.PHONY: package host test clean route routes
+else
+package: $(foreach p,${PROGRAMS},${OP_PKG}/$(p)/manifest.txt) ${OP_BLD}/include.stamp
+host: gen $(foreach t,${TESTS},${OP_BLD}/$(t).exe)
+test: package $(foreach o,${TEST_OPS},package_$(o)) host
+	for t in ${TESTS}; do \
+		LD_LIBRARY_PATH=${XRT_DIR}/lib ${OP_BLD}/$$t.exe --package ${PKG_DIR} ${ARGS} || exit 1; done
+package_%:
+	$(MAKE) -C ${HOME_DIR}/$* package CONFIG=$(call other_config,$*) OP_BLD=$(call other_bld,$*)
+	mkdir -p ${PKG_DIR}
+	ln -sfn $(call other_bld,$*)/pkg/$* ${PKG_DIR}/$*
+
+.PHONY: package host test clean gen FORCE
+
+BUILD_DIR := ${OP_BLD}/route
+${BUILD_DIR}/images/.stamp: $(foreach p,${PROGRAMS},${BUILD_DIR}/images/$(p).asm)
+	@touch $@
+include ${HOME_DIR}/../common/route_viz/route.mk
+endif
