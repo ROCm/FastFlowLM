@@ -67,6 +67,28 @@ Random state, qkv, a|b against `cpux::decay_beta` + `cpux::gdn_recurrence(scaled
 | 2000 | 9.6e-5 | 1.8e-6 | 9642 - 9777 | 4.8 - 4.9 |
 | 2048 | 9.6e-5 | 1.3e-6 | 9795 - 9896 | 4.8 |
 
+**Peano** (since 2026-11-02 every kernel builds with Peano). 2026-11-11, `make test`,
+us / call, best of 5, range over 5 runs, all PASS (o / S rel L2 unchanged by the rework):
+
+| L | before | now | Chess (above) |
+|---:|---:|---:|---:|
+| 1 | 76 - 89 | 66 - 68 | 64 - 65 |
+| 37 | 379 - 486 | 271 - 276 | 210 - 211 |
+| 256 | 2237 - 2385 | 1561 - 1725 | 1250 |
+| 2048 | 17,489 - 17,582 | 12,183 - 12,341 | 9795 - 9896 |
+
+The token loops: Peano II 11 (token_step_scaled) / 15 (token_step) before,
+6 / 12 now (Chess 6 / 7). Three causes: an index (`lo + i * LANES`) made a
+serial address chain; one pointer for the read and the write of a state row
+ordered the store of row i before the load of row i + 1 (II >= 9); and x held
+in two vector registers left none to pipeline with (8 in all; Chess keeps it
+in an accumulator register as a MAC operand, Peano does not). The kernel now
+steps pointers, reads and writes the rows through two restrict pointers, and
+reloads x from the stack each row (xp + i xstep, xstep = 0 so it cannot be
+hoisted). The rest of the gap: the per-token scalar code in run_tokens and the
+13-argument call of the token step, the fold path (token_step, rare), and
+pipeline fill a token.
+
 (The build with the scratch as statics ran L = 2048 in 9567 us and L = 1 in
 71 us: the DM rewrite costs small calls more than the 2.5% it saves here.)
 

@@ -52,6 +52,23 @@ Random inputs against `cpux::conv1d_silu` (max 1 ulp); state in place.
 | 256 | 7.1e-4 | exact | 136.1 - 136.4 |
 | 2048 | 7.1e-4 | exact | 871 - 929 (0.45 us/token; 2.35 ms on the old 4-core image) |
 
+**Peano** (since 2026-11-02 every kernel builds with Peano). 2026-11-11, `make test`
+(`host/test_conv1d.cpp`: reference inline at `conv1d::D`, any config), us / call, best of 5,
+range over 5 runs, all PASS (y rel L2 and state unchanged by the loop rework):
+
+| L | before (pointer-free loops) | now |
+|---:|---:|---:|
+| 1 | 28.2 - 28.7 | 27.6 - 28.0 |
+| 37 | 65.3 - 65.9 | 45.9 - 46.3 |
+| 256 | 295.2 - 296.5 | 158.0 - 158.6 |
+| 2048 | 2179 - 2208 | 1080 - 1112 |
+
+Peano did not pipeline the old loops: an index (`v + i`) made each load wait on
+a shifted offset (copy II 6, conv_row2 II 22), and one SiLU vector a step
+found no schedule (40 cycles, no overlap). Now the loops step pointers
+(conv_row2 II 12, copy II 1) and silu_row does 4 vectors a step (54 cycles,
+13.5 a vector; Chess ~10). The rest of the gap to Chess is that SiLU loop.
+
 L = 1 is all fixed cost: the program switch (~14 us) and the sequence on the
 uC (measured: ~0.08 us a write32, ~0.18 us a shim BD write, ~0.26 us pushed).
 L = 2048 moves 64 MB; its spread follows the host's memory load.

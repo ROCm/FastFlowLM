@@ -148,36 +148,49 @@ inline __attribute__((always_inline)) void normed_qk(const bf16 *restrict q, flo
   }
 }
 
+// Peano: the row loops step pointers (an index costs a serial address chain).
+// A token loop reads each state row through lo / hi and writes it back
+// through wlo / whi (the same rows, both restrict): with one pointer the
+// store of row i orders before the load of row i + 1 and the loop runs at
+// II 9 or more. Each iteration still reads row i before it writes row i.
+// token_step_scaled reads x from memory each row, at xp + i xstep with
+// xstep = 0: held in two vector registers it leaves the pipeliner none to
+// spare (8 in all) and the loop ran at II 11 (now 6, as Chess, which keeps x
+// in an accumulator register).
+
 /// S^T k, both halves.
 __attribute__((noinline)) void state_dot_k(const float *restrict lo, const float *restrict hi,
                                            const float *restrict k, vf &sk0, vf &sk1) {
   accf a0 = aie::zeros<accfloat, LANES>();
   accf a1 = aie::zeros<accfloat, LANES>();
 #pragma clang loop min_iteration_count(DK)
-  for (int i = 0; i < DK; i++) {
-    a0 = aie::mac(a0, aie::load_v<LANES>(lo + i * LANES), k[i]);
-    a1 = aie::mac(a1, aie::load_v<LANES>(hi + i * LANES), k[i]);
+  for (int i = 0; i < DK; i++, lo += LANES, hi += LANES) {
+    const float kk = *k++;
+    a0 = aie::mac(a0, aie::load_v<LANES>(lo), kk);
+    a1 = aie::mac(a1, aie::load_v<LANES>(hi), kk);
   }
   sk0 = a0.to_vector<float>();
   sk1 = a1.to_vector<float>();
 }
 
-/// One token: S = decay S + k u^T, o = S^T q, sk = S^T k_next.
-__attribute__((noinline)) void token_step(float *restrict lo, float *restrict hi, const float *restrict q,
+/// One token: S = decay S + k u^T, o = S^T q, sk = S^T k_next. (Run when the
+/// scale folds: u stays in registers, the loop is MAC-bound at 8 MACs a row.)
+__attribute__((noinline)) void token_step(float *restrict wlo, float *restrict whi, const float *restrict lo,
+                                          const float *restrict hi, const float *restrict q,
                                           const float *restrict k, const float *restrict kn, vf u0, vf u1,
                                           float decay, vf &o0, vf &o1, vf &sk0, vf &sk1) {
   accf ao0 = aie::zeros<accfloat, LANES>(), ao1 = ao0, ak0 = ao0, ak1 = ao0;
 #pragma clang loop min_iteration_count(DK)
-  for (int i = 0; i < DK; i++) {
-    accf n0 = aie::mul(aie::load_v<LANES>(lo + i * LANES), decay);
-    accf n1 = aie::mul(aie::load_v<LANES>(hi + i * LANES), decay);
-    const float kk = k[i], qq = q[i], kx = kn[i];
+  for (int i = 0; i < DK; i++, lo += LANES, hi += LANES, wlo += LANES, whi += LANES) {
+    accf n0 = aie::mul(aie::load_v<LANES>(lo), decay);
+    accf n1 = aie::mul(aie::load_v<LANES>(hi), decay);
+    const float kk = *k++, qq = *q++, kx = *kn++;
     n0 = aie::mac(n0, u0, kk);
     n1 = aie::mac(n1, u1, kk);
     const vf s0 = n0.to_vector<float>();
     const vf s1 = n1.to_vector<float>();
-    aie::store_v(lo + i * LANES, s0);
-    aie::store_v(hi + i * LANES, s1);
+    aie::store_v(wlo, s0);
+    aie::store_v(whi, s1);
     ao0 = aie::mac(ao0, s0, qq);
     ao1 = aie::mac(ao1, s1, qq);
     ak0 = aie::mac(ak0, s0, kx);
@@ -189,23 +202,25 @@ __attribute__((noinline)) void token_step(float *restrict lo, float *restrict hi
   sk1 = ak1.to_vector<float>();
 }
 
-/// The same with the decay held in the scale: S~ += k x^T.
-__attribute__((noinline)) void token_step_scaled(float *restrict lo, float *restrict hi, const float *restrict q,
-                                                 const float *restrict k, const float *restrict kn, vf x0, vf x1,
-                                                 vf &o0, vf &o1, vf &sk0, vf &sk1) {
+/// The same with the decay held in the scale: S~ += k x^T, x = xp [2 LANES].
+__attribute__((noinline)) void token_step_scaled(float *restrict wlo, float *restrict whi, const float *restrict lo,
+                                                 const float *restrict hi, const float *restrict q,
+                                                 const float *restrict k, const float *restrict kn,
+                                                 const float *restrict xp, int xstep, vf &o0, vf &o1, vf &sk0,
+                                                 vf &sk1) {
   accf ao0 = aie::zeros<accfloat, LANES>(), ao1 = ao0, ak0 = ao0, ak1 = ao0;
 #pragma clang loop min_iteration_count(DK)
-  for (int i = 0; i < DK; i++) {
+  for (int i = 0; i < DK; i++, lo += LANES, hi += LANES, wlo += LANES, whi += LANES, xp += xstep) {
     accf n0, n1;
-    n0.from_vector(aie::load_v<LANES>(lo + i * LANES));
-    n1.from_vector(aie::load_v<LANES>(hi + i * LANES));
-    const float kk = k[i], qq = q[i], kx = kn[i];
-    n0 = aie::mac(n0, x0, kk);
-    n1 = aie::mac(n1, x1, kk);
+    n0.from_vector(aie::load_v<LANES>(lo));
+    n1.from_vector(aie::load_v<LANES>(hi));
+    const float kk = *k++, qq = *q++, kx = *kn++;
+    n0 = aie::mac(n0, aie::load_v<LANES>(xp), kk);
+    n1 = aie::mac(n1, aie::load_v<LANES>(xp + LANES), kk);
     const vf s0 = n0.to_vector<float>();
     const vf s1 = n1.to_vector<float>();
-    aie::store_v(lo + i * LANES, s0);
-    aie::store_v(hi + i * LANES, s1);
+    aie::store_v(wlo, s0);
+    aie::store_v(whi, s1);
     ao0 = aie::mac(ao0, s0, qq);
     ao1 = aie::mac(ao1, s1, qq);
     ak0 = aie::mac(ak0, s0, kx);
@@ -230,6 +245,7 @@ __attribute__((noinline)) void run_tokens(float *restrict lo, float *restrict hi
   const bf16 *k = q + K_OFF;
   float *qf = scr + SCR_Q, *kb = scr + SCR_K, *inv_q = scr + SCR_IQ, *inv_k = scr + SCR_IK;
   const float *tab = scr + SCR_TAB;
+  alignas(128) float xs[2 * LANES]; // x of token_step_scaled
   inv_norms(q, k, ntok, inv_q, inv_k);
 
   // S~^T k of the first token; each token then makes the S~^T k of the next.
@@ -266,13 +282,14 @@ __attribute__((noinline)) void run_tokens(float *restrict lo, float *restrict hi
     if (c >= SCALE_MIN) {
       sc.cinv = sc.cinv * tab[TAB_INV_DECAY + t];
       sc.c = c;
-      token_step_scaled(lo, hi, qf, kf, knf, aie::mul(u0.to_vector<float>(), sc.cinv).to_vector<float>(),
-                        aie::mul(u1.to_vector<float>(), sc.cinv).to_vector<float>(), o0, o1, sk0, sk1);
+      aie::store_v(xs, aie::mul(u0.to_vector<float>(), sc.cinv).to_vector<float>());
+      aie::store_v(xs + LANES, aie::mul(u1.to_vector<float>(), sc.cinv).to_vector<float>());
+      token_step_scaled(lo, hi, lo, hi, qf, kf, knf, xs, 0, o0, o1, sk0, sk1);
       o0 = aie::mul(o0, c).to_vector<float>();
       o1 = aie::mul(o1, c).to_vector<float>();
     } else {
       sc.c = sc.cinv = 1.0f;
-      token_step(lo, hi, qf, kf, knf, u0.to_vector<float>(), u1.to_vector<float>(), c, o0, o1, sk0, sk1);
+      token_step(lo, hi, lo, hi, qf, kf, knf, u0.to_vector<float>(), u1.to_vector<float>(), c, o0, o1, sk0, sk1);
     }
     accf c0, c1;
     c0.from_vector(o0);
@@ -285,8 +302,8 @@ __attribute__((noinline)) void run_tokens(float *restrict lo, float *restrict hi
 /// dst = src c, OUT_WORDS fp32.
 __attribute__((noinline)) void scale_slot(float *restrict dst, const float *restrict src, float c) {
 #pragma clang loop min_iteration_count(OUT_WORDS / LANES)
-  for (int w = 0; w < OUT_WORDS; w += LANES)
-    aie::store_v(dst + w, aie::mul(aie::load_v<LANES>(src + w), c).to_vector<float>());
+  for (int w = 0; w < OUT_WORDS / LANES; w++, dst += LANES, src += LANES)
+    aie::store_v(dst, aie::mul(aie::load_v<LANES>(src), c).to_vector<float>());
 }
 
 /// The locks of the kernel (lock values for the lock intrinsics).

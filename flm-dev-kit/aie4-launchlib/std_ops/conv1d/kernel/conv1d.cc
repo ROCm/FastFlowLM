@@ -33,78 +33,117 @@ constexpr float NEG_LOG2E = -1.4426950408889634f;
 constexpr float EXP2_BIAS = 895.001f;
 constexpr float EXP2_CLAMP = 64.0f;
 
+// Peano: the loops step pointers (post-increment addressing) rather than an
+// index: with an index each load waits for the shifted offset (copy_row ran at
+// II 6, conv_row2 at 22). The pipeliner finds no schedule for one SiLU vector
+// a step (40 cycles, no overlap): silu_row does four a step (~13.5 cycles a
+// vector).
+
 /// v = sum_k w_k x_k for one row, x3 the newest, in fp32.
 __attribute__((noinline)) void conv_row(float *restrict v, const bf16 *restrict x0, const bf16 *restrict x1,
                                         const bf16 *restrict x2, const bf16 *restrict x3, const bf16 *restrict w,
                                         int W) {
-  const bf16 *w0 = w, *w1 = w + W, *w2 = w + 2 * W, *w3 = w + 3 * W;
 #pragma clang loop min_iteration_count(W_MIN / VEC)
-  for (int i = 0; i < W; i += VEC) {
-    accf acc = aie::mul(aie::load_v<VEC>(x0 + i), aie::load_v<VEC>(w0 + i));
-    acc = aie::mac(acc, aie::load_v<VEC>(x1 + i), aie::load_v<VEC>(w1 + i));
-    acc = aie::mac(acc, aie::load_v<VEC>(x2 + i), aie::load_v<VEC>(w2 + i));
-    acc = aie::mac(acc, aie::load_v<VEC>(x3 + i), aie::load_v<VEC>(w3 + i));
-    aie::store_v(v + i, acc.to_vector<float>());
+  for (int i = 0; i < W / VEC; i++) {
+    accf acc = aie::mul(aie::load_v<VEC>(x0), aie::load_v<VEC>(w));
+    acc = aie::mac(acc, aie::load_v<VEC>(x1), aie::load_v<VEC>(w + W));
+    acc = aie::mac(acc, aie::load_v<VEC>(x2), aie::load_v<VEC>(w + 2 * W));
+    acc = aie::mac(acc, aie::load_v<VEC>(x3), aie::load_v<VEC>(w + 3 * W));
+    aie::store_v(v, acc.to_vector<float>());
+    x0 += VEC, x1 += VEC, x2 += VEC, x3 += VEC, w += VEC, v += VEC;
   }
 }
 
-/// Two rows, v0 from x0..x3 and v1 from x1..x4: the middle rows and w are
-/// loaded one time.
-__attribute__((noinline)) void conv_row2(float *restrict v0, float *restrict v1, const bf16 *restrict x0,
-                                         const bf16 *restrict x1, const bf16 *restrict x2, const bf16 *restrict x3,
-                                         const bf16 *restrict x4, const bf16 *restrict w, int W) {
+/// Two rows, v from x0..x3 and v + W_MAX from x1..x4: the middle rows and w
+/// are loaded one time.
+__attribute__((noinline)) void conv_row2(float *restrict v, const bf16 *restrict x0, const bf16 *restrict x1,
+                                         const bf16 *restrict x2, const bf16 *restrict x3, const bf16 *restrict x4,
+                                         const bf16 *restrict w, int W) {
 #pragma clang loop min_iteration_count(W_MIN / VEC)
-  for (int c = 0; c < W; c += VEC) {
-    vbf w0 = aie::load_v<VEC>(w + c);
-    vbf w1 = aie::load_v<VEC>(w + W + c);
-    vbf w2 = aie::load_v<VEC>(w + 2 * W + c);
-    vbf w3 = aie::load_v<VEC>(w + 3 * W + c);
-    vbf a1 = aie::load_v<VEC>(x1 + c);
-    vbf a2 = aie::load_v<VEC>(x2 + c);
-    vbf a3 = aie::load_v<VEC>(x3 + c);
-    accf acc0 = aie::mul(aie::load_v<VEC>(x0 + c), w0);
+  for (int c = 0; c < W / VEC; c++) {
+    vbf w0 = aie::load_v<VEC>(w);
+    vbf w1 = aie::load_v<VEC>(w + W);
+    vbf w2 = aie::load_v<VEC>(w + 2 * W);
+    vbf w3 = aie::load_v<VEC>(w + 3 * W);
+    vbf a1 = aie::load_v<VEC>(x1);
+    vbf a2 = aie::load_v<VEC>(x2);
+    vbf a3 = aie::load_v<VEC>(x3);
+    accf acc0 = aie::mul(aie::load_v<VEC>(x0), w0);
     acc0 = aie::mac(acc0, a1, w1);
     acc0 = aie::mac(acc0, a2, w2);
     acc0 = aie::mac(acc0, a3, w3);
-    aie::store_v(v0 + c, acc0.to_vector<float>());
+    aie::store_v(v, acc0.to_vector<float>());
     accf acc1 = aie::mul(a1, w0);
     acc1 = aie::mac(acc1, a2, w1);
     acc1 = aie::mac(acc1, a3, w2);
-    acc1 = aie::mac(acc1, aie::load_v<VEC>(x4 + c), w3);
-    aie::store_v(v1 + c, acc1.to_vector<float>());
+    acc1 = aie::mac(acc1, aie::load_v<VEC>(x4), w3);
+    aie::store_v(v + W_MAX, acc1.to_vector<float>());
+    x0 += VEC, x1 += VEC, x2 += VEC, x3 += VEC, x4 += VEC, w += VEC, v += VEC;
   }
 }
 
-/// y = silu(v) = v / (1 + 2^(-v log2 e)), rounded to bf16.
-__attribute__((noinline)) void silu_row(bf16 *restrict y, const float *restrict v, int W) {
+/// 1 / (1 + 2^(-x log2 e)) for one vector.
+__attribute__((always_inline)) inline vf sigmoid(vf x) {
   const aie::vector<int32_t, VEC> magic = aie::broadcast<int32_t, VEC>(RCP_MAGIC);
   accf one, bias;
   one.from_vector(aie::broadcast<float, VEC>(1.0f));
   bias.from_vector(aie::broadcast<float, VEC>(EXP2_BIAS));
-#pragma clang loop min_iteration_count(W_MIN / VEC)
-  for (int i = 0; i < W; i += VEC) {
-    const vf x = aie::load_v<VEC>(v + i);
-    vf t = aie::mac(bias, x, NEG_LOG2E).to_vector<float>();
-    t = aie::max(aie::min(t, EXP2_BIAS + EXP2_CLAMP), EXP2_BIAS - EXP2_CLAMP);
-    accf e(::exp2_bf20_hw((v32accfloat)accf(t)));
-    vf d = aie::add(e, one).to_vector<float>();
-    // r = 1 / d: seed r0, then r0 (1 + eps + eps^2), eps = 1 - d r0
-    vf r = aie::sub(magic, d.cast_to<int32_t>()).cast_to<float>();
-    e = aie::msc(one, d, r);
-    vf eps = e.to_vector<float>();
-    e = aie::mac(e, eps, eps);
-    accf ra;
-    ra.from_vector(r);
-    r = aie::mac(ra, r, e.to_vector<float>()).to_vector<float>();
-    aie::store_v(y + i, aie::mul(x, r).to_vector<bf16>());
+  vf t = aie::mac(bias, x, NEG_LOG2E).to_vector<float>();
+  t = aie::max(aie::min(t, EXP2_BIAS + EXP2_CLAMP), EXP2_BIAS - EXP2_CLAMP);
+  accf e(::exp2_bf20_hw((v32accfloat)accf(t)));
+  vf d = aie::add(e, one).to_vector<float>();
+  // r = 1 / d: seed r0, then r0 (1 + eps + eps^2), eps = 1 - d r0
+  vf r = aie::sub(magic, d.cast_to<int32_t>()).cast_to<float>();
+  e = aie::msc(one, d, r);
+  vf eps = e.to_vector<float>();
+  e = aie::mac(e, eps, eps);
+  accf ra;
+  ra.from_vector(r);
+  return aie::mac(ra, r, e.to_vector<float>()).to_vector<float>();
+}
+
+/// y = silu(v) = v / (1 + 2^(-v log2 e)) for 4 vectors, rounded to bf16.
+__attribute__((always_inline)) inline void silu4(bf16 *restrict y, const float *restrict v) {
+  const vf x0 = aie::load_v<VEC>(v), x1 = aie::load_v<VEC>(v + VEC);
+  const vf x2 = aie::load_v<VEC>(v + 2 * VEC), x3 = aie::load_v<VEC>(v + 3 * VEC);
+  const vf r0 = sigmoid(x0), r1 = sigmoid(x1), r2 = sigmoid(x2), r3 = sigmoid(x3);
+  aie::store_v(y, aie::mul(x0, r0).to_vector<bf16>());
+  aie::store_v(y + VEC, aie::mul(x1, r1).to_vector<bf16>());
+  aie::store_v(y + 2 * VEC, aie::mul(x2, r2).to_vector<bf16>());
+  aie::store_v(y + 3 * VEC, aie::mul(x3, r3).to_vector<bf16>());
+}
+
+/// y = silu(v) for nb steps of 4 vectors.
+__attribute__((noinline)) void silu_steps(bf16 *restrict y, const float *restrict v, int nb) {
+#pragma clang loop min_iteration_count(W_MIN / VEC / 4)
+  for (int b = 0; b < nb; b++) {
+    silu4(y, v);
+    y += 4 * VEC;
+    v += 4 * VEC;
   }
+}
+
+/// y = silu(v) for one row: 4 vectors a step; the last 4 again from W - 4 VEC
+/// when W / VEC is no multiple of 4 (elementwise: rewriting a y is harmless).
+void silu_row(bf16 *restrict y, const float *restrict v, int W) {
+  const int n = W / VEC;
+  if (n < 4) {
+    for (int i = 0; i < n; i++, y += VEC, v += VEC) {
+      const vf x = aie::load_v<VEC>(v);
+      aie::store_v(y, aie::mul(x, sigmoid(x)).to_vector<bf16>());
+    }
+    return;
+  }
+  silu_steps(y, v, n / 4);
+  if (n % 4)
+    silu4(y + W - 4 * VEC, v + W - 4 * VEC);
 }
 
 /// y = x for one row.
 __attribute__((noinline)) void copy_row(bf16 *restrict y, const bf16 *restrict x, int W) {
 #pragma clang loop min_iteration_count(W_MIN / VEC)
-  for (int i = 0; i < W; i += VEC)
-    aie::store_v(y + i, aie::load_v<VEC>(x + i));
+  for (int i = 0; i < W / VEC; i++, y += VEC, x += VEC)
+    aie::store_v(y, aie::load_v<VEC>(x));
 }
 
 /// The locks of the kernel (lock values for the lock intrinsics).
@@ -145,7 +184,7 @@ void conv_silu(const Rows &rows, const bf16 *restrict w, float *restrict conv_ou
   int t = 0;
   for (; t + 1 < L; t += 2) {
     acquire_greater_equal(rows.ring, lk.x_cons, 2);
-    conv_row2(conv_out, conv_out + W_MAX, rows.x(t), rows.x(t + 1), rows.x(t + 2), rows.x(t + 3), rows.x(t + 4), w, W);
+    conv_row2(conv_out, rows.x(t), rows.x(t + 1), rows.x(t + 2), rows.x(t + 3), rows.x(t + 4), w, W);
     for (int r = 0; r < 2; r++) {
       silu_row(rows.y_get(), conv_out + r * W_MAX, W);
       rows.y_put();

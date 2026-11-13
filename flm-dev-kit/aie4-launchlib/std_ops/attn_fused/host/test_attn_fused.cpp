@@ -10,7 +10,9 @@
 // each is one call alone (checked), then a runlist of 16 calls (timed).
 // The heads are those of attn_fused_params.hpp. cpux has the 35B heads (2 kv
 // heads of 8 q heads): the test calls it for each pair of kv heads, with each
-// q head of the pair repeated to fill the 8 q heads of a kv head.
+// q head of the pair repeated to fill the 8 q heads of a kv head. Fewer q
+// heads than cpux's 16 (Q 8 / KV 2) work too: the loops run over cpux's 16
+// q slots, not Q_HEADS.
 //
 // A position p:off puts rope_offset off in word 1 (rope row p + off).
 //
@@ -39,9 +41,9 @@ using attn_fused::Q_HEADS;
 constexpr int Q_LEN = Q_HEADS * HEAD_DIM, QKV_LEN = 2 * Q_LEN + 2 * KV_HEADS * HEAD_DIM;
 constexpr int K_AT = 2 * Q_LEN, V_AT = K_AT + KV_HEADS * HEAD_DIM;
 // cpux: ATT_KV_HEADS kv heads of SPEC_GROUP q heads
-constexpr int SPEC_GROUP = qwen3_5_spec::q_per_kv;
+constexpr int SPEC_GROUP = qwen3_5_spec::q_per_kv, SPEC_Q = DQ / HEAD_DIM;
 static_assert(attn_fused::HEAD_DIM == HEAD_DIM && attn_fused::ROPE_DIM == qwen3_5_spec::rope_dim &&
-                  Q_HEADS == qwen3_5_spec::num_attention_heads && KV_HEADS % ATT_KV_HEADS == 0 &&
+                  Q_HEADS <= qwen3_5_spec::num_attention_heads && KV_HEADS % ATT_KV_HEADS == 0 &&
                   SPEC_GROUP % GROUP == 0,
               "the cpux reference cannot take these heads");
 
@@ -135,7 +137,7 @@ int main(int argc, char **argv) {
     v.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
 
     const uint16_t *x = qkv.map<uint16_t *>();
-    std::vector<uint16_t> q_ref(Q_LEN), k_ref((size_t)KV_HEADS * HEAD_DIM), ref(Q_LEN);
+    std::vector<uint16_t> q_ref(DQ), k_ref((size_t)KV_HEADS * HEAD_DIM), ref(Q_LEN);
     const int rope_pos = c.pos + c.off;
     const int rows = c.pos + 1;
     double kn = 0, kd = 0;
@@ -147,7 +149,7 @@ int main(int argc, char **argv) {
       std::copy(x + K_AT + p * DK, x + K_AT + (p + 1) * DK, row.begin() + qwen3_5_spec::attn_k_at);
       cpux::qk_norm_rope(row.data(), q_norm.data(), k_norm.data(), &rope_pos, 1, q_ref.data(), kp.data());
       std::copy(kp.begin(), kp.end(), k_ref.begin() + p * DK);
-      for (int j = 0; j < Q_HEADS; ++j) {
+      for (int j = 0; j < SPEC_Q; ++j) {
         const int h = (p * ATT_KV_HEADS + j / SPEC_GROUP) * GROUP + j % GROUP;
         std::copy(&q_ref[h * HEAD_DIM], &q_ref[(h + 1) * HEAD_DIM], &qs[j * HEAD_DIM]);
         std::copy(x + Q_LEN + h * HEAD_DIM, x + Q_LEN + (h + 1) * HEAD_DIM, &gs[j * HEAD_DIM]);
@@ -167,7 +169,7 @@ int main(int argc, char **argv) {
             }
           }
       cpux::attention(qs.data(), gs.data(), DQ, kr.data(), vr.data(), 1, c.pos, os.data());
-      for (int j = 0; j < Q_HEADS; ++j)
+      for (int j = 0; j < SPEC_Q; ++j)
         if (j % SPEC_GROUP < GROUP) {
           const int h = (p * ATT_KV_HEADS + j / SPEC_GROUP) * GROUP + j % GROUP;
           std::copy(&os[j * HEAD_DIM], &os[(j + 1) * HEAD_DIM], &ref[h * HEAD_DIM]);
