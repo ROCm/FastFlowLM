@@ -1,27 +1,33 @@
-"""Numpy reference of Qwen3.5-2B (transformers qwen3_5 @ main 46b887d9), one layer of each kind.
+"""Numpy reference of Qwen3.5-2B / 4B (transformers qwen3_5 @ main 46b887d9), one layer of each kind.
 
 Copied from modeling_qwen3_5.py. Weights are given in HF's layout (W[out][in],
 norms as HF stores them: the (1 + w) is applied here). `rnd` rounds to bf16 at
 the points where a bf16 run of transformers rounds (module outputs); pass
 rnd=None for fp32. check_reference.py runs these against transformers' own
 classes.
+The size comes from the environment: QWEN35_SIZE=2B (default) or 4B.
 
 Layer kinds: linear_attention (Gated DeltaNet) and full_attention (gated GQA),
 both followed by a SwiGLU MLP. Vision: ViT blocks + the patch merger.
 """
+import os
+
 import numpy as np
 
-# Model numbers (config.json of Qwen/Qwen3.5-2B).
-D = 2048            # hidden_size
-I = 6144            # intermediate_size
+# Model numbers (config.json of Qwen/Qwen3.5-<size>): D, I, Q / KV heads, GDN qk / v heads, merger out.
+SIZES = {"2B": (2048, 6144, 8, 2, 16, 16, 2048), "4B": (2560, 9216, 16, 4, 16, 32, 2560)}
+SIZE = os.environ.get("QWEN35_SIZE", "2B")
+D, I, Q_HEADS, KV_HEADS, LIN_QK_HEADS, LIN_V_HEADS, V_OUT = SIZES[SIZE]
 EPS = 1e-6          # rms_norm_eps
 VOCAB = 248320
-Q_HEADS, KV_HEADS, HEAD_DIM = 8, 2, 256
+HEAD_DIM = 256
 ROPE_DIM = 64       # head_dim * partial_rotary_factor 0.25
 THETA = 1e7
 MROPE_SECTION = (11, 11, 10)   # interleaved: frequency j uses position (t, h, w)[j % 3]
-LIN_QK_HEADS, LIN_V_HEADS, DK, DV, TAPS = 16, 16, 128, 128, 4
-V_HID, V_HEADS, V_HEAD_DIM, V_I, V_OUT = 1024, 16, 64, 4096, 2048
+DK, DV, TAPS = 128, 128, 4
+QK_DIM, V_DIM = LIN_QK_HEADS * DK, LIN_V_HEADS * DV   # 2B 2048, 2048; 4B 2048, 4096
+CONV_CH = 2 * QK_DIM + V_DIM                           # 2B 6144, 4B 8192
+V_HID, V_HEADS, V_HEAD_DIM, V_I = 1024, 16, 64, 4096
 PATCH, TPATCH, MERGE, V_THETA, V_POS = 16, 2, 2, 10000.0, 2304
 
 
@@ -143,13 +149,14 @@ def full_attention(x, w, cache, pos, rope, rnd):
 def gated_delta_net(x, w, state, rnd):
     """Gated DeltaNet over L rows x [L][D] (input-normed), recurrent form.
 
-    w: qkv [2048 + 2048 + 2048][D] (q | k | v, heads in order), z [2048][D],
-       a, b [16][D], A_log [16], dt_bias [16], conv [6144][TAPS] (HF: [C][1][4] squeezed),
-       norm [128] (used as is), out [D][2048].
-    state: dict conv [TAPS-1][6144] (oldest first), S [16][DK][DV] fp32; in place.
+    w: qkv [QK_DIM + QK_DIM + V_DIM][D] (q | k | v, heads in order), z [V_DIM][D],
+       a, b [NV][D], A_log [NV], dt_bias [NV], conv [CONV_CH][TAPS] (HF: [C][1][4] squeezed),
+       norm [128] (used as is), out [D][V_DIM]; NV = LIN_V_HEADS.
+    state: dict conv [TAPS-1][CONV_CH] (oldest first), S [NV][DK][DV] fp32; in place.
+    v head h uses q, k head h // (NV / LIN_QK_HEADS) (HF repeat_interleave: grouped order).
     """
     L = x.shape[0]
-    qkv = linear(x, w["qkv"], rnd)                                 # [L][6144]
+    qkv = linear(x, w["qkv"], rnd)                                 # [L][CONV_CH]
     z = linear(x, w["z"], rnd).reshape(L, LIN_V_HEADS, DV)
     b = linear(x, w["b"], rnd)
     a = linear(x, w["a"], rnd)
@@ -159,9 +166,9 @@ def gated_delta_net(x, w, state, rnd):
         conv[t] = (xs[t:t + TAPS] * w["conv"].T).sum(0)
     state["conv"][:] = xs[-(TAPS - 1):]
     conv = _r(rnd, silu(conv))
-    q = conv[:, :2048].reshape(L, LIN_QK_HEADS, DK)
-    k = conv[:, 2048:4096].reshape(L, LIN_QK_HEADS, DK)
-    v = conv[:, 4096:].reshape(L, LIN_V_HEADS, DV)
+    q = conv[:, :QK_DIM].reshape(L, LIN_QK_HEADS, DK)
+    k = conv[:, QK_DIM:2 * QK_DIM].reshape(L, LIN_QK_HEADS, DK)
+    v = conv[:, 2 * QK_DIM:].reshape(L, LIN_V_HEADS, DV)
     beta = sigmoid(b)
     g = -np.exp(w["A_log"].astype(np.float32)) * softplus(a + w["dt_bias"])
     q = q / np.sqrt((q * q).sum(-1, keepdims=True) + 1e-6)

@@ -5,7 +5,7 @@
 //
 // One image of S = gh x gw patches (FLM's rows [S][1536], HF's processor order:
 // (c, t, ph, pw) in a row, 2 x 2 merge blocks row-major) -> S / 4 embeddings
-// [S/4][2048] that replace the image tokens' rows (graph.md section 5v).
+// [S/4][D] that replace the image tokens' rows (graph.md section 5v).
 // Rows R = S rounded up to 256; one set of apps per R in kRows, an image runs
 // on the smallest R that holds it (rows past S: padding, keys past S masked).
 //
@@ -159,7 +159,7 @@ public:
     }
   }
 
-  /// The tokens of one image: `pixels` [gh * gw][1536] bf16 -> `out` [gh * gw / 4][2048] bf16.
+  /// The tokens of one image: `pixels` [gh * gw][1536] bf16 -> `out` [gh * gw / 4][D] bf16.
   void forward(const uint16_t *pixels, int gh, int gw, uint16_t *out) {
     const int S = gh * gw, merge = qv::spatial_merge_size;
     if (gh % merge || gw % merge || S <= 0 || S > kMaxRows)

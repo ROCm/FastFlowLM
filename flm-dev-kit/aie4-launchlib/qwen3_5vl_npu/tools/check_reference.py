@@ -4,10 +4,11 @@
 transformers is not installed: the needed classes are exec'd from the
 downloaded modeling_qwen3_5.py with stub imports.
 
-  <converter venv>/bin/python -I tools/check_reference.py <modeling_qwen3_5.py>
+  <converter venv>/bin/python -I tools/check_reference.py <modeling_qwen3_5.py> [2B|4B]
 
 modeling_qwen3_5.py: transformers 46b887d9, src/transformers/models/qwen3_5/modeling_qwen3_5.py
 (raw.githubusercontent.com/huggingface/transformers/46b887d9705c6107cec7ed3335cd63cf93f33a23/...).
+The size (default 2B) picks reference.py's numbers (QWEN35_SIZE).
 
 Per layer kind (linear, full attention), fp32 and bf16: prefill L = 5 from
 an empty state, then one decode token on the carried state / cache, the
@@ -26,6 +27,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+if len(sys.argv) > 2:
+    os.environ["QWEN35_SIZE"] = sys.argv[2]   # before reference reads it
 import reference as R  # noqa: E402
 
 torch.manual_seed(0)
@@ -192,7 +195,7 @@ def check_text(hf, dtype):
         cache = Cache()
         st = ({"k": np.zeros((R.KV_HEADS, 64, R.HEAD_DIM), np.float32),
                "v": np.zeros((R.KV_HEADS, 64, R.HEAD_DIM), np.float32)} if kind == "full_attention" else
-              {"conv": np.zeros((R.TAPS - 1, 6144), np.float32),
+              {"conv": np.zeros((R.TAPS - 1, R.CONV_CH), np.float32),
                "S": np.zeros((R.LIN_V_HEADS, R.DK, R.DV), np.float32)})
         pos = 0
         # prefill 5 text tokens, decode 1, then a 3-row chunk with distinct (t, h, w) positions
@@ -288,7 +291,7 @@ def main():
     for dt in (torch.float32, torch.bfloat16):
         check_text(hf, dt)
         check_vision(hf, dt)
-    print(f"{sum(RESULTS)}/{len(RESULTS)} PASS")
+    print(f"Qwen3.5-{R.SIZE}: {sum(RESULTS)}/{len(RESULTS)} PASS")
     sys.exit(0 if all(RESULTS) else 1)
 
 

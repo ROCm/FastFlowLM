@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Every tensor of Qwen/Qwen3.5-2B, one row each, for precision.md.
+"""Every tensor of Qwen/Qwen3.5-2B or -4B, one row each, for precision.md.
 
 Reads the safetensors headers over HTTP (range requests: 8-byte length, then
 the JSON header) and, when given, the local GGUF's header (gguf package).
 Writes the table rows and the summary to stdout.
 
-  <converter venv>/bin/python -I tools/list_weights.py [--gguf <file>] > rows.md
+  <converter venv>/bin/python -I tools/list_weights.py [--size 2B|4B] [--gguf <file>] > rows.md
 """
 import argparse
 import fnmatch
@@ -14,9 +14,9 @@ import re
 import struct
 import urllib.request
 
-REPO = "Qwen/Qwen3.5-2B"
+# Per size: Q heads, GDN qk / v heads (config.json of Qwen/Qwen3.5-<size>).
+SIZES = {"2B": (8, 16, 16), "4B": (16, 16, 32)}
 REV = "main"
-URL = f"https://huggingface.co/{REPO}/resolve/{REV}/"
 
 # Rules over q4nx names, first match wins (request.md, then the plan stage).
 RULES = [
@@ -52,8 +52,10 @@ def safetensors_header(url):
     return h
 
 
-def names(hf):
+def names(hf, size):
     """HF name -> (q4nx name, GGUF name, note). '-' = not converted."""
+    qh, nk, nv = SIZES[size]
+    t5 = nv != nk   # V heads reordered (GGUF tiled -> HF grouped) only when there are more v than qk heads
     if hf.startswith("mtp."):
         return "-", "-", "MTP head: not used (no speculative decoding)"
     if hf.startswith("model.visual."):
@@ -74,21 +76,21 @@ def names(hf):
         "mlp.gate_proj.weight": (L + "mlp.gate_up_proj.weight", G + "ffn_gate.weight", "gate rows of the GLU panels (32 gate | 32 up)"),
         "mlp.up_proj.weight": (L + "mlp.gate_up_proj.weight", G + "ffn_up.weight", "up rows of the GLU panels (32 gate | 32 up)"),
         "mlp.down_proj.weight": (L + "mlp.down_proj.weight", G + "ffn_down.weight", ""),
-        "self_attn.q_proj.weight": (L + "self_attn.q_proj.weight", G + "attn_q.weight", "rows reordered to [q 8x256 | gate 8x256]"),
+        "self_attn.q_proj.weight": (L + "self_attn.q_proj.weight", G + "attn_q.weight", f"rows reordered to [q {qh}x256 | gate {qh}x256]"),
         "self_attn.k_proj.weight": (L + "self_attn.k_proj.weight", G + "attn_k.weight", ""),
         "self_attn.v_proj.weight": (L + "self_attn.v_proj.weight", G + "attn_v.weight", ""),
         "self_attn.o_proj.weight": (L + "self_attn.o_proj.weight", G + "attn_output.weight", ""),
         "self_attn.q_norm.weight": (L + "self_attn.q_norm.weight", G + "attn_q_norm.weight", "1 + w in GGUF"),
         "self_attn.k_norm.weight": (L + "self_attn.k_norm.weight", G + "attn_k_norm.weight", "1 + w in GGUF"),
-        "linear_attn.in_proj_qkv.weight": (L + "linear_attn.qkv_proj.weight", G + "attn_qkv.weight", ""),
-        "linear_attn.in_proj_z.weight": (L + "self_attn.gate_proj.weight", G + "attn_gate.weight", "z (gate of the gated norm)"),
-        "linear_attn.in_proj_a.weight": (L + "linear_attn.ssm_alpha_proj.weight", G + "ssm_alpha.weight", "stored transposed [D][16]"),
-        "linear_attn.in_proj_b.weight": (L + "linear_attn.ssm_beta_proj.weight", G + "ssm_beta.weight", "stored transposed [D][16]"),
-        "linear_attn.A_log": (L + "linear_attn.ssm_a", G + "ssm_a", "GGUF holds -exp(A_log)"),
-        "linear_attn.dt_bias": (L + "linear_attn.ssm_dt.bias", G + "ssm_dt.bias", ""),
-        "linear_attn.conv1d.weight": (L + "linear_attn.ssm_conv1d.weight", G + "ssm_conv1d.weight", "stored [TAPS 4][6144]"),
+        "linear_attn.in_proj_qkv.weight": (L + "linear_attn.qkv_proj.weight", G + "attn_qkv.weight", "v rows to grouped V-head order" if t5 else ""),
+        "linear_attn.in_proj_z.weight": (L + "self_attn.gate_proj.weight", G + "attn_gate.weight", "z (gate of the gated norm)" + ("; V heads grouped order" if t5 else "")),
+        "linear_attn.in_proj_a.weight": (L + "linear_attn.ssm_alpha_proj.weight", G + "ssm_alpha.weight", f"stored transposed [D][{nv}]" + ("; V heads to grouped order" if t5 else "")),
+        "linear_attn.in_proj_b.weight": (L + "linear_attn.ssm_beta_proj.weight", G + "ssm_beta.weight", f"stored transposed [D][{nv}]" + ("; V heads to grouped order" if t5 else "")),
+        "linear_attn.A_log": (L + "linear_attn.ssm_a", G + "ssm_a", "GGUF holds -exp(A_log)" + ("; V heads to grouped order" if t5 else "")),
+        "linear_attn.dt_bias": (L + "linear_attn.ssm_dt.bias", G + "ssm_dt.bias", "V heads to grouped order" if t5 else ""),
+        "linear_attn.conv1d.weight": (L + "linear_attn.ssm_conv1d.weight", G + "ssm_conv1d.weight", f"stored [TAPS 4][{(2 * nk + nv) * 128}]" + ("; v channels to grouped order" if t5 else "")),
         "linear_attn.norm.weight": (L + "linear_attn.ssm_norm.weight", G + "ssm_norm.weight", "w as is (no 1 +)"),
-        "linear_attn.out_proj.weight": (L + "linear_attn.ssm_out_proj.weight", G + "ssm_out.weight", ""),
+        "linear_attn.out_proj.weight": (L + "linear_attn.ssm_out_proj.weight", G + "ssm_out.weight", "columns to grouped V-head order" if t5 else ""),
     }
     return table[t]
 
@@ -102,9 +104,11 @@ def precision(q4nx):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--size", default="2B", choices=sorted(SIZES))
     ap.add_argument("--gguf")
     ap.add_argument("--index", default=None, help="local model.safetensors.index.json (else fetched)")
     a = ap.parse_args()
+    URL = f"https://huggingface.co/Qwen/Qwen3.5-{a.size}/resolve/{REV}/"
 
     if a.index:
         index = json.load(open(a.index))
@@ -136,7 +140,7 @@ def main():
             n *= d
         total += n
         src_bytes += n * dt_bytes[h["dtype"]]
-        q4, gn, note = names(hf)
+        q4, gn, note = names(hf, a.size)
         g = gg.get(gn, ("-", 0))[0] if gn not in ("-", "(not in GGUF)") else "-"
         p = precision(q4)
         c = per.setdefault(p, [0, 0, 0])

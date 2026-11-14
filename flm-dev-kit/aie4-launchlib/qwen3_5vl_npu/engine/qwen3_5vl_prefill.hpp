@@ -96,7 +96,7 @@ public:
     activations.reserve("ab", rows * qwen3_5vl_spec::lin_ab_row * 2);
     activations.reserve("qkvc", rows * LIN_QKV * 2);
     activations.reserve("o", rows * LIN_V * 2);
-    activations.reserve("mix", rows * std::max(LIN_V, DQ) * 2); // rms_gated out; full: q [L][8][256]
+    activations.reserve("mix", rows * std::max(LIN_V, DQ) * 2); // rms_gated out; full: q [L][Q heads][256]
     activations.reserve("att", rows * DQ * 2);
     activations.reserve("attn_r", rows * ROW_BYTES);
     activations.reserve("gu", rows * 2 * MLP_I * 2);

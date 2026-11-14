@@ -1,4 +1,4 @@
-# config/attn_fused.toml -- the attn_fused numbers of Qwen3.5-2B (the kernel stage's config, tested there).
+# config/2b/attn_fused.toml -- the attn_fused numbers of Qwen3.5-2B (the kernel stage's config, tested there).
 # make copy builds the op attn_fused with this file.
 
 HEAD_DIM = 256

@@ -1,50 +1,77 @@
-# qwen3_5vl_npu for aie_next (Qwen3.5-2B, text + vision)
+# qwen3_5vl_npu for aie_next (Qwen3.5-2B and -4B, text + vision)
 
 FastFlowLM's `qwen3_5vl_npu` class (family `qwen3.5`) on the aie_next NPU:
 `libqwen3_5vl_npu_aie_next.so` / `qwen3_5vl_npu_aie_next.dll`. flm loads it on
-aie_next silicon and calls `flm_engine_create`. It serves Qwen3.5-2B only: the
-ops are built at the 2B's numbers, and the constructor refuses another
-config.json.
+aie_next silicon and calls `flm_engine_create`. One library serves two sizes:
+the constructor reads config.json's `hidden_size` (2048: 2B, 2560: 4B) and
+refuses any other, or a config whose other numbers differ from that size's.
 
-## The model (config.json, flat; `qwen3_5vl_spec.hpp` holds every number)
+## The models (config.json, flat; `qwen3_5vl_spec.hpp` holds every number)
 
-- 24 layers. Layer l is full attention when (l + 1) % 4 == 0 (3 7 11 15 19 23),
-  else linear attention (Gated DeltaNet). Each layer ends with a SwiGLU MLP (I 6144).
-- D 2048, vocab 248320, RMSNorm eps 1e-6, norms stored as 1 + w (the converter's).
-- Full attention: 8 q heads, 2 kv heads, head 256, output gate (q_proj rows
-  [q | gate]), q / k RMSNorm, M-RoPE on 64 of 256 dims (theta 1e7, interleaved
-  t / h / w per frequency).
-- Linear attention: 16 qk heads and 16 v heads of 128, conv1d 4 taps, state S fp32.
+| | 2B | 4B |
+|---|---|---|
+| layers (full attention: (l + 1) % 4 == 0) | 24 (6 full) | 32 (8 full) |
+| D | 2048 | 2560 |
+| MLP I (SwiGLU) | 6144 | 9216 |
+| full attention q / kv heads (head 256) | 8 / 2 | 16 / 4 |
+| linear attention qk / v heads (128) | 16 / 16 | 16 / 32 (v head h uses qk head h / 2) |
+| vision merger out | 2048 | 2560 |
+| FLM folder / images name | Qwen3.5-2B-NPU2-dev04 | Qwen3.5-4B-NPU2-dev04 |
+
+Both:
+- vocab 248320, RMSNorm eps 1e-6, norms stored as 1 + w (the converter's).
+- Full attention: output gate (q_proj rows [q | gate]), q / k RMSNorm, M-RoPE on 64
+  of 256 dims (theta 1e7, interleaved t / h / w per frequency).
+- Linear attention (Gated DeltaNet): conv1d 4 taps, state S fp32.
 - Tied embedding: kept on the host as the GGUF's Q6_K blocks (a row dequantized per
   token); lm_head is Q4_K (the converter re-quantized it).
 - Vision: 24 ViT blocks (1024, 16 heads of 64, MLP 4096, GELU tanh), 2 x 2 patch
-  merger to 2048. `vision_weight.q4nx` beside `model.q4nx`; without it the engine is text only.
+  merger to D. `vision_weight.q4nx` beside `model.q4nx`; without it the engine is text only.
+
+## One library, two sizes
+
+The ops of a size are built at its numbers, and the two sizes' ops share names
+and namespaces. So `qwen3_5vl_size.cpp` (the engine) is compiled once a size, with
+`QWEN3_5VL_SIZE` picking the spec's numbers, inside namespace `qwen3_5vl_2b` or
+`qwen3_5vl_4b`, against `pkg/common` + `pkg/<size>`; the two never meet in the link.
+`qwen3_5vl_npu.cpp` (FLM's class) holds no model number: it asks each size's
+`create()` and forwards every call to the one that took the config.
+
+| ops | packages | built from |
+|---|---|---|
+| std ops (rms_norm, q4k_dequant, gemm, silu_mul), vision_mm, vision_attn | `pkg/common` | `config/common` (the same numbers for both) |
+| mvm, attn_fused, gdn_decode_group, qk_norm_rope, attn_prefill, conv1d, gdn_prefill_group, rms_gated | `pkg/2b`, `pkg/4b` | `config/2b`, `config/4b` |
+
+Each size's images folder (`images/<its name>`) gets `pkg/common` + `pkg/<size>`.
 
 ## Files
 
 | file | what |
 |---|---|
-| `qwen3_5vl_spec.hpp` | every model number, `is_full(layer)`, the shortcuts |
+| `qwen3_5vl_spec.hpp` | every model number (shared, then per size), `is_full(layer)`, the shortcuts |
 | `qwen3_5vl_layout.hpp` | kv rows, rope spare rows, the embedding's Q6_K row |
+| `qwen3_5vl_engine.hpp` | what FLM's class sees of a size: the engine interface, the saved state, the two `create()` |
+| `qwen3_5vl_size.cpp` | one size's engine (built once a size): config check, image payload -> tokens + M-RoPE positions |
 | `engine/qwen3_5vl_model.hpp` | weights, tables, caches (the device layout), rope table, embedding, npu manager |
 | `engine/qwen3_5vl_decode.hpp` | the decode runlist |
 | `engine/qwen3_5vl_prefill.hpp` | one runlist per chunk size |
 | `engine/qwen3_5vl_vision.hpp` | the vision tower (dynamic calls + host steps) |
 | `engine/qwen3_5vl_context.hpp` | length, rope offset, checkpoint / saved states |
-| `qwen3_5vl_npu.cpp` | FLM's class, image payload -> tokens + M-RoPE positions, state table, `flm_engine_create` |
-| `config/<op>.toml` | each op's numbers (empty for the std ops); `make copy` builds `pkg/` |
+| `qwen3_5vl_npu.cpp` | FLM's class (picks the size), the state table, `flm_engine_create` |
+| `config/<set>/<op>.toml` | each op's numbers (empty for the std ops); `make copy` builds `pkg/<set>/` |
 | `test/test_flm.cpp`, `test/test_load.cpp` | the tests below (not shipped) |
-| `test/*_ids.txt`, `test/tok.py`, `test/make_image.py` | the tests' inputs (see Sources) |
-| `tools/` | the CPU reference and the table checks (see Sources) |
-| `docs/Qwen3.5-2B/` | the contracts the engine was built to (see Sources) |
+| `test/*_ids.txt`, `test/tok.py`, `test/make_image.py` | the tests' inputs, for both sizes (one tokenizer) |
+| `test/run_tests.sh`, `test/serve_*_req.json` | every test of a size in one run; flm serve requests (see Sources) |
+| `tools/` | the CPU reference and the table checks, both sizes (see Sources) |
+| `docs/Qwen3.5-2B/`, `docs/Qwen3.5-4B/` | the contracts the engine was built to (see Sources) |
 
 ## Calls
 
-Decode, one runlist of 121 calls a token:
+Decode, one runlist a token: 5 calls a layer + 1 (2B 121, 4B 161):
 
-| linear layer (18) | full layer (6) |
+| linear layer (2B 18, 4B 24) | full layer (2B 6, 4B 8) |
 |---|---|
-| mvm norm + qkv 6144 \| z 2048 | mvm norm + q \| gate \| k \| v 5120 |
+| mvm norm + qkv \| z (2B 6144 \| 2048, 4B 8192 \| 4096) | mvm norm + q \| gate \| k \| v (2B 5120, 4B 10240) |
 | gdn_decode_group | attn_fused |
 | mvm out_proj | mvm o_proj |
 | mvm_glu norm + gate \| up + SiLU-mul | same |
@@ -60,7 +87,7 @@ runs as the largest chunks that fit; the rest, under 16 tokens, through decode):
 | rms_norm (+ residual) | rms_norm (+ residual) |
 | q4k_dequant + gemm qkv | q4k_dequant + gemm q \| gate \| k \| v |
 | q4k_dequant + gemm z | qk_norm_rope (rope_per_chunk) |
-| gemm alpha \| beta (bf16 weight [64][2048], made at load) | attn_prefill |
+| gemm alpha \| beta (bf16 weight [64][D], made at load) | attn_prefill |
 | conv1d | q4k_dequant + gemm o_proj |
 | gdn_prefill_group | rms_norm (+ residual) |
 | rms_gated | MLP: q4k_dequant + gemm gate \| up, silu_mul (panel 32), q4k_dequant + gemm down |
@@ -85,17 +112,20 @@ fc2 (vision_mm), residual (host); merger LayerNorm (host), fc1 + GELU, fc2
 ```bash
 cd FLM_DLL/detail/aie_next/qwen3_5vl_npu
 make copy NPU_PLATFORM=aie_next      # developers: the op packages into pkg/ (AIE toolchain, one aiecc at a time)
-make -j8 NPU_PLATFORM=aie_next all   # the .so and build/aie_next/lib/images/Qwen3.5-2B-NPU2-dev04
-make NPU_PLATFORM=aie_next install FLM_REPO=<FastFlowLM>
+                                     # CONFIG_SETS=4b: only pkg/4b (8 ops, 7 min)
+make -j8 NPU_PLATFORM=aie_next all   # the .so and build/aie_next/lib/images/Qwen3.5-{2B,4B}-NPU2-dev04
+make NPU_PLATFORM=aie_next install FLM_REPO=<FastFlowLM>   # the .so and both images folders
 ```
 
 Windows: the Makefile's Windows branch (MSVC, from the committed `pkg/`).
 `workflow/plugin/skills/engine-assembly/wincheck.sh` passes; the real MSVC build is untested here.
 
-## Tests and numbers (2026-11-12, model folder `qwen3_5_2b_r2-aie_next`)
+## Tests and numbers (2026-11-13, model folders `qwen3_5_2b_r2-aie_next`, `qwen3_5_4b_r2-aie_next`)
+
+`SIZE=2b|4b` picks the size the tests run (default 2b); MODEL_DIR must be that size's folder.
 
 ```bash
-M=MODEL_DIR=<model folder>; T=$PWD/test; B=../../../build/qwen3_5vl_npu
+M="SIZE=4b MODEL_DIR=<model folder>"; T=$PWD/test; B=../../../build/qwen3_5vl_npu
 make NPU_PLATFORM=aie_next flm_test $M FLM_TEST="gen --tokens 30" PROMPT_IDS=$T/short_ids.txt
 make NPU_PLATFORM=aie_next flm_test $M FLM_TEST="gen --prompt 1000 --tokens 60" PROMPT_IDS=$T/long_ids.txt
 make NPU_PLATFORM=aie_next flm_test $M FLM_TEST="prefill --prompt 100"   # also "prefill --prompt 2100", state, grow, multiturn
@@ -105,58 +135,66 @@ make NPU_PLATFORM=aie_next load_test $M PROMPT_IDS=$T/short_ids.txt   # after Fa
 MODEL_DIR=<model folder> python3 -I test/tok.py dec <ids>             # greedy ids -> text (pip tokenizers)
 ```
 
-| test | result |
-|---|---|
-| gen, "What is the capital of France?" | "The capital of France is Paris." |
-| gen, 483-token story + "summarize" | a correct two-sentence summary |
-| prefill (100 and 2100 random tokens vs decode) | cos 0.99994, same argmax |
-| state (read / write / write_kv / checkpoint) | bit-exact |
-| grow 4096 -> 8192 mid-conversation | bit-exact, 8 steps |
-| multiturn (turn 2 on the live context vs one prefill) | cos 0.99991, same argmax |
-| load_test (aie2p library loaded first) | state table bit-exact round trip, same tokens |
-| image 448 x 448 (red circle, yellow square on blue) | "A red circle and a yellow square are placed on a blue background." |
-| image 320 x 576, "where is the circle" | "The red circle is on the right side of the image, and the yellow square is on the left side." |
-| image tokens across a chunk and the decoded tail | coherent colors |
-| soak: 5 x prefill + 5 x gen (chunks 64, 32, 16) | 10 / 10 |
+Both sizes, the same library:
 
-| number | value |
-|---|---|
-| decode | 13.2 - 13.7 ms a token (context 8192 and 32768) |
-| prefill 128 / 512 / 2048 | 1305 / 2440 / 2790 tok/s (98 / 210 / 735 ms) |
-| load (weights + 558 kernels, ELF) | 8.4 - 13.5 s |
-| image 28 x 28 patches + 217-token prompt | 0.6 - 0.8 s prefill (tower included) |
+| test | 2B | 4B |
+|---|---|---|
+| gen, "What is the capital of France?" | "The capital of France is Paris." | same |
+| gen, 483-token story + "summarize" | a correct two-sentence summary | "...an old fisherman named Tomas who lives in a small seaside village. Every morning, he rows his small boat out..." |
+| prefill (100 / 2100 random tokens vs decode) | cos 0.99994 / 0.99994, same argmax | cos 0.99995 / 0.99992, same argmax |
+| state (read / write / write_kv / checkpoint) | 4 / 4 bit-exact | 4 / 4 bit-exact |
+| grow 4096 -> 8192 mid-conversation | 8 / 8 steps bit-exact | 8 / 8 steps bit-exact |
+| multiturn (turn 2 on the live context vs one prefill) | cos 0.99991, same argmax | cos 0.99992, same argmax |
+| load_test (aie2p library loaded first) | state_estimate_bytes 19,832,832, round trip bit-exact | 52,297,728, round trip bit-exact |
+| image 448 x 448 (red circle, yellow square on blue) | "A red circle and a yellow square are placed on a blue background." | same |
+| image 320 x 576, "where is the circle" | "The red circle is on the right side of the image, and the yellow square is on the left side." | same |
+| image 128 x 128, tokens across a chunk and the decoded tail | "two distinct colors: Blue ..." | same |
+| wide image again (soak) | 11 / 12 (one hang, see Open) | 9 / 9 |
 
-What is not checked: logits against the upstream model (no CPU model of the
+| number | 2B | 4B |
+|---|---|---|
+| decode (context 8192; 32768 the same) | 13.2 - 13.7 ms a token | 25.2 - 26.8 ms a token |
+| prefill 128 / 512 / 2048 | 1305 / 2440 / 2790 tok/s (98 / 210 / 735 ms) | 454 / 699 - 774 / 848 tok/s (282 / 661 - 732 / 2416 ms) |
+| load (weights + 558 kernels, ELF) | 8.3 - 16.1 s | 10.0 - 13.3 s |
+| image 28 x 28 patches + 217-token prompt (tower included) | 0.6 - 1.0 s | 1.16 s |
+
+The 4B decode is the sum of its ops' times (the kernel stage's: about 24.5 ms for
+32 layers and the head). What is not checked: logits against the upstream model (no CPU model of the
 whole graph here); the internal checks above and coherent answers stand for it.
 
 ## Open
 
 - The image tests above feed the payload directly; through flm, config.json's
-  `vision_config` carries the `QWEN3_5_*` preprocessing keys (`make_folder.py`, below).
+  `vision_config` carries the `QWEN3_5_*` preprocessing keys (`FLM_Q4NX_Converter/tools/qwen35_aie_next/make_folder.py`).
 - An image takes at most 4096 patches (1024 tokens); larger throws in prefill.
 - The merger uses vision_mm's tanh GELU (HF: erf; < 1e-3 apart).
+- One ERT_CMD_STATE_TIMEOUT in 21 wide-image runs (2B, 2026-11-13): after the image
+  prefill, a runlist waited on a shim S2MM channel (`wait_tcts tile_0_0, shim_s2mm_1`).
+  It did not come back in 19 more runs (2B 11, 4B 8); the 2B's runlists are those of 2026-11-12.
 
 ## Sources
 
-Everything the engine was made from lives in the repo (2026-11-12, workflow run qwen3_5_2b_r2).
+Everything the engine was made from lives in the repo (2B: 2026-11-12, workflow run qwen3_5_2b_r2;
+4B: 2026-11-13, run qwen3_5_4b_r2, derived from the 2B's: same graph, ops and layouts, the 4B's numbers).
 
 | what | where |
 |---|---|
-| the contracts: graph, weights, precision, the request | `docs/Qwen3.5-2B/graph.md`, `weights.md`, `precision.md`, `request.md` |
-| how each op is called at the 2B's numbers, and its test | `docs/Qwen3.5-2B/ops/*.md` |
-| the op configs as the ops were tested | `docs/Qwen3.5-2B/op_configs/*.toml`: the 10 the engine uses equal `config/` (less its 3 comment lines); `attn.toml` and `rms_add.toml` only feed the attn_prefill and mvm tests |
-| CPU reference (numpy) and its check against transformers | `tools/reference.py`, `tools/check_reference.py` |
+| the contracts: graph, weights, precision, the request | `docs/Qwen3.5-<size>/graph.md`, `weights.md`, `precision.md`, `request.md` (the 4B's graph.md section 15: what changed from the 2B) |
+| how each op is called at a size's numbers, and its test | `docs/Qwen3.5-<size>/ops/*.md` |
+| the op configs as the ops were tested | `docs/Qwen3.5-<size>/op_configs/*.toml`: the ones the engine uses equal `config/common` and `config/<size>` (less the comment lines); `attn.toml` and `rms_add.toml` only feed the attn_prefill and mvm tests |
+| CPU reference (numpy) and its check against transformers, one script for both sizes (`QWEN35_SIZE` / the size argument, default 2B) | `tools/reference.py`, `tools/check_reference.py` |
 | the weight list and the precision / weights table check | `tools/list_weights.py`, `tools/check_tables.py` |
 | test inputs | `test/*_ids.txt` (chat-templated prompts; image ones hold the pad ids), `test/make_image.py` (pixels), `test/tok.py` |
-| flm serve requests (after `make install`) | `test/serve_long_req.json` (2783-token prompt), `test/serve_image_req.json` (448 x 448 PNG): `curl -s localhost:52625/v1/chat/completions -H 'Content-Type: application/json' -d @test/serve_long_req.json` |
-| the model folder (q4nx, config, tokenizer) and its check | `FLM_Q4NX_Converter/convert.py -p aie_next -f qwen3.5-2B`, `FLM_Q4NX_Converter/tools/qwen35_aie_next/` |
+| flm serve requests (after `make install`) | `test/serve_long_req.json` (2783-token prompt), `test/serve_image_req.json` (448 x 448 PNG), `test/serve_turn2_req.json` (a second turn: hits the prefix cache): `curl -s localhost:52625/v1/chat/completions -H 'Content-Type: application/json' -d @test/serve_long_req.json`. They name `qwen3.5:2b`; for the 4B: `sed 's/qwen3.5:2b/qwen3.5:4b/' test/serve_long_req.json \| curl ... -d @-` |
+| every engine test of a size, one log each | `MODEL_DIR=<folder> test/run_tests.sh 2b\|4b [test ...]` (makes the three test images with `test/make_image.py`; logs in `FLM_DLL/build/qwen3_5vl_npu/test_logs`) |
+| the model folder (q4nx, config, tokenizer) and its check | `FLM_Q4NX_Converter/convert.py -p aie_next -f qwen3.5-2B` (or `qwen3.5-4B`), `FLM_Q4NX_Converter/tools/qwen35_aie_next/` (its README: both sizes) |
 
 ```bash
 cd FLM_DLL/detail/aie_next/qwen3_5vl_npu
 P=../../../../FLM_Q4NX_Converter/venv/bin/python     # numpy, torch, gguf
 # modeling_qwen3_5.py of transformers 46b887d9 (once):
 curl -sLo <dir>/modeling_qwen3_5.py https://raw.githubusercontent.com/huggingface/transformers/46b887d9705c6107cec7ed3335cd63cf93f33a23/src/transformers/models/qwen3_5/modeling_qwen3_5.py
-$P -I tools/check_reference.py <dir>/modeling_qwen3_5.py        # 33/33 PASS
-$P -I tools/list_weights.py --gguf <qwen3.5-2b-q4-k-m.gguf> | grep -c '^| [0-9]'   # 632
-python3 -I tools/check_tables.py                                   # 618 rows checked; missing [] precision differs []
+$P -I tools/check_reference.py <dir>/modeling_qwen3_5.py 2B     # Qwen3.5-2B: 33/33 PASS (4B: the same)
+$P -I tools/list_weights.py --size 2B --gguf <qwen3.5-2b-q4-k-m.gguf> | grep -c '^| [0-9]'   # 632 (4B: 738)
+python3 -I tools/check_tables.py 2B                                # 618 rows checked; missing [] precision differs [] (4B: 724)
 ```

@@ -1,12 +1,14 @@
 """Every non-skip precision.md row has a weights.md row with the same precision.
 
-  python3 -I tools/check_tables.py [docs/Qwen3.5-2B]
+  python3 -I tools/check_tables.py [2B | 4B | <docs folder>]      (default 2B: docs/Qwen3.5-2B)
 """
 import os
 import re
 import sys
 
-d = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "Qwen3.5-2B")
+d = sys.argv[1] if len(sys.argv) > 1 else "2B"
+if d in ("2B", "4B"):
+    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "Qwen3.5-" + d)
 w = open(os.path.join(d, "weights.md")).read().split("\n")
 miss, bad, n = set(), set(), 0
 for line in open(os.path.join(d, "precision.md")):

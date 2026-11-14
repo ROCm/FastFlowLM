@@ -18,16 +18,16 @@
 // its first layer (kLinearLayer, kFullLayer), and every layer of a kind
 // reserves the same parts in the same order, so one app serves the kind.
 //
-// Device layout (reserve order; Q4_K = 64 x 256 chunks of 9472 B):
-//   weights, linear: lin_qkv [6144 x 2048] | lin_z [2048 x 2048] | lin_out [2048 x 2048] |
-//                    gate_up [12288 x 2048] ([32 gate | 32 up] panels) | down [2048 x 6144] |
-//                    ab_gemm bf16 [64][2048] (alpha^T rows 0..15, beta^T 16..31, zeros)
-//   weights, full:   att_qkv [5120 x 2048] (q | gate | k | v) | att_o | gate_up | down
-//   tables, linear:  input_norm | post_norm | conv_w bf16 [4][6144] | ab_w (pack_ab_w) | ssm_norm [128]
+// Device layout (reserve order; Q4_K = 64 x 256 chunks of 9472 B; NV = v heads):
+//   weights, linear: lin_qkv [LIN_QKV x D] | lin_z [LIN_V x D] | lin_out [D x LIN_V] |
+//                    gate_up [2 MLP_I x D] ([32 gate | 32 up] panels) | down [D x MLP_I] |
+//                    ab_gemm bf16 [lin_ab_row][D] (alpha^T rows 0..NV-1, beta^T NV..2NV-1, zeros)
+//   weights, full:   att_qkv [ATT_QKV x D] (q | gate | k | v) | att_o | gate_up | down
+//   tables, linear:  input_norm | post_norm | conv_w bf16 [4][LIN_QKV] | ab_w (pack_ab_w) | ssm_norm [128]
 //   tables, full:    input_norm | post_norm | qk_norm [q_norm 256 | k_norm 256]
-//   caches, linear:  conv_state bf16 [3][6144] | S fp32 [16][4][128][32]
-//   caches, full:    k, v bf16 [2][kv_rows][256]
-//   head:            lm_head Q4_K [248320 x 2048] | final_norm
+//   caches, linear:  conv_state bf16 [3][LIN_QKV] | S fp32 [NV][4][128][32]
+//   caches, full:    k, v bf16 [KV_HEADS][kv_rows][256]
+//   head:            lm_head Q4_K [248320 x D] | final_norm
 //   params:          pos int32 [8] | rope bf16 [kv_rows + ROPE_SPARE_ROWS][64]
 // The embedding stays on the host as ggml Q6_K blocks; a token's row is
 // dequantized when it is used.
@@ -149,7 +149,7 @@ public:
           } else {
             read(tables, "conv_w", "linear_attn.ssm_conv1d.weight");
             read(tables, "ssm_norm", "linear_attn.ssm_norm.weight");
-            // alpha / beta bf16 [D][16]; A (= -exp(A_log)) and dt_bias fp32 [16]
+            // alpha / beta bf16 [D][NV]; A (= -exp(A_log)) and dt_bias fp32 [NV]
             const std::string prefix = "model.layers." + std::to_string(layer) + ".linear_attn.";
             std::vector<uint16_t> alpha((size_t)D * kAbW), beta((size_t)D * kAbW);
             float A[kAbW], dt_bias[kAbW];
@@ -158,7 +158,7 @@ public:
             file->read(prefix + "ssm_a", A, sizeof(A));
             file->read(prefix + "ssm_dt.bias", dt_bias, sizeof(dt_bias));
             gdn_decode_group::pack_ab_w(tables.ptr<uint32_t>("ab_w"), alpha.data(), beta.data(), A, dt_bias);
-            // prefill's alpha | beta gemm weight [64][D]: alpha^T, beta^T, zero rows (the arena is cleared)
+            // prefill's alpha | beta gemm weight [lin_ab_row][D]: alpha^T, beta^T, zero rows (the arena is cleared)
             uint16_t *ab = weights.ptr<uint16_t>("ab_gemm");
             std::memset(ab, 0, weights.bytes("ab_gemm"));
             for (int k = 0; k < D; ++k)

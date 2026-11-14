@@ -45,7 +45,7 @@ public:
     activations.reserve("xh_in", 2 * ROW_BYTES);                          // [x | h]
     activations.reserve("xh_post", 2 * ROW_BYTES);                        // [x | h]
     activations.reserve("qkvz", (size_t)std::max(LIN_QKV + LIN_V, ATT_QKV) * 2); // linear qkv | z; full q | gate | k | v
-    activations.reserve("mix", (size_t)4 * DQ * 2);                       // gdn y or attention [8][256] (4 rows: spare)
+    activations.reserve("mix", (size_t)4 * DQ * 2);                       // gdn y or attention [Q heads][256] (4 rows: spare)
     activations.reserve("attn_r", ROW_BYTES);
     activations.reserve("act", (size_t)MLP_I * 2);
     activations.reserve("mlp_r", ROW_BYTES);

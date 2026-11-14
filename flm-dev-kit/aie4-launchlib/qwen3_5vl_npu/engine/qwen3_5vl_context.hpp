@@ -16,20 +16,12 @@
 
 #pragma once
 
+#include "qwen3_5vl_engine.hpp" // qwen3_5vl_saved_state: shared by the sizes
 #include "qwen3_5vl_model.hpp"
 
 #include <algorithm>
 #include <memory>
 #include <vector>
-
-/// A saved context, flm_state_api.h's opaque flm_state.
-struct qwen3_5vl_saved_state {
-  size_t fixed_bytes = 0, row_bytes = 0; // the recurrent state; a row's K and V over the full layers
-  bool filled = false;
-  int context_length = 0, kv_from = 0, rope_offset = 0;
-  std::vector<std::vector<uint16_t>> k, v;   // [LAYERS]: a full layer's rows (empty for linear layers)
-  std::vector<std::vector<uint8_t>> recurrent; // [LAYERS]: a linear layer's conv_state | S (empty for full layers)
-};
 
 class qwen3_5vl_context {
 public:
