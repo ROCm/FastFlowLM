@@ -1,0 +1,13 @@
+/* Only the engine class, its saved-state table and FLM's entry point leave the .so; everything else stays local. */
+{
+  global:
+    qwen3_5vl_state_api;
+    flm_engine_create;
+    extern "C++" {
+      qwen3_5vl_npu::[!I]*;  /* not Impl */
+      "typeinfo for qwen3_5vl_npu";
+      "typeinfo name for qwen3_5vl_npu";
+      "vtable for qwen3_5vl_npu";
+    };
+  local: *;
+};

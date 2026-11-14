@@ -9,7 +9,9 @@
 // call (checked), then a runlist of 16 calls (timed). Then a chain check: L 37
 // then L 1 on one state buffer equals one reference pass over the 38 rows.
 //
-//   test_conv1d.exe --package DIR [--L 1,256,2048] [--iters N]
+// --zero 1: the per-L cases start from a zero state (a new sequence), else a random one.
+//
+//   test_conv1d.exe --package DIR [--L 1,256,2048] [--iters N] [--zero 1]
 //
 //===----------------------------------------------------------------------===//
 
@@ -26,11 +28,13 @@
 int main(int argc, char **argv) {
   std::string package, Ls = "1,37,256";
   int iters = 5;
+  bool zero = false;
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string o = argv[i];
     if (o == "--package") package = argv[i + 1];
     else if (o == "--L") Ls = argv[i + 1];
     else if (o == "--iters") iters = std::atoi(argv[i + 1]);
+    else if (o == "--zero") zero = std::atoi(argv[i + 1]) != 0;
   }
   std::vector<int> lens;
   std::stringstream ss(Ls);
@@ -69,7 +73,7 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < (size_t)L * C; ++i) c.x.map<uint16_t *>()[i] = cpux::to_bf16(nd(gen));
     for (size_t i = 0; i < (size_t)TAPS * C; ++i) c.w.map<uint16_t *>()[i] = cpux::to_bf16(0.5f * nd(gen));
     c.state0.resize((size_t)STATE * C);
-    for (auto &v : c.state0) v = cpux::to_bf16(nd(gen));
+    for (auto &v : c.state0) v = zero ? (uint16_t)(nd(gen), 0) : cpux::to_bf16(nd(gen)); // same draws either way
     std::memcpy(c.state.map<uint16_t *>(), c.state0.data(), c.state0.size() * 2);
     std::memset(c.y.map<char *>(), 0xff, (size_t)L * C * 2);
     for (xrt::bo *b : {&c.x, &c.w, &c.state, &c.y}) b->sync(XCL_BO_SYNC_BO_TO_DEVICE);

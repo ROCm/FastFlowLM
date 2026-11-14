@@ -1,0 +1,6 @@
+D = 2048
+V_HEADS = 16
+QK_HEADS = 16
+DK = 128
+DV = 128
+L2_EPS = 1e-6

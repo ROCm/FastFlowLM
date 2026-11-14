@@ -72,7 +72,9 @@ int main(int argc, char **argv) {
   std::uniform_real_distribution<float> ud(0.8f, 1.2f);
 
   xrt::bo qkv = xrt::ext::bo{device, (size_t)QKV_LEN * 2}, norm = xrt::ext::bo{device, 1024};
-  xrt::bo rope = xrt::ext::bo{device, (size_t)kv_rows * 128};
+  // the engine's table: kv_rows + 2048 rows (image rows, the spare-row decode of an image token)
+  const int rope_rows = kv_rows + 2048;
+  xrt::bo rope = xrt::ext::bo{device, (size_t)rope_rows * 128};
   xrt::bo k = xrt::ext::bo{device, cache_elems * 2}, v = xrt::ext::bo{device, cache_elems * 2};
   std::vector<uint16_t> q_norm(256), k_norm(256);
   for (int i = 0; i < 256; ++i) {
@@ -80,7 +82,7 @@ int main(int argc, char **argv) {
     norm.map<uint16_t *>()[256 + i] = k_norm[i] = to_bf16(ud(gen));
   }
   for (int i = 0; i < QKV_LEN; ++i) qkv.map<uint16_t *>()[i] = to_bf16(nd(gen));
-  for (int p = 0; p < kv_rows; ++p)
+  for (int p = 0; p < rope_rows; ++p)
     for (int j = 0; j < 32; ++j) {
       const float angle = 1.0f / std::pow(qwen3_5_spec::rope_theta, (float)(2 * j) / 64.0f) * (float)p;
       rope.map<uint16_t *>()[p * 64 + j] = to_bf16((float)std::cos((double)angle));
