@@ -136,17 +136,15 @@ private:
 /// launch library uses 3 uCs (cert::kMajorUcsOnly), so a chain of 24 fits the driver.
 inline constexpr size_t default_max_runs = 1u << 20;
 
-/// Windows: a warm call at the 9th run of one of XRT's 24-run chains (call 24k + 8 of a
-/// submit from an empty queue) hangs at random after the NPU was idle (uC 0 in wait_tcts
-/// on a shim's answer; the array state of the call before is gone). build() makes those
-/// calls chain_starts. Measured 2026-11-09/10 (internal notes):
+/// A warm call at the 9th run of one of XRT's 24-run chains (call 24k + 8 of a submit
+/// from an empty queue) hangs at random after the NPU was idle (uC 0 in wait_tcts on a
+/// shim's answer; the array state of the call before is gone). build() makes those calls
+/// chain_starts. Windows, measured 2026-11-09/10 (internal notes):
 /// vadd_vmul_bf16 mix3 hangs at call 32 (most) and 104; qwen3.6 decode (161 calls, a
-/// chain_start every 32nd) still hung in a chain headed at 48, 72 or 144. Linux: no cut.
-#ifdef _WIN32
+/// chain_start every 32nd) still hung in a chain headed at 48, 72 or 144. Linux the same
+/// (2026-11-13): mix3 --cut 0 with 50 ms idle hung 8/8 seeds at calls 32, 56, 80, 104;
+/// qwen3.5-2B in p128's call 32 after the vision tower (1 in ~580 tower + p128 loops).
 inline constexpr size_t xrt_chain_runs = 24, chain_hang_run = 8;
-#else
-inline constexpr size_t xrt_chain_runs = 1u << 20, chain_hang_run = 1u << 20;
-#endif
 
 /// Calls made at run time, each on an app of create_dynamic_app (run as one
 /// xrt::runlist, or a few in order, like npu_runlist).
@@ -227,7 +225,7 @@ public:
         const std::string upcoming = ahead < calls.size() ? apps_[calls[ahead].app].meta->program : "";
         launch::Config config;
         // a call that opens an xrt::runlist (every max_runs_-th: a separate submit) or a driver
-        // run 8 of an XRT 24-run chain (Windows) starts the chain again: a warm call there hangs
+        // run 8 of an XRT 24-run chain starts the chain again: a warm call there hangs
         if (index % max_runs_ == 0 || index % xrt_chain_runs == chain_hang_run) {
           config = upcoming.empty() ? launch::cold(program) : launch::chain_start({program, 0}, {upcoming, 1});
           resident[0] = program;

@@ -149,7 +149,7 @@ Both sizes, the same library:
 | image 448 x 448 (red circle, yellow square on blue) | "A red circle and a yellow square are placed on a blue background." | same |
 | image 320 x 576, "where is the circle" | "The red circle is on the right side of the image, and the yellow square is on the left side." | same |
 | image 128 x 128, tokens across a chunk and the decoded tail | "two distinct colors: Blue ..." | same |
-| wide image again (soak) | 11 / 12 (one hang, see Open) | 9 / 9 |
+| wide image again (soak) | 11 / 12 (one hang, see Open); after the fix 60 / 60 | 9 / 9 |
 
 | number | 2B | 4B |
 |---|---|---|
@@ -168,9 +168,13 @@ whole graph here); the internal checks above and coherent answers stand for it.
   `vision_config` carries the `QWEN3_5_*` preprocessing keys (`FLM_Q4NX_Converter/tools/qwen35_aie_next/make_folder.py`).
 - An image takes at most 4096 patches (1024 tokens); larger throws in prefill.
 - The merger uses vision_mm's tanh GELU (HF: erf; < 1e-3 apart).
-- One ERT_CMD_STATE_TIMEOUT in 21 wide-image runs (2B, 2026-11-13): after the image
-  prefill, a runlist waited on a shim S2MM channel (`wait_tcts tile_0_0, shim_s2mm_1`).
-  It did not come back in 19 more runs (2B 11, 4B 8); the 2B's runlists are those of 2026-11-12.
+- Fixed 2026-11-13: the one ERT_CMD_STATE_TIMEOUT in 21 wide-image runs (2B; uC 0 in
+  `wait_tcts tile_0_0, shim_s2mm_1` = the control-packet answers of column 0, in
+  `k281_silu_mul..._then_q4k_dequant...`, the p128 runlist's call 32 after the tower) was
+  npu_utils' warm call at run 8 of an XRT 24-run chain, the Windows hang of
+  `internal notes`, which happens on Linux too. npu_utils now makes
+  calls 24k + 8 chain_starts on Linux as well. Tower + p128 in a loop: before 1 hang in
+  ~580 loops (same uC report), after 0 in 1000; mix3 on Linux 8 / 8 seeds hung, 0 / 8 with the rule.
 
 ## Sources
 
