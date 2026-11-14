@@ -46,8 +46,8 @@ q head h uses kv head h / 4.
 ## Notes for the engine
 
 - Hangs: the Qwen3.6 config (Q 16) hangs now and then at large pos; this config had 0 hangs here (10 runs,
-  incl. 64 @ 16384) and 0 in 70 calls for Qwen3.5-0.8B. If one shows in the engine, `attn_prefill_group`
-  (same API) is the fallback: tell the kernel stage.
+  incl. 64 @ 16384) and 0 in 70 calls for Qwen3.5-0.8B. If one shows in the engine, file an issue to the
+  kernel stage.
 - Times (10 runs, us per call): L 16 @ 0 57 - 59; 64 @ 0 92 - 96; 256 @ 0 367 - 425; 2048 @ 0 10976 - 10988;
   256 @ 1000 1567 - 1586; 64 @ 16384 5611 - 5649. Targets (L 2048 <= 12 ms, L 256 <= 550 us): met.
 
