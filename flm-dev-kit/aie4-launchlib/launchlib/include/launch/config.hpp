@@ -34,7 +34,8 @@
 //       { "kind": "rerun",       "app": "vmul" } ] }
 //
 // `package_dir`, `transport` ("packets", the default, or "ucdma") and
-// `packet_arg` (the kernel argument of the packet buffer, default 4) are
+// `packet_arg` (the kernel argument of the packet buffer, default 4) and
+// `fill_idle_ucs` (true, the default, or false: see cert::fill_idle) are
 // optional. An entry may have a `name`; it replaces the default name. An
 // entry (not reset) may have a `sequence`: the key of its runtime sequence in
 // the SequenceMap (default: the app name), e.g. "vadd_big" for a second
@@ -194,6 +195,10 @@ struct ConfigList {
   /// packets transport: the kernel argument of the packet buffer. The runtime
   /// sequences must not use it (`build` checks).
   unsigned packet_arg = kDefaultPacketArg;
+  /// Give every kernel a job on every uC that any kernel uses (cert::fill_idle). Keep it true: a uC
+  /// with no work in some call of a runlist can end in ERT_CMD_STATE_TIMEOUT (cert::fill_idle).
+  /// Each added job makes the ELF about 8.4 KB larger.
+  bool fill_idle_ucs = true;
   bool operator==(const ConfigList &) const = default;
 };
 
@@ -330,7 +335,8 @@ inline ConfigList config_from_json(const std::string &text) {
   if (!root.is_object())
     throw std::runtime_error("config: the top level must be an object");
   for (auto it = root.begin(); it != root.end(); ++it)
-    if (it.key() != "package_dir" && it.key() != "transport" && it.key() != "packet_arg" && it.key() != "configs")
+    if (it.key() != "package_dir" && it.key() != "transport" && it.key() != "packet_arg" &&
+        it.key() != "fill_idle_ucs" && it.key() != "configs")
       throw std::runtime_error("config: unknown key '" + it.key() + "'");
 
   ConfigList out;
@@ -352,6 +358,11 @@ inline ConfigList config_from_json(const std::string &text) {
     if (!root["packet_arg"].is_number_unsigned())
       throw std::runtime_error("config: 'packet_arg' must be an unsigned number");
     out.packet_arg = root["packet_arg"].get<unsigned>();
+  }
+  if (root.contains("fill_idle_ucs")) {
+    if (!root["fill_idle_ucs"].is_boolean())
+      throw std::runtime_error("config: 'fill_idle_ucs' must be true or false");
+    out.fill_idle_ucs = root["fill_idle_ucs"].get<bool>();
   }
   if (!root.contains("configs") || !root["configs"].is_array())
     throw std::runtime_error("config: 'configs' must be an array");
@@ -433,6 +444,8 @@ inline std::string config_to_json(const ConfigList &list) {
   j["transport"] = list.transport == Transport::packets ? "packets" : "ucdma";
   if (list.packet_arg != kDefaultPacketArg)
     j["packet_arg"] = list.packet_arg;
+  if (!list.fill_idle_ucs)
+    j["fill_idle_ucs"] = false;
   j["configs"] = ordered_json::array();
   auto ab = [](const AppBank &a) { return ordered_json{{"app", a.app}, {"bank", a.bank}}; };
   using K = Config::Kind;

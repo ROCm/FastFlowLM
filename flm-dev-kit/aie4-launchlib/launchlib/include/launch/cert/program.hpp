@@ -56,6 +56,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <format>
 #include <stdexcept>
 #include <string>
@@ -132,6 +133,47 @@ inline constexpr unsigned kUcCount = 6;
 /// that have a job (V7).
 struct ProgramSet {
   std::array<Program, kUcCount> uc;
+
+  /// The uCs that have a job, one bit per uC.
+  [[nodiscard]] uint32_t used_ucs() const {
+    uint32_t mask = 0;
+    for (unsigned g = 0; g < kUcCount; ++g)
+      if (!uc[g].jobs.empty())
+        mask |= 1u << g;
+    return mask;
+  }
+
 };
+
+/// One instance of the kernel: its name (the host launches `main:<name>`) and
+/// its programs (one per uC).
+struct NamedProgram {
+  std::string name;
+  ProgramSet prog;
+};
+
+/// Give every kernel of the ELF a job on every uC that any kernel of the ELF
+/// uses. The job is one NOP. A kernel with no job at all stays empty, so verify
+/// (V7) still reports it. write_elf does not call this.
+///
+/// WHY (STEP 7e). MEASURED: a uC with no work in one kernel of a runlist and
+/// work in a later kernel hung the runlist (ERT_CMD_STATE_TIMEOUT). A NOP job on
+/// every such uC removed the hang (rms_add, 39-kernel list: 0 faults in 30 runs;
+/// before: 7 in 10). The mechanism is a GUESS from the cert firmware source
+/// (hsa/work.c, dpu/cache.c): a worker uC reads its work descriptor through a
+/// one-line cache. It refreshes the line only when it has work. A uC with no
+/// work keeps an old line and runs old control code at its next call.
+inline void fill_idle(std::vector<NamedProgram> &instances) {
+  for (unsigned g = 0; g < kUcCount; ++g) {
+    bool used = false; // does any kernel give work to uC g?
+    for (const NamedProgram &np : instances)
+      used = used || !np.prog.uc[g].jobs.empty();
+    if (!used)
+      continue;
+    for (NamedProgram &np : instances)
+      if (np.prog.uc[g].jobs.empty() && np.prog.used_ucs() != 0)
+        append(np.prog.uc[g].jobs, Bundle{{Op{Nop{}}}});
+  }
+}
 
 } // namespace cert

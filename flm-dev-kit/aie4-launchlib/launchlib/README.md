@@ -156,7 +156,7 @@ flowchart TD
 | `hw/regs.hpp` | Registers | Lookups on the generated tables: `locate(address)` gives the column, row, kind, offset and register class of an address (it makes no `Tile`). `kind_name()`, `cls_name()`. |
 | `hw/hw_gen.hpp` | Hardware | **Generated** by `tools/gen_hw.py`. Do not edit. The npu9 facts in namespace `launch::hw`: array size and address layout, tile kinds, register classes (`kRanges`), shim DMA channels and token actors (`kShimChans`), BD and lock banks, switch and DMA control registers, DM/PM size. |
 | `cert/cert.hpp` | Program | `Opcode`, `Op`, `Bd`, `Chain`, `Block`, `Job`, `Program`, `Writer`. It does not encode bytes. |
-| `cert/elf.hpp` | ELF | `asm_text()` prints a `Program` as assembly. `write_elf()` gives all texts to aiebu (`aie4_config`, flag `disabledump`). |
+| `cert/elf.hpp` | ELF | `asm_text()` prints a `Program` as assembly. `write_elf()` gives all texts to aiebu (`aie4_config`, flag `disabledump`). `fill_idle(instances)` gives every kernel work on every uC of the ELF (section 3.3). |
 
 The three parsers in `formats/` are pure. Bytes or text go in. A structure comes out.
 They do not read files. They do not use one another.
@@ -308,6 +308,18 @@ The kernel before it must leave `app` running in the array.
 `package_dir` and `transport` are optional. The default transport is `packets`. The other value is `ucdma`.
 `packet_arg` (optional, default 4) is the kernel argument of the packet buffer (packets transport).
 The runtime sequences must not use it; `build()` throws if one does. The host puts the buffer in `Result::packet_arg`.
+
+`fill_idle_ucs` (optional, default `true`; `ConfigList::fill_idle_ucs`) makes `build()` call `cert::fill_idle` (`cert/program.hpp`).
+Every kernel gets a job of one NOP on every uC that any kernel of the ELF uses.
+A kernel with no job at all stays empty, and `verify` (V7) reports it.
+Why: in a runlist, a uC with no work in one call and work in a later call hung the runlist (`ERT_CMD_STATE_TIMEOUT`).
+A NOP job on every such uC removed the hang (**MEASURED**: `rms_add`, 39-kernel list, 0 faults in 30 runs; before: 7 in 10).
+The cause (a stale work cache of the uC in the CERT firmware) is a **GUESS** from the firmware source.
+Cost (**MEASURED** 2026-11-16): one job (one page, about 36 B of content) for each filled uC and kernel.
+The ELF grows about 8.4 KB for each job (GUESS: aiebu pads a page to 8 KB) (`vadd`: +5 jobs, +41,968 B; `vadd`, `vmul`, `vminus`: +15 jobs, +125,904 B).
+Each uC with code also adds 24 B to every run command, and a call that used fewer uCs takes about 3 &micro;s more.
+A list whose kernels use the same uCs, uC 0 included, does not change.
+Set it to `false` only for an A/B test.
 
 `cycle({"vadd","vmul","vminus"})` makes one `chain_start` and the `warm` kernels of a fixed cycle. It sets `prev` of each `warm` kernel.
 The banks alternate. For 3 apps, the state repeats after 6 kernels. Thus the list has 7 kernels.
@@ -567,7 +579,7 @@ The tile answers with one header word when it has applied all packets before it.
 | Item | Value |
 |---|---|
 | Build time of the 10-kernel ELF | Approximately 50 to 100 ms (`-O2`, shared host). aiebu with `disabledump` uses 7 to 30 ms. The assembly text uses 1 ms. |
-| ELF size, packets | 87,632 B. Packet buffer: 117,324 B. |
+| ELF size, packets | 87,632 B (before `fill_idle`). Packet buffer: 117,324 B. |
 | ELF size, ucdma | 940,736 B. |
 | Ops of one kernel, packets | Approximately 250 `WRITE_32`, 56 `MASK_WRITE_32`, 9 to 14 patched BDs. |
 | Kernel that stops after the barrier | 48 &micro;s. The reset and load parts are most of the time. |

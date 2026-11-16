@@ -68,6 +68,8 @@ namespace cert {
 ///   MASK_POLL_32            The core reads one register again and again
 ///                           until (read & mask) == value. Only this job
 ///                           waits.
+///   NOP                     The uC does nothing. A job of one NOP gives an
+///                           idle uC work (program.hpp fill_idle).
 ///
 /// REGISTERS  (aiebu isa-spec.yaml aie2ps, READ_32 / WRITE_32_D)
 ///   $r0..$r7 are local to a job (one page). The ops that set and use one
@@ -84,6 +86,7 @@ enum class Opcode : uint8_t {
   apply_offset_57 = 0x0e,
   remote_barrier = 0x12,
   mask_poll_32 = 0x14,
+  nop = 0x16,
   eof = 0xff,
 };
 
@@ -102,6 +105,7 @@ inline size_t op_size(Opcode code) {
   case Opcode::apply_offset_57:       return 8;
   case Opcode::remote_barrier:        return 8;
   case Opcode::mask_poll_32:          return 16; // pad16, address, mask, value
+  case Opcode::nop:                   return 4;  // cert firmware dpu/isa_stubs.h ISA_OPSIZE_NOP
   case Opcode::eof:                   return 4;
   }
   throw std::runtime_error("cert: no size for opcode");
@@ -210,7 +214,13 @@ struct MaskPoll32 {
   size_t bytes() const { return op_size(kCode); }
 };
 
-using Op = std::variant<Write32, MaskWrite32, WaitTcts, DesSync, RemoteBarrier, Read32, Write32D, MaskPoll32>;
+/// NOP: no effect. A job of one NOP gives a uC a control program, so the firmware gives it work.
+struct Nop {
+  static constexpr Opcode kCode = Opcode::nop;
+  size_t bytes() const { return op_size(kCode); }
+};
+
+using Op = std::variant<Write32, MaskWrite32, WaitTcts, DesSync, RemoteBarrier, Read32, Write32D, MaskPoll32, Nop>;
 
 /// Bytes of an op in a page: its text and its data.
 inline size_t bytes(const Op &op) {

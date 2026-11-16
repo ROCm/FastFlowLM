@@ -43,13 +43,6 @@
 
 namespace cert {
 
-/// One instance of the kernel: its name (the host launches `main:<name>`) and
-/// its programs (one per uC; a Program converts to a set with only uC 0).
-struct NamedProgram {
-  std::string name;
-  ProgramSet prog;
-};
-
 namespace detail {
 /// The text of the program of one uC (one group): `head`, the jobs, EOF, the
 /// chains and the blocks. Jobs are numbered from `job` + 1; `job` is updated.
@@ -92,6 +85,7 @@ inline std::string asm_group(const Program &p, const std::string &head, size_t &
       },
       [&](const Read32 &op) { std::format_to(out, "  READ_32                $r{}, {:#010x}\n", op.reg, op.addr); },
       [&](const Write32D &op) { std::format_to(out, "  WRITE_32_D             {}, {:#010x}, {}\n", Write32D::kFlags, op.addr, op.reg); },
+      [&](const Nop &) { o += "  NOP\n"; },
       [&](const MaskPoll32 &op) {
         std::format_to(out, "  MASK_POLL_32           {:#010x}, {:#010x}, {:#010x}\n", op.addr, op.mask, op.value);
       },

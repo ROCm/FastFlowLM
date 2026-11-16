@@ -1,5 +1,5 @@
 // Test of cert.hpp and verify.hpp: the page split (append),
-// the checks V1, V2, V5..V7 and the multi-group text (Writers, ProgramSet).
+// the checks V1, V2, V5..V7 and the multi-group text (Writers, ProgramSet), used_ucs and fill_idle.
 
 #include "launch/cert/cert.hpp"
 #include "launch/cert/elf.hpp"
@@ -350,9 +350,82 @@ static void test_multi_uc() {
   }
 }
 
+// used_ucs: one bit for each uC that has a job.
+static void test_used_ucs() {
+  Writers w("k");
+  w.spread(UcSplit::uc_0, {Write32{0x10, 1}});
+  w.spread(UcSplit::uc_4, {Write32{0x20, 2}});
+  const ProgramSet s = w.finish();
+  CHECK(s.used_ucs() == 0b010001, "used_ucs %x", s.used_ucs());
+  CHECK(ProgramSet{}.used_ucs() == 0, "used_ucs of an empty set");
+}
+
+// A kernel with one WRITE_32 on each uC of `mask`.
+static NamedProgram kernel(const char *name, uint32_t mask) {
+  NamedProgram np{name, {}};
+  for (unsigned g = 0; g < kUcCount; ++g)
+    if (mask >> g & 1u)
+      append(np.prog.uc[g].jobs, writes(1));
+  return np;
+}
+
+// The text of the programs of all kernels.
+static std::string texts(const std::vector<NamedProgram> &k) {
+  std::string t;
+  for (const NamedProgram &np : k)
+    t += asm_text(np.prog);
+  return t;
+}
+
+// fill_idle: every kernel gets the uCs of all kernels.
+static void test_fill_idle() {
+  // Kernels on uC 2, on uC 4 and on uC 1 + 2: all get 1, 2, 4. uC 0, 3 and 5 stay empty.
+  std::vector<NamedProgram> k = {kernel("a", 0b000100), kernel("b", 0b010000), kernel("c", 0b000110)};
+  fill_idle(k);
+  for (const NamedProgram &np : k) {
+    CHECK(np.prog.used_ucs() == 0b010110, "fill_idle: kernel %s has uCs %x", np.name.c_str(), np.prog.used_ucs());
+    CHECK(np.prog.uc[0].jobs.empty() && np.prog.uc[3].jobs.empty() && np.prog.uc[5].jobs.empty(),
+          "fill_idle: kernel %s: unused uC", np.name.c_str());
+    verify(np.prog);
+  }
+  CHECK(std::holds_alternative<Nop>(k[0].prog.uc[4].jobs[0].bundles[0].ops[0]), "fill_idle: no NOP on uC 4 of a");
+  CHECK(std::holds_alternative<Write32>(k[1].prog.uc[4].jobs[0].bundles[0].ops[0]), "fill_idle: uC 4 of b changed");
+
+  // Twice: nothing changes.
+  const std::string once = texts(k);
+  fill_idle(k);
+  CHECK(texts(k) == once, "fill_idle twice changed the text");
+
+  // Kernels with the same uCs: nothing changes, byte for byte.
+  std::vector<NamedProgram> same = {kernel("a", 0b010101), kernel("b", 0b010101)};
+  const std::string before = texts(same);
+  fill_idle(same);
+  CHECK(texts(same) == before, "fill_idle changed kernels with equal uCs");
+
+  // A kernel with no job stays empty, and verify (V7) reports it.
+  std::vector<NamedProgram> e = {kernel("a", 0b000100), kernel("empty", 0)};
+  fill_idle(e);
+  CHECK(e[0].prog.used_ucs() == 0b000100, "fill_idle: kernel a has uCs %x", e[0].prog.used_ucs());
+  CHECK(e[1].prog.used_ucs() == 0, "fill_idle: the empty kernel got work");
+  CHECK(fails(7, [&] { verify(e[1].prog); }), "V7: the empty kernel passed");
+
+  // No list: nothing to do.
+  std::vector<NamedProgram> none;
+  fill_idle(none);
+
+  // Kernels on per_column uCs only: fill_idle adds no minor uC (kMajorUcsOnly).
+  std::vector<NamedProgram> major = {kernel("a", 0b000100), kernel("b", 0b010000)};
+  fill_idle(major);
+  for (const NamedProgram &np : major)
+    CHECK((np.prog.used_ucs() & ~uc_mask(UcSplit::per_column)) == 0, "fill_idle: kernel %s: minor uC %x",
+          np.name.c_str(), np.prog.used_ucs());
+}
+
 int main() {
   test_append();
   test_verify();
   test_multi_uc();
+  test_used_ucs();
+  test_fill_idle();
   return done("TEST_CERT");
 }
