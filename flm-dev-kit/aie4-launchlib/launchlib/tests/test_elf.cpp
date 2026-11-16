@@ -74,35 +74,44 @@ int main(int argc, char **argv) {
   inst.push_back({"cold_x", prog_b("cold_x")});
   inst.push_back({"mid_k", prog_c("mid_k")});
   inst.push_back({"aa_first", prog_a("aa_first")});
+  // uC 1 and 2 get a job of one NOP: the pages of the NOPs are decoded too.
+  ProgramSet filled = prog_c("fill");
+  for (unsigned g : {1u, 2u})
+    append(filled.uc[g].jobs, Bundle{{Op{Nop{}}}});
+  inst.push_back({"fill", filled});
 
   std::ofstream ex(dir + "/expect.txt");
-  for (const NamedProgram &n : inst)
-    for (size_t p = 0; p < n.prog.uc[0].jobs.size(); ++p) {
-      const auto line = [&](Opcode c, uint32_t a, uint32_t b, uint32_t d) {
-        ex << n.name << ' ' << p << ' ' << (unsigned)c << ' ' << a << ' ' << b << ' ' << d << '\n';
-      };
-      line(Opcode::start_job, (uint32_t)p + 1, 0, 0);
-      for (const Bundle &b : n.prog.uc[0].jobs[p].bundles)
-        for (const Op &op : b.ops)
-          std::visit(Overload{
-                         [&](const Write32 &o) { line(o.kCode, o.addr, o.value, 0); },
-                         [&](const MaskWrite32 &o) { line(o.kCode, o.addr, o.mask, o.value); },
-                         [&](const WaitTcts &o) { line(o.kCode, o.tile, o.actor, o.count); },
-                         // one APPLY_OFFSET_57 for each patched BD; the page carries the
-                         // argument as a word index
-                         [&](const DesSync &o) {
-                           for (const UcDmaBd &bd : o.bds)
-                             if (bd.patch_arg)
-                               line(Opcode::apply_offset_57, 1, 2 * *bd.patch_arg, 0);
-                         },
-                         [&](const RemoteBarrier &o) { line(o.kCode, o.id, o.mask, 0); },
-                         [&](const Read32 &o) { line(o.kCode, o.reg, o.addr, 0); },
-                         [&](const Write32D &o) { line(o.kCode, 2, o.addr, o.reg); }, // flags 2: value is a register (device-measured)
-                         [&](const MaskPoll32 &o) { line(o.kCode, o.addr, o.mask, o.value); },
-                     },
-                     op);
-      line(Opcode::end_job, 0, 0, 0);
-    }
+  for (const NamedProgram &n : inst) {
+    unsigned job = 0; // the START_JOB numbers run across the uCs
+    for (unsigned g = 0; g < kUcCount; ++g)
+      for (size_t p = 0; p < n.prog.uc[g].jobs.size(); ++p) {
+        const auto line = [&](Opcode c, uint32_t a, uint32_t b, uint32_t d) {
+          ex << n.name << ' ' << g << ' ' << p << ' ' << (unsigned)c << ' ' << a << ' ' << b << ' ' << d << '\n';
+        };
+        line(Opcode::start_job, ++job, 0, 0);
+        for (const Bundle &b : n.prog.uc[g].jobs[p].bundles)
+          for (const Op &op : b.ops)
+            std::visit(Overload{
+                           [&](const Write32 &o) { line(o.kCode, o.addr, o.value, 0); },
+                           [&](const MaskWrite32 &o) { line(o.kCode, o.addr, o.mask, o.value); },
+                           [&](const WaitTcts &o) { line(o.kCode, o.tile, o.actor, o.count); },
+                           // one APPLY_OFFSET_57 for each patched BD; the page carries the
+                           // argument as a word index
+                           [&](const DesSync &o) {
+                             for (const UcDmaBd &bd : o.bds)
+                               if (bd.patch_arg)
+                                 line(Opcode::apply_offset_57, 1, 2 * *bd.patch_arg, 0);
+                           },
+                           [&](const RemoteBarrier &o) { line(o.kCode, o.id, o.mask, 0); },
+                           [&](const Read32 &o) { line(o.kCode, o.reg, o.addr, 0); },
+                           [&](const Write32D &o) { line(o.kCode, 2, o.addr, o.reg); }, // flags 2: value is a register (device-measured)
+                           [&](const MaskPoll32 &o) { line(o.kCode, o.addr, o.mask, o.value); },
+                           [&](const Nop &o) { line(o.kCode, 0, 0, 0); },
+                       },
+                       op);
+        line(Opcode::end_job, 0, 0, 0);
+      }
+  }
 
   const unsigned nargs = 4;
   const std::vector<char> elf = write_elf(inst, nargs);
@@ -112,6 +121,10 @@ int main(int argc, char **argv) {
   // The text: the 1500 writes of prog_b are more than one page of the text.
   CHECK(inst[1].prog.uc[0].jobs.size() > 1, "prog_b should have more than one job");
   CHECK(asm_text(inst[3].prog).find("APPLY_OFFSET_57") != std::string::npos, "no APPLY_OFFSET_57 in the text");
+
+  // NOP jobs: the text has them (the ELF above has them, and test_elf.py decodes them).
+  CHECK(filled.used_ucs() == 0b111, "filled: uCs %x", filled.used_ucs());
+  CHECK(asm_text(filled).find("  NOP\n") != std::string::npos, "no NOP in the text");
 
   // Errors.
   throws("no instances", [&] { write_elf({}, nargs); }, "no instances");

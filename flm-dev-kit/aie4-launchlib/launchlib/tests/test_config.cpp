@@ -144,6 +144,25 @@ int main() {
     bad_json("packet_arg negative", R"({"packet_arg":-1,"configs":[]})", "'packet_arg' must be an unsigned number");
   }
 
+  // 4e. fill_idle_ucs: default true, written only when false
+  {
+    CHECK(end_json.fill_idle_ucs, "fill_idle_ucs default is not true");
+    CHECK(config_to_json(end_json).find("\"fill_idle_ucs\"") == std::string::npos, "fill_idle_ucs true written");
+    const ConfigList f = config_from_json(R"({"fill_idle_ucs":false,"configs":[{"kind":"cold","app":"vadd"}]})");
+    CHECK(!f.fill_idle_ucs, "fill_idle_ucs false not read");
+    CHECK(config_to_json(f).find("\"fill_idle_ucs\":false") != std::string::npos ||
+              config_to_json(f).find("\"fill_idle_ucs\": false") != std::string::npos,
+          "fill_idle_ucs false not written");
+    CHECK(config_from_json(config_to_json(f)) == f, "fill_idle_ucs: round trip");
+    const ConfigList t = config_from_json(R"({"fill_idle_ucs":true,"configs":[{"kind":"cold","app":"vadd"}]})");
+    CHECK(t.fill_idle_ucs, "fill_idle_ucs true not read");
+    CHECK(!(f == t), "fill_idle_ucs: not part of the list equality");
+    bad_json("fill_idle_ucs not a bool", R"({"fill_idle_ucs":1,"configs":[]})",
+             "'fill_idle_ucs' must be true or false");
+    bad_json("unknown key next to fill_idle_ucs", R"({"fill_idle_ucs":false,"fill":true,"configs":[]})",
+             "unknown key 'fill'");
+  }
+
   // 5. Core_Processor_Bus of core (0, 2): 0x006a3060
   const uint32_t pbus = 0x006a3060u;
   const Manifest one_core = parse_manifest("design app\ncore 0 2\n", "app");

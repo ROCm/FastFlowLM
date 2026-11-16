@@ -16,7 +16,7 @@ sys.path.insert(0, HERE)
 import elfsec  # noqa: E402
 
 # Opcode -> encoded size (aiebu).
-SIZE = {0x00: 8, 0x03: 16, 0x05: 12, 0x06: 8, 0x07: 4, 0x09: 4, 0x0B: 12, 0x0C: 8, 0x0E: 8, 0x14: 16, 0xFF: 4}
+SIZE = {0x00: 8, 0x03: 16, 0x05: 12, 0x06: 8, 0x07: 4, 0x09: 4, 0x0B: 12, 0x0C: 8, 0x0E: 8, 0x14: 16, 0x16: 4, 0xFF: 4}
 
 
 def decode(page):
@@ -39,7 +39,7 @@ def decode(page):
             out.append((op, u32(4), u32(8), 0))
         elif op == 0x06:
             out.append((op, u16(2), page[p + 4], page[p + 6]))
-        elif op == 0x07:
+        elif op == 0x07 or op == 0x16:  # END_JOB, NOP
             out.append((op, 0, 0, 0))
         elif op == 0x0B:  # WRITE_32_D flags, address, value
             out.append((op, page[p + 2], u32(4), u32(8)))
@@ -60,8 +60,8 @@ def main():
 
     expect = {}
     for line in open(os.path.join(out, "expect.txt")):
-        name, page, op, a, b, c = line.split()
-        expect.setdefault(name, {}).setdefault(int(page), []).append((int(op), int(a), int(b), int(c)))
+        name, uc, page, op, a, b, c = line.split()
+        expect.setdefault(name, {}).setdefault((int(uc), int(page)), []).append((int(op), int(a), int(b), int(c)))
 
     hdr, secs, _ = elfsec.read_elf(os.path.join(out, "mine.elf"))
     bad = 0
@@ -98,8 +98,8 @@ def main():
             fail(g["name"], "is not the group of", name)
         pages = {}
         for t in texts:
-            p = int(t["name"].split(".")[3])  # .ctrltext.<uc>.<page>.<g>
-            pages[p] = decode(t["data"])
+            _, _, uc, p = t["name"].split(".")[:4]  # .ctrltext.<uc>.<page>.<g>
+            pages[(int(uc), int(p))] = decode(t["data"])
         if sorted(pages) != sorted(expect[name]):
             fail(name, "pages", sorted(pages), "expected", sorted(expect[name]))
             continue

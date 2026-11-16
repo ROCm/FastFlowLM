@@ -71,8 +71,8 @@ struct KernelStats {
   size_t barriers = 0; ///< REMOTE_BARRIER ops (all uCs)
   size_t read32 = 0;   ///< READ_32 ops; write32 also counts WRITE_32_D
   size_t polls = 0;    ///< MASK_POLL_32 ops
-  /// uCs with a job: XRT gives a run one 24 B ert_dpu_data per such uC (a rerun
-  /// is the sequence only, so 1 uC).
+  /// uCs with a job: XRT gives a run one 24 B ert_dpu_data per such uC. After
+  /// fill_idle, a rerun kernel has as many uCs as the ELF.
   unsigned ucs = 0;
 };
 
@@ -121,6 +121,7 @@ inline KernelStats count_ops(const std::string &name, const cert::ProgramSet &s)
                          [&](const cert::Read32 &) { ++k.read32; },
                          [&](const cert::Write32D &) { ++k.write32; },
                          [&](const cert::MaskPoll32 &) { ++k.polls; },
+                         [&](const cert::Nop &) {},
                      },
                      op);
   }
@@ -166,10 +167,14 @@ inline Result build(const ConfigList &list, const SequenceMap &seqs) {
                                   std::to_string(*reserved) + ", the packet buffer (packet_arg)");
     if (!b.args.empty())
       res.arg_count = std::max(res.arg_count, *b.args.rbegin() + 1); // largest + 1: gaps are arguments too
-    res.stats.push_back(count_ops(c.name, b.program));
     instances.push_back({c.name, std::move(b.program)});
     res.kernel_names.push_back("main:" + c.name);
   }
+  // Before the stats: they count the uCs that fill_idle adds.
+  if (list.fill_idle_ucs)
+    cert::fill_idle(instances);
+  for (const cert::NamedProgram &np : instances)
+    res.stats.push_back(count_ops(np.name, np.prog));
   if (reserved)
     res.arg_count = std::max(res.arg_count, *reserved + 1);
   if (auto pb = transport->packet_buffer()) {
