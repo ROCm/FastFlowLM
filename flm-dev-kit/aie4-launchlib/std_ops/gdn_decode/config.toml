@@ -7,10 +7,10 @@
 # Hidden size: bf16 in a row of x.
 D = 2048
 
-# v heads of the linear attention. The design puts them on 3 columns x 4 cores.
+# v heads of the linear attention. The design puts the v heads on 3 columns x 4 cores.
 V_HEADS = 32
 
-# q, k heads. Two v heads share one q, k head.
+# q, k heads. V_HEADS / QK_HEADS v heads share one q, k head.
 QK_HEADS = 16
 
 # Size of a q, k head.
@@ -21,6 +21,10 @@ DV = 128
 
 # Taps of the conv. The conv state has TAPS - 1 rows.
 TAPS = 4
+
+# bf16 from the qkv row to z in the qkvz buffer. The engine arena puts z after the
+# qkv part (ATT_QKV bf16, padded to 4096 B). One shim BD then reads v and z.
+Z_OFFSET = 10240
 
 # Epsilon of the l2 norm of q and k.
 L2_EPS = 1e-6

@@ -8,7 +8,7 @@
 //
 //   w  = S k,  z = S q                        (phase A)
 //   u  = b v - (a b) w,  o = a z + (k . q) u  (u, o step)
-//   S' = a S + u k^T                          (phase B, onto the core stream)
+//   S' = a S + u k^T                          (phase B, onto the core stream, gdn_asm.hpp)
 //
 // S is fp32 [v DV][k DK] as HEAD_SLABS slabs of LANES v rows. In L1 a slab is
 // [k DK][v LANES]: column k is one vector. a is the decay, b is beta.
@@ -19,6 +19,7 @@
 #include <aie_api/aie.hpp>
 #include <stdint.h>
 
+#include "gdn_asm.hpp"
 #include "gdn_decode_params.hpp"
 
 namespace gdn_decode {
@@ -27,16 +28,13 @@ using vf = aie::vector<float, LANES>;
 using accf = aie::accum<accfloat, LANES>;
 using vo = aie::vector<bfloat16, LANES>;
 
+// Phase B (gdn_b_put) and B|A (gdn_ab_put) are hand asm: Peano does not pipeline a loop with put_ms.
+static_assert(ASM_DK == DK && ASM_LANES == LANES, "rerun kernel/asm/gen_gdn_asm.py --dk DK");
+
 inline __attribute__((always_inline)) vf bf16_to_f32(const bfloat16 *p) {
   accf t;
   t.from_vector(aie::load_v<LANES>(p));
   return t.to_vector<float>();
-}
-
-/// One fp32 column: 2 stream words.
-inline __attribute__((always_inline)) void put_f32(vf x, bool tlast) {
-  put_ms(v16int32(x.extract<16>(0).cast_to<int32_t>()), false);
-  put_ms(v16int32(x.extract<16>(1).cast_to<int32_t>()), tlast);
 }
 
 /// The scalars of a head.
@@ -52,6 +50,7 @@ struct WZ {
 inline __attribute__((always_inline)) WZ phase_a(const float *restrict S, const float *restrict KF,
                                                  const float *restrict QF) {
   accf w0 = aie::zeros<accfloat, LANES>(), z0 = w0, w1 = w0, z1 = w0;
+  // II 6 for 2 columns (bound 4: 4 scalar lda). 4 columns a step spill (12 for 4).
 #pragma clang loop min_iteration_count(DK / 2)
   for (int j = 0; j < DK; j += 2) {
     const vf c0 = aie::load_v<LANES>(S + j * LANES), c1 = aie::load_v<LANES>(S + (j + 1) * LANES);
@@ -79,36 +78,6 @@ inline __attribute__((always_inline)) UO u_and_o(const WZ &wz, const bfloat16 *r
   accf oa = aie::mul(wz.z, hd.a);
   oa = aie::mac(oa, u, hd.kq);
   return {u, oa.to_vector<bfloat16>()};
-}
-
-/// Phase B of the last slab: S'_j = a S_j + u k[j], onto the stream.
-inline __attribute__((always_inline)) void phase_b_put(const float *restrict SB, const float *restrict KF,
-                                                       float a, vf u) {
-#pragma clang loop min_iteration_count(DK)
-  for (int j = 0; j < DK; ++j) {
-    accf t = aie::mul(aie::load_v<LANES>(SB + j * LANES), a);
-    t = aie::mac(t, u, KF[j]);
-    put_f32(t.to_vector<float>(), false);
-  }
-}
-
-/// Phase B of slab s and phase A of slab s + 1 in one loop. The two chains
-/// hide the MAC latency of each other, and one k[j] load serves the two.
-inline __attribute__((always_inline)) WZ phase_ab_put(const float *restrict SB, const float *restrict SA,
-                                                      const float *restrict KF, const float *restrict QF,
-                                                      float a, vf u) {
-  accf w = aie::zeros<accfloat, LANES>(), z = w;
-#pragma clang loop min_iteration_count(DK)
-  for (int j = 0; j < DK; ++j) {
-    const float kj = KF[j];
-    accf t = aie::mul(aie::load_v<LANES>(SB + j * LANES), a);
-    t = aie::mac(t, u, kj);
-    put_f32(t.to_vector<float>(), false);
-    const vf c = aie::load_v<LANES>(SA + j * LANES);
-    w = aie::mac(w, c, kj);
-    z = aie::mac(z, c, QF[j]);
-  }
-  return {w.to_vector<float>(), z.to_vector<float>()};
 }
 
 } // namespace gdn_decode

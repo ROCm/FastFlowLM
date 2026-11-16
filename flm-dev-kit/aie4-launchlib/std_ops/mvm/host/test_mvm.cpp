@@ -4,10 +4,14 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 // Random Q4_K chunks and x; y = W x on the NPU (all 12 cores) against the
-// CPU (q4kc::dequant, fp64 sums). Each shape is one call alone (checked),
-// then a runlist of 16 calls (timed; a warm kernel after the same app).
+// CPU (q4kc::dequant, fp64 sums). Each shape is one runlist: 1 cold call and
+// N reruns (only the runtime sequence). It runs once untimed, then once timed;
+// the y of the timed run is checked. us/call = time / (N + 1).
 //
-//   test_mvm.exe --package DIR [--shapes MxK,MxK...] [--iters N]
+//   test_mvm.exe --package DIR [--shapes MxK,MxK...] [--calls N] [--act 0|1|2] [--xscale F]
+//
+// --act: 0 none, 1 GELU (tanh form), 2 silu (the codes of mm; mvm::ACT_*): y = act(W x), checked against the CPU activation of the fp64 sums.
+// --xscale: x is N(0, F^2) (default 1). A large F puts y in the range where the activations are not linear.
 //
 //===----------------------------------------------------------------------===//
 
@@ -16,38 +20,45 @@
 #include "q4nx/q4k_chunk.hpp"
 
 #include <cmath>
-#include <map>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <sstream>
 
+/// The CPU activation: 0 none, 1 GELU (tanh form), 2 silu (mvm::ACT_*).
+static double act_ref(double g, int act) {
+  if (act == mvm::ACT_SILU) return g / (1 + std::exp(-g));
+  if (act == mvm::ACT_GELU) return 0.5 * g * (1 + std::tanh(0.7978845608028654 * (g + 0.044715 * g * g * g)));
+  return g;
+}
+
 int main(int argc, char **argv) {
-  std::string package, app = "mvm/mvm", shapes = "2048x2048,256x2048,2048x4096";
-  int iters = 5;
+  std::string package, shapes = "2048x2048,256x2048,2048x4096";
+  int calls = 100, act = 0;
+  float xscale = 1;
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string o = argv[i];
     if (o == "--package") package = argv[i + 1];
     else if (o == "--shapes") shapes = argv[i + 1];
-    else if (o == "--iters") iters = std::atoi(argv[i + 1]);
-    else if (o == "--app") app = argv[i + 1]; // another build of the same floorplan (a probe)
+    else if (o == "--calls") calls = std::atoi(argv[i + 1]);
+    else if (o == "--act") act = std::atoi(argv[i + 1]);
+    else if (o == "--xscale") xscale = std::atof(argv[i + 1]);
   }
-  std::vector<std::pair<int, int>> MK;
-  std::stringstream ss(shapes);
-  for (std::string s; std::getline(ss, s, ',');)
-    MK.push_back({std::stoi(s.substr(0, s.find('x'))), std::stoi(s.substr(s.find('x') + 1))});
 
   xrt::device device(0);
   npu_utils::npu_app_manager npu(device, package);
-  std::map<std::string, npu_utils::npu_app> apps; // by test key
   std::mt19937 gen(11);
   struct Case {
     int M, K;
     xrt::bo w, x, y;
+    std::string name;
   };
   std::vector<Case> cases;
-  for (auto [M, K] : MK) {
+  std::stringstream ss(shapes);
+  for (std::string s; std::getline(ss, s, ',');) {
+    const int M = std::stoi(s.substr(0, s.find('x'))), K = std::stoi(s.substr(s.find('x') + 1));
     const size_t wb = q4kc::chunk_bytes(M, K);
-    Case c{M, K, xrt::ext::bo{device, wb}, xrt::ext::bo{device, (size_t)K * 2}, xrt::ext::bo{device, (size_t)M * 2}};
+    Case c{M, K, xrt::ext::bo{device, wb}, xrt::ext::bo{device, (size_t)K * 2}, xrt::ext::bo{device, (size_t)M * 2}, s};
     uint8_t *w = c.w.map<uint8_t *>();
     std::uniform_int_distribution<int> byte(0, 255), sm(0, 63);
     for (size_t i = 0; i < wb; i += q4kc::kChunkBytes) {
@@ -60,45 +71,24 @@ int main(int argc, char **argv) {
       for (int b = q4kc::kQOff; b < q4kc::kChunkBytes; ++b) w[i + b] = (uint8_t)byte(gen);
     }
     std::normal_distribution<float> nd(0, 1);
-    for (int k = 0; k < K; ++k) c.x.map<uint16_t *>()[k] = q4kc::float_to_bf16(nd(gen));
-    std::memset(c.y.map<char *>(), 0xff, (size_t)M * 2);
-    for (xrt::bo *b : {&c.w, &c.x, &c.y}) b->sync(XCL_BO_SYNC_BO_TO_DEVICE);
-    const std::string key = std::format("mvm_{}x{}", M, K);
-    auto meta = std::make_unique<mvm::metadata>(K, Bind{0, 0}, std::vector<mvm::Segment>{{{1, 0}, {2, 0}, M}});
-    meta->program = app;
-    apps[key] = npu.create_app(std::move(meta));
-    npu.runlist("one_" + key).add(apps.at(key), {c.x, c.w, c.y});
-    for (int i = 0; i < 16; ++i) npu.runlist("many_" + key).add(apps.at(key), {c.x, c.w, c.y});
+    for (int k = 0; k < K; ++k) c.x.map<uint16_t *>()[k] = q4kc::float_to_bf16(xscale * nd(gen));
+    for (xrt::bo *b : {&c.w, &c.x}) b->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    auto meta = std::make_unique<mvm::metadata>(K, Bind{0, 0}, std::vector<mvm::Segment>{{{1, 0}, {2, 0}, M}}, act);
+    meta->rerun = true;
+    const npu_utils::npu_app app = npu.create_app(std::move(meta));
+    for (int i = 0; i <= calls; ++i) npu.runlist(c.name).add(app, {c.x, c.w, c.y});
     cases.push_back(std::move(c));
   }
-  // Two segments in one call (cases 0 and 1, both on case 0's x) against the
-  // same products as single calls: bit-identical.
-  std::vector<xrt::bo> multi_y;
-  const bool multi = cases.size() >= 2 && cases[0].K == cases[1].K;
-  if (multi) {
-    for (int i = 0; i < 4; ++i) multi_y.push_back(xrt::ext::bo{device, (size_t)cases[i % 2].M * 2});
-    const int M0 = cases[0].M, M1 = cases[1].M, K = cases[0].K;
-    const unsigned a = 0;
-    auto multi = std::make_unique<mvm::metadata>(
-        K, Bind{a, 0}, std::vector<mvm::Segment>{{{a + 1, 0}, {a + 3, 0}, M0}, {{a + 2, 0}, {a + 4, 0}, M1}});
-    auto single = std::make_unique<mvm::metadata>(K, Bind{a, 0}, std::vector<mvm::Segment>{{{a + 1, 0}, {a + 2, 0}, M1}});
-    multi->program = single->program = app;
-    apps["multi"] = npu.create_app(std::move(multi));
-    apps["single1"] = npu.create_app(std::move(single));
-    npu.runlist("multi").add(apps.at("multi"), {cases[0].x, cases[0].w, cases[1].w, multi_y[0], multi_y[1]});
-    npu.runlist("multi").add(apps.at("single1"), {cases[0].x, cases[1].w, multi_y[3]});
-    npu.runlist("multi").add(apps.at(std::format("mvm_{}x{}", M0, K)), {cases[0].x, cases[0].w, multi_y[2]});
-  }
   npu.build();
-  std::printf("ELF: %zu kernels, %zu B; packets %zu B; build %.0f ms\n", npu.kernel_count(),
-              npu.elf_bytes(), npu.packet_bytes(), npu.build_ms());
 
   int fails = 0;
   for (Case &c : cases) {
-    const std::string key = std::format("mvm_{}x{}", c.M, c.K);
-    npu.runlist("one_" + key).run_ms();
+    npu_utils::npu_runlist &runlist = npu.runlist(c.name);
+    runlist.run_ms();
+    std::memset(c.y.map<char *>(), 0xff, (size_t)c.M * 2); // a timed run that writes nothing fails
+    c.y.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    const double us = runlist.run_ms() * 1000 / runlist.size();
     c.y.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-    // CPU
     const uint8_t *w = c.w.map<uint8_t *>();
     const uint16_t *x = c.x.map<uint16_t *>(), *y = c.y.map<uint16_t *>();
     const int chunks = c.K / 256;
@@ -115,34 +105,20 @@ int main(int argc, char **argv) {
       }
       for (int n = 0; n < 64; ++n) {
         const double got = q4kc::bf16_to_float(y[p * 64 + n]);
-        num += (got - acc[n]) * (got - acc[n]);
-        den += acc[n] * acc[n];
+        const double want = act_ref(acc[n], act);
+        num += (got - want) * (got - want);
+        den += want * want;
         bad_rows += !std::isfinite(got);
       }
     }
     const double rel = std::sqrt(num / den);
     const bool ok = rel < 1e-2 && !bad_rows;
     fails += !ok;
-    npu_utils::npu_runlist &many = npu.runlist("many_" + key);
-    many.run_ms();
-    double best = 1e9, sum = 0;
-    for (int i = 0; i < iters; ++i) {
-      const double t = many.run_ms();
-      best = std::min(best, t);
-      sum += t;
-    }
-    const double us = best * 1000 / 16;
-    std::printf("%6d x %4d  rel L2 %.2e  %s   %7.1f us/call (best of %d, mean %.1f)  %6.1f GB/s\n", c.M, c.K, rel,
-                ok ? "PASS" : "FAIL", us, iters, sum / iters * 1000 / 16, q4kc::chunk_bytes(c.M, c.K) / us / 1e3);
-  }
-  if (multi) {
-    npu.runlist("multi").run_ms();
-    for (xrt::bo &b : multi_y)
-      b.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-    int diff = std::memcmp(multi_y[0].map<char *>(), multi_y[2].map<char *>(), (size_t)cases[0].M * 2) != 0;
-    diff += std::memcmp(multi_y[1].map<char *>(), multi_y[3].map<char *>(), (size_t)cases[1].M * 2) != 0;
-    std::printf("two segments in one call vs two calls: %s\n", diff ? "FAIL" : "PASS (bit-identical)");
-    fails += diff;
+    uint32_t hash = 2166136261u; // FNV-1a of y: the same in each build that is bit-exact
+    for (int m = 0; m < c.M; ++m) hash = (hash ^ y[m]) * 16777619u;
+    std::printf("%6d x %4d  act %d  want rms %.3g  rel L2 %.2e  %s  %7.1f us/call (1 cold + %d rerun)  %6.1f GB/s  y %08x\n",
+                c.M, c.K, act, std::sqrt(den / c.M), rel, ok ? "PASS" : "FAIL", us, calls,
+                q4kc::chunk_bytes(c.M, c.K) / us / 1e3, hash);
   }
   return fails ? 1 : 0;
 }

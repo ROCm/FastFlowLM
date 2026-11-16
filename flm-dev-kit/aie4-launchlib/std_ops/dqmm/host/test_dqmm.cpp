@@ -5,16 +5,22 @@
 //
 // Projections: random Q4_K chunks (bf16 W for ab) and x; y = x W^T on the NPU
 // (all 12 cores) against cpux::q4_matmul on a sample of rows (the first 24
-// and the last 8). Each (shape, L) is one call alone (checked), then a
-// runlist of 8 calls (timed: us/call). A shape whose app is not in the
-// package is skipped.
+// and the last 8). Each (shape, L) is one runlist of 1 cold call and N reruns
+// (only the runtime sequence; --calls N, default 100). It runs once untimed,
+// then y is poisoned (0xff) and it runs once timed (us/call); the timed y is
+// checked: cosine >= 0.99999 and relative L2 <= 1e-3 (user tolerance,
+// 2026-11-09) against the CPU. A shape whose app is not in the package is
+// skipped.
 //
-// --moe L: one batched-MoE round as the engine would run it. Random router
+// --moe L: one batched-MoE round as the engine runs it. Random router
 // logits pick each row's top 8 of 256 experts; the host groups the (row,
-// slot) pairs by expert into 64-row jobs and gathers their x into a pool;
-// the NPU runs gate|up (dqmm_glu) then down (dqmm_k512) as calls of up to
-// --jobs jobs, each job's weights a kernel argument pointed at its expert.
-// Checked: sampled pairs' y against cpux::expert_ffn (scale 1).
+// slot) pairs by expert into 64-row jobs (what is left: a 32-row job) and
+// gathers their x into a pool; the NPU runs gate|up (the run-time image dqmm with GLU, 2 M tiles for 64-row
+// jobs, 1 M tile for 32-row jobs) then down (the image, 2 / 1 M tiles) as calls of up to --jobs jobs, each job's weights
+// a kernel argument pointed at its expert. Checked: sampled pairs' y against
+// cpux::expert_ffn (scale 1); time: best of --iters. The A/B against the
+// one-pass job programs (same y bits, 2026-11-12) is in
+// ../../deprecated/dqmm/host/test_dqmm.cpp.
 //
 // chain: the first case of four programs A B C D in one runlist A B C D C' C D'
 // (C', D': a second case of C's and D's program, else the first; the second C
@@ -23,8 +29,11 @@
 // (default): the projection apps allow launch's rerun (a repeat runs only its
 // sequence); 0: a repeat is a warm kernel on its bank.
 //
-//   test_dqmm.exe --package DIR [--shapes qkv,z,...] [--L 256,1024,2048] [--moe 1024] [--jobs 32]
-//                 [--rerun 0|1]
+//   test_dqmm.exe --package DIR [--shapes qkv,z,...] [--L 256,1024,2048] [--calls 100] [--moe 1024] [--jobs 32]
+//                 [--rerun 0|1] [--dyn 0|1]
+//
+// --dyn 1: the MoE rounds run as the engine runs them, through npu_dynamic_list (every call a cold kernel). Default 0: one
+// runlist (a cold call, then warm calls), which can time out at random on some data (dqmm/NOTES.md section 7).
 //
 //===----------------------------------------------------------------------===//
 
@@ -48,14 +57,20 @@ namespace {
 
 struct Proj {
   const char *name;
-  dqmm::Shape shape;
+  int K;
+  bool glu, ab;
   int N;
 };
-constexpr Proj kProjs[] = {
-    {"qkv", dqmm::kK2048, LIN_QKV},  {"qkv_attn", dqmm::kK2048, ATT_QKV}, {"z", dqmm::kK2048, LIN_O},
-    {"router", dqmm::kK2048, MOE_ROUTER_ROWS}, {"out", dqmm::kK4096, D}, {"shared_gu", dqmm::kGlu, 2 * MOE_I},
-    {"down", dqmm::kK512, D},        {"ab", dqmm::kAb, dqmm::kRoundCols},
+// The projections of the model (the K of each is the model's: the op has no model number). A plain projection runs on the run-time image
+// dqmm with the M tiles that dqmm::image_tiles takes for its rows (the engine's dqmm::linear_metadata picks them, and the stream image dqmm_s
+// where it is faster: test_dqmm_s); the shared gate | up has GLU; ab is dqmm_ab (bf16 W).
+const Proj kProjs[] = {
+    {"qkv", D, false, false, LIN_QKV}, {"qkv_attn", D, false, false, ATT_QKV}, {"z", D, false, false, LIN_O},
+    {"router", D, false, false, MOE_ROUTER_ROWS}, {"out", LIN_O, false, false, D}, {"shared_gu", D, true, false, 2 * MOE_I},
+    {"down", MOE_I, false, false, D}, {"ab", dqmm_ab::K_TOTAL, false, true, dqmm::kRoundCols},
 };
+/// The shape that a case of `p` runs at L rows.
+dqmm::Shape shape_of(const Proj &p, int L) { return p.ab ? dqmm::kAb : dqmm::img_shape(p.K, dqmm::image_tiles(p.K, L, p.glu), p.glu); }
 
 /// Random Q4_K chunks: s, m < 64, S and M bf16 scaled so w stays O(scale).
 void random_chunks(uint8_t *w, size_t bytes, uint64_t seed, float scale) {
@@ -78,12 +93,16 @@ void random_chunks(uint8_t *w, size_t bytes, uint64_t seed, float scale) {
 
 float silu(float g) { return g / (1.0f + std::exp(-g)); }
 
+// The tolerance against the CPU reference (user, 2026-11-09)
+constexpr double kMaxRel = 1e-3, kMinCos = 0.99999;
+
 } // namespace
 
 int main(int argc, char **argv) {
-  std::string package, shapes = "qkv,qkv_attn,z,router,out,shared_gu,down,ab", lens = "64,256", moe = "";
-  int iters = 5, jobs_per_call = 32;
-  bool rerun = true;
+  std::string package, shapes = "qkv,qkv_attn,z,router,out,shared_gu,down,ab", lens = "1,33,64,100,256,1024",
+              moe = "256,1024";
+  int iters = 5, jobs_per_call = 32, calls = 100;
+  bool rerun = true, dyn = false;
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string o = argv[i];
     if (o == "--package") package = argv[i + 1];
@@ -92,7 +111,9 @@ int main(int argc, char **argv) {
     else if (o == "--moe") moe = argv[i + 1];
     else if (o == "--jobs") jobs_per_call = std::atoi(argv[i + 1]);
     else if (o == "--iters") iters = std::atoi(argv[i + 1]);
+    else if (o == "--calls") calls = std::atoi(argv[i + 1]);
     else if (o == "--rerun") rerun = std::atoi(argv[i + 1]);
+    else if (o == "--dyn") dyn = std::atoi(argv[i + 1]);
   }
   auto split = [](const std::string &s) {
     std::vector<std::string> v;
@@ -102,7 +123,6 @@ int main(int argc, char **argv) {
     return v;
   };
   auto have = [&](const dqmm::Shape &s) { return std::filesystem::exists(package + "/dqmm/" + dqmm::app_name(s)); };
-  constexpr int kCalls = 8;
 
   xrt::device device(0);
   npu_utils::npu_app_manager npu(device, package);
@@ -115,41 +135,38 @@ int main(int argc, char **argv) {
     int L;
     xrt::bo w, x, y;
     std::string key;
+    dqmm::Shape s;
   };
   std::vector<Case> cases;
   for (const std::string &name : split(shapes)) {
     const Proj *p = std::find_if(std::begin(kProjs), std::end(kProjs), [&](const Proj &q) { return name == q.name; });
     if (p == std::end(kProjs)) throw std::invalid_argument("no shape " + name);
-    if (!have(p->shape)) {
-      std::printf("%-10s skipped: no app %s in the package\n", p->name, dqmm::app_name(p->shape));
+    if (!have(shape_of(*p, 64))) {
+      std::printf("%-10s skipped: no app %s in the package\n", p->name, dqmm::app_name(shape_of(*p, 64)));
       continue;
     }
-    const int K = p->shape.k;
-    const size_t wb = p->shape.bf16w ? (size_t)K * dqmm::kRoundCols / 4 * 2 : q4kc::chunk_bytes(p->N, K);
+    const int K = p->K;
+    const size_t wb = p->ab ? (size_t)K * dqmm::kRoundCols / 4 * 2 : q4kc::chunk_bytes(p->N, K);
     xrt::bo w = xrt::ext::bo{device, wb};
-    if (p->shape.bf16w) {
-      std::mt19937 gen(3);
-      std::normal_distribution<float> nd(0, 0.05f);
+    if (p->ab) {
       uint16_t *wp = w.map<uint16_t *>();
-      for (size_t i = 0; i < wb / 2; ++i) wp[i] = cpux::to_bf16(nd(gen));
+      cpux::normal_fill(wb / 2, 3, [wp](size_t i, float v) { wp[i] = cpux::to_bf16(0.05f * v); });
     } else {
       random_chunks(w.map<uint8_t *>(), wb, 17 + p->N + K, 0.25f);
     }
     w.sync(XCL_BO_SYNC_BO_TO_DEVICE);
     for (const std::string &ls : split(lens)) {
       const int L = std::stoi(ls), Lp = dqmm::padded_rows(L);
-      const int y_cols = p->N / dqmm::N_TILE * p->shape.n_out();
+      const dqmm::Shape s = shape_of(*p, L);
+      const int y_cols = p->N / dqmm::N_TILE * s.n_out();
       Case c{p, L, w, xrt::ext::bo{device, (size_t)Lp * K * 2}, xrt::ext::bo{device, (size_t)Lp * y_cols * 2},
-             std::format("{}_{}", p->name, L)};
-      std::mt19937 gen(L + K);
-      std::normal_distribution<float> nd(0, 1);
+             std::format("{}_{}", p->name, L), s};
       uint16_t *x = c.x.map<uint16_t *>();
-      for (size_t i = 0; i < (size_t)Lp * K; ++i) x[i] = cpux::to_bf16(nd(gen));
+      cpux::normal_fill((size_t)Lp * K, L + K, [x](size_t i, float v) { x[i] = cpux::to_bf16(v); });
       std::memset(c.y.map<char *>(), 0xff, (size_t)Lp * y_cols * 2);
       c.x.sync(XCL_BO_SYNC_BO_TO_DEVICE);
       c.y.sync(XCL_BO_SYNC_BO_TO_DEVICE);
       const Bind bx{0, 0}, bw{1, 0}, by{2, 0};
-      const dqmm::Shape s = p->shape;
       const int N = p->N;
       std::unique_ptr<npu_utils::npu_metadata> meta;
       if (s.bf16w)
@@ -158,8 +175,7 @@ int main(int argc, char **argv) {
         meta = std::make_unique<dqmm::metadata>(s, L, N, bx, bw, by);
       meta->rerun = rerun;
       apps[c.key] = npu.create_app(std::move(meta));
-      npu.runlist("one_" + c.key).add(apps.at(c.key), {c.x, c.w, c.y});
-      for (int i = 0; i < kCalls; ++i) npu.runlist("many_" + c.key).add(apps.at(c.key), {c.x, c.w, c.y});
+      for (int i = 0; i <= calls; ++i) npu.runlist("many_" + c.key).add(apps.at(c.key), {c.x, c.w, c.y});
       cases.push_back(std::move(c));
     }
   }
@@ -171,13 +187,15 @@ int main(int argc, char **argv) {
     std::vector<std::pair<int, int>> pairs;    // per pool row: (token, slot), or (-1, -1)
     std::vector<int> pair_expert;              // per pool row
     xrt::bo x, xp, hp, yp;                     // tokens' x; pool x, h, y
+    std::vector<std::pair<std::string, std::vector<xrt::bo>>> dyn_calls; // --dyn 1: the calls (app key, buffers) of the round
     std::string name;
   };
   std::vector<Round> rounds;
   xrt::bo experts;
   std::vector<xrt::bo> expert_bo;
   if (!moe.empty()) {
-    if (!have(dqmm::kGlu) || !have(dqmm::kK512)) throw std::runtime_error("--moe needs dqmm_glu and dqmm_k512");
+    if (!have(dqmm::job_shape(D, true, 32)))
+      throw std::runtime_error("--moe needs the program dqmm (the image)");
     experts = xrt::ext::bo{device, (size_t)EXPERTS * EXPERT_BYTES};
     random_chunks(experts.map<uint8_t *>(), (size_t)EXPERTS * EXPERT_BYTES, 99, 0.25f);
     experts.sync(XCL_BO_SYNC_BO_TO_DEVICE);
@@ -200,14 +218,13 @@ int main(int argc, char **argv) {
         std::partial_sort(idx, idx + TOPK, idx + EXPERTS, [&](int a, int b) { return l[a] > l[b]; });
         for (int k = 0; k < TOPK; ++k) by_expert[idx[k]].push_back({t, k});
       }
-      // an expert's pairs are 64-row jobs; what is left a 32-row job (m1 apps) when it fits.
+      // an expert's pairs are 64-row jobs; what is left a 32-row job (the j1 programs) when it fits.
       // The pool: setup 1's (64-row) calls, then setup 0's (32-row), whole calls of jobs_per_call
-      const bool m1 = have(dqmm::kGluM1) && have(dqmm::kK512M1);
       std::vector<std::pair<int, int>> jobs[2]; // per setup: (expert, first pair)
       for (int e = 0; e < EXPERTS; ++e)
         for (int i = 0; i < (int)by_expert[e].size(); i += 64) {
           const int left = (int)by_expert[e].size() - i;
-          jobs[m1 && left <= 32 ? 0 : 1].push_back({e, i});
+          jobs[left <= 32 ? 0 : 1].push_back({e, i});
         }
       size_t calls_rows[2], first_row[2] = {};
       for (int st = 1; st >= 0; --st) {
@@ -251,10 +268,11 @@ int main(int argc, char **argv) {
             const int n = std::min(jobs_per_call, (int)jobs[st].size() - j0), l = st ? 64 : 32;
             const std::string key = std::format("moe_{}{}_{}", stage ? "dn" : "gu", l, n);
             if (!apps.count(key)) {
-              const dqmm::Shape s = stage ? (st ? dqmm::kK512 : dqmm::kK512M1) : (st ? dqmm::kGlu : dqmm::kGluM1);
+              const dqmm::Shape s = dqmm::job_shape(stage ? MOE_I : D, !stage, st ? 64 : 32);
               const int N = stage ? D : 2 * MOE_I;
               const Bind bw{2, stage ? EXPERT_DOWN_AT : 0};
-              apps[key] = npu.create_app(std::make_unique<dqmm::jobs_metadata>(s, n, N, bx, bw, by));
+              auto meta = std::make_unique<dqmm::jobs_metadata>(s, n, N, bx, bw, by);
+              apps[key] = dyn ? npu.create_dynamic_app(std::move(meta)) : npu.create_app(std::move(meta));
             }
             const size_t row0 = first_row[st] + (size_t)j0 * l, nrows = (size_t)n * l;
             std::vector<xrt::bo> args;
@@ -266,7 +284,10 @@ int main(int argc, char **argv) {
               args.emplace_back(rd.yp, nrows * ROW_BYTES, row0 * ROW_BYTES);
             }
             for (int j = 0; j < n; ++j) args.push_back(expert_bo[jobs[st][j0 + j].first]);
-            rl.add(apps.at(key), args);
+            if (dyn)
+              rd.dyn_calls.push_back({key, args});
+            else
+              rl.add(apps.at(key), args);
           }
       rounds.push_back(std::move(rd));
     }
@@ -276,7 +297,7 @@ int main(int argc, char **argv) {
   std::vector<std::vector<Case *>> by_program;
   for (Case &c : cases) {
     auto same = std::find_if(by_program.begin(), by_program.end(),
-                             [&](const auto &v) { return dqmm::app_name(v[0]->p->shape) == dqmm::app_name(c.p->shape); });
+                             [&](const auto &v) { return dqmm::app_name(v[0]->s) == dqmm::app_name(c.s); });
     if (same == by_program.end())
       by_program.push_back({&c});
     else
@@ -299,7 +320,7 @@ int main(int argc, char **argv) {
   // a case's y against cpux on the sampled rows: rel L2 over them, and whether it passes
   auto check = [](Case &c) {
     c.y.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-    const dqmm::Shape &s = c.p->shape;
+    const dqmm::Shape &s = c.s;
     // ab: one 64-wide panel, y [L_pad][256] holds it once per core: check the first 64
     const int K = s.k, y_cols = c.p->N / dqmm::N_TILE * s.n_out(), N = s.bf16w ? dqmm::N_TILE : c.p->N;
     // the sampled rows: the first 24 and the last 8
@@ -335,7 +356,7 @@ int main(int argc, char **argv) {
           want[(size_t)i * cols + n] = cpux::from_bf16(ref[(size_t)i * N + n]);
         }
       }
-    double num = 0, den = 0;
+    double num = 0, den = 0, dot = 0, nn = 0;
     int bad = 0;
     const uint16_t *y = c.y.map<uint16_t *>();
     for (int i = 0; i < R; ++i)
@@ -343,25 +364,26 @@ int main(int argc, char **argv) {
         const double got = cpux::from_bf16(y[(size_t)rows[i] * y_cols + n]), w = want[(size_t)i * cols + n];
         num += (got - w) * (got - w);
         den += w * w;
+        dot += got * w;
+        nn += got * got;
         bad += !std::isfinite(got);
       }
-    const double rel = std::sqrt(num / den);
-    return std::pair{rel, rel < 1e-2 && !bad};
+    const double rel = std::sqrt(num / den), cosine = dot / std::sqrt(nn * den);
+    return std::tuple{rel, cosine, rel <= kMaxRel && cosine >= kMinCos && !bad};
   };
   int fails = 0;
   for (Case &c : cases) {
-    npu.runlist("one_" + c.key).run_ms();
-    const auto [rel, ok] = check(c);
-    fails += !ok;
-    const dqmm::Shape &s = c.p->shape;
-    const int K = s.k, N = s.bf16w ? dqmm::N_TILE : c.p->N;
     npu_utils::npu_runlist &many = npu.runlist("many_" + c.key);
-    many.run_ms();
-    double best = 1e9;
-    for (int i = 0; i < iters; ++i) best = std::min(best, many.run_ms());
-    const double us = best * 1000 / kCalls;
-    std::printf("%-10s %-10s N %5d K %4d L %5d  rel L2 %.2e  %s  %8.1f us/call  %6.1f TFLOP/s\n", c.p->name,
-                dqmm::app_name(s), N, K, c.L, rel, ok ? "PASS" : "FAIL", us, 2.0 * c.L * N * K / us / 1e6);
+    many.run_ms(); // cold, untimed
+    std::memset(c.y.map<char *>(), 0xff, c.y.size()); // a timed run that writes nothing fails
+    c.y.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    const double us = many.run_ms() * 1000 / many.size();
+    const auto [rel, cosine, ok] = check(c);
+    fails += !ok;
+    const dqmm::Shape &s = c.s;
+    const int K = s.k, N = s.bf16w ? dqmm::N_TILE : c.p->N;
+    std::printf("%-10s %-10s N %5d K %4d L %5d  rel L2 %.2e cos %.7f  %s  %8.1f us/call  %6.1f TFLOP/s\n", c.p->name,
+                dqmm::app_name(s), N, K, c.L, rel, cosine, ok ? "PASS" : "FAIL", us, 2.0 * c.L * N * K / us / 1e6);
   }
 
   if (!chained.empty()) {
@@ -376,18 +398,30 @@ int main(int argc, char **argv) {
     std::set<Case *> checked;
     for (Case *c : chained)
       if (checked.insert(c).second) {
-        const auto [rel, ok] = check(*c);
+        const auto [rel, cosine, ok] = check(*c);
         fails += !ok;
-        std::printf("  %-14s%s rel L2 %.2e  %s\n", c->key.c_str(), c == &again ? " (again)" : "", rel,
+        std::printf("  %-14s%s rel L2 %.2e cos %.7f  %s\n", c->key.c_str(), c == &again ? " (again)" : "", rel, cosine,
                     ok ? "PASS" : "FAIL");
       }
     for (int i = 0; i < iters; ++i) best = std::min(best, chain.run_ms());
     std::printf("  %.1f us/runlist (best of %d, first %.1f)\n", best * 1000, iters, first * 1000);
   }
 
+  // One run of a round: its runlist (warm kernels after the first call), or --dyn 1: the engine's way, npu_dynamic_list, every call a
+  // cold kernel (see dqmm/NOTES.md section 7: warm job calls can hang at random, cold calls never did in the tests).
+  auto run_round = [&](Round &rd, npu_utils::npu_runlist &rl) -> double {
+    if (!dyn) return rl.run_ms();
+    const auto start = std::chrono::steady_clock::now();
+    npu_utils::npu_dynamic_list &list = npu.dynamic_list();
+    list.clear();
+    for (auto &call : rd.dyn_calls) list.add(apps.at(call.first), call.second);
+    list.execute();
+    list.wait();
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  };
   for (Round &rd : rounds) {
     npu_utils::npu_runlist &rl = npu.runlist(rd.name);
-    const double first = rl.run_ms();
+    const double first = run_round(rd, rl);
     rd.yp.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
     // sampled pairs: every 37th pool row that holds one
     std::vector<size_t> sample;
@@ -395,10 +429,10 @@ int main(int argc, char **argv) {
       if (rd.pairs[r].first >= 0) sample.push_back(r);
     const uint16_t *x = rd.x.map<uint16_t *>(), *yp = rd.yp.map<uint16_t *>();
     const uint8_t *ew = experts.map<uint8_t *>();
-    double num = 0, den = 0;
+    double num = 0, den = 0, dot = 0, nn = 0;
     int bad = 0;
     const float one = 1.0f;
-#pragma omp parallel for num_threads(8) reduction(+ : num, den, bad) schedule(dynamic)
+#pragma omp parallel for num_threads(8) reduction(+ : num, den, dot, nn, bad) schedule(dynamic)
     for (size_t i = 0; i < sample.size(); ++i) {
       const size_t r = sample[i];
       const int e = rd.pair_expert[r];
@@ -408,21 +442,23 @@ int main(int argc, char **argv) {
         const double got = cpux::from_bf16(yp[r * D + n]), w = cpux::from_bf16(y[n]);
         num += (got - w) * (got - w);
         den += w * w;
+        dot += got * w;
+        nn += got * got;
         bad += !std::isfinite(got);
       }
     }
-    const double rel = std::sqrt(num / den);
-    const bool ok = rel < 2e-2 && !bad;
+    const double rel = std::sqrt(num / den), cosine = dot / std::sqrt(nn * den);
+    const bool ok = rel <= kMaxRel && cosine >= kMinCos && !bad;
     fails += !ok;
     double best = 1e9;
-    for (int i = 0; i < iters; ++i) best = std::min(best, rl.run_ms());
+    for (int i = 0; i < iters; ++i) best = std::min(best, run_round(rd, rl));
     size_t used = 0;
     for (auto &p : rd.pairs) used += p.first >= 0;
     const int n64 = (int)std::count(rd.job_rows.begin(), rd.job_rows.end(), 64);
-    std::printf("moe L %5d: %d jobs (%d of 64 rows, %d of 32; %zu of %zu rows used), %zu calls; %zu pairs checked, rel L2 %.2e  %s  "
-                "%.2f ms/round (first %.2f)\n",
-                rd.L, rd.n_jobs, n64, rd.n_jobs - n64, used, rd.pairs.size(), rl.size(), sample.size(), rel, ok ? "PASS" : "FAIL", best,
-                first);
+    std::printf("moe L %5d: %d jobs (%d of 64 rows, %d of 32; %zu of %zu rows used), %zu calls; %zu pairs checked, rel L2 %.2e "
+                "cos %.7f  %s  %.2f ms/round (first %.2f)\n",
+                rd.L, rd.n_jobs, n64, rd.n_jobs - n64, used, rd.pairs.size(), dyn ? rd.dyn_calls.size() : rl.size(), sample.size(), rel, cosine,
+                ok ? "PASS" : "FAIL", best, first);
   }
   return fails ? 1 : 0;
 }

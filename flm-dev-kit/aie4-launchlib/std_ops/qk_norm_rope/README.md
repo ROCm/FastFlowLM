@@ -11,55 +11,76 @@ Rope: rotate-half on dims 0..63, theta 1e7, cos | sin per position from a
 **static table** `[positions][64]` bf16 the host fills once (row p = cos(p f_j),
 j < 32 | sin(p f_j), HF's fp32 angle rounded to bf16). Arithmetic is
 FLM_Xclbin_AIE4's qk_norm_rope kernel (norm weights as q4nx stores them, i.e.
-already 1 + w; Quake rsqrt + 2 Newton steps).
+already 1 + w; Quake rsqrt + 2 Newton steps). The table stays: M-RoPE needs
+arbitrary tables, and AIE4 has no vector sin / cos (`aie::cos` is a scalar op of AIE1).
 
 ## Floorplan (all 12 cores)
 
-Column c takes rows `[qr_row0(L, c), + qr_rows(L, c))` (L split in 3).
+Column c takes rows `[col_row0(L, c), + col_rows(L, c))`: L split in 3; L <= 8 (`ONE_COL_ROWS`) runs on column 0 only.
 
 ```
 shim MM2S 0 -> q rows        -> mem S2MM 2 (6 slots) -> MM2S r   -> core r S2MM 0   (r = 0..2: rows 3j + r)
-shim MM2S 1 -> q_norm, rope  -> mem S2MM 3 (6 slots) -> MM2S 5+r -> core r S2MM 1
+shim MM2S 1 -> q_norm, rope  -> mem S2MM 3 (6 slots) -> MM2S 5+r -> core r S2MM 1   (q_norm: 4 rope items a core, each launch)
 core r MM2S 0 -> q row -> mem S2MM 0/1/4 -> MM2S 4 (cores 0,1,2 in turn) -> shim S2MM 0 -> q
-shim MM2S 2 -> pos, k0 rows, k1 rows, v0 rows, v1 rows -> core 3 S2MM 0 (3 row slots)
-shim MM2S 3 -> k_norm, rope, rope                      -> core 3 S2MM 1
-core 3 MM2S 0 -> K0, K1, V0, V1 rows -> shim S2MM 1 -> caches (4 BDs in turn)
+shim MM2S 2 -> k0 rows, k1 rows, v0 rows, v1 rows -> core 3 S2MM 0 (ring of 16 row slots, 4 BDs of 4 rows)
+shim MM2S 3 -> header [pos | pad | k_norm] (6 rope items), rope rows (one BD, each row for each k head) -> core 3 S2MM 1 (ring of 8 rope rows, 4 BDs of 2)
+core 3 MM2S 0 -> K0, K1, V0, V1 rows -> shim S2MM 1 -> caches (one BD for K and one for V when kv_rows <= 32767, else 4 BDs in turn)
+
+All BD chains are rings (2026-11-11): the norm tables and pos come through the rope rings in each launch, the
+kernels (one call a launch: `qr_q`, `qr_kv`) copy them. So each launch is the same sequence and the program can `rerun`.
 ```
+
+The k core (core 3) does its rows in batches of up to 8 (`K_BATCH`): one
+`acquire` / `release` pair for the batch (a lock operation counts rows), one rsqrt
+for all of them. It never touches the v rows except for their locks: the DMAs
+move them. A core tile has 16 BDs for all its channels, so the k ring has BDs of
+whole blocks (4 rows; the passes are 4 n rows, always a multiple of 4).
+
+q core kernel (`kernel/qk_norm_rope.cc`): sums of squares 4 heads at a time, one
+rsqrt (16 lanes) for the row, then a software pipeline over the heads (rope of
+head h with the norm of head h + 1). ~850 cycles for a q row (was 1950).
 
 ## Position independence
 
 The sequence is built per L only. What depends on pos is 6 shim BD addresses
-per column (rope rows for cores 0..2 and core 3, the K0, K1, V0, V1 cache rows):
+per column (rope rows for cores 0..2 and core 3, the K0, K1, V0, V1 cache rows).
+**Each column runs on its own uC** (uC 2c; the task tokens of shim c go to the
+Controller32 of column c):
 
-1. The sequence writes those BDs unpushed; column 0's carry the tensors' base
-   addresses as XRT patched them. `actions::rtp_write_bd_address` copies the
-   rope, K and V bases (BD words 1, 0) into core (0, 3)'s RTP.
-2. Core (0, 3) gets pos as the first item of its k stream (`pos` buffer, word 0),
-   computes every column's addresses (64-bit add, the BD's upper word bits kept),
-   writes them to `qr_bdw_0_3` and releases `qr_bdw_lock_0_3`.
+1. The sequence writes those BDs unpushed (they carry the tensors' base
+   addresses as XRT patched them). One Bundle copies the base words (BD words 1, 0)
+   of the rope, K and V BDs into the RTP of the k core of the column.
+2. The cores get their RTP words (row count; k core: kv_rows, first row) before the first push. The k core
+   gets pos as the first item of its rope stream (the header). It computes the addresses of its column (64-bit add, the
+   BD's upper word bits kept), writes them to `qr_bdw_<c>_3` and releases
+   `qr_bdw_lock_<c>_3`.
 3. The uC waits on that lock (`Rt::lock_acquire`: MASK_POLL on the lock request
-   address), copies 2 words per BD (`actions::npu_addr_to_addr`: READ_32 /
-   WRITE_32_D) and pushes the BDs.
+   address), copies 2 words per BD (Bundles of 8 words: READ_32 / WRITE_32_D) and
+   pushes the BDs.
 
-No host address arithmetic; the host writes only pos.
+No host address arithmetic; the host writes only pos. Caller duties (not
+checked, pos is in device memory): `pos + L <= kv_rows`, and the rope rows
+`pos + rope_offset .. + L - 1` exist (`pos + rope_offset >= 0`).
 
 ## Rope rows (M-RoPE)
 
 - Word 1 of the pos block is a signed **rope_offset**. The rope rows are
-  `pos + rope_offset + t` of the static table (core (0, 3) adds it). It is 0
+  `pos + rope_offset + t` of the static table (the k core adds it). It is 0
   for plain text and the M-RoPE shift for text after an image; the cache rows
   stay `pos + t`.
 - `rope_per_chunk = true`: the rope Bind is this call's own `[L][64]` table,
   row t for row t, read at fixed addresses (no rope copy). Use it for image
   chunks whose rows mix t / h / w frequencies (frequency j at position t, h, w
-  for j % 3 = 0, 1, 2).
+  for j % 3 = 0, 1, 2). It is also the fast form for short chunks of plain text (the host copies the L rope rows
+  of the chunk once for all layers): the rope BDs are pushed at once, the q path does not wait for the pos
+  round trip: 1.8-2.5 us less at L <= 16 (below).
 
 ## Sequence
 
 ```cpp
 #include "qk_norm_rope_seq.hpp"
 qk_norm_rope::sequence(rt, L, kv_rows, pos, qkv, norm, rope, q, k_cache, v_cache,
-                       /*rope_per_chunk=*/false);
+                       /*rope_per_chunk=*/false, /*cols=*/0);   // cols: columns used, 0 = by L (tests)
 ```
 
 | Bind | layout |
@@ -71,47 +92,83 @@ qk_norm_rope::sequence(rt, L, kv_rows, pos, qkv, norm, rope, q, k_cache, v_cache
 | q | [L][16][256] bf16 out |
 | k_cache, v_cache | [2][kv_rows][256] bf16; rows pos .. pos+L-1 written, nothing else |
 
-L in 1..4095; pos + L <= kv_rows.
+L >= 1, no upper limit; pos + L <= kv_rows. A shim BD holds at most 4095 rows of a column (12-bit D1 wrap, design number
+`BD_ROWS_MAX`), so a call of more than 3 x 4095 rows (`cols` x 4095) runs in equal **passes**: the sequence repeats
+the launch (header, RTP words, BDs, token waits) for each part of the rows. The k core adds the first row of its column in
+the whole call to pos, so the cache rows are right in every pass. No pad rows. The qkv and q rows must end below 4 GiB
+(32-bit BD offset: L 233016); `sequence()` throws past it. The engine's sequence interface is the same as
+before (program `qk_norm_rope/qk_norm_rope`, same Binds); the sequence calls
+`seq.uc(...)` (one uC for each column), as mvm's does. `metadata::rerun` can be true (2026-11-11).
 
-## Measured (2026-10-28, `make run_qk_norm_rope`, kv_rows 4160)
+## Sizes (library; all numbers in `config.toml`)
 
-Random qkv, norm weights 0.8..1.2; checked against `cpux::qk_norm_rope`
-(q, k rel L2), v bit-exact, the cache rows just before and after untouched.
-us/call = a runlist of 16 calls (the first a chain_start, ~36 us) / 16.
+| | sizes | state |
+|---|---|---|
+| tuned | HEAD_DIM 256, Q_HEADS 16, KV_HEADS 2, ROPE_DIM 64 (this model) | measured below |
+| general | HEAD_DIM 128 or 384 (a multiple of 128: the k header is whole ring BDs and fits the 8 rope slots), Q_HEADS 1..16, KV_HEADS even, 2..16 | built from the config; not run on hardware in this pass |
+| not supported | ROPE_DIM other than 64 (the rope halves are one 32-lane vector each), HEAD_DIM not a multiple of 128 or above 384, odd KV_HEADS, more than 16 heads a row | `qk_norm_rope_design.py` stops with a message |
 
-| L | pos | q rel L2 | k rel L2 | v | us/call |
-|---:|---:|---:|---:|---|---:|
-| 1 | 100 | 1.1e-3 | 1.0e-3 | exact | 23.2 |
-| 1 | 1000 | 1.3e-3 | 1.5e-3 | exact | 23.0 |
-| 1 | 4000 | 1.3e-3 | 1.4e-3 | exact | 23.1 |
-| 37 | 5 | 1.1e-3 | 1.1e-3 | exact | 40.3 |
-| 256 | 0 | 1.2e-3 | 1.2e-3 | exact | 81.7 |
-| 256 | 300 | 1.3e-3 | 1.3e-3 | exact | 79.3 |
-| 1024 | 0 | 1.3e-3 | 1.3e-3 | exact | 247.3 |
-| 1024 | 2000 | 1.3e-3 | 1.3e-3 | exact | 247.7 |
-| 2048 | 60000 (kv_rows 131136) | 1.4e-3 | 1.4e-3 | exact | 469.9 |
-| 1 | 131000 (kv_rows 131136) | 1.4e-3 | 1.2e-3 | exact | 23.0 |
+## Measured (HW, 2026-11-11, `make test`: 1 cold + 100 reruns, median of 5; A/B interleaved with the build of 2026-11-10)
 
-2026-10-29, rope variants (all PASS): L 1 at pos 1000 with offset -300, at
-pos 500 with offset +2000, L 256 at pos 300 with offset -200: against
-cpux::qk_norm_rope at positions pos + offset + t. L 256 at 300 and L 37 at 5
-with a per-chunk M-RoPE table (t fixed, h / w over a 16-wide grid): against a
-reference in the test with cpux's arithmetic on any cos / sin row, q / k rel
-L2 1.0-1.3e-3, the same times as plain text.
+| L | 2026-11-10 (warm calls) us | now (rerun) us | now + `rope_per_chunk` us | bits |
+|---:|---:|---:|---:|---|
+| 1 | 20.4 | 11.6 | 9.8 | same checksum |
+| 2 | 20.4 | 11.8 | | same |
+| 4 | 20.5 | 12.5 | | same |
+| 8 | - | 13.4 | 10.9 | same |
+| 16 | 21.4 | 15.4 | 13.2 | same |
+| 36 / 37 | 23.2-23.8 | 16.1-18.6 | | same |
+| 64 | 28.2 | 22.2 | 22.5 | same |
+| 256 | 69.0-72.1 | 64.5-67.3 | | same |
+| 1024 | 231.3 | 225.2-225.8 | | same |
+| 2048 | 440.7-462.0 | 435.7-459.9 | | same |
+| 4095 | 848.9 | 852.0 | | same |
+| 4096 / 4097 | not allowed | 849 / 848 | | new case |
+| 8192 | not allowed | 1674 (102 GB/s) | | new case |
+| 12286 (2 passes) | not allowed | 2497 (103 GB/s) | | new case |
+| 16384 (2 passes) | not allowed | 3313 (103 GB/s) | | new case |
+| 40000 (4 passes) | not allowed | 8065 (104 GB/s) | | new case |
 
-The rel L2 is the kernel rounding the normed row to bf16 before rope (the
-CPU reference keeps it fp32), as in FLM_Xclbin_AIE4. L = 1024 moves ~20 MB
-(q in / out 16 MB, k, v, rope): ~81 GB/s. An empty call of this app costs
-12.3 us (test_overhead), so L = 1 spends ~10 us on the sequence (the pos ->
-address round trip through core (0, 3) is on its critical path) and the work.
+The gains: `rerun` (7.6 us), one column for L <= 8, one output BD for the 2 heads of K and of V, static rope BDs.
+In the engine a call after another program is a warm call (no rerun). Long L is at the DDR bound (99 GB/s, R : W = 1 : 1).
 
-## Other configs (Qwen3.5-4B: KV_HEADS 4, row 10240)
+## Measured before (2026-11-09, `make test`, 100 calls, median of 5 runs, HW; the "now" column: median of 3 builds)
 
-Shim BDs 16..31 (MM2S 2 / 3, S2MM 1) hold param, one k / v input BD (all k
-heads, then all v heads: sizes {2 KV_HEADS, n, HEAD_DIM}), k_norm, k rope and
-2 KV_HEADS output BDs. The test takes its shapes from the op's params.
+1 cold + 99 warm calls of one app (the app has a once-only q_norm BD: no
+`rerun`, so each call pays the ~12 us reset of a warm kernel, as in the engine).
+q / k rel L2 is against the CPU fp32 reference (the kernel rounds the normed
+row to bf16 before the rope; the reference does not); v is exact; the cache
+rows around the written rows stay. The bits of q / k / v are the same as before.
+See `NOTES.md` for the table of tries.
 
-2026-11-02, `make test CONFIG=FLM_DLL/detail/aie_next/qwen3_5vl_npu/config/qk_norm_rope.toml OP_BLD=...`,
-all PASS (q / k rel L2 0.9-1.5e-3, v exact). us/call: L 1 24-26, L 64 59,
-L 256 108-113, L 1024 360, L 2048 673-678 (pos 0 and 60000). Core 3 does 8
-heads a row (35B: 4), so it is the limit at large L.
+| L | pos | before us | now us | q rel L2 | k rel L2 | cosine |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 100 | 21.0 | 20.6 | 1.13e-3 | 1.03e-3 | 0.9999994 |
+| 2 | 7 | 27.2 | 20.5 | 1.04e-3 | 9.3e-4 | 0.9999995 |
+| 4 | 0 | 33.3 | 20.5 | 8.7e-4 | 6.4e-4 | 0.9999996 |
+| 37 | 5 | 37.1 | 23.9 | 1.10e-3 | 1.16e-3 | 0.9999994 |
+| 64 | 0 | 40.9 | 28.2 | 1.12e-3 | 1.12e-3 | 0.9999994 |
+| 256 | 300 | 81.9 | 70.2 | 1.26e-3 | 1.25e-3 | 0.9999992 |
+| 1024 | 2000 | 244.0 | 232.8 (226-241) | 1.34e-3 | 1.33e-3 | 0.9999991 |
+| 2048 | 0 | 468.9 | 435 (432-446) | 1.29e-3 | 1.28e-3 | 0.9999992 |
+| 4095 | 17 | - | 842-863 | 1.32e-3 | 1.31e-3 | 0.9999991 |
+
+L = 2048 moves 42.7 MB (q and kv in and out, rope): 98 GB/s with the 12 us
+launch taken out. The DDR takes about 100 GB/s of mixed read and write (dequant:
+103 GB/s, same method), so from L ~ 1000 up the op is at the DDR limit.
+Rope variants (offset -300, +400, M-RoPE table), L = 3, 5 at pos 131000
+(kv_rows 131197), and L = 4095 all PASS. 2026-11-12: L = 4096, 4097, 8192, 12285, 12286, 16384 (pos 0 and 1000) and 40000
+(4 passes, 4 output BDs) PASS; `--cols 1` and `--cols 2` with calls of 2 passes PASS.
+
+## make trace, make dataflow
+
+```
+make trace      # build/trace/qk_norm_rope/studio.html, summary.txt, funcs.txt (L = 768, column 0)
+make dataflow   # build/trace/qk_norm_rope/dataflow.html (routes and locks, no run)
+```
+
+`trace.toml` + `host/trace_qk_norm_rope.cpp` (plain XRT, one launch, checks q / k / v).
+The trace build has no launch routes and a Python sequence at pos 0 with static BDs
+(the uC copy of the pos-dependent words is not in the trace). It traces the 3 q cores
+and the mem tile; `TRACE_K_CORE = 1` (design number) adds the k core, but its walk can
+fail (the trace loses the frame of a runtime loop count) and `make trace` then exits 1.

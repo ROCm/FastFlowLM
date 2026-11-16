@@ -7,6 +7,9 @@
 #   make package    build/pkg/qk_norm_rope/: qk_norm_rope and include/ (the op's header)
 #   make test       the tests on the NPU against the CPU reference (ARGS="..." passes options)
 #   make host       only the tests' hosts
+#   make trace      the program with the trace on, run by host/trace_qk_norm_rope.cpp (trace.toml):
+#                   build/trace/qk_norm_rope/studio.html, summary.txt, funcs.txt
+#   make dataflow   build/trace/qk_norm_rope/dataflow.html: the routes and locks (no run)
 # Needs `source ~/setup.sh` for package (makefiles/op.mk has the steps).
 ##===---------------------------------------------------------------------===##
 

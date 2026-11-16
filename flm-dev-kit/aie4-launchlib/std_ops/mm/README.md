@@ -1,103 +1,83 @@
-# mm — y = x W^T with bf16 W held in the mem tiles, on 12 cores
+# mm: y = act(x W^T + b) with bf16 W, on 12 cores, run-time shapes
 
-The second half of a dequantized projection: `../dequant` turns the Q4_K
-weights into bf16 once, mm multiplies them. dqmm (`../dqmm`) dequantizes a
-panel on the core for every 64-row L block, so at L rows each weight is
-dequantized L / 64 times; that is ~77% of its time (~0.106 cycles a weight
-against the MMAC's ~0.031 per 64 rows). With the launch library a program
-switch costs ~13.5 us, so dequant and mm run as two calls.
+`mm` is the matrix multiply of the AIE4 op library for bf16 weights. One op serves the LLM projections (qkv, z, out, router,
+down, GLU) and the vision tower (patch, qkv, proj, fc1, fc2, merger). L, K, N, the bias and the activation are numbers of each
+call. On 2026-11-13 it replaced 26 static programs (`../deprecated/mm_static/`). Design, numbers, open items: [NOTES.md](NOTES.md).
 
-The kernel is dqmm.cc's on bf16 W (`kernel/mm.cc`). An item
-is one round (4 panels, one per core of a column) against `MM_W_REPLAYS` = 8
-L blocks of 64 rows: the mem tile holds the round's W and replays core r's
-panel once per L block. x comes in core order (the shim reorders it: [L block][K
-chunk][64 rows][256]), so the mem tile only forwards 32 KiB chunks through a
-ring (`MM_X_DEPTH`), whatever K is.
+| item | value |
+|---|---|
+| computes | y[L x N] = act(x[L x K] W^T + b); x, W, b, y bf16 |
+| cores | 12 (3 columns x 4); one uC a column; `rerun` works |
+| L | any L >= 1; no limit. The last segment repeats its rows, y gets exactly L rows |
+| K | any even K. Up to `X_K` of the config (4608 by default) a resident image serves it; `plan()` takes a split of `mm` only if it holds K. A K above every resident image goes to `mm_k` / `mm_glu_k` (streamed K) without a force. An image that cannot hold `X_K` stops the build. The host pads K to `K_PAD` (128) with zeros |
+| N | rounded up to 64 (`N_PAD`); at least 256 (one y group of 4 panels) |
+| bias | a step of the K loop; a number of the call |
+| activation | none or GELU (the GLU image also silu) |
+| images | 6 (2026-11-16): resident `mm_t8 mm_h6 mm mm_glu` (`mm` has the splits s, m, b) and streamed-K `mm_k mm_glu_k`. `mm::plan` picks one (the least modelled time among the resident images that hold K; streamed K when K is above all of them) |
+| program memory | 13956 B of 16128 B (`mm_t8 mm_h6 mm mm_k`), 10180 B (`mm_glu`, `mm_glu_k`) |
 
-| program | knobs | x | used for |
-|---|---|---|---|
-| `mm` | K 2048 | once, through column 0, to all 12 cores | qkv, z |
-| `mm_k4096` | K 4096, one W buffer a core (a round is 2 MiB) | once | out_proj, o_proj |
-| `mm_glu` | K 2048, GLU (h = silu(g) u, 32 wide) | once | (tests) |
-| `mm_k512` | K 512 | once | the shared expert's down |
-| `mm_cols` | K 2048 | per column | the router (N 512) |
-| `mm_glu_cols` | GLU | per column | the shared expert's gate\|up (N 1024) |
-| `mm_k512_cols` | K 512 | per column | (tests) |
+## API (`host/mm_seq.hpp`, namespace `mm`)
 
-Shared x runs rounds 3 at a time (one a column, the last round again when N
-/ 256 is not a multiple of 3), so a small N (router: 2 rounds, gate|up: 4)
-wastes up to a third; its x is small, so x per column wins there.
+```cpp
+enum class Act : int { none = 0, gelu = 1, silu = 2 };    // values from the params header (common/act_codes.py); silu: only with glu
+
+// an app op: image mm/<plan(...).img->name>
+struct metadata : npu_utils::npu_metadata {
+  metadata(int k, int L, int N, Act act, Bind x, Bind wb, Bind y, int x_stride = 0, int y_stride = 0, bool bias = false,
+           int force = -1, int force_group = 0, int force_wbufs = 0, bool glu = false);   // the last three + force: for tests
+};
+struct glu_metadata : metadata { glu_metadata(int k, int L, int N, Bind x, Bind wb, Bind y, Act act = Act::silu, int x_stride = 0, int y_stride = 0, bool bias = false); };
+Plan plan(int k, int L, int N, Act act = Act::none, bool bias = false, int force = -1, int force_group = 0, int force_wbufs = 0, bool glu = false,
+          int force_split = -1, int force_ybufs = 0); // pure; a K above the resident images: p.streamed (mm_k); a forced image that cannot hold K throws
+size_t weight_bytes(int k, int N, bool bias = false);
+void pack_weights(int k, uint8_t *dst, const uint16_t *w_blocks, const uint16_t *bias, int n_bias, int N, int tile_k = 256);   // vision_weight.q4nx layout
+void pack_rows(int k, uint8_t *dst, const uint16_t *w, const uint16_t *bias, int n_bias, int N);                              // W [N][K]
+void pack_from_dequant(int k, uint8_t *dst, const uint16_t *wb, const uint16_t *bias, int n_bias, int N);                      // the "wb" of dequant
+void pack_glu_rows(int k, uint8_t *dst, const uint16_t *gate, const uint16_t *up, const uint16_t *bias_gate, const uint16_t *bias_up, int n_half);
+```
+
+- `k` is the real K. `x_stride`, `y_stride` are in bf16 elements; 0 = K / the y width. Strides are even, at least K / the y width, below 2^23.
+- The argument order of `metadata` up to `bias` is the one of the old `mm_xr::metadata`. The act codes differ from the old op (`mm_xr`: GLU 1):
+  none 0, gelu 1, silu 2, the same as `mvm` (2026-11-14; `common/act_codes.py` defines them, the `Act` enum reads the params header).
+- GLU: N is the gate and up rows together (a multiple of 64); y is `[L][N / 2]`; a panel of W is 32 gate rows over 32 up rows.
+- The engine's vision tower calls `mm::metadata(k, rows, columns, act, x, matrix, y, x_row, y_row, true)` (`engine/qwen3_6_moe_vision.hpp`).
+
+## Buffers and weight layout
+
+| buffer | layout |
+|---|---|
+| x | `[L][K]` bf16, rows `x_stride` apart; exactly L rows are read. x is not copied or padded: the zeros of K_PAD come from the head columns |
+| wb | `[head block: HEAD_ROWS (512) x HEAD_LEN bf16][N / 64 panels][STEPS steps][64 n][32 k]` bf16 |
+| y | `[L][N]` bf16 (`[L][N / 2]` with GLU), rows `y_stride` apart; exactly L rows are written |
+
+- HEAD_LEN = 32 (the bias step, if any) + K padded to K_PAD - K. The k order of the steps: HEAD_LEN zeros, then the K of W. With a bias, k 0 of step 0 holds the bias.
+- `weight_bytes(k, N, bias)` gives the size. A buffer packed for an old static program works only when there is no bias and K is a multiple of 128.
+
+## Config (`config.toml`)
+
+Only granules and the x store: `M_PAD` (64), `K_PAD` (128), `N_PAD` (64), `X_K` (4608: K of the x store, the largest K), `X_ROWS` (512: the rows of x in the largest block of any image, the head block of the weight buffer). An image that cannot hold `X_K`, or has a block larger than `X_ROWS`, stops the build. An old key `K_MAX` stops with "K_MAX is now X_K". No model size. An engine gives its own file: `make -C mm package CONFIG=PATH`.
+
+## Build and test
 
 ```
-shim MM2S 0 -> x (core order) -> mem S2MM 0 -> ring -> MM2S 0 -> the cores' S2MM 0 (shared: column 0 only, to all 12)
-shim MM2S 1 -> W round -> mem S2MM 1 -> MM2S 1,2,3,5 (replayed per L block) -> core r S2MM 1
-core r MM2S 0 -> y -> mem S2MM 2+r -> MM2S 4 (core by core) -> shim S2MM 0
+source ~/setup.sh                 # the AIE4 toolchain (util-scripts/setup-mlir-environment.sh)
+make -C mm package                # build/pkg/mm/<image>/ and include/  (about 2 minutes)
+make -C mm host                   # build/test_mm.exe, build/test_vision.exe
+make -C mm test                   # package + host + both tests on the NPU (ARGS="..." goes to both)
+make -C mm dataflow               # build/trace/<image>/dataflow.html (TRACE_PROGRAM=<image>); make trace is not built (NOTES.md section 6)
 ```
 
-Sequences and metadata: `host/mm_seq.hpp` (`mm::metadata(shape, L, N, x, wb, y,
-shared = true)`, `mm::kK2048 / kK4096 / kK512 / kGlu`, `app_name(shape, shared)`);
-L is padded to 512 rows (`mm::padded_rows`). `PROGRAMS` in
-`iron/mm_design.py` has the programs' knobs; each program writes its numbers
-to `gen/<program>_params.hpp`.
+`test_mm.exe --package DIR`: each image, each y group and 2 / 3 W buffers, against the CPU, with cold call, 100 reruns, guard rows, strides and one
+mixed runlist for each image. Options are at the top of `host/test_mm.cpp` (`--shapes`, `--L`, `--cases K:N:bias:act:glu`, `--all-images 1`, `--only-image`, `--wbufs`, `--mixed 0`, `--def 0`, `--extras-L LIST`).
+`test_mm_limits.exe [--package DIR]`: the host refuses K above `X_K`, odd K, L 0, N below 256, silu without GLU, bad strides with a message (no NPU launch).
+`test_vision.exe --package DIR`: the engine's vision tower (`--tower 256x256,512x512`, `--ppm FILE`, `--iters N`).
 
-**Why K is a program, not an RTP:** the core's K loop could read an RTP, but
-K is also in the mem tile's BDs: the W fill and the 16 replay BDs a channel
-each move one panel (K x 128 B). Rewriting them per call would be ~70 mem
-tile BD writes a column behind sync BDs, more than the program switch they
-save, so each K is a program of one design (iron/mm_design.py), as in dqmm.
-`dequant` is runtime-configurable as it is (N and K are the sequence's).
+## Files
 
-Mem tile notes: a stride-0 (repeat) dimension does not encode (steps are stored
-as step - 1), so the W replay is a chain of P BDs per buffer (a mem tile channel
-has 16 BDs: buffers x P <= 16); a BD has both lock fields or none, so the first
-replay takes the fill and holds it in `w_held`, the middle ones run unlocked, the
-last frees the buffer.
-
-## Measured (2026-10-29, `make test`, random weights, us per op, best of 5 runlists of 8)
-
-Every program's y is bit-exact against dqmm's on every row (same W, same MMAC
-order); all but GLU also against `cpux::q4_matmul` on sampled rows. dequant +
-mm alternate in the timed runlist (each call a PM switch, as in the engine);
-"pair" uses the program the engine uses.
-
-| shape | program | L | dqmm | dequant + mm | mm | *_cols | speedup |
-|---|---|---:|---:|---:|---:|---:|---:|
-| qkv 8192 x 2048 | mm | 512 | 1536 | 1228 | 814 | 1042 | 1.25x |
-| | | 1024 | 3050 | 2018 | 1598 | 2212 | 1.51x |
-| | | 2048 | 6040 | 3570 | 3155 | 4519 | 1.69x |
-| qkv (attention) 9216 x 2048 | mm | 1024 | 3408 | 2249 | 1810 | 2463 | 1.52x |
-| | | 2048 | 6829 | 3941 | 3491 | 5040 | 1.73x |
-| z 4096 x 2048 | mm | 1024 | 1604 | 1197 | 953 | 1136 | 1.34x |
-| | | 2048 | 3119 | 1989 | 1731 | 2343 | 1.57x |
-| out 2048 x 4096 | mm_k4096 | 512 | 811 | 730 | 517 | | 1.11x |
-| | | 1024 | 1585 | 1231 | 1025 | | 1.29x |
-| | | 2048 | 3074 | 2231 | 2019 | | 1.38x |
-| shared gate\|up 1024 x 2048 | mm_glu_cols | 512 | 275 | ~268 | 207 | 203 | ~1.0x |
-| | | 1024 | 484 | ~370 | 381 | 305 | ~1.3x |
-| | | 2048 | 941 | ~680 | 741 | 615 | ~1.38x |
-| down 2048 x 512 | mm_k512 | 512 | 124 | 126 | 82 | 103 | 0.99x |
-| | | 1024 | 223 | 201 | 157 | 194 | 1.11x |
-| | | 2048 | 403 | 335 | 292 | 396 | 1.20x |
-| router 512 x 2048 | mm_cols | 512 | 132 | ~138 | 100 | 96 | ~0.96x |
-| | | 2048 | 413 | ~330 | 312 | 286 | ~1.25x |
-
-(~: dequant + *_cols from dequant + mm - mm + *_cols.) dequant is ~415 us for
-qkv (`../dequant`); the switch between the two is not measurable. mm runs at
-~21.5 TFLOP/s on K 2048 (dqmm ~11.3; the MMACs' peak ~52), bound by W re-reads
-(L / 512) and the x stream (64 B/cycle feeds a core at exactly its MMAC rate);
-K 4096 at ~17 (one W buffer: the cores wait for each round's fill). x per
-column is slower than before the shim reorder (qkv L 1024 1853 -> 2212 us: x read in
-512 B pieces three times over), but only the small shapes use it.
-
-In the engine (`qwen3_6_moe_prefill.hpp`: every projection of a chunk of whole
-512-row groups), `bench --mode prefill`, NPU runlists: L 512 259 -> 238 ms,
-1024 504 -> 429, 2048 ~1035 -> 831; tokens and logits unchanged (bit-exact
-ops), FLM gen/state/grow pass.
-
-## Not done / next
-
-- Larger P (fewer W re-reads at L 2048): task repeat counts from the sequence,
-  or the iteration dimension, instead of a BD per replay.
-- K 4096 with two W buffers (needs a round of 2 panels, or neighbour mem tiles).
-- The batched MoE's expert jobs stay on dqmm: a job is one expert's 32-64 rows,
-  so it dequantizes each expert once anyway.
+| file | what |
+|---|---|
+| `iron/mm_design.py` | the array and all the numbers of the images (`PROGRAMS`, `COSTS`); `iron/<image>_design.py`: one wrapper for each image |
+| `kernel/mm.cc`, `mm_glu.cc`, `kernel/asm/` | the core kernels, the asm leaves and their generators (`gen_mm_xr*_asm.py`) |
+| `host/mm_seq.hpp` | `plan`, `metadata`, the packs, `mem_tile_writes`, `emit` (the sequence of a call) |
+| `host/test_mm.cpp`, `host/test_vision.cpp` | the tests |
+| `NOTES.md` | what the op does, the images, run-time numbers, open items (the mixed-runlist hang) |

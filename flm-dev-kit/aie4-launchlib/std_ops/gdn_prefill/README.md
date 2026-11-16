@@ -8,13 +8,61 @@ decay = exp(A softplus(a + dt_bias)),  beta = sigmoid(b)       (on the cores, fr
 u = beta v - (beta decay) S^T k;   S = decay S + k u^T;   o = S^T q      S fp32 [128 k][128 v]
 ```
 
-Kernel: FLM_Xclbin_AIE4 `gated_deltanet/kernel/gdn.cc` (prefill path: S = c S~
-within a unit, 6 MACs a row at II 6, S^T k of the next token in the same pass),
-plus decay / beta / 1/decay per block from decode_block's `ab_finish` (no
-vector exp or log on AIE4: exp2 from mul/add, ln(1+e) as a series).
-`cpux::gdn_recurrence(..., scaled = true)` is its model. A core's rounds,
-first round and row are constants of its kernel call; L is the one RTP word;
-its scratch is a design buffer.
+One program, `gdn_prefill/gdn_prefill`, serves every L >= 1 (`host/gdn_prefill_seq.hpp`, `gdn_prefill::metadata`).
+It works in chunks of 32 tokens, the matrix products on the MMAC (`kernel/gdn_prefill.cc`): 3.27 us a token at L 2048.
+The token-serial program that served L < 16 (5.22 us a token; L 1: 48.8 us against 83 us now) moved to
+`../deprecated/gdn_prefill/` on 2026-11-12 (its README has the numbers and how to build it again). The chunk program was
+called `gdn_prefill_chunk` before that; there is no `MIN_L` any more.
+
+## Chunks (2026-11-11)
+
+The gated delta rule in chunks of CHUNK = 32 tokens (= 2 input blocks of T = 16). For a chunk (K^, Q^: the normed keys and
+queries [32][128] bf16; d, b: decay and beta; S0 the state; G_i = d_0 .. d_i; E_ij = d_(j+1) .. d_i, only factors <= 1):
+
+```
+X = K^ S0, P = Q^ S0                      MMAC; S0 as 2 bf16 pieces (hi + lo), transposed to [k block][64 v][32 k]
+KK = K^ K^^T, QK = Q^ K^^T                MMAC (exact bf16 operands)
+Y_i = b_i v_i - b_i G_i X_i
+u_i = Y_i - sum_{j<i} b_i E_ij KK_ij u_j  fp32 vector MAC (forward substitution)
+o_i = G_i P_i + sum_{j<=i} E_ij QK_ij u_j fp32 vector MAC
+S   = G_C S0 + K^^T U'                    MMAC; accumulator k = state row k (64 v lanes, loaded from L1 as fp32),
+                                          vec = row k of K^^T (32 tokens), matrix = U'^T in 3 bf16 pieces
+```
+
+- The state layout in DDR and in L1 is [128 k][32 v] halves. The MMAC matrix order is [n][k]
+  (k = the summed index, fastest). Each transpose (pieces of S, K^, pieces of U') is 32 MMACs with one-hot vecs: MMAC c
+  gives column c of a [64][32] bf16 block in its 64 lanes, exact.
+- A chunk with fewer than 32 tokens has null tokens (k = q = v = 0, beta = 0, decay = 1): exact. Its token loops stop at n.
+  So L = 1 .. 31 is one (partial) chunk, and a tail of any size is right.
+- L1 of a core: ONE state unit and ONE input slot, 2 piece buffers of 16 KB beside
+  the state halves (X, P and the Gram rows take their place after the MMACs), a chunk buffer (K^ | Q^ rows 16 KB + v 4 KB).
+- The error gate: cosine >= 0.99999, rel L2 <= 1e-3 against the fp64 recurrence.
+
+Sizes (`config.toml`; the design stops with a message for other sizes):
+
+| size | tuned | general | not supported |
+|---|---|---|---|
+| `DK` (key head dim) | 128 | - | any other (L1: state 32 KB + pieces 32 KB; 4 k blocks of the MMAC vec) |
+| `DV` (value head dim) | 128 (2 units of 64 MMAC lanes) | - | any other |
+| `CHUNK` | 32 (optional key, default 32) | - | any other (one MMAC vec of tokens = 2 input blocks) |
+| `V_HEADS`, `QK_HEADS` | 32, 16 | - | other counts (the design asserts V_HEADS = 32 = 2 QK_HEADS) |
+| `D` | any (only the size of an `ab_w` record) | | |
+| L | any L >= 1: a call of more than `PASS_ROWS` = 4064 tokens runs in passes (the 12-bit wrap of the q\|k, v and ab BDs); the state goes through DDR from pass to pass. Only the byte offsets of the BDs (32 bit) end it: qkv above 4 GiB, L about 260000 | | |
+
+Measured (HW, 2026-11-14, `make test` with the per-column uC split, 1 cold + 100 reruns, 20 above L 2048; all 20 cases PASS,
+cosine 1.0000000), us a call. The split (the part of column c on uC 2c, the tokens of shim c to the controller of column c)
+saves 5.5 to 6.4 us at L 1 to 64 (`NOTES.md` section 3):
+
+| L | 1 | 2 | 5 | 8 | 15 | 16 | 31 | 32 | 33 | 100 | 256 | 2048 | 2048s | 4096 | 8192 | 16384 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `gdn_prefill` | 82.9 | 86.4 | 87.8 | 90.6 | 99.6 | 99.3 | 133.8 | 130.5 | 189.3 | 405.2 | 870.5 | 6690.0 | 6689.8 | 13369 | 26708 | 53381 |
+
+L 2048: 3.27 us a token = 653 cycles a unit-token. Errors (o / S rel L2): L 2048 8.4e-5 / 1.6e-6; L 16384 7.7e-5 / 2.6e-7;
+slow gates (`2048s`, decay near 1) 1.6e-4 / 2.5e-5, L 16384 with slow gates 1.7e-4 / 1.3e-5: the error does not grow with L.
+PM image 15776 B of 16128 B.
+A tail chunk is cheaper than a full one (its token loops stop at n), but a call just past a multiple of 32 pays one more
+chunk (L 33: 189 us, L 32: 131 us). L 1: 83 us (the removed token-serial program: 49 us; the user accepts the loss).
+The op is bound by the core (C code of the kernel: `NOTES.md` has the trace table), not by the MMAC slot.
 
 ## Floorplan
 
@@ -29,22 +77,29 @@ shim MM2S 1 -> q|k [Lp][2][128] of each round          -> mem S2MM 1 -+
 shim MM2S 2 -> v [Lp][256] of each round               -> mem S2MM 4 -+-> MM2S 5: one block of each in turn,
 shim MM2S 3 -> A, dt_bias once; a|b [Lp][64] per round -> mem S2MM 5 -+   broadcast to every core's S2MM 1
 core r MM2S 0 -> per unit its o blocks [16][64], then its state (2 KB slots) -> mem S2MM 2, 3, 6, 7
-mem MM2S 4 / 9 -> cores 2p, 2p+1 slot by slot (units 4m+2p, +1 = head 2m+p) -> shim S2MM p
+mem MM2S 4 -> the 4 cores slot by slot (o: [T rows][32 words] of each core; state: 4 units) -> shim S2MM 0
 ```
 
 The broadcast keeps the 4 cores of a column in step (a shared buffer read by
 4 channels could be lapped). Shim BDs: 5 MM2S (one for all rounds each, the
-d3 dimension stepping the head), 2 per round per S2MM (o, then state) = 27.
+d3 dimension stepping the head), 2 per round on S2MM 0 (o, then state), BDs 2 .. 13
+for them, 15 is the trace's. One S2MM channel carries all the output (1 GB/s at most);
+this leaves S2MM 1 free for the trace sink and saves 4 BDs a column.
+A core's rounds, first round and row are constants of its kernel call; L (of the pass) is the
+one RTP word; its scratch is a design buffer. `chunk_model.py` is the numpy model of
+the chunked (WY) form.
 
 ## Interface
 
 `host/gdn_prefill_seq.hpp`:
 
 ```cpp
+std::make_unique<gdn_prefill::metadata>(L, ab_row, qkv, ab, ab_w, S, o);   // program gdn_prefill/gdn_prefill, any L >= 1
 void gdn_prefill::sequence(npu_utils::npu_sequence &seq, int L, int ab_row, Bind qkv, Bind ab, Bind ab_w, Bind S, Bind o);
 ```
 
-Lp = 16 ceil(L / 16): rows L .. Lp-1 of qkv and ab are read, of o written (zeros).
+Lp = 16 ceil(L / 16): rows L .. Lp-1 of qkv and ab are read (the kernel does not use them), of o written (zeros).
+L >= 1 with no upper limit (passes of 4064 tokens; `NOTES.md` section 7 lists the BD fields).
 
 | Bind | layout |
 |---|---|
@@ -54,22 +109,17 @@ Lp = 16 ceil(L / 16): rows L .. Lp-1 of qkv and ab are read, of o written (zeros
 | S | `[32][4][128 k][32 v]` fp32 (`gdn_state_at`), in place |
 | o | `[Lp][4096]` bf16 |
 
-## Measured (2026-10-29, `make run_gdn_prefill`, 2 runs of the final build)
+## Run
 
-Random state, qkv, a|b against `cpux::decay_beta` + `cpux::gdn_recurrence(scaled)`:
+```
+make -C gdn_prefill test [ARGS="--L 1,2,5,8,15,16,31,32,33,100,256,2048,2048s,4095,4096,4097,8192,16384 --calls 100"]
+                               # NPU vs the fp64 recurrence; an L with the suffix s uses slow gates
+make -C gdn_prefill trace      # build/trace/gdn_prefill/: studio.html, summary.txt, funcs.txt (L 128, column 0)
+make -C gdn_prefill dataflow   # build/trace/gdn_prefill/dataflow.html (no run)
+```
 
-| L | o rel L2 | S rel L2 | us / call (runlist of 4, best) | us / token |
-|---:|---:|---:|---:|---:|
-| 1 | 7.5e-8 | 5.3e-8 | 64 - 65 | |
-| 16 | 1.6e-5 | 2.1e-7 | 106 | 6.6 |
-| 37 | 4.4e-5 | 3.9e-7 | 210 - 211 | 5.7 |
-| 256 | 6.9e-5 | 4.6e-5 | 1250 | 4.88 |
-| 2000 | 9.6e-5 | 1.8e-6 | 9642 - 9777 | 4.8 - 4.9 |
-| 2048 | 9.6e-5 | 1.3e-6 | 9795 - 9896 | 4.8 |
+`GP_DIAG=1` in the environment of the test prints the o error by token, by head and by column of a unit.
 
-(The build with the scratch as statics ran L = 2048 in 9567 us and L = 1 in
-71 us: the DM rewrite costs small calls more than the 2.5% it saves here.)
-
-Compute-bound: ~830 cycles per unit-token, 6 units on column 0's cores (5
-on the others). The old 6-core image was 12-14 us/token. Beyond this, the
-chunked (WY) form of the delta rule on the MMAC is the way down.
+The test checks o and S against the fp64 recurrence (o rounded to bf16): cosine >= 0.99999 and relative L2 <= 1e-3;
+then 3 calls (cold + 2 reruns) on one state (L <= 256); then the timing: 1 cold call + `--calls` reruns, run once untimed,
+o poisoned, run timed, o and S finite and no poison left. The rows after L in qkv and ab are NaN: a kernel that uses them fails.

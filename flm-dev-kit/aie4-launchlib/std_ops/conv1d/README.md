@@ -1,27 +1,38 @@
 # conv1d — causal depthwise conv1d + SiLU (gated DeltaNet's short conv), 12 cores
 
-`y[t][c] = silu(sum_k w[k][c] xs[t+k][c])`, `xs = [state (3 rows); x (L rows)]`,
+`y[t][c] = act(sum_k w[k][c] xs[t+k][c])`, `act` = `ACTIVATION` in `config.toml`: `"silu"` (default) or `"none"`
+(y = the sum; build with `config_none.toml`). `xs = [state (3 rows); x (L rows)]`,
 8192 channels (q | k | v), kernel 4, `w[3]` on the newest row; the last 3 rows
 of `xs` go back into the conv cache. One app for decode (L = 1) and prefill
-(any L up to 4095). Kernel: FLM_Xclbin_AIE4 `conv1d/kernel/conv1d.cc` (rows in
-pairs, VEXP2 SiLU with a cubic reciprocal step); the channel width is a
-constant of each core, L the one RTP word; the fp32 row scratch is a design
-buffer (every call rewrites a core's DM image, statics included).
+(any L: the x and y BDs count the rows in the D3 dimension, which has no size field; tested to L 65536). Kernel: `kernel/conv1d.cc` + `kernel/asm/cv_conv2.s`: two rows at a time, as four short loops
+over the 2 rows (conv in hand asm, 1 + exp2, seed of 1 / d, Newton step and y), the fp32 rows in L1
+between the loops: Peano does not software-pipeline one long fp32 chain (it had 41 cycles a
+vector), but it pipelines each short loop. The channel width is a constant of each core, L the one RTP
+word; the fp32 rows are design buffers.
 
 ## Floorplan
 
 Core r of column c takes `W_c` channels from `base[c] + r W_c`: W = 704 on
-column 0, 672 on columns 1 and 2 (bases 0, 2816, 5504). Cores 2p, 2p+1 are a
-pair: adjacent channels, so their rows side by side are one run of a y row.
+column 0, 672 on columns 1 and 2 (bases 0, 2816, 5504). The 4 cores of a column have adjacent channels, so
+their rows side by side are one run of 4 W channels (5.6 KB) of a y row.
 
 ```
-shim c MM2S r --> w [4][W], state [3][W], x [L][W] --> core r S2MM 0 (w once, ring of 8 row slots)
+shim c MM2S r --> w [W/32][4][32], state [3][W], x [L][W] --> core r S2MM 0 (ring of 8 row slots; w is its first 4 rows)
 core r MM2S 0 --> L y rows, 3 state rows --> mem c S2MM y_in(r) = 2, 3, 6, 7 (2 slots)
-mem c MM2S 4 / 9 --> pair p's rows in turn --> shim c S2MM p --> y [L][2W], state [3][2W]
+mem c MM2S 4 --> the rows of cores 0..3 in turn --> shim c S2MM 0 --> y [L][4W], state [3][4W]
 ```
 
-The mem tile only merges the 4 cores' rows onto the 2 shim S2MM channels
-(mem switch: from the cores only S2MM {0,1,2} {0,1,3} {0,1,4,5,6} {0,1,4,5,7}).
+The mem tile only merges the 4 cores' rows into one stream (mem switch: from the cores only S2MM
+{0,1,2} {0,1,3} {0,1,4,5,6} {0,1,4,5,7}). One y stream a column of 5.6 KB runs instead of two of 2.8 KB:
+the DDR writes were 25 to 40 % slower, and noisy, with the short runs.
+L1 of a core: ring 11 KB, w 5.5 KB, y 2.8 KB, 4 fp32 rows of 2 rows (s, d, r0, c) 22 KB, in
+the 4 banks so that no loop reads and writes one bank.
+
+Each column has its own uC: the tokens of shim c go to its own `Controller32`, and
+`host/conv1d_seq.hpp` splits the sequence per column (`seq.uc(per_column)`). Per column:
+4 RTP words (L, written before the first push), 14 shim BDs (w, state, x for 4 cores; y, state_out), 1 token.
+All BD chains are rings: w goes through the ring of a core in each launch and the kernel copies it to its w
+buffer. So each launch is the same sequence and the program can `rerun`.
 
 ## Interface
 
@@ -38,23 +49,67 @@ void conv1d::sequence(npu_utils::npu_sequence &seq, int L, Bind x, Bind w, Bind 
 | state_in, state_out | `[3][8192]` bf16, the engine's "conv" cache; may be the same Bind |
 | y | `[L][8192]` bf16 |
 
-48 shim BDs (3 per MM2S, 2 per S2MM), 12 RTP words (L) + 12 lock writes.
+42 shim BDs, 12 RTP words (L). L is 1 or more, with no limit of its own (2026-11-12; `NOTES.md` section 7 lists the BD
+fields). `metadata::rerun` can be true (2026-11-11): no once-only BD.
+A core reads its RTP word when its w rows are there, so the host writes the RTP words before the first push.
 
-## Measured (2026-10-29, `make run_conv1d`, 3 runs)
+## Sizes (library; all numbers in `config.toml`)
 
-Random inputs against `cpux::conv1d_silu` (max 1 ulp); state in place.
+| | sizes | state |
+|---|---|---|
+| tuned | D 8192, TAPS 4 (this model) | measured below |
+| general | D = a multiple of 128 (whole 32-lane steps on the 4 cores of a column), 4608 <= D <= 24576 (a core has 12 or more steps; ring + work rows fit L1: 60 B a channel of a core), TAPS 4 | built from the config (widths `COL_WIDTH`, bases `COL_BASE`); not run on hardware in this pass; the test needs the CPU reference of the model (`static_assert` on D) |
+| not supported | TAPS other than 4 (the asm conv and the w layout are 4 taps), D not a multiple of 128 | `conv1d_design.py` stops with a message |
 
-| L | y rel L2 | state | us / call (runlist of 16, best) |
-|---:|---:|---|---:|
-| 1 | 6.8e-4 | exact | 28.9 - 29.2 |
-| 2 | 7.4e-4 | exact | 28.8 - 29.1 |
-| 37 | 7.0e-4 | exact | 43.2 - 43.5 |
-| 256 | 7.1e-4 | exact | 136.1 - 136.4 |
-| 2048 | 7.1e-4 | exact | 871 - 929 (0.45 us/token; 2.35 ms on the old 4-core image) |
+## Measured (HW, 2026-11-11, `make test`: 1 cold + 100 reruns, median of 5; A/B interleaved with the build of 2026-11-10)
 
-L = 1 is all fixed cost: the program switch (~14 us) and the sequence on the
-uC (measured: ~0.08 us a write32, ~0.18 us a shim BD write, ~0.26 us pushed).
-L = 2048 moves 64 MB; its spread follows the host's memory load.
+| L | 2026-11-10 (100 warm calls) us | now (rerun) us | y bits |
+|---:|---:|---:|---|
+| 1 | 16.9-17.3 | 11.3-11.5 | same hash |
+| 36 | 27.5-27.7 | 23.2-23.9 | same hash |
+| 256 | 97.0-100.1 | 91.3-95.1 | same hash |
+| 2048 | 661.7-688.6 | 653.0-680.1 | same hash |
+
+Errors as in the table below (the y bits did not change). The machine had 6 more agents on the NPU and the DDR (3 % noise).
+In the engine a call after another program is a warm call (no rerun): it keeps the old time there.
+
+## Measured before (HW, 2026-11-10, `make test`, 100 calls without rerun, see NOTES.md)
+
+Random inputs against `cpux::conv1d_silu` (fp32 sum, bf16 y) and an fp64 reference; state
+bit-exact (in place and in a separate buffer). us a call, interleaved A/B with the HEAD op, median of 5:
+
+| L | before us | after us | speedup | y rel L2 (bf16 ref) | rel L2 (fp64, raw) | cosine |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 28.0 | 17.0 | 1.65 | 6.8e-4 | 1.70e-3 | 0.9999986 |
+| 5 | 32.4 | 18.1 | 1.79 | 6.5e-4 | 1.68e-3 | 0.9999986 |
+| 37 | 65.3 | 27.7 | 2.36 | 7.2e-4 | 1.67e-3 | 0.9999986 |
+| 256 | 295.6 | 98.1 | 3.01 | 7.1e-4 | 1.68e-3 | 0.9999986 |
+| 2048 | 2175.8 | 667.8 | 3.26 | 7.2e-4 | 1.68e-3 | 0.9999986 |
+| 4095 | 4325.7 | 1245.8 | 3.47 | 7.1e-4 | 1.68e-3 | 0.9999986 |
+| 4096 | not allowed | 1270 | - | 7.1e-4 | 1.68e-3 | 0.9999986 |
+| 16384 | not allowed | 4916 | - | 7.1e-4 | 1.68e-3 | 0.9999986 |
+| 65536 | not allowed | 19614 | - | 7.2e-4 | 1.68e-3 | 0.9999986 |
+
+Large L runs at the mixed DDR read + write ceiling (about 107 GB/s: T = 17 us + 0.30 us x L); L <= 9 is the launch (12 us)
+plus 14 shim BDs a column. The raw error is that of a bf16 output (1.65e-3); the error against the bf16 reference is
+the same as before the change (the same y bits on normal data).
+
+## Run
+
+```
+make -C conv1d package     # build/pkg/conv1d/
+make -C conv1d test        # the test on the NPU; ARGS="--L 1,37,256,37o --calls 100"
+make -C conv1d trace       # build/trace/conv1d/studio.html, summary.txt, funcs.txt (one call, 256 rows)
+make -C conv1d dataflow    # build/trace/conv1d/dataflow.html (no run)
+PEANO_BIN=<peano>/bin python3 kernel/asm/gen_conv_asm.py kernel/asm/cv_conv2.s   # only after a change of the asm loop
+```
+
+`37o` is an L with outliers (one x in 64 is 20 to 200 in size): conv sums beyond +-44 and +-89, the
+range of the exp2 of the SiLU. `make test` also runs the call with the state in place (the
+engine's cache) and with a separate state_out; y and state_out have a guard row after the data. The timed
+runlist is 1 cold call + N reruns (`ARGS="--rerun 0"`: warm calls); a last runlist has all the L in turn, 3 times,
+as reruns (each L leaves the rings at another slot) and must give the same y bits.
+Remove `build/*.exe` after you change `host/conv1d_seq.hpp` (the Makefile does not track it).
 
 ## Decode
 

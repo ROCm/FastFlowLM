@@ -1,0 +1,5 @@
+# `make trace` settings for the no-gate config (config_nogate.toml): make trace CONFIG=config_nogate.toml
+#   TRACE_TOML=trace_nogate.toml OP_BLD=<folder>. The call has 5 tensors (q, k, v, scratch, out).
+size = 4194304              # 4 MiB
+buffer_index = 5            # after the 5 tensors of the sequence (q, k, v, scratch, out)
+trace_to_ddr_shim_col = 0   # shim column that writes the trace to DDR

@@ -20,7 +20,7 @@
 //   set_lock_value / lock_acquire / lock_release ("name", value)
 //   npu_dma_memcpy_nd({.metadata = channel, .bd_id = .., .mem = {buffer, 4}, ..})
 //                                           write a shim BD (and push it unless .push = false)
-//   npu_push_bd(channel, bd, token)         start a written BD
+//   npu_push_bd(channel, bd, token, repeat) start a written BD
 //   npu_dma_wait(channel)                   take one task-complete token
 //   npu_uc_bundle({uc_read32{..}, uc_write32_d{..}})   ops in one uC job ($r0..$r7 live in it)
 //   npu_addr_to_addr(source, destination, words)       array words to array words, on the uC
@@ -48,7 +48,7 @@ using dma_dir = launch::DmaDir;
 using shim_channel = launch::ShimChannel;
 /// A buffer of the call {index, element bytes}: offsets, sizes and strides count its elements.
 using buffer_arg = launch::Arg;
-/// The arguments of npu_dma_memcpy_nd: .metadata, .bd_id, .mem, .offsets, .sizes, .strides, .issue_token, .push.
+/// The arguments of npu_dma_memcpy_nd: .metadata, .bd_id, .mem, .offsets, .sizes, .strides, .issue_token, .repeat_count, .push.
 using dma_memcpy = launch::Memcpy;
 /// The uC ops of npu_uc_bundle: READ_32 into $reg, WRITE_32 of a value, WRITE_32_D of $reg.
 using uc_op = cert::Action;
@@ -86,8 +86,9 @@ public:
 
   /// `ops` in one uC job: a uc_read32 into $rN and the uc_write32_d of $rN must be in one call.
   void npu_uc_bundle(const std::vector<uc_op> &ops) { rt_.npu_uc_bundle(ops); }
-  void npu_push_bd(const shim_channel &channel, uint32_t bd, bool issue_token = false) {
-    rt_.npu_push_bd(channel, bd, issue_token);
+  /// `repeat_count`: the BD runs repeat_count + 1 times (0: once).
+  void npu_push_bd(const shim_channel &channel, uint32_t bd, bool issue_token = false, uint32_t repeat_count = 0) {
+    rt_.npu_push_bd(channel, bd, issue_token, repeat_count);
   }
   /// Write the BD of `transfer` (`.mem` a buffer of the call); push it unless `.push` is false.
   void npu_dma_memcpy_nd(dma_memcpy transfer) {
@@ -96,6 +97,11 @@ public:
   }
   /// Take one task-complete token of `channel`: a second wait for one token hangs.
   void npu_dma_wait(const shim_channel &channel) { rt_.npu_dma_wait(channel); }
+
+  /// The uC split of the next actions (launch::Rt::uc): uc_<g>, or per_column.
+  void uc(cert::UcSplit s) { rt_.uc(s); }
+  /// REMOTE_BARRIER `id` (rb4..rb6) on each uC of `mask` (bit G = uC G).
+  void barrier(cert::Barrier id, uint32_t mask) { rt_.barrier(id, mask); }
 
   /// Copy `words` words from array address `source` to `destination` on the uC (READ_32 then
   /// WRITE_32_D, 8 words a job). Wait for the source words first (lock_acquire).

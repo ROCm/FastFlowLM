@@ -56,21 +56,25 @@ inline uint32_t element_at(const Bind &buffer, Dtype type, size_t bytes = 0) {
   return (uint32_t)(at_byte / type.bytes);
 }
 
-/// One shim transfer of `type` elements: [d0..d3] sizes / strides outer
-/// first, from element `offset` of `buffer`. All counts are in elements.
+/// One shim transfer of `type` elements: [D3, D2, D1, D0] sizes / strides,
+/// one run (no iteration), from element `offset` of `buffer`. In elements.
+/// packet_id >= 0: an MM2S BD sends the run as one packet of that id.
 inline void shim_copy(npu_utils::npu_sequence &seq, npu_utils::shim_channel channel, uint32_t bd, Dtype type,
                       const Bind &buffer, uint32_t offset, std::array<uint32_t, 4> sizes,
-                      std::array<uint32_t, 4> strides, bool token = false) {
+                      std::array<uint32_t, 4> strides, bool token = false, int packet_id = -1) {
   seq.npu_dma_memcpy_nd({.metadata = channel, .bd_id = bd, .mem = npu_utils::buffer_arg{buffer.arg, type.bytes},
-                         .offsets = {0, 0, 0, element_at(buffer, type) + offset}, .sizes = sizes,
-                         .strides = strides, .issue_token = token});
+                         .offsets = {0, 0, 0, 0, element_at(buffer, type) + offset},
+                         .sizes = {1, sizes[0], sizes[1], sizes[2], sizes[3]},
+                         .strides = {0, strides[0], strides[1], strides[2], strides[3]}, .issue_token = token,
+                         .packet_id = packet_id});
 }
 
 /// A linear transfer of `count` `type` elements from element `offset` of
 /// `buffer`.
 inline void shim_linear(npu_utils::npu_sequence &seq, npu_utils::shim_channel channel, uint32_t bd, Dtype type,
-                        const Bind &buffer, uint32_t offset, uint32_t count, bool token = false) {
-  shim_copy(seq, channel, bd, type, buffer, offset, {1, 1, 1, count}, {0, 0, 0, 1}, token);
+                        const Bind &buffer, uint32_t offset, uint32_t count, bool token = false,
+                        int packet_id = -1) {
+  shim_copy(seq, channel, bd, type, buffer, offset, {1, 1, 1, count}, {0, 0, 0, 1}, token, packet_id);
 }
 
 /// The word forms of shim_copy and shim_linear (Dtype::word).

@@ -1,0 +1,5 @@
+# `make trace` settings (NPU_Visualization/design/common/trace_config.py).
+# Column 0: its core 0; one call of TRACE_R tokens (iron/vision_attn_row_design.py).
+size = 4194304              # 4 MiB
+buffer_index = 3            # after the 3 tensors of the sequence (q, kv, out)
+trace_to_ddr_shim_col = 0   # shim column that writes the trace to DDR

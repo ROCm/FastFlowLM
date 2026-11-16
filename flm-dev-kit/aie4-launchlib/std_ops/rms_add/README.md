@@ -2,26 +2,49 @@
 
 ```cpp
 #include "rms_add_seq.hpp"
-rms_add::sequence(seq, L, x, r, w, out);           // or
-std::make_unique<rms_add::metadata>(L, x, r, w, out);
+rms_add::sequence(seq, L, x, r, w, out);                   // or
+std::make_unique<rms_add::metadata>(L, x, r, w, out);      // program rms_add/rms_add: every L >= 1
 ```
 
 Users: the prefill input and post-attention norms, the final norm (L = 1),
-and the tests of `moe` and `mvm`.
+and the tests of `moe` and `mvm`. An app can set `rerun` (since 2026-11-11): a call after a
+call of the same program then runs only its sequence (7 us less a call).
+
+## Program
+
+One program, `rms_add/rms_add`, for every L (2026-11-12). The small-L program `rms_add_s` (a row stream, 6 cores, for
+L <= 64) moved to `../deprecated/rms_add/` (its README has the numbers and how to build it again): since the out path changed,
+`rms_add` is as fast as it from L 32 up and faster from L 64 up; at L 1 it is 1.6 us slower (7.6 against 6.0 us).
+
+| L | 1 | 8 | 32 | 64 | 256 | 2048 | 16384 | 65536 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| us a call | 7.6 | 10.2 | 13.1 | 17.6 | 45.8 | 309.6 | 2417 | 9377 |
+
+Long L is bound by the DDR write rate (16 KB a row read and written, 108-114 GB/s at long L), not by the cores: see `NOTES.md`.
+
+## Sizes
+
+| size | support |
+|---|---|
+| D = 2048 | tuned (Qwen3.6-35B-A3B): all the numbers above |
+| any D that is a multiple of 64, 64 .. 2048 | general: the same kernel and design, built from `config.toml` (PASS on HW for D = 64, 192, 1024, L 1 .. 256, 2026-11-11, before the change of the out path; not run again) |
+| D not a multiple of 64, or D > 2048 | not supported: the design script stops with a message |
+| L | any L >= 1 (tested to 65536). The x, r, y and h BDs of a column are linear: no field depends on L. Only the 32-bit byte offset of the h plane ends it: L about 628000 at D 2048; `sequence()` throws there |
 
 ## Files
 
 | file | what it is |
 |---|---|
 | `config.toml` | The model numbers: `D` (hidden size, a multiple of 64), `EPS`. The default is Qwen3.6-35B-A3B. |
-| `iron/rms_add_design.py` | The design (placed style, `common/placed.py`). It reads the config and makes all the other numbers. |
-| `kernel/rms_add.cc` | The core kernel. The kernel is called once a launch and does `RTP_ROWS` rows. |
-| `host/rms_add_seq.hpp` | The runtime sequence and `rms_add::metadata`. Program `"rms_add/rms_add"`. |
+| `iron/rms_add_design.py` | The design (placed style, `common/placed.py`). It reads the config and makes all the other numbers. `--trace-size N` makes the `make trace` build. |
+| `kernel/rms_add.cc` | The core kernel `rms_add_row`: one row a call. Both loops are software-pipelined (4 cycles a trip). `rms_add_take_w`: the w of a launch. |
+| `host/rms_add_seq.hpp` | The runtime sequence and the metadata class: `rms_add::` (program `"rms_add/rms_add"`). |
 | `host/test_rms_add.cpp` | The test. It has its own fp64 reference that uses the params header, so it works for each config. |
+| `host/trace_rms_add.cpp`, `trace.toml` | `make trace`: runs the traced ELF once (L = `TRACE_L` = 96) and checks it. |
+| `NOTES.md` | Agent notes: tries with numbers, progress log, limits, engine change list. |
 | `build/gen/rms_add_params.hpp` | GENERATED, read-only. `make gen` writes it from the config. Kernel, host and package include it. |
 
-The package `build/pkg/rms_add/` has the program, `include/` (`rms_add_seq.hpp`,
-`rms_add_params.hpp`) and `config.toml`.
+The package `build/pkg/rms_add/` has the program, `include/` (`rms_add_seq.hpp`, `rms_add_params.hpp`) and `config.toml`.
 
 ## Data
 
@@ -34,21 +57,38 @@ All bf16, rows packed. Each argument is a `Bind` (buffer, byte offset).
 | w | `[D]` |
 | out | `[2][L][D]`: rows 0..L-1 are y, rows L..2L-1 are h |
 
-With L = 1, out is `[y | h]`. Arithmetic: fp32 sum of squares, w as stored.
+With L = 1, out is `[y | h]`. Arithmetic: fp32 sum of squares, w as stored. No row outside [0, L) is read or written.
 
 ## Floorplan
 
 ```
 per column c (x COLS), core k (x CORES):
-  shim MM2S 0: w once, x rows -> mem S2MM 0       -> mem MM2S k         -> core k S2MM 0
+  shim MM2S 0: w, x rows      -> mem S2MM 0       -> mem MM2S k         -> core k S2MM 0
   shim MM2S 1: r rows         -> mem S2MM 1       -> mem MM2S CORES+k   -> core k S2MM 1
-  core k MM2S 0: [y | h]      -> mem S2MM 2+k     -> mem MM2S 2*CORES   -> shim S2MM 0
+  core k MM2S 0: [y | h]      -> mem S2MM 2+k  -+-> mem MM2S 2*CORES     (y part of each core's slot, in turn) -> shim S2MM 0: y rows
+                                                +-> mem MM2S 2*CORES + 1 (h part of each core's slot, in turn) -> shim S2MM 1: h rows
 ```
 
-One out buffer `[y | h]` per row is necessary. A separate h stream needs
-more mem tile S2MM channels than the 8 that the mem tile has. The shim S2MM
-BD puts the two halves L rows apart. Each used core gets one RTP word
-(`RTP_ROWS`) and then its RTP lock (`set_lock_value`).
+The core makes one out buffer `[y | h]` a row. The mem tile reads its y half on one channel and its h half on the other
+(a lock `mid` between the two reads, so the slot is free only after both). Each of the shim BDs x, r, y, h of a column is
+ONE linear BD: the y rows of the column go to `out[0]` and the h rows to `out[1]`, L rows later (the h BD has its own
+base offset). So no BD has a step of L rows (a step has 22 bits of words, which ended the op at L 4095 before 2026-11-12).
+The sequence uses one uC for each column (`seq.uc(per_column)`). Shim S2MM 1 uses the shim BDs 16 and 17 (the second bank).
+
+A launch of a column is the same sequence each time (no BD that runs only once), so `rerun` works:
+
+1. One RTP word for each core of the column: its row count (written before the BDs; no RTP lock).
+2. x channel: w `CORES + PAD` times, then the x rows. Each core takes its first x buffer of a launch as w
+   (`rms_add_take_w`), then does its rows.
+3. `PAD = (CORES - rows % CORES) % CORES` pad rows come first (x: w again, r: the first r row again, y and h: to the
+   place of the first row of their plane; the real row comes later on the same channel and stays). The mem tile rings
+   deal the rows to the cores in turn and never restart under `rerun`, so each launch must end at core 0.
+   A call with L a multiple of `CORES` (4) has no pad: every column gets whole groups of 4 rows.
+
+```
+make -C rms_add trace      # build/trace/rms_add/studio.html, summary.txt, funcs.txt (one call, 96 rows)
+make -C rms_add dataflow   # build/trace/rms_add/dataflow.html (no run)
+```
 
 ## Build for another model
 
@@ -63,15 +103,26 @@ change, make does nothing.
 
 ## Numbers
 
-Peano, `make test` (best of runlists of 16 calls). All cases PASS.
+HW, 2026-11-12: median of 3 interleaved rounds of a runlist of 1 cold call + 100 reruns, old build (before the change of the out
+path) against the new one; the output is bit for bit the same (`--save` / `--cmp`, 0 words differ at L 1 .. 4095). us a call:
 
-| config | L | us/call |
-|---|---:|---:|
-| empty sequence (launch floor) | | 14.2 |
-| D = 2048 | 1 | 16.8 |
-| D = 2048 | 2 | 17.7 |
-| D = 2048 | 36 | 24.6 |
-| D = 2048 | 256 | 60.3 |
-| D = 1024, EPS = 1e-5 | 1 | 15.9 |
-| D = 1024, EPS = 1e-5 | 36 | 21.5 |
-| D = 1024, EPS = 1e-5 | 256 | 40.5 |
+| D = 2048, L | old `rms_add` | now |
+|---:|---:|---:|
+| 1 | 7.0 | 7.6 |
+| 2 | 7.4 | 7.5 |
+| 5 | 10.3 | 10.8 |
+| 8 | 10.5 | 10.2 |
+| 13 | 12.2 | 11.9 |
+| 16 | 12.0 | 11.5 |
+| 32 | 13.9 | 13.1 |
+| 64 | 19.5 | 17.6 |
+| 100 | 25.7 | 22.9 |
+| 256 | 52.7 | 45.8 |
+| 2048 | 367.2 | 309.6 |
+| 4095 | 710.2 | 641.1 |
+
+L 4096 .. 65536 (the old build threw above 4095): 605 / 611 / 1208 / 2417 / 9377 us at L 4096 / 4097 / 8192 / 16384 / 65536 (`make test`).
+
+A call that is not a rerun (another program ran before it) costs about 7 us more (the reset and reload of the
+cores: an empty warm launch is 11.9 us). The absolute numbers move by a few percent with the load of the machine (the DDR is
+shared): compare only runs of one session.

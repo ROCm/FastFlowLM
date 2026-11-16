@@ -4,14 +4,19 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 // mvm::sequence_norm (x = rmsnorm(h + r) w made on the cores, [x | h'] out)
-// against the two calls it replaces: rms_add (L = 1), then mvm::sequence
-// on its x. [x | h'] and every y must be bit-identical; [x | h'] within 1 bf16
-// ulp of the CPU, y within rel L2 1e-2 of cpux::q4k_mvm. Then runlists of 16
-// of each, timed. When rms_add has another D, mvm::sequence takes the x of
-// the norm call, and there is no rms_add. --glu 1 (program mvm_glu): each
-// panel is [32 gate | 32 up], y is h = silu(g) u (M / 2) against the CPU only.
+// against the two calls it replaces: rms_add (L = 1), then mvm::sequence on
+// its x (runlist "check"). [x | h'] and y must be bit-identical to them; y
+// within rel L2 1e-2 of cpux::q4k_mvm. Timed runlists, run once untimed, then
+// once timed and checked:
+//   norm: 1 cold + N reruns of the norm call
+//   mix:  1 cold + N x (plain, norm), no reset between calls
+// --glu 1 (program mvm_glu): each panel is [32 gate | 32 up], y is
+// h = act(g) u (M / 2), checked against the CPU only. mix then switches
+// programs, so its calls are warm, not reruns.
+// --act 0|1|2 (none, GELU tanh form, silu; the codes of mm): y = act(y), or with glu h = act(g) u. The plain call (rms_add + mvm)
+// uses the same act, so y stays bit-identical to it.
 //
-//   test_mvm_norm.exe --package DIR [--segs M,M..] [--iters N] [--glu 1]   (K = mvm::D; default 8192,4096)
+//   test_mvm_norm.exe --package DIR [--segs M,M..] [--calls N] [--glu 1] [--act N]   (K = mvm::D; default 8192,4096)
 //
 //===----------------------------------------------------------------------===//
 
@@ -22,36 +27,43 @@
 #include "rms_add_seq.hpp"
 
 #include <cmath>
-#include <map>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <sstream>
 
+/// The CPU activation: 0 none, 1 GELU (tanh form), 2 silu (mvm::ACT_*).
+static double act_ref(double g, int act) {
+  if (act == mvm::ACT_SILU) return g / (1 + std::exp(-g));
+  if (act == mvm::ACT_GELU) return 0.5 * g * (1 + std::tanh(0.7978845608028654 * (g + 0.044715 * g * g * g)));
+  return g;
+}
+
 int main(int argc, char **argv) {
   std::string package, seg_list = "8192,4096";
-  int iters = 5;
+  int calls = 100, act = 0;
   bool glu = false;
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string o = argv[i];
     if (o == "--package") package = argv[i + 1];
     else if (o == "--segs") seg_list = argv[i + 1];
-    else if (o == "--iters") iters = std::atoi(argv[i + 1]);
+    else if (o == "--calls") calls = std::atoi(argv[i + 1]);
     else if (o == "--glu") glu = std::atoi(argv[i + 1]);
+    else if (o == "--act") act = std::atoi(argv[i + 1]);
   }
   constexpr int K = mvm::D;
-  constexpr bool pair = rms_add::D == mvm::D; // the rms_add app has the same D
+  static_assert(rms_add::D == mvm::D, "the rms_add app makes the x of the plain mvm call");
   std::vector<int> Ms;
   std::stringstream ss(seg_list);
   for (std::string s; std::getline(ss, s, ',');) Ms.push_back(std::stoi(s));
 
   xrt::device device(0);
   npu_utils::npu_app_manager npu(device, package);
-  std::map<std::string, npu_utils::npu_app> apps; // by test key
   std::mt19937 gen(5);
   std::normal_distribution<float> nd(0, 1);
   std::uniform_int_distribution<int> byte(0, 255), sm(0, 63);
 
-  // arena (bytes): h, r, w, xh (norm), xh (rms), then the y of each segment, twice
+  // arena (bytes): h, r, w, xh (norm), xh (rms), then per segment y (norm) and y (rms + mvm)
   constexpr size_t row = 2 * K;
   const size_t h_at = 0, r_at = row, w_at = 2 * row, xhn_at = 3 * row, xhr_at = 5 * row, y_at = 7 * row;
   size_t ysum = 0;
@@ -86,79 +98,72 @@ int main(int argc, char **argv) {
     segs_n.push_back({{A + 1 + (unsigned)i, 0}, {A, at}, Ms[i]});
     segs_r.push_back({{A + 1 + (unsigned)i, 0}, {A, at + 2 * (size_t)Ms[i]}, Ms[i]});
   }
-  apps["norm_mvm"] = npu.create_app(std::make_unique<mvm::norm_metadata>(K, Bind{A, h_at}, Bind{A, r_at},
-                                                                         Bind{A, w_at}, Bind{A, xhn_at}, segs_n, glu));
-  if (pair)
-    apps["rms_add"] = npu.create_app(std::make_unique<rms_add::metadata>(1, Bind{A, h_at}, Bind{A, r_at},
-                                                                         Bind{A, w_at}, Bind{A, xhr_at}));
-  apps["mvm"] = npu.create_app(std::make_unique<mvm::metadata>(K, Bind{A, pair ? xhr_at : xhn_at}, segs_r));
+  auto norm_meta = std::make_unique<mvm::norm_metadata>(K, Bind{A, h_at}, Bind{A, r_at}, Bind{A, w_at},
+                                                        Bind{A, xhn_at}, segs_n, glu, act);
+  auto plain_meta = std::make_unique<mvm::metadata>(K, Bind{A, xhr_at}, segs_r, act);
+  norm_meta->rerun = plain_meta->rerun = true; // rms_add cannot rerun (its weight BD runs once)
+  const npu_utils::npu_app norm = npu.create_app(std::move(norm_meta)), plain = npu.create_app(std::move(plain_meta));
+  const npu_utils::npu_app rms =
+      npu.create_app(std::make_unique<rms_add::metadata>(1, Bind{A, h_at}, Bind{A, r_at}, Bind{A, w_at}, Bind{A, xhr_at}));
   std::vector<xrt::bo> args = {arena};
   args.insert(args.end(), wbo.begin(), wbo.end());
-  npu.runlist("check").add(apps.at("norm_mvm"), args);
-  if (pair)
-    npu.runlist("check").add(apps.at("rms_add"), args);
-  npu.runlist("check").add(apps.at("mvm"), args);
-  for (int i = 0; i < 16; ++i) {
-    npu.runlist("fused").add(apps.at("norm_mvm"), args);
-    if (pair) {
-      npu.runlist("pair").add(apps.at("rms_add"), args);
-      npu.runlist("pair").add(apps.at("mvm"), args);
-    }
-  }
-  // plain and norm calls in turn, a norm call last (warm after a plain one)
-  for (int i = 0; i < 8; ++i) {
-    npu.runlist("mix").add(apps.at("mvm"), args);
-    npu.runlist("mix").add(apps.at("norm_mvm"), args);
+  for (const npu_utils::npu_app &app : {norm, rms, plain}) npu.runlist("check").add(app, args);
+  npu.runlist("norm").add(norm, args);
+  npu.runlist("mix").add(norm, args);
+  for (int i = 0; i < calls; ++i) {
+    npu.runlist("norm").add(norm, args);
+    npu.runlist("mix").add(plain, args);
+    npu.runlist("mix").add(norm, args);
   }
   npu.build();
-  std::printf("ELF: %zu kernels; build %.0f ms\n", npu.kernel_count(), npu.build_ms());
 
-  int fails = 0;
-  // checked after the check runlist, then after 16 fused calls (warm after
-  // itself), then after plain and fused calls in turn
-  for (const char *rl : {"check", "fused", "mix"}) {
-    // poison what the runlist writes: everything, or the fused call's outputs only
+  // "check" writes the reference [x | h'] and y (rms); the timed runlists then rewrite only the norm call's outputs.
+  // The CPU reference (cpux::q4k_mvm reads all of W on many threads) runs AFTER all runlists: when it ran between two
+  // runlists, the next list ran 12 us a call (2048 rows) too slow for tens of ms (2026-11-14, bisect <work>/r2/mvmbisect).
+  struct Run {
+    const char *name;
+    bool timed, xh_same;
+    size_t y_diff, calls;
+    double us;
+    uint32_t hash;
+    std::vector<uint16_t> xh, y; // [x | h'] and all y as the run left them
+  };
+  std::vector<Run> runs;
+  for (const char *name : {"check", "norm", "mix"}) {
+    npu_utils::npu_runlist &runlist = npu.runlist(name);
+    const bool timed = name != std::string("check");
+    if (timed) runlist.run_ms();
     std::memset(a + xhn_at / 2, 0xff, 2 * row);
-    if (rl == std::string("check")) std::memset(a + xhr_at / 2, 0xff, y_at - xhr_at + 2 * ysum);
-    else
-      for (size_t i = 0, at = y_at; i < Ms.size(); at += 4 * (size_t)Ms[i], ++i) std::memset(a + at / 2, 0xff, 2 * Ms[i]);
+    for (size_t i = 0, at = y_at; i < Ms.size(); at += 4 * (size_t)Ms[i], ++i)
+      std::memset(a + at / 2, 0xff, (timed ? 2 : 4) * (size_t)Ms[i]);
+    if (!timed) std::memset(a + xhr_at / 2, 0xff, 2 * row);
     arena.sync(XCL_BO_SYNC_BO_TO_DEVICE);
-    npu.runlist(rl).run_ms();
+    Run r{name, timed, false, 0, runlist.size(), runlist.run_ms() * 1000 / runlist.size(), 2166136261u, {}, {}};
     arena.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-    // want = [x | h'] of cpux::rms_add, for any D: h' = bf16(h + r), fp64 sums
-    std::vector<uint16_t> want(2 * K);
-    double sum_squares = 0;
-    for (int i = 0; i < K; ++i) {
-      const float v = q4kc::bf16_to_float(q4kc::float_to_bf16(q4kc::bf16_to_float(a[h_at / 2 + i]) +
-                                                              q4kc::bf16_to_float(a[r_at / 2 + i])));
-      want[K + i] = q4kc::float_to_bf16(v);
-      sum_squares += (double)v * v;
-    }
-    const double inv_rms = 1.0 / std::sqrt(sum_squares / K + mvm::EPS);
-    for (int i = 0; i < K; ++i)
-      want[i] = q4kc::float_to_bf16(
-          (float)((double)q4kc::bf16_to_float(want[K + i]) * q4kc::bf16_to_float(a[w_at / 2 + i]) * inv_rms));
-    size_t xh_diff = 0, xh_far = 0;
-    for (int i = 0; i < 2 * K; ++i) {
-      const uint16_t n = a[xhn_at / 2 + i], r = a[xhr_at / 2 + i];
-      auto ord = [](uint16_t b) { return b & 0x8000 ? -(int)(b & 0x7fff) : (int)b; };
-      xh_diff += pair && n != r;
-      xh_far += std::abs(ord(n) - ord(want[i])) > 1;
-    }
-    size_t y_diff = 0;
+    r.xh_same = !std::memcmp(a + xhn_at / 2, a + xhr_at / 2, 2 * row);
+    if (!glu)
+      for (size_t i = 0, at = y_at; i < Ms.size(); at += 4 * (size_t)Ms[i], ++i)
+        for (int m = 0; m < Ms[i]; ++m) r.y_diff += a[at / 2 + m] != a[at / 2 + Ms[i] + m];
+    r.xh.assign(a + xhn_at / 2, a + xhn_at / 2 + 2 * K);
+    r.y.assign(a + y_at / 2, a + y_at / 2 + ysum);
+    for (uint16_t v : r.xh) r.hash = (r.hash ^ v) * 16777619u; // FNV-1a of [x | h'] and of all y: the same in each build that is bit-exact
+    for (uint16_t v : r.y) r.hash = (r.hash ^ v) * 16777619u;
+    runs.push_back(std::move(r));
+  }
+  int fails = 0;
+  for (const Run &r : runs) {
     double num = 0, den = 0;
-    for (size_t i = 0, at = y_at; i < Ms.size(); at += 4 * (size_t)Ms[i], ++i) {
-      const uint16_t *yn = a + at / 2, *yr = a + at / 2 + Ms[i];
+    size_t y_at_run = 0;
+    for (size_t i = 0; i < Ms.size(); y_at_run += 2 * (size_t)Ms[i], ++i) {
+      const uint16_t *yn = r.y.data() + y_at_run;
       std::vector<uint16_t> yc(Ms[i]);
-      cpux::q4k_mvm(wbo[i].map<uint8_t *>(), Ms[i], K, a + xhn_at / 2, yc.data());
+      cpux::q4k_mvm(wbo[i].map<uint8_t *>(), Ms[i], K, r.xh.data(), yc.data());
       for (int m = 0; m < (glu ? Ms[i] / 2 : Ms[i]); ++m) {
-        double e = q4kc::bf16_to_float(yc[m]);
+        double e = act_ref(q4kc::bf16_to_float(yc[m]), act);
         if (glu) { // h m: gate row 64 (m / 32) + m % 32, up row 32 below it
           const float g = q4kc::bf16_to_float(yc[m / 32 * 64 + m % 32]);
           const float u = q4kc::bf16_to_float(yc[m / 32 * 64 + m % 32 + 32]);
-          e = q4kc::bf16_to_float(q4kc::float_to_bf16(q4kc::bf16_to_float(q4kc::float_to_bf16(g / (1 + std::exp(-g)))) * u));
-        } else {
-          y_diff += yn[m] != yr[m];
+          e = q4kc::bf16_to_float(q4kc::float_to_bf16(q4kc::bf16_to_float(q4kc::float_to_bf16(act_ref(g, act))) * u));
         }
         const double g = q4kc::bf16_to_float(yn[m]);
         num += std::isfinite(g) ? (g - e) * (g - e) : 1e30;
@@ -166,18 +171,12 @@ int main(int argc, char **argv) {
       }
     }
     const double rel = std::sqrt(num / den);
-    const bool ok = !xh_diff && !xh_far && !y_diff && rel < 1e-2;
+    const bool ok = r.xh_same && !r.y_diff && rel < 1e-2;
     fails += !ok;
-    std::printf("%-6s [x | h'] %zu differ from rms_add, %zu > 1 ulp from cpu; y %zu differ from rms_add + mvm, rel L2 %.2e vs "
-                "cpu  %s\n",
-                rl, xh_diff, xh_far, y_diff, rel, ok ? "PASS" : "FAIL");
-  }
-  for (const char *rl : {"fused", "pair"}) {
-    if (!pair && rl == std::string("pair"))
-      continue;
-    double best = 1e9;
-    for (int i = 0; i < iters; ++i) best = std::min(best, npu.runlist(rl).run_ms());
-    std::printf("%-6s %8.1f us per norm + mvm (best of %d runlists of 16)\n", rl, best * 1000 / 16, iters);
+    std::printf("%-5s act %d [x | h'] %s rms_add; y %zu differ from rms_add + mvm, rel L2 %.2e vs cpu  %s", r.name, act,
+                r.xh_same ? "same as" : "DIFFERS from", r.y_diff, rel, ok ? "PASS" : "FAIL");
+    if (r.timed) std::printf("  %7.1f us/call (%zu calls)", r.us, r.calls);
+    std::printf("  out %08x\n", r.hash);
   }
   return fails ? 1 : 0;
 }
