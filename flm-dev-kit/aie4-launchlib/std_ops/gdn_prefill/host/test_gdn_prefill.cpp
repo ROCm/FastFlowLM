@@ -3,12 +3,26 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
-// A random state (slab-major), conv output rows and raw a|b; the gated
-// delta rule over L tokens on the NPU (12 cores) against cpux::decay_beta and
-// gdn_recurrence (scaled, as prefill), then a runlist of 4 calls (timed; the
-// state is updated in place by each).
+// A random state (slab-major), conv output rows and raw a|b; the gated delta
+// rule over L tokens on the NPU (12 cores) against
+//   - the fp64 recurrence (ref64: the model, no state scale; o rounded to bf16), the pass criterion:
+//     cosine >= 0.99999 and relative L2 <= 1e-3 for o and S;
+//   - cpux::decay_beta + gdn_recurrence (the fp32 scaled model of the old kernel; printed).
+// Then, for L <= 256, 3 calls (1 cold + 2 reruns) on the same state, checked
+// against ref64 applied 3 times. Then the timing: one runlist per L of 1 cold
+// call and N reruns (--calls, only the runtime sequence), run once untimed,
+// then the o buffer is poisoned (0xff) and the runlist runs timed; its o
+// and S must be finite and o not poison. us/call = time / (N + 1).
 //
-//   test_gdn_prefill.exe --package DIR [--L 1,37,256,2048] [--iters N]
+// One program (chunks of 32 tokens, MMAC) for every L. A case is an L, or an L with the suffix s: slow gates (decay
+// near 1, beta near 1; the error of a recurrence grows there).
+//
+// L has no limit (the sequence cuts a call into passes of PASS_ROWS tokens). The default list has L 1 .. 15 (small
+// chunks of a prompt), 4095, 4096, 4097, 8192 and 16384: the time must grow linearly with L (a jump is a bug or a hidden
+// cap), o and the final state S are checked after every pass. A call above 2048 tokens times min(--calls, 20) reruns;
+// the fp32 scaled model of the old kernel (printed only) is not run above 4096 tokens (it is slow).
+//
+//   test_gdn_prefill.exe --package DIR [--L 1,2,5,8,15,16,31,32,33,100,256,2048,2048s,4095,..,16384] [--calls N]
 //
 //===----------------------------------------------------------------------===//
 
@@ -19,26 +33,114 @@
 #include "qwen_model.hpp"
 
 #include <cmath>
-#include <map>
 #include <cstdio>
+#include <cstring>
+#include <map>
 #include <random>
 #include <sstream>
 
+namespace {
+
+constexpr int H = LIN_V_HEADS, KD = LIN_DK, VD = LIN_DV, KVD = LIN_DK * LIN_DV;
+constexpr size_t kStateFloats = (size_t)H * KVD;
+constexpr double kMinCos = 0.99999, kMaxRel = 1e-3;
+
+/// FNV-1a of n bytes: two runs (two sequences, two starts) gave the same bits when the hashes are equal.
+uint64_t fnv(const void *p, size_t n, uint64_t h = 1469598103934665603ull) {
+  for (size_t i = 0; i < n; ++i) h = (h ^ ((const uint8_t *)p)[i]) * 1099511628211ull;
+  return h;
+}
+
+double bf(uint16_t x) { return cpux::from_bf16(x); }
+double round_bf16(double x) { return cpux::from_bf16(cpux::to_bf16((float)x)); }
+
+/// The model in fp64: S [H][KD][VD] in place, o [L][LIN_O]. alpha, beta: [L][H] (the bf16 values).
+void ref64(const uint16_t *qkv, const std::vector<double> &alpha, const std::vector<double> &beta,
+           const std::vector<float> &A, const std::vector<float> &dt, int L, std::vector<double> &S,
+           std::vector<double> &o) {
+  constexpr double q_scale = 0.08837890625; // bf16(1 / sqrt(128))
+  o.assign((size_t)L * LIN_O, 0.0);
+#pragma omp parallel for num_threads(8) schedule(static)
+  for (int h = 0; h < H; ++h) {
+    const int m = h / 2; // q, k head: two v heads each
+    double *st = S.data() + (size_t)h * KVD;
+    std::vector<double> q(KD), k(KD), u(VD), sk(VD), out(VD);
+    for (int t = 0; t < L; ++t) {
+      const uint16_t *row = qkv + (size_t)t * LIN_QKV;
+      for (int is_k = 0; is_k < 2; ++is_k) {
+        const uint16_t *src = row + is_k * (H / 2) * KD + m * KD;
+        double ss = 0;
+        for (int i = 0; i < KD; ++i) ss += bf(src[i]) * bf(src[i]);
+        const double inv = 1.0 / std::sqrt(ss + 1e-6);
+        for (int i = 0; i < KD; ++i) {
+          double v = round_bf16(bf(src[i]) * inv);
+          if (!is_k) v = round_bf16(v * q_scale);
+          (is_k ? k : q)[i] = v;
+        }
+      }
+      const double dtv = alpha[(size_t)t * H + h] + dt[h];
+      const double sp = dtv > 20 ? dtv : std::log1p(std::exp(dtv));
+      const double decay = std::exp((double)A[h] * sp), b = 1.0 / (1.0 + std::exp(-beta[(size_t)t * H + h]));
+      const uint16_t *v = row + H * KD + h * VD;
+      std::fill(sk.begin(), sk.end(), 0.0);
+      for (int i = 0; i < KD; ++i)
+        for (int j = 0; j < VD; ++j) sk[j] += st[i * VD + j] * k[i];
+      for (int j = 0; j < VD; ++j) u[j] = b * bf(v[j]) - b * decay * sk[j];
+      std::fill(out.begin(), out.end(), 0.0);
+      for (int i = 0; i < KD; ++i)
+        for (int j = 0; j < VD; ++j) {
+          double &c = st[i * VD + j];
+          c = decay * c + k[i] * u[j];
+          out[j] += c * q[i];
+        }
+      for (int j = 0; j < VD; ++j) o[(size_t)t * LIN_O + h * VD + j] = out[j];
+    }
+  }
+}
+
+struct Err {
+  double cos, rel;
+  bool ok() const { return cos >= kMinCos && rel <= kMaxRel; }
+};
+
+/// cosine and relative L2 of x against the reference r.
+Err compare(const std::vector<double> &x, const std::vector<double> &r) {
+  double xr = 0, xx = 0, rr = 0, dd = 0;
+  for (size_t i = 0; i < r.size(); ++i) {
+    xr += x[i] * r[i];
+    xx += x[i] * x[i];
+    rr += r[i] * r[i];
+    dd += (x[i] - r[i]) * (x[i] - r[i]);
+  }
+  return {xr / std::sqrt(xx * rr + 1e-300), std::sqrt(dd / (rr + 1e-300))};
+}
+
+size_t count_bad(const std::vector<double> &x) {
+  size_t bad = 0;
+  for (double v : x) bad += !std::isfinite(v);
+  return bad;
+}
+
+} // namespace
+
 int main(int argc, char **argv) {
-  std::string package, Ls = "16,37,256";
-  int iters = 5;
+  std::string package, Ls = "1,2,5,8,15,16,17,31,32,33,37,100,256,2048,2048s,4095,4096,4097,8192,16384";
+  int calls = 100;
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string o = argv[i];
     if (o == "--package") package = argv[i + 1];
     else if (o == "--L") Ls = argv[i + 1];
-    else if (o == "--iters") iters = std::atoi(argv[i + 1]);
+    else if (o == "--calls") calls = std::atoi(argv[i + 1]);
   }
-  std::vector<int> lens;
-  std::stringstream ss(Ls);
-  for (std::string s; std::getline(ss, s, ',');) lens.push_back(std::stoi(s));
-  constexpr int H = LIN_V_HEADS, DKV = LIN_DK * LIN_DV;
-  constexpr size_t kStateFloats = (size_t)H * DKV;
-  constexpr int kMany = 4;
+  // the cases: "L" or "Ls" (slow gates)
+  std::vector<std::string> list;
+  {
+    std::stringstream ss(Ls);
+    for (std::string s; std::getline(ss, s, ',');)
+      if (!s.empty()) list.push_back(s);
+  }
+  // reruns of the timed runlist: --calls, at most 20 above 2048 tokens (a call is 7 ms and more there)
+  auto calls_of = [&](int L) { return L > 2048 ? std::min(calls, 20) : calls; };
 
   xrt::device device(0);
   npu_utils::npu_app_manager npu(device, package);
@@ -62,85 +164,161 @@ int main(int argc, char **argv) {
     xrt::bo qkv, ab, S, o;
     std::vector<float> S0;
   };
-  std::vector<Case> cases;
-  for (int L : lens) {
-    const int Lp = (L + 15) / 16 * 16;
-    Case c{L, Lp, xrt::ext::bo{device, (size_t)Lp * LIN_QKV * 2}, xrt::ext::bo{device, (size_t)Lp * 2 * H * 2},
-           xrt::ext::bo{device, kStateFloats * 4}, xrt::ext::bo{device, (size_t)Lp * LIN_O * 2}, {}};
-    for (size_t i = 0; i < (size_t)Lp * LIN_QKV; ++i) c.qkv.map<uint16_t *>()[i] = cpux::to_bf16(nd(gen));
-    for (int t = 0; t < Lp; ++t)
-      for (int h = 0; h < H; ++h) {
-        c.ab.map<uint16_t *>()[t * 2 * H + h] = cpux::to_bf16(nd(gen) - 2.0f);
-        c.ab.map<uint16_t *>()[t * 2 * H + H + h] = cpux::to_bf16(1.5f * nd(gen));
+  std::map<std::string, Case> cases; // by case name
+  {
+    for (const std::string &name : list) {
+      if (!cases.count(name)) {
+        const int L = std::stoi(name);
+        const bool slow = name.back() == 's';
+        const int Lp = (L + gdn_prefill::T - 1) / gdn_prefill::T * gdn_prefill::T;
+        Case c{L, Lp, xrt::ext::bo{device, (size_t)Lp * LIN_QKV * 2}, xrt::ext::bo{device, (size_t)Lp * 2 * H * 2},
+               xrt::ext::bo{device, kStateFloats * 4}, xrt::ext::bo{device, (size_t)Lp * LIN_O * 2}, {}};
+        for (size_t i = 0; i < (size_t)Lp * LIN_QKV; ++i) c.qkv.map<uint16_t *>()[i] = cpux::to_bf16(nd(gen));
+        for (int t = 0; t < Lp; ++t)
+          for (int h = 0; h < H; ++h) {
+            // slow: softplus(a + dt) ~ 1e-3 (decay ~ 0.999), beta ~ 0.98
+            c.ab.map<uint16_t *>()[t * 2 * H + h] = cpux::to_bf16(slow ? 0.5f * nd(gen) - 7.0f : nd(gen) - 2.0f);
+            c.ab.map<uint16_t *>()[t * 2 * H + H + h] = cpux::to_bf16(slow ? nd(gen) + 4.0f : 1.5f * nd(gen));
+          }
+        c.S0.resize(kStateFloats);
+        for (size_t i = 0; i < kStateFloats; ++i) c.S0[i] = 0.05f * nd(gen);
+        // The rows L .. Lp - 1 are read but not part of the call: NaN (a kernel that uses them fails)
+        for (size_t i = (size_t)L * LIN_QKV; i < (size_t)Lp * LIN_QKV; ++i) c.qkv.map<uint16_t *>()[i] = 0x7fc0;
+        for (size_t i = (size_t)L * 2 * H; i < (size_t)Lp * 2 * H; ++i) c.ab.map<uint16_t *>()[i] = 0x7fc0;
+        c.qkv.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        c.ab.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        cases.emplace(name, std::move(c));
       }
-    c.S0.resize(kStateFloats);
-    for (int h = 0; h < H; ++h)
-      for (int k = 0; k < LIN_DK; ++k)
-        for (int v = 0; v < LIN_DV; ++v) {
-          const float s = 0.05f * nd(gen);
-          c.S0[(size_t)h * DKV + k * LIN_DV + v] = s;
-          c.S.map<float *>()[gdn_state_at(h, k, v)] = s;
-        }
-    std::memset(c.o.map<char *>(), 0xff, (size_t)Lp * LIN_O * 2);
-    for (xrt::bo *b : {&c.qkv, &c.ab, &c.S, &c.o}) b->sync(XCL_BO_SYNC_BO_TO_DEVICE);
-    const std::string key = std::format("gdn_prefill_{}", L);
-    apps[key] = npu.create_app(std::make_unique<gdn_prefill::metadata>(L, 2 * LIN_V_HEADS, Bind{0, 0}, Bind{1, 0},
-                                                                       Bind{2, 0}, Bind{3, 0}, Bind{4, 0}));
-    npu.runlist("one_" + key).add(apps.at(key), {c.qkv, c.ab, abw, c.S, c.o});
-    for (int i = 0; i < kMany; ++i) npu.runlist("many_" + key).add(apps.at(key), {c.qkv, c.ab, abw, c.S, c.o});
-    cases.push_back(std::move(c));
+      Case &c = cases.at(name);
+      const std::string key = std::format("gdn_prefill_{}", name);
+      auto add = [&](const std::string &app_key, bool rerun) {
+        auto meta = std::make_unique<gdn_prefill::metadata>(c.L, 2 * H, Bind{0, 0}, Bind{1, 0}, Bind{2, 0}, Bind{3, 0},
+                                                            Bind{4, 0});
+        meta->rerun = rerun;
+        apps.emplace(app_key, npu.create_app(std::move(meta)));
+      };
+      add(key, false);
+      add(key + "_rr", true);
+      npu.runlist("one_" + key).add(apps.at(key), {c.qkv, c.ab, abw, c.S, c.o});
+      for (int i = 0; i < 3; ++i) npu.runlist("rep_" + key).add(apps.at(key + "_rr"), {c.qkv, c.ab, abw, c.S, c.o});
+      for (int i = 0; i <= calls_of(c.L); ++i)
+        npu.runlist("many_" + key).add(apps.at(key + "_rr"), {c.qkv, c.ab, abw, c.S, c.o});
+    }
   }
   npu.build();
-  std::printf("ELF: %zu kernels, %zu B; build %.0f ms\n", npu.kernel_count(), npu.elf_bytes(),
-              npu.build_ms());
+  std::printf("ELF: %zu kernels, %zu B; build %.0f ms\n", npu.kernel_count(), npu.elf_bytes(), npu.build_ms());
 
-  int fails = 0;
-  for (Case &c : cases) {
-    const std::string key = std::format("gdn_prefill_{}", c.L);
-    npu.runlist("one_" + key).run_ms();
+  auto load_state = [&](Case &c) { // the start state, and poison in o
+    for (int h = 0; h < H; ++h)
+      for (int k = 0; k < KD; ++k)
+        for (int v = 0; v < VD; ++v) c.S.map<float *>()[gdn_state_at(h, k, v)] = c.S0[(size_t)h * KVD + k * VD + v];
+    std::memset(c.o.map<char *>(), 0xff, (size_t)c.Lp * LIN_O * 2);
+    c.S.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    c.o.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+  };
+  auto read_back = [&](Case &c, std::vector<double> &o, std::vector<double> &S) {
     c.o.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
     c.S.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-    std::vector<float> a((size_t)c.L * H), b(a.size()), ab((size_t)c.L * H * 3);
+    o.resize((size_t)c.L * LIN_O);
+    for (size_t i = 0; i < o.size(); ++i) o[i] = bf(c.o.map<uint16_t *>()[i]);
+    S.resize(kStateFloats);
+    for (int h = 0; h < H; ++h)
+      for (int k = 0; k < KD; ++k)
+        for (int v = 0; v < VD; ++v) S[(size_t)h * KVD + k * VD + v] = c.S.map<float *>()[gdn_state_at(h, k, v)];
+  };
+
+  int fails = 0;
+  for (const std::string &name : list) {
+    Case &c = cases.at(name);
+    const std::string key = std::format("gdn_prefill_{}", name);
+    std::vector<double> alpha((size_t)c.L * H), beta(alpha.size());
+    std::vector<float> a(alpha.size()), b(alpha.size()), abf((size_t)c.L * H * 3);
     for (int t = 0; t < c.L; ++t)
       for (int h = 0; h < H; ++h) {
         a[(size_t)t * H + h] = cpux::from_bf16(c.ab.map<uint16_t *>()[t * 2 * H + h]);
         b[(size_t)t * H + h] = cpux::from_bf16(c.ab.map<uint16_t *>()[t * 2 * H + H + h]);
+        alpha[(size_t)t * H + h] = a[(size_t)t * H + h];
+        beta[(size_t)t * H + h] = b[(size_t)t * H + h];
       }
-    cpux::decay_beta(a.data(), b.data(), A.data(), dt.data(), c.L, ab.data());
-    std::vector<uint16_t> o_ref((size_t)c.L * LIN_O);
-    std::vector<float> S1 = c.S0;
-    cpux::gdn_recurrence(c.qkv.map<uint16_t *>(), ab.data(), c.L, true, S1.data(), o_ref.data());
+    std::vector<double> S64(c.S0.begin(), c.S0.end()), o64;
+    ref64(c.qkv.map<uint16_t *>(), alpha, beta, A, dt, c.L, S64, o64);
+    for (double &x : o64) x = round_bf16(x); // the model's o is bf16
 
-    double on = 0, od = 0, sn = 0, sd = 0;
-    size_t bad = 0;
-    for (size_t i = 0; i < o_ref.size(); ++i) {
-      const double g = cpux::from_bf16(c.o.map<uint16_t *>()[i]), r = cpux::from_bf16(o_ref[i]);
-      on += (g - r) * (g - r);
-      od += r * r;
-      bad += !std::isfinite(g);
+    // 1. one cold call
+    load_state(c);
+    npu.runlist("one_" + key).run_ms();
+    std::vector<double> o, S;
+    read_back(c, o, S);
+    const uint64_t hash_o = fnv(c.o.map<uint16_t *>(), (size_t)c.L * LIN_O * 2),
+                   hash_s = fnv(c.S.map<float *>(), kStateFloats * 4);
+    const Err eo = compare(o, o64), es = compare(S, S64);
+    const size_t bad = count_bad(o) + count_bad(S);
+    if (std::getenv("GP_DIAG")) { // debug: rel L2 of o by token, by v head and by v column of a unit
+      auto rel_of = [&](auto pick) {
+        double d = 0, r = 0;
+        for (size_t i = 0; i < o.size(); ++i)
+          if (pick(i)) d += (o[i] - o64[i]) * (o[i] - o64[i]), r += o64[i] * o64[i];
+        return std::sqrt(d / (r + 1e-300));
+      };
+      std::printf("diag o by token:");
+      for (int t = 0; t < std::min(c.L, 40); ++t) std::printf(" %.0e", rel_of([&](size_t i) { return (int)(i / LIN_O) == t; }));
+      std::printf("\ndiag o by head:");
+      for (int h = 0; h < H; ++h) std::printf(" %.0e", rel_of([&](size_t i) { return (int)(i % LIN_O) / VD == h; }));
+      std::printf("\ndiag o by column of a unit:");
+      for (int v = 0; v < 64; ++v) std::printf(" %.0e", rel_of([&](size_t i) { return (int)(i % 64) == v; }));
+      std::printf("\n");
     }
-    for (int h = 0; h < H; ++h)
-      for (int k = 0; k < LIN_DK; ++k)
-        for (int v = 0; v < LIN_DV; ++v) {
-          const double g = c.S.map<float *>()[gdn_state_at(h, k, v)], r = S1[(size_t)h * DKV + k * LIN_DV + v];
-          sn += (g - r) * (g - r);
-          sd += r * r;
-          bad += !std::isfinite(g);
-        }
-    const double orel = std::sqrt(on / od), srel = std::sqrt(sn / sd);
-    const bool ok = orel < 1e-2 && srel < 1e-2 && !bad;
-    fails += !ok;
+    // the fp32 scaled model of the old kernel (printed only)
+    Err e32o{0, NAN}, e32s{0, NAN}, e32ref{0, NAN}; // NaN: not run (L above 4096)
+    if (c.L <= 4096) {
+      std::vector<float> S1 = c.S0;
+      std::vector<uint16_t> o32((size_t)c.L * LIN_O);
+      cpux::decay_beta(a.data(), b.data(), A.data(), dt.data(), c.L, abf.data());
+      cpux::gdn_recurrence(c.qkv.map<uint16_t *>(), abf.data(), c.L, true, S1.data(), o32.data());
+      std::vector<double> o32d(o32.size()), S32d(S1.begin(), S1.end());
+      for (size_t i = 0; i < o32.size(); ++i) o32d[i] = bf(o32[i]);
+      e32o = compare(o, o32d), e32s = compare(S, S32d), e32ref = compare(o32d, o64);
+    }
+    bool ok = eo.ok() && es.ok() && !bad;
+
+    // 2. three calls (1 cold + 2 reruns) on the same state
+    Err ro{1, 0}, rs{1, 0};
+    if (c.L <= 256) {
+      load_state(c);
+      npu.runlist("rep_" + key).run_ms();
+      read_back(c, o, S);
+      std::vector<double> Sr(c.S0.begin(), c.S0.end()), orr;
+      for (int i = 0; i < 3; ++i) ref64(c.qkv.map<uint16_t *>(), alpha, beta, A, dt, c.L, Sr, orr);
+      for (double &x : orr) x = round_bf16(x);
+      ro = compare(o, orr);
+      rs = compare(S, Sr);
+      ok = ok && ro.ok() && rs.ok() && !count_bad(o) && !count_bad(S);
+    }
+
+    // 3. timing: 1 cold + calls reruns; run once untimed, poison o, run timed
     npu_utils::npu_runlist &many = npu.runlist("many_" + key);
+    load_state(c);
     many.run_ms();
-    double best = 1e9, sum = 0;
-    for (int i = 0; i < iters; ++i) {
-      const double t = many.run_ms();
-      best = std::min(best, t);
-      sum += t;
-    }
-    std::printf("L %5d  o rel L2 %.2e  S rel L2 %.2e  NaN %zu  %s   %9.1f us/call (best of %d, mean %.1f)  %.2f us/token\n",
-                c.L, orel, srel, bad, ok ? "PASS" : "FAIL", best * 1000 / kMany, iters, sum / iters * 1000 / kMany,
-                best * 1000 / kMany / c.L);
+    std::memset(c.o.map<char *>(), 0xff, (size_t)c.Lp * LIN_O * 2);
+    c.o.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    const int ncalls = calls_of(c.L);
+    const double us = many.run_ms() * 1000 / many.size();
+    read_back(c, o, S);
+    const uint64_t hash_o2 = fnv(c.o.map<uint16_t *>(), (size_t)c.L * LIN_O * 2),
+                   hash_s2 = fnv(c.S.map<float *>(), kStateFloats * 4);
+    size_t poison = 0;
+    for (size_t i = 0; i < (size_t)c.L * LIN_O; ++i) poison += c.o.map<uint16_t *>()[i] == 0xffff;
+    ok = ok && !count_bad(o) && !count_bad(S) && !poison;
+    fails += !ok;
+    std::printf("gdn_prefill L %5s  o cos %.7f rel %.2e  S cos %.7f rel %.2e  NaN %zu  3 calls o %.2e S %.2e  %s\n"
+                "         (fp32 model: o vs it %.2e, S vs it %.2e; it vs fp64 %.2e)  %9.1f us/call "
+                "(1 cold + %d rerun)  %.3f us/token\n",
+                name.c_str(), eo.cos, eo.rel, es.cos, es.rel, bad, ro.rel, rs.rel, ok ? "PASS" : "FAIL", e32o.rel, e32s.rel,
+                e32ref.rel, us, ncalls, us / c.L);
+    // the bits of o (L rows) and S: after the cold call, and after the timed runlist (1 cold + reruns)
+    std::printf("         hash L %5s  cold o %016llx S %016llx  runlist o %016llx S %016llx\n", name.c_str(),
+                (unsigned long long)hash_o, (unsigned long long)hash_s, (unsigned long long)hash_o2,
+                (unsigned long long)hash_s2);
   }
   return fails ? 1 : 0;
 }

@@ -5,9 +5,11 @@
 //
 // The gated delta rule over L tokens on all the cores
 // (iron/gdn_prefill_design.py). The numbers come from gdn_prefill_params.hpp.
+// One program (chunks of 32 tokens, the matrix products on the MMAC) serves every L >= 1; the engine calls
+// gdn_prefill::metadata for each L. The token-serial program that served L < 16 is in ../../deprecated/gdn_prefill.
 // Rows go in blocks of T: Lp = T ceil(L / T) rows of qkv, ab and o are read
 // or written (the kernel does not use the rows after L; their o rows are
-// zeros).
+// zeros). L has no limit: a call of more than PASS_ROWS tokens runs in passes (sequence()).
 //   qkv   [Lp][QKV_ROW_WORDS] words: the conv1d output (q | k | v, bf16)
 //   ab    [Lp][ab_row] bf16: alpha [V_HEADS] | beta [V_HEADS] at the start of a row
 //   ab_w  [V_HEADS][ABW_WORDS] words, gdn_decode::pack_ab_w() (only A and dt_bias are read)
@@ -21,6 +23,7 @@
 #include "npu_utils/bind.hpp"
 #include "gdn_prefill_params.hpp"
 
+#include <algorithm>
 #include <format>
 #include <stdexcept>
 
@@ -28,39 +31,37 @@ namespace gdn_prefill {
 
 using npu_utils::dma_dir;
 
-inline void sequence(npu_utils::npu_sequence &seq, int L, int ab_row, Bind qkv, Bind ab, Bind ab_w, Bind S, Bind o) {
-  if (L <= 0 || L > MAX_L || ab_row < 2 * AB_ROW_WORDS || ab_row % 2)
-    throw std::invalid_argument(
-        std::format("gdn_prefill: L {} is not 1..{}, or ab_row {} is odd or < {}", L, MAX_L, ab_row, 2 * AB_ROW_WORDS));
+/// One pass: the tokens [0, L) of qkv, ab and o as they are given (the caller moves the Binds to the first token of the
+/// pass), on the state S in place. The launch ends when the o and state of each column are in DDR (the wait).
+inline void pass(npu_utils::npu_sequence &seq, int L, int ab_row, Bind qkv, Bind ab, Bind ab_w, Bind S, Bind o) {
   const uint32_t nblk = (L + T - 1) / T, Lp = nblk * T;
   const uint32_t ab_row_words = ab_row / 2;
   for (int c = 0; c < COLS; ++c) {
     const uint32_t nr = COL_NR[c], m0 = COL_M0[c];
     // The units CORES m0 .. CORES (m0 + nr) of the column: one run of state.
-    shim_linear(seq, {c, dma_dir::mm2s, SHIM_MM2S_S}, 0, S, CORES * m0 * S_WORDS, CORES * nr * S_WORDS);
+    shim_linear(seq, {c, dma_dir::mm2s, SHIM_MM2S_S}, SHIM_BD_S, S, CORES * m0 * S_WORDS, CORES * nr * S_WORDS);
     // The pre block (a filler q|k block, a filler v block, A and dt_bias of
     // each head), then for each round m: q, k of qk head m, v of the v heads
     // HEAD_STEP m .., a|b.
     const npu_utils::shim_channel qk{c, dma_dir::mm2s, SHIM_MM2S_QK};
-    shim_linear(seq, qk, 14, qkv, 0, QK_WORDS);
-    shim_copy(seq, qk, 1, qkv, m0 * DK / 2, {nr, Lp, 2, DK / 2}, {DK / 2, QKV_ROW_WORDS, QKV_K_OFF, 1});
+    shim_linear(seq, qk, SHIM_BD_QK_PRE, qkv, 0, QK_WORDS);
+    shim_copy(seq, qk, SHIM_BD_QK, qkv, m0 * DK / 2, {nr, Lp, 2, DK / 2}, {DK / 2, QKV_ROW_WORDS, QKV_K_OFF, 1});
     const npu_utils::shim_channel v{c, dma_dir::mm2s, SHIM_MM2S_V};
-    shim_linear(seq, v, 31, qkv, 0, V_WORDS);
-    shim_copy(seq, v, 16, qkv, QKV_V_OFF + m0 * HEAD_STEP * DV / 2, {1, nr, Lp, HEAD_STEP * DV / 2},
+    shim_linear(seq, v, SHIM_BD_V_PRE, qkv, 0, V_WORDS);
+    shim_copy(seq, v, SHIM_BD_V, qkv, QKV_V_OFF + m0 * HEAD_STEP * DV / 2, {1, nr, Lp, HEAD_STEP * DV / 2},
               {0, HEAD_STEP * DV / 2, QKV_ROW_WORDS, 1});
     const npu_utils::shim_channel abc{c, dma_dir::mm2s, SHIM_MM2S_AB};
-    shim_copy(seq, abc, 17, ab_w, ABW_A, {1, 1, V_HEADS, PRE_STRIDE}, {0, 0, ABW_WORDS, 1});
-    shim_copy(seq, abc, 18, ab, 0, {1, nr, Lp, AB_ROW_WORDS}, {0, 0, ab_row_words, 1});
-    // Pair p, for each round m: the o blocks of v head HEAD_STEP m + p
-    // ([T rows][unit 0 | unit 1]), then its state slot by slot.
-    for (int p = 0; p < 2; ++p) {
-      const npu_utils::shim_channel ch{c, dma_dir::s2mm, SHIM_S2MM_PAIR0 + p};
-      for (uint32_t j = 0; j < nr; ++j) {
-        const uint32_t bd = (p ? 19 : 2) + 2 * j, h = HEAD_STEP * (m0 + j) + p;
-        shim_copy(seq, ch, bd, o, h * DV / 2, {nblk, 2, T, VC / 2}, {T * O_ROW_WORDS, VC / 2, O_ROW_WORDS, 1});
-        shim_copy(seq, ch, bd + 1, S, 2 * h * S_WORDS, {1, S_SLOTS, 2, OUT_WORDS}, {0, OUT_WORDS, S_WORDS, 1},
-                  j + 1 == nr);
-      }
+    shim_copy(seq, abc, SHIM_BD_AB_PRE, ab_w, ABW_A, {1, 1, V_HEADS, PRE_STRIDE}, {0, 0, ABW_WORDS, 1});
+    shim_copy(seq, abc, SHIM_BD_AB, ab, 0, {1, nr, Lp, AB_ROW_WORDS}, {0, 0, ab_row_words, 1});
+    // For each round m, the 4 cores in turn (slot by slot): the o blocks of the v heads HEAD_STEP m ..
+    // ([T rows][32 words of each core], core r: columns r VC / 2 of the 2 heads), then the states (S_WORDS apart).
+    const npu_utils::shim_channel ch{c, dma_dir::s2mm, SHIM_S2MM_OUT};
+    for (uint32_t j = 0; j < nr; ++j) {
+      const uint32_t bd = SHIM_BD_OUT + 2 * j, m = m0 + j;
+      shim_copy(seq, ch, bd, o, m * HEAD_STEP * DV / 2, {nblk, CORES, T, VC / 2},
+                {T * O_ROW_WORDS, VC / 2, O_ROW_WORDS, 1});
+      shim_copy(seq, ch, bd + 1, S, CORES * m * S_WORDS, {1, S_SLOTS, CORES, OUT_WORDS},
+                {0, OUT_WORDS, S_WORDS, 1}, j + 1 == nr);
     }
   }
   for (int c = 0; c < COLS; ++c)
@@ -68,12 +69,28 @@ inline void sequence(npu_utils::npu_sequence &seq, int L, int ab_row, Bind qkv, 
       seq.npu_rtp_write(std::format("{}_{}_{}", RTP_BUF_NAME, c, k), RTP_IDX_L, L);
       seq.set_lock_value(std::format("{}_{}_{}", RTP_LOCK_NAME, c, k), 1);
     }
-  for (int c = 0; c < COLS; ++c)
-    for (int p = 0; p < 2; ++p)
-      seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_S2MM_PAIR0 + p});
+  for (int c = 0; c < COLS; ++c) seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_S2MM_OUT});
 }
 
-/// sequence as an app's op (program gdn_prefill/gdn_prefill).
+/// The whole call: L >= 1 tokens, no upper limit. The D2 / D1 size of the q|k, v and ab BDs is a 12-bit wrap (Lp <= 4095),
+/// so a call of more than PASS_ROWS tokens is cut into passes of PASS_ROWS tokens (a multiple of CHUNK and T: no pass
+/// but the last has a partial chunk). A pass is a launch: it reads the state S from DDR and writes it back, so the state
+/// goes from pass to pass through DDR (4 MB of traffic a pass, about 0.5 % of a pass of PASS_ROWS tokens).
+/// The rows of qkv, ab and o: L rounded up to T are read or written (README).
+inline void sequence(npu_utils::npu_sequence &seq, int L, int ab_row, Bind qkv, Bind ab, Bind ab_w, Bind S, Bind o) {
+  if (L <= 0 || ab_row < 2 * AB_ROW_WORDS || ab_row % 2)
+    throw std::invalid_argument(
+        std::format("gdn_prefill: L {} is below 1, or ab_row {} is odd or < {}", L, ab_row, 2 * AB_ROW_WORDS));
+  // The part of column c (its BDs, RTP words, lock sets and waits) runs on uC 2c: the tokens of shim c go to the
+  // controller of column c (gdn_prefill_design.py). The state S and the rows are per column: no join between the passes.
+  seq.uc(cert::UcSplit::per_column);
+  for (int row0 = 0; row0 < L; row0 += PASS_ROWS)
+    pass(seq, std::min(PASS_ROWS, L - row0), ab_row, qkv.at((size_t)row0 * QKV_ROW_WORDS * 4),
+         ab.at((size_t)row0 * ab_row * 2), ab_w, S, o.at((size_t)row0 * O_ROW_WORDS * 4));
+  seq.uc(cert::UcSplit::uc_0);
+}
+
+/// sequence as an app's op (program gdn_prefill/gdn_prefill): the entry point for each L >= 1. `rerun` can be true.
 struct metadata : npu_utils::npu_metadata {
   metadata(int L, int ab_row, Bind qkv, Bind ab, Bind ab_w, Bind S, Bind o)
       : npu_metadata("gdn_prefill/gdn_prefill", seq_gen), L(L), ab_row(ab_row), qkv(qkv), ab(ab), ab_w(ab_w), S(S),

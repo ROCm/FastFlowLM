@@ -1,17 +1,36 @@
-//===- conv1d.cc - causal conv1d + SiLU, the channels of one core -*- C++ -*-===//
+//===- conv1d.cc - causal conv1d (+ SiLU), the channels of one core -*- C++ -*-===//
 //
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 // One call is one launch: L = rtp[RTP_IDX_ROW_COUNT] rows of the W channels
-// of this core. The core gets w [TAPS][W], then STATE_ROWS state rows and L x
-// rows into a ring of RING row slots. It sends L y rows, then the last
-// STATE_ROWS input rows (the state of the next launch).
+// of this core. The core gets TAPS rows of w, then STATE_ROWS state rows and
+// L x rows into a ring of RING row slots (all rows of a launch go through the
+// ring: no once-only BD, a `rerun` works). It copies w to its w buffer. It
+// sends L y rows, then the last STATE_ROWS input rows (the state of the next
+// launch). The host writes the RTP word before it pushes the first BD: the
+// kernel reads it after the w rows are there.
 //
-// The kernel does the x, y and w locks (iron/conv1d_design.py gives the lock
+// The kernel does the x and y locks (iron/conv1d_design.py gives the lock
 // values as arguments). pp[PP_IDX_RING] is the ring slot of the next input
 // row, pp[PP_IDX_Y] is the next y slot. The numbers come from
 // conv1d_params.hpp, which conv1d_design.py --header makes (read-only).
+//
+// Two rows are done in each step of the row loop, as four short loops over the 2 rows (the fp32
+// rows stay in L1 between the loops). Peano does not software-pipeline one long fp32 chain (it
+// had 41 cycles a vector, trace; a vector register file of 8 y registers is too small for the
+// overlap), but it pipelines each short loop. Cycles a trip (a trip is a vector of a row, the first
+// loop 2 rows; rc2: 2 vectors); the V slot bound is in brackets:
+//
+//   s  = sum_k w_k x_k                        cv_conv2 (asm)  8 [8]  (Peano: 13)
+//   d  = 1 + 2^(-s log2 e)                    pass_d          2 [2]  (VEXP2.fp32: AIE4 has a vector exp2)
+//   r0 = seed of 1 / d, c = 1 - d r0          pass_rc2        4 for 2 vectors (Peano with 1 vector: 4)
+//   y  = bf16(s r0 (1 + c + c^2))             pass_r1y        3 [3]  (a cubic step: 1.3e-4 off)
+//
+// ACT (conv1d_params.hpp, from ACTIVATION in the config) is fixed at build time: ACT_SILU runs the 4 loops above,
+// ACT_NONE runs only cv_conv2 and pass_cvt (y = bf16(s)). The loops of the other function are not in the object.
+//
+// No vector reciprocal: the seed is a bit trick (a 32-lane integer sub is two 16-lane ops, M slot).
 //
 //===----------------------------------------------------------------------===//
 
@@ -26,186 +45,243 @@ using vbf = aie::vector<bf16, VEC>;
 using vf = aie::vector<float, VEC>;
 using accf = aie::accum<accfloat, VEC>;
 
-// 1 / d for d >= 1: a bit-trick seed and one cubic step, 1.3e-4 off. AIE4 has
-// no vector reciprocal. VEXP2 takes its input biased by EXP2_BIAS.
+// 1 / d for d >= 1: a bit-trick seed (RCP_MAGIC - bits of d) and one cubic step. VEXP2 takes its input biased by
+// EXP2_BIAS (the intrinsic adds it, the hardware op does not). A biased input below 2^9 gives 0 and above
+// 2^10 gives inf (x86sim of VEXP2): s is clamped at S_MIN, so 2^t stays finite; a large s gives e = 0 by
+// itself (silu is x there). The clamp is a max of s BEFORE the mac, not a min of t after it: Peano put a
+// vmin_ge.fp32 and the vexp2.fp32 that reads its result in two neighbouring bundles, and the exp2 was wrong
+// (cosine 0.77, HW 2026-11-09). A vmac.f in front of the vexp2.fp32 is safe (5 cycles apart).
 constexpr int32_t RCP_MAGIC = 0x7EF311C7;
 constexpr float NEG_LOG2E = -1.4426950408889634f;
 constexpr float EXP2_BIAS = 895.001f;
-constexpr float EXP2_CLAMP = 64.0f;
+constexpr float S_MIN = -44.0f; // 2^(44 log2 e) = 2^63.5 is finite; silu(s) for s < -44 is 0 in bf16
 
-// Peano: the loops step pointers (post-increment addressing) rather than an
-// index: with an index each load waits for the shifted offset (copy_row ran at
-// II 6, conv_row2 at 22). The pipeliner finds no schedule for one SiLU vector
-// a step (40 cycles, no overlap): silu_row does four a step (~13.5 cycles a
-// vector).
+/// The arguments of cv_conv2 (kernel/asm/cv_conv2.s, made by kernel/asm/gen_conv_asm.py): the loop needs 8 pointers.
+struct ConvArgs {
+  float *s0, *s1;
+  const bf16 *w, *x0, *x1, *x2, *x3, *x4;
+};
 
-/// v = sum_k w_k x_k for one row, x3 the newest, in fp32.
-__attribute__((noinline)) void conv_row(float *restrict v, const bf16 *restrict x0, const bf16 *restrict x1,
-                                        const bf16 *restrict x2, const bf16 *restrict x3, const bf16 *restrict w,
-                                        int W) {
+/// s0, s1 = the conv of 2 rows (rows x0..x3 and x1..x4), fp32, n >= 12 trips of 32 channels. w is [n][TAPS][VEC].
+/// Hand-scheduled, 8 cycles a trip (the V slot is full). The same operations in the same order as the C loop it
+/// replaced (mul, then 3 macs a row; the C is in the docstring of kernel/asm/gen_conv_asm.py): bit for bit the
+/// same result (same y hash on HW). Peano's loop was 13 cycles a trip.
+extern "C" void cv_conv2(const ConvArgs *a, int32_t n);
+static_assert(W_MIN / VEC >= 12, "cv_conv2 has a prologue and an epilogue of about 3 trips");
+static_assert(STEP_ROWS == 2, "rows2 and the y slots: 2 rows a step");
+
+/// s = the conv of 1 row (rows x0..x3), fp32.
+__attribute__((noinline)) void pass_conv1(float *restrict s, const bf16 *restrict x0, const bf16 *restrict x1,
+                                          const bf16 *restrict x2, const bf16 *restrict x3,
+                                          const bf16 *restrict w, int n) {
 #pragma clang loop min_iteration_count(W_MIN / VEC)
-  for (int i = 0; i < W / VEC; i++) {
+  for (int i = 0; i < n; i++) {
     accf acc = aie::mul(aie::load_v<VEC>(x0), aie::load_v<VEC>(w));
-    acc = aie::mac(acc, aie::load_v<VEC>(x1), aie::load_v<VEC>(w + W));
-    acc = aie::mac(acc, aie::load_v<VEC>(x2), aie::load_v<VEC>(w + 2 * W));
-    acc = aie::mac(acc, aie::load_v<VEC>(x3), aie::load_v<VEC>(w + 3 * W));
-    aie::store_v(v, acc.to_vector<float>());
-    x0 += VEC, x1 += VEC, x2 += VEC, x3 += VEC, w += VEC, v += VEC;
+    acc = aie::mac(acc, aie::load_v<VEC>(x1), aie::load_v<VEC>(w + VEC));
+    acc = aie::mac(acc, aie::load_v<VEC>(x2), aie::load_v<VEC>(w + 2 * VEC));
+    acc = aie::mac(acc, aie::load_v<VEC>(x3), aie::load_v<VEC>(w + 3 * VEC));
+    aie::store_v(s, acc.to_vector<float>());
+    x0 += VEC; x1 += VEC; x2 += VEC; x3 += VEC;
+    w += 4 * VEC;
+    s += VEC;
   }
 }
 
-/// Two rows, v from x0..x3 and v + W_MAX from x1..x4: the middle rows and w
-/// are loaded one time.
-__attribute__((noinline)) void conv_row2(float *restrict v, const bf16 *restrict x0, const bf16 *restrict x1,
-                                         const bf16 *restrict x2, const bf16 *restrict x3, const bf16 *restrict x4,
-                                         const bf16 *restrict w, int W) {
+/// y = bf16(s), n vectors (ACT_NONE).
+__attribute__((noinline)) static void pass_cvt(bf16 *restrict y, const float *restrict s, int n) {
 #pragma clang loop min_iteration_count(W_MIN / VEC)
-  for (int c = 0; c < W / VEC; c++) {
-    vbf w0 = aie::load_v<VEC>(w);
-    vbf w1 = aie::load_v<VEC>(w + W);
-    vbf w2 = aie::load_v<VEC>(w + 2 * W);
-    vbf w3 = aie::load_v<VEC>(w + 3 * W);
-    vbf a1 = aie::load_v<VEC>(x1);
-    vbf a2 = aie::load_v<VEC>(x2);
-    vbf a3 = aie::load_v<VEC>(x3);
-    accf acc0 = aie::mul(aie::load_v<VEC>(x0), w0);
-    acc0 = aie::mac(acc0, a1, w1);
-    acc0 = aie::mac(acc0, a2, w2);
-    acc0 = aie::mac(acc0, a3, w3);
-    aie::store_v(v, acc0.to_vector<float>());
-    accf acc1 = aie::mul(a1, w0);
-    acc1 = aie::mac(acc1, a2, w1);
-    acc1 = aie::mac(acc1, a3, w2);
-    acc1 = aie::mac(acc1, aie::load_v<VEC>(x4), w3);
-    aie::store_v(v + W_MAX, acc1.to_vector<float>());
-    x0 += VEC, x1 += VEC, x2 += VEC, x3 += VEC, x4 += VEC, w += VEC, v += VEC;
+  for (int i = 0; i < n; i++) {
+    accf a;
+    a.from_vector(aie::load_v<VEC>(s));
+    aie::store_v(y, a.to_vector<bf16>());
+    s += VEC;
+    y += VEC;
   }
 }
 
-/// 1 / (1 + 2^(-x log2 e)) for one vector.
-__attribute__((always_inline)) inline vf sigmoid(vf x) {
-  const aie::vector<int32_t, VEC> magic = aie::broadcast<int32_t, VEC>(RCP_MAGIC);
-  accf one, bias;
-  one.from_vector(aie::broadcast<float, VEC>(1.0f));
+/// d = 1 + 2^(-s log2 e), n vectors.
+__attribute__((noinline)) static void pass_d(float *restrict d, const float *restrict s, int n) {
+  accf bias, one;
   bias.from_vector(aie::broadcast<float, VEC>(EXP2_BIAS));
-  vf t = aie::mac(bias, x, NEG_LOG2E).to_vector<float>();
-  t = aie::max(aie::min(t, EXP2_BIAS + EXP2_CLAMP), EXP2_BIAS - EXP2_CLAMP);
-  accf e(::exp2_bf20_hw((v32accfloat)accf(t)));
-  vf d = aie::add(e, one).to_vector<float>();
-  // r = 1 / d: seed r0, then r0 (1 + eps + eps^2), eps = 1 - d r0
-  vf r = aie::sub(magic, d.cast_to<int32_t>()).cast_to<float>();
-  e = aie::msc(one, d, r);
-  vf eps = e.to_vector<float>();
-  e = aie::mac(e, eps, eps);
-  accf ra;
-  ra.from_vector(r);
-  return aie::mac(ra, r, e.to_vector<float>()).to_vector<float>();
-}
-
-/// y = silu(v) = v / (1 + 2^(-v log2 e)) for 4 vectors, rounded to bf16.
-__attribute__((always_inline)) inline void silu4(bf16 *restrict y, const float *restrict v) {
-  const vf x0 = aie::load_v<VEC>(v), x1 = aie::load_v<VEC>(v + VEC);
-  const vf x2 = aie::load_v<VEC>(v + 2 * VEC), x3 = aie::load_v<VEC>(v + 3 * VEC);
-  const vf r0 = sigmoid(x0), r1 = sigmoid(x1), r2 = sigmoid(x2), r3 = sigmoid(x3);
-  aie::store_v(y, aie::mul(x0, r0).to_vector<bf16>());
-  aie::store_v(y + VEC, aie::mul(x1, r1).to_vector<bf16>());
-  aie::store_v(y + 2 * VEC, aie::mul(x2, r2).to_vector<bf16>());
-  aie::store_v(y + 3 * VEC, aie::mul(x3, r3).to_vector<bf16>());
-}
-
-/// y = silu(v) for nb steps of 4 vectors.
-__attribute__((noinline)) void silu_steps(bf16 *restrict y, const float *restrict v, int nb) {
-#pragma clang loop min_iteration_count(W_MIN / VEC / 4)
-  for (int b = 0; b < nb; b++) {
-    silu4(y, v);
-    y += 4 * VEC;
-    v += 4 * VEC;
+  one.from_vector(aie::broadcast<float, VEC>(1.0f));
+#pragma clang loop min_iteration_count(W_MIN / VEC)
+  for (int i = 0; i < n; i++) {
+    const vf sv = aie::max(aie::load_v<VEC>(s), S_MIN);
+    const vf t = aie::mac(bias, sv, NEG_LOG2E).to_vector<float>();
+    const accf e(::exp2_bf20_hw((v32accfloat)accf(t)));
+    aie::store_v(d, aie::add(e, one).to_vector<float>());
+    s += VEC;
+    d += VEC;
   }
 }
 
-/// y = silu(v) for one row: 4 vectors a step; the last 4 again from W - 4 VEC
-/// when W / VEC is no multiple of 4 (elementwise: rewriting a y is harmless).
-void silu_row(bf16 *restrict y, const float *restrict v, int W) {
-  const int n = W / VEC;
-  if (n < 4) {
-    for (int i = 0; i < n; i++, y += VEC, v += VEC) {
-      const vf x = aie::load_v<VEC>(v);
-      aie::store_v(y, aie::mul(x, sigmoid(x)).to_vector<bf16>());
-    }
-    return;
+/// r0 = seed of 1 / d, c = 1 - d r0, n vectors.
+__attribute__((noinline)) static void pass_rc(float *restrict r0, float *restrict c, const float *restrict d, int n) {
+  const aie::vector<int32_t, VEC> magic = aie::broadcast<int32_t, VEC>(RCP_MAGIC);
+  accf one;
+  one.from_vector(aie::broadcast<float, VEC>(1.0f));
+#pragma clang loop min_iteration_count(W_MIN / VEC)
+  for (int i = 0; i < n; i++) {
+    const vf dv = aie::load_v<VEC>(d);
+    const vf r = aie::sub(magic, dv.cast_to<int32_t>()).cast_to<float>();
+    aie::store_v(r0, r);
+    aie::store_v(c, aie::msc(one, dv, r).to_vector<float>());
+    d += VEC;
+    r0 += VEC;
+    c += VEC;
   }
-  silu_steps(y, v, n / 4);
-  if (n % 4)
-    silu4(y + W - 4 * VEC, v + W - 4 * VEC);
+}
+
+/// The same as pass_rc, 2 vectors a trip, n trips (2 n vectors): the 2 vectors do not share a register, so Peano
+/// overlaps the trips (2 cycles a vector against 4 with one vector a trip: a vector register is live for more than
+/// the trip length, and the 32-lane integer sub is two 16-lane ops).
+__attribute__((noinline)) static void pass_rc2(float *restrict r0, float *restrict c, const float *restrict d, int n) {
+  const aie::vector<int32_t, VEC> magic = aie::broadcast<int32_t, VEC>(RCP_MAGIC);
+  accf one;
+  one.from_vector(aie::broadcast<float, VEC>(1.0f));
+#pragma clang loop min_iteration_count(W_MIN / VEC)
+  for (int i = 0; i < n; i++) {
+    const vf da = aie::load_v<VEC>(d);
+    const vf db = aie::load_v<VEC>(d + VEC);
+    const vf ra = aie::sub(magic, da.cast_to<int32_t>()).cast_to<float>();
+    const vf rb = aie::sub(magic, db.cast_to<int32_t>()).cast_to<float>();
+    aie::store_v(r0, ra);
+    aie::store_v(r0 + VEC, rb);
+    aie::store_v(c, aie::msc(one, da, ra).to_vector<float>());
+    aie::store_v(c + VEC, aie::msc(one, db, rb).to_vector<float>());
+    d += 2 * VEC;
+    r0 += 2 * VEC;
+    c += 2 * VEC;
+  }
+}
+
+/// y = bf16(s r0 (1 + c + c^2)), n vectors.
+__attribute__((noinline)) static void pass_r1y(bf16 *restrict y, const float *restrict s, const float *restrict r0,
+                                        const float *restrict c, int n) {
+#pragma clang loop min_iteration_count(W_MIN / VEC)
+  for (int i = 0; i < n; i++) {
+    const vf cv = aie::load_v<VEC>(c);
+    accf q;
+    q.from_vector(cv);
+    q = aie::mac(q, cv, cv);
+    const vf rv = aie::load_v<VEC>(r0);
+    accf ra;
+    ra.from_vector(rv);
+    const vf r = aie::mac(ra, rv, q.to_vector<float>()).to_vector<float>();
+    aie::store_v(y, aie::mul(aie::load_v<VEC>(s), r).to_vector<bf16>());
+    c += VEC;
+    r0 += VEC;
+    s += VEC;
+    y += VEC;
+  }
 }
 
 /// y = x for one row.
-__attribute__((noinline)) void copy_row(bf16 *restrict y, const bf16 *restrict x, int W) {
+__attribute__((noinline)) void copy_row(bf16 *restrict y, const bf16 *restrict x, int n) {
 #pragma clang loop min_iteration_count(W_MIN / VEC)
-  for (int i = 0; i < W / VEC; i++, y += VEC, x += VEC)
+  for (int i = 0; i < n; i++) {
     aie::store_v(y, aie::load_v<VEC>(x));
+    x += VEC;
+    y += VEC;
+  }
 }
 
 /// The locks of the kernel (lock values for the lock intrinsics).
 struct Locks {
-  unsigned x_prod, x_cons, y_prod, y_cons, w_prod, w_cons;
+  unsigned x_prod, x_cons, y_prod, y_cons;
 };
 
-/// The ring and the two y slots of a core.
+/// The buffers of a core: the x ring, the 2 y slots (side by side, W apart), and the fp32 rows of 2 rows.
 struct Rows {
   bf16 *ring;
-  bf16 *y[2];
+  bf16 *y;
+  float *s, *d, *r0, *c;
   int32_t *pp;
   const Locks &lk;
+  int W;
 
   /// Input row i of this launch (0 is the first state row).
-  const bf16 *x(int i) const { return ring + (unsigned)(pp[PP_IDX_RING] + i) % RING * W_MAX; }
+  const bf16 *x(int i) const { return slot(pp[PP_IDX_RING] + i); }
 
-  /// Wait for a free y slot.
-  bf16 *y_get() const {
-    acquire_greater_equal(y[pp[PP_IDX_Y]], lk.y_prod, 1);
-    return y[pp[PP_IDX_Y]];
+  /// The ring slot k (mod RING).
+  const bf16 *slot(unsigned k) const { return ring + k % RING * W_MAX; }
+
+  /// Wait for `n` free y slots (they are free in turn).
+  bf16 *y_get(int n) const {
+    acquire_greater_equal(y, lk.y_prod, n);
+    return y + pp[PP_IDX_Y] * W;
   }
 
-  /// Send the y slot of y_get.
-  void y_put() const {
-    release(y[pp[PP_IDX_Y]], lk.y_cons, 1);
-    pp[PP_IDX_Y] ^= 1;
+  /// Send `n` y slots.
+  void y_put(int n) const {
+    release(y, lk.y_cons, n);
+    pp[PP_IDX_Y] = (pp[PP_IDX_Y] + n) & 1;
   }
 };
 
-/// One launch. conv_out holds the fp32 rows between the conv and the SiLU
-/// (two rows of W_MAX).
-void conv_silu(const Rows &rows, const bf16 *restrict w, float *restrict conv_out, int L, int W) {
+/// The rows t and t + 1 (2 y rows side by side in the y slots 0 and 1: pp[PP_IDX_Y] is 0 and stays 0).
+void rows2(const Rows &rows, const bf16 *restrict w, int t) {
+  const int n = rows.W / VEC;
+  const unsigned k = rows.pp[PP_IDX_RING] + t; // the ring slot of the row t
+  acquire_greater_equal(rows.ring, rows.lk.x_cons, 2);
+  const ConvArgs args{rows.s, rows.s + rows.W, w, rows.slot(k), rows.slot(k + 1), rows.slot(k + 2), rows.slot(k + 3),
+                      rows.slot(k + 4)};
+  cv_conv2(&args, n);
+  if constexpr (ACT == ACT_SILU) {
+    pass_d(rows.d, rows.s, 2 * n);
+    pass_rc2(rows.r0, rows.c, rows.d, n);
+    acquire_greater_equal(rows.y, rows.lk.y_prod, 2);
+    pass_r1y(rows.y, rows.s, rows.r0, rows.c, 2 * n);
+  } else {
+    acquire_greater_equal(rows.y, rows.lk.y_prod, 2);
+    pass_cvt(rows.y, rows.s, 2 * n);
+  }
+  release(rows.y, rows.lk.y_cons, 2);
+  release(rows.ring, rows.lk.x_prod, 2); // rows t, t + 1 are in no later window
+}
+
+/// The row t.
+void rows1(const Rows &rows, const bf16 *restrict w, int t) {
+  const int n = rows.W / VEC;
+  acquire_greater_equal(rows.ring, rows.lk.x_cons, 1);
+  pass_conv1(rows.s, rows.x(t), rows.x(t + 1), rows.x(t + 2), rows.x(t + 3), w, n);
+  if constexpr (ACT == ACT_SILU) {
+    pass_d(rows.d, rows.s, n);
+    pass_rc(rows.r0, rows.c, rows.d, n);
+    pass_r1y(rows.y_get(1), rows.s, rows.r0, rows.c, n);
+  } else {
+    pass_cvt(rows.y_get(1), rows.s, n);
+  }
+  rows.y_put(1);
+  release(rows.ring, rows.lk.x_prod, 1);
+}
+
+/// One launch.
+void conv_launch(const Rows &rows, bf16 *restrict w, const int32_t *rtp) {
   const Locks &lk = rows.lk;
-  acquire_greater_equal(w, lk.w_cons, 1);
+  // w: the first TAPS rows of the ring. The stream is [W / VEC][TAPS][VEC]: ring row j is its bf16 j W .. (j + 1) W.
+  acquire_greater_equal(rows.ring, lk.x_cons, TAPS);
+  for (int j = 0; j < TAPS; j++)
+    copy_row(w + j * rows.W, rows.x(j), rows.W / VEC);
+  release(rows.ring, lk.x_prod, TAPS);
+  rows.pp[PP_IDX_RING] = (unsigned)(rows.pp[PP_IDX_RING] + TAPS) % RING;
+  const int L = rtp[RTP_IDX_ROW_COUNT]; // written before the first BD push of this launch
   acquire_greater_equal(rows.ring, lk.x_cons, STATE_ROWS);
 
   int t = 0;
-  for (; t + 1 < L; t += 2) {
-    acquire_greater_equal(rows.ring, lk.x_cons, 2);
-    conv_row2(conv_out, rows.x(t), rows.x(t + 1), rows.x(t + 2), rows.x(t + 3), rows.x(t + 4), w, W);
-    for (int r = 0; r < 2; r++) {
-      silu_row(rows.y_get(), conv_out + r * W_MAX, W);
-      rows.y_put();
-    }
-    release(rows.ring, lk.x_prod, 2); // rows t, t + 1 are in no later window
-  }
-  for (; t < L; t++) {
-    acquire_greater_equal(rows.ring, lk.x_cons, 1);
-    conv_row(conv_out, rows.x(t), rows.x(t + 1), rows.x(t + 2), rows.x(t + 3), w, W);
-    silu_row(rows.y_get(), conv_out, W);
-    rows.y_put();
-    release(rows.ring, lk.x_prod, 1);
-  }
+  if (rows.pp[PP_IDX_Y] && L > 0) // a pair needs the y slot 0 (a launch starts at slot 0: this does not run)
+    rows1(rows, w, t++);
+  for (; t + 1 < L; t += 2)
+    rows2(rows, w, t);
+  if (t < L)
+    rows1(rows, w, t);
 
   // The last STATE_ROWS input rows go out as the state of the next launch.
   for (int j = 0; j < STATE_ROWS; j++) {
-    copy_row(rows.y_get(), rows.x(L + j), W);
-    rows.y_put();
+    copy_row(rows.y_get(1), rows.x(L + j), rows.W / VEC);
+    rows.y_put(1);
     release(rows.ring, lk.x_prod, 1);
   }
-  release(const_cast<bf16 *>(w), lk.w_prod, 1);
   rows.pp[PP_IDX_RING] = (unsigned)(rows.pp[PP_IDX_RING] + L + STATE_ROWS) % RING;
 }
 
@@ -217,13 +293,18 @@ extern "C" void zero_int32(int32_t *p, int32_t n) {
     p[i] = 0;
 }
 
+// Trace sync points (make trace): Peano moves a bare event0() past a call. A call to a noinline function keeps the order.
+__attribute__((noinline)) static void trace_sync0() { event0(); }
+__attribute__((noinline)) static void trace_sync1() { event1(); }
+
 /// One launch of a core: rtp[RTP_IDX_ROW_COUNT] rows of W channels.
-extern "C" void conv1d_silu(bfloat16 *ring, bfloat16 *w, bfloat16 *y0, bfloat16 *y1, float *conv_out,
+extern "C" void conv1d_core(bfloat16 *ring, bfloat16 *w, bfloat16 *y, float *s, float *d, float *r0, float *c,
                             const int32_t *rtp, int32_t *pp, int32_t W, int32_t x_prod, int32_t x_cons,
-                            int32_t y_prod, int32_t y_cons, int32_t w_prod, int32_t w_cons) {
+                            int32_t y_prod, int32_t y_cons) {
   aie::set_rounding(aie::rounding_mode::conv_even);
-  const conv1d::Locks lk{(unsigned)x_prod, (unsigned)x_cons, (unsigned)y_prod,
-                         (unsigned)y_cons, (unsigned)w_prod, (unsigned)w_cons};
-  const conv1d::Rows rows{ring, {y0, y1}, pp, lk};
-  conv1d::conv_silu(rows, w, conv_out, rtp[conv1d::RTP_IDX_ROW_COUNT], W);
+  const conv1d::Locks lk{(unsigned)x_prod, (unsigned)x_cons, (unsigned)y_prod, (unsigned)y_cons};
+  const conv1d::Rows rows{ring, y, s, d, r0, c, pp, lk, W};
+  trace_sync0();
+  conv1d::conv_launch(rows, w, rtp);
+  trace_sync1();
 }

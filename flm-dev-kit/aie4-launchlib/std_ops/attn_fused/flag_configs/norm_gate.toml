@@ -1,0 +1,10 @@
+# attn_fused/flag_configs/norm_gate.toml -- config.toml with HAS_QK_NORM = true, HAS_GATE = true.
+# make test_flags builds and tests each file of this folder.
+
+HEAD_DIM = 256
+Q_HEADS = 16
+KV_HEADS = 2
+ROPE_DIM = 64
+EPS = 1e-6
+HAS_QK_NORM = true
+HAS_GATE = true

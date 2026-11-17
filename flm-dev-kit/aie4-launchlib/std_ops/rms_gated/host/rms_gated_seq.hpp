@@ -32,9 +32,6 @@ namespace rms_gated {
 
 using npu_utils::dma_dir;
 
-// Shim BD ids of a column
-inline constexpr uint32_t BD_W = 0, BD_X = 1, BD_Z = 2, BD_Y = 3;
-
 /// The chunks [first, first + count) of a column.
 struct Range {
   int first = 0, count = 0;
@@ -56,31 +53,44 @@ inline int core_chunks(int n, int k) { return (n - k + CORES - 1) / CORES; }
 inline void sequence(npu_utils::npu_sequence &seq, int L, Bind x, Bind z, Bind w, Bind y) {
   if (L <= 0)
     throw std::invalid_argument(std::format("rms_gated: L {} out of range", L));
+  // U is an int: L x CHUNKS_PER_ROW must not wrap (the 4 GiB limit of the BD offsets is checked by the launch library)
+  if ((int64_t)L * CHUNKS_PER_ROW > INT32_MAX)
+    throw std::invalid_argument(std::format("rms_gated: L {} is too large (chunk count past 2^31)", L));
   const int U = L * CHUNKS_PER_ROW;
+  // Each action goes to the uC of its column (uC 2c): the tokens of shim c go to
+  // the controller of column c (rms_gated_design.py). A launch is the same sequence each
+  // time (no once-only BD), so an app can set `rerun`.
+  seq.uc(cert::UcSplit::per_column);
   for (int c = 0; c < COLS; ++c) {
     const Range chunks = column_chunks(U, c);
     if (!chunks.count)
       continue;
     const npu_utils::shim_channel xch{c, dma_dir::mm2s, SHIM_MM2S_X}, zch{c, dma_dir::mm2s, SHIM_MM2S_Z},
-        ych{c, dma_dir::s2mm, SHIM_S2MM_Y};
+        wch{c, dma_dir::mm2s, SHIM_MM2S_W}, ych{c, dma_dir::s2mm, SHIM_S2MM_Y};
     const uint32_t n = (uint32_t)chunks.count, at = (uint32_t)chunks.first * CHUNK_LEN;
-    // w: ssm_norm again for each head of a chunk
-    shim_copy(seq, xch, BD_W, Dtype::bf16, w, 0, {1, 1, CHUNK_HEADS, HEAD}, {0, 0, 0, 1});
-    shim_copy(seq, xch, BD_X, Dtype::bf16, x, at, {1, n, 1, CHUNK_LEN}, {0, CHUNK_LEN, 0, 1});
-    shim_copy(seq, zch, BD_Z, Dtype::bf16, z, at, {1, n, 1, CHUNK_LEN}, {0, CHUNK_LEN, 0, 1});
-    shim_copy(seq, ych, BD_Y, Dtype::bf16, y, at, {1, n, 1, CHUNK_LEN}, {0, CHUNK_LEN, 0, 1}, true);
-  }
-  // The RTPs after the data BDs: the DDR latency overlaps these writes.
-  for (int c = 0; c < COLS; ++c) {
-    const int n = column_chunks(U, c).count;
-    for (int k = 0; k < std::min(n, CORES); ++k) {
-      seq.npu_rtp_write(std::format("{}_{}_{}", RTP_BUF_NAME, c, k), RTP_IDX_CHUNK_COUNT, core_chunks(n, k));
-      seq.set_lock_value(std::format("{}_{}_{}", RTP_LOCK_NAME, c, k), 1);
+    // The mem tile deals in turn and must end at core 0: `pad` chunks first (x, z: chunk `first`
+    // again, y: to the place of chunk `first`, which the real chunk then overwrites).
+    const uint32_t pad = (CORES - n % CORES) % CORES;
+    // The chunk count of each core, before the BDs: a core reads it after its w came.
+    for (int k = 0; k < CORES; ++k)
+      seq.npu_rtp_write(std::format("{}_{}_{}", RTP_BUF_NAME, c, k), RTP_IDX_CHUNK_COUNT, (pad + n) / CORES);
+    // w = ssm_norm: one DDR run of HEAD to all cores of the column (each core copies it for each head)
+    shim_linear(seq, wch, SHIM_BD_W, Dtype::bf16, w, 0, HEAD);
+    if (pad) {
+      shim_copy(seq, xch, SHIM_BD_X_PAD, Dtype::bf16, x, at, {1, 1, pad, CHUNK_LEN}, {0, 0, 0, 1});
+      shim_copy(seq, zch, SHIM_BD_Z_PAD, Dtype::bf16, z, at, {1, 1, pad, CHUNK_LEN}, {0, 0, 0, 1});
+      shim_copy(seq, ych, SHIM_BD_Y_PAD, Dtype::bf16, y, at, {1, 1, pad, CHUNK_LEN}, {0, 0, 0, 1});
     }
+    // The chunks of a column are one run of memory: a linear BD (the launch library sees that the strides cover the
+    // sizes). A linear BD has no 12-bit size field, only the 32-bit buffer length: n has no limit.
+    shim_copy(seq, xch, SHIM_BD_X, Dtype::bf16, x, at, {1, n, 1, CHUNK_LEN}, {0, CHUNK_LEN, 0, 1});
+    shim_copy(seq, zch, SHIM_BD_Z, Dtype::bf16, z, at, {1, n, 1, CHUNK_LEN}, {0, CHUNK_LEN, 0, 1});
+    shim_copy(seq, ych, SHIM_BD_Y, Dtype::bf16, y, at, {1, n, 1, CHUNK_LEN}, {0, CHUNK_LEN, 0, 1}, true);
   }
   for (int c = 0; c < COLS; ++c)
     if (column_chunks(U, c).count)
       seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_S2MM_Y});
+  seq.uc(cert::UcSplit::uc_0);
 }
 
 /// sequence as an op of an app (program rms_gated/rms_gated).

@@ -1,5 +1,5 @@
 #
-# conv1d/iron/conv1d_design.py -- causal conv1d + SiLU on the 12 cores of npu3.
+# conv1d/iron/conv1d_design.py -- causal depthwise conv1d (+ SiLU) on the 12 cores of npu3.
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
@@ -8,42 +8,55 @@
 
   python3 conv1d_design.py [--config PATH]                 print the design (MLIR)
   python3 conv1d_design.py [--config PATH] --header PATH   write conv1d_params.hpp
+  python3 conv1d_design.py [--config PATH] --trace-size N  the `make trace` build: no launch routes, the trace
+                                                           units of column 0, and a runtime sequence of one
+                                                           call of TRACE_L rows (a copy of host/conv1d_seq.hpp)
 
-The config (default conv1d/config.toml) has the model numbers: D, TAPS. This
+The config (default conv1d/config.toml) has the model numbers: D, TAPS, ACTIVATION. This
 file adds the design numbers. The kernel (kernel/conv1d.cc) and the host
 (host/conv1d_seq.hpp) include conv1d_params.hpp. Do not write its numbers
 again in C++.
 
-y[t][c] = silu(sum_k w[k][c] xs[t + k][c]), xs = [state (STATE_ROWS rows); x].
-The last STATE_ROWS rows of xs go out as the new state.
+y[t][c] = act(sum_k w[k][c] xs[t + k][c]), xs = [state (STATE_ROWS rows); x].
+act is chosen by ACTIVATION in the config (a build time choice, one kernel a build): "silu" or "none" (y is the
+sum, rounded to bf16). The last STATE_ROWS rows of xs go out as the new state.
 
 COLS columns, CORES cores each. Core k of column c does COL_WIDTH[c] channels
-from COL_BASE[c] + k * COL_WIDTH[c]. Cores 2p and 2p + 1 are pair p: their
-channels are adjacent, thus their rows side by side are one run of a y row.
+from COL_BASE[c] + k * COL_WIDTH[c]: the channels of the 4 cores of a column are adjacent, thus their
+rows side by side are one run of 4 W channels (5.6 KB) of a y row. One DDR run of 4 W channels a row
+is what the DDR likes: with 2 runs of 2 W (2 shim S2MM a column) the writes were 25 to 40 % slower and
+noisy (conv1d/NOTES.md).
 Per column:
 
-  DDR w, state, x --shim MM2S k--> core k S2MM 0: w once, then a ring of
-                                   RING row slots (state rows, then x rows)
+  DDR w, state, x --shim MM2S k--> core k S2MM 0: a ring of RING row slots
+                                   (TAPS rows of w, state rows, then x rows)
   core k MM2S 0 --> L y rows, then STATE_ROWS state rows
                 --> mem S2MM MT_S2MM_Y[k] (2 slots)
-  mem MM2S MT_MM2S_PAIR[p] --> rows of cores 2p, 2p + 1 in turn --> shim S2MM p
+  mem MM2S MT_MM2S_Y --> rows of cores 0 .. 3 in turn --> shim S2MM SHIM_S2MM_Y
+
+w comes as [W / VEC][TAPS][VEC] (the shim BD reads the blocks of VEC channels one after the other) in the
+first TAPS ring rows of a launch. The kernel copies them to its w buffer and reads the 4 taps of a block of
+channels with one walking pointer. All BDs of the design are rings: a `rerun` works. The STEP_ROWS y slots are one
+buffer, side by side (slot i at i * W), so the last loop of the kernel writes the rows of a step in
+one run. s, d, r0 and c are the fp32 rows of STEP_ROWS rows between the loops of the kernel (kernel/conv1d.cc);
+each loop reads and writes other banks.
 
 Locks (counting semaphores):
   core: x:   prod (init RING) and cons (init 0)
-        y:   prod (init 2: two slots) and cons (init 0)
-        w:   prod (init 1) and cons (init 0); the core takes w once a launch
-        rtp: init 0; the host sets it to 1 after it writes the RTP word
+        y:   prod (init STEP_ROWS: one slot a row of a step) and cons (init 0)
   mem:  y:   free (init 1) and full (init 0) per core and slot
 
-The kernel does the x, y and w locks: it takes the rows in pairs and gives
-back a variable count of ring slots. The core body gives it the lock values
-(CORE_LOCK_BASE + lock id). The core body does the RTP lock.
+The kernel does the x and y locks: it takes the rows in steps of STEP_ROWS (then 2 and 1) and gives
+back a variable count of ring slots (2 after each conv of 2 rows). The core body gives it the lock values
+(CORE_LOCK_BASE + lock id).
 
-A launch: the host writes the RTP word and the RTP lock of each core. The
-core waits for the RTP lock, then calls the kernel one time.
+A launch: the host writes the RTP word of each core, then it pushes the BDs. The kernel (one call a
+launch) waits for the w rows, then reads the RTP word: no RTP lock. Each column has its own uC (uC 2c): the
+task-complete tokens of shim c go to its own Controller32 (make trace: all to column 0, because the
+aiecc sequence waits on uC 0 only), and host/conv1d_seq.hpp splits the sequence per column.
 
 Ping-pong: each core has PP_LEN int32 words. PP_IDX_RING is the ring slot of
-the next input row. PP_IDX_Y is the slot (0 or 1) of the next y. The kernel
+the next input row. PP_IDX_Y is the slot (0 .. STEP_ROWS - 1) of the next y. The kernel
 reads the words and writes them back. The core sets the words to 0
 (zero_int32) one time, before its launch loop: the BD chains also start at
 slot 0 only when the DMA starts.
@@ -68,9 +81,10 @@ from aie.dialects.aie import (
     mem,
     memtile_dma,
     packetflow,
+    shim_dma_allocation,
     tile,
 )
-from aie.dialects.aiex import runtime_sequence
+from aie.dialects.aiex import npu_dma_memcpy_nd, npu_dma_wait, npu_rtp_write, runtime_sequence
 from aie.extras.context import mlir_mod_ctx
 from aie.extras.dialects.arith import constant
 from aie.helpers.dialects.scf import _for as range_
@@ -78,14 +92,17 @@ from aie.ir import AttrBuilder
 
 # The IRON side of the launch library (aie4-launchlib/launchlib/iron)
 from launch_routes import launch_routes
-from placed import Bd, Chain, Numbers, acquire, core_name, dma_chains, dma_flow, vector
+from placed import Bd, Chain, Numbers, core_name, dma_chains, dma_flow, vector
 from aie4_hw import CORE_LOCK_BASE
 
 # The model numbers in the config: {key: (type, doc)}
 CONFIG = {
     "D": (int, "Channels of the conv (q | k | v): bf16 in a row of x, y and state."),
     "TAPS": (int, "Taps of the conv: rows of w."),
+    "ACTIVATION": (str, "Function after the conv: \"silu\" or \"none\" (y = the sum)."),
 }
+
+ACTIVATIONS = ("none", "silu")  # the value of ACT is the index
 
 FIRST_ROW = 2  # array row of the first core
 MT_SLOTS = 2   # mem tile slots for each core
@@ -95,20 +112,28 @@ CT_S2MM_IN = 0
 CT_MM2S_Y = 0
 
 # Core lock ids of the locks that the kernel uses (it gets CORE_LOCK_BASE + id)
-LOCK_X_PROD, LOCK_X_CONS, LOCK_Y_PROD, LOCK_Y_CONS, LOCK_W_PROD, LOCK_W_CONS = range(6)
+LOCK_X_PROD, LOCK_X_CONS, LOCK_Y_PROD, LOCK_Y_CONS = range(4)
 
 
 def make_numbers(config):
     n = Numbers("conv1d", "conv1d/iron/conv1d_design.py")
     n.load_config(config, CONFIG)
     assert n.TAPS == 4, "the kernel does 4 taps"
+    assert n.ACTIVATION in ACTIVATIONS, f"ACTIVATION {n.ACTIVATION!r} is not one of {ACTIVATIONS}"
+    n.add("ACT_NONE", ACTIVATIONS.index("none"), "ACT: y is the conv sum, rounded to bf16.")
+    n.add("ACT_SILU", ACTIVATIONS.index("silu"), "ACT: y = silu(the conv sum).")
+    n.add("ACT", ACTIVATIONS.index(n.ACTIVATION), "The function after the conv (ACT_NONE or ACT_SILU), from ACTIVATION.")
     n.add("STATE_ROWS", n.TAPS - 1, "Rows of the state.")
     n.add("VEC", 32, "bf16 in a kernel step.")
     n.add("RING", 8, "Row slots of the input ring of a core (TAPS in the window, the rest prefetch).")
+    n.add("STEP_ROWS", 2, "Rows of a kernel step: y slots of a core, and rows of the fp32 work buffers (4 was slower: NOTES.md).")
+    assert n.RING >= n.STATE_ROWS + n.STEP_ROWS + 1, "a step holds STATE_ROWS + STEP_ROWS rows of the ring"
+    assert n.RING >= n.TAPS, "the TAPS rows of w are in the ring at one time"
+    assert n.RING + n.STEP_ROWS <= 16, "a core tile has 16 BDs: the ring slots, the y slots"
     # Array
     n.add("COLS", 3, "Columns of the design.")
     n.add("CORES", 4, "Cores in a column.")
-    assert n.CORES == 4, "two pairs of cores in a column"
+    assert n.CORES == 4, "the mem tile channels (MT_S2MM_Y) are for 4 cores"
     assert n.D % (n.VEC * n.CORES) == 0, "D must split into whole steps on the cores of a column"
     # Channels: steps of a column (for each core), split as equally as possible
     steps = n.D // (n.VEC * n.CORES)
@@ -122,23 +147,34 @@ def make_numbers(config):
     n.add("RTP_IDX_ROW_COUNT", 0, "Index in the RTP buffer: the x rows (L) of this launch.")
     n.add("RTP_LEN", 1, "int32 in the RTP buffer of a core.")
     n.add("RTP_BUF_NAME", "cv_rtp", "The RTP buffer of core (c, k) is <RTP_BUF_NAME>_<c>_<k>.")
-    n.add("RTP_LOCK_NAME", "cv_rtp_lock", "The RTP lock of core (c, k) is <RTP_LOCK_NAME>_<c>_<k>.")
-    n.add("MAX_ROWS", 4095, "Most x rows (L) of a launch (shim BD size).")
     # Ping-pong buffer of a core (int32)
     n.add("PP_IDX_RING", 0, "Index in the ping-pong buffer: the ring slot of the next input row.")
     n.add("PP_IDX_Y", 1, "Index in the ping-pong buffer: the slot of the next y.")
     n.add("PP_LEN", 2, "int32 in the ping-pong buffer of a core.")
     # Shim DMA channels
     n.add("SHIM_MM2S_CORE0", 0, "Shim MM2S channel of core 0; core k uses SHIM_MM2S_CORE0 + k.")
-    n.add("SHIM_S2MM_PAIR0", 0, "Shim S2MM channel of pair 0; pair p uses SHIM_S2MM_PAIR0 + p.")
+    n.add("SHIM_S2MM_Y", 0, "Shim S2MM channel of y and state_out (the 4 cores of a column, one run of 4 W channels a row).")
+    # Shim BDs. MM2S 0, 1 and S2MM 0 use BDs 0..15 (they report on Control32 channel 0), MM2S 2, 3 and S2MM 1 use
+    # BDs 16..31 (channel 1): core k takes SHIM_BD_BANK * (k // 2) + SHIM_BDS_MM2S * (k % 2) + SHIM_BD_*, S2MM 0
+    # takes SHIM_BD_*.
+    n.add("SHIM_BD_BANK", 16, "BDs in a shim BD bank.")
+    n.add("SHIM_BDS_MM2S", 3, "BDs of a shim MM2S channel (w, state_in, x); the next channel of a bank starts after them.")
+    n.add("SHIM_BD_W", 0, "Shim BD of w, on the MM2S channel of a core (from the start of its BDs).")
+    n.add("SHIM_BD_STATE_IN", 1, "Shim BD of state_in, on the MM2S channel of a core.")
+    n.add("SHIM_BD_X", 2, "Shim BD of the x rows, on the MM2S channel of a core.")
+    n.add("SHIM_BD_Y", 2 * 3, "Shim BD of the y rows, on S2MM SHIM_S2MM_Y (after the 2 MM2S channels of a bank).")
+    n.add("SHIM_BD_STATE_OUT", 2 * 3 + 1, "Shim BD of state_out, on S2MM SHIM_S2MM_Y.")
+    # make trace
+    n.add("TRACE_L", 256, "L of the traced call (host/trace_conv1d.cpp).")
     return n
 
 
-def design(n):
+def design(n, trace_size=0):
     ring_ty = vector(n.RING * n.W_MAX, bfloat16)
     w_ty = vector(n.TAPS * n.W_MAX, bfloat16)
     row_ty = vector(n.W_MAX, bfloat16)
-    conv_ty = vector(2 * n.W_MAX, np.float32)
+    y_ty = vector(n.STEP_ROWS * n.W_MAX, bfloat16)
+    work_ty = vector(n.STEP_ROWS * n.W_MAX, np.float32)
     rtp_ty = vector(n.RTP_LEN, np.int32)
     pp_ty = vector(n.PP_LEN, np.int32)
 
@@ -146,48 +182,50 @@ def design(n):
     # reaches S2MM {0,1,2} {0,1,3} {0,1,4,5,6} {0,1,4,5,7} only (AIE4 spec
     # Figure 6-7): 2, 3, 6, 7 is one match. MM2S 4 and 9 reach each south port.
     MT_S2MM_Y = (2, 3, 6, 7)  # y of core k
-    MT_MM2S_PAIR = (4, 9)     # y of pair p
+    MT_MM2S_Y = 4             # y of the 4 cores, row by row (reaches south port 0: shim S2MM 0)
 
-    def core_tile(ct, c, k, conv1d_silu, zero_int32):
+    def core_tile(ct, c, k, conv1d_core, zero_int32):
         """Core k of column c: L1 buffers, locks, the core body and its DMA."""
         tag = f"{c}_{k}"
         width = n.COL_WIDTH[c]
         ring = buffer(ct, ring_ty, name=f"cv_ring_{tag}", mem_bank=1)
         w = buffer(ct, w_ty, name=f"cv_w_{tag}", mem_bank=2)
-        y = [buffer(ct, row_ty, name=f"cv_y{i}_{tag}", mem_bank=3) for i in range(2)]
-        conv_out = buffer(ct, conv_ty, name=f"cv_conv_{tag}", mem_bank=0)
+        # The STEP_ROWS y slots side by side (slot i at i * width): the last pass writes the rows in one loop.
+        y = buffer(ct, y_ty, name=f"cv_y_{tag}", mem_bank=3)
+        # fp32 rows of STEP_ROWS rows between the passes (kernel/conv1d.cc). Each pass reads and writes other
+        # banks: s 0, d 3, r0 2, c 1 (the last pass reads s, r0, c and writes y).
+        s = buffer(ct, work_ty, name=f"cv_s_{tag}", mem_bank=0)
+        d = buffer(ct, work_ty, name=f"cv_d_{tag}", mem_bank=3)
+        r0 = buffer(ct, work_ty, name=f"cv_r0_{tag}", mem_bank=2)
+        c_ = buffer(ct, work_ty, name=f"cv_c_{tag}", mem_bank=1)
         rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, k))
         pp = buffer(ct, pp_ty, name=f"cv_pp_{tag}")
 
         x_prod = lock(ct, lock_id=LOCK_X_PROD, init=n.RING)
         x_cons = lock(ct, lock_id=LOCK_X_CONS, init=0)
-        y_prod = lock(ct, lock_id=LOCK_Y_PROD, init=2)
+        y_prod = lock(ct, lock_id=LOCK_Y_PROD, init=n.STEP_ROWS)
         y_cons = lock(ct, lock_id=LOCK_Y_CONS, init=0)
-        w_prod = lock(ct, lock_id=LOCK_W_PROD, init=1)
-        w_cons = lock(ct, lock_id=LOCK_W_CONS, init=0)
-        rtp_lock = lock(ct, init=0, sym_name=core_name(n.RTP_LOCK_NAME, c, k))
 
         @core(ct, stack_size=2048)
         def _():
             zero_int32(pp, n.PP_LEN)  # one time: the BD chains start at slot 0
-            for _ in range_(sys.maxsize):  # one iteration a launch
-                acquire(rtp_lock)
-                conv1d_silu(ring, w, y[0], y[1], conv_out, rtp, pp, constant(width),
+            for _ in range_(sys.maxsize):  # one iteration a launch: the kernel waits for the w rows
+                conv1d_core(ring, w, y, s, d, r0, c_, rtp, pp, constant(width),
                             *[constant(CORE_LOCK_BASE + i) for i in
-                              (LOCK_X_PROD, LOCK_X_CONS, LOCK_Y_PROD, LOCK_Y_CONS, LOCK_W_PROD, LOCK_W_CONS)])
+                              (LOCK_X_PROD, LOCK_X_CONS, LOCK_Y_PROD, LOCK_Y_CONS)])
 
         @mem(ct)
         def _(block):
-            slots = [Bd(ring, x_prod, x_cons, offset=i * n.W_MAX, length=width) for i in range(n.RING)]
             dma_chains(block, [
                 Chain(DMAChannelDir.S2MM, CT_S2MM_IN,
-                      [Bd(w, w_prod, w_cons, length=n.TAPS * width)] + slots, loop_from=1),
-                Chain(DMAChannelDir.MM2S, CT_MM2S_Y, [Bd(b, y_cons, y_prod, length=width) for b in y]),
+                      [Bd(ring, x_prod, x_cons, offset=i * n.W_MAX, length=width) for i in range(n.RING)]),
+                Chain(DMAChannelDir.MM2S, CT_MM2S_Y,
+                      [Bd(y, y_cons, y_prod, offset=i * width, length=width) for i in range(n.STEP_ROWS)]),
             ])
 
     def mem_tile(mt, c):
         """The mem tile of column c: the y rows of each core into MT_SLOTS
-        slots, then out pair by pair, the rows of the two cores in turn."""
+        slots, then out in one stream, the rows of the 4 cores in turn (one run of 4 W channels a row)."""
         width = n.COL_WIDTH[c]
         cores = range(n.CORES)
         mt_y = [[buffer(mt, row_ty, name=f"cv_mt_y{k}_{i}_{c}") for i in range(MT_SLOTS)] for k in cores]
@@ -198,10 +236,9 @@ def design(n):
                   [Bd(mt_y[k][i], y_free[k][i], y_full[k][i], length=width) for i in range(MT_SLOTS)])
             for k in cores
         ]
-        for p, channel in enumerate(MT_MM2S_PAIR):
-            chains.append(Chain(DMAChannelDir.MM2S, channel,
-                                [Bd(mt_y[k][i], y_full[k][i], y_free[k][i], length=width)
-                                 for i in range(MT_SLOTS) for k in (2 * p, 2 * p + 1)]))
+        chains.append(Chain(DMAChannelDir.MM2S, MT_MM2S_Y,
+                            [Bd(mt_y[k][i], y_full[k][i], y_free[k][i], length=width)
+                             for i in range(MT_SLOTS) for k in cores]))
 
         @memtile_dma(mt)
         def _(block):
@@ -209,9 +246,9 @@ def design(n):
 
     @device(AIEDevice.npu3)
     def _():
-        conv1d_silu = external_func(
-            "conv1d_silu",
-            inputs=[ring_ty, w_ty, row_ty, row_ty, conv_ty, rtp_ty, pp_ty] + [np.int32] * 7,
+        conv1d_core = external_func(
+            "conv1d_core",
+            inputs=[ring_ty, w_ty, y_ty, work_ty, work_ty, work_ty, work_ty, rtp_ty, pp_ty] + [np.int32] * 5,
             link_with="conv1d.o")
         zero_int32 = external_func("zero_int32", inputs=[pp_ty, np.int32], link_with="conv1d.o")
 
@@ -219,35 +256,81 @@ def design(n):
         mems = [tile(c, 1) for c in range(n.COLS)]
         cores = [[tile(c, FIRST_ROW + k) for k in range(n.CORES)] for c in range(n.COLS)]
 
-        # The task-complete tokens of each column go to the controller of
-        # column 0 (packet id = column), on the two Control32 channels (shim
-        # BDs 16..31 report on channel 1). Make all token flows before the
+        # The task-complete tokens of column c go to the controller of column c
+        # (uC 2c; packet id = column), on the two Control32 channels (shim BDs
+        # 16..31 report on channel 1). make trace: all go to column 0, because the
+        # aiecc sequence waits on uC 0 only. Make all token flows before the
         # launch routes: when they are mixed, the router finds no routing.
         for c, shim in enumerate(shims):
             shim.attributes["controller_id"] = AttrBuilder.get("PacketInfoAttr")([0, c])
         for c, shim in enumerate(shims):
+            dest = shims[0] if trace_size else shim
             for channel in (0, 1):
                 packetflow(c, shim, WireBundle.Control32, channel,
-                           [{"dest": shims[0], "port": WireBundle.Controller32, "channel": 0}])
-        for c in range(n.COLS):
-            launch_routes(shims[c], mems[c], cores[c], c)
+                           [{"dest": dest, "port": WireBundle.Controller32, "channel": 0}])
+        if not trace_size:  # the trace build runs with plain XRT: no launch library
+            for c in range(n.COLS):
+                launch_routes(shims[c], mems[c], cores[c], c)
 
         for c in range(n.COLS):
             for k in range(n.CORES):
-                core_tile(cores[c][k], c, k, conv1d_silu, zero_int32)
+                core_tile(cores[c][k], c, k, conv1d_core, zero_int32)
             mem_tile(mems[c], c)
 
             for k in range(n.CORES):
                 dma_flow(shims[c], n.SHIM_MM2S_CORE0 + k, cores[c][k], CT_S2MM_IN)
                 dma_flow(cores[c][k], CT_MM2S_Y, mems[c], MT_S2MM_Y[k])
-            for p, channel in enumerate(MT_MM2S_PAIR):
-                dma_flow(mems[c], channel, shims[c], n.SHIM_S2MM_PAIR0 + p)
+            dma_flow(mems[c], MT_MM2S_Y, shims[c], n.SHIM_S2MM_Y)
 
-        # The host makes the sequence (host/conv1d_seq.hpp). With no sequence,
-        # aiebu-asm crashes on the full ELF of aiecc (not used): an empty one.
-        @runtime_sequence(vector(1, np.int32))
-        def _(_unused):
-            pass
+        if not trace_size:
+            # The host makes the sequence (host/conv1d_seq.hpp). With no sequence,
+            # aiebu-asm crashes on the full ELF of aiecc (not used): an empty one.
+            @runtime_sequence(vector(1, np.int32))
+            def _(_unused):
+                pass
+            return
+
+        # ---- make trace: the units, and one call of TRACE_L rows (a copy of host/conv1d_seq.hpp) ----
+        from design.common import trace_api as ptrace  # NPU_Visualization (trace.mk sets PYTHONPATH)
+        # Column 0: 4 cores (core unit + mem unit each) and its mem tile, ids 16..24. The token flows use
+        # ids 0..COLS-1. Mem tile unit: S2MM y of core 0, MM2S of y.
+        traces = ptrace.add_traces(trace_size, cores=cores[0], memtiles=mems[:1],
+                                   memtile_channel=(MT_S2MM_Y[0], MT_MM2S_Y), first_packet_id=16)
+        L, D = n.TRACE_L, n.D
+        for c in range(n.COLS):
+            for k in range(n.CORES):
+                shim_dma_allocation(f"cv_shim_mm2s{k}_{c}", shims[c], DMAChannelDir.MM2S, n.SHIM_MM2S_CORE0 + k)
+            shim_dma_allocation(f"cv_shim_s2mm_{c}", shims[c], DMAChannelDir.S2MM, n.SHIM_S2MM_Y)
+
+        @runtime_sequence(vector(L * D, bfloat16), vector(n.TAPS * D, bfloat16), vector(n.STATE_ROWS * D, bfloat16),
+                          vector(L * D, bfloat16), vector(n.STATE_ROWS * D, bfloat16))
+        def sequence(x, w, state_in, y, state_out):
+            ptrace.start_traces(trace_size, traces)
+            for c in range(n.COLS):  # the RTP words before the first push
+                for k in range(n.CORES):
+                    npu_rtp_write(core_name(n.RTP_BUF_NAME, c, k), n.RTP_IDX_ROW_COUNT, L)
+            for c in range(n.COLS):
+                width = n.COL_WIDTH[c]
+                for k in range(n.CORES):
+                    ch = f"cv_shim_mm2s{k}_{c}"
+                    bd = n.SHIM_BD_BANK * (k // 2) + n.SHIM_BDS_MM2S * (k % 2)
+                    at = n.COL_BASE[c] + k * width
+                    # w as [VEC channels of a tap][TAPS][...]: the blocks of VEC channels one after the other
+                    npu_dma_memcpy_nd(metadata=ch, bd_id=bd + n.SHIM_BD_W, mem=w, offsets=[0, 0, 0, at],
+                                      sizes=[1, width // n.VEC, n.TAPS, n.VEC], strides=[0, n.VEC, D, 1])
+                    for src, rows, shim_bd in ((state_in, n.STATE_ROWS, n.SHIM_BD_STATE_IN), (x, L, n.SHIM_BD_X)):
+                        npu_dma_memcpy_nd(metadata=ch, bd_id=bd + shim_bd, mem=src, offsets=[0, 0, 0, at],
+                                          sizes=[1, 1, rows, width], strides=[0, 0, D, 1])
+                # y and state_out: the rows of the 4 cores are one run of 4 W channels
+                ch = f"cv_shim_s2mm_{c}"
+                at = n.COL_BASE[c]
+                npu_dma_memcpy_nd(metadata=ch, bd_id=n.SHIM_BD_Y, mem=y, offsets=[0, 0, 0, at],
+                                  sizes=[1, 1, L, n.CORES * width], strides=[0, 0, D, 1])
+                npu_dma_memcpy_nd(metadata=ch, bd_id=n.SHIM_BD_STATE_OUT, mem=state_out,
+                                  offsets=[0, 0, 0, at], sizes=[1, 1, n.STATE_ROWS, n.CORES * width],
+                                  strides=[0, 0, D, 1], issue_token=True)
+            for c in range(n.COLS):
+                npu_dma_wait(f"cv_shim_s2mm_{c}")
 
 
 if __name__ == "__main__":
@@ -256,13 +339,14 @@ if __name__ == "__main__":
                     default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "config.toml"),
                     help="the model config (TOML); default conv1d/config.toml")
     ap.add_argument("--header", metavar="PATH", help="write conv1d_params.hpp to PATH, not the design")
+    ap.add_argument("--trace-size", type=int, default=0, help="trace buffer bytes (make trace); 0: no trace")
     args = ap.parse_args()
     numbers = make_numbers(args.config)
     if args.header:
         numbers.write_header(args.header)
     else:
         with mlir_mod_ctx() as ctx:
-            design(numbers)
+            design(numbers, args.trace_size)
             res = ctx.module.operation.verify()
             if res is not True:
                 sys.exit(f"verify: {res}")

@@ -3,22 +3,20 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
-// One call is one launch of a core: the v heads h0 + CORES i, i < nh. The
-// design gives nh and h0 as constants. First the kernel finds the decay and
-// beta of each head from x. Then, for each head:
-//   conv1d + SiLU of the q, k, v channels of the head
-//   the streaming step (gdn_stream.hpp) on q, k: l2-normed and rounded to
-//   bf16 (q also times Q_SCALE).
-//     The S slabs come in on S2MM 0 into a ring of SLABS slots. S' goes out
-//     on the core stream:
-//     A(0) ; [B(0)|A(1)] ; [B(1)|A(2)] ; [B(2)|A(3)] ; B(3)
+// One call is one launch of a core: the v heads h0 + HEAD_STRIDE i, i < nh. Head h
+// uses the q, k head h / QK_REP. The design gives nh and h0 as constants.
+// Stage 0 (x, ssm_norm, A, dt_bias) comes in on S2MM 1, once a launch. For
+// each head, S2MM 0 gives the head input (q|k set, v set + z, ab_w of the
+// head), then the S slabs into a ring of SLABS slots:
+//   decay and beta of the head from x
+//   conv1d + SiLU of the q|k set and of the v set
+//   the streaming step (gdn_stream.hpp), S' on the stream
 //   y = bf16(rmsnorm(o) ssm_norm silu(z))
-//   y, then the share of the new conv state of this core, on the stream.
+//   y, the new conv state of the q|k set, then of the v set, on the stream.
 //
-// The kernel does the w, s and in locks (iron/gdn_decode_design.py gives the
-// lock values as arguments). The BD chain of the slabs has the slabs of one
-// launch, thus the ring slot starts at 0 in each call. The numbers come from
-// gdn_decode_params.hpp, which gdn_decode_design.py --header makes (read-only).
+// The kernel does the g, s and x locks (iron/gdn_decode_design.py gives
+// the lock values as arguments). The numbers come from gdn_decode_params.hpp
+// (gdn_decode_design.py --header makes it, read-only).
 //
 //===----------------------------------------------------------------------===//
 
@@ -41,10 +39,10 @@ constexpr float ROUND_MAGIC = 12582912.0f; // 1.5 * 2^23
 
 /// The locks of the kernel (lock values for the lock intrinsics).
 struct Locks {
-  unsigned w_prod, w_cons, s_prod, s_cons, in_prod, in_cons;
+  unsigned g_prod, g_cons, s_prod, s_cons, x_prod, x_cons;
 };
 
-/// 2^t for t <= 0, clamped to -126 (rel err ~2e-7). AIE4 has no vector exp.
+/// 2^t for t <= 0, clamped to -126 (rel err ~2e-7). VEXP2.fp32 is faster but gives bf20 only.
 inline __attribute__((always_inline)) vf exp2_neg(vf t) {
   t = aie::max(t, -126.0f);
   const vf m = aie::add(t, ROUND_MAGIC);
@@ -52,6 +50,7 @@ inline __attribute__((always_inline)) vf exp2_neg(vf t) {
   const vf n127 = aie::sub(m, ROUND_MAGIC - 127.0f);
   const vf p2n = aie::vector_cast<float>(aie::to_fixed<int32>(n127, 23));
   accf h(aie::broadcast<float, LANES>(1.5403530e-4f));
+#pragma unroll
   for (float c : {1.3333558e-3f, 9.6181291e-3f, 5.5504109e-2f, 0.24022651f, 0.69314718f, 1.0f})
     h = aie::mac(accf(aie::broadcast<float, LANES>(c)), h.to_vector<float>(), f);
   return aie::mul(h.to_vector<float>(), p2n).to_vector<float>();
@@ -61,12 +60,16 @@ inline __attribute__((always_inline)) vf exp2_neg(vf t) {
 inline __attribute__((always_inline)) vf recip_1_2(vf d, int steps) {
   accf a(aie::broadcast<float, LANES>(24.0f / 17.0f));
   vf r = aie::msc(a, d, 8.0f / 17.0f).to_vector<float>();
+#pragma unroll
   for (int i = 0; i < steps; i++) {
     accf two(aie::broadcast<float, LANES>(2.0f));
     r = aie::mul(r, aie::msc(two, d, r).to_vector<float>()).to_vector<float>();
   }
   return r;
 }
+
+/// -|x| as min(x, -x): one vmin_ge.fp32. aie::abs and a bit_and mask become scalar lane loops in Peano.
+inline __attribute__((always_inline)) vf vnabs(vf x) { return aie::min(x, aie::neg(x)); }
 
 inline __attribute__((always_inline)) vf round_bf16(vf x) {
   accf a;
@@ -82,11 +85,12 @@ inline __attribute__((always_inline)) vf round_bf16(vf x) {
 /// ab_in: [a | b | A | dt_bias][LANES heads] -> ab_out: [decay | beta][LANES].
 __attribute__((noinline)) void ab_finish(const float *restrict ab_in, float *restrict ab_out) {
   const vf x = aie::add(round_bf16(aie::load_v<LANES>(ab_in)), aie::load_v<LANES>(ab_in + 3 * LANES));
-  const vf e = exp2_neg(aie::mul(aie::abs(x), -LOG2E).to_vector<float>());
+  const vf e = exp2_neg(aie::mul(vnabs(x), LOG2E).to_vector<float>());
   const vf half = aie::mul(e, 0.5f).to_vector<float>();
   const vf s = aie::mul(half, recip_1_2(aie::add(half, 1.0f), 3)).to_vector<float>();
   const vf s2 = aie::mul(s, s).to_vector<float>();
   accf p(aie::broadcast<float, LANES>(1.0f / 11));
+#pragma unroll
   for (float c : {1.0f / 9, 1.0f / 7, 1.0f / 5, 1.0f / 3, 1.0f})
     p = aie::mac(accf(aie::broadcast<float, LANES>(c)), p.to_vector<float>(), s2);
   const vf ln1p = aie::mul(aie::mul(p.to_vector<float>(), s).to_vector<float>(), 2.0f).to_vector<float>();
@@ -96,26 +100,28 @@ __attribute__((noinline)) void ab_finish(const float *restrict ab_in, float *res
   aie::store_v(ab_out, exp2_neg(t));
 
   const vf b = round_bf16(aie::load_v<LANES>(ab_in + LANES));
-  const vf eb = exp2_neg(aie::mul(aie::abs(b), -LOG2E).to_vector<float>());
+  const vf eb = exp2_neg(aie::mul(vnabs(b), LOG2E).to_vector<float>());
   const vf r = recip_1_2(aie::add(eb, 1.0f), 3);
   aie::store_v(ab_out + LANES, aie::select(r, aie::mul(eb, r).to_vector<float>(), aie::lt(b, 0.0f)));
 }
 
-/// y = silu(sum_t state_t w_t + raw w_last) over ROW_CH channels. rows is a
-/// channel set: raw, the conv state, w, ROW_CH apart. The sum is in fp32; the
+/// y = silu(sum_t state_t w_t + raw w_last) over CH channels. rows is a
+/// channel set: raw, the conv state, w, CH apart. The sum is in fp32; the
 /// SiLU uses VEXP2 and a cubic reciprocal step.
-__attribute__((noinline)) void conv_silu(bf16 *restrict y, const bf16 *restrict rows) {
+template <int CH> __attribute__((noinline)) void conv_silu(bf16 *restrict y, const bf16 *restrict rows) {
   const aie::vector<int32, LANES> magic = aie::broadcast<int32, LANES>(RCP_MAGIC);
   accf one, bias;
   one.from_vector(aie::broadcast<float, LANES>(1.0f));
   bias.from_vector(aie::broadcast<float, LANES>(EXP2_BIAS));
-  const bf16 *raw = rows + ROW_RAW * ROW_CH, *st = rows + ROW_STATE * ROW_CH, *w = rows + ROW_W * ROW_CH;
-#pragma clang loop min_iteration_count(ROW_CH / LANES)
-  for (int c = 0; c < ROW_CH; c += LANES) {
+  const bf16 *raw = rows + ROW_RAW * CH, *st = rows + ROW_STATE * CH, *w = rows + ROW_W * CH;
+  // 4 chunks a trip: 4 independent chains hide the latency of the long SiLU chain.
+  static_assert(CH % (4 * LANES) == 0);
+#pragma clang loop min_iteration_count(CH / LANES) unroll_count(4)
+  for (int c = 0; c < CH; c += LANES) {
     accf acc = aie::mul(aie::load_v<LANES>(st + c), aie::load_v<LANES>(w + c));
-    acc = aie::mac(acc, aie::load_v<LANES>(st + ROW_CH + c), aie::load_v<LANES>(w + ROW_CH + c));
-    acc = aie::mac(acc, aie::load_v<LANES>(st + 2 * ROW_CH + c), aie::load_v<LANES>(w + 2 * ROW_CH + c));
-    acc = aie::mac(acc, aie::load_v<LANES>(raw + c), aie::load_v<LANES>(w + STATE_ROWS * ROW_CH + c));
+    acc = aie::mac(acc, aie::load_v<LANES>(st + CH + c), aie::load_v<LANES>(w + CH + c));
+    acc = aie::mac(acc, aie::load_v<LANES>(st + 2 * CH + c), aie::load_v<LANES>(w + 2 * CH + c));
+    acc = aie::mac(acc, aie::load_v<LANES>(raw + c), aie::load_v<LANES>(w + STATE_ROWS * CH + c));
     const vf v = acc.to_vector<float>();
     vf t = aie::mac(bias, v, -LOG2E).to_vector<float>();
     t = aie::max(aie::min(t, EXP2_BIAS + EXP2_CLAMP), EXP2_BIAS - EXP2_CLAMP);
@@ -143,23 +149,25 @@ __attribute__((noinline)) void gated_norm(bf16 *restrict y, const bf16 *restrict
     sa = aie::mac(sa, v, v);
   }
   const float s = aie::invsqrt(aie::reduce_add(sa.to_vector<float>()) * (1.0f / DV) + RN_EPS);
-#pragma clang loop min_iteration_count(DV / LANES)
+#pragma unroll
   for (int i = 0; i < DV; i += LANES) {
     const vf zf = aie::mul(aie::load_v<LANES>(z + i), bf16(1.0f)).to_vector<float>();
-    vf t = aie::mul(aie::abs(zf), -LOG2E).to_vector<float>();
+    const vf naz = vnabs(zf);
+    vf t = aie::mul(naz, LOG2E).to_vector<float>();
     t = aie::max(t, -126.0f);
     const vf m = aie::add(t, ROUND_MAGIC);
     const vf f = aie::sub(t, aie::sub(m, ROUND_MAGIC));
     const vf k127 = aie::sub(m, ROUND_MAGIC - 127.0f);
     const vf p2k = aie::vector_cast<float>(aie::to_fixed<int32>(k127, 23));
     accf h(aie::broadcast<float, LANES>(0.0096181291f));
+#pragma unroll
     for (float c : {0.0555041087f, 0.2402265070f, 0.6931471806f, 1.0f})
       h = aie::mac(accf(aie::broadcast<float, LANES>(c)), h.to_vector<float>(), f);
     const vf ev = aie::mul(h.to_vector<float>(), p2k).to_vector<float>();
     const vf r = recip_1_2(aie::add(ev, 1.0f), 2);
     const vf er = aie::mul(ev, r).to_vector<float>();
     accf a(aie::max(zf, 0.0f));
-    const vf g = aie::msc(a, aie::abs(zf), er).to_vector<float>();
+    const vf g = aie::mac(a, naz, er).to_vector<float>();
     const vf p = aie::mul(aie::load_v<LANES>(o + i), aie::load_v<LANES>(w + i)).to_vector<float>();
     const vf q = aie::mul(p, s).to_vector<float>();
     aie::store_v(y + i, aie::mul(q, g).to_vector<bf16>());
@@ -168,11 +176,20 @@ __attribute__((noinline)) void gated_norm(bf16 *restrict y, const bf16 *restrict
 
 /// n stream words (64 bytes each) from src.
 __attribute__((noinline)) void put_words(const bf16 *restrict src, int n) {
+  // Post-increment pointer: an index form costs a shift and a dj move per word (4 cycles a word).
 #pragma clang loop min_iteration_count(2)
   for (int j = 0; j < n; ++j) {
-    const vo v = aie::load_v<LANES>(src + j * LANES);
+    const vo v = aie::load_v<LANES>(src);
+    src += LANES;
     put_ms(v16int32(v.cast_to<int32_t>()), false);
   }
+}
+
+/// The last stream word of a launch, with TLAST. Without it the switch ports from the core to the mem tile stay
+/// inside a frame, and the next program's first packet on them keeps its header (AIE4 spec 3.4.2.3.1, p.97).
+__attribute__((noinline)) void put_last_word(const bf16 *restrict src) {
+  const vo v = aie::load_v<LANES>(src);
+  put_ms(v16int32(v.cast_to<int32_t>()), true);
 }
 
 /// KF, QF: the normed k and q of the head as fp32. Returns k . q.
@@ -224,89 +241,106 @@ struct Ring {
 /// The streaming step of one head: S' on the stream, o to o_out.
 void head_step(Ring &ring, const Head &hd, const bf16 *restrict vh, const float *restrict KF,
                const float *restrict QF, bf16 *restrict o_out) {
+  alignas(128) float io[3 * LANES]; // u in, w | z out of the asm
   const float *SA = ring.take();
   WZ wz = phase_a(SA, KF, QF);
   for (int s = 0; s < HEAD_SLABS - 1; ++s) {
     const float *SB = SA;
     const UO r = u_and_o(wz, vh, s, hd);
     aie::store_v(o_out + s * LANES, r.o);
+    aie::store_v(io, r.u);
     SA = ring.take();
-    wz = phase_ab_put(SB, SA, KF, QF, hd.a, r.u);
+    gdn_ab_put(SB, SA, KF, QF, io, io + LANES, hd.a);
+    wz = {aie::load_v<LANES>(io + LANES), aie::load_v<LANES>(io + 2 * LANES)};
     ring.give(SB);
   }
   const UO r = u_and_o(wz, vh, HEAD_SLABS - 1, hd);
   aie::store_v(o_out + (HEAD_SLABS - 1) * LANES, r.o);
-  phase_b_put(SA, KF, hd.a, r.u);
+  aie::store_v(io, r.u);
+  gdn_b_put(SA, KF, io, hd.a);
   ring.give(SA);
 }
 
-/// One launch: the nh heads h0 + CORES i of this core.
-void decode(const bf16 *restrict in, const bf16 *restrict w, const float *restrict ring_base, float *restrict scr,
-            int nh, int h0, const Locks &lk) {
+/// One launch: the nh v heads h0 + HEAD_STRIDE i of this core.
+void decode(const bf16 *restrict xn, const bf16 *restrict gin, const float *restrict ring_base,
+            float *restrict scr, int nh, int h0, const Locks &lk) {
   float *ab_in = scr + SCR_AB, *ab_out = scr + SCR_DB;
   bf16 *o = (bf16 *)(scr + SCR_O), *qkc = (bf16 *)(scr + SCR_QK), *vc = (bf16 *)(scr + SCR_V);
   bf16 *y = (bf16 *)(scr + SCR_Y);
-  const bf16 *x = in, *norm = in + 2 * X_WORDS;
-  const bf16 *qk_rows = in + 2 * IN_QK, *v_rows = qk_rows + nh * QK_ROWS * ROW_CH;
-  // The v of a pair is 2 DV channels. Head h0 + CORES i of an odd core is the
-  // second of its pair: its v is the upper DV channels.
-  const int odd = h0 & 1;
-  acquire_greater_equal(w, lk.w_cons, 1);
-  acquire_greater_equal(in, lk.in_cons, 1);
-
-  // a | b = x [W_alpha | W_beta] of each head, fp32 sums
-  for (int i = 0; i < 4 * LANES; i += LANES)
-    aie::store_v(ab_in + i, aie::zeros<float, LANES>());
-  for (int i = 0; i < nh; i++) {
-    const bf16 *wa = w + i * 2 * ABW_WORDS, *wb = wa + D;
-    accf a = aie::zeros<accfloat, LANES>(), b = a;
-#pragma clang loop min_iteration_count(D / LANES)
-    for (int k = 0; k < D; k += LANES) {
-      const vo xv = aie::load_v<LANES>(x + k);
-      a = aie::mac(a, xv, aie::load_v<LANES>(wa + k));
-      b = aie::mac(b, xv, aie::load_v<LANES>(wb + k));
-    }
-    ab_in[i] = aie::reduce_add(a.to_vector<float>());
-    ab_in[LANES + i] = aie::reduce_add(b.to_vector<float>());
-    ab_in[2 * LANES + i] = ((const float *)wa)[ABW_A];
-    ab_in[3 * LANES + i] = ((const float *)wa)[ABW_DT];
-  }
-  ab_finish(ab_in, ab_out);
-  release(const_cast<bf16 *>(w), lk.w_prod, 1);
+  const bf16 *x = xn, *norm = xn + 2 * XN_NORM;
+  const float *A = (const float *)xn + XN_A, *dt = (const float *)xn + XN_DT;
+  const bf16 *qr = gin, *vr = gin + 2 * GIN_V, *abw = gin + 2 * GIN_AB;
+  acquire_greater_equal(xn, lk.x_cons, 1);
 
   Ring ring{ring_base, lk, 0};
   for (int i = 0; i < nh; ++i) {
-    const bf16 *qr = qk_rows + i * QK_ROWS * ROW_CH, *vr = v_rows + i * V_ROWS * ROW_CH;
-    conv_silu(qkc, qr);
-    conv_silu(vc, vr);
+    const int h = h0 + HEAD_STRIDE * i;
+    acquire_greater_equal(gin, lk.g_cons, 1);
+    // a | b = x [W_alpha | W_beta] of the v head, fp32 sums (lane 0)
+#pragma unroll
+    for (int j = 0; j < 4 * LANES; j += LANES)
+      aie::store_v(ab_in + j, aie::zeros<float, LANES>());
+    // Own post-increment pointers and 2 accumulators each: the 2 load slots bound the loop (3 a step).
+    const bf16 *px = x, *pa = abw, *pb = abw + D;
+    accf a0 = aie::zeros<accfloat, LANES>(), a1 = a0, b0 = a0, b1 = a0;
+#pragma clang loop min_iteration_count(D / (2 * LANES))
+    for (int k = 0; k < D; k += 2 * LANES) {
+      const vo x0 = aie::load_v<LANES>(px), x1 = aie::load_v<LANES>(px + LANES);
+      a0 = aie::mac(a0, x0, aie::load_v<LANES>(pa));
+      b0 = aie::mac(b0, x0, aie::load_v<LANES>(pb));
+      a1 = aie::mac(a1, x1, aie::load_v<LANES>(pa + LANES));
+      b1 = aie::mac(b1, x1, aie::load_v<LANES>(pb + LANES));
+      px += 2 * LANES;
+      pa += 2 * LANES;
+      pb += 2 * LANES;
+    }
+    ab_in[0] = aie::reduce_add(aie::add(a0.to_vector<float>(), a1.to_vector<float>()));
+    ab_in[LANES] = aie::reduce_add(aie::add(b0.to_vector<float>(), b1.to_vector<float>()));
+    ab_in[2 * LANES] = A[h];
+    ab_in[3 * LANES] = dt[h];
+    ab_finish(ab_in, ab_out);
+    conv_silu<QK_CH>(qkc, qr);
+    conv_silu<V_CH>(vc, vr);
     alignas(128) float KF[DK], QF[DK];
     Head hd;
     hd.kq = head_setup(qkc, qkc + DK, KF, QF);
-    hd.a = ab_out[i];
-    hd.b = ab_out[LANES + i];
+    hd.a = ab_out[0];
+    hd.b = ab_out[LANES];
     hd.ab = hd.a * hd.b;
-    head_step(ring, hd, vc + odd * DV, KF, QF, o);
-
-    gated_norm(y, o, vr + ROW_Z * ROW_CH + odd * DV, norm);
+    head_step(ring, hd, vc, KF, QF, o);
+    gated_norm(y, o, vr + ROW_Z * V_CH, norm);
     put_words(y, DV / LANES);
     // The new conv state is the last STATE_ROWS rows of [state; raw]: the
-    // state rows 1.., then raw. An even core sends the q|k of the pair, an
-    // odd core the v.
-    const bf16 *sr = odd ? vr : qr;
-    put_words(sr + (ROW_STATE + 1) * ROW_CH, (STATE_ROWS - 1) * ROW_CH / LANES);
-    put_words(sr + ROW_RAW * ROW_CH, ROW_CH / LANES);
+    // state rows 1.., then raw. First the q|k set, then the v set.
+    put_words(qr + (ROW_STATE + 1) * QK_CH, (STATE_ROWS - 1) * QK_CH / LANES);
+    put_words(qr + ROW_RAW * QK_CH, QK_CH / LANES);
+    put_words(vr + (ROW_STATE + 1) * V_CH, (STATE_ROWS - 1) * V_CH / LANES);
+    const bf16 *rr = vr + ROW_RAW * V_CH;
+    if (i < nh - 1) {
+      put_words(rr, V_CH / LANES);
+    } else { // the end of the stream of this launch
+      put_words(rr, V_CH / LANES - 1);
+      put_last_word(rr + V_CH - LANES);
+    }
+    release(const_cast<bf16 *>(gin), lk.g_prod, 1);
   }
-  release(const_cast<bf16 *>(in), lk.in_prod, 1);
+  release(const_cast<bf16 *>(xn), lk.x_prod, 1);
 }
 
 } // namespace gdn_decode
 
+// Peano moves a bare event0() past a call. A call to a noinline function keeps the order.
+__attribute__((noinline)) static void trace_sync0() { event0(); }
+__attribute__((noinline)) static void trace_sync1() { event1(); }
+
 /// One launch of a core.
-extern "C" void gdn_decode_core(const bfloat16 *in, const bfloat16 *w, const float *ring, float *scr, int32_t nh,
-                                int32_t h0, int32_t w_prod, int32_t w_cons, int32_t s_prod, int32_t s_cons,
-                                int32_t in_prod, int32_t in_cons) {
+extern "C" void gdn_decode_core(const bfloat16 *xn, const bfloat16 *gin, const float *ring, float *scr,
+                                     int32_t nh, int32_t h0, int32_t g_prod, int32_t g_cons, int32_t s_prod,
+                                     int32_t s_cons, int32_t x_prod, int32_t x_cons) {
   aie::set_rounding(aie::rounding_mode::conv_even);
-  const gdn_decode::Locks lk{(unsigned)w_prod, (unsigned)w_cons, (unsigned)s_prod,
-                             (unsigned)s_cons, (unsigned)in_prod, (unsigned)in_cons};
-  gdn_decode::decode(in, w, ring, scr, nh, h0, lk);
+  const gdn_decode::Locks lk{(unsigned)g_prod, (unsigned)g_cons, (unsigned)s_prod,
+                                  (unsigned)s_cons, (unsigned)x_prod, (unsigned)x_cons};
+  trace_sync0(); // trace sync points (make trace): the start and the end of the launch
+  gdn_decode::decode(xn, gin, ring, scr, nh, h0, lk);
+  trace_sync1();
 }

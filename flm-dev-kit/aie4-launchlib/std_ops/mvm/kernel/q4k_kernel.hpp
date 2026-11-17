@@ -4,8 +4,8 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 // A chunk is PANEL_ROWS rows x CHUNK_K k of FLM's Q4_K, w = S s_j q + M m_j
-// (include/q4k_chunk.hpp, docs/q4k_weights.md). Its s | m | S | M part
-// (SM_WORDS int32) is in L1. Its q comes on core stream Q_STREAM.
+// (FLM_DLL/include/aie_next/q4nx/q4k_chunk.hpp). The whole chunk is in L1:
+// s | m | S | M (SM_WORDS int32), then q (Q_WORDS int32).
 //
 // Reduce first, then scale. The MMAC does each integer -> float step: a
 // staged bf16 with bits 0x00vv is v 2^-133, exactly.
@@ -74,9 +74,9 @@ Q4K_INLINE f32x64 bf16_to_f32(const bfloat16 *p) {
 // min path, X_j 2^k as hi and lo bf16 limbs at k 8..15 (rows 0..31) and
 // 24..31 (rows 32..63). X_j 2^k < 32 2^121 stays in bf16.
 struct XChunk {
+  bf16x32 A[4];
   bfloat16 two_k;
   float f;
-  bf16x32 A[4];
 };
 
 Q4K_INLINE XChunk x_chunk(const bfloat16 *x) {
@@ -115,19 +115,16 @@ Q4K_INLINE XChunk x_chunk(const bfloat16 *x) {
   return c;
 }
 
-// ---- staging ---------------------------------------------------------------
-// The q of one group: Q_GROUP_READS stream reads -> 2 Q_GROUP_READS inserts.
-// Read v, byte j = lo | hi << 4: lo -> insert v, the raw byte (lo + 16 hi)
-// -> insert v + Q_GROUP_READS.
-Q4K_INLINE void stage_ss() {
-  const v64uint8 msk = broadcast_to_v64uint8(0x0F);
-#pragma unroll
-  for (int v = 0; v < Q_GROUP_READS; ++v) {
-    const v64uint8 b = get_ss_v64uint8(Q_STREAM);
-    insert_staging(v64bfloat16(to_v64uint16(b)), v + Q_GROUP_READS);
-    insert_staging(v64bfloat16(to_v64uint16(band(b, msk))), v);
-  }
-}
+// ---- the q groups (hand asm, kernel/asm/gen_q4k_groups_asm.py) -------------
+// Group j: stage q_j (load v, byte = lo | hi << 4: lo -> insert v, the raw
+// byte lo + 16 hi -> insert v + Q_GROUP_READS), P = xs_j . q_j, then
+// a_lo += s_lo_j P_lo, a_hi += s_hi_j P_hi, a_x += s_hi_j P_lo from zero.
+// s: s_lo_j, s_hi_j (HALF each) per group. a: a_lo, a_hi, a_x (HALF each).
+extern "C" void q4k_groups(const uint8_t *q, const bfloat16 *xs, const float *s, float *a);
+static_assert(TILES == 8 && Q_GROUP_READS == 16 && TILE_K == 32, "see gen_q4k_groups_asm.py");
+static bfloat16 xs_buf[CHUNK_K] __attribute__((aligned(64)));
+static float s_buf[2 * TILES * HALF] __attribute__((aligned(128)));
+static float a_buf[3 * HALF] __attribute__((aligned(128)));
 
 // a . B, B as last copied to the matrix register
 Q4K_INLINE v64accfloat mm(bf16x32 a) { return mac_conf(v32bfloat16(a), undef_v64accfloat(), true); }
@@ -146,51 +143,31 @@ Q4K_INLINE void make_pick(bfloat16 *pick) {
 }
 
 // ---- one chunk -------------------------------------------------------------
-/// y += the PANEL_ROWS rows of the chunk against x[CHUNK_K]. sm: the L1
-/// part of the chunk; its q is next on the stream. pick: from make_pick.
-Q4K_INLINE void chunk(acc_t &y, const uint8_t *sm, const bfloat16 *x, const bfloat16 *pick) {
-  const XChunk xc = x_chunk(x);
-
+/// y += the PANEL_ROWS rows of the chunk against x[CHUNK_K]. sm: the chunk
+/// in L1. xc: x_chunk(x). pick: from make_pick.
+Q4K_INLINE void chunk(acc_t &y, const uint8_t *sm, const bfloat16 *x, const XChunk &xc, const bfloat16 *pick) {
   const v64uint8 *smw = (const v64uint8 *)sm;
 #pragma unroll
   for (int r = 0; r < SM_INSERTS; ++r)
     insert_staging(v64bfloat16(to_v64uint16(smw[r])), r);
   staging_to_matrix_m32x64bfloat16();
-  f32x32 s_lo[TILES], s_hi[TILES];
 #pragma unroll
   for (int j = 0; j < TILES; ++j) {
-    s_lo[j] = lo32(mm(aie::load_v<PICK_LANES>(pick + j * PICK_LANES)));
-    s_hi[j] = lo32(mm(aie::load_v<PICK_LANES>(pick + (PICK_LANES / 2 + j) * PICK_LANES)));
+    aie::store_v(s_buf + 2 * j * HALF, lo32(mm(aie::load_v<PICK_LANES>(pick + j * PICK_LANES))));
+    aie::store_v(s_buf + (2 * j + 1) * HALF, lo32(mm(aie::load_v<PICK_LANES>(pick + (PICK_LANES / 2 + j) * PICK_LANES))));
   }
   const f32x64 Pm = aie::concat(lo32(mm_acc(xc.A[1], mm(xc.A[0]))), lo32(mm_acc(xc.A[3], mm(xc.A[2]))));
-
-  // a_lo += s_lo P_lo, a_hi += s_hi P_hi, a_x += s_hi P_lo; the hi rows are
-  // (a_hi - a_x) / 16. The MACs of group j go after the staging of group j + 1.
-  acc32_t a_lo = aie::zeros<accfloat, HALF>();
-  acc32_t a_hi = aie::zeros<accfloat, HALF>();
-  acc32_t a_x = aie::zeros<accfloat, HALF>();
-  stage_ss();
-  staging_to_matrix_m32x64bfloat16();
-  f32x64 P = acc_t(mm(aie::mul(aie::load_v<TILE_K>(x), xc.two_k).to_vector<bfloat16>())).to_vector<float>();
 #pragma unroll
-  for (int j = 1; j <= TILES; ++j) {
-    f32x64 Pn;
-    if (j < TILES) {
-      stage_ss();
-      staging_to_matrix_m32x64bfloat16();
-      Pn = acc_t(mm(aie::mul(aie::load_v<TILE_K>(x + TILE_K * j), xc.two_k).to_vector<bfloat16>()))
-               .to_vector<float>();
-    }
-    a_lo = aie::mac(a_lo, s_lo[j - 1], P.extract<HALF>(0));
-    a_hi = aie::mac(a_hi, s_hi[j - 1], P.extract<HALF>(1));
-    a_x = aie::mac(a_x, s_hi[j - 1], P.extract<HALF>(0));
-    P = Pn;
-  }
+  for (int j = 0; j < TILES; ++j)
+    aie::store_v(xs_buf + TILE_K * j, aie::mul(aie::load_v<TILE_K>(x + TILE_K * j), xc.two_k).to_vector<bfloat16>());
 
+  // the hi rows are (a_hi - a_x) / 16
+  q4k_groups(sm + 4 * SM_WORDS, xs_buf, s_buf, a_buf);
+  const f32x32 a_lo = aie::load_v<HALF>(a_buf), a_hi = aie::load_v<HALF>(a_buf + HALF),
+               a_x = aie::load_v<HALF>(a_buf + 2 * HALF);
   const float fs = pow2f(SM_EXP) * xc.f;
-  const f32x32 hi =
-      aie::mul(aie::sub(a_hi.to_vector<float>(), a_x.to_vector<float>()), HI_SCALE * fs).to_vector<float>();
-  const f32x64 T = aie::concat(aie::mul(a_lo.to_vector<float>(), fs).to_vector<float>(), hi);
+  const f32x32 hi = aie::mul(aie::sub(a_hi, a_x), HI_SCALE * fs).to_vector<float>();
+  const f32x64 T = aie::concat(aie::mul(a_lo, fs).to_vector<float>(), hi);
   y = aie::mac(y, bf16_to_f32((const bfloat16 *)(sm + S_OFF)), T);
   y = aie::mac(y, bf16_to_f32((const bfloat16 *)(sm + M_OFF)), aie::mul(Pm, xc.f).to_vector<float>());
 }

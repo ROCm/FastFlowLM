@@ -20,3 +20,10 @@ ROPE_DIM = 64
 
 # The epsilon of the RMS norm.
 EPS = 1e-6
+
+# q / k RMS norm (Qwen3: true; Llama: false). false: no norm weights, the rope only.
+HAS_QK_NORM = true
+
+# Output gate (Qwen3.5 / 3.6: true; Llama: false). true: the qkv row has a gate after q and the output is
+# sigmoid(gate) * attention. false: the qkv row is q | k | v and the output is the attention.
+HAS_GATE = true

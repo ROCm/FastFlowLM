@@ -182,9 +182,12 @@ private:
 class npu_app_manager {
 public:
   /// `package_dir`: the apps' array programs (one folder each). `max_runs`: the
-  /// most runs one xrt::runlist takes; a longer npu_runlist becomes several.
-  npu_app_manager(xrt::device &device, std::string package_dir, size_t max_runs = default_max_runs)
-      : device_(device), package_dir_(std::move(package_dir)), max_runs_(max_runs) {}
+  /// most runs one xrt::runlist takes; a longer npu_runlist becomes several. `fill_idle_ucs`: every kernel gives work
+  /// to every uC that any kernel uses (launch::ConfigList::fill_idle_ucs; +1 to +3 us for a call that used fewer
+  /// uCs). Keep it true: a uC with no work in a call of a runlist can end in ERT_CMD_STATE_TIMEOUT (STEP 7e).
+  npu_app_manager(xrt::device &device, std::string package_dir, size_t max_runs = default_max_runs,
+                  bool fill_idle_ucs = true)
+      : device_(device), package_dir_(std::move(package_dir)), max_runs_(max_runs), fill_idle_ucs_(fill_idle_ucs) {}
   npu_app_manager(const npu_app_manager &) = delete;
   npu_app_manager &operator=(const npu_app_manager &) = delete;
 
@@ -210,7 +213,11 @@ public:
     if (built_)
       throw std::logic_error("npu_utils: build twice");
     const auto start = std::chrono::steady_clock::now();
-    launch::ConfigList list{package_dir_, launch::Transport::packets, {}, detail::kPacketArg};
+    launch::ConfigList list{.package_dir = package_dir_,
+                            .transport = launch::Transport::packets,
+                            .configs = {},
+                            .packet_arg = detail::kPacketArg,
+                            .fill_idle_ucs = fill_idle_ucs_};
     std::map<std::string, size_t> kernel_of; // a kernel's description -> its index in the list
     for (auto &runlist : runlists_) {
       std::vector<npu_runlist::call> &calls = runlist->calls_;
@@ -348,6 +355,7 @@ private:
   xrt::device &device_;
   std::string package_dir_;
   size_t max_runs_;
+  bool fill_idle_ucs_;
   std::vector<app_entry> apps_;
   std::vector<std::unique_ptr<npu_runlist>> runlists_;
   npu_dynamic_list dynamic_list_{*this};

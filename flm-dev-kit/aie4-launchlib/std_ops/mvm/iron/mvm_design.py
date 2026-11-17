@@ -9,38 +9,40 @@
   python3 mvm_design.py [--config PATH]                 print the design (MLIR)
   python3 mvm_design.py [--config PATH] --header PATH   write mvm_params.hpp
 
-The config (default mvm/config.toml) has the model numbers: D, K_MAX, EPS.
+The config (default mvm/config.toml) has the model numbers: D, X_K (the largest K), EPS.
 This file adds the design numbers. The kernel (kernel/mvm_core.hpp,
 kernel/q4k_kernel.hpp) and the host (host/mvm_seq.hpp) include
 <program>_params.hpp. Do not write its numbers again in C++.
 
 Programs (PROGRAMS): mvm; mvm_glu (iron/mvm_glu_design.py), where each
 64-row panel of W is [32 gate | 32 up] rows and its y is the 32 values
-h = bf16(bf16(silu(gate)) up) (the dense MLP's gate | up).
+h = bf16(bf16(act(gate)) up) (the dense MLP's gate | up).
+
+Activation: the RTP word has a 2-bit field ACT for the launch (the same for all
+segments). ACT_NONE (0): y as it is (mvm), or gate x up (mvm_glu). ACT_GELU (1):
+y = GELU(y), tanh form, or GELU(gate) x up. ACT_SILU (2): the same with silu.
+The codes are the ones of mm (common/act_codes.py).
 
 y[M] = W[M x K] x[K]. W is in Q4_K chunks of PANEL_ROWS rows x CHUNK_K k
 (CHUNK_WORDS int32). A panel is PANEL_ROWS rows of y. The panels go in
-rounds of ROWS. The rounds of a column are one run of panels; core r of a
-column does panel ROWS j + r of the run. Per column:
+rounds of ROWS. Round g goes to column g % COLS; core r does panel r of
+each round of its column. Per column:
 
-  shim MM2S r --> mem S2MM MT_S2MM_W[r]: W chunks (row 0: the x slot first)
-  mem MM2S MT_MM2S_SM + r --> core r S2MM CT_S2MM_W: the x slot one time,
-                              then the s | m | S | M words of each chunk
-  mem MM2S MT_MM2S_Q + r  --> core r stream Q_STREAM: the q of each chunk
-  core r MM2S CT_MM2S_Y --> mem S2MM MT_S2MM_Y[r] --> mem MM2S MT_MM2S_Y
+  shim MM2S SHIM_X --(packet PKT_X, broadcast)--> core 0..3 S2MM CT_S2MM_X:
+                  the x slot, one time a launch (all cores, also with 0 panels)
+  shim MM2S r --(packet PKT_W[r])--> mem S2MM MT_S2MM_W[r]: the W chunks of row r
+              into the 2 mem slots (ping-pong) --> mem MM2S MT_MM2S_W[r] --> core r
+              S2MM CT_S2MM_W: the chunks into w0, w1, w0, ...
+  core r MM2S CT_MM2S_Y --(packet PKT_Y[r])--> mem S2MM MT_S2MM_Y[r] --> mem MM2S MT_MM2S_Y
                             (core by core, round by round) --> shim S2MM SHIM_Y
 
 Norm mode (K = D): the x slot has [h | r | norm w]. Each core makes x =
-rmsnorm(h + r) w and h' = h + r in its slot (the arithmetic of rms_add). Core
-0_0 sends [x | h'] first:
+rmsnorm(h + r) w and h' = h + r in its slot (the arithmetic of rms_add).
+The core with the RTP xh bit (the host sets it on core 0_0 in norm mode)
+sends [x | h'] at the end of its launch, with put_ms on its core stream
+(a core tile has one DMA MM2S channel, and y uses it):
 
-  core 0_0 MM2S CT_MM2S_Y --> mem 0 S2MM MT_S2MM_Y[0] --> MM2S MT_MM2S_XH
-                          --> shim 0 S2MM SHIM_XH
-
-In plain mode, core 0_0 also sends the front of its slot, but the mem tile
-keeps it: MM2S MT_MM2S_XH waits for a lock value of 2, and only the norm
-sequence releases the second count (MT_XH_FULL_NAME). A sent [x | h'] would
-stay in the shim S2MM path, which no launch resets.
+  core 0_0 Core 0 (put_ms) --(packet PKT_XH)--> shim 0 S2MM SHIM_XH
 
 The mem tile switch connects a port to some S2MM channels only (AIE4 spec
 Figure 6-7): from the shim (south 0..3) S2MM {0,2,3} {1,2,3} {4,6,7} {5,6,7};
@@ -48,25 +50,37 @@ from the cores (north 0..3) {0,1,2} {0,1,3} {0,1,4,5,6} {0,1,4,5,7}. MM2S 4
 and 9 reach one north port only. Other channels send a flow through the shim
 or on the 32-bit network (4 B a cycle).
 
-Locks (counting semaphores):
-  core: w:   prod (init 2: two s | m slots) and cons (init 0)
-        x:   prod (init 1) and cons (init 0)
-        y:   prod (init 1) and cons (init 0)
-        xh:  prod and cons (init 0), core 0_0 only
-        rtp: init 0; the host sets it to 1 after it writes the RTP words
-  mem:  w:   free (init 2: two readers, s | m and q) and full, for each row
-             and buffer
-        x:   free (init ROWS: one reader for each row) and full
-        y:   free (init 1) and full, for each row and slot
-        xh:  free (init 1) and full (init 0), column 0 only
+Locks (counting semaphores), with their ids:
+  core: 0 w prod (init 2: two W slots)        1 w cons (init 0)
+        2 x prod (init 1)                     3 x cons (init 0)
+        4 y prod (init 1)                     5 y cons (init 0)
+  mem:  2 + 2 r + i   y free of core r, slot i (init 1)
+        10 + 2 r + i  y full of core r, slot i (init 0)
+        18 + 2 r + i  W free of row r, slot i (init 1)
+        26 + 2 r + i  W full of row r, slot i (init 0)
 
-The kernel does the core locks. The core body gives it the lock values
-(CORE_LOCK_BASE + lock id). The core body does the RTP lock.
+The two W slots of a core are in different banks (w0 bank 1, w1 bank 2):
+the DMA writes one while the kernel reads the other.
 
-A launch: the host writes the RTP words and the RTP lock of each core. The
-core waits for the RTP lock, then calls the kernel one time.
+Data types: bf16 for x, y, [x | h'] and the picker; uint8 for the Q4_K
+bytes (W); int32 for the RTP and ping-pong words. A BD length is
+in elements of its buffer type.
 
-Ping-pong: each core has PP_LEN int32 words. PP_IDX_SM is the s | m slot of
+`make trace` (--trace-size N > 0): no launch routes, the trace units of
+all cores and mem tiles, and a runtime sequence of one plain call
+(TRACE_M x TRACE_K; host/trace_mvm.cpp runs it). Else the host makes the
+sequence (host/mvm_seq.hpp).
+
+The kernel does the core locks but the x cons lock (the core body takes it:
+it starts the launch). The core body gives the kernel the lock values
+(CORE_LOCK_BASE + lock id).
+
+A launch: the host writes the RTP word of each core of a column (one packed
+word: chunks, panels, act, norm, xh), then sends x. The core body waits for x (the
+x cons lock), then calls the kernel, which reads the word. There is no RTP
+lock. A column with no round gets no x.
+
+Ping-pong: each core has PP_LEN int32 words. PP_IDX_W is the W slot of
 the next chunk. The core sets the words to 0 (zero_int32) one time, before
 its launch loop: the BD chains also start at slot 0 only when the DMA starts.
 """
@@ -76,23 +90,10 @@ import os
 import sys
 
 import numpy as np
+from ml_dtypes import bfloat16
 
-from aie.dialects.aie import (
-    AIEDevice,
-    DMAChannelDir,
-    WireBundle,
-    buffer,
-    core,
-    device,
-    external_func,
-    flow,
-    lock,
-    mem,
-    memtile_dma,
-    packetflow,
-    tile,
-)
-from aie.dialects.aiex import runtime_sequence
+from aie.dialects.aie import *
+from aie.dialects.aiex import *
 from aie.extras.context import mlir_mod_ctx
 from aie.extras.dialects.arith import constant
 from aie.helpers.dialects.scf import _for as range_
@@ -100,34 +101,44 @@ from aie.ir import AttrBuilder
 
 # The IRON side of the launch library (aie4-launchlib/launchlib/iron)
 from launch_routes import launch_routes
-from placed import Bd, Chain, Numbers, acquire, core_name, dma_chains, dma_flow, vector
+from placed import Numbers, core_name
 from aie4_hw import CORE_LOCK_BASE
+from act_codes import ACT_BITS, add_act_codes  # common/act_codes.py: the codes of act (the same as mm)
+
+BF16 = np.dtype[bfloat16]
+U8 = np.dtype[np.uint8]
+I32 = np.dtype[np.int32]
 
 # The model numbers in the config: {key: (type, doc)}
 CONFIG = {
     "D": (int, "Hidden size: K of norm mode."),
-    "K_MAX": (int, "The largest K. K of a call is a multiple of CHUNK_K, at most K_MAX."),
+    "X_K": (int, "K of the x store: the largest K. K of a call is a multiple of CHUNK_K, at most X_K."),
     "EPS": (float, "Epsilon of the RMS norm in norm mode."),
 }
 
 FIRST_ROW = 2  # array row of the first core
-STACK_BYTES = 4096
+STACK_BYTES = 12288  # the kernel keeps X_K / CHUNK_K q4k::XChunk (5 KiB) on the stack
+# A key of an old config and its new name: the config reader says "K_MAX is now X_K".
+RENAMED = {"K_MAX": "X_K"}
 
 # Core DMA channels
-CT_S2MM_W = 0
-CT_MM2S_Y = 0
+CT_S2MM_X = 0
+CT_S2MM_W = 1
+CT_MM2S_Y = 0  # the only core MM2S channel
+CT_STREAM_XH = 0  # core stream port of [x | h'] (core 0_0)
 
 # Mem tile DMA channels (see the switch notes above)
-MT_S2MM_W = (0, 1, 4, 5)  # W of row r (row 0: the x slot first)
-MT_S2MM_Y = (2, 3, 6, 7)  # y of core r (core 0_0: [x | h'] first)
-MT_MM2S_SM = 0            # x and s | m of core r: MT_MM2S_SM + r
+MT_S2MM_W = (0, 1, 4, 5)  # W of row r (from shim MM2S r, south port r)
+MT_S2MM_Y = (2, 3, 6, 7)  # y of core r
+MT_MM2S_W = (0, 1, 2, 3)  # W of row r to core r
 MT_MM2S_Y = 4
-MT_MM2S_Q = 5             # q of core r: MT_MM2S_Q + r
-MT_MM2S_XH = 9
-MT_W_BUFS = 4             # W buffers (each has a chunk of each row)
 
-# Core lock ids of the locks that the kernel uses (it gets CORE_LOCK_BASE + id)
-LOCK_W_PROD, LOCK_W_CONS, LOCK_X_PROD, LOCK_X_CONS, LOCK_Y_PROD, LOCK_Y_CONS, LOCK_XH_PROD, LOCK_XH_CONS = range(8)
+# Core lock ids (the kernel gets CORE_LOCK_BASE + id of the first 6)
+LOCK_W_PROD, LOCK_W_CONS, LOCK_X_PROD, LOCK_X_CONS, LOCK_Y_PROD, LOCK_Y_CONS = range(6)
+
+# Mem tile lock ids (+ 2 r + i)
+MT_LOCK_Y_FREE, MT_LOCK_Y_FULL = 2, 10
+MT_LOCK_W_FREE, MT_LOCK_W_FULL = 18, 26
 
 
 # The knobs of each program: GLU
@@ -136,168 +147,111 @@ PROGRAMS = {"mvm": 0, "mvm_glu": 1}
 
 def make_numbers(config, program):
     n = Numbers(program, f"mvm/iron/{program}_design.py")
-    n.load_config(config, CONFIG)
+    n.load_config(config, CONFIG, RENAMED)
     n.add("PROGRAM", program, "The name of this program in the package.")
-    n.add("GLU", PROGRAMS[program], "1: a panel is [PANEL_ROWS / 2 gate | PANEL_ROWS / 2 up] rows; y is h = silu(g) u.")
+    n.add("GLU", PROGRAMS[program], "1: a panel is [PANEL_ROWS / 2 gate | PANEL_ROWS / 2 up] rows; y is h = act(g) u.")
+    add_act_codes(n, "RTP act field", none_note=" (mvm: y; mvm_glu: h = g u)")
     # The Q4_K chunk (q4nx/q4k_chunk.hpp)
     n.add("PANEL_ROWS", 64, "Rows of a panel and of a chunk (the MMAC lanes).")
     n.add("TILE_K", 32, "k of a group (the MMAC depth).")
     n.add("CHUNK_K", 256, "k of a chunk (one super-block).")
     n.add("TILES", n.CHUNK_K // n.TILE_K, "Groups of a chunk.")
     n.add("CHUNK_WORDS", 2368, "int32 of a chunk: s | m | S | M, then q.")
-    n.add("SM_WORDS", 320, "int32 of the s | m | S | M part of a chunk (in L1).")
-    n.add("Q_WORDS", n.CHUNK_WORDS - n.SM_WORDS, "int32 of the q part of a chunk (on the core stream).")
+    n.add("SM_WORDS", 320, "int32 of the s | m | S | M part of a chunk.")
+    n.add("Q_WORDS", n.CHUNK_WORDS - n.SM_WORDS, "int32 of the q part of a chunk (after s | m | S | M).")
     n.add("S_OFF", 1024, "Byte offset of the bf16 S of the rows in a chunk (the s | m bytes come first).")
     n.add("M_OFF", 1152, "Byte offset of the bf16 M of the rows in a chunk.")
-    n.add("STAGE_BYTES", 64, "Bytes of a staging insert (and of a stream read).")
+    n.add("STAGE_BYTES", 64, "Bytes of a staging insert (and of a q load).")
     n.add("SM_INSERTS", n.S_OFF // n.STAGE_BYTES, "Staging inserts of the s | m bytes of a chunk.")
-    n.add("Q_GROUP_READS", n.PANEL_ROWS * n.TILE_K // 2 // n.STAGE_BYTES, "Stream reads of the q of a group.")
-    n.add("Q_STREAM", 0, "Core input stream of q.")
+    n.add("Q_GROUP_READS", n.PANEL_ROWS * n.TILE_K // 2 // n.STAGE_BYTES, "64-byte loads of the q of a group.")
     n.add("PICK_LANES", 32, "Rows (and lanes) of the picker matrix (bf16).")
     assert n.Q_WORDS * 4 == n.TILES * n.Q_GROUP_READS * n.STAGE_BYTES
     # x and y
-    n.add("X_WORDS", max(3 * n.D // 2, n.K_MAX // 2),
-          "int32 of the x slot: [h | r | w] (then h again) in norm mode; else x, sent again to fill the slot.")
-    n.add("XH_WORDS", n.D, "int32 of [x | h'] (norm mode).")
-    n.add("Y_WORDS", n.PANEL_ROWS // (4 if n.GLU else 2), "int32 of the y of a panel.")
-    assert n.K_MAX % (2 * n.CHUNK_K) == 0 and n.D % (2 * n.CHUNK_K) == 0
+    assert n.X_K <= 3 * n.D, "the x slot (3 D) must hold x of X_K"
+    n.add("X_LEN", 3 * n.D, "bf16 of the x slot: [h | r | w] in norm mode; else x, sent again to fill the slot.")
+    n.add("XH_LEN", 2 * n.D, "bf16 of [x | h'] (norm mode).")
+    n.add("Y_LEN", n.PANEL_ROWS // (2 if n.GLU else 1), "bf16 of the y of a panel.")
+    assert n.X_K % (2 * n.CHUNK_K) == 0 and n.D % (2 * n.CHUNK_K) == 0
     # RTP buffer of a core (int32): the host writes it for each launch
-    n.add("RTP_IDX_CHUNKS", 0, "Index in the RTP buffer: the chunks of a panel (K / CHUNK_K).")
-    n.add("RTP_IDX_PANELS", 1, "Index in the RTP buffer: the panels of this core.")
-    n.add("RTP_IDX_NORM", 2, "Index in the RTP buffer: 1 in norm mode, else 0.")
-    n.add("RTP_LEN", 3, "int32 in the RTP buffer of a core.")
+    # One packed word: one register write a core a launch. The host writes it before it sends x.
+    n.add("RTP_IDX_PARAMS", 0, "Index in the RTP buffer: the packed parameters of the launch.")
+    n.add("RTP_PANELS_OFFSET", 8, "Bit offset in the RTP word: the panels of this core. Below it: the chunks of a panel (K / CHUNK_K).")
+    n.add("RTP_ACT_OFFSET", 26, "Bit offset in the RTP word: the activation (ACT_NONE, ACT_GELU, ACT_SILU), ACT_BITS = 2 bits.")
+    n.add("RTP_NORM_OFFSET", 28, "Bit offset in the RTP word: 1 in norm mode, else 0.")
+    n.add("RTP_XH_OFFSET", 29, "Bit offset in the RTP word: 1 on core 0_0 in norm mode: it sends [x | h'].")
+    n.add("RTP_LEN", 1, "int32 in the RTP buffer of a core.")
     n.add("RTP_BUF_NAME", "mv_rtp", "The RTP buffer of core (c, r) is <RTP_BUF_NAME>_<c>_<r>.")
-    n.add("RTP_LOCK_NAME", "mv_rtp_lock", "The RTP lock of core (c, r) is <RTP_LOCK_NAME>_<c>_<r>.")
-    n.add("MT_XH_FULL_NAME", "mv_mt_xh_full", "The mem tile lock that the norm sequence releases one time.")
+    assert n.X_K // n.CHUNK_K < 1 << n.RTP_PANELS_OFFSET
+    assert n.RTP_ACT_OFFSET + ACT_BITS == n.RTP_NORM_OFFSET
     # Ping-pong buffer of a core (int32)
-    n.add("PP_IDX_SM", 0, "Index in the ping-pong buffer: the s | m slot of the next chunk.")
+    n.add("PP_IDX_W", 0, "Index in the ping-pong buffer: the W slot of the next chunk.")
     n.add("PP_LEN", 1, "int32 in the ping-pong buffer of a core.")
     # Array
     n.add("COLS", 3, "Columns of the design.")
     n.add("ROWS", 4, "Cores in a column.")
-    # Shim DMA channels and BDs
+    # Shim DMA channels, packet ids and BDs
+    n.add("SHIM_X", 0, "Shim MM2S channel of the x broadcast (W of row 0 follows on it).")
     n.add("SHIM_Y", 0, "Shim S2MM channel of y.")
     n.add("SHIM_XH", 1, "Shim S2MM channel of [x | h'] (column 0).")
-    n.add("SHIM_BD_W", (0, 6, 16, 22), "First shim BD of MM2S r (row 0: the x BDs first, then W).")
-    n.add("SHIM_BD_Y", 11, "First shim BD of y.")
-    n.add("SHIM_BD_XH", 27, "Shim BD of [x | h'].")
-    n.add("MAX_SEGS", 5, "Most segments in a call (the BDs of a channel, less the x BDs).")
+    n.add("PKT_X", 0, "Packet id of the x broadcast (shim MM2S SHIM_X to all cores of the column).")
+    n.add("PKT_W", (1, 2, 3, 4), "Packet id of the W of row r (shim MM2S r to mem to core r).")
+    n.add("PKT_XH", 6, "Packet id of [x | h'] (core 0_0 stream to shim 0 S2MM SHIM_XH).")
+    n.add("PKT_Y", (8, 9, 10, 11), "Packet id of the y of row r (core r to mem). Packets share the 4 south links.")
+    # BDs 0..15: MM2S 0, 1 and S2MM 0; BDs 16..31: MM2S 2, 3 and S2MM 1 (AIE4 spec S0512).
+    n.add("SHIM_BD_X", 0, "First shim BD of the x slot (at most 4 BDs).")
+    n.add("SHIM_BD_DEPTH", 2, "BDs in rotation (and in the queue) per W and y channel. 3 and 4 hang at large shapes.")
+    n.add("SHIM_BD_W", (4, 8, 16, 20), "First shim BD of the W of MM2S r (SHIM_BD_DEPTH BDs).")
+    n.add("SHIM_BD_Y", 12, "First shim BD of y (SHIM_BD_DEPTH BDs).")
+    n.add("SHIM_BD_XH", 28, "Shim BD of [x | h'].")
+    # make trace: the call of the design's own sequence (host/trace_mvm.cpp)
+    n.add("TRACE_M", 8192, "M of the traced call (plain mode).")
+    n.add("TRACE_K", n.X_K, "K of the traced call (plain mode).")
     return n
 
 
-def design(n):
-    sm_ty = vector(n.SM_WORDS, np.int32)
-    x_ty = vector(n.X_WORDS, np.int32)
-    y_ty = vector(n.Y_WORDS, np.int32)
-    rtp_ty = vector(n.RTP_LEN, np.int32)
-    pick_ty = vector(n.PICK_LANES * n.PICK_LANES // 2, np.int32)
-    pp_ty = vector(n.PP_LEN, np.int32)
-    chunk_ty = vector(n.ROWS * n.CHUNK_WORDS, np.int32)
-    mt_y_ty = vector(n.ROWS * n.Y_WORDS, np.int32)
-    xh_ty = vector(n.XH_WORDS, np.int32)
+def bd(buf, length, acq, rel, nxt, offset=0, value_to_acquire=1, value_to_release=1, packet=None):
+    """One BD: acquire `acq`, move `length` elements of `buf` from `offset`,
+    release `rel`, then go to block `nxt`. packet = (type, id): an MM2S BD
+    sends one packet."""
+    use_lock(acq, LockAction.AcquireGreaterEqual, value=value_to_acquire)
+    dma_bd(buf, offset=offset, transfer_len=length, packet=packet)
+    use_lock(rel, LockAction.Release, value=value_to_release)
+    next_bd(nxt)
 
-    def core_tile(ct, c, r, mvm, zero_int32, make_pick):
-        """Core r of column c: L1 buffers, locks, the core body and its DMA."""
-        tag = f"{c}_{r}"
-        sends_xh = c == 0 and r == 0
-        sm = [buffer(ct, sm_ty, name=f"mv_sm{i}_{tag}", mem_bank=1 + i) for i in range(2)]
-        xl = buffer(ct, x_ty, name=f"mv_x_{tag}", mem_bank=3)
-        y = buffer(ct, y_ty, name=f"mv_y_{tag}", mem_bank=3)
-        pick = buffer(ct, pick_ty, name=f"mv_pick_{tag}", mem_bank=3)
-        rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, r))
-        pp = buffer(ct, pp_ty, name=f"mv_pp_{tag}")
 
-        w_prod = lock(ct, lock_id=LOCK_W_PROD, init=2)
-        w_cons = lock(ct, lock_id=LOCK_W_CONS, init=0)
-        x_prod = lock(ct, lock_id=LOCK_X_PROD, init=1)
-        x_cons = lock(ct, lock_id=LOCK_X_CONS, init=0)
-        y_prod = lock(ct, lock_id=LOCK_Y_PROD, init=1)
-        y_cons = lock(ct, lock_id=LOCK_Y_CONS, init=0)
-        if sends_xh:
-            xh_prod = lock(ct, lock_id=LOCK_XH_PROD, init=0)
-            xh_cons = lock(ct, lock_id=LOCK_XH_CONS, init=0)
-        rtp_lock = lock(ct, init=0, sym_name=core_name(n.RTP_LOCK_NAME, c, r))
+def chain(block, at, direction, channel, bds):
+    """A channel: dma_start in block[at], then one block a BD (args of bd()
+    without nxt). The last BD goes to the first BD. Gives the next free block.
+    block[0] is the entry block (the first channel: at = 0)."""
+    first = at + 1
+    if at == 0:
+        dma_start(direction, channel, dest=block[first], chain=block[first + len(bds)])
+    else:
+        with block[at]:
+            dma_start(direction, channel, dest=block[first], chain=block[first + len(bds)])
+    for i, args in enumerate(bds):
+        with block[first + i]:
+            bd(*args[:4], block[first + i + 1 if i + 1 < len(bds) else first], **args[4])
+    return first + len(bds)
 
-        @core(ct, stack_size=STACK_BYTES)
-        def _():
-            zero_int32(pp, n.PP_LEN)  # one time: the BD chains start at slot 0
-            make_pick(pick)
-            for _ in range_(sys.maxsize):  # one iteration a launch
-                acquire(rtp_lock)
-                mvm(sm[0], sm[1], xl, y, rtp, pick, pp, constant(int(sends_xh)),
-                    *[constant(CORE_LOCK_BASE + i) for i in
-                      (LOCK_W_PROD, LOCK_W_CONS, LOCK_X_PROD, LOCK_X_CONS,
-                       LOCK_Y_PROD, LOCK_Y_CONS, LOCK_XH_CONS)])
 
-        # Core 0_0: [x | h'] (the front of its x slot) one time, before its y
-        xh = [Bd(xl, xh_cons, xh_prod, length=n.XH_WORDS)] if sends_xh else []
+def design(n, trace_size=0):
+    chunk_bytes = 4 * n.CHUNK_WORDS
+    pick_len = n.PICK_LANES * n.PICK_LANES
 
-        @mem(ct)
-        def _(block):
-            dma_chains(block, [
-                Chain(DMAChannelDir.S2MM, CT_S2MM_W,
-                      [Bd(xl, x_prod, x_cons)] + [Bd(b, w_prod, w_cons) for b in sm], loop_from=1),
-                Chain(DMAChannelDir.MM2S, CT_MM2S_Y, xh + [Bd(y, y_cons, y_prod)], loop_from=len(xh)),
-            ])
-
-    def mem_tile(mt, c):
-        """The mem tile of column c: the x slot and W to the cores, y (and
-        [x | h'] on column 0) from the cores."""
-        rows = range(n.ROWS)
-        bufs = range(MT_W_BUFS)
-        cw = n.CHUNK_WORDS
-        mt_w = [buffer(mt, chunk_ty, name=f"mv_mt_w{i}_{c}") for i in bufs]
-        mt_x = buffer(mt, x_ty, name=f"mv_mt_x_{c}")
-        mt_y = [buffer(mt, mt_y_ty, name=f"mv_mt_y{i}_{c}") for i in range(2)]
-        # A W buffer has two readers (s | m and q): its free is 2.
-        w_free = [[lock(mt, init=2) for _ in bufs] for _ in rows]
-        w_full = [[lock(mt, init=0) for _ in bufs] for _ in rows]
-        y_free = [[lock(mt, init=1) for _ in range(2)] for _ in rows]
-        y_full = [[lock(mt, init=0) for _ in range(2)] for _ in rows]
-        x_free = lock(mt, init=n.ROWS)  # one reader for each row
-        x_full = lock(mt, init=0)
-        if c == 0:
-            mt_xh = buffer(mt, xh_ty, name=f"mv_mt_xh_{c}")
-            xh_free = lock(mt, init=1)
-            xh_full = lock(mt, init=0, sym_name=n.MT_XH_FULL_NAME)
-
-        chains = []
-        for r in rows:
-            ring = [Bd(mt_w[i], w_free[r][i], w_full[r][i], release_count=2, acquire_count=2,
-                       offset=r * cw, length=cw) for i in bufs]
-            if r == 0:
-                x_in = [Bd(mt_x, x_free, x_full, release_count=n.ROWS, acquire_count=n.ROWS)]
-                chains.append(Chain(DMAChannelDir.S2MM, MT_S2MM_W[r], x_in + ring, loop_from=1))
-            else:
-                chains.append(Chain(DMAChannelDir.S2MM, MT_S2MM_W[r], ring))
-        for r in rows:
-            y_ring = [Bd(mt_y[i], y_free[r][i], y_full[r][i], offset=r * n.Y_WORDS, length=n.Y_WORDS)
-                      for i in range(2)]
-            xh_in = [Bd(mt_xh, xh_free, xh_full)] if c == 0 and r == 0 else []
-            chains.append(Chain(DMAChannelDir.S2MM, MT_S2MM_Y[r], xh_in + y_ring, loop_from=len(xh_in)))
-        for r in rows:
-            sm_ring = [Bd(mt_w[i], w_full[r][i], w_free[r][i], offset=r * cw, length=n.SM_WORDS) for i in bufs]
-            chains.append(Chain(DMAChannelDir.MM2S, MT_MM2S_SM + r,
-                                [Bd(mt_x, x_full, x_free)] + sm_ring, loop_from=1))
-            chains.append(Chain(DMAChannelDir.MM2S, MT_MM2S_Q + r,
-                                [Bd(mt_w[i], w_full[r][i], w_free[r][i], offset=r * cw + n.SM_WORDS,
-                                    length=n.Q_WORDS) for i in bufs]))
-        chains.append(Chain(DMAChannelDir.MM2S, MT_MM2S_Y,
-                            [Bd(mt_y[i], y_full[r][i], y_free[r][i], offset=r * n.Y_WORDS, length=n.Y_WORDS)
-                             for i in range(2) for r in rows]))
-        if c == 0:
-            # full >= 2: the write of the core and the release of the norm sequence
-            chains.append(Chain(DMAChannelDir.MM2S, MT_MM2S_XH,
-                                [Bd(mt_xh, xh_full, xh_free, acquire_count=2)]))
-
-        @memtile_dma(mt)
-        def _(block):
-            dma_chains(block, chains)
+    w_ty = np.ndarray[(chunk_bytes,), U8]
+    x_ty = np.ndarray[(n.X_LEN,), BF16]
+    y_ty = np.ndarray[(n.Y_LEN,), BF16]
+    pick_ty = np.ndarray[(pick_len,), BF16]
+    rtp_ty = np.ndarray[(n.RTP_LEN,), I32]
+    pp_ty = np.ndarray[(n.PP_LEN,), I32]
+    mt_y_ty = np.ndarray[(n.ROWS * n.Y_LEN,), BF16]     # one y panel of each core
+    mt_w_ty = np.ndarray[(n.ROWS * chunk_bytes,), U8]   # one W chunk of each row
 
     @device(AIEDevice.npu3)
     def _():
         obj = f"{n.PROGRAM}.o"
-        mvm = external_func("mvm_core", inputs=[sm_ty, sm_ty, x_ty, y_ty, rtp_ty, pick_ty, pp_ty] + [np.int32] * 8,
+        mvm = external_func("mvm_core", inputs=[w_ty, w_ty, x_ty, y_ty, rtp_ty, pick_ty, pp_ty] + [np.int32] * 5,
                             link_with=obj)
         zero_int32 = external_func("zero_int32", inputs=[pp_ty, np.int32], link_with=obj)
         make_pick = external_func("make_pick", inputs=[pick_ty], link_with=obj)
@@ -306,39 +260,175 @@ def design(n):
         mems = [tile(c, 1) for c in range(n.COLS)]
         cores = [[tile(c, FIRST_ROW + r) for r in range(n.ROWS)] for c in range(n.COLS)]
 
-        # The task-complete tokens of each column go to the controller of
-        # column 0 (packet id = column), on the two Control32 channels (shim
-        # BDs 16..31 report on channel 1). Make all token flows before the
-        # launch routes: when they are mixed, the router finds no routing.
+        # The task-complete tokens of column c go to the controller of column c
+        # (uC 2c; packet id = column), on the two Control32 channels (shim BDs
+        # 16..31 report on channel 1). make trace: all go to column 0, because the
+        # aiecc sequence waits on uC 0 only. Make all token flows before the launch
+        # routes: when they are mixed, the router finds no routing.
         for c, shim in enumerate(shims):
             shim.attributes["controller_id"] = AttrBuilder.get("PacketInfoAttr")([0, c])
         for c, shim in enumerate(shims):
+            dest = shims[0] if trace_size else shim
             for channel in (0, 1):
                 packetflow(c, shim, WireBundle.Control32, channel,
-                           [{"dest": shims[0], "port": WireBundle.Controller32, "channel": 0}])
-        for c in range(n.COLS):
-            launch_routes(shims[c], mems[c], cores[c], c)
+                           [{"dest": dest, "port": WireBundle.Controller32, "channel": 0}])
+        if not trace_size:  # the trace build runs with plain XRT: no launch library
+            for c in range(n.COLS):
+                launch_routes(shims[c], mems[c], cores[c], c)
 
         for c in range(n.COLS):
-            for r in range(n.ROWS):
-                core_tile(cores[c][r], c, r, mvm, zero_int32, make_pick)
-            mem_tile(mems[c], c)
-
+            # ---- Core r of column c ----
             for r in range(n.ROWS):
                 ct = cores[c][r]
-                dma_flow(shims[c], r, mems[c], MT_S2MM_W[r])
-                dma_flow(mems[c], MT_MM2S_SM + r, ct, CT_S2MM_W)
-                flow(mems[c], WireBundle.DMA, MT_MM2S_Q + r, ct, WireBundle.Core, n.Q_STREAM)
-                dma_flow(ct, CT_MM2S_Y, mems[c], MT_S2MM_Y[r])
-            dma_flow(mems[c], MT_MM2S_Y, shims[c], n.SHIM_Y)
-            if c == 0:
-                dma_flow(mems[c], MT_MM2S_XH, shims[c], n.SHIM_XH)
+                tag = f"{c}_{r}"
+                w = [buffer(ct, w_ty, name=f"mv_w{i}_{tag}", mem_bank=1 + i) for i in range(2)]
+                xl = buffer(ct, x_ty, name=f"mv_x_{tag}", mem_bank=3)
+                y = buffer(ct, y_ty, name=f"mv_y_{tag}", mem_bank=3)
+                pick = buffer(ct, pick_ty, name=f"mv_pick_{tag}", mem_bank=3)
+                rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, r))
+                pp = buffer(ct, pp_ty, name=f"mv_pp_{tag}")
 
-        # The host makes the sequence (host/mvm_seq.hpp). With no sequence,
-        # aiebu-asm crashes on the full ELF of aiecc (not used): an empty one.
-        @runtime_sequence(vector(1, np.int32))
-        def _(_unused):
-            pass
+                w_prod = lock(ct, lock_id=LOCK_W_PROD, init=2)
+                w_cons = lock(ct, lock_id=LOCK_W_CONS, init=0)
+                x_prod = lock(ct, lock_id=LOCK_X_PROD, init=1)
+                x_cons = lock(ct, lock_id=LOCK_X_CONS, init=0)
+                y_prod = lock(ct, lock_id=LOCK_Y_PROD, init=1)
+                y_cons = lock(ct, lock_id=LOCK_Y_CONS, init=0)
+
+                @core(ct, stack_size=STACK_BYTES)
+                def _():
+                    zero_int32(pp, n.PP_LEN)  # one time: the BD chains start at slot 0
+                    make_pick(pick)
+                    for _ in range_(sys.maxsize):  # one iteration a launch: x starts it (the RTP word is there)
+                        use_lock(x_cons, LockAction.AcquireGreaterEqual, value=1)
+                        mvm(w[0], w[1], xl, y, rtp, pick, pp,
+                            *[constant(CORE_LOCK_BASE + i) for i in
+                              (LOCK_W_PROD, LOCK_W_CONS, LOCK_X_PROD, LOCK_Y_PROD, LOCK_Y_CONS)])
+
+                # S2MM CT_S2MM_X: the x slot, one time a launch. S2MM CT_S2MM_W: w0, w1, w0, ...
+                # MM2S CT_MM2S_Y: y, y, ...
+                @mem(ct)
+                def _(block):
+                    at = chain(block, 0, DMAChannelDir.S2MM, CT_S2MM_X, [(xl, n.X_LEN, x_prod, x_cons, {})])
+                    at = chain(block, at, DMAChannelDir.S2MM, CT_S2MM_W,
+                               [(w[i], chunk_bytes, w_prod, w_cons, {}) for i in range(2)])
+                    at = chain(block, at, DMAChannelDir.MM2S, CT_MM2S_Y,
+                               [(y, n.Y_LEN, y_cons, y_prod, {"packet": (0, n.PKT_Y[r])})])
+                    with block[at]:
+                        EndOp()
+
+            # ---- The mem tile of column c ----
+            mt = mems[c]
+            rows = range(n.ROWS)
+            mt_y = [buffer(mt, mt_y_ty, name=f"mv_mt_y{i}_{c}") for i in range(2)]
+            y_free = [[lock(mt, lock_id=MT_LOCK_Y_FREE + 2 * r + i, init=1) for i in range(2)] for r in rows]
+            y_full = [[lock(mt, lock_id=MT_LOCK_Y_FULL + 2 * r + i, init=0) for i in range(2)] for r in rows]
+            mt_w = [buffer(mt, mt_w_ty, name=f"mv_mt_w{i}_{c}") for i in range(2)]
+            w_free = [[lock(mt, lock_id=MT_LOCK_W_FREE + 2 * r + i, init=1) for i in range(2)] for r in rows]
+            w_full = [[lock(mt, lock_id=MT_LOCK_W_FULL + 2 * r + i, init=0) for i in range(2)] for r in rows]
+
+            # S2MM MT_S2MM_W[r] / MM2S MT_MM2S_W[r]: the W chunk of row r in mt_w0, mt_w1, ...
+            # S2MM MT_S2MM_Y[r]: y slice r of mt_y0, mt_y1, ...
+            # MM2S MT_MM2S_Y: y of core 0..3 of mt_y0, then of mt_y1, ...
+            @memtile_dma(mt)
+            def _(block):
+                at = 0
+                for r in rows:
+                    at = chain(block, at, DMAChannelDir.S2MM, MT_S2MM_W[r],
+                               [(mt_w[i], chunk_bytes, w_free[r][i], w_full[r][i], {"offset": r * chunk_bytes})
+                                for i in range(2)])
+                    at = chain(block, at, DMAChannelDir.MM2S, MT_MM2S_W[r],
+                               [(mt_w[i], chunk_bytes, w_full[r][i], w_free[r][i], {"offset": r * chunk_bytes})
+                                for i in range(2)])
+                for r in rows:
+                    at = chain(block, at, DMAChannelDir.S2MM, MT_S2MM_Y[r],
+                               [(mt_y[i], n.Y_LEN, y_free[r][i], y_full[r][i], {"offset": r * n.Y_LEN})
+                                for i in range(2)])
+                at = chain(block, at, DMAChannelDir.MM2S, MT_MM2S_Y,
+                           [(mt_y[i], n.Y_LEN, y_full[r][i], y_free[r][i], {"offset": r * n.Y_LEN})
+                            for i in range(2) for r in rows])
+                with block[at]:
+                    EndOp()
+
+            # ---- Flows of column c ----
+            packetflow(n.PKT_X, shims[c], WireBundle.DMA, n.SHIM_X,
+                       [{"dest": ct, "port": WireBundle.DMA, "channel": CT_S2MM_X} for ct in cores[c]])
+            for r in rows:
+                ct = cores[c][r]
+                packetflow(n.PKT_W[r], shims[c], WireBundle.DMA, r,
+                           [{"dest": mt, "port": WireBundle.DMA, "channel": MT_S2MM_W[r]}])
+                flow(mt, WireBundle.DMA, MT_MM2S_W[r], ct, WireBundle.DMA, CT_S2MM_W)
+                packetflow(n.PKT_Y[r], ct, WireBundle.DMA, CT_MM2S_Y,
+                           [{"dest": mt, "port": WireBundle.DMA, "channel": MT_S2MM_Y[r]}])
+            flow(mt, WireBundle.DMA, MT_MM2S_Y, shims[c], WireBundle.DMA, n.SHIM_Y)
+            if c == 0:
+                packetflow(n.PKT_XH, cores[0][0], WireBundle.Core, CT_STREAM_XH,
+                           [{"dest": shims[0], "port": WireBundle.DMA, "channel": n.SHIM_XH}])
+
+        if not trace_size:
+            # The host makes the sequence (host/mvm_seq.hpp). With no sequence,
+            # aiebu-asm crashes on the full ELF of aiecc (not used): an empty one.
+            @runtime_sequence(np.ndarray[(1,), I32])
+            def sequence(_unused):
+                pass
+            return
+
+        # ---- make trace: the units, and one plain call (a copy of host/mvm_seq.hpp) ----
+        from design.common import trace_api as ptrace  # NPU_Visualization (trace.mk sets PYTHONPATH)
+        # Column 0 only (9 units, ids 12..20): the design uses ids 0..11, 32 ids in all.
+        traces = ptrace.add_traces(trace_size, cores=cores[0], memtiles=mems[:1],
+                                   memtile_channel=(MT_S2MM_W[0], MT_MM2S_W[0]), first_packet_id=12)
+        M, K = n.TRACE_M, n.TRACE_K
+        chunks = K // n.CHUNK_K
+        panel_words = chunks * n.CHUNK_WORDS
+        total = M // (n.PANEL_ROWS * n.ROWS)  # rounds; round g goes to column g % COLS
+        reps, pad_len = n.X_LEN // K, n.X_LEN % K  # x copies in the slot, then padding to fill it
+        for c in range(n.COLS):
+            for r in rows:
+                shim_dma_allocation(f"mv_shim_mm2s{r}_{c}", shims[c], DMAChannelDir.MM2S, r)
+            shim_dma_allocation(f"mv_shim_s2mm_y_{c}", shims[c], DMAChannelDir.S2MM, n.SHIM_Y)
+
+        @runtime_sequence(np.ndarray[(K,), BF16], np.ndarray[(M // n.PANEL_ROWS * panel_words,), I32],
+                          np.ndarray[(M * n.Y_LEN // n.PANEL_ROWS,), BF16])
+        def sequence(x, w, y):
+            ptrace.start_traces(trace_size, traces)
+            # the packed RTP word of each core, then x to all cores of the column (x starts the cores)
+            for c in range(n.COLS):
+                for r in rows:
+                    npu_rtp_write(core_name(n.RTP_BUF_NAME, c, r), n.RTP_IDX_PARAMS,
+                                  chunks | (total // n.COLS + (total % n.COLS > c)) << n.RTP_PANELS_OFFSET)
+                ch = f"mv_shim_mm2s0_{c}"
+                pkt = (0, n.PKT_X)
+                npu_dma_memcpy_nd(metadata=ch, bd_id=n.SHIM_BD_X, mem=x, sizes=[1, 1, reps, K],
+                                  strides=[0, 0, 0, 1], packet=pkt)
+                if pad_len:
+                    npu_dma_memcpy_nd(metadata=ch, bd_id=n.SHIM_BD_X + 1, mem=x, sizes=[1, 1, 1, pad_len],
+                                      packet=pkt)
+            # Per round: one W BD a row (one panel, one packet, no token), then one y BD (ROWS panels, with a token).
+            # SHIM_BD_DEPTH BDs in rotation: the y token of round g - SHIM_BD_DEPTH frees the BD ids of round g.
+            dep = n.SHIM_BD_DEPTH
+            y_ch = [f"mv_shim_s2mm_y_{c}" for c in range(n.COLS)]
+            w_ch = [[f"mv_shim_mm2s{r}_{c}" for r in rows] for c in range(n.COLS)]
+            y_q, y_pp = [0] * n.COLS, [0] * n.COLS
+            w_pp = [[0] * n.ROWS for _ in range(n.COLS)]
+            for g in range(total):
+                c = g % n.COLS
+                if y_q[c] == dep:
+                    npu_dma_wait(y_ch[c])
+                    y_q[c] -= 1
+                for r in rows:
+                    npu_dma_memcpy_nd(metadata=w_ch[c][r], bd_id=n.SHIM_BD_W[r] + w_pp[c][r], mem=w,
+                                      offsets=[0, 0, 0, (g * n.ROWS + r) * panel_words],
+                                      sizes=[1, 1, 1, panel_words], packet=(0, n.PKT_W[r]))
+                    w_pp[c][r] = (w_pp[c][r] + 1) % dep
+                npu_dma_memcpy_nd(metadata=y_ch[c], bd_id=n.SHIM_BD_Y + y_pp[c], mem=y,
+                                  offsets=[0, 0, 0, g * n.ROWS * n.Y_LEN],
+                                  sizes=[1, 1, 1, n.ROWS * n.Y_LEN], issue_token=True)
+                y_q[c] += 1
+                y_pp[c] = (y_pp[c] + 1) % dep
+            for c in range(n.COLS):
+                for _ in range(y_q[c]):
+                    npu_dma_wait(y_ch[c])
 
 
 def main(program="mvm"):
@@ -347,13 +437,14 @@ def main(program="mvm"):
                     default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "config.toml"),
                     help="the model config (TOML); default mvm/config.toml")
     ap.add_argument("--header", metavar="PATH", help="write mvm_params.hpp to PATH, not the design")
+    ap.add_argument("--trace-size", type=int, default=0, help="trace buffer bytes (make trace); 0: no trace")
     args = ap.parse_args()
     numbers = make_numbers(args.config, program)
     if args.header:
         numbers.write_header(args.header)
     else:
         with mlir_mod_ctx() as ctx:
-            design(numbers)
+            design(numbers, args.trace_size)
             res = ctx.module.operation.verify()
             if res is not True:
                 sys.exit(f"verify: {res}")

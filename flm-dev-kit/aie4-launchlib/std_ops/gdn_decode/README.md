@@ -1,6 +1,6 @@
-# gdn_decode — a linear-attention layer's middle for one decode token, 12 cores
+# gdn_decode — a linear-attention layer's middle for one decode token, one v head per core step, 12 cores
 
-One call replaces conv1d (L = 1), the gated delta rule and the gated norm:
+One call replaces conv1d (L = 1), the a | b projection, the gated delta rule and the gated norm:
 
 ```
 conv     = silu(conv1d([conv_state; qkv_raw]))     conv_state <- its last 3 rows   (per head's q, k, v channels)
@@ -10,75 +10,98 @@ w = S^T k, z = S^T q, u = beta v - (beta decay) w,  o = decay z + (k . q) u,  S'
 y        = bf16(rmsnorm_128(o) ssm_norm silu(z_gate))
 ```
 
-Arithmetic: the conv1d app's (fp32 conv, VEXP2 SiLU), decode_block's `gdn.cc` /
-`gdn_stream.hpp` streaming step (loops pipelined, not unrolled: 5.5 KB of
-program) and `ab_finish`, the rms app's gated norm. Model: `cpux::conv1d_silu`,
-`decay_beta`, `gdn_recurrence(scaled = false)`, `gated_norm`, and the a | b
-projection in the test with the D of the config (`cpux::alpha_beta` has D = 2048).
+The engine calls this op. The old C-kernel op of the same math is in `../deprecated/gdn_decode_old/` (the math file
+`COMPUTE_FLOW.html` is there too). Agent notes, tries and numbers: [NOTES.md](NOTES.md).
 
 ## Floorplan
 
-Core r of column c takes v heads 12c + r + 4i, i < nh (nh = 3, 3, 2). Quad i
-of a column = heads 12c + 4i .. +3; pair p (cores 2p, 2p+1) has heads
-12c + 4i + 2p, +1, which share q, k head g. A column's channels (its 2nh q, k
-heads, 4nh v heads) are read once and gathered per pair in the mem tile.
+The unit of work is 1 v head. In round i, core r of column c does the v head
+`12i + 4c + r`, `i < COL_NH[c]` (COL_NH = 3, 3, 2). Two v heads share one q, k head
+(QK_REP = 2): the pair p of a column (cores 2p, 2p + 1) has one. The header of
+`iron/gdn_decode_design.py` has the full channel map and the lock scheme.
 
 ```
-shim MM2S 1 --> q|k rows (raw, state 0..2, w 0..3) of the column; core 1's ab_w, state --> mem S2MM 1
-shim MM2S 2 --> v rows (raw, state 0..2, w 0..3, z); x, ssm_norm; core 2's ab_w, state  --> mem S2MM 4
-mem MM2S 2 / 3 (pair 0 / 1) --> x, ssm_norm, the pair's q|k and v rows per quad --> cores' S2MM 1
-shim MM2S 0 / 3 --> core 0 / 3 S2MM 0;  mem MM2S 0 / 1 --> core 1 / 2 S2MM 0: ab_w once, state slabs (ring of 3)
-core r stream --> per head 4 S' slabs, then a tail: y, its conv state share --> mem S2MM 2, 3, 6, 7
-      (even core: the pair's q|k channels, odd core: the pair's v channels, 3 rows x 256)
-mem MM2S 9 --> per quad slab j of cores 0..3 in turn (heads h..h+3: one run of S) --> shim S2MM 1
-mem MM2S 4 --> per quad y of cores 0..3, then the conv state shares --> shim S2MM 0
+shim MM2S 0 --> mem S2MM 0: q|k rows (raw, state, w) of all rounds -> area A_QK; ab, S of core 0
+shim MM2S 1 --> mem S2MM 1: v rows (raw | z, state, w) of all rounds -> area A_V; ab, S of core 1
+shim MM2S 2 --> mem S2MM 4: ab, S of core 2
+shim MM2S 3 --> mem S2MM 5: stage 0 (x, ssm_norm, A | dt_bias); ab, S of core 3
+mem MM2S r  --> core r S2MM 0: per head the S (4 slabs), then the head input (q|k set, v set + z, ab)
+mem MM2S 5  --> all cores S2MM 1: stage 0
+core r stream --> mem S2MM 2, 3, 6, 7: per head S' (4 slabs), then a tail (y, new conv state of the q|k and v set);
+      S' of all its heads into a buffer of the core, the tails into a buffer of the pair (write-behind)
+mem MM2S 4 / 9 (pair 0 / 1) --> shim S2MM 0 / 1: per round S' of the 2 heads of the pair (128 KB in a row in DDR);
+      when all tails are in: y, the q|k state (even core), the v state (both cores)
 ```
 
-The conv state is read by the column loaders at the start and written by
-the tails after: a column only touches its own channels. Shim BDs: 29 per
-column (16 + 13 per bank pair); a mem tile channel takes 16 BDs at most, so
-S' and the tails leave on separate channels.
+One shim BD a part for all rounds of a column (17 inputs + 8 outputs = 25 a column, 75 a launch), all queued at
+the start; the sequence waits only on the 2 output tokens of each column. A column's actions run on its own uC
+(`seq.uc(per_column)`: the tokens of shim c go to its own controller). The core never waits for its output: S' goes
+into a mem tile buffer (3 MiB; the op uses ~1.7 MB a column). The q|k and v areas have 4 readers (the 4 cores); the
+design header explains why a reader cannot take the token of a slower reader (the S BD is the first of a reader's launch).
+The last stream word of a launch has TLAST (`put_last_word`): the next program needs it (NOTES.md section 7).
 
 ## Interface
 
 `host/gdn_decode_seq.hpp`:
 
 ```cpp
-void gdn_decode::pack_ab_w(uint32_t *dst, const uint16_t *alpha, const uint16_t *beta, const float *A, const float *dt_bias);
-void gdn_decode::sequence_fused(npu_utils::npu_sequence &seq, Bind qkv_raw, Bind conv_w, Bind conv_state, Bind x, Bind ab_w,
-                                Bind S, Bind z, Bind ssm_norm, Bind y);
+void gdn_decode::pack_ab_w(uint32_t *ab_w, const uint16_t *alpha, const uint16_t *beta,
+                           const float *A, const float *dt_bias);
+void gdn_decode::sequence_fused(npu_utils::npu_sequence &seq, Bind qkvz, Bind conv_w, Bind conv_state,
+                                Bind x, Bind ab_w, Bind S, Bind ssm_norm, Bind y);
+struct gdn_decode::metadata;   // the same arguments; program "gdn_decode/gdn_decode"
 ```
 
 | Bind | layout |
 |---|---|
-| qkv_raw | `[8192]` bf16, the qkv projection's row |
-| conv_w | `[4][8192]` bf16, `ssm_conv1d.weight` as q4nx stores it |
-| conv_state | `[3][8192]` bf16 ("conv" cache), in place |
-| x | `[2048]` bf16, the input norm row |
-| ab_w | `[32][2064]` words from `pack_ab_w` (q4nx's alpha / beta `[2048][32]` bf16, A, dt_bias); gdn_prefill reads A, dt_bias from it too |
-| S | `[32][4][128 k][32 v]` fp32 (`gdn_state_at`), in place |
-| z | `[4096]` bf16, the z projection's row |
-| ssm_norm | `[128]` bf16, as q4nx stores it |
-| y | `[4096]` bf16, out_proj's input |
+| qkvz | bf16: the qkv projection's row (`ROW_LEN` = 2 QK_HEADS DK + V_HEADS DV = 8192 at the model), then z (V_HEADS DV) at `Z_OFFSET` (config.toml, 10240) |
+| conv_w | `[TAPS][ROW_LEN]` bf16, `ssm_conv1d.weight` as q4nx stores it |
+| conv_state | `[TAPS - 1][ROW_LEN]` bf16, in place |
+| x | `[D]` bf16, the input norm row |
+| ab_w | `[V_HEADS][ABW_WORDS]` words from `pack_ab_w` (q4nx's alpha / beta `[D][V_HEADS]` bf16, A, dt_bias); gdn_prefill reads A, dt_bias from it too |
+| S | `[V_HEADS][4][128 k][32 v]` fp32, in place |
+| ssm_norm | `[DV]` bf16 |
+| y | `[V_HEADS DV]` bf16, out_proj's input |
 
-A kernel takes at most 6 arguments (aiebu patches only 0..6): the Binds must
-share BOs (the test uses 3: activations, weights, cache).
+z sits in `qkvz` so that one shim BD reads v and z. The engine arena (`activations`) keeps the parts "qkv" and "z" 4 KiB
+aligned in reserve order, so z is `Z_OFFSET` bf16 after qkv there (ATT_QKV 9216 padded to 10240). The op runs as a
+`rerun` (`meta->rerun = true`: no once-only BD). A kernel takes at most 6 buffer arguments: the Binds share BOs.
 
-## Measured (2026-10-29, `make run_gdn_decode`, 3 runs)
+## Build and test
 
-Random inputs against the CPU chain: conv state bit-exact; y rel L2 2.4e-3,
-S rel L2 5.0e-4. Fed the conv the NPU computes (the conv1d app on the same
-inputs), the CPU rule + norm match to y 6.6e-5, S 6.7e-8: the rest is the
-SiLU approximation's 1 ulp in the conv, as with the separate conv1d app.
+```
+make package
+make test      # cold, chain and rerun checks against the CPU, timing (the header of host/test_gdn_decode.cpp); then mvm after the op
+make trace     # build/trace/gdn_decode/{studio.html, summary.txt, funcs.txt}: cores 0_2, 0_3 + the mem tile of column 0
+make dataflow  # build/trace/gdn_decode/dataflow.html (no run)
+# other shapes (V_HEADS 12, 24, 36, 48; QK_HEADS = V_HEADS / 2; Z_OFFSET 12288 at 48): a folder with gdn_decode.toml (the config),
+# conv1d.toml and conv1d/ (a copy of conv1d/build); the test maps the 35B data to the heads h % 32
+make test CONFIG=/abs/dir/gdn_decode.toml OP_BLD=/abs/dir/gdn_decode
+```
 
-| | us / call (runlist of 16, best) |
-|---|---:|
-| fused (this app) | 54.3 - 54.4 |
-| before: conv1d (29) + gdn_decode (54) + gated norm, three calls | ~83 + the norm's call |
+`iron/gdn_decode_design.py --trace-size N` makes the traced build: no launch routes, all tokens to column 0
+(the aiecc sequence waits on uC 0), and one launch (a copy of `host/gdn_decode_seq.hpp`: change both together).
+`host/trace_gdn_decode.cpp` runs it with plain XRT against the CPU.
 
-The output BDs are pushed after every column's input BDs (3 us better than
-column by column).
+## Numbers (HW, `make test`; the tables and the tries are in NOTES.md)
 
-## Not done
+`make test` runs 1 cold call (against the CPU), a chain of 101 calls (against the CPU chain), and the timed runlist: 1 cold call +
+100 reruns, once untimed, then from the start state with y poisoned, timed 5 times (its outputs must equal the chain's bit for
+bit). us a call, rerun median of 5 runs of 101 calls; warm = 20 calls without rerun (reset and state load in each call, as the engine).
 
-- 87 shim BDs at ~0.26 us each are now most of a call beside the 4 MB of state.
+| V_HEADS | rerun us (2026-11-09) | warm us |
+|---|---:|---:|
+| 12 | 22.9 | 29.3 |
+| 24 | 39.5 | 45.3 |
+| 32 (the model: 3, 3, 2 rounds a column) | 46.9 (2026-11-12: 47.5; before the work of 11-09: 57.6) | 53.2 (2026-11-12: 53.8) |
+| 36 | 53.7 | 59.6 |
+| 48 | 68.8 | 76.2 |
+
+Accuracy at 32 heads (CPU fp32/fp64 reference): y rel L2 2.41e-03 (cosine 0.9999971), S rel L2
+5.00e-04 (cosine 0.9999999), conv state bit-exact; the 101-call chain: y 2.44e-03, S 1.51e-03.
+
+Bound: DDR. About 4.65 MB a call (S 2 MiB in and out, ab_w 0.26 MB) plus ~11.6 us of launch is 45.6 us at the 137 GB/s of pure reads;
+the call moves 122 - 132 GB/s of mixed traffic. The cores are not the bound (`make trace`: they run 20 - 22k of the 56k cycles of
+the traced launch; the hot loops are at the slot bound).
+
+Limits: QK_REP = 2, V_HEADS 12 to 48. Only the model shape is checked against the CPU.

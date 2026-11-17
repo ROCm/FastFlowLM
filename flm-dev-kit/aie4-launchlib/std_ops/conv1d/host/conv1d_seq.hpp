@@ -9,6 +9,9 @@
 // takes the newest row), state [STATE_ROWS][D] bf16. state_in can be
 // state_out. The numbers come from conv1d_params.hpp.
 //
+// The program has no once-only BD (w goes through the ring of a core in each
+// launch): metadata::rerun can be true. Each launch is the same sequence.
+//
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -23,43 +26,40 @@ namespace conv1d {
 
 using npu_utils::dma_dir;
 
-// Shim BD ids. BDs 0..15 report on Control32 channel 0, BDs 16..31 on
-// channel 1: MM2S 0, 1 and S2MM 0 use bank 0, MM2S 2, 3 and S2MM 1 bank 1.
-inline constexpr uint32_t BD_BANK = 16;
-inline constexpr uint32_t BD_W = 0, BD_STATE_IN = 1, BD_X = 2, BDS_MM2S = 3; // + BDS_MM2S for the 2nd channel
-inline constexpr uint32_t BD_Y = 2 * BDS_MM2S, BD_STATE_OUT = BD_Y + 1;
-
 inline void sequence(npu_utils::npu_sequence &seq, int L, Bind x, Bind w, Bind state_in, Bind y, Bind state_out) {
-  if (L <= 0 || L > MAX_ROWS)
-    throw std::invalid_argument(std::format("conv1d: L {} is not 1..{}", L, MAX_ROWS));
+  // L has no limit of its own. The x and y BDs count the rows in dimension D3, which has no size field
+  // (the 12-bit size fields are D0 .. D2): the BD ends when its buffer length (32 bits) is done.
+  if (L <= 0)
+    throw std::invalid_argument(std::format("conv1d: L {} is not 1 or more", L));
   const uint32_t n = (uint32_t)L;
+  // Each action goes to the uC of its column (uC 2c): the tokens of shim c go to the
+  // controller of column c (conv1d_design.py).
+  seq.uc(cert::UcSplit::per_column);
   for (int c = 0; c < COLS; ++c) {
     const uint32_t W = (uint32_t)COL_WIDTH[c];
+    // The RTP words before the first push: a core reads its word when its w rows are there (no RTP lock).
+    for (int k = 0; k < CORES; ++k)
+      seq.npu_rtp_write(std::format("{}_{}_{}", RTP_BUF_NAME, c, k), RTP_IDX_ROW_COUNT, L);
     for (int k = 0; k < CORES; ++k) {
-      const uint32_t bd = (k / 2) * BD_BANK + (k % 2) * BDS_MM2S, at = (uint32_t)(COL_BASE[c] + k * COL_WIDTH[c]);
+      const uint32_t bd = SHIM_BD_BANK * (k / 2) + SHIM_BDS_MM2S * (k % 2), at = (uint32_t)(COL_BASE[c] + k * COL_WIDTH[c]);
       const npu_utils::shim_channel ch{c, dma_dir::mm2s, SHIM_MM2S_CORE0 + k};
-      shim_copy(seq, ch, bd + BD_W, Dtype::bf16, w, at, {1, 1, TAPS, W}, {0, 0, D, 1});
-      shim_copy(seq, ch, bd + BD_STATE_IN, Dtype::bf16, state_in, at, {1, 1, STATE_ROWS, W}, {0, 0, D, 1});
-      shim_copy(seq, ch, bd + BD_X, Dtype::bf16, x, at, {1, 1, n, W}, {0, 0, D, 1});
+      // w goes in first, as [W / VEC][TAPS][VEC]: TAPS rows of the ring (the kernel copies them)
+      shim_copy(seq, ch, bd + SHIM_BD_W, Dtype::bf16, w, at, {1, W / VEC, TAPS, VEC}, {0, VEC, D, 1});
+      shim_copy(seq, ch, bd + SHIM_BD_STATE_IN, Dtype::bf16, state_in, at, {1, 1, STATE_ROWS, W}, {0, 0, D, 1});
+      shim_copy(seq, ch, bd + SHIM_BD_X, Dtype::bf16, x, at, {n, 1, 1, W}, {D, 0, 0, 1});
     }
-    // The rows of a pair side by side: 2 W channels of each row
-    for (int p = 0; p < CORES / 2; ++p) {
-      const uint32_t bd = p * BD_BANK, at = (uint32_t)(COL_BASE[c] + 2 * p * COL_WIDTH[c]);
-      const npu_utils::shim_channel ch{c, dma_dir::s2mm, SHIM_S2MM_PAIR0 + p};
-      shim_copy(seq, ch, bd + BD_Y, Dtype::bf16, y, at, {1, 1, n, 2 * W}, {0, 0, D, 1});
-      shim_copy(seq, ch, bd + BD_STATE_OUT, Dtype::bf16, state_out, at, {1, 1, STATE_ROWS, 2 * W}, {0, 0, D, 1},
+    // The rows of the 4 cores side by side: one run of CORES W channels a row
+    {
+      const uint32_t at = (uint32_t)COL_BASE[c];
+      const npu_utils::shim_channel ch{c, dma_dir::s2mm, SHIM_S2MM_Y};
+      shim_copy(seq, ch, SHIM_BD_Y, Dtype::bf16, y, at, {n, 1, 1, CORES * W}, {D, 0, 0, 1});
+      shim_copy(seq, ch, SHIM_BD_STATE_OUT, Dtype::bf16, state_out, at, {1, 1, STATE_ROWS, CORES * W}, {0, 0, D, 1},
                 true);
     }
   }
-  // The RTPs after the data BDs: the DDR latency overlaps these writes.
   for (int c = 0; c < COLS; ++c)
-    for (int k = 0; k < CORES; ++k) {
-      seq.npu_rtp_write(std::format("{}_{}_{}", RTP_BUF_NAME, c, k), RTP_IDX_ROW_COUNT, L);
-      seq.set_lock_value(std::format("{}_{}_{}", RTP_LOCK_NAME, c, k), 1);
-    }
-  for (int c = 0; c < COLS; ++c)
-    for (int p = 0; p < CORES / 2; ++p)
-      seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_S2MM_PAIR0 + p});
+    seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_S2MM_Y});
+  seq.uc(cert::UcSplit::uc_0);
 }
 
 /// sequence as an op of an app (program conv1d/conv1d).
