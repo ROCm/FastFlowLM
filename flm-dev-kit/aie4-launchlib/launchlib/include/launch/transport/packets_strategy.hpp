@@ -30,6 +30,8 @@
 // in the runtime sequence).
 // `write_next_pm` sends the PM of the next app, before the runtime sequence;
 // `wait_next_pm` waits for its answers after it.
+// A warm load writes the last 32 B of the PM again after the reset (put_pm_tail):
+// without it, a warm call can hang (HWSCH_FAILURE).
 //
 // ANSWERS. Each stream is acknowledged once and makes ONE answer word. The
 // tiles of a column answer to the trace S2MM channel of the shim of that column
@@ -126,8 +128,26 @@ private:
         pkt::put_block(words, CoreTile::kPmOffset + im.offset, im.words);
   }
 
-  /// The streams of the app, in the order of (column, row): PM images (put_pm),
-  /// DM images, locks, BDs, start queues, then Core_Control = 1. A tile with no
+  /// Warm load (no PM write): write the last 32 B of each PM image again, with the same words.
+  ///
+  /// Found on the NPU (2026-11-17, cause not known): a warm call whose core runs from a PM bank
+  /// that `next_pm` of the call before wrote, with no PM write after the `used_by` reset, can
+  /// stop with HWSCH_FAILURE ("hw uncorrectable error" on the uCs). Pair reproducer: 9/40 hangs.
+  /// One 32 B write inside the code after the reset: 0/40 (first 32 B: 0/40 too). Zeros in the
+  /// PM after the code do not cure it (3/20). Same output, no time cost. Report:
+  /// .github/memory/launch-runtime.md (warm-call hang) and r2/crash/CRASH_REPORT.md §5c.
+  static void put_pm_tail(std::vector<uint32_t> &words, const std::vector<Image> &images) {
+    constexpr size_t kTailWords = 8; // 32 B
+    for (const Image &im : images)
+      if (im.pm) {
+        const size_t n = std::min(kTailWords, im.words.size());
+        pkt::put_block(words, CoreTile::kPmOffset + im.offset + 4 * uint32_t(im.words.size() - n),
+                       std::vector<uint32_t>(im.words.end() - n, im.words.end()));
+      }
+  }
+
+  /// The streams of the app, in the order of (column, row): PM images (put_pm;
+  /// a warm load writes only the PM tail, put_pm_tail), DM images, locks, BDs, start queues, then Core_Control = 1. A tile with no
   /// state to load (only switches) gets no stream; one with state must have routes.
   std::vector<pkt::PacketStream> app_streams(const KernelContext &k) {
     std::vector<std::pair<Tile, std::vector<uint32_t>>> tiles; // the words of each tile
@@ -138,13 +158,15 @@ private:
       const std::vector<Image> &images = core.bank[k.run_bank];
       if (k.load_pm)
         put_pm(words, images);
+      else if (core.program)
+        put_pm_tail(words, images);
       bool has_dm = false;
       for (const Image &im : images)
         if (!im.pm) {
           pkt::put_block(words, im.offset, im.words);
           has_dm = true;
         }
-      if (k.load_pm && !has_dm && core.init.lock.empty() && !core.init.bd.empty())
+      if (core.program && !has_dm && core.init.lock.empty() && !core.init.bd.empty())
         k.fail(std::format("the {} has BDs but no locks or DM: a BD write would follow the PM (see put_pm)",
                            tile.describe()));
       add_init(words, tile, core.init);
