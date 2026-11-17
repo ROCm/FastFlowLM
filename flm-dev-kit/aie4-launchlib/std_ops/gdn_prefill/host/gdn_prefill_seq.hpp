@@ -41,11 +41,12 @@ inline void pass(npu_utils::npu_sequence &seq, int L, int ab_row, Bind qkv, Bind
     // The units CORES m0 .. CORES (m0 + nr) of the column: one run of state.
     shim_linear(seq, {c, dma_dir::mm2s, SHIM_MM2S_S}, SHIM_BD_S, S, CORES * m0 * S_WORDS, CORES * nr * S_WORDS);
     // The pre block (a filler q|k block, a filler v block, A and dt_bias of
-    // each head), then for each round m: q, k of qk head m, v of the v heads
-    // HEAD_STEP m .., a|b.
+    // each head), then for each round m: q, k of its QK_ROUND q, k heads, v of
+    // the v heads HEAD_STEP m .., a|b.
     const npu_utils::shim_channel qk{c, dma_dir::mm2s, SHIM_MM2S_QK};
     shim_linear(seq, qk, SHIM_BD_QK_PRE, qkv, 0, QK_WORDS);
-    shim_copy(seq, qk, SHIM_BD_QK, qkv, m0 * DK / 2, {nr, Lp, 2, DK / 2}, {DK / 2, QKV_ROW_WORDS, QKV_K_OFF, 1});
+    constexpr uint32_t QW = QK_ROUND * DK / 2; // words of the q (or k) heads of a round
+    shim_copy(seq, qk, SHIM_BD_QK, qkv, m0 * QW, {nr, Lp, 2, QW}, {QW, QKV_ROW_WORDS, QKV_K_OFF, 1});
     const npu_utils::shim_channel v{c, dma_dir::mm2s, SHIM_MM2S_V};
     shim_linear(seq, v, SHIM_BD_V_PRE, qkv, 0, V_WORDS);
     shim_copy(seq, v, SHIM_BD_V, qkv, QKV_V_OFF + m0 * HEAD_STEP * DV / 2, {1, nr, Lp, HEAD_STEP * DV / 2},

@@ -16,8 +16,9 @@ The engine calls this op. The old C-kernel op of the same math is in `../depreca
 ## Floorplan
 
 The unit of work is 1 v head. In round i, core r of column c does the v head
-`12i + 4c + r`, `i < COL_NH[c]` (COL_NH = 3, 3, 2). Two v heads share one q, k head
-(QK_REP = 2): the pair p of a column (cores 2p, 2p + 1) has one. The header of
+`12i + 4c + r`, `i < COL_NH[c]` (COL_NH = 3, 3, 2). QK_REP = V_HEADS / QK_HEADS v heads
+share one q, k head: at QK_REP 2 the pair p of a column (cores 2p, 2p + 1) has one, at QK_REP 1 (Qwen3.5-2B, since
+2026-11-16) each core has its own and the pair's output channel also writes back the odd core's q|k conv state. The header of
 `iron/gdn_decode_design.py` has the full channel map and the lock scheme.
 
 ```

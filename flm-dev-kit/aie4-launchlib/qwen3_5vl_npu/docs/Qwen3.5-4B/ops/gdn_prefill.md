@@ -1,5 +1,9 @@
 # Op usage: gdn_prefill
 
+> 2026-11-17: superseded. The engine now runs the shared std_ops ops `gdn_decode` and `gdn_prefill` (both take 1 or 2 v heads
+> a q, k head); `gdn_decode_group` / `gdn_prefill_group` are deleted (git history). Their pages: workflow/plugin/skills/op-catalog/ops/.
+> This page is the record of the workflow run that chose the group ops.
+
 > How the engine calls this op at Qwen3.5-4B's numbers, and how it was tested. Made by the workflow run qwen3_5_4b_r2 (derived from qwen3_5_2b_r2), 2026-11-13.
 
 - Op / program: `gdn_prefill_group/gdn_prefill_group`   (reuse)

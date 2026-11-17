@@ -41,7 +41,7 @@ constexpr int BF16_PER_WORD = 2;
 constexpr int QK_STEP = BF16_PER_WORD * QK_WORDS / T; // bf16 of a token in the q|k part
 constexpr int V_STEP = BF16_PER_WORD * V_WORDS / T;   // bf16 of a token in the v part
 constexpr int AB_STEP = BF16_PER_WORD * AB_WORDS / T; // bf16 of a token in the ab part
-constexpr int K_OFF = DK;                             // bf16 of k in a q|k token
+constexpr int K_OFF = QK_K_OFF;                       // bf16 of k in a q|k token (QK_ROUND q heads, then the k heads)
 constexpr int B_OFF = V_HEADS;                        // bf16 of b in an ab token
 constexpr int ROW = 2 * LANES;                        // fp32 of a result row (64 lanes of an accumulator)
 constexpr float LOG2E = 1.44269504f;
@@ -148,7 +148,8 @@ __attribute__((noinline)) void inv_norms(const bf16 *restrict q, const bf16 *res
 /// (the block is not read there).
 __attribute__((noinline)) void ingest(const uint8_t *restrict in, int t0, int ntok, int h, int vcol,
                                       bf16 *restrict kq, bf16 *restrict vb, float *restrict scr) {
-  const bf16 *q = (const bf16 *)in, *k = q + K_OFF;
+  // the q, k head of this core in the round: the v head of the round (vcol / DV) when the round has 2 (GROUP 1)
+  const bf16 *q = (const bf16 *)in + (QK_ROUND == 2 ? vcol / DV * DK : 0), *k = q + K_OFF;
   const bf16 *v = (const bf16 *)(in + sizeof(int32_t) * V_OFF) + vcol;
   const bf16 *ab = (const bf16 *)(in + sizeof(int32_t) * AB_OFF);
   if (ntok)

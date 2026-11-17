@@ -41,7 +41,11 @@
 
 namespace {
 
-constexpr int H = LIN_V_HEADS, KD = LIN_DK, VD = LIN_DV, KVD = LIN_DK * LIN_DV;
+// The package's shape (its config): H v heads, QKH q, k heads (GROUP = H / QKH v heads a q, k head)
+constexpr int H = gdn_prefill::V_HEADS, QKH = gdn_prefill::QK_HEADS, KD = LIN_DK, VD = LIN_DV, KVD = LIN_DK * LIN_DV;
+constexpr int QKV_ROW = 2 * gdn_prefill::QKV_ROW_WORDS, O_ROW = 2 * gdn_prefill::O_ROW_WORDS; // bf16 of a qkv, o row
+static_assert(gdn_prefill::DK == LIN_DK && gdn_prefill::DV == LIN_DV);
+static_assert(gdn_decode::V_HEADS == H && gdn_decode::D == gdn_prefill::D, "ab_w comes from gdn_decode::pack_ab_w");
 constexpr size_t kStateFloats = (size_t)H * KVD;
 constexpr double kMinCos = 0.99999, kMaxRel = 1e-3;
 
@@ -54,21 +58,21 @@ uint64_t fnv(const void *p, size_t n, uint64_t h = 1469598103934665603ull) {
 double bf(uint16_t x) { return cpux::from_bf16(x); }
 double round_bf16(double x) { return cpux::from_bf16(cpux::to_bf16((float)x)); }
 
-/// The model in fp64: S [H][KD][VD] in place, o [L][LIN_O]. alpha, beta: [L][H] (the bf16 values).
+/// The model in fp64: S [H][KD][VD] in place, o [L][O_ROW]. alpha, beta: [L][H] (the bf16 values).
 void ref64(const uint16_t *qkv, const std::vector<double> &alpha, const std::vector<double> &beta,
            const std::vector<float> &A, const std::vector<float> &dt, int L, std::vector<double> &S,
            std::vector<double> &o) {
   constexpr double q_scale = 0.08837890625; // bf16(1 / sqrt(128))
-  o.assign((size_t)L * LIN_O, 0.0);
+  o.assign((size_t)L * O_ROW, 0.0);
 #pragma omp parallel for num_threads(8) schedule(static)
   for (int h = 0; h < H; ++h) {
-    const int m = h / 2; // q, k head: two v heads each
+    const int m = h / gdn_prefill::GROUP; // q, k head of v head h
     double *st = S.data() + (size_t)h * KVD;
     std::vector<double> q(KD), k(KD), u(VD), sk(VD), out(VD);
     for (int t = 0; t < L; ++t) {
-      const uint16_t *row = qkv + (size_t)t * LIN_QKV;
+      const uint16_t *row = qkv + (size_t)t * QKV_ROW;
       for (int is_k = 0; is_k < 2; ++is_k) {
-        const uint16_t *src = row + is_k * (H / 2) * KD + m * KD;
+        const uint16_t *src = row + is_k * QKH * KD + m * KD;
         double ss = 0;
         for (int i = 0; i < KD; ++i) ss += bf(src[i]) * bf(src[i]);
         const double inv = 1.0 / std::sqrt(ss + 1e-6);
@@ -81,7 +85,7 @@ void ref64(const uint16_t *qkv, const std::vector<double> &alpha, const std::vec
       const double dtv = alpha[(size_t)t * H + h] + dt[h];
       const double sp = dtv > 20 ? dtv : std::log1p(std::exp(dtv));
       const double decay = std::exp((double)A[h] * sp), b = 1.0 / (1.0 + std::exp(-beta[(size_t)t * H + h]));
-      const uint16_t *v = row + H * KD + h * VD;
+      const uint16_t *v = row + 2 * QKH * KD + h * VD;
       std::fill(sk.begin(), sk.end(), 0.0);
       for (int i = 0; i < KD; ++i)
         for (int j = 0; j < VD; ++j) sk[j] += st[i * VD + j] * k[i];
@@ -93,7 +97,7 @@ void ref64(const uint16_t *qkv, const std::vector<double> &alpha, const std::vec
           c = decay * c + k[i] * u[j];
           out[j] += c * q[i];
         }
-      for (int j = 0; j < VD; ++j) o[(size_t)t * LIN_O + h * VD + j] = out[j];
+      for (int j = 0; j < VD; ++j) o[(size_t)t * O_ROW + h * VD + j] = out[j];
     }
   }
 }
@@ -155,7 +159,7 @@ int main(int argc, char **argv) {
     dt[h] = 0.5f * nd(gen);
   }
   {
-    std::vector<uint16_t> zero((size_t)D * H, 0);
+    std::vector<uint16_t> zero((size_t)gdn_decode::D * H, 0);
     gdn_decode::pack_ab_w(abw.map<uint32_t *>(), zero.data(), zero.data(), A.data(), dt.data());
     abw.sync(XCL_BO_SYNC_BO_TO_DEVICE);
   }
@@ -171,9 +175,9 @@ int main(int argc, char **argv) {
         const int L = std::stoi(name);
         const bool slow = name.back() == 's';
         const int Lp = (L + gdn_prefill::T - 1) / gdn_prefill::T * gdn_prefill::T;
-        Case c{L, Lp, xrt::ext::bo{device, (size_t)Lp * LIN_QKV * 2}, xrt::ext::bo{device, (size_t)Lp * 2 * H * 2},
-               xrt::ext::bo{device, kStateFloats * 4}, xrt::ext::bo{device, (size_t)Lp * LIN_O * 2}, {}};
-        for (size_t i = 0; i < (size_t)Lp * LIN_QKV; ++i) c.qkv.map<uint16_t *>()[i] = cpux::to_bf16(nd(gen));
+        Case c{L, Lp, xrt::ext::bo{device, (size_t)Lp * QKV_ROW * 2}, xrt::ext::bo{device, (size_t)Lp * 2 * H * 2},
+               xrt::ext::bo{device, kStateFloats * 4}, xrt::ext::bo{device, (size_t)Lp * O_ROW * 2}, {}};
+        for (size_t i = 0; i < (size_t)Lp * QKV_ROW; ++i) c.qkv.map<uint16_t *>()[i] = cpux::to_bf16(nd(gen));
         for (int t = 0; t < Lp; ++t)
           for (int h = 0; h < H; ++h) {
             // slow: softplus(a + dt) ~ 1e-3 (decay ~ 0.999), beta ~ 0.98
@@ -183,7 +187,7 @@ int main(int argc, char **argv) {
         c.S0.resize(kStateFloats);
         for (size_t i = 0; i < kStateFloats; ++i) c.S0[i] = 0.05f * nd(gen);
         // The rows L .. Lp - 1 are read but not part of the call: NaN (a kernel that uses them fails)
-        for (size_t i = (size_t)L * LIN_QKV; i < (size_t)Lp * LIN_QKV; ++i) c.qkv.map<uint16_t *>()[i] = 0x7fc0;
+        for (size_t i = (size_t)L * QKV_ROW; i < (size_t)Lp * QKV_ROW; ++i) c.qkv.map<uint16_t *>()[i] = 0x7fc0;
         for (size_t i = (size_t)L * 2 * H; i < (size_t)Lp * 2 * H; ++i) c.ab.map<uint16_t *>()[i] = 0x7fc0;
         c.qkv.sync(XCL_BO_SYNC_BO_TO_DEVICE);
         c.ab.sync(XCL_BO_SYNC_BO_TO_DEVICE);
@@ -212,14 +216,14 @@ int main(int argc, char **argv) {
     for (int h = 0; h < H; ++h)
       for (int k = 0; k < KD; ++k)
         for (int v = 0; v < VD; ++v) c.S.map<float *>()[gdn_state_at(h, k, v)] = c.S0[(size_t)h * KVD + k * VD + v];
-    std::memset(c.o.map<char *>(), 0xff, (size_t)c.Lp * LIN_O * 2);
+    std::memset(c.o.map<char *>(), 0xff, (size_t)c.Lp * O_ROW * 2);
     c.S.sync(XCL_BO_SYNC_BO_TO_DEVICE);
     c.o.sync(XCL_BO_SYNC_BO_TO_DEVICE);
   };
   auto read_back = [&](Case &c, std::vector<double> &o, std::vector<double> &S) {
     c.o.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
     c.S.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-    o.resize((size_t)c.L * LIN_O);
+    o.resize((size_t)c.L * O_ROW);
     for (size_t i = 0; i < o.size(); ++i) o[i] = bf(c.o.map<uint16_t *>()[i]);
     S.resize(kStateFloats);
     for (int h = 0; h < H; ++h)
@@ -249,7 +253,7 @@ int main(int argc, char **argv) {
     npu.runlist("one_" + key).run_ms();
     std::vector<double> o, S;
     read_back(c, o, S);
-    const uint64_t hash_o = fnv(c.o.map<uint16_t *>(), (size_t)c.L * LIN_O * 2),
+    const uint64_t hash_o = fnv(c.o.map<uint16_t *>(), (size_t)c.L * O_ROW * 2),
                    hash_s = fnv(c.S.map<float *>(), kStateFloats * 4);
     const Err eo = compare(o, o64), es = compare(S, S64);
     const size_t bad = count_bad(o) + count_bad(S);
@@ -261,18 +265,18 @@ int main(int argc, char **argv) {
         return std::sqrt(d / (r + 1e-300));
       };
       std::printf("diag o by token:");
-      for (int t = 0; t < std::min(c.L, 40); ++t) std::printf(" %.0e", rel_of([&](size_t i) { return (int)(i / LIN_O) == t; }));
+      for (int t = 0; t < std::min(c.L, 40); ++t) std::printf(" %.0e", rel_of([&](size_t i) { return (int)(i / O_ROW) == t; }));
       std::printf("\ndiag o by head:");
-      for (int h = 0; h < H; ++h) std::printf(" %.0e", rel_of([&](size_t i) { return (int)(i % LIN_O) / VD == h; }));
+      for (int h = 0; h < H; ++h) std::printf(" %.0e", rel_of([&](size_t i) { return (int)(i % O_ROW) / VD == h; }));
       std::printf("\ndiag o by column of a unit:");
       for (int v = 0; v < 64; ++v) std::printf(" %.0e", rel_of([&](size_t i) { return (int)(i % 64) == v; }));
       std::printf("\n");
     }
-    // the fp32 scaled model of the old kernel (printed only)
-    Err e32o{0, NAN}, e32s{0, NAN}, e32ref{0, NAN}; // NaN: not run (L above 4096)
-    if (c.L <= 4096) {
+    // the fp32 scaled model of the old kernel (printed only): cpux has the 35B's heads only
+    Err e32o{0, NAN}, e32s{0, NAN}, e32ref{0, NAN}; // NaN: not run (L above 4096, or not the 35B's heads)
+    if (c.L <= 4096 && H == LIN_V_HEADS && QKH == LIN_V_HEADS / 2) {
       std::vector<float> S1 = c.S0;
-      std::vector<uint16_t> o32((size_t)c.L * LIN_O);
+      std::vector<uint16_t> o32((size_t)c.L * O_ROW);
       cpux::decay_beta(a.data(), b.data(), A.data(), dt.data(), c.L, abf.data());
       cpux::gdn_recurrence(c.qkv.map<uint16_t *>(), abf.data(), c.L, true, S1.data(), o32.data());
       std::vector<double> o32d(o32.size()), S32d(S1.begin(), S1.end());
@@ -299,15 +303,15 @@ int main(int argc, char **argv) {
     npu_utils::npu_runlist &many = npu.runlist("many_" + key);
     load_state(c);
     many.run_ms();
-    std::memset(c.o.map<char *>(), 0xff, (size_t)c.Lp * LIN_O * 2);
+    std::memset(c.o.map<char *>(), 0xff, (size_t)c.Lp * O_ROW * 2);
     c.o.sync(XCL_BO_SYNC_BO_TO_DEVICE);
     const int ncalls = calls_of(c.L);
     const double us = many.run_ms() * 1000 / many.size();
     read_back(c, o, S);
-    const uint64_t hash_o2 = fnv(c.o.map<uint16_t *>(), (size_t)c.L * LIN_O * 2),
+    const uint64_t hash_o2 = fnv(c.o.map<uint16_t *>(), (size_t)c.L * O_ROW * 2),
                    hash_s2 = fnv(c.S.map<float *>(), kStateFloats * 4);
     size_t poison = 0;
-    for (size_t i = 0; i < (size_t)c.L * LIN_O; ++i) poison += c.o.map<uint16_t *>()[i] == 0xffff;
+    for (size_t i = 0; i < (size_t)c.L * O_ROW; ++i) poison += c.o.map<uint16_t *>()[i] == 0xffff;
     ok = ok && !count_bad(o) && !count_bad(S) && !poison;
     fails += !ok;
     std::printf("gdn_prefill L %5s  o cos %.7f rel %.2e  S cos %.7f rel %.2e  NaN %zu  3 calls o %.2e S %.2e  %s\n"

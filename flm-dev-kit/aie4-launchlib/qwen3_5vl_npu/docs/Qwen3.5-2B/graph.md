@@ -313,7 +313,7 @@ Host = engine C++ on the CPU (fp32 math, bf16 out), as skel 8.3 allows.
 | Prefill projections on std q4k_dequant + gemm; norms on std rms_norm; SwiGLU on std silu_mul | std ops first | engine |
 | Prefill alpha \| beta as one bf16 gemm (Dout 64, rows 32..63 zero), `ab_row` 64 | gdn_prefill_group reads raw a \| b; 64 = gemm's Dout minimum | engine (load-time pack), gdn_prefill |
 | Prefill z and qkv as two gemms (not one Dout 8192) | conv1d and rms_gated take packed rows with no stride | engine |
-| Prefill chunks 16..2048 (powers of 2), remainder < 16 by decode | gdn_prefill_group L <= 2048; recurrent ops must not see padding | engine |
+| Prefill chunks 16..2048 (powers of 2), remainder < 16 by decode | gdn_prefill_group (since 2026-11-17 gdn_prefill, any L) L <= 2048; recurrent ops must not see padding | engine |
 | Catalog ops at Qwen3.5-2B / 0.8B configs: attn_fused (Q 8 KV 2), qk_norm_rope (Q 8 KV 2), attn_prefill (Q 8 KV 2), gdn_decode_group, gdn_prefill_group (D 2048 16/16), conv1d (6144), rms_gated (16 x 128) | measured at exactly these head numbers (page Measured rows) | kernel stage: config + test only |
 | attn_prefill (not _group) for Q 8 / KV 2 | 0 hangs in 70 calls at Q 8 / KV 2; _group tested once there | kernel stage may switch if it hangs |
 | Vision tower: projections on vision_mm (bf16 W, bias, GELU flag), attention on vision_attn; LayerNorms, residual adds, pos-embed resample, rope + packing, merger reshape on the host | skel 8.3; no LayerNorm op; vision_attn packs on the host anyway | vision_mm, vision_attn, engine |

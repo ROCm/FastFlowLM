@@ -25,8 +25,9 @@ For each v head h and token t (q, k l2-normed, q also times Q_SCALE):
 with g = -exp(A) softplus(a + dt_bias), beta = sigmoid(b).
 
 A unit is VC columns of the state of one v head: a head has DV / VC = 2
-units. Round m is the 4 units of q, k head m (v heads 2m and 2m + 1): core
-r does v head 2m + r / 2, columns (r % 2) VC. Column c does COL_NR[c] rounds
+units. Round m is the 4 units of v heads 2m and 2m + 1 and their QK_ROUND = 2 / GROUP
+q, k heads (GROUP = V_HEADS / QK_HEADS, 2 or 1): core r does v head 2m + r / 2,
+columns (r % 2) VC, with the q, k head (r / 2) / GROUP of the round. Column c does COL_NR[c] rounds
 from round COL_M0[c]. The tokens go in blocks of T.
 
 Per column:
@@ -106,7 +107,7 @@ from aie4_hw import CORE_LOCK_BASE
 CONFIG = {
     "D": (int, "Hidden size. An ab_w record of a head has D + 16 words (gdn_decode's pack_ab_w)."),
     "V_HEADS": (int, "v heads of the linear attention."),
-    "QK_HEADS": (int, "q, k heads. Two v heads share one q, k head."),
+    "QK_HEADS": (int, "q, k heads: V_HEADS / 2 (two v heads share one q, k head) or V_HEADS."),
     "DK": (int, "Size of a q, k head."),
     "DV": (int, "Size of a v head."),
     "L2_EPS": (float, "Epsilon of the l2 norm of q and k."),
@@ -139,17 +140,20 @@ def make_numbers(config):
     n.add("LANES", 32, "fp32 lanes of a kernel vector.")
     n.add("T", 16, "Tokens in a block.")
     n.add("VC", n.DV // 2, "Columns of the state in a unit.")
-    assert n.V_HEADS == 2 * n.QK_HEADS, "two v heads for each q, k head"
+    assert n.V_HEADS % n.QK_HEADS == 0 and n.V_HEADS // n.QK_HEADS in (1, 2), "GROUP = V_HEADS / QK_HEADS is 1 or 2"
+    n.add("GROUP", n.V_HEADS // n.QK_HEADS, "v heads that share one q, k head.")
+    n.add("QK_ROUND", 2 // n.GROUP, "q, k heads of a round (the 2 v heads of a round).")
     assert n.CORES == 2 * (n.DV // n.VC), "a round is the 4 units of 2 v heads"
     assert n.DK == 4 * n.LANES and n.VC == 2 * n.LANES, "the kernel does DK = 128, VC = 64"
-    assert n.T <= n.LANES and n.V_HEADS == n.LANES, "the kernel keeps a and b of a block in one vector"
-    # Rounds of a column, split as equally as possible
-    nr = tuple(n.QK_HEADS // n.COLS + (c < n.QK_HEADS % n.COLS) for c in range(n.COLS))
+    assert n.T <= n.LANES and n.V_HEADS % 2 == 0, "a round is 2 v heads"
+    # Rounds of a column (2 v heads a round), split as equally as possible
+    rounds = n.V_HEADS // 2
+    nr = tuple(rounds // n.COLS + (c < rounds % n.COLS) for c in range(n.COLS))
     n.add("COL_NR", nr, "Rounds of column c.")
     n.add("COL_M0", tuple(sum(nr[:c]) for c in range(n.COLS)), "First round of column c.")
     n.add("NR_MIN", min(nr), "Fewest rounds of a column.")
     n.add("NR_MAX", max(nr), "Most rounds of a column.")
-    n.add("HEAD_STEP", n.V_HEADS // n.QK_HEADS, "v heads from one round of a core to the next.")
+    n.add("HEAD_STEP", 2, "v heads from one round of a core to the next.")
     # State of a unit: [DK k][VC v] fp32, a low and a high half of DK / 2 k rows
     n.add("S_WORDS", n.DK * n.VC, "Words of the state of a unit.")
     n.add("S_HALF_WORDS", n.S_WORDS // 2, "Words of a half-state slot of a core.")
@@ -159,8 +163,9 @@ def make_numbers(config):
     n.add("QKV_V_OFF", n.QK_HEADS * n.DK, "Word of v in a qkv row.")
     n.add("O_ROW_WORDS", n.V_HEADS * n.DV // 2, "Words of an o row.")
     n.add("AB_ROW_WORDS", n.V_HEADS, "Words of an ab row: a [V_HEADS] | b [V_HEADS] bf16.")
-    # An input block of a round: q|k [T][2][DK], v [T][2 DV] bf16, ab [T][2 V_HEADS] bf16
-    n.add("QK_WORDS", n.T * n.DK, "Words of the q|k part of an input block.")
+    # An input block of a round: q|k [T][q | k][QK_ROUND][DK], v [T][2 DV] bf16, ab [T][2 V_HEADS] bf16
+    n.add("QK_WORDS", n.T * n.QK_ROUND * n.DK, "Words of the q|k part of an input block.")
+    n.add("QK_K_OFF", n.QK_ROUND * n.DK, "bf16 of k in a q|k token of an input block.")
     n.add("V_WORDS", n.T * n.DV, "Words of the v part of an input block.")
     n.add("AB_WORDS", n.T * n.V_HEADS, "Words of the ab part of an input block.")
     n.add("V_OFF", n.QK_WORDS, "Word of v in an input block.")
@@ -177,7 +182,7 @@ def make_numbers(config):
     n.add("S_SLOTS", n.S_WORDS // n.OUT_WORDS, "Output slots of a unit state.")
     assert n.S_HALF_WORDS % n.OUT_WORDS == 0
     # The kernel is tuned for DK 128, DV 128, CHUNK 32 (the L1 budget and the MMAC tile fix these sizes).
-    # The head counts (QK_HEADS, V_HEADS = 2 QK_HEADS) are general.
+    # The head counts (V_HEADS even, QK_HEADS = V_HEADS / GROUP) are general.
     if n.CHUNK != n.LANES or n.CHUNK != 2 * n.T:
         sys.exit(f"gdn_prefill: CHUNK {n.CHUNK} is not supported: only {n.LANES} (one MMAC vec of tokens, 2 input blocks)")
     if n.DK != 128 or n.DV != 128:
@@ -273,7 +278,8 @@ def design(n, trace_size=0):
         # The low halves of a unit in bank 2, the high halves in bank 3
         s = [buffer(ct, half_ty, name=f"gp_s{i}_{tag}", mem_bank=2 + i % 2) for i in range(n.S_HALF_SLOTS)]
         inb = [buffer(ct, in_ty, name=f"gp_in{i}_{tag}", mem_bank=i) for i in range(n.IN_SLOTS)]
-        out = [buffer(ct, out_ty, name=f"gp_out{i}_{tag}", mem_bank=0) for i in range(2)]
+        # GROUP 1: the input block (2 q, k heads) and the stack fill bank 0; the out slots go to bank 1
+        out = [buffer(ct, out_ty, name=f"gp_out{i}_{tag}", mem_bank=0 if n.QK_ROUND == 1 else 1) for i in range(2)]
         scr = buffer(ct, scr_ty, name=f"gp_scr_{tag}", mem_bank=1)
         rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, r))
         pp = buffer(ct, pp_ty, name=f"gp_pp_{tag}")
@@ -445,8 +451,8 @@ def design(n, trace_size=0):
                 nr, m0 = n.COL_NR[c], n.COL_M0[c]
                 nd("s", c, n.SHIM_BD_S, S, n.CORES * m0 * n.S_WORDS, [1, 1, 1, n.CORES * nr * n.S_WORDS], [0, 0, 0, 1])
                 nd("qk", c, n.SHIM_BD_QK_PRE, qkv, 0, [1, 1, 1, n.QK_WORDS], [0, 0, 0, 1])
-                nd("qk", c, n.SHIM_BD_QK, qkv, m0 * n.DK // 2, [nr, Lp, 2, n.DK // 2],
-                   [n.DK // 2, n.QKV_ROW_WORDS, n.QKV_K_OFF, 1])
+                QW = n.QK_ROUND * n.DK // 2
+                nd("qk", c, n.SHIM_BD_QK, qkv, m0 * QW, [nr, Lp, 2, QW], [QW, n.QKV_ROW_WORDS, n.QKV_K_OFF, 1])
                 nd("v", c, n.SHIM_BD_V_PRE, qkv, 0, [1, 1, 1, n.V_WORDS], [0, 0, 0, 1])
                 nd("v", c, n.SHIM_BD_V, qkv, n.QKV_V_OFF + m0 * n.HEAD_STEP * n.DV // 2,
                    [1, nr, Lp, n.HEAD_STEP * n.DV // 2], [0, n.HEAD_STEP * n.DV // 2, n.QKV_ROW_WORDS, 1])

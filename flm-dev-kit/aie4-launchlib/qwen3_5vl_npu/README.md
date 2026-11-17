@@ -40,11 +40,10 @@ and namespaces. So `qwen3_5vl_size.cpp` (the engine) is compiled once a size, wi
 | ops | packages | built from |
 |---|---|---|
 | mm, vision_attn | `pkg/common` | `config/common` (the same numbers for both) |
-| mvm, attn_fused, gdn_decode, qk_norm_rope, attn_prefill, conv1d, gdn_prefill_group, rms_gated, rms_add, dqmm | `pkg/2b`, `pkg/4b` | `config/2b`, `config/4b` |
+| mvm, attn_fused, gdn_decode, qk_norm_rope, attn_prefill, conv1d, gdn_prefill, rms_gated, rms_add, dqmm | `pkg/2b`, `pkg/4b` | `config/2b`, `config/4b` |
 
 Every op comes from `FLM_Xclbin_AIE4/std_ops`, the op library every engine shares (since 2026-11-16; the
-Qwen3.6 engine runs the same ops at its numbers). `gdn_prefill_group` stays until `gdn_prefill` takes
-GROUP 1 (2B has 16 v heads for 16 q, k heads).
+Qwen3.6 engine runs the same ops at its numbers). `gdn_decode` and `gdn_prefill` take 1 or 2 v heads a q, k head (2B: 16 / 16, 4B: 32 / 16).
 
 Each size's images folder (`images/<its name>`) gets `pkg/common` + `pkg/<size>`.
 
@@ -93,7 +92,7 @@ runs as the largest chunks that fit; the rest, under 16 tokens, through decode):
 | dqmm z | qk_norm_rope (rope_per_chunk) |
 | dqmm_ab alpha \| beta (bf16 panel [D / 256][8][64][32], made at load) | attn_prefill (program attn_prefill_row; pos and key blocks in a header block) |
 | conv1d | dqmm o_proj |
-| gdn_prefill_group | rms_add (+ residual) |
+| gdn_prefill | rms_add (+ residual) |
 | rms_gated | MLP: dqmm gate \| up with GLU (silu(gate) up), dqmm down |
 | dqmm out_proj | |
 | rms_add (+ residual) | |
@@ -169,8 +168,8 @@ Both sizes, the same library:
 | image 28 x 28 patches + 217-token prompt (tower included) | 0.6 - 1.0 s | 1.16 s |
 
 On the shared std_ops (2026-11-17, `flm_test`, one run each, not a bench): decode 13.1 - 13.4 ms (2B), 24.6 - 26.6 ms
-(4B) a token; a 483-token prompt 2248 - 2271 tok/s (2B), 985 - 993 tok/s (4B); image 28 x 28 + 217 tokens 314 - 357 ms
-(2B), 650 - 775 ms (4B); gen, prefill (cos 0.9996 / 0.9998) and image (both sizes: "A red circle and a yellow square
+(4B) a token; a 483-token prompt 2479 tok/s (2B), 1120 tok/s (4B) with gdn_prefill (2248 - 2271 / 985 - 993 with the
+old gdn_prefill_group); image 28 x 28 + 217 tokens 318 ms (2B), 536 ms (4B); gen, prefill (cos 0.9996 / 0.9998) and image (both sizes: "A red circle and a yellow square
 ... on a blue background.") PASS.
 
 The 4B decode is the sum of its ops' times (the kernel stage's: about 24.5 ms for

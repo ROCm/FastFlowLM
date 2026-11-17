@@ -17,7 +17,7 @@
 //   dqmm z                                     qk_norm_rope (K/V into the cache)
 //   dqmm_ab alpha | beta (bf16 panel)          attn_prefill_row (causal, gated)
 //   conv1d (+ SiLU, conv state)                dqmm o_proj
-//   gdn_prefill_group (delta rule, S)          rms_add post norm + residual add
+//   gdn_prefill (delta rule, S)                rms_add post norm + residual add
 //   rms_gated (gated RMSNorm)                  MLP as on the left
 //   dqmm out_proj
 //   rms_add post norm + residual add
@@ -46,7 +46,7 @@
 #include "attn_prefill_seq.hpp"
 #include "conv1d_seq.hpp"
 #include "dqmm_seq.hpp"
-#include "gdn_prefill_group_seq.hpp"
+#include "gdn_prefill_seq.hpp"
 #include "qk_norm_rope_seq.hpp"
 #include "rms_add_seq.hpp"
 #include "rms_gated_seq.hpp"
@@ -72,15 +72,14 @@ static_assert(qk_norm_rope::HEAD_DIM == qwen3_5vl_spec::head_dim &&
               "config/qk_norm_rope.toml: a number is not the model's");
 static_assert(conv1d::D == qwen3_5vl_spec::lin_qkv_dim && conv1d::TAPS == qwen3_5vl_spec::linear_conv_kernel_dim,
               "config/conv1d.toml: a number is not the model's");
-static_assert(gdn_prefill_group::D == qwen3_5vl_spec::hidden_size &&
-                  gdn_prefill_group::V_HEADS == qwen3_5vl_spec::linear_num_value_heads &&
-                  gdn_prefill_group::QK_HEADS == qwen3_5vl_spec::linear_num_key_heads &&
-                  gdn_prefill_group::DK == qwen3_5vl_spec::linear_key_head_dim &&
-                  gdn_prefill_group::DV == qwen3_5vl_spec::linear_value_head_dim &&
-                  gdn_prefill_group::ABW_WORDS == gdn_decode::ABW_WORDS &&
-                  gdn_prefill_group::ABW_A == gdn_decode::ABW_A &&
-                  gdn_prefill_group::ABW_DT == gdn_decode::ABW_DT && MAX_CHUNK <= gdn_prefill_group::MAX_L,
-              "config/gdn_prefill_group.toml: a number is not the model's, or not gdn_decode's");
+static_assert(gdn_prefill::D == qwen3_5vl_spec::hidden_size &&
+                  gdn_prefill::V_HEADS == qwen3_5vl_spec::linear_num_value_heads &&
+                  gdn_prefill::QK_HEADS == qwen3_5vl_spec::linear_num_key_heads &&
+                  gdn_prefill::DK == qwen3_5vl_spec::linear_key_head_dim &&
+                  gdn_prefill::DV == qwen3_5vl_spec::linear_value_head_dim &&
+                  gdn_prefill::ABW_WORDS == gdn_decode::ABW_WORDS && gdn_prefill::ABW_A == gdn_decode::ABW_A &&
+                  gdn_prefill::ABW_DT == gdn_decode::ABW_DT,
+              "config/gdn_prefill.toml: a number is not the model's, or not gdn_decode's");
 static_assert(rms_gated::HEAD == qwen3_5vl_spec::linear_value_head_dim &&
                   rms_gated::HEADS == qwen3_5vl_spec::linear_num_value_heads &&
                   rms_gated::EPS == qwen3_5vl_spec::rms_norm_eps,
@@ -235,10 +234,10 @@ private:
                                                   lin_cache.bind(kArgCache, "conv_state"), activation("qkvc"),
                                                   lin_cache.bind(kArgCache, "conv_state")),
                true),
-        // 5a #6 gdn_prefill_group: gated delta rule over the chunk, S in place
-        create(std::make_unique<gdn_prefill_group::metadata>(length, dqmm::kRoundCols, activation("qkvc"),
-                                                             activation("ab"), lin_tables.bind(kArgTables, "ab_w"),
-                                                             lin_cache.bind(kArgCache, "S"), activation("o"))),
+        // 5a #6 gdn_prefill: gated delta rule over the chunk (32-token chunks, any length), S in place
+        create(std::make_unique<gdn_prefill::metadata>(length, dqmm::kRoundCols, activation("qkvc"), activation("ab"),
+                                                       lin_tables.bind(kArgTables, "ab_w"),
+                                                       lin_cache.bind(kArgCache, "S"), activation("o"))),
         // 5a #7 rms_gated: gated RMSNorm
         create(std::make_unique<rms_gated::metadata>(length, activation("o"), activation("z"),
                                                      lin_tables.bind(kArgTables, "ssm_norm"), activation("mix")),

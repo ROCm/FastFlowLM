@@ -45,7 +45,7 @@ Sizes (`config.toml`; the design stops with a message for other sizes):
 | `DK` (key head dim) | 128 | - | any other (L1: state 32 KB + pieces 32 KB; 4 k blocks of the MMAC vec) |
 | `DV` (value head dim) | 128 (2 units of 64 MMAC lanes) | - | any other |
 | `CHUNK` | 32 (optional key, default 32) | - | any other (one MMAC vec of tokens = 2 input blocks) |
-| `V_HEADS`, `QK_HEADS` | 32, 16 | - | other counts (the design asserts V_HEADS = 32 = 2 QK_HEADS) |
+| `V_HEADS`, `QK_HEADS` | 32, 16 | - | V_HEADS even, QK_HEADS = V_HEADS / 2 (GROUP 2) or V_HEADS (GROUP 1, since 2026-11-17: a round carries 2 q, k heads, the out slots move to L1 bank 1; tested 16 / 16, Qwen3.5-2B) |
 | `D` | any (only the size of an `ab_w` record) | | |
 | L | any L >= 1: a call of more than `PASS_ROWS` = 4064 tokens runs in passes (the 12-bit wrap of the q\|k, v and ab BDs); the state goes through DDR from pass to pass. Only the byte offsets of the BDs (32 bit) end it: qkv above 4 GiB, L about 260000 | | |
 
