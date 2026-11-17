@@ -17,4 +17,6 @@ OP := gdn_decode
 PROGRAMS := gdn_decode
 # the tests also run these ops' programs (mvm: test_gdn_then_mvm, the TLAST regression test)
 TEST_OPS := conv1d mvm
+# test_gdn_then_mvm (the TLAST regression test) has the 35B's shape only
+DEFAULT_CONFIG_TESTS := test_gdn_then_mvm
 include $(dir $(lastword $(MAKEFILE_LIST)))../makefiles/op.mk

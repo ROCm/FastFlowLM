@@ -41,12 +41,13 @@ constexpr int Q_LEN = Q_HEADS * HEAD_DIM;
 constexpr int K_AT = (HAS_GATE ? 2 : 1) * Q_LEN, V_AT = K_AT + KV_HEADS * HEAD_DIM;
 constexpr int QKV_LEN = V_AT + KV_HEADS * HEAD_DIM;
 static_assert(QKV_LEN == 2 * attn_fused_s::QKV_WORDS, "the qkv row of the header");
-// cpux: ATT_KV_HEADS kv heads of SPEC_GROUP q heads
-constexpr int SPEC_GROUP = qwen3_5_spec::q_per_kv;
+// cpux: ATT_KV_HEADS kv heads of SPEC_GROUP q heads (SPEC_Q q head slots). The test calls it for each ATT_KV_HEADS
+// kv heads of the package; slot j of kv head s takes the package's q head s GROUP + j % GROUP (repeated to fill)
+constexpr int SPEC_GROUP = qwen3_5_spec::q_per_kv, SPEC_Q = qwen3_5_spec::num_attention_heads;
 constexpr int POISON_ROWS = 130; // rows from pos on that the test poisons and puts back
 constexpr int ROPE_LEN = attn_fused_s::ROPE_DIM; // bf16 of a rope row
 static_assert(attn_fused_s::HEAD_DIM == HEAD_DIM && attn_fused_s::ROPE_DIM == qwen3_5_spec::rope_dim &&
-                  Q_HEADS == qwen3_5_spec::num_attention_heads && KV_HEADS % ATT_KV_HEADS == 0 &&
+                  Q_HEADS <= SPEC_Q && KV_HEADS % ATT_KV_HEADS == 0 &&
                   SPEC_GROUP % GROUP == 0,
               "the cpux reference cannot take these heads");
 
@@ -145,7 +146,7 @@ int main(int argc, char **argv) {
     };
     // The CPU reference, from the cache rows 0..pos-1 (the test never changes them)
     const uint16_t *x = qkv.map<uint16_t *>();
-    std::vector<uint16_t> q_ref(Q_LEN), k_ref((size_t)KV_HEADS * HEAD_DIM), ref(Q_LEN);
+    std::vector<uint16_t> q_ref(std::max(Q_LEN, DQ)), k_ref((size_t)KV_HEADS * HEAD_DIM), ref(Q_LEN);
     for (int p = 0; p < KV_HEADS / ATT_KV_HEADS; ++p) {
       std::vector<uint16_t> row(ATT_QKV, 0), kp(DK), qs(DQ), gs(DQ), os(DQ);
       if constexpr (HAS_QK_NORM) {
@@ -157,7 +158,7 @@ int main(int argc, char **argv) {
         for (int s = 0; s < ATT_KV_HEADS; ++s) rope_head(x + K_AT + p * DK + s * HEAD_DIM, &kp[s * HEAD_DIM]);
       }
       std::copy(kp.begin(), kp.end(), k_ref.begin() + p * DK);
-      for (int j = 0; j < Q_HEADS; ++j) {
+      for (int j = 0; j < SPEC_Q; ++j) {
         const int h = (p * ATT_KV_HEADS + j / SPEC_GROUP) * GROUP + j % GROUP;
         std::copy(&q_ref[h * HEAD_DIM], &q_ref[(h + 1) * HEAD_DIM], &qs[j * HEAD_DIM]);
         if constexpr (HAS_GATE)
@@ -175,7 +176,7 @@ int main(int argc, char **argv) {
             vr[(size_t)r * DV + s * 256 + d] = r < c.pos ? vc[at] : x[V_AT + h * 256 + d];
           }
       cpux::attention(qs.data(), gs.data(), DQ, kr.data(), vr.data(), 1, c.pos, os.data());
-      for (int j = 0; j < Q_HEADS; ++j)
+      for (int j = 0; j < SPEC_Q; ++j)
         if (j % SPEC_GROUP < GROUP) {
           const int h = (p * ATT_KV_HEADS + j / SPEC_GROUP) * GROUP + j % GROUP;
           std::copy(&os[j * HEAD_DIM], &os[(j + 1) * HEAD_DIM], &ref[h * HEAD_DIM]);

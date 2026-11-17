@@ -145,6 +145,10 @@ ${OP_BLD}/include.stamp: ${OP_HEADERS} ${OP_CONFIG}
 	@touch $@
 
 TESTS := $(patsubst ${OP_DIR}/host/%.cpp,%,$(wildcard ${OP_DIR}/host/test_*.cpp))
+# DEFAULT_CONFIG_TESTS (the op's Makefile): tests that need the shape of the op's own config.toml; another CONFIG skips them
+ifneq ($(abspath ${CONFIG}),$(abspath ${OP_DIR}/config.toml))
+TESTS := $(filter-out ${DEFAULT_CONFIG_TESTS},${TESTS})
+endif
 include ${HOME_DIR}/makefiles/host.mk
 
 clean:

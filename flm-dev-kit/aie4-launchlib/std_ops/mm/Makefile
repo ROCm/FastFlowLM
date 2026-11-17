@@ -28,6 +28,8 @@ PROGRAMS := mm_t8 mm_h6 mm mm_glu mm_k mm_glu_k
 TRACE_PROGRAM ?= mm
 # test_vision runs the engine's tower: it calls this op and vision_attn
 TEST_OPS := vision_attn
+# test_vision runs the Qwen3.6 vision tower (its engine module): the shape of the default configs only
+DEFAULT_CONFIG_TESTS := test_vision
 TEST_INCLUDES = ${ENGINE_DIR}/engine
 include $(dir $(lastword $(MAKEFILE_LIST)))../makefiles/op.mk
 

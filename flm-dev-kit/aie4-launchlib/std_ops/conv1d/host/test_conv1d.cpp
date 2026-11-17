@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 // Random x, w and state; conv1d on the NPU (12 cores) against two references: a bf16 CPU one (fp32 sum, bf16 y;
-// cpux::conv1d_silu for ACT_SILU, the same sum without the function for ACT_NONE) and an fp64 one (no rounding of y).
+// conv1d_ref: cpux::conv1d_silu's arithmetic at any D, with or without the SiLU) and an fp64 one (no rounding of y).
 // The function is the build's ACTIVATION (config.toml). Test both: make test, and
 // make test CONFIG=$PWD/config_none.toml OP_BLD=$PWD/build/none (from conv1d/).
 // Per L:
@@ -75,8 +75,9 @@ Err compare(const uint16_t *y, const uint16_t *ref, const std::vector<double> &r
   return e;
 }
 
-/// The bf16 CPU reference of ACT_NONE: y = bf16(sum_k w[k] xs[t + k]) in fp32, state updated in place (as cpux::conv1d_silu).
-void conv1d_plain(const uint16_t *x, const uint16_t *w, int L, uint16_t *state, uint16_t *y) {
+/// The bf16 CPU reference at the package's D: y = bf16(act(sum_k w[k] xs[t + k])) in fp32, act silu (ACT_SILU, the
+/// arithmetic of cpux::conv1d_silu, which has the Qwen3.6 D only) or none; state updated in place.
+void conv1d_ref(const uint16_t *x, const uint16_t *w, int L, uint16_t *state, uint16_t *y) {
   constexpr int C = conv1d::D, TAPS = conv1d::TAPS, STATE = conv1d::STATE_ROWS;
   std::vector<uint16_t> xs((size_t)(L + STATE) * C);
   std::memcpy(xs.data(), state, (size_t)STATE * C * 2);
@@ -87,6 +88,8 @@ void conv1d_plain(const uint16_t *x, const uint16_t *w, int L, uint16_t *state, 
       float sum = 0.0f;
       for (int k = 0; k < TAPS; ++k)
         sum += cpux::from_bf16(w[(size_t)k * C + ch]) * cpux::from_bf16(xs[(size_t)(t + k) * C + ch]);
+      if constexpr (conv1d::ACT == conv1d::ACT_SILU)
+        sum = sum / (1.0f + std::exp(-sum));
       y[(size_t)t * C + ch] = cpux::to_bf16(sum);
     }
   std::memcpy(state, xs.data() + (size_t)L * C, (size_t)STATE * C * 2);
@@ -134,8 +137,6 @@ int main(int argc, char **argv) {
   std::mt19937 gen(5);
   std::normal_distribution<float> nd(0, 1);
   constexpr int C = conv1d::D, TAPS = conv1d::TAPS, STATE = conv1d::STATE_ROWS;
-  static_assert(conv1d::ACT != conv1d::ACT_SILU || (C == LIN_QKV && STATE == qwen3_5_spec::linear_conv_state),
-                "cpux::conv1d_silu has the Qwen3.6 numbers");
   std::printf("conv1d: D %d, TAPS %d, ACTIVATION %s\n", C, TAPS, conv1d::ACTIVATION);
   struct Case {
     int L;
@@ -190,10 +191,7 @@ int main(int argc, char **argv) {
     const size_t n = (size_t)c.L * C;
     // references: the CPU one (state updated in place) and fp64
     std::vector<uint16_t> ref(n), st = c.state0;
-    if constexpr (conv1d::ACT == conv1d::ACT_SILU)
-      cpux::conv1d_silu(c.x.map<uint16_t *>(), c.w.map<uint16_t *>(), c.L, st.data(), ref.data());
-    else
-      conv1d_plain(c.x.map<uint16_t *>(), c.w.map<uint16_t *>(), c.L, st.data(), ref.data());
+    conv1d_ref(c.x.map<uint16_t *>(), c.w.map<uint16_t *>(), c.L, st.data(), ref.data());
     std::vector<double> ref64(n);
     {
       const uint16_t *x = c.x.map<uint16_t *>(), *w = c.w.map<uint16_t *>();
