@@ -57,7 +57,7 @@ class Number:
     """A number (or name) that the kernel or the host uses too."""
 
     name: str
-    value: int | float | str | tuple[int, ...]
+    value: bool | int | float | str | tuple[int, ...]
     doc: str
 
 
@@ -84,13 +84,18 @@ class Numbers:
                 return n.value
         raise AttributeError(name)
 
-    def load_config(self, path, schema):
+    def load_config(self, path, schema, renamed=None):
         """Read the config file at `path` (TOML) and add its numbers.
 
         schema: {key: (type, doc)}. The file must have each key and no other
-        key. Each value must be of the type (a float key also takes an int)."""
+        key. Each value must be of the type (a float key also takes an int).
+        renamed: {old key: new key}. An old key in the file stops with the
+        message "<old> is now <new>"."""
         with open(path, "rb") as f:
             config = tomllib.load(f)
+        old = sorted(k for k in (renamed or {}) if k in config)
+        if old:
+            sys.exit(f"{path}: " + ", ".join(f"{k} is now {renamed[k]}" for k in old) + " (rename the key in the config)")
         missing = sorted(schema.keys() - config.keys())
         unknown = sorted(config.keys() - schema.keys())
         if missing or unknown:
@@ -132,6 +137,8 @@ class Numbers:
 
 
 def _cxx_constant(n):
+    if isinstance(n.value, bool):
+        return f"inline constexpr bool {n.name} = {'true' if n.value else 'false'};"
     if isinstance(n.value, str):
         return f'inline constexpr char {n.name}[] = "{n.value}";'
     if isinstance(n.value, float):

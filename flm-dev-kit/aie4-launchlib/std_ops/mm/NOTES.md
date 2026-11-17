@@ -170,7 +170,7 @@ Why its own image: the y BDs of the mem tile and of the shim differ (a panel giv
 
 ## 9. Integration into the main tree (2026-11-13)
 
-Logs: `<work>/r2/integrate/` (not in git). Snapshots of the trees before the change: `<work>/snapshots/qwen3_6_moe_launch_2026-11-13_pre_mm_integrate.tgz`,
+Logs: `<work>/r2/integrate/` (not in git). Snapshots of the trees before the change: `<work>/snapshots/std_ops_2026-11-13_pre_mm_integrate.tgz`,
 `qwen3_6_moe_npu_engine_2026-11-13_pre_mm_integrate.tgz`.
 
 | What | Result |

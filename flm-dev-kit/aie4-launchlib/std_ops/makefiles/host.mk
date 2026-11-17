@@ -81,12 +81,16 @@ ${OP_BLD}/cpu_ref.o: ${HOME_DIR}/include/cpu_ref.cpp ${HOME_DIR}/include/cpu_ref
 	mkdir -p ${@D}
 	${HOST_CXX} ${HOST_CXX_FLAGS} -c $< -o $@
 
-# the generated headers (gen/*_params.hpp) of the other ops, made in their folders
-gen_%:
+# the generated headers (gen/*_params.hpp) of the other ops, made in their folders.
+# A static pattern rule: make searches no implicit (gen_%) rule for a .PHONY target.
+GEN_OTHER := $(foreach o,${TEST_OPS} ${HEADER_OPS},gen_$(o))
+ifneq (${GEN_OTHER},)
+${GEN_OTHER}: gen_%:
 	$(MAKE) -C ${HOME_DIR}/$* gen CONFIG=$(call other_config,$*) OP_BLD=$(call other_bld,$*)
-.PHONY: $(foreach o,${TEST_OPS} ${HEADER_OPS},gen_$(o))
+.PHONY: ${GEN_OTHER}
+endif
 
-${OP_BLD}/%.exe: ${OP_DIR}/host/%.cpp ${OP_BLD}/cpu_ref.o ${HOST_HDRS} ${GEN_HDRS} | $(foreach o,${TEST_OPS} ${HEADER_OPS},gen_$(o))
+${OP_BLD}/%.exe: ${OP_DIR}/host/%.cpp ${OP_BLD}/cpu_ref.o ${HOST_HDRS} ${GEN_HDRS} | ${GEN_OTHER}
 	mkdir -p ${@D}
 	${HOST_CXX} ${HOST_CXX_FLAGS} $< ${OP_BLD}/cpu_ref.o -o $@ ${HOST_LD_FLAGS}
 endif

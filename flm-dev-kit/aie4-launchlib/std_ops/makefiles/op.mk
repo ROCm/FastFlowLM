@@ -17,8 +17,11 @@
 #   make host      host/test_*.cpp -> build/test_*.exe
 #   make test      package (and TEST_OPS' packages) and host, then every test on
 #                  the NPU against the CPU reference: make test ARGS="--L 64"
-#   make route     build/route/routes.html: every program's stream-switch routing and
-#                  DMA BDs (common/route_viz), from aiecc's CERT script of its image
+#   make trace     build/trace/<program>/studio.html: the program with the trace on
+#                  (<op>/trace.toml, NPU_Visualization), run twice
+#                  by host/trace_<op>.cpp
+#   make dataflow  build/trace/<program>/dataflow.html: the routes and locks of
+#                  that build (it builds the program if needed; no run)
 #   make clean
 #
 # build/pkg/<op>/ is the op's package: its programs and the header a host
@@ -43,7 +46,6 @@
 # builds the tests with MSVC against its headers (the generated *_params.hpp
 # among them), and test runs them on it:
 #   make test ARGS="--L 64"    (PowerShell, after `. C:\dev\flm-devenv.ps1`)
-# route is Linux only.
 
 OP_DIR   := $(realpath $(dir $(firstword $(MAKEFILE_LIST))))
 HOME_DIR := $(realpath $(dir $(lastword $(MAKEFILE_LIST)))/..)
@@ -65,7 +67,9 @@ endif
 PKG_DIR := ${OP_BLD}/pkg
 OP_PKG  := ${PKG_DIR}/${OP}
 
-# AIECC_J: aiecc compile threads (8 in all: the programs' aiecc runs go one at a time)
+# AIECC_J: aiecc compile threads (8 in all: the programs' aiecc runs go one at a time).
+# AIECC_PAR=1: the programs' aiecc runs go at the same time (AIECC_J threads each, `make -jN` runs N jobs): a full
+# build of 23 dqmm programs took 2 m with `make -j12 AIECC_PAR=1 AIECC_J=3` on 20 CPUs, 4 to 5 m one at a time.
 AIECC_J ?= 8
 AIECC_FLAGS := --get-full-elf --peano ${PEANO} --dump-intermediates -j ${AIECC_J}
 KERNEL_CC    = ${PEANO}/bin/clang++ ${PEANO_FLAGS}
@@ -73,6 +77,9 @@ KERNEL_CC    = ${PEANO}/bin/clang++ ${PEANO_FLAGS}
 KERNEL_SRCS := $(wildcard ${OP_DIR}/kernel/*.cc)
 KERNEL_HDRS := $(wildcard ${OP_DIR}/kernel/*.h ${OP_DIR}/kernel/*.hpp)
 KERNEL_OBJS := $(patsubst ${OP_DIR}/kernel/%.cc,${OP_BLD}/kernel/%.o,${KERNEL_SRCS})
+# hand asm leaves (kernel/asm/*.s, written by kernel/asm/gen_*.py): linked into each kernel object
+KERNEL_ASMS := $(wildcard ${OP_DIR}/kernel/asm/*.s)
+KERNEL_AS    = ${PEANO}/bin/clang++ --target=aie4-none-unknown-elf
 # the designs and their generated headers
 DESIGN_PYS  := $(wildcard ${OP_DIR}/iron/*_design.py)
 GEN_DIR     := ${OP_BLD}/gen
@@ -81,7 +88,7 @@ OP_HEADERS  := ${OP_DIR}/host/${OP}_seq.hpp ${GEN_HDRS}
 OP_CONFIG   := ${OP_BLD}/config.toml
 DESIGN_PATH := ${HOME_DIR}/common:${LAUNCHLIB}/iron
 # a design can import an other design of the op (dqmm_glu_design.py imports dqmm_design.py)
-DESIGN_DEPS := ${OP_CONFIG} ${DESIGN_PYS} ${HOME_DIR}/common/placed.py ${LAUNCHLIB}/iron/launch_routes.py
+DESIGN_DEPS := ${OP_CONFIG} ${DESIGN_PYS} ${HOME_DIR}/common/placed.py ${HOME_DIR}/common/act_codes.py ${LAUNCHLIB}/iron/launch_routes.py
 
 # a copy of CONFIG, touched only when its content changes
 ${OP_BLD}/config.toml: FORCE
@@ -96,9 +103,15 @@ ${GEN_DIR}/%_params.hpp: ${OP_DIR}/iron/%_design.py ${DESIGN_DEPS}
 
 gen: ${GEN_HDRS}
 
-${OP_BLD}/kernel/%.o: ${OP_DIR}/kernel/%.cc ${KERNEL_HDRS} ${GEN_HDRS}
+${OP_BLD}/kernel/%.o: ${OP_DIR}/kernel/%.cc ${KERNEL_HDRS} ${GEN_HDRS} ${KERNEL_ASMS}
 	mkdir -p $(@D)
+ifeq (${KERNEL_ASMS},)
 	cd $(@D) && ${KERNEL_CC} -I${OP_DIR}/kernel -I${GEN_DIR} ${KERNEL_ARGS} -c $(abspath $<) -o $(@F)
+else
+	cd $(@D) && ${KERNEL_CC} -I${OP_DIR}/kernel -I${GEN_DIR} ${KERNEL_ARGS} -c $(abspath $<) -o $*.c.o
+	cd $(@D) && $(foreach s,${KERNEL_ASMS},${KERNEL_AS} -c ${s} -o $*.$(notdir ${s:.s=.o}) &&) \
+	  ${PEANO}/bin/ld.lld -r $*.c.o $(foreach s,${KERNEL_ASMS},$*.$(notdir ${s:.s=.o})) -o $(@F)
+endif
 
 # $(call program_rules,PROGRAM,ELF_BEFORE): ELF_BEFORE, the program before it, builds first
 define program_rules
@@ -118,17 +131,10 @@ ${OP_BLD}/$(1)/$(1).elf: ${OP_BLD}/$(1)/$(1).mlir ${KERNEL_OBJS} | $(2)
 ${OP_PKG}/$(1)/manifest.txt: ${OP_BLD}/$(1)/$(1).elf ${LAUNCHLIB}/tools/make_package.py
 	rm -rf ${OP_PKG}/$(1)
 	python3 ${LAUNCHLIB}/tools/make_package.py -j 4 -o ${OP_PKG} --work ${OP_BLD}/work $(1)=${OP_BLD}/$(1)
-
-# for route_viz: the image as aiecc's CERT script, and the IRON MLIR with its
-# device named after the program (route_viz finds an image's names by it)
-${OP_BLD}/route/images/$(1).asm: ${OP_BLD}/$(1)/$(1).elf
-	mkdir -p $$(@D) ${OP_BLD}/route/mlir
-	sed 's/aie\.device(\([a-z0-9_]*\)) {/aie.device(\1) @$(1) {/' ${OP_BLD}/$(1)/$(1).mlir > ${OP_BLD}/route/mlir/$(1).mlir
-	cp ${OP_BLD}/$(1)/project/full_elf_cert.mlir.asm $$@
 endef
 ifneq ($(OS),Windows_NT)
 ELF_BEFORE :=
-$(foreach p,${PROGRAMS},$(eval $(call program_rules,$(p),$(ELF_BEFORE)))$(eval ELF_BEFORE := ${OP_BLD}/$(p)/$(p).elf))
+$(foreach p,${PROGRAMS},$(eval $(call program_rules,$(p),$(ELF_BEFORE)))$(if $(filter 1,${AIECC_PAR}),,$(eval ELF_BEFORE := ${OP_BLD}/$(p)/$(p).elf)))
 endif
 
 ${OP_BLD}/include.stamp: ${OP_HEADERS} ${OP_CONFIG}
@@ -160,16 +166,14 @@ package_%:
 	$(call check_pkg,$*,$(shell sed -n 's/^PROGRAMS *:= *//p' ${HOME_DIR}/$*/Makefile))
 test: package $(foreach o,${TEST_OPS},package_$(o)) host
 	for t in ${TESTS}; do ${OP_BLD}/$$t.exe --package ${PREBUILT_PKG} ${ARGS} || exit 1; done
-route routes:
-	@echo "route: Linux only (it reads aiecc's CERT scripts of a build)"; exit 1
 
-.PHONY: package host test clean route routes
+.PHONY: package host test clean
 else
 package: $(foreach p,${PROGRAMS},${OP_PKG}/$(p)/manifest.txt) ${OP_BLD}/include.stamp
 host: gen $(foreach t,${TESTS},${OP_BLD}/$(t).exe)
 test: package $(foreach o,${TEST_OPS},package_$(o)) host
 	for t in ${TESTS}; do \
-		LD_LIBRARY_PATH=${XRT_DIR}/lib ${OP_BLD}/$$t.exe --package ${PKG_DIR} ${ARGS} || exit 1; done
+		LD_LIBRARY_PATH=${XRT_DIR}/lib ${NPU_LOCK} ${OP_BLD}/$$t.exe --package ${PKG_DIR} ${ARGS} || exit 1; done
 package_%:
 	$(MAKE) -C ${HOME_DIR}/$* package CONFIG=$(call other_config,$*) OP_BLD=$(call other_bld,$*)
 	mkdir -p ${PKG_DIR}
@@ -177,8 +181,18 @@ package_%:
 
 .PHONY: package host test clean gen FORCE
 
-BUILD_DIR := ${OP_BLD}/route
-${BUILD_DIR}/images/.stamp: $(foreach p,${PROGRAMS},${BUILD_DIR}/images/$(p).asm)
-	@touch $@
-include ${HOME_DIR}/../common/route_viz/route.mk
+# make trace: TRACE_PROGRAM with the trace on, built by aiecc in build/trace/<program>/
+# (makefiles/trace_op.mk), run by host/trace_<op>.cpp; the page is studio.html there.
+# NPU_Visualization: a copy of the NPU_Visualization repo, synced by hand.
+NPU_VIZ := $(realpath ${HOME_DIR}/../../NPU_Visualization)
+TRACE_PROGRAM ?= $(firstword ${PROGRAMS})
+${OP_BLD}/trace_%.exe: HOST_CXX_FLAGS += -I${NPU_VIZ}/design/targets/aie4/host
+trace trace_view: ${OP_BLD}/trace_${OP}.exe
+# dataflow: the routes of the last build in build/trace/<program>/ (no run, no host)
+trace trace_view dataflow: gen
+	mkdir -p ${OP_BLD}/trace/${TRACE_PROGRAM}
+	$(MAKE) -C ${OP_BLD}/trace/${TRACE_PROGRAM} -f ${HOME_DIR}/makefiles/trace_op.mk $@ \
+		PROGRAM=${TRACE_PROGRAM} OP_DIR=${OP_DIR} OP_CONFIG=${OP_CONFIG} GEN_DIR=${GEN_DIR} \
+		DESIGN_PATH=${DESIGN_PATH} TRACE_HOST=${OP_BLD}/trace_${OP}.exe NPU_VIZ=${NPU_VIZ}
+.PHONY: trace trace_view dataflow
 endif

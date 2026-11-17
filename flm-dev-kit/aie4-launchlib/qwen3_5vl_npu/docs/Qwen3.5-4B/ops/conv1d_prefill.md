@@ -48,7 +48,7 @@ npu.runlist("prefill_L").add(app, {weights, activations, tables, params, cache})
 ```bash
 # from the flm-dev-kit root; B is any build folder
 C=$PWD/FLM_DLL/detail/aie_next/qwen3_5vl_npu/docs/Qwen3.5-4B/op_configs; B=$PWD/FLM_DLL/build/qwen3_5vl_npu/op_tests_4b
-AIECC_J=4 make -C FLM_Xclbin_AIE4/qwen3_6_moe_launch/conv1d test CONFIG=$C/conv1d.toml OP_BLD=$B/conv1d ARGS="--L 1,3,16,37,256,2048"
+AIECC_J=4 make -C FLM_Xclbin_AIE4/std_ops/conv1d test CONFIG=$C/conv1d.toml OP_BLD=$B/conv1d ARGS="--L 1,3,16,37,256,2048"
 $B/conv1d/test_conv1d.exe --package $B/conv1d/pkg --L 1,3,16,37,256,2048 --zero 1
 ```
 

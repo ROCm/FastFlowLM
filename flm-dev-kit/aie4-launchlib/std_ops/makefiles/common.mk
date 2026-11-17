@@ -25,6 +25,9 @@ AIE_NEXT_INC := $(realpath ${HOME_DIR}/../../FLM_DLL/include/aie_next)
 ENGINE_DIR   := $(realpath ${HOME_DIR}/../../FLM_DLL/detail/aie_next/qwen3_6_moe_npu)
 
 
+# Every run on the NPU takes this lock: parallel runs wedge the NPU. Build steps do not take it.
+NPU_LOCK ?= flock /tmp/iron_npu.lock
+
 ifneq ($(OS),Windows_NT)
 # Peano (llvm-aie) of aietools; not $PEANO_INSTALL_DIR (an older llvm-aie of the venv).
 # No -g: full debug info crashes the scheduler and the aiecc link script rejects .debug_*.

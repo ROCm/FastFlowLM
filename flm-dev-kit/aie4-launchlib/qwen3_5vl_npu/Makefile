@@ -42,7 +42,7 @@ SIZE_NUMBER_4b := 4
 # the size the tests run (MODEL_DIR's)
 SIZE ?= 2b
 FLM_CXX ?= g++
-KERNEL_ROOT ?= $(ROOT)/../FLM_Xclbin_AIE4/qwen3_6_moe_launch
+KERNEL_ROOT ?= $(ROOT)/../FLM_Xclbin_AIE4/std_ops
 # the shared ops (q4k_dequant, gemm, ...): an op found here wins over KERNEL_ROOT
 STD_ROOT ?= $(ROOT)/../FLM_Xclbin_AIE4/std_ops
 AIE_SETUP ?= $(HOME)/setup.sh
