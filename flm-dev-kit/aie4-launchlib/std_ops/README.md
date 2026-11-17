@@ -1,5 +1,10 @@
 # std_ops — the Qwen3.6 engine's ops (launch library)
 
+**Shared by every engine** (2026-11-16): this is the one aie_next op library.
+Every engine (`qwen3_6_moe_npu`, `qwen3_5vl_npu`, new models) builds its ops
+from here with its own `config/<op>.toml` (model numbers only). A new op goes
+here only when no op covers the math (template `../skel`, `new_op.sh`).
+
 The ops of the aie_next Qwen3.6 engine (`FLM_DLL/detail/aie_next/qwen3_6_moe_npu`,
 its README has the engine and its numbers), on launchlib's two PM banks. A program switch is a `warm` kernel
 (~7-8 us, the next program written into the other PM bank while the current
