@@ -562,8 +562,9 @@ inline uint32_t stream_rtp_word(int k, int group_rows, bool glu, int r) {
 }
 
 /// y = x W^T with the image dqmm_s: N a multiple of 64. glu: h = silu(gate) up, y is N / 2 wide. `per_column`: the writes of the call go
-/// on the uCs 1 .. 5, joined by barriers to the data on uC 0 (false: all on uC 0, no barrier).
-inline void stream_sequence(npu_utils::npu_sequence &seq, int k, int L, int N, Bind x, Bind w, Bind y, bool glu = false, bool per_column = true) {
+/// on the uCs 1 .. 5, joined by barriers to the data on uC 0 (false: all on uC 0, no barrier). Default off on Windows (cert::kMajorUcsOnly):
+/// uCs 1, 3, 5 with code (and fill_idle_ucs on every run) make a 24-run chain exceed the driver's 4 KiB command.
+inline void stream_sequence(npu_utils::npu_sequence &seq, int k, int L, int N, Bind x, Bind w, Bind y, bool glu = false, bool per_column = !cert::kMajorUcsOnly) {
   stream_check(k, L, N, glu);
   const int g_rows = stream_group_rows(k, L, N, glu), panels = N / S::N_TILE, groups = stream_padded_rows(k, L, N, glu) / g_rows, kc = k / S::K_CHUNK;
   const uint32_t x_row = (uint32_t)k / 2, half_out = (uint32_t)(glu ? S::N_TILE / 2 : S::N_TILE) / 2;
