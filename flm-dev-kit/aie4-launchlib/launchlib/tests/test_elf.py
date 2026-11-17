@@ -73,7 +73,8 @@ def main():
 
     if any(s["name"].startswith(".dump") for s in secs):
         fail("the ELF has a .dump section (disabledump)")
-    if hdr["machine"] != 269 or hdr["osabi"] != 0x46:
+    # aiebu >= a06920d7 (#377) writes 269; older aiebu (XRT 2.26.0, e82e28cb) writes 1.
+    if hdr["machine"] not in (1, 269) or hdr["osabi"] != 0x46:
         fail("header", hdr)
 
     # The instance symbols, in name order, after the kernel symbol.
