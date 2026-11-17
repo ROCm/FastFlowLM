@@ -54,14 +54,13 @@ makefiles/            op.mk (Peano, the design, aiecc, make_package, the header;
 | `conv1d`, `gdn_prefill` | one each | L rows | prefill |
 | `qk_norm_rope`, `attn_prefill` | one each | L rows at pos (pos on the device) | prefill |
 | `dqmm` | 4 programs: `dqmm` (run-time use-once image: K, M tiles, GLU by the call), `dqmm_s` (run-time stream image: K, group, GLU, N, L by the call), `dqmm_k` (streamed K, any K), `dqmm_ab` (bf16 alpha \| beta); `plan()` picks | Q4_K matmul, any L; 32 or 64-row expert jobs | all prefill projections, a\|b, expert jobs |
-| `dequant` | dequant | Q4_K -> bf16 W in DDR (the MMAC's order), once; any N, K | not called by the engine or by another op (for bf16-weight models) |
-| `mm` | 6 run-time images `mm_t8 mm_h6 mm mm_glu mm_k mm_glu_k` (K, N, L, bias, activation are numbers of the call; `mm::plan` picks the image; `mm_k`, `mm_glu_k` stream K for any K) | bf16 W matmul, x block resident in the mem tiles; LLM projections and the vision tower (the old static programs: `deprecated/mm_static`) | vision tower (the LLM runs on `dqmm`) |
+| `mm` | 6 run-time images `mm_t8 mm_h6 mm mm_glu mm_k mm_glu_k` (K, N, L, bias, activation are numbers of the call; `mm::plan` picks the image; `mm_k`, `mm_glu_k` stream K for any K) | bf16 W matmul, x block resident in the mem tiles; LLM projections and the vision tower (the old static programs were removed; git history: `01b1d046a^`, `qwen3_6_moe_launch/deprecated/mm_static`) | vision tower (the LLM runs on `dqmm`) |
 | `moe_route` | moe_route | top 8 + softmax per row | prefill |
 | `vision_attn` | vision_attn_row | the tower's attention | images |
 
-15 ops, 25 programs (state of 2026-11-14; the old `attn` and `vision_mm` ops are in `deprecated/`; the tower's projections run on `mm`,
+14 ops, 24 programs (state of 2026-11-16; commit 01b1d046a removed the op `dequant` and the old ops `attn` and `vision_mm`; the tower's projections run on `mm`,
 `mm/host/test_vision.cpp` runs the whole tower). Each op's README has its floorplan; its `NOTES.md` has the numbers.
-All ops use Peano. Old programs that a new design replaced are in `deprecated/`. The state, the speed, the faults and the hand-over are in
+All ops use Peano. Old programs that a new design replaced are removed. Git history keeps them (before 01b1d046a, under `qwen3_6_moe_launch/deprecated/`). The state, the speed, the faults and the hand-over are in
 [HANDOVER.md](HANDOVER.md); the report of 2026-11-12 to 11-14 is [FINAL_REPORT_2026-11-14.md](FINAL_REPORT_2026-11-14.md).
 
 ## Build and run
@@ -75,7 +74,7 @@ make                      # every op's package and host (make packages | hosts |
 ```
 
 Tests default to small sizes; every size is an option (`--L`, `--shapes`, ...).
-`tools/run_all_tests.sh` runs `make -C <op> test` for the 15 ops one after another and prints a summary table (HANDOVER.md section 3.3).
+`tools/run_all_tests.sh` runs `make -C <op> test` for each op of its list one after another and prints a summary table (HANDOVER.md section 3.3).
 
 ### The model config
 

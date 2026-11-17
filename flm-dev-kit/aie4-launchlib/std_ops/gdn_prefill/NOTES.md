@@ -1,5 +1,7 @@
 # gdn_prefill: notes
 
+Note: commit 01b1d046a (2026-11-16) removed `../deprecated/`. A path `../deprecated/X` here is in git history: `git show 01b1d046a^:FLM_Xclbin_AIE4/qwen3_6_moe_launch/deprecated/X`.
+
 > STATE 2026-11-14 (step 9 check): 1 program, `gdn_prefill`, with a per-column uC split since 2026-11-14 (step 6; gain 5.5 to 6.4 us at L <= 64). `make test` 20 PASS, 0 timeouts. Final speed: L 1 84.6, L 2048 6689,
 > L 4096 13383 us (3.27 us a token; 13 % of model; [../BENCHMARK_2026-11-14.md](../BENCHMARK_2026-11-14.md)). Overview: [../HANDOVER.md](../HANDOVER.md).
 
@@ -252,7 +254,7 @@ Three calls on one state (cold + 2 reruns) PASS for L <= 256.
   General sizes: none. Not supported: each other `DK`, `DV`, `CHUNK`, head count.
 - Detail: [README.md](README.md) (chunk algebra, floorplan, Binds), `../redesign/gdn_prefill/REPORT.md` (floors, numerics
   table, cost model), `chunk_model.py` (numpy model), `../redesign/notes_archive_2026-11-12/gdn_prefill_NOTES.md`.
-- The removed token-serial program and how to build it again: `../deprecated/gdn_prefill/README.md`.
+- The removed token-serial program and how to build it again: git history, `../deprecated/gdn_prefill/README.md`.
 - Lineage: the hand asm fp32 state loop (only in the removed program) came from
   `aie4-prototypes/Gate_Delta_Net_decode_single_tile/asm/gen_gdn_asm.py`. Measured there: `gdn_step`, 7.86 -> 5.43 us a token.
   The one-hot MMAC transpose and the MMAC accumulate accuracy come from the probe `../redesign/gdn_prefill/probes/mmac_acc`

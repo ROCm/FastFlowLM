@@ -13,7 +13,7 @@ call of the same program then runs only its sequence (7 us less a call).
 ## Program
 
 One program, `rms_add/rms_add`, for every L (2026-11-12). The small-L program `rms_add_s` (a row stream, 6 cores, for
-L <= 64) moved to `../deprecated/rms_add/` (its README has the numbers and how to build it again): since the out path changed,
+L <= 64) moved to `../deprecated/rms_add/`, removed in 01b1d046a (git history: `01b1d046a^`, `qwen3_6_moe_launch/deprecated/rms_add/`; its README has the numbers and how to build it again): since the out path changed,
 `rms_add` is as fast as it from L 32 up and faster from L 64 up; at L 1 it is 1.6 us slower (7.6 against 6.0 us).
 
 | L | 1 | 8 | 32 | 64 | 256 | 2048 | 16384 | 65536 |

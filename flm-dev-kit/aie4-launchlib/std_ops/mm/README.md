@@ -2,7 +2,7 @@
 
 `mm` is the matrix multiply of the AIE4 op library for bf16 weights. One op serves the LLM projections (qkv, z, out, router,
 down, GLU) and the vision tower (patch, qkv, proj, fc1, fc2, merger). L, K, N, the bias and the activation are numbers of each
-call. On 2026-11-13 it replaced 26 static programs (`../deprecated/mm_static/`). Design, numbers, open items: [NOTES.md](NOTES.md).
+call. On 2026-11-13 it replaced 26 static programs (removed in 01b1d046a; git history: `01b1d046a^`, `qwen3_6_moe_launch/deprecated/mm_static/`). Design, numbers, open items: [NOTES.md](NOTES.md).
 
 | item | value |
 |---|---|

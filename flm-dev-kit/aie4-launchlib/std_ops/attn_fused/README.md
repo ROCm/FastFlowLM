@@ -15,7 +15,7 @@ sequence per attention layer per token. Agent notes, tries and the audit: [NOTES
 |---|---|---|
 | `attn_fused_s` | `attn_fused_s::decode` / `attn_fused_s::metadata` | each pos up to kv_rows - 64; HEAD_DIM 256; KV_HEADS 2 or 4 (both tested on HW) |
 
-The old programs `attn_fused` (2 norm cores) and `attn_fused_r` (rerun variant) are in `../deprecated/attn_fused/`.
+The old programs `attn_fused` (2 norm cores) and `attn_fused_r` (rerun variant) were removed (git history: `01b1d046a^`, `qwen3_6_moe_launch/deprecated/attn_fused/`).
 
 ## Config: sizes and two flags (`config.toml`)
 

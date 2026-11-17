@@ -1,5 +1,7 @@
 # dqmm: notes
 
+Note: commit 01b1d046a (2026-11-16) removed `../deprecated/`. A path `../deprecated/X` here is in git history: `git show 01b1d046a^:FLM_Xclbin_AIE4/qwen3_6_moe_launch/deprecated/X`.
+
 > STATE 2026-11-14 (late): 4 programs. New: `dqmm_k` (streamed K, any K a multiple of 256, section 1.9). `plan()` takes it for K > `X_K` and for a plain call (no GLU) of L <= 128 (measured faster at all 52 A/B points there).
 > STATE 2026-11-14 (step 9 check): 3 programs (`dqmm`, `dqmm_s`, `dqmm_ab`; Makefile `PROGRAMS`; 6 A/B copies `dqmm_o*` only with `make STAGE_D_AB=1`). Keys `AB_K K_PAD X_K X_ROWS STREAM_ROWS`.
 > `make test` 273 PASS, 0 timeouts (`<work>/r2/fault/optests_summary.txt`; the 3 "FAIL" are the text "0 FAIL"). Final speed: qkv L 1024 1097, L 2048 2180 us (31.5 TFLOP/s, 54 % of model); MoE round L 1024 9.41 ms.
@@ -15,7 +17,7 @@ and the op picks the program (section 1.1).
 State 2026-11-13 (stage D): 3 programs. Two run-time images (`dqmm` use-once, L1-fed; `dqmm_s` stream) and one bf16 program (`dqmm_ab`).
 Each image takes K, the rows of the x block, GLU, L and N from the CALL (section 1.8). The config has the keys `AB_K`, `K_PAD`, `X_K`, `X_ROWS`,
 `STREAM_ROWS` and no model constant of the other projections (`D`, `V_DIM`, `MOE_I` are gone). `plan()` is pure on K, L, N, GLU.
-Sections 2 to 5 and 8 are history and keep the names of programs that are now in `../deprecated/dqmm/` (section 1.4).
+Sections 2 to 5 and 8 are history and keep the names of programs that went to `../deprecated/dqmm/` (section 1.4; now removed).
 Numbers: us a call, 1 cold call + 100 reruns in one runlist, y poisoned before the timed run and checked after it, measured on HW.
 TFLOP/s = 2 L N K / time. A MoE round = all 256 expert jobs of one layer (256 experts, top 8, random logits).
 
@@ -89,7 +91,7 @@ Speed of the image (us a call, 2026-11-13): K 2048 N 2048: L 64 89, L 100 130, L
 GLU K 2048 N 1024: L 1 to 64 57 to 58. The stream programs (section 3, 2026-11-12): qkv L 1024 1048 us; L 3000 3159; out L 1024 783; down L 1024 118; shared gate | up L 1024 249.
 A MoE round runs in 8.0 to 9.4 ms (L 256 and 1024).
 
-### 1.4 Programs that are gone (in `../deprecated/dqmm/`, see its README for files, numbers and how to build one again)
+### 1.4 Programs that are gone (were in `../deprecated/dqmm/`; its README in git history has files, numbers and how to build one again)
 
 | date | programs | replaced by |
 |---|---|---|
@@ -599,7 +601,7 @@ stays as the interface of the op. The engine must not name `kK4096`, `kGluM4`, `
   `--first 1`: only one cold call of each case (the first run of a new program).
 - More tests (step 7c): `test_dqmm_sweep.exe --package build/pkg --mode lin|img|jobs --K .. --N .. --L .. --glu 0|1|2 [--calls 100] [--rows 32,64] [--tiles 2|4] [--first 1]`;
   `test_dqmm_limits.exe [--package build/pkg]` (host throws; with the package also the sequence refusals).
-- Old programs: `../deprecated/dqmm/README.md` (files, reasons, how to build one again).
+- Old programs: git history, `../deprecated/dqmm/README.md` (files, reasons, how to build one again).
 - `make trace TRACE_PROGRAM=<program> KERNEL_SRCS=<abs path>/dqmm/kernel/<program>.cc` (default program `dqmm`). The trace
   shape of a program is `trace_l`, `trace_n` in `PROGRAMS` of the design file. Output in `build/trace/<program>/`.
 - `config.toml`: `D` (K of the plain, GLU and `dqmm_ab` programs, 2048), `V_DIM` (K of out, 4096), `MOE_I` (K of down, 512), `K_PAD` (512), `X_K` (K of the image's x store, 4096), `X_ROWS` (rows of its x block, 128).

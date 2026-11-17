@@ -1,5 +1,7 @@
 # gdn_decode: notes
 
+Note: commit 01b1d046a (2026-11-16) removed `../deprecated/`. A path `../deprecated/X` here is in git history: `git show 01b1d046a^:FLM_Xclbin_AIE4/qwen3_6_moe_launch/deprecated/X`.
+
 > STATE 2026-11-14 (step 9 check): 1 program, `gdn_decode` (the hand asm design; it was `gdn_decode_qk_1`). `make test` 12 PASS, 0 timeouts. Final speed: 48.0 us rerun, 53.5 us warm (95 % of model;
 > [../BENCHMARK_2026-11-14.md](../BENCHMARK_2026-11-14.md)). Overview: [../HANDOVER.md](../HANDOVER.md).
 
@@ -37,7 +39,7 @@ All dates are 2026. Times are us a call at 32 v heads, rerun (1 cold + 100 rerun
 | 11-12 | DECISION (user): this design is `gdn_decode` | the old C-kernel op went to `../deprecated/gdn_decode_old/`; this op was renamed (folder, files, namespace, program); the engine calls it with `qkvz` = the qkv Bind | engine decode, synthetic model B, 4 layers, 8 tokens: 3.79 ms a token before; 3.72, 3.84, 3.79 after (3 runs: equal in the noise). Logits against the CPU PASS in 3 of 3 runs, the same cosines as with the old op (0.999740 to 0.999846) | the two ops were equal in speed; this one has no limit of 3 quads a column |
 | 2026-11-14 | final benchmark after `fill_idle` | no code change. One method for all ops: 1 cold + 100 reruns, 3 rounds, load 0.4 to 1.5 (`../BENCHMARK_2026-11-14.md`) | 32 v heads 47.5 -> 48.0. Unit: us a call (rerun; warm 53.8 -> 53.5). | no change (+1.1 %) |
 
-History of the old op (in `../deprecated/gdn_decode_old/NOTES.md`): fp32 state on the vector MAC in C; pair outputs
+History of the old op (was in `../deprecated/gdn_decode_old/NOTES.md`): fp32 state on the vector MAC in C; pair outputs
 (S' buffered in the mem tile, one S2MM a core pair) took it from 47.6 to 45.4-45.7 us; one uC a column; 87 -> 75 shim BDs.
 Its best: 45.6 to 46.3 us (quiet), 53.0 us warm. This op got no gain from the hand asm loops (the DDR is the bound).
 
@@ -145,5 +147,5 @@ Done 2026-11-12 (the engine calls this op):
 - `gdn_prefill` uses the header of this op (`pack_ab_w` records, `HEADER_OPS`).
 - Detail: [README.md](README.md), the header of `iron/gdn_decode_design.py` (channel map, lock scheme),
   `../redesign/decode/REPORT.md` section 5, `../redesign/notes_archive_2026-11-12/gdn_decode_NOTES.md`,
-  `../deprecated/gdn_decode_old/` (the old op, its notes and `COMPUTE_FLOW.html`: the math).
+  git history, `../deprecated/gdn_decode_old/` (the old op, its notes and `COMPUTE_FLOW.html`: the math).
 - Prototype: `aie4-prototypes/Gate_Delta_Net_decode_single_tile`. Its hand asm phase B loop is in this op (0 us op gain).

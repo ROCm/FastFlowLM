@@ -1,5 +1,7 @@
 # dqmm — prefill's dequant matmul (Q4_K x bf16) on 12 cores, and the batched MoE's expert jobs
 
+Note: commit 01b1d046a (2026-11-16) removed `../deprecated/`. A path `../deprecated/X` here is in git history: `git show 01b1d046a^:FLM_Xclbin_AIE4/qwen3_6_moe_launch/deprecated/X`.
+
 > STATE 2026-11-14 late: a 4th program `dqmm_k` (streamed-K run-time image, `iron/dqmm_k_design.py`, `kernel/dqmm_k.cc`): x and W go through the mem tile in K parts,
 > so K has no limit (a multiple of 256; N a multiple of 64, at least 256; GLU, L, N by the call). `plan()` takes it for K > `X_K`, and for a plain call (no GLU) of L <= 128 (measured 0.45 .. 0.97 x of the resident images there). See `NOTES.md` section 1.9.
 >
@@ -40,7 +42,7 @@ Two program families read the SAME Q4_K bytes:
   Use it for **L > 128** (2.2x faster at qkv L 512 / 1024). GLU (the shared expert's gate | up): `dqmm_s_glu*`,
   use it for **L > 64** (2026-11-12).
 
-Programs today (2026-11-12 evening): 15. In `../deprecated/dqmm/` since 2026-11-12 (not built; its README has the files and
+Programs today (2026-11-12 evening): 15. Moved to `../deprecated/dqmm/` on 2026-11-12 (not built; its README has the files and
 the reasons): `dqmm_k4096` (use `dqmm_s_k4096` from L 65), `dqmm_glu_m4` (use `dqmm_s_glu*` from L 65),
 `dqmm_glu_m1`, `dqmm_k512_m1` (use `dqmm_glu_j1`, `dqmm_k512_j1`), `dqmm_glu_j2`, `dqmm_k512_j2` (the same programs as
 `dqmm_glu`, `dqmm_k512` since every program has the two-pass dequant). Tables of 2026-11-10 and 2026-11-11 below still
@@ -199,8 +201,8 @@ device (BD steering of expert addresses, see `internal notes` / launchlib
 ### The two-pass dequant (job programs 2026-11-12, all programs 2026-11-12 evening)
 
 `dqmm_glu_j1` and `dqmm_k512_j1` are twins of the (moved) `dqmm_glu_m1`, `dqmm_k512_m1`; the jobs of 64 rows run on
-`dqmm_glu` and `dqmm_k512` (the programs `dqmm_glu_j2`, `dqmm_k512_j2` were their twins and are in
-`../deprecated/dqmm/` since the evening). The same design, sequence and interface (`dqmm::jobs_metadata` with the shapes
+`dqmm_glu` and `dqmm_k512` (the programs `dqmm_glu_j2`, `dqmm_k512_j2` were their twins and went to
+`../deprecated/dqmm/` that evening). The same design, sequence and interface (`dqmm::jobs_metadata` with the shapes
 `dqmm::kGluJ1`, `kGluJ2` (= `kGlu`), `kK512J1`, `kK512J2` (= `kK512`)), the same Q4_K bytes, and bit-identical y. The dequant word
 loop (`kernel/dqmm_dequant.hpp`, the only loop of all programs now): two passes over the chunk (the rows of the low
 nibbles, then the rows of the high nibbles) at 4 cycles a half word, and the offset as `1.0 x c'` in the V slot: 8 cycles a

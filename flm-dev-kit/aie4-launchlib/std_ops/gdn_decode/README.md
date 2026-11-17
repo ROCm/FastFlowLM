@@ -10,7 +10,7 @@ w = S^T k, z = S^T q, u = beta v - (beta decay) w,  o = decay z + (k . q) u,  S'
 y        = bf16(rmsnorm_128(o) ssm_norm silu(z_gate))
 ```
 
-The engine calls this op. The old C-kernel op of the same math is in `../deprecated/gdn_decode_old/` (the math file
+The engine calls this op. The old C-kernel op of the same math was removed (git history: `01b1d046a^`, `qwen3_6_moe_launch/deprecated/gdn_decode_old/`; the math file
 `COMPUTE_FLOW.html` is there too). Agent notes, tries and numbers: [NOTES.md](NOTES.md).
 
 ## Floorplan
