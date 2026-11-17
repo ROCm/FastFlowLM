@@ -119,6 +119,9 @@ fc2 (mm), residual (host); merger LayerNorm (host), fc1 + GELU, fc2
 ```bash
 cd FLM_DLL/detail/aie_next/qwen3_5vl_npu
 make copy NPU_PLATFORM=aie_next      # developers: the op packages into pkg/ (AIE toolchain, one aiecc at a time)
+                                     # Peano: llvm-aie a79123b6 (2026-11-17 packages); the e8680ff3 that
+                                     # aietools-aie4-20261027 holds since 2026-11-16 miscompiles mvm_glu's SiLU
+                                     # and gdn_prefill: AIE_SETUP=<a setup that sets AIETOOLS_ROOT to a tree with a79123b6>
                                      # CONFIG_SETS=4b: only pkg/4b (8 ops, 7 min)
 make -j8 NPU_PLATFORM=aie_next all   # the .so and build/aie_next/lib/images/Qwen3.5-{2B,4B}-NPU2-dev04
 make NPU_PLATFORM=aie_next install FLM_REPO=<FastFlowLM>   # the .so and both images folders
@@ -164,6 +167,11 @@ Both sizes, the same library:
 | prefill 128 / 512 / 2048 | 1305 / 2440 / 2790 tok/s (98 / 210 / 735 ms) | 454 / 699 - 774 / 848 tok/s (282 / 661 - 732 / 2416 ms) |
 | load (weights + 558 kernels, ELF) | 8.3 - 16.1 s | 10.0 - 13.3 s |
 | image 28 x 28 patches + 217-token prompt (tower included) | 0.6 - 1.0 s | 1.16 s |
+
+On the shared std_ops (2026-11-17, `flm_test`, one run each, not a bench): decode 13.1 - 13.4 ms (2B), 24.6 - 26.6 ms
+(4B) a token; a 483-token prompt 2248 - 2271 tok/s (2B), 985 - 993 tok/s (4B); image 28 x 28 + 217 tokens 314 - 357 ms
+(2B), 650 - 775 ms (4B); gen, prefill (cos 0.9996 / 0.9998) and image (both sizes: "A red circle and a yellow square
+... on a blue background.") PASS.
 
 The 4B decode is the sum of its ops' times (the kernel stage's: about 24.5 ms for
 32 layers and the head). What is not checked: logits against the upstream model (no CPU model of the
