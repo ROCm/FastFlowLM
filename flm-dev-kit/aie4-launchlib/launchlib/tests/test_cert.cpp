@@ -1,6 +1,7 @@
 // Test of cert.hpp and verify.hpp: the page split (append),
 // the checks V1, V2, V5..V7 and the multi-group text (Writers, ProgramSet), used_ucs and fill_idle.
 
+#include "launch/cert/asm.hpp"
 #include "launch/cert/cert.hpp"
 #include "launch/cert/elf.hpp"
 #include "launch/cert/verify.hpp"
