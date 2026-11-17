@@ -2,8 +2,9 @@
 # gdn_decode/iron/gdn_decode_design.py -- the middle of a
 # linear-attention layer for one decode token, on the 12 cores of npu3. Each
 # core does whole v heads. Each core gets the q, k head of each of its v heads.
-# A q, k head is read once from DDR and goes to the QK_REP = 2 cores of a pair
-# through the mem tile.
+# A q, k head is read once from DDR and goes to the QK_REP cores that use it
+# through the mem tile: QK_REP = V_HEADS / QK_HEADS is 2 (a pair of cores, the
+# 35B, Qwen3.5-4B) or 1 (each core its own, Qwen3.5-2B).
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
@@ -39,8 +40,9 @@ for ALL rounds of the column (17 input BDs a column), all queued at the start:
       a core never waits for its output (the 3 MiB mem tile).
   mem MM2S MT_MM2S_OUT[p] (pair p = cores 2p, 2p + 1) --> shim S2MM SHIM_S2MM_OUT[p]: per
       round S' of the 2 heads of the pair (128 KB in a row in DDR); when all tails are in: y,
-      the q|k state of the even core (the pair shares a q|k head), the v state of both cores.
-      4 shim BDs a pair for all rounds. One shim S2MM channel writes ~25 GB/s: one a pair.
+      the q|k state of the even core (QK_REP 2: the pair shares a q|k head; QK_REP 1: then the
+      one of the odd core), the v state of both cores. 4 shim BDs a pair for all rounds (5 at
+      QK_REP 1). One shim S2MM channel writes ~25 GB/s: one a pair.
 
 Hazard (an area A_QK / A_V has 4 readers, the mem MM2S channels 0..3): with a counting lock
 (full += C nh a launch, each reader takes 1 a round) a reader that wraps into the next launch
@@ -120,7 +122,7 @@ def make_numbers(config):
     assert n.Z_OFFSET >= 2 * n.QK_HEADS * n.DK + n.V_HEADS * n.DV, "z comes after the qkv row"
     assert n.V_HEADS % n.QK_HEADS == 0
     n.add("QK_REP", n.V_HEADS // n.QK_HEADS, "v heads that share one q, k head.")
-    assert n.QK_REP == 2, "a pair of cores (2p, 2p + 1) has one q, k head: the pair outputs"
+    assert n.QK_REP in (1, 2), "a pair of cores (2p, 2p + 1) has one q, k head (2) or two (1)"
     n.add("Q_SCALE", float(bfloat16(1.0 / np.sqrt(n.DK))), "bf16(1 / sqrt(DK)): the scale of q.")
     n.add("LANES", 32, "fp32 in a vector: v rows of a state slab.")
     n.add("HEAD_SLABS", n.DV // n.LANES, "State slabs of a head.")
@@ -140,7 +142,7 @@ def make_numbers(config):
     n.add("NH_MAX", max(nh), "Most heads of a core.")
     assert min(nh) >= 1, "each column needs a round: V_HEADS >= COLS * CORES"
     # 16 BDs a mem tile channel: MM2S r has the S and 3 gather BDs a head; MM2S OUT has 2 S' BDs a round and 3 tail BDs
-    assert 4 * n.NH_MAX <= 16 and 2 * n.NH_MAX + 3 <= 16, "a mem tile channel has 16 BDs"
+    assert 4 * n.NH_MAX <= 16 and 2 * n.NH_MAX + 5 - n.QK_REP <= 16, "a mem tile channel has 16 BDs"
     # Rows of a channel set: a q|k set (q head | k head) or a v set (v head)
     n.add("QK_CH", 2 * n.DK, "bf16 in a row of a q|k set.")
     n.add("V_CH", n.DV, "bf16 in a row of a v set.")
@@ -186,6 +188,7 @@ def make_numbers(config):
     # Shim BDs (spec 7.4.4, p.336): MM2S 0, 1 and S2MM 0 use BDs 0..15, MM2S 2, 3 and S2MM 1 use BDs 16..31.
     n.add("SHIM_BD_IN", (0, 5, 16, 18), "First shim BD of MM2S channel r: its inputs, ab, then S (the last BD).")
     n.add("SHIM_BD_OUT", (10, 23), "First shim BD of the S2MM channel of pair p (4 BDs: S', y, q|k state, v state).")
+    n.add("SHIM_BD_QK1", (14, 27), "Shim BD of pair p for the q|k state of the odd core (QK_REP 1 only).")
     return n
 
 
@@ -337,11 +340,13 @@ def design(n, trace_size=0):
             so_prod = [lock(mt, lock_id=next(ids), init=nh) for _ in range(C)]
             so_cons = [lock(mt, lock_id=next(ids), init=0) for _ in range(C)]
             # tails of pair p: free (init: its 2 nh tails) and full; the 3 readers (y, q|k state,
-            # v state) run in turn through 2 relay locks
+            # v state) run in turn through 2 relay locks (3 at QK_REP 1)
             tl_free = [lock(mt, lock_id=next(ids), init=2 * nh) for _ in range(2)]
             tl_full = [lock(mt, lock_id=next(ids), init=0) for _ in range(2)]
             tl_mid1 = [lock(mt, lock_id=next(ids), init=0) for _ in range(2)]
             tl_mid2 = [lock(mt, lock_id=next(ids), init=0) for _ in range(2)]
+            # QK_REP 1: a 4th reader (the q|k state of the odd core) after a 3rd relay lock
+            tl_mid3 = [lock(mt, lock_id=next(ids), init=0) for _ in range(2)] if n.QK_REP == 1 else tl_mid2
 
             @memtile_dma(mt)
             def _(block):
@@ -418,7 +423,8 @@ def design(n, trace_size=0):
 
                 # MM2S MT_MM2S_OUT[p] --> shim S2MM SHIM_S2MM_OUT[p]: per round S' of core 2p, then
                 # 2p + 1; when all tails are in: y of the 2 cores of each round, the q|k state of the
-                # even core (one q|k head a pair: [SR][q | k][DKW] in its tail), the v state of both.
+                # even core ([SR][q | k][DKW] in its tail; one q|k head a pair at QK_REP 2), at QK_REP 1
+                # then the one of the odd core, the v state of both.
                 assert n.QK_CH // 2 == 2 * DKW
                 for p in range(2):
                     bds = [(s_out[2 * p + q], HW, so_cons[2 * p + q], so_prod[2 * p + q], dict(offset=i * HW))
@@ -428,7 +434,12 @@ def design(n, trace_size=0):
                          dict(sizes=[nh, 2, n.Y_WORDS], strides=[2 * TW, TW, 1], value_to_acquire=2 * nh)),
                         (tl[p], nh * n.QK_ST_WORDS, tl_mid1[p], tl_mid2[p],
                          dict(offset=n.Y_WORDS, sizes=[nh, n.QK_ST_WORDS], strides=[2 * TW, 1])),
-                        (tl[p], nh * 2 * n.V_ST_WORDS, tl_mid2[p], tl_free[p],
+                    ]
+                    if n.QK_REP == 1:
+                        bds.append((tl[p], nh * n.QK_ST_WORDS, tl_mid2[p], tl_mid3[p],
+                                    dict(offset=TW + n.Y_WORDS, sizes=[nh, n.QK_ST_WORDS], strides=[2 * TW, 1])))
+                    bds += [
+                        (tl[p], nh * 2 * n.V_ST_WORDS, tl_mid3[p], tl_free[p],
                          dict(offset=n.Y_WORDS + n.QK_ST_WORDS, sizes=[nh, 2, n.V_ST_WORDS],
                               strides=[2 * TW, TW, 1], value_to_release=2 * nh)),
                     ]
@@ -531,6 +542,9 @@ def design(n, trace_size=0):
                     copy(c, S2MM, ch, o + 1, y, h * n.DV, [1, 1, nh, 2 * n.DV], [0, 0, HS * n.DV, 1])
                     copy(c, S2MM, ch, o + 2, conv_state, h // n.QK_REP * n.DK, [nh, SR, 2, n.DK],
                          [qk_step, ROW_LEN, QK_LEN, 1])
+                    if n.QK_REP == 1:
+                        copy(c, S2MM, ch, n.SHIM_BD_QK1[p], conv_state, (h + 1) * n.DK, [nh, SR, 2, n.DK],
+                             [qk_step, ROW_LEN, QK_LEN, 1])
                     copy(c, S2MM, ch, o + 3, conv_state, 2 * QK_LEN + h * n.DV, [nh, 2, SR, n.DV],
                          [HS * n.DV, n.DV, ROW_LEN, 1], token=True)
 

@@ -13,9 +13,10 @@
 // separates the rule's error from the SiLU approximation's (35B shape only).
 //
 // Shapes: the CPU reference is the 35B's (LIN_V_HEADS v heads, LIN_QKV channels). A package with
-// another V_HEADS (QK_HEADS = V_HEADS / 2) gets the 35B data by head h -> h % LIN_V_HEADS (q, k
-// head g -> g % 16): the heads are independent, so the output of head h must equal the CPU's of
-// head h % LIN_V_HEADS. This checks the edge shapes (V_HEADS 24, 36, ...; make test CONFIG=...).
+// another V_HEADS (QK_HEADS = V_HEADS / QK_REP, QK_REP 2 or 1) gets the 35B data by head
+// h -> h % LIN_V_HEADS (q, k head g -> the one of 35B v head g QK_REP % LIN_V_HEADS, i.e. g % 16 at
+// QK_REP 2): the heads are independent, so the output of head h must equal the CPU's of head
+// h % LIN_V_HEADS. This checks the edge shapes (V_HEADS 24, 36, ...; make test CONFIG=...).
 //
 // Checks (cosine and relative L2 of y and S, conv state bit for bit):
 //   cold      one call (not a rerun) from the start state, against the CPU
@@ -87,7 +88,10 @@ int main(int argc, char **argv) {
   constexpr int V = pk::V_HEADS, QKH = pk::QK_HEADS, ROWV = pk::ROW_LEN, PO = V * LIN_DV;
   constexpr int BQK = (LIN_QKV - H * LIN_DV) / 2 / LIN_DK; // q (or k) heads of the 35B row
   constexpr int DX = pk::D;                                // x has the D of the package (the config)
-  static_assert(pk::DK == LIN_DK && pk::DV == LIN_DV && QKH * 2 == V);
+  static_assert(pk::DK == LIN_DK && pk::DV == LIN_DV && QKH * pk::QK_REP == V);
+  static_assert(H == 2 * BQK, "the 35B: 2 v heads a q, k head");
+  // q, k head g of the package -> the 35B's q, k head of the 35B v head g QK_REP % H
+  auto qk_src = [](size_t g) { return (g * pk::QK_REP % H) / 2; };
   constexpr bool kModel = V == H && ROWV == LIN_QKV; // the 35B's shape: the conv1d app runs too
   constexpr size_t kStateFloats = (size_t)V * DKV;
   xrt::device device(0);
@@ -108,9 +112,9 @@ int main(int argc, char **argv) {
   float *S = (float *)(pc + kS);
   // The 35B's data (base_*) and the package's, by the channel map src: package channel -> 35B channel
   auto src = [&](size_t p) -> size_t {
-    if (p < (size_t)QKH * LIN_DK) return (p / LIN_DK % BQK) * LIN_DK + p % LIN_DK;                         // q
+    if (p < (size_t)QKH * LIN_DK) return qk_src(p / LIN_DK) * LIN_DK + p % LIN_DK;                         // q
     p -= (size_t)QKH * LIN_DK;
-    if (p < (size_t)QKH * LIN_DK) return (size_t)BQK * LIN_DK + (p / LIN_DK % BQK) * LIN_DK + p % LIN_DK; // k
+    if (p < (size_t)QKH * LIN_DK) return (size_t)BQK * LIN_DK + qk_src(p / LIN_DK) * LIN_DK + p % LIN_DK; // k
     p -= (size_t)QKH * LIN_DK;
     return (size_t)2 * BQK * LIN_DK + (p / LIN_DV % H) * LIN_DV + p % LIN_DV;                              // v
   };

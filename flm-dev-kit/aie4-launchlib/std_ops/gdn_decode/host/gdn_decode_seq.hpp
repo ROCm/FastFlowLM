@@ -83,8 +83,8 @@ namespace gdn_decode
 		//   MM2S 1   5 v raw | z, 6 v state, 7 v w, 8 ab of core 1, 9 S of core 1
 		//   MM2S 2   16 ab of core 2, 17 S of core 2
 		//   MM2S 3   18 x, 19 ssm_norm, 20 A | dt_bias, 21 ab of core 3, 22 S of core 3
-		//   S2MM 0   10 S', 11 y, 12 q|k state, 13 v state (pair 0)
-		//   S2MM 1   23 S', 24 y, 25 q|k state, 26 v state (pair 1)
+		//   S2MM 0   10 S', 11 y, 12 q|k state, 13 v state (pair 0); 14 q|k state of core 1 (QK_REP 1)
+		//   S2MM 1   23 S', 24 y, 25 q|k state, 26 v state (pair 1); 27 q|k state of core 3 (QK_REP 1)
 		for (int c = 0; c < COLS; ++c)
 		{
 			const uint32_t nh = COL_NH[c], hc = COL_H0[c], qk = hc / QK_REP * DK, v = 2 * QK_LEN + hc * DV;
@@ -121,9 +121,10 @@ namespace gdn_decode
 			shim_linear(seq, m[3], b[3] + 1, bf16, ssm_norm, 0, DV);
 			shim_copy(seq, m[3], b[3] + 2, f32, ab_w, ABW_A, {1, 2, V_HEADS, 1}, {0, ABW_DT - ABW_A, ABW_WORDS, 1});
 			ab_S(3, b[3] + 3);
-			// Pair p (cores 2p, 2p + 1) has the heads h, h + 1 of each round and the q|k head h / QK_REP. Its
-			// shim S2MM channel gets: S' of the 2 heads of each round (128 KB in a row), y, the q|k state of
-			// the pair, the v state of its 2 cores (4 BDs, one a type, for all rounds). Token on the last.
+			// Pair p (cores 2p, 2p + 1) has the heads h, h + 1 of each round and the q|k heads h / QK_REP,
+			// (h + 1) / QK_REP. Its shim S2MM channel gets: S' of the 2 heads of each round (128 KB in a row),
+			// y, the q|k state of the even core (at QK_REP 1 then of the odd core), the v state of its 2
+			// cores (one BD a part, for all rounds), in the order the mem tile sends. Token on the last.
 			for (int p = 0; p < 2; ++p)
 			{
 				const npu_utils::shim_channel ch{c, dma_dir::s2mm, SHIM_S2MM_OUT[p]};
@@ -133,6 +134,9 @@ namespace gdn_decode
 				shim_copy(seq, ch, bd + 1, bf16, y, h * DV, {1, 1, nh, 2 * DV}, {0, 0, HS * DV, 1});
 				shim_copy(seq, ch, bd + 2, bf16, conv_state, h / QK_REP * DK, {nh, STATE_ROWS, 2, DK},
 						  {QK_STEP, ROW_LEN, QK_LEN, 1});
+				if constexpr (QK_REP == 1)
+					shim_copy(seq, ch, SHIM_BD_QK1[p], bf16, conv_state, (h + 1) * DK, {nh, STATE_ROWS, 2, DK},
+							  {QK_STEP, ROW_LEN, QK_LEN, 1});
 				shim_copy(seq, ch, bd + 3, bf16, conv_state, 2 * QK_LEN + h * DV, {nh, 2, STATE_ROWS, DV},
 						  {HS * DV, DV, ROW_LEN, 1}, true);
 			}
