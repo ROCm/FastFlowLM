@@ -117,7 +117,13 @@ CONFIG = {
 }
 
 FIRST_ROW = 2  # array row of the first core
-STACK_BYTES = 12288  # the kernel keeps X_K / CHUNK_K q4k::XChunk (5 KiB) on the stack
+# The kernel keeps X_K / CHUNK_K q4k::XChunk on the stack: 12 KiB holds X_K 6144 (aiecc measured X_K 9216 at
+# 14464 B, 2026-11-16); above 6144, 1 KiB more for each 1024 of X_K (stack_bytes()).
+STACK_BYTES = 12288
+
+
+def stack_bytes(x_k):
+    return STACK_BYTES + 1024 * max(0, -(-(x_k - 6144) // 1024))
 # A key of an old config and its new name: the config reader says "K_MAX is now X_K".
 RENAMED = {"K_MAX": "X_K"}
 
@@ -167,8 +173,8 @@ def make_numbers(config, program):
     n.add("PICK_LANES", 32, "Rows (and lanes) of the picker matrix (bf16).")
     assert n.Q_WORDS * 4 == n.TILES * n.Q_GROUP_READS * n.STAGE_BYTES
     # x and y
-    assert n.X_K <= 3 * n.D, "the x slot (3 D) must hold x of X_K"
-    n.add("X_LEN", 3 * n.D, "bf16 of the x slot: [h | r | w] in norm mode; else x, sent again to fill the slot.")
+    n.add("X_LEN", max(3 * n.D, n.X_K),
+          "bf16 of the x slot: [h | r | w] in norm mode (then padding when X_K > 3 D); else x, sent again to fill the slot.")
     n.add("XH_LEN", 2 * n.D, "bf16 of [x | h'] (norm mode).")
     n.add("Y_LEN", n.PANEL_ROWS // (2 if n.GLU else 1), "bf16 of the y of a panel.")
     assert n.X_K % (2 * n.CHUNK_K) == 0 and n.D % (2 * n.CHUNK_K) == 0
@@ -295,7 +301,7 @@ def design(n, trace_size=0):
                 y_prod = lock(ct, lock_id=LOCK_Y_PROD, init=1)
                 y_cons = lock(ct, lock_id=LOCK_Y_CONS, init=0)
 
-                @core(ct, stack_size=STACK_BYTES)
+                @core(ct, stack_size=stack_bytes(n.X_K))
                 def _():
                     zero_int32(pp, n.PP_LEN)  # one time: the BD chains start at slot 0
                     make_pick(pick)

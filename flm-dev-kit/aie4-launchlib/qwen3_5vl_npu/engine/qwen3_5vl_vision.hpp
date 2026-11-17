@@ -9,22 +9,25 @@
 // Rows R = S rounded up to 256; one set of apps per R in kRows, an image runs
 // on the smallest R that holds it (rows past S: padding, keys past S masked).
 //
-//   patch embed              vision_mm k1536 (bias)                  NPU
+//   patch embed              mm (bias)                               NPU
 //   + bilinear pos_embed     48 x 48 grid, 4 taps                    host
 //   per block (24):
 //     norm1                  LayerNorm                               host
-//     qkv                    vision_mm k1024 (bias)                  NPU
-//     2-D rope + pack        vision_attn::pack_block                 host
-//     attention              vision_attn (non-causal)                NPU
-//     proj                   vision_mm k1024 (bias)                  NPU
+//     qkv                    mm (bias)                               NPU
+//     2-D rope + pack        vision_attn_row::pack_block             host
+//     attention              vision_attn_row (non-causal)            NPU
+//     proj                   mm (bias)                               NPU
 //     residual, norm2        x += proj; LayerNorm                    host
-//     fc1 + GELU, fc2        vision_mm k1024 (GELU), k4096           NPU
+//     fc1 + GELU, fc2        mm (bias, GELU), mm (bias)              NPU
 //     residual               x += fc2                                host
 //   merger: LayerNorm, 4 patches -> a row, fc1 + GELU, fc2            host, NPU
 //
 // The NPU calls are dynamic apps (each loads its program itself), made per R
 // against block 0's weights; a block runs them on its own weights BO. The host
-// steps between them are why the tower is not one runlist.
+// steps between them are why the tower is not one runlist. mm takes K, N, the
+// rows and the activation as numbers of the call (one op for every projection);
+// the attention's sequence depends on the image's key block count, so each R
+// has one attention app for each key block count of the S that run on it.
 //
 //===----------------------------------------------------------------------===//
 
@@ -32,8 +35,8 @@
 
 #include "qwen3_5vl_model.hpp"
 
+#include "mm_seq.hpp"
 #include "vision_attn_seq.hpp"
-#include "vision_mm_seq.hpp"
 
 #include <array>
 #include <cmath>
@@ -44,11 +47,8 @@
 
 namespace qv = qwen3_5vl_spec::vision;
 
-// vision_mm's program shapes: fixed names from another model, K from config/vision_mm.toml
-static_assert(vision_mm::kK1536.k == qv::patch_dim && vision_mm::kK4352.k == qv::intermediate_size &&
-                  vision_mm::kK4608.k == qv::hidden_size && qv::merge_rows * qv::hidden_size == qv::intermediate_size,
-              "config/vision_mm.toml: a K is not the model's");
-static_assert(vision_attn::HEADS == qv::num_heads && vision_attn::HEAD_DIM == qv::head_dim,
+static_assert(qv::merge_rows * qv::hidden_size == qv::intermediate_size, "the merger's K is the tower's intermediate size");
+static_assert(vision_attn_row::HEADS == qv::num_heads && vision_attn_row::HEAD_DIM == qv::head_dim,
               "config/vision_attn.toml: a number is not the model's");
 
 class qwen3_5vl_vision {
@@ -66,50 +66,50 @@ public:
       file.read(prefix + name, out.data(), count * 2);
       return out;
     };
-    // a projection: q4nx blocks [N/64][K/512][64][512] + bias -> vision_mm's stream order in `into`.`part`
-    auto project = [&](arena &into, const char *part, const std::string &name, const vision_mm::Shape &shape, int N,
-                       bool gelu) {
-      const std::vector<uint16_t> w = host(name + ".weight", (size_t)N * shape.k), bias = host(name + ".bias", N);
-      vision_mm::pack_weights(shape, into.ptr(part), w.data(), bias.data(), N, N, gelu, 512);
+    // a projection: q4nx blocks [N/64][K/512][64][512] + bias -> mm's order (with the bias step) in `into`.`part`
+    auto project = [&](arena &into, const char *part, const std::string &name, int k, int N) {
+      const std::vector<uint16_t> w = host(name + ".weight", (size_t)N * k), bias = host(name + ".bias", N);
+      mm::pack_weights(k, into.ptr(part), w.data(), bias.data(), N, N, 512);
     };
-    patch.reserve("proj", vision_mm::weight_bytes(vision_mm::kK1536, qv::hidden_size));
+    constexpr int H = qv::hidden_size, I = qv::intermediate_size;
+    patch.reserve("proj", mm::weight_bytes(qv::patch_dim, H, true));
     patch.allocate(model.device, false);
-    project(patch, "proj", "patch_embed.proj", vision_mm::kK1536, qv::hidden_size, false);
+    project(patch, "proj", "patch_embed.proj", qv::patch_dim, H);
     patch.sync_to_device();
     pos_embed = host("pos_embed.weight", (size_t)qv::num_position_embeddings * qv::hidden_size);
     blocks.resize(qv::depth);
     norms.resize(qv::depth);
     for (int block = 0; block < qv::depth; ++block) {
       arena &weights = blocks[block];
-      weights.reserve("qkv", vision_mm::weight_bytes(vision_mm::kK4608, 3 * qv::hidden_size));
-      weights.reserve("proj", vision_mm::weight_bytes(vision_mm::kK4608, qv::hidden_size));
-      weights.reserve("fc1", vision_mm::weight_bytes(vision_mm::kK4608, qv::intermediate_size));
-      weights.reserve("fc2", vision_mm::weight_bytes(vision_mm::kK4352, qv::hidden_size));
+      weights.reserve("qkv", mm::weight_bytes(H, 3 * H, true));
+      weights.reserve("proj", mm::weight_bytes(H, H, true));
+      weights.reserve("fc1", mm::weight_bytes(H, I, true));
+      weights.reserve("fc2", mm::weight_bytes(I, H, true));
       weights.allocate(model.device, false);
       const std::string at = "blocks." + std::to_string(block) + ".";
-      project(weights, "qkv", at + "attn.qkv", vision_mm::kK4608, 3 * qv::hidden_size, false);
-      project(weights, "proj", at + "attn.proj", vision_mm::kK4608, qv::hidden_size, false);
-      project(weights, "fc1", at + "mlp.linear_fc1", vision_mm::kK4608, qv::intermediate_size, true);
-      project(weights, "fc2", at + "mlp.linear_fc2", vision_mm::kK4352, qv::hidden_size, false);
+      project(weights, "qkv", at + "attn.qkv", H, 3 * H);
+      project(weights, "proj", at + "attn.proj", H, H);
+      project(weights, "fc1", at + "mlp.linear_fc1", H, I);
+      project(weights, "fc2", at + "mlp.linear_fc2", I, H);
       weights.sync_to_device();
       for (const char *norm : {"norm1", "norm2"})
         for (const char *what : {"weight", "bias"})
           norms[block].push_back(host(at + norm + "." + what, qv::hidden_size));
     }
-    merger.reserve("fc1", vision_mm::weight_bytes(vision_mm::kK4352, qv::intermediate_size));
-    merger.reserve("fc2", vision_mm::weight_bytes(vision_mm::kK4352, qv::out_hidden_size));
+    merger.reserve("fc1", mm::weight_bytes(I, I, true));
+    merger.reserve("fc2", mm::weight_bytes(I, qv::out_hidden_size, true));
     merger.allocate(model.device, false);
-    project(merger, "fc1", "merger.linear_fc1", vision_mm::kK4352, qv::intermediate_size, true); // HF: erf-GELU; the op's tanh form is within 1e-3
-    project(merger, "fc2", "merger.linear_fc2", vision_mm::kK4352, qv::out_hidden_size, false);
+    project(merger, "fc1", "merger.linear_fc1", I, I); // GELU in the call (HF: erf-GELU; the op's tanh form is within 1e-3)
+    project(merger, "fc2", "merger.linear_fc2", I, qv::out_hidden_size);
     merger.sync_to_device();
     merger_norm = {host("merger.norm.weight", qv::hidden_size), host("merger.norm.bias", qv::hidden_size)};
 
-    const size_t rows = kMaxRows, merged = vision_mm::padded_rows(vision_mm::kK4352, kMaxRows / qv::merge_rows);
+    const size_t rows = kMaxRows, merged = kMaxRows / qv::merge_rows;
     activations.reserve("pixels", rows * qv::patch_dim * 2);
     activations.reserve("ln", rows * qv::hidden_size * 2);
     activations.reserve("qkv", rows * 3 * qv::hidden_size * 2);
-    activations.reserve("q", vision_attn::q_bytes(kMaxRows));
-    activations.reserve("kv", vision_attn::kv_bytes(kMaxRows));
+    activations.reserve("q", vision_attn_row::q_bytes(kMaxRows));
+    activations.reserve("kv", vision_attn_row::kv_bytes(kMaxRows));
     activations.reserve("attn", rows * qv::hidden_size * 2);
     activations.reserve("y", rows * qv::hidden_size * 2); // patch embed, proj and fc2 out
     activations.reserve("fc", rows * qv::intermediate_size * 2);
@@ -122,40 +122,38 @@ public:
   /// Every R's dynamic apps, on the model's (new) npu manager before its build().
   void build() {
     apps.clear();
+    attention_apps.clear();
     auto activation = [&](const char *part) { return activations.bind(kActivations, part); };
     auto create = [&](std::unique_ptr<npu_utils::npu_metadata> meta) {
       return model.npu->create_dynamic_app(std::move(meta));
     };
     const arena &block = blocks[0];
+    constexpr int H = qv::hidden_size, I = qv::intermediate_size;
+    // y [rows][N] = act(x [rows][k] W^T + b)
+    auto project = [&](int k, int rows, int N, bool gelu, const char *x, Bind w, const char *y) {
+      return create(std::make_unique<mm::metadata>(k, rows, N, gelu ? mm::Act::gelu : mm::Act::none, activation(x), w,
+                                                   activation(y), 0, 0, true));
+    };
+    int smaller = 0; // the next smaller R: the S of R are smaller + 1 .. R
     for (int R : kRows) {
       const int merged = R / qv::merge_rows;
       apps.emplace(R, std::vector<npu_utils::npu_app>{
-          // 1 patch embed (+ bias)
-          create(std::make_unique<vision_mm::metadata>(vision_mm::kK1536, R, qv::hidden_size,
-                                                       activation("pixels"), patch.bind(kWeights, "proj"), activation("y"))),
-          // b2 qkv (+ bias)
-          create(std::make_unique<vision_mm::metadata>(vision_mm::kK4608, R, 3 * qv::hidden_size, activation("ln"),
-                                                       block.bind(kWeights, "qkv"), activation("qkv"))),
-          // b4 attention, non-causal (its buffers only: the activations as buffer 0)
-          create(std::make_unique<vision_attn::metadata>(R, activations.bind(0, "q"), activations.bind(0, "kv"),
-                                                         activations.bind(0, "attn"), qv::hidden_size)),
-          // b5 proj (+ bias)
-          create(std::make_unique<vision_mm::metadata>(vision_mm::kK4608, R, qv::hidden_size, activation("attn"),
-                                                       block.bind(kWeights, "proj"), activation("y"))),
-          // b7 fc1 + bias + GELU
-          create(std::make_unique<vision_mm::metadata>(vision_mm::kK4608, R, qv::intermediate_size, activation("ln"),
-                                                       block.bind(kWeights, "fc1"), activation("fc"))),
-          // b8 fc2 + bias
-          create(std::make_unique<vision_mm::metadata>(vision_mm::kK4352, R, qv::hidden_size, activation("fc"),
-                                                       block.bind(kWeights, "fc2"), activation("y"))),
-          // m2 merger fc1 + bias + GELU
-          create(std::make_unique<vision_mm::metadata>(vision_mm::kK4352, merged, qv::intermediate_size,
-                                                       activation("merged"), merger.bind(kWeights, "fc1"),
-                                                       activation("merger_fc"))),
-          // m3 merger fc2 + bias
-          create(std::make_unique<vision_mm::metadata>(vision_mm::kK4352, merged, qv::out_hidden_size,
-                                                       activation("merger_fc"), merger.bind(kWeights, "fc2"),
-                                                       activation("out")))});
+          project(qv::patch_dim, R, H, false, "pixels", patch.bind(kWeights, "proj"), "y"),     // 1 patch embed
+          project(H, R, 3 * H, false, "ln", block.bind(kWeights, "qkv"), "qkv"),                 // b2 qkv
+          project(H, R, H, false, "attn", block.bind(kWeights, "proj"), "y"),                    // b5 proj
+          project(H, R, I, true, "ln", block.bind(kWeights, "fc1"), "fc"),                       // b7 fc1 + GELU
+          project(I, R, H, false, "fc", block.bind(kWeights, "fc2"), "y"),                       // b8 fc2
+          project(I, merged, I, true, "merged", merger.bind(kWeights, "fc1"), "merger_fc"),      // m2 merger fc1 + GELU
+          project(I, merged, qv::out_hidden_size, false, "merger_fc", merger.bind(kWeights, "fc2"), "out")}); // m3
+      // b4 attention, non-causal, one app for each key block count of the S of R (its buffers only: the activations
+      // as buffer 0)
+      for (int key_blocks = vision_attn_row::key_blocks(smaller + 1); key_blocks <= vision_attn_row::key_blocks(R);
+           ++key_blocks)
+        attention_apps.emplace(std::make_pair(R, key_blocks),
+                               create(std::make_unique<vision_attn_row::metadata>(
+                                   key_blocks * vision_attn_row::BLK, R, activations.bind(0, "q"),
+                                   activations.bind(0, "kv"), activations.bind(0, "attn"), H)));
+      smaller = R;
     }
   }
 
@@ -169,13 +167,14 @@ public:
     while (R < S)
       R *= 2;
     const std::vector<npu_utils::npu_app> &app = apps.at(R);
-    enum { kPatch, kQkv, kAttn, kProj, kFc1, kFc2, kMergerFc1, kMergerFc2 };
+    enum { kPatch, kQkv, kProj, kFc1, kFc2, kMergerFc1, kMergerFc2, kAttn };
+    const npu_utils::npu_app &attention = attention_apps.at({R, vision_attn_row::key_blocks(S)});
     npu_utils::npu_dynamic_list &list = model.npu->dynamic_list();
     auto run = [&](std::initializer_list<std::pair<int, arena *>> calls) {
       list.clear();
       for (const auto &[index, weights] : calls)
-        list.add(app[index], weights ? std::vector<xrt::bo>{weights->bo(), activations.bo()}
-                                     : std::vector<xrt::bo>{activations.bo()});
+        list.add(index == kAttn ? attention : app[index], weights ? std::vector<xrt::bo>{weights->bo(), activations.bo()}
+                                                                  : std::vector<xrt::bo>{activations.bo()});
       list.execute();
       list.wait();
     };
@@ -277,10 +276,10 @@ public:
       uint8_t *q_buf = activations.ptr("q"), *kv_buf = activations.ptr("kv");
 #pragma omp parallel for
       for (int head = 0; head < qv::num_heads; ++head)
-        for (int b = 0; b < R / vision_attn::BLK; ++b)
-          vision_attn::pack_block(S, R, head, b, qkv, 3 * H, 0, H, 2 * H, cs.data(), sn.data(), q_buf, kv_buf);
-      activations.sync_to_device("q", vision_attn::q_bytes(R));
-      activations.sync_to_device("kv", vision_attn::kv_bytes(R));
+        for (int b = 0; b < R / vision_attn_row::QROWS; ++b)
+          vision_attn_row::pack_block(S, R, head, b, qkv, 3 * H, 0, H, 2 * H, cs.data(), sn.data(), q_buf, kv_buf);
+      activations.sync_to_device("q", vision_attn_row::q_bytes(R));
+      activations.sync_to_device("kv", vision_attn_row::kv_bytes(S));
       // b4 attention, b5 proj
       run({{kAttn, nullptr}, {kProj, weights}});
       // b6 residual, norm2; b7 fc1 + GELU, b8 fc2; b9 residual
@@ -305,7 +304,8 @@ public:
   std::vector<std::vector<std::vector<uint16_t>>> norms; // [depth]: norm1 w, b, norm2 w, b (host)
   std::array<std::vector<uint16_t>, 2> merger_norm;
   std::vector<uint16_t> pos_embed;                    // [2304][1024] bf16 (host)
-  std::map<int, std::vector<npu_utils::npu_app>> apps; // [R]: build()'s, in the order forward() names them
+  std::map<int, std::vector<npu_utils::npu_app>> apps; // [R]: build()'s projections, in the order forward() names them
+  std::map<std::pair<int, int>, npu_utils::npu_app> attention_apps; // [{R, key blocks}]: build()'s attention
   double last_ms = 0;                                 // the last image's tower
 
 private:

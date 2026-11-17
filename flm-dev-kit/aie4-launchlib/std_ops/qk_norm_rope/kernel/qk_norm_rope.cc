@@ -104,7 +104,8 @@ __attribute__((noinline)) void norm_rope(bf16 *restrict x, const bf16 *restrict 
   //    depend on each other, so the multiplies of one fill the latency of the other. All the
   //    addresses are constant offsets of one pointer, so the compiler sees that the stores of
   //    head h do not alias the loads of head h + 1.
-  static_assert(HPR == 1 || HPR >= MAX_HEADS, "all the heads share a rope row, or each has its own");
+  // the q call passes heads = Q_HEADS = HPR (any head count up to MAX_HEADS), the k call HPR = 1
+  static_assert(HPR == 1 || HPR == Q_HEADS, "all the heads of a q row share a rope row, or each k row has its own");
   constexpr int CS_STEP = HPR == 1 ? ROPE_DIM : 0;
   auto stage1 = [&](bf16 *xh, float r, vbf &n0, vbf &n1) __attribute__((always_inline)) {
     vbf n[STEPS];

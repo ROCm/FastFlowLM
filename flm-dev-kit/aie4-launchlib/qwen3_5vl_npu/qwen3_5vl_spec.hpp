@@ -89,8 +89,6 @@ constexpr int lin_qk_dim = linear_num_key_heads * linear_key_head_dim;    // 204
 constexpr int lin_v_dim = linear_num_value_heads * linear_value_head_dim; // 2B 2048, 4B 4096
 constexpr int lin_qkv_dim = 2 * lin_qk_dim + lin_v_dim;                   // conv1d channels: 2B 6144, 4B 8192
 constexpr int lin_conv_state_rows = linear_conv_kernel_dim - 1;
-/// The prefill alpha | beta gemm's output row: alpha [v heads] | beta [v heads] | zeros (gemm's Dout is a multiple of 64).
-constexpr int lin_ab_row = (2 * linear_num_value_heads + 63) / 64 * 64;
 constexpr int kLinearLayer = 0, kFullLayer = full_attention_interval - 1; // the first layer of each kind
 static_assert(!is_full(kLinearLayer) && is_full(kFullLayer));
 constexpr int full_layers = num_hidden_layers / full_attention_interval; // 2B 6, 4B 8

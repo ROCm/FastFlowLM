@@ -12,26 +12,29 @@
 // runlist). build() declares per chunk size one runlist of every layer, then
 // the final norm and lm_head of row L - 1 (graph.md section 5):
 //   linear layer (5a)                          full-attention layer (5b)
-//   rms_norm input norm + residual add         rms_norm input norm + residual add
-//   q4k_dequant + gemm  qkv                    q4k_dequant + gemm  q | gate | k | v
-//   q4k_dequant + gemm  z                      qk_norm_rope (K/V into the cache)
-//   gemm alpha | beta (bf16 weight)            attn_prefill (causal, gated)
-//   conv1d (+ SiLU, conv state)                q4k_dequant + gemm  o_proj
-//   gdn_prefill_group (delta rule, S)          rms_norm post norm + residual add
+//   rms_add input norm + residual add          rms_add input norm + residual add
+//   dqmm qkv                                   dqmm q | gate | k | v
+//   dqmm z                                     qk_norm_rope (K/V into the cache)
+//   dqmm_ab alpha | beta (bf16 panel)          attn_prefill_row (causal, gated)
+//   conv1d (+ SiLU, conv state)                dqmm o_proj
+//   gdn_prefill_group (delta rule, S)          rms_add post norm + residual add
 //   rms_gated (gated RMSNorm)                  MLP as on the left
-//   q4k_dequant + gemm  out_proj
-//   rms_norm post norm + residual add
-//   q4k_dequant + gemm  gate | up (GLU panels)
-//   silu_mul (panel 32)
-//   q4k_dequant + gemm  down
+//   dqmm out_proj
+//   rms_add post norm + residual add
+//   dqmm gate | up with GLU: act = silu(gate) up
+//   dqmm down
+// A projection is one call dqmm::linear_metadata(K, L, N, glu, x, w, y) on the
+// Q4_K weights as they are (the same ones decode's mvm reads): the op picks its
+// program by K, L, N and glu.
 // No host step inside a chunk. Every chunk takes its rope rows per token from
 // the spare rows after kv_rows (qk_norm_rope's rope_per_chunk): the host copies
 // them from the table, mixing t / h / w for image tokens, so text and image
 // chunks share one runlist.
 //
-// The activations hold MAX_CHUNK rows of everything; xh_in and xh_post are
-// [x rows | h rows] (h from row L on). "wb" is the dequantized W of the
-// projection in flight (the largest: gate | up).
+// The activations (made in build(): attn_prefill_row's scratch follows the
+// model's K/V rows) hold MAX_CHUNK rows of everything; xh_in and xh_post are
+// [x rows | h rows] (h from row L on; rms_add's out). attn_prefill_row reads
+// pos and the key blocks from "attn_hdr" (forward_chunk() writes it).
 //
 //===----------------------------------------------------------------------===//
 
@@ -42,13 +45,11 @@
 
 #include "attn_prefill_seq.hpp"
 #include "conv1d_seq.hpp"
+#include "dqmm_seq.hpp"
 #include "gdn_prefill_group_seq.hpp"
-#include "gemm_seq.hpp"
-#include "q4k_dequant_seq.hpp"
 #include "qk_norm_rope_seq.hpp"
+#include "rms_add_seq.hpp"
 #include "rms_gated_seq.hpp"
-#include "rms_norm_seq.hpp"
-#include "silu_mul_seq.hpp"
 
 #include <algorithm>
 #include <map>
@@ -56,10 +57,14 @@
 #include <string>
 
 // The packages are built from config/<op>.toml. Their numbers must be the model's.
-static_assert(attn_prefill::HEAD_DIM == qwen3_5vl_spec::head_dim &&
-                  attn_prefill::Q_HEADS == qwen3_5vl_spec::num_attention_heads &&
-                  attn_prefill::KV_HEADS == qwen3_5vl_spec::num_key_value_heads,
+static_assert(attn_prefill_row::HEAD_DIM == qwen3_5vl_spec::head_dim &&
+                  attn_prefill_row::Q_HEADS == qwen3_5vl_spec::num_attention_heads &&
+                  attn_prefill_row::KV_HEADS == qwen3_5vl_spec::num_key_value_heads && attn_prefill_row::HAS_GATE,
               "config/attn_prefill.toml: a head number is not the model's");
+static_assert(dqmm::AB_K == qwen3_5vl_spec::hidden_size && dqmm::kRoundCols >= 2 * qwen3_5vl_spec::linear_num_value_heads,
+              "config/dqmm.toml: AB_K is not the model's hidden size");
+static_assert(rms_add::D == qwen3_5vl_spec::hidden_size && rms_add::EPS == qwen3_5vl_spec::rms_norm_eps,
+              "config/rms_add.toml: a number is not the model's");
 static_assert(qk_norm_rope::HEAD_DIM == qwen3_5vl_spec::head_dim &&
                   qk_norm_rope::Q_HEADS == qwen3_5vl_spec::num_attention_heads &&
                   qk_norm_rope::KV_HEADS == qwen3_5vl_spec::num_key_value_heads &&
@@ -72,10 +77,10 @@ static_assert(gdn_prefill_group::D == qwen3_5vl_spec::hidden_size &&
                   gdn_prefill_group::QK_HEADS == qwen3_5vl_spec::linear_num_key_heads &&
                   gdn_prefill_group::DK == qwen3_5vl_spec::linear_key_head_dim &&
                   gdn_prefill_group::DV == qwen3_5vl_spec::linear_value_head_dim &&
-                  gdn_prefill_group::ABW_WORDS == gdn_decode_group::ABW_WORDS &&
-                  gdn_prefill_group::ABW_A == gdn_decode_group::ABW_A &&
-                  gdn_prefill_group::ABW_DT == gdn_decode_group::ABW_DT && MAX_CHUNK <= gdn_prefill_group::MAX_L,
-              "config/gdn_prefill_group.toml: a number is not the model's, or not gdn_decode_group's");
+                  gdn_prefill_group::ABW_WORDS == gdn_decode::ABW_WORDS &&
+                  gdn_prefill_group::ABW_A == gdn_decode::ABW_A &&
+                  gdn_prefill_group::ABW_DT == gdn_decode::ABW_DT && MAX_CHUNK <= gdn_prefill_group::MAX_L,
+              "config/gdn_prefill_group.toml: a number is not the model's, or not gdn_decode's");
 static_assert(rms_gated::HEAD == qwen3_5vl_spec::linear_value_head_dim &&
                   rms_gated::HEADS == qwen3_5vl_spec::linear_num_value_heads &&
                   rms_gated::EPS == qwen3_5vl_spec::rms_norm_eps,
@@ -88,30 +93,31 @@ public:
   qwen3_5vl_prefilling(qwen3_5vl_model &model, qwen3_5vl_decoding &decoding, std::vector<int> chunk_sizes)
       : model(model), decoding(decoding), chunk_sizes(std::move(chunk_sizes)) {
     std::sort(this->chunk_sizes.rbegin(), this->chunk_sizes.rend());
-    constexpr size_t rows = MAX_CHUNK;
-    activations.reserve("xh_in", 2 * rows * ROW_BYTES);   // [x rows | h rows]
-    activations.reserve("xh_post", 2 * rows * ROW_BYTES); // [x rows | h rows]
-    activations.reserve("qkv", rows * std::max(LIN_QKV, ATT_QKV) * 2);
-    activations.reserve("z", rows * LIN_V * 2);
-    activations.reserve("ab", rows * qwen3_5vl_spec::lin_ab_row * 2);
-    activations.reserve("qkvc", rows * LIN_QKV * 2);
-    activations.reserve("o", rows * LIN_V * 2);
-    activations.reserve("mix", rows * std::max(LIN_V, DQ) * 2); // rms_gated out; full: q [L][Q heads][256]
-    activations.reserve("att", rows * DQ * 2);
-    activations.reserve("attn_r", rows * ROW_BYTES);
-    activations.reserve("gu", rows * 2 * MLP_I * 2);
-    activations.reserve("act", rows * MLP_I * 2);
-    activations.reserve("mlp_r", rows * ROW_BYTES);
-    activations.reserve("xh_final", 2 * ROW_BYTES);
-    activations.reserve("logits", (size_t)VOCAB * 2);
-    // the largest W a projection dequantizes: gate | up
-    activations.reserve("wb", q4k_dequant::wb_bytes(std::max({2 * MLP_I, LIN_QKV, ATT_QKV}), D));
-    activations.allocate(model.device);
   }
 
   /// Every chunk size's runlist, on the model's (new) npu manager before its build().
   void build() {
     chunk_runlists.clear();
+    // new with each build(): attn_prefill_row's scratch has the size of the model's K/V rows (resize())
+    activations = arena();
+    constexpr size_t rows = MAX_CHUNK;
+    activations.reserve("xh_in", 2 * rows * ROW_BYTES);   // [x rows | h rows]
+    activations.reserve("xh_post", 2 * rows * ROW_BYTES); // [x rows | h rows]
+    activations.reserve("qkv", rows * std::max(LIN_QKV, ATT_QKV) * 2);
+    activations.reserve("z", rows * LIN_V * 2);
+    activations.reserve("ab", rows * dqmm::kRoundCols * 2); // dqmm_ab's y: [a NV | b NV | 0] a row
+    activations.reserve("qkvc", rows * LIN_QKV * 2);
+    activations.reserve("o", rows * LIN_V * 2);
+    activations.reserve("mix", rows * std::max(LIN_V, DQ) * 2); // rms_gated out; full: q [L][Q heads][256]
+    activations.reserve("att", rows * DQ * 2);
+    activations.reserve("attn_r", rows * ROW_BYTES);
+    activations.reserve("act", rows * MLP_I * 2);
+    activations.reserve("mlp_r", rows * ROW_BYTES);
+    activations.reserve("xh_final", 2 * ROW_BYTES);
+    activations.reserve("logits", (size_t)VOCAB * 2);
+    activations.reserve("attn_hdr", (size_t)attn_prefill_row::HDR_WORDS * 4);
+    activations.reserve("attn_scratch", attn_prefill_row::scratch_elems(model.kv_rows / attn_prefill_row::BLK) * 2);
+    activations.allocate(model.device);
     for (int length : chunk_sizes)
       add_chunk(length);
   }
@@ -168,6 +174,13 @@ public:
     model.params.sync_to_device("rope", (size_t)length * qwen3_5vl_spec::rope_dim * 2,
                                 (size_t)model.kv_rows * qwen3_5vl_spec::rope_dim * 2);
     model.set_position(position, 0);
+    // attn_prefill_row's header block: this chunk's pos and key blocks (whole groups of BLK cache rows)
+    const int blocks = attn_prefill_row::key_blocks(position, length);
+    if (blocks * attn_prefill_row::BLK > model.kv_rows)
+      throw std::invalid_argument("prefill: a chunk of " + std::to_string(length) + " at " + std::to_string(position) +
+                                  " is past the " + std::to_string(model.kv_rows) + " K/V rows");
+    attn_prefill_row::pack_header(activations.ptr<int32_t>("attn_hdr"), position, length, blocks);
+    activations.sync_to_device("attn_hdr", (size_t)attn_prefill_row::HDR_WORDS * 4);
     npu_ms += chunk_runlists[length]->run_ms();
     activations.sync_from_device("logits", (size_t)VOCAB * 2);
   }
@@ -183,10 +196,22 @@ private:
   /// The runlist of a chunk of `length` tokens: every layer, then the final norm and lm_head.
   void add_chunk(int length) {
     const size_t h_rows = (size_t)length * ROW_BYTES; // where the h rows start in [x | h]
-    constexpr float eps = qwen3_5vl_spec::rms_norm_eps;
     auto activation = [&](const char *part, size_t at = 0) { return activations.bind(kArgActivations, part, at); };
-    auto create = [&](std::unique_ptr<npu_utils::npu_metadata> meta) { return model.npu->create_app(std::move(meta)); };
-    const Bind wb = activation("wb");
+    // `rerun`: the op's program allows a call right after a call of the same program to run only its sequence
+    auto create = [&](std::unique_ptr<npu_utils::npu_metadata> meta, bool rerun = false) {
+      meta->rerun = rerun;
+      return model.npu->create_app(std::move(meta));
+    };
+    // y = x W^T on Q4_K W (glu: y = silu(gate) up, N / 2 wide): the op picks the program of K, length, N and glu
+    auto project = [&](int k, bool glu, int N, Bind x, Bind w, Bind y) {
+      auto op = std::make_unique<dqmm::linear_metadata>(k, length, N, glu, x, w, y);
+      const bool rerun = op->rerun; // the op knows which of its programs allow it
+      return create(std::move(op), rerun);
+    };
+    // y = rmsnorm(h + r) w into [x | h] of `out` (y rows, then h rows)
+    auto norm_add = [&](Bind h, Bind r, Bind w, Bind out) {
+      return create(std::make_unique<rms_add::metadata>(length, h, r, w, out), true);
+    };
     const Bind pos = model.params.bind(kArgParams, "pos");
     const Bind xh_in = activation("xh_in"), xh_post = activation("xh_post");
     const Bind attn_r = activation("attn_r"), mlp_r = activation("mlp_r");
@@ -197,80 +222,61 @@ private:
 
     // linear layer (graph.md 5a), made against kLinearLayer
     const std::vector<npu_utils::npu_app> linear_apps = {
-        // 5a #1 std:rms_norm: input norm + residual add
-        create(std::make_unique<rms_norm::metadata>(length, D, eps, activation("xh_post", h_rows), mlp_r,
-                                                    lin_tables.bind(kArgTables, "input_norm"), xh_in,
-                                                    activation("xh_in", h_rows))),
-        // 5a #2-3 std:q4k_dequant + std:gemm: qkv projection
-        create(std::make_unique<q4k_dequant::metadata>(LIN_QKV, D, lin_weights.bind(kArgWeights, "lin_qkv"), wb)),
-        create(std::make_unique<gemm::metadata>(length, D, LIN_QKV, xh_in, wb, activation("qkv"))),
-        // 5a #4-5 std:q4k_dequant + std:gemm: z projection
-        create(std::make_unique<q4k_dequant::metadata>(LIN_V, D, lin_weights.bind(kArgWeights, "lin_z"), wb)),
-        create(std::make_unique<gemm::metadata>(length, D, LIN_V, xh_in, wb, activation("z"))),
-        // 5a #6 std:gemm: alpha | beta projection, bf16 weight
-        create(std::make_unique<gemm::metadata>(length, D, qwen3_5vl_spec::lin_ab_row, xh_in,
-                                                lin_weights.bind(kArgWeights, "ab_gemm"), activation("ab"))),
-        // 5a #7 conv1d_prefill: causal conv + SiLU, conv state in place
+        // 5a #1 rms_add: input norm + residual add
+        norm_add(activation("xh_post", h_rows), mlp_r, lin_tables.bind(kArgTables, "input_norm"), xh_in),
+        // 5a #2-3 dqmm: qkv and z projections
+        project(D, false, LIN_QKV, xh_in, lin_weights.bind(kArgWeights, "lin_qkv"), activation("qkv")),
+        project(D, false, LIN_V, xh_in, lin_weights.bind(kArgWeights, "lin_z"), activation("z")),
+        // 5a #4 dqmm_ab: alpha | beta on the bf16 panel, y row [a NV | b NV | 0]
+        create(std::make_unique<dqmm::panel_metadata>(length, xh_in, lin_weights.bind(kArgWeights, "ab_mm"),
+                                                      activation("ab"))),
+        // 5a #5 conv1d: causal conv + SiLU, conv state in place
         create(std::make_unique<conv1d::metadata>(length, activation("qkv"), lin_tables.bind(kArgTables, "conv_w"),
                                                   lin_cache.bind(kArgCache, "conv_state"), activation("qkvc"),
-                                                  lin_cache.bind(kArgCache, "conv_state"))),
-        // 5a #8 gdn_prefill: gated delta rule over the chunk, S in place
-        create(std::make_unique<gdn_prefill_group::metadata>(length, qwen3_5vl_spec::lin_ab_row, activation("qkvc"),
+                                                  lin_cache.bind(kArgCache, "conv_state")),
+               true),
+        // 5a #6 gdn_prefill_group: gated delta rule over the chunk, S in place
+        create(std::make_unique<gdn_prefill_group::metadata>(length, dqmm::kRoundCols, activation("qkvc"),
                                                              activation("ab"), lin_tables.bind(kArgTables, "ab_w"),
                                                              lin_cache.bind(kArgCache, "S"), activation("o"))),
-        // 5a #9 rms_gated_prefill: gated RMSNorm
+        // 5a #7 rms_gated: gated RMSNorm
         create(std::make_unique<rms_gated::metadata>(length, activation("o"), activation("z"),
-                                                     lin_tables.bind(kArgTables, "ssm_norm"), activation("mix"))),
-        // 5a #10-11 std:q4k_dequant + std:gemm: out_proj
-        create(std::make_unique<q4k_dequant::metadata>(D, LIN_V, lin_weights.bind(kArgWeights, "lin_out"), wb)),
-        create(std::make_unique<gemm::metadata>(length, LIN_V, D, activation("mix"), wb, attn_r)),
-        // 5a #12 std:rms_norm: post norm + residual add
-        create(std::make_unique<rms_norm::metadata>(length, D, eps, activation("xh_in", h_rows), attn_r,
-                                                    lin_tables.bind(kArgTables, "post_norm"), xh_post,
-                                                    activation("xh_post", h_rows))),
-        // 5a #13-14 std:q4k_dequant + std:gemm: gate | up, GLU panels
-        create(std::make_unique<q4k_dequant::metadata>(2 * MLP_I, D, lin_weights.bind(kArgWeights, "gate_up"), wb)),
-        create(std::make_unique<gemm::metadata>(length, D, 2 * MLP_I, xh_post, wb, activation("gu"))),
-        // 5a #15 std:silu_mul: panel 32 (mvm_glu's rounding)
-        create(std::make_unique<silu_mul::metadata>(length, MLP_I, 2 * MLP_I, MLP_I, activation("gu"),
-                                                    activation("gu", 64), activation("act"), 32)),
-        // 5a #16-17 std:q4k_dequant + std:gemm: down_proj
-        create(std::make_unique<q4k_dequant::metadata>(D, MLP_I, lin_weights.bind(kArgWeights, "down"), wb)),
-        create(std::make_unique<gemm::metadata>(length, MLP_I, D, activation("act"), wb, mlp_r))};
+                                                     lin_tables.bind(kArgTables, "ssm_norm"), activation("mix")),
+               true),
+        // 5a #8 dqmm: out_proj
+        project(LIN_V, false, D, activation("mix"), lin_weights.bind(kArgWeights, "lin_out"), attn_r),
+        // 5a #9 rms_add: post norm + residual add
+        norm_add(activation("xh_in", h_rows), attn_r, lin_tables.bind(kArgTables, "post_norm"), xh_post),
+        // 5a #10-11 dqmm: gate | up with GLU (act = silu(gate) up), then down
+        project(D, true, 2 * MLP_I, xh_post, lin_weights.bind(kArgWeights, "gate_up"), activation("act")),
+        project(MLP_I, false, D, activation("act"), lin_weights.bind(kArgWeights, "down"), mlp_r)};
 
     // full-attention layer (graph.md 5b), made against kFullLayer
     const Bind k_cache = full_cache.bind(kArgCache, "k"), v_cache = full_cache.bind(kArgCache, "v");
     const std::vector<npu_utils::npu_app> full_apps = {
-        // 5b #1 std:rms_norm: input norm + residual add
-        create(std::make_unique<rms_norm::metadata>(length, D, eps, activation("xh_post", h_rows), mlp_r,
-                                                    full_tables.bind(kArgTables, "input_norm"), xh_in,
-                                                    activation("xh_in", h_rows))),
-        // 5b #2-3 std:q4k_dequant + std:gemm: q | gate | k | v projection
-        create(std::make_unique<q4k_dequant::metadata>(ATT_QKV, D, full_weights.bind(kArgWeights, "att_qkv"), wb)),
-        create(std::make_unique<gemm::metadata>(length, D, ATT_QKV, xh_in, wb, activation("qkv"))),
-        // 5b #4 qk_norm_rope_prefill: q/k norm, M-RoPE from the chunk's rows (after kv_rows), K/V into the cache
+        // 5b #1 rms_add: input norm + residual add
+        norm_add(activation("xh_post", h_rows), mlp_r, full_tables.bind(kArgTables, "input_norm"), xh_in),
+        // 5b #2 dqmm: q | gate | k | v projection
+        project(D, false, ATT_QKV, xh_in, full_weights.bind(kArgWeights, "att_qkv"), activation("qkv")),
+        // 5b #3 qk_norm_rope: q/k norm, M-RoPE from the chunk's rows (after kv_rows), K/V into the cache
         create(std::make_unique<qk_norm_rope::metadata>(
-            length, model.kv_rows, pos, activation("qkv"), full_tables.bind(kArgTables, "qk_norm"),
-            model.params.bind(kArgParams, "rope", (size_t)model.kv_rows * qwen3_5vl_spec::rope_dim * 2),
-            activation("mix"), k_cache, v_cache, true)),
-        // 5b #5 attn_prefill: causal gated attention against cache rows 0..pos+L-1
-        create(std::make_unique<attn_prefill::metadata>(length, model.kv_rows, ATT_QKV, pos, activation("mix"),
-                                                        activation("qkv", (size_t)qwen3_5vl_spec::attn_gate_at * 2),
-                                                        k_cache, v_cache, activation("att"))),
-        // 5b #6-7 std:q4k_dequant + std:gemm: o_proj
-        create(std::make_unique<q4k_dequant::metadata>(D, DQ, full_weights.bind(kArgWeights, "att_o"), wb)),
-        create(std::make_unique<gemm::metadata>(length, DQ, D, activation("att"), wb, attn_r)),
-        // 5b #8 std:rms_norm: post norm + residual add
-        create(std::make_unique<rms_norm::metadata>(length, D, eps, activation("xh_in", h_rows), attn_r,
-                                                    full_tables.bind(kArgTables, "post_norm"), xh_post,
-                                                    activation("xh_post", h_rows))),
-        // 5b #9-13 the MLP, as 5a #13-17
-        create(std::make_unique<q4k_dequant::metadata>(2 * MLP_I, D, full_weights.bind(kArgWeights, "gate_up"), wb)),
-        create(std::make_unique<gemm::metadata>(length, D, 2 * MLP_I, xh_post, wb, activation("gu"))),
-        create(std::make_unique<silu_mul::metadata>(length, MLP_I, 2 * MLP_I, MLP_I, activation("gu"),
-                                                    activation("gu", 64), activation("act"), 32)),
-        create(std::make_unique<q4k_dequant::metadata>(D, MLP_I, full_weights.bind(kArgWeights, "down"), wb)),
-        create(std::make_unique<gemm::metadata>(length, MLP_I, D, activation("act"), wb, mlp_r))};
+                   length, model.kv_rows, pos, activation("qkv"), full_tables.bind(kArgTables, "qk_norm"),
+                   model.params.bind(kArgParams, "rope", (size_t)model.kv_rows * qwen3_5vl_spec::rope_dim * 2),
+                   activation("mix"), k_cache, v_cache, true),
+               true),
+        // 5b #4 attn_prefill_row: causal gated attention against cache rows 0..pos+L-1 (pos, key blocks: attn_hdr)
+        create(std::make_unique<attn_prefill_row::metadata>(
+                   length, model.kv_rows, ATT_QKV, activation("attn_hdr"), activation("mix"),
+                   activation("qkv", (size_t)qwen3_5vl_spec::attn_gate_at * 2), k_cache, v_cache,
+                   activation("attn_scratch"), activation("att")),
+               true),
+        // 5b #5 dqmm: o_proj
+        project(DQ, false, D, activation("att"), full_weights.bind(kArgWeights, "att_o"), attn_r),
+        // 5b #6 rms_add: post norm + residual add
+        norm_add(activation("xh_in", h_rows), attn_r, full_tables.bind(kArgTables, "post_norm"), xh_post),
+        // 5b #7-8 the MLP, as 5a #10-11
+        project(D, true, 2 * MLP_I, xh_post, full_weights.bind(kArgWeights, "gate_up"), activation("act")),
+        project(MLP_I, false, D, activation("act"), full_weights.bind(kArgWeights, "down"), mlp_r)};
 
     npu_utils::npu_runlist &runlist = model.npu->runlist("p" + std::to_string(length));
     for (int layer = 0; layer < LAYERS; ++layer)

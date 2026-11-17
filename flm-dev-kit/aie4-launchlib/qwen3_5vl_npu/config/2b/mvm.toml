@@ -2,5 +2,5 @@
 # make copy builds the op mvm with this file.
 
 D = 2048
-K_MAX = 6144
+X_K = 6144
 EPS = 1e-6

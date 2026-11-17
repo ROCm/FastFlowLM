@@ -21,14 +21,16 @@
 // Device layout (reserve order; Q4_K = 64 x 256 chunks of 9472 B; NV = v heads):
 //   weights, linear: lin_qkv [LIN_QKV x D] | lin_z [LIN_V x D] | lin_out [D x LIN_V] |
 //                    gate_up [2 MLP_I x D] ([32 gate | 32 up] panels) | down [D x MLP_I] |
-//                    ab_gemm bf16 [lin_ab_row][D] (alpha^T rows 0..NV-1, beta^T NV..2NV-1, zeros)
+//                    ab_mm bf16 [D / 256][8][64][32] (dqmm_ab's panel: column c < NV alpha's c,
+//                    NV <= c < 2 NV beta's c - NV, the rest zero)
 //   weights, full:   att_qkv [ATT_QKV x D] (q | gate | k | v) | att_o | gate_up | down
 //   tables, linear:  input_norm | post_norm | conv_w bf16 [4][LIN_QKV] | ab_w (pack_ab_w) | ssm_norm [128]
 //   tables, full:    input_norm | post_norm | qk_norm [q_norm 256 | k_norm 256]
 //   caches, linear:  conv_state bf16 [3][LIN_QKV] | S fp32 [NV][4][128][32]
 //   caches, full:    k, v bf16 [KV_HEADS][kv_rows][256]
 //   head:            lm_head Q4_K [248320 x D] | final_norm
-//   params:          pos int32 [8] | rope bf16 [kv_rows + ROPE_SPARE_ROWS][64]
+//   params:          pos int32 [attn_fused_s::POS_WORDS] (param, then the token's rope row) |
+//                    rope bf16 [kv_rows + ROPE_SPARE_ROWS][64]
 // The embedding stays on the host as ggml Q6_K blocks; a token's row is
 // dequantized when it is used.
 //
@@ -43,13 +45,16 @@
 #include "q4nx/q4nx_file.hpp"
 #include "qwen3_5vl_layout.hpp"
 
-#include "gdn_decode_group_seq.hpp"
+#include "attn_fused_seq.hpp"
+#include "gdn_decode_seq.hpp"
 
 #include <array>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -58,14 +63,17 @@ constexpr unsigned kArgWeights = 0, kArgActivations = 1, kArgTables = 2, kArgPar
 using qwen3_5vl_spec::kFullLayer;
 using qwen3_5vl_spec::kLinearLayer;
 
-static_assert(gdn_decode_group::D == qwen3_5vl_spec::hidden_size &&
-                  gdn_decode_group::V_HEADS == qwen3_5vl_spec::linear_num_value_heads &&
-                  gdn_decode_group::QK_HEADS == qwen3_5vl_spec::linear_num_key_heads &&
-                  gdn_decode_group::DK == qwen3_5vl_spec::linear_key_head_dim &&
-                  gdn_decode_group::DV == qwen3_5vl_spec::linear_value_head_dim &&
-                  gdn_decode_group::TAPS == qwen3_5vl_spec::linear_conv_kernel_dim &&
-                  gdn_decode_group::STATE_ROWS == qwen3_5vl_spec::lin_conv_state_rows,
-              "config/gdn_decode_group.toml: a number is not the model's");
+static_assert(gdn_decode::D == qwen3_5vl_spec::hidden_size &&
+                  gdn_decode::V_HEADS == qwen3_5vl_spec::linear_num_value_heads &&
+                  gdn_decode::QK_HEADS == qwen3_5vl_spec::linear_num_key_heads &&
+                  gdn_decode::DK == qwen3_5vl_spec::linear_key_head_dim &&
+                  gdn_decode::DV == qwen3_5vl_spec::linear_value_head_dim &&
+                  gdn_decode::TAPS == qwen3_5vl_spec::linear_conv_kernel_dim &&
+                  gdn_decode::STATE_ROWS == qwen3_5vl_spec::lin_conv_state_rows &&
+                  gdn_decode::Z_OFFSET == LIN_QKV,
+              "config/gdn_decode.toml: a number is not the model's (Z_OFFSET: z right after the qkv row)");
+static_assert(2 * qwen3_5vl_spec::linear_num_value_heads <= 64 && qwen3_5vl_spec::hidden_size % 256 == 0,
+              "dqmm_ab's panel: 64 columns (alpha | beta), K a multiple of 256");
 
 /// A rope position (t, h, w): equal for text, an image token's own (M-RoPE).
 using rope_position = std::array<int, 3>;
@@ -104,9 +112,9 @@ public:
       if (qwen3_5vl_spec::is_full(layer)) {
         tables.reserve("qk_norm", 2 * HEAD_DIM * 2);
       } else {
-        weights.reserve("ab_gemm", (size_t)qwen3_5vl_spec::lin_ab_row * D * 2);
+        weights.reserve("ab_mm", (size_t)D * 64 * 2); // prefill's alpha | beta (dqmm_ab)
         tables.reserve("conv_w", (size_t)qwen3_5vl_spec::linear_conv_kernel_dim * LIN_QKV * 2);
-        tables.reserve("ab_w", (size_t)gdn_decode_group::V_HEADS * gdn_decode_group::ABW_WORDS * 4);
+        tables.reserve("ab_w", (size_t)gdn_decode::V_HEADS * gdn_decode::ABW_WORDS * 4);
         tables.reserve("ssm_norm", (size_t)qwen3_5vl_spec::linear_value_head_dim * 2);
         // the recurrent state does not depend on max_length: made once, here
         caches[layer].reserve("conv_state", kConvStateBytes);
@@ -114,7 +122,7 @@ public:
         caches[layer].allocate(device);
       }
       weights.allocate(device, false);
-      tables.allocate(device, true); // ab_gemm's zero rows, ab_w's pad
+      tables.allocate(device, true); // ab_w's pad
     }
     resize(max_length);
     // the layers on 4 threads: the file reads overlap each other and build()'s ELF (wait_loaded())
@@ -157,15 +165,15 @@ public:
             file->read(prefix + "ssm_beta_proj.weight", beta.data(), beta.size() * 2);
             file->read(prefix + "ssm_a", A, sizeof(A));
             file->read(prefix + "ssm_dt.bias", dt_bias, sizeof(dt_bias));
-            gdn_decode_group::pack_ab_w(tables.ptr<uint32_t>("ab_w"), alpha.data(), beta.data(), A, dt_bias);
-            // prefill's alpha | beta gemm weight [lin_ab_row][D]: alpha^T, beta^T, zero rows (the arena is cleared)
-            uint16_t *ab = weights.ptr<uint16_t>("ab_gemm");
-            std::memset(ab, 0, weights.bytes("ab_gemm"));
-            for (int k = 0; k < D; ++k)
-              for (int head = 0; head < kAbW; ++head) {
-                ab[(size_t)head * D + k] = alpha[(size_t)k * kAbW + head];
-                ab[(size_t)(kAbW + head) * D + k] = beta[(size_t)k * kAbW + head];
-              }
+            gdn_decode::pack_ab_w(tables.ptr<uint32_t>("ab_w"), alpha.data(), beta.data(), A, dt_bias);
+            // dqmm_ab's panel [K / 256][8 groups][64 columns][32 k] bf16: column c < NV alpha's, NV <= c < 2 NV
+            // beta's c - NV, the rest zero; y row = [a NV | b NV | 0]
+            uint16_t *panel = weights.ptr<uint16_t>("ab_mm");
+            std::memset(panel, 0, weights.bytes("ab_mm"));
+            for (int row = 0; row < D; ++row)
+              for (int column = 0; column < 2 * kAbW; ++column)
+                panel[(((size_t)(row / 256) * 8 + row % 256 / 32) * 64 + column) * 32 + row % 32] =
+                    column < kAbW ? alpha[(size_t)row * kAbW + column] : beta[(size_t)row * kAbW + column - kAbW];
           }
           weights.sync_to_device();
           tables.sync_to_device();
@@ -198,7 +206,7 @@ public:
   /// New with every resize(): the modules declare their apps and runlists on it again, then build().
   std::unique_ptr<npu_utils::npu_app_manager> npu;
   std::vector<arena> layer_weights, layer_tables, caches;
-  arena params; // "pos": this call's first cache row and rope offset (the device reads it); "rope"
+  arena params; // "pos": this call's first cache row, rope offset, then its rope row (the device reads it); "rope"
   arena head;   // "lm_head", "final_norm"
   std::vector<uint8_t> embedding; // [VOCAB][EMBED_ROW_BYTES] ggml Q6_K, on the host
   double load_seconds = 0;
@@ -215,7 +223,7 @@ public:
     kv_rows = kv_cache_rows(max_length);
     constexpr int R = qwen3_5vl_spec::rope_dim, F = R / 2; // a rope row: cos [F] | sin [F]
     params = arena();
-    params.reserve("pos", 32);
+    params.reserve("pos", attn_fused_s::POS_WORDS * 4);
     params.reserve("rope", (size_t)(kv_rows + ROPE_SPARE_ROWS) * R * 2);
     params.allocate(device);
     uint16_t *rope = params.ptr<uint16_t>("rope");
@@ -247,11 +255,17 @@ public:
     npu = std::make_unique<npu_utils::npu_app_manager>(device, package);
   }
 
-  /// The pos block the next run reads: its first cache row, and rope row - cache row.
+  /// The pos block the next run reads: its first cache row, rope row - cache row, then that rope row (attn_fused_s).
   void set_position(int cache_row, int rope_offset) {
-    params.ptr<int32_t>("pos")[0] = cache_row;
-    params.ptr<int32_t>("pos")[1] = rope_offset;
-    params.sync_to_device("pos", 32);
+    int32_t *pos = params.ptr<int32_t>("pos");
+    pos[attn_fused_s::PARAM_IDX_POS] = cache_row;
+    pos[attn_fused_s::PARAM_IDX_ROPE_OFFSET] = rope_offset;
+    const int rope_row = cache_row + rope_offset;
+    if (rope_row < 0 || rope_row >= kv_rows + ROPE_SPARE_ROWS)
+      throw std::invalid_argument("set_position: no rope row " + std::to_string(rope_row));
+    std::memcpy(pos + attn_fused_s::PARAM_IDX_ROPE,
+                params.ptr<uint16_t>("rope") + (size_t)rope_row * attn_fused_s::ROPE_DIM, attn_fused_s::ROPE_DIM * 2);
+    params.sync_to_device("pos", attn_fused_s::POS_WORDS * 4);
   }
 
   /// Rope row `row` of the table (spare rows included) for `position`: frequency j from

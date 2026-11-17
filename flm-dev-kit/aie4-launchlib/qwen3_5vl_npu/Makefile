@@ -13,16 +13,16 @@
 #   make load_test  test/test_load: the .so loaded as flm loads it (after the aie2p library), state table
 #   make copy       developers: rebuild the op packages of CONFIG_SETS (default: common and
 #                   every size) with the AIE toolchain, then refresh pkg/<set>/ from them;
-#                   commit pkg/ after. config/<set>/<op>.toml holds an op's numbers
-#                   (empty: a std op, built from FLM_Xclbin_AIE4/std_ops); the op is
-#                   built in $(BUILD_DIR)/ops/<set>/<op>.
+#                   commit pkg/ after. config/<set>/<op>.toml holds an op's numbers;
+#                   the op (FLM_Xclbin_AIE4/std_ops/<op>, the ops every engine shares)
+#                   is built in $(BUILD_DIR)/ops/<set>/<op>.
 #
 # Every op is a package pkg/<set>/<op>/: its programs (<op>/<program>/) and
 # include/ (the op's <op>_seq.hpp: metadata classes + seq_gen, and its
 # generated <program>_params.hpp), which the host compiles against. A header
 # that does not match its programs hangs the NPU or returns NaN: they move
 # together, only through `make copy`. pkg/common: the ops both sizes run at the
-# same numbers (the std ops, the vision tower's); pkg/2b, pkg/4b: the text ops.
+# same numbers (mm, the vision tower's attention); pkg/2b, pkg/4b: the text ops.
 #
 # Windows: GNU make from PowerShell after `. C:\dev\flm-devenv.ps1` (MSVC), with
 # Git's sh for the recipes. Dependencies under C:/dev: XRT's headers, xrt_coreutil.lib
@@ -42,9 +42,8 @@ SIZE_NUMBER_4b := 4
 # the size the tests run (MODEL_DIR's)
 SIZE ?= 2b
 FLM_CXX ?= g++
+# the op library every engine shares
 KERNEL_ROOT ?= $(ROOT)/../FLM_Xclbin_AIE4/std_ops
-# the shared ops (q4k_dequant, gemm, ...): an op found here wins over KERNEL_ROOT
-STD_ROOT ?= $(ROOT)/../FLM_Xclbin_AIE4/std_ops
 AIE_SETUP ?= $(HOME)/setup.sh
 FLM_REPO ?= $(ROOT)/../../FastFlowLM
 MODEL_DIR ?= $(HOME)/models/$(IMAGES_$(SIZE))
@@ -228,8 +227,7 @@ copy:
 	@test -f $(AIE_SETUP) || { echo "copy: no AIE toolchain at AIE_SETUP=$(AIE_SETUP)"; exit 1; }
 	bash -c 'source $(AIE_SETUP) >/dev/null && export MAKEFLAGS= && \
 		for set in $(CONFIG_SETS); do for config in config/$$set/*.toml; do op=$$(basename $$config .toml); \
-			tree=$(KERNEL_ROOT); test -d $(STD_ROOT)/$$op && tree=$(STD_ROOT); \
-			make -C $$tree/$$op package CONFIG=$(abspath config)/$$set/$$op.toml OP_BLD=$(OPS_BUILD)/$$set/$$op || exit 1; \
+			make -C $(KERNEL_ROOT)/$$op package CONFIG=$(abspath config)/$$set/$$op.toml OP_BLD=$(OPS_BUILD)/$$set/$$op || exit 1; \
 		done; done'
 	for set in $(CONFIG_SETS); do rm -rf pkg/$$set && mkdir -p pkg/$$set && \
 		for config in config/$$set/*.toml; do op=$$(basename $$config .toml); \

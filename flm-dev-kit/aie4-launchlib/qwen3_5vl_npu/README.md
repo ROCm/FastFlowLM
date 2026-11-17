@@ -39,8 +39,12 @@ and namespaces. So `qwen3_5vl_size.cpp` (the engine) is compiled once a size, wi
 
 | ops | packages | built from |
 |---|---|---|
-| std ops (rms_norm, q4k_dequant, gemm, silu_mul), vision_mm, vision_attn | `pkg/common` | `config/common` (the same numbers for both) |
-| mvm, attn_fused, gdn_decode_group, qk_norm_rope, attn_prefill, conv1d, gdn_prefill_group, rms_gated | `pkg/2b`, `pkg/4b` | `config/2b`, `config/4b` |
+| mm, vision_attn | `pkg/common` | `config/common` (the same numbers for both) |
+| mvm, attn_fused, gdn_decode, qk_norm_rope, attn_prefill, conv1d, gdn_prefill_group, rms_gated, rms_add, dqmm | `pkg/2b`, `pkg/4b` | `config/2b`, `config/4b` |
+
+Every op comes from `FLM_Xclbin_AIE4/std_ops`, the op library every engine shares (since 2026-11-16; the
+Qwen3.6 engine runs the same ops at its numbers). `gdn_prefill_group` stays until `gdn_prefill` takes
+GROUP 1 (2B has 16 v heads for 16 q, k heads).
 
 Each size's images folder (`images/<its name>`) gets `pkg/common` + `pkg/<size>`.
 
@@ -72,7 +76,7 @@ Decode, one runlist a token: 5 calls a layer + 1 (2B 121, 4B 161):
 | linear layer (2B 18, 4B 24) | full layer (2B 6, 4B 8) |
 |---|---|
 | mvm norm + qkv \| z (2B 6144 \| 2048, 4B 8192 \| 4096) | mvm norm + q \| gate \| k \| v (2B 5120, 4B 10240) |
-| gdn_decode_group | attn_fused |
+| gdn_decode (z in the qkvz row at Z_OFFSET = LIN_QKV) | attn_fused (program attn_fused_s) |
 | mvm out_proj | mvm o_proj |
 | mvm_glu norm + gate \| up + SiLU-mul | same |
 | mvm down | same |
@@ -82,18 +86,21 @@ then mvm norm + lm_head.
 Prefill, one runlist per chunk size L in 2048 1024 512 256 128 64 32 16 (a prompt
 runs as the largest chunks that fit; the rest, under 16 tokens, through decode):
 
-| linear layer (17 calls) | full layer (13 calls) |
+| linear layer (11 calls) | full layer (8 calls) |
 |---|---|
-| rms_norm (+ residual) | rms_norm (+ residual) |
-| q4k_dequant + gemm qkv | q4k_dequant + gemm q \| gate \| k \| v |
-| q4k_dequant + gemm z | qk_norm_rope (rope_per_chunk) |
-| gemm alpha \| beta (bf16 weight [64][D], made at load) | attn_prefill |
-| conv1d | q4k_dequant + gemm o_proj |
-| gdn_prefill_group | rms_norm (+ residual) |
-| rms_gated | MLP: q4k_dequant + gemm gate \| up, silu_mul (panel 32), q4k_dequant + gemm down |
-| q4k_dequant + gemm out_proj | |
-| rms_norm (+ residual) | |
+| rms_add (+ residual) | rms_add (+ residual) |
+| dqmm qkv | dqmm q \| gate \| k \| v |
+| dqmm z | qk_norm_rope (rope_per_chunk) |
+| dqmm_ab alpha \| beta (bf16 panel [D / 256][8][64][32], made at load) | attn_prefill (program attn_prefill_row; pos and key blocks in a header block) |
+| conv1d | dqmm o_proj |
+| gdn_prefill_group | rms_add (+ residual) |
+| rms_gated | MLP: dqmm gate \| up with GLU (silu(gate) up), dqmm down |
+| dqmm out_proj | |
+| rms_add (+ residual) | |
 | MLP as on the right | |
+
+A projection is one call `dqmm::linear_metadata(K, L, N, glu, x, w, y)` on the Q4_K weights that decode's mvm
+reads too; dqmm picks its program by K, L, N and glu (K above X_K: the streamed-K program).
 
 then mvm norm + lm_head of row L - 1.
 
@@ -101,11 +108,11 @@ Every prefill chunk reads its rope rows from the spare rows after kv_rows (the
 host copies them from the table, mixing t / h / w for image tokens): text and
 image chunks share one runlist. A decoded image token gets its row at kv_rows.
 
-Vision, per image (S patches, rows R = 256 .. 4096): patch embed (vision_mm), +
-pos_embed (host, bilinear), per block LayerNorm (host), qkv (vision_mm), rope +
-pack (host), vision_attn, proj (vision_mm), residual + LayerNorm (host), fc1 + GELU,
-fc2 (vision_mm), residual (host); merger LayerNorm (host), fc1 + GELU, fc2
-(vision_mm). The NPU calls are dynamic apps, one set per R.
+Vision, per image (S patches, rows R = 256 .. 4096): patch embed (mm), +
+pos_embed (host, bilinear), per block LayerNorm (host), qkv (mm), rope +
+pack (host), vision_attn (program vision_attn_row), proj (mm), residual + LayerNorm (host), fc1 + GELU,
+fc2 (mm), residual (host); merger LayerNorm (host), fc1 + GELU, fc2
+(mm). The NPU calls are dynamic apps, one set per R (the attention: one app per key block count).
 
 ## Build
 
@@ -167,7 +174,7 @@ whole graph here); the internal checks above and coherent answers stand for it.
 - The image tests above feed the payload directly; through flm, config.json's
   `vision_config` carries the `QWEN3_5_*` preprocessing keys (`FLM_Q4NX_Converter/tools/qwen35_aie_next/make_folder.py`).
 - An image takes at most 4096 patches (1024 tokens); larger throws in prefill.
-- The merger uses vision_mm's tanh GELU (HF: erf; < 1e-3 apart).
+- The tower uses mm's tanh GELU (HF: erf; < 1e-3 apart).
 - Fixed 2026-11-13: the one ERT_CMD_STATE_TIMEOUT in 21 wide-image runs (2B; uC 0 in
   `wait_tcts tile_0_0, shim_s2mm_1` = the control-packet answers of column 0, in
   `k281_silu_mul..._then_q4k_dequant...`, the p128 runlist's call 32 after the tower) was

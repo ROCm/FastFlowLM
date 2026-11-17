@@ -87,9 +87,9 @@ namespace mvm
 		// go to the controller of column c (mvm_design.py).
 		seq.uc(cert::UcSplit::per_column);
 
-		// The x slot (X_LEN = 3 D bf16) goes to all cores of a column as one packet
-		// stream (PKT_X), and must be filled whole. Norm: h, add, gamma. Plain: x
-		// `reps` times, then pad_len values (the core reads only the first K).
+		// The x slot (X_LEN = max(3 D, X_K) bf16) goes to all cores of a column as one packet
+		// stream (PKT_X), and must be filled whole. Norm: h, add, gamma, then X_LEN - 3 D values of
+		// padding when X_K > 3 D. Plain: x `reps` times, then pad_len values (the core reads only the first K).
 		const uint32_t reps = X_LEN / K, pad_len = X_LEN % K;
 		for (int c = 0; c < COLS; c++)
 		{
@@ -108,6 +108,8 @@ namespace mvm
 				shim_linear(seq, ch, SHIM_BD_X, Dtype::bf16, x, 0, K, false, PKT_X);
 				shim_linear(seq, ch, SHIM_BD_X + 1, Dtype::bf16, norm->add, 0, K, false, PKT_X);
 				shim_linear(seq, ch, SHIM_BD_X + 2, Dtype::bf16, norm->gamma, 0, K, false, PKT_X);
+				if (X_LEN > 3 * (uint32_t)K) // the rest of the slot (not read): h again
+					shim_linear(seq, ch, SHIM_BD_X + 3, Dtype::bf16, x, 0, X_LEN - 3 * K, false, PKT_X);
 			}
 			else
 			{

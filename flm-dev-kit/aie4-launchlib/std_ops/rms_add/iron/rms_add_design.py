@@ -93,7 +93,8 @@ CONFIG = {
     "EPS": (float, "Epsilon of the norm."),
 }
 
-MAX_D = 2048   # most bf16 in a row (L1: 2 slots of x, r and [y | h], plus w)
+MAX_D = 4096   # most bf16 in a row (L1: 2 slots of x, r and [y | h], plus w: 72 KiB at 4096; aiecc stops if L1 is short).
+               # Tested on the NPU: 2048 (the 35B, Qwen3.5-2B), 2560 (Qwen3.5-4B, 2026-11-16)
 FIRST_ROW = 2  # array row of the first core
 SLOTS = 2      # mem tile slots for each core and stream (3 was not faster; 4 needs 17 BDs: a mem tile channel has 16)
 
@@ -107,7 +108,7 @@ def make_numbers(config):
     n.load_config(config, CONFIG)
     if n.D % 64 or not 64 <= n.D <= MAX_D:
         sys.exit(f"rms_add: D {n.D} is not supported: D must be a multiple of 64 (the kernel does 64 bf16 a step) "
-                 f"and at most {MAX_D} (the largest row tested in L1)")
+                 f"and at most {MAX_D} (L1)")
     # Names: *_LEN = element count of a buffer, *_IDX_* = index of a word in
     # a buffer, *_OFFSET = element offset, *_NAME = symbol name prefix.
     n.add("OUT_LEN", 2 * n.D, "bf16 in the out buffer of a row: y, then h.")
