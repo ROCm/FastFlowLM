@@ -11,7 +11,7 @@ u = beta v - (beta decay) S^T k;   S = decay S + k u^T;   o = S^T q      S fp32 
 One program, `gdn_prefill/gdn_prefill`, serves every L >= 1 (`host/gdn_prefill_seq.hpp`, `gdn_prefill::metadata`).
 It works in chunks of 32 tokens, the matrix products on the MMAC (`kernel/gdn_prefill.cc`): 3.27 us a token at L 2048.
 The token-serial program that served L < 16 (5.22 us a token; L 1: 48.8 us against 83 us now) moved to
-`../deprecated/gdn_prefill/` on 2026-11-12 (its README has the numbers and how to build it again). The chunk program was
+`../deprecated/gdn_prefill/` on 2026-11-12 (removed in 01b1d046a; git history: `01b1d046a^`, `qwen3_6_moe_launch/deprecated/gdn_prefill/`; its README has the numbers and how to build it again). The chunk program was
 called `gdn_prefill_chunk` before that; there is no `MIN_L` any more.
 
 ## Chunks (2026-11-11)

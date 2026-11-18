@@ -1,5 +1,7 @@
 # rms_add: notes
 
+Note: commit 01b1d046a (2026-11-16) removed `../deprecated/`. A path `../deprecated/X` here is in git history: `git show 01b1d046a^:FLM_Xclbin_AIE4/qwen3_6_moe_launch/deprecated/X`.
+
 > STATE 2026-11-14 (step 9 check): 1 program, `rms_add`. `make test` 24 PASS, 0 timeouts; the 39-L mixed list: 0 of 30 faults since `fill_idle` (section 7). Final speed: L 1 10.5 us (7.6 us with `fill_idle` OFF),
 > L 2048 310.7 us (108 GB/s, 102 % of model), L 65536 9431 us ([../BENCHMARK_2026-11-14.md](../BENCHMARK_2026-11-14.md)). Overview: [../HANDOVER.md](../HANDOVER.md).
 
@@ -204,6 +206,6 @@ Not supported: D not a multiple of 64, D > 2048.
 
 - Floorplan, data layout, file list: `README.md`.
 - Floors, the DDR model, the stream design candidates, the fusion list: `../redesign/rowops/REPORT.md`.
-- The removed program `rms_add_s` and how to build it again: `../deprecated/rms_add/README.md`.
+- The removed program `rms_add_s` and how to build it again: git history, `../deprecated/rms_add/README.md`.
 - The full old work log (tries, assumption audit, review): `../redesign/notes_archive_2026-11-12/rms_add_NOTES.md`.
 - There is no prototype. The op came from the old `rms` op.

@@ -1,10 +1,10 @@
 #!/bin/bash
-# run_all_tests.sh: `make -C <op> test` for the 15 ops, one op after another, with a summary table.
+# run_all_tests.sh: `make -C <op> test` for the 14 ops, one op after another, with a summary table.
 #
 # Needs the environment of the entry file (section 1): util-scripts/setup-mlir-environment.sh and
 # mlir-aie/activate-env.sh, sourced in the same shell. It uses the NPU: run it when no other job uses the NPU.
 #
-#   tools/run_all_tests.sh                         all 15 ops
+#   tools/run_all_tests.sh                         all 14 ops
 #   OPS="rms_add mvm" tools/run_all_tests.sh       some ops
 #   ARGS="--L 1,8" tools/run_all_tests.sh          options for the test of every op (make ARGS=...)
 #   LOGDIR=/some/dir tools/run_all_tests.sh        where the logs go (default: /tmp/qwen_op_tests_<date>_<time>)
@@ -15,7 +15,7 @@
 # Never kill a running test from outside: it can wedge the NPU. If xrt-smi does not answer, stop.
 
 Q=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-ALL_OPS="rms_add rms_gated conv1d qk_norm_rope moe_route gdn_decode mvm moe attn_fused gdn_prefill dequant dqmm mm attn_prefill vision_attn"
+ALL_OPS="rms_add rms_gated conv1d qk_norm_rope moe_route gdn_decode mvm moe attn_fused gdn_prefill dqmm mm attn_prefill vision_attn"
 OPS=${OPS:-$ALL_OPS}
 LOGDIR=${LOGDIR:-/tmp/qwen_op_tests_$(date +%Y%m%d_%H%M%S)}
 XRT_SMI=${XRT_SMI:-/opt/xilinx/xrt/bin/xrt-smi}

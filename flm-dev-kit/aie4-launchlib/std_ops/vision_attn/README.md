@@ -1,5 +1,7 @@
 # vision_attn — attention of the vision tower (images only), 12 cores
 
+Note: commit 01b1d046a (2026-11-16) removed `../deprecated/`. A path `../deprecated/X` here is in git history: `git show 01b1d046a^:FLM_Xclbin_AIE4/qwen3_6_moe_launch/deprecated/X`.
+
 Full (not causal) attention of one image: `out = softmax(q k^T / sqrt(HEAD_DIM)) v` for HEADS = 16 heads of
 HEAD_DIM = 72 (Qwen3.6-35B-A3B vision tower, `config.toml`). The engine calls it once per vision block
 (27 blocks; `FLM_DLL/detail/aie_next/qwen3_6_moe_npu/engine/qwen3_6_moe_vision.hpp`: one app for each (row count, key block
@@ -7,7 +9,7 @@ count), the blocks share it); the op has no cap on the rows (see "Size of a call
 `NOTES.md` has the numbers, the tries and the audit.
 
 One program: `vision_attn_row` (2026-11-11), the program for each S. The first program `vision_attn` (a unit = 64 q rows
-against all key blocks) is in `../deprecated/vision_attn/` since 2026-11-12 (the engine calls only the row program).
+against all key blocks) went to `../deprecated/vision_attn/` on 2026-11-12, now removed (the engine calls only the row program).
 
 `iron/vision_attn_row_design.py` is the only place of the numbers and has the floorplan. It writes
 `gen/vision_attn_row_params.hpp`, which the kernel (`kernel/vision_attn_row.cc`) and the host
@@ -62,7 +64,7 @@ above HEAD_DIM + 8; 3 steps use `attn_qk`, more use `attn_mm`; at most 2 d tiles
 (7 heads with rounds on a column: shim BDs). There is no key for the rows. Tested on hardware: 16 x 72 and 8 x 76. The 4-step QK path (HEAD_DIM 90 to 94) is not tested. The design stops with a message for a
 size that it cannot build.
 
-Numbers (HW, 2026-11-12, 1 cold + 100 reruns (20 from 2304 rows), us a call, the old program -> row; the old program is in `../deprecated/vision_attn`): S 1 .. 127: 43 - 45 ->
+Numbers (HW, 2026-11-12, 1 cold + 100 reruns (20 from 2304 rows), us a call, the old program -> row; the old program was in `../deprecated/vision_attn`): S 1 .. 127: 43 - 45 ->
 41 - 43; 129: 44.7 -> 47.1; 160: 45.0 -> 45.3; 192: 45.8 -> 46.2; 256: 53.7 -> 49.7; 257: 114.3 -> 100.1; 511: 158.1 ->
 124.3; 513: 263.3 -> 190.0; 1024: 571.9 -> 347.9; 2304: 2687.5 -> 1565.5; 4096: 8357.5 -> 4508.2. Range cases: 300s
 149.3 -> 105.8; 1024s 824.6 -> 539.9; 1024a 636.4 -> 611.5.
@@ -95,4 +97,4 @@ bash bench_row/build_bench.sh b1 1 1 256 256 bench_row/bench1.toml   # one-core 
 `build/test_vision_attn_row.exe` (`--attn 256,1024s --calls N --iters N`): each S is a runlist of 1 cold call + N reruns,
 the output poisoned, timed, and checked against fp64: cosine >= 0.99999, the excess over the bf16 rounding of the out <= 2e-3,
 no NaN and no flagged unit, the out row padding untouched, the rows after S finite, the rerun output equal to the cold output.
-The old program and the A/B of the two are in `../deprecated/vision_attn`.
+The old program and the A/B of the two were in `../deprecated/vision_attn` (git history).

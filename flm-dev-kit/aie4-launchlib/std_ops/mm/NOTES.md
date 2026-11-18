@@ -1,5 +1,7 @@
 # mm — run-time M, K, N, bias, activation and W buffers, and the GLU image
 
+Note: commit 01b1d046a (2026-11-16) removed `../deprecated/`. A path `../deprecated/X` here is in git history: `git show 01b1d046a^:FLM_Xclbin_AIE4/qwen3_6_moe_launch/deprecated/X`.
+
 > STATE 2026-11-16: 4 resident images `mm_t8 mm_h6 mm mm_glu` (Makefile `PROGRAMS`; merge of 2026-11-16).
 > The image `mm` holds the splits s, m, b (chosen at run time); it replaced `mm_s8 mm_m6 mm_b4 mm_b6`
 > (`../deprecated/mm_images_2026-11-16/`). There is no `kcap`: `plan()` takes a split only if it holds K.
@@ -124,12 +126,12 @@ The step 2b A/B (117 cases) kept these 6 and gave 7 images; 2c merged c4 into b4
   allowed. `make test` of `mm` on the fixed library: 280 PASS, 0 FAIL (`<work>/r2/fault/optests_summary.txt`).
   Cost of the fix: a kernel that used fewer uCs now uses all of them (+1 to +3 us a call, see rms_add NOTES section 7).
 - A chain (one runlist) of 4 or more different programs hangs (also with the old programs; `LOG.md` 00:00): NOT tested with the fix
-  (the old static programs are in `../deprecated/mm_static`); the uC sets of such programs differ, so it is the same family: GUESS.
+  (the old static programs were in `../deprecated/mm_static`); the uC sets of such programs differ, so it is the same family: GUESS.
 - A random `ERT_CMD_STATE_TIMEOUT` in a rerun runlist (old open fault, counts in `LOG.md`).
 - K above the mem tile (K-split with fp32 partials): step 5.
 - `make trace` is not built for these images: the design has an empty runtime sequence (the host makes each call), so plain XRT has no call to run.
   `make dataflow` works (routes and locks of the array). A trace needs a static sequence of one call in the design (a copy of `emit`) and a trace host.
-  The traces of the old static programs: `../deprecated/mm_static` (`trace.toml`, `host/trace_mm.cpp`).
+  The traces of the old static programs: git history, `../deprecated/mm_static` (`trace.toml`, `host/trace_mm.cpp`).
 - The cost model of `plan()` is not fitted again for 3 W buffers. Step 7c (2026-11-14, `<work>/r2/t7c/summary.md`, `logs/bench3_mm_all.log`) measured every image within 2.5 x of the least cost for
   168 cases (21 shapes x L 1, 8, 64, 129, 257, 513, 1024, 2048): `plan()` took a variant more than 5 % slower than the fastest in 17 cases (y equal in all variants). Largest: `down` (K 512, N 2048) L 257 takes `mm_s8:g6`
   (115.5 us) and `mm_m6:g4` runs 59.9 us (+93 %); `v_proj` L 257 +45 %, `v_patch` L 257 +37 %, `down` L 513 / 1024 / 2048 +26 / +23 / +27 %, `qkv` L 513 +20 %, `out` L 129 to 2048 +6 to +9 % (`mm_b4:g4` or
@@ -175,14 +177,14 @@ Logs: `<work>/r2/integrate/` (not in git). Snapshots of the trees before the cha
 
 | What | Result |
 |---|---|
-| Old op | The 26 static programs (`mm`, `mm_cols`, 24 `mm_xr*`) are in `../deprecated/mm_static/` (README: files, reasons, how to build them again). The old build folder is in `<work>/r2/integrate/old_mm_build/` |
+| Old op | The 26 static programs (`mm`, `mm_cols`, 24 `mm_xr*`) went to `../deprecated/mm_static/` (now git history; README: files, reasons, how to build them again). The old build folder is in `<work>/r2/integrate/old_mm_build/` |
 | This op | Copied from the private tree (`iron/`, `kernel/`, `host/`, `config.toml`, this file). New here: `Makefile` (no private paths; `TEST_OPS := vision_attn`; the test of the vision tower), `host/test_vision.cpp` (from the old op: the engine's tower, unchanged), `README.md`. Dropped images: `../deprecated/mm_static/experiments_runtime/` |
 | Package | `make package` builds the 7 images in about 2 minutes (`logs_4a_build2.log`). The built `build/pkg/mm/` is byte for byte equal to the private one (`diff -rq`: 0 differ, with `include/`). PM 13956 B (plain images), 10180 B (`mm_glu`) |
 | `make test` | rc 0: 205 of 205 cases PASS (129 plain + 76 GLU), 21 of 21 mixed runlists PASS (7 images x 3), `pack_glu_rows == pack_rows` for 10 weight sets, `test_vision` (tower 256x256) PASS (`4a_mm.log`) |
 | `make dataflow` | works (`build/trace/mm_s8/dataflow.html`, `4a_dataflow.log`). `make trace` stops with a message (section 6) |
 | Engine | `engine/qwen3_6_moe_vision.hpp` calls `mm::metadata`, `mm::weight_bytes`, `mm::pack_weights` (K 1152, 1536, 4304, 4608). `config/mm.toml` has the 4 granules. The engine's `pkg/mm` has the 7 images. Synthetic-model checks: `FLM_DLL/detail/aie_next/qwen3_6_moe_npu/SWITCH_NOTES.md`, section "mm run-time integration" |
 | Step 7c test (2026-11-14) | see section 10 |
-| Not in the main tree | `dump_check.py` (compares the sequence's mem tile words with `init.cdo`), `bis.sh`, the A/B scripts: private tree `<work>/r2/dyn_mm/`. The A/B against the static programs: `host/test_mm.cpp` with `-DMM_AB` (needs `../deprecated/mm_static/host/mm_xr_seq.hpp` and a package root with the static programs) |
+| Not in the main tree | `dump_check.py` (compares the sequence's mem tile words with `init.cdo`), `bis.sh`, the A/B scripts: private tree `<work>/r2/dyn_mm/`. The A/B against the static programs: `host/test_mm.cpp` with `-DMM_AB` (needs `../deprecated/mm_static/host/mm_xr_seq.hpp` from git history and a package root with the static programs) |
 
 ## 10. Step 7c: full test of the final main tree (2026-11-14; logs `<work>/r2/t7c/`, summary `summary.md`; not in git)
 
@@ -258,7 +260,7 @@ TFLOP/s (2 L N K / time) and % of model (`7 us + max(MMAC at 59 TFLOP/s, DDR tim
 | v_qkv | 14.7 | 24.1 | 24.9 | 43 | mm_m6:g6 |
 | z | 15.5 | 27.4 | 28.1 | 48 | mm_m6:g6 |
 
-- There is no table of speed of the static programs in this file; the numbers before the merge are in `../PROGRESS.md` and `../deprecated/mm_static`. The reference of the change in `../BENCHMARK_2026-11-14.md` is step 4a (2026-11-13 / 14, before `fill_idle`): 152 of 168 cases have one; 13 differ by more than 5 % (groups A, C and D of its section 3).
+- There is no table of speed of the static programs in this file; the numbers before the merge are in `../PROGRESS.md` and in git history (`../deprecated/mm_static`). The reference of the change in `../BENCHMARK_2026-11-14.md` is step 4a (2026-11-13 / 14, before `fill_idle`): 152 of 168 cases have one; 13 differ by more than 5 % (groups A, C and D of its section 3).
 - `fill_idle`: a small call of an image with one column (g_n256: N 256) is 3.0 us slower (OFF 46.7 against 49.7 us at L 1). In the ELF of one shape the other kernels are fewer and the cost is smaller (0.6 to 1.0 us).
 - `out` (K 4096, N 2048) at L 1024: 866 us on `mm_b6:g6` (806 in the private tree on 2026-11-13; 858 in step 7c). Cause open (not `fill_idle`: OFF 865 to 877).
 - `plan()` misses the fastest variant by more than 5 % in 17 of 168 cases (step 7c): see section 6.

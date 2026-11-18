@@ -1,5 +1,7 @@
 # vision_attn: notes
 
+Note: commit 01b1d046a (2026-11-16) removed `../deprecated/`. A path `../deprecated/X` here is in git history: `git show 01b1d046a^:FLM_Xclbin_AIE4/qwen3_6_moe_launch/deprecated/X`.
+
 > STATE 2026-11-14 (step 9 check): 1 program, `vision_attn_row`. `make test` 35 PASS, 0 timeouts. Final speed: S 129 47.5, S 1024 359.0, S 4096 4463, S 16384 66489 us (17.3 to 18.6 TFLOP/s at S >= 4096, 88 to 94 % of model;
 > [../BENCHMARK_2026-11-14.md](../BENCHMARK_2026-11-14.md)). The tower test is `mm/host/test_vision.cpp` (the op `vision_mm` was merged into `mm`). Overview: [../HANDOVER.md](../HANDOVER.md).
 
@@ -8,8 +10,8 @@ vision_attn computes the full (not causal) attention of one image in the vision 
 256). The op uses 12 cores. The engine calls it one time in each of the 27 vision blocks.
 State today: one program, `vision_attn_row`, for each S. It has the softmax range handling since 2026-11-12, it is 1.6 to
 1.9 times faster than the old program from S 1024 on, 1.1 to 1.4 times faster at S 257 to 513 and equal below (S 129 to 192:
-about 1.5 us slower). The engine calls it since 2026-11-12 19:00 (section 8), and the old program `vision_attn` is in
-`../deprecated/vision_attn/` since 19:16.
+about 1.5 us slower). The engine calls it since 2026-11-12 19:00 (section 8), and the old program `vision_attn` went to
+`../deprecated/vision_attn/` at 19:16 (now removed).
 No limit on S (2026-11-12, user rule): `MAX_ROWS` is gone (config key, design check, host check). `vision_attn_row` ran S up
 to 65536 (R 65536: 1.06 s, 18.7 TFLOP/s). Above that the limits are of the platform and of a BD field, not of the
 design: a launch of more than about 1.1 to 1.6 s times out (S 81920 and more), and the 32-bit base offset of a shim BD
@@ -24,11 +26,11 @@ TFLOP/s = 4 x 16 x S x S x 72 flop / time (QK and PV, a multiply and an add each
 | program | use it for | design in one line | state |
 |---|---|---|---|
 | `vision_attn_row` | each S (1 to 65536 ran; section 7 for the limits) | row form: the scores stay in the accumulators, P comes straight from them, y rows are natural (no transpose); hand asm leaves; K / V^T through a FIFO in the mem tile; one uC a column; `rerun`; one-pass softmax with a rescale of a row between passes; the reference of a row comes from the host | main; the engine calls it |
-| `vision_attn` | (moved) | a unit = 64 q rows of a head against all key blocks; PV gives y^T in L1 and a transpose at the end; online softmax with a running max of each block; C kernel; one uC | in `../deprecated/vision_attn/` since 2026-11-12 19:16 |
+| `vision_attn` | (moved) | a unit = 64 q rows of a head against all key blocks; PV gives y^T in L1 and a transpose at the end; online softmax with a running max of each block; C kernel; one uC | moved to `../deprecated/vision_attn/` on 2026-11-12 19:16 (now removed) |
 
 - Entry points in `host/vision_attn_seq.hpp` (only `namespace vision_attn_row` now): `pack_block`, `padded_rows(S)`,
   `key_blocks(S)`, `q_bytes(R)`, `kv_bytes(S)`, `metadata(S, R, q, kv, out, o_row)` with `rerun = true`. The old namespace
-  `vision_attn` is `../deprecated/vision_attn/host/vision_attn_old_seq.hpp`.
+  `vision_attn` was `../deprecated/vision_attn/host/vision_attn_old_seq.hpp`.
 - The engine calls `vision_attn_row::pack_block` and `vision_attn_row::metadata` (`qwen3_6_moe_vision.hpp`). The tower test
   of the op `vision_mm` includes that engine header, so it runs the row program.
 - Program memory: `vision_attn_row` 14336 B of 16128 B (1792 B free); aiecc stack number: no warning, `STACK_BYTES` 4096.
@@ -53,7 +55,7 @@ All dates are 2026. Times are us a call. Rows 11-10 are the program `vision_attn
 | 11-12 | reference from the host | host pack + kernel + design: `pack_block` writes BIAS0 and - (score of the row and key 0) into the q row (a dot of 72 a row). No `attn_s` of the scores, `row_ref`, `attn_bias`, bias rows and image in the core | a unit has 834 cycles less; S <= 256: no change of the time (not core bound); PM 15904 B (with version 1 of the rescale) -> 14336 B; L1 8 KiB less | it made the room in the PM for the maximum in `attn_s` and for a `rescale` that is not built for size (the range cases: 1024m 798 -> 497 us, 1024a 1304 -> 612) |
 | 11-12 | no limit on S (user rule): `MAX_ROWS` removed | config, design schema (both designs), host: the key `MAX_ROWS` (4096), the design check (rounds <= 4095) and the throw of `check` for R > MAX_ROWS are gone. `sequence()` checks the BD fields that depend on S or R and says which one (`check_base`, `KV_REPEAT_MAX`; section 7). Test: long cases in the default list, TFLOP/s and GB/s printed, the old program only up to R 4096 | S 4096 was the largest call -> S 4352, 8192, 16001, 16384 (and 32768, 65536 by hand) PASS: 5124, 16824, 64104, 66449 us (17.0 -> 18.6 TFLOP/s) | the BD fields that depend on R are not reached below S 638,976 (section 7); no kernel change |
 | 11-12 | out in pieces, a token for each (S above 38016 had a timeout) | host `sequence()`: the out BD of a head on a column is cut into pieces of `piece_rounds(S)` rounds (about 100 ms of work: 131072 / key blocks, at most 4095), each with its own token. The out BDs are a ring of `COL_SEGS` BDs: before the uC writes a BD again it waits for the token of the piece that used it last. The q and the K / V BDs are pushed first. Option `piece_override` (the test case suffix `p<N>`) for the test of the ring at small S | S 39424 (a 384 ms call): ERT_CMD_STATE_TIMEOUT -> PASS 383.6 ms; S 65536: PASS 1058.6 ms (18.70 TFLOP/s); S 1024 with 1-round pieces 374.0 (default piece 350). The normal cases are equal within the run noise (16:58, `make test`, 15:19 before): S 1 41.6 (43.4), 256 49.9 (49.7), 1024 355.7 (347.9), 2304 1557.8 (1565.5), 4096 4574.7 (4508.2; +1.5 %), 16384 66454 (66449) | the firmware stops a uC that waits more than about 0.36 to 0.4 s in ONE wait for a token. Before, each column waited once at the end of the call (S 38016, 358 ms, was the last that ran) |
-| 11-12 | engine switch and move of the old program (19:00 - 19:16) | the engine tower (`qwen3_6_moe_vision.hpp`) calls `vision_attn_row`: one app and one runlist for each (row count, key block count), shared by the 27 blocks. The old program, its design, kernel, test and host namespace are in `../deprecated/vision_attn/`; `Makefile` `PROGRAMS := vision_attn_row`; the test has no A/B; the trace host reads the out rows `TRACE_O_ROW` (1152) apart (it read 1536, the old program's) | tower on random weights, old program -> row program in the engine, NPU ms of the runlists (1 run, best of 3 for the total): 748 patches 48.4 -> 47.2; 1024 64.5 -> 60.5; 4096 407.8 -> 320.7 (total 685 -> 658 ms); 256 patches 17.6 -> 19.3 (27 more runlist submits: the attention has its own runlist now). All tower checks PASS at 256, 748, 1024 and 4096 patches (S 748 in 768 rows: keys 748 .. 767 masked): embedding rel L2 2e-5 .. 3e-5, block 0 2.2e-3 .. 2.5e-3, block 1 1.6e-3 .. 1.9e-3, merger 1.25e-3, the same as with the old program | the row program is faster from 1024 rows on; the separate runlist costs about 65 us a block |
+| 11-12 | engine switch and move of the old program (19:00 - 19:16) | the engine tower (`qwen3_6_moe_vision.hpp`) calls `vision_attn_row`: one app and one runlist for each (row count, key block count), shared by the 27 blocks. The old program, its design, kernel, test and host namespace went to `../deprecated/vision_attn/`; `Makefile` `PROGRAMS := vision_attn_row`; the test has no A/B; the trace host reads the out rows `TRACE_O_ROW` (1152) apart (it read 1536, the old program's) | tower on random weights, old program -> row program in the engine, NPU ms of the runlists (1 run, best of 3 for the total): 748 patches 48.4 -> 47.2; 1024 64.5 -> 60.5; 4096 407.8 -> 320.7 (total 685 -> 658 ms); 256 patches 17.6 -> 19.3 (27 more runlist submits: the attention has its own runlist now). All tower checks PASS at 256, 748, 1024 and 4096 patches (S 748 in 768 rows: keys 748 .. 767 masked): embedding rel L2 2e-5 .. 3e-5, block 0 2.2e-3 .. 2.5e-3, block 1 1.6e-3 .. 1.9e-3, merger 1.25e-3, the same as with the old program | the row program is faster from 1024 rows on; the separate runlist costs about 65 us a block |
 | 2026-11-14 | final benchmark after `fill_idle` | no code change. One method for all ops: 1 cold + 100 reruns, 3 rounds, load 0.4 to 1.5 (`../BENCHMARK_2026-11-14.md`) | S 129 47.1 -> 47.5; S 257 100.1 -> 106.0; S 1024 347.9 -> 359.0; S 4096 4508 -> 4463; S 16384 66449 -> 66489. Unit: us a call. | no change (S 257 / 1024 in a list +6 % / +3 %, alone equal to the notes) |
 
 - Version 2, the FIFO alone (before the other two changes): S 1024 412-419 -> 394.4; S 2304 1746-1771 -> 1613.9;
@@ -366,7 +368,7 @@ The move of the old program, one step after the engine switch (then `vision_mm`'
   `test_vision_attn_row` tests the row program (`--rerun 0|1`); its gate: cosine >= 0.99999 and the excess over the bf16
   rounding <= 2e-3. A size with `m`, `s` or `a` is a range case (section 3). A suffix `p<N>` (`1024p1`) cuts the out of the
   sequence into pieces of N rounds (the ring of out BDs at a small S). The default list (S 1 to 16384, the range cases, two
-  `p` cases) takes about 1 minute. The old program and its test: `../deprecated/vision_attn`. By hand: `build/test_vision_attn_row.exe --package build/pkg
+  `p` cases) takes about 1 minute. The old program and its test: git history, `../deprecated/vision_attn`. By hand: `build/test_vision_attn_row.exe --package build/pkg
   --attn 65536 --calls 2 --iters 2` (under `flock /tmp/iron_npu.lock`). The data of a case depend on the cases before it
   in the list.
 - `make trace`: the row program, core 0 of column 0, one round, R 256 (see section 7; then `make trace_view`).

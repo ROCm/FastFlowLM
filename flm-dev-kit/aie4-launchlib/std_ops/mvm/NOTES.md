@@ -177,7 +177,7 @@ Measured 2026-11-12 in place (interleaved A/B, 1 cold + 100 reruns, machine load
 - Hazard (rule for the program that runs BEFORE mvm). mvm takes packets on mem tile S2MM 0, 1, 4, 5 (W), 2, 3, 6, 7 (y)
   and shim 0 S2MM 1 (`[x | h']`). A program that sends a circuit stream from a core (`put_ms`) to one of these ports
   must put TLAST on its last word. Programs that do not (2026-11-12, not in the engine, not tested with mvm):
-  `rms_add_s` (shim S2MM 0 / 1; in `../deprecated/` now). `gdn_decode` (mem tile S2MM 2, 3, 6, 7; the op that was
+  `rms_add_s` (shim S2MM 0 / 1; removed, git history: `01b1d046a^`, `qwen3_6_moe_launch/deprecated/rms_add/`). `gdn_decode` (mem tile S2MM 2, 3, 6, 7; the op that was
   `gdn_decode_qk_1` until 2026-11-12) and `attn_fused_r` (core to core) have TLAST; `gdn_decode/host/test_gdn_then_mvm.cpp` tests the first.
   A DMA MM2S stream has TLAST at the end of each BD (spec 3.5.5 p.138): no hazard from DMA streams.
 - Limit. The programs, `mvm_seq.hpp` and the params headers must be from one build (the RTP layout changed on 2026-11-11

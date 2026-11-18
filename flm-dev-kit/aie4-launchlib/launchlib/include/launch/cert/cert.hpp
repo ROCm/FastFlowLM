@@ -11,8 +11,8 @@
 // PURPOSE
 //   This library builds the control program of one kernel in memory.
 //   The uC runs the program when the host starts the kernel.
-//   elf.hpp writes the pages and the ELF (byte for byte the ELF of aiebu).
-//   asm.hpp prints the program as aiebu assembly text (for a check or a dump).
+//   elf.hpp prints the program as assembly text. The aiebu library makes the
+//   pages of the ELF.
 //
 // FILES  (include cert.hpp to get the model and the builder)
 //   ops.hpp       The ops: Opcode, op_size, Write32 .. RemoteBarrier, Op.
@@ -20,9 +20,8 @@
 //   program.hpp   The model: Bundle, Job, Program, ProgramSet. Page layout,
 //                 page split (append, job_budget).
 //   writer.hpp    The builder: Writer (one uC), Writers (all uCs).
-//   verify.hpp    Checks V1..V8 of a program before the ELF is written.
-//   elf.hpp       The ELF (no aiebu library).
-//   asm.hpp       Assembly text (asm_text).
+//   verify.hpp    Checks V1..V7 of a program before aiebu.
+//   elf.hpp       Assembly text and the ELF (aiebu).
 //
 // GLOSSARY
 //   uC       Microcontroller in the shim tile of column 0.

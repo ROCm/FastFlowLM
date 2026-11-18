@@ -14,8 +14,9 @@ audit and open items: [NOTES.md](NOTES.md).
 
 2026-11-12: the op has ONE program, `attn_prefill_row`. The old program `attn_prefill` (16 q rows a core; its design, kernel,
 `kernel/attn_core.hpp` copy, test and old host namespace) moved to `../deprecated/attn_prefill/`; the sections of this README
-from "Floorplan" on describe that old program and stay as its description (the copy of this README as it was is in
-`../deprecated/attn_prefill/op_files_before_move/`). The op has no key or constant that limits L or pos + L.
+from "Floorplan" on describe that old program and stay as its description (the copy of this README as it was went to
+`../deprecated/attn_prefill/op_files_before_move/`). Commit 01b1d046a removed `../deprecated/`; git history keeps it
+(`01b1d046a^`, `qwen3_6_moe_launch/deprecated/attn_prefill/`). The op has no key or constant that limits L or pos + L.
 
 ## Programs
 

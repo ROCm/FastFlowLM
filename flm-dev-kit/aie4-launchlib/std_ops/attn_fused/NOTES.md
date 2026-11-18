@@ -1,5 +1,7 @@
 # attn_fused: notes
 
+Note: commit 01b1d046a (2026-11-16) removed `../deprecated/`. A path `../deprecated/X` here is in git history: `git show 01b1d046a^:FLM_Xclbin_AIE4/qwen3_6_moe_launch/deprecated/X`.
+
 > STATE 2026-11-14 (step 9 check): 1 program, `attn_fused_s` (Makefile `PROGRAMS`). `make test` 21 PASS, 0 timeouts (`<work>/r2/fault/optests_summary.txt`). Final speed, warm call:
 > pos 0 21.8, pos 1000 36.0, pos 30000 469.8 us (130.8 GB/s, 97 % of model; [../BENCHMARK_2026-11-14.md](../BENCHMARK_2026-11-14.md)). Per-column uCs (`cert::uc(2 * c)`).
 > Open: with KV_HEADS 4 the error grows with pos (1e-2 at pos 65000; the engine uses KV 2: 5.4e-3). Overview: [../HANDOVER.md](../HANDOVER.md).
@@ -22,7 +24,7 @@ GB/s = K + V bytes read (2048 B a position) divided by the time of the call, so 
 | program | use it for | design in one line | state |
 |---|---|---|---|
 | `attn_fused_s` | each pos up to kv_rows - 64; the engine's decode | no norm cores: each attention core gets [param \| rope row] + [qkv \| (norms)] and makes the (normed,) roped q and k of its kv head; the host writes the rope row | the program of the op; KV_HEADS 2 and 4 on HW; flags `HAS_QK_NORM`, `HAS_GATE` |
-| `attn_fused` (old) | | 2 norm cores + 10 attention cores, rope table as a buffer | in `../deprecated/attn_fused/` with `attn_fused_r` (rerun variant), the old host header, tests and trace build |
+| `attn_fused` (old) | | 2 norm cores + 10 attention cores, rope table as a buffer | was in `../deprecated/attn_fused/` (removed) with `attn_fused_r` (rerun variant), the old host header, tests and trace build |
 
 - Entry points in `host/attn_fused_seq.hpp`: `attn_fused_s::decode` / `attn_fused_s::metadata` (binds pos, qkv, norm, k, v, out).
   With `HAS_QK_NORM = false` the device does not read `norm` (bind any buffer).
@@ -36,7 +38,7 @@ GB/s = K + V bytes read (2048 B a position) divided by the time of the call, so 
 - Program memory of `attn_fused_s` (largest core image, of 16128 B): norm + gate 14080 B; norm, no gate 13088; no norm, gate 13280;
   neither 12288.
 - The kernel includes `kernel/attn_core.hpp` (the op's own copy since 2026-11-12, equal to the file of
-  the op `attn` (now `../deprecated/attn/`); there is no include path to another op).
+  the op `attn` (later `../deprecated/attn/`, now removed); there is no include path to another op).
 
 ## 2. Progress log
 
@@ -56,7 +58,7 @@ All dates are 2026. Positions are pos (the cache row of the token). All rows but
 | 11-12 | new program `attn_fused_s` | design + kernel + sequence: no norm cores; 3 header BDs a column; each core makes its q and k; the host writes the rope row; core (c, 1) makes the BD words of the cache rows before its blocks | `attn_fused` -> `attn_fused_s`: pos 0 22.9-23.1 -> 21.1-21.7; 63 22.3 -> 20.0-20.2; 1000 35.7-37.8 -> 35.4-37.0; 30000 464.7-476.5 -> 463.8-468.9 | q is ready after one header hop and 1.5k cycles; the old path had 18 uC ops, a BD-word round trip, the norm on 2 cores and a mem tile hop |
 | 11-12 | new program `attn_fused_r` | design + kernel: `attn_fused_s` with rings only; the header goes as packets to the cores; the partial goes from core to core on the core stream; a pad block keeps the ring phase | `attn_fused` warm -> `attn_fused_r` rerun: pos 0 23.1-23.3 -> 17.0-17.5; 63 22.3-22.4 -> 15.3-15.4; 1000 34.5-37.8 -> 30.7-34.5; 30000 464.4-470.2 -> 460.5-464.1 | a rerun call does not reset and load the cores (about 5 us) |
 | 11-12 | `attn_core.hpp` is the op's own copy (no include path to `attn`) | `kernel/attn_core.hpp` copied from `attn/kernel/attn_core.hpp` (equal, `cmp`); `Makefile`: `KERNEL_ARGS`, `KERNEL_EXTRA_HDRS` and the extra dependency removed; comments of the designs | no change: the 4 kernel objects (`attn_fused`, `_s`, `_r`, `_norm`) are byte for byte the same as before; PM 12448 / 14080 / 14656 B; `make test` rc 0, 60 PASS | the op `attn` (used only by tests) moved to `../deprecated/attn/` |
-| 11-12 eve | dead code out of `attn_core.hpp` | kernel: `merge_partial`, `join_y_fast` and the template parameter `FastJoin`, `gate_sigmoid`, `gate_times_y`, `sigmoid_gate`, `gate_out`, `scale_div_gate`, and the 4 `*_fast` tails (about 175 lines; no kernel called them; the kernels use `attn_core_x.hpp`; the code is in `../deprecated/attn/`). Tests: the unused `#include <map>` of `test_attn_fused_s.cpp`, `_r.cpp`. Comments of the designs, the Makefile, the headers | no code change: `attn_fused_norm.o` byte for byte the same; `attn_fused.o`, `attn_fused_s.o`: the same code in each section (same sizes; `objdump` differs only in the mangled name of `attn_fv`, which lost a template parameter) | the removed code was dead |
+| 11-12 eve | dead code out of `attn_core.hpp` | kernel: `merge_partial`, `join_y_fast` and the template parameter `FastJoin`, `gate_sigmoid`, `gate_times_y`, `sigmoid_gate`, `gate_out`, `scale_div_gate`, and the 4 `*_fast` tails (about 175 lines; no kernel called them; the kernels use `attn_core_x.hpp`; the code was in `../deprecated/attn/`). Tests: the unused `#include <map>` of `test_attn_fused_s.cpp`, `_r.cpp`. Comments of the designs, the Makefile, the headers | no code change: `attn_fused_norm.o` byte for byte the same; `attn_fused.o`, `attn_fused_s.o`: the same code in each section (same sizes; `objdump` differs only in the mangled name of `attn_fv`, which lost a template parameter) | the removed code was dead |
 | 11-12 eve | FIX: TLAST at the end of the partial stream of `attn_fused_r` | kernel: the last beat of the partial that a core puts on the core stream has TLAST (`SEND` beats, then one beat with `tlast`), as `gdn_decode`'s `put_last_word` | PM 14656 -> 14752 B; tests: see section 7 and 9 | the rule "a core stream ends each launch with TLAST" (`../gdn_decode/NOTES.md` section 7); `mvm` has the hazard when a program sends a circuit stream to its ports |
 | 11-12 night | USER DECISION: one program; flags `HAS_QK_NORM`, `HAS_GATE` | `attn_fused`, `attn_fused_r` (design, kernels, host tests, trace build, old host header) moved to `../deprecated/attn_fused/`; `attn_fused_seq.hpp` has `attn_fused_s` only; the kernel and the design got the two flags (`norm_rope<NORM>`, `scale_out_x`, `HDR_IDX_OUT`); `make test_flags` builds and runs the 4 combinations (`flag_configs/*.toml`); the test has no old-program A/B any more (it checks the CPU reference and that one call = a runlist of calls) | norm + gate: the 20 positions have the SAME out and cache bits as before the change (FNV hashes of the old run, `<work>/r2/afs_baseline_2026-11-12.txt`); the other 3 combinations: 20 positions PASS each (out rel L2 < 4.1e-3; k rel < 1.5e-3; v exact); warm us 22 (pos 0), 37 (1000), 84 - 92 (4223), the same in all 4 within the noise of 2 x 20 calls | the engine calls only `attn_fused_s`; other models (Llama: no norm, no gate) need the flags |
 | 2026-11-14 | final benchmark after `fill_idle` | no code change. One method for all ops: 1 cold + 100 reruns, 3 rounds, load 0.4 to 1.5 (`../BENCHMARK_2026-11-14.md`) | pos 0 21.1 -> 21.8; pos 1000 39.9 -> 36.0; pos 4000 86.5 -> 80.7; pos 30000 468.9 -> 469.8. Unit: us a call. | pos 0 +3.3 % (21.8 alone 21.7 / 21.1 / 21.8: inside the noise); pos 1000 / 4000 faster: the session of 11-12 was slow |
@@ -165,8 +167,8 @@ the 3 processes). Rows 4000 and 30000: the landing runs of 2026-11-12 (3 process
 
 ## 6. Open items
 
-1. (Closed 2026-11-12: `attn_fused_r` is in `../deprecated/attn_fused/`. The rerun idea: rings only + core stream + pad
-   block; see its design file there.)
+1. (Closed 2026-11-12: `attn_fused_r` went to `../deprecated/attn_fused/` (now removed). The rerun idea: rings only + core stream + pad
+   block; see its design file in git history.)
 2. `zero_stale_v` costs up to 1.8 us at pos % 64 = 0 (pos 0 against pos 63). Make a trace first.
 3. Merge chain as a tree (3 hops, not 4): about 0.8 us at all positions (model). It needs a ring of 2 BDs in the core
    that gets two partials.
@@ -248,4 +250,4 @@ The engine already calls `attn_fused_s::metadata(kv_rows, pos, qkv, norm, k, v, 
   `../redesign/decode/REPORT.md` section 6 (floor, gap, candidates) and section 7 (the warm - rerun probe),
   `../redesign/notes_archive_2026-11-12/attn_fused_NOTES.md` (the full old log: audit, lineage, review).
 - There is no prototype. The block math is `kernel/attn_core.hpp` (a copy of the file of the op `attn`, 2026-11-12; the op
-  is in `../deprecated/attn/`); the tails (merge, sigmoid, gated output) are in `kernel/attn_core_x.hpp`.
+  went to `../deprecated/attn/`, now removed); the tails (merge, sigmoid, gated output) are in `kernel/attn_core_x.hpp`.

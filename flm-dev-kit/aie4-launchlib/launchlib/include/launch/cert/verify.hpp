@@ -1,5 +1,5 @@
 
-//===- verify.hpp - checks of a control program before the ELF --*- C++ -*-===//
+//===- verify.hpp - checks of a control program before aiebu ----*- C++ -*-===//
 //
 // This file is licensed under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
@@ -9,7 +9,7 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// write_elf (elf.hpp) runs verify(set) on every build, before it writes the ELF.
+// write_elf (elf.hpp) runs verify(set) on every build, before aiebu.
 //
 //   rule  on        function         check
 //   V1    Program   v1_jobs          a job is not empty; its size (from the
