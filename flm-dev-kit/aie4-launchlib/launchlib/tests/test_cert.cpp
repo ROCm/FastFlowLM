@@ -74,6 +74,16 @@ static void test_verify() {
   w.spread({DmaSyncCopy{0x200, {1}}, DmaSyncCopy{0x300, {2, 3}}});
   const Program good = w.finish();
   CHECK(!fails(1, [&] { verify(good); }) && !fails(2, [&] { verify(good); }), "good program failed");
+  {
+    // Each spread call has its own chains: the copies of two calls are never one chain (no order in a chain).
+    std::vector<size_t> sizes;
+    for (const Job &j : good.jobs)
+      for (const Bundle &b : j.bundles)
+        for (const Op &op : b.ops)
+          if (const auto *d = std::get_if<DesSync>(&op))
+            sizes.push_back(d->bds.size());
+    CHECK((sizes == std::vector<size_t>{1, 2}), "spread: one chain per call (got %zu chains)", sizes.size());
+  }
 
   // V1: an empty job; a job over the budget.
   {

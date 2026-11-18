@@ -466,6 +466,59 @@ int main() {
   CHECK(at([](Rt &rt) { rt.npu_rtp_write("rtp", 3, 9); }).writes ==
             wr(0x0060040Cu, 9),
         "RTP word 3 of the buffer at 1024 of core tile (0, 2)");
+
+  // npu_write32_chain: the runs of kChainMinRun or more consecutive words are one DES_SYNC; a
+  // shorter run is plain WRITE_32; two calls are two DES_SYNCs; an empty list writes nothing.
+  {
+    struct Out {
+      std::vector<std::vector<cert::UcDmaBd>> chains;
+      std::vector<cert::Write32> plain;
+    };
+    const auto chains = [&](const std::function<void(Rt &)> &f) {
+      cert::Writers w("t");
+      Rt rt(w, m);
+      f(rt);
+      Out out;
+      const cert::ProgramSet set = w.finish();
+      for (const cert::Job &j : set.uc[0].jobs)
+        for (const cert::Bundle &b : j.bundles)
+          for (const cert::Op &op : b.ops)
+            if (const auto *d = std::get_if<cert::DesSync>(&op))
+              out.chains.push_back(d->bds);
+            else if (const auto *p = std::get_if<cert::Write32>(&op))
+              out.plain.push_back(*p);
+      return out;
+    };
+    const auto run_of = [](uint32_t a, size_t n) {
+      std::vector<cert::Write32> v;
+      for (size_t i = 0; i < n; ++i)
+        v.push_back({a + 4 * (uint32_t)i, (uint32_t)i});
+      return v;
+    };
+    constexpr size_t L = Rt::kChainMinRun;
+    const auto one = chains([&](Rt &rt) {
+      std::vector<cert::Write32> v = run_of(0x02100100u, L);
+      v.push_back({rt.buffer_addr("rtp", 3), 9});
+      for (const cert::Write32 &w : run_of(0x02100200u, L))
+        v.push_back(w);
+      rt.npu_write32_chain(v);
+    });
+    CHECK(one.chains.size() == 1 && one.chains[0].size() == 2, "chain: one DES_SYNC of 2 copies (got %zu)",
+          one.chains.size());
+    CHECK(one.chains[0][0].dst == 0x02100100u && one.chains[0][0].words.size() == L, "chain: words join");
+    CHECK(one.chains[0][1].dst == 0x02100200u && !one.chains[0][1].patch_arg, "chain: a gap starts a new copy");
+    CHECK(one.plain.size() == 1 && one.plain[0].addr == 0x0060040Cu && one.plain[0].value == 9,
+          "chain: a single RTP word is a plain WRITE_32");
+    const auto shrt = chains([&](Rt &rt) { rt.npu_write32_chain(run_of(0x02100100u, L - 1)); });
+    CHECK(shrt.chains.empty() && shrt.plain.size() == L - 1, "chain: a short run is plain WRITE_32");
+    const auto two = chains([&](Rt &rt) {
+      rt.npu_write32_chain(run_of(0x02100100u, L));
+      rt.npu_write32_chain(run_of(0x02100200u, L));
+    });
+    CHECK(two.chains.size() == 2, "chain: two calls are two DES_SYNCs (got %zu)", two.chains.size());
+    const auto none = chains([](Rt &rt) { rt.npu_write32_chain({}); });
+    CHECK(none.chains.empty() && none.plain.empty(), "chain: an empty list writes nothing");
+  }
   throws<std::invalid_argument>("write on row -1", [&] { at([](Rt &rt) { rt.npu_write32(0, -1, 0, 0); }); }, "logical row");
   throws<std::out_of_range>("write past the tile", [&] { at([](Rt &rt) { rt.npu_write32(0, 2, 1u << 20, 0); }); }, "outside");
   throws<std::out_of_range>("core lock 16", [&] { run(package("design t\ncore 0 2\nlock l16 0 2 16 0\n"),
