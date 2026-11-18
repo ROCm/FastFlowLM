@@ -18,30 +18,10 @@
 #include <xrt/xrt_device.h>
 
 #include <cstring>
-#ifdef _MSC_VER
-#include <immintrin.h>
-#endif
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
-
-/// Write [p, p + bytes) back to memory and drop it from the CPU caches: the
-/// NPU reads lines a CPU cache still holds at about half speed.
-inline void flush_cpu_caches(const void *p, size_t bytes) {
-  uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~(uintptr_t)63;
-  const uintptr_t end = reinterpret_cast<uintptr_t>(p) + bytes;
-#ifdef _MSC_VER
-  // no inline asm on MSVC x64
-  for (; a < end; a += 64)
-    _mm_clflushopt(reinterpret_cast<void *>(a));
-  _mm_sfence();
-#else
-  for (; a < end; a += 64)
-    asm volatile("clflushopt %0" : "+m"(*reinterpret_cast<volatile char *>(a)));
-  asm volatile("sfence" ::: "memory");
-#endif
-}
 
 class arena {
 public:
@@ -75,11 +55,9 @@ public:
   size_t total() const { return total_; }
 
   void sync_to_device() {
-    flush_cpu_caches(base_, total_);
     bo_.sync(XCL_BO_SYNC_BO_TO_DEVICE);
   }
   void sync_to_device(const std::string &name, size_t bytes, size_t at_byte = 0) {
-    flush_cpu_caches(base_ + offset(name) + at_byte, bytes);
     bo_.sync(XCL_BO_SYNC_BO_TO_DEVICE, bytes, offset(name) + at_byte);
   }
   void sync_from_device(const std::string &name, size_t bytes, size_t at_byte = 0) {

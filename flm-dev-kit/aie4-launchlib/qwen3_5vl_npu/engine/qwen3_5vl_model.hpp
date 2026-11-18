@@ -242,13 +242,14 @@ public:
       cache.reserve("v", kv_at(kv_rows, KV_HEADS, 0) * 2);
       cache.allocate(device);
       if (old_rows) {
-        caches[layer].sync_from_device("k", caches[layer].total()); // k and v, from the first part on
+        const size_t bytes = (size_t)std::min(old_rows, kv_rows) * HEAD_DIM * 2; // only the rows copied
         for (const char *part : {"k", "v"})
-          for (int head_index = 0; head_index < KV_HEADS; ++head_index)
+          for (int head_index = 0; head_index < KV_HEADS; ++head_index) {
+            caches[layer].sync_from_device(part, bytes, kv_at(old_rows, head_index, 0) * 2);
             std::memcpy(cache.ptr<uint16_t>(part) + kv_at(kv_rows, head_index, 0),
-                        caches[layer].ptr<uint16_t>(part) + kv_at(old_rows, head_index, 0),
-                        (size_t)std::min(old_rows, kv_rows) * HEAD_DIM * 2);
-        cache.sync_to_device();
+                        caches[layer].ptr<uint16_t>(part) + kv_at(old_rows, head_index, 0), bytes);
+            cache.sync_to_device(part, bytes, kv_at(kv_rows, head_index, 0) * 2);
+          }
       }
       caches[layer] = std::move(cache);
     }
