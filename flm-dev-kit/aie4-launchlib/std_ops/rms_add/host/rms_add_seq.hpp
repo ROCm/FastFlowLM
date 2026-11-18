@@ -32,6 +32,7 @@
 #include <format>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace rms_add {
 
@@ -58,10 +59,17 @@ inline void sequence(npu_utils::npu_sequence &seq, int L, Bind x, Bind r, Bind w
   if (2 * ((uint64_t)L + column_rows(L, COLS - 1).first) * D > 0xffffffffull)
     throw std::invalid_argument(std::format("rms_add: L {} is too large (32-bit BD byte offset: {} rows at most)", L,
                                             0x7fffffffull / D * 3 / 5));
-  // Each action goes to the uC of its column (uC 2c): the tokens of shim c go to
-  // the controller of column c (rms_add_design.py). A launch is the same sequence each
-  // time (no once-only BD), so an app can set `rerun`.
-  seq.uc(cert::UcSplit::per_column);
+  // All actions run on uC 0: the tokens of all shims go to the controller of column 0
+  // (rms_add_design.py). A launch is the same sequence each time (no once-only BD), so an app can set `rerun`.
+  // The row count of each core, in one uC DMA chain before the BDs: a core reads it after its w came.
+  std::vector<npu_utils::uc_write32> rtp;
+  for (int c = 0; c < COLS; ++c) {
+    const uint32_t n = (uint32_t)column_rows(L, c).count;
+    for (int k = 0; n && k < CORES; ++k)
+      rtp.push_back({seq.buffer_addr(std::format("{}_{}_{}", RTP_BUF_NAME, c, k), RTP_IDX_ROW_COUNT),
+                     (n + CORES - 1) / CORES});
+  }
+  seq.npu_write32_chain(rtp);
   for (int c = 0; c < COLS; ++c) {
     const Range rows = column_rows(L, c);
     if (!rows.count)
@@ -72,9 +80,6 @@ inline void sequence(npu_utils::npu_sequence &seq, int L, Bind x, Bind r, Bind w
     // The mem tile deals in turn and must end at core 0: `pad` rows first (x: w again, r: row
     // `first` again, y and h: to the place of row `first` of their plane, which the real row then overwrites).
     const uint32_t pad = (CORES - n % CORES) % CORES;
-    // The row count of each core, before the BDs: a core reads it after its w came.
-    for (int k = 0; k < CORES; ++k)
-      seq.npu_rtp_write(std::format("{}_{}_{}", RTP_BUF_NAME, c, k), RTP_IDX_ROW_COUNT, (pad + n) / CORES);
     shim_copy(seq, xch, SHIM_BD_W, Dtype::bf16, w, 0, {1, 1, CORES + pad, D}, {0, 0, 0, 1});
     if (pad) {
       shim_copy(seq, rch, SHIM_BD_R_PAD, Dtype::bf16, r, at, {1, 1, pad, D}, {0, 0, 0, 1});
@@ -93,7 +98,6 @@ inline void sequence(npu_utils::npu_sequence &seq, int L, Bind x, Bind r, Bind w
       seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_S2MM_OUT_Y});
       seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_S2MM_OUT_H});
     }
-  seq.uc(cert::UcSplit::uc_0);
 }
 
 /// sequence as an op of an app (program rms_add/rms_add).

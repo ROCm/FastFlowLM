@@ -82,13 +82,10 @@ inline void sequence(npu_utils::npu_sequence &seq, int L, int ab_row, Bind qkv, 
   if (L <= 0 || ab_row < 2 * AB_ROW_WORDS || ab_row % 2)
     throw std::invalid_argument(
         std::format("gdn_prefill: L {} is below 1, or ab_row {} is odd or < {}", L, ab_row, 2 * AB_ROW_WORDS));
-  // The part of column c (its BDs, RTP words, lock sets and waits) runs on uC 2c: the tokens of shim c go to the
-  // controller of column c (gdn_prefill_design.py). The state S and the rows are per column: no join between the passes.
-  seq.uc(cert::UcSplit::per_column);
+  // All actions run on uC 0: the tokens of all shims go to the controller of column 0 (gdn_prefill_design.py).
   for (int row0 = 0; row0 < L; row0 += PASS_ROWS)
     pass(seq, std::min(PASS_ROWS, L - row0), ab_row, qkv.at((size_t)row0 * QKV_ROW_WORDS * 4),
          ab.at((size_t)row0 * ab_row * 2), ab_w, S, o.at((size_t)row0 * O_ROW_WORDS * 4));
-  seq.uc(cert::UcSplit::uc_0);
 }
 
 /// sequence as an app's op (program gdn_prefill/gdn_prefill): the entry point for each L >= 1. `rerun` can be true.

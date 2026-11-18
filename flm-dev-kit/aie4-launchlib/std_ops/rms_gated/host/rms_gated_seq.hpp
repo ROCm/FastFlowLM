@@ -27,6 +27,7 @@
 #include <format>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace rms_gated {
 
@@ -57,10 +58,17 @@ inline void sequence(npu_utils::npu_sequence &seq, int L, Bind x, Bind z, Bind w
   if ((int64_t)L * CHUNKS_PER_ROW > INT32_MAX)
     throw std::invalid_argument(std::format("rms_gated: L {} is too large (chunk count past 2^31)", L));
   const int U = L * CHUNKS_PER_ROW;
-  // Each action goes to the uC of its column (uC 2c): the tokens of shim c go to
-  // the controller of column c (rms_gated_design.py). A launch is the same sequence each
-  // time (no once-only BD), so an app can set `rerun`.
-  seq.uc(cert::UcSplit::per_column);
+  // All actions run on uC 0: the tokens of all shims go to the controller of column 0
+  // (rms_gated_design.py). A launch is the same sequence each time (no once-only BD), so an app can set `rerun`.
+  // The chunk count of each core, in one uC DMA chain before the BDs: a core reads it after its w came.
+  std::vector<npu_utils::uc_write32> rtp;
+  for (int c = 0; c < COLS; ++c) {
+    const uint32_t n = (uint32_t)column_chunks(U, c).count;
+    for (int k = 0; n && k < CORES; ++k)
+      rtp.push_back({seq.buffer_addr(std::format("{}_{}_{}", RTP_BUF_NAME, c, k), RTP_IDX_CHUNK_COUNT),
+                     (n + CORES - 1) / CORES});
+  }
+  seq.npu_write32_chain(rtp);
   for (int c = 0; c < COLS; ++c) {
     const Range chunks = column_chunks(U, c);
     if (!chunks.count)
@@ -71,9 +79,6 @@ inline void sequence(npu_utils::npu_sequence &seq, int L, Bind x, Bind z, Bind w
     // The mem tile deals in turn and must end at core 0: `pad` chunks first (x, z: chunk `first`
     // again, y: to the place of chunk `first`, which the real chunk then overwrites).
     const uint32_t pad = (CORES - n % CORES) % CORES;
-    // The chunk count of each core, before the BDs: a core reads it after its w came.
-    for (int k = 0; k < CORES; ++k)
-      seq.npu_rtp_write(std::format("{}_{}_{}", RTP_BUF_NAME, c, k), RTP_IDX_CHUNK_COUNT, (pad + n) / CORES);
     // w = ssm_norm: one DDR run of HEAD to all cores of the column (each core copies it for each head)
     shim_linear(seq, wch, SHIM_BD_W, Dtype::bf16, w, 0, HEAD);
     if (pad) {
@@ -90,7 +95,6 @@ inline void sequence(npu_utils::npu_sequence &seq, int L, Bind x, Bind z, Bind w
   for (int c = 0; c < COLS; ++c)
     if (column_chunks(U, c).count)
       seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_S2MM_Y});
-  seq.uc(cert::UcSplit::uc_0);
 }
 
 /// sequence as an op of an app (program rms_gated/rms_gated).

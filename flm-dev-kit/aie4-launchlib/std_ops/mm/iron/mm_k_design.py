@@ -243,11 +243,12 @@ def design(n, program):
         shims = [tile(c, 0) for c in range(COLS)]
         mems = [tile(c, 1) for c in range(COLS)]
         cores = [[tile(c, FIRST_ROW + r) for r in range(4)] for c in range(COLS)]
+        # the task-complete tokens of all columns go to the controller of column 0: the sequence runs on uC 0 only
         for c, shim in enumerate(shims):
             shim.attributes["controller_id"] = AttrBuilder.get("PacketInfoAttr")([0, c])
         for c, shim in enumerate(shims):
             for channel in (0, 1):
-                packetflow(c, shim, WireBundle.Control32, channel, [{"dest": shim, "port": WireBundle.Controller32, "channel": 0}])
+                packetflow(c, shim, WireBundle.Control32, channel, [{"dest": shims[0], "port": WireBundle.Controller32, "channel": 0}])
         for c in range(COLS):
             launch_routes(shims[c], mems[c], cores[c], c)
         for c in range(COLS):

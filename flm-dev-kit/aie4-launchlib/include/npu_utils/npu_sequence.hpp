@@ -25,7 +25,8 @@
 //   npu_uc_bundle({uc_read32{..}, uc_write32_d{..}})   ops in one uC job ($r0..$r7 live in it)
 //   npu_addr_to_addr(source, destination, words)       array words to array words, on the uC
 //   rtp_write_bd_address("name", index, channel, bd)   a shim BD's DDR address into an RTP
-//   buffer_addr("name", index), shim_bd_addr(channel, bd, word)   array addresses
+//   npu_write32_chain({{address, value}, ..})          words as ONE uC DMA chain, with NO order among them
+//   buffer_addr("name", index), shim_bd_addr(channel, bd, word), tile_addr(column, row, offset)   array addresses
 //
 // Implemented on the launch library's Rt (aie4-launchlib/launchlib/include/launch/rt): its README has
 // the rules (one token a wait, the uC has no arithmetic, a buffer or lock name
@@ -83,6 +84,11 @@ public:
   static uint32_t shim_bd_addr(const shim_channel &channel, uint32_t bd, uint32_t word = 0) {
     return launch::Rt::shim_bd_addr(channel, bd, word);
   }
+  /// The array address of register or memory `offset` of tile (column, row) (the address of npu_write32).
+  static uint32_t tile_addr(int column, int row, uint32_t offset) { return launch::Tile(column, row).addr(offset); }
+  /// Write `words` as one uC DMA chain: fewer bytes than one npu_write32 a word. The words have no order;
+  /// a word that must come after another goes in a later call.
+  void npu_write32_chain(const std::vector<uc_write32> &words) { rt_.npu_write32_chain(words); }
 
   /// `ops` in one uC job: a uc_read32 into $rN and the uc_write32_d of $rN must be in one call.
   void npu_uc_bundle(const std::vector<uc_op> &ops) { rt_.npu_uc_bundle(ops); }

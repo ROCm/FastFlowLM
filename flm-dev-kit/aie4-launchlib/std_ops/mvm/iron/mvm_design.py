@@ -39,10 +39,17 @@ each round of its column. Per column:
 Norm mode (K = D): the x slot has [h | r | norm w]. Each core makes x =
 rmsnorm(h + r) w and h' = h + r in its slot (the arithmetic of rms_add).
 The core with the RTP xh bit (the host sets it on core 0_0 in norm mode)
-sends [x | h'] at the end of its launch, with put_ms on its core stream
-(a core tile has one DMA MM2S channel, and y uses it):
+sends [x | h'] at the end of its launch, in pieces of Y_LEN bf16 through its y
+slot (a core tile has one DMA MM2S channel):
 
-  core 0_0 Core 0 (put_ms) --(packet PKT_XH)--> shim 0 S2MM SHIM_XH
+  core 0_0 MM2S CT_MM2S_Y --(packet PKT_XH)--> shim 0 S2MM SHIM_XH
+
+The kernel writes the packet header of each y slot (PKT_Y[r] or PKT_XH) in the
+word before the data (Y_HDR_IDX); the y BD has no packet of its own. y and
+[x | h'] of core 0_0 then leave on one port: the router needs only 4 south
+ports at core 0_0 (with a separate XH port it put a y on the 32-bit network).
+The shim S2MM does not finish on TLAST (FoT off, spec 3.5.4.1 p.134): the
+pieces fill the one XH BD.
 
 The mem tile switch connects a port to some S2MM channels only (AIE4 spec
 Figure 6-7): from the shim (south 0..3) S2MM {0,2,3} {1,2,3} {4,6,7} {5,6,7};
@@ -130,8 +137,7 @@ RENAMED = {"K_MAX": "X_K"}
 # Core DMA channels
 CT_S2MM_X = 0
 CT_S2MM_W = 1
-CT_MM2S_Y = 0  # the only core MM2S channel
-CT_STREAM_XH = 0  # core stream port of [x | h'] (core 0_0)
+CT_MM2S_Y = 0  # the only core MM2S channel: y, and [x | h'] of core 0_0
 
 # Mem tile DMA channels (see the switch notes above)
 MT_S2MM_W = (0, 1, 4, 5)  # W of row r (from shim MM2S r, south port r)
@@ -176,7 +182,11 @@ def make_numbers(config, program):
     n.add("X_LEN", max(3 * n.D, n.X_K),
           "bf16 of the x slot: [h | r | w] in norm mode (then padding when X_K > 3 D); else x, sent again to fill the slot.")
     n.add("XH_LEN", 2 * n.D, "bf16 of [x | h'] (norm mode).")
-    n.add("Y_LEN", n.PANEL_ROWS // (2 if n.GLU else 1), "bf16 of the y of a panel.")
+    n.add("Y_LEN", n.PANEL_ROWS // (2 if n.GLU else 1), "bf16 of the y of a panel (and of an [x | h'] piece).")
+    n.add("Y_DATA_OFFSET", 64, "bf16 offset of the data in the core y slot (128-byte aligned).")
+    n.add("Y_HDR_IDX", n.Y_DATA_OFFSET // 2 - 1, "int32 index of the packet header in the core y slot (the word before the data).")
+    n.add("Y_SLOT_LEN", n.Y_DATA_OFFSET + n.Y_LEN, "bf16 of the core y slot.")
+    assert n.XH_LEN % n.Y_LEN == 0
     assert n.X_K % (2 * n.CHUNK_K) == 0 and n.D % (2 * n.CHUNK_K) == 0
     # RTP buffer of a core (int32): the host writes it for each launch
     # One packed word: one register write a core a launch. The host writes it before it sends x.
@@ -201,7 +211,7 @@ def make_numbers(config, program):
     n.add("SHIM_XH", 1, "Shim S2MM channel of [x | h'] (column 0).")
     n.add("PKT_X", 0, "Packet id of the x broadcast (shim MM2S SHIM_X to all cores of the column).")
     n.add("PKT_W", (1, 2, 3, 4), "Packet id of the W of row r (shim MM2S r to mem to core r).")
-    n.add("PKT_XH", 6, "Packet id of [x | h'] (core 0_0 stream to shim 0 S2MM SHIM_XH).")
+    n.add("PKT_XH", 6, "Packet id of [x | h'] (core 0_0 MM2S CT_MM2S_Y to shim 0 S2MM SHIM_XH).")
     n.add("PKT_Y", (8, 9, 10, 11), "Packet id of the y of row r (core r to mem). Packets share the 4 south links.")
     # BDs 0..15: MM2S 0, 1 and S2MM 0; BDs 16..31: MM2S 2, 3 and S2MM 1 (AIE4 spec S0512).
     n.add("SHIM_BD_X", 0, "First shim BD of the x slot (at most 4 BDs).")
@@ -247,7 +257,7 @@ def design(n, trace_size=0):
 
     w_ty = np.ndarray[(chunk_bytes,), U8]
     x_ty = np.ndarray[(n.X_LEN,), BF16]
-    y_ty = np.ndarray[(n.Y_LEN,), BF16]
+    y_ty = np.ndarray[(n.Y_SLOT_LEN,), BF16]  # [pad | header | y]
     pick_ty = np.ndarray[(pick_len,), BF16]
     rtp_ty = np.ndarray[(n.RTP_LEN,), I32]
     pp_ty = np.ndarray[(n.PP_LEN,), I32]
@@ -257,7 +267,7 @@ def design(n, trace_size=0):
     @device(AIEDevice.npu3)
     def _():
         obj = f"{n.PROGRAM}.o"
-        mvm = external_func("mvm_core", inputs=[w_ty, w_ty, x_ty, y_ty, rtp_ty, pick_ty, pp_ty] + [np.int32] * 5,
+        mvm = external_func("mvm_core", inputs=[w_ty, w_ty, x_ty, y_ty, rtp_ty, pick_ty, pp_ty] + [np.int32] * 6,
                             link_with=obj)
         zero_int32 = external_func("zero_int32", inputs=[pp_ty, np.int32], link_with=obj)
         make_pick = external_func("make_pick", inputs=[pick_ty], link_with=obj)
@@ -266,15 +276,14 @@ def design(n, trace_size=0):
         mems = [tile(c, 1) for c in range(n.COLS)]
         cores = [[tile(c, FIRST_ROW + r) for r in range(n.ROWS)] for c in range(n.COLS)]
 
-        # The task-complete tokens of column c go to the controller of column c
-        # (uC 2c; packet id = column), on the two Control32 channels (shim BDs
-        # 16..31 report on channel 1). make trace: all go to column 0, because the
-        # aiecc sequence waits on uC 0 only. Make all token flows before the launch
-        # routes: when they are mixed, the router finds no routing.
+        # The task-complete tokens of all columns go to the controller of column 0
+        # (uC 0; packet id = column), on the two Control32 channels (shim BDs
+        # 16..31 report on channel 1): the sequence runs on uC 0 only. Make all token
+        # flows before the launch routes: when they are mixed, the router finds no routing.
         for c, shim in enumerate(shims):
             shim.attributes["controller_id"] = AttrBuilder.get("PacketInfoAttr")([0, c])
         for c, shim in enumerate(shims):
-            dest = shims[0] if trace_size else shim
+            dest = shims[0]
             for channel in (0, 1):
                 packetflow(c, shim, WireBundle.Control32, channel,
                            [{"dest": dest, "port": WireBundle.Controller32, "channel": 0}])
@@ -309,17 +318,18 @@ def design(n, trace_size=0):
                         use_lock(x_cons, LockAction.AcquireGreaterEqual, value=1)
                         mvm(w[0], w[1], xl, y, rtp, pick, pp,
                             *[constant(CORE_LOCK_BASE + i) for i in
-                              (LOCK_W_PROD, LOCK_W_CONS, LOCK_X_PROD, LOCK_Y_PROD, LOCK_Y_CONS)])
+                              (LOCK_W_PROD, LOCK_W_CONS, LOCK_X_PROD, LOCK_Y_PROD, LOCK_Y_CONS)],
+                            constant(n.PKT_Y[r]))
 
                 # S2MM CT_S2MM_X: the x slot, one time a launch. S2MM CT_S2MM_W: w0, w1, w0, ...
-                # MM2S CT_MM2S_Y: y, y, ...
+                # MM2S CT_MM2S_Y: [header | y] (or an [x | h'] piece), the header written by the kernel
                 @mem(ct)
                 def _(block):
                     at = chain(block, 0, DMAChannelDir.S2MM, CT_S2MM_X, [(xl, n.X_LEN, x_prod, x_cons, {})])
                     at = chain(block, at, DMAChannelDir.S2MM, CT_S2MM_W,
                                [(w[i], chunk_bytes, w_prod, w_cons, {}) for i in range(2)])
                     at = chain(block, at, DMAChannelDir.MM2S, CT_MM2S_Y,
-                               [(y, n.Y_LEN, y_cons, y_prod, {"packet": (0, n.PKT_Y[r])})])
+                               [(y, n.Y_LEN + 2, y_cons, y_prod, {"offset": n.Y_DATA_OFFSET - 2})])
                     with block[at]:
                         EndOp()
 
@@ -368,7 +378,7 @@ def design(n, trace_size=0):
                            [{"dest": mt, "port": WireBundle.DMA, "channel": MT_S2MM_Y[r]}])
             flow(mt, WireBundle.DMA, MT_MM2S_Y, shims[c], WireBundle.DMA, n.SHIM_Y)
             if c == 0:
-                packetflow(n.PKT_XH, cores[0][0], WireBundle.Core, CT_STREAM_XH,
+                packetflow(n.PKT_XH, cores[0][0], WireBundle.DMA, CT_MM2S_Y,
                            [{"dest": shims[0], "port": WireBundle.DMA, "channel": n.SHIM_XH}])
 
         if not trace_size:

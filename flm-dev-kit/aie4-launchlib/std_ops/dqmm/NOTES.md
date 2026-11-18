@@ -215,6 +215,7 @@ The rule moves qkv, qkv_attn, z (L <= 128), router (L <= 128), out (L <= 128) an
 
 ### 1.6 Program memory (limit 16128 B)
 
+Since 11-17 (asm `dq_words`): `dqmm` 15756 B, `dqmm_s` 10452 B, `dqmm_k` 11916 B (verified 2026-11-17, `make package`). Before:
 Image `dqmm` 15872 B (256 B free; it needed a 3-bit M-tile field, one shared plain epilogue through L1, and `optnone` on the one-time fill loop).
 `dqmm_ab` 4032 B. `dqmm_k` 12032 B (2026-11-14). `dqmm_s` 10580 B (stage D; before: `dqmm_s` 8820 B, `dqmm_s_glu_l256` 9748 B, the epilogue `glu_rows` is 928 B).
 Stack: no function of the `dqmm_s*` cores needs more than 0x280 B; `STACK_BYTES` 4096.
@@ -251,6 +252,7 @@ down 2048 x 512, alpha | beta 64 x 2048. A cycle count is for one core.
 | 11-12 eve | two-pass dequant in ALL programs | kernel: `dqmm_dequant.hpp` has only the two-pass loop (the one-pass loop and `DQMM_DEQUANT_2PASS` are out) | A/B, same session, new / old us: qkv L <= 64 207.0 / 229.3 (`dqmm_m2`); L 1024 2249 / 2353 (`dqmm`); out L 1024 1428 / 1596; `dqmm_glu` L 64 48.4 / 51.8; `dqmm_k512` L 64 22.6 / 24.5; `dqmm_s` qkv L 1024 1047.6 / 1101.3; L 3000 3158.9 / 3294.8; `dqmm_s_glu` L 1024 248.7 / 254.6. rel L2 against the CPU equal at every case; MoE round equal; PM +96 B a program | 8 cycles a word against 10; the dequant is 26 to 46 % of the core time |
 | 11-12 eve | `_j2` programs merged | `dqmm_glu_j2`, `dqmm_k512_j2` -> `../deprecated/dqmm/`; `kGluJ2 = kGlu`, `kK512J2 = kK512`; `Shape::two_pass` out | 17 -> 15 programs; `make test` rc 0, 159 PASS; MoE round L 256 7.28 ms, L 1024 8.39 ms (as before) | with the two-pass loop in all programs they were the same programs |
 | 11-12 eve | STUDY, one image for both paths | no code | answer: not without a run-time switch of the BD chains (section 5) | - |
+| 11-17 | dequant word loop in hand asm | kernel: `dq_words` leaf (`kernel/asm/dq_words.s`, made by `gen_dq_asm.py`, II 13 for 2 words, both nibble halves in one pass; S rows put the off accumulator in slot m with `vbcst.32`). The two-pass C loop is out | 8 -> 6.5 cycles a word. A/B base / new, warm median of 3 interleaved rounds, us: jobs GLU K 2048 N 1024 L 64 x 32 1252.6 / 1093.4, x 64 1706.4 / 1523.5, L 8 x 32 190.2 / 166.1, L 1 x 32 46.1 / 42.5; down K 512 N 2048 L 64 x 32 640.5 / 561.0, x 64 838.0 / 747.2, L 1 x 32 30.1 / 28.8. lin L 2048: qkv 2194.9 / 2118.7, z 1168.3 / 1129.4, out 1578.7 / 1475.3, router 274.3 / 271.3, shared GLU 512.8 / 512.8, shared down 258.2 / 251.1, attn qkv 2426.5 / 2351.1. y bit-identical (11 of 11 hashes; `make test` all PASS). PM -116 B (verified 2026-11-17, HW run, `<work>/r2/mx/dqasm/logs/ab_ii13.log`) | M slot 13 / 13 and V slot 13 / 13 a trip: slot bound for this op mix |
 | 2026-11-14 | final benchmark after `fill_idle` | no code change. One method for all ops: 1 cold + 100 reruns, 3 rounds, load 0.4 to 1.5 (`../BENCHMARK_2026-11-14.md`) | qkv L 64 207.0 -> 252.9 (image rerun 227.3); qkv L 1024 1047.6 -> 1097; router L 64 41.8 -> 76.1; down L 64 22.6 -> 61.1; down L 1024 118.3 -> 127.3; GLU L 64 48.4 -> 80.8; alpha \| beta L 64 18.6 -> 21.4; MoE round L 256 7.29 -> 8.09 ms, L 1024 8.41 -> 9.41 ms. Unit: us a call. | stage D (run-time images, accepted): use-once image 8 to 41 % slower than the static programs; the entry runs the image without rerun (+25 us); `fill_idle` +2.9 us for `dqmm_ab` |
 
 - Sum of 11-10 (old programs, baseline -> end of the day): qkv L 64 288 -> 229; L 256 1006 -> 636; L 1024 3896 -> 2350;
@@ -399,7 +401,16 @@ cells are the record of the A/B. What the test runs there now is below the table
   fp32 sums to L1 and back 115 cycles a tile (13 %). Small L: launch 12 to 15 us + one item a column.
 - MoE jobs: dequant bound. A job of 32 rows takes 30.5 us on 12 cores (old programs). The cores are 93 % busy and the
   dequant is 65 % of the work. With two passes the dequant is about 230 k of 395 k core cycles a job. The word loop is
-  8.4 cycles a word (4.0 issued + 0.25 memory stall a half word; V slot bound). The DDR floor of a round is 4.1 ms (model).
+  8.4 cycles a word (4.0 issued + 0.25 memory stall a half word; V slot bound); since 11-17 the asm `dq_words`, 6.5
+  (II 13 for 2 words; M and V slot bound). The DDR floor of a round is 4.1 ms (model).
+- MoE jobs of `dqmm` (dyn image, 2026-11-17): TWO bounds of about the same size. Warm us, `test_dqmm_sweep --mode jobs`,
+  GLU K 2048 N 1024 L 64 x 32 rows: real 1245; no dequant word loop 1204; no compute at all 1196. The no-compute time is
+  the y path: y is written to DDR in 64 to 128 B runs at a 1 to 4 KB stride (GLU writes each run 2 times). With y in DDR
+  row order ("y item order", section 5): no compute 770, no dequant word loop 775, real 1236. So the dequant word loop
+  (about 460 us of 1236) and the y write pattern each bound the job alone. A gain needs both. Down K 512 N 2048: the y
+  path costs only 3 to 13 % (no compute 545 -> 494 at L 64 x 32). (verified 2026-11-17, HW run, `<work>/r2/mx/dq/*_jobs.log`)
+  Correction (11-17, later): the asm word loop (6.5 cycles a word, was 8.4) alone gives GLU L 64 x 32 1253 -> 1093
+  (-12.7 %). So the y path does not fully hide the dequant (verified 2026-11-17, HW run, section 2).
 - `dqmm_ab`: DDR bound (x 4 MB + W 4 MB + y 1 MB at L 1024): 79 us against a floor of 41 us (model).
 - Clock: 1.2 GHz (design report, HW). The old notes used "about 1 GHz". The cycle counts are from traces.
 
@@ -435,6 +446,9 @@ Q4): the user said no single-program refactor now (U3). The programs stay separa
 | `unroll_count(4)` alone on the GLU epilogue (11-10) | 65 cycles a row (41 with the stage-by-stage form) | Write the 4 rows stage by stage. |
 | Other C forms of the GLU epilogue (11-12, compile only, bundles of the loop a row; `<work>/r2/glu_epi`) | 4 rows a trip 36.75 (the form in use); 1 row 68; 2 rows 49; 8 rows 40.75; g and u read again from L1 for the last stage 40.75 (4 rows), 44.5 (2 rows); three loops of one row with fp32 scratch (e, sigmoid, h) 21 + 38 + 21; the same three loops with 4 rows a trip 13.25 + 27.75 + 8 = 49 | Peano does not pipeline these loops over their trips: a loop of one row costs the latency of its chain. The stage-by-stage form with 4 rows is the best C form. Less needs hand asm. |
 | 4 items in flight a column (`SLOTS` 4) | not faster; 1 hang in 3 test runs (not proven as the cause) | Keep 2. |
+| y item order (dyn image, 11-17): the mem tile puts y of an item in DDR row order (3 item buffers of `X_ROWS` x 256 words, 6 S2MM BDs a core, 3 MM2S BDs, D1 wrap 1 for GLU), the shim writes 512 B / 1 KB row runs, GLU writes once | bit-exact (12 of 12 job cases PASS, cos 1.0). Jobs: GLU L 64 x 32 1245 -> 1236, x 64 1697 -> 1696; down L 64 x 32 615 -> 631; L 1 +2.5 to +3 us (6 more control writes a call). No-compute time 1196 -> 770. Max `X_K` at 128 rows 5632 -> 5120. Reverted; patch `<work>/r2/mx/dq/yi_y_item_order.patch` (verified 2026-11-17, HW run) | Apply it again only with a dequant word loop below about 5 cycles a word. With the 6.5 cycle asm loop (11-17), new / new + patch, us: GLU L 64 x 32 1098.5 / 1083.8, x 64 1538.4 / 1557.5; down L 64 x 32 566.0 / 565.0, x 64 755.1 / 739.2; L 1 jobs +2 to +3 us. No gain: not applied (verified 2026-11-17, HW run, `<work>/r2/mx/dqasm/logs/ab_new_vs_yi.log`). |
+| W on shim MM2S 2 (W off the x shim channel, 11-17) | hang: `wait_tcts` shim S2MM 0, ERT timeout | Dropped. |
+| x mem tile send linear (probe, 11-17, no compute) | 1196 -> 1156 us | The x read is not the bound. |
 
 ## 6. Open items
 
@@ -442,7 +456,9 @@ Q4): the user said no single-program refactor now (U3). The programs stay separa
 2. `dqmm_s`: dequant one time a call, not one time a group of 512 rows. The MMAC waits during the dequant (26 % of a panel).
 3. `dqmm_s`: stream stall 5.8 cycles a step (the `mm_stream` leaf has 2.8). The Q4_K read loop is 4 cycles a read (slot bound 2).
 4. MoE round: (a) 64 jobs a call in the engine, -3 % (measured). (b) Dequant below 8 cycles a word: needs fewer scalar
-   loads and a store pointer with no conditional step, or hand asm. (c) GLU epilogue: 164 cycles for 4 rows, slot bound 60;
+   loads and a store pointer with no conditional step, or hand asm. Done 11-17: asm `dq_words`, 6.5 cycles a word,
+   jobs -10 to -13 % (section 2). Below 6.5 needs fewer M + V ops a word (both slots are full). The y item order
+   patch gave no gain on top of it (section 5). (c) GLU epilogue: 164 cycles for 4 rows, slot bound 60;
    5 % of a job (model). (d) fp32 spill of the M tiles: 900 cycles a panel at 32 rows; 5 % (model).
 5. (done 2026-11-12 evening) Two-pass dequant for all programs: old programs -4 to -10 %, `dqmm_s*` -2 to -5 % (measured, section 2).
 5b. `dqmm` (4 M tiles, K 2048) wins only 2 to 10 % at 64 < L <= 128 (qkv 335 against 349 us, qkv_attn 353 against 389, z 184 against

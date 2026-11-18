@@ -123,8 +123,7 @@ ${OP_BLD}/$(1)/$(1).elf: ${OP_BLD}/$(1)/$(1).mlir ${KERNEL_OBJS} | $(2)
 	@# Route first (seconds): a data flow on the 32-bit network moves 4 B/cycle
 	@# instead of 64 (mem tile / shim switch connectivity, AIE4 spec Fig. 6-7, 7-3).
 	aie-opt --aie-create-pathfinder-flows $$< -o $$(@D)/routed.mlir
-	@if grep -nE "connect<(DMA|Core) : [0-9]+, Switch32|Switch32 : [0-9]+, (DMA|Core) :" $$(@D)/routed.mlir; then \
-		echo "$(1): a data flow is routed on the 32-bit stream network (above): pick other channels"; exit 1; fi
+	python3 ${HOME_DIR}/tools/check_route32.py $$< $$(@D)/routed.mlir
 	cp ${KERNEL_OBJS} $$(@D)/
 	cd $$(@D) && aiecc $${AIECC_VERBOSE} --tmpdir=project $${AIECC_FLAGS} --full-elf-name=$$(@F) $$(<F)
 

@@ -159,6 +159,17 @@ Measured 2026-11-12 in place (interleaved A/B, 1 cold + 100 reruns, machine load
 
 ## 7. Known faults and limits
 
+- FIXED 2026-11-17 (option B, user). `[x | h']` leaves core 0_0 through its y DMA (MM2S 0) in Y_LEN pieces with id `PKT_XH`;
+  the kernel writes the packet header word in front of y (`Y_HDR_IDX`), the BD sends header + data and sets TLAST.
+  Routes: 79 connects, no data id on Switch32 (`tools/check_route32.py`, replaces the op.mk grep). HW: `make test` 6 PASS,
+  same rel L2 as before; plain 2048 x 2048 29.1 us, 256 x 2048 14.3, 2048 x 4096 47.9 (11-14: 28.3 / 13.5 / 47.0; not same-session).
+  The Linux host link needs `libaiebu.a` (`makefiles/host.mk`).
+- Was OPEN (2026-11-17, route test with aie-opt, no HW). The new mlir-aie router puts a data flow on the 32-bit network
+  (`tile_2_2 DMA:0 -> Switch32:0`, y id 8). Cause: tile 0_2 has 4 South masters (AIETargetModel.cpp:2221) and 5 southbound
+  flows (y of 0_2..0_5 and XH). XH detours east. `circuit-switch-hops=false` does not fix it (id 8 still on Switch32).
+  Clean routes (79 connects): XH and the y of 0_2 from one source port (both from Core:0 with ids 6 and 8, or both from DMA:0).
+  All 12 y from Core:0: the router ran more than 5 min (killed). The op.mk check (l.126) misses a packet `masterset(Switch32`.
+
 - OPEN. Hang with more than 18 panels a core in one launch with no uC pacing (a private sequence, not in production).
   K 2048 / 4096: 18 panels pass, 19 hang. K 1024 / 256: 19 pass. K 512: 32 hang. It hangs in the first cold call too.
   The y BD form and the W BD length are not the cause. Cause: open.

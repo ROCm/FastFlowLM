@@ -101,12 +101,15 @@ namespace mvm_kernel {
 /// One launch of a core: x is in the slot (the core body took the x lock before the call), and the host wrote
 /// the RTP word before it sent x. Do not take the x lock here: Peano can move a load of the RTP word in front
 /// of a lock intrinsic (it orders only the accesses of its pointer), and the core then reads the old word.
-/// The int32 arguments are lock values. The xh bit of the RTP word: at the end,
-/// write [x | h'] (XH_LEN bf16) to the core output stream (the core has one DMA MM2S, for y).
+/// The int32 arguments are lock values, then the packet id of y. y_out is the y slot: the kernel writes the
+/// packet header in word Y_HDR_IDX and the data at Y_DATA_OFFSET; the MM2S BD sends both. The xh bit of the
+/// RTP word: at the end, send [x | h'] (XH_LEN bf16) through the y slot in pieces of Y_LEN, packet PKT_XH.
 inline void launch(uint8_t *restrict w0, uint8_t *restrict w1, bfloat16 *xl, bfloat16 *restrict y_out,
                    const int32_t *restrict rtp, const bfloat16 *restrict pick, int32_t *restrict pp,
-                   int32_t w_prod, int32_t w_cons, int32_t x_prod, int32_t y_prod, int32_t y_cons) {
+                   int32_t w_prod, int32_t w_cons, int32_t x_prod, int32_t y_prod, int32_t y_cons, int32_t y_pkt) {
   using namespace params;
+  bfloat16 *restrict yd = y_out + Y_DATA_OFFSET;
+  int32_t *restrict y_hdr = reinterpret_cast<int32_t *>(y_out) + Y_HDR_IDX;
   const int32_t word = rtp[RTP_IDX_PARAMS];
   const int chunks = word & ((1 << RTP_PANELS_OFFSET) - 1);
   const int panels = (word >> RTP_PANELS_OFFSET) & ((1 << (RTP_ACT_OFFSET - RTP_PANELS_OFFSET)) - 1);
@@ -136,6 +139,7 @@ inline void launch(uint8_t *restrict w0, uint8_t *restrict w1, bfloat16 *xl, bfl
         release(w[si], w_prod, 1);
       }
       acquire_greater_equal(y_out, y_prod, 1);
+      *y_hdr = y_pkt;
       if constexpr (GLU) {
         // h = bf16(bf16(act(g)) u)
         using namespace mvm_kernel;
@@ -143,31 +147,29 @@ inline void launch(uint8_t *restrict w0, uint8_t *restrict w1, bfloat16 *xl, bfl
         aie::set_rounding(aie::rounding_mode::conv_even);
         aie::vector<bfloat16, PANEL_ROWS> gu = y.to_vector<bfloat16>();
         aie::vector<bfloat16, ACT_LANES> sg = activate<ACT_LANES>(gu.extract<ACT_LANES>(0), act);
-        aie::store_v(y_out, aie::mul(sg, gu.extract<ACT_LANES>(1)).to_vector<bfloat16>());
+        aie::store_v(yd, aie::mul(sg, gu.extract<ACT_LANES>(1)).to_vector<bfloat16>());
         aie::set_rounding(rm);
       } else if (act == ACT_NONE) {
-        aie::store_v(y_out, y.to_vector<bfloat16>());
+        aie::store_v(yd, y.to_vector<bfloat16>());
       } else {
         using namespace mvm_kernel;
         const aie::rounding_mode rm = aie::get_rounding();
         aie::set_rounding(aie::rounding_mode::conv_even);
         aie::vector<bfloat16, PANEL_ROWS> yb = y.to_vector<bfloat16>();
-        aie::store_v(y_out, activate<ACT_LANES>(yb.extract<ACT_LANES>(0), act));
-        aie::store_v(y_out + ACT_LANES, activate<ACT_LANES>(yb.extract<ACT_LANES>(1), act));
+        aie::store_v(yd, activate<ACT_LANES>(yb.extract<ACT_LANES>(0), act));
+        aie::store_v(yd + ACT_LANES, activate<ACT_LANES>(yb.extract<ACT_LANES>(1), act));
         aie::set_rounding(rm);
       }
       release(y_out, y_cons, 1);
     }
   }
-  if (sends_xh) { // packet PKT_XH: header in word 0, data packed 1 word up (spec 3.6.7)
-    using i32x16 = aie::vector<int32, 16>;
-    const i32x16 *restrict s = reinterpret_cast<const i32x16 *>(xl);
-    i32x16 prev = aie::broadcast<int32, 16>(PKT_XH); // header: stream id, type 0
-    for (int i = 0; i < XH_LEN / 32; ++i) {
-      put_ms(v16int32(aie::shuffle_up_fill(s[i], prev, 1)), 0);
-      prev = s[i];
+  if (sends_xh) { // one packet PKT_XH a piece; the shim BD takes all pieces (FoT off)
+    for (int i = 0; i < XH_LEN; i += Y_LEN) {
+      acquire_greater_equal(y_out, y_prod, 1);
+      *y_hdr = PKT_XH;
+      aie::store_v(yd, aie::load_v<Y_LEN>(xl + i));
+      release(y_out, y_cons, 1);
     }
-    put_ms(int(prev[15]), 1);
   }
   release(xl, x_prod, 1);
 }
@@ -181,8 +183,9 @@ __attribute__((noinline)) static void trace_sync1() { event1(); }
 /// One launch of a core (arguments: mvm_kernel::launch).
 extern "C" void mvm_core(uint8_t *restrict w0, uint8_t *restrict w1, bfloat16 *xl, bfloat16 *restrict y_out,
                          const int32_t *restrict rtp, const bfloat16 *restrict pick, int32_t *restrict pp,
-                         int32_t w_prod, int32_t w_cons, int32_t x_prod, int32_t y_prod, int32_t y_cons) {
+                         int32_t w_prod, int32_t w_cons, int32_t x_prod, int32_t y_prod, int32_t y_cons,
+                         int32_t y_pkt) {
   trace_sync0(); // trace sync points (make trace): the start and the end of the launch
-  mvm_kernel::launch(w0, w1, xl, y_out, rtp, pick, pp, w_prod, w_cons, x_prod, y_prod, y_cons);
+  mvm_kernel::launch(w0, w1, xl, y_out, rtp, pick, pp, w_prod, w_cons, x_prod, y_prod, y_cons, y_pkt);
   trace_sync1();
 }

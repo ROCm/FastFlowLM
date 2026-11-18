@@ -214,12 +214,13 @@ def design(n):
         shims = [tile(c, 0) for c in range(n.COLS)]
         mems = [tile(c, 1) for c in range(n.COLS)]
         cores = [[tile(c, dq.FIRST_ROW + r) for r in range(n.ROWS)] for c in range(n.COLS)]
-        # the task-complete tokens of a column go to its own controller (one uC a column); all token flows before the launch routes
+        # the task-complete tokens of all columns go to the controller of column 0 (the sequence runs on uC 0 only); all token flows
+        # before the launch routes
         for c, shim in enumerate(shims):
             shim.attributes["controller_id"] = AttrBuilder.get("PacketInfoAttr")([0, c])
         for c, shim in enumerate(shims):
             for channel in (0, 1):
-                packetflow(c, shim, WireBundle.Control32, channel, [{"dest": shim, "port": WireBundle.Controller32, "channel": 0}])
+                packetflow(c, shim, WireBundle.Control32, channel, [{"dest": shims[0], "port": WireBundle.Controller32, "channel": 0}])
         for c in range(n.COLS):
             launch_routes(shims[c], mems[c], cores[c], c)
 

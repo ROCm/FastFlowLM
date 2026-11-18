@@ -200,12 +200,15 @@ inline void sequence(npu_utils::npu_sequence &seq, int S, int R, Bind q, Bind kv
         R, rounds, KV_REPEAT_MAX, KV_REPEAT_MAX * GROUP_ROWS));
   const uint32_t piece = piece_override > 0 ? std::min<uint32_t>(piece_override, BD_ROUNDS_MAX) : piece_rounds(S);
   const uint32_t ring = COL_SEGS;
-  seq.uc(cert::UcSplit::per_column); // column c on uC 2c: the tokens of shim c go to its controller
+  // All actions run on uC 0: the tokens of all shims go to the controller of column 0. First the q and K / V BDs
+  // of all columns, then the out pieces of the columns in turns (a ring wait of one column does not stop the others).
   (void)items;
-  std::vector<uint32_t> pieces(COLS, 0); // out BDs (tokens) of each column
+  struct Piece {
+    uint32_t h, g, n;
+  };
+  std::vector<std::vector<Piece>> pieces(COLS); // out BDs (tokens) of each column
   for (int c = 0; c < COLS; c++) {
     const uint32_t t0 = col_begin(c, rounds), t1 = col_begin(c + 1, rounds);
-    const npu_utils::shim_channel co{c, dma_dir::s2mm, SHIM_O};
     if (t0 < t1) {
       check_base("q", S, R, q, (uint64_t)t0 * ROWS * Q_WORDS * 4);
       shim_linear(seq, {c, dma_dir::mm2s, SHIM_Q}, BD_Q, q, t0 * ROWS * Q_WORDS, (t1 - t0) * ROWS * Q_WORDS);
@@ -224,25 +227,31 @@ inline void sequence(npu_utils::npu_sequence &seq, int S, int R, Bind q, Bind kv
       t += g1 - g0;
     }
     // the out: pieces of at most `piece` rounds of one head, one BD with a token each, in a ring of COL_SEGS BDs
-    uint32_t p = 0;
     for (uint32_t t = t0; t < t1;) {
       const uint32_t h = t / rounds, g0 = t % rounds, g1 = std::min(rounds, g0 + t1 - t);
-      for (uint32_t g = g0; g < g1; g += piece, p++) {
-        const uint32_t n = std::min(piece, g1 - g);
-        if (p >= ring) // the BD of the piece `ring` before is free when its token has come
-          seq.npu_dma_wait(co);
-        check_base("out", S, R, out, ((uint64_t)g * GROUP_ROWS * o_row + (uint64_t)h * HEAD_DIM) * 2);
-        shim_copy(seq, co, BD_O + p % ring, Dtype::bf16, out, g * GROUP_ROWS * o_row + h * HEAD_DIM,
-                  {1, n, GROUP_ROWS, HEAD_DIM}, {0, (uint32_t)GROUP_ROWS * o_row, (uint32_t)o_row, 1}, true);
-      }
+      for (uint32_t g = g0; g < g1; g += piece)
+        pieces[c].push_back({h, g, std::min(piece, g1 - g)});
       t += g1 - g0;
     }
-    pieces[c] = p;
   }
+  size_t most = 0;
+  for (int c = 0; c < COLS; c++)
+    most = std::max(most, pieces[c].size());
+  for (size_t p = 0; p < most; p++)
+    for (int c = 0; c < COLS; c++) {
+      if (p >= pieces[c].size())
+        continue;
+      const npu_utils::shim_channel co{c, dma_dir::s2mm, SHIM_O};
+      const auto [h, g, n] = pieces[c][p];
+      if (p >= ring) // the BD of the piece `ring` before is free when its token has come
+        seq.npu_dma_wait(co);
+      check_base("out", S, R, out, ((uint64_t)g * GROUP_ROWS * o_row + (uint64_t)h * HEAD_DIM) * 2);
+      shim_copy(seq, co, BD_O + p % ring, Dtype::bf16, out, g * GROUP_ROWS * o_row + h * HEAD_DIM,
+                {1, n, GROUP_ROWS, HEAD_DIM}, {0, (uint32_t)GROUP_ROWS * o_row, (uint32_t)o_row, 1}, true);
+    }
   for (int c = 0; c < COLS; c++) // the tokens that are left: the last COL_SEGS pieces
-    for (uint32_t k = 0; k < std::min<uint32_t>(pieces[c], ring); k++)
+    for (size_t k = 0; k < std::min<size_t>(pieces[c].size(), ring); k++)
       seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_O});
-  seq.uc(cert::UcSplit::uc_0);
 }
 
 /// sequence as an op of an app (program vision_attn/vision_attn_row). Set `rerun = true`.

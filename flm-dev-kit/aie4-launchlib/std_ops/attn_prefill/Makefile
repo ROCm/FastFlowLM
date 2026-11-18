@@ -24,4 +24,4 @@ endif
 include $(dir $(lastword $(MAKEFILE_LIST)))../makefiles/op.mk
 # attn_prefill_row.cc includes its asm leaves (kernel/asm_row/attn_asm.s, made by kernel/asm_row/gen_attn_asm.py). They are
 # not in kernel/asm/: op.mk links each kernel/asm/*.s into each kernel.
-${OP_BLD}/kernel/attn_prefill_row.o: ${OP_DIR}/kernel/asm_row/attn_asm.s
+${OP_BLD}/kernel/attn_prefill_row.o: ${OP_DIR}/kernel/asm_row/attn_asm.s ${OP_DIR}/kernel/asm_row/fin_asm.s

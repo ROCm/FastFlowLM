@@ -272,8 +272,10 @@ int main(int argc, char **argv) {
     const double rel = std::sqrt(num / den), cosine = dot / std::sqrt(nn * den);
     const bool ok = !bad && same && !guard && rel <= kMaxRel && cosine >= kMinCos;
     fails += !ok, passes += ok;
-    std::printf("%-34s %-10s rows %5d  rel L2 %.2e cos %.7f nonfinite %zu guard %zu %s %s %9.1f us\n", c.key.c_str(), c.path.c_str(), c.rows,
-                rel, cosine, bad, guard, calls ? (same ? "same" : "DIFF") : "cold", ok ? "PASS" : "FAIL", us);
+    // hash: the y bits of the cold run (an A/B of two builds is bit-exact when the hashes are equal)
+    std::printf("%-34s %-10s rows %5d  rel L2 %.2e cos %.7f nonfinite %zu guard %zu %s %s %9.1f us hash %016llx\n", c.key.c_str(),
+                c.path.c_str(), c.rows, rel, cosine, bad, guard, calls ? (same ? "same" : "DIFF") : "cold", ok ? "PASS" : "FAIL", us,
+                (unsigned long long)cold);
     std::fflush(stdout);
   }
   std::printf("dqmm sweep (%s): %d of %zu PASS, %d skipped%s\n", mode.c_str(), passes, cases.size(), skipped, fails ? "  FAIL" : "");

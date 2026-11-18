@@ -10,9 +10,8 @@
 // Before you include this file, include the params header of the program and
 // set the alias: namespace params = <program>;
 //
-// The word loop runs as two passes over the chunk (low nibble rows, high nibble rows) at 4 cycles a half word
-// (8 a word). The one-pass loop (10 cycles a word, the same W bits) went out on 2026-11-12: the two-pass loop made
-// every program 2.5 to 10 % faster (dqmm/NOTES.md, "Final pass").
+// The word loop is the hand asm leaf dq_words (kernel/asm/dq_words.s, made by gen_dq_asm.py): 6.5 cycles a word
+// (II 13 for 2 words). The two-pass C loop before it ran at 8 cycles a word (dqmm/NOTES.md).
 //
 //===----------------------------------------------------------------------===//
 
@@ -109,35 +108,16 @@ inline __attribute__((always_inline)) void chunk_scales(const uint8 *restrict qw
   }
 }
 
-/// The rows of nibble half H (0: the low nibbles, rows 2v, 2v + 1 of each group; 1: the high nibbles, rows
-/// 2v + HALF, 2v + HALF + 1) of all words of the chunk -> w. A template: H picks the shuffle at compile time.
-/// Per word 4 V slot ops and 4 scalar loads: 4 cycles.
-template <int H>
-inline __attribute__((always_inline)) void half_rows(bf16 *restrict w, const uint8 *restrict qs, const bf16 *restrict pa,
-                                                     const float *restrict pc, aie::vector<uint8, QWORD_BYTES> bias,
-                                                     aie::vector<float, K_INNER> ones) {
-#pragma clang loop min_iteration_count(Q4_GROUPS * QWORDS)
-  for (int i = 0; i < Q4_GROUPS * QWORDS; i++) {
-    aie::vector<uint4, 2 * QWORD_BYTES> q = aie::load_v<2 * QWORD_BYTES>((const uint4 *)qs);
-    qs += QWORD_BYTES;
-    aie::vector<uint8, 2 * QWORD_BYTES> qb = aie::unpack(q);
-    auto lh = aie::interleave_unzip(qb.extract<QWORD_BYTES>(0), qb.extract<QWORD_BYTES>(1), 1);
-    auto z = aie::interleave_zip(H ? lh.second : lh.first, bias, 1);
-    const aie::vector<bf16, K_INNER> x[2] = {aie::vector_cast<bf16>(z.first), aie::vector_cast<bf16>(z.second)};
-#pragma unroll
-    for (int j = 0; j < 2; j++) {
-      // w = (128 + q) a + (c - 128 a). The offset comes in as 1.0 x offset: exact, and a V slot op (a broadcast
-      // is an M slot op, as the shuffles are).
-      aie::accum<accfloat, K_INNER> acc = aie::mul(ones, pc[j]);
-      acc = aie::mac(acc, x[j], pa[j]);
-      aie::store_v(w + j * K_INNER, acc.to_vector<bf16>());
-    }
-    pa += 2;
-    pc += 2;
-    // the next word; after the last of a group, the next group: skip the rows of the other half
-    w += 2 * K_INNER + (((i + 1) & (QWORDS - 1)) == 0 ? HALF * K_INNER : 0);
-  }
-}
+} // namespace dqmm_kernel
+
+/// The word loop: all words of the chunk (both nibble halves) -> W, w = (128 + q) a + (c - 128 a) (the same
+/// bf16 bits as the old two-pass C loop). Hand asm, kernel/asm/dq_words.s (made by gen_dq_asm.py): II 13 for
+/// 2 words.
+extern "C" void dq_words(bf16 *W, const uint8 *qs, const bf16 *a_s, const float *c_s);
+
+namespace dqmm_kernel {
+// dq_words.s has these sizes in its addresses and its trip count.
+static_assert(N_TILE == 64 && K_INNER == 32 && Q4_GROUPS == 8, "dq_words.s: regenerate for other sizes");
 
 /// The chunk in qw -> W[g][n][k]. scale_l1: SCALE_WORDS int32.
 __attribute__((noinline)) void dequant_chunk(bf16 *restrict W, const uint8 *restrict qw, uint8 *restrict scale_l1,
@@ -145,11 +125,7 @@ __attribute__((noinline)) void dequant_chunk(bf16 *restrict W, const uint8 *rest
   bf16 *a_s = (bf16 *)scale_l1;
   float *c_s = (float *)(scale_l1 + Q4_GROUPS * N_TILE * sizeof(bf16));
   chunk_scales(qw, a_s, c_s, pick);
-
-  const aie::vector<uint8, QWORD_BYTES> bias = aie::broadcast<uint8, QWORD_BYTES>(Q4_BIASED_EXP_BYTE);
-  const aie::vector<float, K_INNER> ones = aie::broadcast<float, K_INNER>(1.0f);
-  half_rows<0>(W, qw + CHUNK_QS_OFF, a_s, c_s, bias, ones);
-  half_rows<1>(W + HALF * K_INNER, qw + CHUNK_QS_OFF, a_s + Q4_GROUPS * HALF, c_s + Q4_GROUPS * HALF, bias, ones);
+  dq_words(W, qw + CHUNK_QS_OFF, a_s, c_s);
 }
 
 } // namespace dqmm_kernel
