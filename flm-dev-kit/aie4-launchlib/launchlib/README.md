@@ -8,7 +8,7 @@ The library reads the package of each design. It makes one ELF and one packet bu
 The ELF has one kernel instance for each configuration.
 
 The library does not start a tool. It does not load a PDI. It does not write a file.
-The aiebu library (linked in) makes the ELF. The host loads the ELF and starts the kernels.
+`cert/elf.hpp` writes the ELF (no aiebu library; byte for byte the aiebu ELF). The host loads the ELF and starts the kernels.
 
 ```cpp
 #include "launch/launch.hpp"   // build, Result; includes launch/config.hpp (config_from_json, ...)
@@ -28,7 +28,7 @@ A full host program is `../pm_runtime_load_singletile/host_test/test.cpp`.
 |---|---|
 | C++20 compiler | all headers |
 | `nlohmann-json3-dev` (header only) | `config.hpp` only (the JSON form of the list) |
-| XRT: `-I$XILINX_XRT/include`, `$XILINX_XRT/lib/libaiebu.a` | `cert/elf.hpp` only. `libaiebu.a` is static and contains zstd and elfio. |
+| XRT: `-I$XILINX_XRT/include`, `$XILINX_XRT/lib/libaiebu.a` | `tests/test_elf_ref.cpp` only (the reference check of `cert/elf.hpp`). The library does not need it. |
 | Python 3 | `make test`, `tools/` |
 
 ---
@@ -76,7 +76,7 @@ flowchart LR
     SQ[SequenceMap<br/>host sequence.hpp] --> RT[Rt<br/>rt/]
     RT --> KP
     KP --> W[cert::Writer<br/>cert::Program per kernel]
-    W --> E[cert::write_elf<br/>aiebu assembler]
+    W --> E[cert::write_elf<br/>ELF writer]
   end
 
   E --> ELF[(Result.elf)]
@@ -92,7 +92,7 @@ The order in `build()` (`launch.hpp`):
 3. Stop if a manifest has `trace 1`.
 4. Make the transport (`make_transport`).
 5. For each configuration, make one `cert::Program` (`KernelPipeline::build_kernel`).
-6. Give all programs to aiebu (`cert::write_elf`).
+6. Write all programs into one ELF (`cert::write_elf`).
 
 ### 1.1 Include graph
 
@@ -156,7 +156,7 @@ flowchart TD
 | `hw/regs.hpp` | Registers | Lookups on the generated tables: `locate(address)` gives the column, row, kind, offset and register class of an address (it makes no `Tile`). `kind_name()`, `cls_name()`. |
 | `hw/hw_gen.hpp` | Hardware | **Generated** by `tools/gen_hw.py`. Do not edit. The npu9 facts in namespace `launch::hw`: array size and address layout, tile kinds, register classes (`kRanges`), shim DMA channels and token actors (`kShimChans`), BD and lock banks, switch and DMA control registers, DM/PM size. |
 | `cert/cert.hpp` | Program | `Opcode`, `Op`, `Bd`, `Chain`, `Block`, `Job`, `Program`, `Writer`. It does not encode bytes. |
-| `cert/elf.hpp` | ELF | `asm_text()` prints a `Program` as assembly. `write_elf()` gives all texts to aiebu (`aie4_config`, flag `disabledump`). `fill_idle(instances)` gives every kernel work on every uC of the ELF (section 3.3). |
+| `cert/elf.hpp` | ELF | `write_elf()` writes the pages, sections and notes itself. The bytes are the bytes of aiebu (`aie4_config`, flag `disabledump`) (verified 2026-11-16, `test_elf_ref`: 800 random ELFs equal). `cert/asm.hpp`: `asm_text()` prints a `Program` as aiebu assembly. `fill_idle(instances)` gives every kernel work on every uC of the ELF (section 3.3). |
 
 The three parsers in `formats/` are pure. Bytes or text go in. A structure comes out.
 They do not read files. They do not use one another.
@@ -316,7 +316,7 @@ Why: in a runlist, a uC with no work in one call and work in a later call hung t
 A NOP job on every such uC removed the hang (**MEASURED**: `rms_add`, 39-kernel list, 0 faults in 30 runs; before: 7 in 10).
 The cause (a stale work cache of the uC in the CERT firmware) is a **GUESS** from the firmware source.
 Cost (**MEASURED** 2026-11-16): one job (one page, about 36 B of content) for each filled uC and kernel.
-The ELF grows about 8.4 KB for each job (GUESS: aiebu pads a page to 8 KB) (`vadd`: +5 jobs, +41,968 B; `vadd`, `vmul`, `vminus`: +15 jobs, +125,904 B).
+The ELF grows about 8.4 KB for each job (each page is 8192 B plus its section header, relocations and group entry; verified 2026-11-16, elf.hpp) (`vadd`: +5 jobs, +41,968 B; `vadd`, `vmul`, `vminus`: +15 jobs, +125,904 B).
 Each uC with code also adds 24 B to every run command, and a call that used fewer uCs takes about 3 &micro;s more.
 A list whose kernels use the same uCs, uC 0 included, does not change.
 Set it to `false` only for an A/B test.
@@ -578,7 +578,7 @@ The tile answers with one header word when it has applied all packets before it.
 
 | Item | Value |
 |---|---|
-| Build time of the 10-kernel ELF | Approximately 50 to 100 ms (`-O2`, shared host). aiebu with `disabledump` uses 7 to 30 ms. The assembly text uses 1 ms. |
+| Build time of the 10-kernel ELF | Approximately 50 to 100 ms (`-O2`, shared host). The ELF writer is about 80 times faster than aiebu: a 36 MB ELF of 40 instances takes 120 ms, aiebu takes 9.7 to 11.8 s (verified 2026-11-16, `test_elf_ref`, `-O1`). |
 | ELF size, packets | 87,632 B (before `fill_idle`). Packet buffer: 117,324 B. |
 | ELF size, ucdma | 940,736 B. |
 | Ops of one kernel, packets | Approximately 250 `WRITE_32`, 56 `MASK_WRITE_32`, 9 to 14 patched BDs. |
@@ -611,7 +611,7 @@ Example: a `warm` kernel after a `chain_start` that wrote a different app gives 
 
 | Where | What | Requirements |
 |---|---|---|
-| `make test` (this folder) | `gen_hw.py --check`: the hardware table is current. `test_elf.*`: the aiebu ELF has the instances in name order, no `.dump`, and each page decodes to the ops that went in. `test_img.*`: core ELF -> `.img` and the C++ reader. `test_manifest.py`: the manifest and the route table. `test_tile.cpp`: the tile addresses. `test_rt.cpp`: `Rt` and the element size. `test_no_compile.py`: wrong uses of `tile.hpp`, `rt.hpp` and `config.hpp` do not compile. `test_packets.cpp`: `PacketStream`, `PacketBuf`. `test_config.cpp`: C++ list = JSON list, errors. | XRT (`libaiebu.a`) |
+| `make test` (this folder) | `gen_hw.py --check`: the hardware table is current. `test_elf_ref.cpp` (only with `libaiebu.a`): `write_elf` = aiebu, byte for byte, on random programs. `test_elf.*`: the ELF has the instances in name order, no `.dump`, and each page decodes to the ops that went in. `test_img.*`: core ELF -> `.img` and the C++ reader. `test_manifest.py`: the manifest and the route table. `test_tile.cpp`: the tile addresses. `test_rt.cpp`: `Rt` and the element size. `test_no_compile.py`: wrong uses of `tile.hpp`, `rt.hpp` and `config.hpp` do not compile. `test_packets.cpp`: `PacketStream`, `PacketBuf`. `test_config.cpp`: C++ list = JSON list, errors. | XRT (`libaiebu.a`) for `test_elf_ref` only; skipped without it |
 | `../pm_runtime_load_singletile/host_test/checks` (`make package`) | Each register of the CDO of each design has a class. Each C++ runtime sequence is equal to the control code of `aiecc`. `make_package.py` compares the core images with the elfs CDO. | The 3 designs |
 | `make test` in `host_test` | The host program makes the ELF in memory, loads it, and runs each kernel on the device. | The device |
 

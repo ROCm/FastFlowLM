@@ -7,6 +7,7 @@
 // instances and decodes the instructions of every page. The text of the programs goes through
 // aiebu, so the test proves that aiebu takes our syntax and that its pages carry our operands.
 
+#include "launch/cert/asm.hpp"
 #include "launch/cert/elf.hpp"
 #include "check.hpp"
 
