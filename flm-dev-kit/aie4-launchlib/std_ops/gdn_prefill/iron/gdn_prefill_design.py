@@ -174,6 +174,7 @@ def make_numbers(config):
     # ab_w record of a head (gdn_decode's pack_ab_w): alpha | beta [D] bf16, A, dt_bias fp32
     n.add("ABW_A", n.D, "Word of A in an ab_w record.")
     n.add("ABW_DT", n.D + 1, "Word of dt_bias in an ab_w record.")
+    n.add("ABW_VALID", n.D + 2, "Word of the valid rows of a call in head 0's ab_w record (int32; 0: all L).")
     n.add("ABW_WORDS", n.D + 16, "Words of an ab_w record.")
     n.add("PRE_STRIDE", n.ABW_WORDS - n.ABW_A, "Words of a head in the ab part of the pre block.")
     assert n.V_HEADS * n.PRE_STRIDE == n.AB_WORDS, "the A, dt_bias of all the heads fill one ab part"

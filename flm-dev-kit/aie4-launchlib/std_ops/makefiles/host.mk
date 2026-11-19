@@ -45,7 +45,7 @@ HOST_CXX_FLAGS += $(foreach o,${HOST_OPS},-I${HOME_DIR}/$(o)/host -I${HOME_DIR}/
 HOST_CXX_FLAGS += -I${GEN_DIR} $(foreach o,${TEST_OPS} ${HEADER_OPS},-I$(call other_bld,$(o))/gen)
 HOST_CXX_FLAGS += -I${HOME_DIR}/include $(foreach d,${TEST_INCLUDES},-I$(d))
 HOST_CXX_FLAGS += -I${LAUNCHLIB}/include -I${AIE_NEXT_INC} -I${XRT_DIR}/include
-HOST_LD_FLAGS := -L${XRT_DIR}/lib -luuid -lxrt_coreutil -lm -fopenmp
+HOST_LD_FLAGS := ${XRT_DIR}/lib/libaiebu.a -L${XRT_DIR}/lib -luuid -lxrt_coreutil -lm -fopenmp
 HOST_PKG_HDRS :=
 FIND := find
 endif

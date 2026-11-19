@@ -451,7 +451,8 @@ struct Bufs {
   }
 };
 
-/// One launch: L tokens on nr units.
+/// One launch: L tokens on nr units, of which the first V are valid (V: word ABW_VALID of the pre block, 0 = L). The
+/// tokens from V on are null tokens: the state is that after token V - 1, their o rows are zeros.
 void prefill(const Bufs &bf, int L, int nr, int head0, int vcol) {
   const int nblk = (L + T - 1) / T;
   float *scr = bf.scr;
@@ -461,9 +462,12 @@ void prefill(const Bufs &bf, int L, int nr, int head0, int vcol) {
 
   // The pre block: A and dt_bias of the heads of this core.
   float A[NR_MAX], dt_bias[NR_MAX];
+  int V;
   acquire_greater_equal(bf.in, bf.lk.in_cons, 1);
   {
     const float *pre = (const float *)(bf.in + sizeof(int32_t) * AB_OFF);
+    const int valid = ((const int32_t *)pre)[ABW_VALID - ABW_A];
+    V = valid > 0 && valid < L ? valid : L;
     for (int j = 0; j < nr; j++) {
       const int h = head0 + j * HEAD_STEP;
       A[j] = pre[h * PRE_STRIDE];
@@ -479,10 +483,13 @@ void prefill(const Bufs &bf, int L, int nr, int head0, int vcol) {
 
 #pragma clang loop min_iteration_count(1)
     for (int b0 = 0; b0 < nblk; b0 += 2) {
-      make_pieces(bf.lo, bf.hi, kq, onehot, bf.pt0, bf.pt1); // kq is free here: the natural pieces
       // the input blocks of the chunk (1 or 2)
       const int nb = nblk - b0 < 2 ? 1 : 2;
-      const int n = L - b0 * T < CHUNK ? L - b0 * T : CHUNK;
+      const int n = V - b0 * T < 0 ? 0 : V - b0 * T < CHUNK ? V - b0 * T : CHUNK;
+      // a chunk past the valid tokens (n = 0): its inputs taken as null tokens, zero o rows (from the zero K^ rows
+      // of kq), the state as it is
+      if (n)
+        make_pieces(bf.lo, bf.hi, kq, onehot, bf.pt0, bf.pt1); // kq is free here: the natural pieces
 #pragma clang loop unroll(disable)
       for (int i = 0; i < 2; i++) {
         const int ntok = n - i * T < 0 ? 0 : n - i * T < T ? n - i * T : T;
@@ -492,19 +499,22 @@ void prefill(const Bufs &bf, int L, int nr, int head0, int vcol) {
         if (i < nb)
           release(bf.in, bf.lk.in_prod, 1);
       }
-      gates(A[j], dt_bias[j], n, scr);
-      mmac_rows(kq, bf.pt0, xp); // X, P of the hi piece
-      mmac_rows(kq, bf.pt1, gm); // X, P of the lo piece
-      init_yo(xp, gm, vb, scr, n);
-      mmac_rows(kq, kq, gm);     // K^ K^^T, Q^ K^^T
-      coef_rows(gm, onehot, scr, n);
-      substitute(xp, gm, n);
+      if (n) {
+        gates(A[j], dt_bias[j], n, scr);
+        mmac_rows(kq, bf.pt0, xp); // X, P of the hi piece
+        mmac_rows(kq, bf.pt1, gm); // X, P of the lo piece
+        init_yo(xp, gm, vb, scr, n);
+        mmac_rows(kq, kq, gm);     // K^ K^^T, Q^ K^^T
+        coef_rows(gm, onehot, scr, n);
+        substitute(xp, gm, n);
+      }
 #pragma clang loop unroll(disable)
       for (int i = 0; i < nb; i++) {
-        o_block(bf.out_get(), xp + (CHUNK + i * T) * VC);
+        o_block(bf.out_get(), n ? xp + (CHUNK + i * T) * VC : (const float *)kq);
         bf.out_put();
       }
-      update(bf.lo, bf.hi, kq, xp, bf.pt1, onehot, scr);
+      if (n)
+        update(bf.lo, bf.hi, kq, xp, bf.pt1, onehot, scr);
     }
 
     // The state out: the low half, then the high half, one slot at a time.

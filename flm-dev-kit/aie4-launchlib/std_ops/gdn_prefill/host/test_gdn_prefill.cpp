@@ -15,7 +15,9 @@
 // and S must be finite and o not poison. us/call = time / (N + 1).
 //
 // One program (chunks of 32 tokens, MMAC) for every L. A case is an L, or an L with the suffix s: slow gates (decay
-// near 1, beta near 1; the error of a recurrence grows there).
+// near 1, beta near 1; the error of a recurrence grows there), or LvV: L rows of which the first V are valid (word
+// ABW_VALID of ab_w; the rows V .. L - 1 are NaN). Such a case is checked against the fp64 recurrence over V tokens, its
+// o rows V .. L - 1 must be zeros, and its o rows < V and S must be the bits of a call of V tokens on the same buffers.
 //
 // L has no limit (the sequence cuts a call into passes of PASS_ROWS tokens). The default list has L 1 .. 15 (small
 // chunks of a prompt), 4095, 4096, 4097, 8192 and 16384: the time must grow linearly with L (a jump is a bug or a hidden
@@ -128,7 +130,8 @@ size_t count_bad(const std::vector<double> &x) {
 } // namespace
 
 int main(int argc, char **argv) {
-  std::string package, Ls = "1,2,5,8,15,16,17,31,32,33,37,100,256,2048,2048s,4095,4096,4097,8192,16384";
+  std::string package, Ls = "1,2,5,8,15,16,17,31,32,33,37,100,256,2048,2048s,4095,4096,4097,8192,16384,"
+                             "8v3,32v5,64v1,64v33,100v64,512v470,2048v1949,2048v31";
   int calls = 100;
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string o = argv[i];
@@ -167,6 +170,8 @@ int main(int argc, char **argv) {
     int L, Lp;
     xrt::bo qkv, ab, S, o;
     std::vector<float> S0;
+    int V = 0;      // LvV: the valid rows (0: all L)
+    xrt::bo abw_v;  // LvV: ab_w with the valid word
   };
   std::map<std::string, Case> cases; // by case name
   {
@@ -177,6 +182,15 @@ int main(int argc, char **argv) {
         const int Lp = (L + gdn_prefill::T - 1) / gdn_prefill::T * gdn_prefill::T;
         Case c{L, Lp, xrt::ext::bo{device, (size_t)Lp * QKV_ROW * 2}, xrt::ext::bo{device, (size_t)Lp * 2 * H * 2},
                xrt::ext::bo{device, kStateFloats * 4}, xrt::ext::bo{device, (size_t)Lp * O_ROW * 2}, {}};
+        if (const size_t at = name.find('v'); at != std::string::npos) {
+          c.V = std::stoi(name.substr(at + 1));
+          if (c.V < 1 || c.V > L)
+            throw std::invalid_argument("case " + name + ": V is not in 1 .. L");
+          c.abw_v = xrt::ext::bo{device, (size_t)H * gdn_decode::ABW_WORDS * 4};
+          std::memcpy(c.abw_v.map<uint32_t *>(), abw.map<uint32_t *>(), (size_t)H * gdn_decode::ABW_WORDS * 4);
+          c.abw_v.map<int32_t *>()[gdn_prefill::ABW_VALID] = c.V; // head 0's record
+          c.abw_v.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        }
         for (size_t i = 0; i < (size_t)Lp * QKV_ROW; ++i) c.qkv.map<uint16_t *>()[i] = cpux::to_bf16(nd(gen));
         for (int t = 0; t < Lp; ++t)
           for (int h = 0; h < H; ++h) {
@@ -186,27 +200,33 @@ int main(int argc, char **argv) {
           }
         c.S0.resize(kStateFloats);
         for (size_t i = 0; i < kStateFloats; ++i) c.S0[i] = 0.05f * nd(gen);
-        // The rows L .. Lp - 1 are read but not part of the call: NaN (a kernel that uses them fails)
-        for (size_t i = (size_t)L * QKV_ROW; i < (size_t)Lp * QKV_ROW; ++i) c.qkv.map<uint16_t *>()[i] = 0x7fc0;
-        for (size_t i = (size_t)L * 2 * H; i < (size_t)Lp * 2 * H; ++i) c.ab.map<uint16_t *>()[i] = 0x7fc0;
+        // The rows L (V) .. Lp - 1 are read but not part of the call: NaN (a kernel that uses them fails)
+        const size_t used = c.V ? c.V : L;
+        for (size_t i = used * QKV_ROW; i < (size_t)Lp * QKV_ROW; ++i) c.qkv.map<uint16_t *>()[i] = 0x7fc0;
+        for (size_t i = used * 2 * H; i < (size_t)Lp * 2 * H; ++i) c.ab.map<uint16_t *>()[i] = 0x7fc0;
         c.qkv.sync(XCL_BO_SYNC_BO_TO_DEVICE);
         c.ab.sync(XCL_BO_SYNC_BO_TO_DEVICE);
         cases.emplace(name, std::move(c));
       }
       Case &c = cases.at(name);
       const std::string key = std::format("gdn_prefill_{}", name);
-      auto add = [&](const std::string &app_key, bool rerun) {
-        auto meta = std::make_unique<gdn_prefill::metadata>(c.L, 2 * H, Bind{0, 0}, Bind{1, 0}, Bind{2, 0}, Bind{3, 0},
+      auto add = [&](const std::string &app_key, int L, bool rerun) {
+        auto meta = std::make_unique<gdn_prefill::metadata>(L, 2 * H, Bind{0, 0}, Bind{1, 0}, Bind{2, 0}, Bind{3, 0},
                                                             Bind{4, 0});
         meta->rerun = rerun;
         apps.emplace(app_key, npu.create_app(std::move(meta)));
       };
-      add(key, false);
-      add(key + "_rr", true);
-      npu.runlist("one_" + key).add(apps.at(key), {c.qkv, c.ab, abw, c.S, c.o});
-      for (int i = 0; i < 3; ++i) npu.runlist("rep_" + key).add(apps.at(key + "_rr"), {c.qkv, c.ab, abw, c.S, c.o});
+      add(key, c.L, false);
+      add(key + "_rr", c.L, true);
+      const xrt::bo &w = c.V ? c.abw_v : abw;
+      npu.runlist("one_" + key).add(apps.at(key), {c.qkv, c.ab, w, c.S, c.o});
+      for (int i = 0; i < 3; ++i) npu.runlist("rep_" + key).add(apps.at(key + "_rr"), {c.qkv, c.ab, w, c.S, c.o});
       for (int i = 0; i <= calls_of(c.L); ++i)
-        npu.runlist("many_" + key).add(apps.at(key + "_rr"), {c.qkv, c.ab, abw, c.S, c.o});
+        npu.runlist("many_" + key).add(apps.at(key + "_rr"), {c.qkv, c.ab, w, c.S, c.o});
+      if (c.V) { // the same buffers as a call of V tokens
+        add(key + "_exact", c.V, false);
+        npu.runlist("exact_" + key).add(apps.at(key + "_exact"), {c.qkv, c.ab, w, c.S, c.o});
+      }
     }
   }
   npu.build();
@@ -220,10 +240,10 @@ int main(int argc, char **argv) {
     c.S.sync(XCL_BO_SYNC_BO_TO_DEVICE);
     c.o.sync(XCL_BO_SYNC_BO_TO_DEVICE);
   };
-  auto read_back = [&](Case &c, std::vector<double> &o, std::vector<double> &S) {
+  auto read_back = [&](Case &c, std::vector<double> &o, std::vector<double> &S) { // o: the valid rows
     c.o.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
     c.S.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-    o.resize((size_t)c.L * O_ROW);
+    o.resize((size_t)(c.V ? c.V : c.L) * O_ROW);
     for (size_t i = 0; i < o.size(); ++i) o[i] = bf(c.o.map<uint16_t *>()[i]);
     S.resize(kStateFloats);
     for (int h = 0; h < H; ++h)
@@ -235,9 +255,10 @@ int main(int argc, char **argv) {
   for (const std::string &name : list) {
     Case &c = cases.at(name);
     const std::string key = std::format("gdn_prefill_{}", name);
-    std::vector<double> alpha((size_t)c.L * H), beta(alpha.size());
-    std::vector<float> a(alpha.size()), b(alpha.size()), abf((size_t)c.L * H * 3);
-    for (int t = 0; t < c.L; ++t)
+    const int n = c.V ? c.V : c.L; // the tokens of the reference
+    std::vector<double> alpha((size_t)n * H), beta(alpha.size());
+    std::vector<float> a(alpha.size()), b(alpha.size()), abf((size_t)n * H * 3);
+    for (int t = 0; t < n; ++t)
       for (int h = 0; h < H; ++h) {
         a[(size_t)t * H + h] = cpux::from_bf16(c.ab.map<uint16_t *>()[t * 2 * H + h]);
         b[(size_t)t * H + h] = cpux::from_bf16(c.ab.map<uint16_t *>()[t * 2 * H + H + h]);
@@ -245,7 +266,7 @@ int main(int argc, char **argv) {
         beta[(size_t)t * H + h] = b[(size_t)t * H + h];
       }
     std::vector<double> S64(c.S0.begin(), c.S0.end()), o64;
-    ref64(c.qkv.map<uint16_t *>(), alpha, beta, A, dt, c.L, S64, o64);
+    ref64(c.qkv.map<uint16_t *>(), alpha, beta, A, dt, n, S64, o64);
     for (double &x : o64) x = round_bf16(x); // the model's o is bf16
 
     // 1. one cold call
@@ -253,10 +274,22 @@ int main(int argc, char **argv) {
     npu.runlist("one_" + key).run_ms();
     std::vector<double> o, S;
     read_back(c, o, S);
-    const uint64_t hash_o = fnv(c.o.map<uint16_t *>(), (size_t)c.L * O_ROW * 2),
+    const uint64_t hash_o = fnv(c.o.map<uint16_t *>(), (size_t)n * O_ROW * 2),
                    hash_s = fnv(c.S.map<float *>(), kStateFloats * 4);
     const Err eo = compare(o, o64), es = compare(S, S64);
     const size_t bad = count_bad(o) + count_bad(S);
+    // LvV: the o rows V .. L - 1 are zeros; o (rows < V) and S are the bits of a call of V tokens
+    size_t nonzero = 0;
+    bool same_bits = true;
+    if (c.V) {
+      for (size_t i = (size_t)c.V * O_ROW; i < (size_t)c.L * O_ROW; ++i) nonzero += c.o.map<uint16_t *>()[i] != 0;
+      load_state(c);
+      npu.runlist("exact_" + key).run_ms();
+      c.o.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+      c.S.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+      same_bits = fnv(c.o.map<uint16_t *>(), (size_t)n * O_ROW * 2) == hash_o &&
+                  fnv(c.S.map<float *>(), kStateFloats * 4) == hash_s;
+    }
     if (std::getenv("GP_DIAG")) { // debug: rel L2 of o by token, by v head and by v column of a unit
       auto rel_of = [&](auto pick) {
         double d = 0, r = 0;
@@ -274,16 +307,16 @@ int main(int argc, char **argv) {
     }
     // the fp32 scaled model of the old kernel (printed only): cpux has the 35B's heads only
     Err e32o{0, NAN}, e32s{0, NAN}, e32ref{0, NAN}; // NaN: not run (L above 4096, or not the 35B's heads)
-    if (c.L <= 4096 && H == LIN_V_HEADS && QKH == LIN_V_HEADS / 2) {
+    if (n <= 4096 && H == LIN_V_HEADS && QKH == LIN_V_HEADS / 2) {
       std::vector<float> S1 = c.S0;
-      std::vector<uint16_t> o32((size_t)c.L * O_ROW);
-      cpux::decay_beta(a.data(), b.data(), A.data(), dt.data(), c.L, abf.data());
-      cpux::gdn_recurrence(c.qkv.map<uint16_t *>(), abf.data(), c.L, true, S1.data(), o32.data());
+      std::vector<uint16_t> o32((size_t)n * O_ROW);
+      cpux::decay_beta(a.data(), b.data(), A.data(), dt.data(), n, abf.data());
+      cpux::gdn_recurrence(c.qkv.map<uint16_t *>(), abf.data(), n, true, S1.data(), o32.data());
       std::vector<double> o32d(o32.size()), S32d(S1.begin(), S1.end());
       for (size_t i = 0; i < o32.size(); ++i) o32d[i] = bf(o32[i]);
       e32o = compare(o, o32d), e32s = compare(S, S32d), e32ref = compare(o32d, o64);
     }
-    bool ok = eo.ok() && es.ok() && !bad;
+    bool ok = eo.ok() && es.ok() && !bad && !nonzero && same_bits;
 
     // 2. three calls (1 cold + 2 reruns) on the same state
     Err ro{1, 0}, rs{1, 0};
@@ -292,7 +325,7 @@ int main(int argc, char **argv) {
       npu.runlist("rep_" + key).run_ms();
       read_back(c, o, S);
       std::vector<double> Sr(c.S0.begin(), c.S0.end()), orr;
-      for (int i = 0; i < 3; ++i) ref64(c.qkv.map<uint16_t *>(), alpha, beta, A, dt, c.L, Sr, orr);
+      for (int i = 0; i < 3; ++i) ref64(c.qkv.map<uint16_t *>(), alpha, beta, A, dt, n, Sr, orr);
       for (double &x : orr) x = round_bf16(x);
       ro = compare(o, orr);
       rs = compare(S, Sr);
@@ -308,12 +341,15 @@ int main(int argc, char **argv) {
     const int ncalls = calls_of(c.L);
     const double us = many.run_ms() * 1000 / many.size();
     read_back(c, o, S);
-    const uint64_t hash_o2 = fnv(c.o.map<uint16_t *>(), (size_t)c.L * O_ROW * 2),
+    const uint64_t hash_o2 = fnv(c.o.map<uint16_t *>(), (size_t)n * O_ROW * 2),
                    hash_s2 = fnv(c.S.map<float *>(), kStateFloats * 4);
     size_t poison = 0;
-    for (size_t i = 0; i < (size_t)c.L * O_ROW; ++i) poison += c.o.map<uint16_t *>()[i] == 0xffff;
+    for (size_t i = 0; i < (size_t)c.L * O_ROW; ++i) poison += c.o.map<uint16_t *>()[i] == 0xffff; // all L rows
     ok = ok && !count_bad(o) && !count_bad(S) && !poison;
     fails += !ok;
+    if (c.V)
+      std::printf("gdn_prefill L %5s  valid %d of %d: o rows past V nonzero %zu, o and S %s the bits of a call of %d\n",
+                  name.c_str(), c.V, c.L, nonzero, same_bits ? "==" : "!=", c.V);
     std::printf("gdn_prefill L %5s  o cos %.7f rel %.2e  S cos %.7f rel %.2e  NaN %zu  3 calls o %.2e S %.2e  %s\n"
                 "         (fp32 model: o vs it %.2e, S vs it %.2e; it vs fp64 %.2e)  %9.1f us/call "
                 "(1 cold + %d rerun)  %.3f us/token\n",
