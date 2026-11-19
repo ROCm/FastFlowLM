@@ -3,7 +3,7 @@
 # a size, in its own namespace, against pkg/common + pkg/<size>; the constructor picks
 # the size from config.json.
 #
-#   make all        the engine .so (host C++, XRT and libaiebu only; no AIE toolchain)
+#   make all        the engine .so (host C++ and XRT only; no AIE toolchain)
 #                   and each size's programs (pkg/common + pkg/<size>) ->
 #                   build/aie_next/lib/images/$(IMAGES_<size>), beside the .so
 #                   Windows: qwen3_5vl_npu_aie_next.dll + .lib, see "Windows" below
@@ -26,8 +26,8 @@
 #
 # Windows: GNU make from PowerShell after `. C:\dev\flm-devenv.ps1` (MSVC), with
 # Git's sh for the recipes. Dependencies under C:/dev: XRT's headers, xrt_coreutil.lib
-# (xrtNPUfromDLL), and aiebu built as a static lib (`make aiebu`). Only the library
-# targets (all, install, aiebu, clean); the tests are Linux only.
+# (xrtNPUfromDLL); launchlib writes the ELF itself (no aiebu). Only the library
+# targets (all, install, clean); the tests are Linux only.
 
 NPU_PLATFORM ?= aie_next
 # not the aie2p engine's name: one flm links that one and loads this one on aie_next silicon
@@ -76,20 +76,17 @@ TARGET := $(BUILD_DIR)/$(LIB_NAME).dll
 FINAL_TARGET := $(FINAL_LIB_DIR)/$(LIB_NAME).dll
 XRT_INCLUDE ?= C:/dev/XRT/src/runtime_src/core/include
 XRT_LIB_DIR ?= C:/dev/xrtNPUfromDLL
-AIEBU_DIR ?= C:/dev/aiebu
-AIEBU_LIB := $(AIEBU_DIR)/build/WNinja/src/cpp/aiebu_static.lib
 BOOST_DIR ?= C:/dev/boost_1_88_0
 
 # dash options: Git's sh would rewrite /X arguments as paths. Static CRT (-MT) like
-# aiebu_static.lib and FLM's other engine DLLs.
+# FLM's other engine DLLs.
 CXX_FLAGS := -nologo -std:c++20 -EHsc -O2 -MT -bigobj -Zc:__cplusplus -permissive- -openmp:experimental
 CXX_FLAGS += -arch:AVX512 -W3 -wd4849 -D_CRT_SECURE_NO_WARNINGS -D_CRT_NONSTDC_NO_WARNINGS
 CXX_FLAGS += -DDISABLE_ABI_CHECK=1 -D_ENABLE_EXTENDED_ALIGNED_STORAGE -D__WINDOWS__
-# aiebu first: include/aiebu is an older copy
-CXX_FLAGS += -I$(AIEBU_DIR)/src/cpp/include -I$(XRT_INCLUDE) $(PLATFORM_FLAGS) -I$(ROOT)/../aie4-launchlib/launchlib/include
+CXX_FLAGS += -I$(XRT_INCLUDE) $(PLATFORM_FLAGS) -I$(ROOT)/../aie4-launchlib/launchlib/include
 CXX_FLAGS += -I$(ROOT)/include -I$(ROOT)/detail/q4nx -I. -Iengine
 COMPILE = cl $(CXX_FLAGS) -c -Fo$@
-OBJ_DEPS := $(AIEBU_LIB)
+OBJ_DEPS :=
 LEAK_GREP = grep -a -o -iE '$(LEAK_PATTERN)|:[\\/]Users[\\/]' $<
 else
 OBJ := o
@@ -99,13 +96,12 @@ XRT_DIR ?= /opt/xilinx/xrt
 
 CXX := $(FLM_CXX)
 CXX_FLAGS := -std=c++20 -fPIC -O2 -march=native -fopenmp -Wall -Wno-deprecated-declarations
-# XRT first: its aiebu headers match the libaiebu.a linked (include/aiebu is an older copy)
 CXX_FLAGS += -I$(XRT_DIR)/include $(PLATFORM_FLAGS) -I$(ROOT)/../aie4-launchlib/launchlib/include -I$(ROOT)/include -I$(ROOT)/detail/q4nx
 CXX_FLAGS += -I. -Iengine
 CXX_FLAGS += -ffile-prefix-map=$(abspath $(ROOT)/..)/=
 COMPILE = $(CXX) $(CXX_FLAGS) -c -o $@
 OBJ_DEPS :=
-LD_XRT := $(XRT_DIR)/lib/libaiebu.a -L$(XRT_DIR)/lib -luuid -lxrt_coreutil -lm -fopenmp
+LD_XRT := -L$(XRT_DIR)/lib -luuid -lxrt_coreutil -lm -fopenmp
 LEAK_GREP = strings -a $< | grep -iE '$(LEAK_PATTERN)'
 endif
 HDRS := $(wildcard *.hpp engine/*.hpp pkg/*/*/include/*.hpp pkg/*/*/include/*.h) \
@@ -149,22 +145,8 @@ $(BUILD_DIR)/qwen3_5vl_npu.def: $(BUILD_DIR)/qwen3_5vl_npu.obj
 		| grep -vE 'Impl@qwen3_5vl_npu@@|^\?\?_G'; } > $@
 
 $(TARGET): $(OBJS) $(BUILD_DIR)/qwen3_5vl_npu.def
-	link -nologo -DLL -OUT:$@ -DEF:$(BUILD_DIR)/qwen3_5vl_npu.def $(OBJS) $(AIEBU_LIB) $(XRT_LIB_DIR)/xrt_coreutil.lib
+	link -nologo -DLL -OUT:$@ -DEF:$(BUILD_DIR)/qwen3_5vl_npu.def $(OBJS) $(XRT_LIB_DIR)/xrt_coreutil.lib
 
-# aiebu (github.com/Xilinx/aiebu) as a static lib, -MT, at the commit Linux links (XRT's libaiebu.a)
-AIEBU_COMMIT ?= e82e28cb
-AIEBU_STAMP := $(AIEBU_DIR)/build/WNinja/aiebu-commit-$(AIEBU_COMMIT).stamp
-aiebu: $(AIEBU_STAMP)
-$(AIEBU_LIB): $(AIEBU_STAMP)
-$(AIEBU_STAMP):
-	@test -f $(AIEBU_DIR)/CMakeLists.txt || { echo "aiebu: git clone --recursive https://github.com/Xilinx/aiebu.git $(AIEBU_DIR)"; exit 1; }
-	git -C $(AIEBU_DIR) cat-file -e "$(AIEBU_COMMIT)^{commit}" 2>/dev/null || git -C $(AIEBU_DIR) fetch -q origin
-	git -C $(AIEBU_DIR) checkout -q --detach $(AIEBU_COMMIT)
-	git -C $(AIEBU_DIR) submodule update -q --init --recursive
-	rm -f $(AIEBU_DIR)/build/WNinja/aiebu-commit-*.stamp
-	cmake -S $(AIEBU_DIR) -B $(AIEBU_DIR)/build/WNinja -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cl \
-		-DCMAKE_CXX_COMPILER=cl -DBoost_DIR=$(BOOST_DIR)/stage/lib/cmake/Boost-1.88.0 -DAIEBU_BUILD_TESTS=OFF
-	cmake --build $(AIEBU_DIR)/build/WNinja --target aiebu_static
 	touch $@
 else
 # -Bsymbolic, not just -functions: flm has the aie2p engine of the same class loaded
@@ -237,4 +219,4 @@ copy:
 clean:
 	rm -rf $(BUILD_DIR)
 
-.PHONY: all install flm_test load_test copy clean aiebu
+.PHONY: all install flm_test load_test copy clean

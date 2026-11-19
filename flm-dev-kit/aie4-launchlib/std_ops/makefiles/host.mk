@@ -16,7 +16,7 @@ ifeq ($(OS),Windows_NT)
 # a test grown past the prebuilt package's API; it still runs the prebuilt images
 HOST_HEADERS ?= pkg
 # dash options: Git's sh would rewrite /X arguments as paths. Static CRT (-MT) like
-# aiebu_static.lib. -openmp:llvm for collapse, :experimental for simd; process.h for getpid.
+# the engine DLLs. -openmp:llvm for collapse, :experimental for simd; process.h for getpid.
 HOST_CXX_FLAGS := -nologo -std:c++20 -EHsc -O2 -MT -bigobj -Zc:__cplusplus -Zc:preprocessor -permissive-
 HOST_CXX_FLAGS += -openmp:llvm -openmp:experimental -FIprocess.h
 HOST_CXX_FLAGS += -arch:AVX512 -W3 -wd4849 -wd4244 -wd4267 -wd4305 -D_CRT_SECURE_NO_WARNINGS -D_CRT_NONSTDC_NO_WARNINGS
@@ -30,11 +30,11 @@ ifeq (${HOST_HEADERS},src)
 HOST_CXX_FLAGS += $(foreach o,${HOST_OPS},-I${PREBUILT_PKG}/$(o)/include)
 endif
 HOST_CXX_FLAGS += -I${HOME_DIR}/include $(foreach d,${TEST_INCLUDES},-I$(d))
-# aiebu first: XRT's include/ may carry an older copy; FLM_DLL/include last, for
+# FLM_DLL/include last, for
 # nlohmann/json (a system header on Linux), behind include/aie_next
-HOST_CXX_FLAGS += -I${AIEBU_DIR}/src/cpp/include -I${LAUNCHLIB}/include -I${AIE_NEXT_INC} -I${XRT_INCLUDE}
+HOST_CXX_FLAGS += -I${LAUNCHLIB}/include -I${AIE_NEXT_INC} -I${XRT_INCLUDE}
 HOST_CXX_FLAGS += -I${AIE_NEXT_INC}/..
-HOST_LD_FLAGS := ${AIEBU_LIB} ${XRT_LIB_DIR}/xrt_coreutil.lib
+HOST_LD_FLAGS := ${XRT_LIB_DIR}/xrt_coreutil.lib
 HOST_PKG_HDRS := $(foreach o,${HOST_OPS},$(wildcard ${PREBUILT_PKG}/$(o)/include/*))
 FIND := /usr/bin/find
 else
@@ -45,8 +45,7 @@ HOST_CXX_FLAGS += $(foreach o,${HOST_OPS},-I${HOME_DIR}/$(o)/host -I${HOME_DIR}/
 HOST_CXX_FLAGS += -I${GEN_DIR} $(foreach o,${TEST_OPS} ${HEADER_OPS},-I$(call other_bld,$(o))/gen)
 HOST_CXX_FLAGS += -I${HOME_DIR}/include $(foreach d,${TEST_INCLUDES},-I$(d))
 HOST_CXX_FLAGS += -I${LAUNCHLIB}/include -I${AIE_NEXT_INC} -I${XRT_DIR}/include
-# libaiebu.a: the control ELF of launch/cert/elf.hpp
-HOST_LD_FLAGS := ${XRT_DIR}/lib/libaiebu.a -L${XRT_DIR}/lib -luuid -lxrt_coreutil -lm -fopenmp
+HOST_LD_FLAGS := -L${XRT_DIR}/lib -luuid -lxrt_coreutil -lm -fopenmp
 HOST_PKG_HDRS :=
 FIND := find
 endif
@@ -68,7 +67,7 @@ ${OP_BLD}/src/%.cpp: ${OP_DIR}/host/%.cpp
 	mkdir -p ${@D}
 	cp $< $@
 
-${OP_BLD}/%.exe: ${OP_BLD}/src/%.cpp ${OP_BLD}/cpu_ref.obj ${HOST_HDRS} ${AIEBU_LIB} | ${OP_BLD}/libomp140.x86_64.dll
+${OP_BLD}/%.exe: ${OP_BLD}/src/%.cpp ${OP_BLD}/cpu_ref.obj ${HOST_HDRS} | ${OP_BLD}/libomp140.x86_64.dll
 	mkdir -p ${@D}
 	cl ${HOST_CXX_FLAGS} -Fo${OP_BLD}/$*.obj -Fe$@ $< ${OP_BLD}/cpu_ref.obj -link ${HOST_LD_FLAGS}
 
