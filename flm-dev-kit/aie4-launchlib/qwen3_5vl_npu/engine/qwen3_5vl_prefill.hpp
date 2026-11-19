@@ -3,14 +3,20 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
-// forward() cuts a prompt into chunks of the built sizes, largest first, and
-// decodes what is left below the smallest one token by token (the recurrent
-// ops must not see padding rows: their state would advance).
+// forward() runs a prompt as steps from the front: a chunk of a built size, a
+// decoded token, or a padded last chunk (the rest in a larger built size), the
+// least time by the measured chunk_ms / decode_ms.
 //
-// A chunk is exactly L tokens at cache row pos (pos is on the device, the pos
-// block; L is built into the sequences, so each chunk size has its own
-// runlist). build() declares per chunk size one runlist of every layer, then
-// the final norm and lm_head of row L - 1 (graph.md section 5):
+// A chunk is L tokens at cache row pos (pos is on the device, the pos block; L
+// is built into the sequences, so each chunk size has its own runlists), of
+// which the first `valid` are the prompt's (the rest: the last token again).
+// The recurrent state must not see the padding: gdn_prefill takes the valid
+// rows from word ABW_VALID of each linear layer's ab_w, and the host sets the
+// conv state from the last valid qkv rows after each linear layer (conv1d took
+// the padded ones). Their K/V rows go past the prompt (the next tokens write
+// them again); the host moves row valid - 1 to row L - 1 for the final norm.
+// build() declares per chunk size one runlist a layer, then one of the final
+// norm and lm_head of row L - 1 (graph.md section 5):
 //   linear layer (5a)                          full-attention layer (5b)
 //   rms_add input norm + residual add          rms_add input norm + residual add
 //   dqmm qkv                                   dqmm q | gate | k | v
@@ -26,7 +32,7 @@
 // A projection is one call dqmm::linear_metadata(K, L, N, glu, x, w, y) on the
 // Q4_K weights as they are (the same ones decode's mvm reads): the op picks its
 // program by K, L, N and glu.
-// No host step inside a chunk. Every chunk takes its rope rows per token from
+// The host steps between the layers: only a padded chunk's conv state. Every chunk takes its rope rows per token from
 // the spare rows after kv_rows (qk_norm_rope's rope_per_chunk): the host copies
 // them from the table, mixing t / h / w for image tokens, so text and image
 // chunks share one runlist.
@@ -87,16 +93,20 @@ static_assert(rms_gated::HEAD == qwen3_5vl_spec::linear_value_head_dim &&
 
 class qwen3_5vl_prefilling {
 public:
-  /// `chunk_sizes`: the chunk sizes to build (each a runlist in the ELF); a
-  /// prompt's tail below the smallest runs on `decoding`.
-  qwen3_5vl_prefilling(qwen3_5vl_model &model, qwen3_5vl_decoding &decoding, std::vector<int> chunk_sizes)
-      : model(model), decoding(decoding), chunk_sizes(std::move(chunk_sizes)) {
-    std::sort(this->chunk_sizes.rbegin(), this->chunk_sizes.rend());
+  /// `chunk_ms`: the chunk sizes to build (each its runlists in the ELF) and the ms of a chunk of each;
+  /// `decode_ms`: a token on `decoding` (forward()'s schedule).
+  qwen3_5vl_prefilling(qwen3_5vl_model &model, qwen3_5vl_decoding &decoding, std::map<int, double> chunk_ms,
+                       double decode_ms)
+      : model(model), decoding(decoding), chunk_ms(std::move(chunk_ms)), decode_ms(decode_ms) {
+    for (const auto &[size, ms] : this->chunk_ms)
+      chunk_sizes.push_back(size);
+    std::sort(chunk_sizes.rbegin(), chunk_sizes.rend());
   }
 
   /// Every chunk size's runlist, on the model's (new) npu manager before its build().
   void build() {
-    chunk_runlists.clear();
+    layer_runlists.clear();
+    final_runlists.clear();
     // new with each build(): attn_prefill_row's scratch has the size of the model's K/V rows (resize())
     activations = arena();
     constexpr size_t rows = MAX_CHUNK;
@@ -126,16 +136,29 @@ public:
   /// embedding (an image token's). Returns the last token's logits [VOCAB] bf16.
   const uint16_t *forward(const int *ids, int count, int position, const rope_position *rope,
                           const uint16_t *const *rows = nullptr) {
+    // the schedule: step[rest] with rest tokens to go (0: a decoded token, else the chunk size; past rest: padded,
+    // at least lin_conv_state_rows valid and its K/V rows in the cache), ms[rest] the time from there
+    std::vector<double> ms(count + 1, 0);
+    std::vector<int> step(count + 1, 0);
+    for (int rest = 1; rest <= count; ++rest) {
+      ms[rest] = decode_ms + ms[rest - 1];
+      for (int size : chunk_sizes) { // largest first: a tie keeps the larger chunk
+        const bool fits =
+            size <= rest || (rest >= qwen3_5vl_spec::lin_conv_state_rows &&
+                             attn_prefill_row::key_blocks(position + count - rest, size) * attn_prefill_row::BLK <=
+                                 model.kv_rows);
+        const double total = chunk_ms.at(size) + (size <= rest ? ms[rest - size] : 0);
+        if (fits && total < ms[rest]) {
+          ms[rest] = total;
+          step[rest] = size;
+        }
+      }
+    }
     const uint16_t *logits = nullptr;
     for (int done = 0; done < count;) {
-      int length = 1;
-      for (int size : chunk_sizes)
-        if (size <= count - done) {
-          length = size;
-          break;
-        }
-      if (chunk_runlists.count(length)) {
-        forward_chunk(ids + done, length, position + done, rope + done, rows ? rows + done : nullptr);
+      const int length = step[count - done] ? step[count - done] : 1, valid = std::min(length, count - done);
+      if (step[count - done]) {
+        forward_chunk(ids + done, length, position + done, rope + done, rows ? rows + done : nullptr, valid);
         logits = activations.ptr<uint16_t>("logits");
       } else {
         // decode: text takes table row rope_t (offset rope_t - cache row); an image token its own row at kv_rows
@@ -148,24 +171,30 @@ public:
         }
         logits = decoding.forward(ids[done], position + done, rope_offset, rows ? rows[done] : nullptr);
       }
-      done += length;
+      done += valid;
     }
     return logits;
   }
 
-  /// Tokens `ids` [length] at cache rows position .. position + length - 1 in
-  /// one chunk of a built size; the last token's logits are in "logits".
+  /// Tokens `ids` [valid] at cache rows position .. position + valid - 1 in
+  /// one chunk of a built size `length` (valid 0: length; the rows after are
+  /// the last token again); the last token's logits are in "logits".
   void forward_chunk(const int *ids, int length, int position, const rope_position *rope,
-                     const uint16_t *const *rows) {
-    if (!chunk_runlists.count(length))
-      throw std::invalid_argument("prefill: no chunk size " + std::to_string(length));
+                     const uint16_t *const *rows, int valid = 0) {
+    if (!valid)
+      valid = length;
+    if (!final_runlists.count(length) || valid < 1 || valid > length ||
+        (valid < length && valid < qwen3_5vl_spec::lin_conv_state_rows))
+      throw std::invalid_argument("prefill: no chunk size " + std::to_string(length) + ", or " +
+                                  std::to_string(valid) + " valid rows");
     uint16_t *h = activations.ptr<uint16_t>("xh_post") + (size_t)length * D;
     for (int token = 0; token < length; ++token) {
-      if (rows && rows[token])
-        std::memcpy(h + (size_t)token * D, rows[token], ROW_BYTES);
+      const int from = std::min(token, valid - 1);
+      if (rows && rows[from])
+        std::memcpy(h + (size_t)token * D, rows[from], ROW_BYTES);
       else
-        model.embed(ids[token], h + (size_t)token * D);
-      model.write_rope_row(model.kv_rows + token, rope[token]);
+        model.embed(ids[from], h + (size_t)token * D);
+      model.write_rope_row(model.kv_rows + token, rope[from]);
     }
     std::memset(activations.ptr("mlp_r"), 0, (size_t)length * ROW_BYTES);
     activations.sync_to_device("xh_post", (size_t)length * ROW_BYTES, (size_t)length * ROW_BYTES);
@@ -180,19 +209,51 @@ public:
                                   " is past the " + std::to_string(model.kv_rows) + " K/V rows");
     attn_prefill_row::pack_header(activations.ptr<int32_t>("attn_hdr"), position, length, blocks);
     activations.sync_to_device("attn_hdr", (size_t)attn_prefill_row::HDR_WORDS * 4);
-    npu_ms += chunk_runlists[length]->run_ms();
+    // gdn_prefill's valid rows (0: all), in each linear layer's ab_w
+    for (int layer = 0; layer < LAYERS; ++layer)
+      if (!qwen3_5vl_spec::is_full(layer)) {
+        int32_t &word = model.layer_tables[layer].ptr<int32_t>("ab_w")[gdn_prefill::ABW_VALID];
+        if (word != (valid < length ? valid : 0)) {
+          word = valid < length ? valid : 0;
+          model.layer_tables[layer].sync_to_device("ab_w", 4, (size_t)gdn_prefill::ABW_VALID * 4);
+        }
+      }
+    const std::vector<npu_utils::npu_runlist *> &runlists = layer_runlists.at(length);
+    for (int layer = 0; layer < LAYERS; ++layer) {
+      npu_ms += runlists[layer]->run_ms();
+      if (valid < length && !qwen3_5vl_spec::is_full(layer)) { // the conv state: the last valid rows of conv1d's x
+        constexpr int R = qwen3_5vl_spec::lin_conv_state_rows;
+        const size_t at = (size_t)(valid - R) * LIN_QKV, bytes = (size_t)R * LIN_QKV * 2;
+        activations.sync_from_device("qkv", bytes, at * 2);
+        std::memcpy(model.caches[layer].ptr("conv_state"), activations.ptr<uint16_t>("qkv") + at, bytes);
+        model.caches[layer].sync_to_device("conv_state", bytes);
+      }
+    }
+    if (valid < length) { // the final norm reads row length - 1 (h + mlp_r): the last valid row's
+      uint16_t *mlp_r = activations.ptr<uint16_t>("mlp_r");
+      activations.sync_from_device("xh_post", ROW_BYTES, (size_t)(length + valid - 1) * ROW_BYTES);
+      activations.sync_from_device("mlp_r", ROW_BYTES, (size_t)(valid - 1) * ROW_BYTES);
+      std::memcpy(h + (size_t)(length - 1) * D, h + (size_t)(valid - 1) * D, ROW_BYTES);
+      std::memcpy(mlp_r + (size_t)(length - 1) * D, mlp_r + (size_t)(valid - 1) * D, ROW_BYTES);
+      activations.sync_to_device("xh_post", ROW_BYTES, (size_t)(2 * length - 1) * ROW_BYTES);
+      activations.sync_to_device("mlp_r", ROW_BYTES, (size_t)(length - 1) * ROW_BYTES);
+    }
+    npu_ms += final_runlists[length]->run_ms();
     activations.sync_from_device("logits", (size_t)VOCAB * 2);
   }
 
   qwen3_5vl_model &model;
   qwen3_5vl_decoding &decoding;
+  std::map<int, double> chunk_ms; // [length]: a chunk's ms (forward()'s schedule)
+  double decode_ms;
   std::vector<int> chunk_sizes; // largest first
   arena activations;
-  std::map<int, npu_utils::npu_runlist *> chunk_runlists; // [length]
-  double npu_ms = 0;                                      // summed over forward_chunk()s
+  std::map<int, std::vector<npu_utils::npu_runlist *>> layer_runlists; // [length][layer]
+  std::map<int, npu_utils::npu_runlist *> final_runlists;              // [length]
+  double npu_ms = 0;                                                   // summed over forward_chunk()s
 
 private:
-  /// The runlist of a chunk of `length` tokens: every layer, then the final norm and lm_head.
+  /// The runlists of a chunk of `length` tokens: one a layer, then the final norm and lm_head.
   void add_chunk(int length) {
     const size_t h_rows = (size_t)length * ROW_BYTES; // where the h rows start in [x | h]
     auto activation = [&](const char *part, size_t at = 0) { return activations.bind(kArgActivations, part, at); };
@@ -277,17 +338,20 @@ private:
         project(D, true, 2 * MLP_I, xh_post, full_weights.bind(kArgWeights, "gate_up"), activation("act")),
         project(MLP_I, false, D, activation("act"), full_weights.bind(kArgWeights, "down"), mlp_r)};
 
-    npu_utils::npu_runlist &runlist = model.npu->runlist("p" + std::to_string(length));
-    for (int layer = 0; layer < LAYERS; ++layer)
+    for (int layer = 0; layer < LAYERS; ++layer) {
+      npu_utils::npu_runlist &runlist = model.npu->runlist("p" + std::to_string(length) + "_l" + std::to_string(layer));
       for (const npu_utils::npu_app &app : qwen3_5vl_spec::is_full(layer) ? full_apps : linear_apps)
         model.call(runlist, app, layer, activations);
+      layer_runlists[length].push_back(&runlist);
+    }
     // 5c #1 mvm_decode: final norm of row L - 1 (h + mlp_r) + tied lm_head
     const size_t last = (size_t)(length - 1) * ROW_BYTES;
     const npu_utils::npu_app head = create(std::make_unique<mvm::norm_metadata>(
         D, activation("xh_post", h_rows + last), activation("mlp_r", last), model.head.bind(kArgWeights, "final_norm"),
         activation("xh_final"),
         std::vector<mvm::Segment>{{model.head.bind(kArgWeights, "lm_head"), activation("logits"), VOCAB}}));
-    runlist.add(head, {model.head.bo(), activations.bo()});
-    chunk_runlists[length] = &runlist;
+    npu_utils::npu_runlist &final_runlist = model.npu->runlist("p" + std::to_string(length) + "_final");
+    final_runlist.add(head, {model.head.bo(), activations.bo()});
+    final_runlists[length] = &final_runlist;
   }
 };

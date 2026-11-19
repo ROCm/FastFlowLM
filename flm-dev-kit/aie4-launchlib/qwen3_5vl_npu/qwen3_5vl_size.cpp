@@ -77,8 +77,18 @@ namespace QWEN3_5VL_NAMESPACE {
 #include "qwen3_5vl_vision.hpp"
 
 namespace {
-// prompt chunk sizes (each its runlist in the ELF, graph.md section 5); the rest below the smallest is decoded.
-const std::vector<int> kChunkSizes = {2048, 1024, 512, 256, 128, 64, 32, 16};
+// prompt chunk sizes (each its runlists in the ELF, graph.md section 5) and a chunk's ms, then a decoded token's:
+// prefill's schedule. flm bench -c 4096, 2026-11-19: the sizes on one runlist a chunk, plus the measured cost of one
+// runlist a layer (2B +16 ms a chunk, 4B +30)
+#if QWEN3_5VL_SIZE == 2
+const std::map<int, double> kChunkMs = {{2048, 359}, {1024, 196}, {512, 110}, {256, 75},
+                                        {128, 62},   {64, 46},    {32, 47},   {16, 44}};
+constexpr double kDecodeMs = 11.4;
+#else
+const std::map<int, double> kChunkMs = {{2048, 967}, {1024, 506}, {512, 279}, {256, 163},
+                                        {128, 132},  {64, 95},    {32, 97},   {16, 92}};
+constexpr double kDecodeMs = 23.5;
+#endif
 
 buffer<bf16> to_buffer(const uint16_t *logits) {
   buffer<bf16> out(VOCAB);
@@ -111,7 +121,7 @@ public:
     model = std::make_unique<qwen3_5vl_model>(device, model_path, package, capacity);
     context = std::make_unique<qwen3_5vl_context>(*model);
     decoding = std::make_unique<qwen3_5vl_decoding>(*model);
-    prefilling = std::make_unique<qwen3_5vl_prefilling>(*model, *decoding, kChunkSizes);
+    prefilling = std::make_unique<qwen3_5vl_prefilling>(*model, *decoding, kChunkMs, kDecodeMs);
     // the vision tower's weights sit beside model.q4nx
     const std::filesystem::path vision_path = std::filesystem::path(model_path).parent_path() / "vision_weight.q4nx";
     if (std::filesystem::exists(vision_path))
