@@ -16,7 +16,7 @@
 // the model. The printer (elf.hpp) gives the labels <name>_chn<N> and
 // <name>_blk<N>, in job order. They are unique in one ELF.
 //
-// PAGE LAYOUT  (aiebu)
+// PAGE LAYOUT  (as aiebu; elf.hpp writes it)
 //   +--------+--------------------+-----+------+------------+---------+
 //   | header | START_JOB          | EOF | fill | BD records | blocks  |
 //   | 16 B   |   ops  END_JOB     | 4 B | 0xA5 | 16 B each  | 4 B/word|
@@ -25,9 +25,8 @@
 //   If the page has data, the fill puts the data on a 16-byte boundary.
 //
 // PAGE SPLIT
-//   One job is one page. elf.hpp writes .eop after each END_JOB.
-//   The uC runs the pages one after the other.
-//   aiebu does not split a page. It stops with an error if a page is larger
+//   One job is one page. The uC runs the pages one after the other.
+//   elf.hpp (as aiebu) does not split a page. It stops with an error if a page is larger
 //   than 8192 B. (MEASURED: 700 WRITE_32 in one job give
 //   "size 8432 > pagesize(8192)".) Therefore the Writer splits the jobs.
 //     * Each call makes one Bundle (its ops, and the size of its data) and
