@@ -49,6 +49,9 @@ The old notes give one date range (11-06 to 11-09) for the first four rows.
 | 2026-11-14 | final benchmark after `fill_idle` | no code change. One method for all ops: 1 cold + 100 reruns, 3 rounds, load 0.4 to 1.5 (`../BENCHMARK_2026-11-14.md`) | plain 256x2048 10.4 -> 13.5; plain 2048x2048 29.0 -> 28.3; plain 8192x2048 88.1 -> 83.7; plain 2048x4096 48.7 -> 47.0; plain 98304x2048 885.3 -> 867.7; norm 9216 x 2048 (attention qkv) 99.1 -> 112.8; norm 8192 + 4096 x 2048 (qkv + z) 127.8 -> 123.3; norm lm_head 248320 x 2048 (20 reruns) 2289 -> 2161; mvm_glu norm 2048 x 2048, act 2 (silu) 32.2 -> 40.4; mvm_glu norm 2048 x 2048, act 0 (gate x up) 32.2 -> 41.4; mvm norm 2048 x 2048, act 0 32.3 -> 40.7. Unit: us a call. | `fill_idle` for 256 x 2048 (+3.0 us; OFF 10.5). Norm 2048 and glu 2048: +8 us, cause open |
 | 2026-11-14 | step 7g: bisect of the norm 2048 "regression" | test change only (`host/test_mvm_norm.cpp`: the CPU reference runs after all runlists); no op change | norm 2048 40.7 -> 29.2; glu 2048 40.4 -> 29.1; norm 9216 112.8 -> 92.8; norm 8192 + 4096 123.3 -> 121.5 (test numbers; the op was the same) | the slow numbers were an artefact of the test (CPU reference before the timed list), see section 3 |
 
+| 11-18 | xs once a launch | kernel: x 2^k (bf16) of all chunks made one time in `launch()` (in place in plain mode, over gamma in norm mode); `chunk()` takes xs. Removes a serial 8 x 15-bundle loop from each chunk | interleaved A/B, 3 rounds, median [range]: 2048 x 2048 30.3 [30.1-30.5] -> 29.6 [29.5-30.0]; 512 x 2048 16.2 -> 15.8; 2048 x 4096 49.3 -> 48.8; 8192 x 2048 84.7 -> 83.7; glu act 2 mix 29.4 -> 28.6; norm: noise | bit-exact (all y and out hashes equal); about 110 cycles less a chunk for the 2nd and later panels of a launch. REVERTED (user, 2026-11-19): gain too small for a DDR-bound op; the kernel stays as before |
+| 11-19 | FIX: W and y as circuits | design: W of rows 1..3 and the y of 11 cores are circuit flows (were packet flows); the y BD of these cores sends data only. Host: the W BD has a packet only on row `SHIM_X`. Kernel: no change | norm 8192 + 4096: 122.5 -> 122.2 us (noise); y and out hashes equal for `mvm` and `mvm_glu` | not a speed change: it removes the arbiter deadlock (section 7) |
+
 - Other shapes of the 11-11 and 11-12 rows, us. y token only: 2048 x 4096 50.8 -> 49.9; 8192 x 2048 91.0 -> 89.0;
   24576 x 2048 242.8 -> 243.6 (noise). Packed RTP word: 8192 x 2048 92.1 -> 90.2. y BD after W: 2048 x 2048 29.8 -> 29.0;
   8192 x 2048 89.9 -> 88.1; 24576 x 2048 244.1 -> 242.4. In an idle column the uC does nothing (-2.3 us in the probe).
@@ -145,6 +148,7 @@ Measured 2026-11-12 in place (interleaved A/B, 1 cold + 100 reruns, machine load
 | RTP read after the x lock intrinsic in the kernel (11-11) | each call hangs: Peano moved the read before the lock | A lock intrinsic orders only its own pointer. |
 | `wait_x()` (noinline + sched barrier) in the kernel | correct, but the `make trace` analysis stops | Do not wait in the kernel after `trace_sync0`. |
 | AXI hints on the W, x, y BDs (22 variants, 11-09) | all within 0.5 % | Do not add them. |
+| Bundled sequence on one uC (11-18): the BD writes of all columns of a round in one block, fewer token waits | random hangs (`wait_tcts` on shim_s2mm_0 of tile 2_0 and 0_0, "eof" timeouts) in cold and rerun launches, also at 256 x 2048; norm mode threw out_of_range. Where it passed: 256 x 2048 13.9-14.1 -> 13.4-13.6; 2048 x 2048 30.4-32.1 -> 30.4-30.7 | Reverted (`mvm_seq.hpp` = HEAD). Gain at most 0.5 us; not worth a new hang. |
 
 ## 6. Open items
 
@@ -159,6 +163,19 @@ Measured 2026-11-12 in place (interleaved A/B, 1 cold + 100 reruns, machine load
 
 ## 7. Known faults and limits
 
+- FIXED 2026-11-19 (variant C, user). Decode hang on Windows (17 dumps; `HWSCH_FAILURE` / `ERT_CMD_STATE_TIMEOUT`).
+  Cause shown on Linux: x and the W of row 3 were packet flows on one arbiter of the mem tile (512b arbiter 1). A W packet
+  holds the arbiter until core 3 reads W; core 3 reads W only after x is complete; the last x packet needs the arbiter.
+  Proof (HW): a forced push order (W of row 3 before the last x BD) hung the first call of `mvm` and `mvm_glu`, with the
+  register state of the Windows dumps (shim MM2S `08080012 10080012 00080012 08080012`, core PC 0x13c). The normal order
+  ran 6.56 million calls clean on Linux. Not shown: that Windows gets this order by timing. The "Bundled sequence on one
+  uC (11-18)" hang (a changed push order) fits the same fault.
+  Fix: a packet flow only where one DMA channel sends two streams (x then W of row `SHIM_X`; y and `[x | h']` of core 0_0).
+  Arbiters with 2 or more data flows: 15 -> 3 (x with W of row 0 only, in series from one channel).
+  Test (HW, private build equal to the product: MLIR, routes and package files byte-equal): 8 cells x 120 s, 10.2 million
+  calls (`mvm` and `mvm_glu`; eng, norm, mix, warm), 0 hangs, 0 wrong outputs; the forced order passes (3 cells x 20 s).
+  Product: `make test` 6 PASS, `make -C gdn_decode test` PASS, the forced order passes (3 cells x 20 s), 2 cells x 30 s clean. `priority_route` does not help (it adds shared arbiters).
+  NOT run: `make trace` (its Python sequence changed), Windows. Lab: `<work>/r2/win_hang/NOTES.md`.
 - FIXED 2026-11-17 (option B, user). `[x | h']` leaves core 0_0 through its y DMA (MM2S 0) in Y_LEN pieces with id `PKT_XH`;
   the kernel writes the packet header word in front of y (`Y_HDR_IDX`), the BD sends header + data and sets TLAST.
   Routes: 79 connects, no data id on Switch32 (`tools/check_route32.py`, replaces the op.mk grep). HW: `make test` 6 PASS,
@@ -185,8 +202,9 @@ Measured 2026-11-12 in place (interleaved A/B, 1 cold + 100 reruns, machine load
   header (AIE4 spec 3.4.2.3.1 p.97, 3.6.7 p.157; HW run, old / fixed package interleaved: 3 of 3 wrong / 0 of 3 wrong).
   mvm alone was always right, a second mvm call was right, and 2 ms of idle time before the call hid the fault.
   Test: `gdn_decode/host/test_gdn_then_mvm.cpp` (`make -C gdn_decode test`).
-- Hazard (rule for the program that runs BEFORE mvm). mvm takes packets on mem tile S2MM 0, 1, 4, 5 (W), 2, 3, 6, 7 (y)
-  and shim 0 S2MM 1 (`[x | h']`). A program that sends a circuit stream from a core (`put_ms`) to one of these ports
+- Hazard (rule for the program that runs BEFORE mvm). mvm took packets on mem tile S2MM 0, 1, 4, 5 (W), 2, 3, 6, 7 (y)
+  and shim 0 S2MM 1 (`[x | h']`). Since 2026-11-19 only mem tile S2MM 0 (W of row 0), S2MM 2 of column 0 (y of core 0_0)
+  and shim 0 S2MM 1 take packets; the other ports are circuits (the rule is not tested again for them). A program that sends a circuit stream from a core (`put_ms`) to one of these ports
   must put TLAST on its last word. Programs that do not (2026-11-12, not in the engine, not tested with mvm):
   `rms_add_s` (shim S2MM 0 / 1; removed, git history: `01b1d046a^`, `qwen3_6_moe_launch/deprecated/rms_add/`). `gdn_decode` (mem tile S2MM 2, 3, 6, 7; the op that was
   `gdn_decode_qk_1` until 2026-11-12) and `attn_fused_r` (core to core) have TLAST; `gdn_decode/host/test_gdn_then_mvm.cpp` tests the first.

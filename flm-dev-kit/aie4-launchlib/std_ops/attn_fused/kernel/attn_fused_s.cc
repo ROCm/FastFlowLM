@@ -207,16 +207,20 @@ extern "C" void afs_attn(int32_t *param, bfloat16 *hdr, bfloat16 *kv0, bfloat16 
   if (acc != ym && sub != 0) // the last group is not full
     merge_partial_x(ym, ym, ym + Y_M, ym + Y_L, y);
 
-  if (!first) {
+  // Unit u has blocks iff u < blocks, so all units above an empty unit are empty too. An empty partial adds
+  // nothing: an empty unit sends nothing and its next unit takes nothing (no DMA stays in flight).
+  if (!first && unit + 1 < blocks) {
     acquire_greater_equal(py, py_full, 1);
     merge_partial_x(ym, ym, ym + Y_M, ym + Y_L, py);
   }
+  if (!last && n > 0)
+    release(ym, o_full, 1);
   if (last) {
     if constexpr (HAS_GATE)
       gate_out_x(o, ym, ym + Y_L);
     else
       scale_out_x(o, ym, ym + Y_L);
+    release(hdr, o_full, 1);
   }
-  release(last ? (void *)hdr : (void *)ym, o_full, 1);
   trace_sync1();
 }

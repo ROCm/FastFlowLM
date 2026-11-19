@@ -251,3 +251,43 @@ The engine already calls `attn_fused_s::metadata(kv_rows, pos, qkv, norm, k, v, 
   `../redesign/notes_archive_2026-11-12/attn_fused_NOTES.md` (the full old log: audit, lineage, review).
 - There is no prototype. The block math is `kernel/attn_core.hpp` (a copy of the file of the op `attn`, 2026-11-12; the op
   went to `../deprecated/attn/`, now removed); the tails (merge, sigmoid, gated output) are in `kernel/attn_core_x.hpp`.
+
+## 10. Speed pass 2026-11-18 (single-uC sequence)
+
+Lab: `<work>/r2/dec_attn/` (scripts `ab.sh`, `summ.py`, `hbuild.sh`; variants in `v/`, sources in `src/`).
+Method: warm calls, `--calls 100 --reps 5`, variants in turn under `flock /tmp/iron_npu.lock`, median [min-max] over rounds.
+
+Baseline (sources at the start of the pass, single uC, us): pos 0 24.0 [23.9-24.0]; 63 23.9; 64 25.8; 127 24.6;
+128 27.1 [25.1-27.1]; 256 31.1 [28.7-31.1]; 1000 39.6 [35.9-39.6]; 4000 82.2; 30000 488.5 [485.1-488.5]. All PASS.
+The single-uC sequence costs about 2.2 us at pos 0 (21.8 with one uC a column, 2026-11-14).
+
+| step | change | result (us, base -> variant, same runs) | verdict |
+|---|---|---|---|
+| S1 | sequence order: headers of all columns, then all K / V BDs, then the RTP, then the LEN waits | pos 0 24.0 -> 24.0; 64 25.8 -> 25.9; 128 26.8 -> 27.0; 1000 39.3 -> 39.4; 4000 82.1 -> 82.2 | no gain |
+| S2 | S1 + one uC DMA chain (DES_SYNC) for all header BDs + their pushes in one bundle; one for all K / V + row BDs; LEN copy + pushes in one bundle; BDW copy + row pushes in one bundle | pos 0 23.9 -> 23.9; 64 25.8 -> 25.8; 128 25.1 -> 25.0; 1000 36.2 -> 35.9; 4000 84.0 -> 84.2; same bits | no gain |
+| P1-P4 | probe: S2 + 10 extra uC DMA jobs (about 1.8 us of uC time) at the start, after the BDs, before the BDW wait, before the final waits | pos 0: 24.0 / 23.9 / 24.0 / 23.9 (S2 24.1); 128 and 1000: equal within noise | the uC is NOT on the critical path at any point |
+
+So the uC work of the op sequence is hidden. The time goes in the launch part (reset, load, core start) and the cores.
+
+Kernel steps (3 rounds, median us, base / variant):
+
+| step | change | result | verdict |
+|---|---|---|---|
+| K1 | `zero_stale_v` unrolled (no per-row branch) | 0: 23.8/23.9; 64: 25.7/25.0; 128: 26.5/26.1; 4000: 82.1/81.3; same bits | keep |
+| K2 | K1 + skip the partial-y chain hop when the upstream unit has no block (`recv = unit+1 < blocks`), send only when n > 0 | 0: 23.8/23.9; 64: 25.7/24.8; 127: 24.5/24.3; 128: 26.5/25.9; 4000: 82.1/81.1 | keep |
+| K3 | K2 + partial y sent in pieces (y, then m / l) so the merge starts early; more BDs and locks | k2 / k3: 0: 23.8/24.0; 64: 24.7/25.3; 128: 25.5/26.1; 256: 29.4/30.1; 1000: 39.3/40.6; 4000: 81.2/82.8; PM 14688 B | rejected: slower everywhere |
+| Q1 | probe: unit 0 skips `sigmoid_gate_x` (1687 cycles; wrong output) | 0: 23.9/23.9; 63: 23.9/23.8; 64: 25.3/25.2; 127: 24.7/24.7 | the sigmoid is off the critical path; moving it to unit 1 (plan G1) cannot pay, not built further |
+
+| Z1 | probe: +2 KB dead code a core (bank 34720 -> 39840 words, +20 KB; PM 15936 B) | k2 / z1, 5 rounds: 0: 23.9/24.0; 63: 23.9/24.0; 1000: 36.7/37.6 (noise 35.2-38.0) | PM load is about 5 ns/KB (whole bank about 0.7 us): a smaller PM image cannot pay |
+| F1 | probe: no `norm_rope`, no sigmoid, no `gate_out_x` on any core (wrong output) | k2 / f1, 3 rounds: 0: 24.0/23.8; 63: 23.9/23.8; 64: 24.8/24.1 | core work outside the block math holds only about 0.2 us at pos 0 |
+
+K2 bits: same at pos 0, 63, 256, 1000, 4000. They change where a unit has no block (64, 127, 128, 255; rel L2 at 128
+3.61e-3 -> 3.63e-3, at 127 3.71e-3 -> 3.70e-3, cos >= 0.9999925 everywhere): the old path merged an empty partial
+(y*1 + 0), and AIE4 fp32 mul/mac is not IEEE-exact, so that merge was not an identity. The new result skips it.
+
+Summary of the pass (2026-11-18): K1 + K2 kept. Pos 0 stays at 23.8-24.0 us; 64: 25.8 -> 24.8; 128: 27.1 -> 25.9;
+4000: 82.2 -> 81.1. Pos 0 is bound by the launch (reset, PM load, core start) and the DMA, not by the uC sequence
+(P1-P4) and not by core compute (F1, Q1). 21.8 us at pos 0 needs one uC a column or a faster launchlib (out of the op).
+Final checks on K2: `make test` PASS 3x (21/21), 20 cold runs PASS with no hang, `make trace` and `make dataflow` OK.
+Trace pos 256 (K2): unit 0 waits 8035 cycles on the partial y lock; the merge itself is 326 cycles. qk / fv do not wait.
+

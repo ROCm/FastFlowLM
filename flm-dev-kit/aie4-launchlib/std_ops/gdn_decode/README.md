@@ -34,9 +34,9 @@ mem MM2S 4 / 9 (pair 0 / 1) --> shim S2MM 0 / 1: per round S' of the 2 heads of 
       when all tails are in: y, the q|k state (even core), the v state (both cores)
 ```
 
-One shim BD a part for all rounds of a column (17 inputs + 8 outputs = 25 a column, 75 a launch), all queued at
-the start; the sequence waits only on the 2 output tokens of each column. A column's actions run on its own uC
-(`seq.uc(per_column)`: the tokens of shim c go to its own controller). The core never waits for its output: S' goes
+One shim BD a part for all rounds of a column (13 inputs + 8 outputs = 21 a column, 63 a launch), all queued at
+the start; the sequence waits only on the 2 output tokens of each column. All actions run on uC 0 (no `seq.uc()`):
+the tokens of all shims go to the controller of column 0. The core never waits for its output: S' goes
 into a mem tile buffer (3 MiB; the op uses ~1.7 MB a column). The q|k and v areas have 4 readers (the 4 cores); the
 design header explains why a reader cannot take the token of a slower reader (the S BD is the first of a reader's launch).
 The last stream word of a launch has TLAST (`put_last_word`): the next program needs it (NOTES.md section 7).

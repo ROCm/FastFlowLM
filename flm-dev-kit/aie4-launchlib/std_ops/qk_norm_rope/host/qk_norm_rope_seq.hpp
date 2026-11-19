@@ -52,9 +52,13 @@
 #include "qk_norm_rope_params.hpp"
 
 #include <algorithm>
+#include <array>
 #include <format>
+#include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -63,6 +67,102 @@ namespace qk_norm_rope {
 
 using npu_utils::dma_dir;
 using npu_utils::shim_channel;
+
+/// Fewer uC actions a launch (decode time): the RTP words and the BD words go in one uC DMA chain, then the
+/// pushes go as uC DMA copies to the queue registers, one chain for each push rank (rank r: the r-th push of
+/// a channel; a chain has no order, a WRITE_32 ends it). A BD with a token is pushed last on its channel.
+/// launch::detail::memcpy_bd_words is not launchlib API: check it after a launchlib change.
+class BdBatch {
+public:
+  explicit BdBatch(npu_utils::npu_sequence &seq) : seq_(seq) {}
+  void write(uint32_t addr, uint32_t value) { words_.push_back(cert::DmaSyncCopy{addr, {value}}); }
+  void copy(npu_utils::shim_channel ch, uint32_t bd, Dtype type, const Bind &b, uint32_t offset,
+            std::array<uint32_t, 4> sizes, std::array<uint32_t, 4> strides, bool token = false, bool push = true) {
+    bds_.push_back({.metadata = ch, .bd_id = bd, .mem = {b.arg, type.bytes},
+                    .offsets = {0, 0, 0, 0, element_at(b, type) + offset},
+                    .sizes = {1, sizes[0], sizes[1], sizes[2], sizes[3]},
+                    .strides = {0, strides[0], strides[1], strides[2], strides[3]}, .issue_token = token, .push = push});
+  }
+  void linear(npu_utils::shim_channel ch, uint32_t bd, Dtype type, const Bind &b, uint32_t offset, uint32_t count,
+              bool token = false, bool push = true) {
+    copy(ch, bd, type, b, offset, {1, 1, 1, count}, {0, 0, 0, 1}, token, push);
+  }
+  /// Write all words and BDs, then the `mid` ops (in the same uC job), then push. The ELF counts its buffers
+  /// from the plain BD writes (largest + 1): the BD of the largest buffer is a plain npu_dma_memcpy_nd.
+  void emit(const std::vector<npu_utils::uc_op> &mid = {}) {
+    for (const auto &a : words_)
+      add(a);
+    if (!bds_.empty()) {
+      size_t keep = 0;
+      for (size_t i = 1; i < bds_.size(); ++i)
+        if (bds_[i].mem.index > bds_[keep].mem.index)
+          keep = i;
+      launch::Memcpy m = bds_[keep];
+      m.push = m.issue_token = false;
+      seq_.npu_dma_memcpy_nd(m);
+      for (size_t i = 0; i < bds_.size(); ++i) {
+        if (i == keep)
+          continue;
+        m = bds_[i];
+        m.mem.index += npu_utils::detail::kFirstBufferArg;
+        const auto w = launch::detail::memcpy_bd_words(m);
+        add(cert::DmaSyncCopy{seq_.shim_bd_addr(m.metadata, m.bd_id), {w.begin(), w.end()}, m.mem.index});
+      }
+    }
+    if (!mid.empty()) { // $r0..$r7 live in one uC job: mid is not split
+      if (bytes_ + 12 * mid.size() > 7000)
+        flush();
+      ops_.insert(ops_.end(), mid.begin(), mid.end()), bytes_ += 12 * mid.size(), chain_ = 0;
+    }
+    std::map<std::tuple<int, int, int>, size_t> rank;
+    std::set<std::tuple<int, int, int>> done; // the channels with a token push
+    std::vector<std::vector<std::pair<uint32_t, uint32_t>>> by_rank;
+    for (const auto &m : bds_) {
+      if (!m.push)
+        continue;
+      const std::tuple<int, int, int> key{m.metadata.col, (int)m.metadata.dir, m.metadata.channel};
+      if (done.count(key))
+        throw std::logic_error("BdBatch: a push after the token push of its channel");
+      if (m.issue_token) {
+        done.insert(key);
+        continue;
+      }
+      const size_t r = rank[key]++;
+      if (by_rank.size() <= r)
+        by_rank.resize(r + 1);
+      by_rank[r].push_back({launch::ShimTile(m.metadata.col).chan(m.metadata.dir, m.metadata.channel).queue,
+                            (m.bd_id & 0xf) | m.repeat_count << 16});
+    }
+    for (const auto &v : by_rank)
+      for (size_t j = 0; j < v.size(); ++j)
+        add(j ? npu_utils::uc_op{cert::DmaSyncCopy{v[j].first, {v[j].second}}}
+              : npu_utils::uc_op{cert::Write32{v[j].first, v[j].second}});
+    flush();
+    for (const auto &m : bds_)
+      if (m.push && m.issue_token)
+        seq_.npu_push_bd(m.metadata, m.bd_id, true, m.repeat_count);
+    words_.clear(), bds_.clear();
+  }
+
+private:
+  // One npu_uc_bundle holds one page and at most 64 BDs a DES_SYNC: a full bundle goes out (cert/writer.hpp).
+  void add(const npu_utils::uc_op &a) {
+    const cert::DmaSyncCopy *c = std::get_if<cert::DmaSyncCopy>(&a);
+    const size_t b = c ? 4 + 16 + 4 * c->words.size() + (c->patch_arg ? 8 : 0) : 16;
+    if (bytes_ + b > 7000 || (c && chain_ == 64))
+      flush();
+    ops_.push_back(a), bytes_ += b, chain_ = c ? chain_ + 1 : 0;
+  }
+  void flush() {
+    if (!ops_.empty())
+      seq_.npu_uc_bundle(ops_);
+    ops_.clear(), bytes_ = 0, chain_ = 0;
+  }
+  npu_utils::npu_sequence &seq_;
+  std::vector<npu_utils::uc_op> words_, ops_;
+  std::vector<launch::Memcpy> bds_;
+  size_t bytes_ = 0, chain_ = 0;
+};
 
 /// The columns of a launch of L rows: one for a short L (each more column costs BD writes on the one uC), else RUN_COLS.
 /// cols > 0 sets it (tests).
@@ -100,13 +200,16 @@ inline void sequence_pass(npu_utils::npu_sequence &seq, int Lp, int p0, int cols
 
   // All actions run on uC 0: the tokens of all shims go to the controller of column 0 (iron/
   // qk_norm_rope_design.py). The waits for the tokens come after the work of all columns.
+  // Steps 1 and 2 of all columns are one BdBatch: the BD and RTP words in one uC DMA chain, the base words
+  // (step 1) after it in the same uC job, then the pushes (step 2).
+  BdBatch batch(seq);
+  std::vector<npu_utils::uc_op> base; // step 1 of each column: its reads, then its writes
   for (int c = 0; c < COLS; ++c) {
     // r0 is the first row of the column in the whole call (p0 + its row in the pass): the k core adds it to pos
     const uint32_t n = col_rows(Lp, c, cols), r0 = (uint32_t)p0 + col_row0(Lp, c, cols);
     if (!n)
       continue;
-    const std::string tag = std::format("_{}_{}", c, K_CORE);
-    const std::string rtp = RTP_BUF_NAME + tag, bdw = BDW_BUF_NAME + tag;
+    const std::string rtp = RTP_BUF_NAME + std::format("_{}_{}", c, K_CORE);
 
     // 1. The BDs that depend on pos, not pushed. They start at the first row of the column. They
     //    have the base addresses of the tensors (XRT patches them): the controller copies these
@@ -122,104 +225,92 @@ inline void sequence_pass(npu_utils::npu_sequence &seq, int Lp, int p0, int cols
       regs += 2;
     };
     if (!rope_per_chunk) {
-      const uint32_t rope_at = element_at(rope, Dtype::bf16);
-      seq.npu_dma_memcpy_nd({.metadata = rope_ch(c), .bd_id = (uint32_t)BD_ROPE_Q,
-                             .mem = npu_utils::buffer_arg{rope.arg, Dtype::bf16.bytes},
-                             .offsets = {0, 0, 0, 0, rope_at}, .sizes = {1, 1, 1, 1, n * ROPE_DIM},
-                             .strides = {0, 0, 0, 0, 1}, .push = false});
+      batch.linear(rope_ch(c), BD_ROPE_Q, Dtype::bf16, rope, 0, n * ROPE_DIM, false, false);
       // the k rows use the rope row of each row once for each k head: stride 0 over the heads
-      seq.npu_dma_memcpy_nd({.metadata = ropek_ch(c), .bd_id = (uint32_t)BD_ROPE_K,
-                             .mem = npu_utils::buffer_arg{rope.arg, Dtype::bf16.bytes},
-                             .offsets = {0, 0, 0, 0, rope_at}, .sizes = {1, 1, KV_HEADS, n, ROPE_DIM},
-                             .strides = {0, 0, 0, ROPE_DIM, 1}, .push = false});
+      batch.copy(ropek_ch(c), BD_ROPE_K, Dtype::bf16, rope, 0, {1, KV_HEADS, n, ROPE_DIM}, {0, 0, ROPE_DIM, 1}, false,
+                 false);
       base_words(rope_ch(c), BD_ROPE_Q, RTP_IDX_ROPE_BD);
     }
     for (uint32_t j = 0; j < out_bds; ++j) {
       const Bind &t = j < out_bds / 2 ? k : v;
       const uint32_t head = one_bd ? 0 : j % KV_HEADS; // one BD: the heads are its dimension 2
-      seq.npu_dma_memcpy_nd({.metadata = out_ch(c), .bd_id = BD_OUT + out_step * j,
-                             .mem = npu_utils::buffer_arg{t.arg, Dtype::bf16.bytes},
-                             .offsets = {0, 0, 0, 0, element_at(t, Dtype::bf16) + head * head_rows},
-                             .sizes = {1, 1, one_bd ? (uint32_t)KV_HEADS : 1u, one_bd ? n : 1u,
-                                       one_bd ? (uint32_t)HEAD_DIM : n * HEAD_DIM},
-                             .strides = {0, 0, one_bd ? head_rows : 0u, one_bd ? (uint32_t)HEAD_DIM : 0u, 1},
-                             .issue_token = false, .push = false});
+      batch.copy(out_ch(c), BD_OUT + out_step * j, Dtype::bf16, t, head * head_rows,
+                 {1, one_bd ? (uint32_t)KV_HEADS : 1u, one_bd ? n : 1u, one_bd ? (uint32_t)HEAD_DIM : n * HEAD_DIM},
+                 {0, one_bd ? head_rows : 0u, one_bd ? (uint32_t)HEAD_DIM : 0u, 1}, false, false);
     }
     base_words(out_ch(c), BD_OUT, RTP_IDX_K_BD);
     base_words(out_ch(c), BD_OUT + KV_HEADS, RTP_IDX_V_BD);
-    reads.insert(reads.end(), writes.begin(), writes.end());
-    seq.npu_uc_bundle(reads); // before the first push: the k core reads these words when its header comes
+    base.insert(base.end(), reads.begin(), reads.end());
+    base.insert(base.end(), writes.begin(), writes.end());
 
     // 2. The RTP words of the cores, before the first push: a core reads them when its header is
     //    there (no RTP lock). The k header: [pos param | pad: the end of q_norm | k_norm]; the k
     //    core writes the addresses of the BDs. The q header: each piece of q_norm Q_CORES times
     //    (the mem tile deals the items to the q cores in turn). The static transfers follow: with
     //    a rope table of the call, its rope rows too (the rows r0 .. of the table, no patch).
-    //    The RTP words of the column are one uC DMA chain.
-    std::vector<npu_utils::uc_write32> words;
     for (int r = 0; r < Q_CORES; ++r)
-      words.push_back({seq.buffer_addr(std::format("{}_{}_{}", RTP_BUF_NAME, c, r), RTP_IDX_ROW_COUNT), n});
-    words.push_back({seq.buffer_addr(rtp, RTP_IDX_ROW_COUNT), n});
-    words.push_back({seq.buffer_addr(rtp, RTP_IDX_KV_ROWS), (uint32_t)kv_rows});
-    words.push_back({seq.buffer_addr(rtp, RTP_IDX_ROW0), r0});
-    seq.npu_write32_chain(words);
-    shim_linear(seq, ropek_ch(c), BD_PARAM, Dtype::i32, pos, 0, PARAM_LEN);
-    shim_linear(seq, ropek_ch(c), BD_K_NORM, Dtype::bf16, norm, HEAD_DIM - K_HDR_PAD_LEN, K_HDR_PAD_LEN + HEAD_DIM);
+      batch.write(seq.buffer_addr(std::format("{}_{}_{}", RTP_BUF_NAME, c, r), RTP_IDX_ROW_COUNT), n);
+    batch.write(seq.buffer_addr(rtp, RTP_IDX_ROW_COUNT), n);
+    batch.write(seq.buffer_addr(rtp, RTP_IDX_KV_ROWS), (uint32_t)kv_rows);
+    batch.write(seq.buffer_addr(rtp, RTP_IDX_ROW0), r0);
+    batch.linear(ropek_ch(c), BD_PARAM, Dtype::i32, pos, 0, PARAM_LEN);
+    batch.linear(ropek_ch(c), BD_K_NORM, Dtype::bf16, norm, HEAD_DIM - K_HDR_PAD_LEN, K_HDR_PAD_LEN + HEAD_DIM);
     // The k heads, then the v heads: n rows of one head, head by head
-    shim_copy(seq, {c, dma_dir::mm2s, SHIM_MM2S_K}, BD_KV, Dtype::bf16, qkv, r0 * ROW + K_AT,
-              {1, 2 * KV_HEADS, n, HEAD_DIM}, {0, HEAD_DIM, ROW, 1});
-    shim_copy(seq, rope_ch(c), BD_Q_NORM, Dtype::bf16, norm, 0, {1, W_PIECES, Q_CORES, ROPE_DIM}, {0, ROPE_DIM, 0, 1});
-    shim_copy(seq, {c, dma_dir::mm2s, SHIM_MM2S_Q}, BD_Q, Dtype::bf16, qkv, r0 * ROW, {1, 1, n, Q_LEN},
-              {0, 0, ROW, 1});
+    batch.copy({c, dma_dir::mm2s, SHIM_MM2S_K}, BD_KV, Dtype::bf16, qkv, r0 * ROW + K_AT, {1, 2 * KV_HEADS, n, HEAD_DIM},
+               {0, HEAD_DIM, ROW, 1});
+    batch.copy(rope_ch(c), BD_Q_NORM, Dtype::bf16, norm, 0, {1, W_PIECES, Q_CORES, ROPE_DIM}, {0, ROPE_DIM, 0, 1});
+    batch.copy({c, dma_dir::mm2s, SHIM_MM2S_Q}, BD_Q, Dtype::bf16, qkv, r0 * ROW, {1, 1, n, Q_LEN}, {0, 0, ROW, 1});
     if (rope_per_chunk) {
-      shim_linear(seq, rope_ch(c), BD_ROPE_Q, Dtype::bf16, rope, r0 * ROPE_DIM, n * ROPE_DIM);
-      shim_copy(seq, ropek_ch(c), BD_ROPE_K, Dtype::bf16, rope, r0 * ROPE_DIM, {1, KV_HEADS, n, ROPE_DIM},
-                {0, 0, ROPE_DIM, 1});
+      batch.linear(rope_ch(c), BD_ROPE_Q, Dtype::bf16, rope, r0 * ROPE_DIM, n * ROPE_DIM);
+      batch.copy(ropek_ch(c), BD_ROPE_K, Dtype::bf16, rope, r0 * ROPE_DIM, {1, KV_HEADS, n, ROPE_DIM},
+                 {0, 0, ROPE_DIM, 1});
     }
-    shim_linear(seq, {c, dma_dir::s2mm, SHIM_S2MM_Q}, BD_Q_OUT, Dtype::bf16, q, r0 * Q_LEN, n * Q_LEN, true);
+    batch.linear({c, dma_dir::s2mm, SHIM_S2MM_Q}, BD_Q_OUT, Dtype::bf16, q, r0 * Q_LEN, n * Q_LEN, true);
   }
+  batch.emit(base); // the base words before the first push: the k core reads them when its header comes
   // 3. The addresses of the k core into the BDs (Bundles of at most 8 words: $r0..$r7), then push the BDs. After steps 1-2
   //    of all columns: the single uC waits here for the k core of a column, the other columns already run.
+  //    The pushes without a token are WRITE_32 in the same Bundle; the rope BDs go first (the cores need them first).
   for (int c = 0; c < COLS; ++c) {
     if (!col_rows(Lp, c, cols))
       continue;
     const std::string tag = std::format("_{}_{}", c, K_CORE), bdw = BDW_BUF_NAME + tag;
     seq.lock_acquire(BDW_LOCK_NAME + tag, 1);
-    std::vector<npu_utils::uc_op> ops;
+    std::vector<npu_utils::uc_op> rd, wr;
     uint32_t regs = 0;
     auto flush = [&] {
-      std::vector<npu_utils::uc_op> rd, wr;
-      for (const auto &op : ops)
-        (std::holds_alternative<uc_read32>(op) ? rd : wr).push_back(op);
       rd.insert(rd.end(), wr.begin(), wr.end());
       if (!rd.empty())
         seq.npu_uc_bundle(rd);
-      ops.clear();
-      regs = 0;
+      rd.clear(), wr.clear(), regs = 0;
     };
     // BD words 0, 1 of a shim BD: from the words at `src` (the BDW buffer)
     auto copy_words = [&](uint32_t src, const std::vector<std::pair<shim_channel, uint32_t>> &to) {
       if (regs + 2 > 8)
         flush();
-      ops.push_back(uc_read32{regs, src});
-      ops.push_back(uc_read32{regs + 1, src + 4});
+      rd.push_back(uc_read32{regs, src});
+      rd.push_back(uc_read32{regs + 1, src + 4});
       for (const auto &[ch, bd] : to) {
-        ops.push_back(uc_write32_d{npu_sequence::shim_bd_addr(ch, bd, 0), regs});
-        ops.push_back(uc_write32_d{npu_sequence::shim_bd_addr(ch, bd, 0) + 4, regs + 1});
+        wr.push_back(uc_write32_d{npu_sequence::shim_bd_addr(ch, bd, 0), regs});
+        wr.push_back(uc_write32_d{npu_sequence::shim_bd_addr(ch, bd, 0) + 4, regs + 1});
       }
       regs += 2;
     };
-    if (!rope_per_chunk)
-      copy_words(seq.buffer_addr(bdw, BDW_IDX_ROPE, 2), {{rope_ch(c), (uint32_t)BD_ROPE_Q}, {ropek_ch(c), (uint32_t)BD_ROPE_K}});
-    for (uint32_t j = 0; j < out_bds; ++j)
-      copy_words(seq.buffer_addr(bdw, BDW_IDX_OUT + 2 * out_step * j, 2), {{out_ch(c), BD_OUT + out_step * j}});
-    flush();
+    auto push = [&](shim_channel ch, uint32_t bd) {
+      wr.push_back(npu_utils::uc_write32{launch::ShimTile(ch.col).chan(ch.dir, ch.channel).queue, bd & 0xf});
+    };
     if (!rope_per_chunk) {
-      seq.npu_push_bd(rope_ch(c), BD_ROPE_Q);
-      seq.npu_push_bd(ropek_ch(c), BD_ROPE_K);
+      copy_words(seq.buffer_addr(bdw, BDW_IDX_ROPE, 2), {{rope_ch(c), (uint32_t)BD_ROPE_Q}, {ropek_ch(c), (uint32_t)BD_ROPE_K}});
+      push(rope_ch(c), BD_ROPE_Q);
+      push(ropek_ch(c), BD_ROPE_K);
     }
-    for (uint32_t j = 0; j < out_bds; ++j)
-      seq.npu_push_bd(out_ch(c), BD_OUT + out_step * j, j == out_bds - 1);
+    for (uint32_t j = 0; j < out_bds; ++j) {
+      copy_words(seq.buffer_addr(bdw, BDW_IDX_OUT + 2 * out_step * j, 2), {{out_ch(c), BD_OUT + out_step * j}});
+      if (j + 1 < out_bds)
+        push(out_ch(c), BD_OUT + out_step * j);
+    }
+    flush();
+    seq.npu_push_bd(out_ch(c), BD_OUT + out_step * (out_bds - 1), true);
   }
   for (int c = 0; c < COLS; ++c)
     if (col_rows(Lp, c, cols)) {

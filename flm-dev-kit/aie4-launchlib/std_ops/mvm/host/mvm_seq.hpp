@@ -153,9 +153,11 @@ namespace mvm
 				{
 					const int q = c * ROWS + r;
 					const npu_utils::shim_channel w_ch{c, dma_dir::mm2s, r};
-					// One panel: one packet PKT_W[r] to the mem tile, which sends it on to core r. No token.
+					// One panel to the mem tile, which sends it on to core r. No token. Row SHIM_X: one packet
+					// PKT_W[r] (W follows x on that channel). Each other row is a circuit (mvm_design.py).
 					shim_copy(seq, w_ch, SHIM_BD_W[r] + w_bd_ping_pong[q], Dtype::i32, seg.w,
-							  (segment_round * ROWS + r) * w_len, {1, 1, 1, w_len}, {0, 0, 0, 1}, false, PKT_W[r]);
+							  (segment_round * ROWS + r) * w_len, {1, 1, 1, w_len}, {0, 0, 0, 1}, false,
+							  r == SHIM_X ? PKT_W[r] : -1);
 					w_bd_ping_pong[q] = (w_bd_ping_pong[q] + 1) % SHIM_BD_DEPTH;
 				}
 				// Receive this round of y (ROWS panels of y values).

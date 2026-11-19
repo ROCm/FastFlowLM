@@ -19,7 +19,7 @@ Last code change: 2026-11-12, the op took the name `gdn_decode` (it was `gdn_dec
 
 | program | use it for | design in one line | state |
 |---|---|---|---|
-| `gdn_decode` | 12 to 48 v heads (QK_REP = 2) | inputs once through the mem tile; asm phase B; S' write-behind; one uC a column | main (in the engine) |
+| `gdn_decode` | 12 to 48 v heads (QK_REP = 2) | inputs once through the mem tile; asm phase B; S' write-behind; all on uC 0 | main (in the engine) |
 
 Program memory: 9024 B of 16128 B.
 
@@ -81,6 +81,10 @@ Measured 2026-11-09 (`make test`, quiet machine). Model = 11.6 us + bytes / 137 
   The hot loops are at their slot bound (14.1 of 14 and 16.0 of 16 cycles a trip).
 - The output MM2S of a pair sees back-pressure from the shim: the DDR write path paces the output, not the core.
 - Engine: a warm call costs about 6.3 us more than a rerun (53.2 against 46.9 us). The engine does not use `rerun` in decode.
+- Single uC (2026-11-19, load from a second agent): 49.8-51.0 us rerun, 55.4-56.8 warm (A/B baseline, 4 rounds x 5 runs).
+  Cold trace (column 0, pair 0): a round (one head a core) is 4177 cycles = 3.5 us at 1.2 GHz; 12 cores then need
+  ~440 GB/s, so the cores are 3-4x faster than the DDR. Column 0 ends 15 us after its first data; the other columns
+  share the DDR later. Time model: reads / 137 + writes / 108 GB/s = 36.5 us + 3.7 us launch; measured transfer ~46 us.
 
 ## 5. Tries that did not work
 
@@ -93,12 +97,17 @@ Measured 2026-11-09 (`make test`, quiet machine). Model = 11.6 us + bytes / 137 
 | Old test: chain started after the cold call | one step off; the S gate of 3e-3 hid it | Start the chain from the start state. Poison y before the timed run. |
 | Old op: input BD order shared rows, all `ab_w`, then S | 48.7 to 50.0 against 47.5 to 48.8 us | Send S early. |
 | Old op: a second (minor) uC a column | 48.3 to 50.3 against 47.6 to 49.1 us | One uC a column is enough. |
+| 11-19 single uC: all 62 BD writes in one uC DMA chain (60 a bundle), then the 63 pushes (in order / inputs first) | 53.3-54.6 / 54.2 against 49.8-51.0 us rerun; warm +3..+5 us | The first push waits for all writes: the DDR starts late. Write a BD just before its push. |
+| 11-19 single uC: one chain a column (21 BDs) or a (column, channel), then its pushes | 49.7-50.5 / 49.5-50.3 against 49.8-50.0 us | 0 (noise 1 us). The uC issue is not on the critical path. |
+| 11-19 single uC: per BD, inputs round-robin over the columns, then outputs | 50.7-52.6 against 49.8-50.6 us | Slower: the output BDs of column 0 are queued late. Keep the column order. |
 | Old op: guess "y is late in DDR when the launch ends" (fault of 11-12) | wrong: y was in DDR; an x from another buffer failed too | Look at the wrong output bits first. |
 
 ## 6. Open items
 
 1. No proven gap to the floor. A design change can win about 1 us at most (46.9 against the model 45.6 us).
-   Ideas not tried: S direct from the shim to cores 0 and 3; S slab by slab through the mem tile; two head input buffers.
+   Ideas not tried: S direct from the shim to cores 0 and 3; S slab by slab through the mem tile; two head input buffers;
+   one S read stream a column (256 KB of a round is contiguous) split in the mem tile, to test if fewer concurrent
+   DDR streams raise the mixed read/write rate (18 now).
 2. Engine: the warm cost (+6.5 us a call, 30 calls a token) is outside the op.
 3. Balance of the columns (12 / 12 / 8 heads at 32). No evidence of a gain.
 4. A CPU check of other head counts (the CPU reference has only the 35B constants; other shapes map head h to h % 32).

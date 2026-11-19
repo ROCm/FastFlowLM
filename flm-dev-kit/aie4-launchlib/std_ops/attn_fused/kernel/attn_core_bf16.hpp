@@ -249,16 +249,18 @@ static inline __attribute__((always_inline)) void insert_vt(const v64accfloat *t
 /// are [2 h][32 keys][32 d]. Image (dt, jh) has keys 32 jh .. 32 jh + 31.
 static __attribute__((noinline)) void zero_stale_v(bf16 *v, int v_lim) {
     const aie::vector<bf16, 32> zero = aie::zeros<bf16, 32>();
-    for (int i = 0; i < 2 * (HEAD_DIM / 64); i++) {
-        // The first stale key of this image, 0 .. 32.
-        int lim = v_lim - 32 * (i & 1);
+    // One key a trip: its 2 h rows in the HEAD_DIM / 64 images of its half jh (8 stores, no inner loop).
+    for (int jh = 0; jh < 2; jh++) {
+        int lim = v_lim - 32 * jh; // the first stale key of the half, 0 .. 32
         lim = lim < 0 ? 0 : (lim > 32 ? 32 : lim);
-        for (int h = 0; h < 2; h++) {
-            bf16 *row = image(v, i) + (h * 32 + lim) * 32;
-            for (int j = lim; j < 32; j++) {
-                aie::store_v(row, zero);
-                row += 32;
+        bf16 *row = image(v, jh) + lim * 32;
+        for (int j = lim; j < 32; j++) {
+#pragma unroll
+            for (int dt = 0; dt < HEAD_DIM / 64; dt++) {
+                aie::store_v(row + 2 * dt * IMAGE_ELEMS, zero);
+                aie::store_v(row + 2 * dt * IMAGE_ELEMS + 32 * 32, zero);
             }
+            row += 32;
         }
     }
 }

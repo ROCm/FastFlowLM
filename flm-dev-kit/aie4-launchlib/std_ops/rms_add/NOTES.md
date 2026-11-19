@@ -115,6 +115,7 @@ reference (all 23 cases of the test). The new build gives the same bits as the o
 | `rms_add_s` with a Peano C stream leaf (the removed program) | 1150 cycles a row; L 36 21.9 us | Peano does not pipeline stream loops (8.5 cycles a vector): use hand asm |
 | `rms_add_s` with a mem tile FIFO of 2 rows a stream | L 2048 398.3 against 393.9; L 1 6.1 against 5.9 us | a missing buffer was not the cause of the long-L time |
 | `rms_add_s`: 2 S2MM a column, on both AXI interfaces | L 2048 394 against 370 us of `rms_add` | the old `rms_add` out BD, not the channel count, held the write rate down (see the 2026-11-12 row) |
+| `BdBatch` sequence (2026-11-18; the class of `conv1d`: RTP + BD words in one uC DMA chain, pushes by rank) | A/B 2 rounds, same bits: L 1 10.8 -> 11.35, L 2048 311.5 -> 310.4 us. Reverted (copy: `<work>/r2/dec_small/rms_add_seq.batch.hpp`). | with few BDs the DMA-copy job costs more than it saves; L 1 is at the empty-launch floor (11.5-11.7 us no rerun) |
 | r on shim MM2S 2 (AXI interface 1) in `rms_add` | L 256 53.7-54.7 -> 52.8-54.6; L 2048 368-375 -> 367-377 us | the reads are not the bound |
 
 Refuted old rule: "shim MM2S 2 and 3 are 32 bit". They are 512 bit.

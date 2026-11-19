@@ -30,11 +30,18 @@ each round of its column. Per column:
 
   shim MM2S SHIM_X --(packet PKT_X, broadcast)--> core 0..3 S2MM CT_S2MM_X:
                   the x slot, one time a launch (all cores, also with 0 panels)
-  shim MM2S r --(packet PKT_W[r])--> mem S2MM MT_S2MM_W[r]: the W chunks of row r
+  shim MM2S r --> mem S2MM MT_S2MM_W[r]: the W chunks of row r
               into the 2 mem slots (ping-pong) --> mem MM2S MT_MM2S_W[r] --> core r
               S2MM CT_S2MM_W: the chunks into w0, w1, w0, ...
-  core r MM2S CT_MM2S_Y --(packet PKT_Y[r])--> mem S2MM MT_S2MM_Y[r] --> mem MM2S MT_MM2S_Y
+              (row SHIM_X: packet PKT_W[SHIM_X], behind x on that channel; each other row: a circuit)
+  core r MM2S CT_MM2S_Y --> mem S2MM MT_S2MM_Y[r] --> mem MM2S MT_MM2S_Y
                             (core by core, round by round) --> shim S2MM SHIM_Y
+              (core 0_0: packet PKT_Y[0], its port also sends [x | h']; each other core: a circuit)
+
+A packet flow is used only where one DMA channel sends two streams. A packet that
+stalls holds its switch arbiter, and W stalls until the core has x. With W of
+row 3 and x on one arbiter of the mem tile, each launch hung when the W packet
+came before the last x packet (HW 2026-11-19, mvm/NOTES.md section 7).
 
 Norm mode (K = D): the x slot has [h | r | norm w]. Each core makes x =
 rmsnorm(h + r) w and h' = h + r in its slot (the arithmetic of rms_add).
@@ -44,10 +51,11 @@ slot (a core tile has one DMA MM2S channel):
 
   core 0_0 MM2S CT_MM2S_Y --(packet PKT_XH)--> shim 0 S2MM SHIM_XH
 
-The kernel writes the packet header of each y slot (PKT_Y[r] or PKT_XH) in the
-word before the data (Y_HDR_IDX); the y BD has no packet of its own. y and
-[x | h'] of core 0_0 then leave on one port: the router needs only 4 south
-ports at core 0_0 (with a separate XH port it put a y on the 32-bit network).
+The kernel writes a packet header (PKT_Y[r] or PKT_XH) in the word before the
+data of the y slot (Y_HDR_IDX). The y BD of core 0_0 sends header + data (the
+BD has no packet of its own): y and [x | h'] of core 0_0 leave on one port, so
+the router needs only 4 south ports there (with a separate XH port it put a y
+on the 32-bit network). The y BD of each other core sends the data only.
 The shim S2MM does not finish on TLAST (FoT off, spec 3.5.4.1 p.134): the
 pieces fill the one XH BD.
 
@@ -210,9 +218,11 @@ def make_numbers(config, program):
     n.add("SHIM_Y", 0, "Shim S2MM channel of y.")
     n.add("SHIM_XH", 1, "Shim S2MM channel of [x | h'] (column 0).")
     n.add("PKT_X", 0, "Packet id of the x broadcast (shim MM2S SHIM_X to all cores of the column).")
-    n.add("PKT_W", (1, 2, 3, 4), "Packet id of the W of row r (shim MM2S r to mem to core r).")
+    n.add("PKT_W", (1, 2, 3, 4), "Packet id of the W of row r. Only row SHIM_X sends it (W follows x on that "
+          "channel); each other row is a circuit.")
     n.add("PKT_XH", 6, "Packet id of [x | h'] (core 0_0 MM2S CT_MM2S_Y to shim 0 S2MM SHIM_XH).")
-    n.add("PKT_Y", (8, 9, 10, 11), "Packet id of the y of row r (core r to mem). Packets share the 4 south links.")
+    n.add("PKT_Y", (8, 9, 10, 11), "Packet id that the kernel of row r writes in its y header. Only core 0_0 "
+          "sends the header; the y of each other core is a circuit.")
     # BDs 0..15: MM2S 0, 1 and S2MM 0; BDs 16..31: MM2S 2, 3 and S2MM 1 (AIE4 spec S0512).
     n.add("SHIM_BD_X", 0, "First shim BD of the x slot (at most 4 BDs).")
     n.add("SHIM_BD_DEPTH", 2, "BDs in rotation (and in the queue) per W and y channel. 3 and 4 hang at large shapes.")
@@ -322,14 +332,16 @@ def design(n, trace_size=0):
                             constant(n.PKT_Y[r]))
 
                 # S2MM CT_S2MM_X: the x slot, one time a launch. S2MM CT_S2MM_W: w0, w1, w0, ...
-                # MM2S CT_MM2S_Y: [header | y] (or an [x | h'] piece), the header written by the kernel
+                # MM2S CT_MM2S_Y: core 0_0 sends [header | y] (or an [x | h'] piece), the header written by the kernel;
+                # each other core sends y only (a circuit)
                 @mem(ct)
                 def _(block):
                     at = chain(block, 0, DMAChannelDir.S2MM, CT_S2MM_X, [(xl, n.X_LEN, x_prod, x_cons, {})])
                     at = chain(block, at, DMAChannelDir.S2MM, CT_S2MM_W,
                                [(w[i], chunk_bytes, w_prod, w_cons, {}) for i in range(2)])
                     at = chain(block, at, DMAChannelDir.MM2S, CT_MM2S_Y,
-                               [(y, n.Y_LEN + 2, y_cons, y_prod, {"offset": n.Y_DATA_OFFSET - 2})])
+                               [(y, n.Y_LEN + 2, y_cons, y_prod, {"offset": n.Y_DATA_OFFSET - 2}) if c == 0 and r == 0
+                                else (y, n.Y_LEN, y_cons, y_prod, {"offset": n.Y_DATA_OFFSET})])
                     with block[at]:
                         EndOp()
 
@@ -367,15 +379,23 @@ def design(n, trace_size=0):
                     EndOp()
 
             # ---- Flows of column c ----
+            # A packet only where one DMA channel sends two streams (x, then W of row SHIM_X; y and [x | h'] of
+            # core 0_0). Else a circuit: a stalled packet holds its switch arbiter (W stalls until the core has x).
             packetflow(n.PKT_X, shims[c], WireBundle.DMA, n.SHIM_X,
                        [{"dest": ct, "port": WireBundle.DMA, "channel": CT_S2MM_X} for ct in cores[c]])
             for r in rows:
                 ct = cores[c][r]
-                packetflow(n.PKT_W[r], shims[c], WireBundle.DMA, r,
-                           [{"dest": mt, "port": WireBundle.DMA, "channel": MT_S2MM_W[r]}])
+                if r == n.SHIM_X:
+                    packetflow(n.PKT_W[r], shims[c], WireBundle.DMA, r,
+                               [{"dest": mt, "port": WireBundle.DMA, "channel": MT_S2MM_W[r]}])
+                else:
+                    flow(shims[c], WireBundle.DMA, r, mt, WireBundle.DMA, MT_S2MM_W[r])
                 flow(mt, WireBundle.DMA, MT_MM2S_W[r], ct, WireBundle.DMA, CT_S2MM_W)
-                packetflow(n.PKT_Y[r], ct, WireBundle.DMA, CT_MM2S_Y,
-                           [{"dest": mt, "port": WireBundle.DMA, "channel": MT_S2MM_Y[r]}])
+                if c == 0 and r == 0:
+                    packetflow(n.PKT_Y[r], ct, WireBundle.DMA, CT_MM2S_Y,
+                               [{"dest": mt, "port": WireBundle.DMA, "channel": MT_S2MM_Y[r]}])
+                else:
+                    flow(ct, WireBundle.DMA, CT_MM2S_Y, mt, WireBundle.DMA, MT_S2MM_Y[r])
             flow(mt, WireBundle.DMA, MT_MM2S_Y, shims[c], WireBundle.DMA, n.SHIM_Y)
             if c == 0:
                 packetflow(n.PKT_XH, cores[0][0], WireBundle.DMA, CT_MM2S_Y,
@@ -420,7 +440,8 @@ def design(n, trace_size=0):
                 if pad_len:
                     npu_dma_memcpy_nd(metadata=ch, bd_id=n.SHIM_BD_X + 1, mem=x, sizes=[1, 1, 1, pad_len],
                                       packet=pkt)
-            # Per round: one W BD a row (one panel, one packet, no token), then one y BD (ROWS panels, with a token).
+            # Per round: one W BD a row (one panel, no token; a packet on row SHIM_X only), then one y BD
+            # (ROWS panels, with a token).
             # SHIM_BD_DEPTH BDs in rotation: the y token of round g - SHIM_BD_DEPTH frees the BD ids of round g.
             dep = n.SHIM_BD_DEPTH
             y_ch = [f"mv_shim_s2mm_y_{c}" for c in range(n.COLS)]
@@ -435,7 +456,7 @@ def design(n, trace_size=0):
                 for r in rows:
                     npu_dma_memcpy_nd(metadata=w_ch[c][r], bd_id=n.SHIM_BD_W[r] + w_pp[c][r], mem=w,
                                       offsets=[0, 0, 0, (g * n.ROWS + r) * panel_words],
-                                      sizes=[1, 1, 1, panel_words], packet=(0, n.PKT_W[r]))
+                                      sizes=[1, 1, 1, panel_words], packet=(0, n.PKT_W[r]) if r == n.SHIM_X else None)
                     w_pp[c][r] = (w_pp[c][r] + 1) % dep
                 npu_dma_memcpy_nd(metadata=y_ch[c], bd_id=n.SHIM_BD_Y + y_pp[c], mem=y,
                                   offsets=[0, 0, 0, g * n.ROWS * n.Y_LEN],
