@@ -13,8 +13,8 @@
 //     buffer in DDR; on the way back the mem tile gathers them to the image order [half][64 d][32 keys]);
 //   rounds: the q block of the core (ROWS_Q rows = TOKENS tokens x GROUP q heads, step order) comes into L1;
 //     for each pass of PASS key blocks (the block count of the class of the round is in the header): QK (K images on
-//     PORT_K) + bias step + exp2 -> P in L1, then PV (V^T images on PORT_V, x = P) a d tile onto y (attn_ld,
-//     attn_mm, attn_s), then the range check of l (rescale); then 1 / l, the sigmoid gate (HAS_GATE) and bf16 out, in 2
+//     PORT_K) + bias step + exp2 -> P in L1, then PV (V^T images on PORT_V, x = P) a d tile onto y (attn_pv:
+//     load y, MMAC steps, store y), then the range check of l (rescale); then 1 / l, the sigmoid gate (HAS_GATE) and bf16 out, in 2
 //     chunks. No HAS_GATE: no gate chunk; the out chunk (y / l) is written into P, and the gate locks are not used.
 // Row r of a q block is token r / GROUP, q head r % GROUP. The numbers are in attn_prefill_row_params.hpp.
 //
@@ -29,17 +29,20 @@ using namespace attn_prefill_row;
 using bf16 = bfloat16;
 
 extern "C" {
-void attn_mm(const bf16 *x, const void *port, int steps, int cfg0);
+// attn_pv = attn_mm with the accumulators loaded from yl first; store != 0: the result goes to ys (fp32 [64][64]);
+// store == 0: ys is not written. attn_mm is a later entry of attn_pv (no loads; asm_row/gen_attn_asm.py).
+void attn_mm(const bf16 *x, const void *port, const float *yl, float *ys, int steps, int cfg0, int store);
+void attn_pv(const bf16 *x, const void *port, const float *yl, float *ys, int steps, int cfg0, int store);
 void attn_mm2(const bf16 *x, const void *port, int unused, int cfg0);
-void attn_ld(const float *y);
-void attn_s(float *S);
 void attn_exp(bf16 *P, const bf16 *xb, const bf16 *img, bf16 *P1, float c);
 void attn_l(const bf16 *P, float *ones_l);
 void attn_vt(bf16 *vt);
 void attn_hdr(int32_t *dst, const void *port, int pairs);
+void attn_fin_asm(bf16 *g, const float *y, const float *l, int n);
 }
 // The leaves are part of this object (the include path of the kernel build has kernel/).
 __asm__(".include \"asm_row/attn_asm.s\"");
+__asm__(".include \"asm_row/fin_asm.s\"");
 
 namespace {
 const void *const PORT_K = (const void *)0;  // header, natural V images, K images
@@ -157,47 +160,10 @@ __attribute__((noinline)) void zero_after(bf16 *__restrict P, int valid, int row
   }
 }
 
-/// out = y sigmoid(gate) / l over the gate, CHUNK_ROWS rows from row0. g: bf16 [row][HEAD_DIM]; y: [d tile][row][64].
-/// One reciprocal a value: out = y / D, D = l (1 + 2^(-gate log2 e)). The guess 0x7EF311C7 - bits(D) is within 12 %;
-/// 2 Newton steps (about 2e-4 relative). The code works on -D: a step is R (2 + (-D) R), with no vector constant.
-/// A trip has 2 vectors = 2 chains that overlap: both gate loads first, both stores (in place) last.
-__attribute__((noinline, unused)) void finalize(bf16 *__restrict g, float *const *y, const float *__restrict l, int row0) {
-  const bf16 nl2e_hi = bf16(-1.4453125f);
-  const bf16 nl2e_lo = bf16(-1.4426950408889634f + 1.4453125f);
-  const aie::vector<int32, 32> magic = aie::broadcast<int32, 32>((int32)0xFEF311C7);  // 0x7EF311C7 - bits(D) from bits(-D)
-  for (int rv = 0; rv < CHUNK_ROWS * (HEAD_DIM / 64); rv++) {
-    const int r = rv / (HEAD_DIM / 64), t = rv % (HEAD_DIM / 64);
-    const float nl = -l[row0 + r];
-    bf16 *__restrict pg = g + r * HEAD_DIM + t * 64;
-    const float *__restrict py = y[t] + (row0 + r) * 64;
-    const aie::vector<bf16, 32> G0 = aie::load_v<32>(pg), G1 = aie::load_v<32>(pg + 32);
-    aie::accum<accfloat, 32> Z0 = aie::mul(G0, nl2e_hi), Z1 = aie::mul(G1, nl2e_hi);
-    Z0 = aie::mac(Z0, G0, nl2e_lo);
-    Z1 = aie::mac(Z1, G1, nl2e_lo);
-    aie::vector<float, 32> D0 = aie::exp2<float>(aie::min(Z0.to_vector<float>(), 64.0f));
-    aie::vector<float, 32> D1 = aie::exp2<float>(aie::min(Z1.to_vector<float>(), 64.0f));
-    D0 = aie::mul(aie::add(D0, 1.0f), nl).to_vector<float>();
-    D1 = aie::mul(aie::add(D1, 1.0f), nl).to_vector<float>();
-    aie::vector<float, 32> R0 = aie::sub(magic, D0.cast_to<int32>()).cast_to<float>();
-    aie::vector<float, 32> R1 = aie::sub(magic, D1.cast_to<int32>()).cast_to<float>();
-#pragma unroll
-    for (int i = 0; i < 2; i++) {
-      const aie::vector<float, 32> T0 = aie::add(aie::mul(D0, R0).to_vector<float>(), 2.0f);
-      const aie::vector<float, 32> T1 = aie::add(aie::mul(D1, R1).to_vector<float>(), 2.0f);
-      R0 = aie::mul(R0, T0).to_vector<float>();
-      R1 = aie::mul(R1, T1).to_vector<float>();
-    }
-    const aie::accum<accfloat, 32> O0 = aie::mul(aie::load_v<32>(py), R0);
-    const aie::accum<accfloat, 32> O1 = aie::mul(aie::load_v<32>(py + 32), R1);
-    aie::store_v(pg, O0.to_vector<bf16>());
-    aie::store_v(pg + 32, O1.to_vector<bf16>());
-  }
-}
-
 /// No gate: out = y / l, CHUNK_ROWS rows from row0, into o (bf16 [row][HEAD_DIM], the P buffer). One reciprocal a row
-/// (3 Newton steps from the guess of finalize(): 4e-8 relative), then HEAD_DIM / 32 products.
+/// (guess 0x7EF311C7 - bits(D), 3 Newton steps: 4e-8 relative), then HEAD_DIM / 32 products. The gate path is attn_fin_asm.
 __attribute__((noinline, unused)) void finalize_plain(bf16 *__restrict o, float *const *y, const float *__restrict l, int row0) {
-  const aie::vector<int32, 32> magic = aie::broadcast<int32, 32>((int32)0xFEF311C7);  // as finalize(): from bits(-D)
+  const aie::vector<int32, 32> magic = aie::broadcast<int32, 32>((int32)0xFEF311C7);  // 0x7EF311C7 - bits(D) from bits(-D)
   for (int r = 0; r < CHUNK_ROWS; r++) {
     const aie::vector<float, 32> D = aie::broadcast<float, 32>(-l[row0 + r]);
     aie::vector<float, 32> R = aie::sub(magic, D.cast_to<int32>()).cast_to<float>();
@@ -294,11 +260,9 @@ extern "C" __attribute__((minsize)) void attn_prefill_row_core(uint16_t *q, floa
         for (int b = b0; b < b0 + PASS; b++) {
           const int key0 = BLK * b;
           bf16 *Pb = P + (b - b0) * 2 * HALF_ELEMS;
-          attn_mm((const bf16 *)q, PORT_K, STEPS, 1);
-          if (b == 0) {
-            attn_s((float *)P);
+          attn_mm((const bf16 *)q, PORT_K, (const float *)Pb, (float *)Pb, STEPS, 1, b == 0);  // b 0: S to P
+          if (b == 0)
             row_bias((const float *)P, xb, cnt, t0);
-          }
           if (key0 >= kv_end) {  // no key of the block holds data
             zero_after(Pb, 0, 32, HALF_ELEMS);
             continue;
@@ -313,10 +277,10 @@ extern "C" __attribute__((minsize)) void attn_prefill_row_core(uint16_t *q, floa
           attn_l(Pb, (float *)ol);
         }
         for (int t = 0; t < TILES; t++) {
-          if (b0 > 0)
-            attn_ld(y[t]);  // the tile adds to y of the passes before
-          attn_mm(P, PORT_V, 2 * PASS, b0 == 0);
-          attn_s(y[t]);
+          if (b0 > 0)  // the tile adds to y of the passes before
+            attn_pv(P, PORT_V, y[t], y[t], 2 * PASS, 0, 1);
+          else
+            attn_mm(P, PORT_V, y[t], y[t], 2 * PASS, 1, 1);
         }
         for (int i = 0; i < 6 && rescale(y, l, xb, cnt); i++)  // 6: a pad core can have l = inf
           ;
@@ -327,7 +291,10 @@ extern "C" __attribute__((minsize)) void attn_prefill_row_core(uint16_t *q, floa
         if constexpr (HAS_GATE) {
           release(P, CORE_LOCK_G_PROD, 1);  // the gate chunk comes into P
           acquire_greater_equal(P, CORE_LOCK_G_CONS, 1);
-          finalize(P, y, l, CHUNK_ROWS * chunk);
+          for (int t = 0; t < TILES; t++)  // asm_row/gen_fin_asm.py: one call a half d tile (32 lanes)
+            for (int hf = 0; hf < 2; hf++)
+              attn_fin_asm(P + t * 64 + hf * 32, y[t] + CHUNK_ROWS * chunk * 64 + hf * 32, l + CHUNK_ROWS * chunk,
+                           CHUNK_ROWS);
         } else {
           finalize_plain(P, y, l, CHUNK_ROWS * chunk);  // P is free: the out chunk is made in it
         }

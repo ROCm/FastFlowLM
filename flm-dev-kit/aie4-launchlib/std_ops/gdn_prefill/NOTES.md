@@ -49,6 +49,8 @@ Rows before 11-12 name the programs as they were: `gdn_prefill` = token-serial, 
 | 11-12 | no limit on L (user rule) | host sequence: `sequence()` cuts a call into passes of `PASS_ROWS` = 4064 tokens (a multiple of CHUNK 32 and T 16: only the last pass has a partial chunk) and calls `pass()` for each. A pass is a launch: the state S goes to DDR at its end and comes back at the start of the next (4 MB of traffic a pass). `MAX_L` (2048) is gone; `BD_WRAP_MAX` and `PASS_ROWS` are design numbers (the 12-bit wrap of the q\|k, v and ab BDs), not a limit on L. Kernel, dataflow, program unchanged. | L 4095 .. 16384 PASS: 13397 / 13377 / 13457 / 26713 / 53389 us; 3.26 us a token at L 16384 (5 passes) against 3.27 at L 2048 (1 pass): no visible cost of a pass. o and the final S are right after every pass (section 3). | a pass is a launch; the state carries over through DDR |
 | 11-12 | U4: the token-serial program is removed (user decision) | the program, its kernel (`gdn_prefill.cc`), the asm state pass (`kernel/asm/`), the design wrapper, `MIN_L` and the old test list moved to `../deprecated/gdn_prefill/`. The chunk program is now THE program `gdn_prefill/gdn_prefill`: design `iron/gdn_prefill_design.py` (one program, no `chunk` switch), kernel `kernel/gdn_prefill.cc` (the chunk kernel: namespace `gdn_prefill`, `gdn_prefill_core` / `gdn_prefill_init`), params header `gdn_prefill_params.hpp`. Same kernel source as before (renamed symbols); PM 15776 B. | L 1 48.8 -> 89.4 us (the user accepts a loss of at most 41 us there: the engine's smallest chunk is 8 tokens); L 2 90.3; L 5 92.8; L 8 95.7; L 15 104.5; L 16 113.2 -> 105.6; L 2048 10692 -> 6692 us (the old program was already unused from L 16) | rule of the user: an old design does not stay for a small gain at some L |
 | 11-14 | per-column uC split (master plan step 6) | host `sequence()`: `seq.uc(per_column)` ... `seq.uc(uc_0)`; the BDs, the 4 RTP writes + lock sets and the wait of column c run on uC 2c. Design: the task-complete tokens of shim c go to the `Controller32` of column c (they all went to column 0). The trace build keeps all tokens on column 0. No barrier. Kernel, dataflow, PM (15776 B) unchanged. | L 1 89.7 -> 83.3 us; L 16 105.4 -> 99.4; L 64 239.6 -> 234.1; L 512 1700.1 -> 1693.6; L 2048 6690.9 -> 6688.6 (medians of 3 interleaved rounds, section 3) | GUESS (not measured): the 53 BDs and 12 RTP writes of a pass were issued by one uC in turn; 3 uCs issue them at the same time. The gain is 5.5 to 6.4 us at L 1 to 64, 4.6 to 6.5 us up to L 512, within noise above |
+| 11-17 | Peano pipelines the per-token / per-row C loops (LAYER agent, not committed) | kernel only: `substitute` (SUB_MIN padding, diagonal in lane CHUNK), `make_pieces`, `u_pieces`, `coef_rows`, `init_yo` (new signature, one restrict pointer a stream, all loads before the stores), `inv_norms`, `ingest` main loop: walking pointers, trips padded to `max(n, SUB_MIN)` + `min_iteration_count(SUB_MIN)`. Bundles a token or row: coef_rows 32 -> 17, init_yo 32 -> 20, inv_norms 31 -> 13, ingest 36 -> 18. PM 15776 -> 16032 B (96 B free). | L 2048 6686 -> 5021 us (-24.9 %, A/B 3 rounds, `<work>/r2/layer/logs/gdn_ab6.log`); L 1 84.6 -> 78.5; L 16 99 -> 86; L 32 130 -> 105; L 256 867 -> 655; L 4097 13443 -> 10100. o and S rel L2 equal to the old kernel at every L; 14 L PASS, cos 1.0 in 4 full runs | the loops were not pipelined (not a ZOL, indexed addresses, or two pointers from one restrict pointer) |
+| 11-17 | MMAC transposes and state pieces (kernel only, not committed) | `transpose`: one noinline function for all one-hot transposes; it stages the next block under the 32 MMACs of this one; an unknown `zero` reloads the one-hot vecs (else a serial spill chain); one 128 B `vst.conv` a MMAC. Even/odd v layout of the natural pieces (`make_pieces`, `u_pieces`): a MMAC output is 2 adjacent rows, so 1 store, not 2. `make_pieces`: `interleave_unzip` of lo \| hi rows, 2 k blocks a transpose. K^T: 2 k blocks a matrix, `upd_rows` reads `kt + b/2 MAT + b%2 LANES`. `scale_half`: restrict src / dst (now pipelined, 4 bundles for 4 vectors). `gates` 2624 -> 1856 B. Kernel text 15532 -> 15180 B; package PM 15680 B (448 B free). | L 2048 5021 -> 4145 us (-17.4 %); L 8192 20035 -> 16527; L 256 654 -> 554; L 32 105 -> 91; L 1 79 -> 65 (2 A/B rounds, 1 cold + 100 reruns, 20 above 2048). 20 L PASS, cos 1.0. Cold hashes of o and S equal to the 11-17 base at L 1, 32, 256 (bit-exact). Trace: 409k -> 318k core cycles, 17.0k -> 12.9k a chunk-unit | the transposes were store-bound (2 stores a MMAC) and the one-hot vecs were spilled |
 | 2026-11-14 | final benchmark after `fill_idle` | no code change. One method for all ops: 1 cold + 100 reruns, 3 rounds, load 0.4 to 1.5 (`../BENCHMARK_2026-11-14.md`) | L 1 82.9 -> 84.6; L 8 90.6 -> 91.5; L 64 234.1 -> 235.2; L 256 870.5 -> 867.0; L 1024 3362 -> 3358; L 2048 6690 -> 6689; L 4096 13382 -> 13383. Unit: us a call. | no change: the op uses 3 uCs (step 6) and the ELF has no uC the op does not use |
 
 - The hybrid of 11-11 also has the one-hot transposes on the MMAC. Its trace (L 128, 983 cycles a unit-token): the fp32
@@ -162,9 +164,18 @@ Three calls on one state (cold + 2 reruns) PASS for L <= 256.
 - Trace of the 11-11 kernel (L 128): 23.3k cycles a chunk-unit, issue 93.8 %. The largest parts, in cycles a chunk-unit:
   `substitute` 4932 (8 cycles a j, bound 4), `make_pieces` 2344 (8.5 a row, bound 4), 15 transposes 2246,
   `mmac_rows` 1698, `upd_rows` 1476, `ingest` 1400, `gates` 1334 (before the 11-12 change), `inv_norms` 1311.
-- Peano does not pipeline the loops of the noinline leaves (`init_yo`, `coef_rows`, `u_pieces`: 32 to 35 cycles a token
-  against bounds of 10 to 11).
-- Program memory: 352 B free. A new asm leaf does not fit before other code shrinks.
+- Since 11-17 Peano pipelines the per-token loops (17 to 20 bundles a token, was 32 to 36). Rules: a ZOL with
+  `min_iteration_count(SUB_MIN)` and the trip count padded to `max(n, SUB_MIN)` (padded tokens stay in the T block; their
+  rows are null or overwritten); walking pointers; one restrict pointer a stream (x and p derived from one restrict `xp`
+  block the pipeliner); all loads before the stores. Largest loops now: `upd_rows` 80, `mmac_rows` 76 bundles a row.
+- Trace of the 11-17 MMAC change (24 chunk-units a core): 12.9k cycles a chunk-unit. In cycles a chunk-unit:
+  `substitute` 3141 (9.1 a 2 j, V slot bound 8), `mmac_rows` 1524 (83 a matrix, bound 64), `transpose` 1457 (83 a block,
+  bound 64: all loads in slot B), `make_pieces` 1088 (7.8 a row, bound 6), `upd_rows` 1055 (64 vlda + 64 vst around the
+  MMACs), `ingest` 784, `init_yo` 675 (20.7 a token, bound 10), `coef_rows` 573 (17.3 a row, bound 5: e chain), `u_pieces` 511.
+  (verified 2026-11-17, `make trace`, funcs.txt and summary.txt in the build dir)
+- Program memory: package PM 15680 B, 448 B free (2026-11-17). A change must not grow the code much.
+- One `ERT_CMD_STATE_TIMEOUT` in the first full test of 11-17 (after L 256 PASS, at the cold call of the next L). 4 next
+  full runs were clean. Not explained; another agent used the NPU at the time (not proven).
 - Balance: the 6-round column sets the time (6 units a core; 5.33 is balanced: 12.5 %).
 - Small L (L < 16): the first chunk costs about 70 us on top of the launch: 83 us at L 1 (89 us before the uC split) against 49 us
   of the removed token-serial program (launch + DDR, model 53 us).
@@ -188,11 +199,14 @@ Three calls on one state (cold + 2 reruns) PASS for L <= 256.
 
 1. `substitute` as an asm leaf with the trip count in `lc`: 4932 -> about 2300 cycles a chunk-unit (11 %, model).
    Blocked by PM: first shrink `gates` (2.6 KB) and `prefill` (2.0 KB).
-2. `make_pieces` 8.5 -> 4 cycles a row, and the stores of a transpose under the staging of the next one (model).
+2. Done 11-17 in part (make_pieces 7.8 a row, transposes staged under the MMACs). Left: transpose loads in slot A
+   (83 -> 64 a block), `upd_rows` prologue / epilogue (128 cycles a call, 4 calls a chunk).
+   Next larger step: the o part of `substitute` (half its V ops) on the MMAC with U pieces (precision changes: ask).
 3. The per-token loops in asm (32 to 35 -> 10 to 11 cycles a token, model).
-4. `scale_half` with walking pointers: about -250 cycles a chunk-unit (1.2 %, compile probe). Not run on hardware.
+4. `scale_half`: done 11-17 (restrict src / dst, 4 bundles for 4 vectors; 280 cycles a chunk-unit).
 5. Balance 6 / 5 / 5 with 32-column units: -6 to -8 % (model).
 6. The stream-fed dataflow and the S^T state layout of the design report (target 212 to 257 cycles). Not built.
+   Gap (11-17): L 2048 5021 us against a floor model of 879 us (`<work>/r2/mx/LAYER_REPORT.md` §3.3).
 7. A general variant for other `DK`, `DV`, `CHUNK`. It does not exist.
 8. The first chunk of a call (about 70 us start cost): at L < 16 it is the whole cost. A cheaper first chunk (fewer null
    tokens in the loops that do not stop at n) would give back part of the 41 us lost at L 1. Not tried.

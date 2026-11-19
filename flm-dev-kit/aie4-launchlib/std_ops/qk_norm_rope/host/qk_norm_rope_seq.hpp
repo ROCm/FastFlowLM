@@ -64,9 +64,11 @@ namespace qk_norm_rope {
 using npu_utils::dma_dir;
 using npu_utils::shim_channel;
 
-/// The columns of a launch of L rows: one for a short L (each more column costs a uC and its BDs), else COLS.
+/// The columns of a launch of L rows: one for a short L (each more column costs BD writes on the one uC), else RUN_COLS.
 /// cols > 0 sets it (tests).
-inline int used_cols(int L, int cols = 0) { return cols > 0 ? std::min(cols, (int)COLS) : L <= ONE_COL_ROWS ? 1 : COLS; }
+inline int used_cols(int L, int cols = 0) {
+  return cols > 0 ? std::min(cols, (int)COLS) : L <= ONE_COL_ROWS ? 1 : RUN_COLS;
+}
 
 /// The rows of column c, and its first row: the L rows split over the used columns.
 inline uint32_t col_rows(int L, int c, int cols = 0) {
@@ -96,15 +98,13 @@ inline void sequence_pass(npu_utils::npu_sequence &seq, int Lp, int p0, int cols
   const bool one_bd = (uint64_t)head_rows * Dtype::bf16.bytes / 4 <= 0x3fffff;
   const uint32_t out_bds = one_bd ? 2 : 2 * KV_HEADS, out_step = one_bd ? KV_HEADS : 1;
 
-  // Column c runs on uC 2c: the tokens of shim c go to the controller of column c (iron/
-  // qk_norm_rope_design.py). The columns do not wait for each other. A Bundle (READ_32 and the
-  // WRITE_32_D of its $rN) needs one uC, not a split by column.
+  // All actions run on uC 0: the tokens of all shims go to the controller of column 0 (iron/
+  // qk_norm_rope_design.py). The waits for the tokens come after the work of all columns.
   for (int c = 0; c < COLS; ++c) {
     // r0 is the first row of the column in the whole call (p0 + its row in the pass): the k core adds it to pos
     const uint32_t n = col_rows(Lp, c, cols), r0 = (uint32_t)p0 + col_row0(Lp, c, cols);
     if (!n)
       continue;
-    seq.uc(cert::uc(2 * c));
     const std::string tag = std::format("_{}_{}", c, K_CORE);
     const std::string rtp = RTP_BUF_NAME + tag, bdw = BDW_BUF_NAME + tag;
 
@@ -148,18 +148,21 @@ inline void sequence_pass(npu_utils::npu_sequence &seq, int Lp, int p0, int cols
     base_words(out_ch(c), BD_OUT, RTP_IDX_K_BD);
     base_words(out_ch(c), BD_OUT + KV_HEADS, RTP_IDX_V_BD);
     reads.insert(reads.end(), writes.begin(), writes.end());
-    seq.npu_uc_bundle(reads);
+    seq.npu_uc_bundle(reads); // before the first push: the k core reads these words when its header comes
 
     // 2. The RTP words of the cores, before the first push: a core reads them when its header is
     //    there (no RTP lock). The k header: [pos param | pad: the end of q_norm | k_norm]; the k
     //    core writes the addresses of the BDs. The q header: each piece of q_norm Q_CORES times
     //    (the mem tile deals the items to the q cores in turn). The static transfers follow: with
     //    a rope table of the call, its rope rows too (the rows r0 .. of the table, no patch).
+    //    The RTP words of the column are one uC DMA chain.
+    std::vector<npu_utils::uc_write32> words;
     for (int r = 0; r < Q_CORES; ++r)
-      seq.npu_rtp_write(std::format("{}_{}_{}", RTP_BUF_NAME, c, r), RTP_IDX_ROW_COUNT, n);
-    seq.npu_rtp_write(rtp, RTP_IDX_ROW_COUNT, n);
-    seq.npu_rtp_write(rtp, RTP_IDX_KV_ROWS, kv_rows);
-    seq.npu_rtp_write(rtp, RTP_IDX_ROW0, r0);
+      words.push_back({seq.buffer_addr(std::format("{}_{}_{}", RTP_BUF_NAME, c, r), RTP_IDX_ROW_COUNT), n});
+    words.push_back({seq.buffer_addr(rtp, RTP_IDX_ROW_COUNT), n});
+    words.push_back({seq.buffer_addr(rtp, RTP_IDX_KV_ROWS), (uint32_t)kv_rows});
+    words.push_back({seq.buffer_addr(rtp, RTP_IDX_ROW0), r0});
+    seq.npu_write32_chain(words);
     shim_linear(seq, ropek_ch(c), BD_PARAM, Dtype::i32, pos, 0, PARAM_LEN);
     shim_linear(seq, ropek_ch(c), BD_K_NORM, Dtype::bf16, norm, HEAD_DIM - K_HDR_PAD_LEN, K_HDR_PAD_LEN + HEAD_DIM);
     // The k heads, then the v heads: n rows of one head, head by head
@@ -174,12 +177,16 @@ inline void sequence_pass(npu_utils::npu_sequence &seq, int Lp, int p0, int cols
                 {0, 0, ROPE_DIM, 1});
     }
     shim_linear(seq, {c, dma_dir::s2mm, SHIM_S2MM_Q}, BD_Q_OUT, Dtype::bf16, q, r0 * Q_LEN, n * Q_LEN, true);
-
-    // 3. The addresses of the k core into the BDs (Bundles of at most 8 words: $r0..$r7), then
-    //    push the BDs.
+  }
+  // 3. The addresses of the k core into the BDs (Bundles of at most 8 words: $r0..$r7), then push the BDs. After steps 1-2
+  //    of all columns: the single uC waits here for the k core of a column, the other columns already run.
+  for (int c = 0; c < COLS; ++c) {
+    if (!col_rows(Lp, c, cols))
+      continue;
+    const std::string tag = std::format("_{}_{}", c, K_CORE), bdw = BDW_BUF_NAME + tag;
     seq.lock_acquire(BDW_LOCK_NAME + tag, 1);
     std::vector<npu_utils::uc_op> ops;
-    regs = 0;
+    uint32_t regs = 0;
     auto flush = [&] {
       std::vector<npu_utils::uc_op> rd, wr;
       for (const auto &op : ops)
@@ -213,9 +220,12 @@ inline void sequence_pass(npu_utils::npu_sequence &seq, int Lp, int p0, int cols
     }
     for (uint32_t j = 0; j < out_bds; ++j)
       seq.npu_push_bd(out_ch(c), BD_OUT + out_step * j, j == out_bds - 1);
-    seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_S2MM_Q});
-    seq.npu_dma_wait(out_ch(c));
   }
+  for (int c = 0; c < COLS; ++c)
+    if (col_rows(Lp, c, cols)) {
+      seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_S2MM_Q});
+      seq.npu_dma_wait(out_ch(c));
+    }
 }
 
 /// The sequence of a call of L rows (any L >= 1). The BD field that depends on L is the D1 size (12-bit wrap: the rows of
@@ -235,7 +245,6 @@ inline void sequence(npu_utils::npu_sequence &seq, int L, int kv_rows, Bind pos,
   for (int p = 0; p < passes; ++p)
     sequence_pass(seq, L / passes + (p < L % passes), p * (L / passes) + std::min(p, L % passes), ncols, kv_rows, pos,
                   qkv, norm, rope, q, k, v, rope_per_chunk);
-  seq.uc(cert::UcSplit::uc_0);
 }
 
 /// sequence as an op of an app (program qk_norm_rope/qk_norm_rope). cols: the columns used (0: by L; tests).

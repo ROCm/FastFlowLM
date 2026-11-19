@@ -26,6 +26,7 @@
 //   -                                       rt.shim_bd_addr(A_0, bd_id, word)
 //   -                                       rt.npu_push_bd(A_0, bd_id)
 //   -                                       rt.npu_uc_bundle({cert::Read32{..}, cert::Write32D{..}, ..})
+//   -                                       rt.npu_write32_chain({{rt.buffer_addr("name", 0), v}, ..})
 //   -                                       rt.uc(cert::uc(g))  /  rt.uc(cert::UcSplit::per_column)
 //   -                                       rt.barrier(cert::Barrier::rb4, mask)
 //
@@ -72,6 +73,16 @@
 //   the $rN of a READ_32: the registers $r0..$r7 live only in one Bundle (one
 //   job, one page). The uC has no add, multiply or branch (aiebu of XRT 2.27:
 //   "Invalid operation:add"), so a Bundle only moves words.
+//
+// ONE DMA CHAIN  (npu_write32_chain)
+//   Each npu_write32 or npu_rtp_write is one WRITE_32 (12 B). `npu_write32_chain(words)`
+//   writes the {address, value} words as ONE uC DMA chain (DES_SYNC): about 4 B a
+//   word and one wait. The words of one chain have NO order (SPEC 8.2.5); the
+//   chain is done before the next call starts. So a word that must come after
+//   another (a reset release, a lock value, a start) goes in a later chain or call.
+//   A run of consecutive addresses shorter than kChainMinRun words is written as
+//   plain WRITE_32: a BD of N words is 16 + 4N B, a WRITE_32 is 12 B a word.
+//   MEASURED conv1d L1 (12 single words): chain and plain take the same time.
 //
 // `row` is the row of the design: 0 shim, 1 mem tile, 2 and up core tiles. A
 // buffer or lock name (the `sym_name` in the Python design) must be in the
@@ -179,6 +190,32 @@ public:
   /// and the WRITE_32_D that uses $rN must be in the same call. Throws under
   /// a split by tile (the uC of the ops is not known).
   void npu_uc_bundle(const std::vector<cert::Action> &ops) { w_.bundle(split_, ops); }
+
+  /// Write `words` ({array address, value}) as one uC DMA chain, with no order among them
+  /// (see ONE DMA CHAIN above). Words at consecutive addresses join one copy.
+  void npu_write32_chain(const std::vector<cert::Write32> &words) {
+    std::vector<cert::DmaSyncCopy> runs;
+    for (const cert::Write32 &w : words) {
+      if (!runs.empty() && runs.back().dst + 4 * (uint32_t)runs.back().words.size() == w.addr)
+        runs.back().words.push_back(w.value);
+      else
+        runs.push_back(cert::DmaSyncCopy{w.addr, {w.value}});
+    }
+    // The plain words first, then the long runs as one chain (no order in a chain).
+    std::vector<cert::Action> acts;
+    for (const cert::DmaSyncCopy &r : runs)
+      if (r.words.size() < kChainMinRun)
+        for (size_t i = 0; i < r.words.size(); ++i)
+          acts.push_back(cert::Write32{r.dst + 4 * (uint32_t)i, r.words[i]});
+    for (cert::DmaSyncCopy &r : runs)
+      if (r.words.size() >= kChainMinRun)
+        acts.push_back(std::move(r));
+    if (!acts.empty())
+      w_.spread(split_, acts);
+  }
+
+  /// A shorter run of npu_write32_chain is plain WRITE_32 (see ONE DMA CHAIN).
+  static constexpr size_t kChainMinRun = 8;
 
   /// Put the next calls on the uC(s) of `s` (see UC CHOICE above).
   void uc(cert::UcSplit s) { split_ = s; }

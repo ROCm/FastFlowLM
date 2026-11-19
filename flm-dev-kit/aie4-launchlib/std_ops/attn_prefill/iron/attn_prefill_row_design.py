@@ -343,15 +343,14 @@ def design(n, trace_size=0):
         mems = [tile(c, 1) for c in range(n.COLS)]
         cores = [[tile(c, FIRST_ROW + r) for r in range(n.ROWS)] for c in range(n.COLS)]
 
-        # The task-complete tokens of column c go to the controller of column c (one uC a column; packet id = column),
-        # on the two Control32 channels. make trace: all go to column 0 (the aiecc sequence waits on uC 0 only).
-        # Make all token flows before the launch routes.
+        # The task-complete tokens of all columns go to the controller of column 0 (packet id = column), on the two
+        # Control32 channels: the sequence runs on uC 0 only. Make all token flows before the launch routes.
         for c, shim in enumerate(shims):
             shim.attributes["controller_id"] = AttrBuilder.get("PacketInfoAttr")([0, c])
         for c, shim in enumerate(shims):
             for channel in (0, 1):
                 packetflow(c, shim, WireBundle.Control32, channel,
-                           [{"dest": shims[0] if trace_size else shim, "port": WireBundle.Controller32, "channel": 0}])
+                           [{"dest": shims[0], "port": WireBundle.Controller32, "channel": 0}])
         if not trace_size:  # the trace build runs with plain XRT: no launch library
             for c in range(n.COLS):
                 launch_routes(shims[c], mems[c], cores[c], c)

@@ -5,17 +5,20 @@
 
 All leaves keep the 64 fp32 accumulators dma0..31 / dmb0..31 (64 rows x 64 lanes) in registers between calls.
 
-  void attn_mm(const bfloat16 *x /*p0*/, const void *port /*p1*/, int steps /*r0*/, int cfg0 /*r1*/);
+  void attn_pv(const bfloat16 *x /*p0*/, const void *port /*p1*/, const float *yl /*p2*/, float *ys /*p3*/,
+               int steps /*r0*/, int cfg0 /*r1*/, int store /*r2*/);
+  void attn_mm(... same arguments ...);  // a second entry of attn_pv, 32 B aligned
       One tile = `steps` MMAC steps (64 rows x 32 k x 64 lanes). cfg0 = 1: the accumulators start from zero;
-      cfg0 = 0: the steps add to the accumulators (after attn_ld).
+      cfg0 = 0: the steps add to the accumulators. attn_pv first loads yl (fp32 [64][64], 128 x `vlda cm half`
+      in the free a slots before and during the staging of step 0); attn_mm skips the loads before its setup.
+      store != 0: the accumulators go to ys (fp32 [64][64]) after the last MMAC; store == 0: return early.
+      QK: attn_mm(q, K, Pb, Pb, STEPS, 1, b == 0). PV: attn_pv(P, V, y, y, 2 PASS, 0, 1) (attn_mm, cfg0 1: pass 0).
       x: [steps][64 rows][32] bf16 in L1 (`vlda` of 128 B = 2 rows on the odd cycles). Matrix images: stream port `port`
       (0 or 1, given as a pointer value: it is the register of `ss[p1]`),
       [steps][64 lanes][32 k] bf16 (1024 bit reads on the even cycles). The leaf stages the image of step 0 itself;
       the last step stages nothing. 64 cycles a step. QK: x = q block, images = K rows. PV: x = P, images = V^T.
   void attn_mm2(const bfloat16 *x /*p0*/, const void *port /*p1*/, int unused /*r0*/, int cfg0 /*r1*/);
       The same with exactly 2 steps, straight code (attn_mm needs steps >= 4): the V transposer.
-  void attn_s(float *S /*p0*/);
-      Store the accumulators as fp32 [64 rows][64 lanes] (first key block of a q block: C takes the row max).
   void attn_exp(bfloat16 *P /*p0*/, const bfloat16 *xb /*p1*/, const bfloat16 *img /*p2*/, bfloat16 *P1 /*p3*/,
                 float c /*r0*/);
       (1) bias step: image `img` from L1 (4 KiB), x rows `xb` [64][32]: acc += xb . img (row bias and causal mask).
@@ -29,9 +32,6 @@ All leaves keep the 64 fp32 accumulators dma0..31 / dmb0..31 (64 rows x 64 lanes
       V rows: row a of the tile = V^T row d = a, lanes = the 64 keys).
   void attn_hdr(int32_t *dst /*p0*/, const void *port /*p1*/, int pairs /*r0*/);
       Read 2 + 2 pairs words of 128 B from the stream port; store the first one at dst (the header block of a launch).
-  void attn_ld(const float *y /*p0*/);
-      The accumulators = y [64 rows][64 lanes] fp32 from L1 (128 x `vlda cm half`). PV of a later pass: attn_ld,
-      attn_mm(cfg0 = 0), attn_s. (A `vadd.f` merge leaf is 1 KiB larger: the PM is full.)
 
 Timing rules (HW, bisected; T = the cycle of `vmov zb, za`):
   mmac of row r at T + 6 + r; x pair m at T + 1 + 2 m (lands + 5); stream image row k of the NEXT step at
@@ -40,6 +40,8 @@ Timing rules (HW, bisected; T = the cycle of `vmov zb, za`):
   `vadd.f` / `vmul.f y, cm half` -> `vexp2.bf16`: 6 .. 5 + k cycles with a ring of k registers.
   `vexp2.bf16` -> `vst`: 1 .. k cycles with a ring of k registers.
   `movs i0, #0` >= 3 bundles before the first insert.
+  Never `vldb` x next to `vmovb ss[p1]` stream reads: the core hangs (HW bisect, 2026 try 4). x loads use vlda.
+  A `vadd.f` merge tail (y = acc + y_old after the MMAC) is 642 B larger than the PM allows.
 """
 import argparse
 import functools
@@ -67,6 +69,7 @@ ZA_LOAD = 8      # last `vldb za[i0++], [p]` -> `vmov zb, za`
 class Kernel:
     def __init__(self, name):
         self.name, self.ops, self.restore, self.full_ok = name, {}, [], set()
+        self.entry2 = self.qret = None
 
     def op(self, t, slot, text):
         b = self.ops.setdefault(t, {})
@@ -106,11 +109,11 @@ def xhalf(r):  # the x register of row r: rows 2 m, 2 m + 1 are the halves of y(
     return f"x{2 * ((r // 2) % 4) + r % 2}"
 
 
-def mmac_step(k, T, cfg, xptr):
+def mmac_step(k, T, cfg, xptr, xslot="a"):
     """64 MMACs against the committed image; x pairs from L1 through the y0..y3 ring."""
     k.op(T, "m", "vmov\tzb, za")
     for m in range(32):
-        k.op(T + 1 + 2 * m, "a", f"vlda\ty{m % 4}, [{xptr}], #128")
+        k.op(T + 1 + 2 * m, xslot, f"vld{xslot}\ty{m % 4}, [{xptr}], #128")
     for r in range(64):
         k.op(T + 6 + r, "v2", f"mmac.f\t{acc(r)}, {acc(r)}, {xhalf(r)}, zb, {cfg}")
 
@@ -124,8 +127,9 @@ def save_regs(k, t, regs):
     return t + 2 * len(regs)
 
 
-def mm_kernel(steps_gen, name="attn_mm", c0=-4, zlo=4):
-    """attn_mm: absolute-cycle schedule of `steps_gen` explicit steps (T = 64 j)."""
+def mm_kernel(steps_gen, name="attn_mm", c0=-4, zlo=4, merge=False, qret=66):
+    """Absolute-cycle schedule of `steps_gen` explicit steps (T = 64 j).
+    merge: the attn_pv form: loads of [p2] before, entry attn_mm at -79, jz r2 at T_L + qret, then the stores to [p3]."""
     k = Kernel(name)
     WY = [f"y{4 + i}" for i in range(4)]
     zc, used = [], set()
@@ -152,7 +156,26 @@ def mm_kernel(steps_gen, name="attn_mm", c0=-4, zlo=4):
     t = save_regs(k, -79, [("r9", "r1"), ("r10", 0)])  # r9: cfg of step 0 (argument: 1 zero start, 0 accumulate)
     k.op(t, "setup", "movx\tcrintmmode, #2")
     assert t < -71
-    k.op(II * (steps_gen - 1) + 6 + 63 + ACC_GAP, "x", "nopx")  # the caller can read the accumulators after the return
+    TL = II * (steps_gen - 1)
+    k.op(TL + 6 + 63 + ACC_GAP, "x", "nopx")  # the caller can read the accumulators after the return
+    if not merge:
+        return k
+    # load: half i into its accumulator in a free a slot (no stream read in the bundle; never vldb, see NOTES),
+    # landed (+5) >= 3 cycles before the first MMAC of row i // 2 (6 + r). Entry attn_mm (-79) skips the early loads.
+    t_ld = 0
+    for i in reversed(range(128)):
+        t_ld = min(t_ld - 1, i // 2 - 2)
+        while -80 <= t_ld <= -69 or "a" in k.ops.get(t_ld, {}) or any("ss[" in o for o in k.ops.get(t_ld, {}).values()):
+            t_ld -= 1
+        k.op(t_ld, "a", f"vlda\t{half(i // 2, i % 2)}, [p2], #128")
+    k.entry2 = ("attn_mm", -79)
+    tj = TL + qret  # store == 0: return >= last MMAC + ACC_GAP; the stores start after the jz delay slots
+    assert TL + 6 + 63 + ACC_GAP <= tj + 12
+    k.op(tj, "c", f"jz\tr2, #{name}_qret")
+    k.qret = tj
+    for i in range(128):
+        assert tj + 6 + i >= TL + 6 + i // 2 + ACC_GAP
+        k.op(tj + 6 + i, "s", f"vst\t{half(i // 2, i % 2)}, [p3], #128")
     return k
 
 
@@ -256,9 +279,9 @@ def hdr_text():
 def find_loop(k, t0, t1, L):
     best = None
     for s in range(t0, t1 - 2 * L + 1):
-        blk = [k.bundle(t, True) for t in range(s, s + L)]
+        blk = [k.ops.get(t, {}) for t in range(s, s + L)]
         n = 1
-        while s + (n + 1) * L <= t1 and [k.bundle(t, True) for t in range(s + n * L, s + (n + 1) * L)] == blk:
+        while s + (n + 1) * L <= t1 and [k.ops.get(t, {}) for t in range(s + n * L, s + (n + 1) * L)] == blk:
             n += 1
         if n >= 2 and (best is None or n > best[1]):
             best = (s, n)
@@ -278,11 +301,15 @@ def emit(k, steps_gen, fill):
         k.op(-70, "setup3", f"movxm\tle, #{nm}_lend")
         ts = sorted(k.ops)
     out = [f"\t.section\t.text.{nm},\"ax\",@progbits", f"\t.globl\t{nm}", "\t.p2align\t5", f"\t.type\t{nm},@function", f"{nm}:"]
-    out += ["\t" + f for f in FILL[fill]]
+    if not k.entry2:  # a call target is 32 B aligned (as all peano branch targets): the fill goes after attn_mm
+        out += ["\t" + f for f in FILL[fill]]
     tend = ts[-1]
     e0 = ts[0]
     if steps_gen:
         for t in range(ts[0], s):
+            if k.entry2 and t == k.entry2[1]:
+                out += ["\t.p2align\t5", f"\t.globl\t{k.entry2[0]}", f"\t.type\t{k.entry2[0]},@function",
+                        f"{k.entry2[0]}:"] + ["\t" + f for f in FILL[fill]]  # the pad nops only delay the loads
             out.append("\t" + k.bundle(t))
         out.append(f"{nm}_loop:")
         for t in range(s, s + II):
@@ -306,8 +333,14 @@ def emit(k, steps_gen, fill):
     k.op(tret, "c", "ret\tlr")
     for t in range(e0, tret + 6):
         out.append("\t" + k.bundle(t))
+    if k.qret is not None:
+        out += ["\t.p2align\t5", f"{nm}_qret:", "\tret\tlr"] + ["\t" + r for r in k.restore] + ["\tnop"] * (5 - len(k.restore))
     out += [f".L{nm}_end:", f"\t.size\t{nm}, .L{nm}_end-{nm}", f"\t.section\t.stack_sizes,\"o\",@progbits,.text.{nm}",
             f"\t.long\t{nm}", "\t.byte\t0", ""]
+    if k.entry2:
+        e = k.entry2[0]
+        out += [f"\t.section\t.text.{nm},\"ax\",@progbits", f"\t.size\t{e}, .L{nm}_end-{e}",
+                f"\t.section\t.stack_sizes,\"o\",@progbits,.text.{nm}", f"\t.long\t{e}", "\t.byte\t0", ""]
     return out, s, n
 
 
@@ -333,6 +366,8 @@ def build(make, steps_gen):
             return txt
         off = int(syms[f"{k.name}_loop"][0], 16) - int(syms[k.name][0], 16)
         lend = int(syms[f"{k.name}_lend"][0], 16) - int(syms[k.name][0], 16)
+        for e in ([k.entry2[0]] if k.entry2 else []) + ([f"{k.name}_qret"] if k.qret is not None else []):
+            assert (int(syms[e][0], 16) - int(syms[k.name][0], 16)) % 32 == 0, f"{e}: branch target not 32 B aligned"
         if off % 32 == 0 and lend % 32 == 0:
             print(f"{k.name}: loop at cycle {s}, {n} trips generated (runtime trips = steps - {steps_gen - n}), {size} B")
             return txt
@@ -345,7 +380,7 @@ def main():
     ap.add_argument("--gen", type=int, default=5, help="explicit MMAC steps of attn_mm (runtime steps >= gen - 1)")
     ap.add_argument("-o", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "attn_asm.s"))
     a = ap.parse_args()
-    txt = build(lambda: mm_kernel(a.gen), a.gen) + build(lambda: mm_kernel(2, "attn_mm2"), None) + build(exp_kernel, None) + build(l_kernel, None) + build(s_kernel, None) + build(ld_kernel, None) + build(vt_kernel, None) + hdr_text()
+    txt = build(lambda: mm_kernel(a.gen, "attn_pv", merge=True), a.gen) + build(lambda: mm_kernel(2, "attn_mm2"), None) + build(exp_kernel, None) + build(l_kernel, None) + build(vt_kernel, None) + hdr_text()
     with open(a.o, "w") as f:
         f.write("// Generated by gen_attn_asm.py. Do not edit.\n\t.text\n" + txt)
     print(f"-> {a.o}")

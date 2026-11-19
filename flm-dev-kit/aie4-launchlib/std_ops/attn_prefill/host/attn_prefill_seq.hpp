@@ -123,20 +123,43 @@ inline void prefill(npu_utils::npu_sequence &seq, int L, int cap, int kv_rows, i
   const uint32_t per = class_rounds(L);
   const bool split = split_heads(L);  // column c runs only kv head c
 
-  // Each action goes to the uC of its column: the tokens of shim c go to the controller of column c.
-  seq.uc(cert::UcSplit::per_column);
+  // All actions run on uC 0: the tokens of all shims go to the controller of column 0. The columns go in phases
+  // (a phase for all columns, then the next phase), so that a wait of one column does not stop the others.
+  for (int c = 0; c < COLS; ++c)
+    if (col_groups(L, c))  // no header: the cores of the column stay at the stream read
+      shim_linear(seq, {c, dma_dir::mm2s, SHIM_K}, SHIM_BD_HDR, hdr, 0, HDR_WORDS);
+  for (int c = 0; c < COLS; ++c)
+    if (col_groups(L, c))
+      seq.lock_acquire(std::format("{}_{}_0", HDR_LOCK_NAME, c), 1);  // the header is in L1 of core (c, 0)
+  const int heads = split ? 1 : KV_HEADS;  // the kv heads of a column
+  for (int j = 0; j < heads; ++j)
+  for (int phase = 0; phase < 3; ++phase)
   for (int c = 0; c < COLS; ++c) {
     const uint32_t n = col_groups(L, c);
     if (!n)
-      continue;  // no header: the cores of the column stay at the stream read
+      continue;
     const uint32_t rounds = (n + ROWS - 1) / ROWS, pad = rounds * ROWS - n, classes = (rounds + per - 1) / per;
     const shim_channel ck{c, dma_dir::mm2s, SHIM_K}, cv{c, dma_dir::mm2s, SHIM_V}, cq{c, dma_dir::mm2s, SHIM_Q};
     [[maybe_unused]] const shim_channel cg{c, dma_dir::mm2s, SHIM_G};  // HAS_GATE only
     const shim_channel co{c, dma_dir::s2mm, SHIM_OUT};
     const std::string core0 = std::format("_{}_0", c);
-    shim_linear(seq, ck, SHIM_BD_HDR, hdr, 0, HDR_WORDS);
-    seq.lock_acquire(HDR_LOCK_NAME + core0, 1);  // the header is in L1 of core (c, 0)
-    for (int h = split ? c : 0; h < (split ? c + 1 : KV_HEADS); ++h) {
+    const int h = split ? c : j;
+    const uint32_t g0 = group0(L, c), at = g0 * TOKENS * row_words + h * Q_WORDS;
+    if (phase == 2) {
+      seq.npu_dma_wait(co);  // the out of the head
+      continue;
+    }
+    if (phase == 1) {
+      seq.npu_dma_wait(co);  // the V^T of the head is in the scratch buffer
+      for (uint32_t i = 0; i < classes; ++i)
+        seq.npu_push_bd(cv, SHIM_BD_VT + i, false, std::min(per, rounds - i * per) - 1);
+      shim_copy(seq, co, SHIM_BD_OUT + 1, out, at, {n, 1, TOKENS, Q_WORDS}, {step * row_words, 0, row_words, 1},
+                pad == 0);
+      if (pad)
+        shim_linear(seq, co, SHIM_BD_OUT + 2, scratch, dump, pad * CORE_WORDS, true);
+      continue;
+    }
+    {
       // A kv head writes its shim BDs again (the BDs of the head before are complete: its out token came).
       // The BDs with a run-time length (word 2): the natural V blocks in and the V^T blocks out (the transposer), the
       // K blocks and the V^T pass units ([pass][d tile][block of the pass][TILE_WORDS]) of a round of each class.
@@ -162,16 +185,13 @@ inline void prefill(npu_utils::npu_sequence &seq, int L, int cap, int kv_rows, i
         ops.push_back(npu_utils::uc_write32_d{npu_utils::npu_sequence::shim_bd_addr(ck, SHIM_BD_K + i, 2), 1 + i});
         ops.push_back(npu_utils::uc_write32_d{npu_utils::npu_sequence::shim_bd_addr(cv, SHIM_BD_VT + i, 2), 1 + i});
       }
-      seq.uc(cert::uc(*cert::uc_of_tile(cert::UcSplit::per_column, c, launch::Kind::shim)));
       seq.npu_uc_bundle(ops);
-      seq.uc(cert::UcSplit::per_column);
       // the transposer, then the K blocks of the rounds (class i: the rounds i per .. i per + per - 1)
       seq.npu_push_bd(ck, SHIM_BD_VNAT);
       seq.npu_push_bd(co, SHIM_BD_OUT, true);
       for (uint32_t i = 0; i < classes; ++i)
         seq.npu_push_bd(ck, SHIM_BD_K + i, false, std::min(per, rounds - i * per) - 1);
       // q and gate of the groups of the column (kv head h); a last round with less than ROWS groups reads the dump area
-      const uint32_t g0 = group0(L, c), at = g0 * TOKENS * row_words + h * Q_WORDS;
       shim_copy(seq, cq, SHIM_BD_Q, q, at, {n, 1, TOKENS, Q_WORDS}, {step * row_words, 0, row_words, 1});
       if constexpr (HAS_GATE)
         shim_copy(seq, cg, SHIM_BD_GATE, gate, g0 * TOKENS * gate_words + h * Q_WORDS, {n, 1, TOKENS, Q_WORDS},
@@ -181,17 +201,8 @@ inline void prefill(npu_utils::npu_sequence &seq, int L, int cap, int kv_rows, i
         if constexpr (HAS_GATE)
           shim_linear(seq, cg, SHIM_BD_GATE + 1, scratch, dump, pad * CORE_WORDS);
       }
-      seq.npu_dma_wait(co);  // the V^T of the head is in the scratch buffer
-      for (uint32_t i = 0; i < classes; ++i)
-        seq.npu_push_bd(cv, SHIM_BD_VT + i, false, std::min(per, rounds - i * per) - 1);
-      shim_copy(seq, co, SHIM_BD_OUT + 1, out, at, {n, 1, TOKENS, Q_WORDS}, {step * row_words, 0, row_words, 1},
-                pad == 0);
-      if (pad)
-        shim_linear(seq, co, SHIM_BD_OUT + 2, scratch, dump, pad * CORE_WORDS, true);
-      seq.npu_dma_wait(co);  // the out of the head
     }
   }
-  seq.uc(cert::UcSplit::uc_0);
 }
 
 /// prefill as an op of an app (program attn_prefill/attn_prefill_row). `rerun` is possible.

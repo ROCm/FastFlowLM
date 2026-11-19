@@ -137,7 +137,10 @@ def make_numbers(config):
     n.add("V_AT", n.K_AT + n.KV_HEADS * n.HEAD_DIM, "bf16 index of v in a qkv row.")
     n.add("ROW", n.V_AT + n.KV_HEADS * n.HEAD_DIM, "bf16 in a qkv row.")
     # Array
+    # 3 columns: the launch library loads the next program (attn_prefill: 3 columns) on the packet routes of this one.
     n.add("COLS", 3, "Columns of the design.")
+    # With one uC, a 3rd column was slower at each L (L 4095: 830 -> 866 us; L 64: 25.7 -> 27.1 us; 2026-11-18)
+    n.add("RUN_COLS", 2, "Columns that a launch of more than ONE_COL_ROWS rows uses (host/qk_norm_rope_seq.hpp).")
     n.add("CORES", 4, "Cores in a column.")
     n.add("Q_CORES", 3, "Cores of a column that do q rows: 0 .. Q_CORES - 1.")
     n.add("K_CORE", 3, "The core of a column that does the k and v rows.")
@@ -184,7 +187,8 @@ def make_numbers(config):
     n.add("RTP_BUF_NAME", "qr_rtp", "The RTP buffer of core (c, r) is <RTP_BUF_NAME>_<c>_<r> (q cores and the k core).")
     n.add("BD_ROWS_MAX", 4095, "Largest D1 size (12-bit wrap) of a shim BD: the rows of a column in one pass. "
           "This is a BD field, not a limit on L: the host sequence runs a longer call in passes.")
-    n.add("ONE_COL_ROWS", 8, "A launch of up to this many rows runs on column 0 only (host/qk_norm_rope_seq.hpp).")
+    # L 16: 17.5 us on 1 column, 19.3 on 2; L 24: 19.3 / 20.1; L 32: 21.5 / 21.4 (2026-11-18, single uC)
+    n.add("ONE_COL_ROWS", 24, "A launch of up to this many rows runs on column 0 only (host/qk_norm_rope_seq.hpp).")
     # BDW buffer of a k core (int32): the pos-dependent BD words 0, 1 of its column
     n.add("BDW_IDX_ROPE", 0, "Index in the BDW words: the rope rows.")
     n.add("BDW_IDX_OUT", 2, "Index in the BDW words: output i (K heads, then V heads) at BDW_IDX_OUT + 2 i.")
@@ -358,16 +362,15 @@ def design(n, trace_size=0):
         mems = [tile(c, 1) for c in range(n.COLS)]
         cores = [[tile(c, FIRST_ROW + k) for k in range(n.CORES)] for c in range(n.COLS)]
 
-        # The task-complete tokens of column c go to the controller of column c
-        # (uC 2c; packet id = column), on the two Control32 channels (shim BDs
-        # 16..31 report on channel 1). make trace: all go to column 0, because the
-        # aiecc sequence waits on uC 0 only. Make all token flows before the
-        # launch routes: when they are mixed, the router finds no routing.
+        # The task-complete tokens of all columns go to the controller of column 0
+        # (uC 0; packet id = column), on the two Control32 channels (shim BDs
+        # 16..31 report on channel 1): the sequence runs on uC 0 only. Make all token
+        # flows before the launch routes: when they are mixed, the router finds no routing.
         # make trace: no launch routes (plain XRT, no launch library).
         for c, shim in enumerate(shims):
             shim.attributes["controller_id"] = AttrBuilder.get("PacketInfoAttr")([0, c])
         for c, shim in enumerate(shims):
-            dest = shims[0] if trace_size else shim
+            dest = shims[0]
             for channel in (0, 1):
                 packetflow(c, shim, WireBundle.Control32, channel,
                            [{"dest": dest, "port": WireBundle.Controller32, "channel": 0}])

@@ -73,9 +73,8 @@ namespace gdn_decode
 	{
 		constexpr Dtype bf16 = Dtype::bf16, f32 = Dtype::f32, word = Dtype::word;
 		constexpr uint32_t HS = HEAD_STRIDE, QK_STEP = HEAD_STRIDE / QK_REP * DK, Q = CORES / QK_REP;
-		// Each action goes to the uC of its column (uC 2c): the tokens of shim c go to the controller
-		// of column c (iron/gdn_decode_design.py).
-		seq.uc(cert::UcSplit::per_column);
+		// All actions run on uC 0: the tokens of all shims go to the controller of column 0
+		// (iron/gdn_decode_design.py).
 		// One BD a part for all rounds of the column (nh rounds, round i is the heads HS i + hc ..).
 		// Shim BD ids (SHIM_BD_*; spec 7.4.4, p.336: MM2S 0, 1 and S2MM 0 use BDs 0..15, MM2S 2, 3 and
 		// S2MM 1 use BDs 16..31):
@@ -145,7 +144,6 @@ namespace gdn_decode
 		for (int c = 0; c < COLS; ++c)
 			for (int p = 0; p < 2; ++p)
 				seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_S2MM_OUT[p]});
-		seq.uc(cert::UcSplit::uc_0);
 	}
 
 	/// sequence_fused as an app's op (program gdn_decode/gdn_decode).

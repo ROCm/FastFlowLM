@@ -407,14 +407,14 @@ def design(n):
         # the routes of the app that runs (launch library), so an image with 1 core a column must reach the cores of a 4-core image.
         cores = [[tile(c, FIRST_ROW + r) for r in range(4)] for c in range(n.COLS)]
 
-        # The task-complete tokens of column c go to the controller of column c (uC 2c; packet id = column), on the two
-        # Control32 channels. Make all token flows before the launch routes.
+        # The task-complete tokens of all columns go to the controller of column 0 (packet id = column), on the two
+        # Control32 channels: the sequence runs on uC 0 only. Make all token flows before the launch routes.
         for c, shim in enumerate(shims):
             shim.attributes["controller_id"] = AttrBuilder.get("PacketInfoAttr")([0, c])
         for c, shim in enumerate(shims):
             for channel in (0, 1):
                 packetflow(c, shim, WireBundle.Control32, channel,
-                           [{"dest": shim, "port": WireBundle.Controller32, "channel": 0}])
+                           [{"dest": shims[0], "port": WireBundle.Controller32, "channel": 0}])
         for c in range(n.COLS):
             launch_routes(shims[c], mems[c], cores[c], c)
 

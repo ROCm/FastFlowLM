@@ -47,6 +47,7 @@
 #include <cstring>
 #include <format>
 #include <numeric>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -455,7 +456,8 @@ inline void pack_glu_rows(int k, uint8_t *dst, const uint16_t *gate, const uint1
        bias_gate ? bias_pan.data() : nullptr, 2 * n_half);
 }
 
-/// The sequence of plan `p`. Column c on its uC; a column with no unit does nothing (column 0 always has one).
+/// The sequence of plan `p`. All actions run on uC 0 (the tokens of all shims go to the controller of column 0); the units of the
+/// columns go in turns, so a wait of one column does not stop the others. A column with no unit does nothing (column 0 always has one).
 inline void emit(npu_utils::npu_sequence &seq, const Plan &p, Bind x, Bind wb, Bind y, int x_stride = 0, int y_stride = 0) {
   const Image &q = *p.img;
   const Parts &pt = p.pt;
@@ -468,20 +470,22 @@ inline void emit(npu_utils::npu_sequence &seq, const Plan &p, Bind x, Bind wb, B
   auto xa = [&](uint32_t s) { return (uint32_t)q.x_at + s * XS; };
   auto wa = [&](uint32_t r, uint32_t s) { return (uint32_t)q.x_at + 2 * XS + (2 * r + s) * XS; };
   auto lk = [](const char *name, int c, int i) { return std::format("{}_{}_{}", name, c, i); };
-  seq.uc(cert::UcSplit::per_column);
   for (int c = 0; c < COLS; ++c) {
     const int n_units = p.col_first[c + 1] - p.col_first[c];
     if (n_units == 0) continue;
-    auto w32 = [&](uint32_t off, uint32_t v) { seq.npu_write32(c, MEM_ROW, off, v); };
+    // uC DMA chains (no order in a chain; on one uC, WRITE_32 ops are serial: ~70 ns each): the resets, then the reset ends with
+    // the BD words; then the lock values; then the starts. A reset is a plain word (no other bit is set, CDO 2026-11-18).
+    std::vector<npu_utils::uc_write32> set, bds, starts;
+    auto w32 = [&](uint32_t off, uint32_t v) { bds.push_back({seq.tile_addr(c, MEM_ROW, off), v}); };
     // the mem tile: reset the 13 channels, the lock values, the BD words of the call, start
     std::vector<uint32_t> ctrl = {mt_s2mm_ctrl(P0::MT_S2MM_X), mt_s2mm_ctrl(P0::MT_S2MM_WA), mt_s2mm_ctrl(P0::MT_S2MM_WB), mt_mm2s_ctrl(P0::MT_MM2S_X),
                                   mt_mm2s_ctrl(P0::MT_MM2S_Y)};
     for (int r = 0; r < ROWS; ++r) ctrl.push_back(mt_s2mm_ctrl(P0::MT_S2MM_Y0 + r)), ctrl.push_back(mt_mm2s_ctrl(P0::MT_MM2S_W0 + r));
-    for (uint32_t a : ctrl) seq.npu_maskwrite32(c, MEM_ROW, a, 2, 2);
-    for (uint32_t a : ctrl) seq.npu_maskwrite32(c, MEM_ROW, a, 0, 2);
-    for (int s = 0; s < 2; ++s) seq.set_lock_value(lk(P0::XFREE_NAME, c, s), 1), seq.set_lock_value(lk(P0::XREADY_NAME, c, s), 0);
-    for (int i = 0; i < 2 * ROWS; ++i) seq.set_lock_value(lk(P0::WFREE_NAME, c, i), 1), seq.set_lock_value(lk(P0::WREADY_NAME, c, i), 0);
-    for (int j = 0; j < 2; ++j) seq.set_lock_value(lk(P0::YFREE_NAME, c, j), ROWS), seq.set_lock_value(lk(P0::YFULL_NAME, c, j), 0);
+    for (uint32_t a : ctrl) {
+      set.push_back({seq.tile_addr(c, MEM_ROW, a), 2});
+      w32(a, 0);
+      starts.push_back({seq.tile_addr(c, MEM_ROW, a + 4), a == mt_s2mm_ctrl(P0::MT_S2MM_X) && !hs ? 2u : 0u});
+    }
     for (uint32_t s = 0; s < 2; ++s) {
       if (hs) {
         const uint32_t h = mt_s2mm_bd(P0::MT_S2MM_X, (int)s);
@@ -506,16 +510,32 @@ inline void emit(npu_utils::npu_sequence &seq, const Plan &p, Bind x, Bind wb, B
       const uint32_t at = mt_mm2s_bd(P0::MT_MM2S_Y, (int)j);
       w32(at + 4, bd_w1(ROWS, rows * ROWS * half)), w32(at + 40, (1 - j) << 27 | 1u << 26 | rows << 14);
     }
-    for (uint32_t a : ctrl) w32(a + 4, a == mt_s2mm_ctrl(P0::MT_S2MM_X) && !hs ? 2u : 0u);
+    seq.npu_write32_chain(set);
+    seq.npu_write32_chain(bds);
+    for (int s = 0; s < 2; ++s) seq.set_lock_value(lk(P0::XFREE_NAME, c, s), 1), seq.set_lock_value(lk(P0::XREADY_NAME, c, s), 0);
+    for (int i = 0; i < 2 * ROWS; ++i) seq.set_lock_value(lk(P0::WFREE_NAME, c, i), 1), seq.set_lock_value(lk(P0::WREADY_NAME, c, i), 0);
+    for (int j = 0; j < 2; ++j) seq.set_lock_value(lk(P0::YFREE_NAME, c, j), ROWS), seq.set_lock_value(lk(P0::YFULL_NAME, c, j), 0);
+    seq.npu_write32_chain(starts);
+  }
 
-    // the shim: the head, then per run of units of one block an x push; per unit W A, W B, y
-    const npu_utils::shim_channel xch{c, dma_dir::mm2s, P0::SHIM_MM2S_X}, out{c, dma_dir::s2mm, P0::SHIM_S2MM_OUT};
-    if (hs) shim_copy(seq, xch, P0::SHIM_BD_HEAD, wb, 0, {1, 1, 2, 1024}, {0, 0, 0, 1});
-    std::vector<int> us;
+  // the shim: the head, then per run of units of one block an x push; per unit W A, W B, y. Unit i of each column in turn.
+  std::vector<std::vector<int>> col_us(COLS);
+  std::vector<int> runs(COLS, 0), x_flights(COLS, 0), y_flights(COLS, 0);
+  size_t most = 0;
+  for (int c = 0; c < COLS; ++c) {
+    std::vector<int> &us = col_us[c];
     for (int u = p.col_first[c]; u < p.col_first[c + 1]; ++u) us.push_back(u);
+    if (us.empty()) continue;
     if (us.size() % 2) us.push_back(us.back()); // a kernel group is 2 tiles
-    int run = 0, x_flight = 0, y_flight = 0;
-    for (size_t i = 0; i < us.size(); ++i) {
+    most = std::max(most, us.size());
+    if (hs) shim_copy(seq, {c, dma_dir::mm2s, P0::SHIM_MM2S_X}, P0::SHIM_BD_HEAD, wb, 0, {1, 1, 2, 1024}, {0, 0, 0, 1});
+  }
+  for (size_t i = 0; i < most; ++i)
+    for (int c = 0; c < COLS; ++c) {
+      const std::vector<int> &us = col_us[c];
+      if (i >= us.size()) continue;
+      const npu_utils::shim_channel xch{c, dma_dir::mm2s, P0::SHIM_MM2S_X}, out{c, dma_dir::s2mm, P0::SHIM_S2MM_OUT};
+      int &run = runs[c], &x_flight = x_flights[c], &y_flight = y_flights[c];
       const int b = us[i] / p.Q, qq = us[i] % p.Q;
       if (i == 0 || us[i - 1] / p.Q != b) {
         uint32_t n = 0;
@@ -536,18 +556,20 @@ inline void emit(npu_utils::npu_sequence &seq, const Plan &p, Bind x, Bind wb, B
       ++y_flight;
       if (i == 0) {
         const uint32_t word = (uint32_t)(us.size() / 2) << (P0::RTP_ACT_BITS + P0::RTP_TILES_BITS) | 2u << P0::RTP_ACT_BITS | (uint32_t)p.act;
+        std::vector<npu_utils::uc_write32> words; // one uC DMA chain
         for (int r = 0; r < ROWS; ++r) {
           const std::string rtp = lk(P0::RTP_BUF_NAME, c, r);
-          seq.npu_rtp_write(rtp, P0::RTP_IDX_PARAMS, word);
-          seq.npu_rtp_write(rtp, P0::RTP_IDX_STEPS, (uint32_t)(pt.P * pt.S));
-          seq.lock_release(lk(P0::GO_LOCK_NAME, c, r), 1);
+          words.push_back({seq.buffer_addr(rtp, P0::RTP_IDX_PARAMS), word});
+          words.push_back({seq.buffer_addr(rtp, P0::RTP_IDX_STEPS), (uint32_t)(pt.P * pt.S)});
         }
+        seq.npu_write32_chain(words);
+        for (int r = 0; r < ROWS; ++r) seq.lock_release(lk(P0::GO_LOCK_NAME, c, r), 1);
       }
     }
-    for (; y_flight > 0; --y_flight) seq.npu_dma_wait(out);
-    for (; x_flight > 0; --x_flight) seq.npu_dma_wait(xch);
+  for (int c = 0; c < COLS; ++c) {
+    for (; y_flights[c] > 0; --y_flights[c]) seq.npu_dma_wait({c, dma_dir::s2mm, P0::SHIM_S2MM_OUT});
+    for (; x_flights[c] > 0; --x_flights[c]) seq.npu_dma_wait({c, dma_dir::mm2s, P0::SHIM_MM2S_X});
   }
-  seq.uc(cert::UcSplit::uc_0);
 }
 
 /// emit as an app's op on the image mm/mm_k or mm/mm_glu_k for any K (the tests; an app calls mm::metadata).
@@ -749,8 +771,9 @@ inline void pack_glu_rows(int k, uint8_t *dst, const uint16_t *gate, const uint1
 }
 
 // ------------------------------------------------------------------ the sequence
-/// The sequence of plan `p`. Column c runs on its own uC (2c): the tokens of shim c go to its controller. Column 0 always has a
-/// group, so uC 0 has an op (a rerun needs one). x_stride, y_stride: bf16 between rows (0: K, the y width).
+/// The sequence of plan `p`. All actions run on uC 0: the tokens of all shims go to the controller of column 0. In each segment the
+/// groups of the columns go in turns, so a wait of one column does not stop the others. x_stride, y_stride: bf16 between rows (0: K,
+/// the y width).
 inline void emit(npu_utils::npu_sequence &seq, const Plan &p, Bind x, Bind wb, Bind y, int x_stride = 0, int y_stride = 0) {
   if (p.streamed) return mm_k::emit(seq, p.k_plan, x, wb, y, x_stride, y_stride);
   const Image &q = *p.img;
@@ -776,29 +799,52 @@ inline void emit(npu_utils::npu_sequence &seq, const Plan &p, Bind x, Bind wb, B
     if (xp == 1) shim_copy(seq, ch, bd, x, at, {1, again, rows, x_row}, {0, 0, xs, 1}, token);
     else shim_copy(seq, ch, bd, x, at, {again, rows, xp, pw}, {0, xs, pw, 1}, token);
   };
-  seq.uc(cert::UcSplit::per_column);
+  int most = 0;
   for (int c = 0; c < COLS; ++c) {
     const int groups_c = p.col_first[c + 1] - p.col_first[c];
-    if (groups_c > 0)
-      for (const Wr &w : mem_tile_writes(q, *p.split, lay, p.group, trim ? p.L : 0, trim_y ? p.L : 0, p.w_bufs, p.y_bufs))
-        if (w.mask >= kLockFree && w.mask <= kLockYFull)
-          seq.set_lock_value(std::format("{}_{}_{}", w.mask == kLockFree ? q.wfree_name : w.mask == kLockReady ? q.wready_name : w.mask == kLockYFree ? q.yfree_name : q.yfull_name, c, w.offset), w.value);
-        else if (w.mask)
-          seq.npu_maskwrite32(c, MEM_ROW, w.offset, w.value, w.mask);
-        else
-          seq.npu_write32(c, MEM_ROW, w.offset, w.value);
-    for (int seg = 0; seg < p.segs && groups_c > 0; ++seg) {
-      // The x block: the head columns, then the rows of the segment `again` times and its first `rest` rows. Block row j is row
-      // j % rows. At most 3 BDs on the x channel (the shim queue holds 4): only the last has a token.
-      const uint32_t row0 = (uint32_t)seg * p.seg_rows, rows = std::min<uint32_t>(seg_eff, p.L - row0);
-      const uint32_t again = seg_eff / rows, rest = seg_eff % rows, again_y = seg_y / rows, rest_y = seg_y % rows;
-      const npu_utils::shim_channel ch{c, dma_dir::mm2s, SHIM_MM2S_X}, out{c, dma_dir::s2mm, SHIM_S2MM_OUT};
+    most = std::max(most, groups_c);
+    if (groups_c == 0) continue;
+    // The words go as uC DMA chains (on one uC, ~550 WRITE_32 cost ~40 us). No order in a chain: the resets, then the reset ends
+    // with the BD words; then the lock values and masked words as plain ops; then the starts (the word after a reset word).
+    const std::vector<Wr> ws = mem_tile_writes(q, *p.split, lay, p.group, trim ? p.L : 0, trim_y ? p.L : 0, p.w_bufs, p.y_bufs);
+    std::set<uint32_t> resets;
+    for (const Wr &w : ws)
+      if (w.mask == 2) resets.insert(w.offset);
+    // A reset is a plain word: the design sets no other bit of a DMA control word (CDO 2026-11-18).
+    std::vector<npu_utils::uc_write32> set, bds, starts;
+    for (const Wr &w : ws) {
+      const npu_utils::uc_write32 u = {seq.tile_addr(c, MEM_ROW, w.offset), w.value};
+      if (w.mask == 2) (w.value ? set : bds).push_back(u);
+      else if (!w.mask) (resets.count(w.offset - 4) ? starts : bds).push_back(u);
+    }
+    seq.npu_write32_chain(set);
+    seq.npu_write32_chain(bds);
+    for (const Wr &w : ws)
+      if (w.mask >= kLockFree && w.mask <= kLockYFull)
+        seq.set_lock_value(std::format("{}_{}_{}", w.mask == kLockFree ? q.wfree_name : w.mask == kLockReady ? q.wready_name : w.mask == kLockYFree ? q.yfree_name : q.yfull_name, c, w.offset), w.value);
+      else if (w.mask && w.mask != 2)
+        seq.npu_maskwrite32(c, MEM_ROW, w.offset, w.value, w.mask);
+    seq.npu_write32_chain(starts);
+  }
+  for (int seg = 0; seg < p.segs; ++seg) {
+    // The x block: the head columns, then the rows of the segment `again` times and its first `rest` rows. Block row j is row
+    // j % rows. At most 3 BDs on the x channel (the shim queue holds 4): only the last has a token.
+    const uint32_t row0 = (uint32_t)seg * p.seg_rows, rows = std::min<uint32_t>(seg_eff, p.L - row0);
+    const uint32_t again = seg_eff / rows, rest = seg_eff % rows, again_y = seg_y / rows, rest_y = seg_y % rows;
+    for (int c = 0; c < COLS; ++c) {
+      if (p.col_first[c + 1] == p.col_first[c]) continue;
+      const npu_utils::shim_channel ch{c, dma_dir::mm2s, SHIM_MM2S_X};
       if (head) shim_linear(seq, ch, SHIM_BD_HEAD, wb, 0, seg_eff * (uint32_t)lay.head_words());
       x_copy(ch, SHIM_BD_X, row0 * xs, again, rows, rest == 0);
       if (rest) x_copy(ch, SHIM_BD_X + 1, row0 * xs, 1, rest, true);
-      int flight = 0;
-      bool x_done = false;
-      for (int g = p.col_first[c]; g < p.col_first[c + 1]; ++g) {
+    }
+    std::vector<int> flights(COLS, 0);
+    for (int i = 0; i < most; ++i)
+      for (int c = 0; c < COLS; ++c) {
+        const int g = p.col_first[c] + i, groups_c = p.col_first[c + 1] - p.col_first[c];
+        if (i >= groups_c) continue;
+        const npu_utils::shim_channel ch{c, dma_dir::mm2s, SHIM_MM2S_X}, out{c, dma_dir::s2mm, SHIM_S2MM_OUT};
+        int &flight = flights[c];
         // the group SLOTS back is done when its y is: its BD ids are free
         if (flight == SLOTS) seq.npu_dma_wait(out), --flight;
         ++flight;
@@ -819,26 +865,27 @@ inline void emit(npu_utils::npu_sequence &seq, const Plan &p, Bind x, Bind wb, B
         // go when the x block is in the mem tile. B does not wait.
         shim_copy(seq, {c, dma_dir::mm2s, SHIM_MM2S_WB}, SHIM_BD_WB + slot, wb, head + pg * panel + at_b, {1, w_pieces, steps_b, STEP_WORDS},
                   {0, piece_stride, STEP_WORDS, 1});
-        if (!x_done) seq.npu_dma_wait(ch), x_done = true;
+        if (i == 0) seq.npu_dma_wait(ch);
         shim_copy(seq, {c, dma_dir::mm2s, SHIM_MM2S_WA}, SHIM_BD_WA + slot, wb, head + pg * panel, {1, w_pieces, steps_a, STEP_WORDS},
                   {0, piece_stride, STEP_WORDS, 1});
-        if (g == p.col_first[c] && seg == 0) {
+        if (i == 0 && seg == 0) {
           // The core words of the call: the groups of the core, the activation and the steps, then `go` (the core waits for it
           // before it reads the words). The uC does it here: the x block is still on its way, so it costs no time.
           const uint32_t word = (uint32_t)(groups_c * p.segs) << (RTP_ACT_BITS + RTP_TILES_BITS) | (uint32_t)(p.group * p.split->passes) << RTP_ACT_BITS | (uint32_t)p.act;
+          std::vector<npu_utils::uc_write32> words; // one uC DMA chain
           for (int r = 0; r < q.rows; ++r) {
             const std::string rtp = std::format("{}_{}_{}", q.rtp_name, c, r);
-            seq.npu_rtp_write(rtp, RTP_IDX_PARAMS, word);
-            seq.npu_rtp_write(rtp, RTP_IDX_STEPS, steps);
-            seq.lock_release(std::format("{}_{}_{}", q.go_name, c, r), 1);
+            words.push_back({seq.buffer_addr(rtp, RTP_IDX_PARAMS), word});
+            words.push_back({seq.buffer_addr(rtp, RTP_IDX_STEPS), steps});
           }
+          seq.npu_write32_chain(words);
+          for (int r = 0; r < q.rows; ++r) seq.lock_release(std::format("{}_{}_{}", q.go_name, c, r), 1);
         }
       }
-      // the x block of the next segment comes when every group of this one is done
-      for (; flight > 0; --flight) seq.npu_dma_wait(out);
-    }
+    // the x block of the next segment comes when every group of this one is done
+    for (int c = 0; c < COLS; ++c)
+      for (; flights[c] > 0; --flights[c]) seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_S2MM_OUT});
   }
-  seq.uc(cert::UcSplit::uc_0);
 }
 
 /// emit as an app's op (image mm/<the image of K, L, N, activation and bias>). bias: the weights have a bias (packed with it). glu: the GLU op (image

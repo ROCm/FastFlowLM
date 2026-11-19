@@ -45,6 +45,7 @@ constexpr int K_OFF = QK_K_OFF;                       // bf16 of k in a q|k toke
 constexpr int B_OFF = V_HEADS;                        // bf16 of b in an ab token
 constexpr int ROW = 2 * LANES;                        // fp32 of a result row (64 lanes of an accumulator)
 constexpr float LOG2E = 1.44269504f;
+constexpr int SUB_MIN = 4; // the fewest trips of the inner substitute loop
 
 inline __attribute__((always_inline)) vf to_f(vh x) {
   accf a;
@@ -88,7 +89,8 @@ __attribute__((noinline)) vf recip_1_2(vf d) {
 /// G_i = d_0 .. d_i, beta_i G_i and R_i = d_(i+1) .. d_(CHUNK-1).
 __attribute__((noinline)) void gates(float A, float dt_bias, int n, float *restrict scr) {
   const vf x = aie::add(aie::load_v<LANES>(scr + SCR_A), dt_bias);
-  const vf e = exp2_c(aie::mul(aie::abs(x), -LOG2E).to_vector<float>());
+  // -|x| = min(x, -x): aie::abs becomes a scalar lane loop (1 KB of code)
+  const vf e = exp2_c(aie::mul(aie::min(x, aie::neg(x)), LOG2E).to_vector<float>());
   const vf half = aie::mul(e, 0.5f).to_vector<float>();
   const vf s = aie::mul(half, recip_1_2(aie::add(half, 1.0f))).to_vector<float>();
   const vf s2 = aie::mul(s, s).to_vector<float>();
@@ -100,7 +102,7 @@ __attribute__((noinline)) void gates(float A, float dt_bias, int n, float *restr
   aie::store_v(scr + SCR_DECAY, exp2_c(aie::mul(softplus, A * LOG2E).to_vector<float>()));
 
   const vf b = aie::load_v<LANES>(scr + SCR_B);
-  const vf eb = exp2_c(aie::mul(aie::abs(b), -LOG2E).to_vector<float>());
+  const vf eb = exp2_c(aie::mul(aie::min(b, aie::neg(b)), LOG2E).to_vector<float>());
   const vf r = recip_1_2(aie::add(eb, 1.0f));
   aie::store_v(scr + SCR_BETA, aie::select(r, aie::mul(eb, r).to_vector<float>(), aie::lt(b, 0.0f)));
 
@@ -129,17 +131,20 @@ __attribute__((noinline)) void gates(float A, float dt_bias, int n, float *restr
 /// 1 / sqrt(sum x^2 + eps) of q and k of each token of a block.
 __attribute__((noinline)) void inv_norms(const bf16 *restrict q, const bf16 *restrict k, int ntok,
                                          float *restrict iq, float *restrict ik) {
-#pragma clang loop min_iteration_count(1)
-  for (int t = 0; t < ntok; t++) {
+  // at least SUB_MIN tokens, else no pipelining: the extra tokens are in the block (T >= SUB_MIN), their values unused
+  const int nn = ntok < SUB_MIN ? SUB_MIN : ntok;
+#pragma clang loop min_iteration_count(SUB_MIN)
+  for (int t = 0; t < nn; t++) {
     accf sq = aie::zeros<accfloat, LANES>();
     accf sk = aie::zeros<accfloat, LANES>();
 #pragma unroll
     for (int i = 0; i < KB; i++) {
-      sq = aie::mac_square(sq, aie::load_v<LANES>(q + t * QK_STEP + i * LANES));
-      sk = aie::mac_square(sk, aie::load_v<LANES>(k + t * QK_STEP + i * LANES));
+      sq = aie::mac_square(sq, aie::load_v<LANES>(q + i * LANES));
+      sk = aie::mac_square(sk, aie::load_v<LANES>(k + i * LANES));
     }
-    iq[t] = aie::invsqrt(aie::reduce_add(sq.to_vector<float>()) + L2_EPS);
-    ik[t] = aie::invsqrt(aie::reduce_add(sk.to_vector<float>()) + L2_EPS);
+    *iq++ = aie::invsqrt(aie::reduce_add(sq.to_vector<float>()) + L2_EPS);
+    *ik++ = aie::invsqrt(aie::reduce_add(sk.to_vector<float>()) + L2_EPS);
+    q += QK_STEP, k += QK_STEP;
   }
 }
 
@@ -152,23 +157,32 @@ __attribute__((noinline)) void ingest(const uint8_t *restrict in, int t0, int nt
   const bf16 *q = (const bf16 *)in + (QK_ROUND == 2 ? vcol / DV * DK : 0), *k = q + K_OFF;
   const bf16 *v = (const bf16 *)(in + sizeof(int32_t) * V_OFF) + vcol;
   const bf16 *ab = (const bf16 *)(in + sizeof(int32_t) * AB_OFF);
-  if (ntok)
+  if (ntok) {
     inv_norms(q, k, ntok, scr + SCR_IQ, scr + SCR_IK);
-  for (int t = 0; t < ntok; t++) {
-    const int r = t0 + t;
-    const float iq = scr[SCR_IQ + t], ik = scr[SCR_IK + t];
+    // walking pointers and at least SUB_MIN tokens, else no pipelining: the extra tokens are in the block, their
+    // rows are null rows (zeroed below)
+    const int nn = ntok < SUB_MIN ? SUB_MIN : ntok;
+    const float *siq = scr + SCR_IQ, *sik = scr + SCR_IK;
+    float *sa = scr + SCR_A + t0, *sb = scr + SCR_B + t0;
+    bf16 *kr = kq + t0 * LANES, *vr = vb + t0 * VC;
+    const bf16 *abh = ab + h;
+#pragma clang loop min_iteration_count(SUB_MIN)
+    for (int t = 0; t < nn; t++) {
+      const float iq = *siq++, ik = *sik++;
 #pragma unroll
-    for (int b = 0; b < KB; b++) {
-      const vf kf = to_f(aie::load_v<LANES>(k + t * QK_STEP + b * LANES));
-      const vf qf = to_f(aie::load_v<LANES>(q + t * QK_STEP + b * LANES));
-      const vh qr = aie::mul(qf, iq).to_vector<bf16>();
-      aie::store_v(kq + b * MAT + r * LANES, aie::mul(kf, ik).to_vector<bf16>());
-      aie::store_v(kq + b * MAT + (CHUNK + r) * LANES, aie::mul(qr, bf16(Q_SCALE)).to_vector<bf16>());
+      for (int b = 0; b < KB; b++) {
+        const vf kf = to_f(aie::load_v<LANES>(k + b * LANES));
+        const vf qf = to_f(aie::load_v<LANES>(q + b * LANES));
+        const vh qr = aie::mul(qf, iq).to_vector<bf16>();
+        aie::store_v(kr + b * MAT, aie::mul(kf, ik).to_vector<bf16>());
+        aie::store_v(kr + b * MAT + CHUNK * LANES, aie::mul(qr, bf16(Q_SCALE)).to_vector<bf16>());
+      }
+      aie::store_v(vr, aie::load_v<LANES>(v));
+      aie::store_v(vr + LANES, aie::load_v<LANES>(v + LANES));
+      *sa++ = (float)abh[0];
+      *sb++ = (float)abh[B_OFF];
+      q += QK_STEP, k += QK_STEP, v += V_STEP, abh += AB_STEP, kr += LANES, vr += VC;
     }
-    aie::store_v(vb + r * VC, aie::load_v<LANES>(v + t * V_STEP));
-    aie::store_v(vb + r * VC + LANES, aie::load_v<LANES>(v + t * V_STEP + LANES));
-    scr[SCR_A + r] = (float)ab[t * AB_STEP + h];
-    scr[SCR_B + r] = (float)ab[t * AB_STEP + B_OFF + h];
   }
   for (int r = t0 + ntok; r < t0 + T; r++) {
 #pragma unroll
@@ -215,42 +229,63 @@ __attribute__((noinline)) void mmac_rows(const bf16 *vec, const bf16 *m, float *
       aie::store_v(out + (g * LANES + r) * ROW, aie::accum<accfloat, ROW>(acc[g][r]).to_vector<float>());
 }
 
-/// The transpose of one natural piece block nat [64 k][LANES v] bf16 (an MMAC matrix): MMAC c with the one-hot vec
-/// c gives column c (64 k) in its lanes. Row c of d0 = its first LANES k, of d1 = the next LANES k.
-__attribute__((noinline)) void transpose(const bf16 *restrict nat, const bf16 *restrict onehot, bf16 *restrict d0,
-                                         bf16 *restrict d1) {
-  load_staging((v64bfloat16 *)nat);
-  staging_to_matrix_m32x64bfloat16();
-  v64accfloat acc[LANES];
+/// The staging of an MMAC matrix ([64 n][LANES k] bf16): rows 0 .. LANES - 1 from a, rows LANES .. from b.
+inline __attribute__((always_inline)) void stage(const bf16 *a, const bf16 *b) {
 #pragma unroll
-  for (int c = 0; c < LANES; c++)
-    acc[c] = mac_conf(*(const v32bfloat16 *)(onehot + c * LANES), undef_v64accfloat(), 1);
-#pragma unroll
-  for (int c = 0; c < LANES; c++) {
-    const aie::vector<bf16, ROW> w = aie::accum<accfloat, ROW>(acc[c]).to_vector<bf16>();
-    aie::store_v(d0 + c * LANES, w.extract<LANES>(0));
-    aie::store_v(d1 + c * LANES, w.extract<LANES>(1));
+  for (int i = 0; i < 16; i++) {
+    insert_staging(*(const v64bfloat16 *)(a + i * ROW), i);
+    insert_staging(*(const v64bfloat16 *)(b + i * ROW), 16 + i);
   }
 }
 
-/// The 2 bf16 pieces of the state (lo, hi: [DK k][LANES v] fp32) as MMAC matrices: pt0 (hi piece), pt1 (lo piece)
-/// = [KB][VC v][LANES k]. nat: room for 2 matrices.
+/// n one-hot transposes: block i = rows a + i s (LANES rows: the even outputs) and b + i s (the odd outputs),
+/// [LANES][LANES] bf16 each. MMAC c with the one-hot vec c gives column c of both in its 64 lanes: row c of
+/// d + i MAT ([LANES][ROW] bf16) = column c of the a rows, then of the b rows (one 128-byte store).
+__attribute__((noinline)) void transpose(const bf16 *restrict a, const bf16 *restrict b, int s,
+                                         const bf16 *restrict onehot, int n, bf16 *restrict d, int zero) {
+  // the staging of the next block goes under the MMACs of this one (the last trip stages block 0 again: not used)
+  stage(a, b);
+#pragma clang loop unroll(disable)
+  for (int i = 0; i < n; i++) {
+    staging_to_matrix_m32x64bfloat16();
+    const int nx = (i + 1 < n ? i + 1 : 0) * s;
+    stage(a + nx, b + nx);
+    // zero (= 0, not known here) makes Peano load the one-hot vecs again each block: else it keeps them in
+    // registers and on the stack (a serial reload chain)
+    const bf16 *oh = onehot + i * zero;
+    v64accfloat acc[LANES];
+#pragma unroll
+    for (int c = 0; c < LANES; c++)
+      acc[c] = mac_conf(*(const v32bfloat16 *)(oh + c * LANES), undef_v64accfloat(), 1);
+#pragma unroll
+    for (int c = 0; c < LANES; c++)
+      aie::store_v(d + c * ROW, aie::accum<accfloat, ROW>(acc[c]).to_vector<bf16>());
+    d += MAT;
+  }
+}
+
+/// The 2 bf16 pieces of the state (lo: v 0 .. LANES - 1, hi: the next LANES v; [DK k][LANES v] fp32 each) as MMAC
+/// matrices: pt0 (hi piece), pt1 (lo piece) = [KB][VC v][LANES k]. nat: room for 4 matrices.
 __attribute__((noinline)) void make_pieces(const float *restrict lo, const float *restrict hi, bf16 *restrict nat,
                                            const bf16 *restrict onehot, bf16 *restrict pt0, bf16 *restrict pt1) {
+#pragma clang loop unroll(disable)
   for (int h = 0; h < 2; h++) {
-    const float *s = h ? hi : lo;
-    for (int b = 0; b < KB; b += 2) {
-#pragma clang loop min_iteration_count(ROW)
-      for (int k = 0; k < ROW; k++) {
-        const vf x = aie::load_v<LANES>(s + (b * LANES + k) * LANES);
-        const vh p0 = to_h(x);
-        aie::store_v(nat + k * LANES, p0);
-        aie::store_v(nat + MAT + k * LANES, to_h(aie::sub(x, to_f(p0))));
-      }
-      const int off = b * MAT + h * LANES * LANES;
-      transpose(nat, onehot, pt0 + off, pt0 + off + MAT);
-      transpose(nat + MAT, onehot, pt1 + off, pt1 + off + MAT);
+    // 2 k blocks: the rows of the even v (lo | hi lanes 0, 2, ..) and of the odd v of each piece to nat (even hi,
+    // odd hi, even lo, odd lo: one matrix each); the transposes then give 2 v rows a store. Walking pointers.
+    const float *sl = lo + h * 2 * LANES * LANES, *sh = hi + h * 2 * LANES * LANES;
+    bf16 *d = nat;
+#pragma clang loop min_iteration_count(2 * LANES)
+    for (int k = 0; k < 2 * LANES; k++) {
+      const auto [e, o] = aie::interleave_unzip(aie::load_v<LANES>(sl), aie::load_v<LANES>(sh), 1);
+      const vh pe = to_h(e), po = to_h(o);
+      aie::store_v(d, pe);
+      aie::store_v(d + MAT, po);
+      aie::store_v(d + 2 * MAT, to_h(aie::sub(e, to_f(pe))));
+      aie::store_v(d + 3 * MAT, to_h(aie::sub(o, to_f(po))));
+      sl += LANES, sh += LANES, d += LANES;
     }
+    transpose(nat, nat + MAT, MAT / 2, onehot, 2, pt0 + h * 2 * MAT, 0);
+    transpose(nat + 2 * MAT, nat + 3 * MAT, MAT / 2, onehot, 2, pt1 + h * 2 * MAT, 0);
   }
 }
 
@@ -258,35 +293,46 @@ __attribute__((noinline)) void make_pieces(const float *restrict lo, const float
 /// b_i E_ij K^_i K^_j for j < i (else 0); row CHUNK + i (Q^_i K^_j) becomes E_ij Q^_i K^_j for j <= i (else 0).
 __attribute__((noinline)) void coef_rows(float *restrict g, const bf16 *restrict onehot, const float *restrict scr,
                                          int n) {
+  // at least SUB_MIN rows (the rows of null tokens are 0 and stay 0), walking pointers: else no pipelining
   vf e = aie::zeros<float, LANES>();
-#pragma clang loop min_iteration_count(1)
-  for (int i = 0; i < n; i++) {
-    const vf ep = aie::mul(e, scr[SCR_DECAY + i]).to_vector<float>(); // E_ij, j < i
-    e = aie::add(ep, to_f(aie::load_v<LANES>(onehot + i * LANES)));   // E_ii = 1
-    const vf a = aie::mul(ep, scr[SCR_BETA + i]).to_vector<float>();
-    aie::store_v(g + i * ROW, aie::mul(a, aie::load_v<LANES>(g + i * ROW)).to_vector<float>());
-    aie::store_v(g + (CHUNK + i) * ROW, aie::mul(e, aie::load_v<LANES>(g + (CHUNK + i) * ROW)).to_vector<float>());
+  const float *sd = scr + SCR_DECAY, *sb = scr + SCR_BETA;
+  const bf16 *oh = onehot;
+  float *gk = g, *gq = g + CHUNK * ROW;
+  const int nn = n < SUB_MIN ? SUB_MIN : n;
+#pragma clang loop min_iteration_count(SUB_MIN)
+  for (int i = 0; i < nn; i++) {
+    const vf ep = aie::mul(e, *sd++).to_vector<float>(); // E_ij, j < i
+    e = aie::add(ep, to_f(aie::load_v<LANES>(oh)));      // E_ii = 1
+    const vf a = aie::mul(ep, *sb++).to_vector<float>();
+    gq[CHUNK] = gq[i]; // E_ii Q^_i K^_i: the last term of o_i (substitute)
+    aie::store_v(gk, aie::mul(a, aie::load_v<LANES>(gk)).to_vector<float>());
+    aie::store_v(gq, aie::mul(ep, aie::load_v<LANES>(gq)).to_vector<float>());
+    oh += LANES, gk += ROW, gq += ROW;
   }
 }
 
 /// In place in xp ([ROWS][VC] fp32: X rows, then P rows, of the hi piece; xl: the same of the lo piece), for the
 /// n tokens of the chunk: Y_t = b_t v_t - b_t G_t X_t, and G_t P_t. The rows of the null tokens are zeros (X, P
 /// of a zero vec) and stay.
-__attribute__((noinline)) void init_yo(float *restrict xp, const float *restrict xl, const bf16 *restrict vb,
-                                       const float *restrict scr, int n) {
-  // walking pointers: with indexed addresses Peano needs 65 cycles a token
-  const float *sb = scr + SCR_BETA, *sbg = scr + SCR_BG, *sg = scr + SCR_G, *lx = xl, *lp = xl + CHUNK * VC;
-  float *x = xp, *p = xp + CHUNK * VC;
-#pragma clang loop min_iteration_count(1)
-  for (int t = 0; t < n; t++) {
+__attribute__((noinline)) void init_yo(float *restrict x, float *restrict p, const float *restrict lx,
+                                       const float *restrict lp, const bf16 *restrict vb, const float *restrict scr,
+                                       int n) {
+  // walking pointers and one restrict pointer per stream: else Peano does not pipeline (32-65 cycles a token)
+  const float *sb = scr + SCR_BETA, *sbg = scr + SCR_BG, *sg = scr + SCR_G;
+  // at least SUB_MIN tokens (null tokens: v = X = P = 0, beta = 0 give zero rows), else no pipelining
+  const int nn = n < SUB_MIN ? SUB_MIN : n;
+#pragma clang loop min_iteration_count(SUB_MIN)
+  for (int t = 0; t < nn; t++) {
     const float b = *sb++, bg = *sbg++, g = *sg++;
 #pragma unroll
     for (int h = 0; h < 2; h++) {
-      accf y = aie::mul(to_f(aie::load_v<LANES>(vb)), b);
-      y = aie::msc(y, aie::load_v<LANES>(x), bg);
-      y = aie::msc(y, aie::load_v<LANES>(lx), bg);
+      const auto v = to_f(aie::load_v<LANES>(vb)), x0 = aie::load_v<LANES>(x), x1 = aie::load_v<LANES>(lx);
+      const auto p0 = aie::load_v<LANES>(p), p1 = aie::load_v<LANES>(lp);
+      accf y = aie::mul(v, b);
+      y = aie::msc(y, x0, bg);
+      y = aie::msc(y, x1, bg);
       aie::store_v(x, y.to_vector<float>());
-      aie::store_v(p, aie::mul(aie::add(aie::load_v<LANES>(p), aie::load_v<LANES>(lp)), g).to_vector<float>());
+      aie::store_v(p, aie::mul(aie::add(p0, p1), g).to_vector<float>());
       vb += LANES, x += LANES, lx += LANES, p += LANES, lp += LANES;
     }
   }
@@ -305,77 +351,90 @@ __attribute__((noinline)) void substitute(float *xp, const float *restrict g, in
     u1.from_vector(aie::load_v<LANES>(yi + LANES));
     o0.from_vector(aie::load_v<LANES>(oi));
     o1.from_vector(aie::load_v<LANES>(oi + LANES));
+    // 2 j a trip, at least SUB_MIN j: the coefficients of j >= i are 0 (cq_ii is in lane CHUNK), so the pipeliner
+    // can work and no register copies are needed
+    const float dq = cq[CHUNK];
     const float *uj = xp;
-    for (int j = 0; j < i; j++) {
+    const int jn = i < SUB_MIN ? SUB_MIN : (i + 1) & ~1;
+    static_assert(SUB_MIN % 2 == 0);
+#pragma clang loop min_iteration_count(SUB_MIN / 2)
+    for (int j = 0; j < jn; j += 2) {
       const vf a0 = aie::load_v<LANES>(uj), a1 = aie::load_v<LANES>(uj + LANES);
-      const float a = *ca++, m = *cq++;
-      uj += VC;
+      const vf b0 = aie::load_v<LANES>(uj + VC), b1 = aie::load_v<LANES>(uj + VC + LANES);
+      const float a = ca[0], m = cq[0], ab = ca[1], mb = cq[1];
+      ca += 2, cq += 2, uj += 2 * VC;
       u0 = aie::msc(u0, a0, a);
       u1 = aie::msc(u1, a1, a);
       o0 = aie::mac(o0, a0, m);
       o1 = aie::mac(o1, a1, m);
+      u0 = aie::msc(u0, b0, ab);
+      u1 = aie::msc(u1, b1, ab);
+      o0 = aie::mac(o0, b0, mb);
+      o1 = aie::mac(o1, b1, mb);
     }
     const vf w0 = u0.to_vector<float>(), w1 = u1.to_vector<float>();
     aie::store_v(yi, w0);
     aie::store_v(yi + LANES, w1);
-    aie::store_v(oi, aie::mac(o0, w0, *cq).to_vector<float>());
-    aie::store_v(oi + LANES, aie::mac(o1, w1, *cq).to_vector<float>());
+    aie::store_v(oi, aie::mac(o0, w0, dq).to_vector<float>());
+    aie::store_v(oi + LANES, aie::mac(o1, w1, dq).to_vector<float>());
   }
 }
 
-/// s = c s, S_HALF_WORDS fp32, 4 vectors a trip.
-__attribute__((noinline)) void scale_half(float *s, float c) {
+/// d = c s, S_HALF_WORDS fp32, 4 vectors a trip. d = s is allowed: each vector is read before it is written.
+/// restrict d and s: else Peano keeps the loads of a trip after the stores of the trip before (no pipelining).
+__attribute__((noinline)) void scale_half(float *restrict d, const float *restrict s, float c) {
   static_assert(S_HALF_WORDS % (4 * LANES) == 0);
 #pragma clang loop min_iteration_count(S_HALF_WORDS / LANES / 4)
   for (int w = 0; w < S_HALF_WORDS; w += 4 * LANES) {
-    vf v[4];
 #pragma unroll
-    for (int j = 0; j < 4; j++) v[j] = aie::mul(aie::load_v<LANES>(s + w + j * LANES), c).to_vector<float>();
-#pragma unroll
-    for (int j = 0; j < 4; j++) aie::store_v(s + w + j * LANES, v[j]);
+    for (int j = 0; j < 4; j++) aie::store_v(d + j * LANES, aie::mul(aie::load_v<LANES>(s + j * LANES), c).to_vector<float>());
+    s += 4 * LANES, d += 4 * LANES;
   }
 }
 
 /// The U_PIECES bf16 pieces of u'_t = R_t u_t (u: [CHUNK][VC] fp32) as MMAC matrices: nat + p MAT =
-/// [half][CHUNK t][LANES v] (n = half CHUNK + t), so that a one-hot transpose gives [VC v][CHUNK t].
+/// [even v | odd v][CHUNK t][LANES] (n = half CHUNK + t), so that a one-hot transpose gives [VC v][CHUNK t].
 __attribute__((noinline)) void u_pieces(const float *restrict u, const float *restrict scr, bf16 *restrict nat) {
+  // walking pointers: with indexed addresses Peano does not pipeline the loop (35 cycles a token)
+  const float *sr = scr + SCR_R;
+  bf16 *d = nat;
 #pragma clang loop min_iteration_count(CHUNK)
   for (int t = 0; t < CHUNK; t++) {
-    const float r = scr[SCR_R + t];
+    const float r = *sr++;
+    const auto [e, o] = aie::interleave_unzip(aie::load_v<LANES>(u), aie::load_v<LANES>(u + LANES), 1);
+    vf x[2] = {aie::mul(e, r).to_vector<float>(), aie::mul(o, r).to_vector<float>()};
 #pragma unroll
     for (int h = 0; h < 2; h++) {
-      vf x = aie::mul(aie::load_v<LANES>(u + t * VC + h * LANES), r).to_vector<float>();
-      bf16 *d = nat + (h * CHUNK + t) * LANES;
 #pragma unroll
       for (int p = 0; p < U_PIECES; p++) {
-        const vh q = to_h(x);
-        aie::store_v(d + p * MAT, q);
-        x = aie::sub(x, to_f(q));
+        const vh q = to_h(x[h]);
+        aie::store_v(d + h * CHUNK * LANES + p * MAT, q);
+        x[h] = aie::sub(x[h], to_f(q));
       }
     }
+    u += VC, d += LANES;
   }
 }
 
 /// LANES state rows k (an accumulator = lo row | hi row = the VC lanes) += sum over the U_PIECES matrices
-/// m + p MAT ([VC v][CHUNK t]) of the K^T rows kt ([LANES k][CHUNK t]) against them.
+/// m + p MAT ([VC v][CHUNK t]) of the K^T rows kt + i ROW ([CHUNK t] each) against them.
 __attribute__((noinline)) void upd_rows(float *restrict lo, float *restrict hi, const bf16 *restrict kt,
-                                        const bf16 *restrict m) {
+                                        const bf16 *restrict m, int zero) {
   v64accfloat acc[LANES];
 #pragma unroll
   for (int i = 0; i < LANES; i++)
     acc[i] = concat(*(const v32accfloat *)(lo + i * LANES), *(const v32accfloat *)(hi + i * LANES));
-  // The vecs are the same for each piece. A volatile pointer makes Peano load them again each trip: else it
-  // keeps the 32 vecs on the stack (1.1 KB more code).
-  const bf16 *volatile ktv = kt;
   load_staging((v64bfloat16 *)m); // the next piece is staged under the MMACs of this one (the last trip: piece 0, not used)
 #pragma clang loop unroll(disable)
   for (int p = 0; p < U_PIECES; p++) {
     staging_to_matrix_m32x64bfloat16();
     load_staging((v64bfloat16 *)(m + (p + 1 < U_PIECES ? p + 1 : 0) * MAT));
-    const bf16 *x = ktv;
+    // The vecs are the same for each piece. zero (= 0, not known here) makes Peano load them again each trip: else
+    // it keeps the 32 vecs on the stack (1.1 KB more code). A volatile pointer did the same but blocks the overlap.
+    const bf16 *x = kt + p * zero;
 #pragma unroll
     for (int i = 0; i < LANES; i++)
-      acc[i] = mac_conf(*(const v32bfloat16 *)(x + i * LANES), acc[i], 0);
+      acc[i] = mac_conf(*(const v32bfloat16 *)(x + i * ROW), acc[i], 0);
   }
 #pragma unroll
   for (int i = 0; i < LANES; i++) {
@@ -389,19 +448,16 @@ __attribute__((noinline)) void upd_rows(float *restrict lo, float *restrict hi, 
 /// rows are sent); gm: the place of the transposed u' pieces.
 __attribute__((noinline)) void update(float *restrict lo, float *restrict hi, bf16 *restrict kq, float *restrict xp,
                                       bf16 *restrict gm, const bf16 *restrict onehot, const float *restrict scr) {
-  bf16 *kt = (bf16 *)(xp + CHUNK * VC), *spare = gm + U_PIECES * MAT;
-#pragma clang loop unroll(disable)
-  for (int b = 0; b < KB; b++) // MMAC c of block b: lanes 0 .. CHUNK - 1 = K^T row b LANES + c (the Q^ lanes: spare)
-    transpose(kq + b * MAT, onehot, kt + b * LANES * LANES, spare);
+  bf16 *kt = (bf16 *)(xp + CHUNK * VC);
+  // the K^ rows of k blocks 2 j and 2 j + 1: row c of kt + j MAT = K^T row 2 j LANES + c | row (2 j + 1) LANES + c
+  transpose(kq, kq + MAT, 2 * MAT, onehot, KB / 2, kt, 0);
   u_pieces(xp, scr, kq);
-#pragma clang loop unroll(disable)
-  for (int p = 0; p < U_PIECES; p++)
-    transpose(kq + p * MAT, onehot, gm + p * MAT, gm + p * MAT + LANES * LANES);
-  scale_half(lo, scr[SCR_G + CHUNK - 1]);
-  scale_half(hi, scr[SCR_G + CHUNK - 1]);
+  transpose(kq, kq + MAT / 2, MAT, onehot, U_PIECES, gm, 0);
+  scale_half(lo, lo, scr[SCR_G + CHUNK - 1]);
+  scale_half(hi, hi, scr[SCR_G + CHUNK - 1]);
 #pragma clang loop unroll(disable)
   for (int b = 0; b < KB; b++)
-    upd_rows(lo + b * LANES * LANES, hi + b * LANES * LANES, kt + b * LANES * LANES, gm);
+    upd_rows(lo + b * LANES * LANES, hi + b * LANES * LANES, kt + b / 2 * MAT + b % 2 * LANES, gm, 0);
 }
 
 /// T rows of o (fp32) to an output block (bf16).
@@ -503,7 +559,7 @@ void prefill(const Bufs &bf, int L, int nr, int head0, int vcol) {
         gates(A[j], dt_bias[j], n, scr);
         mmac_rows(kq, bf.pt0, xp); // X, P of the hi piece
         mmac_rows(kq, bf.pt1, gm); // X, P of the lo piece
-        init_yo(xp, gm, vb, scr, n);
+        init_yo(xp, xp + CHUNK * VC, gm, gm + CHUNK * VC, vb, scr, n);
         mmac_rows(kq, kq, gm);     // K^ K^^T, Q^ K^^T
         coef_rows(gm, onehot, scr, n);
         substitute(xp, gm, n);

@@ -406,8 +406,7 @@ def design(n, trace_size=0):
         for c, shim in enumerate(shims):
             for channel in (0, 1):
                 packetflow(c, shim, WireBundle.Control32, channel,
-                           [{"dest": shim if (n.DYN and not trace_size) else shims[0],
-                             "port": WireBundle.Controller32, "channel": 0}])  # dyn: one uC a column (as mm_xr)
+                           [{"dest": shims[0], "port": WireBundle.Controller32, "channel": 0}])  # the sequence runs on uC 0 only
         if not trace_size:  # the trace build runs with plain XRT: no launch library
             for c in range(n.COLS):
                 launch_routes(shims[c], mems[c], cores[c], c)

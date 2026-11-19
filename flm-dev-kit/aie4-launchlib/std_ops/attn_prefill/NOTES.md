@@ -73,6 +73,8 @@ All dates are 2026. Rows of 11-10 are the old program. Rows from 11-11 are `attn
 | 11-12 | long context test (no program change) | 16 shapes with pos + L = 4096, 8192, 16384, 32768 and L = 8, 64, 256, 1024; L 32768 at pos 0 | all PASS (rel L2 2.5e-3 to 2.6e-3); table in section 3 | the limit on L is a platform limit (section 7), not a design one |
 | 11-12 | config flag `HAS_GATE` (bool; user: Llama-like models have no gate on the attention output) | config, design, kernel, sequence, app, tests: `false` removes the gate channel (`SHIM_G`, `MT_S2MM_G`, the gate BDs of the mem tile, the 2 gate BDs and 2 locks of the core, `SHIM_BD_GATE`), the `gate` buffer and the `gate`, `gate_stride` arguments of `metadata`; the kernel makes y / l (`finalize_plain`: one reciprocal a row, 3 Newton steps) in P instead of the gated `finalize`. `config_nogate.toml`, `trace_nogate.toml` | `true`: kernel object byte-identical to before (PM 15904 B, 224 B free), same numbers (47.3 / 69.5 / 492.7 / 1016.8 us at 8 @ 0 / 64 @ 0 / 256 @ 1000 / 1024 @ 0). `false`: PM 15904 B (the same), HW tests PASS (8 shapes), trace PASS; 8 @ 0 47.3 -> 36.5; 64 @ 0 69.5 -> 46.3; 128 @ 56 171.8 -> 115.2; 256 @ 1000 492.7 -> 408.5; 512 @ 312 635.3 -> 485.4; 1024 @ 0 1016.8 -> 765.1; 2048 @ 0 2778.7 -> 2290.0 us | no gate DMA, no sigmoid (exp2 and 2 Newton steps a value) in the finalize; the finalize was 19 % of the cycles at 256 @ 1000 |
 | 2026-11-14 | final benchmark after `fill_idle` | no code change. One method for all ops: 1 cold + 100 reruns, 3 rounds, load 0.4 to 1.5 (`../BENCHMARK_2026-11-14.md`) | 1@0 47.0 -> 47.9; 8@1000 90.4 -> 90.5; 256@0 218.9 -> 216.7; 256@1000 494.4 -> 488.5; 1024@0 1022 -> 1013; 64@30000 2543 -> 2559. Unit: us a call. | no change (+2 % at 1@0, the others within 1.2 %): the op uses all 3 column uCs |
+| 2026-11-17 | gate finalize as the asm leaf `attn_fin_asm` (open item 2) | `kernel/asm_row/gen_fin_asm.py` makes `fin_asm.s` (modulo schedule, II 9 = the v-slot bound: 9 vector ops a row of 32 lanes; no prologue, no epilogue: a step table of the store); `attn_prefill_row.cc` calls it 8 times a chunk (4 d tiles x 2 halves); the C `finalize` is removed; `finalize_plain` (no gate) is still C | A/B in one session, `--chain 0 --calls 100 --reps 3`, median of 3 rounds: 2048 @ 0 2779.5 -> 2380.4 us (-14.4 %); 2048 @ 2048 5746.5 -> 5362.2 us (-6.7 %). `make test` (24 PASS, `--calls 25`): 1 @ 0 39.6, 64 @ 0 52.2, 256 @ 0 163.7, 256 @ 1000 434.4, 1024 @ 0 812.4 us (11-14: 47.9, 69.8, 216.7, 488.5, 1013). rel L2 and cosine bit-identical to the C form at 2048 (1.60e-3 / 2.56e-3). PM 15904 -> 15968 B (160 B free) | (verified 2026-11-17, HW run) the gated call is now 4 % above the no-gate call at 2048 @ 0 (2290) |
+| ATTN2 try 4 | PV: y load and y store inside the MMAC leaf | `gen_attn_asm.py`: one leaf `attn_pv` (x, port, yl, ys, steps, cfg0, store) with a second 32 B aligned entry `attn_mm` (QK, PV pass 0). attn_pv loads the 128 y halves (`vlda cm half`) in the free a slots before and during the staging of step 0; after the last MMAC, `jz store` then 128 `vst cm half`. `attn_ld` and `attn_s` removed. x loads stay `vlda` | A/B vs base, `--chain 0 --calls 100 --reps 3`, median of 3 interleaved rounds: 2048 @ 0 2377.4 -> 2306.8 (-3.0 %); 2048 @ 2048 5355.6 -> 5177.6 (-3.3 %); 2048 @ 6144 11324.1 -> 10901.7 (-3.7 %) us. rel L2 / cos identical (1.60e-3 / 0.9999987 at 2048 @ 0). 23 shapes + chain PASS. PM 15808 -> 15936 B (192 B free) | (verified HW run, logs `<work>/r2/mx/attn2/logs/t6*`) no call and prologue for attn_ld / attn_s; the loads fill idle a slots |
 
 - Sum of 11-10 (old program, baseline -> final): 64 @ 0 127.8 -> 78.0; 37 @ 5 101.8 -> 67.1; 128 @ 300 598.9 -> 236.2;
   256 @ 0 509.5 -> 257.7; 256 @ 1000 2266.6 -> 980.5; 1024 @ 0 4316.9 -> 2038; 1024 @ 2000 16565.5 -> 7630;
@@ -197,15 +199,14 @@ us a call (ns per token x key pair), rel L2 2.54e-3 to 2.63e-3, cosine 0.9999966
 - A key block costs 2734 cycles a core: 1376 for QK + exp + l and 2 x 679 for PV (load y, 4 MMAC steps, store y, for each
   d tile and pass). The MMAC floor is 1024. The leaves are 989 + 2 x 609 of it; the rest is C glue (calls, branches with
   5 empty delay slots, the range check of 45 cycles a pass).
-- `finalize` (C) costs 72.5 cycles a trip of 2 vectors, 18.6 k cycles a q block and kv head (slot bound 24 a trip, 6.1 k).
-  It is 19 % of the cycles at 256 @ 1000 and the largest part of a short call: 8 @ 0 is about 4.8 k (transposer) + 5.5 k
-  (2 key blocks) + 1.5 k (row bias) + 18.6 k (finalize) = 30 k cycles = 25 us of the 47 us; the rest is the launch, the
-  header round trip and the uC work.
+- The gate finalize is the asm leaf `attn_fin_asm` since 2026-11-17: 9 cycles a row of 32 lanes (the v-slot bound),
+  8 calls a chunk. The C form was 72.5 cycles a trip of 2 vectors (18.6 k cycles a q block and kv head; 19 % of the
+  cycles at 256 @ 1000). The no-gate `finalize_plain` is still C.
 - The transposer costs about 1.2 k cycles a V block and column in a rerun call (8 @ 2000 against 8 @ 1000) and 3.0 k in
   the trace build. The 4 cores of a column are coupled by the broadcast. It is 30 % of a call with one round at a long pos.
 - Rounds: a column with 4 n + 1 token groups pays a whole round (key blocks + finalize) for one group (100 @ 0).
-- Program memory: 224 B free. Each branch target in C is 32 B aligned (a branch costs up to 40 B). An asm `finalize`
-  and the merge leaf do not fit today.
+- Program memory: 160 B free (2026-11-17, with `attn_fin_asm`). Each branch target in C is 32 B aligned (a branch costs
+  up to 40 B). The merge leaf does not fit.
 - The program is at 18 to 33 % of the floor. The model of the design report assumed 1320 cycles a block, 3 k cycles a q
   block for the finalize, and K / V read one time a launch.
 - Old program: core bound (trace of 256 @ 1000, 11-10: issue 93 %). A block of 16 rows x 64 keys costs 2.2 k cycles. Each
@@ -232,6 +233,10 @@ us a call (ns per token x key pair), rel L2 2.54e-3 to 2.63e-3, cosine 0.9999966
 | Row (11-12): rescale by float math on a compact copy of the row biases | 960 B; program memory over by 96 B | Count the rescales in spare lanes of the bias x row; the bias image has the step there (768 B, exact). |
 | Row (11-12): `finalize` with walking pointers (a clean inner loop), `-mllvm --aie-postpipeliner-limit=16` | the same code: 67 to 70 cycles a trip; Peano does not pipeline the loop | Only an asm leaf can reach the slot bound (24 a trip). 4 chains a trip need more than the 8 Y registers. |
 | Row (11-12): one rescale a pass | a pad core can have l = inf: the loop must end | At most 6 rescales a pass. |
+| Row (11-17): `attn_fin_asm` with vexp2.fp32 on the raw input | wrong exp values (test FAIL) | vexp2.fp32 needs the input + 0x445fc010 (as Peano emits); the clamp 64 becomes 0x446fc010. |
+| Row (11-17): `attn_fin_asm` with `lda m0` 4 cycles before the `vst` that post-modifies by m0 | NaN at L 1, cosine 0.03 to 0.6: the store used the old m0 (each row one row off) | The address unit reads m0 early: place the lda >= 6 cycles before (`FIN_M0_MARGIN` 2). |
+| ATTN2 try 4: x loads as `vldb` (b slot) to free the a slot for y loads during the MMACs | CTRL_HANG of the core. HW bisect: x in the a slot runs; x in the b slot hangs with or without y loads and stores | Never `vldb` next to `vmovb ss[p1]` stream reads. So no load slot is free during the staged MMAC steps. |
+| ATTN2 try 4: merge tail y = acc + y_old (`vlda y`, `vadd.f y, cm half, y`, `vst y`) after the MMACs | PM over by about 322 B (+642 B for the leaf) | Load y into the accumulators before the MMACs (free a slots), store after. |
 | Row (11-12): the first cold call timed with `--calls 1` | 111 to 165 us for 8 @ 0 to 64 @ 0 | Time with reruns; compare runs with the same `--calls`. |
 
 ## 6. Open items
@@ -243,8 +248,8 @@ us a call (ns per token x key pair), rel L2 2.54e-3 to 2.63e-3, cosine 0.9999966
 11. Calls of more than about 0.7 s (L about 37,000 at pos 0) fail: the uC waits for the out of a whole kv head (section 7). A
    token for each piece of the out (a ring of out BDs, as `vision_attn_row::sequence` does since 2026-11-12) would move the
    limit to the time of one launch (about 1.1 to 1.6 s). The engine never sends a chunk above 2048 tokens. Not built.
-2. `finalize` as an asm leaf: 18.6 k -> about 6 k cycles a q block and head (model: slot bound). It needs about 500 B more
-   than the C form (544 B): free the PM first (item 5). It removes (a) of item 1 and gives 8 @ 0 about 37 us (model).
+2. DONE 2026-11-17: the gate finalize is the asm leaf `attn_fin_asm` (section 2). Next: the no-gate `finalize_plain` as
+   asm (one reciprocal a row, then products; PM: 160 B free, so it must replace the C form in place).
 3. Plan by rounds, not by token groups (model, not built): with 2 kv heads and 13 to 16 groups, columns 0 and 1 run kv
    head 0 and 1 on the groups 0..11 (3 rounds), column 2 runs both heads on the last groups (1 round each): the longest
    column has T + 3 (R + F) = 82 k cycles in place of 2 T + 4 (R + F) = 113 k at pos 0 (100 @ 0 about 112 us). It needs a

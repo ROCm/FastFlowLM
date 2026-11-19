@@ -21,6 +21,7 @@
 
 #include <format>
 #include <string>
+#include <vector>
 
 namespace conv1d {
 
@@ -32,14 +33,15 @@ inline void sequence(npu_utils::npu_sequence &seq, int L, Bind x, Bind w, Bind s
   if (L <= 0)
     throw std::invalid_argument(std::format("conv1d: L {} is not 1 or more", L));
   const uint32_t n = (uint32_t)L;
-  // Each action goes to the uC of its column (uC 2c): the tokens of shim c go to the
-  // controller of column c (conv1d_design.py).
-  seq.uc(cert::UcSplit::per_column);
+  // All actions run on uC 0: the tokens of all shims go to the controller of column 0 (conv1d_design.py).
+  // The RTP words, in one uC DMA chain before the first push: a core reads its word when its w rows are there.
+  std::vector<npu_utils::uc_write32> rtp;
+  for (int c = 0; c < COLS; ++c)
+    for (int k = 0; k < CORES; ++k)
+      rtp.push_back({seq.buffer_addr(std::format("{}_{}_{}", RTP_BUF_NAME, c, k), RTP_IDX_ROW_COUNT), n});
+  seq.npu_write32_chain(rtp);
   for (int c = 0; c < COLS; ++c) {
     const uint32_t W = (uint32_t)COL_WIDTH[c];
-    // The RTP words before the first push: a core reads its word when its w rows are there (no RTP lock).
-    for (int k = 0; k < CORES; ++k)
-      seq.npu_rtp_write(std::format("{}_{}_{}", RTP_BUF_NAME, c, k), RTP_IDX_ROW_COUNT, L);
     for (int k = 0; k < CORES; ++k) {
       const uint32_t bd = SHIM_BD_BANK * (k / 2) + SHIM_BDS_MM2S * (k % 2), at = (uint32_t)(COL_BASE[c] + k * COL_WIDTH[c]);
       const npu_utils::shim_channel ch{c, dma_dir::mm2s, SHIM_MM2S_CORE0 + k};
@@ -59,7 +61,6 @@ inline void sequence(npu_utils::npu_sequence &seq, int L, Bind x, Bind w, Bind s
   }
   for (int c = 0; c < COLS; ++c)
     seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_S2MM_Y});
-  seq.uc(cert::UcSplit::uc_0);
 }
 
 /// sequence as an op of an app (program conv1d/conv1d).

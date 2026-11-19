@@ -72,11 +72,11 @@ inline void decode(npu_utils::npu_sequence &seq, int kv_rows, Bind pos, Bind qkv
     return npu_utils::npu_sequence::shim_bd_addr(ch, bd, word);
   };
 
-  // One uC for each column (uC 2c: the tokens of shim c come to it). Each column does the same.
+  // All actions run on uC 0: the tokens of all shims go to the controller of column 0 (attn_fused_design.py).
+  // Phase 1 starts all columns (steps 1, 2), phase 2 does step 3, phase 3 waits for the outputs.
   for (int c = 0; c < COLS; ++c) {
     if (!COL_UNITS[c])
       continue;
-    seq.uc(cert::uc(2 * c));
     // 1. The header: param | rope row, the qkv row, the norms (HAS_QK_NORM). The cores start on it.
     lin(mm2s(c, 0), SHIM_BD_PARAM, pos, 0, POS_WORDS);
     lin(mm2s(c, 0), SHIM_BD_HDR, qkv, 0, QKV_WORDS);
@@ -101,25 +101,27 @@ inline void decode(npu_utils::npu_sequence &seq, int kv_rows, Bind pos, Bind qkv
       for (int t = 0; t < 2 * COL_HEADS; ++t)
         seq.npu_push_bd(mm2s(c, t), SHIM_BD_KV[t]);
     }
-    if (COL_UNIT0[c] != 0)
+  }
+  auto o_ch = [](int c, int h) { return shim_channel{c, dma_dir::s2mm, h}; };
+  for (int c = 0; c < COLS; ++c) {
+    if (!COL_UNITS[c] || COL_UNIT0[c] != 0)
       continue;
     // 3. A column with the last cores: the cache rows at pos (k, v of head h on S2MM h), then the output.
     //    The row BDs of h 0 (address of row 0 of the column's head 0) go to the RTP of core (c, BDW_ROW), which
     //    adds the head and pos (BDW words). That core waits for the RTP before its blocks: write it first.
-    auto o_ch = [c](int h) { return shim_channel{c, dma_dir::s2mm, h}; };
     const std::string core = std::format("_{}_{}", c, BDW_ROW);
     const std::string rtp = RTP_BUF_NAME + core, bdw = BDW_BUF_NAME + core;
     auto row_bds = [&](int h) { // not pushed: the BDW words patch them
-      lin(o_ch(h), (uint32_t)SHIM_BD_ROW[h], k, COL_HEAD0[c] * head_words, ROW_WORDS, false, false);
-      lin(o_ch(h), (uint32_t)SHIM_BD_ROW[h] + 1, v, COL_HEAD0[c] * head_words, ROW_WORDS, false, false);
+      lin(o_ch(c, h), (uint32_t)SHIM_BD_ROW[h], k, COL_HEAD0[c] * head_words, ROW_WORDS, false, false);
+      lin(o_ch(c, h), (uint32_t)SHIM_BD_ROW[h] + 1, v, COL_HEAD0[c] * head_words, ROW_WORDS, false, false);
     };
     row_bds(0);
     {
       std::vector<Move> moves; // BD word 1 (address low), then word 0 (address high) into RTP words idx, idx + 1
       for (int t = 0; t < 2; ++t) {
         const uint32_t at = seq.buffer_addr(rtp, t ? RTP_IDX_V_BD : RTP_IDX_K_BD, 2);
-        moves.push_back({bd_word(o_ch(0), SHIM_BD_ROW[0] + t, 1), at});
-        moves.push_back({bd_word(o_ch(0), SHIM_BD_ROW[0] + t, 0), at + 4});
+        moves.push_back({bd_word(o_ch(c, 0), SHIM_BD_ROW[0] + t, 1), at});
+        moves.push_back({bd_word(o_ch(c, 0), SHIM_BD_ROW[0] + t, 0), at + 4});
       }
       copy_words(moves);
     }
@@ -134,18 +136,19 @@ inline void decode(npu_utils::npu_sequence &seq, int kv_rows, Bind pos, Bind qkv
         for (int t = 0; t < 2; ++t)
           for (uint32_t w = 0; w < 2; ++w)
             moves.push_back({seq.buffer_addr(bdw, BDW_IDX_ROW + 2 * (2 * h + t) + w),
-                             bd_word(o_ch(h), SHIM_BD_ROW[h] + t, w)});
+                             bd_word(o_ch(c, h), SHIM_BD_ROW[h] + t, w)});
       copy_words(moves);
     }
     for (int h = 0; h < COL_HEADS; ++h) {
-      seq.npu_push_bd(o_ch(h), SHIM_BD_ROW[h]);
-      seq.npu_push_bd(o_ch(h), SHIM_BD_ROW[h] + 1);
-      lin(o_ch(h), SHIM_BD_OUT[h], out, (COL_HEAD0[c] + h) * Q_WORDS, Q_WORDS, true);
+      seq.npu_push_bd(o_ch(c, h), SHIM_BD_ROW[h]);
+      seq.npu_push_bd(o_ch(c, h), SHIM_BD_ROW[h] + 1);
+      lin(o_ch(c, h), SHIM_BD_OUT[h], out, (COL_HEAD0[c] + h) * Q_WORDS, Q_WORDS, true);
     }
-    for (int h = 0; h < COL_HEADS; ++h)
-      seq.npu_dma_wait(o_ch(h));
   }
-  seq.uc(cert::UcSplit::uc_0);
+  for (int c = 0; c < COLS; ++c)
+    if (COL_UNITS[c] && COL_UNIT0[c] == 0)
+      for (int h = 0; h < COL_HEADS; ++h)
+        seq.npu_dma_wait(o_ch(c, h));
 }
 
 /// decode as an op of an app (program attn_fused/attn_fused_s).

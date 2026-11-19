@@ -256,15 +256,14 @@ def design(n, trace_size=0):
         mems = [tile(c, 1) for c in range(n.COLS)]
         cores = [[tile(c, FIRST_ROW + k) for k in range(n.CORES)] for c in range(n.COLS)]
 
-        # The task-complete tokens of column c go to the controller of column c
-        # (uC 2c; packet id = column), on the two Control32 channels (shim BDs
-        # 16..31 report on channel 1). make trace: all go to column 0, because the
-        # aiecc sequence waits on uC 0 only. Make all token flows before the
-        # launch routes: when they are mixed, the router finds no routing.
+        # The task-complete tokens of all columns go to the controller of column 0
+        # (uC 0; packet id = column), on the two Control32 channels (shim BDs
+        # 16..31 report on channel 1): the sequence runs on uC 0 only. Make all token
+        # flows before the launch routes: when they are mixed, the router finds no routing.
         for c, shim in enumerate(shims):
             shim.attributes["controller_id"] = AttrBuilder.get("PacketInfoAttr")([0, c])
         for c, shim in enumerate(shims):
-            dest = shims[0] if trace_size else shim
+            dest = shims[0]
             for channel in (0, 1):
                 packetflow(c, shim, WireBundle.Control32, channel,
                            [{"dest": dest, "port": WireBundle.Controller32, "channel": 0}])

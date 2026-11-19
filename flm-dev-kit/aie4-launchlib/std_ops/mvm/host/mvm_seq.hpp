@@ -83,9 +83,7 @@ namespace mvm
 		// no round gets no RTP write and no x BD: its cores stay at the x lock (column 0 always works).
 		auto col_rounds = [&](int c) { return (total_rounds - c + COLS - 1) / COLS; };
 
-		// Each action goes to the uC of its column (uC 2c): the tokens of shim c
-		// go to the controller of column c (mvm_design.py).
-		seq.uc(cert::UcSplit::per_column);
+		// All actions run on uC 0: the tokens of all shims go to the controller of column 0 (mvm_design.py).
 
 		// The x slot (X_LEN = max(3 D, X_K) bf16) goes to all cores of a column as one packet
 		// stream (PKT_X), and must be filled whole. Norm: h, add, gamma, then X_LEN - 3 D values of
@@ -175,7 +173,6 @@ namespace mvm
 				seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_Y});
 		if (norm)
 			seq.npu_dma_wait({0, dma_dir::s2mm, SHIM_XH});
-		seq.uc(cert::UcSplit::uc_0);
 	}
 
 	/// h' = h + add, x = rmsnorm(h') gamma; xh_out = [x | h'] (rms_add, L = 1);
