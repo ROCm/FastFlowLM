@@ -5,7 +5,7 @@
 //
 // out = softmax(q k^T / sqrt(HEAD_DIM)) v for one image of S tokens and HEADS heads: the program
 // vision_attn/vision_attn_row (iron/vision_attn_row_design.py). The old program `vision_attn` (a unit = 64 q rows
-// against all key blocks) is in ../deprecated/vision_attn (host/vision_attn_old_seq.hpp).
+// against all key blocks) is in git history (01b1d046a^:FLM_Xclbin_AIE4/qwen3_6_moe_launch/deprecated/vision_attn).
 // The numbers are in vision_attn_row_params.hpp.
 //
 //===----------------------------------------------------------------------===//

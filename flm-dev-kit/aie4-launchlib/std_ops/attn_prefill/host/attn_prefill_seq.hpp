@@ -6,8 +6,8 @@
 // L rows (tokens at pos .. pos + L - 1) of causal attention (HAS_GATE: gated: out x sigmoid(gate)) against the cache
 // rows 0 .. pos + L - 1, for each L
 // and each pos + L up to the cache rows (namespace attn_prefill_row below). The old program attn_prefill (16 q rows a
-// core, pos read on the device, no `rerun`) is in deprecated/attn_prefill since 2026-11-12:
-// deprecated/attn_prefill/host/attn_prefill_old_seq.hpp.
+// core, pos read on the device, no `rerun`) was removed (git history:
+// 01b1d046a^:FLM_Xclbin_AIE4/qwen3_6_moe_launch/deprecated/attn_prefill/host/attn_prefill_old_seq.hpp).
 // The numbers are in attn_prefill_row_params.hpp (attn_prefill/iron/attn_prefill_row_design.py).
 //
 //===----------------------------------------------------------------------===//

@@ -60,7 +60,7 @@ struct Shape {
   uint32_t chunk_words() const { return bf16w ? N_TILE * K_CHUNK / 2 : CHUNK_WORDS; }
 };
 
-/// The knobs of the app with the numbers of namespace P. In deprecated/dqmm (README): the programs that the run-time image
+/// The knobs of the app with the numbers of namespace P. In git history (01b1d046a^:FLM_Xclbin_AIE4/qwen3_6_moe_launch/deprecated/dqmm/README.md): the programs that the run-time image
 /// (program dqmm, stage C 2026-11-13) took over: the static K 2048 program with 4 M tiles, dqmm_glu, dqmm_k512_m4, the 32-row job
 /// programs dqmm_glu_j1 and dqmm_k512_j1, the stage B image dqmm_m2_dyn, and before them the 2 M tile programs of K 2048, 4096
 /// and 512 and the others of 2026-11-12.

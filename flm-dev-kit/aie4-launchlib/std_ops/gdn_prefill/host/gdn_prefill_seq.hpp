@@ -6,7 +6,7 @@
 // The gated delta rule over L tokens on all the cores
 // (iron/gdn_prefill_design.py). The numbers come from gdn_prefill_params.hpp.
 // One program (chunks of 32 tokens, the matrix products on the MMAC) serves every L >= 1; the engine calls
-// gdn_prefill::metadata for each L. The token-serial program that served L < 16 is in ../../deprecated/gdn_prefill.
+// gdn_prefill::metadata for each L. The token-serial program that served L < 16 is in git history (01b1d046a^:FLM_Xclbin_AIE4/qwen3_6_moe_launch/deprecated/gdn_prefill).
 // Rows go in blocks of T: Lp = T ceil(L / T) rows of qkv, ab and o are read
 // or written (the kernel does not use the rows after L; their o rows are
 // zeros). L has no limit: a call of more than PASS_ROWS tokens runs in passes (sequence()).
