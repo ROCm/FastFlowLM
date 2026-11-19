@@ -43,7 +43,7 @@ import functools
 import os
 import subprocess
 
-PEANO = os.environ.get("PEANO_BIN", "/opt/aietools/lnx64.o/tools/peano/bin")
+PEANO = os.environ.get("PEANO_BIN", os.path.join(os.environ.get("AIETOOLS_ROOT", ""), "lnx64.o/tools/peano/bin"))
 TMP = os.environ.get("VM_XR_ASM_TMP", "/tmp")
 NAME = "mm_xr_gelu"
 II, GEN = int(os.environ.get("VM_GELU_II", 48)), 4   # cycles a batch (>= 47), batches of the generated schedule

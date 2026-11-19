@@ -30,7 +30,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from asmgen import FILL, Kernel, find_loop  # noqa: E402
 
-PEANO = os.environ.get("PEANO_BIN", "/opt/aietools/lnx64.o/tools/peano/bin")
+PEANO = os.environ.get("PEANO_BIN", os.path.join(os.environ.get("AIETOOLS_ROOT", ""), "lnx64.o/tools/peano/bin"))
 II = int(os.environ.get("RG_II", "14"))   # 14: right on HW (2026-11-11); 12 and 16 are WRONG (one read time of the model is off)
 NREF = 14            # iterations on the time line (more than the stages of the pipeline)
 NAME = "rg_gate_asm"

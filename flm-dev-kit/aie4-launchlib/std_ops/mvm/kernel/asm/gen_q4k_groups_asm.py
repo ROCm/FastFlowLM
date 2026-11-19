@@ -42,7 +42,7 @@ import subprocess
 
 PEANO = os.environ.get(
     "PEANO_BIN",
-    "/opt/aietools/lnx64.o/tools/peano/bin")
+    os.path.join(os.environ.get("AIETOOLS_ROOT", ""), "lnx64.o/tools/peano/bin"))
 HERE = os.path.dirname(os.path.abspath(__file__))
 NAME = "q4k_groups"
 TILES = 8        # groups per chunk (CHUNK_K / TILE_K); C static_asserts it

@@ -32,7 +32,7 @@ import os
 import subprocess
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PEANO = os.path.join(os.environ.get("AIETOOLS_ROOT", "/opt/aietools"),
+PEANO = os.path.join(os.environ.get("AIETOOLS_ROOT", ""),
                      "lnx64.o/tools/peano/bin")
 
 VW = 5                                    # vector write lands at issue + VW

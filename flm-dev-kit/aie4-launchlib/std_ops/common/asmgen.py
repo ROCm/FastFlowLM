@@ -50,7 +50,7 @@ import subprocess
 
 PEANO = os.environ.get(
     "PEANO_BIN",
-    "/opt/aietools/lnx64.o/tools/peano/bin")
+    os.path.join(os.environ.get("AIETOOLS_ROOT", ""), "lnx64.o/tools/peano/bin"))
 
 VW = 5                                    # vector write lands at issue + VW
 RD = {"put": 0, "vst": 0, "src": 1, "acc": 2, "mput": -1}   # mput: M-slot op reads a V-slot result

@@ -35,7 +35,7 @@ import os
 import re
 import subprocess
 
-PEANO = os.environ.get("PEANO_BIN", "/opt/aietools/lnx64.o/tools/peano/bin")
+PEANO = os.environ.get("PEANO_BIN", os.path.join(os.environ.get("AIETOOLS_ROOT", ""), "lnx64.o/tools/peano/bin"))
 TMP = os.environ.get("MM_XR_ASM_TMP", "/tmp")
 NAME = "mm_xr_tiles"
 II, S0, SG = 64, 96, 5          # cycles a step, loop start in a tile, steps of a generated tile

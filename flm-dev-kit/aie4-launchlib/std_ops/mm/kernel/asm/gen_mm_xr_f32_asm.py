@@ -26,7 +26,7 @@ import functools
 import os
 import subprocess
 
-PEANO = os.environ.get("PEANO_BIN", "/opt/aietools/lnx64.o/tools/peano/bin")
+PEANO = os.environ.get("PEANO_BIN", os.path.join(os.environ.get("AIETOOLS_ROOT", ""), "lnx64.o/tools/peano/bin"))
 TMP = os.environ.get("VM_XR_ASM_TMP", "/tmp")
 
 XBASE, WBASE, MSTRIDE, SSTRIDE, SSTART, STAGE0, S0SHIFT, LASTW = 0, 4, 1, 2, 13, True, 0, False

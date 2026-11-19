@@ -215,4 +215,7 @@ indices up to 6).
 
 - 8 compile threads in all on this machine; several builds at once share them (`AIECC_J=2`).
 - Flat code: no helper with fewer than 3 callers; comments 1-2 lines.
-- Hosts do not spell register addresses; launchlib (`Rt`, `ShimTile`) does.
+- Register addresses and BD words are spelled only inside an op's own host API
+  (named helpers in its `<op>_seq.hpp`, e.g. the task-mode writes of `mm` and
+  `dqmm`); engines and other callers never spell them, they call the op's
+  metadata and helpers (user, 2026-11-18).
