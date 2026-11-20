@@ -82,8 +82,13 @@ Decode, one runlist a token: 5 calls a layer + 1 (2B 121, 4B 161):
 
 then mvm norm + lm_head.
 
-Prefill, one runlist per chunk size L in 2048 1024 512 256 128 64 32 16 (a prompt
-runs as the largest chunks that fit; the rest, under 16 tokens, through decode):
+Prefill, chunk sizes L 2048 1024 512 256 128 64 32 16, one runlist a layer and one of the final norm + lm_head a size
+(a host step between the layers: the conv state of a padded chunk). A prompt runs as steps from the front: a chunk, a
+decoded token or a padded last chunk (the rest, at least 3 tokens, in a larger size), by a DP over the measured chunk
+times (`kChunkMs`, `kDecodeMs` a size in `qwen3_5vl_size.cpp`); a full 2048 chunk first whenever the rest has one (4096
+tokens: 2 x 2048). A padded chunk: the rows after `valid` repeat the last token; `gdn_prefill` takes the valid rows
+(word `ABW_VALID` of each linear layer's `ab_w`), the host sets the conv state from the last 3 valid qkv rows after
+each linear layer, row valid - 1 goes to row L - 1 for the final norm. A layer's calls:
 
 | linear layer (11 calls) | full layer (8 calls) |
 |---|---|
@@ -166,6 +171,20 @@ Both sizes, the same library:
 | prefill 128 / 512 / 2048 | 1305 / 2440 / 2790 tok/s (98 / 210 / 735 ms) | 454 / 699 - 774 / 848 tok/s (282 / 661 - 732 / 2416 ms) |
 | load (weights + 558 kernels, ELF) | 8.3 - 16.1 s | 10.0 - 13.3 s |
 | image 28 x 28 patches + 217-token prompt (tower included) | 0.6 - 1.0 s | 1.16 s |
+
+2026-11-19 (padded last chunk, the 2048-first rule, every op rebuilt on the current std_ops: single uC, the mvm fix;
+the control ELF from the launch library, no aiebu), `flm bench qwen3.5:<size> -c 4096`, prompts of about 1k / 2k / 4k
+tokens:
+
+| | 2B | 4B |
+|---|---|---|
+| TTFT 1k / 2k / 4k | 0.189 / 0.362 / 0.708 s | 0.479 / 0.930 / 1.853 s |
+| prefill 1k / 2k / 4k | 5348 / 5515 / 5627 tok/s | 2075 / 2118 / 2122 tok/s |
+| decode | 79 - 81 tok/s | 39 - 40 tok/s |
+| load (288 kernels) | 4.9 s | 6.1 s |
+
+Before the padded chunk (2026-11-19, the ladder of sizes): TTFT 2B 0.258 / 0.492 / 0.787 s, 4B 0.612 / 1.189 /
+2.012 s.
 
 On the shared std_ops (2026-11-17, `flm_test`, one run each, not a bench): decode 13.1 - 13.4 ms (2B), 24.6 - 26.6 ms
 (4B) a token; a 483-token prompt 2479 tok/s (2B), 1120 tok/s (4B) with gdn_prefill (2248 - 2271 / 985 - 993 with the
