@@ -148,6 +148,12 @@ public:
                              attn_prefill_row::key_blocks(position + count - rest, size) * attn_prefill_row::BLK <=
                                  model.kv_rows);
         const double total = chunk_ms.at(size) + (size <= rest ? ms[rest - size] : 0);
+        // full chunks of the largest size first (4096 tokens: 2 chunks of 2048), else the least time
+        if (rest >= size && size == chunk_sizes.front()) {
+          ms[rest] = total;
+          step[rest] = size;
+          break;
+        }
         if (fits && total < ms[rest]) {
           ms[rest] = total;
           step[rest] = size;
