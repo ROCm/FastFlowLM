@@ -185,6 +185,9 @@ class Bd:
     sizes: tuple[int, ...] | None = None
     strides: tuple[int, ...] | None = None
     packet: tuple[int, int] | None = None  # (type, id): send as packets of that id (MM2S)
+    # (size, stride, current): use k of the BD adds ((current + k) % size) * stride elements to its
+    # address (AIE4 spec 3.5.1.1): one BD runs a ring of `size` slots of `buf`
+    iteration: tuple[int, int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -221,6 +224,8 @@ def dma_chains(block, chains):
                     pattern["strides"] = list(b.strides)
                 if b.packet is not None:
                     pattern["packet"] = b.packet
+                if b.iteration is not None:
+                    pattern["iteration"] = b.iteration
                 dma_bd(b.buf, offset=b.offset, **pattern)
                 if b.rel is not None:
                     release(b.rel, b.release_count)
