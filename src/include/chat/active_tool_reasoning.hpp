@@ -1,5 +1,6 @@
 /// \file active_tool_reasoning.hpp
-/// \brief Qwen3.5 GPU tool-call reasoning in client-supplied chat history.
+/// \brief Tool-call reasoning in client-supplied chat history, for the packages whose catalog entry sets
+///        `active_tool_reasoning` (their templates render it while the model answers the same question).
 #pragma once
 
 #include <nlohmann/json.hpp>
@@ -11,7 +12,7 @@
 
 namespace flm::chat {
 
-/// \brief Restore only client-supplied strings on tool calls after the Qwen GPU template's last real user query.
+/// \brief Restore only client-supplied strings on tool calls after the last real user query.
 /// `messages` is the flattened template input, before tool results are reordered; `original_indices` maps it back
 /// to this request, including when instruction placement removed a message or merged consecutive user turns.
 inline void apply_active_tool_reasoning(nlohmann::ordered_json& messages, const nlohmann::ordered_json& request_messages,
@@ -19,7 +20,7 @@ inline void apply_active_tool_reasoning(nlohmann::ordered_json& messages, const 
     for (std::size_t i = messages.size(); i > 0; --i) {
         const auto& user = messages[i - 1];
         if (user.value("role", "") != "user") continue;
-        // The package ignores user-wrapped tool results when finding the last query. Qwen renders images before text.
+        // Qwen templates ignore user-wrapped tool results when finding the last query, and render images before text.
         std::string_view text = user.at("content").get_ref<const std::string&>();
         const auto first = text.find_first_not_of(" \t\n\r");
         if (first != text.npos && (!user.contains("images") || user.at("images").empty())) {

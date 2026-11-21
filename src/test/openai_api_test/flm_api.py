@@ -195,15 +195,20 @@ class Api:
             out.error = {"error": {"message": "non-SSE response: " + "\n".join(other)}}
         return out
 
-    def ok(self, body: dict[str, Any]) -> dict[str, Any]:
-        """Non-streaming request that must succeed; returns ``choices[0]``."""
+    def ok_body(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Non-streaming request that must succeed; returns the whole response body."""
         resp = self.post(body)
         if resp.status != 200:
             raise_for_capability(resp.error_message())
             raise AssertionError(f"HTTP {resp.status}: {resp.error_message()}")
-        expect(isinstance(resp.body.get("choices"), list) and len(resp.body["choices"]) == 1,
-               f"expected one choice, got {resp.body.get('choices')!r}")
-        choice = resp.body["choices"][0]
+        return resp.body
+
+    def ok(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Non-streaming request that must succeed; returns ``choices[0]``."""
+        resp_body = self.ok_body(body)
+        expect(isinstance(resp_body.get("choices"), list) and len(resp_body["choices"]) == 1,
+               f"expected one choice, got {resp_body.get('choices')!r}")
+        choice = resp_body["choices"][0]
         msg = choice.get("message") or {}
         self._note_unended(body, choice.get("finish_reason"), msg.get("reasoning_content"),
                            msg.get("content"), msg.get("tool_calls"))
