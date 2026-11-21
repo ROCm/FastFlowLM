@@ -201,15 +201,16 @@ load_test: $(BUILD_DIR)/test_load $(IMAGE_STAMPS)
 
 # The only target that compiles the ops (with the AIE toolchain; at most 8 compile
 # threads on the machine in total, one op at a time). config/<set>/<op>.toml: make -C
-# <op> package with CONFIG=that file and OP_BLD=$(BUILD_DIR)/ops/<set>/<op>; then
-# pkg/<set>/ takes the packages as they are. Only the sets in CONFIG_SETS are rebuilt.
+# <op> cached_package with CONFIG=that file and OP_BLD=$(BUILD_DIR)/ops/<set>/<op> (a
+# package built before from the same sources, config and toolchain comes from the op's
+# cache); then pkg/<set>/ takes the packages as they are. Only the sets in CONFIG_SETS are rebuilt.
 CONFIG_SETS ?= common $(SIZES)
 OPS_BUILD := $(abspath $(BUILD_DIR))/ops
 copy:
 	@test -f $(AIE_SETUP) || { echo "copy: no AIE toolchain at AIE_SETUP=$(AIE_SETUP)"; exit 1; }
 	bash -c 'source $(AIE_SETUP) >/dev/null && export MAKEFLAGS= && \
 		for set in $(CONFIG_SETS); do for config in config/$$set/*.toml; do op=$$(basename $$config .toml); \
-			make -C $(KERNEL_ROOT)/$$op package CONFIG=$(abspath config)/$$set/$$op.toml OP_BLD=$(OPS_BUILD)/$$set/$$op || exit 1; \
+			make -C $(KERNEL_ROOT)/$$op cached_package CONFIG=$(abspath config)/$$set/$$op.toml OP_BLD=$(OPS_BUILD)/$$set/$$op || exit 1; \
 		done; done'
 	for set in $(CONFIG_SETS); do rm -rf pkg/$$set && mkdir -p pkg/$$set && \
 		for config in config/$$set/*.toml; do op=$$(basename $$config .toml); \

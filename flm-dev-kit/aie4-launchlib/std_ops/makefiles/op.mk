@@ -14,6 +14,9 @@
 #                  aiecc (one at a time) -> build/<program>/<program>.elf
 #                  make_package.py -> build/pkg/<op>/<program>/ (cores at both PM banks)
 #                  host/<op>_seq.hpp + build/gen/*_params.hpp -> build/pkg/<op>/include/
+#   make cached_package  the package from the op's cache (build/cache/<key>/) when one
+#                  was built from the same sources, config values and toolchain, else
+#                  built from scratch and stored there; make test uses it
 #   make host      host/test_*.cpp -> build/test_*.exe
 #   make test      package (and TEST_OPS' packages) and host, then every test on
 #                  the NPU against the CPU reference: make test ARGS="--L 64"
@@ -174,15 +177,51 @@ test: package $(foreach o,${TEST_OPS},package_$(o)) host
 else
 package: $(foreach p,${PROGRAMS},${OP_PKG}/$(p)/manifest.txt) ${OP_BLD}/include.stamp
 host: gen $(foreach t,${TESTS},${OP_BLD}/$(t).exe)
-test: package $(foreach o,${TEST_OPS},package_$(o)) host
+# host after the package: a cache miss rebuilds the generated headers host compiles against
+test: cached_package $(foreach o,${TEST_OPS},package_$(o))
+	$(MAKE) host
 	for t in ${TESTS}; do \
 		LD_LIBRARY_PATH=${XRT_DIR}/lib ${NPU_LOCK} ${OP_BLD}/$$t.exe --package ${PKG_DIR} ${ARGS} || exit 1; done
 package_%:
-	$(MAKE) -C ${HOME_DIR}/$* package CONFIG=$(call other_config,$*) OP_BLD=$(call other_bld,$*)
+	$(MAKE) -C ${HOME_DIR}/$* cached_package CONFIG=$(call other_config,$*) OP_BLD=$(call other_bld,$*)
 	mkdir -p ${PKG_DIR}
 	ln -sfn $(call other_bld,$*)/pkg/$* ${PKG_DIR}/$*
 
-.PHONY: package host test clean gen FORCE
+.PHONY: package host test clean gen FORCE cached_package
+
+# make cached_package: the package from PKG_CACHE/<key>/ when one was built from the
+# same inputs, else a clean package build (then stored there). Any OP_BLD of the op
+# shares it: the kernel stage's test builds, each engine's make copy. The key hashes
+# what the package is made from: the op's Makefile, kernel/, iron/, host/<op>_seq.hpp,
+# std_ops common/, makefiles/, the route check, launchlib's iron/ and tools/ (packager),
+# the config's values (not its comments: a hit takes this config.toml into the
+# package, as a build would), PROGRAMS, KERNEL_ARGS, and the toolchain (Peano, aiecc,
+# aie-opt, the aie python package, the aie_api headers: path, size, mtime).
+# <key>/inputs.txt is that list. A miss builds from scratch, not by timestamps: a
+# changed input that is not a make dependency (toolchain, common/, launchlib) must
+# not leave stale programs under a new key. Header and programs move together.
+PKG_CACHE ?= ${OP_DIR}/build/cache
+cached_package:
+	@test -n "$$(command -v aiecc)" || { echo "${OP}: no aiecc on PATH (source ~/setup.sh)"; exit 1; }
+	@test -f ${CONFIG} || { echo "${OP}: no config ${CONFIG}"; exit 1; }
+	@mkdir -p ${PKG_CACHE} ${OP_BLD} && in=${OP_BLD}/pkg_inputs.txt && \
+	( cd ${OP_DIR} && find Makefile host/${OP}_seq.hpp kernel iron -type f ! -path '*__pycache__*' | LC_ALL=C sort | xargs sha256sum && \
+	  cd ${HOME_DIR} && sha256sum common/*.py makefiles/*.mk tools/check_route32.py && \
+	  cd ${LAUNCHLIB} && sha256sum iron/*.py tools/*.py && \
+	  python3 -c 'import sys,tomllib,json; print("config", json.dumps(tomllib.load(open(sys.argv[1], "rb")), sort_keys=True))' ${CONFIG} && \
+	  echo "PROGRAMS ${PROGRAMS}" && echo "KERNEL_ARGS ${KERNEL_ARGS}" && \
+	  stat -L -c '%n %s %Y' ${PEANO}/bin/clang++ ${PEANO}/bin/ld.lld $$(command -v aiecc aie-opt) && \
+	  find ${AIETOOLS_ROOT}/include $$(dirname $$(command -v aiecc))/../python/aie -type f ! -path '*__pycache__*' -printf '%p %s %T@\n' | LC_ALL=C sort ) > $$in && \
+	key=$$(sha256sum < $$in | cut -c1-16) && c=${PKG_CACHE}/$$key && \
+	if test -d $$c/${OP}; then \
+		echo "${OP}: package cache hit $$c"; \
+		rm -rf ${OP_PKG} && mkdir -p ${PKG_DIR} && cp -r $$c/${OP} ${PKG_DIR}/ && cp ${CONFIG} ${OP_PKG}/config.toml; \
+	else \
+		echo "${OP}: package cache miss $$key, building"; \
+		rm -rf ${GEN_DIR} ${OP_BLD}/kernel ${OP_BLD}/work ${OP_BLD}/include.stamp ${OP_PKG} $(foreach p,${PROGRAMS},${OP_BLD}/$(p)) && \
+		$(MAKE) package && t=$$(mktemp -d ${PKG_CACHE}/tmp.XXXXXX) && cp -r ${OP_PKG} $$t/ && cp $$in $$t/inputs.txt && \
+		{ mv -T $$t $$c 2>/dev/null || rm -rf $$t; }; \
+	fi
 
 # make trace: TRACE_PROGRAM with the trace on, built by aiecc in build/trace/<program>/
 # (makefiles/trace_op.mk), run by host/trace_<op>.cpp; the page is studio.html there.
