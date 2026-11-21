@@ -209,10 +209,12 @@ inline void prefill(npu_utils::npu_sequence &seq, int L, int cap, int kv_rows, i
 /// With HAS_GATE the constructors take `gate_stride` and `gate` (the buffer of the call has them: hdr, q, gate, k, v,
 /// scratch, out). Without: no gate_stride and no gate (hdr, q, k, v, scratch, out).
 struct metadata : npu_utils::npu_metadata {
+  // No delegating constructors: clang resolves a non-dependent delegation at definition and rejects the requires(!G) target.
   /// An app for each pos of the cache: scratch_elems(kv_rows / BLK) bf16 of scratch.
   template <bool G = HAS_GATE> requires G
   metadata(int L, int kv_rows, int gate_stride, Bind hdr, Bind q, Bind gate, Bind k, Bind v, Bind scratch, Bind out)
-      : metadata(L, kv_rows / BLK / ROWS * ROWS, kv_rows, gate_stride, hdr, q, gate, k, v, scratch, out) {}
+      : npu_metadata("attn_prefill/attn_prefill_row", seq_gen), L(L), blocks(kv_rows / BLK / ROWS * ROWS),
+        kv_rows(kv_rows), gate_stride(gate_stride), hdr(hdr), q(q), gate(gate), k(k), v(v), scratch(scratch), out(out) {}
   /// An app for the calls with key_blocks(pos, L) <= blocks: scratch_elems(blocks) bf16 of scratch.
   template <bool G = HAS_GATE> requires G
   metadata(int L, int blocks, int kv_rows, int gate_stride, Bind hdr, Bind q, Bind gate, Bind k, Bind v, Bind scratch,
@@ -222,7 +224,8 @@ struct metadata : npu_utils::npu_metadata {
   /// No gate: the same two forms without `gate_stride` and `gate`.
   template <bool G = HAS_GATE> requires(!G)
   metadata(int L, int kv_rows, Bind hdr, Bind q, Bind k, Bind v, Bind scratch, Bind out)
-      : metadata(L, kv_rows / BLK / ROWS * ROWS, kv_rows, hdr, q, k, v, scratch, out) {}
+      : npu_metadata("attn_prefill/attn_prefill_row", seq_gen), L(L), blocks(kv_rows / BLK / ROWS * ROWS),
+        kv_rows(kv_rows), gate_stride(0), hdr(hdr), q(q), gate(), k(k), v(v), scratch(scratch), out(out) {}
   template <bool G = HAS_GATE> requires(!G)
   metadata(int L, int blocks, int kv_rows, Bind hdr, Bind q, Bind k, Bind v, Bind scratch, Bind out)
       : npu_metadata("attn_prefill/attn_prefill_row", seq_gen), L(L), blocks(blocks), kv_rows(kv_rows), gate_stride(0),

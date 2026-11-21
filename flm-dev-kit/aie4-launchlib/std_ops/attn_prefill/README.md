@@ -6,6 +6,8 @@ out[L][16][256] = sigmoid(gate) * softmax(q K^T / 16, causal) V    token t at ca
 
 The gate is a config flag: `HAS_GATE = true` (Qwen3.6, the default `config.toml`) or `false` (`config_nogate.toml`: out =
 softmax(q K^T / 16, causal) V, as Llama). `false` has no gate channel, BD, buffer or app argument, and a cheaper finalize (y / l).
+Open (2026-11-19): with `false`, runlists of 3 long calls (16384 keys and more) time out in about 2 of 9 runs; the gated
+program does not (NOTES.md section 7).
 
 FLM_Xclbin_AIE4 `gated_attention`'s 12-core prefill (attn_prefill image),
 made position-independent. The cache must already hold this
