@@ -4,6 +4,7 @@ Note: commit 01b1d046a (2026-11-16) removed `../deprecated/`. A path `../depreca
 
 > STATE 2026-11-14 (step 9 check): 1 program, `gdn_decode` (the hand asm design; it was `gdn_decode_qk_1`). `make test` 12 PASS, 0 timeouts. Final speed: 48.0 us rerun, 53.5 us warm (95 % of model;
 > [../BENCHMARK_2026-11-14.md](../BENCHMARK_2026-11-14.md)). Overview: [../HANDOVER.md](../HANDOVER.md).
+> Checked 2026-11-23 (git log, code grep): all ops run on uC 0 since commit `b3be78ff9` (2026-11-18). The speeds below are from before it unless a row says "single uC".
 
 gdn_decode does the middle of a linear-attention layer for one decode token in one call, on 12 cores: conv1d (L = 1)
 with SiLU, the a | b projection, the gated delta rule on the v heads and the gated norm. The state S is
@@ -46,7 +47,7 @@ Its best: 45.6 to 46.3 us (quiet), 53.0 us warm. This op got no gain from the ha
 ## 3. Speed today
 
 <!-- bench-2026-11-14 -->
-Final benchmark 2026-11-14 (after the `fill_idle` fix of the launch library; load 0.4 to 1.5; 1 cold call + 100 reruns, median of 5 runs, median of 3 rounds; logs `<work>/r2/t7d/logs/`; every case, the method and the model in `../BENCHMARK_2026-11-14.md`). This table replaces the numbers of 2026-11-12. `% of model` = model time / measured time. `change` = against the value of 2026-11-12 (the table below).
+Final benchmark 2026-11-14 (after the `fill_idle` fix of the launch library; load 0.4 to 1.5; 1 cold call + 100 reruns, median of 5 runs, median of 3 rounds; logs on the test host (not in git); every case, the method and the model in `../BENCHMARK_2026-11-14.md`). This table replaces the numbers of 2026-11-12. `% of model` = model time / measured time. `change` = against the value of 2026-11-12 (the table below).
 
 | case | warm us | rerun us | min | GB/s | % of model | 11-12 | change |
 |---|---:|---:|---:|---:|---:|---:|---:|

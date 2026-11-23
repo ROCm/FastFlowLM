@@ -18,7 +18,7 @@ something else. GB/s = all bytes of the call (x + r + y + h = 16 KB a row) divid
 
 | program | use it for | design in one line | state |
 |---|---|---|---|
-| `rms_add/rms_add` | every L >= 1 (L 1: 10.5 us, 7.6 us before `fill_idle`; L 32: 13.1 us; L 256: 45.8 us; L 2048: 309.6 us; 114 GB/s at L 65536) | 3 columns x 4 cores, mem tile rings of 2 slots, core DMA; out: the mem tile reads the y part, then the h part of each slot on two channels to shim S2MM 0 (y rows) and 1 (h rows); one uC a column | main |
+| `rms_add/rms_add` | every L >= 1 (L 1: 10.5 us, 7.6 us before `fill_idle`; L 32: 13.1 us; L 256: 45.8 us; L 2048: 309.6 us; 114 GB/s at L 65536) | 3 columns x 4 cores, mem tile rings of 2 slots, core DMA; out: the mem tile reads the y part, then the h part of each slot on two channels to shim S2MM 0 (y rows) and 1 (h rows); runtime sequence on uC 0 | main |
 
 Entry point: `rms_add::metadata(L, x, r, w, out)` in `host/rms_add_seq.hpp`. There is no second program.
 
@@ -27,7 +27,7 @@ Entry point: `rms_add::metadata(L, x, r, w, out)` in `host/rms_add_seq.hpp`. The
 | date | change | what changed | before -> after | why it helped |
 |---|---|---|---|---|
 | before 2026-11-09 | baseline | C kernel, loops not pipelined (15.1 and 17.0 cycles a trip of 64 elements). One uC for all columns. The w BD runs one time a launch, so `rerun` hangs. | L 1 14.4, L 12 18.8, L 36 21.3, L 256 57.5 us (73 GB/s). Warm calls, no rerun. | - |
-| 2026-11-09 | one uC a column | sequence: `seq.uc(per_column)`, the tokens of shim c go to its own controller | time above the empty launch: L 12 7.0 -> 4.7 us; L 36 9.6 -> 8.4 us; L 256 no change | the 3 uCs work in parallel. The empty launch is 0.4-0.5 us longer. |
+| 2026-11-09 | one uC a column | sequence: `seq.uc(per_column)`, the tokens of shim c go to its own controller | time above the empty launch: L 12 7.0 -> 4.7 us; L 36 9.6 -> 8.4 us; L 256 no change | the 3 uCs work in parallel. The empty launch is 0.4-0.5 us longer. Later replaced: single uC 0 (user 2026-11-18; a per-column sequence hangs at random) |
 | 2026-11-09 | pipelined loops | kernel: walking pointers; `y` and `h` are two `restrict` pointers | 15.1 / 17.0 -> 4.0 / 4.0 cycles a trip. Above the empty launch: L 12 4.7 -> 3.6 us; L 36 8.4 -> 7.3 us; L 256 no change (feed bound) | Peano can prove that the stores of y do not hit the loads of h. The loops are now at the V slot bound. |
 | 2026-11-09 | L limit | sequence: throws for L > 4095 | fault fix: before, the shim BD cut the 22-bit step and h went to the wrong place | - |
 | 2026-11-09 | sum of the day | interleaved A/B, old build against new build, warm calls | L 1 14.3 -> 14.0; L 12 18.5 -> 16.2; L 36 21.1 -> 19.6; L 256 57.8 -> 56.9 us. Bit for bit the same output. | - |
@@ -40,7 +40,7 @@ Entry point: `rms_add::metadata(L, x, r, w, out)` in `host/rms_add_seq.hpp`. The
 ## 3. Speed today
 
 <!-- bench-2026-11-14 -->
-Final benchmark 2026-11-14 (after the `fill_idle` fix of the launch library; load 0.4 to 1.5; 1 cold call + 100 reruns, median of 5 runs, median of 3 rounds; logs `<work>/r2/t7d/logs/`; every case, the method and the model in `../BENCHMARK_2026-11-14.md`). This table replaces the numbers of 2026-11-12. `% of model` = model time / measured time. `change` = against the value of 2026-11-12 (the table below).
+Final benchmark 2026-11-14 (after the `fill_idle` fix of the launch library; load 0.4 to 1.5; 1 cold call + 100 reruns, median of 5 runs, median of 3 rounds; every case, the method and the model in `../BENCHMARK_2026-11-14.md`). This table replaces the numbers of 2026-11-12. `% of model` = model time / measured time. `change` = against the value of 2026-11-12 (the table below).
 
 | case | warm us | rerun us | min | GB/s | % of model | 11-12 | change |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -52,46 +52,32 @@ Final benchmark 2026-11-14 (after the `fill_idle` fix of the launch library; loa
 | L 2048 | 313.0 | 310.7 | 309.3 | 108.0 | 102 | 309.6 | +0.4 % |
 | L 65536 | 9473 | 9431 | 9409 | 113.9 | 106 | 9377 | +0.6 % |
 
-- `fill_idle`: L 1 10.5 us (7.6 us with `fill_idle` OFF, A/B 3 rounds), L 8 11.0 (10.2 OFF), L 64 18.0 (17.5 OFF), L 256 46.0 (45.2 OFF). Above L 256 no change. Columns 2 and 3 have no rows for L < 9 and the library gives their uCs a NOP job (cost 3 us a call). The engine ELFs use all 6 uCs: the engine pays 0.
+- `fill_idle`: L 1 10.5 us (7.6 us with `fill_idle` OFF, A/B 3 rounds), L 8 11.0 (10.2 OFF), L 64 18.0 (17.5 OFF), L 256 46.0 (45.2 OFF). Above L 256 no change. Columns 2 and 3 have no rows for L < 9 and the library gives their uCs a NOP job (cost 3 us a call; check: may predate single-uC rule). The engine ELFs use all 6 uCs: the engine pays 0.
 - A warm call (no rerun) minus a rerun call, us: L 1 +4.7, L 8 +4.1, L 64 +4.5, L 256 +4.4, L 1024 +3.0, L 2048 +2.3, L 65536 +42.0.
 
-Reference: the measurement of 2026-11-12 (kept; the `change` column above is against it).
-
-
-Measured 2026-11-12 on HW. Rows marked A/B: 3 interleaved rounds against the old build (`rms_add` before the change, in a private tree), medians.
-Other rows: `make test` (load 2).
+Reference 2026-11-12 (the `11-12` column above; before `fill_idle`). Full table with the old build and the removed
+`rms_add_s`: [NOTES_ARCHIVE.md](NOTES_ARCHIVE.md) section 3. A/B rows: 3 interleaved rounds against the old build, medians.
 
 | L | us | GB/s | old `rms_add` us (A/B) | `rms_add_s` us (11-11, removed) | floor us (model) | % of floor |
 |---:|---:|---:|---:|---:|---:|---:|
 | 1 | 7.6 (A/B) | 2.2 | 7.0 | 6.0 | 5.9 | 78 |
-| 2 | 7.5 (A/B) | 4.4 | 7.4 | 6.6 | - | - |
-| 5 | 10.8 (A/B) | 7.6 | 10.3 | - | - | - |
-| 8 | 10.2 (A/B) | 12.8 | 10.5 | 8.8 | - | - |
-| 13 | 11.9 (A/B) | 18 | 12.2 | - | - | - |
-| 16 | 11.5 (A/B) | 23 | 12.0 | 11.0 | - | - |
 | 32 | 13.1 (A/B) | 40 | 13.9 | 13.1 | - | - |
-| 64 | 17.6 (A/B) | 60 | 19.5 | 19.3 | - | - |
-| 100 | 22.9 (A/B) | 72 | 25.7 | - | - | - |
 | 256 | 45.8 (A/B) | 92 | 52.7 | 56.0 | 46 | 100 |
 | 2048 | 309.6 (A/B) | 108 | 367.2 | 394 | 318 | 103 |
 | 4095 | 641.1 (A/B) | 105 | 710.2 | - | 628 | 98 |
-| 4096 | 605 | 111 | not allowed | - | 628 | 104 |
-| 4097 | 611 | 110 | not allowed | - | 630 | 103 |
 | 8192 | 1208 | 111 | not allowed | - | 1256 | 104 |
-| 16384 | 2417 | 111 | not allowed | - | 2512 | 104 |
 | 65536 | 9377 | 114 | not allowed | - | 10048 | 107 |
 
-Floor: `../redesign/rowops/REPORT.md` section 2 (DDR model R / 137 + W / 75 GB/s + 7 us). The op is now AT or ABOVE that model:
-the two linear write streams write faster than the model's 75 GB/s. The floors at L >= 4096 are the L 4095 value (628 us)
-scaled with L (`model`).
-The time is linear: 0.1431 us a row from L 16384 to L 65536 (L 16384 2417 us, L 65536 9377 us). No step at L 4096 / 4097 / 8192.
-Numerics: h is bit-exact. y has no element more than 1 ulp off, cosine 1.0000000, rel L2 <= 2e-5 against the bf16-rounded fp64
-reference (all 23 cases of the test). The new build gives the same bits as the old build (12 cases, L 1 .. 4095).
+Floor: `../redesign/rowops/REPORT.md` section 2 (DDR model R / 137 + W / 75 GB/s + 7 us). The op is AT or ABOVE that model:
+the two linear write streams write faster than 75 GB/s. Floors at L >= 4096: the L 4095 value scaled with L (`model`).
+Linear time: 0.1431 us a row from L 16384 (2417 us) to L 65536. No step at L 4096 / 4097 / 8192.
+Numerics: h is bit-exact. y: no element more than 1 ulp off, cosine 1.0000000, rel L2 <= 2e-5 against the bf16-rounded fp64
+reference (23 cases). The new build gives the same bits as the old build (12 cases, L 1 .. 4095).
 
 ## 4. What limits the speed now
 
 - L <= 32 is launch bound. L 1 is 10.5 us since `fill_idle` (2026-11-14; 7.6 us before it, 7.6 us with it OFF in the A/B of the final benchmark). The model floor is 5.9 us (5.4 us of it is the launch). The step at L 5 (7.5 -> 10 us) is
-  the second column: one more uC with its BDs.
+  the second column: one more uC with its BDs (check: may predate single-uC rule).
 - `rerun`: in the op test it saves about 7 us a call (L 1: 13.9 -> 7.0 us). The engine gets it only where two calls of the
   same program follow each other in a runlist and the app sets `rerun`. Today the engine sets `rerun` nowhere, and no row op
   follows itself in a prefill layer (code read, 2026-11-12). So an engine call is a warm call: about 7 us more than the table.
@@ -115,7 +101,7 @@ reference (all 23 cases of the test). The new build gives the same bits as the o
 | `rms_add_s` with a Peano C stream leaf (the removed program) | 1150 cycles a row; L 36 21.9 us | Peano does not pipeline stream loops (8.5 cycles a vector): use hand asm |
 | `rms_add_s` with a mem tile FIFO of 2 rows a stream | L 2048 398.3 against 393.9; L 1 6.1 against 5.9 us | a missing buffer was not the cause of the long-L time |
 | `rms_add_s`: 2 S2MM a column, on both AXI interfaces | L 2048 394 against 370 us of `rms_add` | the old `rms_add` out BD, not the channel count, held the write rate down (see the 2026-11-12 row) |
-| `BdBatch` sequence (2026-11-18; the class of `conv1d`: RTP + BD words in one uC DMA chain, pushes by rank) | A/B 2 rounds, same bits: L 1 10.8 -> 11.35, L 2048 311.5 -> 310.4 us. Reverted (copy: `<work>/r2/dec_small/rms_add_seq.batch.hpp`). | with few BDs the DMA-copy job costs more than it saves; L 1 is at the empty-launch floor (11.5-11.7 us no rerun) |
+| `BdBatch` sequence (2026-11-18; the class of `conv1d`: RTP + BD words in one uC DMA chain, pushes by rank) | A/B 2 rounds, same bits: L 1 10.8 -> 11.35, L 2048 311.5 -> 310.4 us. Reverted. | with few BDs the DMA-copy job costs more than it saves; L 1 is at the empty-launch floor (11.5-11.7 us no rerun) |
 | r on shim MM2S 2 (AXI interface 1) in `rms_add` | L 256 53.7-54.7 -> 52.8-54.6; L 2048 368-375 -> 367-377 us | the reads are not the bound |
 
 Refuted old rule: "shim MM2S 2 and 3 are 32 bit". They are 512 bit.
@@ -154,8 +140,8 @@ h stream is a second MM2S channel of the mem tile that reads the other half of t
 - Pad rows: the pad rows of a launch are written to row `first` of the y plane and of the h plane of the column (the real
   row comes later on the same channel and stays). They are never written outside the column's own rows. (The old single out BD
   wrote `2 pad` rows with step 0 to the place of row `first` of y: the same.) No pad rows are read or written outside [0, L).
-- Timeout of a `rerun` runlist of different L: ROOT CAUSE FOUND AND FIXED 2026-11-14 (STEP 7e, agent; log
-  `<work>/r2/fault/LOG.md`). The fault was `ERT_CMD_STATE_TIMEOUT`, `UC_CRITICAL_ERROR`, `LEADER_POST_WORK_BARRIER`
+- Timeout of a `rerun` runlist of different L: ROOT CAUSE FOUND AND FIXED 2026-11-14.
+  The fault was `ERT_CMD_STATE_TIMEOUT`, `UC_CRITICAL_ERROR`, `LEADER_POST_WORK_BARRIER`
   (kernel `k10` in 40 of 42 faults), in the last "mixed" runlist of the test (12 or more L; short L first). Also in 2026-11-11
   (the old record said: "while other jobs used the NPU": wrong).
   Cause: a uC with NO work in some call of a runlist and work in a later call. A column with no rows has no op, so for L below
@@ -164,7 +150,7 @@ h stream is a second MM2S channel of the mem tile that reads the other half of t
   (`hsa/work.c` `get_worker_packet`, `dpu/cache.c`, `hsa/host_queue.c`). GUESS (code read, not seen in the firmware): the host
   fills the queue while the lead polls it, so the lead reads the header again in the middle of the runlist; the idle uC keeps
   an old line, reads a stale entry at its next call and runs old control code. VERIFIED by experiments (all one process each,
-  the 12 L list 1..9, 15, 16, 65536, logs `<work>/r2/fault/logs/`):
+  the 12 L list 1..9, 15, 16, 65536):
   an op on each idle uC: 0 of 22 faults (baseline 11 of 22); op only on uC 2 (uC 4 idle for 7 calls, then busy): 11 of 12 fault;
   op only on uC 4: 0 of 12; a gap of 3 ms or more before the runlist: 0 of 36 (no gap: 17 of 18); a fresh process (no earlier
   run): 0 of 16. Test list of 39 L (the test's own flow): baseline 7 of 10 fault, all `k10`; with the fix 0 of 30.
@@ -208,5 +194,6 @@ Not supported: D not a multiple of 64, D > 2048.
 - Floorplan, data layout, file list: `README.md`.
 - Floors, the DDR model, the stream design candidates, the fusion list: `../redesign/rowops/REPORT.md`.
 - The removed program `rms_add_s` and how to build it again: git history, `../deprecated/rms_add/README.md`.
+- The full text of these notes before 2026-11-23: [NOTES_ARCHIVE.md](NOTES_ARCHIVE.md).
 - The full old work log (tries, assumption audit, review): `../redesign/notes_archive_2026-11-12/rms_add_NOTES.md`.
 - There is no prototype. The op came from the old `rms` op.

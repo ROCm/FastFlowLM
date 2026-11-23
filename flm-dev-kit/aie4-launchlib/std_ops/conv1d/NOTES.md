@@ -2,6 +2,7 @@
 
 > STATE 2026-11-14 (step 9 check): 1 program, `conv1d`. `make test` 23 PASS, 0 timeouts. Final speed: L 1 12.0, L 2048 663.5, L 65536 20008 us (101 GB/s at L 2048, 95 % of model;
 > [../BENCHMARK_2026-11-14.md](../BENCHMARK_2026-11-14.md)). Small-L calls are about 0.3 us slower than on 2026-11-12 (`fill_idle`). Overview: [../HANDOVER.md](../HANDOVER.md).
+> Checked 2026-11-23 (git log, code grep): all ops run on uC 0 since commit `b3be78ff9` (2026-11-18). The speeds below are from before it unless a row says "single uC".
 
 The op is the causal depthwise conv1d + SiLU of the linear (Gated DeltaNet) layers in prefill:
 `y[t][c] = act(sum_k w[k][c] xs[t + k][c])` with 4 taps over D = 8192 channels (q | k | v, 16 KB a row), for L rows.
@@ -48,7 +49,7 @@ must not feed a `vexp2.fp32` in the next bundle (gap >= 2). A `vmac.f` -> `vexp2
 ## 3. Speed today
 
 <!-- bench-2026-11-14 -->
-Final benchmark 2026-11-14 (after the `fill_idle` fix of the launch library; load 0.4 to 1.5; 1 cold call + 100 reruns, median of 5 runs, median of 3 rounds; logs `<work>/r2/t7d/logs/`; every case, the method and the model in `../BENCHMARK_2026-11-14.md`). This table replaces the numbers of 2026-11-12. `% of model` = model time / measured time. `change` = against the value of 2026-11-12 (the table below).
+Final benchmark 2026-11-14 (after the `fill_idle` fix of the launch library; load 0.4 to 1.5; 1 cold call + 100 reruns, median of 5 runs, median of 3 rounds; logs on the test host (not in git); every case, the method and the model in `../BENCHMARK_2026-11-14.md`). This table replaces the numbers of 2026-11-12. `% of model` = model time / measured time. `change` = against the value of 2026-11-12 (the table below).
 
 | case | warm us | rerun us | min | GB/s | % of model | 11-12 | change |
 |---|---:|---:|---:|---:|---:|---:|---:|

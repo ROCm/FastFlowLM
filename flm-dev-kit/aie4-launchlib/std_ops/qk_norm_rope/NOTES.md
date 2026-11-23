@@ -1,7 +1,7 @@
 # qk_norm_rope: notes
 
 > STATE 2026-11-14 (step 9 check): 1 program, `qk_norm_rope`. `make test` 51 PASS, 924 checks of weird L (step 7a), 0 timeouts. Final speed: L 1 14.6 us (11.7 us with `fill_idle` OFF), L 2048 438.0,
-> L 40000 8174 us (97.6 GB/s at L 2048, 92 % of model; [../BENCHMARK_2026-11-14.md](../BENCHMARK_2026-11-14.md)). Per-column uCs (`cert::uc(2 * c)`). Overview: [../HANDOVER.md](../HANDOVER.md).
+> L 40000 8174 us (97.6 GB/s at L 2048, 92 % of model; [../BENCHMARK_2026-11-14.md](../BENCHMARK_2026-11-14.md)). Runtime sequence on uC 0 only (single-uC rule, user 2026-11-18; verified 2026-11-23, code grep: no `seq.uc()`). Overview: [../HANDOVER.md](../HANDOVER.md).
 
 The op is the q / k step of a full-attention layer in prefill. For L rows of qkv (q 16 x 256 | gate | k 2 x 256 | v 2 x 256
 bf16) it computes `q = rope(rmsnorm(q) q_norm)`, writes `K = rope(rmsnorm(k) k_norm)` and `V = v` into the cache rows
@@ -17,7 +17,7 @@ GB/s = all bytes of the call (q in + k, v in + q out + K, V out + rope = 20.9 KB
 
 | program | use it for | design in one line | state |
 |---|---|---|---|
-| `qk_norm_rope/qk_norm_rope` | every L >= 1 (any L: passes above 12285 rows) | 3 columns; 3 q cores + 1 k core a column; q rows through mem tile rings; the k core makes the pos-dependent BD addresses; one uC a column | main |
+| `qk_norm_rope/qk_norm_rope` | every L >= 1 (any L: passes above 12285 rows) | 3 columns; 3 q cores + 1 k core a column; q rows through mem tile rings; the k core makes the pos-dependent BD addresses; sequence on uC 0 | main |
 
 Entry point: `qk_norm_rope::metadata(L, kv_rows, pos, qkv, norm, rope, q, k, v, rope_per_chunk = false, cols = 0)` in
 `host/qk_norm_rope_seq.hpp`. The sequence, not a second program, has the variants:
@@ -36,7 +36,7 @@ Entry point: `qk_norm_rope::metadata(L, kv_rows, pos, qkv, norm, rope, q, k, v, 
 | 2026-11-09 | sums of squares, 4 heads at a time | kernel: 4 independent accumulators | 38 -> about 10 cycles a head | the accumulate chains overlap |
 | 2026-11-09 | pass 2 as a software pipeline | kernel: one pointer walks over the heads; the norm of head h + 1 runs before the rope of head h | 43-45 -> 35 bundles a head; a q row 1950 -> about 850 cycles | Peano pipelines only with one walking pointer |
 | 2026-11-09 | k core ring of 4-row blocks | dataflow: BDs of 4 rows (lock counts 4 / 2), batches of 8 rows, v rows get only their locks | L 256 82 -> 76; L 2048 469 -> 450 us (91 -> 95 GB/s). Bit-exact. | fewer lock operations; one rsqrt a batch |
-| 2026-11-09 | one uC a column | sequence: `seq.uc(cert::uc(2c))`; the k core of each column makes its BD words | L 2 27.0 -> 20.8; L 4 33.2 -> 20.7; L 37 36.3 -> 24.0; L 64 39.4 -> 28.3 us | the 3 uCs work in parallel |
+| 2026-11-09 | one uC a column | sequence: `seq.uc(cert::uc(2c))`; the k core of each column makes its BD words | L 2 27.0 -> 20.8; L 4 33.2 -> 20.7; L 37 36.3 -> 24.0; L 64 39.4 -> 28.3 us | the 3 uCs work in parallel. Later replaced: single uC 0 (user 2026-11-18; a per-column sequence hangs at random) |
 | 2026-11-09 | fewer uC actions | sequence: Bundles merged, one rope BD for both k heads, q / K BD pushes after the RTP | L 1024 236.2 -> 225.8; L 2048 453.7 -> 432.4 us (94 -> 99 GB/s); L 1 20.7 -> 20.6 us | the q path starts earlier |
 | 2026-11-09 | sum of the day | warm calls (median of 3 builds for the new code) | L 1 21.0 -> 20.6; L 4 33.3 -> 20.5; L 37 37.1 -> 23.9; L 256 81.9 -> 70.2; L 2048 468.9 -> 435 us | - |
 | 2026-11-11 | `rerun` | dataflow + kernel: all BD chains are rings. The norm tables and pos come through the rope rings in each launch. One kernel call a launch. | L 1 20.4 -> 12.9; L 36 23.2-23.5 -> 18.6; L 256 69.0-72.1 -> 64.5-67.3; L 2048 441-462 -> 440-460 us. Same checksums. | a rerun call does not reset and reload the cores (7.6 us) |
@@ -76,7 +76,7 @@ guard rows. `make dataflow` exited 2 (the tool counted a one-time BD in the roun
 ## 3. Speed today
 
 <!-- bench-2026-11-14 -->
-Final benchmark 2026-11-14 (after the `fill_idle` fix of the launch library; load 0.4 to 1.5; 1 cold call + 100 reruns, median of 5 runs, median of 3 rounds; logs `<work>/r2/t7d/logs/`; every case, the method and the model in `../BENCHMARK_2026-11-14.md`). This table replaces the numbers of 2026-11-12. `% of model` = model time / measured time. `change` = against the value of 2026-11-12 (the table below).
+Final benchmark 2026-11-14 (after the `fill_idle` fix of the launch library; load 0.4 to 1.5; 1 cold call + 100 reruns, median of 5 runs, median of 3 rounds; every case, the method and the model in `../BENCHMARK_2026-11-14.md`). This table replaces the numbers of 2026-11-12. `% of model` = model time / measured time. `change` = against the value of 2026-11-12 (the table below).
 
 | case | warm us | rerun us | min | GB/s | % of model | 11-12 | change |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -91,36 +91,20 @@ Final benchmark 2026-11-14 (after the `fill_idle` fix of the launch library; loa
 - `fill_idle`: L 1 14.6 us (11.7 OFF), L 8 16.5 (13.5 OFF), L 64 22.9 (22.1 OFF), L 256 65.1 (64.1 OFF). The op has one column at small L. Above L 256 no change.
 - A warm call (no rerun) minus a rerun call, us: L 1 +4.7, L 8 +4.7, L 64 +5.3, L 256 +4.2, L 1024 +4.9, L 2048 +8.6, L 40000 -4.6.
 
-Reference: the measurement of 2026-11-12 (kept; the `change` column above is against it).
+Reference 2026-11-12 (the `11-12` column above). Full table with the build of 2026-11-10: [NOTES_ARCHIVE.md](NOTES_ARCHIVE.md) section 3.
+`rope_per_chunk` (us): L 1 9.8, L 8 10.9, L 16 13.2, L 64 22.5 (no gain). Long L, quiet machine (load < 1), median of 5 runs:
 
+| L | us | GB/s | floor us (model) | % of floor |
+|---:|---:|---:|---:|---:|
+| 4095 | 852.0 (848-852) | 100 | 798 | 94 |
+| 8192 | 1674 (1673-1677) | 102 | 1600 | 96 |
+| 12286 (2 passes) | 2497 (2495-2498) | 103 | 2400 | 96 |
+| 16384 (2 passes) | 3313 (3312-3313) | 103 | 3200 | 97 |
+| 40000 (4 passes, kv_rows 40197: 4 output BDs) | 8065 | 104 | 7800 | 97 |
 
-| L | us | with `rope_per_chunk` us | GB/s | build of 2026-11-10 us (warm) | floor us (model) | % of floor |
-|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 11.6 | 9.8 | launch bound | 20.4 | 7 | 60 (71 with the flag) |
-| 2 | 11.8 | not measured | launch bound | 20.4 | - | - |
-| 8 | 13.4 | 10.9 | launch bound | 20.5 (L 4) | - | - |
-| 16 | 15.4 | 13.2 | 22 | 21.4 | - | - |
-| 36 / 37 | 16.1-18.6 | not measured | 40-48 | 23.2-23.8 | 14.5 | 78-90 |
-| 64 | 22.2 | 22.5 | 60 | 28.2 | - | - |
-| 256 | 64.5-67.3 | not measured | 79-83 | 69.0-72.1 | 56 | 83-87 |
-| 1024 | 225.2 | not measured | 95 | 231.3 | 205 | 91 |
-| 2048 | 435.7-459.9 | not measured | 93-98 | 440.7-462.0 | 403 | 88-92 |
-| 4095 | 852.0 (848-852) | not measured | 100 | 848.9 | 798 | 94 |
-| 4096 | 849 (847-851) | not measured | 101 | - (not allowed) | 800 | 94 |
-| 4097 | 848 (847-849) | not measured | 101 | - | 800 | 94 |
-| 8192 | 1674 (1673-1677) | not measured | 102 | - | 1600 | 96 |
-| 12286 (2 passes) | 2497 (2495-2498) | not measured | 103 | - | 2400 | 96 |
-| 16384 (2 passes) | 3313 (3312-3313) | not measured | 103 | - | 3200 | 97 |
-| 40000 (4 passes, kv_rows 40197: 4 output BDs) | 8065 | not measured | 104 | - | 7800 | 97 |
-
-The ranges at L >= 256 are DDR noise of a loaded machine (other jobs used the DDR). Floor: `../redesign/rowops/REPORT.md` section 2.
-L >= 4096: measured 2026-11-12 on a quiet machine (load < 1), 1 cold + 100 reruns, median of 5 runs, 3 `make test` runs
-(range in the brackets); 40000: median of 3 runs, one process. GB/s = L x 20864 B / time. The floor at L >= 4096 is the model floor of L 4095 (798 us)
-scaled with L (`model`, not measured again). The rows 4096 .. 40000 are checked against the CPU reference
-(q / k rel L2 1.3e-3 .. 1.4e-3, cosine 0.999999, v exact, cache rows around untouched).
-Numerics: q / k rel L2 6e-4 .. 1.4e-3 against the CPU fp32 reference (the kernel rounds the normed row to bf16 before
-the rope; the reference does not). Cosine >= 0.9999990. v is exact. All checksums of q / k / v are equal to the first
-version of the op (bit-exact in all 20 test cases).
+Floor: `../redesign/rowops/REPORT.md` section 2; above L 4095 it is the floor of L 4095 scaled with L (model). GB/s = L x 20864 B / time.
+Numerics: q / k rel L2 6e-4 .. 1.4e-3 against the CPU fp32 reference (the kernel rounds the normed row to bf16 before the rope;
+the reference does not). Cosine >= 0.9999990. v is exact. Checksums equal to the first version of the op (all 20 cases).
 
 ## 4. What limits the speed now
 
@@ -143,7 +127,7 @@ version of the op (bit-exact in all 20 test cases).
 |---|---|---|
 | pass 2 in groups of 4 heads (constant offsets) | 49 bundles a head, register spills: worse than 35 | one walking pointer, one head a trip |
 | k core ring of 32 one-row BDs | build error | a core tile has 16 BDs for all its channels. Use BDs of whole blocks with lock counts. |
-| `per_column` uC split with `npu_addr_to_addr` | throws "bundle needs one uC" | a Bundle needs an explicit uC: `cert::uc(2c)` |
+| `per_column` uC split with `npu_addr_to_addr` | throws "bundle needs one uC" | a Bundle needs an explicit uC. Moot since 2026-11-18: all on uC 0 (user) |
 | q rows on shim MM2S 2 (the other AXI interface) | L 2048 436-439 against 436-443 us; L 4095 853-866 against 851-873 us | the interface split gives nothing at the DDR bound |
 | one column for L 16 / 32 / 64 | 15.8 / 20.0 / 28.9 us against 15.4 / 17.0 / 22.2 us on 3 columns | one column only for L <= 8 |
 | `rerun` alone at L 2 and L 4 (3 columns) | 15.3 / 15.6 us against 12.9 us at L 1 | the warm reset hid the cost of a column (1.4 us + BDs) |
@@ -206,5 +190,6 @@ Q_HEADS 1 .. 16, KV_HEADS even 2 .. 16 (not run on HW). Not supported: see secti
 
 - Floorplan, position independence, M-RoPE, Bind layouts: `README.md`.
 - Floors, the DDR model, the stream form `qk_norm_rope_s` (not built), the fusion list: `../redesign/rowops/REPORT.md`.
+- The full text of these notes before 2026-11-23: [NOTES_ARCHIVE.md](NOTES_ARCHIVE.md).
 - The full old work log (time model, assumption audit, review): `../redesign/notes_archive_2026-11-12/qk_norm_rope_NOTES.md`.
 - There is no prototype. The arithmetic is that of the chess kernel of `FLM_Xclbin_AIE4` (bit-exact).

@@ -2,6 +2,7 @@
 
 > STATE 2026-11-14 (step 9 check): 1 program, `rms_gated`. `make test` 15 PASS, 0 timeouts. Final speed: L 1 10.8 us (8.0 us with `fill_idle` OFF), L 2048 439.0 us (114.6 GB/s, 108 % of model),
 > L 65536 13333 us ([../BENCHMARK_2026-11-14.md](../BENCHMARK_2026-11-14.md)). A host guard stops an L that overflows. Overview: [../HANDOVER.md](../HANDOVER.md).
+> Checked 2026-11-23 (git log, code grep): all ops run on uC 0 since commit `b3be78ff9` (2026-11-18). The speeds below are from before it unless a row says "single uC".
 
 The op computes `y = rmsnorm(o) w silu(z)` for each head, for L rows. A row is 32 heads x 128 bf16 (8 KB) of o, z and y.
 The prefill calls it one time in each linear (Gated DeltaNet) layer, between `gdn_prefill` and the `out` projection.
@@ -45,7 +46,7 @@ Every such pair in the Peano listings of two kernels that are right on HW has a 
 ## 3. Speed today
 
 <!-- bench-2026-11-14 -->
-Final benchmark 2026-11-14 (after the `fill_idle` fix of the launch library; load 0.4 to 1.5; 1 cold call + 100 reruns, median of 5 runs, median of 3 rounds; logs `<work>/r2/t7d/logs/`; every case, the method and the model in `../BENCHMARK_2026-11-14.md`). This table replaces the numbers of 2026-11-12. `% of model` = model time / measured time. `change` = against the value of 2026-11-12 (the table below).
+Final benchmark 2026-11-14 (after the `fill_idle` fix of the launch library; load 0.4 to 1.5; 1 cold call + 100 reruns, median of 5 runs, median of 3 rounds; logs on the test host (not in git); every case, the method and the model in `../BENCHMARK_2026-11-14.md`). This table replaces the numbers of 2026-11-12. `% of model` = model time / measured time. `change` = against the value of 2026-11-12 (the table below).
 
 | case | warm us | rerun us | min | GB/s | % of model | 11-12 | change |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -152,7 +153,7 @@ with |z| above 44 (silu is clamped there: section 7); the pass rule is cosine an
   Tested to L 65536 (o, z and y 537 MB each). The same op has no pass loop.
 - L guard (2026-11-14, host only): `sequence()` throws for L x CHUNKS_PER_ROW > 2^31. Before: L 2147483647 gave a
   `vector::_M_range_check` (int overflow of `U`). L 0, -1 and L past the 4 GiB offset (about 780000) throw with a clear text.
-  Check: `<work>/r2/t7a/logs/hostchk_rms_gated_after_fix.out`; `make test` 15 PASS after the change.
+  Check: a host check log (not in git); `make test` 15 PASS after the change.
 - General size HEAD 96 x HEADS 6, L 1: FAIL by the test rule (cosine 0.9999982, rel L2 1.97e-3, limit 1e-3). All 576
   elements are within 1 ulp of the reference. The limit was not loosened. Open.
 - z above about 44 or below -44: silu saturates (the exp2 input is clamped). The values carry no energy. Rows with |z| up
