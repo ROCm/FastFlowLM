@@ -1,19 +1,21 @@
-# attn_fused — decode: q / k norm + rope, K / V cache write and attention in one call
+# attn_fused_mxint8 — decode attention of `attn_fused` with an MXINT8 K / V cache
 
 ```
 qkv row at pos -> q, k = rope(rmsnorm(.) * norm)        (HAS_QK_NORM; else q, k = rope(.))
-K, V cache row pos = k, v
+K, V cache row pos = MXINT8(k), MXINT8(v)       row = 8 blocks [E][32 int8] = 264 B (bf16: 512 B)
 out[16][256] = sigmoid(gate) * softmax(q K[0..pos]^T / 16) V[0..pos]     (HAS_GATE; else no sigmoid(gate) factor)
 ```
 
-qk_norm_rope (L = 1) followed by attn, as one app: it saves one call switch (~13.5 us) and qk_norm_rope's own
-sequence per attention layer per token. Agent notes, tries and the audit: [NOTES.md](NOTES.md).
+Same dataflow, floorplan and flags as `../attn_fused` (its README below is kept where it still holds).
+Differences: program `attn_fused_mx`, entry points `attn_fused_mx::decode` / `attn_fused_mx::metadata`,
+kernel `kernel/attn_fused_mx.cc`, L1 layout and MX math in [NOTES.md](NOTES.md). Test: `make test` (CPU reference
+over the dequantized cache rows; also prints the error vs a bf16 reference).
 
 ## Program
 
 | program | entry point | for |
 |---|---|---|
-| `attn_fused_s` | `attn_fused_s::decode` / `attn_fused_s::metadata` | each pos up to kv_rows - 64; HEAD_DIM 256; KV_HEADS 2 or 4 (both tested on HW) |
+| `attn_fused_mx` | `attn_fused_mx::decode` / `attn_fused_mx::metadata` | each pos up to kv_rows - 64; HEAD_DIM 256; KV_HEADS 2 or 4 (both tested on HW) |
 
 The old programs `attn_fused` (2 norm cores) and `attn_fused_r` (rerun variant) were removed (git history: `01b1d046a^`, `qwen3_6_moe_launch/deprecated/attn_fused/`).
 
@@ -25,7 +27,7 @@ The old programs `attn_fused` (2 norm cores) and `attn_fused_r` (rerun variant) 
 | `HAS_QK_NORM` | true | true: RMS norm with `q_norm \| k_norm` on q and k, then the rope. false: the rope only; the header has no norm weights, the sequence has one shim BD less, the kernel has no norm code |
 | `HAS_GATE` | true | true: the qkv row is q \| gate \| k \| v and out = sigmoid(gate) * attention. false: the qkv row is q \| k \| v and out = attention |
 
-The flags are build-time (the config makes `constexpr bool` in `attn_fused_s_params.hpp`): one build, one combination.
+The flags are build-time (the config makes `constexpr bool` in `attn_fused_mx_params.hpp`): one build, one combination.
 No RTP chooses the kernel. The output of the last core is written over the gate of its kv head, or over its q when there is
 no gate (q is not used after the blocks); the DMA is the same in both cases (`HDR_IDX_OUT`).
 `make test_flags` builds and tests all 4 combinations (`flag_configs/*.toml`).
@@ -34,7 +36,7 @@ no gate (q is not used after the blocks); the DMA is the same in both cases (`HD
 
 2 kv heads of 8 q heads (Qwen3.6-35B): 10 attention cores (of the 12 of 3 columns x 4 rows), 5 units for each kv head. Block b goes to unit
 b % 5: columns 0 and 1 hold two units each, column 2 one. Merge chain: (2, 2g) -> (1, 2g+1) -> (1, 2g) -> (0, 2g+1) -> (0, 2g),
-and the last core (unit 0) makes the output. Kernel: `kernel/attn_fused_s.cc` on `kernel/attn_core.hpp` (the block math)
+and the last core (unit 0) makes the output. Kernel: `kernel/attn_fused_mx.cc` on `kernel/attn_core.hpp` (the block math)
 and `kernel/attn_core_x.hpp` (merge, sigmoid, output).
 
 - No norm cores. Each of the 10 attention cores gets the header of the call: [param \| rope row of the token]
@@ -60,13 +62,13 @@ core MM2S 0 -> the next core S2MM 0 (the partial), or (unit 0) shim c S2MM h: k 
 
 4 kv heads (Qwen3.5-4B, `config_4kv.toml`): 2 units per kv head, both in one column: heads 0, 1 in column 0 and heads 2, 3 in
 column 1; chain (c, 2h+1) -> (c, 2h) -> shim c S2MM h; column 2 is idle; GROUP = 4 q rows. Columns' heads and units are in
-`COL_HEAD0`, `COL_UNIT0`, `COL_UNITS` (`attn_fused_s_params.hpp`). Tested on HW with `attn_fused_s` (2026-11-12 night, all 4 flag combinations: PASS; numbers in NOTES.md section 9).
+`COL_HEAD0`, `COL_UNIT0`, `COL_UNITS` (`attn_fused_mx_params.hpp`). MX op on HW: `config_4kv.toml` and the 4 flag builds PASS (NOTES.md section 4, 5).
 
 ## Sequence
 
 ```cpp
-#include "attn_fused_seq.hpp"
-attn_fused_s::decode(rt, kv_rows, pos, qkv, norm, k_cache, v_cache, out);   // app "attn_fused/attn_fused_s"
+#include "attn_fused_mxint8_seq.hpp"
+attn_fused_mx::decode(rt, kv_rows, pos, qkv, norm, k_cache, v_cache, out);   // app "attn_fused_mxint8/attn_fused_mx"
 ```
 
 | Bind | layout |
@@ -74,12 +76,14 @@ attn_fused_s::decode(rt, kv_rows, pos, qkv, norm, k_cache, v_cache, out);   // a
 | pos | 16 int32 of param (pos at word 0, rope offset at word 1; the device reads word 0), then the rope row of the token: 64 bf16 (cos, sin) = row pos + rope_offset of the rope table; 48 words read. The host writes it for each token |
 | qkv | bf16: q [Q_HEADS][256], gate [Q_HEADS][256] (HAS_GATE only), k [KV_HEADS][256], v [KV_HEADS][256] (Qwen3.6-35B: 9216; no gate: 5120) |
 | norm | [q_norm 256, k_norm 256] bf16; not read with HAS_QK_NORM = false (bind any buffer) |
-| k_cache, v_cache | [KV_HEADS][kv_rows][256] bf16; rows 0..pos-1 read, row pos written; kv_rows % 64 == 0, kv_rows >= 128 |
+| k_cache, v_cache | [KV_HEADS][kv_rows] MXINT8 rows of 264 B (8 blocks [E][32 int8]); rows 0..pos-1 read, row pos written; kv_rows % 64 == 0, kv_rows >= 128 |
 | out | [16][256] bf16 |
 
 One sequence serves each pos up to kv_rows - 64.
 
-## Measured (HW, 2026-11-12, `make test`, 35B sizes, warm calls: reset and state load, no PM write)
+## Measured (bf16 op `attn_fused`, HW, 2026-11-12, `make test`, 35B sizes, warm calls: reset and state load, no PM write)
+
+This section holds the numbers of the bf16 op, for comparison. The numbers of the MX op are in NOTES.md section 4.
 
 Random qkv row, norms, cache (rows from pos NaN). The check covers: the cache row at pos (k against the CPU reference, v
 exact); the row after pos (untouched); `out` against `cpux::attention` over the CPU's q and the cache with that row. The
@@ -105,6 +109,8 @@ as before the flags change. No gate: out rel L2 3.4e-3 at pos 1000 (0 at pos 0: 
 Program memory (largest core image of 16128 B): norm + gate 14080 B; norm, no gate 13088; no norm, gate 13280; neither 12288.
 
 ## make trace, make dataflow
+
+The MX op has no `trace.toml` and no `host/trace_*.cpp` yet: `make trace` is not ported. The text below is from the bf16 op.
 
 `make trace`: the call at TRACE_POS (2500: 40 blocks, the last one partial) with the 5 cores of kv head 0 and the mem
 tile of column 0 traced (`trace.toml`, trace column 1), `build/trace/attn_fused_s/studio.html`, `summary.txt`, `funcs.txt`.
