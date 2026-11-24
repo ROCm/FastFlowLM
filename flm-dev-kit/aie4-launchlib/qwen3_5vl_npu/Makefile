@@ -34,8 +34,8 @@ NPU_PLATFORM ?= aie_next
 LIB_NAME := qwen3_5vl_npu_aie_next
 SIZES := 2b 4b
 # each size's programs' folder under images/, FLM's model folder name (qwen3_5vl_spec.hpp's images_name)
-IMAGES_2b := Qwen3.5-2B-NPU2-dev04
-IMAGES_4b := Qwen3.5-4B-NPU2-dev04
+IMAGES_2b := Qwen3.5-2B-dev04
+IMAGES_4b := Qwen3.5-4B-dev04
 # QWEN3_5VL_SIZE for qwen3_5vl_spec.hpp
 SIZE_NUMBER_2b := 2
 SIZE_NUMBER_4b := 4

@@ -16,7 +16,7 @@ refuses any other, or a config whose other numbers differ from that size's.
 | full attention q / kv heads (head 256) | 8 / 2 | 16 / 4 |
 | linear attention qk / v heads (128) | 16 / 16 | 16 / 32 (v head h uses qk head h / 2) |
 | vision merger out | 2048 | 2560 |
-| FLM folder / images name | Qwen3.5-2B-NPU2-dev04 | Qwen3.5-4B-NPU2-dev04 |
+| FLM folder / images name | Qwen3.5-2B-dev04 | Qwen3.5-4B-dev04 |
 
 Both:
 - vocab 248320, RMSNorm eps 1e-6, norms stored as 1 + w (the converter's).
@@ -127,7 +127,7 @@ make copy NPU_PLATFORM=aie_next      # developers: the op packages into pkg/ (AI
                                      # aietools-aie4-20261027 holds since 2026-11-16 miscompiles mvm_glu's SiLU
                                      # and gdn_prefill: AIE_SETUP=<a setup that sets AIETOOLS_ROOT to a tree with a79123b6>
                                      # CONFIG_SETS=4b: only pkg/4b (8 ops, 7 min)
-make -j8 NPU_PLATFORM=aie_next all   # the .so and build/aie_next/lib/images/Qwen3.5-{2B,4B}-NPU2-dev04
+make -j8 NPU_PLATFORM=aie_next all   # the .so and build/aie_next/lib/images/Qwen3.5-{2B,4B}-dev04
 make NPU_PLATFORM=aie_next install FLM_REPO=<FastFlowLM>   # the .so and both images folders
 ```
 
