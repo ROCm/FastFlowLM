@@ -4,11 +4,10 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 // Random rows (the row scales of test_rms_add: x 3, 0.01, 100, 1000, 0; r 1, 0.01, 30, 0, 0), tensors at odd
-// offsets of one arena BO. The reference is made before any run:
-//   h = bf16(x + r) (bit-exact), and y = MXINT8 blocks of the kernel's fp32 arithmetic (model_s: the lane sums,
-//   the lane tree and the Newton steps of kernel/rms_add_mxint8.cc; then (h w) s; common/mxint8_ref quantize + pack33).
-// Pass: h and y bit-exact (every byte). Quality (printed): the y values against fp64 h w / rms(h): cosine and
-// rel L2 (an exact bf16 y, as rms_add gives, has rel L2 about 1.65e-3).
+// offsets of one arena BO. out is [2][L][D] bf16 places as rms_add: y (MX36 rows) from byte 0, h at L D bf16.
+// Pass (mx tolerance rule, common/mxint8_ref.hpp check): h against bf16(x + r) (cos >= 0.9999, rel L2 <= 1e-2);
+// y dequantized against the fp32 CPU y = (h w) / sqrt(mean(h h) + EPS) (cos >= 0.999, rel L2 <= 3e-2); the 4 E
+// bytes of each 36 B unit are equal. Info: y bytes that differ from a model of the kernel fp32 order (model_s).
 // Each L: a cold call alone (checked), then the runlist of 1 cold call + `--calls` reruns, `--iters` timed runs
 // into a poisoned out; the output of the last timed run is checked (no CPU work between timed runs).
 //
@@ -70,9 +69,9 @@ static float model_s(const uint16_t *h) {
   return y;
 }
 
-/// h, y bytes and the fp64 y of L rows.
+/// h, the y bytes of the kernel order (model_s, info) and the fp32 CPU y of L rows.
 static void reference(const uint16_t *x, const uint16_t *r, const uint16_t *w, int L, uint16_t *h, uint8_t *y,
-                      double *y64) {
+                      float *y32) {
   std::vector<float> yf(D);
   std::vector<int8_t> m(D);
   std::vector<uint8_t> E(D / 32);
@@ -84,21 +83,20 @@ static void reference(const uint16_t *x, const uint16_t *r, const uint16_t *w, i
       sumsq += (double)f32(h[at + i]) * f32(h[at + i]);
     }
     const float s = model_s(h + at);
-    const double s64 = 1.0 / std::sqrt(sumsq / D + rms_add_mxint8::EPS);
+    const float s32 = (float)(1.0 / std::sqrt(sumsq / D + rms_add_mxint8::EPS));
     for (int i = 0; i < D; ++i) {
       const float p = f32(h[at + i]) * f32(w[i]); // exact
       yf[i] = p * s;
-      y64[at + i] = (double)p * s64;
+      y32[at + i] = p * s32;
     }
     mxint8_ref::quantize(yf.data(), D, m.data(), E.data());
-    mxint8_ref::pack33(m.data(), E.data(), D, y + (size_t)t * Y_ROW_BYTES);
+    mxint8_ref::pack36(m.data(), E.data(), D, y + (size_t)t * Y_ROW_BYTES);
   }
 }
 
 struct Error {
-  size_t h_bad = 0, y_bad = 0;
-  double cosine = 0, rel_l2 = 0;
-  bool pass() const { return !h_bad && !y_bad; }
+  size_t h_bad = 0, y_bad = 0, e_bad = 0; // h values off, y bytes off the kernel model (info), units with unequal E
+  bool ok = false;
 };
 
 int main(int argc, char **argv) {
@@ -115,12 +113,12 @@ int main(int argc, char **argv) {
   }
   struct Case {
     int L;
-    size_t x_at, r_at, w_at, h_at, y_at, end;
+    size_t x_at, r_at, w_at, out_at, h_at, end;
     xrt::bo arena;
     std::string key;
     std::vector<uint16_t> h;
     std::vector<uint8_t> y;
-    std::vector<double> y64;
+    std::vector<float> y32;
   };
   std::vector<Case> cases;
   {
@@ -136,13 +134,13 @@ int main(int argc, char **argv) {
   std::normal_distribution<float> nd(0, 1);
   for (Case &c : cases) {
     const size_t n = (size_t)c.L * D;
-    // arena: [64 B pad][x][r][w][h][y], every part at a word offset
+    // arena: [64 B pad][x][r][w][out = [y plane | h plane]], every part at a word offset
     c.x_at = 64;
     c.r_at = c.x_at + 2 * n;
     c.w_at = c.r_at + 2 * n;
-    c.h_at = c.w_at + 2 * D + 4;
-    c.y_at = c.h_at + 2 * n;
-    c.end = c.y_at + (size_t)c.L * Y_ROW_BYTES;
+    c.out_at = c.w_at + 2 * D + 4;
+    c.h_at = c.out_at + 2 * n;
+    c.end = c.h_at + 2 * n;
     c.arena = xrt::ext::bo{device, c.end};
     uint16_t *a = c.arena.map<uint16_t *>();
     static const float x_scale[] = {3.0f, 0.01f, 100.0f, 1000.0f, 0.0f}, r_scale[] = {1.0f, 0.01f, 30.0f, 0.0f, 0.0f};
@@ -154,11 +152,11 @@ int main(int argc, char **argv) {
     for (int i = 0; i < D; ++i) a[c.w_at / 2 + i] = bf16(1 + 0.5f * nd(gen));
     c.h.resize(n);
     c.y.resize((size_t)c.L * Y_ROW_BYTES);
-    c.y64.resize(n);
-    reference(a + c.x_at / 2, a + c.r_at / 2, a + c.w_at / 2, c.L, c.h.data(), c.y.data(), c.y64.data());
+    c.y32.resize(n);
+    reference(a + c.x_at / 2, a + c.r_at / 2, a + c.w_at / 2, c.L, c.h.data(), c.y.data(), c.y32.data());
     c.key = std::format("rms_add_mxint8_{}", c.L);
     auto meta = std::make_unique<rms_add_mxint8::metadata>(c.L, Bind{0, c.x_at}, Bind{0, c.r_at}, Bind{0, c.w_at},
-                                                           Bind{0, c.h_at}, Bind{0, c.y_at});
+                                                           Bind{0, c.out_at});
     meta->rerun = rerun;
     apps[c.key] = npu.create_app(std::move(meta));
     npu.runlist("one_" + c.key).add(apps.at(c.key), {c.arena});
@@ -180,57 +178,55 @@ int main(int argc, char **argv) {
     std::printf("empty warm launch (no rerun)   %8.1f us/call (median of %d runs of %d calls)\n", t[t.size() / 2],
                 iters, calls);
   }
-  auto check = [](Case &c) {
+  auto check = [](Case &c, const char *when) {
     c.arena.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
     const uint8_t *a = c.arena.map<uint8_t *>();
     const uint16_t *h = (const uint16_t *)(a + c.h_at);
-    const uint8_t *y = a + c.y_at;
+    const uint8_t *y = a + c.out_at;
+    const size_t n = c.h.size();
     Error e;
-    for (size_t i = 0; i < c.h.size(); ++i) e.h_bad += h[i] != c.h[i];
+    std::vector<float> hr(n), hg(n), yg(n);
+    for (size_t i = 0; i < n; ++i) {
+      e.h_bad += h[i] != c.h[i];
+      hr[i] = f32(c.h[i]), hg[i] = f32(h[i]);
+    }
     for (size_t i = 0; i < c.y.size(); ++i) e.y_bad += y[i] != c.y[i];
-    // quality: the y values (dequantized) against fp64
+    for (size_t u = 0; u < c.y.size() / 36; ++u)
+      e.e_bad += y[36 * u] != y[36 * u + 9] || y[36 * u] != y[36 * u + 18] || y[36 * u] != y[36 * u + 27];
     std::vector<int8_t> m(D);
     std::vector<uint8_t> E(D / 32);
-    std::vector<float> v(D);
-    double dot = 0, gg = 0, ww = 0, d2 = 0;
     for (int t = 0; t < c.L; ++t) {
-      const uint8_t *row = y + (size_t)t * Y_ROW_BYTES;
-      for (int b = 0; b < D / 32; ++b) {
-        E[b] = row[33 * b];
-        std::memcpy(&m[32 * b], row + 33 * b + 1, 32);
-      }
-      mxint8_ref::dequantize(m.data(), E.data(), D, v.data());
-      for (int i = 0; i < D; ++i) {
-        const double g = v[i], r = c.y64[(size_t)t * D + i];
-        dot += g * r, gg += g * g, ww += r * r, d2 += (g - r) * (g - r);
-      }
+      mxint8_ref::unpack36(y + (size_t)t * Y_ROW_BYTES, D, m.data(), E.data());
+      mxint8_ref::dequantize(m.data(), E.data(), D, yg.data() + (size_t)t * D);
     }
-    e.cosine = gg > 0 && ww > 0 ? dot / std::sqrt(gg * ww) : 0;
-    e.rel_l2 = ww > 0 ? std::sqrt(d2 / ww) : 0;
+    const std::string name = std::format("L {:5d} {:4s}", c.L, when);
+    const bool h_ok = mxint8_ref::check((name + " h").c_str(), hr.data(), hg.data(), n, false);
+    const bool y_ok = mxint8_ref::check((name + " y").c_str(), c.y32.data(), yg.data(), n, true);
+    e.ok = h_ok && y_ok && !e.e_bad;
     return e;
   };
   auto poison = [](Case &c) {
-    std::memset(c.arena.map<char *>() + c.h_at, 0xa5, c.end - c.h_at);
+    std::memset(c.arena.map<char *>() + c.out_at, 0xa5, c.end - c.out_at);
     c.arena.sync(XCL_BO_SYNC_BO_TO_DEVICE);
   };
   int fails = 0;
   for (Case &c : cases) {
     poison(c);
     npu.runlist("one_" + c.key).run_ms();
-    const Error cold = check(c);
+    const Error cold = check(c, "cold");
     npu_utils::npu_runlist &many = npu.runlist("many_" + c.key);
     many.run_ms();
     poison(c);
     std::vector<double> t;
     for (int i = 0; i < iters; ++i) t.push_back(many.run_ms() * 1000 / many.size());
-    const Error warm = check(c);
+    const Error warm = check(c, "warm");
     std::sort(t.begin(), t.end());
     const double us = t[t.size() / 2];
-    const bool ok = cold.pass() && warm.pass();
+    const bool ok = cold.ok && warm.ok;
     fails += !ok;
     const double bytes = (size_t)c.L * (6.0 * D + Y_ROW_BYTES); // x, r in; h, y out
-    std::printf("L %5d  %s  h off %zu, y bytes off %zu (cold %zu, %zu)  vs fp64: cos %.7f rel L2 %.2e\n", c.L,
-                ok ? "PASS" : "FAIL", warm.h_bad, warm.y_bad, cold.h_bad, cold.y_bad, warm.cosine, warm.rel_l2);
+    std::printf("L %5d  %s  h off %zu, unequal E %zu, y bytes off the kernel model %zu (cold %zu, %zu, %zu)\n", c.L,
+                ok ? "PASS" : "FAIL", warm.h_bad, warm.e_bad, warm.y_bad, cold.h_bad, cold.e_bad, cold.y_bad);
     std::printf("        %8.1f us/call (median of %d, %.1f..%.1f; %s)  %6.1f GB/s\n", us, iters, t.front(), t.back(),
                 rerun ? "1 cold + reruns" : "no rerun", bytes / us / 1e3);
   }
@@ -238,7 +234,7 @@ int main(int argc, char **argv) {
   for (Case &c : cases) poison(c);
   npu.runlist("mixed").run_ms();
   size_t bad = 0;
-  for (Case &c : cases) bad += !check(c).pass();
+  for (Case &c : cases) bad += !check(c, "mix").ok;
   std::printf("mixed runlist of every case: %zu cases failed  %s\n", bad, bad ? "FAIL" : "PASS");
   fails += bad != 0;
   return fails ? 1 : 0;

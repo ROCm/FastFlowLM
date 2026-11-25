@@ -5,8 +5,8 @@
 //
 // The core body (iron/rms_add_mxint8_design.py) does all the locks. Each launch: rms_add_mxint8_take_w one
 // time (the first x buffer is w), then rms_add_mxint8_row for each row. A row goes out on the core output
-// stream: h (bf16, 2 D bytes), then y as D / 32 MXINT8 blocks of 33 B (put_ms_v32mxint8_ebs32 converts
-// 32 fp32 lanes to [E][32 int8]; bit-exact to common/mxint8_ref, HW probe 2026-11-23).
+// stream: h (bf16, 2 D bytes), then y as the MX36 edge: D / 32 units of 36 B, 4 x [E][8 int8] (the same E 4 times).
+// fifo_st_push_conv_v64mxint8_ebs32 writes y to the L1 buffer yq (72 B for 64 values); then y goes on the stream.
 // Arithmetic of rms_add: h = bf16(x + r), sum of squares in fp32, s = invsqrt(mean + EPS), y = (h w) s in fp32.
 //
 //===----------------------------------------------------------------------===//
@@ -23,7 +23,7 @@ using v32f = aie::vector<float, 32>;
 using v16f = aie::vector<float, 16>;
 using accf32 = aie::accum<accfloat, 32>;
 
-void add_norm(bf16 *restrict h, const bf16 *restrict x, const bf16 *restrict r, const bf16 *restrict w) {
+void add_norm(bf16 *restrict h, int8_t *yq, const bf16 *restrict x, const bf16 *restrict r, const bf16 *restrict w) {
   accf32 s0 = aie::zeros<accfloat, 32>(), s1 = aie::zeros<accfloat, 32>();
   const bf16 *restrict px = x, *restrict pr = r;
   bf16 *restrict ph = h;
@@ -65,14 +65,28 @@ void add_norm(bf16 *restrict h, const bf16 *restrict x, const bf16 *restrict r, 
   }
   const float s = y[0];
   const bf16 *restrict qh = h, *restrict qw = w;
+  v64mxint8_ebs32_unaligned *py = (v64mxint8_ebs32_unaligned *)yq;
+  fifo_state_t fs;
+  fifo_st_reset(fs);
 #pragma clang loop min_iteration_count(D / 64)
   for (int i = 0; i < D / 64; i++) {
     v32f p0 = aie::mul(aie::load_v<32>(qh), aie::load_v<32>(qw)).to_vector<float>();
     v32f p1 = aie::mul(aie::load_v<32>(qh + 32), aie::load_v<32>(qw + 32)).to_vector<float>();
-    put_ms_v32mxint8_ebs32((v32accfloat)aie::mul(p0, s), 0);
-    put_ms_v32mxint8_ebs32((v32accfloat)aie::mul(p1, s), 0);
+    aie::accum<accfloat, 64> a = aie::concat(aie::mul(p0, s), aie::mul(p1, s));
+    fifo_st_push_conv_v64mxint8_ebs32(py, a.to_native(), fs);
     qh += 64;
     qw += 64;
+  }
+  fifo_st_flush(py, fs);
+  const int32_t *qy = (const int32_t *)yq;
+#pragma clang loop min_iteration_count(Y_ROW_BYTES / 64)
+  for (int i = 0; i < Y_ROW_BYTES / 64; i++) {
+    put_ms((v16int32)aie::load_v<16>(qy), 0);
+    qy += 16;
+  }
+  for (int i = 0; i < Y_ROW_BYTES % 64 / 16; i++) { // D % 128 == 0: Y_ROW_BYTES % 16 == 0
+    put_ms((v4int32)aie::load_v<4>(qy), 0);
+    qy += 4;
   }
 }
 
@@ -97,13 +111,13 @@ extern "C" void rms_add_mxint8_take_w(bfloat16 *x0, bfloat16 *x1, bfloat16 *rest
   }
 }
 
-/// The next row: x and r of the slots in pp (PP_IDX_X, PP_IDX_R), then flip each slot. h is L1 scratch.
+/// The next row: x and r of the slots in pp (PP_IDX_X, PP_IDX_R), then flip each slot. h and y are L1 scratch.
 extern "C" void rms_add_mxint8_row(bfloat16 *x0, bfloat16 *x1, bfloat16 *r0, bfloat16 *r1, bfloat16 *h,
-                                   bfloat16 *w, int32_t *pp) {
+                                   bfloat16 *w, int8_t *y, int32_t *pp) {
   const bfloat16 *x = pp[rms_add_mxint8::PP_IDX_X] ? x1 : x0;
   const bfloat16 *r = pp[rms_add_mxint8::PP_IDX_R] ? r1 : r0;
   pp[rms_add_mxint8::PP_IDX_X] ^= 1;
   pp[rms_add_mxint8::PP_IDX_R] ^= 1;
   aie::set_rounding(aie::rounding_mode::conv_even);
-  rms_add_mxint8::add_norm(h, x, r, w);
+  rms_add_mxint8::add_norm(h, y, x, r, w);
 }

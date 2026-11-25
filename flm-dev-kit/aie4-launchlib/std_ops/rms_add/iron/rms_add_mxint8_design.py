@@ -10,18 +10,17 @@
   python3 rms_add_mxint8_design.py [--config PATH] --header PATH   write rms_add_mxint8_params.hpp
 
 For each row: h = bf16(x + r) (bf16 out), y = MXINT8(h w s) with s = 1 / rms(h) in fp32.
-y of a row is D / 32 MXINT8 blocks of 33 B: [E8M0 E][32 int8] (Y_ROW_BYTES bytes).
-The core makes the 33 B blocks itself: put_ms_v32mxint8_ebs32 converts 32 fp32 lanes on the core output stream
-(HW probe 2026-11-23: bit-exact to common/mxint8_ref). So the core has no out buffer: it sends each row on its
-output stream as [h (2 D bytes) | y (Y_ROW_BYTES)].
+y of a row is the MX36 edge: D / 32 units of 36 B, 4 x [E8M0 E][8 int8], the same E 4 times (Y_ROW_BYTES bytes).
+The core writes y to its L1 buffer y with fifo_st_push_conv_v64mxint8_ebs32 (64 fp32 lanes -> 72 B), then sends
+each row on its output stream as [h (2 D bytes) | y (Y_ROW_BYTES)].
 
 COLS columns, CORES cores each. Per column (as rms_add, but the out path):
 
   DDR w, x --shim MM2S 0--> mem S2MM 0 --> mem MM2S k --> core k S2MM 0 (w, then x)
   DDR r    --shim MM2S 1--> mem S2MM 1 --> mem MM2S CORES+k --> core k S2MM 1
   core k output stream --> mem S2MM 2+k (a slot is [h | y] in bytes)
-      --> mem MM2S 2*CORES (y part of each core in turn) --> shim S2MM 0 (the y rows, byte buffer)
-      --> mem MM2S 2*CORES + 1 (h part of each core in turn) --> shim S2MM 1 (the h rows, bf16 buffer)
+      --> mem MM2S 2*CORES (y part of each core in turn) --> shim S2MM 0 (y rows: plane 0 of out)
+      --> mem MM2S 2*CORES + 1 (h part of each core in turn) --> shim S2MM 1 (h rows: plane 1 of out)
 
 Locks: core x, r: prod (init 2) / cons (init 0). Mem tile x, r: free / full per core; out: free, full, mid.
 PAD rows, RTP and the BD rules are those of rms_add (see rms_add/iron/rms_add_design.py).
@@ -64,7 +63,7 @@ CONFIG = {
     "EPS": (float, "Epsilon of the norm."),
 }
 
-MAX_D = 4096   # L1: 2 slots of x and r, w and h: 48 KiB at 4096
+MAX_D = 4096   # L1: 2 slots of x and r, w, h and y: 52.5 KiB at 4096
 FIRST_ROW = 2
 SLOTS = 2
 
@@ -77,9 +76,9 @@ def make_numbers(config):
     if n.D % 128 or not 128 <= n.D <= MAX_D:
         sys.exit(f"rms_add_mxint8: D {n.D} is not supported: D must be a multiple of 128 (an MX buffer holds "
                  f"a multiple of 128 values; the kernel does 64 a step) and at most {MAX_D} (L1)")
-    n.add("Y_ROW_BYTES", n.D // 32 * 33, "Bytes of y in a row: D / 32 MXINT8 blocks of 33 B.")
+    n.add("Y_ROW_BYTES", n.D // 32 * 36, "Bytes of y in a row: D / 32 MX36 units of 36 B (4 x [E][8 int8]).")
     n.add("H_ROW_BYTES", 2 * n.D, "Bytes of h in a row (bf16).")
-    n.add("OUT_ROW_BYTES", 2 * n.D + n.D // 32 * 33, "Bytes a core sends for a row on its stream: h, then y.")
+    n.add("OUT_ROW_BYTES", 2 * n.D + n.D // 32 * 36, "Bytes a core sends for a row on its stream: h, then y.")
     n.add("PP_IDX_X", 0, "Index in the ping-pong buffer: the slot of the next x.")
     n.add("PP_IDX_R", 1, "Index in the ping-pong buffer: the slot of the next r.")
     n.add("PP_LEN", 2, "int32 in the ping-pong buffer of a core.")
@@ -117,6 +116,7 @@ def design(n):
         r = [buffer(ct, row_ty, name=f"rx_r{i}_{tag}", mem_bank=2) for i in range(2)]
         h = buffer(ct, row_ty, name=f"rx_h_{tag}", mem_bank=3)
         w = buffer(ct, row_ty, name=f"rx_w_{tag}", mem_bank=3)
+        y = buffer(ct, vector(n.Y_ROW_BYTES, np.int8), name=f"rx_y_{tag}", mem_bank=0)
         pp = buffer(ct, pp_ty, name=f"rx_pp_{tag}")
         rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, k))
         x_prod, x_cons = lock(ct, init=2), lock(ct, init=0)
@@ -132,7 +132,7 @@ def design(n):
                 for _ in range_(rtp[n.RTP_IDX_ROW_COUNT]):
                     acquire(x_cons)
                     acquire(r_cons)
-                    row_fn(x[0], x[1], r[0], r[1], h, w, pp)
+                    row_fn(x[0], x[1], r[0], r[1], h, w, y, pp)
                     release(r_prod)
                     release(x_prod)
 
@@ -182,7 +182,7 @@ def design(n):
 
     @device(AIEDevice.npu3)
     def _():
-        row_fn = external_func("rms_add_mxint8_row", inputs=[row_ty] * 6 + [pp_ty], link_with="rms_add_mxint8.o")
+        row_fn = external_func("rms_add_mxint8_row", inputs=[row_ty] * 6 + [vector(n.Y_ROW_BYTES, np.int8), pp_ty], link_with="rms_add_mxint8.o")
         take_w = external_func("rms_add_mxint8_take_w", inputs=[row_ty, row_ty, row_ty, pp_ty],
                                link_with="rms_add_mxint8.o")
         zero_int32 = external_func("zero_int32", inputs=[pp_ty, np.int32], link_with="rms_add_mxint8.o")
