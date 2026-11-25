@@ -68,15 +68,22 @@ void add_norm(bf16 *restrict h, int8_t *yq, const bf16 *restrict x, const bf16 *
   v64mxint8_ebs32_unaligned *py = (v64mxint8_ebs32_unaligned *)yq;
   fifo_state_t fs;
   fifo_st_reset(fs);
-#pragma clang loop min_iteration_count(D / 64)
-  for (int i = 0; i < D / 64; i++) {
+  // The push of block i - 1 is in the body of block i: no dependence, so it overlaps the math.
+  auto block = [&]() __attribute__((always_inline)) {
     v32f p0 = aie::mul(aie::load_v<32>(qh), aie::load_v<32>(qw)).to_vector<float>();
     v32f p1 = aie::mul(aie::load_v<32>(qh + 32), aie::load_v<32>(qw + 32)).to_vector<float>();
-    aie::accum<accfloat, 64> a = aie::concat(aie::mul(p0, s), aie::mul(p1, s));
-    fifo_st_push_conv_v64mxint8_ebs32(py, a.to_native(), fs);
     qh += 64;
     qw += 64;
+    return aie::accum<accfloat, 64>(aie::concat(aie::mul(p0, s), aie::mul(p1, s)));
+  };
+  aie::accum<accfloat, 64> ap = block();
+#pragma clang loop min_iteration_count(D / 64 - 1)
+  for (int i = 1; i < D / 64; i++) {
+    const aie::accum<accfloat, 64> a = block();
+    fifo_st_push_conv_v64mxint8_ebs32(py, ap.to_native(), fs);
+    ap = a;
   }
+  fifo_st_push_conv_v64mxint8_ebs32(py, ap.to_native(), fs);
   fifo_st_flush(py, fs);
   const int32_t *qy = (const int32_t *)yq;
 #pragma clang loop min_iteration_count(Y_ROW_BYTES / 64)
@@ -91,6 +98,10 @@ void add_norm(bf16 *restrict h, int8_t *yq, const bf16 *restrict x, const bf16 *
 }
 
 } // namespace rms_add_mxint8
+
+// Trace sync points (make trace): Peano moves a bare event0() past a call. A call to a noinline function keeps the order.
+__attribute__((noinline)) static void trace_sync0() { event0(); }
+__attribute__((noinline)) static void trace_sync1() { event1(); }
 
 /// p[0 .. n) = 0. The core calls it one time for its ping-pong words.
 extern "C" void zero_int32(int32_t *p, int32_t n) {
@@ -119,5 +130,7 @@ extern "C" void rms_add_mxint8_row(bfloat16 *x0, bfloat16 *x1, bfloat16 *r0, bfl
   pp[rms_add_mxint8::PP_IDX_X] ^= 1;
   pp[rms_add_mxint8::PP_IDX_R] ^= 1;
   aie::set_rounding(aie::rounding_mode::conv_even);
+  trace_sync0();
   rms_add_mxint8::add_norm(h, y, x, r, w);
+  trace_sync1();
 }

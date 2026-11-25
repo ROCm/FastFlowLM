@@ -88,7 +88,9 @@ inline void sequence(npu_utils::npu_sequence &seq, int L, Bind x, Bind r, Bind w
 /// sequence as an op of an app (program rms_add_mxint8/rms_add_mxint8).
 struct metadata : npu_utils::npu_metadata {
   metadata(int L, Bind x, Bind r, Bind w, Bind out)
-      : npu_metadata("rms_add_mxint8/rms_add_mxint8", seq_gen), L(L), x(x), r(r), w(w), out(out) {}
+      : npu_metadata("rms_add_mxint8/rms_add_mxint8", seq_gen), L(L), x(x), r(r), w(w), out(out) {
+    rerun = true; // the same sequence each launch (HW run 2026-11-25: rerun test and mixed runlist pass)
+  }
   int L;
   Bind x, r, w, out;
   static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {

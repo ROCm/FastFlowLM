@@ -8,6 +8,9 @@
 
   python3 rms_add_mxint8_design.py [--config PATH]                 print the design (MLIR)
   python3 rms_add_mxint8_design.py [--config PATH] --header PATH   write rms_add_mxint8_params.hpp
+  python3 rms_add_mxint8_design.py [--config PATH] --trace-size N  the `make trace` build: no launch routes, the
+                                                                   trace units of column 0 and a sequence of one
+                                                                   call of TRACE_L rows (a copy of host/rms_add_mxint8_seq.hpp)
 
 For each row: h = bf16(x + r) (bf16 out), y = MXINT8(h w s) with s = 1 / rms(h) in fp32.
 y of a row is the MX36 edge: D / 32 units of 36 B, 4 x [E8M0 E][8 int8], the same E 4 times (Y_ROW_BYTES bytes).
@@ -25,7 +28,6 @@ COLS columns, CORES cores each. Per column (as rms_add, but the out path):
 Locks: core x, r: prod (init 2) / cons (init 0). Mem tile x, r: free / full per core; out: free, full, mid.
 PAD rows, RTP and the BD rules are those of rms_add (see rms_add/iron/rms_add_design.py).
 Ping-pong: PP_IDX_X, PP_IDX_R (the kernel reads and flips them).
-No `make trace` build (yet).
 """
 
 import argparse
@@ -48,9 +50,10 @@ from aie.dialects.aie import (
     mem,
     memtile_dma,
     packetflow,
+    shim_dma_allocation,
     tile,
 )
-from aie.dialects.aiex import runtime_sequence
+from aie.dialects.aiex import npu_dma_memcpy_nd, npu_dma_wait, npu_rtp_write, runtime_sequence
 from aie.extras.context import mlir_mod_ctx
 from aie.helpers.dialects.scf import _for as range_
 from aie.ir import AttrBuilder
@@ -87,6 +90,8 @@ def make_numbers(config):
     n.add("RTP_BUF_NAME", "rx_rtp", "The RTP buffer of core (c, k) is <RTP_BUF_NAME>_<c>_<k>.")
     n.add("COLS", 3, "Columns of the design.")
     n.add("CORES", 4, "Cores in a column.")
+    # make trace
+    n.add("TRACE_L", 96, "L of the traced call (host/trace_rms_add_mxint8.cpp).")
     n.add("SHIM_MM2S_X", 0, "Shim MM2S channel of w and x.")
     n.add("SHIM_MM2S_R", 1, "Shim MM2S channel of r.")
     n.add("SHIM_S2MM_OUT_Y", 0, "Shim S2MM channel of the y rows.")
@@ -102,7 +107,7 @@ def make_numbers(config):
     return n
 
 
-def design(n):
+def design(n, trace_size=0):
     row_ty = vector(n.D, bfloat16)
     pp_ty = vector(n.PP_LEN, np.int32)
     rtp_ty = vector(n.RTP_LEN, np.int32)
@@ -197,8 +202,9 @@ def design(n):
             for channel in (0, 1):
                 packetflow(c, shim, WireBundle.Control32, channel,
                            [{"dest": shims[0], "port": WireBundle.Controller32, "channel": 0}])
-        for c in range(n.COLS):
-            launch_routes(shims[c], mems[c], cores[c], c)
+        if not trace_size:  # the trace build runs with plain XRT: no launch library
+            for c in range(n.COLS):
+                launch_routes(shims[c], mems[c], cores[c], c)
 
         for c in range(n.COLS):
             for k in range(n.CORES):
@@ -213,10 +219,68 @@ def design(n):
             dma_flow(mems[c], MT_MM2S_OUT_Y, shims[c], n.SHIM_S2MM_OUT_Y)
             dma_flow(mems[c], MT_MM2S_OUT_H, shims[c], n.SHIM_S2MM_OUT_H)
 
-        # The host makes the sequence (host/rms_add_mxint8_seq.hpp). aiebu-asm needs one: an empty one.
-        @runtime_sequence(vector(1, np.int32))
-        def _(_unused):
-            pass
+        if not trace_size:
+            # The host makes the sequence (host/rms_add_mxint8_seq.hpp). aiebu-asm needs one: an empty one.
+            @runtime_sequence(vector(1, np.int32))
+            def _(_unused):
+                pass
+            return
+
+        # ---- make trace: the units, and one call of TRACE_L rows (a copy of host/rms_add_mxint8_seq.hpp) ----
+        from design.common import trace_api as ptrace  # NPU_Visualization (trace.mk sets PYTHONPATH)
+        # Column 0: 4 cores (core unit + mem unit each) and its mem tile, ids 16..24 (the token flows use 0..COLS-1).
+        traces = ptrace.add_traces(trace_size, cores=cores[0], memtiles=mems[:1],
+                                   memtile_channel=(MT_S2MM_X, MT_MM2S_X), first_packet_id=16)
+        L = n.TRACE_L
+        groups = (L + n.CORES - 1) // n.CORES
+        for c in range(n.COLS):
+            shim_dma_allocation(f"ra_shim_x_{c}", shims[c], DMAChannelDir.MM2S, n.SHIM_MM2S_X)
+            shim_dma_allocation(f"ra_shim_r_{c}", shims[c], DMAChannelDir.MM2S, n.SHIM_MM2S_R)
+            shim_dma_allocation(f"ra_shim_out_y_{c}", shims[c], DMAChannelDir.S2MM, n.SHIM_S2MM_OUT_Y)
+            shim_dma_allocation(f"ra_shim_out_h_{c}", shims[c], DMAChannelDir.S2MM, n.SHIM_S2MM_OUT_H)
+        YW, HW = n.Y_ROW_BYTES // 4, n.D // 2  # words of y and of h in a row; out is in words
+
+        @runtime_sequence(vector(L * n.D, bfloat16), vector(L * n.D, bfloat16), vector(n.D, bfloat16),
+                          vector(L * n.D, np.int32))
+        def sequence(x, r, w, out):
+            ptrace.start_traces(trace_size, traces)
+            counts = []
+            for c in range(n.COLS):  # column_rows(): groups of CORES rows, split over the columns
+                base, extra = groups // n.COLS, groups % n.COLS
+                g0 = c * base + min(c, extra)
+                first = min(L, g0 * n.CORES)
+                count = min(L, (g0 + base + (c < extra)) * n.CORES) - first
+                counts.append(count)
+                if not count:
+                    continue
+                at, y_at, h_at = first * n.D, first * YW, L * HW + first * HW
+                pad = (n.CORES - count % n.CORES) % n.CORES
+                for k in range(n.CORES):
+                    npu_rtp_write(core_name(n.RTP_BUF_NAME, c, k), n.RTP_IDX_ROW_COUNT, (pad + count) // n.CORES)
+                npu_dma_memcpy_nd(metadata=f"ra_shim_x_{c}", bd_id=n.SHIM_BD_W, mem=w,
+                                  sizes=[1, 1, n.CORES + pad, n.D], strides=[0, 0, 0, 1])
+                if pad:  # the pad rows first: r row `first` again; their y and h to the place of row `first`
+                    npu_dma_memcpy_nd(metadata=f"ra_shim_r_{c}", bd_id=n.SHIM_BD_R_PAD, mem=r, offsets=[0, 0, 0, at],
+                                      sizes=[1, 1, pad, n.D], strides=[0, 0, 0, 1])
+                    npu_dma_memcpy_nd(metadata=f"ra_shim_out_y_{c}", bd_id=n.SHIM_BD_OUT_Y_PAD, mem=out,
+                                      offsets=[0, 0, 0, y_at], sizes=[1, 1, pad, YW], strides=[0, 0, 0, 1])
+                    npu_dma_memcpy_nd(metadata=f"ra_shim_out_h_{c}", bd_id=n.SHIM_BD_OUT_H_PAD, mem=out,
+                                      offsets=[0, 0, 0, h_at], sizes=[1, 1, pad, HW], strides=[0, 0, 0, 1])
+                npu_dma_memcpy_nd(metadata=f"ra_shim_x_{c}", bd_id=n.SHIM_BD_X, mem=x, offsets=[0, 0, 0, at],
+                                  sizes=[1, count, 1, n.D], strides=[0, n.D, 0, 1])
+                npu_dma_memcpy_nd(metadata=f"ra_shim_r_{c}", bd_id=n.SHIM_BD_R, mem=r, offsets=[0, 0, 0, at],
+                                  sizes=[1, count, 1, n.D], strides=[0, n.D, 0, 1])
+                # the y rows (MX36) from word 0 of out, the h rows (bf16) from word L D / 2: one BD each
+                npu_dma_memcpy_nd(metadata=f"ra_shim_out_y_{c}", bd_id=n.SHIM_BD_OUT_Y, mem=out,
+                                  offsets=[0, 0, 0, y_at], sizes=[1, count, 1, YW], strides=[0, YW, 0, 1],
+                                  issue_token=True)
+                npu_dma_memcpy_nd(metadata=f"ra_shim_out_h_{c}", bd_id=n.SHIM_BD_OUT_H, mem=out,
+                                  offsets=[0, 0, 0, h_at], sizes=[1, count, 1, HW], strides=[0, HW, 0, 1],
+                                  issue_token=True)
+            for c in range(n.COLS):  # one wait for each S2MM BD that has a token
+                if counts[c]:
+                    npu_dma_wait(f"ra_shim_out_y_{c}")
+                    npu_dma_wait(f"ra_shim_out_h_{c}")
 
 
 if __name__ == "__main__":
@@ -224,13 +288,14 @@ if __name__ == "__main__":
     ap.add_argument("--config", metavar="PATH",
                     default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "config.toml"))
     ap.add_argument("--header", metavar="PATH", help="write rms_add_mxint8_params.hpp to PATH, not the design")
+    ap.add_argument("--trace-size", type=int, default=0, help="trace buffer bytes (make trace); 0: no trace")
     args = ap.parse_args()
     numbers = make_numbers(args.config)
     if args.header:
         numbers.write_header(args.header)
     else:
         with mlir_mod_ctx() as ctx:
-            design(numbers)
+            design(numbers, args.trace_size)
             res = ctx.module.operation.verify()
             if res is not True:
                 sys.exit(f"verify: {res}")

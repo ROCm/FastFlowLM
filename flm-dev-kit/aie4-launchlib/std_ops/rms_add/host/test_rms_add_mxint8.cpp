@@ -10,8 +10,10 @@
 // bytes of each 36 B unit are equal. Info: y bytes that differ from a model of the kernel fp32 order (model_s).
 // Each L: a cold call alone (checked), then the runlist of 1 cold call + `--calls` reruns, `--iters` timed runs
 // into a poisoned out; the output of the last timed run is checked (no CPU work between timed runs).
+// `--save FILE` writes the out (y and h planes) of every case after the timed run, `--cmp FILE` compares them
+// bit for bit with such a file (a kernel change that must stay bit-exact).
 //
-//   test_rms_add_mxint8.exe --package DIR [--L L,L..] [--calls N] [--iters N] [--rerun 0|1]
+//   test_rms_add_mxint8.exe --package DIR [--L L,L..] [--calls N] [--iters N] [--rerun 0|1] [--save F] [--cmp F]
 //
 //===----------------------------------------------------------------------===//
 
@@ -100,7 +102,7 @@ struct Error {
 };
 
 int main(int argc, char **argv) {
-  std::string package, Ls = "1,2,3,5,6,7,8,12,13,16,32,36,37,64,100,256,2048,4095,4096,4097,8192,16384,65536";
+  std::string package, Ls = "1,2,3,5,6,7,8,12,13,16,32,36,37,64,100,256,2048,4095,4096,4097,8192,16384,65536", save, cmp;
   int calls = 100, iters = 5;
   bool rerun = true;
   for (int i = 1; i + 1 < argc; i += 2) {
@@ -110,6 +112,8 @@ int main(int argc, char **argv) {
     else if (o == "--L") Ls = argv[i + 1];
     else if (o == "--calls") calls = std::atoi(argv[i + 1]);
     else if (o == "--iters") iters = std::atoi(argv[i + 1]);
+    else if (o == "--save") save = argv[i + 1];
+    else if (o == "--cmp") cmp = argv[i + 1];
   }
   struct Case {
     int L;
@@ -209,6 +213,12 @@ int main(int argc, char **argv) {
     std::memset(c.arena.map<char *>() + c.out_at, 0xa5, c.end - c.out_at);
     c.arena.sync(XCL_BO_SYNC_BO_TO_DEVICE);
   };
+  FILE *golden = cmp.empty() ? nullptr : std::fopen(cmp.c_str(), "rb");
+  FILE *saved = save.empty() ? nullptr : std::fopen(save.c_str(), "wb");
+  if (!cmp.empty() && !golden) {
+    std::fprintf(stderr, "--cmp: cannot open %s\n", cmp.c_str());
+    return 2;
+  }
   int fails = 0;
   for (Case &c : cases) {
     poison(c);
@@ -229,7 +239,21 @@ int main(int argc, char **argv) {
                 ok ? "PASS" : "FAIL", warm.h_bad, warm.e_bad, warm.y_bad, cold.h_bad, cold.e_bad, cold.y_bad);
     std::printf("        %8.1f us/call (median of %d, %.1f..%.1f; %s)  %6.1f GB/s\n", us, iters, t.front(), t.back(),
                 rerun ? "1 cold + reruns" : "no rerun", bytes / us / 1e3);
+    const uint8_t *got = c.arena.map<uint8_t *>() + c.out_at;
+    const size_t out_n = c.end - c.out_at;
+    if (saved) std::fwrite(got, 1, out_n, saved);
+    if (golden) {
+      std::vector<uint8_t> want(out_n);
+      const size_t r = std::fread(want.data(), 1, out_n, golden);
+      size_t diff = 0;
+      for (size_t i = 0; i < r; ++i) diff += got[i] != want[i];
+      std::printf("        vs %s: %zu of %zu bytes differ%s\n", cmp.c_str(), diff, out_n,
+                  r != out_n ? " (file too short)" : "");
+      fails += diff || r != out_n;
+    }
   }
+  if (saved) std::fclose(saved);
+  if (golden) std::fclose(golden);
   npu.runlist("mixed").run_ms();
   for (Case &c : cases) poison(c);
   npu.runlist("mixed").run_ms();
