@@ -134,7 +134,7 @@ def make_numbers(config):
     n.add("SHIM_X", 0, "Shim MM2S channel of x.")
     n.add("SHIM_W", 1, "Shim MM2S channel of the Q4_K W.")
     n.add("SHIM_Y", 0, "Shim S2MM channel of y.")
-    n.add("BD_GROUPS", 5, "Groups before a shim BD id is used again (3 ids a group: x, W, y).")
+    n.add("BD_GROUPS", 3, "Groups before a shim BD id is used again (5 ids a group: x, W 2, y 2).")
     n.add("MT_S2MM_X0", MT_S2MM_X[0], "Mem tile S2MM channel of x from source 0.")
     n.add("MT_S2MM_X1", MT_S2MM_X[1], "Mem tile S2MM channel of x from source 1.")
     n.add("MT_S2MM_Q", MT_S2MM_Q, "Mem tile S2MM channel of the Q4_K (BD r: core r).")

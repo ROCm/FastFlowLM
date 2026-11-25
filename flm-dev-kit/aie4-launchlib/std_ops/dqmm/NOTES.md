@@ -211,9 +211,49 @@ Interface as the twin `dqmm`: namespace `dqmm_mxint8` in `host/dqmm_mxint8_seq.h
 
 **Limit: y write at N % 8192 == 0 (mxs).** y rows are MX36; a 64-wide panel piece is 72 B, not 64 B aligned. When the
 y row stride (N/32 x 36 B) is a multiple of 1 KiB the pieces of all rows hit the same DDR lane: +15-40 % vs N - 64
-(K2048 L1024 N8192 1248 vs N8128 882; L512 N16384 1122 vs N16320 966). Rotating the y panel order: no gain, reverted.
+(K2048 L1024 N8192 1248 vs N8128 882; L512 N16384 1122 vs N16320 966). Wave 1b (below): a rotated panel order per column cuts it to +14..22 %.
 At other N, mxs is +3-6 % vs base (more y bytes per row piece, unaligned).
 
-**Open.** (1) `dqmm_mxint8::linear_metadata` sets rerun only for mxs; the test forces rerun for mx too (mx cores loop
-forever; check before the DLL sets it). (2) The 15-20 % bimodal noise. (3) The N % 8192 y-lane limit: a padded y
+**Open.** (1) Closed in Wave 1b: rerun for all programs. (2) The 15-20 % bimodal noise. (3) The N % 8192 y-lane limit: a padded y
 row stride (N + 64) in the engine would remove it. (4) The open items of the sections above stay.
+
+## Wave 1b - agent W1b-dqmm, 2026-11-25
+Raw logs: `<work>/r2/mxint8/w/W1b-dqmm/`. Times in µs, `--calls 20`.
+
+**y DDR lane (user decision 20).** Lane = (addr >> 8) & 3. At y row stride % 1 KiB == 0 (plain N % 8192, GLU N/2 % 8192) all
+row pieces of a panel hit one lane. Proof (test-only padded stride, removed): K2048 L1024 N8192 1259.5 -> 904.2 with
+stride + 256 B (N8128: 879). No stride padding (user). Fix in the op: `dqmm_mxs::sequence` rotates the panel order
+per column, so the 3 columns write different lanes. K2048 L1024 N8192 1312 -> 1021..1096 (N8128 878..902), L2048 N8192
+1939..1972 (N8128 1709), L512 N16384 1062..1179 (N16320 965..988). Rest gap +14..22 %: needs several panels in flight per
+column (open). `kSYAlias` refit to 1.18 (verified 2026-11-25, HW).
+
+**Rerun for all programs (decision 19).** `dqmm_mx` rewrites its BDs and ends with the y chains at BD 0; the core rings
+stay in step. HW 2026-11-25, `--rerun 1`: sets mx, img, k, mxk and 7 odd-panel cases (L 1, 17, 33, 100, 200, 300; glu;
+`--calls 50`) 0 FAIL, mixed PASS. Gain at small L: -15..25 µs a call (img mixed runlist 102.5 -> 82.6 µs/call;
+K512 L64 N2048 65.2 -> 39.4; glu L1 N1024 80 -> 58). `linear_metadata` sets `rerun = true` on all paths.
+`iron/dqmm_mxs_design.py`: BD_GROUPS 3 (5 ids a group).
+
+**Bound (decision 22), skip probes on mxs (DQ_SKIP build, removed), µs:**
+| Case | none | skip cvt | skip leaf | skip rows | skip all |
+|---|---|---|---|---|---|
+| K2048 L1024 N8128 | 877 | 806 | 780 | 835 | 757 |
+| K2048 L2048 N8128 | 1708 | 1502 | 1417 | 1602 | 1357 |
+| K2048 L1024 N8192 | 1017 | 1005 | 1014 | 1037 | 1060 |
+| K2048 L1024 N2048 | 306 | 276 | 252 | 312 | 248 |
+| K4096 L1024 N2048 | 557 | 472 | 435 | 548 | 322 |
+| glu K2048 L1024 N1024 | 282 | 247 | 238 | 200 | 163 |
+- N8192: y write bound (compute does not matter). N8128: feed bound (skip all = 79..86 %). K4096: compute shows (58 %).
+- The 288-cycle leaf is at its slot bound (hand asm). The largest exposed non-leaf cost is `glu_rows` (GLU -26..29 %).
+- `glu_rows`: 177 bundles per 4 rows, not modulo scheduled. One Newton step for 1/(1+e) instead of two: 115 bundles,
+  GLU -10..12 % (L2048 N1024 468 -> 416, L512 N4096 412 -> 374, L1024 N16320 2386 -> 2109), rel L2 1.10e-2 -> 1.20e-2
+  (sigmoid rel err 0.35 %, below MX int8). Kept in `dqmm_mx.cc` and `dqmm_mxs.cc`. `abs(g)` instead of min(): 386
+  bundles (scalarized), rejected. Hand asm of `glu_rows` is the next lever (open).
+
+**Noise (`DQMM_ROUNDS=10`, mxs).** Two levels inside one process: L1024 N2048 298..304 / 323..326 (+7 %), L2048 N8192
+1829..1864 / 1897..1949. The same BOs in all rounds, so not the buffer place. Cause not found (DDR or clock state?). Open.
+
+**vs old bf16-y mxs.** Non-alias N8128 877 vs old 882..905: no slowdown. The old 3-6 % was the alias case.
+
+**Final (HW 2026-11-25):** sets mx 14, img 17, k 6 (`--prog k`), mxk 14, L sweep 9: 0 FAIL, mixed PASS.
+PM: dqmm_mx 11052 B, dqmm_mxs 10584 B.
+

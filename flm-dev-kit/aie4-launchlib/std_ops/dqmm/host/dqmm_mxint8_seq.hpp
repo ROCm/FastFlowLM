@@ -190,12 +190,15 @@ inline void sequence(npu_utils::npu_sequence &seq, int K, int L, int N, bool glu
   }
 }
 
-/// sequence as an op (program dqmm_mxint8/dqmm_mx). k_parts: x in K parts (the streamed-K path).
+/// sequence as an op (program dqmm_mxint8/dqmm_mx). k_parts: x in K parts (the streamed-K path). `rerun` is set: a call
+/// rewrites its BDs and ends with the y chains at BD 0; the core rings stay in step (HW 2026-11-25: 52 cases, mixed runlists).
 struct linear_metadata : npu_utils::npu_metadata {
   linear_metadata(int K, int L, int N, bool glu, Bind x, Bind w, Bind y, bool k_parts = false)
-      : npu_metadata(std::string("dqmm_mxint8/") + PROGRAM, seq_gen), K(K), L(L), N(N), glu(glu), k_parts(k_parts), x(x), w(w), y(y) {
+      : npu_metadata(std::string("dqmm_mxint8/") + PROGRAM, seq_gen), K(K), L(L), N(N), glu(glu), k_parts(k_parts || K > X_K), x(x), w(w),
+        y(y) {
     shape(K, L, glu, k_parts);
     check_n(N);
+    rerun = true;
   }
   int K, L, N;
   bool glu, k_parts;
@@ -377,6 +380,7 @@ inline void sequence(npu_utils::npu_sequence &seq, int k, int L, int N, bool glu
   const uint32_t x_row = x_row_words(k), half_out = glu ? Y_ROW_WORDS / 2 : Y_ROW_WORDS; // int32 of a panel row in y
   const uint32_t y_row = (uint32_t)panels * half_out;
   const uint32_t cw = CHUNK_WORDS, dup = kc < ROWS ? (uint32_t)(ROWS / kc) : 1u;
+  const bool alias = y_row * 4 % 1024 == 0;
   if (y_row >= (1u << 22)) throw std::invalid_argument(std::format("dqmm_mxs: N {}: the y row stride does not fit 22 bits", N));
   auto cnt = [&](int c) { return c < panels ? (panels - 1 - c) / COLS + 1 : 0; }; // column c: panels c, c + COLS, ...
   const std::vector<Wr> all = mem_writes(k, lb, glu);
@@ -432,7 +436,7 @@ inline void sequence(npu_utils::npu_sequence &seq, int k, int L, int N, bool glu
     core_ops(c, (uint32_t)cnt(c));
   }
   for (int g = 0; g < groups; ++g) {
-    const uint32_t bd = (uint32_t)(g % BD_GROUPS) * 3;
+    const uint32_t bd = (uint32_t)(g % BD_GROUPS) * 5; // x, W 2, y 2
     for (int c = 0; c < COLS; ++c) // the x of the group before is in use until its last y
       if (g > 0 && cnt(c) > 0) seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_Y});
     const uint32_t src_rows = (uint32_t)g_rows / X_SRC;
@@ -442,10 +446,21 @@ inline void sequence(npu_utils::npu_sequence &seq, int k, int L, int N, bool glu
     for (int c = 0; c < COLS; ++c) {
       const uint32_t p0 = (uint32_t)c, n = (uint32_t)cnt(c), pw = COLS * (uint32_t)kc * cw;
       if (!n) continue;
-      shim_copy(seq, {c, dma_dir::mm2s, SHIM_W}, bd + 1, w, p0 * (uint32_t)kc * cw, {n, (uint32_t)kc, dup, cw}, {pw, cw, 0, 1});
-      // stream order: panel, the rows of the group (L block s ROWS + r, 64 rows), the 2 halves of a row (GLU: the same words), the words
-      shim_copy(seq, {c, dma_dir::s2mm, SHIM_Y}, (SHIM_Y ? 16u : 0u) + bd + 2, y, (uint32_t)g * (uint32_t)g_rows * y_row + p0 * half_out,
-                {n, (uint32_t)g_rows, glu ? 2u : 1u, half_out}, {COLS * half_out, y_row, 0, 1}, true);
+      // y rows a multiple of 1 KiB apart are on one DDR lane: start each column at a panel on its own lane, then wrap
+      uint32_t rot = 0, best = 4096;
+      for (uint32_t i = 0; alias && i < n; ++i) {
+        const uint32_t off = ((i * COLS + p0) * half_out * 4) % 1024, want = p0 * 1024 / COLS;
+        const uint32_t d = std::min((off - want) & 1023, (want - off) & 1023);
+        if (d < best) best = d, rot = i;
+      }
+      for (uint32_t part = 0; part < 2; ++part) { // panels [rot, n), then [0, rot)
+        const uint32_t m = part ? rot : n - rot, q0 = p0 + (part ? 0 : rot) * COLS;
+        if (!m) continue;
+        shim_copy(seq, {c, dma_dir::mm2s, SHIM_W}, bd + 1 + 2 * part, w, q0 * (uint32_t)kc * cw, {m, (uint32_t)kc, dup, cw}, {pw, cw, 0, 1});
+        // stream order: panel, the rows of the group (L block s ROWS + r, 64 rows), the 2 halves of a row (GLU: the same words), the words
+        shim_copy(seq, {c, dma_dir::s2mm, SHIM_Y}, (SHIM_Y ? 16u : 0u) + bd + 2 + 2 * part, y, (uint32_t)g * (uint32_t)g_rows * y_row + q0 * half_out,
+                  {m, (uint32_t)g_rows, glu ? 2u : 1u, half_out}, {COLS * half_out, y_row, 0, 1}, part == 1 || !rot);
+      }
     }
   }
   for (int c = 0; c < COLS; ++c)
@@ -479,8 +494,9 @@ namespace S = dqmm_mxs;
 /// mxs 33 points rms 6 % max 18 %.
 inline constexpr double kMxFixed = 26.28, kMxPanel = 1.309, kMxChunk = 1.394, kMxTile = 0.733, kMxGlu = 0.456;
 inline constexpr double kSFixed = 15.98, kSGroup = 15.98, kSFill = 1.759, kSBlock = 2.239, kSStep = 0.420, kSGlu = 1.376;
-/// mxs y of a row stride that is a multiple of 1 KiB (N 8192 k, plain): 72 B pieces on one DDR lane, +15..40 % (HW, 2026-11-25).
-inline constexpr double kSYAlias = 1.2;
+/// mxs y of a row stride that is a multiple of 1 KiB (plain N 8192 k): the rows of a column stay on one DDR lane.
+/// With the panel rotation of sequence(): +10..22 % (L 512..2048), GLU +1 % (HW, 2026-11-25).
+inline constexpr double kSYAlias = 1.18;
 
 /// The time of dqmm_mx (us): the busiest column, its panels against K chunks and M tiles.
 inline double cost_mx_us(int k, int L, int N, bool glu, bool k_parts = false) {
@@ -496,7 +512,7 @@ inline double cost_mxs_us(int k, int L, int N, bool glu) {
   const int lb = S::group_lb(k, L), need = (L + S::GROUP_ROWS_MIN - 1) / S::GROUP_ROWS_MIN, groups = (need + lb - 1) / lb;
   const int kc = k / S::K_CHUNK, fill = (kc + S::ROWS - 1) / S::ROWS, busiest = (N / S::N_TILE + S::COLS - 1) / S::COLS;
   const double us = kSFixed + groups * (kSGroup + busiest * (fill * kSFill + lb * (kSBlock + kc * kSStep + (glu ? kSGlu : 0.0))));
-  return (glu ? N / 2 : N) % 8192 ? us : us * kSYAlias;
+  return glu || N % 8192 ? us : us * kSYAlias;
 }
 
 /// What linear() runs for K, L, N, GLU.
@@ -547,7 +563,7 @@ private:
   linear_metadata(const Plan &p, int K, int L, int N, bool glu, Bind x, Bind w, Bind y)
       : npu_metadata(std::string("dqmm_mxint8/") + p.app, seq_gen), K(K), L(L), N(N), glu(glu), stream(p.stream), k_parts(p.k_parts), x(x),
         w(w), y(y) {
-    rerun = p.stream; // as dqmm_mxs::linear_metadata (dqmm_mx does not set it)
+    rerun = true; // all paths (the twin: stream and streamed-K only); resident mx -15..25 us a call at small L
   }
 };
 

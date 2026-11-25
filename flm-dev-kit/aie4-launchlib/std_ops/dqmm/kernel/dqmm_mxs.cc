@@ -25,9 +25,9 @@ namespace {
 
 #include "dqmm_mx_cvt.hpp"
 
-// The sigmoid as dqmm: e = 2^(-|g| log2 e), r = 1 / (1 + e) by two Newton steps from a linear guess.
+// The sigmoid as dqmm: e = 2^(-|g| log2 e), r = 1 / (1 + e) by one Newton step (rel err 0.35 %, below MX int8; -10 % GLU time) from a linear guess.
 constexpr float NEG_LOG2E = -1.4426950408889634f, RCP_C0 = 24.0f / 17.0f, RCP_C1 = 8.0f / 17.0f;
-constexpr int RCP_STEPS = 2, GLU_HALF = N_TILE / 2, GLU_ROWS = 4;
+constexpr int RCP_STEPS = 1, GLU_HALF = N_TILE / 2, GLU_ROWS = 4;
 
 /// In place: y [row][g 32 | u 32] bf16 -> MX36 rows [h36][h36] of 72 B (row r ends at 72 (r + 1), before row r + 1 at 128 (r + 1)).
 __attribute__((noinline)) void glu_rows(bf16 *y) {
