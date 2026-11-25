@@ -41,7 +41,7 @@
 //          norm  [q_norm HEAD_DIM | k_norm HEAD_DIM] bf16, as q4nx keeps them
 //          rope  [>= pos + rope_offset + L][ROPE_DIM] bf16: row p = cos | sin;
 //                with rope_per_chunk: [L][ROPE_DIM], row t for row t of the call
-//          q     [L][Q_HEADS][HEAD_DIM] bf16 out
+//          q     [L][QM_ROW_BYTES] MX36 out: a row is Q_LEN / 32 units of 4 x [E uint8][8 int8] (36 B)
 //          k, v  caches [KV_HEADS][kv_rows][MX_ROW_BYTES] MXINT8: a row is HEAD_DIM / 32 blocks of
 //                [E uint8][32 int8] (33 B); rows pos .. pos + L - 1 written (K after norm + rope)
 //
@@ -266,7 +266,7 @@ inline void sequence_pass(npu_utils::npu_sequence &seq, int Lp, int p0, int cols
       batch.copy(ropek_ch(c), BD_ROPE_K, Dtype::bf16, rope, r0 * ROPE_DIM, {1, KV_HEADS, n, ROPE_DIM},
                  {0, 0, ROPE_DIM, 1});
     }
-    batch.linear({c, dma_dir::s2mm, SHIM_S2MM_Q}, BD_Q_OUT, Dtype::bf16, q, r0 * Q_LEN, n * Q_LEN, true);
+    batch.linear({c, dma_dir::s2mm, SHIM_S2MM_Q}, BD_Q_OUT, Dtype::word, q, r0 * QM_ROW_WORDS, n * QM_ROW_WORDS, true);
   }
   batch.emit(base); // the base words before the first push: the k core reads them when its header comes
   // 3. The addresses of the k core into the BDs (Bundles of at most 8 words: $r0..$r7), then push the BDs. After steps 1-2
@@ -329,7 +329,7 @@ inline void sequence(npu_utils::npu_sequence &seq, int L, int kv_rows, Bind pos,
     throw std::invalid_argument(std::format("qk_norm_rope_mxint8: L {} is less than 1, or kv_rows {} is less than L", L, kv_rows));
   // A BD holds a 32-bit byte offset: the qkv and q buffers of the call must end below 4 GiB
   if ((uint64_t)L * ROW * Dtype::bf16.bytes + qkv.byte_offset > UINT32_MAX ||
-      (uint64_t)L * Q_LEN * Dtype::bf16.bytes + q.byte_offset > UINT32_MAX)
+      (uint64_t)L * QM_ROW_BYTES + q.byte_offset > UINT32_MAX)
     throw std::invalid_argument(std::format("qk_norm_rope_mxint8: L {}: the qkv or q rows are past 4 GiB (32-bit BD offset)", L));
   const int ncols = used_cols(L, cols);
   const int most = ncols * BD_ROWS_MAX; // the rows of one pass

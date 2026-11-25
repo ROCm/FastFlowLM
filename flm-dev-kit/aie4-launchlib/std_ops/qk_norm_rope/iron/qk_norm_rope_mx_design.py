@@ -16,7 +16,7 @@ host (host/qk_norm_rope_mxint8_seq.hpp) include qk_norm_rope_mx_params.hpp. Do n
 write its numbers again in C++.
 
 A launch: L rows of qkv at the positions pos .. pos + L - 1.
-  q rows = rope(rmsnorm(q) q_norm)        -> the q output (bf16, as qk_norm_rope)
+  q rows = MX36(rope(rmsnorm(q) q_norm))  -> the q output: [L][Q_LEN / 32][36 B] (4 x [E][8 int8] a unit)
   k rows = MX(rope(rmsnorm(k) k_norm))    -> the K cache, rows pos ..  (head-major)
   v rows = MX(v)                          -> the V cache, rows pos ..
 MX: the bf16 row as HEAD_DIM / 32 MXINT8 blocks [E][32 int8] (33 B each, MX_ROW_BYTES a row). The k core
@@ -32,7 +32,7 @@ then its v rows of each head (a copy). Per column:
 
   shim MM2S SHIM_MM2S_Q     -> q rows       -> mem S2MM 2 (MT_Q_SLOTS) -> MM2S r     -> core r S2MM 0
   shim MM2S SHIM_MM2S_Q_AUX -> q_norm, rope -> mem S2MM 3 (MT_Q_SLOTS) -> MM2S 5 + r -> core r S2MM 1
-  core r MM2S 0 -> q row -> mem S2MM 0 / 1 / 4 -> MM2S 4 (core 0, 1, 2 in turn) -> shim S2MM SHIM_S2MM_Q
+  core r MM2S 0 -> q row (MX36) -> mem S2MM 0 / 1 / 4 -> MM2S 4 (core 0, 1, 2 in turn) -> shim S2MM SHIM_S2MM_Q
   shim MM2S SHIM_MM2S_K     -> k rows, v rows                 -> core K_CORE S2MM 0
   shim MM2S SHIM_MM2S_K_AUX -> pos param, k_norm, rope rows   -> core K_CORE S2MM 1
   core K_CORE output stream (put_ms, MXINT8 rows) -> shim S2MM SHIM_S2MM_KV
@@ -54,7 +54,8 @@ The k core output stream ends each launch with TLAST: without it the last
 partial 512-bit beat (odd rows) stays in the core and the K/V S2MM hangs.
 
 Locks (counting semaphores):
-  q core:  q slots: free (init Q_SLOTS), full and done (init 0)
+  q core:  q slots: free (init Q_SLOTS) and full (init 0); the kernel frees a slot after it converts the row
+           qm slots (MX36 rows): free (init QM_SLOTS) and full (init 0)
            rope:    free (init ROPE_SLOTS) and full (init 0)
   k core:  k ring: K_SLOTS row slots, a BD of K_BLOCK_ROWS rows; a lock operation counts rows.
            free (init K_SLOTS) and full (init 0): the kernel frees a row after it sends it on the stream
@@ -128,6 +129,8 @@ CT_STREAM_OUT = 0  # core output stream port of the k core (put_ms)
 # q core; the k core: k / v rows full / free), rope items free / full, and the BDW lock of the k core
 LOCK_K_FULL, LOCK_K_DONE, LOCK_ROPE_FREE, LOCK_ROPE_FULL, LOCK_BDW = range(5)
 LOCK_K_FREE = LOCK_K_DONE  # the k core has no done lock (no MM2S): the id is its free lock
+LOCK_Q_FREE = LOCK_K_DONE  # the q core: the kernel frees the q slot (the MM2S sends the qm slot)
+LOCK_QM_FREE, LOCK_QM_FULL = 5, 6  # the qm slots of a q core
 
 
 def make_numbers(config):
@@ -140,6 +143,7 @@ def make_numbers(config):
     assert n.HEAD_DIM % 128 == 0, "an MX cache row must be whole 32-bit words (HEAD_DIM a multiple of 128)"
     n.add("MX_ROW_BYTES", n.HEAD_DIM // n.MX_BLOCK * n.MX_BLOCK_BYTES, "Bytes of an MXINT8 K / V cache row (one head).")
     n.add("MX_ROW_WORDS", n.MX_ROW_BYTES // 4, "32-bit words of an MXINT8 K / V cache row.")
+    n.add("MX_UNIT_BYTES", 36, "Bytes of an MX36 unit of the q output: 32 values as 4 x [E][8 int8].")
     n.add("MAX_HEADS", 16, "Most heads in one kernel call (the lanes of one rsqrt vector).")
     assert n.HEAD_DIM % n.VEC == 0, "HEAD_DIM must be whole vectors"
     assert n.ROPE_DIM == 2 * n.VEC, "the kernel does the rope halves as one vector each"
@@ -147,6 +151,9 @@ def make_numbers(config):
     n.add("ROPE_HALF", n.ROPE_DIM // 2, "bf16 of cos (then of sin) in a rope row.")
     # A qkv row: [q Q_HEADS | gate Q_HEADS | k KV_HEADS | v KV_HEADS] heads
     n.add("Q_LEN", n.Q_HEADS * n.HEAD_DIM, "bf16 of the q heads of a row.")
+    assert n.Q_LEN % 64 == 0, "the kernel converts 64 values at a time"
+    n.add("QM_ROW_BYTES", n.Q_LEN // n.MX_BLOCK * n.MX_UNIT_BYTES, "Bytes of an MX36 q output row.")
+    n.add("QM_ROW_WORDS", n.QM_ROW_BYTES // 4, "32-bit words of an MX36 q output row.")
     n.add("K_AT", 2 * n.Q_HEADS * n.HEAD_DIM, "bf16 index of k in a qkv row.")
     n.add("V_AT", n.K_AT + n.KV_HEADS * n.HEAD_DIM, "bf16 index of v in a qkv row.")
     n.add("ROW", n.V_AT + n.KV_HEADS * n.HEAD_DIM, "bf16 in a qkv row.")
@@ -161,6 +168,7 @@ def make_numbers(config):
     assert n.Q_CORES == 3 and n.K_CORE == 3, "the mem tile channels below are for 3 q cores"
     # Slots
     n.add("Q_SLOTS", 2, "q row slots of a q core.")
+    n.add("QM_SLOTS", 2, "MX36 output row slots of a q core.")
     # A core tile has 16 BDs for all its channels. The k core streams 4 passes of n rows (k head 0,
     # k head 1, v head 0, v head 1) and 2 passes of n rope rows. 4 n is a multiple of 4 and 2 n of 2:
     # a BD is a block of rows (a lock operation counts rows), whatever n is.
@@ -213,7 +221,8 @@ def make_numbers(config):
     n.add("PP_IDX_SLOT", 0, "Index in the ping-pong buffer: the slot of the next row.")
     n.add("PP_IDX_ROPE", 1, "Index in the ping-pong buffer: the slot of the next rope row.")
     n.add("PP_IDX_PHASE", 2, "Index in the ping-pong buffer (q core): rows of the column so far, mod Q_CORES.")
-    n.add("PP_LEN", 3, "int32 in the ping-pong buffer of a core.")
+    n.add("PP_IDX_QM", 3, "Index in the ping-pong buffer (q core): the qm slot of the next row.")
+    n.add("PP_LEN", 4, "int32 in the ping-pong buffer of a core.")
     # Shim DMA channels
     n.add("SHIM_MM2S_Q", 0, "Shim MM2S channel of the q rows.")
     n.add("SHIM_MM2S_Q_AUX", 1, "Shim MM2S channel of q_norm and the q rope rows.")
@@ -239,6 +248,7 @@ def make_numbers(config):
 
 def design(n):
     q_ty = vector(n.Q_LEN, bfloat16)
+    qm_ty = vector(n.QM_ROW_BYTES, np.int8)
     h_ty = vector(n.HEAD_DIM, bfloat16)
     r_ty = vector(n.ROPE_DIM, bfloat16)
     param_ty = vector(n.PARAM_LEN, np.int32)
@@ -264,11 +274,13 @@ def design(n):
         qa = [buffer(ct, q_ty, name=f"qr_q{i}_{tag}") for i in range(n.Q_SLOTS)]
         w = buffer(ct, h_ty, name=f"qr_w_{tag}")
         ro = [buffer(ct, r_ty, name=f"qr_rope{i}_{tag}") for i in range(n.ROPE_SLOTS)]
+        qm = [buffer(ct, qm_ty, name=f"qr_qm{i}_{tag}") for i in range(n.QM_SLOTS)]
         rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, r))
         pp = buffer(ct, pp_ty, name=f"qr_pp_{tag}")
-        q_free = lock(ct, init=n.Q_SLOTS)
+        q_free = lock(ct, lock_id=LOCK_Q_FREE, init=n.Q_SLOTS)
         q_full = lock(ct, lock_id=LOCK_K_FULL, init=0)
-        q_done = lock(ct, lock_id=LOCK_K_DONE, init=0)
+        qm_free = lock(ct, lock_id=LOCK_QM_FREE, init=n.QM_SLOTS)
+        qm_full = lock(ct, lock_id=LOCK_QM_FULL, init=0)
         r_free = lock(ct, lock_id=LOCK_ROPE_FREE, init=n.ROPE_SLOTS)
         r_full = lock(ct, lock_id=LOCK_ROPE_FULL, init=0)
 
@@ -276,15 +288,16 @@ def design(n):
         def _():
             zero_int32(pp, n.PP_LEN)  # one time: the BD chains start at slot 0
             for _ in range_(sys.maxsize):  # one iteration a launch: the kernel waits for its header
-                qr_q(*qa, w, *ro, rtp, pp, constant(r),
-                     *[constant(CORE_LOCK_BASE + i) for i in (LOCK_K_FULL, LOCK_K_DONE, LOCK_ROPE_FREE, LOCK_ROPE_FULL)])
+                qr_q(*qa, *qm, w, *ro, rtp, pp, constant(r),
+                     *[constant(CORE_LOCK_BASE + i) for i in (LOCK_K_FULL, LOCK_Q_FREE, LOCK_ROPE_FREE, LOCK_ROPE_FULL,
+                                                              LOCK_QM_FREE, LOCK_QM_FULL)])
 
         @mem(ct)
         def _(block):
             dma_chains(block, [
                 Chain(DMAChannelDir.S2MM, CT_S2MM_IN, [Bd(b, q_free, q_full) for b in qa]),
                 Chain(DMAChannelDir.S2MM, CT_S2MM_AUX, [Bd(b, r_free, r_full) for b in ro]),
-                Chain(DMAChannelDir.MM2S, CT_MM2S_OUT, [Bd(b, q_done, q_free) for b in qa]),
+                Chain(DMAChannelDir.MM2S, CT_MM2S_OUT, [Bd(b, qm_full, qm_free) for b in qm]),
             ])
 
     def k_core(ct, c, qr_kv, zero_int32):
@@ -328,7 +341,7 @@ def design(n):
         NS = n.MT_Q_SLOTS
         mq = [buffer(mt, q_ty, name=f"qr_mt_q{i}_{c}") for i in range(NS)]
         mr = [buffer(mt, r_ty, name=f"qr_mt_rope{i}_{c}") for i in range(NS)]
-        mo = [[buffer(mt, q_ty, name=f"qr_mt_out{r}_{s}_{c}") for s in range(n.MT_OUT_SLOTS)]
+        mo = [[buffer(mt, qm_ty, name=f"qr_mt_out{r}_{s}_{c}") for s in range(n.MT_OUT_SLOTS)]
               for r in range(n.Q_CORES)]
         mq_free = [lock(mt, init=1) for _ in range(NS)]
         mq_full = [lock(mt, init=0) for _ in range(NS)]
@@ -358,8 +371,8 @@ def design(n):
 
     @device(AIEDevice.npu3)
     def _():
-        qr_q = external_func("qr_q", inputs=[q_ty] * n.Q_SLOTS + [h_ty] + [r_ty] * n.ROPE_SLOTS + [rtp_ty, pp_ty] +
-                             [np.int32] * 5, link_with="qk_norm_rope_mx.o")
+        qr_q = external_func("qr_q", inputs=[q_ty] * n.Q_SLOTS + [qm_ty] * n.QM_SLOTS + [h_ty] + [r_ty] * n.ROPE_SLOTS +
+                             [rtp_ty, pp_ty] + [np.int32] * 7, link_with="qk_norm_rope_mx.o")
         qr_kv = external_func("qr_kv", inputs=[kring_ty, h_ty, rring_ty, rtp_ty, bdw_ty, pp_ty] + [np.int32] * 5,
                               link_with="qk_norm_rope_mx.o")
         zero_int32 = external_func("zero_int32", inputs=[pp_ty, np.int32], link_with="qk_norm_rope_mx.o")

@@ -10,6 +10,7 @@
 // A copy of qk_norm_rope.cc. Changes: the k core sends its k and v rows as MXINT8 blocks on its output
 // stream (put_ms_v32mxint8_ebs32 of the bf16 values; no core MM2S), the BD offsets use MX_ROW_BYTES, and the
 // sum of squares ends in a fixed lane tree (not aie::reduce_add) so that the test models q and K bit for bit.
+// The q row goes out as MX36 units (QM_ROW_BYTES): the q core converts its bf16 row into a qm slot.
 //
 // qr_q: one launch of a q core. qr_kv: one launch of the k core. The kernels
 // do their locks (iron/qk_norm_rope_mx_design.py gives the lock values as
@@ -19,8 +20,8 @@
 // before it pushes the header: a kernel reads them when the header is there.
 // pp[PP_IDX_SLOT] is the slot of the next row, pp[PP_IDX_ROPE] the slot of
 // the next rope item, pp[PP_IDX_PHASE] (q core) the count of rows of the
-// column so far, mod Q_CORES. The numbers come from qk_norm_rope_mx_params.hpp,
-// which qk_norm_rope_mx_design.py --header makes (read-only).
+// column so far, mod Q_CORES, pp[PP_IDX_QM] (q core) the qm slot of the next row. The numbers come
+// from qk_norm_rope_mx_params.hpp, which qk_norm_rope_mx_design.py --header makes (read-only).
 //
 //===----------------------------------------------------------------------===//
 
@@ -78,7 +79,7 @@ inline float lane_sum(aie::accum<accfloat, VEC> s) {
 /// 3. the norm and the rope, 2 heads at a time (independent chains).
 template <int HPR>
 __attribute__((noinline)) void norm_rope(bf16 *restrict x, const bf16 *restrict w, const bf16 *restrict cs,
-                                         int heads) {
+                                         int heads, int8_t *restrict mx) {
   alignas(64) float inv[MAX_HEADS];
   int h = 0;
   for (; h + 4 <= heads; h += 4) {
@@ -121,6 +122,10 @@ __attribute__((noinline)) void norm_rope(bf16 *restrict x, const bf16 *restrict 
   // the q call passes heads = Q_HEADS = HPR (any head count up to MAX_HEADS), the k call HPR = 1
   static_assert(HPR == 1 || HPR == Q_HEADS, "all the heads of a q row share a rope row, or each k row has its own");
   constexpr int CS_STEP = HPR == 1 ? ROPE_DIM : 0;
+  v64mxint8_ebs32_unaligned *pm = (v64mxint8_ebs32_unaligned *)mx;
+  fifo_state_t fs;
+  if constexpr (HPR != 1)
+    fifo_st_reset(fs);
   auto stage1 = [&](bf16 *xh, float r, vbf &n0, vbf &n1) __attribute__((always_inline)) {
     vbf n[STEPS];
 #pragma unroll
@@ -143,8 +148,20 @@ __attribute__((noinline)) void norm_rope(bf16 *restrict x, const bf16 *restrict 
     lo = aie::msc(lo, n1, sn);
     aie::accum<accfloat, VEC> hi = aie::mul(n1, c);
     hi = aie::mac(hi, n0, sn);
-    aie::store_v(xh, lo.to_vector<bf16>());
-    aie::store_v(xh + VEC, hi.to_vector<bf16>());
+    if constexpr (HPR == 1) {
+      aie::store_v(xh, lo.to_vector<bf16>());
+      aie::store_v(xh + VEC, hi.to_vector<bf16>());
+    } else { // q: the head goes out as MX36; the rope half from the registers, the rest from x
+      constexpr int N = HEAD_DIM / (2 * VEC);
+      aie::accum<accfloat, 2 * VEC> a[N]; // all loads before the first push: a push orders the memory
+      a[0].from_vector(aie::concat(lo.to_vector<bf16>(), hi.to_vector<bf16>()));
+#pragma unroll
+      for (int i = 1; i < N; i++)
+        a[i].from_vector(aie::load_v<2 * VEC>(xh + 2 * VEC * i));
+#pragma unroll
+      for (int i = 0; i < N; i++)
+        fifo_st_push_conv_v64mxint8_ebs32(pm, a[i].to_native(), fs);
+    }
   };
   if (heads > 0) {
     vbf n0, n1;
@@ -162,6 +179,8 @@ __attribute__((noinline)) void norm_rope(bf16 *restrict x, const bf16 *restrict 
     }
     rope(xp, csp, n0, n1);
   }
+  if constexpr (HPR != 1)
+    fifo_st_flush(pm, fs);
 }
 
 /// BD words 0, 1 of `base` (BD word 1, word 0) + `bytes`. The bits of word 0
@@ -192,7 +211,7 @@ struct Locks {
 using namespace qk_norm_rope_mx;
 
 // The q entry point takes one argument for each slot.
-static_assert(Q_SLOTS == 2 && ROPE_SLOTS == 2, "change the slot arguments of qr_q");
+static_assert(Q_SLOTS == 2 && ROPE_SLOTS == 2 && QM_SLOTS == 2 && HEAD_DIM % 64 == 0, "change the slot arguments of qr_q");
 static_assert(W_PIECES * ROPE_DIM == HEAD_DIM && K_HDR_ROWS == K_HDR_PARAM_ROWS + W_PIECES, "the header layout");
 static_assert(K_BATCH <= MAX_HEADS && K_BATCH <= K_SLOTS && K_BATCH <= ROPE_SLOTS_K, "a k batch is one rsqrt");
 
@@ -209,14 +228,17 @@ extern "C" void zero_int32(int32_t *p, int32_t n) {
 /// One launch of q core r of a column. The header: W_PIECES rope items = q_norm. Then the column has
 /// rtp[RTP_IDX_ROW_COUNT] rows; the mem tile deals them (and their rope rows) to the q cores in turn, and it
 /// goes on where the launch before stopped: row i of the launch is for core (pp[PP_IDX_PHASE] + i) % Q_CORES.
-/// A row (Q_HEADS heads) is in the slot pp[PP_IDX_SLOT], its rope row in the slot pp[PP_IDX_ROPE].
-extern "C" void qr_q(bf16 *qa0, bf16 *qa1, bf16 *w, bf16 *ro0, bf16 *ro1, const int32_t *rtp, int32_t *pp,
-                     int32_t r, int32_t q_full, int32_t q_done, int32_t rope_free, int32_t rope_full) {
+/// A row (Q_HEADS heads) is in the slot pp[PP_IDX_SLOT], its rope row in the slot pp[PP_IDX_ROPE], its MX36
+/// output in the qm slot pp[PP_IDX_QM].
+extern "C" void qr_q(bf16 *qa0, bf16 *qa1, int8_t *qm0, int8_t *qm1, bf16 *w, bf16 *ro0, bf16 *ro1,
+                     const int32_t *rtp, int32_t *pp, int32_t r, int32_t q_full, int32_t q_free, int32_t rope_free,
+                     int32_t rope_full, int32_t qm_free, int32_t qm_full) {
   aie::set_rounding(aie::rounding_mode::conv_even);
   bf16 *const qa[Q_SLOTS] = {qa0, qa1};
   bf16 *const ro[ROPE_SLOTS] = {ro0, ro1};
-  const Locks lk{(unsigned)q_full, (unsigned)q_done, (unsigned)rope_free, (unsigned)rope_full};
-  int slot = pp[PP_IDX_SLOT], rope = pp[PP_IDX_ROPE];
+  int8_t *const qm[QM_SLOTS] = {qm0, qm1};
+  const Locks lk{(unsigned)q_full, (unsigned)q_free, (unsigned)rope_free, (unsigned)rope_full};
+  int slot = pp[PP_IDX_SLOT], rope = pp[PP_IDX_ROPE], qs = pp[PP_IDX_QM];
   for (int i = 0; i < W_PIECES; i++) { // the header
     acquire_greater_equal(ro[rope], lk.rope_full, 1);
     copy_piece(w + i * ROPE_DIM, ro[rope]);
@@ -230,19 +252,23 @@ extern "C" void qr_q(bf16 *qa0, bf16 *qa1, bf16 *w, bf16 *ro0, bf16 *ro1, const 
   for (; i < rows; i += Q_CORES) {
     acquire_greater_equal(ro[rope], lk.rope_full, 1);
     acquire_greater_equal(qa[slot], lk.k_full, 1);
+    acquire_greater_equal(qm[qs], (unsigned)qm_free, 1);
     trace_sync0(); // trace sync points (make trace)
-    norm_rope<Q_HEADS>(qa[slot], w, ro[rope], Q_HEADS);
+    norm_rope<Q_HEADS>(qa[slot], w, ro[rope], Q_HEADS, qm[qs]);
     trace_sync1();
-    release(qa[slot], lk.k_done, 1);
     release(ro[rope], lk.rope_free, 1);
+    release(qm[qs], (unsigned)qm_full, 1);
+    release(qa[slot], lk.k_done, 1); // the q core: k_done is the free lock of qa
     slot = next_slot(slot, Q_SLOTS);
     rope = next_slot(rope, ROPE_SLOTS);
+    qs = next_slot(qs, QM_SLOTS);
   }
   // i - rows rows of the next launch go to other cores first: the phase of the next launch
   const int phase = r - (i - rows);
   pp[PP_IDX_PHASE] = phase < 0 ? phase + Q_CORES : phase;
   pp[PP_IDX_SLOT] = slot;
   pp[PP_IDX_ROPE] = rope;
+  pp[PP_IDX_QM] = qs;
 }
 
 /// The k core of each column: the pos-dependent shim BD words of its column. pos is
@@ -288,7 +314,7 @@ extern "C" void qr_kv(bf16 *ka, bf16 *w, bf16 *ro, const int32_t *rtp, int32_t *
     bf16 *x = ka + slot * HEAD_DIM, *cs = ro + rope * ROPE_DIM;
     acquire_greater_equal(x, lk.k_full, b);
     acquire_greater_equal(cs, lk.rope_full, b);
-    norm_rope<1>(x, w, cs, b);
+    norm_rope<1>(x, w, cs, b, nullptr);
     release(cs, lk.rope_free, b);
     for (int i = 0; i < b * HEAD_DIM; i += MX_BLOCK) { // b rows of MXINT8 blocks
       aie::accum<accfloat, MX_BLOCK> a;

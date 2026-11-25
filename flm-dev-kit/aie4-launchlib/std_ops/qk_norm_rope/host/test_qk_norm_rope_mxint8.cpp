@@ -19,9 +19,10 @@
 // L@pos:off (rope_offset off in word 1 of the pos block: rope rows pos + off ..),
 // L@posm (a per-chunk M-RoPE table [L][ROPE_DIM], frequency j at position t / h / w
 // for j % 3 = 0 / 1 / 2). The shapes come from the op's config.
-// Bit-exact check: model_head does the fp32 / bf16 operations of the kernel in its order (q bf16; K = the
-// mxint8_ref quantize of the bf16 normed + roped k; V = the quantize of v). Each q bf16 and each cache
-// byte must be equal. Quality (printed, loose limits): q, dequantized K and V against a double reference;
+// Bit-exact check: model_head does the fp32 / bf16 operations of the kernel in its order (q = the MX36 pack of
+// the quantize of the bf16 normed + roped q; K = the same quantize of k; V = the quantize of v). Each q and cache
+// byte must be equal. Quality: dequantized q (mxint8_ref::check, cos >= 0.999, rel L2 <= 3e-2), K and V against
+// a double reference;
 // "k bf16 rel" is the error of the bf16 op's k (the bf16 rows before the quantize), for comparison.
 //
 //   test_qk_norm_rope_mxint8.exe --package DIR [--cases L@pos[:off|m],...] [--calls N] [--runs R] [--rerun 0|1] [--cols N]
@@ -48,7 +49,7 @@ using mxint8_ref::to_bf16;
 
 using qk_norm_rope_mx::HEAD_DIM, qk_norm_rope_mx::Q_HEADS, qk_norm_rope_mx::KV_HEADS, qk_norm_rope_mx::ROPE_DIM;
 using qk_norm_rope_mx::ROPE_HALF, qk_norm_rope_mx::ROW, qk_norm_rope_mx::K_AT, qk_norm_rope_mx::V_AT;
-using qk_norm_rope_mx::Q_LEN, qk_norm_rope_mx::MX_ROW_BYTES;
+using qk_norm_rope_mx::Q_LEN, qk_norm_rope_mx::MX_ROW_BYTES, qk_norm_rope_mx::QM_ROW_BYTES;
 
 // Test data: the rope theta of the table (Qwen3.5 / 3.6), and the KV cache
 // rows past max_l (as the engine's kv_cache_rows).
@@ -183,7 +184,7 @@ int main(int argc, char **argv) {
     const size_t cache_bytes = (size_t)KV_HEADS * c.kv_rows * MX_ROW_BYTES;
     c.param = xrt::ext::bo{device, 4096};
     c.qkv = xrt::ext::bo{device, (size_t)c.L * ROW * 2};
-    c.q = xrt::ext::bo{device, (size_t)c.L * Q_LEN * 2};
+    c.q = xrt::ext::bo{device, (size_t)c.L * QM_ROW_BYTES};
     c.k = xrt::ext::bo{device, cache_bytes};
     c.v = xrt::ext::bo{device, cache_bytes};
     std::memset(c.param.map<char *>(), 0, 4096);
@@ -199,7 +200,7 @@ int main(int argc, char **argv) {
       c.table.sync(XCL_BO_SYNC_BO_TO_DEVICE);
     }
     for (size_t i = 0; i < (size_t)c.L * ROW; ++i) c.qkv.map<uint16_t *>()[i] = to_bf16(nd(gen));
-    std::memset(c.q.map<char *>(), 0xff, (size_t)c.L * Q_LEN * 2);
+    std::memset(c.q.map<char *>(), 0xff, (size_t)c.L * QM_ROW_BYTES);
     for (size_t i = 0; i < cache_bytes; ++i) c.k.map<uint8_t *>()[i] = c.v.map<uint8_t *>()[i] = sentinel(i);
     for (xrt::bo *b : {&c.param, &c.qkv, &c.q, &c.k, &c.v}) b->sync(XCL_BO_SYNC_BO_TO_DEVICE);
     const std::string key = c.key = std::format("qkr_L{}_kv{}{}", c.L, c.kv_rows, c.mrope ? "m" : "");
@@ -219,11 +220,11 @@ int main(int argc, char **argv) {
       npu.runlist("mixed").add(apps.at(c.key), {c.param, c.qkv, norm, c.mrope ? c.table : rope, c.q, c.k, c.v});
   // FNV-1a of q, then the bytes of the written k and v rows
   auto hash_of = [](Case &c) {
-    const uint16_t *q = c.q.map<uint16_t *>();
+    const uint8_t *q = c.q.map<uint8_t *>();
     const uint8_t *k = c.k.map<uint8_t *>(), *v = c.v.map<uint8_t *>();
     uint64_t hash = 1469598103934665603ull;
     auto mix = [&](uint16_t x) { hash = (hash ^ x) * 1099511628211ull; };
-    for (size_t i = 0; i < (size_t)c.L * Q_LEN; ++i) mix(q[i]);
+    for (size_t i = 0; i < (size_t)c.L * QM_ROW_BYTES; ++i) mix(q[i]);
     for (int t = 0; t < c.L; ++t)
       for (int h = 0; h < KV_HEADS; ++h)
         for (int d = 0; d < MX_ROW_BYTES; ++d) mix(k[kv_at(c.kv_rows, h, c.pos + t) + d]), mix(v[kv_at(c.kv_rows, h, c.pos + t) + d]);
@@ -231,7 +232,7 @@ int main(int argc, char **argv) {
   };
   auto poison = [](Case &c) {
     const size_t cache_bytes = (size_t)KV_HEADS * c.kv_rows * MX_ROW_BYTES;
-    std::memset(c.q.map<char *>(), 0xff, (size_t)c.L * Q_LEN * 2);
+    std::memset(c.q.map<char *>(), 0xff, (size_t)c.L * QM_ROW_BYTES);
     for (size_t i = 0; i < cache_bytes; ++i) c.k.map<uint8_t *>()[i] = c.v.map<uint8_t *>()[i] = sentinel(i);
     for (xrt::bo *b : {&c.q, &c.k, &c.v}) b->sync(XCL_BO_SYNC_BO_TO_DEVICE);
   };
@@ -278,21 +279,39 @@ int main(int argc, char **argv) {
         }
       }
     }
+    // q: the MX36 pack of each bf16 row; the fp32 reference of the quality
+    std::vector<uint8_t> qm_exp((size_t)c.L * QM_ROW_BYTES);
+    std::vector<float> q_ref(q64.begin(), q64.end()), q_got(q64.size());
+    {
+      std::vector<float> f(Q_LEN);
+      std::vector<int8_t> m(Q_LEN);
+      std::vector<uint8_t> E(Q_LEN / 32);
+      for (int t = 0; t < c.L; ++t) {
+        for (int i = 0; i < Q_LEN; ++i) f[i] = from_bf16(q_exp[(size_t)t * Q_LEN + i]);
+        mxint8_ref::quantize(f.data(), Q_LEN, m.data(), E.data());
+        mxint8_ref::pack36(m.data(), E.data(), Q_LEN, qm_exp.data() + (size_t)t * QM_ROW_BYTES);
+      }
+    }
     // check: q, K, V bit for bit, the cache rows around the written ones; the quality
     auto check = [&](const char *when, double us) {
       for (xrt::bo *b : {&c.q, &c.k, &c.v}) b->sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-      const uint16_t *q = c.q.map<uint16_t *>();
+      const uint8_t *q = c.q.map<uint8_t *>();
       const uint8_t *k = c.k.map<uint8_t *>(), *v = c.v.map<uint8_t *>();
       long q_bad = 0, k_bad = 0, v_bad = 0, outside = 0;
-      double qn = 0, qd = 0, kn = 0, kd = 0, vn = 0, vd = 0, bn = 0, dot = 0, aa = 0, bb = 0;
+      double kn = 0, kd = 0, vn = 0, vd = 0, bn = 0, dot = 0, aa = 0, bb = 0;
       uint64_t hash = 1469598103934665603ull; // FNV-1a of q, the k rows, the v rows
       auto mix = [&](uint16_t x) { hash = (hash ^ x) * 1099511628211ull; };
-      for (size_t i = 0; i < q_exp.size(); ++i) {
-        const double a = from_bf16(q[i]), b = q64[i];
-        q_bad += q[i] != q_exp[i];
-        qn += (a - b) * (a - b), qd += b * b;
-        mix(q[i]);
+      for (size_t i = 0; i < qm_exp.size(); ++i) q_bad += q[i] != qm_exp[i], mix(q[i]);
+      {
+        std::vector<int8_t> m(Q_LEN);
+        std::vector<uint8_t> E(Q_LEN / 32);
+        for (int t = 0; t < c.L; ++t) {
+          mxint8_ref::unpack36(q + (size_t)t * QM_ROW_BYTES, Q_LEN, m.data(), E.data());
+          mxint8_ref::dequantize(m.data(), E.data(), Q_LEN, q_got.data() + (size_t)t * Q_LEN);
+        }
       }
+      const mxint8_ref::Score qs = mxint8_ref::score(q_ref.data(), q_got.data(), q_got.size());
+      const bool q_ok = mxint8_ref::check("  q", q_ref.data(), q_got.data(), q_got.size(), true);
       float kf[HEAD_DIM], vf[HEAD_DIM];
       int8_t m[HEAD_DIM];
       uint8_t E[HEAD_DIM / 32];
@@ -324,10 +343,10 @@ int main(int argc, char **argv) {
               const size_t at = kv_at(kv_rows, h, row) + d;
               outside += k[at] != sentinel(at) || v[at] != sentinel(at);
             }
-      const double qrel = std::sqrt(qn / qd), krel = std::sqrt(kn / kd), vrel = std::sqrt(vn / vd);
+      const double qrel = qs.rel_l2, krel = std::sqrt(kn / kd), vrel = std::sqrt(vn / vd);
       const double kbf = std::sqrt(bn / kd), kcos = dot / std::sqrt(aa * bb);
       // bit-exact is the pass rule; the quality limits only catch a wrong model too (MXINT8: ~1e-2)
-      const bool ok = !q_bad && !k_bad && !v_bad && !outside && qrel < 2.8e-3 && krel < 3e-2 && vrel < 3e-2;
+      const bool ok = !q_bad && !k_bad && !v_bad && !outside && q_ok && krel < 3e-2 && kcos >= 0.999 && vrel < 3e-2;
       fails += !ok;
       c.hash = hash;
       std::printf("L %4d pos %6d rope %-7s %-5s bad q %ld k %ld v %ld out %ld | rel q %.2e k %.2e (bf16 %.2e) v %.2e "
