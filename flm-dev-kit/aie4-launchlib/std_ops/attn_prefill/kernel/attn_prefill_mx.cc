@@ -32,8 +32,7 @@ extern "C" {
 // store == 0: ys is not written. attn_mm is a later entry of attn_pv (no loads; asm_row/gen_attn_asm.py).
 void attn_mm(const bf16 *x, const void *port, const float *yl, float *ys, int steps, int cfg0, int store);
 void attn_pv(const bf16 *x, const void *port, const float *yl, float *ys, int steps, int cfg0, int store);
-void attn_exp(bf16 *P, const bf16 *xb, const bf16 *img, bf16 *P1, float c);
-void attn_l(const bf16 *P, float *ones_l);
+void attn_exp(bf16 *P, const bf16 *xb, const bf16 *img, bf16 *P1, float c, float *ones_l);  // and l += P . ones
 void attn_hdr(int32_t *dst, const void *port, int pairs);
 void attn_fin_asm(bf16 *g, const float *y, const float *l, int n);
 }
@@ -303,6 +302,9 @@ COLD void dequant(uint16_t *q, bf16 *P, uint8_t *junk, int cnt, int col, int row
       if (!mine) {
       } else if (is_k) {
         deq_k(mx + 32 * c * MX_ROW_BYTES, P);
+        for (int r = valid - 32 * c < 0 ? 0 : valid - 32 * c; r < 32; r++)  // keys from kv_end: K = 0 (finite scores)
+          for (int i = 0; i < HEAD_DIM; i += 32)
+            aie::store_v(P + r * HEAD_DIM + i, aie::zeros<bf16, 32>());
       } else {
         if (valid > 0)
           deq_vt(mx, idm, P, c);
@@ -373,10 +375,7 @@ extern "C" __attribute__((minsize)) void attn_prefill_mx_core(uint16_t *q, float
           if (s != state || s == 1)
             mask_image(img, tab, key0, t0);
           state = s;
-          attn_exp(Pb, (const bf16 *)xb, img, Pb + HALF_ELEMS, SCORE_SCALE);
-          if (key0 + BLK > kv_end)
-            zero_after(Pb, kv_end - key0, 32, HALF_ELEMS);
-          attn_l(Pb, (float *)ol);
+          attn_exp(Pb, (const bf16 *)xb, img, Pb + HALF_ELEMS, SCORE_SCALE, (float *)ol);  // keys from kv_end: K = 0, masked
         }
         for (int t = 0; t < TILES; t++) {
           if (b0 > 0)  // the tile adds to y of the passes before

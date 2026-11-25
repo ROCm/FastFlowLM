@@ -146,15 +146,29 @@ __attribute__((noinline)) void gate_chunk(const int8_t *restrict x, const int8_t
   static_assert(NVEC >= 4, "rgm_gate_asm: 3 vectors are in its prologue and epilogue");
   // tab: bias, hi, lo, magic, one (128 B each); sv: the scale of each vector
   alignas(128) float tab[5 * 32];
-  alignas(32) float sv[NVEC];
+  alignas(64) float sv[NVEC];
   aie::store_v(tab, aie::broadcast<float, 32>(EXP2_BIAS));
   aie::store_v(tab + 32, aie::broadcast<float, 32>(EXP2_BIAS + EXP2_CLAMP));
   aie::store_v(tab + 64, aie::broadcast<float, 32>(EXP2_BIAS - EXP2_CLAMP));
   aie::store_v((int32_t *)(tab + 96), aie::broadcast<int32, 32>(RCP_MAGIC));
   aie::store_v(tab + 128, aie::broadcast<float, 32>(1.0f));
-  for (int h = 0; h < CHUNK_HEADS; h++)
-    for (int j = 0; j < VECS; j++)
-      sv[h * VECS + j] = sc[h];
+  if constexpr (VECS == 4 && CHUNK_HEADS % 16 == 0) {
+    // sv = each s VECS times: two interleaves of sc with itself (no scalar stores)
+    for (int g = 0; g < GROUPS; g++) {
+      const v16f a = aie::load_v<16>(sc + g * 16);
+      const auto [lo, hi] = aie::interleave_zip(a, a, 1);
+      const auto [l0, l1] = aie::interleave_zip(lo, lo, 1);
+      const auto [h0, h1] = aie::interleave_zip(hi, hi, 1);
+      aie::store_v(sv + g * 64, l0);
+      aie::store_v(sv + g * 64 + 16, l1);
+      aie::store_v(sv + g * 64 + 32, h0);
+      aie::store_v(sv + g * 64 + 48, h1);
+    }
+  } else {
+    for (int h = 0; h < CHUNK_HEADS; h++)
+      for (int j = 0; j < VECS; j++)
+        sv[h * VECS + j] = sc[h];
+  }
   rgm_gate_asm(xf, zf, wf, sv, tab, NVEC);
 #else
   // xf = (x w) s

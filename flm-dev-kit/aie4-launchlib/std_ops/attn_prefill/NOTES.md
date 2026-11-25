@@ -75,3 +75,112 @@ Old MX = first copy (transposer replaced by a per-column dequant, 2026-11-18). b
 - Dequant straight into the round images (no scratch write + reread) would remove most of the DDR traffic.
 - PM: 64 B free. A hand asm dequant must replace C code of the same size.
 - Odd KV_HEADS (pad chunks) and HAS_GATE = 0 are not tested on HW. No chain test with an MX cache writer.
+- MX x MX QK / PV: not built. Feasibility, measured steps, design and the remaining steps: section MX QK / PV.
+
+## MX QK / PV (Agent C, 2026-11-24): feasibility and measured steps
+
+Result: the MX QK / PV path is NOT built. The blocker is core L1 (128 KiB), not PM and not the MMAC rate.
+The op code is the v2 code above (test PASS 25/25, 2026-11-23).
+
+### Measured steps (HW, one core, bench <work>/r2/mxint8/opt/Cw/bench, bit-exact vs common/mxint8_ref)
+| step | what | cycles | check |
+|---|---|---:|---|
+| S1 | MX tile 64 x 64 x 256 (dqmm `mx_leaf`, x33 A, W36 staged B, acc fp32 in L1 loaded and stored) | 563 | exact |
+| S1 | the same, 2 chunks (512 K) | 762 (+199 a chunk) | exact |
+| S2 | P bf16 [64][64] -> MX 36-B A form [row][72] (C, `fifo_st_push_conv_v64mxint8_ebs32`, 4 rows unrolled) | 269 | exact (pack36 of quantize) |
+- Method: wall time of REPS 1 vs REPS 201 / 1001 in one launch (median of 4), 1.2 GHz. Scripts `run_leaf3.py`, `run_pconv.py`.
+- An A operand in the 36-B form pops as `v128mxint8_ebs8_unaligned` (144 B = 2 rows) (dqmm bench `leaf2.cc`, C form).
+  So P and V^T need no 36 -> 33 B repack: the conv store output feeds the MMAC.
+
+### Cycle model of one key block (64 q rows x 64 keys), long L
+| part | bf16 now (trace 11-12) | MX (from S1, S2) |
+|---|---:|---:|
+| QK | about 600 (`attn_mm`, 8 steps, stream-fed) | about 290 (one chunk, acc not stored) |
+| bias step + exp2 + l (`attn_exp` 263, `attn_l` 125) | 388 | 388 |
+| C glue (calls, mask, range check) | about 390 + 140 | about 530 |
+| P -> MX | 0 | 269 (C) / about 100 (asm, estimate) |
+| PV (4 d tiles) | 1358 | 4 x 563 / 4 = 563 with PASS 4 (one chunk = 256 keys); about 920 with PASS 2 |
+| sum | 2734 | about 1870 - 2040 (PASS 4): 1.34 - 1.46x |
+
+### Why it does not fit now (L1 of a core, sizes from routed.mlir, KiB)
+- Now: q bf16 32, y 4 x 16 = 64, P 16, img 4, xb 4, ol + hdr 0.6, stack 3: 123.6 of 128 KiB.
+- MX QK needs K staged from L1: `mxi_za` loads only from memory (ISA rule-1335, `vldb mxi_za`); no stream path.
+  K block in W36 form [step 4][key 64][72] = 18 KiB.
+- MX PV needs V^T and P in L1. The PV gain needs many keys a y load + store (S1: about 360 cycles of fixed cost a
+  64 x 64 tile). PASS 4 (one 256-key chunk): V^T 18 KiB a d tile, P MX 18 KiB.
+- PASS 4, q MX 36-B (18 KiB), no bf16 P, one K buffer, two V^T tile buffers: 18 + 64 + 18 + 36 + 18 + 8.6 + 3 =
+  about 166 KiB. Over by 38 KiB. PASS 1 fits nearly (about 133 KiB) but then PV pays the y round trip a block: no gain.
+- ROWS_Q 32 fits (about 111 KiB), but each core then reads K / V for 32 q rows: the DDR bytes a q row are those of
+  bf16 today. At 16384@0 the op reads about 8.4 GB in 104 ms (80 GB/s); 1.4x needs about 112 GB/s of the 137 GB/s
+  read ceiling (aie4-facts.md). Possible, no margin.
+- PV only (QK bf16, PASS 2, one V^T buffer of 9 KiB): about 134 KiB, and V^T needs a core S2MM (both are in use:
+  q, gate) or a core copy from the stream (144 cycles a tile, not hidden). Gain about 150 cycles a block (5 %).
+
+### PM (not the blocker)
+- `.text` now (llvm-nm of kernel/attn_prefill_mx.o): attn_pv + attn_mm 5010, attn_prefill_mx_core 2656, attn_exp 2122,
+  dequant 1184, rescale 768, zero_after 704, deq_vt 608, row_bias 480, attn_l 420, deq_k 416, read_mx 352,
+  attn_fin_asm 276, attn_hdr 206, mask_image 192, stage 160. Image 16064 B (64 B free).
+- MX path: remove attn_pv / attn_mm (5010), add one MX leaf for QK and PV (dqmm `mx_leaf` 4360 B; an attention leaf
+  with no acc load for QK is smaller). deq_k / deq_vt become the conv stores of the prep pass. About PM neutral.
+
+### Ways forward (each needs a lead / user decision; remaining steps in order)
+A. MX QK only, ROWS_Q 64 (about 1.1x at long L; fits L1 at about 127.6 KiB with one K buffer):
+   1. Contract: q from `qk_norm_rope_mxint8` in the 36-B MX form [step][row][72] of a core block. A q core makes it
+      with a conv store to L1 + core MM2S (no stream puts, so not the put bound of the 11-24 MX q test).
+   2. Prep pass (replaces the dequant pass for K): K -> W36 [block][step][key][72] in the DDR scratch (identity MMAC,
+      then conv store). Lossless for a HW-quantized cache (max |m| >= 64 keeps E). V^T stays bf16 (as now).
+   3. K blocks by core S2MM into one 18 KiB L1 buffer (K(b+1) lands during exp(b)). q and K share one S2MM channel
+      (the mem tile sends q, then the K blocks of the round, on one route).
+   4. MX QK leaf (no acc load / store), then the bias step (bf16 MMAC config) and `attn_exp` as now. QK about
+      600 -> 290 cycles a block (S1 model): -310 of 2734.
+   5. Test: bit-exact S (mx_matmul) by a debug dump of one block; op level as now; quality vs bf16 reported.
+B. MX QK + PV, ROWS_Q 32 (model 1.34-1.46x on the key block, DDR near its ceiling at long L): a new program
+   (all of design.py, sequence, tables, leaves for 32 rows). P -> MX in the exp leaf (agent I), V^T requant along
+   keys in the prep pass (MX error, accepted), MX PV leaf with one 256-key chunk a y round trip.
+- PM is about neutral for A and B (MX leaf in, `attn_mm` / `attn_pv` out). 64 B free now: build A or B as a swap.
+
+## Softmax for agent I (2026-11-24, from kernel/asm_row/gen_attn_asm.py and the 11-12 trace)
+- Per key block: `attn_exp` (asm, 263 cycles, 2122 B PM, straight line, no loop): 32 `vldb za` of the bias image,
+  64 MMACs (bias step: row bias + causal mask), then 128 half rows: `vmul.f` (c acc) -> `vexp2.bf16` (+7) -> `vst` (+2),
+  one half row a cycle (v slot bound: 128). The exp part starts after the last MMAC + ACC_GAP 7.
+- `attn_l` (asm, 125 cycles, 420 B): l += P x ones (2 MMACs on the P images).
+- C around it, per block (about 390 cycles in the QK + exp + l part): `mask_image` (192 B, a block with a partial
+  mask), `zero_after` (704 B, the last block), call / branch overhead. Per pass: `rescale` (768 B, about 45 cycles
+  when no row is over L_LIMIT). Per round: `row_bias` (480 B).
+- Gains in sight: overlap the exp of row r with the bias MMACs of rows > r (about -80 cycles), fold `zero_after` /
+  `mask_image` into the bias image (they are lane masks), and do the range check in the exp leaf. PM free: 64 B, so
+  a new leaf must replace C code of the same size.
+
+## Softmax asm, agent I (2026-11-24, HW runs, logs in <work>/r2/mxint8/opt/I)
+
+Changes (math untouched; all 25 test outputs bit-identical to the base, FNV hash per case):
+- `attn_exp` and `attn_l` merged into one asm leaf `attn_exp(P, xb, img, P1, c, ones_l)`. The l row sums use
+  MMACs on the P images inside the exp schedule (`L_MMAC_ROW = 36`), and a short tail does vlda/vadd.f/vst of l.
+  The C call of `attn_l` and the zero glue before it are gone. Accumulator ring of 2 (`mmac_step` ring param).
+- `attn_prefill_mx.cc`: after `deq_k`, K rows at or above the valid key count are zeroed. Keys >= kv_end then give
+  a finite score; the mask sets their P to 0 (no NaN from stale L1 in the l MMACs).
+- `EXP_LAG = 40`: the exp read of a row starts 40 cycles after its bias MMAC (row r at T+6+r). Measured rule:
+  30 and 37 give wrong rows, 35 gives NaN, 40 is bit-exact. Reason not known (MMAC throughput or bank effect).
+- vexp2 outputs must not use the MMAC x ring (x4..x7 for XE): an alias gave wrong data.
+- `ST_LD = 4` (was 8): vst -> vldb of the same L1 line. 8, 4 and 2 give the same hashes; 4 is kept for margin.
+- Test only: `host/test_attn_prefill_mx.cpp` prints `hash %016llx` (FNV-1a of the output) per case.
+
+Cycles per key block (softmax part): before attn_exp + C glue + attn_l (about 390 cyc incl. calls);
+after one call of 280 bundles. Calibration: +30 nop bundles in attn_exp = +1115 us at 16384@0 (37 us/cyc/block);
+removing attn_exp costs 14640 us less -> the call costs about 395 cyc/block in the runtime. So about 110 cyc/block
+are stalls or call overhead not in the bundle count (no trace host for this op; open).
+Net gain measured: about -70 cyc/block (2580 us at 16384@0).
+
+Times (us/call, default test calls; bf16 = attn_prefill):
+| case | before | after | bf16 | after vs bf16 |
+|---|---|---|---|---|
+| 1024@0 | 781.0 | 770.2 | 813.9 | 1.057x |
+| 4096@0 | 7486.7 | 7324.1 | 7606 | 1.039x |
+| 16384@0 | 104367.0 | 101719.1 | 105285 | 1.035x |
+| 16384@16384 | 275441.7 | 268030.9 | - | - |
+PM: largest image 16064 -> 16032 B (96 B free in the bank).
+
+Tried, not kept: l check inline before rescale (same hashes, no gain, +32 B PM).
+Probe: no rescale = -1.9 % at 16384@0 (rescale events are real cost; a fast path must stay bit-exact).
+Open: the 1.1x target is not reached. Softmax is about 14 % of the time at 16384@0; the 110 unexplained
+cyc/block and the QK/PV part are the bigger levers.

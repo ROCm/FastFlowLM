@@ -75,3 +75,95 @@ Output bf16. Optional GLU (silu, act code 2) on interleaved gate/up panels.
 2. Leaf in place costs about 670 cyc per M tile vs 288 in the bench: find the stall (acc load/store, x lock).
 3. chunk_scales to asm (about 280 cyc).
 4. The fixed cost of about 22 µs per call dominates small K (K512).
+
+## mxs (stream program) - agent A, 2026-11-24
+
+**Design.** 12 cores (3 columns x 4). The 64-row panels are interleaved over the columns. A core converts its `fill`
+Q4_K chunks of a panel to W36 (mxint8, 36 B per 32 values) once per panel (`mx_cvt` asm + `chunk_scales` C) and sends
+them to the mem tile. The mem tile broadcasts W36 for each K chunk to the 4 cores of the column, with the x of each
+core's own L block (256 rows). The fp32 acc stays in registers (`mx_leafs`). y goes out at the last chunk. A group has
+`lb x 256` rows of x in the mem tile (`lb = group_lb(k, L)`, 1..LB_MAX 4). GLU runs `glu_rows`. Bit-exact vs the CPU ref.
+
+**Option A (lead plan: P = 4 adjacent panels per column, 512 B y drain runs): rejected.** Implemented, bit-exact,
+A/B back to back, 9 rounds, median us (base / A):
+K1024 L512 N8192 444.6 / 458.6; K2048 L256 349.9 / 380.5; L512 552.6 / 549.3; L1024 922.8 / 952.7; L2048 1727.6 / 1753.9;
+K2048 L512 N2048 187.2 / 210.7; L64 N2048 126.1 / 137.0; L1 N512 73.7 / 85.3; glu L200 N2304 155.3 / 167.9.
+A adds about 11 us fixed cost (about 130 more slow ops a call: per-(r,s) y_free set_lock_value, drain maskwrites,
+core y length maskwrites) and gives no drain gain at large L. Reverted. Code kept in `<work>/r2/mxint8/opt/A/{design.py,seq.hpp}.optA`.
+
+**Bound (verified 2026-11-24, HW skip probes, K2048 N8192, us).**
+
+| Probe | L1024 | L2048 |
+|---|---|---|
+| none skipped | 970-983 | 1691 |
+| leaf skipped | 981-990 | 1759 |
+| cvt skipped | 1107 | 1892 |
+| both skipped | 966-990 | 1770 |
+
+Compute is not the bound. The bound is the feed (DMA / lock) path: about 650-690 cyc per (chunk x L block) step, vs
+288 cyc stream ideal (x 16896 B + W36 18432 B a step on 2 S2MM at 64 B/cyc). The convert amortizes to about 78 cyc/step
+(K2048, lb 4). Open: the cause of the slow feed. Suspects: lock / BD switch latency with 2-slot ping-pong, and the W
+broadcast that couples 4 cores (the slowest core sets the pace). Next step: a `make trace` of one core's S2MM ports.
+
+**Times vs bf16 dqmm (K2048 N8192, us, min of 2 runs, --calls 20, 2026-11-24).**
+
+| L | bf16 dqmm | mxs | mxs / bf16 |
+|---|---|---|---|
+| 256 | 379.8 | 349.3 | 0.92 |
+| 512 | 586.8 | 533.6 | 0.91 |
+| 1024 | 1095.0 | 907.1 | 0.83 |
+| 2048 | 2061.4 | 1732.5 | 0.84 |
+
+Raw: `<work>/r2/mxint8/opt/A/final_vs_bf16.txt`. Both PASS (mxs bit-exact vs its CPU ref, bf16 cos 1.0).
+Other shapes (mxs, us): K1024 L512 N8192 438.5-444.6; K2048 L512 N2048 184.5-187.2; K2048 L64 N2048 126.1;
+K2048 L1 N512 73.7; glu K2048 L200 N2304 155-157. Old `mx` program: L64 201.3, L256 496.2, L1024 1808.5, L2048 3555.3.
+Fixed cost: about 22 us a call (open).
+
+**PM (verified 2026-11-24, build log).** dqmm_mxs largest image 10612 B (5516 B free). dqmm_mx 11560 B (4568 B free).
+
+**Hot loops (for agent G, MoE mxint8).**
+- `mx_cvt` (Q4_K -> W36) asm, II 15: about 1130-1252 cyc per chunk in place.
+- `chunk_scales` C: about 280 cyc per chunk.
+- `mx_leafs` leaf: 288 cyc in a bench, about 670 in place (feed-bound, not compute-bound).
+
+**Tests.** `build/test_dqmm_mxint8.exe --package build/pkg --prog mxs --calls 20 [--cases K:L:N:glu,...]`.
+`DQMM_ROUNDS=n` prints a sorted `times:` line. Matrix 14 cases 0 FAIL. Mixed runlist 42 calls 128.1 us/call PASS.
+
+## mxs feed work - agent G, 2026-11-24
+
+**Trace.** `make trace` built, but the run failed in XRT ("Failed to detach BO 2 ... err=-22"); no trace data (open,
+trace infra). The trace hooks are removed again. Analysis from the BD programs instead (verified by A/B below):
+- The old x path cost about 384 DMA cycles a step: the mem tile MM2S sent x as [row 64][kp 2][33 words] and the core S2MM
+  re-ordered it to [kp 2][row 64][33] (128 runs of 132 B, not 64 B aligned) + W36 288 = 672, close to the 650-690 measured.
+- The sequence loaded the whole x of a group (both sources, all LB blocks) and waited for its tokens before it started W.
+
+**Change kept: x pre-layout in the mem tile.** `MT_S2MM_X[s]` stores each 64-row block as [chunk][kp 2][row 64][33]
+(one 4D BD, iteration over the blocks of a source); the QX MM2S x send and the core S2MM are linear; the Q4_K send is 4D
+(F, 2, 2, 1056) so each run is 64 B aligned. Host `mem_writes` programs the same BD (8 x writes a source, was 5).
+Bit-exact: `make test` 14 cases 0 FAIL, mixed runlist PASS.
+
+**Tried and rejected: x gate lock (v1).** A mem tile lock `x_ready[s]` released by the S2MM_X BD once a block; each
+core x send starts with a 16-word gate BD that acquires 2 slot + r % 2 + 1; the host waits for SHIM_X after it issues W/Y.
+Bit-exact, but A/B mixed: -3 % at L512, -1 % at L2048, 0 at L256/L1024, +4.7 % at L1 N512, +1.6 % at K1024. Reverted.
+Code: `<work>/r2/mxint8/opt/G/v1/` (patch_design.py, patch_host.py).
+
+**A/B (back to back, 5 rounds, median us; base = agent A, new = kept, v1 = gate).** Raw: `.../opt/G/ab2.txt`, `ab1.txt`.
+
+| K:L:N:glu | base | new | v1 | bf16 dqmm | new / bf16 |
+|---|---|---|---|---|---|
+| 2048:256:8192 | 345-369 | 340.7 | 339.7 | 379.8 | 0.90 |
+| 2048:512:8192 | 550.6 | 542.4 | 525.0 | 586.8 | 0.92 |
+| 2048:1024:8192 | 909-952 | 893-905 | 903.1 | 1095.0 | 0.82 |
+| 2048:2048:8192 | 1731.6 | 1719.3 | 1702.7 | 2061.4 | 0.83 |
+| 1024:512:8192 | 437.5 | 449.9 | 457.2 | | |
+| 2048:512:2048 | 183.3 | 180.3 | 180.5 | | |
+| 2048:64:2048 | 125.4 | 124.6 | 124.7 | | |
+| 2048:1:512 | 73.4 | 72.8 | 76.2 | | |
+| glu 2048:200:2304 | 155.0 | 154.7 | 154.1 | | |
+
+K1024 L512 is noisy run to run (393-450 in both builds). The gain of the pre-layout is 1-2 % (up to 6 % at L1024 in ab1):
+the x re-order was not the main limit. The feed bound (about 650 cyc a step vs 288 ideal) and the about 22 us fixed
+cost a call stay open. Next: a working trace (fix the BO detach in the plain-XRT trace runner), then look at the W36
+broadcast lock pace (the slowest of 4 cores sets the step) and at the per-group shim waits.
+
+**PM (build log 2026-11-24).** dqmm_mxs largest image 10612 B (5516 B free), unchanged.

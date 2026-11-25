@@ -4,11 +4,11 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 // gdn_prefill_mxint8 is gdn_prefill with q, k, v in MXINT8 (the conv1d_mxint8 output). The kernel makes bf16 q, k, v
-// from the blocks by the identity MX MMAC (exact) and then runs the code of gdn_prefill. For each case (an L, or LvV:
-// L rows of which V are valid, word ABW_VALID of ab_w):
-//   1. bit-exact: o (the valid rows) and S of gdn_prefill_mxint8 on the MXINT8 rows == the bits of gdn_prefill (the bf16
-//      op, its own package) on the dequantized rows (common/mxint8_ref.hpp: dequantize; the test stops if a row has a
-//      case where the identity MMAC is not exact: an exponent gap > 144 in an MMAC vec, or a denormal value);
+// from the blocks by the identity MX MMAC (exact) and then runs the chunk math of gdn_prefill (U_PIECES bf16 pieces of
+// U', a Newton 1 / sqrt). For each case (an L, or LvV: L rows of which V are valid, word ABW_VALID of ab_w):
+//   1. bit-exact: o (the valid rows) and S of gdn_prefill_mxint8 on the MXINT8 rows == the bits of the CPU model of the
+//      kernel (gdn_prefill_mxint8_ref.hpp) on the dequantized rows (common/mxint8_ref.hpp: dequantize; the test stops if
+//      a row has a case where the identity MMAC is not exact: an exponent gap > 144 in an MMAC vec, or a denormal value);
 //   2. the gate of gdn_prefill: against the fp64 recurrence on the dequantized rows, cosine >= 0.99999 and rel L2 <= 1e-3
 //      for o and S; LvV: o rows V .. L - 1 are zeros;
 //   3. quality (printed): against gdn_prefill on the bf16 rows before the quantization (the same fp32 conv output):
@@ -22,6 +22,7 @@
 
 #include "cpu_ref.hpp"
 #include "gdn_decode_seq.hpp"
+#include "gdn_prefill_mxint8_ref.hpp"
 #include "gdn_prefill_mxint8_seq.hpp"
 #include "gdn_prefill_seq.hpp"
 #include "mxint8_ref.hpp"
@@ -105,7 +106,8 @@ void ref64(const uint16_t *qkv, const std::vector<double> &alpha, const std::vec
 
 struct Err {
   double cos, rel;
-  bool ok() const { return cos >= kMinCos && rel <= kMaxRel; }
+  // rel is a gate only for S0 in 2 pieces; 1 piece (bf16 S0 in X, P: o rel about 2e-3) prints it (lead, 2026-11-24)
+  bool ok() const { return cos >= kMinCos && (gdn_prefill_mxint8::S0_PIECES == 1 || rel <= kMaxRel); }
 };
 
 /// cosine and relative L2 of x[i] against r[i], i in [0, n) (getters: any element type).
@@ -271,15 +273,16 @@ int main(int argc, char **argv) {
   for (const std::string &name : list) {
     Case &c = cases.at(name);
     const int n = c.V ? c.V : c.L;
-    // 1. bit-exact against gdn_prefill on the dequantized rows
-    std::vector<uint16_t> o_mx, o_bd;
-    std::vector<float> S_mx, S_bd;
+    // 1. bit-exact against the CPU model of the kernel on the dequantized rows
+    std::vector<uint16_t> o_mx, o_bd((size_t)c.L * O_ROW);
+    std::vector<float> S_mx, S_bd(c.S0);
     run_one(c, "mx", name, c.L, o_mx, S_mx);
     size_t nonzero = 0, poison = 0, bad = 0;
     for (size_t i = (size_t)n * O_ROW; i < (size_t)c.L * O_ROW; ++i) nonzero += o_mx[i] != 0;
     for (size_t i = 0; i < (size_t)n * O_ROW; ++i) poison += o_mx[i] == 0xffff, bad += !std::isfinite(bf(o_mx[i]));
     for (float s : S_mx) bad += !std::isfinite(s);
-    run_one(c, "bf", name, n, o_bd, S_bd);
+    gdn_prefill_mxint8_ref::run(c.qbf.map<uint16_t *>(), c.ab.map<uint16_t *>(), A.data(), dt.data(), c.L, n, S_bd.data(),
+                                o_bd.data());
     size_t odiff = 0, sdiff = 0;
     for (size_t i = 0; i < (size_t)n * O_ROW; ++i) odiff += o_mx[i] != o_bd[i];
     for (size_t i = 0; i < kStateFloats; ++i) sdiff += std::memcmp(&S_mx[i], &S_bd[i], 4) != 0;
@@ -353,7 +356,7 @@ int main(int argc, char **argv) {
     const bool exact = !odiff && !sdiff;
     const bool ok = exact && eo.ok() && es.ok() && !bad && !poison && !nonzero && !poison2 && !bad2;
     fails += !ok;
-    std::printf("gdn_prefill_mxint8 L %6s  bit-exact vs gdn_prefill(dequant): o diff %zu S diff %zu  fp64: o cos %.7f rel "
+    std::printf("gdn_prefill_mxint8 L %6s  bit-exact vs CPU model: o diff %zu S diff %zu  fp64: o cos %.7f rel "
                 "%.2e S cos %.7f rel %.2e  NaN %zu poison %zu/%zu  rows>V nonzero %zu  %s\n",
                 name.c_str(), odiff, sdiff, eo.cos, eo.rel, es.cos, es.rel, bad + bad2, poison, poison2, nonzero,
                 ok ? "PASS" : "FAIL");

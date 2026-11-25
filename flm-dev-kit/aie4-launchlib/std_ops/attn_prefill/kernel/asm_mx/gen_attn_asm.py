@@ -64,6 +64,9 @@ ACC_GAP = 7      # last MMAC issue -> first read of an accumulator half
 SUM_EXP = 7      # vmul.f / vadd.f (cm half) -> vexp2.bf16, ring of 3 sum registers (window 6..8)
 EXP_ST = 2       # vexp2.bf16 -> vst, ring of 4 x registers (window 1..4)
 ZA_LOAD = 8      # last `vldb za[i0++], [p]` -> `vmov zb, za`
+EXP_LAG = 40  # bias MMAC of a row -> its exp read. HW: 30/35/37 fail, 40 bit-exact (NOTES)
+ST_LD = 4  # vst -> vldb of the same L1 line (8 and 2 gave the same hashes)
+L_MMAC_ROW = 36  # the first l MMAC issues with the exp of half 1 of this row
 
 
 class Kernel:
@@ -105,17 +108,17 @@ def half(r, h):
     return f"cma{'lh'[h]}{r}" if r < 32 else f"cmb{'lh'[h]}{r - 32}"
 
 
-def xhalf(r):  # the x register of row r: rows 2 m, 2 m + 1 are the halves of y(m % 4)
-    return f"x{2 * ((r // 2) % 4) + r % 2}"
+def xhalf(r, ring=4):  # the x register of row r: rows 2 m, 2 m + 1 are the halves of y(m % ring)
+    return f"x{2 * ((r // 2) % ring) + r % 2}"
 
 
-def mmac_step(k, T, cfg, xptr, xslot="a"):
-    """64 MMACs against the committed image; x pairs from L1 through the y0..y3 ring."""
+def mmac_step(k, T, cfg, xptr, xslot="a", ring=4):
+    """64 MMACs against the committed image; x pairs from L1 through the y0..y(ring - 1) ring."""
     k.op(T, "m", "vmov\tzb, za")
     for m in range(32):
-        k.op(T + 1 + 2 * m, xslot, f"vld{xslot}\ty{m % 4}, [{xptr}], #128")
+        k.op(T + 1 + 2 * m, xslot, f"vld{xslot}\ty{m % ring}, [{xptr}], #128")
     for r in range(64):
-        k.op(T + 6 + r, "v2", f"mmac.f\t{acc(r)}, {acc(r)}, {xhalf(r)}, zb, {cfg}")
+        k.op(T + 6 + r, "v2", f"mmac.f\t{acc(r)}, {acc(r)}, {xhalf(r, ring)}, zb, {cfg}")
 
 
 def save_regs(k, t, regs):
@@ -180,51 +183,62 @@ def mm_kernel(steps_gen, name="attn_mm", c0=-4, zlo=4, merge=False, qret=66):
 
 
 def exp_kernel():
+    """attn_exp: the bias step, P = 2^(c acc - 895) (the half 0 of all rows, then the half 1) and l += P . ones: the
+    stored P halves come back from L1 as 2 images (insert i = rows 2 i, 2 i + 1), MMAC into dma0 after its exp reads."""
     k = Kernel("attn_exp")
-    t = save_regs(k, -10, [("r10", 0), ("r11", 794)])
+    t = save_regs(k, -12, [("r9", 1), ("r10", 0), ("r11", 794)])
     k.op(t, "setup", "movs\ti0, #0")
     assert t <= -3
     # (1) bias step: image from L1, commit, 64 MMACs (accumulate)
     for i in range(32):
         k.op(i, "b", "vldb\tza[i0++], [p2], #128")
+    k.op(0, "s", "movs\tp5, p0")  # p5: the loads of the P images
     T = 31 + ZA_LOAD
-    mmac_step(k, T, "r10", "p1")
-    # (2) P = 2^(c acc - 895): one half row a cycle; half 0 of a row to [p0], half 1 to [p3]
-    E = T + 6 + 63 + ACC_GAP
-    YS, XE = ["y4", "y5", "y6"], ["x0", "x1", "x2", "x3"]
-    for r in range(64):
-        for h in range(2):
-            i = 2 * r + h
-            k.op(E + i, "v", f"vmul.f\t{YS[i % 3]}, {half(r, h)}, r0, r11")
-            k.op(E + i + SUM_EXP, "m", f"vexp2.bf16\t{XE[i % 4]}, {YS[i % 3]}")
-            k.op(E + i + SUM_EXP + EXP_ST, "s", f"vst\t{XE[i % 4]}, [{'p0' if h == 0 else 'p3'}], #64")
-    return k
+    mmac_step(k, T, "r10", "p1", ring=2)  # x ring y0, y1: the exp results (x4..x7) overlap the MMACs
+    k.op(T + 64, "a", "vlda\tx14, [p4], #128")  # ones; then p4 = l
+    # (2) the exp of row r starts after its own MMAC (T + 6 + r) + EXP_LAG, under the MMACs of the later rows
+    E = T + 6 + EXP_LAG
+    YS, XE = ["y4", "y5", "y6"], ["x4", "x5", "x6", "x7"]
+    busy, st, ins, tn = set(), {}, [], [E]
 
+    def stream(h):
+        for r in range(64):
+            t = tn[0]
+            while ("m", t + SUM_EXP) in busy or ("s", t + SUM_EXP + EXP_ST) in busy:
+                t += 1
+            i = len(st)
+            k.op(t, "v", f"vmul.f\t{YS[i % 3]}, {half(r, h)}, r0, r11")
+            k.op(t + SUM_EXP, "m", f"vexp2.bf16\t{XE[i % 4]}, {YS[i % 3]}")
+            k.op(t + SUM_EXP + EXP_ST, "s", f"vst\t{XE[i % 4]}, [{'p0' if h == 0 else 'p3'}], #64")
+            st[h, r], tn[0] = t + SUM_EXP + EXP_ST, t + 1
 
-def l_kernel():
-    """attn_l: l += P . ones: image h = the P half block [row][32 keys] from L1 (insert i = rows 2 i, 2 i + 1)."""
-    k = Kernel("attn_l")
-    t = save_regs(k, -10, [("r9", 1), ("r10", 0)])
-    k.op(t, "setup", "movs\ti0, #0")
-    assert t <= -3
-    for i in range(32):
-        k.op(i, "b", "vldb\tza[i0++], [p0], #128")
-    T1 = 31 + ZA_LOAD
-    k.op(T1 - 6, "a", "vlda\tx8, [p1], #128")  # ones; then p1 = l
-    k.op(T1, "m", "vmov\tzb, za")
-    k.op(T1 + 6, "v2", "mmac.f\tdma0, dma0, x8, zb, r9")
-    k.op(T1 + 1, "s", "movs\ti0, #0")
-    for i in range(32):
-        k.op(T1 + 4 + i, "b", "vldb\tza[i0++], [p0], #128")
-    T2 = T1 + 4 + 31 + ZA_LOAD
-    k.op(T2, "m", "vmov\tzb, za")
-    k.op(T2 + 6, "v2", "mmac.f\tdma0, dma0, x8, zb, r10")
-    k.op(T2, "a", "vlda\ty1, [p1], #128")
-    k.op(T2 + 1, "a", "vlda\ty2, [p1], #-128")
-    k.op(T2 + 6 + 2 * ACC_GAP, "v", "vadd.f\ty5, cmal0, y1, r10")
-    k.op(T2 + 7 + 2 * ACC_GAP, "v", "vadd.f\ty6, cmah0, y2, r10")
-    k.op(T2 + 6 + 2 * ACC_GAP + 10, "s", "vst\ty5, [p1], #128")
-    k.op(T2 + 7 + 2 * ACC_GAP + 10, "s", "vst\ty6, [p1], #128")
+    def image(lo, cmin=0):  # insert i: rows 2 i, 2 i + 1 of the half, ST_LD after their stores
+        h, t = len(ins), lo
+        for i in range(32):
+            t = max(t + 1, st[h, 2 * i + 1] + ST_LD) if i else max(lo, st[h, 1] + ST_LD)
+            k.op(t, "b", "vldb\tza[i0++], [p5], #128")
+        ins.append(t)
+        c = max(t + ZA_LOAD, cmin)
+        while "m" in k.ops.get(c, {}):
+            c += 1
+        k.op(c, "m", "vmov\tzb, za")
+        k.op(c + 6, "v2", f"mmac.f\tdma0, dma0, x14, zb, {'r9' if h == 0 else 'r10'}")
+        return c
+
+    k.op(T + 10, "s", "movs\ti0, #0")
+    stream(0)
+    c1 = image(T + 13, E + 64 + L_MMAC_ROW - 6)  # its MMAC while the exps read dmb (rows 32..): no dma0 write under dma reads
+    busy |= {("m", c1), ("s", ins[0] + 1)}
+    k.op(ins[0] + 1, "s", "movs\ti0, #0")
+    stream(1)
+    assert c1 + 6 > max(st[1, 0], st[0, 0])  # dma0 (row 0) read by its 2 exps before the l MMACs
+    c2 = image(max(c1 + 4, ins[0] + 4))
+    k.op(c2, "a", "vlda\ty0, [p4], #128")
+    k.op(c2 + 1, "a", "vlda\ty1, [p4], #-128")
+    k.op(c2 + 6 + 2 * ACC_GAP, "v", "vadd.f\ty4, cmal0, y0, r10")
+    k.op(c2 + 7 + 2 * ACC_GAP, "v", "vadd.f\ty5, cmah0, y1, r10")
+    k.op(c2 + 6 + 2 * ACC_GAP + 10, "s", "vst\ty4, [p4], #128")
+    k.op(c2 + 7 + 2 * ACC_GAP + 10, "s", "vst\ty5, [p4], #128")
     return k
 
 
@@ -380,7 +394,7 @@ def main():
     ap.add_argument("--gen", type=int, default=5, help="explicit MMAC steps of attn_mm (runtime steps >= gen - 1)")
     ap.add_argument("-o", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "attn_asm.s"))
     a = ap.parse_args()
-    txt = build(lambda: mm_kernel(a.gen, "attn_pv", merge=True), a.gen) + build(exp_kernel, None) + build(l_kernel, None) + hdr_text()
+    txt = build(lambda: mm_kernel(a.gen, "attn_pv", merge=True), a.gen) + build(exp_kernel, None) + hdr_text()
     with open(a.o, "w") as f:
         f.write("// Generated by gen_attn_asm.py. Do not edit.\n\t.text\n" + txt)
     print(f"-> {a.o}")

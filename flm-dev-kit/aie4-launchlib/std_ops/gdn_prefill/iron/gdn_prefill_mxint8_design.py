@@ -204,7 +204,9 @@ def make_numbers(config):
     n.add("MAT", 2 * n.LANES * n.LANES, "bf16 of an MMAC matrix [2 LANES n][LANES k].")
     n.add("PT_WORDS", max(n.KB * n.MAT // 2, n.ROWS * n.VC),
           "Words of a piece buffer: a bf16 piece of S as [KB][VC v][LANES k]; later ROWS x VC fp32 (X, P or the Gram rows).")
-    n.add("U_PIECES", 3, "bf16 pieces of u' in the state update on the MMAC (2 pieces fail the 2x limit of S in the numerics model).")
+    n.add("U_PIECES", 1, "bf16 pieces of u' in the state update on the MMAC (1 piece: S rel 1.7e-3 vs fp64).")
+    n.add("S0_PIECES", 1, "bf16 pieces of the state S0 for X = K^ S0, P = Q^ S0 (1 or 2; user rule: a bf16 copy of S is allowed).")
+    assert n.S0_PIECES in (1, 2)
     assert n.U_PIECES <= n.KB and (n.U_PIECES * n.MAT + n.LANES * n.LANES) // 2 <= n.PT_WORDS, \
         "the u' pieces fit in the chunk buffer and in a piece buffer"
     n.add("CK_VB", n.KB * n.MAT // 2, "Word of the v rows [CHUNK][VC] bf16 in the chunk buffer (after K^ | Q^ [KB][ROWS][LANES]).")

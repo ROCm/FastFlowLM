@@ -317,6 +317,12 @@ int main(int argc, char **argv) {
                 "x %d calls, min %.1f max %.1f; %zu tokens checked)  %.3f ns per (token x key)",
                 c.L, c.pos, last.rel, last.cosine, one.rel, last.bad, ok ? "PASS" : "FAIL", us[us.size() / 2], nreps, ncalls,
                 us.front(), us.back(), toks.size(), us[us.size() / 2] * 1000 / pairs(c.L, c.pos));
+    {  // FNV-1a of the whole output: before / after a kernel change that keeps the math (bit-exact check)
+      const uint16_t *out = c.out.map<uint16_t *>();
+      uint64_t hsh = 1469598103934665603ull;
+      for (size_t i = 0; i < (size_t)c.L * QD; ++i) hsh = (hsh ^ out[i]) * 1099511628211ull;
+      std::printf("  hash %016llx", (unsigned long long)hsh);
+    }
     std::printf("\n");
     // Where the error comes from: the output against the fp32 CPU result, the floor of the bf16 output rounding, and
     // the CPU model with P rounded to bf16 (no output rounding). excess = sqrt(error^2 - floor^2).

@@ -10,7 +10,7 @@
 // as dqmm: the core sigmoid is an approximation). Quality: y against the bf16 op's reference (bf16 x, Q4_K -> bf16 W).
 // Then one mixed runlist of all cases: its y must equal the single runs. All references are made before any NPU run.
 //
-//   test_dqmm_mxint8.exe --package DIR [--calls 20] [--set mx|img]
+//   test_dqmm_mxint8.exe --package DIR [--calls 20] [--set mx|img] [--cases K:L:N:glu,...]
 //
 //===----------------------------------------------------------------------===//
 
@@ -99,11 +99,15 @@ int main(int argc, char **argv) {
   std::string package;
   int calls = 20;
   std::string set = "mx";
+  std::string cases_arg; // --cases K:L:N:glu,... (overrides --set)
+  std::string prog = "mx"; // --prog mx | mxs: the program dqmm_mx or dqmm_mxs
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string o = argv[i];
     if (o == "--package") package = argv[i + 1];
     else if (o == "--calls") calls = std::atoi(argv[i + 1]);
     else if (o == "--set") set = argv[i + 1];
+    else if (o == "--cases") cases_arg = argv[i + 1];
+    else if (o == "--prog") prog = argv[i + 1];
   }
   if (!std::filesystem::exists(package + "/dqmm_mxint8/dqmm_mx")) {
     std::printf("skipped: no program dqmm_mx in the package\n");
@@ -124,7 +128,18 @@ int main(int argc, char **argv) {
                         {2048, 1, 512, false},    {512, 128, 2048, false},  {512, 64, 2048, false},  {4096, 100, 2048, false},
                         {4096, 64, 2048, false},  {1536, 192, 2048, false}, {2048, 256, 2048, false}, {2048, 64, 1024, true},
                         {2048, 1, 1024, true},    {2048, 200, 2304, true}};
-  const std::vector<Spec> &specs = set == "img" ? img : mx;
+  std::vector<Spec> given;
+  for (size_t at = 0; at < cases_arg.size();) {
+    size_t end = cases_arg.find(',', at);
+    if (end == std::string::npos) end = cases_arg.size();
+    Spec sp{};
+    int g = 0;
+    std::sscanf(cases_arg.substr(at, end - at).c_str(), "%d:%d:%d:%d", &sp.K, &sp.L, &sp.N, &g);
+    sp.glu = g != 0;
+    given.push_back(sp);
+    at = end + 1;
+  }
+  const std::vector<Spec> &specs = !given.empty() ? given : set == "img" ? img : mx;
   xrt::device device(0);
   npu_utils::npu_app_manager npu(device, package);
   const Bind bx{0, 0}, bw{1, 0}, by{2, 0};
@@ -132,10 +147,10 @@ int main(int argc, char **argv) {
   std::map<std::pair<int, int>, xrt::bo> weights;
   std::map<std::pair<int, int>, std::pair<std::vector<int8_t>, std::vector<uint8_t>>> wmx;
   for (const Spec &sp : specs) {
-    if (sp.K > dqmm_mx::X_K) continue;
+    if (sp.K > (prog == "mxs" ? dqmm_mxs::X_K : dqmm_mx::X_K)) continue;
     Case c;
     c.K = sp.K, c.L = sp.L, c.N = sp.N, c.glu = sp.glu;
-    c.rows = dqmm_mx::linear_rows(sp.K, sp.L, sp.glu);
+    c.rows = prog == "mxs" ? dqmm_mxs::linear_rows(sp.K, sp.L, sp.glu) : dqmm_mx::linear_rows(sp.K, sp.L, sp.glu);
     c.key = std::format("{}K{}_L{}_N{}", sp.glu ? "glu_" : "", sp.K, sp.L, sp.N);
     if (!weights.count({sp.K, sp.N})) {
       const size_t wb = q4kc::chunk_bytes(sp.N, sp.K);
@@ -175,11 +190,15 @@ int main(int argc, char **argv) {
   }
   std::vector<npu_utils::npu_app> mixed_apps;
   for (Case &c : cases) {
-    auto a = std::make_unique<dqmm_mx::linear_metadata>(c.K, c.L, c.N, c.glu, bx, bw, by);
+    std::unique_ptr<npu_utils::npu_metadata> a;
+    if (prog == "mxs") a = std::make_unique<dqmm_mxs::linear_metadata>(c.K, c.L, c.N, c.glu, bx, bw, by);
+    else a = std::make_unique<dqmm_mx::linear_metadata>(c.K, c.L, c.N, c.glu, bx, bw, by);
     a->rerun = true;
     const npu_utils::npu_app ia = npu.create_app(std::move(a));
     for (int i = 0; i <= calls; ++i) npu.runlist("one_" + c.key).add(ia, {c.x, c.w, c.y});
-    auto m = std::make_unique<dqmm_mx::linear_metadata>(c.K, c.L, c.N, c.glu, bx, bw, by);
+    std::unique_ptr<npu_utils::npu_metadata> m;
+    if (prog == "mxs") m = std::make_unique<dqmm_mxs::linear_metadata>(c.K, c.L, c.N, c.glu, bx, bw, by);
+    else m = std::make_unique<dqmm_mx::linear_metadata>(c.K, c.L, c.N, c.glu, bx, bw, by);
     m->rerun = true;
     mixed_apps.push_back(npu.create_app(std::move(m)));
   }
@@ -197,7 +216,16 @@ int main(int argc, char **argv) {
     std::memset(c.y.map<char *>(), 0xff, c.y.size()); // a timed run that writes nothing fails
     c.y.sync(XCL_BO_SYNC_BO_TO_DEVICE);
     std::vector<double> t;
-    for (int round = 0; round < 3; ++round) t.push_back(one.run_ms() * 1000 / one.size());
+    const char *re = std::getenv("DQMM_ROUNDS"); // test only: more timed runlist runs, all times printed
+    const int rounds = re && *re ? std::max(3, std::atoi(re)) : 3;
+    for (int round = 0; round < rounds; ++round) t.push_back(one.run_ms() * 1000 / one.size());
+    if (rounds > 3) {
+      std::vector<double> ts = t;
+      std::sort(ts.begin(), ts.end());
+      std::printf("times:");
+      for (double v : ts) std::printf(" %.0f", v);
+      std::printf("\n");
+    }
     c.y.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
     const uint16_t *y = c.y.map<uint16_t *>();
     size_t diff = 0, bad = 0;
