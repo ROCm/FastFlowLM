@@ -5,11 +5,13 @@
 	.p2align	5
 	.type	gdn_sub_asm,@function
 gdn_sub_asm:
+	nopa ; nops ; nopxm ; nopv ; nopv2
+	nopa ; nopxm
 	add	r16, r0, #0 ;	mov	r27, p6 ;	mova	r6, #2 ;	movs	p3, p1
 	mov	r28, p7 ;	mova	r24, #-1
-	movxm	m0, #8192 ;	mova	r17, #1 ;	movs	p5, p1
+	movxm	m0, #8192 ;	mova	r17, #2 ;	movs	p5, p1
 	mov	r26, r8 ;	paddb	[p1], m0 ;	lda	r0, [p5], #4
-	mova	r8, #794 ;	movs	p7, p1 ;	vldb	y0, [p0, #0]
+	mova	r8, #794 ;	movs	p7, p1 ;	vldb	y0, [p0, #0] ;	add	r20, r6, #0
 	mov	p6, p0 ;	lda	r2, [p5], #4 ;	vldb	y1, [p0, #128]
 	mov	p4, p0 ;	lda	r1, [p1], #4 ;	paddb	[p6], m0
 	movxm	dj0, #8320 ;	lda	r3, [p1], #4 ;	vldb	y2, [p6, #0]
@@ -29,14 +31,14 @@ gdn_sub_asm_loop:
 gdn_sub_asm_lend:
 	nop ;	nopa ;	nopb ;	nops ;	nopxm ;	vmac.f	y3, y3, y7, r3, r8 ;	nopv2
 	add	r16, r16, #-1 ;	padda	[p3], #256 ;	paddb	[p7], #256 ;	mov	p4, p0
-	vst	y0, [p2], #128 ;	add	r17, r17, #1 ;	mov	p5, p3
-	vmac.f	y2, y2, y0, r4, r8 ;	vst	y1, [p2], #128 ;	lda	r0, [p5], #4 ;	mov	p1, p7 ;	lshl	r20, r17, r24
+	vst	y0, [p2], #128 ;	add.nc	lc, r20, #0 ;	mov	p5, p3
+	vmac.f	y2, y2, y0, r4, r8 ;	vst	y1, [p2], #128 ;	lda	r0, [p5], #4 ;	mov	p1, p7 ;	add	r17, r17, #1
 	vmac.f	y3, y3, y1, r4, r8 ;	vldb	y0, [p2, #0] ;	lda	r2, [p5], #4 ;	jnz	r16, #gdn_sub_asm_loop
-	vldb	y1, [p2, #128] ;	vlda	y2, [p6, #256] ;	maxu	r20, r20, r6
-	vldb	y4, [p4], #128 ;	vlda	y3, [p6, #384]
+	vldb	y1, [p2, #128] ;	vlda	y2, [p6, #256] ;	lshl	r20, r17, r24
+	vldb	y4, [p4], #128 ;	vlda	y3, [p6, #384] ;	maxu	r20, r20, r6
 	vldb	y5, [p4], #128 ;	lda	r1, [p1], #4
 	vldb	y6, [p4], #128 ;	lda	r3, [p1], #4 ;	vst	y2, [p6], #128
-	vldb	y7, [p4], #128 ;	lda	r4, [p3, dj0] ;	vst	y3, [p6], #128 ;	add.nc	lc, r20, #0
+	vldb	y7, [p4], #128 ;	lda	r4, [p3, dj0] ;	vst	y3, [p6], #128
 	ret	lr
 	mov	r8, r26
 	mov	p6, r27

@@ -30,13 +30,13 @@ def trips(i):
 
 
 # p0 xp (u_j base), p1 cq walk, p2 u row, p3 ca row, p4 u_j walk, p5 ca walk, p6 o row, p7 cq row
-# r0 a, r1 m, r2 ab, r3 mb, r4 dq; r16 rows left, r17 row + 1, r20 trips; r24 -1, r6 2; dj0 DQOFF; m0 OOFF
+# r0 a, r1 m, r2 ab, r3 mb, r4 dq; r16 rows left, r17 row + 3, r20 trips of row + 2 (lc gets it in the next tail); r24 -1, r6 2; dj0 DQOFF; m0 OOFF
 SETUP = [  # cycles -13 .. -1
     {"alu": "add\tr16, r0, #0", "xm": "mov\tr27, p6", "a": "mova\tr6, #2", "s": "movs\tp3, p1"},
     {"xm": "mov\tr28, p7", "a": "mova\tr24, #-1"},
-    {"xm": f"movxm\tm0, #{OOFF}", "a": "mova\tr17, #1", "s": "movs\tp5, p1"},
+    {"xm": f"movxm\tm0, #{OOFF}", "a": "mova\tr17, #2", "s": "movs\tp5, p1"},
     {"xm": "mov\tr26, r8", "b": "paddb\t[p1], m0", "a": "lda\tr0, [p5], #4"},
-    {"a": "mova\tr8, #794", "s": "movs\tp7, p1", "b": "vldb\ty0, [p0, #0]"},
+    {"a": "mova\tr8, #794", "s": "movs\tp7, p1", "b": "vldb\ty0, [p0, #0]", "alu": "add\tr20, r6, #0"},
     {"xm": "mov\tp6, p0", "a": "lda\tr2, [p5], #4", "b": "vldb\ty1, [p0, #128]"},
     {"xm": "mov\tp4, p0", "a": "lda\tr1, [p1], #4", "b": "paddb\t[p6], m0"},
     {"xm": f"movxm\tdj0, #{DQOFF}", "a": "lda\tr3, [p1], #4", "b": "vldb\ty2, [p6, #0]"},
@@ -57,18 +57,18 @@ BODY = [  # trip of j, j + 1: a0 a1 = u_j (y4 y5), b0 b1 = u_j+1 (y6 y7)
     {"v": "vmac.f\ty3, y3, y7, r3, r8"},
 ]
 TAIL = [  # row i ends, row i + 1 starts (the jump has 5 delay slots: bundles 4 .. 8)
+    # lc is written before the jump (not in a delay slot): the trace walker needs the LC frame before the atom
     {"alu": "add\tr16, r16, #-1", "a": "padda\t[p3], #256", "b": "paddb\t[p7], #256", "xm": "mov\tp4, p0"},
-    {"s": "vst\ty0, [p2], #128", "alu": "add\tr17, r17, #1", "xm": "mov\tp5, p3"},
+    {"s": "vst\ty0, [p2], #128", "alu": "add.nc\tlc, r20, #0", "xm": "mov\tp5, p3"},
     {"v": "vmac.f\ty2, y2, y0, r4, r8", "s": "vst\ty1, [p2], #128", "a": "lda\tr0, [p5], #4",
-     "xm": "mov\tp1, p7", "alu": "lshl\tr20, r17, r24"},
+     "xm": "mov\tp1, p7", "alu": "add\tr17, r17, #1"},
     {"v": "vmac.f\ty3, y3, y1, r4, r8", "b": "vldb\ty0, [p2, #0]", "a": "lda\tr2, [p5], #4",
      "c": f"jnz\tr16, #{NM}_loop"},
-    {"b": "vldb\ty1, [p2, #128]", "a": "vlda\ty2, [p6, #256]", "alu": "maxu\tr20, r20, r6"},
-    {"b": "vldb\ty4, [p4], #128", "a": "vlda\ty3, [p6, #384]"},
+    {"b": "vldb\ty1, [p2, #128]", "a": "vlda\ty2, [p6, #256]", "alu": "lshl\tr20, r17, r24"},
+    {"b": "vldb\ty4, [p4], #128", "a": "vlda\ty3, [p6, #384]", "alu": "maxu\tr20, r20, r6"},
     {"b": "vldb\ty5, [p4], #128", "a": "lda\tr1, [p1], #4"},
     {"b": "vldb\ty6, [p4], #128", "a": "lda\tr3, [p1], #4", "s": "vst\ty2, [p6], #128"},
-    {"b": "vldb\ty7, [p4], #128", "a": "lda\tr4, [p3, dj0]", "s": "vst\ty3, [p6], #128",
-     "alu": "add.nc\tlc, r20, #0"},
+    {"b": "vldb\ty7, [p4], #128", "a": "lda\tr4, [p3, dj0]", "s": "vst\ty3, [p6], #128"},
 ]
 JNZ = 3
 EXIT = [{"c": "ret\tlr"}, {"xm": "mov\tr8, r26"}, {"xm": "mov\tp6, r27"}, {"xm": "mov\tp7, r28"}, {}, {}]

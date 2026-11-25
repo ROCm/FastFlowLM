@@ -89,11 +89,14 @@ inline void sequence(npu_utils::npu_sequence &seq, int L, int ab_row, Bind qkv, 
          ab.at((size_t)row0 * ab_row * 2), ab_w, S, o.at((size_t)row0 * O_ROW_WORDS * 4));
 }
 
-/// sequence as an app's op (program gdn_prefill_mxint8/gdn_prefill_mxint8): the entry point for each L >= 1. `rerun` can be true.
+/// sequence as an app's op (program gdn_prefill_mxint8/gdn_prefill_mxint8): the entry point for each L >= 1.
+/// `rerun` is true: each launch is the same sequence (decision 19; the test chains reruns bit-exact).
 struct metadata : npu_utils::npu_metadata {
   metadata(int L, int ab_row, Bind qkv, Bind ab, Bind ab_w, Bind S, Bind o)
       : npu_metadata("gdn_prefill_mxint8/gdn_prefill_mxint8", seq_gen), L(L), ab_row(ab_row), qkv(qkv), ab(ab), ab_w(ab_w), S(S),
-        o(o) {}
+        o(o) {
+    rerun = true;
+  }
   int L, ab_row;
   Bind qkv, ab, ab_w, S, o;
   static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {

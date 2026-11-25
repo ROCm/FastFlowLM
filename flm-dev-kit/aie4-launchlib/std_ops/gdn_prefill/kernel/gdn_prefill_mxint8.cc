@@ -61,7 +61,7 @@ inline __attribute__((always_inline)) vh to_h(vf x) {
 
 // AIE4 has no accurate vector exp or log: 2^t from mul and add, ln(1 + e) as a series (as the old token-serial kernel).
 /// 2^t for t in [-126, 126] (clamped; relative error 2e-7).
-__attribute__((noinline, minsize)) vf exp2_c(vf t) {
+__attribute__((noinline)) vf exp2_c(vf t) {
   constexpr float ROUND = 12582912.0f; // 1.5 2^23
   t = aie::min(aie::max(t, -126.0f), 126.0f);
   const vf m = aie::add(t, ROUND);
@@ -100,23 +100,20 @@ __attribute__((noinline, minsize)) void gates(float A, float dt_bias, int n, flo
     p = aie::mac(accf(aie::broadcast<float, LANES>(c)), p.to_vector<float>(), s2);
   const vf ln1p = aie::mul(aie::mul(p.to_vector<float>(), s).to_vector<float>(), 2.0f).to_vector<float>();
   const vf softplus = aie::add(aie::max(x, 0.0f), ln1p);
-  aie::store_v(scr + SCR_DECAY, exp2_c(aie::mul(softplus, A * LOG2E).to_vector<float>()));
+  // the lanes t >= n (null tokens): decay 1, beta 0
+  const aie::mask<LANES> valid = aie::mask<LANES>::from_uint32(n >= LANES ? ~0u : (1u << n) - 1);
+  const vf one = aie::broadcast<float, LANES>(1.0f);
+  aie::store_v(scr + SCR_DECAY, aie::select(one, exp2_c(aie::mul(softplus, A * LOG2E).to_vector<float>()), valid));
 
   const vf b = aie::load_v<LANES>(scr + SCR_B);
   const vf eb = exp2_c(aie::mul(aie::min(b, aie::neg(b)), LOG2E).to_vector<float>());
   const vf r = recip_1_2(aie::add(eb, 1.0f));
-  aie::store_v(scr + SCR_BETA, aie::select(r, aie::mul(eb, r).to_vector<float>(), aie::lt(b, 0.0f)));
+  const vf bt = aie::select(r, aie::mul(eb, r).to_vector<float>(), aie::lt(b, 0.0f));
+  aie::store_v(scr + SCR_BETA, aie::select(aie::zeros<float, LANES>(), bt, valid));
 
-  // scalar loops, not unrolled (program memory)
   float *d = scr + SCR_DECAY, *beta = scr + SCR_BETA;
-#pragma clang loop unroll(disable) vectorize(disable)
-  for (int t = n; t < CHUNK; t++) {
-    d[t] = 1.0f;
-    beta[t] = 0.0f;
-  }
   // G (prefix products) and R (suffix products past the token) in log2(CHUNK) vector steps: lane t takes the lane
   // st below (G) or above (R); the lanes past the end take 1.
-  const vf one = aie::broadcast<float, LANES>(1.0f);
   vf gp = aie::load_v<LANES>(d);
   vf rs = aie::shuffle_down_fill(gp, one, 1);
 #pragma clang loop unroll(disable)
@@ -307,6 +304,10 @@ __attribute__((noinline)) void transpose(const bf16 *restrict a, const bf16 *res
   }
 }
 
+// Hand asm (asm/gen_pieces_asm.py): the k loop of make_pieces for S0_PIECES 1, 4 cycles a k (the shuffle bound)
+extern "C" void gdn_pieces_asm(const float *sl, const float *sh, bf16 *d, int n);
+static_assert(MAT == 2048 && LANES == 32, "gdn_pieces_asm sizes");
+
 /// The 2 bf16 pieces of the state (lo: v 0 .. LANES - 1, hi: the next LANES v; [DK k][LANES v] fp32 each) as MMAC
 /// matrices: pt0 (hi piece), pt1 (lo piece) = [KB][VC v][LANES k]. nat: room for 4 matrices. S0_PIECES 1: pt0 only.
 __attribute__((noinline)) void make_pieces(const float *restrict lo, const float *restrict hi, bf16 *restrict nat,
@@ -317,6 +318,9 @@ __attribute__((noinline)) void make_pieces(const float *restrict lo, const float
     // odd hi, even lo, odd lo: one matrix each); the transposes then give 2 v rows a store. Walking pointers.
     const float *sl = lo + h * 2 * LANES * LANES, *sh = hi + h * 2 * LANES * LANES;
     bf16 *d = nat;
+    if constexpr (S0_PIECES == 1)
+      gdn_pieces_asm(sl, sh, d, 2 * LANES);
+    else
 #pragma clang loop min_iteration_count(2 * LANES)
     for (int k = 0; k < 2 * LANES; k++) {
       const auto [e, o] = aie::interleave_unzip(aie::load_v<LANES>(sl), aie::load_v<LANES>(sh), 1);
@@ -493,10 +497,16 @@ __attribute__((noinline)) void o_chunk(int32_t *restrict out, const float *restr
 /// Slot j of the unit state: the words [S_SLOT_STEP j, S_SLOT_STEP j + OUT_WORDS) of lo | hi.
 __attribute__((noinline)) void copy_slot(int32_t *restrict dst, const float *restrict lo, const float *restrict hi, int j) {
   static_assert(OUT_WORDS % LANES == 0 && S_SLOT_STEP % LANES == 0 && S_HALF_WORDS % LANES == 0);
-  int g = j * S_SLOT_STEP;
-#pragma clang loop min_iteration_count(OUT_WORDS / LANES)
-  for (int w = 0; w < OUT_WORDS; w += LANES, g += LANES)
-    aie::store_v((float *)dst + w, aie::load_v<LANES>(g < S_HALF_WORDS ? lo + g : hi + (g - S_HALF_WORDS)));
+  // the vectors from lo, then those from hi (one slot crosses): two plain copy loops, no select a vector
+  const int g = j * S_SLOT_STEP, nv = OUT_WORDS / LANES;
+  const int nlo = g >= S_HALF_WORDS ? 0 : (S_HALF_WORDS - g) / LANES < nv ? (S_HALF_WORDS - g) / LANES : nv;
+  float *d = (float *)dst;
+  const float *s = lo + (nlo ? g : 0);
+  for (int w = 0; w < nlo; w++, s += LANES, d += LANES)
+    aie::store_v(d, aie::load_v<LANES>(s));
+  s = hi + (nlo < nv ? g + nlo * LANES - S_HALF_WORDS : 0);
+  for (int w = nlo; w < nv; w++, s += LANES, d += LANES)
+    aie::store_v(d, aie::load_v<LANES>(s));
 }
 
 /// The locks of the kernel (lock values for the lock intrinsics).

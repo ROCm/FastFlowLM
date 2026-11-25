@@ -267,7 +267,7 @@ def make_numbers(config):
     n.add("SHIM_BD_OUT", 2, "Shim BD of the o blocks of round 0 on S2MM SHIM_S2MM_OUT; its state is + 1, round j: + 2 j.")
     assert n.SHIM_BD_OUT + 2 * n.NR_MAX <= n.SHIM_BD_QK_PRE, "the o and state BDs of all rounds fit in BDs 2 .. 13 (15 is the trace's)"
     # make trace
-    n.add("TRACE_L", 128, "L of the traced call (host/trace_gdn_prefill_mxint8.cpp).")
+    n.add("TRACE_L", int(os.environ.get("TRACE_L", 128)), "L of the traced call (host/trace_gdn_prefill_mxint8.cpp; env TRACE_L).")
     return n
 
 
