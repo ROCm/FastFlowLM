@@ -31,6 +31,10 @@
 
 #include "qk_norm_rope_mx_params.hpp"
 
+/// Step 3 of norm_rope for a q row (heads = 2 pairs): kernel/asm/qn_heads.s (made by gen_qn_asm.py for these sizes).
+extern "C" void qn_heads_asm(bfloat16 *x, const bfloat16 *w, int8_t *mx, const float *inv, const bfloat16 *cs,
+                             int32_t pairs);
+
 namespace qk_norm_rope_mx {
 
 using bf16 = bfloat16;
@@ -42,6 +46,9 @@ using vf16 = aie::vector<float, MAX_HEADS>;
 constexpr int32_t RSQRT_MAGIC = 0x5f3759df;
 constexpr int RSQRT_STEPS = 2;
 constexpr int STEPS = HEAD_DIM / VEC; // vectors in a head
+
+// The asm step 3 of a q row needs these sizes and at least 3 head pairs.
+constexpr bool QN_ASM = HEAD_DIM == 256 && ROPE_DIM == 64 && VEC == 32 && Q_HEADS % 2 == 0 && Q_HEADS >= 6;
 
 // The shim BD address: bits 24:0 of BD word 0 are the high address bits.
 constexpr uint32_t BD_ADDR_HIGH_MASK = 0x1FFFFFFu;
@@ -121,6 +128,10 @@ __attribute__((noinline)) void norm_rope(bf16 *restrict x, const bf16 *restrict 
   //    head h do not alias the loads of head h + 1.
   // the q call passes heads = Q_HEADS = HPR (any head count up to MAX_HEADS), the k call HPR = 1
   static_assert(HPR == 1 || HPR == Q_HEADS, "all the heads of a q row share a rope row, or each k row has its own");
+  if constexpr (HPR != 1 && QN_ASM) {
+    qn_heads_asm(x, w, mx, inv, cs, Q_HEADS / 2);
+    return;
+  }
   constexpr int CS_STEP = HPR == 1 ? ROPE_DIM : 0;
   v64mxint8_ebs32_unaligned *pm = (v64mxint8_ebs32_unaligned *)mx;
   fifo_state_t fs;
