@@ -430,26 +430,20 @@ __attribute__((noinline)) void u_pieces(const float *restrict u, const float *re
   }
 }
 
-/// LANES state rows k (an accumulator = lo row | hi row = the VC lanes) += sum over the U_PIECES matrices
-/// m + p MAT ([VC v][CHUNK t]) of the K^T rows kt + i ROW ([CHUNK t] each) against them.
+/// LANES state rows k (an accumulator = lo row | hi row = the VC lanes) += the K^T rows kt + i ROW ([CHUNK t] each)
+/// against the u' matrix m ([VC v][CHUNK t], 1 bf16 piece: proposal decision 7).
 __attribute__((noinline)) void upd_rows(float *restrict lo, float *restrict hi, const bf16 *restrict kt,
-                                        const bf16 *restrict m, int zero) {
+                                        const bf16 *restrict m) {
+  static_assert(U_PIECES == 1, "upd_rows is single-piece");
   v64accfloat acc[LANES];
 #pragma unroll
   for (int i = 0; i < LANES; i++)
     acc[i] = concat(*(const v32accfloat *)(lo + i * LANES), *(const v32accfloat *)(hi + i * LANES));
-  load_staging((v64bfloat16 *)m); // the next piece is staged under the MMACs of this one (the last trip: piece 0, not used)
-#pragma clang loop unroll(disable)
-  for (int p = 0; p < U_PIECES; p++) {
-    staging_to_matrix_m32x64bfloat16();
-    load_staging((v64bfloat16 *)(m + (p + 1 < U_PIECES ? p + 1 : 0) * MAT));
-    // The vecs are the same for each piece. zero (= 0, not known here) makes Peano load them again each trip: else
-    // it keeps the 32 vecs on the stack (1.1 KB more code). A volatile pointer did the same but blocks the overlap.
-    const bf16 *x = kt + p * zero;
+  load_staging((v64bfloat16 *)m);
+  staging_to_matrix_m32x64bfloat16();
 #pragma unroll
-    for (int i = 0; i < LANES; i++)
-      acc[i] = mac_conf(*(const v32bfloat16 *)(x + i * ROW), acc[i], 0);
-  }
+  for (int i = 0; i < LANES; i++)
+    acc[i] = mac_conf(*(const v32bfloat16 *)(kt + i * ROW), acc[i], 0);
 #pragma unroll
   for (int i = 0; i < LANES; i++) {
     *(v32accfloat *)(lo + i * LANES) = extract_v32accfloat(acc[i], 0);
@@ -471,29 +465,38 @@ __attribute__((noinline)) void update(float *restrict lo, float *restrict hi, bf
   scale_half(hi, hi, scr[SCR_G + CHUNK - 1]);
 #pragma clang loop unroll(disable)
   for (int b = 0; b < KB; b++)
-    upd_rows(lo + b * LANES * LANES, hi + b * LANES * LANES, kt + b / 2 * MAT + b % 2 * LANES, gm, 0);
+    upd_rows(lo + b * LANES * LANES, hi + b * LANES * LANES, kt + b / 2 * MAT + b % 2 * LANES, gm);
 }
 
-/// T rows of o (fp32) to an output block (bf16).
-__attribute__((noinline)) void o_block(bf16 *restrict out, const float *restrict o) {
-#pragma clang loop min_iteration_count(T)
-  for (int t = 0; t < T; t++) {
-    aie::store_v(out + t * VC, to_h(aie::load_v<LANES>(o + t * VC)));
-    aie::store_v(out + t * VC + LANES, to_h(aie::load_v<LANES>(o + t * VC + LANES)));
+/// CHUNK rows of o (fp32, VC apart; step 0: row o again) to an output slot: [CHUNK][VC / 32 MX36 units], by the
+/// conversion of the store FIFO (each push: 64 values = 2 units of [E][8 int8] x 4).
+__attribute__((noinline)) void o_chunk(int32_t *restrict out, const float *restrict o, int step) {
+  static_assert(VC == 64 && OUT_WORDS * 4 == CHUNK * 2 * MX36_BYTES);
+  v64mxint8_ebs32_unaligned *p = (v64mxint8_ebs32_unaligned *)out;
+  fifo_state_t fs;
+  fifo_st_reset(fs);
+#pragma clang loop min_iteration_count(CHUNK / 4)
+  for (int t = 0; t < CHUNK; t += 4) { // 4 rows a trip: the loads and converts overlap
+    const v64accfloat a0 = concat(*(const v32accfloat *)o, *(const v32accfloat *)(o + LANES));
+    const v64accfloat a1 = concat(*(const v32accfloat *)(o + step), *(const v32accfloat *)(o + step + LANES));
+    const v64accfloat a2 = concat(*(const v32accfloat *)(o + 2 * step), *(const v32accfloat *)(o + 2 * step + LANES));
+    const v64accfloat a3 = concat(*(const v32accfloat *)(o + 3 * step), *(const v32accfloat *)(o + 3 * step + LANES));
+    fifo_st_push_conv_v64mxint8_ebs32(p, a0, fs);
+    fifo_st_push_conv_v64mxint8_ebs32(p, a1, fs);
+    fifo_st_push_conv_v64mxint8_ebs32(p, a2, fs);
+    fifo_st_push_conv_v64mxint8_ebs32(p, a3, fs);
+    o += 4 * step;
   }
+  fifo_st_flush(p, fs);
 }
 
-/// dst = src, OUT_WORDS fp32.
-__attribute__((noinline)) void copy_slot(float *restrict dst, const float *restrict src) {
-  static_assert(OUT_WORDS % (4 * LANES) == 0);
-#pragma clang loop min_iteration_count(OUT_WORDS / LANES / 4)
-  for (int w = 0; w < OUT_WORDS; w += 4 * LANES) {
-    vf v[4];
-#pragma unroll
-    for (int j = 0; j < 4; j++) v[j] = aie::load_v<LANES>(src + w + j * LANES);
-#pragma unroll
-    for (int j = 0; j < 4; j++) aie::store_v(dst + w + j * LANES, v[j]);
-  }
+/// Slot j of the unit state: the words [S_SLOT_STEP j, S_SLOT_STEP j + OUT_WORDS) of lo | hi.
+__attribute__((noinline)) void copy_slot(int32_t *restrict dst, const float *restrict lo, const float *restrict hi, int j) {
+  static_assert(OUT_WORDS % LANES == 0 && S_SLOT_STEP % LANES == 0 && S_HALF_WORDS % LANES == 0);
+  int g = j * S_SLOT_STEP;
+#pragma clang loop min_iteration_count(OUT_WORDS / LANES)
+  for (int w = 0; w < OUT_WORDS; w += LANES, g += LANES)
+    aie::store_v((float *)dst + w, aie::load_v<LANES>(g < S_HALF_WORDS ? lo + g : hi + (g - S_HALF_WORDS)));
 }
 
 /// The locks of the kernel (lock values for the lock intrinsics).
@@ -505,13 +508,13 @@ struct Locks {
 struct Bufs {
   float *lo, *hi;
   uint8_t *in;
-  bf16 *out[2];
+  int32_t *out[2];
   bf16 *pt0, *pt1, *ck, *tq;
   float *scr;
   int32_t *pp;
   const Locks &lk;
 
-  bf16 *out_get() const {
+  int32_t *out_get() const {
     acquire_greater_equal(out[pp[PP_IDX_OUT]], lk.out_prod, 1);
     return out[pp[PP_IDX_OUT]];
   }
@@ -579,19 +582,16 @@ __attribute__((minsize)) void prefill(const Bufs &bf, int L, int nr, int head0, 
         coef_rows(gm, onehot, scr, n);
         gdn_sub_asm(xp, gm, n);
       }
-#pragma clang loop unroll(disable)
-      for (int i = 0; i < nb; i++) {
-        o_block(bf.out_get(), n ? xp + (CHUNK + i * T) * VC : (const float *)kq);
-        bf.out_put();
-      }
+      o_chunk(bf.out_get(), n ? xp + CHUNK * VC : (const float *)kq, n ? VC : 0); // rows past n: 0
+      bf.out_put();
       if (n)
         update(bf.lo, bf.hi, kq, xp, bf.pt1, onehot, scr);
     }
 
-    // The state out: the low half, then the high half, one slot at a time.
+    // The state out: S_SLOTS overlapping slots of lo | hi.
 #pragma clang loop unroll(disable)
-    for (int i = 0; i < 2 * S_HALF_WORDS; i += OUT_WORDS) {
-      copy_slot((float *)bf.out_get(), i < S_HALF_WORDS ? bf.lo + i : bf.hi + (i - S_HALF_WORDS));
+    for (int i = 0; i < S_SLOTS; i++) {
+      copy_slot(bf.out_get(), bf.lo, bf.hi, i);
       bf.out_put();
     }
     release(bf.lo, bf.lk.s_prod, 2);
@@ -628,7 +628,7 @@ __attribute__((noinline)) static void trace_sync0() { event0(); }
 __attribute__((noinline)) static void trace_sync1() { event1(); }
 
 /// One launch of a core: rtp[RTP_IDX_L] tokens on nr units.
-extern "C" __attribute__((minsize)) void gdn_prefill_mxint8_core(float *slo, float *shi, uint8_t *in0, bfloat16 *out0, bfloat16 *out1,
+extern "C" __attribute__((minsize)) void gdn_prefill_mxint8_core(float *slo, float *shi, uint8_t *in0, int32_t *out0, int32_t *out1,
                                        bfloat16 *pt0, bfloat16 *pt1, bfloat16 *ck, bfloat16 *tq,
                                        float *scr, const int32_t *rtp,
                                        int32_t *pp, int32_t nr, int32_t head0, int32_t vcol, int32_t s_prod,

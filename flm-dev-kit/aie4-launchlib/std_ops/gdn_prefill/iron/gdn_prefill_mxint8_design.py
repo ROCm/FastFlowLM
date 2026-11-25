@@ -38,7 +38,7 @@ Per column:
   DDR qkv, ab, ab_w --shim MM2S 1, 2, 3--> mem S2MM 1, 4, 5 (2 slots each)
          --mem MM2S 5 (a q|k, v, ab block in turn)--> each core S2MM 1
                           (2 input slots of IN_WORDS)
-  core r MM2S 0 --> for each unit: the o blocks, then S_SLOTS state slots
+  core r MM2S 0 --> for each unit: the o chunks (MX36), then S_SLOTS state slots
                 --> mem S2MM MT_S2MM_OUT[r] (2 slots)
   mem MM2S MT_MM2S_OUT --> the slots of the 4 cores in turn
                            --> shim S2MM SHIM_S2MM_OUT (one channel for the output: it is
@@ -169,7 +169,10 @@ def make_numbers(config):
     n.add("QKV_ROW_WORDS", (2 * n.QK_HEADS * n.QH_BYTES + n.V_HEADS * n.VH_BYTES) // 4, "Words of a qkv row (MXINT8).")
     n.add("QKV_K_OFF", n.QK_HEADS * n.QH_BYTES // 4, "Word of k in a qkv row.")
     n.add("QKV_V_OFF", 2 * n.QK_HEADS * n.QH_BYTES // 4, "Word of v in a qkv row.")
-    n.add("O_ROW_WORDS", n.V_HEADS * n.DV // 2, "Words of an o row.")
+    # o row in MX36 (the rms_gated_mxint8 input): V_HEADS DV / 32 units of 36 B, each [E][8 int8] x 4 (the same E)
+    n.add("MX36_BYTES", 36, "Bytes of an MX36 unit (32 values).")
+    n.add("O_ROW_WORDS", n.V_HEADS * n.DV // n.MX_BLOCK * n.MX36_BYTES // 4, "Words of an o row (MX36).")
+    n.add("O_UNIT_WORDS", n.VC // n.MX_BLOCK * n.MX36_BYTES // 4, "Words of the VC o values of a unit in a row (MX36).")
     n.add("AB_ROW_WORDS", n.V_HEADS, "Words of an ab row: a [V_HEADS] | b [V_HEADS] bf16.")
     # An input block of a round: q|k [T][q | k][QK_ROUND][DK], v [T][HEAD_STEP][DV] MXINT8, ab [T][2 V_HEADS] bf16
     n.add("QK_TOK_BYTES", 2 * n.QK_ROUND * n.QH_BYTES, "Bytes of a q|k token of an input block (MXINT8).")
@@ -188,10 +191,12 @@ def make_numbers(config):
     n.add("ABW_WORDS", n.D + 16, "Words of an ab_w record.")
     n.add("PRE_STRIDE", n.ABW_WORDS - n.ABW_A, "Words of a head in the ab part of the pre block.")
     assert n.V_HEADS * n.PRE_STRIDE == n.AB_WORDS, "the A, dt_bias of all the heads fill one ab part"
-    # Output slot: T o rows of a unit (bf16), or 1 / S_SLOTS of a unit state
-    n.add("OUT_WORDS", n.T * n.VC // 2, "Words of an output slot.")
-    n.add("S_SLOTS", n.S_WORDS // n.OUT_WORDS, "Output slots of a unit state.")
-    assert n.S_HALF_WORDS % n.OUT_WORDS == 0
+    # Output slot: CHUNK o rows of a unit (MX36), or a part of a unit state: slot j holds the state words
+    # [S_SLOT_STEP j, S_SLOT_STEP j + OUT_WORDS); the slots overlap (the same words twice: the order of the writes is free)
+    n.add("OUT_WORDS", n.CHUNK * n.O_UNIT_WORDS, "Words of an output slot.")
+    n.add("S_SLOTS", -(-(n.S_WORDS - n.OUT_WORDS) // n.OUT_WORDS) + 1, "Output slots of a unit state.")
+    n.add("S_SLOT_STEP", (n.S_WORDS - n.OUT_WORDS) // (n.S_SLOTS - 1) // 32 * 32, "Words from a state slot to the next.")
+    assert n.OUT_WORDS % 32 == 0 and (n.S_SLOTS - 1) * n.S_SLOT_STEP + n.OUT_WORDS == n.S_WORDS, "state slots cover the unit"
     # The kernel is tuned for DK 128, DV 128, CHUNK 32 (the L1 budget and the MMAC tile fix these sizes).
     # The head counts (V_HEADS even, QK_HEADS = V_HEADS / GROUP) are general.
     if n.CHUNK != n.LANES or n.CHUNK != 2 * n.T:
@@ -445,6 +450,7 @@ def design(n, trace_size=0):
         L = n.TRACE_L
         nblk = (L + n.T - 1) // n.T
         Lp = nblk * n.T
+        nchunk = (L + n.CHUNK - 1) // n.CHUNK
         ab_row_words = n.AB_ROW_WORDS
         names = {}
         for c in range(n.COLS):
@@ -458,7 +464,7 @@ def design(n, trace_size=0):
 
         @runtime_sequence(vector(Lp * n.QKV_ROW_WORDS, np.int32), vector(Lp * ab_row_words, np.int32),
                           vector(n.V_HEADS * n.ABW_WORDS, np.int32), vector(n.V_HEADS * 2 * n.S_WORDS, np.int32),
-                          vector(Lp * n.O_ROW_WORDS, np.int32))
+                          vector(nchunk * n.CHUNK * n.O_ROW_WORDS, np.int32))
         def sequence(qkv, ab, ab_w, S, o):
             def nd(key, c, bd, mem, offset, sizes, strides, token=False):
                 """One shim BD: sizes / strides [d3, d2, d1, d0] (the 5-entry form: repeat 1 in front), in words."""
@@ -479,10 +485,10 @@ def design(n, trace_size=0):
                 nd("ab", c, n.SHIM_BD_AB, ab, 0, [1, nr, Lp, n.AB_ROW_WORDS], [0, 0, ab_row_words, 1])
                 for j in range(nr):
                     bd, m = n.SHIM_BD_OUT + 2 * j, m0 + j
-                    nd("o", c, bd, o, m * n.HEAD_STEP * n.DV // 2, [nblk, n.CORES, n.T, n.VC // 2],
-                       [n.T * n.O_ROW_WORDS, n.VC // 2, n.O_ROW_WORDS, 1])
+                    nd("o", c, bd, o, m * n.CORES * n.O_UNIT_WORDS, [nchunk, n.CORES, n.CHUNK, n.O_UNIT_WORDS],
+                       [n.CHUNK * n.O_ROW_WORDS, n.O_UNIT_WORDS, n.O_ROW_WORDS, 1])
                     nd("o", c, bd + 1, S, n.CORES * m * n.S_WORDS, [1, n.S_SLOTS, n.CORES, n.OUT_WORDS],
-                       [0, n.OUT_WORDS, n.S_WORDS, 1])
+                       [0, n.S_SLOT_STEP, n.S_WORDS, 1])
             for c in range(n.COLS):
                 for r in range(n.CORES):
                     npu_rtp_write(core_name(n.RTP_BUF_NAME, c, r), n.RTP_IDX_L, L)

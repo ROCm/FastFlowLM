@@ -1,22 +1,22 @@
-//===- test_gdn_prefill_mxint8.cpp - gdn_prefill_mxint8 against gdn_prefill and the CPU -*- C++ -*-===//
+//===- test_gdn_prefill_mxint8.cpp - gdn_prefill_mxint8 against an fp32 CPU reference and gdn_prefill -*- C++ -*-===//
 //
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
-// gdn_prefill_mxint8 is gdn_prefill with q, k, v in MXINT8 (the conv1d_mxint8 output). The kernel makes bf16 q, k, v
-// from the blocks by the identity MX MMAC (exact) and then runs the chunk math of gdn_prefill (U_PIECES bf16 pieces of
-// U', a Newton 1 / sqrt). For each case (an L, or LvV: L rows of which V are valid, word ABW_VALID of ab_w):
-//   1. bit-exact: o (the valid rows) and S of gdn_prefill_mxint8 on the MXINT8 rows == the bits of the CPU model of the
-//      kernel (gdn_prefill_mxint8_ref.hpp) on the dequantized rows (common/mxint8_ref.hpp: dequantize; the test stops if
-//      a row has a case where the identity MMAC is not exact: an exponent gap > 144 in an MMAC vec, or a denormal value);
-//   2. the gate of gdn_prefill: against the fp64 recurrence on the dequantized rows, cosine >= 0.99999 and rel L2 <= 1e-3
-//      for o and S; LvV: o rows V .. L - 1 are zeros;
-//   3. quality (printed): against gdn_prefill on the bf16 rows before the quantization (the same fp32 conv output):
-//      cosine and rel L2 of o and S, and rel L2 of o by chunk of 32 tokens (first, middle, last, largest);
-//   4. time A/B: one runlist of 1 cold + N reruns (--calls, at most 20 above 2048 tokens) for each op, --reps rounds in
-//      turn, the median; the o of the timed list is poisoned first and must be finite and not poison after.
+// gdn_prefill_mxint8 is gdn_prefill with q, k, v in MXINT8 (the conv1d_mxint8 output, 33 B blocks) and o in MX36
+// ([L][H DV / 32][36]: E, then 4 x (E, 8 int8)). The kernel makes bf16 q, k, v from the blocks by the identity MX MMAC
+// (exact), runs the chunk math of gdn_prefill and converts o with the MX conversion of the output FIFO. Cases: L, LvV
+// (L rows of which V are valid, word ABW_VALID of ab_w), LxN (N calls in one runlist on the same rows, S in place).
+//   1. the gate (mx tolerance, user 2026-11-25): against the fp32 recurrence (fp32 S) on the dequantized rows:
+//      o (MX, the valid rows) cos >= 0.999, rel L2 <= 3e-2; S cos >= 0.9999, rel L2 <= 1e-2; no NaN, no poison;
+//      the 4 E bytes of each 36 B unit are equal; o rows n .. ceil32(L) - 1 are zeros;
+//   2. info: against the CPU model of the kernel (gdn_prefill_mxint8_ref.hpp; its fp32 o rounded to MX36 by the
+//      reference rule): o bytes and S bits that differ;
+//   3. info: against gdn_prefill on the bf16 rows before the quantization: o (dequantized) and S, o by chunk of 32;
+//   4. time A/B (L and LvV): one runlist of 1 cold + N reruns (--calls, at most 20 above 2048 tokens) for each op,
+//      --reps rounds in turn, the median; the o of the timed list is poisoned first and must be not poison after.
 //
-//   test_gdn_prefill_mxint8.exe --package DIR [--L 1,5,31,..,32768] [--calls N] [--reps R]
+//   test_gdn_prefill_mxint8.exe --package DIR [--L 1,5,..,2048v1949,..,100x3] [--calls N] [--reps R]
 //
 //===----------------------------------------------------------------------===//
 
@@ -43,81 +43,69 @@ namespace mx = gdn_prefill_mxint8;
 namespace bfop = gdn_prefill;
 constexpr int H = mx::V_HEADS, QKH = mx::QK_HEADS, KD = LIN_DK, VD = LIN_DV, KVD = LIN_DK * LIN_DV;
 constexpr int CV = 2 * QKH * KD + H * VD;                  // values of a qkv row
-constexpr size_t MX_ROW_BYTES = (size_t)mx::QKV_ROW_WORDS * 4; // bytes of an MXINT8 qkv row
-constexpr int O_ROW = 2 * mx::O_ROW_WORDS;                 // bf16 of an o row
+constexpr int OV = H * VD;                                 // values of an o row
+constexpr size_t MX_ROW_BYTES = (size_t)mx::QKV_ROW_WORDS * 4; // bytes of an MXINT8 qkv row (33 B blocks)
+constexpr size_t O_ROW_BYTES = (size_t)mx::O_ROW_WORDS * 4;    // bytes of an MX36 o row
+constexpr int BF_O_ROW = 2 * bfop::O_ROW_WORDS;            // bf16 of a gdn_prefill o row
 static_assert(mx::DK == LIN_DK && mx::DV == LIN_DV && 2 * bfop::QKV_ROW_WORDS == CV && bfop::V_HEADS == H &&
-              bfop::QK_HEADS == QKH && bfop::O_ROW_WORDS == mx::O_ROW_WORDS && bfop::T == mx::T);
+              bfop::QK_HEADS == QKH && BF_O_ROW == OV && bfop::T == mx::T);
 static_assert(MX_ROW_BYTES == (size_t)CV / 32 * 33, "the MXINT8 row is CV / 32 blocks of 33 B, no pad");
+static_assert(O_ROW_BYTES == (size_t)OV / 32 * 36, "the o row is OV / 32 MX36 units");
 static_assert(gdn_decode::V_HEADS == H && gdn_decode::D == mx::D, "ab_w comes from gdn_decode::pack_ab_w");
 constexpr size_t kStateFloats = (size_t)H * KVD;
-constexpr double kMinCos = 0.99999, kMaxRel = 1e-3;
-
-uint64_t fnv(const void *p, size_t n, uint64_t h = 1469598103934665603ull) {
-  for (size_t i = 0; i < n; ++i) h = (h ^ ((const uint8_t *)p)[i]) * 1099511628211ull;
-  return h;
-}
 
 double bf(uint16_t x) { return cpux::from_bf16(x); }
-double round_bf16(double x) { return cpux::from_bf16(cpux::to_bf16((float)x)); }
 
-/// The model in fp64 (as test_gdn_prefill.cpp): S [H][KD][VD] in place, o [L][O_ROW] (fp32 of the fp64 value).
-void ref64(const uint16_t *qkv, const std::vector<double> &alpha, const std::vector<double> &beta,
-           const std::vector<float> &A, const std::vector<float> &dt, int L, std::vector<double> &S,
-           std::vector<float> &o) {
-  constexpr double q_scale = 0.08837890625; // bf16(1 / sqrt(128))
-  o.assign((size_t)L * O_ROW, 0.0f);
-#pragma omp parallel for num_threads(8) schedule(static)
+/// The fp32 recurrence (fp32 S) on the dequantized rows: S [H][KD][VD] in place, o [L][OV].
+void ref32(const uint16_t *qkv, const std::vector<float> &alpha, const std::vector<float> &beta,
+           const std::vector<float> &A, const std::vector<float> &dt, int L, std::vector<float> &S, std::vector<float> &o) {
+  constexpr float q_scale = 0.08837890625f; // bf16(1 / sqrt(128)), the constant of the op
+  o.assign((size_t)L * OV, 0.0f);
+#pragma omp parallel for num_threads(16) schedule(static)
   for (int h = 0; h < H; ++h) {
     const int m = h / mx::GROUP;
-    double *st = S.data() + (size_t)h * KVD;
-    std::vector<double> q(KD), k(KD), u(VD), sk(VD), out(VD);
+    float *st = S.data() + (size_t)h * KVD;
+    std::vector<float> q(KD), k(KD), u(VD), sk(VD), out(VD);
     for (int t = 0; t < L; ++t) {
       const uint16_t *row = qkv + (size_t)t * CV;
       for (int is_k = 0; is_k < 2; ++is_k) {
         const uint16_t *src = row + is_k * QKH * KD + m * KD;
-        double ss = 0;
-        for (int i = 0; i < KD; ++i) ss += bf(src[i]) * bf(src[i]);
-        const double inv = 1.0 / std::sqrt(ss + 1e-6);
-        for (int i = 0; i < KD; ++i) {
-          double v = round_bf16(bf(src[i]) * inv);
-          if (!is_k) v = round_bf16(v * q_scale);
-          (is_k ? k : q)[i] = v;
-        }
+        float ss = 0;
+        for (int i = 0; i < KD; ++i) ss += (float)bf(src[i]) * (float)bf(src[i]);
+        const float inv = 1.0f / std::sqrt(ss + 1e-6f);
+        for (int i = 0; i < KD; ++i) (is_k ? k : q)[i] = (float)bf(src[i]) * inv * (is_k ? 1.0f : q_scale);
       }
-      const double dtv = alpha[(size_t)t * H + h] + dt[h];
-      const double sp = dtv > 20 ? dtv : std::log1p(std::exp(dtv));
-      const double decay = std::exp((double)A[h] * sp), b = 1.0 / (1.0 + std::exp(-beta[(size_t)t * H + h]));
+      const float dtv = alpha[(size_t)t * H + h] + dt[h];
+      const float sp = dtv > 20 ? dtv : std::log1p(std::exp(dtv));
+      const float decay = std::exp(A[h] * sp), b = 1.0f / (1.0f + std::exp(-beta[(size_t)t * H + h]));
       const uint16_t *v = row + 2 * QKH * KD + h * VD;
-      std::fill(sk.begin(), sk.end(), 0.0);
+      std::fill(sk.begin(), sk.end(), 0.0f);
       for (int i = 0; i < KD; ++i)
         for (int j = 0; j < VD; ++j) sk[j] += st[i * VD + j] * k[i];
-      for (int j = 0; j < VD; ++j) u[j] = b * bf(v[j]) - b * decay * sk[j];
-      std::fill(out.begin(), out.end(), 0.0);
+      for (int j = 0; j < VD; ++j) u[j] = b * ((float)bf(v[j]) - decay * sk[j]);
+      std::fill(out.begin(), out.end(), 0.0f);
       for (int i = 0; i < KD; ++i)
         for (int j = 0; j < VD; ++j) {
-          double &c = st[i * VD + j];
+          float &c = st[i * VD + j];
           c = decay * c + k[i] * u[j];
           out[j] += c * q[i];
         }
-      for (int j = 0; j < VD; ++j) o[(size_t)t * O_ROW + h * VD + j] = (float)round_bf16(out[j]);
+      for (int j = 0; j < VD; ++j) o[(size_t)t * OV + h * VD + j] = out[j];
     }
   }
 }
 
-struct Err {
-  double cos, rel;
-  // rel is a gate only for S0 in 2 pieces; 1 piece (bf16 S0 in X, P: o rel about 2e-3) prints it (lead, 2026-11-24)
-  bool ok() const { return cos >= kMinCos && (gdn_prefill_mxint8::S0_PIECES == 1 || rel <= kMaxRel); }
-};
-
-/// cosine and relative L2 of x[i] against r[i], i in [0, n) (getters: any element type).
-template <class X, class R> Err compare(size_t n, X x, R r) {
-  double xr = 0, xx = 0, rr = 0, dd = 0;
-  for (size_t i = 0; i < n; ++i) {
-    const double a = x(i), b = r(i);
-    xr += a * b, xx += a * a, rr += b * b, dd += (a - b) * (a - b);
+/// MX36 o rows [0, rows) -> fp32 values.
+std::vector<float> deq_o(const uint8_t *o, size_t rows) {
+  std::vector<float> y(rows * OV);
+#pragma omp parallel for num_threads(16) schedule(static)
+  for (size_t t = 0; t < rows; ++t) {
+    std::vector<int8_t> m(OV);
+    std::vector<uint8_t> E(OV / 32);
+    mxint8_ref::unpack36(o + t * O_ROW_BYTES, OV, m.data(), E.data());
+    mxint8_ref::dequantize(m.data(), E.data(), OV, y.data() + t * OV);
   }
-  return {xr / std::sqrt(xx * rr + 1e-300), std::sqrt(dd / (rr + 1e-300))};
+  return y;
 }
 
 /// The fp32 conv output of row t of case ci (normal, sigma 1): the same values each time (a seed for each row).
@@ -130,7 +118,7 @@ void gen_row(int ci, int t, float *x) {
 } // namespace
 
 int main(int argc, char **argv) {
-  std::string package, Ls = "1,5,31,32,33,64,100,256,1024,2048v1949,4097,8192,32768";
+  std::string package, Ls = "1,5,31,32,33,64,100,256,1024,2048,2048v1949,4096,4097,8192,32768,33x3,1024x2";
   int calls = 100, reps = 3;
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string o = argv[i];
@@ -164,20 +152,21 @@ int main(int argc, char **argv) {
     abw.sync(XCL_BO_SYNC_BO_TO_DEVICE);
   }
   struct Case {
-    int ci, L, Lp;
-    xrt::bo qmx, qbf, ab, S, o; // qmx: MXINT8 rows; qbf: bf16 rows (the dequantized rows, later the rows before the quantization)
+    int ci, L, Lp, Lc; // Lp: rows of the inputs (ceil T); Lc: rows of the MX o (ceil CHUNK)
+    xrt::bo qmx, qbf, ab, S, o, ob; // qmx: MXINT8 rows; qbf: bf16 rows; o: MX36 o; ob: bf16 o of gdn_prefill
     std::vector<float> S0;
-    int V = 0;
+    int V = 0, N = 1; // V: valid rows (0: all); N: calls in a chain
     xrt::bo abw_v;
   };
   std::map<std::string, Case> cases;
   for (const std::string &name : list) {
     if (cases.count(name)) continue;
     const int ci = (int)cases.size(), L = std::stoi(name);
-    const int Lp = (L + mx::T - 1) / mx::T * mx::T;
-    Case c{ci, L, Lp, xrt::ext::bo{device, (size_t)Lp * MX_ROW_BYTES}, xrt::ext::bo{device, (size_t)Lp * CV * 2},
+    const int Lp = (L + mx::T - 1) / mx::T * mx::T, Lc = (L + mx::CHUNK - 1) / mx::CHUNK * mx::CHUNK;
+    Case c{ci, L, Lp, Lc, xrt::ext::bo{device, (size_t)Lp * MX_ROW_BYTES}, xrt::ext::bo{device, (size_t)Lp * CV * 2},
            xrt::ext::bo{device, (size_t)Lp * 2 * H * 2}, xrt::ext::bo{device, kStateFloats * 4},
-           xrt::ext::bo{device, (size_t)Lp * O_ROW * 2}, {}};
+           xrt::ext::bo{device, (size_t)Lc * O_ROW_BYTES}, xrt::ext::bo{device, (size_t)Lp * BF_O_ROW * 2}, {}};
+    if (const size_t at = name.find('x'); at != std::string::npos) c.N = std::stoi(name.substr(at + 1));
     if (const size_t at = name.find('v'); at != std::string::npos) {
       c.V = std::stoi(name.substr(at + 1));
       if (c.V < 1 || c.V > L) throw std::invalid_argument("case " + name + ": V is not in 1 .. L");
@@ -186,6 +175,7 @@ int main(int argc, char **argv) {
       c.abw_v.map<int32_t *>()[mx::ABW_VALID] = c.V;
       c.abw_v.sync(XCL_BO_SYNC_BO_TO_DEVICE);
     }
+    if (c.N < 1) throw std::invalid_argument("case " + name + ": N < 1");
     // the rows: quantize (the HW conv rule), pack, dequantize to bf16 (exact: 7 bits); rows past the valid ones: NaN
     const int used = c.V ? c.V : L;
     uint8_t *qm = c.qmx.map<uint8_t *>();
@@ -238,9 +228,10 @@ int main(int argc, char **argv) {
         meta->rerun = rr;
         apps.emplace(key + (rr ? "_rr" : ""), npu.create_app(std::move(meta)));
       }
-      const xrt::bo &q = op ? c.qbf : c.qmx;
-      npu.runlist("one_" + key).add(apps.at(key), {q, c.ab, w, c.S, c.o});
-      for (int i = 0; i <= calls_of(L); ++i) npu.runlist("many_" + key).add(apps.at(key + "_rr"), {q, c.ab, w, c.S, c.o});
+      const xrt::bo &q = op ? c.qbf : c.qmx, &o = op ? c.ob : c.o;
+      for (int i = 0; i < c.N; ++i) npu.runlist("one_" + key).add(apps.at(i ? key + "_rr" : key), {q, c.ab, w, c.S, o});
+      if (c.N == 1)
+        for (int i = 0; i <= calls_of(L); ++i) npu.runlist("many_" + key).add(apps.at(key + "_rr"), {q, c.ab, w, c.S, o});
     }
     cases.emplace(name, std::move(c));
   }
@@ -251,58 +242,75 @@ int main(int argc, char **argv) {
     for (int h = 0; h < H; ++h)
       for (int k = 0; k < KD; ++k)
         for (int v = 0; v < VD; ++v) c.S.map<float *>()[gdn_state_at(h, k, v)] = c.S0[(size_t)h * KVD + k * VD + v];
-    std::memset(c.o.map<char *>(), 0xff, (size_t)c.Lp * O_ROW * 2);
+    std::memset(c.o.map<char *>(), 0xff, (size_t)c.Lc * O_ROW_BYTES);
+    std::memset(c.ob.map<char *>(), 0xff, (size_t)c.Lp * BF_O_ROW * 2);
     c.S.sync(XCL_BO_SYNC_BO_TO_DEVICE);
     c.o.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    c.ob.sync(XCL_BO_SYNC_BO_TO_DEVICE);
   };
-  // one cold call of op ("mx" or "bf"): o (the first rows rows) and S (model order [H][KD][VD]) into the vectors
-  auto run_one = [&](Case &c, const std::string &op, const std::string &name, size_t rows, std::vector<uint16_t> &o,
-                     std::vector<float> &S) {
-    load_state(c);
-    npu.runlist("one_" + op + "_" + name).run_ms();
-    c.o.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+  auto read_state = [&](Case &c, std::vector<float> &S) {
     c.S.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-    o.assign(c.o.map<uint16_t *>(), c.o.map<uint16_t *>() + rows * O_ROW);
     S.resize(kStateFloats);
     for (int h = 0; h < H; ++h)
       for (int k = 0; k < KD; ++k)
         for (int v = 0; v < VD; ++v) S[(size_t)h * KVD + k * VD + v] = c.S.map<float *>()[gdn_state_at(h, k, v)];
+  };
+  // MX36 units of rows [0, rows): E bytes not equal, units all 0xff (poison)
+  auto units = [&](const uint8_t *o, size_t rows, size_t &e_bad, size_t &poison) {
+    e_bad = poison = 0;
+    for (size_t u = 0; u < rows * OV / 32; ++u) {
+      const uint8_t *p = o + u * 36;
+      e_bad += p[0] != p[9] || p[0] != p[18] || p[0] != p[27];
+      poison += std::all_of(p, p + 36, [](uint8_t b) { return b == 0xff; });
+    }
   };
 
   int fails = 0;
   for (const std::string &name : list) {
     Case &c = cases.at(name);
     const int n = c.V ? c.V : c.L;
-    // 1. bit-exact against the CPU model of the kernel on the dequantized rows
-    std::vector<uint16_t> o_mx, o_bd((size_t)c.L * O_ROW);
-    std::vector<float> S_mx, S_bd(c.S0);
-    run_one(c, "mx", name, c.L, o_mx, S_mx);
-    size_t nonzero = 0, poison = 0, bad = 0;
-    for (size_t i = (size_t)n * O_ROW; i < (size_t)c.L * O_ROW; ++i) nonzero += o_mx[i] != 0;
-    for (size_t i = 0; i < (size_t)n * O_ROW; ++i) poison += o_mx[i] == 0xffff, bad += !std::isfinite(bf(o_mx[i]));
+    // the MX op: N calls, then o (Lc rows) and S
+    load_state(c);
+    npu.runlist("one_mx_" + name).run_ms();
+    c.o.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+    std::vector<uint8_t> o_mx(c.o.map<uint8_t *>(), c.o.map<uint8_t *>() + (size_t)c.Lc * O_ROW_BYTES);
+    std::vector<float> S_mx;
+    read_state(c, S_mx);
+    const std::vector<float> y_mx = deq_o(o_mx.data(), c.Lc);
+    size_t e_bad, poison, nonzero = 0, bad = 0;
+    units(o_mx.data(), c.Lc, e_bad, poison);
+    for (size_t i = (size_t)n * OV; i < y_mx.size(); ++i) nonzero += y_mx[i] != 0;
     for (float s : S_mx) bad += !std::isfinite(s);
-    gdn_prefill_mxint8_ref::run(c.qbf.map<uint16_t *>(), c.ab.map<uint16_t *>(), A.data(), dt.data(), c.L, n, S_bd.data(),
-                                o_bd.data());
-    size_t odiff = 0, sdiff = 0;
-    for (size_t i = 0; i < (size_t)n * O_ROW; ++i) odiff += o_mx[i] != o_bd[i];
-    for (size_t i = 0; i < kStateFloats; ++i) sdiff += std::memcmp(&S_mx[i], &S_bd[i], 4) != 0;
-    std::vector<float>().swap(S_bd);
-    std::vector<uint16_t>().swap(o_bd);
-    // 2. the gate against the fp64 recurrence on the dequantized rows
-    std::vector<double> alpha((size_t)n * H), beta(alpha.size());
+    // 1. the gate: the fp32 recurrence, N times on the same rows
+    std::vector<float> alpha((size_t)n * H), beta(alpha.size());
     for (int t = 0; t < n; ++t)
       for (int h = 0; h < H; ++h) {
-        alpha[(size_t)t * H + h] = bf(c.ab.map<uint16_t *>()[t * 2 * H + h]);
-        beta[(size_t)t * H + h] = bf(c.ab.map<uint16_t *>()[t * 2 * H + H + h]);
+        alpha[(size_t)t * H + h] = (float)bf(c.ab.map<uint16_t *>()[t * 2 * H + h]);
+        beta[(size_t)t * H + h] = (float)bf(c.ab.map<uint16_t *>()[t * 2 * H + H + h]);
       }
-    std::vector<double> S64(c.S0.begin(), c.S0.end());
-    std::vector<float> o64;
-    ref64(c.qbf.map<uint16_t *>(), alpha, beta, A, dt, n, S64, o64);
-    const Err eo = compare((size_t)n * O_ROW, [&](size_t i) { return bf(o_mx[i]); }, [&](size_t i) { return (double)o64[i]; });
-    const Err es = compare(kStateFloats, [&](size_t i) { return (double)S_mx[i]; }, [&](size_t i) { return S64[i]; });
-    std::vector<float>().swap(o64);
-    std::vector<double>().swap(S64);
-    // 3. quality: gdn_prefill on the bf16 rows before the quantization
+    std::vector<float> S32(c.S0), o32;
+    for (int i = 0; i < c.N; ++i) ref32(c.qbf.map<uint16_t *>(), alpha, beta, A, dt, n, S32, o32);
+    const std::string tag = std::format("gdn_prefill_mxint8 L {:>8}", name);
+    const bool go = mxint8_ref::check((tag + " o (MX36)").c_str(), o32.data(), y_mx.data(), (size_t)n * OV, true);
+    const bool gs = mxint8_ref::check((tag + " S (fp32)").c_str(), S32.data(), S_mx.data(), kStateFloats, false);
+    std::vector<float>().swap(o32);
+    std::vector<float>().swap(S32);
+    // 2. info: the CPU model of the kernel, its o rounded to MX36
+    size_t obytes = 0, sdiff = 0;
+    {
+      std::vector<float> S_bd(c.S0), o_bd((size_t)c.L * OV);
+      for (int i = 0; i < c.N; ++i)
+        gdn_prefill_mxint8_ref::run(c.qbf.map<uint16_t *>(), c.ab.map<uint16_t *>(), A.data(), dt.data(), c.L, n,
+                                    S_bd.data(), o_bd.data());
+#pragma omp parallel for num_threads(16) schedule(static) reduction(+ : obytes)
+      for (int t = 0; t < n; ++t) {
+        std::vector<uint8_t> u(O_ROW_BYTES);
+        mxint8_ref::round_mx36(o_bd.data() + (size_t)t * OV, OV, u.data(), nullptr);
+        for (size_t b = 0; b < O_ROW_BYTES; ++b) obytes += u[b] != o_mx[(size_t)t * O_ROW_BYTES + b];
+      }
+      for (size_t i = 0; i < kStateFloats; ++i) sdiff += std::memcmp(&S_mx[i], &S_bd[i], 4) != 0;
+    }
+    // 3. info: gdn_prefill on the bf16 rows before the quantization
     {
       uint16_t *qb = c.qbf.map<uint16_t *>();
 #pragma omp parallel for num_threads(16) schedule(static)
@@ -313,61 +321,65 @@ int main(int argc, char **argv) {
       }
       c.qbf.sync(XCL_BO_SYNC_BO_TO_DEVICE);
     }
-    std::vector<uint16_t> o_br;
-    std::vector<float> S_br;
-    run_one(c, "bf", name, n, o_br, S_br);
-    const Err qo = compare((size_t)n * O_ROW, [&](size_t i) { return bf(o_mx[i]); }, [&](size_t i) { return bf(o_br[i]); });
-    const Err qs = compare(kStateFloats, [&](size_t i) { return (double)S_mx[i]; }, [&](size_t i) { return (double)S_br[i]; });
+    load_state(c);
+    npu.runlist("one_bf_" + name).run_ms();
+    c.ob.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+    std::vector<float> S_br, y_br((size_t)n * OV);
+    read_state(c, S_br);
+    for (size_t i = 0; i < y_br.size(); ++i) y_br[i] = (float)bf(c.ob.map<uint16_t *>()[i]);
+    const mxint8_ref::Score qo = mxint8_ref::score(y_br.data(), y_mx.data(), (size_t)n * OV);
+    const mxint8_ref::Score qs = mxint8_ref::score(S_br.data(), S_mx.data(), kStateFloats);
     const int nch = (n + mx::CHUNK - 1) / mx::CHUNK;
     std::vector<double> chunk_rel(nch);
     for (int j = 0; j < nch; ++j) {
-      const size_t b = (size_t)j * mx::CHUNK * O_ROW, e = std::min((size_t)(j + 1) * mx::CHUNK, (size_t)n) * O_ROW;
-      chunk_rel[j] = compare(e - b, [&](size_t i) { return bf(o_mx[b + i]); }, [&](size_t i) { return bf(o_br[b + i]); }).rel;
+      const size_t b = (size_t)j * mx::CHUNK * OV, e = std::min((size_t)(j + 1) * mx::CHUNK, (size_t)n) * OV;
+      chunk_rel[j] = mxint8_ref::score(y_br.data() + b, y_mx.data() + b, e - b).rel_l2;
     }
     const double ch_max = *std::max_element(chunk_rel.begin(), chunk_rel.end());
-    std::vector<uint16_t>().swap(o_br);
-    std::vector<float>().swap(S_br);
 
     // 4. time A/B: no CPU work between the timed lists (the poison memset only)
     std::vector<double> t_mx, t_bf;
-    size_t poison2 = 0, bad2 = 0;
-    for (const char *op : {"mx", "bf"}) {
-      load_state(c);
-      npu.runlist(std::format("many_{}_{}", op, name)).run_ms(); // untimed
-    }
-    for (int r = 0; r < reps; ++r)
+    size_t poison2 = 0;
+    if (c.N == 1) {
       for (const char *op : {"mx", "bf"}) {
-        npu_utils::npu_runlist &many = npu.runlist(std::format("many_{}_{}", op, name));
-        std::memset(c.o.map<char *>(), 0xff, (size_t)c.Lp * O_ROW * 2);
-        c.o.sync(XCL_BO_SYNC_BO_TO_DEVICE);
-        const double us = many.run_ms() * 1000 / many.size();
-        (op[0] == 'm' ? t_mx : t_bf).push_back(us);
-        if (op[0] == 'm') {
-          c.o.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-          for (size_t i = 0; i < (size_t)n * O_ROW; ++i) {
-            const uint16_t v = c.o.map<uint16_t *>()[i];
-            poison2 += v == 0xffff, bad2 += !std::isfinite(bf(v));
+        load_state(c);
+        npu.runlist(std::format("many_{}_{}", op, name)).run_ms(); // untimed
+      }
+      for (int r = 0; r < reps; ++r)
+        for (const char *op : {"mx", "bf"}) {
+          npu_utils::npu_runlist &many = npu.runlist(std::format("many_{}_{}", op, name));
+          const bool m = op[0] == 'm';
+          xrt::bo &o = m ? c.o : c.ob;
+          std::memset(o.map<char *>(), 0xff, m ? (size_t)c.Lc * O_ROW_BYTES : (size_t)c.Lp * BF_O_ROW * 2);
+          o.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+          const double us = many.run_ms() * 1000 / many.size();
+          (m ? t_mx : t_bf).push_back(us);
+          if (m) {
+            o.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+            size_t eb, pz;
+            units(o.map<uint8_t *>(), c.Lc, eb, pz);
+            poison2 += pz + eb;
           }
         }
-      }
-    auto median = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
+    }
+    auto median = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v.empty() ? 0.0 : v[v.size() / 2]; };
     const double us_mx = median(t_mx), us_bf = median(t_bf);
 
-    const bool exact = !odiff && !sdiff;
-    const bool ok = exact && eo.ok() && es.ok() && !bad && !poison && !nonzero && !poison2 && !bad2;
+    const bool ok = go && gs && !bad && !e_bad && !poison && !nonzero && !poison2;
     fails += !ok;
-    std::printf("gdn_prefill_mxint8 L %6s  bit-exact vs CPU model: o diff %zu S diff %zu  fp64: o cos %.7f rel "
-                "%.2e S cos %.7f rel %.2e  NaN %zu poison %zu/%zu  rows>V nonzero %zu  %s\n",
-                name.c_str(), odiff, sdiff, eo.cos, eo.rel, es.cos, es.rel, bad + bad2, poison, poison2, nonzero,
-                ok ? "PASS" : "FAIL");
+    std::printf("%s  E unequal %zu poison %zu/%zu  rows>n nonzero %zu  S NaN %zu  %s\n", tag.c_str(), e_bad, poison,
+                poison2, nonzero, bad, ok ? "PASS" : "FAIL");
+    std::printf("         info vs CPU model (o -> MX36): o bytes off %zu of %zu  S bits off %zu of %zu\n", obytes,
+                (size_t)n * O_ROW_BYTES, sdiff, kStateFloats);
     std::printf("         quality vs gdn_prefill(bf16 rows): o cos %.7f rel %.2e  S cos %.7f rel %.2e  o rel by chunk: "
                 "first %.2e mid %.2e last %.2e max %.2e (%d chunks)\n",
-                qo.cos, qo.rel, qs.cos, qs.rel, chunk_rel.front(), chunk_rel[nch / 2], chunk_rel.back(), ch_max, nch);
-    std::printf("         time (median of %d, 1 cold + %d reruns): mxint8 %9.1f us  bf16 %9.1f us  ratio %.3f  "
-                "(%.3f us/token)  hash o %016llx S %016llx\n",
-                reps, calls_of(c.L), us_mx, us_bf, us_mx / us_bf, us_mx / c.L,
-                (unsigned long long)fnv(o_mx.data(), (size_t)n * O_ROW * 2),
-                (unsigned long long)fnv(S_mx.data(), kStateFloats * 4));
+                qo.cos, qo.rel_l2, qs.cos, qs.rel_l2, chunk_rel.front(), chunk_rel[nch / 2], chunk_rel.back(), ch_max, nch);
+    if (c.N == 1)
+      std::printf("         time (median of %d, 1 cold + %d reruns): mxint8 %9.1f us  bf16 %9.1f us  ratio %.3f  "
+                  "(%.3f us/token)  hash o %016llx S %016llx\n",
+                  reps, calls_of(c.L), us_mx, us_bf, us_mx / us_bf, us_mx / c.L,
+                  (unsigned long long)mxint8_ref::fnv64(o_mx.data(), (size_t)n * O_ROW_BYTES),
+                  (unsigned long long)mxint8_ref::fnv64(S_mx.data(), kStateFloats * 4));
     std::fflush(stdout);
   }
   return fails ? 1 : 0;

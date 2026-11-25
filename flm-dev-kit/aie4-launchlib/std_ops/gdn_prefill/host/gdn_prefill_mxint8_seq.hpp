@@ -34,7 +34,7 @@ using npu_utils::dma_dir;
 /// One pass: the tokens [0, L) of qkv, ab and o as they are given (the caller moves the Binds to the first token of the
 /// pass), on the state S in place. The launch ends when the o and state of each column are in DDR (the wait).
 inline void pass(npu_utils::npu_sequence &seq, int L, int ab_row, Bind qkv, Bind ab, Bind ab_w, Bind S, Bind o) {
-  const uint32_t nblk = (L + T - 1) / T, Lp = nblk * T;
+  const uint32_t nblk = (L + T - 1) / T, Lp = nblk * T, nchunk = (L + CHUNK - 1) / CHUNK;
   const uint32_t ab_row_words = ab_row / 2;
   for (int c = 0; c < COLS; ++c) {
     const uint32_t nr = COL_NR[c], m0 = COL_M0[c];
@@ -54,15 +54,16 @@ inline void pass(npu_utils::npu_sequence &seq, int L, int ab_row, Bind qkv, Bind
     const npu_utils::shim_channel abc{c, dma_dir::mm2s, SHIM_MM2S_AB};
     shim_copy(seq, abc, SHIM_BD_AB_PRE, ab_w, ABW_A, {1, 1, V_HEADS, PRE_STRIDE}, {0, 0, ABW_WORDS, 1});
     shim_copy(seq, abc, SHIM_BD_AB, ab, 0, {1, nr, Lp, AB_ROW_WORDS}, {0, 0, ab_row_words, 1});
-    // For each round m, the 4 cores in turn (slot by slot): the o blocks of the v heads HEAD_STEP m ..
-    // ([T rows][32 words of each core], core r: columns r VC / 2 of the 2 heads), then the states (S_WORDS apart).
+    // For each round m, the 4 cores in turn (slot by slot): the o chunks of the v heads HEAD_STEP m .. ([CHUNK rows]
+    // [O_UNIT_WORDS MX36 words of each core], core r: columns r VC of the 2 heads), then the states (S_WORDS apart;
+    // S_SLOTS slots S_SLOT_STEP apart, the overlap is written twice with the same words).
     const npu_utils::shim_channel ch{c, dma_dir::s2mm, SHIM_S2MM_OUT};
     for (uint32_t j = 0; j < nr; ++j) {
       const uint32_t bd = SHIM_BD_OUT + 2 * j, m = m0 + j;
-      shim_copy(seq, ch, bd, o, m * HEAD_STEP * DV / 2, {nblk, CORES, T, VC / 2},
-                {T * O_ROW_WORDS, VC / 2, O_ROW_WORDS, 1});
+      shim_copy(seq, ch, bd, o, m * CORES * O_UNIT_WORDS, {nchunk, CORES, CHUNK, O_UNIT_WORDS},
+                {CHUNK * O_ROW_WORDS, O_UNIT_WORDS, O_ROW_WORDS, 1});
       shim_copy(seq, ch, bd + 1, S, CORES * m * S_WORDS, {1, S_SLOTS, CORES, OUT_WORDS},
-                {0, OUT_WORDS, S_WORDS, 1}, j + 1 == nr);
+                {0, S_SLOT_STEP, S_WORDS, 1}, j + 1 == nr);
     }
   }
   for (int c = 0; c < COLS; ++c)
@@ -77,7 +78,7 @@ inline void pass(npu_utils::npu_sequence &seq, int L, int ab_row, Bind qkv, Bind
 /// so a call of more than PASS_ROWS tokens is cut into passes of PASS_ROWS tokens (a multiple of CHUNK and T: no pass
 /// but the last has a partial chunk). A pass is a launch: it reads the state S from DDR and writes it back, so the state
 /// goes from pass to pass through DDR (4 MB of traffic a pass, about 0.5 % of a pass of PASS_ROWS tokens).
-/// The rows of qkv, ab and o: L rounded up to T are read or written (README).
+/// The rows of qkv and ab: L rounded up to T are read; the rows of o (MX36): L rounded up to CHUNK are written (README).
 inline void sequence(npu_utils::npu_sequence &seq, int L, int ab_row, Bind qkv, Bind ab, Bind ab_w, Bind S, Bind o) {
   if (L <= 0 || ab_row < 2 * AB_ROW_WORDS || ab_row % 2)
     throw std::invalid_argument(

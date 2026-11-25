@@ -32,7 +32,7 @@ namespace gdn_prefill_mxint8_ref {
 
 namespace P = gdn_prefill_mxint8;
 constexpr int CH = P::CHUNK, LN = P::LANES, KD = P::DK, VD = P::DV, VC = P::VC, KB = P::KB, TB = P::T;
-constexpr int H = P::V_HEADS, QKH = P::QK_HEADS, CV = 2 * QKH * KD + H * VD, O_ROW = 2 * P::O_ROW_WORDS;
+constexpr int H = P::V_HEADS, QKH = P::QK_HEADS, CV = 2 * QKH * KD + H * VD, O_ROW = H * VD; // fp32 values of an o row (the kernel converts them to MX36)
 constexpr int S0_PIECES = P::S0_PIECES; // bf16 pieces of the state for X and P (kernel make_pieces)
 constexpr int SUB_MIN = 4;   // kernel SUB_MIN: rows up to max(n, SUB_MIN) are computed
 static_assert(CH == LN && CH == 2 * TB && VC == 2 * LN && KB * LN == KD && VD % VC == 0);
@@ -150,7 +150,7 @@ inline void mmac_rows(const Op *kq, const Op *M, float *out) {
 
 /// One unit (v head h, v columns c VC .. c VC + VC - 1): S [KD][VC] in place, o rows into o ([L][O_ROW], zeros before).
 inline void run_unit(const uint16_t *qbf, const uint16_t *ab, float A, float dt, int L, int V, int h, int c, float *S,
-                     uint16_t *o) {
+                     float *o) {
   const int m = h / (H / QKH), nblk = (L + TB - 1) / TB;
   std::vector<Op> kq(KB * 2 * LN * LN), pc(S0_PIECES * KB * VC * LN), up(P::U_PIECES * VC * LN), kt(KD * LN);
   std::vector<float> xp(S0_PIECES * 2 * LN * VC), gm(2 * LN * VC), vv(CH * VC);
@@ -259,7 +259,7 @@ inline void run_unit(const uint16_t *qbf, const uint16_t *ab, float A, float dt,
       for (int v = 0; v < VC; ++v) X[i * VC + v] = u[v], Pr[i * VC + v] = fma_(u[v], cq[CH], ov[v]);
     }
     for (int t = 0; t < CH && t0 + t < L; ++t)
-      for (int v = 0; v < VC; ++v) o[(size_t)(t0 + t) * O_ROW + h * VD + c * VC + v] = bf(Pr[t * VC + v]);
+      for (int v = 0; v < VC; ++v) o[(size_t)(t0 + t) * O_ROW + h * VD + c * VC + v] = Pr[t * VC + v];
     // the state update: S = G_C S + K^^T U', u'_t = R_t u_t in U_PIECES bf16 pieces
     for (int t = 0; t < CH; ++t)
       for (int v = 0; v < VC; ++v) {
@@ -279,10 +279,10 @@ inline void run_unit(const uint16_t *qbf, const uint16_t *ab, float A, float dt,
 }
 
 /// All units: qbf [L][CV] (dequantized rows), ab [L][2 H] bf16, A, dt [H]; S [H][KD][VD] (model order) in place;
-/// o [L][O_ROW] bf16 (all rows written). V: the valid tokens (rows from V on: null tokens, zero o rows).
+/// o [L][O_ROW] fp32, before the MX36 conversion (all rows written). V: the valid tokens (rows from V on: null tokens, zero o rows).
 inline void run(const uint16_t *qbf, const uint16_t *ab, const float *A, const float *dt, int L, int V, float *S,
-                uint16_t *o) {
-  std::fill(o, o + (size_t)L * O_ROW, (uint16_t)0);
+                float *o) {
+  std::fill(o, o + (size_t)L * O_ROW, 0.0f);
 #pragma omp parallel for num_threads(16) schedule(dynamic)
   for (int u = 0; u < H * (VD / VC); ++u) {
     const int h = u / (VD / VC), c = u % (VD / VC);
