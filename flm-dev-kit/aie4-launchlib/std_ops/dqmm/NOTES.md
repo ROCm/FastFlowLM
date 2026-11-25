@@ -257,3 +257,44 @@ K512 L64 N2048 65.2 -> 39.4; glu L1 N1024 80 -> 58). `linear_metadata` sets `rer
 **Final (HW 2026-11-25):** sets mx 14, img 17, k 6 (`--prog k`), mxk 14, L sweep 9: 0 FAIL, mixed PASS.
 PM: dqmm_mx 11052 B, dqmm_mxs 10584 B.
 
+## Wave 2: MoE jobs path - agent W2-dqmm, 2026-11-25
+Raw logs and patch scripts: `<work>/r2/mxint8/w/W2-dqmm/`.
+
+**API (as the twin `dqmm`).** `jobs_metadata(k, glu, job_rows, n_jobs, N, x, w, y)` (or with a `Shape` from
+`job_shape(k, glu, job_rows)`), `jobs(seq, s, n_jobs, N, x, w, y)`. A job is 64 or 32 rows of x against its own
+weight (job j reads `w.arg + lb`). `Shape::job_rows` 0 = linear. Program `dqmm_mx` only; `rerun = true`.
+- A 32-row job sends its 32 x rows twice (the core layout is 64 rows). `dyn_writes` now sets the length of the 8
+  mem tile y MM2S BDs in every call (32 or M rows), so a 32-row job writes only its 32 rows.
+
+**Test.** `test_dqmm_mxint8 --set none --moe 64,256,1024,2048,4096 [--jobs 32] [--iters 5] [--dyn 0|1]`, as the
+twin: top-8 of 256 experts from random logits, gate|up (GLU, N 1024, K 2048) then down (N 2048, K 512), 64-row
+jobs then 32-row jobs. Every 37th pool row: h and y vs the fp32 MX path (`convert_w` + `mx_matmul`), y vs
+`cpux::expert_ffn` (bf16 op). Time: 1 cold run + `--iters` reruns, y poisoned, hash equal to the first run.
+`--shapes` (qkv, qkv_attn, z, router, out, shared_gu, down) runs the model linear shapes at `--L`.
+
+**Results (HW 2026-11-25, runlist, ms a round, best of 5).** All PASS, 0 runs differ. h vs fp32 cos 0.99994,
+rel L2 1.2e-2; y vs fp32 rel L2 1.0e-2; y vs bf16 op rel L2 1.5-1.7e-2, cos 0.99987.
+| L | mx | twin bf16 | mx vs twin |
+|---|---|---|---|
+| 64 | 8.21 | 6.53 | +26 % |
+| 256 | 9.18 | 7.10 | +29 % |
+| 1024 | 9.30 | 8.23 | +13 % |
+| 2048 | 13.51 | 12.60 | +7 % |
+| 4096 | 22.85 | 21.85 | +4.6 % |
+- Core-bound: L64 reads about 413 MB of W a round (50 GB/s mx, 63 GB/s twin; DDR ceiling 137).
+- The twin (exe of 11-18) hung once (timeout, core dump) with all 5 L in one process; one process a L passed.
+
+**Trace (`make trace`, 6 GLU jobs, K 2048, N 1024, cores 0,2 / 0,3).** Knobs: TRACE_K, TRACE_N, TRACE_GLU,
+TRACE_JOBS (env); host `host/trace_dqmm_mxint8.cpp` (plain XRT, checks rows vs fp32). Issue 96 %, stalls LOCK 273,
+MEMORY 7292 of 188009 cyc. Cycles per 256-k chunk (64 chunks):
+| Part | cyc | Note |
+|---|---|---|
+| convert (chunk_scales + mx_cvt) | 1442 | mx_cvt loop 63 trips x 16.4 (bound 14, MEMORY 1.44 a trip) |
+| leaf call | 716 | MMAC body 288 (slot bound 256), acc load 128 vlda + store 128 vst + rest |
+| glu_tile (gate\|up only) | 244 | 122 per 4 rows, slot bound 66 (M) |
+- `make_pick` (init only, 32 x 1141 cyc) shows in the trace because the trace starts at core load.
+- VLDB cannot load cm registers (KB isa rule-1067, dst mWb): the acc load stays at 1 a cycle on slot A.
+- Trace build: Python refuses a stride of 0 (the GLU y uses a pitch of 2 y rows); no launch_routes in trace mode.
+
+**Open (wave 2).** a) A 32-row leaf for 32-row jobs (about -11 % at L <= 1024; x layout in L1 is 64 rows).
+b) glu_tile hand asm (-112 cyc a chunk on gate|up). c) Faster convert (open items 1, 3).

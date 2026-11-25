@@ -14,6 +14,14 @@
 //   test_dqmm_mxint8.exe --package DIR [--calls 20] [--set mx|img|k] [--cases K:L:N:glu,...] [--prog auto|mx|mxs|k|mxk] [--rerun meta|0|1]
 //   --prog auto (default): the program of dqmm_mxint8::plan(). --prog k: program dqmm_mx with x in K parts (the streamed-K path; a K above X_K always takes it).
 //   --prog mxk: dqmm_mx, K parts in every 2nd case (both paths in one runlist). --rerun meta (default): the rerun of the metadata; 0 / 1: forced (a rerun proof).
+//   --shapes qkv,z,... --L 64,1024: the model projections (qwen_model.hpp) at each L (in place of --set). --set none: no linear case.
+//
+// --moe L,...: one batched-MoE round of L tokens as the engine runs it (dqmm/host/test_dqmm.cpp --moe): random router logits pick
+// each token's top 8 experts; the (token, slot) pairs by expert make 64-row jobs (what is left: a 32-row job); the MX36 x rows go
+// to a pool; gate|up (GLU, h MX36) then down (y MX36) as calls of up to --jobs jobs (dqmm_mxint8::jobs_metadata), each job's W a
+// buffer of its expert. Every 37th pool row is checked: h and y against the fp32 reference of the MX path (h = silu(g) u in fp32,
+// quantized to MX for down), and y against cpux::expert_ffn (the bf16 op). Time: 1 cold run, then best and median of --iters runs;
+// the y of every timed run must equal the first. --dyn 1: npu_dynamic_list (each call a cold kernel, the engine's way); 0: a runlist.
 //
 //===----------------------------------------------------------------------===//
 
@@ -22,12 +30,17 @@
 #include "mxint8_ref.hpp"
 #include "npu_utils/npu_utils.hpp"
 #include "q4nx/q4k_chunk.hpp"
+#include "qwen_model.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <chrono>
 #include <map>
+#include <numeric>
+#include <random>
+#include <sstream>
 
 namespace {
 
@@ -104,6 +117,9 @@ int main(int argc, char **argv) {
   std::string cases_arg; // --cases K:L:N:glu,... (overrides --set)
   std::string prog = "auto"; // --prog auto | mx | mxs | k | mxk: plan(), or the program dqmm_mx, dqmm_mxs, dqmm_mx in K parts, both dqmm_mx paths
   std::string rerun = "meta";
+  std::string shapes, lens = "64,1024", moe;
+  int jobs_per_call = 32, iters = 5;
+  bool dyn = false;
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string o = argv[i];
     if (o == "--package") package = argv[i + 1];
@@ -112,7 +128,20 @@ int main(int argc, char **argv) {
     else if (o == "--cases") cases_arg = argv[i + 1];
     else if (o == "--prog") prog = argv[i + 1];
     else if (o == "--rerun") rerun = argv[i + 1];
+    else if (o == "--shapes") shapes = argv[i + 1];
+    else if (o == "--L") lens = argv[i + 1];
+    else if (o == "--moe") moe = argv[i + 1];
+    else if (o == "--jobs") jobs_per_call = std::atoi(argv[i + 1]);
+    else if (o == "--iters") iters = std::atoi(argv[i + 1]);
+    else if (o == "--dyn") dyn = std::atoi(argv[i + 1]);
   }
+  auto split = [](const std::string &str) {
+    std::vector<std::string> v;
+    std::stringstream ss(str);
+    for (std::string t; std::getline(ss, t, ',');)
+      if (!t.empty()) v.push_back(t);
+    return v;
+  };
   if (!std::filesystem::exists(package + "/dqmm_mxint8/dqmm_mx")) {
     std::printf("skipped: no program dqmm_mx in the package\n");
     return 0;
@@ -146,7 +175,20 @@ int main(int argc, char **argv) {
     given.push_back(sp);
     at = end + 1;
   }
-  const std::vector<Spec> &specs = !given.empty() ? given : set == "img" ? img : set == "k" ? kset : mx;
+  // --shapes: the projections of the model (dqmm/host/test_dqmm.cpp kProjs) at each --L
+  const std::map<std::string, Spec> model = {{"qkv", {D, 0, LIN_QKV, false}},       {"qkv_attn", {D, 0, ATT_QKV, false}},
+                                             {"z", {D, 0, LIN_O, false}},           {"router", {D, 0, MOE_ROUTER_ROWS, false}},
+                                             {"out", {LIN_O, 0, D, false}},         {"shared_gu", {D, 0, 2 * MOE_I, true}},
+                                             {"down", {MOE_I, 0, D, false}}};
+  for (const std::string &name : split(shapes))
+    for (const std::string &l : split(lens)) {
+      if (!model.count(name)) throw std::invalid_argument("no shape " + name);
+      Spec sp = model.at(name);
+      sp.L = std::stoi(l);
+      given.push_back(sp);
+    }
+  const std::vector<Spec> none;
+  const std::vector<Spec> &specs = !given.empty() ? given : set == "none" ? none : set == "img" ? img : set == "k" ? kset : mx;
   xrt::device device(0);
   npu_utils::npu_app_manager npu(device, package);
   const Bind bx{0, 0}, bw{1, 0}, by{2, 0};
@@ -218,6 +260,132 @@ int main(int argc, char **argv) {
   }
   for (int round = 0; round < 3; ++round)
     for (size_t i = 0; i < cases.size(); ++i) npu.runlist("mixed").add(mixed_apps[i], {cases[i].x, cases[i].w, cases[i].y});
+
+  // -- the batched-MoE rounds (MX36 x, h, y; the references before any NPU run) --
+  constexpr size_t XB = (size_t)D / 32 * 36, HB = (size_t)MOE_I / 32 * 36; // bytes of an x | y row, of an h row
+  struct Round {
+    int L, n_jobs = 0, n64 = 0;
+    std::vector<std::pair<int, int>> pairs; // per pool row: (token, slot), or (-1, -1)
+    std::vector<int> pair_expert;           // per pool row
+    std::vector<size_t> sample;             // the checked pool rows
+    std::vector<float> h_ref, y_ref, y_bf;  // [sample][MOE_I], [sample][D] (fp32 MX path), [sample][D] (bf16 op)
+    xrt::bo xp, hp, yp;
+    std::vector<std::pair<std::string, std::vector<xrt::bo>>> calls;
+    std::string name;
+  };
+  std::vector<Round> rounds;
+  xrt::bo experts;
+  std::vector<xrt::bo> expert_bo;
+  std::map<std::string, npu_utils::npu_app> job_apps;
+  if (!moe.empty()) {
+    experts = xrt::ext::bo{device, (size_t)EXPERTS * EXPERT_BYTES};
+    random_chunks(experts.map<uint8_t *>(), (size_t)EXPERTS * EXPERT_BYTES, 99, 0.25f);
+    experts.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    for (int e = 0; e < EXPERTS; ++e) expert_bo.emplace_back(experts, EXPERT_BYTES, (size_t)e * EXPERT_BYTES);
+    const uint8_t *ew = experts.map<uint8_t *>();
+    const Bind jx{0, 0}, jy{1, 0};
+    for (const std::string &ls : split(moe)) {
+      Round rd;
+      rd.L = std::stoi(ls);
+      rd.name = "moe_" + ls;
+      const int L = rd.L;
+      std::mt19937 gen(L);
+      std::normal_distribution<float> nd(0, 1);
+      std::vector<std::vector<std::pair<int, int>>> by_expert(EXPERTS);
+      for (int t = 0; t < L; ++t) {
+        float l[EXPERTS];
+        for (float &v : l) v = nd(gen);
+        int idx[EXPERTS];
+        std::iota(idx, idx + EXPERTS, 0);
+        std::partial_sort(idx, idx + TOPK, idx + EXPERTS, [&](int a, int b) { return l[a] > l[b]; });
+        for (int k = 0; k < TOPK; ++k) by_expert[idx[k]].push_back({t, k});
+      }
+      std::vector<std::pair<int, int>> jobs[2]; // per setup (0: 32 rows, 1: 64 rows): (expert, first pair)
+      for (int e = 0; e < EXPERTS; ++e)
+        for (int i = 0; i < (int)by_expert[e].size(); i += 64) jobs[(int)by_expert[e].size() - i <= 32 ? 0 : 1].push_back({e, i});
+      const size_t rows = jobs[1].size() * 64 + jobs[0].size() * 32, first_row[2] = {jobs[1].size() * 64, 0};
+      rd.n64 = (int)jobs[1].size(), rd.n_jobs = (int)(jobs[0].size() + jobs[1].size());
+      rd.pairs.assign(rows, {-1, -1});
+      rd.pair_expert.assign(rows, -1);
+      for (int st = 0; st < 2; ++st) {
+        const int l = st ? 64 : 32;
+        for (size_t j = 0; j < jobs[st].size(); ++j) {
+          const auto [e, i0] = jobs[st][j];
+          for (int i = i0; i < std::min(i0 + l, (int)by_expert[e].size()); ++i) {
+            rd.pairs[first_row[st] + j * l + i - i0] = by_expert[e][i];
+            rd.pair_expert[first_row[st] + j * l + i - i0] = e;
+          }
+        }
+      }
+      // tokens' x (fp32 -> MX), the pool rows
+      std::vector<float> xf((size_t)L * D);
+      for (float &v : xf) v = nd(gen);
+      std::vector<int8_t> Am(xf.size());
+      std::vector<uint8_t> Ae(xf.size() / 32);
+      mxint8_ref::quantize(xf.data(), xf.size(), Am.data(), Ae.data());
+      rd.xp = xrt::ext::bo{device, rows * XB};
+      rd.hp = xrt::ext::bo{device, rows * HB};
+      rd.yp = xrt::ext::bo{device, rows * XB};
+      std::memset(rd.xp.map<char *>(), 0, rows * XB);
+      for (size_t r = 0; r < rows; ++r)
+        if (rd.pairs[r].first >= 0) {
+          const size_t t = rd.pairs[r].first;
+          mxint8_ref::pack36(&Am[t * D], &Ae[t * D / 32], D, rd.xp.map<uint8_t *>() + r * XB);
+        }
+      rd.xp.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+      // references of the sampled rows
+      for (size_t r = 0; r < rows; r += 37)
+        if (rd.pairs[r].first >= 0) rd.sample.push_back(r);
+      const size_t S = rd.sample.size();
+      rd.h_ref.resize(S * MOE_I), rd.y_ref.resize(S * D), rd.y_bf.resize(S * D);
+#pragma omp parallel for schedule(dynamic)
+      for (size_t i = 0; i < S; ++i) {
+        const size_t r = rd.sample[i], t = rd.pairs[r].first;
+        const uint8_t *e = ew + (size_t)rd.pair_expert[r] * EXPERT_BYTES;
+        std::vector<int8_t> Bm, hm(MOE_I);
+        std::vector<uint8_t> Be, he(MOE_I / 32);
+        std::vector<float> gu(2 * MOE_I);
+        convert_w(e, 2 * MOE_I, D, Bm, Be);
+        mxint8_ref::mx_matmul(&Am[t * D], &Ae[t * D / 32], Bm.data(), Be.data(), 1, 2 * MOE_I, D, gu.data());
+        float *h = &rd.h_ref[i * MOE_I];
+        for (int n = 0; n < MOE_I; ++n) h[n] = silu(gu[64 * (n / 32) + n % 32]) * gu[64 * (n / 32) + 32 + n % 32];
+        mxint8_ref::quantize(h, MOE_I, hm.data(), he.data());
+        convert_w(e + EXPERT_DOWN_AT, D, MOE_I, Bm, Be);
+        mxint8_ref::mx_matmul(hm.data(), he.data(), Bm.data(), Be.data(), 1, D, MOE_I, &rd.y_ref[i * D]);
+        std::vector<uint16_t> xs(D), yb(D);
+        for (int k = 0; k < D; ++k) xs[k] = cpux::to_bf16(xf[t * D + k]);
+        const float one = 1.0f;
+        cpux::expert_ffn(e, xs.data(), 1, &one, yb.data());
+        for (int n = 0; n < D; ++n) rd.y_bf[i * D + n] = cpux::from_bf16(yb[n]);
+      }
+      // calls of up to jobs_per_call jobs: gate|up (64-row jobs, then 32-row), then down
+      for (int stage = 0; stage < 2; ++stage)
+        for (int st = 1; st >= 0; --st)
+          for (int j0 = 0; j0 < (int)jobs[st].size(); j0 += jobs_per_call) {
+            const int n = std::min(jobs_per_call, (int)jobs[st].size() - j0), l = st ? 64 : 32;
+            const std::string key = std::format("moe_{}{}_{}", stage ? "dn" : "gu", l, n);
+            if (!job_apps.count(key)) {
+              auto meta = std::make_unique<dqmm_mxint8::jobs_metadata>(stage ? MOE_I : D, !stage, l, n, stage ? D : 2 * MOE_I, jx,
+                                                                       Bind{2, stage ? EXPERT_DOWN_AT : 0}, jy);
+              if (rerun != "meta") meta->rerun = rerun == "1";
+              job_apps[key] = dyn ? npu.create_dynamic_app(std::move(meta)) : npu.create_app(std::move(meta));
+            }
+            const size_t row0 = first_row[st] + (size_t)j0 * l, nrows = (size_t)n * l;
+            std::vector<xrt::bo> args;
+            if (stage == 0) {
+              args.emplace_back(rd.xp, nrows * XB, row0 * XB);
+              args.emplace_back(rd.hp, nrows * HB, row0 * HB);
+            } else {
+              args.emplace_back(rd.hp, nrows * HB, row0 * HB);
+              args.emplace_back(rd.yp, nrows * XB, row0 * XB);
+            }
+            for (int j = 0; j < n; ++j) args.push_back(expert_bo[jobs[st][j0 + j].first]);
+            rd.calls.push_back({key, args});
+            if (!dyn) npu.runlist(rd.name).add(job_apps.at(key), args);
+          }
+      rounds.push_back(std::move(rd));
+    }
+  }
   npu.build();
   std::printf("ELF: %zu kernels, %zu B; build %.0f ms\n", npu.kernel_count(), npu.elf_bytes(), npu.build_ms());
 
@@ -276,6 +444,7 @@ int main(int argc, char **argv) {
     c.h = hash_bytes(c.y, (size_t)c.L * row_bytes);
     fails += !ok;
   }
+  if (!cases.empty()) {
   npu_utils::npu_runlist &mixed = npu.runlist("mixed");
   for (Case &c : cases) {
     std::memset(c.y.map<char *>(), 0xff, c.y.size());
@@ -292,6 +461,62 @@ int main(int argc, char **argv) {
   fails += mixed_bad;
   std::printf("mixed runlist (%zu calls): %.1f us/call, %d of %zu y differ  %s\n", mixed.size(), us_mixed, mixed_bad, cases.size(),
               mixed_bad ? "FAIL" : "PASS");
+  }
+
+  // One run of a round: its runlist (warm kernels after the first call), or --dyn 1: npu_dynamic_list, every call a cold kernel.
+  auto run_round = [&](Round &rd) -> double {
+    if (!dyn) return npu.runlist(rd.name).run_ms();
+    const auto start = std::chrono::steady_clock::now();
+    npu_utils::npu_dynamic_list &list = npu.dynamic_list();
+    list.clear();
+    for (auto &call : rd.calls) list.add(job_apps.at(call.first), call.second);
+    list.execute();
+    list.wait();
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  };
+  for (Round &rd : rounds) {
+    for (xrt::bo *b : {&rd.hp, &rd.yp}) {
+      std::memset(b->map<char *>(), 0xff, b->size()); // a run that writes nothing fails
+      b->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    }
+    const double first = run_round(rd);
+    rd.hp.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+    rd.yp.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+    const size_t S = rd.sample.size();
+    std::vector<float> got_h(S * MOE_I), got_y(S * D);
+    std::vector<int8_t> m(D);
+    std::vector<uint8_t> e(D / 32);
+    for (size_t i = 0; i < S; ++i) {
+      mxint8_ref::unpack36(rd.hp.map<uint8_t *>() + rd.sample[i] * HB, MOE_I, m.data(), e.data());
+      mxint8_ref::dequantize(m.data(), e.data(), MOE_I, &got_h[i * MOE_I]);
+      mxint8_ref::unpack36(rd.yp.map<uint8_t *>() + rd.sample[i] * XB, D, m.data(), e.data());
+      mxint8_ref::dequantize(m.data(), e.data(), D, &got_y[i * D]);
+    }
+    size_t used = 0;
+    for (auto &p : rd.pairs) used += p.first >= 0;
+    std::printf("moe L %5d: %d jobs (%d of 64 rows, %d of 32; %zu of %zu rows used), %zu calls of up to %d jobs; %zu rows checked\n", rd.L,
+                rd.n_jobs, rd.n64, rd.n_jobs - rd.n64, used, rd.pairs.size(), rd.calls.size(), jobs_per_call, S);
+    bool ok = mxint8_ref::check("  h vs fp32 ref:", rd.h_ref.data(), got_h.data(), got_h.size(), true);
+    ok &= mxint8_ref::check("  y vs fp32 ref:", rd.y_ref.data(), got_y.data(), got_y.size(), true);
+    const mxint8_ref::Score q = mxint8_ref::score(rd.y_bf.data(), got_y.data(), got_y.size());
+    const uint64_t h0 = hash_bytes(rd.yp, rd.yp.size()), hh0 = hash_bytes(rd.hp, rd.hp.size());
+    std::vector<double> t;
+    int differ = 0;
+    for (int i = 0; i < iters; ++i) {
+      std::memset(rd.yp.map<char *>(), 0xff, rd.yp.size());
+      rd.yp.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+      t.push_back(run_round(rd));
+      rd.yp.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+      rd.hp.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+      differ += hash_bytes(rd.yp, rd.yp.size()) != h0 || hash_bytes(rd.hp, rd.hp.size()) != hh0;
+    }
+    ok &= differ == 0;
+    fails += !ok;
+    std::sort(t.begin(), t.end());
+    std::printf("  y vs bf16 op: rel L2 %.2e cos %.6f | %d of %d runs differ | %.3f ms/round best, %.3f median (first %.3f, %s)  %s\n",
+                q.rel_l2, q.cos, differ, iters, t[0], t[t.size() / 2], first, dyn ? "dyn" : "runlist", ok ? "PASS" : "FAIL");
+    std::fflush(stdout);
+  }
   std::printf("dqmm_mxint8: %zu cases, %d FAIL\n", cases.size(), fails);
   return fails ? 1 : 0;
 }

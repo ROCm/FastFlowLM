@@ -8,6 +8,8 @@
 
   python3 dqmm_mx_design.py [--config PATH]                 print the design (MLIR)
   python3 dqmm_mx_design.py [--config PATH] --header PATH   write dqmm_mx_params.hpp
+  python3 dqmm_mx_design.py [--config PATH] --trace-size N  the `make trace` build: no launch routes, the trace units of
+                                                           cores 0, 1 of column 0 and its mem tile, one jobs call (TRACE_*)
 
 y[L x N] = x[L x K] W^T. x: MX36 rows (32 k a unit of 36 B = 4 x [E][8 int8], K * 36 / 32 B a row).
 W: Q4_K chunks of 64 rows x 256 k (9472 B, frozen format). y: MX36 rows (N * 36 / 32 B; GLU: h = bf16(bf16(silu(g)) u), N / 2 wide).
@@ -30,8 +32,8 @@ import sys
 import numpy as np
 
 from aie.dialects.aie import (AIEDevice, DMAChannelDir, WireBundle, buffer, core, device, external_func, lock, mem,
-                              memtile_dma, packetflow, tile)
-from aie.dialects.aiex import runtime_sequence
+                              memtile_dma, packetflow, shim_dma_allocation, tile)
+from aie.dialects.aiex import npu_dma_memcpy_nd, npu_dma_wait, npu_rtp_write, runtime_sequence, set_lock_value
 from aie.extras.context import mlir_mod_ctx
 from aie.extras.dialects.arith import constant
 from aie.helpers.dialects.scf import _for as range_
@@ -114,6 +116,11 @@ def make_numbers(config):
     n.add("SHIM_X", 0, "Shim MM2S channel of x.")
     n.add("SHIM_W", 1, "Shim MM2S channel of W.")
     n.add("SHIM_Y", 0, "Shim S2MM channel of y.")
+    # make trace (host/trace_dqmm_mxint8.cpp): one jobs call (dqmm_mxint8::jobs) of TRACE_JOBS jobs of 64 rows
+    n.add("TRACE_K", int(os.environ.get("TRACE_K", 2048)), "K of the traced jobs call (env TRACE_K; default: gate|up).")
+    n.add("TRACE_N", int(os.environ.get("TRACE_N", 1024)), "N of the traced jobs call (env TRACE_N).")
+    n.add("TRACE_GLU", int(os.environ.get("TRACE_GLU", 1)), "GLU of the traced jobs call (env TRACE_GLU).")
+    n.add("TRACE_JOBS", int(os.environ.get("TRACE_JOBS", 6)), "Jobs of 64 rows of the traced call (env TRACE_JOBS).")
     n.add("K_CHUNKS_MAX", K_CHUNKS_MAX, "The most K chunks of a call (the RTP word).")
     x_row = n.X_K * n.MX_BLOCK_BYTES // n.MX_BLOCK // 4
     need = 2 * n.X_ROWS * x_row * 4 + 2 * n.ROWS * n.CHUNK_BYTES + 2 * n.ROWS * n.M * n.Y_ROW_WORDS * 4
@@ -122,7 +129,7 @@ def make_numbers(config):
     return n
 
 
-def design(n):
+def design(n, trace_size=0):
     x_ty = vector(n.X_SLOT_WORDS, np.int32)
     qw_ty = vector(n.CHUNK_WORDS, np.int32)
     y_ty = vector(n.M * n.Y_ROW_WORDS, np.int32)
@@ -147,7 +154,7 @@ def design(n):
         pick = buffer(ct, pick_ty, name=f"dqmx_pick_{tag}")
         pp = buffer(ct, pp_ty, name=f"dqmx_pp_{tag}")
         rtp = buffer(ct, vector(1, np.int32), name=f"{n.RTP_BUF_NAME}_{tag}")
-        lock(ct, lock_id=LOCK_GO, init=0, sym_name=f"{n.GO_LOCK_NAME}_{tag}")
+        go = lock(ct, lock_id=LOCK_GO, init=0, sym_name=f"{n.GO_LOCK_NAME}_{tag}")
         x_prod = lock(ct, lock_id=LOCK_X_PROD, init=2)
         x_cons = lock(ct, lock_id=LOCK_X_CONS, init=0)
         q_prod = lock(ct, lock_id=LOCK_Q_PROD, init=2)
@@ -175,6 +182,11 @@ def design(n):
                 Chain(DMAChannelDir.MM2S, CT_MM2S_Y, [Bd(b, y_cons, y_prod) for b in y]),
             ])
 
+        return go
+
+    # make trace: the mem tile BDs of the traced jobs call (1 M tile, K = TRACE_K); the host writes them in a normal call
+    tr_xr = n.TRACE_K // n.K_CHUNK * n.CHUNK_X_WORDS if trace_size else x_row
+
     def mem_tile(mt, c):
         rows = range(n.ROWS)
         x_l2 = [buffer(mt, x_l2_ty, name=f"dqmx_mt_x{i}_{c}") for i in range(2)]
@@ -187,11 +199,12 @@ def design(n):
         y_free = [lock(mt, init=2, sym_name=f"{n.MT_YFREE_NAME}_{c}_{r}") for r in rows]
         y_ready = [lock(mt, init=0) for _ in rows]
         # One send: K chunk, M tile, row, the 72 words of the row in the chunk. The call sets the length and the row / tile steps.
-        send = dict(length=n.X_ROWS * x_row, sizes=(n.X_K_CHUNKS, MT, n.M, n.CHUNK_X_WORDS),
-                    strides=(n.CHUNK_X_WORDS, n.M * x_row, x_row, 1))
+        mt_, xr = (1, tr_xr) if trace_size else (MT, x_row)
+        send = dict(length=mt_ * n.M * xr, sizes=(n.X_K_CHUNKS, mt_, n.M, n.CHUNK_X_WORDS), strides=(n.CHUNK_X_WORDS, n.M * xr, xr, 1))
+        fill = dict(length=n.M * xr) if trace_size else {}
         chains = [
             Chain(DMAChannelDir.S2MM, MT_S2MM_X,
-                  [Bd(x_l2[i], x_free, x_ready, release_count=R, acquire_count=R) for i in range(2)]),
+                  [Bd(x_l2[i], x_free, x_ready, release_count=R, acquire_count=R, **fill) for i in range(2)]),
             Chain(DMAChannelDir.S2MM, MT_S2MM_W, [Bd(w_l2[r][i], w_free[r], w_ready[r]) for i in range(2) for r in rows]),
         ]
         chains += [Chain(DMAChannelDir.S2MM, MT_S2MM_Y0 + r, [Bd(y_l2[r][i], y_free[r], y_ready[r]) for i in range(2)])
@@ -201,7 +214,7 @@ def design(n):
                    for r in rows]
         # y: BD j = core j / 2, tile j % 2 (8 BDs); the call sets the next-BD fields for 1 or 2 M tiles
         y_bds = []
-        for j in range(2 * n.ROWS):
+        for j in ([0, 2, 4, 6, 1, 3, 5, 7] if trace_size else range(2 * n.ROWS)):  # trace: the 1 M tile order
             r, t = divmod(j, 2)
             y_bds.append(Bd(y_l2[r][t], y_ready[r], y_free[r]))
         chains.append(Chain(DMAChannelDir.MM2S, MT_MM2S_Y, y_bds))
@@ -227,11 +240,13 @@ def design(n):
             for channel in (0, 1):
                 packetflow(c, shim, WireBundle.Control32, channel,
                            [{"dest": shims[0], "port": WireBundle.Controller32, "channel": 0}])
-        for c in range(n.COLS):
-            launch_routes(shims[c], mems[c], cores[c], c)
+        if not trace_size:  # the trace build runs with plain XRT: no launch library
+            for c in range(n.COLS):
+                launch_routes(shims[c], mems[c], cores[c], c)
+        go = [[None] * n.ROWS for _ in range(n.COLS)]
         for c in range(n.COLS):
             for r in range(n.ROWS):
-                core_tile(cores[c][r], c, r, panel, zero_int32, make_pick)
+                go[c][r] = core_tile(cores[c][r], c, r, panel, zero_int32, make_pick)
             mem_tile(mems[c], c)
             dma_flow(shims[c], n.SHIM_X, mems[c], MT_S2MM_X)
             dma_flow(shims[c], n.SHIM_W, mems[c], MT_S2MM_W)
@@ -241,22 +256,79 @@ def design(n):
                 dma_flow(cores[c][r], CT_MM2S_Y, mems[c], MT_S2MM_Y0 + r)
             dma_flow(mems[c], MT_MM2S_Y, shims[c], n.SHIM_Y)
 
-        @runtime_sequence(vector(1, np.int32))  # the host makes the sequence (host/dqmm_mxint8_seq.hpp)
-        def _(_unused):
-            pass
+        if not trace_size:
+            @runtime_sequence(vector(1, np.int32))  # the host makes the sequence (host/dqmm_mxint8_seq.hpp)
+            def _(_unused):
+                pass
+            return
+
+        # ---- make trace: the units, and one jobs call (a copy of X::sequence of host/dqmm_mxint8_seq.hpp, 64-row jobs) ----
+        from design.common import trace_api as ptrace  # NPU_Visualization (trace.mk sets PYTHONPATH)
+        # Cores 0 and 1 of column 0 and its mem tile (ids 16..20); the token flows use ids 0..2.
+        traces = ptrace.add_traces(trace_size, cores=cores[0][:2], memtiles=mems[:1],
+                                   memtile_channel=(MT_S2MM_W, MT_MM2S_W[0]), first_packet_id=16)
+        K, N, glu, J = n.TRACE_K, n.TRACE_N, n.TRACE_GLU, n.TRACE_JOBS
+        kc, cw, rounds = K // n.K_CHUNK, n.CHUNK_WORDS, N // n.ROUND_COLS
+        assert K % n.K_PAD == 0 and K <= n.X_K and N % n.ROUND_COLS == 0 and rounds >= R
+        busiest = lambda r: (J * -(-rounds // r) + n.COLS - 1) // n.COLS * r
+        assert not busiest(1) < busiest(R), "make trace: the call takes R 1 (the x BDs of the trace build are for R X_REPLAYS)"
+        half_out = n.Y_ROW_WORDS // 2 if glu else n.Y_ROW_WORDS
+        # y_row: y words of a row; GLU: a trace row is 2 y_row (the dqmm_mxint8::jobs BD writes [h36][h36] to one place with
+        # a stride 0, which the Python npu_dma_memcpy_nd refuses: the 2nd half goes to the 2nd y_row, host/trace_dqmm_mxint8.cpp)
+        y_row, round_w = N // n.N_TILE * half_out, n.ROWS * kc * cw
+        x_job, y_pitch = n.M * tr_xr, y_row * (2 if glu else 1)
+        w_job = rounds * round_w
+        work = [(j, min(r, rounds - R)) for j in range(J) for r in range(0, rounds, R)]
+        panels = [R * len(work[c::n.COLS]) for c in range(n.COLS)]
+        for c in range(n.COLS):
+            shim_dma_allocation(f"dqmx_shim_x_{c}", shims[c], DMAChannelDir.MM2S, n.SHIM_X)
+            shim_dma_allocation(f"dqmx_shim_w_{c}", shims[c], DMAChannelDir.MM2S, n.SHIM_W)
+            shim_dma_allocation(f"dqmx_shim_y_{c}", shims[c], DMAChannelDir.S2MM, n.SHIM_Y)
+
+        @runtime_sequence(vector(J * x_job, np.int32), vector(J * w_job, np.int32), vector(J * n.M * y_pitch, np.int32))
+        def sequence(x, w, y):
+            ptrace.start_traces(trace_size, traces)
+            for c in range(n.COLS):
+                for r in range(n.ROWS):
+                    if panels[c]:
+                        npu_rtp_write(f"{n.RTP_BUF_NAME}_{c}_{r}", 0,
+                                      kc | 1 << RTP_MT_SHIFT | glu << RTP_GLU_SHIFT | panels[c] << RTP_PANELS_SHIFT)
+                        set_lock_value(go[c][r], 1)
+            issued = [0] * n.COLS
+            for i, (j, rnd) in enumerate(work):
+                c = i % n.COLS
+                bd = (issued[c] % n.SLOTS) * 3
+                if issued[c] >= n.SLOTS:
+                    npu_dma_wait(f"dqmx_shim_y_{c}")
+                issued[c] += 1
+                npu_dma_memcpy_nd(metadata=f"dqmx_shim_x_{c}", bd_id=bd, mem=x, offsets=[0, 0, 0, j * x_job],
+                                  sizes=[1, 1, 1, x_job], strides=[0, 0, 0, 1])
+                npu_dma_memcpy_nd(metadata=f"dqmx_shim_w_{c}", bd_id=bd + 1, mem=w, offsets=[0, 0, 0, j * w_job + rnd * round_w],
+                                  sizes=[R, kc, n.ROWS, cw], strides=[round_w, cw, kc * cw, 1])
+                y0 = j * n.M * y_pitch + rnd * n.ROWS * half_out
+                if glu:  # the core row is [h36][h36]
+                    sizes, strides = [R * n.ROWS, n.M, 2, half_out], [half_out, y_pitch, y_row, 1]
+                else:
+                    sizes, strides = [1, R * n.ROWS, n.M, half_out], [0, half_out, y_row, 1]
+                npu_dma_memcpy_nd(metadata=f"dqmx_shim_y_{c}", bd_id=bd + 2, mem=y, offsets=[0, 0, 0, y0],
+                                  sizes=sizes, strides=strides, issue_token=True)
+            for c in range(n.COLS):
+                for _ in range(min(issued[c], n.SLOTS)):
+                    npu_dma_wait(f"dqmx_shim_y_{c}")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "config.toml"))
     ap.add_argument("--header", metavar="PATH")
+    ap.add_argument("--trace-size", type=int, default=0, help="trace buffer bytes (make trace); 0: no trace")
     args = ap.parse_args()
     n = make_numbers(args.config)
     if args.header:
         n.write_header(args.header)
         return
     with mlir_mod_ctx() as ctx:
-        design(n)
+        design(n, args.trace_size)
         res = ctx.module.operation.verify()
         if res is not True:
             sys.exit(f"verify: {res}")

@@ -15,6 +15,8 @@
 // dqmm_mx: the work is items: one L block (64 rows: 1 M tile, or 128 rows: 2 M tiles) against R rounds, a round being one
 // 64-wide panel on each of the 4 cores of a column. Items go to the columns in turn, SLOTS in flight a column. The call sets
 // K, M tiles and GLU: the RTP word and `go` of each core, and the mem tile words that depend on them (dyn_writes). All on uC 0.
+// Jobs (the batched MoE, dqmm_mxint8::jobs): an L block is one job of 64 rows (1 M tile) against its own W (buffer w.arg + j).
+// A 32-row job is a 64-row block of its 32 rows twice; the mem tile sends only the first 32 rows of each y tile.
 //
 //===----------------------------------------------------------------------===//
 
@@ -46,6 +48,7 @@ struct Shape {
   int m_tiles = M_TILES;
   bool glu = false;
   int part_chunks = X_K_CHUNKS;
+  int job_rows = 0; // jobs: the rows of a job (64 or 32); 0: a linear call
   int l_block() const { return M * m_tiles; }
   int k_chunks() const { return k / K_CHUNK; }
   int parts() const { return k_chunks() / part_chunks; }
@@ -116,6 +119,9 @@ inline void dyn_writes(npu_utils::npu_sequence &seq, int c, const Shape &s, uint
   constexpr uint32_t kNext1[8] = {2, 3, 4, 5, 6, 7, 1, 0}; // BD j -> next (1 M tile: 0 2 4 6 1 3 5 7)
   for (uint32_t j = 0; j < 2 * ROWS; ++j)
     bw(mt_mm2s_bd(MT_MM2S_Y, (int)j) + 40, (s.m_tiles == 2 ? (j + 1) % (2 * ROWS) : kNext1[j]) << 27 | 1u << 26);
+  // y send length: a whole tile, or its first 32 rows (32-row jobs). Each call writes it (a call after a 32-row job call).
+  for (uint32_t j = 0; j < 2 * ROWS; ++j)
+    bw(mt_mm2s_bd(MT_MM2S_Y, (int)j) + 4, bd_w1(1, (uint32_t)(s.job_rows == 32 ? 32 : M) * Y_ROW_WORDS));
   seq.npu_write32_chain(set);
   seq.npu_write32_chain(bds);
   for (int i = 0; i < 2; ++i) // Lock_Rel_Value (word 2, bits 17:11) of the x fill: R
@@ -126,14 +132,18 @@ inline void dyn_writes(npu_utils::npu_sequence &seq, int c, const Shape &s, uint
 }
 
 /// y = x W^T. L: any value > 0; x and y have linear_rows(K, L, glu, k_parts) rows.
-inline void sequence(npu_utils::npu_sequence &seq, int K, int L, int N, bool glu, Bind x, Bind w, Bind y, bool k_parts = false) {
-  const Shape s = shape(K, L, glu, k_parts);
+/// job_rows 64 or 32 (dqmm_mxint8::jobs): L is n_jobs job_rows; block j is job j, its W the buffer w.arg + j.
+inline void sequence(npu_utils::npu_sequence &seq, int K, int L, int N, bool glu, Bind x, Bind w, Bind y, bool k_parts = false,
+                     int job_rows = 0) {
+  Shape s = shape(K, job_rows ? M : L, glu, k_parts);
+  s.job_rows = job_rows;
   check_n(N);
   const uint32_t kc = s.k_chunks(), cw = CHUNK_WORDS, x_row = x_row_words(K), parts = s.parts();
   const uint32_t xp_row = (uint32_t)s.part_chunks * CHUNK_X_WORDS, lb_rows = s.l_block(), x_block = lb_rows * x_row;
   const uint32_t half_out = glu ? Y_ROW_WORDS / 2 : Y_ROW_WORDS; // int32 of a panel row in y (GLU: the core row is [h36][h36])
   const uint32_t y_row = (uint32_t)(N / N_TILE) * half_out, round_w = ROWS * kc * cw;
-  const int rounds = N / ROUND_COLS, blocks = linear_rows(K, L, glu, k_parts) / (int)lb_rows;
+  const int rounds = N / ROUND_COLS, blocks = job_rows ? L / job_rows : linear_rows(K, L, glu, k_parts) / (int)lb_rows;
+  const uint32_t y_rows = job_rows ? (uint32_t)job_rows : lb_rows; // y rows of a block
   // Rounds of an item: 2 (x read once for 2 rounds) unless 1 gives the busiest column fewer rounds (N 2048: 4 items on 3 columns).
   // x in K parts: 1 (a part fill is sent once).
   auto busiest = [&](int r) { return (blocks * ((rounds + r - 1) / r) + COLS - 1) / COLS * r; };
@@ -159,19 +169,22 @@ inline void sequence(npu_utils::npu_sequence &seq, int K, int L, int N, bool glu
   for (size_t i = 0; i < work.size(); ++i) {
     const int c = (int)(i % COLS);
     const Item &it = work[i];
-    const uint32_t bd = (uint32_t)(issued[c] % SLOTS) * 3, row0 = (uint32_t)it.lb * lb_rows;
+    const uint32_t bd = (uint32_t)(issued[c] % SLOTS) * 3, row0 = (uint32_t)it.lb * y_rows;
+    const Bind wi = job_rows ? Bind{w.arg + (unsigned)it.lb, w.byte_offset} : w;
     if (issued[c]++ >= SLOTS) seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_Y});
-    if (parts == 1)
+    if (job_rows == 32) // the 32 rows twice
+      shim_copy(seq, {c, dma_dir::mm2s, SHIM_X}, bd, x, row0 * x_row, {1, 2, 32, x_row}, {0, 0, x_row, 1});
+    else if (parts == 1)
       shim_linear(seq, {c, dma_dir::mm2s, SHIM_X}, bd, x, row0 * x_row, x_block);
     else // part by part: the rows of the L block, the words of the part
       shim_copy(seq, {c, dma_dir::mm2s, SHIM_X}, bd, x, row0 * x_row, {1, parts, lb_rows, xp_row}, {0, xp_row, x_row, 1});
-    shim_copy(seq, {c, dma_dir::mm2s, SHIM_W}, bd + 1, w, (uint32_t)it.round * round_w, {R, kc, ROWS, cw}, {round_w, cw, kc * cw, 1});
+    shim_copy(seq, {c, dma_dir::mm2s, SHIM_W}, bd + 1, wi, (uint32_t)it.round * round_w, {R, kc, ROWS, cw}, {round_w, cw, kc * cw, 1});
     if (glu) // the core row is [h36][h36]: both halves to the same words
       shim_copy(seq, {c, dma_dir::s2mm, SHIM_Y}, (SHIM_Y ? 16u : 0u) + bd + 2, y, row0 * y_row + (uint32_t)it.round * ROWS * half_out,
-                {R * ROWS, lb_rows, 2, half_out}, {half_out, y_row, 0, 1}, true);
+                {R * ROWS, y_rows, 2, half_out}, {half_out, y_row, 0, 1}, true);
     else
       shim_copy(seq, {c, dma_dir::s2mm, SHIM_Y}, (SHIM_Y ? 16u : 0u) + bd + 2, y, row0 * y_row + (uint32_t)it.round * ROWS * half_out,
-                {1, R * ROWS, lb_rows, half_out}, {0, half_out, y_row, 1}, true);
+                {1, R * ROWS, y_rows, half_out}, {0, half_out, y_row, 1}, true);
   }
   for (int c = 0; c < COLS; ++c)
     for (int i = std::max(0, issued[c] - SLOTS); i < issued[c]; ++i) seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_Y});
@@ -564,6 +577,45 @@ private:
       : npu_metadata(std::string("dqmm_mxint8/") + p.app, seq_gen), K(K), L(L), N(N), glu(glu), stream(p.stream), k_parts(p.k_parts), x(x),
         w(w), y(y) {
     rerun = true; // all paths (the twin: stream and streamed-K only); resident mx -15..25 us a call at small L
+  }
+};
+
+/// The shape of an expert job (program dqmm_mx, 1 M tile): K (at most X_K), GLU and the rows of a job (64 or 32).
+inline X::Shape job_shape(int k, bool glu, int job_rows) {
+  if (job_rows != 64 && job_rows != 32)
+    throw std::invalid_argument(std::format("dqmm_mxint8: jobs of 64 or 32 rows, not {}", job_rows));
+  if (k > X::X_K) throw std::invalid_argument(std::format("dqmm_mxint8: jobs: K {} above X_K {}", k, (int)X::X_K));
+  X::Shape s = X::shape(k, X::M, glu);
+  s.job_rows = job_rows;
+  return s;
+}
+
+/// The MoE's grouped work (as dqmm::jobs): job j is rows [l j, l j + l) of x and y (l = s.job_rows, MX36 rows) against its own
+/// W, buffer w.arg + j of the call from byte w.byte_offset (an expert: gate|up at 0 with GLU, down at EXPERT_DOWN_AT).
+inline void jobs(npu_utils::npu_sequence &seq, const X::Shape &s, int n_jobs, int N, Bind x, Bind w, Bind y) {
+  if (n_jobs <= 0) throw std::invalid_argument(std::format("dqmm_mxint8::jobs: n_jobs {}: at least one job", n_jobs));
+  if (s.job_rows != 64 && s.job_rows != 32) throw std::invalid_argument("dqmm_mxint8::jobs: jobs of 64 or 32 rows (job_shape)");
+  X::sequence(seq, s.k, n_jobs * s.job_rows, N, s.glu, x, w, y, false, s.job_rows);
+}
+
+/// jobs as an op (program dqmm_mxint8/dqmm_mx): a dynamic app of the batched MoE. Buffers: x, y, then the W of each job.
+struct jobs_metadata : npu_utils::npu_metadata {
+  jobs_metadata(const X::Shape &s, int n_jobs, int N, Bind x, Bind w, Bind y)
+      : npu_metadata(std::string("dqmm_mxint8/") + X::PROGRAM, seq_gen), s(s), n_jobs(n_jobs), N(N), x(x), w(w), y(y) {
+    if (n_jobs <= 0) throw std::invalid_argument(std::format("dqmm_mxint8::jobs: n_jobs {}: at least one job", n_jobs));
+    if (s.job_rows != 64 && s.job_rows != 32) throw std::invalid_argument("dqmm_mxint8::jobs: jobs of 64 or 32 rows (job_shape)");
+    X::check_n(N);
+    rerun = true; // the call rewrites its BDs and y lengths, as linear_metadata
+  }
+  /// The engine's entry (as dqmm::jobs_metadata): the op picks the shape from K, GLU and the rows of a job.
+  jobs_metadata(int k, bool glu, int job_rows, int n_jobs, int N, Bind x, Bind w, Bind y)
+      : jobs_metadata(job_shape(k, glu, job_rows), n_jobs, N, x, w, y) {}
+  X::Shape s;
+  int n_jobs, N;
+  Bind x, w, y;
+  static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
+    const jobs_metadata &op = npu_utils::metadata_cast<jobs_metadata>(meta);
+    jobs(seq, op.s, op.n_jobs, op.N, op.x, op.w, op.y);
   }
 };
 
