@@ -137,19 +137,14 @@ __attribute__((noinline)) void mask_image(bf16 *__restrict img, const bf16 *__re
 
 /// 64 rows of 2 x 32 keys: the keys from `valid` on hold no data (cache rows after pos + L): they are set to 0. The rows
 /// are `row` elements apart, the 2 halves `half`: P of a key block [half][row][32 keys] (32, HALF_ELEMS); a V^T d
-/// tile [64 d][64 keys] (BLK, 32). A half with no data: stores only (1 cycle a row); a part of a half: one AND a row.
-__attribute__((noinline)) void zero_after(bf16 *__restrict P, int valid, int row, int half) {
+/// tile [64 d][64 keys] (BLK, 32). One AND a row (a half with no data too: PM before time).
+COLD void zero_after(bf16 *__restrict P, int valid, int row, int half) {
   const aie::vector<int16, 32> zero = aie::zeros<int16, 32>();
   for (int h = 0; h < 2; h++) {
     const int n = valid - 32 * h;
     if (n >= 32)
       continue;
     bf16 *__restrict p = P + h * half;
-    if (n <= 0) {
-      for (int r = 0; r < ROWS_Q; r++)
-        aie::store_v(p + r * row, zero.cast_to<bf16>());
-      continue;
-    }
     const aie::vector<int16, 32> keep = aie::select(zero, aie::broadcast<int16, 32>(-1), aie::mask<32>::from_uint32(keep_bits(n)));
     for (int r = 0; r < ROWS_Q; r++)
       aie::store_v(p + r * row, aie::bit_and(aie::load_v<32>(p + r * row).cast_to<int16>(), keep).cast_to<bf16>());
@@ -182,7 +177,8 @@ __attribute__((noinline, unused)) void finalize_plain(bf16 *__restrict o, float 
 // MXINT8 cache rows: 8 blocks [E][32 int8] (value int8 2^(E - 133)) = MX_ROW_BYTES. The identity MX MMAC makes them
 // bf16 (exact: an int8 has 7 bits). A fifo pop is 132 B (4 blocks, 128 d); one reset a pop (as gdn_prefill_mxint8).
 constexpr int MX_POP = 132, MX_BLOCK_BYTES = BLK * MX_ROW_BYTES, SS_WORDS = BLOCK_WORDS / 32;  // 128 B stream words
-static_assert(HEAD_DIM == 256 && MX_ROW_BYTES == 2 * MX_POP && 2 * CHUNK_WORDS == BLOCK_WORDS);
+static_assert(HEAD_DIM == 256 && MX_ROW_BYTES == 2 * MX_POP && PIECE_WORDS == BLK / PIECES * ROW_WORDS &&
+              PIECE_WORDS == BLOCK_WORDS / TILES && P_WORDS == 2 * PIECE_WORDS);
 using mxp = v128mxint8_ebs32_unaligned;
 inline __attribute__((always_inline)) aie::vector<bf16, 64> deq64(v64mxint8 a) {
   return aie::accum<accfloat, 64>(mac_conf(a, v64accfloat{}, 1)).to_vector<bf16>();
@@ -200,26 +196,28 @@ __attribute__((noinline)) void stage(const uint8_t *p, int stride) {
   staging_to_matrix_m64x64mxint8();
 }
 
-/// 32 K rows (natural) to bf16 [32][256] at o. The matrix holds the identity: row x I = row.
-__attribute__((noinline)) void deq_k(const uint8_t *mx, bf16 *o) {
-  for (int r = 0; r < 2 * 32; r += 2, mx += 2 * MX_POP, o += 256) {  // a pop: half a row; 2 pops share the load latency
+/// BLK / PIECES K rows (natural) to bf16 [rows][256] at o. The matrix holds the identity: row x I = row.
+COLD void deq_k(const uint8_t *mx, bf16 *o, int valid) {
+  for (int r = 0; r < 2 * BLK / PIECES; r += 2, mx += 2 * MX_POP, o += 256) {  // a pop: half a row; 2 pops share the load latency
     fifo_state_t f0, f1;
     addr_t c0 = 0, c1 = 0;
     mxp *p0 = (mxp *)mx, *p1 = (mxp *)(mx + MX_POP);
     fifo_ld_reset(p0, f0);
     fifo_ld_reset(p1, f1);
     const v128mxint8 a = fifo_ld_pop_2d_byte(p0, f0, 0, 0, c0, 0), b = fifo_ld_pop_2d_byte(p1, f1, 0, 0, c1, 0);
-    aie::store_v(o, deq64(extract_v64mxint8(a, 0)));
-    aie::store_v(o + 64, deq64(extract_v64mxint8(a, 1)));
-    aie::store_v(o + 128, deq64(extract_v64mxint8(b, 0)));
-    aie::store_v(o + 192, deq64(extract_v64mxint8(b, 1)));
+    const bool z = r >= 2 * valid;  // row r / 2; keys from kv_end: K = 0 (finite scores)
+    const aie::vector<bf16, 64> zero = aie::zeros<bf16, 64>();
+    aie::store_v(o, z ? zero : deq64(extract_v64mxint8(a, 0)));
+    aie::store_v(o + 64, z ? zero : deq64(extract_v64mxint8(a, 1)));
+    aie::store_v(o + 128, z ? zero : deq64(extract_v64mxint8(b, 0)));
+    aie::store_v(o + 192, z ? zero : deq64(extract_v64mxint8(b, 1)));
   }
 }
 
-/// The V^T d tiles 2 h, 2 h + 1 ([64 d][64 keys] bf16 each, at o and o + 4096) of a V block: the V rows are the matrix
+/// The V^T d tiles 2 h, 2 h + 1 ([64 d][64 keys] bf16 each, at oe and oo) of a V block: the V rows are the matrix
 /// (32 keys x d 128 h .. 128 h + 127; column 2 j + e = key j, d 128 h + 64 e ..), identity row a x matrix = lane 2 j + e:
 /// d 128 h + 64 e + a of key j. Even lanes -> tile 2 h, odd lanes -> tile 2 h + 1.
-__attribute__((noinline)) void deq_vt(const uint8_t *mx, const uint8_t *idm, bf16 *o, int h) {
+__attribute__((noinline)) void deq_vt(const uint8_t *mx, const uint8_t *idm, bf16 *oe, bf16 *oo, int h) {
   for (int s = 0; s < 2; s++) {
     stage(mx + 32 * s * MX_ROW_BYTES + h * MX_POP, MX_ROW_BYTES);
     for (int a = 0; a < 64; a += 4) {  // 2 identity pops share the load latency
@@ -231,17 +229,63 @@ __attribute__((noinline)) void deq_vt(const uint8_t *mx, const uint8_t *idm, bf1
       const v128mxint8 x = fifo_ld_pop_2d_byte(p0, f0, 0, 0, c0, 0), y = fifo_ld_pop_2d_byte(p1, f1, 0, 0, c1, 0);
       const aie::vector<bf16, 64> v0 = deq64(extract_v64mxint8(x, 0)), v1 = deq64(extract_v64mxint8(x, 1));
       const aie::vector<bf16, 64> v2 = deq64(extract_v64mxint8(y, 0)), v3 = deq64(extract_v64mxint8(y, 1));
-      bf16 *t = o + a * BLK + 32 * s;
+      bf16 *t = oe + a * BLK + 32 * s, *u = oo + a * BLK + 32 * s;
       aie::store_v(t, aie::filter_even(v0));
-      aie::store_v(t + 4096, aie::filter_odd(v0));
+      aie::store_v(u, aie::filter_odd(v0));
       aie::store_v(t + BLK, aie::filter_even(v1));
-      aie::store_v(t + 4096 + BLK, aie::filter_odd(v1));
+      aie::store_v(u + BLK, aie::filter_odd(v1));
       aie::store_v(t + 2 * BLK, aie::filter_even(v2));
-      aie::store_v(t + 4096 + 2 * BLK, aie::filter_odd(v2));
+      aie::store_v(u + 2 * BLK, aie::filter_odd(v2));
       aie::store_v(t + 3 * BLK, aie::filter_even(v3));
-      aie::store_v(t + 4096 + 3 * BLK, aie::filter_odd(v3));
+      aie::store_v(u + 3 * BLK, aie::filter_odd(v3));
     }
   }
+}
+
+/// The identity matrix in the MX form of `stage` at idm (64 columns n of 2 blocks; n < 32: block 0 has E 127, m 64 at
+/// k = n, block 1 is 0; n >= 32: the other way). 4224 B. Two callers (PM: one copy).
+COLD void make_identity(uint8_t *idm) {
+#pragma clang loop unroll(disable)
+  for (int i = 0; i < 64 * 66 / 4; i++)
+    ((int32_t *)idm)[i] = 0;
+#pragma clang loop unroll(disable)
+  for (int n = 0; n < 64; n++) {
+    uint8_t *b = idm + n * 66 + n / 32 * 33;
+    b[0] = 127;
+    b[1 + n % 32] = 64;
+  }
+}
+
+/// The q block: MX36 [step][row][36 B] at q + QM_OFFSET words (mem tile order) -> the bf16 image [step][row][32] from
+/// q up, in place (a write never passes the next read). A 144-B ebs8 pop is 4 units: 2 x 64 values x the identity
+/// (exact: an int8 has 7 bits). idm: 4224 B of free L1 for the identity.
+COLD void deq_q(uint16_t *q, uint8_t *idm) {
+  make_identity(idm);
+  stage(idm, MX_POP);
+  const uint8_t *mx = (const uint8_t *)(q + 2 * QM_OFFSET);
+  bf16 *o = (bf16 *)q;
+  for (int i = 0; i < QM_CORE_WORDS / 36; i++, mx += 144, o += 128) {
+    fifo_state_t f;
+    addr_t c = 0;
+    v128mxint8_ebs8_unaligned *p = (v128mxint8_ebs8_unaligned *)mx;
+    fifo_ld_reset(p, f);
+    const v128mxint8_ebs8 a = fifo_ld_pop_2d_byte(p, f, 0, 0, c, 0);
+    aie::store_v(o, aie::accum<accfloat, 64>(mac_conf(extract_v64mxint8_ebs8(a, 0), v64accfloat{}, 1)).to_vector<bf16>());
+    aie::store_v(o + 64, aie::accum<accfloat, 64>(mac_conf(extract_v64mxint8_ebs8(a, 1), v64accfloat{}, 1)).to_vector<bf16>());
+  }
+}
+
+/// An out chunk: bf16 [CHUNK_ROWS][HEAD_DIM] in P -> MX36 rows (the HW quantize, 72 B a 64 values) from P up, in place.
+COLD void quant_out(bf16 *P) {
+  v64mxint8_ebs32_unaligned *p = (v64mxint8_ebs32_unaligned *)P;
+  fifo_state_t fs;
+  fifo_st_reset(fs);
+  for (int i = 0; i < CHUNK_ROWS * HEAD_DIM / 64; i++) {
+    aie::accum<accfloat, 64> a;
+    a.from_vector(aie::load_v<64>(P + 64 * i));
+    fifo_st_push_conv_v64mxint8_ebs32(p, a.to_native(), fs);
+  }
+  fifo_st_flush(p, fs);
 }
 
 /// n MX units (n <= ROWS) on PORT_K: core `row` keeps unit `row` in L1 (natural rows), the others drop it.
@@ -267,51 +311,43 @@ __attribute__((noinline)) void read_mx(uint8_t *mx, uint8_t *junk, int row, int 
 
 /// The dequant pass of a launch. The column has `cnt` MX units in each segment
 /// (kv head h, K then V): key blocks col, col + COLS, .. (unit k = block col + COLS k). The segments come in a row on
-/// PORT_K, ROWS units a group; core `row` takes unit `row` of a group and sends 2 out chunks a unit to the scratch
-/// buffer: K: bf16 rows [32 keys][256] each; V: V^T d tiles 0, 1, then 2, 3 (keys past kv_end: 0). A core with no
-/// unit in the last group (odd KV_HEADS) sends 2 pad chunks. q holds the MX unit and the identity [64 n][2 blocks]
+/// PORT_K, DQ_GROUP units a group. The mem tile sends 2 out chunks of each core in turn, so SHARE cores make a unit:
+/// core `row` takes unit row / SHARE and its pieces 2 (row % SHARE), + 1 (K: 16 rows [16 keys][256] each; V: V^T d
+/// tile; keys past kv_end: 0). A core with no unit in the last group sends 2 pad chunks. q holds the MX unit and the identity [64 n][2 blocks]
 /// (n < 32: block 0 has E 127, m 64 at k = n; block 1 is 0; n >= 32: other way).
 COLD void dequant(uint16_t *q, bf16 *P, uint8_t *junk, int cnt, int col, int row, int kv_end) {
   uint8_t *const mx = (uint8_t *)q, *const idm = mx + MX_BLOCK_BYTES;
-#pragma clang loop unroll(disable)
-  for (int i = 0; i < 64 * 66 / 4; i++)
-    ((int32_t *)idm)[i] = 0;
-#pragma clang loop unroll(disable)
-  for (int n = 0; n < 64; n++) {
-    uint8_t *b = idm + n * 66 + n / 32 * 33;
-    b[0] = 127;
-    b[1 + n % 32] = 64;
-  }
+  make_identity(idm);
   const int units = 2 * KV_HEADS * cnt;
   release(P, CORE_LOCK_O_DONE, 1);  // P is free (the DMA releases it after each out chunk)
-  for (int g = 0; g < units; g += ROWS) {
-    const int n = units - g < ROWS ? units - g : ROWS;
-    read_mx(mx, junk, row, n);
-    const int t = g + row;  // the unit of this core: unit k of segment seg (no division: a library call here)
+  constexpr int SHARE = PIECES / 2, DQ_GROUP = ROWS / SHARE;
+  static_assert(PIECES % 2 == 0 && ROWS % SHARE == 0);
+  const int own = (unsigned)row / SHARE;
+  const unsigned c0 = 2 * ((unsigned)row % SHARE);  // the unit of this core in a group, its first piece
+  for (int g = 0; g < units; g += DQ_GROUP) {
+    const int n = units - g < DQ_GROUP ? units - g : DQ_GROUP;
+    read_mx(mx, junk, own, n);
+    const int t = g + own;  // the unit of this core: unit k of segment seg (no division: a library call here)
     int seg = 0;
 #pragma unroll
     for (int i = 1; i < 2 * KV_HEADS; i++)
       seg += t >= i * cnt;
     const int k = t - seg * cnt;
-    const bool mine = row < n, is_k = !(seg & 1);
+    const bool mine = own < n, is_k = !(seg & 1);
     const int valid = kv_end - BLK * (col + COLS * k);
     if (mine && is_k)
       stage(idm, MX_POP);
-    for (int c = 0; c < 2; c++) {
+    constexpr int R = BLK / PIECES;  // K rows of a piece
+    for (unsigned c = c0; c < c0 + 2; c++) {  // a piece: PIECE_WORDS of data in an out chunk
       acquire_greater_equal(P, CORE_LOCK_O_DONE, 1);
       if (!mine) {
       } else if (is_k) {
-        deq_k(mx + 32 * c * MX_ROW_BYTES, P);
-        for (int r = valid - 32 * c < 0 ? 0 : valid - 32 * c; r < 32; r++)  // keys from kv_end: K = 0 (finite scores)
-          for (int i = 0; i < HEAD_DIM; i += 32)
-            aie::store_v(P + r * HEAD_DIM + i, aie::zeros<bf16, 32>());
-      } else {
+        deq_k(mx + R * c * MX_ROW_BYTES, P, valid - R * c);
+      } else {  // V^T d tile c to P (the other tile of the pair to P + 4096: not used; PM before time)
         if (valid > 0)
-          deq_vt(mx, idm, P, c);
-        if (valid < BLK) {
+          deq_vt(mx, idm, c & 1 ? P + 4096 : P, c & 1 ? P : P + 4096, c / 2);
+        if (valid < BLK)
           zero_after(P, valid, BLK, 32);
-          zero_after(P + 4096, valid, BLK, 32);
-        }
       }
       release(P, CORE_LOCK_O_CONS, 1);
     }
@@ -357,6 +393,7 @@ extern "C" __attribute__((minsize)) void attn_prefill_mx_core(uint16_t *q, float
       left--;
       const int t0 = tok0 + TOKENS * gs * (ROWS * j + row);  // token i of the q block sees the keys 0 .. t0 + i
       acquire_greater_equal(q, CORE_LOCK_Q_CONS, 1);
+      deq_q(q, (uint8_t *)P);  // P is free: the identity
       aie::store_v(l, aie::zeros<float, 32>());
       aie::store_v(l + 32, aie::zeros<float, 32>());
       int state = -1;  // the mask state of the bias image: 0 no key masked, 1 some, 2 all
@@ -399,6 +436,7 @@ extern "C" __attribute__((minsize)) void attn_prefill_mx_core(uint16_t *q, float
         } else {
           finalize_plain(P, y, l, CHUNK_ROWS * chunk);  // P is free: the out chunk is made in it
         }
+        quant_out(P);
         release(P, CORE_LOCK_O_CONS, 1);
         acquire_greater_equal(P, CORE_LOCK_O_DONE, 1);
       }

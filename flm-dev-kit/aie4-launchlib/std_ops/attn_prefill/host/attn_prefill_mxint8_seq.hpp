@@ -25,19 +25,20 @@
 //===----------------------------------------------------------------------===//
 // attn_prefill_mx: the same op with 64 q rows a core (attn_prefill_mxint8/iron/attn_prefill_mx_design.py), for each
 // pos + L up to the cache rows. One sequence a L: pos and the key count are in the header block. The cores read it;
-// the uC of each column copies the shim BD lengths of the call from the header buffer of core (c, 0).
+// uC 0 copies the shim BD lengths of the call from the header buffer of core (c, 0).
 //
 // Buffers: hdr     HDR_WORDS int32, made by pack_header(pos, L, blocks) before each call
-//          q       [L8][Q_HEADS][HEAD_DIM] bf16 (L8 = L rounded up to TOKENS = 8)
+//          q       [L8][Q_HEADS * HEAD_DIM / 32][36 B] MX36 units (the qk_norm_rope_mxint8 out; L8 = L rounded
+//                  up to TOKENS = 8)
 //          gate    [L8] rows of `gate_stride` bf16, the Q_HEADS x HEAD_DIM gate at the start (HAS_GATE only: with no
 //                  gate the buffer and the `gate`, `gate_stride` arguments of the app do not exist)
 //          k, v    MXINT8 caches [KV_HEADS][kv_rows][MX_ROW_BYTES] (a row: HEAD_DIM / 32 blocks [E][32 int8], value
 //                  int8 2^(E - 133)); rows 0 .. pos + L - 1 hold data; BLK blocks <= kv_rows
 //          scratch scratch_elems(cap) bf16, cap = the key blocks that the app can serve: the op writes bf16 K and V^T of
-//                  each kv head there ([kv head][K: cap blocks][64][256], [V^T: cap blocks][d tile][64 d][64 keys])
-//                  and reads it back; the end is
-//                  a dump area
-//          out     [L8][Q_HEADS][HEAD_DIM] bf16 (rows after L: garbage)
+//                  each kv head there ([kv head][K: cap blocks][16-row piece][16][256], [V^T: cap blocks][d tile]
+//                  [64 d][64 keys]; a block is SBLOCK_WORDS: PIECES pieces OUT_CHUNK_WORDS apart, as the cores send
+//                  them) and reads it back; the end is a dump area
+//          out     [L8][Q_HEADS * HEAD_DIM / 32][36 B] MX36 units (rows after L: garbage)
 // `blocks` = key_blocks(pos, L) (key blocks of BLK keys, a multiple of ROWS). The rounds of a column are in at most
 // K_CLASSES classes (rounds in a row, by L only); a round reads the blocks that the last token of its class can see
 // (class_blocks). Two ways to make an app: metadata(L, kv_rows, ..) serves each pos (cap = kv_rows / BLK);
@@ -90,9 +91,10 @@ inline int hdr_at(int i) { return i < 16 ? i : ROW_WORDS - 16 + i; }
 /// The MX units of a dequant segment (a kv head, K or V) of column c: the key blocks c, c + COLS, .. < blocks.
 inline int dq_units(int blocks, int c) { return (blocks - c + COLS - 1) / COLS; }
 
-/// The pad units of the last dequant segment of column c: the units of a column fill groups of ROWS (only an odd
-/// KV_HEADS needs them). They go to the dump area.
-inline int dq_pad(int blocks, int c) { return (ROWS - 2 * KV_HEADS * dq_units(blocks, c) % ROWS) % ROWS; }
+/// The pad units of the last dequant segment of column c: the units of a column fill groups of DQ_GROUP (the kernel:
+/// PIECES / 2 cores make a unit). 2 KV_HEADS units a block: no pad for DQ_GROUP 2. They go to the dump area.
+constexpr int DQ_GROUP = ROWS / (PIECES / 2);
+inline int dq_pad(int blocks, int c) { return (DQ_GROUP - 2 * KV_HEADS * dq_units(blocks, c) % DQ_GROUP) % DQ_GROUP; }
 
 /// Blocks of the dump area after the scratch of the kv heads: the pad items of the rounds (ROWS - 1) and the pad
 /// units of the dequant (odd KV_HEADS: at most block cap + 2 COLS - 1 of the last V^T).
@@ -109,7 +111,8 @@ inline void pack_header(int32_t *hdr, int pos, int L, int blocks, bool all = fal
   for (int c = 0; c < COLS; ++c) {
     hdr[hdr_at(HDR_IDX_ROUNDS + c)] = col_rounds(L, c);
     hdr[hdr_at(HDR_IDX_DQ + c)] = dq_units(blocks, c) * BLOCK_WORDS;
-    hdr[hdr_at(HDR_IDX_DQE + c)] = (dq_units(blocks, c) + dq_pad(blocks, c)) * BLOCK_WORDS;
+    hdr[hdr_at(HDR_IDX_DQO + c)] = dq_units(blocks, c) * SBLOCK_WORDS;  // even KV_HEADS: the DQE word (no pad)
+    hdr[hdr_at(HDR_IDX_DQE + c)] = (dq_units(blocks, c) + dq_pad(blocks, c)) * SBLOCK_WORDS;
     for (int i = 0; i < K_CLASSES; ++i)
       hdr[hdr_at(HDR_IDX_LEN + K_CLASSES * c + i)] =
           i * class_rounds(L) < col_rounds(L, c) ? (all ? blocks : class_blocks(pos, L, blocks, c, i)) * BLOCK_WORDS : 0;
@@ -117,8 +120,8 @@ inline void pack_header(int32_t *hdr, int pos, int L, int blocks, bool all = fal
 }
 
 /// bf16 elements of the scratch buffer of an app for `blocks` key blocks: the bf16 K and the V^T of each kv head,
-/// then the dump area.
-inline size_t scratch_elems(int blocks) { return ((size_t)2 * KV_HEADS * blocks + DUMP_BLOCKS) * BLOCK_WORDS * 2; }
+/// then the dump area. A block takes SBLOCK_WORDS: PIECES pieces of PIECE_WORDS, OUT_CHUNK_WORDS apart.
+inline size_t scratch_elems(int blocks) { return ((size_t)2 * KV_HEADS * blocks + DUMP_BLOCKS) * SBLOCK_WORDS * 2; }
 
 /// `cap`: the key blocks that the app can serve (the layout of the scratch buffer); a call needs key_blocks <= cap.
 /// gate_stride and gate: not used without HAS_GATE.
@@ -127,12 +130,12 @@ inline void prefill(npu_utils::npu_sequence &seq, int L, int cap, int kv_rows, i
   if (L < 1 || cap < ROWS || cap % ROWS || cap * BLK > kv_rows || (HAS_GATE && gate_stride % 2))
     throw std::invalid_argument(std::format("attn_prefill_mx: L {}, capacity {} blocks (a multiple of {}), kv_rows {}, "
                                             "gate_stride {}", L, cap, ROWS, kv_rows, gate_stride));
-  constexpr uint32_t TILE_WORDS = BLOCK_WORDS / TILES;  // a V^T d tile of a block: [64 d][64 keys]
-  const uint32_t mx_head_words = (uint32_t)kv_rows * MX_ROW_WORDS, row_words = KV_HEADS * Q_WORDS;
+  static_assert(PIECE_WORDS == BLOCK_WORDS / TILES);  // a piece in the scratch: a V^T d tile [64 d][64 keys]
+  const uint32_t mx_head_words = (uint32_t)kv_rows * MX_ROW_WORDS, row_words = KV_HEADS * QM_WORDS;
   constexpr uint32_t MX_BLOCK_WORDS = BLK * MX_ROW_WORDS;  // an MX key block in DDR (4224 words)
   [[maybe_unused]] const uint32_t gate_words = (uint32_t)gate_stride / 2;
   const uint32_t step = group_stride(L) * TOKENS;
-  const uint32_t cap_words = (uint32_t)cap * BLOCK_WORDS;
+  const uint32_t cap_words = (uint32_t)cap * SBLOCK_WORDS;
   const uint32_t dump = 2 * KV_HEADS * cap_words;  // word offset of the dump area in the scratch buffer
   const uint32_t per = class_rounds(L);
   const bool split = split_heads(L);  // column c runs only kv head c
@@ -152,13 +155,13 @@ inline void prefill(npu_utils::npu_sequence &seq, int L, int cap, int kv_rows, i
     const shim_channel cq{c, dma_dir::mm2s, SHIM_Q};
     [[maybe_unused]] const shim_channel cg{c, dma_dir::mm2s, SHIM_G};  // HAS_GATE only
     const int h = split ? c : j;
-    const uint32_t g0 = group0(L, c), at = g0 * TOKENS * row_words + h * Q_WORDS;
-    shim_copy(seq, cq, SHIM_BD_Q, q, at, {n, 1, TOKENS, Q_WORDS}, {step * row_words, 0, row_words, 1});
+    const uint32_t g0 = group0(L, c), at = g0 * TOKENS * row_words + h * QM_WORDS;
+    shim_copy(seq, cq, SHIM_BD_Q, q, at, {n, 1, TOKENS, QM_WORDS}, {step * row_words, 0, row_words, 1});
     if constexpr (HAS_GATE)
       shim_copy(seq, cg, SHIM_BD_GATE, gate, g0 * TOKENS * gate_words + h * Q_WORDS, {n, 1, TOKENS, Q_WORDS},
                 {step * gate_words, 0, gate_words, 1});
     if (pad) {
-      shim_linear(seq, cq, SHIM_BD_Q + 1, scratch, dump, pad * CORE_WORDS);
+      shim_linear(seq, cq, SHIM_BD_Q + 1, scratch, dump, pad * QM_CORE_WORDS);
       if constexpr (HAS_GATE)
         shim_linear(seq, cg, SHIM_BD_GATE + 1, scratch, dump, pad * CORE_WORDS);
     }
@@ -170,7 +173,8 @@ inline void prefill(npu_utils::npu_sequence &seq, int L, int cap, int kv_rows, i
   for (int c = 0; c < COLS; ++c) {
     const shim_channel ck{c, dma_dir::mm2s, SHIM_K}, co{c, dma_dir::s2mm, SHIM_OUT};
     std::vector<npu_utils::uc_op> ops{npu_utils::uc_read32{0, seq.buffer_addr(HDR_BUF_NAME + std::format("_{}_0", c), HDR_IDX_DQ + c)},
-                                      npu_utils::uc_read32{1, seq.buffer_addr(HDR_BUF_NAME + std::format("_{}_0", c), HDR_IDX_DQE + c)}};
+                                      npu_utils::uc_read32{1, seq.buffer_addr(HDR_BUF_NAME + std::format("_{}_0", c), HDR_IDX_DQE + c)},
+                                      npu_utils::uc_read32{2, seq.buffer_addr(HDR_BUF_NAME + std::format("_{}_0", c), HDR_IDX_DQO + c)}};
     for (int h = 0; h < KV_HEADS; ++h)
       for (int kind = 0; kind < 2; ++kind) {
         const Bind &b = kind ? v : k;
@@ -180,12 +184,12 @@ inline void prefill(npu_utils::npu_sequence &seq, int L, int cap, int kv_rows, i
                                .sizes = {1, 2, 1, BLOCK_WORDS / MX_UNIT_WORDS, MX_UNIT_WORDS},
                                .strides = {0, COLS * MX_BLOCK_WORDS, 0, MX_UNIT_STEP, 1}, .push = false});
         seq.npu_dma_memcpy_nd({.metadata = co, .bd_id = bo, .mem = scratch.mem(),
-                               .offsets = {0, 0, 0, 0, scratch.word() + (2 * h + kind) * cap_words + c * BLOCK_WORDS},
-                               .sizes = {1, 2, 1, BLOCK_WORDS / 1024, 1024},
-                               .strides = {0, COLS * BLOCK_WORDS, 0, 1024, 1}, .push = false});
+                               .offsets = {0, 0, 0, 0, scratch.word() + (2 * h + kind) * cap_words + c * SBLOCK_WORDS},
+                               .sizes = {1, 2, 1, SBLOCK_WORDS / 1024, 1024},
+                               .strides = {0, COLS * SBLOCK_WORDS, 0, 1024, 1}, .push = false});
         const bool last = h == KV_HEADS - 1 && kind == 1;
         ops.push_back(npu_utils::uc_write32_d{npu_utils::npu_sequence::shim_bd_addr(ck, bi, 2), 0});
-        ops.push_back(npu_utils::uc_write32_d{npu_utils::npu_sequence::shim_bd_addr(co, bo, 2), last ? 1u : 0u});
+        ops.push_back(npu_utils::uc_write32_d{npu_utils::npu_sequence::shim_bd_addr(co, bo, 2), last ? 1u : 2u});
       }
     seq.npu_uc_bundle(ops);
     for (int i = 0; i < 2 * KV_HEADS; ++i)
@@ -208,7 +212,7 @@ inline void prefill(npu_utils::npu_sequence &seq, int L, int cap, int kv_rows, i
     const shim_channel ck{c, dma_dir::mm2s, SHIM_K}, cv{c, dma_dir::mm2s, SHIM_V};
     const shim_channel co{c, dma_dir::s2mm, SHIM_OUT};
     const int h = split ? c : j;
-    const uint32_t g0 = group0(L, c), at = g0 * TOKENS * row_words + h * Q_WORDS;
+    const uint32_t g0 = group0(L, c), at = g0 * TOKENS * row_words + h * QM_WORDS;
     if (phase == 1) {
       seq.npu_dma_wait(co);  // the out of the head
       continue;
@@ -222,11 +226,12 @@ inline void prefill(npu_utils::npu_sequence &seq, int L, int cap, int kv_rows, i
     for (uint32_t i = 0; i < classes; ++i) {
       seq.npu_dma_memcpy_nd({.metadata = ck, .bd_id = SHIM_BD_K + i, .mem = scratch.mem(),
                              .offsets = {0, 0, 0, 0, scratch.word() + 2 * h * cap_words},
-                             .sizes = {1, 1, 1, 1, BLOCK_WORDS}, .strides = {0, 0, 0, 0, 1}, .push = false});
+                             .sizes = {1, 2, 1, PIECES, PIECE_WORDS}, .strides = {0, SBLOCK_WORDS, 0, OUT_CHUNK_WORDS, 1},
+                             .push = false});
       seq.npu_dma_memcpy_nd({.metadata = cv, .bd_id = SHIM_BD_VT + i, .mem = scratch.mem(),
                              .offsets = {0, 0, 0, 0, scratch.word() + 2 * h * cap_words + cap_words},
-                             .sizes = {1, 2, TILES, PASS, TILE_WORDS},
-                             .strides = {0, PASS * BLOCK_WORDS, TILE_WORDS, BLOCK_WORDS, 1}, .push = false});
+                             .sizes = {1, 2, TILES, PASS, PIECE_WORDS},
+                             .strides = {0, PASS * SBLOCK_WORDS, OUT_CHUNK_WORDS, SBLOCK_WORDS, 1}, .push = false});
       ops.push_back(npu_utils::uc_read32{i, seq.buffer_addr(HDR_BUF_NAME + std::format("_{}_0", c), HDR_IDX_LEN + K_CLASSES * c + i)});
     }
     for (uint32_t i = 0; i < classes; ++i) {
@@ -238,13 +243,14 @@ inline void prefill(npu_utils::npu_sequence &seq, int L, int cap, int kv_rows, i
       seq.npu_push_bd(ck, SHIM_BD_K + i, false, std::min(per, rounds - i * per) - 1);
       seq.npu_push_bd(cv, SHIM_BD_VT + i, false, std::min(per, rounds - i * per) - 1);
     }
-    shim_copy(seq, co, SHIM_BD_OUT, out, at, {n, 1, TOKENS, Q_WORDS}, {step * row_words, 0, row_words, 1}, pad == 0);
+    shim_copy(seq, co, SHIM_BD_OUT, out, at, {n, 1, TOKENS, QM_WORDS}, {step * row_words, 0, row_words, 1}, pad == 0);
     if (pad)
-      shim_linear(seq, co, SHIM_BD_OUT + 1, scratch, dump, pad * CORE_WORDS, true);
+      shim_linear(seq, co, SHIM_BD_OUT + 1, scratch, dump, pad * QM_CORE_WORDS, true);
   }
 }
 
-/// prefill as an op of an app (program attn_prefill_mxint8/attn_prefill_mx). `rerun` is possible.
+/// prefill as an op of an app (program attn_prefill_mxint8/attn_prefill_mx). `rerun` is set: the header block of
+/// each call carries all data that changes from call to call.
 /// With HAS_GATE the constructors take `gate_stride` and `gate` (the buffer of the call has them: hdr, q, gate, k, v,
 /// scratch, out). Without: no gate_stride and no gate (hdr, q, k, v, scratch, out).
 struct metadata : npu_utils::npu_metadata {
@@ -253,22 +259,22 @@ struct metadata : npu_utils::npu_metadata {
   template <bool G = HAS_GATE> requires G
   metadata(int L, int kv_rows, int gate_stride, Bind hdr, Bind q, Bind gate, Bind k, Bind v, Bind scratch, Bind out)
       : npu_metadata("attn_prefill_mxint8/attn_prefill_mx", seq_gen), L(L), blocks(kv_rows / BLK / ROWS * ROWS),
-        kv_rows(kv_rows), gate_stride(gate_stride), hdr(hdr), q(q), gate(gate), k(k), v(v), scratch(scratch), out(out) {}
+        kv_rows(kv_rows), gate_stride(gate_stride), hdr(hdr), q(q), gate(gate), k(k), v(v), scratch(scratch), out(out) { rerun = true; }
   /// An app for the calls with key_blocks(pos, L) <= blocks: scratch_elems(blocks) bf16 of scratch.
   template <bool G = HAS_GATE> requires G
   metadata(int L, int blocks, int kv_rows, int gate_stride, Bind hdr, Bind q, Bind gate, Bind k, Bind v, Bind scratch,
            Bind out)
       : npu_metadata("attn_prefill_mxint8/attn_prefill_mx", seq_gen), L(L), blocks(blocks), kv_rows(kv_rows),
-        gate_stride(gate_stride), hdr(hdr), q(q), gate(gate), k(k), v(v), scratch(scratch), out(out) {}
+        gate_stride(gate_stride), hdr(hdr), q(q), gate(gate), k(k), v(v), scratch(scratch), out(out) { rerun = true; }
   /// No gate: the same two forms without `gate_stride` and `gate`.
   template <bool G = HAS_GATE> requires(!G)
   metadata(int L, int kv_rows, Bind hdr, Bind q, Bind k, Bind v, Bind scratch, Bind out)
       : npu_metadata("attn_prefill_mxint8/attn_prefill_mx", seq_gen), L(L), blocks(kv_rows / BLK / ROWS * ROWS),
-        kv_rows(kv_rows), gate_stride(0), hdr(hdr), q(q), gate(), k(k), v(v), scratch(scratch), out(out) {}
+        kv_rows(kv_rows), gate_stride(0), hdr(hdr), q(q), gate(), k(k), v(v), scratch(scratch), out(out) { rerun = true; }
   template <bool G = HAS_GATE> requires(!G)
   metadata(int L, int blocks, int kv_rows, Bind hdr, Bind q, Bind k, Bind v, Bind scratch, Bind out)
       : npu_metadata("attn_prefill_mxint8/attn_prefill_mx", seq_gen), L(L), blocks(blocks), kv_rows(kv_rows), gate_stride(0),
-        hdr(hdr), q(q), gate(), k(k), v(v), scratch(scratch), out(out) {}
+        hdr(hdr), q(q), gate(), k(k), v(v), scratch(scratch), out(out) { rerun = true; }
   int L, blocks, kv_rows, gate_stride;  // gate_stride, gate: not used without HAS_GATE
   Bind hdr, q, gate, k, v, scratch, out;
   static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {

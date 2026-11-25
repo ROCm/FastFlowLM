@@ -21,7 +21,7 @@ Other sizes: this file stops with a message.
 L tokens at pos .. pos + L - 1 against the cache rows 0 .. pos + L - 1. The key count is a run-time value: the host
 puts pos, L, the key blocks of the call (`blocks` of BLK keys, a multiple of ROWS, pos + L <= BLK blocks) and the
 lengths of the shim BDs that depend on them in a header block (HDR_WORDS words), the first block on the K channel.
-Core (c, 0) keeps the first words in L1 and releases the header lock; the uC of column c copies the lengths into the
+Core (c, 0) keeps the first words in L1 and releases the header lock; uC 0 copies the lengths into the
 shim BDs. One sequence a L.
 
 A round = ROWS token groups of TOKENS tokens, one a core: column c has the groups c, c + COLS, ..; core r of round
@@ -43,7 +43,7 @@ Per column:
                   MT_MM2S_O (cores 0..3 in turn) --> shim S2MM SHIM_OUT
 
 Locks (counting semaphores):
-  core: header: ready (init 0: core (c, 0) releases it when the header is in L1; the uC of the column takes it)
+  core: header: ready (init 0: core (c, 0) releases it when the header is in L1; uC 0 takes it)
         q:     prod (init 0: the kernel opens it) and cons (init 0)
         gate:  prod (init 0: the kernel opens the P buffer for a gate chunk) and cons (init 0)   (HAS_GATE only)
         out:   cons (init 0: a chunk in the P buffer is ready) and done (init 0: it is sent)
@@ -167,7 +167,22 @@ def make_numbers(config):
     n.add("CORE_WORDS", n.TOKENS * n.Q_WORDS, "int32 of the q (or gate, or out) of a core in a round (= BLOCK_WORDS).")
     assert n.CORE_WORDS == n.BLOCK_WORDS
     n.add("ITEM_WORDS", n.ROWS * n.CORE_WORDS, "int32 of the q (or gate, or out) of a round.")
-    n.add("CHUNK_WORDS", n.CORE_WORDS // 2, "int32 of a gate / out chunk (and of a K / V^T chunk of the dequant pass).")
+    n.add("CHUNK_WORDS", n.CORE_WORDS // 2, "int32 of a bf16 gate chunk (CHUNK_ROWS rows).")
+    # q and out are MX36 rows (the edge form of qk_norm_rope_mxint8 and dqmm x36): a q head is HEAD_DIM / 32 units
+    # [4 x (E uint8, 8 int8)] of 36 B (9 words)
+    n.add("QM_UNIT_WORDS", 9, "int32 of an MX36 unit (32 values).")
+    n.add("QM_ROW_WORDS", n.HEAD_DIM // 32 * n.QM_UNIT_WORDS, "int32 of the MX36 q (or out) of a q head.")
+    n.add("QM_WORDS", n.GROUP * n.QM_ROW_WORDS, "int32 of the MX36 q (or out) of a token and a kv head.")
+    n.add("QM_CORE_WORDS", n.TOKENS * n.QM_WORDS, "int32 of the MX36 q (or out) of a core in a round.")
+    n.add("QM_OFFSET", n.CORE_WORDS - n.QM_CORE_WORDS, "int32 offset of the MX36 q in the q buffer: the core makes "
+          "the bf16 q in place, from word 0 up.")
+    n.add("OUT_CHUNK_WORDS", n.CHUNK_ROWS * n.QM_ROW_WORDS, "int32 of a core out chunk: CHUNK_ROWS MX36 rows of out, "
+          "or a piece of the dequant pass (PIECE_WORDS of data, then pad).")
+    n.add("PIECES", 4, "Out chunks of the dequant pass a key block (K: BLK / PIECES rows; V^T: one d tile).")
+    n.add("PIECE_WORDS", n.BLOCK_WORDS // n.PIECES, "int32 of data in an out chunk of the dequant pass.")
+    assert n.PIECE_WORDS <= n.OUT_CHUNK_WORDS and n.PIECES == n.TILES
+    n.add("SBLOCK_WORDS", n.PIECES * n.OUT_CHUNK_WORDS, "int32 of a key block in the scratch buffer: PIECES chunks "
+          "of OUT_CHUNK_WORDS (data, then pad).")
     n.add("P_WORDS", n.PASS * 2048, "int32 of the P buffer (PASS key blocks x 64 rows x 64 bf16).")
     assert n.CHUNK_WORDS <= n.P_WORDS
     n.add("VT_PASS_WORDS", n.PASS * n.BLOCK_WORDS, "int32 of the V^T of a pass ([d tile][block][64 d][64 keys]).")
@@ -189,20 +204,24 @@ def make_numbers(config):
     n.add("HDR_IDX_L", 1, "Index in the header: L, the tokens of the call.")
     n.add("HDR_IDX_PER", 2, "Index in the header: the rounds of a class (rounds in a row with one block count).")
     n.add("HDR_IDX_ROUNDS", 3, "Index in the header: the rounds of column 0; + column.")
-    n.add("HDR_IDX_DQ", 3 + n.COLS, "Index in the header: words of a dequant segment of column 0 (its MX units x "
-          "BLOCK_WORDS: a BD length of the MX in and of the bf16 out); + column.")
+    n.add("HDR_IDX_DQ", 3 + n.COLS, "Index in the header: words of the MX in of a dequant segment of column 0 (its "
+          "MX units x BLOCK_WORDS); + column.")
     n.add("HDR_IDX_DQE", 3 + 2 * n.COLS, "Index in the header: words of the last dequant out segment of column 0 "
-          "(with the pad units of an odd KV_HEADS); + column.")
-    n.add("K_CLASSES", 6, "Largest number of classes of rounds of a column (a shim BD each on K and on V^T).")
-    n.add("HDR_IDX_LEN", 3 + 3 * n.COLS, "Index in the header: words of the K blocks of a round of class 0 of column 0 "
-          "(a BD length); + K_CLASSES column + class.")
-    n.add("HDR_IDX_HEADS", 3 + 3 * n.COLS + n.COLS * n.K_CLASSES, "Index in the header: the kv heads that a column "
-          "runs (KV_HEADS; 1 in a short call: column c runs kv head c).")
-    n.add("HDR_IDX_GSTRIDE", 4 + 3 * n.COLS + n.COLS * n.K_CLASSES, "Index in the header: token groups from a core to "
-          "the next one (COLS: column c has the groups c, c + COLS, ..; 1 in a short call: each column has all groups).")
+          "(its units and the pad units of an odd KV_HEADS, x SBLOCK_WORDS); + column.")
+    odd = n.KV_HEADS % 2  # pad units: the out of the other dequant segments needs its own length
+    n.add("HDR_IDX_DQO", 3 + 3 * n.COLS if odd else n.HDR_IDX_DQE, "Index in the header: words of the bf16 out of a "
+          "dequant segment of column 0 (its units x SBLOCK_WORDS; even KV_HEADS: = DQE, no pad); + column.")
     n.add("HDR_BUF_WORDS", 32, "int32 of the header buffer of a core (one stream word: the words 0..15 of the key "
           "rows 0 and 1 of the header block; host: hdr_at).")
-    assert n.HDR_IDX_GSTRIDE < n.HDR_BUF_WORDS
+    n.add("K_CLASSES", min(6, (n.HDR_BUF_WORDS - 5 - (3 + odd) * n.COLS) // n.COLS),
+          "Largest number of classes of rounds of a column (a shim BD each on K and on V^T; the header must hold them).")
+    n.add("HDR_IDX_LEN", 3 + (3 + odd) * n.COLS, "Index in the header: words of the K blocks of a round of class 0 of "
+          "column 0 (a BD length); + K_CLASSES column + class.")
+    n.add("HDR_IDX_HEADS", n.HDR_IDX_LEN + n.COLS * n.K_CLASSES, "Index in the header: the kv heads that a column "
+          "runs (KV_HEADS; 1 in a short call: column c runs kv head c).")
+    n.add("HDR_IDX_GSTRIDE", n.HDR_IDX_HEADS + 1, "Index in the header: token groups from a core to "
+          "the next one (COLS: column c has the groups c, c + COLS, ..; 1 in a short call: each column has all groups).")
+    assert n.K_CLASSES >= 2 and n.HDR_IDX_GSTRIDE < n.HDR_BUF_WORDS
     n.add("HDR_WORDS", n.BLOCK_WORDS, "int32 of the header buffer of the host (one block; the first HDR_BUF_WORDS count).")
     n.add("HDR_PAIRS", n.STEPS * 16 - 1, "attn_hdr argument: the header block is 2 + 2 HDR_PAIRS stream words of 128 B.")
     # Core locks: the kernel uses the lock numbers (ids from CORE_LOCK_BASE), not arguments (program memory)
@@ -232,6 +251,11 @@ def make_numbers(config):
     n.add("SHIM_BD_DQ_OUT", 24, "First shim BD of the bf16 out of the dequant pass (SHIM_OUT): + 2 kv head + (0 K, "
           "1 V^T); written again for the rounds after the dequant pass.")
     assert n.SHIM_BD_DQ_OUT + 2 * n.KV_HEADS <= 32
+    # make trace: one call (the sequence at the end of design(); host/trace_attn_prefill_mxint8.cpp runs it)
+    n.add("TRACE_L", 256, "Tokens of the traced call.")
+    n.add("TRACE_POS", 1000, "pos of the traced call.")
+    n.add("TRACE_BLOCKS", -(-(n.TRACE_POS + n.TRACE_L) // (n.BLK * n.ROWS)) * n.ROWS, "Key blocks of the traced call.")
+    n.add("TRACE_KV_ROWS", n.TRACE_BLOCKS * n.BLK, "Rows of a head in the cache of the traced call.")
     return n
 
 
@@ -245,8 +269,12 @@ def design(n, trace_size=0):
     blk_ty = vector(n.BLOCK_WORDS, np.int32)
     vt_ty = vector(n.VT_PASS_WORDS, np.int32)
     item_ty = vector(n.ITEM_WORDS, np.int32)
+    qm_item_ty = vector(n.ROWS * n.QM_CORE_WORDS, np.int32)
+    mo_ty = vector(2 * n.OUT_CHUNK_WORDS, np.int32)
 
     step_dims = dict(sizes=[n.STEPS, n.BLK, 16], strides=[16, n.ROW_WORDS, 1])  # natural rows -> image / step order
+    # MX36 q rows [row][STEPS units] -> step order [step][row][unit] (the core makes the bf16 image in place)
+    qm_dims = dict(sizes=[n.STEPS, n.ROWS_Q, n.QM_UNIT_WORDS], strides=[n.QM_UNIT_WORDS, n.QM_ROW_WORDS, 1])
     # V^T d tiles [64 d][64 keys] of a pass unit -> image order [half][64 d][32 keys] a tile
     vt_dims = dict(sizes=[n.TILES * n.PASS, 2, 64, 16], strides=[n.BLOCK_WORDS // n.TILES, 16, 32, 1])
 
@@ -275,12 +303,12 @@ def design(n, trace_size=0):
                 kernel(q, *[y[t % n.TILES] for t in range(4)], ol, p, img, xb, hdr, constant(c), constant(r))
 
         chunk = dict(length=n.CHUNK_WORDS)
-        qg = [Bd(q, q_prod, q_cons)]  # the q block, then (gate) the 2 gate chunks into P
+        qg = [Bd(q, q_prod, q_cons, offset=n.QM_OFFSET, length=n.QM_CORE_WORDS)]  # MX q, then (gate) 2 gate chunks into P
         if n.HAS_GATE:
             qg += [Bd(p, g_prod, g_cons, **chunk), Bd(p, g_prod, g_cons, **chunk)]
         chains = [
             Chain(DMAChannelDir.S2MM, CT_S2MM_QG, qg),
-            Chain(DMAChannelDir.MM2S, CT_MM2S_OUT, [Bd(p, o_cons, o_done, **chunk)]),
+            Chain(DMAChannelDir.MM2S, CT_MM2S_OUT, [Bd(p, o_cons, o_done, length=n.OUT_CHUNK_WORDS)]),
         ]
 
         @mem(ct)
@@ -291,9 +319,9 @@ def design(n, trace_size=0):
         """The mem tile of column c: the K block and V^T pass slots, the q, gate and out items."""
         kb = [buffer(mt, blk_ty, name=f"apr_kb{i}_{c}") for i in range(2)]
         vb = [buffer(mt, vt_ty, name=f"apr_vb{i}_{c}") for i in range(2)]
-        mq = [buffer(mt, item_ty, name=f"apr_mq{i}_{c}") for i in range(2)]
+        mq = [buffer(mt, qm_item_ty, name=f"apr_mq{i}_{c}") for i in range(2)]
         mg = [buffer(mt, item_ty, name=f"apr_mg{i}_{c}") for i in range(2)] if n.HAS_GATE else []
-        mo = [[buffer(mt, q_ty, name=f"apr_mo{r}_{i}_{c}") for i in range(2)] for r in range(n.ROWS)]
+        mo = [[buffer(mt, mo_ty, name=f"apr_mo{r}_{i}_{c}") for i in range(2)] for r in range(n.ROWS)]
         k_prod = lock(mt, init=2)
         k_cons = lock(mt, init=0)
         v_prod = lock(mt, init=2)
@@ -325,7 +353,8 @@ def design(n, trace_size=0):
             mine = dict(offset=r * n.CORE_WORDS, length=n.CORE_WORDS)
             qg = []
             for i in range(2):
-                qg.append(Bd(mq[i], mq_full[i], mq_free[i], **mine, **step_dims))
+                qg.append(Bd(mq[i], mq_full[i], mq_free[i], offset=r * n.QM_CORE_WORDS, length=n.QM_CORE_WORDS,
+                             **qm_dims))
                 if n.HAS_GATE:
                     qg.append(Bd(mg[i], mg_full[i], mg_free[i], **mine))
             chains.append(Chain(DMAChannelDir.MM2S, MT_MM2S_QG[r], qg))
@@ -379,11 +408,132 @@ def design(n, trace_size=0):
                 dma_flow(cores[c][r], CT_MM2S_OUT, mems[c], MT_S2MM_O[r])
             dma_flow(mems[c], MT_MM2S_O, shims[c], n.SHIM_OUT)
 
-        # The host makes the sequence (host/attn_prefill_mxint8_seq.hpp). With no sequence, aiebu-asm crashes on the full
-        # ELF of aiecc (not used): an empty one. No trace build (the bf16 op has one).
-        @runtime_sequence(vector(1, np.int32))
-        def _(_unused):
-            pass
+        if not trace_size:
+            # The host makes the sequence (host/attn_prefill_mxint8_seq.hpp). With no sequence, aiebu-asm crashes on
+            # the full ELF of aiecc (not used): an empty one.
+            @runtime_sequence(vector(1, np.int32))
+            def _(_unused):
+                pass
+            return
+
+        # ---- make trace: the column 0 cores and its mem tile, and one call of TRACE_L tokens at TRACE_POS (prefill of
+        # host/attn_prefill_mxint8_seq.hpp with static lengths: the host packs the header with all = true, so each
+        # round reads all blocks; no uC op). 7 buffers (trace.toml); no gate: 6, no `gate` (trace_nogate.toml) ----
+        from design.common import trace_api as ptrace  # NPU_Visualization (trace.mk sets PYTHONPATH)
+        traces = ptrace.add_traces(trace_size, cores=cores[0], memtiles=mems[:1],
+                                   memtile_channel=(MT_S2MM_K, MT_MM2S_K), first_packet_id=16)
+        L, blocks, kv_rows = n.TRACE_L, n.TRACE_BLOCKS, n.TRACE_KV_ROWS
+        groups = -(-L // n.TOKENS)
+        assert groups > 2 * n.ROWS  # not a short call (split_heads)
+        mx_head_words, mx_block_words = kv_rows * n.MX_ROW_WORDS, n.BLK * n.MX_ROW_WORDS
+        cap_words = blocks * n.SBLOCK_WORDS
+        row_words = n.KV_HEADS * n.QM_WORDS
+        gate_words = n.KV_HEADS * n.Q_WORDS      # the trace host: a gate row is the Q_HEADS x HEAD_DIM gate only
+        step = n.COLS * n.TOKENS
+        dump = 2 * n.KV_HEADS * cap_words        # the dump area in the scratch buffer
+        dq_group = n.ROWS // (n.PIECES // 2)
+        dump_blocks = 3 * n.COLS if n.KV_HEADS % 2 else n.ROWS - 1
+        names = {}
+        for c in range(n.COLS):
+            for key, channel, direction in (
+                    ("k", n.SHIM_K, DMAChannelDir.MM2S), ("v", n.SHIM_V, DMAChannelDir.MM2S),
+                    ("q", n.SHIM_Q, DMAChannelDir.MM2S), ("g", n.SHIM_G, DMAChannelDir.MM2S),
+                    ("o", n.SHIM_OUT, DMAChannelDir.S2MM)):
+                if key == "g" and not n.HAS_GATE:
+                    continue
+                names[key, c] = f"apr_shim_{key}_{c}"
+                shim_dma_allocation(names[key, c], shims[c], direction, channel)
+        col_groups = [(groups - c + n.COLS - 1) // n.COLS if groups > c else 0 for c in range(n.COLS)]
+
+        def linear(name, bd, buf, at, words, **kw):
+            npu_dma_memcpy_nd(metadata=name, bd_id=bd, mem=buf, offsets=[0, 0, 0, at], sizes=[1, 1, 1, words],
+                              strides=[0, 0, 0, 1], **kw)
+
+        hdr_t = vector(n.HDR_WORDS, np.int32)
+        q_t = vector(groups * n.TOKENS * row_words, np.int32)
+        gate_t = vector(groups * n.TOKENS * gate_words, np.int32)
+        cache_t = vector(n.KV_HEADS * mx_head_words, np.int32)
+        scratch_t = vector(dump + dump_blocks * n.SBLOCK_WORDS, np.int32)
+
+        def push_q(c, h, q, gate, scratch):
+            ng = col_groups[c]
+            pad = -ng % n.ROWS
+            npu_dma_memcpy_nd(metadata=names["q", c], bd_id=n.SHIM_BD_Q, mem=q,
+                              offsets=[0, 0, 0, c * n.TOKENS * row_words + h * n.QM_WORDS],
+                              sizes=[ng, 1, n.TOKENS, n.QM_WORDS], strides=[step * row_words, 0, row_words, 1])
+            if n.HAS_GATE:
+                npu_dma_memcpy_nd(metadata=names["g", c], bd_id=n.SHIM_BD_GATE, mem=gate,
+                                  offsets=[0, 0, 0, c * n.TOKENS * gate_words + h * n.Q_WORDS],
+                                  sizes=[ng, 1, n.TOKENS, n.Q_WORDS], strides=[step * gate_words, 0, gate_words, 1])
+            if pad:
+                linear(names["q", c], n.SHIM_BD_Q + 1, scratch, dump, pad * n.QM_CORE_WORDS)
+                if n.HAS_GATE:
+                    linear(names["g", c], n.SHIM_BD_GATE + 1, scratch, dump, pad * n.CORE_WORDS)
+
+        def body(hdr, q, gate, k, v, scratch, out):  # gate: None without HAS_GATE
+            ptrace.start_traces(trace_size, traces)
+            for c in range(n.COLS):
+                linear(names["k", c], n.SHIM_BD_HDR, hdr, 0, n.HDR_WORDS)
+            # the dequant pass: column c makes the bf16 K and V^T of the key blocks c, c + COLS, .. of each kv head
+            for c in range(n.COLS):
+                units = (blocks - c + n.COLS - 1) // n.COLS
+                pad = -(2 * n.KV_HEADS * units) % dq_group
+                for h in range(n.KV_HEADS):
+                    for kind, buf in ((0, k), (1, v)):
+                        npu_dma_memcpy_nd(metadata=names["k", c], bd_id=n.SHIM_BD_MX + 2 * h + kind, mem=buf,
+                                          offsets=[0, 0, 0, 0, h * mx_head_words + c * mx_block_words],
+                                          sizes=[1, units, 1, n.BLOCK_WORDS // n.MX_UNIT_WORDS, n.MX_UNIT_WORDS],
+                                          strides=[0, n.COLS * mx_block_words, 0, n.MX_UNIT_STEP, 1])
+                for h in range(n.KV_HEADS):
+                    for kind in range(2):
+                        last = h == n.KV_HEADS - 1 and kind == 1
+                        npu_dma_memcpy_nd(metadata=names["o", c], bd_id=n.SHIM_BD_DQ_OUT + 2 * h + kind, mem=scratch,
+                                          offsets=[0, 0, 0, 0, (2 * h + kind) * cap_words + c * n.SBLOCK_WORDS],
+                                          sizes=[1, units + (pad if last else 0), 1, n.SBLOCK_WORDS // 1024, 1024],
+                                          strides=[0, n.COLS * n.SBLOCK_WORDS, 0, 1024, 1], issue_token=True)
+                if col_groups[c]:
+                    push_q(c, 0, q, gate, scratch)
+            # aiecc makes each S2MM BD send a token: one wait a BD
+            for c in range(n.COLS):
+                for _ in range(2 * n.KV_HEADS):
+                    npu_dma_wait(names["o", c])
+            for h in range(n.KV_HEADS):
+                for c in range(n.COLS):
+                    ng = col_groups[c]
+                    if not ng:
+                        continue
+                    rounds = -(-ng // n.ROWS)
+                    if h > 0:
+                        push_q(c, h, q, gate, scratch)
+                    npu_dma_memcpy_nd(metadata=names["k", c], bd_id=n.SHIM_BD_K, mem=scratch,
+                                      offsets=[0, 0, 0, 0, 2 * h * cap_words],
+                                      sizes=[rounds, blocks, 1, n.PIECES, n.PIECE_WORDS],
+                                      strides=[0, n.SBLOCK_WORDS, 0, n.OUT_CHUNK_WORDS, 1])
+                    npu_dma_memcpy_nd(metadata=names["v", c], bd_id=n.SHIM_BD_VT, mem=scratch,
+                                      offsets=[0, 0, 0, 0, 2 * h * cap_words + cap_words],
+                                      sizes=[rounds, blocks // n.PASS, n.TILES, n.PASS, n.PIECE_WORDS],
+                                      strides=[0, n.PASS * n.SBLOCK_WORDS, n.OUT_CHUNK_WORDS, n.SBLOCK_WORDS, 1])
+                    npu_dma_memcpy_nd(metadata=names["o", c], bd_id=n.SHIM_BD_OUT, mem=out,
+                                      offsets=[0, 0, 0, c * n.TOKENS * row_words + h * n.QM_WORDS],
+                                      sizes=[ng, 1, n.TOKENS, n.QM_WORDS], strides=[step * row_words, 0, row_words, 1],
+                                      issue_token=True)
+                    if -ng % n.ROWS:
+                        linear(names["o", c], n.SHIM_BD_OUT + 1, scratch, dump, (-ng % n.ROWS) * n.QM_CORE_WORDS,
+                               issue_token=True)
+                for c in range(n.COLS):
+                    if col_groups[c]:
+                        npu_dma_wait(names["o", c])
+                        if -col_groups[c] % n.ROWS:
+                            npu_dma_wait(names["o", c])
+
+        if n.HAS_GATE:
+            @runtime_sequence(hdr_t, q_t, gate_t, cache_t, cache_t, scratch_t, q_t)
+            def sequence(hdr, q, gate, k, v, scratch, out):
+                body(hdr, q, gate, k, v, scratch, out)
+        else:
+            @runtime_sequence(hdr_t, q_t, cache_t, cache_t, scratch_t, q_t)
+            def sequence(hdr, q, k, v, scratch, out):
+                body(hdr, q, None, k, v, scratch, out)
 
 
 def main():

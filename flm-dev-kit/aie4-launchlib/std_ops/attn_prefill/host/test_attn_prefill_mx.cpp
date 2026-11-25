@@ -6,8 +6,8 @@
 // Program attn_prefill_mxint8/attn_prefill_mx: L rows at pos (each pos + L: one app a L, the key count is in the header)
 // against random MXINT8 K / V caches (head-major [KV_HEADS][kv_rows][MX_ROW_BYTES]: each row quantized with
 // common/mxint8_ref.hpp; the rows past the chunk have E = 255 and random m), the gate read
-// from qkv-like rows (q | gate | k | v), against a CPU loop (fp32 softmax, bf16 output) on the dequantized K / V
-// (exact in bf16: the bf16 attn_prefill reference).
+// from qkv-like rows (q | gate | k | v), against a CPU loop (fp32 softmax) on the MX q and the dequantized K / V;
+// the MX36 out is decoded and checked with the MX tolerance (the MX values of q, K and V are exact in bf16).
 // --adv N (all cases), or a case L@pos with the suffix a (N = 300): adversarial scores (softmax range): each q row gets
 // a common part; the last N keys of the chunk get scores that grow to about 120 above the others (--adv-top 7.5), and
 // one key in the middle of the context is about 32 above.
@@ -17,7 +17,10 @@
 // times, timed (median us/call); the output of the last timed run is checked. The old program attn_prefill/attn_prefill
 // is in deprecated/attn_prefill since 2026-11-12 (no A/B).
 // --rows N checks N tokens of the output (first, last, block edges, spread). --stress N: N more checked runlists.
-// No chain test (qk_norm_rope writes a bf16 cache; the MXINT8 cache writer is an open item, NOTES.md).
+// Chain (--chain L, default 64; 0: none; only with the default config, which has the program of qk_norm_rope_mxint8):
+// one runlist qk_norm_rope_mxint8(L) -> attn_prefill_mx(L) at pos 0, as the engine runs a prefill chunk: the MX cache
+// and the MX36 q are written by the device only; the out against the CPU (cpux::qk_norm_rope, the MX rounding of q, K
+// and V, cpux::attention) with the MX tolerance.
 //
 // L and pos have no limit. The default list has L 4095, 4096, 4097, 8192 and 16384 with pos + L up to 32768 (the cache
 // rows of this test). The time of a call is quadratic in L at pos 0, so the line prints ns per (token x key) pair too:
@@ -25,7 +28,7 @@
 // (--calls and --reps are the upper limits).
 //
 //   test_attn_prefill_mx.exe --package DIR [--prefill L@pos,..] [--calls N] [--reps R] [--rows N] [--stress N]
-//                             [--adv N] [--adv-top S] [--blocks-api 0|1]
+//                             [--adv N] [--adv-top S] [--blocks-api 0|1] [--chain L]
 //
 //===----------------------------------------------------------------------===//
 
@@ -34,6 +37,13 @@
 #include "mxint8_ref.hpp"
 #include "npu_utils/npu_utils.hpp"
 #include "qwen_model.hpp"
+// the chain's op: the Makefile gives it (TEST_OPS) with the default config only
+#if __has_include("qk_norm_rope_mxint8_seq.hpp")
+#include "qk_norm_rope_mxint8_seq.hpp"
+#define HAVE_CHAIN 1
+#else
+#define HAVE_CHAIN 0
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -68,7 +78,7 @@ int main(int argc, char **argv) {
   std::string package,
       prefill_arg = "1@0,1@63,8@1,64@0,64@64,100@63,256@0,512@0,1@1984,64@1984,100@1000,256@1000,1024@0,1024@1000,2048@0,64@2048,"
                     "256@4000,64@4000a,4095@0,4096@0,4097@0,8192@0,16384@0,16384@16384,8192@24576";
-  int calls = 25, reps = 4, rows_checked = 48, stress = 0, adv = 0, blocks_api = 0;
+  int calls = 25, reps = 4, rows_checked = 48, stress = 0, adv = 0, blocks_api = 0, chain_L = 64;
   // the common part of the last adversarial key: its score is about 16 x this above the others (120: more than the
   // range of fp32 in base 2, so a kernel that keeps the scale of the first key block fails)
   float adv_top = 7.5f;
@@ -83,6 +93,7 @@ int main(int argc, char **argv) {
     else if (o == "--adv") adv = std::atoi(argv[i + 1]);
     else if (o == "--adv-top") adv_top = std::atof(argv[i + 1]);
     else if (o == "--blocks-api") blocks_api = std::atoi(argv[i + 1]);
+    else if (o == "--chain") chain_L = std::atoi(argv[i + 1]);
   }
   std::vector<std::pair<int, int>> prefills;
   std::vector<int> advs;  // adversarial keys of each case: --adv N for all cases, or 300 for a case L@pos with the suffix a
@@ -98,6 +109,12 @@ int main(int argc, char **argv) {
   int kv_rows = 0;
   for (auto [L, pos] : prefills)
     kv_rows = std::max(kv_rows, row::key_blocks(pos, L) * row::BLK);
+  if (chain_L > 0 && (!HAVE_CHAIN || !HAS_GATE || KVH != ATT_KV_HEADS || QD != DQ || KVH * HD != DK)) {
+    std::printf("chain: skipped (it runs qk_norm_rope_mxint8 of the default, gated config)\n");
+    chain_L = 0;
+  }
+  if (chain_L > 0)
+    kv_rows = std::max(kv_rows, row::key_blocks(0, chain_L) * row::BLK);
   const int cap = kv_rows / row::BLK;  // the key blocks that an app can serve
   // Model of a call: about 1 us for 1000 (token x key) pairs. A call above 20 ms runs fewer calls (at least 3) and reps (at least 2).
   auto pairs = [](int L, int pos) { return (double)L * (pos + 0.5 * L); };
@@ -112,6 +129,7 @@ int main(int argc, char **argv) {
   std::normal_distribution<float> nd(0, 1);
 
   constexpr int MXB = row::MX_ROW_BYTES, NB = HD / 32;  // an MX row: NB blocks [E][32 m]
+  constexpr size_t QMB = (size_t)QD / 32 * 36;  // bytes of a q (or out) row: MX36 units
   const size_t mx_bytes = (size_t)KVH * kv_rows * MXB;
   xrt::bo k = xrt::ext::bo{device, mx_bytes}, v = xrt::ext::bo{device, mx_bytes};
   xrt::bo scratch = xrt::ext::bo{device, row::scratch_elems(cap) * 2};  // the V^T of the op (all cases)
@@ -119,6 +137,7 @@ int main(int argc, char **argv) {
   struct Prefill {
     int L, pos, blocks, adv;
     xrt::bo hdr, q, gate, out;
+    std::vector<float> qf;  // the values of the MX q (the CPU reference)
   };
   std::vector<Prefill> pcases;
   for (size_t ci = 0; ci < prefills.size(); ++ci) {
@@ -126,12 +145,18 @@ int main(int argc, char **argv) {
     const int adv = advs[ci];
     const int L8 = (L + TOK - 1) / TOK * TOK, blocks = row::key_blocks(pos, L);
     Prefill c{L, pos, blocks, adv, xrt::ext::bo{device, (size_t)row::HDR_WORDS * 4},
-              xrt::ext::bo{device, (size_t)L8 * QD * 2},
+              xrt::ext::bo{device, (size_t)L8 * QMB},
               HAS_GATE ? xrt::ext::bo{device, (size_t)L8 * QKV * 2} : xrt::bo{},  // no gate: no buffer
-              xrt::ext::bo{device, (size_t)L8 * QD * 2}};
+              xrt::ext::bo{device, (size_t)L8 * QMB}, std::vector<float>((size_t)L8 * QD)};
     std::memset(c.hdr.map<char *>(), 0, (size_t)row::HDR_WORDS * 4);
     row::pack_header(c.hdr.map<int32_t *>(), pos, L, blocks);
-    for (size_t i = 0; i < (size_t)L8 * QD; ++i) c.q.map<uint16_t *>()[i] = to_bf16(nd(gen) + (adv ? 1.0f : 0.0f));
+    {  // q: MX36 rows (the qk_norm_rope_mxint8 out); qf holds their values
+      std::vector<float> x(QD);
+      for (int t = 0; t < L8; ++t) {
+        for (float &e : x) e = nd(gen) + (adv ? 1.0f : 0.0f);
+        mxint8_ref::round_mx36(x.data(), QD, c.q.map<uint8_t *>() + t * QMB, c.qf.data() + (size_t)t * QD);
+      }
+    }
     for (xrt::bo *b : {&c.hdr, &c.q}) b->sync(XCL_BO_SYNC_BO_TO_DEVICE);
     if constexpr (HAS_GATE) {
       for (size_t i = 0; i < (size_t)L8 * QKV; ++i) c.gate.map<uint16_t *>()[i] = to_bf16(nd(gen));
@@ -153,6 +178,44 @@ int main(int argc, char **argv) {
       npu.runlist("many_" + name).add(apps.at(key), args);
     pcases.push_back(std::move(c));
   }
+  // -- the chain: qk_norm_rope_mxint8(L) -> attn_prefill_mx(L) at pos 0; the cache is filled by the device only -----
+  const int chain_L8 = (chain_L + TOK - 1) / TOK * TOK;
+  xrt::bo c_param, c_hdr, c_qkv, c_norm, c_rope, c_q, c_out, c_k, c_v;
+  std::vector<uint16_t> q_norm(HD), k_norm(HD);
+#if HAVE_CHAIN
+  if (chain_L > 0) {
+    const int blocks = row::key_blocks(0, chain_L);
+    c_param = xrt::ext::bo{device, 4096}, c_hdr = xrt::ext::bo{device, (size_t)row::HDR_WORDS * 4};
+    c_qkv = xrt::ext::bo{device, (size_t)chain_L8 * QKV * 2}, c_norm = xrt::ext::bo{device, (size_t)HD * 4};
+    c_rope = xrt::ext::bo{device, (size_t)kv_rows * 128}, c_q = xrt::ext::bo{device, (size_t)chain_L8 * QMB};
+    c_out = xrt::ext::bo{device, (size_t)chain_L8 * QMB}, c_k = xrt::ext::bo{device, mx_bytes};
+    c_v = xrt::ext::bo{device, mx_bytes};
+    std::memset(c_param.map<char *>(), 0, 4096);  // pos 0
+    std::memset(c_hdr.map<char *>(), 0, (size_t)row::HDR_WORDS * 4);
+    row::pack_header(c_hdr.map<int32_t *>(), 0, chain_L, blocks);
+    std::uniform_real_distribution<float> ud(0.8f, 1.2f);
+    for (int i = 0; i < HD; ++i) {
+      c_norm.map<uint16_t *>()[i] = q_norm[i] = to_bf16(ud(gen));
+      c_norm.map<uint16_t *>()[HD + i] = k_norm[i] = to_bf16(ud(gen));
+    }
+    for (int p = 0; p < kv_rows; ++p)
+      for (int j = 0; j < 32; ++j) {
+        const float angle = 1.0f / std::pow(qwen3_5_spec::rope_theta, (float)(2 * j) / 64.0f) * (float)p;
+        c_rope.map<uint16_t *>()[p * 64 + j] = to_bf16((float)std::cos((double)angle));
+        c_rope.map<uint16_t *>()[p * 64 + 32 + j] = to_bf16((float)std::sin((double)angle));
+      }
+    std::memset(c_k.map<char *>(), 0, mx_bytes);
+    std::memset(c_v.map<char *>(), 0, mx_bytes);
+    for (size_t e = 0; e < (size_t)chain_L8 * QKV; ++e) c_qkv.map<uint16_t *>()[e] = to_bf16(nd(gen));
+    for (xrt::bo *b : {&c_param, &c_hdr, &c_qkv, &c_norm, &c_rope, &c_k, &c_v}) b->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    auto qkr = std::make_unique<qk_norm_rope_mx::metadata>(chain_L, kv_rows, Bind{0, 0}, Bind{1, 0}, Bind{2, 0},
+                                                            Bind{3, 0}, Bind{4, 0}, Bind{5, 0}, Bind{6, 0});
+    auto att = make_meta<HAS_GATE>(false, chain_L, 0, kv_rows, QKV, GATE_AT);
+    npu_utils::npu_runlist &chain = npu.runlist("chain");
+    chain.add(npu.create_app(std::move(qkr)), {c_param, c_qkv, c_norm, c_rope, c_q, c_k, c_v});
+    chain.add(npu.create_app(std::move(att)), {c_hdr, c_q, c_qkv, c_k, c_v, scratch, c_out});
+  }
+#endif
   npu.build();
   std::printf("ELF: %zu kernels, %zu B; build %.0f ms\n", npu.kernel_count(), npu.elf_bytes(), npu.build_ms());
 
@@ -205,7 +268,7 @@ int main(int argc, char **argv) {
     k.sync(XCL_BO_SYNC_BO_TO_DEVICE);
     v.sync(XCL_BO_SYNC_BO_TO_DEVICE);
     auto poison = [&] {
-      std::memset(c.out.map<char *>(), 0xff, (size_t)L8 * QD * 2);
+      std::memset(c.out.map<char *>(), 0xff, (size_t)L8 * QMB);
       std::memset(scratch.map<char *>(), 0xff, row::scratch_elems(cap) * 2);
       c.out.sync(XCL_BO_SYNC_BO_TO_DEVICE);
       scratch.sync(XCL_BO_SYNC_BO_TO_DEVICE);
@@ -230,7 +293,8 @@ int main(int argc, char **argv) {
     // ref: the bf16 result. exact: the same before the bf16 rounding. modelp: exact, but with P rounded to bf16 before
     // the sums (the PV vector operand of the MMAC is bf16): the numerics model of the program.
     std::vector<float> ref(toks.size() * QH * HD), exact(ref.size()), modelp(ref.size());
-    const uint16_t *qh = c.q.map<uint16_t *>(), *gh = HAS_GATE ? c.gate.map<uint16_t *>() + GATE_AT : nullptr;
+    const float *qh = c.qf.data();
+    const uint16_t *gh = HAS_GATE ? c.gate.map<uint16_t *>() + GATE_AT : nullptr;
 #pragma omp parallel for schedule(dynamic) num_threads(CPU_THREADS)
     for (int ti = 0; ti < (int)toks.size() * QH; ++ti) {
       const int t = toks[ti / QH], h = ti % QH, g = h / (QH / KVH), n = c.pos + t + 1;
@@ -239,7 +303,7 @@ int main(int argc, char **argv) {
       for (int r = 0; r < n; ++r) {
         float dot = 0;
         for (int d = 0; d < HD; ++d)
-          dot += from_bf16(qh[((size_t)t * QH + h) * HD + d]) * from_bf16(kc[kv_at(kv_rows, g, r) + d]);
+          dot += qh[((size_t)t * QH + h) * HD + d] * from_bf16(kc[kv_at(kv_rows, g, r) + d]);
         mx = std::max(mx, p[r] = dot / std::sqrt((float)HD));
       }
       double sum = 0, sump = 0;
@@ -265,28 +329,41 @@ int main(int argc, char **argv) {
       for (size_t i = 0; i < b.size(); ++i) num += (a(i) - b[i]) * (a(i) - b[i]), den += (double)b[i] * b[i];
       return std::sqrt(num / den);
     };
-    const double floor_out = rel_l2([&](size_t i) { return (double)ref[i]; }, exact);
+    std::vector<float> mx_exact(exact.size());  // exact as an MX36 out holds it: the floor of the MX out
+    for (size_t i = 0; i < exact.size(); i += HD)
+      mxint8_ref::round_mx36(exact.data() + i, HD, nullptr, mx_exact.data() + i);
+    const double floor_out = rel_l2([&](size_t i) { return (double)mx_exact[i]; }, exact);
     const double model_p = rel_l2([&](size_t i) { return (double)modelp[i]; }, exact);
     struct Result {
       bool ok;
       double rel, cosine;
       long bad;
     };
-    // the checked tokens against the CPU; every row of the output must be finite. Gate: cosine >= 0.99999 and
-    // rel L2 < 5e-3 (the program: 1.8e-3 .. 2.7e-3 at these contexts, of which the bf16 output is about 1.6e-3).
+    // The MX36 out rows as fp32 (outf: [L][QD]).
+    std::vector<float> outf((size_t)c.L * QD);
+    auto decode = [&] {
+      std::vector<int8_t> m(QD);
+      std::vector<uint8_t> E(QD / 32);
+      for (int t = 0; t < c.L; ++t) {
+        mxint8_ref::unpack36(c.out.map<uint8_t *>() + t * QMB, QD, m.data(), E.data());
+        mxint8_ref::dequantize(m.data(), E.data(), QD, outf.data() + (size_t)t * QD);
+      }
+    };
+    // the checked tokens against the fp32 CPU result; every row of the output must be finite. Gate: the MX tolerance
+    // (mxint8_ref COS_MX, L2_MX; user, 2026-11-25).
     auto check = [&] {
       c.out.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-      const uint16_t *out = c.out.map<uint16_t *>();
+      decode();
       Result r{};
-      for (size_t i = 0; i < (size_t)c.L * QD; ++i) r.bad += !std::isfinite(from_bf16(out[i]));
+      for (float x : outf) r.bad += !std::isfinite(x);
       double num = 0, den = 0, dot = 0, aa = 0;
       for (size_t ti = 0; ti < toks.size(); ++ti)
         for (size_t e = 0; e < (size_t)QD; ++e) {
-          const double a = from_bf16(out[(size_t)toks[ti] * QD + e]), b = ref[ti * QD + e];
+          const double a = outf[(size_t)toks[ti] * QD + e], b = exact[ti * QD + e];
           num += (a - b) * (a - b), den += b * b, dot += a * b, aa += a * a;
         }
       r.rel = std::sqrt(num / den), r.cosine = dot / std::sqrt(aa * den);
-      r.ok = r.rel < 5e-3 && r.cosine >= 0.99999 && !r.bad;
+      r.ok = r.rel <= mxint8_ref::L2_MX && r.cosine >= mxint8_ref::COS_MX && !r.bad;
       return r;
     };
     // flushed progress lines: a hang (ERT_CMD_STATE_TIMEOUT aborts the process) shows which launch it was
@@ -318,28 +395,23 @@ int main(int argc, char **argv) {
                 c.L, c.pos, last.rel, last.cosine, one.rel, last.bad, ok ? "PASS" : "FAIL", us[us.size() / 2], nreps, ncalls,
                 us.front(), us.back(), toks.size(), us[us.size() / 2] * 1000 / pairs(c.L, c.pos));
     {  // FNV-1a of the whole output: before / after a kernel change that keeps the math (bit-exact check)
-      const uint16_t *out = c.out.map<uint16_t *>();
-      uint64_t hsh = 1469598103934665603ull;
-      for (size_t i = 0; i < (size_t)c.L * QD; ++i) hsh = (hsh ^ out[i]) * 1099511628211ull;
-      std::printf("  hash %016llx", (unsigned long long)hsh);
+      std::printf("  hash %016llx", (unsigned long long)mxint8_ref::fnv64(c.out.map<uint8_t *>(), (size_t)c.L * QMB));
     }
     std::printf("\n");
     // Where the error comes from: the output against the fp32 CPU result, the floor of the bf16 output rounding, and
     // the CPU model with P rounded to bf16 (no output rounding). excess = sqrt(error^2 - floor^2).
     {
-      const uint16_t *out = c.out.map<uint16_t *>();
-      const double e = rel_l2([&](size_t i) { return (double)from_bf16(out[(size_t)toks[i / QD] * QD + i % QD]); }, exact);
-      std::printf("  numerics L %d pos %d: against fp32 CPU %.2e; bf16 output floor %.2e; excess %.2e; CPU model with bf16 P "
+      const double e = rel_l2([&](size_t i) { return (double)outf[(size_t)toks[i / QD] * QD + i % QD]; }, exact);
+      std::printf("  numerics L %d pos %d: against fp32 CPU %.2e; MX36 output floor %.2e; excess %.2e; CPU model with bf16 P "
                   "%.2e\n", c.L, c.pos, e, floor_out, std::sqrt(std::max(0.0, e * e - floor_out * floor_out)), model_p);
     }
     if (last.bad) {  // where the values that are not finite are: token group : kv head : count
-      const uint16_t *out = c.out.map<uint16_t *>();
       std::printf("  not finite (group:kv head:values):");
       for (int g = 0; g < (c.L + TOK - 1) / TOK; ++g)
         for (int h = 0; h < KVH; ++h) {
           long n = 0;
           for (int t = g * TOK; t < std::min(c.L, (g + 1) * TOK); ++t)
-            for (int e = h * (QD / KVH); e < (h + 1) * (QD / KVH); ++e) n += !std::isfinite(from_bf16(out[(size_t)t * QD + e]));
+            for (int e = h * (QD / KVH); e < (h + 1) * (QD / KVH); ++e) n += !std::isfinite(outf[(size_t)t * QD + e]);
           if (n) std::printf(" %d:%d:%ld", g, h, n);
         }
       std::printf("\n");
@@ -354,5 +426,49 @@ int main(int argc, char **argv) {
     }
   }
 
+  if (chain_L > 0) {
+    std::memset(c_out.map<char *>(), 0xff, (size_t)chain_L8 * QMB);
+    c_out.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    const double ms = npu.runlist("chain").run_ms();
+    c_out.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+    // the CPU: q and k of each row (norm, rope), the MX rounding of q (MX36) and of K / V (each 32-block, as the
+    // device stores them; exact in bf16), the attention of each row
+    std::vector<uint16_t> qkv((size_t)chain_L * QKV), qr((size_t)chain_L * DQ), kr((size_t)chain_L * DK);
+    std::vector<uint16_t> vr((size_t)chain_L * DV), ref((size_t)chain_L * DQ);
+    std::vector<int> pos(chain_L);
+    for (int r = 0; r < chain_L; ++r) {
+      pos[r] = r;
+      const uint16_t *src = c_qkv.map<uint16_t *>() + (size_t)r * QKV;
+      std::memcpy(&qkv[(size_t)r * QKV], src, QKV * 2);
+      std::memcpy(&vr[(size_t)r * DV], src + qwen3_5_spec::attn_v_at, DV * 2);
+    }
+    cpux::qk_norm_rope(qkv.data(), q_norm.data(), k_norm.data(), pos.data(), chain_L, qr.data(), kr.data());
+    auto round_rows = [](uint16_t *a, size_t n) {
+      std::vector<float> x(n), y(n);
+      for (size_t i = 0; i < n; ++i) x[i] = from_bf16(a[i]);
+      mxint8_ref::round_mx36(x.data(), n, nullptr, y.data());
+      for (size_t i = 0; i < n; ++i) a[i] = to_bf16(y[i]);
+    };
+    round_rows(qr.data(), qr.size());
+    round_rows(kr.data(), kr.size());
+    round_rows(vr.data(), vr.size());
+    cpux::attention(qr.data(), qkv.data() + GATE_AT, QKV, kr.data(), vr.data(), chain_L, 0, ref.data());
+    std::vector<float> reff((size_t)chain_L * DQ), got((size_t)chain_L * DQ);
+    for (size_t e = 0; e < reff.size(); ++e) reff[e] = from_bf16(ref[e]);
+    {
+      std::vector<int8_t> m(QD);
+      std::vector<uint8_t> E(QD / 32);
+      for (int t = 0; t < chain_L; ++t) {
+        mxint8_ref::unpack36(c_out.map<uint8_t *>() + t * QMB, QD, m.data(), E.data());
+        mxint8_ref::dequantize(m.data(), E.data(), QD, got.data() + (size_t)t * QD);
+      }
+    }
+    const mxint8_ref::Score s = mxint8_ref::score(reff.data(), got.data(), got.size());
+    const bool ok = s.rel_l2 <= mxint8_ref::L2_MX && s.cos >= mxint8_ref::COS_MX && !s.nonfinite;
+    fails += !ok;
+    std::printf("chain: qk_norm_rope_mxint8 -> attn_prefill_mx, L %d at pos 0: rel L2 %.2e cos %.7f  nonfinite %zu  %s   "
+                "%.1f us (one cold run of both)\n",
+                chain_L, s.rel_l2, s.cos, s.nonfinite, ok ? "PASS" : "FAIL", ms * 1000);
+  }
   return fails ? 1 : 0;
 }

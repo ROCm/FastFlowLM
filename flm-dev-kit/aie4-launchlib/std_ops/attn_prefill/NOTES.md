@@ -1,12 +1,14 @@
 # attn_prefill_mxint8 — NOTES
 
-Copy of `attn_prefill` (see `../attn_prefill/NOTES.md`). Only the K/V inputs change: the KV cache is MXINT8.
-q stays bf16. The bf16 math (stream-fed MMAC leaves, classes, rounds) is unchanged.
+Copy of `attn_prefill` (see `../attn_prefill/NOTES.md`) with an MXINT8 K/V cache, MX36 q in and MX36 out
+(W2-attn, decision 12 phase 1, 2026-11-25; section W2-attn below). The rounds keep the bf16 math (stream-fed MMAC
+leaves, classes, rounds) on bf16 K and V^T that the dequant pass makes.
 
 ## Inputs
 - K and V: MXINT8 rows. A row = 8 blocks of 33 B (`[E][32 int8]`), value = int8 * 2^(E-133), 264 B a row a head.
   Row address = (head * rows + row) * 264 B. Rows past pos + L are not read for the result (the test fills them with E=255 and random m).
-- q, gate, out, header: as `attn_prefill`.
+- q and out: MX36 rows `[L8][Q_HEADS * HEAD_DIM / 32][36 B]` (decision 21). gate (HAS_GATE): bf16 rows of
+  `gate_stride`. header: its own buffer (`hdr`, HDR_WORDS int32, `pack_header`).
 
 ## Design (what changed vs attn_prefill)
 - The transposer pass is replaced by one dequant pass at the start of a launch, split over all 12 cores (v2, 2026-11-23).
@@ -25,9 +27,11 @@ q stays bf16. The bf16 math (stream-fed MMAC leaves, classes, rounds) is unchang
 - Sequence (single uC): the dequant pass of all columns, wait, then the rounds of attn_prefill.
 
 ## PM
-- Package PM image 16064 B of 16128 B (64 B free). `read_mx` 0x160, `dequant` 0x4a0. (verified 2026-11-23, build)
+- Images 16064 B (gate) and 15936 B (nogate) of 16128 B. (verified 2026-11-25, build, `pm.sh`)
+- PM lessons (W2-attn): unsigned `/` and `%` by a power of 2 (signed adds fix-up code); a ternary select in place
+  of an if/else store; `zero_after` merged to one AND branch for K and V^T (-128 B). Each saved 32..96 B.
 
-## Test (verified 2026-11-23, HW run, `make test`, log <work>/r2/mxint8/review/test_v2.log)
+## Test (old: bf16 q / out, 2026-11-23; the current numbers are in section W2-attn)
 - CPU reference = bf16 attn_prefill reference on the dequantized K/V (`common/mxint8_ref.hpp`). Each dequantized
   value is exact in bf16. Tolerances as attn_prefill: rel L2 < 5e-3, cos >= 0.99999, all finite.
 - 25 cases PASS: rel L2 1.12e-3 .. 2.77e-3, cos >= 0.9999962, nonfinite 0.
@@ -184,3 +188,40 @@ Tried, not kept: l check inline before rescale (same hashes, no gain, +32 B PM).
 Probe: no rescale = -1.9 % at 16384@0 (rescale events are real cost; a fast path must stay bit-exact).
 Open: the 1.1x target is not reached. Softmax is about 14 % of the time at 16384@0; the 110 unexplained
 cyc/block and the QK/PV part are the bigger levers.
+
+## W2-attn (2026-11-25): decision 12 phase 1 (MX q in, MX o out)
+Decision 12 (user, 2026-11-25): MX Q K^T with K as stored, fp32 S / softmax / m / l / O, bf16 P, V dequantized to
+bf16 in L1 overlapped with the matmuls, bf16 P V, MX o out. Done here: MX36 q in (the core makes bf16 q), MX36 o out,
+padded scratch. NOT done: MX QK and the V dequant in L1 (blocker below).
+- Dequant layout SHARE = PIECES / 2 cores a unit: core `row` makes unit row / SHARE, pieces 2 (row % SHARE) and + 1.
+  Reason: MT_MM2S_O sends 2 out chunks of each core in turn, so a unit must come from SHARE cores in that order.
+- Scratch: a block is SBLOCK_WORDS (PIECES pieces, OUT_CHUNK_WORDS apart, as the cores send them); a dump area of
+  DUMP_BLOCKS takes the pad items (`scratch_elems`).
+- K BD of the rounds: sizes {rounds, blocks, 1, PIECES, PIECE_WORDS}, strides {0, SBLOCK, 0, OUT_CHUNK, 1} (the
+  pieces are OUT_CHUNK_WORDS apart, not contiguous).
+- Test (verified 2026-11-25, HW run, `make test`): gate 25 cases + chain PASS, cos 0.99995, relL2 about 9-10e-3
+  (MX tolerance cos >= 0.999, relL2 <= 3e-2). Nogate (`config_nogate.toml`, build_nogate): 25 cases PASS.
+- Trace build: `make trace` (trace.toml, buffer 7) and `make trace CONFIG=<abs>/config_nogate.toml
+  TRACE_TOML=<abs>/trace_nogate.toml OP_BLD=<abs>` (buffer 6). Host `host/trace_attn_prefill_mxint8.cpp`.
+  Trace L 256 pos 1000 (verified 2026-11-25, HW run): gate launch 820.6 us, cos 0.99995, relL2 9.9e-3;
+  nogate launch 790.3 us, cos 0.99996, relL2 8.5e-3. Core 0,2 issue 92 %.
+
+Times (us/call, warm median; gate / nogate):
+| L@pos | gate | nogate |
+|---|---|---|
+| 1@0 | 78.6 | 77.3 |
+| 64@0 | 122.9 | 126.5 |
+| 256@0 | 274.0 | 278.8 |
+| 1024@0 | 1168.8 | 1117.6 |
+| 1024@1000 | 1897 | 1866.9 |
+| 2048@0 | 3031 | 2974.4 |
+| 4096@0 | 8860 | 8756.2 |
+| 8192@0 | 30116 | 30012.8 |
+| 16384@0 | 107955 | 107490.5 |
+| 16384@16384 | 274388 | 273437.6 |
+| chain (gate) | 262.4 | - |
+
+Blocker (reported, not solved): L1 of a core at ROWS_Q 64: q MX 18 + y 64 + P 16 + img/xb 8 + stack 3 = 110 KiB;
++ one MX K block (16.5 KiB, `vldb mxi_za` loads only from L1) = about 126 of 128 KiB. No room for the MX V block and
+the bf16 V^T tile of the V dequant in L1.
+ROWS_Q 32 frees L1 but needs a rewrite of all asm leaves (attn_asm, fin_asm, exp). This needs a lead / user decision.
