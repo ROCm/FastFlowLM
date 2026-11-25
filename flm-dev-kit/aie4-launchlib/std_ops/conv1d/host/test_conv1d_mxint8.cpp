@@ -3,9 +3,10 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
-// Random x, w and state; conv1d_mxint8 on the NPU (12 cores). The reference models the kernel bit for bit: the fp32
-// steps of kernel/conv1d_mxint8.cc in their order (fused mac, FTZ, the VEXP2 table host/exp2_t12.hpp, the 1 / d seed
-// and the cubic step), y rounded to bf16 (= the y of conv1d), then common/mxint8_ref.hpp quantize + pack33.
+// Random x (MX36: fp32 values made MX by common/mxint8_ref.hpp round_mx36), w and state; conv1d_mxint8 on the NPU
+// (12 cores). The reference models the kernel bit for bit: x as its exact bf16 values, the fp32 steps of
+// kernel/conv1d_mxint8.cc in their order (fused mac, FTZ, the VEXP2 table host/exp2_t12.hpp, the 1 / d seed and the
+// cubic step), then the fp32 y through common/mxint8_ref.hpp quantize + pack33 (no bf16 step).
 // The function is the build's ACTIVATION (config.toml). Test both: make test, and
 // make test CONFIG=$PWD/config_none.toml OP_BLD=$PWD/build/none (from conv1d_mxint8/).
 // Per L:
@@ -18,7 +19,7 @@
 //   test_conv1d_mxint8.exe --package DIR [--L 1,2,3,..,65536] [--calls N] [--runs R] [--rerun 0|1]
 //
 // Pass: y bytes bit-exact (every block), state bit-exact, guard rows (one row after y and state_out) untouched.
-// Quality (printed): the dequantized y against fp64 act(conv) (cosine, rel L2), and against the bf16 conv1d y.
+// Quality (printed): the dequantized y against fp64 act(conv) of the MX36 x (cosine, rel L2), and against bf16(y).
 // Layout (printed, if gdn_prefill_mxint8/build/gen has its params header): a y row is a qkv row of
 // gdn_prefill_mxint8 (QKV_ROW_WORDS), and the counts of blocks that its identity-MMAC dequant does not take exactly
 // (an exponent gap > 144 in a pair, or a denormal value): its test reference refuses those.
@@ -68,7 +69,7 @@ float vexp2(float t) {
   return u2f((uint32_t)((n + 127) << 23) | ((uint32_t)EXP2_T12[f] << 11));
 }
 
-/// The kernel's y of one conv sum s, before the bf16 rounding (pass_d, rcy_put).
+/// The kernel's y of one conv sum s (pass_d, rcy_put).
 float act_core(float s) {
   if constexpr (cm::ACT == cm::ACT_NONE) return s;
   const float sv = std::max(s, -44.0f);
@@ -83,8 +84,8 @@ float act_core(float s) {
 
 float from_bf16(uint16_t b) { return u2f((uint32_t)b << 16); }
 
-/// The reference: y bf16 bits (the kernel's y) of L rows, and the state (in place).
-void conv_ref(const uint16_t *x, const uint16_t *w, int L, uint16_t *state, uint16_t *y) {
+/// The reference: the kernel's fp32 y of L rows (x: the bf16 values of the MX36 x), and the state (in place).
+void conv_ref(const uint16_t *x, const uint16_t *w, int L, uint16_t *state, float *y) {
   std::vector<uint16_t> xs((size_t)(L + STATE) * C);
   std::memcpy(xs.data(), state, (size_t)STATE * C * 2);
   std::memcpy(xs.data() + (size_t)STATE * C, x, (size_t)L * C * 2);
@@ -94,20 +95,18 @@ void conv_ref(const uint16_t *x, const uint16_t *w, int L, uint16_t *state, uint
       float s = fmul(from_bf16(w[ch]), from_bf16(xs[(size_t)t * C + ch]));
       for (int k = 1; k < TAPS; ++k)
         s = ffma(from_bf16(w[(size_t)k * C + ch]), from_bf16(xs[(size_t)(t + k) * C + ch]), s);
-      y[(size_t)t * C + ch] = mxint8_ref::to_bf16(act_core(s));
+      y[(size_t)t * C + ch] = act_core(s);
     }
   std::memcpy(state, xs.data() + (size_t)L * C, (size_t)STATE * C * 2);
 }
 
-/// y bf16 rows -> MXINT8 rows (Y_ROW_BYTES each).
-void quantize_rows(const uint16_t *y, int L, uint8_t *out) {
+/// fp32 y rows -> MXINT8 rows (Y_ROW_BYTES each).
+void quantize_rows(const float *y, int L, uint8_t *out) {
 #pragma omp parallel for num_threads(16) if (L > 4)
   for (int t = 0; t < L; ++t) {
-    std::vector<float> v(C);
     std::vector<int8_t> m(C);
     std::vector<uint8_t> E(C / 32);
-    for (int i = 0; i < C; ++i) v[i] = from_bf16(y[(size_t)t * C + i]);
-    mxint8_ref::quantize(v.data(), C, m.data(), E.data());
+    mxint8_ref::quantize(y + (size_t)t * C, C, m.data(), E.data());
     mxint8_ref::pack33(m.data(), E.data(), C, out + (size_t)t * YB);
   }
 }
@@ -189,7 +188,7 @@ int main(int argc, char **argv) {
     int L;
     bool outliers;
     xrt::bo x, w, state, y, state_out;
-    std::vector<uint16_t> state0;
+    std::vector<uint16_t> state0, xbf; // xbf: the bf16 values of the MX36 x
     uint64_t hash = 0; // of the timed y
   };
   std::vector<Case> cases;
@@ -198,13 +197,18 @@ int main(int argc, char **argv) {
   for (size_t li = 0; li < lens.size(); ++li) {
     const int L = lens[li];
     // y and state_out: one guard row after the data
-    Case c{L, outlier[li], xrt::ext::bo{device, (size_t)L * C * 2}, xrt::ext::bo{device, (size_t)TAPS * C * 2},
+    Case c{L, outlier[li], xrt::ext::bo{device, (size_t)L * cm::X_ROW_BYTES}, xrt::ext::bo{device, (size_t)TAPS * C * 2},
            xrt::ext::bo{device, (size_t)STATE * C * 2}, xrt::ext::bo{device, (size_t)(L + 1) * YB},
            xrt::ext::bo{device, (size_t)(STATE + 1) * C * 2}, {}};
-    for (size_t i = 0; i < (size_t)L * C; ++i) {
-      float v = nd(gen);
-      if (c.outliers && ud(gen) < 1.0f / 64) v = (ud(gen) < 0.5f ? -1 : 1) * (20 + 180 * ud(gen));
-      c.x.map<uint16_t *>()[i] = cpux::to_bf16(v);
+    {
+      std::vector<float> xf((size_t)L * C), xd((size_t)L * C);
+      for (float &v : xf) {
+        v = nd(gen);
+        if (c.outliers && ud(gen) < 1.0f / 64) v = (ud(gen) < 0.5f ? -1 : 1) * (20 + 180 * ud(gen));
+      }
+      mxint8_ref::round_mx36(xf.data(), xf.size(), c.x.map<uint8_t *>(), xd.data());
+      c.xbf.resize(xd.size());
+      for (size_t i = 0; i < xd.size(); ++i) c.xbf[i] = mxint8_ref::to_bf16(xd[i]); // exact
     }
     for (size_t i = 0; i < (size_t)TAPS * C; ++i) c.w.map<uint16_t *>()[i] = cpux::to_bf16(0.5f * nd(gen));
     c.state0.resize((size_t)STATE * C);
@@ -238,14 +242,15 @@ int main(int argc, char **argv) {
     const size_t n = (size_t)c.L * C, nb = (size_t)c.L * YB;
     const char *tag = c.outliers ? "o" : " ";
     // the reference (state updated in place), the fp64 one, and the bf16 conv1d one (std::exp)
-    std::vector<uint16_t> ybf(n), st = c.state0;
-    conv_ref(c.x.map<uint16_t *>(), c.w.map<uint16_t *>(), c.L, st.data(), ybf.data());
+    std::vector<float> yf(n);
+    std::vector<uint16_t> st = c.state0;
+    conv_ref(c.xbf.data(), c.w.map<uint16_t *>(), c.L, st.data(), yf.data());
     std::vector<uint8_t> &ref = refs[ci];
     ref.resize(nb);
-    quantize_rows(ybf.data(), c.L, ref.data());
+    quantize_rows(yf.data(), c.L, ref.data());
     std::vector<double> ref64(n);
     {
-      const uint16_t *x = c.x.map<uint16_t *>(), *w = c.w.map<uint16_t *>();
+      const uint16_t *x = c.xbf.data(), *w = c.w.map<uint16_t *>();
 #pragma omp parallel for num_threads(16)
       for (int t = 0; t < c.L; ++t)
         for (int ch = 0; ch < C; ++ch) {
@@ -308,7 +313,7 @@ int main(int argc, char **argv) {
     double num = 0, den = 0, dot = 0, nn = 0, numb = 0, denb = 0;
     size_t nan = 0, gap = 0, inexact = 0;
     for (size_t i = 0; i < n; ++i) {
-      const double a = v[i], b = from_bf16(ybf[i]);
+      const double a = v[i], b = from_bf16(mxint8_ref::to_bf16(yf[i]));
       num += (a - ref64[i]) * (a - ref64[i]), den += ref64[i] * ref64[i], dot += a * ref64[i], nn += a * a;
       numb += (a - b) * (a - b), denb += b * b;
       nan += !std::isfinite(a);
@@ -317,9 +322,9 @@ int main(int argc, char **argv) {
     for (size_t j = 0; j < n / 64; ++j) gap += std::abs((int)yq[2 * j * 33] - (int)yq[(2 * j + 1) * 33]) > 144;
     fails += !ok1 + !ok2 + (nan != 0);
     c.hash = fnv1a(yq, nb);
-    const double gbs = (double)c.L * (C * 2 + YB) / (us * 1e3);
+    const double gbs = (double)c.L * (cm::X_ROW_BYTES + YB) / (us * 1e3);
     std::printf("L %5d%s inplace %s (blocks off %zu, state %s)  timed %s: blocks off %zu  state %s  guard %s  "
-                "deq vs fp64: cos %.7f rel %.2e  vs bf16 y: rel %.2e  NaN %zu  gdn: gap %zu denorm %zu  "
+                "deq vs fp64: cos %.7f rel %.2e  vs bf16(y): rel %.2e  NaN %zu  gdn: gap %zu denorm %zu  "
                 "y hash %016llx  %8.1f us/call %6.1f GB/s (median of %d; 1 cold + %d %s)\n",
                 c.L, tag, ok1 ? "PASS" : "FAIL", off1, st1_bad ? "DIFF" : "exact", ok2 ? "PASS" : "FAIL", off2,
                 st2_bad ? "DIFF" : "exact", guard2_bad ? "HIT" : "ok", dot / std::sqrt(nn * den),
@@ -340,7 +345,7 @@ int main(int argc, char **argv) {
     c.y.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
     c.state_out.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
     const bool bad = fnv1a(c.y.map<uint8_t *>(), nb) != c.hash || !untouched(c.y.map<uint8_t *>() + nb, YB) ||
-                     std::memcmp(c.state_out.map<uint16_t *>(), c.x.map<uint16_t *>() + (size_t)(c.L - STATE) * C,
+                     std::memcmp(c.state_out.map<uint16_t *>(), c.xbf.data() + (size_t)(c.L - STATE) * C,
                                  c.L >= STATE ? (size_t)STATE * C * 2 : 0) != 0;
     if (bad) std::printf("mixed: L %d%s differs from its timed run\n", c.L, c.outliers ? "o" : "");
     mixed_bad += bad;
