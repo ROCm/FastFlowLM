@@ -77,6 +77,47 @@ inline void unpack36(const uint8_t *u, size_t n, int8_t *m, uint8_t *E) {
   }
 }
 
+// m[n], E[n / 32] -> n / 32 units of 36 B: 4 x [E][8 m] (the MX36 edge, E written 4 times).
+inline void pack36(const int8_t *m, const uint8_t *E, size_t n, uint8_t *u) {
+  for (size_t b = 0; b < n / BLK; b++)
+    for (int j = 0; j < 4; j++) {
+      u[b * 36 + j * 9] = E[b];
+      std::memcpy(u + b * 36 + j * 9 + 1, m + b * BLK + j * 8, 8);
+    }
+}
+
+// fp32 x[n] -> MX36 edge bytes and the fp32 values that the edge holds (the reference of an MX output).
+inline void round_mx36(const float *x, size_t n, uint8_t *u, float *y) {
+  std::vector<int8_t> m(n); std::vector<uint8_t> E(n / BLK);
+  quantize(x, n, m.data(), E.data());
+  if (u) pack36(m.data(), E.data(), n, u);
+  if (y) dequantize(m.data(), E.data(), n, y);
+}
+
+// Tolerance check (user, 2026-11-25): mx ops need not be bit-exact. Compare with an fp32 CPU reference.
+struct Score { double cos, rel_l2; size_t nonfinite; };
+inline Score score(const float *ref, const float *got, size_t n) {
+  double d = 0, rr = 0, gg = 0, rg = 0; size_t bad = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (!std::isfinite(got[i])) { bad++; continue; }
+    double a = ref[i], b = got[i];
+    rr += a * a; gg += b * b; rg += a * b; d += (a - b) * (a - b);
+  }
+  double c = (rr == 0 && gg == 0) ? 1.0 : rg / std::sqrt(std::max(rr * gg, 1e-300));
+  return {c, rr == 0 ? std::sqrt(d) : std::sqrt(d / rr), bad};
+}
+constexpr double COS_F = 0.9999, L2_F = 1e-2;   // bf16 or fp32 outputs
+constexpr double COS_MX = 0.999, L2_MX = 3e-2;  // MX outputs (36 B edge, 33 B cache)
+// Print one line "<name> cos .. relL2 .. PASS|FAIL" and return the result.
+inline bool check(const char *name, const float *ref, const float *got, size_t n, bool mx_out) {
+  Score s = score(ref, got, n);
+  double cmin = mx_out ? COS_MX : COS_F, lmax = mx_out ? L2_MX : L2_F;
+  bool ok = s.nonfinite == 0 && s.cos >= cmin && s.rel_l2 <= lmax;
+  std::printf("%s cos %.7f relL2 %.3e nonfinite %zu (%s: cos>=%g l2<=%g) %s\n", name, s.cos, s.rel_l2,
+              s.nonfinite, mx_out ? "mx" : "f", cmin, lmax, ok ? "PASS" : "FAIL");
+  return ok;
+}
+
 // C[M][N] = A[M][K] x B[N][K]^T with the MX MMAC numerics. Ae[M][K/32], Be[N][K/32]. K % 64 == 0.
 inline void mx_matmul(const int8_t *Am, const uint8_t *Ae, const int8_t *Bm, const uint8_t *Be,
                       int M, int N, int K, float *C) {
@@ -164,7 +205,14 @@ inline bool self_test(bool verbose = true) {
   }
   dequantize(a.data(), ae.data(), a.size(), D.data());
   uint64_t hd = fnv64(D.data(), D.size() * 4);
-  bool ok = hq == HASH_QUANT && hm == HASH_MM && hd == HASH_DEQ;
+  std::vector<uint8_t> u(x.size() / BLK * 36), E2(E.size()); std::vector<int8_t> m2(x.size());
+  pack36(m.data(), E.data(), x.size(), u.data());
+  unpack36(u.data(), x.size(), m2.data(), E2.data());
+  bool rt = m2 == m && E2 == E;
+  std::vector<float> g(D); for (auto &v : g) v *= 1.001f;
+  bool tol = check("tol", D.data(), g.data(), D.size(), true);
+  bool ok = hq == HASH_QUANT && hm == HASH_MM && hd == HASH_DEQ && rt && tol;
+  if (verbose) std::printf("pack36 round trip %s\n", rt ? "OK" : "FAIL");
   if (verbose)
     std::printf("quant %016llx %s\nmm    %016llx %s\ndeq   %016llx %s\n", (unsigned long long)hq,
                 hq == HASH_QUANT ? "OK" : "FAIL", (unsigned long long)hm, hm == HASH_MM ? "OK" : "FAIL",
