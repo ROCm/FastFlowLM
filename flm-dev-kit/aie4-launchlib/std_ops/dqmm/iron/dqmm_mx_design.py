@@ -9,16 +9,16 @@
   python3 dqmm_mx_design.py [--config PATH]                 print the design (MLIR)
   python3 dqmm_mx_design.py [--config PATH] --header PATH   write dqmm_mx_params.hpp
 
-y[L x N] = x[L x K] W^T. x: MXINT8 blocks of 32 k ([E][32 int8], 33 B) along K, rows back to back (K * 33 / 32 B a row).
-W: Q4_K chunks of 64 rows x 256 k (9472 B, frozen format). y: bf16 (GLU: h = bf16(bf16(silu(g)) u)).
+y[L x N] = x[L x K] W^T. x: MX36 rows (32 k a unit of 36 B = 4 x [E][8 int8], K * 36 / 32 B a row).
+W: Q4_K chunks of 64 rows x 256 k (9472 B, frozen format). y: MX36 rows (N * 36 / 32 B; GLU: h = bf16(bf16(silu(g)) u), N / 2 wide).
 A kernel call is one panel (64 output features) against one L block of 1 or 2 M tiles of 64 rows. For each K chunk the core
 converts the Q4_K chunk to MXINT8 (W36, 18432 B, kernel/dqmm_mx.cc) and runs the MX MMAC leaf (kernel/asm/mx_leaf.s) for each
 M tile; the fp32 sums stay in L1. The call sets K, M tiles and GLU (RTP word, mem tile words: host/dqmm_mxint8_seq.hpp).
 
 Per column (as dqmm):
-  shim MM2S SHIM_X --> mem S2MM 0: x, one L block a fill; mem MM2S 0 sends it X_REPLAYS times to each core:
-                       [K chunk][M tile][row 64][66 words]; the core S2MM BD writes it as [kp 2][row 64][33 words]
-                       (the leaf pops 132 B = 4 blocks of one row and kp)
+  shim MM2S SHIM_X --> mem S2MM 0: x, one L block (or one K part of it) a fill; mem MM2S 0 sends it up to X_REPLAYS times to
+                       each core: [K chunk][M tile][row 64][72 words]; the core S2MM BD writes it as [step 4][row 64][18 words]
+                       (the leaf pops 144 B = one 64-k step of 2 rows)
   shim MM2S SHIM_W --> mem S2MM 1: W [round][K chunk][core] --> mem MM2S MT_MM2S_W[r] --> core r
   core r MM2S 0 --> mem S2MM 2 + r --> mem MM2S 4 (core by core, M tile by M tile) --> shim S2MM SHIM_Y
 """
@@ -45,9 +45,12 @@ CONFIG = {
     "K_PAD": (int, "Padding granule of K: K of a call is a multiple of it (an even number of Q4_K chunks)."),
     "X_K": (int, "The largest K of a call (a multiple of K_PAD): K of the x store of the mem tile."),
     "X_ROWS": (int, "Rows of x in one mem tile block: 64 or 128 (1 or 2 M tiles of 64 rows)."),
+    "STREAM_ROWS": (int, "Rows of x of the stream image dqmm_mxs (not used here)."),
+    "AB_K": (int, "K of the alpha | beta panel (not used here)."),
 }
 MT_BYTES = 3 << 20
-K_CHUNKS_MAX = 31  # 5 bits of the RTP word
+RTP_KC_BITS, RTP_MT_SHIFT, RTP_GLU_SHIFT, RTP_PANELS_SHIFT = 12, 12, 14, 15  # RTP word: chunks | M tiles | GLU | panels
+K_CHUNKS_MAX = (1 << RTP_KC_BITS) - 1
 FIRST_ROW = 2
 STACK_BYTES = 4096
 CT_S2MM_X, CT_S2MM_W, CT_MM2S_Y = 0, 1, 0
@@ -67,7 +70,7 @@ def make_numbers(config):
     n.add("N_TILE", 64, "Output features of a panel (W rows of a chunk).")
     n.add("K_CHUNK", 256, "k of a W chunk.")
     n.add("MX_BLOCK", 32, "Values of an MX block.")
-    n.add("MX_BLOCK_BYTES", 33, "Bytes of an MX block: E, then 32 int8.")
+    n.add("MX_BLOCK_BYTES", 36, "Bytes of an MX36 unit of 32 values: 4 x [E][8 int8].")
     n.add("CHUNK_BYTES", 9472, "Bytes of a Q4_K chunk.")
     n.add("CHUNK_WORDS", n.CHUNK_BYTES // 4, "int32 of a Q4_K chunk.")
     n.add("CHUNK_S_OFF", 1024, "Byte offset of the bf16 S of the rows in a Q4_K chunk.")
@@ -81,12 +84,19 @@ def make_numbers(config):
     n.add("M_TILES", n.X_ROWS // n.M, "M tiles of the largest L block.")
     n.add("X_K_CHUNKS", n.X_K // n.K_CHUNK, "K chunks of X_K.")
     n.add("CHUNK_X_WORDS", n.K_CHUNK * n.MX_BLOCK_BYTES // n.MX_BLOCK // 4, "int32 of one row of x in a K chunk (8 blocks).")
-    n.add("KP_WORDS", n.CHUNK_X_WORDS // 2, "int32 of a leaf pop: 4 blocks (128 k) of one row.")
-    n.add("X_SLOT_WORDS", n.M * n.CHUNK_X_WORDS, "int32 of a core x slot: one M tile of a K chunk, [kp 2][row M][KP_WORDS].")
-    n.add("N_OUT", n.N_TILE, "y columns of a core y slot (GLU: h in the second half).")
+    n.add("STEP_WORDS", n.CHUNK_X_WORDS // 4, "int32 of one row of x in a 64-k step (2 units).")
+    n.add("X_SLOT_WORDS", n.M * n.CHUNK_X_WORDS, "int32 of a core x slot: one M tile of a K chunk, [step 4][row M][STEP_WORDS].")
+    n.add("N_OUT", n.N_TILE, "y columns of a core y slot.")
+    n.add("Y_ROW_WORDS", n.N_OUT * n.MX_BLOCK_BYTES // n.MX_BLOCK // 4, "int32 of a y row of a panel (2 MX36 units; GLU: [h36][h36]).")
+    n.add("RTP_KC_BITS", RTP_KC_BITS, "RTP word: bits of the K chunks of a panel.")
+    n.add("RTP_MT_SHIFT", RTP_MT_SHIFT, "RTP word: shift of the M tiles (2 bits).")
+    n.add("RTP_GLU_SHIFT", RTP_GLU_SHIFT, "RTP word: shift of the GLU bit.")
+    n.add("RTP_PANELS_SHIFT", RTP_PANELS_SHIFT, "RTP word: shift of the panels of the call.")
     n.add("Y_SLOTS", 2, "y slots of a core.")
     n.add("PP_IDX_Y", 0, "Index in the ping-pong buffer: the y slot of the next M tile.")
-    n.add("PP_LEN", 1, "int32 in the ping-pong buffer of a core.")
+    n.add("PP_IDX_Q", 1, "Index in the ping-pong buffer: the Q4_K slot of the next chunk.")
+    n.add("PP_IDX_X", 2, "Index in the ping-pong buffer: the x slot of the next transfer.")
+    n.add("PP_LEN", 3, "int32 in the ping-pong buffer of a core.")
     n.add("RTP_BUF_NAME", "dqmx_rtp", "The RTP buffer of core (c, r) is <RTP_BUF_NAME>_<c>_<r>.")
     n.add("GO_LOCK_NAME", "dqmx_go", "The lock `go` of core (c, r) is <GO_LOCK_NAME>_<c>_<r>.")
     n.add("MT_XFREE_NAME", "dqmx_mt_xfree", "The mem tile lock `x free` of column c.")
@@ -104,10 +114,9 @@ def make_numbers(config):
     n.add("SHIM_X", 0, "Shim MM2S channel of x.")
     n.add("SHIM_W", 1, "Shim MM2S channel of W.")
     n.add("SHIM_Y", 0, "Shim S2MM channel of y.")
-    if n.X_K_CHUNKS > K_CHUNKS_MAX:
-        sys.exit(f"{config}: X_K {n.X_K} is {n.X_K_CHUNKS} chunks: the RTP word holds {K_CHUNKS_MAX} at most")
-    x_row = n.X_K * 33 // 128
-    need = 2 * n.X_ROWS * x_row * 4 + 2 * n.ROWS * n.CHUNK_BYTES + 2 * n.ROWS * n.M * n.N_OUT * 2
+    n.add("K_CHUNKS_MAX", K_CHUNKS_MAX, "The most K chunks of a call (the RTP word).")
+    x_row = n.X_K * n.MX_BLOCK_BYTES // n.MX_BLOCK // 4
+    need = 2 * n.X_ROWS * x_row * 4 + 2 * n.ROWS * n.CHUNK_BYTES + 2 * n.ROWS * n.M * n.Y_ROW_WORDS * 4
     if need > MT_BYTES:
         sys.exit(f"{config}: the mem tile cannot hold X_ROWS {n.X_ROWS} x X_K {n.X_K} of x ({need} B of {MT_BYTES}). Lower X_K or X_ROWS.")
     return n
@@ -116,13 +125,13 @@ def make_numbers(config):
 def design(n):
     x_ty = vector(n.X_SLOT_WORDS, np.int32)
     qw_ty = vector(n.CHUNK_WORDS, np.int32)
-    y_ty = vector(n.M * n.N_OUT // 2, np.int32)
+    y_ty = vector(n.M * n.Y_ROW_WORDS, np.int32)
     w_ty = vector(n.W36_BYTES // 4, np.int32)
     acc_ty = vector(n.M_TILES * n.M * n.N_TILE, np.int32)
     scale_ty = vector(n.SCALE_BYTES // 4, np.int32)
     pick_ty = vector(n.PICK_LANES * n.PICK_LANES // 2, np.int32)
     pp_ty = vector(n.PP_LEN, np.int32)
-    x_row = n.X_K * 33 // 128  # int32 of a row of x in DDR and in the mem tile
+    x_row = n.X_K * n.MX_BLOCK_BYTES // n.MX_BLOCK // 4  # int32 of a row of x in DDR and in the mem tile
     x_l2_ty = vector(n.X_ROWS * x_row, np.int32)
     R, MT = n.X_REPLAYS, n.M_TILES
 
@@ -155,8 +164,8 @@ def design(n):
                 panel(rtp, x[0], x[1], qw[0], qw[1], y[0], y[1], w, acc, scale, pick, pp,
                       *[constant(CORE_LOCK_BASE + i) for i in ids])
 
-        # x arrives as [row 64][kp 2][33 words]; L1 holds it as [kp 2][row 64][33 words]
-        xs = dict(sizes=(n.M, 2, n.KP_WORDS), strides=(n.KP_WORDS, n.M * n.KP_WORDS, 1))
+        # x arrives as [row 64][step 4][18 words]; L1 holds it as [step 4][row 64][18 words]
+        xs = dict(sizes=(n.M, 4, n.STEP_WORDS), strides=(n.STEP_WORDS, n.M * n.STEP_WORDS, 1))
 
         @mem(ct)
         def _(block):
@@ -177,7 +186,7 @@ def design(n):
         w_ready = [lock(mt, init=0) for _ in rows]
         y_free = [lock(mt, init=2, sym_name=f"{n.MT_YFREE_NAME}_{c}_{r}") for r in rows]
         y_ready = [lock(mt, init=0) for _ in rows]
-        # One send: K chunk, M tile, row, the 66 words of the row in the chunk. The call sets the length and the row / tile steps.
+        # One send: K chunk, M tile, row, the 72 words of the row in the chunk. The call sets the length and the row / tile steps.
         send = dict(length=n.X_ROWS * x_row, sizes=(n.X_K_CHUNKS, MT, n.M, n.CHUNK_X_WORDS),
                     strides=(n.CHUNK_X_WORDS, n.M * x_row, x_row, 1))
         chains = [

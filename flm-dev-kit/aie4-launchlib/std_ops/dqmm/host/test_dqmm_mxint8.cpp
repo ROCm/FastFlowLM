@@ -4,13 +4,15 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 // Per case (K, L, N, GLU): 1 cold call + --calls reruns (y poisoned before the timed runs), warm median of 3 runlist runs.
-// Bit-exact check (plain y): the reference converts each Q4_K chunk as the core does (a = bf16(S s), c = bf16(M m),
-// w = fp32((128 + q) a + fp32(c - 128 a)), HW quantize per 32 k), then mxint8_ref::mx_matmul over the whole K in k order
-// (the core keeps one fp32 sum over all chunks), y = bf16 RNE. GLU: h from the bit-exact g, u with the CPU silu (tolerance
-// as dqmm: the core sigmoid is an approximation). Quality: y against the bf16 op's reference (bf16 x, Q4_K -> bf16 W).
+// x and y are MX36 (36 B per 32 values). Tolerance check (user, 2026-11-25: mx ops need not be bit-exact):
+// mxint8_ref::check(mx_out) of y against the fp32 reference. The reference converts each Q4_K chunk as the core does
+// (a = bf16(S s), c = bf16(M m), w = fp32((128 + q) a + fp32(c - 128 a)), HW quantize per 32 k), then
+// mxint8_ref::mx_matmul over the whole K (fp32); GLU: h = silu(g) u in fp32. "units" = the share of the 36 B units equal
+// to round_mx36 of the core path (fp32 sum; GLU in bf16) (a diagnostic). Quality: y against the bf16 op's reference (bf16 x, Q4_K -> bf16 W).
 // Then one mixed runlist of all cases: its y must equal the single runs. All references are made before any NPU run.
 //
-//   test_dqmm_mxint8.exe --package DIR [--calls 20] [--set mx|img] [--cases K:L:N:glu,...]
+//   test_dqmm_mxint8.exe --package DIR [--calls 20] [--set mx|img|k] [--cases K:L:N:glu,...] [--prog auto|mx|mxs|k]
+//   --prog auto (default): the program of dqmm_mxint8::plan(). --prog k: program dqmm_mx with x in K parts (the streamed-K path; a K above X_K always takes it).
 //
 //===----------------------------------------------------------------------===//
 
@@ -71,7 +73,6 @@ void convert_w(const uint8_t *w, int N, int K, std::vector<int8_t> &Bm, std::vec
     }
 }
 
-constexpr double kMaxRel = 1e-3, kMinCos = 0.99999; // GLU against the CPU silu (as dqmm)
 float silu(float g) { return g / (1.0f + std::exp(-g)); }
 
 struct Case {
@@ -81,15 +82,15 @@ struct Case {
   std::string key;
   xrt::bo w, x, y;
   std::vector<int> check;     // the rows that are checked
-  std::vector<float> ref;      // MX reference fp32 [check][N]
+  std::vector<float> ref;      // MX reference fp32 [check][N] (the sums of g and u for GLU)
   std::vector<uint16_t> bref;  // bf16 op reference [check][N]
   uint64_t h = 0;
 };
 
-uint64_t hash_rows(xrt::bo &bo, size_t halves) {
+uint64_t hash_bytes(xrt::bo &bo, size_t n) {
   uint64_t h = 1469598103934665603ull;
-  const uint16_t *p = bo.map<uint16_t *>();
-  for (size_t i = 0; i < halves; ++i) h = (h ^ p[i]) * 1099511628211ull;
+  const uint8_t *p = bo.map<uint8_t *>();
+  for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 1099511628211ull;
   return h;
 }
 
@@ -100,7 +101,7 @@ int main(int argc, char **argv) {
   int calls = 20;
   std::string set = "mx";
   std::string cases_arg; // --cases K:L:N:glu,... (overrides --set)
-  std::string prog = "mx"; // --prog mx | mxs: the program dqmm_mx or dqmm_mxs
+  std::string prog = "auto"; // --prog auto | mx | mxs | k: plan(), or the program dqmm_mx, dqmm_mxs, dqmm_mx in K parts
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string o = argv[i];
     if (o == "--package") package = argv[i + 1];
@@ -128,6 +129,9 @@ int main(int argc, char **argv) {
                         {2048, 1, 512, false},    {512, 128, 2048, false},  {512, 64, 2048, false},  {4096, 100, 2048, false},
                         {4096, 64, 2048, false},  {1536, 192, 2048, false}, {2048, 256, 2048, false}, {2048, 64, 1024, true},
                         {2048, 1, 1024, true},    {2048, 200, 2304, true}};
+  // --set k: K above X_K (always in K parts) and the K-parts path at small K.
+  const std::vector<Spec> kset = {{4608, 64, 2048, false}, {4608, 200, 2048, false}, {6144, 33, 1024, true},
+                                  {768, 128, 2048, false},  {2048, 128, 2048, false}, {2048, 1, 1024, true}};
   std::vector<Spec> given;
   for (size_t at = 0; at < cases_arg.size();) {
     size_t end = cases_arg.find(',', at);
@@ -139,7 +143,7 @@ int main(int argc, char **argv) {
     given.push_back(sp);
     at = end + 1;
   }
-  const std::vector<Spec> &specs = !given.empty() ? given : set == "img" ? img : mx;
+  const std::vector<Spec> &specs = !given.empty() ? given : set == "img" ? img : set == "k" ? kset : mx;
   xrt::device device(0);
   npu_utils::npu_app_manager npu(device, package);
   const Bind bx{0, 0}, bw{1, 0}, by{2, 0};
@@ -147,11 +151,13 @@ int main(int argc, char **argv) {
   std::map<std::pair<int, int>, xrt::bo> weights;
   std::map<std::pair<int, int>, std::pair<std::vector<int8_t>, std::vector<uint8_t>>> wmx;
   for (const Spec &sp : specs) {
-    if (sp.K > (prog == "mxs" ? dqmm_mxs::X_K : dqmm_mx::X_K)) continue;
+    if (prog == "mxs" && sp.K > dqmm_mxs::X_K) continue;
     Case c;
     c.K = sp.K, c.L = sp.L, c.N = sp.N, c.glu = sp.glu;
-    c.rows = prog == "mxs" ? dqmm_mxs::linear_rows(sp.K, sp.L, sp.glu) : dqmm_mx::linear_rows(sp.K, sp.L, sp.glu);
+    c.rows = prog == "auto" ? dqmm_mxint8::linear_rows(sp.K, sp.L, sp.N, sp.glu)
+             : prog == "mxs" ? dqmm_mxs::linear_rows(sp.K, sp.L, sp.glu) : dqmm_mx::linear_rows(sp.K, sp.L, sp.glu, prog == "k");
     c.key = std::format("{}K{}_L{}_N{}", sp.glu ? "glu_" : "", sp.K, sp.L, sp.N);
+    if (prog == "auto") c.key += std::string("_") + dqmm_mxint8::plan(sp.K, sp.L, sp.N, sp.glu).app;
     if (!weights.count({sp.K, sp.N})) {
       const size_t wb = q4kc::chunk_bytes(sp.N, sp.K);
       xrt::bo w = xrt::ext::bo{device, wb};
@@ -167,10 +173,10 @@ int main(int argc, char **argv) {
     std::vector<int8_t> Am(xf.size());
     std::vector<uint8_t> Ae(xf.size() / 32);
     mxint8_ref::quantize(xf.data(), xf.size(), Am.data(), Ae.data());
-    c.x = xrt::ext::bo{device, (size_t)c.rows * KB * 33};
-    mxint8_ref::pack33(Am.data(), Ae.data(), xf.size(), c.x.map<uint8_t *>());
+    c.x = xrt::ext::bo{device, (size_t)c.rows * KB * 36};
+    mxint8_ref::pack36(Am.data(), Ae.data(), xf.size(), c.x.map<uint8_t *>());
     c.x.sync(XCL_BO_SYNC_BO_TO_DEVICE);
-    c.y = xrt::ext::bo{device, (size_t)c.rows * y_cols * 2};
+    c.y = xrt::ext::bo{device, (size_t)c.rows * y_cols / 32 * 36};
     for (int t = 0; t < sp.L; ++t)
       if (t < 24 || t >= sp.L - 8) c.check.push_back(t);
     const int R = (int)c.check.size(), N = sp.N;
@@ -191,14 +197,16 @@ int main(int argc, char **argv) {
   std::vector<npu_utils::npu_app> mixed_apps;
   for (Case &c : cases) {
     std::unique_ptr<npu_utils::npu_metadata> a;
-    if (prog == "mxs") a = std::make_unique<dqmm_mxs::linear_metadata>(c.K, c.L, c.N, c.glu, bx, bw, by);
-    else a = std::make_unique<dqmm_mx::linear_metadata>(c.K, c.L, c.N, c.glu, bx, bw, by);
+    if (prog == "auto") a = std::make_unique<dqmm_mxint8::linear_metadata>(c.K, c.L, c.N, c.glu, bx, bw, by);
+    else if (prog == "mxs") a = std::make_unique<dqmm_mxs::linear_metadata>(c.K, c.L, c.N, c.glu, bx, bw, by);
+    else a = std::make_unique<dqmm_mx::linear_metadata>(c.K, c.L, c.N, c.glu, bx, bw, by, prog == "k");
     a->rerun = true;
     const npu_utils::npu_app ia = npu.create_app(std::move(a));
     for (int i = 0; i <= calls; ++i) npu.runlist("one_" + c.key).add(ia, {c.x, c.w, c.y});
     std::unique_ptr<npu_utils::npu_metadata> m;
-    if (prog == "mxs") m = std::make_unique<dqmm_mxs::linear_metadata>(c.K, c.L, c.N, c.glu, bx, bw, by);
-    else m = std::make_unique<dqmm_mx::linear_metadata>(c.K, c.L, c.N, c.glu, bx, bw, by);
+    if (prog == "auto") m = std::make_unique<dqmm_mxint8::linear_metadata>(c.K, c.L, c.N, c.glu, bx, bw, by);
+    else if (prog == "mxs") m = std::make_unique<dqmm_mxs::linear_metadata>(c.K, c.L, c.N, c.glu, bx, bw, by);
+    else m = std::make_unique<dqmm_mx::linear_metadata>(c.K, c.L, c.N, c.glu, bx, bw, by, prog == "k");
     m->rerun = true;
     mixed_apps.push_back(npu.create_app(std::move(m)));
   }
@@ -227,41 +235,39 @@ int main(int argc, char **argv) {
       std::printf("\n");
     }
     c.y.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-    const uint16_t *y = c.y.map<uint16_t *>();
-    size_t diff = 0, bad = 0;
-    double max_abs = 0, num = 0, den = 0, dot = 0, nn = 0, qn = 0, qd = 0, qdot = 0, qg = 0;
-    for (int i = 0; i < R; ++i)
+    const size_t row_bytes = (size_t)y_cols / 32 * 36;
+    std::vector<float> got((size_t)R * y_cols), want((size_t)R * y_cols), bwant((size_t)R * y_cols);
+    std::vector<int8_t> m(y_cols);
+    std::vector<uint8_t> e(y_cols / 32), u(row_bytes);
+    size_t same_units = 0;
+    for (int i = 0; i < R; ++i) {
+      const uint8_t *yr = c.y.map<uint8_t *>() + (size_t)c.check[i] * row_bytes;
+      mxint8_ref::unpack36(yr, y_cols, m.data(), e.data());
+      mxint8_ref::dequantize(m.data(), e.data(), y_cols, &got[(size_t)i * y_cols]);
+      std::vector<float> path(y_cols); // the bf16 path of the core (diagnostic)
       for (int n = 0; n < y_cols; ++n) {
-        const float got = cpux::from_bf16(y[(size_t)c.check[i] * y_cols + n]);
-        bad += !std::isfinite(got);
-        double want, bwant;
+        float w, bw, p;
         if (c.glu) {
-          const size_t g = (size_t)i * N + 64 * (n / 32) + n % 32, u = g + 32;
-          want = cpux::round_to_bf16(cpux::round_to_bf16(silu(cpux::round_to_bf16(c.ref[g]))) * cpux::round_to_bf16(c.ref[u]));
-          bwant = cpux::round_to_bf16(cpux::round_to_bf16(silu(cpux::from_bf16(c.bref[g]))) * cpux::from_bf16(c.bref[u]));
-          num += (got - want) * (got - want), den += want * want, dot += got * want, nn += (double)got * got;
+          const size_t g = (size_t)i * N + 64 * (n / 32) + n % 32, uu = g + 32;
+          w = silu(c.ref[g]) * c.ref[uu];
+          p = cpux::round_to_bf16(cpux::round_to_bf16(silu(cpux::round_to_bf16(c.ref[g]))) * cpux::round_to_bf16(c.ref[uu]));
+          bw = cpux::round_to_bf16(cpux::round_to_bf16(silu(cpux::from_bf16(c.bref[g]))) * cpux::from_bf16(c.bref[uu]));
         } else {
-          want = cpux::round_to_bf16(c.ref[(size_t)i * N + n]);
-          bwant = cpux::from_bf16(c.bref[(size_t)i * N + n]);
-          diff += cpux::to_bf16((float)want) != y[(size_t)c.check[i] * y_cols + n];
-          max_abs = std::max(max_abs, std::fabs(got - want));
+          w = c.ref[(size_t)i * N + n];
+          p = w; // the core converts the fp32 sum to MX36
+          bw = cpux::from_bf16(c.bref[(size_t)i * N + n]);
         }
-        qn += (got - bwant) * (got - bwant), qd += bwant * bwant, qdot += got * bwant, qg += (double)got * got;
+        want[(size_t)i * y_cols + n] = w, bwant[(size_t)i * y_cols + n] = bw, path[n] = p;
       }
-    const double qrel = std::sqrt(qn / qd), qcos = qdot / std::sqrt(qg * qd);
-    bool ok;
-    if (c.glu) {
-      const double rel = std::sqrt(num / den), cosine = dot / std::sqrt(nn * den);
-      ok = !bad && rel <= kMaxRel && cosine >= kMinCos;
-      std::printf("%-22s rows %3d  GLU vs MX ref: rel L2 %.2e cos %.7f %s", c.key.c_str(), c.rows, rel, cosine, ok ? "PASS" : "FAIL");
-    } else {
-      ok = !bad && !diff;
-      std::printf("%-22s rows %3d  bit-exact: %zu of %d differ, max abs %.3g %s", c.key.c_str(), c.rows, diff, R * y_cols, max_abs,
-                  ok ? "PASS" : "FAIL");
+      mxint8_ref::round_mx36(path.data(), y_cols, u.data(), nullptr);
+      for (int b = 0; b < y_cols / 32; ++b) same_units += !std::memcmp(&u[b * 36], yr + b * 36, 36);
     }
-    std::printf("  | vs bf16 op: rel L2 %.2e cos %.6f | %7.1f us\n", qrel, qcos, med(t));
+    const mxint8_ref::Score q = mxint8_ref::score(bwant.data(), got.data(), got.size());
+    std::printf("%-22s rows %4d units %5.1f%%  ", c.key.c_str(), c.rows, 100.0 * same_units / (R * y_cols / 32));
+    std::printf("| vs bf16 op: rel L2 %.2e cos %.6f | %7.1f us | ", q.rel_l2, q.cos, med(t));
+    const bool ok = mxint8_ref::check("vs fp32 ref:", want.data(), got.data(), got.size(), true);
     std::fflush(stdout);
-    c.h = hash_rows(c.y, (size_t)c.L * y_cols);
+    c.h = hash_bytes(c.y, (size_t)c.L * row_bytes);
     fails += !ok;
   }
   npu_utils::npu_runlist &mixed = npu.runlist("mixed");
@@ -273,7 +279,7 @@ int main(int argc, char **argv) {
   int mixed_bad = 0;
   for (Case &c : cases) {
     c.y.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-    const bool same = hash_rows(c.y, (size_t)c.L * (c.glu ? c.N / 2 : c.N)) == c.h;
+    const bool same = hash_bytes(c.y, (size_t)c.L * (c.glu ? c.N / 2 : c.N) / 32 * 36) == c.h;
     mixed_bad += !same;
     if (!same) std::printf("mixed %s: y DIFFERENT from the single runs\n", c.key.c_str());
   }

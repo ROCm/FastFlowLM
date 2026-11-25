@@ -1,29 +1,33 @@
 # dqmm_mxint8 — notes
 
-MXINT8 version of the prefill op dqmm (BRIEF <work>/r2/mxint8/BRIEF.md, proposal §6 option A).
-y[L x N] = x W^T. x is MXINT8 (33 B for 32 values: 1 shared exponent + 32 int8). W is Q4_K in DDR (frozen format).
-Output bf16. Optional GLU (silu, act code 2) on interleaved gate/up panels.
+MXINT8 version of the prefill op dqmm (BRIEF <work>/r2/mxint8/BRIEF.md, proposal rev 8 `../MXINT8_ENGINE_PROPOSAL.md`).
+y[L x N] = x W^T. x and y are MX36 (36 B for 32 values: 4 x [E][8 int8], proposal §2). W is Q4_K in DDR (frozen format).
+Optional GLU (silu, act code 2) on interleaved gate/up panels: h = bf16(bf16(silu(g)) u), then MX36.
+Tolerance (user, 2026-11-25: mx ops need not be bit-exact): `mxint8_ref::check`, cos >= 0.999, rel L2 <= 3e-2.
+The sections after "Design" up to "Wave 1" are history: they measured x MX33 and y bf16 (bit-exact then).
 
 ## Design
-- 12 cores, single uC sequence. One call is one panel y[L block x 64]. A round gives 4 panels to each column.
-- L is a run-time value. L is padded to the L block (64 or 128 rows, `m_tiles` 1 or 2). No duplicate items.
-- Each K chunk (256 k): the core converts the Q4_K chunk ONCE to MXINT8 W (36 B layout, 18432 B), then the asm leaf
-  `mx_leaf` runs the MX MMAC for each 64-row M tile. The fp32 sums stay in L1 over all chunks.
-- K order: one fp32 sum over the whole K in 64-k steps, rounded to fp32 (FTZ) at each step. This is the order of
-  `mx_matmul` in `common/mxint8_ref.hpp`, so the acc in L1 across chunks is lossless and the result is bit-exact.
+- Two programs; `dqmm_mxint8::plan()` picks one per call (as `dqmm::plan()`), see "Wave 1".
+- dqmm_mx: 12 cores, single uC sequence. An item is one L block (64 or 128 rows) against R rounds; a round gives a
+  64-wide panel to each core of a column. The fp32 sums stay in L1 over all K chunks (`mx_leaf`).
+  A K above X_K, or `--prog k`: x goes through the mem tile in K parts (one program, no own image).
+- dqmm_mxs: the stream image (dqmm_s structure). A core converts its share of a panel to W36 once; the mem tile
+  broadcasts W36 to the 4 cores of a column; each core has its own 256-row L block of x. Sums in registers (`mx_leafs`).
+- Each K chunk (256 k): Q4_K -> W36 convert (`mx_cvt` asm + `chunk_scales` C), then the MX MMAC.
 - Device convert model (the CPU reference uses the same): a = bf16(S·s), c = bf16(M·m), c' = fp32(c − 128a),
   w = fp32((128+q)·a + c'), then the HW quantize to MXINT8 per 32 k.
-- Sizes in `config.toml`: K_PAD 512, X_K 4096, X_ROWS 128. A K above X_K is refused.
+- Sizes in `config.toml`: K_PAD 512, X_K 4096, X_ROWS 128, STREAM_ROWS 512 (mxs x store), AB_K 2048 (twin key, not used).
 
 ## Files
-- `iron/dqmm_mx_design.py` design + params header. `host/dqmm_mxint8_seq.hpp` runtime sequence. `host/test_dqmm_mxint8.cpp` test.
-- `kernel/dqmm_mx.cc` core loop, `chunk_scales` (C), GLU epilogue.
-- `kernel/asm/gen_leaf33_asm.py` -> `mx_leaf.s`: MX MMAC leaf, 288 cyc per 64x64x256 tile (HW, bench).
+- `iron/dqmm_mx_design.py`, `iron/dqmm_mxs_design.py` designs + params headers. `host/dqmm_mxint8_seq.hpp` sequences
+  (`dqmm_mx`, `dqmm_mxs`) and `dqmm_mxint8` (plan, linear_rows, linear_metadata). `host/test_dqmm_mxint8.cpp` test.
+- `kernel/dqmm_mx.cc`, `kernel/dqmm_mxs.cc` core loops; `kernel/dqmm_mx_cvt.hpp` convert of a chunk.
+- `kernel/asm/gen_leaf36_asm.py` -> `mx_leaf.s` (`acc`) and `mx_leafs.s` (`regs`): MX36 MMAC leaves, 288 cyc per
+  64x64x256 tile (generator). Regenerated 2026-11-25: identical to the checked-in files.
 - `kernel/asm/gen_cvt_asm.py` -> `mx_cvt.s`: Q4_K -> MXINT8 convert, II 15, 1252 cyc per chunk (C version: 3070-3500).
   It sets crunpacksize 0 and crf2bconvebs 2. Pointers a2 + 7 and c2 + 6 match its address schedule.
-- Largest PM image 11560 B (4568 B free of 16128).
 
-## Results (HW 2026-11-25, `--calls 20`, min of 3 alternating runs, µs). bf16 = dqmm_img.
+## Results, x MX33 / y bf16 (HW 2026-11-25, `--calls 20`, min of 3 alternating runs, µs). bf16 = dqmm_img.
 "before" = 2026-11-24 build (R fixed at 2). "after" = run-time R (see Balance). Same session, A/B alternated.
 | Case (K, L, N) | MX before | MX after | bf16 |
 |---|---|---|---|
@@ -167,3 +171,49 @@ cost a call stay open. Next: a working trace (fix the BO detach in the plain-XRT
 broadcast lock pace (the slowest of 4 cores sets the step) and at the per-group shim waits.
 
 **PM (build log 2026-11-24).** dqmm_mxs largest image 10612 B (5516 B free), unchanged.
+
+## Wave 1: MX36 x / y, plan() - agent dqmm, 2026-11-25
+
+**Change.** x is MX36 (36 B / 32 k, the layout of the leaf: one 64-row step is 72 B a row, 4 B aligned). y is MX36
+(plain: fp32 acc -> MX36 with `fifo_st_push_conv`; GLU: h in bf16, then MX36). The leaf generator is
+`gen_leaf36_asm.py` (`acc` -> `mx_leaf.s`, `regs` -> `mx_leafs.s`), 288 cyc a chunk. The y epilogue loops are
+unrolled by rows (`GLU_ROWS`). Test on tolerance (user 2026-11-25). PM: dqmm_mx 11212 B, dqmm_mxs 10712 B (build log).
+Interface as the twin `dqmm`: namespace `dqmm_mxint8` in `host/dqmm_mxint8_seq.hpp`. `--prog auto` is the test default.
+
+**plan() cost model (fit on HW grids, weighted least squares on 1/t, <work>/r2/mxint8/w/fit.py).**
+- mx: 26.28 + P (1.309 + kc (1.394 + mt 0.733 + glu 0.456)) us; P = panels of the busiest column (same logic as
+  the sequence), kc = 256-k chunks, mt = M tiles. Error: rms 6 %, max 14 %.
+- mxs: 15.98 + groups (15.98 + busiest (1.759 F + lb (2.239 + kc 0.420 + glu 1.376))) us, x 1.2 when
+  (glu ? N/2 : N) % 8192 == 0. Error: rms 6 %, max 18 %.
+- K > X_K: only mx with K parts. `resident = true` refuses it. mxs needs K % K_PAD == 0, N % 64 == 0, `check()`.
+
+**Results (HW 2026-11-25, `--calls 20`, us).** mx / mxs = one program forced; base = mxs at x33 / y bf16.
+| K:L:N:glu | mx | mxs | base mxs | auto (pick) |
+|---|---|---|---|---|
+| 512:64:2048 | 40.6 | 82.4 | 80.9 | 40.0 mx |
+| 512:256:2048 | 66.5 | 88.8 | 82.7 | 66.2 mx |
+| 512:512:2048 | 115-142 | 122-143 | 111.0 | 114-140 mx |
+| 1024:256:2048 | 99.5 | 93.5 | 91.6 | 94.0 mxs |
+| 2048:128:2048 | 100.0 | 128.7 | 126.5 | 99.3 mx |
+| 2048:256:2048 | 162-190 | 129-152 | 126.6 | 130-153 mxs |
+| 2048:512:2048 | 292.8 | 211.3 | 181.6 | 209.9 mxs |
+| 4096:128:2048 | 189.2 | 203.7 | 201.8 | 188.7 mx |
+| 4096:512:2048 | 514.1 | 307.3 | 323.0 | 328.2 mxs |
+| 2048:128:4096:1 | 209.1 | 255.6 | 242.6 | 208.0 mx |
+| 2048:512:4096:1 | 603.2 | 420.4 | 379.5 | 420.0 mxs |
+| 2048:128:8192 | 320.3 | 414.2 | 338.8 | 299.3 mx |
+| 2048:1024:8192 | 1878.2 | 1288.4 | 907.4 | 1261.1 mxs |
+| 6144:128:2048 / 8192:64:2048 | | | | 239.2 / 225.6 mx (K parts) |
+- Full auto run: 40 cases 0 FAIL, mixed runlist 120 calls PASS. Raw: `<work>/r2/mxint8/w/{g_mx,g_mxs2,g_base,g_auto,ab_auto}.txt`.
+- The pick is within the run-to-run noise of the faster program in all grid cases. Noise: the same program and case
+  gives two levels about 15-20 % apart between runs (K512 L512 mx 115.5 / 142.0, K2048 L256 mxs 129.3 / 151.7). Open.
+- Quality vs fp32 ref: cos >= 0.99993, rel L2 <= 1.2e-2 (GLU included).
+
+**Limit: y write at N % 8192 == 0 (mxs).** y rows are MX36; a 64-wide panel piece is 72 B, not 64 B aligned. When the
+y row stride (N/32 x 36 B) is a multiple of 1 KiB the pieces of all rows hit the same DDR lane: +15-40 % vs N - 64
+(K2048 L1024 N8192 1248 vs N8128 882; L512 N16384 1122 vs N16320 966). Rotating the y panel order: no gain, reverted.
+At other N, mxs is +3-6 % vs base (more y bytes per row piece, unaligned).
+
+**Open.** (1) `dqmm_mxint8::linear_metadata` sets rerun only for mxs; the test forces rerun for mx too (mx cores loop
+forever; check before the DLL sets it). (2) The 15-20 % bimodal noise. (3) The N % 8192 y-lane limit: a padded y
+row stride (N + 64) in the engine would remove it. (4) The open items of the sections above stay.

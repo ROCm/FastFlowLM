@@ -1,25 +1,26 @@
 #
-# dqmm_mxint8/iron/dqmm_mxs_design.py -- y = x W^T, x MXINT8, W Q4_K: W converted ONE time a panel and group, x group resident.
+# dqmm_mxint8/iron/dqmm_mxs_design.py -- y = x W^T, x MX36, W Q4_K: W converted ONE time a panel and group, x group resident.
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 #
-"""The dqmm_mxs image (the dqmm_s structure of ../../dqmm with an MXINT8 x). This file is the only place of its numbers.
+"""The dqmm_mxs image (the dqmm_s structure of ../../dqmm with MX36 x and y). This file is the only place of its numbers.
 
   python3 dqmm_mxs_design.py [--config PATH]                 print the design (MLIR)
   python3 dqmm_mxs_design.py [--config PATH] --header PATH   write dqmm_mxs_params.hpp
 
-y[L x N] = x[L x K] W^T. x: MXINT8 rows ([E][32 int8] blocks along K, K * 33 / 32 B a row). W: Q4_K chunks (64 rows x 256 k, frozen).
+y[L x N] = x[L x K] W^T. x: MX36 rows (units of 36 B = 4 x [E][8 int8] along K, K * 36 / 32 B a row). W: Q4_K chunks (64 rows x 256 k,
+frozen). y: MX36 rows (GLU: h = bf16(bf16(silu(g)) u), N / 2 wide).
 Per column (the same in each column; host/dqmm_mxs_seq.hpp writes what a call changes):
 
   * A GROUP of 256 LB rows of x (LB 1 .. LB_MAX) is resident in the mem tile. Core r takes the L blocks s ROWS + r (s < LB).
   * A PANEL is 64 output features. Phase 1: core r converts its part of the panel (fill chunks) from Q4_K to MXINT8 W36 (18432 B a
     chunk: kernel/dqmm_mx_cvt.hpp) and sends it to the mem tile. Phase 2: the mem tile sends the panel W36 to the 4 cores together
     (one MM2S, 4 destinations) LB times; core r runs the asm leaf mx_leafs on each chunk of its L block (the fp32 sums stay in the
-    accumulator registers over the whole K; the last chunk writes bf16 y).
-  * Q4_K and x share core S2MM 1 (slots of 16896 B, linear). The mem tile S2MM stores x in the L1 order [block][chunk][kp 2][row 64][33]:
-    the x sends to the cores and the core writes are linear and 64 B aligned (DMA cycles = 64 B groups, spec 9.2.2.3).
-    A Q4_K chunk goes as 16896 B (the tail is not used).
+    accumulator registers over the whole K; the last chunk writes bf16 y to L1; the core converts it to MX36 rows in place).
+  * Q4_K and x share core S2MM 1 (slots of 18432 B, linear). The mem tile S2MM stores x in the L1 order [block][chunk][step 4][row 64][18
+    words]: the x sends to the cores and the core writes are linear (DMA cycles = 64 B groups, spec 9.2.2.3).
+    A Q4_K chunk goes as 18432 B (the tail is not used).
 
   shim s MM2S SHIM_X --> mem S2MM MT_S2MM_X[s] (all columns): x of the group, half each (ONE BD a 64-row block, iteration over the
   blocks, no lock: the host waits for the tokens).
@@ -52,6 +53,8 @@ CONFIG = {
     "K_PAD": (int, "Padding granule of K: K of a call is a multiple of it (an even number of Q4_K chunks)."),
     "X_K": (int, "The largest K of a call (a multiple of K_PAD): K of the x store of the mem tile."),
     "X_ROWS": (int, "Rows of x in one mem tile block of dqmm_mx (not used here)."),
+    "STREAM_ROWS": (int, "Rows of x that this image holds in the mem tile at K = X_K (a multiple of 256; a smaller K holds more)."),
+    "AB_K": (int, "K of the alpha | beta panel (not used here)."),
 }
 PROGRAM = "dqmm_mxs"
 MT_BYTES = 3 << 20
@@ -84,7 +87,7 @@ def make_numbers(config):
     n.add("N_OUT", 64, "y columns of a core y slot.")
     n.add("K_CHUNK", 256, "k of a W chunk.")
     n.add("MX_BLOCK", 32, "Values of an MX block.")
-    n.add("MX_BLOCK_BYTES", 33, "Bytes of an MX block: E, then 32 int8.")
+    n.add("MX_BLOCK_BYTES", 36, "Bytes of an MX36 unit of 32 values: 4 x [E][8 int8].")
     n.add("CHUNK_BYTES", 9472, "Bytes of a Q4_K chunk.")
     n.add("CHUNK_WORDS", n.CHUNK_BYTES // 4, "int32 of a Q4_K chunk.")
     n.add("CHUNK_S_OFF", 1024, "Byte offset of the bf16 S of the rows in a Q4_K chunk.")
@@ -95,9 +98,11 @@ def make_numbers(config):
     n.add("W36_WORDS", n.N_TILE * n.K_CHUNK * 9 // 8 // 4, "int32 of a converted chunk: [step 4][n 64][2 units][36 B].")
     n.add("SCALE_BYTES", n.Q4_GROUPS * n.N_TILE * 6, "Bytes of the convert scales: bf16 a and fp32 c for each group and row.")
     n.add("CHUNK_X_WORDS", n.K_CHUNK * n.MX_BLOCK_BYTES // n.MX_BLOCK // 4, "int32 of one row of x in a K chunk (8 blocks).")
-    n.add("KP_WORDS", n.CHUNK_X_WORDS // 2, "int32 of a leaf pop: 4 blocks (128 k) of one row.")
-    n.add("QX_WORDS", n.L_BLOCK * n.CHUNK_X_WORDS, "int32 of a core Q4_K / x slot: x [kp 2][row 64][KP_WORDS] or a Q4_K chunk (linear).")
-    n.add("Y_WORDS", n.L_BLOCK * n.N_OUT // 2, "int32 of the y slot: 64 rows of 64 bf16 (GLU: h in the first half).")
+    n.add("STEP_WORDS", n.CHUNK_X_WORDS // 4, "int32 of one row of x in a 64-k step (2 units).")
+    n.add("QX_WORDS", n.L_BLOCK * n.CHUNK_X_WORDS, "int32 of a core Q4_K / x slot: x [step 4][row 64][STEP_WORDS] or a Q4_K chunk (linear).")
+    n.add("Y_STAGE_WORDS", n.L_BLOCK * n.N_OUT // 2, "int32 of the L1 y buffer: 64 rows of 64 bf16 from the leaf (MX36 rows in place after).")
+    n.add("Y_ROW_WORDS", n.N_OUT * n.MX_BLOCK_BYTES // n.MX_BLOCK // 4, "int32 of a y row of a panel (2 MX36 units; GLU: [h36][h36]).")
+    n.add("Y_WORDS", n.L_BLOCK * n.Y_ROW_WORDS, "int32 of a y slot sent: 64 MX36 rows of a panel.")
     n.add("K_CHUNKS_MAX", n.X_K // n.K_CHUNK, "Q4_K chunks of a panel at K = X_K.")
     f_max = -(-n.K_CHUNKS_MAX // n.ROWS)
     f_max += f_max & 1
@@ -111,12 +116,16 @@ def make_numbers(config):
     q_all = n.ROWS * q_stride + n.QX_WORDS  # the last Q4_K send reads a slot past its chunk
     w_panel = n.K_CHUNKS_MAX * n.W36_WORDS
     y_all = n.ROWS * n.LB_MAX * n.Y_WORDS
-    x_store = (MT_BYTES - MT_SPARE) // 4 - q_all - w_panel - y_all
+    free = (MT_BYTES - MT_SPARE) // 4 - q_all - w_panel - y_all
     x_row = n.X_K * n.MX_BLOCK_BYTES // n.MX_BLOCK // 4
-    if x_store < n.GROUP_ROWS_MIN * x_row:
-        sys.exit(f"{PROGRAM}: the mem tile cannot hold {n.GROUP_ROWS_MIN} rows of x at X_K {n.X_K} ({4 * x_store} B free). Lower X_K in {config}.")
-    n.add("X_AT", 0, "Word of the x store in the arena (rows of x, K * 33 / 128 words a row).")
-    n.add("X_STORE_WORDS", x_store, "int32 of the x store (a group of G rows at K needs G K * 33 / 128).")
+    if n.STREAM_ROWS <= 0 or n.STREAM_ROWS % n.GROUP_ROWS_MIN:
+        sys.exit(f"{config}: STREAM_ROWS {n.STREAM_ROWS} must be a positive multiple of {n.GROUP_ROWS_MIN}")
+    x_store = n.STREAM_ROWS * x_row
+    if x_store > free:
+        sys.exit(f"{PROGRAM}: the mem tile cannot hold STREAM_ROWS {n.STREAM_ROWS} rows of x at X_K {n.X_K} ({4 * free} B free). "
+                 f"Lower STREAM_ROWS or X_K in {config}.")
+    n.add("X_AT", 0, "Word of the x store in the arena (rows of x, K * 9 / 32 words a row).")
+    n.add("X_STORE_WORDS", x_store, "int32 of the x store (a group of G rows at K needs G K * 9 / 32).")
     n.add("W_AT", x_store, "Word of the W36 panel in the arena (the K_CHUNKS chunks in k order).")
     n.add("Q_AT0", x_store + w_panel, "Word of the Q4_K buffer of core 0 in the arena.")
     n.add("Q_STRIDE", q_stride, "Words between the Q4_K buffers of two cores.")
@@ -158,7 +167,7 @@ def make_numbers(config):
 def design(n):
     w_ty = vector(n.W36_WORDS, np.int32)
     qx_ty = vector(n.QX_WORDS, np.int32)
-    y_ty = vector(n.Y_WORDS, np.int32)
+    y_ty = vector(n.Y_STAGE_WORDS, np.int32)
     scale_ty = vector(n.SCALE_BYTES // 4, np.int32)
     pick_ty = vector(n.PICK_LANES * n.PICK_LANES // 2, np.int32)
     pp_ty = vector(n.PP_LEN, np.int32)
@@ -206,7 +215,7 @@ def design(n):
             dma_chains(block, [
                 # the MM2S ring first: its BD ids are 0 .. (CT_BD_O0, CT_BD_Y0 of the host)
                 Chain(DMAChannelDir.MM2S, CT_MM2S_OY,
-                      [Bd(o[p % 2], o_cons, o_prod) for p in range(n.F_MAX)] + [Bd(y, y_cons, y_prod) for _ in range(n.LB_MAX)]),
+                      [Bd(o[p % 2], o_cons, o_prod) for p in range(n.F_MAX)] + [Bd(y, y_cons, y_prod, length=n.Y_WORDS) for _ in range(n.LB_MAX)]),
                 Chain(DMAChannelDir.S2MM, CT_S2MM_W, [Bd(b, w_prod, w_cons) for b in w]),
                 Chain(DMAChannelDir.S2MM, CT_S2MM_QX, [Bd(b, qx_prod, qx_cons) for b in qx]),
             ])
@@ -227,10 +236,10 @@ def design(n):
         def w_at(r):
             return n.W_AT + fills[r][0] * n.W36_WORDS, fills[r][1] * n.W36_WORDS
 
-        # x rows [row 64][chunk][kp 2][33] go to [chunk][kp 2][row 64][33]; the BD runs once a block (iteration: the blocks of a source)
-        kp_all = n.L_BLOCK * n.KP_WORDS
+        # x rows [row 64][chunk][step 4][18] go to [chunk][step 4][row 64][18]; the BD runs once a block (iteration: the blocks of a source)
+        step_all = n.L_BLOCK * n.STEP_WORDS
         chains = [Chain(DMAChannelDir.S2MM, MT_S2MM_X[s], [Bd(ar, None, None, offset=n.X_AT + s * src_words, length=blk,
-                                                             sizes=(n.L_BLOCK, kc_ref, 2, n.KP_WORDS), strides=(n.KP_WORDS, n.QX_WORDS, kp_all, 1),
+                                                             sizes=(n.L_BLOCK, kc_ref, 4, n.STEP_WORDS), strides=(n.STEP_WORDS, n.QX_WORDS, step_all, 1),
                                                              iteration=(src_words // blk, blk, 0))])
                   for s in range(n.X_SRC)]
         chains.append(Chain(DMAChannelDir.S2MM, MT_S2MM_Q,

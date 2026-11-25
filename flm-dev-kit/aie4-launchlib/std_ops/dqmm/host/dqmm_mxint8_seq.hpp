@@ -3,13 +3,16 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
-// y[L x N] = x[L x K] W^T on all 12 cores (iron/dqmm_mx_design.py). Buffers:
+// y[L x N] = x[L x K] W^T on all 12 cores. Two programs; dqmm_mxint8::plan() picks one for K, L, N, GLU (as dqmm::plan()):
+//   dqmm_mx  (iron/dqmm_mx_design.py): the use-once image; with x in K parts (k_parts > 1) it is also the streamed-K path.
+//   dqmm_mxs (iron/dqmm_mxs_design.py): the stream image (the dqmm_s structure): W converted once a panel and group.
+// Buffers (MX36 edge: 36 B for 32 values, 4 x [E][8 int8]):
 //
-//   x  [rows][K / 32 blocks of 33 B] MXINT8, rows = linear_rows(K, L, glu); rows past L are read (any finite blocks)
+//   x  [rows][K / 32 units of 36 B], rows = dqmm_mxint8::linear_rows(K, L, N, glu); rows past L are read (any finite units)
 //   w  [N / 64][K / 256][9472 B] Q4_K chunks (the bytes of dqmm)
-//   y  [rows][N] bf16 (glu: [rows][N / 2], h = bf16(bf16(silu(g)) u), 32 for each 64-row panel of w); rows past L are written
+//   y  [rows][N / 32 units of 36 B] (glu: N / 2 wide, h = bf16(bf16(silu(g)) u), 32 for each 64-row panel of w); rows past L are written
 //
-// The work is items: one L block (64 rows: 1 M tile, or 128 rows: 2 M tiles) against X_REPLAYS rounds, a round being one
+// dqmm_mx: the work is items: one L block (64 rows: 1 M tile, or 128 rows: 2 M tiles) against R rounds, a round being one
 // 64-wide panel on each of the 4 cores of a column. Items go to the columns in turn, SLOTS in flight a column. The call sets
 // K, M tiles and GLU: the RTP word and `go` of each core, and the mem tile words that depend on them (dyn_writes). All on uC 0.
 //
@@ -33,28 +36,43 @@ namespace dqmm_mx {
 
 using npu_utils::dma_dir;
 
-/// int32 of a row of x (K / 32 blocks of 33 B).
+/// int32 of a row of x (K / 32 units of 36 B).
 constexpr uint32_t x_row_words(int k) { return (uint32_t)k * MX_BLOCK_BYTES / MX_BLOCK / 4; }
 
-/// The shape of a call: K, M tiles (1: L <= 64, else 2 when the image has X_ROWS 128) and GLU.
+/// The shape of a call: K, M tiles (1: L <= 64, else 2 when the image has X_ROWS 128), GLU and the chunks of an x part.
+/// part_chunks < k_chunks: the x of an item goes through the mem tile in K parts (K above X_K, or the streamed-K choice of plan()).
 struct Shape {
   int k = X_K;
   int m_tiles = M_TILES;
   bool glu = false;
+  int part_chunks = X_K_CHUNKS;
   int l_block() const { return M * m_tiles; }
   int k_chunks() const { return k / K_CHUNK; }
+  int parts() const { return k_chunks() / part_chunks; }
 };
 
-inline Shape shape(int k, int L, bool glu) {
-  if (k <= 0 || k % K_PAD || k > X_K)
-    throw std::invalid_argument(std::format("dqmm_mxint8: K {}: a multiple of {}, at most X_K {} (config)", k, (int)K_PAD, (int)X_K));
+/// Chunks of an x part: the largest divisor of the K chunks that the x store holds (all parts the same size: one BD length).
+inline int part_chunks(int kc) {
+  for (int p = std::min(kc, (int)X_K_CHUNKS); p > 1; --p)
+    if (kc % p == 0) return p;
+  return 1;
+}
+
+/// k_parts: send x in K parts (a K above X_K always does).
+inline Shape shape(int k, int L, bool glu, bool k_parts = false) {
+  if (k <= 0 || k % K_CHUNK || k / K_CHUNK > K_CHUNKS_MAX)
+    throw std::invalid_argument(std::format("dqmm_mxint8: K {}: a multiple of {}, at most {}", k, (int)K_CHUNK, K_CHUNK * K_CHUNKS_MAX));
+  if (k > X_K) k_parts = true;
+  if (!k_parts && k % K_PAD)
+    throw std::invalid_argument(std::format("dqmm_mxint8: K {}: a multiple of {} (or the streamed-K path)", k, (int)K_PAD));
   if (L <= 0) throw std::invalid_argument(std::format("dqmm_mxint8: L {} > 0", L));
-  return {k, L > M && M_TILES >= 2 ? 2 : 1, glu};
+  const int kc = k / K_CHUNK;
+  return {k, L > M && M_TILES >= 2 ? 2 : 1, glu, k_parts ? part_chunks(kc) : kc};
 }
 
 /// Rows of x and y of a call: L rounded up to the L block (64 or 128 rows).
-inline int linear_rows(int k, int L, bool glu) {
-  const int b = shape(k, L, glu).l_block();
+inline int linear_rows(int k, int L, bool glu, bool k_parts = false) {
+  const int b = shape(k, L, glu, k_parts).l_block();
   return (L + b - 1) / b * b;
 }
 
@@ -77,7 +95,7 @@ constexpr uint32_t bd_w1(uint32_t acquire, uint32_t words) { return ((uint32_t)(
 /// x sends: word 1 (length), 3 (D1 step: a row), 4 (D2 step: an M tile), 10 (next BD, D2 wrap = M tiles).
 /// y chain: BD j = core j / 2, tile j % 2; 2 M tiles: 0 1 2 .. 7; 1 M tile: 0 2 4 6 1 3 5 7 (next-BD fields).
 inline void dyn_writes(npu_utils::npu_sequence &seq, int c, const Shape &s, uint32_t R) {
-  const uint32_t x_row = x_row_words(s.k), lb_rows = (uint32_t)s.l_block();
+  const uint32_t x_row = (uint32_t)s.part_chunks * CHUNK_X_WORDS, lb_rows = (uint32_t)s.l_block(); // a row of an x part
   const uint32_t ctrl[3] = {mt_s2mm_ctrl(MT_S2MM_X), mt_mm2s_ctrl(MT_MM2S_X), mt_mm2s_ctrl(MT_MM2S_Y)};
   std::vector<npu_utils::uc_write32> set, bds, starts;
   auto bw = [&](uint32_t off, uint32_t v) { bds.push_back({seq.tile_addr(c, kMemRow, off), v}); };
@@ -107,17 +125,19 @@ inline void dyn_writes(npu_utils::npu_sequence &seq, int c, const Shape &s, uint
   seq.npu_write32_chain(starts);
 }
 
-/// y = x W^T. L: any value > 0; x and y have linear_rows(K, L, glu) rows.
-inline void sequence(npu_utils::npu_sequence &seq, int K, int L, int N, bool glu, Bind x, Bind w, Bind y) {
-  const Shape s = shape(K, L, glu);
+/// y = x W^T. L: any value > 0; x and y have linear_rows(K, L, glu, k_parts) rows.
+inline void sequence(npu_utils::npu_sequence &seq, int K, int L, int N, bool glu, Bind x, Bind w, Bind y, bool k_parts = false) {
+  const Shape s = shape(K, L, glu, k_parts);
   check_n(N);
-  const uint32_t kc = s.k_chunks(), cw = CHUNK_WORDS, x_row = x_row_words(K);
-  const uint32_t lb_rows = s.l_block(), x_block = lb_rows * x_row, n_out = glu ? N_TILE / 2 : N_TILE;
-  const uint32_t y_row = (uint32_t)(N / N_TILE) * n_out / 2, half_out = n_out / 2, round_w = ROWS * kc * cw;
-  const int rounds = N / ROUND_COLS, blocks = linear_rows(K, L, glu) / (int)lb_rows;
+  const uint32_t kc = s.k_chunks(), cw = CHUNK_WORDS, x_row = x_row_words(K), parts = s.parts();
+  const uint32_t xp_row = (uint32_t)s.part_chunks * CHUNK_X_WORDS, lb_rows = s.l_block(), x_block = lb_rows * x_row;
+  const uint32_t half_out = glu ? Y_ROW_WORDS / 2 : Y_ROW_WORDS; // int32 of a panel row in y (GLU: the core row is [h36][h36])
+  const uint32_t y_row = (uint32_t)(N / N_TILE) * half_out, round_w = ROWS * kc * cw;
+  const int rounds = N / ROUND_COLS, blocks = linear_rows(K, L, glu, k_parts) / (int)lb_rows;
   // Rounds of an item: 2 (x read once for 2 rounds) unless 1 gives the busiest column fewer rounds (N 2048: 4 items on 3 columns).
+  // x in K parts: 1 (a part fill is sent once).
   auto busiest = [&](int r) { return (blocks * ((rounds + r - 1) / r) + COLS - 1) / COLS * r; };
-  const uint32_t R = busiest(1) < busiest(X_REPLAYS) ? 1 : X_REPLAYS;
+  const uint32_t R = parts > 1 || busiest(1) < busiest(X_REPLAYS) ? 1 : X_REPLAYS;
   struct Item {
     int lb, round;
   };
@@ -131,7 +151,7 @@ inline void sequence(npu_utils::npu_sequence &seq, int K, int L, int N, bool glu
     std::vector<npu_utils::uc_write32> rtp;
     for (int r = 0; r < ROWS; ++r)
       rtp.push_back({seq.buffer_addr(std::format("{}_{}_{}", RTP_BUF_NAME, c, r), 0),
-                     kc | (uint32_t)s.m_tiles << 5 | (uint32_t)glu << 8 | panels[c] << 9});
+                     kc | (uint32_t)s.m_tiles << RTP_MT_SHIFT | (uint32_t)glu << RTP_GLU_SHIFT | panels[c] << RTP_PANELS_SHIFT});
     seq.npu_write32_chain(rtp);
     for (int r = 0; r < ROWS; ++r) seq.lock_release(std::format("{}_{}_{}", GO_LOCK_NAME, c, r), 1);
   }
@@ -141,9 +161,12 @@ inline void sequence(npu_utils::npu_sequence &seq, int K, int L, int N, bool glu
     const Item &it = work[i];
     const uint32_t bd = (uint32_t)(issued[c] % SLOTS) * 3, row0 = (uint32_t)it.lb * lb_rows;
     if (issued[c]++ >= SLOTS) seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_Y});
-    shim_linear(seq, {c, dma_dir::mm2s, SHIM_X}, bd, x, row0 * x_row, x_block);
+    if (parts == 1)
+      shim_linear(seq, {c, dma_dir::mm2s, SHIM_X}, bd, x, row0 * x_row, x_block);
+    else // part by part: the rows of the L block, the words of the part
+      shim_copy(seq, {c, dma_dir::mm2s, SHIM_X}, bd, x, row0 * x_row, {1, parts, lb_rows, xp_row}, {0, xp_row, x_row, 1});
     shim_copy(seq, {c, dma_dir::mm2s, SHIM_W}, bd + 1, w, (uint32_t)it.round * round_w, {R, kc, ROWS, cw}, {round_w, cw, kc * cw, 1});
-    if (glu) // the core sends the whole 64-wide row (h in the second half): both halves to the same words, h last
+    if (glu) // the core row is [h36][h36]: both halves to the same words
       shim_copy(seq, {c, dma_dir::s2mm, SHIM_Y}, (SHIM_Y ? 16u : 0u) + bd + 2, y, row0 * y_row + (uint32_t)it.round * ROWS * half_out,
                 {R * ROWS, lb_rows, 2, half_out}, {half_out, y_row, 0, 1}, true);
     else
@@ -167,26 +190,26 @@ inline void sequence(npu_utils::npu_sequence &seq, int K, int L, int N, bool glu
   }
 }
 
-/// sequence as an op (program dqmm_mxint8/dqmm_mx).
+/// sequence as an op (program dqmm_mxint8/dqmm_mx). k_parts: x in K parts (the streamed-K path).
 struct linear_metadata : npu_utils::npu_metadata {
-  linear_metadata(int K, int L, int N, bool glu, Bind x, Bind w, Bind y)
-      : npu_metadata(std::string("dqmm_mxint8/") + PROGRAM, seq_gen), K(K), L(L), N(N), glu(glu), x(x), w(w), y(y) {
-    shape(K, L, glu);
+  linear_metadata(int K, int L, int N, bool glu, Bind x, Bind w, Bind y, bool k_parts = false)
+      : npu_metadata(std::string("dqmm_mxint8/") + PROGRAM, seq_gen), K(K), L(L), N(N), glu(glu), k_parts(k_parts), x(x), w(w), y(y) {
+    shape(K, L, glu, k_parts);
     check_n(N);
   }
   int K, L, N;
-  bool glu;
+  bool glu, k_parts;
   Bind x, w, y;
   static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
     const linear_metadata &op = npu_utils::metadata_cast<linear_metadata>(meta);
-    sequence(seq, op.K, op.L, op.N, op.glu, op.x, op.w, op.y);
+    sequence(seq, op.K, op.L, op.N, op.glu, op.x, op.w, op.y, op.k_parts);
   }
 };
 
 } // namespace dqmm_mx
 
 // ---- program dqmm_mxs (iron/dqmm_mxs_design.py, the dqmm_s structure) ----
-// x [rows][K / 32 blocks of 33 B], rows = dqmm_mxs::linear_rows (L rounded up to the group); w as dqmm; y [rows][N] bf16 (glu: N / 2).
+// x [rows][K / 32 units of 36 B], rows = dqmm_mxs::linear_rows (L rounded up to the group); w as dqmm; y [rows][N / 32 units] (glu: N / 2).
 // A group (LB 256 rows) of x is resident in the mem tile of each column. Column c takes the panels [N / 64 c / 3, N / 64 (c + 1) / 3).
 // Each panel: the cores convert the W of the panel one time (a part each), then multiply it with the LB L blocks of each core.
 namespace dqmm_mxs {
@@ -270,7 +293,7 @@ inline std::vector<Wr> mem_writes(int k, int lb, bool glu) {
   const uint32_t src_words = (uint32_t)lb * GROUP_ROWS_MIN / X_SRC * x_row, ulb = (uint32_t)lb;
   const std::array<Fill, ROWS> f = fills((int)kc);
   const std::array<std::pair<uint32_t, uint32_t>, ROWS> sd = sends((int)kc);
-  const uint32_t y_words = glu ? Y_WORDS / 2 : Y_WORDS; // glu: h is the first half of the slot
+  const uint32_t y_words = Y_WORDS; // glu: the rows are [h36][h36] (the shim writes both halves to one place)
   const int qx[ROWS] = {MT_MM2S_QX0, MT_MM2S_QX1, MT_MM2S_QX2, MT_MM2S_QX3};
   std::vector<Wr> out;
   auto group = [&](uint32_t ctrl, auto fill) {
@@ -351,11 +374,10 @@ inline void sequence(npu_utils::npu_sequence &seq, int k, int L, int N, bool glu
   check(k, L, N);
   const int lb = group_lb(k, L), g_rows = lb * GROUP_ROWS_MIN, panels = N / N_TILE, kc = k / K_CHUNK;
   const int groups = linear_rows(k, L, glu) / g_rows;
-  const uint32_t x_row = x_row_words(k), half_out = (uint32_t)(glu ? N_TILE / 2 : N_TILE) / 2;
-  const uint32_t y_row = (uint32_t)panels * half_out, g_blocks = (uint32_t)g_rows / L_BLOCK;
+  const uint32_t x_row = x_row_words(k), half_out = glu ? Y_ROW_WORDS / 2 : Y_ROW_WORDS; // int32 of a panel row in y
+  const uint32_t y_row = (uint32_t)panels * half_out;
   const uint32_t cw = CHUNK_WORDS, dup = kc < ROWS ? (uint32_t)(ROWS / kc) : 1u;
-  if ((uint64_t)L_BLOCK * y_row >= (1u << 22))
-    throw std::invalid_argument(std::format("dqmm_mxs: N {}: a shim stride of the L block does not fit 22 bits", N));
+  if (y_row >= (1u << 22)) throw std::invalid_argument(std::format("dqmm_mxs: N {}: the y row stride does not fit 22 bits", N));
   auto cnt = [&](int c) { return c < panels ? (panels - 1 - c) / COLS + 1 : 0; }; // column c: panels c, c + COLS, ...
   const std::vector<Wr> all = mem_writes(k, lb, glu);
   const size_t x_ops = 8 * X_SRC; // the x channels first (in all columns), then the rest
@@ -420,13 +442,10 @@ inline void sequence(npu_utils::npu_sequence &seq, int k, int L, int N, bool glu
     for (int c = 0; c < COLS; ++c) {
       const uint32_t p0 = (uint32_t)c, n = (uint32_t)cnt(c), pw = COLS * (uint32_t)kc * cw;
       if (!n) continue;
-      if (dup == 1)
-        shim_copy(seq, {c, dma_dir::mm2s, SHIM_W}, bd + 1, w, p0 * (uint32_t)kc * cw, {n, (uint32_t)kc, 1u, cw}, {pw, cw, 0, 1});
-      else
-        shim_copy(seq, {c, dma_dir::mm2s, SHIM_W}, bd + 1, w, p0 * (uint32_t)kc * cw, {n, (uint32_t)kc, dup, cw}, {pw, cw, 0, 1});
-      // stream order: panel, L block (s ROWS + r), 64 rows, the y columns of the panel
+      shim_copy(seq, {c, dma_dir::mm2s, SHIM_W}, bd + 1, w, p0 * (uint32_t)kc * cw, {n, (uint32_t)kc, dup, cw}, {pw, cw, 0, 1});
+      // stream order: panel, the rows of the group (L block s ROWS + r, 64 rows), the 2 halves of a row (GLU: the same words), the words
       shim_copy(seq, {c, dma_dir::s2mm, SHIM_Y}, (SHIM_Y ? 16u : 0u) + bd + 2, y, (uint32_t)g * (uint32_t)g_rows * y_row + p0 * half_out,
-                {n, g_blocks, (uint32_t)L_BLOCK, half_out}, {COLS * half_out, L_BLOCK * y_row, y_row, 1}, true);
+                {n, (uint32_t)g_rows, glu ? 2u : 1u, half_out}, {COLS * half_out, y_row, 0, 1}, true);
     }
   }
   for (int c = 0; c < COLS; ++c)
@@ -450,3 +469,86 @@ struct linear_metadata : npu_utils::npu_metadata {
 };
 
 } // namespace dqmm_mxs
+
+namespace dqmm_mxint8 {
+
+namespace X = dqmm_mx;
+namespace S = dqmm_mxs;
+
+/// Model constants (us). Fit 2026-11-25 on the grid (HW, --calls 20, warm median, 1/t weights): mx 33 points rms 6 % max 14 %,
+/// mxs 33 points rms 6 % max 18 %.
+inline constexpr double kMxFixed = 26.28, kMxPanel = 1.309, kMxChunk = 1.394, kMxTile = 0.733, kMxGlu = 0.456;
+inline constexpr double kSFixed = 15.98, kSGroup = 15.98, kSFill = 1.759, kSBlock = 2.239, kSStep = 0.420, kSGlu = 1.376;
+/// mxs y of a row stride that is a multiple of 1 KiB (N 8192 k, plain): 72 B pieces on one DDR lane, +15..40 % (HW, 2026-11-25).
+inline constexpr double kSYAlias = 1.2;
+
+/// The time of dqmm_mx (us): the busiest column, its panels against K chunks and M tiles.
+inline double cost_mx_us(int k, int L, int N, bool glu, bool k_parts = false) {
+  const X::Shape s = X::shape(k, L, glu, k_parts);
+  const int kc = s.k_chunks(), blocks = X::linear_rows(k, L, glu, k_parts) / s.l_block(), rounds = N / X::ROUND_COLS;
+  auto busiest = [&](int r) { return (blocks * ((rounds + r - 1) / r) + X::COLS - 1) / X::COLS * r; };
+  const int P = s.parts() > 1 ? busiest(1) : std::min(busiest(1), busiest(X::X_REPLAYS));
+  return kMxFixed + P * (kMxPanel + kc * (kMxChunk + s.m_tiles * kMxTile + (glu ? kMxGlu : 0.0)));
+}
+
+/// The time of dqmm_mxs (us): groups of x, each against the panels of the busiest column.
+inline double cost_mxs_us(int k, int L, int N, bool glu) {
+  const int lb = S::group_lb(k, L), need = (L + S::GROUP_ROWS_MIN - 1) / S::GROUP_ROWS_MIN, groups = (need + lb - 1) / lb;
+  const int kc = k / S::K_CHUNK, fill = (kc + S::ROWS - 1) / S::ROWS, busiest = (N / S::N_TILE + S::COLS - 1) / S::COLS;
+  const double us = kSFixed + groups * (kSGroup + busiest * (fill * kSFill + lb * (kSBlock + kc * kSStep + (glu ? kSGlu : 0.0))));
+  return (glu ? N / 2 : N) % 8192 ? us : us * kSYAlias;
+}
+
+/// What linear() runs for K, L, N, GLU.
+struct Plan {
+  bool stream;         // dqmm_mxs
+  bool k_parts;        // dqmm_mx with x in K parts (K above X_K)
+  const char *app;
+  double cost_us = 0;
+};
+
+/// resident: only the images that keep a whole x row in the mem tile (no K parts); an A/B uses it.
+inline Plan plan(int k, int L, int N, bool glu, bool resident = false) {
+  if (L <= 0 || N <= 0) throw std::invalid_argument(std::format("dqmm_mxint8: L {} and N {} > 0", L, N));
+  const bool kp = k > X::X_K;
+  if (kp && resident) throw std::invalid_argument(std::format("dqmm_mxint8: K {} above X_K {}: no resident image", k, (int)X::X_K));
+  bool mx_ok = N % X::ROUND_COLS == 0 && N / X::ROUND_COLS >= X::X_REPLAYS;
+  if (mx_ok) X::shape(k, L, glu, kp); // throws on a bad K
+  bool s_ok = !kp && k > 0 && k % S::K_PAD == 0 && N % S::N_TILE == 0;
+  if (s_ok) try { S::check(k, L, N); } catch (const std::invalid_argument &) { s_ok = false; }
+  if (!mx_ok && !s_ok)
+    throw std::invalid_argument(std::format("dqmm_mxint8: no image for K {} N {} (N a multiple of {}; K a multiple of {}, at most {})", k, N,
+                                            (int)S::N_TILE, (int)S::K_PAD, (int)S::X_K));
+  const double cs = s_ok ? cost_mxs_us(k, L, N, glu) : 0, cm = mx_ok ? cost_mx_us(k, L, N, glu, kp) : 0;
+  if (s_ok && (!mx_ok || cs < cm)) return {true, false, S::PROGRAM, cs};
+  return {false, kp, X::PROGRAM, cm};
+}
+
+/// Rows of x and y of a call (the rows of the plan's program).
+inline int linear_rows(int k, int L, int N, bool glu) {
+  const Plan p = plan(k, L, N, glu);
+  return p.stream ? S::linear_rows(k, L, glu) : X::linear_rows(k, L, glu, p.k_parts);
+}
+
+/// y = x W^T with the program of plan(). x and y have linear_rows(K, L, N, glu) rows.
+struct linear_metadata : npu_utils::npu_metadata {
+  linear_metadata(int K, int L, int N, bool glu, Bind x, Bind w, Bind y, bool resident = false)
+      : linear_metadata(plan(K, L, N, glu, resident), K, L, N, glu, x, w, y) {}
+  int K, L, N;
+  bool glu, stream, k_parts;
+  Bind x, w, y;
+  static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
+    const linear_metadata &op = npu_utils::metadata_cast<linear_metadata>(meta);
+    if (op.stream) S::sequence(seq, op.K, op.L, op.N, op.glu, op.x, op.w, op.y);
+    else X::sequence(seq, op.K, op.L, op.N, op.glu, op.x, op.w, op.y, op.k_parts);
+  }
+
+private:
+  linear_metadata(const Plan &p, int K, int L, int N, bool glu, Bind x, Bind w, Bind y)
+      : npu_metadata(std::string("dqmm_mxint8/") + p.app, seq_gen), K(K), L(L), N(N), glu(glu), stream(p.stream), k_parts(p.k_parts), x(x),
+        w(w), y(y) {
+    rerun = p.stream; // as dqmm_mxs::linear_metadata (dqmm_mx does not set it)
+  }
+};
+
+} // namespace dqmm_mxint8

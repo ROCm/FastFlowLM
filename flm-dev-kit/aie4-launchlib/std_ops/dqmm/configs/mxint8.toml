@@ -8,3 +8,10 @@ X_K = 4096
 
 # Rows of x in one mem tile block: 64 or 128 (1 or 2 M tiles of 64 rows; the fp32 sums of 2 tiles take 32 KB of L1).
 X_ROWS = 128
+
+# Rows of x that the stream image dqmm_mxs holds in the mem tile at K = X_K: a multiple of 256 (a smaller K holds more, at most 1024 rows).
+# 512 at X_K 4096 = 2.25 MiB of the 3 MiB (MX36 x: K * 36 / 32 B a row). The build stops if it does not fit.
+STREAM_ROWS = 512
+
+# K of the alpha | beta panel of a linear layer (the hidden size of the model). Not used by these programs yet.
+AB_K = 2048

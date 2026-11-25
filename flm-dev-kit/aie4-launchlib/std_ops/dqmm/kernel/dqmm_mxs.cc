@@ -6,7 +6,8 @@
 // One call of dqmm_mxs_panel is one panel (64 output features) of the group. Phase 1: convert the `fill` Q4_K chunks of this core
 // (they come in the Q4_K / x slots) to W36 and send them to the mem tile. Phase 2: for each of the `lb` L blocks of this core, the
 // mem tile sends x (Q4_K / x slots) and the panel W36 (W slots) chunk by chunk; the asm leaf mx_leafs keeps the fp32 sums in the
-// accumulator registers over the K chunks and writes bf16 y at the last chunk (GLU: h = bf16(bf16(silu(g)) u) in place).
+// accumulator registers over the K chunks and writes bf16 y at the last chunk; then y becomes MX36 rows of 72 B in place
+// (GLU: h = bf16(bf16(silu(g)) u), the row is [h36][h36]: the shim writes both halves to one place).
 //
 //===----------------------------------------------------------------------===//
 
@@ -28,8 +29,11 @@ namespace {
 constexpr float NEG_LOG2E = -1.4426950408889634f, RCP_C0 = 24.0f / 17.0f, RCP_C1 = 8.0f / 17.0f;
 constexpr int RCP_STEPS = 2, GLU_HALF = N_TILE / 2, GLU_ROWS = 4;
 
-/// In place: y [row][g 32 | u 32] bf16 -> h [row][32] in the first half of y (a trip reads its rows before it writes).
+/// In place: y [row][g 32 | u 32] bf16 -> MX36 rows [h36][h36] of 72 B (row r ends at 72 (r + 1), before row r + 1 at 128 (r + 1)).
 __attribute__((noinline)) void glu_rows(bf16 *y) {
+  v64mxint8_ebs32_unaligned *out = (v64mxint8_ebs32_unaligned *)y;
+  fifo_state_t fs;
+  fifo_st_reset(fs);
   using vf = aie::vector<float, GLU_HALF>;
   const vf two = aie::broadcast<float, GLU_HALF>(2.0f);
   const vf c0 = aie::broadcast<float, GLU_HALF>(RCP_C0);
@@ -70,9 +74,32 @@ __attribute__((noinline)) void glu_rows(bf16 *y) {
       vf er = aie::mul(e[i], rv[i]).to_vector<float>();
       vf sig = aie::select(rv[i], er, aie::lt(gf[i], 0.0f));
       aie::vector<bf16, GLU_HALF> s = aie::mul(gf[i], sig).to_vector<bf16>();
-      aie::store_v(y + (r0 + i) * GLU_HALF, aie::mul(s, u[i]).to_vector<bf16>());
+      const aie::vector<bf16, GLU_HALF> h = aie::mul(s, u[i]).to_vector<bf16>();
+      aie::accum<accfloat, N_TILE> hh;
+      hh.from_vector(aie::concat(h, h));
+      fifo_st_push_conv_v64mxint8_ebs32(out, hh.to_native(), fs);
     }
   }
+  fifo_st_flush(out, fs);
+}
+
+/// In place: y [row][64] bf16 -> MX36 rows of 72 B (row r ends at 72 (r + 1), before row r + 1 at 128 (r + 1)).
+__attribute__((noinline)) void mx_rows(bf16 *y) {
+  v64mxint8_ebs32_unaligned *out = (v64mxint8_ebs32_unaligned *)y;
+  fifo_state_t fs;
+  fifo_st_reset(fs);
+  // 4 rows a step: the loads and converts of the rows overlap (1 row a step: about 12 cyc a row).
+#pragma clang loop min_iteration_count(L_BLOCK / 4)
+  for (int r = 0; r < L_BLOCK; r += 4) {
+    aie::accum<accfloat, N_TILE> a[4];
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+      a[i].from_vector(aie::load_v<N_TILE>(y + (r + i) * N_TILE));
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+      fifo_st_push_conv_v64mxint8_ebs32(out, a[i].to_native(), fs);
+  }
+  fifo_st_flush(out, fs);
 }
 
 // Peano moves a bare event0() past a call. A call to a noinline function keeps the order.
@@ -144,6 +171,8 @@ extern "C" void dqmm_mxs_panel(int32_t *rtp, int8_t *qx0, int8_t *qx1, int8_t *w
     }
     if (glu)
       glu_rows(y);
+    else
+      mx_rows(y);
     release(y, y_cons, 1);
   }
   pp[PP_IDX_QX] = pq;
