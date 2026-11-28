@@ -1,6 +1,7 @@
 # The closed list of DDR operand formats of the ops (the [io] tables of */*/variant.toml).
 # tools/gen_formats.py checks each type against FORMATS and writes ../FORMATS.md.
 # A type "a|b" in [io] means: a or b, set by a mode of the call (each name must be here).
+# A [[combo]] picks one type of each operand; "-" in a combo means the operand is absent (not bound).
 
 FORMATS = {
     # name: (size, description)
@@ -12,7 +13,9 @@ FORMATS = {
     "mx33": ("33 B / 32 values", "OCP MXINT8 block [E8M0][32 int8] (common/mxint8_ref.py pack33)"),
     "q4k": ("9472 B / chunk", "FLM Q4_K chunk of 64 rows x 256 k: s|m u8, S bf16, M bf16, q nibbles (frozen)"),
     "q4k_shared": ("9472 B / chunk", "moe shared expert: chunk 0 = bf16 gate vector [D] + pad, then q4k chunks"),
+    "ab_panel": ("2 B", "dqmm_ab bf16 MMAC panel [K/256][8][64][32] (panel_metadata)"),
     "mm_wb": ("2 B", "bf16 weight pack of mm: head block, then [N/64][steps][64 n][32 k], bias in k0"),
+    "mm_wbk": ("2 B", "bf16 weight pack of the mm_k images: 64 x 32 head, then [N/64][P][S][64][32], bias in k0"),
     "gdn_abw": ("(D + 16) words / head", "alpha bf16 [D] | beta bf16 [D], A fp32, dt_bias fp32, valid int32, pad (pack_ab_w)"),
     "gdn_state": ("4 B", "fp32 GDN state in slab order [V_HEADS][DV/32][DK k][32 v]"),
     "attn_pos": ("4 B", "16 int32 (pos, rope offset), then the rope row of the token: ROPE_DIM bf16 (cos | sin)"),

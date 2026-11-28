@@ -16,5 +16,11 @@ VARIANT_DUP_DECL := $(shell cd ${HOME_DIR} && awk -F'"' '/^package *=/ {n[$$2]++
   END {for (p in n) if (n[p] > 1) printf "%s (%s );", p, f[p]}' */*/variant.toml)
 $(if ${VARIANT_DUP_PKGS},$(error makefiles/variants.mk: package name $(VARIANT_DUP_PKGS) comes from more than one variant folder. Rename one))
 $(if ${VARIANT_DUP_DECL},$(error makefiles/variants.mk: package declared by more than one variant.toml: $(VARIANT_DUP_DECL) Rename one))
+# Tags are [a-z][a-z0-9]*. A package <op>_<tag> must not also be an op folder (VARIANTS.md).
+VARIANT_BAD_TAGS := $(shell cd ${HOME_DIR} && for v in */*/variant.toml; do t=$$(basename $$(dirname $$v)); \
+  echo "$$t" | grep -qE '^[a-z][a-z0-9]*$$' || printf '%s ' "$$(dirname $$v)"; done)
+VARIANT_CLASH := $(foreach d,${VARIANT_DIRS},$(if $(filter-out bf16,$(notdir $(d))),$(if $(wildcard ${HOME_DIR}/$(call pkg_of,$(d))/*/variant.toml),$(call pkg_of,$(d)))))
+$(if $(strip ${VARIANT_BAD_TAGS}),$(error makefiles/variants.mk: tag is not [a-z][a-z0-9]*: ${VARIANT_BAD_TAGS}))
+$(if $(strip ${VARIANT_CLASH}),$(error makefiles/variants.mk: package $(strip ${VARIANT_CLASH}) is also an op folder. Rename the tag))
 op_dir = $(or $(firstword $(foreach d,${VARIANT_DIRS},$(if $(filter $(1),$(call pkg_of,$(d))),$(d)))),$(error $(1): no folder <op>/<tag>/ with a variant.toml for this package name))
 

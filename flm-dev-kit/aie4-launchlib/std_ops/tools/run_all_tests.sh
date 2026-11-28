@@ -12,7 +12,7 @@
 #
 # Per op the table has: rc of make, PASS lines, FAIL lines (the text "0 FAIL" is not counted),
 # error lines (TIMEOUT, CRITICAL, "rror:", what()), seconds. The exit code is 0 only when every op has rc 0,
-# no FAIL line and no error line. A fault of the NPU stops the run (see HANDOVER.md section 6).
+# no FAIL line and no error line. $LOGDIR/time.txt gets one TIME line for each timed PASS/FAIL line. A fault of the NPU stops the run (see HANDOVER.md section 6).
 # Never kill a running test from outside: it can wedge the NPU. If xrt-smi does not answer, stop.
 
 Q=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -25,7 +25,7 @@ LOGDIR=${LOGDIR:-/tmp/qwen_op_tests_$(date +%Y%m%d_%H%M%S)}
 XRT_SMI=${XRT_SMI:-/opt/xilinx/xrt/bin/xrt-smi}
 mkdir -p "$LOGDIR" || exit 2
 SUM=$LOGDIR/summary.txt
-: > "$SUM"
+: > "$SUM"; : > "$LOGDIR/time.txt"
 
 if ! command -v aiecc >/dev/null 2>&1 && ! command -v aie-opt >/dev/null 2>&1; then
   echo "WARNING: aie-opt / aiecc not in PATH. Source the environment first (entry file section 1)." >&2
@@ -50,8 +50,11 @@ for op in $OPS; do
   fail=$(grep "FAIL" "$LOGDIR/$op.log" | grep -vcE "(^|[^0-9])0 FAIL|FAIL=0")
   err=$(grep -cE "TIMEOUT|CRITICAL|rror:|what\(\)" "$LOGDIR/$op.log")
   printf '%-20s %4s %6s %5s %5s %6s\n' "$op" "$rc" "$pass" "$fail" "$err" "$((t1 - t0))" | tee -a "$SUM"
+  # TIME lines (VARIANTS.md section 7): each PASS/FAIL line with a time, with the package and the tag in front.
+  grep -E "PASS|FAIL" "$LOGDIR/$op.log" | grep -E "[0-9] ?(us|ms)(/| )" | tr -s ' ' \
+    | sed "s|^|TIME op=${d%/*} tag=${d#*/} pkg=$op \| |" >> "$LOGDIR/time.txt"
   if [ "$rc" != 0 ] || [ "$fail" != 0 ] || [ "$err" != 0 ]; then bad=1; fi
 done
-echo "logs: $LOGDIR   (summary: $SUM)" | tee -a "$SUM"
+echo "logs: $LOGDIR   (summary: $SUM, times: $LOGDIR/time.txt)" | tee -a "$SUM"
 if [ "$bad" = 0 ]; then echo "ALL OPS PASS" | tee -a "$SUM"; else echo "SOME OPS FAILED: read the logs" | tee -a "$SUM"; fi
 exit $bad

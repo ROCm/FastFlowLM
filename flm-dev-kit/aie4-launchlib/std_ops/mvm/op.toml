@@ -6,6 +6,22 @@ tag = "bf16"
 package = "mvm"
 
 [io]
-in = { x = "bf16", w = "q4k" }
-out = { y = "bf16" }
+in = { x = "bf16", w = "q4k", h = "bf16", add = "bf16", gamma = "bf16" }
+out = { y = "bf16", xh = "bf16" }
 notes = "metadata(K, x, segs, act), Segment{w, y, M}: w and y repeat for each segment. mvm_glu: y has M/2. norm_metadata adds h, add, gamma (bf16 in) and xh (bf16 out, [x | h + add])."
+
+# One [[combo]] for each (operand types, mode) that the op supports (VARIANTS.md).
+[[combo]]
+name = "default"
+types = { x = "bf16", w = "q4k", h = "-", add = "-", gamma = "-", y = "bf16", xh = "-" }
+mode = ""
+program = "mvm mvm_glu"
+api = "metadata"
+status = "general"
+[[combo]]
+name = "norm"
+types = { x = "-", w = "q4k", h = "bf16", add = "bf16", gamma = "bf16", y = "bf16", xh = "bf16" }
+mode = ""
+program = "mvm mvm_glu"
+api = "norm_metadata"
+status = "general"

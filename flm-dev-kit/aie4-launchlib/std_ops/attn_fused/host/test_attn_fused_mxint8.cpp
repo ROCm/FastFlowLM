@@ -191,6 +191,7 @@ int main(int argc, char **argv) {
     std::string name;
     bool chain = false;
   };
+  std::vector<uint16_t> c_qkv_bf; // the chain qkv rows (MX36-rounded) as bf16
   xrt::bo c_param, c_qkv, c_q, c_out; // the chain: qk_norm_rope_mxint8 param, P qkv rows, q out; attn_fused out
   std::vector<Case> cases;
   for (auto [pos, off] : positions) {
@@ -207,11 +208,17 @@ int main(int argc, char **argv) {
     if (cases.empty() && chain > 0) {
       c.chain = true, c.name = "chain_" + c.name;
       c_param = xrt::ext::bo{device, 4096}, c_out = xrt::ext::bo{device, (size_t)Q_LEN * 2};
-      c_qkv = xrt::ext::bo{device, (size_t)chain * QKV_LEN * 2};
+      c_qkv = xrt::ext::bo{device, (size_t)chain * qk_norm_rope_mx::QKV_ROW_WORDS * 4};
       c_q = xrt::ext::bo{device, (size_t)chain * qk_norm_rope_mx::QM_ROW_BYTES};
       std::memset(c_param.map<char *>(), 0, 4096); // pos 0, rope offset 0
       std::mt19937 g3(11);
-      for (size_t i = 0; i < (size_t)chain * QKV_LEN; ++i) c_qkv.map<uint16_t *>()[i] = to_bf16(nd(g3));
+      { // qk_norm_rope_mxint8 takes MX36 qkv (2026-11-27); the check uses the rounded values as bf16
+        std::vector<float> f((size_t)chain * QKV_LEN), y(f.size());
+        for (float &e : f) e = nd(g3);
+        mxint8_ref::round_mx36(f.data(), f.size(), c_qkv.map<uint8_t *>(), y.data());
+        c_qkv_bf.resize(f.size());
+        for (size_t i = 0; i < f.size(); ++i) c_qkv_bf[i] = to_bf16(y[i]);
+      }
       for (xrt::bo *b : {&c_param, &c_qkv}) b->sync(XCL_BO_SYNC_BO_TO_DEVICE);
       auto qkr = std::make_unique<qk_norm_rope_mx::metadata>(chain, kv_rows, Bind{0, 0}, Bind{1, 0}, Bind{2, 0},
                                                               Bind{3, 0}, Bind{4, 0}, Bind{5, 0}, Bind{6, 0});
@@ -245,7 +252,7 @@ int main(int argc, char **argv) {
       for (xrt::bo *b : {&k, &v, &c_out}) b->sync(XCL_BO_SYNC_BO_FROM_DEVICE);
       long kbad = 0, vbad = 0;
       for (int r = 0; r < c.pos; ++r) {
-        const uint16_t *xr = c_qkv.map<uint16_t *>() + (size_t)r * QKV_LEN;
+        const uint16_t *xr = c_qkv_bf.data() + (size_t)r * QKV_LEN;
         for (int p = 0; p < KV_HEADS / ATT_KV_HEADS; ++p) {
           std::vector<uint16_t> row(ATT_QKV, 0), kp(DK), qo(std::max(Q_LEN, DQ));
           std::copy(xr, xr + Q_LEN, row.begin());
