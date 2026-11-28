@@ -1,7 +1,7 @@
 # qk_norm_rope: notes
 
 > STATE 2026-11-14 (step 9 check): 1 program, `qk_norm_rope`. `make test` 51 PASS, 924 checks of weird L (step 7a), 0 timeouts. Final speed: L 1 14.6 us (11.7 us with `fill_idle` OFF), L 2048 438.0,
-> L 40000 8174 us (97.6 GB/s at L 2048, 92 % of model; [../BENCHMARK_2026-11-14.md](../BENCHMARK_2026-11-14.md)). Runtime sequence on uC 0 only (single-uC rule, user 2026-11-18; verified 2026-11-23, code grep: no `seq.uc()`). Overview: [../HANDOVER.md](../HANDOVER.md).
+> L 40000 8174 us (97.6 GB/s at L 2048, 92 % of model; [../../BENCHMARK_2026-11-14.md](../../BENCHMARK_2026-11-14.md)). Runtime sequence on uC 0 only (single-uC rule, user 2026-11-18; verified 2026-11-23, code grep: no `seq.uc()`). Overview: [../../HANDOVER.md](../../HANDOVER.md).
 
 The op is the q / k step of a full-attention layer in prefill. For L rows of qkv (q 16 x 256 | gate | k 2 x 256 | v 2 x 256
 bf16) it computes `q = rope(rmsnorm(q) q_norm)`, writes `K = rope(rmsnorm(k) k_norm)` and `V = v` into the cache rows
@@ -44,7 +44,7 @@ Entry point: `qk_norm_rope::metadata(L, kv_rows, pos, qkv, norm, rope, q, k, v, 
 | 2026-11-11 | short L on column 0 | sequence: L <= 8 uses one column | L 2 14.1 -> 11.8; L 4 14.4 -> 12.5; L 8 14.6 -> 13.4 us | each more column costs 1.4 us of uC time and its BDs |
 | 2026-11-11 | `rope_per_chunk` for short chunks | sequence: the rope BDs are static and pushed at once | L 1 11.6 -> 9.8; L 8 13.4 -> 10.9; L 16 15.4 -> 13.2 us; L 64: no gain | the q path does not wait for the pos round trip |
 | 2026-11-12 | no limit on L (user rule) | sequence: `MAX_ROWS` (4095) removed. `sequence_pass` = the old per-column body for the rows p0 .. p0 + Lp - 1; `sequence` runs `ceil(L / (cols 4095))` equal passes, each waits for its tokens. Design constant `BD_ROWS_MAX` = 4095 (the D1 wrap of a shim BD), not a limit on L. Kernel, dataflow, program unchanged (same ELF of the cores). | L 1 / 36 / 256 / 2048: 11.6 / 17.15 / 64.0 / 436.4 us before, 11.6 / 17.15 / 63.6 / 440.2 us after (A/B, 4 rounds, same checksums). L 4096 .. 16384 and 40000 work (section 3). | the BD field that depends on L is the D1 size; a pass is a launch (rings go on as in a rerun) |
-| 2026-11-14 | final benchmark after `fill_idle` | no code change. One method for all ops: 1 cold + 100 reruns, 3 rounds, load 0.4 to 1.5 (`../BENCHMARK_2026-11-14.md`) | L 1 11.6 -> 14.6; L 8 13.4 -> 16.5; L 64 22.2 -> 22.9; L 256 67.3 -> 65.1; L 1024 225.2 -> 225.6; L 2048 459.9 -> 438.0; L 40000 8065 -> 8174. Unit: us a call. | `fill_idle`: +2.9 us at L 1 and L 8; L >= 256 within 5 % (L 2048 -4.8 % is noise of the notes) |
+| 2026-11-14 | final benchmark after `fill_idle` | no code change. One method for all ops: 1 cold + 100 reruns, 3 rounds, load 0.4 to 1.5 (`../../BENCHMARK_2026-11-14.md`) | L 1 11.6 -> 14.6; L 8 13.4 -> 16.5; L 64 22.2 -> 22.9; L 256 67.3 -> 65.1; L 1024 225.2 -> 225.6; L 2048 459.9 -> 438.0; L 40000 8065 -> 8174. Unit: us a call. | `fill_idle`: +2.9 us at L 1 and L 8; L >= 256 within 5 % (L 2048 -4.8 % is noise of the notes) |
 | 2026-11-18 | `BdBatch` (decode fixed time) | sequence only: steps 1 + 2 of all columns are one BdBatch (RTP + BD words in one uC DMA chain, the base-word reads/writes in the same uC job, then the pushes by rank, q_out token last). Step 3: the pushes of rope Q/K and of all out BDs but the last are WRITE_32 in the same Bundle as the BD-word copies. Single uC. | A/B, 2 rounds, same checksums: 1@100 rerun 15.1 -> 13.0, warm 19.2 -> 17.4; 1@100m rerun 13.2 -> 11.6, warm 17.3 -> 16.0; 2048@0 432.6-433.5 -> 425.7-430.5 us | fewer uC actions; the round trip to the k core stays (lock + base words) |
 
 Test 2026-11-12 (HW): `make test` 3 times PASS (25 cases + mixed runlist, 51 PASS lines each time); 20 cold process starts (37@5, 2048@0, 12286@5) PASS; `make trace`, `make dataflow` rc 0. The 20 cases of before have the same checksums as the build of 2026-11-12 08:25 (old exe + old package, same run).
@@ -76,7 +76,7 @@ guard rows. `make dataflow` exited 2 (the tool counted a one-time BD in the roun
 ## 3. Speed today
 
 <!-- bench-2026-11-14 -->
-Final benchmark 2026-11-14 (after the `fill_idle` fix of the launch library; load 0.4 to 1.5; 1 cold call + 100 reruns, median of 5 runs, median of 3 rounds; every case, the method and the model in `../BENCHMARK_2026-11-14.md`). This table replaces the numbers of 2026-11-12. `% of model` = model time / measured time. `change` = against the value of 2026-11-12 (the table below).
+Final benchmark 2026-11-14 (after the `fill_idle` fix of the launch library; load 0.4 to 1.5; 1 cold call + 100 reruns, median of 5 runs, median of 3 rounds; every case, the method and the model in `../../BENCHMARK_2026-11-14.md`). This table replaces the numbers of 2026-11-12. `% of model` = model time / measured time. `change` = against the value of 2026-11-12 (the table below).
 
 | case | warm us | rerun us | min | GB/s | % of model | 11-12 | change |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -102,7 +102,7 @@ Reference 2026-11-12 (the `11-12` column above). Full table with the build of 20
 | 16384 (2 passes) | 3313 (3312-3313) | 103 | 3200 | 97 |
 | 40000 (4 passes, kv_rows 40197: 4 output BDs) | 8065 | 104 | 7800 | 97 |
 
-Floor: `../redesign/rowops/REPORT.md` section 2; above L 4095 it is the floor of L 4095 scaled with L (model). GB/s = L x 20864 B / time.
+Floor: `../../redesign/rowops/REPORT.md` section 2; above L 4095 it is the floor of L 4095 scaled with L (model). GB/s = L x 20864 B / time.
 Numerics: q / k rel L2 6e-4 .. 1.4e-3 against the CPU fp32 reference (the kernel rounds the normed row to bf16 before the rope;
 the reference does not). Cosine >= 0.9999990. v is exact. Checksums equal to the first version of the op (all 20 cases).
 
@@ -160,7 +160,7 @@ the reference does not). Cosine >= 0.9999990. v is exact. Checksums equal to the
   L 8192 or more. Passes are not overlapped (the cores drain at the end of a pass). Not measured alone: the time of the drain.
 - HEAD_DIM above 384 is not supported: the k header is one block of the 8-slot rope ring. ROPE_DIM must be 64. KV_HEADS must be even.
 - `make trace` does not show the k core and the pos round trip (static BDs at pos 0 in the trace build).
-- Platform fault (CAUSE FOUND AND FIXED 2026-11-14: a uC with no work in a call of a runlist; the launch library now gives every kernel work on every uC; see `../rms_add/NOTES.md` section 7. The old record follows): on 2026-11-11 a test process of this op did not return from a launch while 7 job chains used the
+- Platform fault (CAUSE FOUND AND FIXED 2026-11-14: a uC with no work in a call of a runlist; the launch library now gives every kernel work on every uC; see `../../rms_add/bf16/NOTES.md` section 7. The old record follows): on 2026-11-11 a test process of this op did not return from a launch while 7 job chains used the
   NPU. The NPU was wedged until that process was stopped. Before it, `make test` passed 3 times and 20 cold starts passed.
   `make test` passes on the final code (2026-11-12). No hang and no wrong result of this design is known.
 - L 4095 measured 848.9 (old, loaded machine) against 852.0 us (new, quiet machine, `make test` 2026-11-12). No loss.
@@ -179,9 +179,9 @@ the reference does not). Cosine >= 0.9999990. v is exact. Checksums equal to the
 ## 9. How to build, test, trace; where the detail is
 
 ```
-make -C qk_norm_rope package | test    # 25 cases (L up to 16384) + a mixed rerun runlist; ARGS="--cases 1@100,8@0m --calls 100 --rerun 0|1 --cols N"
+make -C qk_norm_rope/bf16 package | test    # 25 cases (L up to 16384) + a mixed rerun runlist; ARGS="--cases 1@100,8@0m --calls 100 --rerun 0|1 --cols N"
                                        # more: ARGS="--cases 40000@5 --calls 20 --runs 3" (4 passes; about 1.2 GB of buffers)
-make -C qk_norm_rope trace | dataflow  # one call of 768 rows, column 0 (q cores + mem tile)
+make -C qk_norm_rope/bf16 trace | dataflow  # one call of 768 rows, column 0 (q cores + mem tile)
 ```
 
 A case is `L@pos`; the suffix `m` uses `rope_per_chunk`. The same inputs give the same checksum in each build.
@@ -189,7 +189,7 @@ A case is `L@pos`; the suffix `m` uses `rope_per_chunk`. The same inputs give th
 Q_HEADS 1 .. 16, KV_HEADS even 2 .. 16 (not run on HW). Not supported: see section 7.
 
 - Floorplan, position independence, M-RoPE, Bind layouts: `README.md`.
-- Floors, the DDR model, the stream form `qk_norm_rope_s` (not built), the fusion list: `../redesign/rowops/REPORT.md`.
+- Floors, the DDR model, the stream form `qk_norm_rope_s` (not built), the fusion list: `../../redesign/rowops/REPORT.md`.
 - The full text of these notes before 2026-11-23: [NOTES_ARCHIVE.md](NOTES_ARCHIVE.md).
-- The full old work log (time model, assumption audit, review): `../redesign/notes_archive_2026-11-12/qk_norm_rope_NOTES.md`.
+- The full old work log (time model, assumption audit, review): `../../redesign/notes_archive_2026-11-12/qk_norm_rope_NOTES.md`.
 - There is no prototype. The arithmetic is that of the chess kernel of `FLM_Xclbin_AIE4` (bit-exact).

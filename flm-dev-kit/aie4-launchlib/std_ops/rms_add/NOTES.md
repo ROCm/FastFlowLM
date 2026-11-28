@@ -3,7 +3,7 @@
 Note: commit 01b1d046a (2026-11-16) removed `../deprecated/`. A path `../deprecated/X` here is in git history: `git show 01b1d046a^:FLM_Xclbin_AIE4/qwen3_6_moe_launch/deprecated/X`.
 
 > STATE 2026-11-14 (step 9 check): 1 program, `rms_add`. `make test` 24 PASS, 0 timeouts; the 39-L mixed list: 0 of 30 faults since `fill_idle` (section 7). Final speed: L 1 10.5 us (7.6 us with `fill_idle` OFF),
-> L 2048 310.7 us (108 GB/s, 102 % of model), L 65536 9431 us ([../BENCHMARK_2026-11-14.md](../BENCHMARK_2026-11-14.md)). Overview: [../HANDOVER.md](../HANDOVER.md).
+> L 2048 310.7 us (108 GB/s, 102 % of model), L 65536 9431 us ([../../BENCHMARK_2026-11-14.md](../../BENCHMARK_2026-11-14.md)). Overview: [../../HANDOVER.md](../../HANDOVER.md).
 
 The op computes `h = x + r` and `y = rmsnorm(h) w` for L rows of D = 2048 bf16 (4 KB a row). The output is `[y rows | h rows]`.
 The prefill calls it two times a layer (input norm, post-attention norm) and one time a chunk (final norm, L = 1).
@@ -35,12 +35,12 @@ Entry point: `rms_add::metadata(L, x, r, w, out)` in `host/rms_add_seq.hpp`. The
 | 2026-11-11 | `rms_add_s` | new small-L program: shim-direct streams, 6 cores, hand asm output leaf | against `rms_add`: L 1 7.0 -> 6.0; L 8 10.4 -> 8.8; L 32 13.9 -> 13.1; it lost above L 64 | fewer BDs, no pad rows |
 | 2026-11-12 | no limit on L; y and h on two shim S2MM channels (user rule) | design + sequence + trace sequence: the mem tile has two out channels. MM2S 2 x CORES reads the y part (the first D bf16) of each core's slot, and MM2S 2 x CORES + 1 reads the h part; a lock `mid` between them (the y read releases it, the h read acquires it and frees the slot). They feed shim S2MM 0 and shim S2MM 1. So each of the x, r, y and h BDs of a column is ONE LINEAR BD (`shim_linear`): no 12-bit size field, no step. The pad BDs: r, y and h each (`SHIM_BD_OUT_Y_PAD`, `SHIM_BD_OUT_H_PAD`: the pad rows go to the place of row `first` of their plane). Before: one BD for y and h with D1 = 2 and a step of L rows between them: the step has 22 bits, so L <= 4095 (D = 2048) and the sequence threw above. Kernel unchanged. | bit for bit the same y and h as the old build (`--save` / `--cmp`: 0 words differ in 12 cases, L 1 .. 4095). Time (A/B, 3 interleaved rounds, medians): L 1 7.0 -> 7.6; L 8 10.5 -> 10.2; L 32 13.9 -> 13.1; L 64 19.5 -> 17.6; L 256 52.7 -> 45.8; L 2048 367.2 -> 309.6 (91 -> 108 GB/s); L 4095 710.2 -> 641.1 us. L 4096 .. 65536 PASS (section 3). | the two write streams are long linear runs of 4 KB rows in place of 4 KB runs that alternate between two places L rows apart (cause of the gain: not isolated; the write rate of the DDR is the bound of this op) |
 | 2026-11-12 | U4: `rms_add_s` removed (user decision) | the program, its design, kernel, asm leaf, host namespace and test moved to `../deprecated/rms_add/`; `PROGRAMS := rms_add`. `rms_add::metadata` serves every L. | L 1 6.0 -> 7.6 us (1.6 us lost; the user accepted 6.0 -> 7.0 and the dual-channel out cost 0.6 us more); L 2 6.6 -> 7.5; L 8 8.8 -> 10.2; L 16 11.0 -> 11.5; L 32 13.1 -> 13.1 (equal); L 64 19.3 -> 17.6 (faster) | rule of the user: an old design does not stay for a small gain at some L |
-| 2026-11-14 | final benchmark after `fill_idle` | no code change. One method for all ops: 1 cold + 100 reruns, 3 rounds, load 0.4 to 1.5 (`../BENCHMARK_2026-11-14.md`) | L 1 7.6 -> 10.5; L 8 10.2 -> 11.0; L 64 17.6 -> 18.0; L 256 45.8 -> 46.0; L 2048 309.6 -> 310.7; L 65536 9377 -> 9431. Unit: us a call. | small L: `fill_idle` (+3.0 us at L 1, +0.8 at L 8); L >= 256 within 1 % |
+| 2026-11-14 | final benchmark after `fill_idle` | no code change. One method for all ops: 1 cold + 100 reruns, 3 rounds, load 0.4 to 1.5 (`../../BENCHMARK_2026-11-14.md`) | L 1 7.6 -> 10.5; L 8 10.2 -> 11.0; L 64 17.6 -> 18.0; L 256 45.8 -> 46.0; L 2048 309.6 -> 310.7; L 65536 9377 -> 9431. Unit: us a call. | small L: `fill_idle` (+3.0 us at L 1, +0.8 at L 8); L >= 256 within 1 % |
 
 ## 3. Speed today
 
 <!-- bench-2026-11-14 -->
-Final benchmark 2026-11-14 (after the `fill_idle` fix of the launch library; load 0.4 to 1.5; 1 cold call + 100 reruns, median of 5 runs, median of 3 rounds; every case, the method and the model in `../BENCHMARK_2026-11-14.md`). This table replaces the numbers of 2026-11-12. `% of model` = model time / measured time. `change` = against the value of 2026-11-12 (the table below).
+Final benchmark 2026-11-14 (after the `fill_idle` fix of the launch library; load 0.4 to 1.5; 1 cold call + 100 reruns, median of 5 runs, median of 3 rounds; every case, the method and the model in `../../BENCHMARK_2026-11-14.md`). This table replaces the numbers of 2026-11-12. `% of model` = model time / measured time. `change` = against the value of 2026-11-12 (the table below).
 
 | case | warm us | rerun us | min | GB/s | % of model | 11-12 | change |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -68,7 +68,7 @@ Reference 2026-11-12 (the `11-12` column above; before `fill_idle`). Full table 
 | 8192 | 1208 | 111 | not allowed | - | 1256 | 104 |
 | 65536 | 9377 | 114 | not allowed | - | 10048 | 107 |
 
-Floor: `../redesign/rowops/REPORT.md` section 2 (DDR model R / 137 + W / 75 GB/s + 7 us). The op is AT or ABOVE that model:
+Floor: `../../redesign/rowops/REPORT.md` section 2 (DDR model R / 137 + W / 75 GB/s + 7 us). The op is AT or ABOVE that model:
 the two linear write streams write faster than 75 GB/s. Floors at L >= 4096: the L 4095 value scaled with L (`model`).
 Linear time: 0.1431 us a row from L 16384 (2417 us) to L 65536. No step at L 4096 / 4097 / 8192.
 Numerics: h is bit-exact. y: no element more than 1 ulp off, cosine 1.0000000, rel L2 <= 2e-5 against the bf16-rounded fp64
@@ -177,23 +177,23 @@ h stream is a second MM2S channel of the mem tile that reads the other half of t
    `SHIM_BD_OUT_Y`, `SHIM_BD_OUT_H`, `SHIM_BD_OUT_Y_PAD`, `SHIM_BD_OUT_H_PAD`; `SHIM_S2MM_OUT`, `SHIM_BD_OUT`, `SHIM_BD_OUT_PAD` are gone).
    Only the seq header uses them. `rms_add_s_params.hpp` in the engine's `pkg/rms_add/include` is stale: delete it.
 5. `rerun` is legal. It pays only when two calls of this program follow each other.
-6. The tests of `mvm` and `moe` call `rms_add::metadata(1, ...)`: the call is unchanged. They were not run in this pass (`make -C mvm test`
+6. The tests of `mvm` and `moe` call `rms_add::metadata(1, ...)`: the call is unchanged. They were not run in this pass (`make -C mvm/bf16 test`
    builds this package). Their out buffer for L 1 is [y | h] of 2 rows; the pad rows now go to row 0 of the y and the h plane.
 
 ## 9. How to build, test, trace; where the detail is
 
 ```
-make -C rms_add package | test                      # ARGS="--L 1,36,256 --calls 100 --rerun 0|1 --save F --cmp F"; the default list has L 1 .. 65536 (70 s)
-make -C rms_add trace | dataflow                    # one call of 96 rows
-make -C rms_add test CONFIG=/abs/model.toml OP_BLD=/abs/build_dir   # other sizes
+make -C rms_add/bf16 package | test                      # ARGS="--L 1,36,256 --calls 100 --rerun 0|1 --save F --cmp F"; the default list has L 1 .. 65536 (70 s)
+make -C rms_add/bf16 trace | dataflow                    # one call of 96 rows
+make -C rms_add/bf16 test CONFIG=/abs/model.toml OP_BLD=/abs/build_dir   # other sizes
 ```
 
 `config.toml`: `D` (hidden size) and `EPS`. Tuned: D = 2048. General: each D that is a multiple of 64, 64 .. 2048.
 Not supported: D not a multiple of 64, D > 2048.
 
 - Floorplan, data layout, file list: `README.md`.
-- Floors, the DDR model, the stream design candidates, the fusion list: `../redesign/rowops/REPORT.md`.
+- Floors, the DDR model, the stream design candidates, the fusion list: `../../redesign/rowops/REPORT.md`.
 - The removed program `rms_add_s` and how to build it again: git history, `../deprecated/rms_add/README.md`.
 - The full text of these notes before 2026-11-23: [NOTES_ARCHIVE.md](NOTES_ARCHIVE.md).
-- The full old work log (tries, assumption audit, review): `../redesign/notes_archive_2026-11-12/rms_add_NOTES.md`.
+- The full old work log (tries, assumption audit, review): `../../redesign/notes_archive_2026-11-12/rms_add_NOTES.md`.
 - There is no prototype. The op came from the old `rms` op.

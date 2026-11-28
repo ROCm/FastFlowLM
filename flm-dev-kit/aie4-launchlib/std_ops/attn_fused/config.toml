@@ -1,8 +1,8 @@
-# attn_fused/config.toml -- the default model numbers of attn_fused
+# attn_fused/bf16/config.toml -- the default model numbers of attn_fused
 # (Qwen3.6-35B-A3B).
 #
-# attn_fused/iron/attn_fused_design.py reads this file. An engine can give its
-# own file: make -C attn_fused package CONFIG=PATH. The file must have each
+# attn_fused/bf16/iron/attn_fused_design.py reads this file. An engine can give its
+# own file: make -C attn_fused/bf16 package CONFIG=PATH. The file must have each
 # key below and no other key.
 
 # Dimension of a head (q, k and v). The design supports 256 only.

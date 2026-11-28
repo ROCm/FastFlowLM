@@ -120,7 +120,7 @@ K_CHUNKS_MAX = 31  # the RTP word has 5 bits for the K chunks of a call
 # Step 3 (2026-11-13): the image is built from X_K and X_ROWS of the config (before: from V_DIM, a key that stage D removed): K_TOTAL = X_K (the K of the x store),
 # the mem tile x buffers have X_ROWS rows. The L1 (4 M tile sums, y chain) is always built for 4 M tiles; a call uses up to
 # X_ROWS / M of them (the host checks it). check_image stops the build when the mem tile cannot hold the x store.
-# In ../../deprecated/dqmm (their lines are in its README; the files as they were: before_stage_c/): dqmm_k4096, dqmm_glu_m1,
+# In deprecated/dqmm (removed in 01b1d046a, git history) (their lines are in its README; the files as they were: before_stage_c/): dqmm_k4096, dqmm_glu_m1,
 # dqmm_k512_m1, dqmm_glu_m4, dqmm_glu_j2, dqmm_k512_j2 (2026-11-12); dqmm_m2, dqmm_k4096_m2, dqmm_k512 (stage B);
 # stage C: the static dqmm (K D, 4 M tiles; kernel/dqmm_k2048.cc), dqmm_glu, dqmm_k512_m4, dqmm_glu_j1, dqmm_k512_j1 and the
 # stage B image dqmm_m2_dyn. Their knobs: dqmm = k="D" m_tiles=4; dqmm_glu = k="D" glu=1 m_tiles=2; dqmm_k512_m4 = k="MOE_I"

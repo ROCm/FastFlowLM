@@ -112,10 +112,10 @@ L >= 1 with no upper limit (passes of 4064 tokens; `NOTES.md` section 7 lists th
 ## Run
 
 ```
-make -C gdn_prefill test [ARGS="--L 1,2,5,8,15,16,31,32,33,100,256,2048,2048s,4095,4096,4097,8192,16384 --calls 100"]
+make -C gdn_prefill/bf16 test [ARGS="--L 1,2,5,8,15,16,31,32,33,100,256,2048,2048s,4095,4096,4097,8192,16384 --calls 100"]
                                # NPU vs the fp64 recurrence; an L with the suffix s uses slow gates
-make -C gdn_prefill trace      # build/trace/gdn_prefill/: studio.html, summary.txt, funcs.txt (L 128, column 0)
-make -C gdn_prefill dataflow   # build/trace/gdn_prefill/dataflow.html (no run)
+make -C gdn_prefill/bf16 trace      # build/trace/gdn_prefill/: studio.html, summary.txt, funcs.txt (L 128, column 0)
+make -C gdn_prefill/bf16 dataflow   # build/trace/gdn_prefill/dataflow.html (no run)
 ```
 
 `GP_DIAG=1` in the environment of the test prints the o error by token, by head and by column of a unit.

@@ -3,7 +3,7 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
-// Random qkv rows, norm weights and a static rope table; q, and k / v in the
+// Random qkv rows (MX36, mxint8_ref round_mx36; the CPU model takes the rounded values), norm weights and a static rope table; q, and k / v in the
 // cache rows of their positions, against a CPU reference. One sequence per
 // L serves every position (pos is a device-side parameter): each case is one
 // call alone (checked: q, k, v, and the cache rows around them untouched),
@@ -129,6 +129,7 @@ int main(int argc, char **argv) {
     std::string key;     // its app
     uint64_t hash = 0;   // of the timed q / k / v
     xrt::bo param, qkv, q, k, v, table;
+    std::vector<uint16_t> qkv_bf;   // the MX36 qkv rows as bf16 (exact): the CPU model's input
     std::vector<int> t, h, w;   // M-RoPE positions per row
   };
   std::vector<Case> cases;
@@ -183,7 +184,7 @@ int main(int argc, char **argv) {
   for (Case &c : cases) {
     const size_t cache_bytes = (size_t)KV_HEADS * c.kv_rows * MX_ROW_BYTES;
     c.param = xrt::ext::bo{device, 4096};
-    c.qkv = xrt::ext::bo{device, (size_t)c.L * ROW * 2};
+    c.qkv = xrt::ext::bo{device, (size_t)c.L * qk_norm_rope_mx::QKV_ROW_WORDS * 4};
     c.q = xrt::ext::bo{device, (size_t)c.L * QM_ROW_BYTES};
     c.k = xrt::ext::bo{device, cache_bytes};
     c.v = xrt::ext::bo{device, cache_bytes};
@@ -199,7 +200,13 @@ int main(int argc, char **argv) {
       }
       c.table.sync(XCL_BO_SYNC_BO_TO_DEVICE);
     }
-    for (size_t i = 0; i < (size_t)c.L * ROW; ++i) c.qkv.map<uint16_t *>()[i] = to_bf16(nd(gen));
+    {   // qkv is MX36 (ROW is a multiple of 32: the rows round as one array)
+      std::vector<float> f((size_t)c.L * ROW), y(f.size());
+      for (float &x : f) x = nd(gen);
+      mxint8_ref::round_mx36(f.data(), f.size(), c.qkv.map<uint8_t *>(), y.data());
+      c.qkv_bf.resize(f.size());
+      for (size_t i = 0; i < f.size(); ++i) c.qkv_bf[i] = to_bf16(y[i]);
+    }
     std::memset(c.q.map<char *>(), 0xff, (size_t)c.L * QM_ROW_BYTES);
     for (size_t i = 0; i < cache_bytes; ++i) c.k.map<uint8_t *>()[i] = c.v.map<uint8_t *>()[i] = sentinel(i);
     for (xrt::bo *b : {&c.param, &c.qkv, &c.q, &c.k, &c.v}) b->sync(XCL_BO_SYNC_BO_TO_DEVICE);
@@ -250,7 +257,7 @@ int main(int argc, char **argv) {
     std::vector<uint16_t> q_exp((size_t)c.L * Q_LEN), k_bf(kv_len);
     std::vector<uint8_t> k_exp((size_t)c.L * KV_HEADS * MX_ROW_BYTES), v_exp(k_exp.size());
     std::vector<double> q64(q_exp.size()), k64(kv_len);
-    const uint16_t *qkv = c.qkv.map<uint16_t *>();
+    const uint16_t *qkv = c.qkv_bf.data();
     for (int t = 0; t < c.L; ++t) {   // cos / sin: the chunk's row t, or the static row pos + off + t
       const uint16_t *cs = c.mrope ? c.table.map<uint16_t *>() + (size_t)t * ROPE_DIM
                                    : rope.map<uint16_t *>() + (size_t)(c.pos + c.off + t) * ROPE_DIM;

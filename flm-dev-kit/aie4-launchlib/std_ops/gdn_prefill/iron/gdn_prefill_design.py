@@ -17,7 +17,7 @@ kernel (kernel/gdn_prefill.cc) and the host (host/gdn_prefill_seq.hpp)
 include gdn_prefill_params.hpp. Do not write its numbers again in C++.
 
 One program, for every L >= 1: the tokens go in chunks of CHUNK = 32 (the matrix products on the MMAC; a last
-chunk of fewer tokens has null tokens). The token-serial program that served L < 16 is in ../../deprecated/gdn_prefill
+chunk of fewer tokens has null tokens). The token-serial program that served L < 16 is in deprecated/gdn_prefill (removed in 01b1d046a, git history)
 (2026-11-12).
 
 For each v head h and token t (q, k l2-normed, q also times Q_SCALE):

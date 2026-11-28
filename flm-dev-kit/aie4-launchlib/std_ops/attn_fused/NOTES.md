@@ -4,7 +4,7 @@
 > sequence on uC 0 only (single-uC rule, user 2026-11-18, commit `b3be78ff9`). Kernel steps K1 + K2 of the 11-18 speed
 > pass are in the code (commit `e53c0f109`). Speed with them (warm): pos 0 23.8-24.0, 64 24.8, 128 25.9, 4000 81.1 us.
 > Open: with KV_HEADS 4 the error grows with pos (1e-2 at pos 65000; the engine uses KV 2: 5.4e-3).
-> Overview: [../HANDOVER.md](../HANDOVER.md). Full text before 2026-11-23: [NOTES_ARCHIVE.md](NOTES_ARCHIVE.md).
+> Overview: [../../HANDOVER.md](../../HANDOVER.md). Full text before 2026-11-23: [NOTES_ARCHIVE.md](NOTES_ARCHIVE.md).
 
 attn_fused does the attention of one decode token in one call. It makes q and k (rmsnorm x norm, rope), writes k and v
 to row pos of the K / V cache, and computes `out[16][256] = sigmoid(gate) x softmax(q K[0..pos]^T / 16) V[0..pos]`.
@@ -55,7 +55,7 @@ All numbers: us a call, HW, median of 5 or 7 runlists of 100 calls. A WARM call 
 ## 3. Speed today
 
 Final benchmark 2026-11-14 (before single uC; after `fill_idle`; 1 cold + 100 calls, median of 5 runs, median of 3 rounds;
-method in `../BENCHMARK_2026-11-14.md`). Warm test only. Model: `7 us + 2048 B x pos / 137 GB/s`.
+method in `../../BENCHMARK_2026-11-14.md`). Warm test only. Model: `7 us + 2048 B x pos / 137 GB/s`.
 
 | case | warm us (11-14) | min | GB/s | % of model | warm us (11-18, K2, single uC) |
 |---|---:|---:|---:|---:|---:|
@@ -135,11 +135,11 @@ The engine calls `attn_fused_s::metadata(kv_rows, pos, qkv, norm, k, v, out)` (`
 
 ## 9. How to build, test, trace; where the detail is
 
-- `make -C attn_fused package | test | test_flags | trace | dataflow`. `make test ARGS="--pos 0,1000 --calls 100 --reps 5"`.
+- `make -C attn_fused/bf16 package | test | test_flags | trace | dataflow`. `make test ARGS="--pos 0,1000 --calls 100 --reps 5"`.
   `--max-l` sets the cache size. The test checks each pos against the CPU (`cpux`) and that one call gives the same bits as a
   runlist; it prints a hash of out | cache rows. `make test_flags` runs `flag_configs/*.toml` (`FLAG_CONFIGS="a b"` selects).
 - `make trace`: `build/trace/attn_fused_s/` (`studio.html`, `summary.txt`, `funcs.txt`); pos 2500, 5 cores of kv head 0.
 - KV_HEADS 4: `make test CONFIG=<abs>/config_4kv.toml OP_BLD=<abs build dir> ARGS="--calls 20 --reps 2"`.
 - `config.toml`: `HEAD_DIM`, `Q_HEADS`, `KV_HEADS`, `ROPE_DIM`, `EPS`, `HAS_QK_NORM`, `HAS_GATE`. Tuned: 256 / 16 / 2, norm + gate.
-- Detail: [README.md](README.md), `../redesign/decode/REPORT.md` sections 6-7, `../redesign/notes_archive_2026-11-12/attn_fused_NOTES.md`.
+- Detail: [README.md](README.md), `../../redesign/decode/REPORT.md` sections 6-7, `../../redesign/notes_archive_2026-11-12/attn_fused_NOTES.md`.
 - There is no prototype.

@@ -1,5 +1,5 @@
 #
-# conv1d_mxint8/iron/conv1d_mxint8_design.py -- causal depthwise conv1d (+ SiLU) on the 12 cores of npu3,
+# conv1d/mxint8/iron/conv1d_mxint8_design.py -- causal depthwise conv1d (+ SiLU) on the 12 cores of npu3,
 # MX36 x in, MXINT8 y out.
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
@@ -13,7 +13,7 @@
                                                                   trace units of column 0 and one plain call of
                                                                   TRACE_L rows (a copy of host/conv1d_mxint8_seq.hpp)
 
-The config (default conv1d_mxint8/config.toml) has the model numbers: D, TAPS, ACTIVATION.
+The config (default conv1d/mxint8/config.toml) has the model numbers: D, TAPS, ACTIVATION.
 
 y[t][c] = act(sum_k w[k][c] xs[t + k][c]), xs = [state (STATE_ROWS rows); x]. w, state bf16.
 x is MX36 (the y of dqmm_mxint8): per 32 channels one 36 B unit, 4 x [E][8 int8] with the same E (ebs32
@@ -126,7 +126,7 @@ def make_numbers(config):
     n.add("VEC", 32, "bf16 in a kernel step (one MXINT8 block).")
     n.add("RING", 8, "x row slots (MX36) of the input ring of a core.")
     n.add("XB", 8, "bf16 rows of the kernel's own ring: STATE_ROWS + STEP_ROWS in a step, the rest free.")
-    n.add("STEP_ROWS", 2, "Rows of a kernel step: rows of the fp32 work buffers.")
+    n.add("STEP_ROWS", 4, "Rows of a kernel step: rows of the fp32 work buffers.")
     assert n.XB >= n.STATE_ROWS + n.STEP_ROWS
     assert n.RING >= n.STEP_ROWS, "a step dequantizes STEP_ROWS x rows"
     assert n.RING + 2 <= 16, "a core tile has 16 BDs: the ring slots, w and st"
@@ -354,7 +354,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", metavar="PATH",
                     default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "config.toml"),
-                    help="the model config (TOML); default conv1d_mxint8/config.toml")
+                    help="the model config (TOML); default conv1d/mxint8/config.toml")
     ap.add_argument("--header", metavar="PATH", help="write conv1d_mxint8_params.hpp to PATH, not the design")
     ap.add_argument("--trace-size", type=int, default=0, help="trace buffer bytes (make trace); 0: no trace")
     args = ap.parse_args()

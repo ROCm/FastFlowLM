@@ -255,69 +255,69 @@ attn_mm:
 	mmac.f	dmb30, dmb30, x6, zb, r9 ;	vmov	za[i0++], y4 ;	vmovb	y4, ss[p1]
 	mmac.f	dmb31, dmb31, x7, zb, r9 ;	vlda	y2, [p0], #128 ;	vmov	za[i0++], y5 ;	add.nc	lc, r0, #-3
 attn_pv_loop:
-	nop ;	nopa ;	vmovb	y5, ss[p1] ;	nops ;	nopx ;	vmov	za[i0++], y6 ;	nopv ;	mmac.f	dma0, dma0, x0, zb, r10
-	nop ;	vlda	y3, [p0], #128 ;	nopb ;	nops ;	nopx ;	vmov	za[i0++], y7 ;	nopv ;	mmac.f	dma1, dma1, x1, zb, r10
-	nop ;	nopa ;	vmovb	y6, ss[p1] ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dma2, dma2, x2, zb, r10
-	nop ;	vlda	y0, [p0], #128 ;	nopb ;	nops ;	nopx ;	vmov	za[i0++], y4 ;	nopv ;	mmac.f	dma3, dma3, x3, zb, r10
-	nop ;	nopa ;	vmovb	y7, ss[p1] ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dma4, dma4, x4, zb, r10
-	nop ;	vlda	y1, [p0], #128 ;	nopb ;	nops ;	nopx ;	vmov	za[i0++], y5 ;	nopv ;	mmac.f	dma5, dma5, x5, zb, r10
-	nop ;	nopa ;	vmovb	y4, ss[p1] ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dma6, dma6, x6, zb, r10
-	nop ;	vlda	y2, [p0], #128 ;	nopb ;	nops ;	nopx ;	vmov	za[i0++], y6 ;	nopv ;	mmac.f	dma7, dma7, x7, zb, r10
-	nop ;	nopa ;	vmovb	y5, ss[p1] ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dma8, dma8, x0, zb, r10
-	nop ;	vlda	y3, [p0], #128 ;	nopb ;	nops ;	nopx ;	vmov	za[i0++], y7 ;	nopv ;	mmac.f	dma9, dma9, x1, zb, r10
-	nop ;	nopa ;	vmovb	y6, ss[p1] ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dma10, dma10, x2, zb, r10
-	nop ;	vlda	y0, [p0], #128 ;	nopb ;	nops ;	nopx ;	vmov	za[i0++], y4 ;	nopv ;	mmac.f	dma11, dma11, x3, zb, r10
-	nop ;	nopa ;	vmovb	y7, ss[p1] ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dma12, dma12, x4, zb, r10
-	nop ;	vlda	y1, [p0], #128 ;	nopb ;	nops ;	nopx ;	vmov	za[i0++], y5 ;	nopv ;	mmac.f	dma13, dma13, x5, zb, r10
-	nop ;	nopa ;	vmovb	y4, ss[p1] ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dma14, dma14, x6, zb, r10
-	nop ;	vlda	y2, [p0], #128 ;	nopb ;	nops ;	nopx ;	vmov	za[i0++], y6 ;	nopv ;	mmac.f	dma15, dma15, x7, zb, r10
-	nop ;	nopa ;	vmovb	y5, ss[p1] ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dma16, dma16, x0, zb, r10
-	nop ;	vlda	y3, [p0], #128 ;	nopb ;	nops ;	nopx ;	vmov	za[i0++], y7 ;	nopv ;	mmac.f	dma17, dma17, x1, zb, r10
-	nop ;	nopa ;	vmovb	y6, ss[p1] ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dma18, dma18, x2, zb, r10
-	nop ;	vlda	y0, [p0], #128 ;	nopb ;	nops ;	nopx ;	vmov	za[i0++], y4 ;	nopv ;	mmac.f	dma19, dma19, x3, zb, r10
-	nop ;	nopa ;	vmovb	y7, ss[p1] ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dma20, dma20, x4, zb, r10
-	nop ;	vlda	y1, [p0], #128 ;	nopb ;	nops ;	nopx ;	vmov	za[i0++], y5 ;	nopv ;	mmac.f	dma21, dma21, x5, zb, r10
-	nop ;	nopa ;	vmovb	y4, ss[p1] ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dma22, dma22, x6, zb, r10
-	nop ;	vlda	y2, [p0], #128 ;	nopb ;	nops ;	nopx ;	vmov	za[i0++], y6 ;	nopv ;	mmac.f	dma23, dma23, x7, zb, r10
-	nop ;	nopa ;	vmovb	y5, ss[p1] ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dma24, dma24, x0, zb, r10
-	nop ;	vlda	y3, [p0], #128 ;	nopb ;	nops ;	nopx ;	vmov	za[i0++], y7 ;	nopv ;	mmac.f	dma25, dma25, x1, zb, r10
-	nop ;	nopa ;	vmovb	y6, ss[p1] ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dma26, dma26, x2, zb, r10
-	nop ;	vlda	y0, [p0], #128 ;	nopb ;	nops ;	nopx ;	vmov	za[i0++], y4 ;	nopv ;	mmac.f	dma27, dma27, x3, zb, r10
-	nop ;	nopa ;	vmovb	y7, ss[p1] ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dma28, dma28, x4, zb, r10
-	nop ;	vlda	y1, [p0], #128 ;	nopb ;	nops ;	nopx ;	vmov	za[i0++], y5 ;	nopv ;	mmac.f	dma29, dma29, x5, zb, r10
-	nop ;	nopa ;	vmovb	y4, ss[p1] ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dma30, dma30, x6, zb, r10
-	nop ;	vlda	y2, [p0], #128 ;	nopb ;	nops ;	nopx ;	vmov	za[i0++], y6 ;	nopv ;	mmac.f	dma31, dma31, x7, zb, r10
-	nop ;	nopa ;	vmovb	y5, ss[p1] ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dmb0, dmb0, x0, zb, r10
-	nop ;	vlda	y3, [p0], #128 ;	nopb ;	nops ;	nopx ;	vmov	za[i0++], y7 ;	nopv ;	mmac.f	dmb1, dmb1, x1, zb, r10
-	nop ;	nopa ;	vmovb	y6, ss[p1] ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dmb2, dmb2, x2, zb, r10
-	nop ;	vlda	y0, [p0], #128 ;	nopb ;	nops ;	nopx ;	vmov	za[i0++], y4 ;	nopv ;	mmac.f	dmb3, dmb3, x3, zb, r10
-	nop ;	nopa ;	vmovb	y7, ss[p1] ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dmb4, dmb4, x4, zb, r10
-	nop ;	vlda	y1, [p0], #128 ;	nopb ;	nops ;	nopx ;	vmov	za[i0++], y5 ;	nopv ;	mmac.f	dmb5, dmb5, x5, zb, r10
-	nop ;	nopa ;	vmovb	y4, ss[p1] ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dmb6, dmb6, x6, zb, r10
-	nop ;	vlda	y2, [p0], #128 ;	nopb ;	nops ;	nopx ;	vmov	za[i0++], y6 ;	nopv ;	mmac.f	dmb7, dmb7, x7, zb, r10
-	nop ;	nopa ;	vmovb	y5, ss[p1] ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dmb8, dmb8, x0, zb, r10
-	nop ;	vlda	y3, [p0], #128 ;	nopb ;	nops ;	nopx ;	vmov	za[i0++], y7 ;	nopv ;	mmac.f	dmb9, dmb9, x1, zb, r10
-	nop ;	nopa ;	vmovb	y6, ss[p1] ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dmb10, dmb10, x2, zb, r10
-	nop ;	vlda	y0, [p0], #128 ;	nopb ;	nops ;	nopx ;	vmov	za[i0++], y4 ;	nopv ;	mmac.f	dmb11, dmb11, x3, zb, r10
-	nop ;	nopa ;	vmovb	y7, ss[p1] ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dmb12, dmb12, x4, zb, r10
-	nop ;	vlda	y1, [p0], #128 ;	nopb ;	nops ;	nopx ;	vmov	za[i0++], y5 ;	nopv ;	mmac.f	dmb13, dmb13, x5, zb, r10
-	nop ;	nopa ;	vmovb	y4, ss[p1] ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dmb14, dmb14, x6, zb, r10
-	nop ;	vlda	y2, [p0], #128 ;	nopb ;	nops ;	nopx ;	vmov	za[i0++], y6 ;	nopv ;	mmac.f	dmb15, dmb15, x7, zb, r10
-	nop ;	nopa ;	vmovb	y5, ss[p1] ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dmb16, dmb16, x0, zb, r10
-	nop ;	vlda	y3, [p0], #128 ;	nopb ;	nops ;	nopx ;	vmov	za[i0++], y7 ;	nopv ;	mmac.f	dmb17, dmb17, x1, zb, r10
-	nop ;	nopa ;	vmovb	y6, ss[p1] ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dmb18, dmb18, x2, zb, r10
-	nop ;	vlda	y0, [p0], #128 ;	nopb ;	nops ;	nopx ;	vmov	za[i0++], y4 ;	nopv ;	mmac.f	dmb19, dmb19, x3, zb, r10
-	nop ;	nopa ;	vmovb	y7, ss[p1] ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dmb20, dmb20, x4, zb, r10
-	nop ;	vlda	y1, [p0], #128 ;	nopb ;	nops ;	nopx ;	vmov	za[i0++], y5 ;	nopv ;	mmac.f	dmb21, dmb21, x5, zb, r10
-	nop ;	nopa ;	vmovb	y4, ss[p1] ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dmb22, dmb22, x6, zb, r10
-	nop ;	vlda	y2, [p0], #128 ;	nopb ;	nops ;	nopx ;	vmov	za[i0++], y6 ;	nopv ;	mmac.f	dmb23, dmb23, x7, zb, r10
-	nop ;	nopa ;	vmovb	y5, ss[p1] ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dmb24, dmb24, x0, zb, r10
-	nop ;	vlda	y3, [p0], #128 ;	nopb ;	nops ;	nopx ;	vmov	za[i0++], y7 ;	nopv ;	mmac.f	dmb25, dmb25, x1, zb, r10
-	nop ;	nopa ;	vmovb	y6, ss[p1] ;	nops ;	nopx ;	vmov	zb, za ;	nopv ;	mmac.f	dmb26, dmb26, x2, zb, r10
-	nop ;	vlda	y0, [p0], #128 ;	nopb ;	movs	i0, #0 ;	nopx ;	nopm ;	nopv ;	mmac.f	dmb27, dmb27, x3, zb, r10
-	nop ;	nopa ;	vmovb	y7, ss[p1] ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dmb28, dmb28, x4, zb, r10
-	nop ;	vlda	y1, [p0], #128 ;	nopb ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dmb29, dmb29, x5, zb, r10
-	nop ;	nopa ;	vmovb	y4, ss[p1] ;	nops ;	nopx ;	vmov	za[i0++], y4 ;	nopv ;	mmac.f	dmb30, dmb30, x6, zb, r10
+	mmac.f	dma0, dma0, x0, zb, r10 ;	vmov	za[i0++], y6 ;	vmovb	y5, ss[p1]
+	vlda	y3, [p0], #128 ;	mmac.f	dma1, dma1, x1, zb, r10 ;	vmov	za[i0++], y7 ;	nops
+	mmac.f	dma2, dma2, x2, zb, r10 ;	vmovb	y6, ss[p1]
+	vlda	y0, [p0], #128 ;	mmac.f	dma3, dma3, x3, zb, r10 ;	vmov	za[i0++], y4
+	mmac.f	dma4, dma4, x4, zb, r10 ;	vmovb	y7, ss[p1]
+	vlda	y1, [p0], #128 ;	mmac.f	dma5, dma5, x5, zb, r10 ;	vmov	za[i0++], y5
+	mmac.f	dma6, dma6, x6, zb, r10 ;	vmovb	y4, ss[p1]
+	vlda	y2, [p0], #128 ;	mmac.f	dma7, dma7, x7, zb, r10 ;	vmov	za[i0++], y6
+	mmac.f	dma8, dma8, x0, zb, r10 ;	vmovb	y5, ss[p1]
+	vlda	y3, [p0], #128 ;	mmac.f	dma9, dma9, x1, zb, r10 ;	vmov	za[i0++], y7
+	mmac.f	dma10, dma10, x2, zb, r10 ;	vmovb	y6, ss[p1]
+	vlda	y0, [p0], #128 ;	mmac.f	dma11, dma11, x3, zb, r10 ;	vmov	za[i0++], y4
+	mmac.f	dma12, dma12, x4, zb, r10 ;	vmovb	y7, ss[p1]
+	vlda	y1, [p0], #128 ;	mmac.f	dma13, dma13, x5, zb, r10 ;	vmov	za[i0++], y5
+	mmac.f	dma14, dma14, x6, zb, r10 ;	vmovb	y4, ss[p1]
+	vlda	y2, [p0], #128 ;	mmac.f	dma15, dma15, x7, zb, r10 ;	vmov	za[i0++], y6
+	mmac.f	dma16, dma16, x0, zb, r10 ;	vmovb	y5, ss[p1]
+	vlda	y3, [p0], #128 ;	mmac.f	dma17, dma17, x1, zb, r10 ;	vmov	za[i0++], y7
+	mmac.f	dma18, dma18, x2, zb, r10 ;	vmovb	y6, ss[p1]
+	vlda	y0, [p0], #128 ;	mmac.f	dma19, dma19, x3, zb, r10 ;	vmov	za[i0++], y4
+	mmac.f	dma20, dma20, x4, zb, r10 ;	vmovb	y7, ss[p1]
+	vlda	y1, [p0], #128 ;	mmac.f	dma21, dma21, x5, zb, r10 ;	vmov	za[i0++], y5
+	mmac.f	dma22, dma22, x6, zb, r10 ;	vmovb	y4, ss[p1]
+	vlda	y2, [p0], #128 ;	mmac.f	dma23, dma23, x7, zb, r10 ;	vmov	za[i0++], y6
+	mmac.f	dma24, dma24, x0, zb, r10 ;	vmovb	y5, ss[p1]
+	vlda	y3, [p0], #128 ;	mmac.f	dma25, dma25, x1, zb, r10 ;	vmov	za[i0++], y7
+	mmac.f	dma26, dma26, x2, zb, r10 ;	vmovb	y6, ss[p1]
+	vlda	y0, [p0], #128 ;	mmac.f	dma27, dma27, x3, zb, r10 ;	vmov	za[i0++], y4
+	mmac.f	dma28, dma28, x4, zb, r10 ;	vmovb	y7, ss[p1]
+	vlda	y1, [p0], #128 ;	mmac.f	dma29, dma29, x5, zb, r10 ;	vmov	za[i0++], y5
+	mmac.f	dma30, dma30, x6, zb, r10 ;	vmovb	y4, ss[p1]
+	vlda	y2, [p0], #128 ;	mmac.f	dma31, dma31, x7, zb, r10 ;	vmov	za[i0++], y6
+	mmac.f	dmb0, dmb0, x0, zb, r10 ;	vmovb	y5, ss[p1]
+	vlda	y3, [p0], #128 ;	mmac.f	dmb1, dmb1, x1, zb, r10 ;	vmov	za[i0++], y7
+	mmac.f	dmb2, dmb2, x2, zb, r10 ;	vmovb	y6, ss[p1]
+	vlda	y0, [p0], #128 ;	mmac.f	dmb3, dmb3, x3, zb, r10 ;	vmov	za[i0++], y4
+	mmac.f	dmb4, dmb4, x4, zb, r10 ;	vmovb	y7, ss[p1]
+	vlda	y1, [p0], #128 ;	mmac.f	dmb5, dmb5, x5, zb, r10 ;	vmov	za[i0++], y5
+	mmac.f	dmb6, dmb6, x6, zb, r10 ;	vmovb	y4, ss[p1]
+	vlda	y2, [p0], #128 ;	mmac.f	dmb7, dmb7, x7, zb, r10 ;	vmov	za[i0++], y6
+	mmac.f	dmb8, dmb8, x0, zb, r10 ;	vmovb	y5, ss[p1]
+	vlda	y3, [p0], #128 ;	mmac.f	dmb9, dmb9, x1, zb, r10 ;	vmov	za[i0++], y7
+	mmac.f	dmb10, dmb10, x2, zb, r10 ;	vmovb	y6, ss[p1]
+	vlda	y0, [p0], #128 ;	mmac.f	dmb11, dmb11, x3, zb, r10 ;	vmov	za[i0++], y4
+	mmac.f	dmb12, dmb12, x4, zb, r10 ;	vmovb	y7, ss[p1]
+	vlda	y1, [p0], #128 ;	mmac.f	dmb13, dmb13, x5, zb, r10 ;	vmov	za[i0++], y5
+	mmac.f	dmb14, dmb14, x6, zb, r10 ;	vmovb	y4, ss[p1]
+	vlda	y2, [p0], #128 ;	mmac.f	dmb15, dmb15, x7, zb, r10 ;	vmov	za[i0++], y6
+	mmac.f	dmb16, dmb16, x0, zb, r10 ;	vmovb	y5, ss[p1]
+	vlda	y3, [p0], #128 ;	mmac.f	dmb17, dmb17, x1, zb, r10 ;	vmov	za[i0++], y7
+	mmac.f	dmb18, dmb18, x2, zb, r10 ;	vmovb	y6, ss[p1]
+	vlda	y0, [p0], #128 ;	mmac.f	dmb19, dmb19, x3, zb, r10 ;	vmov	za[i0++], y4
+	mmac.f	dmb20, dmb20, x4, zb, r10 ;	vmovb	y7, ss[p1]
+	vlda	y1, [p0], #128 ;	mmac.f	dmb21, dmb21, x5, zb, r10 ;	vmov	za[i0++], y5
+	mmac.f	dmb22, dmb22, x6, zb, r10 ;	vmovb	y4, ss[p1]
+	vlda	y2, [p0], #128 ;	mmac.f	dmb23, dmb23, x7, zb, r10 ;	vmov	za[i0++], y6
+	mmac.f	dmb24, dmb24, x0, zb, r10 ;	vmovb	y5, ss[p1]
+	vlda	y3, [p0], #128 ;	mmac.f	dmb25, dmb25, x1, zb, r10 ;	vmov	za[i0++], y7
+	mmac.f	dmb26, dmb26, x2, zb, r10 ;	vmov	zb, za ;	vmovb	y6, ss[p1]
+	mmac.f	dmb27, dmb27, x3, zb, r10 ;	vlda	y0, [p0], #128 ;	movs	i0, #0
+	mmac.f	dmb28, dmb28, x4, zb, r10 ;	vmovb	y7, ss[p1]
+	mmac.f	dmb29, dmb29, x5, zb, r10 ;	vlda	y1, [p0], #128
+	mmac.f	dmb30, dmb30, x6, zb, r10 ;	vmov	za[i0++], y4 ;	vmovb	y4, ss[p1]
 attn_pv_lend:
 	nop ;	vlda	y2, [p0], #128 ;	nopb ;	nops ;	nopx ;	vmov	za[i0++], y5 ;	nopv ;	mmac.f	dmb31, dmb31, x7, zb, r10
 	mmac.f	dma0, dma0, x0, zb, r10 ;	vmov	za[i0++], y6 ;	vmovb	y5, ss[p1]

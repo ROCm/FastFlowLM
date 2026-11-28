@@ -1,4 +1,4 @@
-# conv1d/config_none.toml -- the same numbers as config.toml, with no activation (y = the conv sum).
+# conv1d/bf16/config_none.toml -- the same numbers as config.toml, with no activation (y = the conv sum).
 #
 # Test of the "none" version: make test CONFIG=$PWD/config_none.toml OP_BLD=$PWD/build/none
 # The file must have each key below and no other key.
@@ -12,5 +12,5 @@ TAPS = 4
 
 # Function after the conv: "silu" (y = silu(sum), the linear attention of
 # Qwen3.6) or "none" (y = sum, a plain depthwise conv). Fixed at build time:
-# one kernel a build. conv1d/config_none.toml builds the "none" version.
+# one kernel a build. conv1d/bf16/config_none.toml builds the "none" version.
 ACTIVATION = "none"

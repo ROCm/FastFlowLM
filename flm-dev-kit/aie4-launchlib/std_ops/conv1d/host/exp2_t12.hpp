@@ -1,4 +1,4 @@
-// conv1d_mxint8/host/exp2_t12.hpp (a copy of rms_gated_mxint8/host/exp2_t12.hpp) -- the mantissa table of the AIE4 VEXP2.fp32 (exp2_bf20_hw), for the CPU model.
+// conv1d/mxint8/host/exp2_t12.hpp (a copy of rms_gated/mxint8/host/exp2_t12.hpp) -- the mantissa table of the AIE4 VEXP2.fp32 (exp2_bf20_hw), for the CPU model.
 //
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception

@@ -1,7 +1,7 @@
 # rms_gated: notes
 
 > STATE 2026-11-14 (step 9 check): 1 program, `rms_gated`. `make test` 15 PASS, 0 timeouts. Final speed: L 1 10.8 us (8.0 us with `fill_idle` OFF), L 2048 439.0 us (114.6 GB/s, 108 % of model),
-> L 65536 13333 us ([../BENCHMARK_2026-11-14.md](../BENCHMARK_2026-11-14.md)). A host guard stops an L that overflows. Overview: [../HANDOVER.md](../HANDOVER.md).
+> L 65536 13333 us ([../../BENCHMARK_2026-11-14.md](../../BENCHMARK_2026-11-14.md)). A host guard stops an L that overflows. Overview: [../../HANDOVER.md](../../HANDOVER.md).
 > Checked 2026-11-23 (git log, code grep): all ops run on uC 0 since commit `b3be78ff9` (2026-11-18). The speeds below are from before it unless a row says "single uC".
 
 The op computes `y = rmsnorm(o) w silu(z)` for each head, for L rows. A row is 32 heads x 128 bf16 (8 KB) of o, z and y.
@@ -34,7 +34,7 @@ The stream form `rms_gated_s` (core pairs with a cascade) is a design in the rep
 | 2026-11-11 | hand asm gate loop, II 14 | kernel: `rg_gate_asm` (generated, modulo schedule, 14 cycles a vector). The design gets the scratch buffer `tab`. | L 36 18.0 -> 16.9; L 256 70.0 -> 64.0 (90 -> 98 GB/s); L 2048 483 -> 433 us (104 -> 116 GB/s). Bit for bit the C loop. | 20.5 -> 16.0 cycles a vector in the trace (14 issued + 2 memory stalls). A chunk call: 1658 -> 1457-1527 cycles. |
 | 2026-11-11 | general sizes | design: HEAD a multiple of 32, chunks under 4 vectors use the C loop | HEAD 96 x HEADS 6: L 2 .. 256 PASS, L 1 fails the test limit (section 7) | - |
 | 2026-11-12 | no limit on L (user rule): audit and test, no code change | the x, z and y BDs of a column are one run of memory, so the launch library makes each a LINEAR BD (`is_contiguous`: the steps cover the sizes; no 12-bit wrap field, only the 32-bit buffer length). So no BD field depends on L (section 7). Sequence: a comment only. Test: the default list gets L 2048, 4095, 4096, 4097, 8192, 16384 and 65536. | no change in the program. L 4095 .. 65536 PASS: 867 / 865 / 866 / 1698 / 3356 / 13323 us (116 .. 121 GB/s); the slope from L 16384 to 65536 is 203 ns a row, as at L 2048 (212 ns). | - |
-| 2026-11-14 | final benchmark after `fill_idle` | no code change. One method for all ops: 1 cold + 100 reruns, 3 rounds, load 0.4 to 1.5 (`../BENCHMARK_2026-11-14.md`) | L 1 8.0 -> 10.8; L 8 11.1 -> 11.8; L 256 64.6 -> 66.1; L 2048 434.2 -> 439.0; L 65536 13323 -> 13333. Unit: us a call. | `fill_idle`: +2.9 us at L 1, +0.6 at L 8; L >= 64 within 2 % |
+| 2026-11-14 | final benchmark after `fill_idle` | no code change. One method for all ops: 1 cold + 100 reruns, 3 rounds, load 0.4 to 1.5 (`../../BENCHMARK_2026-11-14.md`) | L 1 8.0 -> 10.8; L 8 11.1 -> 11.8; L 256 64.6 -> 66.1; L 2048 434.2 -> 439.0; L 65536 13323 -> 13333. Unit: us a call. | `fill_idle`: +2.9 us at L 1, +0.6 at L 8; L >= 64 within 2 % |
 | 2026-11-18 | `BdBatch` (decode fixed time) | sequence only: the RTP words and all BD words in one uC DMA chain; the pushes by rank (first a WRITE_32, the rest DMA copies); the y token pushes last. The BD of the largest buffer arg stays plain (ELF arg count). Same class as `conv1d`. Single uC. | A/B, 2 rounds, same errors (L 1 rel L2 3.09e-4, L 2048 2.04e-4): L 1 rerun 11.15 -> 10.8; L 2048 433.2 -> 433.7 us (noise) | about 6 BDs: the gain is small; the op is at the empty-launch floor (11.4 us no rerun) |
 
 Why the old asm (II 12, 2026-11-09, 4 versions) was wrong, and the rule that fixed it:
@@ -46,7 +46,7 @@ Every such pair in the Peano listings of two kernels that are right on HW has a 
 ## 3. Speed today
 
 <!-- bench-2026-11-14 -->
-Final benchmark 2026-11-14 (after the `fill_idle` fix of the launch library; load 0.4 to 1.5; 1 cold call + 100 reruns, median of 5 runs, median of 3 rounds; logs on the test host (not in git); every case, the method and the model in `../BENCHMARK_2026-11-14.md`). This table replaces the numbers of 2026-11-12. `% of model` = model time / measured time. `change` = against the value of 2026-11-12 (the table below).
+Final benchmark 2026-11-14 (after the `fill_idle` fix of the launch library; load 0.4 to 1.5; 1 cold call + 100 reruns, median of 5 runs, median of 3 rounds; logs on the test host (not in git); every case, the method and the model in `../../BENCHMARK_2026-11-14.md`). This table replaces the numbers of 2026-11-12. `% of model` = model time / measured time. `change` = against the value of 2026-11-12 (the table below).
 
 | case | warm us | rerun us | min | GB/s | % of model | 11-12 | change |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -84,7 +84,7 @@ Measured 2026-11-12 on HW (`make test`, load 1.3).
 | 16384 | 3356 | 120 | - | 3480 | 100 |
 | 65536 | 13323 | 121 | - | 13920 | 100 |
 
-L 2, 5, 8 and 1023 are from the numbers of 2026-11-11 (not run again). The floor is from `../redesign/rowops/REPORT.md` section 2.
+L 2, 5, 8 and 1023 are from the numbers of 2026-11-11 (not run again). The floor is from `../../redesign/rowops/REPORT.md` section 2.
 Its DDR formula is 8 % too slow for this op (R : W = 2 : 1), so the report corrects the L 2048 floor to about 435 us; the
 floors at L >= 4096 are that value scaled with L (`model`). The absolute numbers move about 6 % with the load of the machine:
 the same build gave 456-462 us at L 2048 in a loaded session. Compare only interleaved runs.
@@ -159,10 +159,10 @@ with |z| above 44 (silu is clamped there: section 7); the pass rule is cosine an
 - z above about 44 or below -44: silu saturates (the exp2 input is clamped). The values carry no energy. Rows with |z| up
   to 1200 PASS. NaN and Inf go through to the output.
 - Asm generator: II 12 and II 16 give wrong data on HW. Only the checked-in II 14 file is proven. Open.
-- Platform fault (CAUSE FOUND AND FIXED 2026-11-14: a uC with no work in a call of a runlist; the launch library now gives every kernel work on every uC; see `../rms_add/NOTES.md` section 7. The old record follows): on 2026-11-11 one `make test` of this op failed (`ERT_CMD_STATE_TIMEOUT`, `UC_CRITICAL_ERROR` in a
+- Platform fault (CAUSE FOUND AND FIXED 2026-11-14: a uC with no work in a call of a runlist; the launch library now gives every kernel work on every uC; see `../../rms_add/bf16/NOTES.md` section 7. The old record follows): on 2026-11-11 one `make test` of this op failed (`ERT_CMD_STATE_TIMEOUT`, `UC_CRITICAL_ERROR` in a
   rerun kernel) in the same 20 s as 3 other designs, while other jobs used the NPU. The same code passed before and after.
   2026-11-14: the same timeout shows with no other job (flock): a `rerun` runlist of 37 calls with L 1 .. 36, then 2049
-  failed 1 of 5 times (rms_add: 5 of 5). Only rerun chains of different L. See `../rms_add/NOTES.md` section 7.
+  failed 1 of 5 times (rms_add: 5 of 5). Only rerun chains of different L. See `../../rms_add/bf16/NOTES.md` section 7.
 - The design uses shim MM2S 2 and shim BD 16 of each column for w.
 - No pad rows: the rows read and written are exactly L (the pad chunks of a launch stay in the column's own chunks).
 
@@ -177,10 +177,10 @@ with |z| above 44 (silu is clamped there: section 7); the pass rule is cosine an
 ## 9. How to build, test, trace; where the detail is
 
 ```
-make -C rms_gated package | test          # ARGS="--L 1,36,256 --calls 100 --iters 5 --rerun 0|1 --save F --cmp F"; the default list has L 1 .. 65536 (50 s)
-make -C rms_gated trace | dataflow        # one call of 64 rows; summary.txt and funcs.txt give the cycles a vector
-make -C rms_gated test CONFIG=/abs/model.toml OP_BLD=/abs/build_dir    # other sizes
-make -C rms_gated test KERNEL_ARGS=-DRG_GATE_C                         # the C gate loop in place of the asm
+make -C rms_gated/bf16 package | test          # ARGS="--L 1,36,256 --calls 100 --iters 5 --rerun 0|1 --save F --cmp F"; the default list has L 1 .. 65536 (50 s)
+make -C rms_gated/bf16 trace | dataflow        # one call of 64 rows; summary.txt and funcs.txt give the cycles a vector
+make -C rms_gated/bf16 test CONFIG=/abs/model.toml OP_BLD=/abs/build_dir    # other sizes
+make -C rms_gated/bf16 test KERNEL_ARGS=-DRG_GATE_C                         # the C gate loop in place of the asm
 ```
 
 `config.toml`: `HEAD` (bf16 in a head), `HEADS` (heads in a row), `EPS`. Tuned: HEAD 128 x HEADS 32 (chunks of 64 vectors).
@@ -190,6 +190,6 @@ The asm: `kernel/asm/rms_gated_gate.s` is generated by `kernel/asm/gen_rms_gated
 checked-in file byte for byte). `RG_DUMP=1` prints 96 outputs of a failing test case.
 
 - Floorplan, chunk units, kernel math, file list: `README.md`.
-- The asm probe (rule, II scan, listings), floors, `rms_gated_s` design: `../redesign/rowops/REPORT.md` sections 2, 4.3, 8.
-- The full old work log (tries, assumption audit, review, latency facts): `../redesign/notes_archive_2026-11-12/rms_gated_NOTES.md`.
+- The asm probe (rule, II scan, listings), floors, `rms_gated_s` design: `../../redesign/rowops/REPORT.md` sections 2, 4.3, 8.
+- The full old work log (tries, assumption audit, review, latency facts): `../../redesign/notes_archive_2026-11-12/rms_gated_NOTES.md`.
 - There is no prototype. The op came from the old `rms` op.

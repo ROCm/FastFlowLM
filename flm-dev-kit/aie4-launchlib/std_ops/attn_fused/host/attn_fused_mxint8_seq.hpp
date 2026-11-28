@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 // Decode attention of one token at position pos (read on the device), in one call
-// (program attn_fused_mxint8/attn_fused_mx, attn_fused_mxint8/iron/attn_fused_mx_design.py), with an MXINT8 KV
+// (program attn_fused_mxint8/attn_fused_mx, attn_fused/mxint8/iron/attn_fused_mx_design.py), with an MXINT8 KV
 // cache. The model numbers and two flags come from the config (attn_fused_mx_params.hpp): HAS_QK_NORM (q / k RMS norm before the rope) and HAS_GATE (gate in
 // the qkv row, output = sigmoid(gate) * attention).
 //

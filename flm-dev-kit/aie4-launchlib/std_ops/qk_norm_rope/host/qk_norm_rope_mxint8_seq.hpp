@@ -37,7 +37,7 @@
 // M-RoPE rows that mix the t / h / w frequencies), at fixed addresses.
 //
 // Buffers: pos   int32: pos (the cache row), rope_offset (PARAM_LEN words read)
-//          qkv   [L][ROW] bf16 (q | gate | k | v)
+//          qkv   [L][QKV_ROW_WORDS] MX36 (q | gate | k | v): ROW / 32 units of 4 x [E uint8][8 int8]
 //          norm  [q_norm HEAD_DIM | k_norm HEAD_DIM] bf16, as q4nx keeps them
 //          rope  [>= pos + rope_offset + L][ROPE_DIM] bf16: row p = cos | sin;
 //                with rope_per_chunk: [L][ROPE_DIM], row t for row t of the call
@@ -257,10 +257,11 @@ inline void sequence_pass(npu_utils::npu_sequence &seq, int Lp, int p0, int cols
     batch.linear(ropek_ch(c), BD_PARAM, Dtype::i32, pos, 0, PARAM_LEN);
     batch.linear(ropek_ch(c), BD_K_NORM, Dtype::bf16, norm, HEAD_DIM - K_HDR_PAD_LEN, K_HDR_PAD_LEN + HEAD_DIM);
     // The k heads, then the v heads: n rows of one head, head by head
-    batch.copy({c, dma_dir::mm2s, SHIM_MM2S_K}, BD_KV, Dtype::bf16, qkv, r0 * ROW + K_AT, {1, 2 * KV_HEADS, n, HEAD_DIM},
-               {0, HEAD_DIM, ROW, 1});
+    batch.copy({c, dma_dir::mm2s, SHIM_MM2S_K}, BD_KV, Dtype::word, qkv, r0 * QKV_ROW_WORDS + K_AT_WORDS,
+               {1, 2 * KV_HEADS, n, HEAD_MX_WORDS}, {0, HEAD_MX_WORDS, QKV_ROW_WORDS, 1});
     batch.copy(rope_ch(c), BD_Q_NORM, Dtype::bf16, norm, 0, {1, W_PIECES, Q_CORES, ROPE_DIM}, {0, ROPE_DIM, 0, 1});
-    batch.copy({c, dma_dir::mm2s, SHIM_MM2S_Q}, BD_Q, Dtype::bf16, qkv, r0 * ROW, {1, 1, n, Q_LEN}, {0, 0, ROW, 1});
+    batch.copy({c, dma_dir::mm2s, SHIM_MM2S_Q}, BD_Q, Dtype::word, qkv, r0 * QKV_ROW_WORDS, {1, 1, n, QM_ROW_WORDS},
+               {0, 0, QKV_ROW_WORDS, 1});
     if (rope_per_chunk) {
       batch.linear(rope_ch(c), BD_ROPE_Q, Dtype::bf16, rope, r0 * ROPE_DIM, n * ROPE_DIM);
       batch.copy(ropek_ch(c), BD_ROPE_K, Dtype::bf16, rope, r0 * ROPE_DIM, {1, KV_HEADS, n, ROPE_DIM},
@@ -328,7 +329,7 @@ inline void sequence(npu_utils::npu_sequence &seq, int L, int kv_rows, Bind pos,
   if (L < 1 || kv_rows < L)
     throw std::invalid_argument(std::format("qk_norm_rope_mxint8: L {} is less than 1, or kv_rows {} is less than L", L, kv_rows));
   // A BD holds a 32-bit byte offset: the qkv and q buffers of the call must end below 4 GiB
-  if ((uint64_t)L * ROW * Dtype::bf16.bytes + qkv.byte_offset > UINT32_MAX ||
+  if ((uint64_t)L * QKV_ROW_WORDS * 4 + qkv.byte_offset > UINT32_MAX ||
       (uint64_t)L * QM_ROW_BYTES + q.byte_offset > UINT32_MAX)
     throw std::invalid_argument(std::format("qk_norm_rope_mxint8: L {}: the qkv or q rows are past 4 GiB (32-bit BD offset)", L));
   const int ncols = used_cols(L, cols);

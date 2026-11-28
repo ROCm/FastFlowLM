@@ -20,7 +20,7 @@
 // a kernel argument pointed at its expert. Checked: sampled pairs' y against
 // cpux::expert_ffn (scale 1); time: best of --iters. The A/B against the
 // one-pass job programs (same y bits, 2026-11-12) is in
-// ../../deprecated/dqmm/host/test_dqmm.cpp.
+// deprecated/dqmm/host/test_dqmm.cpp (removed in 01b1d046a, git history).
 //
 // chain: the first case of four programs A B C D in one runlist A B C D C' C D'
 // (C', D': a second case of C's and D's program, else the first; the second C

@@ -246,8 +246,8 @@ __attribute__((noinline)) void deq_vt(const uint8_t *mx, const uint8_t *idm, bf1
 /// k = n, block 1 is 0; n >= 32: the other way). 4224 B. Two callers (PM: one copy).
 COLD void make_identity(uint8_t *idm) {
 #pragma clang loop unroll(disable)
-  for (int i = 0; i < 64 * 66 / 4; i++)
-    ((int32_t *)idm)[i] = 0;
+  for (int i = 0; i < 66; i++)  // 64-B vector stores (idm is 64-B aligned): once a gate chunk, so not scalar
+    aie::store_v((int8_t *)idm + 64 * i, aie::zeros<int8_t, 64>());
 #pragma clang loop unroll(disable)
   for (int n = 0; n < 64; n++) {
     uint8_t *b = idm + n * 66 + n / 32 * 33;
@@ -256,15 +256,13 @@ COLD void make_identity(uint8_t *idm) {
   }
 }
 
-/// The q block: MX36 [step][row][36 B] at q + QM_OFFSET words (mem tile order) -> the bf16 image [step][row][32] from
-/// q up, in place (a write never passes the next read). A 144-B ebs8 pop is 4 units: 2 x 64 values x the identity
-/// (exact: an int8 has 7 bits). idm: 4224 B of free L1 for the identity.
-COLD void deq_q(uint16_t *q, uint8_t *idm) {
+/// MX36 at mx (the tail of the buffer at o) -> bf16 from o up, in place (a write never passes the next read): the q
+/// block ([step][row][36 B] -> [step][row][32]) or a gate chunk ([row][HEAD_DIM]). A 144-B ebs8 pop is 4 units:
+/// 2 x 64 values x the identity (exact: an int8 has 7 bits). idm: 4224 B of free L1 (may be below mx in o).
+COLD void deq_mx(bf16 *o, const uint8_t *mx, int words, uint8_t *idm) {
   make_identity(idm);
   stage(idm, MX_POP);
-  const uint8_t *mx = (const uint8_t *)(q + 2 * QM_OFFSET);
-  bf16 *o = (bf16 *)q;
-  for (int i = 0; i < QM_CORE_WORDS / 36; i++, mx += 144, o += 128) {
+  for (int i = 0; i < words / 36; i++, mx += 144, o += 128) {
     fifo_state_t f;
     addr_t c = 0;
     v128mxint8_ebs8_unaligned *p = (v128mxint8_ebs8_unaligned *)mx;
@@ -393,7 +391,7 @@ extern "C" __attribute__((minsize)) void attn_prefill_mx_core(uint16_t *q, float
       left--;
       const int t0 = tok0 + TOKENS * gs * (ROWS * j + row);  // token i of the q block sees the keys 0 .. t0 + i
       acquire_greater_equal(q, CORE_LOCK_Q_CONS, 1);
-      deq_q(q, (uint8_t *)P);  // P is free: the identity
+      deq_mx((bf16 *)q, (const uint8_t *)(q + 2 * QM_OFFSET), QM_CORE_WORDS, (uint8_t *)P);  // P is free: the identity
       aie::store_v(l, aie::zeros<float, 32>());
       aie::store_v(l + 32, aie::zeros<float, 32>());
       int state = -1;  // the mask state of the bias image: 0 no key masked, 1 some, 2 all
@@ -429,6 +427,7 @@ extern "C" __attribute__((minsize)) void attn_prefill_mx_core(uint16_t *q, float
         if constexpr (HAS_GATE) {
           release(P, CORE_LOCK_G_PROD, 1);  // the gate chunk comes into P
           acquire_greater_equal(P, CORE_LOCK_G_CONS, 1);
+          deq_mx(P, (const uint8_t *)P + 4 * GM_OFFSET, OUT_CHUNK_WORDS, (uint8_t *)P);  // MX36 gate chunk -> bf16
           for (int t = 0; t < TILES; t++)  // asm_row/gen_fin_asm.py: one call a half d tile (32 lanes)
             for (int hf = 0; hf < 2; hf++)
               attn_fin_asm(P + t * 64 + hf * 32, y[t] + CHUNK_ROWS * chunk * 64 + hf * 32, l + CHUNK_ROWS * chunk,

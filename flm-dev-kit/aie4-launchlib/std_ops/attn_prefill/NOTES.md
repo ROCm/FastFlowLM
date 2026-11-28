@@ -1,14 +1,14 @@
 # attn_prefill_mxint8 — NOTES
 
-Copy of `attn_prefill` (see `../attn_prefill/NOTES.md`) with an MXINT8 K/V cache, MX36 q in and MX36 out
+Copy of `attn_prefill` (see `../bf16/NOTES.md`) with an MXINT8 K/V cache, MX36 q in and MX36 out
 (W2-attn, decision 12 phase 1, 2026-11-25; section W2-attn below). The rounds keep the bf16 math (stream-fed MMAC
 leaves, classes, rounds) on bf16 K and V^T that the dequant pass makes.
 
 ## Inputs
 - K and V: MXINT8 rows. A row = 8 blocks of 33 B (`[E][32 int8]`), value = int8 * 2^(E-133), 264 B a row a head.
   Row address = (head * rows + row) * 264 B. Rows past pos + L are not read for the result (the test fills them with E=255 and random m).
-- q and out: MX36 rows `[L8][Q_HEADS * HEAD_DIM / 32][36 B]` (decision 21). gate (HAS_GATE): bf16 rows of
-  `gate_stride`. header: its own buffer (`hdr`, HDR_WORDS int32, `pack_header`).
+- q and out: MX36 rows `[L8][Q_HEADS * HEAD_DIM / 32][36 B]` (decision 21). gate (HAS_GATE): MX36 rows of
+  `gate_stride` (the MX36 qkv of the dqmm; since 2026-11-27, plan step 9 "4c"; before: bf16). header: its own buffer (`hdr`, HDR_WORDS int32, `pack_header`).
 
 ## Design (what changed vs attn_prefill)
 - The transposer pass is replaced by one dequant pass at the start of a launch, split over all 12 cores (v2, 2026-11-23).
@@ -27,7 +27,14 @@ leaves, classes, rounds) on bf16 K and V^T that the dequant pass makes.
 - Sequence (single uC): the dequant pass of all columns, wait, then the rounds of attn_prefill.
 
 ## PM
-- Images 16064 B (gate) and 15936 B (nogate) of 16128 B. (verified 2026-11-25, build, `pm.sh`)
+- Images 14624 B (gate) of 16128 B: 1504 B free. (verified 2026-11-26, build, `llvm-size` of all 12 core.elf)
+  Nogate 14496 B (1632 B free; verified 2026-11-26, build only). Before step 4a: 16064 B (gate), 15936 B (nogate).
+- Step 4a (2026-11-26): the zero-overhead loop of `attn_pv` (II 64) now uses compact bundles. Only the last
+  bundle of the body (at `_lend`) uses the full 32-B form. `gen_attn_asm.py` adds one nop slot (`loop_pad`) to a
+  body bundle so that `_lend` stays 32-B aligned. `attn_pv` 5010 -> 3570 B (-1440 B). The schedule is the same:
+  same cycles, same output. HW `make test`: the hashes of all 25 cases are identical to the old asm; the times are
+  the same (512@0 561.4 -> 561.3, 2048@0 3018.4 -> 3017.4, 4096@0 8875.9 -> 8876.8 us).
+  `attn_exp` (2354 B) stays straight line: its rows use different accumulators, so a loop needs a new schedule.
 - PM lessons (W2-attn): unsigned `/` and `%` by a power of 2 (signed adds fix-up code); a ternary select in place
   of an if/else store; `zero_after` merged to one AND branch for K and V^T (-128 B). Each saved 32..96 B.
 
@@ -77,7 +84,7 @@ Old MX = first copy (transposer replaced by a per-column dequant, 2026-11-18). b
 - Remove the 2x MX overlap read: the uC rewrites the mem tile K S2MM / MM2S BDs (length 4224, linear) for the
   dequant pass and restores them after. Estimate: -15..20 us at 1@1984. Risky (BD restore, locks).
 - Dequant straight into the round images (no scratch write + reread) would remove most of the DDR traffic.
-- PM: 64 B free. A hand asm dequant must replace C code of the same size.
+- PM: 1504 B free (step 4a). More: compact bundles in the other straight-line leaves (`attn_exp`, `attn_mm`).
 - Odd KV_HEADS (pad chunks) and HAS_GATE = 0 are not tested on HW. No chain test with an MX cache writer.
 - MX x MX QK / PV: not built. Feasibility, measured steps, design and the remaining steps: section MX QK / PV.
 
@@ -225,3 +232,12 @@ Blocker (reported, not solved): L1 of a core at ROWS_Q 64: q MX 18 + y 64 + P 16
 + one MX K block (16.5 KiB, `vldb mxi_za` loads only from L1) = about 126 of 128 KiB. No room for the MX V block and
 the bf16 V^T tile of the V dequant in L1.
 ROWS_Q 32 frees L1 but needs a rewrite of all asm leaves (attn_asm, fin_asm, exp). This needs a lead / user decision.
+
+## 4c (2026-11-27): MX36 gate input
+
+- The gate rows come from the MX36 qkv (`dqmm_mxint8` x36 output); the kernel decodes them to bf16 (identity MX
+  MMAC). Rule: a bf16 MMAC overwrites the MX staging matrix, so the kernel restages the identity before each MX
+  decode that follows bf16 MMACs. The identity is made with vector zero stores.
+- Test (verified 2026-11-27, HW run): 26 cases PASS. PM 14944 B. Chain with `qk_norm_rope_mxint8` (MX36 qkv in)
+  at L64: cos 0.9999498, 252 us.
+- Engine A/B (ED synth, attention layer): L512 2.084 vs 2.076 ms, L2048 8.22 vs 8.25 ms. Neutral; KEEP.

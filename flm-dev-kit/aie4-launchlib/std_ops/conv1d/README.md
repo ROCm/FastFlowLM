@@ -97,10 +97,10 @@ the same as before the change (the same y bits on normal data).
 ## Run
 
 ```
-make -C conv1d package     # build/pkg/conv1d/
-make -C conv1d test        # the test on the NPU; ARGS="--L 1,37,256,37o --calls 100"
-make -C conv1d trace       # build/trace/conv1d/studio.html, summary.txt, funcs.txt (one call, 256 rows)
-make -C conv1d dataflow    # build/trace/conv1d/dataflow.html (no run)
+make -C conv1d/bf16 package     # build/pkg/conv1d/
+make -C conv1d/bf16 test        # the test on the NPU; ARGS="--L 1,37,256,37o --calls 100"
+make -C conv1d/bf16 trace       # build/trace/conv1d/studio.html, summary.txt, funcs.txt (one call, 256 rows)
+make -C conv1d/bf16 dataflow    # build/trace/conv1d/dataflow.html (no run)
 PEANO_BIN=<peano>/bin python3 kernel/asm/gen_conv_asm.py kernel/asm/cv_conv2.s   # only after a change of the asm loop
 ```
 

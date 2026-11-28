@@ -53,7 +53,7 @@ attn_prefill_row`; history: NOTES.md section 2):
   reciprocal a value), 2 chunks a core.
 - The rounds of a column are in at most 6 classes (rounds in a row, by L only; a shim BD with a repeat count each). A
   round reads the key blocks up to the key of the last token of its class (`class_blocks`), a multiple of 2 blocks.
-- Not as the report (`../redesign/attention/REPORT.md` 2.4): K and V^T are not resident in the mem tile, and there is
+- Not as the report (`../../redesign/attention/REPORT.md` 2.4): K and V^T are not resident in the mem tile, and there is
   no state store for long context: a core keeps its 64 q rows over all key blocks of its round, and each round reads K
   and V^T from DDR (measured: the rounds are core bound, the streams keep up).
 
@@ -117,10 +117,10 @@ Buffers of a call (`attn_prefill_row::metadata(L, kv_rows, gate_stride, hdr, q, 
 | scratch | `scratch_elems(kv_rows / 64)` bf16: the op writes V^T there and reads it back (the size of the V cache + 3 blocks) |
 | out | [L8][Q_HEADS][256] bf16 (rows >= L: garbage) |
 
-Build and test: `make -C attn_prefill test` (the row test and the chain `qk_norm_rope -> attn_prefill_row`). One shape:
+Build and test: `make -C attn_prefill/bf16 test` (the row test and the chain `qk_norm_rope -> attn_prefill_row`). One shape:
 `build/test_attn_prefill_row.exe --package build/pkg --prefill 256@1000 --calls 100 --reps 3`. Long context:
 `--prefill 256@30000 --calls 10` (the table of NOTES.md section 3: pos + L 4096 .. 32768). Adversarial scores: `--prefill
-64@4000a`. No chain: `--chain 0`. Trace: `make -C attn_prefill trace TRACE_PROGRAM=attn_prefill_row`, then `make dataflow
+64@4000a`. No chain: `--chain 0`. Trace: `make -C attn_prefill/bf16 trace TRACE_PROGRAM=attn_prefill_row`, then `make dataflow
 TRACE_PROGRAM=attn_prefill_row`. Engine use: NOTES.md section 8.
 
 ### attn_prefill_row: the kernel leaves (verified on one core, `bench_row/`, 2026-11-11)
@@ -212,7 +212,7 @@ BDW_LEN grows to 2 + 4 KV_HEADS words. The test makes its CPU reference from
 the config's numbers. Its chain runs qk_norm_rope and attn with the 35B
 numbers, so the Makefile gives them (TEST_OPS) only with the default config:
 
-    make -C attn_prefill test CONFIG=/abs/qwen3_5vl_npu/config/attn_prefill.toml OP_BLD=/abs/bld \
+    make -C attn_prefill/bf16 test CONFIG=/abs/qwen3_5vl_npu/config/attn_prefill.toml OP_BLD=/abs/bld \
         ARGS="--prefill 256@0,1024@0,64@16384 --max-l 16640"
 
 ## Sequence
@@ -238,10 +238,10 @@ written in whole groups of 8 rows, so their buffers must have L rounded up to 8
 
 ## Run
 
-    make -C attn_prefill test                      # all shapes below + the chain; rel L2 and us/call
-    make -C attn_prefill test ARGS="--prefill 256@30000 --rows 24 --reps 1"
-    make -C attn_prefill trace                     # 256 tokens at pos 1000, column 0: build/trace/attn_prefill/{summary,funcs}.txt
-    make -C attn_prefill dataflow
+    make -C attn_prefill/bf16 test                      # all shapes below + the chain; rel L2 and us/call
+    make -C attn_prefill/bf16 test ARGS="--prefill 256@30000 --rows 24 --reps 1"
+    make -C attn_prefill/bf16 trace                     # 256 tokens at pos 1000, column 0: build/trace/attn_prefill/{summary,funcs}.txt
+    make -C attn_prefill/bf16 dataflow
 
 The default shapes are the edges (L = 1, 7, 8, 9, 37, 64, 100, 128, 130, 256, 1024; pos 0 .. 4032 with a first
 block that ends inside the chunk). Each call is checked on `--rows` tokens (first, last, block edges, spread).

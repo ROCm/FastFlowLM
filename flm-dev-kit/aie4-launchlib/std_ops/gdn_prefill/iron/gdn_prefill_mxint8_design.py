@@ -1,5 +1,5 @@
 #
-# gdn_prefill_mxint8/iron/gdn_prefill_mxint8_design.py -- the gated delta rule over L tokens on the 12 cores of npu3.
+# gdn_prefill/mxint8/iron/gdn_prefill_mxint8_design.py -- the gated delta rule over L tokens on the 12 cores of npu3.
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
@@ -11,13 +11,13 @@
   python3 gdn_prefill_mxint8_design.py [--config PATH] --trace-size N  the `make trace` build: no launch routes, the
                                                                 trace units, one call of TRACE_L tokens
 
-The config (default gdn_prefill_mxint8/config.toml) has the model numbers: D,
+The config (default gdn_prefill/mxint8/config.toml) has the model numbers: D,
 V_HEADS, QK_HEADS, DK, DV, L2_EPS, CHUNK. This file adds the design numbers. The
 kernel (kernel/gdn_prefill_mxint8.cc) and the host (host/gdn_prefill_mxint8_seq.hpp)
 include gdn_prefill_mxint8_params.hpp. Do not write its numbers again in C++.
 
 One program, for every L >= 1: the tokens go in chunks of CHUNK = 32 (the matrix products on the MMAC; a last
-chunk of fewer tokens has null tokens). The token-serial program that served L < 16 is in ../../deprecated/gdn_prefill_mxint8
+chunk of fewer tokens has null tokens). The token-serial program that served L < 16 is in deprecated/gdn_prefill_mxint8 (removed in 01b1d046a, git history)
 (2026-11-12).
 
 For each v head h and token t (q, k l2-normed, q also times Q_SCALE):
@@ -502,7 +502,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", metavar="PATH",
                     default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "config.toml"),
-                    help="the model config (TOML); default gdn_prefill_mxint8/config.toml")
+                    help="the model config (TOML); default gdn_prefill/mxint8/config.toml")
     ap.add_argument("--header", metavar="PATH", help="write gdn_prefill_mxint8_params.hpp to PATH, not the design")
     ap.add_argument("--trace-size", type=int, default=0, help="trace buffer bytes (make trace); 0: no trace")
     args = ap.parse_args()

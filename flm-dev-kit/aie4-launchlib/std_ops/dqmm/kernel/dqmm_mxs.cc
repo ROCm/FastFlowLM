@@ -25,64 +25,6 @@ namespace {
 
 #include "dqmm_mx_cvt.hpp"
 
-// The sigmoid as dqmm: e = 2^(-|g| log2 e), r = 1 / (1 + e) by one Newton step (rel err 0.35 %, below MX int8; -10 % GLU time) from a linear guess.
-constexpr float NEG_LOG2E = -1.4426950408889634f, RCP_C0 = 24.0f / 17.0f, RCP_C1 = 8.0f / 17.0f;
-constexpr int RCP_STEPS = 1, GLU_HALF = N_TILE / 2, GLU_ROWS = 4;
-
-/// In place: y [row][g 32 | u 32] bf16 -> MX36 rows [h36][h36] of 72 B (row r ends at 72 (r + 1), before row r + 1 at 128 (r + 1)).
-__attribute__((noinline)) void glu_rows(bf16 *y) {
-  v64mxint8_ebs32_unaligned *out = (v64mxint8_ebs32_unaligned *)y;
-  fifo_state_t fs;
-  fifo_st_reset(fs);
-  using vf = aie::vector<float, GLU_HALF>;
-  const vf two = aie::broadcast<float, GLU_HALF>(2.0f);
-  const vf c0 = aie::broadcast<float, GLU_HALF>(RCP_C0);
-  const vf k_neg = aie::broadcast<float, GLU_HALF>(NEG_LOG2E);
-  const vf k_pos = aie::broadcast<float, GLU_HALF>(-NEG_LOG2E);
-#pragma clang loop min_iteration_count(L_BLOCK / GLU_ROWS)
-  for (int r0 = 0; r0 < L_BLOCK; r0 += GLU_ROWS) {
-    vf gf[GLU_ROWS], e[GLU_ROWS], d[GLU_ROWS], rv[GLU_ROWS];
-    aie::vector<bf16, GLU_HALF> u[GLU_ROWS];
-#pragma unroll
-    for (int i = 0; i < GLU_ROWS; i++) {
-      aie::vector<bf16, N_TILE> row = aie::load_v<N_TILE>(y + (r0 + i) * N_TILE);
-      aie::accum<accfloat, GLU_HALF> ga;
-      ga.from_vector(row.extract<GLU_HALF>(0));
-      gf[i] = ga.to_vector<float>();
-      u[i] = row.extract<GLU_HALF>(1);
-    }
-#pragma unroll
-    for (int i = 0; i < GLU_ROWS; i++)
-      e[i] = aie::exp2<float>(aie::min(aie::mul(gf[i], k_neg).to_vector<float>(), aie::mul(gf[i], k_pos).to_vector<float>()));
-#pragma unroll
-    for (int i = 0; i < GLU_ROWS; i++) {
-      d[i] = aie::add(e[i], 1.0f);
-      aie::accum<accfloat, GLU_HALF> ra(c0);
-      rv[i] = aie::msc(ra, d[i], RCP_C1).to_vector<float>();
-    }
-#pragma unroll
-    for (int it = 0; it < RCP_STEPS; it++) {
-#pragma unroll
-      for (int i = 0; i < GLU_ROWS; i++) {
-        aie::accum<accfloat, GLU_HALF> t(two);
-        vf tv = aie::msc(t, d[i], rv[i]).to_vector<float>();
-        rv[i] = aie::mul(rv[i], tv).to_vector<float>();
-      }
-    }
-#pragma unroll
-    for (int i = 0; i < GLU_ROWS; i++) {
-      vf er = aie::mul(e[i], rv[i]).to_vector<float>();
-      vf sig = aie::select(rv[i], er, aie::lt(gf[i], 0.0f));
-      aie::vector<bf16, GLU_HALF> s = aie::mul(gf[i], sig).to_vector<bf16>();
-      const aie::vector<bf16, GLU_HALF> h = aie::mul(s, u[i]).to_vector<bf16>();
-      aie::accum<accfloat, N_TILE> hh;
-      hh.from_vector(aie::concat(h, h));
-      fifo_st_push_conv_v64mxint8_ebs32(out, hh.to_native(), fs);
-    }
-  }
-  fifo_st_flush(out, fs);
-}
-
 /// In place: y [row][64] bf16 -> MX36 rows of 72 B (row r ends at 72 (r + 1), before row r + 1 at 128 (r + 1)).
 __attribute__((noinline)) void mx_rows(bf16 *y) {
   v64mxint8_ebs32_unaligned *out = (v64mxint8_ebs32_unaligned *)y;
@@ -114,18 +56,21 @@ extern "C" __attribute__((optnone, noinline)) void zero_int32(int32_t *p, int32_
     p[i] = 0;
 }
 
-/// The picker matrix of chunk_scales (one time).
-extern "C" __attribute__((optnone, noinline)) void make_pick(bf16 *pick) {
+/// The picker rows of mx_scales in the order of use: row t = ((h 4 + s) 2 + g) 2 + c picks lane 16 h + 8 c + 2 s + g.
+/// Vector zero, then one scalar a row (the optnone scalar form took 43.6k cycles at each core start).
+extern "C" __attribute__((noinline)) void make_pick(bf16 *pick) {
   for (int t = 0; t < PICK_LANES; t++)
-    for (int i = 0; i < PICK_LANES; i++)
-      pick[PICK_LANES * t + i] = i == t ? bf16(PICK_SCALE) : bf16(0.0f);
+    aie::store_v(pick + PICK_LANES * t, aie::zeros<bf16, PICK_LANES>());
+  for (int t = 0; t < PICK_LANES; t++)
+    pick[PICK_LANES * t + 16 * (t >> 4) + 8 * (t & 1) + 2 * ((t >> 2) & 3) + ((t >> 1) & 1)] = bf16(PICK_SCALE);
 }
 
-/// One panel. RTP word 0: fill | lb << RTP_LB_SHIFT | glu << RTP_GLU_SHIFT | K chunks << RTP_KC_SHIFT; word 1: panels of the call.
+/// One panel. RTP word 0: fill | lb << RTP_LB_SHIFT | glu << RTP_GLU_SHIFT | K chunks << RTP_KC_SHIFT |
+/// bf16 y << RTP_YBF_SHIFT; word 1: panels of the call.
 extern "C" void dqmm_mxs_panel(int32_t *rtp, int8_t *qx0, int8_t *qx1, int8_t *w0, int8_t *w1, uint8 *o0, uint8 *o1, bf16 *y,
                                uint8 *scale, bf16 *pick, int32_t *pp, int32_t qx_prod, int32_t qx_cons, int32_t w_prod,
                                int32_t w_cons, int32_t o_prod, int32_t o_cons, int32_t y_prod, int32_t y_cons, int32_t go) {
-  static int left, fill, lb, glu, kc;
+  static int left, fill, lb, glu, kc, ybf;
   static bool hold_o; // an odd fill: the call keeps one unit of `o free` (the ring restarts at slot fill & 1 each panel)
   while (left == 0) {
     acquire_greater_equal(rtp, go, 1);
@@ -133,7 +78,8 @@ extern "C" void dqmm_mxs_panel(int32_t *rtp, int8_t *qx0, int8_t *qx1, int8_t *w
     fill = word & ((1 << RTP_FILL_BITS) - 1);
     lb = (word >> RTP_LB_SHIFT) & 7;
     glu = (word >> RTP_GLU_SHIFT) & 1;
-    kc = (unsigned)word >> RTP_KC_SHIFT;
+    kc = (word >> RTP_KC_SHIFT) & 63;
+    ybf = (word >> RTP_YBF_SHIFT) & 1;
     left = panels;
     hold_o = (fill & 1) != 0;
     if (left > 0 && hold_o)
@@ -170,8 +116,8 @@ extern "C" void dqmm_mxs_panel(int32_t *rtp, int8_t *qx0, int8_t *qx1, int8_t *w
       pw ^= 1;
     }
     if (glu)
-      glu_rows(y);
-    else
+      mx_glus(y, GLU_TBL.v, L_BLOCK); // in place: row r ends at 72 (r + 1), before row r + 1 at 128 (r + 1)
+    else if (!ybf) // bf16 y: the leaf rows go out as they are
       mx_rows(y);
     release(y, y_cons, 1);
   }

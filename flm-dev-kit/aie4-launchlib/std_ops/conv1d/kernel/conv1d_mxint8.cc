@@ -15,7 +15,7 @@
 // pp[PP_IDX_RING] is the x ring slot of the next x row. pp[PP_IDX_ID] != 0: the identity bytes are built.
 // The numbers come from conv1d_mxint8_params.hpp.
 //
-// Two rows are done in each step of the row loop, as three short loops over the 2 rows (the fp32 rows stay in L1
+// Four rows are done in each step of the row loop, as three short loops over the 4 rows (the fp32 rows stay in L1
 // between the loops; the same operations as conv1d, the last two loops of conv1d are one loop here):
 //
 //   s  = sum_k w_k x_k                        cv_conv2 (asm)
@@ -25,7 +25,7 @@
 //                                             loop makes the x rows of the step after next bf16 in xb
 //
 // y is fp32 into the MXINT8 conversion (no bf16 step). ACT_NONE runs cv_conv2 and cvt_deq_put (y = MX(s), the same
-// deq of the next x rows). The arguments of each step are in a table of XB / 2 entries, built during the header wait.
+// deq of the next x rows). The arguments of each step are in a table of XB / 4 entries, built during the header wait.
 //
 //===----------------------------------------------------------------------===//
 
@@ -62,7 +62,7 @@ struct ConvArgs {
 /// same result (same y hash on HW). Peano's loop was 13 cycles a trip.
 extern "C" void cv_conv2(const ConvArgs *a, int32_t n);
 static_assert(W_MIN / VEC >= 12, "cv_conv2 has a prologue and an epilogue of about 3 trips");
-static_assert(STEP_ROWS == 2, "rows2 and the y slots: 2 rows a step");
+static_assert(STEP_ROWS == 4, "step4 and the rows of s, d: 4 rows a step");
 
 /// s = the conv of 1 row (rows x0..x3), fp32.
 __attribute__((noinline)) void pass_conv1(float *restrict s, const bf16 *restrict x0, const bf16 *restrict x1,
@@ -112,7 +112,7 @@ extern "C" void rcy_deq_put(const float *s, const float *d, int32_t nq, const in
 extern "C" void cvt_deq_put(const float *s, const float *d, int32_t nq, const int8_t *xs, bf16 *xd);
 constexpr auto put_deq = ACT == ACT_SILU ? rcy_deq_put : cvt_deq_put;
 static_assert(W_MIN / 128 >= 2, "rcy_deq_put: lc = nq - 1");
-static_assert(XB % 2 == 0 && STATE_ROWS % 2 == 1, "rows2: the xb rows t + 5, t + 6 (+ 1) never wrap");
+static_assert(XB % 4 == 0 && (STATE_ROWS + 1) % 4 == 0, "step4: the xb rows of x rows t + 4 .. t + 7 never wrap");
 static_assert(W_MIN / VEC >= 6, "rcy_put has a prologue and an epilogue of 5 vectors");
 
 /// y = MX(s), n vectors, on the output stream (ACT_NONE).
@@ -172,8 +172,17 @@ __attribute__((noinline)) void deq_row(bf16 *restrict y, const int8_t *restrict 
 /// n 32-bit words from p (4 B aligned) on the output stream.
 __attribute__((noinline)) static void put_words(const int32_t *p, int n) {
   int i = 0;
+  for (; i + 64 <= n; i += 64) { // 4 loads ahead of 4 puts: the load latency does not set the trip
+    const v16int32 a = aie::load_unaligned_v<16>(p + i), b = aie::load_unaligned_v<16>(p + i + 16);
+    const v16int32 c = aie::load_unaligned_v<16>(p + i + 32), d = aie::load_unaligned_v<16>(p + i + 48);
+    put_ms(a, 0), put_ms(b, 0), put_ms(c, 0), put_ms(d, 0);
+  }
   for (; i + 16 <= n; i += 16)
     put_ms((v16int32)aie::load_unaligned_v<16>(p + i), 0);
+  for (; i + 4 <= n; i += 4) {
+    const int a = p[i], b = p[i + 1], c = p[i + 2], d = p[i + 3];
+    put_ms(a, 0), put_ms(b, 0), put_ms(c, 0), put_ms(d, 0);
+  }
   for (; i < n; i++)
     put_ms(p[i], 0);
 }
@@ -193,7 +202,7 @@ struct Rows {
   int W;
   int xs; // bytes of a x ring slot (W / 128 units of 144 B)
 
-  /// Input row i of this launch (0 is the first state row) in xb. Rows back to back; + 1: the pair of rows2 never wraps.
+  /// Input row i of this launch (0 is the first state row) in xb. Rows back to back; + 1: the 4 deq rows of step4 never wrap.
   bf16 *x(int i) const { return xb + (unsigned)(i + 1) % XB * W; }
 
   /// The x ring slot of x row t of this launch.
@@ -207,74 +216,43 @@ void take_row(const Rows &rows, int t) {
   release(rows.ring, rows.lk.x_prod, 1);
 }
 
-/// The y row of s, d on the output stream. If t < L, the x row t goes into xb in the same loop (silu: rcy_deq_put).
-void out_row(const Rows &rows, const float *s, const float *d, int t, int L) {
-  const int n = rows.W / VEC;
-  if (t < L) {
-    acquire_greater_equal(rows.ring, rows.lk.x_cons, 1);
-    put_deq(s, d, n / 4, rows.slot(t), rows.x(t + STATE_ROWS));
-    release(rows.ring, rows.lk.x_prod, 1);
-  } else if constexpr (ACT == ACT_SILU) {
-    rcy_put(s, d, n);
-  } else {
-    pass_cvt_mx(s, n);
-  }
-}
-
-/// A step of the row loop at t = 2 k (mod XB): the cv_conv2 arguments, the ring slots of x rows t + 2, t + 3, the xb
-/// row of x row t + 2 and pair = the 2 slots are back to back (one rcy_deq_put). Built one time a launch.
+/// A step of the row loop at t = 4 j (mod XB): the cv_conv2 arguments of rows t, t + 1 and rows t + 2, t + 3, the
+/// ring slot and the xb row of x row t + 4, and n1 = the x rows from t + 4 before the ring wraps to slot 0.
 struct Step {
-  ConvArgs a;
-  const int8_t *xs0, *xs1;
+  ConvArgs a[2];
+  const int8_t *xs;
   bf16 *xd;
-  bool pair;
+  int n1;
 };
-static_assert(RING == XB, "one step table of XB / 2 steps covers the ring and xb");
+static_assert(RING == XB, "one step table of XB / 4 steps covers the ring and xb");
 
-/// The rows t and t + 1 (their x rows are in xb); the x rows t + 2 and t + 3 go into xb (t + 3 < L).
-__attribute__((always_inline)) inline void steps2(const Rows &rows, const Step &st) {
-  const int n = rows.W / VEC;
-  cv_conv2(&st.a, n);
-  if constexpr (ACT == ACT_SILU)
-    pass_d(rows.d, rows.s, 2 * n);
-  if (st.pair) {
-    acquire_greater_equal(rows.ring, rows.lk.x_cons, 2);
-    put_deq(rows.s, rows.d, n / 2, st.xs0, st.xd);
-    release(rows.ring, rows.lk.x_prod, 2);
-    return;
+/// The m rows from t (their x rows are in xb); the k x rows t + 4 .. t + 3 + k go into xb in the output loop (k <= m).
+__attribute__((always_inline)) inline void step4(const Rows &rows, const Step &st, const bf16 *w, int m, int k) {
+  const int n = rows.W / VEC, W = rows.W;
+  if (m >= 2)
+    cv_conv2(&st.a[0], n);
+  if (m == 4)
+    cv_conv2(&st.a[1], n);
+  else if (m & 1) {
+    const ConvArgs &a = st.a[m / 2];
+    pass_conv1(a.s0, a.x0, a.x1, a.x2, a.x3, w, n);
   }
-  acquire_greater_equal(rows.ring, rows.lk.x_cons, 1);
-  put_deq(rows.s, rows.d, n / 4, st.xs0, st.xd);
-  release(rows.ring, rows.lk.x_prod, 1);
-  acquire_greater_equal(rows.ring, rows.lk.x_cons, 1);
-  put_deq(rows.s + rows.W, rows.d + rows.W, n / 4, st.xs1, st.xd + rows.W);
-  release(rows.ring, rows.lk.x_prod, 1);
-}
-
-/// The rows t and t + 1 (their x rows are in xb); the x rows t + 2 and t + 3 go into xb.
-void rows2(const Rows &rows, const ConvArgs &args, int t, int L) {
-  const int n = rows.W / VEC;
-  cv_conv2(&args, n);
   if constexpr (ACT == ACT_SILU)
-    pass_d(rows.d, rows.s, 2 * n);
-  // One loop for both rows when x rows t + 2, t + 3 are in back-to-back ring slots (xb never wraps here).
-  if (t + 3 < L && (unsigned)(rows.pp[PP_IDX_RING] + t + 2) % RING != RING - 1) {
-    acquire_greater_equal(rows.ring, rows.lk.x_cons, 2);
-    put_deq(rows.s, rows.d, n / 2, rows.slot(t + 2), rows.x(t + 2 + STATE_ROWS));
-    release(rows.ring, rows.lk.x_prod, 2);
-    return;
+    pass_d(rows.d, rows.s, m * n);
+  if (k > 0) {
+    const int k1 = k < st.n1 ? k : st.n1;
+    acquire_greater_equal(rows.ring, rows.lk.x_cons, k);
+    put_deq(rows.s, rows.d, k1 * n / 4, st.xs, st.xd);
+    if (k > k1)
+      put_deq(rows.s + k1 * W, rows.d + k1 * W, (k - k1) * n / 4, rows.ring, st.xd + k1 * W);
+    release(rows.ring, rows.lk.x_prod, k);
   }
-  out_row(rows, rows.s, rows.d, t + 2, L);
-  out_row(rows, rows.s + rows.W, rows.d + rows.W, t + 3, L);
-}
-
-/// The last row t (its x row is in xb).
-void rows1(const Rows &rows, const bf16 *restrict w, int t, int L) {
-  const int n = rows.W / VEC;
-  pass_conv1(rows.s, rows.x(t), rows.x(t + 1), rows.x(t + 2), rows.x(t + 3), w, n);
-  if constexpr (ACT == ACT_SILU)
-    pass_d(rows.d, rows.s, n);
-  out_row(rows, rows.s, rows.d, L, L);
+  if (m > k) {
+    if constexpr (ACT == ACT_SILU)
+      rcy_put(rows.s + k * W, rows.d + k * W, (m - k) * n);
+    else
+      pass_cvt_mx(rows.s + k * W, (m - k) * n);
+  }
 }
 
 /// y = x for one row.
@@ -294,28 +272,30 @@ void conv_launch(const Rows &rows, const bf16 *restrict w, const bf16 *restrict 
   // The work that needs no input first: it hides in the wait for w and st.
   load_identity(ident, rows.pp[PP_IDX_ID] == 0);
   rows.pp[PP_IDX_ID] = 1;
-  Step steps[XB / 2];
-  for (int k = 0; k < XB / 2; k++) {
-    const int t = 2 * k;
-    steps[k] = {{rows.s, rows.s + rows.W, w, rows.x(t), rows.x(t + 1), rows.x(t + 2), rows.x(t + 3), rows.x(t + 4)},
-                rows.slot(t + 2), rows.slot(t + 3), rows.x(t + 2 + STATE_ROWS),
-                (unsigned)(rows.pp[PP_IDX_RING] + t + 2) % RING != RING - 1};
+  Step steps[XB / 4];
+  for (int j = 0; j < XB / 4; j++) {
+    const int t = 4 * j, r = (unsigned)(rows.pp[PP_IDX_RING] + t + 4) % RING;
+    steps[j] = {{{rows.s, rows.s + rows.W, w, rows.x(t), rows.x(t + 1), rows.x(t + 2), rows.x(t + 3), rows.x(t + 4)},
+                 {rows.s + 2 * rows.W, rows.s + 3 * rows.W, w, rows.x(t + 2), rows.x(t + 3), rows.x(t + 4),
+                  rows.x(t + 5), rows.x(t + 6)}},
+                rows.slot(t + 4), rows.x(t + 4 + STATE_ROWS), RING - r < 4 ? RING - r : 4};
   }
   acquire_greater_equal(lk.h_cons, 2); // w and st (one lock for 2 buffers: the id form)
   const int L = rtp[RTP_IDX_ROW_COUNT]; // written before the first BD push of this launch
   for (int j = 0; j < STATE_ROWS; j++)
     copy_row(rows.x(j), st + j * rows.W, rows.W / VEC);
 
-  // x row t goes into xb in the output loop of rows t - 2, t - 1 (out_row); rows 0 and 1 here.
-  for (int t = 0; t < 2 && t < L; t++)
+  // x row t + 4 goes into xb in the output loop of rows t .. t + 3 (step4); rows 0 .. 3 here.
+  for (int t = 0; t < 4 && t < L; t++)
     take_row(rows, t);
   int t = 0;
-  for (unsigned k = 0; t + 3 < L; t += 2, k = (k + 1) % (XB / 2))
-    steps2(rows, steps[k]);
-  for (; t + 1 < L; t += 2)
-    rows2(rows, steps[(unsigned)t / 2 % (XB / 2)].a, t, L);
-  if (t < L)
-    rows1(rows, w, t, L);
+  unsigned j = 0;
+  for (; t + 7 < L; t += 4, j = (j + 1) % (XB / 4))
+    step4(rows, steps[j], w, 4, 4);
+  for (; t < L; t += 4, j = (j + 1) % (XB / 4)) {
+    const int left = L - t;
+    step4(rows, steps[j], w, left < 4 ? left : 4, left > 4 ? left - 4 : 0);
+  }
 
   // The last STATE_ROWS rows of xb go out as the state of the next launch: 2 pieces of a unit (33 W / 128 words)
   // a row, words [0, unit) and [W / 2 - unit, W / 2) (they overlap: the shim BD writes the same bytes twice).

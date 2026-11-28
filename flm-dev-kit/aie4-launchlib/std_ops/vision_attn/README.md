@@ -85,10 +85,10 @@ rows also the core (about 930 cycles a (64 q rows, 64 keys) block; its MMAC work
 ## Run
 
 ```
-make -C vision_attn package        # build/pkg/vision_attn/ (the program vision_attn_row)
-make -C vision_attn test           # the test on the NPU: ARGS="--attn 256,1024 --calls 100 --rerun 1"
-make -C vision_attn trace          # build/trace/vision_attn_row/studio.html, summary.txt, funcs.txt (core 0 of column 0, one round, R = TRACE_R = 256)
-make -C vision_attn dataflow       # build/trace/vision_attn_row/dataflow.html (routes, locks; no run)
+make -C vision_attn/bf16 package        # build/pkg/vision_attn/ (the program vision_attn_row)
+make -C vision_attn/bf16 test           # the test on the NPU: ARGS="--attn 256,1024 --calls 100 --rerun 1"
+make -C vision_attn/bf16 trace          # build/trace/vision_attn_row/studio.html, summary.txt, funcs.txt (core 0 of column 0, one round, R = TRACE_R = 256)
+make -C vision_attn/bf16 dataflow       # build/trace/vision_attn_row/dataflow.html (routes, locks; no run)
 python3 kernel/asm_row/gen_attn_asm.py                       # writes kernel/asm_row/attn_asm.s again
 bash bench_row/build_bench.sh b1 1 1 256 256 bench_row/bench1.toml   # one-core plain-XRT bench of the row design in
                                    # bench_row/out/b1 (only its cold run is a valid test: bench_host.cpp)

@@ -153,15 +153,21 @@ public:
   /// Drop the calls of the last use (after wait()).
   void clear() {
     lists_.clear();
-    in_last_ = 0;
+    in_last_ = started_ = waited_ = 0;
     used_.clear();
   }
   /// Append a call of `app` (a dynamic app) on `buffers`. After build() only.
   void add(const npu_app &app, const std::vector<xrt::bo> &buffers);
+  /// Start the calls added since the last start; the host can add more while they run (a new xrt::runlist).
+  void start_part();
+  /// The calls added and not yet started.
+  size_t pending() const { return lists_.size() > started_ ? in_last_ : 0; }
+  /// Start the calls not yet started.
   void execute();
   void wait() {
     try {
-      lists_.back().wait();
+      for (; waited_ < lists_.size(); ++waited_)
+        lists_[waited_].wait();
     } catch (const std::exception &e) {
       detail::submit_log::get().fail("dynamic", e.what());
       throw;
@@ -175,6 +181,7 @@ private:
   npu_app_manager &manager_;
   std::vector<xrt::runlist> lists_;
   size_t in_last_ = 0; // runs in lists_.back()
+  size_t started_ = 0, waited_ = 0; // lists executed, lists waited for
   std::map<size_t, size_t> used_;               // [app]: runs taken this use
   std::map<size_t, std::deque<xrt::run>> runs_; // [app]: made on first need, kept
 };
@@ -414,7 +421,7 @@ inline void npu_dynamic_list::add(const npu_app &app, const std::vector<xrt::bo>
     runs.emplace_back(manager_.kernels_[manager_.apps_[index].dynamic_kernel]);
   xrt::run &run = runs[used++];
   manager_.set_buffers(run, buffers);
-  if (lists_.empty() || in_last_ == manager_.max_runs_) {
+  if (lists_.size() == started_ || in_last_ == manager_.max_runs_) {
     lists_.emplace_back(manager_.context_);
     in_last_ = 0;
   }
@@ -429,11 +436,19 @@ inline void npu_dynamic_list::execute() {
   for (const auto &[app, used] : used_)
     runs += used;
   detail::submit_log::get().execute("dynamic", runs);
-  for (size_t index = 0; index + 1 < lists_.size(); ++index) {
-    lists_[index].execute();
-    lists_[index].wait();
+  start_part();
+}
+
+inline void npu_dynamic_list::start_part() {
+  if (lists_.size() == started_)
+    return;
+  // several lists of a part run in order: each waits for the one before it
+  for (; started_ + 1 < lists_.size(); ++started_) {
+    lists_[started_].execute();
+    lists_[started_].wait();
+    waited_ = started_ + 1;
   }
-  lists_.back().execute();
+  lists_[started_++].execute();
 }
 
 } // namespace npu_utils

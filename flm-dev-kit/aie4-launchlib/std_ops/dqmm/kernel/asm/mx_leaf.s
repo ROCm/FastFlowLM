@@ -13,12 +13,13 @@ mx_leaf:
 	mov	r26, r8
 	mov	r27, r9
 	mov	r20, r0
+	mov	r21, r3
 	movx	r8, #776
 	movx	r9, #776
 	movx	r24, #0
 	movx	r25, #0
 	add	r8, r8, r1
-	jnz	r1, #.Lnoload
+	jz	r2, #.Lnoload
 	nop
 	nop
 	nop
@@ -559,6 +560,8 @@ mx_leaf:
 	vldb.pop.ebs8	mxi_za[i1], [p0, lf0, r24]
 	nop
 	nop
+	jz	r21, #.Lnostore
+	nop
 	nop
 	nop
 	nop
@@ -693,6 +696,8 @@ mx_leaf:
 	vst	cmbl30, [p2], #0x100
 	vst	cmbh31, [p2, #0x80]
 	vst	cmbl31, [p2], #0x100
+.Lnostore:
+	nop
 	ret	lr
 	nop
 	nop

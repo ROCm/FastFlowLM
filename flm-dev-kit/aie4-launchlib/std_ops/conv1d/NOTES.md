@@ -1,7 +1,7 @@
 # conv1d: notes
 
 > STATE 2026-11-14 (step 9 check): 1 program, `conv1d`. `make test` 23 PASS, 0 timeouts. Final speed: L 1 12.0, L 2048 663.5, L 65536 20008 us (101 GB/s at L 2048, 95 % of model;
-> [../BENCHMARK_2026-11-14.md](../BENCHMARK_2026-11-14.md)). Small-L calls are about 0.3 us slower than on 2026-11-12 (`fill_idle`). Overview: [../HANDOVER.md](../HANDOVER.md).
+> [../../BENCHMARK_2026-11-14.md](../../BENCHMARK_2026-11-14.md)). Small-L calls are about 0.3 us slower than on 2026-11-12 (`fill_idle`). Overview: [../../HANDOVER.md](../../HANDOVER.md).
 > Checked 2026-11-23 (git log, code grep): all ops run on uC 0 since commit `b3be78ff9` (2026-11-18). The speeds below are from before it unless a row says "single uC".
 
 The op is the causal depthwise conv1d + SiLU of the linear (Gated DeltaNet) layers in prefill:
@@ -39,7 +39,7 @@ The decode path does not use this op: `gdn_decode` does the decode conv itself.
 | 2026-11-11 | `rerun` | dataflow + kernel: no w BD. w comes as the first 4 rows of the ring of a core in each launch; the kernel copies it. RTP words first, no RTP lock. | L 1 17.0 -> 11.4; L 36 27.6 -> 23.8; L 256 97.0-100.1 -> 91.3-95.1; L 2048 662-689 -> 653-680 us. Same y hashes. | a rerun call does not reset and reload the cores (about 6 us) |
 | 2026-11-12 | no limit on L (user rule) | sequence: the rows of the x and y BDs are the D3 dimension (`{n, 1, 1, W}`, step D). D3 has no size field: the BD ends at its 32-bit buffer length. Before: the rows were D2 with a 12-bit wrap, so `MAX_ROWS` = 4095 (design constant) and `sequence()` threw above. `MAX_ROWS` is gone from the design and the params header. Kernel, dataflow, program unchanged. | L 4095 / 4096 / 4097 / 8192 / 16384 / 65536 PASS (state bit-exact): 1304 / 1270 / 1264 / 2478 / 4916 / 19614 us (103 .. 109.5 GB/s). L <= 2048 unchanged within the noise (the y bits of the old build were not compared again: the CPU reference and the bit-exact state hold in all 23 cases). | D3 counts rows with the buffer length; no pass is needed |
 | 2026-11-12 | `ACTIVATION` in the config | design + kernel: key `ACTIVATION` ("silu" or "none") gives `ACT` in the params header; the kernel uses `if constexpr` (no RTP word, no branch at run time, the loops of the other function are not in the object). `none`: `pass_cvt` (y = bf16(s)) after the conv. Kernel symbol `conv1d_silu` is now `conv1d_core`. Tests follow `ACT` (CPU reference, fp64 reference). | silu: same y hash at all 6 L tried (1, 37, 37o, 256, 256o, 2048) and 22 of 22 cases PASS; time unchanged. none: all 22 L (1 .. 65536) PASS, y bit-exact against the fp32 CPU sum (rel cpu 0), state exact; L 1 11.2, L 256 91, L 2048 652, L 65536 19878 us. PM image: silu 6068 B, none 5236 B. | one binary per function needs no run time branch; the user chose the config over an RTP word |
-| 2026-11-14 | final benchmark after `fill_idle` | no code change. One method for all ops: 1 cold + 100 reruns, 3 rounds, load 0.4 to 1.5 (`../BENCHMARK_2026-11-14.md`) | L 1 11.7 -> 12.0; L 256 90.3 -> 91.7; L 2048 641.8 -> 663.5; L 65536 19614 -> 20008. Unit: us a call. | `fill_idle`: +0.6 us at L 1 (conv1d uses all 3 columns); the rest is noise |
+| 2026-11-14 | final benchmark after `fill_idle` | no code change. One method for all ops: 1 cold + 100 reruns, 3 rounds, load 0.4 to 1.5 (`../../BENCHMARK_2026-11-14.md`) | L 1 11.7 -> 12.0; L 256 90.3 -> 91.7; L 2048 641.8 -> 663.5; L 65536 19614 -> 20008. Unit: us a call. | `fill_idle`: +0.6 us at L 1 (conv1d uses all 3 columns); the rest is noise |
 | 2026-11-18 | `BdBatch` (decode fixed time) | sequence only, one `emit()` a column: the RTP words and the BD words of the column are one uC DMA chain (DES_SYNC); the pushes without a token are DMA copies to the queue registers, one chain per push rank, each rank starts with a WRITE_32; the token pushes last. The BD of the largest buffer arg stays a plain `npu_dma_memcpy_nd` (the ELF arg count = largest plain arg + 1). Single uC. | A/B vs HEAD, same hashes (L 1 y 038f14d3fc6987e7, L 2048 a0a9fc84b5df34b5): L 1 rerun 20.6 -> 14.5 (3 rounds), warm 25.4 -> 18.9; L 2048 rerun 657.1 -> 651.5 (4 rounds, new first), warm 657.8 -> 653.7. One `emit()` for all 3 columns: L 1 rerun 13.8, but L 2048 +5..+10 us in 8 rounds (both orders): column 0 starts late. | each BD as its own DES_SYNC costs 0.12-0.15 us more than in one chain; each push as Write32 about 0.03 us more than a copy in a chain |
 
 Fault found on the way (2026-11-09): with `t = min(mac(...), cap); e = exp2(t)` Peano put the `vmin_ge` and the `vexp2`
@@ -49,7 +49,7 @@ must not feed a `vexp2.fp32` in the next bundle (gap >= 2). A `vmac.f` -> `vexp2
 ## 3. Speed today
 
 <!-- bench-2026-11-14 -->
-Final benchmark 2026-11-14 (after the `fill_idle` fix of the launch library; load 0.4 to 1.5; 1 cold call + 100 reruns, median of 5 runs, median of 3 rounds; logs on the test host (not in git); every case, the method and the model in `../BENCHMARK_2026-11-14.md`). This table replaces the numbers of 2026-11-12. `% of model` = model time / measured time. `change` = against the value of 2026-11-12 (the table below).
+Final benchmark 2026-11-14 (after the `fill_idle` fix of the launch library; load 0.4 to 1.5; 1 cold call + 100 reruns, median of 5 runs, median of 3 rounds; logs on the test host (not in git); every case, the method and the model in `../../BENCHMARK_2026-11-14.md`). This table replaces the numbers of 2026-11-12. `% of model` = model time / measured time. `change` = against the value of 2026-11-12 (the table below).
 
 | case | warm us | rerun us | min | GB/s | % of model | 11-12 | change |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -86,7 +86,7 @@ can be 3 % slower than on a quiet machine).
 | 65536 | 19614 (19608 in a probe) | 109.5 | - | - | 19660 | 100 |
 
 The time fits T = 17 us + 0.299 us x L from L 4096 up (the slope of L 16384 to 65536 is 0.2995 us a row). A pass or a BD
-split would show as a step: there is none. The floor at long L is the model of `../redesign/rowops/REPORT.md` section 2 scaled
+split would show as a step: there is none. The floor at long L is the model of `../../redesign/rowops/REPORT.md` section 2 scaled
 with L (`model`, not measured again).
 Numerics: y rel L2 6.5e-4 .. 8.7e-4 against the bf16 CPU reference, cosine 0.9999986 against fp64, state bit-exact in every
 case (L 1 .. 65536). The y bits were those of the first version on normal data (same hash, 2026-11-10). Where |s| > 44 the
@@ -159,7 +159,7 @@ far tail differs (below 3.5e-18).
   sequence change. A stale exe made a host-only diagnostic look valid one time.
 - Build trap: after you add `-g`, remove the cached kernel object, or the old object is linked.
 - `cv_conv2` needs 12 or more vectors a core (`static_assert`). It saves p6, p7, r8. Stack 128 B.
-- Platform fault (CAUSE FOUND AND FIXED 2026-11-14: a uC with no work in a call of a runlist; the launch library now gives every kernel work on every uC; see `../rms_add/NOTES.md` section 7. The old record follows): on 2026-11-11 one test of this op failed (`ERT_CMD_STATE_TIMEOUT`, `UC_CRITICAL_ERROR` in a rerun
+- Platform fault (CAUSE FOUND AND FIXED 2026-11-14: a uC with no work in a call of a runlist; the launch library now gives every kernel work on every uC; see `../../rms_add/bf16/NOTES.md` section 7. The old record follows): on 2026-11-11 one test of this op failed (`ERT_CMD_STATE_TIMEOUT`, `UC_CRITICAL_ERROR` in a rerun
   kernel) while 7 job chains used the NPU. The same code passed `make test` 3 times and 20 cold starts before it.
 - The y of the last row has one guard row after it in the test (poisoned 0xff): an out of range write is an error. No pad rows
   are read or written: the rows read and written are exactly L.
@@ -176,9 +176,9 @@ far tail differs (below 3.5e-18).
 ## 9. How to build, test, trace; where the detail is
 
 ```
-make -C conv1d package | test     # ARGS="--L 1,37,256,37o --calls 100 --rerun 0|1"; `o` = an L with outliers; the default list has L 1 .. 65536 (90 s)
-make -C conv1d test CONFIG=$PWD/conv1d/config_none.toml OP_BLD=$PWD/conv1d/build/none   # the ACTIVATION none build (test both after a kernel change)
-make -C conv1d trace | dataflow   # one call of 256 rows, column 0
+make -C conv1d/bf16 package | test     # ARGS="--L 1,37,256,37o --calls 100 --rerun 0|1"; `o` = an L with outliers; the default list has L 1 .. 65536 (90 s)
+make -C conv1d/bf16 test CONFIG=$PWD/conv1d/config_none.toml OP_BLD=$PWD/conv1d/build/none   # the ACTIVATION none build (test both after a kernel change)
+make -C conv1d/bf16 trace | dataflow   # one call of 256 rows, column 0
 PEANO_BIN=<peano>/bin python3 kernel/asm/gen_conv_asm.py kernel/asm/cv_conv2.s    # only after a change of the asm loop
 ```
 
@@ -188,7 +188,7 @@ The test prints an FNV hash of the timed y: the same hash means the same bits. C
 HW). Not supported: TAPS other than 4.
 
 - Floorplan, Bind layouts, the two result tables: `README.md`.
-- Floors, the DDR model, `conv1d_s`, the fusion list: `../redesign/rowops/REPORT.md` sections 2, 4.5, 6.
+- Floors, the DDR model, `conv1d_s`, the fusion list: `../../redesign/rowops/REPORT.md` sections 2, 4.5, 6.
 - The full old work log (all tries, trace table, assumption audit, lineage, review):
-  `../redesign/notes_archive_2026-11-12/conv1d_NOTES.md`.
+  `../../redesign/notes_archive_2026-11-12/conv1d_NOTES.md`.
 - Prototype: `FLM_Xclbin_AIE4/Conv1d_bf16_single_tile/` (1 tile, 3 taps, no SiLU), deleted in an earlier commit.

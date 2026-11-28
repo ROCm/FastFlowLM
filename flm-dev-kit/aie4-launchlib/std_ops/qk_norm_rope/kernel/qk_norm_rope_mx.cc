@@ -11,6 +11,8 @@
 // stream (put_ms_v32mxint8_ebs32 of the bf16 values; no core MM2S), the BD offsets use MX_ROW_BYTES, and the
 // sum of squares ends in a fixed lane tree (not aie::reduce_add) so that the test models q and K bit for bit.
 // The q row goes out as MX36 units (QM_ROW_BYTES): the q core converts its bf16 row into a qm slot.
+// The qkv input is MX36 (the dqmm_mxint8 x36 output): each core decodes its rows to bf16 in place (deq36,
+// an identity MX MMAC; stage() once a launch, norm_rope does not change the matrix).
 //
 // qr_q: one launch of a q core. qr_kv: one launch of the k core. The kernels
 // do their locks (iron/qk_norm_rope_mx_design.py gives the lock values as
@@ -213,6 +215,58 @@ inline void copy_piece(bf16 *restrict dst, const bf16 *restrict src) {
 }
 
 /// The locks of a kernel (lock values for the lock intrinsics): rows full / done (free), rope items free / full.
+// The MX36 qkv input (a copy of attn_prefill_mx.cc): the identity MX MMAC makes the units bf16 (exact: an int8 has
+// 7 bits). The matrix is 32 pops of 132 B (pop j = columns 2 j, 2 j + 1); the identity is 64 columns of 2 blocks.
+constexpr int MX_POP = 132;
+static_assert(QM_ROW_WORDS == 32 * 36 && HEAD_MX_WORDS == 2 * 36 && IDM_BYTES == 32 * MX_POP && Q_MX_OFFSET % 32 == 0, "the identity and the slot tail");
+
+__attribute__((noinline)) void stage(const uint8_t *p) {
+  fifo_state_t f;
+#pragma clang loop unroll(disable)
+  for (unsigned j = 0; j < 32; j++) {
+    v128mxint8_ebs32_unaligned *pb = (v128mxint8_ebs32_unaligned *)(p + j * MX_POP);
+    fifo_ld_reset(pb, f);
+    fifo_ld_pop_1d_byte_staging(pb, f, 0, j);
+  }
+  staging_to_matrix_m64x64mxint8();
+}
+
+/// The identity at idm (column n < 32: block 0 has E 127, m 64 at k = n, block 1 is 0; n >= 32: the other way).
+__attribute__((noinline)) void make_identity(int8_t *idm) {
+#pragma clang loop unroll(disable)
+  for (int i = 0; i < IDM_BYTES / 64; i++)
+    aie::store_v(idm + 64 * i, aie::zeros<int8_t, 64>());
+#pragma clang loop unroll(disable)
+  for (int n = 0; n < 64; n++) {
+    int8_t *b = idm + n * 66 + n / 32 * 33;
+    b[0] = 127;
+    b[1 + n % 32] = 64;
+  }
+}
+
+/// MX36 -> bf16, in place: `pairs` steps; each step decodes 2 ebs8 pops of 144 B (4 units, 128 values each) at q
+/// and q + 144 into 256 bf16 at y, then q += step B, y += 256. A write never passes a later read, so the loads can
+/// move up (restrict). The matrix holds the identity. A FIFO reset for each pop (conv1d: one FIFO gave wrong values).
+__attribute__((noinline)) void deq36(bf16 *restrict o, const uint8_t *restrict mx, int pairs, int step) {
+  const uint8_t *restrict q = mx;
+  bf16 *restrict y = o;
+#pragma clang loop min_iteration_count(1)
+  for (int i = 0; i < pairs; i++, q += step, y += 256) {
+    v128mxint8_ebs8_unaligned *restrict p0 = (v128mxint8_ebs8_unaligned *)q;
+    v128mxint8_ebs8_unaligned *restrict p1 = (v128mxint8_ebs8_unaligned *)(q + 144);
+    fifo_state_t f0, f1;
+    addr_t c0 = 0, c1 = 0;
+    fifo_ld_reset(p0, f0);
+    const v128mxint8_ebs8 a0 = fifo_ld_pop_2d_byte(p0, f0, 0, 0, c0, 0);
+    fifo_ld_reset(p1, f1);
+    const v128mxint8_ebs8 a1 = fifo_ld_pop_2d_byte(p1, f1, 0, 0, c1, 0);
+    aie::store_v(y, aie::accum<accfloat, 64>(mac_conf(extract_v64mxint8_ebs8(a0, 0), v64accfloat{}, 1)).to_vector<bf16>());
+    aie::store_v(y + 64, aie::accum<accfloat, 64>(mac_conf(extract_v64mxint8_ebs8(a0, 1), v64accfloat{}, 1)).to_vector<bf16>());
+    aie::store_v(y + 128, aie::accum<accfloat, 64>(mac_conf(extract_v64mxint8_ebs8(a1, 0), v64accfloat{}, 1)).to_vector<bf16>());
+    aie::store_v(y + 192, aie::accum<accfloat, 64>(mac_conf(extract_v64mxint8_ebs8(a1, 1), v64accfloat{}, 1)).to_vector<bf16>());
+  }
+}
+
 struct Locks {
   unsigned k_full, k_done, rope_free, rope_full; // the k core: k_done is its free lock
 };
@@ -241,7 +295,7 @@ extern "C" void zero_int32(int32_t *p, int32_t n) {
 /// goes on where the launch before stopped: row i of the launch is for core (pp[PP_IDX_PHASE] + i) % Q_CORES.
 /// A row (Q_HEADS heads) is in the slot pp[PP_IDX_SLOT], its rope row in the slot pp[PP_IDX_ROPE], its MX36
 /// output in the qm slot pp[PP_IDX_QM].
-extern "C" void qr_q(bf16 *qa0, bf16 *qa1, int8_t *qm0, int8_t *qm1, bf16 *w, bf16 *ro0, bf16 *ro1,
+extern "C" void qr_q(bf16 *qa0, bf16 *qa1, int8_t *qm0, int8_t *qm1, bf16 *w, bf16 *ro0, bf16 *ro1, int8_t *idm,
                      const int32_t *rtp, int32_t *pp, int32_t r, int32_t q_full, int32_t q_free, int32_t rope_free,
                      int32_t rope_full, int32_t qm_free, int32_t qm_full) {
   aie::set_rounding(aie::rounding_mode::conv_even);
@@ -250,6 +304,8 @@ extern "C" void qr_q(bf16 *qa0, bf16 *qa1, int8_t *qm0, int8_t *qm1, bf16 *w, bf
   int8_t *const qm[QM_SLOTS] = {qm0, qm1};
   const Locks lk{(unsigned)q_full, (unsigned)q_free, (unsigned)rope_free, (unsigned)rope_full};
   int slot = pp[PP_IDX_SLOT], rope = pp[PP_IDX_ROPE], qs = pp[PP_IDX_QM];
+  make_identity(idm);
+  stage((const uint8_t *)idm);
   for (int i = 0; i < W_PIECES; i++) { // the header
     acquire_greater_equal(ro[rope], lk.rope_full, 1);
     copy_piece(w + i * ROPE_DIM, ro[rope]);
@@ -265,6 +321,7 @@ extern "C" void qr_q(bf16 *qa0, bf16 *qa1, int8_t *qm0, int8_t *qm1, bf16 *w, bf
     acquire_greater_equal(qa[slot], lk.k_full, 1);
     acquire_greater_equal(qm[qs], (unsigned)qm_free, 1);
     trace_sync0(); // trace sync points (make trace)
+    deq36(qa[slot], (const uint8_t *)(qa[slot] + Q_MX_OFFSET), 16, 288); // 32 pops
     norm_rope<Q_HEADS>(qa[slot], w, ro[rope], Q_HEADS, qm[qs]);
     trace_sync1();
     release(ro[rope], lk.rope_free, 1);
@@ -305,11 +362,13 @@ static void bd_words(const int32_t *param, const int32_t *rtp, int32_t *bdw) {
 /// of the ring ka; the rope row of a k row is a slot of the ring ro (the k rows have 2 n rope rows).
 /// A batch is up to K_BATCH rows, in the ring up to its end: a few lock operations and one rsqrt for
 /// all of them. Each row goes out on the output stream as HEAD_DIM / 32 MXINT8 blocks (33 B each).
-extern "C" void qr_kv(bf16 *ka, bf16 *w, bf16 *ro, const int32_t *rtp, int32_t *bdw, int32_t *pp, int32_t k_full,
+extern "C" void qr_kv(bf16 *ka, bf16 *w, bf16 *ro, int8_t *idm, const int32_t *rtp, int32_t *bdw, int32_t *pp, int32_t k_full,
                       int32_t k_free, int32_t rope_free, int32_t rope_full, int32_t bdw_lock) {
   aie::set_rounding(aie::rounding_mode::conv_even);
   const Locks lk{(unsigned)k_full, (unsigned)k_free, (unsigned)rope_free, (unsigned)rope_full};
   int slot = pp[PP_IDX_SLOT], rope = pp[PP_IDX_ROPE];
+  make_identity(idm);
+  stage((const uint8_t *)idm); // the k core has no other matrix use
   acquire_greater_equal(ro, lk.rope_full, K_HDR_ROWS); // the header
   bd_words((const int32_t *)(ro + rope * ROPE_DIM), rtp, bdw); // the RTP words: written before the push of the header
   release(bdw, (unsigned)bdw_lock, 1);
@@ -325,6 +384,7 @@ extern "C" void qr_kv(bf16 *ka, bf16 *w, bf16 *ro, const int32_t *rtp, int32_t *
     bf16 *x = ka + slot * HEAD_DIM, *cs = ro + rope * ROPE_DIM;
     acquire_greater_equal(x, lk.k_full, b);
     acquire_greater_equal(cs, lk.rope_full, b);
+    deq36(x, (const uint8_t *)(x + HEAD_MX_OFFSET), b, 2 * HEAD_DIM);
     norm_rope<1>(x, w, cs, b, nullptr);
     release(cs, lk.rope_free, b);
     for (int i = 0; i < b * HEAD_DIM; i += MX_BLOCK) { // b rows of MXINT8 blocks
@@ -345,6 +405,7 @@ extern "C" void qr_kv(bf16 *ka, bf16 *w, bf16 *ro, const int32_t *rtp, int32_t *
     const int b = std::min(KV_HEADS * rows - j, K_SLOTS - slot);
     bf16 *x = ka + slot * HEAD_DIM;
     acquire_greater_equal(x, lk.k_full, b);
+    deq36(x, (const uint8_t *)(x + HEAD_MX_OFFSET), b, 2 * HEAD_DIM);
     for (int i = 0; i < b * HEAD_DIM - MX_BLOCK; i += MX_BLOCK) {
       aie::accum<accfloat, MX_BLOCK> a;
       a.from_vector(aie::load_v<MX_BLOCK>(x + i));

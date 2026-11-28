@@ -1,5 +1,5 @@
 #
-# attn_prefill_mxint8/iron/attn_prefill_mx_design.py -- prefill attention (causal, MXINT8 K/V cache) with ROWS_Q q rows a core and
+# attn_prefill/mxint8/iron/attn_prefill_mx_design.py -- prefill attention (causal, MXINT8 K/V cache) with ROWS_Q q rows a core and
 # stream-fed MMAC leaves, for each pos + L up to the cache rows, on the 12 cores of npu3.
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
@@ -10,7 +10,7 @@
   python3 attn_prefill_mx_design.py [--config PATH]                 print the design (MLIR)
   python3 attn_prefill_mx_design.py [--config PATH] --header PATH   write attn_prefill_mx_params.hpp
 
-The config (default attn_prefill_mxint8/config.toml) has the model numbers. The kernel (kernel/attn_prefill_mx.cc,
+The config (default attn_prefill/mxint8/config.toml) has the model numbers. The kernel (kernel/attn_prefill_mx.cc,
 kernel/asm_row/gen_attn_asm.py) and the host (host/attn_prefill_mxint8_seq.hpp, namespace attn_prefill_mx) include
 attn_prefill_mx_params.hpp.
 
@@ -181,6 +181,11 @@ def make_numbers(config):
     n.add("PIECES", 4, "Out chunks of the dequant pass a key block (K: BLK / PIECES rows; V^T: one d tile).")
     n.add("PIECE_WORDS", n.BLOCK_WORDS // n.PIECES, "int32 of data in an out chunk of the dequant pass.")
     assert n.PIECE_WORDS <= n.OUT_CHUNK_WORDS and n.PIECES == n.TILES
+    # The gate is MX36 (the qkv of dqmm x36): a chunk is OUT_CHUNK_WORDS at the tail of the bf16 chunk in P
+    n.add("GM_OFFSET", n.CHUNK_WORDS - n.OUT_CHUNK_WORDS, "int32 offset of the MX36 gate chunk in P: the core "
+          "makes the bf16 gate in place from word 0 up (the identity first, below the MX data).")
+    pops = n.OUT_CHUNK_WORDS // 36  # 144-B pops; pop i writes 256 B at 256 i (in-place bound below)
+    assert 4 * n.GM_OFFSET >= 64 * 66 and 112 * (pops - 1) <= 4 * n.GM_OFFSET and n.CHUNK_WORDS == 64 * pops
     n.add("SBLOCK_WORDS", n.PIECES * n.OUT_CHUNK_WORDS, "int32 of a key block in the scratch buffer: PIECES chunks "
           "of OUT_CHUNK_WORDS (data, then pad).")
     n.add("P_WORDS", n.PASS * 2048, "int32 of the P buffer (PASS key blocks x 64 rows x 64 bf16).")
@@ -268,7 +273,6 @@ def design(n, trace_size=0):
     hdr_ty = vector(n.HDR_BUF_WORDS, np.int32)
     blk_ty = vector(n.BLOCK_WORDS, np.int32)
     vt_ty = vector(n.VT_PASS_WORDS, np.int32)
-    item_ty = vector(n.ITEM_WORDS, np.int32)
     qm_item_ty = vector(n.ROWS * n.QM_CORE_WORDS, np.int32)
     mo_ty = vector(2 * n.OUT_CHUNK_WORDS, np.int32)
 
@@ -302,7 +306,7 @@ def design(n, trace_size=0):
             for _ in range_(sys.maxsize):  # one iteration a launch
                 kernel(q, *[y[t % n.TILES] for t in range(4)], ol, p, img, xb, hdr, constant(c), constant(r))
 
-        chunk = dict(length=n.CHUNK_WORDS)
+        chunk = dict(offset=n.GM_OFFSET, length=n.OUT_CHUNK_WORDS)  # an MX36 gate chunk at the tail of P
         qg = [Bd(q, q_prod, q_cons, offset=n.QM_OFFSET, length=n.QM_CORE_WORDS)]  # MX q, then (gate) 2 gate chunks into P
         if n.HAS_GATE:
             qg += [Bd(p, g_prod, g_cons, **chunk), Bd(p, g_prod, g_cons, **chunk)]
@@ -320,7 +324,7 @@ def design(n, trace_size=0):
         kb = [buffer(mt, blk_ty, name=f"apr_kb{i}_{c}") for i in range(2)]
         vb = [buffer(mt, vt_ty, name=f"apr_vb{i}_{c}") for i in range(2)]
         mq = [buffer(mt, qm_item_ty, name=f"apr_mq{i}_{c}") for i in range(2)]
-        mg = [buffer(mt, item_ty, name=f"apr_mg{i}_{c}") for i in range(2)] if n.HAS_GATE else []
+        mg = [buffer(mt, qm_item_ty, name=f"apr_mg{i}_{c}") for i in range(2)] if n.HAS_GATE else []
         mo = [[buffer(mt, mo_ty, name=f"apr_mo{r}_{i}_{c}") for i in range(2)] for r in range(n.ROWS)]
         k_prod = lock(mt, init=2)
         k_cons = lock(mt, init=0)
@@ -350,7 +354,7 @@ def design(n, trace_size=0):
                   [Bd(mo[r][i], mo_full[r][i], mo_free[r][i]) for i in range(2) for r in range(n.ROWS)]),
         ]
         for r in range(n.ROWS):
-            mine = dict(offset=r * n.CORE_WORDS, length=n.CORE_WORDS)
+            mine = dict(offset=r * n.QM_CORE_WORDS, length=n.QM_CORE_WORDS)  # the MX36 gate of core r
             qg = []
             for i in range(2):
                 qg.append(Bd(mq[i], mq_full[i], mq_free[i], offset=r * n.QM_CORE_WORDS, length=n.QM_CORE_WORDS,
@@ -428,7 +432,7 @@ def design(n, trace_size=0):
         mx_head_words, mx_block_words = kv_rows * n.MX_ROW_WORDS, n.BLK * n.MX_ROW_WORDS
         cap_words = blocks * n.SBLOCK_WORDS
         row_words = n.KV_HEADS * n.QM_WORDS
-        gate_words = n.KV_HEADS * n.Q_WORDS      # the trace host: a gate row is the Q_HEADS x HEAD_DIM gate only
+        gate_words = n.KV_HEADS * n.QM_WORDS     # the trace host: a gate row is the Q_HEADS x HEAD_DIM MX36 gate only
         step = n.COLS * n.TOKENS
         dump = 2 * n.KV_HEADS * cap_words        # the dump area in the scratch buffer
         dq_group = n.ROWS // (n.PIECES // 2)
@@ -463,12 +467,12 @@ def design(n, trace_size=0):
                               sizes=[ng, 1, n.TOKENS, n.QM_WORDS], strides=[step * row_words, 0, row_words, 1])
             if n.HAS_GATE:
                 npu_dma_memcpy_nd(metadata=names["g", c], bd_id=n.SHIM_BD_GATE, mem=gate,
-                                  offsets=[0, 0, 0, c * n.TOKENS * gate_words + h * n.Q_WORDS],
-                                  sizes=[ng, 1, n.TOKENS, n.Q_WORDS], strides=[step * gate_words, 0, gate_words, 1])
+                                  offsets=[0, 0, 0, c * n.TOKENS * gate_words + h * n.QM_WORDS],
+                                  sizes=[ng, 1, n.TOKENS, n.QM_WORDS], strides=[step * gate_words, 0, gate_words, 1])
             if pad:
                 linear(names["q", c], n.SHIM_BD_Q + 1, scratch, dump, pad * n.QM_CORE_WORDS)
                 if n.HAS_GATE:
-                    linear(names["g", c], n.SHIM_BD_GATE + 1, scratch, dump, pad * n.CORE_WORDS)
+                    linear(names["g", c], n.SHIM_BD_GATE + 1, scratch, dump, pad * n.QM_CORE_WORDS)
 
         def body(hdr, q, gate, k, v, scratch, out):  # gate: None without HAS_GATE
             ptrace.start_traces(trace_size, traces)
@@ -540,7 +544,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", metavar="PATH",
                     default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "config.toml"),
-                    help="the model config (TOML); default attn_prefill_mxint8/config.toml")
+                    help="the model config (TOML); default attn_prefill/mxint8/config.toml")
     ap.add_argument("--header", metavar="PATH", help="write attn_prefill_mx_params.hpp to PATH, not the design")
     ap.add_argument("--trace-size", type=int, default=0, help="trace buffer bytes (make trace); 0: no trace")
     args = ap.parse_args()

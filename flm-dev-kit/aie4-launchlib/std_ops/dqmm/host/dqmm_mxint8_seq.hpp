@@ -16,7 +16,8 @@
 // 64-wide panel on each of the 4 cores of a column. Items go to the columns in turn, SLOTS in flight a column. The call sets
 // K, M tiles and GLU: the RTP word and `go` of each core, and the mem tile words that depend on them (dyn_writes). All on uC 0.
 // Jobs (the batched MoE, dqmm_mxint8::jobs): an L block is one job of 64 rows (1 M tile) against its own W (buffer w.arg + j).
-// A 32-row job is a 64-row block of its 32 rows twice; the mem tile sends only the first 32 rows of each y tile.
+// A 32-row job sends its 32 rows once: the mem tile x sends are 32 rows a chunk (D1 wrap 32), so a core x slot holds
+// 2 chunks; RTP M tiles 0 runs the 32-row leaf. The core writes a 64-row y tile; the mem tile sends its first 32 rows.
 //
 //===----------------------------------------------------------------------===//
 
@@ -49,6 +50,7 @@ struct Shape {
   bool glu = false;
   int part_chunks = X_K_CHUNKS;
   int job_rows = 0; // jobs: the rows of a job (64 or 32); 0: a linear call
+  bool ybf = false; // y as bf16 rows (not MX36)
   int l_block() const { return M * m_tiles; }
   int k_chunks() const { return k / K_CHUNK; }
   int parts() const { return k_chunks() / part_chunks; }
@@ -93,19 +95,22 @@ constexpr uint32_t mt_s2mm_ctrl(int ch) { return ch < 4 ? 0x9E00u + 8u * ch : 0x
 constexpr uint32_t mt_mm2s_ctrl(int ch) { return ch < 5 ? 0x9E60u + 8u * ch : 0x49E60u + 8u * (ch - 5); }
 /// Word 1 of a BD: the lock acquire "greater or equal n" (7 bits of -n) and the length in words (23 bits).
 constexpr uint32_t bd_w1(uint32_t acquire, uint32_t words) { return ((uint32_t)(-(int)acquire) & 0x7fu) << 25 | words; }
+inline constexpr uint32_t kD1WrapMask = 0xFFFu << 19; // mem tile BD word 9: D1_Wrap
 
 /// Column c: reset the x and y channels, write the BD words of K and the M tiles, set the x locks, start at BD 0.
 /// x sends: word 1 (length), 3 (D1 step: a row), 4 (D2 step: an M tile), 10 (next BD, D2 wrap = M tiles).
 /// y chain: BD j = core j / 2, tile j % 2; 2 M tiles: 0 1 2 .. 7; 1 M tile: 0 2 4 6 1 3 5 7 (next-BD fields).
+/// bf16 y: the same order on BDs MT_Y_BF16_BD0 + j (a BD sends the 2 halves of one tile of core j / 2).
 inline void dyn_writes(npu_utils::npu_sequence &seq, int c, const Shape &s, uint32_t R) {
-  const uint32_t x_row = (uint32_t)s.part_chunks * CHUNK_X_WORDS, lb_rows = (uint32_t)s.l_block(); // a row of an x part
+  const uint32_t x_row = (uint32_t)s.part_chunks * CHUNK_X_WORDS; // a row of an x part
+  const uint32_t lb_rows = s.job_rows == 32 ? 32u : (uint32_t)s.l_block(); // rows of an x fill
   const uint32_t ctrl[3] = {mt_s2mm_ctrl(MT_S2MM_X), mt_mm2s_ctrl(MT_MM2S_X), mt_mm2s_ctrl(MT_MM2S_Y)};
   std::vector<npu_utils::uc_write32> set, bds, starts;
   auto bw = [&](uint32_t off, uint32_t v) { bds.push_back({seq.tile_addr(c, kMemRow, off), v}); };
   for (uint32_t r : ctrl) {
     set.push_back({seq.tile_addr(c, kMemRow, r), 2});
     bw(r, 0);
-    starts.push_back({seq.tile_addr(c, kMemRow, r + 4), 0});
+    starts.push_back({seq.tile_addr(c, kMemRow, r + 4), s.ybf && r == ctrl[2] ? (uint32_t)MT_Y_BF16_BD0 : 0u});
   }
   for (int i = 0; i < 2; ++i) bw(mt_s2mm_bd(MT_S2MM_X, i) + 4, bd_w1(R, lb_rows * x_row));
   // the x sends: BD j sends fill j / X_REPLAYS; R 1 uses BDs 0 and X_REPLAYS only
@@ -117,13 +122,16 @@ inline void dyn_writes(npu_utils::npu_sequence &seq, int c, const Shape &s, uint
     bw(at + 40, ((j + X_REPLAYS / R) % (2 * X_REPLAYS)) << 27 | 1u << 26 | (uint32_t)s.m_tiles << 14);
   }
   constexpr uint32_t kNext1[8] = {2, 3, 4, 5, 6, 7, 1, 0}; // BD j -> next (1 M tile: 0 2 4 6 1 3 5 7)
+  const uint32_t y0 = s.ybf ? (uint32_t)MT_Y_BF16_BD0 : 0u;
   for (uint32_t j = 0; j < 2 * ROWS; ++j)
-    bw(mt_mm2s_bd(MT_MM2S_Y, (int)j) + 40, (s.m_tiles == 2 ? (j + 1) % (2 * ROWS) : kNext1[j]) << 27 | 1u << 26);
+    bw(mt_mm2s_bd(MT_MM2S_Y, (int)(y0 + j)) + 40, (y0 + (s.m_tiles == 2 ? (j + 1) % (2 * ROWS) : kNext1[j])) << 27 | 1u << 26);
   // y send length: a whole tile, or its first 32 rows (32-row jobs). Each call writes it (a call after a 32-row job call).
   for (uint32_t j = 0; j < 2 * ROWS; ++j)
     bw(mt_mm2s_bd(MT_MM2S_Y, (int)j) + 4, bd_w1(1, (uint32_t)(s.job_rows == 32 ? 32 : M) * Y_ROW_WORDS));
   seq.npu_write32_chain(set);
   seq.npu_write32_chain(bds);
+  if (s.job_rows == 32) // x send D1 wrap (word 9, bits 30:19): 32 rows; sequence() sets M again at its end
+    for (int j = 0; j < 2 * X_REPLAYS; ++j) seq.npu_maskwrite32(c, kMemRow, mt_mm2s_bd(MT_MM2S_X, j) + 36, 32u << 19, kD1WrapMask);
   for (int i = 0; i < 2; ++i) // Lock_Rel_Value (word 2, bits 17:11) of the x fill: R
     seq.npu_maskwrite32(c, kMemRow, mt_s2mm_bd(MT_S2MM_X, i) + 8, R << 11, 0x3F800u);
   seq.set_lock_value(std::format("{}_{}", MT_XFREE_NAME, c), 2 * R);
@@ -133,19 +141,37 @@ inline void dyn_writes(npu_utils::npu_sequence &seq, int c, const Shape &s, uint
 
 /// y = x W^T. L: any value > 0; x and y have linear_rows(K, L, glu, k_parts) rows.
 /// job_rows 64 or 32 (dqmm_mxint8::jobs): L is n_jobs job_rows; block j is job j, its W the buffer w.arg + j.
+/// y_bf16: y is L x N bf16 (one RNE round of the fp32 sums), not MX36 (no GLU, no jobs).
 inline void sequence(npu_utils::npu_sequence &seq, int K, int L, int N, bool glu, Bind x, Bind w, Bind y, bool k_parts = false,
-                     int job_rows = 0) {
+                     int job_rows = 0, bool y_bf16 = false) {
+  // A 32-row job writes one bf16 half; the bf16 y BD of the mem tile acquires 2 halves (a hang).
+  if (y_bf16 && (glu || job_rows))
+    throw std::invalid_argument("dqmm_mxint8: a bf16 y has no GLU and no jobs (32-row jobs: the bf16 y BD would hang)");
   Shape s = shape(K, job_rows ? M : L, glu, k_parts);
   s.job_rows = job_rows;
+  s.ybf = y_bf16;
   check_n(N);
   const uint32_t kc = s.k_chunks(), cw = CHUNK_WORDS, x_row = x_row_words(K), parts = s.parts();
   const uint32_t xp_row = (uint32_t)s.part_chunks * CHUNK_X_WORDS, lb_rows = s.l_block(), x_block = lb_rows * x_row;
-  const uint32_t half_out = glu ? Y_ROW_WORDS / 2 : Y_ROW_WORDS; // int32 of a panel row in y (GLU: the core row is [h36][h36])
+  // int32 of a panel row in y (GLU: the core row is [h36][h36]; bf16: 64 bf16)
+  const uint32_t half_out = y_bf16 ? N_TILE / 2 : glu ? Y_ROW_WORDS / 2 : Y_ROW_WORDS;
   const uint32_t y_row = (uint32_t)(N / N_TILE) * half_out, round_w = ROWS * kc * cw;
   const int rounds = N / ROUND_COLS, blocks = job_rows ? L / job_rows : linear_rows(K, L, glu, k_parts) / (int)lb_rows;
   const uint32_t y_rows = job_rows ? (uint32_t)job_rows : lb_rows; // y rows of a block
   // Rounds of an item: 2 (x read once for 2 rounds) unless 1 gives the busiest column fewer rounds (N 2048: 4 items on 3 columns).
   // x in K parts: 1 (a part fill is sent once).
+  // The RTP panels field has 16 bits: a call with more L blocks than one call can count runs in passes.
+  const int pass_blocks = std::max(1, (int)((0xFFFFu - 2) * COLS / (uint32_t)(rounds + 1)));
+  if (blocks > pass_blocks) {
+    for (int b0 = 0; b0 < blocks; b0 += pass_blocks) {
+      const int nb = std::min(pass_blocks, blocks - b0), row0 = b0 * (int)y_rows;
+      const int lp = job_rows ? nb * job_rows : std::min(L - row0, nb * (int)lb_rows);
+      const Bind wp = job_rows ? Bind{w.arg + (unsigned)b0, w.byte_offset} : w;
+      sequence(seq, K, lp, N, glu, x.at((size_t)row0 * x_row * 4), wp, y.at((size_t)row0 * y_row * 4), k_parts, job_rows,
+               y_bf16);
+    }
+    return;
+  }
   auto busiest = [&](int r) { return (blocks * ((rounds + r - 1) / r) + COLS - 1) / COLS * r; };
   const uint32_t R = parts > 1 || busiest(1) < busiest(X_REPLAYS) ? 1 : X_REPLAYS;
   struct Item {
@@ -161,7 +187,8 @@ inline void sequence(npu_utils::npu_sequence &seq, int K, int L, int N, bool glu
     std::vector<npu_utils::uc_write32> rtp;
     for (int r = 0; r < ROWS; ++r)
       rtp.push_back({seq.buffer_addr(std::format("{}_{}_{}", RTP_BUF_NAME, c, r), 0),
-                     kc | (uint32_t)s.m_tiles << RTP_MT_SHIFT | (uint32_t)glu << RTP_GLU_SHIFT | panels[c] << RTP_PANELS_SHIFT});
+                     kc | (job_rows == 32 ? 0u : (uint32_t)s.m_tiles) << RTP_MT_SHIFT | (uint32_t)glu << RTP_GLU_SHIFT |
+                         (uint32_t)y_bf16 << RTP_YBF_SHIFT | panels[c] << RTP_PANELS_SHIFT});
     seq.npu_write32_chain(rtp);
     for (int r = 0; r < ROWS; ++r) seq.lock_release(std::format("{}_{}_{}", GO_LOCK_NAME, c, r), 1);
   }
@@ -172,10 +199,8 @@ inline void sequence(npu_utils::npu_sequence &seq, int K, int L, int N, bool glu
     const uint32_t bd = (uint32_t)(issued[c] % SLOTS) * 3, row0 = (uint32_t)it.lb * y_rows;
     const Bind wi = job_rows ? Bind{w.arg + (unsigned)it.lb, w.byte_offset} : w;
     if (issued[c]++ >= SLOTS) seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_Y});
-    if (job_rows == 32) // the 32 rows twice
-      shim_copy(seq, {c, dma_dir::mm2s, SHIM_X}, bd, x, row0 * x_row, {1, 2, 32, x_row}, {0, 0, x_row, 1});
-    else if (parts == 1)
-      shim_linear(seq, {c, dma_dir::mm2s, SHIM_X}, bd, x, row0 * x_row, x_block);
+    if (parts == 1)
+      shim_linear(seq, {c, dma_dir::mm2s, SHIM_X}, bd, x, row0 * x_row, job_rows == 32 ? 32 * x_row : x_block);
     else // part by part: the rows of the L block, the words of the part
       shim_copy(seq, {c, dma_dir::mm2s, SHIM_X}, bd, x, row0 * x_row, {1, parts, lb_rows, xp_row}, {0, xp_row, x_row, 1});
     shim_copy(seq, {c, dma_dir::mm2s, SHIM_W}, bd + 1, wi, (uint32_t)it.round * round_w, {R, kc, ROWS, cw}, {round_w, cw, kc * cw, 1});
@@ -188,6 +213,10 @@ inline void sequence(npu_utils::npu_sequence &seq, int K, int L, int N, bool glu
   }
   for (int c = 0; c < COLS; ++c)
     for (int i = std::max(0, issued[c] - SLOTS); i < issued[c]; ++i) seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_Y});
+  if (job_rows == 32) // the x send D1 wrap back to M rows (the other calls do not write it)
+    for (int c = 0; c < COLS; ++c)
+      if (panels[c])
+        for (int j = 0; j < 2 * X_REPLAYS; ++j) seq.npu_maskwrite32(c, kMemRow, mt_mm2s_bd(MT_MM2S_X, j) + 36, (uint32_t)M << 19, kD1WrapMask);
   // An odd panel count (R 1) leaves the 2-slot y S2MM chains at slot 1: restart them at BD 0 with both y slots free.
   for (int c = 0; c < COLS; ++c) {
     if (panels[c] % 2 == 0) continue;
@@ -206,19 +235,20 @@ inline void sequence(npu_utils::npu_sequence &seq, int K, int L, int N, bool glu
 /// sequence as an op (program dqmm_mxint8/dqmm_mx). k_parts: x in K parts (the streamed-K path). `rerun` is set: a call
 /// rewrites its BDs and ends with the y chains at BD 0; the core rings stay in step (HW 2026-11-25: 52 cases, mixed runlists).
 struct linear_metadata : npu_utils::npu_metadata {
-  linear_metadata(int K, int L, int N, bool glu, Bind x, Bind w, Bind y, bool k_parts = false)
-      : npu_metadata(std::string("dqmm_mxint8/") + PROGRAM, seq_gen), K(K), L(L), N(N), glu(glu), k_parts(k_parts || K > X_K), x(x), w(w),
-        y(y) {
+  linear_metadata(int K, int L, int N, bool glu, Bind x, Bind w, Bind y, bool k_parts = false, bool y_bf16 = false)
+      : npu_metadata(std::string("dqmm_mxint8/") + PROGRAM, seq_gen), K(K), L(L), N(N), glu(glu), k_parts(k_parts || K > X_K),
+        y_bf16(y_bf16), x(x), w(w), y(y) {
+    if (y_bf16 && glu) throw std::invalid_argument("dqmm_mxint8: a bf16 y has no GLU");
     shape(K, L, glu, k_parts);
     check_n(N);
     rerun = true;
   }
   int K, L, N;
-  bool glu, k_parts;
+  bool glu, k_parts, y_bf16;
   Bind x, w, y;
   static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
     const linear_metadata &op = npu_utils::metadata_cast<linear_metadata>(meta);
-    sequence(seq, op.K, op.L, op.N, op.glu, op.x, op.w, op.y, op.k_parts);
+    sequence(seq, op.K, op.L, op.N, op.glu, op.x, op.w, op.y, op.k_parts, 0, op.y_bf16);
   }
 };
 
@@ -304,12 +334,13 @@ inline int linear_rows(int k, int L, bool) {
 }
 
 /// The mem tile ops of a call (the same in each column): reset, lock values, BD words, start at BD 0.
-inline std::vector<Wr> mem_writes(int k, int lb, bool glu) {
+inline std::vector<Wr> mem_writes(int k, int lb, bool glu, bool ybf = false) {
   const uint32_t kc = (uint32_t)k / K_CHUNK, x_row = x_row_words(k), blk = L_BLOCK * x_row;
   const uint32_t src_words = (uint32_t)lb * GROUP_ROWS_MIN / X_SRC * x_row, ulb = (uint32_t)lb;
   const std::array<Fill, ROWS> f = fills((int)kc);
   const std::array<std::pair<uint32_t, uint32_t>, ROWS> sd = sends((int)kc);
-  const uint32_t y_words = Y_WORDS; // glu: the rows are [h36][h36] (the shim writes both halves to one place)
+  // glu: the rows are [h36][h36] (the shim writes both halves to one place); bf16 y: 64 rows of 64 bf16
+  const uint32_t y_words = ybf ? Y_BF16_WORDS : Y_WORDS;
   const int qx[ROWS] = {MT_MM2S_QX0, MT_MM2S_QX1, MT_MM2S_QX2, MT_MM2S_QX3};
   std::vector<Wr> out;
   auto group = [&](uint32_t ctrl, auto fill) {
@@ -341,8 +372,10 @@ inline std::vector<Wr> mem_writes(int k, int lb, bool glu) {
       out.push_back({bd, kLocalBase + W_AT + (uint32_t)f[r].first * W36_WORDS, 0});
       out.push_back({bd + 4, bd_w1(ulb, (uint32_t)f[r].count * W36_WORDS), 0});
       out.push_back({bd + 8, ulb << 11, kRelMask});
-      for (int s = 0; s < lb; ++s)
+      for (int s = 0; s < lb; ++s) {
+        out.push_back({mt_s2mm_bd(MT_S2MM_WY0 + r, 1 + s) + 4, bd_w1(1, y_words), 0});
         out.push_back({mt_s2mm_bd(MT_S2MM_WY0 + r, 1 + s) + 40, next_bits(s + 1 < lb ? 2 + s : 0), kNextMask});
+      }
     });
   group(mt_mm2s_ctrl(MT_MM2S_W), [&] {
     for (int r = 0; r < ROWS; ++r) {
@@ -371,32 +404,39 @@ inline std::vector<Wr> mem_writes(int k, int lb, bool glu) {
 }
 
 /// The ops on the DMA of core r: reset MM2S, close the ring [O_0 .. O_(F_MAX - 1), Y_0 ..] at O_head after Y_(lb - 1), start at O_head.
-inline std::vector<Wr> core_writes(int k, int lb, int r) {
+/// Word 0 of a y BD: its length (MX36 or bf16 y).
+inline std::vector<Wr> core_writes(int k, int lb, int r, bool ybf = false) {
   const int kc = k / K_CHUNK;
   const uint32_t head = (uint32_t)(F_MAX - fills(kc)[r].count), y0 = CT_BD_Y0;
   std::vector<Wr> w = {{kCtMm2sCtrl, 2, 2}, {kCtMm2sCtrl, 0, 2}};
-  for (int s = 0; s < lb; ++s) w.push_back({ct_bd((int)y0 + s) + 20, next_bits(s + 1 < lb ? y0 + (uint32_t)s + 1 : head), kNextMask});
+  for (int s = 0; s < lb; ++s) {
+    w.push_back({ct_bd((int)y0 + s), ybf ? (uint32_t)Y_BF16_WORDS : (uint32_t)Y_WORDS, 0x7FFFu});
+    w.push_back({ct_bd((int)y0 + s) + 20, next_bits(s + 1 < lb ? y0 + (uint32_t)s + 1 : head), kNextMask});
+  }
   w.push_back({kCtMm2sCtrl + 4, head, 0});
   return w;
 }
 
-inline uint32_t rtp_word(int k, int lb, bool glu, int r) {
+inline uint32_t rtp_word(int k, int lb, bool glu, int r, bool ybf = false) {
   const int kc = k / K_CHUNK;
-  return (uint32_t)fills(kc)[r].count | (uint32_t)lb << RTP_LB_SHIFT | (uint32_t)glu << RTP_GLU_SHIFT | (uint32_t)kc << RTP_KC_SHIFT;
+  return (uint32_t)fills(kc)[r].count | (uint32_t)lb << RTP_LB_SHIFT | (uint32_t)glu << RTP_GLU_SHIFT | (uint32_t)kc << RTP_KC_SHIFT |
+         (uint32_t)ybf << RTP_YBF_SHIFT;
 }
 
 /// y = x W^T. L: any value > 0; x and y have linear_rows(K, L, glu) rows. All on uC 0.
-inline void sequence(npu_utils::npu_sequence &seq, int k, int L, int N, bool glu, Bind x, Bind w, Bind y) {
+/// y_bf16: y is bf16 rows (one RNE round of the fp32 sums), not MX36; no GLU.
+inline void sequence(npu_utils::npu_sequence &seq, int k, int L, int N, bool glu, Bind x, Bind w, Bind y, bool y_bf16 = false) {
   check(k, L, N);
+  if (y_bf16 && glu) throw std::invalid_argument("dqmm_mxs: a bf16 y has no GLU");
   const int lb = group_lb(k, L), g_rows = lb * GROUP_ROWS_MIN, panels = N / N_TILE, kc = k / K_CHUNK;
   const int groups = linear_rows(k, L, glu) / g_rows;
-  const uint32_t x_row = x_row_words(k), half_out = glu ? Y_ROW_WORDS / 2 : Y_ROW_WORDS; // int32 of a panel row in y
+  const uint32_t x_row = x_row_words(k), half_out = y_bf16 ? N_TILE / 2 : glu ? Y_ROW_WORDS / 2 : Y_ROW_WORDS; // int32 of a panel row in y
   const uint32_t y_row = (uint32_t)panels * half_out;
   const uint32_t cw = CHUNK_WORDS, dup = kc < ROWS ? (uint32_t)(ROWS / kc) : 1u;
   const bool alias = y_row * 4 % 1024 == 0;
   if (y_row >= (1u << 22)) throw std::invalid_argument(std::format("dqmm_mxs: N {}: the y row stride does not fit 22 bits", N));
   auto cnt = [&](int c) { return c < panels ? (panels - 1 - c) / COLS + 1 : 0; }; // column c: panels c, c + COLS, ...
-  const std::vector<Wr> all = mem_writes(k, lb, glu);
+  const std::vector<Wr> all = mem_writes(k, lb, glu, y_bf16);
   const size_t x_ops = 8 * X_SRC; // the x channels first (in all columns), then the rest
   const std::vector<Wr> mx(all.begin(), all.begin() + x_ops), rest(all.begin() + x_ops, all.end());
   const char *lock_names[3] = {MT_QFREE_NAME, MT_WFREE_NAME, MT_YFREE_NAME};
@@ -423,14 +463,14 @@ inline void sequence(npu_utils::npu_sequence &seq, int k, int L, int N, bool glu
     std::array<std::vector<Wr>, ROWS> ops;
     std::vector<npu_utils::uc_write32> set, bds, starts;
     for (int r = 0; r < ROWS; ++r) {
-      ops[r] = core_writes(k, lb, r);
+      ops[r] = core_writes(k, lb, r, y_bf16);
       for (const Wr &op : ops[r]) {
         const npu_utils::uc_write32 wr = {seq.tile_addr(c, 2 + r, op.offset), op.value};
         if (op.mask == 2) (op.value ? set : bds).push_back(wr);
         else if (!op.mask) starts.push_back(wr);
       }
       const std::string rtp = std::format("{}_{}_{}", RTP_BUF_NAME, c, r);
-      bds.push_back({seq.buffer_addr(rtp, RTP_IDX_PARAMS), rtp_word(k, lb, glu, r)});
+      bds.push_back({seq.buffer_addr(rtp, RTP_IDX_PARAMS), rtp_word(k, lb, glu, r, y_bf16)});
       bds.push_back({seq.buffer_addr(rtp, RTP_IDX_PANELS), n_panels * (uint32_t)groups});
     }
     seq.npu_write32_chain(set);
@@ -482,17 +522,18 @@ inline void sequence(npu_utils::npu_sequence &seq, int k, int L, int N, bool glu
 
 /// sequence as an op (program dqmm_mxint8/dqmm_mxs). Each call resets its channels: `rerun` is set.
 struct linear_metadata : npu_utils::npu_metadata {
-  linear_metadata(int K, int L, int N, bool glu, Bind x, Bind w, Bind y)
-      : npu_metadata(std::string("dqmm_mxint8/") + PROGRAM, seq_gen), K(K), L(L), N(N), glu(glu), x(x), w(w), y(y) {
+  linear_metadata(int K, int L, int N, bool glu, Bind x, Bind w, Bind y, bool y_bf16 = false)
+      : npu_metadata(std::string("dqmm_mxint8/") + PROGRAM, seq_gen), K(K), L(L), N(N), glu(glu), y_bf16(y_bf16), x(x), w(w), y(y) {
     check(K, L, N);
+    if (y_bf16 && glu) throw std::invalid_argument("dqmm_mxs: a bf16 y has no GLU");
     rerun = true;
   }
   int K, L, N;
-  bool glu;
+  bool glu, y_bf16;
   Bind x, w, y;
   static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
     const linear_metadata &op = npu_utils::metadata_cast<linear_metadata>(meta);
-    sequence(seq, op.K, op.L, op.N, op.glu, op.x, op.w, op.y);
+    sequence(seq, op.K, op.L, op.N, op.glu, op.x, op.w, op.y, op.y_bf16);
   }
 };
 
@@ -560,22 +601,24 @@ inline int linear_rows(int k, int L, int N, bool glu) {
 }
 
 /// y = x W^T with the program of plan(). x and y have linear_rows(K, L, N, glu) rows.
+/// y_bf16: y is bf16 rows (N bf16 a row, one RNE round of the fp32 sums), not MX36 rows; no GLU.
 struct linear_metadata : npu_utils::npu_metadata {
-  linear_metadata(int K, int L, int N, bool glu, Bind x, Bind w, Bind y, bool resident = false)
-      : linear_metadata(plan(K, L, N, glu, resident), K, L, N, glu, x, w, y) {}
+  linear_metadata(int K, int L, int N, bool glu, Bind x, Bind w, Bind y, bool resident = false, bool y_bf16 = false)
+      : linear_metadata(plan(K, L, N, glu, resident), K, L, N, glu, x, w, y, y_bf16) {}
   int K, L, N;
-  bool glu, stream, k_parts;
+  bool glu, stream, k_parts, y_bf16;
   Bind x, w, y;
   static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
     const linear_metadata &op = npu_utils::metadata_cast<linear_metadata>(meta);
-    if (op.stream) S::sequence(seq, op.K, op.L, op.N, op.glu, op.x, op.w, op.y);
-    else X::sequence(seq, op.K, op.L, op.N, op.glu, op.x, op.w, op.y, op.k_parts);
+    if (op.stream) S::sequence(seq, op.K, op.L, op.N, op.glu, op.x, op.w, op.y, op.y_bf16);
+    else X::sequence(seq, op.K, op.L, op.N, op.glu, op.x, op.w, op.y, op.k_parts, 0, op.y_bf16);
   }
 
 private:
-  linear_metadata(const Plan &p, int K, int L, int N, bool glu, Bind x, Bind w, Bind y)
-      : npu_metadata(std::string("dqmm_mxint8/") + p.app, seq_gen), K(K), L(L), N(N), glu(glu), stream(p.stream), k_parts(p.k_parts), x(x),
-        w(w), y(y) {
+  linear_metadata(const Plan &p, int K, int L, int N, bool glu, Bind x, Bind w, Bind y, bool y_bf16)
+      : npu_metadata(std::string("dqmm_mxint8/") + p.app, seq_gen), K(K), L(L), N(N), glu(glu), stream(p.stream), k_parts(p.k_parts),
+        y_bf16(y_bf16), x(x), w(w), y(y) {
+    if (y_bf16 && glu) throw std::invalid_argument("dqmm_mxint8: a bf16 y has no GLU");
     rerun = true; // all paths (the twin: stream and streamed-K only); resident mx -15..25 us a call at small L
   }
 };

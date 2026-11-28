@@ -1,35 +1,38 @@
-//===- conv1d_seq.hpp - the runtime sequence of the conv1d app --*- C++ -*-===//
+//===- rms_gated_mxint8_seq.hpp - the runtime sequence of rms_gated_mxint8 -*- C++ -*-===//
 //
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
-// y = silu(conv1d([state; x])) over D channels on all the cores
-// (iron/conv1d_design.py). The last STATE_ROWS rows of [state; x] go back as
-// the new state. x, y [L][D] bf16 (q | k | v), w [TAPS][D] bf16 (w[TAPS - 1]
-// takes the newest row), state [STATE_ROWS][D] bf16. state_in can be
-// state_out. The numbers come from conv1d_params.hpp.
+// The gated norm over L rows on up to COLS * CORES cores (iron/rms_gated_mxint8_design.py), rows packed:
+//   x [L][HEADS * HEAD / 32] MX36 units (4 x [E][8 int8], 36 B), z the same, w = ssm_norm [HEAD] bf16
+//   y [L][HEADS * HEAD / 32] MX36 units = rmsnorm_HEAD(x) w silu(z), for each head
+// A chunk is CHUNK_HEADS heads (CHUNK_BYTES bytes, a whole count of words); the L * CHUNKS_PER_ROW chunks
+// are in a line. The chunks go in groups of CORES, one chunk per core of a column, as rms_gated.
 //
-// The program has no once-only BD (w goes through the ring of a core in each
-// launch): metadata::rerun can be true. Each launch is the same sequence.
+// The offsets, sizes and strides of x, z and y count 32-bit words; those of w count bf16. The numbers come
+// from rms_gated_mxint8_params.hpp (made by iron/rms_gated_mxint8_design.py, read-only). Each Bind of x, z
+// and y must start on a 4 B boundary.
 //
 //===----------------------------------------------------------------------===//
 
 #pragma once
 
 #include "npu_utils/bind.hpp"
-#include "conv1d_params.hpp"
+#include "rms_gated_mxint8_params.hpp"
 
+#include <algorithm>
 #include <array>
-#include <format>
 #include <map>
 #include <set>
-#include <stdexcept>
-#include <string>
 #include <tuple>
 #include <variant>
+#include <cstdint>
+#include <format>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
-namespace conv1d {
+namespace rms_gated_mxint8 {
 
 using npu_utils::dma_dir;
 
@@ -129,50 +132,82 @@ private:
   size_t bytes_ = 0, chain_ = 0;
 };
 
-inline void sequence(npu_utils::npu_sequence &seq, int L, Bind x, Bind w, Bind state_in, Bind y, Bind state_out) {
-  // L has no limit of its own. The x and y BDs count the rows in dimension D3, which has no size field
-  // (the 12-bit size fields are D0 .. D2): the BD ends when its buffer length (32 bits) is done.
-  if (L <= 0)
-    throw std::invalid_argument(std::format("conv1d: L {} is not 1 or more", L));
-  const uint32_t n = (uint32_t)L;
-  // All actions run on uC 0: the tokens of all shims go to the controller of column 0 (conv1d_design.py).
-  // The RTP words come before the first push (BdBatch): a core reads its word when its w rows are there.
-  // One emit a column: column 0 starts early. One emit for all columns: L 2048 +5..10 us (2026-11-18 A/B).
-  BdBatch batch(seq);
-  for (int c = 0; c < COLS; ++c)
-    for (int k = 0; k < CORES; ++k)
-      batch.write(seq.buffer_addr(std::format("{}_{}_{}", RTP_BUF_NAME, c, k), RTP_IDX_ROW_COUNT), n);
-  for (int c = 0; c < COLS; ++c) {
-    const uint32_t W = (uint32_t)COL_WIDTH[c];
-    for (int k = 0; k < CORES; ++k) {
-      const uint32_t bd = SHIM_BD_BANK * (k / 2) + SHIM_BDS_MM2S * (k % 2), at = (uint32_t)(COL_BASE[c] + k * COL_WIDTH[c]);
-      const npu_utils::shim_channel ch{c, dma_dir::mm2s, SHIM_MM2S_CORE0 + k};
-      // w goes in first, as [W / VEC][TAPS][VEC]: TAPS rows of the ring (the kernel copies them)
-      batch.copy(ch, bd + SHIM_BD_W, Dtype::bf16, w, at, {1, W / VEC, TAPS, VEC}, {0, VEC, D, 1});
-      batch.copy(ch, bd + SHIM_BD_STATE_IN, Dtype::bf16, state_in, at, {1, 1, STATE_ROWS, W}, {0, 0, D, 1});
-      batch.copy(ch, bd + SHIM_BD_X, Dtype::bf16, x, at, {n, 1, 1, W}, {D, 0, 0, 1});
-    }
-    // The rows of the 4 cores side by side: one run of CORES W channels a row
-    const uint32_t at = (uint32_t)COL_BASE[c];
-    const npu_utils::shim_channel ch{c, dma_dir::s2mm, SHIM_S2MM_Y};
-    batch.copy(ch, SHIM_BD_Y, Dtype::bf16, y, at, {n, 1, 1, CORES * W}, {D, 0, 0, 1});
-    batch.copy(ch, SHIM_BD_STATE_OUT, Dtype::bf16, state_out, at, {1, 1, STATE_ROWS, CORES * W}, {0, 0, D, 1}, true);
-    batch.emit();
-  }
-  for (int c = 0; c < COLS; ++c)
-    seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_S2MM_Y});
+/// The chunks [first, first + count) of a column.
+struct Range {
+  int first = 0, count = 0;
+};
+
+/// The chunks of column c, of U chunks.
+inline Range column_chunks(int U, int c) {
+  const int groups = (U + CORES - 1) / CORES;
+  const int base = groups / COLS, extra = groups % COLS;
+  const int g0 = c * base + std::min(c, extra), gn = base + (c < extra);
+  const int first = std::min(U, g0 * CORES);
+  return {first, std::min(U, (g0 + gn) * CORES) - first};
 }
 
-/// sequence as an op of an app (program conv1d/conv1d).
+/// The chunks of core k of a column of n chunks (the mem tile deals them in
+/// turn: chunk i goes to core i % CORES).
+inline int core_chunks(int n, int k) { return (n - k + CORES - 1) / CORES; }
+
+inline void sequence(npu_utils::npu_sequence &seq, int L, Bind x, Bind z, Bind w, Bind y) {
+  if (L <= 0)
+    throw std::invalid_argument(std::format("rms_gated_mxint8: L {} out of range", L));
+  // U is an int: L x CHUNKS_PER_ROW must not wrap (the 4 GiB limit of the BD offsets is checked by the launch library)
+  if ((int64_t)L * CHUNKS_PER_ROW > INT32_MAX)
+    throw std::invalid_argument(std::format("rms_gated_mxint8: L {} is too large (chunk count past 2^31)", L));
+  const int U = L * CHUNKS_PER_ROW;
+  // All actions run on uC 0: the tokens of all shims go to the controller of column 0
+  // (rms_gated_mxint8_design.py). A launch is the same sequence each time (no once-only BD), so an app can set `rerun`.
+  // The chunk count of each core, in one uC DMA chain before the BDs: a core reads it after its w came.
+  BdBatch batch(seq);
+  for (int c = 0; c < COLS; ++c) {
+    const uint32_t n = (uint32_t)column_chunks(U, c).count;
+    for (int k = 0; n && k < CORES; ++k)
+      batch.write(seq.buffer_addr(std::format("{}_{}_{}", RTP_BUF_NAME, c, k), RTP_IDX_CHUNK_COUNT),
+                  (n + CORES - 1) / CORES);
+  }
+  for (int c = 0; c < COLS; ++c) {
+    const Range chunks = column_chunks(U, c);
+    if (!chunks.count)
+      continue;
+    const npu_utils::shim_channel xch{c, dma_dir::mm2s, SHIM_MM2S_X}, zch{c, dma_dir::mm2s, SHIM_MM2S_Z},
+        wch{c, dma_dir::mm2s, SHIM_MM2S_W}, ych{c, dma_dir::s2mm, SHIM_S2MM_Y};
+    const uint32_t n = (uint32_t)chunks.count, at = (uint32_t)chunks.first * CHUNK_WORDS;
+    // The mem tile deals in turn and must end at core 0: `pad` chunks first (x, z: chunk `first`
+    // again, y: to the place of chunk `first`, which the real chunk then overwrites).
+    const uint32_t pad = (CORES - n % CORES) % CORES;
+    // w = ssm_norm: one DDR run of HEAD to all cores of the column (each core copies it for each head)
+    batch.linear(wch, SHIM_BD_W, Dtype::bf16, w, 0, HEAD);
+    if (pad) {
+      batch.copy(xch, SHIM_BD_X_PAD, Dtype::word, x, at, {1, 1, pad, CHUNK_WORDS}, {0, 0, 0, 1});
+      batch.copy(zch, SHIM_BD_Z_PAD, Dtype::word, z, at, {1, 1, pad, CHUNK_WORDS}, {0, 0, 0, 1});
+      batch.copy(ych, SHIM_BD_Y_PAD, Dtype::word, y, at, {1, 1, pad, CHUNK_WORDS}, {0, 0, 0, 1});
+    }
+    // The chunks of a column are one run of memory: a linear BD (the launch library sees that the strides cover the
+    // sizes). A linear BD has no 12-bit size field, only the 32-bit buffer length: n has no limit.
+    batch.copy(xch, SHIM_BD_X, Dtype::word, x, at, {1, n, 1, CHUNK_WORDS}, {0, CHUNK_WORDS, 0, 1});
+    batch.copy(zch, SHIM_BD_Z, Dtype::word, z, at, {1, n, 1, CHUNK_WORDS}, {0, CHUNK_WORDS, 0, 1});
+    batch.copy(ych, SHIM_BD_Y, Dtype::word, y, at, {1, n, 1, CHUNK_WORDS}, {0, CHUNK_WORDS, 0, 1}, true);
+  }
+  batch.emit();
+  for (int c = 0; c < COLS; ++c)
+    if (column_chunks(U, c).count)
+      seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_S2MM_Y});
+}
+
+/// sequence as an op of an app (program rms_gated_mxint8/rms_gated_mxint8).
 struct metadata : npu_utils::npu_metadata {
-  metadata(int L, Bind x, Bind w, Bind state_in, Bind y, Bind state_out)
-      : npu_metadata("conv1d/conv1d", seq_gen), L(L), x(x), w(w), state_in(state_in), y(y), state_out(state_out) {}
+  metadata(int L, Bind x, Bind z, Bind w, Bind y)
+      : npu_metadata("rms_gated_mxint8/rms_gated_mxint8", seq_gen), L(L), x(x), z(z), w(w), y(y) {
+    rerun = true; // the same sequence each launch (HW run 2026-11-25: rerun test and mixed runlist pass)
+  }
   int L;
-  Bind x, w, state_in, y, state_out;
+  Bind x, z, w, y;
   static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
     const metadata &self = npu_utils::metadata_cast<metadata>(meta);
-    sequence(seq, self.L, self.x, self.w, self.state_in, self.y, self.state_out);
+    sequence(seq, self.L, self.x, self.z, self.w, self.y);
   }
 };
 
-} // namespace conv1d
+} // namespace rms_gated_mxint8

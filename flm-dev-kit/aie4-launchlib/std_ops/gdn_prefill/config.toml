@@ -1,7 +1,7 @@
-# gdn_prefill/config.toml -- the default model numbers of gdn_prefill (Qwen3.6-35B-A3B).
+# gdn_prefill/bf16/config.toml -- the default model numbers of gdn_prefill (Qwen3.6-35B-A3B).
 #
-# gdn_prefill/iron/gdn_prefill_design.py reads this file. An engine can give
-# its own file: make -C gdn_prefill package CONFIG=PATH. The file must have
+# gdn_prefill/bf16/iron/gdn_prefill_design.py reads this file. An engine can give
+# its own file: make -C gdn_prefill/bf16 package CONFIG=PATH. The file must have
 # each key below and no other key.
 
 # Hidden size. It sets the size of an ab_w record (gdn_decode's pack_ab_w).

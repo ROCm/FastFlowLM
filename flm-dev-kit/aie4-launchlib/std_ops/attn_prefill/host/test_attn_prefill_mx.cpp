@@ -6,7 +6,7 @@
 // Program attn_prefill_mxint8/attn_prefill_mx: L rows at pos (each pos + L: one app a L, the key count is in the header)
 // against random MXINT8 K / V caches (head-major [KV_HEADS][kv_rows][MX_ROW_BYTES]: each row quantized with
 // common/mxint8_ref.hpp; the rows past the chunk have E = 255 and random m), the gate read
-// from qkv-like rows (q | gate | k | v), against a CPU loop (fp32 softmax) on the MX q and the dequantized K / V;
+// from MX36 qkv-like rows (q | gate | k | v), against a CPU loop (fp32 softmax) on the MX q and the dequantized K / V;
 // the MX36 out is decoded and checked with the MX tolerance (the MX values of q, K and V are exact in bf16).
 // --adv N (all cases), or a case L@pos with the suffix a (N = 300): adversarial scores (softmax range): each q row gets
 // a common part; the last N keys of the chunk get scores that grow to about 120 above the others (--adv-top 7.5), and
@@ -15,7 +15,7 @@
 // Timing: one cold call (checked). Then a runlist of --calls calls of the same app (1 cold + reruns: only the
 // runtime sequence) runs once untimed; then out and the scratch buffer are poisoned and the runlist runs --reps
 // times, timed (median us/call); the output of the last timed run is checked. The old program attn_prefill/attn_prefill
-// is in deprecated/attn_prefill since 2026-11-12 (no A/B).
+// is in deprecated/attn_prefill (removed in 01b1d046a, git history) since 2026-11-12 (no A/B).
 // --rows N checks N tokens of the output (first, last, block edges, spread). --stress N: N more checked runlists.
 // Chain (--chain L, default 64; 0: none; only with the default config, which has the program of qk_norm_rope_mxint8):
 // one runlist qk_norm_rope_mxint8(L) -> attn_prefill_mx(L) at pos 0, as the engine runs a prefill chunk: the MX cache
@@ -61,7 +61,7 @@ namespace row = attn_prefill_mx;
 template <bool G>
 std::unique_ptr<row::metadata> make_meta(bool by_blocks, int L, int blocks, int kv_rows, int qkv, int gate_at) {
   if constexpr (G) {
-    const Bind hdr{0, 0}, q{1, 0}, gate{2, (size_t)gate_at * 2}, k{3, 0}, v{4, 0}, scratch{5, 0}, out{6, 0};
+    const Bind hdr{0, 0}, q{1, 0}, gate{2, (size_t)gate_at / 32 * 36}, k{3, 0}, v{4, 0}, scratch{5, 0}, out{6, 0};
     return by_blocks ? std::make_unique<row::metadata>(L, blocks, kv_rows, qkv, hdr, q, gate, k, v, scratch, out)
                      : std::make_unique<row::metadata>(L, kv_rows, qkv, hdr, q, gate, k, v, scratch, out);
   } else {
@@ -130,6 +130,7 @@ int main(int argc, char **argv) {
 
   constexpr int MXB = row::MX_ROW_BYTES, NB = HD / 32;  // an MX row: NB blocks [E][32 m]
   constexpr size_t QMB = (size_t)QD / 32 * 36;  // bytes of a q (or out) row: MX36 units
+  constexpr size_t QKVB = (size_t)QKV / 32 * 36;  // bytes of an MX36 qkv row (the gate source; the dqmm x36 y)
   const size_t mx_bytes = (size_t)KVH * kv_rows * MXB;
   xrt::bo k = xrt::ext::bo{device, mx_bytes}, v = xrt::ext::bo{device, mx_bytes};
   xrt::bo scratch = xrt::ext::bo{device, row::scratch_elems(cap) * 2};  // the V^T of the op (all cases)
@@ -138,6 +139,7 @@ int main(int argc, char **argv) {
     int L, pos, blocks, adv;
     xrt::bo hdr, q, gate, out;
     std::vector<float> qf;  // the values of the MX q (the CPU reference)
+    std::vector<float> gf;  // the values of the MX36 qkv rows that hold the gate (HAS_GATE)
   };
   std::vector<Prefill> pcases;
   for (size_t ci = 0; ci < prefills.size(); ++ci) {
@@ -146,8 +148,9 @@ int main(int argc, char **argv) {
     const int L8 = (L + TOK - 1) / TOK * TOK, blocks = row::key_blocks(pos, L);
     Prefill c{L, pos, blocks, adv, xrt::ext::bo{device, (size_t)row::HDR_WORDS * 4},
               xrt::ext::bo{device, (size_t)L8 * QMB},
-              HAS_GATE ? xrt::ext::bo{device, (size_t)L8 * QKV * 2} : xrt::bo{},  // no gate: no buffer
-              xrt::ext::bo{device, (size_t)L8 * QMB}, std::vector<float>((size_t)L8 * QD)};
+              HAS_GATE ? xrt::ext::bo{device, (size_t)L8 * QKVB} : xrt::bo{},  // no gate: no buffer
+              xrt::ext::bo{device, (size_t)L8 * QMB}, std::vector<float>((size_t)L8 * QD),
+              std::vector<float>(HAS_GATE ? (size_t)L8 * QKV : 0)};
     std::memset(c.hdr.map<char *>(), 0, (size_t)row::HDR_WORDS * 4);
     row::pack_header(c.hdr.map<int32_t *>(), pos, L, blocks);
     {  // q: MX36 rows (the qk_norm_rope_mxint8 out); qf holds their values
@@ -159,7 +162,11 @@ int main(int argc, char **argv) {
     }
     for (xrt::bo *b : {&c.hdr, &c.q}) b->sync(XCL_BO_SYNC_BO_TO_DEVICE);
     if constexpr (HAS_GATE) {
-      for (size_t i = 0; i < (size_t)L8 * QKV; ++i) c.gate.map<uint16_t *>()[i] = to_bf16(nd(gen));
+      std::vector<float> x(QKV);
+      for (int t = 0; t < L8; ++t) {
+        for (float &e : x) e = nd(gen);
+        mxint8_ref::round_mx36(x.data(), QKV, c.gate.map<uint8_t *>() + t * QKVB, c.gf.data() + (size_t)t * QKV);
+      }
       c.gate.sync(XCL_BO_SYNC_BO_TO_DEVICE);
     }
     const std::vector<xrt::bo> args = HAS_GATE ? std::vector<xrt::bo>{c.hdr, c.q, c.gate, k, v, scratch, c.out}
@@ -182,11 +189,12 @@ int main(int argc, char **argv) {
   const int chain_L8 = (chain_L + TOK - 1) / TOK * TOK;
   xrt::bo c_param, c_hdr, c_qkv, c_norm, c_rope, c_q, c_out, c_k, c_v;
   std::vector<uint16_t> q_norm(HD), k_norm(HD);
+  std::vector<float> chain_qkv((size_t)chain_L8 * QKV);  // the values of the MX36 qkv rows (exact in bf16)
 #if HAVE_CHAIN
   if (chain_L > 0) {
     const int blocks = row::key_blocks(0, chain_L);
     c_param = xrt::ext::bo{device, 4096}, c_hdr = xrt::ext::bo{device, (size_t)row::HDR_WORDS * 4};
-    c_qkv = xrt::ext::bo{device, (size_t)chain_L8 * QKV * 2}, c_norm = xrt::ext::bo{device, (size_t)HD * 4};
+    c_qkv = xrt::ext::bo{device, (size_t)chain_L8 * QKVB}, c_norm = xrt::ext::bo{device, (size_t)HD * 4};
     c_rope = xrt::ext::bo{device, (size_t)kv_rows * 128}, c_q = xrt::ext::bo{device, (size_t)chain_L8 * QMB};
     c_out = xrt::ext::bo{device, (size_t)chain_L8 * QMB}, c_k = xrt::ext::bo{device, mx_bytes};
     c_v = xrt::ext::bo{device, mx_bytes};
@@ -206,7 +214,11 @@ int main(int argc, char **argv) {
       }
     std::memset(c_k.map<char *>(), 0, mx_bytes);
     std::memset(c_v.map<char *>(), 0, mx_bytes);
-    for (size_t e = 0; e < (size_t)chain_L8 * QKV; ++e) c_qkv.map<uint16_t *>()[e] = to_bf16(nd(gen));
+    for (int t = 0; t < chain_L8; ++t) {
+      std::vector<float> x(QKV);
+      for (float &e : x) e = nd(gen);
+      mxint8_ref::round_mx36(x.data(), QKV, c_qkv.map<uint8_t *>() + t * QKVB, chain_qkv.data() + (size_t)t * QKV);
+    }
     for (xrt::bo *b : {&c_param, &c_hdr, &c_qkv, &c_norm, &c_rope, &c_k, &c_v}) b->sync(XCL_BO_SYNC_BO_TO_DEVICE);
     auto qkr = std::make_unique<qk_norm_rope_mx::metadata>(chain_L, kv_rows, Bind{0, 0}, Bind{1, 0}, Bind{2, 0},
                                                             Bind{3, 0}, Bind{4, 0}, Bind{5, 0}, Bind{6, 0});
@@ -294,7 +306,7 @@ int main(int argc, char **argv) {
     // the sums (the PV vector operand of the MMAC is bf16): the numerics model of the program.
     std::vector<float> ref(toks.size() * QH * HD), exact(ref.size()), modelp(ref.size());
     const float *qh = c.qf.data();
-    const uint16_t *gh = HAS_GATE ? c.gate.map<uint16_t *>() + GATE_AT : nullptr;
+    const float *gh = HAS_GATE ? c.gf.data() + GATE_AT : nullptr;
 #pragma omp parallel for schedule(dynamic) num_threads(CPU_THREADS)
     for (int ti = 0; ti < (int)toks.size() * QH; ++ti) {
       const int t = toks[ti / QH], h = ti % QH, g = h / (QH / KVH), n = c.pos + t + 1;
@@ -317,7 +329,7 @@ int main(int argc, char **argv) {
         }
       }
       for (int d = 0; d < HD; ++d) {
-        const float sig = HAS_GATE ? 1.0f / (1.0f + std::exp(-from_bf16(gh[(size_t)t * QKV + h * HD + d]))) : 1.0f;
+        const float sig = HAS_GATE ? 1.0f / (1.0f + std::exp(-gh[(size_t)t * QKV + h * HD + d])) : 1.0f;
         exact[(size_t)ti * HD + d] = (float)(acc[d] / sum) * sig;
         modelp[(size_t)ti * HD + d] = (float)(accp[d] / sump) * sig;
         ref[(size_t)ti * HD + d] = from_bf16(to_bf16(exact[(size_t)ti * HD + d]));
@@ -438,9 +450,8 @@ int main(int argc, char **argv) {
     std::vector<int> pos(chain_L);
     for (int r = 0; r < chain_L; ++r) {
       pos[r] = r;
-      const uint16_t *src = c_qkv.map<uint16_t *>() + (size_t)r * QKV;
-      std::memcpy(&qkv[(size_t)r * QKV], src, QKV * 2);
-      std::memcpy(&vr[(size_t)r * DV], src + qwen3_5_spec::attn_v_at, DV * 2);
+      for (int e = 0; e < QKV; ++e) qkv[(size_t)r * QKV + e] = to_bf16(chain_qkv[(size_t)r * QKV + e]);
+      std::memcpy(&vr[(size_t)r * DV], &qkv[(size_t)r * QKV + qwen3_5_spec::attn_v_at], DV * 2);
     }
     cpux::qk_norm_rope(qkv.data(), q_norm.data(), k_norm.data(), pos.data(), chain_L, qr.data(), kr.data());
     auto round_rows = [](uint16_t *a, size_t n) {

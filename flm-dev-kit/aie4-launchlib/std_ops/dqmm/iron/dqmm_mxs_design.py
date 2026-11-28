@@ -1,5 +1,5 @@
 #
-# dqmm_mxint8/iron/dqmm_mxs_design.py -- y = x W^T, x MX36, W Q4_K: W converted ONE time a panel and group, x group resident.
+# dqmm/mxint8/iron/dqmm_mxs_design.py -- y = x W^T, x MX36, W Q4_K: W converted ONE time a panel and group, x group resident.
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
@@ -54,7 +54,6 @@ CONFIG = {
     "X_K": (int, "The largest K of a call (a multiple of K_PAD): K of the x store of the mem tile."),
     "X_ROWS": (int, "Rows of x in one mem tile block of dqmm_mx (not used here)."),
     "STREAM_ROWS": (int, "Rows of x that this image holds in the mem tile at K = X_K (a multiple of 256; a smaller K holds more)."),
-    "AB_K": (int, "K of the alpha | beta panel (not used here)."),
 }
 PROGRAM = "dqmm_mxs"
 MT_BYTES = 3 << 20
@@ -70,7 +69,7 @@ MT_MM2S_W = 0
 MT_MM2S_QX = (1, 2, 3, 5)
 MT_MM2S_Y = 4
 LOCK_QX_PROD, LOCK_QX_CONS, LOCK_W_PROD, LOCK_W_CONS, LOCK_O_PROD, LOCK_O_CONS, LOCK_Y_PROD, LOCK_Y_CONS, LOCK_GO = range(9)
-RTP_FILL_BITS, RTP_LB_SHIFT, RTP_GLU_SHIFT, RTP_KC_SHIFT = 4, 4, 7, 8
+RTP_FILL_BITS, RTP_LB_SHIFT, RTP_GLU_SHIFT, RTP_KC_SHIFT, RTP_YBF_SHIFT = 4, 4, 7, 8, 14  # K chunks: 6 bits
 
 
 def make_numbers(config):
@@ -103,6 +102,8 @@ def make_numbers(config):
     n.add("Y_STAGE_WORDS", n.L_BLOCK * n.N_OUT // 2, "int32 of the L1 y buffer: 64 rows of 64 bf16 from the leaf (MX36 rows in place after).")
     n.add("Y_ROW_WORDS", n.N_OUT * n.MX_BLOCK_BYTES // n.MX_BLOCK // 4, "int32 of a y row of a panel (2 MX36 units; GLU: [h36][h36]).")
     n.add("Y_WORDS", n.L_BLOCK * n.Y_ROW_WORDS, "int32 of a y slot sent: 64 MX36 rows of a panel.")
+    n.add("Y_BF16_WORDS", n.Y_STAGE_WORDS, "int32 of a y slot sent in a bf16-y call: 64 rows of 64 bf16.")
+    n.add("Y_SLOT_WORDS", max(n.Y_WORDS, n.Y_BF16_WORDS), "Words between two mem tile y slots (MX36 or bf16 y).")
     n.add("K_CHUNKS_MAX", n.X_K // n.K_CHUNK, "Q4_K chunks of a panel at K = X_K.")
     f_max = -(-n.K_CHUNKS_MAX // n.ROWS)
     f_max += f_max & 1
@@ -115,7 +116,7 @@ def make_numbers(config):
     q_stride = n.F_MAX * n.CHUNK_WORDS
     q_all = n.ROWS * q_stride + n.QX_WORDS  # the last Q4_K send reads a slot past its chunk
     w_panel = n.K_CHUNKS_MAX * n.W36_WORDS
-    y_all = n.ROWS * n.LB_MAX * n.Y_WORDS
+    y_all = n.ROWS * n.LB_MAX * n.Y_SLOT_WORDS
     free = (MT_BYTES - MT_SPARE) // 4 - q_all - w_panel - y_all
     x_row = n.X_K * n.MX_BLOCK_BYTES // n.MX_BLOCK // 4
     if n.STREAM_ROWS <= 0 or n.STREAM_ROWS % n.GROUP_ROWS_MIN:
@@ -129,7 +130,7 @@ def make_numbers(config):
     n.add("W_AT", x_store, "Word of the W36 panel in the arena (the K_CHUNKS chunks in k order).")
     n.add("Q_AT0", x_store + w_panel, "Word of the Q4_K buffer of core 0 in the arena.")
     n.add("Q_STRIDE", q_stride, "Words between the Q4_K buffers of two cores.")
-    n.add("Y_AT0", x_store + w_panel + q_all, "Word of y slot 0 of core 0 (slot s of core r: Y_AT0 + (r LB_MAX + s) Y_WORDS).")
+    n.add("Y_AT0", x_store + w_panel + q_all, "Word of y slot 0 of core 0 (slot s of core r: Y_AT0 + (r LB_MAX + s) Y_SLOT_WORDS).")
     n.add("ARENA_WORDS", x_store + w_panel + q_all + y_all, "int32 of the arena.")
     n.add("SHIM_X", 0, "Shim MM2S channel of x.")
     n.add("SHIM_W", 1, "Shim MM2S channel of the Q4_K W.")
@@ -153,7 +154,8 @@ def make_numbers(config):
     n.add("RTP_FILL_BITS", RTP_FILL_BITS, "RTP word 0: bits of the fill (chunks the core converts a panel).")
     n.add("RTP_LB_SHIFT", RTP_LB_SHIFT, "RTP word 0: shift of lb (L blocks of a panel, 3 bits).")
     n.add("RTP_GLU_SHIFT", RTP_GLU_SHIFT, "RTP word 0: shift of the GLU bit.")
-    n.add("RTP_KC_SHIFT", RTP_KC_SHIFT, "RTP word 0: shift of the K chunks of a panel.")
+    n.add("RTP_KC_SHIFT", RTP_KC_SHIFT, "RTP word 0: shift of the K chunks of a panel (6 bits).")
+    n.add("RTP_YBF_SHIFT", RTP_YBF_SHIFT, "RTP word 0: shift of the bf16-y bit (0: MX36 y).")
     n.add("RTP_IDX_PARAMS", 0, "Index in the RTP buffer: the word fill | lb | glu | chunks.")
     n.add("RTP_IDX_PANELS", 1, "Index in the RTP buffer: the panels the core runs in this call.")
     n.add("PP_IDX_QX", 0, "Index in the ping-pong buffer: the Q4_K / x slot of the next transfer.")
@@ -231,7 +233,7 @@ def design(n):
         src_words = lb_ref * n.GROUP_ROWS_MIN // n.X_SRC * x_row
 
         def y_at(r, s):
-            return n.Y_AT0 + (r * n.LB_MAX + s) * n.Y_WORDS
+            return n.Y_AT0 + (r * n.LB_MAX + s) * n.Y_SLOT_WORDS
 
         def w_at(r):
             return n.W_AT + fills[r][0] * n.W36_WORDS, fills[r][1] * n.W36_WORDS

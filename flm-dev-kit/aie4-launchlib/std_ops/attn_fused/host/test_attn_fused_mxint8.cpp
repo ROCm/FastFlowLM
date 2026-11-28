@@ -16,7 +16,11 @@
 // load, no PM write), REPS times; the cache rows from pos on and out are poisoned before each run, and the
 // last timed run is checked. The line ends with an FNV-1a hash of out | k rows | v rows (bits).
 //
-//   test_attn_fused.exe --package DIR [--pos p[:off],..] [--calls N] [--reps R] [--max-l N]
+//   test_attn_fused.exe --package DIR [--pos p[:off],..] [--calls N] [--reps R] [--max-l N] [--rerun 0|1] [--chain P]
+//
+// Chain (--chain P, default 1; 0: none; only with the default config): one runlist qk_norm_rope_mxint8(P rows at
+// pos 0) -> attn_fused_mx(pos P), as the engine runs decode after a prefill. The qk_norm_rope_mxint8 rows against
+// cpux (k: k_block_ok, v: exact), then the case pos P runs on these device rows and the chain out must equal it.
 //
 //===----------------------------------------------------------------------===//
 
@@ -25,6 +29,12 @@
 #include "mxint8_ref.hpp"
 #include "npu_utils/npu_utils.hpp"
 #include "qwen_model.hpp"
+#if __has_include("qk_norm_rope_mxint8_seq.hpp") && __has_include("qk_norm_rope_mx_params.hpp")
+#include "qk_norm_rope_mxint8_seq.hpp"
+#define HAVE_CHAIN 1
+#else
+#define HAVE_CHAIN 0
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -45,6 +55,13 @@ constexpr int Q_LEN = Q_HEADS * HEAD_DIM;
 constexpr int K_AT = (HAS_GATE ? 2 : 1) * Q_LEN, V_AT = K_AT + KV_HEADS * HEAD_DIM;
 constexpr int QKV_LEN = V_AT + KV_HEADS * HEAD_DIM;
 static_assert(QKV_LEN == 2 * attn_fused_mx::QKV_WORDS, "the qkv row of the header");
+#if HAVE_CHAIN // the chain needs the qkv row and the cache rows of qk_norm_rope_mxint8 (the default, gated config)
+constexpr bool CHAIN_OK = HAS_QK_NORM && qk_norm_rope_mx::ROW == QKV_LEN && qk_norm_rope_mx::K_AT == K_AT &&
+                          qk_norm_rope_mx::V_AT == V_AT && qk_norm_rope_mx::KV_HEADS == KV_HEADS &&
+                          qk_norm_rope_mx::MX_ROW_BYTES == attn_fused_mx::MX_ROW_BYTES;
+#else
+constexpr bool CHAIN_OK = false;
+#endif
 // cpux: ATT_KV_HEADS kv heads of SPEC_GROUP q heads (SPEC_Q q head slots). The test calls it for each ATT_KV_HEADS
 // kv heads of the package; slot j of kv head s takes the package's q head s GROUP + j % GROUP (repeated to fill)
 constexpr int SPEC_GROUP = qwen3_5_spec::q_per_kv, SPEC_Q = qwen3_5_spec::num_attention_heads;
@@ -95,7 +112,7 @@ static_assert(attn_fused_mx::HEAD_DIM == HEAD_DIM && attn_fused_mx::ROPE_DIM == 
 
 int main(int argc, char **argv) {
   std::string package, pos_arg = "0,1,31,32,63,64,127,128,255,256,319,320,383,1000,2559,2560,3000,4223,500:-300,100:400";
-  int calls = 100, reps = 5, max_l = 4096;
+  int calls = 100, reps = 5, max_l = 4096, rerun = 0, chain = 1;
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string o = argv[i];
     if (o == "--package") package = argv[i + 1];
@@ -103,11 +120,18 @@ int main(int argc, char **argv) {
     else if (o == "--calls") calls = std::atoi(argv[i + 1]);
     else if (o == "--reps") reps = std::atoi(argv[i + 1]);
     else if (o == "--max-l") max_l = std::atoi(argv[i + 1]);
+    else if (o == "--rerun") rerun = std::atoi(argv[i + 1]);
+    else if (o == "--chain") chain = std::atoi(argv[i + 1]);
   }
   std::vector<std::pair<int, int>> positions; // cache row, rope offset
   std::stringstream ss(pos_arg);
   for (std::string s; std::getline(ss, s, ',');)
     positions.push_back({std::stoi(s), s.find(':') == std::string::npos ? 0 : std::stoi(s.substr(s.find(':') + 1))});
+  if (chain > 0 && !CHAIN_OK) {
+    std::printf("chain: skipped (it runs qk_norm_rope_mxint8 of the default, gated config)\n");
+    chain = 0;
+  }
+  if (chain > 0) positions.insert(positions.begin(), {chain, 0}); // the case of the chain: first
   const int kv_rows = kv_cache_rows(max_l);
   const size_t cache_elems = (size_t)KV_HEADS * kv_rows * HEAD_DIM;
   for (auto [pos, off] : positions)
@@ -157,13 +181,17 @@ int main(int argc, char **argv) {
     }
   for (xrt::bo *b : {&qkv, &norm, &rope}) b->sync(XCL_BO_SYNC_BO_TO_DEVICE);
 
-  npu_utils::npu_app app = npu.create_app(std::make_unique<attn_fused_mx::metadata>(
-      kv_rows, Bind{0, 0}, Bind{1, 0}, Bind{2, 0}, Bind{3, 0}, Bind{4, 0}, Bind{5, 0}));
+  auto meta = std::make_unique<attn_fused_mx::metadata>(kv_rows, Bind{0, 0}, Bind{1, 0}, Bind{2, 0}, Bind{3, 0},
+                                                        Bind{4, 0}, Bind{5, 0});
+  meta->rerun = rerun != 0; // --rerun 1 faults (UC_CRITICAL_ERROR): the DMA chains run one time a call
+  npu_utils::npu_app app = npu.create_app(std::move(meta));
   struct Case {
     int pos, off;
     xrt::bo param, out;
     std::string name;
+    bool chain = false;
   };
+  xrt::bo c_param, c_qkv, c_q, c_out; // the chain: qk_norm_rope_mxint8 param, P qkv rows, q out; attn_fused out
   std::vector<Case> cases;
   for (auto [pos, off] : positions) {
     Case c{pos, off, xrt::ext::bo{device, 4096}, xrt::ext::bo{device, (size_t)Q_LEN * 2}, ""};
@@ -175,6 +203,23 @@ int main(int argc, char **argv) {
                 rope.map<uint16_t *>() + (size_t)(pos + off) * ROPE_LEN, ROPE_LEN * 2);
     c.param.sync(XCL_BO_SYNC_BO_TO_DEVICE);
     c.name = std::format("pos{}:{}", pos, off);
+#if HAVE_CHAIN
+    if (cases.empty() && chain > 0) {
+      c.chain = true, c.name = "chain_" + c.name;
+      c_param = xrt::ext::bo{device, 4096}, c_out = xrt::ext::bo{device, (size_t)Q_LEN * 2};
+      c_qkv = xrt::ext::bo{device, (size_t)chain * QKV_LEN * 2};
+      c_q = xrt::ext::bo{device, (size_t)chain * qk_norm_rope_mx::QM_ROW_BYTES};
+      std::memset(c_param.map<char *>(), 0, 4096); // pos 0, rope offset 0
+      std::mt19937 g3(11);
+      for (size_t i = 0; i < (size_t)chain * QKV_LEN; ++i) c_qkv.map<uint16_t *>()[i] = to_bf16(nd(g3));
+      for (xrt::bo *b : {&c_param, &c_qkv}) b->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+      auto qkr = std::make_unique<qk_norm_rope_mx::metadata>(chain, kv_rows, Bind{0, 0}, Bind{1, 0}, Bind{2, 0},
+                                                              Bind{3, 0}, Bind{4, 0}, Bind{5, 0}, Bind{6, 0});
+      npu_utils::npu_runlist &rl = npu.runlist("chain");
+      rl.add(npu.create_app(std::move(qkr)), {c_param, c_qkv, norm, rope, c_q, k, v});
+      rl.add(app, {c.param, qkv, norm, k, v, c_out});
+    }
+#endif
     npu.runlist("one_" + c.name).add(app, {c.param, qkv, norm, k, v, c.out});
     for (int i = 0; i < calls; ++i) npu.runlist("many_" + c.name).add(app, {c.param, qkv, norm, k, v, c.out});
     cases.push_back(std::move(c));
@@ -185,6 +230,49 @@ int main(int argc, char **argv) {
   int fails = 0;
   for (Case &c : cases) {
     const int rope_pos = c.pos + c.off, rows = c.pos + 1;
+    bool chain_ok = true;
+    if (c.chain) { // rows 0..P-1 by qk_norm_rope_mxint8, then row P and out by attn_fused_mx; row P is put back
+      std::vector<uint8_t> row_k((size_t)KV_HEADS * MXROW), row_v(row_k.size()), mxr(MXROW);
+      for (int h = 0; h < KV_HEADS; ++h) {
+        std::memcpy(&row_k[h * MXROW], kc + row_at(h, c.pos), MXROW);
+        std::memcpy(&row_v[h * MXROW], vc + row_at(h, c.pos), MXROW);
+        std::memset(kc + row_at(h, 0), POISON, (size_t)c.pos * MXROW);
+        std::memset(vc + row_at(h, 0), POISON, (size_t)c.pos * MXROW);
+      }
+      std::memset(c_out.map<char *>(), 0xff, (size_t)Q_LEN * 2);
+      for (xrt::bo *b : {&k, &v, &c_out}) b->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+      npu.runlist("chain").run_ms();
+      for (xrt::bo *b : {&k, &v, &c_out}) b->sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+      long kbad = 0, vbad = 0;
+      for (int r = 0; r < c.pos; ++r) {
+        const uint16_t *xr = c_qkv.map<uint16_t *>() + (size_t)r * QKV_LEN;
+        for (int p = 0; p < KV_HEADS / ATT_KV_HEADS; ++p) {
+          std::vector<uint16_t> row(ATT_QKV, 0), kp(DK), qo(std::max(Q_LEN, DQ));
+          std::copy(xr, xr + Q_LEN, row.begin());
+          std::copy(xr + K_AT + p * DK, xr + K_AT + (p + 1) * DK, row.begin() + qwen3_5_spec::attn_k_at);
+          cpux::qk_norm_rope(row.data(), q_norm.data(), k_norm.data(), &r, 1, qo.data(), kp.data());
+          for (int s = 0; s < ATT_KV_HEADS; ++s) {
+            const int h = p * ATT_KV_HEADS + s;
+            const size_t at = kv_at(kv_rows, h, r);
+            quant_row(&kp[s * HEAD_DIM], mxr.data());
+            for (int b = 0; b < MXROW / 33; ++b) kbad += !k_block_ok(kc + row_at(h, r) + b * 33, &mxr[b * 33]);
+            quant_row(xr + V_AT + h * HEAD_DIM, mxr.data());
+            vbad += std::memcmp(vc + row_at(h, r), mxr.data(), MXROW) != 0;
+            dequant_row(kc + row_at(h, r), &kd[at]); // the reference of the case uses the device rows
+            dequant_row(vc + row_at(h, r), &vd[at]);
+            std::copy(&kd[at], &kd[at] + HEAD_DIM, &kb[at]);
+            std::copy(&vd[at], &vd[at] + HEAD_DIM, &vb[at]);
+          }
+        }
+      }
+      for (int h = 0; h < KV_HEADS; ++h) {
+        std::memcpy(kc + row_at(h, c.pos), &row_k[h * MXROW], MXROW);
+        std::memcpy(vc + row_at(h, c.pos), &row_v[h * MXROW], MXROW);
+      }
+      chain_ok = !kbad && !vbad;
+      std::printf("chain: qk_norm_rope_mxint8 (L %d at pos 0) -> attn_fused_mx (pos %d): k blocks bad %ld  v rows bad %ld"
+                  "  %s\n", c.pos, c.pos, kbad, vbad, chain_ok ? "PASS" : "FAIL");
+    }
     const uint16_t *rope_row = rope.map<uint16_t *>() + (size_t)rope_pos * ROPE_LEN;
     // Rope only (no norm): rotate-half on dims 0..ROPE_LEN-1 of one head, the rest as it is; bf16 cos / sin.
     auto rope_head = [&](const uint16_t *src, uint16_t *dst) {
@@ -322,6 +410,11 @@ int main(int argc, char **argv) {
     poison();
     npu.runlist("one_" + c.name).run_ms();
     const Result one = check();
+    if (c.chain) { // the chain out = the out of attn_fused alone on the same rows
+      const bool same_out = std::memcmp(c_out.map<char *>(), c.out.map<char *>(), (size_t)Q_LEN * 2) == 0;
+      std::printf("chain: out == the out of attn_fused_mx alone: %d  %s\n", (int)same_out, same_out ? "PASS" : "FAIL");
+      chain_ok = chain_ok && same_out;
+    }
     npu_utils::npu_runlist &many = npu.runlist("many_" + c.name);
     poison();
     many.run_ms(); // untimed
@@ -334,15 +427,15 @@ int main(int argc, char **argv) {
     }
     std::sort(us.begin(), us.end());
     const bool same = one.bits == last.bits; // a single call and a runlist of calls give the same bits
-    const bool ok = one.ok && last.ok && same;
+    const bool ok = one.ok && last.ok && same && chain_ok;
     fails += !ok;
     uint32_t hash = 2166136261u; // FNV-1a of out | rows
     for (uint16_t b : last.bits) hash = (hash ^ b) * 16777619u;
     std::printf("pos %5d rope %+5d  out rel L2 %.2e cos %.7f  bf16 rel %.2e  k row rel %.2e  k bad %ld  v bad %ld  beyond %ld  nonfinite %d  "
-                "one == runlist %d  %s   %7.1f us/call (warm, median of %d x %d calls; min %.1f max %.1f)  "
+                "one == runlist %d  %s   %7.1f us/call (%s, median of %d x %d calls; min %.1f max %.1f)  "
                 "bits %08x\n",
                 c.pos, c.off, last.rel, last.cosine, last.rel_bf, last.krel, last.k_bad, last.v_bad, last.beyond, last.bad, (int)same,
-                ok ? "PASS" : "FAIL", us[us.size() / 2], reps, calls, us.front(), us.back(), hash);
+                ok ? "PASS" : "FAIL", us[us.size() / 2], rerun ? "1 cold + reruns" : "warm", reps, calls, us.front(), us.back(), hash);
     std::fflush(stdout);
     for (int h = 0; h < KV_HEADS; ++h) { // put the rows back for the next case
       const size_t i = (size_t)h * POISON_ROWS * MXROW;

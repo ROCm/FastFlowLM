@@ -1,6 +1,6 @@
 # dqmm_mxint8 — notes
 
-MXINT8 version of the prefill op dqmm (BRIEF <work>/r2/mxint8/BRIEF.md, proposal rev 8 `../MXINT8_ENGINE_PROPOSAL.md`).
+MXINT8 version of the prefill op dqmm (BRIEF <work>/r2/mxint8/BRIEF.md, proposal rev 8 `../../../MXINT8_ENGINE_PROPOSAL.md`).
 y[L x N] = x W^T. x and y are MX36 (36 B for 32 values: 4 x [E][8 int8], proposal §2). W is Q4_K in DDR (frozen format).
 Optional GLU (silu, act code 2) on interleaved gate/up panels: h = bf16(bf16(silu(g)) u), then MX36.
 Tolerance (user, 2026-11-25: mx ops need not be bit-exact): `mxint8_ref::check`, cos >= 0.999, rel L2 <= 3e-2.
@@ -16,7 +16,7 @@ The sections after "Design" up to "Wave 1" are history: they measured x MX33 and
 - Each K chunk (256 k): Q4_K -> W36 convert (`mx_cvt` asm + `chunk_scales` C), then the MX MMAC.
 - Device convert model (the CPU reference uses the same): a = bf16(S·s), c = bf16(M·m), c' = fp32(c − 128a),
   w = fp32((128+q)·a + c'), then the HW quantize to MXINT8 per 32 k.
-- Sizes in `config.toml`: K_PAD 512, X_K 4096, X_ROWS 128, STREAM_ROWS 512 (mxs x store), AB_K 2048 (twin key, not used).
+- Sizes in `config.toml`: K_PAD 512, X_K 4096, X_ROWS 128, STREAM_ROWS 512 (mxs x store).
 
 ## Files
 - `iron/dqmm_mx_design.py`, `iron/dqmm_mxs_design.py` designs + params headers. `host/dqmm_mxint8_seq.hpp` sequences
@@ -26,6 +26,8 @@ The sections after "Design" up to "Wave 1" are history: they measured x MX33 and
   64x64x256 tile (generator). Regenerated 2026-11-25: identical to the checked-in files.
 - `kernel/asm/gen_cvt_asm.py` -> `mx_cvt.s`: Q4_K -> MXINT8 convert, II 15, 1252 cyc per chunk (C version: 3070-3500).
   It sets crunpacksize 0 and crf2bconvebs 2. Pointers a2 + 7 and c2 + 6 match its address schedule.
+- `kernel/asm/gen_glu_asm.py` -> `glu_asm.s`: GLU tail `mx_glu` (`dqmm_mx`, II 14) and `mx_glus` (`dqmm_mxs`, II 13),
+  4 rows a ZOL trip. Table `GLU_TBL` and the externs are in `dqmm_mx_cvt.hpp`.
 
 ## Results, x MX33 / y bf16 (HW 2026-11-25, `--calls 20`, min of 3 alternating runs, µs). bf16 = dqmm_img.
 "before" = 2026-11-24 build (R fixed at 2). "after" = run-time R (see Balance). Same session, A/B alternated.
@@ -47,7 +49,7 @@ The sections after "Design" up to "Wave 1" are history: they measured x MX33 and
 | glu K2048 L200 N2304 | 229.2 | 180.1 | - |
 | mixed runlist, mx set (42 calls, per call) | 111.0 | 96.6 | - |
 | mixed runlist, img set (51 calls, the 17 cases of dqmm_img) | - | 79.8 | 98.6 |
-- `--set img` runs the 17 cases of `dqmm/host/test_dqmm_img.cpp`. On that set each case is MX <= bf16
+- `--set img` runs the 17 cases of `dqmm/bf16/host/test_dqmm_img.cpp`. On that set each case is MX <= bf16
   (K2048 L192 158.3 vs 178.9, K1536 L100 80.1 vs 105.0, glu N2304 L64 82.0 vs 97.6, K512 L64 37.8 vs 39.3).
 - The old "mixed is 10 % slower" (110.8 vs 100.7) compared two different case sets. The mx set holds heavier cases.
 - Final `make test` (DQ_SKIP removed): 14 cases, 0 FAIL, mixed 97.0 µs/call PASS; times within 1 µs of "after".
@@ -263,7 +265,7 @@ Raw logs and patch scripts: `<work>/r2/mxint8/w/W2-dqmm/`.
 **API (as the twin `dqmm`).** `jobs_metadata(k, glu, job_rows, n_jobs, N, x, w, y)` (or with a `Shape` from
 `job_shape(k, glu, job_rows)`), `jobs(seq, s, n_jobs, N, x, w, y)`. A job is 64 or 32 rows of x against its own
 weight (job j reads `w.arg + lb`). `Shape::job_rows` 0 = linear. Program `dqmm_mx` only; `rerun = true`.
-- A 32-row job sends its 32 x rows twice (the core layout is 64 rows). `dyn_writes` now sets the length of the 8
+- A 32-row job sends its 32 x rows once (wave 4, see below). `dyn_writes` sets the length of the 8
   mem tile y MM2S BDs in every call (32 or M rows), so a 32-row job writes only its 32 rows.
 
 **Test.** `test_dqmm_mxint8 --set none --moe 64,256,1024,2048,4096 [--jobs 32] [--iters 5] [--dyn 0|1]`, as the
@@ -296,5 +298,150 @@ MEMORY 7292 of 188009 cyc. Cycles per 256-k chunk (64 chunks):
 - VLDB cannot load cm registers (KB isa rule-1067, dst mWb): the acc load stays at 1 a cycle on slot A.
 - Trace build: Python refuses a stride of 0 (the GLU y uses a pitch of 2 y rows); no launch_routes in trace mode.
 
-**Open (wave 2).** a) A 32-row leaf for 32-row jobs (about -11 % at L <= 1024; x layout in L1 is 64 rows).
+**Wave 2 results (verified 2026-11-25, HW run + make trace; all hashes equal the base log, 14 cases 0 FAIL).**
+- Step 1: the MoE leaf keeps its sums in registers when M tiles = 1 (`mx_leaf` acc mode with load/store flags),
+  and `mx_scales.s` (asm, 230 cyc, dmb28..31) replaces the C `chunk_scales`. Convert 1442 -> 1375 cyc a chunk
+  (`mx_cvt` 1119 + `mx_scales` 256), leaf 716 -> 470, glu_tile 248.
+- Step 2: `mx_cvt` II 14 has no schedule. `schedule()` finds slots, but `allocate()` fails: the vmac/vmul scalar
+  pairs must be in r0..r7 (pool r2/r4/r6) and their lifetimes do not fit (8 seeds x 100k tries, nS 2..4). Gain was <= 3 %.
+- Bank pins in `iron/dqmm_mx_design.py`: W and y bank 0, x_i and qw_i bank 1+i, scale 1, pick 2, acc 3. Before,
+  W and qw0 shared bank 0. MEMORY stalls 6063 -> 4102 for `mx_cvt`; core 185950 -> 182428 cyc (-1.9 %).
+- `GLU_ROWS` 8 is worse: glu_tile 15850 -> 22947 cyc. It stays 4.
+| L | mx before | mx now (best / median) | twin bf16 | now vs twin |
+|---|---|---|---|---|
+| 64 | 8.21 | 7.52 / 7.56 | 6.53 | +15 % |
+| 256 | 9.18 | 8.38 / 8.86 | 7.10 | +18 % |
+| 1024 | 9.30 | 8.91 / 8.96 | 8.23 | +8 % |
+| 2048 | 13.51 | 12.37 / 12.68 | 12.60 | -2 % |
+| 4096 | 22.85 | 20.41 / 20.83 | 21.85 | -7 % |
+
+**Open (wave 2).** a) DONE in wave 4 (32-row leaf, below).
 b) glu_tile hand asm (-112 cyc a chunk on gate|up). c) Faster convert (open items 1, 3).
+
+**Wave 4: 32-row leaf (verified 2026-11-26, HW run; all hashes equal the base log; 14 + 6 (set k, prog mxk) cases
+0 FAIL; --moe with --jobs 32 and --dyn 1: hashes equal).**
+- A 32-row job sends 32 x rows once. The mem tile x send BDs get D1 wrap 32 (word 9, bits 30:19, maskwrite in
+  `dyn_writes`; `sequence()` writes M back after its last wait, so other calls stay as before). A core x slot (64-row
+  BD, [row 64][step 4] -> [step 4][row 64]) then holds 2 chunks: step s = [chunk A rows 32][chunk B rows 32].
+- RTP M tiles 0 = one 32-row tile. The kernel takes the x slot at the even chunk and frees it after the odd chunk
+  (K_PAD 512: the chunk count is even). glu_tile / plain_tile take the row count.
+- `mx_leaf32.s` (`gen_leaf36_asm.py out.s acc 32`): 16 x pops a step, then `padda [p1], m0` (m0 = 2304, saved in r22)
+  jumps over the other chunk (the FIFO is empty after 16 pops + 2 fills). No load path. Body 164 cyc a chunk
+  (41 cyc a step, bound by the za staging window), prologue 53; mx_leaf: 288 + 115. Size 2316 B; dqmm_mx PM 13360 B.
+- `padda` immediate range is [-512, 511]; `mova m1, #2304` truncates silently: use `movxm`.
+ms per round, best of the run (--moe; L4096 median 20.71 vs 20.83 before):
+| L | before | 32-row leaf | same, --jobs 32 | twin bf16 |
+|---|---|---|---|---|
+| 64 | 7.49 | 6.41 | 6.39 | 6.53 |
+| 256 | 8.37 | 7.15 | 7.16 | 7.10 |
+| 1024 | 8.47 | 7.91 | 7.98 | 8.23 |
+| 2048 | 12.28 | 11.91 | 11.84 | 12.60 |
+| 4096 | 20.36 | 20.68 | 20.09 | 21.85 |
+- glu_tile hand asm: not done. Upper bound (glu_tile removed, wrong bits): 6.14 / 6.88 / 7.41 / 11.00 / 18.66 ms
+  at L 64 / 256 / 1024 / 2048 / 4096 (-4 % to -10 %). The M slot bound (66 of 122 cyc per 4 rows) caps the gain at about 2-4.5 % (46 % of that); the chain is about
+  60 cyc deep and there are 8 y registers, so a 66-cycle schedule needs cm parking moves on the same slot.
+  C variants are slower: GLU_ROWS 2: 84 cyc per 2 rows, 1: 79 per row; a 2-pass split (sig pass, then mul + push)
+  is not pipelined by Peano (61 cyc per row). Peano latencies from the unpipelined pass (for a later asm): vlda acc
+  -> vconv.bf16.fp32 6, -> vconv.fp32.bf16 3, -> vmul 1, vmul -> vmin_ge 6, -> vadd 1, -> vexp2 6, -> vadd 1,
+  -> vmsc 4, -> vmsc 4, -> vmul 4, -> vmul 4, -> vsel 6, -> vmul 1, -> vconv.bf16 5, -> vst 3; vmul bf16 -> vconv 5,
+  -> vmov x 4, -> vconv.fp32.bf16 acc 1, -> vconv.mxint8 3, -> vst.push 3.
+- Convert is now about 80 % of a 32-row chunk (mx_scales 256 + mx_cvt 1119 of about 1700). The pinned banks are
+  nearly full (bank 1: x0 + qw0 + scale = 30976 B; acc 32 KB in bank 3), so moving the scale buffer off the qw0 bank
+  (to cut the mx_cvt MEMORY stalls, about 90 cyc a chunk) was not tried.
+
+## bf16 y option - 2026-11-26
+Request: the MX engine needs MX36 x / bf16 y at the attention qkv (N 9216), the router (N 256) and `project()`.
+**Design.** One run-time RTP bit (YBF), one op, one `plan()`, rows unchanged.
+- dqmm_mx: bit 15. `panel()` rounds the fp32 sums to bf16 (`bf16_half`, noinline) in 32-row halves.
+  A half uses 1024 of the 1152 words of the y slot. The mem tile has 8 more MM2S BDs (ids 8..15,
+  `MT_Y_BF16_BD0` = 8; acquire/release 2, len 2048, sizes [2,1024], strides [1152,1]). The sequence
+  starts these BD ids when y is bf16.
+- dqmm_mxs: bit 14. The kernel skips `mx_rows()`. The y slot grows to `Y_STAGE_WORDS` (2048 words).
+- `host/dqmm_mxint8_seq.hpp`: `y_bf16` (default false) on `dqmm_mx`, `dqmm_mxs` and `dqmm_mxint8::linear_metadata`.
+  GLU + bf16 y throws. Why not a second op: the K loop, convert and leaf are the same; only the epilogue differs.
+- PM .text: dqmm_mx 13904 B (total 14618), dqmm_mxs 10192 B (total 10884), limit 16128.
+**HW results (verified 2026-11-26, HW run).**
+- MX36 y is bit-exact against the build before the change (DQMM_HASH, 0 differ): --set mx 14/14, img 17/17,
+  k 6/6, mx --prog mxs 14/14, img --prog mx 17/17, --moe 128,1024 identical.
+- `--set ybf` (24 cases, auto, --calls 100): 0 FAIL, mixed runlist PASS. The bf16 y equals RNE(fp32 ref) in
+  100 % of values. cos 0.9999986, rel L2 1.63e-3..1.75e-3 (mx bar and bf16 bar PASS).
+  `--prog mxs --set ybf` 24 cases 0 FAIL; `--prog k --ybf 1` 4 cases 0 FAIL.
+- The bf16 dqmm op (bf16 x) on the same shapes: rel L2 about 1.0e-2 vs the same fp32 ref (MX36 x error).
+- Time, K 2048, warm median, us (1 cold + 100 reruns). bf16 op = `../bf16` (bf16 x; its router shape is N 512):
+| N | L | bf16 y | MX36 y | bf16 op |
+|---|---|---|---|---|
+| 9216 | 1 / 8 / 128 | 188.6 / 189.0 / 278.1 | 194.7 / 194.4 / 287.3 | 206.3 / 205.8 / 331.2 |
+| 9216 | 512 / 2048 / 4097 | 561.4 / 1790.7 / 4358.3 | 582.0 / 1879.0 / 4576.2 | 1197.3 / 4610.9 / 9460.4 |
+| 4096 | 1 / 8 / 128 | 108.3 / 108.4 / 155.7 | 112.4 / 111.5 / 162.4 | - |
+| 4096 | 512 / 2048 / 4097 | 293.3 / 894.3 / 2129.0 | 309.3 / 942.4 / 2231.2 | - |
+| 512 | 1 / 8 / 128 | 37.8 / 37.9 / 48.8 | 38.7 / 38.7 / 49.9 | 49.5 / 49.5 / 69.6 |
+| 512 | 512 / 2048 / 4097 | 100.8 / 242.3 / 499.3 | 102.3 / 253.2 / 517.4 | 130.6 / 318.5 / 558.0 |
+| 256 | 1 / 8 / 128 | 66.3 / 66.3 / 66.5 | 68.3 / 67.2 / 67.4 | - |
+| 256 | 512 / 2048 / 4097 | 90.1 / 206.4 / 410.4 | 91.0 / 210.1 / 420.0 | - |
+- Open: GLU with a bf16 y; MoE jobs with a bf16 y; the engine does not use the option yet. N 256 at small L
+  (66 us, mxs) is slower than N 512 on dqmm_mx (38 us): `plan()` sends N 256 to mxs (not tuned here).
+
+## Engine qkv (step 4b) - 2026-11-26
+- The step 4b baseline was wrong. At L >= 129 the bf16 engine runs the `dqmm_s` image for qkv, not `dqmm_img`:
+  1225 us at L 1024, 2317 us at L 2048 (op test). (verified 2026-11-26, HW run)
+- mx qkv (mxs image, bf16 y): 1.13-1.17 ms (L 1024), 1.88 ms (L 2048). In the engine, one extra mx qkv call
+  costs 1.02 / 1.89 ms (L 1024 / 2048). (verified 2026-11-26, HW run)
+- So the gain of 4b is about 0.1-0.2 ms (L 1024) and 0.4 ms (L 2048) a qkv call, not 2.4x. (verified 2026-11-26, HW run)
+
+## MoE expert path optimization - 2026-11-26
+- Jobs are core-bound. Floor (launch + compute): gate|up about 8.6 us a job, down about 4.3 us a job.
+  The DDR time is less than the compute time. (verified 2026-11-26, trace + model)
+- Cause 1: `plain_tile` (down jobs) took about 14 cycles a row (objdump). Fix: 4 rows a trip
+  (4 loads, then 4 `fifo_st_push_conv_v64mxint8_ebs32`). Now about 6 cycles a row. (verified 2026-11-26, objdump)
+- Cause 2: `make_pick` was `optnone` and took 43.6k cycles at each core start. The engine reloads the PDI,
+  so each runlist paid it. Fix: noinline, a vector zero store of each 32-lane row, then one scalar
+  `PICK_SCALE` store a row. Same change in `dqmm_mxs.cc`. (verified 2026-11-26, trace)
+- `glu_tile` (gate|up jobs): 127 bundles for 4 rows (about 32 cycles a row), 8 stack spills, 42 vmov.
+  The vector-op bound is about 20 cycles a row. `GLU_ROWS` 2 gave 42 cycles a row, `GLU_ROWS` 8 gave 44 (spills).
+  `GLU_ROWS` stays 4. Now hand asm: see "glu_tile hand asm" below. (verified 2026-11-26, objdump)
+- Trace-only: `dqmm_mx_design.py` drops the bf16 y BDs when `trace_size` is set (no change in production).
+  The gate|up trace still fails (N 1024: assert "call takes R 1"; N 2048 GLU: ert state 8 timeout). Open.
+- Time, us a job, 32-job calls, `--moe 1024,2048 --dyn 1`, L 1024 (L 2048 is noisy):
+| job | bf16 | mx before | mx after |
+|---|---|---|---|
+| down 32 rows | 11.0 | 12.16 | 10.84-10.88 |
+| down 64 rows | 13.9 | 14.52 | 12.99-13.39 |
+| gate,up 32 rows | 20.2 | 20.08 | 19.28-20.86 |
+| gate,up 64 rows | 25.9 | 23.04 | 23.06-23.33 |
+  (verified 2026-11-26, HW run)
+- Output hashes identical (moe_1024 `8e34854402b245f1 ed77d2db089e918f`, moe_2048 `40c8473f26ce6015 e04347c2f83abbc6`).
+  `make test` 20 cases 0 FAIL; `run_all_tests.sh` dqmm_mxint8 27 PASS, dqmm 304 PASS. (verified 2026-11-26, HW run)
+- PM: `dqmm_mx` 14000 B (2128 B free), `dqmm_mxs` 10192 -> 10096 B. (verified 2026-11-26, build)
+- Engine `qwen3_6_moe_mxint8_npu`, same synth, only the pkg changes, 3 rounds x 3 passes, medians:
+  chunk 1024 total 71.02 -> 68.06 ms (-4.2 %), MoE jobs 34.75 -> 32.15 ms (-7.5 %);
+  chunk 2048 total 116.94 -> 113.82 ms (-2.7 %), MoE jobs 53.54 -> 50.72 ms (-5.3 %); decode 4.11 -> 4.13 ms a token.
+  (verified 2026-11-26, HW run)
+
+## glu_tile hand asm - 2026-11-26
+- `glu_tile` is now the asm leaf `mx_glu` / `mx_glus` (`kernel/asm/glu_asm.s`, from `gen_glu_asm.py`).
+  Cycles a row: C 32 (static, objdump) -> asm 14 (`dqmm_mx`) / 13 (`dqmm_mxs`). (verified 2026-11-26, generator)
+- Three HW rules for a `vst.push.288.conv.mxint8.fp32`. If one is broken, the output is not bit-exact:
+  1. The push reads its source register up to 6 cycles late. Do not write that register in the 6 cycles after the push
+     (`GLU_STR` 6). Symptom: garbage from row 4 on (`mxs` at II 14 with `vmul.f` into the source 1 cycle later).
+  2. No S-slot `vconv.bf16.fp32` 1..6 cycles after a push (`GLU_PW` 6). Symptom: +-1 mantissa LSB on 2-8 % of the
+     elements, row 0 exact, the same bits for each bad schedule. A conv 5 cycles after the push failed.
+  3. No M-slot `vconv.fp32.bf16` in the same bundle as a push (`GLU_CH0` 1). Same symptom as rule 2.
+  (verified 2026-11-26, HW run: 13 schedules, 3 glu cases compared bit by bit with the C output)
+- Rules 2 and 3 set the II: 2 pushes + 4 S convs in the S slot, 7 cycles after a push closed to S convs.
+  II 12 found no schedule (20000 tries x 3 seeds).
+- Bisect tool: a serial schedule (II 66, nothing overlaps) was exact. Then add overlap one rule at a time.
+- PM (.text): `dqmm_mx` 14000 -> 15632 B (496 B free), `dqmm_mxs` 10096 -> 12048 B. (verified 2026-11-26, llvm-size)
+- Hashes of all 20 `make test` cases and of the MoE jobs are identical to the C version. `make test` 20 cases 0 FAIL;
+  `run_all_tests.sh` dqmm_mxint8 27 PASS. (verified 2026-11-26, HW run)
+- Time, us a job, `--moe 1024,2048 --dyn 1`, median of 3 alternating runs (skip = GLU removed, wrong bits):
+| job | C | asm | skip |
+|---|---|---|---|
+| gate,up 32 rows L 1024 | 19.68 | 19.12 (-2.8 %) | 18.96 |
+| gate,up 64 rows L 1024 | 22.53 | 21.45 (-4.8 %) | 21.14 |
+| gate,up 32 rows L 2048 | 20.06 | 18.97 (-5.4 %) | 19.12 |
+| gate,up 64 rows L 2048 | 22.95 | 21.42 (-6.7 %) | 21.14 |
+  The asm is within 0.3 us of the skip bound. (verified 2026-11-26, HW run)
+- Engine `qwen3_6_moe_mxint8_npu`, same synth, only the pkg changes, 3 rounds x 3 passes, medians:
+  chunk 1024 total 67.99 -> 65.94 ms, MoE jobs 31.95 -> 31.48 ms (-1.5 %);
+  chunk 2048 total 111.94 -> 110.87 ms, MoE jobs 50.53 -> 49.85 ms (-1.3 %); decode 4.11 -> 4.11 ms a token.
+  `--cpu 1`: all 34 cos / rel lines identical to the C version. (verified 2026-11-26, HW run)

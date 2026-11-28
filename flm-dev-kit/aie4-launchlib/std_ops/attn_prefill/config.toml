@@ -1,8 +1,8 @@
-# attn_prefill/config.toml -- the default model numbers of attn_prefill
+# attn_prefill/bf16/config.toml -- the default model numbers of attn_prefill
 # (Qwen3.6-35B-A3B).
 #
-# attn_prefill/iron/attn_prefill_design.py reads this file. An engine can give
-# its own file: make -C attn_prefill package CONFIG=PATH. The file must have
+# attn_prefill/bf16/iron/attn_prefill_design.py reads this file. An engine can give
+# its own file: make -C attn_prefill/bf16 package CONFIG=PATH. The file must have
 # each key below and no other key.
 
 # Dimension of a head (q, k and v). The design supports 256 only.
@@ -21,4 +21,4 @@ KV_HEADS = 2
 HAS_GATE = true
 
 # There is no key for the context length: attn_prefill_row serves each pos + L
-# up to the cache rows (kv_rows) of its app (attn_prefill/NOTES.md section 7).
+# up to the cache rows (kv_rows) of its app (attn_prefill/bf16/NOTES.md section 7).

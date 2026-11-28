@@ -2,7 +2,7 @@
 
 > STATE 2026-11-14 (step 9 check): 2 programs, `mvm` and `mvm_glu`. Key `X_K` (4096; it was `K_MAX`). Activation codes 0 none, 1 GELU, 2 silu (`common/act_codes.py`). `make test` 6 PASS, 0 timeouts.
 > Final speed: 256 x 2048 13.5 us (10.5 us with `fill_idle` OFF; "State today" below is the value of 2026-11-12), 8192 x 2048 83.7 us, lm_head 248320 x 2048 2161 us (136 GB/s, 100 % of model;
-> [../BENCHMARK_2026-11-14.md](../BENCHMARK_2026-11-14.md)). The norm-mode "slowdown" at 2048 rows was a test artefact (fixed: 29.2 us). Overview: [../HANDOVER.md](../HANDOVER.md).
+> [../../BENCHMARK_2026-11-14.md](../../BENCHMARK_2026-11-14.md)). The norm-mode "slowdown" at 2048 rows was a test artefact (fixed: 29.2 us). Overview: [../../HANDOVER.md](../../HANDOVER.md).
 
 mvm computes y = W x. W is a Q4_K matrix [M x K] in DDR and x is one bf16 row. The op uses 12 cores (3 columns x 4).
 Decode calls it for the projections of a token: qkv + z (12288 x 2048, 2 segments), attention qkv (9216 x 2048),
@@ -46,7 +46,7 @@ The old notes give one date range (11-06 to 11-09) for the first four rows.
 | 11-12 night | activation in the RTP word | design: `ACT_*`, `RTP_ACT_OFFSET`; kernel: silu / GELU in `mvm` and `mvm_glu`; host: `act` argument; tests: `--act N` | `--act 0`: speed and the y hash are the same as before (2048 x 2048 27.6 us, 256 x 2048 10.5, 2048 x 4096 46.1; load not controlled); `--act 1` and `2` against the CPU: rel L2 below 2e-3 | one program serves different activations |
 | 11-14 | act codes as `mm` | design: `ACT_*` from `common/act_codes.py`: 0 none, 1 GELU, 2 silu (were 1 silu, 2 GELU); host: the check of `act`; tests: the CPU reference reads `mvm::ACT_*` | 6 PASS `make test` for `--act 0, 1, 2`; `mvm_glu` 3 PASS each; same rel L2 for the same function | one code set for `mvm` and `mm` |
 | 11-12 eve | dead code out | design: the names `X_WORDS`, `XH_WORDS`, `Y_WORDS` (nobody read them) and the parameter `loop_from` of `chain()` (always 0); host: the overload `sequence(seq, M, K, x, w, y)` (no caller: the tests and the engine use `metadata` and `sequence_norm`); `#include`s, comments and README text that were wrong (norm path, X_LEN, test names, `docs/q4k_weights.md`) | no kernel change: the 6 kernel objects (`mvm`, `mvm_glu` and their asm leaves) are byte for byte the same; `make test` rc 0, 6 PASS (3 runs) | - |
-| 2026-11-14 | final benchmark after `fill_idle` | no code change. One method for all ops: 1 cold + 100 reruns, 3 rounds, load 0.4 to 1.5 (`../BENCHMARK_2026-11-14.md`) | plain 256x2048 10.4 -> 13.5; plain 2048x2048 29.0 -> 28.3; plain 8192x2048 88.1 -> 83.7; plain 2048x4096 48.7 -> 47.0; plain 98304x2048 885.3 -> 867.7; norm 9216 x 2048 (attention qkv) 99.1 -> 112.8; norm 8192 + 4096 x 2048 (qkv + z) 127.8 -> 123.3; norm lm_head 248320 x 2048 (20 reruns) 2289 -> 2161; mvm_glu norm 2048 x 2048, act 2 (silu) 32.2 -> 40.4; mvm_glu norm 2048 x 2048, act 0 (gate x up) 32.2 -> 41.4; mvm norm 2048 x 2048, act 0 32.3 -> 40.7. Unit: us a call. | `fill_idle` for 256 x 2048 (+3.0 us; OFF 10.5). Norm 2048 and glu 2048: +8 us, cause open |
+| 2026-11-14 | final benchmark after `fill_idle` | no code change. One method for all ops: 1 cold + 100 reruns, 3 rounds, load 0.4 to 1.5 (`../../BENCHMARK_2026-11-14.md`) | plain 256x2048 10.4 -> 13.5; plain 2048x2048 29.0 -> 28.3; plain 8192x2048 88.1 -> 83.7; plain 2048x4096 48.7 -> 47.0; plain 98304x2048 885.3 -> 867.7; norm 9216 x 2048 (attention qkv) 99.1 -> 112.8; norm 8192 + 4096 x 2048 (qkv + z) 127.8 -> 123.3; norm lm_head 248320 x 2048 (20 reruns) 2289 -> 2161; mvm_glu norm 2048 x 2048, act 2 (silu) 32.2 -> 40.4; mvm_glu norm 2048 x 2048, act 0 (gate x up) 32.2 -> 41.4; mvm norm 2048 x 2048, act 0 32.3 -> 40.7. Unit: us a call. | `fill_idle` for 256 x 2048 (+3.0 us; OFF 10.5). Norm 2048 and glu 2048: +8 us, cause open |
 | 2026-11-14 | step 7g: bisect of the norm 2048 "regression" | test change only (`host/test_mvm_norm.cpp`: the CPU reference runs after all runlists); no op change | norm 2048 40.7 -> 29.2; glu 2048 40.4 -> 29.1; norm 9216 112.8 -> 92.8; norm 8192 + 4096 123.3 -> 121.5 (test numbers; the op was the same) | the slow numbers were an artefact of the test (CPU reference before the timed list), see section 3 |
 
 | 11-18 | xs once a launch | kernel: x 2^k (bf16) of all chunks made one time in `launch()` (in place in plain mode, over gamma in norm mode); `chunk()` takes xs. Removes a serial 8 x 15-bundle loop from each chunk | interleaved A/B, 3 rounds, median [range]: 2048 x 2048 30.3 [30.1-30.5] -> 29.6 [29.5-30.0]; 512 x 2048 16.2 -> 15.8; 2048 x 4096 49.3 -> 48.8; 8192 x 2048 84.7 -> 83.7; glu act 2 mix 29.4 -> 28.6; norm: noise | bit-exact (all y and out hashes equal); about 110 cycles less a chunk for the 2nd and later panels of a launch. REVERTED (user, 2026-11-19): gain too small for a DDR-bound op; the kernel stays as before |
@@ -61,7 +61,7 @@ The old notes give one date range (11-06 to 11-09) for the first four rows.
 ## 3. Speed today
 
 <!-- bench-2026-11-14 -->
-Final benchmark 2026-11-14 (after the `fill_idle` fix of the launch library; load 0.4 to 1.5; 1 cold call + 100 reruns, median of 5 runs, median of 3 rounds; every case, the method and the model in `../BENCHMARK_2026-11-14.md`). This table replaces the numbers of 2026-11-12. `% of model` = model time / measured time. `change` = against the value of 2026-11-12 (the table below).
+Final benchmark 2026-11-14 (after the `fill_idle` fix of the launch library; load 0.4 to 1.5; 1 cold call + 100 reruns, median of 5 runs, median of 3 rounds; every case, the method and the model in `../../BENCHMARK_2026-11-14.md`). This table replaces the numbers of 2026-11-12. `% of model` = model time / measured time. `change` = against the value of 2026-11-12 (the table below).
 
 | case | warm us | rerun us | min | GB/s | % of model | 11-12 | change |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -160,7 +160,7 @@ the quiet-machine numbers: [NOTES_ARCHIVE.md](NOTES_ARCHIVE.md) section 3. Floor
 - FIXED 2026-11-12, in `gdn_decode`. The `mvm` call right after `gdn_decode` gave a wrong y: each core's y was one word late;
   the extra first word was the header of its first y packet. Cause: the core streams of `gdn_decode` (circuit, to mem tile
   S2MM 2, 3, 6, 7) ended without TLAST, so the drop-header logic stayed inside a frame (spec 3.4.2.3.1 p.97, 3.6.7 p.157;
-  HW: 3 of 3 wrong / 0 of 3 wrong). Test: `gdn_decode/host/test_gdn_then_mvm.cpp` (`make -C gdn_decode test`).
+  HW: 3 of 3 wrong / 0 of 3 wrong). Test: `gdn_decode/bf16/host/test_gdn_then_mvm.cpp` (`make -C gdn_decode/bf16 test`).
 - Hazard (rule for the program that runs BEFORE mvm). Since 2026-11-19 only mem tile S2MM 0 (W of row 0), S2MM 2 of column 0
   (y of core 0_0) and shim 0 S2MM 1 (`[x | h']`) take packets. A program that sends a circuit stream from a core (`put_ms`)
   to one of these ports must put TLAST on its last word. `gdn_decode` and `attn_fused_r` have TLAST. A DMA MM2S stream has
@@ -173,7 +173,7 @@ the quiet-machine numbers: [NOTES_ARCHIVE.md](NOTES_ARCHIVE.md) section 3. Floor
   Not tested: act 1 or 2 with other shapes than the test defaults.
 - Limit. M and K are multiples of 256. K <= `X_K`. At most 5 segments a call.
 - Test. `make test` also builds and runs rms_add (`TEST_OPS`). Do not build rms_add at the same time.
-  `make -C gdn_decode test` builds the package of this op too (its `test_gdn_then_mvm`, since 2026-11-12).
+  `make -C gdn_decode/bf16 test` builds the package of this op too (its `test_gdn_then_mvm`, since 2026-11-12).
 - Trace. The Python trace sequence in `iron/mvm_design.py` is a copy of `host/mvm_seq.hpp`. Change both together.
   `host/trace_mvm.cpp` runs one launch only.
 
@@ -189,12 +189,12 @@ overload `mvm::sequence(seq, M, K, x, w, y)` is gone (2026-11-12 evening; `mvm::
 
 ## 9. How to build, test, trace; where the detail is
 
-- `make -C mvm package | test | trace | dataflow`. `make test ARGS="--calls N"` (default 100).
+- `make -C mvm/bf16 package | test | trace | dataflow`. `make test ARGS="--calls N"` (default 100).
   `test_mvm` takes `--shapes`. `test_mvm_norm` takes `--segs M,M..` and `--glu 1`.
 - `make trace`: one plain call of 8192 x `X_K` (`TRACE_M`, `TRACE_K`). Output in `build/trace/mvm/`.
 - `config.toml`: `D` (K of norm mode), `X_K`, `EPS`. There is one general kernel. No size is hard-wired. No tuned variant.
-- Detail: [README.md](README.md) (floorplan, norm mode, launch sequence), `../redesign/decode/REPORT.md` (floors, probes),
-  `../redesign/notes_archive_2026-11-12/mvm_NOTES.md` (the full old log); the full text of these notes before 2026-11-23: [NOTES_ARCHIVE.md](NOTES_ARCHIVE.md).
+- Detail: [README.md](README.md) (floorplan, norm mode, launch sequence), `../../redesign/decode/REPORT.md` (floors, probes),
+  `../../redesign/notes_archive_2026-11-12/mvm_NOTES.md` (the full old log); the full text of these notes before 2026-11-23: [NOTES_ARCHIVE.md](NOTES_ARCHIVE.md).
 - Prototypes: `aie4-prototypes/Q4_K_bf16_MVM_single_tile` (asm tile loop, 422 cycles a chunk; packed prologue) and
   `aie4-prototypes/Q4_K_bf16_MVM_single_column`. A prototype number is a hypothesis until it is measured here.
   In production: the asm q groups. Not in production: the packed prologue, q on the core stream (344 cycles a chunk).

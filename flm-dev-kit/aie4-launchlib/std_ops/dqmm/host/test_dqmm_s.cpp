@@ -24,7 +24,7 @@
 
 #include "cpu_ref.hpp"
 #include "dqmm_seq.hpp"
-// The old static stream programs (the A/B and bit-equality references of stage D) are in ../../deprecated/dqmm/stage_d_ab/ (README there). Without them
+// The old static stream programs (the A/B and bit-equality references of stage D) are in deprecated/dqmm/stage_d_ab/ (removed in 01b1d046a, git history) (README there). Without them
 // in host/ the test checks against the CPU only.
 #if __has_include("dqmm_old.hpp")
 #include "dqmm_old.hpp"

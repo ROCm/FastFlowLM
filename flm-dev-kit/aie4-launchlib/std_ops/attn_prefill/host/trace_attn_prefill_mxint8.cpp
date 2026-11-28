@@ -5,7 +5,7 @@
 //
 // Runs the ELF of the trace build (aiecc, the design's own runtime sequence; one call of TRACE_L tokens at
 // TRACE_POS, static lengths) with plain XRT. The inputs are those of test_attn_prefill_mx.cpp: MXINT8 K / V caches,
-// MX36 q, a bf16 gate (rows of Q_HEADS x HEAD_DIM). The CPU check is on a few tokens. The trace goes to trace.bin.
+// MX36 q, an MX36 gate (rows of Q_HEADS x HEAD_DIM). The CPU check is on a few tokens. The trace goes to trace.bin.
 // The buffers are hdr, q, gate, k, v, scratch, out; with no HAS_GATE: hdr, q, k, v, scratch, out
 // (trace_nogate.toml has buffer_index 6).
 //
@@ -55,7 +55,7 @@ int main(int argc, char **argv) {
   const size_t mx_bytes = (size_t)KVH * kv_rows * MXB;
   std::vector<size_t> sizes{(size_t)apr::HDR_WORDS * 4, L8 * QMB};
   if (HAS_GATE)
-    sizes.push_back((size_t)L8 * QD * 2);
+    sizes.push_back(L8 * QMB);
   for (size_t n : {mx_bytes, mx_bytes, apr::scratch_elems(blocks) * 2, L8 * QMB}) sizes.push_back(n);
   std::vector<xrt::bo> bo;
   for (size_t n : sizes) bo.push_back(xrt::ext::bo{device, n});
@@ -75,8 +75,11 @@ int main(int argc, char **argv) {
     mxint8_ref::round_mx36(x.data(), QD, bo[1].map<uint8_t *>() + t * QMB, qf.data() + (size_t)t * QD);
   }
   if (HAS_GATE) {
-    uint16_t *gate = bo[2].map<uint16_t *>();
-    for (size_t i = 0; i < gf.size(); ++i) gf[i] = mxint8_ref::u2f((uint32_t)(gate[i] = mxint8_ref::to_bf16(nd(gen))) << 16);
+    std::vector<float> x(QD);
+    for (int t = 0; t < L8; ++t) {
+      for (float &a : x) a = nd(gen);
+      mxint8_ref::round_mx36(x.data(), QD, bo[2].map<uint8_t *>() + t * QMB, gf.data() + (size_t)t * QD);
+    }
   }
   for (int pass = 0; pass < 2; ++pass) {  // MXINT8 caches; the rows past the chunk: E = 255 (must be masked)
     uint8_t *dev = bo[pass ? V : K].map<uint8_t *>();

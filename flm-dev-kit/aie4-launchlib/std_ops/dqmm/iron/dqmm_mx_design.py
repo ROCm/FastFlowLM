@@ -1,10 +1,10 @@
 #
-# dqmm_mxint8/iron/dqmm_mx_design.py -- y = x W^T, x MXINT8, W Q4_K chunks, on the 12 cores of npu3.
+# dqmm/mxint8/iron/dqmm_mx_design.py -- y = x W^T, x MXINT8, W Q4_K chunks, on the 12 cores of npu3.
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 #
-"""The dqmm_mx design (the run-time image of ../dqmm/iron/dqmm_design.py with an MXINT8 x). This file is the only place of the numbers.
+"""The dqmm_mx design (the run-time image of dqmm/bf16/iron/dqmm_design.py with an MXINT8 x). This file is the only place of the numbers.
 
   python3 dqmm_mx_design.py [--config PATH]                 print the design (MLIR)
   python3 dqmm_mx_design.py [--config PATH] --header PATH   write dqmm_mx_params.hpp
@@ -48,10 +48,9 @@ CONFIG = {
     "X_K": (int, "The largest K of a call (a multiple of K_PAD): K of the x store of the mem tile."),
     "X_ROWS": (int, "Rows of x in one mem tile block: 64 or 128 (1 or 2 M tiles of 64 rows)."),
     "STREAM_ROWS": (int, "Rows of x of the stream image dqmm_mxs (not used here)."),
-    "AB_K": (int, "K of the alpha | beta panel (not used here)."),
 }
 MT_BYTES = 3 << 20
-RTP_KC_BITS, RTP_MT_SHIFT, RTP_GLU_SHIFT, RTP_PANELS_SHIFT = 12, 12, 14, 15  # RTP word: chunks | M tiles | GLU | panels
+RTP_KC_BITS, RTP_MT_SHIFT, RTP_GLU_SHIFT, RTP_YBF_SHIFT, RTP_PANELS_SHIFT = 12, 12, 14, 15, 16  # RTP word: chunks | M tiles | GLU | bf16 y | panels
 K_CHUNKS_MAX = (1 << RTP_KC_BITS) - 1
 FIRST_ROW = 2
 STACK_BYTES = 4096
@@ -93,7 +92,9 @@ def make_numbers(config):
     n.add("RTP_KC_BITS", RTP_KC_BITS, "RTP word: bits of the K chunks of a panel.")
     n.add("RTP_MT_SHIFT", RTP_MT_SHIFT, "RTP word: shift of the M tiles (2 bits).")
     n.add("RTP_GLU_SHIFT", RTP_GLU_SHIFT, "RTP word: shift of the GLU bit.")
+    n.add("RTP_YBF_SHIFT", RTP_YBF_SHIFT, "RTP word: shift of the bf16-y bit (0: MX36 y).")
     n.add("RTP_PANELS_SHIFT", RTP_PANELS_SHIFT, "RTP word: shift of the panels of the call.")
+    n.add("HALF_Y_BF16_WORDS", n.M // 2 * n.N_OUT // 2, "int32 of a bf16 y half (32 rows of 64 bf16): one core y slot.")
     n.add("Y_SLOTS", 2, "y slots of a core.")
     n.add("PP_IDX_Y", 0, "Index in the ping-pong buffer: the y slot of the next M tile.")
     n.add("PP_IDX_Q", 1, "Index in the ping-pong buffer: the Q4_K slot of the next chunk.")
@@ -111,6 +112,7 @@ def make_numbers(config):
     n.add("X_REPLAYS", 2, "Most rounds of an item: the mem tile sends an x fill up to this many times (the call picks 1 or 2).")
     n.add("COLS", 3, "Columns of the design.")
     n.add("ROWS", 4, "Cores in a column.")
+    n.add("MT_Y_BF16_BD0", 2 * n.ROWS, "Mem tile MM2S y BD of core 0 in a bf16-y call (BD MT_Y_BF16_BD0 + j: core j / 2).")
     n.add("ROUND_COLS", n.N_TILE * n.ROWS, "Output features of a round.")
     n.add("SLOTS", 2, "Items in flight in a column (3 shim BDs each: x, W, y).")
     n.add("SHIM_X", 0, "Shim MM2S channel of x.")
@@ -145,13 +147,14 @@ def design(n, trace_size=0):
     def core_tile(ct, c, r, panel, zero_int32, make_pick):
         tag = f"{c}_{r}"
         # 128 B aligned buffers first (the leaf's acc and FIFO data), the small ones last
-        acc = buffer(ct, acc_ty, name=f"dqmx_acc_{tag}")
-        w = buffer(ct, w_ty, name=f"dqmx_w_{tag}")
-        x = [buffer(ct, x_ty, name=f"dqmx_x{i}_{tag}") for i in range(2)]
-        qw = [buffer(ct, qw_ty, name=f"dqmx_qw{i}_{tag}") for i in range(2)]
-        y = [buffer(ct, y_ty, name=f"dqmx_y{i}_{tag}") for i in range(n.Y_SLOTS)]
-        scale = buffer(ct, scale_ty, name=f"dqmx_scale_{tag}")
-        pick = buffer(ct, pick_ty, name=f"dqmx_pick_{tag}")
+        # Banks: W (the store FIFO of mx_cvt) shares no bank with a qw (vldb reads, DMA of the next chunk)
+        acc = buffer(ct, acc_ty, name=f"dqmx_acc_{tag}", mem_bank=3)
+        w = buffer(ct, w_ty, name=f"dqmx_w_{tag}", mem_bank=0)
+        x = [buffer(ct, x_ty, name=f"dqmx_x{i}_{tag}", mem_bank=1 + i) for i in range(2)]
+        qw = [buffer(ct, qw_ty, name=f"dqmx_qw{i}_{tag}", mem_bank=1 + i) for i in range(2)]
+        y = [buffer(ct, y_ty, name=f"dqmx_y{i}_{tag}", mem_bank=0) for i in range(n.Y_SLOTS)]
+        scale = buffer(ct, scale_ty, name=f"dqmx_scale_{tag}", mem_bank=1)
+        pick = buffer(ct, pick_ty, name=f"dqmx_pick_{tag}", mem_bank=2)
         pp = buffer(ct, pp_ty, name=f"dqmx_pp_{tag}")
         rtp = buffer(ct, vector(1, np.int32), name=f"{n.RTP_BUF_NAME}_{tag}")
         go = lock(ct, lock_id=LOCK_GO, init=0, sym_name=f"{n.GO_LOCK_NAME}_{tag}")
@@ -191,7 +194,9 @@ def design(n, trace_size=0):
         rows = range(n.ROWS)
         x_l2 = [buffer(mt, x_l2_ty, name=f"dqmx_mt_x{i}_{c}") for i in range(2)]
         w_l2 = [[buffer(mt, qw_ty, name=f"dqmx_mt_w{r}_{i}_{c}") for i in range(2)] for r in rows]
-        y_l2 = [[buffer(mt, y_ty, name=f"dqmx_mt_y{r}_{i}_{c}") for i in range(2)] for r in rows]
+        # 2 y slots of core r in one buffer: 2 MX36 tiles, or the 2 halves of one bf16 tile
+        y_l2 = [buffer(mt, vector(2 * n.M * n.Y_ROW_WORDS, np.int32), name=f"dqmx_mt_y{r}_{c}") for r in rows]
+        yw = n.M * n.Y_ROW_WORDS
         x_free = lock(mt, init=2 * R, sym_name=f"{n.MT_XFREE_NAME}_{c}")
         x_ready = lock(mt, init=0, sym_name=f"{n.MT_XREADY_NAME}_{c}")
         w_free = [lock(mt, init=2) for _ in rows]
@@ -207,7 +212,7 @@ def design(n, trace_size=0):
                   [Bd(x_l2[i], x_free, x_ready, release_count=R, acquire_count=R, **fill) for i in range(2)]),
             Chain(DMAChannelDir.S2MM, MT_S2MM_W, [Bd(w_l2[r][i], w_free[r], w_ready[r]) for i in range(2) for r in rows]),
         ]
-        chains += [Chain(DMAChannelDir.S2MM, MT_S2MM_Y0 + r, [Bd(y_l2[r][i], y_free[r], y_ready[r]) for i in range(2)])
+        chains += [Chain(DMAChannelDir.S2MM, MT_S2MM_Y0 + r, [Bd(y_l2[r], y_free[r], y_ready[r], offset=i * yw, length=yw) for i in range(2)])
                    for r in rows]
         chains.append(Chain(DMAChannelDir.MM2S, MT_MM2S_X, [Bd(x_l2[j // R], x_ready, x_free, **send) for j in range(2 * R)]))
         chains += [Chain(DMAChannelDir.MM2S, MT_MM2S_W[r], [Bd(w_l2[r][i], w_ready[r], w_free[r]) for i in range(2)])
@@ -216,7 +221,13 @@ def design(n, trace_size=0):
         y_bds = []
         for j in ([0, 2, 4, 6, 1, 3, 5, 7] if trace_size else range(2 * n.ROWS)):  # trace: the 1 M tile order
             r, t = divmod(j, 2)
-            y_bds.append(Bd(y_l2[r][t], y_ready[r], y_free[r]))
+            y_bds.append(Bd(y_l2[r], y_ready[r], y_free[r], offset=t * yw, length=yw))
+        # bf16 y: BD MT_Y_BF16_BD0 + j = core j / 2, the 2 halves (slots 0, 1) of one tile; the call sets the next-BD fields
+        # trace: no bf16 BDs (no host write sets the next-BD fields: the MX36 ring would run into them)
+        hw = n.HALF_Y_BF16_WORDS
+        for j in range(0 if trace_size else 2 * n.ROWS):
+            y_bds.append(Bd(y_l2[j // 2], y_ready[j // 2], y_free[j // 2], acquire_count=2, release_count=2,
+                            length=2 * hw, sizes=(2, hw), strides=(yw, 1)))
         chains.append(Chain(DMAChannelDir.MM2S, MT_MM2S_Y, y_bds))
 
         @memtile_dma(mt)

@@ -4,7 +4,7 @@
 > user 2026-11-18, commit `b3be78ff9`; the per-column uC split of 2026-11-14 is gone). The kernel loop and MMAC changes of
 > 2026-11-17 are in the code (committed with `b3be78ff9`). `GROUP` = V_HEADS / QK_HEADS is 1 or 2 (`a60715ed1`, 11-17).
 > A run-time valid row count V (word `ABW_VALID` of ab_w) since 11-18 (`3c9ed0bd4`). Last speed measured (11-17, A/B):
-> L 1 65, L 32 91, L 256 554, L 2048 4145, L 8192 16527 us. NOT measured after the single-uC change. Overview: [../HANDOVER.md](../HANDOVER.md).
+> L 1 65, L 32 91, L 256 554, L 2048 4145, L 8192 16527 us. NOT measured after the single-uC change. Overview: [../../HANDOVER.md](../../HANDOVER.md).
 > Full text before 2026-11-23: [NOTES_ARCHIVE.md](NOTES_ARCHIVE.md).
 
 gdn_prefill runs the gated delta rule over L tokens (prefill) for the v heads of a linear-attention layer, on 12 cores.
@@ -57,7 +57,7 @@ Rows before 11-12 name `gdn_prefill` = token-serial, `gdn_prefill_chunk` = the c
 
 Latest (11-17, A/B, 1 cold + 100 reruns, 20 above L 2048; before the single-uC change): L 1 65, L 32 91, L 256 554,
 L 2048 4145 us (2.02 us a token), L 8192 16527 us. Final benchmark 2026-11-14 (before the 11-17 kernel; method in
-`../BENCHMARK_2026-11-14.md`; model `max(44, 5 + 0.427 L)` us):
+`../../BENCHMARK_2026-11-14.md`; model `max(44, 5 + 0.427 L)` us):
 
 | case | rerun us | min | % of model |
 |---|---:|---:|---:|
@@ -140,12 +140,12 @@ L 2048 4145 us (2.02 us a token), L 8192 16527 us. Final benchmark 2026-11-14 (b
 
 ## 9. How to build, test, trace; where the detail is
 
-- `make -C gdn_prefill package | test | trace | dataflow`.
+- `make -C gdn_prefill/bf16 package | test | trace | dataflow`.
   `make test ARGS="--L 1,2,5,8,15,16,31,32,33,100,256,2048,2048s,4095,..,16384,2048v1949 --calls 100"`: suffix `s` = slow
   gates, `vV` = V valid rows. `GP_DIAG=1` prints the o error by token and head. The test prints an FNV hash of o and S.
 - `config.toml`: `D`, `V_HEADS`, `QK_HEADS`, `DK`, `DV`, `L2_EPS`, `CHUNK`.
-- Detail: [README.md](README.md) (chunk algebra, floorplan, Binds), `../redesign/gdn_prefill/REPORT.md` (floors, numerics,
-  cost model), `chunk_model.py` (numpy model), `../redesign/notes_archive_2026-11-12/gdn_prefill_NOTES.md`.
+- Detail: [README.md](README.md) (chunk algebra, floorplan, Binds), `../../redesign/gdn_prefill/REPORT.md` (floors, numerics,
+  cost model), `chunk_model.py` (numpy model), `../../redesign/notes_archive_2026-11-12/gdn_prefill_NOTES.md`.
 - Lineage: the hand asm fp32 state loop (only in the removed program) came from
   `aie4-prototypes/Gate_Delta_Net_decode_single_tile/asm/gen_gdn_asm.py` (7.86 -> 5.43 us a token).
-  The one-hot MMAC transpose comes from the probe `../redesign/gdn_prefill/probes/mmac_acc` (bit-exact on HW, 2026-11-11).
+  The one-hot MMAC transpose comes from the probe `../../redesign/gdn_prefill/probes/mmac_acc` (bit-exact on HW, 2026-11-11).

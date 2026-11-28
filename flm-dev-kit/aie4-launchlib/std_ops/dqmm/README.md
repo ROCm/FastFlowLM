@@ -8,7 +8,7 @@ Note: commit 01b1d046a (2026-11-16) removed `../deprecated/`. A path `../depreca
 > STATE 2026-11-14 (READ THIS FIRST). `dqmm` has 3 programs (Makefile `PROGRAMS`): `dqmm` (run-time use-once image, L1-fed: K, M tiles 1/2/4 and GLU by the call; small L and the MoE jobs),
 > `dqmm_s` (run-time stream image: K, group of 256 or 512 rows, GLU, N and L by the call; large L) and `dqmm_ab` (bf16 alpha | beta). `dqmm::plan()` picks the image and the group; the engine calls
 > `dqmm::linear_metadata` and `dqmm::jobs_metadata`. Config keys: `AB_K`, `K_PAD` 512, `X_K` 4096, `X_ROWS` 128, `STREAM_ROWS` 256. K is a multiple of `K_PAD` up to `X_K`; N is a multiple of 64; any L.
-> A build stops when an image cannot hold `X_K`. `make -C dqmm test`: 273 PASS (2026-11-14). Speed: `../BENCHMARK_2026-11-14.md`. Faults and open items: `NOTES.md` section 7 and `../HANDOVER.md` section 6.
+> A build stops when an image cannot hold `X_K`. `make -C dqmm/bf16 test`: 273 PASS (2026-11-14). Speed: `../../BENCHMARK_2026-11-14.md`. Faults and open items: `NOTES.md` section 7 and `../../HANDOVER.md` section 6.
 > The sections below (the table "Apps", "Stream-fed family `dqmm_s`", the program tables and the measurements) describe the 14 static programs that the two images replaced (2026-11-13). They are HISTORY:
 > the dataflow pictures and the measurements stay valid for the images, the program names do not (`dqmm_s_l256`, `dqmm_s_k4096`, `dqmm_s_k512`, `dqmm_s_glu*`, `dqmm_m2`, `dqmm_k512*`, `dqmm_glu*`; keys `D`, `V_DIM`, `MOE_I`).
 >
@@ -276,13 +276,13 @@ the time). Small L is the launch cost (about 12-15 us) plus one item a column.
 ## Test, trace, dataflow
 
 ```
-make -C dqmm test                                           # test_dqmm (dqmm*) and test_dqmm_s (dqmm_s*): cosine >= 0.99999, rel L2 <= 1e-3
+make -C dqmm/bf16 test                                           # test_dqmm (dqmm*) and test_dqmm_s (dqmm_s*): cosine >= 0.99999, rel L2 <= 1e-3
 build/test_dqmm.exe --package build/pkg --L 64,256 --calls 20 --shapes qkv,z --moe ''        # one test with options
 build/test_dqmm_s.exe --package build/pkg --shapes qkv,out,down --L 256,512,1024 --repeat 5   # (under flock /tmp/iron_npu.lock)
 build/test_dqmm_s.exe --package build/pkg --shapes gu_glu --L 64,512,1024                     # GLU: A/B and bit compare with dqmm_glu
-make -C dqmm trace TRACE_PROGRAM=dqmm                       # build/trace/dqmm/{studio.html,summary.txt,funcs.txt}
-make -C dqmm dataflow TRACE_PROGRAM=dqmm                    # build/trace/dqmm/dataflow.html
-make -C dqmm trace TRACE_PROGRAM=dqmm_s KERNEL_SRCS=$PWD/dqmm/kernel/dqmm_s.cc   # a dqmm_s program: one group, 4 panels a column
+make -C dqmm/bf16 trace TRACE_PROGRAM=dqmm                       # build/trace/dqmm/{studio.html,summary.txt,funcs.txt}
+make -C dqmm/bf16 dataflow TRACE_PROGRAM=dqmm                    # build/trace/dqmm/dataflow.html
+make -C dqmm/bf16 trace TRACE_PROGRAM=dqmm_s KERNEL_SRCS=$PWD/dqmm/kernel/dqmm_s.cc   # a dqmm_s program: one group, 4 panels a column
 ```
 
 `make test ARGS=...` gives the options to both tests (they do not have the same shapes: run one test by hand for options).

@@ -5,7 +5,7 @@
 > There is no `kcap`: `plan()` takes a split only if it holds K. `plan()` takes a streamed-K image with no force when
 > `mm::k_streamed(k, bias)` (padded K above every resident image). Streamed-K images take any K (user, 2026-11-16).
 > `test_mm_k` 12/12 PASS, `test_mm_limits` 51/51 PASS (verified 2026-11-16, HW run). The runtime sequence runs on uC 0 only
-> (single-uC rule, user 2026-11-18; commit `b3be78ff9`). Overview: [../HANDOVER.md](../HANDOVER.md).
+> (single-uC rule, user 2026-11-18; commit `b3be78ff9`). Overview: [../../HANDOVER.md](../../HANDOVER.md).
 > The speed tables below are of 2026-11-14 (7 images, before the merge of 11-16). Full older text: [NOTES_ARCHIVE.md](NOTES_ARCHIVE.md).
 
 `y[L x N] = act(x[L x K] W^T + b)`, bf16. L, K, N, the bias, the activation and the number of W buffers are numbers of the call.
@@ -57,7 +57,7 @@ Cost of the writes: about 0.07 us an op on a column. Detail: [README.md](README.
 ## 3. Speed today
 
 Final benchmark 2026-11-14 (7 images, before the merge of 11-16; after `fill_idle`; 1 cold + 100 reruns, median of 5 runs,
-median of 3 rounds; method and model in `../BENCHMARK_2026-11-14.md`). Rerun us a call, the image the plan takes (old names:
+median of 3 rounds; method and model in `../../BENCHMARK_2026-11-14.md`). Rerun us a call, the image the plan takes (old names:
 `mm_s8`, `mm_m6`, `mm_b4`, `mm_b6` are now splits s, m, b of `mm`). Model: `7 us + max(MMAC at 59 TFLOP/s, DDR time)`.
 NOT measured again after the merge of 11-16 or the single-uC change of 11-18.
 
@@ -85,7 +85,7 @@ NOT measured again after the merge of 11-16 or the single-uC change of 11-18.
 | v_qkv (3456 x 1152) | 77.3 | 78.3 | 85.5 | 99.3 | 139.2 | 376.6 | 337.8 | 653.8 | 24.9 | 43 | m6:g6 |
 | z (4096 x 2048) | 146.7 | 148.8 | 162.1 | 172.5 | 278.5 | 610.5 | 627.5 | 1222 | 28.1 | 48 | m6:g6 |
 
-- TFLOP/s at L 257 and L 1024: [NOTES_ARCHIVE.md](NOTES_ARCHIVE.md) section 11. Numbers before 2026-11-13: `../PROGRESS.md`.
+- TFLOP/s at L 257 and L 1024: [NOTES_ARCHIVE.md](NOTES_ARCHIVE.md) section 11. Numbers before 2026-11-13: `../../PROGRESS.md`.
 - `fill_idle`: a small call of an image with one column (g_n256 L 1) is 3.0 us slower (46.7 OFF against 49.7 us).
 - A big ELF (168 cases) runs a call up to 6 % slower than the same call in a small ELF (`g_k512` L 1: 46.8 and 44.0 us).
 - Streamed K (2026-11-16, K 6144): L 1 1.0-1.5x, L >= 300 1.7-4.7x slower than a resident image at the same K.
@@ -120,7 +120,7 @@ NOT measured again after the merge of 11-16 or the single-uC change of 11-18.
 ## 7. Known faults and limits
 
 - FIXED 2026-11-14: hang of a heterogeneous mixed runlist (18 or more apps of one image, 34 or more calls; `ERT_CMD_STATE_TIMEOUT`,
-  uC 0 in `LEADER_POST_WORK_BARRIER`). Same cause as the `rms_add` fault (`../rms_add/NOTES.md` section 7): a uC with no
+  uC 0 in `LEADER_POST_WORK_BARRIER`). Same cause as the `rms_add` fault (`../../rms_add/bf16/NOTES.md` section 7): a uC with no
   work in a call and work in a later call. Reproducer: baseline 4 of 4 runs hang; with `fill_idle` 0 of 6 (817 PASS each).
   Cost: +1 to +3 us a call for a kernel that used fewer uCs. Since 2026-11-18 all sequences run on uC 0 (check: may make this moot).
 - A chain (one runlist) of 4 or more different programs hung with the old static programs. NOT tested with the fix (GUESS: same family).
@@ -145,7 +145,7 @@ has the granules). Rules for the engine:
 ## 9. How to build, test, trace; where the detail is
 
 ```
-make -C mm package | test | dataflow     # test: test_mm (+ test_vision, TEST_OPS := vision_attn); no make trace
+make -C mm/bf16 package | test | dataflow     # test: test_mm (+ test_vision, TEST_OPS := vision_attn); no make trace
 ```
 
 - `test_mm`: `--mode check|ab`, `--all-images 1`, `--wbufs both`, `--cases K:N:bias:act[:glu]`, `--L LIST`, `--mixed 0`,

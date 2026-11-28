@@ -1,5 +1,5 @@
 #
-# rms_gated_mxint8/iron/rms_gated_mxint8_design.py -- the gated norm with MXINT8 o, z and y on the 12 cores of npu3.
+# rms_gated/mxint8/iron/rms_gated_mxint8_design.py -- the gated norm with MXINT8 o, z and y on the 12 cores of npu3.
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
@@ -12,7 +12,7 @@
                                                                      trace units of column 0 and a sequence of one
                                                                      call of TRACE_L rows (a copy of host/rms_gated_mxint8_seq.hpp)
 
-The config (default rms_gated_mxint8/config.toml) has the model numbers: HEAD, HEADS, EPS.
+The config (default rms_gated/mxint8/config.toml) has the model numbers: HEAD, HEADS, EPS.
 
 For each head of each row: y = rmsnorm_HEAD(x) w silu(z), as rms_gated. x (o in the model), z and y are
 MX36: a row is HEADS * HEAD / 32 units of 36 B, 4 x [E8M0 E][8 int8] (the same E 4 times). w (ssm_norm) is
@@ -305,7 +305,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", metavar="PATH",
                     default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "config.toml"),
-                    help="the model config (TOML); default rms_gated_mxint8/config.toml")
+                    help="the model config (TOML); default rms_gated/mxint8/config.toml")
     ap.add_argument("--header", metavar="PATH", help="write rms_gated_mxint8_params.hpp to PATH, not the design")
     ap.add_argument("--trace-size", type=int, default=0, help="trace buffer bytes (make trace); 0: no trace")
     args = ap.parse_args()

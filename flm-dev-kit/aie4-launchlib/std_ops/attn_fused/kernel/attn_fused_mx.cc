@@ -12,7 +12,7 @@
 // new v row and the output from the header.
 // The core with writes_bdw changes pos into the shim BD words of the cache rows of its column's heads
 // (before its blocks).
-// The numbers are in attn_fused_mx_params.hpp (attn_fused_mxint8/iron/attn_fused_mx_design.py).
+// The numbers are in attn_fused_mx_params.hpp (attn_fused/mxint8/iron/attn_fused_mx_design.py).
 //
 //===----------------------------------------------------------------------===//
 
@@ -118,17 +118,16 @@ __attribute__((noinline)) void quant_store(const bf16 *x, int n64, int8_t *out) 
 }
 
 /// k and v rows (HEAD_DIM bf16, quant_store in tmp) -> MXINT8 cache rows (8 blocks of 33 B) over the rows.
-__attribute__((noinline)) void repack_rows(const int8_t *tmp, int8_t *k, int8_t *v) {
+__attribute__((noinline)) void repack_rows(const int8_t *__restrict tmp, int8_t *__restrict k,
+                                           int8_t *__restrict v) {
 #pragma clang loop unroll(disable)
   for (int b = 0; b < 2 * HEAD_DIM / MX_BLOCK; b++) {
-    const int8_t *u = tmp + b * (MX_UNIT_BYTES / 2);
-    int8_t *o = (b < HEAD_DIM / MX_BLOCK ? k : v - HEAD_DIM / MX_BLOCK * MX_BLOCK_BYTES) + b * MX_BLOCK_BYTES;
+    const int8_t *__restrict u = tmp + b * (MX_UNIT_BYTES / 2);
+    int8_t *__restrict o = (b < HEAD_DIM / MX_BLOCK ? k : v - HEAD_DIM / MX_BLOCK * MX_BLOCK_BYTES) + b * MX_BLOCK_BYTES;
     o[0] = u[0];
-#pragma clang loop unroll(disable)
-    for (int g = 0; g < 4; g++)
-#pragma clang loop unroll(disable) vectorize(disable)
-      for (int i = 0; i < 8; i++)
-        o[1 + 8 * g + i] = u[9 * g + 1 + i];
+#pragma clang loop unroll(full)
+    for (int i = 0; i < MX_BLOCK; i++) // straight-line byte copies: 1 store a cycle (was a 3-deep loop, 7 cycles a byte)
+      o[1 + i] = u[i / 8 * 9 + 1 + i % 8];
   }
 }
 

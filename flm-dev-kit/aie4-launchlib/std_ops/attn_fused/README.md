@@ -6,7 +6,7 @@ K, V cache row pos = MXINT8(k), MXINT8(v)       row = 8 blocks [E][32 int8] = 26
 out[16][256] = sigmoid(gate) * softmax(q K[0..pos]^T / 16) V[0..pos]     (HAS_GATE; else no sigmoid(gate) factor)
 ```
 
-Same dataflow, floorplan and flags as `../attn_fused` (its README below is kept where it still holds).
+Same dataflow, floorplan and flags as `../bf16` (its README below is kept where it still holds).
 Differences: program `attn_fused_mx`, entry points `attn_fused_mx::decode` / `attn_fused_mx::metadata`,
 kernel `kernel/attn_fused_mx.cc`, L1 layout and MX math in [NOTES.md](NOTES.md). Test: `make test` (CPU reference
 over the dequantized cache rows; also prints the error vs a bf16 reference).
@@ -50,8 +50,8 @@ and `kernel/attn_core_x.hpp` (merge, sigmoid, output).
   (`patch_k_row`, `patch_v_row`).
 - Core (c, 0) of each column turns pos into the length of the column's K / V streams (LEN buffer and lock); the controller of
   the column copies it into the BDs.
-- Each column runs the same sequence on its own uC: header, K / V BDs + length from core (c, 0) + 4 pushes; column 0 then the
-  rows and the output.
+- Single uC: the whole sequence runs on uC 0 (no `seq.uc()`): per column the header, K / V BDs + length from core (c, 0)
+  + 4 pushes; then the cache rows and the output. The tokens of all shims go to the controller of column 0.
 
 ```
 shim c MM2S 0: param + rope row, qkv, (norms) | K0 -> mem c S2MM 0 -> MM2S r -> every attention core of the column (header),
@@ -80,6 +80,20 @@ attn_fused_mx::decode(rt, kv_rows, pos, qkv, norm, k_cache, v_cache, out);   // 
 | out | [16][256] bf16 |
 
 One sequence serves each pos up to kv_rows - 64.
+
+## Measured (MX op: NOTES.md section 3)
+
+HW 2026-11-25, same session as the bf16 op, `--max-l 32832`, warm median of 5 x 100 calls:
+
+| pos | bf16 `attn_fused` us | MX op us | out rel L2 / cos (MX) |
+|---:|---:|---:|---|
+| 127 | 24.2 | 24.7 | 4.06e-3 / 0.9999918 |
+| 1023 | 35.2 | 33.9 | 4.53e-3 / 0.9999898 |
+| 8191 | 141.9 | 90.7 | 4.71e-3 / 0.9999890 |
+| 32767 | 502.5 | 290.9 | 5.25e-3 / 0.9999862 |
+
+At 32767 the MX op is at its DDR floor (about 275 us). PM: 15512 B of 16128.
+`--chain P`: runlist qk_norm_rope_mxint8 (P rows) -> attn_fused_mx (pos P); P 1 and 300 PASS.
 
 ## Measured (bf16 op `attn_fused`, HW, 2026-11-12, `make test`, 35B sizes, warm calls: reset and state load, no PM write)
 
@@ -110,12 +124,9 @@ Program memory (largest core image of 16128 B): norm + gate 14080 B; norm, no ga
 
 ## make trace, make dataflow
 
-The MX op has no `trace.toml` and no `host/trace_*.cpp` yet: `make trace` is not ported. The text below is from the bf16 op.
-
 `make trace`: the call at TRACE_POS (2500: 40 blocks, the last one partial) with the 5 cores of kv head 0 and the mem
-tile of column 0 traced (`trace.toml`, trace column 1), `build/trace/attn_fused_s/studio.html`, `summary.txt`, `funcs.txt`.
-`make trace CONFIG=<abs>/flag_configs/<name>.toml OP_BLD=<abs build dir>` traces another flag combination. The trace build
-runs its own runtime sequence (iron/attn_fused_s_design.py, end of `design()`): one uC, static (the lengths and the DDR
-addresses of the cache rows are known, so no uC work), the host is `host/trace_attn_fused.cpp` (it also checks the result
-against the CPU). The order of the DMA pushes is that of the host sequence, not its timing.
+tile of column 0 traced (`trace.toml`, trace column 1), `build/trace/attn_fused_mx/studio.html`, `summary.txt`, `funcs.txt`.
+The trace build runs its own runtime sequence (end of `design()` in `iron/attn_fused_mx_design.py`): one uC, static
+(the lengths and the DDR addresses of the cache rows are known, so no uC work). Host: `host/trace_attn_fused_mxint8.cpp`
+(it also checks the result against the CPU). Result at pos 2500: NOTES.md section 4.
 `make dataflow`: `dataflow.html` of the same build (no run).

@@ -24,7 +24,7 @@ HOST_CXX_FLAGS += -DDISABLE_ABI_CHECK=1 -D_ENABLE_EXTENDED_ALIGNED_STORAGE -D__W
 ifneq (${HOST_HEADERS},src)
 HOST_CXX_FLAGS += $(foreach o,${HOST_OPS},-I${PREBUILT_PKG}/$(o)/include)
 endif
-HOST_CXX_FLAGS += $(foreach o,${HOST_OPS},-I${HOME_DIR}/$(o)/host -I${HOME_DIR}/$(o)/kernel)
+HOST_CXX_FLAGS += $(foreach o,${HOST_OPS},-I$(call op_dir,$(o))/host -I$(call op_dir,$(o))/kernel)
 ifeq (${HOST_HEADERS},src)
 # the generated *_params.hpp: only the package has them on Windows (the designs do not run here)
 HOST_CXX_FLAGS += $(foreach o,${HOST_OPS},-I${PREBUILT_PKG}/$(o)/include)
@@ -40,7 +40,7 @@ FIND := /usr/bin/find
 else
 HOST_CXX ?= g++
 HOST_CXX_FLAGS := -std=c++20 -O2 -march=native -Wall ${WARNING_FLAGS} -fopenmp
-HOST_CXX_FLAGS += $(foreach o,${HOST_OPS},-I${HOME_DIR}/$(o)/host -I${HOME_DIR}/$(o)/kernel)
+HOST_CXX_FLAGS += $(foreach o,${HOST_OPS},-I$(call op_dir,$(o))/host -I$(call op_dir,$(o))/kernel)
 # the generated headers: this op's in ${GEN_DIR}, the other ops' in their gen (other_bld)
 HOST_CXX_FLAGS += -I${GEN_DIR} $(foreach o,${TEST_OPS} ${HEADER_OPS},-I$(call other_bld,$(o))/gen)
 HOST_CXX_FLAGS += -I${HOME_DIR}/include $(foreach d,${TEST_INCLUDES},-I$(d))
@@ -51,7 +51,7 @@ FIND := find
 endif
 
 HOST_HDRS := $(wildcard ${HOME_DIR}/include/*.hpp) ${HOST_PKG_HDRS} \
-             $(foreach o,${HOST_OPS},$(wildcard ${HOME_DIR}/$(o)/host/*.hpp ${HOME_DIR}/$(o)/kernel/*.h ${HOME_DIR}/$(o)/kernel/*.hpp)) \
+             $(foreach o,${HOST_OPS},$(wildcard $(call op_dir,$(o))/host/*.hpp $(call op_dir,$(o))/kernel/*.h $(call op_dir,$(o))/kernel/*.hpp)) \
              $(foreach d,${TEST_INCLUDES},$(wildcard $(d)/*.hpp)) \
              $(shell ${FIND} ${LAUNCHLIB}/include/launch ${AIE_NEXT_INC}/npu_utils ${AIE_NEXT_INC}/q4nx -name '*.hpp')
 
@@ -86,7 +86,7 @@ ${OP_BLD}/cpu_ref.o: ${HOME_DIR}/include/cpu_ref.cpp ${HOME_DIR}/include/cpu_ref
 GEN_OTHER := $(foreach o,${TEST_OPS} ${HEADER_OPS},gen_$(o))
 ifneq (${GEN_OTHER},)
 ${GEN_OTHER}: gen_%:
-	$(MAKE) -C ${HOME_DIR}/$* gen CONFIG=$(call other_config,$*) OP_BLD=$(call other_bld,$*)
+	$(MAKE) -C $(call op_dir,$*) gen CONFIG=$(call other_config,$*) OP_BLD=$(call other_bld,$*)
 .PHONY: ${GEN_OTHER}
 endif
 

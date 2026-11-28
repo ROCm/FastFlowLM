@@ -8,7 +8,7 @@
 // tokens) are those of test_attn_prefill_row.cpp. The trace goes to trace.bin. The
 // buffers are q, gate, k, v, scratch (the header block at its start), out; with no HAS_GATE: q, k, v, scratch, out
 // (trace_nogate.toml has buffer_index 5). (The old program attn_prefill, with pos as its first buffer, is in
-// deprecated/attn_prefill.)
+// deprecated/attn_prefill (removed in 01b1d046a, git history).)
 //
 //   trace_attn_prefill.exe <program>.elf
 //

@@ -1,5 +1,5 @@
 #
-# attn_fused_mxint8/iron/attn_fused_mx_design.py -- decode attention on an MXINT8 KV cache, with the q / k norm and
+# attn_fused/mxint8/iron/attn_fused_mx_design.py -- decode attention on an MXINT8 KV cache, with the q / k norm and
 # the rope in the attention cores.
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
@@ -238,7 +238,7 @@ def make_numbers(config):
     n.add("SHIM_BD_ROW", (5, 18), "First shim BD of the cache rows of h (S2MM h of a column with last cores): "
           "k at + 0, v at + 1.")
     n.add("SHIM_BD_OUT", (7, 20), "Shim BD of the out of h (S2MM h of a column with last cores).")
-    # make trace: one call (host/trace_attn_fused.cpp, the sequence at the end of design())
+    # make trace: one call (host/trace_attn_fused_mxint8.cpp, the sequence at the end of design())
     n.add("TRACE_KV_ROWS", 4096, "Rows of a head in the cache of the traced call.")
     n.add("TRACE_POS", 2500, "pos of the traced call: 40 blocks, a multiple of UNITS, the last one partial.")
     assert (n.TRACE_POS // n.BLK + 1) % n.UNITS == 0 and n.TRACE_POS + n.BLK <= n.TRACE_KV_ROWS
@@ -430,7 +430,7 @@ def design(n, trace_size=0):
             return
 
         # ---- make trace: the units, and one call at TRACE_POS (host/attn_fused_mxint8_seq.hpp with the addresses
-        # and the lengths known: no uC work; host/trace_attn_fused.cpp runs it) ----
+        # and the lengths known: no uC work; host/trace_attn_fused_mxint8.cpp runs it) ----
         from design.common import trace_api as ptrace  # NPU_Visualization (trace.mk sets PYTHONPATH)
         # The cores of kv head 0 (all its units); the packet ids 0 .. COLS - 1 are the tokens.
         traced = [cores[c][r] for c in range(n.COLS) for r in range(n.ROWS)
@@ -501,7 +501,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", metavar="PATH",
                     default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "config.toml"),
-                    help="the model config (TOML); default attn_fused_mxint8/config.toml")
+                    help="the model config (TOML); default attn_fused/mxint8/config.toml")
     ap.add_argument("--header", metavar="PATH", help="write attn_fused_mx_params.hpp to PATH, not the design")
     ap.add_argument("--trace-size", type=int, default=0, help="trace buffer bytes (make trace); 0: no trace")
     args = ap.parse_args()

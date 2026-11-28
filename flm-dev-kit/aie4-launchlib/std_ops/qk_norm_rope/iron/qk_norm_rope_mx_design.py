@@ -1,5 +1,5 @@
 #
-# qk_norm_rope_mxint8/iron/qk_norm_rope_mx_design.py -- q / k RMSNorm + rope, and k and
+# qk_norm_rope/mxint8/iron/qk_norm_rope_mx_design.py -- q / k RMSNorm + rope, and k and
 # v into an MXINT8 KV cache, on the 12 cores of npu3. A copy of qk_norm_rope with the K / V path changed.
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
@@ -10,12 +10,13 @@
   python3 qk_norm_rope_mx_design.py [--config PATH]                 print the design (MLIR)
   python3 qk_norm_rope_mx_design.py [--config PATH] --header PATH   write qk_norm_rope_mx_params.hpp
 
-The config (default qk_norm_rope_mxint8/config.toml) has the model numbers. This
+The config (default qk_norm_rope/mxint8/config.toml) has the model numbers. This
 file adds the design numbers. The kernel (kernel/qk_norm_rope_mx.cc) and the
 host (host/qk_norm_rope_mxint8_seq.hpp) include qk_norm_rope_mx_params.hpp. Do not
 write its numbers again in C++.
 
-A launch: L rows of qkv at the positions pos .. pos + L - 1.
+A launch: L rows of qkv at the positions pos .. pos + L - 1. The qkv input is MX36 ([L][ROW / 32][36 B], the
+dqmm_mxint8 x36 output): a core DMAs a row into the tail of its bf16 slot and decodes it in place (deq36).
   q rows = MX36(rope(rmsnorm(q) q_norm))  -> the q output: [L][Q_LEN / 32][36 B] (4 x [E][8 int8] a unit)
   k rows = MX(rope(rmsnorm(k) k_norm))    -> the K cache, rows pos ..  (head-major)
   v rows = MX(v)                          -> the V cache, rows pos ..
@@ -156,7 +157,16 @@ def make_numbers(config):
     n.add("QM_ROW_WORDS", n.QM_ROW_BYTES // 4, "32-bit words of an MX36 q output row.")
     n.add("K_AT", 2 * n.Q_HEADS * n.HEAD_DIM, "bf16 index of k in a qkv row.")
     n.add("V_AT", n.K_AT + n.KV_HEADS * n.HEAD_DIM, "bf16 index of v in a qkv row.")
-    n.add("ROW", n.V_AT + n.KV_HEADS * n.HEAD_DIM, "bf16 in a qkv row.")
+    n.add("ROW", n.V_AT + n.KV_HEADS * n.HEAD_DIM, "Values in a qkv row.")
+    # The qkv input is MX36 (32 values = 36 B = 9 words): the cores DMA a row into the tail of a bf16 slot and
+    # decode it in place (an identity MX MMAC, kernel deq36)
+    n.add("MX_UNIT_WORDS", n.MX_UNIT_BYTES // 4, "32-bit words of an MX36 unit.")
+    n.add("QKV_ROW_WORDS", n.ROW // n.MX_BLOCK * n.MX_UNIT_WORDS, "32-bit words of an MX36 qkv row.")
+    n.add("K_AT_WORDS", n.K_AT // n.MX_BLOCK * n.MX_UNIT_WORDS, "Word index of k in an MX36 qkv row.")
+    n.add("HEAD_MX_WORDS", n.HEAD_DIM // n.MX_BLOCK * n.MX_UNIT_WORDS, "32-bit words of an MX36 head.")
+    n.add("Q_MX_OFFSET", n.Q_LEN - n.QM_ROW_BYTES // 2, "bf16 index in a q slot of the MX36 q row (the tail).")
+    n.add("HEAD_MX_OFFSET", n.HEAD_DIM - n.HEAD_MX_WORDS * 2, "bf16 index in a k ring row of the MX36 head (the tail).")
+    n.add("IDM_BYTES", 4224, "Bytes of the identity matrix in the MX form of the stage (64 columns x 66 B).")
     # Array
     # 3 columns: the launch library loads the next program (attn_prefill: 3 columns) on the packet routes of this one.
     n.add("COLS", 3, "Columns of the design.")
@@ -243,12 +253,17 @@ def make_numbers(config):
     n.add("BD_ROPE_K", n.BD_BANK + 3, "Shim BD id: the rope rows of the k rows.")
     n.add("BD_OUT", n.BD_BANK + 4, "Shim BD id: the K cache rows of head 0, ..., then of the V cache: BD_OUT + i.")
     assert n.BD_OUT + 2 * n.KV_HEADS <= 2 * n.BD_BANK and n.V_AT == n.K_AT + n.KV_HEADS * n.HEAD_DIM
+    # make trace: one plain call (a copy of host/qk_norm_rope_mxint8_seq.hpp at pos 0, kv_rows = TRACE_L)
+    n.add("TRACE_L", 768, "L of the traced call (a multiple of RUN_COLS, above ONE_COL_ROWS).")
+    n.add("TRACE_K_CORE", 0, "1: trace the k core of column 0 too (the twin qk_norm_rope: its walk is flaky).")
+    assert n.TRACE_L % n.RUN_COLS == 0 and n.ONE_COL_ROWS < n.TRACE_L <= n.RUN_COLS * n.BD_ROWS_MAX
     return n
 
 
-def design(n):
+def design(n, trace_size=0):
     q_ty = vector(n.Q_LEN, bfloat16)
     qm_ty = vector(n.QM_ROW_BYTES, np.int8)
+    idm_ty = vector(n.IDM_BYTES, np.int8)
     h_ty = vector(n.HEAD_DIM, bfloat16)
     r_ty = vector(n.ROPE_DIM, bfloat16)
     param_ty = vector(n.PARAM_LEN, np.int32)
@@ -275,6 +290,7 @@ def design(n):
         w = buffer(ct, h_ty, name=f"qr_w_{tag}")
         ro = [buffer(ct, r_ty, name=f"qr_rope{i}_{tag}") for i in range(n.ROPE_SLOTS)]
         qm = [buffer(ct, qm_ty, name=f"qr_qm{i}_{tag}") for i in range(n.QM_SLOTS)]
+        idm = buffer(ct, idm_ty, name=f"qr_idm_{tag}")
         rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, r))
         pp = buffer(ct, pp_ty, name=f"qr_pp_{tag}")
         q_free = lock(ct, lock_id=LOCK_Q_FREE, init=n.Q_SLOTS)
@@ -288,14 +304,15 @@ def design(n):
         def _():
             zero_int32(pp, n.PP_LEN)  # one time: the BD chains start at slot 0
             for _ in range_(sys.maxsize):  # one iteration a launch: the kernel waits for its header
-                qr_q(*qa, *qm, w, *ro, rtp, pp, constant(r),
+                qr_q(*qa, *qm, w, *ro, idm, rtp, pp, constant(r),
                      *[constant(CORE_LOCK_BASE + i) for i in (LOCK_K_FULL, LOCK_Q_FREE, LOCK_ROPE_FREE, LOCK_ROPE_FULL,
                                                               LOCK_QM_FREE, LOCK_QM_FULL)])
 
         @mem(ct)
         def _(block):
             dma_chains(block, [
-                Chain(DMAChannelDir.S2MM, CT_S2MM_IN, [Bd(b, q_free, q_full) for b in qa]),
+                Chain(DMAChannelDir.S2MM, CT_S2MM_IN,  # the MX36 row into the tail of the slot
+                      [Bd(b, q_free, q_full, offset=n.Q_MX_OFFSET, length=n.QM_ROW_BYTES // 2) for b in qa]),
                 Chain(DMAChannelDir.S2MM, CT_S2MM_AUX, [Bd(b, r_free, r_full) for b in ro]),
                 Chain(DMAChannelDir.MM2S, CT_MM2S_OUT, [Bd(b, qm_full, qm_free) for b in qm]),
             ])
@@ -309,6 +326,7 @@ def design(n):
         rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, n.K_CORE))
         bdw = buffer(ct, bdw_ty, name=core_name(n.BDW_BUF_NAME, c, n.K_CORE))
         pp = buffer(ct, pp_ty, name=f"qr_pp_{tag}")
+        idm = buffer(ct, idm_ty, name=f"qr_idm_{tag}")
         k_free = lock(ct, lock_id=LOCK_K_FREE, init=n.K_SLOTS)
         k_full = lock(ct, lock_id=LOCK_K_FULL, init=0)
         r_free = lock(ct, lock_id=LOCK_ROPE_FREE, init=n.ROPE_SLOTS_K)
@@ -319,7 +337,7 @@ def design(n):
         def _():
             zero_int32(pp, n.PP_LEN)  # one time: the BD chains start at slot 0
             for _ in range_(sys.maxsize):  # one iteration a launch: the kernel waits for its header
-                qr_kv(ka, w, ro, rtp, bdw, pp,
+                qr_kv(ka, w, ro, idm, rtp, bdw, pp,
                       *[constant(CORE_LOCK_BASE + i)
                         for i in (LOCK_K_FULL, LOCK_K_FREE, LOCK_ROPE_FREE, LOCK_ROPE_FULL, LOCK_BDW)])
 
@@ -327,8 +345,11 @@ def design(n):
         def _(block):
             dma_chains(block, [
                 Chain(DMAChannelDir.S2MM, CT_S2MM_IN,
-                      [Bd(ka, k_free, k_full, offset=i * n.K_BLOCK_ROWS * n.HEAD_DIM, length=n.K_BLOCK_ROWS * n.HEAD_DIM,
-                          acquire_count=n.K_BLOCK_ROWS, release_count=n.K_BLOCK_ROWS) for i in range(n.K_BLOCKS)]),
+                      # each MX36 head into the tail of its row slot
+                      [Bd(ka, k_free, k_full, offset=i * n.K_BLOCK_ROWS * n.HEAD_DIM + n.HEAD_MX_OFFSET,
+                          length=n.K_BLOCK_ROWS * n.HEAD_MX_WORDS * 2, sizes=(n.K_BLOCK_ROWS, n.HEAD_MX_WORDS * 2),
+                          strides=(n.HEAD_DIM, 1), acquire_count=n.K_BLOCK_ROWS, release_count=n.K_BLOCK_ROWS)
+                       for i in range(n.K_BLOCKS)]),
                 Chain(DMAChannelDir.S2MM, CT_S2MM_AUX,
                       [Bd(ro, r_free, r_full, offset=i * n.ROPE_BLOCK_ROWS * n.ROPE_DIM,
                           length=n.ROPE_BLOCK_ROWS * n.ROPE_DIM, acquire_count=n.ROPE_BLOCK_ROWS,
@@ -339,7 +360,7 @@ def design(n):
         """The mem tile of column c: q rows and rope rows dealt to the q
         cores in turn, and their q rows back in the same order."""
         NS = n.MT_Q_SLOTS
-        mq = [buffer(mt, q_ty, name=f"qr_mt_q{i}_{c}") for i in range(NS)]
+        mq = [buffer(mt, qm_ty, name=f"qr_mt_q{i}_{c}") for i in range(NS)]  # MX36 q rows
         mr = [buffer(mt, r_ty, name=f"qr_mt_rope{i}_{c}") for i in range(NS)]
         mo = [[buffer(mt, qm_ty, name=f"qr_mt_out{r}_{s}_{c}") for s in range(n.MT_OUT_SLOTS)]
               for r in range(n.Q_CORES)]
@@ -372,8 +393,8 @@ def design(n):
     @device(AIEDevice.npu3)
     def _():
         qr_q = external_func("qr_q", inputs=[q_ty] * n.Q_SLOTS + [qm_ty] * n.QM_SLOTS + [h_ty] + [r_ty] * n.ROPE_SLOTS +
-                             [rtp_ty, pp_ty] + [np.int32] * 7, link_with="qk_norm_rope_mx.o")
-        qr_kv = external_func("qr_kv", inputs=[kring_ty, h_ty, rring_ty, rtp_ty, bdw_ty, pp_ty] + [np.int32] * 5,
+                             [idm_ty, rtp_ty, pp_ty] + [np.int32] * 7, link_with="qk_norm_rope_mx.o")
+        qr_kv = external_func("qr_kv", inputs=[kring_ty, h_ty, rring_ty, idm_ty, rtp_ty, bdw_ty, pp_ty] + [np.int32] * 5,
                               link_with="qk_norm_rope_mx.o")
         zero_int32 = external_func("zero_int32", inputs=[pp_ty, np.int32], link_with="qk_norm_rope_mx.o")
 
@@ -392,8 +413,9 @@ def design(n):
             for channel in (0, 1):
                 packetflow(c, shim, WireBundle.Control32, channel,
                            [{"dest": dest, "port": WireBundle.Controller32, "channel": 0}])
-        for c in range(n.COLS):
-            launch_routes(shims[c], mems[c], cores[c], c)
+        if not trace_size:  # make trace: no launch routes (plain XRT, no launch library)
+            for c in range(n.COLS):
+                launch_routes(shims[c], mems[c], cores[c], c)
 
         for c in range(n.COLS):
             for r in range(n.Q_CORES):
@@ -414,27 +436,98 @@ def design(n):
             # the MXINT8 rows: the k core output stream (put_ms), not a core DMA
             flow(kc, WireBundle.Core, CT_STREAM_OUT, shim, WireBundle.DMA, n.SHIM_S2MM_KV)
 
-        # The host makes the sequence (host/qk_norm_rope_mxint8_seq.hpp). With no
-        # sequence, aiebu-asm crashes on the full ELF of aiecc (not used): an
-        # empty one.
-        @runtime_sequence(vector(1, np.int32))
-        def _(_unused):
-            pass
+        if not trace_size:
+            # The host makes the sequence (host/qk_norm_rope_mxint8_seq.hpp). With no
+            # sequence, aiebu-asm crashes on the full ELF of aiecc (not used): an
+            # empty one.
+            @runtime_sequence(vector(1, np.int32))
+            def _(_unused):
+                pass
+            return
+
+        # ---- make trace: the units, and one plain call (a copy of host/qk_norm_rope_mxint8_seq.hpp) ----
+        # pos 0, rope offset 0, kv_rows = TRACE_L: the BDs of the pos-dependent addresses are static and pushed
+        # at once. The k core still writes its BDW words (the RTP BD words are 0): no one reads them.
+        # host/trace_qk_norm_rope_mxint8.cpp runs it.
+        from design.common import trace_api as ptrace  # NPU_Visualization (trace.mk sets PYTHONPATH)
+        # Column 0 only (the q cores and the mem tile): the design uses packet ids 0 .. COLS - 1.
+        traced = cores[0] if n.TRACE_K_CORE else cores[0][:n.Q_CORES]
+        traces = ptrace.add_traces(trace_size, cores=traced, memtiles=mems[:1],
+                                   memtile_channel=(MT_S2MM_Q, MT_MM2S_Q0), first_packet_id=12)
+        L, cols = n.TRACE_L, n.RUN_COLS
+        for c in range(cols):
+            for ch in (n.SHIM_MM2S_Q, n.SHIM_MM2S_Q_AUX, n.SHIM_MM2S_K, n.SHIM_MM2S_K_AUX):
+                shim_dma_allocation(f"qr_shim_mm2s{ch}_{c}", shims[c], DMAChannelDir.MM2S, ch)
+            for ch in (n.SHIM_S2MM_Q, n.SHIM_S2MM_KV):
+                shim_dma_allocation(f"qr_shim_s2mm{ch}_{c}", shims[c], DMAChannelDir.S2MM, ch)
+        cache_ty = vector(n.KV_HEADS * L * n.MX_ROW_WORDS, np.int32)
+
+        @runtime_sequence(vector(n.PARAM_LEN, np.int32), vector(L * n.QKV_ROW_WORDS, np.int32), vector(2 * n.HEAD_DIM, bfloat16),
+                          vector(L * n.ROPE_DIM, bfloat16), vector(L * n.QM_ROW_WORDS, np.int32), cache_ty, cache_ty)
+        def sequence(pos, qkv, norm, rope, q, k, v):
+            ptrace.start_traces(trace_size, traces)
+            shim_mm2s = lambda ch, c: f"qr_shim_mm2s{ch}_{c}"
+            shim_s2mm = lambda ch, c: f"qr_shim_s2mm{ch}_{c}"
+            rows = L // cols
+            for c in range(cols):  # the RTP words before the first push
+                for r in range(n.Q_CORES):
+                    npu_rtp_write(core_name(n.RTP_BUF_NAME, c, r), n.RTP_IDX_ROW_COUNT, rows)
+                kc = core_name(n.RTP_BUF_NAME, c, n.K_CORE)
+                npu_rtp_write(kc, n.RTP_IDX_ROW_COUNT, rows)
+                npu_rtp_write(kc, n.RTP_IDX_KV_ROWS, L)
+                npu_rtp_write(kc, n.RTP_IDX_ROW0, c * rows)
+            for c in range(cols):
+                row0 = c * rows
+                # outputs first: the K rows of all heads (one BD), then the V rows; then the q output (MX36)
+                for i, t in enumerate((k, v)):
+                    npu_dma_memcpy_nd(metadata=shim_s2mm(n.SHIM_S2MM_KV, c), bd_id=n.BD_OUT + i * n.KV_HEADS, mem=t,
+                                      offsets=[0, 0, 0, row0 * n.MX_ROW_WORDS],
+                                      sizes=[1, n.KV_HEADS, rows, n.MX_ROW_WORDS],
+                                      strides=[0, L * n.MX_ROW_WORDS, n.MX_ROW_WORDS, 1], issue_token=i == 1)
+                npu_dma_memcpy_nd(metadata=shim_s2mm(n.SHIM_S2MM_Q, c), bd_id=n.BD_Q_OUT, mem=q,
+                                  offsets=[0, 0, 0, row0 * n.QM_ROW_WORDS], sizes=[1, 1, 1, rows * n.QM_ROW_WORDS],
+                                  issue_token=True)
+                # k stream: the k heads, then the v heads of the rows
+                npu_dma_memcpy_nd(metadata=shim_mm2s(n.SHIM_MM2S_K, c), bd_id=n.BD_KV, mem=qkv,
+                                  offsets=[0, 0, 0, row0 * n.QKV_ROW_WORDS + n.K_AT_WORDS],
+                                  sizes=[1, 2 * n.KV_HEADS, rows, n.HEAD_MX_WORDS],
+                                  strides=[0, n.HEAD_MX_WORDS, n.QKV_ROW_WORDS, 1])
+                # k aux: the header [pos param | pad (the end of q_norm) | k_norm], then the rope rows once a k head
+                npu_dma_memcpy_nd(metadata=shim_mm2s(n.SHIM_MM2S_K_AUX, c), bd_id=n.BD_PARAM, mem=pos,
+                                  sizes=[1, 1, 1, n.PARAM_LEN])
+                npu_dma_memcpy_nd(metadata=shim_mm2s(n.SHIM_MM2S_K_AUX, c), bd_id=n.BD_K_NORM, mem=norm,
+                                  offsets=[0, 0, 0, n.HEAD_DIM - n.K_HDR_PAD_LEN],
+                                  sizes=[1, 1, 1, n.K_HDR_PAD_LEN + n.HEAD_DIM])
+                npu_dma_memcpy_nd(metadata=shim_mm2s(n.SHIM_MM2S_K_AUX, c), bd_id=n.BD_ROPE_K, mem=rope,
+                                  offsets=[0, 0, 0, row0 * n.ROPE_DIM],
+                                  sizes=[1, n.KV_HEADS, rows, n.ROPE_DIM], strides=[0, 0, n.ROPE_DIM, 1])
+                # q stream and its aux (the header: each piece of q_norm Q_CORES times; then the rope rows)
+                npu_dma_memcpy_nd(metadata=shim_mm2s(n.SHIM_MM2S_Q, c), bd_id=n.BD_Q, mem=qkv,
+                                  offsets=[0, 0, 0, row0 * n.QKV_ROW_WORDS], sizes=[1, 1, rows, n.QM_ROW_WORDS],
+                                  strides=[0, 0, n.QKV_ROW_WORDS, 1])
+                npu_dma_memcpy_nd(metadata=shim_mm2s(n.SHIM_MM2S_Q_AUX, c), bd_id=n.BD_Q_NORM, mem=norm,
+                                  sizes=[1, n.W_PIECES, n.Q_CORES, n.ROPE_DIM], strides=[0, n.ROPE_DIM, 0, 1])
+                npu_dma_memcpy_nd(metadata=shim_mm2s(n.SHIM_MM2S_Q_AUX, c), bd_id=n.BD_ROPE_Q, mem=rope,
+                                  offsets=[0, 0, 0, row0 * n.ROPE_DIM], sizes=[1, 1, 1, rows * n.ROPE_DIM])
+            for c in range(cols):
+                npu_dma_wait(shim_s2mm(n.SHIM_S2MM_Q, c))
+                npu_dma_wait(shim_s2mm(n.SHIM_S2MM_KV, c))
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", metavar="PATH",
                     default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "config.toml"),
-                    help="the model config (TOML); default qk_norm_rope_mxint8/config.toml")
+                    help="the model config (TOML); default qk_norm_rope/mxint8/config.toml")
     ap.add_argument("--header", metavar="PATH", help="write qk_norm_rope_mx_params.hpp to PATH, not the design")
+    ap.add_argument("--trace-size", type=int, default=0, help="trace buffer bytes (make trace); 0: no trace")
     args = ap.parse_args()
     numbers = make_numbers(args.config)
     if args.header:
         numbers.write_header(args.header)
     else:
         with mlir_mod_ctx() as ctx:
-            design(numbers)
+            design(numbers, args.trace_size)
             res = ctx.module.operation.verify()
             if res is not True:
                 sys.exit(f"verify: {res}")

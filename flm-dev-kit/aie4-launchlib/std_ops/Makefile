@@ -32,23 +32,25 @@ HOME_DIR := $(patsubst %/,%,$(dir $(realpath $(firstword $(MAKEFILE_LIST)))))
 ifeq ($(OS),Windows_NT)
 include ${HOME_DIR}/makefiles/windows.mk
 endif
-OPS := $(sort $(notdir $(patsubst %/,%,$(dir $(wildcard ${HOME_DIR}/*/Makefile)))))
+include ${HOME_DIR}/makefiles/variants.mk
+# OPS: the package names, one for each variant folder <op>/<tag>/
+OPS := $(sort ${VARIANT_PKGS})
 .DEFAULT_GOAL := all
 
 all: packages hosts
 # one op after another: an op's aiecc runs take the machine's 8 threads
 SKIP_OPS ?=
 packages:
-	for op in $(filter-out ${SKIP_OPS},${OPS}); do $(MAKE) -C $$op package || exit 1; done
+	for d in $(foreach op,$(filter-out ${SKIP_OPS},${OPS}),$(call op_dir,$(op))); do $(MAKE) -C $$d package || exit 1; done
 hosts:
-	for op in ${OPS}; do $(MAKE) -C $$op host || exit 1; done
+	for d in $(foreach op,${OPS},$(call op_dir,$(op))); do $(MAKE) -C $$d host || exit 1; done
 ${OPS}:
-	$(MAKE) -C $@ package
+	$(MAKE) -C $(call op_dir,$@) package
 $(addprefix test_,${OPS}):
-	$(MAKE) -C $(patsubst test_%,%,$@) test ARGS="${ARGS}"
+	$(MAKE) -C $(call op_dir,$(patsubst test_%,%,$@)) test ARGS="${ARGS}"
 tests:
-	for op in ${OPS}; do $(MAKE) -C $$op test ARGS="${ARGS}" || exit 1; done
+	for d in $(foreach op,${OPS},$(call op_dir,$(op))); do $(MAKE) -C $$d test ARGS="${ARGS}" || exit 1; done
 clean:
-	rm -rf $(foreach op,${OPS},${HOME_DIR}/${op}/build) ${HOME_DIR}/build
+	rm -rf $(foreach d,${VARIANT_DIRS},${d}/build) ${HOME_DIR}/build
 
 .PHONY: all packages hosts tests clean ${OPS} $(addprefix test_,${OPS})

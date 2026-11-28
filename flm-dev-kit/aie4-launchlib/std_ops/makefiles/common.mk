@@ -25,6 +25,8 @@ AIE_NEXT_INC := $(realpath ${HOME_DIR}/../../FLM_DLL/include/aie_next)
 ENGINE_DIR   := $(realpath ${HOME_DIR}/../../FLM_DLL/detail/aie_next/qwen3_6_moe_npu)
 
 
+include ${HOME_DIR}/makefiles/variants.mk
+
 # Every run on the NPU takes this lock: parallel runs wedge the NPU. Build steps do not take it.
 NPU_LOCK ?= flock /tmp/iron_npu.lock
 

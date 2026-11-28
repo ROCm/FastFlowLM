@@ -1,5 +1,5 @@
 #
-# rms_add_mxint8/iron/rms_add_mxint8_design.py -- rms_add with an MXINT8 y, over L rows on the 12 cores of npu3.
+# rms_add/mxint8/iron/rms_add_mxint8_design.py -- rms_add with an MXINT8 y, over L rows on the 12 cores of npu3.
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception

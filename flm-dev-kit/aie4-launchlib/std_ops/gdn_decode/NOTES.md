@@ -3,7 +3,7 @@
 Note: commit 01b1d046a (2026-11-16) removed `../deprecated/`. A path `../deprecated/X` here is in git history: `git show 01b1d046a^:FLM_Xclbin_AIE4/qwen3_6_moe_launch/deprecated/X`.
 
 > STATE 2026-11-14 (step 9 check): 1 program, `gdn_decode` (the hand asm design; it was `gdn_decode_qk_1`). `make test` 12 PASS, 0 timeouts. Final speed: 48.0 us rerun, 53.5 us warm (95 % of model;
-> [../BENCHMARK_2026-11-14.md](../BENCHMARK_2026-11-14.md)). Overview: [../HANDOVER.md](../HANDOVER.md).
+> [../../BENCHMARK_2026-11-14.md](../../BENCHMARK_2026-11-14.md)). Overview: [../../HANDOVER.md](../../HANDOVER.md).
 > Checked 2026-11-23 (git log, code grep): all ops run on uC 0 since commit `b3be78ff9` (2026-11-18). The speeds below are from before it unless a row says "single uC".
 
 gdn_decode does the middle of a linear-attention layer for one decode token in one call, on 12 cores: conv1d (L = 1)
@@ -38,7 +38,7 @@ All dates are 2026. Times are us a call at 32 v heads, rerun (1 cold + 100 rerun
 | 11-10 | measured again | interleaved A/B against the old C-kernel op, loaded machine | 57.2 -> 48.6 (1.18x); warm 65.1 -> 54.6; equal to the old op in 2 sessions | - |
 | 11-12 eve | FIX: TLAST at the end of the core stream | kernel: `put_last_word` sends the last stream word of a launch (the last word of the v raw row of the last head) with TLAST; test `host/test_gdn_then_mvm.cpp` (op `mvm` in `TEST_OPS`) | `test_gdn_then_mvm`: 7 cases out rel L2 1.63e-6, PASS (before the fix 6 of 7 FAIL, rel L2 1.08: the y of each core one 32-bit word late). PM 8832 -> 9024 B | not a speed-up: `mvm` after the op was wrong (section 7). Timing: no change |
 | 11-12 | DECISION (user): this design is `gdn_decode` | the old C-kernel op went to `../deprecated/gdn_decode_old/`; this op was renamed (folder, files, namespace, program); the engine calls it with `qkvz` = the qkv Bind | engine decode, synthetic model B, 4 layers, 8 tokens: 3.79 ms a token before; 3.72, 3.84, 3.79 after (3 runs: equal in the noise). Logits against the CPU PASS in 3 of 3 runs, the same cosines as with the old op (0.999740 to 0.999846) | the two ops were equal in speed; this one has no limit of 3 quads a column |
-| 2026-11-14 | final benchmark after `fill_idle` | no code change. One method for all ops: 1 cold + 100 reruns, 3 rounds, load 0.4 to 1.5 (`../BENCHMARK_2026-11-14.md`) | 32 v heads 47.5 -> 48.0. Unit: us a call (rerun; warm 53.8 -> 53.5). | no change (+1.1 %) |
+| 2026-11-14 | final benchmark after `fill_idle` | no code change. One method for all ops: 1 cold + 100 reruns, 3 rounds, load 0.4 to 1.5 (`../../BENCHMARK_2026-11-14.md`) | 32 v heads 47.5 -> 48.0. Unit: us a call (rerun; warm 53.8 -> 53.5). | no change (+1.1 %) |
 
 History of the old op (was in `../deprecated/gdn_decode_old/NOTES.md`): fp32 state on the vector MAC in C; pair outputs
 (S' buffered in the mem tile, one S2MM a core pair) took it from 47.6 to 45.4-45.7 us; one uC a column; 87 -> 75 shim BDs.
@@ -47,7 +47,7 @@ Its best: 45.6 to 46.3 us (quiet), 53.0 us warm. This op got no gain from the ha
 ## 3. Speed today
 
 <!-- bench-2026-11-14 -->
-Final benchmark 2026-11-14 (after the `fill_idle` fix of the launch library; load 0.4 to 1.5; 1 cold call + 100 reruns, median of 5 runs, median of 3 rounds; logs on the test host (not in git); every case, the method and the model in `../BENCHMARK_2026-11-14.md`). This table replaces the numbers of 2026-11-12. `% of model` = model time / measured time. `change` = against the value of 2026-11-12 (the table below).
+Final benchmark 2026-11-14 (after the `fill_idle` fix of the launch library; load 0.4 to 1.5; 1 cold call + 100 reruns, median of 5 runs, median of 3 rounds; logs on the test host (not in git); every case, the method and the model in `../../BENCHMARK_2026-11-14.md`). This table replaces the numbers of 2026-11-12. `% of model` = model time / measured time. `change` = against the value of 2026-11-12 (the table below).
 
 | case | warm us | rerun us | min | GB/s | % of model | 11-12 | change |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -149,13 +149,13 @@ Done 2026-11-12 (the engine calls this op):
 
 ## 9. How to build, test, trace; where the detail is
 
-- `make -C gdn_decode package | test | trace | dataflow`. `make test ARGS="--calls N --save F --cmp F"`.
+- `make -C gdn_decode/bf16 package | test | trace | dataflow`. `make test ARGS="--calls N --save F --cmp F"`.
 - `make test` runs `test_gdn_decode` (the op against the CPU, times) and `test_gdn_then_mvm` (the op, then at once `mvm` on
   its y, in one runlist and in two; 35B shape only; `--tries N`, `--wait-us U`).
 - `config.toml`: `D`, `V_HEADS`, `QK_HEADS`, `DK`, `DV`, `TAPS`, `Z_OFFSET`, `L2_EPS`, `RN_EPS`. One kernel with asm loops
   (`kernel/asm/gen_gdn_asm.py`).
 - `gdn_prefill` uses the header of this op (`pack_ab_w` records, `HEADER_OPS`).
 - Detail: [README.md](README.md), the header of `iron/gdn_decode_design.py` (channel map, lock scheme),
-  `../redesign/decode/REPORT.md` section 5, `../redesign/notes_archive_2026-11-12/gdn_decode_NOTES.md`,
+  `../../redesign/decode/REPORT.md` section 5, `../../redesign/notes_archive_2026-11-12/gdn_decode_NOTES.md`,
   git history, `../deprecated/gdn_decode_old/` (the old op, its notes and `COMPUTE_FLOW.html`: the math).
 - Prototype: `aie4-prototypes/Gate_Delta_Net_decode_single_tile`. Its hand asm phase B loop is in this op (0 us op gain).

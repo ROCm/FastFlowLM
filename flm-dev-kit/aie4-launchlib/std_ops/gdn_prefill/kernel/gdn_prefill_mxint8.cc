@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 // One call is one launch: L = rtp[RTP_IDX_L] tokens on nr units (units, blocks of T tokens, locks and state layout
-// as in ../../gdn_prefill/kernel/gdn_prefill.cc). Input q, k, v rows are MXINT8 (33 B blocks of 32 along DK / DV);
+// as in gdn_prefill/bf16/kernel/gdn_prefill.cc). Input q, k, v rows are MXINT8 (33 B blocks of 32 along DK / DV);
 // deq_block makes them bf16 per T block with the identity MX MMAC (exact), then the bf16 chunk math runs unchanged.
 // A chunk is CHUNK = 2 T tokens.
 // Any L >= 1 works: a last chunk of fewer tokens has null tokens. For a chunk (K^, Q^: the l2-normed keys and

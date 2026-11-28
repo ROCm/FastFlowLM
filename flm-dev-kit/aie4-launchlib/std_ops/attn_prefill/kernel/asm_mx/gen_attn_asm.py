@@ -71,7 +71,7 @@ L_MMAC_ROW = 36  # the first l MMAC issues with the exp of half 1 of this row
 
 class Kernel:
     def __init__(self, name):
-        self.name, self.ops, self.restore, self.full_ok = name, {}, [], set()
+        self.name, self.ops, self.restore, self.full_ok, self.pad = name, {}, [], set(), {}
         self.entry2 = self.qret = None
 
     def op(self, t, slot, text):
@@ -93,6 +93,32 @@ def assemble(text, obj):
         f.write(text)
     return subprocess.run([f"{PEANO}/clang++", "--target=aie4-none-unknown-elf", "-c", src, "-o", obj],
                           capture_output=True, text=True)
+
+
+@functools.lru_cache(maxsize=None)
+def bsize(bundle):
+    """Bytes of one bundle (None: illegal)."""
+    o = f"/tmp/attn_asm_bsize_{os.getpid()}.o"
+    if assemble(f"\t.text\n\t.p2align 5\nb0:\n\t{bundle}\nb1:\n\tnop\n", o).returncode:
+        return None
+    nm = subprocess.run([f"{PEANO}/llvm-nm", o], check=True, capture_output=True, text=True).stdout
+    a = {l.split()[2]: int(l.split()[0], 16) for l in nm.splitlines() if len(l.split()) == 3}
+    return a["b1"] - a["b0"]
+
+
+def loop_pad(k, s, need):
+    """One extra nop slot in a loop bundle that adds need (mod 32) bytes."""
+    for j in range(II - 1):
+        if s + j in k.full_ok:
+            continue
+        b = k.bundle(s + j)
+        for extra in ("nopxm", "nopa", "nopb", "nops", "nopv", "nopm", "nopx", "nop"):
+            if extra in b.split():
+                continue
+            d = bsize(b + " ;\t" + extra)
+            if d is not None and (d - bsize(b) - need) % 32 == 0:
+                return {j: extra}
+    raise SystemExit(f"{k.name}: cannot pad the loop by {need} B")
 
 
 @functools.lru_cache(maxsize=None)
@@ -326,10 +352,10 @@ def emit(k, steps_gen, fill):
                         f"{k.entry2[0]}:"] + ["\t" + f for f in FILL[fill]]  # the pad nops only delay the loads
             out.append("\t" + k.bundle(t))
         out.append(f"{nm}_loop:")
-        for t in range(s, s + II):
+        for t in range(s, s + II):  # compact bundles; the last one is full; k.pad aligns the end
             if t == s + II - 1:
                 out.append(f"{nm}_lend:")
-            out.append("\t" + k.bundle(t, True))
+            out.append("\t" + k.bundle(t, t == s + II - 1) + (" ;\t" + k.pad[t - s] if t - s in k.pad else ""))
         e0 = s + n * II
     tret = max(tend - 5, e0)
 
@@ -360,11 +386,11 @@ def emit(k, steps_gen, fill):
 
 def build(make, steps_gen):
     """Text of one leaf; a leaf with a loop is padded until the loop start and end are 32 B aligned."""
-    fill, full_ok = 0, set()
+    fill, full_ok, pad = 0, set(), {}
     tag = f"/tmp/attn_asm_probe_{os.getpid()}"
     for _ in range(8):
         k = make()
-        k.full_ok = full_ok
+        k.full_ok, k.pad = full_ok, pad
         for t, b in k.ops.items():
             if len(b) > 1 and t not in full_ok and not legal(" ;\t".join(b.values())):
                 full_ok.add(t)
@@ -383,9 +409,13 @@ def build(make, steps_gen):
         for e in ([k.entry2[0]] if k.entry2 else []) + ([f"{k.name}_qret"] if k.qret is not None else []):
             assert (int(syms[e][0], 16) - int(syms[k.name][0], 16)) % 32 == 0, f"{e}: branch target not 32 B aligned"
         if off % 32 == 0 and lend % 32 == 0:
-            print(f"{k.name}: loop at cycle {s}, {n} trips generated (runtime trips = steps - {steps_gen - n}), {size} B")
+            print(f"{k.name}: loop at cycle {s}, {n} trips generated (runtime trips = steps - {steps_gen - n}), "
+                  f"body {lend + 32 - off} B, pad {pad}, {size} B")
             return txt
-        fill = (fill + 32 - off % 32) % 32
+        if off % 32:
+            fill = (fill + 32 - off % 32) % 32
+        else:
+            pad = loop_pad(k, s, (32 - (lend - off) % 32) % 32)
     raise SystemExit(f"{k.name}: loop alignment failed")
 
 

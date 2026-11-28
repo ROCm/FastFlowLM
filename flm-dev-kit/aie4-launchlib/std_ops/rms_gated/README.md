@@ -96,8 +96,8 @@ The sequence runs on one uC for each column (the tokens of shim c go to its own 
 ## Build for another model
 
 ```
-make -C rms_gated package CONFIG=/abs/model.toml OP_BLD=/abs/build_dir
-make -C rms_gated test    CONFIG=/abs/model.toml OP_BLD=/abs/build_dir
+make -C rms_gated/bf16 package CONFIG=/abs/model.toml OP_BLD=/abs/build_dir
+make -C rms_gated/bf16 test    CONFIG=/abs/model.toml OP_BLD=/abs/build_dir
 ```
 
 Both paths must be absolute.
@@ -105,9 +105,9 @@ Both paths must be absolute.
 ## Test, trace, dataflow
 
 ```
-make -C rms_gated test [ARGS="--L 1,36,256 --calls 100 --iters 5"]
-make -C rms_gated trace          # build/trace/rms_gated/studio.html, summary.txt, funcs.txt
-make -C rms_gated dataflow       # build/trace/rms_gated/dataflow.html (no run)
+make -C rms_gated/bf16 test [ARGS="--L 1,36,256 --calls 100 --iters 5"]
+make -C rms_gated/bf16 trace          # build/trace/rms_gated/studio.html, summary.txt, funcs.txt
+make -C rms_gated/bf16 dataflow       # build/trace/rms_gated/dataflow.html (no run)
 ```
 
 For each L, the test makes one runlist of 1 cold call and `--calls` reruns (`--rerun 0`: warm calls with a reset
@@ -133,4 +133,4 @@ A call that is not a rerun (another program ran before it) costs about 7 us more
 
 - The generator has one unknown off-by-one in its timing model (II 12 and II 16 give wrong data on HW, II 14 is
   right). Keep the checked-in `.s`. See `NOTES.md`.
-- `rms_gated_s` (core pairs with a cascade, design in `../redesign/rowops/REPORT.md` 4.3 G1): not built.
+- `rms_gated_s` (core pairs with a cascade, design in `../../redesign/rowops/REPORT.md` 4.3 G1): not built.

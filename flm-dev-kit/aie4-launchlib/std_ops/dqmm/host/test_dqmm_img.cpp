@@ -8,7 +8,7 @@
 // + --calls reruns of the image (y poisoned before the timed runs) against the CPU reference (rel L2 and cosine as the other tests).
 // Then one mixed runlist of all cases: K, M tiles, GLU, L and N change at every call, 3 rounds; its y must equal the single runs.
 // The version that also ran each case on the program the image replaced (y bit-equal in all 17 cases, 2026-11-13) is
-// ../../deprecated/dqmm/before_stage_c/host/test_dqmm_img.cpp.
+// deprecated/dqmm/before_stage_c/host/test_dqmm_img.cpp (removed in 01b1d046a, git history).
 //
 //   test_dqmm_img.exe --package DIR [--calls 20]
 //

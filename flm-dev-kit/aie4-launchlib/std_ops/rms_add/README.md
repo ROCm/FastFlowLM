@@ -86,15 +86,15 @@ A launch of a column is the same sequence each time (no BD that runs only once),
    A call with L a multiple of `CORES` (4) has no pad: every column gets whole groups of 4 rows.
 
 ```
-make -C rms_add trace      # build/trace/rms_add/studio.html, summary.txt, funcs.txt (one call, 96 rows)
-make -C rms_add dataflow   # build/trace/rms_add/dataflow.html (no run)
+make -C rms_add/bf16 trace      # build/trace/rms_add/studio.html, summary.txt, funcs.txt (one call, 96 rows)
+make -C rms_add/bf16 dataflow   # build/trace/rms_add/dataflow.html (no run)
 ```
 
 ## Build for another model
 
 ```
-make -C rms_add package CONFIG=/abs/model.toml OP_BLD=/abs/build_dir
-make -C rms_add test    CONFIG=/abs/model.toml OP_BLD=/abs/build_dir
+make -C rms_add/bf16 package CONFIG=/abs/model.toml OP_BLD=/abs/build_dir
+make -C rms_add/bf16 test    CONFIG=/abs/model.toml OP_BLD=/abs/build_dir
 ```
 
 Both paths must be absolute. When the config content changes, make builds

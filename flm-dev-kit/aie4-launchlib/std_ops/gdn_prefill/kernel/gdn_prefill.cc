@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 // One call is one launch: L = rtp[RTP_IDX_L] tokens on nr units (the units, blocks of T tokens, locks and state
-// layout of the old token-serial kernel, ../../deprecated/gdn_prefill/kernel/gdn_prefill.cc). A chunk is CHUNK = 2 T tokens.
+// layout of the old token-serial kernel, deprecated/gdn_prefill/kernel/gdn_prefill.cc (removed in 01b1d046a, git history)). A chunk is CHUNK = 2 T tokens.
 // Any L >= 1 works: a last chunk of fewer tokens has null tokens. For a chunk (K^, Q^: the l2-normed keys and
 // queries [CHUNK][DK] bf16; V [CHUNK][VC]; d, b: decay and beta of the tokens; S0: the state [DK k][VC v] fp32):
 //

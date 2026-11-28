@@ -1,7 +1,7 @@
-# dqmm/config.toml -- the default numbers of dqmm (Qwen3.6-35B-A3B).
+# dqmm/bf16/config.toml -- the default numbers of dqmm (Qwen3.6-35B-A3B).
 #
-# The dqmm programs (dqmm/iron/dqmm_design.py, dqmm_s_design.py, dqmm_k_design.py) read this file. An engine can give its own file:
-# make -C dqmm package CONFIG=PATH. The file must have each key below and no other key.
+# The dqmm programs (dqmm/bf16/iron/dqmm_design.py, dqmm_s_design.py, dqmm_k_design.py) read this file. An engine can give its own file:
+# make -C dqmm/bf16 package CONFIG=PATH. The file must have each key below and no other key.
 # No program has the model's sizes (hidden size, expert size, v dim): the call gives K, L and N (stage D, 2026-11-13).
 
 # K of dqmm_ab (alpha | beta of a linear layer, bf16 W): the hidden size of the model. dqmm_ab is the one program with a K

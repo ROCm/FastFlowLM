@@ -4,7 +4,7 @@
 > (single-uC rule, user 2026-11-18, commit `b3be78ff9`; was one uC a column): the tokens of all shims go to column 0, the
 > out pieces of the 3 columns are interleaved in one wait list. NOT measured after that change. Last speed (2026-11-14):
 > S 129 47.5, S 1024 359.0, S 4096 4463, S 16384 66489 us (17.3 to 18.6 TFLOP/s at S >= 4096, 88 to 94 % of model).
-> The tower test is `mm/host/test_vision.cpp` (the op `vision_mm` was merged into `mm`). Overview: [../HANDOVER.md](../HANDOVER.md).
+> The tower test is `mm/bf16/host/test_vision.cpp` (the op `vision_mm` was merged into `mm`). Overview: [../../HANDOVER.md](../../HANDOVER.md).
 > Full text before 2026-11-23: [NOTES_ARCHIVE.md](NOTES_ARCHIVE.md).
 
 vision_attn computes the full (not causal) attention of one image in the vision tower:
@@ -51,7 +51,7 @@ Rows 11-10 are the old program `vision_attn`; rows from 11-11 are `vision_attn_r
 ## 3. Speed today
 
 Final benchmark 2026-11-14 (before the single-uC change; 1 cold + 100 reruns, median of 5 runs, median of 3 rounds;
-method in `../BENCHMARK_2026-11-14.md`). `% of model` = the larger of (K / V GB/s / 120) and (TFLOP/s / 59).
+method in `../../BENCHMARK_2026-11-14.md`). `% of model` = the larger of (K / V GB/s / 120) and (TFLOP/s / 59).
 
 | case | warm us | rerun us | min | TFLOP/s | % of model |
 |---|---:|---:|---:|---:|---:|
@@ -148,7 +148,7 @@ Done 2026-11-12: the engine (`qwen3_6_moe_vision.hpp`) calls `vision_attn_row`; 
 
 ## 9. How to build, test, trace; where the detail is
 
-- `make -C vision_attn package | test | trace | dataflow`. `make test ARGS="--attn 256,1024s --calls 100 --iters 5"`.
+- `make -C vision_attn/bf16 package | test | trace | dataflow`. `make test ARGS="--attn 256,1024s --calls 100 --iters 5"`.
   `--rerun 0|1`. Gate: cosine >= 0.99999 and excess over the bf16 rounding <= 2e-3. Suffix `m`, `s`, `a` = range case;
   `p<N>` = out pieces of N rounds. The data of a case depend on the cases before it in the list.
   By hand: `build/test_vision_attn_row.exe --package build/pkg --attn 65536 --calls 2 --iters 2`.
@@ -156,6 +156,6 @@ Done 2026-11-12: the engine (`qwen3_6_moe_vision.hpp`) calls `vision_attn_row`; 
 - `python3 kernel/asm_row/gen_attn_asm.py` writes `kernel/asm_row/attn_asm.s` (the leaves) again.
 - `config.toml`: `HEADS`, `HEAD_DIM`. Tuned 16 x 72. General: an even HEAD_DIM of 2 to 30 or 64 to 94, up to 18 heads.
   Tested on HW: 16 x 72 and 8 x 76.
-- Detail: [README.md](README.md), `../redesign/attention/REPORT.md` sections 1 and 5,
-  `../redesign/notes_archive_2026-11-12/vision_attn_NOTES.md`.
+- Detail: [README.md](README.md), `../../redesign/attention/REPORT.md` sections 1 and 5,
+  `../../redesign/notes_archive_2026-11-12/vision_attn_NOTES.md`.
 - The leaves came from the generator of `attn_prefill` (a dedicated copy). There is no prototype in `aie4-prototypes`.

@@ -1,4 +1,4 @@
-//===- attn_core.hpp - Qwen3.6 attention: the per-block math -----*- C++ -*-===//
+//===- attn_core.hpp - GQA attention: the per-block math ---------*- C++ -*-===//
 //
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception

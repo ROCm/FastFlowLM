@@ -8,7 +8,7 @@
 // and each pos + L up to the cache rows (namespace attn_prefill_mx below). The old program attn_prefill (16 q rows a
 // core, pos read on the device, no `rerun`) was removed (git history:
 // 01b1d046a^:FLM_Xclbin_AIE4/qwen3_6_moe_launch/deprecated/attn_prefill/host/attn_prefill_old_seq.hpp).
-// The numbers are in attn_prefill_mx_params.hpp (attn_prefill_mxint8/iron/attn_prefill_mx_design.py).
+// The numbers are in attn_prefill_mx_params.hpp (attn_prefill/mxint8/iron/attn_prefill_mx_design.py).
 //
 //===----------------------------------------------------------------------===//
 
@@ -23,14 +23,15 @@
 #include <vector>
 
 //===----------------------------------------------------------------------===//
-// attn_prefill_mx: the same op with 64 q rows a core (attn_prefill_mxint8/iron/attn_prefill_mx_design.py), for each
+// attn_prefill_mx: the same op with 64 q rows a core (attn_prefill/mxint8/iron/attn_prefill_mx_design.py), for each
 // pos + L up to the cache rows. One sequence a L: pos and the key count are in the header block. The cores read it;
 // uC 0 copies the shim BD lengths of the call from the header buffer of core (c, 0).
 //
 // Buffers: hdr     HDR_WORDS int32, made by pack_header(pos, L, blocks) before each call
 //          q       [L8][Q_HEADS * HEAD_DIM / 32][36 B] MX36 units (the qk_norm_rope_mxint8 out; L8 = L rounded
 //                  up to TOKENS = 8)
-//          gate    [L8] rows of `gate_stride` bf16, the Q_HEADS x HEAD_DIM gate at the start (HAS_GATE only: with no
+//          gate    [L8] MX36 rows of `gate_stride` values (gate_stride / 32 units of 36 B; the dqmm x36 qkv), the
+//                  Q_HEADS x HEAD_DIM gate at the start (HAS_GATE only: with no
 //                  gate the buffer and the `gate`, `gate_stride` arguments of the app do not exist)
 //          k, v    MXINT8 caches [KV_HEADS][kv_rows][MX_ROW_BYTES] (a row: HEAD_DIM / 32 blocks [E][32 int8], value
 //                  int8 2^(E - 133)); rows 0 .. pos + L - 1 hold data; BLK blocks <= kv_rows
@@ -127,13 +128,13 @@ inline size_t scratch_elems(int blocks) { return ((size_t)2 * KV_HEADS * blocks 
 /// gate_stride and gate: not used without HAS_GATE.
 inline void prefill(npu_utils::npu_sequence &seq, int L, int cap, int kv_rows, int gate_stride, Bind hdr, Bind q,
                     Bind gate, Bind k, Bind v, Bind scratch, Bind out) {
-  if (L < 1 || cap < ROWS || cap % ROWS || cap * BLK > kv_rows || (HAS_GATE && gate_stride % 2))
+  if (L < 1 || cap < ROWS || cap % ROWS || cap * BLK > kv_rows || (HAS_GATE && gate_stride % 32))
     throw std::invalid_argument(std::format("attn_prefill_mx: L {}, capacity {} blocks (a multiple of {}), kv_rows {}, "
                                             "gate_stride {}", L, cap, ROWS, kv_rows, gate_stride));
   static_assert(PIECE_WORDS == BLOCK_WORDS / TILES);  // a piece in the scratch: a V^T d tile [64 d][64 keys]
   const uint32_t mx_head_words = (uint32_t)kv_rows * MX_ROW_WORDS, row_words = KV_HEADS * QM_WORDS;
   constexpr uint32_t MX_BLOCK_WORDS = BLK * MX_ROW_WORDS;  // an MX key block in DDR (4224 words)
-  [[maybe_unused]] const uint32_t gate_words = (uint32_t)gate_stride / 2;
+  [[maybe_unused]] const uint32_t gate_words = (uint32_t)gate_stride / 32 * QM_UNIT_WORDS;  // an MX36 gate row
   const uint32_t step = group_stride(L) * TOKENS;
   const uint32_t cap_words = (uint32_t)cap * SBLOCK_WORDS;
   const uint32_t dump = 2 * KV_HEADS * cap_words;  // word offset of the dump area in the scratch buffer
@@ -158,12 +159,12 @@ inline void prefill(npu_utils::npu_sequence &seq, int L, int cap, int kv_rows, i
     const uint32_t g0 = group0(L, c), at = g0 * TOKENS * row_words + h * QM_WORDS;
     shim_copy(seq, cq, SHIM_BD_Q, q, at, {n, 1, TOKENS, QM_WORDS}, {step * row_words, 0, row_words, 1});
     if constexpr (HAS_GATE)
-      shim_copy(seq, cg, SHIM_BD_GATE, gate, g0 * TOKENS * gate_words + h * Q_WORDS, {n, 1, TOKENS, Q_WORDS},
+      shim_copy(seq, cg, SHIM_BD_GATE, gate, g0 * TOKENS * gate_words + h * QM_WORDS, {n, 1, TOKENS, QM_WORDS},
                 {step * gate_words, 0, gate_words, 1});
     if (pad) {
       shim_linear(seq, cq, SHIM_BD_Q + 1, scratch, dump, pad * QM_CORE_WORDS);
       if constexpr (HAS_GATE)
-        shim_linear(seq, cg, SHIM_BD_GATE + 1, scratch, dump, pad * CORE_WORDS);
+        shim_linear(seq, cg, SHIM_BD_GATE + 1, scratch, dump, pad * QM_CORE_WORDS);
     }
   };
 

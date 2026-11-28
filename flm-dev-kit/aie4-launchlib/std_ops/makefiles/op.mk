@@ -53,6 +53,9 @@
 OP_DIR   := $(realpath $(dir $(firstword $(MAKEFILE_LIST))))
 HOME_DIR := $(realpath $(dir $(lastword $(MAKEFILE_LIST)))/..)
 include ${HOME_DIR}/makefiles/common.mk
+ifneq (${OP},$(call pkg_of,${OP_DIR}))
+$(error ${OP_DIR}: OP is ${OP}, but the folder gives the package name $(call pkg_of,${OP_DIR}) (makefiles/variants.mk))
+endif
 .DEFAULT_GOAL := package
 
 OP_BLD ?= ${OP_DIR}/build
@@ -61,8 +64,8 @@ CONFIG ?= ${OP_DIR}/config.toml
 # config, their own defaults; with another config, the file of the same name
 # beside it and a build folder beside OP_BLD (an engine's config/ and ops/).
 ifeq ($(abspath ${CONFIG}),$(abspath ${OP_DIR}/config.toml))
-other_config = ${HOME_DIR}/$(1)/config.toml
-other_bld = ${HOME_DIR}/$(1)/build
+other_config = $(call op_dir,$(1))/config.toml
+other_bld = $(call op_dir,$(1))/build
 else
 other_config = $(dir $(abspath ${CONFIG}))$(1).toml
 other_bld = $(dir $(abspath ${OP_BLD}))$(1)
@@ -169,7 +172,7 @@ endef
 package:
 	$(call check_pkg,${OP},${PROGRAMS})
 package_%:
-	$(call check_pkg,$*,$(shell sed -n 's/^PROGRAMS *:= *//p' ${HOME_DIR}/$*/Makefile))
+	$(call check_pkg,$*,$(shell sed -n 's/^PROGRAMS *:= *//p' $(call op_dir,$*)/Makefile))
 test: package $(foreach o,${TEST_OPS},package_$(o)) host
 	for t in ${TESTS}; do ${OP_BLD}/$$t.exe --package ${PREBUILT_PKG} ${ARGS} || exit 1; done
 
@@ -183,7 +186,7 @@ test: cached_package $(foreach o,${TEST_OPS},package_$(o))
 	for t in ${TESTS}; do \
 		LD_LIBRARY_PATH=${XRT_DIR}/lib ${NPU_LOCK} ${OP_BLD}/$$t.exe --package ${PKG_DIR} ${ARGS} || exit 1; done
 package_%:
-	$(MAKE) -C ${HOME_DIR}/$* cached_package CONFIG=$(call other_config,$*) OP_BLD=$(call other_bld,$*)
+	$(MAKE) -C $(call op_dir,$*) cached_package CONFIG=$(call other_config,$*) OP_BLD=$(call other_bld,$*)
 	mkdir -p ${PKG_DIR}
 	ln -sfn $(call other_bld,$*)/pkg/$* ${PKG_DIR}/$*
 

@@ -1,7 +1,7 @@
-# rms_gated/config.toml -- the default model numbers of rms_gated (Qwen3.6-35B-A3B).
+# rms_gated/bf16/config.toml -- the default model numbers of rms_gated (Qwen3.6-35B-A3B).
 #
-# rms_gated/iron/rms_gated_design.py reads this file. An engine can give its
-# own file: make -C rms_gated package CONFIG=PATH. The file must have each key
+# rms_gated/bf16/iron/rms_gated_design.py reads this file. An engine can give its
+# own file: make -C rms_gated/bf16 package CONFIG=PATH. The file must have each key
 # below and no other key.
 
 # bf16 in a head (linear_value_head_dim). A multiple of 64.
