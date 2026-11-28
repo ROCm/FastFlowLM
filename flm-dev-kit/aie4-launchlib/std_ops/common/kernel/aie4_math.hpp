@@ -1,3 +1,5 @@
+#ifndef STD_OPS_COMMON_KERNEL_AIE4_MATH_HPP
+#define STD_OPS_COMMON_KERNEL_AIE4_MATH_HPP
 //===- common/kernel/aie4_math.hpp -- shared Peano AIE4 kernel math -*- C++ -*-===//
 //
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
@@ -82,3 +84,5 @@ static inline __attribute__((always_inline)) int32_t act_bf16_word_scalar(float 
 }
 
 } // namespace aie4_common
+
+#endif // STD_OPS_COMMON_KERNEL_AIE4_MATH_HPP

@@ -28,6 +28,7 @@ api = "metadata"
 status = "general"
 
 [designs.mxint8]
+namespace = "qk_norm_rope_mx"
 programs = ["qk_norm_rope_mx"]
 kernels = ["qk_norm_rope_mx"]
 seq = "host/qk_norm_rope_mxint8_seq.hpp"

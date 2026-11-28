@@ -27,6 +27,7 @@ api = "metadata"
 status = "general"
 
 [designs.mxint8]
+namespace = "rms_add_mxint8"
 programs = ["rms_add_mxint8"]
 kernels = ["rms_add_mxint8"]
 seq = "host/rms_add_mxint8_seq.hpp"

@@ -29,6 +29,7 @@ api = "metadata"
 status = "general"
 
 [designs.mxint8]
+namespace = "rms_gated_mxint8"
 programs = ["rms_gated_mxint8"]
 kernels = ["rms_gated_mxint8"]
 seq = "host/rms_gated_mxint8_seq.hpp"

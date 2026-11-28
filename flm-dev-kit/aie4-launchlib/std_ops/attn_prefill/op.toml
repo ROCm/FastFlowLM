@@ -6,6 +6,7 @@ default_design = "bf16"
 default_pkg = "attn_prefill"
 
 [designs.bf16]
+namespace = "attn_prefill_row"
 programs = ["attn_prefill_row"]
 kernels = ["attn_prefill_row"]
 seq = "host/attn_prefill_seq.hpp"
@@ -29,6 +30,7 @@ api = "metadata"
 status = "general"
 
 [designs.mxint8]
+namespace = "attn_prefill_mx"
 programs = ["attn_prefill_mx"]
 kernels = ["attn_prefill_mx"]
 seq = "host/attn_prefill_mxint8_seq.hpp"

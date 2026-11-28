@@ -29,6 +29,7 @@ api = "metadata"
 status = "general"
 
 [designs.mxint8]
+namespace = "conv1d_mxint8"
 programs = ["conv1d_mxint8"]
 kernels = ["conv1d_mxint8"]
 seq = "host/conv1d_mxint8_seq.hpp"

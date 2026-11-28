@@ -1,3 +1,5 @@
+#ifndef STD_OPS_COMMON_HOST_SEQ_COMMON_HPP
+#define STD_OPS_COMMON_HOST_SEQ_COMMON_HPP
 //===- common/host/seq_common.hpp -- shared host sequence utilities -*- C++ -*-===//
 //
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
@@ -145,3 +147,5 @@ inline uint32_t mt_mm2s_queue_addr(int col, int ch) {
 }
 
 } // namespace std_ops
+
+#endif // STD_OPS_COMMON_HOST_SEQ_COMMON_HPP

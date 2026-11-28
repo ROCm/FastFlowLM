@@ -39,6 +39,7 @@ api = "panel_metadata"
 status = "general"
 
 [designs.mxint8]
+namespace = "dqmm_mxint8"
 programs = ["dqmm_mx", "dqmm_mxs"]
 kernels = ["dqmm_mx", "dqmm_mxs"]
 seq = "host/dqmm_mxint8_seq.hpp"

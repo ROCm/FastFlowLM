@@ -1,3 +1,5 @@
+#ifndef STD_OPS_COMMON_KERNEL_AIE4_MX_HPP
+#define STD_OPS_COMMON_KERNEL_AIE4_MX_HPP
 //===- common/kernel/aie4_mx.hpp -- shared Peano AIE4 MXINT8 stages -*- C++ -*-===//
 //
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
@@ -51,3 +53,5 @@ __attribute__((noinline)) static void mx_load_identity(int8_t *idm, int8_t exp_b
 }
 
 } // namespace aie4_common
+
+#endif // STD_OPS_COMMON_KERNEL_AIE4_MX_HPP

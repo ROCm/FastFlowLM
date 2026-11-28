@@ -6,6 +6,7 @@ default_design = "bf16"
 default_pkg = "vision_attn"
 
 [designs.bf16]
+namespace = "vision_attn_row"
 programs = ["vision_attn_row"]
 kernels = ["vision_attn_row"]
 seq = "host/vision_attn_seq.hpp"
