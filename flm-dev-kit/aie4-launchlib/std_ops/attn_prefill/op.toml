@@ -1,0 +1,60 @@
+# attn_prefill/op.toml -- active manifest for op family attn_prefill.
+
+[op]
+name = "attn_prefill"
+default_design = "bf16"
+default_pkg = "attn_prefill"
+
+[designs.bf16]
+programs = ["attn_prefill_row"]
+kernels = ["attn_prefill_row"]
+seq = "host/attn_prefill_seq.hpp"
+config = "config.toml"
+tests = ["test_attn_prefill_row"]
+default_config_test_ops = ["qk_norm_rope"]
+trace_program = "attn_prefill_row"
+trace_host = "trace_attn_prefill"
+trace_toml = "trace.toml"
+[designs.bf16.io]
+in = { hdr = "int32", q = "bf16", gate = "bf16", k = "bf16", v = "bf16" }
+out = { out = "bf16" }
+inout = { scratch = "bf16" }
+notes = "prefill(L, cap, kv_rows, gate_stride, hdr, q, gate, k, v, scratch, out). gate is a strided view of the qkv rows (HAS_GATE only). scratch holds V^T blocks and a dump area."
+[[designs.bf16.combo]]
+name = "default"
+types = { hdr = "int32", q = "bf16", gate = "bf16", k = "bf16", v = "bf16", out = "bf16", scratch = "bf16" }
+mode = ""
+program = "attn_prefill_row"
+api = "metadata"
+status = "general"
+
+[designs.mxint8]
+programs = ["attn_prefill_mx"]
+kernels = ["attn_prefill_mx"]
+seq = "host/attn_prefill_mxint8_seq.hpp"
+config = "config.toml"
+tests = ["test_attn_prefill_mx"]
+default_config_test_ops = ["qk_norm_rope_mxint8"]
+trace_program = "attn_prefill_mx"
+trace_host = "trace_attn_prefill_mxint8"
+trace_toml = "trace_mxint8.toml"
+[designs.mxint8.io]
+in = { hdr = "int32", q = "mx36", gate = "mx36", k = "mx33", v = "mx33" }
+out = { out = "mx36" }
+inout = { scratch = "bf16" }
+notes = "scratch holds the dequantized K pieces, V^T blocks and a dump area."
+[[designs.mxint8.combo]]
+name = "mxint8_default"
+types = { hdr = "int32", q = "mx36", gate = "mx36", k = "mx33", v = "mx33", out = "mx36", scratch = "bf16" }
+mode = ""
+program = "attn_prefill_mx"
+api = "metadata"
+status = "general"
+
+[presets.attn_prefill]
+design = "bf16"
+config = "config.toml"
+
+[presets.attn_prefill_mxint8]
+design = "mxint8"
+config = "config.toml"

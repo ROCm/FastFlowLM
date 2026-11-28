@@ -23,6 +23,8 @@ Read time: put / vst +0, src +1, acc +2.
 
 Run: python3 gen_rms_gated_asm.py [out.s]     (PEANO_BIN: the Peano bin dir)
 """
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "../../../common"))
 import os
 import subprocess
 import sys

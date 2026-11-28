@@ -310,3 +310,52 @@ and 1 of column 0 and its mem tile (all 4 cores overran the 4 MiB buffer).
 - The fp32 partial sums are spilled to L1 per chunk and tile (64 vlda + 64 vst, about 13 %).
 - `dqmm_ab` runs the one panel on all 4 cores of a column (x is broadcast): its time is the
   DDR time of x, W and the 4-copy y (81 us at L = 1024).
+
+---
+
+# dqmm_mxint8
+
+y[L x N] = x W^T on the 12 cores of npu3. x and y are MX36 (32 values a block: 4 x [exponent][8 int8], 36 B).
+W is Q4_K in DDR (frozen format). Optional GLU: h = bf16(bf16(silu(g)) u) on interleaved gate/up panels, then MX36.
+This is the MXINT8 version of `../bf16`. The interface matches it: `dqmm_mxint8::plan()`, `linear_rows(k, L, N, glu)`,
+`linear_metadata(K, L, N, glu, x, w, y[, resident[, y_bf16]])`, MoE `jobs_metadata(k, glu, job_rows, n_jobs, N, x, w, y)`
+in `host/dqmm_mxint8_seq.hpp`. Notes and results: `NOTES.md`.
+The result is not bit-exact (user, 2026-11-25). The test uses `mxint8_ref::check` (cos >= 0.999, rel L2 <= 3e-2).
+
+## bf16 y (run-time option)
+- `y_bf16 = true` writes y as bf16 (row-major, `linear_rows(K, L, N, false)` x N x 2 B). x stays MX36, W stays Q4_K.
+- Call: `dqmm_mxint8::linear_metadata(K, L, N, false, x, w, y, false, true)`. Rows from L up are padding.
+- The fp32 sums are rounded to bf16 (RNE). No MX quantize step. Error vs the fp32 reference: rel L2 about 1.7e-3.
+- GLU with a bf16 y is refused (exception). MoE `jobs_metadata` has no bf16 y.
+- Both programs support it. `plan()` is the same for both y types. N 256 goes to `dqmm_mxs`.
+- The test: `--set ybf` (K 2048, N 9216/4096/512/256, L 1..4097), or `--ybf 1` with `--cases`.
+
+## Programs
+| Program | Design | Kernel | Use |
+|---|---|---|---|
+| `dqmm_mx` | `iron/dqmm_mx_design.py` | `kernel/dqmm_mx.cc` + `asm/mx_leaf.s`, `asm/mx_leaf32.s`, `asm/mx_cvt.s` | small L; K above X_K (K parts) |
+| `dqmm_mxs` | `iron/dqmm_mxs_design.py` | `kernel/dqmm_mxs.cc` + `asm/mx_leafs.s`, `asm/mx_cvt.s` | large L (stream) |
+
+- `plan()` picks the program with the lower cost model (fit on HW, see NOTES "Wave 1"). `resident = true` refuses K > X_K.
+- L, K, N and GLU are run-time values. `config.toml`: `K_PAD`, `X_K`, `X_ROWS`, `STREAM_ROWS`.
+- The runtime sequence runs on uC 0 (single uC).
+- All programs rerun (the metadata sets `rerun = true`).
+- mxs at y row stride % 1 KiB == 0 (N % 8192) is +14..22 % slower (DDR lane, see NOTES "Wave 1b").
+
+## Hand asm
+The `.s` files are checked in. The Makefile does not generate them. To regenerate (from `kernel/asm/`, PEANO_BIN set):
+```
+python3 gen_leaf36_asm.py mx_leaf.s acc
+python3 gen_leaf36_asm.py mx_leafs.s regs
+python3 gen_leaf36_asm.py mx_leaf32.s acc 32
+CV_II=15 python3 gen_cvt_asm.py --seed 1 --tries 20000 -o mx_cvt.s
+```
+The leaf commands give the checked-in files (checked 2026-11-25). The convert command was checked 2026-11-23.
+
+## Run
+```
+make -C dqmm/mxint8 package
+make -C dqmm/mxint8 test   # test_dqmm_mxint8.exe --package DIR [--set mx|img|k] [--prog auto|mx|mxs|k|mxk] [--set ybf] [--ybf 0|1] [--rerun meta|0|1] [--calls 20] [--cases K:L:N:glu,...]
+#   MoE rounds: --set none --moe 64,256,1024 [--jobs 32] [--iters 5]; model shapes: --shapes qkv,down --L 256
+make -C dqmm/mxint8 trace  # 6 GLU jobs (TRACE_K, TRACE_N, TRACE_GLU, TRACE_JOBS), summary in build/trace/dqmm_mx
+```

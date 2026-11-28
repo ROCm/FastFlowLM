@@ -134,3 +134,110 @@ A call that is not a rerun (another program ran before it) costs about 7 us more
 - The generator has one unknown off-by-one in its timing model (II 12 and II 16 give wrong data on HW, II 14 is
   right). Keep the checked-in `.s`. See `NOTES.md`.
 - `rms_gated_s` (core pairs with a cascade, design in `../../redesign/rowops/REPORT.md` 4.3 G1): not built.
+
+---
+
+# rms_gated_mxint8 — y = rmsnorm_HEAD(x) w silu(z) for each head, over L rows, MX36 x, z, y
+
+```cpp
+#include "rms_gated_mxint8_seq.hpp"
+rms_gated_mxint8::sequence(seq, L, x, z, w, y);           // or
+std::make_unique<rms_gated_mxint8::metadata>(L, x, z, w, y);
+```
+
+The MXINT8 form of `../bf16` (the DeltaNet ssm_norm in prefill; x is o in the model). x, z and y are MX36;
+w is bf16. Set `rerun = true`: a call after a call of the same program then runs only its sequence.
+Notes, numbers, tries and open items: `NOTES.md`.
+
+## Sizes
+
+| size | support |
+|---|---|
+| HEAD = 128, HEADS = 32 | tuned (Qwen3.6-35B-A3B): chunks of 16 heads; all the numbers below |
+| HEAD a multiple of 64, CHUNK_HEADS x HEAD <= 2048 with CHUNK_HEADS a divisor of HEADS | general, from `config.toml`; no HW result |
+| other HEAD | not supported: the design script stops with a message |
+| L | any L >= 1 (tested 1 .. 65536). The BDs are those of `rms_gated` (linear, no field depends on L) |
+
+## Files
+
+| file | what it is |
+|---|---|
+| `config.toml` | `HEAD` (a multiple of 64), `HEADS`, `EPS`. Default Qwen3.6-35B-A3B. |
+| `iron/rms_gated_mxint8_design.py` | The design (placed style). `--trace-size N` makes the `make trace` build (TRACE_L 64). |
+| `kernel/rms_gated_mxint8.cc` | The core kernel: `rms_gated_mxint8_take_w` once a launch, `rms_gated_mxint8_chunk` for each chunk. The head comment has the math. |
+| `host/rms_gated_mxint8_seq.hpp` | The runtime sequence (uC 0 only) and `metadata`. Program `"rms_gated_mxint8/rms_gated_mxint8"`. |
+| `host/test_rms_gated_mxint8.cpp` | The test: fp64 reference, mx pass rule, `--save` / `--cmp`. |
+| `host/trace_rms_gated_mxint8.cpp`, `trace.toml` | `make trace`. |
+| `NOTES.md` | Agent notes. |
+
+## Data
+
+Each argument is a `Bind` (buffer, byte offset).
+
+| argument | shape |
+|---|---|
+| x | `[L][HEADS * HEAD / 32][36]` bytes, MX36 |
+| z | `[L][HEADS * HEAD / 32][36]` bytes, MX36 |
+| w | `[HEAD]` bf16 |
+| y | `[L][HEADS * HEAD / 32][36]` bytes, MX36 |
+
+MX36 unit (32 values): 4 x [E8M0 E][8 int8], the same E 4 times; value = m 2^(E - 133).
+Arithmetic: fp32. silu(z) = (1 + tanh(z / 2)) / 2 with VTANH (bf16 out). Not bit-exact; against fp64: cos 0.99995,
+rel L2 9.4e-3 (the MXINT8 step).
+
+## Units
+
+A chunk is CHUNK_HEADS heads (CHUNK_LEN values, CHUNK_BYTES = CHUNK_LEN / 32 x 36 B). A row is CHUNKS_PER_ROW chunks.
+Chunks are dealt to the cores as in `rms_gated` (pad chunks first, rings end at core 0).
+
+| config | CHUNK_HEADS | CHUNK_LEN | CHUNK_BYTES | CHUNKS_PER_ROW |
+|---|---:|---:|---:|---:|
+| HEAD = 128, HEADS = 32 | 16 | 2048 | 2304 | 2 |
+
+## Floorplan
+
+```
+per column c (x 3), core k (x 4):
+  shim MM2S 0: x chunks         -> mem S2MM 0   \
+  shim MM2S 1: z chunks         -> mem S2MM 1   -> mem MM2S k (x chunk, z chunk, in turn) -> core k S2MM 0
+  shim MM2S 2: w (HEAD bf16)    -> core k S2MM 1, all cores of the column at once (a broadcast)
+  core k L1 y (2 slots) -> core MM2S 0 -> mem S2MM 2+k -> mem MM2S 4 -> shim S2MM 0
+```
+
+L1 a core: x, z, y 2 slots each (MX), wf, xf, zf (fp32 chunk), the dequant identity (4224 B), stack 4096.
+The sequence runs on uC 0 (single uC).
+
+## Kernel (for each chunk)
+
+1. Dequant x and z: an MX MMAC with an identity (E = 126) per 128 values gives xf = x / 2, zf = z / 2 (fp32).
+2. Scales: per head s = 1 / sqrt(4 sum(xf^2) / HEAD + EPS) (bit-trick seed + 3 Newton steps); xs = xf wf s, wf = 2 w.
+3. Gate per head: y = xs zf + (xs zf) tanh(zf). The pushes of head h-1 (`fifo_st_push_conv_v64mxint8_ebs32`) go in
+   the body of head h (peel), then `fifo_st_flush`. The core DMA sends the y slot.
+
+## Build for another model
+
+```
+make -C rms_gated/mxint8 package CONFIG=/abs/model.toml OP_BLD=/abs/build_dir
+make -C rms_gated/mxint8 test    CONFIG=/abs/model.toml OP_BLD=/abs/build_dir
+```
+
+## Test, trace, dataflow
+
+```
+make -C rms_gated/mxint8 test [ARGS="--L 1,36,4096 --calls 20 --iters 5 --rerun 0|1 --save F --cmp F"]
+make -C rms_gated/mxint8 trace      # build/trace/rms_gated_mxint8/summary.txt, funcs.txt
+make -C rms_gated/mxint8 dataflow
+```
+
+For each L: 1 cold call + `--calls` reruns, y poisoned before the timed run and checked after it, then a mixed runlist
+of all cases. `--save` / `--cmp` write / compare the y bytes of all cases.
+
+## Numbers
+
+HW 2026-11-25, us a call (1 cold + 20 reruns, median of 5): L 1 14.2, L 36 20.4, L 256 59.1, L 2048 374.7,
+L 4096 733.2, L 65536 11478.9 (78.9 GB/s). bf16 `rms_gated` in the same session: 12.6, 20.6, 68.1, 446.5, 874.9,
+13381.3. Core bound (trace: 1261 cycles a chunk). PM: 6400 B `.text`.
+
+## Open items
+
+- Gate in hand asm (29 -> about 16 cycles a head), dequant inside the gate, sumsq order. See `NOTES.md` section 6.

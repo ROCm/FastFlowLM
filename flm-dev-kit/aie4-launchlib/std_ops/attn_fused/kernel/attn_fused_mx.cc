@@ -19,7 +19,7 @@
 #include "attn_fused_mx_params.hpp"
 namespace params = attn_fused_mx;
 namespace attn_fused = attn_fused_mx; // unit_blocks.hpp reads attn_fused::UNITS
-#include "attn_core.hpp"
+#include "attn_core_mx.hpp"
 #include "attn_core_x.hpp"
 #include "unit_blocks.hpp"
 

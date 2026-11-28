@@ -192,3 +192,148 @@ HW). Not supported: TAPS other than 4.
 - The full old work log (all tries, trace table, assumption audit, lineage, review):
   `../../redesign/notes_archive_2026-11-12/conv1d_NOTES.md`.
 - Prototype: `FLM_Xclbin_AIE4/Conv1d_bf16_single_tile/` (1 tile, 3 taps, no SiLU), deleted in an earlier commit.
+
+---
+
+# conv1d_mxint8: notes
+
+> STATE 2026-11-25 (wave 2): 1 program, `conv1d_mxint8`. x in MX36 (the y of `dqmm_mxint8`), y out in MXINT8 33 B
+> blocks (the qkv of `gdn_prefill_mxint8`), w and state bf16. Peano C kernel plus hand asm `cv_conv2` and
+> `rcy_deq_put` (silu + MX put + the dequant of the next x rows in one loop). `rerun` works; `make trace` works.
+> Bit-exact to the kernel model at all L, mixed runlist PASS, chain `conv1d_mxint8 -> gdn_prefill_mxint8` PASS (HW run).
+> Speed: equal to or faster than the old mx op (bf16 x) from L 37 up; 2-6 % slower than bf16 `conv1d` (section 4).
+
+The op is `conv1d` (the causal depthwise conv + SiLU of the Gated DeltaNet layers in prefill) with MX rows in and out:
+`y[t][c] = MX(act(sum_k w[k][c] xs[t + k][c]))` (fp32 into the MX conversion of the stream port), 4 taps, D = 8192 channels, L rows (run-time value, no limit).
+All numbers: us a call, 1 cold call + 100 reruns (above L 2048: 20), median of 5, HW run, unless a line says other.
+
+## 1. Programs
+
+| program | use it for | design in one line | state |
+|---|---|---|---|
+| `conv1d_mxint8/conv1d_mxint8` | every L >= 1 | 3 columns x 4 cores, bands 768 / 640 / 640 channels; x MX36 into a ring of 8 slots a core; the kernel makes x bf16 (identity MX MMAC), convolves 4 rows a step, y goes out on the core stream as MXINT8 (port conversion) | main |
+
+Entry point: `conv1d_mxint8::metadata(L, x, w, state_in, y, state_out)` in `host/conv1d_mxint8_seq.hpp`, the same
+call as `conv1d`. Config: `config.toml` (silu), `config_none.toml` (ACTIVATION none). D must be a multiple of 512.
+
+Interface against the twin `conv1d` (bf16):
+
+| tensor | `conv1d` | `conv1d_mxint8` |
+|---|---|---|
+| x | `[L][D]` bf16 (16 KB a row at D 8192) | `[L][X_ROW_BYTES]`, X_ROW_BYTES = 36 D / 32 (9216 B): D / 32 MX36 units (4 x [E][8 int8], the same E) |
+| y | `[L][D]` bf16 | `[L][Y_ROW_BYTES]`, Y_ROW_BYTES = 33 D / 32 (8448 B): D / 32 OCP blocks [E8M0][32 int8] |
+| w, state_in, state_out | bf16 | the same (state bit-exact; state_out may alias state_in) |
+| config keys | D, TAPS, ACTIVATION | the same |
+| `rerun` | yes | yes |
+
+## 2. Progress log
+
+| date | change | before -> after | why |
+|---|---|---|---|
+| 2026-11-23 | first version: bf16 x, MX y (port conversion), asm `rcy_put` II 6 | L 65536: Peano 44526 -> 21503 us | the stream port quantizes; one fused loop at the port rate |
+| 2026-11-25 | x in MX36 (wave 2): ring of RING slots of MX36 rows; the kernel dequantizes (identity MX MMAC) into a bf16 ring xb | interface of the chain (dqmm_mxint8 -> conv -> gdn) | 44 % less x bytes; the identity MMAC is exact |
+| 2026-11-25 | lever 1: the dequant inside the rcy loop (`rcy_deq_put`: pop in A, MMAC in V2, free slots of the II 24 / 4 vectors loop) | about 9 % at long L (separate deq pass -> 0 extra cycles) | the rcy loop is port bound, its A and V2 slots were free |
+| 2026-11-25 | lever 1b: 2 rows a call of `rcy_deq_put` (when the 2 ring slots are back to back) | about 7 % | half the prologue / epilogue and lock calls |
+| 2026-11-25 | lever 2: a step table (`Step`: conv args, ring slots, xb row, pair flag) of XB / 2 entries | L 65536 22268 -> 20802 us (6.6 %); y bit-exact (hash) | no modulo math and no pointer build a step (rows2 overhead was 17.5k of 117k cycles) |
+| 2026-11-25 | ACTIVATION none: asm `cvt_deq_put` (y = MX(s) put + the same deq as `rcy_deq_put`, one loop; replaces `pass_cvt_mx` + the C deq) | L 65536 26344 -> 16670 us (old none, bf16 x: 20116); y hash unchanged | the none path had a separate C deq pass a row |
+| 2026-11-25 | lever 3: the identity bytes and the step table are built before the header lock wait | no change measured (L 1 15.4 us) | they were already short |
+| 2026-11-26 | lever A: 4 rows a step (`step4`: 2 `cv_conv2`, 1 `pass_d` and 1 `rcy_deq_put` call (2 at the ring wrap) for 4 rows; step table of XB / 4 entries, STEP_ROWS 4) | L 1024 340 -> 306 us, L 65536 20659 -> 18760 us (about 8-10 %); y hashes unchanged (20 L) | half the step glue and lock calls a row |
+| 2026-11-26 | `put_words` (state out): 4 x 16-word vector loads before 4 puts, then 16-word and 4-word unrolled tails | trace L 1: 1209 -> 771 cycles; L 1 15.4-15.9 -> 15.2-15.4 us; y hashes unchanged | the scalar loop waited on each load |
+
+## 3. Speed today
+
+HW run 2026-11-26 (`<work>/r2/mxint8/w/W4-lin/q3_c*.log`): `make test`, 1 cold + 100 reruns, median of 5; two
+runs of each op, mx and bf16 alternate. Range = the two runs.
+
+| L | mx 2026-11-25 | mx now | bf16 `conv1d` | now / bf16 |
+|---|---|---|---|---|
+| 1 | 15.4 | 15.2-15.4 | 14.5-14.7 | 1.04-1.06 |
+| 32 | - | 23.2-23.3 | 24.0-24.3 | 0.96 |
+| 128 | - | 48.3-48.4 | 53.0-53.8 | 0.90 |
+| 1024 | 340.1 (L 1023) | 305.9-306.2 | 327.7-330.9 | 0.93 |
+| 2048 | 658.1 | 599.2-604.2 | 643.6-652.9 | 0.93 |
+| 4096 | 1308.3 | 1210.2-1212.0 | 1268.1-1285.1 | 0.95 |
+| 65536 | 20658.5 | 18762.7-18781.6 | 19527.2-19546.5 | 0.96 |
+
+Accuracy (HW run 2026-11-25, `full5.log`): all 20 L (1..9, 37, 100, 256, 1023, 2048, 4095..4097, 8192, 16384,
+65536) PASS: blocks off 0 against the kernel model, state exact, guard ok; dequantized y vs fp64: cos 0.99992-0.99993,
+rel L2 1.18e-2 .. 1.23e-2 (the MX step); mixed runlist (60 calls, rerun) PASS.
+ACTIVATION none (`none_test6.log`, 13 L, 1 cold + 20 reruns): ALL PASS, mixed runlist (39 calls) PASS, y hashes the same as
+before `cvt_deq_put`. us: L 1 15.3, 8 17.1, 37 23.7, 100 37.7, 256 78.4, 1023 276.7, 2048 539.1, 4097 1093.5,
+8192 2118.9, 65536 16670.2 (old none with bf16 x: L 65536 20116).
+After lever A + `put_words` (2026-11-26, `W4-lin/q3_none.log`, 1 cold + 100 reruns, median of 5): ALL PASS, the 13 y
+hashes the same; us: L 1 15.5, 8 17.3, 37 23.2, 100 36.4, 256 74.0, 1023 260.1, 2048 503.0, 4097 1024.9, 8192 1964.4,
+65536 15612.3.
+Chain test (`host/test_conv1d_gdn_chain.cpp`, L 1, 37, 256, 2048): chain = split bit for bit (y, conv state, o, S);
+o vs the fp32 CPU chain cos 0.99990 rel 1.4e-2 .. 1.5e-2; S vs fp32 on the NPU y cos 0.999997 rel 2.4e-3.
+Time of a pair: L 1 99.2, L 37 163.6, L 256 576.0, L 2048 4135.9 us.
+
+## 4. What limits the speed now
+
+- Core bound at all L >= 37. The time is the time of the 768-channel cores (column 0). The MX y band of a core must
+  be whole 32-bit words: a multiple of 4 blocks = 128 channels. D 8192 = 64 x 128, so 4 of the 12 cores get 6 x 128
+  = 768 channels (bf16 `conv1d`: 704). Per channel the new op is about 3 % faster than bf16 `conv1d`.
+- The loops: `rcy_deq_put` runs at II 24 a 4 vectors = 6 cycles a vector, the port rate of the MX put. `cv_conv2`:
+  8 cycles a trip of 2 rows (V slot full). `pass_d`: 2 cycles a vector (V bound).
+- `make trace` (L 256, column 0, HW run 2026-11-25, `build/trace/conv1d_mxint8/summary.txt`): 104.3k cycles (117.1k
+  before lever 2), issue 94 %. Core 0,3: `rcy_deq_put` 43.0k (41 %, 24.3 cycles a trip of 4 vectors, the port rate),
+  `cv_conv2` 29.6k (28 %, 8.0 a trip, V bound), `pass_d` 15.1k (14.5 %, 2.0 a vector, V bound), the step glue 7.7k
+  (7.4 %: lock calls, loop), the header lock wait 4.4k (the launch), `put_words` (state out) 1.9k.
+  The core waits on the x lock only about 0.1k cycles: the DDR feed is not the bound.
+- Small L (1..9): launch bound, 0.5-0.9 us above bf16 `conv1d`. Trace L 1 (2026-11-26): the core waits 3.5-5.9k cycles
+  on the header lock; the work after it is about 2.2k cycles. The op runs its sequence on uC 0 (single-uC rule);
+  bf16 `conv1d` still uses one uC a column. Not fixable inside the op under the single-uC rule.
+
+## 5. Tries that did not work
+
+| try | result | rule to keep |
+|---|---|---|
+| `pass_d` inside the rcy loop | no schedule: the M slot is full at II 24 | check the slot table before a fusion |
+| `pass_d` inside `cv_conv2` | V bound: 8 -> more cycles a trip | - |
+| x rows before the header lock | no gain; ordering risk | - |
+| lever 3: setup before the header wait | equal within noise | the setup was short |
+| one asm loop for conv + silu + MX put (2026-11-24) | no register allocation at II 12..14 | see `<work>/r2/mxint8/opt/cv/` |
+| point latency models for rcy (II 6) | wrong bits | use a window [+1, +2] for each multiplicand and vsub.32 write (generator docstring) |
+| `vconv.bf16.fp32` 1 cycle after `vmov.conv.mxint8.fp32` | wrong mantissas | gap of 3 cycles |
+
+## 6. Open items
+
+1. 768-channel bands: 5-6 % against bf16 at long L. A 704 band needs y units of fewer than 4 blocks (not whole words).
+   An idea, not tried: 2 cores of a column share one stream word at their border.
+2. The `rcy_deq_put` prologue (about 44 cycles a call, 2 calls a pair of rows): about 1-2 % at long L.
+3. L 1..9: 0.5-0.9 us slower than bf16 `conv1d`: sequence / launch bound (section 4), not core work.
+4. Fusion with `gdn_prefill_mxint8` (the y row is its qkv row): GDN only, the user does not want GDN-only pairs.
+
+## 7. Known faults and limits
+
+1. Hang in the first call (2026-11-23, HW run, FIXED). The core output stream sends 512-bit beats; a shorter put waits
+   until the beat is full or TLAST comes (AIE4 spec 5.3.2, p.257). A launch sends (L + 6) U words; with U = 165 it can
+   end in a partial beat. Fix: TLAST on the last word of the launch.
+2. L has no limit (the x and y BDs walk rows in D3, as `conv1d`). Tested to L 65536.
+3. TAPS must be 4. D a multiple of 512. `cv_conv2` needs 12 or more vectors a core; `rcy_deq_put` 2 or more units of 128.
+4. The ring of x slots and xb must have the same size (`static_assert(RING == XB)`): the step table uses one index.
+5. Build trap: a test with a CONFIG other than `config.toml` needs `gdn_prefill_mxint8.toml` and `gdn_decode.toml`
+   beside the config (makefiles/op.mk `other_config`; the test reads their params headers).
+
+## 8. Engine change list
+
+1. x is MX36 and y is MXINT8 (section 1). The producer of x is `dqmm_mxint8`, the consumer of y is
+   `gdn_prefill_mxint8`. The call `conv1d_mxint8::metadata(L, x, w, state_in, y, state_out)` keeps the signature.
+2. `rerun` is legal.
+
+## 9. How to build, test, trace; where the detail is
+
+```
+make -C conv1d/mxint8 package | test | trace        # test: ARGS="--L 1,37,256 --calls 100 --runs 5"
+# ACTIVATION none: a config folder with the other configs beside it (section 7.5)
+N=/tmp/none; mkdir -p $N; cp conv1d/mxint8/config_none.toml $N/conv1d_mxint8.toml
+cp gdn_prefill/mxint8/config.toml $N/gdn_prefill_mxint8.toml; cp gdn_decode/bf16/config.toml $N/gdn_decode.toml
+make -C conv1d/mxint8 test CONFIG=$N/conv1d_mxint8.toml OP_BLD=$N/conv1d_mxint8
+# chain test: build gdn_prefill_mxint8 and link its package into build/pkg
+build/test_conv1d_gdn_chain.exe --package build/pkg [--L 1,37,256,2048]
+```
+
+- Asm generators: `kernel/asm/gen_conv_asm.py` (cv_conv2), `kernel/asm/gen_rcy_asm.py` (rcy_put, rcy_deq_put, cvt_deq_put; the
+  schedule and timing rules are in its docstring). The Makefile assembles the checked-in `.s` files.
+- PM: silu 9948 B, none 8932 B (largest image; 16 KB bank; HW build 2026-11-26).
+- Work logs: `<work>/r2/mxint8/w/W2-conv/` (build and test logs of 2026-11-25), `<work>/r2/mxint8/conv1d/`.

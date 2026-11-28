@@ -149,3 +149,138 @@ L 2048 4145 us (2.02 us a token), L 8192 16527 us. Final benchmark 2026-11-14 (b
 - Lineage: the hand asm fp32 state loop (only in the removed program) came from
   `aie4-prototypes/Gate_Delta_Net_decode_single_tile/asm/gen_gdn_asm.py` (7.86 -> 5.43 us a token).
   The one-hot MMAC transpose comes from the probe `../../redesign/gdn_prefill/probes/mmac_acc` (bit-exact on HW, 2026-11-11).
+
+---
+
+# gdn_prefill_mxint8: notes
+
+The gated delta rule prefill (Qwen3.6 linear attention) with MXINT8 q, k, v inputs. Output o MX36, state S fp32.
+The bf16 twin is `../bf16` (its NOTES.md has the chunk math, the trace history and its failed tries).
+Decode stays bf16 (`../../gdn_decode/bf16`). Facts carry (verified YYYY-MM-DD, how).
+
+## 1. Programs
+
+| Program | Design | Sequence | Kernel |
+|---|---|---|---|
+| `gdn_prefill_mxint8` | `iron/gdn_prefill_mxint8_design.py` | `host/gdn_prefill_mxint8_seq.hpp` | `kernel/gdn_prefill_mxint8.cc`, `kernel/asm/*.s` |
+
+- qkv `[Lp][QKV_ROW_WORDS]`: the conv1d_mxint8 output; per head a list of OCP MXINT8 blocks (33 B: E8M0 + 32 int8).
+  The q|k and v BDs move QH_BYTES / VH_BYTES 132 a head; a core FIFO pop is 4 blocks (verified 2026-11-25, code grep).
+- o `[ceil32(L)][V_HEADS DV / 32][36]` MX36 (O_ROW_WORDS 1152). Rows L..ceil32(L)-1 are zeros.
+- ab, ab_w, S in / out (fp32), L (run time, any L >= 1, passes of PASS_ROWS 4064), RTPs, buffer order: as the twin.
+- Interface diff vs the twin: qkv in MX 33-B blocks (twin bf16); o MX36, ceil32 rows (twin bf16 rows). Rest equal.
+- Bit-exact contract: o bytes and S bits equal the CPU model `host/gdn_prefill_mxint8_ref.hpp` + `round_mx36`
+  (verified 2026-11-25, HW run test6.log, 17 cases). The MMAC flushes a block with a denormal bf16 result or an
+  exponent gap above 144 to the identity scale; real conv1d output does not do this.
+- Kernel: `deq_block` + asm `gdn_deq_asm` (identity MX MMAC, 4 blocks -> 2 x 64 bf16), `ingest` (l2 norm, Newton
+  1/sqrt), the twin's chunk math (S0 and U' in 1 bf16 piece), asm `gdn_sub_asm` (forward substitution), asm
+  `gdn_pieces_asm` (k loop of make_pieces), `o_chunk` (vconv to MX36, 4 rows a trip, 2 copy loops).
+- Output: core MM2S 0 -> MT ob[r][i] -> MT_MM2S_OUT -> shim S2MM 0. State out: 576-word slot, S_SLOTS 15, step 544.
+- `rerun = true` in the metadata ctor (decision 19, 2026-11-25): every launch is the same sequence; the test
+  chains reruns bit-exact (test5.log, test6.log). The twin does not set it yet.
+
+## 2. Progress log
+
+| Date | Change | Result |
+|---|---|---|
+| 2026-11-24 | D3 (agent B): 1 bf16 piece S0 / U', Newton invsqrt; asm `gdn_sub_asm`, `gdn_deq_asm` (agent H) | sub 3076 -> 2387 cyc a chunk-unit |
+| 2026-11-25 | single-piece upd_rows; o MX36; o_chunk 4 rows a trip (W1) | L 2048 3833.8 us |
+| 2026-11-25 | W1b: gates lanes t >= n masked by select (scalar loop gone) | small L -12 us (with pieces asm) |
+| 2026-11-25 | W1b: asm `gdn_pieces_asm` (II 4, shuffle bound) | |
+| 2026-11-25 | W1b: `gdn_sub_asm` lc write out of the jnz delay slot (trace walker can pass it) | same cycles |
+| 2026-11-25 | W1b: o_chunk in 2 copy loops; rerun = true | L 2048 3546.5 us (test5.log) |
+| 2026-11-25 | W1b: `exp2_c` without `minsize` (Horner loop now scheduled) | L 2048 3465.4 us (test6.log) |
+
+## 3. Speed today
+
+HW, `make test`, median of 3, 1 cold + 100 reruns (20 reruns above L 2048), flock. Old mx = commit 16cc40849
+(<work>/r2/mxint8/w/W1-gdn/test4.log, 20 reruns). New mx and twin = test6.log (verified 2026-11-25, HW run).
+
+| L | old mx us | new mx us | twin (bf16) us | new / twin |
+|---|---|---|---|---|
+| 1 | 86.4 | 72.6 | 74.7 | 0.972 |
+| 5 | 87.2 | 73.5 | 75.6 | 0.972 |
+| 31 | 107.4 | 94.5 | 98.6 | 0.959 |
+| 32 | 107.2 | 95.4 | 99.5 | 0.959 |
+| 33 | 146.3 | 126.5 | 139.5 | 0.907 |
+| 64 | 167.9 | 149.3 | 168.8 | 0.884 |
+| 100 | 268.0 | 234.3 | 273.3 | 0.857 |
+| 256 | 549.7 | 479.5 | 555.3 | 0.863 |
+| 1024 | 1942.9 | 1762.7 | 2097.6 | 0.840 |
+| 2048 | 3833.8 | 3465.4 | 4152.4 | 0.835 |
+| 2048v1949 | 3696.6 | 3339.5 | 3995.4 | 0.836 |
+| 4096 | 7654.1 | 6947.8 | 8315.3 | 0.836 |
+| 4097 | 7692.5 | 6978.4 | 8354.5 | 0.835 |
+| 8192 | 15272.7 | 13828.5 | 16566.4 | 0.835 |
+| 32768 | 60852.3 | 55104.7 | 66055.2 | 0.834 |
+
+Quality (fp32 CPU reference; gates o cos >= 0.999, rel L2 <= 3e-2, S cos >= 0.9999, rel L2 <= 1e-2):
+all 17 cases o cos 0.999963-0.999965, o rel L2 8.36e-3 to 8.66e-3, S cos 0.999997-0.9999986, S rel L2
+1.69e-3 to 2.41e-3 (L 1: 0.9999626 / 8.656e-3 / 0.9999986 / 1.692e-3; L 32768: 0.9999637 / 8.519e-3 /
+0.9999971 / 2.397e-3; 33x3, 1024x2 chains the same). No drift over L or chunks. Vs the twin on bf16 rows:
+o rel 1.5e-2 to 1.75e-2 (verified 2026-11-25, HW run test5.log; test6 is bit-exact to the same model).
+
+Small-L gap (old mx +10 us at L <= 32): gone, new mx is 2 us under the twin at L 1. S_SLOTS is still 15, so
+the 15 slots were not the cause. The fix came with the gates mask and the pieces asm (removed per-chunk scalar
+work). Which of the two gave how much is not measured apart.
+
+PM: largest image 16088 B of 16128 (40 B free) (verified 2026-11-25, make package). Before exp2_c: 15960 .text.
+
+## 4. What limits the speed now
+
+Trace L 2048 (2026-11-25, <work>/r2/mxint8/w/W1b-gdn/, cores 0,2 and 0,4): issue about 100 %, stalls
+< 0.4 a trip. The core compute is the bound, not DDR or locks. Per hot loop (cycles a trip, measured / slot bound):
+
+| Loop | Function | Meas / bound | Binding | Share of time lost |
+|---|---|---|---|---|
+| sub inner | `gdn_sub_asm` | 8 / 8 | V slot | 0 (outer 9.1 a trip) |
+| pieces k | `gdn_pieces_asm` | 4 / 4 | shuffle | 0 |
+| deq token | `gdn_deq_asm` | 6 / 6 | | 0 |
+| cc:255 | `mmac_rows` | 76 / 64 | MM; stores not overlapped | about 1.5 % |
+| cc:295 | transpose | 76 / 64 | B | about 1 % |
+| cc:220 | `ingest` | 21 / 14 | S | about 2.1 % |
+| cc:354 | `coef_rows` | 17 / 5 | latency: e = e*d + onehot | about 3.7 % |
+| cc:53 | | 15 / 6 | | about 2.8 % |
+| cc:72 | `exp2_c` (before the fix) | 18.3 / 5.3 | minsize, no schedule | fixed: -2.3 % |
+
+## 5. Tries that did not work
+
+- `gdn_yo_asm` (agent H): failed on HW at L >= 5, removed (<work>/r2/mxint8/opt/H/gen_yo_asm_fail.py).
+- `minsize` on a function with a hot loop kills the modulo schedule (ZOL lost). Use it only on cold code.
+- coef_rows as one fused mac or a log-cumsum: changes the numerics of the bit-exact model. Not done.
+- o_chunk 1 row a trip: 15 bundles a row (vlda -> vconv -> vst.push latency). 4 rows: 5 bundles a row (kept).
+
+## 6. Open items
+
+- More asm (mmac_rows store overlap about 1.5 %, ingest about 2 %) needs PM; 40 B are free. Trade candidates:
+  cold `minsize` C (gates, prefill, _init, _core) is already small; a lever must replace C code of the same size.
+- coef_rows latency chain (3.7 %): needs an interleave of 2 independent rows in the loop (same math, same order).
+- Chain to all-MX36: conv1d_mxint8 writes MX36 -> QH_BYTES / VH_BYTES 144, 36-B deq pops (deq leaf change).
+  rms_gated_mxint8 must read o MX36 with ceil32(L) rows.
+- Mixed runlist with other ops: not tested. Covered: repeated calls (33x3, 1024x2) with rerun = true.
+- Decision 18 audit items (report, not changed): `cfg/` keeps copies of 3 tomls (drift risk; the twin has none);
+  Makefile extras TEST_OPS, TEST_INCLUDES, MX_DIR, `CONFIG ?= cfg/...`, `OP_BLD ?= build/self`, PKG_CACHE.
+
+## 7. Known faults and limits
+
+- Limits of the twin: DK 128, DV 128, CHUNK 32, GROUP 1 or 2; DK, DV multiples of 128 (a FIFO pop); VC 64.
+- Test gap: MX blocks with denormal results or exponent gaps above 144 are not in the test.
+- Trace: TRACE_L comes from the env and is not a make dependency. Before a new TRACE_L: `chmod u+w` and remove
+  `build/self/gen/*.hpp` and the trace exe, else the stale L hangs the trace run.
+- Trace walker: cores 0,3 and 0,5 have no walk (start PC in a delay slot of cond 14002); a tool limit.
+- `NPU_Visualization/visualization/common/funcs.py:114` needed `r.iss / max(r.cyc, 1)` (zero-cycle loop).
+
+## 8. Engine change list
+
+- Engine input qkv: MX 33-B blocks (conv1d_mxint8 output). Output o: MX36, size ceil32(L) rows.
+- `rerun = true`: the engine copies `op->rerun` (skel_prefill.hpp:212).
+
+## 9. How to build, test, trace; where the detail is
+
+- `make -C gdn_prefill/mxint8 package`; `flock /tmp/npu_hw.lock make -C gdn_prefill/mxint8 test` (`--L 1,33,1024x2`).
+  Default L: 1,5,31,32,33,64,100,256,1024,2048,2048v1949,4096,4097,8192,32768,33x3,1024x2 (`AxN` = N chained calls).
+- The test builds the twin too. Per L: fp32-reference gates, bit-exact vs the model, E / poison / rows > n
+  checks, quality vs the twin, time mx vs twin. Build output goes to `build/self`.
+- Trace: `TRACE_L=2048 make trace trace_size=33554432` (see §7), then `run.py summary`, `run.py funcs --core 0,2`.
+- Asm leaves: `kernel/asm/gen_*_asm.py` -> `*_asm.s` (checker, bit-exact vs a C model); the build links all `*.s`.
+- Logs: <work>/r2/mxint8/w/W1b-gdn/ (test5.log, test6.log, trace), W1-gdn/, opt/B/, opt/H/.

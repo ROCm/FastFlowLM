@@ -197,3 +197,109 @@ Not supported: D not a multiple of 64, D > 2048.
 - The full text of these notes before 2026-11-23: [NOTES_ARCHIVE.md](NOTES_ARCHIVE.md).
 - The full old work log (tries, assumption audit, review): `../../redesign/notes_archive_2026-11-12/rms_add_NOTES.md`.
 - There is no prototype. The op came from the old `rms` op.
+
+---
+
+# rms_add_mxint8: notes
+
+> STATE 2026-11-25 (W2-rmsg): 1 program, `rms_add_mxint8`. h bf16 (exact), y MX36. All test L values PASS
+> (L 1 .. 65536, cold, rerun, mixed runlist). `rerun = true`. DDR bound at 107-115 GB/s for L >= 2048.
+> 11-14 % faster than the bf16 twin `rms_add` at L >= 2048 (14592 B a row against 16384 B).
+
+The op computes h = bf16(x + r) and y = rmsnorm(h) w, as `../bf16`. x, r, w and h are bf16. y is MX36: D / 32 units
+of 36 B, 4 x [E8M0 E][8 int8] (the same E 4 times), value m 2^(E-133). D and EPS in `config.toml`.
+All numbers: us a call, 1 cold call + 20 reruns, median of 5 runs, HW, D 2048, unless a line says else.
+
+Lineage:
+
+| step | form | state |
+|---|---|---|
+| `rms_add` (bf16) | twin; dataflow, pads, RTP, out places `[2][L][D]`, rerun come from it | main bf16 op |
+| mxint8 v1 (before 2026-11-25) | y as MX33 (OCP 33 B) by `put_ms_v32mxint8_ebs32` on the stream; separate y and h binds | replaced |
+| W1 (2026-11-25) | y MX36 by `fifo_st_push_conv_v64mxint8_ebs32` into L1, then `put_ms`; interface of `rms_add` | replaced by W2 (same interface) |
+| W2 (2026-11-25) | W1 + peeled y loop, `make trace`, `--save` / `--cmp` | this program |
+
+## 1. Programs
+
+| program | use it for | design in one line | state |
+|---|---|---|---|
+| `rms_add_mxint8/rms_add_mxint8` | every L >= 1 (tested 1 .. 65536) | 3 columns x 4 cores, rows round robin; core streams [h \| y] a row to its mem tile slot; two mem MM2S send h and y to two shim S2MM | main |
+
+Entry point: `rms_add_mxint8::metadata(L, x, r, w, out)` / `sequence(...)` in `host/rms_add_mxint8_seq.hpp`.
+
+## 2. Progress log
+
+| date | change | before -> after | why |
+|---|---|---|---|
+| 2026-11-25 (W1) | MX36 y: the conv store fifo writes y into the L1 buffer (72 B for 64 values), `fifo_st_flush`, then Y_ROW_BYTES / 64 `put_ms(v16int32)`; y at out byte 0, h at out + L D bf16; single uC | L 4096 544.1 (MX33) -> 540.9 | MX36 edge of the MX plan |
+| 2026-11-25 (W2) | y loop peeled: the push of block i-1 is in the body of block i | y loop 24 -> 12 bundles (trace 27 -> 15 cycles a trip); output bit for bit the same (`--cmp`) | a fifo push in the loop body stops the Peano software pipeliner |
+| 2026-11-25 (W2) | `make trace` (TRACE_L 96), `--save` / `--cmp` in the test | - | W2 cleanup |
+| 2026-11-26 (step 3) | option sw: sw = bf16(sigmoid(dot(bf16(y), gate))) into a device buffer; RTP flag; passes of COLS CORES SW_SLOTS rows | +1..+8 us a call (README); PM 2400 -> 5952 B; y, h bit for bit; sw = ref for 100 % of rows | engine: no host shared gate. REMOVED 2026-11-27 (user): sw moves to the op `vec_dot_proj` (reusable; rms_add keeps one interface in all variants) |
+| 2026-11-27 (task D) | option no_h: noh image (static h chain removed) + RTP word no_h in the kernel | L 2048: 279.6 -> 193.4 us (-30.8 %); kernel .text 5952 -> 6072 B, PM 6944 B a core (9184 B free); y bit for bit; op test L 1..65536 PASS | engine input norm of linear layers does not read h. REMOVED 2026-11-27 (user): rms_add always writes h; one interface for both variants |
+
+Exact order of operations (the test models it; the pass rule is the mx tolerance):
+1. h = bf16_RNE(fp32(x) + fp32(r)) for each element.
+2. s0 (even 32-element vectors), s1 (odd vectors): fp32 mac of h h, vectors in order 0, 1, 2 ... per lane.
+3. t32 = s0 + s1; t16 = t32[0:16] + t32[16:32]; then t += shuffle_down(t, 8), 4, 2, 1 (lane 0 is the sum).
+4. m = t (1/D as fp32); m = m + EPS.
+5. half = 0.5 m; y0 = as_float(0x5f3759df - (as_int(m) >> 1)); 3 Newton steps: y = y (1.5 - half (y y)).
+6. p = fp32(h) fp32(w) (exact); v = p s (fp32 RNE); y = MXINT8 of v (HW conv = `mxint8_ref::quantize`).
+- Rounding: `set_rounding(conv_even)`. aie::reduce_add and aie::invsqrt are not used: their order is not known.
+
+## 3. Speed today
+
+HW 2026-11-25, one session (logs `<work>/r2/mxint8/w/W2-rmsg/ab2_ra_*.log`). W1 = before the peel.
+
+| L | W1 | W2 (now) | bf16 `rms_add` | W2 GB/s |
+|---:|---:|---:|---:|---:|
+| 1 | 12.7 | 12.4 | 12.3 | 1.2 |
+| 37 | 19.3 | 18.4 | 17.9 | 29.3 |
+| 256 | 47.5 | 47.1 | 49.0 | 79.3 |
+| 2048 | 302.2 | 285.6 | 317.7 | 104.6 |
+| 4096 | 543.3 | 544.7 | 622.0 | 109.7 |
+| 65536 | 8323.0 | 8488.2 | 9553.3 | 112.7 |
+
+GB/s = 14592 B a row (x, r, h 4096 B each, y 2304 B) / time. Empty warm launch: 12.8 us. All other test L values
+(2 .. 16384, 4095, 4097) PASS; times in `ab2_ra_new.log`. W1 and W2 are equal within noise: the op is DDR bound.
+rerun lever (W1): `--rerun 0` gives L 1 16.5 us, L 2048 286.9 us (vs 11.7, 275.2 with rerun).
+
+Accuracy (all L): h exact (cos 1, rel L2 0); y cos 0.99995, rel L2 9.3e-3 .. 9.8e-3 (the MX step); the 4 E bytes of
+each unit equal; y bytes equal the kernel model.
+
+## 4. What limits the speed now
+
+DDR. Trace (`make trace`, L 96, core 0,2): 1465 cycles a row, of which about 140-190 are LOCK stall (wait for x / r).
+Loops: add + sumsq + h put_ms 16 cycles a trip (bound 6, binding S slot: 2 put_ms), y loop 15 (bound 4, 2 MEMORY
+stalls), y put_ms 4 (bound 1). Core model without stalls: about 1290 cycles a row = 367 us at L 4096 on 12 cores,
+against 544.7 us measured (109.7 GB/s). No asm pass: the core is not the bound.
+
+## 5. Tries that did not work
+
+| try | result |
+|---|---|
+| (W1) aie::reduce_add / aie::invsqrt | not used: the order is not known, the test model needs it |
+
+## 6. Open items
+
+- Kernel speed has slack (16 vs 6, 15 vs 4 a trip). It matters only if the DDR rate goes up.
+
+## 7. Known faults and limits
+
+- D a multiple of 128, 128 .. MAX_D 4096 (L1: 52.5 KiB at 4096). Else the design script stops with a message.
+- The h plane byte offset is 32 bits: the same L limit as `rms_add` (about 628000 at D 2048).
+- y fills 9 / 16 of `out[0]`; the rest of that plane is not written.
+
+## 8. Engine change list
+
+- 2026-11-27: `qwen3_6_moe_mxint8_npu` post_attn_norm = this op; y MX36 feeds the router and the shared expert.
+  The shared gate sw is the op `vec_dot_proj` (step 3 option sw and task D no_h removed, user).
+
+## 9. How to build, test, trace; where the detail is
+
+```
+make -C rms_add/mxint8 package
+make -C rms_add/mxint8 test ARGS="--L 1,256,4096 --calls 20 --iters 5 [--rerun 0|1] [--save F] [--cmp F]"
+make -C rms_add/mxint8 trace     # build/trace/rms_add_mxint8/summary.txt, funcs.txt
+```
+
+Core ELF `.text` 2400 B (limit 16128). No asm. L1 y buffer 2304 B at D 2048.

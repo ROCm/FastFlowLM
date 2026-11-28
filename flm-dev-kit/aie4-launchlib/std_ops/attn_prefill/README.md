@@ -296,3 +296,38 @@ K / V block (V transposes and DDR traffic shared), not done here.
 One run of the long-context set timed out once (ERT_CMD_STATE_TIMEOUT on the
 L = 256, pos 30000 call, HWSCH_FAILURE, no uC report); three reruns and a
 60 ms call (L = 512, pos 30000) passed. Not understood.
+
+---
+
+# attn_prefill_mxint8 — prefill attention with an MXINT8 K / V cache (causal, L rows at pos, all 12 cores)
+
+```
+out[L][16][256] = sigmoid(gate) * softmax(q K^T / 16, causal) V    K, V = dequant(MXINT8 cache rows)
+```
+
+Copy of `attn_prefill` (program `attn_prefill_row`) with MX tensors: each cache row of a kv head is 8 MXINT8
+blocks of 33 B (`[E][32 int8]`, 264 B); q, out and the gate rows (the MX36 qkv of the dqmm) are MX36 (36 B units); the kernel decodes the gate in
+L1. The bf16 round math is as in `attn_prefill`. Decision 12 phase 1 only: the MX QK and the V dequant in L1 are not built (L1 blocker, NOTES.md).
+The dataflow of the rounds, floorplan and position independence: [../bf16/README.md](../bf16/README.md).
+The MX changes, PM, test and times: [NOTES.md](NOTES.md).
+
+## Program
+- `attn_prefill_mx` (`iron/attn_prefill_mx_design.py`, `kernel/attn_prefill_mx.cc`).
+- A launch starts with one dequant pass over all 12 cores (MX K / V to bf16 K and V^T blocks in the scratch buffer),
+  then runs the rounds of `attn_prefill`.
+- The runtime sequence (`host/attn_prefill_mxint8_seq.hpp`) runs on uC 0 only.
+- The op has no key or constant that limits L or pos + L.
+
+## Asm leaves
+- `kernel/asm_row/attn_asm.s` and `fin_asm.s` are generated and checked in. The Makefile does not regenerate them.
+- Regenerate (in `kernel/asm_row/`, `PEANO_BIN` = Peano bin dir):
+  `python3 gen_attn_asm.py -o attn_asm.s` and `python3 gen_fin_asm.py fin_asm.s`.
+- `attn_pv` has a zero-overhead loop with compact bundles. Only `_loop` and `_lend` are 32-B aligned, and the
+  `_lend` bundle uses the full form. The generator pads one body bundle to keep this (NOTES.md, PM).
+
+## Run
+```
+make -C attn_prefill/mxint8 package     # build the PDI / ELF
+make -C attn_prefill/mxint8 trace       # traced call (trace.toml; nogate: trace_nogate.toml)
+make -C attn_prefill/mxint8 test        # HW test (host/test_attn_prefill_mx.cpp), CPU ref = common/mxint8_ref.hpp
+```

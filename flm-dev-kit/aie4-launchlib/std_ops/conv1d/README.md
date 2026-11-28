@@ -115,3 +115,39 @@ Remove `build/*.exe` after you change `host/conv1d_seq.hpp` (the Makefile does n
 
 gdn_decode's `sequence_fused` does the decode conv itself; this app is for
 prefill (it still runs L = 1).
+
+---
+
+# conv1d_mxint8 — causal depthwise conv1d + activation, MX36 x in, MXINT8 y out (all 12 cores)
+
+```
+y[L][D/32 blocks] = MX(act(conv(state_in | dequant(x), w)))    state_out = last STATE_ROWS rows of (state_in | x)
+```
+
+`conv1d` with MX rows. x is `[L][36 D / 32 B]`: D / 32 MX36 units (4 x [E][8 int8], the y of `dqmm_mxint8`). The kernel
+makes each x row bf16 with the identity MX MMAC (exact). y is `[L][33 D / 32 B]`: D / 32 OCP MXINT8 blocks
+`[E8M0][32 int8]`, quantized by the core stream port (`put_ms_v32mxint8_ebs32`), bit-exact to `common/mxint8_ref`;
+the y row is the qkv row of `gdn_prefill_mxint8`. w and the state stay bf16.
+Base design: [../bf16/README.md](../bf16/README.md). Interface diff, results, bound, faults: [NOTES.md](NOTES.md).
+
+## Program
+- `conv1d_mxint8` (`iron/conv1d_mxint8_design.py`, `kernel/conv1d_mxint8.cc`, `host/conv1d_mxint8_seq.hpp`).
+- Activation from the config: `config.toml` (silu), `config_none.toml` (none). D must be a multiple of 512.
+- L is a run-time value (no limit). The runtime sequence runs on uC 0 only. `rerun` works.
+
+## Asm leaves
+- `kernel/asm/cv_conv2.s` (conv, as `conv1d`), `kernel/asm/rcy_put.s` and `kernel/asm/rcy_deq_put.s` (silu + MX put,
+  6 cycles a vector; `rcy_deq_put` also makes the next x rows bf16 in the same loop), `kernel/asm/cvt_deq_put.s`
+  (ACTIVATION none: MX put + the same deq). Generated and checked in; the
+  Makefile assembles them, it does not regenerate them.
+- Regenerate (in `kernel/asm/`, `PEANO_BIN` = Peano bin dir): `python3 gen_conv_asm.py cv_conv2.s`,
+  `python3 gen_rcy_asm.py` (writes `rcy_put.s`, `rcy_deq_put.s`, `cvt_deq_put.s`).
+
+## Run
+```
+make -C conv1d/mxint8 package
+make -C conv1d/mxint8 test       # silu; also makes the gdn_prefill_mxint8 / gdn_decode params headers (row check)
+make -C conv1d/mxint8 trace      # column 0, one call of TRACE_L rows; build/trace/conv1d_mxint8/
+build/test_conv1d_gdn_chain.exe --package build/pkg   # needs build/pkg/gdn_prefill_mxint8 (NOTES.md section 9)
+```
+The none build and test: NOTES.md section 9.

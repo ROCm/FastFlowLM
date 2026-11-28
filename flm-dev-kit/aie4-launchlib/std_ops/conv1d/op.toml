@@ -1,0 +1,62 @@
+# conv1d/op.toml -- active manifest for op family conv1d.
+
+[op]
+name = "conv1d"
+default_design = "bf16"
+default_pkg = "conv1d"
+
+[designs.bf16]
+programs = ["conv1d"]
+kernels = ["conv1d"]
+seq = "host/conv1d_seq.hpp"
+config = "config.toml"
+tests = ["test_conv1d"]
+trace_program = "conv1d"
+trace_host = "trace_conv1d"
+trace_toml = "trace.toml"
+[designs.bf16.asms]
+conv1d = ["kernel/asm/cv_conv2.s"]
+[designs.bf16.io]
+in = { x = "bf16", w = "bf16", state_in = "bf16" }
+out = { y = "bf16", state_out = "bf16" }
+notes = "sequence(L, x, w, state_in, y, state_out). state_out can be the same buffer as state_in."
+[[designs.bf16.combo]]
+name = "default"
+types = { x = "bf16", w = "bf16", state_in = "bf16", y = "bf16", state_out = "bf16" }
+mode = ""
+program = "conv1d"
+api = "metadata"
+status = "general"
+
+[designs.mxint8]
+programs = ["conv1d_mxint8"]
+kernels = ["conv1d_mxint8"]
+seq = "host/conv1d_mxint8_seq.hpp"
+config = "config.toml"
+tests = ["test_conv1d_gdn_chain", "test_conv1d_mxint8"]
+test_ops = ["gdn_prefill_mxint8"]
+header_ops = ["gdn_decode"]
+trace_program = "conv1d_mxint8"
+trace_host = "trace_conv1d_mxint8"
+trace_toml = "trace_mxint8.toml"
+[designs.mxint8.asms]
+conv1d_mxint8 = ["kernel/asm/cv_conv2.s", "kernel/asm/cvt_deq_put.s", "kernel/asm/rcy_deq_put.s", "kernel/asm/rcy_put.s"]
+[designs.mxint8.io]
+in = { x = "mx36", w = "bf16", state_in = "bf16" }
+out = { y = "mx33", state_out = "bf16" }
+notes = "state_out can be state_in. The DMA moves the bf16 state as int32 words."
+[[designs.mxint8.combo]]
+name = "mxint8_default"
+types = { x = "mx36", w = "bf16", state_in = "bf16", y = "mx33", state_out = "bf16" }
+mode = ""
+program = "conv1d_mxint8"
+api = "metadata"
+status = "general"
+
+[presets.conv1d]
+design = "bf16"
+config = "config.toml"
+
+[presets.conv1d_mxint8]
+design = "mxint8"
+config = "config.toml"

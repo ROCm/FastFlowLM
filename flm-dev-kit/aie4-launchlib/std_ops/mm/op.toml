@@ -1,0 +1,42 @@
+# mm/op.toml -- active manifest for op family mm.
+
+[op]
+name = "mm"
+default_design = "bf16"
+default_pkg = "mm"
+
+[designs.bf16]
+programs = ["mm_t8", "mm_h6", "mm", "mm_glu", "mm_k", "mm_glu_k"]
+kernels = ["mm", "mm_glu"]
+seq = "host/mm_seq.hpp"
+config = "config.toml"
+tests = ["test_mm", "test_mm_k", "test_mm_limits", "test_vision"]
+default_config_tests = ["test_vision"]
+test_ops = ["vision_attn"]
+trace_program = "mm"
+trace_host = "trace_mm"
+[designs.bf16.asms]
+mm = ["kernel/asm/mm_xr_gelu.s", "kernel/asm/mm_xr_tile_f32.s", "kernel/asm/mm_xr_tiles.s"]
+mm_glu = ["kernel/asm/mm_xr_gelu.s", "kernel/asm/mm_xr_tile_f32.s", "kernel/asm/mm_xr_tiles.s"]
+[designs.bf16.io]
+in = { x = "bf16", wb = "mm_wb|mm_wbk" }
+out = { y = "bf16" }
+notes = "metadata(k, L, N, act, x, wb, y, x_stride, y_stride, ...). The bias is in wb. The mm_k image uses another wb pack (64 x 32 head, then [N/64][P][S][64][32])."
+[[designs.bf16.combo]]
+name = "default"
+types = { x = "bf16", wb = "mm_wb", y = "bf16" }
+mode = "K <= X_K (plan)"
+program = "mm_t8 mm_h6 mm mm_glu"
+api = "metadata glu_metadata"
+status = "general"
+[[designs.bf16.combo]]
+name = "k"
+types = { x = "bf16", wb = "mm_wbk", y = "bf16" }
+mode = "K > X_K (plan)"
+program = "mm_k mm_glu_k"
+api = "metadata glu_metadata"
+status = "general"
+
+[presets.mm]
+design = "bf16"
+config = "config.toml"

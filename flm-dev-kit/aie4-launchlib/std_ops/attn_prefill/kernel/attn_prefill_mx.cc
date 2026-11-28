@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 // One core of attn_prefill_mx, one call a launch. The MMAC work is in the asm leaves of
-// kernel/asm_row/attn_asm.s (kernel/asm_row/gen_attn_asm.py); the 64 accumulators hold a 64 x 64 tile between the calls.
+// kernel/asm_mx/attn_asm.s (kernel/asm_row/gen_attn_asm.py); the 64 accumulators hold a 64 x 64 tile between the calls.
 //
 // A launch: the header block (pos, L, key blocks, BD lengths) on stream port PORT_K; core (c, 0) releases the header
 // lock (the uC of the column copies the BD lengths from the L1 header buffer). First the dequant pass (all 12 cores):
@@ -37,7 +37,7 @@ void attn_hdr(int32_t *dst, const void *port, int pairs);
 void attn_fin_asm(bf16 *g, const float *y, const float *l, int n);
 }
 // The leaves are part of this object (the include path of the kernel build has kernel/).
-__asm__(".include \"asm_row/attn_asm.s\"");
+__asm__(".include \"asm_mx/attn_asm.s\"");
 __asm__(".include \"asm_row/fin_asm.s\"");
 
 namespace {

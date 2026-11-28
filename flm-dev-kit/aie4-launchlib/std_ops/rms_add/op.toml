@@ -1,0 +1,56 @@
+# rms_add/op.toml -- active manifest for op family rms_add.
+
+[op]
+name = "rms_add"
+default_design = "bf16"
+default_pkg = "rms_add"
+
+[designs.bf16]
+programs = ["rms_add"]
+kernels = ["rms_add"]
+seq = "host/rms_add_seq.hpp"
+config = "config.toml"
+tests = ["test_rms_add"]
+trace_program = "rms_add"
+trace_host = "trace_rms_add"
+trace_toml = "trace.toml"
+[designs.bf16.io]
+in = { x = "bf16", r = "bf16", w = "bf16" }
+out = { out = "bf16" }
+notes = "sequence(L, x, r, w, out). out [2][L][D]: plane y, then plane h."
+[[designs.bf16.combo]]
+name = "default"
+types = { x = "bf16", r = "bf16", w = "bf16", out = "bf16" }
+mode = ""
+program = "rms_add"
+api = "metadata"
+status = "general"
+
+[designs.mxint8]
+programs = ["rms_add_mxint8"]
+kernels = ["rms_add_mxint8"]
+seq = "host/rms_add_mxint8_seq.hpp"
+config = "config.toml"
+tests = ["test_rms_add_mxint8"]
+trace_program = "rms_add_mxint8"
+trace_host = "trace_rms_add_mxint8"
+trace_toml = "trace_mxint8.toml"
+[designs.mxint8.io]
+in = { x = "bf16", r = "bf16", w = "bf16" }
+out = { out = "yh_mx36" }
+notes = "y rows are packed mx36 [L][D / 32 * 36 B] from byte 0; the rest of the y plane is not written."
+[[designs.mxint8.combo]]
+name = "mxint8_default"
+types = { x = "bf16", r = "bf16", w = "bf16", out = "yh_mx36" }
+mode = ""
+program = "rms_add_mxint8"
+api = "metadata"
+status = "general"
+
+[presets.rms_add]
+design = "bf16"
+config = "config.toml"
+
+[presets.rms_add_mxint8]
+design = "mxint8"
+config = "config.toml"

@@ -18,6 +18,8 @@ gives the registers; a checker tests every register read against windows (src / 
 HW rule (conv1d_mxint8 r1y_put): no bf16 conversion 1 or 2 cycles after a conv push (also kept for vst.conv).
 Regenerate: python3 gen_qn_asm.py [qn_heads.s] [--seed S --tries N]   (the Makefile only assembles the .s)
 """
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "../../../common"))
 import argparse
 import os
 import random

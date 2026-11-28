@@ -193,3 +193,127 @@ checked-in file byte for byte). `RG_DUMP=1` prints 96 outputs of a failing test 
 - The asm probe (rule, II scan, listings), floors, `rms_gated_s` design: `../../redesign/rowops/REPORT.md` sections 2, 4.3, 8.
 - The full old work log (tries, assumption audit, review, latency facts): `../../redesign/notes_archive_2026-11-12/rms_gated_NOTES.md`.
 - There is no prototype. The op came from the old `rms` op.
+
+---
+
+# rms_gated_mxint8: notes
+
+> STATE 2026-11-25 (W2-rmsg): 1 program, `rms_gated_mxint8`. MX36 x, z and y; the gate uses VTANH; no hand asm.
+> All test L values PASS (L 1 .. 65536, cold, rerun, mixed runlist). `rerun = true`. Core bound at 77-79 GB/s.
+> It is faster than the bf16 twin `rms_gated` for L >= 256 (bytes: 13.5 KB a row against 24 KB) and slower at L <= 13.
+
+The op computes `y = rmsnorm_HEAD(x) w silu(z)` for each head, as `../bf16` (x is o in the model).
+x, z and y are MX36: a row is HEADS HEAD / 32 units of 36 B, 4 x [E8M0 E][8 int8] (the same E 4 times),
+value m 2^(E-133). w (ssm_norm) is bf16. HEAD, HEADS, EPS in `config.toml`.
+All numbers: us a call, 1 cold call + 20 reruns, median of 5 runs, HW, HEAD 128 x HEADS 32, unless a line says else.
+GB/s = all bytes of the call (x + z + y = 13824 B a row) / time.
+
+Lineage:
+
+| step | form | state |
+|---|---|---|
+| `rms_gated` (bf16) | twin; dataflow, locks, pads, RTP, ping-pong come from it | main bf16 op |
+| mxint8 v1 (before 2026-11-23) | MX33 (OCP 33 B), exp2 gate in Peano C, bit-exact to a CPU model | replaced |
+| mxint8 v2 (2026-11-23) | MX33, gate in hand asm (II 12), bit-exact | replaced 2026-11-25 ("old mx" below) |
+| mxint8 v3 (2026-11-25) | MX36 edge, dequant + tanh gate in C, peeled y pushes, not bit-exact | this program |
+
+## 1. Programs
+
+| program | use it for | design in one line | state |
+|---|---|---|---|
+| `rms_gated_mxint8/rms_gated_mxint8` | every L >= 1 (tested 1 .. 65536) | 3 columns x 4 cores, chunks of 16 heads (MX36), w broadcast, y by the conv store fifo into an L1 slot, core DMA out | main |
+
+Entry point: `rms_gated_mxint8::metadata(L, x, z, w, y)` / `sequence(seq, L, x, z, w, y)` in `host/rms_gated_mxint8_seq.hpp`.
+
+## 2. Progress log
+
+| date | change | before -> after | why |
+|---|---|---|---|
+| 2026-11-23 | asm gate II 12 (v2) | L 2048 675.0 -> 489.5; L 4096 1384.6 -> 960.4 | see git history of this file |
+| 2026-11-25 | MX36 edge for x, z, y; y by `fifo_st_push_conv_v64mxint8_ebs32` into an L1 slot, then the core DMA; gate y = (x w s) zh + (x w s zh) tanh(zh), zh = z / 2 (VTANH, bf16 out); asm and `exp2_t12.hpp` removed | first C form: L 4096 1192 us (old 960) | the gate loop was not pipelined |
+| 2026-11-25 | dequant of x and z in one unrolled loop (restrict `v128mxint8_ebs8_unaligned` pops); identity E = 126 gives x / 2 and z / 2, so zh is free; rms uses 4 / HEAD and wf = 2 w | dequant 516 -> 350 cycles a chunk; L 1024 213.4 us | fewer bundles, no scale multiply |
+| 2026-11-25 | peeled gate: the pushes of head h-1 go in the body of head h | gate 38 -> 29 cycles a head; about -100 us at L 4096 (732.8 us) | a fifo push in the loop body stops the Peano software pipeliner; one item of delay lets the math overlap |
+| 2026-11-25 | `make trace` (TRACE_L 64), `rerun = true` | rerun PASS cold / rerun / mixed | - |
+
+y36 probe (proposal section 8): in the trace of the first C form, `fifo_st_push_conv` took 1408 of 18106 core cycles
+(5.8 %). The MX36 output costs little; the old 33 B `put_ms` path is gone.
+
+## 3. Speed today
+
+HW 2026-11-25, interleaved in one session (logs `<work>/r2/mxint8/w/W2-rmsg/ab_*.log`, `ab2_*.log`):
+
+| L | old mx (v2) | new mx (v3) | bf16 `rms_gated` | new GB/s |
+|---:|---:|---:|---:|---:|
+| 1 | 14.4 | 14.2 | 12.6 | 1.0 |
+| 3 | 15.3 | 14.8 | 13.9 | 2.8 |
+| 7 | 16.4 | 15.9 | 15.4 | 6.1 |
+| 13 | 17.8 | 16.9 | 17.0 | 10.6 |
+| 36 | 21.7 | 20.4 | 20.6 | 24.4 |
+| 64 | 28.3 | 25.6 | 26.3 | 34.6 |
+| 256 | 71.6 | 59.1 | 68.1 | 59.9 |
+| 1024 | 258.9 | 197.1 | 222.1 | 71.8 |
+| 2048 | 471.5 | 374.7 | 446.5 | 75.6 |
+| 4096 | 925.3 | 733.2 | 874.9 | 77.2 |
+| 8192 | 1832.1 | 1450.0 | 1708.4 | 78.1 |
+| 16384 | 3651.1 | 2882.3 | 3358.4 | 78.6 |
+| 65536 | 14544.3 | 11478.9 | 13381.3 | 78.9 |
+
+Accuracy (y dequantized against the fp64 reference; pass rule mx: cos >= 0.999, rel L2 <= 3e-2): L 1 cos 0.9999253,
+rel L2 1.22e-2 (one row); L 3 .. 65536 cos 0.999954 .. 0.999956, rel L2 9.36e-3 .. 9.59e-3. The old exact path had
+9.4e-3: the error is the MXINT8 step, not the tanh.
+
+## 4. What limits the speed now
+
+- Core bound. Trace (L 64, 2026-11-25): 1261 cycles a chunk (16 heads). 8192 chunks / 12 cores x 1261 / 1.2 GHz =
+  717 us at L 4096 (measured 733). The DDR model (13.8 KB a row at about 115 GB/s) is about 490 us.
+- Loops of a chunk: gate 29 cycles a head (V slot bound 16); sumsq 44 a trip (bound 24); Newton 15 (bound 4);
+  48 % of the cycles are outside loops, most of it the dequant (about 350 cycles a chunk, unrolled).
+- L <= 13 is launch bound (empty warm launch 12.8 us). The twin is 1.6 us faster at L 1: its x/z path has no dequant
+  and no identity load.
+
+## 5. Tries that did not work
+
+| try | result | rule to keep |
+|---|---|---|
+| `v64mxint8_ebs8` fifo pops (one pop a 64 values) | compile error: no such intrinsic | use `v128mxint8_ebs8_unaligned` pops |
+| gate split in 2 loops (math, then pushes) | slower than the peeled loop | keep one loop, peel the push |
+| `if (h > 0) push` in the loop | no gain (the branch stays in the body) | peel by hand |
+| `unroll_count(2)` on the gate | no gain | - |
+| other dequant pop forms (exp6, exp7 in the work dir) | no fewer bundles: both pops use `mxi_y0` | about 22 bundles a unit |
+| hand asm gate (v2 `rgm_gate.s`, II 12) for the tanh form | not ported: the C gate is 29 cycles a head and the op moved to MX36 | copy in `<work>/r2/mxint8/w/W2-rmsg/old_asm/` |
+
+## 6. Open items
+
+1. Gate in hand asm: 29 -> about 16 cycles a head (V bound) gives about -150 cycles a chunk (-12 %).
+2. Dequant at 350 cycles a chunk against about 128 (store bound). A dequant inside the gate (no fp32 x / z in L1) is
+   the larger lever (proposal section 5).
+3. Sumsq 44 against 24 cycles a trip.
+4. The gate head lambda has 2 call sites (the peel). It is `always_inline` to keep the schedule; an exception to the
+   3-caller rule because a peel needs the body two times.
+
+## 7. Known faults and limits
+
+- Not bit-exact (VTANH gives bf16). The test checks against fp64 with the mx rule; `--save` / `--cmp` compare bytes
+  of two builds.
+- HEAD must be a multiple of 64 (2 MX units a dequant) and HEAD x CHUNK_HEADS <= 2048. The design stops with a message.
+- Dequant caveat (from v2, not checked again): the identity MMAC is exact only if the E gap of the two blocks of a
+  unit pair is <= 144.
+- L has no limit of its own (the BDs are those of `rms_gated`; see its NOTES section 7). Tested to 65536.
+
+## 8. Engine change list
+
+1. x (o), z and y are MX36 now (v2 was MX33): a row is HEADS HEAD / 32 x 36 B. The producer of o (gdn_prefill_mxint8),
+   of z (the z projection) and the consumer of y (out projection) must use the MX36 edge.
+2. `rms_gated_mxint8::metadata(L, x, z, w, y)`: the same arguments as `rms_gated` (w = HEAD bf16). Set `rerun = true`.
+3. The package has no `exp2_t12.hpp` and no asm any more.
+
+## 9. How to build, test, trace; where the detail is
+
+```
+make -C rms_gated/mxint8 package | test   # ARGS="--L 1,36,4096 --calls 20 --iters 5 --rerun 0|1 --save F --cmp F"
+make -C rms_gated/mxint8 trace            # one call of TRACE_L = 64 rows; summary.txt, funcs.txt
+```
+
+- Kernel math and order: the head comment of `kernel/rms_gated_mxint8.cc`. Floorplan: `iron/rms_gated_mxint8_design.py`.
+- Twin dataflow, pads, BD limits: `../bf16/README.md`, `../bf16/NOTES.md`.
+- PM: largest core `.text` 6400 B (limit 16128).

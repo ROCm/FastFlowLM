@@ -18,7 +18,7 @@
 #include "attn_fused_s_params.hpp"
 namespace params = attn_fused_s;
 namespace attn_fused = attn_fused_s; // unit_blocks.hpp reads attn_fused::UNITS
-#include "attn_core.hpp"
+#include "attn_core_bf16.hpp"
 #include "attn_core_x.hpp"
 #include "unit_blocks.hpp"
 

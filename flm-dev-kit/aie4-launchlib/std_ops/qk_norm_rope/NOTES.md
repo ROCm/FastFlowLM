@@ -193,3 +193,127 @@ Q_HEADS 1 .. 16, KV_HEADS even 2 .. 16 (not run on HW). Not supported: see secti
 - The full text of these notes before 2026-11-23: [NOTES_ARCHIVE.md](NOTES_ARCHIVE.md).
 - The full old work log (time model, assumption audit, review): `../../redesign/notes_archive_2026-11-12/qk_norm_rope_NOTES.md`.
 - There is no prototype. The arithmetic is that of the chess kernel of `FLM_Xclbin_AIE4` (bit-exact).
+
+---
+
+# qk_norm_rope_mxint8: notes
+
+Op entry: README.md. Parent op: `../bf16` (its NOTES.md holds the history of the shared design).
+State (2026-11-25): all tests PASS, bit-exact to the CPU model. `make trace` works. Decode (L 1) is launch bound.
+
+## 1. Programs
+
+| Program | Cores | What | PM .text (q core / k core) |
+|---|---|---|---|
+| `qk_norm_rope_mx` | 3 cols x (3 q + 1 k) | norm + rope, q MX36 out, K / V MXINT8 (33 B) out | 3808 / 4768 B; image 5736 B (bf16 op: 3264 / 3744 B) |
+
+q head loop: hand asm leaf `qn_heads_asm` (`kernel/asm/qn_heads.s`, made by `kernel/asm/gen_qn_asm.py`; II 24 a head,
+2 heads in flight). Switch: `QN_ASM` in the .cc. The rest is Peano C. (verified 2026-11-26, HW, all PASS)
+
+## 2. Progress log (changes vs qk_norm_rope)
+
+- k core: k rows (norm + rope) and v rows go out with `put_ms_v32mxint8_ebs32` per 32 values. No core MM2S.
+  A direct flow core stream -> `SHIM_S2MM_KV` (works; verified 2026-11-23, MLIR flow + HW).
+- The k row slot is freed by the kernel (`LOCK_K_FREE` = the k done lock) after the puts.
+- Shim out BDs: Dtype word, `{1, KV_HEADS, n, 66}` / `{0, kv_rows*66, 66, 1}`; one BD a head if the step is too large.
+- q cores (2026-11-25, W1-qknr): q goes out as MX36 `[L][Q_LEN/32][36 B]` (36 B = 4 x [E][8 int8], the
+  `vst.push.576` conv-store form). The rope step pushes each head with `fifo_st_push_conv_v64mxint8_ebs32` into a
+  qm double buffer (`QM_SLOTS` 2, locks QM_FREE / QM_FULL, slot in `pp[PP_IDX_QM]`), core MM2S -> mem tile -> shim.
+  The rope half goes bf16 -> fp32 before the conversion, so q matches `pack36(quantize(bf16 q))` bit for bit.
+- Sum of squares: a fixed lane tree (32 -> 16, then shuffle_down 8, 4, 2, 1), not `aie::reduce_add`, so the test
+  can model q and K bit for bit. q can differ in the last bit from the bf16 op.
+- 2026-11-23 hang (fixed): L odd hung (ERT timeout, uC 0 waits on the KV token). 264 n words on the core stream
+  is not a multiple of one 512-bit beat for n odd (spec 3.5.1.2 p.126); the last beat stays in the core. Fix: the
+  last block of a launch goes out with TLAST. Rule: a core stream (put_ms) must end each launch with TLAST.
+- 2026-11-25 (W2b-dec): `make trace` added (`TRACE_L` 768, `TRACE_K_CORE` 0 in the design; host
+  `host/trace_qk_norm_rope_mxint8.cpp`, `trace.toml`). Outputs stay bit-exact (hash of all test outputs = the
+  hash at commit 84386ce79).
+- 2026-11-27 (plan step 9, "4c"): the qkv input is MX36 (the `dqmm_mxint8` x36 output). Each core DMAs its MX36
+  row into the tail of its bf16 slot and `deq36` decodes it in place (identity MX MMAC, a copy of the
+  `attn_prefill_mx.cc` decode). `stage()` once a launch is valid: norm_rope does not touch the MX matrix.
+  Decode tuning at L 4096: v3 991 us, v4 962, v5 908.7 (2 ebs8 pops a step, restrict loads, a FIFO reset a pop);
+  `pipeline_initiation_interval(8)` 913 (no gain). Bound with the decode skipped: 781.7 us. 51 cases PASS.
+  Times: L1 13.4 (old 13.3), L64 30.2 (28.3), L4096 907.7 (775.6), L8192 1807 (1540), L16384 3699 (3171) us.
+  Engine A/B (ED synth): attention layer L512 2.084 vs 2.076 ms, L2048 8.22 vs 8.25 ms: neutral, KEEP (the DDR
+  write and read of bf16 qkv are gone). Chain test with `attn_prefill_mxint8` at L64: cos 0.9999498.
+
+## 3. Speed today
+
+Long L (HW 2026-11-26, 1 cold + 100 reruns): 4096 775.6 us (bf16 op 838.5), 8192 1540, 16384 3171. Table: README.
+Decode, L = 1 (HW 2026-11-25, same session, `make test`, 1 cold + 100 reruns):
+
+| L@pos | bf16 twin us | mx us | mx / twin |
+|---|---|---|---|
+| 1@0 | 13.3 | 13.3 | 1.00 |
+| 1@1000 | 13.2 | 13.3 | 1.01 |
+| 1@5000 | 13.2 | 13.3 | 1.01 |
+| 8@100 | 15.1 | 15.2 | 1.01 |
+| 64@0 | 26.2 | 28.3 | 1.08 |
+
+## 4. What limits the speed now
+
+- L 1: launch bound (the twin has the same time). The kernel work of one row is a few us.
+- `make trace` (L 768, 2026-11-25, the 3 q cores of column 0; the k core is not traced, `TRACE_K_CORE` 0):
+  1091 cycles a row a q core (bf16 op: 1065), issue 82 %. Steady LOCK stall 46 cycles a row (4 %); the 12.9k
+  LOCK cycles of L2 are the one wait for the first input. Inner loops (funcs.txt has no source line for them):
+  L4 4 x 90 cycles a row (slot bound 52), L7 6 x 56 (bound 40, 7.7 MEMORY stall). At L 768 the q cores are compute bound.
+  At L 4096 they need about 621 us of the 775: the k core or the DMA path is the bound there (below).
+- L 4096 (2026-11-26, skip tests, output wrong on purpose): q head loop skipped 774.5 us (no change), so the q
+  core is not the bound. k core `norm_rope` skipped (puts kept): 742.9 us (-33 us). The rest (743 vs DDR floor
+  604, model `T = t0 + min(R/137 + W/75, (R+W)/108)`) is the k core put loop (64 `put_ms_v32mxint8_ebs32` a row)
+  or the KV / q DMA path.
+
+## 5. Tries that did not work (levers, Peano + asm, 2026-11-25/26)
+
+| Lever | Result |
+|---|---|
+| separate MX pass after rope (`row_to_mx`) | 1155 us at 4096: rejected |
+| fused conversion in rope (kept) | 47 bundles/head, 795-802 us |
+| rope before stage1 | 60 bundles: rejected |
+| pre-load chunks 1..3 before stage1 | 47 bundles: no gain |
+| convert in head h, push in head h+1 | compiler sinks the pushes back: 47 |
+| `#pragma clang loop unroll_count(2)` / 2-step lambda | Peano crash: G_EXTRACT_VECTOR_ELT <9 x s32> |
+| manual 2 heads a trip | 61.5 bundles/head, no zero-overhead loop: rejected |
+| hand asm q head loop (kept) | 775.6 us at 4096 (-2.5 %), L 1 no change |
+
+- Why the Peano q loop was slow: a push is a memory barrier for the scheduler; the tail rope -> vconv bf16 ->
+  fp32 -> mxint8 -> 4 x vst.push.576 is serial, nothing overlaps across heads.
+- HW rule (2026-11-26): in asm, a `vst.flush` 1 cycle after the last `vst.push.288` loses the data of that push.
+  Flush at last push + 4 works (`QN_FLUSHD`, default 4).
+
+## 6. Open items
+
+1. Readers of MX36 q: `attn_prefill_mxint8` reads it in prefill (the engine passes it, 2026-11-27). Decode:
+   `attn_fused_mxint8` reads bf16 q from qkv (it does its own norm + rope), so the decode chain does not use
+   this q (see ../../attn_fused/mxint8/NOTES.md §8).
+2. Speed at long L: the k core put loop or the DMA path; with the MX36 qkv input also the in-place decode
+   (907.7 vs 781.7 us at 4096). Next lever: move v rows to a q core.
+3. Mid L (16..64) is 3-8 % slower than bf16 (64@0: 28.3 vs 26.2 us). Not traced at mid L; the q core per row is
+   about the same as bf16 (§4), so the cause is likely the k core (MX puts) or the q DMA tail.
+4. `../bf16/host/qk_norm_rope_seq.hpp` still says "uC 2c" in its head comment. Not my folder.
+
+## 7. Known faults and limits
+
+- None open. Odd L hang fixed (TLAST, §2). `rerun` works (mixed runlist of 50 calls PASS).
+
+## 8. Engine change list (interface diff vs `../bf16`)
+
+| Item | bf16 twin | this op |
+|---|---|---|
+| app / kernel | `qk_norm_rope/qk_norm_rope` | `qk_norm_rope_mxint8/qk_norm_rope_mx` |
+| `metadata(L, kv_rows, pos, qkv, norm, rope, q, k, v, ...)` | same | same arguments, same order |
+| q out | `[L][Q_LEN]` bf16 (8192 B a row) | `[L][Q_LEN/32][36]` uint8 MX36 (`QM_ROW_BYTES` 4608) |
+| K / V cache row | 512 B bf16 | 264 B MXINT8 (`MX_ROW_BYTES`, 8 x [E][32 int8]) |
+| K / V cache size | `KV_HEADS * kv_rows * 512` | `KV_HEADS * kv_rows * 264` |
+| pp buffer | `PP_LEN` 3 | `PP_LEN` 4 (`PP_IDX_QM` 3) |
+| new constants | - | `MX_UNIT_BYTES` 36, `QM_SLOTS` 2 |
+
+The K / V cache written here is the cache that `attn_fused_mxint8` reads (same 264-B row, same
+`(h * kv_rows + r) * 264` address). Checked on HW by the chain test of `attn_fused_mxint8` (`--chain`).
+
+## 9. How to build, test, trace; where the detail is
+
+- `make package`; `make test NPU_LOCK="flock /tmp/npu_hw.lock" ARGS="--cases 37@5,1024@2000"`.
+- `make trace` (L = `TRACE_L`): `build/trace/qk_norm_rope_mx/summary.txt`, `funcs.txt`.
+- Tests: 25 cases (L 1 .. 16384, pos up to 131000, rope offset +/-, M-RoPE) + a mixed runlist of 50 calls: all
+  PASS, bad q / k / v / out = 0. Quality vs fp: q cos 0.99996, q rel L2 8.7-9.1e-3, k rel 8.9e-3, v rel 8.6e-3.

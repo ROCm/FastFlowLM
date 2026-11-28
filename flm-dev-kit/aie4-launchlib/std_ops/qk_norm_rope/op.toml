@@ -1,0 +1,60 @@
+# qk_norm_rope/op.toml -- active manifest for op family qk_norm_rope.
+
+[op]
+name = "qk_norm_rope"
+default_design = "bf16"
+default_pkg = "qk_norm_rope"
+
+[designs.bf16]
+programs = ["qk_norm_rope"]
+kernels = ["qk_norm_rope"]
+seq = "host/qk_norm_rope_seq.hpp"
+config = "config.toml"
+tests = ["test_qk_norm_rope"]
+trace_program = "qk_norm_rope"
+trace_host = "trace_qk_norm_rope"
+trace_toml = "trace.toml"
+[designs.bf16.io]
+in = { pos = "int32", qkv = "bf16", norm = "bf16", rope = "bf16" }
+out = { q = "bf16" }
+inout = { k = "bf16", v = "bf16" }
+notes = "sequence(L, kv_rows, pos, qkv, norm, rope, q, k, v, ...). pos: 8 words (pos, rope offset). The op writes cache rows pos .. pos + L - 1 of k, v."
+[[designs.bf16.combo]]
+name = "default"
+types = { pos = "int32", qkv = "bf16", norm = "bf16", rope = "bf16", q = "bf16", k = "bf16", v = "bf16" }
+mode = ""
+program = "qk_norm_rope"
+api = "metadata"
+status = "general"
+
+[designs.mxint8]
+programs = ["qk_norm_rope_mx"]
+kernels = ["qk_norm_rope_mx"]
+seq = "host/qk_norm_rope_mxint8_seq.hpp"
+config = "config.toml"
+tests = ["test_qk_norm_rope_mxint8"]
+trace_program = "qk_norm_rope_mx"
+trace_host = "trace_qk_norm_rope_mxint8"
+trace_toml = "trace_mxint8.toml"
+[designs.mxint8.asms]
+qk_norm_rope_mx = ["kernel/asm/qn_heads.s"]
+[designs.mxint8.io]
+in = { pos = "int32", qkv = "mx36", norm = "bf16", rope = "bf16" }
+out = { q = "mx36" }
+inout = { k = "mx33", v = "mx33" }
+notes = ""
+[[designs.mxint8.combo]]
+name = "mxint8_default"
+types = { pos = "int32", qkv = "mx36", norm = "bf16", rope = "bf16", q = "mx36", k = "mx33", v = "mx33" }
+mode = ""
+program = "qk_norm_rope_mx"
+api = "metadata"
+status = "general"
+
+[presets.qk_norm_rope]
+design = "bf16"
+config = "config.toml"
+
+[presets.qk_norm_rope_mxint8]
+design = "mxint8"
+config = "config.toml"

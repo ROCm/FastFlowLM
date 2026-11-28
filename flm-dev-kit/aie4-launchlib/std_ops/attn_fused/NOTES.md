@@ -143,3 +143,152 @@ The engine calls `attn_fused_s::metadata(kv_rows, pos, qkv, norm, k, v, out)` (`
 - `config.toml`: `HEAD_DIM`, `Q_HEADS`, `KV_HEADS`, `ROPE_DIM`, `EPS`, `HAS_QK_NORM`, `HAS_GATE`. Tuned: 256 / 16 / 2, norm + gate.
 - Detail: [README.md](README.md), `../../redesign/decode/REPORT.md` sections 6-7, `../../redesign/notes_archive_2026-11-12/attn_fused_NOTES.md`.
 - There is no prototype.
+
+---
+
+# attn_fused_mxint8: notes
+
+> STATE 2026-11-25 (W2b-dec, HW): 1 program, `attn_fused_mx`. Decode attention of `../bf16` with an MXINT8
+> K / V cache (264 B a row a head, bf16: 512 B). Host call and buffers as the twin, except the cache row size (section 8).
+> `make test` PASS at pos 0 .. 32767; `make test_flags` 4/4; `make trace` works (pos 2500). Speed vs the twin: section 3.
+> The bf16 op notes (history of the dataflow, floorplan, merge chain): `../bf16/NOTES.md`.
+
+attn_fused_mx does the attention of one decode token in one call. It makes q and k (rmsnorm x norm, rope), writes the
+MX k and v rows to row pos of the K / V cache, and computes `out[16][256] = sigmoid(gate) x softmax(q K[0..pos]^T / 16) V[0..pos]`.
+Input: one qkv row of 9216 bf16 (16 q heads, 2 kv heads, head dim 256). 12 cores (10 attention cores at KV_HEADS 2).
+All numbers: us a call, HW, warm calls (the engine's decode calls are warm), unless a line says something else.
+
+## 1. Programs
+
+| program | use it for | design in one line | state |
+|---|---|---|---|
+| `attn_fused_mx` | each pos up to kv_rows - 64; the engine's MX decode | dataflow of `attn_fused_s`; K / V blocks of MX rows; q quantized once a call; QK = MX MMAC, FV = MX MMAC with `eye` (dequant + transpose) then bf16 MMAC | HW PASS; asm leaves `fv_tile`, `qk_half` (GROUP 8) |
+
+- Entry points in `host/attn_fused_mxint8_seq.hpp`: `attn_fused_mx::decode` / `attn_fused_mx::metadata` (pos, qkv, norm, k, v, out).
+- Flags `HAS_QK_NORM`, `HAS_GATE`: as the twin (`flag_configs/*.toml`, `make test_flags`).
+- Cache row = 8 MX blocks [E][32 int8] = 264 B (`MX_ROW_BYTES`), DDR address (head x kv_rows + row) x 264.
+- L1 block (64 keys) is SPLIT by the core S2MM BD (`kv_sizes (BLK, 2, 33)`, `kv_strides (33, BLK x 33, 1)` int32):
+  half h (d 128h .. 128h + 127, 4 blocks, 132 B) of row r is at h x `HALF_BYTES` + r x 132 (`HALF_BYTES` = 8448).
+  So the 32 rows of a B tile are contiguous: one fifo reset + fills + 32 pops (`load_tile_mx`).
+- New k / v row: quantized on the core (`to_v64mxint8` -> 36 B units -> `repack_rows` to 33 B); `copy_row_mx` writes its 2 halves.
+- `zero_stale_v`: E = 0 in V rows past the last key (old data can be NaN; 0 x NaN = NaN).
+- QK: q quantized once a call (store layout `qmx`). B = K tile (32 keys x 128 d); 2 MX MMACs a group
+  (accE: d 0..63 of the half, accO: d 64..127); score key j = accE[2j] + accO[2j+1] (fp32). Base-2 softmax.
+- FV: V in MX cannot be a B operand that reduces over keys (blocks run along d). An MX MMAC with identity rows
+  (`eye`) dequantizes and transposes V (32 rows a tile); then bf16 MMAC with p.
+- Not bit-exact vs a CPU model (VEXP2, MMAC order). Test reference: dequantized cache rows, q quantized as the device does, fp32 attention.
+- Leaves (GROUP 8, HEAD_DIM 256, BLK 64, `if constexpr (GROUP == 8)`): `kernel/asm/gen_fv_asm.py` -> `fv_tile`
+  (169 cycles a pass, 1276 B); `kernel/asm/gen_qk_asm.py` -> `qk_half` (107 cycles a pass + 37). Other configs: the C code.
+- PM (largest core image, of 16128 B; verified 2026-11-25, make test_flags + config_4kv, all PASS):
+  norm + gate 15512, norm only 14488, gate only 14712, none 13688; GROUP 4 (`config_4kv.toml`, 8 cores) 14592 B.
+  config_4kv at pos 0 / 1000 / 4223: out rel L2 3.0e-3 / 4.5e-3 / 4.8e-3, k bad 0, v bad 0.
+
+## 2. Progress log
+
+| date | change | before -> after (us, pos 127 / 1000 / 8191 / 32767) | why |
+|---|---|---|---|
+| 11-23 | v4: Peano C, MX cache | 27.2 / 38.1 / 114.6 / 402.5 | half the K / V bytes |
+| 11-23 | FV asm leaf `fv_tile` | 26.6 / 37.1 / 102.5 / 355.8 | FV was ~1400 cycles a block |
+| 11-23 | QK asm leaf `qk_half` (fills before each pop) | 26.3 / 35.7 / 93.1 / 316.6 | QK was ~1000 cycles a block |
+| 11-23 | q stored [half][g][2 units]: 8 useful pops a pass, not 16 | 26.1 / 35.9 / 92.5 / 290.9 | 118 -> 107 cycles a pass |
+| 11-25 | `repack_rows`: `__restrict` + full unroll of the 33-B copy (trace: 3881 cycles, 8.6 % of a core) | pos 0 25.8 -> 25.4; 1000 34.8 -> 33.9; 2559 47.9 -> 46.8; 4223 61.4 -> 60.8; same bits; PM +480 B | Peano made a byte loop with a div / mod |
+| 11-25 | `make trace` ported (`host/trace_attn_fused_mxint8.cpp`, `trace.toml`) | pos 2500 PASS, rel 4.77e-3, cos 0.9999887 | section 4 |
+| 11-25 | test `--chain P`: runlist qk_norm_rope_mx (P rows at pos 0) -> attn_fused_mx (pos P) | P 1 (pos 1) and P 300 (pos 300) PASS: k blocks bad 0, v rows bad 0, out equal | KV cache agreement on HW |
+| 11-25 | test `--rerun 0|1` (default 0) | rerun 1: UC_CRITICAL_ERROR (section 7) | - |
+
+## 3. Speed today
+
+Same session, A/B in one queue, `--max-l 32832`, warm median (2026-11-25, HW; --chain 0):
+
+| pos | bf16 twin `attn_fused` | mx before repack (11-25) | mx now | twin / mx now |
+|---:|---:|---:|---:|---:|
+| 127 | 24.2 | 24.8 | 24.7 | 0.98 |
+| 1023 | 35.2 | 34.9 | 33.9 | 1.04 |
+| 8191 | 141.9 | 92.5 | 90.7 | 1.56 |
+| 32767 | 502.5 | 287.1 | 290.9 | 1.73 |
+
+- DDR floor at 32767: about 275 us (K + V: 2 x 264 B a key a head). At 32767 the op is at the floor (DDR bound).
+- Numerics (out vs the fp32 reference over the dequantized cache, q quantized as the device): rel L2 4.1-5.3e-3 at pos 127..32767, cos >= 0.99998.
+  vs a bf16 reference: see the test print. k: `k_block_ok` (per element <= 1 LSB, E equal or +-1; user-approved). v rows: exact.
+
+## 4. What limits the speed now
+
+- Trace pos 2500 (2026-11-25, `make trace`, 5 cores of kv head 0): about 45 k cycles a core, issue 67-74 %.
+  LOCK stalls 11-14 k cycles a core; most in `merge_partial_x` (10.4-11.5 k: waits for the partial of the next unit),
+  the header pos read about 1.9 k. Busy: `fv_tile` 12576 (27 %), `repack_rows` 3881 (8.6 %, before the 11-25 fix),
+  `attn_fv` 3136, `attn_qk` 2920, `qk_half` 2832, `norm_rope` ~2.1 k, `sigmoid_gate_x` 1687, `quant_store` ~864.
+- Bound: mixed at pos <= 8191: about 30 k cycles of compute a core plus the serial merge chain and the start skew of
+  the units. At 32767: DDR (287 us vs a floor of about 275 us).
+- pos 0 .. 127: launch bound, as the twin (about 25 us).
+- No new asm: the hot loops are already asm (`fv_asm.s`, `qk_asm.s`). The rest is spread over C functions of < 10 %;
+  a leaf for one of them gains < 3 % of a call.
+
+## 5. Tries that did not work
+
+| try | result | rule to keep |
+|---|---|---|
+| one reset + 32 `vldb.pop` (v2) | cos 0.6 | `vldb.pop` does NOT fill the fifo; pop n needs ceil((n + 1) x 132 / 128) fills |
+| `off` of `fifo_ld_pop_1d_byte` to skip bytes | cos 0.61 | it moves the pointer only, not the fifo bytes |
+| ebs8 q FIFO with too few fills (asm) | rel L2 0.2 | a fill before each pop |
+| rewind a FIFO pointer with `padda` -2176 | wrong data | rewind from a saved register; `padda` imm: multiple of 64 in [-512, 511] |
+| `--rerun 1` (11-25) | UC_CRITICAL_ERROR | as the twin: the header BDs run one time a call; decode calls are warm |
+
+- Asm ABI facts (11-23): MX MMAC config word 0x309 = zero acc, 0x308 = accumulate. Caller-saved r0-r7, r16-r31,
+  p0-p5; callee-saved r8-r15, p6, p7, lr.
+
+## 6. Open items
+
+1. pos 1000 .. 8191: the merge chain wait (about 11 k cycles a core at 2500). A merge tree (twin open item 2) helps both ops.
+2. The QK post step (E/O filter + add, 8 groups) is C; it can move into `qk_half`. PM left: 616 B.
+3. GROUP 4 (`config_4kv.toml`) has no asm leaf (C path, same speed as v4).
+4. Other HEAD_DIM / KV_HEADS: the design stops (as the twin).
+
+## 7. Known faults and limits
+
+- `rerun` 1: UC_CRITICAL_ERROR (11-25, HW). Not supported; the test default is `--rerun 0`.
+- pos up to kv_rows - 64; kv_rows % 64 == 0, >= 128. Nothing checks pos on the device.
+- Limits of the twin (section 7 of `../bf16/NOTES.md`) hold: zero-length K / V BDs, LEN lock, trace sequence.
+
+## 8. Engine change list
+
+The engine calls `attn_fused_mx::metadata(kv_rows, pos, qkv, norm, k, v, out)`: the same arguments as
+`attn_fused_s::metadata`. Interface diff vs the twin (generated params headers, 2026-11-25):
+
+| item | twin `attn_fused_s` | `attn_fused_mx` |
+|---|---|---|
+| app name | `attn_fused/attn_fused_s` | `attn_fused_mxint8/attn_fused_mx` |
+| pos (param + rope row, 48 words), qkv, norm, out | - | same |
+| k, v cache | [KV_HEADS][kv_rows][256 bf16] = 512 B a row | [KV_HEADS][kv_rows][264 B] = 8 x [E][32 int8] |
+| `HAS_QK_NORM`, `HAS_GATE`, `rerun` | flags; rerun no | same |
+
+Decode edge table (L = 1; at L < 8 the engine decodes token by token):
+
+| edge | writer | reader | format |
+|---|---|---|---|
+| qkv | mvm (norm + proj) | `attn_fused_mx` | bf16 row (q, gate, k, v) |
+| q_norm, k_norm, rope row | host / params | `attn_fused_mx` | bf16; the rope row behind the param (pos buffer) |
+| K / V cache | `qk_norm_rope_mx` (prefill), `attn_fused_mx` (decode, row pos) | `attn_fused_mx`, `attn_prefill_mxint8` | 264 B a row a head, `[head][kv_rows]`, the same kv_rows |
+| attention out | `attn_fused_mx` | mvm (out proj) | bf16 [16][256] |
+| GDN conv state | `conv1d_mxint8` (prefill) | gdn_decode | bf16 |
+| GDN S state | `gdn_prefill_mxint8` (prefill) | gdn_decode | fp32 |
+| GDN y | gdn_decode | mvm | bf16 |
+
+KV cache agreement: the k row that qk_norm_rope_mx writes for pos p equals (k_block_ok) the k row of the CPU model,
+the v row is exact, and attn_fused_mx after it gives the same out bits as attn_fused_mx on the same cache
+(`make test ARGS="--chain P"`, P 1 (pos 1) and P 300 (pos 300) PASS: k blocks bad 0, v rows bad 0, out equal).
+1. Take the package as one unit (`attn_fused_mx`, `attn_fused_mxint8_seq.hpp`, `attn_fused_mx_params.hpp`).
+2. Allocate the K / V cache at `MX_ROW_BYTES` (264) a row a head, not 512.
+3. The pos buffer: as the twin (`POS_WORDS` 48 = 16 param words, pos at word 0, then the rope row of the token).
+
+## 9. How to build, test, trace; where the detail is
+
+- `make -C attn_fused/mxint8 package | test | test_flags | trace`. `make test ARGS="--pos 0,1000 --calls 20 --max-l 32832"`.
+  `--chain P` (default 1; 0 = off) adds the qk_norm_rope_mx -> attn_fused_mx runlist (`TEST_OPS`); it skips itself
+  when the two configs differ. `--rerun 1` faults (section 7).
+- `make trace`: `build/trace/attn_fused_mx/` (`summary.txt`, `funcs.txt`, `studio.html`); pos 2500, 5 cores of kv head 0.
+- KV_HEADS 4: `make test CONFIG=<abs>/config_4kv.toml OP_BLD=<abs build dir>`.
+- Floorplan, sequence, Bind layouts: `README.md`. Lessons of the stage-0 MX bench: `<work>/r2/mxint8/stage0/`.
+
+## 2026-11-28: chain test was stale (fixed)
+- After 11-27 qk_norm_rope_mxint8 takes MX36 qkv. The chain case still sent bf16 rows: k/v rows 0..P-1 were bad, later cases read them and gave NaN (22 FAIL).
+- Fix: the chain packs qkv with `mxint8_ref::round_mx36`, the check uses the rounded values. 24 PASS (verified 2026-11-28, HW run). Lesson: run `tools/run_all_tests.sh` after an interface change of a producer op.

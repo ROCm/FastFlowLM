@@ -33,6 +33,8 @@ Every value of a chain is read at the cycle it lands, so one accumulator registe
 of asmgen proves it). The 9 loads are placed so that no register is overwritten before its last read and every
 slot has at most 1 load a cycle (A and B slot), the w loads come in order of a walking pointer.
 """
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "../../../common"))
 import os
 import sys
 

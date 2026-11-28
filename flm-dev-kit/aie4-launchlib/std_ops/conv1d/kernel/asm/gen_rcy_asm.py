@@ -16,6 +16,8 @@ Schedule (vector i starts at B = 6 i; y1 = 1.0, x12 = RCP_MAGIC):
 HW rule (r1y_put, 2026-11-23): a vconv.bf16.fp32 1 cycle after a vmov.conv.mxint8 gives wrong mantissas. The
 bf16 step (vconv.bf16 at 25, vconv.fp32 at 33, put at 34) was removed on 2026-11-26: no vconv is left.
 """
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "../../../common"))
 import os
 import sys
 

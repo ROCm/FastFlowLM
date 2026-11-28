@@ -92,7 +92,9 @@ inline void sequence(npu_utils::npu_sequence &seq, int L, int ab_row, Bind qkv, 
 struct metadata : npu_utils::npu_metadata {
   metadata(int L, int ab_row, Bind qkv, Bind ab, Bind ab_w, Bind S, Bind o)
       : npu_metadata("gdn_prefill/gdn_prefill", seq_gen), L(L), ab_row(ab_row), qkv(qkv), ab(ab), ab_w(ab_w), S(S),
-        o(o) {}
+        o(o) {
+    rerun = true;
+  }
   int L, ab_row;
   Bind qkv, ab, ab_w, S, o;
   static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
