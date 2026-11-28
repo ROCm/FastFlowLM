@@ -1,0 +1,17 @@
+# conv1d_mxint8/config.toml -- the default model numbers of conv1d (Qwen3.6-35B-A3B).
+#
+# conv1d_mxint8/iron/conv1d_mxint8_design.py reads this file. An engine can give its own
+# file: make -C conv1d_mxint8 package CONFIG=PATH. The file must have each key
+# below and no other key.
+
+# Channels of the conv (q | k | v). A multiple of 128 * 4 (MX unit * cores in a
+# column).
+D = 8192
+
+# Taps of the conv. The state has TAPS - 1 rows.
+TAPS = 4
+
+# Function after the conv: "silu" (y = silu(sum), the linear attention of
+# Qwen3.6) or "none" (y = sum, a plain depthwise conv). Fixed at build time:
+# one kernel a build. conv1d_mxint8/config_none.toml builds the "none" version.
+ACTIVATION = "silu"

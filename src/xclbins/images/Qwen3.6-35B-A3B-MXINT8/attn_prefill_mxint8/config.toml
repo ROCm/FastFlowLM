@@ -1,0 +1,24 @@
+# attn_prefill/config.toml -- the default model numbers of attn_prefill
+# (Qwen3.6-35B-A3B).
+#
+# attn_prefill/iron/attn_prefill_design.py reads this file. An engine can give
+# its own file: make -C attn_prefill package CONFIG=PATH. The file must have
+# each key below and no other key.
+
+# Dimension of a head (q, k and v). The design supports 256 only.
+HEAD_DIM = 256
+
+# Query heads. Q_HEADS / KV_HEADS heads share one kv head.
+Q_HEADS = 16
+
+# Key / value heads. The design supports 1 to 4 (the 8 shim BDs of K, or V,
+# hold an A BD and a B BD of each kv head).
+KV_HEADS = 2
+
+# The attention output is gated: out = sigmoid(gate) x softmax(q K^T) V (Qwen3.5 / 3.6). false: out = softmax(q K^T) V
+# (Llama, ...). false removes the gate from the kernel, the dataflow (no gate channel, BD or buffer) and the app
+# (no `gate` and `gate_stride` arguments).
+HAS_GATE = true
+
+# There is no key for the context length: attn_prefill_row serves each pos + L
+# up to the cache rows (kv_rows) of its app (attn_prefill/NOTES.md section 7).

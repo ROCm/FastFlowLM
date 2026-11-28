@@ -1,0 +1,11 @@
+# rms_add_mxint8/config.toml -- the default model numbers of rms_add (Qwen3.6-35B-A3B).
+#
+# rms_add_mxint8/iron/rms_add_design.py reads this file. An engine can give its own
+# file: make -C rms_add package CONFIG=PATH. The file must have each key
+# below and no other key.
+
+# Hidden size: bf16 in a row of x, r, w, y and h. A multiple of 64.
+D = 2048
+
+# Epsilon of the norm.
+EPS = 1e-6

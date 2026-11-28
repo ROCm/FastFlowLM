@@ -1,0 +1,26 @@
+# gdn_prefill_mxint8/config.toml -- the default model numbers of gdn_prefill_mxint8 (Qwen3.6-35B-A3B).
+#
+# gdn_prefill_mxint8/iron/gdn_prefill_mxint8_design.py reads this file. An engine can give
+# its own file: make -C gdn_prefill_mxint8 package CONFIG=PATH. The file must have
+# each key below and no other key.
+
+# Hidden size. It sets the size of an ab_w record (gdn_decode's pack_ab_w).
+D = 2048
+
+# v heads of the linear attention.
+V_HEADS = 32
+
+# q, k heads: V_HEADS / 2 (two v heads share one q, k head) or V_HEADS.
+QK_HEADS = 16
+
+# Size of a q, k head.
+DK = 128
+
+# Size of a v head.
+DV = 128
+
+# Epsilon of the l2 norm of q and k.
+L2_EPS = 1e-6
+
+# Tokens of a chunk (the matrix products on the MMAC; only 32 is supported).
+CHUNK = 32

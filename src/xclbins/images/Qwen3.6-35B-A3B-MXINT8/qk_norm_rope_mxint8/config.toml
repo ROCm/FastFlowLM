@@ -1,0 +1,21 @@
+# qk_norm_rope_mxint8/config.toml -- the default model numbers of qk_norm_rope_mxint8
+# (Qwen3.6-35B-A3B).
+#
+# qk_norm_rope_mxint8/iron/qk_norm_rope_mx_design.py reads this file. An engine can
+# give its own file: make -C qk_norm_rope_mxint8 package CONFIG=PATH. The file must
+# have each key below and no other key.
+
+# bf16 in one head. A multiple of 32 (the vector).
+HEAD_DIM = 256
+
+# q heads in a row (one q core does all of them). 16 or fewer.
+Q_HEADS = 16
+
+# k heads in a row, and v heads in a row.
+KV_HEADS = 2
+
+# Dimensions of a head that get the rope (rotate-half): 64.
+ROPE_DIM = 64
+
+# The epsilon of the RMS norm.
+EPS = 1e-6

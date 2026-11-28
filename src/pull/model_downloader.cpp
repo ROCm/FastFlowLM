@@ -11,6 +11,7 @@
 #include <iomanip>
 #include <fstream>
 #include <cctype>
+#include <set>
 #include <unordered_set>
 
 namespace {
@@ -629,6 +630,19 @@ bool ModelDownloader::remove_model(const std::string& model_tag, bool sub_proces
         }
 
         if (!sub_process_mode) {
+            // Tags with the same weights and another engine share the folder:
+            // warn, never cascade.
+            const std::string own_tag = supported_models.rectify_model_tag(model_tag);
+            std::set<std::string> sharers;
+            for (const auto& tag : supported_models.all_tags) {
+                const std::string other = supported_models.rectify_model_tag(tag);
+                if (other != own_tag && supported_models.get_model_path(other) == model_path) {
+                    sharers.insert(other);
+                }
+            }
+            for (const auto& other : sharers) {
+                header_print("WARNING", "Model " + other + " uses the same folder and is removed too.");
+            }
             header_print("FLM", "Removing model: " + model_tag);
             header_print("FLM", "Path: " + model_path);
         }

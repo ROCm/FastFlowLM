@@ -69,8 +69,9 @@ public:
         if (!context.config) {
             throw std::runtime_error("flm backend needs an LM_Config");
         }
-        const bool next =
-            !kTakesDevice<Engine> && runs_next_engine(next_library);
+        // The library first: in an aie_next build the linked engine of a
+        // shared class (qwen3_6_moe_npu) is one family's, not every family's.
+        const bool next = runs_next_engine(next_library);
         if (kTakesDevice<Engine> || next) {
             if (!context.device) {
                 throw std::runtime_error("flm backend needs the NPU device");
@@ -83,11 +84,7 @@ public:
         // several hundred MB they occupy are freed before load_model returns.
         Q4NX q4nx(context.model_path);
         std::unique_ptr<Engine> engine;
-        if constexpr (kTakesDevice<Engine>) {
-            engine = std::make_unique<Engine>(
-                *context.config, context.device,
-                static_cast<int>(context.context_length));
-        } else if (next) {
+        if (next) {
             const NextEngine built = create_next_engine(
                 next_library, *context.config, context.device,
                 static_cast<int>(context.context_length));
@@ -99,6 +96,10 @@ public:
             }
             engine.reset(static_cast<Engine*>(owned.release()));
             state_api_ = built.state_api;
+        } else if constexpr (kTakesDevice<Engine>) {
+            engine = std::make_unique<Engine>(
+                *context.config, context.device,
+                static_cast<int>(context.context_length));
         } else {
             engine = std::make_unique<Engine>(
                 *context.config, context.npu,

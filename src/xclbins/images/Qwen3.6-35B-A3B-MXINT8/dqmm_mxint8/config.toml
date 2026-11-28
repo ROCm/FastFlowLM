@@ -1,0 +1,10 @@
+# dqmm_mxint8/config.toml -- the default numbers of dqmm_mxint8 (Qwen3.6-35B-A3B). The call gives K, L and N.
+
+# Padding granule of K: a core loop does an even number of Q4_K chunks of 256 k.
+K_PAD = 512
+
+# The largest K of a call (a multiple of K_PAD). The build stops with a message if the mem tile cannot hold it.
+X_K = 4096
+
+# Rows of x in one mem tile block: 64 or 128 (1 or 2 M tiles of 64 rows; the fp32 sums of 2 tiles take 32 KB of L1).
+X_ROWS = 128
