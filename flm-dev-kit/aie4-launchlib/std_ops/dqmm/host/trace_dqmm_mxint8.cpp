@@ -42,7 +42,7 @@ int main(int argc, char **argv) {
   constexpr bool GLU = TRACE_GLU;
   constexpr int y_cols = GLU ? N / 2 : N;
   // yb: bytes of a y row; GLU: the trace build writes the 2nd [h36] half of a row after the row (pitch 2 yb)
-  const size_t xb = (size_t)K / 32 * 36, yb = (size_t)y_cols / 32 * 36 * (GLU ? 2 : 1), wj = q4kc::chunk_bytes(N, K);
+  const size_t xb = (size_t)K / 32 * 36, yb = (size_t)y_cols / 32 * 36, wj = q4kc::chunk_bytes(N, K);
   xrt::device device(0);
   xrt::elf elf{argv[1]};
   xrt::hw_context context(device, elf);

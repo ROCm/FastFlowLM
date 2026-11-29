@@ -241,9 +241,9 @@ def make_numbers(config):
     n.add("PASS_ROWS", n.BD_WRAP_MAX // n.CHUNK * n.CHUNK,
           "Tokens of a pass: the most that fits the 12-bit wrap, a multiple of CHUNK and of T. The host cuts a longer call into passes.")
     assert n.PASS_ROWS % n.T == 0 and n.PASS_ROWS % n.CHUNK == 0 and 0 < n.PASS_ROWS <= n.BD_WRAP_MAX
-    n.add("STACK_BYTES", 6144, "Stack of a core.")
+    n.add("STACK_BYTES", 1536 if n.QK_ROUND == 1 else 6144, "Stack of a core.")
     n.add("S_HALF_SLOTS", 2, "Half-state slots of a core (2 for a unit: the kernel holds one unit).")
-    n.add("IN_SLOTS", 1, "Input slots of a core.")
+    n.add("IN_SLOTS", 2 if n.QK_ROUND == 1 else 1, "Input slots of a core.")
     # Ping-pong buffer of a core (int32)
     n.add("PP_IDX_S", 0, "Index in the ping-pong buffer: the slot of the next state unit.")
     n.add("PP_IDX_IN", 1, "Index in the ping-pong buffer: the slot of the next input block.")
@@ -300,12 +300,12 @@ def design(n, trace_size=0):
         tag = f"{c}_{r}"
         # The low halves of a unit in bank 2, the high halves in bank 3
         s = [buffer(ct, half_ty, name=f"gp_s{i}_{tag}", mem_bank=2 + i % 2) for i in range(n.S_HALF_SLOTS)]
-        inb = [buffer(ct, in_ty, name=f"gp_in{i}_{tag}", mem_bank=i) for i in range(n.IN_SLOTS)]
+        inb = [buffer(ct, in_ty, name=f"gp_in{i}_{tag}", mem_bank=0) for i in range(n.IN_SLOTS)]
         # GROUP 1: the input block (2 q, k heads) and the stack fill bank 0; the out slots go to bank 1
-        out = [buffer(ct, out_ty, name=f"gp_out{i}_{tag}", mem_bank=0 if n.QK_ROUND == 1 else 1) for i in range(2)]
+        out = [buffer(ct, out_ty, name=f"gp_out{i}_{tag}", mem_bank=1) for i in range(2)]
         scr = buffer(ct, scr_ty, name=f"gp_scr_{tag}", mem_bank=1)
-        rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, r))
-        pp = buffer(ct, pp_ty, name=f"gp_pp_{tag}")
+        rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, r), mem_bank=0)
+        pp = buffer(ct, pp_ty, name=f"gp_pp_{tag}", mem_bank=0)
         # the piece buffers beside the state halves (banks 2, 3), the chunk buffer in bank 1
         pt = [buffer(ct, pt_ty, name=f"gp_pt{i}_{tag}", mem_bank=2 + i) for i in range(2)]
         ck = buffer(ct, ck_ty, name=f"gp_ck_{tag}", mem_bank=1)
@@ -329,7 +329,7 @@ def design(n, trace_size=0):
             zero_int32(scr, pp)  # one time: the ping-pong words, the one-hot vecs, the MX identity
             for _ in range_(sys.maxsize):  # one iteration a launch
                 acquire(rtp_lock)
-                gdn_prefill_mxint8_core(*s, inb[0], out[0], out[1], pt[0], pt[1], ck, tq, scr, rtp, pp,
+                gdn_prefill_mxint8_core(*s, inb[0], inb[-1], out[0], out[1], pt[0], pt[1], ck, tq, scr, rtp, pp,
                                  constant(nr), constant(head0), constant(vcol),
                                  *[constant(CORE_LOCK_BASE + i) for i in
                                    (LOCK_S_PROD, LOCK_S_CONS, LOCK_IN_PROD, LOCK_IN_CONS,
@@ -394,7 +394,7 @@ def design(n, trace_size=0):
     def _():
         gdn_prefill_mxint8_core = external_func(
             "gdn_prefill_mxint8_core",
-            inputs=[half_ty] * 2 + [in_ty, out_ty, out_ty, pt_ty, pt_ty, ck_ty, tq_ty, scr_ty, rtp_ty, pp_ty]
+            inputs=[half_ty] * 2 + [in_ty, in_ty, out_ty, out_ty, pt_ty, pt_ty, ck_ty, tq_ty, scr_ty, rtp_ty, pp_ty]
             + [np.int32] * 9,
             link_with="gdn_prefill_mxint8.o")
         zero_int32 = external_func("gdn_prefill_mxint8_init", inputs=[scr_ty, pp_ty], link_with="gdn_prefill_mxint8.o")

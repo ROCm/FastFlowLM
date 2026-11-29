@@ -3,35 +3,10 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
-// Random rows; rms_add on the NPU against a CPU reference (fp64; the
-// arithmetic of cpux::rms_add, with the numbers of rms_add_params.hpp, so any
-// config can be tested). The tensors sit at odd offsets of one arena BO, as
-// in the engine. The rows differ in scale (x: 3, 0.01, 100, 1000, 0; r: 1,
-// 0.01, 30, 0, 0), so the norm, a zero row and big rows are tested.
-//
-// Each L is checked after one call alone (a cold launch), then after a runlist
-// of `--calls` warm calls into a poisoned out (the output of the timed run is
-// checked). Pass: h bit-exact, y no element more than 1 bf16 ulp off, no NaN,
-// cosine >= 0.99999 and rel L2 <= 1e-3 of y against the reference rounded to
-// bf16, rel L2 <= 3.3e-3 against the unrounded fp64 reference (an exact bf16
-// output has 1.65e-3). The L2 numbers are printed.
-//
-// Timing: the runlist is 1 cold call and `--calls` reruns (only the runtime
-// sequence; `--rerun 0`: every call is a warm launch with the reset and reload
-// of the cores, as before 2026-11-11). us/call is the median of `--iters` runs
-// of the runlist, time / (calls + 1). The empty line is a warm launch with no
-// sequence (never a rerun). The mixed runlist has every L once: with rerun the
-// calls of different L follow each other with no reset.
-//
-// `--save FILE` writes the out of every case after the timed run, `--cmp FILE`
-// compares them bit for bit with such a file (a kernel change that must stay
-// bit-exact).
-//
-// L has no limit. The default list has L 1 .. 64 (small L), 2048, 4095, 4096, 4097, 8192, 16384 and 65536: the time
-// must grow linearly with L (the y and h rows are one linear BD each). A call above 2048 rows times min(--calls, 20)
-// reruns. The arena of L 65536 is 1.1 GB.
-//
-//   test_rms_add.exe --package DIR [--L L,L..] [--calls N] [--iters N] [--rerun 0|1] [--save FILE | --cmp FILE]
+// Tests rms_add (both out_h = "bf16" and out_h = "none") against an fp64 CPU reference:
+//   - 5-arg legacy yh layout (cold, warm timed runlist, mixed-L runlist, --save/--cmp)
+//   - 6-arg separate (y, h) Binds at non-adjacent offsets with 0xa5 canary bytes in between
+//   - When FMT_OUT_H == FMT_NONE: verifies no bytes are written past y.
 //
 //===----------------------------------------------------------------------===//
 
@@ -61,7 +36,6 @@ static float f32(uint16_t b) {
   return f;
 }
 
-/// h = bf16(x + r) and y = h w / rms(h) (fp64, not rounded) for L rows.
 static void reference(const uint16_t *x, const uint16_t *r, const uint16_t *w, int L, double *y, uint16_t *h) {
   for (int t = 0; t < L; ++t) {
     const size_t at = (size_t)t * D;
@@ -75,37 +49,38 @@ static void reference(const uint16_t *x, const uint16_t *r, const uint16_t *w, i
   }
 }
 
-/// The error of an output against the reference.
 struct Error {
-  double cosine = 0, rel_l2 = 0, rel_l2_raw = 0;      // y: against bf16(ref); against ref
-  size_t y_off1 = 0, y_worse = 0, h_bad = 0, nan = 0; // y 1 ulp off; y more than 1 ulp off; h not exact; NaN or Inf
+  double cosine = 0, rel_l2 = 0, rel_l2_raw = 0;
+  size_t y_off1 = 0, y_worse = 0, h_bad = 0, nan = 0;
   int max_ulp = 0;
   bool pass() const {
     return cosine >= 0.99999 && rel_l2 <= 1e-3 && rel_l2_raw <= 3.3e-3 && !y_worse && !h_bad && !nan;
   }
 };
 
-/// got: out [2][L][D] (y rows, then h rows).
-static Error compare(const uint16_t *got, const std::vector<double> &y_want, const std::vector<uint16_t> &h_want,
-                     int L) {
+static Error compare_yh(const uint16_t *y_got, const uint16_t *h_got, const std::vector<double> &y_want,
+                        const std::vector<uint16_t> &h_want, int L) {
   Error e;
   const size_t n = (size_t)L * D;
   double dot = 0, gg = 0, ww = 0, d2 = 0, d2raw = 0;
-  auto ord = [](uint16_t b) { return b & 0x8000 ? -(int)(b & 0x7fff) : (int)b; }; // ulp distance
+  auto ord = [](uint16_t b) { return b & 0x8000 ? -(int)(b & 0x7fff) : (int)b; };
   for (size_t i = 0; i < n; ++i) {
-    e.h_bad += got[n + i] != h_want[i];
-    if ((got[i] & 0x7f80) == 0x7f80 || (got[n + i] & 0x7f80) == 0x7f80) { // NaN or Inf
+    if constexpr (rms_add::WRITE_H != 0)
+      e.h_bad += h_got[i] != h_want[i];
+    else
+      e.h_bad += h_got[i] != 0xffff; // guard region after y must stay untouched when WRITE_H == 0
+    if ((y_got[i] & 0x7f80) == 0x7f80 || (rms_add::WRITE_H != 0 && (h_got[i] & 0x7f80) == 0x7f80)) {
       ++e.nan;
       continue;
     }
     const uint16_t wb = bf16((float)y_want[i]);
-    const double g = f32(got[i]), r = f32(wb);
+    const double g = f32(y_got[i]), r = f32(wb);
     dot += g * r;
     gg += g * g;
     ww += r * r;
     d2 += (g - r) * (g - r);
     d2raw += (g - y_want[i]) * (g - y_want[i]);
-    const int d = std::abs(ord(got[i]) - ord(wb));
+    const int d = std::abs(ord(y_got[i]) - ord(wb));
     e.y_off1 += d == 1;
     e.y_worse += d > 1;
     e.max_ulp = std::max(e.max_ulp, d);
@@ -137,6 +112,12 @@ int main(int argc, char **argv) {
     xrt::bo arena;
     std::string key;
   };
+  struct SepCase {
+    int L;
+    size_t x_at, r_at, w_at, h_at, guard_at, y_at, end;
+    xrt::bo arena;
+    std::string key;
+  };
   std::vector<Case> cases;
   {
     std::stringstream ss(Ls);
@@ -146,23 +127,20 @@ int main(int argc, char **argv) {
 
   xrt::device device(0);
   npu_utils::npu_app_manager npu(device, package);
-  std::map<std::string, npu_utils::npu_app> apps; // by test key
-  // reruns of the timed runlist: --calls, at most 20 above 2048 rows (a call is 0.37 ms and more there)
+  std::map<std::string, npu_utils::npu_app> apps;
   auto calls_of = [&](int L) { return L > 2048 ? std::min(calls, 20) : calls; };
   std::mt19937 gen(7);
   std::normal_distribution<float> nd(0, 1);
+  static const float x_scale[] = {3.0f, 0.01f, 100.0f, 1000.0f, 0.0f}, r_scale[] = {1.0f, 0.01f, 30.0f, 0.0f, 0.0f};
   for (Case &c : cases) {
     const size_t n = (size_t)c.L * D;
-    // arena: [64 B pad][x][r][w][out], every part at a word offset
     c.x_at = 64;
     c.r_at = c.x_at + 2 * n;
     c.w_at = c.r_at + 2 * n;
     c.out_at = c.w_at + 2 * D + 4;
-    c.out_n = 2 * n;
+    c.out_n = 2 * n; // [y (n words) | h or guard (n words)]
     c.arena = xrt::ext::bo{device, c.out_at + 2 * c.out_n};
     uint16_t *a = c.arena.map<uint16_t *>();
-    // row scales: x 3, 0.01, 100, 1000, 0; r 1, 0.01, 30, 0, 0 (one row in 5 is zero: y and h must be 0)
-    static const float x_scale[] = {3.0f, 0.01f, 100.0f, 1000.0f, 0.0f}, r_scale[] = {1.0f, 0.01f, 30.0f, 0.0f, 0.0f};
     for (int t = 0; t < c.L; ++t)
       for (int i = 0; i < D; ++i) {
         a[c.x_at / 2 + (size_t)t * D + i] = bf16(x_scale[t % 5] * nd(gen));
@@ -178,31 +156,61 @@ int main(int argc, char **argv) {
     npu.runlist("mixed").add(apps.at(c.key), {c.arena});
     for (int i = 0; i <= calls_of(c.L); ++i) npu.runlist("many_" + c.key).add(apps.at(c.key), {c.arena});
   }
-  // the launch alone: this app's warm kernels with an empty sequence
-  apps["empty"] = npu.create_app(std::make_unique<npu_utils::empty_metadata>("rms_add/rms_add"));
+
+  // Separate (y, h) 6-arg Bind cases: place h BEFORE y with a 68-byte canary gap in between.
+  std::vector<SepCase> sep_cases;
+  for (int L : {1, 7, 13, 37, 256, 2048}) {
+    SepCase sc{};
+    sc.L = L;
+    const size_t n = (size_t)L * D;
+    sc.x_at = 64;
+    sc.r_at = sc.x_at + 2 * n;
+    sc.w_at = sc.r_at + 2 * n;
+    sc.h_at = sc.w_at + 2 * D + 4;
+    sc.guard_at = sc.h_at + 2 * n;
+    sc.y_at = sc.guard_at + 68;
+    sc.end = sc.y_at + 2 * n;
+    sc.arena = xrt::ext::bo{device, sc.end};
+    uint16_t *a = sc.arena.map<uint16_t *>();
+    for (int t = 0; t < L; ++t)
+      for (int i = 0; i < D; ++i) {
+        a[sc.x_at / 2 + (size_t)t * D + i] = bf16(x_scale[t % 5] * nd(gen));
+        a[sc.r_at / 2 + (size_t)t * D + i] = bf16(r_scale[t % 5] * nd(gen));
+      }
+    for (int i = 0; i < D; ++i) a[sc.w_at / 2 + i] = bf16(1 + 0.5f * nd(gen));
+    sc.key = std::format("rms_add_sep_{}", L);
+    auto meta = std::make_unique<rms_add::metadata>(L, Bind{0, sc.x_at}, Bind{0, sc.r_at}, Bind{0, sc.w_at},
+                                                    Bind{0, sc.y_at}, Bind{0, sc.h_at});
+    meta->rerun = rerun;
+    apps[sc.key] = npu.create_app(std::move(meta));
+    npu.runlist("sep").add(apps.at(sc.key), {sc.arena});
+    sep_cases.push_back(std::move(sc));
+  }
+
+  apps["empty"] = npu.create_app(std::make_unique<npu_utils::empty_metadata>(std::string(rms_add::PKG_NAME) + "/rms_add"));
   for (int i = 0; i < calls; ++i) npu.runlist("many_empty").add(apps.at("empty"), {});
   npu.build();
-  std::printf("D %d; %s; ELF: %zu kernels, %zu B; packets %zu B; build %.0f ms\n", D,
+  std::printf("D %d WRITE_H %d; %s; ELF: %zu kernels, %zu B; packets %zu B; build %.0f ms\n", D, rms_add::WRITE_H,
               rerun ? "1 cold call + reruns" : "no rerun", npu.kernel_count(), npu.elf_bytes(), npu.packet_bytes(),
               npu.build_ms());
 
-  double floor_us = 0;
   {
     npu_utils::npu_runlist &many = npu.runlist("many_empty");
     many.run_ms();
     std::vector<double> t;
     for (int i = 0; i < iters; ++i) t.push_back(many.run_ms() * 1000 / many.size());
     std::sort(t.begin(), t.end());
-    floor_us = t[t.size() / 2];
-    std::printf("empty warm launch (no rerun)   %8.1f us/call (median of %d runs of %d calls, %.1f..%.1f)\n", floor_us,
-                iters, calls, t.front(), t.back());
+    std::printf("empty warm launch (no rerun)   %8.1f us/call (median of %d runs of %d calls, %.1f..%.1f)\n",
+                t[t.size() / 2], iters, calls, t.front(), t.back());
   }
   auto check = [](Case &c) {
     const uint16_t *a = c.arena.map<uint16_t *>();
-    std::vector<double> y(c.out_n / 2);
-    std::vector<uint16_t> h(c.out_n / 2);
+    const size_t n = c.out_n / 2;
+    std::vector<double> y(n);
+    std::vector<uint16_t> h(n);
     reference(a + c.x_at / 2, a + c.r_at / 2, a + c.w_at / 2, c.L, y.data(), h.data());
-    return compare(a + c.out_at / 2, y, h, c.L);
+    const uint16_t *got = a + c.out_at / 2;
+    return compare_yh(got, got + n, y, h, c.L);
   };
   auto poison = [](Case &c) {
     std::memset(c.arena.map<char *>() + c.out_at, 0xff, 2 * c.out_n);
@@ -216,8 +224,6 @@ int main(int argc, char **argv) {
   }
   int fails = 0;
   for (Case &c : cases) {
-    // checked after the call alone (a chain_start kernel); then the runlist runs
-    // once untimed, the output is poisoned, and the timed run is checked
     poison(c);
     npu.runlist("one_" + c.key).run_ms();
     c.arena.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
@@ -234,28 +240,29 @@ int main(int argc, char **argv) {
     const double us = t[t.size() / 2];
     const bool ok = cold.pass() && warm.pass();
     fails += !ok;
-    const double bytes = 2.0 * 2 * c.out_n; // x, r in; y, h out
-    std::printf("L %5d  %s  cos %.7f  rel L2 %.2e (raw %.2e)  max %d ulp, %.2f%% at 1 ulp, %zu worse, h off %zu, %zu NaN"
+    const double bytes = (double)c.L * D * 2.0 * (rms_add::WRITE_H ? 4 : 3);
+    std::printf("L %5d  %s  cos %.7f  rel L2 %.2e (raw %.2e)  max %d ulp, %.2f%% at 1 ulp, %zu worse, h/guard off %zu, %zu NaN"
                 "  (cold: cos %.7f L2 %.2e)\n",
                 c.L, ok ? "PASS" : "FAIL", warm.cosine, warm.rel_l2, warm.rel_l2_raw, warm.max_ulp,
                 100.0 * warm.y_off1 / (c.out_n / 2), warm.y_worse, warm.h_bad, warm.nan, cold.cosine, cold.rel_l2);
     std::printf("        %8.1f us/call (median of %d, %.1f..%.1f; %s)  %6.1f GB/s\n", us, iters, t.front(), t.back(),
                 rerun ? "1 cold + reruns" : "no rerun", bytes / us / 1e3);
     const uint16_t *got = c.arena.map<uint16_t *>() + c.out_at / 2;
-    if (saved) std::fwrite(got, 2, c.out_n, saved);
+    const size_t save_words = rms_add::WRITE_H ? c.out_n : c.out_n / 2;
+    if (saved) std::fwrite(got, 2, save_words, saved);
     if (golden) {
-      std::vector<uint16_t> want(c.out_n);
-      const size_t r = std::fread(want.data(), 2, c.out_n, golden);
+      std::vector<uint16_t> want(save_words);
+      const size_t r = std::fread(want.data(), 2, save_words, golden);
       size_t diff = 0;
       for (size_t i = 0; i < r; ++i) diff += got[i] != want[i];
-      std::printf("        vs %s: %zu of %zu words differ%s\n", cmp.c_str(), diff, c.out_n,
-                  r != c.out_n ? " (file too short)" : "");
-      fails += diff || r != c.out_n;
+      std::printf("        vs %s: %zu of %zu words differ%s\n", cmp.c_str(), diff, save_words,
+                  r != save_words ? " (file too short)" : "");
+      fails += diff || r != save_words;
     }
   }
   if (saved) std::fclose(saved);
   if (golden) std::fclose(golden);
-  // every case once in one runlist (with rerun: no reset between calls of different L); the second run is checked
+
   npu.runlist("mixed").run_ms();
   for (Case &c : cases) poison(c);
   npu.runlist("mixed").run_ms();
@@ -266,5 +273,34 @@ int main(int argc, char **argv) {
   }
   std::printf("mixed runlist of every case: %zu cases failed  %s\n", bad, bad ? "FAIL" : "PASS");
   fails += bad != 0;
+
+  auto poison_sep = [](SepCase &sc) {
+    char *p = sc.arena.map<char *>();
+    std::memset(p + sc.h_at, 0xff, sc.guard_at - sc.h_at);
+    std::memset(p + sc.guard_at, 0xa5, sc.y_at - sc.guard_at);
+    std::memset(p + sc.y_at, 0xff, sc.end - sc.y_at);
+    sc.arena.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+  };
+  for (SepCase &sc : sep_cases) poison_sep(sc);
+  npu.runlist("sep").run_ms();
+  for (SepCase &sc : sep_cases) poison_sep(sc);
+  npu.runlist("sep").run_ms();
+  size_t sep_bad = 0;
+  for (SepCase &sc : sep_cases) {
+    sc.arena.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+    const uint8_t *ab = sc.arena.map<uint8_t *>();
+    const uint16_t *a = sc.arena.map<uint16_t *>();
+    const size_t n = (size_t)sc.L * D;
+    std::vector<double> y(n);
+    std::vector<uint16_t> h(n);
+    reference(a + sc.x_at / 2, a + sc.r_at / 2, a + sc.w_at / 2, sc.L, y.data(), h.data());
+    const Error e = compare_yh(a + sc.y_at / 2, a + sc.h_at / 2, y, h, sc.L);
+    size_t canary_bad = 0;
+    for (size_t i = sc.guard_at; i < sc.y_at; ++i) canary_bad += ab[i] != 0xa5;
+    sep_bad += !e.pass() || canary_bad != 0;
+  }
+  std::printf("separate (y, h) 6-arg Bind runlist (%zu cases): %zu failed  %s\n", sep_cases.size(), sep_bad,
+              sep_bad ? "FAIL" : "PASS");
+  fails += sep_bad != 0;
   return fails ? 1 : 0;
 }

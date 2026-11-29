@@ -5,18 +5,19 @@
 	.p2align	5
 	.type	cvt_deq_put,@function
 cvt_deq_put:
-	nopxm ; nopv
+	nopa ; nops ; nopxm ; nopv ; nopv2
+	nopa ; nopxm
 	mov	r27, r9
 	mova	r9, #777
 	mova	m4, #144
 	mova	m0, #0
-	mov	p5, p1
+	nop
 	movs	dn0, m0
-	movxm	r2, #1065353216
-	vbcst.32	y1, r2
-	movxm	r3, #2129859015
-	vbcst.32	y6, r3
-	mov	p4, p1
+	nop
+	nop
+	nop
+	nop
+	nop
 	movs	dj0, m0
 	movs	dc1, m0
 	nop
@@ -32,58 +33,35 @@ cvt_deq_put:
 	nop
 	nop
 	nop
+	vldb	y2, [p0], #128 ;	movx	r25, #0 ;	mov	p1, p2
+	vldb.fill	[p1, lf1, r25] ;	padda	[p2], m4 ;	movs	dc0, dc1
+	vldb	y3, [p0], #128 ;	vlda.pop.ebs8.2d	mxi_y0, [p1, lf1, r25, d0]
+	vldb	y4, [p0], #128
 	vldb	y5, [p0], #128
+	vmov.conv.mxint8.fp32	ms, y2, r0
 	add.nc	lc, r1, #-1
 cvt_deq_put_loop:
-	nop ;	nopa ;	nopb ;	nops ;	nopx ;	nopm ;	nopv ;	nopv2
-	nop ;	nopa ;	nopb ;	nops ;	nopx ;	nopm ;	nopv ;	nopv2
-	nop ;	nopa ;	nopb ;	nops ;	movx	r25, #0 ;	mov	p1, p2 ;	nopv ;	nopv2
-	nop ;	padda	[p2], m4 ;	vldb.fill	[p1, lf1, r25] ;	movs	dc0, dc1 ;	nopx ;	nopm ;	nopv ;	nopv2
-	nop ;	vlda.pop.ebs8.2d	mxi_y0, [p1, lf1, r25, d0] ;	vldb	y5, [p0], #128 ;	nops ;	nopx ;	nopm ;	nopv ;	nopv2
-	nop ;	nopa ;	nopb ;	vmov.conv.mxint8.fp32	ms, y5, r0 ;	nopx ;	nopm ;	nopv ;	nopv2
-	nop ;	nopa ;	nopb ;	nops ;	nopx ;	nopm ;	nopv ;	nopv2
-	nop ;	nopa ;	nopb ;	nops ;	nopx ;	nopm ;	nopv ;	nopv2
-	nop ;	nopa ;	nopb ;	nops ;	nopx ;	nopm ;	nopv ;	nopv2
-	nop ;	nopa ;	nopb ;	nops ;	nopx ;	nopm ;	nopv ;	nopv2
-	nop ;	nopa ;	vldb	y5, [p0], #128 ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dma1, dma0, mxi_x0, mxi_zb, r9
+	nop ;	nopa ;	nopb ;	vmov.conv.mxint8.fp32	ms, y3, r0 ;	nopx ;	nopm ;	nopv ;	nopv2
+	nop ;	nopa ;	nopb ;	vmov.conv.mxint8.fp32	ms, y4, r0 ;	nopx ;	nopm ;	nopv ;	mmac.f	dma1, dma0, mxi_x0, mxi_zb, r9
 	nop ;	nopa ;	nopb ;	vmov.conv.mxint8.fp32	ms, y5, r0 ;	nopx ;	nopm ;	nopv ;	mmac.f	dma2, dma0, mxi_x1, mxi_zb, r9
-	nop ;	nopa ;	nopb ;	nops ;	nopx ;	nopm ;	nopv ;	nopv2
-	nop ;	nopa ;	nopb ;	nops ;	nopx ;	nopm ;	nopv ;	nopv2
-	nop ;	nopa ;	nopb ;	nops ;	nopx ;	nopm ;	nopv ;	nopv2
-	nop ;	nopa ;	nopb ;	nops ;	nopx ;	nopm ;	nopv ;	nopv2
+	nop ;	nopa ;	vldb	y2, [p0], #128 ;	nops ;	movx	r25, #0 ;	mov	p1, p2 ;	nopv ;	nopv2
+	nop ;	padda	[p2], m4 ;	vldb.fill	[p1, lf1, r25] ;	movs	dc0, dc1 ;	nopx ;	nopm ;	nopv ;	nopv2
+	nop ;	vlda.pop.ebs8.2d	mxi_y0, [p1, lf1, r25, d0] ;	vldb	y3, [p0], #128 ;	nops ;	nopx ;	nopm ;	nopv ;	nopv2
+	nop ;	nopa ;	vldb	y4, [p0], #128 ;	nops ;	nopx ;	nopm ;	nopv ;	nopv2
 	nop ;	nopa ;	vldb	y5, [p0], #128 ;	vst.conv.bf16.fp32	dma1, [p3], #128 ;	nopx ;	nopm ;	nopv ;	nopv2
-	nop ;	nopa ;	nopb ;	vmov.conv.mxint8.fp32	ms, y5, r0 ;	nopx ;	nopm ;	nopv ;	nopv2
-	nop ;	nopa ;	nopb ;	vst.conv.bf16.fp32	dma2, [p3], #128 ;	nopx ;	nopm ;	nopv ;	nopv2
-	nop ;	nopa ;	nopb ;	nops ;	nopx ;	nopm ;	nopv ;	nopv2
-	nop ;	nopa ;	nopb ;	nops ;	nopx ;	nopm ;	nopv ;	nopv2
-	nop ;	nopa ;	nopb ;	nops ;	nopx ;	nopm ;	nopv ;	nopv2
-	nop ;	nopa ;	vldb	y5, [p0], #128 ;	nops ;	nopx ;	nopm ;	nopv ;	nopv2
+	nop ;	nopa ;	nopb ;	vmov.conv.mxint8.fp32	ms, y2, r0 ;	nopx ;	nopm ;	nopv ;	nopv2
 cvt_deq_put_lend:
-	nop ;	nopa ;	nopb ;	vmov.conv.mxint8.fp32	ms, y5, r0 ;	nopx ;	nopm ;	nopv ;	nopv2
-	nop
-	nop
-	movx	r25, #0 ;	mov	p1, p2
-	vldb.fill	[p1, lf1, r25] ;	padda	[p2], m4 ;	movs	dc0, dc1
-	vldb	y5, [p0], #128 ;	vlda.pop.ebs8.2d	mxi_y0, [p1, lf1, r25, d0]
-	vmov.conv.mxint8.fp32	ms, y5, r0
-	nop
-	nop
-	nop
-	nop
-	vldb	y5, [p0], #128 ;	mmac.f	dma1, dma0, mxi_x0, mxi_zb, r9
+	nop ;	nopa ;	nopb ;	vst.conv.bf16.fp32	dma2, [p3], #128 ;	nopx ;	nopm ;	nopv ;	nopv2
+	vmov.conv.mxint8.fp32	ms, y3, r0
+	vmov.conv.mxint8.fp32	ms, y4, r0 ;	mmac.f	dma1, dma0, mxi_x0, mxi_zb, r9
 	vmov.conv.mxint8.fp32	ms, y5, r0 ;	mmac.f	dma2, dma0, mxi_x1, mxi_zb, r9
 	nop
+	ret	lr
 	nop
 	nop
-	nop
-	vldb	y5, [p0], #128 ;	vst.conv.bf16.fp32	dma1, [p3], #128
-	vmov.conv.mxint8.fp32	ms, y5, r0
-	vst.conv.bf16.fp32	dma2, [p3], #128 ;	ret	lr
-	nop
-	nop
-	nop
+	vst.conv.bf16.fp32	dma1, [p3], #128
 	mov	r9, r27
-	vmov.conv.mxint8.fp32	ms, y5, r0 ;	mov	r8, r26
+	vst.conv.bf16.fp32	dma2, [p3], #128 ;	mov	r8, r26
 .Lcvt_deq_put_end:
 	.size	cvt_deq_put, .Lcvt_deq_put_end-cvt_deq_put
 	.section	.stack_sizes,"o",@progbits,.text.cvt_deq_put

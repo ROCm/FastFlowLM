@@ -284,5 +284,108 @@ int main(int argc, char **argv) {
   }
   std::printf("mixed runlist (%zu calls, %s): %s\n", npu.runlist("mixed").size(), rerun ? "rerun" : "warm",
               mixed_bad ? "FAIL" : "PASS");
-  return fails + mixed_bad ? 1 : 0;
+
+  // valid < L tests: verify y[0..valid-1], y[0..min(L, ceil32(valid))-1], bit-exact state_out at row valid, and guards.
+  int valid_bad = 0;
+  {
+    struct VCase {
+      int L, valid;
+      xrt::bo x, w, state_in, state_ip, y, state_out;
+      std::vector<uint16_t> state0;
+    };
+    npu_utils::npu_app_manager vnpu(device, package);
+    std::vector<VCase> vcases;
+    for (auto [L, V] : std::vector<std::pair<int, int>>{{128, 37}, {512, 300}, {64, 37}, {32, 3}, {32, 2}}) {
+      VCase vc{L, V, xrt::ext::bo{device, (size_t)L * C * 2}, xrt::ext::bo{device, (size_t)TAPS * C * 2},
+               xrt::ext::bo{device, (size_t)STATE * C * 2}, xrt::ext::bo{device, (size_t)STATE * C * 2},
+               xrt::ext::bo{device, (size_t)(L + 1) * C * 2}, xrt::ext::bo{device, (size_t)(STATE + 1) * C * 2}, {}};
+      for (size_t i = 0; i < (size_t)L * C; ++i) vc.x.map<uint16_t *>()[i] = cpux::to_bf16(nd(gen));
+      for (size_t i = 0; i < (size_t)TAPS * C; ++i) vc.w.map<uint16_t *>()[i] = cpux::to_bf16(0.5f * nd(gen));
+      vc.state0.resize((size_t)STATE * C);
+      for (auto &sv : vc.state0) sv = cpux::to_bf16(nd(gen));
+      std::memcpy(vc.state_in.map<uint16_t *>(), vc.state0.data(), vc.state0.size() * 2);
+      std::memcpy(vc.state_ip.map<uint16_t *>(), vc.state0.data(), vc.state0.size() * 2);
+      for (xrt::bo *b : {&vc.x, &vc.w, &vc.state_in, &vc.state_ip}) b->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+      const std::string tag = std::format("{}_{}", L, V);
+      vnpu.runlist("vip_" + tag)
+          .add(vnpu.create_app(std::make_unique<conv1d::metadata>(L, Bind{0, 0}, Bind{1, 0}, Bind{2, 0}, Bind{3, 0},
+                                                                  Bind{2, 0}, V)),
+               {vc.x, vc.w, vc.state_ip, vc.y});
+      auto meta = std::make_unique<conv1d::metadata>(L, Bind{0, 0}, Bind{1, 0}, Bind{2, 0}, Bind{3, 0}, Bind{4, 0}, V);
+      meta->rerun = rerun != 0;
+      const npu_utils::npu_app app = vnpu.create_app(std::move(meta));
+      for (int i = 0; i <= 8; ++i)
+        vnpu.runlist("vrep_" + tag).add(app, {vc.x, vc.w, vc.state_in, vc.y, vc.state_out});
+      vnpu.runlist("vmix").add(app, {vc.x, vc.w, vc.state_in, vc.y, vc.state_out});
+      vcases.push_back(std::move(vc));
+    }
+    vnpu.build();
+    for (VCase &vc : vcases) {
+      const int n_run = std::min(vc.L, (vc.valid + 31) / 32 * 32);
+      std::vector<uint16_t> ref_y((size_t)n_run * C), st_n = vc.state0, st_v = vc.state0;
+      conv1d_ref(vc.x.map<uint16_t *>(), vc.w.map<uint16_t *>(), n_run, st_n.data(), ref_y.data());
+      {
+        std::vector<uint16_t> tmp_y((size_t)vc.valid * C);
+        conv1d_ref(vc.x.map<uint16_t *>(), vc.w.map<uint16_t *>(), vc.valid, st_v.data(), tmp_y.data());
+      }
+      std::vector<double> ref64((size_t)n_run * C);
+      const uint16_t *xp = vc.x.map<uint16_t *>(), *wp = vc.w.map<uint16_t *>();
+      for (int t = 0; t < n_run; ++t)
+        for (int ch = 0; ch < C; ++ch) {
+          double s = 0;
+          for (int k = 0; k < TAPS; ++k) {
+            const int row = t + k;
+            const double v = row < STATE ? cpux::from_bf16(vc.state0[(size_t)row * C + ch])
+                                         : cpux::from_bf16(xp[(size_t)(row - STATE) * C + ch]);
+            s += (double)cpux::from_bf16(wp[(size_t)k * C + ch]) * v;
+          }
+          ref64[(size_t)t * C + ch] = conv1d::ACT == conv1d::ACT_SILU ? s / (1.0 + std::exp(-s)) : s;
+        }
+      const std::string tag = std::format("{}_{}", vc.L, vc.valid);
+      std::memset(vc.y.map<char *>(), 0xff, (size_t)(vc.L + 1) * C * 2);
+      vc.y.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+      vnpu.runlist("vip_" + tag).run_ms();
+      vc.y.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+      vc.state_ip.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+      const Err ev1 = compare(vc.y.map<uint16_t *>(), ref_y.data(), ref64, (size_t)vc.valid * C);
+      const Err en1 = compare(vc.y.map<uint16_t *>(), ref_y.data(), ref64, (size_t)n_run * C);
+      const bool st1_bad = std::memcmp(vc.state_ip.map<uint16_t *>(), st_v.data(), st_v.size() * 2) != 0;
+      const bool g1_bad = !untouched(vc.y.map<uint16_t *>() + (size_t)n_run * C, (size_t)(vc.L + 1 - n_run) * C * 2);
+
+      std::memset(vc.y.map<char *>(), 0xff, (size_t)(vc.L + 1) * C * 2);
+      std::memset(vc.state_out.map<char *>(), 0xff, (size_t)(STATE + 1) * C * 2);
+      vc.y.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+      vc.state_out.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+      vnpu.runlist("vrep_" + tag).run_ms();
+      vc.y.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+      vc.state_out.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+      const Err ev2 = compare(vc.y.map<uint16_t *>(), ref_y.data(), ref64, (size_t)vc.valid * C);
+      const Err en2 = compare(vc.y.map<uint16_t *>(), ref_y.data(), ref64, (size_t)n_run * C);
+      const bool st2_bad = std::memcmp(vc.state_out.map<uint16_t *>(), st_v.data(), st_v.size() * 2) != 0;
+      const bool g2_bad = !untouched(vc.y.map<uint16_t *>() + (size_t)n_run * C, (size_t)(vc.L + 1 - n_run) * C * 2) ||
+                          !untouched(vc.state_out.map<uint16_t *>() + (size_t)STATE * C, C * 2);
+      const bool ok = ev1.rel_cpu <= 1e-3 && ev1.cosine >= 0.99999 && !ev1.nan && !st1_bad && !g1_bad &&
+                      en1.rel_cpu <= 1e-3 && !en1.nan && ev2.rel_cpu <= 1e-3 && ev2.cosine >= 0.99999 && !ev2.nan &&
+                      en2.rel_cpu <= 1e-3 && !en2.nan && !st2_bad && !g2_bad;
+      std::printf("valid<L (%4d, valid %3d, n %3d): %s  y[0..valid) cos %.8f rel %.2e  state %s/%s  guard %s\n",
+                  vc.L, vc.valid, n_run, ok ? "PASS" : "FAIL", ev2.cosine, ev2.rel_cpu,
+                  st1_bad ? "DIFF" : "exact", st2_bad ? "DIFF" : "exact", (g1_bad || g2_bad) ? "HIT" : "ok");
+      valid_bad += !ok;
+    }
+    for (VCase &vc : vcases) {
+      std::memset(vc.y.map<char *>(), 0xff, (size_t)(vc.L + 1) * C * 2);
+      std::memset(vc.state_out.map<char *>(), 0xff, (size_t)(STATE + 1) * C * 2);
+      vc.y.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+      vc.state_out.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    }
+    vnpu.runlist("vmix").run_ms();
+    vnpu.runlist("vmix").run_ms();
+    for (VCase &vc : vcases) {
+      std::vector<uint16_t> st_v = vc.state0, tmp_y((size_t)vc.valid * C);
+      conv1d_ref(vc.x.map<uint16_t *>(), vc.w.map<uint16_t *>(), vc.valid, st_v.data(), tmp_y.data());
+      vc.state_out.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+      valid_bad += std::memcmp(vc.state_out.map<uint16_t *>(), st_v.data(), st_v.size() * 2) != 0;
+    }
+  }
+  return fails + mixed_bad + valid_bad ? 1 : 0;
 }

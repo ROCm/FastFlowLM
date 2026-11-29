@@ -38,7 +38,7 @@ trace_program = "qk_norm_rope_mx"
 trace_host = "trace_qk_norm_rope_mxint8"
 trace_toml = "trace_mxint8.toml"
 [designs.mxint8.asms]
-qk_norm_rope_mx = ["kernel/asm/qn_heads.s"]
+qk_norm_rope_mx = ["kernel/asm/qn_heads.s", "kernel/asm/qnr_mx.s"]
 [designs.mxint8.io]
 in = { pos = "int32", qkv = "mx36", norm = "bf16", rope = "bf16" }
 out = { q = "mx36" }

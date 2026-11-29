@@ -58,7 +58,26 @@ __attribute__((noinline)) void norm_rope(bf16 *restrict x, const bf16 *restrict 
                                          int heads) {
   alignas(64) float inv[MAX_HEADS];
   if constexpr (NORM) {
-    for (int h = 0; h < heads; h++) {
+    int h = 0;
+    for (; h + 4 <= heads; h += 4) {
+      const bf16 *x0 = x + h * HEAD_DIM, *x1 = x0 + HEAD_DIM, *x2 = x1 + HEAD_DIM, *x3 = x2 + HEAD_DIM;
+      aie::accum<accfloat, VEC> s0 = aie::mul_square(aie::load_v<VEC>(x0));
+      aie::accum<accfloat, VEC> s1 = aie::mul_square(aie::load_v<VEC>(x1));
+      aie::accum<accfloat, VEC> s2 = aie::mul_square(aie::load_v<VEC>(x2));
+      aie::accum<accfloat, VEC> s3 = aie::mul_square(aie::load_v<VEC>(x3));
+#pragma unroll
+      for (int i = 1; i < STEPS; i++) {
+        s0 = aie::mac_square(s0, aie::load_v<VEC>(x0 + VEC * i));
+        s1 = aie::mac_square(s1, aie::load_v<VEC>(x1 + VEC * i));
+        s2 = aie::mac_square(s2, aie::load_v<VEC>(x2 + VEC * i));
+        s3 = aie::mac_square(s3, aie::load_v<VEC>(x3 + VEC * i));
+      }
+      inv[h] = aie::reduce_add(s0.to_vector<float>());
+      inv[h + 1] = aie::reduce_add(s1.to_vector<float>());
+      inv[h + 2] = aie::reduce_add(s2.to_vector<float>());
+      inv[h + 3] = aie::reduce_add(s3.to_vector<float>());
+    }
+    for (; h < heads; h++) {
       const bf16 *xh = x + h * HEAD_DIM;
       aie::accum<accfloat, VEC> ss = aie::mul_square(aie::load_v<VEC>(xh));
 #pragma unroll
@@ -105,30 +124,92 @@ __attribute__((noinline)) void norm_rope(bf16 *restrict x, const bf16 *restrict 
 
 /// n64 x 64 bf16 -> MXINT8 in the store layout (MX_UNIT_BYTES for each 64 values: 8 x [E][8 int8]). The MX
 /// MMAC reads it back as v128mxint8_ebs8 (the same register layout).
-__attribute__((noinline)) void quant_store(const bf16 *x, int n64, int8_t *out) {
+__attribute__((noinline)) void quant_qmx(const bf16 *__restrict q, int8_t *__restrict out) {
   v64mxint8_ebs32_unaligned *p = (v64mxint8_ebs32_unaligned *)out;
   fifo_state_t fs;
   fifo_st_reset(fs);
-  for (int i = 0; i < n64; i++) {
+  if constexpr (GROUP == 8) {
+#pragma clang loop unroll(disable)
+    for (int m = 0; m < 2; m++) {
+      const bf16 *qm = q + m * 128;
+#pragma clang loop unroll(disable)
+      for (int g = 0; g < GROUP; g++) {
+        aie::accum<accfloat, 64> a0, a1;
+        a0.from_vector(aie::load_v<64>(qm + g * HEAD_DIM));
+        a1.from_vector(aie::load_v<64>(qm + g * HEAD_DIM + 64));
+        fifo_st_push_conv_v64mxint8_ebs32(p, a0.to_native(), fs);
+        fifo_st_push_conv_v64mxint8_ebs32(p, a1.to_native(), fs);
+      }
+    }
+  } else {
+    for (int i = 0; i < GROUP * HEAD_DIM / 64; i++) {
+      aie::accum<accfloat, 64> a;
+      a.from_vector(aie::load_v<64>(q + 64 * i));
+      fifo_st_push_conv_v64mxint8_ebs32(p, a.to_native(), fs);
+    }
+  }
+  fifo_st_flush(p, fs);
+}
+
+__attribute__((noinline)) void quant_kv_rows(const bf16 *__restrict k_new, const bf16 *__restrict v_new,
+                                             int8_t *__restrict out) {
+  v64mxint8_ebs32_unaligned *p = (v64mxint8_ebs32_unaligned *)out;
+  fifo_state_t fs;
+  fifo_st_reset(fs);
+  for (int i = 0; i < HEAD_DIM / 64; i++) {
     aie::accum<accfloat, 64> a;
-    a.from_vector(aie::load_v<64>(x + 64 * i));
+    a.from_vector(aie::load_v<64>(k_new + 64 * i));
+    fifo_st_push_conv_v64mxint8_ebs32(p, a.to_native(), fs);
+  }
+  for (int i = 0; i < HEAD_DIM / 64; i++) {
+    aie::accum<accfloat, 64> a;
+    a.from_vector(aie::load_v<64>(v_new + 64 * i));
     fifo_st_push_conv_v64mxint8_ebs32(p, a.to_native(), fs);
   }
   fifo_st_flush(p, fs);
 }
 
-/// k and v rows (HEAD_DIM bf16, quant_store in tmp) -> MXINT8 cache rows (8 blocks of 33 B) over the rows.
-__attribute__((noinline)) void repack_rows(const int8_t *__restrict tmp, int8_t *__restrict k,
-                                           int8_t *__restrict v) {
-#pragma clang loop unroll(disable)
-  for (int b = 0; b < 2 * HEAD_DIM / MX_BLOCK; b++) {
-    const int8_t *__restrict u = tmp + b * (MX_UNIT_BYTES / 2);
-    int8_t *__restrict o = (b < HEAD_DIM / MX_BLOCK ? k : v - HEAD_DIM / MX_BLOCK * MX_BLOCK_BYTES) + b * MX_BLOCK_BYTES;
-    o[0] = u[0];
-#pragma clang loop unroll(full)
-    for (int i = 0; i < MX_BLOCK; i++) // straight-line byte copies: 1 store a cycle (was a 3-deep loop, 7 cycles a byte)
-      o[1 + i] = u[i / 8 * 9 + 1 + i % 8];
+/// Pack 4 MX36 blocks (144 B = 36 uint32) into 4 MX33 blocks (132 B = 33 aligned uint32) with word shifts/ors.
+__attribute__((noinline)) void repack_half132(uint32_t *__restrict dst, const uint32_t *__restrict src) {
+  uint32_t rem = 0;
+  for (int b = 0; b < 4; b++) {
+    const uint32_t *s = src + 9 * b;
+    const uint32_t s0 = s[0], s1 = s[1], s2 = s[2], s3 = s[3], s4 = s[4], s5 = s[5], s6 = s[6], s7 = s[7], s8 = s[8];
+    const uint32_t p[8] = {
+        s0,
+        s1,
+        (s2 & 0xffu) | ((s2 >> 16) << 8) | (s3 << 24),
+        (s3 >> 8) | (s4 << 24),
+        ((s4 >> 8) & 0xffu) | ((s4 >> 24) << 8) | (s5 << 16),
+        (s5 >> 16) | (s6 << 16),
+        ((s6 >> 16) & 0xffu) | (s7 << 8),
+        (s7 >> 24) | (s8 << 8),
+    };
+    const uint32_t p8 = s8 >> 24;
+    if (b == 0) {
+      for (int j = 0; j < 8; j++)
+        dst[j] = p[j];
+      rem = p8;
+    } else {
+      const int sh = 8 * b, rsh = 32 - sh;
+      for (int j = 0; j < 8; j++) {
+        dst[8 * b + j] = rem | (p[j] << sh);
+        rem = p[j] >> rsh;
+      }
+      rem |= p8 << sh;
+    }
   }
+  dst[32] = rem;
+}
+
+/// k and v rows (HEAD_DIM bf16, quantized in tmp) -> MXINT8 cache rows (8 blocks of 33 B) over the rows.
+static inline void repack_rows(const int8_t *__restrict tmp, int8_t *__restrict k, int8_t *__restrict v) {
+  static_assert(HEAD_DIM == 256 && MX_BLOCK == 32 && MX_UNIT_BYTES == 72 && MX_BLOCK_BYTES == 33);
+  const uint32_t *__restrict s = (const uint32_t *)tmp;
+  repack_half132((uint32_t *)k, s);
+  repack_half132((uint32_t *)k + 33, s + 36);
+  repack_half132((uint32_t *)v, s + 72);
+  repack_half132((uint32_t *)v + 33, s + 108);
 }
 
 /// BD words 0, 1 of `base` (BD word 1, word 0) + `bytes`. The bits of word 0 above the address field stay.
@@ -202,17 +283,9 @@ extern "C" void afs_attn(int32_t *param, bfloat16 *hdr, int8_t *kv0, int8_t *kv1
   const bfloat16 *rope = (const bfloat16 *)(param + PARAM_IDX_ROPE);
   norm_rope<HAS_QK_NORM>(q, norm, rope, GROUP);
   norm_rope<HAS_QK_NORM>(k_new, norm + HEAD_DIM, rope, 1);
-  if constexpr (GROUP == 8) {
-    // q for qk_half: [half m][GROUP][2 units] (the 2 units of d 128 m .. + 127), ascending stores
-#pragma clang loop unroll(disable)
-    for (int i = 0; i < 2 * GROUP; i++)
-      quant_store(q + (i % GROUP) * HEAD_DIM + (i / GROUP) * 128, 2, qmx + i * 2 * MX_UNIT_BYTES);
-  } else {
-    quant_store(q, GROUP * HEAD_DIM / 64, qmx);
-  }
+  quant_qmx(q, qmx);
   int8_t *k_mx = (int8_t *)k_new, *v_mx = (int8_t *)v_new; // the MX rows over the bf16 rows
-  quant_store(k_new, HEAD_DIM / 64, rowq);
-  quant_store(v_new, HEAD_DIM / 64, rowq + ROWQ_WORDS * 2);
+  quant_kv_rows(k_new, v_new, rowq);
   repack_rows(rowq, k_mx, v_mx);
   if constexpr (HAS_GATE) {
     if (last)

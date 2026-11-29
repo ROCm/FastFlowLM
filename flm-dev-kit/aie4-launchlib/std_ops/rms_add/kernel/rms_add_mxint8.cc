@@ -3,50 +3,45 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
-// The core body (iron/rms_add_mxint8_design.py) does all the locks. Each launch: rms_add_mxint8_take_w one
-// time (the first x buffer is w), then rms_add_mxint8_row for each row. A row goes out on the core output
-// stream: h (bf16, 2 D bytes), then y as the MX36 edge: D / 32 units of 36 B, 4 x [E][8 int8] (the same E 4 times).
-// fifo_st_push_conv_v64mxint8_ebs32 writes y to the L1 buffer yq (72 B for 64 values); then y goes on the stream.
-// Arithmetic of rms_add: h = bf16(x + r), sum of squares in fp32, s = invsqrt(mean + EPS), y = (h w) s in fp32.
+// Each launch: rms_add_mxint8_take_w once, then rms_add_mxint8_row (r = bf16) or
+// rms_add_mxint8_rmx_row (r = mx36) per row.
+// When WRITE_H != 0, streams [h (bf16, 2 D B) | y (MX36, Y_ROW_BYTES)];
+// when WRITE_H == 0 (out_h = "none"), streams [y (MX36, Y_ROW_BYTES)] only.
 //
 //===----------------------------------------------------------------------===//
 
 #include <aie_api/aie.hpp>
 
+#include "aie4_mx.hpp"
+
+#undef FMT_X
+#undef X_BLOCK_VALS
+#undef X_BLOCK_BYTES
+#undef FMT_R
+#undef R_BLOCK_VALS
+#undef R_BLOCK_BYTES
+#undef FMT_W
+#undef W_BLOCK_VALS
+#undef W_BLOCK_BYTES
+#undef FMT_Y
+#undef Y_BLOCK_VALS
+#undef Y_BLOCK_BYTES
+#undef FMT_OUT_H
+#undef OUT_H_BLOCK_VALS
+#undef OUT_H_BLOCK_BYTES
 #include "rms_add_mxint8_params.hpp"
 
 namespace rms_add_mxint8 {
 
 using bf16 = bfloat16;
 using v32bf = aie::vector<bf16, 32>;
+using v64bf = aie::vector<bf16, 64>;
 using v32f = aie::vector<float, 32>;
 using v16f = aie::vector<float, 16>;
 using accf32 = aie::accum<accfloat, 32>;
 
-void add_norm(bf16 *restrict h, int8_t *yq, const bf16 *restrict x, const bf16 *restrict r, const bf16 *restrict w) {
-  accf32 s0 = aie::zeros<accfloat, 32>(), s1 = aie::zeros<accfloat, 32>();
-  const bf16 *restrict px = x, *restrict pr = r;
-  bf16 *restrict ph = h;
-#pragma clang loop min_iteration_count(D / 64)
-  for (int i = 0; i < D / 64; i++) {
-    accf32 a0, a1;
-    a0.from_vector(aie::load_v<32>(px));
-    a1.from_vector(aie::load_v<32>(px + 32));
-    a0 = aie::add(a0, aie::load_v<32>(pr));
-    a1 = aie::add(a1, aie::load_v<32>(pr + 32));
-    v32bf h0 = a0.to_vector<bf16>(), h1 = a1.to_vector<bf16>();
-    aie::store_v(ph, h0);
-    aie::store_v(ph + 32, h1);
-    put_ms((v16int32)h0.cast_to<int32>(), 0);
-    put_ms((v16int32)h1.cast_to<int32>(), 0);
-    s0 = aie::mac(s0, h0, h0);
-    s1 = aie::mac(s1, h1, h1);
-    px += 64;
-    pr += 64;
-    ph += 64;
-  }
-  // s in a fixed order of fp32 operations, so the test can model it bit for bit (aie::reduce_add and
-  // aie::invsqrt have no known order or rule): lane tree 32 -> 1, then the 0x5f3759df guess and 3 Newton steps.
+static inline __attribute__((always_inline)) void finish_norm(const bf16 *restrict h, int8_t *yq,
+                                                              const bf16 *restrict w, accf32 s0, accf32 s1) {
   v32f t32 = aie::add(s0.to_vector<float>(), s1.to_vector<float>());
   v16f t = aie::add(t32.extract<16>(0), t32.extract<16>(1));
   t = aie::add(t, aie::shuffle_down(t, 8));
@@ -68,7 +63,6 @@ void add_norm(bf16 *restrict h, int8_t *yq, const bf16 *restrict x, const bf16 *
   v64mxint8_ebs32_unaligned *py = (v64mxint8_ebs32_unaligned *)yq;
   fifo_state_t fs;
   fifo_st_reset(fs);
-  // The push of block i - 1 is in the body of block i: no dependence, so it overlaps the math.
   auto block = [&]() __attribute__((always_inline)) {
     v32f p0 = aie::mul(aie::load_v<32>(qh), aie::load_v<32>(qw)).to_vector<float>();
     v32f p1 = aie::mul(aie::load_v<32>(qh + 32), aie::load_v<32>(qw + 32)).to_vector<float>();
@@ -86,30 +80,117 @@ void add_norm(bf16 *restrict h, int8_t *yq, const bf16 *restrict x, const bf16 *
   fifo_st_push_conv_v64mxint8_ebs32(py, ap.to_native(), fs);
   fifo_st_flush(py, fs);
   const int32_t *qy = (const int32_t *)yq;
-#pragma clang loop min_iteration_count(Y_ROW_BYTES / 64)
-  for (int i = 0; i < Y_ROW_BYTES / 64; i++) {
-    put_ms((v16int32)aie::load_v<16>(qy), 0);
-    qy += 16;
+  constexpr int n64 = Y_ROW_BYTES / 64, nw = Y_ROW_BYTES % 64 / 4;
+  static_assert(Y_ROW_BYTES % 16 == 0, "D % 128 == 0 makes Y_ROW_BYTES a multiple of 16 B");
+  int i = 0;
+  for (; i + 4 <= n64 - (nw == 0); i += 4) {
+    const v16int32 a = aie::load_v<16>(qy), b = aie::load_v<16>(qy + 16);
+    const v16int32 c = aie::load_v<16>(qy + 32), d = aie::load_v<16>(qy + 48);
+    put_ms(a, 0), put_ms(b, 0), put_ms(c, 0), put_ms(d, 0);
+    qy += 64;
   }
-  for (int i = 0; i < Y_ROW_BYTES % 64 / 16; i++) { // D % 128 == 0: Y_ROW_BYTES % 16 == 0
-    put_ms((v4int32)aie::load_v<4>(qy), 0);
-    qy += 4;
+  if constexpr (nw == 0) {
+    for (; i < n64 - 1; i++) {
+      put_ms((v16int32)aie::load_v<16>(qy), 0);
+      qy += 16;
+    }
+    put_ms((v16int32)aie::load_v<16>(qy), 1);
+  } else {
+    for (; i < n64; i++) {
+      put_ms((v16int32)aie::load_v<16>(qy), 0);
+      qy += 16;
+    }
+    for (int j = 0; j < nw - 1; j++)
+      put_ms(qy[j], 0);
+    put_ms(qy[nw - 1], 1);
   }
+}
+
+void add_norm_bf16(bf16 *restrict h, int8_t *yq, const bf16 *restrict x, const bf16 *restrict r,
+                   const bf16 *restrict w) {
+  accf32 s0 = aie::zeros<accfloat, 32>(), s1 = aie::zeros<accfloat, 32>();
+  const bf16 *restrict px = x, *restrict pr = r;
+  bf16 *restrict ph = h;
+#pragma clang loop min_iteration_count(D / 64)
+  for (int i = 0; i < D / 64; i++) {
+    accf32 a0, a1;
+    a0.from_vector(aie::load_v<32>(px));
+    a1.from_vector(aie::load_v<32>(px + 32));
+    a0 = aie::add(a0, aie::load_v<32>(pr));
+    a1 = aie::add(a1, aie::load_v<32>(pr + 32));
+    v32bf h0 = a0.to_vector<bf16>(), h1 = a1.to_vector<bf16>();
+    aie::store_v(ph, h0);
+    aie::store_v(ph + 32, h1);
+    if constexpr (WRITE_H != 0) {
+      put_ms((v16int32)h0.cast_to<int32>(), 0);
+      put_ms((v16int32)h1.cast_to<int32>(), 0);
+    }
+    s0 = aie::mac(s0, h0, h0);
+    s1 = aie::mac(s1, h1, h1);
+    px += 64;
+    pr += 64;
+    ph += 64;
+  }
+  finish_norm(h, yq, w, s0, s1);
+}
+
+void add_norm_rmx(bf16 *restrict h, int8_t *yq, const bf16 *restrict x, const int8_t *restrict r,
+                  const bf16 *restrict w) {
+  accf32 s0 = aie::zeros<accfloat, 32>(), s1 = aie::zeros<accfloat, 32>();
+  const bf16 *restrict px = x;
+  const int8_t *restrict pr = r;
+  bf16 *restrict ph = h;
+#pragma clang loop min_iteration_count(D / 128)
+  for (int u = 0; u < D / 128; u++) {
+    v128mxint8_ebs8_unaligned *restrict pR = (v128mxint8_ebs8_unaligned *)(pr + u * 144);
+    fifo_state_t fr;
+    addr_t cnt = 0;
+    fifo_ld_reset(pR, fr);
+    const v128mxint8_ebs8 rq = fifo_ld_pop_2d_byte(pR, fr, 0, 0, cnt, 0);
+    const aie::accum<accfloat, 64> ra0(mac_conf(extract_v64mxint8_ebs8(rq, 0), v64accfloat{}, 1));
+    const aie::accum<accfloat, 64> ra1(mac_conf(extract_v64mxint8_ebs8(rq, 1), v64accfloat{}, 1));
+    accf32 a0 = aie::add(ra0.extract<32>(0), aie::load_v<32>(px));
+    accf32 a1 = aie::add(ra0.extract<32>(1), aie::load_v<32>(px + 32));
+    accf32 a2 = aie::add(ra1.extract<32>(0), aie::load_v<32>(px + 64));
+    accf32 a3 = aie::add(ra1.extract<32>(1), aie::load_v<32>(px + 96));
+    const v32bf h0 = a0.to_vector<bf16>(), h1 = a1.to_vector<bf16>();
+    const v32bf h2 = a2.to_vector<bf16>(), h3 = a3.to_vector<bf16>();
+    aie::store_v(ph, h0);
+    aie::store_v(ph + 32, h1);
+    aie::store_v(ph + 64, h2);
+    aie::store_v(ph + 96, h3);
+    if constexpr (WRITE_H != 0) {
+      put_ms((v16int32)h0.cast_to<int32>(), 0);
+      put_ms((v16int32)h1.cast_to<int32>(), 0);
+      put_ms((v16int32)h2.cast_to<int32>(), 0);
+      put_ms((v16int32)h3.cast_to<int32>(), 0);
+    }
+    s0 = aie::mac(s0, h0, h0);
+    s1 = aie::mac(s1, h1, h1);
+    s0 = aie::mac(s0, h2, h2);
+    s1 = aie::mac(s1, h3, h3);
+    px += 128;
+    ph += 128;
+  }
+  finish_norm(h, yq, w, s0, s1);
 }
 
 } // namespace rms_add_mxint8
 
-// Trace sync points (make trace): Peano moves a bare event0() past a call. A call to a noinline function keeps the order.
 __attribute__((noinline)) static void trace_sync0() { event0(); }
 __attribute__((noinline)) static void trace_sync1() { event1(); }
 
-/// p[0 .. n) = 0. The core calls it one time for its ping-pong words.
 extern "C" void zero_int32(int32_t *p, int32_t n) {
   for (int32_t i = 0; i < n; i++)
     p[i] = 0;
 }
 
-/// The first x buffer of a launch is w: copy it to the w buffer, then flip the x slot.
+extern "C" void rms_add_mxint8_init(int32_t *pp, int32_t *ident) {
+  for (int32_t i = 0; i < rms_add_mxint8::PP_LEN; i++)
+    pp[i] = 0;
+  aie4_common::mx_load_identity((int8_t *)ident, 127);
+}
+
 extern "C" void rms_add_mxint8_take_w(bfloat16 *x0, bfloat16 *x1, bfloat16 *restrict w, int32_t *pp) {
   const bfloat16 *restrict x = pp[rms_add_mxint8::PP_IDX_X] ? x1 : x0;
   pp[rms_add_mxint8::PP_IDX_X] ^= 1;
@@ -122,7 +203,6 @@ extern "C" void rms_add_mxint8_take_w(bfloat16 *x0, bfloat16 *x1, bfloat16 *rest
   }
 }
 
-/// The next row: x and r of the slots in pp (PP_IDX_X, PP_IDX_R), then flip each slot. h and y are L1 scratch.
 extern "C" void rms_add_mxint8_row(bfloat16 *x0, bfloat16 *x1, bfloat16 *r0, bfloat16 *r1, bfloat16 *h,
                                    bfloat16 *w, int8_t *y, int32_t *pp) {
   const bfloat16 *x = pp[rms_add_mxint8::PP_IDX_X] ? x1 : x0;
@@ -131,6 +211,18 @@ extern "C" void rms_add_mxint8_row(bfloat16 *x0, bfloat16 *x1, bfloat16 *r0, bfl
   pp[rms_add_mxint8::PP_IDX_R] ^= 1;
   aie::set_rounding(aie::rounding_mode::conv_even);
   trace_sync0();
-  rms_add_mxint8::add_norm(h, y, x, r, w);
+  rms_add_mxint8::add_norm_bf16(h, y, x, r, w);
+  trace_sync1();
+}
+
+extern "C" void rms_add_mxint8_rmx_row(bfloat16 *x0, bfloat16 *x1, int32_t *r0, int32_t *r1, bfloat16 *h,
+                                       bfloat16 *w, int8_t *y, int32_t *pp) {
+  const bfloat16 *x = pp[rms_add_mxint8::PP_IDX_X] ? x1 : x0;
+  const int8_t *r = (const int8_t *)(pp[rms_add_mxint8::PP_IDX_R] ? r1 : r0);
+  pp[rms_add_mxint8::PP_IDX_X] ^= 1;
+  pp[rms_add_mxint8::PP_IDX_R] ^= 1;
+  aie::set_rounding(aie::rounding_mode::conv_even);
+  trace_sync0();
+  rms_add_mxint8::add_norm_rmx(h, y, x, r, w);
   trace_sync1();
 }

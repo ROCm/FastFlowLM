@@ -103,7 +103,7 @@ CONFIG = {
 }
 
 FIRST_ROW = 2  # array row of the first core
-STACK_BYTES = 8192
+STACK_BYTES = 4096
 
 # Core DMA channels
 CT_S2MM_KV = 1   # the header, then the K / V blocks
@@ -269,10 +269,10 @@ def design(n, trace_size=0):
         ym = buffer(ct, y_ty, name=f"afs_ym_{tag}")  # the partial of the unit, sent on
         y = buffer(ct, y_ty, name=f"afs_y_{tag}")    # the blocks since the last merge
         py = buffer(ct, y_ty, name=f"afs_py_{tag}")
+        qmx = buffer(ct, qmx_ty, name=f"afs_qmx_{tag}")
         hdr = buffer(ct, hdr_ty, name=f"afs_hdr_{tag}")  # qkv | norms; q, k normed in place; the output in the gate (or q)
         s = buffer(ct, s_ty, name=f"afs_s_{tag}")
         eye = buffer(ct, eye_ty, name=f"afs_eye_{tag}")
-        qmx = buffer(ct, qmx_ty, name=f"afs_qmx_{tag}")
         rowq = buffer(ct, rowq_ty, name=f"afs_rowq_{tag}")
         param = buffer(ct, p_ty, name=f"afs_param_{tag}")
         pp = buffer(ct, pp_ty, name=f"afs_pp_{tag}")

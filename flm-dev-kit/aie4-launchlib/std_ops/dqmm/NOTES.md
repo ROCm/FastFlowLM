@@ -624,3 +624,57 @@ Request: the MX engine needs MX36 x / bf16 y at the attention qkv (N 9216), the 
   chunk 1024 total 67.99 -> 65.94 ms, MoE jobs 31.95 -> 31.48 ms (-1.5 %);
   chunk 2048 total 111.94 -> 110.87 ms, MoE jobs 50.53 -> 49.85 ms (-1.3 %); decode 4.11 -> 4.11 ms a token.
   `--cpu 1`: all 34 cos / rel lines identical to the C version. (verified 2026-11-26, HW run)
+
+## dqmm_ab_mx and mxint8 optimization - 2026-11-28
+- **New program `dqmm_ab_mx`** (`iron/dqmm_ab_mx_design.py`, `kernel/dqmm_ab_mx.cc`, `configs/mxint8.toml` `AB_K = 2048` with
+  default 2048 in all mx Python designs, `op.toml` `[designs.mxint8]`): computes bf16 `y[L, 64]` from MX36 `x[L_pad, AB_K]`
+  and shared bf16 `w` `[AB_K/256][8][64][32]`. Exports `AB_K`, `kRoundCols = 64`, `padded_rows(L)`, `shared_panel` and
+  `panel_metadata` (`rerun = true`) in `namespace dqmm_mxint8`. Each column loads `w` once per pass (`MT_S2MM_W` BD 0) and
+  broadcasts it `bc` times (`MT_MM2S_W` BD 0 + BD 1 repeat), while splitting 64-row `x` blocks across 4 cores (16 rows each).
+  Each core dequantizes MX36 `x` (`16 x 128`) with identity MX (`mx_make_identity`, `127`) and accumulates fp32 (`mac_conf`)
+  into RNE bf16. Exact 100 % bf16 unit match vs fp32 ref on `xm` (`cos 0.9999986, rel L2 1.65e-3`). Warm time: L 1..64 28.0,
+  L 128 34.2, L 256 52.1, L 512 63.2, L 1024 91.1, L 2048 141.2 us. (verified 2026-11-28, HW run)
+- **`dqmm_mxs` and shared asm** (`iron/dqmm_mxs_design.py`, `kernel/dqmm_mx_cvt.hpp`, `gen_leaf36_asm.py`, `gen_glu_asm.py`):
+  1. Pinned core L1 buffers across all 4 banks (`pick/w0` bank 0, `w1/scale` bank 1, `qx0` bank 2, `qx1/y` bank 3; `o0/o1`
+     phase-1 only).
+  2. Replaced the 6-rep multi-chunk leaf schedule (410 cyc/chunk + 38 OOB 144-B pops) with a single-chunk loop (`mx_leaf` /
+     `mx_leafs` 330 cyc, `mx_leaf32` 205 cyc, exact 18432 B read). Trimmed unused cross-program `.s` files in `op.toml` and
+     removed `optnone` on `zero_int32`.
+  3. Cut GLU output from 2 conv pushes/row (`[h36][h36]`, 72 B, written twice to DDR with stride 0) to 1 conv push/row (`[h36]`,
+     36 B, 1x DMA/DDR write) in `glu_asm.s`, `dqmm_mx_design.py` and `dqmm_mxint8_seq.hpp`. HW rule 4: `mx_glu` (`acc` mode)
+     requires `II >= 14` for bit-exact output (at `II = 13`, exact units drop from 20.7 % to 3.1 %); `mx_glus` stays `II = 13`.
+  (verified 2026-11-28, HW run)
+- **`dqmm_mx`** (`iron/dqmm_mx_design.py`, `host/dqmm_mxint8_seq.hpp`):
+  1. Increased `X_REPLAYS` from 2 to 8 (16 BDs on `MT_MM2S_X`, locks `2*R = 16 <= 63`, MemTile 2.13 MiB <= 3 MiB) and added
+     `pick_replays` (`R` in `1..min(rounds, 8)`). Relaxed `check_n` and `plan()` so `dqmm_mx` serves `N >= 256` (`R = 1`:
+     router `N = 256, L = 8` drops from 66.3 us on `mxs` to 31.0 us on `mx`).
+  2. Replaced the 32 `npu_maskwrite32` RMW ops per column on 32-row jobs with direct BD word 9 (`+36`) writes inside `dyn_writes`.
+  (verified 2026-11-28, HW run)
+- **Wave-2 convert + epilogue asm** (`kernel/asm/gen_cvt_asm.py`, `gen_glu_asm.py`, `glu_asm.s`, `glus_asm.s`, `dqmm_mx.cc`,
+  `dqmm_mxs.cc`, `op.toml`):
+  1. `mx_cvt` (`gen_cvt_asm.py`) dropped from `II = 15` (`lc = 63`) to the hardware slot floor **`II = 14`** (`m: 14, a: 14, v: 14`,
+     `lc = 62`, 3 stages) by keeping `1.0f` in `cmbl31` (spilled/restored at `[sp, #-128]` with 256-B frame), freeing `y6`, and
+     splitting `g == 0` `c2` into four 32-bit `lda` ops.
+  2. Split `glu_asm.s` (`mx_glu` + `mx_plain` at `II = 8`, 2.0 cyc/row vs 5.75 cyc/row C++ `plain_tile`) for `dqmm_mx` and
+     `glus_asm.s` (`mx_glus` + `mx_rows_asm` at `II = 9`, 2.25 cyc/row vs 4.5 cyc/row C++ `mx_rows`) for `dqmm_mxs`.
+  3. Q4_K DMA audit: `SHIM_W -> MT_S2MM_Q` in `dqmm_mxs` already transfers `CHUNK_BYTES = 9472 B` (zero extra DDR traffic); only
+     `MT_MM2S_QX -> CT_S2MM_QX` pads to `18432 B` so `CT_S2MM_QX` stays a uniform 2-BD ring across `q` and `x` blocks.
+  4. Bit-identical output hashes across all 32 shapes and all 4 MoE rounds (`moe_64..moe_2048`, `--jobs 32 --dyn 1` best / med ms:
+     `moe_64` 6.80/6.82, `moe_256` 7.55/7.57, `moe_1024` 8.04/8.17, `moe_2048` 12.11/12.16 vs 13.25/13.62 = -8.6 % / -10.7 %).
+  (verified 2026-11-28, HW run)
+- **PM bank sizes** (limit 16128 B): `dqmm_mx` 15152 B (976 B free), `dqmm_mxs` 11536 B (4592 B free), `dqmm_ab_mx` 4384 B
+  (11744 B free). (verified 2026-11-28, `make package`)
+- **Warm timings before -> after** (`--calls 50..100`, 1 cold + reruns, us; MoE `--jobs 32 --dyn 1`, ms/round best / med):
+  - `qkv` (K 2048 N 8192): L 64 191.8 -> 188.2, L 128 306.9 -> 286.0 (-6.8 %), L 256 346.2 -> 330.4, L 512 556.3 -> 489.1 (-12.1 %).
+  - `qkv_attn` (K 2048 N 9216): L 128 276.8 -> 269.2, L 256 379.3 -> 360.3 (-5.0 %), L 512 576.9 -> 535.5 (-7.2 %),
+    L 1024 974.1 -> 892.0 (-8.4 %), L 2048 1875.0 -> 1703.4 (-9.2 %).
+  - `z` (K 2048 N 4096): L 128 157.2 -> 151.4, L 256 211.3 -> 196.3 (-7.1 %), L 512 313.7 -> 284.5 (-9.3 %),
+    L 1024 514.1 -> 467.9 (-9.0 %), L 2048 943.2 -> 865.6 (-8.2 %).
+  - `out` (K 4096 N 2048): L 100 164.6 -> 155.5 (-5.5 %), L 256 203.6 -> 194.8, L 512 307.2 -> 286.0 (-6.9 %),
+    L 1024 560.5 -> 525.8 (-6.2 %), L 2048 1073.9 -> 993.5 (-7.5 %).
+  - `shared_gu` (GLU K 2048 N 1024): L 8 60.9 -> 49.7 (-18.4 %), L 64 50.6 -> 49.7, L 128 70.1 -> 67.4,
+    L 512 141.9 -> 135.1, L 1024 228.4 -> 215.8 (-5.5 %), L 2048 395.1 -> 362.0 (-8.4 %); `glu` L 200 N 2304 150.1 -> 138.3 (-7.9 %).
+  - MoE round: L 64 6.65/6.69 -> 6.74/6.77, L 256 7.57/7.64 -> 7.71/7.72, L 1024 9.57/9.99 -> 8.44/8.53 (-14.5 %),
+    L 2048 14.45/14.47 -> 12.64/12.68 (-12.3 %).
+  - `make test DESIGN=mxint8` (32 cases + mixed runlist) and `make test DESIGN=bf16` (all 7 test suites): 0 FAIL.
+  (verified 2026-11-28, HW run)

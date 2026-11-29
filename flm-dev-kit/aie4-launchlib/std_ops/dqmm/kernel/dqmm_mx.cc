@@ -34,23 +34,6 @@ struct Locks {
 // A 32-row tile (RTP M tiles 0): an x slot holds 2 chunks, [step 4][chunk 2][row 32][72 B]; chunk 1 starts at this byte.
 constexpr int HALF_ROWS = M / 2, HALF_X_BYTES = HALF_ROWS * STEP_WORDS * 4;
 
-/// One M tile (rows 64 or 32): the fp32 sums -> MX36 rows (72 B a row).
-__attribute__((noinline)) void plain_tile(const v64accfloat *restrict acc, int8_t *restrict y, int rows) {
-  v64mxint8_ebs32_unaligned *out = (v64mxint8_ebs32_unaligned *)y;
-  fifo_state_t fs;
-  fifo_st_reset(fs);
-  // 4 loads before 4 pushes hide the load latency (1 row a trip took 14 cycles).
-#pragma clang loop min_iteration_count(HALF_ROWS / 4)
-  for (int r = 0; r < rows; r += 4) {
-    const v64accfloat a0 = acc[r], a1 = acc[r + 1], a2 = acc[r + 2], a3 = acc[r + 3];
-    fifo_st_push_conv_v64mxint8_ebs32(out, a0, fs);
-    fifo_st_push_conv_v64mxint8_ebs32(out, a1, fs);
-    fifo_st_push_conv_v64mxint8_ebs32(out, a2, fs);
-    fifo_st_push_conv_v64mxint8_ebs32(out, a3, fs);
-  }
-  fifo_st_flush(out, fs);
-}
-
 /// 32 rows of fp32 sums -> bf16 rows of 64 (RNE), 4 KiB: half of a 64-row tile (the y slot holds 4608 B).
 __attribute__((noinline)) void bf16_half(const v64accfloat *restrict acc, bf16 *restrict y) {
 #pragma clang loop min_iteration_count(HALF_ROWS)
@@ -108,7 +91,7 @@ __attribute__((noinline)) void panel(int8_t *const x[2], uint8 *const qw[2], int
       if (glu)
         mx_glu((const float *)pacc, GLU_TBL.v, ys, rows);
       else
-        plain_tile((const v64accfloat *)pacc, ys, rows);
+        mx_plain((const float *)pacc, ys, rows);
       release(ys, lk.y_cons, 1);
       pp[PP_IDX_Y] ^= 1;
     }
@@ -124,7 +107,8 @@ __attribute__((noinline)) void trace_sync1() { event1(); }
 } // namespace
 
 /// pp[0 .. n) = 0. The core calls it one time, before its loop.
-extern "C" __attribute__((optnone, noinline)) void zero_int32(int32_t *p, int32_t n) {
+extern "C" __attribute__((noinline)) void zero_int32(int32_t *p, int32_t n) {
+#pragma clang loop unroll(disable)
   for (int32_t i = 0; i < n; i++)
     p[i] = 0;
 }

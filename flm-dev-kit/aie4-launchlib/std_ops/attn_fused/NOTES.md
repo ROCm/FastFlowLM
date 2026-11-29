@@ -292,3 +292,15 @@ the v row is exact, and attn_fused_mx after it gives the same out bits as attn_f
 ## 2026-11-28: chain test was stale (fixed)
 - After 11-27 qk_norm_rope_mxint8 takes MX36 qkv. The chain case still sent bf16 rows: k/v rows 0..P-1 were bad, later cases read them and gave NaN (22 FAIL).
 - Fix: the chain packs qkv with `mxint8_ref::round_mx36`, the check uses the rounded values. 24 PASS (verified 2026-11-28, HW run). Lesson: run `tools/run_all_tests.sh` after an interface change of a producer op.
+
+## 2026-11-30: sequence, kernel, and asm optimization
+
+- Host sequence (`attn_fused_mxint8_seq.hpp`, `attn_fused_seq.hpp`): uses `std_ops::BdBatch` to start headers on all active columns first, push `SHIM_BD_KV` as soon as `LEN_LOCK` arrives, and overlap `SHIM_BD_ROW` / `SHIM_BD_OUT` / `RTP_LOCK` setup with KV streaming. Cuts uC 0 jobs from ~67 to 16 and ELF size by ~23 % (`256 KB` for 5 kernels) (verified 2026-11-30, HW run).
+- `rerun` stays `false`: both designs use once-per-reset header BDs (`loop_from=2`), and in engine decode every layer switches PDI (`mvm -> attn_fused -> mvm`).
+- `attn_fused_mx` kernel and asm (`gen_qk_asm.py`, `gen_fv_asm.py`, `attn_core_mx.hpp`, `attn_fused_mx.cc`):
+  - `qk_half` fuses the E/O `vshuffle` (`#0x18`, `#0x19`) + `vadd.f` + `vst` directly to `sc`, removing the 4 KB `eo` stack bounce buffer.
+  - `fv_tile` takes `const float *c` (`nullptr` on block 0) and stores or `vmac.f`-accumulates directly into `y`, removing the 2 KB `t` stack bounce buffer; `STACK_BYTES` is 4096.
+  - `make_eye_mx` uses 64-byte vector stores; `copy_row_mx` splits the two 132 B halves; `quant_qmx` and `quant_kv_rows` use one FIFO state each; `repack_rows` uses 32-bit word shifts (`repack_half132`, bit-exact); `norm_rope` interleaves 4 heads in the sum-of-squares loop (also in `attn_fused_s.cc`).
+- Results (100 % bit-exact output hashes; `make test` and `make test_flags` PASS on `mxint8` and `bf16`, verified 2026-11-30, HW run):
+  - `mxint8`: PM `15,532 -> 14,888 B` (`1,240 B` free); warm median (`--chain 0`, 5 x 100 calls): pos 0 `25.1 -> 23.4 us`, pos 64 `26.8 -> 25.2 us`, pos 512 `31.2 -> 29.7 us`, pos 1024 `34.7 -> 32.9 us`, pos 4096 `62.9 -> 59.7 us` (default `--chain 1`: pos 63 `26.9 -> 23.4 us`, pos 319 `28.3 -> 24.4 us`).
+  - `bf16`: PM `14,176 B` (`1,952 B` free); warm median: pos 0 `23.8 -> 21.7 us`, pos 64 `24.7 -> 24.0 us`, pos 2048 `54.9 -> 52.6 us`, pos 4096 `87.5 -> 84.0 us`, pos 8192 `152.4 -> 144.9 us`.

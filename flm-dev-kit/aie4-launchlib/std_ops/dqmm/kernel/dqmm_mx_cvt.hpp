@@ -12,7 +12,7 @@
 
 constexpr float PICK_SCALE = 0x1p120f;
 
-// The GLU tail (kernel/asm/glu_asm.s, gen_glu_asm.py): h = bf16(bf16(silu(g)) u) per row, the row is [h36][h36].
+// The GLU tail (kernel/asm/glu_asm.s, gen_glu_asm.py): h = bf16(bf16(silu(g)) u) per row, the row is [h36] (36 B).
 // The sigmoid: e = 2^(-|g| log2 e), r = 1 / (1 + e) by one Newton step from the guess 24/17 - 8/17 (1 + e).
 // tbl [4][32]: 24/17, 2.0, 1.0, -0.0. Rows: a multiple of 4, at least 12.
 struct GluTbl {
@@ -27,6 +27,8 @@ constexpr GluTbl glu_tbl() {
 alignas(128) constexpr GluTbl GLU_TBL = glu_tbl();
 extern "C" void mx_glu(const float *acc, const float *tbl, int8_t *y, int rows);
 extern "C" void mx_glus(bf16 *y, const float *tbl, int rows);
+extern "C" void mx_plain(const float *acc, int8_t *y, int rows);
+extern "C" void mx_rows_asm(bf16 *y, int rows);
 
 
 extern "C" void mx_cvt(uint8 *W, const uint8 *qs, const bf16 *a2, const float *c2);
@@ -35,7 +37,7 @@ extern "C" void mx_cvt(uint8 *W, const uint8 *qs, const bf16 *a2, const float *c
 extern "C" void mx_scales(const uint8 *qw, bf16 *a2, float *c2, const bf16 *pick, uint8 *spill);
 
 // a2 + 7 and c2 + 6 are the start pointers that gen_cvt_asm.py expects (its address schedule).
-inline void convert_chunk(uint8 *restrict W, const uint8 *restrict qw, uint8 *restrict scale, const bf16 *restrict pick) {
+inline __attribute__((always_inline)) void convert_chunk(uint8 *restrict W, const uint8 *restrict qw, uint8 *restrict scale, const bf16 *restrict pick) {
   bf16 *a2 = (bf16 *)scale;
   float *c2 = (float *)(scale + Q4_GROUPS * N_TILE * 2);
   mx_scales(qw, a2, c2, pick, W);

@@ -74,7 +74,7 @@ RTP_FILL_BITS, RTP_LB_SHIFT, RTP_GLU_SHIFT, RTP_KC_SHIFT, RTP_YBF_SHIFT = 4, 4, 
 
 def make_numbers(config):
     n = Numbers(PROGRAM, "dqmm_mxint8/iron/dqmm_mxs_design.py")
-    n.load_config(config, CONFIG)
+    n.load_config(config, CONFIG, optional={"AB_K": (int, 2048, "K of dqmm_ab_mx (optional, default 2048).")})
     n.add("PROGRAM", PROGRAM, "The name of this program in the package.")
     if n.K_PAD % 512 or n.X_K <= 0 or n.X_K % n.K_PAD:
         sys.exit(f"{config}: K_PAD {n.K_PAD} must be a multiple of 512 and X_K {n.X_K} a positive multiple of it")
@@ -186,12 +186,16 @@ def design(n):
 
     def core_tile(ct, c, r, panel, zero_int32, make_pick):
         tag = f"{c}_{r}"
-        w = [buffer(ct, w_ty, name=f"dqmxs_w{i}_{tag}") for i in range(2)]
-        o = [buffer(ct, w_ty, name=f"dqmxs_o{i}_{tag}") for i in range(2)]
-        qx = [buffer(ct, qx_ty, name=f"dqmxs_qx{i}_{tag}") for i in range(2)]
-        y = buffer(ct, y_ty, name=f"dqmxs_y_{tag}")
-        scale = buffer(ct, scale_ty, name=f"dqmxs_scale_{tag}")
-        pick = buffer(ct, pick_ty, name=f"dqmxs_pick_{tag}")
+        # Explicit 4-bank L1 layout: w0/pick Bank 0, w1/scale Bank 1, qx0 Bank 2, qx1/y Bank 3; o0/o1 Phase-1 only
+        pick = buffer(ct, pick_ty, name=f"dqmxs_pick_{tag}", address=4608)
+        w = [buffer(ct, w_ty, name=f"dqmxs_w0_{tag}", address=6656),
+             buffer(ct, w_ty, name=f"dqmxs_w1_{tag}", address=43520)]
+        o = [buffer(ct, w_ty, name=f"dqmxs_o0_{tag}", address=25088),
+             buffer(ct, w_ty, name=f"dqmxs_o1_{tag}", address=83968)]
+        scale = buffer(ct, scale_ty, name=f"dqmxs_scale_{tag}", address=61952)
+        qx = [buffer(ct, qx_ty, name=f"dqmxs_qx0_{tag}", address=65536),
+              buffer(ct, qx_ty, name=f"dqmxs_qx1_{tag}", address=102400)]
+        y = buffer(ct, y_ty, name=f"dqmxs_y_{tag}", address=120832)
         pp = buffer(ct, pp_ty, name=f"dqmxs_pp_{tag}")
         rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, r))
         qx_prod = lock(ct, lock_id=LOCK_QX_PROD, init=2)

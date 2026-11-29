@@ -170,8 +170,8 @@ def make_numbers(config):
     # Array
     # 3 columns: the launch library loads the next program (attn_prefill: 3 columns) on the packet routes of this one.
     n.add("COLS", 3, "Columns of the design.")
-    # With one uC, a 3rd column was slower at each L (L 4095: 830 -> 866 us; L 64: 25.7 -> 27.1 us; 2026-11-18)
-    n.add("RUN_COLS", 2, "Columns that a launch of more than ONE_COL_ROWS rows uses (host/qk_norm_rope_mxint8_seq.hpp).")
+    # Above TWO_COL_ROWS, 3 columns beat 2 columns (L 256: 64.8 -> 54.3 us; L 4096: 803.6 -> 612.9 us)
+    n.add("RUN_COLS", 3, "Columns that a launch of more than TWO_COL_ROWS rows uses (host/qk_norm_rope_mxint8_seq.hpp).")
     n.add("CORES", 4, "Cores in a column.")
     n.add("Q_CORES", 3, "Cores of a column that do q rows: 0 .. Q_CORES - 1.")
     n.add("K_CORE", 3, "The core of a column that does the k and v rows.")
@@ -221,6 +221,7 @@ def make_numbers(config):
           "This is a BD field, not a limit on L: the host sequence runs a longer call in passes.")
     # L 16: 17.5 us on 1 column, 19.3 on 2; L 24: 19.3 / 20.1; L 32: 21.5 / 21.4 (2026-11-18, single uC)
     n.add("ONE_COL_ROWS", 24, "A launch of up to this many rows runs on column 0 only (host/qk_norm_rope_mxint8_seq.hpp).")
+    n.add("TWO_COL_ROWS", 64, "A launch of ONE_COL_ROWS + 1 .. TWO_COL_ROWS rows runs on 2 columns (L 37: 25.0 vs 28.4 us).")
     # BDW buffer of a k core (int32): the pos-dependent BD words 0, 1 of its column
     n.add("BDW_IDX_ROPE", 0, "Index in the BDW words: the rope rows.")
     n.add("BDW_IDX_OUT", 2, "Index in the BDW words: output i (K heads, then V heads) at BDW_IDX_OUT + 2 i.")
@@ -283,7 +284,7 @@ def design(n, trace_size=0):
     MT_MM2S_AUX0 = 5           # q_norm and rope rows to core r: MT_MM2S_AUX0 + r
     MT_MM2S_OUT = 4            # q output to the shim
 
-    def q_core(ct, c, r, qr_q, zero_int32):
+    def q_core(ct, c, r, qr_q, init_fn):
         """q core r of column c: its q rows (all heads of a row) a launch."""
         tag = f"{c}_{r}"
         qa = [buffer(ct, q_ty, name=f"qr_q{i}_{tag}") for i in range(n.Q_SLOTS)]
@@ -302,9 +303,9 @@ def design(n, trace_size=0):
 
         @core(ct, stack_size=2048)
         def _():
-            zero_int32(pp, n.PP_LEN)  # one time: the BD chains start at slot 0
+            init_fn(pp, n.PP_LEN, idm)  # one time: pp = 0 and stage E = 127 MX identity
             for _ in range_(sys.maxsize):  # one iteration a launch: the kernel waits for its header
-                qr_q(*qa, *qm, w, *ro, idm, rtp, pp, constant(r),
+                qr_q(*qa, *qm, w, *ro, rtp, pp, constant(r),
                      *[constant(CORE_LOCK_BASE + i) for i in (LOCK_K_FULL, LOCK_Q_FREE, LOCK_ROPE_FREE, LOCK_ROPE_FULL,
                                                               LOCK_QM_FREE, LOCK_QM_FULL)])
 
@@ -317,7 +318,7 @@ def design(n, trace_size=0):
                 Chain(DMAChannelDir.MM2S, CT_MM2S_OUT, [Bd(b, qm_full, qm_free) for b in qm]),
             ])
 
-    def k_core(ct, c, qr_kv, zero_int32):
+    def k_core(ct, c, qr_kv, init_fn):
         """The k core of column c: its k rows and v rows a launch."""
         tag = f"{c}_{n.K_CORE}"
         ka = buffer(ct, kring_ty, name=f"qr_k_{tag}")      # K_SLOTS rows, one BD a row
@@ -335,9 +336,9 @@ def design(n, trace_size=0):
 
         @core(ct, stack_size=2048)
         def _():
-            zero_int32(pp, n.PP_LEN)  # one time: the BD chains start at slot 0
+            init_fn(pp, n.PP_LEN, idm)  # one time: pp = 0 and stage E = 127 MX identity
             for _ in range_(sys.maxsize):  # one iteration a launch: the kernel waits for its header
-                qr_kv(ka, w, ro, idm, rtp, bdw, pp,
+                qr_kv(ka, w, ro, rtp, bdw, pp,
                       *[constant(CORE_LOCK_BASE + i)
                         for i in (LOCK_K_FULL, LOCK_K_FREE, LOCK_ROPE_FREE, LOCK_ROPE_FULL, LOCK_BDW)])
 
@@ -393,10 +394,10 @@ def design(n, trace_size=0):
     @device(AIEDevice.npu3)
     def _():
         qr_q = external_func("qr_q", inputs=[q_ty] * n.Q_SLOTS + [qm_ty] * n.QM_SLOTS + [h_ty] + [r_ty] * n.ROPE_SLOTS +
-                             [idm_ty, rtp_ty, pp_ty] + [np.int32] * 7, link_with="qk_norm_rope_mx.o")
-        qr_kv = external_func("qr_kv", inputs=[kring_ty, h_ty, rring_ty, idm_ty, rtp_ty, bdw_ty, pp_ty] + [np.int32] * 5,
+                             [rtp_ty, pp_ty] + [np.int32] * 7, link_with="qk_norm_rope_mx.o")
+        qr_kv = external_func("qr_kv", inputs=[kring_ty, h_ty, rring_ty, rtp_ty, bdw_ty, pp_ty] + [np.int32] * 5,
                               link_with="qk_norm_rope_mx.o")
-        zero_int32 = external_func("zero_int32", inputs=[pp_ty, np.int32], link_with="qk_norm_rope_mx.o")
+        init_fn = external_func("qk_norm_rope_mx_init", inputs=[pp_ty, np.int32, idm_ty], link_with="qk_norm_rope_mx.o")
 
         shims = [tile(c, 0) for c in range(n.COLS)]
         mems = [tile(c, 1) for c in range(n.COLS)]
@@ -419,8 +420,8 @@ def design(n, trace_size=0):
 
         for c in range(n.COLS):
             for r in range(n.Q_CORES):
-                q_core(cores[c][r], c, r, qr_q, zero_int32)
-            k_core(cores[c][n.K_CORE], c, qr_kv, zero_int32)
+                q_core(cores[c][r], c, r, qr_q, init_fn)
+            k_core(cores[c][n.K_CORE], c, qr_kv, init_fn)
             mem_tile(mems[c], c)
 
             shim, mt, kc = shims[c], mems[c], cores[c][n.K_CORE]

@@ -6,8 +6,14 @@
 qk_half:
 	mov	r26, r8
 	mov	r27, r9
+	mov	r28, r10
+	mov	r29, r11
+	mov	r30, r12
 	movx	r8, #0x309
 	movx	r9, #0x308
+	movx	r10, #0x18
+	movx	r11, #0x19
+	movx	r12, #0x0
 	movxm	m1, #8448
 	movxm	m2, #1152
 	mov	p5, p0
@@ -129,43 +135,88 @@ qk_half:
 	nop
 	nop
 	nop
-	vst	cmah0, [p2, #0x80]
-	vst	cmal0, [p2], #0x100
-	vst	cmah1, [p2, #0x80]
-	vst	cmal1, [p2], #0x100
-	vst	cmah2, [p2, #0x80]
-	vst	cmal2, [p2], #0x100
-	vst	cmah3, [p2, #0x80]
-	vst	cmal3, [p2], #0x100
-	vst	cmah4, [p2, #0x80]
-	vst	cmal4, [p2], #0x100
-	vst	cmah5, [p2, #0x80]
-	vst	cmal5, [p2], #0x100
-	vst	cmah6, [p2, #0x80]
-	vst	cmal6, [p2], #0x100
-	vst	cmah7, [p2, #0x80]
-	vst	cmal7, [p2], #0x100
-	vst	cmah8, [p2, #0x80]
-	vst	cmal8, [p2], #0x100
-	vst	cmah9, [p2, #0x80]
-	vst	cmal9, [p2], #0x100
-	vst	cmah10, [p2, #0x80]
-	vst	cmal10, [p2], #0x100
-	vst	cmah11, [p2, #0x80]
-	vst	cmal11, [p2], #0x100
-	vst	cmah12, [p2, #0x80]
-	vst	cmal12, [p2], #0x100
-	vst	cmah13, [p2, #0x80]
-	vst	cmal13, [p2], #0x100
-	vst	cmah14, [p2, #0x80]
-	vst	cmal14, [p2], #0x100
-	vst	cmah15, [p2, #0x80]
-	vst	cmal15, [p2], #0x100
+	nop
+	vmov	y0, cmal0
+	vmov	y1, cmah0
+	vmov	y2, cmal1
+	vmov	y3, cmah1
+	vshuffle	x8, x0, x1, r10
+	vshuffle	x9, x2, x3, r10
+	vshuffle	x10, x4, x5, r11
+	vshuffle	x11, x6, x7, r11
+	vmov	y0, cmal2
+	vmov	y1, cmah2
+	vadd.f	y4, y4, y5, r12 ; vmov	y2, cmal3
+	vmov	y3, cmah3
+	vshuffle	x12, x0, x1, r10
+	vshuffle	x13, x2, x3, r10
+	vshuffle	x14, x4, x5, r11
+	vst	y4, [p2], #0x100 ; vshuffle	x15, x6, x7, r11
+	vmov	y0, cmal4
+	vmov	y1, cmah4
+	vadd.f	y6, y6, y7, r12 ; vmov	y2, cmal5
+	vmov	y3, cmah5
+	vshuffle	x8, x0, x1, r10
+	vshuffle	x9, x2, x3, r10
+	vshuffle	x10, x4, x5, r11
+	vst	y6, [p2], #0x100 ; vshuffle	x11, x6, x7, r11
+	vmov	y0, cmal6
+	vmov	y1, cmah6
+	vadd.f	y4, y4, y5, r12 ; vmov	y2, cmal7
+	vmov	y3, cmah7
+	vshuffle	x12, x0, x1, r10
+	vshuffle	x13, x2, x3, r10
+	vshuffle	x14, x4, x5, r11
+	vst	y4, [p2], #0x100 ; vshuffle	x15, x6, x7, r11
+	vmov	y0, cmal8
+	vmov	y1, cmah8
+	vadd.f	y6, y6, y7, r12 ; vmov	y2, cmal9
+	vmov	y3, cmah9
+	vshuffle	x8, x0, x1, r10
+	vshuffle	x9, x2, x3, r10
+	vshuffle	x10, x4, x5, r11
+	vst	y6, [p2], #0x100 ; vshuffle	x11, x6, x7, r11
+	vmov	y0, cmal10
+	vmov	y1, cmah10
+	vadd.f	y4, y4, y5, r12 ; vmov	y2, cmal11
+	vmov	y3, cmah11
+	vshuffle	x12, x0, x1, r10
+	vshuffle	x13, x2, x3, r10
+	vshuffle	x14, x4, x5, r11
+	vst	y4, [p2], #0x100 ; vshuffle	x15, x6, x7, r11
+	vmov	y0, cmal12
+	vmov	y1, cmah12
+	vadd.f	y6, y6, y7, r12 ; vmov	y2, cmal13
+	vmov	y3, cmah13
+	vshuffle	x8, x0, x1, r10
+	vshuffle	x9, x2, x3, r10
+	vshuffle	x10, x4, x5, r11
+	vst	y6, [p2], #0x100 ; vshuffle	x11, x6, x7, r11
+	vmov	y0, cmal14
+	vmov	y1, cmah14
+	vadd.f	y4, y4, y5, r12 ; vmov	y2, cmal15
+	vmov	y3, cmah15
+	vshuffle	x12, x0, x1, r10
+	vshuffle	x13, x2, x3, r10
+	vshuffle	x14, x4, x5, r11
+	vst	y4, [p2], #0x100 ; vshuffle	x15, x6, x7, r11
+	nop
+	nop
+	vadd.f	y6, y6, y7, r12
+	nop
+	nop
+	nop
+	nop
+	vst	y6, [p2], #0x100
+	nop
 	ret	lr
 	mov	r8, r26
 	mov	r9, r27
-	nop
-	nop
-	nop
+	mov	r10, r28
+	mov	r11, r29
+	mov	r12, r30
 .Lqk_half_end:
 	.size	qk_half, .Lqk_half_end-qk_half
+	.section	.stack_sizes,"o",@progbits,.text.qk_half
+	.long	qk_half
+	.byte	0

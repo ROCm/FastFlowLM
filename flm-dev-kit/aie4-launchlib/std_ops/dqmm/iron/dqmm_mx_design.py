@@ -62,7 +62,7 @@ LOCK_X_PROD, LOCK_X_CONS, LOCK_Q_PROD, LOCK_Q_CONS, LOCK_Y_PROD, LOCK_Y_CONS, LO
 
 def make_numbers(config):
     n = Numbers("dqmm_mx", "dqmm_mxint8/iron/dqmm_mx_design.py")
-    n.load_config(config, CONFIG)
+    n.load_config(config, CONFIG, optional={"AB_K": (int, 2048, "K of dqmm_ab_mx (optional, default 2048).")})
     n.add("PROGRAM", "dqmm_mx", "The name of this program in the package.")
     if n.K_PAD % 512 or n.X_K <= 0 or n.X_K % n.K_PAD:
         sys.exit(f"{config}: K_PAD {n.K_PAD} must be a multiple of 512 and X_K {n.X_K} a positive multiple of it")
@@ -109,7 +109,7 @@ def make_numbers(config):
     n.add("MT_S2MM_Y0", MT_S2MM_Y0, "Mem tile S2MM channel of y of core 0 (core r: + r).")
     n.add("MT_MM2S_X", MT_MM2S_X, "Mem tile MM2S channel of x.")
     n.add("MT_MM2S_Y", MT_MM2S_Y, "Mem tile MM2S channel of y.")
-    n.add("X_REPLAYS", 2, "Most rounds of an item: the mem tile sends an x fill up to this many times (the call picks 1 or 2).")
+    n.add("X_REPLAYS", 8, "Most rounds of an item: the mem tile sends an x fill up to this many times (the call picks 1..8).")
     n.add("COLS", 3, "Columns of the design.")
     n.add("ROWS", 4, "Cores in a column.")
     n.add("MT_Y_BF16_BD0", 2 * n.ROWS, "Mem tile MM2S y BD of core 0 in a bf16-y call (BD MT_Y_BF16_BD0 + j: core j / 2).")
@@ -142,7 +142,8 @@ def design(n, trace_size=0):
     pp_ty = vector(n.PP_LEN, np.int32)
     x_row = n.X_K * n.MX_BLOCK_BYTES // n.MX_BLOCK // 4  # int32 of a row of x in DDR and in the mem tile
     x_l2_ty = vector(n.X_ROWS * x_row, np.int32)
-    R, MT = n.X_REPLAYS, n.M_TILES
+    R = min(n.X_REPLAYS, n.TRACE_N // n.ROUND_COLS) if trace_size else n.X_REPLAYS
+    MT = n.M_TILES
 
     def core_tile(ct, c, r, panel, zero_int32, make_pick):
         tag = f"{c}_{r}"
@@ -219,9 +220,10 @@ def design(n, trace_size=0):
                    for r in rows]
         # y: BD j = core j / 2, tile j % 2 (8 BDs); the call sets the next-BD fields for 1 or 2 M tiles
         y_bds = []
+        tr_yw = n.M * (n.Y_ROW_WORDS // 2 if n.TRACE_GLU else n.Y_ROW_WORDS) if trace_size else yw
         for j in ([0, 2, 4, 6, 1, 3, 5, 7] if trace_size else range(2 * n.ROWS)):  # trace: the 1 M tile order
             r, t = divmod(j, 2)
-            y_bds.append(Bd(y_l2[r], y_ready[r], y_free[r], offset=t * yw, length=yw))
+            y_bds.append(Bd(y_l2[r], y_ready[r], y_free[r], offset=t * yw, length=tr_yw))
         # bf16 y: BD MT_Y_BF16_BD0 + j = core j / 2, the 2 halves (slots 0, 1) of one tile; the call sets the next-BD fields
         # trace: no bf16 BDs (no host write sets the next-BD fields: the MX36 ring would run into them)
         hw = n.HALF_Y_BF16_WORDS
@@ -287,7 +289,7 @@ def design(n, trace_size=0):
         # y_row: y words of a row; GLU: a trace row is 2 y_row (the dqmm_mxint8::jobs BD writes [h36][h36] to one place with
         # a stride 0, which the Python npu_dma_memcpy_nd refuses: the 2nd half goes to the 2nd y_row, host/trace_dqmm_mxint8.cpp)
         y_row, round_w = N // n.N_TILE * half_out, n.ROWS * kc * cw
-        x_job, y_pitch = n.M * tr_xr, y_row * (2 if glu else 1)
+        x_job, y_pitch = n.M * tr_xr, y_row
         w_job = rounds * round_w
         work = [(j, min(r, rounds - R)) for j in range(J) for r in range(0, rounds, R)]
         panels = [R * len(work[c::n.COLS]) for c in range(n.COLS)]
@@ -317,10 +319,7 @@ def design(n, trace_size=0):
                 npu_dma_memcpy_nd(metadata=f"dqmx_shim_w_{c}", bd_id=bd + 1, mem=w, offsets=[0, 0, 0, j * w_job + rnd * round_w],
                                   sizes=[R, kc, n.ROWS, cw], strides=[round_w, cw, kc * cw, 1])
                 y0 = j * n.M * y_pitch + rnd * n.ROWS * half_out
-                if glu:  # the core row is [h36][h36]
-                    sizes, strides = [R * n.ROWS, n.M, 2, half_out], [half_out, y_pitch, y_row, 1]
-                else:
-                    sizes, strides = [1, R * n.ROWS, n.M, half_out], [0, half_out, y_row, 1]
+                sizes, strides = [1, R * n.ROWS, n.M, half_out], [0, half_out, y_row, 1]
                 npu_dma_memcpy_nd(metadata=f"dqmx_shim_y_{c}", bd_id=bd + 2, mem=y, offsets=[0, 0, 0, y0],
                                   sizes=sizes, strides=strides, issue_token=True)
             for c in range(n.COLS):

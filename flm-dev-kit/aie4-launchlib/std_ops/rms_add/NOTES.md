@@ -303,3 +303,23 @@ make -C rms_add/mxint8 trace     # build/trace/rms_add_mxint8/summary.txt, funcs
 ```
 
 Core ELF `.text` 2400 B (limit 16128). No asm. L1 y buffer 2304 B at D 2048.
+
+## 10. 2026-11-28: separate `(y, h)` Binds, `out_h = "none"`, and `r = "mx36"`
+
+- `host/rms_add_seq.hpp` and `host/rms_add_mxint8_seq.hpp` add 6-argument `metadata(L, x, r, w, y, h)` and
+  `sequence(seq, L, x, r, w, y, h)`. The 5-argument `metadata(L, x, r, w, yh)` and `sequence` delegate to `y = yh` and
+  `h = yh.at(L * D * 2)` (or `Bind{}` when `FMT_OUT_H == FMT_NONE`), removing the `[y MX36 | dead hole | h bf16]` hazard.
+- `[io] out_h = "none"` (`WRITE_H = 0`) in both `bf16` and `mxint8` designs omits `MT_MM2S_OUT_H`, `SHIM_S2MM_OUT_H`,
+  and core `h` writes/puts. Warm median (`D = 2048`, 1 cold + 20 reruns, verified 2026-11-28, HW run):
+  - `bf16`: `L = 2048` 310.5 -> 221.5 us (113.6 GB/s); `L = 4096` 625.2 -> 449.3 us.
+  - `mxint8` (`r = "bf16"`): `L = 2048` 288.6 -> 194.6 us (110.5 GB/s); `L = 4096` 549.6 -> 384.4 us.
+- `[io] r = "mx36"` in `mxint8` (`FMT_R == FMT_MX36`) streams `r` as `D / 32 * 36` B/row and dequantizes `r` on the core
+  with an identity 64x64 MX MMAC (`rms_add_mxint8_init`, `rms_add_mxint8_rmx_row`), matching `bf16(fp32(x) + dequant_mx36(r))`
+  bit for bit (`h` off = 0, cos = 1.0; verified 2026-11-28, HW run).
+  Warm median (`D = 2048`, HW run): `r = "mx36", out_h = "bf16"` gives `L = 2048` 256.5 us, `L = 4096` 483.6 us (108.4 GB/s);
+  `r = "mx36", out_h = "none"` gives `L = 2048` 182.5 us, `L = 4096` 330.9 us (107.7 GB/s); PM 2976 B.
+  `make test_io` tests all four non-default `[io]` builds (`rms_noh`, `rms_post_mx`, `rms_noh_mx`, `rms_post_noh_mx`).
+- Co-review fix (2026-11-28, verified on HW at `D = 384` and `D = 2048`): `finish_norm` in `kernel/rms_add_mxint8.cc`
+  replaced the `v4int32` tail loop (`@llvm.aie4.put.ms.v4` is not selectable on AIE4) and missing `TLAST` with
+  `if constexpr (nw == 0)` (`v16int32` beats ending with `TLAST = 1`) and `nw > 0` (`int32_t` words ending with
+  `put_ms(qy[nw - 1], 1)` so `MT_S2MM_Y` flushes partial 64 B beats at `D % 512 != 0`).

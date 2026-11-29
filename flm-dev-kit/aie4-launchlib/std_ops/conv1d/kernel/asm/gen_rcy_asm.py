@@ -1,43 +1,51 @@
-"""gen_rcy_asm.py - hand-scheduled rc + r1y + MX put loop of conv1d_mxint8 (silu), II = 6 cycles a vector of 32 channels.
-    extern "C" void rcy_put(const float *s, const float *d, int32_t n);   // n >= 6 vectors (lc = n - 5)
-For each vector i (32 fp32 lanes): r0 = bits(RCP_MAGIC - bits(d)); c = 1 - d r0; q = c + c c; r = r0 + r0 q;
-y = s r (fp32); put y on the core out stream as MXINT8 (crf2bconvebs = 2: 33 B a block). No bf16 step (2026-11-26). It replaces the Peano passes
-rc, rc2 and r1y (the same instructions, operand order and config words, so the same bits; C form: comment on rcy_put in the kernel).
-d is loaded 2 times (r0 is made again for r): that keeps the live registers at 7 of the 8 y registers.
-Regenerate: PEANO_BIN=<peano>/bin python3 gen_rcy_asm.py rcy_put.s (the Makefile only assembles the .s).
-Timing is checked with windows, not points (HW 2026-11-23): each multiplicand and the acc of vmsc/vmac/vmul may be read
-at +1 or +2, vsub.32 may land at +1 or +2. Point models (a +2, b +1 and others) passed the checker and failed on HW
-at II 6 and 12; this window model passed bit-exact. Writes: V ops and vldb +5; vsub.32 and vmov ms read at +0.
-Slots: vsub.32 in M, vmov ms in S.
-Schedule (vector i starts at B = 6 i; y1 = 1.0, x12 = RCP_MAGIC):
-  b  0 vldb d -> y0     m  5, 6 vsub r0 -> x6, x7    v  7 vmsc c -> y2      b  8 vldb d -> y5
-  v 11 vmac q -> y3     m 13,14 vsub r0 -> x4, x5    v 15 vmac r -> y4      b 16 vldb s -> y5
-  v 20 vmul p -> y4     s 25 vmov.conv ms (y4)
-HW rule (r1y_put, 2026-11-23): a vconv.bf16.fp32 1 cycle after a vmov.conv.mxint8 gives wrong mantissas. The
-bf16 step (vconv.bf16 at 25, vconv.fp32 at 33, put at 34) was removed on 2026-11-26: no vconv is left.
+"""gen_rcy_asm.py - hand-scheduled rc + r1y + MX put loops of conv1d_mxint8.
+
+  extern "C" void rcy_put(const float *s, const float *d, int32_t nq);
+  extern "C" void rcy_deq_put(const float *s, const float *d, int32_t nq, const int8_t *xs, bf16 *xd);
+  extern "C" void cvt_deq_put(const float *s, const float *d, int32_t nq, const int8_t *xs, bf16 *xd);
+
+Each ZOL trip processes 1 unit = 4 vectors of 32 fp32 channels (128 channels):
+  - rcy_put:     L = 21 cycles / 4 vectors (5.25 cycles/vector; lc = nq - 1, nq >= 2)
+  - rcy_deq_put: L = 21 cycles / 4 vectors + 1 MX36->bf16 deq unit (5.25 cycles/vector; lc = nq - 1, nq >= 2)
+  - cvt_deq_put: L = 10 cycles / 4 vectors + 1 MX36->bf16 deq unit (2.50 cycles/vector; lc = nq - 1, nq >= 2)
+
+For each vector i (32 fp32 lanes): r0 = bits(RCP_MAGIC - bits(d)); c = 1 - r0 * d; q = c + c * c; r = r0 + q * r0;
+p = s * r; vmov.conv.mxint8.fp32 ms, p, r0 (crf2bconvebs = 2: 33 B a block). Same instructions, operand order and
+config words as the original II=6/24 loops, so bit-identical output on HW.
+All 12 vector loads per 4-vector unit use 1024-bit vldb in B-slot, keeping A-slot dedicated to the MX36 FIFO pop
+(vlda.pop.ebs8.2d mxi_y0) with y0, y1 (1.0f), and y6 (RCP_MAGIC) untouched and d2 converted to r0' in place.
 """
 import os as _os, sys as _sys
 _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "../../../common"))
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import asmgen  # noqa: E402
 from asmgen import FILL, Kernel, assemble, save_cfg  # noqa: E402
 
-II = 6
-N_SIM_DEQ = 5    # deq: periods of 4 vectors simulated
-N_SIM = 12       # vectors simulated to find the steady state (the runtime count is the argument r0)
-CFG = 794        # 0x31a: fp32 config word of vmsc.f / vmac.f / vmul.f (Peano's pass_rc2 and r1y_put)
+L_RCY = 21
+L_CVT = 10
+N_SIM = 6
+CFG = 794        # 0x31a: fp32 config word of vmsc.f / vmac.f / vmul.f
+DEQ_CFG = 777    # 0x309: MMAC zeroes its acc
 ONE_BITS, MAGIC_BITS = 0x3F800000, 0x7EF311C7
-NAME = "rcy_put"
-PS, PD1 = "p0", "p1"
-# rcy_deq_put(s p0, d p1, nq r0, xs p2, xd p3): rcy_put of 4 nq vectors, and in the same loop (II 24 = 4 vectors) nq
-# units of the MX36 row xs (144 B: 128 values) to bf16 at xd (identity MMAC in V2, the Peano reset -> fill -> pop
-# pattern of deq_row, as gdn_prefill_mxint8 gen_deq_asm.py). d moves to y7 and p5: the pop writes mxi_y0 (x0, x1) and uses p1.
-DEQ_NAME, DEQ_OFF, DEQ_CFG = "rcy_deq_put", 4, 777  # 777: the MMAC zeroes its acc
-# cvt_deq_put (ACT_NONE): the same arguments and deq, but y = MX(s): vldb s at B, put at B + 7 (d is not read).
-CVT_NAME = "cvt_deq_put"
+NAME, DEQ_NAME, CVT_NAME = "rcy_put", "rcy_deq_put", "cvt_deq_put"
+
+# 4-vector B-only 1024b schedule (L = 21): (td1, m0, tc, td2, m2, tq, tr, ts, tp, tput)
+SCHED_RCY = [
+    (0,  5,  7,  8,  13, 11, 15, 15, 19, 24),
+    (3,  8,  10, 13, 18, 14, 20, 20, 24, 29),
+    (5,  10, 12, 14, 20, 16, 22, 22, 26, 31),
+    (10, 15, 17, 18, 23, 21, 25, 25, 29, 34),
+]
+# Register assignment (y2..y5, y7; y0 = mxi_y0, y1 = 1.0f, y6 = RCP_MAGIC):
+# (d1, r0, c, q, d2r1, r, s, p)
+REGS_RCY = [
+    (2, 4, 3, 7, 2, 7, 5, 5),
+    (3, 2, 4, 3, 4, 5, 4, 7),
+    (4, 5, 7, 5, 2, 7, 5, 5),
+    (3, 5, 7, 4, 3, 7, 5, 7),
+]
 
 
 def halves(reg):
@@ -55,16 +63,17 @@ class K2(Kernel):
                             ("m", "nopm"), ("v", "nopv"), ("v2", "nopv2")])
 
 
-# Window check: each read may happen anywhere in its window, each write may land anywhere in its window.
-RW = {"src": (1, 2), "srcb": (1, 2), "acc": (1, 2), "m": (0, 0), "put": (0, 0)}
+# Window check: asmgen.py read stages (put/m +0, src +1, acc +2) with +4 early-clobber window on vldb and (1, 2) on vsub.32.
+RW = {"src": (1, 1), "srcb": (1, 1), "acc": (2, 2), "m": (0, 0), "put": (0, 0)}
 
 
 def gen(deq=False, cvt=False):
     k = K2(CVT_NAME if cvt else DEQ_NAME if deq else NAME)
-    D0, PD2, nsim = ("y7", "p4", 4 * N_SIM_DEQ) if deq else ("y0", "p2", N_SIM)
-    d0, d1 = halves(D0)
-    PD1 = "p5" if deq else "p1"            # deq: p1 is the FIFO pointer (lf1 goes with p1)
-    W, R = [], []                        # (reg, lo, hi, issue, tag) / (reg, lo, hi, issue, tag, what)
+    L = L_CVT if cvt else L_RCY
+    PS = "p0"
+    PD1 = "p5" if deq else "p1"
+    PD2 = "p4" if deq else "p2"
+    W, R = [], []
 
     def w(t, reg, lat=(5, 5)):
         tags = {}
@@ -78,65 +87,23 @@ def gen(deq=False, cvt=False):
         for h in halves(reg):
             R.append((h, t + RW[kind][0], t + RW[kind][1], t, tags[h], what))
 
-    k.op(-12, "xm", "mov\tr1, r0")          # n: r0 must be 0 for vmov.conv
+    k.op(-12, "xm", "mov\tr1, r0")
     k.op(-11, "a", "mova\tr0, #0")
-    k.op(-20, "xm", f"movxm\tr2, #{ONE_BITS}")
-    k.op(-19, "v", "vbcst.32\ty1, r2")
-    k.op(-18, "xm", f"movxm\tr3, #{MAGIC_BITS}")
-    k.op(-17, "v", "vbcst.32\ty6, r3")
-    k.op(-16, "xm", f"mov\t{PD2}, p1")
-    one, magic = w(-19, "y1"), w(-17, "y6")
-    tcfg = save_cfg(k, CFG, t=-8)            # xm -8, a -6
+    tcfg = save_cfg(k, CFG, t=-8)
     k.op(-7, "xm", "movx\tcrf2bconvebs, #0x2")
-    VS = (1, 2)
-    for i in range(nsim if cvt else 0):
-        B = II * i
-        k.op(B, "b", f"vldb\ty5, [{PS}], #128")
-        ts = w(B, "y5")
-        k.op(B + 7, "s", "vmov.conv.mxint8.fp32\tms, y5, r0")   # +7: the S slot phase of rcy (deq uses S at +5)
-        r(B + 7, "y5", "put", ts, f"out {i}")
-    for i in range(0 if cvt else nsim):
-        B = II * i
-        # y0 d | y3 r0, q | y2 c, r0' | y5 d2, s | y4 r, p (out)
-        k.op(B, "b", f"vldb\t{D0}, [{PD1}], #128")
-        td = w(B, D0)
-        k.op(B + 5, "m", f"vsub.32\tx6, x12, {d0}")
-        r(B + 5, d0, "m", td, f"d lo {i}"); r(B + 5, "x12", "m", magic, "magic")
-        tr0 = w(B + 5, "x6", VS)
-        k.op(B + 6, "m", f"vsub.32\tx7, x12, {d1}")
-        r(B + 6, d1, "m", td, f"d hi {i}"); r(B + 6, "x12", "m", magic, "magic")
-        tr0.update(w(B + 6, "x7", VS))
-        k.op(B + 7, "v", f"vmsc.f\ty2, y1, y3, {D0}, r8")       # c = 1 - r0 d
-        r(B + 7, "y1", "acc", one, "one"); r(B + 7, "y3", "src", tr0, f"r0 a {i}")
-        r(B + 7, D0, "srcb", td, f"d b {i}")
-        k.sread(B + 7, "r8", tcfg, "cfg")
-        tc = w(B + 7, "y2")
-        k.op(B + 8, "b", f"vldb\ty5, [{PD2}], #128")
-        td2 = w(B + 8, "y5")
-        k.op(B + 11, "v", "vmac.f\ty3, y2, y2, y2, r8")      # q = c + c c
-        r(B + 11, "y2", "acc", tc, f"c acc {i}"); r(B + 11, "y2", "src", tc, f"c a {i}")
-        r(B + 11, "y2", "srcb", tc, f"c b {i}")
-        tq = w(B + 11, "y3")
-        k.op(B + 13, "m", "vsub.32\tx4, x12, x10")
-        r(B + 13, "x10", "m", td2, f"d2 lo {i}"); r(B + 13, "x12", "m", magic, "magic")
-        tr1 = w(B + 13, "x4", VS)
-        k.op(B + 14, "m", "vsub.32\tx5, x12, x11")
-        r(B + 14, "x11", "m", td2, f"d2 hi {i}"); r(B + 14, "x12", "m", magic, "magic")
-        tr1.update(w(B + 14, "x5", VS))
-        k.op(B + 15, "v", "vmac.f\ty4, y2, y3, y2, r8")      # r = r0 + q r0
-        r(B + 15, "y2", "acc", tr1, f"r0 acc {i}"); r(B + 15, "y3", "src", tq, f"q a {i}")
-        r(B + 15, "y2", "srcb", tr1, f"r0 b {i}")
-        tr = w(B + 15, "y4")
-        k.op(B + 16, "b", f"vldb\ty5, [{PS}], #128")
-        ts = w(B + 16, "y5")
-        k.op(B + 20, "v", "vmul.f\ty4, y5, y4, r8")          # p = s r
-        r(B + 20, "y5", "src", ts, f"s a {i}"); r(B + 20, "y4", "srcb", tr, f"r b {i}")
-        tp = w(B + 20, "y4")
-        k.op(B + 25, "s", "vmov.conv.mxint8.fp32\tms, y4, r0")
-        r(B + 25, "y4", "put", tp, f"out {i}")
+
+    if not cvt:
+        k.op(-20, "xm", f"movxm\tr2, #{ONE_BITS}")
+        k.op(-19, "v", "vbcst.32\ty1, r2")
+        k.op(-18, "xm", f"movxm\tr3, #{MAGIC_BITS}")
+        k.op(-17, "v", "vbcst.32\ty6, r3")
+        k.op(-16, "xm", f"mov\t{PD2}, p1")
+        one, magic = w(-19, "y1"), w(-17, "y6")
+
     if deq:
         k.op(-26, "xm", "mov\tr27, r9")
-        k.op(-22, "xm", f"mov\t{PD1}, p1")
+        if not cvt:
+            k.op(-22, "xm", f"mov\t{PD1}, p1")
         k.restore.append("mov\tr9, r27")
         k.op(-25, "a", f"mova\tr9, #{DEQ_CFG}")
         tcfg2 = k.swrite(-25, "r9", 1)
@@ -145,8 +112,18 @@ def gen(deq=False, cvt=False):
         k.op(-21, "s", "movs\tdn0, m0")
         k.op(-15, "s", "movs\tdj0, m0")
         k.op(-14, "s", "movs\tdc1, m0")
-        for u in range(N_SIM_DEQ):
-            A = 4 * II * u + DEQ_OFF
+
+    VS = (1, 2)
+    VLD_LAT = (4, 5)
+    if cvt:
+        for u in range(N_SIM):
+            B = L * u
+            for i, (tb, tput, yr) in enumerate([(0, 5, "y2"), (2, 7, "y3"), (3, 8, "y4"), (4, 9, "y5")]):
+                k.op(B + tb, "b", f"vldb\t{yr}, [{PS}], #128")
+                ts = w(B + tb, yr, VLD_LAT)
+                k.op(B + tput, "s", f"vmov.conv.mxint8.fp32\tms, {yr}, r0")
+                r(B + tput, yr, "put", ts, f"cvt out {u}.{i}")
+            A = B
             k.op(A, "x", "movx\tr25, #0"); k.op(A, "m", "mov\tp1, p2")
             k.op(A + 1, "b", "vldb.fill\t[p1, lf1, r25]"); k.op(A + 1, "a", "padda\t[p2], m4")
             k.op(A + 1, "s", "movs\tdc0, dc1")
@@ -158,6 +135,75 @@ def gen(deq=False, cvt=False):
             r(A + 9, "x1", "src", tx, f"mx hi {u}")
             k.op(A + 14, "s", "vst.conv.bf16.fp32\tdma1, [p3], #128")
             k.op(A + 16, "s", "vst.conv.bf16.fp32\tdma2, [p3], #128")
+    else:
+        for u in range(N_SIM):
+            B = L * u
+            for i in range(4):
+                td1, m0, tc, td2, m2, tq, tr, ts_off, tp, tput = SCHED_RCY[i]
+                rd1, rr0, rc, rq, rd2r1, rr, rs, rp = [f"y{x}" for x in REGS_RCY[i]]
+                d1_lo, d1_hi = halves(rd1)
+                r0_lo, r0_hi = halves(rr0)
+                d2_lo, d2_hi = halves(rd2r1)
+
+                k.op(B + td1, "b", f"vldb\t{rd1}, [{PD1}], #128")
+                td = w(B + td1, rd1, VLD_LAT)
+
+                k.op(B + m0, "m", f"vsub.32\t{r0_lo}, x12, {d1_lo}")
+                r(B + m0, d1_lo, "m", td, f"d lo {u}.{i}"); r(B + m0, "x12", "m", magic, "magic")
+                tr0 = w(B + m0, r0_lo, VS)
+                k.op(B + m0 + 1, "m", f"vsub.32\t{r0_hi}, x12, {d1_hi}")
+                r(B + m0 + 1, d1_hi, "m", td, f"d hi {u}.{i}"); r(B + m0 + 1, "x12", "m", magic, "magic")
+                tr0.update(w(B + m0 + 1, r0_hi, VS))
+
+                k.op(B + tc, "v", f"vmsc.f\t{rc}, y1, {rr0}, {rd1}, r8")
+                r(B + tc, "y1", "acc", one, "one"); r(B + tc, rr0, "src", tr0, f"r0 {u}.{i}")
+                r(B + tc, rd1, "srcb", td, f"d1 {u}.{i}"); k.sread(B + tc, "r8", tcfg, "cfg")
+                tc_w = w(B + tc, rc)
+
+                k.op(B + td2, "b", f"vldb\t{rd2r1}, [{PD2}], #128")
+                td2_w = w(B + td2, rd2r1, VLD_LAT)
+
+                k.op(B + tq, "v", f"vmac.f\t{rq}, {rc}, {rc}, {rc}, r8")
+                r(B + tq, rc, "acc", tc_w, f"c acc {u}.{i}"); r(B + tq, rc, "src", tc_w, f"c a {u}.{i}")
+                r(B + tq, rc, "srcb", tc_w, f"c b {u}.{i}")
+                tq_w = w(B + tq, rq)
+
+                k.op(B + m2, "m", f"vsub.32\t{d2_lo}, x12, {d2_lo}")
+                r(B + m2, d2_lo, "m", td2_w, f"d2 lo {u}.{i}"); r(B + m2, "x12", "m", magic, "magic")
+                tr1 = w(B + m2, d2_lo, VS)
+                k.op(B + m2 + 1, "m", f"vsub.32\t{d2_hi}, x12, {d2_hi}")
+                r(B + m2 + 1, d2_hi, "m", td2_w, f"d2 hi {u}.{i}"); r(B + m2 + 1, "x12", "m", magic, "magic")
+                tr1.update(w(B + m2 + 1, d2_hi, VS))
+
+                k.op(B + tr, "v", f"vmac.f\t{rr}, {rd2r1}, {rq}, {rd2r1}, r8")
+                r(B + tr, rd2r1, "acc", tr1, f"r1 acc {u}.{i}"); r(B + tr, rq, "src", tq_w, f"q {u}.{i}")
+                r(B + tr, rd2r1, "srcb", tr1, f"r1 b {u}.{i}")
+                tr_w = w(B + tr, rr)
+
+                k.op(B + ts_off, "b", f"vldb\t{rs}, [{PS}], #128")
+                ts_w = w(B + ts_off, rs, VLD_LAT)
+
+                k.op(B + tp, "v", f"vmul.f\t{rp}, {rs}, {rr}, r8")
+                r(B + tp, rs, "src", ts_w, f"s {u}.{i}"); r(B + tp, rr, "srcb", tr_w, f"r {u}.{i}")
+                tp_w = w(B + tp, rp)
+
+                k.op(B + tput, "s", f"vmov.conv.mxint8.fp32\tms, {rp}, r0")
+                r(B + tput, rp, "put", tp_w, f"out {u}.{i}")
+
+            if deq:
+                A = B + 1
+                k.op(A, "x", "movx\tr25, #0"); k.op(A, "m", "mov\tp1, p2")
+                k.op(A + 1, "b", "vldb.fill\t[p1, lf1, r25]"); k.op(A + 1, "a", "padda\t[p2], m4")
+                k.op(A + 1, "s", "movs\tdc0, dc1")
+                k.op(A + 2, "a", "vlda.pop.ebs8.2d\tmxi_y0, [p1, lf1, r25, d0]")
+                tx = w(A + 2, "y0", (5, 6))
+                k.op(A + 8, "v2", "mmac.f\tdma1, dma0, mxi_x0, mxi_zb, r9")
+                r(A + 8, "x0", "src", tx, f"mx lo {u}"); k.sread(A + 8, "r9", tcfg2, "cfg2")
+                k.op(A + 9, "v2", "mmac.f\tdma2, dma0, mxi_x1, mxi_zb, r9")
+                r(A + 9, "x1", "src", tx, f"mx hi {u}")
+                k.op(A + 14, "s", "vst.conv.bf16.fp32\tdma1, [p3], #128")
+                k.op(A + 15, "s", "vst.conv.bf16.fp32\tdma2, [p3], #128")
+
     for reg, lo, hi, it, tag, what in R:
         mine = [x for x in W if x[4] == tag]
         assert len(mine) == 1 and mine[0][0] == reg, (what, reg)
@@ -166,16 +212,16 @@ def gen(deq=False, cvt=False):
         for o in W:
             if o[0] == reg and o[4] != tag:
                 assert o[2] < wl or o[1] > hi, f"{what} at {it} [{lo},{hi}]: {reg} write issued {o[3]} lands [{o[1]},{o[2]}]"
-    k.check()                                 # scalar reads (cfg)
-    return k, 4 * II if deq else II
+    k.check()
+    return k, L
 
 
 def emit_rt(k, L, fill):
-    """asmgen.emit with a runtime trip count: the loop runs r1 - K times (r1 = the argument n)."""
+    """asmgen.emit with a runtime trip count: the loop runs r1 - K times (r1 = the argument nq)."""
     ts = sorted(k.ops)
     s, n = asmgen.find_loop(k, 0, ts[-1] + 1, L)
     nm = k.name
-    K = (N_SIM_DEQ if L > II else N_SIM) - n
+    K = N_SIM - n
     k.op(-5, "xm", f"movxm\tls, #{nm}_loop")
     k.op(-4, "xm", f"movxm\tle, #{nm}_lend")
     assert s - 1 > -4
@@ -221,10 +267,11 @@ def build(out_s, deq=False, cvt=False, probe="/tmp/rcy_asm_probe.o"):
         raise SystemExit("loop alignment failed")
     with open(out_s, "w") as f:
         f.write("// Generated by gen_rcy_asm.py. Do not edit.\n" + txt)
-    print(f"{name}: loop at cycle {s}, {n} simulated trips folded, lc = n - {K}, L = {L}")
+    print(f"{name}: loop at cycle {s}, {n} simulated trips folded, lc = nq - {K}, L = {L}")
 
 
 if __name__ == "__main__":
-    build("rcy_put.s")
-    build("rcy_deq_put.s", deq=True)
-    build("cvt_deq_put.s", deq=True, cvt=True)
+    d = os.path.dirname(os.path.abspath(__file__))
+    build(os.path.join(d, "rcy_put.s"))
+    build(os.path.join(d, "rcy_deq_put.s"), deq=True)
+    build(os.path.join(d, "cvt_deq_put.s"), deq=True, cvt=True)

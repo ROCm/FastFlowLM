@@ -40,8 +40,8 @@ status = "general"
 
 [designs.mxint8]
 namespace = "dqmm_mxint8"
-programs = ["dqmm_mx", "dqmm_mxs"]
-kernels = ["dqmm_mx", "dqmm_mxs"]
+programs = ["dqmm_mx", "dqmm_mxs", "dqmm_ab_mx"]
+kernels = ["dqmm_mx", "dqmm_mxs", "dqmm_ab_mx"]
 seq = "host/dqmm_mxint8_seq.hpp"
 config = "configs/mxint8.toml"
 tests = ["test_dqmm_mxint8"]
@@ -49,12 +49,13 @@ trace_program = "dqmm_mx"
 trace_host = "trace_dqmm_mxint8"
 trace_toml = "trace_mxint8.toml"
 [designs.mxint8.asms]
-dqmm_mx = ["kernel/asm/glu_asm.s", "kernel/asm/mx_cvt.s", "kernel/asm/mx_leaf.s", "kernel/asm/mx_leaf32.s", "kernel/asm/mx_leafs.s", "kernel/asm/mx_scales.s"]
-dqmm_mxs = ["kernel/asm/glu_asm.s", "kernel/asm/mx_cvt.s", "kernel/asm/mx_leaf.s", "kernel/asm/mx_leaf32.s", "kernel/asm/mx_leafs.s", "kernel/asm/mx_scales.s"]
+dqmm_mx = ["kernel/asm/glu_asm.s", "kernel/asm/mx_cvt.s", "kernel/asm/mx_leaf.s", "kernel/asm/mx_leaf32.s", "kernel/asm/mx_scales.s"]
+dqmm_mxs = ["kernel/asm/glus_asm.s", "kernel/asm/mx_cvt.s", "kernel/asm/mx_leafs.s", "kernel/asm/mx_scales.s"]
+dqmm_ab_mx = []
 [designs.mxint8.io]
-in = { x = "mx36", w = "q4k" }
+in = { x = "mx36", w = "q4k|ab_panel" }
 out = { y = "mx36|bf16" }
-notes = "Programs dqmm_mx, dqmm_mxs. No ab program. y bf16 is a run-time option (linear_metadata y_bf16), no GLU."
+notes = "Programs dqmm_mx, dqmm_mxs, dqmm_ab_mx. dqmm_ab_mx (panel_metadata) takes MX36 x and bf16 MMAC panel w [AB_K/256][8][64][32] -> bf16 y [L, 64] (kRoundCols = 64). y bf16 is also a run-time option of linear_metadata (y_bf16), no GLU."
 [[designs.mxint8.combo]]
 name = "mxint8_default"
 types = { x = "mx36", w = "q4k", y = "mx36" }
@@ -68,6 +69,13 @@ types = { x = "mx36", w = "q4k", y = "bf16" }
 mode = "y_bf16=1"
 program = "dqmm_mx dqmm_mxs"
 api = "linear_metadata"
+status = "general"
+[[designs.mxint8.combo]]
+name = "ab"
+types = { x = "mx36", w = "ab_panel", y = "bf16" }
+mode = ""
+program = "dqmm_ab_mx"
+api = "panel_metadata"
 status = "general"
 
 [presets.dqmm]

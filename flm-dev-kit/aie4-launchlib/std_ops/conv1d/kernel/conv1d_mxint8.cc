@@ -57,10 +57,9 @@ struct ConvArgs {
 };
 
 /// s0, s1 = the conv of 2 rows (rows x0..x3 and x1..x4), fp32, n >= 12 trips of 32 channels. w is [n][TAPS][VEC].
-/// Hand-scheduled, 8 cycles a trip (the V slot is full). The same operations in the same order as the C loop it
-/// replaced (mul, then 3 macs a row; the C is in the docstring of kernel/asm/gen_conv_asm.py): bit for bit the
-/// same result (same y hash on HW). Peano's loop was 13 cycles a trip.
+/// cv_conv4 computes 4 rows (a0->s0..a1->s1) in one 16-cycle ZOL pass (A-slot w loads, B-slot x loads, zero stack).
 extern "C" void cv_conv2(const ConvArgs *a, int32_t n);
+extern "C" void cv_conv4(const ConvArgs *a0, const ConvArgs *a1, int32_t n);
 static_assert(W_MIN / VEC >= 12, "cv_conv2 has a prologue and an epilogue of about 3 trips");
 static_assert(STEP_ROWS == 4, "step4 and the rows of s, d: 4 rows a step");
 
@@ -97,23 +96,22 @@ __attribute__((noinline)) static void pass_d(float *restrict d, const float *res
   }
 }
 
-/// y = MX(s r0 (1 + c + c^2)) with r0 = the seed of 1 / d (0x7EF311C7 - bits of d), c = 1 - d r0, n vectors,
+/// y = MX(s r0 (1 + c + c^2)) with r0 = the seed of 1 / d (0x7EF311C7 - bits of d), c = 1 - d r0, 4 nq vectors,
 /// on the output stream (one 33 B block a vector). Hand-scheduled (kernel/asm/rcy_put.s, made by
-/// kernel/asm/gen_rcy_asm.py): 6 cycles a vector, the port rate. The same instructions, operand order and config
+/// kernel/asm/gen_rcy_asm.py): 21 cycles per 4 vectors (5.25 cyc/vec). The same instructions, operand order and config
 /// words as the old Peano loops (rc, rc2, r1y), so the same bits:
 ///   r0 = (magic - d.cast<int32>).cast<float>; c = msc(1, d, r0); q = mac(c, c, c); r = mac(r0, r0, q);
 ///   put_ms_v32mxint8_ebs32(mul(s, r), 0)
-extern "C" void rcy_put(const float *s, const float *d, int32_t n);
+extern "C" void rcy_put(const float *s, const float *d, int32_t nq);
 
-/// rcy_put of 4 nq vectors, and in the same loop (24 cycles = 4 vectors = 1 unit) the nq units of the MX36 row xs
-/// to bf16 at xd: deq_row in the free slots (pop in A, MMAC in V2). kernel/asm/rcy_deq_put.s (gen_rcy_asm.py).
+/// rcy_put of 4 nq vectors, and in the same loop (21 cycles = 4 vectors = 1 unit, 5.25 cyc/vec) the nq units of the
+/// MX36 row xs to bf16 at xd: deq_row in the free slots (pop in A, MMAC in V2). kernel/asm/rcy_deq_put.s.
 extern "C" void rcy_deq_put(const float *s, const float *d, int32_t nq, const int8_t *xs, bf16 *xd);
-/// ACT_NONE: y = MX(s) (4 nq vectors, d is not read) and the same deq of xs to xd. kernel/asm/cvt_deq_put.s.
+/// ACT_NONE: y = MX(s) (4 nq vectors in 10 cycles = 2.50 cyc/vec) and the same deq of xs to xd. kernel/asm/cvt_deq_put.s.
 extern "C" void cvt_deq_put(const float *s, const float *d, int32_t nq, const int8_t *xs, bf16 *xd);
 constexpr auto put_deq = ACT == ACT_SILU ? rcy_deq_put : cvt_deq_put;
-static_assert(W_MIN / 128 >= 2, "rcy_deq_put: lc = nq - 1");
+static_assert(W_MIN / 128 >= 2, "rcy_put / rcy_deq_put / cvt_deq_put: lc = nq - 1");
 static_assert(XB % 4 == 0 && (STATE_ROWS + 1) % 4 == 0, "step4: the xb rows of x rows t + 4 .. t + 7 never wrap");
-static_assert(W_MIN / VEC >= 6, "rcy_put has a prologue and an epilogue of 5 vectors");
 
 /// y = MX(s), n vectors, on the output stream (ACT_NONE).
 __attribute__((noinline)) static void pass_cvt_mx(const float *restrict s, int n) {
@@ -128,15 +126,13 @@ __attribute__((noinline)) static void pass_cvt_mx(const float *restrict s, int n
 
 /// The identity MX matrix (B of the MMAC), as rms_gated_mxint8: column c has m = 64 at k = c, E = 127 in its own
 /// block (c / 32). Unit j (132 B): columns 2j, 2j + 1. The bytes are built one time (build != 0).
-__attribute__((noinline)) void load_identity(int8_t *restrict id, bool build) {
-  if (build) {
-    for (int i = 0; i < ID_BYTES / 4; ++i)
-      ((int32_t *)id)[i] = 0;
-    for (int c = 0; c < 64; ++c) {
-      int8_t *col = id + (c / 2) * 132 + (c % 2) * 66 + (c / 32) * 33;
-      col[0] = 127;
-      col[1 + c % 32] = 64;
-    }
+__attribute__((noinline)) void load_identity(int8_t *restrict id) {
+  for (int i = 0; i < ID_BYTES / 4; ++i)
+    ((int32_t *)id)[i] = 0;
+  for (int c = 0; c < 64; ++c) {
+    int8_t *col = id + (c / 2) * 132 + (c % 2) * 66 + (c / 32) * 33;
+    col[0] = 127;
+    col[1 + c % 32] = 64;
   }
   fifo_state_t f;
   for (unsigned j = 0; j < 32; j++) {
@@ -229,13 +225,15 @@ static_assert(RING == XB, "one step table of XB / 4 steps covers the ring and xb
 /// The m rows from t (their x rows are in xb); the k x rows t + 4 .. t + 3 + k go into xb in the output loop (k <= m).
 __attribute__((always_inline)) inline void step4(const Rows &rows, const Step &st, const bf16 *w, int m, int k) {
   const int n = rows.W / VEC, W = rows.W;
-  if (m >= 2)
-    cv_conv2(&st.a[0], n);
   if (m == 4)
-    cv_conv2(&st.a[1], n);
-  else if (m & 1) {
-    const ConvArgs &a = st.a[m / 2];
-    pass_conv1(a.s0, a.x0, a.x1, a.x2, a.x3, w, n);
+    cv_conv4(&st.a[0], &st.a[1], n);
+  else {
+    if (m >= 2)
+      cv_conv2(&st.a[0], n);
+    if (m & 1) {
+      const ConvArgs &a = st.a[m / 2];
+      pass_conv1(a.s0, a.x0, a.x1, a.x2, a.x3, w, n);
+    }
   }
   if constexpr (ACT == ACT_SILU)
     pass_d(rows.d, rows.s, m * n);
@@ -249,7 +247,7 @@ __attribute__((always_inline)) inline void step4(const Rows &rows, const Step &s
   }
   if (m > k) {
     if constexpr (ACT == ACT_SILU)
-      rcy_put(rows.s + k * W, rows.d + k * W, (m - k) * n);
+      rcy_put(rows.s + k * W, rows.d + k * W, (m - k) * n / 4);
     else
       pass_cvt_mx(rows.s + k * W, (m - k) * n);
   }
@@ -266,12 +264,14 @@ __attribute__((noinline)) void copy_row(bf16 *restrict y, const bf16 *restrict x
 }
 
 /// One launch. w is [W / VEC][TAPS][VEC] (the stream order), st [STATE_ROWS][W].
-void conv_launch(const Rows &rows, const bf16 *restrict w, const bf16 *restrict st, int8_t *ident,
+void conv_launch(const Rows &rows, const bf16 *restrict w, bf16 *restrict st, int8_t *ident,
                  const int32_t *rtp) {
   const Locks &lk = rows.lk;
   // The work that needs no input first: it hides in the wait for w and st.
-  load_identity(ident, rows.pp[PP_IDX_ID] == 0);
-  rows.pp[PP_IDX_ID] = 1;
+  if (rows.pp[PP_IDX_ID] == 0) {
+    load_identity(ident);
+    rows.pp[PP_IDX_ID] = 1;
+  }
   Step steps[XB / 4];
   for (int j = 0; j < XB / 4; j++) {
     const int t = 4 * j, r = (unsigned)(rows.pp[PP_IDX_RING] + t + 4) % RING;
@@ -281,28 +281,37 @@ void conv_launch(const Rows &rows, const bf16 *restrict w, const bf16 *restrict 
                 rows.slot(t + 4), rows.x(t + 4 + STATE_ROWS), RING - r < 4 ? RING - r : 4};
   }
   acquire_greater_equal(lk.h_cons, 2); // w and st (one lock for 2 buffers: the id form)
-  const int L = rtp[RTP_IDX_ROW_COUNT]; // written before the first BD push of this launch
+  const int L = rtp[RTP_IDX_ROW_COUNT], V = rtp[RTP_IDX_VALID];
   for (int j = 0; j < STATE_ROWS; j++)
     copy_row(rows.x(j), st + j * rows.W, rows.W / VEC);
 
   // x row t + 4 goes into xb in the output loop of rows t .. t + 3 (step4); rows 0 .. 3 here.
   for (int t = 0; t < 4 && t < L; t++)
     take_row(rows, t);
+  const int t_save = V < L && V > 4 ? ((V - 1) / 4 - 1) * 4 : -1;
+  if (V < L && V <= 4)
+    for (int j = 0; j < STATE_ROWS; j++)
+      copy_row(st + j * rows.W, rows.x(V + j), rows.W / VEC);
   int t = 0;
   unsigned j = 0;
-  for (; t + 7 < L; t += 4, j = (j + 1) % (XB / 4))
+  for (; t + 7 < L; t += 4, j = (j + 1) % (XB / 4)) {
     step4(rows, steps[j], w, 4, 4);
+    if (t == t_save)
+      for (int r = 0; r < STATE_ROWS; r++)
+        copy_row(st + r * rows.W, rows.x(V + r), rows.W / VEC);
+  }
   for (; t < L; t += 4, j = (j + 1) % (XB / 4)) {
     const int left = L - t;
     step4(rows, steps[j], w, left < 4 ? left : 4, left > 4 ? left - 4 : 0);
+    if (t == t_save)
+      for (int r = 0; r < STATE_ROWS; r++)
+        copy_row(st + r * rows.W, rows.x(V + r), rows.W / VEC);
   }
 
-  // The last STATE_ROWS rows of xb go out as the state of the next launch: 2 pieces of a unit (33 W / 128 words)
-  // a row, words [0, unit) and [W / 2 - unit, W / 2) (they overlap: the shim BD writes the same bytes twice).
+  // The last STATE_ROWS rows of xb (or st when V < L) go out as the state of the next launch.
   const int unit = rows.W / VEC * MX_BLOCK_BYTES / 4, half = rows.W / 2;
-  // The port sends 512-bit beats (spec 5.3.2): TLAST on the last word sends the partial last beat of the launch.
   for (int j = 0; j < STATE_ROWS; j++) {
-    const int32_t *p = (const int32_t *)rows.x(L + j);
+    const int32_t *p = (const int32_t *)(V < L ? st + j * rows.W : rows.x(L + j));
     put_words(p, unit);
     put_words(p + half - unit, unit - 1);
     put_ms(p[half - 1], j == STATE_ROWS - 1);

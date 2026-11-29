@@ -352,6 +352,100 @@ int main(int argc, char **argv) {
   }
   std::printf("mixed runlist (%zu calls, %s): %s\n", npu.runlist("mixed").size(), rerun ? "rerun" : "warm",
               mixed_bad ? "FAIL" : "PASS");
-  std::printf("%s\n", fails + mixed_bad ? "FAIL" : "ALL PASS");
-  return fails + mixed_bad ? 1 : 0;
+
+  // valid < L tests: verify bit-exact y[0..valid-1] & y[0..min(L, ceil32(valid))-1], bit-exact state_out at valid, and guards.
+  int valid_bad = 0;
+  {
+    struct VCase {
+      int L, valid;
+      xrt::bo x, w, state_in, state_ip, y, state_out;
+      std::vector<uint16_t> state0, xbf;
+    };
+    npu_utils::npu_app_manager vnpu(device, package);
+    std::vector<VCase> vcases;
+    for (auto [L, V] : std::vector<std::pair<int, int>>{{128, 37}, {512, 300}, {64, 37}, {32, 3}, {32, 2}}) {
+      VCase vc{L, V, xrt::ext::bo{device, (size_t)L * cm::X_ROW_BYTES}, xrt::ext::bo{device, (size_t)TAPS * C * 2},
+               xrt::ext::bo{device, (size_t)STATE * C * 2}, xrt::ext::bo{device, (size_t)STATE * C * 2},
+               xrt::ext::bo{device, (size_t)(L + 1) * YB}, xrt::ext::bo{device, (size_t)(STATE + 1) * C * 2}, {}, {}};
+      std::vector<float> xf((size_t)L * C), xd((size_t)L * C);
+      for (float &v : xf) v = nd(gen);
+      mxint8_ref::round_mx36(xf.data(), xf.size(), vc.x.map<uint8_t *>(), xd.data());
+      vc.xbf.resize(xd.size());
+      for (size_t i = 0; i < xd.size(); ++i) vc.xbf[i] = mxint8_ref::to_bf16(xd[i]);
+      for (size_t i = 0; i < (size_t)TAPS * C; ++i) vc.w.map<uint16_t *>()[i] = cpux::to_bf16(0.5f * nd(gen));
+      vc.state0.resize((size_t)STATE * C);
+      for (auto &sv : vc.state0) sv = cpux::to_bf16(nd(gen));
+      std::memcpy(vc.state_in.map<uint16_t *>(), vc.state0.data(), vc.state0.size() * 2);
+      std::memcpy(vc.state_ip.map<uint16_t *>(), vc.state0.data(), vc.state0.size() * 2);
+      for (xrt::bo *b : {&vc.x, &vc.w, &vc.state_in, &vc.state_ip}) b->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+      const std::string tag = std::format("{}_{}", L, V);
+      vnpu.runlist("vip_" + tag)
+          .add(vnpu.create_app(std::make_unique<cm::metadata>(L, Bind{0, 0}, Bind{1, 0}, Bind{2, 0}, Bind{3, 0},
+                                                              Bind{2, 0}, V)),
+               {vc.x, vc.w, vc.state_ip, vc.y});
+      auto meta = std::make_unique<cm::metadata>(L, Bind{0, 0}, Bind{1, 0}, Bind{2, 0}, Bind{3, 0}, Bind{4, 0}, V);
+      meta->rerun = rerun != 0;
+      const npu_utils::npu_app app = vnpu.create_app(std::move(meta));
+      for (int i = 0; i <= 8; ++i)
+        vnpu.runlist("vrep_" + tag).add(app, {vc.x, vc.w, vc.state_in, vc.y, vc.state_out});
+      vnpu.runlist("vmix").add(app, {vc.x, vc.w, vc.state_in, vc.y, vc.state_out});
+      vcases.push_back(std::move(vc));
+    }
+    vnpu.build();
+    for (VCase &vc : vcases) {
+      const int n_run = std::min(vc.L, (vc.valid + 31) / 32 * 32);
+      std::vector<float> yf((size_t)n_run * C), yv((size_t)vc.valid * C);
+      std::vector<uint16_t> st_n = vc.state0, st_v = vc.state0;
+      conv_ref(vc.xbf.data(), vc.w.map<uint16_t *>(), n_run, st_n.data(), yf.data());
+      conv_ref(vc.xbf.data(), vc.w.map<uint16_t *>(), vc.valid, st_v.data(), yv.data());
+      std::vector<uint8_t> ref_q((size_t)n_run * YB);
+      quantize_rows(yf.data(), n_run, ref_q.data());
+
+      const std::string tag = std::format("{}_{}", vc.L, vc.valid);
+      std::memset(vc.y.map<char *>(), 0xff, (size_t)(vc.L + 1) * YB);
+      vc.y.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+      vnpu.runlist("vip_" + tag).run_ms();
+      vc.y.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+      vc.state_ip.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+      const size_t off1_v = blocks_off(vc.y.map<uint8_t *>(), ref_q.data(), vc.valid);
+      const size_t off1_n = blocks_off(vc.y.map<uint8_t *>(), ref_q.data(), n_run);
+      const bool st1_bad = std::memcmp(vc.state_ip.map<uint16_t *>(), st_v.data(), st_v.size() * 2) != 0;
+      const bool g1_bad = !untouched(vc.y.map<uint8_t *>() + (size_t)n_run * YB, (size_t)(vc.L + 1 - n_run) * YB);
+
+      std::memset(vc.y.map<char *>(), 0xff, (size_t)(vc.L + 1) * YB);
+      std::memset(vc.state_out.map<char *>(), 0xff, (size_t)(STATE + 1) * C * 2);
+      vc.y.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+      vc.state_out.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+      vnpu.runlist("vrep_" + tag).run_ms();
+      vc.y.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+      vc.state_out.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+      const size_t off2_v = blocks_off(vc.y.map<uint8_t *>(), ref_q.data(), vc.valid);
+      const size_t off2_n = blocks_off(vc.y.map<uint8_t *>(), ref_q.data(), n_run);
+      const bool st2_bad = std::memcmp(vc.state_out.map<uint16_t *>(), st_v.data(), st_v.size() * 2) != 0;
+      const bool g2_bad = !untouched(vc.y.map<uint8_t *>() + (size_t)n_run * YB, (size_t)(vc.L + 1 - n_run) * YB) ||
+                          !untouched(vc.state_out.map<uint16_t *>() + (size_t)STATE * C, C * 2);
+      const bool ok = !off1_v && !off1_n && !st1_bad && !g1_bad && !off2_v && !off2_n && !st2_bad && !g2_bad;
+      std::printf("valid<L (%4d, valid %3d, n %3d): %s  blocks off %zu/%zu  state %s/%s  guard %s\n",
+                  vc.L, vc.valid, n_run, ok ? "PASS" : "FAIL", off1_n, off2_n,
+                  st1_bad ? "DIFF" : "exact", st2_bad ? "DIFF" : "exact", (g1_bad || g2_bad) ? "HIT" : "ok");
+      valid_bad += !ok;
+    }
+    for (VCase &vc : vcases) {
+      std::memset(vc.y.map<char *>(), 0xff, (size_t)(vc.L + 1) * YB);
+      std::memset(vc.state_out.map<char *>(), 0xff, (size_t)(STATE + 1) * C * 2);
+      vc.y.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+      vc.state_out.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    }
+    vnpu.runlist("vmix").run_ms();
+    vnpu.runlist("vmix").run_ms();
+    for (VCase &vc : vcases) {
+      std::vector<float> yv((size_t)vc.valid * C);
+      std::vector<uint16_t> st_v = vc.state0;
+      conv_ref(vc.xbf.data(), vc.w.map<uint16_t *>(), vc.valid, st_v.data(), yv.data());
+      vc.state_out.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+      valid_bad += std::memcmp(vc.state_out.map<uint16_t *>(), st_v.data(), st_v.size() * 2) != 0;
+    }
+  }
+  std::printf("%s\n", fails + mixed_bad + valid_bad ? "FAIL" : "ALL PASS");
+  return fails + mixed_bad + valid_bad ? 1 : 0;
 }

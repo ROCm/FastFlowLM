@@ -28,9 +28,8 @@ the DDR writes were 25 to 40 % slower, and noisy, with the short runs.
 L1 of a core: ring 11 KB, w 5.5 KB, y 2.8 KB, 4 fp32 rows of 2 rows (s, d, r0, c) 22 KB, in
 the 4 banks so that no loop reads and writes one bank.
 
-Each column has its own uC: the tokens of shim c go to its own `Controller32`, and
-`host/conv1d_seq.hpp` splits the sequence per column (`seq.uc(per_column)`). Per column:
-4 RTP words (L, written before the first push), 14 shim BDs (w, state, x for 4 cores; y, state_out), 1 token.
+The runtime sequence runs on uC 0 (all shim tokens route to column 0 `Controller32`). Per column:
+8 RTP words (`n` and `valid`, written before the first push), 14 shim BDs (w, state, x for 4 cores; y, state_out), 1 token.
 All BD chains are rings: w goes through the ring of a core in each launch and the kernel copies it to its w
 buffer. So each launch is the same sequence and the program can `rerun`.
 
@@ -39,7 +38,7 @@ buffer. So each launch is the same sequence and the program can `rerun`.
 `host/conv1d_seq.hpp`:
 
 ```cpp
-void conv1d::sequence(npu_utils::npu_sequence &seq, int L, Bind x, Bind w, Bind state_in, Bind y, Bind state_out);
+void conv1d::sequence(npu_utils::npu_sequence &seq, int L, Bind x, Bind w, Bind state_in, Bind y, Bind state_out, int valid = 0);
 ```
 
 | Bind | layout |

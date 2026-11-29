@@ -199,16 +199,17 @@ Q_HEADS 1 .. 16, KV_HEADS even 2 .. 16 (not run on HW). Not supported: see secti
 # qk_norm_rope_mxint8: notes
 
 Op entry: README.md. Parent op: `../bf16` (its NOTES.md holds the history of the shared design).
-State (2026-11-25): all tests PASS, bit-exact to the CPU model. `make trace` works. Decode (L 1) is launch bound.
+State (verified 2026-11-28, HW): all 25 test cases + 50-call mixed runlist PASS, bit-exact to the CPU model
+(identical output hashes). Decode (L 1) is launch bound; prefill (L > 64) runs on 3 columns at the DDR floor.
 
 ## 1. Programs
 
-| Program | Cores | What | PM .text (q core / k core) |
+| Program | Cores | What | PM image |
 |---|---|---|---|
-| `qk_norm_rope_mx` | 3 cols x (3 q + 1 k) | norm + rope, q MX36 out, K / V MXINT8 (33 B) out | 3808 / 4768 B; image 5736 B (bf16 op: 3264 / 3744 B) |
+| `qk_norm_rope_mx` | 3 cols x (3 q + 1 k) | MX36 qkv in, norm + rope, q MX36 out, K / V MXINT8 (33 B) out | largest image 8416 B (7712 B free) |
 
-q head loop: hand asm leaf `qn_heads_asm` (`kernel/asm/qn_heads.s`, made by `kernel/asm/gen_qn_asm.py`; II 24 a head,
-2 heads in flight). Switch: `QN_ASM` in the .cc. The rest is Peano C. (verified 2026-11-26, HW, all PASS)
+Asm leaves: `qn_heads_asm` (`kernel/asm/gen_qn_asm.py`, II 24/head) and `kernel/asm/qnr_mx.s` (`kernel/asm/gen_qnr_mx_asm.py`:
+`qnr_deq36_asm` II 8/pair, `qnr_put_mx33_asm` II 2/block, `qnr_v_deq36_put_asm` II 12/head). (verified 2026-11-28, HW)
 
 ## 2. Progress log (changes vs qk_norm_rope)
 
@@ -236,10 +237,19 @@ q head loop: hand asm leaf `qn_heads_asm` (`kernel/asm/qn_heads.s`, made by `ker
   Times: L1 13.4 (old 13.3), L64 30.2 (28.3), L4096 907.7 (775.6), L8192 1807 (1540), L16384 3699 (3171) us.
   Engine A/B (ED synth): attention layer L512 2.084 vs 2.076 ms, L2048 8.22 vs 8.25 ms: neutral, KEEP (the DDR
   write and read of bf16 qkv are gone). Chain test with `attn_prefill_mxint8` at L64: cos 0.9999498.
+- 2026-11-28: once-only `qk_norm_rope_mx_init` (`mx_load_identity(idm, 127)` before `range_(sys.maxsize)` on all 12 cores),
+  hand asm `qnr_deq36_asm` (II 8 per 256-lane pair), `qnr_put_mx33_asm` (II 2 per 32-lane K/V block with TLAST predicate),
+  fused `qnr_v_deq36_put_asm` (II 12 per 256-lane V head, MX36 -> MX33 direct to stream), and `RUN_COLS = 3` above
+  `TWO_COL_ROWS = 64` (1 col for L <= 24, 2 cols for 25..64, 3 cols for > 64). All output hashes stay bit-identical
+  (verified 2026-11-28, HW).
 
 ## 3. Speed today
 
-Long L (HW 2026-11-26, 1 cold + 100 reruns): 4096 775.6 us (bf16 op 838.5), 8192 1540, 16384 3171. Table: README.
+HW 2026-11-28 (`--calls 20`, 1 cold + 20 reruns, median of 5 runs): 1@100 14.5 us (bf16 14.9), 8@100 16.7 (16.6),
+37@5 23.9 (23.5), 64@0 29.4 (27.9), 256@300 53.4 (68.1), 1024@2000 191.5 (243.7), 2048@0 304.7 (449.8),
+4096@0 605.9 (863.4; 569.5 us at 100 reruns), 8192@17 1163.6 (1679.6; 1115.4 us at 100 reruns), 16384@1000 2230.3 us (100 reruns).
+
+Historical before MX36 qkv / asm decode (HW 2026-11-26, 1 cold + 100 reruns): 4096 775.6 us (bf16 op 838.5), 8192 1540, 16384 3171.
 Decode, L = 1 (HW 2026-11-25, same session, `make test`, 1 cold + 100 reruns):
 
 | L@pos | bf16 twin us | mx us | mx / twin |
@@ -258,10 +268,8 @@ Decode, L = 1 (HW 2026-11-25, same session, `make test`, 1 cold + 100 reruns):
   LOCK cycles of L2 are the one wait for the first input. Inner loops (funcs.txt has no source line for them):
   L4 4 x 90 cycles a row (slot bound 52), L7 6 x 56 (bound 40, 7.7 MEMORY stall). At L 768 the q cores are compute bound.
   At L 4096 they need about 621 us of the 775: the k core or the DMA path is the bound there (below).
-- L 4096 (2026-11-26, skip tests, output wrong on purpose): q head loop skipped 774.5 us (no change), so the q
-  core is not the bound. k core `norm_rope` skipped (puts kept): 742.9 us (-33 us). The rest (743 vs DDR floor
-  604, model `T = t0 + min(R/137 + W/75, (R+W)/108)`) is the k core put loop (64 `put_ms_v32mxint8_ebs32` a row)
-  or the KV / q DMA path.
+- L >= 256 (verified 2026-11-28, HW): DDR / strided-shim bound on 3 columns (L 4096: 569.5-605.9 us against the
+  604 us DDR model; Q cores need ~240 us and KV cores ~170 us across 3 columns).
 
 ## 5. Tries that did not work (levers, Peano + asm, 2026-11-25/26)
 

@@ -15,6 +15,8 @@ header_ops = ["gdn_decode"]
 trace_program = "gdn_prefill"
 trace_host = "trace_gdn_prefill"
 trace_toml = "trace.toml"
+[designs.bf16.asms]
+gdn_prefill = ["kernel/asm/coef_asm.s", "kernel/asm/sub_asm.s", "kernel/asm/transpose_asm.s", "kernel/asm/ingest_asm.s", "kernel/asm/mmac_rows_asm.s"]
 [designs.bf16.io]
 in = { qkv = "bf16", ab = "bf16", ab_w = "gdn_abw" }
 out = { o = "bf16" }
@@ -41,7 +43,7 @@ trace_program = "gdn_prefill_mxint8"
 trace_host = "trace_gdn_prefill_mxint8"
 trace_toml = "trace_mxint8.toml"
 [designs.mxint8.asms]
-gdn_prefill_mxint8 = ["kernel/asm/deq_asm.s", "kernel/asm/pieces_asm.s", "kernel/asm/sub_asm.s"]
+gdn_prefill_mxint8 = ["kernel/asm/deq_asm.s", "kernel/asm/pieces_asm.s", "kernel/asm/coef_asm.s", "kernel/asm/yo_asm.s", "kernel/asm/sub_asm.s", "kernel/asm/transpose_asm.s", "kernel/asm/o_asm.s", "kernel/asm/ingest_asm.s", "kernel/asm/mmac_rows_asm.s"]
 [designs.mxint8.io]
 in = { qkv = "mx33", ab = "bf16", ab_w = "gdn_abw" }
 out = { o = "mx36" }

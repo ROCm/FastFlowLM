@@ -116,6 +116,8 @@ LOCK_X_PROD, LOCK_X_CONS, LOCK_H_PROD, LOCK_H_CONS = range(4)
 
 def make_numbers(config):
     n = Numbers("conv1d_mxint8", "conv1d_mxint8/iron/conv1d_mxint8_design.py")
+    if not hasattr(n, "PKG_NAME"):
+        n.add("PKG_NAME", "conv1d_mxint8", "Package instance name under the images/ root.")
     n.load_config(config, CONFIG)
     assert n.TAPS == 4, "the kernel does 4 taps"
     assert n.ACTIVATION in ACTIVATIONS, f"ACTIVATION {n.ACTIVATION!r} is not one of {ACTIVATIONS}"
@@ -154,8 +156,9 @@ def make_numbers(config):
           "32-bit words of a unit of the output stream of a core of column c: a y band, or a state piece.")
     n.add("Y_UNIT_MAX", max(width) // MX_BLOCK * MX_BLOCK_BYTES, "Bytes of the largest unit (mem tile slot).")
     # RTP buffer of a core (int32): the host writes it for each launch
-    n.add("RTP_IDX_ROW_COUNT", 0, "Index in the RTP buffer: the x rows (L) of this launch.")
-    n.add("RTP_LEN", 1, "int32 in the RTP buffer of a core.")
+    n.add("RTP_IDX_ROW_COUNT", 0, "Index in the RTP buffer: the x rows processed in this launch.")
+    n.add("RTP_IDX_VALID", 1, "Index in the RTP buffer: valid token count (state_out captured at row valid).")
+    n.add("RTP_LEN", 2, "int32 in the RTP buffer of a core.")
     n.add("RTP_BUF_NAME", "cm_rtp", "The RTP buffer of core (c, k) is <RTP_BUF_NAME>_<c>_<k>.")
     # Ping-pong buffer of a core (int32)
     n.add("PP_IDX_RING", 0, "Index in the ping-pong buffer: the x ring slot of the next x row.")
@@ -330,6 +333,7 @@ def design(n, trace_size=0):
             for c in range(n.COLS):  # the RTP words before the first push
                 for k in range(n.CORES):
                     npu_rtp_write(core_name(n.RTP_BUF_NAME, c, k), n.RTP_IDX_ROW_COUNT, L)
+                    npu_rtp_write(core_name(n.RTP_BUF_NAME, c, k), n.RTP_IDX_VALID, L)
             for c in range(n.COLS):
                 W = n.COL_WIDTH[c]
                 for k in range(n.CORES):

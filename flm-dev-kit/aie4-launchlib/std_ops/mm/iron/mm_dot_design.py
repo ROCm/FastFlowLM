@@ -1,5 +1,5 @@
 #
-# vec_dot_proj/bf16/iron/vec_dot_proj_design.py -- y = act(x W) for a small N, over L rows on the 12 cores of npu3.
+# vec_dot_proj/iron/vec_dot_proj_design.py -- y = act(x W) for a small N, over L rows on the 12 cores of npu3.
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
@@ -8,20 +8,6 @@
 
   python3 vec_dot_proj_design.py [--config PATH]                 print the design (MLIR)
   python3 vec_dot_proj_design.py [--config PATH] --header PATH   write vec_dot_proj_params.hpp
-
-For each row t and output n < N: d = dot(x[t], W[n]) in fp32 (lane order: see the kernel), y[t][n] = bf16(act(d)).
-x [L][K] bf16, W [N][K] bf16, out [L][N] int32: each word is the bf16 bits of y << 16 (a 4 B word a value: the
-DMA unit, and the sw word of moe_combine). act is an RTP code (common/act_codes.py): none, GELU, silu, sigmoid.
-
-COLS columns, CORES cores each. The rows are split as in rms_add (groups of CORES rows over the columns; in a
-column, core k takes rows k, k + CORES, ...; the pad rows come first and are copies of row `first`).
-
-  DDR x --shim MM2S 0--> mem S2MM 0 (a slot a core) --> mem MM2S k --> core k S2MM 0 (x, 2 slots)
-  DDR W --shim MM2S 1 (CORES times)--> mem S2MM 1 (a part a core) --> mem MM2S CORES+k --> core k S2MM 1 (W)
-  core k output stream (N words a row) --> mem S2MM 2+k --> mem MM2S 2*CORES (each core in turn) --> shim S2MM 0
-
-Locks: core x prod (init 2) / cons; core W prod (init 1) / cons (taken once a launch). Mem tile: free / full a core.
-Ping-pong: PP_IDX_X (the kernel reads and flips it).
 """
 
 import argparse
@@ -35,10 +21,12 @@ from aie.dialects.aie import AIEDevice, DMAChannelDir, WireBundle, buffer, core,
     mem, memtile_dma, packetflow, tile
 from aie.dialects.aiex import runtime_sequence
 from aie.extras.context import mlir_mod_ctx
+from aie.extras.dialects.arith import constant
 from aie.helpers.dialects.scf import _for as range_
 from aie.ir import AttrBuilder
 
-from act_codes import add_act_codes  # common/act_codes.py: the codes of act
+from act_codes import add_act_codes
+from aie4_hw import CORE_LOCK_BASE
 from launch_routes import launch_routes
 from placed import Bd, Chain, Numbers, acquire, core_name, dma_chains, dma_flow, release, vector
 
@@ -47,22 +35,28 @@ CONFIG = {
     "N": (int, "Outputs of a row (rows of W)."),
 }
 
-L1_BYTES = 56 * 1024     # core buffers (x slots, W, pp, rtp); the stack (2 KiB) is apart
-MT_BYTES = 448 * 1024    # mem tile buffers
+L1_BYTES = 56 * 1024
+MT_BYTES = 448 * 1024
 FIRST_ROW = 2
 SLOTS = 2
 
 CT_S2MM_X, CT_S2MM_W = 0, 1
+MT_S2MM_X = (0, 4)
+MT_S2MM_W = 1
+MT_S2MM_OUT = (2, 3, 6, 7)
+MT_MM2S_X, MT_MM2S_W, MT_MM2S_OUT = 0, 4, 8
 
 
 def make_numbers(config):
-    n = Numbers("vec_dot_proj", "vec_dot_proj/bf16/iron/vec_dot_proj_design.py")
+    n = Numbers("vec_dot_proj", "vec_dot_proj/iron/vec_dot_proj_design.py")
     n.load_config(config, CONFIG)
     if n.K % 64 or n.K < 64:
         sys.exit(f"vec_dot_proj: K {n.K} is not supported: K must be a multiple of 64 (the kernel does 64 a step)")
     n.add("X_ROW_BYTES", 2 * n.K, "Bytes of x in a row (bf16).")
     n.add("COLS", 3, "Columns of the design.")
     n.add("CORES", 4, "Cores in a column.")
+    n.add("HALVES", 2, "Half-columns per column (one per shim AXI interface).")
+    n.add("HALF_CORES", 2, "Cores per half-column.")
     l1 = SLOTS * n.X_ROW_BYTES + 2 * n.N * n.K + 64
     mt = SLOTS * n.CORES * (n.X_ROW_BYTES + 4 * n.N) + n.CORES * 2 * n.N * n.K
     if n.N < 1 or l1 > L1_BYTES or mt > MT_BYTES:
@@ -75,14 +69,19 @@ def make_numbers(config):
     n.add("RTP_IDX_ACT", 1, "Index in the RTP buffer: the activation code.")
     n.add("RTP_LEN", 2, "int32 in the RTP buffer of a core.")
     n.add("RTP_BUF_NAME", "vd_rtp", "The RTP buffer of core (c, k) is <RTP_BUF_NAME>_<c>_<k>.")
-    n.add("SHIM_MM2S_X", 0, "Shim MM2S channel of the x rows.")
+    n.add("SHIM_MM2S_X0", 0, "Shim MM2S channel of cores 0,1 x rows (AXI 0).")
     n.add("SHIM_MM2S_W", 1, "Shim MM2S channel of W.")
+    n.add("SHIM_MM2S_X1", 2, "Shim MM2S channel of cores 2,3 x rows (AXI 1).")
     n.add("SHIM_S2MM_OUT", 0, "Shim S2MM channel of the y rows.")
-    n.add("SHIM_BD_X", 0, "Shim BD of the x rows (on SHIM_MM2S_X).")
-    n.add("SHIM_BD_X_PAD", 1, "Shim BD of the pad rows: x row `first` again (on SHIM_MM2S_X).")
-    n.add("SHIM_BD_W", 2, "Shim BD of W, CORES times (on SHIM_MM2S_W).")
-    n.add("SHIM_BD_OUT", 3, "Shim BD of the y rows (on SHIM_S2MM_OUT).")
-    n.add("SHIM_BD_OUT_PAD", 4, "Shim BD of the y of the pad rows, to the place of row `first` (on SHIM_S2MM_OUT).")
+    n.add("SHIM_BD_X0_PAD", 0, "Shim BD of cores 0,1 pad rows (bank 0).")
+    n.add("SHIM_BD_X0_Q", 1, "Shim BD of cores 0,1 full-wrap x chunks (bank 0).")
+    n.add("SHIM_BD_X0", 2, "Shim BD of cores 0,1 x rows (bank 0).")
+    n.add("SHIM_BD_W", 3, "Shim BD of W, CORES times (bank 0).")
+    n.add("SHIM_BD_OUT_PAD", 4, "Shim BD of pad y rows (bank 0).")
+    n.add("SHIM_BD_OUT", 5, "Shim BD of y rows (bank 0).")
+    n.add("SHIM_BD_X1_PAD", 16, "Shim BD of cores 2,3 pad rows (bank 1).")
+    n.add("SHIM_BD_X1_Q", 17, "Shim BD of cores 2,3 full-wrap x chunks (bank 1).")
+    n.add("SHIM_BD_X1", 18, "Shim BD of cores 2,3 x rows (bank 1).")
     return n
 
 
@@ -91,8 +90,6 @@ def design(n):
     w_ty = vector(n.N * n.K, bfloat16)
     pp_ty = vector(n.PP_LEN, np.int32)
     rtp_ty = vector(n.RTP_LEN, np.int32)
-    MT_S2MM_X, MT_S2MM_W, MT_S2MM_OUT = 0, 1, 2
-    MT_MM2S_X, MT_MM2S_W, MT_MM2S_OUT = 0, n.CORES, 2 * n.CORES
 
     def core_tile(ct, c, k, row_fn, zero_int32):
         tag = f"{c}_{k}"
@@ -100,18 +97,15 @@ def design(n):
         w = buffer(ct, w_ty, name=f"vd_w_{tag}", mem_bank=3)
         pp = buffer(ct, pp_ty, name=f"vd_pp_{tag}")
         rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, k))
-        x_prod, x_cons = lock(ct, init=2), lock(ct, init=0)
-        w_prod, w_cons = lock(ct, init=1), lock(ct, init=0)
+        x_prod, x_cons = lock(ct, lock_id=0, init=2), lock(ct, lock_id=1, init=0)
+        w_prod, w_cons = lock(ct, lock_id=2, init=1), lock(ct, lock_id=3, init=0)
 
         @core(ct, stack_size=2048)
         def _():
             zero_int32(pp, n.PP_LEN)
             for _ in range_(sys.maxsize):
                 acquire(w_cons)
-                for _ in range_(rtp[n.RTP_IDX_ROW_COUNT]):
-                    acquire(x_cons)
-                    row_fn(x[0], x[1], w, rtp, pp)
-                    release(x_prod)
+                row_fn(x[0], x[1], w, rtp, pp, constant(CORE_LOCK_BASE + 0), constant(CORE_LOCK_BASE + 1))
                 release(w_prod)
 
         @mem(ct)
@@ -123,7 +117,8 @@ def design(n):
 
     def mem_tile(mt, c):
         cores = range(n.CORES)
-        x = [buffer(mt, vector(n.CORES * n.K, bfloat16), name=f"vd_mt_x{i}_{c}") for i in range(SLOTS)]
+        x = [[buffer(mt, vector(n.HALF_CORES * n.K, bfloat16), name=f"vd_mt_x{h}_{i}_{c}")
+              for i in range(SLOTS)] for h in range(n.HALVES)]
         x_free, x_full = [lock(mt, init=SLOTS) for _ in cores], [lock(mt, init=0) for _ in cores]
         w = buffer(mt, vector(n.CORES * n.N * n.K, bfloat16), name=f"vd_mt_w_{c}")
         w_free, w_full = [lock(mt, init=1) for _ in cores], [lock(mt, init=0) for _ in cores]
@@ -131,7 +126,7 @@ def design(n):
         out_free, out_full = [lock(mt, init=SLOTS) for _ in cores], [lock(mt, init=0) for _ in cores]
 
         def x_part(b, k, acq, rel):
-            return Bd(b, acq[k], rel[k], offset=k * n.K, length=n.K)
+            return Bd(b, acq[k], rel[k], offset=(k % n.HALF_CORES) * n.K, length=n.K)
 
         def w_part(k, acq, rel):
             return Bd(w, acq[k], rel[k], offset=k * n.N * n.K, length=n.N * n.K)
@@ -140,15 +135,18 @@ def design(n):
             return Bd(b, acq[k], rel[k], offset=k * n.N, length=n.N)
 
         chains = [
-            Chain(DMAChannelDir.S2MM, MT_S2MM_X, [x_part(b, k, x_free, x_full) for b in x for k in cores]),
             Chain(DMAChannelDir.S2MM, MT_S2MM_W, [w_part(k, w_free, w_full) for k in cores]),
             Chain(DMAChannelDir.MM2S, MT_MM2S_OUT, [out_part(b, k, out_full, out_free) for b in out for k in cores]),
         ]
+        for h in range(n.HALVES):
+            hc = range(h * n.HALF_CORES, (h + 1) * n.HALF_CORES)
+            chains.append(Chain(DMAChannelDir.S2MM, MT_S2MM_X[h], [x_part(b, k, x_free, x_full) for b in x[h] for k in hc]))
         for k in cores:
+            h = k // n.HALF_CORES
             chains += [
-                Chain(DMAChannelDir.MM2S, MT_MM2S_X + k, [x_part(b, k, x_full, x_free) for b in x]),
+                Chain(DMAChannelDir.MM2S, MT_MM2S_X + k, [x_part(b, k, x_full, x_free) for b in x[h]]),
                 Chain(DMAChannelDir.MM2S, MT_MM2S_W + k, [w_part(k, w_full, w_free)]),
-                Chain(DMAChannelDir.S2MM, MT_S2MM_OUT + k, [out_part(b, k, out_free, out_full) for b in out]),
+                Chain(DMAChannelDir.S2MM, MT_S2MM_OUT[k], [out_part(b, k, out_free, out_full) for b in out]),
             ]
 
         @memtile_dma(mt)
@@ -157,14 +155,13 @@ def design(n):
 
     @device(AIEDevice.npu3)
     def _():
-        row_fn = external_func("vec_dot_proj_row", inputs=[x_ty, x_ty, w_ty, rtp_ty, pp_ty],
+        row_fn = external_func("vec_dot_proj_rows", inputs=[x_ty, x_ty, w_ty, rtp_ty, pp_ty, np.int32, np.int32],
                                link_with="vec_dot_proj.o")
         zero_int32 = external_func("zero_int32", inputs=[pp_ty, np.int32], link_with="vec_dot_proj.o")
 
         shims = [tile(c, 0) for c in range(n.COLS)]
         mems = [tile(c, 1) for c in range(n.COLS)]
         cores = [[tile(c, FIRST_ROW + k) for k in range(n.CORES)] for c in range(n.COLS)]
-        # Tokens of all columns to the controller of column 0 (single uC), before the launch routes.
         for c, shim in enumerate(shims):
             shim.attributes["controller_id"] = AttrBuilder.get("PacketInfoAttr")([0, c])
         for c, shim in enumerate(shims):
@@ -178,15 +175,15 @@ def design(n):
             for k in range(n.CORES):
                 core_tile(cores[c][k], c, k, row_fn, zero_int32)
             mem_tile(mems[c], c)
-            dma_flow(shims[c], n.SHIM_MM2S_X, mems[c], MT_S2MM_X)
+            dma_flow(shims[c], n.SHIM_MM2S_X0, mems[c], MT_S2MM_X[0])
+            dma_flow(shims[c], n.SHIM_MM2S_X1, mems[c], MT_S2MM_X[1])
             dma_flow(shims[c], n.SHIM_MM2S_W, mems[c], MT_S2MM_W)
             for k in range(n.CORES):
                 dma_flow(mems[c], MT_MM2S_X + k, cores[c][k], CT_S2MM_X)
                 dma_flow(mems[c], MT_MM2S_W + k, cores[c][k], CT_S2MM_W)
-                flow(cores[c][k], WireBundle.Core, 0, mems[c], WireBundle.DMA, MT_S2MM_OUT + k)
+                flow(cores[c][k], WireBundle.Core, 0, mems[c], WireBundle.DMA, MT_S2MM_OUT[k])
             dma_flow(mems[c], MT_MM2S_OUT, shims[c], n.SHIM_S2MM_OUT)
 
-        # The host makes the sequence (host/vec_dot_proj_seq.hpp). aiebu-asm needs one: an empty one.
         @runtime_sequence(vector(1, np.int32))
         def _(_unused):
             pass

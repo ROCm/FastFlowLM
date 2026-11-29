@@ -48,6 +48,7 @@ Rows before 11-12 name `gdn_prefill` = token-serial, `gdn_prefill_chunk` = the c
 | 11-17 | GROUP 1 or 2 (`a60715ed1`) | a round is 2 v heads and 2 / GROUP q, k heads; at GROUP 1 the 2 out slots move to L1 bank 1; GROUP 2 build byte-identical | Qwen3.5 prefill of 483 tokens: 2B 2250 -> 2479, 4B 990 -> 1120 tok/s (was `gdn_prefill_group`) | one op for both head ratios |
 | 11-18 | FIX: single uC (user rule, `b3be78ff9`) | sequence on uC 0, no `seq.uc()` | not measured | a per-column sequence hangs at random |
 | 11-18 | valid rows V (`3c9ed0bd4`) | run-time word `ABW_VALID`; engine pads the last chunk | not measured | the engine can pad the last chunk (commit title) |
+| 11-28 | BdBatch + asm leaves + gates/upd_rows | per-column `BdBatch` (col 0 first); `gdn_coef_asm` (6 cyc/row), `gdn_sub_asm` (8 cyc/2j); vectorized `gates` mask + unrolled prefix/suffix, `g_last` fused into `upd_rows`, walking `o_block`/`copy_slot`, `static` linkage | L 4096 8293.3 -> 7420.5 us (-10.5 %); L 2048 4155.5 -> 3719.1 us; L 1 75.7 -> 63.8 us; PM 15872 -> 15032 B (1096 B free) |verified 2026-11-28, HW run|
 
 - Why the chunk form is faster: the MMAC does 2048 MACs a cycle, the fp32 vector MAC 32. The old form needs 768 vector cycles
   a unit-token (3 x 128 x 64 MACs); it ran at 1083.
@@ -103,6 +104,7 @@ L 2048 4145 us (2.02 us a token), L 8192 16527 us. Final benchmark 2026-11-14 (b
 | `#pragma unroll` of 64 `mac_conf` over `acc[64]` | accumulators on the stack: 9 cycles a MMAC | two groups of 32 stay in registers |
 | A body with two matrices a trip (`template <2>`) | 15.5 KB of text | one plain function, called 3 times |
 | The state scale by G_C in `upd_rows` | text 15276 -> 16268 B: over the PM limit | check the PM size before a HW run |
+| 2-pass `upd_col` + `upd_col_add` on bf16 (`U_PIECES=2`, 11-28) | L 4096 7438 -> 7882 us (+378 us) | `upd_col_add` reads and writes the same L1 bank in one cycle and doubles 32 KB state traffic; keep `acc[32]` across `U_PIECES=2` |
 | asmgen: restore of p6 / p7 before the last stores | hang | set `k.end_extra` when the last stores use p6 or p7 |
 
 ## 6. Open items
@@ -177,7 +179,7 @@ Decode stays bf16 (`../../gdn_decode/bf16`). Facts carry (verified YYYY-MM-DD, h
   `gdn_pieces_asm` (k loop of make_pieces), `o_chunk` (vconv to MX36, 4 rows a trip, 2 copy loops).
 - Output: core MM2S 0 -> MT ob[r][i] -> MT_MM2S_OUT -> shim S2MM 0. State out: 576-word slot, S_SLOTS 15, step 544.
 - `rerun = true` in the metadata ctor (decision 19, 2026-11-25): every launch is the same sequence; the test
-  chains reruns bit-exact (test5.log, test6.log). The twin does not set it yet.
+  chains reruns bit-exact (test5.log, test6.log). The bf16 twin also sets `rerun = true` (`host/gdn_prefill_seq.hpp:233`).
 
 ## 2. Progress log
 
@@ -190,6 +192,10 @@ Decode stays bf16 (`../../gdn_decode/bf16`). Facts carry (verified YYYY-MM-DD, h
 | 2026-11-25 | W1b: `gdn_sub_asm` lc write out of the jnz delay slot (trace walker can pass it) | same cycles |
 | 2026-11-25 | W1b: o_chunk in 2 copy loops; rerun = true | L 2048 3546.5 us (test5.log) |
 | 2026-11-25 | W1b: `exp2_c` without `minsize` (Horner loop now scheduled) | L 2048 3465.4 us (test6.log) |
+| 2026-11-28 | Per-column `BdBatch` sequence (`host/gdn_prefill_mxint8_seq.hpp`) | col 0 (6 rounds) starts while uC 0 issues cols 1-2; L 1 73.6 -> 63.4 us |
+| 2026-11-28 | Hand asm `gdn_coef_asm` (6 cyc/row, 221 cyc at n=32) + `gdn_yo_asm` (9 cyc/tok, 314 cyc at n=32) | coef 17 -> 6 cyc/row; init_yo 36 -> 9 cyc/tok; 0 bytes/bits off |
+| 2026-11-28 | Walking `upd_col` (II=3 cyc/row, 1 staging load/chunk, 352 B), `bf.tq` bank-0 reuse, `2x9` `copy_slot`, unrolled `gates` | L 2048 3469.6 -> 3027.6 us (-12.7 %); L 4096 6924.6 -> 6039.3 us (-12.8 %); PM 14768 -> 14360 B (1768 B free) |
+| 2026-11-28 | Wave-2: `IN_SLOTS = 2` (`STACK_BYTES = 1536`, stack max 384 B), asm `gdn_transpose_asm`, `gdn_o_asm` (`II = 8`), `gdn_mmac_rows_asm` (`c >= 34` `cma` overlap, 32-B aligned `jnz` target, `>= 6` cyc `vmov zb,za -> mmac.f`, `>= 7` cyc `mmac.f -> vmov zb,za`), `gdn_ingest_norm_asm` (`II = 13` 2-stage ZOL), inlined/unrolled `exp2_c`/`recip_1_2`/`inv_norms` | `mxint8` L 2048 3027.6 -> 2799.0 us (-228.6 us, -7.6 %), L 4096 6039.3 -> 5611.4 us (-427.9 us), L 32768 48050.4 -> 44515.8 us (-3.53 ms); `bf16` L 2048 3719.1 -> 3553.1 us (-166.0 us); `o bytes off 0`, `S bits off 0` across all cases; PM `mxint8` 15172 B (956 B free), `bf16` 15364 B (764 B free) (verified 2026-11-28, HW run) |
 
 ## 3. Speed today
 
@@ -224,7 +230,23 @@ Small-L gap (old mx +10 us at L <= 32): gone, new mx is 2 us under the twin at L
 the 15 slots were not the cause. The fix came with the gates mask and the pieces asm (removed per-chunk scalar
 work). Which of the two gave how much is not measured apart.
 
-PM: largest image 16088 B of 16128 (40 B free) (verified 2026-11-25, make package). Before exp2_c: 15960 .text.
+Speed 2026-11-28 (HW run, `test_gdn_prefill_mxint8.exe`, median of 5, 1 cold + 20 reruns, flock; bit-exact `o bytes off 0`, `S bits off 0` across all 18 cases up to L 32768):
+
+| L | mx before us | mx after us | bf16 before us | bf16 after us | mx after / bf16 after |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 73.6 | 63.4 | 75.7 | 63.8 | 0.994 |
+| 32 | 97.3 | 76.2 | 101.6 | 85.8 | 0.888 |
+| 64 | 151.4 | 122.7 | 169.6 | 144.7 | 0.848 |
+| 100 | 261.3 | 197.0 | 274.5 | 241.5 | 0.816 |
+| 256 | 497.1 | 428.7 | 575.1 | 509.1 | 0.842 |
+| 512 | 900.5 | 804.4 | 1066.4 | 978.8 | 0.822 |
+| 1024 | 1780.4 | 1551.3 | 2112.9 | 1897.5 | 0.818 |
+| 2048 | 3469.6 | 3027.6 | 4155.5 | 3719.1 | 0.814 |
+| 4096 | 6924.6 | 6039.3 | 8293.3 | 7420.5 | 0.814 |
+| 8192 | 13828.5 | 12053.4 | 16566.4 | 14804.5 | 0.814 |
+| 32768 | 55104.7 | 48050.4 | 66055.2 | 59626.2 | 0.806 |
+
+PM: `mxint8` largest image 14360 B of 16128 (1768 B free); `bf16` largest image 15032 B of 16128 (1096 B free) (verified 2026-11-28, `make package`).
 
 ## 4. What limits the speed now
 
@@ -245,7 +267,7 @@ Trace L 2048 (2026-11-25, <work>/r2/mxint8/w/W1b-gdn/, cores 0,2 and 0,4): issue
 
 ## 5. Tries that did not work
 
-- `gdn_yo_asm` (agent H): failed on HW at L >= 5, removed (<work>/r2/mxint8/opt/H/gen_yo_asm_fail.py).
+- `gdn_yo_asm` (agent H, 11-25): failed on HW at L >= 5 when `vmul.f` writeback and next `vldb` on `y4` were 1 cycle apart. Fixed 2026-11-28 (`P=9`, 3-cycle gap): bit-exact on HW across L 1 .. 32768.
 - `minsize` on a function with a hot loop kills the modulo schedule (ZOL lost). Use it only on cold code.
 - coef_rows as one fused mac or a log-cumsum: changes the numerics of the bit-exact model. Not done.
 - o_chunk 1 row a trip: 15 bundles a row (vlda -> vconv -> vst.push latency). 4 rows: 5 bundles a row (kept).

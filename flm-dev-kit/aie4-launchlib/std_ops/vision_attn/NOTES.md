@@ -159,3 +159,12 @@ Done 2026-11-12: the engine (`qwen3_6_moe_vision.hpp`) calls `vision_attn_row`; 
 - Detail: [README.md](README.md), `../../redesign/attention/REPORT.md` sections 1 and 5,
   `../../redesign/notes_archive_2026-11-12/vision_attn_NOTES.md`.
 - The leaves came from the generator of `attn_prefill` (a dedicated copy). There is no prototype in `aie4-prototypes`.
+
+## 2026-11-30: sequence, `rerun = true`, and fused `attn_qk_expn`
+
+- `vision_attn_seq.hpp`: sets `rerun = true` in `vision_attn_row::metadata` (matching the doc comment) and batches `SHIM_Q`, `SHIM_KV` (with `repeat_count` queue pushes), and the initial ring of `SHIM_O` BDs with `std_ops::BdBatch` (`-36 %` ELF size: `9.03 -> 5.78 MB` for the 32-case test) (verified 2026-11-30, HW run).
+- `Makefile`: adds `kernel/asm_row/attn_asm.s` to `ALL_DESIGN_ASMS` so package cache keys track asm edits.
+- `gen_attn_asm.py` and `vision_attn_row.cc`:
+  - Adds fused `attn_qk_expn` (`393` bundles, `3,394 B`) for `QK_STEPS == 3`: starts `vmul.f + vexp2.bf16 + vst` on `cma` at cycle `E = 173` while step 2's `mmac.f` finishes `dmb7..dmb31` (`cma` and `dmb` are separate accumulator banks; reading `cma` at `E = 148` while `mmac.f` writes `dma` corrupts `cma`, verified 2026-11-30, HW run). Saves ~56 cycles per 64 x 64 block and lowers largest PM image from `14,208` to `14,080 B` (`2,048 B` free).
+  - `finalize` walks `__restrict` row pointers `y0`, `y1`, `po`.
+- Results (all 32 cases `S = 1 .. 65536` PASS, verified 2026-11-30, HW run): `S = 256`: `54.8 -> 53.6 us`, `S = 1024`: `372.0 -> 357.0 us` (`1024 p1`: `349.4 -> 331.6 us`), `S = 2048`: `1264.5 -> 1252.3 us`, `S = 16001`: `64.49 -> 62.50 ms`, `S = 16384`: `66.43 -> 64.70 ms` (`19.12 TFLOP/s`, `116.2 GB/s`), `S = 8192a`: `30.06 -> 28.14 ms` (`-6.4 %`), `S = 16384s`: `107.08 -> 101.90 ms` (`-4.8 %`).

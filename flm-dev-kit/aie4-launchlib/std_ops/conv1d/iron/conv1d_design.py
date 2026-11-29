@@ -117,6 +117,8 @@ LOCK_X_PROD, LOCK_X_CONS, LOCK_Y_PROD, LOCK_Y_CONS = range(4)
 
 def make_numbers(config):
     n = Numbers("conv1d", "conv1d/iron/conv1d_design.py")
+    if not hasattr(n, "PKG_NAME"):
+        n.add("PKG_NAME", "conv1d", "Package instance name under the images/ root.")
     n.load_config(config, CONFIG)
     assert n.TAPS == 4, "the kernel does 4 taps"
     assert n.ACTIVATION in ACTIVATIONS, f"ACTIVATION {n.ACTIVATION!r} is not one of {ACTIVATIONS}"
@@ -144,8 +146,9 @@ def make_numbers(config):
     n.add("W_MIN", min(width), "Fewest channels of a core.")
     n.add("W_MAX", max(width), "Most channels of a core: the row stride of the ring.")
     # RTP buffer of a core (int32): the host writes it for each launch
-    n.add("RTP_IDX_ROW_COUNT", 0, "Index in the RTP buffer: the x rows (L) of this launch.")
-    n.add("RTP_LEN", 1, "int32 in the RTP buffer of a core.")
+    n.add("RTP_IDX_ROW_COUNT", 0, "Index in the RTP buffer: the x rows processed in this launch.")
+    n.add("RTP_IDX_VALID", 1, "Index in the RTP buffer: valid token count (state_out captured at row valid).")
+    n.add("RTP_LEN", 2, "int32 in the RTP buffer of a core.")
     n.add("RTP_BUF_NAME", "cv_rtp", "The RTP buffer of core (c, k) is <RTP_BUF_NAME>_<c>_<k>.")
     # Ping-pong buffer of a core (int32)
     n.add("PP_IDX_RING", 0, "Index in the ping-pong buffer: the ring slot of the next input row.")
@@ -172,6 +175,7 @@ def make_numbers(config):
 def design(n, trace_size=0):
     ring_ty = vector(n.RING * n.W_MAX, bfloat16)
     w_ty = vector(n.TAPS * n.W_MAX, bfloat16)
+    st_ty = vector(n.STATE_ROWS * n.W_MAX, bfloat16)
     row_ty = vector(n.W_MAX, bfloat16)
     y_ty = vector(n.STEP_ROWS * n.W_MAX, bfloat16)
     work_ty = vector(n.STEP_ROWS * n.W_MAX, np.float32)
@@ -190,6 +194,7 @@ def design(n, trace_size=0):
         width = n.COL_WIDTH[c]
         ring = buffer(ct, ring_ty, name=f"cv_ring_{tag}", mem_bank=1)
         w = buffer(ct, w_ty, name=f"cv_w_{tag}", mem_bank=2)
+        st = buffer(ct, st_ty, name=f"cv_st_{tag}", mem_bank=0)
         # The STEP_ROWS y slots side by side (slot i at i * width): the last pass writes the rows in one loop.
         y = buffer(ct, y_ty, name=f"cv_y_{tag}", mem_bank=3)
         # fp32 rows of STEP_ROWS rows between the passes (kernel/conv1d.cc). Each pass reads and writes other
@@ -210,7 +215,7 @@ def design(n, trace_size=0):
         def _():
             zero_int32(pp, n.PP_LEN)  # one time: the BD chains start at slot 0
             for _ in range_(sys.maxsize):  # one iteration a launch: the kernel waits for the w rows
-                conv1d_core(ring, w, y, s, d, r0, c_, rtp, pp, constant(width),
+                conv1d_core(ring, w, st, y, s, d, r0, c_, rtp, pp, constant(width),
                             *[constant(CORE_LOCK_BASE + i) for i in
                               (LOCK_X_PROD, LOCK_X_CONS, LOCK_Y_PROD, LOCK_Y_CONS)])
 
@@ -248,7 +253,7 @@ def design(n, trace_size=0):
     def _():
         conv1d_core = external_func(
             "conv1d_core",
-            inputs=[ring_ty, w_ty, y_ty, work_ty, work_ty, work_ty, work_ty, rtp_ty, pp_ty] + [np.int32] * 5,
+            inputs=[ring_ty, w_ty, st_ty, y_ty, work_ty, work_ty, work_ty, work_ty, rtp_ty, pp_ty] + [np.int32] * 5,
             link_with="conv1d.o")
         zero_int32 = external_func("zero_int32", inputs=[pp_ty, np.int32], link_with="conv1d.o")
 
@@ -308,6 +313,7 @@ def design(n, trace_size=0):
             for c in range(n.COLS):  # the RTP words before the first push
                 for k in range(n.CORES):
                     npu_rtp_write(core_name(n.RTP_BUF_NAME, c, k), n.RTP_IDX_ROW_COUNT, L)
+                    npu_rtp_write(core_name(n.RTP_BUF_NAME, c, k), n.RTP_IDX_VALID, L)
             for c in range(n.COLS):
                 width = n.COL_WIDTH[c]
                 for k in range(n.CORES):

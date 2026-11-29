@@ -76,7 +76,7 @@ using ::std_ops::BdBatch;
 /// The columns of a launch of L rows: one for a short L (each more column costs BD writes on the one uC), else RUN_COLS.
 /// cols > 0 sets it (tests).
 inline int used_cols(int L, int cols = 0) {
-  return cols > 0 ? std::min(cols, (int)COLS) : L <= ONE_COL_ROWS ? 1 : RUN_COLS;
+  return cols > 0 ? std::min(cols, (int)COLS) : L <= ONE_COL_ROWS ? 1 : L <= TWO_COL_ROWS ? 2 : RUN_COLS;
 }
 
 /// The rows of column c, and its first row: the L rows split over the used columns.

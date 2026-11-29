@@ -19,7 +19,7 @@ conv1d = ["kernel/asm/cv_conv2.s"]
 [designs.bf16.io]
 in = { x = "bf16", w = "bf16", state_in = "bf16" }
 out = { y = "bf16", state_out = "bf16" }
-notes = "sequence(L, x, w, state_in, y, state_out). state_out can be the same buffer as state_in."
+notes = "sequence(L, x, w, state_in, y, state_out[, valid]). Static runlists keep valid = 0; dynamic calls can pass 0 < valid < L."
 [[designs.bf16.combo]]
 name = "default"
 types = { x = "bf16", w = "bf16", state_in = "bf16", y = "bf16", state_out = "bf16" }
@@ -45,7 +45,7 @@ conv1d_mxint8 = ["kernel/asm/cv_conv2.s", "kernel/asm/cvt_deq_put.s", "kernel/as
 [designs.mxint8.io]
 in = { x = "mx36", w = "bf16", state_in = "bf16" }
 out = { y = "mx33", state_out = "bf16" }
-notes = "state_out can be state_in. The DMA moves the bf16 state as int32 words."
+notes = "sequence(L, x, w, state_in, y, state_out[, valid]). Static runlists keep valid = 0; dynamic calls can pass 0 < valid < L."
 [[designs.mxint8.combo]]
 name = "mxint8_default"
 types = { x = "mx36", w = "bf16", state_in = "bf16", y = "mx33", state_out = "bf16" }

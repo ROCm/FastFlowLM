@@ -31,8 +31,8 @@ status = "general"
 
 [designs.mxint8]
 namespace = "attn_prefill_mx"
-programs = ["attn_prefill_mx"]
-kernels = ["attn_prefill_mx"]
+programs = ["attn_prefill_mx", "attn_prefill_mx_s"]
+kernels = ["attn_prefill_mx", "attn_prefill_mx_s"]
 seq = "host/attn_prefill_mxint8_seq.hpp"
 config = "config.toml"
 tests = ["test_attn_prefill_mx"]
@@ -44,7 +44,7 @@ trace_toml = "trace_mxint8.toml"
 in = { hdr = "int32", q = "mx36", gate = "mx36", k = "mx33", v = "mx33" }
 out = { out = "mx36" }
 inout = { scratch = "bf16" }
-notes = "scratch holds the dequantized K pieces, V^T blocks and a dump area."
+notes = "Two images selected by L: attn_prefill_mx_s (short L, 1-phase direct MX33 K/V) and attn_prefill_mx (V^T dequantized once to scratch across all 12 cores, K streamed directly as MX33)."
 [[designs.mxint8.combo]]
 name = "mxint8_default"
 types = { hdr = "int32", q = "mx36", gate = "mx36", k = "mx33", v = "mx33", out = "mx36", scratch = "bf16" }

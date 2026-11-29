@@ -318,29 +318,29 @@ and 1 of column 0 and its mem tile (all 4 cores overran the 4 MiB buffer).
 y[L x N] = x W^T on the 12 cores of npu3. x and y are MX36 (32 values a block: 4 x [exponent][8 int8], 36 B).
 W is Q4_K in DDR (frozen format). Optional GLU: h = bf16(bf16(silu(g)) u) on interleaved gate/up panels, then MX36.
 This is the MXINT8 version of `../bf16`. The interface matches it: `dqmm_mxint8::plan()`, `linear_rows(k, L, N, glu)`,
-`linear_metadata(K, L, N, glu, x, w, y[, resident[, y_bf16]])`, MoE `jobs_metadata(k, glu, job_rows, n_jobs, N, x, w, y)`
-in `host/dqmm_mxint8_seq.hpp`. Notes and results: `NOTES.md`.
-The result is not bit-exact (user, 2026-11-25). The test uses `mxint8_ref::check` (cos >= 0.999, rel L2 <= 3e-2).
+`linear_metadata(K, L, N, glu, x, w, y[, resident[, y_bf16]])`, MoE `jobs_metadata(k, glu, job_rows, n_jobs, N, x, w, y)`,
+and `panel_metadata(L, x, w, y)` (`shared_panel`, `padded_rows`, `AB_K`, `kRoundCols = 64`) in `host/dqmm_mxint8_seq.hpp`.
+Notes and results: `NOTES.md`.
+The MX36 output path uses `mxint8_ref::check` (cos >= 0.999, rel L2 <= 3e-2). `dqmm_ab_mx` and `y_bf16` match RNE(fp32) on `xm`.
 
 ## bf16 y (run-time option)
 - `y_bf16 = true` writes y as bf16 (row-major, `linear_rows(K, L, N, false)` x N x 2 B). x stays MX36, W stays Q4_K.
 - Call: `dqmm_mxint8::linear_metadata(K, L, N, false, x, w, y, false, true)`. Rows from L up are padding.
 - The fp32 sums are rounded to bf16 (RNE). No MX quantize step. Error vs the fp32 reference: rel L2 about 1.7e-3.
 - GLU with a bf16 y is refused (exception). MoE `jobs_metadata` has no bf16 y.
-- Both programs support it. `plan()` is the same for both y types. N 256 goes to `dqmm_mxs`.
+- Both `dqmm_mx` (N >= 256) and `dqmm_mxs` (N % 64 == 0) support it. `plan()` selects the faster program.
 - The test: `--set ybf` (K 2048, N 9216/4096/512/256, L 1..4097), or `--ybf 1` with `--cases`.
 
 ## Programs
 | Program | Design | Kernel | Use |
 |---|---|---|---|
-| `dqmm_mx` | `iron/dqmm_mx_design.py` | `kernel/dqmm_mx.cc` + `asm/mx_leaf.s`, `asm/mx_leaf32.s`, `asm/mx_cvt.s` | small L; K above X_K (K parts) |
-| `dqmm_mxs` | `iron/dqmm_mxs_design.py` | `kernel/dqmm_mxs.cc` + `asm/mx_leafs.s`, `asm/mx_cvt.s` | large L (stream) |
+| `dqmm_mx` | `iron/dqmm_mx_design.py` | `kernel/dqmm_mx.cc` + `asm/mx_leaf.s`, `asm/mx_leaf32.s`, `asm/mx_cvt.s`, `asm/glu_asm.s` | small L (N >= 256, R = 1..8); MoE jobs; K above X_K |
+| `dqmm_mxs` | `iron/dqmm_mxs_design.py` | `kernel/dqmm_mxs.cc` + `asm/mx_leafs.s`, `asm/mx_cvt.s`, `asm/glu_asm.s` | large L (stream) |
+| `dqmm_ab_mx` | `iron/dqmm_ab_mx_design.py` | `kernel/dqmm_ab_mx.cc` | shared bf16 panel `[AB_K/256][8][64][32]` from MX36 x -> bf16 y `[L, 64]` |
 
-- `plan()` picks the program with the lower cost model (fit on HW, see NOTES "Wave 1"). `resident = true` refuses K > X_K.
-- L, K, N and GLU are run-time values. `config.toml`: `K_PAD`, `X_K`, `X_ROWS`, `STREAM_ROWS`.
-- The runtime sequence runs on uC 0 (single uC).
-- All programs rerun (the metadata sets `rerun = true`).
-- mxs at y row stride % 1 KiB == 0 (N % 8192) is +14..22 % slower (DDR lane, see NOTES "Wave 1b").
+- `plan()` picks the program with the lower cost model. `resident = true` refuses K > X_K.
+- L, K, N and GLU are run-time values. `configs/mxint8.toml`: `AB_K` (optional, default 2048), `K_PAD`, `X_K`, `X_ROWS`, `STREAM_ROWS`.
+- The runtime sequence runs on uC 0 (single uC). All programs set `rerun = true`.
 
 ## Hand asm
 The `.s` files are checked in. The Makefile does not generate them. To regenerate (from `kernel/asm/`, PEANO_BIN set):
@@ -348,6 +348,7 @@ The `.s` files are checked in. The Makefile does not generate them. To regenerat
 python3 gen_leaf36_asm.py mx_leaf.s acc
 python3 gen_leaf36_asm.py mx_leafs.s regs
 python3 gen_leaf36_asm.py mx_leaf32.s acc 32
+python3 gen_glu_asm.py
 CV_II=15 python3 gen_cvt_asm.py --seed 1 --tries 20000 -o mx_cvt.s
 ```
 The leaf commands give the checked-in files (checked 2026-11-25). The convert command was checked 2026-11-23.

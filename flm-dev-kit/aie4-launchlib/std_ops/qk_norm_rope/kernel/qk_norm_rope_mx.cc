@@ -31,11 +31,15 @@
 #include <algorithm>
 #include <type_traits>
 
+#include "aie4_mx.hpp"
 #include "qk_norm_rope_mx_params.hpp"
 
 /// Step 3 of norm_rope for a q row (heads = 2 pairs): kernel/asm/qn_heads.s (made by gen_qn_asm.py for these sizes).
 extern "C" void qn_heads_asm(bfloat16 *x, const bfloat16 *w, int8_t *mx, const float *inv, const bfloat16 *cs,
                              int32_t pairs);
+extern "C" void qnr_deq36_asm(bfloat16 *o, const uint8_t *mx, int32_t pairs, int32_t step);
+extern "C" void qnr_put_mx33_asm(const bfloat16 *x, int32_t blocks, int32_t tlast_last);
+extern "C" void qnr_v_deq36_put_asm(const uint8_t *mx, int32_t heads, int32_t step, int32_t tlast_last);
 
 namespace qk_norm_rope_mx {
 
@@ -248,6 +252,10 @@ __attribute__((noinline)) void make_identity(int8_t *idm) {
 /// and q + 144 into 256 bf16 at y, then q += step B, y += 256. A write never passes a later read, so the loads can
 /// move up (restrict). The matrix holds the identity. A FIFO reset for each pop (conv1d: one FIFO gave wrong values).
 __attribute__((noinline)) void deq36(bf16 *restrict o, const uint8_t *restrict mx, int pairs, int step) {
+  if (pairs >= 4 && (pairs & 1) == 0) {
+    qnr_deq36_asm(o, mx, pairs, step);
+    return;
+  }
   const uint8_t *restrict q = mx;
   bf16 *restrict y = o;
 #pragma clang loop min_iteration_count(1)
@@ -284,10 +292,11 @@ static_assert(K_BATCH <= MAX_HEADS && K_BATCH <= K_SLOTS && K_BATCH <= ROPE_SLOT
 __attribute__((noinline)) static void trace_sync0() { event0(); }
 __attribute__((noinline)) static void trace_sync1() { event1(); }
 
-/// pp[0 .. n) = 0. The core calls it one time, before its loop.
-extern "C" void zero_int32(int32_t *p, int32_t n) {
+/// pp[0 .. n) = 0, and stage the E = 127 MX identity matrix one time before the launch loop.
+extern "C" void qk_norm_rope_mx_init(int32_t *p, int32_t n, int8_t *idm) {
   for (int32_t i = 0; i < n; i++)
     p[i] = 0;
+  aie4_common::mx_load_identity(idm, 127);
 }
 
 /// One launch of q core r of a column. The header: W_PIECES rope items = q_norm. Then the column has
@@ -295,7 +304,7 @@ extern "C" void zero_int32(int32_t *p, int32_t n) {
 /// goes on where the launch before stopped: row i of the launch is for core (pp[PP_IDX_PHASE] + i) % Q_CORES.
 /// A row (Q_HEADS heads) is in the slot pp[PP_IDX_SLOT], its rope row in the slot pp[PP_IDX_ROPE], its MX36
 /// output in the qm slot pp[PP_IDX_QM].
-extern "C" void qr_q(bf16 *qa0, bf16 *qa1, int8_t *qm0, int8_t *qm1, bf16 *w, bf16 *ro0, bf16 *ro1, int8_t *idm,
+extern "C" void qr_q(bf16 *qa0, bf16 *qa1, int8_t *qm0, int8_t *qm1, bf16 *w, bf16 *ro0, bf16 *ro1,
                      const int32_t *rtp, int32_t *pp, int32_t r, int32_t q_full, int32_t q_free, int32_t rope_free,
                      int32_t rope_full, int32_t qm_free, int32_t qm_full) {
   aie::set_rounding(aie::rounding_mode::conv_even);
@@ -304,8 +313,6 @@ extern "C" void qr_q(bf16 *qa0, bf16 *qa1, int8_t *qm0, int8_t *qm1, bf16 *w, bf
   int8_t *const qm[QM_SLOTS] = {qm0, qm1};
   const Locks lk{(unsigned)q_full, (unsigned)q_free, (unsigned)rope_free, (unsigned)rope_full};
   int slot = pp[PP_IDX_SLOT], rope = pp[PP_IDX_ROPE], qs = pp[PP_IDX_QM];
-  make_identity(idm);
-  stage((const uint8_t *)idm);
   for (int i = 0; i < W_PIECES; i++) { // the header
     acquire_greater_equal(ro[rope], lk.rope_full, 1);
     copy_piece(w + i * ROPE_DIM, ro[rope]);
@@ -362,13 +369,11 @@ static void bd_words(const int32_t *param, const int32_t *rtp, int32_t *bdw) {
 /// of the ring ka; the rope row of a k row is a slot of the ring ro (the k rows have 2 n rope rows).
 /// A batch is up to K_BATCH rows, in the ring up to its end: a few lock operations and one rsqrt for
 /// all of them. Each row goes out on the output stream as HEAD_DIM / 32 MXINT8 blocks (33 B each).
-extern "C" void qr_kv(bf16 *ka, bf16 *w, bf16 *ro, int8_t *idm, const int32_t *rtp, int32_t *bdw, int32_t *pp, int32_t k_full,
+extern "C" void qr_kv(bf16 *ka, bf16 *w, bf16 *ro, const int32_t *rtp, int32_t *bdw, int32_t *pp, int32_t k_full,
                       int32_t k_free, int32_t rope_free, int32_t rope_full, int32_t bdw_lock) {
   aie::set_rounding(aie::rounding_mode::conv_even);
   const Locks lk{(unsigned)k_full, (unsigned)k_free, (unsigned)rope_free, (unsigned)rope_full};
   int slot = pp[PP_IDX_SLOT], rope = pp[PP_IDX_ROPE];
-  make_identity(idm);
-  stage((const uint8_t *)idm); // the k core has no other matrix use
   acquire_greater_equal(ro, lk.rope_full, K_HDR_ROWS); // the header
   bd_words((const int32_t *)(ro + rope * ROPE_DIM), rtp, bdw); // the RTP words: written before the push of the header
   release(bdw, (unsigned)bdw_lock, 1);
@@ -387,10 +392,15 @@ extern "C" void qr_kv(bf16 *ka, bf16 *w, bf16 *ro, int8_t *idm, const int32_t *r
     deq36(x, (const uint8_t *)(x + HEAD_MX_OFFSET), b, 2 * HEAD_DIM);
     norm_rope<1>(x, w, cs, b, nullptr);
     release(cs, lk.rope_free, b);
-    for (int i = 0; i < b * HEAD_DIM; i += MX_BLOCK) { // b rows of MXINT8 blocks
-      aie::accum<accfloat, MX_BLOCK> a;
-      a.from_vector(aie::load_v<MX_BLOCK>(x + i));
-      put_ms_v32mxint8_ebs32((v32accfloat)a, 0);
+    const int k_blocks = b * (HEAD_DIM / MX_BLOCK);
+    if (k_blocks >= 8 && k_blocks % 4 == 0) {
+      qnr_put_mx33_asm(x, k_blocks, 0);
+    } else {
+      for (int i = 0; i < b * HEAD_DIM; i += MX_BLOCK) {
+        aie::accum<accfloat, MX_BLOCK> a;
+        a.from_vector(aie::load_v<MX_BLOCK>(x + i));
+        put_ms_v32mxint8_ebs32((v32accfloat)a, 0);
+      }
     }
     release(x, lk.k_done, b);
     j += b;
@@ -404,17 +414,31 @@ extern "C" void qr_kv(bf16 *ka, bf16 *w, bf16 *ro, int8_t *idm, const int32_t *r
   for (int j = 0; j < KV_HEADS * rows;) { // the v rows
     const int b = std::min(KV_HEADS * rows - j, K_SLOTS - slot);
     bf16 *x = ka + slot * HEAD_DIM;
+    const int32_t last = j + b == KV_HEADS * rows;
     acquire_greater_equal(x, lk.k_full, b);
-    deq36(x, (const uint8_t *)(x + HEAD_MX_OFFSET), b, 2 * HEAD_DIM);
-    for (int i = 0; i < b * HEAD_DIM - MX_BLOCK; i += MX_BLOCK) {
-      aie::accum<accfloat, MX_BLOCK> a;
-      a.from_vector(aie::load_v<MX_BLOCK>(x + i));
-      put_ms_v32mxint8_ebs32((v32accfloat)a, 0);
+    if constexpr (HEAD_DIM == 256) {
+      if (b >= 3) {
+        qnr_v_deq36_put_asm((const uint8_t *)(x + HEAD_MX_OFFSET), b, 2 * HEAD_DIM, last);
+      } else {
+        deq36(x, (const uint8_t *)(x + HEAD_MX_OFFSET), b, 2 * HEAD_DIM);
+        qnr_put_mx33_asm(x, b * (HEAD_DIM / MX_BLOCK), last);
+      }
+    } else {
+      deq36(x, (const uint8_t *)(x + HEAD_MX_OFFSET), b, 2 * HEAD_DIM);
+      const int v_blocks = b * (HEAD_DIM / MX_BLOCK);
+      if (v_blocks >= 8 && v_blocks % 4 == 0) {
+        qnr_put_mx33_asm(x, v_blocks, last);
+      } else {
+        for (int i = 0; i < b * HEAD_DIM - MX_BLOCK; i += MX_BLOCK) {
+          aie::accum<accfloat, MX_BLOCK> a;
+          a.from_vector(aie::load_v<MX_BLOCK>(x + i));
+          put_ms_v32mxint8_ebs32((v32accfloat)a, 0);
+        }
+        aie::accum<accfloat, MX_BLOCK> a;
+        a.from_vector(aie::load_v<MX_BLOCK>(x + b * HEAD_DIM - MX_BLOCK));
+        put_ms_v32mxint8_ebs32((v32accfloat)a, last);
+      }
     }
-    // TLAST on the last block of a launch: it flushes the partial 512-bit beat (odd rows) and ends the frame
-    aie::accum<accfloat, MX_BLOCK> a;
-    a.from_vector(aie::load_v<MX_BLOCK>(x + b * HEAD_DIM - MX_BLOCK));
-    put_ms_v32mxint8_ebs32((v32accfloat)a, j + b == KV_HEADS * rows);
     release(x, lk.k_done, b);
     j += b;
     slot += b;

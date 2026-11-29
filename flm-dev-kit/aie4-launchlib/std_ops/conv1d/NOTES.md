@@ -273,8 +273,11 @@ Time of a pair: L 1 99.2, L 37 163.6, L 256 576.0, L 2048 4135.9 us.
 - Core bound at all L >= 37. The time is the time of the 768-channel cores (column 0). The MX y band of a core must
   be whole 32-bit words: a multiple of 4 blocks = 128 channels. D 8192 = 64 x 128, so 4 of the 12 cores get 6 x 128
   = 768 channels (bf16 `conv1d`: 704). Per channel the new op is about 3 % faster than bf16 `conv1d`.
-- The loops: `rcy_deq_put` runs at II 24 a 4 vectors = 6 cycles a vector, the port rate of the MX put. `cv_conv2`:
-  8 cycles a trip of 2 rows (V slot full). `pass_d`: 2 cycles a vector (V bound).
+- The loops (after 2026-11-28 optimization, section 11): `rcy_deq_put` and `rcy_put` run at L = 21 cycles per 4 vectors
+  = 5.25 cycles a vector (14-cycle prologue, `lc = nq - 1`; bound by 8 M-slot `vsub.32` ops and 5 temp y registers, not
+  the stream port: 4 MX33 blocks = 132 B = 2.06 stream beats, and `cvt_deq_put` runs 4 blocks in 10 cycles = 2.50 cyc/vec).
+  `cv_conv4`: single 16-cycle ZOL across 4 rows (V slot full, 11 L1 loads vs 18 in 2x `cv_conv2`, zero bank conflicts).
+  `pass_d`: 2 cycles a vector (V bound).
 - `make trace` (L 256, column 0, HW run 2026-11-25, `build/trace/conv1d_mxint8/summary.txt`): 104.3k cycles (117.1k
   before lever 2), issue 94 %. Core 0,3: `rcy_deq_put` 43.0k (41 %, 24.3 cycles a trip of 4 vectors, the port rate),
   `cv_conv2` 29.6k (28 %, 8.0 a trip, V bound), `pass_d` 15.1k (14.5 %, 2.0 a vector, V bound), the step glue 7.7k
@@ -337,3 +340,41 @@ build/test_conv1d_gdn_chain.exe --package build/pkg [--L 1,37,256,2048]
   schedule and timing rules are in its docstring). The Makefile assembles the checked-in `.s` files.
 - PM: silu 9948 B, none 8932 B (largest image; 16 KB bank; HW build 2026-11-26).
 - Work logs: `<work>/r2/mxint8/w/W2-conv/` (build and test logs of 2026-11-25), `<work>/r2/mxint8/conv1d/`.
+
+## 10. 2026-11-28: `valid < L` NPU state capture (`bf16` and `mxint8`)
+
+- `host/conv1d_seq.hpp` and `host/conv1d_mxint8_seq.hpp` add optional `int valid = 0` (`0` means `valid = L`) to
+  `sequence(...)` and `metadata(...)`. Static runlists built once for a fixed chunk `L` keep `valid = 0` (all 4 shim
+  MM2S channels per column already feed cores 0..3, and `SHIM_BD_X`/`SHIM_BD_Y` lengths are fixed at build time),
+  while dynamic runlists can pass `0 < valid < L` at call build time.
+- When `0 < valid < L`, the sequence runs `n = min(L, ceil(valid / 32) * 32)` rows so `y` covers the full 32-row chunk
+  for `gdn_prefill`, and writes `RTP_IDX_ROW_COUNT = n` and `RTP_IDX_VALID = valid` (`RTP_LEN = 2`).
+- Each core saves the 3 input rows `[state_in; x][valid .. valid + STATE_ROWS - 1]` into its L1 `st` buffer before the
+  input ring overwrites them, then streams `st` as `state_out` (`[STATE_ROWS][D]` bf16). When `valid == L`, the kernel
+  streams directly from the input ring with no extra copy.
+- Verified on HW (2026-11-28, `make test DESIGN=bf16` and `make test DESIGN=mxint8`, `ACTIVATION` `"silu"` and `"none"`):
+  all `(L, valid)` cases `(128, 37)`, `(512, 300)`, `(64, 37)`, `(32, 3)`, `(32, 2)` pass with bit-exact `state_out`
+  (in-place and out-of-place reruns) and 0 `mxint8` blocks off.
+
+## 11. 2026-11-28: `conv1d_mxint8` core-bound optimization (`L = 21` `rcy_deq_put`, single-ZOL `cv_conv4`, `cvt_deq_put` `L = 10`)
+
+Root cause of `609.4 us` (`59.4 GB/s`) at `L = 2048` (verified 2026-11-28, HW `make trace DESIGN=mxint8`, `TRACE_L = 256`, Col 0 `W = 768`):
+- Note on GB/s: `conv1d_mxint8` transfers 17,664 B/row (9,216 B MX36 `x` + 8,448 B MX33 `y`) vs 32,768 B/row in `bf16` (0.539x bytes/row).
+- Core `(0,2)..(0,5)` total 96.1k cycles (92.0 % issue rate, zero x-lock / mem-tile stall -> 100 % core-compute bound on Col 0):
+  `rcy_deq_put` 39.2k (40.8 %, `L = 24` ZOL + 44-cyc prologue), `cv_conv2` x2 28.5k (29.6 %, 22.6k ZOL + 5.9k call/prologue/epilogue/219 L1 bank-conflict stalls), `pass_d` 13.7k (14.2 %, II = 2.0 V-bound), `conv_launch` 13.0k (13.5 %, 7.6k `h_cons` wait + 3.9k step glue).
+
+Optimizations applied (verified 2026-11-28, HW run, 0 blocks off, identical `y hash` across `L = 1 .. 65536`):
+1. `rcy_deq_put` and `rcy_put` (`kernel/asm/gen_rcy_asm.py`): 4-vector modulo schedule tightened from `L = 24` (6.00 cyc/vec, 44-cyc prologue) to `L = 21` (5.25 cyc/vec, 14-cyc prologue, `lc = nq - 1`), converting `d2 -> r0'` in place with `vsub.32` and keeping all 12 vector loads per unit as 1024-bit `vldb` in B-slot while `y0` (`mxi_y0`), `y1` (`1.0f`), and `y6` (`RCP_MAGIC`) stay untouched. (HW rule found: 512-bit `vlda` loads to Bank 3 `d` collide with unaligned 144 B `xs` FIFO pops across 128 B boundaries.)
+2. `cvt_deq_put` (`ACTIVATION = "none"`): tightened to `L = 10` cycles / 4 vectors (2.50 cyc/vec, 7-cyc prologue, `lc = nq - 1`).
+3. Single-ZOL 4-row `cv_conv4` (`kernel/asm/gen_conv_asm.py`, `II = 16`, `lc = n - 1`, zero stack frame): computes all 4 rows in one pass over `n` 32-channel blocks (`y4..y7` accumulators, `p0` stride `m0/m1`, `p7` stride `m2/m3`), placing all 4 `w` loads in A-slot (Bank 2) and all 7 `x` loads in B-slot (Bank 1) (11 loads vs 18 in 2x `cv_conv2`, zero bank conflicts). (HW rule found: `lda rX, [pY]` -> scalar ALU `sub` has 5-cycle latency on AIE4, vs 4 cycles for `lda pX`.) Stack-free `cv_conv2` (`p6, p7` saved in `r28, r29`) also trims `bf16` `conv1d` (`659.5 -> 631.3 us` at `L = 2048`, PM 6,636 B).
+4. `load_identity(ident)` gated by `rows.pp[PP_IDX_ID] == 0` so the MX identity matrix is built and staged once on the first launch (`PP_LEN = 2`).
+
+Measured on HW (2026-11-28, `D = 8192, TAPS = 4`, PM `12,168 B` silu / `8,804 B` none, 0 blocks off, state exact):
+
+| variant / metric | L = 256 | L = 1024 | L = 2048 | L = 4096 | L = 8192 | L = 65536 |
+|---|---:|---:|---:|---:|---:|---:|
+| `mxint8` silu before (`1c+100r` / `>2k: 20r`) | 87.7 us (51.6 GB/s) | 315.4 us (57.3 GB/s) | 609.4 us (59.4 GB/s) | 1212.0 us (59.7 GB/s) | - | 18770.0 us (61.7 GB/s) |
+| `mxint8` silu after (`1c+100r` / `>2k: 20r`, med of 5) | **80.1 us (56.5 GB/s)** | **286.2 us (63.1 GB/s)** | **554.7 us (65.2 GB/s)** | **1121.5 us (64.5 GB/s)** | **2184.0 us (66.3 GB/s)** | **17180.0 us (67.4 GB/s)** |
+| `mxint8` silu after (`1c+20r`, `LAUNCHES=20`, med of 7) | 81.4 us (55.6 GB/s) | 306.3 us (59.1 GB/s) | **575.3 us (62.9 GB/s)** (was 630.5) | **1112.5 us (65.0 GB/s)** | **2162.6 us (66.9 GB/s)** | **17179.3 us (67.4 GB/s)** |
+| `mxint8` `ACTIVATION=none` (`1c+20r`, med of 5) | 62.8 us (72.0 GB/s) (was 78.4) | - | **385.2 us (93.9 GB/s)** (was 539.1) | - | - | - |
+| `bf16` `conv1d` silu (`1c+100r` / `>2k: 20r`, med of 5) | 93.8 us (89.4 GB/s) | 331.1 us (101.2 GB/s) | **631.3 us (106.3 GB/s)** | 1273.8 us (105.4 GB/s) | 2511.2 us (106.9 GB/s) | 19807.7 us (108.4 GB/s) |

@@ -71,7 +71,7 @@ CONFIG = {
 
 MAX_CHUNK_LEN = 2048  # most values in a chunk: L1 has x, z, y (2 slots MX), w, x and z as fp32, the identity
 FIRST_ROW = 2         # array row of the first core
-SLOTS = 2             # mem tile slots for each core and stream
+SLOTS = 4             # mem tile slots for each core and stream
 
 # Core DMA channels
 CT_S2MM_XZ, CT_S2MM_W = 0, 1
@@ -125,7 +125,7 @@ def make_numbers(config):
 
 def design(n, trace_size=0):
     mx_ty = vector(n.CHUNK_BYTES, np.int8)
-    f_ty = vector(n.CHUNK_LEN, np.float32)
+    b_ty = vector(n.CHUNK_LEN, bfloat16)
     id_ty = vector(n.ID_BYTES, np.int8)
     w_ty = vector(n.HEAD, bfloat16)
     rtp_ty = vector(n.RTP_LEN, np.int32)
@@ -134,17 +134,17 @@ def design(n, trace_size=0):
     MT_S2MM_X, MT_S2MM_Z, MT_S2MM_Y = 0, 1, 2  # y of core k on MT_S2MM_Y + k
     MT_MM2S_XZ, MT_MM2S_Y = 0, n.CORES         # x and z to core k on MT_MM2S_XZ + k
 
-    def core_tile(ct, c, k, chunk_fn, take_w, zero_int32):
+    def core_tile(ct, c, k, chunk_fn, take_w, init_fn):
         """Core k of column c: L1 buffers, locks, the core body and its DMA."""
         tag = f"{c}_{k}"
-        x = [buffer(ct, mx_ty, name=f"rgm_x{i}_{tag}", mem_bank=1) for i in range(2)]
-        z = [buffer(ct, mx_ty, name=f"rgm_z{i}_{tag}", mem_bank=2) for i in range(2)]
-        y = [buffer(ct, mx_ty, name=f"rgm_y{i}_{tag}", mem_bank=2) for i in range(2)]
-        wf = buffer(ct, f_ty, name=f"rgm_wf_{tag}", mem_bank=3)  # w as fp32, CHUNK_HEADS times
-        xf = buffer(ct, f_ty, name=f"rgm_xf_{tag}", mem_bank=0)  # x of the chunk as fp32, then x w s
-        zf = buffer(ct, f_ty, name=f"rgm_zf_{tag}", mem_bank=1)  # z of the chunk as fp32
-        ident = buffer(ct, id_ty, name=f"rgm_id_{tag}")
-        w_in = buffer(ct, w_ty, name=f"rgm_w_in_{tag}")
+        x = [buffer(ct, mx_ty, name=f"rgm_x{i}_{tag}", mem_bank=2 * i) for i in range(2)]
+        z = [buffer(ct, mx_ty, name=f"rgm_z{i}_{tag}", mem_bank=2 * i + 1) for i in range(2)]
+        y = [buffer(ct, mx_ty, name=f"rgm_y{i}_{tag}", mem_bank=3 * i) for i in range(2)]
+        xb = buffer(ct, b_ty, name=f"rgm_xb_{tag}", mem_bank=1)
+        zb = buffer(ct, b_ty, name=f"rgm_zb_{tag}", mem_bank=2)
+        wb = buffer(ct, b_ty, name=f"rgm_wb_{tag}", mem_bank=3)
+        ident = buffer(ct, id_ty, name=f"rgm_id_{tag}", mem_bank=0)
+        w_in = buffer(ct, w_ty, name=f"rgm_w_in_{tag}", mem_bank=0)
         rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, k))
         pp = buffer(ct, pp_ty, name=f"rgm_pp_{tag}")
 
@@ -155,15 +155,15 @@ def design(n, trace_size=0):
 
         @core(ct, stack_size=4096)
         def _():
-            zero_int32(pp, n.PP_LEN)     # one time: the BD chains start at slot 0
+            init_fn(pp, n.PP_LEN, ident)   # one time: pp = 0 and stage E=126 MX identity
             for _ in range_(sys.maxsize):  # one iteration a launch
                 acquire(w_cons)
-                take_w(w_in, wf, ident)
+                take_w(w_in, wb)
                 for _ in range_(rtp[n.RTP_IDX_CHUNK_COUNT]):
                     acquire(x_cons)
                     acquire(z_cons)
                     acquire(y_prod)
-                    chunk_fn(x[0], x[1], z[0], z[1], y[0], y[1], wf, xf, zf, pp)
+                    chunk_fn(x[0], x[1], z[0], z[1], y[0], y[1], wb, xb, zb, pp)
                     release(y_cons)
                     release(z_prod)
                     release(x_prod)
@@ -210,10 +210,10 @@ def design(n, trace_size=0):
 
     @device(AIEDevice.npu3)
     def _():
-        chunk_fn = external_func("rms_gated_mxint8_chunk", inputs=[mx_ty] * 6 + [f_ty, f_ty, f_ty, pp_ty],
+        chunk_fn = external_func("rms_gated_mxint8_chunk", inputs=[mx_ty] * 6 + [b_ty, b_ty, b_ty, pp_ty],
                                  link_with="rms_gated_mxint8.o")
-        take_w = external_func("rms_gated_mxint8_take_w", inputs=[w_ty, f_ty, id_ty], link_with="rms_gated_mxint8.o")
-        zero_int32 = external_func("zero_int32", inputs=[pp_ty, np.int32], link_with="rms_gated_mxint8.o")
+        take_w = external_func("rms_gated_mxint8_take_w", inputs=[w_ty, b_ty], link_with="rms_gated_mxint8.o")
+        init_fn = external_func("rms_gated_mxint8_init", inputs=[pp_ty, np.int32, id_ty], link_with="rms_gated_mxint8.o")
 
         shims = [tile(c, 0) for c in range(n.COLS)]
         mems = [tile(c, 1) for c in range(n.COLS)]
@@ -233,7 +233,7 @@ def design(n, trace_size=0):
 
         for c in range(n.COLS):
             for k in range(n.CORES):
-                core_tile(cores[c][k], c, k, chunk_fn, take_w, zero_int32)
+                core_tile(cores[c][k], c, k, chunk_fn, take_w, init_fn)
             mem_tile(mems[c], c)
 
             dma_flow(shims[c], n.SHIM_MM2S_X, mems[c], MT_S2MM_X)

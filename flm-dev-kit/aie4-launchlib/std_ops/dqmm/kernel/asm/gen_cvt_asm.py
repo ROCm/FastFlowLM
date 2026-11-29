@@ -38,12 +38,12 @@ FIX = {"zero": "r0", "cf32": "r8", "cbf": "r9", "m62": "r16", "m63": "r17", "mod
        "cnt": "r28", "v1": "r29", "mv": "r30", "m0": "m0", "t3": "r31", "h3": "r31", "d3": "r31"}
 CONST = {"zero", "cf32", "cbf", "m62", "m63", "m28", "m29", "seven", "eight", "s64", "n960", "p1088", "bias", "ones"}
 INIT = {"cnt"}                                         # values with a setup value for i + dl < 0
-X_BIAS, Y_ONES = 13, 7
-POOL = {"Y": [0, 1, 2, 3, 4, 5], "X": list(range(13)), "Rpair": [2, 4, 6], "RpairM": [10, 12, 14, 2, 4, 6],
+X_BIAS, ONES_REG = 15, "cmbl31"
+POOL = {"Y": [0, 1, 2, 3, 4, 5, 6], "X": list(range(15)), "RlowM": list(range(10, 16)) + list(range(1, 8)), "Rpair": [2, 4, 6], "RpairM": [10, 12, 14, 2, 4, 6],
         "Rlow": [1, 2, 3, 4, 5, 6, 7]}
 PA_POS = {f"{rr}{g}": 2 * rr + g for rr in range(4) for g in range(2)}  # a2 order in an iteration (anchor 31 = 7)
-PC_POS = {f"o{g}{pr}": 2 * g + pr for g in range(2) for pr in range(2)}  # c2 pair order (anchor o11 = 3)
-ANCH = {"pa": 7, "pc": 3}  # the caller passes a2 + 7 and c2 + 6: the anchor loads post-increment, the rest use offsets
+PC_BYTE = {"o0_0": 0, "o0_1": 4, "o0_2": 8, "o0_3": 12, "o10": 16, "o11": 24}
+ANCH = {"pa": 7, "pc": 24}  # the caller passes a2 + 7 and c2 + 6: the anchor loads post-increment, the rest use offsets
 PTR = {"pq0": "p0", "pq1": "p1", "pa": "p3", "pc": "p4"}
 
 
@@ -77,16 +77,18 @@ def template(srows):
             add(f"SH{v}", "m", "M", f"vshuffle\t{{x{v}}}, {{u{w}}}, x{X_BIAS}, {FIX['m63' if h else 'm62']}",
                 [(f"x{v}", None)], [(f"u{w}", "Mv", None, 0), ("bias", "Mv", None, 0), ("m63" if h else "m62", "Ms", None, 0)])
             vcls[f"x{v}"] = "X"
-    for g in range(2):
-        for pr in range(2):
-            o = f"o{g}{pr}"
-            vcls[o] = "RpairM" if {f"{2 * pr}{g}", f"{2 * pr + 1}{g}"} <= set(srows) else "Rpair"
-            pos = PC_POS[o]
-            adr = f"[{PTR['pc']}], #32" if pos == 3 else f"[{PTR['pc']}, #{8 * pos - 24}]"
-            add(f"LO{g}{pr}", "a", "lda", f"lda\t{{{o}}}, {adr}", [(o, None)], [], mem=("pc", pos))
+    for rr in range(4):
+        o, bo = f'o0_{rr}', PC_BYTE[f'o0_{rr}']
+        vcls[o] = 'RlowM' if f'{rr}0' in srows else 'Rlow'
+        add(f'LO0_{rr}', 'a', 'lda', f'lda\t{{{o}}}, [{PTR["pc"]}, #{bo - 24}]', [(o, None)], [], mem=('pc', bo))
+    for pr in range(2):
+        o, bo = f'o1{pr}', PC_BYTE[f'o1{pr}']
+        vcls[o] = 'RpairM' if {f'{2 * pr}1', f'{2 * pr + 1}1'} <= set(srows) else 'Rpair'
+        adr = f'[{PTR["pc"]}], #32' if bo == 24 else f'[{PTR["pc"]}, #{bo - 24}]'
+        add(f'LO1{pr}', 'a', 'lda', f'lda\t{{{o}}}, {adr}', [(o, None)], [], mem=('pc', bo))
     for rr, g in VECS:
         v = f"{rr}{g}"
-        o, half = f"o{g}{rr // 2}", ("lo" if rr % 2 == 0 else "hi")
+        o, half, osuf = (f'o0_{rr}', None, '') if g == 0 else (f'o1{rr // 2}', ('lo' if rr % 2 == 0 else 'hi'), '.' + ('lo' if rr % 2 == 0 else 'hi'))
         pos = PA_POS[v]
         adr = f"[{PTR['pa']}], m2" if pos == 7 else f"[{PTR['pa']}, #{2 * pos - 14}]"
         add(f"LA{v}", "a", "lda", f"lda.s16\t{{a{v}}}, {adr}", [(f"a{v}", None)], [], mem=("pa", pos))
@@ -94,9 +96,9 @@ def template(srows):
         vcls[f"acc{v}"] = "Y"
         vcls[f"res{v}"] = "Y"
         if v in srows:
-            add(f"VU{v}", "m", "M", f"vbcst.32\t{{acc{v}}}, {{{o}.{half}}}", [(f"acc{v}", None)], [(o, "Ms", half, 0)])
+            add(f"VU{v}", "m", "M", f"vbcst.32\t{{acc{v}}}, {{{o}{osuf}}}", [(f"acc{v}", None)], [(o, "Ms", half, 0)])
         else:
-            add(f"VU{v}", "v", "V", f"vmul.f\t{{acc{v}}}, y{Y_ONES}, {{{o}.{half}}}, {FIX['cf32']}", [(f"acc{v}", None)],
+            add(f"VU{v}", "v", "V", f"vmul.f\t{{acc{v}}}, {ONES_REG}, {{{o}{osuf}}}, {FIX['cf32']}", [(f"acc{v}", None)],
                 [("ones", "Vm", None, 0), (o, "Vs", half, 0), ("cf32", "Vs", None, 0)])
         add(f"VM{v}", "v", "V", f"vmac.f\t{{res{v}}}, {{acc{v}}}, {{x{v}}}, {{a{v}}}, {FIX['cbf']}", [(f"res{v}", None)],
             [(f"acc{v}", "Va", None, 0), (f"x{v}", "Vm", None, 0), (f"a{v}", "Vs", None, 0), ("cbf", "Vs", None, 0)])
@@ -208,13 +210,13 @@ def schedule(srows, rng):
     for g in range(2):
         if ops[f"LDQ{g}1"].t - ops[f"LDQ{g}0"].t >= II:
             return None
-    for anchor, rest in (("LA31", [f"LA{v}" for v in VN if v != "31"]), ("LO11", ["LO00", "LO01", "LO10"])):
+    for anchor, rest in (("LA31", [f"LA{v}" for v in VN if v != "31"]), ("LO11", ["LO0_0", "LO0_1", "LO0_2", "LO0_3", "LO10"])):
         t = latest("a", deadline(ops[anchor]))
         if t is None:
             return None
         ops[anchor].t = t
         take("a", t)
-    left = {f"LA{v}" for v in VN if v != "31"} | {"LO00", "LO01", "LO10"}
+    left = {f"LA{v}" for v in VN if v != "31"} | {"LO0_0", "LO0_1", "LO0_2", "LO0_3", "LO10"}
     while left:
         best = None
         for k in sorted(left):
@@ -293,7 +295,7 @@ def allocate(ops, vcls):
 
     units = {"Y": lambda i: [("x", 2 * i), ("x", 2 * i + 1)], "X": lambda i: [("x", i)],
              "Rpair": lambda i: [("r", i), ("r", i + 1)], "RpairM": lambda i: [("r", i), ("r", i + 1)],
-             "Rlow": lambda i: [("r", i)]}
+             "Rlow": lambda i: [("r", i)], "RlowM": lambda i: [("r", i)]}
     taken, reg = {}, {}
     for v in sorted(life, key=lambda v: (-(life[v][1] - life[v][0]), v)):
         for i in POOL[vcls[v]]:
@@ -334,7 +336,7 @@ def phys_units(vcls, reg, v, part):
     if v == "bias":
         return [f"x{X_BIAS}"]
     if v == "ones":
-        return [f"x{2 * Y_ONES}", f"x{2 * Y_ONES + 1}"]
+        return [ONES_REG]
     if v in FIX:
         return [FIX[v]]
     n = regname(vcls, reg, v, part)
@@ -411,7 +413,7 @@ def check(ops, vcls, reg):
                 ptr[p] = nxt
         elif p in ("pa", "pc"):
             sz = 16 if p == "pa" else 32
-            exp = i * sz + which * (2 if p == "pa" else 8)
+            exp = i * sz + (which * 2 if p == "pa" else which)
             assert ptr[p] + (exp - i * sz) == exp and ptr[p] == i * sz, f"{txt} it{i}: base {ptr[p]} != {i * sz}"
             if which == ANCH[p]:
                 ptr[p] += sz
@@ -472,6 +474,7 @@ def pack(seq):
     """Greedy bundles of a list of (text, [(index, min distance)])."""
     at, bl = [], []
     for txt, deps in seq:
+        assert legal(txt), f"ILLEGAL: {txt}"
         t = max([at[j] + d for j, d in deps] + [0])
         while True:
             while len(bl) <= t:
@@ -486,9 +489,9 @@ def pack(seq):
 
 def setup_lines(trips):
     F = FIX
-    seq = [("paddxm\t[sp], #64", [])]
+    seq = [("paddxm\t[sp], #256", [])]
     for k in range(8):
-        seq.append((f"st\tr{8 + k}, [sp, #{-64 + 4 * k}]", [(0, 2)]))
+        seq.append((f"st\tr{8 + k}, [sp, #{-192 + 4 * k}]", [(0, 2)]))
     sv = list(range(1, 9))
     seq += [("mov\tp4, p3", []), ("mov\tp3, p2", [(9, 1)]), ("mov\tp2, p0", [(10, 1)]), ("mov\tp0, p1", [(11, 1)]),
             ("movxm\tm1, #1024", []), ("movxm\tm2, #16", [])]
@@ -506,7 +509,11 @@ def setup_lines(trips):
     seq += cons
     idx = {c[0].split(",")[0]: n0 + k for k, c in enumerate(cons)}
     seq.append((f"vbcst.32\tx{X_BIAS}, r10", [(idx["movxm\tr10"], 4)]))
-    seq.append((f"vbcst.32\ty{Y_ONES}, r11", [(idx["movxm\tr11"], 4)]))
+    vc_i = len(seq)
+    seq.append((f"vst\t{ONES_REG}, [sp, #-128]", [(0, 2)]))
+    bc_i = len(seq)
+    seq.append(("vbcst.32\ty6, r11", [(idx["movxm\tr11"], 4)]))
+    seq.append((f"vmov\t{ONES_REG}, y6", [(vc_i, 3), (bc_i, 3)]))
     seq.append((f"add.nc\tlc, {F['mv']}, #0", [(idx[f"mova\t{F['mv']}"], 3)]))
     lines = pack(seq)
     return lines + ["nop"] * 6
@@ -537,10 +544,10 @@ def emit(ops, vcls, reg, fill, trips):
     tend = max(tl)
     for t in range(e0, tend + 1):
         out.append("\t" + bundle_text(tl.get(t, {}), False))
-    out += ["\tnop"] * 6 + ["\tvst.flush\t[p2, sf, r26]", "\tnop"]
+    out += ["\tnop"] * 6 + ["\tvst.flush\t[p2, sf, r26]", f"\tvlda\t{ONES_REG}, [sp, #-128]"]
     for k in range(8):
-        out.append(f"\tlda\tr{8 + k}, [sp, #{-64 + 4 * k}]")
-    out += ["\tpaddxm\t[sp], #-64", "\tret\tlr"] + ["\tnop"] * 5
+        out.append(f"\tlda\tr{8 + k}, [sp, #{-192 + 4 * k}]")
+    out += ["\tpaddxm\t[sp], #-256", "\tret\tlr"] + ["\tnop"] * 5
     out += [f".L{NAME}_end:", f"\t.size\t{NAME}, .L{NAME}_end-{NAME}", ""]
     return out, S
 
@@ -548,7 +555,7 @@ def emit(ops, vcls, reg, fill, trips):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--tries", type=int, default=3000)
+    ap.add_argument("--tries", type=int, default=25000)
     ap.add_argument("-o", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "mx_cvt.s"))
     a = ap.parse_args()
     score, srows, ops, vcls, reg = build(a.seed, a.tries)

@@ -13,6 +13,7 @@
 #pragma once
 
 #include "npu_utils/bind.hpp"
+#include "seq_common.hpp"
 #include "vision_attn_row_params.hpp"
 
 #include <algorithm>
@@ -207,23 +208,26 @@ inline void sequence(npu_utils::npu_sequence &seq, int S, int R, Bind q, Bind kv
     uint32_t h, g, n;
   };
   std::vector<std::vector<Piece>> pieces(COLS); // out BDs (tokens) of each column
+  std_ops::BdBatch batch(seq);
+  std::vector<std::vector<npu_utils::uc_op>> kv_by_rank;
   for (int c = 0; c < COLS; c++) {
     const uint32_t t0 = col_begin(c, rounds), t1 = col_begin(c + 1, rounds);
     if (t0 < t1) {
       check_base("q", S, R, q, (uint64_t)t0 * ROWS * Q_WORDS * 4);
-      shim_linear(seq, {c, dma_dir::mm2s, SHIM_Q}, BD_Q, q, t0 * ROWS * Q_WORDS, (t1 - t0) * ROWS * Q_WORDS);
+      batch.linear({c, dma_dir::mm2s, SHIM_Q}, BD_Q, Dtype::word, q, t0 * ROWS * Q_WORDS, (t1 - t0) * ROWS * Q_WORDS);
     }
     // the heads of the column: head h has its rounds g0 .. g1 - 1 here; one K / V BD, run once a round
     for (uint32_t t = t0, i = 0; t < t1; i++) {
       const uint32_t h = t / rounds, g0 = t % rounds, g1 = std::min(rounds, g0 + t1 - t);
       check_base("K / V", S, R, kv, (uint64_t)h * head_words * 4);
-      seq.npu_dma_memcpy_nd({.metadata = {c, dma_dir::mm2s, SHIM_KV},
-                             .bd_id = BD_KV + i,
-                             .mem = npu_utils::buffer_arg{kv.arg, 4},
-                             .offsets = {0, 0, 0, 0, element_at(kv, Dtype::word) + h * head_words},
-                             .sizes = {1, 1, 1, 1, head_words},
-                             .strides = {0, 0, 0, 0, 1},
-                             .repeat_count = g1 - g0 - 1});
+      batch.linear({c, dma_dir::mm2s, SHIM_KV}, BD_KV + i, Dtype::word, kv, h * head_words, head_words, false, false);
+      if (kv_by_rank.size() <= i)
+        kv_by_rank.resize(i + 1);
+      const uint32_t q_addr = launch::ShimTile(c).chan(dma_dir::mm2s, SHIM_KV).queue;
+      const uint32_t q_val = ((BD_KV + i) & 0xfu) | ((g1 - g0 - 1) << 16);
+      kv_by_rank[i].push_back(kv_by_rank[i].empty()
+                                  ? npu_utils::uc_op{cert::Write32{q_addr, q_val}}
+                                  : npu_utils::uc_op{cert::DmaSyncCopy{q_addr, {q_val}}});
       t += g1 - g0;
     }
     // the out: pieces of at most `piece` rounds of one head, one BD with a token each, in a ring of COL_SEGS BDs
@@ -237,17 +241,33 @@ inline void sequence(npu_utils::npu_sequence &seq, int S, int R, Bind q, Bind kv
   size_t most = 0;
   for (int c = 0; c < COLS; c++)
     most = std::max(most, pieces[c].size());
+  for (size_t p = 0; p < std::min<size_t>(most, ring); p++)
+    for (int c = 0; c < COLS; c++) {
+      if (p >= pieces[c].size())
+        continue;
+      const auto [h, g, n] = pieces[c][p];
+      check_base("out", S, R, out, ((uint64_t)g * GROUP_ROWS * o_row + (uint64_t)h * HEAD_DIM) * 2);
+      batch.copy({c, dma_dir::s2mm, SHIM_O}, BD_O + p, Dtype::bf16, out, g * GROUP_ROWS * o_row + h * HEAD_DIM,
+                 {1, n, GROUP_ROWS, HEAD_DIM}, {0, (uint32_t)GROUP_ROWS * o_row, (uint32_t)o_row, 1}, false, false);
+    }
+  std::vector<npu_utils::uc_op> kv_pushes;
+  for (const auto &v : kv_by_rank)
+    kv_pushes.insert(kv_pushes.end(), v.begin(), v.end());
+  batch.emit(kv_pushes);
   for (size_t p = 0; p < most; p++)
     for (int c = 0; c < COLS; c++) {
       if (p >= pieces[c].size())
         continue;
       const npu_utils::shim_channel co{c, dma_dir::s2mm, SHIM_O};
-      const auto [h, g, n] = pieces[c][p];
-      if (p >= ring) // the BD of the piece `ring` before is free when its token has come
-        seq.npu_dma_wait(co);
-      check_base("out", S, R, out, ((uint64_t)g * GROUP_ROWS * o_row + (uint64_t)h * HEAD_DIM) * 2);
-      shim_copy(seq, co, BD_O + p % ring, Dtype::bf16, out, g * GROUP_ROWS * o_row + h * HEAD_DIM,
-                {1, n, GROUP_ROWS, HEAD_DIM}, {0, (uint32_t)GROUP_ROWS * o_row, (uint32_t)o_row, 1}, true);
+      if (p < ring) {
+        seq.npu_push_bd(co, BD_O + p, true);
+      } else {
+        const auto [h, g, n] = pieces[c][p];
+        seq.npu_dma_wait(co); // the BD of the piece `ring` before is free when its token has come
+        check_base("out", S, R, out, ((uint64_t)g * GROUP_ROWS * o_row + (uint64_t)h * HEAD_DIM) * 2);
+        shim_copy(seq, co, BD_O + p % ring, Dtype::bf16, out, g * GROUP_ROWS * o_row + h * HEAD_DIM,
+                  {1, n, GROUP_ROWS, HEAD_DIM}, {0, (uint32_t)GROUP_ROWS * o_row, (uint32_t)o_row, 1}, true);
+      }
     }
   for (int c = 0; c < COLS; c++) // the tokens that are left: the last COL_SEGS pieces
     for (size_t k = 0; k < std::min<size_t>(pieces[c].size(), ring); k++)
@@ -258,7 +278,9 @@ inline void sequence(npu_utils::npu_sequence &seq, int S, int R, Bind q, Bind kv
 struct metadata : npu_utils::npu_metadata {
   metadata(int S, int R, Bind q, Bind kv, Bind out, int o_row, int piece_override = 0)
       : npu_metadata("vision_attn/vision_attn_row", seq_gen), S(S), R(R), q(q), kv(kv), out(out), o_row(o_row),
-        piece_override(piece_override) {}
+        piece_override(piece_override) {
+    rerun = true;
+  }
   int S, R;
   Bind q, kv, out;
   int o_row, piece_override;

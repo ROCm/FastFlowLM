@@ -84,14 +84,20 @@ static inline void clear_partial(float *y) {
 /// The 64 x 64 MX identity: row i (2 blocks, 66 B) has m = 64 at i and E = 127 in the block of i; the other
 /// block is 0 (E = 0). The A operand of the identity MMAC that reads V^T out of an MX block.
 static inline void make_eye_mx(int8_t *eye) {
-#pragma clang loop unroll(disable) vectorize(disable)
-    for (int i = 0; i < 64 * 2 * MX_BLOCK_BYTES / 4; i++)
-        ((int32_t *)eye)[i] = 0;
 #pragma clang loop unroll(disable)
-    for (int i = 0; i < 64; i++) {
-        int8_t *blk = eye + (i * 2 + (i >> 5)) * MX_BLOCK_BYTES;
+    for (int i = 0; i < 64 * 2 * MX_BLOCK_BYTES / 64; i++)
+        aie::store_v(eye + 64 * i, aie::zeros<int8_t, 64>());
+    int8_t *blk = eye;
+#pragma clang loop unroll(disable)
+    for (int i = 0; i < 32; i++, blk += 2 * MX_BLOCK_BYTES) {
         blk[0] = (int8_t)127;
-        blk[1 + (i & 31)] = 64;
+        blk[1 + i] = 64;
+    }
+    blk += MX_BLOCK_BYTES;
+#pragma clang loop unroll(disable)
+    for (int i = 0; i < 32; i++, blk += 2 * MX_BLOCK_BYTES) {
+        blk[0] = (int8_t)127;
+        blk[1 + i] = 64;
     }
 }
 
@@ -112,9 +118,15 @@ static __attribute__((noinline)) void load_tile_mx(const int8_t *at) {
 }
 
 /// Copy one MX cache row (MX_ROW_BYTES, int32 aligned) to its 2 halves at dst, dst + HALF_BYTES.
-static inline void copy_row_mx(int8_t *dst, const int8_t *src) {
-    for (int i = 0; i < MX_ROW_WORDS; i++)
-        ((int32_t *)(dst + (i >= MX_ROW_WORDS / 2) * (HALF_BYTES - MX_POP_BYTES)))[i] = ((const int32_t *)src)[i];
+static __attribute__((noinline)) void copy_row_mx(int8_t *__restrict dst, const int8_t *__restrict src) {
+    const int32_t *__restrict s = (const int32_t *)src;
+    int32_t *__restrict d0 = (int32_t *)dst;
+    int32_t *__restrict d1 = (int32_t *)(dst + HALF_BYTES);
+#pragma clang loop unroll(disable)
+    for (int i = 0; i < MX_ROW_WORDS / 2; i++) {
+        d0[i] = s[i];
+        d1[i] = s[i + MX_ROW_WORDS / 2];
+    }
 }
 
 /// One row of s from its raw scores sc[BLK] (fp32): scale to base 2, mask,
@@ -150,7 +162,7 @@ static inline __attribute__((always_inline)) float score_row(const float *__rest
 /// Patch (attn_fused): the block with the last key (lim <= BLK) gets key lim - 1 from `k_new` (MX row).
 /// Hand asm leaf (kernel/asm/gen_qk_asm.py): eo[g] = E, O (fp32 64 lanes) of the 32 key rows at k (half m at
 /// + m HALF_BYTES) against q (qmx, [2 halves][GROUP][2 units of MX_UNIT_BYTES]). Needs GROUP 8, HEAD_DIM 256.
-extern "C" void qk_half(const int8_t *k, const int8_t *q, float *eo);
+extern "C" void qk_half(const int8_t *k, const int8_t *q, float *sc);
 static_assert(GROUP != 8 || (HEAD_DIM == 256 && HALF_BYTES == 8448 && MX_UNIT_BYTES == 72), "qk_half sizes");
 
 template <bool Patch = false>
@@ -161,19 +173,9 @@ static __attribute__((noinline)) void attn_qk(const int8_t *__restrict qmx, KvRi
     if constexpr (Patch)
         if (lim <= BLK)
             copy_row_mx(k + (lim - 1) * MX_POP_BYTES, k_new);
-    if constexpr (GROUP == 8) {  // the asm leaf (q in the qk_half layout)
-#pragma clang loop unroll(disable)
-        for (int jh = 0; jh < 2; jh++) {
-            // eo[g] = E, O of the 32 keys of jh (asm leaf kernel/asm/qk_asm.s); score = E[2 j] + O[2 j + 1]
-            alignas(128) float eo[GROUP * 128];
-            qk_half(k + 32 * jh * MX_POP_BYTES, qmx, eo);
-#pragma unroll
-            for (int g = 0; g < GROUP; g++) {
-                const aie::vector<float, 64> E = aie::load_v<64>(eo + g * 128);
-                const aie::vector<float, 64> O = aie::load_v<64>(eo + g * 128 + 64);
-                aie::store_v(sc + g * BLK + 32 * jh, aie::add(aie::filter_even(E, 1), aie::filter_odd(O, 1)));
-            }
-        }
+    if constexpr (GROUP == 8) {  // the asm leaf (q in the qk_half layout; E/O filter + add inside qk_half)
+        qk_half(k, qmx, sc);
+        qk_half(k + 32 * MX_POP_BYTES, qmx, sc + 32);
     } else {  // the general path (q in the store layout)
 #pragma clang loop unroll(disable)
         for (int jh = 0; jh < 2; jh++) {
@@ -264,7 +266,7 @@ static __attribute__((noinline)) void zero_stale_v(int8_t *v, int v_lim) {
 
 /// Hand asm leaf (kernel/asm/gen_fv_asm.py): t[g][64] = p[g][0..63] V^T for one d tile; v = the half m of the block
 /// (64 key rows of 132 B), eye = identity rows 32 ih ... (33 x 66 B pairs). Needs GROUP 8 and BLK 64.
-extern "C" void fv_tile(const int8_t *v, const int8_t *eye, const bf16 *p, float *t);
+extern "C" void fv_tile(const int8_t *v, const int8_t *eye, const bf16 *p, float *y, const float *c);
 static_assert(GROUP != 8 || BLK == 64, "fv_tile: 8 groups of 64 keys");
 
 /// y = c y + p v for one block (first: y = p v), one d tile T (64 d) at a time.
@@ -288,26 +290,12 @@ static __attribute__((noinline)) void attn_fv(const float *__restrict y_in, floa
     // Only the block with the last key has stale keys.
     if (v_lim < BLK)
         zero_stale_v(v, v_lim);
-    if constexpr (GROUP == 8) {  // the asm leaf
+    if constexpr (GROUP == 8) {  // the asm leaf (stores or mac-accumulates directly into y)
+        const float *c_ptr = first ? nullptr : c;
 #pragma clang loop unroll(disable)
         for (int T = 0; T < HEAD_DIM / 64; T++) {
             const int m = T >> 1, ih = T & 1;
-            // t[g] = p[g] V^T for this tile (asm leaf kernel/asm/fv_asm.s: both key halves).
-            alignas(64) float t[GROUP * 64];
-            fv_tile(v + m * HALF_BYTES, eye + 32 * ih * 2 * MX_BLOCK_BYTES, p_buf, t);
-            // y of tile T. The first block copies: 0 times an old NaN is NaN.
-#pragma unroll
-            for (int g = 0; g < GROUP; g++) {
-                const int at = (T * GROUP + g) * 64;
-                const aie::vector<float, 64> tv = aie::load_v<64>(t + g * 64);
-                if (first) {
-                    aie::store_v(y + at, tv);
-                } else {
-                    aie::accum<accfloat, 64> A;
-                    A.from_vector(tv);
-                    aie::store_v(y + at, aie::mac(A, aie::load_v<64>(y_in + at), c[g]).to_vector<float>());
-                }
-            }
+            fv_tile(v + m * HALF_BYTES, eye + 32 * ih * 2 * MX_BLOCK_BYTES, p_buf, y + T * GROUP * 64, c_ptr);
         }
     } else {  // the general path
 #pragma clang loop unroll(disable)

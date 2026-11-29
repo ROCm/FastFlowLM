@@ -20,7 +20,9 @@ All numbers: us a call, HW. A shape is `L @ pos`; keys = pos + L. 1 cold call + 
 
 | program | use it for | design in one line | state |
 |---|---|---|---|
-| `attn_prefill_row` | each L, each pos + L <= kv_rows (tested to 32768 keys), 1 to 4 kv heads | 64 q rows a core; stream-fed MMAC asm leaves with a 64 x 64 tile in the accumulators; softmax from the accumulators with a row rescale; a transposer phase writes V^T to a DDR scratch; key count in a header block, the uC copies BD lengths from it; BD rings, `rerun` | main |
+| `attn_prefill_row` | bf16 design (`DESIGN=bf16`), each L and pos + L <= kv_rows (tested to 32768 keys), 1 to 4 kv heads | 64 q rows a core; stream-fed MMAC asm leaves with a 64 x 64 tile in the accumulators; softmax from the accumulators with a row rescale; a transposer phase writes V^T to a DDR scratch; key count in a header block, the uC copies BD lengths from it; BD rings, `rerun` | main |
+| `attn_prefill_mx` | mxint8 design (`DESIGN=mxint8`), `L > 32`, MX36 q / gate / out and MX33 K / V caches | Phase 1 dequantizes + transposes MX33 V once across all 12 cores to bf16 V^T in DDR scratch (K stays MX33 in DDR, half the old scratch); Phase 2 streams MX33 K (`K_CLASSES = 12`, 4-block mem-tile ring, L1 half-block ping-pong) into `qk_mx_half` and streams bf16 V^T into `pv_bf16_pass`, with `attn_exp`, `attn_l`, `attn_tr_split`, `deq_mx_gate_asm`, `attn_fin_asm`, `quant_out_asm`, dual-AXI shims, `BdBatch`, and head pipelining; 15712 B PM (416 B free) | main |
+| `attn_prefill_mx_s` | mxint8 design (`DESIGN=mxint8`), `L <= 32` (`use_short(L)`) | 1-phase direct MX33 K and V streaming (no Phase-1 V^T launch); `qk_mx_half`, `deq_vt_half` + `fv_pv64_m` in L1, `deq_mx_gate_asm`, `attn_fin_asm`, `quant_out_asm`, dual-AXI shims, `BdBatch`; 15648 B PM (480 B free) | main |
 
 - Removed 2026-11-12: `attn_prefill` (old; 16 q rows a core, C kernel). It was faster only at L 97 to 104 near pos 0
   (9 to 20 %) and at 4 kv heads with L <= 64; user rule: an old design does not stay for a small gain. It had an open hang.
@@ -53,6 +55,7 @@ Rows of 11-10 are the old program. A block = 64 keys. Full table with all interm
 | 11-18 | ATTN2 try 4: y load / store inside the MMAC leaf `attn_pv` (`attn_ld`, `attn_s` removed) | 2048 @ 0 2377.4 -> 2306.8 (-3.0 %); 2048 @ 6144 11324 -> 10902 | loads fill idle a slots; no call / prologue |
 | 11-18 | single uC (user rule, `b3be78ff9`): sequence on uC 0, columns in phases | not measured | per-column sequences hang at random |
 | 11-20 | `metadata`: no delegating constructors (`d047dcea6`) | no program change; clang / g++ PASS with both `HAS_GATE` | clang resolved the `requires(!G)` target early |
+| 04-19 | `DESIGN=mxint8` two-image architecture (`attn_prefill_mx_s` for `L <= 32`, `attn_prefill_mx` for `L > 32`) + `BdBatch` in `bf16` and `mxint8` | old MX -> new MX: 1 @ 0 68.0 -> 42.7, 64 @ 0 99.9 -> 56.1, 64 @ 1984 300.5 -> 218.3, 512 @ 0 546.8 -> 362.3, 1024 @ 0 -> 811.6, 2048 @ 0 2905.7 -> 2294.2, 2048 @ 648 3957.1 -> 3343.5, 4096 @ 0 8646.5 -> 7318.5, 8192 @ 0 -> 26632.2, 16384 @ 0 -> 99443.5 us | native MX33 `qk_mx_half` (`272` cyc/half), once-per-call V^T in DDR (`scratch` cut 2x), dual-AXI shims, `K_CLASSES = 12`, zero-start `pv_bf16_pass`, asm `deq_mx_gate_asm` + `quant_out_asm`, `BdBatch` + head pipelining |
 
 ## 3. Speed today
 
@@ -82,8 +85,17 @@ Before `attn_fin_asm` and try 4: the later 11-17 / 11-18 numbers are in section 
 - Engine chunk shapes (11-12): 16 @ 8 47.0; 32 @ 24 46.4; 128 @ 56 169.3; 512 @ 312 636.2; 32 @ 824 89.4; 512 @ 1000 916.0.
 - Other configs (11-12, `--calls 25`): KV_HEADS 4: 8 @ 0 160.6, 256 @ 1000 720.6. Q_HEADS 8 / KV_HEADS 2: 256 @ 1000 376.6,
   1024 @ 0 627.7. All PASS.
-- Numerics: rel L2 1.1e-3 to 2.65e-3, cosine >= 0.9999965 for 1 to 30464 keys. bf16 out alone: 1.65e-3. The excess is the
+- Numerics (`bf16`): rel L2 1.1e-3 to 2.65e-3, cosine >= 0.9999965 for 1 to 30464 keys. bf16 out alone: 1.65e-3. The excess is the
   bf16 P (vector operand of the PV MMAC); it does not grow with the keys.
+- Clean 10-shape comparison (verified 2026-04-19, HW `--calls 20 --reps 5`, `BdBatch` in both `bf16` and `mxint8`):
+  - `bf16` (`attn_prefill_row`): 1 @ 0 42.4, 64 @ 0 55.0, 64 @ 1984 218.6, 256 @ 1000 427.9, 512 @ 0 380.4, 512 @ 648 674.7,
+    1024 @ 0 820.3, 2048 @ 0 2304.1, 2048 @ 648 3413.4, 4096 @ 0 7581.6 us (make test: 8192 @ 0 28083.8, 16384 @ 0 105122.1 us).
+  - `mxint8` (`attn_prefill_mx_s` + `attn_prefill_mx`): 1 @ 0 42.7, 64 @ 0 56.1, 64 @ 1984 218.3, 256 @ 1000 431.9 (min 403.4),
+    512 @ 0 362.3, 512 @ 648 702.7, 1024 @ 0 811.6, 2048 @ 0 2294.2, 2048 @ 648 3343.5, 4096 @ 0 7318.5 us
+    (make test: 8192 @ 0 26632.2, 16384 @ 0 99443.5, 16384 @ 16384 281804.3, 8192 @ 24576 164003.4 us).
+  - All 25 default shapes, `--blocks-api 1 --adv 300`, `config_nogate.toml` (25 shapes), and the `qk_norm_rope_mxint8 -> attn_prefill_mx`
+    chain PASS (rel L2 8.99e-3 to 9.95e-3, MX36 out floor ~9.2e-3, cosine >= 0.99995, nonfinite 0).
+  - `scratch_elems(blocks)` holds V^T only (`(KV_HEADS * blocks * SBLOCK_WORDS + DUMP_WORDS) * 2` bf16, half of old K + V^T scratch).
 
 ## 4. What limits the speed now
 
@@ -413,3 +425,16 @@ ROWS_Q 32 frees L1 but needs a rewrite of all asm leaves (attn_asm, fin_asm, exp
 - Test (verified 2026-11-27, HW run): 26 cases PASS. PM 14944 B. Chain with `qk_norm_rope_mxint8` (MX36 qkv in)
   at L64: cos 0.9999498, 252 us.
 - Engine A/B (ED synth, attention layer): L512 2.084 vs 2.076 ms, L2048 8.22 vs 8.25 ms. Neutral; KEEP.
+
+## 2026-04-19: Native MX33 QK + V-only scratch (`attn_prefill_mx` + `attn_prefill_mx_s`)
+
+- `DESIGN=mxint8` packages two programs selected by `use_short(L) = (L <= 32)` (verified 2026-04-19, HW run):
+  - `attn_prefill_mx_s` (`L <= 32`, 15648 B PM, 480 B free): 1-phase direct MX33 K and V streaming; avoids Phase-1 launch overhead at short L.
+  - `attn_prefill_mx` (`L > 32`, 15712 B PM, 416 B free): Phase 1 dequantizes and transposes MX33 V once across all 12 cores (`deq_vt_half`) into bf16 V^T in DDR `scratch` while K stays MX33 in DDR (`scratch` cut by 2x). Phase 2 streams MX33 K (`K_CLASSES = 12`, 4-block mem-tile ring, L1 half-block ping-pong via `CT_S2MM_KV`) into `qk_mx_half` and streams bf16 V^T into `pv_bf16_pass`.
+- Dual-AXI shim split on both programs: `SHIM_K = 0, SHIM_Q = 1` on AXI 0 (BDs 0..15) and `SHIM_V = 2, SHIM_G = 3, SHIM_OUT = 1` on AXI 1 (BDs 16..31).
+- Sequence (`host/attn_prefill_mxint8_seq.hpp`, `host/attn_prefill_seq.hpp`): uses `std_ops::BdBatch` (`DES_SYNC` chains on uC 0). In `prefill_v`, Phase 1 launches V_IN / VT_OUT first and pre-pushes Q / gate (+ pre-writes OUT BDs) behind Phase-1 compute; for `L <= 768` (`max_classes <= 4`), heads 0 and 1 run back-to-back with no intermediate `npu_dma_wait` (within the 16-deep AIE4 DMA task queue, KB §3.4.5.5 pp. 117-118); for `768 < L <= 1152` (`max_classes <= 6`), head 1's Q and K BDs are pre-pushed before head 0's wait.
+- Verified AIE4 (`npu3`) asm rules (`kernel/asm_mx/gen_attn_asm.py`, `gen_attn_asm_s.py`):
+  - `pv_bf16_pass` takes `zero_init` in `r0`: on `b0 == 0` it skips the early `vlda cm` loads and zero-starts step 0 (`mova r9, #0` at `t = 70` / `134` keeps the ZOL-equivalent `jnz` body identical), removing the C `zero_vec32(y[t])` loop.
+  - `deq_mx_gate_asm` (316 B): MX36 (`ebs8` 144 B pop) decode via staged identity `eye` requires per-pop FIFO reset (`movx r24, #0`, `vldb.fill`, `vlda.pop.ebs8.2d`) and explicitly zeroed `dma0` (`mmac.f ..., #777`).
+  - `quant_out_asm` (204 B): `vlda.conv.fp32.bf16` lands at `+7` (clobbers `[+5, +7)`); `vst.push.288.conv.mxint8.fp32` (`crf2bconvebs = 2`) reads its source register up to `+6` cycles after issue and needs 6 nops before `vst.flush`.
+  - Scalar `add r, r, #-1` -> `jnz r, #label` needs >= 4 cycles (`R - 10` before `jnz` at `R - 6`). A loop label at offset 0 of a symbol triggers false recursion in `aiecc` stack-size analysis; place one `nop` before the loop label.

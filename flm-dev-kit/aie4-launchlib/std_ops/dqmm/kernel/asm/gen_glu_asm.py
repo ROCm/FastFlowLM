@@ -7,13 +7,13 @@ C ABI: extern "C" void mx_glu(const float *acc /*p0*/, const float *tbl /*p1*/, 
        extern "C" void mx_glus(bf16 *y /*p0*/, const float *tbl /*p1*/, int rows /*r0*/);
 mx_glu: fp32 rows of 256 B [g 32 | u 32], g and u are rounded to bf16 first. mx_glus: bf16 rows of 128 B, in place.
 tbl = fp32 [4][32], 128-B aligned: 24/17, 2.0, 1.0, -0.0. Row: e = 2^-|g log2e| (vbor with the -0.0 sign mask), d = e + 1, r = (c0 - d c1)(2 - d (c0 - d c1)),
-sig = g < -0.0 ? e r : r (e = 1 at g = +-0, so this is bit-exact), h = bf16(bf16(g sig) u) as glu_tile in dqmm_mx.cc; then 2 conv pushes of fp32(h) (row [h36][h36]).
+sig = g < -0.0 ? e r : r (e = 1 at g = +-0, so this is bit-exact), h = bf16(bf16(g sig) u) as glu_tile in dqmm_mx.cc; then 1 conv push of fp32(h) (row [h36], 36 B).
 Modulo schedule of one row (II), NB rows a ZOL trip with rotating registers. rows: a multiple of NB, >= P + NB (header).
 Registers: r0 rows (read once, then r0 = 0), r2 log2e, r3 exp2 bias, r5 1.0, r7 c1, cfg r8 fp32 / r9 bf16 / r10 add; masks r17..r25. g is kept in cm for g sig, sel(1, e) in cm for its multiply (V ops read cm as the first multiplicand).
 r8..r10 are kept in r27..r29. Fifo: p2 / sf / r26, r0 = 0.
 HW rules (verified 2026-11-26, HW run; else the output is not bit-exact): a vst.push.conv reads its source up to
 6 cycles late (GLU_STR=6); no S-slot vconv 1..6 cycles after a conv push (GLU_PW=6); no CH in the bundle of a push
-(GLU_CH0=1). Default command: python3 gen_glu_asm.py --ii 13,14 --tries 6000 (mx II 14, mxs II 13).
+(GLU_CH0=1). Default command: python3 gen_glu_asm.py (mx_glu II 14, mx_glus II 13).
 """
 import argparse, os, random, subprocess, functools
 
@@ -84,8 +84,7 @@ def template(mode):
     add("SU", "v", "V", "vmul.f\t{h}, {s}, {u}, r9", ["h"], [("s", "Vm"), ("u", "Vm")])
     add("CHB", "s", "S", "vconv.bf16.fp32\t{hb}, {h}", ["hb"], [("h", "Sv")], c="X")
     add("CH", "m", "M", "vconv.fp32.bf16\t{hf}, {hb}", ["hf"], [("hb", "Mv")])
-    for k in range(2):
-        add(f"PU{k}", "s", "st", "vst.push.288.conv.mxint8.fp32\t{hf}, r0, [p2, sf, r26]", [], [("hf", "st")])
+    add("PU0", "s", "st", "vst.push.288.conv.mxint8.fp32\t{hf}, r0, [p2, sf, r26]", [], [("hf", "st")])
     return ops, vc
 
 
@@ -134,8 +133,6 @@ def schedule(mode, II, rng):
                 t = max(t, w.t + gap(w, kind))
         if o.key == "PU0":
             t += PUMIN
-        if o.key == "PU1":
-            t = max(t, ops[-2].t + 1)
         if rng.random() < 0.15 and o.key != "PU0":
             t += rng.randint(1, 2)
         for d in range(II if o.key != "PU0" else PUD + 1):
@@ -145,8 +142,6 @@ def schedule(mode, II, rng):
                 break
         else:
             return None
-    if ops[-1].t - ops[-2].t >= II:
-        return None
     for o in reversed(ops):  # backward: the late loads and converts
         if not o.alap:
             continue
@@ -261,8 +256,8 @@ def check(ops, vc, reg, II, NB, n):
                 for a, b, other in W[u]:
                     assert other == (v, h) or b < lo or a > r1, f"WAR {txt} @{t} row {h}: {v} in {u} [{lo},{r1}] hit by {other} [{a},{b}]"
     pushes = [(t, h, o.key) for t, h, o, txt in sorted(ev, key=lambda e: e[0]) if o.cls == "st"]
-    assert len({t for t, _, _ in pushes}) == 2 * n
-    assert [(h, k) for _, h, k in pushes] == [(h, f"PU{k}") for h in range(n) for k in range(2)], "push order"
+    assert len({t for t, _, _ in pushes}) == n
+    assert [(h, k) for _, h, k in pushes] == [(h, "PU0") for h in range(n)], "push order"
 
 
 def assemble(text, obj):
@@ -411,26 +406,76 @@ def gen(name, mode, seed, tries, iis, nbs):
     return hdr, lines
 
 
+
+def emit_plain(name, fill):
+    out = [f"\t.section\t.text.{name},\"ax\",@progbits", f"\t.globl\t{name}", "\t.p2align\t5", f"\t.type\t{name},@function", f"{name}:"]
+    out += ["\t" + f for f in FILL[fill]]
+    out += ["\tmov\tp2, p1 ;\tmova\tr2, #-2", "\tlshl\tr1, r0, r2 ;\tmova\tr26, #0", "\tmovx\tcrf2bconvebs, #2",
+            f"\tmova\tr0, #0 ;\tmovxm\tls, #{name}_loop", "\tadd.nc\tlc, r1, #-1", f"\tmovxm\tle, #{name}_lend"]
+    for k in range(5): out.append(f"\tvlda\ty{k}, [p0], #128")
+    out.append(f"{name}_loop:")
+    for c in range(8):
+        if c == 7: out.append(f"{name}_lend:")
+        out.append("\t" + bundle_text({"a": f"vlda\ty{(5 + c) % 8}, [p0], #128", "s": f"vst.push.288.conv.mxint8.fp32\ty{c}, r0, [p2, sf, r26]"}, True))
+    for e in range(3): out.append(f"\tvlda\ty{5 + e}, [p0], #128 ;\tvst.push.288.conv.mxint8.fp32\ty{e}, r0, [p2, sf, r26]")
+    for e in range(3, 8): out.append(f"\tvst.push.288.conv.mxint8.fp32\ty{e}, r0, [p2, sf, r26]")
+    out += ["\tnop"] * 6 + ["\tvst.flush\t[p2, sf, r26]", "\tret\tlr"] + ["\tnop"] * 5 + [f".L{name}_end:", f"\t.size\t{name}, .L{name}_end-{name}", ""]
+    return out
+
+def emit_rows(name, fill):
+    out = [f"\t.section\t.text.{name},\"ax\",@progbits", f"\t.globl\t{name}", "\t.p2align\t5", f"\t.type\t{name},@function", f"{name}:"]
+    out += ["\t" + f for f in FILL[fill]]
+    out += ["\tmov\tp2, p0 ;\tmova\tr2, #-2", "\tlshl\tr1, r0, r2 ;\tmova\tr26, #0", "\tmovx\tcrf2bconvebs, #2",
+            f"\tmova\tr0, #0 ;\tmovxm\tls, #{name}_loop", "\tadd.nc\tlc, r1, #-1", f"\tmovxm\tle, #{name}_lend"]
+    for k in range(7): out.append(f"\tvlda.conv.fp32.bf16\ty{k}, [p0], #64")
+    out.append(f"{name}_loop:")
+    for c in range(9):
+        if c == 8: out.append(f"{name}_lend:")
+        ops_at = {}
+        if c == 0: ops_at["a"] = "vlda.conv.fp32.bf16\ty7, [p0], #64"
+        elif c >= 2: ops_at["a"] = f"vlda.conv.fp32.bf16\ty{c - 2}, [p0], #64"
+        if c < 8: ops_at["s"] = f"vst.push.288.conv.mxint8.fp32\ty{c}, r0, [p2, sf, r26]"
+        out.append("\t" + bundle_text(ops_at, True))
+    out.append("\tvlda.conv.fp32.bf16\ty7, [p0], #64 ;\tvst.push.288.conv.mxint8.fp32\ty0, r0, [p2, sf, r26]")
+    for e in range(1, 8): out.append(f"\tvst.push.288.conv.mxint8.fp32\ty{e}, r0, [p2, sf, r26]")
+    out += ["\tnop"] * 6 + ["\tvst.flush\t[p2, sf, r26]", "\tret\tlr"] + ["\tnop"] * 5 + [f".L{name}_end:", f"\t.size\t{name}, .L{name}_end-{name}", ""]
+    return out
+
+def gen_simple(name, fn):
+    fill = 0
+    for _ in range(20):
+        lines = fn(name, fill)
+        r = assemble("\t.text\n" + "\n".join(lines) + "\n", f"/tmp/glu_s_{os.getpid()}.o")
+        assert r.returncode == 0, r.stderr[:2000]
+        syms = subprocess.run([f"{PEANO}/llvm-nm", f"/tmp/glu_s_{os.getpid()}.o"], check=True, capture_output=True, text=True).stdout
+        syms = {l.split()[2]: int(l.split()[0], 16) for l in syms.splitlines() if len(l.split()) == 3}
+        lo, le = syms[f"{name}_loop"] - syms[name], syms[f"{name}_lend"] - syms[name]
+        if lo % 32 == 0 and le % 32 == 0:
+            print(f"{name}: loop @{lo} lend @{le} fill {fill}")
+            return [f"// {name}: loop @{lo} lend @{le}"], lines
+        fill = (fill + (32 - lo % 32)) % 32
+    raise AssertionError("no ZOL alignment")
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--tries", type=int, default=2000)
-    ap.add_argument("--ii", default="10,11,12,13,14,15,16")
+    ap.add_argument("--tries", type=int, default=6000)
+    ap.add_argument("--ii", default="13,14")
     ap.add_argument("--nb", default="2,4")
     ap.add_argument("-o", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "glu_asm.s"))
+    ap.add_argument("-s", default=None)
     a = ap.parse_args()
+    so = a.s or os.path.join(os.path.dirname(os.path.abspath(a.o)), "glus_asm.s")
     iis = [int(x) for x in a.ii.split(",")]
     nbs = [int(x) for x in a.nb.split(",")]
-    out = [f"// Generated by gen_glu_asm.py --seed {a.seed} --tries {a.tries} --ii {a.ii} --nb {a.nb}. Do not edit."]
-    body = ["\t.text"]
-    for name, mode in (("mx_glu", "acc"), ("mx_glus", "bf16")):
-        hdr, lines = gen(name, mode, a.seed, a.tries, iis, nbs)
-        out += hdr
-        body += lines
-    with open(a.o, "w") as f:
-        f.write("\n".join(out + body) + "\n")
-    print(f"wrote {a.o}")
-
+    ban = f"// Generated by gen_glu_asm.py --seed {a.seed} --tries {a.tries} --ii {a.ii} --nb {a.nb}. Do not edit."
+    h1, l1 = gen("mx_glu", "acc", a.seed, a.tries, [x for x in iis if x >= 14] or iis, nbs)
+    hp, lp = gen_simple("mx_plain", emit_plain)
+    open(a.o, "w").write("\n".join([ban] + h1 + hp + ["\t.text"] + l1 + lp) + "\n")
+    h2, l2 = gen("mx_glus", "bf16", a.seed, min(a.tries, 2000), iis, nbs)
+    hr, lr = gen_simple("mx_rows_asm", emit_rows)
+    open(so, "w").write("\n".join([ban] + h2 + hr + ["\t.text"] + l2 + lr) + "\n")
+    print(f"wrote {a.o} and {so}")
 
 if __name__ == "__main__":
     main()

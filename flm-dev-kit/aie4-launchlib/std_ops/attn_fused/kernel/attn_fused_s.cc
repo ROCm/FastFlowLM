@@ -57,7 +57,26 @@ __attribute__((noinline)) void norm_rope(bf16 *restrict x, const bf16 *restrict 
                                          int heads) {
   alignas(64) float inv[MAX_HEADS];
   if constexpr (NORM) {
-    for (int h = 0; h < heads; h++) {
+    int h = 0;
+    for (; h + 4 <= heads; h += 4) {
+      const bf16 *x0 = x + h * HEAD_DIM, *x1 = x0 + HEAD_DIM, *x2 = x1 + HEAD_DIM, *x3 = x2 + HEAD_DIM;
+      aie::accum<accfloat, VEC> s0 = aie::mul_square(aie::load_v<VEC>(x0));
+      aie::accum<accfloat, VEC> s1 = aie::mul_square(aie::load_v<VEC>(x1));
+      aie::accum<accfloat, VEC> s2 = aie::mul_square(aie::load_v<VEC>(x2));
+      aie::accum<accfloat, VEC> s3 = aie::mul_square(aie::load_v<VEC>(x3));
+#pragma unroll
+      for (int i = 1; i < STEPS; i++) {
+        s0 = aie::mac_square(s0, aie::load_v<VEC>(x0 + VEC * i));
+        s1 = aie::mac_square(s1, aie::load_v<VEC>(x1 + VEC * i));
+        s2 = aie::mac_square(s2, aie::load_v<VEC>(x2 + VEC * i));
+        s3 = aie::mac_square(s3, aie::load_v<VEC>(x3 + VEC * i));
+      }
+      inv[h] = aie::reduce_add(s0.to_vector<float>());
+      inv[h + 1] = aie::reduce_add(s1.to_vector<float>());
+      inv[h + 2] = aie::reduce_add(s2.to_vector<float>());
+      inv[h + 3] = aie::reduce_add(s3.to_vector<float>());
+    }
+    for (; h < heads; h++) {
       const bf16 *xh = x + h * HEAD_DIM;
       aie::accum<accfloat, VEC> ss = aie::mul_square(aie::load_v<VEC>(xh));
 #pragma unroll

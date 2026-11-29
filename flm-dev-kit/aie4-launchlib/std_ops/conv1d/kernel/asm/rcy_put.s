@@ -5,7 +5,7 @@
 	.p2align	5
 	.type	rcy_put,@function
 rcy_put:
-	nopxm
+	nopa ; nopb
 	movxm	r2, #1065353216
 	vbcst.32	y1, r2
 	movxm	r3, #2129859015
@@ -26,58 +26,64 @@ rcy_put:
 	nop
 	nop
 	nop
-	vldb	y0, [p1], #128
+	vldb	y2, [p1], #128
 	nop
 	nop
+	vldb	y3, [p1], #128
 	nop
-	nop
-	vsub.32	x6, x12, x0
-	vsub.32	x7, x12, x1 ;	vldb	y0, [p1], #128
-	vmsc.f	y2, y1, y3, y0, r8
-	vldb	y5, [p2], #128
-	nop
-	nop
-	vmac.f	y3, y2, y2, y2, r8 ;	vsub.32	x6, x12, x0
-	vsub.32	x7, x12, x1 ;	vldb	y0, [p1], #128
-	vsub.32	x4, x12, x10 ;	vmsc.f	y2, y1, y3, y0, r8
-	vsub.32	x5, x12, x11 ;	vldb	y5, [p2], #128
-	vmac.f	y4, y2, y3, y2, r8
-	vldb	y5, [p0], #128
-	vmac.f	y3, y2, y2, y2, r8 ;	vsub.32	x6, x12, x0
-	vsub.32	x7, x12, x1 ;	vldb	y0, [p1], #128
-	vsub.32	x4, x12, x10 ;	vmsc.f	y2, y1, y3, y0, r8 ;	add.nc	lc, r1, #-4
+	vsub.32	x8, x12, x4 ;	vldb	y4, [p1], #128
+	vsub.32	x9, x12, x5
+	vmsc.f	y3, y1, y4, y2, r8
+	vldb	y2, [p2], #128 ;	vsub.32	x4, x12, x6
+	vsub.32	x5, x12, x7
+	vmsc.f	y4, y1, y2, y3, r8 ;	vsub.32	x10, x12, x8 ;	vldb	y3, [p1], #128
+	vmac.f	y7, y3, y3, y3, r8 ;	vsub.32	x11, x12, x9
+	vmsc.f	y7, y1, y5, y4, r8
+	vsub.32	x4, x12, x4 ;	vldb	y4, [p2], #128 ;	add.nc	lc, r1, #-1
 rcy_put_loop:
-	nop ;	nopa ;	vldb	y5, [p2], #128 ;	nops ;	nopx ;	vsub.32	x5, x12, x11 ;	vmul.f	y4, y5, y4, r8 ;	nopv2
-	nop ;	nopa ;	nopb ;	nops ;	nopx ;	nopm ;	vmac.f	y4, y2, y3, y2, r8 ;	nopv2
-	nop ;	nopa ;	vldb	y5, [p0], #128 ;	nops ;	nopx ;	nopm ;	nopv ;	nopv2
-	nop ;	nopa ;	nopb ;	nops ;	nopx ;	vsub.32	x6, x12, x0 ;	vmac.f	y3, y2, y2, y2, r8 ;	nopv2
-	nop ;	nopa ;	vldb	y0, [p1], #128 ;	nops ;	nopx ;	vsub.32	x7, x12, x1 ;	nopv ;	nopv2
+	nop ;	nopa ;	vldb	y2, [p2], #128 ;	nops ;	nopx ;	vsub.32	x5, x12, x5 ;	vmac.f	y3, y4, y4, y4, r8 ;	nopv2
+	nop ;	nopa ;	vldb	y5, [p0], #128 ;	nops ;	nopx ;	vsub.32	x10, x12, x6 ;	vmac.f	y7, y2, y7, y2, r8 ;	nopv2
+	nop ;	nopa ;	nopb ;	nops ;	nopx ;	vsub.32	x11, x12, x7 ;	vmac.f	y5, y7, y7, y7, r8 ;	nopv2
+	nop ;	nopa ;	nopb ;	nops ;	nopx ;	nopm ;	vmsc.f	y7, y1, y5, y3, r8 ;	nopv2
+	nop ;	nopa ;	vldb	y3, [p2], #128 ;	nops ;	nopx ;	vsub.32	x8, x12, x8 ;	nopv ;	nopv2
+	nop ;	nopa ;	nopb ;	nops ;	nopx ;	vsub.32	x9, x12, x9 ;	vmul.f	y5, y5, y7, r8 ;	nopv2
+	nop ;	nopa ;	vldb	y4, [p0], #128 ;	nops ;	nopx ;	vsub.32	x4, x12, x4 ;	vmac.f	y5, y4, y3, y4, r8 ;	nopv2
+	nop ;	nopa ;	vldb	y2, [p1], #128 ;	nops ;	nopx ;	vsub.32	x5, x12, x5 ;	vmac.f	y4, y7, y7, y7, r8 ;	nopv2
+	nop ;	nopa ;	vldb	y5, [p0], #128 ;	nops ;	nopx ;	nopm ;	vmac.f	y7, y2, y5, y2, r8 ;	nopv2
+	nop ;	nopa ;	nopb ;	nops ;	nopx ;	vsub.32	x6, x12, x6 ;	nopv ;	nopv2
+	nop ;	nopa ;	vldb	y3, [p1], #128 ;	vmov.conv.mxint8.fp32	ms, y5, r0 ;	nopx ;	vsub.32	x7, x12, x7 ;	vmul.f	y7, y4, y5, r8 ;	nopv2
+	nop ;	nopa ;	vldb	y5, [p0], #128 ;	nops ;	nopx ;	nopm ;	vmac.f	y7, y3, y4, y3, r8 ;	nopv2
+	nop ;	nopa ;	vldb	y4, [p1], #128 ;	nops ;	nopx ;	vsub.32	x8, x12, x4 ;	vmul.f	y5, y5, y7, r8 ;	nopv2
+	nop ;	nopa ;	nopb ;	nops ;	nopx ;	vsub.32	x9, x12, x5 ;	nopv ;	nopv2
+	nop ;	nopa ;	nopb ;	nops ;	nopx ;	nopm ;	vmsc.f	y3, y1, y4, y2, r8 ;	nopv2
+	nop ;	nopa ;	vldb	y2, [p2], #128 ;	vmov.conv.mxint8.fp32	ms, y7, r0 ;	nopx ;	vsub.32	x4, x12, x6 ;	vmul.f	y7, y5, y7, r8 ;	nopv2
+	nop ;	nopa ;	nopb ;	nops ;	nopx ;	vsub.32	x5, x12, x7 ;	nopv ;	nopv2
+	nop ;	nopa ;	vldb	y3, [p1], #128 ;	vmov.conv.mxint8.fp32	ms, y5, r0 ;	nopx ;	vsub.32	x10, x12, x8 ;	vmsc.f	y4, y1, y2, y3, r8 ;	nopv2
+	nop ;	nopa ;	nopb ;	nops ;	nopx ;	vsub.32	x11, x12, x9 ;	vmac.f	y7, y3, y3, y3, r8 ;	nopv2
+	nop ;	nopa ;	nopb ;	nops ;	nopx ;	nopm ;	vmsc.f	y7, y1, y5, y4, r8 ;	nopv2
 rcy_put_lend:
-	nop ;	nopa ;	nopb ;	vmov.conv.mxint8.fp32	ms, y4, r0 ;	nopx ;	vsub.32	x4, x12, x10 ;	vmsc.f	y2, y1, y3, y0, r8 ;	nopv2
-	vmul.f	y4, y5, y4, r8 ;	vsub.32	x5, x12, x11 ;	vldb	y5, [p2], #128
-	vmac.f	y4, y2, y3, y2, r8
-	vldb	y5, [p0], #128
-	vmac.f	y3, y2, y2, y2, r8 ;	vsub.32	x6, x12, x0
-	vsub.32	x7, x12, x1
-	vmov.conv.mxint8.fp32	ms, y4, r0 ;	vsub.32	x4, x12, x10 ;	vmsc.f	y2, y1, y3, y0, r8
-	vmul.f	y4, y5, y4, r8 ;	vsub.32	x5, x12, x11 ;	vldb	y5, [p2], #128
-	vmac.f	y4, y2, y3, y2, r8
-	vldb	y5, [p0], #128
-	vmac.f	y3, y2, y2, y2, r8
-	nop
-	vmov.conv.mxint8.fp32	ms, y4, r0 ;	vsub.32	x4, x12, x10
-	vmul.f	y4, y5, y4, r8 ;	vsub.32	x5, x12, x11
-	vmac.f	y4, y2, y3, y2, r8
-	vldb	y5, [p0], #128
+	nop ;	nopa ;	vldb	y4, [p2], #128 ;	vmov.conv.mxint8.fp32	ms, y7, r0 ;	nopx ;	vsub.32	x4, x12, x4 ;	nopv ;	nopv2
+	vsub.32	x5, x12, x5 ;	vmac.f	y3, y4, y4, y4, r8 ;	vldb	y2, [p2], #128
+	vmac.f	y7, y2, y7, y2, r8 ;	vldb	y5, [p0], #128 ;	vsub.32	x10, x12, x6
+	vmac.f	y5, y7, y7, y7, r8 ;	vsub.32	x11, x12, x7
+	vmsc.f	y7, y1, y5, y3, r8
+	vsub.32	x8, x12, x8 ;	vldb	y3, [p2], #128
+	vmul.f	y5, y5, y7, r8 ;	vsub.32	x9, x12, x9
+	vmac.f	y5, y4, y3, y4, r8 ;	vldb	y4, [p0], #128 ;	vsub.32	x4, x12, x4
+	vsub.32	x5, x12, x5 ;	vmac.f	y4, y7, y7, y7, r8
+	vmac.f	y7, y2, y5, y2, r8 ;	vldb	y5, [p0], #128
+	vsub.32	x6, x12, x6
+	vmov.conv.mxint8.fp32	ms, y5, r0 ;	vmul.f	y7, y4, y5, r8 ;	vsub.32	x7, x12, x7
+	vmac.f	y7, y3, y4, y3, r8 ;	vldb	y5, [p0], #128
+	vmul.f	y5, y5, y7, r8
 	nop
 	nop
-	vmov.conv.mxint8.fp32	ms, y4, r0
-	vmul.f	y4, y5, y4, r8 ;	ret	lr
+	vmov.conv.mxint8.fp32	ms, y7, r0 ;	vmul.f	y7, y5, y7, r8 ;	ret	lr
+	nop
+	vmov.conv.mxint8.fp32	ms, y5, r0
 	nop
 	nop
-	nop
-	nop
-	vmov.conv.mxint8.fp32	ms, y4, r0 ;	mov	r8, r26
+	vmov.conv.mxint8.fp32	ms, y7, r0 ;	mov	r8, r26
 .Lrcy_put_end:
 	.size	rcy_put, .Lrcy_put_end-rcy_put
 	.section	.stack_sizes,"o",@progbits,.text.rcy_put

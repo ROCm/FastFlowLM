@@ -7,7 +7,7 @@
 // (iron/qk_norm_rope_design.py has the design). The host makes the sequence
 // for each L. pos is in device memory, thus one sequence is correct for all
 // positions:
-//   Each column runs on its own uC (uC 2c); its steps are:
+//   All columns run on uC 0 (single uC); the steps of each column are:
 //   1. The sequence writes the BDs that depend on pos, but does not push
 //      them: the rope rows (SHIM_MM2S_Q_AUX, SHIM_MM2S_K_AUX) and the K / V
 //      cache rows (SHIM_S2MM_KV). They have the base addresses of the

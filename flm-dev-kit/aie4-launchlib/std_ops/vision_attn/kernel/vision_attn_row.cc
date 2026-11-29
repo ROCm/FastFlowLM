@@ -36,6 +36,7 @@ __asm__(".include \"asm_row/attn_asm.s\"");
 extern "C" {
 void attn_mm(const bf16 *x, const void *port, int steps, int cfg0);
 void attn_qk(const bf16 *x, const void *port, int unused, int cfg0);
+void attn_qk_expn(const bf16 *x, const void *port, bf16 *p, bf16 *p2, float c);
 void attn_expn(bf16 *P, const void *unused1, const void *unused2, bf16 *P1, float c);
 void attn_s(float *S, uint32_t *lmax, float one);
 void attn_merge(const float *y, uint32_t *lmax, float *out);
@@ -147,13 +148,20 @@ __attribute__((noinline)) void finalize(const float *__restrict y, bf16 *__restr
   }
   aie::store_v(inv, recip(aie::load_v<32>(l)));
   aie::store_v(inv + 32, recip(aie::load_v<32>(l + 32)));
+  const float *__restrict y0 = y;
+  const float *__restrict y1 = y + (O_LD > 64 ? TILE_LEN : 0);
+  bf16 *__restrict po = o;
   for (int r = 0; r < QROWS; r++) {
     const float iv = inv[r];
 #pragma unroll
     for (int j = 0; j < O_LD / 32; j++) {
-      const aie::accum<accfloat, 32> a = aie::mul(aie::load_v<32>(y + (j / 2) * TILE_LEN + r * 64 + (j % 2) * 32), iv);
-      aie::store_v(o + r * O_LD + 32 * j, a.to_vector<bf16>());
+      const float *__restrict yp = (j < 2 ? y0 : y1) + (j & 1) * 32;
+      aie::store_v(po + 32 * j, aie::mul(aie::load_v<32>(yp), iv).to_vector<bf16>());
     }
+    y0 += 64;
+    if constexpr (O_LD > 64)
+      y1 += 64;
+    po += O_LD;
   }
 }
 
@@ -214,11 +222,12 @@ extern "C" void vision_attn_row_unit(bf16 *__restrict q0, bf16 *__restrict q1, f
     nb = rem == PASS + 1 ? PASS - 1 : rem < PASS ? rem : PASS;
     for (int b = 0; b < nb; b++) {
       bf16 *pb = p + b * 2 * HALF_LEN;
-      if constexpr (QK_STEPS == 3)
-        attn_qk(q, PORT, 0, 1);
-      else
+      if constexpr (QK_STEPS == 3) {
+        attn_qk_expn(q, PORT, pb, pb + HALF_LEN, c);
+      } else {
         attn_mm(q, PORT, QK_STEPS, 1);
-      attn_expn(pb, nullptr, nullptr, pb + HALF_LEN, c);
+        attn_expn(pb, nullptr, nullptr, pb + HALF_LEN, c);
+      }
     }
     for (int t = 0; t < TILES; t++) {
       attn_mm(p, PORT, 2 * nb, 1);

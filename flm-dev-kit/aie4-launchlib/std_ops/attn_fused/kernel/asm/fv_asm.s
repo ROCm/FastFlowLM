@@ -8,6 +8,8 @@ fv_tile:
 	mov	r27, r9
 	mov	r28, r10
 	mov	r29, r11
+	mov	r30, r12
+	mov	r23, p4
 	movx	r8, #0x309
 	movx	r9, #0x1
 	movx	r10, #0x1a
@@ -193,11 +195,76 @@ fv_tile:
 	mmac.f	dma6, dma6, x6, zb, r9
 	mmac.f	dma7, dma7, x7, zb, r9
 	movx	r9, #0x0
+	jz	r23, #.Lfv_first
+	mov	p4, r23
+	mov	p2, p3
+	mova	r12, #0x31a
+	nop
+	nop
+	vldb	y2, [p2], #0x80
+	lda	r0, [p4], #4 ; vldb	y3, [p2], #0x80
+	vmov	y0, cmal0
+	vmov	y1, cmah0
+	nop
+	nop
+	vldb	y6, [p2], #0x80 ; vmac.f	y0, y0, y2, r0, r12
+	lda	r1, [p4], #4 ; vldb	y7, [p2], #0x80 ; vmac.f	y1, y1, y3, r0, r12
+	vmov	y4, cmal1
+	vmov	y5, cmah1
+	nop
+	vst	y0, [p3], #0x80
+	vldb	y2, [p2], #0x80 ; vmac.f	y4, y4, y6, r1, r12 ; vst	y1, [p3], #0x80
+	lda	r2, [p4], #4 ; vldb	y3, [p2], #0x80 ; vmac.f	y5, y5, y7, r1, r12
+	vmov	y0, cmal2
+	vmov	y1, cmah2
+	nop
+	vst	y4, [p3], #0x80
+	vldb	y6, [p2], #0x80 ; vmac.f	y0, y0, y2, r2, r12 ; vst	y5, [p3], #0x80
+	lda	r3, [p4], #4 ; vldb	y7, [p2], #0x80 ; vmac.f	y1, y1, y3, r2, r12
+	vmov	y4, cmal3
+	vmov	y5, cmah3
+	nop
+	vst	y0, [p3], #0x80
+	vldb	y2, [p2], #0x80 ; vmac.f	y4, y4, y6, r3, r12 ; vst	y1, [p3], #0x80
+	lda	r0, [p4], #4 ; vldb	y3, [p2], #0x80 ; vmac.f	y5, y5, y7, r3, r12
+	vmov	y0, cmal4
+	vmov	y1, cmah4
+	nop
+	vst	y4, [p3], #0x80
+	vldb	y6, [p2], #0x80 ; vmac.f	y0, y0, y2, r0, r12 ; vst	y5, [p3], #0x80
+	lda	r1, [p4], #4 ; vldb	y7, [p2], #0x80 ; vmac.f	y1, y1, y3, r0, r12
+	vmov	y4, cmal5
+	vmov	y5, cmah5
+	nop
+	vst	y0, [p3], #0x80
+	vldb	y2, [p2], #0x80 ; vmac.f	y4, y4, y6, r1, r12 ; vst	y1, [p3], #0x80
+	lda	r2, [p4], #4 ; vldb	y3, [p2], #0x80 ; vmac.f	y5, y5, y7, r1, r12
+	vmov	y0, cmal6
+	vmov	y1, cmah6
+	nop
+	vst	y4, [p3], #0x80
+	vldb	y6, [p2], #0x80 ; vmac.f	y0, y0, y2, r2, r12 ; vst	y5, [p3], #0x80
+	lda	r3, [p4], #4 ; vldb	y7, [p2], #0x80 ; vmac.f	y1, y1, y3, r2, r12
+	vmov	y4, cmal7
+	vmov	y5, cmah7
+	nop
+	vst	y0, [p3], #0x80
+	vmac.f	y4, y4, y6, r3, r12 ; vst	y1, [p3], #0x80
+	vmac.f	y5, y5, y7, r3, r12
 	nop
 	nop
 	nop
+	vst	y4, [p3], #0x80
+	vst	y5, [p3], #0x80
 	nop
-	nop
+	ret	lr
+	mov	r8, r26
+	mov	r9, r27
+	mov	r10, r28
+	mov	r11, r29
+	mov	r12, r30
+	.p2align	5
+.Lfv_first:
 	vst	cmah0, [p3, #0x80]
 	vst	cmal0, [p3], #0x100
 	vst	cmah1, [p3, #0x80]
@@ -219,6 +286,9 @@ fv_tile:
 	mov	r9, r27
 	mov	r10, r28
 	mov	r11, r29
-	nop
+	mov	r12, r30
 .Lfv_tile_end:
 	.size	fv_tile, .Lfv_tile_end-fv_tile
+	.section	.stack_sizes,"o",@progbits,.text.fv_tile
+	.long	fv_tile
+	.byte	0

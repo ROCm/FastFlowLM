@@ -25,25 +25,6 @@ namespace {
 
 #include "dqmm_mx_cvt.hpp"
 
-/// In place: y [row][64] bf16 -> MX36 rows of 72 B (row r ends at 72 (r + 1), before row r + 1 at 128 (r + 1)).
-__attribute__((noinline)) void mx_rows(bf16 *y) {
-  v64mxint8_ebs32_unaligned *out = (v64mxint8_ebs32_unaligned *)y;
-  fifo_state_t fs;
-  fifo_st_reset(fs);
-  // 4 rows a step: the loads and converts of the rows overlap (1 row a step: about 12 cyc a row).
-#pragma clang loop min_iteration_count(L_BLOCK / 4)
-  for (int r = 0; r < L_BLOCK; r += 4) {
-    aie::accum<accfloat, N_TILE> a[4];
-#pragma unroll
-    for (int i = 0; i < 4; i++)
-      a[i].from_vector(aie::load_v<N_TILE>(y + (r + i) * N_TILE));
-#pragma unroll
-    for (int i = 0; i < 4; i++)
-      fifo_st_push_conv_v64mxint8_ebs32(out, a[i].to_native(), fs);
-  }
-  fifo_st_flush(out, fs);
-}
-
 // Peano moves a bare event0() past a call. A call to a noinline function keeps the order.
 __attribute__((noinline)) void trace_sync0() { event0(); }
 __attribute__((noinline)) void trace_sync1() { event1(); }
@@ -51,7 +32,8 @@ __attribute__((noinline)) void trace_sync1() { event1(); }
 } // namespace
 
 /// pp[0 .. n) = 0. The core calls it one time, before its loop.
-extern "C" __attribute__((optnone, noinline)) void zero_int32(int32_t *p, int32_t n) {
+extern "C" __attribute__((noinline)) void zero_int32(int32_t *p, int32_t n) {
+#pragma clang loop unroll(disable)
   for (int32_t i = 0; i < n; i++)
     p[i] = 0;
 }
@@ -118,7 +100,7 @@ extern "C" void dqmm_mxs_panel(int32_t *rtp, int8_t *qx0, int8_t *qx1, int8_t *w
     if (glu)
       mx_glus(y, GLU_TBL.v, L_BLOCK); // in place: row r ends at 72 (r + 1), before row r + 1 at 128 (r + 1)
     else if (!ybf) // bf16 y: the leaf rows go out as they are
-      mx_rows(y);
+      mx_rows_asm(y, L_BLOCK);
     release(y, y_cons, 1);
   }
   pp[PP_IDX_QX] = pq;
