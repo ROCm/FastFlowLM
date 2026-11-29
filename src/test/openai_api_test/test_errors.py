@@ -383,6 +383,14 @@ def generation_parameter_boundaries(api: Api) -> None:
 
 
 @case
+def invalid_parameters_precede_model_selection(api: Api) -> None:
+    """If validation moves past model selection this gets a model 404, not the parameter 400."""
+    for url, prompt in ((api.url, {"messages": user("hi")}), (api.completions_url(), {"prompt": "hi"})):
+        reply = api.post({**prompt, "model": "no-such-model:1b", "n": 2, "stream": True}, url)
+        expect(reply.status == 400 and reply.body["error"]["param"] == "n", f"{url}: {reply.body}")
+
+
+@case
 def rejected_request_preserves_settings(api: Api) -> None:
     """A rejected chat between two seeded text completions cannot alter their sampling."""
     body = {"model": api.model, "prompt": "The capital of France is", "max_tokens": 1, "seed": 42}

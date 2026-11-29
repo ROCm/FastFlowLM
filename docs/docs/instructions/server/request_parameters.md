@@ -66,7 +66,7 @@ print(response.choices[0].message.content)
 
 > ℹ️ **Every request starts from the model's defaults.** A sampling field applies only to the request that sends it. A request that leaves a field out gets the model's default, not what an earlier request set. `think`, `reasoning_effort` (GPT-OSS's, Hy-Memory's and Inkling-2's levels too), `conversational_mode` and `image-max-tokens` [work the same way](https://fastflowlm.com/docs/instructions/server/reasoning_and_tools/#-turning-thinking-on-and-off).
 
-Both endpoints return one choice. Omit `n` or send the integer `1`; any other value gets HTTP 400. Use `max_tokens` or `max_completion_tokens` for the output budget. Both must be positive 32-bit integers when supplied. If both are set, `max_tokens` takes precedence. Zero does not mean unlimited generation or prefill without output.
+Both endpoints return one choice. Omit `n` or send the integer `1`; any other value gets HTTP 400. Use `max_tokens` or `max_completion_tokens` for the output budget. Send a positive 32-bit JSON integer (for example, `4`, not `4.0` or `"4"`) for either field. If both are set, `max_tokens` takes precedence. Zero does not mean unlimited generation or prefill without output.
 
 An invalid sampling value gets HTTP 400 with a JSON error before generation starts, even with `stream: true`. For example, `{"top_p": 1.1}` sets `error.type` to `invalid_request_error` and `error.param` to `top_p`; the server does not silently fall back to a default. Optional fields sent as `null` count as omitted. Negative presence and frequency penalties encourage repetition.
 
