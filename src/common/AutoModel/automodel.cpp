@@ -1454,6 +1454,11 @@ void AutoModel::set_frequency_penalty(float frequency_penalty) {
     this->sampler->freq_penalty = frequency_penalty;
 }
 
+void AutoModel::set_additive_penalties(std::optional<float> presence, std::optional<float> frequency) {
+    if (presence) this->sampler->pre_penalty = *presence;
+    if (frequency) this->sampler->freq_penalty = *frequency;
+}
+
 /// \brief Set the penalty window
 /// \param penalty_window the frequency penalty window
 /// \note The function will set the penalty window

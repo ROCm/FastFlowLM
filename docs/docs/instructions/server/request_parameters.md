@@ -30,11 +30,12 @@ This page says what FLM does with the fields of a `/v1/chat/completions` or `/v1
 
 | Field | Values FLM accepts | What it does |
 |---|---|---|
-| `temperature` | ≥ 0 | Sharpens (below 1) or flattens (above 1) the distribution. `0` always picks the most likely token. |
-| `top_p` | 0 – 1 | Keeps the smallest set of most likely tokens whose probabilities add up to `top_p`. |
-| `top_k` | any integer | FLM extension. Samples among the `top_k` most likely tokens. `1` is greedy decoding. `0` or `-1` turns top-k off (every token stays a candidate), as in vLLM; a value above the vocabulary size means the same. |
-| `presence_penalty` | ≥ 0 | See [Penalties](#-presence-frequency-and-repetition-penalties). |
-| `frequency_penalty` | ≥ 0 | See [Penalties](#-presence-frequency-and-repetition-penalties). |
+| `temperature` | 0 – 2 | Sharpens (below 1) or flattens (above 1) the distribution. `0` always picks the most likely token. |
+| `min_p` | 0 – 1 | FLM extension. Discards tokens below this fraction of the highest token probability. |
+| `top_p` | 0 – 1 | At `0`, keeps only the most likely token. Otherwise keeps the smallest set of most likely tokens whose probabilities add up to `top_p`. |
+| `top_k` | integer ≥ −1 (32-bit) | FLM extension. Samples among the `top_k` most likely tokens. `1` is greedy decoding. `0` or `-1` turns top-k off (every token stays a candidate), as in vLLM; a value above the vocabulary size means the same. |
+| `presence_penalty` | −2 to 2 | See [Penalties](#-presence-frequency-and-repetition-penalties). |
+| `frequency_penalty` | −2 to 2 | See [Penalties](#-presence-frequency-and-repetition-penalties). |
 | `repetition_penalty` | > 0 | FLM extension. See [Penalties](#-presence-frequency-and-repetition-penalties). |
 | `repeat_last_n` | integer ≥ −1 | FLM extension. How many generated tokens the penalties look at. See [The Penalty Window](#-the-penalty-window). |
 | `seed` | any integer | Makes sampling repeatable. See [`seed`](#-seed-and-repeatable-output). |
@@ -65,7 +66,9 @@ print(response.choices[0].message.content)
 
 > ℹ️ **Every request starts from the model's defaults.** A sampling field applies only to the request that sends it. A request that leaves a field out gets the model's default, not what an earlier request set. `think`, `reasoning_effort` (GPT-OSS's, Hy-Memory's and Inkling-2's levels too), `conversational_mode` and `image-max-tokens` [work the same way](https://fastflowlm.com/docs/instructions/server/reasoning_and_tools/#-turning-thinking-on-and-off).
 
-> ⚠️ **Out-of-range values are ignored, not rejected.** A negative `temperature` or `presence_penalty`, or a `top_p` above 1, gets HTTP 200: the server logs a warning and keeps the value it had. OpenAI accepts penalties from −2 to 2, but FLM ignores negative ones, so a penalty can't be used to *encourage* repetition. `repeat_last_n` and `seed` are stricter: a value that isn't an integer, or a `repeat_last_n` below −1, is rejected with HTTP 400.
+Both endpoints return one choice. Omit `n` or send the integer `1`; any other value gets HTTP 400. Use `max_tokens` or `max_completion_tokens` for the output budget. Both must be positive 32-bit integers when supplied. If both are set, `max_tokens` takes precedence. Zero does not mean unlimited generation or prefill without output.
+
+An invalid sampling value gets HTTP 400 with a JSON error before generation starts, even with `stream: true`. For example, `{"top_p": 1.1}` sets `error.type` to `invalid_request_error` and `error.param` to `top_p`; the server does not silently fall back to a default. Optional fields sent as `null` count as omitted. Negative presence and frequency penalties encourage repetition.
 
 ### Model defaults
 
@@ -239,10 +242,9 @@ Rejected with HTTP 400 (`invalid_request_error`), for streaming requests too:
 |---|---|
 | A field FLM doesn't know | Ignored. |
 | A field sent as `null` | Treated as not sent. Some clients send `null` for every option they leave unset. |
-| `stop`, `n`, `logit_bias`, `user` | Ignored, as above. `stop` sequences are not applied, and there is always exactly one choice. |
+| `stop`, `logit_bias`, `user` | Ignored, as above. `stop` sequences are not applied, and there is always exactly one choice. |
 | An `options` object (Ollama style) on a `/v1` endpoint | Ignored. Put sampling fields at the top level of the request. |
-| A sampling field outside its range | Ignored with a warning in the server log. The model's default is used ([see above](#️-sampling-fields)). |
-| A sampling field of the wrong JSON type, such as `"temperature": "0.7"` | The request fails with an error. Send numbers as JSON numbers. |
+| A sampling field outside its range or of the wrong JSON type, such as `"temperature": "0.7"` | HTTP 400 naming the field in `error.param`. On Chat Completions, `top_logprobs` must be an integer from 0 through 20 and requires `logprobs: true`. |
 | A malformed `messages`, `reasoning_effort`, `tool_choice`, `parallel_tool_calls`, `response_format`, `logprobs`, `top_logprobs`, `seed`, `repeat_last_n` or `continue_final_message` | Rejected with HTTP 400 and `"type": "invalid_request_error"` before anything is generated, for streaming requests too. |
 
 FLM's own extensions to the OpenAI request, all top-level fields (`extra_body` in the OpenAI SDK):
