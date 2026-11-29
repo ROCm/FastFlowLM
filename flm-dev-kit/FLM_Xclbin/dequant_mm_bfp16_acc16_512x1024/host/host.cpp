@@ -5,6 +5,7 @@
 //   run.exe [xclbin=build/xclbins/dequant_mm.xclbin] [L=512] [Din=2560] [Dout=1024] [act=0] [iters=10] [w16=0]
 // w16 1: the VISION build (bf16 weights + bias, act 0 / 2 / 4)
 // act 0 none, 1 silu, 2 gelu, 3 GLU (Dout weight rows in slabs [up 512 | gate 512] -> Dout / 2 channels)
+// act 5: chain_test, a GLU mm into bfp16 hid and a down mm to [Dn=2560] (argument 8) reading it
 // The reference multiplies the bfp16-rounded x (exactly what the cores see) by the dequantised weights in fp32,
 // so the reported error is the kernel's own: bfp16 weights and the bf16 partial sums between 256 k slices.
 #include <bits/stdc++.h>
@@ -33,6 +34,128 @@ static float act_ref(float v, int act) {
     return v;
 }
 
+static void suspect(const char* why) {
+    if (const char* f = getenv("NPU_SUSPECT_FILE")) { FILE* fp = fopen(f, "w"); if (fp) { fprintf(fp, "%s\n", why); fclose(fp); } }
+}
+
+struct err_stats {
+    double se = 0, sr = 0, dot = 0, sy = 0; float max_err = 0, max_ref = 0; size_t bad = 0;
+    void add(float y, float r) {
+        if (!std::isfinite(y)) { bad++; return; }
+        se += (double)(y - r) * (y - r); sr += (double)r * r; dot += (double)y * r; sy += (double)y * y;
+        max_err = std::max(max_err, std::fabs(y - r)); max_ref = std::max(max_ref, std::fabs(r));
+    }
+    double rel() const { return std::sqrt(se / sr); }
+    void print(const char* what) const {
+        printf("%s: rel_l2 %.5f  cos %.7f  max_err %.4f (max |ref| %.3f)  nonfinite %zu\n", what, rel(),
+               dot / std::sqrt(sr * sy), max_err, max_ref, bad);
+    }
+};
+
+static double time_min_us(npu_app& app, buffer<bf16>* y, buffer<uint8_t>* y8, buffer<uint8_t>& x, buffer<uint8_t>& w, int iters) {
+    double best = 1e30;
+    for (int i = 0; i < iters; i++) {
+        auto a = clk::now();
+        ert_cmd_state st = y ? app(*y, x, w) : app(*y8, x, w);
+        auto b = clk::now();
+        if (st != ERT_CMD_STATE_COMPLETED) { printf("run state %d: FAILED\n", (int)st); suspect("acc16 run.exe timing run did not complete"); exit(1); }
+        best = std::min(best, std::chrono::duration<double, std::micro>(b - a).count());
+    }
+    return best;
+}
+
+// act 5 chain: x (L x Din) -> GLU mm (Dout weight rows, act 5) -> hid (Dout / 2 channels, bfp16 regions) -> down mm
+// (Dout / 2 -> Dn) reading hid as x_hid. hid is checked against the fp32 GLU, y against the down mm of the decoded
+// NPU hid (the down kernel's own error) and of the fp32 GLU (end to end).
+static int chain_test(const std::string& xclbin, uint32_t L, uint32_t Din, uint32_t Dout, uint32_t Dn, int iters) {
+    const uint32_t H = Dout / 2;
+    printf("dequant_mm acc16 act 5 chain: L %u Din %u -> GLU %u -> hid %u -> %u\n", L, Din, Dout, H, Dn);
+    std::mt19937 rng(1);
+    std::normal_distribution<float> wdist(0.f, 0.02f), xdist(0.f, 1.f);
+    std::vector<bf16> w((size_t)Dout * Din), wd((size_t)Dout * Din), w2((size_t)Dn * H), w2d((size_t)Dn * H), x((size_t)L * Din);
+    for (auto& v : w) v = bf16(wdist(rng));
+    for (auto& v : w2) v = bf16(wdist(rng));
+    for (auto& v : x) v = bf16(xdist(rng));
+    for (uint32_t k = 0; k < Din; k += 97) for (uint32_t l = 0; l < L; l++) x[(size_t)l * Din + k] = bf16(20.f * xdist(rng));
+    std::vector<uint8_t> wq(q4_k_block::BYTES * (size_t)Dout / 32 * Din / 256), w2q(q4_k_block::BYTES * (size_t)Dn / 32 * H / 256);
+    q4_k_quantize_pack(wq.data(), wd.data(), w.data(), Dout, Din);
+    q4_k_quantize_pack(w2q.data(), w2d.data(), w2.data(), Dn, H);
+
+    xrt::device dev(0);
+    npu_xclbin_manager mgr(npu_device::device_npu2, &dev, false);
+    npu_app_manager* mm = mgr.register_xclbin(xclbin);
+    npu_app up = mm->create_app(), down = mm->create_app();
+    acc16::gen_dequant_mm_acc16(up.seq(), L, Din, Dout, 0, 0, 5);
+    acc16::gen_dequant_mm_acc16(down.seq(), L, H, Dn, 0, 0, 0, 0, 0, true);
+    buffer<uint8_t> hb = up.create_bo_buffer<uint8_t>(acc16::hid_bytes(L, H));
+    buffer<uint8_t> xb = up.create_bo_buffer<uint8_t>(acc16::x_bytes(L, Din));
+    buffer<uint8_t> wb = up.create_bo_buffer<uint8_t>(wq.size());
+    buffer<uint8_t> w2b = down.create_bo_buffer<uint8_t>(w2q.size());
+    buffer<bf16> yb = down.create_bo_buffer<bf16>((size_t)L * Dn);
+    device_layout(wb.data(), wq.data(), Dout, Din);
+    device_layout(w2b.data(), w2q.data(), Dn, H);
+    std::vector<uint8_t> xq(acc16::x_bytes(L, Din));
+    acc16::acc16_pack_x(xq.data(), x.data(), L, Din);
+    memcpy(xb.data(), xq.data(), xq.size());
+    memset(hb.data(), 0xA5, hb.size());
+    yb.memset(bf16(-777.f));
+    wb.sync_to_device(); w2b.sync_to_device(); xb.sync_to_device(); hb.sync_to_device(); yb.sync_to_device();
+
+    ert_cmd_state st = up(hb, xb, wb);
+    if (st != ERT_CMD_STATE_COMPLETED) { printf("GLU run state %d: FAILED\n", (int)st); suspect("acc16 act 5 run did not complete"); return 1; }
+    st = down(yb, hb, w2b);
+    if (st != ERT_CMD_STATE_COMPLETED) { printf("down run state %d: FAILED\n", (int)st); suspect("acc16 x_hid run did not complete"); return 1; }
+    hb.sync_from_device(); yb.sync_from_device();
+
+    std::vector<float> xf((size_t)L * Din), hn((size_t)L * H), hr((size_t)L * H);
+    for (uint32_t l = 0; l < L; l++)
+        for (uint32_t k = 0; k < Din; k++)
+            xf[(size_t)l * Din + k] = acc16::unpack_value(xq.data() + ((size_t)(l / 8) * (Din / 8) + k / 8) * acc16::TILE_BYTES + (l % 8) * 9, k % 8);
+    auto dot = [](const float* a, const bf16* b, uint32_t n) { float s = 0; for (uint32_t k = 0; k < n; k++) s += a[k] * (float)b[k]; return s; };
+    err_stats eh, ey, ee;
+#pragma omp parallel for
+    for (uint32_t l = 0; l < L; l++)
+        for (uint32_t n = 0; n < H; n++) {
+            const uint32_t upr = 1024 * (n / 512) + n % 512;
+            const float u = dot(&xf[(size_t)l * Din], &wd[(size_t)upr * Din], Din), g = dot(&xf[(size_t)l * Din], &wd[(size_t)(upr + 512) * Din], Din);
+            hr[(size_t)l * H + n] = act_ref(g, 1) * u;
+            hn[(size_t)l * H + n] = acc16::unpack_value(hb.data() + acc16::hid_tile_offset(l / 8, n / 8, H) + (l % 8) * 9, n % 8);
+        }
+    for (size_t i = 0; i < hn.size(); i++) eh.add(hn[i], hr[i]);
+    std::vector<float> yr((size_t)L * Dn), ye((size_t)L * Dn);
+#pragma omp parallel for
+    for (uint32_t l = 0; l < L; l++)
+        for (uint32_t n = 0; n < Dn; n++) {
+            yr[(size_t)l * Dn + n] = dot(&hn[(size_t)l * H], &w2d[(size_t)n * H], H);
+            ye[(size_t)l * Dn + n] = dot(&hr[(size_t)l * H], &w2d[(size_t)n * H], H);
+        }
+    size_t unwritten = 0;
+    for (size_t i = 0; i < yr.size(); i++) {
+        const float y = (float)yb[i];
+        if (y == -777.f) unwritten++;
+        ey.add(y, yr[i]);
+        ee.add(y, ye[i]);
+    }
+    eh.print("hid vs fp32 GLU");
+    ey.print("y vs down(NPU hid)");
+    ee.print("y vs down(fp32 GLU)");
+    if (unwritten) printf("unwritten outputs %zu\n", unwritten);
+    for (int i = 0; i < 4; i++) {
+        const size_t l = i * (L / 4) + 3, n = i * (H / 4) + 5, m = i * (Dn / 4) + 5;
+        printf("  hid[%zu][%zu] npu %.4f ref %.4f   y[%zu][%zu] npu %.4f ref %.4f\n", l, n, hn[l * H + n], hr[l * H + n],
+               l, m, (float)yb[l * Dn + m], yr[l * Dn + m]);
+    }
+    const bool pass = eh.bad == 0 && ey.bad == 0 && unwritten == 0 && eh.rel() < 0.03 && ey.rel() < 0.03 && ee.rel() < 0.05;
+
+    if (iters > 0) {
+        const double tu = time_min_us(up, nullptr, &hb, xb, wb, iters), td = time_min_us(down, &yb, nullptr, hb, w2b, iters);
+        printf("GLU  min %.1f us -> %.2f TOPS\n", tu, 2.0 * L * Din * Dout / tu / 1e6);
+        printf("down min %.1f us -> %.2f TOPS\n", td, 2.0 * L * H * Dn / td / 1e6);
+    }
+    printf("%s\n", pass ? "PASSED" : "FAILED");
+    return pass ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     const std::string xclbin = argc > 1 ? argv[1] : "build/xclbins/dequant_mm.xclbin";
     const uint32_t L = argc > 2 ? atoi(argv[2]) : 512;
@@ -41,6 +164,7 @@ int main(int argc, char** argv) {
     const int act = argc > 5 ? atoi(argv[5]) : 0;
     const int iters = argc > 6 ? atoi(argv[6]) : 10;
     const bool w16 = argc > 7 && atoi(argv[7]) != 0;
+    if (act == 5) return chain_test(xclbin, L, Din, Dout, argc > 8 ? atoi(argv[8]) : 2560, iters);
     printf("dequant_mm acc16%s: L %u Din %u Dout %u act %d\n", w16 ? " w16" : "", L, Din, Dout, act);
 
     std::mt19937 rng(1);
@@ -80,9 +204,6 @@ int main(int argc, char** argv) {
     yb.memset(bf16(-777.f));
     wb.sync_to_device(); xb.sync_to_device(); yb.sync_to_device();
 
-    auto suspect = [](const char* why) {
-        if (const char* f = getenv("NPU_SUSPECT_FILE")) { FILE* fp = fopen(f, "w"); if (fp) { fprintf(fp, "%s\n", why); fclose(fp); } }
-    };
     ert_cmd_state st = app(yb, xb, wb);
     if (st != ERT_CMD_STATE_COMPLETED) { printf("run state %d: FAILED\n", (int)st); suspect("acc16 run.exe did not complete"); return 1; }
     yb.sync_from_device();

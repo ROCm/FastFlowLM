@@ -205,6 +205,35 @@ static __attribute__((noinline)) void glu_inplace(bf16 *__restrict y) {
     }
 }
 
+// act 5, GLU feeding a following mm: as glu_inplace, but the 64 hidden channels of every m8 group leave as the 8
+// bfp16 x tiles (72 B, [r 8][k 8]) that mm reads. The memtile sends row t of n8 tile n of a group (16 B) to byte
+// 256 t + 16 n of the group's 2 KB in DDR, so unit m (16 B) of the 576 B goes to tile m % 16, row m / 16 and the
+// tiles arrive contiguous at the start of each 2 KB. s = 576 B scratch (16 B aligned).
+static __attribute__((noinline)) void glu_bfp_inplace(bf16 *__restrict y, uint8 *__restrict s) {
+    constexpr int V = 64;
+    for (int g = 0; g < 4; g++) {
+        bf16 *u = y + g * Y_ROW_GROUP;
+        {
+            aie::block_vector_output_buffer_stream<bfp16ebs8, 64> so((bfp16ebs8 *)s);
+            for (int t = 0; t < 8; t += 4) {
+                aie::vector<bf16, V> g0 = aie::load_v<V>(u + (t + 8) * V), u0 = aie::load_v<V>(u + t * V);
+                aie::vector<bf16, V> g1 = aie::load_v<V>(u + (t + 9) * V), u1 = aie::load_v<V>(u + (t + 1) * V);
+                aie::vector<bf16, V> g2 = aie::load_v<V>(u + (t + 10) * V), u2 = aie::load_v<V>(u + (t + 2) * V);
+                aie::vector<bf16, V> g3 = aie::load_v<V>(u + (t + 11) * V), u3 = aie::load_v<V>(u + (t + 3) * V);
+                aie::vector<bf16, V> s0 = getSiluBf16_nonLUT<V>(g0), s1 = getSiluBf16_nonLUT<V>(g1);
+                aie::vector<bf16, V> s2 = getSiluBf16_nonLUT<V>(g2), s3 = getSiluBf16_nonLUT<V>(g3);
+                so << ::to_v64bfp16ebs8(aie::mul(u0, s0));
+                so << ::to_v64bfp16ebs8(aie::mul(u1, s1));
+                so << ::to_v64bfp16ebs8(aie::mul(u2, s2));
+                so << ::to_v64bfp16ebs8(aie::mul(u3, s3));
+            }
+        }
+        uint8 *yb = (uint8 *)u;
+#pragma clang loop unroll(full)
+        for (int m = 0; m < 36; m++) aie::store_v(yb + 128 * (m % 16) + 16 * (m / 16), aie::load_v<16>(s + 16 * m));
+    }
+}
+
 // silu over one output chunk, two vectors per iteration (both loaded before either is stored: ~2x fewer bundles)
 static __attribute__((noinline)) void silu_inplace(bf16 *__restrict y) {
     constexpr int V = 64;
@@ -232,9 +261,12 @@ static __attribute__((noinline)) void gelu_s_inplace(bf16 *__restrict y) {
     }
 }
 
-static inline __attribute__((always_inline)) void act_inplace(bf16 *__restrict y, int act) {
+// scratch: 576 B for act 5 (only the text build, which passes its dequantisation table: free after the k loop)
+static inline __attribute__((always_inline)) void act_inplace(bf16 *__restrict y, int act, uint8 *scratch = nullptr) {
     constexpr int V = 64;
-    if (act == 1) {
+    if (act == 5) {
+        glu_bfp_inplace(y, scratch);
+    } else if (act == 1) {
         silu_inplace(y);
     } else if (act == 2) {
         for (int i = 0; i < Y_CHUNK; i += V) aie::store_v(y + i, getGeluBf16_nonLUT<V>(aie::load_v<V>(y + i)));
@@ -322,7 +354,7 @@ mm_acc16_w16(bf16 *y_acc, uint8 *x_ping, uint8 *x_pong, bf16 *btab, uint8 *w_e, 
 
     const int act = rtp_act[0];
     for (int c = 0; c < M8_GROUPS / 4; c++) {
-        act_inplace(y_acc + c * Y_CHUNK, act);
+        act_inplace(y_acc + c * Y_CHUNK, act, nullptr);
         _lock_release(y_cons_lock, 1);
     }
     aie::set_rounding(kernel_rnd);
@@ -390,7 +422,7 @@ dequant_mm_acc16(bf16 *y_acc, uint8 *x_ping, uint8 *x_pong, uint8 *qw_e, uint8 *
 
     const int act = rtp_act[0];
     for (int c = 0; c < M8_GROUPS / 4; c++) {
-        act_inplace(y_acc + c * Y_CHUNK, act);
+        act_inplace(y_acc + c * Y_CHUNK, act, (uint8 *)tab_a);
         _lock_release(y_cons_lock, 1);
     }
     aie::set_rounding(kernel_rnd);
