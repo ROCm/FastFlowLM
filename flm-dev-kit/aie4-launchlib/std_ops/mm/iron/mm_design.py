@@ -121,13 +121,12 @@ SPLIT_SLOTS = 3  # splits in the header (unused ones have PASSES 0)
 # the time of a call is fixed_us + (panel_ns + k_ns K / 2048 + row_ns R / 64) ns for each panel of the busiest column in each segment.
 # The numbers are the ones of the old images (step 2, calib.py): mm s = mm_s8, mm m = mm_m6, mm b = mm_b4 (G 4) and mm_b6 (G 6).
 COSTS = {
-    ("mm_t8", "s"): {4: (12.6, 447, 6481), 6: (14.1, 396, 6687), 8: (14.1, 396, 6687)},
-    ("mm_h6", "s"): {4: (16.3, 702, 6982), 6: (16.3, 702, 6982)},
-    ("mm", "s"): {4: (24.8, 140, 8181), 6: (24.8, 140, 8181), 8: (24.8, 140, 8181)},
-    ("mm", "m"): {4: (35.5, 1543, 11497), 6: (40.5, 2636, 9760)},
-    ("mm", "b"): {4: (15.2, 1111, 8732), 6: (18.4, 1329, 8248)},
-    # mm_glu: the numbers of mm_b6 (GUESS: not fitted; the cost only picks the y group)
-    ("mm_glu", "b"): {4: (15.2, 1111, 8732), 6: (18.4, 1329, 8248)},
+    ("mm_t8", "s"): {4: (33.3, 52, 5646, 890), 6: (37.9, 9, 5698, 581), 8: (35.9, 98, 5508, 720)},
+    ("mm_h6", "s"): {4: (43.5, 0, 5431, 900), 6: (41.6, 0, 5591, 690)},
+    ("mm", "s"): {4: (48.6, 943, 5887, 256), 6: (46.7, 45, 6111, 621), 8: (44.7, 412, 5881, 311)},
+    ("mm", "m"): {4: (66.8, 241, 7617, 400), 6: (66.1, 792, 7153, 387)},
+    ("mm", "b"): {4: (71.6, 1515, 4420, 633), 6: (57.6, 546, 5659, 464)},
+    ("mm_glu", "b"): {4: (50.0, 2589, 4854, 746), 6: (49.8, 509, 6939, 752)},
 }
 
 FIRST_ROW = 2            # array row of the first core

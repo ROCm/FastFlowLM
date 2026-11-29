@@ -70,7 +70,7 @@ namespace qk_norm_rope {
 using npu_utils::dma_dir;
 using npu_utils::shim_channel;
 
-using ::std_ops::BdBatch;
+using std_ops::BdBatch;
 
 /// The columns of a launch of L rows: one for a short L (each more column costs BD writes on the one uC), else RUN_COLS.
 /// cols > 0 sets it (tests).

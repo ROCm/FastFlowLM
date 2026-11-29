@@ -678,3 +678,26 @@ Request: the MX engine needs MX36 x / bf16 y at the attention qkv (N 9216), the 
     L 2048 14.45/14.47 -> 12.64/12.68 (-12.3 %).
   - `make test DESIGN=mxint8` (32 cases + mixed runlist) and `make test DESIGN=bf16` (all 7 test suites): 0 FAIL.
   (verified 2026-11-28, HW run)
+
+### 10.2 Norm-fused BF16 panel (`dqmm_ab_n`) and `bf16` single-uC batching / `kCost` refit (2026-11-29)
+
+- **`dqmm_ab_n`** (`iron/dqmm_ab_n_design.py`, `kernel/dqmm_ab_n.cc`, `host/dqmm_mxint8_seq.hpp`, `configs/mxint8.toml`, `op.toml`):
+  - Computes `y = rmsnorm(h, nw, EPS) @ ab_mm^T` in BF16 (`EPS = 1e-6`, `N_AB = 64`, `AB_K = 2048`, 3 cols x 4 cores, `L_BLOCK = 64`,
+    `M = 16` rows/core, `K_STEP = 128`, 3 distinct BOs / 4 binds <= 5 BOs, PM 4864 B with 11264 B free).
+  - MemTile loads `nw` (`[AB_K]` bf16) once per pass on BDs `0..3` before `x_l2` ping-pong BDs `4..11`; core keeps 16 `v64accfloat`
+    accumulators in registers (0 L1 spills) across 4 pinned L1 banks.
+  - Accuracy: 0 ULP (`0 / 246720` diffs) vs unfused NPU `rms_add -> dqmm_ab`; `cos = 1.0000000`, `max_ulp <= 1` vs CPU reference across
+    `L = 1, 8, 16, 32, 37, 64, 128, 512, 1024, 2048`.
+  - Warm latency (`--calls 50`): `L = 1..64` 29.2-29.4 us, `L = 128` 36.3 us, `L = 256` 54.1 us, `L = 512` 61.1 us, `L = 1024` 84.6 us,
+    `L = 2048` 122.7 us, `L = 4097` 207.3 us (faster than `dqmm_ab_mx` 141.7 us and unfused `dqmm_ab` 149.1 us at `L = 2048`).
+  - Applied `std_ops::BdBatch` across `dqmm_mx`, `dqmm_ab_mx`, and `dqmm_ab_n`; `dqmm_ab_mx` stays intact (`make -C dqmm test PKG=dqmm_mxint8`: 42/42 PASS).
+  (verified 2026-11-29, HW run)
+- **`dqmm` (`bf16`) sequence batching, `rerun`, and `plan()` refit** (`host/dqmm_seq.hpp`, `host/test_dqmm_plan.cpp`):
+  - Applied `std_ops::BdBatch` (`#include "seq_common.hpp"`) to `send_items`, `stream_sequence`, and `k_sequence`, and merged multi-column
+    `npu_write32_chain` resets, BD+RTP writes, and starts. Enabled `rerun = true` on `linear_metadata`, `metadata`, and `panel_metadata`
+    (`jobs_metadata` stays `rerun = false`).
+  - Refitted `kCost` on 84 single-uC silicon sweep points (`0.00 %` regret): `shared_gu` `L = 1..64` 76.5 -> 57.3 us (-25.1 %),
+    `L = 128` 109.8 -> 95.9 us (-12.7 %); `router` `L = 257` 94.3 -> 84.3 us (-10.6 %), `L = 384` 93.9 -> 88.6 us (-5.6 %),
+    `L = 513` 158.1 -> 136.3 us (-13.8 %), `L = 640` 154.8 -> 130.7 us (-15.6 %); `down` `L = 513` 175.5 -> 158.0 us (-10.0 %),
+    `L = 640` 174.4 -> 161.5 us (-7.4 %); `qkv` `L = 64` 201.4 -> 189.0 us (-6.2 %), `L = 2048` 2048.0 us (32.8 TFLOP/s).
+  - `make -C dqmm test` (all 7 suites, including `test_dqmm_plan` 71/71): 0 FAIL. (verified 2026-11-29, HW run)

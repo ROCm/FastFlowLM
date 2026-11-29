@@ -35,7 +35,7 @@ namespace conv1d {
 
 using npu_utils::dma_dir;
 
-using ::std_ops::BdBatch;
+using std_ops::BdBatch;
 
 inline void sequence(npu_utils::npu_sequence &seq, int L, Bind x, Bind w, Bind state_in, Bind y, Bind state_out,
                      int valid = 0) {

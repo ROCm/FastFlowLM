@@ -7,15 +7,18 @@
 //   dqmm_mx    (iron/dqmm_mx_design.py): the use-once / replay image (X_REPLAYS = 8); with k_parts > 1, streamed-K.
 //   dqmm_mxs   (iron/dqmm_mxs_design.py): the stream image (W converted once per panel and group).
 //   dqmm_ab_mx (iron/dqmm_ab_mx_design.py): shared bf16 panel w [AB_K/256][8][64][32] from MX36 x -> bf16 y [L, 64].
+//   dqmm_ab_n  (iron/dqmm_ab_n_design.py):  norm-fused bf16 panel rmsnorm(h, norm_w) w^T -> bf16 y [L, 64].
 //
 //===----------------------------------------------------------------------===//
 
 #pragma once
 
 #include "npu_utils/bind.hpp"
+#include "seq_common.hpp"
 #include "dqmm_mx_params.hpp"
 #include "dqmm_mxs_params.hpp"
 #include "dqmm_ab_mx_params.hpp"
+#include "dqmm_ab_n_params.hpp"
 
 #include <algorithm>
 #include <array>
@@ -201,19 +204,28 @@ inline void sequence(npu_utils::npu_sequence &seq, int K, int L, int N, bool glu
     for (int r = 0; r < ROWS; ++r) seq.lock_release(std::format("{}_{}_{}", GO_LOCK_NAME, c, r), 1);
   }
   std::vector<int> issued(COLS, 0);
-  for (size_t i = 0; i < work.size(); ++i) {
-    const int c = (int)(i % COLS);
-    const Item &it = work[i];
-    const uint32_t bd = (uint32_t)(issued[c] % SLOTS) * 3, row0 = (uint32_t)it.lb * y_rows;
-    const Bind wi = job_rows ? Bind{w.arg + (unsigned)it.lb, w.byte_offset} : w;
-    if (issued[c]++ >= SLOTS) seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_Y});
-    if (parts == 1)
-      shim_linear(seq, {c, dma_dir::mm2s, SHIM_X}, bd, x, row0 * x_row, job_rows == 32 ? 32 * x_row : x_block);
-    else
-      shim_copy(seq, {c, dma_dir::mm2s, SHIM_X}, bd, x, row0 * x_row, {1, parts, lb_rows, xp_row}, {0, xp_row, x_row, 1});
-    shim_copy(seq, {c, dma_dir::mm2s, SHIM_W}, bd + 1, wi, (uint32_t)it.round * round_w, {R, kc, ROWS, cw}, {round_w, cw, kc * cw, 1});
-    shim_copy(seq, {c, dma_dir::s2mm, SHIM_Y}, (SHIM_Y ? 16u : 0u) + bd + 2, y, row0 * y_row + (uint32_t)it.round * ROWS * half_out,
-              {1, R * ROWS, y_rows, half_out}, {0, half_out, y_row, 1}, true);
+  for (size_t i0 = 0; i0 < work.size(); i0 += COLS) {
+    const size_t i1 = std::min(work.size(), i0 + (size_t)COLS);
+    for (size_t i = i0; i < i1; ++i) {
+      const int c = (int)(i % COLS);
+      if (issued[c] >= SLOTS) seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_Y});
+    }
+    std_ops::BdBatch batch(seq);
+    for (size_t i = i0; i < i1; ++i) {
+      const int c = (int)(i % COLS);
+      const Item &it = work[i];
+      const uint32_t bd = (uint32_t)(issued[c]++ % SLOTS) * 3, row0 = (uint32_t)it.lb * y_rows;
+      const Bind wi = job_rows ? Bind{w.arg + (unsigned)it.lb, w.byte_offset} : w;
+      if (parts == 1)
+        batch.linear({c, dma_dir::mm2s, SHIM_X}, bd, Dtype::word, x, row0 * x_row, job_rows == 32 ? 32 * x_row : x_block);
+      else
+        batch.copy({c, dma_dir::mm2s, SHIM_X}, bd, Dtype::word, x, row0 * x_row, {1, parts, lb_rows, xp_row}, {0, xp_row, x_row, 1});
+      batch.copy({c, dma_dir::mm2s, SHIM_W}, bd + 1, Dtype::word, wi, (uint32_t)it.round * round_w, {R, kc, ROWS, cw},
+                 {round_w, cw, kc * cw, 1});
+      batch.copy({c, dma_dir::s2mm, SHIM_Y}, (SHIM_Y ? 16u : 0u) + bd + 2, Dtype::word, y,
+                 row0 * y_row + (uint32_t)it.round * ROWS * half_out, {1, R * ROWS, y_rows, half_out}, {0, half_out, y_row, 1}, true);
+    }
+    batch.emit();
   }
   for (int c = 0; c < COLS; ++c)
     for (int i = std::max(0, issued[c] - SLOTS); i < issued[c]; ++i) seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_Y});
@@ -578,15 +590,17 @@ inline void pass(npu_utils::npu_sequence &seq, int blocks, Bind x, Bind w, Bind 
     for (int r = 0; r < ROWS; ++r)
       seq.lock_release(std::format("{}_{}_{}", GO_LOCK_NAME, c, r), 1);
   }
+  std_ops::BdBatch batch(seq);
   for (int c = 0; c < COLS; ++c) {
     const uint32_t bc = c < blocks ? (uint32_t)((blocks - 1 - c) / COLS + 1) : 0u;
     if (!bc) continue;
-    shim_linear(seq, {c, dma_dir::mm2s, SHIM_W}, 1, w, 0, W_WORDS);
-    shim_copy(seq, {c, dma_dir::mm2s, SHIM_X}, 0, x, (uint32_t)c * L_BLOCK * X_ROW_WORDS,
-              {1, bc, L_BLOCK, X_ROW_WORDS}, {0, COLS * L_BLOCK * X_ROW_WORDS, X_ROW_WORDS, 1});
-    shim_copy(seq, {c, dma_dir::s2mm, SHIM_Y}, (SHIM_Y ? 16u : 0u) + 2, y, (uint32_t)c * L_BLOCK * Y_ROW_WORDS,
-              {1, bc, L_BLOCK, Y_ROW_WORDS}, {0, COLS * L_BLOCK * Y_ROW_WORDS, Y_ROW_WORDS, 1}, true);
+    batch.linear({c, dma_dir::mm2s, SHIM_W}, 1, Dtype::word, w, 0, W_WORDS);
+    batch.copy({c, dma_dir::mm2s, SHIM_X}, 0, Dtype::word, x, (uint32_t)c * L_BLOCK * X_ROW_WORDS,
+               {1, bc, L_BLOCK, X_ROW_WORDS}, {0, COLS * L_BLOCK * X_ROW_WORDS, X_ROW_WORDS, 1});
+    batch.copy({c, dma_dir::s2mm, SHIM_Y}, (SHIM_Y ? 16u : 0u) + 2, Dtype::word, y, (uint32_t)c * L_BLOCK * Y_ROW_WORDS,
+               {1, bc, L_BLOCK * 1u, Y_ROW_WORDS}, {0, COLS * L_BLOCK * Y_ROW_WORDS, Y_ROW_WORDS, 1}, true);
   }
+  batch.emit();
   for (int c = 0; c < COLS; ++c)
     if (c < blocks) seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_Y});
 }
@@ -603,6 +617,99 @@ inline void sequence(npu_utils::npu_sequence &seq, int L, Bind x, Bind w, Bind y
 }
 
 } // namespace dqmm_ab_mx
+
+// ---- program dqmm_ab_n (iron/dqmm_ab_n_design.py): norm-fused bf16 panel rmsnorm(h, norm_w) W^T ----
+namespace dqmm_ab_n {
+
+using npu_utils::dma_dir;
+
+inline constexpr int kMemRow = 1;
+constexpr uint32_t mt_s2mm_bd(int ch, int i) { return (ch < 4 ? 0x8000u + 0x300u * ch : 0x48000u + 0x300u * (ch - 4)) + 0x30u * i; }
+constexpr uint32_t mt_mm2s_bd(int ch, int i) { return (ch < 5 ? 0x8C00u + 0x300u * ch : 0x48C00u + 0x300u * (ch - 5)) + 0x30u * i; }
+constexpr uint32_t mt_s2mm_ctrl(int ch) { return ch < 4 ? 0x9E00u + 8u * ch : 0x49E00u + 8u * (ch - 4); }
+constexpr uint32_t mt_mm2s_ctrl(int ch) { return ch < 5 ? 0x9E60u + 8u * ch : 0x49E60u + 8u * (ch - 5); }
+constexpr uint32_t next_bits(uint32_t next) { return next << 27 | 1u << 26; }
+
+inline int padded_rows(int L) { return (L + PAD_BLOCK - 1) / PAD_BLOCK * PAD_BLOCK; }
+
+inline void pass(npu_utils::npu_sequence &seq, int blocks, Bind h, Bind norm_w, Bind w, Bind y) {
+  const int mm2s_x[ROWS] = {MT_MM2S_X0, MT_MM2S_X1, MT_MM2S_X2, MT_MM2S_X3};
+  for (int c = 0; c < COLS; ++c) {
+    const uint32_t bc = c < blocks ? (uint32_t)((blocks - 1 - c) / COLS + 1) : 0u;
+    if (!bc) continue;
+    std::vector<uint32_t> ctrls = {mt_s2mm_ctrl(MT_S2MM_X), mt_s2mm_ctrl(MT_S2MM_W), mt_mm2s_ctrl(MT_MM2S_W), mt_mm2s_ctrl(MT_MM2S_Y)};
+    for (int r = 0; r < ROWS; ++r) {
+      ctrls.push_back(mt_s2mm_ctrl(MT_S2MM_Y0 + r));
+      ctrls.push_back(mt_mm2s_ctrl(mm2s_x[r]));
+    }
+    std::vector<npu_utils::uc_write32> set, bds, starts;
+    for (uint32_t reg : ctrls) {
+      set.push_back({seq.tile_addr(c, kMemRow, reg), 2});
+      bds.push_back({seq.tile_addr(c, kMemRow, reg), 0});
+    }
+    // Single-shot W load + broadcast, and norm_w prefix BD -> looping h ring on MT_S2MM_X and MT_MM2S_X[r]
+    bds.push_back({seq.tile_addr(c, kMemRow, mt_s2mm_bd(MT_S2MM_W, 0) + 40), 0});
+    bds.push_back({seq.tile_addr(c, kMemRow, mt_mm2s_bd(MT_MM2S_W, 0) + 40), 0});
+    bds.push_back({seq.tile_addr(c, kMemRow, mt_mm2s_bd(MT_MM2S_W, 1) + 40), 0});
+    bds.push_back({seq.tile_addr(c, kMemRow, mt_s2mm_bd(MT_S2MM_X, MT_X_RING_LAST) + 40), next_bits(MT_X_RING_BD0)});
+    for (int r = 0; r < ROWS; ++r) {
+      bds.push_back({seq.tile_addr(c, kMemRow, mt_mm2s_bd(mm2s_x[r], 2) + 40), next_bits(1)});
+      bds.push_back({seq.buffer_addr(std::format("{}_{}_{}", RTP_BUF_NAME, c, r), 0), bc});
+    }
+    seq.npu_write32_chain(set);
+    seq.npu_write32_chain(bds);
+    seq.set_lock_value(std::format("{}_{}", MT_WFREE_NAME, c), 1);
+    seq.set_lock_value(std::format("{}_{}", MT_WREADY_NAME, c), 0);
+    for (int r = 0; r < ROWS; ++r) {
+      seq.set_lock_value(std::format("{}_{}_{}", MT_NWFREE_NAME, c, r), 1);
+      seq.set_lock_value(std::format("{}_{}_{}", MT_NWREADY_NAME, c, r), 0);
+      seq.set_lock_value(std::format("{}_{}_{}", MT_XFREE_NAME, c, r), 2);
+      seq.set_lock_value(std::format("{}_{}_{}", MT_XREADY_NAME, c, r), 0);
+      seq.set_lock_value(std::format("{}_{}_{}", MT_YFREE_NAME, c, r), 2);
+      seq.set_lock_value(std::format("{}_{}_{}", MT_YREADY_NAME, c, r), 0);
+    }
+    starts.push_back({seq.tile_addr(c, kMemRow, mt_s2mm_ctrl(MT_S2MM_X) + 4), 0});
+    starts.push_back({seq.tile_addr(c, kMemRow, mt_s2mm_ctrl(MT_S2MM_W) + 4), 0});
+    starts.push_back({seq.tile_addr(c, kMemRow, mt_mm2s_ctrl(MT_MM2S_W) + 4), 0});
+    starts.push_back({seq.tile_addr(c, kMemRow, mt_mm2s_ctrl(MT_MM2S_Y) + 4), 0});
+    for (int r = 0; r < ROWS; ++r) {
+      starts.push_back({seq.tile_addr(c, kMemRow, mt_s2mm_ctrl(MT_S2MM_Y0 + r) + 4), 0});
+      starts.push_back({seq.tile_addr(c, kMemRow, mt_mm2s_ctrl(mm2s_x[r]) + 4), 0});
+    }
+    seq.npu_write32_chain(starts);
+    if (bc > 1)
+      seq.npu_write32(c, kMemRow, mt_mm2s_ctrl(MT_MM2S_W) + 4, ((bc - 2u) << 16) | 1u);
+    for (int r = 0; r < ROWS; ++r)
+      seq.lock_release(std::format("{}_{}_{}", GO_LOCK_NAME, c, r), 1);
+  }
+  std_ops::BdBatch batch(seq);
+  for (int c = 0; c < COLS; ++c) {
+    const uint32_t bc = c < blocks ? (uint32_t)((blocks - 1 - c) / COLS + 1) : 0u;
+    if (!bc) continue;
+    batch.linear({c, dma_dir::mm2s, SHIM_W}, 2, Dtype::word, w, 0, W_WORDS);
+    batch.copy({c, dma_dir::mm2s, SHIM_X}, 0, Dtype::word, norm_w, 0, {1, 1, ROWS, X_ROW_WORDS}, {0, 0, 0, 1});
+    batch.copy({c, dma_dir::mm2s, SHIM_X}, 1, Dtype::word, h, (uint32_t)c * L_BLOCK * X_ROW_WORDS,
+               {1, bc, L_BLOCK, X_ROW_WORDS}, {0, COLS * L_BLOCK * X_ROW_WORDS, X_ROW_WORDS, 1});
+    batch.copy({c, dma_dir::s2mm, SHIM_Y}, (SHIM_Y ? 16u : 0u) + 3, Dtype::word, y, (uint32_t)c * L_BLOCK * Y_ROW_WORDS,
+               {1, bc, L_BLOCK, Y_ROW_WORDS}, {0, COLS * L_BLOCK * Y_ROW_WORDS, Y_ROW_WORDS, 1}, true);
+  }
+  batch.emit();
+  for (int c = 0; c < COLS; ++c)
+    if (c < blocks) seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_Y});
+}
+
+inline void sequence(npu_utils::npu_sequence &seq, int L, Bind h, Bind norm_w, Bind w, Bind y) {
+  if (L <= 0) throw std::invalid_argument(std::format("dqmm_ab_n: L {} > 0", L));
+  const int blocks = padded_rows(L) / L_BLOCK;
+  const int max_blocks = COLS * PASS_BLOCKS_COL;
+  for (int b0 = 0; b0 < blocks; b0 += max_blocks) {
+    const int nb = std::min(max_blocks, blocks - b0);
+    const size_t r0 = (size_t)b0 * L_BLOCK;
+    pass(seq, nb, h.at(r0 * X_ROW_WORDS * 4), norm_w, w, y.at(r0 * Y_ROW_WORDS * 4));
+  }
+}
+
+} // namespace dqmm_ab_n
 
 namespace dqmm_mxint8 {
 
@@ -629,6 +736,25 @@ struct panel_metadata : npu_utils::npu_metadata {
   static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
     const panel_metadata &op = npu_utils::metadata_cast<panel_metadata>(meta);
     shared_panel(seq, op.L, op.x, op.w, op.y);
+  }
+};
+
+inline void shared_panel_norm(npu_utils::npu_sequence &seq, int L, Bind h, Bind norm_w, Bind w, Bind y) {
+  dqmm_ab_n::sequence(seq, L, h, norm_w, w, y);
+}
+
+struct panel_norm_metadata : npu_utils::npu_metadata {
+  panel_norm_metadata(int L, Bind h_bf16, Bind norm_w_bf16, Bind ab_mm_bf16, Bind y_bf16)
+      : npu_metadata(std::string("dqmm_mxint8/") + dqmm_ab_n::PROGRAM, seq_gen), L(L), h(h_bf16), norm_w(norm_w_bf16),
+        w(ab_mm_bf16), y(y_bf16) {
+    if (L <= 0) throw std::invalid_argument(std::format("dqmm_mxint8::panel_norm_metadata: L {} > 0", L));
+    rerun = true;
+  }
+  int L;
+  Bind h, norm_w, w, y;
+  static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
+    const panel_norm_metadata &op = npu_utils::metadata_cast<panel_norm_metadata>(meta);
+    shared_panel_norm(seq, op.L, op.h, op.norm_w, op.w, op.y);
   }
 };
 

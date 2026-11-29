@@ -23,6 +23,8 @@
 
 #pragma once
 
+#include "seq_common.hpp"
+
 #include "npu_utils/bind.hpp"
 #include "gdn_decode_params.hpp"
 
@@ -151,7 +153,7 @@ namespace gdn_decode
 	{
 		metadata(Bind qkvz, Bind conv_w, Bind conv_state, Bind x, Bind ab_w, Bind S, Bind ssm_norm, Bind y)
 			: npu_metadata("gdn_decode/gdn_decode", seq_gen), qkvz(qkvz), conv_w(conv_w),
-			  conv_state(conv_state), x(x), ab_w(ab_w), S(S), ssm_norm(ssm_norm), y(y) {}
+			  conv_state(conv_state), x(x), ab_w(ab_w), S(S), ssm_norm(ssm_norm), y(y) { rerun = true; }
 		Bind qkvz, conv_w, conv_state, x, ab_w, S, ssm_norm, y;
 		static void seq_gen(npu_utils::npu_sequence &seq, void *meta)
 		{

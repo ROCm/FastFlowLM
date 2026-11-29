@@ -3,6 +3,9 @@
 # K of dqmm_ab_mx (alpha | beta bf16 panel): the hidden size of the model. Optional in external configs (default 2048).
 AB_K = 2048
 
+# Epsilon of the RMS norm in dqmm_ab_n (optional in external configs; default 1e-6).
+EPS = 1e-6
+
 # Padding granule of K: a core loop does an even number of Q4_K chunks of 256 k.
 K_PAD = 512
 

@@ -27,6 +27,7 @@
 #pragma once
 
 #include "npu_utils/bind.hpp"
+#include "seq_common.hpp"
 #include "dqmm_params.hpp"
 #include "dqmm_ab_params.hpp"
 #include "dqmm_s_params.hpp"
@@ -153,15 +154,12 @@ constexpr uint32_t mt_mm2s_ctrl(int ch) { return ch < 5 ? 0x9E60u + 8u * ch : 0x
 /// Word 1 of a BD: the lock acquire "greater or equal n" (7 bits of -n) and the length in words (23 bits).
 constexpr uint32_t bd_w1(uint32_t acquire, uint32_t words) { return ((uint32_t)(-(int)acquire) & 0x7fu) << 25 | words; }
 
-/// The writes of column c for a call with K: 4 channel resets, 2 lock values, 2 + 3 X_REPLAYS * 2 BD words, 2 task starts.
-inline void dyn_k_writes(npu_utils::npu_sequence &seq, int c, const Shape &s) {
+inline void dyn_k_collect(npu_utils::npu_sequence &seq, int c, const Shape &s, std::vector<npu_utils::uc_write32> &set,
+                          std::vector<npu_utils::uc_write32> &bds, std::vector<npu_utils::uc_write32> &starts) {
   namespace P2 = dqmm; // the image's numbers
   const uint32_t R = (uint32_t)s.replays(), x_row = (uint32_t)s.k / 2, lb_rows = (uint32_t)s.l_block();
   std::vector<uint32_t> ctrl = {mt_s2mm_ctrl(P2::MT_S2MM_X), mt_mm2s_ctrl(P2::MT_MM2S_X)};
   if (is_img(s)) ctrl.push_back(mt_mm2s_ctrl(P2::MT_MM2S_Y)); // the y chain restarts at BD 0 with its new order
-  // uC DMA chains (no order in a chain): the resets, then the reset ends with the BD words; then the locks; then the starts.
-  // A reset is a plain word: the design sets no other bit of a DMA control word (CDO, 2026-11-18).
-  std::vector<npu_utils::uc_write32> set, bds, starts;
   auto bw = [&](uint32_t off, uint32_t v) { bds.push_back({seq.tile_addr(c, kMemRow, off), v}); };
   for (uint32_t r : ctrl) {
     set.push_back({seq.tile_addr(c, kMemRow, r), 2});
@@ -176,25 +174,26 @@ inline void dyn_k_writes(npu_utils::npu_sequence &seq, int c, const Shape &s) {
     bw(at + 16, (uint32_t)M * x_row); // D2 step: an M tile
   }
   if (is_img(s)) {
-    // Stage C: the words that depend on the M tiles (diff of the CDOs of dqmm_m2 and dqmm, 2026-11-12). The x send BDs: D2 wrap =
-    // M tiles, with their next-BD fields as aiecc made them. The y MM2S chain is built for 4 M tiles: BD j = core j / 4, tile j % 4
-    // (16 BDs, next = j + 1); the call sets the next-BD field of the BDs that end a core's run: 4 M tiles: core by core, 4 tiles each;
-    // 2: tiles 0, 1 of each core (BD 1 goes to BD 4, 5 to 8, 9 to 12, 13 to 0); 1: the tile 0 of each core, then tile 1 (0 4 8 12 1 5 9 13).
     for (uint32_t j = 0; j < 2 * R; ++j)
       bw(mt_mm2s_bd(P2::MT_MM2S_X, (int)j) + 40, ((j + 1) % (2 * R)) << 27 | 1u << 26 | (uint32_t)s.m_tiles << 14);
-    // BD j = 0, 1, 4, 5, 8, 9, 12, 13 are the ones whose next-BD field differs between the modes (the others stay j + 1)
     constexpr uint32_t kEnds[8] = {0, 1, 4, 5, 8, 9, 12, 13};
-    constexpr uint32_t kNext[3][8] = {{4, 5, 8, 9, 12, 13, 1, 0},  // 1 M tile:  0 4 8 12 1 5 9 13
-                                      {1, 4, 5, 8, 9, 12, 13, 0},  // 2 M tiles: 0 1 4 5 8 9 12 13
-                                      {1, 2, 5, 6, 9, 10, 13, 14}}; // 4 M tiles: all 16 in order
+    constexpr uint32_t kNext[3][8] = {{4, 5, 8, 9, 12, 13, 1, 0},
+                                      {1, 4, 5, 8, 9, 12, 13, 0},
+                                      {1, 2, 5, 6, 9, 10, 13, 14}};
     const uint32_t *next = kNext[s.m_tiles == 1 ? 0 : s.m_tiles == 2 ? 1 : 2];
     for (int e = 0; e < 8; ++e)
       bw(mt_mm2s_bd(P2::MT_MM2S_Y, (int)kEnds[e]) + 40, next[e] << 27 | 1u << 26);
   }
+}
+
+/// The writes of column c for a call with K: 4 channel resets, 2 lock values, 2 + 3 X_REPLAYS * 2 BD words, 2 task starts.
+inline void dyn_k_writes(npu_utils::npu_sequence &seq, int c, const Shape &s) {
+  std::vector<npu_utils::uc_write32> set, bds, starts;
+  dyn_k_collect(seq, c, s, set, bds, starts);
   seq.npu_write32_chain(set);
   seq.npu_write32_chain(bds);
-  seq.set_lock_value(std::format("{}_{}", P2::MT_XFREE_NAME, c), 2 * R);
-  seq.set_lock_value(std::format("{}_{}", P2::MT_XREADY_NAME, c), 0);
+  seq.set_lock_value(std::format("{}_{}", dqmm::MT_XFREE_NAME, c), 2 * (uint32_t)s.replays());
+  seq.set_lock_value(std::format("{}_{}", dqmm::MT_XREADY_NAME, c), 0);
   seq.npu_write32_chain(starts);
 }
 
@@ -207,57 +206,64 @@ inline void send_items(npu_utils::npu_sequence &seq, const Shape &s, const std::
   const uint32_t round_w = ROWS * kc * cw, half_out = (uint32_t)s.n_out() / 2;
   std::vector<int> issued(COLS, 0);
   if (s.rt_k) {
-    // The run-time image: all on uC 0 (the tokens of all shims go to column 0: iron/dqmm_design.py); K, M tiles and GLU of the
-    // call and the panels of each core (R a item of its column) in one RTP word, then `go` (the core waits for it before it
-    // reads the word); the mem tile words that depend on K. All before the data: the uC does it in this order.
     if (s.k <= 0 || s.k % dqmm::K_PAD || s.k > kRtMax)
       throw std::invalid_argument(std::format("dqmm: K {} of the run-time image: a multiple of {}, at most {}", s.k,
                                               (int)dqmm::K_PAD, kRtMax));
     std::vector<uint32_t> panels(COLS, 0);
     for (size_t i = 0; i < work.size(); ++i) panels[i % COLS] += R;
+    std::vector<npu_utils::uc_write32> set, bds, starts;
     for (int c = 0; c < COLS; ++c) {
-      if (panels[c]) dyn_k_writes(seq, c, s); // a column with no item stays as it is
-      std::vector<npu_utils::uc_write32> rtp; // one uC DMA chain
+      if (panels[c]) dyn_k_collect(seq, c, s, set, bds, starts);
       for (int r = 0; r < ROWS; ++r)
-        rtp.push_back({seq.buffer_addr(std::format("{}_{}_{}", dqmm::RTP_BUF_NAME, c, r), 0),
+        bds.push_back({seq.buffer_addr(std::format("{}_{}_{}", dqmm::RTP_BUF_NAME, c, r), 0),
                        kc | (uint32_t)s.m_tiles << 5 | (uint32_t)s.glu << 8 | panels[c] << 9});
-      seq.npu_write32_chain(rtp);
-      for (int r = 0; r < ROWS; ++r) seq.lock_release(std::format("{}_{}_{}", dqmm::GO_LOCK_NAME, c, r), 1);
     }
+    seq.npu_write32_chain(set);
+    seq.npu_write32_chain(bds);
+    for (int c = 0; c < COLS; ++c)
+      if (panels[c]) {
+        seq.set_lock_value(std::format("{}_{}", dqmm::MT_XFREE_NAME, c), 2 * R);
+        seq.set_lock_value(std::format("{}_{}", dqmm::MT_XREADY_NAME, c), 0);
+      }
+    seq.npu_write32_chain(starts);
+    for (int c = 0; c < COLS; ++c)
+      for (int r = 0; r < ROWS; ++r) seq.lock_release(std::format("{}_{}_{}", dqmm::GO_LOCK_NAME, c, r), 1);
   }
-  for (size_t i = 0; i < work.size(); ++i) {
-    const int c = (int)(i % COLS);
-    const Item &it = work[i];
-    const uint32_t bd = (uint32_t)(issued[c] % SLOTS) * 3;
-    // the slot's last item (SLOTS back on this column) is done when its y is
-    if (issued[c]++ >= SLOTS)
-      seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_Y});
-    if (it.dup) // the 64 rows twice
-      shim_copy(seq, {c, dma_dir::mm2s, SHIM_X}, bd, x, (uint32_t)it.row0 * (s.k / 2), {1, 2, 64, (uint32_t)s.k / 2},
-                {0, 0, (uint32_t)s.k / 2, 1});
-    else
-      shim_linear(seq, {c, dma_dir::mm2s, SHIM_X}, bd, x, (uint32_t)it.row0 * (s.k / 2), x_block);
-    // [round][K chunk][core]: the order the mem tile deals them out in; one_panel:
-    // a chunk to every core in 2048-word pieces (D0 is 12 bits)
-    if (one_panel)
-      shim_copy(seq, {c, dma_dir::mm2s, SHIM_W}, bd + 1, it.w, 0, {1, kc, cw / 2048, 2048}, {0, cw, 2048, 1});
-    else
-      shim_copy(seq, {c, dma_dir::mm2s, SHIM_W}, bd + 1, it.w, (uint32_t)it.round * round_w, {R, kc, ROWS, cw},
-                {round_w, cw, kc * cw, 1});
-    // stream order: round and core (= panel), 64 rows, the panel's n_out columns
-    if (it.dup)
-      shim_copy(seq, {c, dma_dir::s2mm, SHIM_Y}, bd + 2, y,
-                (uint32_t)it.row0 * y_row + (uint32_t)it.round * ROWS * half_out,
-                {R * ROWS, 2, 64, half_out}, {half_out, 0, y_row, 1}, true);
-    else if (is_img(s) && s.glu)
-      // the core sends the whole 64-wide row (h in the second half, the first half is stale): both halves to the same words, h last
-      shim_copy(seq, {c, dma_dir::s2mm, SHIM_Y}, bd + 2, y,
-                (uint32_t)it.row0 * y_row + (uint32_t)it.round * ROWS * half_out,
-                {R * ROWS, lb_rows, 2, half_out}, {half_out, y_row, 0, 1}, true);
-    else
-      shim_copy(seq, {c, dma_dir::s2mm, SHIM_Y}, bd + 2, y,
-                (uint32_t)it.row0 * y_row + (uint32_t)it.round * ROWS * half_out,
-                {1, R * ROWS, lb_rows, half_out}, {0, half_out, y_row, 1}, true);
+  for (size_t base = 0; base < work.size(); base += COLS) {
+    const size_t end = std::min(work.size(), base + (size_t)COLS);
+    for (size_t i = base; i < end; ++i) {
+      const int c = (int)(i % COLS);
+      if (issued[c] >= SLOTS) seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_Y});
+    }
+    std_ops::BdBatch batch(seq);
+    for (size_t i = base; i < end; ++i) {
+      const int c = (int)(i % COLS);
+      const Item &it = work[i];
+      const uint32_t bd = (uint32_t)(issued[c]++ % SLOTS) * 3;
+      if (it.dup)
+        batch.copy({c, dma_dir::mm2s, SHIM_X}, bd, Dtype::i32, x, (uint32_t)it.row0 * (s.k / 2), {1, 2, 64, (uint32_t)s.k / 2},
+                   {0, 0, (uint32_t)s.k / 2, 1});
+      else
+        batch.linear({c, dma_dir::mm2s, SHIM_X}, bd, Dtype::i32, x, (uint32_t)it.row0 * (s.k / 2), x_block);
+      if (one_panel)
+        batch.copy({c, dma_dir::mm2s, SHIM_W}, bd + 1, Dtype::i32, it.w, 0, {1, kc, cw / 2048, 2048}, {0, cw, 2048, 1});
+      else
+        batch.copy({c, dma_dir::mm2s, SHIM_W}, bd + 1, Dtype::i32, it.w, (uint32_t)it.round * round_w, {R, kc, ROWS, cw},
+                   {round_w, cw, kc * cw, 1});
+      if (it.dup)
+        batch.copy({c, dma_dir::s2mm, SHIM_Y}, bd + 2, Dtype::i32, y,
+                   (uint32_t)it.row0 * y_row + (uint32_t)it.round * ROWS * half_out,
+                   {R * ROWS, 2, 64, half_out}, {half_out, 0, y_row, 1}, true);
+      else if (is_img(s) && s.glu)
+        batch.copy({c, dma_dir::s2mm, SHIM_Y}, bd + 2, Dtype::i32, y,
+                   (uint32_t)it.row0 * y_row + (uint32_t)it.round * ROWS * half_out,
+                   {R * ROWS, lb_rows, 2, half_out}, {half_out, y_row, 0, 1}, true);
+      else
+        batch.copy({c, dma_dir::s2mm, SHIM_Y}, bd + 2, Dtype::i32, y,
+                   (uint32_t)it.row0 * y_row + (uint32_t)it.round * ROWS * half_out,
+                   {1, R * ROWS, lb_rows, half_out}, {0, half_out, y_row, 1}, true);
+    }
+    batch.emit();
   }
   for (int c = 0; c < COLS; ++c)
     for (int i = std::max(0, issued[c] - SLOTS); i < issued[c]; ++i)
@@ -296,7 +302,9 @@ inline void jobs(npu_utils::npu_sequence &seq, const Shape &s, int n_jobs, int N
 /// sequence as an app's op (program dqmm/app_name(s)).
 struct metadata : npu_utils::npu_metadata {
   metadata(const Shape &s0, int L, int N, Bind x, Bind w, Bind y)
-      : npu_metadata(std::string("dqmm/") + app_name(s0), seq_gen), s(s0), L(L), N(N), x(x), w(w), y(y) {}
+      : npu_metadata(std::string("dqmm/") + app_name(s0), seq_gen), s(s0), L(L), N(N), x(x), w(w), y(y) {
+    rerun = true;
+  }
   Shape s;
   int L, N;
   Bind x, w, y;
@@ -308,7 +316,9 @@ struct metadata : npu_utils::npu_metadata {
 
 /// shared_panel as an app's op (program dqmm/dqmm_ab).
 struct panel_metadata : npu_utils::npu_metadata {
-  panel_metadata(int L, Bind x, Bind w, Bind y) : npu_metadata(std::string("dqmm/") + app_name(kAb), seq_gen), L(L), x(x), w(w), y(y) {}
+  panel_metadata(int L, Bind x, Bind w, Bind y) : npu_metadata(std::string("dqmm/") + app_name(kAb), seq_gen), L(L), x(x), w(w), y(y) {
+    rerun = true;
+  }
   int L;
   Bind x, w, y;
   static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
@@ -419,7 +429,7 @@ struct Cost {
   double img_fixed_us, img_panel_us, img_chunk_us, img_tile_us, img_glu_chunk_us;
   double s_fixed_us, s_group_us, s_x_us_per_mb, s_panel_us, s_dequant_us, s_block_us, s_step_us, s_glu_block_us;
 };
-inline constexpr Cost kCost = {13.7485, 1.0365, 0.7855, 0.6806, 0.2612, 16.8924, 1.2193, 11.6603, 0.2430, 1.8901, 0.3887, 0.0558, 2.0861};
+inline constexpr Cost kCost = {20.6413, 3.6877, 0.3236, 0.6136, 0.1709, 40.1174, 1.9389, 12.6033, 0.3442, 1.5247, 0.1874, 0.0561, 0.2050};
 
 /// The time that the model gives for the image dqmm_s with the group of `g` rows (us).
 inline double stream_cost_g_us(int k, int L, int N, bool glu, int g) {
@@ -586,81 +596,76 @@ inline void stream_sequence(npu_utils::npu_sequence &seq, int k, int L, int N, B
   // uC DMA chains (no order in a chain): the resets, then the reset ends with the plain BD words (and the RTP words); then the lock
   // values and masked words as plain ops; then the starts (the word after a control word). A reset is a plain word: the design sets
   // no other bit of a DMA control word (CDO, 2026-11-18).
-  auto mem_ops = [&](int c, const std::vector<Wr> &ops) {
-    std::set<uint32_t> ctrls;
-    for (const Wr &op : ops)
-      if (op.mask == 2) ctrls.insert(op.offset);
-    std::vector<npu_utils::uc_write32> set, bds, starts;
-    for (const Wr &op : ops) {
-      const npu_utils::uc_write32 w = {seq.tile_addr(c, kMemRow, op.offset), op.value};
-      if (op.mask == 2) (op.value ? set : bds).push_back(w);
-      else if (!op.mask) (ctrls.count(op.offset - 4) ? starts : bds).push_back(w);
+  std::vector<Wr> all_mw = mw.x;
+  for (const auto &grp : mw.groups) all_mw.insert(all_mw.end(), grp.begin(), grp.end());
+  std::set<uint32_t> mt_ctrls;
+  for (const Wr &op : all_mw)
+    if (op.mask == 2) mt_ctrls.insert(op.offset);
+  std::array<std::vector<Wr>, S::ROWS> c_ops;
+  for (int r = 0; r < S::ROWS; ++r) c_ops[r] = stream_core_writes(k, g_rows, r);
+  std::vector<npu_utils::uc_write32> set, bds, starts;
+  for (int c = 0; c < S::COLS; ++c) {
+    const uint32_t n_panels = (uint32_t)(first(c + 1) - first(c));
+    if (!n_panels) continue;
+    for (const Wr &op : all_mw) {
+      const npu_utils::uc_write32 uw = {seq.tile_addr(c, kMemRow, op.offset), op.value};
+      if (op.mask == 2) (op.value ? set : bds).push_back(uw);
+      else if (!op.mask) (mt_ctrls.count(op.offset - 4) ? starts : bds).push_back(uw);
     }
-    seq.npu_write32_chain(set);
-    seq.npu_write32_chain(bds);
-    for (const Wr &op : ops)
-      if (op.mask >= kLockQFree && op.mask <= kLockYFree)
-        seq.set_lock_value(std::format("{}_{}_{}", lock_names[op.mask - kLockQFree], c, op.offset), op.value);
-      else if (op.mask && op.mask != 2)
-        seq.npu_maskwrite32(c, kMemRow, op.offset, op.value, op.mask);
-    seq.npu_write32_chain(starts);
-  };
-  // the cores of column c, the same chains as mem_ops (the RTP words go with the BD words), then the `go` locks
-  auto core_ops = [&](int c, uint32_t n_panels) {
-    std::array<std::vector<Wr>, S::ROWS> ops;
-    std::vector<npu_utils::uc_write32> set, bds, starts;
     for (int r = 0; r < S::ROWS; ++r) {
-      ops[r] = stream_core_writes(k, g_rows, r);
-      for (const Wr &op : ops[r]) {
-        const npu_utils::uc_write32 w = {seq.tile_addr(c, 2 + r, op.offset), op.value};
-        if (op.mask == 2) (op.value ? set : bds).push_back(w);
-        else if (!op.mask) starts.push_back(w); // the only plain word of a core is its start
+      for (const Wr &op : c_ops[r]) {
+        const npu_utils::uc_write32 uw = {seq.tile_addr(c, 2 + r, op.offset), op.value};
+        if (op.mask == 2) (op.value ? set : bds).push_back(uw);
+        else if (!op.mask) starts.push_back(uw);
       }
       const std::string rtp = std::format("{}_{}_{}", S::RTP_BUF_NAME, c, r);
       bds.push_back({seq.buffer_addr(rtp, S::RTP_IDX_PARAMS), stream_rtp_word(k, g_rows, glu, r)});
       bds.push_back({seq.buffer_addr(rtp, S::RTP_IDX_PANELS), n_panels * (uint32_t)groups});
     }
-    seq.npu_write32_chain(set);
-    seq.npu_write32_chain(bds);
-    for (int r = 0; r < S::ROWS; ++r)
-      for (const Wr &op : ops[r])
-        if (op.mask && op.mask != 2) seq.npu_maskwrite32(c, 2 + r, op.offset, op.value, op.mask);
-    seq.npu_write32_chain(starts);
-    for (int r = 0; r < S::ROWS; ++r) seq.lock_release(std::format("{}_{}_{}", S::GO_LOCK_NAME, c, r), 1);
-  };
-  for (int c = 0; c < S::COLS; ++c)
-    if (first(c + 1) > first(c)) mem_ops(c, mw.x); // a column with no panel stays as it is
-  // the other channels of a mem tile (each: reset, locks, BDs, start), then the cores (DMA reset and restart, RTP words, `go`)
-  std::vector<Wr> rest;
-  for (const auto &grp : mw.groups) rest.insert(rest.end(), grp.begin(), grp.end());
+  }
+  seq.npu_write32_chain(set);
+  seq.npu_write32_chain(bds);
   for (int c = 0; c < S::COLS; ++c) {
     if (first(c + 1) == first(c)) continue;
-    mem_ops(c, rest);
-    core_ops(c, (uint32_t)(first(c + 1) - first(c)));
+    for (const Wr &op : all_mw)
+      if (op.mask >= kLockQFree && op.mask <= kLockYFree)
+        seq.set_lock_value(std::format("{}_{}_{}", lock_names[op.mask - kLockQFree], c, op.offset), op.value);
+      else if (op.mask && op.mask != 2)
+        seq.npu_maskwrite32(c, kMemRow, op.offset, op.value, op.mask);
+    for (int r = 0; r < S::ROWS; ++r)
+      for (const Wr &op : c_ops[r])
+        if (op.mask && op.mask != 2) seq.npu_maskwrite32(c, 2 + r, op.offset, op.value, op.mask);
   }
+  seq.npu_write32_chain(starts);
+  for (int c = 0; c < S::COLS; ++c)
+    if (first(c + 1) > first(c))
+      for (int r = 0; r < S::ROWS; ++r) seq.lock_release(std::format("{}_{}_{}", S::GO_LOCK_NAME, c, r), 1);
   for (int g = 0; g < groups; ++g) {
     const uint32_t bd = (uint32_t)(g % S::BD_GROUPS) * 3;
-    // the x of the group before is in use until its last y
     for (int c = 0; c < S::COLS; ++c)
       if (g > 0 && first(c + 1) > first(c)) seq.npu_dma_wait({c, dma_dir::s2mm, S::SHIM_Y});
-    // x of the group: shim s reads its half one time; it goes to the mem tiles of all columns
     const uint32_t src_rows = (uint32_t)g_rows / S::X_SRC;
-    for (int s = 0; s < S::X_SRC; ++s)
-      shim_linear(seq, {s, dma_dir::mm2s, S::SHIM_X}, bd, x, ((uint32_t)g * (uint32_t)g_rows + (uint32_t)s * src_rows) * x_row, src_rows * x_row, true);
+    {
+      std_ops::BdBatch bx(seq);
+      for (int s = 0; s < S::X_SRC; ++s)
+        bx.linear({s, dma_dir::mm2s, S::SHIM_X}, bd, Dtype::i32, x, ((uint32_t)g * (uint32_t)g_rows + (uint32_t)s * src_rows) * x_row,
+                  src_rows * x_row, true);
+      bx.emit();
+    }
     for (int s = 0; s < S::X_SRC; ++s) seq.npu_dma_wait({s, dma_dir::mm2s, S::SHIM_X});
+    std_ops::BdBatch bwy(seq);
     for (int c = 0; c < S::COLS; ++c) {
       const uint32_t p0 = (uint32_t)first(c), n = (uint32_t)first(c + 1) - p0;
       if (!n) continue;
-      // the Q4_K of the panels of the column, in DDR order (K_CHUNKS < ROWS: each chunk `dup` times in a row)
       if (dup == 1)
-        shim_linear(seq, {c, dma_dir::mm2s, S::SHIM_W}, bd + 1, w, p0 * (uint32_t)kc * cw, n * (uint32_t)kc * cw);
+        bwy.linear({c, dma_dir::mm2s, S::SHIM_W}, bd + 1, Dtype::i32, w, p0 * (uint32_t)kc * cw, n * (uint32_t)kc * cw);
       else
-        shim_copy(seq, {c, dma_dir::mm2s, S::SHIM_W}, bd + 1, w, p0 * (uint32_t)kc * cw, {n, (uint32_t)kc, dup, cw},
-                  {(uint32_t)kc * cw, cw, 0, 1});
-      // stream order: panel, L block, 64 rows, the y columns of the panel
-      shim_copy(seq, {c, dma_dir::s2mm, S::SHIM_Y}, bd + 2, y, (uint32_t)g * (uint32_t)g_rows * y_row + p0 * half_out,
-                {n, g_blocks, (uint32_t)S::L_BLOCK, half_out}, {half_out, S::L_BLOCK * y_row, y_row, 1}, true);
+        bwy.copy({c, dma_dir::mm2s, S::SHIM_W}, bd + 1, Dtype::i32, w, p0 * (uint32_t)kc * cw, {n, (uint32_t)kc, dup, cw},
+                 {(uint32_t)kc * cw, cw, 0, 1});
+      bwy.copy({c, dma_dir::s2mm, S::SHIM_Y}, bd + 2, Dtype::i32, y, (uint32_t)g * (uint32_t)g_rows * y_row + p0 * half_out,
+               {n, g_blocks, (uint32_t)S::L_BLOCK, half_out}, {half_out, S::L_BLOCK * y_row, y_row, 1}, true);
     }
+    bwy.emit();
   }
   for (int c = 0; c < S::COLS; ++c)
     if (first(c + 1) > first(c)) seq.npu_dma_wait({c, dma_dir::s2mm, S::SHIM_Y});
@@ -716,31 +721,35 @@ inline void k_check(int k, int L, int N) {
 }
 
 /// The writes of column c for a call: reset the x channels and the y send, the x lock values, the x BD words of the part, the y order.
-inline void k_mem_writes(npu_utils::npu_sequence &seq, int c, int tiles, int pc) {
+inline void k_mem_collect(npu_utils::npu_sequence &seq, int c, int tiles, int pc, std::vector<npu_utils::uc_write32> &set,
+                          std::vector<npu_utils::uc_write32> &bds, std::vector<npu_utils::uc_write32> &starts) {
   const uint32_t rows = (uint32_t)(KK::M * tiles), xp_row = (uint32_t)(pc * KK::K_CHUNK / 2);
   const uint32_t ctrl[3] = {mt_s2mm_ctrl(KK::MT_S2MM_X), mt_mm2s_ctrl(KK::MT_MM2S_X), mt_mm2s_ctrl(KK::MT_MM2S_Y)};
-  // the chains of dyn_k_writes: the resets, then the reset ends with the BD words; then the locks; then the starts
-  std::vector<npu_utils::uc_write32> set, bds, starts;
   auto bw = [&](uint32_t off, uint32_t v) { bds.push_back({seq.tile_addr(c, kMemRow, off), v}); };
   for (uint32_t r : ctrl) {
     set.push_back({seq.tile_addr(c, kMemRow, r), 2});
     bw(r, 0);
-    starts.push_back({seq.tile_addr(c, kMemRow, r + 4), 0}); // start at BD 0
+    starts.push_back({seq.tile_addr(c, kMemRow, r + 4), 0});
   }
   for (int i = 0; i < KK::X_BUFS; ++i) {
     bw(mt_s2mm_bd(KK::MT_S2MM_X, i) + 4, bd_w1(1, rows * xp_row));
     const uint32_t at = mt_mm2s_bd(KK::MT_MM2S_X, i);
     bw(at + 4, bd_w1(1, rows * xp_row));
-    bw(at + 12, xp_row);                  // D1 step: a row of the part
-    bw(at + 16, (uint32_t)KK::M * xp_row); // D2 step: an M tile
+    bw(at + 12, xp_row);
+    bw(at + 16, (uint32_t)KK::M * xp_row);
     bw(at + 40, (uint32_t)((i + 1) % KK::X_BUFS) << 27 | 1u << 26 | (uint32_t)tiles << 14);
   }
-  if (KK::M_TILES == 4) { // the y chain is built for 4 M tiles (16 BDs); 2 M tiles: tiles 0, 1 of each core (as the image dqmm)
+  if (KK::M_TILES == 4) {
     constexpr uint32_t kEnds[8] = {0, 1, 4, 5, 8, 9, 12, 13};
     constexpr uint32_t kNext[2][8] = {{1, 4, 5, 8, 9, 12, 13, 0}, {1, 2, 5, 6, 9, 10, 13, 14}};
     for (int e = 0; e < 8; ++e)
       bw(mt_mm2s_bd(KK::MT_MM2S_Y, (int)kEnds[e]) + 40, kNext[tiles == 4][e] << 27 | 1u << 26);
   }
+}
+
+inline void k_mem_writes(npu_utils::npu_sequence &seq, int c, int tiles, int pc) {
+  std::vector<npu_utils::uc_write32> set, bds, starts;
+  k_mem_collect(seq, c, tiles, pc, set, bds, starts);
   seq.npu_write32_chain(set);
   seq.npu_write32_chain(bds);
   seq.set_lock_value(std::format("{}_{}", KK::MT_XFREE_NAME, c), KK::X_BUFS);
@@ -763,35 +772,48 @@ inline void k_sequence(npu_utils::npu_sequence &seq, int k, int L, int N, Bind x
     for (int p = 0; p < P; p += KK::ROWS) work.push_back({r0, std::min(p, P - KK::ROWS)});
   std::vector<uint32_t> panels(KK::COLS, 0);
   for (size_t i = 0; i < work.size(); ++i) panels[i % KK::COLS] += 1;
+  std::vector<npu_utils::uc_write32> set, bds, starts;
   for (int c = 0; c < KK::COLS; ++c) {
-    if (panels[c]) k_mem_writes(seq, c, tiles, pc); // a column with no item stays as it is
-    std::vector<npu_utils::uc_write32> words; // one uC DMA chain
+    if (panels[c]) k_mem_collect(seq, c, tiles, pc, set, bds, starts);
     for (int r = 0; r < KK::ROWS; ++r) {
       const std::string rtp = std::format("{}_{}_{}", KK::RTP_BUF_NAME, c, r);
-      words.push_back({seq.buffer_addr(rtp, KK::RTP_IDX_SHAPE), (uint32_t)tiles | (uint32_t)glu << 3 | panels[c] << 4});
-      words.push_back({seq.buffer_addr(rtp, KK::RTP_IDX_K_CHUNKS), (uint32_t)kc});
+      bds.push_back({seq.buffer_addr(rtp, KK::RTP_IDX_SHAPE), (uint32_t)tiles | (uint32_t)glu << 3 | panels[c] << 4});
+      bds.push_back({seq.buffer_addr(rtp, KK::RTP_IDX_K_CHUNKS), (uint32_t)kc});
     }
-    seq.npu_write32_chain(words);
-    for (int r = 0; r < KK::ROWS; ++r) seq.lock_release(std::format("{}_{}_{}", KK::GO_LOCK_NAME, c, r), 1);
   }
+  seq.npu_write32_chain(set);
+  seq.npu_write32_chain(bds);
+  for (int c = 0; c < KK::COLS; ++c)
+    if (panels[c]) {
+      seq.set_lock_value(std::format("{}_{}", KK::MT_XFREE_NAME, c), KK::X_BUFS);
+      seq.set_lock_value(std::format("{}_{}", KK::MT_XREADY_NAME, c), 0);
+    }
+  seq.npu_write32_chain(starts);
+  for (int c = 0; c < KK::COLS; ++c)
+    for (int r = 0; r < KK::ROWS; ++r) seq.lock_release(std::format("{}_{}_{}", KK::GO_LOCK_NAME, c, r), 1);
   std::vector<int> issued(KK::COLS, 0);
-  for (size_t i = 0; i < work.size(); ++i) {
-    const int c = (int)(i % KK::COLS);
-    const KItem &it = work[i];
-    const uint32_t bd = (uint32_t)(issued[c] % KK::SLOTS) * 3;
-    if (issued[c]++ >= KK::SLOTS) seq.npu_dma_wait({c, dma_dir::s2mm, KK::SHIM_Y});
-    // x: part by part, the rows of the block, the k of the part
-    shim_copy(seq, {c, dma_dir::mm2s, KK::SHIM_X}, bd, x, (uint32_t)it.row0 * x_row, {1, (uint32_t)(kc / pc), (uint32_t)rows, xp_row},
-              {0, xp_row, x_row, 1});
-    // W: [K chunk][core], the 4 panels of the round
-    shim_copy(seq, {c, dma_dir::mm2s, KK::SHIM_W}, bd + 1, w, (uint32_t)it.p0 * (uint32_t)kc * cw, {1, (uint32_t)kc, (uint32_t)KK::ROWS, cw},
-              {0, cw, (uint32_t)kc * cw, 1});
-    // y: core by core (= panel), the rows of the block, the panel's columns (GLU: the 64-wide row, both halves to one place, h last)
-    const uint32_t y_at = (uint32_t)it.row0 * y_row + (uint32_t)it.p0 * half_out;
-    if (glu)
-      shim_copy(seq, {c, dma_dir::s2mm, KK::SHIM_Y}, bd + 2, y, y_at, {(uint32_t)KK::ROWS, (uint32_t)rows, 2, half_out}, {half_out, y_row, 0, 1}, true);
-    else
-      shim_copy(seq, {c, dma_dir::s2mm, KK::SHIM_Y}, bd + 2, y, y_at, {1, (uint32_t)KK::ROWS, (uint32_t)rows, half_out}, {0, half_out, y_row, 1}, true);
+  for (size_t base = 0; base < work.size(); base += KK::COLS) {
+    const size_t end = std::min(work.size(), base + (size_t)KK::COLS);
+    for (size_t i = base; i < end; ++i) {
+      const int c = (int)(i % KK::COLS);
+      if (issued[c] >= KK::SLOTS) seq.npu_dma_wait({c, dma_dir::s2mm, KK::SHIM_Y});
+    }
+    std_ops::BdBatch batch(seq);
+    for (size_t i = base; i < end; ++i) {
+      const int c = (int)(i % KK::COLS);
+      const KItem &it = work[i];
+      const uint32_t bd = (uint32_t)(issued[c]++ % KK::SLOTS) * 3;
+      batch.copy({c, dma_dir::mm2s, KK::SHIM_X}, bd, Dtype::i32, x, (uint32_t)it.row0 * x_row, {1, (uint32_t)(kc / pc), (uint32_t)rows, xp_row},
+                 {0, xp_row, x_row, 1});
+      batch.copy({c, dma_dir::mm2s, KK::SHIM_W}, bd + 1, Dtype::i32, w, (uint32_t)it.p0 * (uint32_t)kc * cw, {1, (uint32_t)kc, (uint32_t)KK::ROWS, cw},
+                 {0, cw, (uint32_t)kc * cw, 1});
+      const uint32_t y_at = (uint32_t)it.row0 * y_row + (uint32_t)it.p0 * half_out;
+      if (glu)
+        batch.copy({c, dma_dir::s2mm, KK::SHIM_Y}, bd + 2, Dtype::i32, y, y_at, {(uint32_t)KK::ROWS, (uint32_t)rows, 2, half_out}, {half_out, y_row, 0, 1}, true);
+      else
+        batch.copy({c, dma_dir::s2mm, KK::SHIM_Y}, bd + 2, Dtype::i32, y, y_at, {1, (uint32_t)KK::ROWS, (uint32_t)rows, half_out}, {0, half_out, y_row, 1}, true);
+    }
+    batch.emit();
   }
   for (int c = 0; c < KK::COLS; ++c)
     for (int i = std::max(0, issued[c] - KK::SLOTS); i < issued[c]; ++i) seq.npu_dma_wait({c, dma_dir::s2mm, KK::SHIM_Y});
@@ -902,7 +924,7 @@ struct linear_metadata : npu_utils::npu_metadata {
 private:
   linear_metadata(const Plan &p, int k, int L, int N, bool glu, Bind x, Bind w, Bind y)
       : npu_metadata(std::string("dqmm/") + p.app, seq_gen), p(p), k(k), L(L), N(N), glu(glu), x(x), w(w), y(y) {
-    rerun = p.stream || p.k_img;
+    rerun = true;
   }
 };
 

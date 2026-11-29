@@ -38,7 +38,7 @@ inline void pass(npu_utils::npu_sequence &seq, int L, int ab_row, Bind qkv, Bind
   const uint32_t nblk = (L + T - 1) / T, Lp = nblk * T;
   const uint32_t ab_row_words = ab_row / 2;
   for (int c = 0; c < COLS; ++c) {
-    ::std_ops::BdBatch batch(seq);
+    std_ops::BdBatch batch(seq);
     for (int k = 0; k < CORES; ++k)
       batch.write(seq.buffer_addr(std::format("{}_{}_{}", RTP_BUF_NAME, c, k), RTP_IDX_L), (uint32_t)L);
     const uint32_t nr = COL_NR[c], m0 = COL_M0[c];

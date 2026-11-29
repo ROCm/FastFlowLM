@@ -62,7 +62,7 @@ LOCK_X_PROD, LOCK_X_CONS, LOCK_Q_PROD, LOCK_Q_CONS, LOCK_Y_PROD, LOCK_Y_CONS, LO
 
 def make_numbers(config):
     n = Numbers("dqmm_mx", "dqmm_mxint8/iron/dqmm_mx_design.py")
-    n.load_config(config, CONFIG, optional={"AB_K": (int, 2048, "K of dqmm_ab_mx (optional, default 2048).")})
+    n.load_config(config, CONFIG, optional={"AB_K": (int, 2048, "K of dqmm_ab_mx / dqmm_ab_n (optional, default 2048)."), "EPS": (float, 1e-6, "Epsilon of dqmm_ab_n RMS norm.")})
     n.add("PROGRAM", "dqmm_mx", "The name of this program in the package.")
     if n.K_PAD % 512 or n.X_K <= 0 or n.X_K % n.K_PAD:
         sys.exit(f"{config}: K_PAD {n.K_PAD} must be a multiple of 512 and X_K {n.X_K} a positive multiple of it")

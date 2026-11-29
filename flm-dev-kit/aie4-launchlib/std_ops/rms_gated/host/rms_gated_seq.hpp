@@ -40,7 +40,7 @@ namespace rms_gated {
 
 using npu_utils::dma_dir;
 
-using ::std_ops::BdBatch;
+using std_ops::BdBatch;
 
 /// The chunks [first, first + count) of a column.
 struct Range {

@@ -156,3 +156,16 @@ make -C mm/bf16 package | test | dataflow     # test: test_mm (+ test_vision, TE
   `host/test_mm.cpp`, `kernel/mm.cc`, `kernel/mm_glu.cc`, `kernel/asm/*`, `config.toml`, [README.md](README.md).
 - Full text of these notes before 2026-11-23 (API table, arena layout, images of 11-14, integration, step 7c): [NOTES_ARCHIVE.md](NOTES_ARCHIVE.md).
 - The old static programs: git history (`01b1d046a^`, `qwen3_6_moe_launch/deprecated/mm_static/`).
+
+## 10. Single-uC `BdBatch`, `rerun`, and `COSTS` refit (2026-11-29)
+
+- `host/mm_seq.hpp`: applied `std_ops::BdBatch` (`#include "seq_common.hpp"`) to `mm::emit` and `mm_k::emit`, merged multi-column
+  `npu_write32_chain` resets, BD + core RTP writes, and starts, and set `rerun = true` in `mm::metadata` and `mm_k::metadata`.
+- `iron/mm_design.py`: refitted 4-parameter `COSTS` (`fixed_us, panel_ns, k_ns, row_ns`) on 294 single-uC `test_mm --mode ab` silicon
+  measurements (`mean regret` 1.89 % -> 0.57 %, 0 cases above 10 %, was 12 cases up to +61.7 %).
+- Warm timings (`--calls 50`, before -> after us): `down` `L = 257` 149.6 -> 98.6 (-34.1 %, `mm.s:g6 -> mm.m:g4`), `L = 512` 130.6 -> 118.9 (-9.0 %),
+  `L = 1024` 213.9 -> 184.1 (-13.9 %), `L = 2048` 381.1 -> 311.3 (-18.3 %); `v_proj` `L = 257` 161.7 -> 110.4 (-31.7 %, `mm.s:g6 -> mm.m:g6`);
+  `v_patch` `L = 257` 156.1 -> 129.3 (-17.2 %); `qkv` `L = 513` 1394.9 -> 1100.1 (-21.1 %, `mm.s:g4 -> mm.m:g4`); `qkv_attn` `L = 513`
+  1267.9 -> 1145.9 (-9.6 %); `out` `L = 2048` 1711.9 -> 1634.0 (-4.6 %).
+- `make -C mm test` (`test_mm` + mixed runlists, `test_mm_k` 12/12, `test_mm_limits` 51/51, `test_vision` 4/4): 0 FAIL.
+  (verified 2026-11-29, HW run)
