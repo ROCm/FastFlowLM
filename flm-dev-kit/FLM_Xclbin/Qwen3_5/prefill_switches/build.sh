@@ -52,6 +52,8 @@ build_one() {
 
 rm -rf "$WORK" && mkdir -p "$WORK"
 build_one mm   $MM_UNIT dequant_mm_aie.py "--alloc-scheme=basic-sequential" "$MM_VARS" ${MM_ARGS[@]+"${MM_ARGS[@]}"}
+# the engine writes the acc16 matmul's RTPs at fixed addresses (the unit's own bitstream rule checks the same)
+if [ "$VARIANT" = acc16 ]; then python3 "$X/$MM_UNIT/check_rtp.py" "$WORK/mm"; fi
 build_one conv Qwen3_5/conv1d_prefill conv_aie.py "" ""
 # The delta net twice: gdn with the chunked core (GDN_CHUNK_MODE=1, kernel/gdn_chunked.h), gdn0 with the per-token
 # recurrence (the standalone GateDeltaNet_prefill.xclbin's), for QWEN35_GDN_RECURRENT=1. Same buffers and DMA.

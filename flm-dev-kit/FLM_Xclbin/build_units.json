@@ -575,6 +575,18 @@
         "xclbins-Qwen3_5_vision_switches"
       ]
     },
+    "Qwen3_5/prefill_switches_acc16": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen3_5_prefill_switches_acc16"
+      ]
+    },
+    "Qwen3_5/vision_switches_acc16": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen3_5_vision_switches_acc16"
+      ]
+    },
     "Qwen3_5/qwen3_5_decoding": {
       "model_types": [
         "QWEN3_5_4B",
@@ -911,6 +923,16 @@
       ],
       "artifacts": [
         "xclbins-dequant_mm_Q4_1_bfp16_GEMMA4_E4B"
+      ]
+    },
+    "dequant_mm_bfp16_acc16_512x1024": {
+      "model_types": [
+        "TEXT",
+        "VISION"
+      ],
+      "artifacts": [
+        "xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT",
+        "xclbins-dequant_mm_bfp16_acc16_512x1024_VISION"
       ]
     },
     "dequant_mm_bfp16_rtm2_glu_512x512x512": {

@@ -60,6 +60,8 @@ build_one() {
 
 rm -rf "$WORK" && mkdir -p "$WORK"
 build_one mm   "${MM[@]}"
+# the engine writes the acc16 matmul's RTPs at fixed addresses (the unit's own bitstream rule checks the same)
+if [ "$VARIANT" = acc16 ]; then python3 "$X/${MM[0]}/check_rtp.py" "$WORK/mm"; fi
 build_one attn VisionAttention                hostAttention_whoel_array attention_bf16_aie.py QWEN3_5_4B-VISION-ATTENTION
 
 python3 "$LL/tools/make_package.py" -o "$WORK/pkg" mm="$WORK/mm" attn="$WORK/attn"
