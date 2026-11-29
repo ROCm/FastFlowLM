@@ -36,17 +36,10 @@ namespace cpu_func {
         }
     }
 
-    void _rms_norm(bf16* y, bf16*  x, const bf16*w_ptr, int D, int L, int L_offset_dest, int L_offset_input){
-
-        const bf16* x_base = x         + (size_t)L_offset_input * D;
-        bf16*       y_base = y         + (size_t)L_offset_dest  * D;
+    // one row of _rms_norm
+    inline void _rms_norm_row(bf16* y_row, const bf16* x_row, const bf16* w_ptr, int D){
         const int simd_width = 16;
-
-        #pragma omp parallel for num_threads(max_prefill_thread) schedule(static)
-        for (int l = 0; l < L; l++) {
-            const bf16* x_row = x_base + (size_t)l * D;
-            bf16*       y_row = y_base + (size_t)l * D;
-
+        {
             // Step 1: sum of squares over D elements
             __m512 sum_xx_vec = _mm512_setzero_ps();
             int i = 0;
@@ -75,6 +68,14 @@ namespace cpu_func {
                 y_row[i] = static_cast<bf16>(static_cast<f32>(w_ptr[i]) * static_cast<f32>(x_row[i]) * inv_rms_x);
             }
         }
+    }
+    void _rms_norm(bf16* y, bf16*  x, const bf16*w_ptr, int D, int L, int L_offset_dest, int L_offset_input){
+
+        const bf16* x_base = x         + (size_t)L_offset_input * D;
+        bf16*       y_base = y         + (size_t)L_offset_dest  * D;
+
+        #pragma omp parallel for num_threads(max_prefill_thread) schedule(static)
+        for (int l = 0; l < L; l++) _rms_norm_row(y_base + (size_t)l * D, x_base + (size_t)l * D, w_ptr, D);
     }
     void _rms_norm(buffer<bf16>& y, buffer<bf16>& x, const bf16*w_ptr, int D, int L, int L_offset_dest, int L_offset_input){
         assert((size_t)(L_offset_input + L) * D <= x.size()         && "x buffer overflow in _rms_norm");
