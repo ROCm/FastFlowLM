@@ -423,12 +423,27 @@ void test_value_holding_closing_tags() {
     // and a closing tag spelled out with more space is still one, when nothing else closes the value
     msg = parse(QWEN_XML, "<tool_call>\n<function=write_file>\n<parameter=content>\nx\n</parameter>\n\n</function>\n</tool_call>");
     CHECK(msg.tool_calls.size() == 1 && msg.tool_calls[0].arguments == "{\"content\":\"x\"}");
-    // a repeated "</parameter>" is stray, not part of the value (#1183)
-    const std::string doubled = "<tool_call>\n<function=write_file>\n<parameter=content>\nx\n</parameter>\n</parameter>\n"
-                                "</function>\n</tool_call>";
-    msg = parse(QWEN_XML, doubled);
-    CHECK(msg.tool_calls.size() == 1 && msg.tool_calls[0].arguments == "{\"content\":\"x\"}");
-    check_prefix_stable(QWEN_XML, doubled, "repeated </parameter>");
+    // a repeated "</parameter>" is stray, not part of the value (#1183: Qwen3.5-9B wrote
+    // "</parameter></parameter>" under sampling penalties)
+    for (const std::string sep : {"", "\n"}) {
+        const std::string doubled = "<tool_call>\n<function=write_file>\n<parameter=content>\nx\n</parameter>" + sep +
+                                    "</parameter>\n</function>\n</tool_call>";
+        msg = parse(QWEN_XML, doubled);
+        CHECK(msg.tool_calls.size() == 1 && msg.tool_calls[0].arguments == "{\"content\":\"x\"}");
+        check_prefix_stable(QWEN_XML, doubled, "repeated </parameter>");
+        // and before another parameter
+        const std::string then_next = "<tool_call>\n<function=write_file>\n<parameter=content>\nx\n</parameter>" + sep +
+                                      "</parameter>\n<parameter=path>\np\n</parameter>\n</function>\n</tool_call>";
+        msg = parse(QWEN_XML, then_next);
+        CHECK(msg.tool_calls.size() == 1 && msg.tool_calls[0].arguments == "{\"content\":\"x\",\"path\":\"p\"}");
+        check_prefix_stable(QWEN_XML, then_next, "repeated </parameter> before a parameter");
+    }
+    // a value that holds a whole <parameter=..>..</parameter> keeps it
+    const std::string nested = "<tool_call>\n<function=write_file>\n<parameter=content>\na <parameter=k>v</parameter>\n"
+                               "</parameter>\n</function>\n</tool_call>";
+    msg = parse(QWEN_XML, nested);
+    CHECK(msg.tool_calls.size() == 1 &&
+          msg.tool_calls[0].arguments == json({{"content", "a <parameter=k>v</parameter>"}}).dump());
     for (const std::string text : {"<tool_call><function=write_file><parameter=content></parameter><</function>>",
                                    "<tool_call>\n<function=write_file>\n<parameter=content>\nx</parameter>\n</</function>\n"
                                    "</parameter>\n</function>\n</tool_call>"}) {
