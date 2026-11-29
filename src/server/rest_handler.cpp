@@ -1591,6 +1591,18 @@ json RestHandler::prompt_diagnostic(std::string_view path, const json& request) 
             return make_error(400, "Expected a chat message with a role", "messages");
         if (has_value(message, "images") || has_value(message, "audios"))
             return make_error(400, "Only text content can be previewed", "messages");
+        if (has_value(message, "tool_calls")) {
+            const auto& calls = message.at("tool_calls");
+            if (!calls.is_array()) return make_error(400, "Expected tool_calls to be an array", "messages");
+            for (const auto& call : calls) {
+                if (!call.is_object()) return make_error(400, "Expected each tool call to be an object", "messages");
+                if (has_value(call, "function") && !call.at("function").is_object())
+                    return make_error(400, "Expected tool call function to be an object", "messages");
+                const auto& fn = has_value(call, "function") ? call.at("function") : call;
+                if (!fn.contains("name") || !fn.at("name").is_string())
+                    return make_error(400, "Expected each tool call to name a function", "messages");
+            }
+        }
         const auto content = message.find("content");
         if (content == message.end() || content->is_string() || content->is_null()) continue;
         if (!content->is_array()) return make_error(400, "Expected text content", "messages");

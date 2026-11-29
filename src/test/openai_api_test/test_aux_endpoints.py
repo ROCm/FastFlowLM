@@ -100,7 +100,11 @@ def resident_prompt(api: Api):
     expect(post("/detokenize", tokens=tokens)["content"] == text, str(tokens))
     for fields, param in (({"tool_choice": "bad", "messages": [{"role": "user", "content": "hi"}]}, "tool_choice"),
                           ({"messages": [{"role": "user", "content": [{"type": 123, "text": "hi"}]}]}, "messages"),
-                          ({"messages": [{"role": "user", "content": "hi", "images": ["unused"]}]}, "messages")):
+                          ({"messages": [{"role": "user", "content": "hi", "images": ["unused"]}]}, "messages"),
+                          ({"messages": [{"role": "assistant", "content": "hi", "tool_calls": 123}]}, "messages"),
+                          ({"messages": [{"role": "assistant", "content": "hi", "tool_calls": [123]}]}, "messages"),
+                          ({"messages": [{"role": "assistant", "content": "hi", "tool_calls": [{"function": 123}]}]}, "messages"),
+                          ({"messages": [{"role": "assistant", "content": "hi", "tool_calls": [{"function": {"arguments": "{}"}}]}]}, "messages")):
         status, _, body = call(api, "POST", "/apply-template", fields)
         expect(status == 400 and body["error"]["param"] == param, str(body))
     for path, fields in (("/tokenize", {"parse_special": False, "content": "hello"}),
