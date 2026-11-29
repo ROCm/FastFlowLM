@@ -726,6 +726,30 @@ size_t parse_tool_block_at(const chat_format_spec& spec, const std::string& text
     return npos;
 }
 
+/// \brief The calls of a batch that follow a closed call without their <tool_call> opener
+/// \note Qwen3.6-35B-A3B on the NPU writes the later calls of a batch as "</tool_call>\n<function=...>...</tool_call>":
+///       taken as prose, those calls never ran. Only a <function= right after a closed call counts, so the tag
+///       named in prose stays text. Prose that itself starts with "<function=" right after a call is read as a
+///       call, as text after a bare <tool_call> is: a stream cannot tell the two apart, and must stay prefix-stable.
+///       These calls are outside the tool grammar, whose trigger is "<tool_call>\n<function=": their names and
+///       arguments are not constrained.
+/// \param pos just past the closed call; moved past the calls read here
+/// \return true when nothing after them is left to parse: a call still open at the end, or a stream that may
+///         still be writing "<function="
+bool qwen_xml_calls_without_opener(const chat_format_spec& spec, const std::string& text, bool is_partial,
+                                   const param_types& types, size_t& pos, std::vector<chat_tool_call>& calls) {
+    while (true) {
+        const size_t next = skip_ws(text, pos);
+        if (!starts_with_at(text, next, XML_FUNCTION_OPEN)) {
+            return is_partial && next < text.size() && partial_marker_at(text, next, text.size(), XML_FUNCTION_OPEN);
+        }
+        pos = parse_tool_block_at(spec, text, next, is_partial, types, calls);
+        if (pos == npos) {
+            return true;
+        }
+    }
+}
+
 chat_msg parse_tagged(const chat_format_spec& spec, const std::string& full_text, bool is_partial,
                       const chat_parse_options& options) {
     std::string text = full_text;
@@ -854,6 +878,10 @@ chat_msg parse_tagged(const chat_format_spec& spec, const std::string& full_text
 
         pos = parse_tool_block_at(spec, text, at + tool_start.size(), is_partial, types, msg.tool_calls);
         if (pos == npos) {
+            break;
+        }
+        if (spec.kind == chat_format_kind::QWEN_XML &&
+            qwen_xml_calls_without_opener(spec, text, is_partial, types, pos, msg.tool_calls)) {
             break;
         }
     }
