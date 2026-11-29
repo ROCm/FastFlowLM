@@ -3,6 +3,7 @@
 
 // dequant_mm.xclbin against a CPU reference on random Q4_K weights and bf16 activations, then timing.
 //   run.exe [xclbin=build/xclbins/dequant_mm.xclbin] [L=512] [Din=2560] [Dout=1024] [act=0] [iters=10]
+// act 0 none, 1 silu, 2 gelu, 3 GLU (Dout weight rows in slabs [up 512 | gate 512] -> Dout / 2 channels)
 // The reference multiplies the bfp16-rounded x (exactly what the cores see) by the dequantised weights in fp32,
 // so the reported error is the kernel's own: bfp16 weights and the bf16 partial sums between 256 k slices.
 #include <bits/stdc++.h>
@@ -77,15 +78,27 @@ int main(int argc, char** argv) {
             xf[(size_t)l * Din + k] = acc16::unpack_value(blk, k % 8);
         }
     for (size_t i = 0; i < wf.size(); i++) wf[i] = (float)wd[i];
+    // act 3: Dout / 2 hidden channels, channel n of slab s = up row 1024 s + n % 512, gate row + 512, in column
+    // glu_col(n)
+    const uint32_t Nc = act == 3 ? Dout / 2 : Dout;
+    auto col = [&](uint32_t n) { return act == 3 ? acc16::glu_col(n) : n; };
+    auto dotw = [&](size_t l, size_t row) {
+        const float* a = &xf[l * Din];
+        const float* b = &wf[row * Din];
+        float s = 0;
+        for (uint32_t k = 0; k < Din; k++) s += a[k] * b[k];
+        return s;
+    };
+    auto ref = [&](size_t l, uint32_t n) {
+        if (act != 3) return act_ref(dotw(l, n), act);
+        const uint32_t up = 1024 * (n / 512) + n % 512;
+        return act_ref(dotw(l, up + 512), 1) * dotw(l, up);
+    };
     double se = 0, sr = 0, dot = 0, sy = 0; float max_err = 0, max_ref = 0; size_t bad = 0, first_bad = SIZE_MAX;
 #pragma omp parallel for reduction(+ : se, sr, dot, sy, bad) reduction(max : max_err, max_ref)
     for (uint32_t l = 0; l < L; l++)
-        for (uint32_t n = 0; n < Dout; n++) {
-            const float* a = &xf[(size_t)l * Din];
-            const float* b = &wf[(size_t)n * Din];
-            float s = 0;
-            for (uint32_t k = 0; k < Din; k++) s += a[k] * b[k];
-            const float r = act_ref(s, act), y = (float)yb[(size_t)l * Dout + n];
+        for (uint32_t n = 0; n < Nc; n++) {
+            const float r = ref(l, n), y = (float)yb[(size_t)l * Dout + col(n)];
             if (!std::isfinite(y)) { bad++; continue; }
             se += (double)(y - r) * (y - r); sr += (double)r * r; dot += (double)y * r; sy += (double)y * y;
             max_err = std::max(max_err, std::fabs(y - r)); max_ref = std::max(max_ref, std::fabs(r));
@@ -96,9 +109,8 @@ int main(int argc, char** argv) {
     printf("rel_l2 %.5f  cos %.7f  max_err %.4f (max |ref| %.3f)  nonfinite %zu\n", rel, cos, max_err, max_ref, bad);
     if (first_bad != SIZE_MAX) printf("unwritten output at row %zu col %zu\n", first_bad / Dout, first_bad % Dout);
     for (int i = 0; i < 4; i++) {
-        const size_t l = i * (L / 4) + 3, n = i * (Dout / 4) + 5;
-        float s = 0; for (uint32_t k = 0; k < Din; k++) s += xf[l * Din + k] * wf[n * Din + k];
-        printf("  y[%zu][%zu] npu %.4f ref %.4f\n", l, n, (float)yb[l * Dout + n], act_ref(s, act));
+        const size_t l = i * (L / 4) + 3, n = i * (Nc / 4) + 5;
+        printf("  y[%zu][%zu] npu %.4f ref %.4f\n", l, n, (float)yb[l * Dout + col(n)], ref(l, n));
     }
     const bool pass = bad == 0 && first_bad == SIZE_MAX && rel < 0.03;
 

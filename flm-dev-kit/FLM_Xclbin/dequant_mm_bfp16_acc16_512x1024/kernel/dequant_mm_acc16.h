@@ -187,12 +187,43 @@ static inline __attribute__((always_inline)) void zero_group(bf16 *__restrict y)
     for (int i = 0; i < Y_ROW_GROUP; i += 64) aie::store_v(y + i, z);
 }
 
+// GLU: n8 tiles 0-7 of an m8 group hold 64 up channels, tiles 8-15 the gate channels of the same hidden channels;
+// silu(gate) * up replaces the up tiles (as in the stock kernel's glu_chunk_aie), the gate tiles go out unchanged
+// and the host skips them. Out of line so that the other activations keep their code.
+static __attribute__((noinline)) void glu_inplace(bf16 *__restrict y) {
+    constexpr int V = 64;
+    for (int g = 0; g < 4; g++) {
+        bf16 *u = y + g * Y_ROW_GROUP;
+        for (int t = 0; t < 8 / 2; t++, u += 2 * V) {
+            aie::vector<bf16, V> g0 = aie::load_v<V>(u + (0 + 8) * V), u0 = aie::load_v<V>(u + 0 * V);
+            aie::vector<bf16, V> g1 = aie::load_v<V>(u + (1 + 8) * V), u1 = aie::load_v<V>(u + 1 * V);
+            aie::vector<bf16, V> r0 = aie::mul(u0, getSiluBf16_nonLUT<V>(g0)).template to_vector<bf16>();
+            aie::vector<bf16, V> r1 = aie::mul(u1, getSiluBf16_nonLUT<V>(g1)).template to_vector<bf16>();
+            aie::store_v(u + 0 * V, r0);
+            aie::store_v(u + 1 * V, r1);
+        }
+    }
+}
+
+// silu over one output chunk, two vectors per iteration (both loaded before either is stored: ~2x fewer bundles)
+static __attribute__((noinline)) void silu_inplace(bf16 *__restrict y) {
+    constexpr int V = 64;
+    for (int i = 0; i < Y_CHUNK; i += 2 * V) {
+        aie::vector<bf16, V> a = aie::load_v<V>(y + i), b = aie::load_v<V>(y + i + V);
+        aie::vector<bf16, V> sa = getSiluBf16_nonLUT<V>(a), sb = getSiluBf16_nonLUT<V>(b);
+        aie::store_v(y + i, sa);
+        aie::store_v(y + i + V, sb);
+    }
+}
+
 static inline __attribute__((always_inline)) void act_inplace(bf16 *__restrict y, int act) {
     constexpr int V = 64;
     if (act == 1) {
-        for (int i = 0; i < Y_CHUNK; i += V) aie::store_v(y + i, getSiluBf16_nonLUT<V>(aie::load_v<V>(y + i)));
+        silu_inplace(y);
     } else if (act == 2) {
         for (int i = 0; i < Y_CHUNK; i += V) aie::store_v(y + i, getGeluBf16_nonLUT<V>(aie::load_v<V>(y + i)));
+    } else if (act == 3) {
+        glu_inplace(y);
     }
 }
 
