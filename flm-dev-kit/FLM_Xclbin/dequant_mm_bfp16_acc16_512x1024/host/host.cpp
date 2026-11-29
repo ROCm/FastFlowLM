@@ -2,7 +2,8 @@
 // Portions of this file consist of AI-generated content.
 
 // dequant_mm.xclbin against a CPU reference on random Q4_K weights and bf16 activations, then timing.
-//   run.exe [xclbin=build/xclbins/dequant_mm.xclbin] [L=512] [Din=2560] [Dout=1024] [act=0] [iters=10]
+//   run.exe [xclbin=build/xclbins/dequant_mm.xclbin] [L=512] [Din=2560] [Dout=1024] [act=0] [iters=10] [w16=0]
+// w16 1: the VISION build (bf16 weights + bias, act 0 / 2 / 4)
 // act 0 none, 1 silu, 2 gelu, 3 GLU (Dout weight rows in slabs [up 512 | gate 512] -> Dout / 2 channels)
 // The reference multiplies the bfp16-rounded x (exactly what the cores see) by the dequantised weights in fp32,
 // so the reported error is the kernel's own: bfp16 weights and the bf16 partial sums between 256 k slices.
@@ -28,6 +29,7 @@ static void device_layout(uint8_t* dst, const uint8_t* src, uint32_t Dout, uint3
 static float act_ref(float v, int act) {
     if (act == 1) return v / (1.0f + std::exp(-v));
     if (act == 2) return 0.5f * v * (1.0f + std::tanh(0.7978845608f * (v + 0.044715f * v * v * v)));
+    if (act == 4) return v / (1.0f + std::exp(-1.702f * v));
     return v;
 }
 
@@ -38,7 +40,8 @@ int main(int argc, char** argv) {
     const uint32_t Dout = argc > 4 ? atoi(argv[4]) : 1024;
     const int act = argc > 5 ? atoi(argv[5]) : 0;
     const int iters = argc > 6 ? atoi(argv[6]) : 10;
-    printf("dequant_mm acc16: L %u Din %u Dout %u act %d\n", L, Din, Dout, act);
+    const bool w16 = argc > 7 && atoi(argv[7]) != 0;
+    printf("dequant_mm acc16%s: L %u Din %u Dout %u act %d\n", w16 ? " w16" : "", L, Din, Dout, act);
 
     std::mt19937 rng(1);
     std::normal_distribution<float> wdist(0.f, 0.02f), xdist(0.f, 1.f);
@@ -47,19 +50,33 @@ int main(int argc, char** argv) {
     for (auto& v : x) v = bf16(xdist(rng));
     // a few large activation channels, as in real prompts
     for (uint32_t k = 0; k < Din; k += 97) for (uint32_t l = 0; l < L; l++) x[(size_t)l * Din + k] = bf16(20.f * xdist(rng));
-    std::vector<uint8_t> wq(q4_k_block::BYTES * (size_t)Dout / 32 * Din / 256);
-    q4_k_quantize_pack(wq.data(), wd.data(), w.data(), Dout, Din);
+    std::vector<uint8_t> wq;
+    std::vector<bf16> bias(Dout);
+    for (auto& v : bias) v = bf16(0.5f * xdist(rng));
+    if (w16) {
+        wq.resize(acc16::w16_bytes(Din, Dout));
+        acc16::acc16_pack_w16(wq.data(), w.data(), bias.data(), Din, Dout);
+    } else {
+        wq.resize(q4_k_block::BYTES * (size_t)Dout / 32 * Din / 256);
+        q4_k_quantize_pack(wq.data(), wd.data(), w.data(), Dout, Din);
+    }
 
     xrt::device dev(0);
     npu_xclbin_manager mgr(npu_device::device_npu2, &dev, false);
     npu_app_manager* mm = mgr.register_xclbin(xclbin);
     npu_app app = mm->create_app();
-    acc16::gen_dequant_mm_acc16(app.seq(), L, Din, Dout, 0, 0, act);
+    if (w16) acc16::gen_mm_acc16_w16(app.seq(), L, Din, Dout, 0, 0, act);
+    else acc16::gen_dequant_mm_acc16(app.seq(), L, Din, Dout, 0, 0, act);
     buffer<bf16> yb = app.create_bo_buffer<bf16>((size_t)L * Dout);
-    buffer<uint8_t> xb = app.create_bo_buffer<uint8_t>(acc16::x_bytes(L, Din));
+    buffer<uint8_t> xb = app.create_bo_buffer<uint8_t>(w16 ? (size_t)L * Din * 2 : acc16::x_bytes(L, Din));
     buffer<uint8_t> wb = app.create_bo_buffer<uint8_t>(wq.size());
-    device_layout(wb.data(), wq.data(), Dout, Din);
-    acc16::acc16_pack_x(xb.data(), x.data(), L, Din);
+    if (w16) memcpy(wb.data(), wq.data(), wq.size());
+    else device_layout(wb.data(), wq.data(), Dout, Din);
+    // the bfp16 x the cores multiply (w16: what their conversion of the bf16 x should give)
+    std::vector<uint8_t> xq(acc16::x_bytes(L, Din));
+    acc16::acc16_pack_x(xq.data(), x.data(), L, Din);
+    if (w16) memcpy(xb.data(), x.data(), (size_t)L * Din * 2);
+    else memcpy(xb.data(), xq.data(), xq.size());
     yb.memset(bf16(-777.f));
     wb.sync_to_device(); xb.sync_to_device(); yb.sync_to_device();
 
@@ -74,10 +91,16 @@ int main(int argc, char** argv) {
     std::vector<float> xf((size_t)L * Din), wf((size_t)Dout * Din);
     for (uint32_t l = 0; l < L; l++)
         for (uint32_t k = 0; k < Din; k++) {
-            const uint8_t* blk = xb.data() + ((size_t)(l / 8) * (Din / 8) + k / 8) * acc16::TILE_BYTES + (l % 8) * 9;
+            const uint8_t* blk = xq.data() + ((size_t)(l / 8) * (Din / 8) + k / 8) * acc16::TILE_BYTES + (l % 8) * 9;
             xf[(size_t)l * Din + k] = acc16::unpack_value(blk, k % 8);
         }
-    for (size_t i = 0; i < wf.size(); i++) wf[i] = (float)wd[i];
+    if (w16) {
+#pragma omp parallel for
+        for (uint32_t n = 0; n < Dout; n++)
+            for (uint32_t k = 0; k < Din; k++) wf[(size_t)n * Din + k] = acc16::w16_value(wq.data(), Din, n, k);
+    } else {
+        for (size_t i = 0; i < wf.size(); i++) wf[i] = (float)wd[i];
+    }
     // act 3: Dout / 2 hidden channels, channel n of slab s = up row 1024 s + n % 512, gate row + 512, in column
     // glu_col(n)
     const uint32_t Nc = act == 3 ? Dout / 2 : Dout;
@@ -90,6 +113,7 @@ int main(int argc, char** argv) {
         return s;
     };
     auto ref = [&](size_t l, uint32_t n) {
+        if (w16) return act_ref(dotw(l, n) + (float)bias[n], act);
         if (act != 3) return act_ref(dotw(l, n), act);
         const uint32_t up = 1024 * (n / 512) + n % 512;
         return act_ref(dotw(l, up + 512), 1) * dotw(l, up);

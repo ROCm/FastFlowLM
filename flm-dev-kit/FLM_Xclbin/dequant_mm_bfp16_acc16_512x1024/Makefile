@@ -11,6 +11,10 @@ HOME_DIR := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
 
 KERNEL_ARGS := -DMODEL_TYPE=${MODEL_TYPE}
 IRON_ARGS := ${MODEL_TYPE}
+# VISION: bf16 weights pre-packed by the host into bfp16 tiles, with a bias (no Q4_K dequantisation)
+ifeq ($(MODEL_TYPE),VISION)
+KERNEL_ARGS += -DACC16_WBFP=1
+endif
 
 ITERATION ?= 1
 

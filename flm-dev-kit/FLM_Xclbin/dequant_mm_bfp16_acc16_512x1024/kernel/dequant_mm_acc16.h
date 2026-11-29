@@ -216,6 +216,22 @@ static __attribute__((noinline)) void silu_inplace(bf16 *__restrict y) {
     }
 }
 
+// GELU as x sigmoid(1.702 x) = x (0.5 + 0.5 tanh(0.851 x)) (the vision encoders' approximation), two vectors per
+// iteration
+static __attribute__((noinline)) void gelu_s_inplace(bf16 *__restrict y) {
+    constexpr int V = 64;
+    const aie::vector<bf16, V> vs = aie::broadcast<bf16, V>(bfloat16(0.851f)), vh = aie::broadcast<bf16, V>(bfloat16(0.5f));
+    for (int i = 0; i < Y_CHUNK; i += 2 * V) {
+        aie::vector<bf16, V> a = aie::load_v<V>(y + i), b = aie::load_v<V>(y + i + V);
+        aie::vector<bf16, V> ta = aie::tanh<bf16>(aie::mul(a, vs).template to_vector<float>());
+        aie::vector<bf16, V> tb = aie::tanh<bf16>(aie::mul(b, vs).template to_vector<float>());
+        aie::vector<bf16, V> ha = aie::mac(aie::accum<accfloat, V>(vh), ta, vh).template to_vector<bf16>();
+        aie::vector<bf16, V> hb = aie::mac(aie::accum<accfloat, V>(vh), tb, vh).template to_vector<bf16>();
+        aie::store_v(y + i, aie::mul(a, ha).template to_vector<bf16>());
+        aie::store_v(y + i + V, aie::mul(b, hb).template to_vector<bf16>());
+    }
+}
+
 static inline __attribute__((always_inline)) void act_inplace(bf16 *__restrict y, int act) {
     constexpr int V = 64;
     if (act == 1) {
@@ -224,8 +240,94 @@ static inline __attribute__((always_inline)) void act_inplace(bf16 *__restrict y
         for (int i = 0; i < Y_CHUNK; i += V) aie::store_v(y + i, getGeluBf16_nonLUT<V>(aie::load_v<V>(y + i)));
     } else if (act == 3) {
         glu_inplace(y);
+    } else if (act == 4) {
+        gelu_s_inplace(y);
     }
 }
+
+#if ACC16_WBFP
+// Vision build (bf16 weights): the host packs the weights into exactly the half regions dq_half2 writes, per k
+// slice and core the 4 half regions of its k half followed by the column's 128 bf16 biases (W_BYTES + 256 B),
+// and the tile DMA writes them straight into w (locks 2 / 3: one credit, this core's own region).
+constexpr int w_prod_lock = 2;
+constexpr int w_cons_lock = 3;
+static constexpr int W_BYTES = 4 * HALF_REGION;
+
+// x arrives in bf16, one chunk = one m8 row group x 256 k as [kt 32][r 8][k 8] (the memtile reorders the rows);
+// converted in place to the [kt 32] bfp16 A tiles (72 B) mac14u reads. Tile t is stored to 72 t .. 72 t + 71, below
+// the bf16 tiles not read yet (128 t' for t' > t), so loading each tile before storing it is enough.
+static __attribute__((noinline)) void x_to_bfp16(uint8 *xc) {
+    const bf16 *src = (const bf16 *)xc;
+    aie::block_vector_output_buffer_stream<bfp16ebs8, 64> xo((bfp16ebs8 *)xc);
+    for (int t = 0; t < 32; t++) {
+        aie::accum<accfloat, 64> a(aie::load_v<64>(src + t * 64));
+        xo << ::to_v64bfp16ebs8(a);
+    }
+}
+
+// btab[t] = the bias of n8 tile t in the y_acc lanes r * 8 + n (bias[8 t + n] for every r)
+static __attribute__((noinline)) void bias_expand(bf16 *__restrict btab, const bf16 *__restrict bias) {
+    for (int t = 0; t < 16; t += 2) {
+        aie::vector<bf16, 16> b = aie::load_v<16>(bias + 8 * t);
+        aie::vector<bf16, 8> b0 = b.extract<8>(0), b1 = b.extract<8>(1);
+        aie::store_v(btab + t * 64, aie::concat(b0, b0, b0, b0, b0, b0, b0, b0));
+        aie::store_v(btab + (t + 1) * 64, aie::concat(b1, b1, b1, b1, b1, b1, b1, b1));
+    }
+}
+
+static inline __attribute__((always_inline)) void bias_group(bf16 *__restrict y, const bf16 *__restrict btab) {
+    for (int i = 0; i < Y_ROW_GROUP; i += 64) aie::store_v(y + i, aie::load_v<64>(btab + i));
+}
+
+template <bool EVEN>
+static inline __attribute__((always_inline)) void
+mm_acc16_w16(bf16 *y_acc, uint8 *x_ping, uint8 *x_pong, bf16 *btab, uint8 *w_e, uint8 *w_o, int *K_div_k, int *rtp_act) {
+    const aie::rounding_mode kernel_rnd = aie::swap_rounding(aie::rounding_mode::conv_even);
+    const uint8 *w_first = EVEN ? w_e : w_o, *w_second = EVEN ? w_o : w_e;
+    constexpr int x_first = EVEN ? 0 : 16 * TILE_BYTES, x_second = 16 * TILE_BYTES - x_first;
+    const uint8 *wh[8];
+    for (int b = 0; b < 4; b++) { wh[2 * b] = w_first + b * HALF_REGION; wh[2 * b + 1] = w_second + b * HALF_REGION; }
+    const bf16 *bias = (const bf16 *)((EVEN ? w_e : w_o) + W_BYTES);
+    bool is_x_ping = false;
+
+    int k_slices = 1;
+    int k = 0;
+    do {
+        _lock_acquire(w_cons_lock, 1);
+        if (k == 0) {
+            k_slices = ((volatile int *)K_div_k)[0];
+            bias_expand(btab, bias);
+        }
+        // Barrier A: the weights of both k halves are in
+        pair_barrier<EVEN>();
+
+        for (int g = 0; g < M8_GROUPS; g++) {
+            if (k == 0) {
+                if ((g & 3) == 0) _lock_acquire(y_prod_lock, 1);
+                bias_group(y_acc + g * Y_ROW_GROUP, btab);
+            }
+            _lock_acquire(x_cons_lock, 1);
+            is_x_ping = !is_x_ping;
+            uint8 *xc = is_x_ping ? x_ping : x_pong;
+            x_to_bfp16(xc);
+            pair_barrier<EVEN>();
+            mac14u(y_acc + g * Y_ROW_GROUP, xc + x_first, xc + x_second, wh);
+            _lock_release(x_prod_lock, 1);
+        }
+        // Barrier B: neither core reads the w regions any more
+        pair_barrier<EVEN>();
+        _lock_release(w_prod_lock, 1);
+        k += 1;
+    } while (k < k_slices);
+
+    const int act = rtp_act[0];
+    for (int c = 0; c < M8_GROUPS / 4; c++) {
+        act_inplace(y_acc + c * Y_CHUNK, act);
+        _lock_release(y_cons_lock, 1);
+    }
+    aie::set_rounding(kernel_rnd);
+}
+#endif
 
 template <bool EVEN>
 static inline __attribute__((always_inline)) void

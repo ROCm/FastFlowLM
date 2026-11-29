@@ -3,7 +3,10 @@
 
 # Q4_K x bfp16 prefill matmul, round = 512 m x 1024 n on 32 cores, core = 128 m x 128 n, y kept in bf16 between
 # 256 k slices. x comes from DDR already in bfp16 tiles ([M/8][K/8][72 B]), weights in the device Q4_K layout.
+# VISION (argument): bf16 weights pre-packed by the host into the cores' bfp16 half regions, plus a bias; x in bf16
+# (row major [M][K]), converted to bfp16 on the cores.
 
+import sys
 import numpy as np
 
 from ml_dtypes import bfloat16
@@ -14,7 +17,7 @@ from utils import connect_dma, generate_tile_map, mlir_context
 from dequant_mm_tile import dequant_mm_memtile, dequant_mm_tile
 
 
-def flow_arch():
+def flow_arch(vision):
     dev = aie.AIEDevice.npu2
     total_cols = 8
     total_rows = 4
@@ -25,8 +28,12 @@ def flow_arch():
 
     tile_bytes = 72                                       # one bfp16 8x8 tile
     x_chunk_bytes = (k_slice // 8) * tile_bytes           # one m8 row group x 256 k = 2304 B
+    if vision:
+        x_chunk_bytes = 8 * k_slice * 2                   # in bf16: 4096 B
     qw_block_bytes = 4736                                 # one Q4_K block: 32 rows x 256 k
     w_bytes = 4 * 16 * 4 * tile_bytes                     # 4 half regions [kt 16][n8 4] = 18432 B
+    if vision:
+        w_bytes += n_core * 2                             # + the column's 128 bf16 biases = 18688 B
     y_chunk = 4 * 16 * 64                                 # one output chunk: 4 m8 groups of y_acc
 
     with mlir_mod_ctx() as ctx:
@@ -40,7 +47,9 @@ def flow_arch():
             mctx.data_ty('w_ty', (w_bytes,), np.dtype[np.uint8])
             mctx.data_ty('y_acc_ty', (m_core * n_core,), np.dtype[bfloat16])
             mctx.data_ty('x_mem_ty', ((m_core // 8) * x_chunk_bytes // 4,), np.dtype[np.uint32])
-            mctx.data_ty('qw_mem_ty', (4 * qw_block_bytes // 4,), np.dtype[np.uint32])
+            # Q4_K: one k slice of the column's 4 blocks; vision: one k slice of both k halves (w + bias each)
+            qw_slice_words = 2 * w_bytes // 4 if vision else 4 * qw_block_bytes // 4
+            mctx.data_ty('qw_mem_ty', (qw_slice_words,), np.dtype[np.uint32])
             mctx.data_ty('y_mem_ty', (m_core, 4 * n_core), np.dtype[bfloat16])
             K_div_k_ty = mctx.data_ty('K_div_k_ty', (16,), np.dtype[np.int32])
 
@@ -50,12 +59,20 @@ def flow_arch():
             mctx.parameter('qw_block_bytes', qw_block_bytes)
             mctx.parameter('y_chunk', y_chunk)
             mctx.parameter('x_slice_words', (m_core // 8) * x_chunk_bytes // 4)
-            mctx.parameter('qw_slice_words', 4 * qw_block_bytes // 4)
+            mctx.parameter('qw_slice_words', qw_slice_words)
+            mctx.parameter('vision', vision)
+            mctx.parameter('w_bytes', w_bytes)
 
             # dequant scale / min tables of one group (ping-pong pair), [8][64] bf16
             mctx.data_ty('tab_ty', (8 * 64,), np.dtype[bfloat16])
-            args = [mctx.y_acc_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.w_ty,
-                    mctx.K_div_k_ty, mctx.K_div_k_ty, mctx.tab_ty, mctx.tab_ty]
+            # vision: the biases of the 16 n8 tiles in the y_acc lane order, [16][64] bf16
+            mctx.data_ty('btab_ty', (16 * 64,), np.dtype[bfloat16])
+            if vision:
+                args = [mctx.y_acc_ty, mctx.x_ty, mctx.x_ty, mctx.btab_ty, mctx.w_ty, mctx.w_ty,
+                        mctx.K_div_k_ty, mctx.K_div_k_ty]
+            else:
+                args = [mctx.y_acc_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.w_ty,
+                        mctx.K_div_k_ty, mctx.K_div_k_ty, mctx.tab_ty, mctx.tab_ty]
             mctx.func("dequant_mm_e", args)
             mctx.func("dequant_mm_o", args)
 
@@ -71,7 +88,8 @@ def flow_arch():
                     dequant_mm_tile(mm_core[2 * i][j], mm_core[2 * i + 1][j], mctx)
                 dequant_mm_memtile(MT[j], mctx, has_x = (j % 2 == 0))
 
-            # w in; blocks 0 / 2 of a k slice to the even core rows, 1 / 3 to the odd core rows
+            # w in; blocks 0 / 2 of a k slice to the even core rows, 1 / 3 to the odd core rows (vision: k half 0
+            # to the even, k half 1 to the odd core rows)
             for j in range(total_cols):
                 connect_dma(IT[j], MT[j], 1, 5)
                 for i in range(total_rows // 2):
@@ -96,4 +114,4 @@ def flow_arch():
 
 
 if __name__ == "__main__":
-    flow_arch()
+    flow_arch(len(sys.argv) > 1 and sys.argv[1] == "VISION")
