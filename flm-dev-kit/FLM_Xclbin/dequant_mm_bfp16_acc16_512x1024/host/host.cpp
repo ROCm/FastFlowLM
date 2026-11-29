@@ -1,0 +1,120 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
+
+// dequant_mm.xclbin against a CPU reference on random Q4_K weights and bf16 activations, then timing.
+//   run.exe [xclbin=build/xclbins/dequant_mm.xclbin] [L=512] [Din=2560] [Dout=1024] [act=0] [iters=10]
+// The reference multiplies the bfp16-rounded x (exactly what the cores see) by the dequantised weights in fp32,
+// so the reported error is the kernel's own: bfp16 weights and the bf16 partial sums between 256 k slices.
+#include <bits/stdc++.h>
+#include <stdfloat>
+#include "typedef.hpp"
+#include "npu_utils/npu_utils.hpp"
+#include "utils/utils.hpp"
+#include "seq_gen.hpp"
+#include "cpu_q4_k.hpp"
+
+using clk = std::chrono::steady_clock;
+
+// row-block-major Q4_K chunks -> the device layout (pairs of row blocks interleaved along the column blocks)
+static void device_layout(uint8_t* dst, const uint8_t* src, uint32_t Dout, uint32_t Din) {
+    const size_t bb = q4_k_block::BYTES;
+    const uint32_t bpr = Din / q4_k_block::COLS;
+    for (uint32_t rb = 0; rb < Dout / q4_k_block::ROWS; rb++)
+        for (uint32_t cb = 0; cb < bpr; cb++)
+            memcpy(dst + ((size_t)(rb / 2) * 2 * bpr + (size_t)cb * 2 + rb % 2) * bb, src + ((size_t)rb * bpr + cb) * bb, bb);
+}
+
+static float act_ref(float v, int act) {
+    if (act == 1) return v / (1.0f + std::exp(-v));
+    if (act == 2) return 0.5f * v * (1.0f + std::tanh(0.7978845608f * (v + 0.044715f * v * v * v)));
+    return v;
+}
+
+int main(int argc, char** argv) {
+    const std::string xclbin = argc > 1 ? argv[1] : "build/xclbins/dequant_mm.xclbin";
+    const uint32_t L = argc > 2 ? atoi(argv[2]) : 512;
+    const uint32_t Din = argc > 3 ? atoi(argv[3]) : 2560;
+    const uint32_t Dout = argc > 4 ? atoi(argv[4]) : 1024;
+    const int act = argc > 5 ? atoi(argv[5]) : 0;
+    const int iters = argc > 6 ? atoi(argv[6]) : 10;
+    printf("dequant_mm acc16: L %u Din %u Dout %u act %d\n", L, Din, Dout, act);
+
+    std::mt19937 rng(1);
+    std::normal_distribution<float> wdist(0.f, 0.02f), xdist(0.f, 1.f);
+    std::vector<bf16> w((size_t)Dout * Din), wd((size_t)Dout * Din), x((size_t)L * Din);
+    for (auto& v : w) v = bf16(wdist(rng));
+    for (auto& v : x) v = bf16(xdist(rng));
+    // a few large activation channels, as in real prompts
+    for (uint32_t k = 0; k < Din; k += 97) for (uint32_t l = 0; l < L; l++) x[(size_t)l * Din + k] = bf16(20.f * xdist(rng));
+    std::vector<uint8_t> wq(q4_k_block::BYTES * (size_t)Dout / 32 * Din / 256);
+    q4_k_quantize_pack(wq.data(), wd.data(), w.data(), Dout, Din);
+
+    xrt::device dev(0);
+    npu_xclbin_manager mgr(npu_device::device_npu2, &dev, false);
+    npu_app_manager* mm = mgr.register_xclbin(xclbin);
+    npu_app app = mm->create_app();
+    acc16::gen_dequant_mm_acc16(app.seq(), L, Din, Dout, 0, 0, act);
+    buffer<bf16> yb = app.create_bo_buffer<bf16>((size_t)L * Dout);
+    buffer<uint8_t> xb = app.create_bo_buffer<uint8_t>(acc16::x_bytes(L, Din));
+    buffer<uint8_t> wb = app.create_bo_buffer<uint8_t>(wq.size());
+    device_layout(wb.data(), wq.data(), Dout, Din);
+    acc16::acc16_pack_x(xb.data(), x.data(), L, Din);
+    yb.memset(bf16(-777.f));
+    wb.sync_to_device(); xb.sync_to_device(); yb.sync_to_device();
+
+    auto suspect = [](const char* why) {
+        if (const char* f = getenv("NPU_SUSPECT_FILE")) { FILE* fp = fopen(f, "w"); if (fp) { fprintf(fp, "%s\n", why); fclose(fp); } }
+    };
+    ert_cmd_state st = app(yb, xb, wb);
+    if (st != ERT_CMD_STATE_COMPLETED) { printf("run state %d: FAILED\n", (int)st); suspect("acc16 run.exe did not complete"); return 1; }
+    yb.sync_from_device();
+
+    // reference on the decoded bfp16 x
+    std::vector<float> xf((size_t)L * Din), wf((size_t)Dout * Din);
+    for (uint32_t l = 0; l < L; l++)
+        for (uint32_t k = 0; k < Din; k++) {
+            const uint8_t* blk = xb.data() + ((size_t)(l / 8) * (Din / 8) + k / 8) * acc16::TILE_BYTES + (l % 8) * 9;
+            xf[(size_t)l * Din + k] = acc16::unpack_value(blk, k % 8);
+        }
+    for (size_t i = 0; i < wf.size(); i++) wf[i] = (float)wd[i];
+    double se = 0, sr = 0, dot = 0, sy = 0; float max_err = 0, max_ref = 0; size_t bad = 0, first_bad = SIZE_MAX;
+#pragma omp parallel for reduction(+ : se, sr, dot, sy, bad) reduction(max : max_err, max_ref)
+    for (uint32_t l = 0; l < L; l++)
+        for (uint32_t n = 0; n < Dout; n++) {
+            const float* a = &xf[(size_t)l * Din];
+            const float* b = &wf[(size_t)n * Din];
+            float s = 0;
+            for (uint32_t k = 0; k < Din; k++) s += a[k] * b[k];
+            const float r = act_ref(s, act), y = (float)yb[(size_t)l * Dout + n];
+            if (!std::isfinite(y)) { bad++; continue; }
+            se += (double)(y - r) * (y - r); sr += (double)r * r; dot += (double)y * r; sy += (double)y * y;
+            max_err = std::max(max_err, std::fabs(y - r)); max_ref = std::max(max_ref, std::fabs(r));
+        }
+    for (size_t i = 0; i < (size_t)L * Dout && first_bad == SIZE_MAX; i++)
+        if ((float)yb[i] == -777.f) first_bad = i;
+    const double rel = std::sqrt(se / sr), cos = dot / std::sqrt(sr * sy);
+    printf("rel_l2 %.5f  cos %.7f  max_err %.4f (max |ref| %.3f)  nonfinite %zu\n", rel, cos, max_err, max_ref, bad);
+    if (first_bad != SIZE_MAX) printf("unwritten output at row %zu col %zu\n", first_bad / Dout, first_bad % Dout);
+    for (int i = 0; i < 4; i++) {
+        const size_t l = i * (L / 4) + 3, n = i * (Dout / 4) + 5;
+        float s = 0; for (uint32_t k = 0; k < Din; k++) s += xf[l * Din + k] * wf[n * Din + k];
+        printf("  y[%zu][%zu] npu %.4f ref %.4f\n", l, n, (float)yb[l * Dout + n], act_ref(s, act));
+    }
+    const bool pass = bad == 0 && first_bad == SIZE_MAX && rel < 0.03;
+
+    std::vector<double> t;
+    for (int i = 0; i < iters; i++) {
+        auto a = clk::now();
+        st = app(yb, xb, wb);
+        auto b = clk::now();
+        if (st != ERT_CMD_STATE_COMPLETED) { printf("run state %d: FAILED\n", (int)st); suspect("acc16 run.exe timing run did not complete"); return 1; }
+        t.push_back(std::chrono::duration<double, std::micro>(b - a).count());
+    }
+    if (!t.empty()) {
+        std::sort(t.begin(), t.end());
+        const double ops = 2.0 * L * Din * Dout;
+        printf("time med %.1f us min %.1f us  -> %.2f TOPS (min)\n", t[t.size() / 2], t.front(), ops / t.front() / 1e6);
+    }
+    printf("%s\n", pass ? "PASSED" : "FAILED");
+    return pass ? 0 : 1;
+}
