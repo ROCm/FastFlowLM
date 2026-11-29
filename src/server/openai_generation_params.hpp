@@ -9,6 +9,7 @@ namespace flm::openai {
 using json = nlohmann::ordered_json;
 
 inline std::optional<json> validate_generation_params(const json& request, bool chat) {
+    if (!request.is_object()) return std::nullopt;  // the route reports its missing prompt or messages
     const auto number = [](const json& v, double lo, double hi) {
         return v.is_number() && lo <= v.get<double>() && v.get<double>() <= hi;
     };

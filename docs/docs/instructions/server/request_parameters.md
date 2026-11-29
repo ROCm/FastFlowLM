@@ -39,7 +39,7 @@ This page says what FLM does with the fields of a `/v1/chat/completions` or `/v1
 | `repetition_penalty` | > 0 | FLM extension. See [Penalties](#-presence-frequency-and-repetition-penalties). |
 | `repeat_last_n` | integer ≥ −1 | FLM extension. How many generated tokens the penalties look at. See [The Penalty Window](#-the-penalty-window). |
 | `seed` | any integer | Makes sampling repeatable. See [`seed`](#-seed-and-repeatable-output). |
-| `min_tokens` | integer ≥ 0 | vLLM-style extension. End-of-sequence tokens are not sampled until at least `min_tokens` tokens have been generated; the reply can run one or two tokens over (more with speculative decoding). `max_tokens` still ends the reply. |
+| `min_tokens` | 32-bit integer ≥ 0 | vLLM-style extension. End-of-sequence tokens are not sampled until at least `min_tokens` tokens have been generated; the reply can run one or two tokens over (more with speculative decoding). `max_tokens` still ends the reply. |
 | `ignore_eos` | `true` / `false` | vLLM-style extension. End-of-sequence tokens are never sampled, so the reply runs to `max_tokens` (or the context limit). Meant for fixed-length benchmarking. |
 
 > `min_tokens` and `ignore_eos` mask the end-of-sequence ids before sampling, so they work on every sampling path. `qwen3.8-mtp` and `qwen3.8-dflash2` keep speculating for a sampled request, with the mask applied at every position. A greedy request (`temperature` 0 or `top_k` 1) on them decodes one token at a time while either is in force, because its drafts are checked against the model's top token inside the engine; expect a much lower speed there. With `ignore_eos`, `tool_choice` and `response_format` constrain the reply only until the grammar would end it; after that the rest of the reply is unconstrained, so tool calls and JSON output are not guaranteed to be valid.
@@ -85,7 +85,7 @@ Sending `presence_penalty=0` turns the default off for that request.
 
 ## 🔂 Presence, Frequency and Repetition Penalties
 
-All three push the model away from tokens it has just generated. They change the logit of each token found in the [penalty window](#-the-penalty-window), where `count` is how many times that token appears in the window:
+These penalties can discourage or encourage repetition. They change the logit of each token found in the [penalty window](#-the-penalty-window), where `count` is how many times that token appears in the window:
 
 | Field | Change to the token's logit | Off when |
 |---|---|---|
@@ -242,7 +242,7 @@ Rejected with HTTP 400 (`invalid_request_error`), for streaming requests too:
 |---|---|
 | A field FLM doesn't know | Ignored. |
 | A field sent as `null` | Treated as not sent. Some clients send `null` for every option they leave unset. |
-| `stop`, `logit_bias`, `user` | Ignored, as above. `stop` sequences are not applied, and there is always exactly one choice. |
+| `stop`, `logit_bias`, `user` | Ignored, as above. `stop` sequences are not applied. |
 | An `options` object (Ollama style) on a `/v1` endpoint | Ignored. Put sampling fields at the top level of the request. |
 | A sampling field outside its range or of the wrong JSON type, such as `"temperature": "0.7"` | HTTP 400 naming the field in `error.param`. On Chat Completions, `top_logprobs` must be an integer from 0 through 20 and requires `logprobs: true`. |
 | A malformed `messages`, `reasoning_effort`, `tool_choice`, `parallel_tool_calls`, `response_format`, `logprobs`, `top_logprobs`, `seed`, `repeat_last_n` or `continue_final_message` | Rejected with HTTP 400 and `"type": "invalid_request_error"` before anything is generated, for streaming requests too. |

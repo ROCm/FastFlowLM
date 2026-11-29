@@ -264,6 +264,7 @@ void test_generation_parameters() {
     };
     for (bool chat : {true, false}) {
         CHECK(!validate_generation_params(ojson::object(), chat));
+        CHECK(!validate_generation_params(ojson::array({"hi"}), chat));
         for (const auto& [field, good, bad] : rows) {
             CHECK(!validate_generation_params(ojson{{field, nullptr}}, chat));
             for (const auto& v : good) CHECK(!validate_generation_params(ojson{{field, v}}, chat));

@@ -439,7 +439,7 @@ static void apply_sampling_request(AutoModel& engine, const json& request) {
     if (has_value(request, "repeat_last_n")) {
         const auto& n = request.at("repeat_last_n");
         // A window longer than any reply is the whole reply.
-        engine.set_penalty_window(n.is_number_unsigned() && n.get<uint64_t>() > (std::numeric_limits<int>::max)()
+        engine.set_penalty_window(n.get<double>() > (std::numeric_limits<int>::max)()
             ? -1 : n.get<int>());
     }
     if (has_value(request, "seed")) engine.set_seed(request.at("seed").get<uint64_t>());
@@ -1463,9 +1463,9 @@ void RestHandler::handle_openai_responses(const json& request,
 }
 
 ///@brief Run one chat turn and report it to a sink
-///@note The one place a chat request is validated, the model loaded and configured, the prompt
-///      inserted and the answer generated. What the client gets, and in which protocol's shape,
-///      is the sink's: this function names no response field.
+///@note The caller supplies checked sampling fields, either from Chat Completions validation
+///      or from the Responses adapter's own field checks. This turn handles model-specific
+///      checks and generation; the sink owns the wire format.
 ///@param request the request, in the Chat Completions shape
 ///@param sink receives the turn: its start, its deltas when streamed, its end, or an error
 ///@param cancellation_token set when the client goes away
