@@ -706,6 +706,26 @@ stray_close classify_stray_close(const std::string& text, size_t from, size_t at
     return is_ws(next) || std::string("`'\")>].,;:!?").find(next) != npos ? stray_close::TEXT : stray_close::MARKUP;
 }
 
+/// \brief Parse the tool block that starts at begin, complete or cut off by the end of the text
+/// \note An unterminated block at the very end of a finished generation is parsed as far as it goes, like the
+///       stream saw it.
+/// \return the index past its end marker, or npos when the text ends inside it
+size_t parse_tool_block_at(const chat_format_spec& spec, const std::string& text, size_t begin, bool is_partial,
+                           const param_types& types, std::vector<chat_tool_call>& calls) {
+    size_t hold = npos;
+    const size_t end = chat_format_tool_end(spec, text, begin, is_partial, hold);
+    if (end != npos) {
+        parse_tool_block(spec, text.substr(begin, end - begin), true, types, calls);
+        return end + spec.tool_end.size();
+    }
+    std::string body = text.substr(begin, hold == npos ? npos : hold - begin);
+    if (is_partial && hold == npos) {
+        body = cut_partial_marker(body, {&spec.tool_end, &spec.stop_marker});
+    }
+    parse_tool_block(spec, body, !is_partial, types, calls);
+    return npos;
+}
+
 chat_msg parse_tagged(const chat_format_spec& spec, const std::string& full_text, bool is_partial,
                       const chat_parse_options& options) {
     std::string text = full_text;
@@ -832,21 +852,10 @@ chat_msg parse_tagged(const chat_format_spec& spec, const std::string& full_text
             break; // a call, or the tag in prose: what follows will tell
         }
 
-        size_t body_begin = at + tool_start.size();
-        size_t hold = npos;
-        size_t body_end = chat_format_tool_end(spec, text, body_begin, is_partial, hold);
-        if (body_end == npos) {
-            std::string body = text.substr(body_begin, hold == npos ? npos : hold - body_begin);
-            if (is_partial && hold == npos) {
-                body = cut_partial_marker(body, {&spec.tool_end, &stop_marker});
-            }
-            // an unterminated block at the very end of a finished generation
-            // is parsed as far as it goes, like the stream saw it
-            parse_tool_block(spec, body, !is_partial, types, msg.tool_calls);
+        pos = parse_tool_block_at(spec, text, at + tool_start.size(), is_partial, types, msg.tool_calls);
+        if (pos == npos) {
             break;
         }
-        parse_tool_block(spec, text.substr(body_begin, body_end - body_begin), true, types, msg.tool_calls);
-        pos = body_end + spec.tool_end.size();
     }
 
     msg.reasoning = reasoning.join(!is_partial);
