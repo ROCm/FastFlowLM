@@ -423,6 +423,12 @@ void test_value_holding_closing_tags() {
     // and a closing tag spelled out with more space is still one, when nothing else closes the value
     msg = parse(QWEN_XML, "<tool_call>\n<function=write_file>\n<parameter=content>\nx\n</parameter>\n\n</function>\n</tool_call>");
     CHECK(msg.tool_calls.size() == 1 && msg.tool_calls[0].arguments == "{\"content\":\"x\"}");
+    // a repeated "</parameter>" is stray, not part of the value (#1183)
+    const std::string doubled = "<tool_call>\n<function=write_file>\n<parameter=content>\nx\n</parameter>\n</parameter>\n"
+                                "</function>\n</tool_call>";
+    msg = parse(QWEN_XML, doubled);
+    CHECK(msg.tool_calls.size() == 1 && msg.tool_calls[0].arguments == "{\"content\":\"x\"}");
+    check_prefix_stable(QWEN_XML, doubled, "repeated </parameter>");
     for (const std::string text : {"<tool_call><function=write_file><parameter=content></parameter><</function>>",
                                    "<tool_call>\n<function=write_file>\n<parameter=content>\nx</parameter>\n</</function>\n"
                                    "</parameter>\n</function>\n</tool_call>"}) {

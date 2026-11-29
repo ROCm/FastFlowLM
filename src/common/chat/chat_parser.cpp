@@ -377,6 +377,19 @@ size_t skip_separator(const std::string& s, size_t pos) {
     return pos < s.size() && is_ws(s[pos]) ? pos + 1 : pos;
 }
 
+/// \brief Whether the "</parameter>" at close has no "<parameter=" in [from, close) to close
+bool unmatched_param_close(const std::string& body, size_t from, size_t close) {
+    size_t opens = 0;
+    size_t closes = 1; // the one at close
+    for (size_t p = body.find(XML_PARAM_OPEN, from); p != npos && p < close; p = body.find(XML_PARAM_OPEN, p + 1)) {
+        ++opens;
+    }
+    for (size_t p = body.find(XML_PARAM_CLOSE, from); p != npos && p < close; p = body.find(XML_PARAM_CLOSE, p + 1)) {
+        ++closes;
+    }
+    return closes > opens;
+}
+
 /// \brief Find the "</parameter>" that closes a value
 /// \param end where the function's parameters end
 /// \param function_closed no more parameters will follow end
@@ -400,6 +413,11 @@ size_t xml_value_close(const std::string& body, size_t from, size_t end, bool fu
             break;
         }
         if (starts_with_at(body, next, XML_PARAM_OPEN) || starts_with_at(body, next, XML_FUNCTION_CLOSE)) {
+            return close;
+        }
+        // a model may repeat the tag ("x\n</parameter>\n</parameter>\n</function>"): a close
+        // with no "<parameter=" left in the value to match it is this one's, the next is stray
+        if (starts_with_at(body, next, XML_PARAM_CLOSE) && unmatched_param_close(body, from, close)) {
             return close;
         }
     }
