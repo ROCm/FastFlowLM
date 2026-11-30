@@ -221,21 +221,24 @@ template <typename W>
 inline void pack_w16(uint8_t* dst, W&& w, const bf16* bias, uint32_t Din, uint32_t Dout) {
     assert(Din % K_SLICE == 0 && Dout % 128 == 0);
     const uint32_t slices = Din / K_SLICE;
-    #pragma omp parallel for collapse(2) schedule(static)
-    for (uint32_t p = 0; p < Dout / 128; p++)
-        for (uint32_t s = 0; s < slices; s++)
-            for (uint32_t kh = 0; kh < 2; kh++) {
-                uint8_t* h = dst + (((size_t)p * slices + s) * 2 + kh) * W16_HALF_BYTES;
-                for (uint32_t b = 0; b < 4; b++)
-                    for (uint32_t kt = 0; kt < 16; kt += 2)
-                        for (uint32_t j = 0; j < 4; j++)
-                            for (uint32_t r = 0; r < 8; r++) {
-                                uint8_t* d = h + ((b * 16 + kt) * 4 + j) * TILE_BYTES + r * 9;
-                                pack16((const uint16_t*)w(128 * p + 32 * b + 8 * j + r, K_SLICE * s + 128 * kh + 8 * kt),
-                                       d, d + 4 * TILE_BYTES);
-                            }
-                memcpy(h + 4 * 16 * 4 * TILE_BYTES, bias + 128 * p, 128 * sizeof(bf16));
-            }
+    // one flat loop over (p, s) with a signed index: MSVC's /openmp is OpenMP 2.0 (no collapse, C3016)
+    const int ps_count = (int)(Dout / 128 * slices);
+    #pragma omp parallel for schedule(static)
+    for (int ps = 0; ps < ps_count; ps++) {
+        const uint32_t p = (uint32_t)ps / slices, s = (uint32_t)ps % slices;
+        for (uint32_t kh = 0; kh < 2; kh++) {
+            uint8_t* h = dst + (((size_t)p * slices + s) * 2 + kh) * W16_HALF_BYTES;
+            for (uint32_t b = 0; b < 4; b++)
+                for (uint32_t kt = 0; kt < 16; kt += 2)
+                    for (uint32_t j = 0; j < 4; j++)
+                        for (uint32_t r = 0; r < 8; r++) {
+                            uint8_t* d = h + ((b * 16 + kt) * 4 + j) * TILE_BYTES + r * 9;
+                            pack16((const uint16_t*)w(128 * p + 32 * b + 8 * j + r, K_SLICE * s + 128 * kh + 8 * kt),
+                                   d, d + 4 * TILE_BYTES);
+                        }
+            memcpy(h + 4 * 16 * 4 * TILE_BYTES, bias + 128 * p, 128 * sizeof(bf16));
+        }
+    }
 }
 
 /// can the VISION build compute rows x Din -> Dout with act (0 none, 2 tanh GELU, 4 x sigmoid(1.702 x))
