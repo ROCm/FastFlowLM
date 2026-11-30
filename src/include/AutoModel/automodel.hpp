@@ -789,3 +789,5 @@ public:
 	virtual std::string apply_chat_template(nlohmann::ordered_json& messages, nlohmann::ordered_json tools = nlohmann::ordered_json::object(), bool continue_final_message = false) = 0;
 
 };
+
+

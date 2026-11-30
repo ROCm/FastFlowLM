@@ -28,7 +28,6 @@
 #include "http_guard.hpp"
 #include "error_model.hpp"
 #include <queue>
-#include <functional>
 
 namespace beast = boost::beast;
 namespace http = beast::http;
@@ -289,7 +288,7 @@ private:
 ///@brief HttpSession class for handling individual connections
 class HttpSession : public std::enable_shared_from_this<HttpSession> {
 public:
-    HttpSession(tcp::socket socket, WebServer& server);
+    HttpSession(tcp::socket socket, WebServer& server, bool admitted = true);
     ~HttpSession();
     void start(bool cors);
     void write_streaming_response(const json& data, bool is_final);
@@ -302,6 +301,8 @@ public:
     bool try_begin_response() noexcept { return !is_streaming_.load() && !response_started_.exchange(true); }
 private:
     void read_body(bool cors);
+    void drain_unread_request();
+    void release_slot();
     void on_read(beast::error_code ec, bool cors);
     void arm_deadline(std::chrono::milliseconds timeout);
     void clear_deadline();
@@ -327,6 +328,7 @@ private:
     http::response<http::string_body> res_;
     ///@brief server
     WebServer& server_;
+    bool owns_slot_; // only admitted sessions count toward --socket
     ///@brief is streaming
     std::atomic<bool> is_streaming_{false};
     ///@brief whether streaming has already terminated (0-length chunk sent or write failed)

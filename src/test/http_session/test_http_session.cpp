@@ -55,6 +55,20 @@ void request_deadlines() {
         peer.read_some(net::buffer(&byte, 1), ec);
         require(ec == net::error::eof, "expected idle or body deadline");
     }
+    // Additional header bytes must not extend the first-header deadline. Start the
+    // clock at the first byte; an inactivity timer would close ~200 ms later.
+    {
+        auto peer = connect(io, server);
+        const auto start = std::chrono::steady_clock::now();
+        send(peer, header);
+        std::this_thread::sleep_for(200ms);
+        send(peer, "X-Example: test");
+        char byte;
+        beast::error_code ec;
+        peer.read_some(net::buffer(&byte, 1), ec);
+        require(ec == net::error::eof && std::chrono::steady_clock::now() - start < 460ms,
+                "partial-header progress restarted the deadline");
+    }
     auto upload = connect(io, server);
     send(upload, header + "Content-Length: 5\r\n\r\na");
     for (int i = 0; i < 4; ++i) {
@@ -62,14 +76,29 @@ void request_deadlines() {
         send(upload, "b");
     }
     require(response(upload, 200).body() == "abbbb", "body timeout interrupted a progressing upload");
-    for (const std::string framing : {"Content-Length: 9\r\n\r\n", "Transfer-Encoding: chunked\r\n\r\n9\r\n"}) {
+    for (const std::string framing : {"Content-Length: 16384\r\n\r\n", "Transfer-Encoding: chunked\r\n\r\n4000\r\n"}) {
         auto peer = connect(io, server);
-        send(peer, header + framing);
+        send(peer, header + framing + std::string(16384, 'x'));
         response(peer, 413);
     }
     auto missing = connect(io, server);
     send(missing, "GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n");
     response(missing, 404);
+}
+
+void stop_during_rejection_drain() {
+    WebServer server("127.0.0.1", 0, true);
+    server.set_max_connections(0);
+    server.set_io_threads(1);
+    server.start();
+    net::io_context io;
+    auto peer = connect(io, server);
+    send(peer, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    auto rejected = response(peer, 503);
+    require(rejected[http::field::retry_after] == "1", "socket rejection lost Retry-After");
+    const auto start = std::chrono::steady_clock::now();
+    server.stop(); // peer is still open in the other direction
+    require(std::chrono::steady_clock::now() - start < 2s, "stop waited for the rejection drain timer");
 }
 
 // The only peer is our own ephemeral loopback server; use a bounded, synthetic response
@@ -87,7 +116,7 @@ void streaming_handoff(bool shutdown) {
             stream("start", false);
             entered.set_value();
             gate.wait();
-            stream(std::string(8 * 1024 * 1024, 'x'), true);
+            stream(std::string(8 * 1024 * 1024, 'x'), !shutdown);
             cancelled.set_value(token->cancelled());
         } else {
             stream("a", false);
@@ -114,14 +143,17 @@ void streaming_handoff(bool shutdown) {
         require(rejected[http::field::retry_after] == "1", "queue rejection lost Retry-After");
     }
     proceed.set_value();
+    auto producer = cancelled.get_future();
     if (shutdown) {
-        std::this_thread::sleep_for(50ms);
+        net::streambuf prefix;
+        net::read_until(first, prefix, "800000\r\n"); // the large write reached the wire
+        require(producer.wait_for(0s) != std::future_status::ready, "producer already finished its write");
         server.stop();
     } else {
         require(response(second, 200).body() == "ab", "queued streaming handler did not complete");
         server.stop();
     }
-    require(queued && cancelled.get_future().get(), "producer not queued/cancelled as expected");
+    require(queued && producer.get(), "producer not queued/cancelled as expected");
     require(server.get_active_connections() == 0 && !server.accelerator_status().first && server.get_active_requests() == 0,
             "socket, request or accelerator leaked after producer exit");
 }
@@ -146,6 +178,7 @@ int main() {
         require(reply[http::field::access_control_allow_headers] == "x-test", "preflight lost requested headers");
         server.stop();
         request_deadlines();
+        stop_during_rejection_drain();
         streaming_handoff(false);
         streaming_handoff(true);
         return 0;

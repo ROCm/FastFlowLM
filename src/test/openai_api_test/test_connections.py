@@ -10,7 +10,8 @@ should be: ``limit - 1`` idle sockets leave room for one request, ``limit``
 idle sockets do not. A leaked slot fails the first check, a slot released twice
 fails the second.
 
-Needs a server started with the default ``--socket 10``.
+Needs a server started with the default ``--socket 10``. Set the client's
+``--timeout`` above the configured server ``--idle-timeout``.
 
 Usage::
 
@@ -142,7 +143,9 @@ def responses_advertise_and_enforce_close(api: Api) -> None:
             # HTTPConnection drops its reference as soon as it sees Connection: close.
             # Retain a file handle to check that the peer actually sends EOF after the body.
             with client.sock.makefile("rb", buffering=0) as raw, client.getresponse() as reply:
-                expect(reply.status == 200, f"{method} {path}: {reply.status}")
+                # Preflight is handled only when CORS is enabled; otherwise there is no OPTIONS route.
+                expected = 404 if method == "OPTIONS" and not reply.getheader("Access-Control-Allow-Methods") else 200
+                expect(reply.status == expected, f"{method} {path}: {reply.status}, expected {expected}")
                 expect(reply.getheader("Connection") == "close", f"{method} {path}: missing Connection: close")
                 data = reply.read()
                 if payload:
@@ -154,7 +157,7 @@ def responses_advertise_and_enforce_close(api: Api) -> None:
 
 @case
 def inference_after_write_timeout(api: Api) -> None:
-    """Opt-in NPU fixture: the local server pads one generated chunk to force a pending write."""
+    """Build the opt-in NPU fixture as described in src/test/http_session/padded_fixture.py."""
     if not os.environ.get("FLM_TEST_PADDED_STREAM"):
         raise flm_api.Skip("requires the local padded-stream fixture and --write-timeout 1")
     host, port = address(api)
@@ -179,10 +182,10 @@ def inference_after_write_timeout(api: Api) -> None:
 
 @case
 def idle_socket_expires(api: Api) -> None:
-    """At the default 5 s header deadline the peer closes without a client-side close."""
-    with socket.create_connection(address(api), timeout=10) as peer:
+    """The idle peer sees EOF and its slot is reusable before the client closes it."""
+    with socket.create_connection(address(api), timeout=api.timeout) as peer:
         expect(peer.recv(1) == b"", "idle connection stayed open")
-        expect(models_ok(api), "server did not admit a request after idle expiry")
+        expect_exact_limit(api)
 
 
 @case

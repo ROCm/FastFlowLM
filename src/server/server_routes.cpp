@@ -1,0 +1,312 @@
+/*!
+ *  Copyright (c) 2026 Advanced Micro Devices, Inc.
+ * \file server_routes.cpp
+ * \brief Register the model-backed HTTP routes.
+ * \author FastFlowLM Team
+ * \date 2025-06-24
+ *  \version 0.9.24
+ */
+#include "server.hpp"
+#include "device_load.hpp"
+#include "rest_handler.hpp"
+
+///@brief create lm server
+///@param models the model list
+///@param downloader the downloader
+///@param default_tag the default tag
+///@param port the port
+///@return the server
+std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader& downloader, program_args_t& args,
+                                            flm_rt::device* npu_device) {
+    auto server = std::make_unique<WebServer>(args.host, args.port, args.cors);
+    server->set_idle_timeout(std::chrono::seconds(args.idle_timeout));
+    server->set_read_timeout(std::chrono::seconds(args.read_timeout));
+    server->set_write_timeout(std::chrono::seconds(args.write_timeout));
+    server->set_cors_origins(args.cors_origins);
+    auto rest_handler = std::make_shared<RestHandler>(models, downloader, args, npu_device);
+
+    // Register Ollama-compatible routes
+    server->register_handler("POST", "/api/show",
+        [rest_handler](const http::request<http::string_body>& req,
+            std::function<void(const json&)> send_response,
+            std::function<void(const json&, bool)> send_streaming_response,
+            std::shared_ptr<HttpSession> session,
+            std::shared_ptr<CancellationToken> cancellation_token) {
+                json request_json;
+                if (!req.body().empty()) {
+                    request_json = json::parse(req.body());
+                }
+                rest_handler->handle_show(request_json, send_response, send_streaming_response);
+        });
+
+    server->register_handler("POST", "/api/generate",
+        [rest_handler](const http::request<http::string_body>& req,
+                      std::function<void(const json&)> send_response,
+                      std::function<void(const json&, bool)> send_streaming_response,
+                      std::shared_ptr<HttpSession> session,
+                      std::shared_ptr<CancellationToken> cancellation_token) {
+            json request_json;
+            if (!req.body().empty()) {
+                request_json = json::parse(req.body());
+            }
+            rest_handler->handle_generate(request_json, send_response, send_streaming_response, cancellation_token);
+        });
+
+    server->register_handler("POST", "/api/chat",
+        [rest_handler](const http::request<http::string_body>& req,
+                      std::function<void(const json&)> send_response,
+                      std::function<void(const json&, bool)> send_streaming_response,
+                      std::shared_ptr<HttpSession> session,
+                      std::shared_ptr<CancellationToken> cancellation_token) {
+            json request_json;
+            if (!req.body().empty()) {
+                request_json = json::parse(req.body());
+            }
+            rest_handler->handle_chat(request_json, send_response, send_streaming_response, cancellation_token);
+        });
+
+    server->register_handler("GET", "/api/ps",
+        [rest_handler](const http::request<http::string_body>& req,
+                      std::function<void(const json&)> send_response,
+                      std::function<void(const json&, bool)> send_streaming_response,
+                      std::shared_ptr<HttpSession> session,
+                      std::shared_ptr<CancellationToken> cancellation_token) {
+            json request_json;
+            rest_handler->handle_ps(request_json, send_response, send_streaming_response);
+        });
+
+    server->register_handler("POST", "/api/embeddings",
+        [rest_handler](const http::request<http::string_body>& req,
+                      std::function<void(const json&)> send_response,
+                      std::function<void(const json&, bool)> send_streaming_response,
+                      std::shared_ptr<HttpSession> session,
+                      std::shared_ptr<CancellationToken> cancellation_token) {
+            json request_json;
+            if (!req.body().empty()) {
+                request_json = json::parse(req.body());
+            }
+            rest_handler->handle_embeddings(request_json, send_response, send_streaming_response,
+                    [&] { return cancellation_token && cancellation_token->cancelled(); });
+        });
+
+    server->register_handler("GET", "/api/tags",
+        [rest_handler](const http::request<http::string_body>& req,
+                      std::function<void(const json&)> send_response,
+                      std::function<void(const json&, bool)> send_streaming_response,
+                      std::shared_ptr<HttpSession> session,
+                      std::shared_ptr<CancellationToken> cancellation_token) {
+            json request_json;
+            rest_handler->handle_models(request_json, send_response, send_streaming_response);
+        });
+
+    server->register_handler("GET", "/api/version",
+        [rest_handler](const http::request<http::string_body>& req,
+                      std::function<void(const json&)> send_response,
+                      std::function<void(const json&, bool)> send_streaming_response,
+                      std::shared_ptr<HttpSession> session,
+                      std::shared_ptr<CancellationToken> cancellation_token) {
+            json request_json;
+            rest_handler->handle_version(request_json, send_response, send_streaming_response);
+        });
+
+    // Add NPU status endpoint
+    server->register_handler("GET", "/api/npu/status",
+        [](const http::request<http::string_body>& req,
+           std::function<void(const json&)> send_response,
+           std::function<void(const json&, bool)> send_streaming_response,
+           std::shared_ptr<HttpSession> session,
+           std::shared_ptr<CancellationToken> cancellation_token) {
+            json response = {
+                {"npu_available", AcceleratorAccessManager::is_npu_available()},
+                {"active_requests", AcceleratorAccessManager::get_active_npu_requests()},
+                {"message", AcceleratorAccessManager::is_npu_available() ? "NPU is available" : "NPU is currently in use"}
+            };
+            send_response(response);
+        });
+
+    // Add other endpoints...
+    server->register_handler("POST", "/api/pull",
+        [rest_handler](const http::request<http::string_body>& req,
+                      std::function<void(const json&)> send_response,
+                      std::function<void(const json&, bool)> send_streaming_response,
+                      std::shared_ptr<HttpSession> session,
+                      std::shared_ptr<CancellationToken> cancellation_token) {
+            json request_json;
+            if (!req.body().empty()) {
+                request_json = json::parse(req.body());
+            }
+            rest_handler->handle_pull(request_json, send_response, send_streaming_response);
+        });
+
+    server->register_handler("GET", "/v1/flm/devices",
+        [read = device_load::make_reader(), host = server.get()](const auto&, auto send, auto, auto, auto) {
+            const auto sample = read();
+            const auto row = [](const char* kind, const device_load::Device& d) -> json {
+                return {{"device", kind}, {"name", d.name}, {"utilization_percent", d.usage.total},
+                        {"own_utilization_percent", d.usage.own}, {"memory_shared_bytes", d.shared},
+                        {"memory_dedicated_bytes", d.dedicated}};
+            };
+            const auto [busy, queued] = host->accelerator_status();
+            send(json{{"devices", {row("npu", sample.npu), row("gpu", sample.gpu)}},
+                      {"system_memory_available_bytes", sample.available}, {"sampled_at", sample.sampled_at},
+                      {"server", {{"accelerator_busy", busy}, {"queued_requests", queued}}}});
+        });
+
+    // Add OpenAI endpoints
+    server->register_handler("GET", "/v1/version",
+        [rest_handler](const http::request<http::string_body>& req,
+            std::function<void(const json&)> send_response,
+            std::function<void(const json&, bool)> send_streaming_response,
+            std::shared_ptr<HttpSession> session,
+            std::shared_ptr<CancellationToken> cancellation_token) {
+                json request_json;
+                rest_handler->handle_version(request_json, send_response, send_streaming_response);
+        });
+
+    server->register_handler("GET", "/v1/models",
+        [rest_handler](const http::request<http::string_body>& req,
+            std::function<void(const json&)> send_response,
+            std::function<void(const json&, bool)> send_streaming_response,
+            std::shared_ptr<HttpSession> session,
+            std::shared_ptr<CancellationToken> cancellation_token) {
+                json request_json;
+                rest_handler->handle_models_openai(request_json, send_response, send_streaming_response);
+        });
+
+    server->register_handler("POST", "/v1/embeddings",
+        [rest_handler](const http::request<http::string_body>& req,
+            std::function<void(const json&)> send_response,
+            std::function<void(const json&, bool)> send_streaming_response,
+            std::shared_ptr<HttpSession> session,
+            std::shared_ptr<CancellationToken> cancellation_token) {
+                json request_json;
+                if (!req.body().empty()) {
+                    request_json = json::parse(req.body());
+                }
+                rest_handler->handle_embeddings(request_json, send_response, send_streaming_response,
+                    [&] { return cancellation_token && cancellation_token->cancelled(); });
+        });
+
+    // System One decisions (d3:lite via --decision); /v1/decisions is the alias vLLM Semantic
+    // Router also accepts. The handler parses the raw body itself.
+    for (const char* path : {"/v1/systemone", "/v1/decisions"}) {
+        server->register_handler("POST", path,
+            [rest_handler](const http::request<http::string_body>& req,
+                std::function<void(const json&)> send_response,
+                std::function<void(const json&, bool)> send_streaming_response,
+                std::shared_ptr<HttpSession> session,
+                std::shared_ptr<CancellationToken> cancellation_token) {
+                    rest_handler->handle_systemone(req.body(), send_response);
+            });
+    }
+
+    server->register_handler("GET", "/v1/systemone/models",
+        [rest_handler](const http::request<http::string_body>& req,
+            std::function<void(const json&)> send_response,
+            std::function<void(const json&, bool)> send_streaming_response,
+            std::shared_ptr<HttpSession> session,
+            std::shared_ptr<CancellationToken> cancellation_token) {
+                rest_handler->handle_systemone_models(send_response);
+        });
+
+    server->register_handler("POST", "/v1/chat/completions",
+        [rest_handler](const http::request<http::string_body>& req,
+                      std::function<void(const json&)> send_response,
+                      std::function<void(const json&, bool)> send_streaming_response,
+                      std::shared_ptr<HttpSession> session,
+                      std::shared_ptr<CancellationToken> cancellation_token) {
+            json request_json;
+            if (!req.body().empty()) {
+                request_json = json::parse(req.body());
+            }
+            rest_handler->handle_openai_chat_completion(request_json, send_response, send_streaming_response, cancellation_token);
+        });
+
+    server->register_handler("POST", "/v1/responses",
+        [rest_handler](const http::request<http::string_body>& req, auto send_response,
+                       auto send_streaming_response, std::shared_ptr<HttpSession>, auto cancellation_token) {
+            rest_handler->handle_openai_responses(json::parse(req.body()), std::move(send_response),
+                                                 std::move(send_streaming_response), std::move(cancellation_token));
+        });
+
+    server->register_handler("POST", "/v1/audio/transcriptions",
+        [rest_handler](const http::request<http::string_body>& req,
+            std::function<void(const json&)> send_response,
+            std::function<void(const json&, bool)> send_streaming_response,
+            std::shared_ptr<HttpSession> session,
+            std::shared_ptr<CancellationToken> cancellation_token) {
+                std::map<std::string, MultipartPart> parts;
+                try {
+                    parts = parse_multipart(req);
+                } catch (const std::exception& e) {   // not a multipart/form-data body: the client's mistake, not a server error
+                    send_response(flm::error_model::make_error(
+                        400, std::string("the request must be multipart/form-data with a \"file\" field: ") + e.what()));
+                    return;
+                }
+                json request_json;
+                request_json["model"] = parts["model"].content;
+                request_json["file"] = parts["file"].content;
+                for (const char* field : {"language", "prompt", "response_format", "stream", "chunk_size_ms", "lookahead_ms", "unfixed_token_num"}) {
+                    auto it = parts.find(field);
+                    if (it != parts.end()) {
+                        request_json[field] = it->second.content;
+                    }
+                }
+                rest_handler->handle_openai_audio_transcriptions(request_json, send_response, send_streaming_response, cancellation_token);
+        });
+
+    server->register_handler("POST", "/v1/completions",
+        [rest_handler](const http::request<http::string_body>& req,
+            std::function<void(const json&)> send_response,
+            std::function<void(const json&, bool)> send_streaming_response,
+            std::shared_ptr<HttpSession> session,
+            std::shared_ptr<CancellationToken> cancellation_token) {
+                json request_json;
+                if (!req.body().empty()) {
+                    request_json = json::parse(req.body());
+                }
+                rest_handler->handle_openai_completion(request_json, send_response, send_streaming_response, cancellation_token);
+        });
+
+
+    // Add cancel endpoint - capture server by raw pointer
+    WebServer* server_ptr = server.get();
+    server->register_handler("POST", "/api/cancel",
+        [server_ptr](const http::request<http::string_body>& req,
+                     std::function<void(const json&)> send_response,
+                     std::function<void(const json&, bool)> send_streaming_response,
+                     std::shared_ptr<HttpSession> session,
+                     std::shared_ptr<CancellationToken> cancellation_token) {
+            json request_json;
+            if (!req.body().empty()) {
+                request_json = json::parse(req.body());
+            }
+
+            if (!request_json.contains("request_id")) {
+                json error_response = {{"error", "request_id is required"}};
+                send_response(error_response);
+                return;
+            }
+
+            if (auto bad = flm::http_guard::validate_cancel_request_id(request_json)) {
+                send_response(*bad);
+                return;
+            }
+            const std::string request_id = request_json.at("request_id").get<std::string>();
+
+            // Try to cancel the request
+            bool cancelled = server_ptr->cancel_request(request_id);
+
+            json response;
+            if (cancelled) {
+                response["cancelled"] = true;
+                response["message"] = "Request cancelled successfully";
+            } else {
+                response["cancelled"] = false;
+                response["message"] = "Request not found or already completed";
+            }
+            send_response(response);
+        });
+
+    return server;
+}
