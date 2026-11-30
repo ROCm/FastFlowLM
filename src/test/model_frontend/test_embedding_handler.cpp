@@ -91,12 +91,13 @@ void test_embedding_handler() {
     TEST_REQUIRE(pulls == 0);
     args.embed = true;
     RestHandler server(models, downloads, args, nullptr);
-    const auto request = [&](const std::string& tag, json input = "hello", json options = json::object()) {
+    const auto request = [&](const std::string& tag, json input = "hello", json options = json::object(),
+                             EmbeddingPolicy policy = EmbeddingPolicy::OpenAI) {
         json response;
         options["model"] = tag;
         options["input"] = input;
         server.handle_embeddings(options,
-            [&](const json& value) { response = value; }, EmbeddingPolicy::OpenAI);
+            [&](const json& value) { response = value; }, policy);
         return response;
     };
     const auto check = [&](const std::string& tag, float marker) {
@@ -119,6 +120,10 @@ void test_embedding_handler() {
     TEST_REQUIRE(encoded.at("usage") == request("first:1").at("usage"));
     const auto short_vector = request("first:1", "hello", {{"encoding_format", "base64"}, {"dimensions", 1}});
     TEST_REQUIRE(short_vector.at("data").at(0).at("embedding") == "AACgQA==");
+    const auto legacy = request("first:1", "hello", {{"encoding_format", "base64"}}, EmbeddingPolicy::Legacy);
+    TEST_REQUIRE(legacy.at("data").at(0).at("embedding") == json({5, 3, 0.5f}));
+    // The fake provider returns invalid output for empty text. Legacy lets it decide.
+    TEST_REQUIRE(request("first:1", "", json::object(), EmbeddingPolicy::Legacy).at("error").at("code") == 500);
     for (const auto& format : {json("hex"), json(1)}) {
         const auto invalid = request("missing:1", "hello", {{"encoding_format", format}});
         TEST_REQUIRE(invalid.at("error").at("code") == 400);

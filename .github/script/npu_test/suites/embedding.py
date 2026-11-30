@@ -98,6 +98,14 @@ def run(ctx) -> None:
 def check(ctx, server, model: str) -> None:
     with ctx.case(NAME, "base64", model, server):
         check_wire_encoding(server, model)
+    with ctx.case(NAME, "invalid-input", model, server):
+        for value in ("", ["valid", ""], [], [123]):
+            try:
+                server.client.post_json("/v1/embeddings", {"model": model, "input": value})
+            except HttpError as exc:
+                expect(exc.status == 400, f"invalid input: HTTP {exc.status}")
+            else:
+                raise AssertionError("accepted an empty string, empty batch, or token array")
     if model == "embed-gemma:300m":
         with ctx.case(NAME, "length-policy", model, server):
             check_length_policy(server, model)
@@ -166,6 +174,11 @@ def check_wire_encoding(server, model: str) -> None:
 
 
 def check_length_policy(server, model: str) -> None:
+    # Counts from the original EmbeddingGemma package, including query prefix and BOS/EOS.
+    for text, count in (("hello", 10), ("<bos>x<eos>", 13)):
+        for route in ("/v1/embeddings", "/api/embeddings"):
+            result = server.client.post_json(route, {"model": model, "input": text})
+            expect(result["usage"]["prompt_tokens"] == count, "EmbeddingGemma token boundaries changed")
     req = {"model": model, "input": " token" * 2300}
     for body in (req, {**req, "input": ["short", req["input"]]}):
         try:

@@ -55,6 +55,10 @@ returns HTTP 400 if an input exceeds 2,048 tokens including the task prefix and
 special tokens. Split the text before retrying. The legacy `/api/embeddings`
 route keeps its original truncation and numeric output.
 
+For a batch, an invalid item fails the whole request; earlier items may already
+have been computed. Extension providers define their own token limits and supported
+dimensions.
+
 `input.task` is optional and case-sensitive. A string input, or an omitted, null
 or empty task, selects `query`:
 
