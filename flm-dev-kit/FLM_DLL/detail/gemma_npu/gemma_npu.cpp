@@ -401,6 +401,52 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_mv(std::vector<int>& ids, void* payl
     return logits;
 }
 
+void gemma_npu::Impl::_prefill_alloc(prefill_bufs& b, int rows){
+    const size_t L = (size_t)rows;
+    b.q = this->q_proj.create_bo_buffer<bf16>(L * DQ);
+    b.k = this->k_proj.create_bo_buffer<bf16>(L * DK);
+    b.v = this->v_proj.create_bo_buffer<bf16>(L * DV);
+    b.o = this->o_proj.create_bo_buffer<bf16>(L * D);
+    b.up = this->up_proj.create_bo_buffer<bf16>(L * INTERMEDIATE_SIZE);
+    b.gate = this->gate_proj.create_bo_buffer<bf16>(L * INTERMEDIATE_SIZE);
+    b.hid = this->down_proj.create_bo_buffer<bf16>(L * INTERMEDIATE_SIZE);
+    b.x = this->q_proj.create_bo_buffer<bf16>(L * D);
+    b.attn_out = this->mha_engine.create_bo_buffer<bf16>(L * DQ);
+    b.residual = buffer<bf16>(L * D);
+    b.rows = rows;
+}
+
+gemma_npu::Impl::prefill_bufs& gemma_npu::Impl::_prefill_buffers(int rows, prefill_bufs& local){
+    if (rows > PREFILL_KEEP_ROWS){
+        this->_prefill_alloc(local, rows);
+        return local;
+    }
+    if (this->prefill_kept.rows < rows){
+        this->_prefill_alloc(this->prefill_kept, rows);
+    }
+    return this->prefill_kept;
+}
+
+void gemma_npu::Impl::_prefill_sequences(int L_padded, int L_begin_chunked, int L_end_chunked){
+    if (this->mm_seq_rows != L_padded){
+        this->gemm_seq_generator->generate_seq(this->q_proj.seq(), L_padded, D, DQ, 0, false, Gemm::NO_Activation, 0);
+        this->gemm_seq_generator->generate_seq(this->k_proj.seq(), L_padded, D, DK, D * DQ, false, Gemm::NO_Activation, 0);
+        this->gemm_seq_generator->generate_seq(this->v_proj.seq(), L_padded, D, DV, D * (DQ + DK), false, Gemm::NO_Activation, 0);
+        this->gemm_seq_generator->generate_seq(this->o_proj.seq(), L_padded, DQ, D, 0, false, Gemm::NO_Activation, 0);
+        this->gemm_seq_generator->generate_seq(this->up_proj.seq(), L_padded, D, INTERMEDIATE_SIZE, 0, false, Gemm::NO_Activation, 0);
+        this->gemm_seq_generator->generate_seq(this->gate_proj.seq(), L_padded, D, INTERMEDIATE_SIZE, 0, false, Gemm::GeLU, 0);
+        this->gemm_seq_generator->generate_seq(this->down_proj.seq(), L_padded, INTERMEDIATE_SIZE, D, 0, false, Gemm::NO_Activation, 0);
+        this->mm_seq_rows = L_padded;
+    }
+    if (this->mha_seq_begin != L_begin_chunked || this->mha_seq_end != L_end_chunked || this->mha_seq_max_l != MAX_L){
+        this->mha_seq_generator->generate_mha_sequence(this->sliding_mha_engine.seq(), L_begin_chunked, L_end_chunked, MAX_L, true, SLIDING_WINDOW);
+        this->mha_seq_generator->generate_mha_sequence(this->mha_engine.seq(), L_begin_chunked, L_end_chunked, MAX_L, false, SLIDING_WINDOW);
+        this->mha_seq_begin = L_begin_chunked;
+        this->mha_seq_end = L_end_chunked;
+        this->mha_seq_max_l = MAX_L;
+    }
+}
+
 buffer<bf16> gemma_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* payload){
     const int L_MIN = 256;
     const int L_CHUNK_SIZE = this->mha_seq_generator->get_chunk_size();
@@ -415,77 +461,53 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* payl
 
     int L_effective = L_end - L_begin;
     int sliding_l_begin = (L_begin_chunked - SLIDING_WINDOW) > 0 ? (L_begin_chunked - SLIDING_WINDOW) : 0;
-    //allocate temporary buffers
+    // the prompt's rows in the padded buffers are [L_offset, row_end)
+    const int row_end = L_offset + L_effective;
 
     // The scratch window the sliding layers attend over is rebuilt from the rings on every call, but what an earlier call left in the
     // rows outside what it writes is not harmless to the kernel: start every prefill from zeros, so a prefill continued live and one
     // that follows a restored state see the same scratch.
     this->_zero_temp_cache();
-    this->gemm_seq_generator->generate_seq(this->q_proj.seq(),
-        L_padded, D, DQ, 0,
-        false, Gemm::NO_Activation, 0 //  for NOW
-    );
-    this->gemm_seq_generator->generate_seq(this->k_proj.seq(),
-        L_padded, D, DK, D * DQ,
-        false, Gemm::NO_Activation, 0 //  for NOW
-    );
-    this->gemm_seq_generator->generate_seq(this->v_proj.seq(),
-        L_padded, D, DV, D * (DQ + DK),
-        false, Gemm::NO_Activation, 0 //  for NOW
-    );
-    this->gemm_seq_generator->generate_seq(this->o_proj.seq(),
-        L_padded, DQ, D, 0,
-        false, Gemm::NO_Activation, 0 //  for NOW
-    );
-    this->gemm_seq_generator->generate_seq(this->up_proj.seq(),
-        L_padded, D,  INTERMEDIATE_SIZE, 0,
-        false, Gemm::NO_Activation, 0 //  for NOW
-    );
+    this->_prefill_sequences(L_padded, L_begin_chunked, L_end_chunked);
 
-    this->gemm_seq_generator->generate_seq(this->gate_proj.seq(),
-        L_padded, D,  INTERMEDIATE_SIZE, 0,
-        false, Gemm::GeLU, 0 //  gelu
-    );
+    prefill_bufs local_bufs;
+    prefill_bufs& bufs = this->_prefill_buffers(L_padded, local_bufs);
+    buffer<bf16>& buffer_q = bufs.q;
+    buffer<bf16>& buffer_k = bufs.k;
+    buffer<bf16>& buffer_v = bufs.v;
+    buffer<bf16>& buffer_o = bufs.o;
+    buffer<bf16>& buffer_up = bufs.up;
+    buffer<bf16>& buffer_gate = bufs.gate;
+    buffer<bf16>& buffer_hid = bufs.hid;
+    buffer<bf16>& buffer_x = bufs.x;
+    buffer<bf16>& buffer_attn_out = bufs.attn_out;
+    buffer<bf16>& residual = bufs.residual;
 
-    this->gemm_seq_generator->generate_seq(this->down_proj.seq(),
-        L_padded, INTERMEDIATE_SIZE, D, 0,
-        false, Gemm::NO_Activation, 0 //  for NOW
-    );
+    // a kept buffer still holds the last prompt: the rows of x and hid nothing writes in this call start zero, as in a new buffer
+    auto zero_padding_rows = [&](buffer<bf16>& b, size_t width){
+        memset(static_cast<void*>(b.data()), 0, (size_t)L_offset * width * sizeof(bf16));
+        memset(static_cast<void*>(b.data() + (size_t)row_end * width), 0, (size_t)(L_padded - row_end) * width * sizeof(bf16));
+        sync_rows_to(b, width, 0, L_offset);
+        sync_rows_to(b, width, row_end, L_padded - row_end);
+    };
+    zero_padding_rows(buffer_x, D);
+    zero_padding_rows(buffer_hid, INTERMEDIATE_SIZE);
 
-    buffer<bf16> buffer_q = this->q_proj.create_bo_buffer<bf16>((size_t)L_padded * DQ);
-    buffer<bf16> buffer_k = this->k_proj.create_bo_buffer<bf16>((size_t)L_padded * DK);
-    buffer<bf16> buffer_v = this->v_proj.create_bo_buffer<bf16>((size_t)L_padded * DV);
-    buffer<bf16> buffer_o = this->o_proj.create_bo_buffer<bf16>((size_t)L_padded * D);
-    buffer<bf16> buffer_up = this->up_proj.create_bo_buffer<bf16>((size_t)L_padded *  INTERMEDIATE_SIZE); //shared for o, down
-    buffer<bf16> buffer_gate = this->gate_proj.create_bo_buffer<bf16>((size_t)L_padded *  INTERMEDIATE_SIZE); //shared for o, down
-
-    buffer<bf16> buffer_hid = this->down_proj.create_bo_buffer<bf16>((size_t)L_padded * INTERMEDIATE_SIZE);
-    buffer<bf16> buffer_x = this->q_proj.create_bo_buffer<bf16>((size_t)L_padded * D);
-    buffer<bf16> buffer_attn_out = this->mha_engine.create_bo_buffer<bf16>((size_t)L_padded * DQ);
-    buffer<bf16> residual = buffer<bf16>((size_t)L_padded * D); //shared for o, down
-
-    // tensor_2d<bf16> tensor_x(buffer_x, D, L_offset);
     tensor_2d<bf16> tensor_residual(residual, D, L_offset);
     tensor_2d<bf16> tensor_x(buffer_x, D, L_offset);
     tensor_2d<bf16> tensor_attn_out(buffer_o, D, L_offset);
 
     tensor_2d<bf16> tensor_q(buffer_q, DQ, L_offset);
     tensor_2d<bf16> tensor_k(buffer_k, DK, L_offset);
+    tensor_2d<bf16> tensor_up(buffer_up, INTERMEDIATE_SIZE, L_offset);
+    tensor_2d<bf16> tensor_gate(buffer_gate, INTERMEDIATE_SIZE, L_offset);
+    tensor_2d<bf16> tensor_hid(buffer_hid, INTERMEDIATE_SIZE, L_offset);
     // embedding
     buffer<bf16> image_embeddings;
     int image_counter = 0;
     buffer<bf16>* image_buffer = static_cast<buffer<bf16>*>(payload);
     if (is_vlm && image_buffer != nullptr){
-
         image_embeddings = this->gemma_image_encoder->encode(*image_buffer);
-
-        // // load the reference tensor
-
-        // // swap the image_buffer with the "image_hidden_states_ref" tensor in the reference tensor
-
-        // std::cout <<"ref_image_hidden_states size: " << ref_image_hidden_states.size() << std::endl;
-
-        // image_embeddings = this->gemma_image_encoder->encode<true,true>(ref_image_hidden_states, &reference_tensor);
     }
     for (int i = 0; i < L_effective; i++){
         if (is_vlm && ids[i] == img_soft_token_id){
@@ -499,8 +521,6 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* payl
         }
     }
 
-    this->mha_seq_generator->generate_mha_sequence(this->sliding_mha_engine.seq(), L_begin_chunked, L_end_chunked, MAX_L, true, SLIDING_WINDOW);
-    this->mha_seq_generator->generate_mha_sequence(this->mha_engine.seq(), L_begin_chunked, L_end_chunked, MAX_L, false, SLIDING_WINDOW);
     for (int layer_idx = 0; layer_idx < num_hidden_layers; layer_idx++){
         tensor_2d<bf16> rms_w(this->rms_weights[layer_idx], D);
         tensor_2d<bf16> rope_rms_w(this->rope_rms_weights[layer_idx], DH);
@@ -519,10 +539,11 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* payl
             this->dequant_all.add(dequant_4_run);
             this->dequant_all.execute();
             // step 2: apply rms norm
+            #pragma omp parallel for num_threads(TOTAL_OPENMP_THREAD)
             for (int i = 0; i < L_effective; i++){
                 _rms_norm(tensor_x[i], tensor_residual[i], rms_w[0]);
             }
-            buffer_x.sync_to_device();
+            sync_rows_to(buffer_x, D, L_offset, L_effective);
             flm::npu::wait_for_completion(this->dequant_all, "dequant_all");
         }
         else{
@@ -541,10 +562,11 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* payl
             flm::npu::wait_for_completion(dequant_3_run, "dequant_3_run");
             dequant_4_run.start();
             // step 2: apply rms norm
+            #pragma omp parallel for num_threads(TOTAL_OPENMP_THREAD)
             for (int i = 0; i < L_effective; i++){
                 _rms_norm(tensor_x[i], tensor_residual[i], rms_w[0]);
             }
-            buffer_x.sync_to_device();
+            sync_rows_to(buffer_x, D, L_offset, L_effective);
             flm::npu::wait_for_completion(dequant_4_run, "dequant_4_run");
         }
 
@@ -553,34 +575,32 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* payl
         auto run_k = this->k_proj.create_run(buffer_k, buffer_x, this->dequanted_qkv_weights);
         run_k.start();
         // Step 2: apply rope
-        buffer_q.sync_from_device();
+        sync_rows_from(buffer_q, DQ, L_offset, L_effective);
+        #pragma omp parallel for num_threads(TOTAL_OPENMP_THREAD)
         for (int ll = 0; ll < L_effective; ll++){
             _rope_rms(tensor_q[ll], ll + L_begin, rope_rms_w[1], layer_idx);
         }
-        buffer_q.sync_to_device();
+        sync_rows_to(buffer_q, DQ, L_offset, L_effective);
         flm::npu::wait_for_completion(run_k, "run_k");
-        buffer_k.sync_from_device();
+        sync_rows_from(buffer_k, DK, L_offset, L_effective);
         auto run_v = this->v_proj.create_run(buffer_v, buffer_x, this->dequanted_qkv_weights);
         run_v.start();
+        #pragma omp parallel for num_threads(TOTAL_OPENMP_THREAD)
         for (int ll = 0; ll < L_effective; ll++){
             _rope_rms(tensor_k[ll], ll + L_begin, rope_rms_w[2], layer_idx);
         }
-        buffer_k.sync_to_device();
+        sync_rows_to(buffer_k, DK, L_offset, L_effective);
         flm::npu::wait_for_completion(run_v, "run_v");
-        buffer_q.sync_to_device();
-        buffer_v.sync_from_device();
+        sync_rows_from(buffer_v, DV, L_offset, L_effective);
 
         if (is_sliding_window(layer_idx)){
             fill_kv_cache_sliding(this->sliding_temp_cache, buffer_k, buffer_v, L_offset, L_begin, L_end, L_effective, sliding_l_begin, L_end_chunked, layer_idx);
-            this->sliding_temp_cache.sync_to_device();
-            this->temp_dirty = true;
+            this->kv_caches[layer_idx].sync_to_device(kv_bf16_elems(layer_idx));
         }
         else{
             fill_kv_cache(buffer_k, buffer_v, L_offset, L_begin, L_effective, layer_idx);
         }
-        this->kv_caches[layer_idx].sync_to_device(kv_bf16_elems(layer_idx));
         this->_kv_bfp16_invalidate_positions(layer_idx, L_begin, L_begin + L_effective);
-        // start = time_utils::now();
         // Step 5: apply mha
         if (is_sliding_window(layer_idx)){
             this->sliding_mha_engine(buffer_attn_out, buffer_q, this->sliding_temp_cache);
@@ -588,46 +608,45 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* payl
         else{
             this->mha_engine(buffer_attn_out, buffer_q, this->kv_caches[layer_idx]);
         }
-        buffer_attn_out.sync_from_device();
-        // end = time_utils::now();
-        // mha_time.first += time_utils::duration_us(start, end).first;
         // Step 6: o projection
         this->o_proj(buffer_o, buffer_attn_out, this->dequanted_o_weights);
-        buffer_o.sync_from_device();
+        sync_rows_from(buffer_o, D, L_offset, L_effective);
+        #pragma omp parallel for num_threads(TOTAL_OPENMP_THREAD)
         for (int i = 0; i < L_effective; i++){
             // Step 7: past_attention_norm
             _rms_norm(tensor_attn_out[i], tensor_attn_out[i], rms_w[1]);
             // Step 8: residual add
             _residual_add(tensor_residual[i], tensor_residual[i], tensor_attn_out[i]);
-        }
-        // Step 9: rms norm
-        for (int i = 0; i < L_effective; i++){
+            // Step 9: rms norm
             _rms_norm(tensor_x[i], tensor_residual[i], rms_w[2]);
         }
-        buffer_x.sync_to_device();
+        sync_rows_to(buffer_x, D, L_offset, L_effective);
         // Step 10: up gate projection
         this->up_proj(buffer_up, buffer_x, this->dequanted_up_weights);
-        buffer_up.sync_from_device();
+        sync_rows_from(buffer_up, INTERMEDIATE_SIZE, L_offset, L_effective);
 
         this->gate_proj(buffer_gate, buffer_x, this->dequanted_gate_weights);
-        buffer_gate.sync_from_device();
-        this->dequanted_gate_weights.sync_from_device();
+        sync_rows_from(buffer_gate, INTERMEDIATE_SIZE, L_offset, L_effective);
         // Step 11: glu
-        _elementwise_mul(buffer_hid,buffer_gate, buffer_up  );
-        buffer_hid.sync_to_device();
+        #pragma omp parallel for num_threads(TOTAL_OPENMP_THREAD)
+        for (int i = 0; i < L_effective; i++){
+            _elementwise_mul(tensor_hid[i], tensor_gate[i], tensor_up[i]);
+        }
+        sync_rows_to(buffer_hid, INTERMEDIATE_SIZE, L_offset, L_effective);
 
-        buffer_o.sync_from_device();
-        buffer_o.sync_to_device();
+        // the in-place norm of step 7 wrote these rows of buffer_o: flush them before the down run writes buffer_o
+        sync_rows_to(buffer_o, D, L_offset, L_effective);
         // Step 12: down projection
         this->down_proj(buffer_o, buffer_hid, this->dequanted_down_weights);
-        buffer_o.sync_from_device();
+        sync_rows_from(buffer_o, D, L_offset, L_effective);
+        #pragma omp parallel for num_threads(TOTAL_OPENMP_THREAD)
         for (int i = 0; i < L_effective; i++){
             // Step 13: post mlp norm
             _rms_norm(tensor_attn_out[i], tensor_attn_out[i], rms_w[3]);
             // Step 14: residual add
             _residual_add(tensor_residual[i], tensor_residual[i], tensor_attn_out[i]);
         }
-        buffer_o.sync_to_device();
+        sync_rows_to(buffer_o, D, L_offset, L_effective);
     }
 
     buffer<bf16> predict = tensor_residual[L_effective - 1];
@@ -699,47 +718,52 @@ buffer<bf16> gemma_npu::Impl::get_logits(buffer<bf16>& predict){
     return this->logits_valid;
 }
 
+void gemma_npu::Impl::_kv_rows_sync(buffer<bf16>& cache, const size_t offsets[4], size_t row0, size_t rows, bool to_device){
+    if (rows == 0) return;
+    const size_t row_bytes = DK / 2 * sizeof(bf16);
+    for (int s = 0; s < 4; s++){
+        const size_t offset_bytes = offsets[s] * sizeof(bf16) + row0 * row_bytes;
+        if (to_device){
+            cache.sync_range_to_device(offset_bytes, rows * row_bytes);
+        }
+        else{
+            cache.sync_range_from_device(offset_bytes, rows * row_bytes);
+        }
+    }
+}
+
 void gemma_npu::Impl::fill_kv_cache(buffer<bf16>& buffer_k, buffer<bf16>& buffer_v, int L_offset, int L_begin, int L_effective, int layer_idx){
     tensor_2d<bf16> k_cache(buffer_k, DK / 2, L_offset * 2);
     tensor_2d<bf16> v_cache(buffer_v, DV / 2, L_offset * 2);
 
-    buffer<bf16> kv_cache = this->kv_caches[layer_idx];
-    kv_cache.sync_from_device(kv_bf16_elems(layer_idx));
+    buffer<bf16>& kv_cache = this->kv_caches[layer_idx];
+    const size_t offsets[4] = {this->K01_offset, this->K23_offset, this->V01_offset, this->V23_offset};
+    // only rows [L_begin, L_begin + L_effective) change
+    this->_kv_rows_sync(kv_cache, offsets, L_begin, L_effective, false);
+    this->dirty_rows = std::max(this->dirty_rows, static_cast<size_t>(L_begin + L_effective));
 
-    bf16* k_03_ptr = kv_cache.data() + this->K01_offset + L_begin * DK / 2;
-    bf16* k_47_ptr = kv_cache.data() + this->K23_offset + L_begin * DK / 2;
-    bf16* v_03_ptr = kv_cache.data() + this->V01_offset + L_begin * DV / 2;
-    bf16* v_47_ptr = kv_cache.data() + this->V23_offset + L_begin * DV / 2;
-
+    const size_t row = DK / 2;
+    bf16* base = kv_cache.data();
+    #pragma omp parallel for num_threads(TOTAL_OPENMP_THREAD)
     for (int l = 0; l < L_effective; l++){
-        memcpy(k_03_ptr, k_cache[2 * l].data(), DK / 2 * sizeof(bf16));
-        memcpy(k_47_ptr, k_cache[2 * l + 1].data(), DK / 2 * sizeof(bf16));
-        memcpy(v_03_ptr, v_cache[2 * l].data(), DV / 2 * sizeof(bf16));
-        memcpy(v_47_ptr, v_cache[2 * l + 1].data(), DV / 2 * sizeof(bf16));
-
-        k_03_ptr += DK / 2;
-        k_47_ptr += DK / 2;
-        v_03_ptr += DV / 2;
-        v_47_ptr += DV / 2;
+        const size_t dst = (size_t)(L_begin + l) * row;
+        memcpy(base + this->K01_offset + dst, k_cache[2 * l].data(), row * sizeof(bf16));
+        memcpy(base + this->K23_offset + dst, k_cache[2 * l + 1].data(), row * sizeof(bf16));
+        memcpy(base + this->V01_offset + dst, v_cache[2 * l].data(), row * sizeof(bf16));
+        memcpy(base + this->V23_offset + dst, v_cache[2 * l + 1].data(), row * sizeof(bf16));
     }
+    this->_kv_rows_sync(kv_cache, offsets, L_begin, L_effective, true);
 }
 
 ///@brief move new kv to sliding window kv cache
 void gemma_npu::Impl::fill_kv_cache_sliding(buffer<bf16>& local_kv_cache, buffer<bf16>& buffer_k, buffer<bf16>& buffer_v, int L_offset, int L_begin, int L_end, int L_effective, int sliding_l_begin, int sliding_l_end, int layer_idx){
     int in_memory = (L_begin - SLIDING_WINDOW) > 0 ? L_begin - SLIDING_WINDOW : 0;
-    int l_idx = in_memory % SLIDING_WINDOW;
-    int local_offset = in_memory - sliding_l_begin;
 
     tensor_2d<bf16> k_cache(buffer_k, DK / 2, L_offset * 2);
     tensor_2d<bf16> v_cache(buffer_v, DV / 2, L_offset * 2);
-    int local_length = sliding_l_end - sliding_l_begin;
 
+    // part 2 reads the ring the array wrote; the scratch is only written by the host, so it is not read back
     this->kv_caches[layer_idx].sync_from_device(kv_bf16_elems(layer_idx));
-    local_kv_cache.sync_from_device();
-    bf16* k_01_ptr = local_kv_cache.data() + this->K01_offset + in_memory * DK / 2;
-    bf16* k_23_ptr = local_kv_cache.data() + this->K23_offset + in_memory * DK / 2;
-    bf16* v_01_ptr = local_kv_cache.data() + this->V01_offset + in_memory * DV / 2;
-    bf16* v_23_ptr = local_kv_cache.data() + this->V23_offset + in_memory * DV / 2;
 
     buffer<bf16> system_k01 = buffer<bf16>(this->kv_caches[layer_idx].data() + this->sliding_K01_offset, SLIDING_WINDOW * DK / 2);
     buffer<bf16> system_k23 = buffer<bf16>(this->kv_caches[layer_idx].data() + this->sliding_K23_offset, SLIDING_WINDOW * DK / 2);
@@ -754,41 +778,52 @@ void gemma_npu::Impl::fill_kv_cache_sliding(buffer<bf16>& local_kv_cache, buffer
     // | Part 1                       | Part 2               | Part 3           | Part 4                 |
 
     // part 1: padded, no actual data exists
+    const size_t row = DK / 2;
+    const size_t row_bytes = row * sizeof(bf16);
+    bf16* local = local_kv_cache.data();
 
     // part 2: copy from system kv to local kv
-    for (int i = 0; i < (L_begin - in_memory); i++){
-        int absolute_idx = in_memory + i;
-        int ring_idx = linear2ring(absolute_idx);
-
-        memcpy(k_01_ptr, tensor_system_k01[ring_idx].data(), DK / 2 * sizeof(bf16));
-        memcpy(k_23_ptr, tensor_system_k23[ring_idx].data(), DK / 2 * sizeof(bf16));
-        memcpy(v_01_ptr, tensor_system_v01[ring_idx].data(), DV / 2 * sizeof(bf16));
-        memcpy(v_23_ptr, tensor_system_v23[ring_idx].data(), DV / 2 * sizeof(bf16));
-
-        k_01_ptr += DK / 2;
-        k_23_ptr += DK / 2;
-        v_01_ptr += DV / 2;
-        v_23_ptr += DV / 2;
+    const int part2_rows = L_begin - in_memory;
+    #pragma omp parallel for num_threads(TOTAL_OPENMP_THREAD)
+    for (int i = 0; i < part2_rows; i++){
+        const int ring_idx = linear2ring(in_memory + i);
+        const size_t dst = (size_t)(in_memory + i) * row;
+        memcpy(local + this->K01_offset + dst, tensor_system_k01[ring_idx].data(), row_bytes);
+        memcpy(local + this->K23_offset + dst, tensor_system_k23[ring_idx].data(), row_bytes);
+        memcpy(local + this->V01_offset + dst, tensor_system_v01[ring_idx].data(), row_bytes);
+        memcpy(local + this->V23_offset + dst, tensor_system_v23[ring_idx].data(), row_bytes);
     }
     // part 3: copy new kv to local kv and system kv
-    for (int i = 0; i < (L_end - L_begin); i++){
-        int absolute_idx = L_begin + i;
-        int ring_idx = linear2ring(absolute_idx);
+    const int part3_rows = L_end - L_begin;
+    #pragma omp parallel for num_threads(TOTAL_OPENMP_THREAD)
+    for (int i = 0; i < part3_rows; i++){
+        const size_t dst = (size_t)(L_begin + i) * row;
+        memcpy(local + this->K01_offset + dst, k_cache[2 * i].data(), row_bytes);
+        memcpy(local + this->K23_offset + dst, k_cache[2 * i + 1].data(), row_bytes);
+        memcpy(local + this->V01_offset + dst, v_cache[2 * i].data(), row_bytes);
+        memcpy(local + this->V23_offset + dst, v_cache[2 * i + 1].data(), row_bytes);
+    }
+    // the ring keeps the last SLIDING_WINDOW new rows (what the in-order loop left there)
+    const int ring_first = std::max(0, part3_rows - SLIDING_WINDOW);
+    #pragma omp parallel for num_threads(TOTAL_OPENMP_THREAD)
+    for (int i = ring_first; i < part3_rows; i++){
+        const int ring_idx = linear2ring(L_begin + i);
+        memcpy(tensor_system_k01[ring_idx].data(), k_cache[2 * i].data(), row_bytes);
+        memcpy(tensor_system_k23[ring_idx].data(), k_cache[2 * i + 1].data(), row_bytes);
+        memcpy(tensor_system_v01[ring_idx].data(), v_cache[2 * i].data(), row_bytes);
+        memcpy(tensor_system_v23[ring_idx].data(), v_cache[2 * i + 1].data(), row_bytes);
+    }
 
-        memcpy(k_01_ptr, k_cache[2 * i].data(), DK / 2 * sizeof(bf16));
-        memcpy(k_23_ptr, k_cache[2 * i + 1].data(), DK / 2 * sizeof(bf16));
-        memcpy(v_01_ptr, v_cache[2 * i].data(), DV / 2 * sizeof(bf16));
-        memcpy(v_23_ptr, v_cache[2 * i + 1].data(), DV / 2 * sizeof(bf16));
-
-        memcpy(tensor_system_k01[ring_idx].data(), k_cache[2 * i].data(), DK / 2 * sizeof(bf16));
-        memcpy(tensor_system_k23[ring_idx].data(), k_cache[2 * i + 1].data(), DK / 2 * sizeof(bf16));
-        memcpy(tensor_system_v01[ring_idx].data(), v_cache[2 * i].data(), DV / 2 * sizeof(bf16));
-        memcpy(tensor_system_v23[ring_idx].data(), v_cache[2 * i + 1].data(), DV / 2 * sizeof(bf16));
-
-        k_01_ptr += DK / 2;
-        k_23_ptr += DK / 2;
-        v_01_ptr += DV / 2;
-        v_23_ptr += DV / 2;
+    // only rows [in_memory, L_end) of the scratch were written; parts 1 and 4 are still zero from _zero_temp_cache
+    const size_t offsets[4] = {this->K01_offset, this->K23_offset, this->V01_offset, this->V23_offset};
+    this->_kv_rows_sync(local_kv_cache, offsets, in_memory, L_end - in_memory, true);
+    if (this->temp_rows_hi <= this->temp_rows_lo){
+        this->temp_rows_lo = in_memory;
+        this->temp_rows_hi = L_end;
+    }
+    else{
+        this->temp_rows_lo = std::min(this->temp_rows_lo, static_cast<size_t>(in_memory));
+        this->temp_rows_hi = std::max(this->temp_rows_hi, static_cast<size_t>(L_end));
     }
 }
 void gemma_npu::Impl::_rms_norm(buffer<bf16>& y, buffer<bf16>& x, buffer<bf16>& rms_weight){
@@ -1090,22 +1125,60 @@ void gemma_npu::Impl::_elementwise_mul(buffer<bf16>& dest, buffer<bf16>& a, buff
 void gemma_npu::Impl::clear_context(){
     // prefill attends over whole chunks, so rows past the prompt must not keep
     // an earlier request's k/v: they make identical requests give different logits
-    for (auto& kv_cache : this->kv_caches){
-        kv_cache.sync_from_device();
-        memset(static_cast<void*>(kv_cache.data()), 0, kv_cache.size() * sizeof(bf16));
-        kv_cache.sync_to_device();
+    const size_t global_offsets[4] = {this->K01_offset, this->K23_offset, this->V01_offset, this->V23_offset};
+    const size_t row = DK / 2;
+    // global layers: only rows below dirty_rows (one more for a decode step that stopped before set_context_length)
+    // and packed units below packed_rows_hw can be non-zero
+    const size_t rows = std::min(this->dirty_rows + 1, static_cast<size_t>(this->MAX_L));
+    const size_t packed_chunks = (std::min(this->packed_rows_hw, static_cast<size_t>(this->MAX_L)) + KV_CHUNK - 1) / KV_CHUNK;
+    const size_t packed_bytes = packed_chunks * gemma_npu_bfp16::unit_bytes;
+    for (uint32_t i = 0; i < num_hidden_layers; i++){
+        buffer<bf16>& kv_cache = this->kv_caches[i];
+        if (is_sliding_window(i) || this->kv_never_cleared){
+            kv_cache.sync_from_device();
+            memset(static_cast<void*>(kv_cache.data()), 0, kv_cache.size() * sizeof(bf16));
+            kv_cache.sync_to_device();
+            continue;
+        }
+        this->_kv_rows_sync(kv_cache, global_offsets, 0, rows, false);
+        for (int s = 0; s < 4; s++){
+            memset(static_cast<void*>(kv_cache.data() + global_offsets[s]), 0, rows * row * sizeof(bf16));
+        }
+        this->_kv_rows_sync(kv_cache, global_offsets, 0, rows, true);
+        if (packed_bytes == 0) continue;
+        for (int s = 0; s < 4; s++){
+            const size_t unit_offset_bytes = this->sequence->get_kv_bfp16_offset(false, s) * sizeof(bf16);
+            kv_cache.sync_range_from_device(unit_offset_bytes, packed_bytes);
+            memset(reinterpret_cast<uint8_t*>(kv_cache.data()) + unit_offset_bytes, 0, packed_bytes);
+            kv_cache.sync_range_to_device(unit_offset_bytes, packed_bytes);
+        }
     }
     this->dirty_rows = 0;
+    this->packed_rows_hw = 0;
+    this->kv_never_cleared = false;
     this->_kv_bfp16_invalidate_all();
     this->_zero_temp_cache();
     this->set_context_length(0);
 }
 
 void gemma_npu::Impl::_zero_temp_cache(){
-    if (!this->temp_dirty) return;
-    this->sliding_temp_cache.memset((bf16)0);
-    this->sliding_temp_cache.sync_to_device();
-    this->temp_dirty = false;
+    if (this->temp_dirty){
+        this->sliding_temp_cache.memset((bf16)0);
+        this->sliding_temp_cache.sync_to_device();
+        this->temp_dirty = false;
+    }
+    else if (this->temp_rows_hi > this->temp_rows_lo){
+        // only the rows prefills wrote since the last zeroing
+        const size_t offsets[4] = {this->K01_offset, this->K23_offset, this->V01_offset, this->V23_offset};
+        const size_t row = DK / 2;
+        const size_t rows = this->temp_rows_hi - this->temp_rows_lo;
+        for (int s = 0; s < 4; s++){
+            memset(static_cast<void*>(this->sliding_temp_cache.data() + offsets[s] + this->temp_rows_lo * row), 0, rows * row * sizeof(bf16));
+        }
+        this->_kv_rows_sync(this->sliding_temp_cache, offsets, this->temp_rows_lo, rows, true);
+    }
+    this->temp_rows_lo = 0;
+    this->temp_rows_hi = 0;
 }
 
 size_t gemma_npu::Impl::kv_bf16_elems(uint32_t layer){
@@ -1177,7 +1250,7 @@ void gemma_npu::Impl::_kv_bfp16_ensure(int L_next){
             this->kv_caches[layer].sync_range_from_device_exact(region(layer, s) * sizeof(bf16) + chunk * chunk_bytes, chunk_bytes);
         }
     }
-    #pragma omp parallel for
+    #pragma omp parallel for num_threads(TOTAL_OPENMP_THREAD)
     for (int t = 0; t < (int)todo.size(); t++){
         const uint32_t layer = todo[t].first;
         const uint32_t chunk = todo[t].second;
@@ -1194,6 +1267,9 @@ void gemma_npu::Impl::_kv_bfp16_ensure(int L_next){
             this->kv_caches[layer].sync_range_to_device_exact(this->sequence->get_kv_bfp16_offset(sliding, s) * sizeof(bf16) + chunk * unit_bytes, unit_bytes);
         }
         this->kv_packed_valid[layer][chunk] = 1;
+        if (!sliding){
+            this->packed_rows_hw = std::max(this->packed_rows_hw, (size_t)(chunk + 1) * KV_CHUNK);
+        }
     }
 }
 
@@ -1297,6 +1373,7 @@ void gemma_npu::Impl::update_max_length(uint32_t MAX_L){
     }
     this->sliding_temp_cache = this->mha_engine.create_bo_buffer<bf16>(kv_cache_size);
     this->temp_dirty = true; // the new scratch was never zeroed
+    this->mha_seq_max_l = 0; // the attention sequences depend on MAX_L
     this->set_context_length(this->current_context_length); // regenerate sequence
     this->is_checkpoint_valid = false; // invalidate checkpoint since the underlying buffer has changed
 }

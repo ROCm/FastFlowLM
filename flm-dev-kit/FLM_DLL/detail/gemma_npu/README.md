@@ -138,3 +138,65 @@ whole-buffer syncs at load and in prefill are unchanged. Engine at 454442f7 vs t
 Strix Halo, Performance mode: logits and tokens byte-identical in the six scenarios above; decode, median of 3
 alternating rounds of 128 tokens: 1K 50.15 -> 50.13 ms, 4K 50.86 -> 50.81 ms. Small because the rope syncs run
 while lm_head runs (hidden); it matters once that rebuild is no longer hidden.
+
+## Prefill host fixes, bit-identical (P1, 2026-11-30)
+
+Measured first (XRT call timing of every run, sync and host gap): at MAX_L 65536 (`flm serve`'s default for these
+models) a short prompt spent ~160 ms syncing whole MAX_L-sized buffers, and the host math ran on one thread. What
+changed in `_prefill_with_mm` and around it:
+
+- **Prefill buffers kept** (`prefill_kept`, `PREFILL_KEEP_ROWS` = 1024 padded rows, ~82 MB at most): made once and
+  grown when a prompt needs more rows; longer prompts still allocate per call, as before. HRX keeps none (its
+  ranged syncs flush the whole buffer, so a kept 1024-row buffer would sync more than today).
+- **Padding rows**: a kept buffer still holds the last prompt, so each call zeroes the rows of `x` and `hid` that
+  nothing writes (`[0, L_offset)` and past the prompt), as a new buffer would be. Only these two are read by the
+  array without being written first in the same call. Each output row of a GEMM or of the attention depends only on
+  its own input row, so padding rows cannot reach the prompt's rows anyway; the zeroing keeps every byte as before.
+- **Syncs by rows**: every host <-> device sync of an activation covers only the prompt's rows
+  (`sync_rows_to` / `sync_rows_from`, on `buffer.hpp`'s ranged syncs). Rule kept: every host write is flushed before
+  the array touches that buffer again (an unflushed host cache line can be evicted later, over what the array
+  wrote there). Rows are 2-20 KB, multiples of the 64-byte line, so a prompt row and a padding row never
+  share a line.
+- **Sliding scratch** (`sliding_temp_cache`, MAX_L rows): no read-back (only the host writes it), and only rows
+  `[in_memory, L_end)` of its 4 regions are flushed; the rest of the window is still zero from `_zero_temp_cache`,
+  which now zeroes only the rows prefills wrote (`temp_rows_lo` / `temp_rows_hi`; the whole buffer only when
+  `temp_dirty`, i.e. never zeroed). Was 2 x 256 MB per sliding layer.
+- **Global K/V fill**: only rows `[L_begin, L_end)` of the 4 regions are synced (was the whole bf16 region, 256 MB,
+  both ways); `dirty_rows` now also grows here, so a prefill that fails half-way still gets its rows cleared.
+- **clear_context**: global layers zero only rows below `dirty_rows + 1` and the packed units below
+  `packed_rows_hw` (the highest chunk `_kv_bfp16_ensure` packed); every other byte is still zero. The first call
+  (from `load_weights`) still zeroes everything (`kv_never_cleared`), since nothing zeroed the new buffers on the
+  host. Sliding layers (small rings) are zeroed whole as before. 63-73 ms -> 8-14 ms.
+- **Sequences cached**: the 7 mm sequences are rebuilt only when the padded length changes, the 2 attention
+  sequences only when the chunk range or MAX_L changes (`_prefill_sequences`).
+- **Removed**: the 50 MB `dequanted_gate_weights` read-back per layer (nothing on the host reads it), the second
+  flush of `buffer_q` after the v run (nothing wrote it since), and the read-back of `buffer_attn_out` (the host
+  never reads it). The `buffer_o` from + to pair before the down run became one flush of the prompt's rows: the
+  in-place post-attention norm writes `buffer_o`, and those lines must reach memory before the down run writes it.
+- **OpenMP over rows, 4 threads** (`TOTAL_OPENMP_THREAD`, the same cap the vision code uses): norms, RoPE, residual
+  adds, GLU (now only over the prompt's rows, was all padded rows), and the K/V copies. Each row runs the same code
+  as before, so results do not change. In the sliding fill, the ring keeps only the last `SLIDING_WINDOW` new rows,
+  so only those are copied into it (the old in-order loop overwrote earlier ones; with threads the order would race).
+  `_kv_bfp16_ensure` is capped at 4 threads too.
+- Found while measuring: these host loops are limited by memory speed, not by threads. GLU at 4K moves 240 MB a
+  layer and runs at ~57 GB/s on 4 threads (was ~32 GB/s on one), so 4 threads give ~1.8x, not 4x. Moving GLU into
+  the GEMM run (plan step P6) removes it and its 3 syncs.
+
+Check against the engine before this change (98cbc6e1), same xclbins, MAX_L 65536, Strix Halo, Performance mode:
+logits and tokens byte-identical at 15 / 256 / 1024 / 4096 tokens (3 prefills in one process + 100 decode steps),
+and in 8 scenarios: the six above plus prompts of changing length from a clear context (4K, 15, 1K, 256, 15, 512,
+4K, 15: kept buffers grow, are reused smaller, are skipped past the cap) and one conversation of 7 continued
+prefills (padding rows on both sides, chunk offsets, scratch zeroed by rows). No new data or unique symbols in
+`libgemma_npu.so` (`nm -D`). Prefill time, median of 3 alternating rounds (each the median of prefills 2-4 of 5 in
+one process):
+
+| prompt tokens | before | after | gain |
+|---|---|---|---|
+| 15 | 894 ms | 695 ms | -199 ms (22%) |
+| 256 | 930 ms | 731 ms | -199 ms (21%) |
+| 1024 | 1664 ms | 1422 ms | -242 ms (15%) |
+| 4096 | 4966 ms | 4333 ms | -633 ms (13%) |
+
+What is left at 256 tokens (730 ms): 137 context switches (~335 ms), dequant (131 ms of kernel), the mm runs
+(~212 ms), host math ~25 ms. At 4K: mm ~2.9 s, host math ~400 ms, activation syncs ~195 ms, the 1024-row cap
+(allocation + free ~77 ms).

@@ -80,7 +80,43 @@ struct gemma_npu::Impl{
     size_t dirty_rows = 0;
     /// @brief sliding_temp_cache holds what an earlier prefill left there (or was never zeroed)
     bool temp_dirty = true;
+    /// @brief rows [temp_rows_lo, temp_rows_hi) of each sliding_temp_cache region were written since it was last zero
+    size_t temp_rows_lo = 0;
+    size_t temp_rows_hi = 0;
+    /// @brief global layers: packed bfp16 units below this row may be non-zero
+    size_t packed_rows_hw = 0;
+    /// @brief the K/V caches were never zeroed on the host (the first clear_context zeroes all of them)
+    bool kv_never_cleared = true;
     void _zero_temp_cache();
+
+    // prefill buffers (README "Prefill P1"): kept between prompts up to PREFILL_KEEP_ROWS padded rows
+    struct prefill_bufs {
+        buffer<bf16> q, k, v, o, up, gate, hid, x, attn_out;
+        buffer<bf16> residual;
+        int rows = 0;
+    };
+#if defined(FLM_USE_HRX)
+    static constexpr int PREFILL_KEEP_ROWS = 0;
+#else
+    static constexpr int PREFILL_KEEP_ROWS = 1024;
+#endif
+    prefill_bufs prefill_kept;
+    int mm_seq_rows = -1;
+    int mha_seq_begin = -1;
+    int mha_seq_end = -1;
+    uint32_t mha_seq_max_l = 0;
+    void _prefill_alloc(prefill_bufs& b, int rows);
+    prefill_bufs& _prefill_buffers(int rows, prefill_bufs& local);
+    void _prefill_sequences(int L_padded, int L_begin_chunked, int L_end_chunked);
+    template <typename T>
+    static void sync_rows_to(buffer<T>& b, size_t width, size_t row0, size_t rows){
+        if (rows > 0) b.sync_range_to_device(row0 * width * sizeof(T), rows * width * sizeof(T));
+    }
+    template <typename T>
+    static void sync_rows_from(buffer<T>& b, size_t width, size_t row0, size_t rows){
+        if (rows > 0) b.sync_range_from_device(row0 * width * sizeof(T), rows * width * sizeof(T));
+    }
+    void _kv_rows_sync(buffer<bf16>& cache, const size_t offsets[4], size_t row0, size_t rows, bool to_device);
     bool is_checkpoint_valid;
     bool is_vlm;
     std::vector<buffer<bf16>> kv_checkpoint;
