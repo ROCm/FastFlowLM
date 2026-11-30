@@ -421,6 +421,11 @@ void HttpSession::write_response(bool preflight) {
     // Every non-streaming exit (normal, 4xx/5xx, 404, 413, 503 queue full) passes here.
     net::dispatch(strand_, [self, preflight] {
         if (self->connection_released_.load()) return;
+        // A worker may skip its handler during shutdown before the close reaches this strand.
+        if (!self->server_.running) {
+            self->finish(true);
+            return;
+        }
         const auto& policy = self->server_.origin_policy();
         if (self->owns_slot_) {
             set_cors_headers(self->res_, flm::http_guard::cors_headers(policy, self->req_[http::field::origin],
