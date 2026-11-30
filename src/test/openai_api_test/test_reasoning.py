@@ -98,7 +98,7 @@ def is_gpt_oss(api: Api) -> bool:
 def is_inkling(api: Api) -> bool:
     family = loaded_family(api)
     if family is not None:
-        return family == "inkling-2"
+        return family in ("inkling-2", "inkling-2-dflash2")
     return "inkling-2" in api.model.lower()
 
 

@@ -94,6 +94,7 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<hunyuan_npu>(registry, "hunyuan");
     RegisterFlm<hy_mem_npu>(registry, "hy-memory");
     RegisterFlm<inkling2_npu>(registry, "inkling-2");
+    RegisterFlm<inkling2_npu>(registry, "inkling-2-dflash2");   // the same engine; the draft package turns the DFlash2 drafter on
     RegisterFlm<gpt_oss_npu>(registry, "gpt-oss");
     RegisterFlm<lfm2_npu>(registry, "lfm2");
     RegisterFlm<lfm2_npu>(registry, "lfm2.5-tk");
