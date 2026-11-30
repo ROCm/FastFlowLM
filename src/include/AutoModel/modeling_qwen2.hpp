@@ -17,7 +17,7 @@ private:
     /// \note Only for a package whose catalog entry says its template renders them
     ///       (`tools`); every other Qwen2 package keeps a prompt without them and,
     ///       through tools_enabled(), gets no tool grammar and refuses a forced call.
-    bool tools_in_prompt = false;
+    bool enable_tool = false;
 
     void setup_tokenizer(std::string model_path);
 
@@ -36,7 +36,7 @@ public:
     std::string apply_chat_template(nlohmann::ordered_json& messages, nlohmann::ordered_json tools = nlohmann::ordered_json::object(), bool continue_final_message = false) override;
     bool supports_continue_final_message() const override { return true; }
     /// \brief A package offers tool calls only when its prompt shows the model the tools
-    bool tools_enabled() const override { return tools_in_prompt; }
+    bool tools_enabled() const override { return enable_tool; }
     bool check_using_checkpint() {
 		return false;
 	}

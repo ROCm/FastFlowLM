@@ -757,7 +757,7 @@ public:
 		return true;
 	}
 	/// \brief Whether the chat template is shown the request's tools
-	/// \note Models too small for tool calling leave them out of the prompt
+	/// \note A model that is not shown them gets no tool grammar and refuses a forced call
 	virtual bool tools_enabled() const {
 		return true;
 	}

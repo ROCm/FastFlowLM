@@ -43,7 +43,7 @@ void Qwen2::setup_tokenizer(std::string model_path) {
 void Qwen2::configure_tools(const json& model_info) {
     // the catalog's one field for "is shown the tools" (model_list::capabilities reads the same)
     const auto shown = model_info.find("tools");
-    this->tools_in_prompt = shown != model_info.end() && shown->is_boolean() && shown->get<bool>();
+    this->enable_tool = shown != model_info.end() && shown->is_boolean() && shown->get<bool>();
 }
 
 std::string Qwen2::apply_chat_template(nlohmann::ordered_json& messages, nlohmann::ordered_json tools, bool continue_final_message) {
