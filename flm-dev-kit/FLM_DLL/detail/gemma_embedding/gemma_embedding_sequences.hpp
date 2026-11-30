@@ -1,6 +1,7 @@
 // Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 
 #pragma once
+#include "gemma_embedding_params.hpp"
 #include "npu_utils/npu_utils.hpp"
 
 static constexpr int32_t total_cols = 8;
@@ -93,7 +94,6 @@ void gen_mha_engine_seq(npu_sequence* seq, const uint32_t LK_end, const uint32_t
     constexpr int DK = 256;
     constexpr int DV = DK;
     constexpr int DH = 256;
-    constexpr int MAX_L = 2048;
     constexpr int KV_CACHE_SIZE = MAX_L * (DK + DV);
     constexpr int K_OFFSET = 0;
     constexpr int V_OFFSET = KV_CACHE_SIZE / 2;
@@ -186,7 +186,6 @@ void gen_sliding_mha_engine_seq(npu_sequence* seq, const uint32_t L){
     constexpr int DQ = 768;
     constexpr int DK = 256;
     constexpr int DV = DK;
-    constexpr int MAX_L = 2048;
     constexpr int W = 257;
     constexpr int KV_CACHE_SIZE = MAX_L * (DK + DV);
     constexpr uint32_t K_OFFSET = 0;
