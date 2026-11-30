@@ -179,7 +179,12 @@
         "GateDeltaNet_prefill.xclbin": "xclbins-Qwen3_5_gate_delta_net_prefill_hostDeltaNetPrefill",
         "layer.xclbin": "xclbins-Qwen3_5_qwen3_5_decoding_QWEN3_5_4B",
         "lm_head.xclbin": "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_4B",
+        "lm_head_q4k.xclbin": "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_4B_Q4K",
         "mm.xclbin": "xclbins-dequant_mm_512x512x512",
+        "mm_rtm2_glu.xclbin": "xclbins-dequant_mm_bfp16_rtm2_glu_512x512x512",
+        "qwen3_5.switches": "xclbins-Qwen3_5_prefill_switches",
+        "qwen3_5_decode.switches": "xclbins-Qwen3_5_decode_switches",
+        "qwen3_5_vision.switches": "xclbins-Qwen3_5_vision_switches",
         "vision_mm.xclbin" : "xclbins-MM_host7_mt_variant_bias_QWEN3_5_4B-VISION-MM",
         "vision_attn.xclbin": "xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_5_4B-VISION-ATTENTION"
       },
@@ -587,7 +592,11 @@
     "r2t2:1.7b": {
       "folder": "Confucius4-R2T2-NPU2",
       "kernels": {
-        "layer.xclbin": "xclbins-generic_decoding_layer_QWEN3_ASR_1_7B_MIX"
+        "attn.xclbin": "xclbins-generic_prefill_attention_attention_DH_128_GQA_1_2",
+        "audio_gemm.xclbin": "xclbins-bfp16_gemm",
+        "layer.xclbin": "xclbins-generic_decoding_layer_QWEN3_ASR_1_7B_MIX",
+        "prefill.xclbin": "xclbins-dequant_mm_mix_bfp16",
+        "r2t2.switches": "xclbins-r2t2_switches"
       }
     },
     "whisper-v3:turbo": {
@@ -673,6 +682,19 @@
         "vision_mm.xclbin": "xclbins-MM_host7_mt_variant_bias_QWEN3_5_0_8B-VISION-MM",
         "vision_attn.xclbin": "xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_5_0_8B-VISION-ATTENTION"
       }
+    },
+    "inkling-2:mini": {
+      "folder": "Inkling-2-Mini-NPU2",
+      "kernels": {
+        "decode.xclbin": "xclbins-Inkling2_decode_switches",
+        "inkling2.switches": "xclbins-Inkling2_switches",
+        "inkling2_decode.switches": "xclbins-Inkling2_decode_switches",
+        "mm_rtm2_glu.xclbin": "xclbins-Inkling2_prefill_moe",
+        "prefill_attn.xclbin": "xclbins-Inkling2_prefill_attention",
+        "vision_attn.xclbin": "xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_4B-VISION-ATTENTION",
+        "vision_mm.xclbin": "xclbins-MM_host7_mt_variant_bias_QWEN3_4B-VISION-MM"
+      },
+      "vlm": true
     },
     "smolvla:500m": {
       "folder": "SmolVLA-500M-NPU2",

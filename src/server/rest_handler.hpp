@@ -33,7 +33,7 @@ using json = nlohmann::ordered_json;
 
 // Forward declaration
 struct CancellationToken;
-class chat_logprobs_aligner;
+class chat_sink;
 
 ///@brief Stream callback type for sending streaming responses
 using StreamResponseCallback = std::function<void(const json&, bool)>; // data, is_final
@@ -106,6 +106,9 @@ public:
                                       std::function<void(const json&)> send_response,
                                       StreamResponseCallback send_streaming_response,
                                       std::shared_ptr<CancellationToken> cancellation_token = nullptr);
+    void handle_openai_responses(const json& request, std::function<void(const json&)> send_response,
+                                StreamResponseCallback send_streaming_response,
+                                std::shared_ptr<CancellationToken> cancellation_token);
     void handle_openai_audio_transcriptions(const json& request,
                                       std::function<void(const json&)> send_response,
                                       StreamResponseCallback send_streaming_response,
@@ -126,15 +129,16 @@ public:
 private:
     bool ensure_model_loaded(const std::string& model_tag,
                              const std::string& request_backend = "", std::string* refusal = nullptr);
-    bool is_known_model(const std::string& model_tag);
+    std::optional<json> generation_model_error(const std::string& model_tag);
     void ensure_asr_model_loaded(const std::string& model_tag);
     void ensure_embed_model_loaded(const std::string& model_tag);
     void ensure_decision_model_loaded(const std::string& model_tag);
     void configure_chat_engine_parameters(const json& options, const json& request,
-                                          std::optional<bool> nested_think = std::nullopt);
-    json build_nstream_response(const std::string& response_text, chat_meta_info_t& meta_info,
-                                const chat_parse_options& parse_options,
-                                chat_logprobs_aligner* logprobs = nullptr);
+                                          std::optional<bool> nested_think = std::nullopt,
+                                          const std::optional<std::string>& reasoning_effort = std::nullopt);
+    /// \brief Run one chat turn, whatever protocol asked for it, and report it to the sink
+    void run_chat_turn(const json& request, chat_sink& sink,
+                       std::shared_ptr<CancellationToken> cancellation_token);
 
 
     flm_rt::device* npu_device_inst;
@@ -150,6 +154,7 @@ private:
     std::unique_ptr<AutoEmbeddingModel> auto_embedding_engine;
     std::string current_embedding_tag;
     std::mutex embedding_mutex;
+    bool embeddings_enabled = false;
     model_list& supported_models;
     ModelDownloader& downloader;
     std::mutex model_info_mutex;
@@ -178,5 +183,6 @@ private:
     std::string backend;
     flm::backend::BackendSelection loaded_selection;
     bool positional_tool_results = false;
+    bool active_tool_reasoning = false;
     PromptCache prompt_cache;
 };

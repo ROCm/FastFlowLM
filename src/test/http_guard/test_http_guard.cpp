@@ -59,7 +59,7 @@ void test_engine_routes_take_npu_queue() {
     const std::string src = ss.str();
 
     const std::set<std::string> engine = {"handle_generate", "handle_chat", "handle_embeddings",
-        "handle_openai_chat_completion", "handle_openai_completion", "handle_openai_audio_transcriptions",
+        "handle_openai_chat_completion", "handle_openai_responses", "handle_openai_completion", "handle_openai_audio_transcriptions",
         "handle_systemone"};
     const std::set<std::string> no_engine = {"handle_show", "handle_ps", "handle_models", "handle_models_openai",
         "handle_version", "handle_pull", "handle_systemone_models"};
@@ -257,9 +257,9 @@ void test_required_fields() {
 
     CHECK(is_400_for(validate_embeddings(empty), "model"));
     CHECK(is_400_for(validate_embeddings(ojson{{"model", "m"}}), "input"));
-    CHECK(!validate_embeddings(ojson{{"model", "m"}, {"input", 3}})); // provider-defined input
+    CHECK(is_400_for(validate_embeddings(ojson{{"model", "m"}, {"input", 3}}), "input"));
     CHECK(is_400_for(validate_embeddings(ojson{{"model", "m"}, {"input", ojson::array()}}), "input"));
-    CHECK(!validate_embeddings(ojson{{"model", "m"}, {"input", ojson::array({"a", 1})}}));
+    CHECK(is_400_for(validate_embeddings(ojson{{"model", "m"}, {"input", ojson::array({"a", 1})}}), "input"));
     CHECK(!validate_embeddings(ojson{{"model", "m"}, {"input", ojson{{"title", "t"}, {"text", "a"}}}}));
     CHECK(!validate_embeddings(ojson{{"model", "m"}, {"input", "a"}}));
     CHECK(!validate_embeddings(ojson{{"model", "m"}, {"input", ojson::array({"a", "b"})}}));
@@ -268,10 +268,16 @@ void test_required_fields() {
     CHECK(!validate_cancel_request_id(ojson{{"request_id", "req_1"}}));
     CHECK(!validate_cancel_request_id(empty));  // absent: the handler's own message (WP-02)
 
-    // send_response turns error.code into the HTTP status: it must be an integer.
+    // error_body delegates to error_model so server.cpp renders it per route protocol.
     const auto e = error_body("x", 400, "model");
     CHECK(e["error"]["code"].is_number_integer());
     CHECK(error_body("x", 403)["error"]["param"].is_null());
+    const auto extracted = flm::error_model::extract_error(e);
+    CHECK(extracted.has_value() && extracted->status == 400 && extracted->param == "model");
+    if (extracted) {
+        const auto oll = flm::error_model::body_for(flm::error_model::Protocol::Ollama, *extracted);
+        CHECK(oll.size() == 1 && oll["error"] == "x");
+    }
 }
 }  // namespace
 

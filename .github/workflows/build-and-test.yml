@@ -215,6 +215,9 @@ jobs:
       devkit-catalog: ${{ steps.detect.outputs.devkit-catalog }}
       devkit-areas: ${{ steps.detect.outputs.devkit-areas }}
       devkit-families: ${{ steps.detect.outputs.devkit-families }}
+      # "hrx" when only the pinned HRX package selects the dll area: the XRT
+      # dev-kit engines are neither built nor staged (changes.py HRX_PIN).
+      devkit-runtimes: ${{ steps.detect.outputs.devkit-runtimes }}
       devkit-stage: ${{ steps.detect.outputs.devkit-stage }}
       # Whether a pull request runs the dev-kit benches (devkit-bench).
       devkit-bench: ${{ steps.detect.outputs.devkit-bench }}
@@ -347,6 +350,11 @@ jobs:
       - name: Check for internal references
         run: python3 .github/script/ci/check_internal_refs.py
 
+      # Every event: a loader's freq_penalty / pre_penalty default (subtracted,
+      # 0 = neutral) must not be set as if 1.0 were neutral.
+      - name: Check sampler penalty defaults
+        run: python3 .github/script/ci/check_sampler_defaults.py
+
   # Static checks of the dev kit's CI data (flm-dev-kit/FLM_Xclbin/
   # kernel_assignment.json and build_units.json, flm-dev-kit/FLM_DLL/
   # engines.json, the -Bsymbolic-functions link flag, and on a pull request
@@ -412,6 +420,9 @@ jobs:
       contents: read
       packages: read
     uses: ./.github/workflows/devkit-engines.yml
+    with:
+      # The full refresh builds every engine of every runtime.
+      runtimes: ${{ needs.changes.outputs.devkit-full-refresh == 'true' && 'xrt,hrx' || needs.changes.outputs.devkit-runtimes || 'xrt,hrx' }}
 
   devkit-engines-main:
     needs: changes
@@ -549,8 +560,9 @@ jobs:
           pattern: devkit-libs-*
           path: ${{ runner.temp }}/devkit-libs
 
+      # An empty plan succeeds without uploading devkit-xclbins.
       - name: Download the dev-kit kernels
-        if: needs.devkit-xclbins.result == 'success'
+        if: needs.devkit-xclbins.result == 'success' && needs.devkit-xclbins.outputs.empty != 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: devkit-xclbins
@@ -568,11 +580,13 @@ jobs:
           PRODUCT_FAMILIES: ${{ needs.changes.outputs.families }}
           NEW_MODELS: ${{ needs.changes.outputs.new-models }}
           FULL_REFRESH: ${{ needs.changes.outputs.devkit-full-refresh }}
+          # devkit-engines built these runtimes' engines (the same expression).
+          RUNTIMES: ${{ needs.changes.outputs.devkit-full-refresh == 'true' && 'xrt,hrx' || needs.changes.outputs.devkit-runtimes || 'xrt,hrx' }}
         run: |
           set -euo pipefail
           args=(--out "${RUNNER_TEMP}/devkit-stage" --head-sha "${HEAD_SHA}" --base-sha "${BASE_SHA}"
                 --families "${FAMILIES}" --suites "${SUITES}" --product-families "${PRODUCT_FAMILIES}"
-                --new-models "${NEW_MODELS}" --github-output)
+                --new-models "${NEW_MODELS}" --runtimes "${RUNTIMES}" --github-output)
           for dir in "${RUNNER_TEMP}"/devkit-libs/devkit-libs-*; do
             [ -d "${dir}" ] && args+=(--libs "${dir##*/devkit-libs-}=${dir}")
           done

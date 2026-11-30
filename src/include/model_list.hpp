@@ -6,6 +6,7 @@
 /// \note This class is used to manage the model list.
 #pragma once
 #include "AutoModel/backend_contract.hpp"
+#include "AutoModel/context_length.hpp"
 #include "AutoModel/model_catalog_overlay.hpp"
 #include "nlohmann/json.hpp"
 #include <algorithm>
@@ -266,9 +267,110 @@ class model_list {
             return response;
         }
 
+        /// \brief what one catalog model can do: the one record every listing reads
+        /// \note Facts about the model, in no protocol's field names. Each
+        ///       comes from the one catalog field that decides the request;
+        ///       a listing renders the record in its own names and computes
+        ///       nothing itself.
+        struct capabilities {
+            bool completion = false;   ///< answers chat and completion requests
+            bool tools = false;        ///< is shown the tools a request offers
+            bool vision = false;       ///< takes images
+            bool audio = false;        ///< takes audio
+            bool thinking = false;     ///< can reason before it answers
+            bool embedding = false;    ///< returns embeddings
+            long long context_length = 0;   ///< tokens; 0 when the entry names none
+
+            /// \brief the capabilities in Ollama's words, completion first
+            std::vector<std::string> words() const {
+                std::vector<std::string> out;
+                if (completion) out.push_back("completion");
+                if (tools) out.push_back("tools");
+                if (vision) out.push_back("vision");
+                if (audio) out.push_back("audio");
+                if (thinking) out.push_back("thinking");
+                if (embedding) out.push_back("embedding");
+                return out;
+            }
+        };
+
+        /// \brief build the capability record of one catalog entry
+        /// \param model_info the catalog entry
+        /// \param ctx_length the context the server was started with
+        ///        (--ctx-len); negative when it uses each entry's default
+        /// \return the record; a field that is missing or has the wrong type
+        ///         is a capability the model does not have
+        /// \note The context is the one the loader asks for
+        ///       (flm::context_length_for). A backend can still hold less: an
+        ///       engine with a lower limit clamps or refuses a larger --ctx-len,
+        ///       and the catalog does not name that limit.
+        static capabilities capabilities_of(const nlohmann::json& model_info, int ctx_length = -1) {
+            const auto flag = [](const nlohmann::json& object, const char* key) {
+                const auto it = object.find(key);
+                return it != object.end() && it->is_boolean() && it->get<bool>();
+            };
+            const auto details_it = model_info.find("details");
+            const nlohmann::json details = details_it != model_info.end() && details_it->is_object()
+                ? *details_it : nlohmann::json::object();
+            const auto family_it = details.find("family");
+            const std::string family = family_it != details.end() && family_it->is_string()
+                ? family_it->get<std::string>() : std::string();
+            const auto kind_it = model_info.find("model_kind");
+            const std::string kind = kind_it != model_info.end() && kind_it->is_string()
+                ? kind_it->get<std::string>() : std::string();
+
+            capabilities record;
+            if (kind == "embedding" || family == "embed-gemma") {
+                record.embedding = true;
+                return record;
+            }
+            if (family == "whisper-v3" || family == "r2t2") {   // transcription only
+                record.audio = true;
+                return record;
+            }
+            if (family == "d3") return record;   // decision models answer /v1/systemone only
+
+            record.completion = true;
+            record.tools = flag(model_info, "tools");
+            record.vision = flag(model_info, "vlm");
+            record.audio = flag(model_info, "asr");
+            record.thinking = flag(details, "think") || flag(details, "think_toggleable");
+            record.context_length = flm::context_length_for(model_info, ctx_length);
+            return record;
+        }
+
+        /// \brief add the record to a /v1/models entry, in the names clients read
+        /// \note A rendering for Chat Completions clients: Ollama's capability
+        ///       list, OpenRouter's context_length, architecture and
+        ///       supported_parameters. `api_capabilities` is reserved for facts
+        ///       that hold through one protocol only and is not written here.
+        static void render_openai_capabilities(const capabilities& record, nlohmann::json& entry) {
+            entry["capabilities"] = record.words();
+            if (record.completion && record.context_length > 0) {
+                entry["context_length"] = record.context_length;
+            }
+            nlohmann::json input = nlohmann::json::array();
+            if (record.completion || record.embedding) input.push_back("text");
+            if (record.vision) input.push_back("image");
+            if (record.audio) input.push_back("audio");
+            nlohmann::json output = nlohmann::json::array();
+            if (record.embedding) output.push_back("embeddings");
+            else if (record.completion || record.audio) output.push_back("text");
+            entry["architecture"] = {{"input_modalities", input}, {"output_modalities", output}};
+            nlohmann::json parameters = nlohmann::json::array();
+            if (record.tools) {
+                parameters.push_back("tools");
+                parameters.push_back("tool_choice");
+            }
+            if (record.thinking) parameters.push_back("reasoning");
+            entry["supported_parameters"] = parameters;
+        }
+
         /// \brief get all the models
+        /// \param ctx_length the context the server was started with
+        ///        (--ctx-len); negative when it uses each entry's default
         /// \return all the models in json
-        nlohmann::json get_all_models_openai() {
+        nlohmann::json get_all_models_openai(int ctx_length = -1) {
             nlohmann::json response = {
                 {"object", "list"},
                 {"data", nlohmann::json::array()},
@@ -281,7 +383,11 @@ class model_list {
                 if (model_type == "whisper-v3") continue;
                 else if (model_type == "embed-gemma") continue;
                 else if (model_type == "d3") continue;   // decision models answer /v1/systemone only
-                for (const auto& [size, model_info] : model_subset.items()) {
+                for (const auto& [size, catalog_entry] : model_subset.items()) {
+                    // the entry as get_model_info resolves it, so the listing
+                    // describes the source the loader will use
+                    const nlohmann::json model_info =
+                        this->resolve_source_impl(model_type + ":" + size, catalog_entry);
                     // id uses the same "type:size" convention; created uses current epoch seconds
                     nlohmann::json model_entry = {
                         {"id", model_type + ":" + size},
@@ -296,6 +402,7 @@ class model_list {
                             model_entry["device"] = device;
                         }
                     }
+                    render_openai_capabilities(capabilities_of(model_info, ctx_length), model_entry);
                     response["data"].push_back(model_entry);
                 }
             }
@@ -329,6 +436,44 @@ class model_list {
             return this->rectify_model_tag(entry->at("base_model").get<std::string>());
         }
 
+        /// \brief the folders of the shipped NPU models of one family
+        /// \param family details.family
+        /// \return the entries' "name" (the folder the weights and the xclbins are
+        ///         filed under), each once, local models left out
+        /// \note The NPU kernels are looked up under that name, so a model folder
+        ///       of another name borrows the kernels of one of these.
+        std::vector<std::string> npu_folders_of_family(const std::string& family) const {
+            std::vector<std::string> folders;
+            for (const auto& [model_type, subset] : this->config.at("models").items()) {
+                for (const auto& [size, info] : subset.items()) {
+                    if (info.value("local", false)) continue;
+                    if (info.value(flm::backend::kBackendKey, std::string()) != flm::backend::kFlmBackendId) continue;
+                    if (info.value("details", nlohmann::json::object()).value("family", std::string()) != family) continue;
+                    const std::string name = info.value("name", std::string());
+                    if (!name.empty() && std::find(folders.begin(), folders.end(), name) == folders.end()) {
+                        folders.push_back(name);
+                    }
+                }
+            }
+            return folders;
+        }
+
+        /// \brief name the xclbins folder an NPU model runs on
+        /// \param tag the tag of a model added with add_local_model
+        /// \param folder the folder under xclbins; the model's "xclbin_folder"
+        /// \throws std::runtime_error if the tag is not a local model
+        void set_local_xclbin_folder(const std::string& tag, const std::string& folder) {
+            const std::string rectified = this->rectify_model_tag(tag);
+            const auto colon = rectified.find(':');
+            auto& models = this->config["models"];
+            if (colon == std::string::npos || !models.contains(rectified.substr(0, colon)) ||
+                !models[rectified.substr(0, colon)].contains(rectified.substr(colon + 1)) ||
+                !models[rectified.substr(0, colon)][rectified.substr(colon + 1)].value("local", false)) {
+                throw std::runtime_error("not a local model: " + tag);
+            }
+            models[rectified.substr(0, colon)][rectified.substr(colon + 1)]["xclbin_folder"] = folder;
+        }
+
         /// \brief the tags that name this tag as their base
         /// \param tag the tag of the base model
         std::vector<std::string> get_dependants(const std::string& tag) const {
@@ -358,6 +503,54 @@ class model_list {
 
         bool is_model_supported(const std::string& tag) {
             return all_tags.find(tag) != all_tags.end();
+        }
+
+        /// \brief add one model that lives in a folder the user named
+        /// \param model_type the part of the tag before ':'
+        /// \param size the part of the tag after ':'
+        /// \param entry the catalog entry; "name" is the model folder's absolute
+        ///        path, which get_model_path hands back as it is
+        /// \throws std::runtime_error if the tag is taken, the entry is for
+        ///         another platform than this machine's, or this build cannot
+        ///         run the entry's family on its backend
+        /// \note The entry goes through the same checks a shipped entry does
+        ///       (the build links its backend, and a family has a provider for
+        ///       it) but is kept out of apply_support_filter, which has already
+        ///       run: running it twice would read the provider key it wrote the
+        ///       first time as a choice the entry made.
+        void add_local_model(const std::string& model_type, const std::string& size,
+                             nlohmann::json entry) {
+            const std::string tag = model_type + ":" + size;
+            auto& models = this->config["models"];
+            if (models.contains(model_type) && models[model_type].contains(size)) {
+                throw std::runtime_error("model tag already exists: " + tag);
+            }
+            const std::string family = entry.at("details").at("family").get<std::string>();
+            const std::string backend = entry.value(
+                flm::backend::kBackendKey, backend_for_family(model_type));
+            const std::string provider = entry.value(
+                flm::backend::kBackendProviderKey,
+                std::string(flm::backend::kBuiltinProviderId));
+            // An entry may name the platforms it is built for (supported_platforms);
+            // a shipped entry on the wrong silicon is dropped, a local one is refused.
+            if (!this->entry_supports(entry, tag)) {
+                throw std::runtime_error("this model folder is for another NPU than this machine's (" +
+                                         this->platform_ + ")");
+            }
+            entry.erase("supported_platforms");
+            if (!this->build_has(backend)) {
+                throw std::runtime_error("this build has no '" + backend +
+                                         "' backend (it links: " + this->backend_summary() + ")");
+            }
+            if (!this->backend_providers_.empty() &&
+                !this->build_has_provider(family, backend, provider)) {
+                throw std::runtime_error("this build has no '" + backend +
+                                         "' implementation for family '" + family + "'");
+            }
+            entry[flm::backend::kBackendKey] = backend;
+            entry[flm::backend::kBackendProviderKey] = provider;
+            models[model_type][size] = std::move(entry);
+            this->rebuild_tags();
         }
 
         /// \brief pin which source get_model_info resolves a tag to

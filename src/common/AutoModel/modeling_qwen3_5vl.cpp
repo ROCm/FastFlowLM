@@ -33,8 +33,8 @@ void Qwen3_5VL::load_model(std::string model_path, json model_info, int default_
     config.min_p = 0.0;
     config.temperature = 0.7;
     config.rep_penalty = 1.0;
-    config.freq_penalty = 1.0;
-    config.pre_penalty = 1.5f;
+    config.freq_penalty = 0.0f;
+    config.pre_penalty = 1.5f;  // Qwen model card: presence_penalty 1.5 (subtracted, 0 = neutral)
 
     this->set_sampler(config);
     for (size_t i = 0; i < PROFILER_TYPE_NUM; i++) {
@@ -601,6 +601,7 @@ std::string Qwen3_5VL::generate(chat_meta_info_t& meta_info, int length_limit, s
         this->token_history.push_back(think_start_id);
         this->profiler_list[DECODING_TIME].start();
         this->_force_token(meta_info, think_start_id);
+        if (this->backend_) this->backend_->skip_next_logits();
         this->lm_engine->forward(think_start_id);
         this->profiler_list[DECODING_TIME].stop(1);
         token_str = this->tokenizer->run_time_decoder(think_start_id);
@@ -623,18 +624,21 @@ std::string Qwen3_5VL::generate(chat_meta_info_t& meta_info, int length_limit, s
         this->token_history.push_back(think_start_id);
         // fed for the KV cache only, it never reaches the output
         this->_skip_insert_sample(meta_info);
+        if (this->backend_) this->backend_->skip_next_logits();
         this->lm_engine->forward(think_start_id);
         token_str = this->tokenizer->run_time_decoder(think_start_id);
 
         // \n\n
         this->token_history.push_back(271);
         this->profiler_list[DECODING_TIME].start();
+        if (this->backend_) this->backend_->skip_next_logits();
         this->lm_engine->forward(271);
         this->profiler_list[DECODING_TIME].stop(1);
         token_str = this->tokenizer->run_time_decoder(271);
         
         this->token_history.push_back(think_end_id);
         this->profiler_list[DECODING_TIME].start();
+        if (this->backend_) this->backend_->skip_next_logits();
         this->lm_engine->forward(think_end_id);
         this->profiler_list[DECODING_TIME].stop(1);
         token_str = this->tokenizer->run_time_decoder(think_end_id);

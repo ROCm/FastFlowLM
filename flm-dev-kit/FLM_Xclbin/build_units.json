@@ -335,6 +335,42 @@
         "xclbins-Hy_mem_30BA3B_prefill_overlay"
       ]
     },
+    "Inkling2/decode_layer": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Inkling2_decode_layer"
+      ]
+    },
+    "Inkling2/decode_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Inkling2_decode_switches"
+      ]
+    },
+    "Inkling2/lm_head": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Inkling2_lm_head"
+      ]
+    },
+    "Inkling2/prefill_attention": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Inkling2_prefill_attention"
+      ]
+    },
+    "Inkling2/prefill_moe": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Inkling2_prefill_moe"
+      ]
+    },
+    "Inkling2/switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Inkling2_switches"
+      ]
+    },
     "LiquidAI/conv1d": {
       "model_types": [],
       "artifacts": [
@@ -504,13 +540,33 @@
         "QWEN3_5_0_8B",
         "QWEN3_5_2B",
         "QWEN3_5_4B",
+        "QWEN3_5_4B_Q4K",
         "QWEN3_5_9B"
       ],
       "artifacts": [
         "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_0_8B",
         "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_2B",
         "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_4B",
+        "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_4B_Q4K",
         "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_9B"
+      ]
+    },
+    "Qwen3_5/prefill_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen3_5_prefill_switches"
+      ]
+    },
+    "Qwen3_5/decode_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen3_5_decode_switches"
+      ]
+    },
+    "Qwen3_5/vision_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen3_5_vision_switches"
       ]
     },
     "Qwen3_5/qwen3_5_decoding": {
@@ -801,6 +857,12 @@
         "xclbins-Whisper_whisper_lm_head_npu_bin"
       ]
     },
+    "bfp16_gemm": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-bfp16_gemm"
+      ]
+    },
     "conv1d": {
       "model_types": [],
       "artifacts": [
@@ -851,10 +913,22 @@
         "xclbins-dequant_mm_bfp16_rtm2_glu_512x512x512"
       ]
     },
+    "dequant_mm_mix_bfp16": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-dequant_mm_mix_bfp16"
+      ]
+    },
     "d3_switches": {
       "model_types": [],
       "artifacts": [
         "xclbins-d3_switches"
+      ]
+    },
+    "r2t2_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-r2t2_switches"
       ]
     },
     "generic_decoding_layer": {

@@ -128,7 +128,8 @@
         "hunyuan"
       ],
       "models": [
-        "hy-mt2-flash:1.8b"
+        "hy-mt2-flash:1.8b",
+        "hy-mt3-flash:1.8b"
       ],
       "uses": []
     },
@@ -138,6 +139,15 @@
       ],
       "models": [
         "hy-memory:30b-a3b"
+      ],
+      "uses": []
+    },
+    "inkling2_npu": {
+      "families": [
+        "inkling-2"
+      ],
+      "models": [
+        "inkling-2:mini"
       ],
       "uses": []
     },

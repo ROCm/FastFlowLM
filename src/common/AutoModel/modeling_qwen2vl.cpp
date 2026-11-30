@@ -24,7 +24,7 @@ void Qwen2VL::load_model(std::string model_path, json model_info, int default_co
     config.temperature = 0.6;
     config.top_p = 0.8;
     config.top_k = 10;
-    config.freq_penalty = 1.05;
+    config.freq_penalty = 0.0f;
     this->set_sampler(config);
     for (size_t i = 0; i < PROFILER_TYPE_NUM; i++) {
         this->profiler_list[i].reset();
@@ -165,6 +165,7 @@ bool Qwen2VL::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std
     } catch (const std::exception& e) {
         header_print_r("ERROR", std::string("Exception during chat template application: ") + e.what());
         meta_info.error_message = std::string("Applying the chat template failed: ") + e.what();
+        meta_info.error_code = 500;
         return false;
     }
     std::vector<int> tokens_init = this->tokenizer->encode(templated_text);

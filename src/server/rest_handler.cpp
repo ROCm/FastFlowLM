@@ -7,18 +7,28 @@
  *  \version 0.9.24
  */
 #include "rest_handler.hpp"
+#include "error_model.hpp"
 #include "http_guard.hpp"
 #include "wstream_buf.hpp"
 #include "streaming_ostream.hpp"
 #include "streaming_ostream_openai.hpp"
+#include "chat_core.hpp"
+#include "chat_logprobs.hpp"
+#include "protocol_openai_chat.hpp"
+#include "protocol_responses.hpp"
 #include "image/image_reader.hpp"
 #include "image/raw_rgb8.hpp"
 #include "base64.hpp"
+#include "chat/message_roles.hpp"
+#include "chat/active_tool_reasoning.hpp"
 #include "chat/positional_tool_results.hpp"
 #include "utils/log_privacy.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include "AutoModel/modeling_gpt_oss.hpp"
+#include "AutoModel/modeling_hy_memory.hpp"
+#include "AutoModel/modeling_inkling2.hpp"
 #include "AutoModel/modeling_minicpm_v.hpp"
 #include "AutoModel/modeling_qwen3_asr.hpp"
 #include "AutoModel/modeling_qwen3_5vl.hpp"
@@ -34,58 +44,104 @@
 #include "server.hpp"
 
 namespace {
+// A failure is a value (chat_error) until a route writes it in its protocol's shape.
+// The *Response functions below write the same values as OpenAI's error object.
+
+/// \brief A failure the model reported about this request
+chat_error model_error(const ModelRequestError& error) {
+    return {error.http_code(), flm::error_model::normalize_type(error.type(), error.http_code()),
+            error.what(), error.param(), error.session_cleared()};
+}
+
+/// \brief An exception on a chat route: the model's own error, a 400 client type/arg fault, or a 500
+/// \param stage where it was caught; see flm::error_model::exception_error
+chat_error staged_exception_error(const std::exception& error, flm::error_model::Stage stage) {
+    if (const auto* request_error = dynamic_cast<const ModelRequestError*>(&error))
+        return model_error(*request_error);
+    const auto ev = flm::error_model::exception_error(error, stage);
+    return {ev.status, ev.type, ev.message, ev.param, ev.session_cleared};
+}
+
+/// \brief An exception while the handler reads the request or anywhere in it
+chat_error exception_error(const std::exception& error) {
+    return staged_exception_error(error, flm::error_model::Stage::Request);
+}
+
+/// \brief An exception that escaped prefill, generation or finishing the reply: a JSON access
+///        error there comes from model files or output, not from the request, so it is a 500
+chat_error engine_exception_error(const std::exception& error) {
+    return staged_exception_error(error, flm::error_model::Stage::Engine);
+}
+
+/// \brief insert() returned false without being cancelled: the reason the model gave, if any
+chat_error prefill_failed_error(const chat_meta_info_t& meta_info) {
+    const auto ev = flm::error_model::prefill_error(meta_info.error_code, meta_info.error_message);
+    return {ev.status, ev.type, ev.message, ev.param, ev.session_cleared};
+}
+
+/// \brief A model name the catalog does not have: a 404, as OpenAI's
+chat_error unknown_model_error(const std::string& model) {
+    return {404, "invalid_request_error", "The model '" + model + "' does not exist. Please check with `flm list`.",
+            "model", std::nullopt};
+}
+
+/// \brief A known model, or the loaded one, cannot be used
+/// \note "model-faker" is what a request without "model" names while nothing is loaded: the request is at fault
+chat_error model_load_failed_error(const std::string& model, const std::string& refusal) {
+    if (model == "model-faker") {
+        return {400, "invalid_request_error", "No model is loaded; name one in 'model'.", "model", std::nullopt};
+    }
+    return {500, "server_error", refusal.empty() ? "Failed to load " + model + " model!" : refusal,
+            std::string(), std::nullopt};
+}
+
+/// \brief The engine's stop reason as the reason a chat turn ended
+chat_finish chat_finish_from(stop_reason_t reason) {
+    switch (reason) {
+        case EOT_DETECTED: return chat_finish::STOP;
+        case MAX_LENGTH_REACHED: return chat_finish::LENGTH;
+        case CANCEL_DETECTED: return chat_finish::CANCEL;
+        case TOOL_DETECTED: return chat_finish::TOOL_CALLS;
+        case ERROR_DETECTED: break;
+    }
+    return chat_finish::FAILED;
+}
+
 json ModelErrorResponse(const ModelRequestError& error) {
-    return {{"error", {{"message", error.what()},
-                       {"type", error.type()},
-                       {"code", error.http_code()},
-                       {"session_cleared", error.session_cleared()}}}};
+    return openai_error_json(model_error(error));
 }
 
+/// \brief Canonical error body for an exception escaping a handler; server.cpp formats it into the
+///        route's wire protocol (OpenAI on /v1/*, Ollama on /api/*, System One on /v1/systemone).
 json ExceptionResponse(const std::exception& error) {
-    if (const auto* model_error = dynamic_cast<const ModelRequestError*>(&error))
-        return ModelErrorResponse(*model_error);
-    return {{"error", error.what()}};
+    return openai_error_json(exception_error(error));
 }
 
-/// \brief The reply to an exception on a /v1 endpoint: an OpenAI error body whose code makes it an HTTP 500
-/// \note ExceptionResponse above keeps the Ollama shape ({"error": "..."}, no code, so HTTP 200)
-///       that the /api/* handlers send; only the /v1 handlers use this one.
-json OpenAIExceptionResponse(const std::exception& error) {
-    if (const auto* model_error = dynamic_cast<const ModelRequestError*>(&error))
-        return ModelErrorResponse(*model_error);
-    return {{"error", {{"message", error.what()},
-                       {"type", "server_error"},
-                       {"code", 500}}}};
+/// \brief ExceptionResponse for an exception that escaped prefill, generation or finishing the reply
+json EngineExceptionResponse(const std::exception& error) {
+    return openai_error_json(engine_exception_error(error));
 }
 
 /// \brief The reply when insert() returned false without being cancelled: the reason the model gave, if any
 json PrefillFailedResponse(const chat_meta_info_t& meta_info) {
-    const std::string message = meta_info.error_message.empty() ? "Prefill failed (see server log)" : meta_info.error_message;
-    return {{"error", {{"message", message},
-                       {"type", meta_info.error_code >= 500 ? "server_error" : "invalid_request_error"},
-                       {"code", meta_info.error_code}}}};
+    return openai_error_json(prefill_failed_error(meta_info));
 }
 
 /// \brief The reply to a model name the catalog does not have: a 404, as OpenAI's
 json UnknownModelResponse(const std::string& model) {
-    return {{"error", {{"message", "The model '" + model + "' does not exist. Please check with `flm list`."},
-                       {"type", "invalid_request_error"},
-                       {"param", "model"},
-                       {"code", 404}}}};
+    return openai_error_json(unknown_model_error(model));
 }
 
 /// \brief The reply when a known model, or the loaded one, cannot be used
-/// \note "model-faker" is what a request without "model" names while nothing is loaded: the request is at fault
 json ModelLoadFailedResponse(const std::string& model, const std::string& refusal) {
-    if (model == "model-faker") {
-        return {{"error", {{"message", "No model is loaded; name one in 'model'."},
-                           {"type", "invalid_request_error"},
-                           {"param", "model"},
-                           {"code", 400}}}};
-    }
-    return {{"error", {{"message", refusal.empty() ? "Failed to load " + model + " model!" : refusal},
-                       {"type", "server_error"},
-                       {"code", 500}}}};
+    return openai_error_json(model_load_failed_error(model, refusal));
+}
+
+// Keep Ollama's string-valued error body while setting the HTTP status.
+json OllamaErrorResponse(const json& response) {
+    const auto& error = response.at("error");
+    return {{"__http_status", error.at("code")},
+            {"__http_body", {{"error", error.at("message")}}}};
 }
 
 /// \brief One line per finished request in the server log, streamed or not, whatever the client asked for
@@ -121,111 +177,6 @@ template <typename T>
 T value_or(const json& request, const char* key, T fallback) {
     return has_value(request, key) ? request.at(key).get<T>() : fallback;
 }
-}
-
-///@brief Normalize messages by merging consecutive user messages (like Ollama does)
-///@param messages the original messages
-///@return normalized messages with consecutive user messages merged
-static json normalize_messages(json messages, std::vector<size_t>* original_indices = nullptr) {
-    if (messages.empty()) return messages;
-
-    json normalized = nlohmann::ordered_json::array();
-
-    for (size_t i = 0; i < messages.size(); i++) {
-        if (original_indices) original_indices->push_back(i);
-        auto current_msg = messages[i];
-        std::string role = current_msg.value("role", "");
-
-        if (role == "user") {
-            json merged_content_array = json::array();
-
-            // Merge all consecutive user messages into array format
-            while (i < messages.size() && messages[i].value("role", "") == "user") {
-                if (messages[i].contains("content")) {
-                    if (messages[i]["content"].is_array()) {
-                        for (auto& item : messages[i]["content"]) {
-                            merged_content_array.push_back(item);
-                        }
-                    }
-                    else if (messages[i]["content"].is_string()) {
-                        std::string text = messages[i]["content"].get<std::string>();
-                        if (!text.empty()) {
-                            nlohmann::ordered_json text_item;
-                            text_item["type"] = "text";
-                            text_item["text"] = text;
-                            merged_content_array.push_back(text_item);
-                        }
-                    }
-                }
-                if (i + 1 < messages.size() && messages[i + 1].value("role", "") == "user") i++;
-                else break;
-            }
-
-            current_msg["content"] = merged_content_array;
-        }
-        else if (role == "system") {
-            json merged_content_array = json::array();
-
-            // Merge all consecutive system messages into array format
-            while (i < messages.size() && messages[i].value("role", "") == "system") {
-                if (messages[i].contains("content")) {
-                    if (messages[i]["content"].is_array()) {
-                        for (auto& item : messages[i]["content"]) {
-                            merged_content_array.push_back(item);
-                        }
-                    }
-                    else if (messages[i]["content"].is_string()) {
-                        std::string text = messages[i]["content"].get<std::string>();
-                        if (!text.empty()) {
-                            json text_item;
-                            text_item["type"] = "text";
-                            text_item["text"] = text;
-                            merged_content_array.push_back(text_item);
-                        }
-                    }
-                }
-                if (i + 1 < messages.size() && messages[i + 1].value("role", "") == "system") i++;
-                else break;
-            }
-
-            current_msg["content"] = merged_content_array;
-        }
-        else if (role == "assistant") {
-            // Strip prior assistant "thinking" / reasoning fields so they are not
-            // fed back into the model on subsequent turns.
-            if (current_msg.contains("thinking")) {
-                current_msg.erase("thinking");
-            }
-            if (current_msg.contains("reasoning")) {
-                current_msg.erase("reasoning");
-            }
-            if (current_msg.contains("reasoning_content")) {
-                current_msg.erase("reasoning_content");
-            }
-            // Also strip <think>...</think> blocks from string content if present.
-            // if (current_msg.contains("content") && current_msg["content"].is_string()) {
-            //     std::string text = current_msg["content"].get<std::string>();
-            //     size_t start = text.find("<think>");
-            //     while (start != std::string::npos) {
-            //         size_t end = text.find("</think>", start);
-            //         if (end == std::string::npos) {
-            //             text.erase(start);
-            //             break;
-            //         }
-            //         text.erase(start, (end + std::string("</think>").size()) - start);
-            //         start = text.find("<think>");
-            //     }
-            //     // Trim leading whitespace/newlines left after removal.
-            //     size_t first = text.find_first_not_of(" \t\r\n");
-            //     if (first == std::string::npos) text.clear();
-            //     else if (first > 0) text.erase(0, first);
-            //     current_msg["content"] = text;
-            // }
-        }
-        normalized.push_back(current_msg);
-    }
-
-    return normalized;
 }
 
 static bool starts_with_ci(const std::string& s, const char* prefix) {
@@ -702,6 +653,7 @@ RestHandler::RestHandler(model_list& models, ModelDownloader& downloader, progra
     default_model_tag = supported_models.rectify_model_tag(default_model_tag);
     const bool embedding_only = supported_models.is_model_supported(default_model_tag) &&
         is_embedding_model(supported_models.get_model_info(default_model_tag).second);
+    embeddings_enabled = args.embed || embedding_only;
     if (embedding_only) ensure_embed_model_loaded(default_model_tag);
     // Initialize chat bot with default model
 #ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
@@ -744,16 +696,8 @@ RestHandler::~RestHandler() = default;
 ///@param model_tag the model tag
 bool RestHandler::ensure_model_loaded(const std::string& model_tag,
                                       const std::string& request_backend, std::string* refusal) {
-    // Refuse a name the catalog does not have before anything resolves it;
-    // an unknown name used to load a substitute model (and on dev04 could
-    // end the process). Checked after rectify_model_tag, as get_model_info
-    // does, so "Ollama/<tag>" and bare family names still resolve.
-    // "model-faker" means no model was chosen.
-    if (model_tag != "model-faker" &&
-        !supported_models.is_model_supported(
-            supported_models.rectify_model_tag(model_tag))) {
-        header_print_r("ERROR", "Model tag '" << model_tag
-            << "' is not supported. Please check with `flm list`.");
+    if (auto error = generation_model_error(model_tag)) {
+        header_print("ERROR", (*error)["error"]["message"].get<std::string>());
         return false;
     }
 
@@ -794,7 +738,7 @@ bool RestHandler::ensure_model_loaded(const std::string& model_tag,
         }
         auto_chat_engine.reset();
         prompt_cache.reset();
-        auto engine = flm::frontend::FrontendRegistry::instance().create(plan.family, device);
+        auto engine = flm::frontend::FrontendRegistry::instance().create(plan.family, device, plan.info.value("frontend_provider", ""));
         engine->set_server_mode(true);
         engine->configure_parameter("img_pre_resize", img_pre_resize);
         engine->set_prefix_limits(prefix_cache_mb, prefix_slots, prefix_min_gain);
@@ -805,6 +749,9 @@ bool RestHandler::ensure_model_loaded(const std::string& model_tag,
         prefill_chunk_len = chunk;
         positional_tool_results = plan.info.value("positional_tool_results", false)
             && engine->backend_id() == flm::backend::kOgaHipepBackendId;
+        // The history rule is verified for this package, frontend and backend together.
+        active_tool_reasoning = plan.info.value("active_tool_reasoning", false)
+            && dynamic_cast<Qwen3_5VL*>(engine.get()) && engine->backend_id() == flm::backend::kOgaHipepBackendId;
         {
             std::lock_guard lock(model_info_mutex);
             loaded_backend = engine->backend_id();
@@ -822,13 +769,18 @@ bool RestHandler::ensure_model_loaded(const std::string& model_tag,
     return false;
 }
 
-///@brief Whether ensure_model_loaded's gate would admit the model tag
-///@note The same tolerant form as that gate, so a handler can answer a name the
-///      catalog does not have with a 404 instead of a failed load.
-///@param model_tag the model tag
-bool RestHandler::is_known_model(const std::string& model_tag) {
-    return model_tag == "model-faker" ||
-           supported_models.is_model_supported(supported_models.rectify_model_tag(model_tag));
+// Validate selection before loading can release the current engine. A known
+// embedding tag is a wrong-kind request (400), not an unknown model (404).
+std::optional<json> RestHandler::generation_model_error(const std::string& model_tag) {
+    if (model_tag == "model-faker") return std::nullopt;
+    const auto tag = supported_models.rectify_model_tag(model_tag);
+    if (!supported_models.is_model_supported(tag)) return UnknownModelResponse(model_tag);
+    if (is_embedding_model(supported_models.get_model_info(tag).second)) {
+        return json{{"error", {{"message", "Model '" + tag + "' is an embedding model, not a generation model."},
+                               {"type", "invalid_request_error"},
+                               {"param", "model"}, {"code", 400}}}};
+    }
+    return std::nullopt;
 }
 
 ///@brief Ensure the asr model is loaded
@@ -968,7 +920,8 @@ void RestHandler::handle_systemone(const std::string& raw_body,
 ///@param options the options JSON object
 ///@param request the request JSON object
 void RestHandler::configure_chat_engine_parameters(const json& options, const json& request,
-                                                   std::optional<bool> nested_think) {
+                                                   std::optional<bool> nested_think,
+                                                   const std::optional<std::string>& reasoning_effort) {
     auto_chat_engine->restore_request_settings();
     if (has_value(request, "temperature")) {
         float temperature = request["temperature"];
@@ -1002,9 +955,11 @@ void RestHandler::configure_chat_engine_parameters(const json& options, const js
         bool enable_thinking = request["think"];
         auto_chat_engine->configure_parameter("enable_think", enable_thinking);
     }
-    if (has_value(request, "reasoning_effort")) {
-        std::string reasoning_effort = request["reasoning_effort"];
-        auto_chat_engine->configure_parameter("reasoning_effort", reasoning_effort);
+    if (reasoning_effort.has_value()) {
+        auto_chat_engine->configure_parameter("reasoning_effort", *reasoning_effort);
+    } else if (has_value(request, "reasoning_effort")) {
+        std::string effort = request["reasoning_effort"];
+        auto_chat_engine->configure_parameter("reasoning_effort", effort);
     }
     // chat_template_kwargs.enable_thinking, already checked against the two above
     if (nested_think.has_value()) {
@@ -1019,67 +974,6 @@ void RestHandler::configure_chat_engine_parameters(const json& options, const js
         int image_max_tokens = request["image-max-tokens"];
         auto_chat_engine->configure_parameter("image_max_tokens", image_max_tokens);
     }
-}
-
-json RestHandler::build_nstream_response(const std::string& response_text, chat_meta_info_t& meta_info,
-                                         const chat_parse_options& parse_options,
-                                         chat_logprobs_aligner* logprobs) {
-    const chat_format_spec& spec = auto_chat_engine->get_chat_format();
-    chat_msg parsed = chat_parse(spec,
-                                 chat_format_prefill(spec, meta_info.prompt_tail, meta_info.continue_final_message,
-                                                     parse_options.parse_tool_calls) + response_text,
-                                 false, parse_options);
-
-    json message;
-    message["role"] = "assistant";
-    if (!parsed.reasoning.empty()) {
-        message["reasoning_content"] = parsed.reasoning;
-    }
-
-    const bool is_tool_call = !parsed.tool_calls.empty();
-    if (is_tool_call) {
-        json tool_calls_json = json::array();
-        for (size_t i = 0; i < parsed.tool_calls.size(); i++) {
-            tool_calls_json.push_back({
-                {"index", i},
-                {"id", chat_new_tool_call_id()},
-                {"type", "function"},
-                {"function", {
-                    {"name", parsed.tool_calls[i].name},
-                    {"arguments", parsed.tool_calls[i].arguments}
-                }}
-            });
-        }
-        message["tool_calls"] = tool_calls_json;
-        // OpenAI sends null rather than "" when the turn is only tool calls
-        message["content"] = parsed.content.empty() ? json(nullptr) : json(parsed.content);
-    }
-    else {
-        message["content"] = parsed.content;
-    }
-
-    // Follow meta_info for the finish reason, same as the streaming path.
-    // A tool call is only visible after parsing the generated text, so promote
-    // the stop reason here; every other case (length, cancel, error) is already
-    // carried by meta_info and takes precedence, since a truncated or aborted
-    // generation must not be reported to the client as a complete tool call.
-    if (is_tool_call && meta_info.stop_reason == stop_reason_t::EOT_DETECTED) {
-        meta_info.stop_reason = stop_reason_t::TOOL_DETECTED;
-    }
-    // Only the content's tokens: reasoning and tool calls have no logprobs
-    json choice_logprobs = nullptr;
-    if (logprobs != nullptr) {
-        choice_logprobs = {{"content", logprobs->take_content(parsed.content)}, {"refusal", nullptr}};
-    }
-    // Construct the final choice object
-    return json::array({
-        {
-            {"index", 0},
-            {"message", message},
-            {"logprobs", choice_logprobs},
-            {"finish_reason", stop_reason_to_string(meta_info.stop_reason)}
-        }
-    });
 }
 
 ///@brief Handle the show request
@@ -1120,8 +1014,7 @@ void RestHandler::handle_show(const json& request,
         send_response(info);
     }
     catch (const std::exception& e) {
-        json error_response = { {"error", e.what()} };
-        send_response(error_response);
+        send_response(ExceptionResponse(e));
     }
 }
 
@@ -1147,10 +1040,13 @@ void RestHandler::handle_generate(const json& request,
         int length_limit = request.value("max_tokens", 4096);
         auto load_start_time = time_utils::now();
         // TODO: Use Another Check Function avoid loading again
+        if (auto error = generation_model_error(model)) {
+            send_response(OllamaErrorResponse(*error));
+            return;
+        }
         std::string refusal;
         if (!ensure_model_loaded(model, request_backend, &refusal)) {
-            json error_response = {{"error", refusal.empty() ? "Failed to load " + model + " model!" : refusal}};
-            send_response(error_response);
+            send_response(OllamaErrorResponse(ModelLoadFailedResponse(model, refusal)));
             return;
         }
         auto load_end_time = time_utils::now();
@@ -1184,7 +1080,7 @@ void RestHandler::handle_generate(const json& request,
                     return;
                 }
             } catch (const std::exception& e) {
-                json error_response = ExceptionResponse(e);
+                json error_response = EngineExceptionResponse(e);
                 send_response(error_response);
                 this->auto_chat_engine->clear_context();
                 return;
@@ -1192,7 +1088,7 @@ void RestHandler::handle_generate(const json& request,
             try {
                 auto_chat_engine->generate(meta_info, length_limit, ostream, [&] { return cancellation_token && cancellation_token->cancelled(); });
             } catch (const std::exception& e) {
-                json error_response = ExceptionResponse(e);
+                json error_response = EngineExceptionResponse(e);
                 send_response(error_response);
                 this->auto_chat_engine->clear_context();
                 return;
@@ -1218,7 +1114,7 @@ void RestHandler::handle_generate(const json& request,
                     return;
                 }
             } catch (const std::exception& e) {
-                json error_response = ExceptionResponse(e);
+                json error_response = EngineExceptionResponse(e);
                 send_response(error_response);
                 this->auto_chat_engine->clear_context();
                 return;
@@ -1226,7 +1122,7 @@ void RestHandler::handle_generate(const json& request,
             try {
                 auto_chat_engine->generate(meta_info, length_limit, ostream, [&] { return cancellation_token && cancellation_token->cancelled(); });
             } catch (const std::exception& e) {
-                json error_response = ExceptionResponse(e);
+                json error_response = EngineExceptionResponse(e);
                 send_response(error_response);
                 this->auto_chat_engine->clear_context();
                 return;
@@ -1277,10 +1173,13 @@ void RestHandler::handle_chat(const json& request,
         int length_limit = options.value("num_predict", 4096);
 
         auto load_start_time = time_utils::now();
+        if (auto error = generation_model_error(model)) {
+            send_response(OllamaErrorResponse(*error));
+            return;
+        }
         std::string refusal;
         if (!ensure_model_loaded(model, request_backend, &refusal)) {
-            json error_response = {{"error", refusal.empty() ? "Failed to load " + model + " model!" : refusal}};
-            send_response(error_response);
+            send_response(OllamaErrorResponse(ModelLoadFailedResponse(model, refusal)));
             return;
         }
         auto load_end_time = time_utils::now();
@@ -1315,7 +1214,7 @@ void RestHandler::handle_chat(const json& request,
                     return;
                 }
             } catch (const std::exception& e) {
-                json error_response = ExceptionResponse(e);
+                json error_response = EngineExceptionResponse(e);
                 send_response(error_response);
                 this->auto_chat_engine->clear_context();
                 return;
@@ -1324,7 +1223,7 @@ void RestHandler::handle_chat(const json& request,
                 auto_chat_engine->generate(meta_info, length_limit, ostream,
                     [&] { return cancellation_token && cancellation_token->cancelled(); });
             } catch (const std::exception& e) {
-                json error_response = ExceptionResponse(e);
+                json error_response = EngineExceptionResponse(e);
                 send_response(error_response);
                 this->auto_chat_engine->clear_context();
                 return;
@@ -1349,7 +1248,7 @@ void RestHandler::handle_chat(const json& request,
                     meta_info, uniformed_input, length_limit, nstream,
                     [&] { return cancellation_token && cancellation_token->cancelled(); });
             } catch (const std::exception& e) {
-                json error_response = ExceptionResponse(e);
+                json error_response = EngineExceptionResponse(e);
                 send_response(error_response);
                 this->auto_chat_engine->clear_context();
                 return;
@@ -1400,8 +1299,7 @@ void RestHandler::handle_models(const json& request,
         json models = supported_models.get_all_models_ollama();
         send_response(models);
     } catch (const std::exception& e) {
-        json error_response = ExceptionResponse(e);
-        send_response(error_response);
+        send_response(flm::error_model::make_error(500, e.what()));
     }
 }
 
@@ -1426,11 +1324,10 @@ void RestHandler::handle_models_openai(const json& request,
     std::function<void(const json&)> send_response,
     StreamResponseCallback send_streaming_response) {
     try {
-        send_response(supported_models.get_all_models_openai());
+        send_response(supported_models.get_all_models_openai(this->ctx_length));
     }
     catch (const std::exception& e) {
-        json error_response = { {"error", e.what()} };
-        send_response(error_response);
+        send_response(flm::error_model::make_error(500, e.what()));
     }
 }
 
@@ -1570,10 +1467,70 @@ void RestHandler::handle_openai_chat_completion(const json& request,
                                                std::function<void(const json&)> send_response,
                                                StreamResponseCallback send_streaming_response,
                                                std::shared_ptr<CancellationToken> cancellation_token) {
+    openai_chat_sink sink(send_response, send_streaming_response, stream_include_usage(request));
+    run_chat_turn(request, sink, cancellation_token);
+}
+
+/// \brief Validate and resolve `reasoning_effort` for a Chat Completions request.
+/// \note Inkling-2 accepts all seven OpenAI levels verbatim plus numeric strings in [0, 0.99];
+///       gpt-oss rejects "none"; Hy-Memory also takes its own "no_think"; every other model
+///       receives the four canonical FLM levels.
+static bool resolve_chat_reasoning_effort(const json& request, bool is_inkling, bool is_gpt_oss,
+                                          bool is_hy_memory, std::optional<std::string>& resolved_effort,
+                                          std::string& error) {
+    resolved_effort.reset();
+    std::optional<std::string> canonical;
+    if (!chat_reasoning_effort_from_openai(request, canonical, error, is_hy_memory)) {
+        const auto it = request.find("reasoning_effort");
+        if (is_inkling && it != request.end() && it->is_string() && Inkling2::valid_effort(it->get<std::string>())) {
+            resolved_effort = it->get<std::string>();
+            return true;
+        }
+        return false;
+    }
+    if (!canonical.has_value()) {
+        return true;
+    }
+    if (is_inkling) {
+        resolved_effort = request.at("reasoning_effort").get<std::string>();
+        return true;
+    }
+    if (is_gpt_oss && *canonical == "none") {
+        error = "reasoning_effort \"none\" is not supported by gpt-oss (use \"low\", \"medium\", or \"high\")";
+        return false;
+    }
+    resolved_effort = std::move(canonical);
+    return true;
+}
+
+void RestHandler::handle_openai_responses(const json& request,
+                                         std::function<void(const json&)> send_response,
+                                         StreamResponseCallback send_streaming_response,
+                                         std::shared_ptr<CancellationToken> cancellation_token) {
+    flm::responses::sink sink(request, std::move(send_response), std::move(send_streaming_response));
+    try {
+        run_chat_turn(flm::responses::to_chat_request(request), sink, cancellation_token);
+    } catch (const flm::responses::request_error& e) {
+        sink.on_error({400, "invalid_request_error", e.what(), e.param, std::nullopt});
+    }
+}
+
+///@brief Run one chat turn and report it to a sink
+///@note The one place a chat request is validated, the model loaded and configured, the prompt
+///      inserted and the answer generated. What the client gets, and in which protocol's shape,
+///      is the sink's: this function names no response field.
+///@param request the request, in the Chat Completions shape
+///@param sink receives the turn: its start, its deltas when streamed, its end, or an error
+///@param cancellation_token set when the client goes away
+void RestHandler::run_chat_turn(const json& request, chat_sink& sink,
+                                std::shared_ptr<CancellationToken> cancellation_token) {
+    auto bad_request = [&sink](const std::string& message, const std::string& param = std::string()) {
+        sink.on_error({400, "invalid_request_error", message, param, std::nullopt});
+    };
     try {
         // Extract OpenAI-style parameters
-        if (!has_value(request, "messages") || !request.at("messages").is_array()) {
-            send_response({{"error", {{"message", "'messages' is required and must be an array"}, {"type", "invalid_request_error"}, {"code", 400}}}});
+        if (!has_value(request, "messages") || !request.at("messages").is_array() || request.at("messages").empty()) {
+            bad_request("'messages' is required and must be a non-empty array", "messages");
             return;
         }
         json current_messages = request.at("messages");
@@ -1588,7 +1545,7 @@ void RestHandler::handle_openai_chat_completion(const json& request,
         chat_constraint_request constraint_request;
         std::string request_error;
         if (!chat_constraint_request_from_openai(request, tools, constraint_request, request_error)) {
-            send_response({{"error", {{"message", request_error}, {"type", "invalid_request_error"}, {"code", 400}}}});
+            bad_request(request_error);
             return;
         }
         if (constraint_request.tool_choice == chat_tool_choice::NONE) {
@@ -1598,39 +1555,74 @@ void RestHandler::handle_openai_chat_completion(const json& request,
         }
         int logprobs_top_n = -1;
         if (!logprobs_request_from_openai(request, logprobs_top_n, request_error)) {
-            send_response({{"error", {{"message", request_error}, {"type", "invalid_request_error"}, {"code", 400}}}});
+            bad_request(request_error);
             return;
         }
         openai_sampling_request sampling;
         if (!sampling_request_from_openai(request, sampling, request_error)) {
-            send_response({{"error", {{"message", request_error}, {"type", "invalid_request_error"}, {"code", 400}}}});
+            bad_request(request_error);
             return;
         }
         bool continue_final = false;
         if (!continue_request_from_openai(request, current_messages, constraint_request, continue_final, request_error)) {
-            send_response({{"error", {{"message", request_error}, {"type", "invalid_request_error"}, {"code", 400}}}});
+            bad_request(request_error);
+            return;
+        }
+        if (auto error = generation_model_error(model)) {
+            const auto& body = error->at("error");
+            sink.on_error({body.at("code").get<int>(), body.at("type").get<std::string>(),
+                           body.at("message").get<std::string>(), body.value("param", std::string()),
+                           std::nullopt});
+            return;
+        }
+        // Validate reasoning_effort against the selected catalog family before loading can
+        // download a model or unload the currently loaded engine.
+        bool pre_is_inkling = false;
+        bool pre_is_gpt_oss = false;
+        bool pre_is_hy_memory = false;
+        if (model == "model-faker") {
+            pre_is_inkling = dynamic_cast<Inkling2*>(auto_chat_engine.get()) != nullptr;
+            pre_is_gpt_oss = dynamic_cast<GPT_OSS*>(auto_chat_engine.get()) != nullptr;
+            pre_is_hy_memory = dynamic_cast<HyMemory*>(auto_chat_engine.get()) != nullptr;
+        } else {
+            const auto info = supported_models.get_model_info(supported_models.rectify_model_tag(model)).second;
+            const std::string family = info.contains("details") && info["details"].is_object()
+                ? info["details"].value("family", std::string()) : std::string();
+            pre_is_inkling = (family == "inkling-2");
+            pre_is_gpt_oss = (family == "gpt-oss");
+            pre_is_hy_memory = (family == "hy-memory");
+        }
+        std::optional<std::string> resolved_effort;
+        std::string effort_error;
+        if (!resolve_chat_reasoning_effort(request, pre_is_inkling, pre_is_gpt_oss, pre_is_hy_memory, resolved_effort,
+                                           effort_error)) {
+            bad_request(effort_error, "reasoning_effort");
             return;
         }
 
-        if (!is_known_model(model)) {
-            send_response(UnknownModelResponse(model));
-            return;
-        }
         auto load_start_time = time_utils::now();
         std::string refusal;
         if (!ensure_model_loaded(model, request_backend, &refusal)) {
-            send_response(ModelLoadFailedResponse(model, refusal));
+            sink.on_error(model_load_failed_error(model, refusal));
             return;
         }
         auto load_end_time = time_utils::now();
         if (logprobs_top_n >= 0 && !auto_chat_engine->supports_logprobs()) {
-            send_response({{"error", {{"message", "logprobs is not supported by " + model},
-                                      {"type", "invalid_request_error"}, {"code", 400}}}});
+            bad_request("logprobs is not supported by " + model);
             return;
         }
         if (continue_final && (auto_chat_engine->single_turn || !auto_chat_engine->supports_continue_final_message())) {
-            send_response({{"error", {{"message", "continue_final_message is not supported by " + model},
-                                      {"type", "invalid_request_error"}, {"code", 400}}}});
+            bad_request("continue_final_message is not supported by " + model);
+            return;
+        }
+
+        // Recheck against the loaded frontend in case a pull changed the selected catalog entry.
+        const bool is_inkling = dynamic_cast<Inkling2*>(auto_chat_engine.get()) != nullptr;
+        const bool is_gpt_oss = dynamic_cast<GPT_OSS*>(auto_chat_engine.get()) != nullptr;
+        const bool is_hy_memory = dynamic_cast<HyMemory*>(auto_chat_engine.get()) != nullptr;
+        if (!resolve_chat_reasoning_effort(request, is_inkling, is_gpt_oss, is_hy_memory, resolved_effort,
+                                           effort_error)) {
+            bad_request(effort_error, "reasoning_effort");
             return;
         }
 
@@ -1639,7 +1631,7 @@ void RestHandler::handle_openai_chat_completion(const json& request,
         std::optional<bool> nested_think;
         if (dynamic_cast<Qwen3_5VL*>(auto_chat_engine.get()) != nullptr) {
             if (!chat_thinking_override_from_openai(request, nested_think, request_error)) {
-                send_response({{"error", {{"message", request_error}, {"type", "invalid_request_error"}, {"code", 400}}}});
+                bad_request(request_error);
                 return;
             }
             if (nested_think.has_value() && !*nested_think) {
@@ -1647,11 +1639,17 @@ void RestHandler::handle_openai_chat_completion(const json& request,
             }
         }
 
-        configure_chat_engine_parameters(options, request, nested_think);
+        configure_chat_engine_parameters(options, request, nested_think, resolved_effort);
         apply_sampling_request(*auto_chat_engine, sampling);
 
         std::vector<size_t> original_indices;
-        current_messages = normalize_messages(current_messages, positional_tool_results ? &original_indices : nullptr);
+        try {
+            current_messages = flm::chat::normalize_messages(current_messages, auto_chat_engine->message_roles(),
+                                                              (positional_tool_results || active_tool_reasoning) ? &original_indices : nullptr);
+        } catch (const flm::chat::message_error& e) {
+            bad_request(e.what());
+            return;
+        }
         std::vector<std::shared_ptr<const raw_rgb8_batch_t>> raw_rgb8;
         {
             // raw RGB8 frames only go to MiniCPM-V; any other model gets a clear 400 rather than a dropped image
@@ -1659,21 +1657,27 @@ void RestHandler::handle_openai_chat_completion(const json& request,
             std::string raw_error;
             current_messages = normalize_template(current_messages, takes_raw ? &raw_rgb8 : nullptr, &raw_error, this->raw_rgb8_limits);
             if (!raw_error.empty()) {
-                send_response({{"error", {{"message", raw_error}, {"type", "invalid_request_error"}, {"code", 400}}}});
+                bad_request(raw_error);
                 return;
             }
         }
+        if (current_messages.empty()) {
+            bad_request("'messages' must contain at least one non-empty message", "messages");
+            return;
+        }
+        if (active_tool_reasoning) {
+            flm::chat::apply_active_tool_reasoning(current_messages, request.at("messages"), original_indices);
+        }
         if (positional_tool_results) {
             if (auto error = flm::chat::order_parallel_tool_results(current_messages, original_indices)) {
-                send_response({{"error", {{"message", error->message}, {"param", error->param},
-                                          {"type", "invalid_request_error"}, {"code", 400}}}});
+                bad_request(error->message, error->param);
                 return;
             }
         }
         if (continue_final) {
             request_error = continue_final_message_error(current_messages);
             if (!request_error.empty()) {
-                send_response({{"error", {{"message", request_error}, {"type", "invalid_request_error"}, {"code", 400}}}});
+                bad_request(request_error);
                 return;
             }
         }
@@ -1694,8 +1698,7 @@ void RestHandler::handle_openai_chat_completion(const json& request,
             }
             if (has_assistant_msg) {
                 header_print("Warning", "Single-turn model received multi-turn request (assistant messages detected). Rejecting.");
-                send_response({{"error", {{"message", "This model only supports single-turn requests. Multi-turn conversation history (assistant messages) is not allowed."},
-                                          {"type", "invalid_request_error"}, {"code", 400}}}});
+                bad_request("This model only supports single-turn requests. Multi-turn conversation history (assistant messages) is not allowed.");
                 return;
             }
         }
@@ -1761,7 +1764,7 @@ void RestHandler::handle_openai_chat_completion(const json& request,
             meta_info.constraint = auto_chat_engine->make_constraint(constraint_request);
         } catch (const std::invalid_argument& e) {
             // the request asks for something this model's format cannot do, or a bad schema
-            send_response({{"error", {{"message", e.what()}, {"type", "invalid_request_error"}, {"code", 400}}}});
+            bad_request(e.what());
             return;
         }
         // tool markup is only a tool call when the request offered tools
@@ -1771,28 +1774,47 @@ void RestHandler::handle_openai_chat_completion(const json& request,
         parse_options.keep_whitespace = continue_final;
         // a model that reasons first reads the continued message as its reasoning
         parse_options.reasoning_may_close = continue_final && auto_chat_engine->thinking_enabled();
+
+        const chat_format_spec& spec = auto_chat_engine->get_chat_format();
+        // where the output starts, once insert() has left the prompt's tail in meta_info
+        auto output_prefill = [&] {
+            return chat_format_prefill(spec, meta_info.prompt_tail, meta_info.continue_final_message,
+                                       parse_options.parse_tool_calls);
+        };
+        // the end of the turn as the sink is told it; reads the engine, so call it when the turn is over
+        auto turn_end = [&](const chat_msg& message, bool generated) {
+            // Follow meta_info for the finish reason. A tool call is only visible after
+            // parsing the generated text, so promote the stop reason here, and only on an
+            // otherwise clean stop: every other case (length, cancel, error) takes
+            // precedence, since a truncated or aborted generation must not be reported
+            // to the client as a complete tool call.
+            if (!message.tool_calls.empty() && meta_info.stop_reason == stop_reason_t::EOT_DETECTED) {
+                meta_info.stop_reason = stop_reason_t::TOOL_DETECTED;
+            }
+            chat_turn_end end;
+            end.finish = chat_finish_from(meta_info.stop_reason);
+            end.generated = generated;
+            end.message = &message;
+            end.prompt_tokens = meta_info.prompt_tokens;
+            end.cached_prompt_tokens = meta_info.cached_prompt_tokens;
+            end.generated_tokens = meta_info.generated_tokens;
+            end.load_duration = meta_info.load_duration;
+            end.prefill_duration = meta_info.prefill_duration;
+            end.decoding_duration = meta_info.decoding_duration;
+            if (generated || stream) {
+                // a turn cancelled before it began reports its usage only on a stream
+                end.context_tokens = this->auto_chat_engine->get_current_context_length();
+                end.context_capacity = this->auto_chat_engine->get_max_length();
+            }
+            end.prefix_cache = meta_info.prefix_cache.valid ? &meta_info.prefix_cache : nullptr;
+            return end;
+        };
         if (stream){
-            // Create a wrapper callback that passes the pre-formatted SSE string directly
             cancellation_token->reset();
-            bool stream_started = false;
-            auto openai_stream_callback = [&send_streaming_response, &stream_started](const std::string& data, bool is_final) {
-                stream_started = true;
-                json data_json = data;
-                send_streaming_response(data_json, is_final);
-                };
-            streaming_ostream_openai_chat ostream(model, auto_chat_engine.get(), openai_stream_callback, parse_options,
-                                                  stream_include_usage(request));  // streaming in chat completion format
-            // Once a chunk is out the headers are sent, so an error can only go
-            // out as one more event, and the stream still has to be ended or the
-            // client waits on it until its own timeout
-            auto send_stream_error = [&](const json& error_response) {
-                if (stream_started) {
-                    send_streaming_response(json("data: " + error_response.dump() + "\n\n"), false);
-                    send_streaming_response(json("data: [DONE]\n\n"), true);
-                } else {
-                    send_response(error_response);
-                }
-                };
+            sink.on_begin({model, true});
+            // declared first, so it outlives the stream whose flush hook reads it
+            std::unique_ptr<chat_logprobs_aligner> logprobs;
+            chat_turn_ostream ostream(spec, parse_options, sink);  // parses the text, the sink gets the deltas
 
             header_print("FLM", "Start prefill...");
             try {
@@ -1801,33 +1823,52 @@ void RestHandler::handle_openai_chat_completion(const json& request,
                     if (meta_info.stop_reason == CANCEL_DETECTED || cancellation_token->cancelled()) {
                         meta_info.stop_reason = CANCEL_DETECTED;
                         header_print("❌ ", "Prefill Cancelled!");
-                        ostream.finalize(meta_info);
+                        sink.on_end(turn_end(ostream.finish(), false));
                         this->auto_chat_engine->clear_context();
                         this->prompt_cache.reset();
                         return;
                     }
 
-                    send_stream_error(PrefillFailedResponse(meta_info));
+                    sink.on_error(prefill_failed_error(meta_info));
                     this->auto_chat_engine->clear_context();
                     this->prompt_cache.reset();
                     return;
                 }
+            } catch (const ModelRequestError& error) {
+                sink.on_error(model_error(error));
+                if (error.session_cleared()) {
+                    this->auto_chat_engine->clear_context();
+                    this->prompt_cache.reset();
+                }
+                return;
             } catch (const std::exception& e) {
-                send_stream_error(OpenAIExceptionResponse(e));
+                sink.on_error(engine_exception_error(e));
                 this->auto_chat_engine->clear_context();
                 this->prompt_cache.reset();
                 return;
             }
-            ostream.start(meta_info);
+            chat_turn_start start;
+            start.prompt_tokens = meta_info.prompt_tokens;
+            start.cached_prompt_tokens = meta_info.cached_prompt_tokens;
+            if (meta_info.logprobs_top_n >= 0) {
+                // each flush is placed before the parser sees it, so a content delta finds its tokens
+                logprobs = std::make_unique<chat_logprobs_aligner>(auto_chat_engine.get(), meta_info.logprobs);
+                start.content_logprobs = [&logprobs](const std::string& content) { return logprobs->take_content(content); };
+                ostream.start(output_prefill(), [&logprobs](const std::string& written) { logprobs->on_flush(written); });
+            }
+            else {
+                ostream.start(output_prefill());
+            }
+            sink.on_start(start);
             header_print("FLM", "Start generating...");
             try {
                 auto_chat_engine->generate(meta_info, length_limit, ostream, [&] { return cancellation_token->cancelled(); });
             } catch (const ModelRequestError& error) {
-                send_stream_error(ModelErrorResponse(error));
+                sink.on_error(model_error(error));
                 if (error.session_cleared()) this->prompt_cache.reset();
                 return;
             } catch (const std::exception& e) {
-                send_stream_error(OpenAIExceptionResponse(e));
+                sink.on_error(engine_exception_error(e));
                 this->auto_chat_engine->clear_context();
                 this->prompt_cache.reset();
                 return;
@@ -1838,14 +1879,15 @@ void RestHandler::handle_openai_chat_completion(const json& request,
             }
 
             try {
-                ostream.finalize(meta_info);
+                sink.on_end(turn_end(ostream.finish(), true));
             } catch (const std::exception& e) {
                 header_print("ERROR", std::string("Finishing the stream failed: ") + e.what());
-                send_stream_error(OpenAIExceptionResponse(e));
+                sink.on_error(engine_exception_error(e));
             }
             log_request_summary(meta_info, this->auto_chat_engine->get_current_context_length(), this->auto_chat_engine->get_max_length());
         }
         else {
+            sink.on_begin({model, false});
             nullstream nstream;
             // with logprobs the text is still dropped, but each token is placed as it is written
             std::unique_ptr<chat_logprobs_ostream> lstream;
@@ -1853,7 +1895,6 @@ void RestHandler::handle_openai_chat_completion(const json& request,
                 lstream = std::make_unique<chat_logprobs_ostream>(auto_chat_engine.get(), meta_info.logprobs);
             }
             std::ostream& out = lstream ? static_cast<std::ostream&>(*lstream) : nstream;
-            json response;
             std::string response_text;
             header_print("FLM", "Start prefill...");
             try {
@@ -1862,77 +1903,71 @@ void RestHandler::handle_openai_chat_completion(const json& request,
                     if (meta_info.stop_reason == CANCEL_DETECTED || cancellation_token->cancelled()) {
                         meta_info.stop_reason = CANCEL_DETECTED;
                         header_print("❌ ", "Prefill Cancelled!");
-                        send_response(response);
+                        const chat_msg no_message;  // end.message points at it
+                        sink.on_end(turn_end(no_message, false));
                         this->auto_chat_engine->clear_context();
                         this->prompt_cache.reset();
                         return;
                     }
-                    send_response(PrefillFailedResponse(meta_info));
+                    sink.on_error(prefill_failed_error(meta_info));
                     this->auto_chat_engine->clear_context();
                     this->prompt_cache.reset();
                     return;
                 }
+            } catch (const ModelRequestError& error) {
+                sink.on_error(model_error(error));
+                if (error.session_cleared()) {
+                    this->auto_chat_engine->clear_context();
+                    this->prompt_cache.reset();
+                }
+                return;
             } catch (const std::exception& e) {
-                json error_response = OpenAIExceptionResponse(e);
-                send_response(error_response);
+                sink.on_error(engine_exception_error(e));
                 this->auto_chat_engine->clear_context();
                 this->prompt_cache.reset();
                 return;
             }
+            chat_turn_start start;
+            start.prompt_tokens = meta_info.prompt_tokens;
+            start.cached_prompt_tokens = meta_info.cached_prompt_tokens;
+            if (lstream) {
+                start.content_logprobs = [&lstream](const std::string& content) { return lstream->aligner().take_content(content); };
+            }
+            sink.on_start(start);
             header_print("FLM", "Start generating...");
             try {
                 response_text = auto_chat_engine->generate(meta_info, length_limit, out, [&] { return cancellation_token->cancelled(); });
                 out.flush();
+            } catch (const ModelRequestError& error) {
+                sink.on_error(model_error(error));
+                if (error.session_cleared()) {
+                    this->auto_chat_engine->clear_context();
+                    this->prompt_cache.reset();
+                }
+                return;
             } catch (const std::exception& e) {
-                json error_response = OpenAIExceptionResponse(e);
-                send_response(error_response);
+                sink.on_error(engine_exception_error(e));
                 this->auto_chat_engine->clear_context();
                 this->prompt_cache.reset();
                 return;
             }
             // A character the generation stopped partway through can never be finished
             response_text = sanitize_utf8(response_text);
-            // check response_text
-            json choices = build_nstream_response(response_text, meta_info, parse_options,
-                                                  lstream ? &lstream->aligner() : nullptr);
-            response = {
-                {"id", "fastflowlm-chat-completion"},
-                {"object", "chat.completion"},
-                {"created", static_cast<long long>(std::time(nullptr))},
-                {"model", model},
-                {"choices", choices},
-                {"usage", {
-                    {"prompt_tokens", meta_info.prompt_tokens},
-                    {"prompt_tokens_details", {{"cached_tokens", meta_info.cached_prompt_tokens}}},
-                    {"completion_tokens", meta_info.generated_tokens},
-                    {"total_tokens", meta_info.prompt_tokens + meta_info.generated_tokens},
-                    {"kv_token_occupancy_rate_percentage", (float)this->auto_chat_engine->get_current_context_length() / (float)this->auto_chat_engine->get_max_length() * 100},
-                    {"load_duration", static_cast<double>(meta_info.load_duration) / 1'000'000'000},
-                    {"prefill_duration_ttft", static_cast<double>(meta_info.prefill_duration) / 1'000'000'000},
-                    {"decoding_duration", static_cast<double>(meta_info.decoding_duration) / 1'000'000'000},
-                    {"prefill_speed_tps", static_cast<double>(meta_info.prompt_tokens - meta_info.cached_prompt_tokens) / static_cast<double>(meta_info.prefill_duration) * 1'000'000'000},
-                    {"decoding_speed_tps", static_cast<double>(meta_info.generated_tokens) / static_cast<double>(meta_info.decoding_duration) * 1'000'000'000},
-                }},
-                {"service_tier", "default"}
-            };
-            if (meta_info.prefix_cache.valid) response["usage"]["flm_prefix_cache"] = prefix_cache_usage_json(meta_info.prefix_cache);
+            chat_msg message = chat_parse(spec, output_prefill() + response_text, false, parse_options);
+            for (chat_tool_call& call : message.tool_calls) {
+                call.id = chat_new_tool_call_id();
+            }
+            const chat_turn_end end = turn_end(message, true);
             if (meta_info.stop_reason == CANCEL_DETECTED) {
                 header_print("❌ ", "Generation Cancelled!");
                 this->prompt_cache.reset();
             }
             log_request_summary(meta_info, this->auto_chat_engine->get_current_context_length(), this->auto_chat_engine->get_max_length());
-            send_response(response);
+            sink.on_end(end);
         }
 
     } catch (const std::exception& e) {
-        json error_response = {
-            {"error", {
-                {"message", e.what()},
-                {"type", "server_error"},
-                {"code", 500}
-            }}
-        };
-        send_response(error_response);
+        sink.on_error(exception_error(e));
     }
 }
 
@@ -2094,26 +2129,8 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
         send_response(response);
         //this->whisper_engine->clear_context();
     }
-    catch (const std::invalid_argument& e) {
-        // A bad language or response_format. A 400, as OpenAI's: clients retry a 500.
-        json error_response = {
-            {"error", {
-                {"message", e.what()},
-                {"type", "invalid_request_error"},
-                {"code", 400}
-            }}
-        };
-        send_response(error_response);
-    }
     catch (const std::exception& e) {
-        json error_response = {
-            {"error", {
-                {"message", e.what()},
-                {"type", "server_error"},
-                {"code", 500}
-            }}
-        };
-        send_response(error_response);
+        send_response(ExceptionResponse(e));
     }
 }
 
@@ -2127,8 +2144,8 @@ void RestHandler::handle_openai_completion(const json& request,
     std::shared_ptr<CancellationToken> cancellation_token) {
     try {
         // Extract OpenAI-style parameters
-        if (!has_value(request, "prompt") || !request.at("prompt").is_string()) {
-            send_response({{"error", {{"message", "'prompt' is required and must be a string"}, {"type", "invalid_request_error"}, {"code", 400}}}});
+        if (!has_value(request, "prompt") || !request.at("prompt").is_string() || request.at("prompt").get<std::string>().empty()) {
+            send_response(flm::error_model::make_error(400, "'prompt' is required and must be a non-empty string", "prompt"));
             return;
         }
         std::string prompt = request.at("prompt");
@@ -2144,8 +2161,8 @@ void RestHandler::handle_openai_completion(const json& request,
         }
 
         // direct return if model not supported
-        if (!is_known_model(model)) {
-            send_response(UnknownModelResponse(model));
+        if (auto error = generation_model_error(model)) {
+            send_response(*error);
             return;
         }
 
@@ -2189,7 +2206,11 @@ void RestHandler::handle_openai_completion(const json& request,
             // client waits on it until its own timeout
             auto send_stream_error = [&](const json& error_response) {
                 if (stream_started) {
-                    send_streaming_response(json("data: " + error_response.dump() + "\n\n"), false);
+                    const auto ev = flm::error_model::extract_error(error_response);
+                    const std::string frame = ev
+                        ? flm::error_model::stream_error_frame(flm::error_model::Protocol::OpenAI, *ev)
+                        : "data: " + flm::error_model::dump_json(error_response) + "\n\n";
+                    send_streaming_response(json(frame), false);
                     send_streaming_response(json("data: [DONE]\n\n"), true);
                 } else {
                     send_response(error_response);
@@ -2211,7 +2232,7 @@ void RestHandler::handle_openai_completion(const json& request,
                     return;
                 }
             } catch (const std::exception& e) {
-                send_stream_error(OpenAIExceptionResponse(e));
+                send_stream_error(EngineExceptionResponse(e));
                 this->auto_chat_engine->clear_context();
                 return;
             }
@@ -2221,7 +2242,7 @@ void RestHandler::handle_openai_completion(const json& request,
                 send_stream_error(ModelErrorResponse(error));
                 return;
             } catch (const std::exception& e) {
-                send_stream_error(OpenAIExceptionResponse(e));
+                send_stream_error(EngineExceptionResponse(e));
                 this->auto_chat_engine->clear_context();
                 return;
             }
@@ -2229,7 +2250,7 @@ void RestHandler::handle_openai_completion(const json& request,
                 ostream.finalize(meta_info);
             } catch (const std::exception& e) {
                 header_print("ERROR", std::string("Finishing the stream failed: ") + e.what());
-                send_stream_error(OpenAIExceptionResponse(e));
+                send_stream_error(EngineExceptionResponse(e));
             }
             log_request_summary(meta_info, this->auto_chat_engine->get_current_context_length(), this->auto_chat_engine->get_max_length());
 
@@ -2254,7 +2275,7 @@ void RestHandler::handle_openai_completion(const json& request,
                     return;
                 }
             } catch (const std::exception& e) {
-                json error_response = OpenAIExceptionResponse(e);
+                json error_response = EngineExceptionResponse(e);
                 send_response(error_response);
                 this->auto_chat_engine->clear_context();
                 return;
@@ -2262,7 +2283,7 @@ void RestHandler::handle_openai_completion(const json& request,
             try {
                 auto_chat_engine->generate(meta_info, length_limit, ostream, [&] { return cancellation_token && cancellation_token->cancelled(); });
             } catch (const std::exception& e) {
-                json error_response = OpenAIExceptionResponse(e);
+                json error_response = EngineExceptionResponse(e);
                 send_response(error_response);
                 this->auto_chat_engine->clear_context();
                 return;
@@ -2296,13 +2317,6 @@ void RestHandler::handle_openai_completion(const json& request,
         }
     }
     catch (const std::exception& e) {
-        json error_response = {
-            {"error", {
-                {"message", e.what()},
-                {"type", "server_error"},
-                {"code", 500}
-            }}
-        };
-        send_response(error_response);
+        send_response(ExceptionResponse(e));
     }
 }

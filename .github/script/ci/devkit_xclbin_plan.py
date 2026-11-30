@@ -58,7 +58,7 @@ build_units.json ("make bitstream [MODEL_TYPE=...]" in that unit).
               changes.py gives toolchain.lock and docker/aie-build* no area
               (devkit-aie-image.yml checks them), so those two only add the
               canary when another change already selected the xclbin area
-            - a shipped kernel, src/xclbins/<folder>/<slot>.xclbin (added,
+            - a shipped kernel, src/xclbins/<folder>/<slot> (added,
               replaced or removed): the artifact kernel_assignment.json
               puts in <slot> for every model whose folder is <folder>, so
               devkit_xclbin_compare.py reports how the rebuild compares with
@@ -97,7 +97,7 @@ from typing import Optional
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[2]
 sys.path.insert(0, str(HERE))
-from changes import DEVKIT_CI, SHIPPED_KERNEL  # noqa: E402
+from changes import DEVKIT_CI, OUTSIDE_BUILD_AND_TEST, SHIPPED_KERNEL, xclbin_no_bitstream  # noqa: E402
 from devkit_rtp_lock import LOCK_REL as RTP_LOCK, changed_artifacts  # noqa: E402
 
 XCLBIN = "flm-dev-kit/FLM_Xclbin"
@@ -111,7 +111,8 @@ MODES = ("changed", "assigned", "all")
 # docker/aie-build* select no area (devkit-aie-image.yml checks them), so they
 # add the canary only when another change already runs this plan.
 TOOLCHAIN = re.compile(r"^(docker/aie-build[^/]*|flm-dev-kit/FLM_Xclbin/toolchain\.(lock|image))$")
-# Files under FLM_Xclbin no "make bitstream" reads.
+# Files under FLM_Xclbin no "make bitstream" reads (and changes.py
+# xclbin_no_bitstream: units' host program sources and visualize.py).
 NO_BITSTREAM = re.compile(
     r"^flm-dev-kit/FLM_Xclbin/(.*\.md|(.*/)?\.gitignore|host_common/.*|setup\.sh|build_drivers\.sh"
     r"|dimhelper\.py)$")
@@ -261,6 +262,11 @@ def changed_plan(plan: Plan, files: list[str], base_units: dict[str, list],
     # from them finds no Makefile at head).
     gone = set(base_units) - set(plan.units)
     for path in files:
+        if OUTSIDE_BUILD_AND_TEST.match(path):
+            # No Build and Test job uses it (the CI unit tests,
+            # merge_reports.py): changes.py selects no dev-kit area for it,
+            # so it adds no canary here either.
+            continue
         if TOOLCHAIN.match(path) or DEVKIT_CI.match(path):
             if canary:
                 plan.reasons.append(f"{path}: canary builds")
@@ -296,13 +302,14 @@ def changed_plan(plan: Plan, files: list[str], base_units: dict[str, list],
                     plan.add_unit(u)
         elif SHIPPED_KERNEL.match(path):
             add_shipped_kernel(plan, path)
-        elif path.startswith(XCLBIN + "/") and not NO_BITSTREAM.match(path):
+        elif path.startswith(XCLBIN + "/") and not (NO_BITSTREAM.match(path)
+                                                    or xclbin_no_bitstream(path, plan.units)):
             for u in unit_for(path, plan.units, gone):
                 plan.add_unit(u)
 
 
 def add_shipped_kernel(plan: Plan, path: str) -> None:
-    """src/xclbins/<folder>/<slot>.xclbin: the artifact each model using
+    """src/xclbins/<folder>/<slot>: the artifact each model using
     <folder> assigns to <slot>, to compare with the shipped file."""
     folder, slot = path[len("src/xclbins/"):].rsplit("/", 1)
     hits = {m: e["kernels"][slot] for m, e in sorted(plan.assignment.items())

@@ -46,6 +46,36 @@ jobs:
           cmake --build build-chat-continue -j"$(nproc)"
           ctest --test-dir build-chat-continue --output-on-failure
 
+  # Message roles (src/include/chat/message_roles.hpp): what the probe finds on the Qwen3 and Qwen3.5
+  # templates, and where a `developer` or later `system` message goes before the template. CPU only, no NPU.
+  message-roles:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the message roles test
+        run: |
+          cmake -S src/test/message_roles -B build-message-roles -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-message-roles -j"$(nproc)"
+          ctest --test-dir build-message-roles --output-on-failure
+
+  # chat protocols (src/server/chat_core.hpp and its sinks): the events of a chat turn through the Chat Completions
+  # sink give the bytes recorded from the handler before the sinks existed. Chat library only, no NPU.
+  chat-protocols:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the chat protocols test
+        run: |
+          cmake -S src/test/chat_protocols -B build-chat-protocols -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-chat-protocols -j"$(nproc)"
+          ctest --test-dir build-chat-protocols --output-on-failure
+
   # top_k <= 0 turns top-k off (effective_top_k, src/include/modules/top_k.hpp). Header only, no NPU.
   top-k:
     runs-on: ubuntu-latest
@@ -59,6 +89,29 @@ jobs:
           cmake -S src/test/top_k -B build-top-k -DCMAKE_BUILD_TYPE=Release
           cmake --build build-top-k -j"$(nproc)"
           ctest --test-dir build-top-k --output-on-failure
+
+  # The BOS id comes from the tokenizer when tokenizer_config.json states another (special_token_ids.hpp, #1171).
+  # Builds FastFlowLM's Tokenizer with tokenizers-cpp (Rust, preinstalled on the runner). No NPU.
+  special-token-ids:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Checkout submodules
+        run: |
+          for attempt in 1 2 3; do
+            git submodule update --init --recursive --depth 1 third_party/tokenizers-cpp && exit 0
+            echo "Submodule fetch failed (attempt ${attempt}), retrying..."
+            sleep 10
+          done
+          exit 1
+      - name: Build and run the special token id test
+        run: |
+          cmake -S src/test/special_token_ids -B build-special-token-ids -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-special-token-ids -j"$(nproc)"
+          ctest --test-dir build-special-token-ids --output-on-failure
 
   # The HRX executable-cache key (src/include/hrx_cpp/hrx_cpp.hpp:
   # make_exe_key / compute_xclbin_digest): distinct xclbin images -> distinct
@@ -173,6 +226,34 @@ jobs:
           cmake --build build-prompt-reuse -j"$(nproc)"
           ctest --test-dir build-prompt-reuse --output-on-failure
 
+  # Unified error model (src/server/error_model.hpp): protocol writers (OpenAI / Ollama / System One),
+  # M4 prefill resolution, M6 model_error mapping, Q7 session_cleared, exception mapping, and UTF-8 safe dumps.
+  error-model:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the error model test
+        run: |
+          cmake -S src/test/error_model -B build-error-model -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-error-model -j"$(nproc)"
+          ctest --test-dir build-error-model --output-on-failure
+
+  # Accelerator counters: sum processes on one engine; distinguish different engines of the same type.
+  device-load:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check device load aggregation and unsupported-host behavior
+        run: |
+          cmake -S src/test/device_load -B build-device-load -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-device-load --parallel
+          ctest --test-dir build-device-load --output-on-failure
+
   # HTTP request checks (src/server/http_guard.hpp): route normalization, which routes take the NPU queue
   # (read from server.cpp), Origin/Host policy, CORS headers and required fields. CPU only, no Boost.
   http-guard:
@@ -188,6 +269,36 @@ jobs:
           cmake --build build-http-guard -j"$(nproc)"
           ctest --test-dir build-http-guard --output-on-failure
 
+  # Model catalog (WP-36): platform and backend filtering, the sweep of the shipped src/model_list.json, and
+  # the capability record that GET /v1/models reports (tools, vision, thinking, context length). CPU only.
+  model-catalog:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the model catalog test
+        run: |
+          cmake -S src/test/model_list_platform -B build-model-catalog -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-model-catalog -j"$(nproc)"
+          ctest --test-dir build-model-catalog --output-on-failure
+
+  # Local OGA model folders (--model-dir/--family): the catalog entry built from an OGA package folder, its tag, the
+  # refusal messages, and model_list taking the entry. CPU only; the real-package check is opt-in by env.
+  local-model-oga:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the local OGA model test
+        run: |
+          cmake -S src/test/local_model_oga -B build-local-model-oga -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-local-model-oga -j"$(nproc)"
+          ctest --test-dir build-local-model-oga --output-on-failure
+
   # Log privacy and download TLS (WP-15): the request log hides user text unless FLM_LOG_CONTENT=1, every
   # "Model RAW Output" dump goes through one switch, downloads verify TLS unless FLM_INSECURE_DOWNLOAD=1. CPU only.
   log-privacy:
@@ -202,6 +313,22 @@ jobs:
           cmake -S src/test/log_privacy -B build-log-privacy -DCMAKE_BUILD_TYPE=Release
           cmake --build build-log-privacy -j"$(nproc)"
           ctest --test-dir build-log-privacy --output-on-failure
+
+  # Local NPU model folders (--model-dir/--family): the catalog entry built from an NPU package folder, the kernels
+  # folder it runs on, the refusal messages, and model_list taking the entry. CPU only; the real-package check is
+  # opt-in by env.
+  local-model-npu:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the local NPU model test
+        run: |
+          cmake -S src/test/local_model_npu -B build-local-model-npu -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-local-model-npu -j"$(nproc)"
+          ctest --test-dir build-local-model-npu --output-on-failure
 
   # PrefixSlotCache (src/common/prefix_slot_cache.cpp) against a fake engine: which snapshot a prompt resumes from,
   # eviction, and that a snapshot is only reused for the same images (content hashes). CPU only.
@@ -338,6 +465,19 @@ jobs:
             ctest --test-dir "build-contracts-hrx-$hrx" --output-on-failure
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+
+  # The exact-retry cases of the API tests run per model family (src/test/openai_api_test/
+  # test_response_shape.py). This holds their family lists to the catalog, so a new oga-hipep family
+  # cannot be left out of them. Python only: no build, no server, no model.
+  exact-retry-families:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the exact-retry family lists against the catalog
+        run: python3 src/test/openai_api_test/check_exact_retry_families.py
 
   # The oga-hipep backend (src/common/oga, src/include/oga) against a fake OGA C API: generator reuse and
   # rewind, images, package discovery, runtime install and uninstall; and the Qwen3.5 / GPT-OSS frontends that
