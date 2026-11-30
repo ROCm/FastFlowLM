@@ -404,7 +404,7 @@ In the OpenAI Python SDK this raises `openai.BadRequestError`.
 | `json_schema` without `schema` | `response_format json_schema needs json_schema.schema` |
 | A schema xgrammar can't compile (e.g. a dangling `$ref`) | `cannot build the decoding grammar: …` with xgrammar's reason |
 | `"required"` / function form on a model without tool syntax | `this model's chat format (content_only) has no tool call syntax to constrain` |
-| `"required"` / function form on a model too small to be shown tools | `this model does not support tool calling; tool_choice must be "auto" or "none"` |
+| `"required"` / function form on a model that is not shown tools | `this model does not support tool calling; tool_choice must be "auto" or "none"` |
 
 Options sent as `null`, as some clients do for the ones they leave unset, are treated as unset, not as errors.
 

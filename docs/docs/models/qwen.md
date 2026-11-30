@@ -270,7 +270,7 @@ flm run qwen3vl-flash:4b
 
 - **Type:** Text-to-Text
 - **Think:** No
-- **Tool Calling Support:** No  
+- **Tool Calling Support:** Yes  
 - **Prefix cache (server mode):** Yes, saved prompts are reused (see [Prefix Cache (Prompt Reuse)](https://fastflowlm.com/docs/instructions/server/prefix_cache/))
 - **Base Model:** [Qwen/Qwen2.5-3B-Instruct](https://huggingface.co/Qwen/Qwen2.5-3B-Instruct)
 - **Quantization:** Q4_1

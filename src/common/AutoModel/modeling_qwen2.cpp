@@ -50,9 +50,9 @@ std::string Qwen2::apply_chat_template(nlohmann::ordered_json& messages, nlohman
     minja::chat_template_inputs inputs;
     inputs.messages = messages;
     inputs.extra_context = this->extra_context;
-    // The grammar offers a call to any tool of the request; a model that is not shown
-    // their definitions can only guess when to call and with what.
-    if (!tools.empty() && this->tools_in_prompt)
+    // Only a package whose template is known to render the tools is shown them; for the
+    // others make_constraint offers no tool grammar (tools_enabled()).
+    if (!tools.empty() && this->tools_enabled())
         inputs.tools = tools;
     return this->_render_chat_template(inputs, continue_final_message);
 }
