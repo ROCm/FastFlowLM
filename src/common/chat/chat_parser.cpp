@@ -726,6 +726,18 @@ size_t parse_tool_block_at(const chat_format_spec& spec, const std::string& text
     return npos;
 }
 
+/// \brief Where the next call's opener starts at or after from; the tag in prose, or one the text may yet turn into
+///        prose, does not count
+/// \return npos when there is none
+size_t next_call_start(const chat_format_spec& spec, const std::string& text, size_t from) {
+    for (size_t at = text.find(spec.tool_start, from); at != npos; at = text.find(spec.tool_start, at + 1)) {
+        if (chat_format_call_head(spec, text, at + spec.tool_start.size()) == chat_call_head::CALL) {
+            return at;
+        }
+    }
+    return npos;
+}
+
 /// \brief The calls of a batch that follow a closed call without their <tool_call> opener
 /// \note Qwen3.6-35B-A3B on the NPU writes the later calls of a batch as "</tool_call>\n<function=...>...</tool_call>":
 ///       taken as prose, those calls never ran. Only a <function= right after a closed call counts, so the tag
@@ -733,6 +745,8 @@ size_t parse_tool_block_at(const chat_format_spec& spec, const std::string& text
 ///       call, as text after a bare <tool_call> is: a stream cannot tell the two apart, and must stay prefix-stable.
 ///       These calls are outside the tool grammar, whose trigger is "<tool_call>\n<function=": their names and
 ///       arguments are not constrained.
+///       One that leaves out its "</tool_call>" too ends where the next call starts, so it does not take that
+///       call's end and its arguments.
 /// \param pos just past the closed call; moved past the calls read here
 /// \return true when nothing after them is left to parse: a call still open at the end, or a stream that may
 ///         still be writing "<function="
@@ -743,9 +757,11 @@ bool qwen_xml_calls_without_opener(const chat_format_spec& spec, const std::stri
         if (!starts_with_at(text, next, XML_FUNCTION_OPEN)) {
             return is_partial && next < text.size() && partial_marker_at(text, next, text.size(), XML_FUNCTION_OPEN);
         }
-        pos = parse_tool_block_at(spec, text, next, is_partial, types, calls);
+        const size_t next_call = next_call_start(spec, text, next);
+        pos = parse_tool_block_at(spec, text.substr(0, next_call), next, is_partial && next_call == npos, types, calls);
         if (pos == npos) {
-            return true;
+            pos = next_call;
+            return next_call == npos;
         }
     }
 }

@@ -409,6 +409,20 @@ void test_call_without_opener_after_call() {
     msg = parse(QWEN_XML, render_calls(json::array({call("ping", json::object())})) +
                           "\n<function=name> is the tag that starts a call.");
     CHECK(msg.tool_calls.size() == 2);
+
+    // one that left out its </tool_call> too ends where the next call starts, rather than taking that call's end
+    const std::string call_a = render_calls(json::array({call("write_file", {{"path", "/a"}, {"content", "x"}})}));
+    const std::string call_c = render_calls(json::array({call("write_file", {{"path", "/c"}, {"content", "z"}})}));
+    const std::string unclosed = call_a + "\n<function=write_file>\n<parameter=path>\n/b\n</parameter>\n"
+                                          "<parameter=content>\ny\n</parameter>\n</function>\n" + call_c;
+    msg = parse(QWEN_XML, unclosed);
+    CHECK(msg.tool_calls.size() == 3);
+    if (msg.tool_calls.size() == 3) {
+        CHECK_EQ(msg.tool_calls[1].arguments, json({{"path", "/b"}, {"content", "y"}}).dump());
+        CHECK_EQ(msg.tool_calls[2].arguments, json({{"path", "/c"}, {"content", "z"}}).dump());
+    }
+    CHECK_EQ(msg.content, "");
+    check_prefix_stable(QWEN_XML, unclosed, "call without opener or end before a call");
 }
 
 void test_value_holding_closing_tags() {
