@@ -149,6 +149,20 @@
         "xclbins-Gemma3_gemma_npu_lm_bin"
       ]
     },
+    "Gemma3/prefill_attention_DH256": {
+      "model_types": [
+        "GEMMA3_4B",
+        "GEMMA3_4B_RNE",
+        "GEMMA3_4B_BFP_RNE",
+        "GEMMA3_4B_BFP"
+      ],
+      "artifacts": [
+        "xclbins-Gemma3_prefill_attention_DH256_GEMMA3_4B",
+        "xclbins-Gemma3_prefill_attention_DH256_GEMMA3_4B_RNE",
+        "xclbins-Gemma3_prefill_attention_DH256_GEMMA3_4B_BFP_RNE",
+        "xclbins-Gemma3_prefill_attention_DH256_GEMMA3_4B_BFP"
+      ]
+    },
     "Gemma3_small/gemma_text_dequant_npu_bin": {
       "model_types": [],
       "artifacts": [
