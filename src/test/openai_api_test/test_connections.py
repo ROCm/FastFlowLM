@@ -139,7 +139,10 @@ def responses_advertise_and_enforce_close(api: Api) -> None:
     try:
         for method, path, payload in (("GET", "/v1/models", None), ("OPTIONS", "/v1/models", None),
                                       ("POST", "/v1/chat/completions", body), ("GET", "/v1/models", None)):
-            client.request(method, path, body=payload, headers={"Content-Type": "application/json"})
+            headers = {"Content-Type": "application/json"}
+            if method == "OPTIONS":
+                headers.update({"Origin": "http://localhost", "Access-Control-Request-Method": "GET"})
+            client.request(method, path, body=payload, headers=headers)
             # HTTPConnection drops its reference as soon as it sees Connection: close.
             # Retain a file handle to check that the peer actually sends EOF after the body.
             with client.sock.makefile("rb", buffering=0) as raw, client.getresponse() as reply:
