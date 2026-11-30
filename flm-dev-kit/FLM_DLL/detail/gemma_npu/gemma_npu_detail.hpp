@@ -10,6 +10,7 @@
 #include "utils/kv_rows_state.hpp"
 #include "gemma_bfp16_pack.hpp"
 #include "gemma_bfp_gemm.hpp"
+#include "gemma_host_attention.hpp"
 
 struct gemma_npu::Impl{
     /// @brief constexprs
@@ -94,6 +95,7 @@ struct gemma_npu::Impl{
     struct prefill_bufs {
         buffer<bf16> q, k, v, o, up, gate, hid, x, attn_out;
         buffer<bf16> residual;
+        buffer<bf16> attn_host;   // host attention output (host memory: the array never reads it)
         int rows = 0;
     };
 #if defined(FLM_USE_HRX)
@@ -138,6 +140,13 @@ struct gemma_npu::Impl{
         int calls = 0;
     };
     bfp_check_stats bfp_check_acc[BFP_KINDS];
+    // host attention for short prompts (README "Host attention for short prompts (P3)"): used when a prompt's attention work
+    // (keys seen, summed over its rows) is at most host_attn_limit; FLM_GEMMA3_HOST_ATTN=0 turns it off, =<n> sets the limit
+    size_t host_attn_limit = 0;
+    float attn_scale = 0.0625f;
+    bfp_check_stats attn_check_acc[2];   // [0] host vs fp64, [1] NPU kernel vs host (check mode only)
+    gemma_npu_hattn::layer_io _host_attention(int layer_idx, bool sliding, buffer<bf16>& q, buffer<bf16>& out, int L_offset, int L_begin, int L_effective);
+    void _attn_check(const gemma_npu_hattn::layer_io& io, const buffer<bf16>* npu_out, int L_offset);
     void _bfp_setup(int variant, int rows);
     bfp_packed& _bfp_buffers(int rows, bfp_packed& local);
     buffer<bf16> _prefill_with_bfp(std::vector<int>& ids, void* payload);
@@ -166,7 +175,7 @@ struct gemma_npu::Impl{
     inline void _residual_add(buffer<bf16>& dest, buffer<bf16>& src, buffer<bf16>& residual);
     inline void _elementwise_mul(buffer<bf16>& dest, buffer<bf16>& a, buffer<bf16>& b);
     void fill_kv_cache(buffer<bf16>& buffer_k, buffer<bf16>& buffer_v, int L_offset, int L_begin, int L_effective, int layer_idx);
-    void fill_kv_cache_sliding(buffer<bf16>& local_kv_cache, buffer<bf16>& buffer_k, buffer<bf16>& buffer_v, int L_offset, int L_begin, int L_end, int L_effective, int sliding_l_begin, int slidding_l_end, int layer_idx);
+    void fill_kv_cache_sliding(buffer<bf16>& local_kv_cache, buffer<bf16>& buffer_k, buffer<bf16>& buffer_v, int L_offset, int L_begin, int L_end, int L_effective, int sliding_l_begin, int slidding_l_end, int layer_idx, bool sync_scratch = true);
     inline bool is_sliding_window(int layer_idx) {return (layer_idx + 1) % SLIDING_WINDOW_PATTERN != 0;}
     inline int linear2ring(int l) {return l % SLIDING_WINDOW;}
 

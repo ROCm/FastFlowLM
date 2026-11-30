@@ -6,6 +6,10 @@
 #include <cstdlib>
 #include <filesystem>
 
+// host attention for prompts whose attention work (keys seen, summed over the rows) is at most this (README "P3"): off by
+// default until it is checked against a reference of the model; FLM_GEMMA3_HOST_ATTN=250000 is the measured break-even
+constexpr size_t GEMMA3_HOST_ATTN_LIMIT = 0;
+
 gemma_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MAX_L)
     : config(config), npu(npu_instance){
     is_vlm = config.get<bool>("is_vlm", false);
@@ -59,6 +63,9 @@ gemma_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MA
         this->use_bfp = !bfp_off && std::filesystem::exists(bfp_xclbins[0]) && std::filesystem::exists(bfp_xclbins[1]);
         const char* check_env = std::getenv("FLM_GEMMA3_BFP_CHECK");
         this->bfp_check = check_env != nullptr ? std::atoi(check_env) : 0;
+        const char* host_attn_env = std::getenv("FLM_GEMMA3_HOST_ATTN");
+        this->host_attn_limit = host_attn_env != nullptr ? (size_t)std::strtoull(host_attn_env, nullptr, 10) : GEMMA3_HOST_ATTN_LIMIT;
+        this->attn_scale = 1.0f / std::sqrt(config.get<float>("query_pre_attn_scalar", (float)DH));
         if (this->use_bfp){
             for (int v = 0; v < 2; v++){
                 bfp_app_manager[v] = npu->register_xclbin(bfp_xclbins[v]);
@@ -452,6 +459,9 @@ void gemma_npu::Impl::_prefill_alloc(prefill_bufs& b, int rows){
     b.x = this->mha_engine.create_bo_buffer<bf16>(L * D);
     b.attn_out = this->mha_engine.create_bo_buffer<bf16>(L * DQ);
     b.residual = buffer<bf16>(L * D);
+    if (this->use_bfp){
+        b.attn_host = buffer<bf16>(L * DQ);
+    }
     b.rows = rows;
 }
 
@@ -767,6 +777,62 @@ void gemma_npu::Impl::_bfp_check(int kind, int layer, const bf16* x, size_t ldx,
     }
 }
 
+gemma_npu_hattn::layer_io gemma_npu::Impl::_host_attention(int layer_idx, bool sliding, buffer<bf16>& q, buffer<bf16>& out, int L_offset, int L_begin, int L_effective){
+    gemma_npu_hattn::layer_io io;
+    io.q = reinterpret_cast<const uint16_t*>(q.data()) + (size_t)L_offset * DQ;
+    io.q_pitch = DQ;
+    io.out = reinterpret_cast<uint16_t*>(out.data()) + (size_t)L_offset * DQ;
+    io.out_pitch = DQ;
+    // sliding layers read the linear window the fill built (the ring may already hold the prompt's own rows)
+    io.kv = reinterpret_cast<const uint16_t*>(sliding ? this->sliding_temp_cache.data() : this->kv_caches[layer_idx].data());
+    io.k_off[0] = this->K01_offset;
+    io.k_off[1] = this->K23_offset;
+    io.v_off[0] = this->V01_offset;
+    io.v_off[1] = this->V23_offset;
+    io.rows = L_effective;
+    io.pos0 = L_begin;
+    io.key_begin = sliding ? std::max(0, L_begin - SLIDING_WINDOW + 1) : 0;
+    io.window = sliding ? SLIDING_WINDOW : 0;
+    io.scale = this->attn_scale;
+    gemma_npu_hattn::attention(io, (int)TOTAL_OPENMP_THREAD);
+    return io;
+}
+
+// check mode: 4 prompt rows x all query heads of the host attention against fp64, and the NPU kernel's output on the same
+// inputs (npu_out, read back) against the host's
+void gemma_npu::Impl::_attn_check(const gemma_npu_hattn::layer_io& io, const buffer<bf16>* npu_out, int L_offset){
+    using namespace gemma_npu_hattn;
+    const int heads = (int)(DQ / HEAD_DIM);
+    double acc[2][5] = {{0}};   // dot, aa, bb, sum err, sum abs err
+    std::vector<double> ref(HEAD_DIM);
+    for (int f = 0; f < 4; f++){
+        const int r = (int)((int64_t)(io.rows - 1) * f / 3);
+        for (int h = 0; h < heads; h++){
+            reference_row(io, r, h, ref.data());
+            const uint16_t* host = io.out + (size_t)r * io.out_pitch + (size_t)h * HEAD_DIM;
+            const bf16* npu = npu_out ? npu_out->data() + (size_t)(L_offset + r) * DQ + (size_t)h * HEAD_DIM : nullptr;
+            for (int c = 0; c < HEAD_DIM; c++){
+                const double hv = bf16_to_f32(host[c]);
+                const double pairs[2][2] = {{hv, ref[c]}, {npu ? (double)(float)npu[c] : hv, hv}};
+                for (int a = 0; a < 2; a++){
+                    const double x = pairs[a][0], y = pairs[a][1];
+                    acc[a][0] += x * y; acc[a][1] += x * x; acc[a][2] += y * y;
+                    acc[a][3] += x - y; acc[a][4] += std::fabs(x - y);
+                }
+            }
+        }
+    }
+    for (int a = 0; a < (npu_out ? 2 : 1); a++){
+        const double cos = (acc[a][1] > 0 && acc[a][2] > 0) ? acc[a][0] / std::sqrt(acc[a][1] * acc[a][2]) : 1.0;
+        const double ratio = acc[a][4] > 0 ? acc[a][3] / acc[a][4] : 0.0;
+        bfp_check_stats& st = this->attn_check_acc[a];
+        st.min_cos = std::min(st.min_cos, cos);
+        st.sum_cos += cos;
+        st.max_ratio = std::max(st.max_ratio, std::fabs(ratio));
+        st.calls++;
+    }
+}
+
 buffer<bf16> gemma_npu::Impl::_prefill_with_bfp(std::vector<int>& ids, void* payload){
     using namespace gemma_npu_bfp;
     const int L_MIN = 256;
@@ -791,8 +857,14 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_bfp(std::vector<int>& ids, void* pay
     npu_app* apps = this->bfp_apps[variant];
     const int threads = (int)TOTAL_OPENMP_THREAD;
 
+    // host attention when the prompt's attention work is small: no switch into attn.xclbin and back in any layer
+    const size_t attn_work = (size_t)L_effective * L_begin + (size_t)L_effective * (L_effective + 1) / 2;
+    const bool host_attn = this->host_attn_limit > 0 && attn_work <= this->host_attn_limit;
+
     this->_zero_temp_cache();
-    this->_prefill_sequences(L_padded, L_begin_chunked, L_end_chunked);
+    if (!host_attn || this->bfp_check){
+        this->_prefill_sequences(L_padded, L_begin_chunked, L_end_chunked);
+    }
     this->_bfp_setup(variant, R);
 
     prefill_bufs local_bufs;
@@ -878,27 +950,40 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_bfp(std::vector<int>& ids, void* pay
         sync_rows_from(buffer_v, DV, L_offset, L_effective);
         check(BFP_V, layer_idx, buffer_x, D, buffer_v, DV, w_off_v, band_bytes(D), false);
 
+        const bool npu_attn = !host_attn || this->bfp_check;
         if (is_sliding_window(layer_idx)){
-            fill_kv_cache_sliding(this->sliding_temp_cache, buffer_k, buffer_v, L_offset, L_begin, L_end, L_effective, sliding_l_begin, L_end_chunked, layer_idx);
+            fill_kv_cache_sliding(this->sliding_temp_cache, buffer_k, buffer_v, L_offset, L_begin, L_end, L_effective, sliding_l_begin, L_end_chunked, layer_idx, npu_attn);
             this->kv_caches[layer_idx].sync_to_device(kv_bf16_elems(layer_idx));
         }
         else{
             fill_kv_cache(buffer_k, buffer_v, L_offset, L_begin, L_effective, layer_idx);
+            if (host_attn && L_begin > 0){
+                // the rows before the prompt were written by the array (decode): read them back
+                const size_t offsets[4] = {this->K01_offset, this->K23_offset, this->V01_offset, this->V23_offset};
+                this->_kv_rows_sync(this->kv_caches[layer_idx], offsets, 0, L_begin, false);
+            }
         }
         this->_kv_bfp16_invalidate_positions(layer_idx, L_begin, L_begin + L_effective);
-        if (is_sliding_window(layer_idx)){
-            this->sliding_mha_engine(buffer_attn_out, buffer_q, this->sliding_temp_cache);
+        if (npu_attn){
+            if (is_sliding_window(layer_idx)){
+                this->sliding_mha_engine(buffer_attn_out, buffer_q, this->sliding_temp_cache);
+            }
+            else{
+                this->mha_engine(buffer_attn_out, buffer_q, this->kv_caches[layer_idx]);
+            }
+            sync_rows_from(buffer_attn_out, DQ, L_offset, L_effective);
         }
-        else{
-            this->mha_engine(buffer_attn_out, buffer_q, this->kv_caches[layer_idx]);
+        if (host_attn){
+            const gemma_npu_hattn::layer_io io = _host_attention(layer_idx, is_sliding_window(layer_idx), buffer_q, bufs.attn_host, L_offset, L_begin, L_effective);
+            if (this->bfp_check) _attn_check(io, &buffer_attn_out, L_offset);
         }
+        buffer<bf16>& attn_src = host_attn ? bufs.attn_host : buffer_attn_out;
 
         // o from the packed attention output
-        sync_rows_from(buffer_attn_out, DQ, L_offset, L_effective);
-        pack(packed.attn, buffer_attn_out, DQ);
+        pack(packed.attn, attn_src, DQ);
         apps[BFP_O](buffer_o, packed.attn, weights);
         sync_rows_from(buffer_o, D, L_offset, L_effective);
-        check(BFP_O, layer_idx, buffer_attn_out, DQ, buffer_o, D, w_off_o, band_bytes(DQ), false);
+        check(BFP_O, layer_idx, attn_src, DQ, buffer_o, D, w_off_o, band_bytes(DQ), false);
         #pragma omp parallel for num_threads(TOTAL_OPENMP_THREAD)
         for (int i = 0; i < L_effective; i++){
             _rms_norm(tensor_attn_out[i], tensor_attn_out[i], rms_w[1]);
@@ -950,6 +1035,14 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_bfp(std::vector<int>& ids, void* pay
             std::cerr << "BFP_CHECK " << names[kind] << ": calls " << st.calls << ", cos min " << st.min_cos << " mean "
                       << st.sum_cos / st.calls << ", max |mean_err/mean_abs| " << st.max_ratio << std::endl;
             this->bfp_check_acc[kind] = bfp_check_stats();
+        }
+        static const char* attn_names[2] = {"attention host vs fp64", "attention NPU kernel vs host"};
+        for (int a = 0; a < 2; a++){
+            const bfp_check_stats& st = this->attn_check_acc[a];
+            if (st.calls == 0) continue;
+            std::cerr << "BFP_CHECK " << attn_names[a] << ": calls " << st.calls << ", cos min " << st.min_cos << " mean "
+                      << st.sum_cos / st.calls << ", max |mean_err/mean_abs| " << st.max_ratio << std::endl;
+            this->attn_check_acc[a] = bfp_check_stats();
         }
     }
 
@@ -1058,7 +1151,7 @@ void gemma_npu::Impl::fill_kv_cache(buffer<bf16>& buffer_k, buffer<bf16>& buffer
 }
 
 ///@brief move new kv to sliding window kv cache
-void gemma_npu::Impl::fill_kv_cache_sliding(buffer<bf16>& local_kv_cache, buffer<bf16>& buffer_k, buffer<bf16>& buffer_v, int L_offset, int L_begin, int L_end, int L_effective, int sliding_l_begin, int sliding_l_end, int layer_idx){
+void gemma_npu::Impl::fill_kv_cache_sliding(buffer<bf16>& local_kv_cache, buffer<bf16>& buffer_k, buffer<bf16>& buffer_v, int L_offset, int L_begin, int L_end, int L_effective, int sliding_l_begin, int sliding_l_end, int layer_idx, bool sync_scratch){
     int in_memory = (L_begin - SLIDING_WINDOW) > 0 ? L_begin - SLIDING_WINDOW : 0;
 
     tensor_2d<bf16> k_cache(buffer_k, DK / 2, L_offset * 2);
@@ -1118,7 +1211,9 @@ void gemma_npu::Impl::fill_kv_cache_sliding(buffer<bf16>& local_kv_cache, buffer
 
     // only rows [in_memory, L_end) of the scratch were written; parts 1 and 4 are still zero from _zero_temp_cache
     const size_t offsets[4] = {this->K01_offset, this->K23_offset, this->V01_offset, this->V23_offset};
-    this->_kv_rows_sync(local_kv_cache, offsets, in_memory, L_end - in_memory, true);
+    if (sync_scratch){
+        this->_kv_rows_sync(local_kv_cache, offsets, in_memory, L_end - in_memory, true);
+    }
     if (this->temp_rows_hi <= this->temp_rows_lo){
         this->temp_rows_lo = in_memory;
         this->temp_rows_hi = L_end;

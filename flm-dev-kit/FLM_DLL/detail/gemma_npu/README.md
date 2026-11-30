@@ -284,3 +284,55 @@ Accuracy, three levels:
 
 Not run locally: `npu_test` (the product test jobs run it for the four models on the staged package), the HRX and Windows
 builds.
+
+## Host attention for short prompts (P3, 2026-11-30): opt-in, off by default
+
+`FLM_GEMMA3_HOST_ATTN=<limit>` makes `_prefill_with_bfp` compute the attention on the host for a prompt whose attention work
+(keys seen, summed over its rows: `rows x L_begin + rows (rows + 1) / 2`) is at most `<limit>`. Then no layer switches into
+`attn.xclbin` and back (2 x 34 switches of ~2.5 ms), and the prefill has two switches in all (into the block-float kernel, into
+`layer_lm.xclbin` for the logits). Nothing is kept on the NPU. Unset or `0`: the attention stays on the NPU, byte-identical to
+the engine before this change. **It is off by default** until it is compared with a reference of the model (below).
+
+`gemma_host_attention.hpp`: for each K/V head and each block of 8 prompt rows, the 16 query vectors (8 rows x the 2 query heads
+of the K/V head, pre-scaled by 1/sqrt(query_pre_attn_scalar) = 1/16) are scored against a transposed fp32 copy of the keys,
+16 keys a step (one key load feeds 16 FMAs), then the causal mask plus the 1024-token window per token (`p - j < 1024`, as the
+decode ring), softmax with a vectorized exp (degree-6 series of 2^f, ~1e-7 relative), P.V, and the output rounded half to even
+to bf16. 4 threads. Global layers read the K/V cache rows (rows before the prompt are read back from the device first);
+sliding layers read the linear window the fill builds in `sliding_temp_cache` (the ring may already hold the prompt's own
+rows), whose device sync is then skipped. The output goes to a host-only buffer (`attn_host`): written into the BO the NPU
+attention writes, unflushed lines could land over a later NPU output.
+
+Break-even, measured (prefill ms, Strix Halo, Performance; host always vs never):
+
+| prompt | host attention | NPU attention | work |
+|---|---|---|---|
+| 15 | 173 | 356 | 120 |
+| 127 | 195 | 380 | 8,128 |
+| 255 | 223 | 377 | 32,640 |
+| 510 | 473 | 514 | 130,305 |
+| 768 | 693 | 739 | 295,296 |
+| 1024 | 1006 | 869 | 524,800 |
+| 127 after a 1024-token context | 317 | 396 | 138,176 |
+| 255 after a 1024-token context | 428 | 405 | 293,760 |
+
+so `250000` is the limit to use. With it, median of 3 alternating rounds against the engine without host attention: 15 tokens
+352 -> 173 ms, 127 -> 194, 255 -> 225, 510 -> 401; 768 and 1024 unchanged (above the limit, byte-identical).
+
+Accuracy:
+1. Host vs fp64 on the same inputs (`FLM_GEMMA3_BFP_CHECK=1`, 4 rows x 8 heads x 34 layers): cos >= 0.999998.
+2. The NPU attention kernel (`generic_prefill_attention`, DH 256, GQA 1:2) on the same inputs, against exact attention: cos
+   0.9985-0.9997 in most layers but 0.72-0.94 in layers 9, 11, 12, 13, 15, 18, 21, 23, 26, 28, 29, with a one-sided error
+   (mean err / mean |err| ~ -0.8). At prompt row 0, which has one key so the answer is exactly V[0], it returns vectors 2-5
+   times longer than V[0] at cos 0.34-0.64 in layers 9 and 11. Its mmuls run bf16 through bfp16 emulation
+   (`AIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16`, floor rounding): an attention whose Q.K and P.V operands are put on bfp16
+   blocks of 8 along the reduction (floor) matches the NPU output better than exact attention in every layer (layer 11:
+   0.874 vs 0.718, layer 29: 0.991 vs 0.915). So the kernel's deviation is block-float rounding (a small value, such as the
+   first token's V, sharing a block with large ones), not different semantics; the rest is its bf16 exp and rescale steps.
+3. Against the engine without host attention, teacher forcing, 101 steps: top-1 same 86-91% (15 / 127 / 255 tokens), 84%
+   (510), mean KL 0.08-0.23 nats; the prefill row's top-1 is the same.
+4. **Open question.** Mean negative log-likelihood of the true continuation of book text (Darwin, three passages; BOS + text,
+   no chat template) is *higher* with host attention in every case: decoding 100 forced tokens after prefixes of 128 / 256 /
+   512 tokens, +0.01 to +0.25 nats against the NPU attention (9 of 9); scoring 50 tokens by fresh prefills only (no decode),
+   3.02 vs 2.82, 3.02 vs 2.93, 3.28 vs 3.23 nats. More accurate projections (P2 against P1) lowered the same score, so
+   this is not noise. Which of the two is closer to the model needs a reference outside this engine (the original weights
+   on a CPU, or llama.cpp with a GGUF of the same model, on the same text); until then the default stays off.
