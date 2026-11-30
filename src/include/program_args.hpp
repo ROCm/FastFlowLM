@@ -7,6 +7,9 @@
 /// \note This is to avoid keep add arguments to runner and serve
 #pragma once
 
+#include <algorithm>
+#include <cctype>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -28,10 +31,8 @@ struct program_args_t {
     std::vector<std::string> model_extensions; // explicit manifests, in load order
     std::string model_dir; // --model-dir: run the model package in this folder instead of a catalog model
     std::string family;    // --family: details.family of that package (which frontend runs it)
-    std::string think;     // --think on|off with --model-dir; empty reads the chat template
-    std::string tools;     // --tools on|off with --model-dir; empty reads the chat template
-    int think_mode = -1;   // set from think: -1 read the chat template, 0 off, 1 on
-    int tools_mode = -1;   // set from tools: -1 read the chat template, 0 off, 1 on
+    std::optional<bool> think_override; // --think on|off (or true/false, 1/0) with --model-dir; unset reads the chat template
+    std::optional<bool> tools_override; // --tools on|off (or true/false, 1/0) with --model-dir; unset reads the chat template
     int prefill_chunk_len = -1; // let model decide
     std::string xclbin_folder; // --xclbin-folder: with an NPU --model-dir, the shipped model whose kernels it runs on
     int prefix_cache_mb = -1;   // host memory (MiB) for saved prompt snapshots; -1 = the model's default
@@ -70,3 +71,14 @@ struct program_args_t {
     
     program_args_t() {}
 };
+
+// Parse the value of an on/off switch such as --think or --tools (case-insensitive).
+// Empty leaves the value unset (the chat template decides). Returns false when the value is not on/off.
+inline bool parse_on_off(std::string value, std::optional<bool>& out) {
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (value.empty()) { out = std::nullopt; return true; }
+    if (value == "on" || value == "true" || value == "1") { out = true; return true; }
+    if (value == "off" || value == "false" || value == "0") { out = false; return true; }
+    return false;
+}
