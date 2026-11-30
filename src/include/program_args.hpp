@@ -62,6 +62,9 @@ struct program_args_t {
     std::string host = "127.0.0.1";
     size_t max_socket_connections = 10;
     size_t max_npu_queue = 10;
+    int idle_timeout = 5;
+    int read_timeout = 30;
+    int write_timeout = 30;
     int port = -1; // default port
     bool cors = true;  // same default as the --cors option
     // --cors-origins: origins allowed besides the local ones (comma-separated; "*" = any)

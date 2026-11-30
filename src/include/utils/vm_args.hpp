@@ -151,6 +151,12 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
              "Pre-resize the image, 0: original size, 1: height = 480, 2: height = 720, 3: height = 1080, 4: height = 1440, 5: height = 2160, 6: height = 2880, 7: height = 3240, 8: height = 4320")
             ("socket,s", po::value<size_t>(&parsed_args.max_socket_connections)->default_value(10),
             "Set the maximum number of socket connections allowed (for serve command)")
+            ("idle-timeout", po::value<int>(&parsed_args.idle_timeout)->default_value(5),
+             "Seconds to receive a complete request header (serve)")
+            ("read-timeout", po::value<int>(&parsed_args.read_timeout)->default_value(30),
+             "Seconds without progress while reading a request body (serve)")
+            ("write-timeout", po::value<int>(&parsed_args.write_timeout)->default_value(30),
+             "Seconds to complete one response write (serve)")
             ("q-len,q", po::value<size_t>(&parsed_args.max_npu_queue)->default_value(10),
             "Set number of max npu queue length (for serve command)")
             ("cors", po::value<bool>(&parsed_args.cors)->default_value(1),
@@ -223,6 +229,14 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
         if (parsed_args.dry_run && (parsed_args.command != "pull" || vm.count("version"))) {
             std::cerr << "Error: --dry-run is only supported with pull" << std::endl;
             return false;
+        }
+
+        for (const char* name : {"idle-timeout", "read-timeout", "write-timeout"}) {
+            if (vm[name].defaulted()) continue;
+            if (parsed_args.command != "serve" || vm.count("version") || vm[name].as<int>() <= 0) {
+                std::cerr << "Error: --" << name << " requires serve and a positive number of seconds\n";
+                return false;
+            }
         }
 
         if (vm.count("version")) {

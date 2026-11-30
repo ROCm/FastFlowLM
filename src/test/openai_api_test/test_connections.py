@@ -19,6 +19,7 @@ Usage::
 
 from __future__ import annotations
 
+import http.client
 import json
 import socket
 import time
@@ -105,7 +106,19 @@ def expect_exact_limit(api: Api) -> None:
     for idle, admitted in ((LIMIT - 1, True), (LIMIT, False)):
         socks = idle_sockets(api, idle)
         try:
-            got = models_ok(api)
+            if admitted:
+                got = models_ok(api)
+            else:
+                with socket.create_connection(address(api), timeout=5) as peer:
+                    peer.sendall(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    with http.client.HTTPResponse(peer) as reply:
+                        reply.begin()
+                        expect(reply.status == 503, f"socket limit returned {reply.status}")
+                        expect(reply.getheader("Retry-After") == "1", "missing Retry-After: 1")
+                        expect(reply.getheader("Connection") == "close", "missing Connection: close")
+                        expect(json.loads(reply.read())["error"]["type"] == "service_unavailable_error",
+                               "unexpected socket-limit error")
+                got = False
         finally:
             for sock in socks:
                 sock.close()
@@ -113,6 +126,37 @@ def expect_exact_limit(api: Api) -> None:
         expect(got == admitted, f"with {idle} idle connections a request was "
                                 f"{'served' if got else 'turned away'}, expected "
                                 f"{'served' if admitted else 'turned away'} (leaked or double-released slots)")
+
+
+@case
+def responses_advertise_and_enforce_close(api: Api) -> None:
+    """HTTP/1.1 responses tell the client's pool to open a fresh connection."""
+    host, port = address(api)
+    client = http.client.HTTPConnection(host, port, timeout=api.timeout)
+    body = json.dumps(api.body(user("Say hi."), max_tokens=4, stream=True))
+    try:
+        for method, path, payload in (("GET", "/v1/models", None), ("OPTIONS", "/v1/models", None),
+                                      ("POST", "/v1/chat/completions", body), ("GET", "/v1/models", None)):
+            client.request(method, path, body=payload, headers={"Content-Type": "application/json"})
+            # HTTPConnection drops its reference as soon as it sees Connection: close.
+            # Retain a file handle to check that the peer actually sends EOF after the body.
+            with client.sock.makefile("rb", buffering=0) as raw, client.getresponse() as reply:
+                expect(reply.status == 200, f"{method} {path}: {reply.status}")
+                expect(reply.getheader("Connection") == "close", f"{method} {path}: missing Connection: close")
+                data = reply.read()
+                if payload:
+                    expect(b"data: [DONE]" in data, "incomplete SSE stream")
+                expect(raw.read(1) == b"", f"{method} {path}: expected EOF")
+    finally:
+        client.close()
+
+
+@case
+def idle_socket_expires(api: Api) -> None:
+    """At the default 5 s header deadline the peer closes without a client-side close."""
+    with socket.create_connection(address(api), timeout=10) as peer:
+        expect(peer.recv(1) == b"", "idle connection stayed open")
+        expect(models_ok(api), "server did not admit a request after idle expiry")
 
 
 @case
