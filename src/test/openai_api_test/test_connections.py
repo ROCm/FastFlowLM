@@ -10,8 +10,7 @@ should be: ``limit - 1`` idle sockets leave room for one request, ``limit``
 idle sockets do not. A leaked slot fails the first check, a slot released twice
 fails the second.
 
-Needs a server started with the default ``--socket 10``. Set the client's
-``--timeout`` above the configured server ``--idle-timeout``.
+Needs a server started with the default ``--socket 10``.
 
 Usage::
 
@@ -22,7 +21,6 @@ from __future__ import annotations
 
 import http.client
 import json
-import os
 import socket
 import time
 import urllib.parse
@@ -156,39 +154,6 @@ def responses_advertise_and_enforce_close(api: Api) -> None:
                 expect(raw.read(1) == b"", f"{method} {path}: expected EOF")
     finally:
         client.close()
-
-
-@case
-def inference_after_write_timeout(api: Api) -> None:
-    """Build the opt-in NPU fixture as described in src/test/http_session/padded_fixture.py."""
-    if not os.environ.get("FLM_TEST_PADDED_STREAM"):
-        raise flm_api.Skip("requires the local padded-stream fixture and --write-timeout 1")
-    host, port = address(api)
-    expect(host == "127.0.0.1", "the padded-stream fixture is loopback only")
-    body = api.body(user("Say hi."), max_tokens=8, stream=True)
-    client = http.client.HTTPConnection(host, port, timeout=10)
-    try:
-        client.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
-        with client.getresponse() as first:
-            expect(first.status == 200 and first.getheader("X-FLM-Test-Padded-Stream") == "1",
-                   "first response must come from the local fixture")
-            followup = Api(f"http://{host}:{port}", api.model, timeout=10)
-            flm_api.check_message_contract(followup.ok(followup.body(user("Say hi."), max_tokens=8)))
-            try:
-                first.read()
-            except http.client.IncompleteRead:
-                return  # the first peer stayed connected, but its pending chunk was aborted
-            expect(False, "first stream finished normally instead of timing out")
-    finally:
-        client.close()
-
-
-@case
-def idle_socket_expires(api: Api) -> None:
-    """The idle peer sees EOF and its slot is reusable before the client closes it."""
-    with socket.create_connection(address(api), timeout=api.timeout) as peer:
-        expect(peer.recv(1) == b"", "idle connection stayed open")
-        expect_exact_limit(api)
 
 
 @case

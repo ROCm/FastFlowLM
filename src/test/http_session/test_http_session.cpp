@@ -38,6 +38,7 @@ http::response<http::string_body> response(tcp::socket& peer, int expected) {
 void request_deadlines() {
     WebServer server("127.0.0.1", 0, true);
     server.set_io_threads(1);
+    server.set_max_connections(1);
     server.set_idle_timeout(300ms);
     server.set_read_timeout(400ms);
     server.set_max_body_size_bytes(8);
@@ -54,6 +55,10 @@ void request_deadlines() {
         char byte;
         peer.read_some(net::buffer(&byte, 1), ec);
         require(ec == net::error::eof, "expected idle or body deadline");
+        // The expired peer is still open locally. Its slot must already be reusable.
+        auto replacement = connect(io, server);
+        send(replacement, header + "Content-Length: 1\r\n\r\nb");
+        require(response(replacement, 200).body() == "b", "replacement request did not complete");
     }
     // Additional header bytes must not extend the first-header deadline. Start the
     // clock at the first byte; an inactivity timer would close ~200 ms later.
