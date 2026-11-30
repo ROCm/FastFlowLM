@@ -8,7 +8,9 @@ catalog tag.
 
 from __future__ import annotations
 
+import base64
 import math
+import struct
 
 from ..client import HttpError
 from ..harness import FAIL, Result, ServerGone, expect
@@ -94,6 +96,21 @@ def run(ctx) -> None:
 
 
 def check(ctx, server, model: str) -> None:
+    with ctx.case(NAME, "base64", model, server):
+        check_wire_encoding(server, model)
+    if model == "embed-gemma:300m":
+        with ctx.case(NAME, "length-policy", model, server):
+            check_length_policy(server, model)
+        with ctx.case(NAME, "dimensions", model, server):
+            req = {"model": model, "input": SINGLE_INPUT}
+            native = embed(server, model, SINGLE_INPUT)[0]
+            expect(len(native) == 768, "wrong native dimension")
+            for dim in (128, 256, 512):
+                result = server.client.post_json("/v1/embeddings", {**req, "dimensions": dim})
+                v = result["data"][0]["embedding"]
+                norm = math.sqrt(sum(x*x for x in native[:dim]))
+                expect(len(v) == dim and all(abs(a - b / norm) < 1e-5 for a, b in zip(v, native)),
+                       f"{dim}-dimensional vector is not the normalized native prefix")
     with ctx.case(NAME, "single", model, server) as case:
         vectors = embed(server, model, SINGLE_INPUT)
         expect(len(vectors) == 1, f"expected 1 vector, got {len(vectors)}")
@@ -131,3 +148,32 @@ def check(ctx, server, model: str) -> None:
         case.data["cosine"] = round(similarity, 6)
         expect(similarity > MIN_DETERMINISTIC_COSINE,
                f"same input twice gave cosine {similarity:.6f}")
+
+
+def check_wire_encoding(server, model: str) -> None:
+    req = {"model": model, "input": BATCH_INPUTS}
+    floats = server.client.post_json("/v1/embeddings", {**req, "encoding_format": "float"})
+    encoded = server.client.post_json("/v1/embeddings", {**req, "encoding_format": "base64"})
+    expect(len(floats["data"]) == len(encoded["data"]) == len(BATCH_INPUTS), "wrong batch size")
+    expect(floats["usage"] == encoded["usage"], "encoding changed usage")
+    for i, (src, dest) in enumerate(zip(floats["data"], encoded["data"])):
+        expect(src["index"] == dest["index"] == i, "encoding changed the item order")
+        data = dest["embedding"]
+        expect(isinstance(data, str), f"data[{i}].embedding is not a base64 string")
+        values = src["embedding"]
+        expect(base64.b64decode(data, validate=True) == struct.pack(f"<{len(values)}f", *values),
+               f"data[{i}].embedding does not encode the float32 vector")
+
+
+def check_length_policy(server, model: str) -> None:
+    req = {"model": model, "input": " token" * 2300}
+    for body in (req, {**req, "input": ["short", req["input"]]}):
+        try:
+            server.client.post_json("/v1/embeddings", body)
+        except HttpError as exc:
+            expect(exc.status == 400, f"overlong input: HTTP {exc.status}")
+        else:
+            raise AssertionError("OpenAI route silently truncated the input")
+    legacy = server.client.post_json("/api/embeddings", {**req, "encoding_format": "base64"})
+    expect(isinstance(legacy["data"][0]["embedding"], list), "legacy output changed")
+    expect(legacy["usage"]["prompt_tokens"] == 2048, "legacy truncation changed")
