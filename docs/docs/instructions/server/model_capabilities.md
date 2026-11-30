@@ -15,9 +15,15 @@ A client that lets you add your own endpoint (VS Code's custom endpoint, the pi 
 
 ## What the listing returns
 
+```powershell
+Invoke-RestMethod http://127.0.0.1:52625/v1/models | ConvertTo-Json -Depth 5
+```
+
 ```bash
 curl http://127.0.0.1:52625/v1/models
 ```
+
+> In PowerShell, `curl` is an alias for `Invoke-WebRequest`; use `Invoke-RestMethod` as above, or `curl.exe`.
 
 Each entry keeps the OpenAI fields (`id`, `object`, `created`, `owned_by`) and the two fields that say where the model runs (`backend`, `device`), and adds:
 

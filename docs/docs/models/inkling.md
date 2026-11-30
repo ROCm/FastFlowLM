@@ -20,7 +20,7 @@ parent: Models
 
 ▶️ Run with FastFlowLM in PowerShell:
 
-```shell
+```powershell
 flm run inkling-2:mini
 ```
 

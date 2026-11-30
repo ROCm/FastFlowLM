@@ -3,6 +3,7 @@
 ///        Origin/Host policy, CORS headers, and the 400s the Ollama-style handlers answer for a
 ///        missing or mistyped field. No NPU needed.
 #include "http_guard.hpp"
+#include "openai_generation_params.hpp"
 
 #include <cstdio>
 #include <fstream>
@@ -237,6 +238,48 @@ void test_cors_headers() {
     CHECK(header(a, "Vary").empty());
 }
 
+void test_generation_parameters() {
+    using flm::openai::validate_generation_params;
+    const auto int_max = (std::numeric_limits<int>::max)();
+    const auto uint_max = (std::numeric_limits<uint64_t>::max)();
+    struct Row { const char* field; ojson valid, invalid; };
+    const Row rows[] = {
+        {"n", {1}, {0, 2, "1", 1.0, true}},
+        {"max_tokens", {1, int_max}, {0, -1, 0.5, "8", uint_max}},
+        {"max_completion_tokens", {1, int_max}, {0, -1, 0.5, true, uint_max}},
+        {"top_k", {-1, 0, 1, int_max}, {-2, 1.5, "2", uint_max}},
+        {"temperature", {0, 0.5, 2}, {-0.1, 2.1, "1"}},
+        {"top_p", {0, 0.5, 1}, {-0.1, 1.1, false}},
+        {"min_p", {0, 0.5, 1}, {-0.1, 1.1, "0"}},
+        {"presence_penalty", {-2, 0, 2}, {-2.1, 2.1, true}},
+        {"frequency_penalty", {-2, 0, 2}, {-2.1, 2.1, "0"}},
+        {"repetition_penalty", {0.5, 1, 2}, {0, -1, "1", 1e-300, 1e300}},
+        {"seed", {-1, 0, uint_max}, {0.5, "7"}},
+        {"repeat_last_n", {-1, 0, uint_max}, {-2, 0.5, false}},
+        {"think", {true, false}, {1, "false"}}, {"stream", {true, false}, {0, "true"}},
+        {"model", {"qwen3:0.6b"}, {1}}, {"backend", {"flm"}, {false}},
+        {"reasoning_effort", {"high", "0.4"}, {0.4}},
+        {"min_tokens", {0, 2}, {-1, 1.5, uint_max}}, {"ignore_eos", {false}, {1}},
+        {"image-max-tokens", {-1, 256}, {0.5, uint_max}}, {"conversational_mode", {true}, {"no"}},
+    };
+    for (bool chat : {true, false}) {
+        CHECK(!validate_generation_params(ojson::object(), chat));
+        CHECK(!validate_generation_params(ojson::array({"hi"}), chat));
+        for (const auto& [field, good, bad] : rows) {
+            CHECK(!validate_generation_params(ojson{{field, nullptr}}, chat));
+            for (const auto& v : good) CHECK(!validate_generation_params(ojson{{field, v}}, chat));
+            for (const auto& v : bad) CHECK(is_400_for(validate_generation_params(ojson{{field, v}}, chat), field));
+        }
+    }
+    for (const auto& n : ojson{0, 20, nullptr})
+        CHECK(!validate_generation_params(ojson{{"logprobs", true}, {"top_logprobs", n}}, true));
+    for (const auto& n : ojson{-1, 21, 0.5, uint_max})
+        CHECK(is_400_for(validate_generation_params(ojson{{"logprobs", true}, {"top_logprobs", n}}, true), "top_logprobs"));
+    CHECK(is_400_for(validate_generation_params(ojson{{"top_logprobs", 0}}, true), "top_logprobs"));
+    CHECK(is_400_for(validate_generation_params(ojson{{"logprobs", 1}}, true), "logprobs"));
+    CHECK(!validate_generation_params(ojson{{"logprobs", 1}}, false));  // not the chat field
+}
+
 void test_required_fields() {
     std::printf("required fields\n");
     const ojson empty = ojson::object();
@@ -287,6 +330,7 @@ int main() {
     test_origins();
     test_hosts();
     test_cors_headers();
+    test_generation_parameters();
     test_required_fields();
     if (failures) {
         std::printf("%d check(s) failed\n", failures);

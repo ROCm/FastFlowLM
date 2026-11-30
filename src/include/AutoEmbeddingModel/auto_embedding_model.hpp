@@ -37,6 +37,8 @@ public:
     EmbeddingCancelled() : std::runtime_error("Embedding request cancelled") {}
 };
 
+enum class EmbeddingPolicy { OpenAI, Legacy };
+
 struct EmbeddingResult {
     std::vector<float> values;
     uint64_t prompt_tokens = 0;
@@ -80,5 +82,6 @@ public:
 	
 	virtual void load_model(std::string model_path, json model_info, bool enable_preemption) {}
     virtual EmbeddingResult embed(const json& request,
-                                  std::function<bool()> cancelled = [] { return false; }) = 0;
+                                  std::function<bool()> cancelled = [] { return false; },
+                                  EmbeddingPolicy policy = EmbeddingPolicy::Legacy) = 0;
 };

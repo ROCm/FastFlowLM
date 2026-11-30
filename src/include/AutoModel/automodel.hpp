@@ -614,6 +614,8 @@ public:
 	/// \brief Set the frequency penalty
 	/// \param frequency_penalty the frequency penalty
 	void set_frequency_penalty(float frequency_penalty);
+	/// Set either signed additive penalty without changing the other model default.
+	void set_additive_penalties(std::optional<float> presence, std::optional<float> frequency);
 
 	/// \brief Set the penalty window
 	/// \param penalty_window how many generated tokens the penalties look at:
