@@ -53,7 +53,7 @@ void Qwen3_5_Omni::setup_tokenizer(std::string model_path) {
         this->has_bos_token ? tokenizer_config["bos_token"] : "",
         tokenizer_config["eos_token"]);
 
-    this->bos_token_id = this->has_bos_token ? tokenizer_config["bos_token_id"].get<int>() : -1;
+    this->bos_token_id = this->has_bos_token ? this->_checked_bos_token_id(tokenizer_config) : -1;
     this->eos_token = tokenizer_config["eos_token"].get<std::string>();
     this->eos_token_ids.clear();
     for (auto& token : tokenizer_config["eos_token_id"]) {
@@ -135,8 +135,8 @@ void Qwen3_5_Omni::load_model(std::string model_path, json model_info, int defau
     config.min_p = 0.0;
     config.temperature = 0.7;
     config.rep_penalty = 1.0;
-    config.freq_penalty = 1.0;
-    config.pre_penalty = 1.5f;
+    config.freq_penalty = 0.0f;
+    config.pre_penalty = 1.5f;  // Qwen model card: presence_penalty 1.5 (subtracted, 0 = neutral)
     this->set_sampler(config);
 
     this->is_model_loaded = true;
