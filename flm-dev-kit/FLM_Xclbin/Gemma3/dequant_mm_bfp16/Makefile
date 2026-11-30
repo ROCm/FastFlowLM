@@ -14,6 +14,10 @@ KERNEL_ARGS := -DMODEL_TYPE=${MODEL_TYPE}
 ifneq ($(filter %_STUB,$(MODEL_TYPE)),)
 KERNEL_ARGS += -DKERNEL_STUB
 endif
+# MODEL_TYPE=<name>_M64[...] gives each core row 64 batch rows instead of 128: a pass is 256 rows, not 512 (README "256-row passes")
+ifneq ($(findstring _M64,$(MODEL_TYPE)),)
+KERNEL_ARGS += -DNPU_M_TILE_ROWS=64
+endif
 IRON_ARGS := ${MODEL_TYPE}
 
 ITERATION ?= 1

@@ -142,3 +142,33 @@ Same test as above (same random data), floor vs round half to even:
 
 The bias is gone (ratio near 0 on every shape), the error against fp32 about halves (1 - cos 1.2e-4 -> 0.6e-4 for q),
 and the time does not change (one register write per call). Program size unchanged (3952 / 3984 bytes).
+
+### 256-row passes: the `_M64` build (2026-11-30)
+
+The original needs `L % 512 == 0`, so a prompt of up to 256 tokens (the engine pads to 256) pays for 512 rows. A build
+whose `MODEL_TYPE` contains `_M64` gives each core row 64 batch rows instead of 128 (`-DNPU_M_TILE_ROWS=64` for the cores,
+`m = 64` in `iron/`): a pass is 256 rows x 512 outputs and the host pads to 256. What changes with m: the cores' y
+accumulator and their row loop (`NPU_M_TILE`), the memtile x buffer (m rows x 512 k) and its two halves, the memtile y
+buffers (they already used m), and on the host the X packing (blocks of m rows, `m / 16` row groups per slab) and the
+sequence (`gen_dequant_mm_512(..., desired_m)`). Everything else is the same code; the 128-row build's MLIR is
+byte-identical to before. `make bitstream MODEL_TYPE=GEMMA3_4B_M64` (and `GEMMA3_4B_M64_STUB`); test with `KT_M=64`.
+
+The smaller y accumulator moves the RTP buffers: `K_div_k` 40192 (even rows) / 45568 (odd rows), `rtp_act` 55296 / 45632
+(the 128-row build: 53760 / 61952 and 53824 / 62016). `host/seq_gen.hpp` picks them by `desired_m`. Programs 3952 / 3984
+bytes (stub 1872).
+
+Same test as above (round half to even, same data), time in us:
+
+| shape (Din x Dout) | 64-row build at 256 / 512 / 1024 rows | its stub at 256 rows | 128-row build at 512 / 1024 rows |
+|---|---|---|---|
+| q (2560 x 2048) | 301 / 464 / 854 | 217 | 414 / 724 |
+| k, v (2560 x 1024) | 210 / 281 / 469 | 197 | 257 / 409 |
+| q k v in one (2560 x 4096) | 460 / 842 / 1897 | 332 | 727 / 1357 |
+| o (2048 x 2560) | 278 / 464 / 866 | 207 | 425 / 754 |
+| up, gate (2560 x 10240) | 1035 / 1975 / 4152 | 685 | 1672 / 3283 |
+| down (10240 x 2560) | 991 / 1867 / 4007 | 663 | 1556 / 3032 |
+
+Accuracy is the same as the 128-row build (cos 0.99990-0.99995 vs fp32, bias ratio <= 0.011). One layer (q k v in one, o,
+up, gate, down) at 256 rows: 3.80 ms with this build vs 6.05 ms for the 128-row build at 512 rows, so ~76 ms less per
+prompt of up to 256 tokens. From 512 rows on, the 128-row build is faster (more rows share each dequantized weight tile);
+at 768 rows the 64-row build is still a little ahead (~10.7 vs ~11.7 ms a layer, estimated from the 512-row numbers).

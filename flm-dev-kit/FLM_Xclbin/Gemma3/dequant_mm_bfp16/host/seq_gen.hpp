@@ -18,18 +18,23 @@
 // them from
 //   build/bitstream/from_iron/dequant_mm.mlir.prj/input_with_addresses.mlir
 // (grep for K_div_k_2_7 / rtp_act_2_7 and K_div_k_3_0 / rtp_act_3_0).
+// RTP addresses of the 128-row build (build/<MODEL_TYPE>/xclbins/rtp_addresses.txt) ...
 static constexpr uint32_t CT_rtp_address_even_row  = 53760;
 static constexpr uint32_t act_rtp_address_even_row = 53824;
 static constexpr uint32_t CT_rtp_address_odd_row   = 61952;
 static constexpr uint32_t act_rtp_address_odd_row  = 62016;
+// ... and of the 64-row build (_M64): its y_acc is half the size, so the buffers sit elsewhere
+static constexpr uint32_t CT_rtp_address_even_row_m64  = 40192;
+static constexpr uint32_t act_rtp_address_even_row_m64 = 55296;
+static constexpr uint32_t CT_rtp_address_odd_row_m64   = 45568;
+static constexpr uint32_t act_rtp_address_odd_row_m64  = 45632;
 
-void gen_dequant_mm_512(npu_sequence* seq, const uint32_t L, const uint32_t Din, const uint32_t Dout, const size_t weight_offset, const size_t out_offset, const int rtp_act){
+void gen_dequant_mm_512(npu_sequence* seq, const uint32_t L, const uint32_t Din, const uint32_t Dout, const size_t weight_offset, const size_t out_offset, const int rtp_act, const uint32_t desired_m = 128){
     static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
 
     static constexpr int m = QXNX_ROW_BLOCK_SIZE;
     static constexpr int k = QXNX_COL_BLOCK_SIZE;
     static constexpr uint32_t elems = m * k;
-    static constexpr uint32_t desired_m = 128;
     static constexpr uint32_t desired_k = 512;
     static constexpr uint32_t desired_n = 64;
     //  %K_div_k_2_7 = aie.buffer(%tile_7_2) {address = 54784 : i32, sym_name = "K_div_k_2_7"} : memref<16xi32>
@@ -55,20 +60,20 @@ void gen_dequant_mm_512(npu_sequence* seq, const uint32_t L, const uint32_t Din,
     for (int row = 2; row < 6; row+=2){
         for (int col = 0; col < columns; col++){
             npu_tiles tile = get_tile(row, col);
-            seq->rtp_write(tile, CT_rtp_address_even_row, K_div_k);
-            seq->rtp_write(tile, act_rtp_address_even_row, rtp_act);
+            seq->rtp_write(tile, desired_m == 64 ? CT_rtp_address_even_row_m64 : CT_rtp_address_even_row, K_div_k);
+            seq->rtp_write(tile, desired_m == 64 ? act_rtp_address_even_row_m64 : act_rtp_address_even_row, rtp_act);
         }
     }
     for (int row = 3; row < 6; row+=2){
         for (int col = 0; col < columns; col++){
             npu_tiles tile = get_tile(row, col);
-            seq->rtp_write(tile, CT_rtp_address_odd_row, K_div_k);
-            seq->rtp_write(tile, act_rtp_address_odd_row, rtp_act);
+            seq->rtp_write(tile, desired_m == 64 ? CT_rtp_address_odd_row_m64 : CT_rtp_address_odd_row, K_div_k);
+            seq->rtp_write(tile, desired_m == 64 ? act_rtp_address_odd_row_m64 : act_rtp_address_odd_row, rtp_act);
         }
     }
 
     // one 128-row x 512-k slab of X is 1024 tiles of 72 B; a block holds K_div_k slabs
-    static constexpr uint32_t x_slab_bytes = desired_m * desired_k * 9 / 8;
+    const uint32_t x_slab_bytes = desired_m * desired_k * 9 / 8;
     const uint32_t x_block_bytes = K_div_k * x_slab_bytes;
 
     for (int i = 0; i < M_div_m; i++){

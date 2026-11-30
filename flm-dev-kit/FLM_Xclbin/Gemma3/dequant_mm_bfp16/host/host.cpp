@@ -80,14 +80,14 @@ static void bfp16_rne_k(bf16* v, size_t rows, size_t k) {
 /// X as the kernel wants it: for every 128-row block, every 512-wide k slab, 1024 tiles of 8 rows x 8 k (72 B each), ordered
 /// [k slice of 256 (2)][16-row group (8)][k half of 128 (2)][k tile (16)][row tile in the group (2)].  The cores then read each
 /// 2304 B packet front to back, and every copy on the way (DRAM -> memtile -> core) is linear.
-static void pack_x_bfp(uint8_t* out, const bf16* x, size_t rows_valid, size_t rows_padded, size_t K) {
-    const size_t slab_bytes = 128 * 512 * 9 / 8;
-    for (size_t blk = 0; blk < rows_padded / 128; blk++)
+static void pack_x_bfp(uint8_t* out, const bf16* x, size_t rows_valid, size_t rows_padded, size_t K, size_t m = 128) {
+    const size_t slab_bytes = m * 512 * 9 / 8;
+    for (size_t blk = 0; blk < rows_padded / m; blk++)
     for (size_t slab = 0; slab < K / 512; slab++) {
         uint8_t* p = out + (blk * (K / 512) + slab) * slab_bytes;
-        for (int j = 0; j < 2; j++) for (int i = 0; i < 8; i++) for (int v = 0; v < 2; v++)
+        for (int j = 0; j < 2; j++) for (int i = 0; i < (int)(m / 16); i++) for (int v = 0; v < 2; v++)
         for (int kt = 0; kt < 16; kt++) for (int z = 0; z < 2; z++) {
-            const size_t r0 = blk * 128 + i * 16 + z * 8;
+            const size_t r0 = blk * m + i * 16 + z * 8;
             const size_t k0 = slab * 512 + j * 256 + v * 128 + kt * 8;
             for (int r = 0; r < 8; r++) {
                 float vals[8] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -129,6 +129,9 @@ int main(int argc, char **argv) {
 
     uint32_t L_in = getenv("KT_L") ? atoi(getenv("KT_L")) : 1024;
     std::cout << "[DEBUG] L_in: " << L_in << std::endl;
+    // KT_M: batch rows per core row, 128 (default build) or 64 (an _M64 build); a pass is 4 m rows
+    const uint32_t m_rows = getenv("KT_M") ? atoi(getenv("KT_M")) : 128;
+    const uint32_t pass_rows = 4 * m_rows;
     uint32_t L_chunk = 256;
     uint32_t L_padded = round_up_to_multiple(L_in, L_chunk);
     std::cout << "[DEBUG] L_padded: " << L_padded << std::endl;
@@ -142,12 +145,12 @@ int main(int argc, char **argv) {
 
     npu_app q_proj = dequant_mm->create_app();
     // (L, Din, Dout, weight_offset, out_offset, rtp_act) -- see gen_dequant_mm_512
-    gen_dequant_mm_512(q_proj.seq(), L_in, D, DQ, 0, 0, 0);
+    gen_dequant_mm_512(q_proj.seq(), round_up_to_multiple(L_in, pass_rows), D, DQ, 0, 0, 0, m_rows);
 
     buffer<u8> quant_q_weights = q_proj.create_bo_buffer<u8>(q4_1_size((size_t)D * DQ));
     // X travels as bfp16ebs8 (1.125 bytes per value), packed by pack_x_bfp
-    buffer<u8> buffer_x = q_proj.create_bo_buffer<u8>((size_t)round_up_to_multiple(L_padded, 512u) * D * 9 / 8);
-    buffer<bf16> buffer_q = q_proj.create_bo_buffer<bf16>((size_t)L_padded * DQ);
+    buffer<u8> buffer_x = q_proj.create_bo_buffer<u8>((size_t)round_up_to_multiple(L_padded, pass_rows) * D * 9 / 8);
+    buffer<bf16> buffer_q = q_proj.create_bo_buffer<bf16>((size_t)round_up_to_multiple(L_padded, pass_rows) * DQ);
 
     //////////////////////////// setup npu xclbins  ////////////////////////////
     //////////////////////////// Start  ////////////////////////////
@@ -182,7 +185,7 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < x.size(); i++) x[i] = bf16(dist(rng));
     }
     buffer_x.memset((uint8_t)0);
-    pack_x_bfp(buffer_x.data(), x.data(), L_in, round_up_to_multiple(L_padded, 512u), D);
+    pack_x_bfp(buffer_x.data(), x.data(), L_in, round_up_to_multiple(L_padded, pass_rows), D, m_rows);
     buffer_x.sync_to_device();
 
     buffer_q.memset(bf16(-1.0f));

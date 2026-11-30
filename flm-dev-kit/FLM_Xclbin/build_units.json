@@ -133,10 +133,12 @@
     },
     "Gemma3/dequant_mm_bfp16": {
       "model_types": [
-        "GEMMA3_4B"
+        "GEMMA3_4B",
+        "GEMMA3_4B_M64"
       ],
       "artifacts": [
-        "xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B"
+        "xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B",
+        "xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B_M64"
       ]
     },
     "Gemma3/gemma_npu_lm_bin": {

@@ -225,25 +225,25 @@ def dequant_mm_memtile(tile: tile_with_location, mctx: mlir_context):
 
         with block[4]:
             lock_acquire(x_cons_lock_0, 1)
-            aie.dma_bd(x_buffer_0, offset = 0, len = 72 * 512 // 2)
+            aie.dma_bd(x_buffer_0, offset = 0, len = 72 * 4 * m // 2)
             lock_release(x_cons_lock_1, 1)
             aie.next_bd(block[5])
 
         with block[5]:
             lock_acquire(x_cons_lock_1, 1)
-            aie.dma_bd(x_buffer_0, offset = 72 * 512 // 2, len = 72 * 512 // 2)
+            aie.dma_bd(x_buffer_0, offset = 72 * 4 * m // 2, len = 72 * 4 * m // 2)
             lock_release(x_prod_lock, 1)
             aie.next_bd(block[6])
 
         with block[6]:
             lock_acquire(x_cons_lock_0, 1)
-            aie.dma_bd(x_buffer_1, offset = 0, len = 72 * 512 // 2)
+            aie.dma_bd(x_buffer_1, offset = 0, len = 72 * 4 * m // 2)
             lock_release(x_cons_lock_1, 1)
             aie.next_bd(block[7])
 
         with block[7]:
             lock_acquire(x_cons_lock_1, 1)
-            aie.dma_bd(x_buffer_1, offset = 72 * 512 // 2, len = 72 * 512 // 2)
+            aie.dma_bd(x_buffer_1, offset = 72 * 4 * m // 2, len = 72 * 4 * m // 2)
             lock_release(x_prod_lock, 1)
             aie.next_bd(block[4])
 

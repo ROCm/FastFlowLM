@@ -18,12 +18,11 @@ from utils import dma_mm2s_ch, dma_s2mm_ch, flow_mm2s_ch, flow_s2mm_ch, connect_
 from utils import dma_port, connect_port
 from dequant_mm_tile import dequant_mm_memtile, dequant_mm_tile
 
-def flow_arch():
+def flow_arch(m = 128):
     dev = aie.AIEDevice.npu2
     total_cols = 8
     total_rows = 4
 
-    m = 128
     k = 512
     n = 64
     
@@ -51,9 +50,9 @@ def flow_arch():
 
             mctx = mlir_context()
             # X arrives as bfp16ebs8 tiles (9 bytes per 8 values), already in the order the core eats them; both buffers are sized as bf16 words
-            # core: 16 rows x 128 k = 32 tiles of 72 B = 2304 B;  memtile: 128 rows x 512 k = 1024 tiles = 73728 B
+            # core: 16 rows x 128 k = 32 tiles of 72 B = 2304 B;  memtile: m rows x 512 k = 8 m tiles = 576 m B
             x_ty = mctx.data_ty('x_ty', (9, 128), x_dtype)
-            x_mem_ty = mctx.data_ty('x_mem_ty', (72, 512), x_dtype)
+            x_mem_ty = mctx.data_ty('x_mem_ty', (72, 4 * m), x_dtype)
             qw_ty = mctx.data_ty('qw_ty', (qw_size, 1), qw_dtype)
             # two n slices of bfp16ebs8 tiles (1.125 bytes per weight), sized as bf16 words: 2 * n_slice * k_slice * 9 / 8 / 2
             w_ty = mctx.data_ty('w_ty', (2 * n_slice * 9 // 16, k_slice), w_dtype) 
@@ -119,4 +118,6 @@ def flow_arch():
 
 
 if __name__ == "__main__":
-    flow_arch()
+    # MODEL_TYPE (first argument): one containing _M64 gives each core row 64 batch rows
+    model_type = sys.argv[1] if len(sys.argv) > 1 else ""
+    flow_arch(64 if "_M64" in model_type else 128)

@@ -28,7 +28,10 @@ constexpr int   GGML_GROUP_SIZE     = 32;
 constexpr int PARALLEL_ROWS = 16;
 
 constexpr bfloat16 exp_scale = 1.44269504089;
-constexpr int NPU_M_TILE = 128;
+#ifndef NPU_M_TILE_ROWS
+#define NPU_M_TILE_ROWS 128
+#endif
+constexpr int NPU_M_TILE = NPU_M_TILE_ROWS;
 constexpr int NPU_K_TILE = 512;
 constexpr int NPU_N_TILE = 64;
 constexpr int m_slice = 16;
