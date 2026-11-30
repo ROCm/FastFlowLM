@@ -61,7 +61,7 @@ public:
 
     void handle_embeddings(const json& request,
                           std::function<void(const json&)> send_response,
-                          StreamResponseCallback send_streaming_response,
+                          EmbeddingPolicy policy,
                           std::function<bool()> cancelled = [] { return false; });
     
 
