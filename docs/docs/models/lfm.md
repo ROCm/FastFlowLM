@@ -19,7 +19,7 @@ parent: Models
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run lfm2:1.2b
 ```
 
@@ -39,7 +39,7 @@ flm run lfm2:1.2b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run lfm2:2.6b
 ```
 
@@ -59,7 +59,7 @@ flm run lfm2:2.6b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run lfm2-trans:2.6b
 ```
 
@@ -81,7 +81,7 @@ flm run lfm2-trans:2.6b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run lfm2.5-it:1.2b
 ```
 
@@ -101,7 +101,7 @@ flm run lfm2.5-it:1.2b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run lfm2.5-tk:1.2b
 ```
 
@@ -123,7 +123,7 @@ flm run lfm2.5-tk:1.2b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run lfm3:1.7b
 ```
 

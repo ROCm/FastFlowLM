@@ -54,7 +54,7 @@ Enter **Name**, **Email**, and **Password** to create a local account.
 ### 🚀 Step 4: Serve FastFlowLM with a Model
 Open **PowerShell** and start the server:
 
-```shell
+```powershell
 flm serve llama3.2:1b
 ```
 
@@ -84,8 +84,8 @@ This guide walks you through using `docker-compose.yaml` to run Open WebUI conne
 
 Open PowerShell and run:
 
-```shell
-mkdir open-webui && cd open-webui
+```powershell
+mkdir open-webui; cd open-webui
 ```
 
 This creates a clean workspace for your Docker setup.
@@ -139,7 +139,7 @@ volumes:
 
 ### ▶️ Step 3: Launch the Open WebUI Container (in PowerShell)
 
-```shell
+```powershell
 docker compose up -d
 ```
 > It could take up to 1 min before you can access Open WebUI.
@@ -175,7 +175,7 @@ You can now use `FastFlowLM` directly in Open WebUI.
 
 ### 🧼 Step 6: Stop or Clean Up (in PowerShell)
 
-```shell
+```powershell
 docker compose stop
 ```
 
