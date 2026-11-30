@@ -1,29 +1,7 @@
-# attn_fused/config.toml -- the default model numbers of attn_fused
-# (Qwen3.6-35B-A3B).
-#
-# attn_fused/iron/attn_fused_design.py reads this file. An engine can give its
-# own file: make -C attn_fused package CONFIG=PATH. The file must have each
-# key below and no other key.
-
-# Dimension of a head (q, k and v). The design supports 256 only.
 HEAD_DIM = 256
-
-# Query heads. Q_HEADS / KV_HEADS heads share one kv head.
 Q_HEADS = 16
-
-# Key / value heads. The design supports 2 (5 units for each head) and 4 (2
-# units for each head).
 KV_HEADS = 2
-
-# Dimensions of a head that get the rope (rotate-half): 64.
 ROPE_DIM = 64
-
-# The epsilon of the RMS norm.
-EPS = 1e-6
-
-# q / k RMS norm (Qwen3: true; Llama: false). false: no norm weights, the rope only.
+EPS = 1e-06
 HAS_QK_NORM = true
-
-# Output gate (Qwen3.5 / 3.6: true; Llama: false). true: the qkv row has a gate after q and the output is
-# sigmoid(gate) * attention. false: the qkv row is q | k | v and the output is the attention.
 HAS_GATE = true
