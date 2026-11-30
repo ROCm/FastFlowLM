@@ -295,6 +295,9 @@ void test_qwen_xml_grammar_takes_template_calls() {
     // the value cannot swallow the end of its own call
     CHECK(!grammar.takes(one_call, render_calls(json::array({call("write_file", {{"path", "p"}, {"content", "a"}})})) +
                                        "\n<tool_call>\n<function=ping>\n</function>\n</tool_call>"));
+    // nor can a second call without its opener, which the parser would read as a call
+    CHECK(!grammar.takes(one_call, render_calls(json::array({call("write_file", {{"path", "p"}, {"content", "a"}})})) +
+                                       "\n<function=ping>\n</function>\n</tool_call>"));
 }
 
 // ---------------------------------------------------------------- parser
@@ -366,6 +369,60 @@ void test_tool_tag_in_prose() {
     CHECK_EQ(parse(QWEN_XML, "Sure.\n<tool_call>\n", true).content, "Sure.");
     // and a cut off generation leaves no tag behind
     CHECK_EQ(parse(QWEN_XML, "Sure.\n<tool_call>\n").content, "Sure.");
+}
+
+void test_call_without_opener_after_call() {
+    std::printf("a parallel call that left out its <tool_call> opener is still a call\n");
+    // Qwen3.6-35B-A3B on the NPU writes the second call of a batch this way: after the first </tool_call> it goes
+    // straight to <function=...>, and still closes with </tool_call>. Taken as prose, that call never ran.
+    const std::string text = "I'll start by writing the spec.\n\n"
+                             "<tool_call>\n<function=write_file>\n<parameter=path>\n/a/SPEC.md\n</parameter>\n"
+                             "<parameter=content>\nx\n</parameter>\n</function>\n</tool_call>\n"
+                             "<function=set_flag>\n<parameter=on>\ntrue\n</parameter>\n<parameter=count>\n5\n"
+                             "</parameter>\n</function>\n</tool_call>";
+    chat_msg msg = parse(QWEN_XML, text);
+    CHECK_EQ(msg.content, "I'll start by writing the spec.");
+    CHECK(msg.tool_calls.size() == 2);
+    if (msg.tool_calls.size() == 2) {
+        CHECK_EQ(msg.tool_calls[0].name, "write_file");
+        CHECK_EQ(msg.tool_calls[1].name, "set_flag");
+        CHECK_EQ(msg.tool_calls[1].arguments, "{\"on\":true,\"count\":5}");
+    }
+    check_prefix_stable(QWEN_XML, text, "call without opener after a call");
+
+    // a third one the same way, and one cut off by the end of the generation
+    const std::string three = text + "\n<function=ping>\n</function>\n</tool_call>\n<function=set_flag>\n<parameter=on>\nfalse\n";
+    msg = parse(QWEN_XML, three);
+    CHECK(msg.tool_calls.size() == 4);
+    CHECK_EQ(msg.content, "I'll start by writing the spec.");
+    check_prefix_stable(QWEN_XML, three, "calls without opener, the last cut off");
+
+    // only right after a call: "<function=" elsewhere is text
+    CHECK_EQ(parse(QWEN_XML, "Write <function=name> to start a call.").content, "Write <function=name> to start a call.");
+    const std::string after_prose = render_calls(json::array({call("ping", json::object())})) +
+                                    "\nThen <function=ping> again.";
+    msg = parse(QWEN_XML, after_prose);
+    CHECK(msg.tool_calls.size() == 1);
+    CHECK_EQ(msg.content, "Then <function=ping> again.");
+    check_prefix_stable(QWEN_XML, after_prose, "prose naming <function= after a call");
+    // known limit: prose that starts with the tag right after a call is read as a call, as after a bare <tool_call>
+    msg = parse(QWEN_XML, render_calls(json::array({call("ping", json::object())})) +
+                          "\n<function=name> is the tag that starts a call.");
+    CHECK(msg.tool_calls.size() == 2);
+
+    // one that left out its </tool_call> too ends where the next call starts, rather than taking that call's end
+    const std::string call_a = render_calls(json::array({call("write_file", {{"path", "/a"}, {"content", "x"}})}));
+    const std::string call_c = render_calls(json::array({call("write_file", {{"path", "/c"}, {"content", "z"}})}));
+    const std::string unclosed = call_a + "\n<function=write_file>\n<parameter=path>\n/b\n</parameter>\n"
+                                          "<parameter=content>\ny\n</parameter>\n</function>\n" + call_c;
+    msg = parse(QWEN_XML, unclosed);
+    CHECK(msg.tool_calls.size() == 3);
+    if (msg.tool_calls.size() == 3) {
+        CHECK_EQ(msg.tool_calls[1].arguments, json({{"path", "/b"}, {"content", "y"}}).dump());
+        CHECK_EQ(msg.tool_calls[2].arguments, json({{"path", "/c"}, {"content", "z"}}).dump());
+    }
+    CHECK_EQ(msg.content, "");
+    check_prefix_stable(QWEN_XML, unclosed, "call without opener or end before a call");
 }
 
 void test_value_holding_closing_tags() {
@@ -1516,6 +1573,7 @@ int main() {
     test_call_without_arguments();
     test_stray_reasoning_end();
     test_tool_tag_in_prose();
+    test_call_without_opener_after_call();
     test_value_holding_closing_tags();
     test_argument_types();
     test_streams_extend();
