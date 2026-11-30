@@ -211,7 +211,7 @@ flm serve llama3.2:1b
 
 Show current FLM port (default) in PowerShell:  
   
-```shell
+```powershell
 flm port
 ```
 
@@ -242,12 +242,12 @@ Set the context length with `--ctx-len` (or `-c`).
 In PowerShell, run:
 
 For **CLI mode**:
-```shell
+```powershell
 flm run llama3.2:1b --ctx-len 8192
 ```
 
 For **Server mode**:
-```shell
+```powershell
 flm serve llama3.2:1b --ctx-len 8192
 ```
 

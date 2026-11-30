@@ -77,7 +77,7 @@ The default context length for each model can be found [here](https://fastflowlm
 
 To change it at launch, in PowerShell, run:
 
-```bash
+```powershell
 flm serve llama3.2:1b --ctx-len 8192
 ```
 
@@ -88,7 +88,7 @@ flm serve llama3.2:1b --ctx-len 8192
 
 Show current FLM port (default) in PowerShell:  
   
-  ```shell
+  ```powershell
   flm port
   ```
 
@@ -152,7 +152,7 @@ This keeps processing stable and orderly when multiple requests arrive.
 
 To change it at launch, in PowerShell, run:
   
-```shell
+```powershell
 flm serve llama3.2:1b --q-len 20
 ```
 
@@ -166,7 +166,7 @@ Set the maximum number of concurrent socket connections to control network resou
 
 To change it at launch, in PowerShell, run:
 
-```shell
+```powershell
 flm serve llama3.2:1b --socket 20
 ```
 
