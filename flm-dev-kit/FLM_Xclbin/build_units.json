@@ -546,13 +546,33 @@
         "QWEN3_5_0_8B",
         "QWEN3_5_2B",
         "QWEN3_5_4B",
+        "QWEN3_5_4B_Q4K",
         "QWEN3_5_9B"
       ],
       "artifacts": [
         "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_0_8B",
         "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_2B",
         "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_4B",
+        "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_4B_Q4K",
         "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_9B"
+      ]
+    },
+    "Qwen3_5/prefill_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen3_5_prefill_switches"
+      ]
+    },
+    "Qwen3_5/decode_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen3_5_decode_switches"
+      ]
+    },
+    "Qwen3_5/vision_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen3_5_vision_switches"
       ]
     },
     "Qwen3_5/qwen3_5_decoding": {

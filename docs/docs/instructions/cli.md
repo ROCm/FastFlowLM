@@ -323,7 +323,6 @@ flm run  qwen3.5-oga-hipep:9b
 - **No NPU required for OGA models.** Use a Windows build with `oga-hipep` enabled and a compatible AMD GPU. `flm list` shows the GPU packages without loading hip-ep. Starting an OGA model alone does not open the NPU or set its power mode. NPU sidecars still require an NPU. The server runs one generation request at a time. `/api/ps` identifies the loaded OGA chat model with `details.backend: "oga-hipep"` and `details.device: "gpu"`. `/v1/models` describes catalog defaults, not the running engine. It includes `backend` when the catalog identifies one, and `device` when its class is known. An embedding extension without a declared backend keeps its `owned_by` field but has neither label. Requesting an unavailable NPU model leaves the loaded GPU model and its conversation cache in place.
 - **Conversation state.** FLM keeps up to four conversations on the GPU, one OGA generator each, so that two chats, or an agent and its sub-agent, that take turns do not replay each other's history. A request goes to the generator holding the longest part of its prompt; with none, a new generator replays the whole prompt, in place of the least recently used one once all are in use. Exact token prefixes continue a generator, so a request does not run its tokens twice. For Qwen3.5, Qwen3.6, Qwen3.8 and gpt-oss, FLM also keeps a checkpoint at the end of each prompt, as on the NPU: a follow-up turn whose prompt starts with the previous prompt rewinds the generator to that checkpoint and runs only the rest, even when the chat template leaves the reasoning of earlier replies out, and the same prompt sent again (a retry, "regenerate") runs no prompt token at all. onnxruntime-genai 0.19 cannot rewind the Gemma 4 packages, so with thinking on a Gemma 4 follow-up replays the conversation; FLM warns at the first refused rewind and does not try again. Any other history, an edited earlier message, and every new or changed image replay the whole conversation (OGA takes images only when it starts a generator), as does every Gemma 4 request that carries an image, changed or not; `usage.prompt_tokens_details.cached_tokens` counts the tokens that were not run again.
 - **How many conversations.** `--prefix-slots N` sets how many generators to keep (default `4`, at most `32`; `0` keeps one, as before). Each holds the KV cache of the full context length: for `qwen3.5-oga-hipep:9b`, about 1.1 GiB at the default 32768 tokens and 4.1 GiB at 131072. The generators beyond the first must fit in `--prefix-cache-mb` (default `4096` MiB), so at a long `--ctx-len` FLM keeps fewer; the load log says how many (`OGA generators: up to N conversation(s) kept`). A new generator is made for each prompt that no kept one holds, and it stays until a later one replaces it, so after a few chats, edited messages or Gemma 4 thinking turns all of them hold their memory. On a machine with 32 GB or less, `--prefix-slots 2` or `--prefix-cache-mb 2048` leaves more for other programs.
-- **Laguna 2.1 context length.** `laguna2.1-oga-hipep` (`33b-a3b`, `118b-a8b`) defaults to 2048 tokens, not 32768. Its packages grow the KV cache by concatenation, and on hip-ep 0.5.3 each token generated at a context length the process has not generated at before takes more GPU memory, freed only when `flm` exits: 6 to 10 MiB below 2048 tokens, 13 to 19 MiB past that; repeating long replies adds 0.6 to 0.9 GiB now and then. On a Radeon 8060S with 96 GB of GPU memory, `118b-a8b` loads at about 58 GiB, and one reply generated to 2048 tokens takes the process to about 78 GiB, to 2560 tokens about 86 GiB, and to 3072 tokens past the 96 GB; `33b-a3b` loads at about 17 GiB and reaches about 34 GiB at 2048 tokens and 66 GiB at 4096. Past the GPU memory, Windows moves GPU memory to system memory and generation slows down; when that runs out too, the GPU stops responding and Windows resets it, and every request fails until `flm` is restarted. So a larger `--ctx-len` risks that, and restarting `flm` gives the memory back.
 
 ---
 
@@ -341,6 +340,13 @@ flm run   --model-dir C:\models\Qwen3.8-27B --family qwen3.5
 - **What FLM checks.** `genai_config.json`, `config.json`, `tokenizer.json`, and every model file `genai_config.json` names (`.onnx` and `.onnx.data`); `tokenizer_config.json`, `chat_template.jinja` and `processor_config.json` are used when present. FLM lists every missing file at once and starts nothing.
 - **How it runs.** FLM builds a catalog entry in memory from the folder. The tag is `<folder name>-oga-hipep:local` (lower case, other characters become `-`). Vision comes from `genai_config.json`; thinking and tools come from the chat template (`chat_template.jinja`, or `chat_template` in `tokenizer_config.json`). `/v1/models` and `/api/tags` list that tag; send it as `model`. `--ctx-len` and `--port` keep their usual defaults (the context length is the package's own limit, at most 32768).
 - **Nothing is downloaded or changed.** FLM never pulls, verifies, repairs or deletes files in a `--model-dir` folder, and `model_list.json` is not modified. `--model-dir` works with `run` and `serve` only, and not together with a model tag.
+- **`--think` and `--tools` override the template.** The chat template is only a guess: a template that mentions `tools` in a comment would turn tools on, and FLM cannot tell. Pass `--think on|off` or `--tools on|off` to set the flag yourself; leave it out and FLM reads the template as above. Both only work with `--model-dir`.
+  - **What they do.** They only pass the value through: it becomes the model's thinking or tools flag. What the model does with it is decided by that model's frontend, as it already is for catalog models.
+
+```shell
+flm serve --model-dir C:\models\Qwen3.8-27B --family qwen3.5 --tools off
+flm run   --model-dir C:\models\Qwen3.8-27B --family qwen3.5 --think on --tools on
+```
 
 ---
 
@@ -354,6 +360,31 @@ Set a custom port at launch:
   ```
 
 > ⚠️ `--port` (`-p`) only affects the **current run**; it won’t change the default port.
+
+---
+
+### 📁 Run an NPU Model Folder Without a Catalog Entry
+
+Run an NPU model package that is already on disk, and is not in `model_list.json`, with `--model-dir` and `--family`:
+
+```shell
+flm serve --model-dir C:\models\Qwen3-VL-4B-Instruct-NPU2 --family qwen3vl
+flm run   --model-dir C:\models\Qwen3-VL-4B-Instruct-NPU2 --family qwen3vl
+```
+
+- **The files say what it is.** `model.q4nx` marks an NPU package (backend `flm`, NPU). A folder without it is refused.
+- **`--family`** names the model family FLM runs the package with (`Qwen3-VL-4B-Instruct-NPU2` uses `qwen3vl`). It is required with `--model-dir`, and the other way round. If the family cannot run a folder in this build, FLM lists the families that can.
+- **What FLM checks.** `config.json`, `model.q4nx`, `tokenizer.json`; `tokenizer_config.json`, `chat_template.jinja` and `vision_weight.q4nx` (a vision-language model) are used when present. Other files in the folder, such as `.xclbin` files and the README, are not read. FLM lists every missing file at once and starts nothing.
+- **How it runs.** FLM builds a catalog entry in memory from the folder. The tag is `<folder name>:local` (lower case, other characters become `-`). Vision comes from `vision_weight.q4nx`; thinking and tools come from the chat template (`chat_template.jinja`, or `chat_template` in `tokenizer_config.json`). `/v1/models` and `/api/tags` list that tag; send it as `model`. `--ctx-len` and `--port` keep their usual defaults (the context length is the package's own limit, at most 32768).
+- **NPU kernels.** The `.xclbin` kernels are not read from the model folder: FLM runs its own, filed under `xclbins/<model name>`, one folder per shipped model. A folder named like a shipped model (for example `Qwen3-VL-4B-Instruct-NPU2`) uses that model's kernels. Under another name, FLM **refuses to start** and lists the kernel folders of the `--family` you can choose from. It never picks another model's kernels for you, not even when the family has only one. Running on them is your explicit choice, made with `--xclbin-folder` (`qwen3.5` has four sizes, for example):
+
+  ```shell
+  flm serve --model-dir C:\models\my-qwen35-npu --family qwen3.5 --xclbin-folder Qwen3.5-9B-NPU2
+  ```
+
+  FLM says which kernels the package runs on when you name them. Nothing checks that a package matches the kernels it is given; a mismatch gives wrong output or an NPU hang, not an error, and on Linux a hung run can wedge the `amdxdna` driver until a reboot. Name only the shipped model that your package was built from (same hidden size, layers, heads and vocabulary). An NPU package is built for one NPU generation, and FLM takes it to be this machine's.
+- **Nothing is downloaded or changed.** FLM never pulls, verifies, repairs or deletes files in a `--model-dir` folder, and `model_list.json` is not modified. `--model-dir` works with `run` and `serve` only, and not together with a model tag.
+- **Known limits.** A few engines recognise their model by the catalog entry's `size` (Qwen3 0.6B turns thinking off when it is exactly `600000000`), which a folder does not have; such a model keeps the engine's general behaviour. `flm_version` in an NPU package's `config.json` is not compared with this build's.
 
 ---
 
