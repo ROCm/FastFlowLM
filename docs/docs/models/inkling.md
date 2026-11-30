@@ -12,7 +12,7 @@ parent: Models
 - **Think:** Always (the model reasons before every answer; `reasoning_effort` sets how much, see below)
 - **Tool Calling Support:** Yes
 - **Base Model:** [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)
-- **FLM package:** [FastFlowLM/Inkling-2-Mini-NPU2](https://huggingface.co/FastFlowLM/Inkling-2-Mini-NPU2) ([ModelScope](https://modelscope.cn/models/amd/Inkling-2-Mini-NPU2))
+- **FLM package:** [amd/Inkling-2-Mini-NPU2](https://huggingface.co/amd/Inkling-2-Mini-NPU2) ([ModelScope](https://modelscope.cn/models/amd/Inkling-2-Mini-NPU2))
 - **Quantization:** Q4_K (importance matrix from [unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)), Q8_0 output head, BF16 vision tower
 - **Max Context Length:** 1M tokens (tested up to 64k)
 - **Default Context Length:** 64k tokens ([change default](https://fastflowlm.com/docs/instructions/cli/#-change-default-context-length-max))

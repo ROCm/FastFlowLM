@@ -102,7 +102,7 @@ AMD Ryzen™ AI MAX+ PRO 395 (Strix Halo) with 128 GB DRAM.
 ### 🎯 Accuracy
 
 The weights are converted from the llama.cpp Q4_K_M release, with the token embedding and the output head taken from the BF16
-checkpoint (see the [model card](https://huggingface.co/FastFlowLM/MiniCPM-V-4.7-35B-A3B-NPU2)). Greedy decoding; "BF16" is the
+checkpoint (see the [model card](https://huggingface.co/amd/MiniCPM-V-4.7-35B-A3B-NPU2)). Greedy decoding; "BF16" is the
 upstream checkpoint run with Hugging Face Transformers on the CPU.
 
 | **Check** | **FastFlowLM (NPU)** | **llama.cpp Q4_K_M (same GGUF)** | **BF16** |

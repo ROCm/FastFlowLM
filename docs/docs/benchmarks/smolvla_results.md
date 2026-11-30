@@ -37,7 +37,7 @@ The update runs the expert in bfp16 with rope inside the attention kernel, cache
 
 SmolVLA ships as a self-contained package. The model can be downloaded here:
 
-- HuggingFace: [FastFlowLM/smolvla-NPU2](https://huggingface.co/FastFlowLM/smolvla-NPU2)
+- HuggingFace: [amd/smolvla-NPU2](https://huggingface.co/amd/smolvla-NPU2)
 - ModelScope: [amd/smolvla](https://modelscope.cn/models/amd/smolvla)
 
 For the model card and usage notes, see [SmolVLA](/docs/models/smolvla/).
