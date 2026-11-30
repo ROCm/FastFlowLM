@@ -57,18 +57,10 @@ struct q4_1_block {
 /// \param w     rows x cols row major source weights (out_features x in_features)
 /// \param rows  out features, must be a multiple of 32
 /// \param cols  in features, must be a multiple of 256
-/// \brief fp32 -> bf16 truncating toward -infinity.
-///
-/// This is what the AIE srs does on `aie::accum::to_vector<bf16>()`, and the
-/// dequant core's only conversion is the `aie::mac(...).to_vector<bf16>()` in
-/// kernel/q4_core.h.  Rounding to nearest here instead costs ~8% of the
-/// reconstructed weights a 1 ulp mismatch against hardware.
-inline float q41_bf16_floor(float x) {
+/// \brief fp32 -> bf16 rounded half to even: what the dequant core does since it runs with conv_even (README "Rounding").
+inline float q41_bf16_rne(float x) {
     uint32_t u; std::memcpy(&u, &x, 4);
-    if (u & 0xFFFFu) {
-        if (u & 0x80000000u) u += 0x10000u;        // negative: away from zero
-        u &= 0xFFFF0000u;
-    }
+    u = (u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u;
     float o; std::memcpy(&o, &u, 4); return o;
 }
 
@@ -125,7 +117,7 @@ inline void q4_1_quantize_pack(u8* dst, bf16* w_deq, const bf16* w, int rows, in
                         int q = (int)lrintf(((float)src[c] - m) * inv_d);
                         q = std::clamp(q, 0, 15);
                         plane_base[c * (B::PARALLEL / 2)] |= (u8)(q << shift);
-                        if (deq) deq[c] = bf16(q41_bf16_floor(std::fma((float)q, d, m)));
+                        if (deq) deq[c] = bf16(q41_bf16_rne(std::fma((float)q, d, m)));
                     }
                 }
             }

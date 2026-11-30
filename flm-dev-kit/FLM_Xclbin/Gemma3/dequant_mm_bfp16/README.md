@@ -115,10 +115,10 @@ activations (normal, sigma 1); the CPU reference covers the first 64 rows, so th
 | 2 | own folder, standalone test vs CPU, stub build | yes (`run.exe`, `MODEL_TYPE=<name>_STUB`) |
 | 3 | `--aie-generate-txn` + `make_package.py` | not yet: only needed by the switch workflow (plan Phase 4) |
 | 4 | at most 5 buffer arguments, same order each call | 3: Y, X, W (W at an offset inside the layer buffer) |
-| 5 | runs on today's engine path first | to do (engine step) |
+| 5 | runs on today's engine path first | yes: the gemma3 engine's prefill (FLM_DLL `gemma_npu` README, "Prefill on the block-float kernel (P2)") |
 | 6 | no reliance on zeroed `.bss` or data left in the tile | flags in `.data`; `y_acc` zeroed at each call; `w_buffer` written before read |
 | 7 | locks acquire >= n only, no cross-column chain | yes; the pair's shared locks are in one column (`_down_lock_*` = the tile below) |
-| 8 | every runtime sequence waits for every shim task it starts | the host sequence (`seq_gen.hpp`, gemma4e's `generate_sequence`) waits on the Y channels only; the engine step adds the waits on the X and W channels |
+| 8 | every runtime sequence waits for every shim task it starts | every Y task issues a token and every token is waited (8 a pass); the X and W reads issue none, so none is left with the shim, and they finish before the last Y (the cores consume them first) |
 | 9 | RTP addresses in `rtp_addresses.txt` | yes (new rule above); the lock gets the stanza when a model uses the kernel |
 
 ### Rounding: round half to even (2026-11-30)
@@ -172,3 +172,22 @@ Accuracy is the same as the 128-row build (cos 0.99990-0.99995 vs fp32, bias rat
 up, gate, down) at 256 rows: 3.80 ms with this build vs 6.05 ms for the 128-row build at 512 rows, so ~76 ms less per
 prompt of up to 256 tokens. From 512 rows on, the 128-row build is faster (more rows share each dequantized weight tile);
 at 768 rows the 64-row build is still a little ahead (~10.7 vs ~11.7 ms a layer, estimated from the 512-row numbers).
+
+### Test reference: round half to even (2026-11-30)
+
+`host/cpu_q4_1.hpp` built the reference weights with the floor rounding the dequant core used to have. Since the cores run
+with conv_even it rounds the dequantized weight (d q + m) half to even to bf16 as well. Re-run of the whole table with that
+reference (time in us; the cos and bias do not depend on L):
+
+| shape (Din x Dout) | 128-row build at 512 / 1024 / 4096 rows | 64-row build at 256 / 512 / 1024 rows | cos vs fp32 | mean err / mean abs err |
+|---|---|---|---|---|
+| q (2560 x 2048) | 409 / 733 / 2614 | 272 / 461 / 835 | 0.999942 | 0.0017 |
+| k, v (2560 x 1024) | 250 / 418 / 2164 | 177 / 276 / 459 | 0.999954 | 0.0008 |
+| q k v in one (2560 x 4096) | 732 / 1372 / 5149 | 460 / 834 / 1597 | 0.999932 | 0.0025 |
+| o (2048 x 2560) | 422 / 747 / 2751 | 273 / 467 / 849 | 0.999940 | -0.0026 |
+| up, gate (2560 x 10240) | 1682 / 3311 / 13127 | 1020 / 1972 / 3917 | 0.999901 | 0.0011 |
+| down (10240 x 2560) | 1577 / 3020 / 12227 | 967 / 1863 / 3676 | 0.999938 | 0.0046 |
+
+Against the reference that also puts x and the weights on the bfp16 grid (round half to even, `bfp16_rne_k`) every shape
+scores cos 1.000000: the host packer's model of the block format and the cores' conversions agree. (k, v at 4096 rows took
+2164 us in this run against 1353 us before, a one-off; every other number repeats within ~3%.)

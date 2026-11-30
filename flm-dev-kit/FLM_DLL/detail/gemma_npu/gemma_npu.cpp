@@ -3,6 +3,9 @@
 
 #include "gemma_npu_detail.hpp"
 
+#include <cstdlib>
+#include <filesystem>
+
 gemma_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MAX_L)
     : config(config), npu(npu_instance){
     is_vlm = config.get<bool>("is_vlm", false);
@@ -47,23 +50,44 @@ gemma_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MA
         this->layers_run = layer_app_manager->create_runlist();
     }
 
-    gemm_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "mm.xclbin"));
-    this->q_proj = gemm_app_manager->create_app();
-    this->k_proj = gemm_app_manager->create_app();
-    this->v_proj = gemm_app_manager->create_app();
-    this->o_proj = gemm_app_manager->create_app();
-    this->up_proj = gemm_app_manager->create_app();
-    this->gate_proj= gemm_app_manager->create_app();
-    this->down_proj = gemm_app_manager->create_app();
+    {
+        const std::string bfp_xclbins[2] = {
+            utils::path_join(config.exec_path, "xclbins", config.model_name, "dequant_mm_bfp.xclbin"),
+            utils::path_join(config.exec_path, "xclbins", config.model_name, "dequant_mm_bfp_m64.xclbin")};
+        const char* bfp_env = std::getenv("FLM_GEMMA3_PREFILL_BFP");
+        const bool bfp_off = bfp_env != nullptr && std::string(bfp_env) == "0";
+        this->use_bfp = !bfp_off && std::filesystem::exists(bfp_xclbins[0]) && std::filesystem::exists(bfp_xclbins[1]);
+        const char* check_env = std::getenv("FLM_GEMMA3_BFP_CHECK");
+        this->bfp_check = check_env != nullptr ? std::atoi(check_env) : 0;
+        if (this->use_bfp){
+            for (int v = 0; v < 2; v++){
+                bfp_app_manager[v] = npu->register_xclbin(bfp_xclbins[v]);
+                for (int kind = 0; kind < BFP_KINDS; kind++){
+                    this->bfp_apps[v][kind] = bfp_app_manager[v]->create_app();
+                }
+            }
+        }
+        header_print("FLM", std::string("gemma3 prefill: ") + (this->use_bfp ? "block-float kernel" : "dequant + mm"));
+    }
+    if (!this->use_bfp){
+        gemm_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "mm.xclbin"));
+        this->q_proj = gemm_app_manager->create_app();
+        this->k_proj = gemm_app_manager->create_app();
+        this->v_proj = gemm_app_manager->create_app();
+        this->o_proj = gemm_app_manager->create_app();
+        this->up_proj = gemm_app_manager->create_app();
+        this->gate_proj= gemm_app_manager->create_app();
+        this->down_proj = gemm_app_manager->create_app();
 
-    dequant_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "dequant.xclbin"));
-    this->qkv_dequant = dequant_app_manager->create_app();
-    this->o_dequant = dequant_app_manager->create_app();
-    this->gate_dequant = dequant_app_manager->create_app();
-    this->up_dequant = dequant_app_manager->create_app();
-    this->down_dequant = dequant_app_manager->create_app();
-    if (!this->npu->is_preemption_enabled()){
-        this->dequant_all = dequant_app_manager->create_runlist();
+        dequant_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "dequant.xclbin"));
+        this->qkv_dequant = dequant_app_manager->create_app();
+        this->o_dequant = dequant_app_manager->create_app();
+        this->gate_dequant = dequant_app_manager->create_app();
+        this->up_dequant = dequant_app_manager->create_app();
+        this->down_dequant = dequant_app_manager->create_app();
+        if (!this->npu->is_preemption_enabled()){
+            this->dequant_all = dequant_app_manager->create_runlist();
+        }
     }
     mha_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "attn.xclbin"));
     this->mha_engine = mha_app_manager->create_app();
@@ -116,19 +140,29 @@ gemma_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MA
     this->set_context_length(0);
     this->embedding = std::make_unique<Embedding>(config.get("vocab_size"), config.get("hidden_size"));
 
-    this->dequanted_qkv_weights = this->qkv_dequant.create_bo_buffer<bf16>((size_t)D * (DQ + DK + DV));
-    this->dequanted_o_weights = this->o_dequant.create_bo_buffer<bf16>((size_t)DQ * D);
+    // the Q4_1 matrices of a layer buffer, in load_weights' order (5 bits a weight)
+    this->w_off_q = 0;
+    this->w_off_k = this->w_off_q + (size_t)DQ * D * 5 / 8;
+    this->w_off_v = this->w_off_k + (size_t)DK * D * 5 / 8;
+    this->w_off_o = this->w_off_v + (size_t)DV * D * 5 / 8;
+    this->w_off_upgate = this->w_off_o + (size_t)D * DQ * 5 / 8;
+    this->w_off_down = this->w_off_upgate + (size_t)2 * INTERMEDIATE_SIZE * D * 5 / 8;
 
-    this->dequanted_up_weights = this->up_dequant.create_bo_buffer<bf16>((size_t)D * INTERMEDIATE_SIZE );
-    this->dequanted_gate_weights = this->gate_dequant.create_bo_buffer<bf16>((size_t)D * INTERMEDIATE_SIZE );
-    this->dequanted_down_weights = this->down_dequant.create_bo_buffer<bf16>((size_t)INTERMEDIATE_SIZE * D);
+    if (!this->use_bfp){
+        this->dequanted_qkv_weights = this->qkv_dequant.create_bo_buffer<bf16>((size_t)D * (DQ + DK + DV));
+        this->dequanted_o_weights = this->o_dequant.create_bo_buffer<bf16>((size_t)DQ * D);
 
-    this->dequant_seq_generator->generate_dequant_q4_1_seq(this->qkv_dequant.seq(),  D,  DQ + DK + DV, 0,              0);
-    this->dequant_seq_generator->generate_dequant_q4_1_seq(this->o_dequant.seq(),    DQ, D, D * (DQ + DK + DV) * 5 / 8, 0);
-    this->dequant_seq_generator->generate_dequant_q4_1_seq(this->up_dequant.seq(),   D,  INTERMEDIATE_SIZE , D * (DQ + DK + DV + DQ) * 5 / 8, 1);
-    this->dequant_seq_generator->generate_dequant_q4_1_seq(this->gate_dequant.seq(), D,  INTERMEDIATE_SIZE , D * (DQ + DK + DV + DQ) * 5 / 8, 2);
+        this->dequanted_up_weights = this->up_dequant.create_bo_buffer<bf16>((size_t)D * INTERMEDIATE_SIZE );
+        this->dequanted_gate_weights = this->gate_dequant.create_bo_buffer<bf16>((size_t)D * INTERMEDIATE_SIZE );
+        this->dequanted_down_weights = this->down_dequant.create_bo_buffer<bf16>((size_t)INTERMEDIATE_SIZE * D);
 
-    this->dequant_seq_generator->generate_dequant_q4_1_seq(this->down_dequant.seq(), INTERMEDIATE_SIZE, D, D * (DQ + DK + DV + DQ + 2 * INTERMEDIATE_SIZE) * 5 / 8,    0);
+        this->dequant_seq_generator->generate_dequant_q4_1_seq(this->qkv_dequant.seq(),  D,  DQ + DK + DV, 0,              0);
+        this->dequant_seq_generator->generate_dequant_q4_1_seq(this->o_dequant.seq(),    DQ, D, D * (DQ + DK + DV) * 5 / 8, 0);
+        this->dequant_seq_generator->generate_dequant_q4_1_seq(this->up_dequant.seq(),   D,  INTERMEDIATE_SIZE , D * (DQ + DK + DV + DQ) * 5 / 8, 1);
+        this->dequant_seq_generator->generate_dequant_q4_1_seq(this->gate_dequant.seq(), D,  INTERMEDIATE_SIZE , D * (DQ + DK + DV + DQ) * 5 / 8, 2);
+
+        this->dequant_seq_generator->generate_dequant_q4_1_seq(this->down_dequant.seq(), INTERMEDIATE_SIZE, D, D * (DQ + DK + DV + DQ + 2 * INTERMEDIATE_SIZE) * 5 / 8,    0);
+    }
 
     this->sequence->gen_lm_head_in_layer_seq(this->lm_head.seq());
     this->lm_head_run = this->lm_head.create_run(this->x, this->lm_head_weights, this->lm_head_norm, this->lm_head_unused, this->logits);
@@ -371,6 +405,9 @@ buffer<bf16> gemma_npu::Impl::prefill(std::vector<int>& ids, void* payload){
     header_print("warning", "Prefilling with Decoder, Slow!");
     return this->_prefill_with_mv(ids, payload);
 #else
+    if (this->use_bfp){
+        return this->_prefill_with_bfp(ids, payload);
+    }
     return this->_prefill_with_mm(ids, payload);
 #endif
 }
@@ -403,14 +440,16 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_mv(std::vector<int>& ids, void* payl
 
 void gemma_npu::Impl::_prefill_alloc(prefill_bufs& b, int rows){
     const size_t L = (size_t)rows;
-    b.q = this->q_proj.create_bo_buffer<bf16>(L * DQ);
-    b.k = this->k_proj.create_bo_buffer<bf16>(L * DK);
-    b.v = this->v_proj.create_bo_buffer<bf16>(L * DV);
-    b.o = this->o_proj.create_bo_buffer<bf16>(L * D);
-    b.up = this->up_proj.create_bo_buffer<bf16>(L * INTERMEDIATE_SIZE);
-    b.gate = this->gate_proj.create_bo_buffer<bf16>(L * INTERMEDIATE_SIZE);
-    b.hid = this->down_proj.create_bo_buffer<bf16>(L * INTERMEDIATE_SIZE);
-    b.x = this->q_proj.create_bo_buffer<bf16>(L * D);
+    b.q = this->mha_engine.create_bo_buffer<bf16>(L * DQ);
+    b.k = this->mha_engine.create_bo_buffer<bf16>(L * DK);
+    b.v = this->mha_engine.create_bo_buffer<bf16>(L * DV);
+    b.o = this->mha_engine.create_bo_buffer<bf16>(L * D);
+    b.up = this->mha_engine.create_bo_buffer<bf16>(L * INTERMEDIATE_SIZE);
+    b.gate = this->mha_engine.create_bo_buffer<bf16>(L * INTERMEDIATE_SIZE);
+    if (!this->use_bfp){
+        b.hid = this->mha_engine.create_bo_buffer<bf16>(L * INTERMEDIATE_SIZE);
+    }
+    b.x = this->mha_engine.create_bo_buffer<bf16>(L * D);
     b.attn_out = this->mha_engine.create_bo_buffer<bf16>(L * DQ);
     b.residual = buffer<bf16>(L * D);
     b.rows = rows;
@@ -428,7 +467,8 @@ gemma_npu::Impl::prefill_bufs& gemma_npu::Impl::_prefill_buffers(int rows, prefi
 }
 
 void gemma_npu::Impl::_prefill_sequences(int L_padded, int L_begin_chunked, int L_end_chunked){
-    if (this->mm_seq_rows != L_padded){
+    // the dequant + mm apps exist only on that path; the block-float projections have their own sequences (_bfp_setup)
+    if (!this->use_bfp && this->mm_seq_rows != L_padded){
         this->gemm_seq_generator->generate_seq(this->q_proj.seq(), L_padded, D, DQ, 0, false, Gemm::NO_Activation, 0);
         this->gemm_seq_generator->generate_seq(this->k_proj.seq(), L_padded, D, DK, D * DQ, false, Gemm::NO_Activation, 0);
         this->gemm_seq_generator->generate_seq(this->v_proj.seq(), L_padded, D, DV, D * (DQ + DK), false, Gemm::NO_Activation, 0);
@@ -654,6 +694,268 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* payl
     buffer<bf16> logits = get_logits(predict);
     this->set_context_length(this->current_context_length + L_effective);
 
+    return logits;
+}
+
+void gemma_npu::Impl::_bfp_setup(int variant, int rows){
+    if (this->bfp_seq_rows[variant] == rows) return;
+    using namespace gemma_npu_bfp;
+    const variant_t& var = variant ? VARIANT_M64 : VARIANT_M128;
+    npu_app* a = this->bfp_apps[variant];
+    const size_t I = INTERMEDIATE_SIZE;
+    generate_sequence(a[BFP_Q].seq(), rows, D, DQ, w_off_q, band_bytes(D), ACT_NONE, var);
+    generate_sequence(a[BFP_K].seq(), rows, D, DK, w_off_k, band_bytes(D), ACT_NONE, var);
+    generate_sequence(a[BFP_V].seq(), rows, D, DV, w_off_v, band_bytes(D), ACT_NONE, var);
+    generate_sequence(a[BFP_O].seq(), rows, DQ, D, w_off_o, band_bytes(DQ), ACT_NONE, var);
+    // up and gate alternate in 512-row bands: [up 0][gate 0][up 1][gate 1] ...
+    generate_sequence(a[BFP_UP].seq(), rows, D, I, w_off_upgate, 2 * band_bytes(D), ACT_NONE, var);
+    generate_sequence(a[BFP_GATE].seq(), rows, D, I, w_off_upgate + band_bytes(D), 2 * band_bytes(D), ACT_GELU, var);
+    generate_sequence(a[BFP_DOWN].seq(), rows, I, D, w_off_down, band_bytes(I), ACT_NONE, var);
+    this->bfp_seq_rows[variant] = rows;
+}
+
+gemma_npu::Impl::bfp_packed& gemma_npu::Impl::_bfp_buffers(int rows, bfp_packed& local){
+    using gemma_npu_bfp::x_bytes;
+    bfp_packed& p = rows > PREFILL_KEEP_ROWS ? local : this->bfp_kept;
+    if (p.rows < rows){
+        p.hidden = this->mha_engine.create_bo_buffer<u8>(x_bytes(rows, D));
+        p.attn = this->mha_engine.create_bo_buffer<u8>(x_bytes(rows, DQ));
+        p.mlp = this->mha_engine.create_bo_buffer<u8>(x_bytes(rows, INTERMEDIATE_SIZE));
+        p.rows = rows;
+    }
+    return p;
+}
+
+// FLM_GEMMA3_BFP_CHECK: a few prompt rows of one projection against fp32 on the host (bf16 input as given, the Q4_1 weights
+// dequantized exactly); 1 = summary at the end of the prefill, 2 = also one line per call
+void gemma_npu::Impl::_bfp_check(int kind, int layer, const bf16* x, size_t ldx, const bf16* y, size_t ldy, size_t din,
+                                 size_t dout, size_t w_off, size_t band_stride, bool gelu, int row0, int rows){
+    static const char* names[BFP_KINDS] = {"q", "k", "v", "o", "up", "gate", "down"};
+    std::vector<int> sample;
+    for (int f = 0; f < 4; f++){
+        const int r = row0 + (int)((int64_t)(rows - 1) * f / 3);
+        if (std::find(sample.begin(), sample.end(), r) == sample.end()) sample.push_back(r);
+    }
+    const uint8_t* matrix = this->proj_weights[layer].data() + w_off;
+    std::vector<float> xs(sample.size() * din);
+    for (size_t s = 0; s < sample.size(); s++){
+        for (size_t kk = 0; kk < din; kk++) xs[s * din + kk] = (float)x[(size_t)sample[s] * ldx + kk];
+    }
+    double dot = 0.0, yy = 0.0, rr = 0.0, sum_err = 0.0, sum_abs = 0.0;
+    #pragma omp parallel for num_threads(TOTAL_OPENMP_THREAD) reduction(+: dot, yy, rr, sum_err, sum_abs)
+    for (int n = 0; n < (int)dout; n++){
+        std::vector<float> w(din);
+        for (size_t kk = 0; kk < din; kk++) w[kk] = gemma_npu_bfp::q41_weight(matrix, band_stride, din, n, kk);
+        for (size_t s = 0; s < sample.size(); s++){
+            double acc = 0.0;
+            for (size_t kk = 0; kk < din; kk++) acc += (double)xs[s * din + kk] * w[kk];
+            if (gelu) acc = 0.5 * acc * (1.0 + std::tanh(0.7978845608028654 * (acc + 0.044715 * acc * acc * acc)));
+            const double got = (float)y[(size_t)sample[s] * ldy + n];
+            dot += got * acc; yy += got * got; rr += acc * acc;
+            sum_err += got - acc; sum_abs += std::fabs(got - acc);
+        }
+    }
+    const double cos = (yy > 0 && rr > 0) ? dot / std::sqrt(yy * rr) : 1.0;
+    const double ratio = sum_abs > 0 ? sum_err / sum_abs : 0.0;
+    bfp_check_stats& st = this->bfp_check_acc[kind];
+    st.min_cos = std::min(st.min_cos, cos);
+    st.sum_cos += cos;
+    st.max_ratio = std::max(st.max_ratio, std::fabs(ratio));
+    st.calls++;
+    if (this->bfp_check >= 2){
+        std::cerr << "BFP_CHECK layer " << layer << " " << names[kind] << " cos " << cos << " mean_err/mean_abs " << ratio << std::endl;
+    }
+}
+
+buffer<bf16> gemma_npu::Impl::_prefill_with_bfp(std::vector<int>& ids, void* payload){
+    using namespace gemma_npu_bfp;
+    const int L_MIN = 256;
+    const int L_CHUNK_SIZE = this->mha_seq_generator->get_chunk_size();
+    int L_in = ids.size();
+    int L_begin = this->current_context_length;
+    int L_end = L_begin + L_in;
+    int L_begin_chunked = (L_begin / L_CHUNK_SIZE) * L_CHUNK_SIZE;
+    int L_offset = L_begin - L_begin_chunked;
+    int L_end_chunked = L_begin_chunked + (L_in + L_offset + L_MIN - 1) / L_MIN * L_MIN;
+    int L_padded = L_end_chunked - L_begin_chunked;
+
+    int L_effective = L_end - L_begin;
+    int sliding_l_begin = (L_begin_chunked - SLIDING_WINDOW) > 0 ? (L_begin_chunked - SLIDING_WINDOW) : 0;
+    // the prompt's rows in the padded buffers are [L_offset, row_end)
+    const int row_end = L_offset + L_effective;
+
+    // 256-row passes (64 rows per core row) when they save a 512-row pass: up to 768 padded rows, README "P2" has the numbers
+    const int variant = (L_padded <= 768 && L_padded % 512 == 256) ? 1 : 0;
+    const variant_t& var = variant ? VARIANT_M64 : VARIANT_M128;
+    const int R = (L_padded + (int)var.pass_rows() - 1) / (int)var.pass_rows() * (int)var.pass_rows();
+    npu_app* apps = this->bfp_apps[variant];
+    const int threads = (int)TOTAL_OPENMP_THREAD;
+
+    this->_zero_temp_cache();
+    this->_prefill_sequences(L_padded, L_begin_chunked, L_end_chunked);
+    this->_bfp_setup(variant, R);
+
+    prefill_bufs local_bufs;
+    prefill_bufs& bufs = this->_prefill_buffers(R, local_bufs);
+    bfp_packed local_packed;
+    bfp_packed& packed = this->_bfp_buffers(R, local_packed);
+    buffer<bf16>& buffer_q = bufs.q;
+    buffer<bf16>& buffer_k = bufs.k;
+    buffer<bf16>& buffer_v = bufs.v;
+    buffer<bf16>& buffer_o = bufs.o;
+    buffer<bf16>& buffer_up = bufs.up;
+    buffer<bf16>& buffer_gate = bufs.gate;
+    buffer<bf16>& buffer_x = bufs.x;
+    buffer<bf16>& buffer_attn_out = bufs.attn_out;
+    buffer<bf16>& residual = bufs.residual;
+
+    tensor_2d<bf16> tensor_residual(residual, D, L_offset);
+    tensor_2d<bf16> tensor_x(buffer_x, D, L_offset);
+    tensor_2d<bf16> tensor_attn_out(buffer_o, D, L_offset);
+    tensor_2d<bf16> tensor_q(buffer_q, DQ, L_offset);
+    tensor_2d<bf16> tensor_k(buffer_k, DK, L_offset);
+
+    // the packed inputs: rows outside the prompt become zero blocks, so the padding rows of every output are zero
+    auto pack = [&](buffer<u8>& dst, const buffer<bf16>& src, size_t width){
+        pack_tiles<false>(dst.data(), reinterpret_cast<const uint16_t*>(src.data()), nullptr, L_offset, row_end, R, width, width, var, threads);
+        dst.sync_to_device(x_bytes(R, width));
+    };
+    auto check = [&](int kind, int layer, const buffer<bf16>& x, size_t din, const buffer<bf16>& y, size_t dout, size_t w_off,
+                     size_t stride, bool gelu){
+        if (this->bfp_check) _bfp_check(kind, layer, x.data(), din, y.data(), dout, din, dout, w_off, stride, gelu, L_offset, L_effective);
+    };
+
+    buffer<bf16> image_embeddings;
+    int image_counter = 0;
+    buffer<bf16>* image_buffer = static_cast<buffer<bf16>*>(payload);
+    if (is_vlm && image_buffer != nullptr){
+        image_embeddings = this->gemma_image_encoder->encode(*image_buffer);
+    }
+    for (int i = 0; i < L_effective; i++){
+        if (is_vlm && ids[i] == img_soft_token_id){
+            assert(payload != nullptr);
+            memcpy(tensor_residual[i].data(), image_embeddings.data() + image_counter * 256 * D, 256 * D * sizeof(bf16));
+            i += 255;
+            image_counter++;
+        }
+        else{
+            this->embedding->forward(ids[i], tensor_residual[i]);
+        }
+    }
+
+    for (int layer_idx = 0; layer_idx < (int)num_hidden_layers; layer_idx++){
+        tensor_2d<bf16> rms_w(this->rms_weights[layer_idx], D);
+        tensor_2d<bf16> rope_rms_w(this->rope_rms_weights[layer_idx], DH);
+        buffer<u8>& weights = this->proj_weights[layer_idx];
+
+        // pre-attention norm, then q / k / v from one packed x
+        #pragma omp parallel for num_threads(TOTAL_OPENMP_THREAD)
+        for (int i = 0; i < L_effective; i++){
+            _rms_norm(tensor_x[i], tensor_residual[i], rms_w[0]);
+        }
+        pack(packed.hidden, buffer_x, D);
+        apps[BFP_Q](buffer_q, packed.hidden, weights);
+        auto run_k = apps[BFP_K].create_run(buffer_k, packed.hidden, weights);
+        run_k.start();
+        sync_rows_from(buffer_q, DQ, L_offset, L_effective);
+        check(BFP_Q, layer_idx, buffer_x, D, buffer_q, DQ, w_off_q, band_bytes(D), false);
+        #pragma omp parallel for num_threads(TOTAL_OPENMP_THREAD)
+        for (int ll = 0; ll < L_effective; ll++){
+            _rope_rms(tensor_q[ll], ll + L_begin, rope_rms_w[1], layer_idx);
+        }
+        sync_rows_to(buffer_q, DQ, L_offset, L_effective);
+        flm::npu::wait_for_completion(run_k, "run_k");
+        sync_rows_from(buffer_k, DK, L_offset, L_effective);
+        check(BFP_K, layer_idx, buffer_x, D, buffer_k, DK, w_off_k, band_bytes(D), false);
+        auto run_v = apps[BFP_V].create_run(buffer_v, packed.hidden, weights);
+        run_v.start();
+        #pragma omp parallel for num_threads(TOTAL_OPENMP_THREAD)
+        for (int ll = 0; ll < L_effective; ll++){
+            _rope_rms(tensor_k[ll], ll + L_begin, rope_rms_w[2], layer_idx);
+        }
+        sync_rows_to(buffer_k, DK, L_offset, L_effective);
+        flm::npu::wait_for_completion(run_v, "run_v");
+        sync_rows_from(buffer_v, DV, L_offset, L_effective);
+        check(BFP_V, layer_idx, buffer_x, D, buffer_v, DV, w_off_v, band_bytes(D), false);
+
+        if (is_sliding_window(layer_idx)){
+            fill_kv_cache_sliding(this->sliding_temp_cache, buffer_k, buffer_v, L_offset, L_begin, L_end, L_effective, sliding_l_begin, L_end_chunked, layer_idx);
+            this->kv_caches[layer_idx].sync_to_device(kv_bf16_elems(layer_idx));
+        }
+        else{
+            fill_kv_cache(buffer_k, buffer_v, L_offset, L_begin, L_effective, layer_idx);
+        }
+        this->_kv_bfp16_invalidate_positions(layer_idx, L_begin, L_begin + L_effective);
+        if (is_sliding_window(layer_idx)){
+            this->sliding_mha_engine(buffer_attn_out, buffer_q, this->sliding_temp_cache);
+        }
+        else{
+            this->mha_engine(buffer_attn_out, buffer_q, this->kv_caches[layer_idx]);
+        }
+
+        // o from the packed attention output
+        sync_rows_from(buffer_attn_out, DQ, L_offset, L_effective);
+        pack(packed.attn, buffer_attn_out, DQ);
+        apps[BFP_O](buffer_o, packed.attn, weights);
+        sync_rows_from(buffer_o, D, L_offset, L_effective);
+        check(BFP_O, layer_idx, buffer_attn_out, DQ, buffer_o, D, w_off_o, band_bytes(DQ), false);
+        #pragma omp parallel for num_threads(TOTAL_OPENMP_THREAD)
+        for (int i = 0; i < L_effective; i++){
+            _rms_norm(tensor_attn_out[i], tensor_attn_out[i], rms_w[1]);
+            _residual_add(tensor_residual[i], tensor_residual[i], tensor_attn_out[i]);
+            _rms_norm(tensor_x[i], tensor_residual[i], rms_w[2]);
+        }
+        // the in-place norm above wrote these rows of buffer_o: flush them before the down run writes buffer_o
+        sync_rows_to(buffer_o, D, L_offset, L_effective);
+
+        // up and gate (GELU on the core) from one packed x, gate * up packed in one pass, then down
+        pack(packed.hidden, buffer_x, D);
+        apps[BFP_UP](buffer_up, packed.hidden, weights);
+        apps[BFP_GATE](buffer_gate, packed.hidden, weights);
+        sync_rows_from(buffer_up, INTERMEDIATE_SIZE, L_offset, L_effective);
+        sync_rows_from(buffer_gate, INTERMEDIATE_SIZE, L_offset, L_effective);
+        check(BFP_UP, layer_idx, buffer_x, D, buffer_up, INTERMEDIATE_SIZE, w_off_upgate, 2 * band_bytes(D), false);
+        check(BFP_GATE, layer_idx, buffer_x, D, buffer_gate, INTERMEDIATE_SIZE, w_off_upgate + band_bytes(D), 2 * band_bytes(D), true);
+        pack_tiles<true>(packed.mlp.data(), reinterpret_cast<const uint16_t*>(buffer_gate.data()),
+                         reinterpret_cast<const uint16_t*>(buffer_up.data()), L_offset, row_end, R, INTERMEDIATE_SIZE,
+                         INTERMEDIATE_SIZE, var, threads);
+        packed.mlp.sync_to_device(x_bytes(R, INTERMEDIATE_SIZE));
+        apps[BFP_DOWN](buffer_o, packed.mlp, weights);
+        sync_rows_from(buffer_o, D, L_offset, L_effective);
+        if (this->bfp_check){
+            // down's input is the bf16 product the packer rounded (gate * up, half to even)
+            buffer<bf16> hid((size_t)R * INTERMEDIATE_SIZE);
+            for (int r = L_offset; r < row_end; r++){
+                for (size_t n = 0; n < INTERMEDIATE_SIZE; n++){
+                    const size_t at = (size_t)r * INTERMEDIATE_SIZE + n;
+                    const uint16_t bits = bf16_rne_scalar((float)buffer_gate[at] * (float)buffer_up[at]);
+                    memcpy(static_cast<void*>(&hid[at]), &bits, 2);
+                }
+            }
+            check(BFP_DOWN, layer_idx, hid, INTERMEDIATE_SIZE, buffer_o, D, w_off_down, band_bytes(INTERMEDIATE_SIZE), false);
+        }
+        #pragma omp parallel for num_threads(TOTAL_OPENMP_THREAD)
+        for (int i = 0; i < L_effective; i++){
+            _rms_norm(tensor_attn_out[i], tensor_attn_out[i], rms_w[3]);
+            _residual_add(tensor_residual[i], tensor_residual[i], tensor_attn_out[i]);
+        }
+        sync_rows_to(buffer_o, D, L_offset, L_effective);
+    }
+
+    if (this->bfp_check){
+        static const char* names[BFP_KINDS] = {"q", "k", "v", "o", "up", "gate", "down"};
+        for (int kind = 0; kind < BFP_KINDS; kind++){
+            const bfp_check_stats& st = this->bfp_check_acc[kind];
+            if (st.calls == 0) continue;
+            std::cerr << "BFP_CHECK " << names[kind] << ": calls " << st.calls << ", cos min " << st.min_cos << " mean "
+                      << st.sum_cos / st.calls << ", max |mean_err/mean_abs| " << st.max_ratio << std::endl;
+            this->bfp_check_acc[kind] = bfp_check_stats();
+        }
+    }
+
+    buffer<bf16> predict = tensor_residual[L_effective - 1];
+    buffer<bf16> logits = get_logits(predict);
+    this->set_context_length(this->current_context_length + L_effective);
     return logits;
 }
 

@@ -200,3 +200,87 @@ one process):
 What is left at 256 tokens (730 ms): 137 context switches (~335 ms), dequant (131 ms of kernel), the mm runs
 (~212 ms), host math ~25 ms. At 4K: mm ~2.9 s, host math ~400 ms, activation syncs ~195 ms, the 1024-row cap
 (allocation + free ~77 ms).
+
+## Prefill on the block-float kernel (P2, 2026-11-30)
+
+`_prefill_with_bfp` runs q, k, v, o, up, gate (GELU on the core) and down on `FLM_Xclbin/Gemma3/dequant_mm_bfp16`, which reads the
+layer's packed Q4_1 weights directly and multiplies native block float (bfp16ebs8). The dequant runs, the 190 MB of bf16
+weights they wrote every layer, and their two context switches a layer are gone. Code: `gemma_bfp_gemm.hpp` (packer, control
+sequence, check helper) and `_prefill_with_bfp` / `_bfp_setup` / `_bfp_buffers` / `_bfp_check` in `gemma_npu.cpp`.
+
+**Path choice, at load only.** The engine uses this path when both `dequant_mm_bfp.xclbin` (128 batch rows per core row, 512
+rows a pass) and `dequant_mm_bfp_m64.xclbin` (64, 256 rows a pass) are in the model's xclbin folder and
+`FLM_GEMMA3_PREFILL_BFP` is not `0`; otherwise it keeps the dequant + mm path (`_prefill_with_mm`, unchanged). On the new path
+`dequant.xclbin` and `mm.xclbin` are not registered and the bf16 weight buffers are not allocated. There is no fallback at run
+time (as for decode). The off switch gives logits and tokens byte-identical to the engine before this change.
+
+**A layer:** pre-attention norm -> pack x -> q, k, v (k and v overlap RoPE as before) -> K/V fill, attention (`attn.xclbin`,
+unchanged) -> read back and pack the attention output -> o -> post-attention norm, residual, pre-MLP norm -> pack x -> up,
+gate -> gate * up packed in one pass -> down -> post-MLP norm, residual. Two context switches a layer remain (into and out of
+`attn.xclbin`), plus one into `layer_lm.xclbin` for the logits.
+
+**Packing** (`pack_tiles`): the host writes X in the tile order the cores read (blocks of m rows, see the kernel README), each
+block of 8 values on the grid of its largest exponent, **rounded half to even**; a block whose largest value rounds up to 128
+takes the next exponent. AVX-512 BW on 16-bit lanes, 4 threads, no VBMI (the 9-byte blocks are written with small stores, so
+MSVC builds it too). Rows outside the prompt become zero blocks, so the padding rows of every output are zero. The GLU
+product is formed in fp32, rounded half to even to bf16 and packed in the same pass, so `hid` and its syncs are gone (the
+dequant + mm path truncates this product). The test host's packer in the kernel folder is the same arithmetic, and with
+it the NPU output matches the block-float model to cos 1.000000.
+
+**Weights**: the matrices sit in the layer buffer in `load_weights`' order (`w_off_*`); `reorder_cpy` interleaves pairs of
+32-row blocks, which is the layout the kernel reads; up and gate alternate in 512-row bands, so their sequences step two
+bands at a time. RTP addresses per build are in `VARIANT_M128` / `VARIANT_M64` (and in `rtp_addresses.lock.txt`).
+
+**Which build**: 256-row passes when the padded length is 256 or 768 (a 512-row pass would compute 256 empty rows), else
+512-row passes (more rows share each dequantized tile). Kernel time of one layer: 3.80 ms at 256 rows (64-row build) vs
+6.05 ms padded to 512 (128-row build).
+
+**Accuracy check**: `FLM_GEMMA3_BFP_CHECK=1` compares 4 prompt rows of every projection with fp32 on the host (the bf16
+input as given, the Q4_1 weights dequantized exactly) and prints min / mean cos and the largest mean(err) / mean(|err|) per
+projection at the end of each prefill; `=2` prints every call. Debug only (slow); off by default.
+
+### Results (Strix Halo, Performance mode, MAX_L 65536)
+
+Prefill time, median of 3 alternating rounds (each the median of prefills 2-4 of 5 in one process), against the engine of
+P1 (above) and the measurement before both (98cbc6e1):
+
+| prompt tokens | 98cbc6e1 | P1 | this | gain over P1 |
+|---|---|---|---|---|
+| 15 | 922 ms | 700 ms | **354 ms** | -49% |
+| 255 | 940 ms | 735 ms | **387 ms** | -47% |
+| 510 | - | 955 ms | **528 ms** | -45% |
+| 768 (the 1K prompt cut) | - | 1191 ms | **743 ms** | -38% |
+| 1024 | 1711 ms | 1422 ms | **854 ms** | -40% |
+| 4096 | 4959 ms | 4334 ms | **2965 ms** | -32% |
+
+Where the 387 ms of a 255-token prompt go now: kernels ~150 ms (projections 134, attention 8, lm_head 8), the attention
+switches ~172 ms (2 x 34 x ~2.5 ms), host ~40 ms (norms + packing 31, RoPE 4, K/V fill 3), syncs 18 ms. Host attention for
+short prompts (plan step P3) would remove the switches.
+
+Accuracy, three levels:
+1. Per call, real activations (`FLM_GEMMA3_BFP_CHECK=1`, 255 / 1024 / 4096-token prompts, all 34 layers): cos vs fp32 at
+   least 0.99993 (q, k), 0.99964 (v), 0.99995 (o), 0.99991 (up), 0.99995 (down); mean(err) / mean(|err|) at most 0.06. Gate
+   (GELU on the core) has cos >= 0.99973 with a one-sided error (ratio ~0.7): the matmul is unbiased (up, the same
+   product without GELU, is at 0.02), so it is the core's tanh / bf16 GELU. The dequant + mm path's GELU is
+   x sigmoid(1.702 x), whose own error against the tanh GELU is ~40 times larger (CPU estimate: mean |err| 7.3e-3 vs 1.6e-4).
+2. Chained, against the P1 engine, with the new engine decoding the old engine's greedy tokens (teacher forcing, 101 steps):
+
+   | prompt | top-1 same | mean KL(old, new) | centered cos mean | top-1 of the prefill row |
+   |---|---|---|---|---|
+   | 15 | 94.1% | 0.028 | 0.9949 | same |
+   | 255 | 97.0% | 0.028 | 0.9911 | same |
+   | 510 | 96.0% | 0.036 | 0.9929 | same |
+   | 768 | 96.0% | 0.015 | 0.9936 | same |
+   | 1024 | 92.1% | 0.040 | 0.9916 | same |
+   | 4096 | 98.0% | 0.048 | 0.9951 | same |
+
+   The two paths differ in every rounding (bfp16 vs emulated mmul, round half to even vs floor in the dequant, tanh vs sigmoid
+   GELU), so this is a distance between them, not an error of one; level 1 is the comparison with fp32.
+3. Greedy text: both engines write fluent, on-topic text; the 1024-token summary is word for word the same for its first
+   ~50 tokens, the shorter prompts take different but equally coherent wording from the first sentences on. The eight
+   scenarios (continued prefills, checkpoint / restore, read / write_state, prompt lengths changing across both builds) all
+   run; within the new engine, every prompt of the changing-length scenario gives the same logits byte for byte as the same
+   prompt in a fresh process, and three prefills in one process are byte-identical.
+
+Not run locally: `npu_test` (the product test jobs run it for the four models on the staged package), the HRX and Windows
+builds.

@@ -317,6 +317,8 @@
       "kernels": {
         "attn.xclbin": "xclbins-generic_prefill_attention_attention_DH_256_GQA_1_2",
         "dequant.xclbin": "xclbins-Dequant_Q4_1_w128x512",
+        "dequant_mm_bfp.xclbin": "xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B",
+        "dequant_mm_bfp_m64.xclbin": "xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B_M64",
         "layer_lm.xclbin": "xclbins-Gemma3_gemma_npu_lm_bin",
         "mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GENERIC",
         "vision_mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GEMMA3_4B-VISION-MM",
@@ -439,6 +441,8 @@
       "kernels": {
         "attn.xclbin": "xclbins-generic_prefill_attention_attention_DH_256_GQA_1_2",
         "dequant.xclbin": "xclbins-Dequant_Q4_1_w128x512",
+        "dequant_mm_bfp.xclbin": "xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B",
+        "dequant_mm_bfp_m64.xclbin": "xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B_M64",
         "layer_lm.xclbin": "xclbins-Gemma3_gemma_npu_lm_bin",
         "mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GENERIC",
         "vision_mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GEMMA3_4B-VISION-MM",
@@ -451,6 +455,8 @@
       "kernels": {
         "attn.xclbin": "xclbins-generic_prefill_attention_attention_DH_256_GQA_1_2",
         "dequant.xclbin": "xclbins-Dequant_Q4_1_w128x512",
+        "dequant_mm_bfp.xclbin": "xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B",
+        "dequant_mm_bfp_m64.xclbin": "xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B_M64",
         "layer_lm.xclbin": "xclbins-Gemma3_gemma_npu_lm_bin",
         "mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GENERIC",
         "vision_mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GEMMA3_4B-VISION-MM",
@@ -463,6 +469,8 @@
       "kernels": {
         "attn.xclbin": "xclbins-generic_prefill_attention_attention_DH_256_GQA_1_2",
         "dequant.xclbin": "xclbins-Dequant_Q4_1_w128x512",
+        "dequant_mm_bfp.xclbin": "xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B",
+        "dequant_mm_bfp_m64.xclbin": "xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B_M64",
         "layer_lm.xclbin": "xclbins-Gemma3_gemma_npu_lm_bin",
         "mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GENERIC",
         "vision_mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GEMMA3_4B-VISION-MM",

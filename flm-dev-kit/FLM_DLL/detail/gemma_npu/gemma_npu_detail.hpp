@@ -9,6 +9,7 @@
 #include "gamma_image.hpp"
 #include "utils/kv_rows_state.hpp"
 #include "gemma_bfp16_pack.hpp"
+#include "gemma_bfp_gemm.hpp"
 
 struct gemma_npu::Impl{
     /// @brief constexprs
@@ -117,6 +118,31 @@ struct gemma_npu::Impl{
         if (rows > 0) b.sync_range_from_device(row0 * width * sizeof(T), rows * width * sizeof(T));
     }
     void _kv_rows_sync(buffer<bf16>& cache, const size_t offsets[4], size_t row0, size_t rows, bool to_device);
+
+    // prefill on the block-float kernel (README "Prefill on the block-float kernel (P2)"): FLM_GEMMA3_PREFILL_BFP=0 or a missing
+    // xclbin keeps the dequant + mm path
+    bool use_bfp = false;
+    int bfp_check = 0;
+    enum bfp_kind_t { BFP_Q = 0, BFP_K, BFP_V, BFP_O, BFP_UP, BFP_GATE, BFP_DOWN, BFP_KINDS };
+    npu_app_manager* bfp_app_manager[2] = {nullptr, nullptr};   // [0] 128 rows per core row, [1] 64 (256-row passes)
+    npu_app bfp_apps[2][BFP_KINDS];
+    int bfp_seq_rows[2] = {-1, -1};
+    struct bfp_packed {
+        buffer<u8> hidden, attn, mlp;
+        int rows = 0;
+    };
+    bfp_packed bfp_kept;
+    size_t w_off_q = 0, w_off_k = 0, w_off_v = 0, w_off_o = 0, w_off_upgate = 0, w_off_down = 0;
+    struct bfp_check_stats {
+        double min_cos = 1.0, sum_cos = 0.0, max_ratio = 0.0;
+        int calls = 0;
+    };
+    bfp_check_stats bfp_check_acc[BFP_KINDS];
+    void _bfp_setup(int variant, int rows);
+    bfp_packed& _bfp_buffers(int rows, bfp_packed& local);
+    buffer<bf16> _prefill_with_bfp(std::vector<int>& ids, void* payload);
+    void _bfp_check(int kind, int layer, const bf16* x, size_t ldx, const bf16* y, size_t ldy, size_t din, size_t dout,
+                    size_t w_off, size_t band_stride, bool gelu, int row0, int rows);
     bool is_checkpoint_valid;
     bool is_vlm;
     std::vector<buffer<bf16>> kv_checkpoint;
