@@ -39,46 +39,41 @@ int round_up_to_multiple(int x, int multiple){
     return ((x + multiple - 1) / multiple) * multiple;
 }
 
-/// \brief Put a weight matrix on the grid aie::mmul actually multiplies on.
-///
-/// mm_aie's `aie::mmul<8,8,8,bf16,bf16,accauto>` lowers to the bfp16 path on
-/// npu2: every block of 8 consecutive k at a fixed n is given a shared exponent
-/// and an 8-bit mantissa, truncated toward -infinity.  Multiplying by this
-/// instead of by w_deq removes the kernel's largest remaining error term, so the
-/// two references below bracket it.
-static void bfp16_floor_k(bf16* v, size_t rows, size_t k) {
-    for (size_t r = 0; r < rows; r++) {
-        bf16* row = v + r * k;
-        for (size_t g = 0; g < k; g += 8) {
-            float mx = 0.0f;
-            for (int e = 0; e < 8; e++) mx = std::max(mx, std::fabs((float)row[g + e]));
-            if (mx == 0.0f) continue;
-            const float st = std::exp2(std::floor(std::log2(mx)) + 1 - 7);
-            for (int e = 0; e < 8; e++) row[g + e] = bf16(std::floor((float)row[g + e] / st) * st);
-        }
-    }
-}
-
-
-/// One block of 8 values as the NPU stores it: a shared exponent byte, then 8 two's complement mantissa bytes.  The core's
-/// conversion truncates, so this does too (same arithmetic as the converter in mlir-aie's block datatype helper).
+/// One block of 8 values as the NPU stores it: a shared exponent byte, then 8 two's complement mantissa bytes.  A mantissa
+/// step is 2^(e - 133) for the block's largest exponent e (the largest value lands in [64, 128)); each value is rounded half
+/// to even onto that grid.  When the largest value rounds up to 128 the block takes the next exponent and is redone.
 static void bfp16_block8(const float* v, uint8_t* out9) {
     unsigned max_exp = 0;
     for (int e = 0; e < 8; e++) {
         unsigned bits; memcpy(&bits, v + e, 4);
         max_exp = std::max(max_exp, (bits >> 23) & 0xFFu);
     }
+    for (;;) {
+        const float step = std::ldexp(1.0f, (int)max_exp - 133);
+        bool fits = true;
+        for (int e = 0; e < 8 && fits; e++) {
+            const float q = std::nearbyint(v[e] / step);
+            if (q > 127.0f || q < -128.0f) { fits = false; break; }
+            out9[1 + e] = (uint8_t)(int8_t)q;
+        }
+        if (fits) break;
+        max_exp++;
+    }
     out9[0] = (uint8_t)max_exp;
-    for (int e = 0; e < 8; e++) {
-        unsigned bits; memcpy(&bits, v + e, 4);
-        const unsigned sign = bits & 0x80000000u;
-        const unsigned exp = (bits >> 23) & 0xFFu;
-        unsigned mant = bits & 0x007FFFFFu;
-        if (exp) mant |= 0x00800000u;
-        mant = sign ? ~mant + 1 : mant;
-        int8_t q = (int8_t)(mant >> (23 - 7 + 1));
-        q = (max_exp - exp >= 32) ? (int8_t)(sign ? 0xFF : 0x00) : (int8_t)(q >> (max_exp - exp));
-        out9[1 + e] = (uint8_t)q;
+}
+
+/// The same grid for a reference: every block of 8 consecutive k at a fixed row, rounded half to even (bfp16_block8).
+static void bfp16_rne_k(bf16* v, size_t rows, size_t k) {
+    for (size_t r = 0; r < rows; r++) {
+        bf16* row = v + r * k;
+        for (size_t g = 0; g < k; g += 8) {
+            float vals[8];
+            uint8_t blk[9];
+            for (int e = 0; e < 8; e++) vals[e] = (float)row[g + e];
+            bfp16_block8(vals, blk);
+            const float step = std::ldexp(1.0f, (int)blk[0] - 133);
+            for (int e = 0; e < 8; e++) row[g + e] = bf16((float)(int8_t)blk[1 + e] * step);
+        }
     }
 }
 
@@ -118,7 +113,7 @@ int main(int argc, char **argv) {
     // quantization error itself cancels and what is left is the kernel's
     // arithmetic.  cpu_q4_1.hpp was checked against hardware with a one-hot x
     // (y[l] then reads back a weight row): it reproduces the dequantized
-    // weights bit-for-bit, 100% of 4.19M entries, once bfp16_floor_k is applied.
+    // weights bit-for-bit, 100% of 4.19M entries, once the bfp16 grid (then floor) was applied.
 
  //////////////////////////// problem size  ////////////////////////////
     // Same shape as the q_proj of Qwen3.5-4B.  Constraints from
@@ -172,7 +167,7 @@ int main(int argc, char **argv) {
 
     buffer<bf16> w_bfp((size_t)DQ * D);  // ... and what the mmul then multiplies
     memcpy(w_bfp.data(), w_deq.data(), w_deq.size() * sizeof(bf16));
-    bfp16_floor_k(w_bfp.data(), DQ, D);
+    bfp16_rne_k(w_bfp.data(), DQ, D);
 
     // Interleave adjacent 32-row blocks the way the row-pair cores consume them.
     assert(w_packed.size() == quant_q_weights.size());
@@ -201,7 +196,7 @@ int main(int argc, char **argv) {
     cpu_matmul_nt(q_ref.data(), x.data(), w_deq.data(), L_ref, DQ, D);
     buffer<bf16> x_bfp((size_t)L_ref * D);
     memcpy(x_bfp.data(), x.data(), x_bfp.size() * sizeof(bf16));
-    bfp16_floor_k(x_bfp.data(), L_ref, D);
+    bfp16_rne_k(x_bfp.data(), L_ref, D);
     cpu_matmul_nt(q_ref_bfp.data(), x_bfp.data(), w_bfp.data(), L_ref, DQ, D);
     time_utils::time_point cpu_stop = time_utils::now();
     MSG_BOX_LINE(60, "CPU reference: " << time_utils::duration_us(cpu_start, cpu_stop).first / 1000.0 << " ms");
@@ -244,10 +239,9 @@ int main(int argc, char **argv) {
     // vs the dequantized weights: the kernel's total arithmetic error.
     header_print("DEBUG", "vs fp32 matmul of the dequantized weights");
     print_error_metrics(get_error_metrics(q, q_ref));
-    // vs the bfp16-floored weights: what is left once the mmul's operand
-    // truncation is accounted for (x is still truncated, and the accumulation
-    // order differs, so this is small but not zero).
-    header_print("DEBUG", "vs fp32 matmul of the bfp16-floored weights");
+    // vs both operands on the bfp16 grid (rounded half to even): what is left is the accumulation order and the output
+    // rounding.
+    header_print("DEBUG", "vs fp32 matmul of the bfp16-rounded x and weights");
     print_error_metrics(get_error_metrics(q, q_ref_bfp));
 
     // A rounding bias shows as mean(err) close to mean(|err|); noise has mean(err) much smaller than mean(|err|).

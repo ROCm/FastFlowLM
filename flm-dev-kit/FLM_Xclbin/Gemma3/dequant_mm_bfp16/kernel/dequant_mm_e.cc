@@ -93,6 +93,9 @@ extern "C" {
         // slices into the odd tile's buffer, rendezvous on sync_lock, then each
         // multiplies against the completed tile.  The even tile's own buffer is
         // unused for now.
+        // round to nearest even: the dequantized weight (fp32 -> bf16), the bf16 -> bfp16 tiles, the bf16 output and GELU
+        // all follow this mode; the core's default (floor) leaves a one-sided error that adds up over the layers
+        aie::set_rounding(aie::rounding_mode::conv_even);
         zero_vectorized<float, NPU_M_TILE * NPU_N_TILE>(y_acc);
         int k_div_k_slice = NPU_K_TILE / k_slice; //colA
         int m_div_m_slice = NPU_M_TILE / m_slice; //rowA

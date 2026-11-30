@@ -102,10 +102,8 @@ activations (normal, sigma 1); the CPU reference covers the first 64 rows, so th
 * One layer (q k v in one, o, up, gate, down) is 6.10 / 11.66 / 46.35 ms at 512 / 1024 / 4096 rows, so 34 layers take
   ~207 / ~396 / ~1576 ms. Today's prefill spends 343 / 883 / 3078 ms on dequant + mm for 256 / 1024 / 4096 rows.
 * The real build takes 1.5-1.7x its stub: the math, not the data, sets the time.
-* **Bias**: mean(err) / mean(|err|) is 0.07-0.10, and 0.32 for down (k = 10240): the error is one-sided and grows with k.
-  Neither the core nor the host packer sets round-to-nearest-even (the bfp16 conversions and the fp32 -> bf16 output use the
-  core's default rounding; `pack_x_bfp` truncates). In a chain of 34 layers such a bias adds up (see the plan's accuracy
-  rule 1), so the next step changes the rounding.
+* **Bias** (this table is with the original rounding): mean(err) / mean(|err|) is 0.07-0.10, and 0.32 for down (k = 10240):
+  the error is one-sided and grows with k. Fixed by the rounding below.
 * Core programs: 3952-3984 bytes (stub 2736) of 16 KB. RTP addresses: `K_div_k` 53760 (even rows) / 61952 (odd rows),
   `rtp_act` 53824 / 62016, the same as the original's `seq_gen.hpp`.
 
@@ -113,7 +111,7 @@ activations (normal, sigma 1); the CPU reference covers the first 64 rows, so th
 
 | # | item | state |
 |---|---|---|
-| 1 | Peano, program <= 16 KB, conv_even | Peano yes; 3984 bytes max; **rounding not conv_even yet** |
+| 1 | Peano, program <= 16 KB, conv_even | yes; 3984 bytes max; conv_even (section "Rounding") |
 | 2 | own folder, standalone test vs CPU, stub build | yes (`run.exe`, `MODEL_TYPE=<name>_STUB`) |
 | 3 | `--aie-generate-txn` + `make_package.py` | not yet: only needed by the switch workflow (plan Phase 4) |
 | 4 | at most 5 buffer arguments, same order each call | 3: Y, X, W (W at an offset inside the layer buffer) |
@@ -122,3 +120,25 @@ activations (normal, sigma 1); the CPU reference covers the first 64 rows, so th
 | 7 | locks acquire >= n only, no cross-column chain | yes; the pair's shared locks are in one column (`_down_lock_*` = the tile below) |
 | 8 | every runtime sequence waits for every shim task it starts | the host sequence (`seq_gen.hpp`, gemma4e's `generate_sequence`) waits on the Y channels only; the engine step adds the waits on the X and W channels |
 | 9 | RTP addresses in `rtp_addresses.txt` | yes (new rule above); the lock gets the stanza when a model uses the kernel |
+
+### Rounding: round half to even (2026-11-30)
+
+Both cores now start with `aie::set_rounding(aie::rounding_mode::conv_even)`. The core's default is floor, and four conversions
+follow the mode: the dequantized weight (fp32 accumulator -> bf16), the bf16 -> bfp16 weight tiles, the fp32 -> bf16 output and
+the bf16 math of GELU. The test's X packer (`bfp16_block8` in `host/host.cpp`) rounds half to even too: a mantissa step is
+2^(e - 133) for the block's largest exponent e, and when the largest value rounds up to 128 the block takes the next
+exponent and is rounded again. **The engine's X packer must do the same** (the original's floor packer gives the same bias).
+
+Same test as above (same random data), floor vs round half to even:
+
+| shape (Din x Dout) | time 512 / 1024 / 4096 rows | cos vs fp32 | mean err / mean abs err | cos vs fp32 on the bfp16 grid (RNE) |
+|---|---|---|---|---|
+| q (2560 x 2048) | 418 / 724 / 2624 us (was 417 / 728 / 2617) | 0.999881 -> 0.999939 | 0.092 -> -0.001 | 0.999979 |
+| k, v (2560 x 1024) | 277 / 409 / 1353 us (was 267 / 417 / 1375) | 0.999892 -> 0.999949 | 0.069 -> 0.001 | 0.999985 |
+| q k v in one (2560 x 4096) | 732 / 1357 / 5169 us (was 733 / 1358 / 5147) | 0.999865 -> 0.999927 | 0.081 -> 0.001 | 0.999973 |
+| o (2048 x 2560) | 417 / 754 / 2669 us (was 426 / 741 / 2671) | 0.999878 -> 0.999937 | 0.103 -> -0.011 | 0.999976 |
+| up, gate (2560 x 10240) | 1666 / 3283 / 13281 us (was 1687 / 3259 / 13149) | 0.999830 -> 0.999897 | 0.096 -> -0.000 | 0.999949 |
+| down (10240 x 2560) | 1556 / 3032 / 12370 us (was 1565 / 3039 / 12237) | 0.999869 -> 0.999934 | 0.324 -> 0.011 | 0.999975 |
+
+The bias is gone (ratio near 0 on every shape), the error against fp32 about halves (1 - cos 1.2e-4 -> 0.6e-4 for q),
+and the time does not change (one register write per call). Program size unchanged (3952 / 3984 bytes).
