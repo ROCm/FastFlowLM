@@ -80,6 +80,8 @@ struct qwen3_5vl_common_buffers{
     buffer<u8> xq;
     buffer<u8> mixq;
     std::vector<bf16> xh;
+    // the bytes of xq / mixq the last pack wrote (the rest is zero)
+    size_t xq_used = 0, mixq_used = 0;
 
     qwen3_5vl_common_buffers(){}
 
@@ -87,17 +89,29 @@ struct qwen3_5vl_common_buffers{
     template <typename F> auto mm_x(F&& f) { return acc16 ? f(xq) : f(x); }
     /// the normed x on the host
     bf16* xn() { return acc16 ? xh.data() : x.data(); }
-    /// acc16: the rms norm of rows [0, L) of residual into xh and xq, each 8 rows packed while in cache (the padding
-    /// rows of the last 8 are stale: rows of an mm are independent)
+    /// acc16: the padding rows of a pack are zero, as the stock path's x rows [L, L_padded) are: the projections'
+    /// padding rows reach the conv1d and the delta net, so stale rows of an earlier prompt would change the result.
+    /// Zeroes the bytes [used, *last) a longer prompt packed and flushes them; *last = used.
+    static void clear_tail(buffer<u8>& dst, size_t used, size_t* last) {
+        if (*last > used) {
+            memset(dst.data() + used, 0, *last - used);
+            dst.sync_range_to_device_exact(used, *last - used);
+        }
+        *last = used;
+    }
+    /// acc16: the rms norm of rows [0, L) of residual into xh and xq, each 8 rows packed while in cache
     void norm_pack(const bf16* residual, const bf16* w, int L, uint32_t D) {
         const int groups = (L + 7) / 8;
+        memset(xh.data() + (size_t)L * D, 0, (size_t)(8 * groups - L) * D * sizeof(bf16));
         #pragma omp parallel for num_threads(qwen3_5vl_acc16::PACK_THREADS) schedule(static)
         for (int g = 0; g < groups; g++) {
             for (int l = 8 * g; l < std::min(L, 8 * g + 8); l++)
                 cpu_func::_rms_norm_row(xh.data() + (size_t)l * D, residual + (size_t)l * D, w, D);
             qwen3_5vl_acc16::pack_group(xq.data() + g * qwen3_5vl_acc16::x_bytes(8, D), xh.data() + (size_t)8 * g * D, D);
         }
-        xq.sync_range_to_device_exact(0, qwen3_5vl_acc16::x_bytes((size_t)groups * 8, D));
+        const size_t used = qwen3_5vl_acc16::x_bytes((size_t)groups * 8, D);
+        xq.sync_range_to_device_exact(0, used);
+        clear_tail(xq, used, &xq_used);
     }
     /// acc16: rows [0, L) of f(row, out) -> mixq, f writing row's D values to out (the padding rows are zero), flushed
     template <typename F> void make_pack(buffer<u8>& dst, int L, uint32_t D, F&& f) {
@@ -113,7 +127,9 @@ struct qwen3_5vl_common_buffers{
                 qwen3_5vl_acc16::pack_group(dst.data() + g * qwen3_5vl_acc16::x_bytes(8, D), rows.data(), D);
             }
         }
-        dst.sync_range_to_device_exact(0, qwen3_5vl_acc16::x_bytes((size_t)groups * 8, D));
+        const size_t used = qwen3_5vl_acc16::x_bytes((size_t)groups * 8, D);
+        dst.sync_range_to_device_exact(0, used);
+        clear_tail(dst, used, &dst == &xq ? &xq_used : &mixq_used);
     }
 };
 
@@ -182,6 +198,9 @@ struct qwen3_5vl_linear_block_prefill_context{
             gate = this->linear_qkv_proj.create_bo_buffer<bf16>((size_t)L_padded * desc->Linear_DV);
             alpha_beta = this->linear_qkv_proj.create_bo_buffer<float>((size_t)L_padded * desc->linear_num_v_heads * 2);
             memset(alpha_beta.data(), 0, alpha_beta.size() * sizeof(float));
+            // the constructor's zero fill leaves dirty cache lines: flushed now, a late eviction would land on the NPU's
+            // output
+            qkv.sync_to_device(); conv_qkv.sync_to_device(); gate.sync_to_device();
         }
         if (L_old != L) {
             generate_gate_delta_net_prefill_sequence(
@@ -413,6 +432,7 @@ struct qwen3_5vl_attn_block_prefill_context{
                     {{desc->DQ, 0}, {desc->DK, rows * desc->DQ}, {desc->DV, rows * (desc->DQ + desc->DK)}},
                     desc->get_attn_q_offset(), 0);
                 qkv = this->qkv_proj.create_bo_buffer<bf16>(rows * (desc->DQ + desc->DK + desc->DV));
+                qkv.sync_to_device();
             } else {
                 seq_gen->gen_dequant_mm_512(this->q_proj.seq(), L_padded, desc->D, desc->DQ, desc->get_attn_q_offset(), 0, 0);
                 seq_gen->gen_dequant_mm_512(this->k_proj.seq(), L_padded, desc->D, desc->DK, desc->get_attn_k_offset(), 0, 0);
@@ -420,10 +440,12 @@ struct qwen3_5vl_attn_block_prefill_context{
                 q  = this->q_proj.create_bo_buffer<bf16>((size_t)L_padded * desc->DQ);
                 k  = this->q_proj.create_bo_buffer<bf16>((size_t)L_padded * desc->DK);
                 v  = this->q_proj.create_bo_buffer<bf16>((size_t)L_padded * desc->DV);
+                q.sync_to_device(); k.sync_to_device(); v.sync_to_device();
             }
             seq_gen->gen_dequant_mm_512(this->g_proj.seq(), L_padded, desc->D, desc->DQ, desc->get_attn_g_offset(), 0, 0);
             seq_gen->gen_dequant_mm_512(this->o_proj.seq(), L_padded, desc->DQ, desc->D, desc->get_attn_o_offset(), 0, 0);
             g  = this->q_proj.create_bo_buffer<bf16>((size_t)L_padded * desc->DQ);
+            g.sync_to_device();   // no dirty zero-fill lines over the NPU's output (see the linear layer)
             g_sigmoid  = buffer<bf16>((size_t)L_padded * desc->DQ);
         }
         if ((L_begin_old != L_begin) || (L_padded_old != L_padded)) {
@@ -610,7 +632,10 @@ struct qwen3_5vl_mlp_prefill_context{
             seq_gen->gen_dequant_mm_512(this->upgate_proj.seq(), L_padded, desc->D, desc->intermediate_size * 2, desc->get_upgate_offset(), 0, glu_now ? 3 : 0);
             seq_gen->gen_dequant_mm_512(this->down_proj.seq(), L_padded, desc->intermediate_size, desc->D, desc->get_down_offset(), 0, 0);
             L_old = L_padded;
-            if (!glu_now) upgate = this->upgate_proj.create_bo_buffer<bf16>((size_t)L_padded * desc->intermediate_size * 2);
+            if (!glu_now) {
+                upgate = this->upgate_proj.create_bo_buffer<bf16>((size_t)L_padded * desc->intermediate_size * 2);
+                upgate.sync_to_device();   // an NPU output: no dirty zero-fill lines left to evict over it
+            }
             hid = this->upgate_proj.create_bo_buffer<bf16>((size_t)L_padded * desc->intermediate_size);
             memset(hid.data(), 0, hid.size() * sizeof(bf16));
             // write the zeros back now: with the fused GLU the host never syncs hid again, and dirty cache lines left by
@@ -768,6 +793,7 @@ struct qwen3_5vl_prefill_context{
             common_bufs.x = this->gemm_app_manager->create_bo_buffer<bf16>((size_t)L_padded * desc->D);
             common_bufs.after_mix = this->gemm_app_manager->create_bo_buffer<bf16>((size_t)L_padded * desc->Linear_DV);
             common_bufs.gate = this->gemm_app_manager->create_bo_buffer<bf16>((size_t)L_padded * desc->Linear_DV);
+            common_bufs.gate.sync_to_device();   // an NPU output: no dirty zero-fill lines left to evict over it
             if (common_bufs.acc16) {
                 // zero padding blocks; the packs then rewrite rows [0, round8(L)) only (pad rows of an mm are independent)
                 const size_t nx = qwen3_5vl_acc16::x_bytes(L_padded, desc->D);
@@ -778,6 +804,7 @@ struct qwen3_5vl_prefill_context{
                 memset(common_bufs.mixq.data(), 0, nm);
                 common_bufs.xq.sync_to_device();
                 common_bufs.mixq.sync_to_device();
+                common_bufs.xq_used = common_bufs.mixq_used = 0;
                 // from here on the host only reads x and after_mix
                 common_bufs.x.sync_to_device();
                 common_bufs.after_mix.sync_to_device();
