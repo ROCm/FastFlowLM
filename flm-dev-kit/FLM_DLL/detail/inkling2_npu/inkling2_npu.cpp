@@ -130,30 +130,76 @@ void inkling2_npu::Impl::decode_npu(int id) {
         this->on_device = true;
         this->dev_ids.clear();
     }
-    this->fused->begin_token(id);
-    if (!this->fused->run_token()) {
-        // the device is suspect: the host replays the device's tokens and runs this one; decode stays on the host
-        header_print_r("FLM", "inkling2: an NPU decode run did not complete; decode continues on the host");
+    for (int attempt = 0;; attempt++) {
+        this->fused->begin_token(id);
+        if (!this->fused->run_token()) {
+            // the device is suspect: the host replays the device's tokens and runs this one; decode stays on the host
+            header_print_r("FLM", "inkling2: an NPU decode run did not complete; decode continues on the host");
+            this->fused.reset();
+            this->on_device = false;
+            if (!this->dev_ids.empty()) this->model.run(this->dev_ids.data(), (int)this->dev_ids.size(), nullptr);
+            this->dev_ids.clear();
+            this->model.run(&id, 1, this->logits_f32.data());
+            return;
+        }
+        if (this->fused->lm_on_npu()) {
+            this->fused->logits(this->logits_f32.data());
+        } else {
+            const uint16_t* x = this->fused->x_out();
+            this->fused_x.resize(D);
+            for (int c = 0; c < D; c++) {
+                const uint32_t u = (uint32_t)x[c] << 16;
+                std::memcpy(&this->fused_x[c], &u, 4);
+            }
+            lm_head(this->model.w(), this->fused_x.data(), this->logits_f32.data());
+        }
+        if (!sick_output(this->fused->x_out(), 1, this->logits_f32.data(), VOCAB_PAD, 1)) break;
+        if (attempt == 0) {
+            header_print_r("FLM", "inkling2: an NPU decode token came out non-finite; the weights are bound again and it reruns");
+            this->recover_npu();
+            continue;
+        }
+        // still sick: the host (caught up by recover_npu) runs this token; decode stays on the host
+        header_print_r("FLM", "inkling2: the NPU decode is still non-finite after a recovery; decode continues on the host");
+        this->lmh8.reset();
+        this->v8.reset();
+        this->v8_active = false;
         this->fused.reset();
         this->on_device = false;
-        if (!this->dev_ids.empty()) this->model.run(this->dev_ids.data(), (int)this->dev_ids.size(), nullptr);
         this->dev_ids.clear();
         this->model.run(&id, 1, this->logits_f32.data());
         return;
     }
-    if (this->fused->lm_on_npu()) {
-        this->fused->logits(this->logits_f32.data());
-    } else {
-        const uint16_t* x = this->fused->x_out();
-        this->fused_x.resize(D);
-        for (int c = 0; c < D; c++) {
-            const uint32_t u = (uint32_t)x[c] << 16;
-            std::memcpy(&this->fused_x[c], &u, 4);
-        }
-        lm_head(this->model.w(), this->fused_x.data(), this->logits_f32.data());
-    }
     this->fused->end_token();
     this->dev_ids.push_back(id);
+}
+
+bool inkling2_npu::Impl::sick_output(const uint16_t* x, int rows, const float* logits, size_t ld, int stride) {
+    // bit tests: -ffast-math folds isfinite away
+    for (size_t i = 0; i < (size_t)rows * D; i++)
+        if ((x[i] & 0x7F80u) == 0x7F80u) return true;
+    for (int t = 0; t < rows; t++) {
+        const float* f = logits + (size_t)t * ld;
+        int pinned = 0, n = 0;
+        for (int c = 0; c < VOCAB; c += stride, n++) {
+            uint32_t u;
+            std::memcpy(&u, f + c, 4);
+            if ((u & 0x7F800000u) == 0x7F800000u) return true;
+            pinned += f[c] <= -SOFTCAP;
+        }
+        if (2 * pinned > n) return true;
+    }
+    return false;
+}
+
+void inkling2_npu::Impl::recover_npu() {
+    inkling2_array_lock array(this->prefill->switched());
+    if (!this->dev_ids.empty()) this->model.run(this->dev_ids.data(), (int)this->dev_ids.size(), nullptr);
+    this->dev_ids.clear();
+    this->prefill->rebind_weights();
+    this->fused->load_state(this->model);
+    this->on_device = true;
+    if (this->v8) this->v8->mirror_ok = false;
 }
 
 void inkling2_npu::Impl::make_v8() {
@@ -175,7 +221,7 @@ void inkling2_npu::Impl::make_v8() {
     }
 }
 
-bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits) {
+bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits, bool retry) {
     if (!this->v8_tried) this->make_v8();
     if (!this->v8 || !this->fused) return false;
     if (!this->on_device) {
@@ -225,6 +271,22 @@ bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits) {
     this->lmh8->finish(logits, VOCAB_PAD);
     for (int t = 0; t < VERIFY_ROWS; t++)
         for (int c = VOCAB; c < VOCAB_PAD; c++) logits[(size_t)t * VOCAB_PAD + c] = -1e30f;
+    if (sick_output((const uint16_t*)(this->v8->io_data() + this->v8->XZV), VERIFY_ROWS, logits, VOCAB_PAD, 16)) {
+        if (!retry) {
+            header_print_r("FLM", "inkling2: an NPU verify came out non-finite; the weights are bound again and it reruns");
+            this->recover_npu();
+            return this->verify_npu(ids, logits, true);
+        }
+        // still sick: the host (caught up by recover_npu) verifies; decode stays on the host
+        header_print_r("FLM", "inkling2: the NPU verify is still non-finite after a recovery; verify and decode continue on the host");
+        this->lmh8.reset();
+        this->v8.reset();
+        this->v8_active = false;
+        this->fused.reset();
+        this->on_device = false;
+        this->dev_ids.clear();
+        return false;
+    }
     const auto T3 = now();
     if (this->taps.on()) {
         std::vector<float> tp((size_t)VERIFY_ROWS * NTAP * D);

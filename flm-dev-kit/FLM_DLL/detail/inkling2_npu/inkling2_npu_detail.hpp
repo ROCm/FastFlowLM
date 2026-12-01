@@ -158,8 +158,16 @@ struct inkling2_npu::Impl {
     bool state_fits(const hybrid_engine_state& st) const;
     /// \brief one decode token on the NPU (host fallback if a run fails): logits_f32
     void decode_npu(int id);
-    /// \brief the batched verify on the NPU (false: not available / a run failed, nothing changed: the host verifies)
-    bool verify_npu(const int* ids, float* logits);
+    /// \brief the batched verify on the NPU (false: not available / a run failed, nothing changed: the host verifies);
+    ///        retry: the rerun after recover_npu
+    bool verify_npu(const int* ids, float* logits, bool retry = false);
+    /// \brief NPU output that read a weight buffer without its device mapping (inkling2_prefill::rebind_weights): a
+    ///        non-finite x (rows of D, bf16), or logits (rows of ld, every stride-th checked) non-finite or more than
+    ///        half pinned at -SOFTCAP (softcap's exp clamp maps NaN there)
+    static bool sick_output(const uint16_t* x, int rows, const float* logits, size_t ld, int stride);
+    /// \brief after sick output: the device's tokens replayed on the host, every layer's weight buffer bound to a run
+    ///        again, the device state reloaded from the host
+    void recover_npu();
     void make_v8();
     /// \brief verify() / rollback() on the compute thread
     void verify_block(const int* ids, float* logits);
