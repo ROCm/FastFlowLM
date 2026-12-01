@@ -46,17 +46,31 @@ flm serve llama3.2:3b
 
 ### 1. Create a virtual environment
 
-```shell
+```powershell
 mkdir rag_with_flm
 cd rag_with_flm
-python -m venv rag-env
-.\rag-env\Scripts\activate
 ```
 
-> If script execution is blocked, run:
-> ```shell
+```powershell
+python -m venv rag-env
+.\rag-env\Scripts\Activate.ps1
+```
+
+```bat
+python -m venv rag-env
+rag-env\Scripts\activate.bat
+```
+
+```bash
+python -m venv rag-env
+source rag-env/bin/activate
+```
+
+> If PowerShell blocks `Activate.ps1`, run once:
+> ```powershell
 > Set-ExecutionPolicy RemoteSigned -Scope CurrentUser
 > ```
+
 
 ---
 

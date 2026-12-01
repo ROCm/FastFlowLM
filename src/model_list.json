@@ -2046,6 +2046,8 @@
         },
         "qwen2.5-it": {
             "3b": {
+                "tools": true,
+                "label": ["tool-calling"],
                 "supported_platforms": ["aie2p"],
                 "name": "Qwen2.5-3B-Instruct-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/Qwen2.5-3B-Instruct-NPU2/resolve/main",

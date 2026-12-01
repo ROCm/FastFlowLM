@@ -27,5 +27,6 @@ public:
 
     void load_model(std::string model_path, json model_info, bool enable_preemption = false) override;
     EmbeddingResult embed(const json& request,
-                          std::function<bool()> cancelled = [] { return false; }) override;
+                          std::function<bool()> cancelled = [] { return false; },
+                          EmbeddingPolicy policy = EmbeddingPolicy::Legacy) override;
 };

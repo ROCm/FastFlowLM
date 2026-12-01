@@ -299,6 +299,23 @@ jobs:
           cmake --build build-local-model-oga -j"$(nproc)"
           ctest --test-dir build-local-model-oga --output-on-failure
 
+  # --think / --tools on the command line: the on/off parser, and parse_options refusing a flag without --model-dir.
+  # Needs Boost program_options, which this job installs.
+  cli-switches:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the CLI switch test
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libboost-program-options-dev
+          cmake -S src/test/cli_switches -B build-cli-switches -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-cli-switches -j"$(nproc)"
+          ctest --test-dir build-cli-switches --output-on-failure
+
   # Log privacy and download TLS (WP-15): the request log hides user text unless FLM_LOG_CONTENT=1, every
   # "Model RAW Output" dump goes through one switch, downloads verify TLS unless FLM_INSECURE_DOWNLOAD=1. CPU only.
   log-privacy:

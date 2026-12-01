@@ -614,6 +614,8 @@ public:
 	/// \brief Set the frequency penalty
 	/// \param frequency_penalty the frequency penalty
 	void set_frequency_penalty(float frequency_penalty);
+	/// Set either signed additive penalty without changing the other model default.
+	void set_additive_penalties(std::optional<float> presence, std::optional<float> frequency);
 
 	/// \brief Set the penalty window
 	/// \param penalty_window how many generated tokens the penalties look at:
@@ -757,7 +759,7 @@ public:
 		return true;
 	}
 	/// \brief Whether the chat template is shown the request's tools
-	/// \note Models too small for tool calling leave them out of the prompt
+	/// \note A model that is not shown them gets no tool grammar and refuses a forced call
 	virtual bool tools_enabled() const {
 		return true;
 	}

@@ -175,7 +175,7 @@ void test_embedding_extension() {
 class MarkerEmbedding : public AutoEmbeddingModel {
 public:
     explicit MarkerEmbedding(float value) : AutoEmbeddingModel(nullptr), value_(value) {}
-    EmbeddingResult embed(const json&, std::function<bool()>) override { return {{value_}, 0}; }
+    EmbeddingResult embed(const json&, std::function<bool()>, EmbeddingPolicy) override { return {{value_}, 0}; }
 private:
     float value_;
 };
