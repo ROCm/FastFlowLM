@@ -176,7 +176,8 @@ How to read it:
 
 With `stream=True` the same message arrives in small deltas. FLM runs the **same parser** for both modes. When the stream ends, the deltas add up to exactly the message a non-streaming request would have returned.
 
-Each chunk's `delta` carries **one** of these:
+The first chunk's `delta` carries `"role": "assistant"`. Later chunks omit `role`.
+A delta can carry one of these payloads:
 
 | Delta | Meaning |
 |---|---|
@@ -187,15 +188,15 @@ Each chunk's `delta` carries **one** of these:
 
 Then a final chunk with `"delta": {"content": null}` and the `finish_reason`, then `data: [DONE]`.
 
-Here is a real stream from `qwen3:0.6b` (abridged) that calls `get_weather` twice:
+This abridged stream shows two `get_weather` calls:
 
 ```text
 data: {"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_803aPw…","type":"function","function":{"name":"get_weather","arguments":""}}]}, …}]}
-data: {"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"function":{"arguments":"{\""}}]}, …}]}
-data: {"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"function":{"arguments":"city"}}]}, …}]}
-data: {"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"function":{"arguments":"\": \"Paris\"}"}}]}, …}]}
-data: {"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":1,"id":"call_gDVP0q…","type":"function","function":{"name":"get_weather","arguments":""}}]}, …}]}
-data: {"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":1,"function":{"arguments":"{\"city\": \"Tokyo\"}"}}]}, …}]}
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\""}}]}, …}]}
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"city"}}]}, …}]}
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\": \"Paris\"}"}}]}, …}]}
+data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_gDVP0q…","type":"function","function":{"name":"get_weather","arguments":""}}]}, …}]}
+data: {"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"{\"city\": \"Tokyo\"}"}}]}, …}]}
 data: {"choices":[{"delta":{"content":null},"finish_reason":"tool_calls"}], …}
 data: [DONE]
 ```
