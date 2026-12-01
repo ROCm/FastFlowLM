@@ -1172,6 +1172,7 @@ public:
             }
         }
     }
+    bool failed() const override { return failed_; }
 
     bool penalty_free() const override {
         return !failed_ && spans_.inside();

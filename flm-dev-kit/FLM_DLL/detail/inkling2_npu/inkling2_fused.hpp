@@ -34,7 +34,10 @@
 // The decode and lm_head programs load control-packet switches as ELF modules (xrt::elf / xrt::module / xrt::ext::kernel), which the
 // HRX shim does not provide (as d3's switches): on HRX decode and lm_head stay on the host.
 #if !defined(FLM_USE_HRX)
+class inkling2_verify8;
 class inkling2_fused {
+    friend class inkling2_verify8;
+
 public:
     /// \brief a layer's weight buffer (inkling2_prefill::device_layer): attention rows at 0, then o, gate_up, down
     struct layer_src {

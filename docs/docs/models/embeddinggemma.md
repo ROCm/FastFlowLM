@@ -44,8 +44,20 @@ primary model; requests can select any catalog embedding tag once enabled.
 `input` is a string, an object with a `text` string and optional `task` and `title`,
 or a non-empty array of either, with one vector returned per input. Object inputs
 are a FastFlowLM extension to the OpenAI embedding request format; pre-tokenized
-input is not supported. Each vector has 768 dimensions; omit the top-level
-`dimensions`, set it to null, or set it to `768`.
+input is not supported. The default vector has 768 dimensions. On `/v1/embeddings`,
+omit `dimensions`, set it to null, or request `768` for the original vector. Request
+`128`, `256` or `512` for a shorter, L2-normalized vector.
+
+`encoding_format` defaults to `float` (a JSON number array). Request `base64` for
+the same vector as a Base64 string of little-endian float32 values. Encoding does
+not change token usage. Plain string inputs must not be empty. EmbeddingGemma
+returns HTTP 400 if an input exceeds 2,048 tokens including the task prefix and
+special tokens. Split the text before retrying. The legacy `/api/embeddings`
+route keeps its original truncation and numeric output.
+
+For a batch, an invalid item fails the whole request; earlier items may already
+have been computed. Extension providers define their own token limits and supported
+dimensions.
 
 `input.task` is optional and case-sensitive. A string input, or an omitted, null
 or empty task, selects `query`:

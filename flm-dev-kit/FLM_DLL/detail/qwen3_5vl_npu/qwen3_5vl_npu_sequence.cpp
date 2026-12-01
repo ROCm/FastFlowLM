@@ -1,6 +1,7 @@
 // Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 
 #include "qwen3_5vl_npu_sequence.hpp"
+#include "qwen3_5vl_acc16.hpp"
 
 qwen3_5vl_npu_sequence::qwen3_5vl_npu_sequence(qwen3_5vl_desc& desc, LM_Config config, uint32_t MAX_L)
     : desc(&desc){
@@ -510,6 +511,13 @@ void qwen3_5vl_npu_sequence::gen_dequant_mm_512(npu_sequence* seq, const uint32_
 
 void qwen3_5vl_npu_sequence::gen_dequant_mm_512(npu_sequence* seq, const uint32_t L, const uint32_t Din, const std::vector<mm_out_seg>& segs, const size_t weight_offset, const int rtp_act){
     assert(!segs.empty() && (segs.size() == 1 || rtp_act == 0));
+    if (mm_acc16) {
+        assert(rtp_act == 0 || rtp_act == 1);
+        std::vector<qwen3_5vl_acc16::seg> s;
+        for (const auto& g : segs) s.push_back({g.cols, g.base});
+        qwen3_5vl_acc16::gen_mm(seq, L, Din, s, weight_offset, rtp_act);
+        return;
+    }
     uint32_t Dout = 0;
     for (const auto& s : segs) Dout += s.cols;
     if (rtp_act == 3) Dout *= 2;

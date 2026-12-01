@@ -19,7 +19,7 @@ parent: Models
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run gemma3:1b
 ```
 
@@ -39,7 +39,7 @@ flm run gemma3:1b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run gemma3:4b
 ```
 
@@ -66,7 +66,7 @@ flm run gemma3:4b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run gemma4-it:e2b
 ```
 
@@ -106,7 +106,7 @@ flm run gemma4-it:e2b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run gemma4-it:e4b
 ```
 
@@ -145,7 +145,7 @@ flm run gemma4-it:e4b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run gemma4-it:12b
 ```
 
@@ -182,7 +182,7 @@ flm run gemma4-it:12b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run gemma4e-flash:e2b
 ```
 
@@ -225,7 +225,7 @@ flm run gemma4e-flash:e2b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run gemma4e-flash:e4b
 ```
 

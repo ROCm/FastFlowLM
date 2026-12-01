@@ -61,7 +61,7 @@ public:
 
     void handle_embeddings(const json& request,
                           std::function<void(const json&)> send_response,
-                          StreamResponseCallback send_streaming_response,
+                          EmbeddingPolicy policy,
                           std::function<bool()> cancelled = [] { return false; });
     
 
@@ -102,10 +102,13 @@ public:
                       std::function<void(const json&)> send_response,
                       StreamResponseCallback send_streaming_response);
 
-    void handle_openai_chat_completion(const json& request,
+    void handle_openai_chat_completion(json request,
                                       std::function<void(const json&)> send_response,
                                       StreamResponseCallback send_streaming_response,
                                       std::shared_ptr<CancellationToken> cancellation_token = nullptr);
+    void handle_anthropic_messages(const json& request, std::function<void(const json&)> send_response,
+                                   StreamResponseCallback send_streaming_response,
+                                   std::shared_ptr<CancellationToken> cancellation_token);
     void handle_openai_responses(const json& request, std::function<void(const json&)> send_response,
                                 StreamResponseCallback send_streaming_response,
                                 std::shared_ptr<CancellationToken> cancellation_token);
@@ -133,12 +136,14 @@ private:
     void ensure_asr_model_loaded(const std::string& model_tag);
     void ensure_embed_model_loaded(const std::string& model_tag);
     void ensure_decision_model_loaded(const std::string& model_tag);
-    void configure_chat_engine_parameters(const json& options, const json& request,
+    void configure_chat_engine_parameters(const json& request, bool signed_penalties,
                                           std::optional<bool> nested_think = std::nullopt,
                                           const std::optional<std::string>& reasoning_effort = std::nullopt);
     /// \brief Run one chat turn, whatever protocol asked for it, and report it to the sink
     void run_chat_turn(const json& request, chat_sink& sink,
-                       std::shared_ptr<CancellationToken> cancellation_token);
+                       std::shared_ptr<CancellationToken> cancellation_token, bool discard_failed_stream_tail,
+                       const std::string& effort_param = "reasoning_effort", int thinking_budget = 0,
+                       bool use_source_paths = false);
 
 
     flm_rt::device* npu_device_inst;

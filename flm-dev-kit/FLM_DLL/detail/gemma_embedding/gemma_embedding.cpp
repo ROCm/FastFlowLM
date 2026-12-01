@@ -6,6 +6,10 @@
 #include <string>
 #include "metrices.hpp"
 
+extern "C" int flm_gemma_embedding_max_input_tokens() noexcept {
+    return MAX_L;
+}
+
 // A dispatch that did not complete leaves its output BO holding stale data;
 // pooling that would return a plausible-looking but wrong vector with no error.
 static void require_completed(ert_cmd_state st, const char* what, int layer_idx) {
