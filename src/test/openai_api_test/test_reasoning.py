@@ -487,6 +487,7 @@ def openrouter_errors(api: Api) -> None:
         ({"reasoning": {"max_tokens": 0}}, "reasoning.max_tokens"),
         ({"reasoning": {"max_tokens": 4, "effort": "none"}}, "reasoning.max_tokens"),
         ({"reasoning": {"max_tokens": 4}, "reasoning_effort": "high"}, "reasoning.max_tokens"),
+        ({"reasoning": {"max_tokens": 4}, "reasoning_effort": 1}, "reasoning.max_tokens"),
         ({"reasoning": {"exclude": True}}, "reasoning.exclude"),
         ({"reasoning": {"exclude": "false"}}, "reasoning.exclude"),
         ({"reasoning": {"effort": "none"}, "think": True}, "reasoning.effort"),
@@ -541,10 +542,46 @@ def openrouter_effort(api: Api) -> None:
             ({"reasoning": {"max_tokens": 1}, "think": False}, False),
         ]:
             expect(thinks(fields, stream) == expected, f"{fields}, stream={stream}: expected reasoning={expected}")
+        if reads_nested_switch(api):
+            fields = {"reasoning": {"max_tokens": 1}, "chat_template_kwargs": {"enable_thinking": False}}
+        else:
+            fields = {"reasoning": {"max_tokens": 1}, "think": False,
+                      "chat_template_kwargs": {"enable_thinking": "false"}}
+        expect(not thinks(fields, stream), f"{fields}, stream={stream}: unexpected reasoning")
         expect(thinks({"reasoning": {"enabled": not before}}, stream) != before, "opposite setting had no effect")
         conflict = {**default, "reasoning": {"enabled": False}, "reasoning_effort": "high"}
         expect(api.post(conflict).status == 400, "conflicting effort succeeded")
         expect(thinks({}, stream) == before, "nested reasoning changed next request's default")
+
+
+@case
+def openrouter_budget_template_errors(api: Api) -> None:
+    """Bad Qwen3.5 template switches fail before changing the resident model."""
+    target = "qwen3.5:4b"
+    resident = loaded_models(api)
+    if not resident or target in resident:
+        raise Skip("requires a different resident model")
+    url = api.url.removesuffix("/v1/chat/completions") + "/api/tags"
+    with urllib.request.urlopen(url, timeout=api.timeout) as reply:
+        installed = {m.get("name") for m in json.load(reply)["models"]}
+    if target not in installed:
+        raise Skip(f"requires installed {target}, without pulling it")
+
+    for kwargs, param in [
+        ({"enable_thinking": False}, "chat_template_kwargs.enable_thinking"),
+        ({"enable_thinking": "false"}, "chat_template_kwargs.enable_thinking"),
+        ("false", "chat_template_kwargs"),
+    ]:
+        body = {**api.body(user(PROMPT), max_tokens=4, think=True), "model": target,
+                "reasoning": {"max_tokens": 1}, "chat_template_kwargs": kwargs}
+        for stream in (False, True):
+            result = api.stream(body) if stream else api.post(body)
+            expect(loaded_models(api) == resident, "invalid reasoning changed the resident model")
+            expect(result.status == 400, f"{kwargs}, stream={stream}: expected 400, got {result.status}")
+            err = (result.error if stream else result.body)["error"]
+            expect(err["type"] == "invalid_request_error" and err["param"] == param, repr(err))
+            if stream:
+                expect(not result.chunks, "unexpected SSE before validation")
 
 
 CASES = flm_api.collect(globals())

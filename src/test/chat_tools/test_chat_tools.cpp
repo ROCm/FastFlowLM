@@ -701,7 +701,9 @@ void test_openrouter_reasoning() {
         check({{"reasoning", {{"max_tokens", bad}}}}, nullptr, "reasoning.max_tokens", false);
     }
     check({{"reasoning", {{"max_tokens", 16}}}, {"chat_template_kwargs", {{"enable_thinking", "false"}}}},
-          nullptr, "chat_template_kwargs.enable_thinking", false);
+          "medium", "reasoning.max_tokens");
+    check({{"reasoning", {{"max_tokens", 16}}}, {"chat_template_kwargs", {{"enable_thinking", "false"}}},
+           {"think", false}}, nullptr, "reasoning_effort");
     check({{"reasoning", {{"enabled", true}}}, {"think", false}}, nullptr, "reasoning.enabled", false);
     check({{"reasoning", {{"effort", "none"}}}, {"chat_template_kwargs", {{"enable_thinking", true}}}},
           nullptr, "reasoning.effort", false);
