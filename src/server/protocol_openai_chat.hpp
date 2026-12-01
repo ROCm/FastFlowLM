@@ -10,13 +10,12 @@
 #include <ctime>
 #include <functional>
 #include <iostream>
-#include <random>
-#include <sstream>
 #include <string>
 #include <utility>
 #include <nlohmann/json.hpp>
 #include "chat_core.hpp"
 #include "error_model.hpp"
+#include "openai_response_id.hpp"
 #include "prefix_cache_usage.hpp"
 
 /// \brief An error as OpenAI's error object; its code is the HTTP status
@@ -33,13 +32,10 @@ inline nlohmann::ordered_json openai_error_json(const chat_error& error) {
 /// \brief finish_reason of a chat completion
 inline const char* openai_finish_reason(chat_finish finish) {
     switch (finish) {
-        case chat_finish::STOP: return "stop";
         case chat_finish::LENGTH: return "length";
-        case chat_finish::CANCEL: return "cancel";
-        case chat_finish::FAILED: return "error";
         case chat_finish::TOOL_CALLS: return "tool_calls";
+        default: return "stop";
     }
-    return "UNKNOWN";
 }
 
 /// \brief Writes a chat turn to a /v1/chat/completions client
@@ -63,10 +59,9 @@ public:
         model_name = begin.model;
         stream = begin.stream;
         if (stream) {
-            // Generate a unique ID for this stream
-            generate_stream_id();
+            stream_id = flm::openai::random_id("chatcmpl-", 24);
             generate_created();
-            generate_system_fingerprint();
+            system_fingerprint = flm::openai::random_id("fp_", 16);
         }
     }
 
@@ -75,7 +70,8 @@ public:
     }
 
     void on_delta(const chat_msg_delta& d) override {
-        json delta = {{"role", "assistant"}};
+        json delta = json::object();
+        if (!stream_started) delta["role"] = "assistant";
         // only content has logprobs; reasoning and tool calls go out with null
         json choice_logprobs = nullptr;
         if (d.is_tool_call()) {
@@ -101,28 +97,14 @@ public:
             }
         }
 
-        json choice = {
-            {"index", 0},
-            {"delta", delta}
-        };
-        if (content_logprobs) {
-            choice["logprobs"] = choice_logprobs;
-        }
-        choice["finish_reason"] = nullptr;
-        json response = {
-            {"id", stream_id},
-            {"object", "chat.completion.chunk"},
-            {"created", created},
-            {"model", model_name},
-            {"choices", json::array({choice})}
-        };
-        if (include_usage) {
-            response["usage"] = nullptr;
-        }
-        send_event("data: " + flm::error_model::dump_json(response) + "\n\n", false);
+        send_delta(delta, choice_logprobs);
     }
 
     void on_end(const chat_turn_end& end) override {
+        if (end.finish == chat_finish::FAILED) {
+            on_error({500, "server_error", "Generation failed", "", std::nullopt});
+            return;
+        }
         if (stream) {
             send_final_chunks(end);
         }
@@ -154,37 +136,10 @@ public:
     }
 
 private:
-    ///@brief Generate a unique stream ID
-    void generate_stream_id() {
-        std::random_device rd;
-        std::mt19937 gen(rd());
-        std::uniform_int_distribution<> dis(0, 15);
-
-        std::stringstream ss;
-        ss << "chatcmpl-";
-        for (int i = 0; i < 24; ++i) {
-            ss << std::hex << dis(gen);
-        }
-        stream_id = ss.str();
-    }
-
     void generate_created() {
         created = static_cast<long>(std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch()
         ).count());
-    }
-
-    void generate_system_fingerprint() {
-        std::random_device rd;
-        std::mt19937 gen(rd());
-        std::uniform_int_distribution<> dis(0, 15);
-
-        std::stringstream ss;
-        ss << "fp_";
-        for (int i = 0; i < 16; ++i) {
-            ss << std::hex << dis(gen);
-        }
-        system_fingerprint = ss.str();
     }
 
     ///@brief Send one server-sent event of the stream
@@ -193,8 +148,30 @@ private:
         send_streaming_response(json(data), is_final);
     }
 
+    void send_delta(const json& delta, const json& choice_logprobs) {
+        json choice = {{"index", 0}, {"delta", delta}};
+        if (content_logprobs) {
+            choice["logprobs"] = choice_logprobs;
+        }
+        choice["finish_reason"] = nullptr;
+        json response = {
+            {"id", stream_id},
+            {"object", "chat.completion.chunk"},
+            {"created", created},
+            {"model", model_name},
+            {"choices", json::array({choice})}
+        };
+        if (include_usage) {
+            response["usage"] = nullptr;
+        }
+        send_event("data: " + flm::error_model::dump_json(response) + "\n\n", false);
+    }
+
     ///@brief The end of a streamed turn: the finish reason, the usage when asked for, [DONE]
     void send_final_chunks(const chat_turn_end& end) {
+        if (!stream_started) {
+            send_delta({{"role", "assistant"}, {"content", ""}}, nullptr);
+        }
         json final_choice = {
             {"index", 0},
             {"delta", {
@@ -302,7 +279,7 @@ private:
             }
         });
         json response = {
-            {"id", "fastflowlm-chat-completion"},
+            {"id", flm::openai::random_id("chatcmpl-", 24)},
             {"object", "chat.completion"},
             {"created", static_cast<long long>(std::time(nullptr))},
             {"model", model_name},
