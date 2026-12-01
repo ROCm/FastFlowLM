@@ -268,7 +268,7 @@ For the options above, `null` means unset. Invalid types, unsupported values, an
 
 On `/v1/chat/completions`, `reasoning_effort` accepts the seven OpenAI levels (`null` or absent leaves the model's default); Hy-Memory also takes its own `no_think` and Inkling-2 a numeric level. Any other string or non-string value is rejected with HTTP 400 (`"param": "reasoning_effort"`) before the engine is touched (streaming requests too):
 
-| `reasoning_effort` | On/off thinking models (Qwen3, Qwen3.5, Gemma4, MiniCPM, LFM3, …) | `gpt-oss` | `hy-memory` | `inkling-2` |
+| `reasoning_effort` | On/off thinking models (Qwen3, Qwen3.5, Gemma4, MiniCPM, LFM3, …) | `gpt-oss` | `hy-memory` | `inkling-2`, `inkling-2-dflash2` |
 |---|---|---|---|---|
 | `none` | thinking off | **HTTP 400** (cannot turn reasoning off) | `no_think` | `none` |
 | `minimal` | thinking on (`low`) | `low` | `low` | `minimal` |
