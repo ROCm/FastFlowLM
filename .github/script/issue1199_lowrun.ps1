@@ -1,0 +1,53 @@
+# Temporary helper for the #1199 probe (branch only). Starts a command line under a non-admin
+# version of the runner's token: BUILTIN\Administrators deny-only, privileges stripped, Medium
+# integrity. Works even with UAC off, where runas /trustlevel keeps the High token.
+# Usage: . .\issue1199_lowrun.ps1; $pid = Start-LowProcess 'cmd /c ...'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class LowRun {
+    [StructLayout(LayoutKind.Sequential)] struct SID_AND_ATTRIBUTES { public IntPtr Sid; public uint Attributes; }
+    [StructLayout(LayoutKind.Sequential)] struct TOKEN_MANDATORY_LABEL { public SID_AND_ATTRIBUTES Label; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct STARTUPINFO {
+        public int cb; public string lpReserved, lpDesktop, lpTitle;
+        public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+        public short wShowWindow, cbReserved2; public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError; }
+    [StructLayout(LayoutKind.Sequential)] struct PROCESS_INFORMATION { public IntPtr hProcess, hThread; public int dwProcessId, dwThreadId; }
+    [DllImport("advapi32", SetLastError = true)] static extern bool OpenProcessToken(IntPtr p, uint access, out IntPtr t);
+    [DllImport("advapi32", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool ConvertStringSidToSid(string s, out IntPtr sid);
+    [DllImport("advapi32", SetLastError = true)] static extern int GetLengthSid(IntPtr sid);
+    [DllImport("advapi32", SetLastError = true)] static extern bool CreateRestrictedToken(IntPtr t, uint flags,
+        uint nDisable, SID_AND_ATTRIBUTES[] disable, uint nPriv, IntPtr priv, uint nRestrict, IntPtr restrict, out IntPtr nt);
+    [DllImport("advapi32", SetLastError = true)] static extern bool SetTokenInformation(IntPtr t, int cls, IntPtr info, int len);
+    [DllImport("advapi32", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool CreateProcessAsUser(IntPtr t,
+        string app, string cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string cwd,
+        ref STARTUPINFO si, out PROCESS_INFORMATION pi);
+    [DllImport("kernel32")] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32")] static extern bool CloseHandle(IntPtr h);
+    public static int Start(string cmdline) {
+        IntPtr tok, low, admins, medium;
+        if (!OpenProcessToken(GetCurrentProcess(), 0x0001 | 0x0002 | 0x0008 | 0x0080, out tok))
+            throw new Exception("OpenProcessToken " + Marshal.GetLastWin32Error());
+        ConvertStringSidToSid("S-1-5-32-544", out admins);
+        ConvertStringSidToSid("S-1-16-8192", out medium);
+        var disable = new[] { new SID_AND_ATTRIBUTES { Sid = admins } };
+        // DISABLE_MAX_PRIVILEGE (0x1) | LUA_TOKEN (0x4)
+        if (!CreateRestrictedToken(tok, 0x1 | 0x4, 1, disable, 0, IntPtr.Zero, 0, IntPtr.Zero, out low))
+            throw new Exception("CreateRestrictedToken " + Marshal.GetLastWin32Error());
+        var tml = new TOKEN_MANDATORY_LABEL { Label = new SID_AND_ATTRIBUTES { Sid = medium, Attributes = 0x20 } };
+        int size = Marshal.SizeOf(tml);
+        IntPtr buf = Marshal.AllocHGlobal(size);
+        Marshal.StructureToPtr(tml, buf, false);
+        if (!SetTokenInformation(low, 25, buf, size + GetLengthSid(medium)))
+            throw new Exception("SetTokenInformation " + Marshal.GetLastWin32Error());
+        var si = new STARTUPINFO(); si.cb = Marshal.SizeOf(si);
+        PROCESS_INFORMATION pi;
+        if (!CreateProcessAsUser(low, null, cmdline, IntPtr.Zero, IntPtr.Zero, false, 0x08000000, IntPtr.Zero, null, ref si, out pi))
+            throw new Exception("CreateProcessAsUser " + Marshal.GetLastWin32Error());
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(low); CloseHandle(tok);
+        return pi.dwProcessId;
+    }
+}
+'@
+
+function Start-LowProcess([string]$CommandLine) { [LowRun]::Start($CommandLine) }

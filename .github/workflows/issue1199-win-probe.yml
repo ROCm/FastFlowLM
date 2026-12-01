@@ -1,8 +1,8 @@
 name: Issue 1199 Windows pmode probe (temporary)
 
-# Branch-only, not for main. Measures what `xrt-smi configure --pmode` and `flm serve` do on a
-# Windows NPU runner, as the runner account and under a basic-user (non-admin) token.
-# Push to ci/issue1199-win-probe to run it.
+# Branch-only, not for main. Measures what `xrt-smi configure --pmode` and `flm serve` (v1.0.11 and
+# a current package) do on a Windows NPU runner, as the runner account (High) and under a non-admin
+# Medium token (.github/script/issue1199_lowrun.ps1). Push to ci/issue1199-win-probe to run it.
 
 on:
   push:
@@ -46,85 +46,74 @@ jobs:
         with:
           kind: portable
           path: package
-      - name: Identity and xrt-smi
+      - name: Download v1.0.11
+        id: old
         shell: powershell
         run: |
-          Write-Host "runner $env:RUNNER_NAME  user $env:USERNAME"
-          whoami
-          whoami /groups | Select-String "Mandatory|Administrators"
-          $p = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
-          Write-Host "IsInRole(Administrator) = $($p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))"
-          Get-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System |
-            Select-Object EnableLUA, ConsentPromptBehaviorAdmin, ConsentPromptBehaviorUser | Format-List
-          $exe = "C:\Windows\System32\AMD\xrt-smi.exe"
-          (Get-Item $exe).VersionInfo | Format-List FileVersion, ProductVersion
-          $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))
-          $i = $text.IndexOf("requestedExecutionLevel")
-          if ($i -ge 0) { Write-Host "manifest: $($text.Substring($i, 120))" } else { Write-Host "manifest: no requestedExecutionLevel" }
-          & $exe examine 2>&1 | Select-Object -First 25
-          & $exe examine -r platform 2>&1 | Select-String -Pattern "Power|Mode"
+          $dir = Join-Path $env:GITHUB_WORKSPACE "flm-1.0.11"
+          Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+          $zip = Join-Path $env:RUNNER_TEMP "flm-1.0.11.zip"
+          Invoke-WebRequest "https://github.com/ROCm/FastFlowLM/releases/download/v1.0.11/fastflowlm_1.0.11_windows_amd64.zip" -OutFile $zip
+          Expand-Archive $zip -DestinationPath $dir
+          $exe = (Get-ChildItem $dir -Recurse -Filter flm.exe | Select-Object -First 1).FullName
+          Write-Host "v1.0.11 flm: $exe"
+          "flm-bin=$exe" >> $env:GITHUB_OUTPUT
 
-      - name: xrt-smi configure as the runner account
+      - name: xrt-smi configure, High and Medium non-admin token
         shell: powershell
+        working-directory: .github/script
         run: |
-          function Run-Timed($stdinPipe) {
-            $psi = New-Object Diagnostics.ProcessStartInfo
-            $psi.FileName = "cmd.exe"
-            $psi.Arguments = '/c cd "C:\Windows\System32\AMD" && .\xrt-smi.exe configure --pmode performance'
-            $psi.UseShellExecute = $false
-            $psi.RedirectStandardOutput = $true
-            $psi.RedirectStandardError = $true
-            $psi.RedirectStandardInput = $stdinPipe
-            $sw = [Diagnostics.Stopwatch]::StartNew()
-            $pr = [Diagnostics.Process]::Start($psi)
-            $out = $pr.StandardOutput.ReadToEndAsync(); $err = $pr.StandardError.ReadToEndAsync()
-            $done = $pr.WaitForExit(60000)
-            if (-not $done) { $pr.Kill(); Write-Host "TIMEOUT after 60 s (stdin pipe open: $stdinPipe)"; return }
-            Write-Host ("exit {0} in {1} ms (stdin pipe open: {2})" -f $pr.ExitCode, $sw.ElapsedMilliseconds, $stdinPipe)
-            Write-Host "stdout: $($out.Result.Trim())"; Write-Host "stderr: $($err.Result.Trim())"
-          }
-          Run-Timed $false
-          Run-Timed $true
-
-      - name: xrt-smi configure under a basic-user token
-        shell: powershell
-        run: |
+          . .\issue1199_lowrun.ps1
           $d = Join-Path $env:RUNNER_TEMP "i1199"; New-Item -ItemType Directory -Force $d | Out-Null
-          $log = Join-Path $d "smi.txt"; $done = Join-Path $d "smi.done"
-          Remove-Item $log, $done -ErrorAction SilentlyContinue
-          $cmd = Join-Path $d "smi.cmd"
-          Set-Content $cmd -Encoding ASCII -Value @(
-            "@echo off",
-            "whoami /groups | findstr /i `"Mandatory Administrators`" > `"$log`" 2>&1",
-            "cd /d C:\Windows\System32\AMD",
-            "echo start %time% >> `"$log`"",
-            ".\xrt-smi.exe configure --pmode performance >> `"$log`" 2>&1",
-            "echo exit %errorlevel% end %time% >> `"$log`"",
-            "echo done > `"$done`"")
-          runas /trustlevel:0x20000 "cmd /c $cmd"
-          Write-Host "runas exit $LASTEXITCODE"
-          $sw = [Diagnostics.Stopwatch]::StartNew()
-          while (-not (Test-Path $done) -and $sw.Elapsed.TotalSeconds -lt 60) { Start-Sleep -Milliseconds 200 }
-          if (Test-Path $done) { Write-Host "finished in $($sw.ElapsedMilliseconds) ms" } else { Write-Host "TIMEOUT after 60 s" }
-          if (Test-Path $log) { Get-Content $log }
-          Get-Process -Name xrt-smi -ErrorAction SilentlyContinue | Format-Table Id, StartTime
-          Get-Process -Name xrt-smi -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          foreach ($tok in "high", "medium") {
+            $log = Join-Path $d "smi-$tok.txt"; $done = Join-Path $d "smi-$tok.done"
+            Remove-Item $log, $done -ErrorAction SilentlyContinue
+            $cmd = Join-Path $d "smi-$tok.cmd"
+            Set-Content $cmd -Encoding ASCII -Value @(
+              "@echo off",
+              "whoami /groups | findstr /c:`"Mandatory Label`" /c:`"S-1-5-32-544`" > `"$log`" 2>&1",
+              "whoami /priv | find /c `"Se`" >> `"$log`" 2>&1",
+              "cd /d C:\Windows\System32\AMD",
+              "echo start turbo %time% >> `"$log`"",
+              ".\xrt-smi.exe configure --pmode turbo >> `"$log`" 2>&1",
+              "echo exit %errorlevel% %time% >> `"$log`"",
+              ".\xrt-smi.exe examine -r platform 2>&1 | findstr /c:`"Power Mode`" >> `"$log`"",
+              "echo start performance %time% >> `"$log`"",
+              "cd `"C:\Windows\System32\AMD`" && .\xrt-smi.exe configure --pmode performance > NUL 2>&1",
+              "echo exit %errorlevel% %time% >> `"$log`"",
+              ".\xrt-smi.exe examine -r platform 2>&1 | findstr /c:`"Power Mode`" >> `"$log`"",
+              "echo done > `"$done`"")
+            Write-Host "===== xrt-smi as $tok"
+            if ($tok -eq "high") { Start-Process cmd.exe -ArgumentList "/c `"$cmd`"" -WindowStyle Hidden }
+            else { $p = Start-LowProcess "cmd.exe /c `"$cmd`""; Write-Host "low pid $p" }
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            while (-not (Test-Path $done) -and $sw.Elapsed.TotalSeconds -lt 60) { Start-Sleep -Milliseconds 200 }
+            if (Test-Path $done) { Write-Host "finished in $($sw.ElapsedMilliseconds) ms" } else { Write-Host "TIMEOUT after 60 s" }
+            if (Test-Path $log) { Get-Content $log }
+            Get-Process -Name xrt-smi -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Pull qwen3:0.6b
         shell: powershell
         env:
           FLM_BIN: ${{ steps.package.outputs.flm-bin }}
+          FLM_OLD: ${{ steps.old.outputs.flm-bin }}
         run: |
           if (-not $env:FLM_MODEL_PATH) { $env:FLM_MODEL_PATH = Join-Path $env:USERPROFILE ".flm" }
           New-Item -ItemType Directory -Force $env:FLM_MODEL_PATH | Out-Null
-          & $env:FLM_BIN pull qwen3:0.6b
-          if ($LASTEXITCODE -ne 0) { throw "pull failed" }
+          foreach ($b in $env:FLM_BIN, $env:FLM_OLD) {
+            & $b pull qwen3:0.6b
+            if ($LASTEXITCODE -ne 0) { throw "pull failed ($b)" }
+          }
 
-      - name: flm serve as the runner account and under a basic-user token
+      - name: flm serve, v1.0.11 and current, High and Medium non-admin token
         shell: powershell
+        working-directory: .github/script
         env:
           FLM_BIN: ${{ steps.package.outputs.flm-bin }}
+          FLM_OLD: ${{ steps.old.outputs.flm-bin }}
         run: |
+          . .\issue1199_lowrun.ps1
           if (-not $env:FLM_MODEL_PATH) { $env:FLM_MODEL_PATH = Join-Path $env:USERPROFILE ".flm" }
           $d = Join-Path $env:RUNNER_TEMP "i1199"; New-Item -ItemType Directory -Force $d | Out-Null
           $work = Split-Path (Split-Path $env:GITHUB_WORKSPACE)
@@ -134,33 +123,37 @@ jobs:
               Stop-Process -Force -ErrorAction SilentlyContinue
             Start-Sleep 3
           }
-          function Wait-Port($port, $log) {
-            $sw = [Diagnostics.Stopwatch]::StartNew()
-            while ($sw.Elapsed.TotalSeconds -lt 120) {
-              try { Invoke-RestMethod "http://127.0.0.1:$port/v1/models" -TimeoutSec 2 | Out-Null
-                    Write-Host "UP after $([int]$sw.Elapsed.TotalSeconds) s"; return } catch {}
-              Start-Sleep 1
+          $port = 52820
+          foreach ($ver in "1.0.11", "current") {
+            $bin = if ($ver -eq "current") { $env:FLM_BIN } else { $env:FLM_OLD }
+            foreach ($tok in "high", "medium") {
+              $port++
+              $log = Join-Path $d "serve-$ver-$tok.txt"; Remove-Item $log -ErrorAction SilentlyContinue
+              $cmd = Join-Path $d "serve-$ver-$tok.cmd"
+              Set-Content $cmd -Encoding ASCII -Value @(
+                "@echo off",
+                "set FLM_MODEL_PATH=$env:FLM_MODEL_PATH",
+                "whoami /groups | findstr /c:`"Mandatory Label`" /c:`"S-1-5-32-544`" > `"$log`" 2>&1",
+                "`"$bin`" serve qwen3:0.6b --port $port >> `"$log`" 2>&1")
+              Write-Host "===== serve $ver as $tok (port $port)"
+              if ($tok -eq "high") { Start-Process cmd.exe -ArgumentList "/c `"$cmd`"" -WindowStyle Hidden }
+              else { $p = Start-LowProcess "cmd.exe /c `"$cmd`""; Write-Host "low pid $p" }
+              $sw = [Diagnostics.Stopwatch]::StartNew(); $up = $false
+              while ($sw.Elapsed.TotalSeconds -lt 120) {
+                try { Invoke-RestMethod "http://127.0.0.1:$port/v1/models" -TimeoutSec 2 | Out-Null; $up = $true; break } catch {}
+                Start-Sleep 1
+              }
+              if ($up) {
+                Write-Host "UP after $([int]$sw.Elapsed.TotalSeconds) s"
+                $body = @{ model = "qwen3:0.6b"; messages = @(@{ role = "user"; content = "Say hi in 3 words. /no_think" }); max_tokens = 16 } | ConvertTo-Json -Depth 4
+                try { $r = Invoke-RestMethod "http://127.0.0.1:$port/v1/chat/completions" -Method Post -ContentType application/json -Body $body -TimeoutSec 120
+                      Write-Host "chat: $($r.choices[0].message.content)" } catch { Write-Host "chat FAILED: $_" }
+              } else { Write-Host "NOT UP after 120 s" }
+              Get-Process -Name xrt-smi -ErrorAction SilentlyContinue | Format-Table Id, StartTime
+              Stop-Flm
+              if (Test-Path $log) { Write-Host "--- log"; Get-Content $log | Select-Object -First 30 }
+              Get-Process -Name xrt-smi -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
             }
-            Write-Host "NOT UP after 120 s"
-          }
-          foreach ($mode in "runner", "basic") {
-            $port = if ($mode -eq "runner") { 52811 } else { 52812 }
-            $log = Join-Path $d "serve-$mode.txt"; Remove-Item $log -ErrorAction SilentlyContinue
-            $cmd = Join-Path $d "serve-$mode.cmd"
-            Set-Content $cmd -Encoding ASCII -Value @(
-              "@echo off",
-              "set FLM_MODEL_PATH=$env:FLM_MODEL_PATH",
-              "whoami /groups | findstr /i `"Mandatory Administrators`" > `"$log`" 2>&1",
-              "`"$env:FLM_BIN`" serve qwen3:0.6b --port $port >> `"$log`" 2>&1")
-            Write-Host "===== serve as $mode"
-            if ($mode -eq "runner") { Start-Process cmd.exe -ArgumentList "/c `"$cmd`"" -WindowStyle Hidden }
-            else { runas /trustlevel:0x20000 "cmd /c $cmd" }
-            Wait-Port $port $log
-            Get-Process -Name xrt-smi -ErrorAction SilentlyContinue | Format-Table Id, StartTime
-            Get-Process -Name consent -ErrorAction SilentlyContinue | Format-Table Id, StartTime
-            if (Test-Path $log) { Get-Content $log | Select-Object -First 40 }
-            Stop-Flm
-            Get-Process -Name xrt-smi -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
           }
 
       - name: Clear stale flm
