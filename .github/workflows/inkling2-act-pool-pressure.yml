@@ -1,0 +1,149 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+
+# #1214 inkling2 activation pool, Linux and Windows A/B before the pull request (branch pressure/inkling2-act-pool
+# only, never merged). Builds the fix's inkling2_npu engine (devkit-engines, XRT) and this tree's packages; the packages
+# carry main's engine (nothing staged). Each NPU runner then runs .github/script/inkling_mem_ab_ci.py with main's engine,
+# then the fix's: heap after prompts of many lengths, answers and inkling_pressure.py's reference identical, a hammer.
+# No deliberate hangs.
+
+name: inkling2 act pool pressure (temporary)
+
+on:
+  push:
+    branches: [pressure/inkling2-act-pool]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: inkling2-act-pool-pressure
+  cancel-in-progress: true
+
+jobs:
+  engines:
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/devkit-engines.yml
+    with:
+      engines: inkling2_npu
+      runtimes: xrt
+
+  package-win:
+    uses: ./.github/workflows/win-build.yml
+    with:
+      variants: XRT
+      msi: false
+
+  package-lin:
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/lin-build.yml
+    with:
+      variants: XRT-portable
+
+  pressure-win:
+    name: Pressure Windows ${{ matrix.model }}
+    needs: [engines, package-win]
+    strategy:
+      fail-fast: false
+      matrix:
+        model: ["inkling-2:mini", "inkling-2-dflash2:mini"]
+    runs-on: [self-hosted, windows, x64, npu, sweep]
+    timeout-minutes: 75
+    steps:
+      - name: Clean workspace
+        shell: powershell
+        run: Remove-Item -Recurse -Force -ErrorAction SilentlyContinue new, libs, pressure-out
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/script
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fastflowlm-windows-${{ github.sha }}
+          path: new
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: devkit-libs-win-xrt
+          path: libs
+      - name: Pressure
+        shell: powershell
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          if (-not $env:FLM_MODEL_PATH) {
+            $env:FLM_MODEL_PATH = Join-Path $env:USERPROFILE ".flm"
+            New-Item -ItemType Directory -Force $env:FLM_MODEL_PATH | Out-Null
+          }
+          Write-Host "runner $env:RUNNER_NAME"
+          Get-CimInstance Win32_Processor | Select-Object -First 1 Name | Format-List
+          Get-Process -Name flm -ErrorAction SilentlyContinue | Format-Table Id, Path
+          Copy-Item new\inkling2_npu.dll main_inkling2_npu.dll
+          Get-FileHash main_inkling2_npu.dll, libs\inkling2_npu.dll | Format-Table Hash, Path
+          New-Item -ItemType Directory -Force pressure-out | Out-Null
+          python .github\script\inkling_mem_ab_ci.py --pkg new --main-lib main_inkling2_npu.dll --fix-lib libs\inkling2_npu.dll --model "${{ matrix.model }}" --out pressure-out *>&1 | Tee-Object -FilePath pressure-out\pressure-out.log
+          if ($LASTEXITCODE -ne 0) { throw "pressure failed ($LASTEXITCODE)" }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: inkling2-act-pool-win-${{ strategy.job-index }}
+          path: pressure-out
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Clear stale flm
+        if: always()
+        shell: powershell
+        run: |
+          $work = Split-Path (Split-Path $env:GITHUB_WORKSPACE)
+          Get-Process -Name flm -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -and $_.Path.StartsWith($work, [StringComparison]::OrdinalIgnoreCase) } |
+            Stop-Process -Force -ErrorAction SilentlyContinue
+
+  pressure-lin:
+    name: Pressure Linux ${{ matrix.model }}
+    needs: [engines, package-lin]
+    strategy:
+      fail-fast: false
+      matrix:
+        model: ["inkling-2:mini", "inkling-2-dflash2:mini"]
+    runs-on: [self-hosted, linux, x64, npu, sweep]
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/script
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: portable
+          path: package
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: devkit-libs-lin-xrt
+          path: libs
+      - name: Pressure
+        run: |
+          set -uo pipefail
+          export FLM_MODEL_PATH="${FLM_MODEL_PATH:-/scratch}"
+          rm -rf new pressure-out && mkdir -p new pressure-out
+          tar xzf "$(ls package/*_linux.tar.gz | head -1)" -C new
+          echo "runner ${RUNNER_NAME}"; grep -m1 "model name" /proc/cpuinfo
+          main=$(find new -name libinkling2_npu.so | head -1)
+          cp "${main}" main_libinkling2_npu.so
+          sha256sum main_libinkling2_npu.so libs/libinkling2_npu.so
+          python3 .github/script/inkling_mem_ab_ci.py --pkg new --main-lib main_libinkling2_npu.so \
+            --fix-lib libs/libinkling2_npu.so --model "${{ matrix.model }}" --out pressure-out 2>&1 | tee pressure-out/pressure-out.log
+          exit "${PIPESTATUS[0]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: inkling2-act-pool-lin-${{ strategy.job-index }}
+          path: pressure-out
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Clear stale flm
+        if: always()
+        run: pkill -f "${GITHUB_WORKSPACE}/new/flm" || true
