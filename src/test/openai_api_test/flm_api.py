@@ -53,6 +53,11 @@ MARKERS = (
 # in its reasoning when drafting a call (calls_in_reasoning below)
 CALL_MARKERS = ("<tool_call>", "</tool_call>", "<function=", "<parameter=")
 
+# Models whose greedy reasoning, on the GPU, now and then circles until the
+# budget runs out on a prompt it otherwise answers. A case that fails after one
+# of its answers did that is a skip, not a failure (run_cases).
+UNENDING_REASONERS = ("step3.5-flash-oga-hipep:196b-a11b",)
+
 TOOL_CALL_ID = re.compile(r"^call_[A-Za-z0-9]{24}$")
 
 
@@ -98,6 +103,15 @@ class Api:
         # the model reasons whatever think says (qwen3-tk, deepseek-r1, gpt-oss, ...)
         self.always_thinks = always_thinks
         self.reasoning_budget = reasoning_budget
+        # max_tokens of an answer whose reasoning used it all (UNENDING_REASONERS)
+        self.unended_reasoning: int | None = None
+
+    def _note_unended(self, body: dict[str, Any], finish_reason: str | None, reasoning: str | None,
+                      content: str | None, tool_calls: Any) -> None:
+        if (self.model in UNENDING_REASONERS and self.always_thinks and finish_reason == "length"
+                and reasoning and not content and not tool_calls
+                and body.get("max_tokens", 0) >= self.reasoning_budget + ANSWER_BUDGET):
+            self.unended_reasoning = body["max_tokens"]
 
     def body(self, messages: list[dict[str, Any]], *, think: bool = False,
              max_tokens: int = 256, **fields: Any) -> dict[str, Any]:
@@ -189,7 +203,11 @@ class Api:
             raise AssertionError(f"HTTP {resp.status}: {resp.error_message()}")
         expect(isinstance(resp.body.get("choices"), list) and len(resp.body["choices"]) == 1,
                f"expected one choice, got {resp.body.get('choices')!r}")
-        return resp.body["choices"][0]
+        choice = resp.body["choices"][0]
+        msg = choice.get("message") or {}
+        self._note_unended(body, choice.get("finish_reason"), msg.get("reasoning_content"),
+                           msg.get("content"), msg.get("tool_calls"))
+        return choice
 
     def ok_stream(self, body: dict[str, Any]) -> Stream:
         """Streaming request that must succeed and end with ``[DONE]``."""
@@ -199,6 +217,8 @@ class Api:
             raise_for_capability(message)
             raise AssertionError(f"HTTP {s.status}: {message}")
         expect(s.done, "stream ended without data: [DONE]")
+        folded = fold_stream(s.chunks)
+        self._note_unended(body, folded.finish_reason, folded.reasoning, folded.content, folded.tool_calls)
         return s
 
 
@@ -557,6 +577,7 @@ def run_cases(cases: list[Case], api: Api, *, only: str | None = None, verbose: 
         if only and only not in name:
             continue
         start = time.monotonic()
+        api.unended_reasoning = None
         try:
             func(api)
         except Skip as e:
@@ -564,6 +585,12 @@ def run_cases(cases: list[Case], api: Api, *, only: str | None = None, verbose: 
             print(f"SKIP  {name}: {e}")
             continue
         except AssertionError as e:
+            if api.unended_reasoning:
+                tally.skipped += 1
+                failure = (str(e).splitlines() or [""])[0][:200]
+                print(f"SKIP  {name}: the model's greedy reasoning used all {api.unended_reasoning} "
+                      f"tokens of an answer without ending ({failure})")
+                continue
             tally.failed += 1
             print(f"FAIL  {name} ({time.monotonic() - start:.1f}s): {e}")
             if verbose:

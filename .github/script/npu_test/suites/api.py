@@ -26,10 +26,12 @@ DESCRIPTION = "OpenAI API and usage contract tests from src/test, per model"
 
 # A run_all.py pass is about a minute on qwen3:0.6b; the budget is for large
 # models on the full tier, whose answers come after up to 1024 reasoning tokens.
-# A model with a larger plan.REASONING_BUDGETS entry gets the longer one (Step
-# 3.5 Flash at 4096 tokens: 37 minutes on stx-halo).
+# A model with a larger plan.REASONING_BUDGETS entry gets the longer one: Step
+# 3.5 Flash at 4096 tokens takes 34 minutes on one STX Halo and about 80 on the
+# CI's, which decodes it at 10 tokens/s rather than 23 (hipep_machines.py gives
+# a job that tests such a model the time for it).
 RUN_ALL_TIMEOUT = 30 * 60
-LONG_REASONING_RUN_ALL_TIMEOUT = 60 * 60
+LONG_REASONING_RUN_ALL_TIMEOUT = 120 * 60
 USAGE_TIMEOUT = 10 * 60
 
 # flm_api.run_cases(): "PASS  name (1.2s)", "FAIL  name (1.2s): why",

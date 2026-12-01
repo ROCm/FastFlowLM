@@ -33,6 +33,12 @@ RULE = "The secret word is PINEAPPLE. When asked for the secret word, answer wit
 STYLE = "Answer in one word."
 QUESTION = "What is the secret word?"
 
+# Models whose frontend checkpoints each prompt at its reply header, before the
+# reasoning its template opens there and leaves out of the next turn's copy of
+# that reply (TemplateChat's checkpoint_reply_header_): the next turn reuses the
+# earlier prompt only up to that header.
+HEADER_CHECKPOINT_MODELS = ("step3.5-flash-oga-hipep:196b-a11b",)
+
 
 def msg(role: str, content: str) -> dict[str, Any]:
     return {"role": role, "content": content}
@@ -122,14 +128,16 @@ def later_instruction_keeps_prefix(api: Api) -> None:
     control = reused(answered + [msg("user", QUESTION)])
     if control == 0:
         raise Skip("the server reports no reused prompt tokens for this model")
-    # A template that opens reasoning after the reply header, and renders the reply
-    # without it on the next turn, reuses the earlier prompt only up to that header
-    # (the control's count): the instruction must not cost anything beyond it.
-    expected = min(usage["prompt_tokens"], control)
+    # A header-checkpoint model reuses the earlier prompt up to its reply header,
+    # the control's count; the instruction must not cost anything beyond it.
+    expected = usage["prompt_tokens"]
+    if api.model in HEADER_CHECKPOINT_MODELS:
+        expected = min(expected, control)
     cached = reused(answered + [msg("system", RULE), msg("user", QUESTION)])
     expect(cached >= expected,
-           f"the turn with a later instruction reused {cached} tokens, fewer than the earlier prompt "
-           f"({usage['prompt_tokens']}, {control} reused without the instruction): something before it moved")
+           f"the turn with a later instruction reused {cached} tokens, fewer than {expected} "
+           f"(the earlier prompt has {usage['prompt_tokens']}, the turn without the instruction reused "
+           f"{control}): something before it moved")
 
 
 CASES = flm_api.collect(globals())

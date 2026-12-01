@@ -52,7 +52,10 @@ that budget, with 7 hours for all of them (`--required-pull-budget MINUTES`),
 so a new model is tested however large it is; one left undownloaded is a
 failure. Build and Test gives its test jobs 600 minutes when a change adds
 one. A required model larger than `--max-model-gb` is a `setup`/`size` skip,
-not a failure: a HIPEP machine without that limit tests it.
+not a failure: a HIPEP machine without that limit tests it. A model whose
+reasoning needs a larger budget (`REASONING_BUDGETS` in `plan.py`: `step3.5`)
+gets 120 minutes for its `run_all.py` rather than 30, and a Test Windows HIPEP
+job that tests one two hours more (`hipep_machines.py`'s `minutes`).
 
 A `--backend` run pulls every model it tests, which also checks their files
 against the pinned hashes: minutes per oga-hipep package, 14 for the 124 GB

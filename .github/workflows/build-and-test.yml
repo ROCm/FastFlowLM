@@ -1381,7 +1381,9 @@ jobs:
   # kinds whose changed-models allows it (the STX Halo, not the shared
   # runners; every kind that runs when none of those does): they download
   # first, with 420 minutes for all of them, a failure if one does not, and
-  # the job gets 600 minutes, as an NPU test job does for its new models. A
+  # the job gets 600 minutes, as an NPU test job does for its new models; a
+  # job that tests a model with a long API run (step3.5's) gets two hours
+  # more on any tier (hipep_machines.py computes matrix.minutes). A
   # change may add or re-pin many at once. Each kind skips the models larger
   # than its memory holds (max-model-gb), required ones too, and a dispatch
   # that names models (models) tests only those and the required ones.
@@ -1413,7 +1415,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.changes.outputs.hipep-machines) }}
     runs-on: ${{ matrix.runs-on }}
-    timeout-minutes: ${{ matrix.changed-models != '' && 600 || matrix.tier == 'full' && 360 || 120 }}
+    timeout-minutes: ${{ matrix.minutes }}
     steps:
       - *checkout-tests
       - name: Download package
