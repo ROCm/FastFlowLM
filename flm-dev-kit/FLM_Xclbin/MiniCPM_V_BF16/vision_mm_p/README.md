@@ -54,7 +54,7 @@ and text md5 0eeb548a unchanged. Device vision_mm 5864 -> 4738 ms; host x pack 7
 ```
 source <CI mlir-aie + pinned Peano env>
 make bitstream            # build/VISION_MM_P/xclbins/vision_mm_p.xclbin (+ rtp_addr.txt)
-make host                 # needs ../../MiniCPM_V/vision_mm_c/build/VISION_MM_C for the C side of the comparison
+make host                 # needs ../vision_mm_c/build/VISION_MM_C for the C side of the comparison
 ./run.exe -L 1024         # P vs C memcmp, cosine vs fp32 reference (slow), redispatch, pad, timing
 ./run.exe -L 4096 --Ref 0 # skip the CPU reference;  --Only <shape>, --Preround 0 (diagnostic)
 ```

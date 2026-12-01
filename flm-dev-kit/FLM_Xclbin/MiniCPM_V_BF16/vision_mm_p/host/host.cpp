@@ -47,7 +47,7 @@
 #include <math.h>
 #include "metrices.hpp"
 #include "seq_gen.hpp"
-#include "../../../MiniCPM_V/vision_mm_c/host/seq_gen.hpp"
+#include "../../vision_mm_c/host/seq_gen.hpp"
 #include "cpu_ref_vision_mm.hpp"
 #include "pack_bfp16.hpp"
 
@@ -119,7 +119,7 @@ int main(int argc, char **argv) {
     desc.add_options()("Preround", po::value<int>()->default_value(1), "Pre-round inputs onto the bfp16 grid (0 = raw, diagnostic)");
     desc.add_options()("Ref", po::value<int>()->default_value(1), "Score against the fp32 CPU reference (slow at large L)");
     desc.add_options()("Only", po::value<std::string>()->default_value(""), "Run only this shape");
-    desc.add_options()("CXclbin", po::value<std::string>()->default_value("../../MiniCPM_V/vision_mm_c/build/VISION_MM_C"),
+    desc.add_options()("CXclbin", po::value<std::string>()->default_value("../vision_mm_c/build/VISION_MM_C"),
                        "Design C build dir (reference)");
 
     arg_utils::parse_options(argc, argv, desc, vm);
