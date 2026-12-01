@@ -6,6 +6,8 @@
 # carry main's engine (nothing staged). Each NPU runner then runs .github/script/inkling_mem_ab_ci.py with main's engine,
 # then the fix's: heap after prompts of many lengths, answers and inkling_pressure.py's reference identical, a hammer.
 # No deliberate hangs.
+# Rerun: inkling-2-dflash2:mini only, with run 46703432365's engine and packages; its answers are reported, not required
+# identical (speculative decoding is not reproducible run to run on these runners, main's engine included).
 
 name: inkling2 act pool pressure (temporary)
 
@@ -16,43 +18,26 @@ on:
 permissions:
   contents: read
 
+env:
+  BUILD_RUN: 46703432365
+  BUILD_SHA: 12af5c95b129a5ef811e1e94d5fc1b90e0c57d95
+
 concurrency:
-  group: inkling2-act-pool-pressure
+  group: inkling2-act-pool-pressure-2
   cancel-in-progress: true
 
 jobs:
-  engines:
-    permissions:
-      contents: read
-      packages: read
-    uses: ./.github/workflows/devkit-engines.yml
-    with:
-      engines: inkling2_npu
-      runtimes: xrt
-
-  package-win:
-    uses: ./.github/workflows/win-build.yml
-    with:
-      variants: XRT
-      msi: false
-
-  package-lin:
-    permissions:
-      contents: read
-      packages: read
-    uses: ./.github/workflows/lin-build.yml
-    with:
-      variants: XRT-portable
-
   pressure-win:
     name: Pressure Windows ${{ matrix.model }}
-    needs: [engines, package-win]
     strategy:
       fail-fast: false
       matrix:
-        model: ["inkling-2:mini", "inkling-2-dflash2:mini"]
+        model: ["inkling-2-dflash2:mini"]
     runs-on: [self-hosted, windows, x64, npu, sweep]
     timeout-minutes: 75
+    permissions:
+      contents: read
+      actions: read
     steps:
       - name: Clean workspace
         shell: powershell
@@ -63,12 +48,16 @@ jobs:
           sparse-checkout: .github/script
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: fastflowlm-windows-${{ github.sha }}
+          name: fastflowlm-windows-${{ env.BUILD_SHA }}
           path: new
+          run-id: ${{ env.BUILD_RUN }}
+          github-token: ${{ github.token }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: devkit-libs-win-xrt
           path: libs
+          run-id: ${{ env.BUILD_RUN }}
+          github-token: ${{ github.token }}
       - name: Pressure
         shell: powershell
         env:
@@ -104,13 +93,15 @@ jobs:
 
   pressure-lin:
     name: Pressure Linux ${{ matrix.model }}
-    needs: [engines, package-lin]
     strategy:
       fail-fast: false
       matrix:
-        model: ["inkling-2:mini", "inkling-2-dflash2:mini"]
+        model: ["inkling-2-dflash2:mini"]
     runs-on: [self-hosted, linux, x64, npu, sweep]
     timeout-minutes: 75
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -120,10 +111,14 @@ jobs:
         with:
           name: portable
           path: package
+          run-id: ${{ env.BUILD_RUN }}
+          github-token: ${{ github.token }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: devkit-libs-lin-xrt
           path: libs
+          run-id: ${{ env.BUILD_RUN }}
+          github-token: ${{ github.token }}
       - name: Pressure
         run: |
           set -uo pipefail

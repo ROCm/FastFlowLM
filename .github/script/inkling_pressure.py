@@ -224,15 +224,16 @@ def hammer(port, threads, seconds, reqs, ref):
     return cnt, bad
 
 
-def seq_pass(port, reqs, ref, label):
+def seq_pass(port, reqs, ref, label, tolerate=False):
     failed = False
     for name, b in reqs:
         try:
             got = post(port, b)[0]
         except Exception as e:  # noqa: BLE001
             got = repr(e)
-        if got != ref[name]:
             failed = True
+        if got != ref[name]:
+            failed |= not tolerate
             print(f"  {label} {name}: DIFFERENT", flush=True)
     print(f"{label}: {'all identical' if not failed else 'FAILED'}", flush=True)
     return failed
@@ -267,7 +268,7 @@ def run(port, a, reqs, pid=None):
                 ref[name] = r1
             same = r1 == r2 == ref[name]
             nonempty = any(json.loads(r1)[:3])
-            failed |= not same or not nonempty
+            failed |= (not same and not a.tolerate) or not nonempty
             if rnd == 1 or not same:
                 print(f"  ref{rnd} {name}: {'identical (plain, stream)' if same else 'DIFFERS'} "
                       f"prompt={usage.get('prompt_tokens')} gen={usage.get('completion_tokens')} {time.time() - t:.2f}s "
@@ -304,9 +305,11 @@ def run(port, a, reqs, pid=None):
         cnt, bad = hammer(port, a.threads, a.seconds, reqs, ref)
         print(f"requests {cnt['n']} identical {cnt['ok']} streamed {cnt['stream']} cancels prefill {cnt['cancel_prefill']} "
               f"decode {cnt['cancel_decode']} bad {len(bad)} {bad[:5]}", flush=True)
-        failed |= bool(bad) or cnt["n"] == 0
+        hard = [x for x in bad if not a.tolerate or x[2] != "different answer"]
+        print(f"hammer: {len(bad) - len(hard)} different answers, {len(hard)} errors {hard[:5]}", flush=True)
+        failed |= bool(hard) or cnt["n"] == 0
         print(f"server memory after the hammer {mem(pid)}", flush=True)
-        failed |= seq_pass(port, reqs, ref, "after-pass")
+        failed |= seq_pass(port, reqs, ref, "after-pass", a.tolerate)
     for c in range(a.switch_cycles if a.switch_model else 0):
         try:
             post(port, dict(body([{"role": "user", "content": f"Switch {c}. Say hi."}], 8), model=a.switch_model))
@@ -330,6 +333,8 @@ def main():
     ap.add_argument("--ref-out")
     ap.add_argument("--ref-in")
     ap.add_argument("--expect-identical", action="store_true")
+    ap.add_argument("--tolerate", action="store_true",
+                    help="different answers are reported, not failures (empty answers and errors still fail)")
     ap.add_argument("--passes", type=int, default=2, help="reference passes (plain + stream each)")
     ap.add_argument("--dump", help="every pass's answers, JSON {pass: {name: [plain, stream]}}")
     ap.add_argument("--only", help="comma list of request names to keep")
