@@ -61,7 +61,7 @@ public:
 
     void handle_embeddings(const json& request,
                           std::function<void(const json&)> send_response,
-                          StreamResponseCallback send_streaming_response,
+                          EmbeddingPolicy policy,
                           std::function<bool()> cancelled = [] { return false; });
     
 
@@ -133,7 +133,7 @@ private:
     void ensure_asr_model_loaded(const std::string& model_tag);
     void ensure_embed_model_loaded(const std::string& model_tag);
     void ensure_decision_model_loaded(const std::string& model_tag);
-    void configure_chat_engine_parameters(const json& options, const json& request,
+    void configure_chat_engine_parameters(const json& request, bool signed_penalties,
                                           std::optional<bool> nested_think = std::nullopt,
                                           const std::optional<std::string>& reasoning_effort = std::nullopt);
     /// \brief Run one chat turn, whatever protocol asked for it, and report it to the sink

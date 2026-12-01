@@ -345,6 +345,68 @@ def wrong_type_is_400(api: Api) -> None:
 
 
 @case
+def invalid_generation_parameters(api: Api) -> None:
+    """Reject invalid sampling inputs as JSON even when the caller requested SSE."""
+    common = [("n", 2), ("n", 0), ("n", "1"), ("max_tokens", 0), ("max_completion_tokens", 0.5),
+              ("top_k", 2**32), ("top_p", 1.1), ("temperature", -0.1), ("min_p", -0.1),
+              ("presence_penalty", 2.1), ("frequency_penalty", -2.1), ("repetition_penalty", 0),
+              ("think", "true"), ("reasoning_effort", 1), ("stream", "true"), ("model", 1), ("backend", False)]
+    for path, prompt, extras in (("/v1/chat/completions", {"messages": user("hi"), "logprobs": True}, [("top_logprobs", 21)]),
+                                 ("/v1/completions", {"prompt": "hi"}, [])):
+        for field, value in common + extras:
+            errors = []
+            for stream in (False, True):
+                body = {**prompt, "model": api.model, "max_tokens": 4, "stream": stream, field: value}
+                status, headers, reply = _raw_request(api, "POST", path, json.dumps(body).encode())
+                where = f"{path}: {field}={value!r}, stream={stream}"
+                _check_openai_err(status, reply, 400, "invalid_request_error", where)
+                expect(headers["content-type"].split(";")[0] == "application/json", where)
+                expect(reply["error"]["param"] == field, f"{where}: {reply!r}")
+                if field == "n":
+                    expect("one choice" in reply["error"]["message"], where)
+                errors.append(reply["error"])
+            expect(errors[0] == errors[1], f"streaming changed the error for {field}")
+
+
+@case
+def generation_parameter_boundaries(api: Api) -> None:
+    """Both routes honor the budget (including its alias) and single-choice boundaries."""
+    for path, prompt in (("/v1/chat/completions", {"messages": user("Count to ten.")}),
+                         ("/v1/completions", {"prompt": "Count to ten: one,"})):
+        for fields in ({"max_completion_tokens": 1, "top_p": 0},
+                       {"max_tokens": 1, "max_completion_tokens": 8, "top_p": 1, "n": 1}):
+            body = {**prompt, "model": api.model, "think": False, "temperature": 0, "ignore_eos": True,
+                    "presence_penalty": -2, "frequency_penalty": -2, **fields}
+            status, _, reply = _raw_request(api, "POST", path, json.dumps(body).encode())
+            expect(status == 200 and len(reply["choices"]) == 1, f"{path}: {reply!r:.300}")
+            expect(reply["usage"]["completion_tokens"] == 1, f"{path}: budget ignored: {reply['usage']}")
+
+
+@case
+def invalid_parameters_precede_model_selection(api: Api) -> None:
+    """If validation moves past model selection this gets a model 404, not the parameter 400."""
+    for url, prompt in ((api.url, {"messages": user("hi")}), (api.completions_url(), {"prompt": "hi"})):
+        reply = api.post({**prompt, "model": "no-such-model:1b", "n": 2, "stream": True}, url)
+        expect(reply.status == 400 and reply.body["error"]["param"] == "n", f"{url}: {reply.body}")
+
+
+@case
+def rejected_request_preserves_settings(api: Api) -> None:
+    """A rejected chat between two seeded text completions cannot alter their sampling."""
+    body = {"model": api.model, "prompt": "The capital of France is", "max_tokens": 1, "seed": 42}
+
+    def control() -> str:
+        reply = api.post(body, api.completions_url())
+        expect(reply.status == 200, str(reply.body))
+        return reply.body["choices"][0]["text"]
+
+    before = control()
+    rejected = api.post(api.body(user("hi"), n=2, temperature=0.1))
+    expect(rejected.status == 400 and rejected.body["error"]["param"] == "n", str(rejected.body))
+    expect(control() == before, "the seeded control differed after a rejected request")
+
+
+@case
 def server_still_serves(api: Api) -> None:
     """After the rejections a normal request still succeeds."""
     flm_api.check_message_contract(api.ok(api.body(user("Say hi."), max_tokens=16)))

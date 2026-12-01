@@ -332,7 +332,7 @@ gc.collect()
 
 ## 🎲 Example: Token Log Probabilities
 
-`/v1/chat/completions` returns per-token log probabilities as OpenAI does. Set `logprobs=True`, and `top_logprobs` (0–100) for the most likely alternatives at each position:
+`/v1/chat/completions` returns per-token log probabilities as OpenAI does. Set `logprobs=True`, and `top_logprobs` (0–20) for the most likely alternatives at each position:
 
 ```python
 from openai import OpenAI
@@ -357,7 +357,7 @@ Streaming works the same way: each content chunk carries `choices[0].logprobs.co
 - Only `content` has log probabilities. Tokens of `reasoning_content` and of tool calls are left out, and chunks that carry them have `logprobs: null`.
 - `bytes` is `null` for special tokens such as end-of-turn, which can appear among `top_logprobs`. A token that holds only part of a UTF-8 character is named by its bytes, for example `"bytes:\xe4\xbd"`.
 - On `qwen3.8-mtp` and `qwen3.8-dflash2`, tokens produced by speculative decoding take their log probabilities from the batched pass that checks the draft. That pass runs different kernels from one-token decoding, so the values can differ slightly from what the same model reports with speculation off.
-- `top_logprobs` without `logprobs=True`, or outside 0–100, gets HTTP 400.
+- `top_logprobs` without `logprobs=True`, or outside 0–20, gets HTTP 400.
 
 ---
 

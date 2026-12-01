@@ -58,6 +58,7 @@ inline void print_help(po::options_description& general) {
     std::cout << "\tflm serve llama3.2:1b --asr whisper-v3:turbo" << std::endl;
     std::cout << "\tflm serve --model-dir C:\\models\\Qwen3.8-27B --family qwen3.5 --ctx-len 32768" << std::endl;
     std::cout << "\tflm serve llama3.2:1b --embed embed-gemma:300m" << std::endl;
+    std::cout << "\tflm serve --model-dir C:\\models\\Qwen3-VL-4B-NPU2 --family qwen3vl" << std::endl;
     std::cout << "\tflm serve -a whisper-v3:turbo" << std::endl;
     std::cout << "\tflm serve -e embed-gemma:300m" << std::endl;
     std::cout << "\tflm serve llama3.2:1b --modelscope 1" << std::endl;
@@ -77,6 +78,7 @@ inline void print_help(po::options_description& general) {
 /// \return true if parsing was successful, false otherwise
 bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
     std::string asr_arg, embed_arg;
+    std::string think_arg, tools_arg; // --think / --tools raw values, parsed below
     try {
         // Define the command line options
         po::options_description general("Allowed options");
@@ -122,8 +124,15 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
              "(for run and serve). The folder is read in place: nothing is downloaded, verified or deleted")
             ("family", po::value<std::string>(&parsed_args.family)->default_value(""),
              "With --model-dir: the model family that runs the package, e.g. qwen3.5")
+            ("think", po::value<std::string>(&think_arg)->default_value(""),
+             "With --model-dir: on or off (also true/false, 1/0) for the model's thinking flag; default reads the chat template")
+            ("tools", po::value<std::string>(&tools_arg)->default_value(""),
+             "With --model-dir: on or off (also true/false, 1/0) for the model's tools flag; default reads the chat template")
             ("prefill-chunk-len,pcl", po::value<int>(&parsed_args.prefill_chunk_len)->default_value(-1),
              "Set prefill chunk length")
+            ("xclbin-folder", po::value<std::string>(&parsed_args.xclbin_folder)->default_value(""),
+             "With an NPU --model-dir: the folder under xclbins (a shipped model's name, e.g. Qwen3-VL-4B-Instruct-NPU2) "
+             "whose kernels the package runs on; needed when the folder is not named like that model")
             ("prefix-cache-mb", po::value<int>(&parsed_args.prefix_cache_mb)->default_value(-1),
              "Host memory in MiB for saved prompt snapshots (prefix cache), -1: default 4096 (Qwen3.5 and Qwen3.6-MoE). "
              "-oga-hipep models: memory for the conversations kept beyond the first, -1: default 4096")
@@ -303,10 +312,34 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
             }
         }
 
+        // --think and --tools override what the chat template says, for a --model-dir folder only
+        const auto parse_switch = [&](const char* name, const std::string& value, std::optional<bool>& out) {
+            if (value.empty()) return true;
+            if (parsed_args.model_dir.empty()) {
+                std::cerr << "Error: --" << name << " is only supported with --model-dir" << std::endl;
+                return false;
+            }
+            if (!parse_on_off(value, out)) {
+                std::cerr << "Error: --" << name << " takes on or off (also true/false, 1/0), not '" << value << "'" << std::endl;
+                return false;
+            }
+            return true;
+        };
+        if (!parse_switch("think", think_arg, parsed_args.think_override) ||
+            !parse_switch("tools", tools_arg, parsed_args.tools_override)) {
+            return false;
+        }
+
 
         // if (vm.count("modelscope")) {
         //     parsed_args.modelscope = vm["modelscope"].as<bool>();
         // }
+
+        if (!parsed_args.xclbin_folder.empty() && parsed_args.model_dir.empty()) {
+            std::cerr << "Error: --xclbin-folder is for an NPU model folder: flm " << parsed_args.command
+                      << " --model-dir <folder> --family <family> --xclbin-folder <name>" << std::endl;
+            return false;
+        }
 
         // Note: serve command allows empty model_tag (will use default)
 

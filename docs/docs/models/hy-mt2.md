@@ -17,7 +17,7 @@ parent: Models
 
 ▶️ Run with FastFlowLM in PowerShell:
 
-```shell
+```powershell
 flm run hy-mt2-flash:1.8b
 ```
 

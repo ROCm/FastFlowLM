@@ -19,7 +19,7 @@ parent: Models
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen3:0.6b
 ```
 
@@ -44,7 +44,7 @@ flm run qwen3:0.6b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen3:1.7b
 ```
 
@@ -69,7 +69,7 @@ flm run qwen3:1.7b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen3:4b
 ```
 
@@ -94,7 +94,7 @@ flm run qwen3:4b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen3:8b
 ```
 
@@ -160,7 +160,7 @@ flm run  qwen3-core:4b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen3-tk:4b
 ```
 
@@ -180,7 +180,7 @@ flm run qwen3-tk:4b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen3-it:4b
 ```
 
@@ -200,7 +200,7 @@ flm run qwen3-it:4b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen3vl-it:4b
 ```
 
@@ -249,7 +249,7 @@ The `-r` option determines the image's height:
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen3vl-flash:4b
 ```
 
@@ -270,7 +270,7 @@ flm run qwen3vl-flash:4b
 
 - **Type:** Text-to-Text
 - **Think:** No
-- **Tool Calling Support:** No  
+- **Tool Calling Support:** Yes  
 - **Prefix cache (server mode):** Yes, saved prompts are reused (see [Prefix Cache (Prompt Reuse)](https://fastflowlm.com/docs/instructions/server/prefix_cache/))
 - **Base Model:** [Qwen/Qwen2.5-3B-Instruct](https://huggingface.co/Qwen/Qwen2.5-3B-Instruct)
 - **Quantization:** Q4_1
@@ -280,7 +280,7 @@ flm run qwen3vl-flash:4b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen2.5-it:3b
 ```
 
@@ -300,7 +300,7 @@ flm run qwen2.5-it:3b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen2.5vl-it:3b
 ```
 
@@ -350,7 +350,7 @@ The `-r` option determines the image's height:
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen3.5:0.8b
 ```
 
@@ -403,7 +403,7 @@ The `-r` option determines the image's height:
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen3.5:2b
 ```
 
@@ -455,7 +455,7 @@ The `-r` option determines the image's height:
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen3.5:4b
 ```
 
@@ -508,7 +508,7 @@ The `-r` option determines the image's height:
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen3.5:9b
 ```
 
@@ -560,7 +560,7 @@ The `-r` option determines the image's height:
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen3.6-moe:35b-a3b
 ```
 
@@ -615,13 +615,13 @@ The `-r` option determines the image's height:
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen3.8-mtp:27b
 ```
 
 ▶️ Serve with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm serve qwen3.8-mtp:27b
 ```
 
@@ -689,13 +689,13 @@ What that means in practice:
 
 ▶️ Run with FastFlowLM in PowerShell:
 
-```shell
+```powershell
 flm run qwen3.8-dflash2:27b
 ```
 
 ▶️ Serve with FastFlowLM in PowerShell:
 
-```shell
+```powershell
 flm serve qwen3.8-dflash2:27b
 ```
 
