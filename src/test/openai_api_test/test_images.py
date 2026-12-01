@@ -253,8 +253,20 @@ def malformed_audio_fields(api: Api) -> None:
 
 @case
 def legacy_inline_paths(api: Api) -> None:
-    expect_400(api, [{"role": "user", "content": QUESTION, "images": [""]}], "empty", param="messages[0].images[0]")
+    expect_400(api, [{"role": "user", "content": QUESTION, "images": [""]}], "the image data is empty",
+               param="messages[0].images[0]")
     expect_400(api, [{"role": "user", "content": QUESTION, "audios": "wav"}], "must be an array", param="messages[0].audios")
+    expect_400(api, [{"role": "system", "content": "Be brief.", "images": [b64(RED_PNG)]},
+                     {"role": "user", "content": QUESTION}], "images are only supported in user messages",
+               param="messages[0].images")
+
+
+@case
+def legacy_empty_media_is_unset(api: Api) -> None:
+    """An assistant message with no media can still be continued."""
+    messages = [{"role": "user", "content": "Complete this sentence: The sky is"},
+                {"role": "assistant", "content": "The sky is", "images": None, "audios": []}]
+    api.ok(api.body(messages, max_tokens=8, continue_final_message=True, add_generation_prompt=False))
 
 
 @case

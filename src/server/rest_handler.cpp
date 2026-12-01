@@ -194,7 +194,7 @@ static bool starts_with_ci(const std::string& s, const char* prefix) {
 /// @note The declared MIME type is advisory; the decoder selects the format from the bytes.
 static bool validate_inline_image(std::string& url, ImageReader& reader, std::string& why) {
     if (url.empty()) {
-        why = "'image_url.url' is empty";
+        why = "the image data is empty";
         return false;
     }
     if (starts_with_ci(url, "http://") || starts_with_ci(url, "https://")) {
@@ -272,6 +272,7 @@ static std::optional<chat_error> validate_chat_media(json& messages) {
         auto& message = messages[m];
         if (!message.is_object()) continue;  // message structure is checked separately
         const std::string message_param = "messages[" + std::to_string(m) + "]";
+        const bool is_user = message.contains("role") && message.at("role") == "user";
         auto content = message.find("content");
         if (content != message.end() && content->is_array()) {
             for (size_t c = 0; c < content->size(); ++c) {
@@ -284,8 +285,7 @@ static std::optional<chat_error> validate_chat_media(json& messages) {
                     if (!part.contains("text") || !part.at("text").is_string())
                         return invalid(path + ".text", "'text' must be a string");
                 } else if (*type == "image_url") {
-                    const auto role = message.find("role");
-                    if (role == message.end() || *role != "user")
+                    if (!is_user)
                         return invalid(path + ".image_url", "images are only supported in user messages");
                     auto image = part.find("image_url");
                     if (image == part.end() || !image->is_object())
@@ -309,16 +309,23 @@ static std::optional<chat_error> validate_chat_media(json& messages) {
         }
         for (const char* key : {"images", "audios"}) {
             auto values = message.find(key);
-            if (values == message.end() || values->is_null()) continue;
+            if (values == message.end()) continue;
+            // An explicit empty array or null is not media. Some frontends dispatch on key presence.
+            if (values->is_null() || (values->is_array() && values->empty())) {
+                message.erase(values);
+                continue;
+            }
             const std::string path = message_param + "." + key;
             if (!values->is_array()) return invalid(path, "must be an array of inline media strings");
+            const bool image = std::string_view(key) == "images";
+            if (image && !is_user) return invalid(path, "images are only supported in user messages");
             for (size_t i = 0; i < values->size(); ++i) {
                 auto& value = (*values)[i];
                 const std::string item = path + "[" + std::to_string(i) + "]";
                 if (!value.is_string()) return invalid(item, "must be an inline media string");
                 auto& data = value.get_ref<std::string&>();
                 std::string why;
-                const bool ok = key[0] == 'i' ? validate_inline_image(data, image_reader, why) : validate_inline_audio(data, why);
+                const bool ok = image ? validate_inline_image(data, image_reader, why) : validate_inline_audio(data, why);
                 if (!ok) return invalid(item, why);
             }
         }
@@ -362,7 +369,9 @@ static json normalize_template(json messages, std::vector<std::shared_ptr<const 
                 }
                 else if (*type == "image_raw") {
                     if (message.value("role", "") != "user") {
-                        return fail(message_index, content_index, "images are only supported in user messages");
+                        return fail(message_index, content_index, "images are only supported in user messages, not in a message with role '" +
+                                    (message.contains("role") && message["role"].is_string()
+                                         ? message["role"].get<std::string>() : std::string("?")) + "' message");
                     }
                     std::string why;
                     auto batch = std::make_shared<raw_rgb8_batch_t>();
