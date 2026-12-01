@@ -237,6 +237,15 @@ def media_validation_precedes_model_load(api: Api) -> None:
 
 
 @case
+def invalid_template_kwargs_still_precede_media(api: Api) -> None:
+    """Pre-load media checks do not replace the known Qwen request option error."""
+    if api.model != "qwen3.5:4b":
+        raise flm_api.Skip("Qwen3.5 template-kwargs ordering control")
+    expect_400(api, ask({"type": "image_url", "image_url": {}}), "chat_template_kwargs must be an object",
+               chat_template_kwargs="yes")
+
+
+@case
 def malformed_known_text(api: Api) -> None:
     expect_400(api, ask({"type": "text", "text": 42}), "must be a string", param="messages[0].content[1].text")
 
@@ -246,8 +255,11 @@ def malformed_audio_fields(api: Api) -> None:
     prefix = "messages[0].content[1].input_audio"
     expect_400(api, ask({"type": "input_audio", "input_audio": "wav"}), "must be an object", param=prefix)
     expect_400(api, ask({"type": "input_audio", "input_audio": {"format": "wav"}}), "must be a string", param=prefix + ".data")
+    empty_wav = (b"RIFF" + struct.pack("<I", 36) + b"WAVEfmt " +
+                 struct.pack("<IHHIIHH", 16, 1, 1, 16000, 32000, 2, 16) + b"data\x00\x00\x00\x00")
     for data, why in ((None, "must be a string"), ("", "empty"), ("not base64", "not valid base64"),
-                      ("data:audio/wav;base64,AA==", "not a data URL"), (b64(b"not audio"), "unrecognized audio")):
+                      ("data:audio/wav;base64,AA==", "not a data URL"), (b64(b"not audio"), "unrecognized audio"),
+                      (b64(empty_wav), "contains no samples")):
         expect_400(api, ask({"type": "input_audio", "input_audio": {"data": data}}), why, param=prefix + ".data")
 
 

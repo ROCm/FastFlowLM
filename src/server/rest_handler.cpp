@@ -1629,9 +1629,13 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& sink,
             bad_request(request_error, param);
             return false;
         };
-        if (has_reasoning_budget && pre_reads_template_think) {
+        if (pre_reads_template_think && has_value(request, "chat_template_kwargs")) {
             std::optional<bool> preflight_override;
             if (!read_template_think(preflight_override)) return;
+        }
+        if (model == "model-faker" && !auto_chat_engine) {
+            sink.on_error(model_load_failed_error(model, {}));
+            return;
         }
 
         if (auto error = validate_chat_media(current_messages)) {
