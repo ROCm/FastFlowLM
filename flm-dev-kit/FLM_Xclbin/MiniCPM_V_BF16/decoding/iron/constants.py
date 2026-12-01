@@ -31,16 +31,19 @@ class ModelArch(IntEnum):
     QWEN3_5_9B = auto()
     QWEN3_5_08B = auto()
     QWEN3_5_OMNI = auto()
+    QWEN3_5_08B_BF16 = auto()
 
 class QuantType(IntEnum):
     Q4_1 = auto()
     Q8_0 = auto()
     Q4_K = auto()
+    BF16 = auto()
     
 ModelArchNames: dict[ModelArch, str] = {
     ModelArch.QWEN3_5_2B: "QWEN3_5_2B",
     ModelArch.QWEN3_5_4B: "QWEN3_5_4B",
     ModelArch.QWEN3_5_9B: "QWEN3_5_9B",
     ModelArch.QWEN3_5_08B: "QWEN3_5_08B",
-    ModelArch.QWEN3_5_OMNI: "QWEN3_5_OMNI"
+    ModelArch.QWEN3_5_OMNI: "QWEN3_5_OMNI",
+    ModelArch.QWEN3_5_08B_BF16: "QWEN3_5_08B_BF16"
 }

@@ -4,6 +4,7 @@
 /// \brief fp32 CPU reference for one Qwen3.5 decode step; see README.md
 #include "cpu_ref.hpp"
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstring>
 
@@ -85,6 +86,38 @@ matrix_t load_q80(Q4NX& q4nx, const std::string& name, int rows_kept, int cols) 
         }
     }
     return m;
+}
+
+bool is_bf16_tensor(Q4NX& q4nx, const std::string& name) {
+    return q4nx.get_tensor_metadata(name).dtype == "BF16";
+}
+
+/// row-major bf16 (rows_kept, cols), as the bf16 package stores every projection
+matrix_t load_bf16_matrix(Q4NX& q4nx, const std::string& name, int rows_kept, int cols) {
+    buffer<bf16> raw;
+    q4nx.load_weights(raw, name);
+    assert(raw.size() >= (size_t)rows_kept * cols);
+    matrix_t m{rows_kept, cols, vec((size_t)rows_kept * cols)};
+    for (size_t i = 0; i < m.w.size(); i++) {
+        m.w[i] = (float)raw[i];
+    }
+    return m;
+}
+
+/// a projection weight: plain bf16 (bf16 package) or Q4_K chunks
+matrix_t load_proj(Q4NX& q4nx, const std::string& name, int rows, int cols) {
+    if (is_bf16_tensor(q4nx, name)) {
+        return load_bf16_matrix(q4nx, name, rows, cols);
+    }
+    return load_q4k(q4nx, name, rows, cols);
+}
+
+/// ssm_alpha / ssm_beta: plain bf16 (bf16 package) or Q8_0 chunks
+matrix_t load_ab(Q4NX& q4nx, const std::string& name, int rows_kept, int cols) {
+    if (is_bf16_tensor(q4nx, name)) {
+        return load_bf16_matrix(q4nx, name, rows_kept, cols);
+    }
+    return load_q80(q4nx, name, rows_kept, cols);
 }
 
 vec load_bf16(Q4NX& q4nx, const std::string& name) {
@@ -266,8 +299,14 @@ void quantize_rows(float* data, size_t rows, int heads, int head_dim, kv_quant_t
     }
 }
 
-vec embed_token(const buffer<u8>& lm_head_q80, int token, int D) {
+vec embed_token(const buffer<u8>& lm_head_q80, int token, int D, bool lm_head_bf16) {
     vec row(D);
+    if (lm_head_bf16) {
+        for (int c = 0; c < D; c++) {
+            row[c] = bf16_at(lm_head_q80.data(), token * D + c);
+        }
+        return row;
+    }
     int col_blocks = D / COL_BLOCK;
     int p = token / ROW_BLOCK;
     int r = token % ROW_BLOCK;
@@ -282,8 +321,23 @@ vec embed_token(const buffer<u8>& lm_head_q80, int token, int D) {
     return row;
 }
 
-vec lm_head_logits(const buffer<u8>& lm_head_q80, const vec& x, const vec& norm, int rows) {
+vec lm_head_logits(const buffer<u8>& lm_head_q80, const vec& x, const vec& norm, int rows, bool lm_head_bf16) {
     const int D = (int)x.size();
+    if (lm_head_bf16) {
+        const vec xn = rms_norm(x, norm);
+        const bf16* w = reinterpret_cast<const bf16*>(lm_head_q80.data());
+        const int rows_kept = std::min(rows, (int)(lm_head_q80.size() / sizeof(bf16) / D));
+        vec logits(rows, 0.0f);
+#pragma omp parallel for
+        for (int r = 0; r < rows_kept; r++) {
+            double sum = 0;
+            for (int c = 0; c < D; c++) {
+                sum += (double)(float)w[(size_t)r * D + c] * xn[c];
+            }
+            logits[r] = (float)sum;
+        }
+        return logits;
+    }
     const int col_blocks = D / COL_BLOCK;
     const int stored_row_blocks = (int)(lm_head_q80.size() / Q80_CHUNK_BYTES / col_blocks);
     const int row_blocks = std::min(rows / ROW_BLOCK, stored_row_blocks);
@@ -321,14 +375,14 @@ gdn_weights_t load_gdn_weights(Q4NX& q4nx, const qwen3_5vl_desc& desc, int layer
     w.norm = load_bf16(q4nx, layer_name(layer, "linear_attn.ssm_norm.weight"));
     w.a = load_f32(q4nx, layer_name(layer, "linear_attn.ssm_a"));
     w.dt = load_f32(q4nx, layer_name(layer, "linear_attn.ssm_dt.bias"));
-    w.qkv = load_q4k(q4nx, layer_name(layer, "linear_attn.qkv_proj.weight"), desc.Linear_DQKV, D);
-    w.z = load_q4k(q4nx, layer_name(layer, "self_attn.gate_proj.weight"), desc.Linear_DV, D);
-    w.out = load_q4k(q4nx, layer_name(layer, "linear_attn.ssm_out_proj.weight"), D, desc.Linear_DV);
-    w.alpha = load_q80(q4nx, layer_name(layer, "linear_attn.ssm_alpha_proj.weight"), desc.linear_num_v_heads, D);
-    w.beta = load_q80(q4nx, layer_name(layer, "linear_attn.ssm_beta_proj.weight"), desc.linear_num_v_heads, D);
-    w.up = load_q4k(q4nx, layer_name(layer, "mlp.up_proj.weight"), desc.intermediate_size, D);
-    w.gate = load_q4k(q4nx, layer_name(layer, "mlp.gate_proj.weight"), desc.intermediate_size, D);
-    w.down = load_q4k(q4nx, layer_name(layer, "mlp.down_proj.weight"), D, desc.intermediate_size);
+    w.qkv = load_proj(q4nx, layer_name(layer, "linear_attn.qkv_proj.weight"), desc.Linear_DQKV, D);
+    w.z = load_proj(q4nx, layer_name(layer, "self_attn.gate_proj.weight"), desc.Linear_DV, D);
+    w.out = load_proj(q4nx, layer_name(layer, "linear_attn.ssm_out_proj.weight"), D, desc.Linear_DV);
+    w.alpha = load_ab(q4nx, layer_name(layer, "linear_attn.ssm_alpha_proj.weight"), desc.linear_num_v_heads, D);
+    w.beta = load_ab(q4nx, layer_name(layer, "linear_attn.ssm_beta_proj.weight"), desc.linear_num_v_heads, D);
+    w.up = load_proj(q4nx, layer_name(layer, "mlp.up_proj.weight"), desc.intermediate_size, D);
+    w.gate = load_proj(q4nx, layer_name(layer, "mlp.gate_proj.weight"), desc.intermediate_size, D);
+    w.down = load_proj(q4nx, layer_name(layer, "mlp.down_proj.weight"), D, desc.intermediate_size);
     return w;
 }
 
@@ -339,13 +393,13 @@ attn_weights_t load_attn_weights(Q4NX& q4nx, const qwen3_5vl_desc& desc, int lay
     w.rms_post = load_bf16(q4nx, layer_name(layer, "post_attention_layernorm.weight"));
     w.q_norm = load_bf16(q4nx, layer_name(layer, "self_attn.q_norm.weight"));
     w.k_norm = load_bf16(q4nx, layer_name(layer, "self_attn.k_norm.weight"));
-    w.q = load_q4k(q4nx, layer_name(layer, "self_attn.q_proj.weight"), 2 * desc.DQ, D);
-    w.k = load_q4k(q4nx, layer_name(layer, "self_attn.k_proj.weight"), desc.DK, D);
-    w.v = load_q4k(q4nx, layer_name(layer, "self_attn.v_proj.weight"), desc.DV, D);
-    w.o = load_q4k(q4nx, layer_name(layer, "self_attn.o_proj.weight"), D, desc.DQ);
-    w.up = load_q4k(q4nx, layer_name(layer, "mlp.up_proj.weight"), desc.intermediate_size, D);
-    w.gate = load_q4k(q4nx, layer_name(layer, "mlp.gate_proj.weight"), desc.intermediate_size, D);
-    w.down = load_q4k(q4nx, layer_name(layer, "mlp.down_proj.weight"), D, desc.intermediate_size);
+    w.q = load_proj(q4nx, layer_name(layer, "self_attn.q_proj.weight"), 2 * desc.DQ, D);
+    w.k = load_proj(q4nx, layer_name(layer, "self_attn.k_proj.weight"), desc.DK, D);
+    w.v = load_proj(q4nx, layer_name(layer, "self_attn.v_proj.weight"), desc.DV, D);
+    w.o = load_proj(q4nx, layer_name(layer, "self_attn.o_proj.weight"), D, desc.DQ);
+    w.up = load_proj(q4nx, layer_name(layer, "mlp.up_proj.weight"), desc.intermediate_size, D);
+    w.gate = load_proj(q4nx, layer_name(layer, "mlp.gate_proj.weight"), desc.intermediate_size, D);
+    w.down = load_proj(q4nx, layer_name(layer, "mlp.down_proj.weight"), D, desc.intermediate_size);
     return w;
 }
 

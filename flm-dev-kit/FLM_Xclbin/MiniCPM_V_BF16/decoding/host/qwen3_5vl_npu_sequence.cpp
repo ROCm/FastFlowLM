@@ -909,7 +909,7 @@ void qwen3_5vl_npu_sequence::_move_weights(npu_sequence* seq, const size_t Dout,
     const int k = 256;
     const uint32_t columns = 4;
     const uint32_t elems = m * k;
-    const uint32_t a_block_size = get_quantization_byte_size(m * k, dtype) / sizeof(bf16);
+    const uint32_t a_block_size = qwen3_5vl_desc::span_bytes(dtype) / sizeof(bf16);
     const uint32_t blocks_per_row = Din / k;
     const uint32_t cores = columns * 4;
     assert(Dout / m / cores > 0);
@@ -1080,7 +1080,7 @@ void qwen3_5vl_npu_sequence::_move_alpha_beta_weights(npu_sequence* seq, const s
     // currently, only on DMA channel 0 of IT5
     const int m = 32;
     const int k = 256;
-    const uint32_t block_size = q8_0_size(m * k) / sizeof(bf16);
+    const uint32_t block_size = qwen3_5vl_desc::span_bytes(desc->ab_dtype()) / sizeof(bf16);
     const uint32_t total_blocks = (Dout / m) * (Din / k);
     const uint32_t data2move = block_size * total_blocks;
     seq->npu_dma_memcpy_nd(

@@ -5,6 +5,7 @@
 #include "aie_array_layout.h"
 #include "q4_core.h"
 #include "q8_core.h"
+#include "bf16_core.h"
 
 
 
@@ -26,6 +27,71 @@ constexpr int y_cons_pong_lock = 8;
 AIE_PERSIST_ZERO bool is_y_ping = false;
 AIE_PERSIST_ZERO bool is_w_ping = false;
 AIE_PERSIST_ZERO bool is_x_ping = false;
+
+/// @brief Hands one finished row block (y_acc, fp32) to the y ping/pong as bf16, with its packet id.
+static inline void send_y(
+    float* y_acc,
+    bf16 * y_ping,
+    bf16 * y_pong,
+    const int32_t send_x_output,
+    const uint32 pkt_id
+) {
+    constexpr int m = QXNX_ROW_BLOCK_SIZE;
+    is_y_ping = !is_y_ping;
+    bf16* y_using = is_y_ping ? y_ping : y_pong;
+    if (send_x_output != 0) {
+        if (is_y_ping) _lock_acquire(y_prod_ping_lock); else _lock_acquire(y_prod_pong_lock);
+        *reinterpret_cast<uint32*>(y_using + 14) = pkt_id;
+        copy_float_to_bf16<m>(y_using + 16, y_acc);
+        if (is_y_ping) _lock_release(y_cons_ping_lock); else _lock_release(y_cons_pong_lock);
+    } else {
+        if (is_y_ping) _down_lock_acquire(y_prod_ping_lock); else _down_lock_acquire(y_prod_pong_lock);
+        copy_float_to_bf16<m>(y_using + 16 + m, y_acc);
+        if (is_y_ping) _down_lock_release(y_cons_ping_lock); else _down_lock_release(y_cons_pong_lock);
+    }
+}
+
+#if QUANT_TYPE == __BF16__
+/// @brief One projection phase on bf16 weights: M rows (this core's share) x K inputs.
+///
+/// Each x slice (QXNX_COL_BLOCK_SIZE values) is read against BF16_BLOCKS_PER_SLICE weight blocks in a row.
+/// Same signature as the quantized mvm() below, so the phase list in proj_main() is shared.
+__attribute__((noinline)) void mvm(
+    int M, int K,
+    bf16 * x_ping,
+    bf16 * x_pong,
+    QUANT_BLOCK * w_ping,
+    QUANT_BLOCK * w_pong,
+    bf16 * y_ping,
+    bf16 * y_pong,
+    float* y_acc,
+    bf16 * b_col_reduce_add,
+    const int32_t send_x_output,
+    const uint32 pkt_id
+) {
+    (void)b_col_reduce_add;  // only the Q4 formats need the x sums
+    constexpr int m = QXNX_ROW_BLOCK_SIZE;
+    constexpr int k = QXNX_COL_BLOCK_SIZE;
+
+    for (int i = 0; i < M / m; i++) {
+        zero_vectorized<float, m>(y_acc);
+        for (int j = 0; j < K / k; j++) {
+            _lock_acquire(x_cons_lock);
+            is_x_ping = !is_x_ping;
+            bf16* x_using = is_x_ping ? x_ping : x_pong;
+            for (int s = 0; s < BF16_BLOCKS_PER_SLICE; s++) {
+                _lock_acquire(w_cons_lock);
+                is_w_ping = !is_w_ping;
+                QUANT_BLOCK* w_using = is_w_ping ? w_ping : w_pong;
+                _BF16_x_bf16(y_acc, x_using + s * BF16_COL_BLOCK_SIZE, w_using);
+                _lock_release(w_prod_lock);
+            }
+            _lock_release(x_prod_lock);
+        }
+        send_y(y_acc, y_ping, y_pong, send_x_output, pkt_id);
+    }
+}
+#else
 
 void mvm(
     int M, int K,
@@ -226,6 +292,7 @@ void mvm_q80_half(
         }
     }
 }
+#endif // QUANT_TYPE == __BF16__
 
 extern "C" {
 
@@ -243,15 +310,24 @@ void proj_main(
 )
 {
     FLM_SET_FLOOR_ROUNDING();
+    KERNEL_RNE_SCOPE(3)
     alignas(aie::vector_decl_align) float  y_acc[QXNX_ROW_BLOCK_SIZE];
+#if QUANT_TYPE == __BF16__
+    bfloat16* b_col_reduce_add = nullptr;
+#else
     // REDUCE_LIMBS bf16 limbs per group, see the fill loop in mvm()
     alignas(aie::vector_decl_align) bfloat16 b_col_reduce_add[REDUCE_LIMBS * INTERMEDIATE_SIZE / GGML_GROUP_SIZE];
+#endif
 
     _lock_acquire(rtp_available_lock);
     const int mode = rtp[0];
     {
         if (mode == PROJ_MODE_LM_HEAD) {
+#if QUANT_TYPE == __BF16__
+            mvm(LM_HEAD_ROWS / MVM_CORES, MODEL_DIM, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, b_col_reduce_add, send_x_output, pkt_id_to_out);
+#else
             mvm_q80_half(LM_HEAD_ROWS / MVM_CORES, MODEL_DIM, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, send_x_output, pkt_id_to_out);
+#endif
         }
         else if (mode == PROJ_MODE_ATTN) {
             // phase 1: qkv proj, D -> (D + D / 2) to RoPE

@@ -27,7 +27,9 @@ endif
 # rms_residual(8) and gate_delta_net_decode(10) together get more accurate with it (0.0156 -> 0.0082); attn_kv(9) alone and in the set is
 # not better; conv(0), attn_qk(1) and delta_net_norm(2) get worse (0.035); proj_main(3) does not change; ab_proj(4) breaks (its exp /
 # softplus / sigmoid lookup tables index with the default floor mode). Those keep the default mode, as does every other MODEL_TYPE of this design.
-KERNEL_RNE_MASK ?= $(if $(findstring 08B,$(MODEL_BASE)),1504,0)
+# The bf16-weight types (QWEN3_5_08B_BF16[_SL]) also set proj_main(3): its fp32 -> bf16 output then has no downward bias, with the same
+# worst --check cosine and speed (measured over 6 random contexts, kv-scale 1 and 8).
+KERNEL_RNE_MASK ?= $(if $(findstring 08B_BF16,$(MODEL_BASE)),1512,$(if $(findstring 08B,$(MODEL_BASE)),1504,0))
 KERNEL_ARGS += -DKERNEL_RNE_MASK=${KERNEL_RNE_MASK}
 # Every kernel of the 0.8B designs sets its rounding mode itself (floor unless its bit is set in the mask above): a core keeps the mode a previous
 # design left, so a kernel that relies on the default runs in another process's mode when that process ran on the core before.
@@ -62,7 +64,7 @@ kernel: ${KERNEL_OBJS}
 instructions: ${INSTS_TARGETS}
 
 
-link: ${MLIR_TARGET} 
+link: ${IRON_BOTH_MLIR_TARGET}
 
 
 bitstream: ${XCLBIN_TARGETS}

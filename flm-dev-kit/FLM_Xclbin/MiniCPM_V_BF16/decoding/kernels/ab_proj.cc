@@ -5,6 +5,7 @@
 #include "aie_array_layout.h"
 #include "q4_core.h"
 #include "q8_core.h"
+#include "bf16_core.h"
 #include "lut_based_ops.h"
 
 float chess_storage(% chess_alignof(v32int8)) softplus_lut_ab[256] = {
@@ -263,6 +264,16 @@ void small_proj(
             _Q80_x_bf16(y_acc_using, x_using, w_using);
 
             _lock_release(w_prod_lock);
+            #elif AB_QUANT_TYPE == __BF16__
+            for (int s = 0; s < BF16_BLOCKS_PER_SLICE; s++) {
+                _lock_acquire(w_cons_lock);
+                is_w_ping = !is_w_ping;
+                AB_QUANT_BLOCK* w_using = is_w_ping? w_ping : w_pong;
+
+                _BF16_x_bf16(y_acc_using, x_using + s * BF16_COL_BLOCK_SIZE, w_using);
+
+                _lock_release(w_prod_lock);
+            }
             #endif
         }
         #if AB_QUANT_TYPE == __Q4_1__

@@ -44,8 +44,8 @@ enum class kv_quant_t { none, int8, fp8 };
 
 const char* kv_quant_name(kv_quant_t q);
 void quantize_rows(float* data, size_t rows, int heads, int head_dim, kv_quant_t q);
-vec embed_token(const buffer<u8>& lm_head_q80, int token, int D);
-vec lm_head_logits(const buffer<u8>& lm_head_q80, const vec& x, const vec& norm, int rows);
+vec embed_token(const buffer<u8>& lm_head_q80, int token, int D, bool lm_head_bf16);
+vec lm_head_logits(const buffer<u8>& lm_head_q80, const vec& x, const vec& norm, int rows, bool lm_head_bf16);
 
 gdn_weights_t load_gdn_weights(Q4NX& q4nx, const qwen3_5vl_desc& desc, int layer);
 attn_weights_t load_attn_weights(Q4NX& q4nx, const qwen3_5vl_desc& desc, int layer);

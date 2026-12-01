@@ -50,7 +50,7 @@ ifneq ($(ENABLE_CHESSCC),1)
 	@if [ -n "$(STATELESS_X)" ]; then grep -qE 'address = 36864 : i32, mem_bank = [0-9]+ : i32, sym_name = "RTP_gate_mode_[0-9_]+"' ${@D}/*/input_with_addresses.mlir \
 	  || { echo "error: RTP_gate_mode is not at 36864 (FLM_DLL writes the gate core's mode there)"; exit 1; }; fi
 endif
-	@# The router can order packet rules so one flow captures another's id (ANALYSIS.md section 17).
+	@# The router can order packet rules so one flow captures another's id (MiniCPM_V/decoding/ANALYSIS.md section 17).
 	python3 ${HOME_DIR}/tools/check_packet_routes.py $< $$(ls ${@D}/*/input_physical.mlir)
 	mkdir -p build/$(MODEL_TYPE)/xclbins
 	cp ${@} build/$(MODEL_TYPE)/xclbins/layer.xclbin

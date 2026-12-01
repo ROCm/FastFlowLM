@@ -5,14 +5,34 @@
 
 # FLM Decoding Layer generator
 
-> **Status:** this design is built for the MiniCPM-V 4.7 1B shape (hidden 1024, the 0.8B Qwen3.5 layout) and nothing else is
-> assigned from it. It started as the Qwen3.5-2B decoding layer generator (it was `FLM_Xclbin/Qwen3_5_2B/qwen3_5_decoding`) and was moved
-> here when the 2B model was removed; the sources are unchanged by the move, so the 2B shape and the model headers stay in the
-> design family. `MODEL_TYPE=QWEN3_5_08B_SL` builds `layer_lm_sl.xclbin` (the decode with the lm_head as a phase of the layer design;
-> every run takes x from and returns it to DDR, so a firmware design reload between runs cannot change the result). This is the only
-> variant CI builds and ships. `MODEL_TYPE=QWEN3_5_08B` still builds the stateful variant (`layer_lm.xclbin`, x stays on the array
-> inside a layer group) for local experiments; it is neither built by CI nor assigned to a model folder. See
-> `FLM_Xclbin/kernel_assignment.md` for the built variants and where the artifacts go.
+> **Status:** copy of `MiniCPM_V/decoding` (the MiniCPM-V 4.7 1B decode layer, hidden 1024, the 0.8B Qwen3.5 layout, with the lm_head
+> as a phase of the layer design) for the bf16 model `MiniCPM-V-4.7-1B-BF16-NPU2`. It adds the weight format `__BF16__` (below);
+> the Q4_K / Q8_0 / Q4_1 types still build as in the original. `MODEL_TYPE=QWEN3_5_08B_BF16_SL` is the variant for the engine
+> (every run takes x from and returns it to DDR); `MODEL_TYPE=QWEN3_5_08B_BF16` is the stateful variant that this folder's
+> `run.exe` drives. See `FLM_Xclbin/kernel_assignment.md` for the built variants and where the artifacts go.
+
+## bf16 weights (`MODEL_TYPE=QWEN3_5_08B_BF16`, `QWEN3_5_08B_BF16_SL`)
+
+- `models/qwen3.5-08b-bf16.h`: the 0.8B shape with `QUANT_TYPE` and `AB_QUANT_TYPE` = `__BF16__`. The projections, `ssm_alpha/beta`
+  and the lm_head are plain bf16.
+- Weight block (`bf16_block_t`, `kernels/model_spec.h`): 32 rows x 64 columns, column major, 4 KB. Each 256-wide x slice is read
+  against 4 blocks. The weight buffers are smaller than a Q4_K block, so every L1 and RTP address stays where it is.
+- `kernels/bf16_core.h` (`_BF16_x_bf16`): one MAC per column, bf16 x bf16 summed in fp32. `proj_main.cc` uses it for every phase
+  including the lm_head (mode 2, no half blocks), `ab_proj.cc` for alpha/beta (16 heads padded to 32 rows each).
+- `KERNEL_RNE_MASK` is 1512 for these types: `proj_main` rounds its fp32 output to bf16 to nearest even (the Q4 types keep 1504).
+- Host layout (`host/qwen3_5vl_model_def.hpp`): `reorder_cpy_bf16` (pairs of row blocks, 64-column blocks, as `reorder_cpy`'s
+  order), `reorder_cpy_lm_head_in_layer_bf16` (8 weight streams, 508.6 MB for 248,320 x 1,024).
+
+```bash
+make link MODEL_TYPE=QWEN3_5_08B_BF16          # IRON -> build/QWEN3_5_08B_BF16/mlir/layer.mlir
+make bitstream MODEL_TYPE=QWEN3_5_08B_BF16     # stateful variant, for run.exe
+make bitstream MODEL_TYPE=QWEN3_5_08B_BF16_SL  # engine variant (not driven by run.exe)
+make test MODEL_TYPE=QWEN3_5_08B_BF16 ARGS="--model-path <models>/MiniCPM-V-4.7-1B-BF16-NPU2 --check"
+make test MODEL_TYPE=QWEN3_5_08B_BF16 ARGS="--model-path <models>/MiniCPM-V-4.7-1B-BF16-NPU2 --lm-head-in-layer"
+```
+
+`run.exe` takes the weight format from the package (the dtype of `lm_head.weight`), so the same binary tests the Q4 package with a
+Q4 build. Peano only.
 
 Only for generateing decoding layers on AMD Ryzen AI Strix+ chips.
 

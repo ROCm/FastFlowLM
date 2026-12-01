@@ -23,10 +23,12 @@
 #define QWEN3_5_9B         2
 #define QWEN3_5_08B        3
 #define QWEN3_5_OMNI       4
+#define QWEN3_5_08B_BF16   5
 
 #define __Q4_1__           0
 #define __Q8_0__           1
 #define __Q4_K__           2
+#define __BF16__           3
 
 // For each Q4NX block of Q4NX_ROW_BLOCK_SIZEx Q4NX_COL_BLOCK_SIZE
 // The data block are in column-major order, with each column being Q4NX_ROW_STRIDE in length, 
@@ -51,5 +53,6 @@ constexpr int Q4NX_ROW_STRIDE_SIZE = Q4NX_ROW_STRIDE; // an alias
 #include "../models/qwen3.5-4b.h"
 #include "../models/qwen3.5-9b.h"
 #include "../models/qwen3.5-08b.h"
+#include "../models/qwen3.5-08b-bf16.h"
 #include "../models/qwen3.5-omni.h"
 #endif // __ALL_MODELS_H__

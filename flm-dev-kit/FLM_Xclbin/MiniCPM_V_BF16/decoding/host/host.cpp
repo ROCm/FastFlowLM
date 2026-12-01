@@ -161,6 +161,8 @@ static void set_rope_position(std::vector<layer_buffers_t>& layers, qwen3_5vl_de
 
 struct compare_t {
     double cos = 0, rel = 0, max_abs = 0;
+    double mean_err = 0;      // mean(npu - ref): a rounding bias shows here
+    double mean_abs_err = 0;  // mean |npu - ref|
 };
 
 static std::vector<float> to_float(const bf16* src, size_t count) {
@@ -181,7 +183,11 @@ static compare_t compare(const std::vector<float>& npu, const std::vector<float>
         rr += (double)ref[i] * ref[i];
         dd += diff * diff;
         c.max_abs = std::max(c.max_abs, std::fabs(diff));
+        c.mean_err += diff;
+        c.mean_abs_err += std::fabs(diff);
     }
+    c.mean_err /= std::max<size_t>(ref.size(), 1);
+    c.mean_abs_err /= std::max<size_t>(ref.size(), 1);
     c.cos = dot / (std::sqrt(nn * rr) + 1e-30);
     c.rel = std::sqrt(dd / (rr + 1e-30));
     return c;
@@ -193,7 +199,8 @@ static void print_compare(int layer, const char* kind, const char* what, const c
               << std::scientific << std::setprecision(3)
               << "  cos " << std::fixed << std::setprecision(6) << c.cos
               << "  rel " << std::scientific << std::setprecision(3) << c.rel
-              << "  max_abs " << c.max_abs << (c.cos < 0.999 ? "   <-- low" : "") << std::defaultfloat << std::endl;
+              << "  max_abs " << c.max_abs << "  mean_err " << std::showpos << c.mean_err << std::noshowpos
+              << "  mean_abs " << c.mean_abs_err << (c.cos < 0.999 ? "   <-- low" : "") << std::defaultfloat << std::endl;
 }
 
 struct npu_apps_t {
@@ -228,8 +235,8 @@ static std::vector<int> read_ids(const std::string& path) {
     return ids;
 }
 
-static void set_x_to_token(buffer<bf16>& x, const buffer<u8>& lm_head, int token, int D) {
-    std::vector<float> row = cpu_ref::embed_token(lm_head, token, D);
+static void set_x_to_token(buffer<bf16>& x, const buffer<u8>& lm_head, int token, int D, bool lm_head_bf16) {
+    std::vector<float> row = cpu_ref::embed_token(lm_head, token, D, lm_head_bf16);
     for (int i = 0; i < D; i++) {
         x[i] = (bf16)row[i];
     }
@@ -245,7 +252,7 @@ static void prefill_with_decode(qwen3_5vl_desc& desc, qwen3_5vl_npu_sequence& se
     }
     auto t0 = steady::now();
     for (int t = 0; t < count; t++) {
-        set_x_to_token(x, lm_head, ids[t], desc.D);
+        set_x_to_token(x, lm_head, ids[t], desc.D, desc.bf16_weights);
         sequence.gen_set_context(apps.set_layer_rtp.seq(), t + 1);
         sequence.gen_layer_seq(apps.attn_layer.seq(), t + 1, true);
         set_rope_position(layers, desc, t);
@@ -492,7 +499,7 @@ static int run_lm_head_in_layer(const bench_args_t& args, qwen3_5vl_desc& desc, 
 
     const int vocab = desc.vocab_size;
     std::vector<float> npu = to_float(logits.data(), vocab);
-    std::vector<float> ref = cpu_ref::lm_head_logits(raw, x_final, to_float(norm.data(), D), vocab);
+    std::vector<float> ref = cpu_ref::lm_head_logits(raw, x_final, to_float(norm.data(), D), vocab, desc.bf16_weights);
     compare_t c = compare(npu, ref);
     std::vector<int> npu_top = top_k(npu, 5);
     std::vector<int> ref_top = top_k(ref, 5);
@@ -501,7 +508,7 @@ static int run_lm_head_in_layer(const bench_args_t& args, qwen3_5vl_desc& desc, 
         overlap += std::count(ref_top.begin(), ref_top.end(), a);
     }
     bool finite = std::all_of(npu.begin(), npu.end(), [](float v) { return std::isfinite(v); });
-    std::cout << "\nlm_head in layer.xclbin vs fp32 CPU (Q8_0 lm_head on the NPU's final x):\n"
+    std::cout << "\nlm_head in layer.xclbin vs fp32 CPU (" << (desc.bf16_weights ? "bf16" : "Q8_0") << " lm_head on the NPU's final x):\n"
               << "  cos " << std::fixed << std::setprecision(6) << c.cos
               << "  rel " << std::scientific << std::setprecision(3) << c.rel << "  max_abs " << c.max_abs << std::defaultfloat
               << (finite ? "" : "   NOT FINITE") << "\n"
@@ -677,7 +684,9 @@ int main(int argc, char* argv[]) {
     }
 
     LM_Config config = make_config(args.model_path);
+    Q4NX q4nx(args.model_path);
     qwen3_5vl_desc desc;
+    desc.bf16_weights = q4nx.get_tensor_metadata("lm_head.weight").dtype == "BF16";
     desc.build(config);
     int MAX_L = round_up_pow2(args.context_len + 1);
     qwen3_5vl_npu_sequence sequence(desc, config, MAX_L);
@@ -688,6 +697,7 @@ int main(int argc, char* argv[]) {
     header_print("info", "Xclbin:  " << std::filesystem::absolute(args.xclbin_path).string());
     header_print("info", "Context: " << args.context_len << " cached tokens, decoding token " << args.context_len + 1
                  << " | MAX_L " << MAX_L << " | iters " << args.iterations << " | warmup " << args.warmup);
+    header_print("info", "Weights: " << (desc.bf16_weights ? "bf16 (projections, alpha/beta, lm_head)" : "Q4_K body, Q8_0 alpha/beta and lm_head"));
 
     xrt::device device(0);
     npu_xclbin_manager npu(npu_device::device_npu2, &device, false);
@@ -716,7 +726,6 @@ int main(int argc, char* argv[]) {
     buffer<bf16> x = attn_layer.create_bo_buffer<bf16>(desc.D * 2);
 
     auto load_start = steady::now();
-    Q4NX q4nx(args.model_path);
     for (int i = 0; i < desc.num_hidden_layers; i++) {
         if (desc.is_attn_layer(i)) {
             desc.load_attn_weights(i, q4nx, layers[i].proj, layers[i].rms, layers[i].rope_rms);
@@ -751,7 +760,7 @@ int main(int argc, char* argv[]) {
         q4nx.load_weights(lm_head, "lm_head.weight");
         npu_apps_t apps{attn_layer, linear_layer, first_linear_layer, set_layer_rtp};
         prefill_with_decode(desc, sequence, layer_app_manager, apps, layers, x, lm_head, ids, args.context_len);
-        set_x_to_token(x, lm_head, ids[args.context_len], desc.D);
+        set_x_to_token(x, lm_head, ids[args.context_len], desc.D, desc.bf16_weights);
     }
     buffer<bf16> x_input(desc.D);
     memcpy(x_input.data(), x.data(), desc.D * sizeof(bf16));
@@ -785,6 +794,10 @@ int main(int argc, char* argv[]) {
         return run_lm_head_in_layer(args, desc, sequence, layer_app_manager, apps, lm_app, layers, x, x_input, q4nx, ids);
     }
     if (!args.lm_head_xclbin.empty()) {
+        if (desc.bf16_weights) {
+            header_print("ERROR", "--lm-head times the separate Q8_0 lm_head.xclbin; a bf16 package uses --lm-head-in-layer");
+            return 1;
+        }
         bench_lm_head(args, desc, sequence, npu, attn_layer, layers_run, x, q4nx);
         return 0;
     }

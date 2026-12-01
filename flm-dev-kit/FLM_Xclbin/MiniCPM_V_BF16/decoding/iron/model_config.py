@@ -67,6 +67,11 @@ class ModelConfig(metaclass=ABCMeta):
     @staticmethod 
     def _q8_0_size(elems: int) -> int:
         return int(elems * 8.5 // 8)
+    # bf16: the weight block is q4nx_row_block_size x bf16_col_block_size plain bf16 (2 bytes per weight)
+    bf16_col_block_size: int = 64
+    @staticmethod
+    def _bf16_size(elems: int) -> int:
+        return elems * 2
 
     def __init__(
         self,
@@ -147,6 +152,8 @@ class ModelConfig(metaclass=ABCMeta):
             self.W_BLOCK_SIZE = ModelConfig._q4_1_size(self.q4nx_row_block_size * self.q4nx_col_block_size) // 2
         elif PROJ_QUANT_TYPE == QuantType.Q8_0:
             self.W_BLOCK_SIZE = ModelConfig._q8_0_size(self.q4nx_row_block_size * self.q4nx_col_block_size) // 2
+        elif PROJ_QUANT_TYPE == QuantType.BF16:
+            self.W_BLOCK_SIZE = ModelConfig._bf16_size(self.q4nx_row_block_size * self.bf16_col_block_size) // 2
 
         if AB_PROJ_QUANT_TYPE == QuantType.Q4_K:
             self.AB_W_BLOCK_SIZE = ModelConfig._q4_k_size(self.q4nx_row_block_size * self.q4nx_col_block_size) // 2
@@ -154,6 +161,8 @@ class ModelConfig(metaclass=ABCMeta):
             self.AB_W_BLOCK_SIZE = ModelConfig._q4_1_size(self.q4nx_row_block_size * self.q4nx_col_block_size) // 2
         elif AB_PROJ_QUANT_TYPE == QuantType.Q8_0:
             self.AB_W_BLOCK_SIZE = ModelConfig._q8_0_size(self.q4nx_row_block_size * self.q4nx_col_block_size) // 2
+        elif AB_PROJ_QUANT_TYPE == QuantType.BF16:
+            self.AB_W_BLOCK_SIZE = ModelConfig._bf16_size(self.q4nx_row_block_size * self.bf16_col_block_size) // 2
         
         self.num_delta_net_cts = num_delta_net_cts
         self.num_attn_cus = num_attn_cus

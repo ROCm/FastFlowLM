@@ -44,6 +44,8 @@ and with `--per-layer` the time of one attention layer and one GDN layer.
   and recurrent state (16 x 128 x 128 fp32, uniform in [-0.05, 0.05]). The input hidden state is random.
   The speed does not depend on the values, so no prefill is needed.
 - Every step decodes the same token at the same position: the new K/V row `len` is simply rewritten.
+- **Weight format:** taken from the package (`lm_head.weight` BF16 -> bf16 layout, else Q4_K / Q8_0). A bf16 package needs a
+  `QWEN3_5_08B_BF16` build; `--lm-head` (the separate Q8_0 `lm_head.xclbin`) is Q4 only.
 - The program builds against `FLM_DLL/include` and FLM_DLL's q4nx reader (`makefiles/host.mk`), with the
   engine's compile flags. `../../host_common` is not used: it has no Q4_K support.
 
@@ -70,7 +72,8 @@ there is no quantization difference, only NPU rounding (bf16 activations, LUT ex
 - The hidden state only leaves the NPU after an attention layer, so inside a block of 4 layers the CPU
   chains its own x; at each block start (layers 0, 4, 8, ...) it restarts from the NPU's x. Errors therefore
   grow a little inside a block and reset at the next one.
-- Metrics: cosine, relative L2 error, max abs difference. `<-- low` marks cosine < 0.999.
+- Metrics: cosine, relative L2 error, max abs difference, `mean_err` = mean(NPU - CPU) (a rounding bias shows here) and
+  `mean_abs` = mean |NPU - CPU|. `<-- low` marks cosine < 0.999.
 - `--kv-scale N` widens the random K cache to [-N, N] so attention scores spread over about +-0.75 N:
   peaky attention, which is where softmax mistakes show.
 - Conventions checked by the passing result: Q4_K w = S s q + M m (M stored negated), Q8_0 column-major,
@@ -124,7 +127,7 @@ The slope, 0.545 us per cached token, matches the end-to-end harness (0.553). En
 
 ## lm_head inside layer.xclbin (`--lm-head-in-layer`)
 
-Plan and kernel side: `../PLAN_LM_HEAD_IN_LAYER.md`. The projection engine (16 cores) computes lm_head as one more
+Plan and kernel side (history): `MiniCPM_V/decoding/PLAN_LM_HEAD_IN_LAYER.md`. The projection engine (16 cores) computes lm_head as one more
 run of `layer.xclbin`, so a token no longer switches to `lm_head.xclbin` and back.
 
 **One lm_head run** (`gen_lm_head_in_layer_seq`): mode RTPs = lm_head on the 16 projection cores and the RMS
@@ -152,7 +155,7 @@ in one run list, and lm_head alone.
 | logits cosine vs CPU | 0.999985 (rel 5.5e-3), top-5 overlap 5/5; top-1 was a near-tie (9.88 vs 9.90) |
 | next step after lm_head | same checksum |
 | 24 layers, one run list | 22.24 ms |
-| 24 layers + lm_head, one run list | **30.90 ms** (today with the xclbin switch: 34.8 ms, ANALYSIS.md section 15) |
+| 24 layers + lm_head, one run list | **30.90 ms** (today with the xclbin switch: 34.8 ms, MiniCPM_V/decoding/ANALYSIS.md section 15) |
 | lm_head alone | 9.05 ms (65 GB/s on 8 channels) |
 
 | 10K, real story context (`--prompt-ids build/story_ids.txt`, 2026-11-02) | |

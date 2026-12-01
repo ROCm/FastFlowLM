@@ -110,22 +110,37 @@ typedef struct {
 } q80_half_block_t;
 
 
-#if QUANT_TYPE == __Q4_1__
+#if QUANT_TYPE == __BF16__ || AB_QUANT_TYPE == __BF16__
+///@brief bf16 block: QXNX_ROW_BLOCK_SIZE rows x BF16_COL_BLOCK_SIZE columns of plain bf16, column major
+/// (w[c * ROW_BLOCK + r]), so one column is one PARALLEL_ROWS vector. One x slice (QXNX_COL_BLOCK_SIZE)
+/// is read against BF16_BLOCKS_PER_SLICE of these blocks in a row.
+typedef struct {
+    bf16 w[QXNX_ROW_BLOCK_SIZE * BF16_COL_BLOCK_SIZE];
+} bf16_block_t;
+constexpr int BF16_BLOCKS_PER_SLICE = QXNX_COL_BLOCK_SIZE / BF16_COL_BLOCK_SIZE;
+static_assert(QXNX_COL_BLOCK_SIZE % BF16_COL_BLOCK_SIZE == 0, "an x slice must be whole bf16 blocks");
+#endif
+
+#if QUANT_TYPE == __BF16__
+#define QUANT_BLOCK bf16_block_t
+#elif QUANT_TYPE == __Q4_1__
 #define QUANT_BLOCK q41_block_t
 #elif QUANT_TYPE == __Q4_K__
 #define QUANT_BLOCK q4k_block_t
 #elif QUANT_TYPE == __Q8_0__
 #define QUANT_BLOCK q80_block_t
 #else
-#error "QUANT_TYPE must be one of __Q4_1__, __Q4_K__, __Q8_0__"
+#error "QUANT_TYPE must be one of __Q4_1__, __Q4_K__, __Q8_0__, __BF16__"
 #endif
 
-#if AB_QUANT_TYPE == __Q4_1__
+#if AB_QUANT_TYPE == __BF16__
+#define AB_QUANT_BLOCK bf16_block_t
+#elif AB_QUANT_TYPE == __Q4_1__
 #define AB_QUANT_BLOCK q41_block_t
 #elif AB_QUANT_TYPE == __Q8_0__
 #define AB_QUANT_BLOCK q80_block_t
 #else
-#error "AB_QUANT_TYPE must be one of __Q4_1__, __Q8_0__"
+#error "AB_QUANT_TYPE must be one of __Q4_1__, __Q8_0__, __BF16__"
 #endif
 
 // The DMA hands the cores exactly one packed block, so a mismatch between these
