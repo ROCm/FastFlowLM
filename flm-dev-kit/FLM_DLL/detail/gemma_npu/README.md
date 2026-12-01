@@ -356,3 +356,14 @@ handles, so a compared buffer can never be a freed one whose address was reused.
 grow and in `update_max_length` (new K/V caches), so it never keeps old large buffers alive. Prompts whose buffers are not the
 kept ones (more than `PREFILL_KEEP_ROWS` padded rows) and HRX builds (an HRX run is only a handle and a binding list, and its
 prefill buffers are new every prompt) still make a new run per call.
+
+## Decode runlist built when needed (2026-12-01)
+
+The decode program depends on the context length, so `set_context_length` used to rebuild the 34-run decode runlist each time
+(34 new runs, and the two layer programs). Before the first token of a prompt that happened twice: in `clear_context` /
+`write_state` / `restore` (a runlist the prefill then threw away) and after the prefill's logits. Now `set_context_length` only
+empties `layers_run` (as before, so the old runs and their buffers are released at the same moment) and sets
+`layers_run_stale`; `_build_layers_run` fills it. The two users of the runlist build it right before `execute()`: `forward()`
+and `_prefill_with_mv`. `forward()` and the end of the prefill (`_prefill_logits`, both prefill paths) also build it right
+after `set_context_length` while the lm_head run is in flight, the order `forward()` already used, so decode is unchanged and
+the prefill's rebuild is hidden behind its lm_head.

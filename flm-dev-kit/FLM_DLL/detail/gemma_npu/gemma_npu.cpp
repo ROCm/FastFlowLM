@@ -373,22 +373,42 @@ void gemma_npu::Impl::set_context_length(int L){
 
     if (!this->npu->is_preemption_enabled()){
         this->layers_run.reset();
+        this->layers_run_stale = true;
+    }
+}
 
-        for (uint32_t i = 0; i < num_hidden_layers; i++){
-            if (is_sliding_window(i)){
-                this->layers_run.add(this->sliding_layer.create_run(this->x, this->proj_weights[i], this->rms_weights[i], this->rope_rms_weights[i], this->kv_caches[i]));
-            }
-            else{
-                this->layers_run.add(this->layer.create_run(this->x, this->proj_weights[i], this->rms_weights[i], this->rope_rms_weights[i], this->kv_caches[i]));
-            }
+// the decode runlist for the current length (README "Decode runlist built when needed"): built only by its users
+void gemma_npu::Impl::_build_layers_run(){
+    if (!this->layers_run_stale) return;
+    for (uint32_t i = 0; i < num_hidden_layers; i++){
+        if (is_sliding_window(i)){
+            this->layers_run.add(this->sliding_layer.create_run(this->x, this->proj_weights[i], this->rms_weights[i], this->rope_rms_weights[i], this->kv_caches[i]));
+        }
+        else{
+            this->layers_run.add(this->layer.create_run(this->x, this->proj_weights[i], this->rms_weights[i], this->rope_rms_weights[i], this->kv_caches[i]));
         }
     }
+    this->layers_run_stale = false;
+}
+
+// lm_head on the last prompt row; the next decode step's runlist is built while it runs, as in forward()
+buffer<bf16> gemma_npu::Impl::_prefill_logits(buffer<bf16>& predict, int L_effective){
+    this->_rms_norm(this->x, predict, this->final_rms_weight);
+    this->x.sync_to_device(this->x.size());
+    this->logits.sync_to_device(this->logits.size());
+    this->lm_head_run.start();
+    this->set_context_length(this->current_context_length + L_effective);
+    this->_build_layers_run();
+    flm::npu::wait_for_completion(this->lm_head_run, "lm_head_run");
+    this->logits.sync_from_device(this->logits.size());
+    return this->logits_valid;
 }
 
 buffer<bf16> gemma_npu::Impl::forward(int ids){
     this->embedding->forward(ids, this->x);
     this->x.sync_to_device(this->x.size());
     if (!this->npu->is_preemption_enabled()){
+        this->_build_layers_run();
         this->layers_run.execute();
         flm::npu::wait_for_completion(this->layers_run, "layers_run");
     }
@@ -409,6 +429,7 @@ buffer<bf16> gemma_npu::Impl::forward(int ids){
     this->x.sync_to_device(this->x.size());
     this->lm_head_run.start();
     this->set_context_length(this->current_context_length + 1);
+    this->_build_layers_run();
     flm::npu::wait_for_completion(this->lm_head_run, "lm_head_run");
     this->logits.sync_from_device(this->logits.size());
     return this->logits_valid;
@@ -431,6 +452,7 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_mv(std::vector<int>& ids, void* payl
         this->embedding->forward(ids[i], this->x);
         this->x.sync_to_device();
         if (!this->npu->is_preemption_enabled()){
+            this->_build_layers_run();
             this->layers_run.execute();
             flm::npu::wait_for_completion(this->layers_run, "layers_run");
         }
@@ -709,8 +731,7 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* payl
 
     buffer<bf16> predict = tensor_residual[L_effective - 1];
     LOG_VERBOSE(1, "predict: " << predict.size() << " " << predict.data());
-    buffer<bf16> logits = get_logits(predict);
-    this->set_context_length(this->current_context_length + L_effective);
+    buffer<bf16> logits = _prefill_logits(predict, L_effective);
 
     return logits;
 }
@@ -1094,8 +1115,7 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_bfp(std::vector<int>& ids, void* pay
     }
 
     buffer<bf16> predict = tensor_residual[L_effective - 1];
-    buffer<bf16> logits = get_logits(predict);
-    this->set_context_length(this->current_context_length + L_effective);
+    buffer<bf16> logits = _prefill_logits(predict, L_effective);
     return logits;
 }
 
