@@ -8,6 +8,7 @@
 #include <vector>
 #include <cmath>
 #include <cstdlib>
+#include <cstdio>
 #include <thread>
 #ifdef _OPENMP
 #include <omp.h>
@@ -517,12 +518,41 @@ namespace mcv_bf16_cpu_func {
             y[i] = 1.0f / (1.0f + expf(-x[i]));
     }
 
+    // FLM_MINICPM_V_BF16_ATTN_RNE=1: the attention tile packers below round to nearest even (as pack_bfp16::encode_block)
+    // instead of truncating. Default off.
+    inline bool _attn_tiles_rne() {
+        static const bool on = [] {
+            const char* e = std::getenv("FLM_MINICPM_V_BF16_ATTN_RNE");
+            const bool v = e && std::atoi(e) != 0;
+            if (v) std::fprintf(stderr, "[minicpm_v_bf16] INFO attention q/K/V^T tiles: round to nearest even\n");
+            return v;
+        }();
+        return on;
+    }
+
+    inline __m512i _srav_rne_512(__m512i mantissa, __m512i shift) {
+        const __m512i one = _mm512_set1_epi32(1);
+        __m512i half_minus_one = _mm512_sub_epi32(_mm512_sllv_epi32(one, _mm512_sub_epi32(shift, one)), one);
+        __m512i kept_lsb = _mm512_and_si512(_mm512_srav_epi32(mantissa, shift), one);
+        __m512i rounded = _mm512_add_epi32(mantissa, _mm512_add_epi32(half_minus_one, kept_lsb));
+        return _mm512_srav_epi32(rounded, shift);
+    }
+
+    inline __m256i _srav_rne_256(__m256i mantissa, __m256i shift) {
+        const __m256i one = _mm256_set1_epi32(1);
+        __m256i half_minus_one = _mm256_sub_epi32(_mm256_sllv_epi32(one, _mm256_sub_epi32(shift, one)), one);
+        __m256i kept_lsb = _mm256_and_si256(_mm256_srav_epi32(mantissa, shift), one);
+        __m256i rounded = _mm256_add_epi32(mantissa, _mm256_add_epi32(half_minus_one, kept_lsb));
+        return _mm256_srav_epi32(rounded, shift);
+    }
+
     // 16 bf16 rows (row stride Din) -> one 16-row group of the bfp16 tiles the 2B mm kernel reads:
     // [Din / 8][2 row blocks][72 B], written in order, two tiles (288 B) per step. A tile is 8 rows x 8 k, each row
     // one block of an exponent byte (largest exponent of the 8) and 8 two's complement mantissas, truncated like the
-    // AIE2P conversion: q = signed 24-bit mantissa >> (17 + max_exp - exp), the shift capped at 31.
+    // AIE2P conversion: q = signed 24-bit mantissa >> (17 + max_exp - exp), the shift capped at 31 (RNE: _attn_tiles_rne).
     void _bfp16_tile_group(uint8_t* group_tiles, const bf16* rows, int Din, int row_stride = 0){
         const size_t stride = row_stride > 0 ? row_stride : Din;
+        const bool rne = _attn_tiles_rne();
         const __m512i xor1 = _mm512_set_epi32(14, 15, 12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1);
         const __m512i xor2 = _mm512_set_epi32(13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2);
         const __m512i xor4 = _mm512_set_epi32(11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0, 7, 6, 5, 4);
@@ -546,7 +576,12 @@ namespace mcv_bf16_cpu_func {
                 __mmask16 negative = _mm512_cmplt_epi32_mask(bits, zero);
                 __m512i mantissa = _mm512_mask_sub_epi32(magnitude, negative, zero, magnitude);
                 __m512i shift = _mm512_min_epi32(_mm512_add_epi32(_mm512_sub_epi32(max_exp, exp), _mm512_set1_epi32(17)), _mm512_set1_epi32(31));
-                __m128i q8 = _mm512_cvtepi32_epi8(_mm512_srav_epi32(mantissa, shift));
+                __m128i q8;
+                if (rne) {
+                    q8 = _mm512_cvtsepi32_epi8(_srav_rne_512(mantissa, shift));
+                } else {
+                    q8 = _mm512_cvtepi32_epi8(_mm512_srav_epi32(mantissa, shift));
+                }
 
                 uint8_t* block_0 = tile_pair + (r / 8) * 72 + (r % 8) * 9;
                 uint8_t* block_1 = block_0 + 144;
@@ -565,6 +600,7 @@ namespace mcv_bf16_cpu_func {
         const __m256i mantissa_mask = _mm256_set1_epi32(0x7FFFFF);
         const __m256i implicit_one = _mm256_set1_epi32(0x800000);
         const __m256i zero = _mm256_setzero_si256();
+        const bool rne = _attn_tiles_rne();
 
         for (int kg = 0; kg < 2; kg++) {
             for (int j = 0; j < Din / 8; j++) {
@@ -588,7 +624,11 @@ namespace mcv_bf16_cpu_func {
                     __m256i mantissa = _mm256_mask_sub_epi32(magnitude, _mm256_cmplt_epi32_mask(bits[k], zero), zero, magnitude);
                     __m256i shift = _mm256_min_epi32(_mm256_add_epi32(_mm256_sub_epi32(max_exp, exp), _mm256_set1_epi32(17)), _mm256_set1_epi32(31));
                     alignas(16) uint8_t q8[16];
-                    _mm_store_si128((__m128i*)q8, _mm256_cvtepi32_epi8(_mm256_srav_epi32(mantissa, shift)));
+                    if (rne) {
+                        _mm_store_si128((__m128i*)q8, _mm256_cvtsepi32_epi8(_srav_rne_256(mantissa, shift)));
+                    } else {
+                        _mm_store_si128((__m128i*)q8, _mm256_cvtepi32_epi8(_mm256_srav_epi32(mantissa, shift)));
+                    }
                     // key k of every dh row r: the 8 x 8 transpose done with plain stores (no AVX-512 VBMI needed)
                     for (int r = 0; r < 8; r++) {
                         tile[r * 9 + 1 + k] = q8[r];

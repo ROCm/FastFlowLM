@@ -1625,11 +1625,18 @@ struct minicpm_v_bf16_mlp_prefill_context{
         if (rows <= 0) { return; }
         const int IS = desc->intermediate_size;
 
-        std::vector<bf16> want((size_t)rows * IS * 2);
-        minicpm_v_bf16_cpu::dequant_mm(want.data(), IS * 2, proj_weights.data() + desc->get_upgate_offset(),
-                                  common_bufs->x.data(), desc->D, rows, desc->D, IS * 2,
-                                  minicpm_v_bf16_cpu::BODY_LAYOUT);
-        {
+        if (glu_now) {
+            // fused GLU: the array wrote hid directly and upgate was never allocated, so only mlp_glu can be scored
+            static bool told = false;
+            if (!told) {
+                header_print("xref", "INFO fused GLU: mlp_upgate not scored (no upgate buffer), mlp_glu still is");
+                told = true;
+            }
+        } else {
+            std::vector<bf16> want((size_t)rows * IS * 2);
+            minicpm_v_bf16_cpu::dequant_mm(want.data(), IS * 2, proj_weights.data() + desc->get_upgate_offset(),
+                                      common_bufs->x.data(), desc->D, rows, desc->D, IS * 2,
+                                      minicpm_v_bf16_cpu::BODY_LAYOUT);
             minicpm_v_bf16_prefill_xref::guard gu(xref, "mlp_upgate", layer_idx, upgate.data(), IS * 2, IS * 2, rows);
             xref->check("mlp_upgate", layer_idx, upgate.data(), want.data(), IS * 2, IS * 2, rows);
         }

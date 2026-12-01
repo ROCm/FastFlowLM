@@ -47,6 +47,7 @@
 #ifdef ENABLE_DEBUG
 
 #include <cassert>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
@@ -239,13 +240,30 @@ struct minicpm_v_bf16_prefill_xref {
         const float l2  = get_relativeL2      (got, want, 1, rows, D, rows, got_stride);
         const float mx  = get_max_abs_error   (got, want, 1, rows, D, rows, got_stride);
 
+        // double sums: the float cosine above drifts past 1 on large tensors; mean_err shows a one-sided bias
+        double dot = 0, gg = 0, ww = 0, err = 0;
+        for (int r = 0; r < rows; r++) {
+            for (int i = 0; i < D; i++) {
+                const double g = (float)got[(size_t)r * got_stride + i];
+                const double w = (float)want[(size_t)r * D + i];
+                dot += g * w;
+                gg  += g * g;
+                ww  += w * w;
+                err += g - w;
+            }
+        }
+        const double cos64    = dot / std::sqrt(gg * ww);
+        const double mean_err = err / ((double)rows * D);
+
         std::ostringstream line;
         line << "L" << std::left << std::setw(3) << layer_idx
              << std::setw(16) << name << std::right
              << " rows " << std::setw(5) << rows
              << "  cos " << std::fixed << std::setprecision(6) << cos
              << "  rel_l2 " << std::setprecision(6) << l2
-             << "  max_abs " << std::scientific << std::setprecision(2) << mx;
+             << "  max_abs " << std::scientific << std::setprecision(2) << mx
+             << "  cos64 " << std::fixed << std::setprecision(7) << cos64
+             << "  mean_err " << std::scientific << std::setprecision(2) << mean_err;
 
         this->checked++;
         if (cos < worst_cos) {

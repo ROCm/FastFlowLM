@@ -7,9 +7,8 @@
 
 Causal prefill attention for 8 q heads / 2 kv heads of 256 (GQA 4:1), scale 1/16, 32 query rows per core. It is
 `FLM_Xclbin/Qwen3_5/gated_attention_prefill` (lazy running max, q / K / V^T as bfp16 tiles made on the host) with a faster
-P.V and a faster q.k. **Output is bit-identical to that kernel** (same hashes, `-L 2048`: `38ee823d7414beb7`; `-L 4096 -B 12288`:
-`eefbb4d265049d85`; `-L 4096`: `1bd6a257736f936e`; `-L 4096 -B 4096`: `93839d884ebaa912`).
-Shipped as `attn_bfp16c.xclbin` of `MiniCPM-V-4.7-1B-NPU2`; the engine (`FLM_DLL/detail/minicpm_v_4_7_npu`) makes the tiles.
+P.V and a faster q.k. **Output is bit-identical to that kernel** (same output for the same inputs; today's `run.exe` hashes are
+under "Build / test"). Shipped as `attn_bfp16c.xclbin` of `MiniCPM-V-4.7-1B-NPU2`; the engine (`FLM_DLL/detail/minicpm_v_4_7_npu`) makes the tiles.
 
 ## What changed against the 2B kernel
 
@@ -42,3 +41,15 @@ The K/V stream (one broadcast stream, 576 B per key) is ~13.5 GB/s there, so ~19
 Same as the 2B design (`make bitstream`, `make host`, `./run.exe -L 4096 -B 12288 -x build/final/xclbins/attn.xclbin`). The python
 carries compat shims (mlir-aie of CI and newer); a local build with the pinned Peano gives the same hashes and speed as the
 CI-built 2B xclbin. `host/host.cpp` produces the chunk-major V^T layout.
+
+`--round floor|rne` picks how the host rounds q / K / V^T to bfp16: `floor` (default) truncates like the engine does by
+default, `rne` rounds to nearest even with saturation (`bfp16_gemm/host/pack_bfp16.hpp`; the bf16 engine's
+`FLM_MINICPM_V_BF16_ATTN_RNE=1`). Floor moves every value down by half a step on average, a constant bias that shows when
+the random test's softmax is flat over many keys. Cosine vs fp32 CPU and `hash=` (shipped `attn_bfp16c.xclbin`):
+
+| `-L` / `-B` | floor | rne |
+|---|---|---|
+| 2048 / 0 | 0.99911, `3df6249a2e4cdb6c` | 0.99984, `26bcbb54caa316a8` |
+| 4096 / 0 | 0.99918, `c1af82673b85f7b4` | 0.99990, `93d8d42122e4d779` |
+| 4096 / 4096 | 0.94213, `70541162b9d01982` | 0.99973, `133a5bab94dc0846` |
+| 4096 / 12288 | 0.87647, `b58df195d15c1d9b` | 0.99973, `e7f7d34b8da5c6c` |

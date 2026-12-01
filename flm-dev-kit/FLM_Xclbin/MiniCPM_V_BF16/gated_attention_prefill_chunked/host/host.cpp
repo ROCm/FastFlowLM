@@ -41,6 +41,18 @@ static uint64_t fnv1a(const void* data, size_t bytes) {
     return h;
 }
 
+// --round rne: round to nearest even and saturate (as bfp16_gemm/host/pack_bfp16.hpp encode_block); default floor
+static bool g_round_rne = false;
+
+static int32_t shift_rne(int32_t mantissa, int shift) {
+    const int32_t floor_q = mantissa >> shift;
+    const int64_t rest = (int64_t)mantissa - ((int64_t)floor_q << shift);
+    const int64_t half = (int64_t)1 << (shift - 1);
+    int32_t q = floor_q;
+    if (rest > half || (rest == half && (floor_q & 1))) q++;
+    return std::clamp<int32_t>(q, -128, 127);
+}
+
 // 8 bf16 values (stride apart) -> one bfp16 block: largest exponent byte + 8 two's complement mantissas, truncated
 // like the AIE2P conversion: q = signed 24-bit mantissa >> (17 + max_exp - exp), the shift capped at 31.
 static void bfp16_block(uint8_t* out, const bf16* v, size_t stride) {
@@ -58,7 +70,7 @@ static void bfp16_block(uint8_t* out, const bf16* v, size_t stride) {
         int32_t mantissa = (int32_t)((bits[i] & 0x7FFFFF) | (exp ? 0x800000 : 0));
         if (bits[i] >> 31) mantissa = -mantissa;
         const int shift = std::min<int>(17 + max_exp - exp, 31);
-        out[1 + i] = (uint8_t)(mantissa >> shift);
+        out[1 + i] = (uint8_t)(g_round_rne ? shift_rne(mantissa, shift) : mantissa >> shift);
     }
 }
 
@@ -127,6 +139,7 @@ int main(int argc, char **argv) {
     desc.add_options()("check,c", po::value<int>()->default_value(48), "query rows checked against the CPU (all heads)");
     desc.add_options()("xclbin,x", po::value<std::string>()->default_value("build/final/xclbins/attn.xclbin"), "xclbin");
     desc.add_options()("begin,B", po::value<int>()->default_value(0), "rows already in the KV cache before the query rows (multi-turn)");
+    desc.add_options()("round", po::value<std::string>()->default_value("floor"), "host bf16 -> bfp16 rounding of q / K / V^T: floor or rne");
     arg_utils::parse_options(argc, argv, desc, vm);
 
     const int L = vm["len"].as<int>();
@@ -134,6 +147,9 @@ int main(int argc, char **argv) {
     const int check_rows = vm["check"].as<int>();
     assert(L % 256 == 0);
     const int L_begin = vm["begin"].as<int>();
+    const std::string round_mode = vm["round"].as<std::string>();
+    assert(round_mode == "floor" || round_mode == "rne");
+    g_round_rne = round_mode == "rne";
     const int MAX_L = (L_begin + L + 127) / 128 * 128;
     const int DQ = Heads * DH;
     const int DKV = KV_heads * DH;
@@ -205,7 +221,7 @@ int main(int argc, char **argv) {
 
     const double causal_macs = 2.0 * Heads * DH * ((double)L * (L + 1) / 2.0);
     const double us = total_us / iters;
-    std::cout << "SUMMARY L=" << L << " us/call=" << std::fixed << std::setprecision(0) << us
+    std::cout << "SUMMARY L=" << L << " B=" << L_begin << " round=" << round_mode << " us/call=" << std::fixed << std::setprecision(0) << us
               << " useful TMAC/s=" << std::setprecision(2) << causal_macs / (us * 1e-6) / 1e12
               << " hash=" << std::hex << fnv1a(o.data(), o.size() * sizeof(bf16)) << std::dec << std::endl;
     return 0;
