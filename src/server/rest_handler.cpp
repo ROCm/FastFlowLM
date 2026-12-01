@@ -1583,7 +1583,7 @@ json RestHandler::prompt_diagnostic(std::string_view path, const json& request) 
     if (!continue_request_from_openai(request, *msgs, constraint, continued, error))
         return make_error(400, error, "continue_final_message");
     std::optional<std::string> effort;
-    if (!resolve_chat_reasoning_effort(request, false, false, false, effort, error))
+    if (!resolve_chat_reasoning_effort(request, false, false, false, effort, error, "reasoning_effort"))
         return make_error(400, error, "reasoning_effort");
     if (has_value(request, "think") && !request.at("think").is_boolean())
         return make_error(400, "Expected a boolean", "think");
