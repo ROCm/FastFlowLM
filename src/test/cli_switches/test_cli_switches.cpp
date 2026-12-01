@@ -34,14 +34,8 @@ void test_on_off_values_are_read_case_insensitively() {
     }
 }
 
-void test_empty_value_leaves_the_template_in_charge() {
-    std::optional<bool> value = true;
-    TEST_REQUIRE(parse_on_off("", value));
-    TEST_REQUIRE(!value.has_value());
-}
-
 void test_other_values_are_refused() {
-    for (const char* text : {"yes", "no", "2", "onn", " on"}) {
+    for (const char* text : {"", "yes", "no", "2", "onn", " on"}) {
         std::optional<bool> value;
         TEST_REQUIRE(!parse_on_off(text, value));
         TEST_REQUIRE(!value.has_value());
@@ -85,7 +79,6 @@ void test_without_the_flags_the_template_decides() {
 
 int main() {
     RunTest(test_on_off_values_are_read_case_insensitively, "on/off values are read case-insensitively");
-    RunTest(test_empty_value_leaves_the_template_in_charge, "an empty value leaves the template in charge");
     RunTest(test_other_values_are_refused, "other values are refused");
     RunTest(test_think_without_model_dir_is_refused, "--think without --model-dir is refused");
     RunTest(test_tools_without_model_dir_is_refused, "--tools without --model-dir is refused");
