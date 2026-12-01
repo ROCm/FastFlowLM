@@ -38,6 +38,8 @@ PR_CHAT = {
     "hunyuan": "hy-mt2-flash:1.8b",
     "hy-memory": None,        # 30B; runs when the change touches it
     "inkling-2": None,        # 15 GB package; runs when the change touches it
+    # The inkling-2 engine with a draft package (needs the same 15 GB package); runs when the change touches it.
+    "inkling-2-dflash2": None,
     "nanbeige": "nanbeige4.1:3b",
     "qwen3vl": "qwen3vl-it:4b",
     "qwen3vl-flash": "qwen3vl-flash:4b",
@@ -116,7 +118,7 @@ BACKEND_SUITES = {"api", "shutdown"}
 # Models that reason even when asked not to. Their answer comes after the
 # reasoning, so they need a larger token budget before any content appears.
 ALWAYS_THINKS_FAMILIES = {"qwen3-tk", "lfm2.5-tk", "deepseek-r1", "deepseek-r1-0528",
-                          "nanbeige", "gpt-oss", "inkling-2"}
+                          "nanbeige", "gpt-oss", "inkling-2", "inkling-2-dflash2"}
 
 # Per-suite model lists for the tiers that do not derive from PR_CHAT.
 SUITE_MODELS = {
@@ -124,7 +126,7 @@ SUITE_MODELS = {
         "install": [],
         "pr": ["qwen3:0.6b", "gemma4-it:e2b"],
         "full": ["qwen3:0.6b", "qwen3:4b", "qwen3-it:4b", "gemma4-it:e2b", "qwen3.5:2b",
-                 "llama3.2:3b", "gpt-oss:20b", "lfm2.5-tk:1.2b"],
+                 "llama3.2:3b", "gpt-oss:20b", "lfm2.5-tk:1.2b", "qwen2.5-it:3b"],
     },
     "prefix_cache": {
         "install": [],

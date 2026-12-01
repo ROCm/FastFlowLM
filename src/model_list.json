@@ -145,6 +145,44 @@
                 "footprint": 20.0
             }
         },
+        "inkling-2-dflash2": {
+            "mini": {
+                "supported_platforms": ["aie2p"],
+                "name": "Inkling-2-Mini-DFlash2-NPU2",
+                "base_model": "inkling-2:mini",
+                "xclbin_folder": "Inkling-2-Mini-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/Inkling-2-Mini-DFlash2-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Inkling-2-Mini-DFlash2-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/Inkling-2-Mini-DFlash2-NPU2",
+                "size": 452816069,
+                "flm_min_version": "1.0.15",
+                "files": [
+                    "config.json",
+                    "dflash_weight.q4nx",
+                    "draft_vocab.txt"
+                ],
+                "vlm": true,
+                "asr": false,
+                "tools": true,
+                "default_context_length": 65536,
+                "max_prefill_len": 4096,
+                "details": {
+                    "format": "NPU2",
+                    "family": "inkling-2-dflash2",
+                    "think": true,
+                    "think_toggleable": true,
+                    "parameter_size": "26B-A3B+0.4B",
+                    "quantization_level": "Q4_K"
+                },
+                "label": [
+                    "vision",
+                    "reasoning",
+                    "tool-calling",
+                    "speculative"
+                ],
+                "footprint": 20.7
+            }
+        },
         "r2t2": {
             "1.7b": {
                 "supported_platforms": ["aie2p"],
@@ -2046,6 +2084,8 @@
         },
         "qwen2.5-it": {
             "3b": {
+                "tools": true,
+                "label": ["tool-calling"],
                 "supported_platforms": ["aie2p"],
                 "name": "Qwen2.5-3B-Instruct-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/Qwen2.5-3B-Instruct-NPU2/resolve/main",

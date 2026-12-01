@@ -26,7 +26,7 @@ parent: Models
 
 ▶️ Run with FastFlowLM in PowerShell:
 
-```shell
+```powershell
 flm run nemotron3.5-bolt-dflash:e4b
 ```
 
@@ -84,7 +84,7 @@ Expected: `1, 2, 3, ..., 40` followed by `done`, at a visibly higher speed than 
 
 ▶️ Run with FastFlowLM in PowerShell:
 
-```shell
+```powershell
 flm run nemotron3.5-bolt-dflash-flash:e4b
 ```
 

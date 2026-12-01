@@ -87,16 +87,17 @@ void test_embedding_handler() {
     RestHandler disabled(models, downloads, args, nullptr);
     disabled.handle_embeddings({{"model", "missing:1"}, {"input", "hello"}},
         [](const json& response) { TEST_REQUIRE(response.at("error").at("code") == 400);
-            TEST_REQUIRE(response.at("error").at("type") == "invalid_request_error"); }, {});
+            TEST_REQUIRE(response.at("error").at("type") == "invalid_request_error"); }, EmbeddingPolicy::OpenAI);
     TEST_REQUIRE(pulls == 0);
     args.embed = true;
     RestHandler server(models, downloads, args, nullptr);
-    const auto request = [&](const std::string& tag, json input = "hello", json options = json::object()) {
+    const auto request = [&](const std::string& tag, json input = "hello", json options = json::object(),
+                             EmbeddingPolicy policy = EmbeddingPolicy::OpenAI) {
         json response;
         options["model"] = tag;
         options["input"] = input;
         server.handle_embeddings(options,
-            [&](const json& value) { response = value; }, {});
+            [&](const json& value) { response = value; }, policy);
         return response;
     };
     const auto check = [&](const std::string& tag, float marker) {
@@ -113,6 +114,27 @@ void test_embedding_handler() {
     TEST_REQUIRE(request("missing:1", "hello", {{"dimensions", 0}}).at("error").at("code") == 400);
     TEST_REQUIRE(pulls == 0);
     check("first:1", 0.5f);
+    // Little-endian float32 bytes for the fake provider's [5.0, 3.0, 0.5].
+    const auto encoded = request("first:1", "hello", {{"encoding_format", "base64"}});
+    TEST_REQUIRE(encoded.at("data").at(0).at("embedding") == "AACgQAAAQEAAAAA/");
+    TEST_REQUIRE(encoded.at("usage") == request("first:1").at("usage"));
+    const auto short_vector = request("first:1", "hello", {{"encoding_format", "base64"}, {"dimensions", 1}});
+    TEST_REQUIRE(short_vector.at("data").at(0).at("embedding") == "AACgQA==");
+    const auto legacy = request("first:1", "hello", {{"encoding_format", "base64"}}, EmbeddingPolicy::Legacy);
+    TEST_REQUIRE(legacy.at("data").at(0).at("embedding") == json({5, 3, 0.5f}));
+    // The fake provider returns invalid output for empty text. Legacy lets it decide.
+    TEST_REQUIRE(request("first:1", "", json::object(), EmbeddingPolicy::Legacy).at("error").at("code") == 500);
+    for (const auto& format : {json("hex"), json(1)}) {
+        const auto invalid = request("missing:1", "hello", {{"encoding_format", format}});
+        TEST_REQUIRE(invalid.at("error").at("code") == 400);
+        TEST_REQUIRE(invalid.at("error").at("param") == "encoding_format");
+    }
+    for (const auto& empty : {json(""), json::array({"ok", ""})}) {
+        const auto invalid = request("missing:1", empty);
+        TEST_REQUIRE(invalid.at("error").at("code") == 400);
+        TEST_REQUIRE(invalid.at("error").at("param") == "input");
+    }
+    TEST_REQUIRE(pulls == 0);
     TEST_REQUIRE(request("first", {{"text", "hello"}, {"task", nullptr}}, {{"dimensions", nullptr}})
                      .at("data").at(0).at("embedding") == json({5, 3, 0.5f}));
     TEST_REQUIRE(request("first", "cancel").at("error").at("code") == 499);
@@ -157,7 +179,7 @@ void test_embedding_handler() {
         TEST_REQUIRE(request("second", "hi", {{"dimensions", dimensions}}).at("error").at("code") == 400);
     server.handle_embeddings({{"model", "second"}, {"input", "hi"}},
         [](const json& response) { TEST_REQUIRE(response.at("error").at("code") == 499); },
-        {}, [] { return true; });
+        EmbeddingPolicy::OpenAI, [] { return true; });
     TEST_REQUIRE(batch.at("data").at(0).at("embedding").at(0) == 2);
     TEST_REQUIRE(request("second", 42).contains("error"));
     TEST_REQUIRE(request("second", json::array()).at("error").at("code") == 400);
@@ -165,7 +187,7 @@ void test_embedding_handler() {
         server.handle_embeddings(malformed, [](const json& response) {
             TEST_REQUIRE(response.at("error").at("code") == 400);
             TEST_REQUIRE(response.at("error").contains("param"));
-        }, {});
+        }, EmbeddingPolicy::OpenAI);
     }
     auto first = std::async(std::launch::async, [&] {
         for (int i = 0; i < 20; ++i) check("first", 0.5f);

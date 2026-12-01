@@ -489,12 +489,14 @@ void HttpSession::handle_request(bool cors) {
 // A record describes the start of this HTTP response, not successful delivery of its body.
 void HttpSession::prepare_response_headers(http::response_header<>& headers, bool preflight) {
     const auto origin = req_[http::field::origin];
+    const std::string path = flm::http_guard::route_path(req_.target());
+    // Anthropic SDK preflights ask for their own headers (x-api-key, anthropic-version, ...).
     for (const auto& [name, value] : flm::http_guard::cors_headers(server_.origin_policy(), origin,
-             req_[http::field::access_control_request_headers], preflight)) {
+             req_[http::field::access_control_request_headers], preflight,
+             preflight && path == "/v1/messages")) {
         headers.set(name, value);
     }
 
-    const std::string path = flm::http_guard::route_path(req_.target());
     if (path != "/v1" && path.compare(0, 4, "/v1/") != 0) return;
 
     const auto id = new_http_request_id();
@@ -1146,7 +1148,7 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
             if (!req.body().empty()) {
                 request_json = json::parse(req.body());
             }
-            rest_handler->handle_embeddings(request_json, send_response, send_streaming_response,
+            rest_handler->handle_embeddings(request_json, send_response, EmbeddingPolicy::Legacy,
                     [&] { return cancellation_token && cancellation_token->cancelled(); });
         });
     
@@ -1244,7 +1246,7 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
                 if (!req.body().empty()) {
                     request_json = json::parse(req.body());
                 }
-                rest_handler->handle_embeddings(request_json, send_response, send_streaming_response,
+                rest_handler->handle_embeddings(request_json, send_response, EmbeddingPolicy::OpenAI,
                     [&] { return cancellation_token && cancellation_token->cancelled(); });
         });
 
@@ -1280,9 +1282,16 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
             if (!req.body().empty()) {
                 request_json = json::parse(req.body());
             }
-            rest_handler->handle_openai_chat_completion(request_json, send_response, send_streaming_response, cancellation_token);
+            rest_handler->handle_openai_chat_completion(std::move(request_json), send_response, send_streaming_response, cancellation_token);
         });
     
+    server->register_handler("POST", "/v1/messages",
+        [rest_handler](const http::request<http::string_body>& req, auto send, auto stream,
+                       std::shared_ptr<HttpSession>, auto cancel) {
+            rest_handler->handle_anthropic_messages(json::parse(req.body()), std::move(send),
+                                                    std::move(stream), std::move(cancel));
+        });
+
     server->register_handler("POST", "/v1/responses",
         [rest_handler](const http::request<http::string_body>& req, auto send_response,
                        auto send_streaming_response, std::shared_ptr<HttpSession>, auto cancellation_token) {
