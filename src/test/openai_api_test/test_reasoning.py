@@ -17,6 +17,11 @@ Models that never reason skip the thinking-on cases.
 Usage::
 
     python3 test_reasoning.py <model> [--always-thinks] [--endpoint URL] [-k NAME] [-v]
+
+To check that an invalid Qwen3.5 request does not switch models, set
+``FLM_TEST_NONRESIDENT_QWEN35_MODEL`` to a Qwen3.5 tag listed by
+``flm list --json --filter installed`` on the serving host. Start the server
+with a different model.
 """
 
 from __future__ import annotations
@@ -557,15 +562,12 @@ def openrouter_effort(api: Api) -> None:
 @case
 def openrouter_budget_template_errors(api: Api) -> None:
     """Bad Qwen3.5 template switches fail before changing the resident model."""
-    target = "qwen3.5:4b"
+    target = os.environ.get("FLM_TEST_NONRESIDENT_QWEN35_MODEL")
+    if not target:
+        raise Skip("set FLM_TEST_NONRESIDENT_QWEN35_MODEL to an installed Qwen3.5 model")
     resident = loaded_models(api)
     if not resident or target in resident:
         raise Skip("requires a different resident model")
-    url = api.url.removesuffix("/v1/chat/completions") + "/api/tags"
-    with urllib.request.urlopen(url, timeout=api.timeout) as reply:
-        installed = {m.get("name") for m in json.load(reply)["models"]}
-    if target not in installed:
-        raise Skip(f"requires installed {target}, without pulling it")
 
     for kwargs, param in [
         ({"enable_thinking": False}, "chat_template_kwargs.enable_thinking"),
