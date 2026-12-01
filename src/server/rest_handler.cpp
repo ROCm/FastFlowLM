@@ -258,8 +258,7 @@ static bool validate_inline_audio(const std::string& data, std::string& why) {
         why = "the audio data is not valid base64";
         return false;
     }
-    audio::DecodedAudio decoded;
-    return audio::decode_audio_file(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), decoded, why);
+    return audio::probe_audio_file(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), why);
 }
 
 /// @brief Check inline Chat media before loading/configuring a model or merging adjacent turns.

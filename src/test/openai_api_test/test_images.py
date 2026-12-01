@@ -81,7 +81,8 @@ def ask(*parts: dict[str, Any]) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------- checks
 
 
-def expect_400(api: Api, messages: list[dict[str, Any]], message_part: str, *, param: str | None = None) -> None:
+def expect_400(api: Api, messages: list[dict[str, Any]], message_part: str, *,
+               param: str | None = None, **fields: Any) -> None:
     """Refused with an OpenAI style 400 that names the problem, streaming too, before any chunk."""
     def check(status: int, reply: dict[str, Any]) -> None:
         expect(status == 400, f"expected HTTP 400, got {status}: {reply}")
@@ -92,7 +93,7 @@ def expect_400(api: Api, messages: list[dict[str, Any]], message_part: str, *, p
         if param is not None:
             expect(err.get("param") == param, f"expected param {param!r}, got {err.get('param')!r}")
 
-    body = api.body(messages, max_tokens=8)
+    body = api.body(messages, max_tokens=8, **fields)
     resp = api.post(body)
     check(resp.status, resp.body)
     s = api.stream(body)
@@ -226,6 +227,13 @@ def request_indices_before_user_merge(api: Api) -> None:
     """Adjacent user turns merge for the template, not for error attribution."""
     messages = ask(image_part(data_url(RED_PNG))) + ask({"type": "image_url", "image_url": {}})
     expect_400(api, messages, "'image_url.url' is missing", param="messages[1].content[1].image_url.url")
+
+
+@case
+def media_validation_precedes_model_load(api: Api) -> None:
+    """The invalid backend would fail model loading, but must not mask the image error."""
+    expect_400(api, ask({"type": "image_url", "image_url": {}}), "'image_url.url' is missing",
+               param="messages[0].content[1].image_url.url", backend="wp07-test-nonexistent-backend")
 
 
 @case
