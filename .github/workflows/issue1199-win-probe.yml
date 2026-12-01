@@ -1,0 +1,174 @@
+name: Issue 1199 Windows pmode probe (temporary)
+
+# Branch-only, not for main. Measures what `xrt-smi configure --pmode` and `flm serve` do on a
+# Windows NPU runner, as the runner account and under a basic-user (non-admin) token.
+# Push to ci/issue1199-win-probe to run it.
+
+on:
+  push:
+    branches: [ci/issue1199-win-probe]
+
+concurrency:
+  group: issue1199-win-probe
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  probe:
+    name: pmode probe (Windows XRT)
+    if: github.ref == 'refs/heads/ci/issue1199-win-probe'
+    runs-on: [self-hosted, windows, x64, npu, sweep]
+    timeout-minutes: 30
+    env:
+      PKG_RUN: "46560616535"
+      PKG_NAME: fastflowlm-windows-b6e61d1472ebca1a65470c65796be8f26505d9b4
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions
+            .github/script
+      - name: Download package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ env.PKG_NAME }}
+          run-id: ${{ env.PKG_RUN }}
+          github-token: ${{ github.token }}
+          path: package
+      - name: Prepare package
+        id: package
+        uses: ./.github/actions/install-package
+        with:
+          kind: portable
+          path: package
+      - name: Identity and xrt-smi
+        shell: powershell
+        run: |
+          Write-Host "runner $env:RUNNER_NAME  user $env:USERNAME"
+          whoami
+          whoami /groups | Select-String "Mandatory|Administrators"
+          $p = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+          Write-Host "IsInRole(Administrator) = $($p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))"
+          Get-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System |
+            Select-Object EnableLUA, ConsentPromptBehaviorAdmin, ConsentPromptBehaviorUser | Format-List
+          $exe = "C:\Windows\System32\AMD\xrt-smi.exe"
+          (Get-Item $exe).VersionInfo | Format-List FileVersion, ProductVersion
+          $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))
+          $i = $text.IndexOf("requestedExecutionLevel")
+          if ($i -ge 0) { Write-Host "manifest: $($text.Substring($i, 120))" } else { Write-Host "manifest: no requestedExecutionLevel" }
+          & $exe examine 2>&1 | Select-Object -First 25
+          & $exe examine -r platform 2>&1 | Select-String -Pattern "Power|Mode"
+
+      - name: xrt-smi configure as the runner account
+        shell: powershell
+        run: |
+          function Run-Timed($stdinPipe) {
+            $psi = New-Object Diagnostics.ProcessStartInfo
+            $psi.FileName = "cmd.exe"
+            $psi.Arguments = '/c cd "C:\Windows\System32\AMD" && .\xrt-smi.exe configure --pmode performance'
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.RedirectStandardInput = $stdinPipe
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $pr = [Diagnostics.Process]::Start($psi)
+            $out = $pr.StandardOutput.ReadToEndAsync(); $err = $pr.StandardError.ReadToEndAsync()
+            $done = $pr.WaitForExit(60000)
+            if (-not $done) { $pr.Kill(); Write-Host "TIMEOUT after 60 s (stdin pipe open: $stdinPipe)"; return }
+            Write-Host ("exit {0} in {1} ms (stdin pipe open: {2})" -f $pr.ExitCode, $sw.ElapsedMilliseconds, $stdinPipe)
+            Write-Host "stdout: $($out.Result.Trim())"; Write-Host "stderr: $($err.Result.Trim())"
+          }
+          Run-Timed $false
+          Run-Timed $true
+
+      - name: xrt-smi configure under a basic-user token
+        shell: powershell
+        run: |
+          $d = Join-Path $env:RUNNER_TEMP "i1199"; New-Item -ItemType Directory -Force $d | Out-Null
+          $log = Join-Path $d "smi.txt"; $done = Join-Path $d "smi.done"
+          Remove-Item $log, $done -ErrorAction SilentlyContinue
+          $cmd = Join-Path $d "smi.cmd"
+          Set-Content $cmd -Encoding ASCII -Value @(
+            "@echo off",
+            "whoami /groups | findstr /i `"Mandatory Administrators`" > `"$log`" 2>&1",
+            "cd /d C:\Windows\System32\AMD",
+            "echo start %time% >> `"$log`"",
+            ".\xrt-smi.exe configure --pmode performance >> `"$log`" 2>&1",
+            "echo exit %errorlevel% end %time% >> `"$log`"",
+            "echo done > `"$done`"")
+          runas /trustlevel:0x20000 "cmd /c $cmd"
+          Write-Host "runas exit $LASTEXITCODE"
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          while (-not (Test-Path $done) -and $sw.Elapsed.TotalSeconds -lt 60) { Start-Sleep -Milliseconds 200 }
+          if (Test-Path $done) { Write-Host "finished in $($sw.ElapsedMilliseconds) ms" } else { Write-Host "TIMEOUT after 60 s" }
+          if (Test-Path $log) { Get-Content $log }
+          Get-Process -Name xrt-smi -ErrorAction SilentlyContinue | Format-Table Id, StartTime
+          Get-Process -Name xrt-smi -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+
+      - name: Pull qwen3:0.6b
+        shell: powershell
+        env:
+          FLM_BIN: ${{ steps.package.outputs.flm-bin }}
+        run: |
+          if (-not $env:FLM_MODEL_PATH) { $env:FLM_MODEL_PATH = Join-Path $env:USERPROFILE ".flm" }
+          New-Item -ItemType Directory -Force $env:FLM_MODEL_PATH | Out-Null
+          & $env:FLM_BIN pull qwen3:0.6b
+          if ($LASTEXITCODE -ne 0) { throw "pull failed" }
+
+      - name: flm serve as the runner account and under a basic-user token
+        shell: powershell
+        env:
+          FLM_BIN: ${{ steps.package.outputs.flm-bin }}
+        run: |
+          if (-not $env:FLM_MODEL_PATH) { $env:FLM_MODEL_PATH = Join-Path $env:USERPROFILE ".flm" }
+          $d = Join-Path $env:RUNNER_TEMP "i1199"; New-Item -ItemType Directory -Force $d | Out-Null
+          $work = Split-Path (Split-Path $env:GITHUB_WORKSPACE)
+          function Stop-Flm {
+            Get-Process -Name flm -ErrorAction SilentlyContinue |
+              Where-Object { $_.Path -and $_.Path.StartsWith($work, [StringComparison]::OrdinalIgnoreCase) } |
+              Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep 3
+          }
+          function Wait-Port($port, $log) {
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            while ($sw.Elapsed.TotalSeconds -lt 120) {
+              try { Invoke-RestMethod "http://127.0.0.1:$port/v1/models" -TimeoutSec 2 | Out-Null
+                    Write-Host "UP after $([int]$sw.Elapsed.TotalSeconds) s"; return } catch {}
+              Start-Sleep 1
+            }
+            Write-Host "NOT UP after 120 s"
+          }
+          foreach ($mode in "runner", "basic") {
+            $port = if ($mode -eq "runner") { 52811 } else { 52812 }
+            $log = Join-Path $d "serve-$mode.txt"; Remove-Item $log -ErrorAction SilentlyContinue
+            $cmd = Join-Path $d "serve-$mode.cmd"
+            Set-Content $cmd -Encoding ASCII -Value @(
+              "@echo off",
+              "set FLM_MODEL_PATH=$env:FLM_MODEL_PATH",
+              "whoami /groups | findstr /i `"Mandatory Administrators`" > `"$log`" 2>&1",
+              "`"$env:FLM_BIN`" serve qwen3:0.6b --port $port >> `"$log`" 2>&1")
+            Write-Host "===== serve as $mode"
+            if ($mode -eq "runner") { Start-Process cmd.exe -ArgumentList "/c `"$cmd`"" -WindowStyle Hidden }
+            else { runas /trustlevel:0x20000 "cmd /c $cmd" }
+            Wait-Port $port $log
+            Get-Process -Name xrt-smi -ErrorAction SilentlyContinue | Format-Table Id, StartTime
+            Get-Process -Name consent -ErrorAction SilentlyContinue | Format-Table Id, StartTime
+            if (Test-Path $log) { Get-Content $log | Select-Object -First 40 }
+            Stop-Flm
+            Get-Process -Name xrt-smi -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Clear stale flm
+        if: always()
+        shell: powershell
+        run: |
+          $work = Split-Path (Split-Path $env:GITHUB_WORKSPACE)
+          Get-Process -Name flm -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -and $_.Path.StartsWith($work, [StringComparison]::OrdinalIgnoreCase) } |
+            Stop-Process -Force -ErrorAction SilentlyContinue
+          Get-Process -Name xrt-smi -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
