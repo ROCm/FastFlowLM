@@ -126,7 +126,7 @@ SUITE_MODELS = {
         "install": [],
         "pr": ["qwen3:0.6b", "gemma4-it:e2b"],
         "full": ["qwen3:0.6b", "qwen3:4b", "qwen3-it:4b", "gemma4-it:e2b", "qwen3.5:2b",
-                 "llama3.2:3b", "gpt-oss:20b", "lfm2.5-tk:1.2b"],
+                 "llama3.2:3b", "gpt-oss:20b", "lfm2.5-tk:1.2b", "qwen2.5-it:3b"],
     },
     "prefix_cache": {
         "install": [],

@@ -387,6 +387,8 @@ public:
     explicit Qwen2Harness(const nlohmann::ordered_json& catalog_entry) : Qwen2Harness() {
         chat_tmpl = std::make_unique<minja::chat_template>(kQwen25ChatTemplate, "", "<|im_end|>");
         extra_context = nlohmann::ordered_json::object();
+        // the fake tokenizer answers every string alike, so no marker counts as a single token
+        chat_format = chat_format_detect(kQwen25ChatTemplate, [](const std::string&) { return false; });
         configure_tools(catalog_entry);
     }
 
@@ -1092,8 +1094,18 @@ std::string InsertedPrompt(Qwen2Harness& model, lm_uniform_input_t input) {
 
 bool Has(const std::string& text, const std::string& part) { return text.find(part) != std::string::npos; }
 
-void Qwen2ShowsOfferedToolsOnTheInstructOgaPackage() {
-    Qwen2Harness model(CatalogEntry("qwen2.5-it-oga-hipep", "14b"));
+/// \brief whether tool_choice "auto" with offered tools gets a constraint
+bool OffersToolGrammar(Qwen2Harness& model) {
+    const auto tools = OfferedTools("Shelf inventory.");
+    chat_constraint_request request;
+    request.tool_choice = chat_tool_choice::AUTO;
+    request.tools = &tools;
+    return model.make_constraint(request) != nullptr;
+}
+
+void Qwen2ShowsOfferedToolsOnAMarkedPackage(const std::string& name, const std::string& size) {
+    Qwen2Harness model(CatalogEntry(name, size));
+    Require(model.tools_enabled(), "a marked package offers the tool grammar");
     const std::string prompt = InsertedPrompt(model, ChatInput(OfferedTools("Shelf inventory.")));
     Require(Has(prompt, "<tools>") && Has(prompt, "</tools>"), "the prompt must carry the template's tool section");
     for (const char* part : {"read_shelf", "Shelf inventory.", "count_boxes", "Count the boxes on a pallet.",
@@ -1224,15 +1236,40 @@ void Qwen35ThinkPreambleSkipsDiscardedForwards() {
     }
 }
 
-void Qwen2PackagesWithoutTheCatalogFlagKeepTheirPrompt() {
+/// \brief whether make_constraint refuses this tool_choice with the message of the tool-less families
+bool RefusesForcedCall(Qwen2Harness& model, chat_tool_choice choice) {
+    const auto tools = OfferedTools("Shelf inventory.");
+    chat_constraint_request request;
+    request.tool_choice = choice;
+    request.function_name = "read_shelf";
+    request.tools = &tools;
+    try {
+        model.make_constraint(request);
+    } catch (const std::invalid_argument& error) {
+        return std::string(error.what()) ==
+               "this model does not support tool calling; tool_choice must be \"auto\" or \"none\"";
+    }
+    return false;
+}
+
+void Qwen2PackageWithoutTheCatalogMarkRefusesForcedCalls() {
     Qwen2Harness instruct(CatalogEntry("qwen2.5-it-oga-hipep", "14b"));
     const std::string plain = InsertedPrompt(instruct, ChatInput(nlohmann::ordered_json::array()));
-    const std::vector<std::pair<std::string, std::string>> others = {
-        {"qwen2.5-it", "3b"}, {"qwen2.5-coder-it-oga-hipep", "14b"}};
-    for (const auto& [name, size] : others) {
-        Qwen2Harness model(CatalogEntry(name, size));
+    auto unmarked_copy = CatalogEntry("qwen2.5-it-oga-hipep", "14b");
+    unmarked_copy.erase("tools");
+    const std::vector<std::pair<std::string, nlohmann::ordered_json>> unmarked = {
+        {"qwen2.5-coder-it-oga-hipep:14b", CatalogEntry("qwen2.5-coder-it-oga-hipep", "14b")},
+        {"an entry without \"tools\"", unmarked_copy}};
+    for (const auto& [name, entry] : unmarked) {
+        Qwen2Harness model(entry);
         Require(InsertedPrompt(model, ChatInput(OfferedTools("Shelf inventory."))) == plain,
-                name + " must keep the prompt it had: no tool section");
+                name + " must keep its prompt: no tool section");
+        Require(!model.tools_enabled(), name + " is not shown the tools, so it must not offer a tool grammar");
+        Require(RefusesForcedCall(model, chat_tool_choice::REQUIRED),
+                name + " must refuse tool_choice \"required\"");
+        Require(RefusesForcedCall(model, chat_tool_choice::FUNCTION),
+                name + " must refuse a named function");
+        Require(!OffersToolGrammar(model), name + " must get no tool grammar under tool_choice \"auto\"");
     }
 }
 
@@ -1649,10 +1686,13 @@ int main() {
     run("a new image after a cached one runs alone", ANewImageAfterACachedOneRunsAlone);
     run("Qwen2 runs text on OGA", Qwen2RunsTextOnOga);
     run("Qwen2 refuses images on OGA", Qwen2RefusesImagesOnOga);
-    run("Qwen2.5 Instruct on OGA is shown the offered tools", Qwen2ShowsOfferedToolsOnTheInstructOgaPackage);
+    run("Qwen2.5 Instruct on OGA is shown the offered tools",
+        [] { Qwen2ShowsOfferedToolsOnAMarkedPackage("qwen2.5-it-oga-hipep", "14b"); });
+    run("Qwen2.5 3B on the NPU is shown the offered tools",
+        [] { Qwen2ShowsOfferedToolsOnAMarkedPackage("qwen2.5-it", "3b"); });
     run("Qwen2.5 Instruct on OGA is shown no tools when none are offered", Qwen2ShowsNoToolsWhenNoneAreOffered);
     run("a changed tool definition changes the Qwen2.5 prompt", Qwen2ChangedDefinitionChangesThePrompt);
-    run("Qwen2 packages without the catalog flag keep their prompt", Qwen2PackagesWithoutTheCatalogFlagKeepTheirPrompt);
+    run("a Qwen2 package without the catalog mark refuses forced calls", Qwen2PackageWithoutTheCatalogMarkRefusesForcedCalls);
     run("Qwen2 exact retry rewinds to the prompt-end checkpoint", Qwen2ExactRetryRewindsToPromptCheckpoint);
     run("Qwen2 chunked exact retry rewinds once", Qwen2ChunkedExactRetryRewindsOnce);
     run("Qwen2 exact retry replays honestly when engine cannot rewind", Qwen2ExactRetryReplaysHonestlyWhenEngineCannotRewind);
