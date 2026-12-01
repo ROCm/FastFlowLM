@@ -193,6 +193,17 @@ act make_act(size_t n) {
         act_pool().emplace(p->size(), p);
     });
 }
+/// \brief free the pooled activations. Their sizes follow the step's token count, so without this a server
+///        would keep one set for every prompt (or prefill chunk) length it has seen, for the life of the process.
+///        Only released buffers are in the pool: the ones still in use go back to it as usual.
+void trim_act_pool() {
+    std::multimap<size_t, act_vec*> pool;
+    {
+        std::lock_guard<std::mutex> lock(act_mutex());
+        pool.swap(act_pool());
+    }
+    for (auto& e : pool) delete e.second;
+}
 
 /// INKLING2_PROF=1: time per part of the model, printed at exit
 enum prof_part { P_MIX, P_CTRL, P_NORM, P_PROJ, P_CONV, P_ATTN, P_OPROJ, P_ROUTER, P_EXPERT, P_LMHEAD, P_X_SINK, P_X_CLIP, P_X_KVW, P_X_GATE, P_X_RES, P_X_ATTNPU, P_X_MSGMIX, P_X_FFNMIX, P_X_FFNCTRL, P_NPART };
@@ -1583,6 +1594,9 @@ void model::run(const int* ids, int n, float* logits, const u16* image_rows, int
         if (image_rows) image_rows += (size_t)std::count(ids + i, ids + i + T, image_id) * D;
     }
     release_helper();
+    // a prompt's activations are reused across its layers and steps, then freed; decode (one token) keeps its
+    // small, fixed-size set
+    if (n > 1) trim_act_pool();
 }
 
 void model::step(const int* ids, int T, float* logits, const u16* image_rows, int image_id) {
