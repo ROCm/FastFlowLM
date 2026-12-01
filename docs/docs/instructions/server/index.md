@@ -12,7 +12,7 @@ has_children: true
 
 Open PowerShell and enter:
 
-```bash
+```powershell
 flm serve llama3.2:1b
 ```
 
@@ -77,7 +77,7 @@ The default context length for each model can be found [here](https://fastflowlm
 
 To change it at launch, in PowerShell, run:
 
-```bash
+```powershell
 flm serve llama3.2:1b --ctx-len 8192
 ```
 
@@ -88,7 +88,7 @@ flm serve llama3.2:1b --ctx-len 8192
 
 Show current FLM port (default) in PowerShell:  
   
-  ```shell
+  ```powershell
   flm port
   ```
 
@@ -108,9 +108,15 @@ Set a custom port at launch:
 
 `GET /v1/flm/devices` is an FLM-specific, read-only snapshot. For example:
 
-```shell
+```powershell
+Invoke-RestMethod http://localhost:52625/v1/flm/devices | ConvertTo-Json -Depth 5
+```
+
+```bash
 curl http://localhost:52625/v1/flm/devices
 ```
+
+> In PowerShell, `curl` is an alias for `Invoke-WebRequest`, which does not take curl's `-H`, `-d` or `-F` options. Use `Invoke-RestMethod`, or call `curl.exe` explicitly (`curl.exe http://localhost:52625/v1/flm/devices`).
 
 `devices` contains a `gpu` and an `npu` entry. Each has `device`, `name` (the adapter's driver description as
 Windows reports it), `utilization_percent`
@@ -146,7 +152,7 @@ This keeps processing stable and orderly when multiple requests arrive.
 
 To change it at launch, in PowerShell, run:
   
-```shell
+```powershell
 flm serve llama3.2:1b --q-len 20
 ```
 
@@ -160,7 +166,7 @@ Set the maximum number of concurrent socket connections to control network resou
 
 To change it at launch, in PowerShell, run:
 
-```shell
+```powershell
 flm serve llama3.2:1b --socket 20
 ```
 

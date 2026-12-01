@@ -353,6 +353,18 @@
         "xclbins-Inkling2_decode_switches"
       ]
     },
+    "Inkling2/dflash2_layer": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Inkling2_dflash2_layer"
+      ]
+    },
+    "Inkling2/lm_head8": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Inkling2_lm_head8"
+      ]
+    },
     "Inkling2/lm_head": {
       "model_types": [],
       "artifacts": [
@@ -375,6 +387,18 @@
       "model_types": [],
       "artifacts": [
         "xclbins-Inkling2_switches"
+      ]
+    },
+    "Inkling2/verify_layer": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Inkling2_verify_layer"
+      ]
+    },
+    "Inkling2/verify_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Inkling2_verify_switches"
       ]
     },
     "LiquidAI/conv1d": {
@@ -546,13 +570,45 @@
         "QWEN3_5_0_8B",
         "QWEN3_5_2B",
         "QWEN3_5_4B",
+        "QWEN3_5_4B_Q4K",
         "QWEN3_5_9B"
       ],
       "artifacts": [
         "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_0_8B",
         "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_2B",
         "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_4B",
+        "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_4B_Q4K",
         "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_9B"
+      ]
+    },
+    "Qwen3_5/prefill_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen3_5_prefill_switches"
+      ]
+    },
+    "Qwen3_5/decode_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen3_5_decode_switches"
+      ]
+    },
+    "Qwen3_5/vision_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen3_5_vision_switches"
+      ]
+    },
+    "Qwen3_5/prefill_switches_acc16": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen3_5_prefill_switches_acc16"
+      ]
+    },
+    "Qwen3_5/vision_switches_acc16": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen3_5_vision_switches_acc16"
       ]
     },
     "Qwen3_5/qwen3_5_decoding": {
@@ -891,6 +947,16 @@
       ],
       "artifacts": [
         "xclbins-dequant_mm_Q4_1_bfp16_GEMMA4_E4B"
+      ]
+    },
+    "dequant_mm_bfp16_acc16_512x1024": {
+      "model_types": [
+        "TEXT",
+        "VISION"
+      ],
+      "artifacts": [
+        "xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT",
+        "xclbins-dequant_mm_bfp16_acc16_512x1024_VISION"
       ]
     },
     "dequant_mm_bfp16_rtm2_glu_512x512x512": {

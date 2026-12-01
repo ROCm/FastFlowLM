@@ -21,6 +21,8 @@
 #pragma once
 #include <immintrin.h>
 
+#include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +31,8 @@
 #include <memory>
 #include <string>
 #include <vector>
+
+#include "inkling2_pool.hpp"
 
 namespace inkling2_host {
 
@@ -319,8 +323,69 @@ extern std::function<void(int slot, const char* tag, const float* x, int n)> dec
 /// \brief one token of a loop pass input: rms_norm(control(x, message m)) * g (the NPU decode's controller step)
 void control_norm(const float* x, const float* m, const loop_ctrl& c, const float* g, float* out);
 
+/// \brief control_norm of up to NJ controllers x TB rows in one region of the verify pool (the verify's 8 rows): row k of
+///        job j: y[k] = rms_norm(control(x[k], m[k], *c)) * g, bit-identical to control_norm; each controller's weights
+///        read once. tail: more steps on the same team after the y are written (saves waking the team again)
+struct ctrl_rows {
+    static constexpr int TB = 8, NJ = 4;
+    const loop_ctrl* c;
+    const float* g;
+    const float* x[TB];
+    const float* m[TB];
+    float* y[TB];
+};
+void control_norm_rows(const ctrl_rows* jobs, int nj, int T, const std::function<void(const inkling2_pool::team&)>& tail = nullptr);
+
+/// \brief routed experts of some rows without the weights: z = down(situ(gate_up x)) for n experts, expert i on count[i]
+///        consecutive rows of x [rows][D] (z [rows][D]), on the verify pool if there is one, else the OpenMP team (the
+///        verify's host share of a visit)
+void expert_rows(const layer_weights& L, int n, const int* expert, const int* count, const float* x, float* z);
+
 /// \brief logits[VOCAB] = softcap(lm_head . x) of one final-normed token
 void lm_head(const weights& w, const float* x, float* logits);
+
+/// \brief raw (no softcap) lm_head logits of T final-normed rows x[T][D]: logits[T][VOCAB]
+void lm_head_raw(const weights& w, const float* x, int T, float* logits);
+
+/// \brief the input row of a token: rms_norm(embed[id]) * embed_norm
+void embed_token(const weights& w, int id, float* out);
+
+/// \brief the DFlash2 drafter's taps: hidden states at layer VISITS 5, 23, 41 (the input of that visit's layer, i.e. the
+///        residual stream the visit reads) and 48 (the final-normed x), counted over the 48 layer applications
+///        (layers 6-17 three times). One fp32 row [NTAP][D] per position, kept for the latest `cap` positions.
+constexpr int NTAP = 4;
+constexpr int TAP_VISIT[NTAP] = {5, 23, 41, 48};
+
+class tap_sink {
+public:
+    /// \brief keep the taps of the latest `cap` positions (0: off)
+    void resize(int cap) {
+        this->cap = cap;
+        this->rows.assign((size_t)cap * NTAP * D, 0.0f);
+        this->lo = this->hi = 0;
+        this->written_min = INT_MAX;
+    }
+    bool on() const { return this->cap > 0; }
+    /// \brief taps of position p ([NTAP][D]), valid iff lo <= p < hi
+    float* row(int p) { return this->rows.data() + (size_t)(p % this->cap) * NTAP * D; }
+    bool has(int p, int n = 1) const { return this->cap > 0 && p >= this->lo && p + n <= this->hi; }
+    /// \brief a step starts at position p0: the rows before it that are kept stay valid only if contiguous
+    void begin(int p0) {
+        if (p0 > this->hi || p0 < this->lo) this->lo = p0;   // a gap (tokens run elsewhere) or a jump back past the oldest
+        this->hi = p0;
+        this->written_min = std::min(this->written_min, p0);
+    }
+    /// \brief the step ended at position p1
+    void end(int p1) {
+        this->hi = p1;
+        this->lo = std::max(this->lo, p1 - this->cap);
+    }
+    /// \brief positions >= p are no longer valid (rollback)
+    void truncate(int p) { if (this->hi > p) this->hi = std::max(p, this->lo); }
+    int cap = 0, lo = 0, hi = 0;
+    int written_min = INT_MAX;   // the lowest position a step began at since the caller last set it to INT_MAX
+    std::vector<float> rows;
+};
 
 /// \brief the whole model on the host, one sequence
 class model {
@@ -365,6 +430,16 @@ public:
     /// \brief the convolution state of one cache slot: [NCONV - 1][CONV_CH], oldest first
     void slot_conv(int slot, float* dst) const;
     void set_slot_conv(int slot, const float* src);
+
+    /// \brief the convolution states of every slot ([NSLOT][NCONV - 1][CONV_CH] floats), for rolling back a few tokens
+    ///        (the K/V rows are positional: moving the position back is enough for them)
+    size_t conv_floats() const;
+    void save_conv(float* dst) const;
+    void load_conv(const float* src);
+
+    /// \brief record the drafter's taps of every position run from now on (not owned; null / off: no taps). Every step
+    ///        (prompt chunk or one token) writes its rows; see tap_sink
+    void set_tap_sink(tap_sink* t);
 
     /// \brief run n tokens (any n; split into steps of at most CHUNK)
     /// \param logits if not null, [VOCAB] logits of the last token

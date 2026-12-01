@@ -263,9 +263,33 @@ columns on each of the two DDR channels.
 | `GateDeltaNet_prefill.xclbin` | `xclbins-Qwen3_5_gate_delta_net_prefill_hostDeltaNetPrefill` | Peano |
 | `layer.xclbin` | `xclbins-Qwen3_5_qwen3_5_decoding_QWEN3_5_4B` | Peano |
 | `lm_head.xclbin` | `xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_4B` | Peano |
+| `lm_head_q4k.xclbin` | `xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_4B_Q4K` | Peano |
 | `mm.xclbin` | `xclbins-dequant_mm_512x512x512` | Peano |
+| `mm_acc16.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT` | Peano |
+| `mm_rtm2_glu.xclbin` | `xclbins-dequant_mm_bfp16_rtm2_glu_512x512x512` | Peano |
+| `qwen3_5.switches` | `xclbins-Qwen3_5_prefill_switches` | Peano |
+| `qwen3_5_acc16.switches` | `xclbins-Qwen3_5_prefill_switches_acc16` | Peano |
+| `qwen3_5_decode.switches` | `xclbins-Qwen3_5_decode_switches` | Peano |
+| `qwen3_5_vision.switches` | `xclbins-Qwen3_5_vision_switches` | Peano |
+| `qwen3_5_vision_acc16.switches` | `xclbins-Qwen3_5_vision_switches_acc16` | Peano |
 | `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_5_4B-VISION-ATTENTION` | Peano |
 | `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_QWEN3_5_4B-VISION-MM` | Peano |
+| `vision_mm_acc16.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_VISION` | Peano |
+
+`mm_acc16.xclbin` and `vision_mm_acc16.xclbin` are the two builds of `dequant_mm_bfp16_acc16_512x1024` (bfp16
+operands, bf16 partial sums between k slices): when they are in the folder the prompt matmuls and the vision encoder's
+linears run on them instead of `mm_rtm2_glu.xclbin` and `vision_mm.xclbin`, with `qwen3_5_acc16.switches` and
+`qwen3_5_vision_acc16.switches` in place of `qwen3_5.switches` and `qwen3_5_vision.switches` (same apps, the acc16
+matmul). `QWEN35_NO_BF16ACC=1` (prefill) and `QWEN35_VIS_NO_BF16ACC=1` (vision) turn them off.
+
+`qwen3_5.switches` is not a kernel: it packs the aie2p-launchlib control-packet switches that let the prefill's conv1d,
+gated delta net and attention run in the hardware context of `mm_rtm2_glu.xclbin` (about 0.1 ms per switch instead of
+about 2.6 ms for a second context); see `Qwen3_5/prefill_switches/README.md`. The engine uses it when it is in the
+folder and `mm_rtm2_glu.xclbin` is the mm kernel; `QWEN35_NO_SWITCH=1` turns it off. `qwen3_5_vision.switches` does
+the same for the vision encoder: its attention runs in the hardware context of `vision_mm.xclbin` (see
+`Qwen3_5/vision_switches/README.md`); `QWEN35_VISION_NO_SWITCH=1` turns it off. `qwen3_5_decode.switches` lets the
+decode's q4_k lm_head run in the hardware context of `layer.xclbin` (see `Qwen3_5/decode_switches/README.md`);
+`QWEN35_DECODE_NO_SWITCH=1` turns it off.
 
 #### `qwen3.5:9b` → `Qwen3.5-9B-NPU2`
 
@@ -910,17 +934,23 @@ Thinking Machines Inkling-2-Mini (MoE). Prefill and decode do not load one xclbi
 phase is a set of aie2p-launchlib apps, switched between by control packets, so the slots hold
 `.switches` files (`switches` and `decode_switches` build them, with the xclbin each is made for)
 next to the xclbins. `mm_rtm2_glu.xclbin` and `prefill_attn.xclbin` are the base contexts of
-the prefill matmul and attention apps; `decode.xclbin` the decode overlay. The vision tower
+the prefill matmul and attention apps; `decode.xclbin` the decode overlay. Speculative decoding (`inkling-2-dflash2:mini`, which uses this folder) adds
+`verify.xclbin`, the 8-row verify overlay, with `inkling2_verify.switches`, its warm switches with the lm_head8 window
+(`verify_switches` builds both), and `dflash2.xclbin`, the DFlash2 drafter's matrix products and context attention
+(`dflash2_layer`). The vision tower
 (`vision_mm.xclbin`, `vision_attn.xclbin`) is the Qwen3-VL-4B one (same 1,024 width, 16 x 64 heads):
 no kernel is built for it.
 
 | Kernels | Artifacts | Compiler |
 |---|---|---|
 | `decode.xclbin` | `xclbins-Inkling2_decode_switches` | Peano |
+| `dflash2.xclbin` | `xclbins-Inkling2_dflash2_layer` | Peano |
 | `inkling2.switches` | `xclbins-Inkling2_switches` | Peano |
 | `inkling2_decode.switches` | `xclbins-Inkling2_decode_switches` | Peano |
+| `inkling2_verify.switches` | `xclbins-Inkling2_verify_switches` | Peano |
 | `mm_rtm2_glu.xclbin` | `xclbins-Inkling2_prefill_moe` | Peano |
 | `prefill_attn.xclbin` | `xclbins-Inkling2_prefill_attention` | Peano |
+| `verify.xclbin` | `xclbins-Inkling2_verify_switches` | Peano |
 | `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_4B-VISION-ATTENTION` | Peano |
 | `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_QWEN3_4B-VISION-MM` | Peano |
 

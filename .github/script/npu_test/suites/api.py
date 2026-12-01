@@ -84,7 +84,7 @@ def test_model(ctx, server, model: str, run_all: Path, usage: Path) -> None:
     with ctx.case(NAME, "openai_api_test", model, server) as case:
         parser = RunAllParser(ctx, model, server)
         out = run_script(ctx, run_all, common + always_thinks, model, RUN_ALL_TIMEOUT,
-                         on_line=parser.feed)
+                         on_line=parser.feed, server_log=server.log_path)
         case.data.update(out.data())
         parser.flush()
         # Before the output checks: after a crash, they would only blame run_all.py.
@@ -128,7 +128,7 @@ class ScriptOutput:
 
 
 def run_script(ctx, script: Path, args: list[str], model: str, timeout: float,
-               on_line=None) -> ScriptOutput:
+               on_line=None, *, server_log: Path | None = None) -> ScriptOutput:
     """Runs one test script to completion or timeout, keeping its output.
 
     on_line sees each line as it comes and may return a reason to stop the
@@ -139,6 +139,8 @@ def run_script(ctx, script: Path, args: list[str], model: str, timeout: float,
     out = ScriptOutput(script, ctx.out_dir / f"api-{script.stem}-{safe}.log")
     env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8",
                PYTHONDONTWRITEBYTECODE="1")
+    if server_log is not None:
+        env["FLM_TEST_MESSAGES_SERVER_LOG"] = str(server_log.resolve())
     # The catalog the package under test ships (beside flm in the Linux portable tarball
     # and the Windows zip): the test jobs check out only src/test, not src/model_list.json.
     # Absolute: the script runs in its own directory.

@@ -23,7 +23,7 @@ void Qwen2::load_model(std::string model_path, json model_info, int default_cont
     config.temperature = 0.6;
     config.top_p = 0.95;
     config.top_k = 10;
-    config.freq_penalty = 1.1;
+    config.freq_penalty = 0.0f;
     this->set_sampler(config);
     for (size_t i = 0; i < PROFILER_TYPE_NUM; i++) {
         this->profiler_list[i].reset();
@@ -43,16 +43,16 @@ void Qwen2::setup_tokenizer(std::string model_path) {
 void Qwen2::configure_tools(const json& model_info) {
     // the catalog's one field for "is shown the tools" (model_list::capabilities reads the same)
     const auto shown = model_info.find("tools");
-    this->tools_in_prompt = shown != model_info.end() && shown->is_boolean() && shown->get<bool>();
+    this->enable_tool = shown != model_info.end() && shown->is_boolean() && shown->get<bool>();
 }
 
 std::string Qwen2::apply_chat_template(nlohmann::ordered_json& messages, nlohmann::ordered_json tools, bool continue_final_message) {
     minja::chat_template_inputs inputs;
     inputs.messages = messages;
     inputs.extra_context = this->extra_context;
-    // The grammar offers a call to any tool of the request; a model that is not shown
-    // their definitions can only guess when to call and with what.
-    if (!tools.empty() && this->tools_in_prompt)
+    // Only a package whose template is known to render the tools is shown them; for the
+    // others make_constraint offers no tool grammar (tools_enabled()).
+    if (!tools.empty() && this->tools_enabled())
         inputs.tools = tools;
     return this->_render_chat_template(inputs, continue_final_message);
 }

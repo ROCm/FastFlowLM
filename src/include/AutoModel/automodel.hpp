@@ -76,6 +76,7 @@ struct chat_token_logprob {
 };
 
 struct chat_meta_info_t {
+    int thinking_budget = 0;  ///< Per turn; zero means no manual reasoning-token limit.
 	int max_prefill_len;
     int prompt_tokens;        // whole prompt, cached prefix included
     int cached_prompt_tokens; // subset of prompt_tokens served from the KV cache
@@ -271,6 +272,9 @@ protected:
 	bool _shared_is_same_model(const std::string& model_path, const json& model_info) const;
 	void _shared_initialize_legacy_npu(bool enable_preemption);
 	nlohmann::json _shared_setup_tokenizer(std::string model_path);
+	/// \brief tokenizer_config.json's bos_token_id, or the tokenizer's id of bos_token when the two disagree (with a warning)
+	/// \note The tokenizer must be set up; the config must name a bos_token and state an integer bos_token_id
+	int _checked_bos_token_id(const nlohmann::json& tokenizer_config);
 	/// \brief Detect chat_format from the template; the tokenizer and bos id must be set up
 	void _detect_chat_format(const std::string& template_src);
 
@@ -511,6 +515,7 @@ public:
 	virtual std::string backend_id() const noexcept {
 		return backend_ ? backend_->id() : std::string();
 	}
+	virtual bool supports_manual_thinking_budget() const { return false; }
 
 	/// \brief Get the current context length
 	/// \return the current context length
@@ -611,6 +616,8 @@ public:
 	/// \brief Set the frequency penalty
 	/// \param frequency_penalty the frequency penalty
 	void set_frequency_penalty(float frequency_penalty);
+	/// Set either signed additive penalty without changing the other model default.
+	void set_additive_penalties(std::optional<float> presence, std::optional<float> frequency);
 
 	/// \brief Set the penalty window
 	/// \param penalty_window how many generated tokens the penalties look at:
@@ -754,7 +761,7 @@ public:
 		return true;
 	}
 	/// \brief Whether the chat template is shown the request's tools
-	/// \note Models too small for tool calling leave them out of the prompt
+	/// \note A model that is not shown them gets no tool grammar and refuses a forced call
 	virtual bool tools_enabled() const {
 		return true;
 	}

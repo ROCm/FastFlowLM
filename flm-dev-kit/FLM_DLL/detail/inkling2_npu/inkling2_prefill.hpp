@@ -64,6 +64,12 @@ public:
     };
     dev_layer device_layer(int il) { return {&this->layers[il].w, this->layers[il].o, this->layers[il].gate_up, this->layers[il].down}; }
 
+    /// \brief one small o-projection run per layer, each taking its layer's weight buffer as a run argument (the caller
+    ///        holds inkling2_array_lock when switched()). The NPU decode and verify read these buffers by device address
+    ///        only; on Windows a buffer that no run took for a while can lose its device mapping (those reads then give
+    ///        NaN), and a run that takes it restores the mapping. Returns the layers done.
+    int rebind_weights();
+
 private:
     struct layer_buf {
         buffer<uint8_t> w;

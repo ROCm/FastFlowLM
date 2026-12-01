@@ -38,6 +38,12 @@ private:
     /// \return false if it cannot be decoded
     bool load_image(const std::string& source, bool base64, image_data_t& out);
 
+    /// \brief generate() when the engine speculates (inkling-2-dflash2: the DFlash2 drafter is loaded): each step
+    ///        drafts 7 tokens, verifies the block of 8 in one pass and commits the agreeing prefix plus one token.
+    ///        The tokens and stops are those of _shared_generate (sampled requests by speculative sampling).
+    std::string _speculative_generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os,
+                                      std::function<bool()> is_cancelled);
+
 public:
     Inkling2(flm_rt::device* npu_device_inst);
 
@@ -46,6 +52,10 @@ public:
     std::string generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled = [] { return false; }) override;
     std::string generate_with_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& input, int length_limit, std::ostream& os = std::cout) override;
     std::string apply_chat_template(nlohmann::ordered_json& messages, nlohmann::ordered_json tools = nlohmann::ordered_json::object(), bool continue_final_message = false) override;
+    /// \brief the shared profile, plus the speculation phase breakdown when the drafter ran
+    std::string show_profile() override;
+    /// \brief the session boundary: also zeroes the engine's speculation counters
+    void clear_context() override;
     bool supports_continue_final_message() const override {
         return true;
     }

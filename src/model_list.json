@@ -145,6 +145,44 @@
                 "footprint": 20.0
             }
         },
+        "inkling-2-dflash2": {
+            "mini": {
+                "supported_platforms": ["aie2p"],
+                "name": "Inkling-2-Mini-DFlash2-NPU2",
+                "base_model": "inkling-2:mini",
+                "xclbin_folder": "Inkling-2-Mini-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/Inkling-2-Mini-DFlash2-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Inkling-2-Mini-DFlash2-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/Inkling-2-Mini-DFlash2-NPU2",
+                "size": 452816069,
+                "flm_min_version": "1.0.15",
+                "files": [
+                    "config.json",
+                    "dflash_weight.q4nx",
+                    "draft_vocab.txt"
+                ],
+                "vlm": true,
+                "asr": false,
+                "tools": true,
+                "default_context_length": 65536,
+                "max_prefill_len": 4096,
+                "details": {
+                    "format": "NPU2",
+                    "family": "inkling-2-dflash2",
+                    "think": true,
+                    "think_toggleable": true,
+                    "parameter_size": "26B-A3B+0.4B",
+                    "quantization_level": "Q4_K"
+                },
+                "label": [
+                    "vision",
+                    "reasoning",
+                    "tool-calling",
+                    "speculative"
+                ],
+                "footprint": 20.7
+            }
+        },
         "r2t2": {
             "1.7b": {
                 "supported_platforms": ["aie2p"],
@@ -2047,6 +2085,8 @@
         },
         "qwen2.5-it": {
             "3b": {
+                "tools": true,
+                "label": ["tool-calling"],
                 "supported_platforms": ["aie2p"],
                 "name": "Qwen2.5-3B-Instruct-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/Qwen2.5-3B-Instruct-NPU2/resolve/main",
@@ -2822,10 +2862,10 @@
             "33b-a3b": {
                 "name": "Laguna-XS-2.1_gpuep_1.0_gpu_128",
                 "positional_tool_results": true,
-                "url": "https://huggingface.co/amd/Laguna-XS-2.1_gpuep_1.0_gpu_128/resolve/ad83e0041d8af1b93ad5de1d88e8f8d34a978ed3",
-                "file_url": "https://huggingface.co/api/models/amd/Laguna-XS-2.1_gpuep_1.0_gpu_128/tree/ad83e0041d8af1b93ad5de1d88e8f8d34a978ed3",
-                "size": 18150008789,
-                "default_context_length": 2048,
+                "url": "https://huggingface.co/amd/Laguna-XS-2.1_gpuep_1.0_gpu_128/resolve/86e00ce61dfe88e0f8eb40b2765ee6ef9923c328",
+                "file_url": "https://huggingface.co/api/models/amd/Laguna-XS-2.1_gpuep_1.0_gpu_128/tree/86e00ce61dfe88e0f8eb40b2765ee6ef9923c328",
+                "size": 17730089381,
+                "default_context_length": 32768,
                 "max_prefill_len": 4096,
                 "details": {
                     "family": "laguna",
@@ -2841,7 +2881,6 @@
                     "chat_template.jinja",
                     "config.json",
                     "genai_config.json",
-                    "lm_head.onnx.data",
                     "model.onnx",
                     "model.onnx.data",
                     "tokenizer.json",
@@ -2861,10 +2900,10 @@
             "118b-a8b": {
                 "name": "Laguna-S-2.1_gpuep_1.0_gpu_128",
                 "positional_tool_results": true,
-                "url": "https://huggingface.co/amd/Laguna-S-2.1_gpuep_1.0_gpu_128/resolve/43d688ac7758e710997e55f354170672a7e1f184",
-                "file_url": "https://huggingface.co/api/models/amd/Laguna-S-2.1_gpuep_1.0_gpu_128/tree/43d688ac7758e710997e55f354170672a7e1f184",
-                "size": 62246872480,
-                "default_context_length": 2048,
+                "url": "https://huggingface.co/amd/Laguna-S-2.1_gpuep_1.0_gpu_128/resolve/da5d9f50e6c93e560967d57cf850b694b5fce6d3",
+                "file_url": "https://huggingface.co/api/models/amd/Laguna-S-2.1_gpuep_1.0_gpu_128/tree/da5d9f50e6c93e560967d57cf850b694b5fce6d3",
+                "size": 61616799481,
+                "default_context_length": 32768,
                 "max_prefill_len": 4096,
                 "details": {
                     "family": "laguna",
@@ -2880,7 +2919,6 @@
                     "chat_template.jinja",
                     "config.json",
                     "genai_config.json",
-                    "lm_head.onnx.data",
                     "model.onnx",
                     "model.onnx.data",
                     "tokenizer.json",
