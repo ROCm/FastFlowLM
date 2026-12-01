@@ -154,6 +154,12 @@ class Machine(unittest.TestCase):
         self.assertEqual(machine.kind_from("NPU Strix"), "strix")
         self.assertEqual(machine.kind_from("NPU Strix Halo"), "strix-halo")
         self.assertEqual(machine.kind_from("NPU Krackan"), "krackan")
+        self.assertEqual(machine.kind_from("NPU Krackan 1"), "krackan")
+        # Older or in-kernel amdxdna names the generation: the same kinds.
+        self.assertEqual(machine.kind_from("RyzenAI-npu4"), "strix")
+        self.assertEqual(machine.kind_from("RyzenAI-npu5"), "strix-halo")
+        self.assertEqual(machine.kind_from("RyzenAI-npu6"), "krackan")
+        self.assertEqual(machine.kind_from("RyzenAI-npu1"), "ryzenai-npu1")
         self.assertEqual(machine.kind_from("", "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"), "strix-halo")
         self.assertEqual(machine.kind_from("", "AMD Ryzen AI 9 HX 370 w/ Radeon 890M"), "strix")
         self.assertEqual(machine.kind_from("", "AMD Ryzen AI 7 350 w/ Radeon 860M"), "krackan")
