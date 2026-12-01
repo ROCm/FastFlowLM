@@ -934,17 +934,23 @@ Thinking Machines Inkling-2-Mini (MoE). Prefill and decode do not load one xclbi
 phase is a set of aie2p-launchlib apps, switched between by control packets, so the slots hold
 `.switches` files (`switches` and `decode_switches` build them, with the xclbin each is made for)
 next to the xclbins. `mm_rtm2_glu.xclbin` and `prefill_attn.xclbin` are the base contexts of
-the prefill matmul and attention apps; `decode.xclbin` the decode overlay. The vision tower
+the prefill matmul and attention apps; `decode.xclbin` the decode overlay. Speculative decoding (`inkling-2-dflash2:mini`, which uses this folder) adds
+`verify.xclbin`, the 8-row verify overlay, with `inkling2_verify.switches`, its warm switches with the lm_head8 window
+(`verify_switches` builds both), and `dflash2.xclbin`, the DFlash2 drafter's matrix products and context attention
+(`dflash2_layer`). The vision tower
 (`vision_mm.xclbin`, `vision_attn.xclbin`) is the Qwen3-VL-4B one (same 1,024 width, 16 x 64 heads):
 no kernel is built for it.
 
 | Kernels | Artifacts | Compiler |
 |---|---|---|
 | `decode.xclbin` | `xclbins-Inkling2_decode_switches` | Peano |
+| `dflash2.xclbin` | `xclbins-Inkling2_dflash2_layer` | Peano |
 | `inkling2.switches` | `xclbins-Inkling2_switches` | Peano |
 | `inkling2_decode.switches` | `xclbins-Inkling2_decode_switches` | Peano |
+| `inkling2_verify.switches` | `xclbins-Inkling2_verify_switches` | Peano |
 | `mm_rtm2_glu.xclbin` | `xclbins-Inkling2_prefill_moe` | Peano |
 | `prefill_attn.xclbin` | `xclbins-Inkling2_prefill_attention` | Peano |
+| `verify.xclbin` | `xclbins-Inkling2_verify_switches` | Peano |
 | `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_4B-VISION-ATTENTION` | Peano |
 | `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_QWEN3_4B-VISION-MM` | Peano |
 

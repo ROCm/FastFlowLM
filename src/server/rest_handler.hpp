@@ -106,6 +106,9 @@ public:
                                       std::function<void(const json&)> send_response,
                                       StreamResponseCallback send_streaming_response,
                                       std::shared_ptr<CancellationToken> cancellation_token = nullptr);
+    void handle_anthropic_messages(const json& request, std::function<void(const json&)> send_response,
+                                   StreamResponseCallback send_streaming_response,
+                                   std::shared_ptr<CancellationToken> cancellation_token);
     void handle_openai_responses(const json& request, std::function<void(const json&)> send_response,
                                 StreamResponseCallback send_streaming_response,
                                 std::shared_ptr<CancellationToken> cancellation_token);
@@ -139,7 +142,8 @@ private:
     /// \brief Run one chat turn, whatever protocol asked for it, and report it to the sink
     void run_chat_turn(const json& request, chat_sink& sink,
                        std::shared_ptr<CancellationToken> cancellation_token, bool discard_failed_stream_tail,
-                       const std::string& effort_param = "reasoning_effort");
+                       const std::string& effort_param = "reasoning_effort", int thinking_budget = 0,
+                       bool use_source_paths = false);
 
 
     flm_rt::device* npu_device_inst;

@@ -65,6 +65,7 @@ int main(int argc, char** argv) {
     std::vector<float> logits(VOCAB_PAD);
     m.run(ids.data(), (int)ids.size(), logits.data());
     int tok = (int)(std::max_element(logits.begin(), logits.begin() + VOCAB) - logits.begin());
+    if (const char* ft = getenv("INKLING2_PROBE_TOK")) tok = atoi(ft);   // decode this token instead of the host's greedy one
     printf("prompt %zu tokens, next %d\n", ids.size(), tok);
 
     std::vector<inkling2_fused::layer_src> src;
@@ -277,6 +278,32 @@ int main(int argc, char** argv) {
                         if (std::find(s->begin(), s->begin() + TOPK, (float)ti[a]) == s->begin() + TOPK) printf(" [npu %d w %.4f]", ti[a], tw[a]);
                     for (int b = 0; b < TOPK; b++)
                         if (std::find(ti, ti + TOPK, (int)(*s)[b]) == ti + TOPK) printf(" [host %d w %.4f]", (int)(*s)[b], (*s)[TOPK + b]);
+                    // the selection keys (sigmoid(router x) + bias) on the host's and the NPU's router input: the host's
+                    // 8th - 9th margin and the swapped experts' keys
+                    const auto* xh = ref(I.slot, "xf");
+                    if (xh) {
+                        const layer_weights& L = m.w().layer[I.il];
+                        std::vector<double> kh(NE), kn(NE);
+                        for (int e = 0; e < NE; e++) {
+                            double dh = 0, dn = 0;
+                            for (int c = 0; c < D; c++) {
+                                dh += (double)L.router[(size_t)e * D + c] * (*xh)[c];
+                                dn += (double)L.router[(size_t)e * D + c] * (bf(Bp(F.E_HDR + 128)[c]) + bf(Bp(F.E_HDR + 128)[D + c]));
+                            }
+                            kh[e] = 1 / (1 + std::exp(-dh)) + L.expert_bias[e];
+                            kn[e] = 1 / (1 + std::exp(-dn)) + L.expert_bias[e];
+                        }
+                        std::vector<double> sh = kh;
+                        std::sort(sh.begin(), sh.end(), std::greater<double>());
+                        printf(" {host key8-key9 %.2e", sh[TOPK - 1] - sh[TOPK]);
+                        for (int a = 0; a < TOPK; a++)
+                            if (std::find(s->begin(), s->begin() + TOPK, (float)ti[a]) == s->begin() + TOPK)
+                                printf("; npu %d key h %.5f n %.5f", ti[a], kh[ti[a]], kn[ti[a]]);
+                        for (int b = 0; b < TOPK; b++)
+                            if (std::find(ti, ti + TOPK, (int)(*s)[b]) == ti + TOPK)
+                                printf("; host %d key h %.5f n %.5f", (int)(*s)[b], kh[(int)(*s)[b]], kn[(int)(*s)[b]]);
+                        printf("}");
+                    }
                 }
                 ok &= same >= 7;
             }
