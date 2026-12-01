@@ -236,6 +236,12 @@ chat_constraint_request tools_request(chat_tool_choice choice = chat_tool_choice
 void test_qwen_xml_grammar_takes_template_calls() {
     std::printf("qwen_xml grammar takes every call the template renders\n");
     grammar_fixture grammar;
+    auto forced_request=tools_request(chat_tool_choice::REQUIRED);
+    forced_request.allow_reasoning=true;
+    auto constrained=grammar.constraint(forced_request);
+    CHECK(!constrained->failed());
+    constrained->accept_forced('!'); // neither a reasoning nor a required tool opener
+    CHECK(constrained->failed());
     const std::vector<std::pair<const char*, json>> calls = {
         {"no arguments", json::array({call("ping", json::object())})},
         {"no parameters schema", json::array({call("now", json::object())})},
@@ -635,6 +641,79 @@ void test_no_tools_after_tool_turns() {
     chat_constraint_request plain_request;
     chat_constraint_request_from_openai(plain, no_tools, plain_request, error);
     CHECK(chat_make_constraint(QWEN_XML, plain_request, vocab, never) == nullptr);
+}
+
+void test_openrouter_reasoning() {
+    auto check = [](json req, const char* level, const char* path, bool valid = true) {
+        const auto before = req;
+        std::string param, error;
+        CHECK(normalize_chat_reasoning(req, param, error) == valid);
+        CHECK_EQ(param, path);
+        if (valid && level) {
+            auto expected = before;
+            expected["reasoning_effort"] = level;
+            CHECK(req == expected);
+            const json tools = json::array();
+            chat_constraint_request constraint;
+            CHECK(chat_constraint_request_from_openai(req, tools, constraint, error));
+            CHECK(constraint.allow_reasoning == (std::string(level) != "none"));
+        } else {
+            CHECK(req == before);
+        }
+        CHECK(valid == error.empty());
+    };
+    for (const char* level : {"none", "minimal", "low", "medium", "high", "xhigh", "max"}) {
+        check({{"reasoning", {{"effort", level}}}}, level, "reasoning.effort");
+        check({{"reasoning", {{"effort", level}}}, {"reasoning_effort", level}}, level, "reasoning.effort");
+    }
+    check({{"reasoning", {{"enabled", true}}}}, "medium", "reasoning.enabled");
+    check({{"reasoning", {{"enabled", false}}}}, "none", "reasoning.enabled");
+    check({{"reasoning", {{"enabled", true}}}, {"reasoning_effort", "high"}}, "high", "reasoning.enabled");
+    check({{"reasoning", {{"effort", "low"}, {"enabled", true}}}, {"think", true}}, "low", "reasoning.effort");
+    for (auto no_op : {json(nullptr), json::object(), json{{"effort", nullptr}, {"enabled", nullptr},
+                                                            {"max_tokens", nullptr}, {"exclude", nullptr}}}) {
+        check({{"reasoning", no_op}, {"reasoning_effort", "no_think"}}, nullptr, "reasoning_effort");
+    }
+    check({{"reasoning_effort", "0.5"}}, nullptr, "reasoning_effort");
+    check({{"reasoning", false}}, nullptr, "reasoning", false);
+    for (auto bad : {json("0.5"), json("no_think"), json("HIGH"), json(3)}) {
+        check({{"reasoning", {{"effort", bad}}}}, nullptr, "reasoning.effort", false);
+    }
+    check({{"reasoning", {{"effort", "xhigh"}}}, {"reasoning_effort", "max"}}, nullptr, "reasoning.effort", false);
+    check({{"reasoning", {{"enabled", true}}}, {"reasoning_effort", "0.5"}}, nullptr, "reasoning_effort", false);
+    check({{"reasoning", {{"effort", "none"}, {"enabled", true}}}}, nullptr, "reasoning.enabled", false);
+    check({{"reasoning", {{"enabled", "false"}}}}, nullptr, "reasoning.enabled", false);
+    check({{"reasoning", {{"exclude", false}, {"summary", "concise"}}}, {"reasoning_effort", "no_think"}},
+          nullptr, "reasoning_effort");
+    check({{"reasoning", {{"effort", "low"}, {"exclude", false}, {"future_option", 1}}}},
+          "low", "reasoning.effort");
+    for (auto bad : {json(true), json("false")}) {
+        check({{"reasoning", {{"exclude", bad}}}}, nullptr, "reasoning.exclude", false);
+    }
+    check({{"reasoning", {{"max_tokens", 1}}}, {"max_tokens", 64}}, "medium", "reasoning.max_tokens");
+    check({{"reasoning", {{"max_tokens", json::number_unsigned_t{1} << 63}}}}, "medium", "reasoning.max_tokens");
+    check({{"reasoning", {{"max_tokens", 16}, {"enabled", true}}}}, "medium", "reasoning.enabled");
+    check({{"reasoning", {{"max_tokens", 16}, {"enabled", false}}}}, "none", "reasoning.enabled");
+    for (bool value : {false, true}) {
+        check({{"reasoning", {{"max_tokens", 16}}}, {"think", value}}, nullptr, "reasoning_effort");
+        check({{"reasoning", {{"max_tokens", 16}}}, {"chat_template_kwargs", {{"enable_thinking", value}}}},
+              nullptr, "reasoning_effort");
+    }
+    check({{"reasoning", {{"max_tokens", 16}, {"enabled", true}}}, {"think", false}},
+          nullptr, "reasoning.enabled", false);
+    check({{"reasoning", {{"max_tokens", 16}, {"effort", "none"}}}}, nullptr, "reasoning.max_tokens", false);
+    check({{"reasoning", {{"max_tokens", 16}}}, {"reasoning_effort", "high"}}, nullptr, "reasoning.max_tokens", false);
+    for (auto bad : {json(0), json(-1), json(4.0), json("4"), json(true)}) {
+        check({{"reasoning", {{"max_tokens", bad}}}}, nullptr, "reasoning.max_tokens", false);
+    }
+    check({{"reasoning", {{"max_tokens", 16}}}, {"chat_template_kwargs", {{"enable_thinking", "false"}}}},
+          "medium", "reasoning.max_tokens");
+    check({{"reasoning", {{"max_tokens", 16}}}, {"chat_template_kwargs", {{"enable_thinking", "false"}}},
+           {"think", false}}, nullptr, "reasoning_effort");
+    check({{"reasoning", {{"enabled", true}}}, {"think", false}}, nullptr, "reasoning.enabled", false);
+    check({{"reasoning", {{"effort", "none"}}}, {"chat_template_kwargs", {{"enable_thinking", true}}}},
+          nullptr, "reasoning.effort", false);
+    check({{"reasoning", {{"enabled", true}}}, {"think", 1}}, nullptr, "think", false);
 }
 
 void test_reasoning_effort_levels() {
@@ -1612,6 +1691,7 @@ int main() {
     test_continued_call();
     test_no_tools_after_tool_turns();
     test_reasoning_effort_levels();
+    test_openrouter_reasoning();
     test_model_reasoning_effort_levels();
     test_thinking_switch_in_chat_template_kwargs();
     test_gemma4_nullable_types();

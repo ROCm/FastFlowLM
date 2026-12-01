@@ -9,6 +9,9 @@
 # packets), packed into one file, qwen3_5.switches.
 #
 #   build.sh <out dir>        out/: qwen3_5.switches, qwen3_5_switches_base.xclbin (the mm build's xclbin)
+#   build.sh <out dir> acc16  the same with the matmul of dequant_mm_bfp16_acc16_512x1024 (MODEL_TYPE TEXT), for the
+#                             engine's mm_acc16.xclbin: qwen3_5_acc16.switches, qwen3_5_acc16_switches_base.xclbin
+#                             (unit ../prefill_switches_acc16)
 #
 # Each app is built from a copy of its unit (the unit's `make kernel`, its iron/ design with the unit's IRON_ARGS,
 # aiecc with the unit's bitstream.mk flags) plus --aie-generate-txn, so the units' own build trees are left alone; the
@@ -19,8 +22,15 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 X=$(cd "$HERE/../.." && pwd)
 LL=$(cd "$X/../aie2p-launchlib/launchlib" && pwd)
 OUT=$(mkdir -p "$1" && cd "$1" && pwd)
-WORK=$HERE/build/work
+VARIANT=${2:-}
+# beside the output, so the two variants' units build apart
+WORK=$(dirname "$OUT")/work
 FLAGS="--aie-generate-cdo --no-compile-host --no-xchesscc --no-xbridge"
+case "$VARIANT" in
+    "")    MM_UNIT=dequant_mm_bfp16_rtm2_glu_512x512x512; MM_VARS=""; MM_ARGS=(); NAME=qwen3_5 ;;
+    acc16) MM_UNIT=dequant_mm_bfp16_acc16_512x1024; MM_VARS=MODEL_TYPE=TEXT; MM_ARGS=(TEXT); NAME=qwen3_5_acc16 ;;
+    *)     echo "unknown variant $VARIANT" >&2; exit 1 ;;
+esac
 
 # build_one APP UNIT IRON_SCRIPT EXTRA_AIECC_FLAGS MAKE_VARS [IRON_ARGS...]
 build_one() {
@@ -41,7 +51,9 @@ build_one() {
 }
 
 rm -rf "$WORK" && mkdir -p "$WORK"
-build_one mm   dequant_mm_bfp16_rtm2_glu_512x512x512 dequant_mm_aie.py "--alloc-scheme=basic-sequential" ""
+build_one mm   $MM_UNIT dequant_mm_aie.py "--alloc-scheme=basic-sequential" "$MM_VARS" ${MM_ARGS[@]+"${MM_ARGS[@]}"}
+# the engine writes the acc16 matmul's RTPs at fixed addresses (the unit's own bitstream rule checks the same)
+if [ "$VARIANT" = acc16 ]; then python3 "$X/$MM_UNIT/check_rtp.py" "$WORK/mm"; fi
 build_one conv Qwen3_5/conv1d_prefill conv_aie.py "" ""
 # The delta net twice: gdn with the chunked core (GDN_CHUNK_MODE=1, kernel/gdn_chunked.h), gdn0 with the per-token
 # recurrence (the standalone GateDeltaNet_prefill.xclbin's), for QWEN35_GDN_RECURRENT=1. Same buffers and DMA.
@@ -57,8 +69,8 @@ python3 "$LL/tools/make_package.py" -o "$WORK/pkg" mm="$WORK/mm" conv="$WORK/con
 # The switch generator needs no NPU and no XRT. Only the switches the engine takes (qwen3_5vl_launch.hpp names).
 ${CXX:-g++} -std=c++20 -O2 -Wall -I "$LL/include" -I "$X/../FLM_DLL/include" "$HERE/switch_files.cpp" -o "$WORK/switch_files"
 "$WORK/switch_files" --package "$WORK/pkg" --out "$OUT" --apps mm,conv,gdn,gdn0,attn \
-    --pairs mm:conv,conv:gdn,gdn:mm,mm:attn,attn:mm,conv:gdn0,gdn0:mm
+    --pairs mm:conv,conv:gdn,gdn:mm,mm:attn,attn:mm,conv:gdn0,gdn0:mm --file "$NAME.switches"
 
 # The base xclbin the switches were built against (the engine's mm context is this unit's xclbin).
-cp "$WORK/mm/mm.xclbin" "$OUT/qwen3_5_switches_base.xclbin"
+cp "$WORK/mm/mm.xclbin" "$OUT/${NAME}_switches_base.xclbin"
 ls -l "$OUT"

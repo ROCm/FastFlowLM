@@ -79,36 +79,36 @@ Prefill time-to-first-token (TTFT) for Qwen3.5-4B on NPU (FastFlowLM) with diffe
 
 ### **Test System 2: Qwen3.5-4B from v1.0.15**
 
-AMD Ryzen™ AI MAX+ PRO 395 (Strix Halo) with 128 GB DRAM, Linux, FLM's default NPU power mode (Performance). Before is the build just before these changes (same as v1.0.14 for this model); both columns were measured on this machine, the same day, in the same way.
+AMD Ryzen™ AI MAX+ 395 (Strix Halo) with 64 GB of system memory, Linux, FLM's default NPU power mode (Performance). Before is the v1.0.14 release package; both columns were measured on this machine, in the same run, in the same way.
 
-From v1.0.15, Qwen3.5-4B runs its prefill matrix multiplications on the bfp16 NPU kernel (up/gate and GLU in one dispatch), the gated delta rule in chunks, and the short convolution, delta rule and attention inside the matrix-multiplication hardware context (control-packet switches instead of context switches). The vision tower runs its attention and patch embedding the same way. Decoding uses a 4-bit (q4_k) output projection (about half the bytes of the 8-bit one), runs it inside the decoder layers' hardware context, and overlaps the layer weight transfers.
+From v1.0.15, Qwen3.5-4B runs its prefill matrix multiplications on the bfp16 NPU kernel (up/gate and GLU in one dispatch), the gated delta rule in chunks, and the short convolution, delta rule and attention inside the matrix-multiplication hardware context (control-packet switches instead of context switches). The vision tower runs its attention and patch embedding the same way. The prefill and vision-tower matrix multiplications keep each output block's running sum in bf16 between k slices (the multiply-accumulate itself stays fp32), which gives them up to about twice the throughput (up to ~30 TOPS on the prefill projections). Decoding uses a 4-bit (q4_k) output projection (about half the bytes of the 8-bit one), runs it inside the decoder layers' hardware context, and overlaps the layer weight transfers.
 
 **Decoding Speed (TPS, starting @ different context lengths)**
 
 | **Qwen3.5-4B** | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
 |----------------|--------:|--------:|--------:|--------:|---------:|---------:|
-| Before (v1.0.14) | 15.05 | 14.76 | 14.25 | 13.30 | 11.75 | 9.53 |
-| v1.0.15 | 18.78 | 18.34 | 17.56 | 16.13 | 13.89 | 10.88 |
-| Speed-up | 1.25× | 1.24× | 1.23× | 1.21× | 1.18× | 1.14× |
+| Before (v1.0.14) | 15.17 | 14.91 | 14.35 | 13.37 | 11.79 | 9.56 |
+| v1.0.15 | 18.81 | 18.38 | 17.59 | 16.12 | 13.93 | 10.89 |
+| Speed-up | 1.24× | 1.23× | 1.23× | 1.21× | 1.18× | 1.14× |
 
 **Prefill Speed (TPS, with different prompt lengths)**
 
 | **Qwen3.5-4B** | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
 |----------------|--------:|--------:|--------:|--------:|---------:|---------:|
-| Before (v1.0.14) | 540.39 | 595.43 | 629.93 | 635.57 | 621.47 | 568.45 |
-| v1.0.15 | 1135.99 | 1132.43 | 1137.72 | 1100.0 | 1026.51 | 873.52 |
-| Speed-up | 2.10× | 1.90× | 1.81× | 1.73× | 1.65× | 1.54× |
+| Before (v1.0.14) | 541.81 | 596.31 | 632.61 | 638.93 | 625.82 | 568.74 |
+| v1.0.15 | 1547.27 | 1582.53 | 1533.24 | 1455.11 | 1325.98 | 1066.61 |
+| Speed-up | 2.86× | 2.65× | 2.42× | 2.28× | 2.12× | 1.88× |
 
-A 1k-token prompt now answers in 0.88 s instead of 1.82 s.
+A 1k-token prompt now answers in 0.65 s instead of 1.82 s.
 
 **Prefill TTFT with Image Input (Seconds)**
 
 | **Qwen3.5-4B** | 720p (1280×720) | 1080p (1920×1080) | 2K (2560×1440) | 4K (3840×2160) |
 |----------------|----------------:|------------------:|---------------:|---------------:|
-| Before (v1.0.14) | 3.3 | 6.9 | 12.7 | 37.0 |
-| v1.0.15 | 2.1 | 4.8 | 9.6 | 30.7 |
-| Speed-up | 1.55× | 1.43× | 1.33× | 1.21× |
+| Before (v1.0.14) | 3.4 | 7.0 | 12.7 | 37.0 |
+| v1.0.15 | 1.7 | 3.9 | 8.1 | 27.8 |
+| Speed-up | 1.94× | 1.80× | 1.57× | 1.33× |
 
 > - Decoding and prefill: `flm bench qwen3.5:4b -c 32768`, mean of 3 runs.
 > - Images: one photo cropped to 16:9 and scaled to each resolution (JPEG), the prompt “Describe this image.”, `flm serve -r 0` (no pre-resize), prefix cache off; streamed time to the first token, median of 5 runs after a warm-up.
-> - The answers do not change beyond quantization noise (top-100 KL divergence against v1.0.14: mean 0.008).
+> - The answers do not change beyond quantization noise: top-100 KL divergence against v1.0.14 over 35 prompts (text, multi-turn chat, images), mean 0.018; the bf16 running sums alone add mean 0.0016 against the build before them.
