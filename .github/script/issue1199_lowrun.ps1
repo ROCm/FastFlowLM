@@ -31,15 +31,15 @@ public static class LowRun {
         uint code; WaitForSingleObject(new IntPtr(handle), ms);
         GetExitCodeProcess(new IntPtr(handle), out code); return code;
     }
-    public static long Start(string cmdline, bool medium) {
+    public static long Start(string cmdline, bool medium, uint tokenFlags, uint creationFlags) {
         IntPtr tok, low, admins, mediumSid;
         if (!OpenProcessToken(GetCurrentProcess(), 0x0001 | 0x0002 | 0x0008 | 0x0080, out tok))
             throw new Exception("OpenProcessToken " + Marshal.GetLastWin32Error());
         ConvertStringSidToSid("S-1-5-32-544", out admins);
         ConvertStringSidToSid("S-1-16-8192", out mediumSid);
         var disable = new[] { new SID_AND_ATTRIBUTES { Sid = admins } };
-        // DISABLE_MAX_PRIVILEGE (0x1) | LUA_TOKEN (0x4)
-        if (!CreateRestrictedToken(tok, 0x1 | 0x4, 1, disable, 0, IntPtr.Zero, 0, IntPtr.Zero, out low))
+        // tokenFlags: DISABLE_MAX_PRIVILEGE (0x1) | LUA_TOKEN (0x4), or 0 to keep the privileges
+        if (!CreateRestrictedToken(tok, tokenFlags, 1, disable, 0, IntPtr.Zero, 0, IntPtr.Zero, out low))
             throw new Exception("CreateRestrictedToken " + Marshal.GetLastWin32Error());
         var tml = new TOKEN_MANDATORY_LABEL { Label = new SID_AND_ATTRIBUTES { Sid = mediumSid, Attributes = 0x20 } };
         int size = Marshal.SizeOf(tml);
@@ -49,7 +49,7 @@ public static class LowRun {
             throw new Exception("SetTokenInformation " + Marshal.GetLastWin32Error());
         var si = new STARTUPINFO(); si.cb = Marshal.SizeOf(si);
         PROCESS_INFORMATION pi;
-        if (!CreateProcessAsUser(low, null, cmdline, IntPtr.Zero, IntPtr.Zero, false, 0x08000000, IntPtr.Zero, null, ref si, out pi))
+        if (!CreateProcessAsUser(low, null, cmdline, IntPtr.Zero, IntPtr.Zero, false, creationFlags, IntPtr.Zero, null, ref si, out pi))
             throw new Exception("CreateProcessAsUser " + Marshal.GetLastWin32Error());
         CloseHandle(pi.hThread); CloseHandle(low); CloseHandle(tok);
         return pi.hProcess.ToInt64();
@@ -59,5 +59,10 @@ public static class LowRun {
 
 # -Medium also drops the integrity level to Medium (fails with 0xC0000142 on service runners whose
 # desktop is High-labelled); without it the token keeps High IL but is still not an admin.
-function Start-LowProcess([string]$CommandLine, [switch]$Medium) { [LowRun]::Start($CommandLine, [bool]$Medium) }
+# -TokenFlags 0x5 strips privileges too; -Creation 0x8 (DETACHED_PROCESS) starts it without a console.
+function Start-LowProcess([string]$CommandLine, [switch]$Medium, [uint32]$TokenFlags = $env:LOWRUN_TOKEN_FLAGS,
+                          [uint32]$Creation = $env:LOWRUN_CREATION) {
+    if (-not $Creation) { $Creation = 0x08000000 }
+    [LowRun]::Start($CommandLine, [bool]$Medium, $TokenFlags, $Creation)
+}
 function Wait-LowProcess([long]$Handle, [uint32]$Ms) { '0x{0:X}' -f [LowRun]::Wait($Handle, $Ms) }

@@ -66,14 +66,21 @@ jobs:
           . .\issue1199_lowrun.ps1
           $d = Join-Path $env:RUNNER_TEMP "i1199"; New-Item -ItemType Directory -Force $d | Out-Null
           icacls $d /grant "*S-1-1-0:(OI)(CI)F" | Out-Null
-          foreach ($med in $false, $true) {
-            Write-Host "===== harness, Medium IL: $med"
-            $h = Start-LowProcess "cmd.exe /c exit 7" -Medium:$med; Write-Host "cmd exit 7 -> $(Wait-LowProcess $h 15000)"
-            $f = Join-Path $d "who-$med.txt"
-            $h = Start-LowProcess "cmd.exe /c whoami /groups > `"$f`" 2>&1 & whoami /priv >> `"$f`"" -Medium:$med; Write-Host "whoami -> $(Wait-LowProcess $h 15000)"
-            if (Test-Path $f) { Get-Content $f | Select-String "Mandatory Label|S-1-5-32-544|Enabled|Disabled" }
-          }
-          Get-Process -Name xrt-smi -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          $picked = $false
+          foreach ($tf in 0, 5) { foreach ($cf in 0x08000000, 0x8) { foreach ($med in $false, $true) {
+            $h = Start-LowProcess "cmd.exe /c exit 7" -Medium:$med -TokenFlags $tf -Creation $cf
+            $code = Wait-LowProcess $h 15000
+            Write-Host ("token flags {0} creation 0x{1:X} medium {2}: cmd exit 7 -> {3}" -f $tf, $cf, $med, $code)
+            if ($code -eq "0x7" -and -not $med -and -not $picked) {
+              $picked = $true
+              "LOWRUN_TOKEN_FLAGS=$tf" >> $env:GITHUB_ENV; "LOWRUN_CREATION=$cf" >> $env:GITHUB_ENV
+              $f = Join-Path $d "who.txt"
+              $h = Start-LowProcess "cmd.exe /c whoami /groups > `"$f`" 2>&1 & whoami /priv >> `"$f`"" -TokenFlags $tf -Creation $cf
+              Write-Host "whoami -> $(Wait-LowProcess $h 15000)"
+              if (Test-Path $f) { Get-Content $f | Select-String "Mandatory Label|S-1-5-32-544|Enabled|Disabled" }
+            }
+          } } }
+          if (-not $picked) { throw "no non-admin launch variant works on this runner" }
 
       - name: xrt-smi configure, High admin and non-admin token
         shell: powershell
