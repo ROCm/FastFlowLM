@@ -345,3 +345,14 @@ Accuracy:
    3.02 vs 2.82, 3.02 vs 2.93, 3.28 vs 3.23 nats. More accurate projections (P2 against P1) lowered the same score, so
    this is not noise. Which of the two is closer to the model needs a reference outside this engine (the original weights
    on a CPU, or llama.cpp with a GGUF of the same model, on the same text); until then the default stays off.
+
+## Kept prefill runs (2026-12-01)
+
+`_prefill_with_bfp` starts 7 projections (and, with NPU attention, 1 attention run) per layer. Each new `xrt::run` copies the
+app's instruction stream into its own buffer object (16-80 KB: create, map, copy, unmap, close). Now `_prefill_run` keeps one
+run per (app, layer) in `kept_runs` and starts it again. A kept run is made again when the app's sequence version changed (a
+new row count or attention range) or any bound buffer is a different object. The cache holds copies of the bound `xrt::bo`
+handles, so a compared buffer can never be a freed one whose address was reused. It is cleared when the kept prefill buffers
+grow and in `update_max_length` (new K/V caches), so it never keeps old large buffers alive. Prompts whose buffers are not the
+kept ones (more than `PREFILL_KEEP_ROWS` padded rows) and HRX builds (an HRX run is only a handle and a binding list, and its
+prefill buffers are new every prompt) still make a new run per call.

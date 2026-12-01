@@ -478,6 +478,7 @@ gemma_npu::Impl::prefill_bufs& gemma_npu::Impl::_prefill_buffers(int rows, prefi
         return local;
     }
     if (this->prefill_kept.rows < rows){
+        this->kept_runs.clear();
         this->_prefill_alloc(this->prefill_kept, rows);
     }
     return this->prefill_kept;
@@ -735,6 +736,7 @@ gemma_npu::Impl::bfp_packed& gemma_npu::Impl::_bfp_buffers(int rows, bfp_packed&
     using gemma_npu_bfp::x_bytes;
     bfp_packed& p = rows > PREFILL_KEEP_ROWS ? local : this->bfp_kept;
     if (p.rows < rows){
+        if (&p == &this->bfp_kept) this->kept_runs.clear();
         p.hidden = this->mha_engine.create_bo_buffer<u8>(x_bytes(rows, D));
         p.attn = this->mha_engine.create_bo_buffer<u8>(x_bytes(rows, DQ));
         p.mlp = this->mha_engine.create_bo_buffer<u8>(x_bytes(rows, INTERMEDIATE_SIZE));
@@ -840,6 +842,34 @@ void gemma_npu::Impl::_attn_check(const gemma_npu_hattn::layer_io& io, const buf
     }
 }
 
+template <typename... Bufs>
+flm_rt::run gemma_npu::Impl::_prefill_run(npu_app& app, int layer, bool keep, Bufs&... args){
+#if !defined(FLM_USE_HRX)
+    if (keep){
+        std::vector<kept_run>& runs = this->kept_runs[&app];
+        runs.resize(num_hidden_layers);
+        kept_run& kept = runs[layer];
+        std::vector<flm_rt::bo> bos = {args.bo()...};
+        if (kept.version != app.seq()->sequence_version() || kept.bos != bos){
+            kept.run = app.create_run(args...);
+            kept.version = app.seq()->sequence_version();
+            kept.bos = std::move(bos);
+        }
+        return kept.run;
+    }
+#endif
+    return app.create_run(args...);
+}
+
+// npu_app::operator() on a kept run
+template <typename... Bufs>
+void gemma_npu::Impl::_prefill_call(npu_app& app, int layer, bool keep, Bufs&... args){
+    flm_rt::run run = this->_prefill_run(app, layer, keep, args...);
+    run.start();
+    const ert_cmd_state state = run.wait();
+    flm::npu::require_completed_ert_state(flm::npu::to_ert_cmd_state(state), app.completion_where("operator()"));
+}
+
 buffer<bf16> gemma_npu::Impl::_prefill_with_bfp(std::vector<int>& ids, void* payload){
     using namespace gemma_npu_bfp;
     const int L_MIN = 256;
@@ -887,6 +917,7 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_bfp(std::vector<int>& ids, void* pay
     prefill_bufs& bufs = this->_prefill_buffers(std::max(R, L_padded), local_bufs);
     bfp_packed local_packed;
     bfp_packed& packed = this->_bfp_buffers(R, local_packed);
+    const bool keep = &bufs == &this->prefill_kept && &packed == &this->bfp_kept;
     buffer<bf16>& buffer_q = bufs.q;
     buffer<bf16>& buffer_k = bufs.k;
     buffer<bf16>& buffer_v = bufs.v;
@@ -942,8 +973,8 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_bfp(std::vector<int>& ids, void* pay
             _rms_norm(tensor_x[i], tensor_residual[i], rms_w[0]);
         }
         pack(packed.hidden, buffer_x, D);
-        apps[BFP_Q](buffer_q, packed.hidden, weights);
-        auto run_k = apps[BFP_K].create_run(buffer_k, packed.hidden, weights);
+        _prefill_call(apps[BFP_Q], layer_idx, keep, buffer_q, packed.hidden, weights);
+        flm_rt::run run_k = _prefill_run(apps[BFP_K], layer_idx, keep, buffer_k, packed.hidden, weights);
         run_k.start();
         sync_rows_from(buffer_q, DQ, L_offset, L_effective);
         check(BFP_Q, layer_idx, buffer_x, D, buffer_q, DQ, w_off_q, band_bytes(D), false);
@@ -955,7 +986,7 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_bfp(std::vector<int>& ids, void* pay
         flm::npu::wait_for_completion(run_k, "run_k");
         sync_rows_from(buffer_k, DK, L_offset, L_effective);
         check(BFP_K, layer_idx, buffer_x, D, buffer_k, DK, w_off_k, band_bytes(D), false);
-        auto run_v = apps[BFP_V].create_run(buffer_v, packed.hidden, weights);
+        flm_rt::run run_v = _prefill_run(apps[BFP_V], layer_idx, keep, buffer_v, packed.hidden, weights);
         run_v.start();
         #pragma omp parallel for num_threads(TOTAL_OPENMP_THREAD)
         for (int ll = 0; ll < L_effective; ll++){
@@ -982,10 +1013,10 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_bfp(std::vector<int>& ids, void* pay
         this->_kv_bfp16_invalidate_positions(layer_idx, L_begin, L_begin + L_effective);
         if (npu_attn){
             if (is_sliding_window(layer_idx)){
-                this->sliding_mha_engine(buffer_attn_out, buffer_q, this->sliding_temp_cache);
+                _prefill_call(this->sliding_mha_engine, layer_idx, keep, buffer_attn_out, buffer_q, this->sliding_temp_cache);
             }
             else{
-                this->mha_engine(buffer_attn_out, buffer_q, this->kv_caches[layer_idx]);
+                _prefill_call(this->mha_engine, layer_idx, keep, buffer_attn_out, buffer_q, this->kv_caches[layer_idx]);
             }
             sync_rows_from(buffer_attn_out, DQ, L_offset, L_effective);
         }
@@ -997,7 +1028,7 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_bfp(std::vector<int>& ids, void* pay
 
         // o from the packed attention output
         pack(packed.attn, attn_src, DQ);
-        apps[BFP_O](buffer_o, packed.attn, weights);
+        _prefill_call(apps[BFP_O], layer_idx, keep, buffer_o, packed.attn, weights);
         sync_rows_from(buffer_o, D, L_offset, L_effective);
         check(BFP_O, layer_idx, attn_src, DQ, buffer_o, D, w_off_o, band_bytes(DQ), false);
         #pragma omp parallel for num_threads(TOTAL_OPENMP_THREAD)
@@ -1011,8 +1042,8 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_bfp(std::vector<int>& ids, void* pay
 
         // up and gate (GELU on the core) from one packed x, gate * up packed in one pass, then down
         pack(packed.hidden, buffer_x, D);
-        apps[BFP_UP](buffer_up, packed.hidden, weights);
-        apps[BFP_GATE](buffer_gate, packed.hidden, weights);
+        _prefill_call(apps[BFP_UP], layer_idx, keep, buffer_up, packed.hidden, weights);
+        _prefill_call(apps[BFP_GATE], layer_idx, keep, buffer_gate, packed.hidden, weights);
         sync_rows_from(buffer_up, INTERMEDIATE_SIZE, L_offset, L_effective);
         sync_rows_from(buffer_gate, INTERMEDIATE_SIZE, L_offset, L_effective);
         check(BFP_UP, layer_idx, buffer_x, D, buffer_up, INTERMEDIATE_SIZE, w_off_upgate, 2 * band_bytes(D), false);
@@ -1021,7 +1052,7 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_bfp(std::vector<int>& ids, void* pay
                          reinterpret_cast<const uint16_t*>(buffer_up.data()), L_offset, row_end, R, INTERMEDIATE_SIZE,
                          INTERMEDIATE_SIZE, var, threads);
         packed.mlp.sync_to_device(x_bytes(R, INTERMEDIATE_SIZE));
-        apps[BFP_DOWN](buffer_o, packed.mlp, weights);
+        _prefill_call(apps[BFP_DOWN], layer_idx, keep, buffer_o, packed.mlp, weights);
         sync_rows_from(buffer_o, D, L_offset, L_effective);
         if (this->bfp_check){
             // down's input is the bf16 product the packer rounded (gate * up, half to even)
@@ -1820,6 +1851,7 @@ void gemma_npu::Impl::update_max_length(uint32_t MAX_L){
         return; // no need to update
 	}
     this->MAX_L = MAX_L;
+    this->kept_runs.clear();
     size_t kv_cache_size = (size_t)MAX_L * DK * 2;   // DK == num_key_value_heads * head_dim
     const size_t old_bf16_elems = kv_bf16_elems(this->SLIDING_WINDOW_PATTERN - 1);
     buffer<bf16> kv_cache_temp(old_bf16_elems);

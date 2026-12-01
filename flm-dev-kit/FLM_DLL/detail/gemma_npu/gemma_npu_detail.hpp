@@ -267,6 +267,19 @@ struct gemma_npu::Impl{
     flm_rt::run lm_head_run;
     flm_rt::runlist dequant_all;
 
+    // prefill runs kept between prompts (README "Kept prefill runs"): one run per (app, layer), started again while the
+    // app's instruction stream and the bound buffers are the ones it was made with
+    struct kept_run {
+        flm_rt::run run;
+        uint64_t version = UINT64_MAX;
+        std::vector<flm_rt::bo> bos;
+    };
+    std::map<const npu_app*, std::vector<kept_run>> kept_runs;
+    template <typename... Bufs>
+    flm_rt::run _prefill_run(npu_app& app, int layer, bool keep, Bufs&... args);
+    template <typename... Bufs>
+    void _prefill_call(npu_app& app, int layer, bool keep, Bufs&... args);
+
     int current_context_length;
     int checkpoint_context_length;
 };
