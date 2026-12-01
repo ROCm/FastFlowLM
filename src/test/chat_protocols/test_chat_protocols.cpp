@@ -389,6 +389,17 @@ int text_completion_stream() {
     stream.finalize("length", usage);
     if (chunks.size() != 3) return check("text completion chunk count", std::to_string(chunks.size()), "3");
     int failures = 0;
+    const auto id = chunks[0].at("id").get<std::string>();
+    if (!std::regex_match(id, std::regex("cmpl-[0-9a-f]{24}"))) {
+        std::printf("  FAIL text completion id: %s\n", id.c_str());
+        ++failures;
+    }
+    for (const auto& chunk : chunks) {
+        failures += check("text completion stream id", chunk.at("id").get<std::string>(), id);
+        failures += check("text completion object", chunk.at("object").get<std::string>(), "text_completion");
+    }
+    failures += check("text completion content usage", chunks[0].at("usage").dump(), "null");
+    failures += check("text completion finish usage", chunks[1].at("usage").dump(), "null");
     failures += check("text completion content", chunks[0]["choices"][0]["text"].dump(), R"("Hi")");
     failures += check("text completion finish choice", chunks[1]["choices"][0].dump(),
                       R"({"text":"","index":0,"logprobs":null,"finish_reason":"length"})");

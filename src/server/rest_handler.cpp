@@ -1421,7 +1421,7 @@ void RestHandler::handle_openai_chat_completion(json request,
         send_response(*invalid);
         return;
     }
-    run_chat_turn(request, sink, cancellation_token, effort_param);
+    run_chat_turn(request, sink, cancellation_token, /*discard_failed_stream_tail=*/true, effort_param);
 }
 
 /// \brief Validate and resolve `reasoning_effort` for a Chat Completions request.
@@ -1463,7 +1463,8 @@ void RestHandler::handle_openai_responses(const json& request,
                                          std::shared_ptr<CancellationToken> cancellation_token) {
     flm::responses::sink sink(request, std::move(send_response), std::move(send_streaming_response));
     try {
-        run_chat_turn(flm::responses::to_chat_request(request), sink, cancellation_token);
+        run_chat_turn(flm::responses::to_chat_request(request), sink, cancellation_token,
+                      /*discard_failed_stream_tail=*/false);
     } catch (const flm::responses::request_error& e) {
         sink.on_error({400, "invalid_request_error", e.what(), e.param, std::nullopt});
     }
@@ -1476,8 +1477,10 @@ void RestHandler::handle_openai_responses(const json& request,
 ///@param request the request, in the Chat Completions shape
 ///@param sink receives the turn: its start, its deltas when streamed, its end, or an error
 ///@param cancellation_token set when the client goes away
+///@param discard_failed_stream_tail leave buffered output unsent on a reported generation failure
 void RestHandler::run_chat_turn(const json& request, chat_sink& sink,
-                                std::shared_ptr<CancellationToken> cancellation_token, const std::string& effort_param) {
+                                std::shared_ptr<CancellationToken> cancellation_token,
+                                bool discard_failed_stream_tail, const std::string& effort_param) {
     auto bad_request = [&sink](const std::string& message, const std::string& param = std::string()) {
         sink.on_error({400, "invalid_request_error", message, param, std::nullopt});
     };
@@ -1836,7 +1839,13 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& sink,
             }
 
             try {
-                sink.on_end(turn_end(ostream.finish(), true));
+                if (discard_failed_stream_tail && meta_info.stop_reason == ERROR_DETECTED) {
+                    // Finalizing can emit buffered text and commit SSE headers before the error.
+                    const chat_msg no_message;
+                    sink.on_end(turn_end(no_message, true));
+                } else {
+                    sink.on_end(turn_end(ostream.finish(), true));
+                }
             } catch (const std::exception& e) {
                 header_print("ERROR", std::string("Finishing the stream failed: ") + e.what());
                 sink.on_error(engine_exception_error(e));
