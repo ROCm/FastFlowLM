@@ -1702,15 +1702,47 @@ std::unique_ptr<hybrid_engine_state> gemma_npu::Impl::new_state(){
     return kv_rows_new_state(global_layers, kv_layout(), ring_bytes);
 }
 
+// rows [0, rows) of the four streams of a sliding ring <-> a saved copy that holds them stream after stream
+void gemma_npu::Impl::_ring_rows_save(buffer<bf16>& ring, bf16* saved, size_t rows){
+    const size_t offsets[4] = {sliding_K01_offset, sliding_K23_offset, sliding_V01_offset, sliding_V23_offset};
+    const size_t stream_elems = rows * DK / 2;
+    if (stream_elems == 0) return;
+    for (int s = 0; s < 4; s++){
+        ring.sync_range_from_device_exact(offsets[s] * sizeof(bf16), stream_elems * sizeof(bf16));
+        memcpy(saved + s * stream_elems, ring.data() + offsets[s], stream_elems * sizeof(bf16));
+    }
+}
+
+void gemma_npu::Impl::_ring_rows_load(buffer<bf16>& ring, const bf16* saved, size_t rows){
+    const size_t offsets[4] = {sliding_K01_offset, sliding_K23_offset, sliding_V01_offset, sliding_V23_offset};
+    const size_t stream_elems = rows * DK / 2;
+    if (stream_elems == 0) return;
+    for (int s = 0; s < 4; s++){
+        memcpy(ring.data() + offsets[s], saved + s * stream_elems, stream_elems * sizeof(bf16));
+        ring.sync_range_to_device_exact(offsets[s] * sizeof(bf16), stream_elems * sizeof(bf16));
+    }
+}
+
+void gemma_npu::Impl::_ring_rows_zero(buffer<bf16>& ring, size_t from, size_t to){
+    const size_t offsets[4] = {sliding_K01_offset, sliding_K23_offset, sliding_V01_offset, sliding_V23_offset};
+    const size_t row = DK / 2;
+    if (to <= from) return;
+    for (int s = 0; s < 4; s++){
+        memset(static_cast<void*>(ring.data() + offsets[s] + from * row), 0, (to - from) * row * sizeof(bf16));
+        ring.sync_range_to_device_exact((offsets[s] + from * row) * sizeof(bf16), (to - from) * row * sizeof(bf16));
+    }
+}
+
 int gemma_npu::Impl::read_state(hybrid_engine_state& state, int kv_from){
     header_print_r("FLM", "Reading state at context length " + std::to_string(this->current_context_length) + ", K/V rows from " + std::to_string(kv_from));
     const int length = kv_rows_read(state, this->kv_caches, kv_layout(), this->current_context_length, kv_from, -1, &attn_mask);
     if (length < 0) return -1;
+    // a ring that has not wrapped holds rows [0, length) and zeros above them: save only those rows
+    const size_t rows = std::min(static_cast<size_t>(length), static_cast<size_t>(SLIDING_WINDOW));
     for (size_t i = 0; i < kv_caches.size(); i++){
         if (attn_mask[i]) continue;
-        this->kv_caches[i].sync_from_device(kv_bf16_elems(i));
-        state.state[i] = buffer<bf16>(kv_bf16_elems(i));
-        memcpy(static_cast<void*>(state.state[i].data()), static_cast<void*>(this->kv_caches[i].data()), kv_bf16_elems(i) * sizeof(bf16));
+        state.state[i] = buffer<bf16>(4 * rows * DK / 2);
+        this->_ring_rows_save(this->kv_caches[i], state.state[i].data(), rows);
     }
     return length;
 }
@@ -1722,9 +1754,10 @@ int gemma_npu::Impl::write_state_kv(const hybrid_engine_state& state){
 
 int gemma_npu::Impl::write_state(const hybrid_engine_state& state){
     // check the rings before anything is written
-    bool ok = state.state.size() == this->kv_caches.size();
+    bool ok = state.state.size() == this->kv_caches.size() && state.context_length >= 0;
+    const size_t rows = std::min(static_cast<size_t>(std::max(state.context_length, 0)), static_cast<size_t>(SLIDING_WINDOW));
     for (size_t i = 0; ok && i < kv_caches.size(); i++){
-        if (!attn_mask[i] && state.state[i].size() != kv_bf16_elems(i)) ok = false;
+        if (!attn_mask[i] && state.state[i].size() != 4 * rows * DK / 2) ok = false;
     }
     const int length = ok ? kv_rows_write(state, this->kv_caches, kv_layout(), this->MAX_L, &attn_mask) : -1;
     if (length < 0){
@@ -1732,11 +1765,13 @@ int gemma_npu::Impl::write_state(const hybrid_engine_state& state){
         return -1;
     }
     header_print_r("FLM", "Writing state at context length " + std::to_string(length));
+    // ring rows above the saved ones that requests since then may have written (one more for a decode step that
+    // stopped before set_context_length): put back the zeros the state was read with
+    const size_t ring_dirty = std::min(this->dirty_rows + 1, static_cast<size_t>(SLIDING_WINDOW));
     for (size_t i = 0; i < kv_caches.size(); i++){
         if (attn_mask[i]) continue;
-        this->kv_caches[i].sync_from_device(kv_bf16_elems(i));
-        memcpy(static_cast<void*>(this->kv_caches[i].data()), static_cast<const void*>(state.state[i].data()), kv_bf16_elems(i) * sizeof(bf16));
-        this->kv_caches[i].sync_to_device(kv_bf16_elems(i));
+        this->_ring_rows_load(this->kv_caches[i], state.state[i].data(), rows);
+        this->_ring_rows_zero(this->kv_caches[i], rows, ring_dirty);
     }
     this->_kv_bfp16_invalidate_all();
     // rows past the length hold what the requests since the state was read left there: put back the zeros of a fresh engine

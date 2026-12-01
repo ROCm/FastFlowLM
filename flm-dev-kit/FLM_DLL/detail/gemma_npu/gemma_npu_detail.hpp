@@ -78,7 +78,7 @@ struct gemma_npu::Impl{
     int write_state_kv(const hybrid_engine_state& state);
     /// @brief one flag per layer: global attention (keeps K/V rows) or sliding window (keeps a ring)
     std::vector<bool> attn_mask;
-    /// @brief highest context length reached since the global rows past the length were last zero (see kv_rows_zero)
+    /// @brief highest context length reached since the global and ring rows past the length were last zero (kv_rows_zero, write_state)
     size_t dirty_rows = 0;
     /// @brief sliding_temp_cache holds what an earlier prefill left there (or was never zeroed)
     bool temp_dirty = true;
@@ -120,6 +120,9 @@ struct gemma_npu::Impl{
         if (rows > 0) b.sync_range_from_device(row0 * width * sizeof(T), rows * width * sizeof(T));
     }
     void _kv_rows_sync(buffer<bf16>& cache, const size_t offsets[4], size_t row0, size_t rows, bool to_device);
+    void _ring_rows_save(buffer<bf16>& ring, bf16* saved, size_t rows);
+    void _ring_rows_load(buffer<bf16>& ring, const bf16* saved, size_t rows);
+    void _ring_rows_zero(buffer<bf16>& ring, size_t from, size_t to);
 
     // prefill on the block-float kernel (README "Prefill on the block-float kernel (P2)"): FLM_GEMMA3_PREFILL_BFP=0 or a missing
     // xclbin keeps the dequant + mm path
