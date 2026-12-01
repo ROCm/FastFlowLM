@@ -1,8 +1,9 @@
 name: Issue 1199 Windows pmode probe (temporary)
 
-# Branch-only, not for main. Measures what `xrt-smi configure --pmode` and `flm serve` (v1.0.11 and
-# a current package) do on a Windows NPU runner, as the runner account (High) and under a non-admin
-# Medium token (.github/script/issue1199_lowrun.ps1). Push to ci/issue1199-win-probe to run it.
+# Branch-only, not for main. Tests the fix/win-pmode-timeout package against v1.0.14: with
+# xrt-smi.exe redirected (Image File Execution Options "Debugger", removed afterwards) to a 30 s
+# sleep and to an exit-3 stand-in, then 20 serve start/chat/stop cycles, then a non-admin Medium
+# token run (.github/script/issue1199_lowrun.ps1). Push to ci/issue1199-win-probe to run it.
 
 on:
   push:
@@ -23,8 +24,8 @@ jobs:
     runs-on: [self-hosted, windows, x64, npu, sweep]
     timeout-minutes: 40
     env:
-      PKG_RUN: "46560616535"
-      PKG_NAME: fastflowlm-windows-b6e61d1472ebca1a65470c65796be8f26505d9b4
+      PKG_RUN: "46576765734"
+      PKG_NAME: fastflowlm-windows-1b79721d862919658a1995f1cb683851256c78e0
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -46,11 +47,11 @@ jobs:
         with:
           kind: portable
           path: package
-      - name: Download v1.0.11 and v1.0.14
+      - name: Download v1.0.14
         id: old
         shell: powershell
         run: |
-          foreach ($v in "1.0.11", "1.0.14") {
+          foreach ($v in "1.0.14") {
             $dir = Join-Path $env:GITHUB_WORKSPACE "flm-$v"
             Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
             $zip = Join-Path $env:RUNNER_TEMP "flm-$v.zip"
@@ -61,130 +62,96 @@ jobs:
             "flm-$($v.Replace('.', ''))=$exe" >> $env:GITHUB_OUTPUT
           }
 
-      - name: Medium-token harness check
-        shell: powershell
-        working-directory: .github/script
-        run: |
-          . .\issue1199_lowrun.ps1
-          $d = Join-Path $env:RUNNER_TEMP "i1199"; New-Item -ItemType Directory -Force $d | Out-Null
-          icacls $d /grant "*S-1-1-0:(OI)(CI)F" | Out-Null
-          Grant-LowDesktop (Join-Path $env:RUNNER_TEMP "i1199-dacl.txt")
-          $picked = $false
-          foreach ($tf in 0, 5) { foreach ($cf in 0x08000000, 0x8) { foreach ($med in $false, $true) {
-            $h = Start-LowProcess "cmd.exe /c exit 7" -Medium:$med -TokenFlags $tf -Creation $cf
-            $code = Wait-LowProcess $h 15000
-            Write-Host ("token flags {0} creation 0x{1:X} medium {2}: cmd exit 7 -> {3}" -f $tf, $cf, $med, $code)
-            if ($code -eq "0x7" -and -not $med -and -not $picked) {
-              $picked = $true
-              "LOWRUN_TOKEN_FLAGS=$tf" >> $env:GITHUB_ENV; "LOWRUN_CREATION=$cf" >> $env:GITHUB_ENV
-              $f = Join-Path $d "who.txt"
-              $h = Start-LowProcess "cmd.exe /c whoami /groups > `"$f`" 2>&1 & whoami /priv >> `"$f`"" -TokenFlags $tf -Creation $cf
-              Write-Host "whoami -> $(Wait-LowProcess $h 15000)"
-              if (Test-Path $f) { Get-Content $f | Select-String "Mandatory Label|S-1-5-32-544|Enabled|Disabled" }
-            }
-          } } }
-          if (-not $picked) { throw "no non-admin launch variant works on this runner" }
-
-      - name: xrt-smi configure, High admin and non-admin token
-        shell: powershell
-        working-directory: .github/script
-        run: |
-          . .\issue1199_lowrun.ps1
-          $d = Join-Path $env:RUNNER_TEMP "i1199"; New-Item -ItemType Directory -Force $d | Out-Null
-          foreach ($tok in "high", "nonadmin", "medium") {
-            $log = Join-Path $d "smi-$tok.txt"; $done = Join-Path $d "smi-$tok.done"
-            Remove-Item $log, $done -ErrorAction SilentlyContinue
-            $cmd = Join-Path $d "smi-$tok.cmd"
-            Set-Content $cmd -Encoding ASCII -Value @(
-              "@echo off",
-              "whoami /groups | findstr /c:`"Mandatory Label`" /c:`"S-1-5-32-544`" /c:`"S-1-5-32-545`" > `"$log`" 2>&1",
-              "whoami /priv | find /c `"Se`" >> `"$log`" 2>&1",
-              "cd /d C:\Windows\System32\AMD",
-              "echo start turbo %time% >> `"$log`"",
-              ".\xrt-smi.exe configure --pmode turbo >> `"$log`" 2>&1",
-              "echo exit %errorlevel% %time% >> `"$log`"",
-              ".\xrt-smi.exe examine -r platform 2>&1 | findstr /c:`"Power Mode`" >> `"$log`"",
-              "echo start performance %time% >> `"$log`"",
-              "cd `"C:\Windows\System32\AMD`" && .\xrt-smi.exe configure --pmode performance > NUL 2>&1",
-              "echo exit %errorlevel% %time% >> `"$log`"",
-              ".\xrt-smi.exe examine -r platform 2>&1 | findstr /c:`"Power Mode`" >> `"$log`"",
-              "echo done > `"$done`"")
-            Write-Host "===== xrt-smi as $tok"
-            if ($tok -eq "high") { Start-Process cmd.exe -ArgumentList "/c `"$cmd`"" -WindowStyle Hidden }
-            else { $h = Start-LowProcess "cmd.exe /c `"$cmd`"" -Medium:($tok -eq "medium") }
-            $sw = [Diagnostics.Stopwatch]::StartNew()
-            while (-not (Test-Path $done) -and $sw.Elapsed.TotalSeconds -lt 60) { Start-Sleep -Milliseconds 200 }
-            if (Test-Path $done) { Write-Host "finished in $($sw.ElapsedMilliseconds) ms" } else { Write-Host "TIMEOUT after 60 s" }
-            if ($tok -ne "high") { Write-Host "$tok cmd exit $(Wait-LowProcess $h 0)" }
-            if (Test-Path $log) { Get-Content $log }
-            Get-Process -Name xrt-smi -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-          }
-
       - name: Pull qwen3:0.6b
         shell: powershell
         env:
           FLM_BIN: ${{ steps.package.outputs.flm-bin }}
-          FLM_OLD: ${{ steps.old.outputs.flm-1011 }}
-          FLM_1014: ${{ steps.old.outputs.flm-1014 }}
         run: |
           if (-not $env:FLM_MODEL_PATH) { $env:FLM_MODEL_PATH = Join-Path $env:USERPROFILE ".flm" }
           New-Item -ItemType Directory -Force $env:FLM_MODEL_PATH | Out-Null
-          foreach ($b in $env:FLM_BIN, $env:FLM_OLD, $env:FLM_1014) {
-            & $b pull qwen3:0.6b
-            if ($LASTEXITCODE -ne 0) { throw "pull failed ($b)" }
-          }
+          & $env:FLM_BIN pull qwen3:0.6b
+          if ($LASTEXITCODE -ne 0) { throw "pull failed" }
 
-      - name: flm serve, v1.0.11 and current, High admin and non-admin token
+      - name: Serve with xrt-smi stand-ins, then pressure, then non-admin
         shell: powershell
         working-directory: .github/script
         env:
           FLM_BIN: ${{ steps.package.outputs.flm-bin }}
-          FLM_OLD: ${{ steps.old.outputs.flm-1011 }}
           FLM_1014: ${{ steps.old.outputs.flm-1014 }}
         run: |
           . .\issue1199_lowrun.ps1
           if (-not $env:FLM_MODEL_PATH) { $env:FLM_MODEL_PATH = Join-Path $env:USERPROFILE ".flm" }
           $d = Join-Path $env:RUNNER_TEMP "i1199"; New-Item -ItemType Directory -Force $d | Out-Null
+          icacls $d /grant "*S-1-1-0:(OI)(CI)F" | Out-Null
           $work = Split-Path (Split-Path $env:GITHUB_WORKSPACE)
+          $ifeo = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\xrt-smi.exe"
+          if (Test-Path $ifeo) { throw "xrt-smi.exe already has an IFEO key on this machine; not touching it" }
           function Stop-Flm {
             Get-Process -Name flm -ErrorAction SilentlyContinue |
               Where-Object { $_.Path -and $_.Path.StartsWith($work, [StringComparison]::OrdinalIgnoreCase) } |
               Stop-Process -Force -ErrorAction SilentlyContinue
-            Start-Sleep 3
+            Start-Sleep 2
           }
-          $port = 52820
-          foreach ($ver in "1.0.11", "1.0.14", "current") {
-            $bin = @{ "1.0.11" = $env:FLM_OLD; "1.0.14" = $env:FLM_1014; "current" = $env:FLM_BIN }[$ver]
-            foreach ($tok in "high", "nonadmin", "medium") {
-              $port++
-              $log = Join-Path $d "serve-$ver-$tok.txt"; Remove-Item $log -ErrorAction SilentlyContinue
-              $cmd = Join-Path $d "serve-$ver-$tok.cmd"
-              Set-Content $cmd -Encoding ASCII -Value @(
-                "@echo off",
-                "set FLM_MODEL_PATH=$env:FLM_MODEL_PATH",
-                "whoami /groups | findstr /c:`"Mandatory Label`" /c:`"S-1-5-32-544`" /c:`"S-1-5-32-545`" > `"$log`" 2>&1",
-                "`"$bin`" serve qwen3:0.6b --port $port >> `"$log`" 2>&1")
-              Write-Host "===== serve $ver as $tok (port $port)"
-              if ($tok -eq "high") { Start-Process cmd.exe -ArgumentList "/c `"$cmd`"" -WindowStyle Hidden }
-              else { $h = Start-LowProcess "cmd.exe /c `"$cmd`"" -Medium:($tok -eq "medium") }
-              $sw = [Diagnostics.Stopwatch]::StartNew(); $up = $false
-              while ($sw.Elapsed.TotalSeconds -lt 120) {
-                try { Invoke-RestMethod "http://127.0.0.1:$port/v1/models" -TimeoutSec 2 | Out-Null; $up = $true; break } catch {}
-                Start-Sleep 1
-              }
-              if ($up) {
-                Write-Host "UP after $([int]$sw.Elapsed.TotalSeconds) s"
-                $body = @{ model = "qwen3:0.6b"; messages = @(@{ role = "user"; content = "Say hi in 3 words. /no_think" }); max_tokens = 16 } | ConvertTo-Json -Depth 4
-                try { $r = Invoke-RestMethod "http://127.0.0.1:$port/v1/chat/completions" -Method Post -ContentType application/json -Body $body -TimeoutSec 120
-                      Write-Host "chat: $($r.choices[0].message.content)" } catch { Write-Host "chat FAILED: $_" }
-              } else { Write-Host "NOT UP after 120 s" }
-              if ($tok -ne "high") { Write-Host "$tok cmd exit $(Wait-LowProcess $h 0)" }
-              Get-Process -Name xrt-smi -ErrorAction SilentlyContinue | Format-Table Id, StartTime
-              Stop-Flm
-              if (Test-Path $log) { Write-Host "--- log"; Get-Content $log | Select-Object -First 30 }
-              Get-Process -Name xrt-smi -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          $script:port = 52840
+          # One serve: start, wait for /v1/models, one chat, stop. Returns seconds to UP (-1 if not up).
+          function Test-Serve([string]$Name, [string]$Bin, [string]$Token = "high", [switch]$Quiet) {
+            $script:port++
+            $log = Join-Path $d "serve-$Name.txt"; Remove-Item $log -ErrorAction SilentlyContinue
+            $cmd = Join-Path $d "serve-$Name.cmd"
+            Set-Content $cmd -Encoding ASCII -Value @(
+              "@echo off", "set FLM_MODEL_PATH=$env:FLM_MODEL_PATH",
+              "whoami /groups | findstr /c:`"Mandatory Label`" /c:`"S-1-5-32-544`" > `"$log`" 2>&1",
+              "`"$Bin`" serve qwen3:0.6b --port $($script:port) >> `"$log`" 2>&1")
+            if ($Token -eq "high") { Start-Process cmd.exe -ArgumentList "/c `"$cmd`"" -WindowStyle Hidden }
+            else { $h = Start-LowProcess "cmd.exe /c `"$cmd`"" -Medium:($Token -eq "medium") }
+            $sw = [Diagnostics.Stopwatch]::StartNew(); $up = -1; $chat = "-"
+            while ($sw.Elapsed.TotalSeconds -lt 90) {
+              try { Invoke-RestMethod "http://127.0.0.1:$($script:port)/v1/models" -TimeoutSec 2 | Out-Null; $up = [math]::Round($sw.Elapsed.TotalSeconds, 1); break } catch {}
+              Start-Sleep -Milliseconds 250
             }
+            if ($up -ge 0) {
+              $body = @{ model = "qwen3:0.6b"; messages = @(@{ role = "user"; content = "Say hi in 3 words. /no_think" }); max_tokens = 16 } | ConvertTo-Json -Depth 4
+              try { $r = Invoke-RestMethod "http://127.0.0.1:$($script:port)/v1/chat/completions" -Method Post -ContentType application/json -Body $body -TimeoutSec 120
+                    $chat = "ok ($($r.usage.completion_tokens) tok)" } catch { $chat = "FAILED: $_" }
+            }
+            Stop-Flm
+            Write-Host ("===== {0} [{1}]: UP {2} s, chat {3}" -f $Name, $Token, $(if ($up -ge 0) { $up } else { "NEVER (90 s)" }), $chat)
+            if (-not $Quiet -and (Test-Path $log)) { Get-Content $log | Select-String "Mandatory|S-1-5-32-544|Power Mode|WARNING|Model loaded|WebServer started" | Out-Host }
+            Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -like "*Start-Sleep 30; exit 0 #*" } |
+              ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+            return $up
           }
+          try {
+            $stand = @{
+              hang = "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -Command Start-Sleep 30; exit 0 #"
+              fail = "C:\Windows\System32\cmd.exe /c exit 3 &rem"
+            }
+            foreach ($s in "hang", "fail") {
+              New-Item $ifeo -Force | Out-Null
+              Set-ItemProperty $ifeo -Name Debugger -Value $stand[$s]
+              Write-Host "xrt-smi.exe -> $($stand[$s])"
+              Test-Serve "$s-1.0.14" $env:FLM_1014 | Out-Null
+              Test-Serve "$s-fixed" $env:FLM_BIN | Out-Null
+              Remove-Item $ifeo -Recurse -Force
+            }
+          } finally { Remove-Item $ifeo -Recurse -Force -ErrorAction SilentlyContinue }
+          Write-Host "IFEO key present after: $(Test-Path $ifeo)"
+          Write-Host "===== real xrt-smi"
+          Test-Serve "real-1.0.14" $env:FLM_1014 | Out-Null
+          Test-Serve "real-fixed" $env:FLM_BIN | Out-Null
+          & C:\Windows\System32\AMD\xrt-smi.exe examine -r platform 2>&1 | Select-String "Power Mode"
+          Write-Host "===== pressure: 20 serve cycles, fixed build"
+          $times = @(); $bad = 0
+          for ($i = 1; $i -le 20; $i++) { $t = Test-Serve "pressure-$i" $env:FLM_BIN -Quiet; $times += $t; if ($t -lt 0 -or $t -gt 15) { $bad++ } }
+          Write-Host "UP times: $($times -join ', ')"; Write-Host "bad cycles: $bad"
+          $warn = Get-ChildItem $d -Filter "serve-pressure-*.txt" | Select-String "WARNING"
+          Write-Host "WARNING lines in pressure logs: $(@($warn).Count)"
+          Write-Host "===== non-admin"
+          Grant-LowDesktop (Join-Path $env:RUNNER_TEMP "i1199-dacl.txt")
+          $env:LOWRUN_TOKEN_FLAGS = 0; $env:LOWRUN_CREATION = 0x08000000
+          Test-Serve "nonadmin-fixed" $env:FLM_BIN "nonadmin" | Out-Null
+          Test-Serve "medium-fixed" $env:FLM_BIN "medium" | Out-Null
+          if ($bad -gt 0) { throw "$bad pressure cycles failed or were slow" }
 
       - name: Restore window station and desktop DACLs
         if: always()
@@ -195,10 +162,11 @@ jobs:
           Restore-LowDesktop (Join-Path $env:RUNNER_TEMP "i1199-dacl.txt")
           Write-Host "winsta DACL now: $([LowRun]::GetDacl(0))"
 
-      - name: Clear stale flm
+      - name: Clear stale flm and the IFEO key
         if: always()
         shell: powershell
         run: |
+          Remove-Item "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\xrt-smi.exe" -Recurse -Force -ErrorAction SilentlyContinue
           $work = Split-Path (Split-Path $env:GITHUB_WORKSPACE)
           Get-Process -Name flm -ErrorAction SilentlyContinue |
             Where-Object { $_.Path -and $_.Path.StartsWith($work, [StringComparison]::OrdinalIgnoreCase) } |
