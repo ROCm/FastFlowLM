@@ -1,7 +1,7 @@
 # Temporary helper for the #1199 probe (branch only). Starts a command line under a non-admin
 # version of the runner's token: BUILTIN\Administrators deny-only, privileges stripped, Medium
 # integrity. Works even with UAC off, where runas /trustlevel keeps the High token.
-# Usage: . .\issue1199_lowrun.ps1; $pid = Start-LowProcess 'cmd /c ...'
+# Usage: . .\issue1199_lowrun.ps1; $h = Start-LowProcess 'cmd /c ...'; Wait-LowProcess $h 1000
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -24,7 +24,14 @@ public static class LowRun {
         ref STARTUPINFO si, out PROCESS_INFORMATION pi);
     [DllImport("kernel32")] static extern IntPtr GetCurrentProcess();
     [DllImport("kernel32")] static extern bool CloseHandle(IntPtr h);
-    public static int Start(string cmdline) {
+    [DllImport("kernel32")] static extern uint WaitForSingleObject(IntPtr h, uint ms);
+    [DllImport("kernel32")] static extern bool GetExitCodeProcess(IntPtr h, out uint code);
+    // Exit code of a process started by Start, 259 (STILL_ACTIVE) while it runs.
+    public static uint Wait(long handle, uint ms) {
+        uint code; WaitForSingleObject(new IntPtr(handle), ms);
+        GetExitCodeProcess(new IntPtr(handle), out code); return code;
+    }
+    public static long Start(string cmdline) {
         IntPtr tok, low, admins, medium;
         if (!OpenProcessToken(GetCurrentProcess(), 0x0001 | 0x0002 | 0x0008 | 0x0080, out tok))
             throw new Exception("OpenProcessToken " + Marshal.GetLastWin32Error());
@@ -44,10 +51,11 @@ public static class LowRun {
         PROCESS_INFORMATION pi;
         if (!CreateProcessAsUser(low, null, cmdline, IntPtr.Zero, IntPtr.Zero, false, 0x08000000, IntPtr.Zero, null, ref si, out pi))
             throw new Exception("CreateProcessAsUser " + Marshal.GetLastWin32Error());
-        CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(low); CloseHandle(tok);
-        return pi.dwProcessId;
+        CloseHandle(pi.hThread); CloseHandle(low); CloseHandle(tok);
+        return pi.hProcess.ToInt64();
     }
 }
 '@
 
 function Start-LowProcess([string]$CommandLine) { [LowRun]::Start($CommandLine) }
+function Wait-LowProcess([long]$Handle, [uint32]$Ms) { '0x{0:X}' -f [LowRun]::Wait($Handle, $Ms) }
