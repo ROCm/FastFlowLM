@@ -499,7 +499,7 @@ void TestShippedCoreEntriesPullWhatCorelibDefaultsTo() {
     TEST_REQUIRE(amd == std::set<std::string>({
         "phi4-mini-it-core:4b", "qwen3-core:1.7b", "qwen3-core:4b", "qwen3-core:8b",
         "qwen3.5-core:4b", "qwen3.5-core:9b", "qwen3.6-moe-core:35b-a3b", "qwen3.8-core:27b",
-        "gemma4-it-core:e2b", "gemma4-it-core:e4b"}));
+        "gemma4-it-core:e2b", "gemma4-it-core:e4b", "lfm2.5-core:2.6b"}));
 }
 
 const std::vector<std::string> kBaseFiles = {"config.json", "base.gguf"};
