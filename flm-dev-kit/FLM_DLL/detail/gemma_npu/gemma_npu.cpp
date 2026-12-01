@@ -1733,9 +1733,35 @@ void gemma_npu::Impl::_ring_rows_zero(buffer<bf16>& ring, size_t from, size_t to
     }
 }
 
+void gemma_npu::Impl::kv_rows_view::sync(bool to_device){
+    if (rows == 0) return;
+    for (int s = 0; s < 4; s++){
+        const size_t offset_bytes = offsets[s] * sizeof(bf16) + row0 * row_bytes;
+        if (to_device){
+            cache->sync_range_to_device_exact(offset_bytes, rows * row_bytes);
+        }
+        else{
+            cache->sync_range_from_device_exact(offset_bytes, rows * row_bytes);
+        }
+    }
+}
+
+// the global layers' buffers hold MAX_L rows (400 MiB at 64K): the kv_rows_* helpers get views that sync only [row0, row_end)
+std::vector<gemma_npu::Impl::kv_rows_view> gemma_npu::Impl::_kv_rows_views(size_t row0, size_t row_end){
+    std::vector<kv_rows_view> views;
+    views.reserve(this->kv_caches.size());
+    const size_t rows = row_end > row0 ? row_end - row0 : 0;
+    for (auto& cache : this->kv_caches){
+        views.push_back({&cache, {K01_offset, K23_offset, V01_offset, V23_offset}, DK / 2 * sizeof(bf16), row0, rows});
+    }
+    return views;
+}
+
 int gemma_npu::Impl::read_state(hybrid_engine_state& state, int kv_from){
     header_print_r("FLM", "Reading state at context length " + std::to_string(this->current_context_length) + ", K/V rows from " + std::to_string(kv_from));
-    const int length = kv_rows_read(state, this->kv_caches, kv_layout(), this->current_context_length, kv_from, -1, &attn_mask);
+    const int L = this->current_context_length;
+    auto views = this->_kv_rows_views(static_cast<size_t>(std::clamp(kv_from, 0, L)), static_cast<size_t>(L));
+    const int length = kv_rows_read(state, views, kv_layout(), L, kv_from, -1, &attn_mask);
     if (length < 0) return -1;
     // a ring that has not wrapped holds rows [0, length) and zeros above them: save only those rows
     const size_t rows = std::min(static_cast<size_t>(length), static_cast<size_t>(SLIDING_WINDOW));
@@ -1749,7 +1775,8 @@ int gemma_npu::Impl::read_state(hybrid_engine_state& state, int kv_from){
 
 int gemma_npu::Impl::write_state_kv(const hybrid_engine_state& state){
     this->_kv_bfp16_invalidate_all();
-    return kv_rows_write(state, this->kv_caches, kv_layout(), this->MAX_L, &attn_mask);
+    auto views = this->_kv_rows_views(static_cast<size_t>(std::max(state.kv_from, 0)), static_cast<size_t>(std::max(state.context_length, 0)));
+    return kv_rows_write(state, views, kv_layout(), this->MAX_L, &attn_mask);
 }
 
 int gemma_npu::Impl::write_state(const hybrid_engine_state& state){
@@ -1759,7 +1786,8 @@ int gemma_npu::Impl::write_state(const hybrid_engine_state& state){
     for (size_t i = 0; ok && i < kv_caches.size(); i++){
         if (!attn_mask[i] && state.state[i].size() != 4 * rows * DK / 2) ok = false;
     }
-    const int length = ok ? kv_rows_write(state, this->kv_caches, kv_layout(), this->MAX_L, &attn_mask) : -1;
+    auto views = this->_kv_rows_views(static_cast<size_t>(std::max(state.kv_from, 0)), static_cast<size_t>(std::max(state.context_length, 0)));
+    const int length = ok ? kv_rows_write(state, views, kv_layout(), this->MAX_L, &attn_mask) : -1;
     if (length < 0){
         header_print_r("FLM", "No valid state to write");
         return -1;
@@ -1775,7 +1803,8 @@ int gemma_npu::Impl::write_state(const hybrid_engine_state& state){
     }
     this->_kv_bfp16_invalidate_all();
     // rows past the length hold what the requests since the state was read left there: put back the zeros of a fresh engine
-    kv_rows_zero(this->kv_caches, kv_layout(), static_cast<size_t>(length), this->dirty_rows, &attn_mask);
+    auto zero_views = this->_kv_rows_views(static_cast<size_t>(length), this->dirty_rows);
+    kv_rows_zero(zero_views, kv_layout(), static_cast<size_t>(length), this->dirty_rows, &attn_mask);
     this->dirty_rows = static_cast<size_t>(length);
     this->set_context_length(length);
     return length;
@@ -1874,7 +1903,8 @@ int gemma_npu::Impl::restore() {
             this->_kv_bfp16_invalidate_positions(i, restored, std::max(restored, this->dirty_rows));
         }
     }
-    kv_rows_zero(this->kv_caches, kv_layout(), restored, this->dirty_rows, &attn_mask);
+    auto zero_views = this->_kv_rows_views(restored, this->dirty_rows);
+    kv_rows_zero(zero_views, kv_layout(), restored, this->dirty_rows, &attn_mask);
     this->dirty_rows = restored;
     this->set_context_length(checkpoint_context_length); // regenerate sequence
     return checkpoint_context_length;

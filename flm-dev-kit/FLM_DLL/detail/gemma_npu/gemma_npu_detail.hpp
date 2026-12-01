@@ -123,6 +123,17 @@ struct gemma_npu::Impl{
     void _ring_rows_save(buffer<bf16>& ring, bf16* saved, size_t rows);
     void _ring_rows_load(buffer<bf16>& ring, const bf16* saved, size_t rows);
     void _ring_rows_zero(buffer<bf16>& ring, size_t from, size_t to);
+    /// @brief one layer as the kv_rows_* helpers see it: its syncs cover only rows [row0, row0 + rows) of the four streams
+    struct kv_rows_view {
+        buffer<bf16>* cache;
+        size_t offsets[4];
+        size_t row_bytes, row0, rows;
+        bf16* data(){ return cache->data(); }
+        void sync_from_device(){ sync(false); }
+        void sync_to_device(){ sync(true); }
+        void sync(bool to_device);
+    };
+    std::vector<kv_rows_view> _kv_rows_views(size_t row0, size_t row_end);
 
     // prefill on the block-float kernel (README "Prefill on the block-float kernel (P2)"): FLM_GEMMA3_PREFILL_BFP=0 or a missing
     // xclbin keeps the dequant + mm path
