@@ -66,30 +66,28 @@ jobs:
           . .\issue1199_lowrun.ps1
           $d = Join-Path $env:RUNNER_TEMP "i1199"; New-Item -ItemType Directory -Force $d | Out-Null
           icacls $d /grant "*S-1-1-0:(OI)(CI)F" | Out-Null
-          $h = Start-LowProcess "cmd.exe /c exit 7"; Write-Host "cmd exit 7 -> $(Wait-LowProcess $h 15000)"
-          $f = Join-Path $d "who.txt"
-          $h = Start-LowProcess "cmd.exe /c whoami /groups > `"$f`" 2>&1"; Write-Host "whoami -> $(Wait-LowProcess $h 15000)"
-          if (Test-Path $f) { Get-Content $f | Select-String "Mandatory Label|S-1-5-32-544" }
-          $h = Start-LowProcess "C:\Windows\System32\whoami.exe"; Write-Host "whoami.exe direct -> $(Wait-LowProcess $h 15000)"
-          $h = Start-LowProcess "C:\Windows\System32\AMD\xrt-smi.exe configure --pmode turbo"; Write-Host "xrt-smi turbo direct -> $(Wait-LowProcess $h 30000)"
-          & C:\Windows\System32\AMD\xrt-smi.exe examine -r platform 2>&1 | Select-String "Power Mode"
-          $h = Start-LowProcess "C:\Windows\System32\AMD\xrt-smi.exe configure --pmode performance"; Write-Host "xrt-smi performance direct -> $(Wait-LowProcess $h 30000)"
-          & C:\Windows\System32\AMD\xrt-smi.exe examine -r platform 2>&1 | Select-String "Power Mode"
+          foreach ($med in $false, $true) {
+            Write-Host "===== harness, Medium IL: $med"
+            $h = Start-LowProcess "cmd.exe /c exit 7" -Medium:$med; Write-Host "cmd exit 7 -> $(Wait-LowProcess $h 15000)"
+            $f = Join-Path $d "who-$med.txt"
+            $h = Start-LowProcess "cmd.exe /c whoami /groups > `"$f`" 2>&1 & whoami /priv >> `"$f`"" -Medium:$med; Write-Host "whoami -> $(Wait-LowProcess $h 15000)"
+            if (Test-Path $f) { Get-Content $f | Select-String "Mandatory Label|S-1-5-32-544|Enabled|Disabled" }
+          }
           Get-Process -Name xrt-smi -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
-      - name: xrt-smi configure, High and Medium non-admin token
+      - name: xrt-smi configure, High admin and non-admin token
         shell: powershell
         working-directory: .github/script
         run: |
           . .\issue1199_lowrun.ps1
           $d = Join-Path $env:RUNNER_TEMP "i1199"; New-Item -ItemType Directory -Force $d | Out-Null
-          foreach ($tok in "high", "medium") {
+          foreach ($tok in "high", "nonadmin") {
             $log = Join-Path $d "smi-$tok.txt"; $done = Join-Path $d "smi-$tok.done"
             Remove-Item $log, $done -ErrorAction SilentlyContinue
             $cmd = Join-Path $d "smi-$tok.cmd"
             Set-Content $cmd -Encoding ASCII -Value @(
               "@echo off",
-              "whoami /groups | findstr /c:`"Mandatory Label`" /c:`"S-1-5-32-544`" > `"$log`" 2>&1",
+              "whoami /groups | findstr /c:`"Mandatory Label`" /c:`"S-1-5-32-544`" /c:`"S-1-5-32-545`" > `"$log`" 2>&1",
               "whoami /priv | find /c `"Se`" >> `"$log`" 2>&1",
               "cd /d C:\Windows\System32\AMD",
               "echo start turbo %time% >> `"$log`"",
@@ -107,7 +105,7 @@ jobs:
             $sw = [Diagnostics.Stopwatch]::StartNew()
             while (-not (Test-Path $done) -and $sw.Elapsed.TotalSeconds -lt 60) { Start-Sleep -Milliseconds 200 }
             if (Test-Path $done) { Write-Host "finished in $($sw.ElapsedMilliseconds) ms" } else { Write-Host "TIMEOUT after 60 s" }
-            if ($tok -eq "medium") { Write-Host "medium cmd exit $(Wait-LowProcess $h 0)" }
+            if ($tok -eq "nonadmin") { Write-Host "nonadmin cmd exit $(Wait-LowProcess $h 0)" }
             if (Test-Path $log) { Get-Content $log }
             Get-Process -Name xrt-smi -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
           }
@@ -125,7 +123,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "pull failed ($b)" }
           }
 
-      - name: flm serve, v1.0.11 and current, High and Medium non-admin token
+      - name: flm serve, v1.0.11 and current, High admin and non-admin token
         shell: powershell
         working-directory: .github/script
         env:
@@ -145,14 +143,14 @@ jobs:
           $port = 52820
           foreach ($ver in "1.0.11", "current") {
             $bin = if ($ver -eq "current") { $env:FLM_BIN } else { $env:FLM_OLD }
-            foreach ($tok in "high", "medium") {
+            foreach ($tok in "high", "nonadmin") {
               $port++
               $log = Join-Path $d "serve-$ver-$tok.txt"; Remove-Item $log -ErrorAction SilentlyContinue
               $cmd = Join-Path $d "serve-$ver-$tok.cmd"
               Set-Content $cmd -Encoding ASCII -Value @(
                 "@echo off",
                 "set FLM_MODEL_PATH=$env:FLM_MODEL_PATH",
-                "whoami /groups | findstr /c:`"Mandatory Label`" /c:`"S-1-5-32-544`" > `"$log`" 2>&1",
+                "whoami /groups | findstr /c:`"Mandatory Label`" /c:`"S-1-5-32-544`" /c:`"S-1-5-32-545`" > `"$log`" 2>&1",
                 "`"$bin`" serve qwen3:0.6b --port $port >> `"$log`" 2>&1")
               Write-Host "===== serve $ver as $tok (port $port)"
               if ($tok -eq "high") { Start-Process cmd.exe -ArgumentList "/c `"$cmd`"" -WindowStyle Hidden }
@@ -168,7 +166,7 @@ jobs:
                 try { $r = Invoke-RestMethod "http://127.0.0.1:$port/v1/chat/completions" -Method Post -ContentType application/json -Body $body -TimeoutSec 120
                       Write-Host "chat: $($r.choices[0].message.content)" } catch { Write-Host "chat FAILED: $_" }
               } else { Write-Host "NOT UP after 120 s" }
-              if ($tok -eq "medium") { Write-Host "medium cmd exit $(Wait-LowProcess $h 0)" }
+              if ($tok -eq "nonadmin") { Write-Host "nonadmin cmd exit $(Wait-LowProcess $h 0)" }
               Get-Process -Name xrt-smi -ErrorAction SilentlyContinue | Format-Table Id, StartTime
               Stop-Flm
               if (Test-Path $log) { Write-Host "--- log"; Get-Content $log | Select-Object -First 30 }

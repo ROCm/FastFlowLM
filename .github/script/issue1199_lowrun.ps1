@@ -1,6 +1,6 @@
 # Temporary helper for the #1199 probe (branch only). Starts a command line under a non-admin
-# version of the runner's token: BUILTIN\Administrators deny-only, privileges stripped, Medium
-# integrity. Works even with UAC off, where runas /trustlevel keeps the High token.
+# version of the runner's token: BUILTIN\Administrators deny-only, privileges stripped, optionally
+# Medium integrity. Works even with UAC off, where runas /trustlevel keeps the admin token.
 # Usage: . .\issue1199_lowrun.ps1; $h = Start-LowProcess 'cmd /c ...'; Wait-LowProcess $h 1000
 Add-Type -TypeDefinition @'
 using System;
@@ -31,21 +31,21 @@ public static class LowRun {
         uint code; WaitForSingleObject(new IntPtr(handle), ms);
         GetExitCodeProcess(new IntPtr(handle), out code); return code;
     }
-    public static long Start(string cmdline) {
-        IntPtr tok, low, admins, medium;
+    public static long Start(string cmdline, bool medium) {
+        IntPtr tok, low, admins, mediumSid;
         if (!OpenProcessToken(GetCurrentProcess(), 0x0001 | 0x0002 | 0x0008 | 0x0080, out tok))
             throw new Exception("OpenProcessToken " + Marshal.GetLastWin32Error());
         ConvertStringSidToSid("S-1-5-32-544", out admins);
-        ConvertStringSidToSid("S-1-16-8192", out medium);
+        ConvertStringSidToSid("S-1-16-8192", out mediumSid);
         var disable = new[] { new SID_AND_ATTRIBUTES { Sid = admins } };
         // DISABLE_MAX_PRIVILEGE (0x1) | LUA_TOKEN (0x4)
         if (!CreateRestrictedToken(tok, 0x1 | 0x4, 1, disable, 0, IntPtr.Zero, 0, IntPtr.Zero, out low))
             throw new Exception("CreateRestrictedToken " + Marshal.GetLastWin32Error());
-        var tml = new TOKEN_MANDATORY_LABEL { Label = new SID_AND_ATTRIBUTES { Sid = medium, Attributes = 0x20 } };
+        var tml = new TOKEN_MANDATORY_LABEL { Label = new SID_AND_ATTRIBUTES { Sid = mediumSid, Attributes = 0x20 } };
         int size = Marshal.SizeOf(tml);
         IntPtr buf = Marshal.AllocHGlobal(size);
         Marshal.StructureToPtr(tml, buf, false);
-        if (!SetTokenInformation(low, 25, buf, size + GetLengthSid(medium)))
+        if (medium && !SetTokenInformation(low, 25, buf, size + GetLengthSid(mediumSid)))
             throw new Exception("SetTokenInformation " + Marshal.GetLastWin32Error());
         var si = new STARTUPINFO(); si.cb = Marshal.SizeOf(si);
         PROCESS_INFORMATION pi;
@@ -57,5 +57,7 @@ public static class LowRun {
 }
 '@
 
-function Start-LowProcess([string]$CommandLine) { [LowRun]::Start($CommandLine) }
+# -Medium also drops the integrity level to Medium (fails with 0xC0000142 on service runners whose
+# desktop is High-labelled); without it the token keeps High IL but is still not an admin.
+function Start-LowProcess([string]$CommandLine, [switch]$Medium) { [LowRun]::Start($CommandLine, [bool]$Medium) }
 function Wait-LowProcess([long]$Handle, [uint32]$Ms) { '0x{0:X}' -f [LowRun]::Wait($Handle, $Ms) }
