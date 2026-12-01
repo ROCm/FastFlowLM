@@ -91,7 +91,7 @@ jobs:
         run: |
           . .\issue1199_lowrun.ps1
           $d = Join-Path $env:RUNNER_TEMP "i1199"; New-Item -ItemType Directory -Force $d | Out-Null
-          foreach ($tok in "high", "nonadmin") {
+          foreach ($tok in "high", "nonadmin", "medium") {
             $log = Join-Path $d "smi-$tok.txt"; $done = Join-Path $d "smi-$tok.done"
             Remove-Item $log, $done -ErrorAction SilentlyContinue
             $cmd = Join-Path $d "smi-$tok.cmd"
@@ -111,11 +111,11 @@ jobs:
               "echo done > `"$done`"")
             Write-Host "===== xrt-smi as $tok"
             if ($tok -eq "high") { Start-Process cmd.exe -ArgumentList "/c `"$cmd`"" -WindowStyle Hidden }
-            else { $h = Start-LowProcess "cmd.exe /c `"$cmd`"" }
+            else { $h = Start-LowProcess "cmd.exe /c `"$cmd`"" -Medium:($tok -eq "medium") }
             $sw = [Diagnostics.Stopwatch]::StartNew()
             while (-not (Test-Path $done) -and $sw.Elapsed.TotalSeconds -lt 60) { Start-Sleep -Milliseconds 200 }
             if (Test-Path $done) { Write-Host "finished in $($sw.ElapsedMilliseconds) ms" } else { Write-Host "TIMEOUT after 60 s" }
-            if ($tok -eq "nonadmin") { Write-Host "nonadmin cmd exit $(Wait-LowProcess $h 0)" }
+            if ($tok -ne "high") { Write-Host "$tok cmd exit $(Wait-LowProcess $h 0)" }
             if (Test-Path $log) { Get-Content $log }
             Get-Process -Name xrt-smi -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
           }
@@ -155,7 +155,7 @@ jobs:
           $port = 52820
           foreach ($ver in "1.0.11", "1.0.14", "current") {
             $bin = @{ "1.0.11" = $env:FLM_OLD; "1.0.14" = $env:FLM_1014; "current" = $env:FLM_BIN }[$ver]
-            foreach ($tok in "high", "nonadmin") {
+            foreach ($tok in "high", "nonadmin", "medium") {
               $port++
               $log = Join-Path $d "serve-$ver-$tok.txt"; Remove-Item $log -ErrorAction SilentlyContinue
               $cmd = Join-Path $d "serve-$ver-$tok.cmd"
@@ -166,7 +166,7 @@ jobs:
                 "`"$bin`" serve qwen3:0.6b --port $port >> `"$log`" 2>&1")
               Write-Host "===== serve $ver as $tok (port $port)"
               if ($tok -eq "high") { Start-Process cmd.exe -ArgumentList "/c `"$cmd`"" -WindowStyle Hidden }
-              else { $h = Start-LowProcess "cmd.exe /c `"$cmd`"" }
+              else { $h = Start-LowProcess "cmd.exe /c `"$cmd`"" -Medium:($tok -eq "medium") }
               $sw = [Diagnostics.Stopwatch]::StartNew(); $up = $false
               while ($sw.Elapsed.TotalSeconds -lt 120) {
                 try { Invoke-RestMethod "http://127.0.0.1:$port/v1/models" -TimeoutSec 2 | Out-Null; $up = $true; break } catch {}
@@ -178,7 +178,7 @@ jobs:
                 try { $r = Invoke-RestMethod "http://127.0.0.1:$port/v1/chat/completions" -Method Post -ContentType application/json -Body $body -TimeoutSec 120
                       Write-Host "chat: $($r.choices[0].message.content)" } catch { Write-Host "chat FAILED: $_" }
               } else { Write-Host "NOT UP after 120 s" }
-              if ($tok -eq "nonadmin") { Write-Host "nonadmin cmd exit $(Wait-LowProcess $h 0)" }
+              if ($tok -ne "high") { Write-Host "$tok cmd exit $(Wait-LowProcess $h 0)" }
               Get-Process -Name xrt-smi -ErrorAction SilentlyContinue | Format-Table Id, StartTime
               Stop-Flm
               if (Test-Path $log) { Write-Host "--- log"; Get-Content $log | Select-Object -First 30 }
