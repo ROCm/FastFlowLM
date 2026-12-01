@@ -3,7 +3,6 @@
 #include "utils/utils.hpp"
 #include "AutoModel/backend_contract.hpp"
 
-#include <cstdlib>
 #include <mutex>
 #include <system_error>
 
@@ -43,6 +42,47 @@ static flm_rt::device* open_npu_device() {
     }
 }
 
+#ifdef _WIN32
+/// \brief Set the NPU power mode with the driver's xrt-smi, without letting it hold up the model load.
+/// xrt-smi.exe is started directly (no cmd.exe), with no console window and no inherited handles,
+/// and is given kWaitMs; it normally returns in ~0.15 s. A failure or a timeout costs only the power
+/// mode: the NPU keeps its current mode and the model still loads (#1199).
+static void configure_power_mode(const std::string& power_mode) {
+    constexpr DWORD kWaitMs = 10000;
+    wchar_t system_dir[MAX_PATH];
+    const UINT length = GetSystemDirectoryW(system_dir, MAX_PATH);
+    const std::wstring exe = (length > 0 && length < MAX_PATH ? std::wstring(system_dir, length)
+                                                              : std::wstring(L"C:\\Windows\\System32")) +
+                             L"\\AMD\\xrt-smi.exe";
+    std::wstring command = L"\"" + exe + L"\" configure --pmode " +
+                           std::wstring(power_mode.begin(), power_mode.end());
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+                        nullptr, &startup, &process)) {
+        header_print("WARNING", "Could not start xrt-smi to set the NPU power mode (Windows error "
+                                    << GetLastError() << "); the NPU keeps its current power mode");
+        return;
+    }
+    CloseHandle(process.hThread);
+    const DWORD wait = WaitForSingleObject(process.hProcess, kWaitMs);
+    DWORD exit_code = 0;
+    if (wait == WAIT_TIMEOUT) {
+        TerminateProcess(process.hProcess, 1);
+        header_print("WARNING", "xrt-smi did not set the NPU power mode within " << kWaitMs / 1000
+                                    << " s; stopped it, the NPU keeps its current power mode");
+    } else if (wait != WAIT_OBJECT_0 || !GetExitCodeProcess(process.hProcess, &exit_code)) {
+        header_print("WARNING", "Lost track of xrt-smi while setting the NPU power mode; the NPU may keep "
+                                "its current power mode");
+    } else if (exit_code != 0) {
+        header_print("WARNING", "xrt-smi could not set the NPU power mode to " << power_mode << " (exit code "
+                                    << exit_code << "); the NPU keeps its current power mode");
+    }
+    CloseHandle(process.hProcess);
+}
+#endif
+
 flm_rt::device* require_npu_device(flm_rt::device* shared_device,
                                    const std::string& power_mode) {
 #ifdef _WIN32
@@ -56,11 +96,9 @@ flm_rt::device* require_npu_device(flm_rt::device* shared_device,
 #ifdef _WIN32
     static std::once_flag power_configured;
     std::call_once(power_configured, [&] {
-        const std::string cmd = "cd \"C:\\Windows\\System32\\AMD\" && .\\xrt-smi.exe configure --pmode " +
-                                power_mode + " > NUL 2>&1";
         header_print("FLM", "Configuring NPU Power Mode to " + power_mode +
                              (power_mode == "performance" ? " (flm default)" : ""));
-        (void)std::system(cmd.c_str());
+        configure_power_mode(power_mode);
     });
 #endif
     return device;
