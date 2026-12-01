@@ -11,7 +11,6 @@
 #include "minicpm_v_bf16_model_def.hpp"
 #include "minicpm_v_bf16_prefill.hpp"
 #include "utils/avx512_util.hpp"
-#include "embedding_q8_0.hpp"
 #include "minicpm_v_bf16_decode_wait.hpp"
 #include "embedding_bf16_mapped.hpp"
 
@@ -72,21 +71,13 @@ struct minicpm_v_4_7_bf16_npu::Impl{
     std::vector<buffer<bf16>> beta_proj_cpu;
 
     buffer<bf16> x;
-    /// @brief bf16 token embedding table, used when the checkpoint carries
-    ///        model.embed_tokens.weight (mapped from model.q4nx, copied if it cannot be
-    ///        mapped). Exactly one of these two is non-null.
+    /// @brief bf16 token embedding table, model.embed_tokens.weight (mapped from model.q4nx,
+    ///        copied if it cannot be mapped). The bf16 package always stores it.
     std::unique_ptr<minicpm_v_bf16_embedding_mapped> embedding;
-    /// @brief fallback table dequantized out of the tied q8_0 lm_head.
-    std::unique_ptr<minicpm_v_bf16_embedding_q8_0> embedding_q8;
 
-    /// @brief token embedding lookup against whichever table was loaded
+    /// @brief token embedding lookup
     void embed_forward(int id, vdtype& y){
-        if (this->embedding){
-            this->embedding->forward(id, y);
-        }
-        else{
-            this->embedding_q8->forward(id, y);
-        }
+        this->embedding->forward(id, y);
     }
 
     /// @brief batch the page-ins of a prompt's embedding rows (no-op unless the table is mapped)

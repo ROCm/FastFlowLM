@@ -21,6 +21,11 @@
 #include <filesystem>
 minicpm_v_4_7_bf16_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, minicpm_v_4_7_bf16_npu* parent_ptr, int MAX_L )
     : config(config), npu(npu_instance), parent_ptr(parent_ptr){
+#if MINICPM_V_DECODE_ON_NPU || MINICPM_V_MM_ON_NPU
+    // The decode layer, the lm_head and the prefill matmul kernels still read the Q4 device layout.
+    throw std::runtime_error("minicpm_v_4_7_bf16_npu: bf16 decode/prefill kernels not ready; build with the =cpu flags "
+                             "(make PREFILL_MM=cpu PREFILL_ATTN=cpu PREFILL_GDN=cpu PREFILL_CONV=cpu DECODE=cpu)");
+#endif
     is_vlm = config.get<bool>("is_vlm", false);
     current_context_length = 0;
     // build the weight-shape definition (dimensions + per-layer weight descriptors)
@@ -313,16 +318,11 @@ void minicpm_v_4_7_bf16_npu::Impl::_load_vision(){
 }
 
 void minicpm_v_4_7_bf16_npu::Impl::load_weights(Q4NX& q4nx){
-    // Newer converters tie the word embeddings and emit only the quantized
-    // lm_head, so fall back to dequantizing the embedding out of it.
-    if (q4nx.has_tensor("model.embed_tokens.weight")){
-        this->embedding = std::make_unique<minicpm_v_bf16_embedding_mapped>(desc.vocab_size, desc.D);
-        this->embedding->init_weights(q4nx, utils::path_join(config.model_path, "model.q4nx"), "model.embed_tokens");
+    if (!q4nx.has_tensor("model.embed_tokens.weight")){
+        throw std::runtime_error("minicpm_v_4_7_bf16_npu: model.q4nx has no model.embed_tokens.weight (not a bf16 package?)");
     }
-    else{
-        this->embedding_q8 = std::make_unique<minicpm_v_bf16_embedding_q8_0>(desc.vocab_size, desc.D);
-        this->embedding_q8->init_weights(q4nx, "lm_head.weight");
-    }
+    this->embedding = std::make_unique<minicpm_v_bf16_embedding_mapped>(desc.vocab_size, desc.D);
+    this->embedding->init_weights(q4nx, utils::path_join(config.model_path, "model.q4nx"), "model.embed_tokens");
 
     for (int i = 0; i < desc.num_hidden_layers; i++){
         if (desc.is_attn_layer(i)){
@@ -344,15 +344,15 @@ void minicpm_v_4_7_bf16_npu::Impl::load_weights(Q4NX& q4nx){
         }
     }
     {
+        // bf16 (rows, D) row-major as stored; the buffer was zeroed, so rows past the file stay zero
         buffer<u8> lm_head_w;
         q4nx.load_weights(lm_head_w, "lm_head.weight");
-
-        if (this->lm_in_layer){
-            desc.reorder_cpy_lm_head_in_layer(this->lm_head_weights.data(), lm_head_w);
+        if (lm_head_w.size() > this->lm_head_weights.size() || lm_head_w.size() % (desc.D * sizeof(bf16)) != 0){
+            throw std::runtime_error("minicpm_v_4_7_bf16_npu: lm_head.weight is " + std::to_string(lm_head_w.size()) +
+                                     " B, expected bf16 rows of " + std::to_string(desc.D) + " and at most " +
+                                     std::to_string(this->lm_head_weights.size()) + " B");
         }
-        else{
-            desc.reorder_cpy_lm_head(this->lm_head_weights.data(), lm_head_w, desc.D, flm_q80, 4);
-        }
+        memcpy(this->lm_head_weights.data(), lm_head_w.data(), lm_head_w.size());
         this->lm_head_weights.sync_to_device();
     }
 
@@ -385,6 +385,7 @@ void minicpm_v_4_7_bf16_npu::Impl::_check_descriptors(Q4NX& q4nx){
     DEBUG_BLOCK(1,
         std::cout << "================ minicpm_v descriptors ================" << std::endl;
         std::cout << std::left << std::setw(56) << "descriptor (representative layer)" << std::setw(8) << "dtype"
+                  << std::setw(16) << "shape {K,N}" << std::setw(12) << "offset"
                   << std::setw(12) << "bytes" << std::setw(8) << "added" << std::setw(8) << "loaded" << "ready" << std::endl;
     )
     for (int kind = 0; kind < 2; kind++){
@@ -392,6 +393,8 @@ void minicpm_v_4_7_bf16_npu::Impl::_check_descriptors(Q4NX& q4nx){
         for (weight_desc_t* d : (kind ? attn_all : lin_all)){
             DEBUG_BLOCK(1,
                 std::cout << std::left << std::setw(56) << d->format_name(rep) << std::setw(8) << (int)d->dtype
+                          << std::setw(16) << ("{" + std::to_string(d->shape[0]) + "," + std::to_string(d->shape[1]) + "}")
+                          << std::setw(12) << d->offset
                           << std::setw(12) << d->get_size() << std::setw(8) << d->added << std::setw(8) << d->loaded
                           << (d->ready() ? "yes" : "NO") << std::endl;
             )
@@ -411,6 +414,7 @@ void minicpm_v_4_7_bf16_npu::Impl::_check_descriptors(Q4NX& q4nx){
                 size_t want = d->get_size();
                 if (d == &attn.attn_q || d == &attn.attn_gate) want *= 2;
                 if (d == &lin.ssm_a || d == &lin.ssm_dt) want = desc.linear_num_v_heads * sizeof(float);
+                if (d == &lin.ssm_alpha || d == &lin.ssm_beta) want = (size_t)desc.linear_num_v_heads * desc.D * sizeof(bf16);
                 if (have != want){
                     failures.push_back(name + ": " + std::to_string(have) + " B in model.q4nx, descriptor expects " + std::to_string(want));
                 }

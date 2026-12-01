@@ -59,7 +59,7 @@ public:
         }
     }
 
-    /// \brief Hint that these token rows are about to be looked up (see minicpm_v_bf16_embedding_q8_0::prefetch).
+    /// \brief Hint that these token rows are about to be looked up (batches the page-ins of a prompt's rows).
     void prefetch(const int* ids, size_t n){
         if (!this->mapped || !this->prefetch_on) return;
         std::vector<size_t> rows;

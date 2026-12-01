@@ -21,6 +21,12 @@
 /// tensor names are the qwen3.5 q4nx names because the weights come through the
 /// existing Qwen35 converter path.
 ///
+/// bf16 package (MiniCPM-V-4.7-1B-BF16-NPU2): every 2-D language weight is flm_bf16, stored row-major (N, K)
+/// in the file and copied unchanged into the device buffers (copy_weight). The descriptor shapes keep the
+/// Q4 engine's {K, N} order (shape[1] is the output dimension the up/gate slicing reads). reorder_cpy*,
+/// minicpm_v_bf16_glu_repack and the lm_head-in-layer helpers are the Q4 device layouts of the NPU kernels;
+/// the engine refuses the NPU language paths at load until the bf16 kernels exist, so they are not used.
+///
 /// Two points the port depends on and that must not be "fixed" without re-measuring:
 ///   * inv_freq[32] below is rope_theta = 1e7 over RoPE_DIM = 256 * 0.25 = 64, i.e.
 ///     1e7^(-i/32). MiniCPM's rope_parameters are byte-identical to Qwen3.5-0.8B's.
@@ -187,7 +193,7 @@ struct minicpm_v_bf16_desc {
 
     inline size_t get_kv_cache_size(uint32_t MAX_L) const { return (size_t)MAX_L * (DK + DV); }
     inline size_t get_linear_cache_size() { return (size_t)(conv_kernel_size - 1) * (Linear_DQ + Linear_DK + Linear_DV) * sizeof(bf16) + (size_t)linear_num_v_heads * linear_v_head_dim * linear_qk_head_dim * sizeof(float); }
-    inline size_t get_lm_head_w_size() { return (size_t)vocab_size_padded * D + (size_t)vocab_size_padded * D / 32 * 2; }
+    inline size_t get_lm_head_w_size() { return (size_t)vocab_size_padded * D * sizeof(bf16); }
     inline size_t get_conv_w_size() { return (size_t)conv_kernel_size * (Linear_DQ + Linear_DK + Linear_DV) * sizeof(bf16); }
     inline size_t get_s_offset() { return (size_t)(conv_kernel_size - 1) * (Linear_DQ + Linear_DK + Linear_DV); }
 
@@ -276,18 +282,18 @@ struct minicpm_v_bf16_desc {
         for (size_t i = 0; i < num_hidden_layers; i++){
             if (is_attn_layer(i)){
                 auto layer = std::make_unique<minicpm_v_bf16_attn_layer>();
-                layer->attn_k = weight_desc_t(flm_q4k, {D, DK}, "model.layers.%d.self_attn.k_proj.weight");
+                layer->attn_k = weight_desc_t(flm_bf16, {D, DK}, "model.layers.%d.self_attn.k_proj.weight");
                 layer->attn_k_norm = weight_desc_t(flm_bf16, {DH}, "model.layers.%d.self_attn.k_norm.weight");
                 layer->input_layer_norm = weight_desc_t(flm_bf16, {D}, "model.layers.%d.input_layernorm.weight");
-                layer->attn_q = weight_desc_t(flm_q4k, {D, DQ}, "model.layers.%d.self_attn.q_proj.weight");
+                layer->attn_q = weight_desc_t(flm_bf16, {D, DQ}, "model.layers.%d.self_attn.q_proj.weight");
                 layer->attn_q_norm = weight_desc_t(flm_bf16, {DH}, "model.layers.%d.self_attn.q_norm.weight");
-                layer->attn_v = weight_desc_t(flm_q4k, {D, DV}, "model.layers.%d.self_attn.v_proj.weight");
-                layer->ffn_down = weight_desc_t(flm_q4k, {intermediate_size, D}, "model.layers.%d.mlp.down_proj.weight");
-                layer->ffn_up = weight_desc_t(flm_q4k, {D, intermediate_size}, "model.layers.%d.mlp.up_proj.weight");
-                layer->ffn_gate = weight_desc_t(flm_q4k, {D, intermediate_size}, "model.layers.%d.mlp.gate_proj.weight");
+                layer->attn_v = weight_desc_t(flm_bf16, {D, DV}, "model.layers.%d.self_attn.v_proj.weight");
+                layer->ffn_down = weight_desc_t(flm_bf16, {intermediate_size, D}, "model.layers.%d.mlp.down_proj.weight");
+                layer->ffn_up = weight_desc_t(flm_bf16, {D, intermediate_size}, "model.layers.%d.mlp.up_proj.weight");
+                layer->ffn_gate = weight_desc_t(flm_bf16, {D, intermediate_size}, "model.layers.%d.mlp.gate_proj.weight");
                 layer->post_attntion_norm = weight_desc_t(flm_bf16, {D}, "model.layers.%d.post_attention_layernorm.weight");
-                layer->attn_output = weight_desc_t(flm_q4k, {DQ, D}, "model.layers.%d.self_attn.o_proj.weight");
-                layer->attn_gate = weight_desc_t(flm_q4k, {D, DQ}, "model.layers.%d.self_attn.q_proj.weight"); // special actully merged with q
+                layer->attn_output = weight_desc_t(flm_bf16, {DQ, D}, "model.layers.%d.self_attn.o_proj.weight");
+                layer->attn_gate = weight_desc_t(flm_bf16, {D, DQ}, "model.layers.%d.self_attn.q_proj.weight"); // special actully merged with q
                 if (!is_attn_helper_initialized) {
                     attn_proj_weights_helper.add_weight(layer->ffn_up);
                     attn_proj_weights_helper.add_weight(layer->ffn_gate);
@@ -307,22 +313,22 @@ struct minicpm_v_bf16_desc {
             }
             else{
                 auto layer = std::make_unique<minicpm_v_bf16_linear_layer>();
-                layer->linear_attn_qkv = weight_desc_t(flm_q4k, {D, Linear_DQ + Linear_DK + Linear_DV}, "model.layers.%d.linear_attn.qkv_proj.weight");
-                layer->attn_gate = weight_desc_t(flm_q4k, {D, Linear_DV}, "model.layers.%d.self_attn.gate_proj.weight");
+                layer->linear_attn_qkv = weight_desc_t(flm_bf16, {D, Linear_DQ + Linear_DK + Linear_DV}, "model.layers.%d.linear_attn.qkv_proj.weight");
+                layer->attn_gate = weight_desc_t(flm_bf16, {D, Linear_DV}, "model.layers.%d.self_attn.gate_proj.weight");
                 layer->ssm_a = weight_desc_t(flm_f32, {linear_num_v_heads_padded}, "model.layers.%d.linear_attn.ssm_a");
-                layer->ssm_alpha = weight_desc_t(flm_q80, {D, linear_num_v_heads_padded}, "model.layers.%d.linear_attn.ssm_alpha_proj.weight");
-                layer->ssm_beta = weight_desc_t(flm_q80, {D, linear_num_v_heads_padded}, "model.layers.%d.linear_attn.ssm_beta_proj.weight");
+                layer->ssm_alpha = weight_desc_t(flm_bf16, {D, linear_num_v_heads_padded}, "model.layers.%d.linear_attn.ssm_alpha_proj.weight");
+                layer->ssm_beta = weight_desc_t(flm_bf16, {D, linear_num_v_heads_padded}, "model.layers.%d.linear_attn.ssm_beta_proj.weight");
                 layer->ssm_conv1d = weight_desc_t(flm_bf16, {Linear_DV + Linear_DQ + Linear_DK, conv_kernel_size}, "model.layers.%d.linear_attn.ssm_conv1d.weight");
                 layer->ssm_dt = weight_desc_t(flm_f32, {linear_num_v_heads_padded}, "model.layers.%d.linear_attn.ssm_dt.bias");
                 layer->ssm_norm = weight_desc_t(flm_bf16, {linear_v_head_dim}, "model.layers.%d.linear_attn.ssm_norm.weight");
-                layer->ssm_out = weight_desc_t(flm_q4k, {Linear_DV, D}, "model.layers.%d.linear_attn.ssm_out_proj.weight");
+                layer->ssm_out = weight_desc_t(flm_bf16, {Linear_DV, D}, "model.layers.%d.linear_attn.ssm_out_proj.weight");
                 layer->ssm_alpha_cpu = weight_desc_t(flm_bf16, {D, linear_num_v_heads}, "model.layers.%d.linear_attn.ssm_alpha_proj.bf16.weight");
                 layer->ssm_beta_cpu = weight_desc_t(flm_bf16, {D, linear_num_v_heads}, "model.layers.%d.linear_attn.ssm_beta_proj.bf16.weight");
                 layer->post_attntion_norm = weight_desc_t(flm_bf16, {D}, "model.layers.%d.post_attention_layernorm.weight");
                 layer->input_layer_norm = weight_desc_t(flm_bf16, {D}, "model.layers.%d.input_layernorm.weight");
-                layer->ffn_down = weight_desc_t(flm_q4k, {intermediate_size, D}, "model.layers.%d.mlp.down_proj.weight");
-                layer->ffn_up = weight_desc_t(flm_q4k, {D, intermediate_size}, "model.layers.%d.mlp.up_proj.weight");
-                layer->ffn_gate = weight_desc_t(flm_q4k, {D, intermediate_size}, "model.layers.%d.mlp.gate_proj.weight");
+                layer->ffn_down = weight_desc_t(flm_bf16, {intermediate_size, D}, "model.layers.%d.mlp.down_proj.weight");
+                layer->ffn_up = weight_desc_t(flm_bf16, {D, intermediate_size}, "model.layers.%d.mlp.up_proj.weight");
+                layer->ffn_gate = weight_desc_t(flm_bf16, {D, intermediate_size}, "model.layers.%d.mlp.gate_proj.weight");
                 if (!is_linear_helper_initialized) {
                     linear_proj_weights_helper.add_weight(layer->ffn_up);
                     linear_proj_weights_helper.add_weight(layer->ffn_gate);
@@ -475,6 +481,13 @@ struct minicpm_v_bf16_desc {
         }
     }
 
+    /// @brief A bf16 weight goes to the device buffer exactly as model.q4nx stores it: row-major (N, K).
+    ///        The bf16 decode/prefill kernels may need a blocked layout later; only this function and
+    ///        minicpm_v_bf16_cpu::dequant_row_block() would change.
+    static void copy_weight(u8* dst, const buffer<u8>& src){
+        memcpy(dst, src.data(), src.size());
+    }
+
     void load_linear_weights(int layer_idx, Q4NX& q4nx, buffer<u8>& proj_weights, buffer<bf16>& rms_weights, buffer<bf16>& ssm_weights, buffer<bf16>& alpha_proj_cpu, buffer<bf16>& beta_proj_cpu){
         constexpr int UP_GATE_OUTDIM_REORDEER = 512;
         minicpm_v_bf16_linear_layer& _weight_desc = static_cast<minicpm_v_bf16_linear_layer&>(*this->weight_desc[this->lin_idx]);
@@ -487,7 +500,7 @@ struct minicpm_v_bf16_desc {
             buffer<u8> w;
             q4nx.load_weights(w, desc.format_name(layer_idx));
             LOG_VERBOSE(1, "Copying qkv weights to buffer");
-            reorder_cpy(w_ptr, w, D, desc.dtype);
+            copy_weight(w_ptr, w);
             desc.load();
         }
         // read gate weights
@@ -498,7 +511,7 @@ struct minicpm_v_bf16_desc {
             buffer<u8> w;
             q4nx.load_weights(w, desc.format_name(layer_idx));
             LOG_VERBOSE(1, "Copying qkv weights to buffer");
-            reorder_cpy(w_ptr, w, D, desc.dtype);
+            copy_weight(w_ptr, w);
             desc.load();
         }
         // read o weights
@@ -509,7 +522,7 @@ struct minicpm_v_bf16_desc {
             buffer<u8> w;
             q4nx.load_weights(w, desc.format_name(layer_idx));
             assert(w_ptr + w.size() <= proj_weights.end());
-            reorder_cpy(w_ptr, w, Linear_DV, desc.dtype);
+            copy_weight(w_ptr, w);
             desc.load();
         }
         // read up weights
@@ -533,9 +546,9 @@ struct minicpm_v_bf16_desc {
             for (int i = 0; i < slices; i++) {
                 buffer<u8> up_slice = buffer<u8>(w_up.data() + i * slice_size, slice_size);
                 buffer<u8> gate_slice = buffer<u8>(w_gate.data() + i * slice_size, slice_size);
-                reorder_cpy(w_ptr, up_slice, D, _weight_desc.ffn_up.dtype);
+                copy_weight(w_ptr, up_slice);
                 w_ptr += slice_size;
-                reorder_cpy(w_ptr, gate_slice, D, _weight_desc.ffn_gate.dtype);
+                copy_weight(w_ptr, gate_slice);
                 w_ptr += slice_size;
             }
             desc_up.load();
@@ -549,7 +562,7 @@ struct minicpm_v_bf16_desc {
             u8* w_ptr = w_ptr_begin + desc.offset;
             buffer<u8> w;
             q4nx.load_weights(w, desc.format_name(layer_idx));
-            reorder_cpy(w_ptr, w, intermediate_size, desc.dtype);
+            copy_weight(w_ptr, w);
             desc.load();
         }
 
@@ -619,8 +632,11 @@ struct minicpm_v_bf16_desc {
             q4nx.load_weights(alpha, desc_alpha.format_name(layer_idx));
             q4nx.load_weights(beta, desc_beta.format_name(layer_idx));
 
-            memcpy(other_weights_begin + desc_alpha.offset, alpha.data(), desc_alpha.get_size());
-            memcpy(other_weights_begin + desc_beta.offset, beta.data(), desc_beta.get_size());
+            // the file has the 16 real heads; the descriptor rows up to linear_num_v_heads_padded stay zero
+            memset(other_weights_begin + desc_alpha.offset, 0, desc_alpha.get_size());
+            memset(other_weights_begin + desc_beta.offset, 0, desc_beta.get_size());
+            memcpy(other_weights_begin + desc_alpha.offset, alpha.data(), alpha.size() * sizeof(bf16));
+            memcpy(other_weights_begin + desc_beta.offset, beta.data(), beta.size() * sizeof(bf16));
 
             desc_alpha.load();
             desc_beta.load();
@@ -669,13 +685,13 @@ struct minicpm_v_bf16_desc {
             size_t w_q_gate_size = w_q.size();
             buffer<u8> w_q_q(w_q.data(),w_q_gate_size / 2);
             buffer<u8> w_gate(w_q.data() + w_q_gate_size / 2, w_q_gate_size / 2);
-            reorder_cpy(w_ptr, w_q_q, D, desc_q.dtype);
+            copy_weight(w_ptr, w_q_q);
             w_ptr += desc_q.get_size();
-            reorder_cpy(w_ptr, w_k, D, desc_k.dtype);
+            copy_weight(w_ptr, w_k);
             w_ptr += desc_k.get_size();
-            reorder_cpy(w_ptr, w_v, D, desc_v.dtype);
+            copy_weight(w_ptr, w_v);
             w_ptr += desc_v.get_size();
-            reorder_cpy(w_ptr, w_gate, D, desc_gate.dtype);
+            copy_weight(w_ptr, w_gate);
             desc_q.load();
             desc_k.load();
             desc_v.load();
@@ -688,7 +704,7 @@ struct minicpm_v_bf16_desc {
             u8* w_ptr = w_ptr_begin + desc.offset;
             buffer<u8> w_o;
             q4nx.load_weights(w_o, desc.format_name(layer_idx));
-            reorder_cpy(w_ptr, w_o, DQ, desc.dtype);
+            copy_weight(w_ptr, w_o);
             desc.load();
         }
         // read up/gate weights
@@ -711,9 +727,9 @@ struct minicpm_v_bf16_desc {
             for (int i = 0; i < slices; i++) {
                 buffer<u8> up_slice = buffer<u8>(w_up.data() + i * slice_size, slice_size);
                 buffer<u8> gate_slice = buffer<u8>(w_gate.data() + i * slice_size, slice_size);
-                reorder_cpy(w_ptr, up_slice, D, desc_up.dtype);
+                copy_weight(w_ptr, up_slice);
                 w_ptr += slice_size;
-                reorder_cpy(w_ptr, gate_slice, D, desc_gate.dtype);
+                copy_weight(w_ptr, gate_slice);
                 w_ptr += slice_size;
             }
             desc_up.load();
@@ -727,7 +743,7 @@ struct minicpm_v_bf16_desc {
             u8* w_ptr = w_ptr_begin + desc.offset;
             buffer<u8> w_down;
             q4nx.load_weights(w_down, desc.format_name(layer_idx));
-            reorder_cpy(w_ptr, w_down, intermediate_size, desc.dtype);
+            copy_weight(w_ptr, w_down);
             desc.load();
         }
         // read rms weights
