@@ -644,7 +644,9 @@ void test_openrouter_reasoning() {
         CHECK(normalize_chat_reasoning(req, param, error) == valid);
         CHECK_EQ(param, path);
         if (valid && level) {
-            CHECK(req.value("reasoning_effort", std::string()) == level);
+            auto expected = before;
+            expected["reasoning_effort"] = level;
+            CHECK(req == expected);
             const json tools = json::array();
             chat_constraint_request constraint;
             CHECK(chat_constraint_request_from_openai(req, tools, constraint, error));
@@ -675,9 +677,31 @@ void test_openrouter_reasoning() {
     check({{"reasoning", {{"enabled", true}}}, {"reasoning_effort", "0.5"}}, nullptr, "reasoning_effort", false);
     check({{"reasoning", {{"effort", "none"}, {"enabled", true}}}}, nullptr, "reasoning.enabled", false);
     check({{"reasoning", {{"enabled", "false"}}}}, nullptr, "reasoning.enabled", false);
-    check({{"reasoning", {{"exclude", false}}}}, nullptr, "reasoning.exclude", false);
-    check({{"reasoning", {{"max_tokens", 16}}}}, nullptr, "reasoning.max_tokens", false);
-    check({{"reasoning", {{"summary", nullptr}}}}, nullptr, "reasoning.summary", false);
+    check({{"reasoning", {{"exclude", false}, {"summary", "concise"}}}, {"reasoning_effort", "no_think"}},
+          nullptr, "reasoning_effort");
+    check({{"reasoning", {{"effort", "low"}, {"exclude", false}, {"future_option", 1}}}},
+          "low", "reasoning.effort");
+    for (auto bad : {json(true), json("false")}) {
+        check({{"reasoning", {{"exclude", bad}}}}, nullptr, "reasoning.exclude", false);
+    }
+    check({{"reasoning", {{"max_tokens", 1}}}, {"max_tokens", 64}}, "medium", "reasoning.max_tokens");
+    check({{"reasoning", {{"max_tokens", json::number_unsigned_t{1} << 63}}}}, "medium", "reasoning.max_tokens");
+    check({{"reasoning", {{"max_tokens", 16}, {"enabled", true}}}}, "medium", "reasoning.enabled");
+    check({{"reasoning", {{"max_tokens", 16}, {"enabled", false}}}}, "none", "reasoning.enabled");
+    for (bool value : {false, true}) {
+        check({{"reasoning", {{"max_tokens", 16}}}, {"think", value}}, nullptr, "reasoning_effort");
+        check({{"reasoning", {{"max_tokens", 16}}}, {"chat_template_kwargs", {{"enable_thinking", value}}}},
+              nullptr, "reasoning_effort");
+    }
+    check({{"reasoning", {{"max_tokens", 16}, {"enabled", true}}}, {"think", false}},
+          nullptr, "reasoning.enabled", false);
+    check({{"reasoning", {{"max_tokens", 16}, {"effort", "none"}}}}, nullptr, "reasoning.max_tokens", false);
+    check({{"reasoning", {{"max_tokens", 16}}}, {"reasoning_effort", "high"}}, nullptr, "reasoning.max_tokens", false);
+    for (auto bad : {json(0), json(-1), json(4.0), json("4"), json(true)}) {
+        check({{"reasoning", {{"max_tokens", bad}}}}, nullptr, "reasoning.max_tokens", false);
+    }
+    check({{"reasoning", {{"max_tokens", 16}}}, {"chat_template_kwargs", {{"enable_thinking", "false"}}}},
+          nullptr, "chat_template_kwargs.enable_thinking", false);
     check({{"reasoning", {{"enabled", true}}}, {"think", false}}, nullptr, "reasoning.enabled", false);
     check({{"reasoning", {{"effort", "none"}}}, {"chat_template_kwargs", {{"enable_thinking", true}}}},
           nullptr, "reasoning.effort", false);

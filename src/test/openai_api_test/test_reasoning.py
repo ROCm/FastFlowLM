@@ -484,8 +484,11 @@ def openrouter_errors(api: Api) -> None:
     for fields, param in [
         ({"reasoning": {"effort": "bogus"}}, "reasoning.effort"),
         ({"reasoning": {"enabled": 1}}, "reasoning.enabled"),
-        ({"reasoning": {"max_tokens": 4}}, "reasoning.max_tokens"),
+        ({"reasoning": {"max_tokens": 0}}, "reasoning.max_tokens"),
+        ({"reasoning": {"max_tokens": 4, "effort": "none"}}, "reasoning.max_tokens"),
+        ({"reasoning": {"max_tokens": 4}, "reasoning_effort": "high"}, "reasoning.max_tokens"),
         ({"reasoning": {"exclude": True}}, "reasoning.exclude"),
+        ({"reasoning": {"exclude": "false"}}, "reasoning.exclude"),
         ({"reasoning": {"effort": "none"}, "think": True}, "reasoning.effort"),
         ({"reasoning": {"enabled": False}, "reasoning_effort": "high"}, "reasoning.enabled"),
     ]:
@@ -531,6 +534,13 @@ def openrouter_effort(api: Api) -> None:
             native = thinks({"reasoning_effort": level}, stream)
             expect(native == (level != "none"), f"native {level} control did not work")
             expect(thinks({"reasoning": obj}, stream) == native, f"{obj} != native {level}, stream={stream}")
+        for fields, expected in [
+            ({"reasoning": {"exclude": False, "summary": "concise"}}, before),
+            ({"reasoning": {"max_tokens": 1}}, True),
+            ({"reasoning": {"max_tokens": 1, "enabled": False}}, False),
+            ({"reasoning": {"max_tokens": 1}, "think": False}, False),
+        ]:
+            expect(thinks(fields, stream) == expected, f"{fields}, stream={stream}: expected reasoning={expected}")
         expect(thinks({"reasoning": {"enabled": not before}}, stream) != before, "opposite setting had no effect")
         conflict = {**default, "reasoning": {"enabled": False}, "reasoning_effort": "high"}
         expect(api.post(conflict).status == 400, "conflicting effort succeeded")
