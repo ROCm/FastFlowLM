@@ -73,11 +73,11 @@ struct program_args_t {
 };
 
 // Parse the value of an on/off switch such as --think or --tools (case-insensitive).
-// Empty leaves the value unset (the chat template decides). Returns false when the value is not on/off.
+// Accepts on/off, true/false and 1/0. Anything else, including an empty string, is refused.
+// An omitted flag never reaches here: the caller treats that empty string as unset.
 inline bool parse_on_off(std::string value, std::optional<bool>& out) {
     std::transform(value.begin(), value.end(), value.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (value.empty()) { out = std::nullopt; return true; }
     if (value == "on" || value == "true" || value == "1") { out = true; return true; }
     if (value == "off" || value == "false" || value == "0") { out = false; return true; }
     return false;
