@@ -73,8 +73,13 @@ bool normalize_chat_reasoning(json& request, std::string& param, std::string& er
                 ? "reasoning.max_tokens cannot be combined with reasoning.effort"
                 : "reasoning.max_tokens cannot be combined with reasoning_effort");
     }
-    const bool has_alias = !effort.is_null() || !enabled.is_null();
-    if (!has_alias && budget.is_null()) return true;
+    if (effort.is_null() && enabled.is_null()) {
+        if (budget.is_null() || !field(request, "think").is_null() ||
+            field(field(request, "chat_template_kwargs"), "enable_thinking").is_boolean()) return true;
+        param = "reasoning.max_tokens";
+        request["reasoning_effort"] = "medium";
+        return true;
+    }
     auto standard = [](const json& v) {
         return v.is_string() && canonical_reasoning_effort(v.get_ref<const std::string&>()).has_value();
     };
@@ -90,32 +95,26 @@ bool normalize_chat_reasoning(json& request, std::string& param, std::string& er
     // Keep the raw label: Inkling distinguishes levels that other models map to "high".
     const std::string level = !effort.is_null() ? effort.get<std::string>() :
                               !native.is_null() ? native.get<std::string>() :
-                              enabled == false ? "none" : "medium";
+                              enabled.get<bool>() ? "medium" : "none";
     const bool on = level != "none";
-    if (has_alias) param = effort.is_null() ? "reasoning.enabled" : "reasoning.effort";
+    param = effort.is_null() ? "reasoning.enabled" : "reasoning.effort";
     if (!enabled.is_null() && enabled != on)
         return reject("reasoning.enabled", effort.is_null() ? "reasoning.enabled contradicts reasoning_effort" :
                                                              "reasoning.enabled contradicts reasoning.effort");
     auto agrees = [&](const json& value, const char* name) {
         if (value.is_null()) return true;
         if (!value.is_boolean()) return reject(name, std::string(name) + " must be a boolean");
-        if (has_alias && value != on) {
+        if (value != on) {
             error = param + " contradicts " + name;
             return false;
         }
         return true;
     };
-    const auto& think = field(request, "think");
-    if (!agrees(think, "think")) return false;
+    if (!agrees(field(request, "think"), "think")) return false;
     const auto& kwargs = field(request, "chat_template_kwargs");
     if (!kwargs.is_null() && !kwargs.is_object())
         return reject("chat_template_kwargs", "chat_template_kwargs must be an object");
-    const auto& template_think = field(kwargs, "enable_thinking");
-    if (!agrees(template_think, "chat_template_kwargs.enable_thinking")) return false;
-    if (!has_alias) {
-        if (!think.is_null() || !template_think.is_null()) return true;
-        param = "reasoning.max_tokens";
-    }
+    if (!agrees(field(kwargs, "enable_thinking"), "chat_template_kwargs.enable_thinking")) return false;
     if (native.is_null()) request["reasoning_effort"] = level;
     return true;
 }

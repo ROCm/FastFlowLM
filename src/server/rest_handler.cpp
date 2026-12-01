@@ -1410,14 +1410,14 @@ void RestHandler::handle_openai_chat_completion(json request,
                                                std::function<void(const json&)> send_response,
                                                StreamResponseCallback send_streaming_response,
                                                std::shared_ptr<CancellationToken> cancellation_token) {
-    if (auto error = flm::openai::validate_generation_params(request, /*chat=*/true)) {
-        send_response(*error);
-        return;
-    }
     openai_chat_sink sink(send_response, send_streaming_response, stream_include_usage(request));
     std::string effort_param, error;
     if (!normalize_chat_reasoning(request, effort_param, error)) {
         sink.on_error({400, "invalid_request_error", error, effort_param, std::nullopt});
+        return;
+    }
+    if (auto invalid = flm::openai::validate_generation_params(request, /*chat=*/true)) {
+        send_response(*invalid);
         return;
     }
     run_chat_turn(request, sink, cancellation_token, effort_param);
@@ -1524,10 +1524,12 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& sink,
         bool pre_is_inkling = false;
         bool pre_is_gpt_oss = false;
         bool pre_is_hy_memory = false;
+        bool pre_reads_template_think = false;
         if (model == "model-faker") {
             pre_is_inkling = dynamic_cast<Inkling2*>(auto_chat_engine.get()) != nullptr;
             pre_is_gpt_oss = dynamic_cast<GPT_OSS*>(auto_chat_engine.get()) != nullptr;
             pre_is_hy_memory = dynamic_cast<HyMemory*>(auto_chat_engine.get()) != nullptr;
+            pre_reads_template_think = dynamic_cast<Qwen3_5VL*>(auto_chat_engine.get()) != nullptr;
         } else {
             const auto info = supported_models.get_model_info(supported_models.rectify_model_tag(model)).second;
             const std::string family = info.contains("details") && info["details"].is_object()
@@ -1535,6 +1537,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& sink,
             pre_is_inkling = (family == "inkling-2");
             pre_is_gpt_oss = (family == "gpt-oss");
             pre_is_hy_memory = (family == "hy-memory");
+            pre_reads_template_think = (family == "qwen3.5");
         }
         std::optional<std::string> resolved_effort;
         std::string effort_error;
@@ -1542,6 +1545,24 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& sink,
                                            effort_error, effort_param)) {
             bad_request(effort_error, effort_param);
             return;
+        }
+
+        const auto reasoning = request.find("reasoning");
+        const bool has_reasoning_budget = reasoning != request.end() && reasoning->is_object() &&
+                                          has_value(*reasoning, "max_tokens");
+        auto read_template_think = [&](std::optional<bool>& value) {
+            if (chat_thinking_override_from_openai(request, value, request_error)) return true;
+            const char* param = "";
+            if (has_reasoning_budget) {
+                param = request.at("chat_template_kwargs").is_object()
+                    ? "chat_template_kwargs.enable_thinking" : "chat_template_kwargs";
+            }
+            bad_request(request_error, param);
+            return false;
+        };
+        if (has_reasoning_budget && pre_reads_template_think) {
+            std::optional<bool> preflight_override;
+            if (!read_template_think(preflight_override)) return;
         }
 
         auto load_start_time = time_utils::now();
@@ -1574,10 +1595,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& sink,
         // keeps ignoring it. Refused here, before anything streams.
         std::optional<bool> nested_think;
         if (dynamic_cast<Qwen3_5VL*>(auto_chat_engine.get()) != nullptr) {
-            if (!chat_thinking_override_from_openai(request, nested_think, request_error)) {
-                bad_request(request_error);
-                return;
-            }
+            if (!read_template_think(nested_think)) return;
             if (nested_think.has_value() && !*nested_think) {
                 constraint_request.allow_reasoning = false;
             }
