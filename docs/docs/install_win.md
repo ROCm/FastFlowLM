@@ -36,7 +36,7 @@ A packaged FLM Windows installer is available here:
 
 > To install silently, open PowerShell, navigate (`cd`) to the download folder, and run:
 
-```shell
+```powershell
 .\flm-setup.msi /qn
 ```
 
@@ -70,7 +70,7 @@ flm serve gemma3:4b --pmode balanced
 
 After installation, do a quick test to see if FastFlowLM is properly installed. Open **PowerShell** (`Win + X → I`), and run a model in the terminal (CLI mode):
 
-```shell
+```powershell
 flm run llama3.2:1b
 ```
 

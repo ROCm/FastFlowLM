@@ -9,6 +9,7 @@
 #include "rest_handler.hpp"
 #include "error_model.hpp"
 #include "http_guard.hpp"
+#include "openai_generation_params.hpp"
 #include "wstream_buf.hpp"
 #include "streaming_ostream.hpp"
 #include "streaming_ostream_openai.hpp"
@@ -368,69 +369,11 @@ static bool stream_include_usage(const json& request) {
     return include_usage != options->end() && include_usage->is_boolean() && include_usage->get<bool>();
 }
 
-///@brief Read an OpenAI chat request's logprobs and top_logprobs.
-///@param top_n set to the alternatives wanted per token, or -1 when logprobs is not asked for
-///@param error set to the message for the client when the request is malformed
-///@return false when the request is malformed
-static bool logprobs_request_from_openai(const json& request, int& top_n, std::string& error) {
-    top_n = -1;
-    bool enabled = false;
-    if (has_value(request, "logprobs")) {
-        if (!request.at("logprobs").is_boolean()) {
-            error = "logprobs must be a boolean";
-            return false;
-        }
-        enabled = request.at("logprobs").get<bool>();
-    }
-    if (has_value(request, "top_logprobs")) {
-        const json& n = request.at("top_logprobs");
-        if (!n.is_number_integer() || n.get<int64_t>() < 0 || n.get<int64_t>() > 100) {
-            error = "top_logprobs must be an integer between 0 and 100";
-            return false;
-        }
-        if (!enabled) {
-            error = "top_logprobs requires logprobs to be true";
-            return false;
-        }
-        top_n = static_cast<int>(n.get<int64_t>());
-    }
-    else if (enabled) {
-        top_n = 0;
-    }
-    return true;
-}
-
-///@brief The OpenAI request fields that steer sampling but are not plain numbers to set
-struct openai_sampling_request {
-    /// generated tokens the penalties look at, -1 the whole reply; applies to its own request, like the other sampling fields
-    std::optional<int> penalty_window;
-    /// restarts the random generator for this request only
-    std::optional<uint64_t> seed;
-};
-
-///@brief Read an OpenAI request's repeat_last_n (an FLM extension) and seed.
-///@param error set to the message for the client when the request is malformed
-///@return false when the request is malformed
-static bool sampling_request_from_openai(const json& request, openai_sampling_request& sampling, std::string& error) {
-    if (has_value(request, "repeat_last_n")) {
-        const json& n = request.at("repeat_last_n");
-        if (!n.is_number_integer() || (!n.is_number_unsigned() && n.get<int64_t>() < -1)) {
-            error = "repeat_last_n must be an integer: -1 for the whole reply, 0 to turn the penalties off, or a window size";
-            return false;
-        }
-        // a window longer than any reply is the whole reply
-        sampling.penalty_window = n.is_number_unsigned() && n.get<uint64_t>() > std::numeric_limits<int>::max()
-            ? -1 : static_cast<int>(n.get<int64_t>());
-    }
-    if (has_value(request, "seed")) {
-        const json& s = request.at("seed");
-        if (!s.is_number_integer()) {
-            error = "seed must be an integer";
-            return false;
-        }
-        sampling.seed = s.is_number_unsigned() ? s.get<uint64_t>() : static_cast<uint64_t>(s.get<int64_t>());
-    }
-    return true;
+/// Both completion routes use the same budget for context admission and generation.
+static std::optional<int> output_budget(const json& request) {
+    for (auto key : {"max_tokens", "max_completion_tokens"})
+        if (has_value(request, key)) return request.at(key).get<int>();
+    return std::nullopt;
 }
 
 ///@brief Read an OpenAI chat request's continue_final_message (vLLM's extension) and check
@@ -492,13 +435,14 @@ static std::string continue_final_message_error(const json& messages) {
     return "";
 }
 
-static void apply_sampling_request(AutoModel& engine, const openai_sampling_request& sampling) {
-    if (sampling.penalty_window) {
-        engine.set_penalty_window(*sampling.penalty_window);
+static void apply_sampling_request(AutoModel& engine, const json& request) {
+    if (has_value(request, "repeat_last_n")) {
+        const auto& n = request.at("repeat_last_n");
+        // A window longer than any reply is the whole reply.
+        engine.set_penalty_window(n.get<double>() > (std::numeric_limits<int>::max)()
+            ? -1 : n.get<int>());
     }
-    if (sampling.seed) {
-        engine.set_seed(*sampling.seed);
-    }
+    if (has_value(request, "seed")) engine.set_seed(request.at("seed").get<uint64_t>());
 }
 
 ///@brief Convert OpenAI-style assistant tool_calls + following tool messages into the
@@ -916,10 +860,9 @@ void RestHandler::handle_systemone(const std::string& raw_body,
     send_response(reply);
 }
 
-///@brief Configure chat engine parameters from options and request
-///@param options the options JSON object
+///@brief Restore defaults, then apply sampling and model settings for this request.
 ///@param request the request JSON object
-void RestHandler::configure_chat_engine_parameters(const json& options, const json& request,
+void RestHandler::configure_chat_engine_parameters(const json& request, bool signed_penalties,
                                                    std::optional<bool> nested_think,
                                                    const std::optional<std::string>& reasoning_effort) {
     auto_chat_engine->restore_request_settings();
@@ -939,13 +882,13 @@ void RestHandler::configure_chat_engine_parameters(const json& options, const js
         float min_p = request["min_p"];
         auto_chat_engine->set_minp(min_p);
     }
-    if (has_value(request, "presence_penalty")) {
-        float presence_penalty = request["presence_penalty"];
-        auto_chat_engine->set_presence_penalty(presence_penalty);
-    }
-    if (has_value(request, "frequency_penalty")) {
-        float frequency_penalty = request["frequency_penalty"];
-        auto_chat_engine->set_frequency_penalty(frequency_penalty);
+    if (signed_penalties) {
+        auto_chat_engine->set_additive_penalties(
+            has_value(request, "presence_penalty") ? std::optional<float>(request.at("presence_penalty").get<float>()) : std::nullopt,
+            has_value(request, "frequency_penalty") ? std::optional<float>(request.at("frequency_penalty").get<float>()) : std::nullopt);
+    } else {
+        if (has_value(request, "presence_penalty")) auto_chat_engine->set_presence_penalty(request.at("presence_penalty"));
+        if (has_value(request, "frequency_penalty")) auto_chat_engine->set_frequency_penalty(request.at("frequency_penalty"));
     }
     if (has_value(request, "repetition_penalty")) {
         float repetition_penalty = request["repetition_penalty"];
@@ -1184,7 +1127,7 @@ void RestHandler::handle_chat(const json& request,
         }
         auto load_end_time = time_utils::now();
        
-        configure_chat_engine_parameters(options, request);
+        configure_chat_engine_parameters(request, /*signed_penalties=*/false);
 
         // messages = normalize_messages(messages);
         
@@ -1467,6 +1410,10 @@ void RestHandler::handle_openai_chat_completion(const json& request,
                                                std::function<void(const json&)> send_response,
                                                StreamResponseCallback send_streaming_response,
                                                std::shared_ptr<CancellationToken> cancellation_token) {
+    if (auto error = flm::openai::validate_generation_params(request, /*chat=*/true)) {
+        send_response(*error);
+        return;
+    }
     openai_chat_sink sink(send_response, send_streaming_response, stream_include_usage(request));
     run_chat_turn(request, sink, cancellation_token);
 }
@@ -1516,9 +1463,9 @@ void RestHandler::handle_openai_responses(const json& request,
 }
 
 ///@brief Run one chat turn and report it to a sink
-///@note The one place a chat request is validated, the model loaded and configured, the prompt
-///      inserted and the answer generated. What the client gets, and in which protocol's shape,
-///      is the sink's: this function names no response field.
+///@note The caller supplies checked sampling fields, either from Chat Completions validation
+///      or from the Responses adapter's own field checks. This turn handles model-specific
+///      checks and generation; the sink owns the wire format.
 ///@param request the request, in the Chat Completions shape
 ///@param sink receives the turn: its start, its deltas when streamed, its end, or an error
 ///@param cancellation_token set when the client goes away
@@ -1537,9 +1484,9 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& sink,
         std::string model = value_or(request, "model", current_model_tag);
         const std::string request_backend = value_or(request, "backend", std::string());
         bool stream = value_or(request, "stream", false);
-        int length_limit = value_or(request, "max_tokens", value_or(request, "max_completion_tokens", 4096));
+        const auto budget = output_budget(request);
+        const int length_limit = budget.value_or(4096);
         json tools = value_or(request, "tools", json::array());
-        json options = value_or(request, "options", json::object());
 
         // tool_choice, parallel_tool_calls and response_format become a decoding constraint
         chat_constraint_request constraint_request;
@@ -1553,16 +1500,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& sink,
             // leaves it writing the call's JSON as plain text
             tools = json::array();
         }
-        int logprobs_top_n = -1;
-        if (!logprobs_request_from_openai(request, logprobs_top_n, request_error)) {
-            bad_request(request_error);
-            return;
-        }
-        openai_sampling_request sampling;
-        if (!sampling_request_from_openai(request, sampling, request_error)) {
-            bad_request(request_error);
-            return;
-        }
+        const int logprobs_top_n = value_or(request, "logprobs", false) ? value_or(request, "top_logprobs", 0) : -1;
         bool continue_final = false;
         if (!continue_request_from_openai(request, current_messages, constraint_request, continue_final, request_error)) {
             bad_request(request_error);
@@ -1639,8 +1577,8 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& sink,
             }
         }
 
-        configure_chat_engine_parameters(options, request, nested_think, resolved_effort);
-        apply_sampling_request(*auto_chat_engine, sampling);
+        configure_chat_engine_parameters(request, /*signed_penalties=*/true, nested_think, resolved_effort);
+        apply_sampling_request(*auto_chat_engine, request);
 
         std::vector<size_t> original_indices;
         try {
@@ -1747,13 +1685,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& sink,
         uniformed_input.messages = current_messages;
         uniformed_input.raw_rgb8 = std::move(raw_rgb8);
         uniformed_input.tools = tools;
-        const std::optional<int> openai_chat_budget = has_value(request, "max_tokens")
-            ? std::optional<int>(request.at("max_tokens").get<int>())
-            : has_value(request, "max_completion_tokens")
-                ? std::optional<int>(request.at("max_completion_tokens").get<int>())
-                : std::nullopt;
-        uniformed_input.requested_max_new_tokens =
-            normalize_requested_max_new_tokens(openai_chat_budget);
+        uniformed_input.requested_max_new_tokens = budget;
         meta_info.load_duration = (uint64_t)time_utils::duration_ns(load_start_time, load_end_time).first;
         meta_info.max_prefill_len = this->prefill_chunk_len;
         meta_info.ignore_eos = value_or(request, "ignore_eos", false);
@@ -2143,7 +2075,10 @@ void RestHandler::handle_openai_completion(const json& request,
     StreamResponseCallback send_streaming_response,
     std::shared_ptr<CancellationToken> cancellation_token) {
     try {
-        // Extract OpenAI-style parameters
+        if (auto error = flm::openai::validate_generation_params(request, /*chat=*/false)) {
+            send_response(*error);
+            return;
+        }
         if (!has_value(request, "prompt") || !request.at("prompt").is_string() || request.at("prompt").get<std::string>().empty()) {
             send_response(flm::error_model::make_error(400, "'prompt' is required and must be a non-empty string", "prompt"));
             return;
@@ -2152,21 +2087,14 @@ void RestHandler::handle_openai_completion(const json& request,
         std::string model = value_or(request, "model", current_model_tag);
         const std::string request_backend = value_or(request, "backend", std::string());
         bool stream = value_or(request, "stream", false);
-        json options = value_or(request, "options", json::object());
-        openai_sampling_request sampling;
-        std::string request_error;
-        if (!sampling_request_from_openai(request, sampling, request_error)) {
-            send_response({{"error", {{"message", request_error}, {"type", "invalid_request_error"}, {"code", 400}}}});
-            return;
-        }
-
         // direct return if model not supported
         if (auto error = generation_model_error(model)) {
             send_response(*error);
             return;
         }
 
-        int length_limit = value_or(request, "max_tokens", 4096);
+        const auto budget = output_budget(request);
+        const int length_limit = budget.value_or(4096);
 
         std::string refusal;
         if (!ensure_model_loaded(model, request_backend, &refusal)) {
@@ -2177,19 +2105,15 @@ void RestHandler::handle_openai_completion(const json& request,
         // conversation in it, so the chat cache no longer describes it.
         this->prompt_cache.reset();
 
-        configure_chat_engine_parameters(options, request);
-        apply_sampling_request(*auto_chat_engine, sampling);
+        configure_chat_engine_parameters(request, /*signed_penalties=*/true);
+        apply_sampling_request(*auto_chat_engine, request);
 
         chat_meta_info_t meta_info;
         meta_info.max_prefill_len = this->prefill_chunk_len;
         meta_info.ignore_eos = value_or(request, "ignore_eos", false);
         meta_info.min_tokens = value_or(request, "min_tokens", 0);
         lm_uniform_input_t uniformed_input;
-        uniformed_input.requested_max_new_tokens =
-            normalize_requested_max_new_tokens(
-                has_value(request, "max_tokens")
-                    ? std::optional<int>(request.at("max_tokens").get<int>())
-                    : std::nullopt);
+        uniformed_input.requested_max_new_tokens = budget;
         header_print("FLM", "Start generating...");
 
         if (stream) {

@@ -19,7 +19,7 @@ parent: Models
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run gpt-oss:20b
 ```
 
@@ -53,7 +53,7 @@ flm run gpt-oss:20b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run gpt-oss-sg:20b
 ```
 

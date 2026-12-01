@@ -287,7 +287,7 @@ SHORT_DESCRIPTION = "Shelf inventory."
 LONG_DESCRIPTION = SHORT_DESCRIPTION + " Amber birch cobalt dune elm frost." * 64
 # Packages checked to render the tools they are offered: on these a prompt without the
 # definitions is a failure. Any other model whose prompt ignores them skips (see the README).
-SHOWN_DEFINITIONS = ("qwen2.5-it-oga-hipep:14b", "qwen3.5-oga-hipep:9b")
+SHOWN_DEFINITIONS = ("qwen2.5-it-oga-hipep:14b", "qwen3.5-oga-hipep:9b", "qwen2.5-it:3b")
 
 
 def described(description: str) -> list[dict]:

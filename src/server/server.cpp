@@ -1115,7 +1115,7 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
             if (!req.body().empty()) {
                 request_json = json::parse(req.body());
             }
-            rest_handler->handle_embeddings(request_json, send_response, send_streaming_response,
+            rest_handler->handle_embeddings(request_json, send_response, EmbeddingPolicy::Legacy,
                     [&] { return cancellation_token && cancellation_token->cancelled(); });
         });
     
@@ -1213,7 +1213,7 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
                 if (!req.body().empty()) {
                     request_json = json::parse(req.body());
                 }
-                rest_handler->handle_embeddings(request_json, send_response, send_streaming_response,
+                rest_handler->handle_embeddings(request_json, send_response, EmbeddingPolicy::OpenAI,
                     [&] { return cancellation_token && cancellation_token->cancelled(); });
         });
 
