@@ -21,7 +21,7 @@ jobs:
     name: pmode probe (Windows XRT)
     if: github.ref == 'refs/heads/ci/issue1199-win-probe'
     runs-on: [self-hosted, windows, x64, npu, sweep]
-    timeout-minutes: 30
+    timeout-minutes: 40
     env:
       PKG_RUN: "46560616535"
       PKG_NAME: fastflowlm-windows-b6e61d1472ebca1a65470c65796be8f26505d9b4
@@ -46,18 +46,20 @@ jobs:
         with:
           kind: portable
           path: package
-      - name: Download v1.0.11
+      - name: Download v1.0.11 and v1.0.14
         id: old
         shell: powershell
         run: |
-          $dir = Join-Path $env:GITHUB_WORKSPACE "flm-1.0.11"
-          Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
-          $zip = Join-Path $env:RUNNER_TEMP "flm-1.0.11.zip"
-          Invoke-WebRequest "https://github.com/ROCm/FastFlowLM/releases/download/v1.0.11/fastflowlm_1.0.11_windows_amd64.zip" -OutFile $zip
-          Expand-Archive $zip -DestinationPath $dir
-          $exe = (Get-ChildItem $dir -Recurse -Filter flm.exe | Select-Object -First 1).FullName
-          Write-Host "v1.0.11 flm: $exe"
-          "flm-bin=$exe" >> $env:GITHUB_OUTPUT
+          foreach ($v in "1.0.11", "1.0.14") {
+            $dir = Join-Path $env:GITHUB_WORKSPACE "flm-$v"
+            Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+            $zip = Join-Path $env:RUNNER_TEMP "flm-$v.zip"
+            Invoke-WebRequest "https://github.com/ROCm/FastFlowLM/releases/download/v$v/fastflowlm_$($v)_windows_amd64.zip" -OutFile $zip
+            Expand-Archive $zip -DestinationPath $dir
+            $exe = (Get-ChildItem $dir -Recurse -Filter flm.exe | Select-Object -First 1).FullName
+            Write-Host "v$v flm: $exe"
+            "flm-$($v.Replace('.', ''))=$exe" >> $env:GITHUB_OUTPUT
+          }
 
       - name: Medium-token harness check
         shell: powershell
@@ -66,6 +68,7 @@ jobs:
           . .\issue1199_lowrun.ps1
           $d = Join-Path $env:RUNNER_TEMP "i1199"; New-Item -ItemType Directory -Force $d | Out-Null
           icacls $d /grant "*S-1-1-0:(OI)(CI)F" | Out-Null
+          Grant-LowDesktop (Join-Path $env:RUNNER_TEMP "i1199-dacl.txt")
           $picked = $false
           foreach ($tf in 0, 5) { foreach ($cf in 0x08000000, 0x8) { foreach ($med in $false, $true) {
             $h = Start-LowProcess "cmd.exe /c exit 7" -Medium:$med -TokenFlags $tf -Creation $cf
@@ -121,11 +124,12 @@ jobs:
         shell: powershell
         env:
           FLM_BIN: ${{ steps.package.outputs.flm-bin }}
-          FLM_OLD: ${{ steps.old.outputs.flm-bin }}
+          FLM_OLD: ${{ steps.old.outputs.flm-1011 }}
+          FLM_1014: ${{ steps.old.outputs.flm-1014 }}
         run: |
           if (-not $env:FLM_MODEL_PATH) { $env:FLM_MODEL_PATH = Join-Path $env:USERPROFILE ".flm" }
           New-Item -ItemType Directory -Force $env:FLM_MODEL_PATH | Out-Null
-          foreach ($b in $env:FLM_BIN, $env:FLM_OLD) {
+          foreach ($b in $env:FLM_BIN, $env:FLM_OLD, $env:FLM_1014) {
             & $b pull qwen3:0.6b
             if ($LASTEXITCODE -ne 0) { throw "pull failed ($b)" }
           }
@@ -135,7 +139,8 @@ jobs:
         working-directory: .github/script
         env:
           FLM_BIN: ${{ steps.package.outputs.flm-bin }}
-          FLM_OLD: ${{ steps.old.outputs.flm-bin }}
+          FLM_OLD: ${{ steps.old.outputs.flm-1011 }}
+          FLM_1014: ${{ steps.old.outputs.flm-1014 }}
         run: |
           . .\issue1199_lowrun.ps1
           if (-not $env:FLM_MODEL_PATH) { $env:FLM_MODEL_PATH = Join-Path $env:USERPROFILE ".flm" }
@@ -148,8 +153,8 @@ jobs:
             Start-Sleep 3
           }
           $port = 52820
-          foreach ($ver in "1.0.11", "current") {
-            $bin = if ($ver -eq "current") { $env:FLM_BIN } else { $env:FLM_OLD }
+          foreach ($ver in "1.0.11", "1.0.14", "current") {
+            $bin = @{ "1.0.11" = $env:FLM_OLD; "1.0.14" = $env:FLM_1014; "current" = $env:FLM_BIN }[$ver]
             foreach ($tok in "high", "nonadmin") {
               $port++
               $log = Join-Path $d "serve-$ver-$tok.txt"; Remove-Item $log -ErrorAction SilentlyContinue
@@ -180,6 +185,15 @@ jobs:
               Get-Process -Name xrt-smi -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
             }
           }
+
+      - name: Restore window station and desktop DACLs
+        if: always()
+        shell: powershell
+        working-directory: .github/script
+        run: |
+          . .\issue1199_lowrun.ps1
+          Restore-LowDesktop (Join-Path $env:RUNNER_TEMP "i1199-dacl.txt")
+          Write-Host "winsta DACL now: $([LowRun]::GetDacl(0))"
 
       - name: Clear stale flm
         if: always()

@@ -31,6 +31,33 @@ public static class LowRun {
         uint code; WaitForSingleObject(new IntPtr(handle), ms);
         GetExitCodeProcess(new IntPtr(handle), out code); return code;
     }
+    [DllImport("user32")] static extern IntPtr GetProcessWindowStation();
+    [DllImport("user32")] static extern IntPtr GetThreadDesktop(uint id);
+    [DllImport("kernel32")] static extern uint GetCurrentThreadId();
+    [DllImport("advapi32", SetLastError = true)] static extern uint GetSecurityInfo(IntPtr h, int type, uint info,
+        IntPtr owner, IntPtr group, out IntPtr dacl, IntPtr sacl, out IntPtr sd);
+    [DllImport("advapi32", SetLastError = true)] static extern uint SetSecurityInfo(IntPtr h, int type, uint info,
+        IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl);
+    [DllImport("advapi32", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool ConvertSecurityDescriptorToStringSecurityDescriptor(
+        IntPtr sd, uint rev, uint info, out string sddl, IntPtr len);
+    [DllImport("advapi32", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool ConvertStringSecurityDescriptorToSecurityDescriptor(
+        string sddl, uint rev, out IntPtr sd, IntPtr len);
+    [DllImport("advapi32")] static extern bool GetSecurityDescriptorDacl(IntPtr sd, out bool present, out IntPtr dacl, out bool defaulted);
+    static IntPtr Desk(int which) { return which == 0 ? GetProcessWindowStation() : GetThreadDesktop(GetCurrentThreadId()); }
+    // DACL of this process's window station (0) or desktop (1), as SDDL.
+    public static string GetDacl(int which) {
+        IntPtr dacl, sd; string sddl;
+        uint rc = GetSecurityInfo(Desk(which), 7, 4, IntPtr.Zero, IntPtr.Zero, out dacl, IntPtr.Zero, out sd);
+        if (rc != 0) return "GetSecurityInfo error " + rc;
+        ConvertSecurityDescriptorToStringSecurityDescriptor(sd, 1, 4, out sddl, IntPtr.Zero);
+        return sddl;
+    }
+    public static uint SetDacl(int which, string sddl) {
+        IntPtr sd, dacl; bool present, defaulted;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptor(sddl, 1, out sd, IntPtr.Zero)) return (uint)Marshal.GetLastWin32Error();
+        GetSecurityDescriptorDacl(sd, out present, out dacl, out defaulted);
+        return SetSecurityInfo(Desk(which), 7, 4, IntPtr.Zero, IntPtr.Zero, dacl, IntPtr.Zero);
+    }
     public static long Start(string cmdline, bool medium, uint tokenFlags, uint creationFlags) {
         IntPtr tok, low, admins, mediumSid;
         if (!OpenProcessToken(GetCurrentProcess(), 0x0001 | 0x0002 | 0x0008 | 0x0080, out tok))
@@ -64,5 +91,24 @@ function Start-LowProcess([string]$CommandLine, [switch]$Medium, [uint32]$TokenF
                           [uint32]$Creation = $env:LOWRUN_CREATION) {
     if (-not $Creation) { $Creation = 0x08000000 }
     [LowRun]::Start($CommandLine, [bool]$Medium, $TokenFlags, $Creation)
+}
+# The runner service's window station and desktop may admit only admins, so a non-admin console
+# process dies in user32 init (0xC0000142). Add the runner user's SID (old DACLs saved to restore).
+function Grant-LowDesktop([string]$SaveFile) {
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $old = @([LowRun]::GetDacl(0), [LowRun]::GetDacl(1))
+    if (-not (Test-Path $SaveFile)) { Set-Content $SaveFile -Value $old }
+    Write-Host "winsta DACL: $($old[0])"; Write-Host "desktop DACL: $($old[1])"
+    for ($w = 0; $w -lt 2; $w++) {
+        if ($old[$w] -like "D:*" -and $old[$w] -notlike "*;;;$sid)*") {
+            $rc = [LowRun]::SetDacl($w, $old[$w] + "(A;;GA;;;$sid)"); Write-Host "grant $w -> $rc"
+        }
+    }
+}
+function Restore-LowDesktop([string]$SaveFile) {
+    if (-not (Test-Path $SaveFile)) { return }
+    $old = Get-Content $SaveFile
+    for ($w = 0; $w -lt 2; $w++) { if ($old[$w] -like "D:*") { Write-Host "restore $w -> $([LowRun]::SetDacl($w, $old[$w]))" } }
+    Remove-Item $SaveFile
 }
 function Wait-LowProcess([long]$Handle, [uint32]$Ms) { '0x{0:X}' -f [LowRun]::Wait($Handle, $Ms) }
