@@ -81,19 +81,23 @@ def ask(*parts: dict[str, Any]) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------- checks
 
 
-def expect_400(api: Api, messages: list[dict[str, Any]], message_part: str) -> None:
+def expect_400(api: Api, messages: list[dict[str, Any]], message_part: str, *, param: str | None = None) -> None:
     """Refused with an OpenAI style 400 that names the problem, streaming too, before any chunk."""
+    def check(status: int, reply: dict[str, Any]) -> None:
+        expect(status == 400, f"expected HTTP 400, got {status}: {reply}")
+        err = reply.get("error")
+        expect(isinstance(err, dict), f"error body is not an object: {reply}")
+        expect(err.get("type") == "invalid_request_error", f"error type is {err.get('type')!r}")
+        expect(message_part in str(err.get("message")), f"message {err.get('message')!r} lacks {message_part!r}")
+        if param is not None:
+            expect(err.get("param") == param, f"expected param {param!r}, got {err.get('param')!r}")
+
     body = api.body(messages, max_tokens=8)
     resp = api.post(body)
-    expect(resp.status == 400, f"expected HTTP 400, got {resp.status}: {resp.body}")
-    err = resp.body.get("error")
-    expect(isinstance(err, dict), f"error body is not an object: {resp.body}")
-    expect(err.get("type") == "invalid_request_error", f"error type is {err.get('type')!r}")
-    expect(message_part in str(err.get("message")), f"message {err.get('message')!r} lacks {message_part!r}")
-
+    check(resp.status, resp.body)
     s = api.stream(body)
-    expect(s.status == 400, f"streaming: expected HTTP 400, got {s.status}")
-    expect(not s.chunks, "streaming: chunks were sent before the rejection")
+    check(s.status, s.error or {})
+    expect(not s.chunks and not s.done, "streaming: SSE was sent before the rejection")
 
 
 def answer(api: Api, messages: list[dict[str, Any]]) -> str:
@@ -184,7 +188,10 @@ def not_base64(api: Api) -> None:
 @case
 def remote_url(api: Api) -> None:
     """http(s) URLs are not fetched."""
-    expect_400(api, ask(image_part("https://example.com/cat.png")), "remote image URLs are not supported")
+    expect_400(api, ask(image_part("https://example.com/cat.png")), "remote image URLs are not supported",
+               param="messages[0].content[1].image_url.url")
+    expect_400(api, ask(image_part("file:///not-a-local-input.png")), "not valid base64",
+               param="messages[0].content[1].image_url.url")
 
 
 @case
@@ -212,6 +219,45 @@ def image_outside_user_message(api: Api) -> None:
 def one_bad_image_refuses_the_request(api: Api) -> None:
     """A good image next to a bad one: the whole request is refused, naming the bad part."""
     expect_400(api, ask(image_part(data_url(RED_PNG)), image_part(data_url(GIF, "image/gif"))), "content[2]")
+
+
+@case
+def request_indices_before_user_merge(api: Api) -> None:
+    """Adjacent user turns merge for the template, not for error attribution."""
+    messages = ask(image_part(data_url(RED_PNG))) + ask({"type": "image_url", "image_url": {}})
+    expect_400(api, messages, "'image_url.url' is missing", param="messages[1].content[1].image_url.url")
+
+
+@case
+def malformed_known_text(api: Api) -> None:
+    expect_400(api, ask({"type": "text", "text": 42}), "must be a string", param="messages[0].content[1].text")
+
+
+@case
+def malformed_audio_fields(api: Api) -> None:
+    prefix = "messages[0].content[1].input_audio"
+    expect_400(api, ask({"type": "input_audio", "input_audio": "wav"}), "must be an object", param=prefix)
+    expect_400(api, ask({"type": "input_audio", "input_audio": {"format": "wav"}}), "must be a string", param=prefix + ".data")
+    for data, why in ((None, "must be a string"), ("", "empty"), ("not base64", "not valid base64"),
+                      ("data:audio/wav;base64,AA==", "not a data URL"), (b64(b"not audio"), "unrecognized audio")):
+        expect_400(api, ask({"type": "input_audio", "input_audio": {"data": data}}), why, param=prefix + ".data")
+
+
+@case
+def legacy_inline_paths(api: Api) -> None:
+    expect_400(api, [{"role": "user", "content": QUESTION, "images": [""]}], "empty", param="messages[0].images[0]")
+    expect_400(api, [{"role": "user", "content": QUESTION, "audios": "wav"}], "must be an array", param="messages[0].audios")
+
+
+@case
+def legacy_inline_image_precedence(api: Api) -> None:
+    """Legacy inline images still reach the model, but a typed image wins over a legacy image."""
+    require_vision(api)
+    legacy = {"role": "user", "content": QUESTION, "images": [b64(RED_PNG)]}
+    expect("red" in answer(api, [legacy]).lower(), "the legacy image did not reach the model")
+    both = dict(ask(image_part(data_url(BLUE_PNG)))[0], images=legacy["images"])
+    result = answer(api, [both]).lower()
+    expect("blue" in result and "red" not in result, f"the typed image did not take precedence: {result!r}")
 
 
 @case

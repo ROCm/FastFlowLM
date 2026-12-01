@@ -17,6 +17,7 @@
 #include "chat_logprobs.hpp"
 #include "protocol_openai_chat.hpp"
 #include "protocol_responses.hpp"
+#include "audio/audio_decoder.hpp"
 #include "image/image_reader.hpp"
 #include "image/raw_rgb8.hpp"
 #include "base64.hpp"
@@ -189,21 +190,9 @@ static bool starts_with_ci(const std::string& s, const char* prefix) {
     return true;
 }
 
-///@brief Check one OpenAI `image_url` content part and return its base64 payload, ready for the models' decoders.
-/// Accepts a base64 `data:image/...;base64,` URL (any image media type, any case; the bytes decide the format) or bare
-/// base64. On failure returns false with `why` set: the request is malformed or the image can't be used, and silently
-/// dropping it would let the model answer about an image it never saw.
-static bool image_url_payload(const json& part, ImageReader& reader, std::string& payload, std::string& why) {
-    if (!part.contains("image_url") || !part["image_url"].is_object()) {
-        why = "'image_url' must be an object like {\"url\": \"data:image/png;base64,...\"}";
-        return false;
-    }
-    const json& image_url = part["image_url"];
-    if (!image_url.contains("url") || !image_url["url"].is_string()) {
-        why = "'image_url.url' is missing or not a string";
-        return false;
-    }
-    const std::string url = image_url["url"].get<std::string>();
+/// @brief Validate an inline image and leave the bare base64 spelling the model expects.
+/// @note The declared MIME type is advisory; the decoder selects the format from the bytes.
+static bool validate_inline_image(std::string& url, ImageReader& reader, std::string& why) {
     if (url.empty()) {
         why = "'image_url.url' is empty";
         return false;
@@ -213,7 +202,7 @@ static bool image_url_payload(const json& part, ImageReader& reader, std::string
               "(data:image/png;base64,...)";
         return false;
     }
-    std::string encoded;
+    size_t payload_start = 0;
     if (starts_with_ci(url, "data:")) {
         const size_t comma = url.find(',');
         if (comma == std::string::npos) {
@@ -225,40 +214,125 @@ static bool image_url_payload(const json& part, ImageReader& reader, std::string
                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         const std::string media_type = header.substr(0, header.find(';'));
         if (media_type.rfind("image/", 0) != 0) {
-            why = "data URL media type '" + media_type + "' is not an image";
+            why = "data URL media type is not an image";
             return false;
         }
         if (header.size() < 7 || header.compare(header.size() - 7, 7, ";base64") != 0) {
             why = "data URL must be base64-encoded (data:image/...;base64,...)";
             return false;
         }
-        payload = url.substr(comma + 1);
+        payload_start = comma + 1;
     }
-    else {
-        payload = url;  // bare base64
-    }
-    if (payload.empty()) {
+    if (payload_start == url.size()) {
         why = "the image data is empty";
         return false;
     }
+    std::string encoded;
     try {
-        encoded = base64::from_base64(payload);
+        encoded = base64::from_base64(std::string_view(url).substr(payload_start));
     }
-    catch (const std::exception&) {
+    catch (const std::runtime_error&) {
         why = "the image data is not valid base64";
         return false;
     }
-    return reader.validate_image_bytes(encoded, why);
+    if (!reader.validate_image_bytes(encoded, why)) return false;
+    url.erase(0, payload_start);
+    return true;
 }
 
-///@brief `raw`: where to keep the batches of any `image_raw` parts (null: the model takes none, so such a part is an
-/// error). A bad image or image part (and an image outside a user message) sets `error`, and the result must not be used
+/// @brief Check what the audio readers can decode, independent of the model's resample rate or channels.
+static bool validate_inline_audio(const std::string& data, std::string& why) {
+    if (data.empty()) {
+        why = "the audio data is empty";
+        return false;
+    }
+    if (starts_with_ci(data, "data:")) {
+        why = "send raw base64 audio, not a data URL";
+        return false;
+    }
+    std::string bytes;
+    try {
+        bytes = base64::from_base64(data);
+    }
+    catch (const std::runtime_error&) {
+        why = "the audio data is not valid base64";
+        return false;
+    }
+    audio::DecodedAudio decoded;
+    return audio::decode_audio_file(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), decoded, why);
+}
+
+/// @brief Check inline Chat media before loading/configuring a model or merging adjacent turns.
+/// @note Validate the supplied spellings without flattening; typed parts still replace legacy arrays at flattening.
+static std::optional<chat_error> validate_chat_media(json& messages) {
+    ImageReader image_reader;
+    auto invalid = [](std::string param, std::string why) -> chat_error {
+        return {400, "invalid_request_error", param + ": " + why, param, std::nullopt};
+    };
+    for (size_t m = 0; m < messages.size(); ++m) {
+        auto& message = messages[m];
+        if (!message.is_object()) continue;  // message structure is checked separately
+        const std::string message_param = "messages[" + std::to_string(m) + "]";
+        auto content = message.find("content");
+        if (content != message.end() && content->is_array()) {
+            for (size_t c = 0; c < content->size(); ++c) {
+                auto& part = (*content)[c];
+                const auto type = part.find("type");
+                if (type == part.end()) continue;
+                const std::string path = message_param + ".content[" + std::to_string(c) + "]";
+                std::string why;
+                if (*type == "text") {
+                    if (!part.contains("text") || !part.at("text").is_string())
+                        return invalid(path + ".text", "'text' must be a string");
+                } else if (*type == "image_url") {
+                    const auto role = message.find("role");
+                    if (role == message.end() || *role != "user")
+                        return invalid(path + ".image_url", "images are only supported in user messages");
+                    auto image = part.find("image_url");
+                    if (image == part.end() || !image->is_object())
+                        return invalid(path + ".image_url", "'image_url' must be an object");
+                    auto url = image->find("url");
+                    if (url == image->end() || !url->is_string())
+                        return invalid(path + ".image_url.url", "'image_url.url' is missing or not a string");
+                    if (!validate_inline_image(url->get_ref<std::string&>(), image_reader, why))
+                        return invalid(path + ".image_url.url", why);
+                } else if (*type == "input_audio") {
+                    const auto input = part.find("input_audio");
+                    if (input == part.end() || !input->is_object())
+                        return invalid(path + ".input_audio", "'input_audio' must be an object");
+                    const auto data = input->find("data");
+                    if (data == input->end() || !data->is_string())
+                        return invalid(path + ".input_audio.data", "'input_audio.data' must be a string");
+                    if (!validate_inline_audio(data->get_ref<const std::string&>(), why))
+                        return invalid(path + ".input_audio.data", why);
+                }
+            }
+        }
+        for (const char* key : {"images", "audios"}) {
+            auto values = message.find(key);
+            if (values == message.end() || values->is_null()) continue;
+            const std::string path = message_param + "." + key;
+            if (!values->is_array()) return invalid(path, "must be an array of inline media strings");
+            for (size_t i = 0; i < values->size(); ++i) {
+                auto& value = (*values)[i];
+                const std::string item = path + "[" + std::to_string(i) + "]";
+                if (!value.is_string()) return invalid(item, "must be an inline media string");
+                auto& data = value.get_ref<std::string&>();
+                std::string why;
+                const bool ok = key[0] == 'i' ? validate_inline_image(data, image_reader, why) : validate_inline_audio(data, why);
+                if (!ok) return invalid(item, why);
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+///@brief Flatten prechecked typed parts, keeping the backend-specific `image_raw` checks here.
 static json normalize_template(json messages, std::vector<std::shared_ptr<const raw_rgb8_batch_t>>* raw = nullptr,
                                std::string* error = nullptr, const raw_rgb8_limits_t& raw_limits = raw_rgb8_limits_t()) {
     json template_message = json::array();
     size_t raw_frames = 0;
     size_t raw_bytes = 0;
-    ImageReader image_reader;
     auto fail = [&](size_t m, size_t c, const std::string& why) {
         if (error) *error = "messages[" + std::to_string(m) + "].content[" + std::to_string(c) + "]: " + why;
         return template_message;
@@ -279,26 +353,18 @@ static json normalize_template(json messages, std::vector<std::shared_ptr<const 
             // Structured format: extract text and image URLs
             for (size_t content_index = 0; content_index < message["content"].size(); ++content_index) {
                 auto& contentItem = message["content"][content_index];
-                const bool is_image = contentItem.is_object() && contentItem.contains("type") &&
-                                      (contentItem["type"] == "image_url" || contentItem["type"] == "image_raw");
-                if (is_image && message.value("role", "") != "user") {
-                    // OpenAI takes image parts in user messages only; the chat templates drop or reject the rest.
-                    return fail(message_index, content_index, "images are only supported in user messages, not in a message with role '" +
-                                (message.contains("role") && message["role"].is_string()
-                                     ? message["role"].get<std::string>() : std::string("?")) + "' message");
+                const auto type = contentItem.find("type");
+                if (type == contentItem.end()) continue;
+                if (*type == "text") {
+                    merged_text += contentItem.at("text").get_ref<const std::string&>();
                 }
-                if (contentItem.contains("type") && contentItem["type"] == "text") {
-                    merged_text += contentItem["text"].get<std::string>();
+                else if (*type == "image_url") {
+                    merged_images.push_back(contentItem.at("image_url").at("url"));
                 }
-                else if (contentItem.contains("type") && contentItem["type"] == "image_url") {
-                    std::string payload, why;
-                    if (!image_url_payload(contentItem, image_reader, payload, why)) {
-                        header_print("Warning", "Rejecting image: " + why);
-                        return fail(message_index, content_index, why);
+                else if (*type == "image_raw") {
+                    if (message.value("role", "") != "user") {
+                        return fail(message_index, content_index, "images are only supported in user messages");
                     }
-                    merged_images.push_back(payload);
-                }
-                else if (contentItem.contains("type") && contentItem["type"] == "image_raw") {
                     std::string why;
                     auto batch = std::make_shared<raw_rgb8_batch_t>();
                     if (!raw) {
@@ -320,13 +386,8 @@ static json normalize_template(json messages, std::vector<std::shared_ptr<const 
                     }
                     raw->push_back(std::move(batch));
                 }
-                else if (contentItem.contains("type") && contentItem["type"] == "input_audio") {
-                    std::string audio_base64 = contentItem["input_audio"]["data"].get<std::string>();
-                    if (audio_base64.empty()) {
-                        header_print("Warning", "Empty audio, skipping this audio.");
-                        continue;
-                    }
-                    merged_audio.push_back(audio_base64);
+                else if (*type == "input_audio") {
+                    merged_audio.push_back(contentItem.at("input_audio").at("data"));
                 }
             }
         }
@@ -1563,6 +1624,11 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& sink,
         if (has_reasoning_budget && pre_reads_template_think) {
             std::optional<bool> preflight_override;
             if (!read_template_think(preflight_override)) return;
+        }
+
+        if (auto error = validate_chat_media(current_messages)) {
+            sink.on_error(*error);
+            return;
         }
 
         auto load_start_time = time_utils::now();
