@@ -1534,7 +1534,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& sink,
             const auto info = supported_models.get_model_info(supported_models.rectify_model_tag(model)).second;
             const std::string family = info.contains("details") && info["details"].is_object()
                 ? info["details"].value("family", std::string()) : std::string();
-            pre_is_inkling = (family == "inkling-2");
+            pre_is_inkling = (family == "inkling-2" || family == "inkling-2-dflash2");
             pre_is_gpt_oss = (family == "gpt-oss");
             pre_is_hy_memory = (family == "hy-memory");
             pre_reads_template_think = (family == "qwen3.5");
