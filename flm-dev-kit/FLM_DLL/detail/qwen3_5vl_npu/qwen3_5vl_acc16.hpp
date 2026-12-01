@@ -1,0 +1,307 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
+
+#pragma once
+/// \file qwen3_5vl_acc16.hpp
+/// \brief host side of mm_acc16.xclbin (FLM_Xclbin/dequant_mm_bfp16_acc16_512x1024, the engine's copy of its
+///        host/seq_gen.hpp, keep in sync): the prompt matmul with bf16 partial sums between 256-k slices (the MMUL
+///        accumulators stay fp32), the x operand in bfp16 from DDR.
+///          arg 0: y  bf16 [rows][pitch] (or, act 5, the hidden channels as the next mm's x: hid_bytes)
+///          arg 1: x  bfp16 [rows / 8][Din / 8] tiles of 72 B (8 rows x 8 k: per row one exponent byte + 8 int8),
+///                    see pack_x, or an act 5 output (x_hid)
+///          arg 2: w  Q4_K in the layout load_linear_weights stores (pairs of 32-row blocks interleaved per k slice)
+///        A round is 512 rows x 1024 output columns: core (row r, column c) computes rows 128 r .. of the round x
+///        columns 128 c .., memtile j returns rows 128 (j % 4) .. x columns 512 (j / 4) ..
+///        The vision encoder's vision_mm_acc16.xclbin (the unit's MODEL_TYPE VISION) is at the end: pack_w16, gen_mm_w16.
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+#include <immintrin.h>
+#include <omp.h>
+#include "typedef.hpp"
+#include "npu_utils/npu_instr_utils.hpp"
+
+namespace qwen3_5vl_acc16 {
+
+// RTP addresses (build/xclbins/rtp_addresses.txt of the unit; the same on every core row)
+static constexpr uint32_t K_DIV_K_ADDR = 5376;   // Din / 256
+static constexpr uint32_t ACT_ADDR     = 5440;   // 0 none, 1 silu, 2 gelu, 3 GLU, 4 x sigmoid(1.702 x), 5 GLU -> bfp16 x
+
+static constexpr uint32_t ROUND_M = 512, ROUND_N = 1024, K_SLICE = 256;
+static constexpr uint32_t TILE_BYTES = 72;
+static constexpr uint32_t QW_BLOCK_WORDS = 4736 / 4;
+
+inline size_t x_bytes(size_t rows, uint32_t Din) { return rows * Din / 8 * 9; }
+
+// pack_x is compute bound: 2048 x 2560 takes 0.44 ms on 4 threads, 0.23 ms on 8 and 0.29 ms on 12 (HX 370)
+static constexpr int PACK_THREADS = 8;
+
+/// 16 consecutive bf16 values -> two bfp16 blocks (9 B each) at d0 and d1. Per 8 values the largest biased exponent
+/// e, mantissas round(v x 2^(133 - e)) saturated to int8 (round to nearest even); a block with e < 6 is zero.
+/// Bit-exact with the unit's acc16::pack_block.
+inline void pack16(const uint16_t* src, uint8_t* d0, uint8_t* d1) {
+    const __m512i e_min = _mm512_set1_epi32(6), e_mask = _mm512_set1_epi32(0xFF), bias = _mm512_set1_epi32(260);
+    const __m512i u = _mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)src)), 16);
+    __m512i e = _mm512_and_si512(_mm512_srli_epi32(u, 23), e_mask);
+    // the largest exponent of each 8 lanes
+    e = _mm512_max_epu32(e, _mm512_shuffle_epi32(e, _MM_PERM_CDAB));
+    e = _mm512_max_epu32(e, _mm512_shuffle_epi32(e, _MM_PERM_BADC));
+    e = _mm512_max_epu32(e, _mm512_shuffle_i32x4(e, e, _MM_SHUFFLE(2, 3, 0, 1)));
+    const __mmask16 live = _mm512_cmpge_epu32_mask(e, e_min);
+    const __m512 scale = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_sub_epi32(bias, e), 23));
+    const __m512i q = _mm512_cvt_roundps_epi32(_mm512_mul_ps(_mm512_castsi512_ps(u), scale),
+                                               _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    alignas(16) uint8_t m[16];
+    _mm_store_si128((__m128i*)m, _mm512_maskz_cvtsepi32_epi8(live, q));
+    alignas(64) uint32_t ev[16];
+    _mm512_store_si512(ev, _mm512_maskz_mov_epi32(live, e));
+    d0[0] = (uint8_t)ev[0];
+    memcpy(d0 + 1, m, 8);
+    d1[0] = (uint8_t)ev[8];
+    memcpy(d1 + 1, m + 8, 8);
+}
+
+/// 8 rows of x (bf16 [8][Din], row major) -> their x_bytes(8, Din) bytes of the x operand (Din a multiple of 16)
+inline void pack_group(uint8_t* dst, const bf16* x, uint32_t Din) {
+    assert(Din % 16 == 0);
+    const uint32_t kt_n = Din / 8;
+    for (uint32_t r = 0; r < 8; r++) {
+        const uint16_t* src = (const uint16_t*)x + (size_t)r * Din;
+        uint8_t* d = dst + r * 9;
+        for (uint32_t kt = 0; kt < kt_n; kt += 2, src += 16, d += 2 * TILE_BYTES) pack16(src, d, d + TILE_BYTES);
+    }
+}
+
+/// rows [0, rows) of x (bf16 [.][Din]) -> the x operand (rows a multiple of 8)
+inline void pack_x(uint8_t* dst, const bf16* x, uint32_t rows, uint32_t Din, int threads) {
+    assert(rows % 8 == 0);
+    #pragma omp parallel for num_threads(threads) schedule(static)
+    for (int g = 0; g < (int)(rows / 8); g++) pack_group(dst + g * x_bytes(8, Din), x + (size_t)8 * g * Din, Din);
+}
+
+// GLU into bfp16 x (act 5): the hidden channels leave as the x operand of the next mm (x_hid), in regions of
+// 128 KB, one per 128 rows and 256 channel k slice: [core q 4][row 128][256 B], where the 128 x 64 channels of q
+// are the 8 tiles (8 rows x 8 k, 72 B) of each 8 rows at the start of their 2 KB.
+static constexpr uint32_t HID_REGION_BYTES = 128 * 1024;
+inline size_t hid_bytes(size_t rows, uint32_t channels) { return rows / 128 * (channels / K_SLICE) * HID_REGION_BYTES; }
+
+/// one output segment: `cols` output columns (a multiple of 1024) written at element `base` of y with row pitch
+/// `pitch` (0: cols)
+struct seg { uint32_t cols; size_t base; uint32_t pitch = 0; };
+
+/// can the unit compute rows x Din -> Dout with act (Dout = the weight rows, the sum of the segments' cols)
+inline bool supports(uint32_t rows, uint32_t Din, uint32_t Dout, int act) {
+    const bool glu = act == 3 || act == 5;
+    if (rows % ROUND_M || Din % K_SLICE || act < 0 || act > 5 || act == 4) return false;
+    if (Dout % ROUND_N && !(Dout % ROUND_N == 512 && !glu && Dout >= 3 * 512)) return false;
+    return true;
+}
+
+/// rows a multiple of 512, Din of 256, Dout (weight rows) of 1024, or of 512 and >= 1536 when act != 3 / 5;
+/// offsets in bytes (w, x) / elements (y)
+///   act 0 none, 1 silu: y[:, n] = act(x . w[n]); several segments (act 0, every one a multiple of 1024 columns)
+///   act 5: GLU, weights in slabs [up 512 | gate 512] (as load_linear_weights stores the up/gate projection), y =
+///          the Dout / 2 hidden channels as bfp16 x in hid_bytes(rows, Dout / 2) at element segs[0].base of arg 0
+///          (one segment of Dout / 2 columns; its pitch is unused)
+///   x_hid: x is such an act 5 output with Din channels (at x_offset)
+/// Every round has the same DMAs as a plain one (only addresses and strides change):
+///   GLU: core column c of slab s gets the up pair 16 s + c and the gate pair 16 s + 8 + c (64 channels each)
+///   Dout % 1024 == 512: per 512 rows a first round computes columns 0-511 (core columns 0-3, memtiles 0-3);
+///   core columns 4-7 repeat that work and memtiles 4-7 write it to columns 1024-1535, which the same shim
+///   channel overwrites in the next round. The full rounds then cover columns 512 ..
+inline void gen_mm(npu_sequence* seq, const uint32_t rows, const uint32_t Din, std::vector<seg> segs,
+                   const size_t w_offset, const int act, const size_t x_offset = 0, const bool x_hid = false) {
+    static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
+    uint32_t Dout = 0;
+    for (auto& s : segs) { if (s.pitch == 0) s.pitch = s.cols; Dout += s.cols; }
+    const bool glu = act == 3 || act == 5, half = Dout % ROUND_N == 512;
+    assert(supports(rows, Din, Dout, act) && act != 3 && act != 2);
+    assert(segs.size() == 1 || (act == 0 && !half));
+    assert(!x_hid || Din / K_SLICE <= 64);   // the slices are the x BD's repeat count
+    assert(w_offset % 4 == 0 && x_offset % 4 == 0);
+    for (auto& s : segs) assert(s.pitch >= s.cols && s.pitch % 2 == 0 && s.base % 2 == 0 && (segs.size() == 1 || s.cols % ROUND_N == 0));
+    // the segment of an output column (a memtile's 512 columns stay in one) and its first column; the half
+    // round's duplicate columns (Dout .. Dout + 511, single segment) count as the last segment's
+    auto seg_of = [&](uint32_t col, uint32_t& c0) -> const seg& {
+        c0 = 0;
+        for (size_t i = 0; i + 1 < segs.size(); i++) { if (col < c0 + segs[i].cols) return segs[i]; c0 += segs[i].cols; }
+        return segs.back();
+    };
+    const uint32_t slices = Din / K_SLICE;            // = Q4_K blocks per weight row block
+    const uint32_t pair_words = 2 * QW_BLOCK_WORDS;   // two vertically interleaved blocks of one k slice
+    const uint32_t pair_all_k = slices * pair_words;  // one pair of row blocks (64 weight rows), all k slices
+    const uint32_t x_row8_words = Din / 8 * TILE_BYTES / 4;
+
+    seq->clear_cmds();
+    for (int row = 2; row < 6; row++)
+        for (uint32_t col = 0; col < 8; col++) {
+            seq->rtp_write(get_tile(row, col), K_DIV_K_ADDR, slices);
+            seq->rtp_write(get_tile(row, col), ACT_ADDR, act);
+        }
+
+    // one round: per column c the weights of core column c (pairs `pair(c)` and + `pair_step`) and the y of
+    // memtile c (rows 128 (c % 4) .., 512 columns from `col(c)`)
+    uint32_t round = 0;
+    auto emit = [&](uint32_t rm, auto pair, uint32_t pair_step, auto col) {
+        const uint32_t bd_offset = (round % 2) * 8;
+        const npu_bd_id y_bd = npu_bd_id(0 + bd_offset), x_bd = npu_bd_id(1 + bd_offset), w_bd = npu_bd_id(2 + bd_offset);
+        for (uint32_t c = 0; c < 8; c++) {
+            // per k slice the 4 blocks in order (first pair: blocks 0, 1; second pair: blocks 2, 3)
+            const uint32_t w_word = (uint32_t)(w_offset / 4) + pair(c) * pair_all_k;
+            seq->npu_dma_memcpy_nd(4, 2, MM2S, IT[c], w_bd, it_channel_1,
+                {0, 0, 0, w_word}, {slices, 2, 4, pair_words / 4}, {pair_words, pair_step * pair_all_k, pair_words / 4, 1},
+                -1, 0, false, aggressive_cache);
+            if (act == 5) {
+                // the region of rows 128 (4 rm + c % 4) .., channel slice col(c) / 512: per row the 4 cores'
+                // 256 B to their 32 KB quarters
+                const uint32_t region = (4 * rm + c % 4) * (Dout / 512) + col(c) / 512;
+                const uint32_t y_word = (uint32_t)(segs[0].base / 2) + region * (HID_REGION_BYTES / 4);
+                seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[c], y_bd, it_channel_0,
+                    {0, 0, 0, y_word}, {1, 128, 4, 64}, {0, 64, 8192, 1}, -1, 0, true);
+            } else {
+                const uint32_t row = ROUND_M * rm + 128 * (c % 4), cc = col(c);
+                uint32_t c0;
+                const seg& s = seg_of(cc, c0);
+                seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[c], y_bd, it_channel_0,
+                    {0, 0, 0, (uint32_t)(s.base + (size_t)row * s.pitch + (cc - c0))}, {1, 1, 128, 512}, {0, 0, s.pitch, 1},
+                    -1, 0, true);
+            }
+        }
+        for (uint32_t i = 0; i < 4; i++) {
+            // core row i: 16 row groups of 8 x [k slice][group][32 tiles]
+            if (x_hid) {
+                // per k slice the region of the core row's 128 rows: per group the 4 quarters' 8 tiles
+                const uint32_t x_word = (uint32_t)(x_offset / 4) + (4 * rm + i) * slices * (HID_REGION_BYTES / 4);
+                seq->npu_dma_memcpy_nd(4, 1, MM2S, IT[2 * i], x_bd, it_channel_0,
+                    {0, 0, 0, x_word}, {slices, 16, 4, 8 * TILE_BYTES / 4}, {HID_REGION_BYTES / 4, 512, 8192, 1});
+            } else {
+                const uint32_t x_word = (uint32_t)(x_offset / 4) + (64 * rm + 16 * i) * x_row8_words;
+                seq->npu_dma_memcpy_nd(4, 1, MM2S, IT[2 * i], x_bd, it_channel_0,
+                    {0, 0, 0, x_word}, {1, slices, 16, 32 * TILE_BYTES / 4}, {0, 32 * TILE_BYTES / 4, x_row8_words, 1});
+            }
+        }
+        // the previous round's output is complete before its BD ids come round again
+        if (round > 0)
+            for (uint32_t c = 0; c < 8; c++) seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
+        round++;
+    };
+
+    const uint32_t rounds_m = rows / ROUND_M, rounds_n = Dout / ROUND_N;
+    const uint32_t col0 = half ? 512 : 0, pair0 = half ? 8 : 0;
+    for (uint32_t rm = 0; rm < rounds_m; rm++) {
+        if (half)
+            emit(rm, [](uint32_t c) { return 2 * (c % 4); }, 1, [](uint32_t c) { return c < 4 ? 0u : 1024u; });
+        for (uint32_t rn = 0; rn < rounds_n; rn++) {
+            if (glu)
+                emit(rm, [&](uint32_t c) { return 16 * rn + c; }, 8, [&](uint32_t c) { return ROUND_N * rn + 512 * (c / 4); });
+            else
+                emit(rm, [&](uint32_t c) { return pair0 + 16 * rn + 2 * c; }, 1,
+                     [&](uint32_t c) { return col0 + ROUND_N * rn + 512 * (c / 4); });
+        }
+    }
+    for (uint32_t c = 0; c < 8; c++) seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
+    seq->cmds2seq();
+}
+
+// ---- vision_mm_acc16.xclbin: the unit's MODEL_TYPE=VISION build (bf16 weights + bias, packed once at load) ----
+//   arg 0: y  bf16 [rows][Dout] = act(x . w[n] + bias[n])
+//   arg 1: x  bf16 [rows][Din] row major (the cores convert it to bfp16)
+//   arg 2: w  pack_w16's layout
+// Per 128 output columns p and 256 k slice s, two k halves of W16_HALF_BYTES: the 4 half regions of the cores' w
+// (block b = columns 128 p + 32 b ..: [kt 16][n8 4] tiles of 8 weight rows x 8 k, one bfp16 block per row) followed
+// by the 128 bf16 biases of the columns.
+static constexpr uint32_t W16_HALF_BYTES = 4 * 16 * 4 * TILE_BYTES + 128 * 2;   // 18688
+inline size_t w16_bytes(uint32_t Din, uint32_t Dout) { return (size_t)Dout / 128 * (Din / K_SLICE) * 2 * W16_HALF_BYTES; }
+
+/// w(row, k): pointer to the 16 consecutive weights (row, k ..) (k a multiple of 16); bias bf16 [Dout] -> dst of
+/// w16_bytes(Din, Dout). Bit-exact with the unit's acc16_pack_w16.
+template <typename W>
+inline void pack_w16(uint8_t* dst, W&& w, const bf16* bias, uint32_t Din, uint32_t Dout) {
+    assert(Din % K_SLICE == 0 && Dout % 128 == 0);
+    const uint32_t slices = Din / K_SLICE;
+    // one flat loop over (p, s) with a signed index: MSVC's /openmp is OpenMP 2.0 (no collapse, C3016)
+    const int ps_count = (int)(Dout / 128 * slices);
+    #pragma omp parallel for schedule(static)
+    for (int ps = 0; ps < ps_count; ps++) {
+        const uint32_t p = (uint32_t)ps / slices, s = (uint32_t)ps % slices;
+        for (uint32_t kh = 0; kh < 2; kh++) {
+            uint8_t* h = dst + (((size_t)p * slices + s) * 2 + kh) * W16_HALF_BYTES;
+            for (uint32_t b = 0; b < 4; b++)
+                for (uint32_t kt = 0; kt < 16; kt += 2)
+                    for (uint32_t j = 0; j < 4; j++)
+                        for (uint32_t r = 0; r < 8; r++) {
+                            uint8_t* d = h + ((b * 16 + kt) * 4 + j) * TILE_BYTES + r * 9;
+                            pack16((const uint16_t*)w(128 * p + 32 * b + 8 * j + r, K_SLICE * s + 128 * kh + 8 * kt),
+                                   d, d + 4 * TILE_BYTES);
+                        }
+            memcpy(h + 4 * 16 * 4 * TILE_BYTES, bias + 128 * p, 128 * sizeof(bf16));
+        }
+    }
+}
+
+/// can the VISION build compute rows x Din -> Dout with act (0 none, 2 tanh GELU, 4 x sigmoid(1.702 x))
+inline bool supports_w16(uint32_t rows, uint32_t Din, uint32_t Dout, int act) {
+    if (rows % ROUND_M || Din % K_SLICE || !(act == 0 || act == 2 || act == 4)) return false;
+    return Dout % ROUND_N == 0 || (Dout % ROUND_N == 512 && Dout >= 3 * 512);
+}
+
+/// rows a multiple of 512, Din of 256, Dout of 1024 or of 512 and >= 1536; offsets in bytes (w, x) / elements (y),
+/// y_pitch = y row pitch in elements (0: Dout). Rounds as in gen_mm (Dout % 1024 == 512: a leading half round).
+inline void gen_mm_w16(npu_sequence* seq, const uint32_t rows, const uint32_t Din, const uint32_t Dout,
+                       const size_t w_offset, const size_t y_offset, const int act, const size_t x_offset = 0,
+                       uint32_t y_pitch = 0) {
+    static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
+    const bool half = Dout % ROUND_N == 512;
+    assert(supports_w16(rows, Din, Dout, act));
+    if (y_pitch == 0) y_pitch = Dout;
+    assert(y_pitch >= Dout && y_pitch % 2 == 0);
+    assert(w_offset % 4 == 0 && x_offset % 4 == 0 && y_offset % 2 == 0);
+    const uint32_t slices = Din / K_SLICE;
+    const uint32_t slice_words = 2 * W16_HALF_BYTES / 4;   // 9344 = 16 x 584
+    const uint32_t x_row_words = Din / 2;
+
+    seq->clear_cmds();
+    for (int row = 2; row < 6; row++)
+        for (uint32_t col = 0; col < 8; col++) {
+            seq->rtp_write(get_tile(row, col), K_DIV_K_ADDR, slices);
+            seq->rtp_write(get_tile(row, col), ACT_ADDR, act);
+        }
+
+    uint32_t round = 0;
+    auto emit = [&](uint32_t rm, auto group, auto col) {
+        const uint32_t bd_offset = (round % 2) * 8;
+        const npu_bd_id y_bd = npu_bd_id(0 + bd_offset), x_bd = npu_bd_id(1 + bd_offset), w_bd = npu_bd_id(2 + bd_offset);
+        for (uint32_t c = 0; c < 8; c++) {
+            const uint32_t w_word = (uint32_t)(w_offset / 4) + group(c) * slices * slice_words;
+            seq->npu_dma_memcpy_nd(4, 2, MM2S, IT[c], w_bd, it_channel_1,
+                {0, 0, 0, w_word}, {1, slices, 16, slice_words / 16}, {0, slice_words, slice_words / 16, 1},
+                -1, 0, false, aggressive_cache);
+            const uint32_t y_elem = (uint32_t)y_offset + (ROUND_M * rm + 128 * (c % 4)) * y_pitch + col(c);
+            seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[c], y_bd, it_channel_0,
+                {0, 0, 0, y_elem}, {1, 1, 128, 512}, {0, 0, y_pitch, 1}, -1, 0, true);
+        }
+        for (uint32_t i = 0; i < 4; i++) {
+            // core row i: per k slice its 128 rows x 256 k
+            const uint32_t x_word = (uint32_t)(x_offset / 4) + (ROUND_M * rm + 128 * i) * x_row_words;
+            seq->npu_dma_memcpy_nd(4, 1, MM2S, IT[2 * i], x_bd, it_channel_0,
+                {0, 0, 0, x_word}, {1, slices, 128, K_SLICE / 2}, {0, K_SLICE / 2, x_row_words, 1});
+        }
+        if (round > 0)
+            for (uint32_t c = 0; c < 8; c++) seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
+        round++;
+    };
+
+    const uint32_t rounds_m = rows / ROUND_M, rounds_n = Dout / ROUND_N;
+    const uint32_t col0 = half ? 512 : 0, group0 = half ? 4 : 0;
+    for (uint32_t rm = 0; rm < rounds_m; rm++) {
+        if (half) emit(rm, [](uint32_t c) { return c % 4; }, [](uint32_t c) { return c < 4 ? 0u : 1024u; });
+        for (uint32_t rn = 0; rn < rounds_n; rn++)
+            emit(rm, [&](uint32_t c) { return group0 + 8 * rn + c; }, [&](uint32_t c) { return col0 + ROUND_N * rn + 512 * (c / 4); });
+    }
+    for (uint32_t c = 0; c < 8; c++) seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
+    seq->cmds2seq();
+}
+
+}  // namespace qwen3_5vl_acc16

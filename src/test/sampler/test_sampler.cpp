@@ -206,6 +206,15 @@ void TestPenaltyFormulas() {
         int second = s.sample(x);
         CHECK(first == 1 && second == 2, "presence penalty: got %d then %d, want 1 then 2", first, second);
     }
+    for (bool presence : {true, false}) {
+        auto c = config_of(1, 1.0f);
+        c.repeat_last_n = 64;
+        (presence ? c.pre_penalty : c.freq_penalty) = -0.5f;
+        Sampler s(16, c);
+        auto first = logits_of(16, {{1, 3.0f}, {2, 2.0f}});
+        auto second = logits_of(16, {{1, 2.0f}, {2, 2.25f}});
+        CHECK(s.sample(first) == 1 && s.sample(second) == 1, "a negative penalty should favor the seen token");
+    }
     {
         // a negative logit becomes more negative: -0.5 * 2 = -1.0 loses to -0.9
         auto x = logits_of(16, {{1, -0.5f}, {2, -0.9f}}, -30.0f);
@@ -231,6 +240,13 @@ void TestTopPAndMinPDistributions() {
     Entries set;
     for (int i = 0; i < 5; i++) set.push_back({i, float(std::log(p[i]))});
     const int N = 40000;
+    {
+        auto x = logits_of(16, set);
+        auto c = config_of(5, 1.0f, 99);
+        c.top_p = 0;
+        Sampler s(16, c);
+        for (int i = 0; i < 100; ++i) CHECK(s.sample(x) == 0, "top_p=0 must retain only the best token");
+    }
     {
         auto x = logits_of(16, set);
         sampler_config c = config_of(5, 1.0f, 99);

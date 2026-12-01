@@ -13,7 +13,10 @@ the 7% a regression warning looks for. kind is what perf baselines and
 comparisons are keyed on:
 
   Linux    /sys/class/accel/accel*/device/vbnv (driver-provided, no XRT
-           needed, so HRX too: "NPU Strix", "NPU Strix Halo", "NPU Krackan"),
+           needed, so HRX too: "NPU Strix", "NPU Strix Halo", "NPU Krackan 1"
+           from a driver that names the product; "RyzenAI-npu4/5/6", the NPU
+           generation, from an older or the in-kernel amdxdna, mapped to
+           strix, strix-halo, krackan; a trailing SKU number is dropped),
            else the CPU brand from /proc/cpuinfo
   Windows  the CPU brand (Win32_Processor.Name)
 
@@ -44,6 +47,8 @@ CPU_KINDS = (
     (re.compile(r"Ryzen\s+AI\s+[57]\s+(PRO\s+)?3[345]\d", re.I), "krackan"),
 )
 KIND = re.compile(r"^[a-z0-9-]{1,32}$")
+# The same machine under either driver naming is one kind.
+GENERATION_KINDS = {"ryzenai-npu4": "strix", "ryzenai-npu5": "strix-halo", "ryzenai-npu6": "krackan"}
 
 
 def slug(text: str) -> str:
@@ -56,7 +61,8 @@ def kind_from(vbnv: str = "", cpu: str = "") -> str:
     if name:
         name = re.sub(r"^(AMD\s+)?NPU\s*", "", name, flags=re.I)
         if name:
-            return slug(name)
+            kind = slug(name)
+            return GENERATION_KINDS.get(kind) or re.sub(r"-\d+$", "", kind)
     for pattern, kind in CPU_KINDS:
         if pattern.search(cpu or ""):
             return kind

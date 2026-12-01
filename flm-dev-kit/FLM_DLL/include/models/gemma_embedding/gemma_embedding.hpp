@@ -22,6 +22,9 @@
 #endif
 
 
+/// Maximum input length, including special tokens, supported by this engine build.
+extern "C" int flm_gemma_embedding_max_input_tokens() noexcept;
+
 class gemma_embedding : public embedding_model{
 public:
     /// \brief  initialize the gemma_embedding

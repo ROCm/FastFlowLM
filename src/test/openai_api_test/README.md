@@ -51,8 +51,8 @@ Each case prints `PASS`, `FAIL` or `SKIP`. The exit code is non-zero if anything
 
 Some cases skip by design:
 
-- **Tool cases** skip on models whose chat format has no tool call syntax (the server answers `has no tool call syntax`), and on models too small to be shown tools (`does not support tool calling`).
-- **`definitions_reach_the_prompt`** skips on a model whose prompt is the same with and without tools (`qwen2.5-it:3b`, and the models too small to be shown tools). On the packages listed in `SHOWN_DEFINITIONS` in `test_tool_calls.py`, which were checked to render them, that is a failure instead.
+- **Tool cases** skip on models whose chat format has no tool call syntax (the server answers `has no tool call syntax`), and on models that are not shown tools: too small, or a package whose catalog entry does not mark it (`does not support tool calling`).
+- **`definitions_reach_the_prompt`** skips on a model whose prompt is the same with and without tools (the models that are not shown tools). On the packages listed in `SHOWN_DEFINITIONS` in `test_tool_calls.py`, which were checked to render them, that is a failure instead.
 - **Thinking-on cases** skip on models that never reason.
 - **Multi-turn cases** skip on single-turn (flash) models.
 - **Image cases that need the model to see the image** skip on models that cannot say what colour a red PNG is (text models).

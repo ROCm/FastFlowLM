@@ -19,7 +19,7 @@ parent: Models
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run medgemma:4b
 ```
 
@@ -39,7 +39,7 @@ flm run medgemma:4b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run medgemma1.5:4b
 ```
 

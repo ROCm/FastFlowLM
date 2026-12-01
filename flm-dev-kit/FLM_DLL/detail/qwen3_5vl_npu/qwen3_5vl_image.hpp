@@ -93,12 +93,23 @@ class Qwen3_5VLImageEncoder{
         bool patch_npu = false;
         size_t patch_k = 0; // the patch volume padded to the mm tile K
         npu_app patch_embed_app;
-        buffer<bf16> patch_embed_npu_weight; // bias, then the [embed dim, patch volume] weight
+        buffer<bf16> patch_embed_npu_weight; // bias, then the [embed dim, patch volume] weight (vis_acc16: pack_w16)
         buffer<bf16> patch_embed_input;
         buffer<bf16> patch_embed_output;
 
         // threads of the row-parallel host stages (pos add, layer norms, RoPE, residual adds): 8 on the 4B
         int vis_threads = 4;
+
+        // vision_mm_acc16.xclbin (qwen3_5vl_acc16.hpp, VISION): the vision linears with bf16 partial sums between
+        // 256-k slices; their weight bos then hold pack_w16's bytes (weights and bias) and the apps take (y, x, w).
+        // QWEN35_VIS_NO_BF16ACC=1 keeps vision_mm.xclbin
+        bool vis_acc16 = false;
+        buffer<bf16> load_w16(SafeTensors& q4nx, npu_app& app, const std::string& name, uint32_t Din, uint32_t Dout);
+        void gen_mm(npu_app& app, uint32_t rows, uint32_t Din, uint32_t Dout, bool gelu, bool qkv = false);
+        void mm(npu_app& app, buffer<bf16>& x, buffer<bf16>& w, buffer<bf16>& y) {
+            if (vis_acc16) app(y, x, w);
+            else app(x, w, y);
+        }
 
         // The weights
         buffer<bf16> patch_embed_proj_weight;

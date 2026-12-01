@@ -17,6 +17,11 @@ Models that never reason skip the thinking-on cases.
 Usage::
 
     python3 test_reasoning.py <model> [--always-thinks] [--endpoint URL] [-k NAME] [-v]
+
+To check that an invalid Qwen3.5 request does not switch models, set
+``FLM_TEST_NONRESIDENT_QWEN35_MODEL`` to a Qwen3.5 tag listed by
+``flm list --json --filter installed`` on the serving host. Start the server
+with a different model.
 """
 
 from __future__ import annotations
@@ -473,6 +478,112 @@ def think_does_not_carry_over(api: Api) -> None:
         thinks(think=think)
         expect(thinks() == default, f"after think={think} a request without think "
                f"{'reasoned' if not default else 'did not reason'}, unlike the model's default")
+
+
+@case
+def openrouter_errors(api: Api) -> None:
+    """Invalid reasoning controls return a named JSON error, including on streaming requests."""
+    default = api.body(user(PROMPT), max_tokens=32)
+    del default["think"]
+    resident = loaded_models(api)
+    for fields, param in [
+        ({"reasoning": {"effort": "bogus"}}, "reasoning.effort"),
+        ({"reasoning": {"enabled": 1}}, "reasoning.enabled"),
+        ({"reasoning": {"max_tokens": 0}}, "reasoning.max_tokens"),
+        ({"reasoning": {"max_tokens": 4, "effort": "none"}}, "reasoning.max_tokens"),
+        ({"reasoning": {"max_tokens": 4}, "reasoning_effort": "high"}, "reasoning.max_tokens"),
+        ({"reasoning": {"max_tokens": 4}, "reasoning_effort": 1}, "reasoning.max_tokens"),
+        ({"reasoning": {"exclude": True}}, "reasoning.exclude"),
+        ({"reasoning": {"exclude": "false"}}, "reasoning.exclude"),
+        ({"reasoning": {"effort": "none"}, "think": True}, "reasoning.effort"),
+        ({"reasoning": {"enabled": False}, "reasoning_effort": "high"}, "reasoning.enabled"),
+    ]:
+        body = {**default, **fields}
+        for stream in (False, True):
+            result = api.stream(body) if stream else api.post(body)
+            expect(result.status == 400, f"{fields}, stream={stream}: expected 400, got {result.status}")
+            err = (result.error if stream else result.body)["error"]
+            expect(err["type"] == "invalid_request_error" and err["param"] == param, repr(err))
+            if stream:
+                expect(not result.chunks, "unexpected SSE before validation")
+    # A native `none` as well makes this safe to run even on an older server:
+    # gpt-oss refuses it before loading. The alias must keep its original error path.
+    cross = {**default, "model": "gpt-oss:20b", "reasoning": {"enabled": False}, "reasoning_effort": "none"}
+    resp = api.post(cross)
+    if resp.status != 404:  # the catalog can omit the model on unsupported hardware
+        expect(resp.status == 400 and resp.body["error"]["param"] == "reasoning.enabled", repr(resp.body))
+        expect("reasoning.enabled" in resp.error_message(), resp.error_message())
+    malformed = api.stream({**cross, "reasoning": {"enabled": "false"}})
+    expect(malformed.status == 400 and not malformed.chunks and
+           malformed.error["error"]["param"] == "reasoning.enabled", repr(malformed.error))
+    expect(loaded_models(api) == resident, "invalid reasoning changed the resident model")
+
+
+@case
+def openrouter_effort(api: Api) -> None:
+    """On toggleable Qwen, the reasoning object works in both JSON and SSE without changing defaults."""
+    if api.always_thinks or loaded_family(api) not in ("qwen3", "qwen3.5"):
+        raise Skip("requires a toggleable Qwen model")
+    default = api.body(user(PROMPT), max_tokens=128)
+    del default["think"]
+
+    def thinks(fields, stream):
+        body = {**default, **fields}
+        if stream:
+            return bool(flm_api.check_stream_contract(api.ok_stream(body), include_usage=False).reasoning)
+        return bool(flm_api.check_message_contract(api.ok(body)).get("reasoning_content"))
+
+    for stream in (False, True):
+        before = thinks({}, stream)
+        for obj, level in [({"effort": "high"}, "high"), ({"enabled": True}, "medium"),
+                           ({"effort": "none"}, "none"), ({"enabled": False}, "none")]:
+            native = thinks({"reasoning_effort": level}, stream)
+            expect(native == (level != "none"), f"native {level} control did not work")
+            expect(thinks({"reasoning": obj}, stream) == native, f"{obj} != native {level}, stream={stream}")
+        for fields, expected in [
+            ({"reasoning": {"exclude": False, "summary": "concise"}}, before),
+            ({"reasoning": {"max_tokens": 1}}, True),
+            ({"reasoning": {"max_tokens": 1, "enabled": False}}, False),
+            ({"reasoning": {"max_tokens": 1}, "think": False}, False),
+        ]:
+            expect(thinks(fields, stream) == expected, f"{fields}, stream={stream}: expected reasoning={expected}")
+        if reads_nested_switch(api):
+            fields = {"reasoning": {"max_tokens": 1}, "chat_template_kwargs": {"enable_thinking": False}}
+        else:
+            fields = {"reasoning": {"max_tokens": 1}, "think": False,
+                      "chat_template_kwargs": {"enable_thinking": "false"}}
+        expect(not thinks(fields, stream), f"{fields}, stream={stream}: unexpected reasoning")
+        expect(thinks({"reasoning": {"enabled": not before}}, stream) != before, "opposite setting had no effect")
+        conflict = {**default, "reasoning": {"enabled": False}, "reasoning_effort": "high"}
+        expect(api.post(conflict).status == 400, "conflicting effort succeeded")
+        expect(thinks({}, stream) == before, "nested reasoning changed next request's default")
+
+
+@case
+def openrouter_budget_template_errors(api: Api) -> None:
+    """Bad Qwen3.5 template switches fail before changing the resident model."""
+    target = os.environ.get("FLM_TEST_NONRESIDENT_QWEN35_MODEL")
+    if not target:
+        raise Skip("set FLM_TEST_NONRESIDENT_QWEN35_MODEL to an installed Qwen3.5 model")
+    resident = loaded_models(api)
+    if not resident or target in resident:
+        raise Skip("requires a different resident model")
+
+    for kwargs, param in [
+        ({"enable_thinking": False}, "chat_template_kwargs.enable_thinking"),
+        ({"enable_thinking": "false"}, "chat_template_kwargs.enable_thinking"),
+        ("false", "chat_template_kwargs"),
+    ]:
+        body = {**api.body(user(PROMPT), max_tokens=4, think=True), "model": target,
+                "reasoning": {"max_tokens": 1}, "chat_template_kwargs": kwargs}
+        for stream in (False, True):
+            result = api.stream(body) if stream else api.post(body)
+            expect(loaded_models(api) == resident, "invalid reasoning changed the resident model")
+            expect(result.status == 400, f"{kwargs}, stream={stream}: expected 400, got {result.status}")
+            err = (result.error if stream else result.body)["error"]
+            expect(err["type"] == "invalid_request_error" and err["param"] == param, repr(err))
+            if stream:
+                expect(not result.chunks, "unexpected SSE before validation")
 
 
 CASES = flm_api.collect(globals())

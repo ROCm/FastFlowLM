@@ -289,6 +289,16 @@ client.chat.completions.create(model="qwen3:4b", messages=msgs, extra_body={"thi
 client.chat.completions.create(model="gpt-oss:20b", messages=msgs, reasoning_effort="low")
 ```
 
+On `/v1/chat/completions`, you can also send an OpenRouter-style `{"reasoning":{"effort":"high"}}`. It means the same as `{"reasoning_effort":"high"}` for this model. `{"reasoning":{"enabled":true}}` requests `medium`; `false` requests `none`. If you also specify an effort, `enabled` checks whether that level is on or off; it does not replace it. Two explicit efforts must match exactly. With an active `reasoning` object, `think` and `chat_template_kwargs.enable_thinking` must agree with the requested level.
+
+Omit `reasoning` or send `null` or `{}` to keep the existing controls and defaults. The nested `effort` accepts only the seven standard labels below.
+
+- `reasoning.max_tokens` accepts a positive integer as a hint to enable reasoning, not as a token limit. It requests `medium` only when you do not set another reasoning control. It does not override `reasoning.enabled`, `think`, or `chat_template_kwargs.enable_thinking`. Do not combine it with `reasoning.effort` or `reasoning_effort`. FLM does not enforce the reasoning budget or change the top-level `max_tokens`.
+- `reasoning.exclude: false` leaves reasoning visible in `reasoning_content`. FLM rejects `reasoning.exclude: true` because it does not hide reasoning output.
+- FLM ignores other members, such as `reasoning.summary`.
+
+For the options above, `null` means unset. Invalid types, unsupported values, and conflicting controls return HTTP 400 with the field in `error.param` before streaming starts.
+
 On `/v1/chat/completions`, `reasoning_effort` accepts the seven OpenAI levels (`null` or absent leaves the model's default); Hy-Memory also takes its own `no_think` and Inkling-2 a numeric level. Any other string or non-string value is rejected with HTTP 400 (`"param": "reasoning_effort"`) before the engine is touched (streaming requests too):
 
 | `reasoning_effort` | On/off thinking models (Qwen3, Qwen3.5, Gemma4, MiniCPM, LFM3, …) | `gpt-oss` | `hy-memory` | `inkling-2` |
