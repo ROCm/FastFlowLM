@@ -74,6 +74,21 @@ public static class LowRun {
         Marshal.StructureToPtr(tml, buf, false);
         if (medium && !SetTokenInformation(low, 25, buf, size + GetLengthSid(mediumSid)))
             throw new Exception("SetTokenInformation " + Marshal.GetLastWin32Error());
+        // An admin token (UAC off) names Administrators as default owner and in its default DACL; with
+        // that group deny-only the child cannot open its own objects (0xC0000142). Use the user SID.
+        string user = System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
+        IntPtr userSid; ConvertStringSidToSid(user, out userSid);
+        IntPtr ownerBuf = Marshal.AllocHGlobal(IntPtr.Size);
+        Marshal.WriteIntPtr(ownerBuf, userSid);
+        if (!SetTokenInformation(low, 4, ownerBuf, IntPtr.Size))
+            throw new Exception("SetTokenInformation(TokenOwner) " + Marshal.GetLastWin32Error());
+        IntPtr ddsd, ddacl; bool present, defaulted;
+        ConvertStringSecurityDescriptorToSecurityDescriptor("D:(A;;GA;;;" + user + ")(A;;GA;;;SY)", 1, out ddsd, IntPtr.Zero);
+        GetSecurityDescriptorDacl(ddsd, out present, out ddacl, out defaulted);
+        IntPtr daclBuf = Marshal.AllocHGlobal(IntPtr.Size);
+        Marshal.WriteIntPtr(daclBuf, ddacl);
+        if (!SetTokenInformation(low, 6, daclBuf, IntPtr.Size))
+            throw new Exception("SetTokenInformation(TokenDefaultDacl) " + Marshal.GetLastWin32Error());
         var si = new STARTUPINFO(); si.cb = Marshal.SizeOf(si);
         PROCESS_INFORMATION pi;
         if (!CreateProcessAsUser(low, null, cmdline, IntPtr.Zero, IntPtr.Zero, false, creationFlags, IntPtr.Zero, null, ref si, out pi))
