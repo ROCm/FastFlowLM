@@ -6,7 +6,8 @@
 # Gemma3/prefill_attention_DH256 (gemma3 copy of generic_prefill_attention, DH 256, GQA 1:2)
 
 A copy of `FLM_Xclbin/generic_prefill_attention/attention_DH_256_GQA_1_2` (shared by several models; that folder stays as it
-is), to try the rounding and the bfp16 multiplies of the prefill attention for gemma3:4b. **No model uses it yet.** The
+is), to try the rounding and the bfp16 multiplies of the prefill attention for gemma3:4b. **The four gemma3 4B models (gemma3:4b, medgemma:4b, medgemma1.5:4b, translategemma:4b) load the
+`GEMMA3_4B_RNE` build as `attn.xclbin`** (accuracy trial; the engine and RTP addresses are unchanged). The
 build `GEMMA3_4B` is the original's source: the engine gives byte-identical logits with it and with the shipped
 `attn.xclbin` (128 and 1024-token prompts, 2 prefills + 20 decode steps).
 
