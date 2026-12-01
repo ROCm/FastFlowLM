@@ -276,8 +276,8 @@ variant. The CLI tag is `<family>:<variant>` (e.g. `gemma4-12b:12b`).
 "gemma4-12b": {
   "12b": {
     "name": "Gemma4-12B-IT-NPU2",
-    "url": "https://huggingface.co/FastFlowLM/Gemma4-12B-IT-NPU2",
-    "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma4-12B-IT-NPU2/tree/main",
+    "url": "https://huggingface.co/amd/Gemma4-12B-IT-NPU2",
+    "file_url": "https://huggingface.co/api/models/amd/Gemma4-12B-IT-NPU2/tree/main",
     "ms_url": "https://modelscope.cn/models/amd/Gemma4-12B-IT-NPU2",
     "size": 12000000000,
     "flm_min_version": "0.9.45",
@@ -332,7 +332,7 @@ Model resolution at runtime:
 You can regenerate the block from the HF tree API:
 
 ```bash
-curl -s https://huggingface.co/api/models/FastFlowLM/Gemma4-12B-IT-NPU2/tree/main
+curl -s https://huggingface.co/api/models/amd/Gemma4-12B-IT-NPU2/tree/main
 ```
 
 Skipping this step is fine for local development (point `FLM_MODEL_PATH` at the

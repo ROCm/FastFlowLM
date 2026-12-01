@@ -19,7 +19,7 @@ parent: Models
 
 - SmolVLA is a robotics policy model that maps camera images and language instructions directly to robot actions — it does not run in FLM's standard CLI or Server chat modes.
 - For detailed usage instructions, please refer to:
-    - HuggingFace: [FastFlowLM/smolvla-NPU2](https://huggingface.co/FastFlowLM/smolvla-NPU2)
+    - HuggingFace: [amd/smolvla-NPU2](https://huggingface.co/amd/smolvla-NPU2)
     - ModelScope: [amd/smolvla](https://modelscope.cn/models/amd/smolvla)
 - For measured inference latency on Strix Point, see [SmolVLA benchmarks](/docs/benchmarks/smolvla_results/).
 

@@ -5,8 +5,8 @@
             "1.8b": {
                 "supported_platforms": ["aie2p"],
                 "name": "Hy-MT2-1.8B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Hy-MT2-1.8B-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Hy-MT2-1.8B-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Hy-MT2-1.8B-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Hy-MT2-1.8B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Hy-MT2-1.8B-NPU2",
                 "modified_at": "2026-11-12T00:00:00Z",
                 "size": 1800000000,
@@ -41,8 +41,8 @@
                 "supported_platforms": ["aie2p"],
                 "name": "Hy-MT3-1.8B-NPU2",
                 "xclbin_folder": "Hy-MT2-1.8B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Hy-MT3-1.8B-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Hy-MT3-1.8B-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Hy-MT3-1.8B-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Hy-MT3-1.8B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Hy-MT3-1.8B-NPU2",
                 "modified_at": "2026-11-24T00:00:00Z",
                 "size": 1800000000,
@@ -76,8 +76,8 @@
             "30b-a3b": {
                 "supported_platforms": ["aie2p"],
                 "name": "Hy-Memory-30B-A3B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Hy-Memory-30B-A3B-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Hy-Memory-30B-A3B-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Hy-Memory-30B-A3B-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Hy-Memory-30B-A3B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Hy-Memory-30B-A3B-NPU2",
                 "modified_at": "2026-10-26T00:00:00Z",
                 "size": 17870824616,
@@ -110,8 +110,8 @@
             "mini": {
                 "supported_platforms": ["aie2p"],
                 "name": "Inkling-2-Mini-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Inkling-2-Mini-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Inkling-2-Mini-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Inkling-2-Mini-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Inkling-2-Mini-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Inkling-2-Mini-NPU2",
                 "modified_at": "2026-11-21T00:00:00Z",
                 "size": 17273146180,
@@ -187,8 +187,8 @@
             "1.7b": {
                 "supported_platforms": ["aie2p"],
                 "name": "Confucius4-R2T2-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Confucius4-R2T2-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Confucius4-R2T2-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Confucius4-R2T2-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Confucius4-R2T2-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Confucius4-R2T2-NPU2",
                 "modified_at": "2026-11-25T00:00:00Z",
                 "size": 3920000000,
@@ -225,8 +225,8 @@
             "3b": {
                 "supported_platforms": ["aie2p"],
                 "name": "Nanbeige4.1-3B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Nanbeige4.1-3B-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Nanbeige4.1-3B-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Nanbeige4.1-3B-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Nanbeige4.1-3B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Nanbeige4.1-3B-NPU2",
                 "modified_at": "2025-05-30T00:00:00Z",
                 "size": 1000000000,
@@ -256,8 +256,8 @@
                 "tools": true,
                 "supported_platforms": ["aie2p"],
                 "name": "Qwen3-VL-4B-Instruct-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Qwen3-VL-4B-Instruct-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3-VL-4B-Instruct-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Qwen3-VL-4B-Instruct-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Qwen3-VL-4B-Instruct-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Qwen3-VL-4B-Instruct-NPU2",
                 "size": 4000000000,
                 "flm_min_version": "0.9.22",
@@ -289,8 +289,8 @@
             "4b": {
                 "supported_platforms": ["aie2p"],
                 "name": "Qwen3-VL-4B-Instruct-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Qwen3-VL-4B-Instruct-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3-VL-4B-Instruct-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Qwen3-VL-4B-Instruct-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Qwen3-VL-4B-Instruct-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Qwen3-VL-4B-Instruct-NPU2",
                 "size": 4000000000,
                 "flm_min_version": "0.9.22",
@@ -323,8 +323,8 @@
                 "tools": true,
                 "supported_platforms": ["aie2p"],
                 "name": "Gemma4-E2B-IT-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Gemma4-E2B-IT-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma4-E2B-IT-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Gemma4-E2B-IT-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Gemma4-E2B-IT-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Gemma4-E2B-IT-NPU2",
                 "size": 2000000000,
                 "flm_min_version": "0.9.43",
@@ -362,8 +362,8 @@
                 "tools": true,
                 "supported_platforms": ["aie2p"],
                 "name": "Gemma4-E4B-IT-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Gemma4-E4B-IT-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma4-E4B-IT-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Gemma4-E4B-IT-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Gemma4-E4B-IT-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Gemma4-E4B-IT-NPU2",
                 "size": 4000000000,
                 "flm_min_version": "0.9.43",
@@ -401,8 +401,8 @@
                 "tools": true,
                 "supported_platforms": ["aie2p"],
                 "name": "Gemma4-12B-IT-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Gemma4-12B-IT-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma4-12B-IT-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Gemma4-12B-IT-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Gemma4-12B-IT-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Gemma4-12B-IT-NPU2",
                 "size": 12000000000,
                 "flm_min_version": "1.0.4",
@@ -441,8 +441,8 @@
                 "tools": true,
                 "supported_platforms": ["aie2p"],
                 "name": "Nemotron-3.5-Bolt-E4B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Nemotron-3.5-Bolt-E4B-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Nemotron-3.5-Bolt-E4B-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Nemotron-3.5-Bolt-E4B-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Nemotron-3.5-Bolt-E4B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Nemotron-3.5-Bolt-E4B-NPU2",
                 "size": 4000000000,
                 "flm_min_version": "1.0.11",
@@ -483,8 +483,8 @@
                 "supported_platforms": ["aie2p"],
                 "name": "Nemotron-3.5-Bolt-E4B-DFlash-NPU2",
                 "base_model": "nemotron3.5-bolt:e4b",
-                "url": "https://huggingface.co/FastFlowLM/Nemotron-3.5-Bolt-E4B-DFlash-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Nemotron-3.5-Bolt-E4B-DFlash-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Nemotron-3.5-Bolt-E4B-DFlash-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Nemotron-3.5-Bolt-E4B-DFlash-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Nemotron-3.5-Bolt-E4B-DFlash-NPU2",
                 "size": 270410098,
                 "flm_min_version": "1.0.12",
@@ -519,8 +519,8 @@
                 "supported_platforms": ["aie2p"],
                 "name": "Nemotron-3.5-Bolt-E4B-DFlash-NPU2",
                 "base_model": "nemotron3.5-bolt:e4b",
-                "url": "https://huggingface.co/FastFlowLM/Nemotron-3.5-Bolt-E4B-DFlash-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Nemotron-3.5-Bolt-E4B-DFlash-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Nemotron-3.5-Bolt-E4B-DFlash-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Nemotron-3.5-Bolt-E4B-DFlash-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Nemotron-3.5-Bolt-E4B-DFlash-NPU2",
                 "size": 270410098,
                 "flm_min_version": "1.0.12",
@@ -554,8 +554,8 @@
             "e2b": {
                 "supported_platforms": ["aie2p"],
                 "name": "Gemma4-E2B-IT-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Gemma4-E2B-IT-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma4-E2B-IT-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Gemma4-E2B-IT-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Gemma4-E2B-IT-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Gemma4-E2B-IT-NPU2",
                 "size": 2000000000,
                 "flm_min_version": "0.9.43",
@@ -592,8 +592,8 @@
             "e4b": {
                 "supported_platforms": ["aie2p"],
                 "name": "Gemma4-E4B-IT-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Gemma4-E4B-IT-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma4-E4B-IT-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Gemma4-E4B-IT-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Gemma4-E4B-IT-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Gemma4-E4B-IT-NPU2",
                 "size": 4000000000,
                 "flm_min_version": "0.9.43",
@@ -632,8 +632,8 @@
             "0.8b": {
                 "supported_platforms": ["aie2p"],
                 "name": "Qwen3.5-0.8B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Qwen3.5-0.8B-NPU2/resolve/flm_q4k_high_precision",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3.5-0.8B-NPU2/tree/flm_q4k_high_precision",
+                "url": "https://huggingface.co/amd/Qwen3.5-0.8B-NPU2/resolve/flm_q4k_high_precision",
+                "file_url": "https://huggingface.co/api/models/amd/Qwen3.5-0.8B-NPU2/tree/flm_q4k_high_precision",
                 "ms_url": "https://modelscope.cn/models/amd/Qwen3.5-0.8B-NPU2/resolve/flm_q4k_high_precision",
                 "size": 800000000,
                 "flm_min_version": "1.0.3",
@@ -666,8 +666,8 @@
                 "tools": true,
                 "supported_platforms": ["aie2p"],
                 "name": "Qwen3.5-2B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Qwen3.5-2B-NPU2/resolve/flm_q4k_high_precision",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3.5-2B-NPU2/tree/flm_q4k_high_precision",
+                "url": "https://huggingface.co/amd/Qwen3.5-2B-NPU2/resolve/flm_q4k_high_precision",
+                "file_url": "https://huggingface.co/api/models/amd/Qwen3.5-2B-NPU2/tree/flm_q4k_high_precision",
                 "ms_url": "https://modelscope.cn/models/amd/Qwen3.5-2B-NPU2/resolve/flm_q4k_high_precision",
                 "size": 2000000000,
                 "flm_min_version": "1.0.3",
@@ -701,8 +701,8 @@
                 "tools": true,
                 "supported_platforms": ["aie2p"],
                 "name": "Qwen3.5-4B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Qwen3.5-4B-NPU2/resolve/flm_q4k_high_precision",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3.5-4B-NPU2/tree/flm_q4k_high_precision",
+                "url": "https://huggingface.co/amd/Qwen3.5-4B-NPU2/resolve/flm_q4k_high_precision",
+                "file_url": "https://huggingface.co/api/models/amd/Qwen3.5-4B-NPU2/tree/flm_q4k_high_precision",
                 "ms_url": "https://modelscope.cn/models/amd/Qwen3.5-4B-NPU2/resolve/flm_q4k_high_precision",
                 "size": 4000000000,
                 "flm_min_version": "1.0.3",
@@ -736,8 +736,8 @@
                 "tools": true,
                 "supported_platforms": ["aie2p"],
                 "name": "Qwen3.5-9B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Qwen3.5-9B-NPU2/resolve/flm_q4k_high_precision",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3.5-9B-NPU2/tree/flm_q4k_high_precision",
+                "url": "https://huggingface.co/amd/Qwen3.5-9B-NPU2/resolve/flm_q4k_high_precision",
+                "file_url": "https://huggingface.co/api/models/amd/Qwen3.5-9B-NPU2/tree/flm_q4k_high_precision",
                 "ms_url": "https://modelscope.cn/models/amd/Qwen3.5-9B-NPU2/resolve/flm_q4k_high_precision",
                 "size": 9000000000,
                 "flm_min_version": "1.0.3",
@@ -774,8 +774,8 @@
                 "tools": true,
                 "supported_platforms": ["aie2p"],
                 "name": "MiniCPM-V-4.7-1B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/MiniCPM-V-4.7-1B-NPU2/resolve/main",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/MiniCPM-V-4.7-1B-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/MiniCPM-V-4.7-1B-NPU2/resolve/main",
+                "file_url": "https://huggingface.co/api/models/amd/MiniCPM-V-4.7-1B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/MiniCPM-V-4.7-1B-NPU2",
                 "size": 1000000000,
                 "flm_min_version": "1.0.13",
@@ -812,8 +812,8 @@
                 "tools": true,
                 "supported_platforms": ["aie2p"],
                 "name": "MiniCPM-OCR-1.0-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/MiniCPM-OCR-1.0-NPU2/resolve/main",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/MiniCPM-OCR-1.0-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/MiniCPM-OCR-1.0-NPU2/resolve/main",
+                "file_url": "https://huggingface.co/api/models/amd/MiniCPM-OCR-1.0-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/MiniCPM-OCR-1.0-NPU2",
                 "size": 2014286880,
                 "flm_min_version": "1.0.13",
@@ -849,8 +849,8 @@
                 "tools": true,
                 "supported_platforms": ["aie2p"],
                 "name": "MiniCPM-V-4.7-35B-A3B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/MiniCPM-V-4.7-35B-A3B-NPU2/resolve/main",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/MiniCPM-V-4.7-35B-A3B-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/MiniCPM-V-4.7-35B-A3B-NPU2/resolve/main",
+                "file_url": "https://huggingface.co/api/models/amd/MiniCPM-V-4.7-35B-A3B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/MiniCPM-V-4.7-35B-A3B-NPU2",
                 "size": 22000000000,
                 "flm_min_version": "1.0.12",
@@ -887,8 +887,8 @@
                 "tools": true,
                 "supported_platforms": ["aie2p"],
                 "name": "Qwen3.6-35B-A3B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Qwen3.6-35B-A3B-NPU2/resolve/flm_q4k_high_precision",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3.6-35B-A3B-NPU2/tree/flm_q4k_high_precision",
+                "url": "https://huggingface.co/amd/Qwen3.6-35B-A3B-NPU2/resolve/flm_q4k_high_precision",
+                "file_url": "https://huggingface.co/api/models/amd/Qwen3.6-35B-A3B-NPU2/tree/flm_q4k_high_precision",
                 "ms_url": "https://modelscope.cn/models/amd/Qwen3.6-35B-A3B-NPU2/resolve/flm_q4k_high_precision",
                 "size": 35000000000,
                 "flm_min_version": "1.0.3",
@@ -924,8 +924,8 @@
                 "tools": true,
                 "supported_platforms": ["aie2p"],
                 "name": "Qwen3.8-27B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Qwen3.8-27B-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3.8-27B-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Qwen3.8-27B-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Qwen3.8-27B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Qwen3.8-27B-NPU2",
                 "size": 27000000000,
                 "flm_min_version": "1.0.7",
@@ -964,8 +964,8 @@
                 "name": "Qwen3.8-27B-DFlash2-NPU2",
                 "base_model": "qwen3.8-mtp:27b",
                 "xclbin_folder": "Qwen3.8-27B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Qwen3.8-27B-DFlash2-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3.8-27B-DFlash2-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Qwen3.8-27B-DFlash2-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Qwen3.8-27B-DFlash2-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Qwen3.8-27B-DFlash2-NPU2",
                 "size": 1388772000,
                 "flm_min_version": "1.0.12",
@@ -997,8 +997,8 @@
             "1.2b": {
                 "supported_platforms": ["aie2p"],
                 "name": "LFM2-1.2B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/LFM2-1.2B-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/LFM2-1.2B-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/LFM2-1.2B-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/LFM2-1.2B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/LFM2-1.2B-NPU2",
                 "size": 1200000000,
                 "default_context_length": 32768,
@@ -1024,8 +1024,8 @@
             "2.6b": {
                 "supported_platforms": ["aie2p"],
                 "name": "LFM2-2.6B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/LFM2-2.6B-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/LFM2-2.6B-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/LFM2-2.6B-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/LFM2-2.6B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/LFM2-2.6B-NPU2",
                 "size": 2600000000,
                 "default_context_length": 32768,
@@ -1053,8 +1053,8 @@
             "2.6b": {
                 "supported_platforms": ["aie2p"],
                 "name": "LFM2-2.6B-Transcript-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/LFM2-2.6B-Transcript-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/LFM2-2.6B-Transcript-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/LFM2-2.6B-Transcript-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/LFM2-2.6B-Transcript-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/LFM2-2.6B-Transcript-NPU2",
                 "size": 2600000000,
                 "default_context_length": 32768,
@@ -1082,8 +1082,8 @@
             "1.2b": {
                 "supported_platforms": ["aie2p"],
                 "name": "LFM2.5-1.2B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/LFM2.5-1.2B-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/LFM2.5-1.2B-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/LFM2.5-1.2B-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/LFM2.5-1.2B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/LFM2.5-1.2B-NPU2",
                 "size": 1200000000,
                 "default_context_length": 32768,
@@ -1112,8 +1112,8 @@
                 "tools": true,
                 "supported_platforms": ["aie2p"],
                 "name": "LFM3-1.7B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/LFM3-1.7B-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/LFM3-1.7B-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/LFM3-1.7B-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/LFM3-1.7B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/LFM3-1.7B-NPU2",
                 "size": 1700000000,
                 "default_context_length": 32768,
@@ -1146,8 +1146,8 @@
             "1.2b": {
                 "supported_platforms": ["aie2p"],
                 "name": "LFM2.5-1.2B-Thinking-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/LFM2.5-1.2B-Thinking-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/LFM2.5-1.2B-Thinking-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/LFM2.5-1.2B-Thinking-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/LFM2.5-1.2B-Thinking-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/LFM2.5-1.2B-Thinking-NPU2",
                 "size": 1200000000,
                 "default_context_length": 32768,
@@ -1179,8 +1179,8 @@
             "4b": {
                 "supported_platforms": ["aie2p"],
                 "name": "Phi4-mini-Instruct-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Phi4-mini-Instruct-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Phi4-mini-Instruct-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Phi4-mini-Instruct-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Phi4-mini-Instruct-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Phi4-mini-Instruct-NPU2",
                 "size": 4000000000,
                 "default_context_length": 32768,
@@ -1249,8 +1249,8 @@
             "300m": {
                 "supported_platforms": ["aie2p"],
                 "name": "Embedding-Gemma-300M-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Embedding-Gemma-300M-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Embedding-Gemma-300M-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Embedding-Gemma-300M-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Embedding-Gemma-300M-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Embedding-Gemma-300M-NPU2",
                 "size": 300000000,
                 "flm_min_version": "0.9.15",
@@ -1278,8 +1278,8 @@
             "edge": {
                 "supported_platforms": ["aie2p"],
                 "name": "D3-Edge-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/D3-Edge-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/D3-Edge-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/D3-Edge-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/D3-Edge-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/D3-Edge-NPU2",
                 "size": 624659058,
                 "flm_min_version": "1.0.12",
@@ -1310,8 +1310,8 @@
             "lite": {
                 "supported_platforms": ["aie2p"],
                 "name": "D3-Lite-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/D3-Lite-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/D3-Lite-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/D3-Lite-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/D3-Lite-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/D3-Lite-NPU2",
                 "size": 800000000,
                 "flm_min_version": "1.0.11",
@@ -1342,8 +1342,8 @@
             "nano": {
                 "supported_platforms": ["aie2p"],
                 "name": "D3-Nano-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/D3-Nano-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/D3-Nano-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/D3-Nano-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/D3-Nano-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/D3-Nano-NPU2",
                 "size": 2020000000,
                 "flm_min_version": "1.0.11",
@@ -1374,8 +1374,8 @@
             "mini": {
                 "supported_platforms": ["aie2p"],
                 "name": "D3-Mini-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/D3-Mini-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/D3-Mini-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/D3-Mini-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/D3-Mini-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/D3-Mini-NPU2",
                 "size": 3430000000,
                 "flm_min_version": "1.0.11",
@@ -1406,8 +1406,8 @@
             "flash": {
                 "supported_platforms": ["aie2p"],
                 "name": "D3-Flash-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/D3-Flash-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/D3-Flash-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/D3-Flash-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/D3-Flash-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/D3-Flash-NPU2",
                 "size": 6143033379,
                 "flm_min_version": "1.0.12",
@@ -1439,8 +1439,8 @@
             "turbo": {
                 "supported_platforms": ["aie2p"],
                 "name": "D3-Turbo-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/D3-Turbo-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/D3-Turbo-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/D3-Turbo-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/D3-Turbo-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/D3-Turbo-NPU2",
                 "size": 16556152417,
                 "flm_min_version": "1.0.11",
@@ -1472,8 +1472,8 @@
             "ultra": {
                 "supported_platforms": ["aie2p"],
                 "name": "D3-Ultra-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/D3-Ultra-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/D3-Ultra-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/D3-Ultra-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/D3-Ultra-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/D3-Ultra-NPU2",
                 "size": 16556153970,
                 "flm_min_version": "1.0.11",
@@ -1507,8 +1507,8 @@
             "turbo": {
                 "supported_platforms": ["aie2p"],
                 "name": "Whisper-V3-Turbo-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Whisper-V3-Turbo-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Whisper-V3-Turbo-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Whisper-V3-Turbo-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Whisper-V3-Turbo-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Whisper-V3-Turbo-NPU2",
                 "size": 1000000000,
                 "flm_min_version": "0.9.14",
@@ -1539,8 +1539,8 @@
             "1b": {
                 "supported_platforms": ["aie2p"],
                 "name": "Gemma3-1B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Gemma3-1B-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma3-1B-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Gemma3-1B-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Gemma3-1B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Gemma3-1B-NPU2",
                 "modified_at": "2025-05-30T00:00:00Z",
                 "size": 1000000000,
@@ -1565,8 +1565,8 @@
             "4b": {
                 "supported_platforms": ["aie2p"],
                 "name": "Gemma3-4B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Gemma3-4B-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma3-4B-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Gemma3-4B-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Gemma3-4B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Gemma3-4B-NPU2",
                 "modified_at": "2025-05-30T00:00:00Z",
                 "size": 4000000000,
@@ -1598,8 +1598,8 @@
             "4b": {
                 "supported_platforms": ["aie2p"],
                 "name": "Translategemma-4B-Instruct-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Translategemma-4B-Instruct-NPU2/resolve/main",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Translategemma-4B-Instruct-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Translategemma-4B-Instruct-NPU2/resolve/main",
+                "file_url": "https://huggingface.co/api/models/amd/Translategemma-4B-Instruct-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Translategemma-4B-Instruct-NPU2",
                 "modified_at": "2025-05-30T00:00:00Z",
                 "size": 4000000000,
@@ -1631,8 +1631,8 @@
             "4b": {
                 "supported_platforms": ["aie2p"],
                 "name": "Medgemma-4B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/medgemma-4b-it-NPU2/resolve/main",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/medgemma-4b-it-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Medgemma-4B-NPU2/resolve/main",
+                "file_url": "https://huggingface.co/api/models/amd/Medgemma-4B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Medgemma-4B-NPU2",
                 "modified_at": "2025-05-30T00:00:00Z",
                 "size": 4000000000,
@@ -1664,8 +1664,8 @@
             "4b": {
                 "supported_platforms": ["aie2p"],
                 "name": "Medgemma-1.5-4B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/medgemma-1.5-4b-it-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/medgemma-1.5-4b-it-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Medgemma-1.5-4B-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Medgemma-1.5-4B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Medgemma-1.5-4B-NPU2",
                 "modified_at": "2025-05-30T00:00:00Z",
                 "size": 4000000000,
@@ -1697,8 +1697,8 @@
             "1b": {
                 "supported_platforms": ["aie2p"],
                 "name": "Llama-3.2-1B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Llama-3.2-1B-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Llama-3.2-1B-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Llama-3.2-1B-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Llama-3.2-1B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Llama-3.2-1B-NPU2",
                 "modified_at": "2025-05-30T00:00:00Z",
                 "size": 1000000000,
@@ -1722,8 +1722,8 @@
             "3b": {
                 "supported_platforms": ["aie2p"],
                 "name": "Llama-3.2-3B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Llama-3.2-3B-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Llama-3.2-3B-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Llama-3.2-3B-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Llama-3.2-3B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Llama-3.2-3B-NPU2",
                 "modified_at": "2025-05-30T00:00:00Z",
                 "size": 3000000000,
@@ -1749,8 +1749,8 @@
             "8b": {
                 "supported_platforms": ["aie2p"],
                 "name": "Llama-3.1-8B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Llama-3.1-8B-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Llama-3.1-8B-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Llama-3.1-8B-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Llama-3.1-8B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Llama-3.1-8B-NPU2",
                 "modified_at": "2025-05-30T00:00:00Z",
                 "size": 8000000000,
@@ -1776,8 +1776,8 @@
             "8b": {
                 "supported_platforms": ["aie2p"],
                 "name": "Deepseek-R1-Distill-Llama-8B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Deepseek-R1-Distill-Llama-8B-NPU2/resolve/main",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Deepseek-R1-Distill-Llama-8B-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Deepseek-R1-Distill-Llama-8B-NPU2/resolve/main",
+                "file_url": "https://huggingface.co/api/models/amd/Deepseek-R1-Distill-Llama-8B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Deepseek-R1-Distill-Llama-8B-NPU2",
                 "modified_at": "2025-05-30T00:00:00Z",
                 "size": 8000000000,
@@ -1806,8 +1806,8 @@
             "8b": {
                 "supported_platforms": ["aie2p"],
                 "name": "DeepSeek-R1-0528-Qwen3-8B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/DeepSeek-R1-0528-Qwen3-8B-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/DeepSeek-R1-0528-Qwen3-8B-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/DeepSeek-R1-0528-Qwen3-8B-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/DeepSeek-R1-0528-Qwen3-8B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/DeepSeek-R1-0528-Qwen3-8B-NPU2",
                 "modified_at": "2025-05-30T00:00:00Z",
                 "size": 8000000000,
@@ -1837,8 +1837,8 @@
             "0.6b": {
                 "supported_platforms": ["aie2p"],
                 "name": "Qwen3-0.6B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Qwen3-0.6B-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3-0.6B-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Qwen3-0.6B-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Qwen3-0.6B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Qwen3-0.6B-NPU2",
                 "modified_at": "2025-05-30T00:00:00Z",
                 "size": 600000000,
@@ -1866,8 +1866,8 @@
             "1.7b": {
                 "supported_platforms": ["aie2p"],
                 "name": "Qwen3-1.7B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Qwen3-1.7B-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3-1.7B-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Qwen3-1.7B-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Qwen3-1.7B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Qwen3-1.7B-NPU2",
                 "modified_at": "2025-05-30T00:00:00Z",
                 "size": 1700000000,
@@ -1896,8 +1896,8 @@
                 "tools": true,
                 "supported_platforms": ["aie2p"],
                 "name": "Qwen3-4B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Qwen3-4B-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3-4B-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Qwen3-4B-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Qwen3-4B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Qwen3-4B-NPU2",
                 "modified_at": "2025-05-30T00:00:00Z",
                 "size": 4000000000,
@@ -1927,8 +1927,8 @@
                 "tools": true,
                 "supported_platforms": ["aie2p"],
                 "name": "Qwen3-8B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Qwen3-8B-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3-8B-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Qwen3-8B-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Qwen3-8B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Qwen3-8B-NPU2",
                 "modified_at": "2025-05-30T00:00:00Z",
                 "size": 8000000000,
@@ -1960,8 +1960,8 @@
                 "tools": true,
                 "supported_platforms": ["aie2p"],
                 "name": "Qwen3-4B-Thinking-2507-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Qwen3-4B-Thinking-2507-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3-4B-Thinking-2507-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Qwen3-4B-Thinking-2507-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Qwen3-4B-Thinking-2507-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Qwen3-4B-Thinking-2507-NPU2",
                 "modified_at": "2025-05-30T00:00:00Z",
                 "size": 4000000000,
@@ -1993,8 +1993,8 @@
                 "tools": true,
                 "supported_platforms": ["aie2p"],
                 "name": "Qwen3-4B-Instruct-2507-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Qwen3-4B-Instruct-2507-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3-4B-Instruct-2507-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Qwen3-4B-Instruct-2507-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/Qwen3-4B-Instruct-2507-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Qwen3-4B-Instruct-2507-NPU2",
                 "modified_at": "2025-05-30T00:00:00Z",
                 "size": 4000000000,
@@ -2024,8 +2024,8 @@
             "20b": {
                 "supported_platforms": ["aie2p"],
                 "name": "GPT-OSS-20B-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/GPT-OSS-20B-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/GPT-OSS-20B-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/GPT-OSS-20B-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/GPT-OSS-20B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/GPT-OSS-20B-NPU2",
                 "modified_at": "2025-05-30T00:00:00Z",
                 "size": 20000000000,
@@ -2055,8 +2055,8 @@
             "20b": {
                 "supported_platforms": ["aie2p"],
                 "name": "GPT-OSS-Safeguard-20b-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/GPT-OSS-Safeguard-20b-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/GPT-OSS-Safeguard-20b-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/GPT-OSS-Safeguard-20b-NPU2",
+                "file_url": "https://huggingface.co/api/models/amd/GPT-OSS-Safeguard-20b-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/GPT-OSS-Safeguard-20b-NPU2",
                 "modified_at": "2025-05-30T00:00:00Z",
                 "size": 20000000000,
@@ -2088,8 +2088,8 @@
                 "label": ["tool-calling"],
                 "supported_platforms": ["aie2p"],
                 "name": "Qwen2.5-3B-Instruct-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Qwen2.5-3B-Instruct-NPU2/resolve/main",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen2.5-3B-Instruct-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Qwen2.5-3B-Instruct-NPU2/resolve/main",
+                "file_url": "https://huggingface.co/api/models/amd/Qwen2.5-3B-Instruct-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Qwen2.5-3B-Instruct-NPU2",
                 "modified_at": "2025-05-30T00:00:00Z",
                 "size": 3000000000,
@@ -2116,8 +2116,8 @@
             "3b": {
                 "supported_platforms": ["aie2p"],
                 "name": "Qwen2.5-VL-3B-Instruct-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Qwen2.5-VL-3B-Instruct-NPU2/resolve/main",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen2.5-VL-3B-Instruct-NPU2/tree/main",
+                "url": "https://huggingface.co/amd/Qwen2.5-VL-3B-Instruct-NPU2/resolve/main",
+                "file_url": "https://huggingface.co/api/models/amd/Qwen2.5-VL-3B-Instruct-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Qwen2.5-VL-3B-Instruct-NPU2",
                 "modified_at": "2025-05-30T00:00:00Z",
                 "size": 3000000000,
@@ -2722,7 +2722,7 @@
                 ],
                 "file_sources": {
                     "config.json": {
-                        "url": "https://huggingface.co/FastFlowLM/Gemma3-4B-NPU2",
+                        "url": "https://huggingface.co/amd/Gemma3-4B-NPU2",
                         "revision": "a5ad9dbc7bdf9cdf83b4ddfd951372953da0969a"
                     }
                 }
@@ -3110,15 +3110,15 @@
             ],
             "file_sources": {
                 "tokenizer.json": {
-                    "url": "https://huggingface.co/FastFlowLM/Qwen3-0.6B-NPU2",
+                    "url": "https://huggingface.co/amd/Qwen3-0.6B-NPU2",
                     "revision": "b584799232c962f693e0e5be99606fc4eca6811e"
                 },
                 "tokenizer_config.json": {
-                    "url": "https://huggingface.co/FastFlowLM/Qwen3-0.6B-NPU2",
+                    "url": "https://huggingface.co/amd/Qwen3-0.6B-NPU2",
                     "revision": "b584799232c962f693e0e5be99606fc4eca6811e"
                 },
                 "config.json": {
-                    "url": "https://huggingface.co/FastFlowLM/Qwen3-0.6B-NPU2",
+                    "url": "https://huggingface.co/amd/Qwen3-0.6B-NPU2",
                     "revision": "b584799232c962f693e0e5be99606fc4eca6811e"
                 }
             },
@@ -3153,15 +3153,15 @@
             ],
             "file_sources": {
                 "tokenizer.json": {
-                    "url": "https://huggingface.co/FastFlowLM/Qwen3-1.7B-NPU2",
+                    "url": "https://huggingface.co/amd/Qwen3-1.7B-NPU2",
                     "revision": "1b452c9ab53dcc580fab244d3dc4d808185ceaca"
                 },
                 "tokenizer_config.json": {
-                    "url": "https://huggingface.co/FastFlowLM/Qwen3-1.7B-NPU2",
+                    "url": "https://huggingface.co/amd/Qwen3-1.7B-NPU2",
                     "revision": "1b452c9ab53dcc580fab244d3dc4d808185ceaca"
                 },
                 "config.json": {
-                    "url": "https://huggingface.co/FastFlowLM/Qwen3-1.7B-NPU2",
+                    "url": "https://huggingface.co/amd/Qwen3-1.7B-NPU2",
                     "revision": "1b452c9ab53dcc580fab244d3dc4d808185ceaca"
                 }
             },
@@ -3198,15 +3198,15 @@
             ],
             "file_sources": {
                 "tokenizer.json": {
-                    "url": "https://huggingface.co/FastFlowLM/Qwen3-4B-NPU2",
+                    "url": "https://huggingface.co/amd/Qwen3-4B-NPU2",
                     "revision": "07651f11cac70ff5b7a81731643dee6f6e7baee1"
                 },
                 "tokenizer_config.json": {
-                    "url": "https://huggingface.co/FastFlowLM/Qwen3-4B-NPU2",
+                    "url": "https://huggingface.co/amd/Qwen3-4B-NPU2",
                     "revision": "07651f11cac70ff5b7a81731643dee6f6e7baee1"
                 },
                 "config.json": {
-                    "url": "https://huggingface.co/FastFlowLM/Qwen3-4B-NPU2",
+                    "url": "https://huggingface.co/amd/Qwen3-4B-NPU2",
                     "revision": "07651f11cac70ff5b7a81731643dee6f6e7baee1"
                 }
             },
@@ -3243,15 +3243,15 @@
             ],
             "file_sources": {
                 "tokenizer.json": {
-                    "url": "https://huggingface.co/FastFlowLM/Qwen3-8B-NPU2",
+                    "url": "https://huggingface.co/amd/Qwen3-8B-NPU2",
                     "revision": "941c148c228496682e95c413cb90025f73200af2"
                 },
                 "tokenizer_config.json": {
-                    "url": "https://huggingface.co/FastFlowLM/Qwen3-8B-NPU2",
+                    "url": "https://huggingface.co/amd/Qwen3-8B-NPU2",
                     "revision": "941c148c228496682e95c413cb90025f73200af2"
                 },
                 "config.json": {
-                    "url": "https://huggingface.co/FastFlowLM/Qwen3-8B-NPU2",
+                    "url": "https://huggingface.co/amd/Qwen3-8B-NPU2",
                     "revision": "941c148c228496682e95c413cb90025f73200af2"
                 }
             },
@@ -3285,15 +3285,15 @@
                 ],
                 "file_sources": {
                     "tokenizer.json": {
-                        "url": "https://huggingface.co/FastFlowLM/Llama-3.2-1B-NPU2",
+                        "url": "https://huggingface.co/amd/Llama-3.2-1B-NPU2",
                         "revision": "7bb88fcd5653534fe065b911123d10294b62a8d1"
                     },
                     "tokenizer_config.json": {
-                        "url": "https://huggingface.co/FastFlowLM/Llama-3.2-1B-NPU2",
+                        "url": "https://huggingface.co/amd/Llama-3.2-1B-NPU2",
                         "revision": "7bb88fcd5653534fe065b911123d10294b62a8d1"
                     },
                     "config.json": {
-                        "url": "https://huggingface.co/FastFlowLM/Llama-3.2-1B-NPU2",
+                        "url": "https://huggingface.co/amd/Llama-3.2-1B-NPU2",
                         "revision": "7bb88fcd5653534fe065b911123d10294b62a8d1"
                     }
                 },
@@ -3324,15 +3324,15 @@
                 ],
                 "file_sources": {
                     "tokenizer.json": {
-                        "url": "https://huggingface.co/FastFlowLM/Llama-3.2-3B-NPU2",
+                        "url": "https://huggingface.co/amd/Llama-3.2-3B-NPU2",
                         "revision": "2003cdb18a1ecdda338ff4ff39d3e403476e49ae"
                     },
                     "tokenizer_config.json": {
-                        "url": "https://huggingface.co/FastFlowLM/Llama-3.2-3B-NPU2",
+                        "url": "https://huggingface.co/amd/Llama-3.2-3B-NPU2",
                         "revision": "2003cdb18a1ecdda338ff4ff39d3e403476e49ae"
                     },
                     "config.json": {
-                        "url": "https://huggingface.co/FastFlowLM/Llama-3.2-3B-NPU2",
+                        "url": "https://huggingface.co/amd/Llama-3.2-3B-NPU2",
                         "revision": "2003cdb18a1ecdda338ff4ff39d3e403476e49ae"
                     }
                 },
@@ -3365,15 +3365,15 @@
                 ],
                 "file_sources": {
                     "tokenizer.json": {
-                        "url": "https://huggingface.co/FastFlowLM/Llama-3.1-8B-NPU2",
+                        "url": "https://huggingface.co/amd/Llama-3.1-8B-NPU2",
                         "revision": "527006483dca6c9d75474ff92b8a6bdd8f257914"
                     },
                     "tokenizer_config.json": {
-                        "url": "https://huggingface.co/FastFlowLM/Llama-3.1-8B-NPU2",
+                        "url": "https://huggingface.co/amd/Llama-3.1-8B-NPU2",
                         "revision": "527006483dca6c9d75474ff92b8a6bdd8f257914"
                     },
                     "config.json": {
-                        "url": "https://huggingface.co/FastFlowLM/Llama-3.1-8B-NPU2",
+                        "url": "https://huggingface.co/amd/Llama-3.1-8B-NPU2",
                         "revision": "527006483dca6c9d75474ff92b8a6bdd8f257914"
                     }
                 },

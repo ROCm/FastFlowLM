@@ -52,7 +52,7 @@ AMD Ryzen™ AI MAX+ PRO 395 (Strix Halo) with 128 GB DRAM (HP ZBook Ultra G1a).
 
 ## 🎯 Accuracy
 
-The weights are converted from NVIDIA's Q4_K_M release (see the [model card](https://huggingface.co/FastFlowLM/Nemotron-3.5-Bolt-E4B-NPU2)).
+The weights are converted from NVIDIA's Q4_K_M release (see the [model card](https://huggingface.co/amd/Nemotron-3.5-Bolt-E4B-NPU2)).
 
 ### Task accuracy: GSM8K (thinking off, greedy)
 
