@@ -209,7 +209,8 @@ weights they wrote every layer, and their two context switches a layer are gone.
 sequence, check helper) and `_prefill_with_bfp` / `_bfp_setup` / `_bfp_buffers` / `_bfp_check` in `gemma_npu.cpp`.
 
 **Path choice, at load only.** The engine uses this path when both `dequant_mm_bfp.xclbin` (128 batch rows per core row, 512
-rows a pass) and `dequant_mm_bfp_m64.xclbin` (64, 256 rows a pass) are in the model's xclbin folder and
+rows a pass) and `dequant_mm_bfp_m64.xclbin` (64, 256 rows a pass) are in the model's xclbin folder (`dequant_mm_bfp_m32.xclbin`,
+32 rows and 128 a pass, is used when present: "Which build" below) and
 `FLM_GEMMA3_PREFILL_BFP` is not `0`; otherwise it keeps the dequant + mm path (`_prefill_with_mm`, unchanged). On the new path
 `dequant.xclbin` and `mm.xclbin` are not registered and the bf16 weight buffers are not allocated. There is no fallback at run
 time (as for decode). The off switch gives logits and tokens byte-identical to the engine before this change.
@@ -229,11 +230,19 @@ it the NPU output matches the block-float model to cos 1.000000.
 
 **Weights**: the matrices sit in the layer buffer in `load_weights`' order (`w_off_*`); `reorder_cpy` interleaves pairs of
 32-row blocks, which is the layout the kernel reads; up and gate alternate in 512-row bands, so their sequences step two
-bands at a time. RTP addresses per build are in `VARIANT_M128` / `VARIANT_M64` (and in `rtp_addresses.lock.txt`).
+bands at a time. RTP addresses per build are in `VARIANT_M128` / `VARIANT_M64` / `VARIANT_M32` (and in `rtp_addresses.lock.txt`).
 
-**Which build**: 256-row passes when the padded length is 256 or 768 (a 512-row pass would compute 256 empty rows), else
-512-row passes (more rows share each dequantized tile). Kernel time of one layer: 3.80 ms at 256 rows (64-row build) vs
-6.05 ms padded to 512 (128-row build).
+**Which build**: 128-row passes (`dequant_mm_bfp_m32.xclbin`, 32 rows per core row) when the prompt's rows in the padded
+buffers end at row 128 or before (`row_end <= 128`, a second turn included); 256-row passes when the padded length is 256 or
+768 (a 512-row pass would compute 256 empty rows); else 512-row passes (more rows share each dequantized tile). Kernel time
+of one layer: 3.80 ms at 256 rows (64-row build) vs 6.05 ms padded to 512 (128-row build).
+
+The 128-row build is optional: without its file the choice is the one above without that rule (the other two files decide
+the path). With it, only the projections run on 128 rows; the prompt is still padded to 256 for attention (`L_MIN`), so the
+prefill buffers are sized by max(R, L_padded): the attention kernel reads L_padded rows of q. Rows 128-255 of q then hold
+old data instead of zeros; that is safe because every attention query row is independent and only the prompt's rows are
+used (the K/V scratch rows past the prompt are zero from `_zero_temp_cache`). Rows are independent in the GEMM too, so the
+prompt's rows are byte-identical to the 256-row build's.
 
 **Accuracy check**: `FLM_GEMMA3_BFP_CHECK=1` compares 4 prompt rows of every projection with fp32 on the host (the bf16
 input as given, the Q4_1 weights dequantized exactly) and prints min / mean cos and the largest mean(err) / mean(|err|) per

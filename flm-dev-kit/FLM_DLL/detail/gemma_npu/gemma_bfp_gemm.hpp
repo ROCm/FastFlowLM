@@ -38,6 +38,9 @@ struct variant_t {
 };
 constexpr variant_t VARIANT_M128 = {128, 53760, 53824, 61952, 62016};
 constexpr variant_t VARIANT_M64 = {64, 40192, 55296, 45568, 45632};
+constexpr variant_t VARIANT_M32 = {32, 51456, 14592, 37376, 37440};
+/// indexed by the engine's build number: 0 = 512-row passes, 1 = 256, 2 = 128
+constexpr variant_t VARIANTS[3] = {VARIANT_M128, VARIANT_M64, VARIANT_M32};
 
 inline size_t x_bytes(size_t rows, size_t k) { return rows * k * 9 / 8; }
 /// bytes of 512 output rows of a Q4_1 matrix with `din` inputs

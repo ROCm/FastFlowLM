@@ -28,6 +28,25 @@ static constexpr uint32_t CT_rtp_address_even_row_m64  = 40192;
 static constexpr uint32_t act_rtp_address_even_row_m64 = 55296;
 static constexpr uint32_t CT_rtp_address_odd_row_m64   = 45568;
 static constexpr uint32_t act_rtp_address_odd_row_m64  = 45632;
+// ... and of the 32-row build (_M32)
+static constexpr uint32_t CT_rtp_address_even_row_m32  = 51456;
+static constexpr uint32_t act_rtp_address_even_row_m32 = 14592;
+static constexpr uint32_t CT_rtp_address_odd_row_m32   = 37376;
+static constexpr uint32_t act_rtp_address_odd_row_m32  = 37440;
+
+struct rtp_addresses_t {
+    uint32_t ct_even, act_even, ct_odd, act_odd;
+};
+
+inline rtp_addresses_t rtp_addresses_for(uint32_t desired_m) {
+    if (desired_m == 64) {
+        return {CT_rtp_address_even_row_m64, act_rtp_address_even_row_m64, CT_rtp_address_odd_row_m64, act_rtp_address_odd_row_m64};
+    }
+    if (desired_m == 32) {
+        return {CT_rtp_address_even_row_m32, act_rtp_address_even_row_m32, CT_rtp_address_odd_row_m32, act_rtp_address_odd_row_m32};
+    }
+    return {CT_rtp_address_even_row, act_rtp_address_even_row, CT_rtp_address_odd_row, act_rtp_address_odd_row};
+}
 
 void gen_dequant_mm_512(npu_sequence* seq, const uint32_t L, const uint32_t Din, const uint32_t Dout, const size_t weight_offset, const size_t out_offset, const int rtp_act, const uint32_t desired_m = 128){
     static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
@@ -57,18 +76,19 @@ void gen_dequant_mm_512(npu_sequence* seq, const uint32_t L, const uint32_t Din,
     int N_div_n = Dout / desired_n / columns;
     assert(L % (desired_m * 4) == 0);
 
+    const rtp_addresses_t rtp = rtp_addresses_for(desired_m);
     for (int row = 2; row < 6; row+=2){
         for (int col = 0; col < columns; col++){
             npu_tiles tile = get_tile(row, col);
-            seq->rtp_write(tile, desired_m == 64 ? CT_rtp_address_even_row_m64 : CT_rtp_address_even_row, K_div_k);
-            seq->rtp_write(tile, desired_m == 64 ? act_rtp_address_even_row_m64 : act_rtp_address_even_row, rtp_act);
+            seq->rtp_write(tile, rtp.ct_even, K_div_k);
+            seq->rtp_write(tile, rtp.act_even, rtp_act);
         }
     }
     for (int row = 3; row < 6; row+=2){
         for (int col = 0; col < columns; col++){
             npu_tiles tile = get_tile(row, col);
-            seq->rtp_write(tile, desired_m == 64 ? CT_rtp_address_odd_row_m64 : CT_rtp_address_odd_row, K_div_k);
-            seq->rtp_write(tile, desired_m == 64 ? act_rtp_address_odd_row_m64 : act_rtp_address_odd_row, rtp_act);
+            seq->rtp_write(tile, rtp.ct_odd, K_div_k);
+            seq->rtp_write(tile, rtp.act_odd, rtp_act);
         }
     }
 

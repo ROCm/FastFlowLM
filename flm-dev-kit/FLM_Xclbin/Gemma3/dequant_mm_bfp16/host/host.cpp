@@ -129,7 +129,7 @@ int main(int argc, char **argv) {
 
     uint32_t L_in = getenv("KT_L") ? atoi(getenv("KT_L")) : 1024;
     std::cout << "[DEBUG] L_in: " << L_in << std::endl;
-    // KT_M: batch rows per core row, 128 (default build) or 64 (an _M64 build); a pass is 4 m rows
+    // KT_M: batch rows per core row, 128 (default build), 64 (an _M64 build) or 32 (an _M32 build); a pass is 4 m rows
     const uint32_t m_rows = getenv("KT_M") ? atoi(getenv("KT_M")) : 128;
     const uint32_t pass_rows = 4 * m_rows;
     uint32_t L_chunk = 256;
@@ -221,6 +221,11 @@ int main(int argc, char **argv) {
     time_utils::time_with_unit npu_time = {call_us[call_us.size() / 2], "us"};
     const double min_us = call_us.front();
     buffer_q.sync_from_device();
+    // KT_DUMP=<file>: the L_in valid output rows, raw bf16, to compare builds byte for byte
+    if (const char* dump_path = getenv("KT_DUMP")) {
+        std::ofstream dump(dump_path, std::ios::binary);
+        dump.write(reinterpret_cast<const char*>(buffer_q.data()), (std::streamsize)((size_t)L_in * DQ * sizeof(bf16)));
+    }
 
     MSG_BONDLINE(60);
     MSG_BOX_LINE(60, "NPU time with bare call: " << npu_time.first << " us");

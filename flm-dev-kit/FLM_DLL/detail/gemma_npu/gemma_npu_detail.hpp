@@ -126,9 +126,12 @@ struct gemma_npu::Impl{
     bool use_bfp = false;
     int bfp_check = 0;
     enum bfp_kind_t { BFP_Q = 0, BFP_K, BFP_V, BFP_O, BFP_UP, BFP_GATE, BFP_DOWN, BFP_KINDS };
-    npu_app_manager* bfp_app_manager[2] = {nullptr, nullptr};   // [0] 128 rows per core row, [1] 64 (256-row passes)
-    npu_app bfp_apps[2][BFP_KINDS];
-    int bfp_seq_rows[2] = {-1, -1};
+    // builds: [0] 128 rows per core row (512-row passes), [1] 64 (256-row passes), [2] 32 (128-row passes, optional file)
+    enum bfp_build_t { BFP_M128 = 0, BFP_M64, BFP_M32, BFP_BUILDS };
+    npu_app_manager* bfp_app_manager[BFP_BUILDS] = {nullptr, nullptr, nullptr};
+    npu_app bfp_apps[BFP_BUILDS][BFP_KINDS];
+    int bfp_seq_rows[BFP_BUILDS] = {-1, -1, -1};
+    bool bfp_has_m32 = false;
     struct bfp_packed {
         buffer<u8> hidden, attn, mlp;
         int rows = 0;

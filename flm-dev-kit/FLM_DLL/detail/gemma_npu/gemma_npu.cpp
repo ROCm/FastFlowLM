@@ -55,26 +55,33 @@ gemma_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MA
     }
 
     {
-        const std::string bfp_xclbins[2] = {
+        const std::string bfp_xclbins[BFP_BUILDS] = {
             utils::path_join(config.exec_path, "xclbins", config.model_name, "dequant_mm_bfp.xclbin"),
-            utils::path_join(config.exec_path, "xclbins", config.model_name, "dequant_mm_bfp_m64.xclbin")};
+            utils::path_join(config.exec_path, "xclbins", config.model_name, "dequant_mm_bfp_m64.xclbin"),
+            utils::path_join(config.exec_path, "xclbins", config.model_name, "dequant_mm_bfp_m32.xclbin")};
         const char* bfp_env = std::getenv("FLM_GEMMA3_PREFILL_BFP");
         const bool bfp_off = bfp_env != nullptr && std::string(bfp_env) == "0";
-        this->use_bfp = !bfp_off && std::filesystem::exists(bfp_xclbins[0]) && std::filesystem::exists(bfp_xclbins[1]);
+        this->use_bfp = !bfp_off && std::filesystem::exists(bfp_xclbins[BFP_M128]) && std::filesystem::exists(bfp_xclbins[BFP_M64]);
+        this->bfp_has_m32 = this->use_bfp && std::filesystem::exists(bfp_xclbins[BFP_M32]);
         const char* check_env = std::getenv("FLM_GEMMA3_BFP_CHECK");
         this->bfp_check = check_env != nullptr ? std::atoi(check_env) : 0;
         const char* host_attn_env = std::getenv("FLM_GEMMA3_HOST_ATTN");
         this->host_attn_limit = host_attn_env != nullptr ? (size_t)std::strtoull(host_attn_env, nullptr, 10) : GEMMA3_HOST_ATTN_LIMIT;
         this->attn_scale = 1.0f / std::sqrt(config.get<float>("query_pre_attn_scalar", (float)DH));
         if (this->use_bfp){
-            for (int v = 0; v < 2; v++){
+            const int builds = this->bfp_has_m32 ? BFP_BUILDS : BFP_M32;
+            for (int v = 0; v < builds; v++){
                 bfp_app_manager[v] = npu->register_xclbin(bfp_xclbins[v]);
                 for (int kind = 0; kind < BFP_KINDS; kind++){
                     this->bfp_apps[v][kind] = bfp_app_manager[v]->create_app();
                 }
             }
         }
-        header_print("FLM", std::string("gemma3 prefill: ") + (this->use_bfp ? "block-float kernel" : "dequant + mm"));
+        std::string prefill_kind = "dequant + mm";
+        if (this->use_bfp){
+            prefill_kind = this->bfp_has_m32 ? "block-float kernel, 128-row passes" : "block-float kernel";
+        }
+        header_print("FLM", "gemma3 prefill: " + prefill_kind);
     }
     if (!this->use_bfp){
         gemm_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "mm.xclbin"));
@@ -710,7 +717,7 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* payl
 void gemma_npu::Impl::_bfp_setup(int variant, int rows){
     if (this->bfp_seq_rows[variant] == rows) return;
     using namespace gemma_npu_bfp;
-    const variant_t& var = variant ? VARIANT_M64 : VARIANT_M128;
+    const variant_t& var = VARIANTS[variant];
     npu_app* a = this->bfp_apps[variant];
     const size_t I = INTERMEDIATE_SIZE;
     generate_sequence(a[BFP_Q].seq(), rows, D, DQ, w_off_q, band_bytes(D), ACT_NONE, var);
@@ -850,10 +857,18 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_bfp(std::vector<int>& ids, void* pay
     // the prompt's rows in the padded buffers are [L_offset, row_end)
     const int row_end = L_offset + L_effective;
 
-    // 256-row passes (64 rows per core row) when they save a 512-row pass: up to 768 padded rows, README "P2" has the numbers
-    const int variant = (L_padded <= 768 && L_padded % 512 == 256) ? 1 : 0;
-    const variant_t& var = variant ? VARIANT_M64 : VARIANT_M128;
-    const int R = (L_padded + (int)var.pass_rows() - 1) / (int)var.pass_rows() * (int)var.pass_rows();
+    // 128-row passes when the prompt's rows fit in 128 (attention still runs on L_padded rows); 256-row passes when they save a
+    // 512-row pass (up to 768 padded rows); README "Prefill on the block-float kernel (P2)"
+    int variant = BFP_M128;
+    if (this->bfp_has_m32 && row_end <= (int)VARIANT_M32.pass_rows()){
+        variant = BFP_M32;
+    }
+    else if (L_padded <= 768 && L_padded % 512 == 256){
+        variant = BFP_M64;
+    }
+    const variant_t& var = VARIANTS[variant];
+    const int gemm_rows = variant == BFP_M32 ? row_end : L_padded;
+    const int R = (gemm_rows + (int)var.pass_rows() - 1) / (int)var.pass_rows() * (int)var.pass_rows();
     npu_app* apps = this->bfp_apps[variant];
     const int threads = (int)TOTAL_OPENMP_THREAD;
 
@@ -868,7 +883,8 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_bfp(std::vector<int>& ids, void* pay
     this->_bfp_setup(variant, R);
 
     prefill_bufs local_bufs;
-    prefill_bufs& bufs = this->_prefill_buffers(R, local_bufs);
+    // the attention kernel reads L_padded rows of q and writes L_padded rows of its output, even when R is smaller
+    prefill_bufs& bufs = this->_prefill_buffers(std::max(R, L_padded), local_bufs);
     bfp_packed local_packed;
     bfp_packed& packed = this->_bfp_buffers(R, local_packed);
     buffer<bf16>& buffer_q = bufs.q;

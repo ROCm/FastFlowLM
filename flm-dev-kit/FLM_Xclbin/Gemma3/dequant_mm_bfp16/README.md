@@ -173,6 +173,16 @@ up, gate, down) at 256 rows: 3.80 ms with this build vs 6.05 ms for the 128-row 
 prompt of up to 256 tokens. From 512 rows on, the 128-row build is faster (more rows share each dequantized weight tile);
 at 768 rows the 64-row build is still a little ahead (~10.7 vs ~11.7 ms a layer, estimated from the 512-row numbers).
 
+### 128-row passes: the `_M32` build
+
+`MODEL_TYPE` containing `_M32` gives each core row 32 batch rows (`-DNPU_M_TILE_ROWS=32`, `m = 32` in `iron/`): a pass is 128
+rows, two 16-row groups per core. Same code as the `_M64` build otherwise; the 128- and 64-row builds' MLIR does not change.
+RTP addresses: `K_div_k` 51456 (even rows) / 37376 (odd rows), `rtp_act` 14592 / 37440 (`rtp_addresses_for` in
+`host/seq_gen.hpp`). `make bitstream MODEL_TYPE=GEMMA3_4B_M32` (and `GEMMA3_4B_M32_STUB`); test with `KT_M=32`.
+
+Rows are independent, so a row's output does not depend on the build: `KT_DUMP=<file>` writes the `KT_L` valid output rows
+(raw bf16), and the `_M32` and `_M64` builds at `KT_L=128` give the same bytes.
+
 ### Test reference: round half to even (2026-11-30)
 
 `host/cpu_q4_1.hpp` built the reference weights with the floor rounding the dequant core used to have. Since the cores run

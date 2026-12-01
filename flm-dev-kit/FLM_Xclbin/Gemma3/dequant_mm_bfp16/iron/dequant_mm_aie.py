@@ -118,6 +118,11 @@ def flow_arch(m = 128):
 
 
 if __name__ == "__main__":
-    # MODEL_TYPE (first argument): one containing _M64 gives each core row 64 batch rows
+    # MODEL_TYPE (first argument): one containing _M64 / _M32 gives each core row 64 / 32 batch rows
     model_type = sys.argv[1] if len(sys.argv) > 1 else ""
-    flow_arch(64 if "_M64" in model_type else 128)
+    m = 128
+    if "_M64" in model_type:
+        m = 64
+    elif "_M32" in model_type:
+        m = 32
+    flow_arch(m)

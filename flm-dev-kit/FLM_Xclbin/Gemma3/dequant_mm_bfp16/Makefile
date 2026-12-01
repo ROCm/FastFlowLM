@@ -18,6 +18,10 @@ endif
 ifneq ($(findstring _M64,$(MODEL_TYPE)),)
 KERNEL_ARGS += -DNPU_M_TILE_ROWS=64
 endif
+# MODEL_TYPE=<name>_M32[...]: 32 batch rows per core row, a pass is 128 rows (README "128-row passes")
+ifneq ($(findstring _M32,$(MODEL_TYPE)),)
+KERNEL_ARGS += -DNPU_M_TILE_ROWS=32
+endif
 IRON_ARGS := ${MODEL_TYPE}
 
 ITERATION ?= 1
