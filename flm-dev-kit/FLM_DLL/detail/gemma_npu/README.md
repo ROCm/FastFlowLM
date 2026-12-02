@@ -399,4 +399,16 @@ every up pass into argument 0 (`buffer_up`), a wait for every up Y task, the act
 argument 3 (`buffer_gate`, the xclbin's fourth buffer slot), a wait for every gate Y task. The cores read `rtp_act` once
 per pass, after the last k slab and before the pass's Y. When every up Y has arrived, every core has read its act and waits
 for the next pass's weights, which are only sent after the GELU write: the cores are in the same state as between two runs,
-and the bytes are the same as with two runs. `BFP_GATE` has no sequence any more (its slot is kept for `FLM_GEMMA3_BFP_CHECK`).
+and the bytes are the same as with two runs. On HRX `BFP_GATE` has no sequence (its slot is kept for `FLM_GEMMA3_BFP_CHECK`);
+on XRT it runs the second half (next section).
+
+## Up and gate in two halves (2026-12-02)
+
+On XRT the up+gate run is split over the channels: `apps[BFP_UP]` computes bands 0-9 (channels [0, 5120)) and
+`apps[BFP_GATE]` bands 10-19, each with the sequence above (`generate_upgate_sequence` with a band range). Both runs are
+started back to back on the same context (they run in order). While the second runs, the host reads back the rows of up and
+gate, packs gate * up of down's k slabs 0-9 and flushes them (`_bfp_mlp_pack`); after it, the same for slabs 10-19. Band j
+of up/gate is k slab j of down, and `pack_tiles` writes each slab of each m-row block to its own bytes from its own 512
+columns, so packing by halves gives the same bytes as one pack. The second read-back is again over whole rows: while the
+array was writing the second half, the cache may have pulled in some of its lines. HRX keeps one run with no host work
+during it (`GEMMA3_UPGATE_HALVES`), because HRX syncs whole buffers.

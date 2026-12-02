@@ -157,6 +157,8 @@ struct gemma_npu::Impl{
     npu_app_manager* bfp_app_manager[BFP_BUILDS] = {nullptr, nullptr, nullptr};
     npu_app bfp_apps[BFP_BUILDS][BFP_KINDS];
     int bfp_seq_rows[BFP_BUILDS] = {-1, -1, -1};
+    void _bfp_mlp_pack(buffer<bf16>& up, buffer<bf16>& gate, buffer<u8>& mlp, int L_offset, int L_effective, int R,
+                       const gemma_npu_bfp::variant_t& var, size_t slab_begin, size_t slab_end);
     bool bfp_has_m32 = false;
     struct bfp_packed {
         buffer<u8> hidden, attn, mlp;

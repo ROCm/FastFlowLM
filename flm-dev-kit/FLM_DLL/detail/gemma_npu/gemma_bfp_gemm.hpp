@@ -161,21 +161,24 @@ inline __m512i product_of_4_rows(__m512i a, __m512i b) {
 /// \brief Packs the bf16 matrix `a` [rows, k] (row pitch `ld` elements), or with GLU the product `a * b`, into the tile order the
 ///        kernel reads. For every block of m rows and every 512-wide k slab: 8 m tiles of 8 rows x 8 k, 72 bytes each, ordered
 ///        [k slice of 256 (2)] [16-row group (m / 16)] [k half of 128 (2)] [k tile (16)] [row tile in the group (2)].
-///        Rows outside [row_begin, row_end) are written as zeros. Blocks of m rows x one slab run in parallel.
+///        Rows outside [row_begin, row_end) are written as zeros. Blocks of m rows x one slab run in parallel. Only the slabs
+///        [slab_begin, slab_end) are written: a slab reads only its own 512 columns and owns its own bytes.
 template <bool GLU>
 inline void pack_tiles(uint8_t* dst, const uint16_t* a, const uint16_t* b, size_t row_begin, size_t row_end, size_t rows,
-                       size_t k, size_t ld, const variant_t& var, int threads) {
+                       size_t k, size_t ld, const variant_t& var, int threads, size_t slab_begin = 0, size_t slab_end = SIZE_MAX) {
     const size_t m = var.rows_per_core;
     const size_t groups = m / 16;
     const size_t slabs = k / K_PER_SLAB;
+    const size_t first_slab = slab_begin;
+    const size_t slabs_packed = std::min(slab_end, slabs) - first_slab;
     const size_t slab_bytes = var.slab_bytes();
     const uint16_t zero_row[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    const long items = (long)((rows / m) * slabs);
+    const long items = (long)((rows / m) * slabs_packed);
 
     #pragma omp parallel for schedule(static) num_threads(threads)
     for (long item = 0; item < items; item++) {
-        const size_t blk = (size_t)item / slabs;
-        const size_t slab = (size_t)item % slabs;
+        const size_t blk = (size_t)item / slabs_packed;
+        const size_t slab = first_slab + (size_t)item % slabs_packed;
         uint8_t* slab_out = dst + (blk * slabs + slab) * slab_bytes;
         for (size_t j = 0; j < 2; j++) for (size_t i = 0; i < groups; i++) for (size_t z = 0; z < 2; z++) {
             const size_t row0 = blk * m + i * 16 + z * 8;
@@ -225,22 +228,24 @@ inline void write_rtps(npu_sequence* seq, uint32_t k_slabs, int activation, cons
     }
 }
 
-/// every pass of Y[L, Dout] = X[L, Din] W^T into kernel argument `y_arg`, then a wait for every Y task still open
+/// every pass of Y[L, Dout] = X[L, Din] W^T into kernel argument `y_arg`, then a wait for every Y task still open; only the
+/// 512-wide output bands [band_begin, band_end) (Y keeps its row pitch Dout)
 inline void emit_passes(npu_sequence* seq, uint32_t L, uint32_t Din, uint32_t Dout, size_t weight_offset, size_t band_stride,
-                        int y_arg, const variant_t& var) {
+                        int y_arg, const variant_t& var, uint32_t band_begin = 0, uint32_t band_end = UINT32_MAX) {
     const npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};   // not static: a static local of an inline function is one object per process
     assert(L % var.pass_rows() == 0 && Din % K_PER_SLAB == 0 && Dout % OUT_PER_PASS == 0);
 
     const uint32_t k_slabs = Din / K_PER_SLAB;
     const uint32_t row_passes = L / var.pass_rows();
-    const uint32_t out_passes = Dout / OUT_PER_PASS;
+    const uint32_t first_band = band_begin;
+    const uint32_t bands = std::min(band_end, Dout / OUT_PER_PASS) - first_band;
     const uint32_t x_block_bytes = (uint32_t)(k_slabs * var.slab_bytes());
     const uint32_t w_group_bytes = (uint32_t)((size_t)OUT_PER_CORE * Din * 5 / 8);
     const uint32_t m = var.rows_per_core;
 
     for (uint32_t i = 0; i < row_passes; i++) {
-        for (uint32_t j = 0; j < out_passes; j++) {
-            const uint32_t round = i * out_passes + j;
+        for (uint32_t j = first_band; j < first_band + bands; j++) {
+            const uint32_t round = i * bands + (j - first_band);
             const uint32_t bd_set = (round % 2) * 8;
             const size_t y_offset = (size_t)i * var.pass_rows() * Dout + (size_t)j * OUT_PER_PASS;
             const size_t w_band = weight_offset + (size_t)j * band_stride;
@@ -296,14 +301,15 @@ inline void generate_sequence(npu_sequence* seq, uint32_t L, uint32_t Din, uint3
 
 /// \brief up (no activation) into argument 0, then gate (GELU) into argument 3, in one run. The cores read the activation once a
 ///        pass, after its last k slab and before its Y: once every up Y has arrived they wait for the next pass's data, which
-///        comes only after the GELU write (README "Up and gate in one run").
+///        comes only after the GELU write (README "Up and gate in one run"). Only the output bands [band_begin, band_end).
 inline void generate_upgate_sequence(npu_sequence* seq, uint32_t L, uint32_t Din, uint32_t Dout, size_t up_offset,
-                                     size_t gate_offset, size_t band_stride, const variant_t& var) {
+                                     size_t gate_offset, size_t band_stride, const variant_t& var, uint32_t band_begin = 0,
+                                     uint32_t band_end = UINT32_MAX) {
     seq->clear_cmds();
     write_rtps(seq, Din / K_PER_SLAB, ACT_NONE, var);
-    emit_passes(seq, L, Din, Dout, up_offset, band_stride, 0, var);
+    emit_passes(seq, L, Din, Dout, up_offset, band_stride, 0, var, band_begin, band_end);
     write_rtps(seq, 0, ACT_GELU, var);
-    emit_passes(seq, L, Din, Dout, gate_offset, band_stride, 3, var);
+    emit_passes(seq, L, Din, Dout, gate_offset, band_stride, 3, var, band_begin, band_end);
     seq->cmds2seq();
 }
 

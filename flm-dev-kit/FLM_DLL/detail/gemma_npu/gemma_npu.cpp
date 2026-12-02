@@ -10,6 +10,14 @@
 // prompts up to 423 tokens; FLM_GEMMA3_HOST_ATTN=0 turns it off, =<n> sets the limit
 constexpr size_t GEMMA3_HOST_ATTN_LIMIT = 90000;
 
+// up + gate as two runs over the halves of the channels, the host packs the first half while the array computes the second
+// (README "Up and gate in two halves"); HRX syncs whole buffers, so there it stays one run with no host work during it
+#if defined(FLM_USE_HRX)
+constexpr bool GEMMA3_UPGATE_HALVES = false;
+#else
+constexpr bool GEMMA3_UPGATE_HALVES = true;
+#endif
+
 gemma_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MAX_L)
     : config(config), npu(npu_instance){
     is_vlm = config.get<bool>("is_vlm", false);
@@ -766,10 +774,39 @@ void gemma_npu::Impl::_bfp_setup(int variant, int rows){
     generate_sequence(a[BFP_K].seq(), rows, D, DK, w_off_k, band_bytes(D), ACT_NONE, var);
     generate_sequence(a[BFP_V].seq(), rows, D, DV, w_off_v, band_bytes(D), ACT_NONE, var);
     generate_sequence(a[BFP_O].seq(), rows, DQ, D, w_off_o, band_bytes(DQ), ACT_NONE, var);
-    // up and gate alternate in 512-row bands: [up 0][gate 0][up 1][gate 1] ...; both in BFP_UP's run (BFP_GATE has no sequence)
-    generate_upgate_sequence(a[BFP_UP].seq(), rows, D, I, w_off_upgate, w_off_upgate + band_bytes(D), 2 * band_bytes(D), var);
+    // up and gate alternate in 512-row bands: [up 0][gate 0][up 1][gate 1] ...; both in BFP_UP's run, or with halves the first
+    // half of the bands in BFP_UP's run and the second half in BFP_GATE's
+    const size_t up_off = w_off_upgate;
+    const size_t gate_off = w_off_upgate + band_bytes(D);
+    const size_t upgate_stride = 2 * band_bytes(D);
+    if (GEMMA3_UPGATE_HALVES){
+        const uint32_t half = (uint32_t)(I / OUT_PER_PASS / 2);
+        generate_upgate_sequence(a[BFP_UP].seq(), rows, D, I, up_off, gate_off, upgate_stride, var, 0, half);
+        generate_upgate_sequence(a[BFP_GATE].seq(), rows, D, I, up_off, gate_off, upgate_stride, var, half);
+    }
+    else{
+        generate_upgate_sequence(a[BFP_UP].seq(), rows, D, I, up_off, gate_off, upgate_stride, var);
+    }
     generate_sequence(a[BFP_DOWN].seq(), rows, I, D, w_off_down, band_bytes(I), ACT_NONE, var);
     this->bfp_seq_rows[variant] = rows;
+}
+
+// gate * up of the k slabs [slab_begin, slab_end) of down's input: read back the prompt rows of up and gate (whole rows: a
+// line of the other half may have been pulled into the cache while the array was still writing it), pack those slabs, and
+// flush them, one range per block of m rows (README "Up and gate in two halves")
+void gemma_npu::Impl::_bfp_mlp_pack(buffer<bf16>& up, buffer<bf16>& gate, buffer<u8>& mlp, int L_offset, int L_effective, int R,
+                                    const gemma_npu_bfp::variant_t& var, size_t slab_begin, size_t slab_end){
+    using namespace gemma_npu_bfp;
+    const size_t I = INTERMEDIATE_SIZE;
+    sync_rows_from(up, I, L_offset, L_effective);
+    sync_rows_from(gate, I, L_offset, L_effective);
+    pack_tiles<true>(mlp.data(), reinterpret_cast<const uint16_t*>(gate.data()), reinterpret_cast<const uint16_t*>(up.data()),
+                     L_offset, L_offset + L_effective, R, I, I, var, (int)TOTAL_OPENMP_THREAD, slab_begin, slab_end);
+    const size_t slabs = I / K_PER_SLAB;
+    const size_t blocks = (size_t)R / var.rows_per_core;
+    for (size_t blk = 0; blk < blocks; blk++){
+        mlp.sync_range_to_device_exact((blk * slabs + slab_begin) * var.slab_bytes(), (slab_end - slab_begin) * var.slab_bytes());
+    }
 }
 
 gemma_npu::Impl::bfp_packed& gemma_npu::Impl::_bfp_buffers(int rows, bfp_packed& local){
@@ -1079,17 +1116,31 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_bfp(std::vector<int>& ids, void* pay
         // the in-place norm above wrote these rows of buffer_o: flush them before the down run writes buffer_o
         sync_rows_to(buffer_o, D, L_offset, L_effective);
 
-        // up and gate (GELU on the core) in one run from one packed x, gate * up packed in one pass, then down
+        // up and gate (GELU on the core) from one packed x, gate * up packed into down's input, then down. With halves, the
+        // packing of the first half's slabs runs while the array computes the second half
         pack(packed.hidden, buffer_x, D);
-        _prefill_call(apps[BFP_UP], layer_idx, keep, buffer_up, packed.hidden, weights, buffer_gate);
-        sync_rows_from(buffer_up, INTERMEDIATE_SIZE, L_offset, L_effective);
-        sync_rows_from(buffer_gate, INTERMEDIATE_SIZE, L_offset, L_effective);
+        if (GEMMA3_UPGATE_HALVES){
+            const size_t mlp_slabs = INTERMEDIATE_SIZE / K_PER_SLAB;
+            flm_rt::run run_first = _prefill_run(apps[BFP_UP], layer_idx, keep, buffer_up, packed.hidden, weights, buffer_gate);
+            flm_rt::run run_second = _prefill_run(apps[BFP_GATE], layer_idx, keep, buffer_up, packed.hidden, weights, buffer_gate);
+            run_first.start();
+            run_second.start();
+            flm::npu::wait_for_completion(run_first, "run_upgate_first");
+            _bfp_mlp_pack(buffer_up, buffer_gate, packed.mlp, L_offset, L_effective, R, var, 0, mlp_slabs / 2);
+            flm::npu::wait_for_completion(run_second, "run_upgate_second");
+            _bfp_mlp_pack(buffer_up, buffer_gate, packed.mlp, L_offset, L_effective, R, var, mlp_slabs / 2, mlp_slabs);
+        }
+        else{
+            _prefill_call(apps[BFP_UP], layer_idx, keep, buffer_up, packed.hidden, weights, buffer_gate);
+            sync_rows_from(buffer_up, INTERMEDIATE_SIZE, L_offset, L_effective);
+            sync_rows_from(buffer_gate, INTERMEDIATE_SIZE, L_offset, L_effective);
+            pack_tiles<true>(packed.mlp.data(), reinterpret_cast<const uint16_t*>(buffer_gate.data()),
+                             reinterpret_cast<const uint16_t*>(buffer_up.data()), L_offset, row_end, R, INTERMEDIATE_SIZE,
+                             INTERMEDIATE_SIZE, var, threads);
+            packed.mlp.sync_to_device(x_bytes(R, INTERMEDIATE_SIZE));
+        }
         check(BFP_UP, layer_idx, buffer_x, D, buffer_up, INTERMEDIATE_SIZE, w_off_upgate, 2 * band_bytes(D), false);
         check(BFP_GATE, layer_idx, buffer_x, D, buffer_gate, INTERMEDIATE_SIZE, w_off_upgate + band_bytes(D), 2 * band_bytes(D), true);
-        pack_tiles<true>(packed.mlp.data(), reinterpret_cast<const uint16_t*>(buffer_gate.data()),
-                         reinterpret_cast<const uint16_t*>(buffer_up.data()), L_offset, row_end, R, INTERMEDIATE_SIZE,
-                         INTERMEDIATE_SIZE, var, threads);
-        packed.mlp.sync_to_device(x_bytes(R, INTERMEDIATE_SIZE));
         _prefill_call(apps[BFP_DOWN], layer_idx, keep, buffer_o, packed.mlp, weights);
         sync_rows_from(buffer_o, D, L_offset, L_effective);
         if (this->bfp_check){
