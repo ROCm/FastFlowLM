@@ -166,6 +166,7 @@ extern "C" {
             bfloat16* Qb = determine_ping_pong_buffer(Q_ping, Q_pong, &ping_pong_flag[1]);
             bfloat16* Kb = determine_ping_pong_buffer(K_ping, K_pong, &ping_pong_flag[2]);
             bfloat16* Vb = determine_ping_pong_buffer(V_ping, V_pong, &ping_pong_flag[3]);
+#if !defined(SKIP_DELTA)  // timing experiment: locks only
             AIE_LOOP_UNROLL_FULL
             for (int s = 0; s < dK; s += VL) {
                 aie::store_v(Kall + t * dK + s, aie::load_v<VL>(Kb + s));
@@ -174,11 +175,20 @@ extern "C" {
             aie::store_v(Vall + t * VL, aie::load_v<VL>(Vb + chunk_idx * V_chunk));
             ab[t] = *(const float*)(Kb + dK);        // alpha rides in K's tail
             ab[16 + t] = *(const float*)(Vb + dV);   // beta in V's
+#else
+            (void)Qb; (void)Kb; (void)Vb;
+#endif
             _lock_release(CT_K_prod_lock, 1);
             _lock_release(CT_V_prod_lock, 1);
             _lock_release(CT_Q_prod_lock, 1);
         }
 
+#if defined(SKIP_DELTA)
+        (void)S0; (void)Kall; (void)Qall; (void)Vall; (void)ab; (void)SK; (void)SQ; (void)Ul;
+        _lock_release(CT_S_IN_prod_lock, 1);
+        _lock_release(CT_S_O_out_con_lock, 1);
+        return;
+#endif
         // 2. One read of S0 for S0 k_t and S0 q_t, S0 split into 2 bf16 limbs
         //    (~17 bits, as the step-by-step S@K used).
         for (int g = 0; g < L; g += DELTA_TG) {

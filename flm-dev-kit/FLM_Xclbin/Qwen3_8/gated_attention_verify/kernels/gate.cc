@@ -116,7 +116,9 @@ void gate(
     // Both are in-order token streams, so token t always meets token t; there is
     // no tag here and nothing would catch a slip.
     _lock_acquire(gate_cons_lock);
+#if !defined(SKIP_GATE)  // timing experiment: locks only
     activate_gate<GATE_WIDTH>(gate);
+#endif
 
     _lock_acquire(attn_out_cons_lock);
 
@@ -126,11 +128,15 @@ void gate(
     bf16 *y = y_row + half * GATE_WIDTH;
     if (is_emitter) {
         _lock_acquire(gated_attn_out_prod_lock, repeats);
+#if !defined(SKIP_GATE)
         apply_gate<GATE_WIDTH>(y, gate, attn_out);
+#endif
         _lock_release(gated_attn_out_cons_lock, repeats);
     } else {
         _up_lock_acquire(gated_attn_out_prod_lock, repeats);
+#if !defined(SKIP_GATE)
         apply_gate<GATE_WIDTH>(y, gate, attn_out);
+#endif
         _up_lock_release(gated_attn_out_cons_lock, repeats);
     }
 
