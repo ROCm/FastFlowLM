@@ -8,6 +8,7 @@ Explicit environment declarations (so misconfigured runs fail instead of silentl
   FLM_TEST_AUTO_EMPTY=1         When AUTO_MODEL=on, empty installed candidate pool check.
   FLM_TEST_AUTO_DISJOINT=1      When AUTO_MODEL=on, disjoint-capability 404 check.
   FLM_TEST_NO_ENGINE=1          Skip cases that generate tokens on hardware.
+  FLM_TEST_AIE2P=1|0           Require the corresponding non-chat catalog fixtures (otherwise infer from r2t2).
 
 Usage::
 
@@ -132,45 +133,37 @@ def q3_wrong_kind_chat_refusals(api: Api) -> None:
     status_m, _, all_models = call(api, "GET", "/v1/models")
     expect(status_m == 200, f"/v1/models: {status_m} {all_models}")
     catalog_ids = {r["id"] for r in all_models["data"]}
-
-    # Build platform-portable checks from models actually present in this platform's catalog
-    # (e.g. aie2p includes d3/whisper/embed-gemma/r2t2, whereas dev04 prunes aie2p-only entries).
-    candidate_checks = [
-        ("d3:mini", "d3", "/v1/systemone"),
-        ("whisper-v3:turbo", "whisper-v3", "/v1/audio/transcriptions"),
-        ("embed-gemma:300m", None, "embedding model"),
+    # Unlike d3, Whisper and embed-gemma, r2t2 is listed by OpenAI discovery.
+    # These particular catalog entries are all aie2p-only; none requires installed weights here.
+    r2t2 = "r2t2:1.7b"
+    is_aie2p = r2t2 in catalog_ids
+    expected_platform = os.getenv("FLM_TEST_AIE2P")
+    if expected_platform is not None:
+        expect(expected_platform == str(int(is_aie2p)), f"unexpected presence of {r2t2} in /v1/models")
+    known_non_chat = [
+        ("d3:mini", "/v1/systemone"),
+        ("d3", "/v1/systemone"),
+        ("whisper-v3:turbo", "/v1/audio/transcriptions"),
+        ("whisper-v3", "/v1/audio/transcriptions"),
+        ("embed-gemma:300m", "embedding model"),
+        (r2t2, "/v1/audio/transcriptions"),
     ]
-    cases: list[tuple[str, str]] = []
-    absent_tags: list[str] = []
-    for canon, alias, hint in candidate_checks:
-        if canon in catalog_ids:
-            cases.append((canon, hint))
-            if alias:
-                cases.append((alias, hint))
-        else:
-            absent_tags.append(canon)
-    r2t2 = next((r["id"] for r in all_models["data"] if r["id"].startswith("r2t2:")), None)
-    if r2t2:
-        cases.append((r2t2, "/v1/audio/transcriptions"))
-
+    cases = [(tag, hint if is_aie2p else None) for tag, hint in known_non_chat]
+    cases.append(("no-such-wp41-model:1b", None))
     for tag, expected_hint in cases:
+        expected_status = 400 if expected_hint else 404
         for stream in (False, True):
             payload = {"model": tag, "messages": user("hi"), "max_tokens": 4, "stream": stream}
             status, hdr, raw = raw_request(api, "POST", CHAT, json.dumps(payload).encode())
-            expect(status == 400, f"{tag} stream={stream}: expected 400, got {status} {raw[:200]!r}")
+            expect(status == expected_status, f"{tag} stream={stream}: expected {expected_status}, got {status} {raw[:200]!r}")
             expect("application/json" in (hdr.get("Content-Type") or ""), f"{tag} stream={stream}: expected JSON error")
             expect(not hdr.get_all("x-flm-route"), f"{tag}: error emitted x-flm-route")
             body = json.loads(raw)
             err = body.get("error", {})
-            expect(err.get("code") == 400 and err.get("param") == "model" and err.get("type") == "invalid_request_error",
+            expect(err.get("code") == expected_status and err.get("param") == "model" and err.get("type") == "invalid_request_error",
                    f"{tag}: wrong error shape: {body}")
-            expect(expected_hint in err.get("message", ""), f"{tag}: missing {expected_hint!r} in {err}")
-
-    # Pruned platform entries and unknown names stay 404.
-    for unknown in ["no-such-wp41-model:1b", *absent_tags]:
-        status, _, raw = raw_request(api, "POST", CHAT, json.dumps({"model": unknown, "messages": user("hi")}).encode())
-        body = json.loads(raw)
-        expect(status == 404 and body["error"]["param"] == "model", f"unknown/pruned model {unknown}: {status} {body}")
+            if expected_hint:
+                expect(expected_hint in err.get("message", ""), f"{tag}: missing {expected_hint!r} in {err}")
     expect(ps_models(api) == ps_before and health_model(api) == health_before,
            f"wrong-kind refusal mutated server state: before={ps_before}/{health_before} after={ps_models(api)}/{health_model(api)}")
 

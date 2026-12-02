@@ -258,8 +258,8 @@ void test_q2_capability_aggregation() {
 void test_routing_truth_table() {
     std::printf("routing truth table\n");
     const RouteSettings settings;
-    const RequestSignals simple{false, false, false, false, false, 32, false};
-    const RequestSignals streamed{false, false, false, true, false, 32, false};
+    const RequestSignals simple{.estimated_prompt_tokens = 32};
+    const RequestSignals streamed{.stream = true, .estimated_prompt_tokens = 32};
 
     const auto c4_npu = make_candidate("qwen3.5:4b", "npu", "4B", true, false, true, true, 16384, true, true, true);
     const auto c9_gpu = make_candidate("qwen3.5-oga-hipep:9b", "gpu", "9B", true, false, true, true, 32768, true, true, false);
