@@ -50,8 +50,9 @@ def passive_model_selection(api: Api):
     status_ps, _, resident = call(api, "GET", "/api/ps")
     expect(status_ps == 200, str(resident))
     loaded = {r["model"] for r in resident["models"] if r["model"] != "model-faker"}
-    expected_model = next(iter(loaded)) if loaded else None
-    expect(status == 200 and health == {"status": "ok", "model": expected_model}, str(health))
+    # Two chat models can be resident (one per device); /health names the most recently used one.
+    expect(status == 200 and health.get("status") == "ok" and set(health) == {"status", "model"}
+           and (health["model"] in loaded if loaded else health["model"] is None), str(health))
     if not loaded:
         status, _, body = call(api, "POST", "/tokenize", {"content": "hi"})
         expect(status == 503 and body["error"]["code"] == 503, str(body))
