@@ -6,9 +6,9 @@
 #include <cstdlib>
 #include <filesystem>
 
-// host attention for prompts whose attention work (keys seen, summed over the rows) is at most this (README "P3"): off by
-// default until it is checked against a reference of the model; FLM_GEMMA3_HOST_ATTN=250000 is the measured break-even
-constexpr size_t GEMMA3_HOST_ATTN_LIMIT = 0;
+// host attention for prompts whose attention work (keys seen, summed over the rows) is at most this (README "P3"): fresh
+// prompts up to 423 tokens; FLM_GEMMA3_HOST_ATTN=0 turns it off, =<n> sets the limit
+constexpr size_t GEMMA3_HOST_ATTN_LIMIT = 90000;
 
 gemma_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MAX_L)
     : config(config), npu(npu_instance){

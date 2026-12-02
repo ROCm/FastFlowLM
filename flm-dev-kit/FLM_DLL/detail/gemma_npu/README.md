@@ -294,13 +294,13 @@ Accuracy, three levels:
 Not run locally: `npu_test` (the product test jobs run it for the four models on the staged package), the HRX and Windows
 builds.
 
-## Host attention for short prompts (P3, 2026-11-30): opt-in, off by default
+## Host attention for short prompts (P3, 2026-11-30; on by default since 2026-12-01)
 
 `FLM_GEMMA3_HOST_ATTN=<limit>` makes `_prefill_with_bfp` compute the attention on the host for a prompt whose attention work
 (keys seen, summed over its rows: `rows x L_begin + rows (rows + 1) / 2`) is at most `<limit>`. Then no layer switches into
 `attn.xclbin` and back (2 x 34 switches of ~2.5 ms), and the prefill has two switches in all (into the block-float kernel, into
-`layer_lm.xclbin` for the logits). Nothing is kept on the NPU. Unset or `0`: the attention stays on the NPU, byte-identical to
-the engine before this change. **It is off by default** until it is compared with a reference of the model (below).
+`layer_lm.xclbin` for the logits). Nothing is kept on the NPU. `0`: the attention stays on the NPU, byte-identical to the
+engine before this change. Unset: the default limit `90000` (below).
 
 `gemma_host_attention.hpp`: for each K/V head and each block of 8 prompt rows, the 16 query vectors (8 rows x the 2 query heads
 of the K/V head, pre-scaled by 1/sqrt(query_pre_attn_scalar) = 1/16) are scored against a transposed fp32 copy of the keys,
@@ -345,6 +345,13 @@ Accuracy:
    3.02 vs 2.82, 3.02 vs 2.93, 3.28 vs 3.23 nats. More accurate projections (P2 against P1) lowered the same score, so
    this is not noise. Which of the two is closer to the model needs a reference outside this engine (the original weights
    on a CPU, or llama.cpp with a GGUF of the same model, on the same text); until then the default stays off.
+   Answered 2026-12-01: against the original model in fp32 on a CPU, host attention is the closer one at every prompt
+   length tried, so it is now on by default.
+
+Default limit `90000` (2026-12-01): fresh prompts up to 423 tokens. It is the break-even on the slowest target CPU (Ryzen AI 5
+340, Krackan) with a small margin; faster CPUs (the Strix Halo table above) break even later, so they lose nothing. The work
+form fits follow-up turns too (`rows x L_begin` counts the cached keys every new row reads). After a long context it counts
+more keys than the sliding layers read (at most 1024 per row), so there it leans toward the NPU.
 
 ## Kept prefill runs (2026-12-01)
 
