@@ -31,6 +31,7 @@
 #include "AutoModel/modeling_hy_memory.hpp"
 #include "AutoModel/modeling_inkling2.hpp"
 #include "AutoModel/modeling_minicpm_v.hpp"
+#include "AutoModel/modeling_minicpm_v_bf16.hpp"
 #include "AutoModel/modeling_qwen3_asr.hpp"
 #include "AutoModel/modeling_qwen3_5vl.hpp"
 #include "whisper/transcript_format.hpp"
@@ -1615,7 +1616,8 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& sink,
         std::vector<std::shared_ptr<const raw_rgb8_batch_t>> raw_rgb8;
         {
             // raw RGB8 frames only go to MiniCPM-V; any other model gets a clear 400 rather than a dropped image
-            const bool takes_raw = dynamic_cast<MiniCPM_V*>(auto_chat_engine.get()) != nullptr;
+            const bool takes_raw = dynamic_cast<MiniCPM_V*>(auto_chat_engine.get()) != nullptr ||
+                                   dynamic_cast<MiniCPM_V_BF16*>(auto_chat_engine.get()) != nullptr;
             std::string raw_error;
             current_messages = normalize_template(current_messages, takes_raw ? &raw_rgb8 : nullptr, &raw_error, this->raw_rgb8_limits);
             if (!raw_error.empty()) {
