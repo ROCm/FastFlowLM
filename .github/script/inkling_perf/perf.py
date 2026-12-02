@@ -4,7 +4,8 @@
 """inkling-2-dflash2:mini decode speed against inkling-2:mini decoding (branch perf/inkling-2-dflash2-strix only,
 never merged). Reproduces FLM#1176's Strix Point report next to the Strix Halo numbers of #1210.
 
-usage: perf.py --flm DIR --out DIR [--cases a,b,..] [--v8-cases a,b] [--omp-arms default,8] [--reps 1]
+usage: perf.py --flm DIR --out DIR [--cases a,b,..] [--v8-cases a,b] [--omp-arms default,8] [--host-arms "16,2;8,3"]
+               [--reps 1]
 
 DIR is an unpacked Linux package (flm at its top). One server at a time:
   1. system info: CPU, cores, memory, kernel, xrt-smi (NPU power mode), load
@@ -13,6 +14,9 @@ DIR is an unpacked Linux package (flm at its top). One server at a time:
      then one server per case with speculation (the engine's acceptance counters run for the server's life)
   4. per --omp-arms arm (OMP_NUM_THREADS; "default" = the engine's choice, one thread per core): one speculating
      server per --v8-cases case with INKLING2_V8_TIME=1, the per-verify split (NPU runs, host expert share, lm_head)
+  5. per --host-arms arm (INKLING2_V8_HOST=c,r: the NPU takes k = min(r, ceil((nu - c) / 8)) rounds of 8 union experts,
+     the host the rest): one speculating server for all --v8-cases cases with INKLING2_V8_TIME=1 (the acceptance length
+     is the server's running one: compare tok/s and the verify split between arms)
 Writes results.json and summary.md (cycle ms = 1000 * (acceptance length + 1) / tok/s: flm's acceptance length counts
 accepted drafts per cycle, every cycle also yields the verify's own token).
 """
@@ -106,7 +110,7 @@ def log_lines(path, start):
         return f.read().decode("utf-8", "replace")
 
 
-def session(flm, out, name, ctx, cases, reps, env):
+def session(flm, out, name, ctx, cases, reps, env, arm=None):
     """one server; returns {case: [record per rep]} and the log text"""
     load = Path("/proc/loadavg").read_text().split()[:3] if Path("/proc/loadavg").exists() else []
     others = sh("pgrep -a -x 'flm|flm-real' || true")
@@ -148,7 +152,7 @@ def session(flm, out, name, ctx, cases, reps, env):
         s.stop()
     errs = [l for l in s.log_path.read_text(errors="replace").splitlines()
             if re.search(r"WARNING|ERROR|error|timeout|fallback|recover", l)]
-    return {"name": name, "ctx": ctx, "env": env, "loadavg_before": load, "other_flm": others,
+    return {"name": name, "ctx": ctx, "env": env, "arm": arm or env.get("OMP_NUM_THREADS", "default"), "loadavg_before": load, "other_flm": others,
             "log_warnings": errs[:40], "cases": res}
 
 
@@ -206,14 +210,14 @@ def table(R):
         md += ["", "Per verify (median ms, INKLING2_V8_TIME=1): total = begin + apps (NPU runs, the host expert share "
                "overlapped) + lmh8 + taps", "",
                "| arm | case | tok/s | AL | cycle ms | verify total | apps | device | lmh8 | host experts | route | "
-               "host experts/visit | n |", "|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|"]
+               "npu rounds/visit | host experts/visit | n |", "|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|"]
         for s in v8:
             for c, rr in s["cases"].items():
                 r = rr[-1]
                 v = r.get("v8") or {}
-                md.append(f"| {s['env'].get('OMP_NUM_THREADS', 'default')} | {c} | {r['tps']:.2f} | {r['al']} | "
+                md.append(f"| {s['arm']} | {c} | {r['tps']:.2f} | {r['al']} | "
                           f"{r.get('cycle_ms')} | {v.get('total')} | {v.get('apps')} | {v.get('device')} | {v.get('lmh8')} | "
-                          f"{v.get('host')} | {v.get('route')} | {v.get('host_experts')} | {v.get('n')} |")
+                          f"{v.get('host')} | {v.get('route')} | {v.get('npu_rounds')} | {v.get('host_experts')} | {v.get('n')} |")
         kinds = sorted({k for s in v8 for rr in s["cases"].values() for k in ((rr[-1].get("v8") or {}).get("kinds") or {})})
         if kinds:
             md += ["", "Per run kind (median runs per verify x median ms per run = ms per verify)", "",
@@ -222,7 +226,7 @@ def table(R):
                 for c, rr in s["cases"].items():
                     kv = (rr[-1].get("v8") or {}).get("kinds") or {}
                     cell = lambda k: f"{kv[k][0]:g} x {kv[k][1]:.3f} = {kv[k][0] * kv[k][1]:.1f}" if k in kv else ""  # noqa: E731
-                    md.append(f"| {s['env'].get('OMP_NUM_THREADS', 'default')} | {c} | {rr[-1]['prompt']} | "
+                    md.append(f"| {s['arm']} | {c} | {rr[-1]['prompt']} | "
                               + " | ".join(cell(k) for k in kinds) + " |")
     return "\n".join(md)
 
@@ -234,6 +238,7 @@ def main():
     ap.add_argument("--cases", default=",".join(CASES))
     ap.add_argument("--v8-cases", default="chat1,code0")
     ap.add_argument("--omp-arms", default="default", help="comma list of OMP_NUM_THREADS values for the v8 sessions")
+    ap.add_argument("--host-arms", default="", help="semicolon list of INKLING2_V8_HOST values c,r (one server each)")
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--skip-pull", action="store_true")
     a = ap.parse_args()
@@ -272,6 +277,14 @@ def main():
                     env["OMP_NUM_THREADS"] = arm
                 R["sessions"].append(session(flm, out, f"v8-{arm}-{c}", CASES[c][4], [c], 1, env))
                 save()
+        v8c = [x for x in a.v8_cases.split(",") if x]
+        for arm in [x.strip() for x in a.host_arms.split(";") if x.strip()]:
+            env = {"INKLING2_V8_TIME": "1"}
+            if arm != "default":
+                env["INKLING2_V8_HOST"] = arm
+            R["sessions"].append(session(flm, out, f"v8-h{arm.replace(',', '-')}", max(CASES[c][4] for c in v8c), v8c, 1,
+                                         env, arm=f"h{arm}"))
+            save()
     except Exception as e:  # noqa: BLE001
         print(f"FAILED: {e!r}", flush=True)
         R["error"] = repr(e)

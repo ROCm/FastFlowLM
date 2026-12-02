@@ -2,7 +2,8 @@
 # Portions of this file consist of AI-generated content.
 
 # inkling-2-dflash2:mini decode speed on Strix Point (FLM#1176: HX 370 reported 0.91-0.93x, Strix Halo has 1.09-2.7x).
-# Branch perf/inkling-2-dflash2-profile only, never merged. Push to the branch to run.
+# Branch perf/inkling-2-dflash2-host-sweep only, never merged. Push to the branch to run. This branch's inkling2_npu
+# engine (built by devkit-engines.yml) replaces the package's; one server per HOST_ARMS split (INKLING2_V8_HOST).
 #
 # The runners carry no CPU label, so the workflow fans out JOBS jobs on the Linux NPU sweep runners and each one checks
 # its CPU: on a WANT class (point = Ryzen AI 9 HX 370/375/365, halo = Ryzen AI MAX 385/390/395) and a runner name
@@ -10,17 +11,17 @@
 # on the same machine one after another measure it twice (a repeatability check). The package is the Linux portable
 # of main's latest green Build and Test run unless PKG_RUN names one. The report job merges every machine's summary.
 
-name: inkling-2-dflash2 verify profile (temporary)
+name: inkling-2-dflash2 host share sweep (temporary)
 
 on:
   push:
-    branches: [perf/inkling-2-dflash2-profile]
+    branches: [perf/inkling-2-dflash2-host-sweep]
 
 permissions:
   contents: read
 
 concurrency:
-  group: inkling2-dflash2-profile
+  group: inkling2-dflash2-host-sweep
   cancel-in-progress: false
 
 env:
@@ -30,11 +31,22 @@ env:
   RUNNERS: "^xconucstr261$"                     # extended regex on the runner name; "" = any
   JOBS: "11"                                    # jobs fanned out over the sweep runners (11 Linux ones, 2026-12)
   CASES: ""                                     # plain vs dflash2 table: none, the 46932826387 baseline has it
-  V8_CASES: chat1,prose,doc4k,doc8k,doc21k      # INKLING2_V8_TIME sessions: the verify split against context length
-  OMP_ARMS: default                             # OMP_NUM_THREADS per v8 session ("default" = one per core)
+  V8_CASES: chat1,code0,doc8k                   # INKLING2_V8_TIME cases, one server per host arm
+  OMP_ARMS: ""                                  # OMP_NUM_THREADS per v8 session ("default" = one per core)
+  HOST_ARMS: "16,2;16,3;8,3;8,4;1,6;24,2"       # INKLING2_V8_HOST c,r per arm (16,2 = the shipped split)
   REPS: "1"
 
 jobs:
+  # this branch's inkling2_npu engine (the package's is replaced by it)
+  engines:
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/devkit-engines.yml
+    with:
+      engines: inkling2_npu
+      runtimes: xrt
+
   resolve:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -63,7 +75,7 @@ jobs:
 
   perf:
     name: Perf ${{ matrix.attempt }}
-    needs: resolve
+    needs: [resolve, engines]
     strategy:
       fail-fast: false
       matrix:
@@ -95,7 +107,7 @@ jobs:
       - name: Clean workspace
         if: steps.pick.outputs.go == 'true'
         shell: bash
-        run: rm -rf pkg new perf-out
+        run: rm -rf pkg new perf-out libs
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.pick.outputs.go == 'true'
         with:
@@ -108,6 +120,11 @@ jobs:
           run-id: ${{ needs.resolve.outputs.run }}
           github-token: ${{ github.token }}
           path: pkg
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.pick.outputs.go == 'true'
+        with:
+          name: devkit-libs-lin-xrt
+          path: libs
       - name: Perf
         if: steps.pick.outputs.go == 'true'
         shell: bash
@@ -115,10 +132,12 @@ jobs:
           set -uo pipefail
           [ "$(ls pkg/*_linux.tar.gz | wc -l)" = 1 ] || { echo "expected one package"; ls pkg; exit 1; }
           mkdir -p new && tar xzf pkg/*_linux.tar.gz -C new && echo "package $(ls pkg) from run ${{ needs.resolve.outputs.run }}"
+          sha256sum new/lib/libinkling2_npu.so libs/libinkling2_npu.so
+          cp -f libs/libinkling2_npu.so new/lib/libinkling2_npu.so
           export FLM_MODEL_PATH="${FLM_MODEL_PATH:-/scratch}"
           pgrep -a -x 'flm|flm-real' && echo "WARNING: other flm processes" || true
           python3 .github/script/inkling_perf/perf.py --flm new --out perf-out --cases "$CASES" --v8-cases "$V8_CASES" \
-            --omp-arms "$OMP_ARMS" --reps "$REPS" 2>&1 | tee perf-out.log
+            --omp-arms "$OMP_ARMS" --host-arms "$HOST_ARMS" --reps "$REPS" 2>&1 | tee perf-out.log
           rc=${PIPESTATUS[0]}
           mkdir -p perf-out && mv perf-out.log perf-out/
           echo "${{ steps.pick.outputs.cls }} $RUNNER_NAME" > perf-out/machine.txt
