@@ -47,6 +47,10 @@ public:
     virtual bool penalty_free() const {
         return false;
     }
+
+    /// A rejected forced token may desynchronize a stateful grammar. Some
+    /// callers must abort instead of allowing unconstrained generation.
+    virtual bool failed() const { return false; }
 };
 
 /// \brief Bans a fixed set of tokens, e.g. the tool call opener for tool_choice=none

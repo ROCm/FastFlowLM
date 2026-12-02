@@ -5,6 +5,7 @@
 #include <thread>
 #include <vector>
 #include <algorithm>
+#include <filesystem>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -16,6 +17,7 @@
 #include "vision/norm.hpp"
 #include "npu_sequences/mmRuntimeSequence.hpp"
 #include "seq_gen.hpp"
+#include "qwen3_5vl_acc16.hpp"
 
 // #define DEBUG_PRINT_ENCODE_TIME_DETAIL 1
 // #define DEBUG_PRINT_ENCODE_ERROR_METRICS 1
@@ -88,15 +90,42 @@ Qwen3_5VLImageEncoder::Qwen3_5VLImageEncoder(LM_Config config, npu_xclbin_manage
 
     #endif
 
-    this->proj = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "vision_mm.xclbin"));
+#if defined(FLM_USE_HRX)
+    host_v1 = true;
+#else
+    host_v1 = std::getenv("QWEN35_VIS_HOST_V1") != nullptr;
+#endif
+    // the 4B's patch embedding is one more vision mm: [patches, patch volume] x [embed dim, patch volume]^T + bias
+    patch_npu = !host_v1 && config.model_name == "Qwen3.5-4B-NPU2" && std::getenv("QWEN35_VIS_PATCH_HOST") == nullptr;
+    patch_k = round_up_to_multiple(patch_volume(), MM_tile_K);
+
+    // vision_mm_acc16.xclbin (FLM_Xclbin/dequant_mm_bfp16_acc16_512x1024, MODEL_TYPE VISION) goes first: bf16 weights
+    // packed into bfp16 at load, bf16 partial sums between 256-k slices; QWEN35_VIS_NO_BF16ACC=1 keeps vision_mm.xclbin
+    const std::string xdir = utils::path_join(config.exec_path, "xclbins", config.model_name);
+    const std::string acc16_mm = utils::path_join(xdir, "vision_mm_acc16.xclbin");
+    const char* no_acc16 = std::getenv("QWEN35_VIS_NO_BF16ACC");
+    {
+        namespace a = qwen3_5vl_acc16;
+        const uint32_t H = Padded_QWEN3_5_VISION_HIDDEN_SIZE, I = Padded_QWEN3_5_VISION_MLP_INTERMEDIATE_SIZE;
+        const uint32_t M = Padded_QWEN3_5_MERGER_HIDDEN_SIZE, O = Padded_QWEN3_5_VISION_OUT_HIDDEN_SIZE;
+        vis_acc16 = std::filesystem::exists(acc16_mm) && !(no_acc16 && no_acc16[0] == '1')
+            && seq_len_pad_requirement_for_MM % a::ROUND_M == 0 && !ENABLE_QKV_REORDER
+            && a::supports_w16(a::ROUND_M, H, 3 * H, 0) && a::supports_w16(a::ROUND_M, H, H, 0)
+            && a::supports_w16(a::ROUND_M, H, I, 4) && a::supports_w16(a::ROUND_M, I, H, 0)
+            && a::supports_w16(a::ROUND_M, M, M, 4) && a::supports_w16(a::ROUND_M, M, O, 0)
+            && (!patch_npu || (patch_k == patch_volume() && a::supports_w16(a::ROUND_M, patch_k, H, 0)));
+    }
+    this->proj = npu->register_xclbin(utils::path_join(xdir, vis_acc16 ? "vision_mm_acc16.xclbin" : "vision_mm.xclbin"));
+    if (vis_acc16) header_print("qwen3.5", "vision mm: bfp16 operands, bf16 partial sums (vision_mm_acc16.xclbin)");
     // the attention runs in vision_mm's context when the model's xclbin folder has qwen3_5_vision.switches (built
-    // against it, see qwen3_5vl_launch.hpp); runlists need preemption off
+    // against it, see qwen3_5vl_launch.hpp; with vision_mm_acc16 qwen3_5_vision_acc16.switches, FLM_Xclbin/Qwen3_5/
+    // vision_switches_acc16); runlists need preemption off
     if (!npu->is_preemption_enabled() &&
-        vll.ensure(this->proj, utils::path_join(config.exec_path, "xclbins", config.model_name, "qwen3_5_vision.switches"))) {
+        vll.ensure(this->proj, utils::path_join(xdir, vis_acc16 ? "qwen3_5_vision_acc16.switches" : "qwen3_5_vision.switches"))) {
         header_print("qwen3.5", "vision attention shares the vision mm hardware context (control-packet switches)");
         this->fla = this->proj;
     } else {
-        this->fla = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "vision_attn.xclbin"));
+        this->fla = npu->register_xclbin(utils::path_join(xdir, "vision_attn.xclbin"));
     }
 
     this->flash_attention_app = this->fla->create_app();
@@ -118,24 +147,71 @@ Qwen3_5VLImageEncoder::Qwen3_5VLImageEncoder(LM_Config config, npu_xclbin_manage
     o_proj_weight.resize(QWEN3_5_VISION_NUM_LAYERS);
     mlp_fc1_weight.resize(QWEN3_5_VISION_NUM_LAYERS);
     mlp_fc2_weight.resize(QWEN3_5_VISION_NUM_LAYERS);
-#if defined(FLM_USE_HRX)
-    host_v1 = true;
-#else
-    host_v1 = std::getenv("QWEN35_VIS_HOST_V1") != nullptr;
-#endif
-    // the 4B's patch embedding is one more vision mm: [patches, patch volume] x [embed dim, patch volume]^T + bias
-    patch_npu = !host_v1 && config.model_name == "Qwen3.5-4B-NPU2" && std::getenv("QWEN35_VIS_PATCH_HOST") == nullptr;
-    patch_k = round_up_to_multiple(patch_volume(), MM_tile_K);
     if (patch_npu)
         this->patch_embed_app = this->proj->create_app();
     vis_threads = config.model_name == "Qwen3.5-4B-NPU2" ? 8 : 4;
 }
+
+// vis_acc16: `name`.weight (the converter's (mm_n mm_k) blocks of the [Dout][Din] weight, both padded) and `name`.bias
+// -> a weight bo of app in pack_w16's layout
+buffer<bf16> Qwen3_5VLImageEncoder::load_w16(SafeTensors& q4nx, npu_app& app, const std::string& name, uint32_t Din, uint32_t Dout)
+{
+    buffer<bf16> w, b;
+    q4nx.load_weights(w, name + ".weight");
+    q4nx.load_weights(b, name + ".bias");
+    if (w.size() != (size_t)Din * Dout || b.size() > Dout) {
+        std::cerr << name << ": unexpected vision weight size " << w.size() << " (" << Dout << " x " << Din << ")" << std::endl;
+        exit(1);
+    }
+    std::vector<bf16> bias(Dout, bf16(0.0f));
+    memcpy(bias.data(), b.data(), b.size() * sizeof(bf16));
+    const size_t n = MM_tile_N, k = MM_tile_K;
+    buffer<bf16> bo = app.create_bo_buffer<bf16>(qwen3_5vl_acc16::w16_bytes(Din, Dout) / sizeof(bf16));
+    qwen3_5vl_acc16::pack_w16((uint8_t*)bo.data(),
+        [&](size_t row, size_t col) { return w.data() + (((row / n) * (Din / k) + col / k) * n + row % n) * k + col % k; },
+        bias.data(), Din, Dout);
+    bo.sync_to_device();
+    return bo;
+}
+
+// the mm sequence of app: rows x Din -> Dout (+ bias, then the vision GELU when gelu)
+void Qwen3_5VLImageEncoder::gen_mm(npu_app& app, uint32_t rows, uint32_t Din, uint32_t Dout, bool gelu, bool qkv)
+{
+    if (vis_acc16) {
+        // act 4 = x sigmoid(1.702 x), the GELU of vision_mm's act 1
+        qwen3_5vl_acc16::gen_mm_w16(app.seq(), rows, Din, Dout, 0, 0, gelu ? 4 : 0);
+        return;
+    }
+    generate_mm_sequence<bf16, bf16>(*app.seq(),
+            rows, Din, Dout,
+            MM_tile_M, MM_tile_K, MM_tile_N,
+            8, 8, 8,
+            rtp_address, rtp_sync_lock_id,
+            MM_ROW_SIZE, MM_COL_SIZE,
+            0, 0, 0,
+            IS_B_ROW_MAJOR, ENABLE_AXI4, true, // set to false for all time
+            true, gelu ? 1 : 0,                // ADD_BIAS, act
+            qkv && ENABLE_QKV_REORDER, qkv ? QWEN3_5_VISION_HEAD_DIM : 0
+    );
+}
+
 void Qwen3_5VLImageEncoder::init_weights(SafeTensors &q4nx){
     // std::cout << "Loading Qwen3VL Image Encoder weights from " << this->config.get<std::string>("vision_model_weight", "") << " ..." <<std::endl;
     q4nx.load_weights(patch_embed_proj_weight, "model.visual.patch_embed.proj.weight");
     q4nx.load_weights(patch_embed_proj_bias,"model.visual.patch_embed.proj.bias");
     q4nx.load_weights(pos_embed_weight,  "model.visual.pos_embed.weight");
-    if (patch_npu) {
+    if (patch_npu && vis_acc16) {
+        // the conv weight [embed dim, patch volume] is row major (patch_k == patch volume)
+        const size_t N = Padded_QWEN3_5_VISION_HIDDEN_SIZE;
+        std::vector<bf16> bias(N, bf16(0.0f));
+        memcpy(bias.data(), patch_embed_proj_bias.data(), QWEN3_5_VISION_EMBED_DIM * sizeof(bf16));
+        std::vector<bf16> w(N * patch_k, bf16(0.0f));
+        memcpy(w.data(), patch_embed_proj_weight.data(), (size_t)QWEN3_5_VISION_EMBED_DIM * patch_k * sizeof(bf16));
+        patch_embed_npu_weight = patch_embed_app.create_bo_buffer<bf16>(qwen3_5vl_acc16::w16_bytes(patch_k, N) / sizeof(bf16));
+        qwen3_5vl_acc16::pack_w16((uint8_t*)patch_embed_npu_weight.data(),
+            [&](size_t row, size_t col) { return w.data() + row * patch_k + col; }, bias.data(), patch_k, N);
+        patch_embed_npu_weight.sync_to_device();
+    } else if (patch_npu) {
         // bias, then the weight in the (mm_n mm_k) blocks the converter gives the other vision linears: the conv
         // weight [embed dim, 3, t, p, p] is [N, K], cut into [N / n][K / k] blocks of n rows of k, zero padded
         const size_t N = Padded_QWEN3_5_VISION_HIDDEN_SIZE, K = patch_volume(), n = MM_tile_N, k = MM_tile_K;
@@ -168,6 +244,16 @@ void Qwen3_5VLImageEncoder::init_weights(SafeTensors &q4nx){
             this->norm_2_bias[layer_idx],
             "model.visual.blocks." + std::to_string(layer_idx) + ".norm2.bias"
         );
+
+        if (vis_acc16) {
+            const std::string blk = "model.visual.blocks." + std::to_string(layer_idx);
+            const uint32_t H = Padded_QWEN3_5_VISION_HIDDEN_SIZE, I = Padded_QWEN3_5_VISION_MLP_INTERMEDIATE_SIZE;
+            this->attn_qkv_weight[layer_idx] = load_w16(q4nx, qkv_projection_app, blk + ".attn.qkv", H, 3 * H);
+            this->o_proj_weight[layer_idx] = load_w16(q4nx, o_projection_app, blk + ".attn.proj", H, H);
+            this->mlp_fc1_weight[layer_idx] = load_w16(q4nx, mlp_fc1_app, blk + ".mlp.linear_fc1", H, I);
+            this->mlp_fc2_weight[layer_idx] = load_w16(q4nx, mlp_fc2_app, blk + ".mlp.linear_fc2", I, H);
+            continue;
+        }
 
         this->attn_qkv_weight[layer_idx] = qkv_projection_app.create_bo_buffer<bf16>(Padded_QWEN3_5_VISION_HIDDEN_SIZE*(3*Padded_QWEN3_5_VISION_HIDDEN_SIZE) + 3*Padded_QWEN3_5_VISION_HIDDEN_SIZE);
         this->o_proj_weight[layer_idx] = o_projection_app.create_bo_buffer<bf16>(Padded_QWEN3_5_VISION_HIDDEN_SIZE*(Padded_QWEN3_5_VISION_HIDDEN_SIZE) + Padded_QWEN3_5_VISION_HIDDEN_SIZE );
@@ -226,6 +312,13 @@ void Qwen3_5VLImageEncoder::init_weights(SafeTensors &q4nx){
         this->merger_norm_bias,
         "model.visual.merger.norm.bias"
     );
+
+    if (vis_acc16) {
+        const uint32_t M = Padded_QWEN3_5_MERGER_HIDDEN_SIZE, O = Padded_QWEN3_5_VISION_OUT_HIDDEN_SIZE;
+        this->merger_fc1_weight = load_w16(q4nx, merger_fc1_app, "model.visual.merger.linear_fc1", M, M);
+        this->merger_fc2_weight = load_w16(q4nx, merger_fc2_app, "model.visual.merger.linear_fc2", M, O);
+        return;
+    }
 
     this->merger_fc1_weight = merger_fc1_app.create_bo_buffer<bf16>(
         Padded_QWEN3_5_MERGER_HIDDEN_SIZE*Padded_QWEN3_5_MERGER_HIDDEN_SIZE+Padded_QWEN3_5_MERGER_HIDDEN_SIZE
@@ -305,91 +398,18 @@ std::vector<std::vector<bf16>> Qwen3_5VLImageEncoder::encode( void* image_payloa
 
     auto time_start_seq_gen = std::chrono::high_resolution_clock::now();
     {
-        bool ADD_BIAS= true;
-
-        // pre-generate the mm runtime sequence
+        // pre-generate the mm runtime sequences (bias added on the npu; fc1 and merger fc1 end in the GELU)
         if (!same_pad) {
-        generate_mm_sequence<bf16, bf16>(*this->qkv_projection_app.seq(),
-                seq_len_padded, Padded_QWEN3_5_VISION_HIDDEN_SIZE,    3*Padded_QWEN3_5_VISION_HIDDEN_SIZE,
-                MM_tile_M,MM_tile_K,MM_tile_N,
-                8,8,8,
-                rtp_address, rtp_sync_lock_id,
-                MM_ROW_SIZE,MM_COL_SIZE,
-                0,0,0,
-                IS_B_ROW_MAJOR, ENABLE_AXI4, true, // set to false for all time
-                ADD_BIAS, 0,
-                ENABLE_QKV_REORDER, QWEN3_5_VISION_HEAD_DIM
-        );
-
-        generate_mm_sequence<bf16, bf16>(*this->o_projection_app.seq(),
-                seq_len_padded, Padded_QWEN3_5_VISION_HIDDEN_SIZE,  Padded_QWEN3_5_VISION_HIDDEN_SIZE,
-                MM_tile_M,MM_tile_K,MM_tile_N,
-                8,8,8,
-                rtp_address, rtp_sync_lock_id,
-                MM_ROW_SIZE,MM_COL_SIZE,
-                0,0,0,
-                IS_B_ROW_MAJOR, ENABLE_AXI4, true, // set to false for all time
-                ADD_BIAS, 0,
-                false,0
-        );
-        generate_mm_sequence<bf16, bf16>(*this->mlp_fc1_app.seq(),
-                seq_len_padded, Padded_QWEN3_5_VISION_HIDDEN_SIZE,  Padded_QWEN3_5_VISION_MLP_INTERMEDIATE_SIZE,
-                MM_tile_M,MM_tile_K,MM_tile_N,
-                8,8,8,
-                rtp_address, rtp_sync_lock_id,
-                MM_ROW_SIZE,MM_COL_SIZE,
-                0,0,0,
-                IS_B_ROW_MAJOR, ENABLE_AXI4, true, // set to false for all time
-                ADD_BIAS, 1,
-                false,0
-        );
-
-        generate_mm_sequence<bf16, bf16>(*this->mlp_fc2_app.seq(),
-                seq_len_padded,  Padded_QWEN3_5_VISION_MLP_INTERMEDIATE_SIZE,  Padded_QWEN3_5_VISION_HIDDEN_SIZE,
-                MM_tile_M,MM_tile_K,MM_tile_N,
-                8,8,8,
-                rtp_address, rtp_sync_lock_id,
-                MM_ROW_SIZE,MM_COL_SIZE,
-                0,0,0,
-                IS_B_ROW_MAJOR, ENABLE_AXI4, true, // set to false for all time
-                ADD_BIAS, 0,
-                false,0
-        );
-
-        generate_mm_sequence<bf16, bf16>(*this->merger_fc1_app.seq(),
-                merger_seq_len_padded, Padded_QWEN3_5_MERGER_HIDDEN_SIZE,  Padded_QWEN3_5_MERGER_HIDDEN_SIZE,
-                MM_tile_M,MM_tile_K,MM_tile_N,
-                8,8,8,
-                rtp_address, rtp_sync_lock_id,
-                MM_ROW_SIZE,MM_COL_SIZE,
-                0,0,0,
-                IS_B_ROW_MAJOR, ENABLE_AXI4, true, // set to false for all time
-                ADD_BIAS, 1, // gelu
-                false,0
-        );
-        generate_mm_sequence<bf16, bf16>(*this->merger_fc2_app.seq(),
-                merger_seq_len_padded, Padded_QWEN3_5_MERGER_HIDDEN_SIZE,  Padded_QWEN3_5_VISION_OUT_HIDDEN_SIZE,
-                MM_tile_M,MM_tile_K,MM_tile_N,
-                8,8,8,
-                rtp_address, rtp_sync_lock_id,
-                MM_ROW_SIZE,MM_COL_SIZE,
-                0,0,0,
-                IS_B_ROW_MAJOR, ENABLE_AXI4, true, // set to false for all time
-                ADD_BIAS, 0,
-                false,0
-        );
-        if (patch_npu)
-        generate_mm_sequence<bf16, bf16>(*this->patch_embed_app.seq(),
-                seq_len_padded, patch_k,  Padded_QWEN3_5_VISION_HIDDEN_SIZE,
-                MM_tile_M,MM_tile_K,MM_tile_N,
-                8,8,8,
-                rtp_address, rtp_sync_lock_id,
-                MM_ROW_SIZE,MM_COL_SIZE,
-                0,0,0,
-                IS_B_ROW_MAJOR, ENABLE_AXI4, true, // B in (n, k) blocks, as init_weights lays it out
-                ADD_BIAS, 0,
-                false,0
-        );
+            const uint32_t H = Padded_QWEN3_5_VISION_HIDDEN_SIZE, I = Padded_QWEN3_5_VISION_MLP_INTERMEDIATE_SIZE;
+            const uint32_t M = Padded_QWEN3_5_MERGER_HIDDEN_SIZE, O = Padded_QWEN3_5_VISION_OUT_HIDDEN_SIZE;
+            gen_mm(qkv_projection_app, seq_len_padded, H, 3 * H, false, true);
+            gen_mm(o_projection_app, seq_len_padded, H, H, false);
+            gen_mm(mlp_fc1_app, seq_len_padded, H, I, true);
+            gen_mm(mlp_fc2_app, seq_len_padded, I, H, false);
+            gen_mm(merger_fc1_app, merger_seq_len_padded, M, M, true);
+            gen_mm(merger_fc2_app, merger_seq_len_padded, M, O, false);
+            // B in (n, k) blocks (vis_acc16: pack_w16), as init_weights lays it out
+            if (patch_npu) gen_mm(patch_embed_app, seq_len_padded, patch_k, H, false);
         }
 
         if (!same_grid)
@@ -494,7 +514,7 @@ std::vector<std::vector<bf16>> Qwen3_5VLImageEncoder::encode( void* image_payloa
                 memcpy(patch_embed_input.data() + r * patch_k, px + r * K, K * sizeof(bf16));
         }
         patch_embed_input.sync_range_to_device_exact(0, (size_t)seq_len * patch_k * sizeof(bf16));
-        patch_embed_app(patch_embed_input, patch_embed_npu_weight, patch_embed_output);
+        mm(patch_embed_app, patch_embed_input, patch_embed_npu_weight, patch_embed_output);
         patch_embed_output.sync_range_from_device_exact(0, (size_t)seq_len * Padded_QWEN3_5_VISION_HIDDEN_SIZE * sizeof(bf16));
         patch_rows = patch_embed_output.data();
         patch_stride = Padded_QWEN3_5_VISION_HIDDEN_SIZE;
@@ -744,7 +764,7 @@ std::vector<std::vector<bf16>> Qwen3_5VLImageEncoder::encode( void* image_payloa
         } else {
             mm_qkv_input.sync_range_to_device_exact(0, valid_bytes * H);
         }
-        qkv_projection_app( mm_qkv_input,  attn_qkv_weight[layer_idx], mm_qkv_output_mha_input   );
+        mm(qkv_projection_app, mm_qkv_input,  attn_qkv_weight[layer_idx], mm_qkv_output_mha_input   );
         if (host_v1) mm_qkv_output_mha_input.sync_from_device();
         else mm_qkv_output_mha_input.sync_range_from_device_exact(0, valid_bytes * 3 * H);
         DEBUG_BLOCK(1,
@@ -916,7 +936,7 @@ std::vector<std::vector<bf16>> Qwen3_5VLImageEncoder::encode( void* image_payloa
             mha_qkv_output_mm_o_input.sync_to_device();
             o_proj_weight[layer_idx].sync_to_device();
         }
-        o_projection_app( mha_qkv_output_mm_o_input,  o_proj_weight[layer_idx], mm_o_output_fc1_proj_input   );
+        mm(o_projection_app, mha_qkv_output_mm_o_input,  o_proj_weight[layer_idx], mm_o_output_fc1_proj_input   );
         if (host_v1) mm_o_output_fc1_proj_input.sync_from_device();
         else mm_o_output_fc1_proj_input.sync_range_from_device_exact(0, valid_bytes * H);
 
@@ -1014,7 +1034,7 @@ std::vector<std::vector<bf16>> Qwen3_5VLImageEncoder::encode( void* image_payloa
         } else {
             mm_o_output_fc1_proj_input.sync_range_to_device_exact(0, valid_bytes * H);
         }
-        mlp_fc1_app( mm_o_output_fc1_proj_input,  mlp_fc1_weight[layer_idx],   mm_fc1_output_fc2_input );
+        mm(mlp_fc1_app, mm_o_output_fc1_proj_input,  mlp_fc1_weight[layer_idx],   mm_fc1_output_fc2_input );
         // mm_fc1_output_fc2_input.sync_from_device();
         auto time_end_fc1 = std::chrono::high_resolution_clock::now();
         #ifdef DEBUG_PRINT_ENCODE_TIME_DETAIL
@@ -1055,7 +1075,7 @@ std::vector<std::vector<bf16>> Qwen3_5VLImageEncoder::encode( void* image_payloa
 
         // now do the fc2
         auto time_start_mlp_fc2 = std::chrono::high_resolution_clock::now();
-        mlp_fc2_app( mm_fc1_output_fc2_input,  mlp_fc2_weight[layer_idx],   mm_fc2_output );
+        mm(mlp_fc2_app, mm_fc1_output_fc2_input,  mlp_fc2_weight[layer_idx],   mm_fc2_output );
         if (host_v1) mm_fc2_output.sync_from_device();
         else mm_fc2_output.sync_range_from_device_exact(0, valid_bytes * H);
 
@@ -1166,11 +1186,11 @@ std::vector<std::vector<bf16>> Qwen3_5VLImageEncoder::encode( void* image_payloa
     } else {
         merger_fc1_input.sync_range_to_device_exact(0, (size_t)merger_seq_len * Padded_QWEN3_5_MERGER_HIDDEN_SIZE * sizeof(bf16));
     }
-    merger_fc1_app( merger_fc1_input,  merger_fc1_weight,   merger_fc1_output_fc2_input );
+    mm(merger_fc1_app, merger_fc1_input,  merger_fc1_weight,   merger_fc1_output_fc2_input );
 
     //fc2
 
-    merger_fc2_app( merger_fc1_output_fc2_input,  merger_fc2_weight,   merger_fc2_output );
+    mm(merger_fc2_app, merger_fc1_output_fc2_input,  merger_fc2_weight,   merger_fc2_output );
     if (host_v1) merger_fc2_output.sync_from_device();
     else merger_fc2_output.sync_range_from_device_exact(0, (size_t)merger_seq_len * Padded_QWEN3_5_VISION_OUT_HIDDEN_SIZE * sizeof(bf16));
     #ifdef DEBUG_PRINT_ENCODE_TIME_DETAIL

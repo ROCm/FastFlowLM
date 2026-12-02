@@ -6,6 +6,7 @@
 #include "inkling2_host.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -31,6 +32,7 @@
 #include <omp.h>
 #endif
 
+#include "inkling2_pool.hpp"
 #include "inkling2_q4nx_file.hpp"
 #include "nlohmann/json.hpp"
 #include "tensor_utils/mapped_file.hpp"
@@ -441,8 +443,8 @@ struct mm_job {
     int ldy;
 };
 
-/// \brief all jobs in one parallel region, one work item per 32-row block
-void qmm(const std::vector<mm_job>& jobs) {
+/// \brief all jobs in one parallel region, one work item per 32-row block (on the pool if given, else on the OpenMP team)
+void qmm(const std::vector<mm_job>& jobs, inkling2_pool::pool* pool = nullptr) {
     std::vector<std::pair<int, int>> work;
     int kmax = 0;   // the widest job that needs a dequantized tile
     // NPU-order blocks, few tokens (decode, short prompts): straight from the blocks, no tile
@@ -453,27 +455,32 @@ void qmm(const std::vector<mm_job>& jobs) {
         for (int rb = 0; rb < jobs[j].w.row_blocks(); rb++) work.emplace_back(j, rb);
     }
     if (work.empty()) return;
-    #pragma omp parallel
-    {
-        // each thread's tile lives as long as the thread: a fresh one per call (up to 384 KB, zero-filled, a
-        // decode step makes hundreds of calls) costs page faults and a heap lock on Windows
-        static thread_local std::vector<float> tile;
-        if (tile.size() < (size_t)kmax * QROWS) tile.resize((size_t)kmax * QROWS);
-        #pragma omp for schedule(dynamic)
-        for (int i = 0; i < (int)work.size(); i++) {
-            const mm_job& jb = jobs[work[i].first];
-            const int rb = work[i].second;
-            if (direct(jb)) {
-                mm_npu(jb.y, jb.ldy, jb.w, rb, jb.x, jb.ldx, jb.T);
-                continue;
-            }
-            for (int cb = 0; cb < jb.w.col_blocks(); cb++)
-                if (jb.w.grouped && jb.w.fmt == qfmt::q4k)
-                    decode_block_npu(tile.data() + (size_t)cb * QCOLS * QROWS, jb.w.block(rb, cb));
-                else
-                    decode_block(tile.data() + (size_t)cb * QCOLS * QROWS, jb.w.block(rb, cb), jb.w.fmt);
-            mm_tile(jb.y + (size_t)rb * QROWS, jb.ldy, tile.data(), jb.w.K, jb.x, jb.ldx, jb.T);
+    // each thread's tile lives as long as the thread: a fresh one per call (up to 384 KB, zero-filled, a
+    // decode step makes hundreds of calls) costs page faults and a heap lock on Windows
+    static thread_local std::vector<float> tile;
+    auto item = [&](int64_t i) {
+        const mm_job& jb = jobs[work[i].first];
+        const int rb = work[i].second;
+        if (direct(jb)) {
+            mm_npu(jb.y, jb.ldy, jb.w, rb, jb.x, jb.ldx, jb.T);
+            return;
         }
+        for (int cb = 0; cb < jb.w.col_blocks(); cb++)
+            if (jb.w.grouped && jb.w.fmt == qfmt::q4k)
+                decode_block_npu(tile.data() + (size_t)cb * QCOLS * QROWS, jb.w.block(rb, cb));
+            else
+                decode_block(tile.data() + (size_t)cb * QCOLS * QROWS, jb.w.block(rb, cb), jb.w.fmt);
+        mm_tile(jb.y + (size_t)rb * QROWS, jb.ldy, tile.data(), jb.w.K, jb.x, jb.ldx, jb.T);
+    };
+    std::atomic<int64_t> next{0};
+    auto all = [&](const inkling2_pool::team& tm) {
+        if (tile.size() < (size_t)kmax * QROWS) tile.resize((size_t)kmax * QROWS);
+        tm.for_dynamic((int64_t)work.size(), next, item);
+    };
+    if (pool) pool->run(all);
+    else {
+        #pragma omp parallel
+        all(inkling2_pool::team{omp_get_thread_num(), omp_get_num_threads(), nullptr});
     }
 }
 
@@ -543,6 +550,7 @@ struct model::state {
     size_t row(int slot, int p) const { return (size_t)(is_global(slot_layer(slot)) ? p : p % SWA_RING) * KVD; }
     float* conv_state(int slot) { return conv.data() + (size_t)slot * (NCONV - 1) * CONV_CH; }
     mm_offload* offload = nullptr;   // the prompt matmuls elsewhere (not owned)
+    tap_sink* taps = nullptr;        // the drafter's taps (not owned)
 };
 
 // =============================================================================
@@ -623,11 +631,10 @@ inline __m256i to_bf16x16(__m512 v) { return (__m256i)_mm512_cvtneps_pbh(v); }
 
 /// \brief y[t * ldy + n] = x[t * ldx ..] . w[n * ldw ..] over K (a multiple of 32), bf16 x and w, fp32 sums
 ///        (vdpbf16ps); tiles of 4 tokens x 4 rows as gemm_nt
-void gemm_nt_bf16(float* y, int ldy, const u16* x, int ldx, const u16* w, int ldw, int T, int N, int K) {
-    constexpr int TB = 4, NB = 4;
-    const int tb = (T + TB - 1) / TB, nb = (N + NB - 1) / NB;
-    #pragma omp parallel for schedule(static) if (T >= 16)   // flat, as gemm_nt
-    for (int64_t ib = 0; ib < (int64_t)tb * nb; ib++) {
+constexpr int GB_TB = 4, GB_NB = 4;
+inline void gemm_nt_bf16_tile(float* y, int ldy, const u16* x, int ldx, const u16* w, int ldw, int T, int N, int K, int64_t ib, int nb) {
+    constexpr int TB = GB_TB, NB = GB_NB;
+    {
         const int t0 = (int)(ib / nb) * TB, n0 = (int)(ib % nb) * NB;
         const u16* xp[TB];
         const u16* wp[NB];
@@ -646,6 +653,18 @@ void gemm_nt_bf16(float* y, int ldy, const u16* x, int ldx, const u16* w, int ld
         for (int i = 0; i < TB && t0 + i < T; i++)
             for (int j = 0; j < NB && n0 + j < N; j++) y[(size_t)(t0 + i) * ldy + n0 + j] = _mm512_reduce_add_ps(acc[i][j]);
     }
+}
+
+void gemm_nt_bf16(float* y, int ldy, const u16* x, int ldx, const u16* w, int ldw, int T, int N, int K) {
+    const int tb = (T + GB_TB - 1) / GB_TB, nb = (N + GB_NB - 1) / GB_NB;
+    #pragma omp parallel for schedule(static) if (T >= 16)   // flat, as gemm_nt
+    for (int64_t ib = 0; ib < (int64_t)tb * nb; ib++) gemm_nt_bf16_tile(y, ldy, x, ldx, w, ldw, T, N, K, ib, nb);
+}
+
+/// \brief gemm_nt_bf16 on the calling thread only (no OpenMP region: callable from the verify pool's threads)
+void gemm_nt_bf16_serial(float* y, int ldy, const u16* x, int ldx, const u16* w, int ldw, int T, int N, int K) {
+    const int tb = (T + GB_TB - 1) / GB_TB, nb = (N + GB_NB - 1) / GB_NB;
+    for (int64_t ib = 0; ib < (int64_t)tb * nb; ib++) gemm_nt_bf16_tile(y, ldy, x, ldx, w, ldw, T, N, K, ib, nb);
 }
 
 /// \brief loop controller: cur - tanh(forget g) * cur + tanh(gain g) * msg, g = down [rms(cur); rms(msg)]
@@ -1369,11 +1388,138 @@ void control_norm(const float* x, const float* m, const loop_ctrl& c, const floa
     rms_norm(out, y->data(), g, D);
 }
 
+void control_norm_rows(const ctrl_rows* jobs, int nj, int T, const std::function<void(const inkling2_pool::team&)>& tail) {
+    // control()'s steps with the same per-element arithmetic (bit-identical to control_norm per row), the team split
+    // over rank blocks / column blocks instead of rows: each controller's weights are read once for all T rows
+    constexpr int TB = ctrl_rows::TB;
+    static thread_local std::vector<u16> xm, gb;
+    static thread_local std::vector<float> gf, yy;
+    xm.resize((size_t)nj * TB * 2 * D);
+    gb.resize((size_t)nj * TB * RANK);
+    gf.resize((size_t)nj * TB * RANK);
+    yy.resize((size_t)nj * TB * D);
+    const ctrl_bf16* W[ctrl_rows::NJ];
+    for (int j = 0; j < nj; j++) W[j] = &ctrl_weights(*jobs[j].c);
+    u16* const xmp = xm.data();
+    u16* const gbp = gb.data();
+    float* const gfp = gf.data();
+    float* const yyp = yy.data();
+    // the steps, each over a flat index (j major), all on one team with a barrier between steps
+    auto norm_x = [&](int64_t q) {
+        const int j = (int)(q / T), k = (int)(q % T);
+        const float* x = jobs[j].x[k];
+        const float* m = jobs[j].m[k];
+        const __m512 ix = _mm512_set1_ps(1.0f / std::sqrt(dot(x, x, D) / D + EPS));
+        const __m512 im = _mm512_set1_ps(1.0f / std::sqrt(dot(m, m, D) / D + EPS));
+        u16* row = xmp + ((size_t)j * TB + k) * 2 * D;
+        for (int i = 0; i < D; i += 16) {
+            _mm256_storeu_si256((__m256i*)(row + i), to_bf16x16(_mm512_mul_ps(ix, _mm512_loadu_ps(x + i))));
+            _mm256_storeu_si256((__m256i*)(row + D + i), to_bf16x16(_mm512_mul_ps(im, _mm512_loadu_ps(m + i))));
+        }
+    };
+    auto down = [&](int64_t q) {
+        const int j = (int)(q / (RANK / 4)), nb = (int)(q % (RANK / 4));
+        gemm_nt_bf16_serial(gfp + (size_t)j * TB * RANK + nb * 4, RANK, xmp + (size_t)j * TB * 2 * D, 2 * D,
+                            W[j]->down.data() + (size_t)nb * 4 * 2 * D, 2 * D, T, 4, 2 * D);
+    };
+    auto to_bf = [&](int64_t q) {
+        const int j = (int)(q / (T * RANK)), i = (int)(q % (T * RANK));
+        gbp[(size_t)j * TB * RANK + i] = f2bf(gfp[(size_t)j * TB * RANK + i]);
+    };
+    auto up = [&](int64_t q) {
+        const int j = (int)(q / (D / 16)), i = (int)(q % (D / 16)) * 16;
+        const uint32_t* gp = reinterpret_cast<const uint32_t*>(gbp + (size_t)j * TB * RANK);   // rank pairs
+        __m512 f[TB], a[TB];
+        for (int k = 0; k < TB; k++) f[k] = a[k] = _mm512_setzero_ps();
+        auto tile = [&](auto n) {
+            for (int r = 0; r < RANK / 2; r++) {
+                const __m512bh fv = (__m512bh)_mm512_loadu_si512(W[j]->f.data() + ((size_t)r * D + i) * 2);
+                const __m512bh av = (__m512bh)_mm512_loadu_si512(W[j]->a.data() + ((size_t)r * D + i) * 2);
+                for (int k = 0; k < (int)n; k++) {
+                    const __m512bh gr = (__m512bh)_mm512_set1_epi32((int)gp[(size_t)k * RANK / 2 + r]);
+                    f[k] = _mm512_dpbf16_ps(f[k], gr, fv);
+                    a[k] = _mm512_dpbf16_ps(a[k], gr, av);
+                }
+            }
+        };
+        if (T == TB) tile(std::integral_constant<int, TB>());
+        else tile(T);
+        for (int k = 0; k < T; k++) {
+            const __m512 xv = _mm512_loadu_ps(jobs[j].x[k] + i);
+            _mm512_storeu_ps(yyp + ((size_t)j * TB + k) * D + i,
+                             _mm512_fmadd_ps(tanh16(a[k]), _mm512_loadu_ps(jobs[j].m[k] + i), _mm512_fnmadd_ps(tanh16(f[k]), xv, xv)));
+        }
+    };
+    auto norm_y = [&](int64_t q) {
+        const int j = (int)(q / T), k = (int)(q % T);
+        rms_norm(jobs[j].y[k], yyp + ((size_t)j * TB + k) * D, jobs[j].g, D);
+    };
+    const int64_t n1 = (int64_t)nj * T, n2 = (int64_t)nj * (RANK / 4), n3 = (int64_t)nj * T * RANK, n4 = (int64_t)nj * (D / 16);
+    inkling2_pool::region([&](const inkling2_pool::team& tm) {
+        tm.for_static(n1, norm_x);
+        tm.barrier();
+        tm.for_static(n2, down);
+        tm.barrier();
+        tm.for_static(n3, to_bf);
+        tm.barrier();
+        tm.for_static(n4, up);
+        tm.barrier();
+        tm.for_static(n1, norm_y);
+        if (tail) {
+            tm.barrier();
+            tail(tm);
+        }
+    });
+}
+
+void expert_rows(const layer_weights& L, int n, const int* expert, const int* count, const float* x, float* z) {
+    // per-thread scratch kept across calls: the verify calls this once per layer visit
+    static thread_local std::vector<int> start;
+    static thread_local std::vector<mm_job> jobs;
+    int M = 0;
+    start.assign((size_t)n + 1, 0);
+    for (int i = 0; i < n; i++) start[i + 1] = M += count[i];
+    if (M == 0) return;
+    static thread_local std::vector<float> GU, A;
+    if (GU.size() < (size_t)M * 2 * FF) GU.resize((size_t)M * 2 * FF);
+    if (A.size() < (size_t)M * FF_PAD) A.resize((size_t)M * FF_PAD, 0.0f);   // pad columns stay 0
+    const int rbe = D / QROWS;
+    jobs.clear();
+    for (int i = 0; i < n; i++)
+        if (count[i]) jobs.push_back({L.gate_up.rows(expert[i] * rbe, 2 * FF), x + (size_t)start[i] * D, D, count[i], GU.data() + (size_t)start[i] * 2 * FF, 2 * FF});
+    inkling2_pool::pool* const pool = inkling2_pool::get();   // the verify's pool (null: the OpenMP team)
+    qmm(jobs, pool);
+    float* const gup = GU.data();   // the buffers are this thread's (thread_local): the team gets the pointers
+    float* const ap = A.data();
+    auto act_row = [&](int64_t r) {
+        const float* gu = gup + (size_t)r * 2 * FF;
+        float* a = ap + (size_t)r * FF_PAD;
+        for (int i = 0; i < FF; i += 16) _mm512_storeu_ps(a + i, situ16(_mm512_loadu_ps(gu + i), _mm512_loadu_ps(gu + FF + i)));
+    };
+    inkling2_pool::for_static(M, act_row);
+    jobs.clear();
+    for (int i = 0; i < n; i++)
+        if (count[i]) jobs.push_back({L.down.rows(expert[i] * rbe, D), A.data() + (size_t)start[i] * FF_PAD, FF_PAD, count[i], z + (size_t)start[i] * D, D});
+    qmm(jobs, pool);
+}
+
 void lm_head(const weights& w, const float* x, float* logits) {
     std::vector<float> full(VOCAB_PAD);
     qmm({{w.lm_head, x, D, 1, full.data(), VOCAB_PAD}});
     #pragma omp parallel for schedule(static)
     for (int i = 0; i < VOCAB; i++) logits[i] = SOFTCAP * std::tanh(full[i] / SOFTCAP);
+}
+
+void lm_head_raw(const weights& w, const float* x, int T, float* logits) {
+    std::vector<float> full((size_t)T * VOCAB_PAD);
+    qmm({{w.lm_head, x, D, T, full.data(), VOCAB_PAD}});
+    for (int t = 0; t < T; t++) std::memcpy(logits + (size_t)t * VOCAB, full.data() + (size_t)t * VOCAB_PAD, VOCAB * sizeof(float));
+}
+
+void embed_token(const weights& w, int id, float* out) {
+    float e[D];
+    bf16_to_f32(e, w.embed + (size_t)id * D, D);
+    rms_norm(out, e, w.embed_norm, D);
 }
 
 // =============================================================================
@@ -1471,6 +1617,11 @@ void model::reset() {
 }
 
 void model::set_position(int pos) { s_->pos = pos; }
+
+size_t model::conv_floats() const { return s_->conv.size(); }
+void model::save_conv(float* dst) const { memcpy(dst, s_->conv.data(), s_->conv.size() * sizeof(float)); }
+void model::load_conv(const float* src) { memcpy(s_->conv.data(), src, s_->conv.size() * sizeof(float)); }
+void model::set_tap_sink(tap_sink* t) { s_->taps = t; }
 
 size_t model::fixed_bytes() {
     return (size_t)NSLOT * (NCONV - 1) * CONV_CH * sizeof(float) + (size_t)(NSLOT - NGLOBAL) * (SWA - 1) * 2 * KVD * sizeof(u16);
@@ -1611,8 +1762,18 @@ void model::step(const int* ids, int T, float* logits, const u16* image_rows, in
         for (int c = 0; c < D; c++) dst[c] = bf2f(src[c]);
     }
 
+    // the drafter's taps: the state a layer VISIT reads (visit v of the 48 layer applications)
+    tap_sink* taps = s.taps && s.taps->on() ? s.taps : nullptr;
+    if (taps) taps->begin(p0);
+    auto tap = [&](int ti, const act& x) {
+        for (int t = 0; t < T; t++) memcpy(taps->row(p0 + t) + (size_t)ti * D, x->data() + (size_t)t * D, D * sizeof(float));
+    };
+
     std::vector<act> blocks;
-    for (int il = 0; il < CORE0; il++) cur = layer(w.layer[il], il, il, il, s, p0, T, cur, blocks, nullptr);
+    for (int il = 0; il < CORE0; il++) {
+        if (taps && il == TAP_VISIT[0]) tap(0, cur);
+        cur = layer(w.layer[il], il, il, il, s, p0, T, cur, blocks, nullptr);
+    }
 
     // every pass starts from the prelude output; passes 2.. get messages from the previous pass's
     // core blocks (after its first) and its output
@@ -1635,6 +1796,11 @@ void model::step(const int* ids, int T, float* logits, const u16* image_rows, in
             if (pass > 0) msgs = next_msgs ? next_msgs : mix(bank, bank_out, L.msg_query, 4, T);
             next_msgs = nullptr;
             prof_lap(tp, P_X_MSGMIX);
+            if (taps) {
+                const int visit = CORE0 + pass * (CORE1 - CORE0) + (ip - CORE0);
+                for (int ti = 1; ti < NTAP - 1; ti++)
+                    if (visit == TAP_VISIT[ti]) tap(ti, cur);
+            }
             if (pass > 0 && ip + 1 < CORE1 && s.offload)
                 s.offload->idle = [&, ip] { next_msgs = mix(bank, bank_out, w.layer[ip + 1].msg_query, 4, T); };
             cur = layer(L, ip, ip, layer_slot(ip, pass), s, p0, T, cur, blocks, msgs ? msgs->data() : nullptr);
@@ -1643,6 +1809,16 @@ void model::step(const int* ids, int T, float* logits, const u16* image_rows, in
     }
     for (int il = CORE1; il < NL; il++) cur = layer(w.layer[il], il, il, il, s, p0, T, cur, blocks, nullptr);
     s.pos += T;
+    if (taps) {
+        // visit 48: the final mix and norm of every position
+        act xa = mix(blocks, cur, w.final_query, 1, T);
+        for (int t = 0; t < T; t++) {
+            float* r = xa->data() + (size_t)t * D;
+            rms_norm(r, r, w.norm, D);
+            memcpy(taps->row(p0 + t) + (size_t)(NTAP - 1) * D, r, D * sizeof(float));
+        }
+        taps->end(s.pos);
+    }
 
     if (!logits) return;
     auto tp = std::chrono::steady_clock::now();
