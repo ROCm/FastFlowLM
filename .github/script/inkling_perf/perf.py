@@ -118,8 +118,16 @@ def session(flm, out, name, ctx, cases, reps, env, arm=None):
                   ready_timeout=900, request_timeout=3600)
     s.start()
     res = {}
+    # the engine's AL line is accepted / cycles over the server's life; with INKLING2_V8_TIME every cycle prints a
+    # "v8 time" line, so the per-request AL is the difference of the running accepted count over this request's cycles
+    acc, cyc = 0.0, 0
     try:
+        at = s.log_path.stat().st_size
         post(s.port, {"messages": U("Hi."), "max_tokens": 1, "temperature": 0})
+        time.sleep(0.5)
+        txt = log_lines(s.log_path, at)
+        cyc, a = len(V8.findall(txt)), AL.findall(txt)
+        acc = float(a[-1][0]) * cyc if a else 0.0
         for c in cases:
             kind, msgs, extra, new, _ = CASES[c]
             for r in range(reps):
@@ -142,6 +150,15 @@ def session(flm, out, name, ctx, cases, reps, env, arm=None):
                        "finish": o["choices"][0].get("finish_reason"),
                        "chars": len((m.get("reasoning_content") or "") + (m.get("content") or "")),
                        "v8": v8_split(txt) if env.get("INKLING2_V8_TIME") else None}
+                n = len(V8.findall(txt))
+                if a and n:
+                    tot = float(a[-1][0]) * (cyc + n)
+                    al = (tot - acc) / n
+                    rec.update(al_server=rec["al"], hit_server=rec["hit"], cycles=n, al=round(al, 2),
+                               hit=round(rec["hit"] * al / rec["al"], 1) if rec["al"] else rec["hit"])
+                    acc, cyc = tot, cyc + n
+                elif a and (cyc or res):
+                    rec["al_cumulative"] = True  # not the server's first request and no per-cycle lines: AL is the mix's
                 if rec["al"] is not None and rec["tps"] > 0:
                     rec["cycle_ms"] = round(1000 * (rec["al"] + 1) / rec["tps"], 1)
                 res.setdefault(c, []).append(rec)
