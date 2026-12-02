@@ -322,8 +322,9 @@ static bool sanity_check_npu_stack(bool quiet, bool json_output = false) {
     };
     validation_json["platform"] = "linux";
     // The same generation the catalog was filtered for in main().
+    auto device_gen = utils::get_device();
     validation_json["npu_platform"] =
-        std::string(utils::platform_id(utils::get_device()));
+        std::string(utils::platform_id(device_gen));
     // Check kernel version
     struct utsname u_name;
     if (uname(&u_name) != 0) {
@@ -421,7 +422,7 @@ static bool sanity_check_npu_stack(bool quiet, bool json_output = false) {
         get_info.buffer = (unsigned long)&query_aie_metadata;
         if (ioctl(fd, DRM_IOCTL_AMDXDNA_GET_INFO, &get_info) == 0) {
             device_entry["cols"] = query_aie_metadata.cols;
-            if (query_aie_metadata.cols < 8) {
+            if ((device_gen == utils::npu_platform::aie2p) && (query_aie_metadata.cols < 8)) {
                 enough_cols = false;
                 if (print_human) {
                     header_print_r("ERROR", "NPU " + dev_name + " does not have enough columns (" << query_aie_metadata.cols << " < 8)");
