@@ -1,0 +1,158 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+
+# inkling-2-dflash2:mini decode speed on Strix Point (FLM#1176: HX 370 reported 0.91-0.93x, Strix Halo has 1.09-2.7x).
+# Branch perf/inkling-2-dflash2-strix only, never merged. Push to the branch to run.
+#
+# The runners carry no CPU label, so the workflow fans out JOBS jobs on the Linux NPU sweep runners and each one checks
+# its CPU: on a WANT class (point = Ryzen AI 9 HX 370/375/365, halo = Ryzen AI MAX 385/390/395) and a runner name
+# matching RUNNERS it runs .github/script/inkling_perf/perf.py, elsewhere it stops at once ("skipped"). Jobs that land
+# on the same machine one after another measure it twice (a repeatability check). The package is the Linux portable
+# of main's latest green Build and Test run unless PKG_RUN names one. The report job merges every machine's summary.
+
+name: inkling-2-dflash2 Strix perf (temporary)
+
+on:
+  push:
+    branches: [perf/inkling-2-dflash2-strix]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: inkling2-dflash2-strix-perf
+  cancel-in-progress: false
+
+env:
+  PKG_RUN: ""                                   # Build and Test run id; "" = main's latest successful run
+  PKG_ARTIFACT: models-from-source-portable     # the Linux XRT portable package of that run
+  WANT: point,halo                              # CPU classes that run the bench (point, halo, krackan, other)
+  RUNNERS: ""                                   # extended regex on the runner name; "" = any
+  JOBS: "11"                                    # jobs fanned out over the sweep runners (11 Linux ones, 2026-12)
+  CASES: code0,code1,math0,math3,chat0,chat1,json0,prose,doc4k,doc8k,doc21k
+  V8_CASES: chat1,code0                         # INKLING2_V8_TIME sessions (per-verify split)
+  OMP_ARMS: default,8,24                        # OMP_NUM_THREADS per v8 session ("default" = one per core)
+  REPS: "1"
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run: ${{ steps.r.outputs.run }}
+      jobs: ${{ steps.r.outputs.jobs }}
+    steps:
+      - id: r
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          run="${PKG_RUN}"
+          if [ -z "$run" ]; then
+            run=$(gh run list -R "$GITHUB_REPOSITORY" --workflow build-and-test.yml --branch main --status success \
+                    -L 1 --json databaseId --jq '.[0].databaseId')
+          fi
+          gh run view "$run" -R "$GITHUB_REPOSITORY" --json headSha,headBranch,createdAt,url
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" --jq '.artifacts[].name' | grep -qx "$PKG_ARTIFACT" \
+            || { echo "run $run has no artifact $PKG_ARTIFACT"; exit 1; }
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "jobs=$(python3 -c "import json; print(json.dumps(list(range(1, int('${JOBS}') + 1))))")" >> "$GITHUB_OUTPUT"
+
+  perf:
+    name: Perf ${{ matrix.attempt }}
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix:
+        attempt: ${{ fromJSON(needs.resolve.outputs.jobs) }}
+    runs-on: [self-hosted, linux, x64, npu, sweep]
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Pick
+        id: pick
+        shell: bash
+        run: |
+          cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ *//')
+          case "$cpu" in
+            *"Ryzen AI MAX"*|*"Ryzen AI Max"*) cls=halo ;;
+            *"Ryzen AI 9 HX"*3[67][05]*|*"Ryzen AI 9 365"*) cls=point ;;
+            *"Ryzen AI 7 350"*|*"Ryzen AI 5 340"*) cls=krackan ;;
+            *) cls=other ;;
+          esac
+          go=false
+          if [[ ",${WANT}," == *",${cls},"* ]] && { [ -z "${RUNNERS}" ] || [[ "$RUNNER_NAME" =~ ${RUNNERS} ]]; }; then go=true; fi
+          echo "runner $RUNNER_NAME: $cpu -> $cls, run: $go"
+          echo "go=$go" >> "$GITHUB_OUTPUT"
+          echo "cls=$cls" >> "$GITHUB_OUTPUT"
+          [ "$go" = true ] || echo "### Perf ${{ matrix.attempt }}: skipped on $RUNNER_NAME ($cpu, $cls)" >> "$GITHUB_STEP_SUMMARY"
+      # The runner workspace is shared with other workflows: clear old packages so this run's is the only one.
+      - name: Clean workspace
+        if: steps.pick.outputs.go == 'true'
+        shell: bash
+        run: rm -rf pkg new perf-out
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.pick.outputs.go == 'true'
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/script
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.pick.outputs.go == 'true'
+        with:
+          name: ${{ env.PKG_ARTIFACT }}
+          run-id: ${{ needs.resolve.outputs.run }}
+          github-token: ${{ github.token }}
+          path: pkg
+      - name: Perf
+        if: steps.pick.outputs.go == 'true'
+        shell: bash
+        run: |
+          set -uo pipefail
+          [ "$(ls pkg/*_linux.tar.gz | wc -l)" = 1 ] || { echo "expected one package"; ls pkg; exit 1; }
+          mkdir -p new && tar xzf pkg/*_linux.tar.gz -C new && echo "package $(ls pkg) from run ${{ needs.resolve.outputs.run }}"
+          export FLM_MODEL_PATH="${FLM_MODEL_PATH:-/scratch}"
+          pgrep -a -x 'flm|flm-real' && echo "WARNING: other flm processes" || true
+          python3 .github/script/inkling_perf/perf.py --flm new --out perf-out --cases "$CASES" --v8-cases "$V8_CASES" \
+            --omp-arms "$OMP_ARMS" --reps "$REPS" 2>&1 | tee perf-out.log
+          rc=${PIPESTATUS[0]}
+          mkdir -p perf-out && mv perf-out.log perf-out/
+          echo "${{ steps.pick.outputs.cls }} $RUNNER_NAME" > perf-out/machine.txt
+          exit $rc
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.pick.outputs.go == 'true'
+        with:
+          name: inkling2-strix-perf-${{ matrix.attempt }}
+          path: perf-out
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Clear stale flm
+        if: always() && steps.pick.outputs.go == 'true'
+        shell: bash
+        run: |
+          for p in $(pgrep -x 'flm|flm-real'); do
+            case "$(readlink -f /proc/$p/exe 2>/dev/null)" in "$GITHUB_WORKSPACE"/*) kill -9 "$p" ;; esac
+          done
+          true
+
+  report:
+    needs: perf
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: inkling2-strix-perf-*
+          path: res
+      - name: Summary
+        run: |
+          shopt -s nullglob
+          files=(res/*/summary.md)
+          [ ${#files[@]} -gt 0 ] || { echo "no machine ran the bench (all skipped or failed)" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; }
+          for f in "${files[@]}"; do echo "<!-- $(cat "$(dirname "$f")/machine.txt" 2>/dev/null) -->"; cat "$f"; echo; done \
+            | tee -a "$GITHUB_STEP_SUMMARY"
