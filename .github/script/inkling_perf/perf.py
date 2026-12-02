@@ -255,7 +255,7 @@ def main():
     ap.add_argument("--cases", default=",".join(CASES))
     ap.add_argument("--v8-cases", default="chat1,code0")
     ap.add_argument("--omp-arms", default="default", help="comma list of OMP_NUM_THREADS values for the v8 sessions")
-    ap.add_argument("--host-arms", default="", help="semicolon list of INKLING2_V8_HOST values c,r (one server each)")
+    ap.add_argument("--host-arms", default="", help="semicolon list of INKLING2_V8_HOST values c,r[@OMP_NUM_THREADS] (one server each)")
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--skip-pull", action="store_true")
     a = ap.parse_args()
@@ -297,9 +297,12 @@ def main():
         v8c = [x for x in a.v8_cases.split(",") if x]
         for arm in [x.strip() for x in a.host_arms.split(";") if x.strip()]:
             env = {"INKLING2_V8_TIME": "1"}
-            if arm != "default":
-                env["INKLING2_V8_HOST"] = arm
-            R["sessions"].append(session(flm, out, f"v8-h{arm.replace(',', '-')}", max(CASES[c][4] for c in v8c), v8c, 1,
+            split, _, omp = arm.partition("@")   # c,r[@OMP_NUM_THREADS]: the pool's team size too
+            if split != "default":
+                env["INKLING2_V8_HOST"] = split
+            if omp:
+                env["OMP_NUM_THREADS"] = omp
+            R["sessions"].append(session(flm, out, f"v8-h{arm.replace(',', '-').replace('@', 't')}", max(CASES[c][4] for c in v8c), v8c, 1,
                                          env, arm=f"h{arm}"))
             save()
     except Exception as e:  # noqa: BLE001
