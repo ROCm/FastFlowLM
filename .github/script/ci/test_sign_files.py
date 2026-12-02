@@ -9,7 +9,7 @@ import shutil
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -131,9 +131,42 @@ class TakeSignedTest(Case):
         self.assertTrue(sf.pe_is_signed(ours))
         self.assertFalse(sf.pe_is_signed(third))
 
+    def test_unchanged_unsigned_amd_dll_fails(self):
+        # Only the listed third-party DLLs may be skipped: an AMD-built one the
+        # service skipped must not ship unsigned with just a warning.
+        ours = self.write("dist/ours.dll", pe(False))
+        engine = self.write("dist/llama_npu.dll", pe(False))
+        self.write("out/ours.dll", pe(True))
+        self.write("out/llama_npu.dll", pe(False))
+        self.assertFails(sf.take_signed, [ours, engine], self.root / "out", "dll",
+                         contains="llama_npu.dll came back unsigned and unchanged")
+        self.assertFalse(sf.pe_is_signed(ours))
+
+    def test_third_party_name_is_case_insensitive(self):
+        ours = self.write("dist/flm.exe", pe(False))
+        third = self.write("dist/LibCurl.DLL", pe(False))
+        self.write("out/flm.exe", pe(True))
+        self.write("out/LibCurl.DLL", pe(False))
+        sf.take_signed([ours, third], self.root / "out", "dll")
+        self.assertTrue(sf.pe_is_signed(ours))
+
+    def test_changed_unsigned_third_party_dll_fails(self):
+        ours = self.write("dist/flm.exe", pe(False))
+        third = self.write("dist/zlib1.dll", pe(False))
+        self.write("out/flm.exe", pe(True))
+        self.write("out/zlib1.dll", pe(False) + b"changed")
+        self.assertFails(sf.take_signed, [ours, third], self.root / "out", "dll",
+                         contains="zlib1.dll came back changed")
+
+    def test_signed_third_party_dll_is_taken(self):
+        third = self.write("dist/zlib1.dll", pe(False))
+        self.write("out/zlib1.dll", pe(True))
+        sf.take_signed([third], self.root / "out", "dll")
+        self.assertTrue(sf.pe_is_signed(third))
+
     def test_nothing_signed_fails(self):
-        a = self.write("dist/a.dll", pe(False))
-        self.write("out/a.dll", pe(False))
+        a = self.write("dist/zlib1.dll", pe(False))
+        self.write("out/zlib1.dll", pe(False))
         self.assertFails(sf.take_signed, [a], self.root / "out", "dll", contains="signed none")
 
     def test_unsigned_msi_fails_even_if_unchanged(self):
@@ -145,6 +178,24 @@ class TakeSignedTest(Case):
         a = self.write("dist/a.dll", pe(False))
         (self.root / "out").mkdir()
         self.assertFails(sf.take_signed, [a], self.root / "out", "dll", contains="did not return a.dll")
+
+
+class MaskHostTest(unittest.TestCase):
+    def masked(self, url: str, actions: str = "true") -> str:
+        out = io.StringIO()
+        with mock.patch.dict("os.environ", {"GITHUB_ACTIONS": actions}), redirect_stdout(out):
+            sf.mask_host(url)
+        return out.getvalue()
+
+    def test_masks_host_and_port(self):
+        lines = sorted(self.masked("https://sign.example.com:8443/api/v3").splitlines())
+        self.assertEqual(lines, ["::add-mask::sign.example.com", "::add-mask::sign.example.com:8443"])
+
+    def test_masks_host_once(self):
+        self.assertEqual(self.masked("https://sign.example.com/api/v3"), "::add-mask::sign.example.com\n")
+
+    def test_outside_actions_prints_nothing(self):
+        self.assertEqual(self.masked("https://sign.example.com/api/v3", actions=""), "")
 
 
 class MainTest(Case):
@@ -166,7 +217,7 @@ class MainTest(Case):
             return {"workflow_runs": [
                 {"id": 1, "display_title": "Signing /elsewhere", "status": "completed"},
                 {"id": 2, "display_title": f"Signing {folder}", "status": "completed",
-                 "conclusion": conclusion, "html_url": "u"},
+                 "conclusion": conclusion, "html_url": "https://h/o/r/actions/runs/2"},
             ]}
 
         self.write("dist/a.dll", pe(False))
@@ -175,24 +226,29 @@ class MainTest(Case):
         argv = ["--kind", "dll", "--path", str(self.root / "dist"), "--api-url", "https://h/api/v3",
                 "--repository", "o/r", "--workflow", "signing_ci.yml", "--ref", "main",
                 "--staging-root", str(staging)]
-        with mock.patch.dict("os.environ", {"SIGNING_TOKEN": "t"}), \
+        out = io.StringIO()
+        with mock.patch.dict("os.environ", {"SIGNING_TOKEN": "t", "GITHUB_ACTIONS": "true"}), \
                 mock.patch.object(sf.Api, "call", fake_call), \
-                redirect_stderr(io.StringIO()):
+                redirect_stderr(io.StringIO()), redirect_stdout(out):
             try:
                 result = sf.main(argv)
             except SystemExit as e:
                 result = e.code
-        return result, staging
+        return result, staging, out.getvalue()
 
     def test_signs_in_place_and_cleans_up(self):
-        result, staging = self.run_main("success")
+        result, staging, out = self.run_main("success")
         self.assertEqual(result, 0)
+        # The host is masked first, and the run is named by number, not URL.
+        self.assertTrue(out.startswith("::add-mask::h\n"), out)
+        self.assertNotIn("https://", out)
+        self.assertIn("signing run 2 succeeded", out)
         self.assertTrue(sf.pe_is_signed(self.root / "dist/a.dll"))
         self.assertTrue(sf.pe_is_signed(self.root / "dist/flm.exe"))
         self.assertEqual(list(staging.iterdir()), [])
 
     def test_failed_run_leaves_input_unsigned(self):
-        result, staging = self.run_main("failure")
+        result, staging, _ = self.run_main("failure")
         self.assertEqual(result, 1)
         self.assertFalse(sf.pe_is_signed(self.root / "dist/a.dll"))
         self.assertEqual(list(staging.iterdir()), [])
