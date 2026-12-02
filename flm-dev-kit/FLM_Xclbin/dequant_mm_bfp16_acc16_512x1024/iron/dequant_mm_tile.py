@@ -1,0 +1,291 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+
+import numpy as np
+from aie.ir import IntegerAttr, IntegerType
+
+from aie.dialects.aie import *
+from aie.dialects.aiex import *
+try:  # mlir-aie as pinned by CI
+    from aie.helpers.dialects.ext.scf import _for as range_
+except ImportError:  # newer mlir-aie moved it
+    from aie.helpers.dialects.scf import _for as range_
+from utils import core_link_kwargs, dma_bd_compat, mlir_context, tile_with_location, lock_acquire, lock_release
+
+# Core data memory, identical on both tiles of a pair (bytes; the stack is the first 2 KB, ~1.6 KB used).
+# The memory is 4 logical banks of 16 KB (pairs of interleaved 8 KB single-port banks, round-robin arbitration
+# per bank). The w stream of the MAC loop is the critical path, so w (and the second table) takes the top of
+# banks 2 / 3 alone, while x, qw, the RTPs and the stack share bank 0; y_acc (read and written once per 128
+# MMULs) fills the space between.
+TAB_A_ADDR = 2048        # dequant tables of one group, bf16 [8][64] = 1 KB
+X0_ADDR = 3072           # one m8 x 256 k chunk of bfp16 tiles = 2304 B
+K_DIV_K_ADDR = 5376      # RTPs, written by the host sequence
+RTP_ACT_ADDR = 5440      # -> 5504
+QW_ADDR = 5504           # one Q4_K block = 4736 B -> 10240
+X1_ADDR = 10240          # -> 12544
+Y_ACC_ADDR = 12544       # bf16 [m8 16][n8 16][64] = 32 KB -> 45312
+W_ADDR = 45312           # 4 half regions [kt 16][n8 4] of bfp16 tiles = 18432 B -> 63744
+TAB_B_ADDR = 63744       # the other table of the ping-pong pair -> 64768
+# VISION: no qw / dequant tables, bf16 x chunks (4 KB); the RTPs stay where the text build has them
+V_BTAB_ADDR = 2048       # the biases in the y_acc lane order, bf16 [16][64] = 2 KB -> 4096
+V_X0_ADDR = 5504         # one m8 x 256 k chunk of bf16 = 4096 B -> 9600
+V_X1_ADDR = 9600         # -> 13696
+V_Y_ACC_ADDR = 13696     # -> 46464
+V_W_ADDR = 46464         # 4 half regions + the 128 biases = 18688 B -> 65152
+STACK_SIZE = 2048
+
+
+def _pin_rtp(mctx, row, col, kdiv, act):
+    i32 = IntegerType.get_signless(32)
+    for name, address in (("K_div_k", kdiv), ("rtp_act", act)):
+        mctx.buffers[f"{name}_{row}_{col}"].owner.attributes["address"] = IntegerAttr.get(i32, address)
+
+
+def _pinned_buffers(mctx, ct, row, col):
+    def pinned(ty, name, address):
+        return aie.buffer(tile = ct, datatype = ty, name = f"{name}_{row}_{col}", address = address)
+    if mctx.vision:
+        y_acc = pinned(mctx.y_acc_ty, "y_acc", V_Y_ACC_ADDR)
+        w = pinned(mctx.w_ty, "w", V_W_ADDR)
+        x_0 = pinned(mctx.x_ty, "x_0", V_X0_ADDR)
+        x_1 = pinned(mctx.x_ty, "x_1", V_X1_ADDR)
+        btab = pinned(mctx.btab_ty, "btab", V_BTAB_ADDR)
+        _pin_rtp(mctx, row, col, K_DIV_K_ADDR, RTP_ACT_ADDR)
+        return y_acc, w, x_0, x_1, btab, None, None
+    y_acc = pinned(mctx.y_acc_ty, "y_acc", Y_ACC_ADDR)
+    w = pinned(mctx.w_ty, "w", W_ADDR)
+    x_0 = pinned(mctx.x_ty, "x_0", X0_ADDR)
+    x_1 = pinned(mctx.x_ty, "x_1", X1_ADDR)
+    qw = pinned(mctx.qw_ty, "qw", QW_ADDR)
+    tab_a = pinned(mctx.tab_ty, "tab_a", TAB_A_ADDR)
+    tab_b = pinned(mctx.tab_ty, "tab_b", TAB_B_ADDR)
+    _pin_rtp(mctx, row, col, K_DIV_K_ADDR, RTP_ACT_ADDR)
+    return y_acc, w, x_0, x_1, qw, tab_a, tab_b
+
+
+def _core_locks(ct, vision):
+    return dict(
+        x_prod = aie.lock(ct, lock_id = 0, init = 2),
+        x_cons = aie.lock(ct, lock_id = 1, init = 0),
+        # one Q4_K block, consumed by both cores of the pair (one credit each); vision: this core's k half of
+        # the slice's weights, released by this core once both cores have read it
+        qw_prod = aie.lock(ct, lock_id = 2, init = 1 if vision else 2),
+        qw_cons = aie.lock(ct, lock_id = 3, init = 0),
+        # the 4 output chunks of y_acc (4 m8 groups each)
+        y_prod = aie.lock(ct, lock_id = 4, init = 4),
+        y_cons = aie.lock(ct, lock_id = 5, init = 0),
+        # pair barrier, released by the neighbour core
+        sync = aie.lock(ct, lock_id = 6, init = 0),
+    )
+
+
+def _core_dma(ct, locks, y_acc, x_0, x_1, qw, mctx):
+    x_len = mctx.x_chunk_bytes
+    y_chunk = mctx.y_chunk
+
+    @aie.mem(ct)
+    def mem_body(block):
+        aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest = block[1], chain = block[3])
+
+        with block[1]:
+            lock_acquire(locks["x_prod"], 1)
+            dma_bd_compat(x_0, offset = 0, len = x_len)
+            lock_release(locks["x_cons"], 1)
+            aie.next_bd(block[2])
+
+        with block[2]:
+            lock_acquire(locks["x_prod"], 1)
+            dma_bd_compat(x_1, offset = 0, len = x_len)
+            lock_release(locks["x_cons"], 1)
+            aie.next_bd(block[1])
+
+        with block[3]:
+            aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest = block[4], chain = block[5])
+
+        with block[4]:
+            credits = 1 if mctx.vision else 2
+            lock_acquire(locks["qw_prod"], credits)
+            dma_bd_compat(qw, offset = 0, len = mctx.w_bytes if mctx.vision else mctx.qw_block_bytes)
+            lock_release(locks["qw_cons"], credits)
+            aie.next_bd(block[4])
+
+        with block[5]:
+            aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest = block[6], chain = block[10])
+
+        for c in range(4):
+            with block[6 + c]:
+                lock_acquire(locks["y_cons"], 1)
+                dma_bd_compat(y_acc, offset = c * y_chunk, len = y_chunk)
+                lock_release(locks["y_prod"], 1)
+                aie.next_bd(block[6 + (c + 1) % 4])
+
+        with block[10]:
+            aie.EndOp()
+
+
+def dequant_mm_tile(tile_e: tile_with_location, tile_o: tile_with_location, mctx: mlir_context):
+    """One row pair of a column: the even tile (below) and the odd tile (above) each hold their own y_acc,
+    x chunks and RTPs, one qw block buffer (even: blocks 0 / 2, odd: blocks 1 / 3 of a k slice) and their
+    own k half of the dequantised weights; both cores read both qw buffers and both w regions."""
+    ct_e, row_e, col_e = tile_e.tile, tile_e.row, tile_e.col
+    ct_o, row_o, col_o = tile_o.tile, tile_o.row, tile_o.col
+
+    y_acc_e, w_e, x0_e, x1_e, qw_e, ta_e, tb_e = _pinned_buffers(mctx, ct_e, row_e, col_e)
+    y_acc_o, w_o, x0_o, x1_o, qw_o, ta_o, tb_o = _pinned_buffers(mctx, ct_o, row_o, col_o)
+    kdiv_e = mctx.buffers[f"K_div_k_{row_e}_{col_e}"]
+    act_e = mctx.buffers[f"rtp_act_{row_e}_{col_e}"]
+    kdiv_o = mctx.buffers[f"K_div_k_{row_o}_{col_o}"]
+    act_o = mctx.buffers[f"rtp_act_{row_o}_{col_o}"]
+
+    locks_e = _core_locks(ct_e, mctx.vision)
+    locks_o = _core_locks(ct_o, mctx.vision)
+
+    if mctx.vision:
+        # y_acc, x chunks, btab = qw slot; the tile DMA writes the weights into w (the qw slot of _core_dma)
+        @aie.core(ct_e, stack_size = STACK_SIZE, **core_link_kwargs("dequant_mm_e.o"))
+        def core_body():
+            for _ in range_(0xFFFFFFFF):
+                mctx.dequant_mm_e(y_acc_e, x0_e, x1_e, qw_e, w_e, w_o, kdiv_e, act_e)
+
+        _core_dma(ct_e, locks_e, y_acc_e, x0_e, x1_e, w_e, mctx)
+
+        @aie.core(ct_o, stack_size = STACK_SIZE, **core_link_kwargs("dequant_mm_o.o"))
+        def core_body():
+            for _ in range_(0xFFFFFFFF):
+                mctx.dequant_mm_o(y_acc_o, x0_o, x1_o, qw_o, w_e, w_o, kdiv_o, act_o)
+
+        _core_dma(ct_o, locks_o, y_acc_o, x0_o, x1_o, w_o, mctx)
+        return
+
+    @aie.core(ct_e, stack_size = STACK_SIZE, **core_link_kwargs("dequant_mm_e.o"))
+    def core_body():
+        for _ in range_(0xFFFFFFFF):
+            mctx.dequant_mm_e(y_acc_e, x0_e, x1_e, qw_e, qw_o, w_e, w_o, kdiv_e, act_e, ta_e, tb_e)
+
+    _core_dma(ct_e, locks_e, y_acc_e, x0_e, x1_e, qw_e, mctx)
+
+    @aie.core(ct_o, stack_size = STACK_SIZE, **core_link_kwargs("dequant_mm_o.o"))
+    def core_body():
+        for _ in range_(0xFFFFFFFF):
+            mctx.dequant_mm_o(y_acc_o, x0_o, x1_o, qw_e, qw_o, w_e, w_o, kdiv_o, act_o, ta_o, tb_o)
+
+    _core_dma(ct_o, locks_o, y_acc_o, x0_o, x1_o, qw_o, mctx)
+
+
+def dequant_mm_memtile(tile: tile_with_location, mctx: mlir_context, has_x: bool):
+    """Column j: the weights of n 128 j .. 128 j + 127 for both row pairs, the y join of 4 cores of one
+    core row (512 n), and on even columns the x of one core row (broadcast to its 8 cores)."""
+    mt, mt_row, mt_col = tile.tile, tile.row, tile.col
+    m_core = mctx.m_core
+    n_core = mctx.n_core
+    y_mem_n = 4 * n_core
+    qw_slice = mctx.qw_slice_words
+    qw_block = qw_slice // 4
+
+    y_buffers = [aie.buffer(tile = mt, datatype = mctx.y_mem_ty, name = f"y_{b}_{mt_row}_{mt_col}") for b in range(2)]
+    qw_buffers = [aie.buffer(tile = mt, datatype = mctx.qw_mem_ty, name = f"qw_{b}_{mt_row}_{mt_col}") for b in range(2)]
+    if has_x:
+        x_buffers = [aie.buffer(tile = mt, datatype = mctx.x_mem_ty, name = f"x_{b}_{mt_row}_{mt_col}") for b in range(2)]
+        x_prod_lock = aie.lock(mt, lock_id = 0, init = 2)
+        x_cons_lock = aie.lock(mt, lock_id = 1, init = 0)
+
+    # y join: each core's S2MM channel takes one of the 4 producer credits of a buffer and adds one consumer
+    # credit; the output DMA waits for all 4 and gives the 4 back
+    y_prod = [aie.lock(mt, lock_id = 5, init = 4), aie.lock(mt, lock_id = 6, init = 4)]
+    y_cons = [aie.lock(mt, lock_id = 7, init = 0), aie.lock(mt, lock_id = 8, init = 0)]
+    # one k slice of the column's 4 Q4_K blocks; the even and the odd core rows each take one credit
+    qw_prod = [aie.lock(mt, lock_id = 10, init = 2), aie.lock(mt, lock_id = 12, init = 2)]
+    qw_cons = [aie.lock(mt, lock_id = 11, init = 0), aie.lock(mt, lock_id = 13, init = 0)]
+
+    # every channel runs a ping/pong pair of BDs: 3 blocks per channel (start, ping, pong), then EndOp
+    @aie.memtile_dma(mt)
+    def memtile_dma_body(block):
+        nb = 0
+
+        def ping_pong(channel_dir, channel_index, bodies):
+            nonlocal nb
+            start = nb
+            aie.dma_start(channel_dir = channel_dir, channel_index = channel_index, dest = block[start + 1], chain = block[start + 3])
+            for b in range(2):
+                with block[start + 1 + b]:
+                    bodies[b]()
+                    aie.next_bd(block[start + 1 + (b + 1) % 2])
+            nb = start + 3
+            return block[nb]
+
+        channels = []
+        if has_x:
+            def x_in(b):
+                def f():
+                    lock_acquire(x_prod_lock, 1)
+                    dma_bd_compat(x_buffers[b], offset = 0, len = mctx.x_slice_words)
+                    lock_release(x_cons_lock, 1)
+                return f
+
+            # vision: a buffer holds 16 m8 groups x [r 8][k 256] bf16 (128 words a row); each chunk goes out as
+            # [kt 32][r 8][k 8]
+            def x_out(b):
+                def f():
+                    lock_acquire(x_cons_lock, 1)
+                    if mctx.vision:
+                        dma_bd_compat(x_buffers[b], offset = 0, len = mctx.x_slice_words,
+                                      dimensions = [(m_core // 8, 8 * 128), (32, 4), (8, 128), (4, 1)])
+                    else:
+                        dma_bd_compat(x_buffers[b], offset = 0, len = mctx.x_slice_words)
+                    lock_release(x_prod_lock, 1)
+                return f
+            channels.append((aie.DMAChannelDir.S2MM, 0, [x_in(0), x_in(1)]))
+            channels.append((aie.DMAChannelDir.MM2S, 0, [x_out(0), x_out(1)]))
+
+        def y_in(c, b):
+            def f():
+                lock_acquire(y_prod[b], 1)
+                dma_bd_compat(y_buffers[b], offset = c * n_core, len = m_core * n_core,
+                              dimensions = [(m_core // 8, 8 * y_mem_n), (n_core // 8, 8), (8, y_mem_n), (8, 1)])
+                lock_release(y_cons[b], 1)
+            return f
+
+        def y_out(b):
+            def f():
+                lock_acquire(y_cons[b], 4)
+                dma_bd_compat(y_buffers[b], offset = 0, len = m_core * y_mem_n)
+                lock_release(y_prod[b], 4)
+            return f
+
+        for c in range(4):
+            channels.append((aie.DMAChannelDir.S2MM, 1 + c, [y_in(c, 0), y_in(c, 1)]))
+        channels.append((aie.DMAChannelDir.MM2S, 1, [y_out(0), y_out(1)]))
+
+        def qw_in(b):
+            def f():
+                lock_acquire(qw_prod[b], 2)
+                dma_bd_compat(qw_buffers[b], offset = 0, len = qw_slice)
+                lock_release(qw_cons[b], 2)
+            return f
+
+        # blocks of parity p (0, 2 or 1, 3) to the even or the odd core rows; dimension sizes
+        # stop at 512 in this toolchain, so a block (1184 words) goes as 4 x 296
+        # vision: k half p (w + bias, contiguous) to the even or the odd core rows
+        def qw_out(p, b):
+            def f():
+                lock_acquire(qw_cons[b], 1)
+                if mctx.vision:
+                    dma_bd_compat(qw_buffers[b], offset = p * (qw_slice // 2), len = qw_slice // 2)
+                else:
+                    dma_bd_compat(qw_buffers[b], offset = p * qw_block, len = 2 * qw_block,
+                                  dimensions = [(2, 2 * qw_block), (4, qw_block // 4), (qw_block // 4, 1)])
+                lock_release(qw_prod[b], 1)
+            return f
+
+        channels.append((aie.DMAChannelDir.S2MM, 5, [qw_in(0), qw_in(1)]))
+        channels.append((aie.DMAChannelDir.MM2S, 2, [qw_out(0, 0), qw_out(0, 1)]))
+        channels.append((aie.DMAChannelDir.MM2S, 3, [qw_out(1, 0), qw_out(1, 1)]))
+
+        for i, (d, ch, bodies) in enumerate(channels):
+            if i == 0:
+                nxt = ping_pong(d, ch, bodies)
+            else:
+                with nxt:
+                    nxt = ping_pong(d, ch, bodies)
+        with nxt:
+            aie.EndOp()

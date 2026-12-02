@@ -77,6 +77,7 @@ struct chat_token_logprob {
 };
 
 struct chat_meta_info_t {
+    int thinking_budget = 0;  ///< Per turn; zero means no manual reasoning-token limit.
 	int max_prefill_len;
     int prompt_tokens;        // whole prompt, cached prefix included
     int cached_prompt_tokens; // subset of prompt_tokens served from the KV cache
@@ -494,6 +495,7 @@ public:
 	virtual std::string backend_id() const noexcept {
 		return backend_ ? backend_->id() : std::string();
 	}
+	virtual bool supports_manual_thinking_budget() const { return false; }
 
 	/// \brief Get the current context length
 	/// \return the current context length
@@ -594,6 +596,8 @@ public:
 	/// \brief Set the frequency penalty
 	/// \param frequency_penalty the frequency penalty
 	void set_frequency_penalty(float frequency_penalty);
+	/// Set either signed additive penalty without changing the other model default.
+	void set_additive_penalties(std::optional<float> presence, std::optional<float> frequency);
 
 	/// \brief Set the penalty window
 	/// \param penalty_window how many generated tokens the penalties look at:
@@ -652,6 +656,10 @@ public:
 	/// \note Extension frontends override this instead of exposing a C++
 	///       Tokenizer object across the stable ABI.
 	virtual std::vector<int> encode_text(const std::string& text);
+
+	/// A private host-only renderer for diagnostics, or null if this frontend cannot reproduce
+	/// its prompt without a live engine. No device, cache or per-request state is shared.
+	virtual std::unique_ptr<AutoModel> make_prompt_renderer() const { return {}; }
 
 	/// \brief Path used by the host grammar engine for this tokenizer.
 	virtual std::string tokenizer_json_path() const;
@@ -737,7 +745,7 @@ public:
 		return true;
 	}
 	/// \brief Whether the chat template is shown the request's tools
-	/// \note Models too small for tool calling leave them out of the prompt
+	/// \note A model that is not shown them gets no tool grammar and refuses a forced call
 	virtual bool tools_enabled() const {
 		return true;
 	}

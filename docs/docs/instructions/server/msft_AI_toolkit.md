@@ -42,7 +42,7 @@ You’ll now see the **AI Toolkit** icon on the sidebar.
 
 3. Pull a base model:
 
-```shell
+```powershell
 flm pull llama3.2:1b
 ```
 
@@ -90,7 +90,7 @@ Click **Enter**
 
 Open PowerShell, enter
 
-```shell
+```powershell
 flm serve llama3.2:1b
 ```
 

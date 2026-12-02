@@ -9,6 +9,7 @@
 //   run.exe proj [iters] [nx] [steps]   the attention projections k v q gate rel of one layer on all 16 channels
 //   run.exe attn [iters] [p] [global] [steps]   one token's attention of a layer on the 8 glue_up cores
 //   run.exe chain [iters] [p] [global] [stages]   proj -> attention -> o proj of one layer in one run
+//   run.exe mixr [case] [rows] [cores] [iters]   OP_MIX for R rows on glue_dn columns 1..cores, in rounds, one run
 //   run.exe layer [iters] [p] [global] [stages]   a whole layer application (mixes, attention half, MoE) in one run
 // Channel c is shim MM2S (c / 8) of column c % 8, feeding core (c % 8, 3 + c / 8); its glue core is (c % 8, 2) or
 // (c % 8, 5); channel 8 (core (0, 4), under the hub) has none.
@@ -1800,6 +1801,133 @@ static int layer_test(int iters, int p, int glob, int stages) {
     return ok ? 0 : 1;
 }
 
+// OP_MIX for R independent rows (the 8-row verify of speculative decoding): row r runs on glue_dn (1 + r % NC, 5)
+// (column 1 + r % NC, channel 1) with the SAME kernel and the SAME per-row transfers as mix_test; the rows go in rounds
+// of NC rows (a round = issue the rows, wait for their S2MM), all in ONE run. Every row has its own region of the io buffer
+// and is checked against the fp64 reference.
+// run.exe mixr [case] [rows] [cores 1..7] [iters]
+static int mixr_test(int cs, int R, int NC, int iters) {
+    constexpr int OP_MIX = 18, DM = 2304, CH = 24;
+    using cfg = mix_cfg;
+    const cfg cases[4] = {{1, 7, 4, 3, 1, 1}, {2, 7, 3, 1, 2, 1}, {0, 0, 1, 48, 0, 0}, {1, 3, 4, 1, 1, 1}};
+    if (cs < 0 || cs > 3 || R < 1 || R > 8 || NC < 1 || NC > 7) { std::printf("mixr: bad arguments\n"); return 3; }
+    const cfg C = cases[cs];
+    const int p = 7;
+    const size_t SB = (size_t)C.S * DM * 4;
+    const size_t PB = C.pre == 1 ? (size_t)(1 + 192) * Y_UNIT * 4 : (size_t)(C.pre == 2 ? 2 : 1) * DM * 4;
+    const size_t CB = (C.fl & 1) ? (size_t)CH * 8 * Y_UNIT * 4 : 0, RB = (C.fl & 2) ? (size_t)DM * 4 : 0;
+    const size_t QB = (size_t)C.nq * (1 + C.nn) * DM * 4;
+    const size_t total = X_OFF + SB + PB + CB + RB + QB, padded = (total + UNIT - 1) / UNIT * UNIT;
+    const size_t BB = CB + RB + QB + (padded - total);
+    const size_t H0 = 0, S0 = UNIT, P0 = S0 + SB, B0 = P0 + PB, O0 = (B0 + BB + 4095) / 4096 * 4096;
+    const int n_out = (C.fl & 1 ? 24 : 0) + (C.fl & 4 ? 24 : 0) + C.nq * (C.om == 0 ? 24 : C.om == 1 ? 12 : 36);
+    const size_t IO = (O0 + (size_t)(n_out + 1) * Y_UNIT * 4 + 4095) / 4096 * 4096;   // one row's region
+    xrt::device dev(0);
+    npu_xclbin_manager mgr(npu_device::device_npu2, &dev, false);
+    npu_app_manager* am = mgr.register_xclbin("build/xclbins/decode.xclbin");
+    npu_app app = am->create_app();
+    buffer<uint8_t> io = app.create_bo_buffer<uint8_t>(IO * R);
+    memset(io.data(), 0, IO * R);
+    std::vector<std::vector<uint8_t>> in0(R);
+    for (int r = 0; r < R; r++) {
+        uint8_t* base = io.data() + (size_t)r * IO;
+        int* h = (int*)(base + H0);
+        h[0] = OP_MIX; h[1] = C.pre; h[2] = C.fl; h[3] = p; h[4] = C.S; h[5] = C.nq; h[6] = C.om; h[7] = C.nn; h[8] = 0;
+        auto F = [&](size_t off) { return (float*)(base + off); };
+        std::mt19937 rng(11 + r);
+        std::normal_distribution<float> nd(0, 1);
+        for (int i = 0; i < C.S; i++)
+            for (int c = 0; c < DM; c++) F(S0)[(size_t)i * DM + c] = (0.5f + i) * nd(rng) + 0.2f * i;
+        float* tw = F(P0) + 8;
+        if (C.pre == 1) {
+            for (int e = 0; e < 8; e++) { ((int*)F(P0))[e] = e * 3; tw[e] = 0.3f + 0.2f * e; }
+            for (int k = 0; k < 192 * Y_UNIT; k++) F(P0)[Y_UNIT + k] = 0.5f * nd(rng);
+        } else
+            for (size_t k = 0; k < PB / 4; k++) F(P0)[k] = nd(rng);
+        for (size_t k = 0; k < (CB + RB + QB) / 4; k++) F(B0)[k] = (k < CB / 4 ? 0.3f : 1.0f) * nd(rng);
+        for (int j = 0; j < C.nq && C.nn; j++)
+            for (int c = 0; c < DM; c++) F(B0 + CB + RB)[(size_t)(2 * j + 1) * DM + c] = 1.0f + 0.1f * nd(rng);
+        in0[r].assign(base, base + O0);
+        for (size_t i = O0; i < IO; i += 4) *(float*)(base + i) = -1.0f;
+    }
+    io.sync_to_device();
+
+    npu_sequence* seq = app.seq();
+    seq->clear_cmds();
+    const npu_it_channel ch = it_channel_1;
+    for (int r0 = 0; r0 < R; r0 += NC) {
+        const int r1 = std::min(R, r0 + NC);
+        for (int r = r0; r < r1; r++) {
+            const int col = 1 + (r - r0);
+            const size_t rb = (size_t)r * IO;
+            if (C.fl & 1)
+                seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(4), ch, {0, 0, 0, (uint32_t)((rb + B0 + (size_t)(4 + (p & 3)) * Y_UNIT * 4) / 4)}, {1, 1, CH, Y_UNIT}, {0, 0, 8 * Y_UNIT, 1});
+            seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(5), ch, {0, 0, 0, (uint32_t)((rb + O0) / 4)}, {1, 1, 1, (uint32_t)((n_out - (C.fl & 1 ? 24 : 0)) * Y_UNIT)}, {0, 0, 0, 1});
+            seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(0), ch, {0, 0, 0, (uint32_t)(rb + H0)}, {1, 1, 1, (uint32_t)X_OFF}, {0, 0, 0, 1});
+            if (C.S) seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(1), ch, {0, 0, 0, (uint32_t)(rb + S0)}, {1, 1, 1, (uint32_t)SB}, {0, 0, 0, 1});
+            seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(2), ch, {0, 0, 0, (uint32_t)(rb + P0)}, {1, 1, 1, (uint32_t)PB}, {0, 0, 0, 1});
+            seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(3), ch, {0, 0, 0, (uint32_t)(rb + B0)}, {1, 1, 1, (uint32_t)BB}, {0, 0, 0, 1});
+        }
+        for (int r = r0; r < r1; r++) {
+            const int col = 1 + (r - r0);
+            if (C.fl & 1) seq->npu_dma_wait(IT[col], S2MM, ch);
+            seq->npu_dma_wait(IT[col], S2MM, ch);
+        }
+    }
+    seq->cmds2seq();
+    double us = 0;
+    for (int it = 0; it <= iters; it++) {
+        if (it) {
+            for (int r = 0; r < R; r++) memcpy(io.data() + (size_t)r * IO, in0[r].data(), O0);
+            io.sync_to_device();
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        xrt::run run = app.create_run(io);
+        run.start();
+        ert_cmd_state st = wait_run(run, 3000);
+        if (it > 0) us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t1).count();
+        if (st != ERT_CMD_STATE_COMPLETED) { std::printf("run state %d\n", (int)st); return 2; }
+    }
+    io.sync_from_device();
+    bool ok = true;
+    double worst = 0;
+    for (int r = 0; r < R; r++) {
+        const uint8_t* base = io.data() + (size_t)r * IO;
+        const float* in = (const float*)in0[r].data();
+        std::vector<double> raw, cur;
+        std::vector<std::vector<double>> outs;
+        mix_reference(C, p, in + S0 / 4, in + P0 / 4, in + B0 / 4, raw, cur, outs);
+        const float* O = (const float*)(base + O0);
+        if (C.fl & 1) {
+            const double e = rel_rms(raw.data(), [&](int c) { return (double)((const float*)(base + B0))[(size_t)(c / Y_UNIT) * 8 * Y_UNIT + (4 + (p & 3)) * Y_UNIT + c % Y_UNIT]; }, DM);
+            ok &= e < 1e-4; worst = std::max(worst, e / 1e-4);
+        }
+        if (C.fl & 4) {
+            const double e = rel_rms(cur.data(), [&](int c) { return (double)O[c]; }, DM);
+            ok &= e < 1e-4; worst = std::max(worst, e / 1e-4);
+            O += DM;
+        }
+        for (int j = 0; j < C.nq; j++) {
+            double e;
+            if (C.om == 0) { e = rel_rms(outs[j].data(), [&](int c) { return (double)O[c]; }, DM); O += DM; }
+            else if (C.om == 1) { const uint16_t* b = (const uint16_t*)O; e = rel_rms(outs[j].data(), [&](int c) { return (double)bf2f(b[c]); }, DM); O += DM / 2; }
+            else {
+                const uint16_t* b = (const uint16_t*)O;
+                e = rel_rms(outs[j].data(), [&](int c) { return (double)bf2f(b[c]) + bf2f(b[DM + c]); }, DM);
+                double e2 = 0;
+                for (int c = 0; c < DM; c++) e2 += b[c] != b[2 * DM + c];
+                ok &= e2 == 0;
+                O += 3 * DM / 2;
+            }
+            const double tol = C.om == 1 ? 6e-3 : 1e-4;
+            ok &= e < tol; worst = std::max(worst, e / tol);
+        }
+    }
+    std::printf("mixr case %d rows %d cores %d (%d rounds): %.1f us per run (%d iters), worst err/tol %.2f %s\n", cs, R, NC, (R + NC - 1) / NC,
+                us / std::max(iters, 1), iters, worst, ok ? "PASSED" : "FAILED");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "sink";
     if (mode == "moe") return moe_test(argc > 2 ? std::atoi(argv[2]) : 20);
@@ -1810,6 +1938,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 6; i++) c[i] = atoi(argv[2 + i]);
         return mix_test(-1, argc > 8 ? atoi(argv[8]) : 20, c);
     }
+    if (mode == "mixr") return mixr_test(argc > 2 ? std::atoi(argv[2]) : 0, argc > 3 ? std::atoi(argv[3]) : 8, argc > 4 ? std::atoi(argv[4]) : 7, argc > 5 ? std::atoi(argv[5]) : 20);
     if (mode == "mix") return mix_test(argc > 2 ? std::atoi(argv[2]) : 0, argc > 3 ? std::atoi(argv[3]) : 20);
     if (mode == "layer") return layer_test(argc > 2 ? std::atoi(argv[2]) : 20, argc > 3 ? std::atoi(argv[3]) : 100, argc > 4 ? std::atoi(argv[4]) : 0, argc > 5 ? std::atoi(argv[5]) : 63);
     if (mode == "chain") return chain_test(argc > 2 ? std::atoi(argv[2]) : 20, argc > 3 ? std::atoi(argv[3]) : 100, argc > 4 ? std::atoi(argv[4]) : 0, argc > 5 ? std::atoi(argv[5]) : 7);

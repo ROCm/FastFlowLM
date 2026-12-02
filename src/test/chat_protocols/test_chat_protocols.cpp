@@ -8,15 +8,18 @@
 #include "chat_core.hpp"
 #include "protocol_openai_chat.hpp"
 #include "protocol_responses.hpp"
+#include "streaming_ostream_openai.hpp"
 
 #include <cstdio>
 #include <fstream>
 #include <optional>
 #include <ostream>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -116,13 +119,27 @@ std::vector<case_t> cases() {
 }
 
 /// \brief One case through the sink, the way RestHandler::run_chat_turn drives it; every send becomes a line
-std::string run(const case_t& c, bool stream, bool include_usage) {
+std::string run(const case_t& c, bool stream, bool include_usage, std::set<std::string>& ids, int& failures) {
     std::ostringstream out;
+    std::string response_id;
+    auto check_id = [&](const json& response) {
+        if (!response.contains("id")) return;  // errors and cancelled non-streaming prefill
+        static const std::regex shape("chatcmpl-[0-9a-f]{24}");
+        const auto id = response.at("id").get<std::string>();
+        if (!std::regex_match(id, shape) ||
+            (response_id.empty() ? !ids.insert(id).second : id != response_id)) {
+            std::printf("  FAIL %s: invalid, reused or inconsistent response id: %s\n", c.name.c_str(), id.c_str());
+            ++failures;
+        }
+        response_id = id;
+    };
     auto send_response = [&](const json& response) {
+        check_id(response);
         out << "response: " << normalize(response.dump()) << "\n";
     };
     auto send_streaming_response = [&](const json& data, bool is_final) {
         const std::string text = data.get<std::string>();
+        if (!is_final) check_id(json::parse(text.substr(6)));
         out << (is_final ? "final:    " : "chunk:    ") << normalize(text);
         if (text.empty() || text.back() != '\n') out << "\n";
     };
@@ -269,6 +286,7 @@ int error_routing() {
     };
     const chat_error first{500, "server_error", "first", "", std::nullopt};
     const chat_error second{500, "server_error", "second", "", std::nullopt};
+    const std::string failed_body = R"({"error":{"message":"Generation failed","type":"server_error","param":null,"code":500}})";
     const std::string first_event = "chunk data: " + openai_error_json(first).dump() + "\nfinal data: [DONE]\n";
     const std::string second_object = "response " + openai_error_json(second).dump() + "\n";
     chat_msg_delta hi;
@@ -287,13 +305,42 @@ int error_routing() {
         sink.on_error(first);
         failures += check("error before any chunk", out, "response " + openai_error_json(first).dump() + "\n");
     }
+    // An engine may report a failed turn without throwing.
+    {
+        chat_turn_end aborted = end;
+        aborted.finish = chat_finish::FAILED;
+        for (const bool stream : {false, true}) {
+            out.clear();
+            openai_chat_sink sink(send_response, send_streaming_response, true);
+            sink.on_begin({"m", stream});
+            sink.on_end(aborted);
+            failures += check("failed turn before any chunk", out, "response " + failed_body + "\n");
+        }
+        out.clear();
+        openai_chat_sink sink(send_response, send_streaming_response, true);
+        sink.on_begin({"m", true});
+        sink.on_delta(hi);
+        const size_t streamed = out.size();
+        sink.on_end(aborted);
+        failures += check("failed turn after a chunk", out.substr(streamed),
+                          "chunk data: " + failed_body + "\nfinal data: [DONE]\n");
+    }
     // the stream was ended and cleaning up failed: one more event and [DONE], as before
     {
         out.clear();
         openai_chat_sink sink(send_response, send_streaming_response, false);
         sink.on_begin({"m", true});
-        sink.on_start({});
+        // The empty opener carries no token logprobs, even if requested.
+        chat_turn_start start;
+        start.content_logprobs = [](const std::string&) -> json {
+            throw std::runtime_error("empty opener requested token logprobs");
+        };
+        sink.on_start(start);
         sink.on_end(end);
+        const size_t first_line = out.find('\n');
+        const json opener = json::parse(out.substr(12, first_line - 12))["choices"][0];
+        failures += check("empty stream opener", opener.dump(),
+                          R"({"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null})");
         const size_t ended = out.size();
         sink.on_error(first);
         failures += check("error after the stream ended", out.substr(ended), first_event);
@@ -327,6 +374,38 @@ int error_routing() {
         sink.on_error(second);
         failures += check("error while writing an error", out.substr(streamed), second_object);
     }
+    return failures;
+}
+
+int text_completion_stream() {
+    std::string wire;
+    std::vector<json> chunks;
+    streaming_ostream_openai stream("m", [&](const std::string& s, bool final) {
+        if (final) wire = s;
+        else chunks.push_back(json::parse(s.substr(6)));
+    }, true);
+    stream << "Hi\xE2" << std::flush;  // the last character never completes
+    const json usage = {{"prompt_tokens", 3}, {"completion_tokens", 1}, {"total_tokens", 4}};
+    stream.finalize("length", usage);
+    if (chunks.size() != 3) return check("text completion chunk count", std::to_string(chunks.size()), "3");
+    int failures = 0;
+    const auto id = chunks[0].at("id").get<std::string>();
+    if (!std::regex_match(id, std::regex("cmpl-[0-9a-f]{24}"))) {
+        std::printf("  FAIL text completion id: %s\n", id.c_str());
+        ++failures;
+    }
+    for (const auto& chunk : chunks) {
+        failures += check("text completion stream id", chunk.at("id").get<std::string>(), id);
+        failures += check("text completion object", chunk.at("object").get<std::string>(), "text_completion");
+    }
+    failures += check("text completion content usage", chunks[0].at("usage").dump(), "null");
+    failures += check("text completion finish usage", chunks[1].at("usage").dump(), "null");
+    failures += check("text completion content", chunks[0]["choices"][0]["text"].dump(), R"("Hi")");
+    failures += check("text completion finish choice", chunks[1]["choices"][0].dump(),
+                      R"({"text":"","index":0,"logprobs":null,"finish_reason":"length"})");
+    failures += check("text completion usage choices", chunks[2]["choices"].dump(), "[]");
+    failures += check("text completion usage", chunks[2]["usage"].dump(), usage.dump());
+    failures += check("text completion terminator", wire, "data: [DONE]\n\n");
     return failures;
 }
 
@@ -365,16 +444,20 @@ int flush_hook() {
 }
 }  // namespace
 
+int test_anthropic();
 int main(int argc, char* argv[]) {
     const std::string golden_path = argc > 1 ? argv[1] : std::string(GOLDEN_DIR) + "/chat_completions.txt";
-    int failures = 0;
+    int failures = test_anthropic();
     try {
         const auto golden = blocks(read_file(golden_path));
         std::vector<std::pair<std::string, std::string>> actual;
+        std::set<std::string> ids;
         for (const case_t& c : cases()) {
-            actual.push_back({"### " + c.name + " [nstream]", "### " + c.name + " [nstream]\n" + run(c, false, false) + "\n"});
-            actual.push_back({"### " + c.name + " [stream]", "### " + c.name + " [stream]\n" + run(c, true, false) + "\n"});
-            actual.push_back({"### " + c.name + " [stream+usage]", "### " + c.name + " [stream+usage]\n" + run(c, true, true) + "\n"});
+            for (const auto& [mode, stream, include_usage] :
+                 {std::tuple{"nstream", false, false}, std::tuple{"stream", true, false}, std::tuple{"stream+usage", true, true}}) {
+                const std::string name = "### " + c.name + " [" + mode + "]";
+                actual.push_back({name, name + "\n" + run(c, stream, include_usage, ids, failures) + "\n"});
+            }
         }
         if (golden.size() != actual.size()) {
             std::printf("  FAIL: the recording has %zu blocks, the test wrote %zu\n", golden.size(), actual.size());
@@ -414,6 +497,7 @@ int main(int argc, char* argv[]) {
             }
         }
         failures += error_routing();
+        failures += text_completion_stream();
         failures += flush_hook();
 
         // Feed the same ordered text and tool fragments to the streaming sink, then

@@ -26,7 +26,7 @@ parent: Models
 
 ▶️ Run with FastFlowLM in PowerShell:
 
-```shell
+```powershell
 flm run nemotron3.5-bolt:e4b
 ```
 

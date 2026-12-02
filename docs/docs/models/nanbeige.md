@@ -19,7 +19,7 @@ parent: Models
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run nanbeige4.1:3b
 ```
 

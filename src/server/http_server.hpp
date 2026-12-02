@@ -309,6 +309,7 @@ private:
     void finish(bool failed);
     void handle_request(bool cors);
     void write_response(bool preflight = false);
+    void prepare_response_headers(http::response_header<>& headers, bool preflight = false);
     bool write_stream_bytes(std::string bytes, bool last);
     void start_client_disconnect_monitor(std::shared_ptr<CancellationToken> token);
     /// Give this connection's slot back to the server's connection limit, exactly once.

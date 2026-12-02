@@ -310,8 +310,8 @@ def _api_cancel(ctx, client, model: str, case) -> None:
     expect(reply.get("cancelled") is True, f"/api/cancel answered {reply}")
     expect(not stream.is_alive(), f"the stream was still open {STREAM_DEADLINE:.0f}s after the cancel")
     expect(stream.error is None, f"the stream failed: {stream.error}")
-    expect(stream.finish_reason == "cancel",
-           f"finish_reason {stream.finish_reason!r} after the cancel, expected 'cancel'")
+    expect(stream.finish_reason == "stop",
+           f"finish_reason {stream.finish_reason!r} after the cancel, expected 'stop'")
     expect(end_seconds <= RELEASE_TIMEOUT,
            f"the stream took {end_seconds}s to end after the cancel")
     expect(_wait_idle(client, RELEASE_TIMEOUT), "NPU still busy after the cancelled stream ended")

@@ -348,6 +348,9 @@ def check_stream_contract(s: Stream, *, include_usage: bool) -> Folded:
     expect(len(s.chunks) > 0, "stream has no chunks")
     ids = {c.get("id") for c in s.chunks}
     expect(len(ids) == 1, f"chunks carry different ids: {ids}")
+    response_id = s.chunks[0].get("id")
+    expect(isinstance(response_id, str) and response_id.startswith("chatcmpl-"),
+           f"expected a chatcmpl- id, got {response_id!r}")
     seen_tool_ids: dict[int, str] = {}
     finish_chunks = 0
     for n, chunk in enumerate(s.chunks):
@@ -365,11 +368,17 @@ def check_stream_contract(s: Stream, *, include_usage: bool) -> Folded:
             continue
         choice = choices[0]
         delta = choice.get("delta") or {}
+        if n == 0:
+            expect(delta.get("role") == "assistant", f"first chunk has no assistant role: {delta}")
+        else:
+            expect("role" not in delta, f"chunk {n} repeats role: {delta}")
         if choice.get("finish_reason") is not None:
             finish_chunks += 1
             continue
         parts = [k for k in ("reasoning_content", "content", "tool_calls") if delta.get(k)]
-        expect(len(parts) == 1, f"chunk {n}: a delta must carry exactly one part, got {parts}: {delta}")
+        empty_opener = n == 0 and delta == {"role": "assistant", "content": ""}
+        expect(len(parts) == 1 or empty_opener,
+               f"chunk {n}: a delta must carry exactly one part, got {parts}: {delta}")
         for tc in delta.get("tool_calls") or []:
             index = tc.get("index")
             expect(isinstance(index, int), f"chunk {n}: tool call delta without an index")
@@ -383,6 +392,8 @@ def check_stream_contract(s: Stream, *, include_usage: bool) -> Folded:
                        f"chunk {n}: a later delta of call {index} repeats its id or name: {tc}")
     expect(finish_chunks == 1, f"expected one chunk with a finish_reason, got {finish_chunks}")
     folded = fold_stream(s.chunks)
+    expect(folded.finish_reason in ("stop", "length", "tool_calls", "content_filter"),
+           f"unexpected streamed finish_reason {folded.finish_reason!r}")
     assert_no_markers(folded.content, "streamed content")
     assert_no_markers(folded.reasoning, "streamed reasoning_content")
     if include_usage:

@@ -37,7 +37,7 @@ class ExtensionEmbeddingModel final : public AutoEmbeddingModel {
         model_path = std::move(path);
         is_model_loaded = true;
     }
-    EmbeddingResult embed(const json &request, std::function<bool()> cancelled) override {
+    EmbeddingResult embed(const json &request, std::function<bool()> cancelled, EmbeddingPolicy) override {
         if (!is_model_loaded)
             throw std::runtime_error("Embedding model is not loaded");
         flm_embedding_result_v1 output{};

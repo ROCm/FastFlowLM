@@ -5,6 +5,9 @@
  */
 #include "rest_handler.hpp"
 #include "http_guard.hpp"
+#include "base64.hpp"
+#include <bit>
+#include <limits>
 
 ///@brief Ensure the embed model is loaded
 ///@param model_tag the model tag
@@ -42,15 +45,32 @@ void RestHandler::ensure_embed_model_loaded(const std::string& model_tag) {
 ///@brief Handle the embeddings request
 ///@param request the request
 ///@param send_response the send response
-///@param send_streaming_response the send streaming response
+///@param policy the embedding contract selected by the route
 void RestHandler::handle_embeddings(const json& request,
                                    std::function<void(const json&)> send_response,
-                                   StreamResponseCallback send_streaming_response,
+                                   EmbeddingPolicy policy,
                                    std::function<bool()> cancelled) {
     try {
         if (auto bad = flm::http_guard::validate_embeddings(request)) {
             send_response(*bad);
             return;
+        }
+        const auto& input = request.at("input");
+        bool as_base64 = false;
+        if (policy == EmbeddingPolicy::OpenAI) {
+            const auto format = request.find("encoding_format");
+            if (format != request.end() && !format->is_null()) {
+                if (*format != "float" && *format != "base64") {
+                    send_response(flm::http_guard::error_body("Expected float or base64.", 400, "encoding_format"));
+                    return;
+                }
+                as_base64 = *format == "base64";
+            }
+            const auto empty_text = [](const json& item) { return item == ""; };
+            if (empty_text(input) || (input.is_array() && std::any_of(input.begin(), input.end(), empty_text))) {
+                send_response(flm::http_guard::error_body("Input text must not be empty.", 400, "input"));
+                return;
+            }
         }
         if (!embeddings_enabled) {
             send_response({{"error", {{"message", "Embeddings are disabled; start with -e <tag> or an embedding primary model"},
@@ -60,7 +80,6 @@ void RestHandler::handle_embeddings(const json& request,
         if (cancelled()) throw EmbeddingCancelled();
         std::lock_guard lock(embedding_mutex);
         std::string model = request.at("model");
-        const auto& input = request.at("input");
         const json inputs = input.is_array() ? input : json::array({input});
         ensure_embed_model_loaded(model);
         json embedding_data = json::array();
@@ -71,11 +90,20 @@ void RestHandler::handle_embeddings(const json& request,
         for (size_t i = 0; i < inputs.size(); ++i) {
             if (cancelled()) throw EmbeddingCancelled();
             item_request["input"] = inputs[i];
-            auto result = auto_embedding_engine->embed(item_request, cancelled);
+            auto result = auto_embedding_engine->embed(item_request, cancelled, policy);
             prompt_tokens += result.prompt_tokens;
+            json vector;
+            if (as_base64) {
+                static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559 &&
+                              std::endian::native == std::endian::little);
+                vector = base64::to_base64({reinterpret_cast<const char*>(result.values.data()),
+                                            result.values.size() * sizeof(float)});
+            } else {
+                vector = result.values;
+            }
             embedding_data.push_back({
                 {"object", "embedding"},
-                {"embedding", result.values},
+                {"embedding", std::move(vector)},
                 {"index", i}
             });
         }

@@ -17,6 +17,11 @@
 #include <iomanip>
 #include <locale>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <cinttypes>
+#include <cstdio>
+#include <random>
 
 namespace {
 /// Populate a non-streaming HTTP error response in the target protocol's wire shape.
@@ -33,10 +38,24 @@ void apply_error_response(http::response<http::string_body>& res,
     res.prepare_payload();
 }
 
-/// Write the Access-Control-* headers http_guard chose (none with --cors 0).
-template <class Response>
-void set_cors_headers(Response& res, const flm::http_guard::HeaderList& headers) {
-    for (const auto& [name, value] : headers) res.set(name, value);
+// A transport identifier, independent of the caller's cancellation key and the model's JSON IDs.
+std::array<char, 33> new_http_request_id() {
+    // Distinct seeds for worker threads, even if the OS entropy source is unavailable.
+    // This identifier is for diagnostics, never authorization.
+    static std::atomic<std::uint64_t> seeds{[] {
+        auto seed = static_cast<std::uint64_t>(std::chrono::system_clock::now().time_since_epoch().count());
+        try {
+            std::random_device rd;
+            seed ^= static_cast<std::uint64_t>(rd()) << 32;
+            seed ^= rd();
+        } catch (const std::exception&) { /* Keep serving with the clock seed. */ }
+        return seed;
+    }()};
+    thread_local std::mt19937_64 bits{seeds.fetch_add(1, std::memory_order_relaxed)};
+    const std::uint64_t hi = bits(), lo = bits();
+    std::array<char, 33> id{};
+    std::snprintf(id.data(), id.size(), "%016" PRIx64 "%016" PRIx64, hi, lo);
+    return id;
 }
 } // namespace
 
@@ -409,6 +428,35 @@ void HttpSession::handle_request(bool cors) {
     }
 }
 
+// Called only by a final header writer, after a handler may have replaced the staged response.
+// A record describes the start of this HTTP response, not successful delivery of its body.
+void HttpSession::prepare_response_headers(http::response_header<>& headers, bool preflight) {
+    const auto origin = req_[http::field::origin];
+    const std::string path = flm::http_guard::route_path(req_.target());
+    // Anthropic SDK preflights ask for their own headers (x-api-key, anthropic-version, ...).
+    for (const auto& [name, value] : flm::http_guard::cors_headers(server_.origin_policy(), origin,
+             req_[http::field::access_control_request_headers], preflight,
+             preflight && path == "/v1/messages")) {
+        headers.set(name, value);
+    }
+
+    if (path != "/v1" && path.compare(0, 4, "/v1/") != 0) return;
+
+    const auto id = new_http_request_id();
+    headers.set("x-request-id", id.data());
+    if (!preflight && !origin.empty() && headers.count(http::field::access_control_allow_origin)) {
+        // Expose-Headers is a list: add an entry without replacing any already exposed fields.
+        headers.insert(http::field::access_control_expose_headers, "x-request-id");
+    }
+
+    const std::string method = req_.method() == http::verb::unknown ? "UNKNOWN" : std::string(http::to_string(req_.method()));
+    const char* route = server_.routes.count(method + " " + path) ? path.c_str() : "unmatched";
+    // One stdio write, framed on both ends even when another thread is printing a partial line.
+    std::fprintf(stdout, "\nflm.http_response id=%s method=%s route=%s status=%u\n",
+                 id.data(), method.c_str(), route, headers.result_int());
+    std::fflush(stdout);  // Make the record visible in a redirected server log before the reply.
+}
+
 ///@brief write response
 void HttpSession::write_response(bool preflight) {
     if (is_streaming_.load()) {
@@ -428,8 +476,7 @@ void HttpSession::write_response(bool preflight) {
         }
         const auto& policy = self->server_.origin_policy();
         if (self->owns_slot_) {
-            set_cors_headers(self->res_, flm::http_guard::cors_headers(policy, self->req_[http::field::origin],
-                self->req_[http::field::access_control_request_headers], preflight));
+            self->prepare_response_headers(self->res_, preflight);
         } else if (policy.cors && policy.allow_any) {
             // Over the socket limit we have not read the Origin.
             self->res_.set(http::field::access_control_allow_origin, "*");
@@ -523,17 +570,16 @@ void HttpSession::write_streaming_response(const json& data, bool is_final) {
             return;
         }
         is_streaming_.store(true);
-        std::string headers = "HTTP/1.1 200 OK\r\n";
-        headers += "Content-Type: text/event-stream\r\n";
-        headers += "Cache-Control: no-cache\r\n";
-        headers += "Connection: close\r\n";
-        headers += "Transfer-Encoding: chunked\r\n";
-        for (const auto& [name, value] : flm::http_guard::cors_headers(server_.origin_policy(), req_[http::field::origin])) {
-            headers += name + ": " + value + "\r\n";
-        }
-        headers += "\r\n";
-        
-        if (!write_stream_bytes(std::move(headers), false)) return;
+        // Send only the HTTP/1.1 preamble; chunk writes still own the chunks and terminator.
+        http::response<http::empty_body> head{http::status::ok, 11};
+        head.set(http::field::content_type, "text/event-stream");
+        head.set(http::field::cache_control, "no-cache");
+        head.set(http::field::connection, "close");
+        head.chunked(true);
+        prepare_response_headers(head);
+        std::ostringstream head_bytes;
+        head_bytes << head.base();
+        if (!write_stream_bytes(head_bytes.str(), false)) return;
     }
     const std::string chunk_content = data.is_string()
         ? data.get<std::string>()
@@ -765,6 +811,8 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
     const std::string path = flm::http_guard::route_path(std::string_view(req.target().data(), req.target().size()));
     std::string key = std::string(req.method_string()) + " " + path;
     auto it = routes.find(key);
+    if (it == routes.end() && req.method() == http::verb::get && !flm::http_guard::model_detail_id(path).empty())
+        it = routes.find("GET /v1/models");
     if (it == routes.end()) {
         // No route: respond 404 synchronously in the path's wire protocol.
         apply_error_response(res, flm::error_model::protocol_for_path(path),

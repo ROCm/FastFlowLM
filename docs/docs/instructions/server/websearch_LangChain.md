@@ -34,15 +34,25 @@ cd rag_websearch_flm
 
 ### 2. 🐍 Create a Virtual Environment
 
-```shell
+```powershell
 python -m venv rag_websearch-env
-.\rag_websearch-env\Scripts\activate
+.\rag_websearch-env\Scripts\Activate.ps1
 ```
 
-> 💡 If PowerShell blocks script execution:
-```shell
-Set-ExecutionPolicy RemoteSigned -Scope CurrentUser
+```bat
+python -m venv rag_websearch-env
+rag_websearch-env\Scripts\activate.bat
 ```
+
+```bash
+python -m venv rag_websearch-env
+source rag_websearch-env/bin/activate
+```
+
+> If PowerShell blocks `Activate.ps1`, run once:
+> ```powershell
+> Set-ExecutionPolicy RemoteSigned -Scope CurrentUser
+> ```
 
 ---
 
