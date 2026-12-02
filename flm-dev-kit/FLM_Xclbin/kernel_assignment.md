@@ -606,6 +606,29 @@ The tower uses `vision_mm_p` (design C on packed bfp16 operands) and `vision_att
 `vision_mm_c` / `vision_mm_a` / `vision_mm_b` / `vision_attn` are the fallbacks (`FLM_MINICPM_V_VISION_MM_P=0`,
 `FLM_MINICPM_V_VISION_ATTN_KV=0`). `vision_mm_a` is also the single-context home of the attention.
 
+#### `minicpm-v-4.7-bf16:1b` → `MiniCPM-V-4.7-1B-BF16-NPU2`
+
+The unquantized (bf16) MiniCPM-V-4.7-1B. Every kernel builds from its own folder `FLM_Xclbin/MiniCPM_V_BF16/`: copies
+of the 1B model's units, plus a bf16 weight path in `decoding` (`QWEN3_5_08B_BF16_SL`, the lm_head is a run of
+`layer.xclbin`) and `bfp16_mm` (a copy of `bfp16_gemm`) for the prefill projections. The conv1d and the gated delta
+rule run on the host.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `attn_bfp16c.xclbin` | `xclbins-MiniCPM_V_BF16_gated_attention_prefill_chunked` | Peano |
+| `layer.xclbin` | `xclbins-MiniCPM_V_BF16_decoding_QWEN3_5_08B_BF16_SL` | Peano |
+| `mm_bfp16.xclbin` | `xclbins-MiniCPM_V_BF16_bfp16_mm` | Peano |
+| `vision_attn.xclbin` | `xclbins-MiniCPM_V_BF16_vision_attn` | Peano |
+| `vision_attn_kv.xclbin` | `xclbins-MiniCPM_V_BF16_vision_attn_kv` | Peano |
+| `vision_mm_a.xclbin` | `xclbins-MiniCPM_V_BF16_vision_mm` | Peano |
+| `vision_mm_b.xclbin` | `xclbins-MiniCPM_V_BF16_vision_mm` | Peano |
+| `vision_mm_p.xclbin` | `xclbins-MiniCPM_V_BF16_vision_mm_p` | Peano |
+
+As in `minicpm-v-4.7:1b`, the tower uses `vision_mm_p` and `vision_attn_kv`; `vision_mm_a` / `vision_mm_b` /
+`vision_attn` must be present too (fallbacks; A / B also run the ops whose N is not a multiple of 384).
+`MiniCPM_V_BF16/vision_mm_c` is built but not shipped: only `vision_mm_p`'s host test uses it, so
+`FLM_MINICPM_V_VISION_MM_P=0` falls back to A / B.
+
 #### `minicpm-v-4.7-moe:35b-a3b` → `MiniCPM-V-4.7-35B-A3B-NPU2`
 
 Text = the Qwen3.6-35B-A3B kernels, vision = the MiniCPM-V-4.7-1B / Qwen3.8 tower kernels; no kernel of its own.

@@ -501,6 +501,56 @@
         "xclbins-MiniCPM_V_vision_mm_p"
       ]
     },
+    "MiniCPM_V_BF16/bfp16_mm": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_BF16_bfp16_mm"
+      ]
+    },
+    "MiniCPM_V_BF16/decoding": {
+      "model_types": [
+        "QWEN3_5_08B_BF16_SL"
+      ],
+      "artifacts": [
+        "xclbins-MiniCPM_V_BF16_decoding_QWEN3_5_08B_BF16_SL"
+      ]
+    },
+    "MiniCPM_V_BF16/gated_attention_prefill_chunked": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_BF16_gated_attention_prefill_chunked"
+      ]
+    },
+    "MiniCPM_V_BF16/vision_attn": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_BF16_vision_attn"
+      ]
+    },
+    "MiniCPM_V_BF16/vision_attn_kv": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_BF16_vision_attn_kv"
+      ]
+    },
+    "MiniCPM_V_BF16/vision_mm": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_BF16_vision_mm"
+      ]
+    },
+    "MiniCPM_V_BF16/vision_mm_c": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_BF16_vision_mm_c"
+      ]
+    },
+    "MiniCPM_V_BF16/vision_mm_p": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_BF16_vision_mm_p"
+      ]
+    },
     "Nanbeige/prefill_attention": {
       "model_types": [],
       "artifacts": [
