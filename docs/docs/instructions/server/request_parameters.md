@@ -20,6 +20,7 @@ This page says what FLM does with the fields of a `/v1/chat/completions` or `/v1
 - [The Penalty Window](#-the-penalty-window)
 - [`seed` and Repeatable Output](#-seed-and-repeatable-output)
 - [Reasoning in `reasoning_content`](#-reasoning-in-reasoning_content)
+- [Completion response shape](#completion-response-shape)
 - [Continuing an Assistant Message (`continue_final_message`)](#-continuing-an-assistant-message-continue_final_message)
 - [Fields FLM Doesn't Know](#-fields-flm-doesnt-know)
 - [Long Prompts: Prefill Chunking](#-long-prompts-prefill-chunking)
@@ -42,7 +43,7 @@ This page says what FLM does with the fields of a `/v1/chat/completions` or `/v1
 | `min_tokens` | 32-bit integer ≥ 0 | vLLM-style extension. End-of-sequence tokens are not sampled until at least `min_tokens` tokens have been generated; the reply can run one or two tokens over (more with speculative decoding). `max_tokens` still ends the reply. |
 | `ignore_eos` | `true` / `false` | vLLM-style extension. End-of-sequence tokens are never sampled, so the reply runs to `max_tokens` (or the context limit). Meant for fixed-length benchmarking. |
 
-> `min_tokens` and `ignore_eos` mask the end-of-sequence ids before sampling, so they work on every sampling path. `qwen3.8-mtp` and `qwen3.8-dflash2` keep speculating for a sampled request, with the mask applied at every position. A greedy request (`temperature` 0 or `top_k` 1) on them decodes one token at a time while either is in force, because its drafts are checked against the model's top token inside the engine; expect a much lower speed there. With `ignore_eos`, `tool_choice` and `response_format` constrain the reply only until the grammar would end it; after that the rest of the reply is unconstrained, so tool calls and JSON output are not guaranteed to be valid.
+> `min_tokens` and `ignore_eos` mask the end-of-sequence ids before sampling, so they work on every sampling path. `qwen3.8-mtp`, `qwen3.8-dflash2` and `inkling-2-dflash2` keep speculating for a sampled request (on `inkling-2-dflash2` also for a greedy request with penalties, `tool_choice` or `response_format`), with the mask applied at every position. Any other greedy request (`temperature` 0 or `top_k` 1) on them decodes one token at a time while either is in force, because its drafts are checked against the model's top token inside the engine; expect a much lower speed there. With `ignore_eos`, `tool_choice` and `response_format` constrain the reply only until the grammar would end it; after that the rest of the reply is unconstrained, so tool calls and JSON output are not guaranteed to be valid.
 
 Each token is chosen in this order: penalties → the `tool_choice` / `response_format` grammar, if any → `top_k` → `top_p` and the model's min-p cut-off → `temperature` → sample.
 
@@ -104,6 +105,8 @@ Penalties also act on reasoning tokens. They are paused inside a tool call and i
 The [log probabilities](https://fastflowlm.com/docs/instructions/server/openapi/#-example-token-log-probabilities) a response reports are taken **before** any penalty is applied.
 
 > **`qwen3.8-mtp:27b` and `qwen3.8-dflash2:27b`:** a sampled request (`temperature` above 0 and `top_k` not 1) samples every position, drafted or not, with the penalties, `temperature`, `top_k` and `top_p`, and every token enters the penalty window. A greedy request compares drafted tokens with the model's own most likely token: tokens from a speculative batch (drafted, or the model's own correction) skip the penalties and don't enter the penalty window.
+
+> **`inkling-2-dflash2:mini`:** when a request sets any penalty, `tool_choice`/`response_format` grammar or sampling (`temperature` above 0 and `top_k` not 1), every position, drafted or not, is chosen with all of them exactly as in plain decoding, and every token enters the penalty window. A greedy request with none of these compares drafted tokens with the model's most likely token.
 
 ---
 
@@ -183,6 +186,14 @@ The tags (`<think>…</think>`, Gemma4's thought channel, gpt-oss's `analysis` c
 Reasoning tokens count toward `max_tokens` and `completion_tokens`, and they enter the [penalty window](#-the-penalty-window) like any other generated token. `/v1/completions` returns the raw text, tags included.
 
 Turning thinking on and off, streaming examples and the full message format: [Reasoning, Tool Calls & Streaming](https://fastflowlm.com/docs/instructions/server/reasoning_and_tools/).
+
+## Completion response shape
+
+- Chat Completions use `chatcmpl-` IDs. Text Completions use `cmpl-` IDs. Each response gets its own ID, and all chunks in a stream share that ID.
+- For Chat Completions, only the first chunk carries `delta.role: "assistant"`. If generation produces no delta, the server sends an empty assistant opener before the finish chunk.
+- For Text Completions, the finish choice has `text: ""`, `index: 0`, and `logprobs: null`.
+- A cancelled generation that sends a finish reason uses `stop`. A generation failure sends a JSON error before streaming starts, or an SSE error followed by `[DONE]` if a chunk has already been sent.
+- Chat Completions `usage` does not include `completion_tokens_details`. FLM reports total completion tokens but does not count reasoning tokens separately.
 
 ---
 

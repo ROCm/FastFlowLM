@@ -1018,6 +1018,22 @@ void TestShippedCatalogDeclaresTheDflashDependant() {
     TEST_REQUIRE(q38_info.at("files").get<std::vector<std::string>>() ==
                  (std::vector<std::string>{"config.json", "dflash_weight.q4nx"}));
     TEST_REQUIRE(models.get_model_info("qwen3.8-mtp:27b").second.at("name") == "Qwen3.8-27B-NPU2");
+
+    // Inkling-2-Mini with the DFlash2 drafter: the same engine and kernel folder as the base; the draft package holds
+    // the drafter and the token ids of its pruned head
+    const char* ink = "inkling-2-dflash2:mini";
+    TEST_REQUIRE(models.is_model_supported(ink));
+    TEST_REQUIRE(models.get_base_model(ink) == std::string("inkling-2:mini"));
+    const auto ink_info = models.get_model_info(ink).second;
+    TEST_REQUIRE(ink_info.at("name") == "Inkling-2-Mini-DFlash2-NPU2");
+    TEST_REQUIRE(ink_info.at("details").at("family") == "inkling-2-dflash2");
+    TEST_REQUIRE(ink_info.at("xclbin_folder") == "Inkling-2-Mini-NPU2");
+    TEST_REQUIRE(ink_info.at("files").get<std::vector<std::string>>() ==
+                 (std::vector<std::string>{"config.json", "dflash_weight.q4nx", "draft_vocab.txt"}));
+    const auto ink_base = models.get_model_info("inkling-2:mini").second;
+    TEST_REQUIRE(ink_base.at("name") == "Inkling-2-Mini-NPU2");
+    TEST_REQUIRE(!ink_base.contains("base_model") && !ink_base.contains("draft_model_path"));
+    TEST_REQUIRE(!dev04.is_model_supported(ink));
 }
 
 download_utils::DownloadRequest Request(const fs::path& source, const fs::path& destination,

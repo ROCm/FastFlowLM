@@ -56,8 +56,19 @@ The following endpoints are actively supported and maintained:
 - `v1/models`
 - `v1/chat/completions`
 - [`v1/responses`](../responses/) (stateless text generation and client-executed function calls)
+- [`POST /v1/messages`](../reasoning_and_tools/#anthropic-messages-clients) for Anthropic-compatible clients
 - `v1/audio/transcriptions` (Whisper with `--asr 1`, or a speech model such as [`r2t2:1.7b`](/docs/models/r2t2/) when it is the requested `model`)
 - [`v1/embeddings`](../../models/embeddinggemma.md)
+
+---
+
+## Troubleshoot a response with its request ID
+
+When reporting a failed request, copy the `x-request-id` response header. In the [OpenAI Python SDK](https://github.com/openai/openai-python#request-ids), use `completion._request_id` on a successful chat completion, `exc.request_id` on an `openai.APIStatusError`, or `stream.response.headers.get("x-request-id")` before iterating a stream. Browser JavaScript can read the header from an origin already allowed by the server.
+
+Search the server's standard output for `flm.http_response id=<the returned ID>`. The matching line gives the HTTP method, registered route (or `unmatched`), and status, even with content logging off. It marks the start of the response, **not** successful delivery or stream completion.
+
+Each HTTP attempt under `/v1`, including a retry, error or preflight, gets a fresh server ID. It is not an incoming client ID, a JSON completion ID or the `request_id` used to cancel generation. No ID is available if the server never sends headers or refuses the connection before it reads the target. `/api` responses are unchanged.
 
 ---
 
@@ -356,7 +367,7 @@ Streaming works the same way: each content chunk carries `choices[0].logprobs.co
 - The log probabilities are the model's own distribution, before temperature, top-k/top-p, penalties, or the grammar from `tool_choice` / `response_format` are applied. Under a grammar, the chosen token can be one the model itself thought unlikely.
 - Only `content` has log probabilities. Tokens of `reasoning_content` and of tool calls are left out, and chunks that carry them have `logprobs: null`.
 - `bytes` is `null` for special tokens such as end-of-turn, which can appear among `top_logprobs`. A token that holds only part of a UTF-8 character is named by its bytes, for example `"bytes:\xe4\xbd"`.
-- On `qwen3.8-mtp` and `qwen3.8-dflash2`, tokens produced by speculative decoding take their log probabilities from the batched pass that checks the draft. That pass runs different kernels from one-token decoding, so the values can differ slightly from what the same model reports with speculation off.
+- On `qwen3.8-mtp`, `qwen3.8-dflash2` and `inkling-2-dflash2`, tokens produced by speculative decoding take their log probabilities from the batched pass that checks the draft. That pass runs different kernels from one-token decoding, so the values can differ slightly from what the same model reports with speculation off.
 - `top_logprobs` without `logprobs=True`, or outside 0–20, gets HTTP 400.
 
 ---
