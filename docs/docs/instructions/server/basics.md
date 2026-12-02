@@ -12,7 +12,8 @@ This page explains the key concepts behind **Local LLM Servers**, including Fast
 ## Keeping two chat models loaded
 
 With `flm serve --max-loaded-models 2`, explicitly name the NPU or GPU chat
-model in each request. The server can retain one model per device. It still
+model in each request. A request that omits `model` goes to the most recently
+used resident model. The server can retain one model per device. It still
 runs one request at a time. `GET /api/ps` shows what is currently loaded;
 `GET /v1/models` is the catalog, not the resident set.
 

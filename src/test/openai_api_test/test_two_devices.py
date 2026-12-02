@@ -1,4 +1,13 @@
-"""Opt-in real NPU/GPU residency test. Start one server with both models installed."""
+"""Opt-in real NPU/GPU residency test. Start one server with both models installed.
+
+Manual-only for now (not wired into build-and-test.yml / npu_test/plan.py):
+- Test Windows HIPEP runs npu_test with --backend oga-hipep, where Plan.backend_serves()
+  separates NPU and GPU models so one run cannot plan or pull both halves of the pair.
+- The standby stx-halo runner dedicates 96 GB of its 128 GB to GPU memory, leaving ~32 GB
+  visible to Windows GlobalMemoryStatusEx(). available_host_mib() reads only Windows host
+  memory, so loading qwen3.5:4b followed by qwen3.5-oga-hipep:9b trips the conservative
+  headroom guard and falls back to single-model switching on that split.
+"""
 import argparse
 import json
 import statistics
