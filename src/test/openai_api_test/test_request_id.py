@@ -78,7 +78,7 @@ def normalized_scope_and_errors(api: Api) -> None:
 
 @case
 def cors_and_preflight_reuse(api: Api) -> None:
-    """The same socket can carry two attempts, not one connection-scoped ID."""
+    """Preflight closes the connection and the follow-up GET gets its own ID on a fresh socket."""
     mode = cors_mode(api)
     log = os.getenv('FLM_TEST_SERVER_LOG')
     offset = log_size(log) if log else 0
@@ -86,20 +86,22 @@ def cors_and_preflight_reuse(api: Api) -> None:
     with closing(connect(api)) as conn:
         conn.request('OPTIONS', '/v1/models', headers={**origin, 'Access-Control-Request-Method': 'GET',
                                                       'Access-Control-Request-Headers': 'x-example'})
+        first_sock = conn.sock
         first = conn.getresponse()
         first_id = response_id(first.headers)
+        expect((first.getheader('Connection') or '').lower() == 'close',
+               'preflight did not send Connection: close')
         first.read()
         if mode == 'off':
             expect(not any(k.lower().startswith('access-control-') for k in first.headers), 'CORS off changed')
-            conn.close()  # without preflight handling OPTIONS is an ordinary, socket-closing response
         else:
             expect(first.status == 200 and first.getheader('Access-Control-Allow-Headers') == 'x-example',
                    'preflight permissions changed')
             expect('x-request-id' not in exposed(first.headers), 'expose the ID only on actual responses')
-        sock = conn.sock
+        expect(conn.sock is None, 'HTTPConnection did not close the socket after preflight Connection: close')
         conn.request('GET', '/v1/models', headers=origin)
-        if mode != 'off':
-            expect(sock is not None and conn.sock is sock, 'preflight did not reuse the TCP connection')
+        expect(conn.sock is not None and conn.sock is not first_sock,
+               'follow-up GET did not use a new TCP connection')
         second = conn.getresponse()
         second_id = response_id(second.headers)
         expect(second.status == 200 and second_id != first_id, 'GET did not get its own ID')

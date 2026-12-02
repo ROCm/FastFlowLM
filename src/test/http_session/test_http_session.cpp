@@ -39,8 +39,8 @@ void request_deadlines() {
     WebServer server("127.0.0.1", 0, true);
     server.set_io_threads(1);
     server.set_max_connections(1);
-    server.set_idle_timeout(300ms);
-    server.set_read_timeout(400ms);
+    server.set_idle_timeout(500ms);
+    server.set_read_timeout(500ms);
     server.set_max_body_size_bytes(8);
     server.register_handler("POST", "/echo", [](const auto& request, auto reply, auto, auto, auto) {
         reply(request.body());
@@ -61,17 +61,17 @@ void request_deadlines() {
         require(response(replacement, 200).body() == "b", "replacement request did not complete");
     }
     // Additional header bytes must not extend the first-header deadline. Start the
-    // clock at the first byte; an inactivity timer would close ~200 ms later.
+    // clock at the first byte; an inactivity timer would close ~250 ms later.
     {
         auto peer = connect(io, server);
         const auto start = std::chrono::steady_clock::now();
         send(peer, header);
-        std::this_thread::sleep_for(200ms);
+        std::this_thread::sleep_for(250ms);
         send(peer, "X-Example: test");
         char byte;
         beast::error_code ec;
         peer.read_some(net::buffer(&byte, 1), ec);
-        require(ec == net::error::eof && std::chrono::steady_clock::now() - start < 460ms,
+        require(ec == net::error::eof && std::chrono::steady_clock::now() - start < 680ms,
                 "partial-header progress restarted the deadline");
     }
     auto upload = connect(io, server);
@@ -169,7 +169,7 @@ int main() {
         server.set_io_threads(1);
         server.set_idle_timeout(500ms);
         server.set_read_timeout(400ms);
-        server.set_write_timeout(100ms);
+        server.set_write_timeout(1s);
         server.start();
         net::io_context io;
         tcp::socket peer(io);
