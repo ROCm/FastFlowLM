@@ -13,8 +13,12 @@ This page explains the key concepts behind **Local LLM Servers**, including Fast
 
 With `flm serve --max-loaded-models 2`, explicitly name the NPU or GPU chat
 model in each request. A request that omits `model` goes to the most recently
-used resident model. The server can retain one model per device. It still
-runs one request at a time. `GET /api/ps` shows what is currently loaded;
+used resident model. Once both models are warm, two `POST /v1/chat/completions`
+requests that explicitly name models on different devices can generate at the
+same time, streamed or not. Requests on the same device queue in order. A model
+switch, an omitted model, or another inference endpoint waits for exclusive
+access. The default `--max-loaded-models 1` keeps turns serial.
+`GET /api/ps` shows what is currently loaded;
 `GET /v1/models` is the catalog, not the resident set.
 
 On Windows the reference pair is `qwen3.5:4b` (NPU) and `qwen3.5-oga-hipep:9b`

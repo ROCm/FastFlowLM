@@ -209,7 +209,7 @@ flm serve llama3.2:1b
 
 ### 🧠 Keep Two Chat Models Loaded (`--max-loaded-models`)
 
-By default (`--max-loaded-models 1`), the server keeps one chat model loaded at a time. To retain at most one NPU chat model and one GPU chat model between serial requests, pass `--max-loaded-models 2` (only `1` and `2` are accepted):
+By default (`--max-loaded-models 1`), the server keeps one chat model loaded at a time. To retain one NPU chat model and one GPU chat model and run explicitly named, warm Chat Completions on both devices concurrently, pass `--max-loaded-models 2` (only `1` and `2` are accepted):
 
 ```shell
 flm serve qwen3.5:4b --max-loaded-models 2
@@ -822,4 +822,3 @@ You can also change the `default_context_length` setting.
 > - **gemma3:4b** → up to **128k** tokens
 > - **gemma3:1b** → up to **32k** tokens
 > - **llama3.x** → up to **128k** tokens
-

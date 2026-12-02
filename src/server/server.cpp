@@ -125,12 +125,6 @@ std::array<char, 33> new_http_request_id() {
 } // namespace
 
 
-// Global NPU access control
-std::mutex g_npu_access_mutex;
-std::atomic<bool> g_npu_in_use{false};
-
-std::atomic<int> g_npu_active_requests{0};
-
 ///@brief get current time string, format: hh:mm:ss mm:dd:yyyy
 ///@return the current time string
 std::string get_current_time_string() {
@@ -240,33 +234,6 @@ void brief_print_message_request(nlohmann::json request) {
 ///@param request the request
 void brief_print_message_response(nlohmann::json request) {
 
-}
-
-// NPU Access Manager implementation
-bool AcceleratorAccessManager::try_acquire_npu_access() {
-    std::lock_guard<std::mutex> lock(g_npu_access_mutex);
-    if (g_npu_in_use.load()) {
-        return false; // NPU is already in use
-    }
-    g_npu_in_use.store(true);
-    g_npu_active_requests.fetch_add(1);
-    return true;
-}
-
-void AcceleratorAccessManager::release_npu_access() {
-
-    header_print("🔵 ", "Accelerator lock released");
-    std::lock_guard<std::mutex> lock(g_npu_access_mutex);
-    g_npu_in_use.store(false);
-    g_npu_active_requests.fetch_sub(1);
-}
-
-bool AcceleratorAccessManager::is_npu_available() {
-    return !g_npu_in_use.load();
-}
-
-int AcceleratorAccessManager::get_active_npu_requests() {
-    return g_npu_active_requests.load();
 }
 
 ///@brief HttpSession class implementation
@@ -477,7 +444,7 @@ void HttpSession::handle_request(bool cors) {
     // Clear the buffer after processing to prevent data accumulation
     buffer_.consume(buffer_.size());
 
-    if (!deferred && !is_streaming_.load()) {
+    if (!deferred && !is_streaming_.load() && !stream_finished_.load()) {
         write_response();
     } else {
         // For streaming responses, we need to handle connection cleanup differently
@@ -585,6 +552,7 @@ void HttpSession::start_client_disconnect_monitor(std::shared_ptr<CancellationTo
             if (ec) {
                 if (ec != net::error::operation_aborted && !token->completed()) {
                     token->cancel();
+                    self->server_.npu_request_coordinator_.cancel(token.get());
                     header_print("🔴 ", "Client socket wait failed; cancelling active request: " + ec.message());
                 }
                 return;
@@ -599,6 +567,7 @@ void HttpSession::start_client_disconnect_monitor(std::shared_ptr<CancellationTo
 
             if ((peek_ec || bytes_read == 0) && !token->completed()) {
                 token->cancel();
+                self->server_.npu_request_coordinator_.cancel(token.get());
                 header_print("🔴 ", "Client disconnected; cancelling active request");
                 return;
             }
@@ -688,7 +657,12 @@ void HttpSession::send_chunk_data(const json& data, bool is_final) {
 
 ///@brief WebServer implementation
 ///@param port the port
-WebServer::WebServer(std::string host, int port, bool cors) : acceptor(ioc, {net::ip::make_address(host), static_cast<unsigned short>(port)}), running(false), port(port), cors(cors) {
+WebServer::WebServer(std::string host, int port, bool cors)
+    : acceptor(ioc, {net::ip::make_address(host), static_cast<unsigned short>(port)}),
+      running(false), port(port), cors(cors), npu_request_coordinator_([this](auto task) {
+          auto timer = std::make_shared<net::steady_timer>(ioc, std::chrono::milliseconds(333));
+          timer->async_wait([timer, task = std::move(task)](beast::error_code ec) { if (!ec) task(); });
+      }) {
     origin_policy_.cors = cors;
     // On a loopback bind a request must also name a local Host (DNS rebinding); a server bound
     // to 0.0.0.0 or a LAN address is reached by names this process cannot know.
@@ -753,9 +727,10 @@ void WebServer::register_active_request(const std::string& request_id, std::shar
 
 ///@brief unregister active request
 ///@param request_id the request ID
-void WebServer::unregister_active_request(const std::string& request_id) {
+void WebServer::unregister_active_request(const std::string& request_id, const std::shared_ptr<CancellationToken>& token) {
     std::lock_guard<std::mutex> lock(active_requests_mutex_);
-    active_requests_.erase(request_id);
+    const auto it = active_requests_.find(request_id);
+    if (it != active_requests_.end() && it->second == token) active_requests_.erase(it);
 }
 
 ///@brief cancel request
@@ -805,19 +780,6 @@ void WebServer::do_accept() {
         });
 }
 
-///@brief process_next_npu_request Handles one queued NPU task at a time
-void WebServer::process_next_npu_request() {
-    npu_request_coordinator_.complete_current(
-        [this](AcceleratorRequestCoordinator::Task task) {
-            const auto remaining = npu_request_coordinator_.size();
-            header_print("🟡 ", "Dequeuing accelerator request (" +
-                std::to_string(remaining) + " remaining)...");
-            net::post(ioc, std::move(task));
-        },
-        [] { AcceleratorAccessManager::release_npu_access(); },
-        std::chrono::milliseconds(333));
-}
-
 ///@brief handle request
 ///@param req the request
 ///@param res the response
@@ -837,7 +799,6 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
     header_print("LOG", "Target: " << json_log::target(std::string_view(req.target().data(), req.target().size()), log_content));
     header_print("LOG", "Version: " << req.version());
     header_print("LOG", "Keep-Alive: " << req.keep_alive());
-    json request_json_log;
     bool is_json = false;
     try {
         if (!req.body().empty()) {
@@ -879,31 +840,45 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
     }
 
     const auto route_proto = flm::error_model::protocol_for_path(path);
-    // Decide if this handler needs exclusive NPU access.
-    bool needs_npu = requires_npu_access(std::string(req.method_string()), path);
+    const bool needs_npu = requires_npu_access(std::string(req.method_string()), path);
+    const bool is_chat = key == "POST /v1/chat/completions" && classify_chat_;
+    std::exception_ptr chat_parse_error;
+    if (is_chat && !req.body().empty()) {
+        try {
+            session->chat_request.body = json::parse(req.body());
+        } catch (...) {
+            // A full queue takes precedence over a malformed request, as on other routes.
+            chat_parse_error = std::current_exception();
+        }
+    }
+    auto cancellation_token = std::make_shared<CancellationToken>(session);
+    session->set_cancellation_token(cancellation_token);
 
     // Store stable pointers for deferred execution to avoid reference lifetime issues.
     auto* req_ptr = &req;
     auto* res_ptr = &res;
 
     // Define a task lambda with is_deferred flag
-    auto process_task = [this, it, route_proto, req_ptr, res_ptr, session, needs_npu, key, path, is_json](bool is_deferred) {
+    using Target = AcceleratorRequestCoordinator::Target;
+    auto process_task = [this, it, route_proto, req_ptr, res_ptr, session, needs_npu, path, is_json, is_chat,
+                         cancellation_token, chat_parse_error = std::move(chat_parse_error)](Target target, bool is_deferred) {
         auto& req_ref = *req_ptr;
         auto& res_ref = *res_ptr;
-        AcceleratorRequestCompletionGuard completion([this, needs_npu] {
-            if (needs_npu) process_next_npu_request();
+        AcceleratorRequestCompletionGuard completion([this, needs_npu, target] {
+            if (needs_npu) npu_request_coordinator_.complete(target);
         });
+        if (cancellation_token->cancelled()) {
+            session->close_connection();
+            return;
+        }
+        if (is_chat) session->chat_request.target = target;
 
         // Parse JSON request body
         json request_json;
         try {
-            if (!req_ref.body().empty()) {
-                if(is_json && !reads_raw_body(std::string(req_ref.method_string()), path))
-                    request_json = json::parse(req_ref.body());
-                //else 
-                    //do some parse to the MultiPart request?
-                    //std::map<std::string, MultipartPart> parts = parse_multipart(req_ref);
-            }
+            if (is_json && chat_parse_error) std::rethrow_exception(chat_parse_error);
+            if (is_json && !is_chat && !reads_raw_body(std::string(req_ref.method_string()), path))
+                request_json = json::parse(req_ref.body());
         }
         catch (const std::exception& e) {
             header_print("LOG", "Invalid JSON request body: " + json_log::what(e, flm::log_privacy::content_enabled()));
@@ -915,13 +890,10 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
             return;
         }
 
-        auto cancellation_token = std::make_shared<CancellationToken>(session);
-        session->set_cancellation_token(cancellation_token);
-
         std::string request_id;
-        if (request_json.is_object() && request_json.contains("request_id") &&
-            request_json["request_id"].is_string()) {
-            request_id = request_json["request_id"].get<std::string>();
+        const auto& tracking = is_chat && is_json ? session->chat_request.body : request_json;
+        if (tracking.is_object() && tracking.contains("request_id") && tracking["request_id"].is_string()) {
+            request_id = tracking["request_id"].get<std::string>();
         }
         else {
             static std::atomic<int> counter{ 0 };
@@ -929,12 +901,15 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
         }
 
         register_active_request(request_id, cancellation_token);
+        AcceleratorRequestCompletionGuard unregister([&] {
+            cancellation_token->complete();
+            unregister_active_request(request_id, cancellation_token);
+        });
 
         // catch is_deferred
-        auto send_response = [res_ptr, session, this, route_proto, request_id, needs_npu, is_deferred, cancellation_token](const json& response_data) {
+        auto send_response = [res_ptr, session, route_proto, is_deferred, cancellation_token](const json& response_data) {
             if (session && session->is_streaming()) {
                 cancellation_token->complete();
-                unregister_active_request(request_id);
                 if (!session->stream_finished()) {
                     const auto err = flm::error_model::extract_error(response_data)
                         .value_or(flm::error_model::ErrorValue{500, "server_error", "Internal server error"});
@@ -973,19 +948,17 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
             }
             if (session && !session->try_begin_response()) {
                 cancellation_token->complete();
-                unregister_active_request(request_id);
                 return;
             }
             *res_ptr = std::move(staged);
             cancellation_token->complete();
-            unregister_active_request(request_id);
 
             if (is_deferred && session) {
                 session->write_response_from_callback();
             }
         };
 
-        auto send_streaming_response = [session, this, request_id, needs_npu, cancellation_token](const json& data, bool is_final) {
+        auto send_streaming_response = [session, cancellation_token](const json& data, bool is_final) {
             if (is_final) {
                 cancellation_token->complete();
             }
@@ -993,14 +966,10 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
             if (session) {
                 session->write_streaming_response(data, is_final);
             }
-            if (is_final) {
-                unregister_active_request(request_id);
-            }
         };
 
         auto finish_with_error = [&](const flm::error_model::ErrorValue& err) {
             cancellation_token->complete();
-            unregister_active_request(request_id);
             if (session && session->is_streaming()) {
                 session->abort_open_stream(route_proto, err);
                 return;
@@ -1015,6 +984,7 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
         };
 
         try {
+            if (chat_parse_error) std::rethrow_exception(chat_parse_error);
             it->second(req_ref, send_response, send_streaming_response, session, cancellation_token);
         }
         catch (const json::parse_error& e) {
@@ -1048,19 +1018,19 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
     // --- Logic to run or queue the task ---
 
     if (!needs_npu) {
-        process_task(false); //  return false
+        process_task(Target::exclusive, false);
         return false;
     }
 
-    const auto admission = npu_request_coordinator_.admit([this, process_task]() { process_task(true); },
-                                                          [] { return AcceleratorAccessManager::try_acquire_npu_access(); });
+    const auto admission = npu_request_coordinator_.admit(cancellation_token.get(), [this, session, is_chat] {
+        return is_chat ? classify_chat_(session->chat_request.body) : Target::exclusive;
+    }, std::move(process_task));
     if (admission == AcceleratorRequestCoordinator::Admission::run_now) {
-        header_print("🟢 ", "Accelerator locked");
-        process_task(false); //  return false
         return false;
     }
 
     if (admission == AcceleratorRequestCoordinator::Admission::queue_full) {
+        cancellation_token->complete();
         apply_error_response(res, route_proto, flm::error_model::ErrorValue{
             503,
             "service_unavailable_error",
@@ -1072,8 +1042,10 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
         return false;
     }
 
+    // If the socket closed just before enqueue, its monitor could not yet remove it.
+    if (cancellation_token->cancelled()) npu_request_coordinator_.cancel(cancellation_token.get());
     header_print("🕒 ", "Accelerator busy, request queued (" +
-        std::to_string(npu_request_coordinator_.size()) + "/" +
+        std::to_string(npu_request_coordinator_.status().queued) + "/" +
         std::to_string(npu_request_coordinator_.capacity()) + "): " + key);
     return true;
 }
@@ -1089,6 +1061,7 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
     auto server = std::make_unique<WebServer>(args.host, args.port, args.cors);
     server->set_cors_origins(args.cors_origins);
     auto rest_handler = std::make_shared<RestHandler>(models, downloader, args, npu_device);
+    server->set_chat_classifier([rest_handler](const json& body) { return rest_handler->warm_chat_target(body); });
     
     // Register Ollama-compatible routes
     server->register_handler("POST", "/api/show",
@@ -1176,15 +1149,16 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
     
     // Add NPU status endpoint
     server->register_handler("GET", "/api/npu/status",
-        [](const http::request<http::string_body>& req,
+        [host = server.get()](const http::request<http::string_body>& req,
            std::function<void(const json&)> send_response,
            std::function<void(const json&, bool)> send_streaming_response,
            std::shared_ptr<HttpSession> session,
            std::shared_ptr<CancellationToken> cancellation_token) {
+            const auto status = host->accelerator_status();
             json response = {
-                {"npu_available", AcceleratorAccessManager::is_npu_available()},
-                {"active_requests", AcceleratorAccessManager::get_active_npu_requests()},
-                {"message", AcceleratorAccessManager::is_npu_available() ? "NPU is available" : "NPU is currently in use"}
+                {"npu_available", status.active == 0},
+                {"active_requests", status.active},
+                {"message", status.active == 0 ? "NPU is available" : "NPU is currently in use"}
             };
             send_response(response);
         });
@@ -1211,10 +1185,10 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
                         {"own_utilization_percent", d.usage.own}, {"memory_shared_bytes", d.shared},
                         {"memory_dedicated_bytes", d.dedicated}};
             };
-            const auto [busy, queued] = host->accelerator_status();
+            const auto [active, queued] = host->accelerator_status();
             send(json{{"devices", {row("npu", sample.npu), row("gpu", sample.gpu)}},
                       {"system_memory_available_bytes", sample.available}, {"sampled_at", sample.sampled_at},
-                      {"server", {{"accelerator_busy", busy}, {"queued_requests", queued}}}});
+                      {"server", {{"accelerator_busy", active != 0}, {"queued_requests", queued}}}});
         });
 
     // Add OpenAI endpoints
@@ -1290,11 +1264,9 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
                       std::function<void(const json&, bool)> send_streaming_response,
                       std::shared_ptr<HttpSession> session,
                       std::shared_ptr<CancellationToken> cancellation_token) {
-            json request_json;
-            if (!req.body().empty()) {
-                request_json = json::parse(req.body());
-            }
-            rest_handler->handle_openai_chat_completion(std::move(request_json), send_response, send_streaming_response, cancellation_token);
+            auto& chat = session->chat_request;
+            rest_handler->handle_openai_chat_completion(std::move(chat.body), send_response,
+                                                       send_streaming_response, cancellation_token, chat.target);
         });
     
     server->register_handler("POST", "/v1/messages",

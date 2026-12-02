@@ -30,6 +30,7 @@
 #include <memory>
 #include <functional>
 #include "prompt_cache.hpp"
+#include "accelerator_queue.hpp"
 
 using json = nlohmann::ordered_json;
 
@@ -104,10 +105,14 @@ public:
                       std::function<void(const json&)> send_response,
                       StreamResponseCallback send_streaming_response);
 
+    using Target = AcceleratorRequestCoordinator::Target;
+    /// Called under admission, outside an exclusive turn. Inspects published records only.
+    Target warm_chat_target(const json& request);
     void handle_openai_chat_completion(json request,
                                       std::function<void(const json&)> send_response,
                                       StreamResponseCallback send_streaming_response,
-                                      std::shared_ptr<CancellationToken> cancellation_token = nullptr);
+                                      std::shared_ptr<CancellationToken> cancellation_token = nullptr,
+                                      Target target = Target::exclusive);
     void handle_anthropic_messages(const json& request, std::function<void(const json&)> send_response,
                                    StreamResponseCallback send_streaming_response,
                                    std::shared_ptr<CancellationToken> cancellation_token);
@@ -141,6 +146,7 @@ private:
     struct ChatModel {
         flm::frontend::FrontendPtr engine;
         flm::backend::BackendSelection selection;
+        Target parallel_target = Target::exclusive;
         std::string tag;
         json ps_entry;
         int prefill_chunk = -1;
@@ -166,7 +172,7 @@ private:
     void run_chat_turn(const json& request, chat_sink& sink,
                        std::shared_ptr<CancellationToken> cancellation_token, bool discard_failed_stream_tail,
                        const std::string& effort_param = "reasoning_effort", int thinking_budget = 0,
-                       bool use_source_paths = false);
+                       bool use_source_paths = false, Target target = Target::exclusive);
 
 
     flm_rt::device* npu_device_inst;

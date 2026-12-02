@@ -6,12 +6,15 @@
 #include "accelerator_queue.hpp"
 #include "openai_generation_params.hpp"
 
+#include <atomic>
+#include <barrier>
 #include <cstdio>
 #include <fstream>
 #include <regex>
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 
 using namespace flm::http_guard;
 
@@ -115,6 +118,36 @@ void test_exclusive_fence_and_cancellation() {
     CHECK(queue.admit(&keys[2], gpu, run) == Admission::run_now);
     queue.complete(Target::gpu);
     queue.complete(Target::npu);
+}
+
+void test_cancel_racing_device_release() {
+    using Queue = AcceleratorRequestCoordinator;
+    using Target = Queue::Target;
+    Queue queue([](Queue::Task task) { task(); });
+    int keys[4];
+    for (int round = 0; round < 32; ++round) {
+        auto hold = [](Target, bool) {};
+        queue.admit(&keys[0], [] { return Target::npu; }, hold);
+        queue.admit(&keys[1], [] { return Target::gpu; }, hold);
+        std::atomic<unsigned> switches{0}, followers{0};
+        queue.admit(&keys[2], [] { return Target::exclusive; }, [&](Target target, bool) {
+            ++switches;
+            queue.complete(target);
+        });
+        queue.admit(&keys[3], [] { return Target::gpu; }, [&](Target target, bool) {
+            ++followers;
+            queue.complete(target);
+        });
+        std::barrier start(3);
+        auto release = [&](Target target) { start.arrive_and_wait(); queue.complete(target); };
+        std::thread a(release, Target::npu), b(release, Target::gpu);
+        start.arrive_and_wait();
+        queue.cancel(&keys[2]);
+        a.join();
+        b.join();
+        CHECK(switches <= 1 && followers == 1);
+        CHECK(queue.status().active == 0 && queue.status().queued == 0);
+    }
 }
 
 void test_route_path() {
@@ -416,6 +449,7 @@ void test_required_fields() {
 int main() {
     test_device_queue();
     test_exclusive_fence_and_cancellation();
+    test_cancel_racing_device_release();
     test_route_path();
     test_engine_routes_take_npu_queue();
     test_origins();
