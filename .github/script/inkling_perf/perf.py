@@ -198,30 +198,35 @@ def v8_split(txt):
 
 
 def table(R):
-    plain, spec = {}, {}
+    plain, specs = {}, {}
     for s in R["sessions"]:
         if s["name"].startswith("plain"):
             plain.update(s["cases"])
         elif s["name"].startswith("spec-"):
-            spec.update(s["cases"])
-    md = ["| case | prompt tok | ctx | plain tok/s | dflash2 tok/s | speedup | AL | hit % | cycle ms | prefill tok/s plain / dflash2 |",
-          "|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|"]
-    rows = []
-    for c in R["cases"]:
-        p, q = plain.get(c), spec.get(c)
-        if not p or not q:
-            continue
-        pt = statistics.mean(r["tps"] for r in p)
-        qt = statistics.mean(r["tps"] for r in q)
-        al, hit = q[-1]["al"], q[-1]["hit"]
-        cyc = round(1000 * (al + 1) / qt, 1) if al is not None and qt else None
-        rows.append({"case": c, "plain": pt, "spec": qt, "speedup": qt / pt if pt else None, "al": al, "cycle_ms": cyc})
-        md.append(f"| {c} | {p[0]['prompt']} | {CASES[c][4]} | {pt:.2f} | {qt:.2f} | {qt / pt:.2f}x | {al} | {hit} | {cyc} | "
-                  f"{statistics.mean(r['prefill_tps'] for r in p):.0f} / {statistics.mean(r['prefill_tps'] for r in q):.0f} |")
-    if rows:
-        tp = sum(r["plain"] for r in rows) / len(rows)
-        ts = sum(r["spec"] for r in rows) / len(rows)
-        md.append(f"| **mean tok/s** | | | {tp:.2f} | {ts:.2f} | {ts / tp:.2f}x | | | | |")
+            specs.setdefault(s.get("arm") or "default", {}).update(s["cases"])
+    md = []
+    for arm, spec in specs.items():
+        if len(specs) > 1:
+            md += [f"dflash2 host share **{arm}**", ""]
+        md += ["| case | prompt tok | ctx | plain tok/s | dflash2 tok/s | speedup | AL | hit % | cycle ms | prefill tok/s plain / dflash2 |",
+               "|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|"]
+        rows = []
+        for c in R["cases"]:
+            p, q = plain.get(c), spec.get(c)
+            if not p or not q:
+                continue
+            pt = statistics.mean(r["tps"] for r in p)
+            qt = statistics.mean(r["tps"] for r in q)
+            al, hit = q[-1]["al"], q[-1]["hit"]
+            cyc = round(1000 * (al + 1) / qt, 1) if al is not None and qt else None
+            rows.append({"case": c, "plain": pt, "spec": qt, "speedup": qt / pt if pt else None, "al": al, "cycle_ms": cyc})
+            md.append(f"| {c} | {p[0]['prompt']} | {CASES[c][4]} | {pt:.2f} | {qt:.2f} | {qt / pt:.2f}x | {al} | {hit} | {cyc} | "
+                      f"{statistics.mean(r['prefill_tps'] for r in p):.0f} / {statistics.mean(r['prefill_tps'] for r in q):.0f} |")
+        if rows:
+            tp = sum(r["plain"] for r in rows) / len(rows)
+            ts = sum(r["spec"] for r in rows) / len(rows)
+            md.append(f"| **mean tok/s** | | | {tp:.2f} | {ts:.2f} | {ts / tp:.2f}x | | | | |")
+        md.append("")
     v8 = [s for s in R["sessions"] if s["name"].startswith("v8-")]
     if v8:
         md += ["", "Per verify (median ms, INKLING2_V8_TIME=1): total = begin + apps (NPU runs, the host expert share "
@@ -256,6 +261,8 @@ def main():
     ap.add_argument("--v8-cases", default="chat1,code0")
     ap.add_argument("--omp-arms", default="default", help="comma list of OMP_NUM_THREADS values for the v8 sessions")
     ap.add_argument("--host-arms", default="", help="semicolon list of INKLING2_V8_HOST values c,r[@OMP_NUM_THREADS] (one server each)")
+    ap.add_argument("--spec-arms", default="default", help="semicolon list of INKLING2_V8_HOST c,r for the dflash2 table "
+                    "(default = the engine's own split); one table per arm")
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--skip-pull", action="store_true")
     a = ap.parse_args()
@@ -284,9 +291,12 @@ def main():
             group = [c for c in cases if CASES[c][4] == ctx]
             R["sessions"].append(session(flm, out, f"plain-{ctx}", ctx, group, a.reps, {"FLM_DISABLE_SPECULATION": "1"}))
             save()
-            for c in group:
-                R["sessions"].append(session(flm, out, f"spec-{c}", ctx, [c], a.reps, {}))
-                save()
+            for arm in [x.strip() for x in a.spec_arms.split(";") if x.strip()]:
+                env = {} if arm == "default" else {"INKLING2_V8_HOST": arm}
+                for c in group:
+                    tag = "" if arm == "default" else f"h{arm.replace(',', '-')}-"
+                    R["sessions"].append(session(flm, out, f"spec-{tag}{c}", ctx, [c], a.reps, env, arm=arm))
+                    save()
         for arm in [x for x in a.omp_arms.split(",") if x]:
             for c in [x for x in a.v8_cases.split(",") if x]:
                 env = {"INKLING2_V8_TIME": "1"}

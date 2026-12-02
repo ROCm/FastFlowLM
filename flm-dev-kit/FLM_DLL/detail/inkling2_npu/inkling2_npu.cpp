@@ -212,6 +212,11 @@ void inkling2_npu::Impl::make_v8() {
     try {
         this->v8 = std::make_unique<inkling2_verify8>(this->npu, xb, *this->fused);
         this->v8->sync_full = false;
+        // the host expert share per machine, from its physical cores (logical / 2, as the pool): 16 cores (Halo) keep
+        // c 16 r 2; fewer (HX 370: 12 cores, ~40 GB/s on the host, ~25 while the NPU rounds stream) take c 8 r 3,
+        // -13 ms per verify there, +20 on Halo. Never from timings: the share changes which experts the host
+        // computes, so the text, and a machine must always give the same text
+        if (std::max(1, (int)std::thread::hardware_concurrency()) / 2 < 16) this->v8->set_host_share(8, 3);
         // INKLING2_V8_HOST=c,r: the host expert share (tests)
         if (const char* hs = std::getenv("INKLING2_V8_HOST")) {
             int c, r;

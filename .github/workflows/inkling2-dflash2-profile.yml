@@ -30,10 +30,11 @@ env:
   WANT: point                                   # CPU classes that run the bench (point, halo, krackan, other)
   RUNNERS: "^xconucstr261$"                     # extended regex on the runner name; "" = any
   JOBS: "11"                                    # jobs fanned out over the sweep runners (11 Linux ones, 2026-12)
-  CASES: ""                                     # plain vs dflash2 table: none, the 46932826387 baseline has it
-  V8_CASES: chat1,code0,doc8k                   # INKLING2_V8_TIME cases, one server per host arm
+  CASES: "code0,code1,math0,math3,chat0,chat1,json0,prose,doc4k,doc8k,doc21k"   # plain vs dflash2 table
+  V8_CASES: ""                                  # INKLING2_V8_TIME cases, one server per host arm
   OMP_ARMS: ""                                  # OMP_NUM_THREADS per v8 session ("default" = one per core)
-  HOST_ARMS: "16,2;8,3;48,0"  # INKLING2_V8_HOST c,r[@OMP_NUM_THREADS] per arm (16,2 = shipped)
+  HOST_ARMS: ""                # INKLING2_V8_HOST c,r[@OMP_NUM_THREADS] per arm (16,2 = shipped)
+  SPEC_ARMS: "default;16,2"    # dflash2 table per host share (default = the engine's per-machine split)
   REPS: "1"
 
 jobs:
@@ -135,10 +136,9 @@ jobs:
           sha256sum new/lib/libinkling2_npu.so libs/libinkling2_npu.so
           cp -f libs/libinkling2_npu.so new/lib/libinkling2_npu.so
           export FLM_MODEL_PATH="${FLM_MODEL_PATH:-/scratch}"
-          export INKLING2_HOST_PHASE=1   # expert_rows phase times in the v8 time lines
           pgrep -a -x 'flm|flm-real' && echo "WARNING: other flm processes" || true
           python3 .github/script/inkling_perf/perf.py --flm new --out perf-out --cases "$CASES" --v8-cases "$V8_CASES" \
-            --omp-arms "$OMP_ARMS" --host-arms "$HOST_ARMS" --reps "$REPS" 2>&1 | tee perf-out.log
+            --omp-arms "$OMP_ARMS" --host-arms "$HOST_ARMS" --spec-arms "$SPEC_ARMS" --reps "$REPS" 2>&1 | tee perf-out.log
           rc=${PIPESTATUS[0]}
           mkdir -p perf-out && mv perf-out.log perf-out/
           echo "${{ steps.pick.outputs.cls }} $RUNNER_NAME" > perf-out/machine.txt
