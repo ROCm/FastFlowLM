@@ -549,27 +549,19 @@ void HttpSession::start_client_disconnect_monitor(std::shared_ptr<CancellationTo
                 return;
             }
 
-            if (ec) {
-                if (ec != net::error::operation_aborted && !token->completed()) {
-                    token->cancel();
-                    self->server_.npu_request_coordinator_.cancel(token.get());
-                    header_print("🔴 ", "Client socket wait failed; cancelling active request: " + ec.message());
-                }
-                return;
+            if (!ec) {
+                char byte;
+                self->socket_.receive(net::buffer(&byte, 1), tcp::socket::message_peek, ec);
             }
-
-            char peek_buffer = 0;
-            boost::system::error_code peek_ec;
-            std::size_t bytes_read = self->socket_.receive(
-                net::buffer(&peek_buffer, 1),
-                boost::asio::socket_base::message_peek,
-                peek_ec);
-
-            if ((peek_ec || bytes_read == 0) && !token->completed()) {
+            // The entire request has been read. EOF (FIN) closes only the peer's
+            // sending half; it can still read our reply, even after a queue wait.
+            // Don't rearm on EOF. A reset or a failed response write signals loss.
+            if ((ec == net::error::connection_reset || ec == net::error::connection_aborted ||
+                 ec == net::error::network_reset || ec == net::error::broken_pipe ||
+                 ec == net::error::timed_out) && !token->completed()) {
                 token->cancel();
                 self->server_.npu_request_coordinator_.cancel(token.get());
-                header_print("🔴 ", "Client disconnected; cancelling active request");
-                return;
+                header_print("🔴 ", "Client connection lost; cancelling request: " + ec.message());
             }
         });
 }

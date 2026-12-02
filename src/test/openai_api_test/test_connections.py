@@ -19,16 +19,20 @@ Usage::
 
 from __future__ import annotations
 
+import http.client
 import json
 import socket
+import threading
 import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import flm_api
 from flm_api import Api, case, expect
 from fixtures import user
+from test_two_devices import counted_turn, read_stream
 
 LIMIT = 10  # the default --socket
 DROPS = LIMIT + 2  # more than the limit, so a leak per drop cannot go unnoticed
@@ -111,8 +115,59 @@ def expect_exact_limit(api: Api) -> None:
                 sock.close()
         time.sleep(0.5)
         expect(got == admitted, f"with {idle} idle connections a request was "
-                                f"{'served' if got else 'turned away'}, expected "
-                                f"{'served' if admitted else 'turned away'} (leaked or double-released slots)")
+                                 f"{'served' if got else 'turned away'}, expected "
+                                 f"{'served' if admitted else 'turned away'} (leaked or double-released slots)")
+
+
+def half_closed_chat(api: Api, *, stream: bool, queued: bool) -> None:
+    body = api.body(user("Count from one to ten."), stream=stream, min_tokens=16, max_tokens=16)
+    if stream:
+        body["stream_options"] = {"include_usage": True}
+    with send_chat(api, body) as sock:
+        if queued:
+            url = api.url.replace("/v1/chat/completions", "/v1/flm/devices")
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                with urllib.request.urlopen(url, timeout=5) as state:
+                    if json.load(state)["server"]["queued_requests"] == 1:
+                        break
+                time.sleep(0.025)
+            else:
+                raise AssertionError("request never entered the queue before half-close")
+        # The complete HTTP request precedes FIN. The receive half is still open.
+        sock.shutdown(socket.SHUT_WR)
+        with http.client.HTTPResponse(sock) as response:
+            response.begin()
+            expect(response.status == 200, f"half-closed client got HTTP {response.status}")
+            if stream:
+                _, _, tokens = read_stream(response, api.model)  # content, finish and [DONE]
+            else:
+                expect(response.headers.get_content_type() == "application/json", "expected JSON")
+                reply = json.load(response)
+                choice = reply["choices"][0]
+                message = flm_api.check_message_contract(choice)
+                expect(reply["model"] == api.model and choice["finish_reason"] in ("stop", "length"), str(choice))
+                expect(message.get("content") or message.get("reasoning_content"), "empty half-close reply")
+                tokens = reply["usage"]["completion_tokens"]
+            expect(tokens == 16, f"half-close truncated the reply to {tokens} tokens")
+
+
+@case
+def write_half_close_idle(api: Api) -> None:
+    for stream in (True, False):
+        half_closed_chat(api, stream=stream, queued=False)
+
+
+@case
+def write_half_close_queued(api: Api) -> None:
+    endpoint = api.url.removesuffix("/v1/chat/completions")
+    for stream in (True, False):
+        started = threading.Event()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            leader = pool.submit(counted_turn, endpoint, api.model, 96, started.set)
+            expect(started.wait(api.timeout), "no content from leading request")
+            half_closed_chat(api, stream=stream, queued=True)
+            expect(len(leader.result()) > 1, "leading stream did not finish normally")
 
 
 @case
