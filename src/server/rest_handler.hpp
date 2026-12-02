@@ -8,6 +8,7 @@
  */
 #pragma once
 #include <array>
+#include <atomic>
 #include <optional>
 #include <mutex>
 
@@ -70,9 +71,9 @@ public:
                       std::function<void(const json&)> send_response,
                       StreamResponseCallback send_streaming_response);
     
-    void handle_models_openai(const json& request,
-                            std::function<void(const json&)> send_response,
-                            StreamResponseCallback send_streaming_response);
+    json model_inventory(std::string_view target);
+    json health();
+    json prompt_diagnostic(std::string_view path, const json& request);
 
     void handle_ps(const json& request,
                     std::function<void(const json&)> send_response,
@@ -131,6 +132,12 @@ public:
         std::shared_ptr<CancellationToken> cancellation_token = nullptr);
 
 private:
+    struct DiagnosticFrontend {
+        std::mutex mutex; // the private tokenizer and template have mutable working storage
+        std::unique_ptr<AutoModel> renderer;
+        std::unique_ptr<Tokenizer> tokenizer;
+        bool default_think;
+    };
     struct ChatModel {
         flm::frontend::FrontendPtr engine;
         flm::backend::BackendSelection selection;
@@ -141,6 +148,8 @@ private:
         bool active_tool_reasoning = false;
         bool calibrated = false;
         PromptCache prompt_cache;
+        /// \brief this slot's prompt renderer and tokenizer for /tokenize, /detokenize and /apply-template; null when unsupported
+        std::shared_ptr<DiagnosticFrontend> diagnostic;
     };
     ChatModel* ensure_model_loaded(const std::string& model_tag,
                              const std::string& request_backend = "", std::string* refusal = nullptr);
@@ -180,6 +189,7 @@ private:
     model_list& supported_models;
     ModelDownloader& downloader;
     std::mutex model_info_mutex;
+    std::atomic<bool> model_loading_{false};
     std::string default_model_tag;
     bool modelscope;
     bool asr;

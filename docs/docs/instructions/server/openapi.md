@@ -53,12 +53,14 @@ FLM follows the OpenAI API format in **Server Mode**.
 
 The following endpoints are actively supported and maintained:
 
-- `v1/models`
+- `v1/models` and [`/v1/models/{id}`](../model_capabilities/) (supports `?installed=true`)
 - `v1/chat/completions`
 - [`v1/responses`](../responses/) (stateless text generation and client-executed function calls)
 - [`POST /v1/messages`](../reasoning_and_tools/#anthropic-messages-clients) for Anthropic-compatible clients
 - `v1/audio/transcriptions` (Whisper with `--asr 1`, or a speech model such as [`r2t2:1.7b`](/docs/models/r2t2/) when it is the requested `model`)
 - [`v1/embeddings`](../../models/embeddinggemma.md)
+- [`GET /health`](../model_capabilities/#check-readiness-and-inspect-a-prompt) (readiness check)
+- [`POST /tokenize`, `POST /detokenize`, `POST /apply-template`](../model_capabilities/#check-readiness-and-inspect-a-prompt) (resident prompt inspection, without a `/v1` prefix)
 
 ---
 

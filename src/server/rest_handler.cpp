@@ -12,6 +12,7 @@
 #include "http_guard.hpp"
 #include "openai_generation_params.hpp"
 #include "openai_response_id.hpp"
+#include "prompt_tokens.hpp"
 #include "wstream_buf.hpp"
 #include "streaming_ostream.hpp"
 #include "streaming_ostream_openai.hpp"
@@ -688,10 +689,17 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
             auto* existing = chat_models[index].get();
             if (!existing || existing->tag != plan.tag || existing->selection.backend != plan.selection.backend ||
                 existing->selection.provider != plan.selection.provider) return nullptr;
+            std::lock_guard lock(model_info_mutex); // /health and prompt diagnostics read it concurrently
             last_chat = index;
             return existing;
         };
         if (auto* existing = hit()) return existing;
+
+        struct LoadGuard {
+            std::atomic<bool>& flag;
+            explicit LoadGuard(std::atomic<bool>& f) : flag(f) { flag.store(true, std::memory_order_release); }
+            ~LoadGuard() { flag.store(false, std::memory_order_release); }
+        } loading_guard(model_loading_);
 
         auto* device = plan.prepare_device(npu_device_inst, power_mode);
         switch (downloader.is_model_downloaded(plan.tag, false, /*fast_check=*/true)) {
@@ -768,6 +776,19 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
         auto& details = record->ps_entry["details"];
         if (!id.empty()) details["backend"] = id;
         if (auto d = flm::backend::device_for_backend(id); !d.empty()) details["device"] = d;
+        // A private renderer and tokenizer let /tokenize, /detokenize and /apply-template
+        // inspect this slot's prompts without touching its engine. It lives and dies with the slot.
+        try {
+            if (auto renderer = record->engine->make_prompt_renderer()) {
+                auto view = std::make_shared<DiagnosticFrontend>();
+                view->default_think = renderer->thinking_enabled();
+                view->renderer = std::move(renderer);
+                view->tokenizer = std::make_unique<Tokenizer>(path);
+                record->diagnostic = std::move(view);
+            }
+        } catch (const std::exception&) {
+            header_print("WARNING", "Prompt diagnostics unavailable for this model");
+        }
         std::lock_guard lock(model_info_mutex);
         last_chat = index;
         chat_models[index] = std::move(record);
@@ -1333,19 +1354,55 @@ void RestHandler::handle_version(const json& request,
     send_response(response);
 }
 
-///@brief Handle the models request (open ai)
-///@param request the request
-///@param send_response the send response
-///@param send_streaming_response the send streaming response
-void RestHandler::handle_models_openai(const json& request,
-    std::function<void(const json&)> send_response,
-    StreamResponseCallback send_streaming_response) {
-    try {
-        send_response(supported_models.get_all_models_openai(this->ctx_length));
+/// Catalog metadata does not require a live engine or a model download.
+json RestHandler::model_inventory(std::string_view target) {
+    const auto raw_id = flm::http_guard::model_detail_id(flm::http_guard::route_path(target));
+    const auto id = raw_id.empty() ? raw_id : supported_models.rectify_model_tag(raw_id);
+    bool installed_only = false;
+    auto q = target.find('?');
+    if (q != target.npos) {
+        auto query = target.substr(q + 1);
+        while (!query.empty()) {
+            const auto end = query.find('&');
+            const auto field = query.substr(0, end);
+            if (field == "installed=true") installed_only = true;
+            else if (field == "installed=false") installed_only = false;
+            else if (field == "installed" || field.starts_with("installed="))
+                return flm::error_model::make_error(400, "installed must be true or false", "installed");
+            if (end == query.npos) break;
+            query.remove_prefix(end + 1);
+        }
     }
-    catch (const std::exception& e) {
-        send_response(flm::error_model::make_error(500, e.what()));
+    auto catalog = supported_models.get_all_models_openai(ctx_length);
+    auto& rows = catalog.at("data");
+    for (auto& row : rows) {
+        const auto& tag = row.at("id").get_ref<const std::string&>();
+        if (!id.empty() && id != tag) continue;
+        bool installed = false;
+        try {
+            installed = downloader.is_model_downloaded(tag, true, true) == ModelDownloader::ModelStatus::Ready;
+        } catch (const std::exception&) {
+            // A partial, malformed, or vanished package is not usable. Keep the other entries visible.
+        }
+        row["installed"] = installed;
+        if (!id.empty()) return row;
     }
+    if (!raw_id.empty()) return UnknownModelResponse(raw_id);
+    if (installed_only)
+        rows.erase(std::remove_if(rows.begin(), rows.end(), [](const auto& r) {
+            return r.at("installed") == false;
+        }), rows.end());
+    return catalog;
+}
+
+json RestHandler::health() {
+    std::lock_guard lock(model_info_mutex);
+    if (model_loading_.load(std::memory_order_acquire))
+        return flm::error_model::make_error(503, "Model load in progress");
+    // With two resident chat models, report the most recently used one: it is the
+    // model a request without a "model" field would use.
+    const auto tag = current_chat_tag();
+    return json{{"status", "ok"}, {"model", tag == "model-faker" ? json(nullptr) : json(tag)}};
 }
 
 ///@brief Handle the ps request
@@ -1516,6 +1573,107 @@ static bool resolve_chat_reasoning_effort(const json& request, bool is_inkling, 
     }
     resolved_effort = std::move(canonical);
     return true;
+}
+
+json RestHandler::prompt_diagnostic(std::string_view path, const json& request) {
+    using flm::error_model::make_error;
+    if (!request.is_object()) return make_error(400, "Expected a JSON object");
+    const bool has_model = has_value(request, "model");
+    if (has_model && !request.at("model").is_string())
+        return make_error(400, "Expected a model ID", "model");
+    std::optional<std::string> canonical;
+    if (has_model) {
+        const auto& name = request.at("model").get_ref<const std::string&>();
+        canonical = supported_models.rectify_model_tag(name);
+        if (!supported_models.is_model_supported(*canonical)) return UnknownModelResponse(name);
+    }
+    // Any resident chat slot may be inspected; without a model, the most recently used one.
+    std::shared_ptr<DiagnosticFrontend> host;
+    bool resident = false;
+    {
+        std::lock_guard lock(model_info_mutex);
+        const ChatModel* chosen = nullptr;
+        if (canonical) {
+            for (std::size_t i : {last_chat, 1 - last_chat})
+                if (chat_models[i] && chat_models[i]->tag == *canonical) { chosen = chat_models[i].get(); break; }
+        } else {
+            chosen = chat_models[last_chat].get();
+        }
+        resident = chosen != nullptr;
+        if (chosen) host = chosen->diagnostic;
+    }
+    if (canonical && !resident) return make_error(409, "The requested model is not resident", "model");
+    if (!resident) return make_error(503, "No chat model is ready");
+    if (!host) return make_error(501, "Prompt diagnostics are not supported for this frontend", "model");
+    std::lock_guard lock(host->mutex);
+    if (path != "/apply-template") return flm::prompt_tokens(path, request, *host->tokenizer);
+
+    for (const auto& item : request.items()) {
+        const auto& key = item.key();
+        if (key != "model" && key != "messages" && key != "tools" && key != "tool_choice" &&
+            key != "think" && key != "reasoning_effort" && key != "continue_final_message")
+            return make_error(400, "Unsupported template-preview option", key);
+    }
+    auto msgs = request.find("messages");
+    if (msgs == request.end() || !msgs->is_array() || msgs->empty())
+        return make_error(400, "Expected a nonempty array of messages", "messages");
+    for (const auto& message : *msgs) {
+        if (!message.is_object() || !message.contains("role") || !message.at("role").is_string())
+            return make_error(400, "Expected a chat message with a role", "messages");
+        if (has_value(message, "images") || has_value(message, "audios"))
+            return make_error(400, "Only text content can be previewed", "messages");
+        if (has_value(message, "tool_calls")) {
+            const auto& calls = message.at("tool_calls");
+            if (!calls.is_array()) return make_error(400, "Expected tool_calls to be an array", "messages");
+            for (const auto& call : calls) {
+                if (!call.is_object()) return make_error(400, "Expected each tool call to be an object", "messages");
+                if (has_value(call, "function") && !call.at("function").is_object())
+                    return make_error(400, "Expected tool call function to be an object", "messages");
+                const auto& fn = has_value(call, "function") ? call.at("function") : call;
+                if (!fn.contains("name") || !fn.at("name").is_string())
+                    return make_error(400, "Expected each tool call to name a function", "messages");
+            }
+        }
+        const auto content = message.find("content");
+        if (content == message.end() || content->is_string() || content->is_null()) continue;
+        if (!content->is_array()) return make_error(400, "Expected text content", "messages");
+        for (const auto& part : *content) {
+            if (!part.is_object() || !part.contains("type") || part.at("type") != "text" ||
+                !part.contains("text") || !part.at("text").is_string())
+                return make_error(400, "Only text content can be previewed", "messages");
+        }
+    }
+    auto tools = value_or(request, "tools", json::array());
+    if (!tools.is_array()) return make_error(400, "Expected a tools array", "tools");
+    std::string error;
+    chat_constraint_request constraint;
+    if (!chat_constraint_request_from_openai(request, tools, constraint, error))
+        return make_error(400, error, "tool_choice");
+    if (constraint.tool_choice == chat_tool_choice::NONE) tools.clear();
+    if (!tools.empty() && !host->renderer->tools_enabled())
+        return make_error(400, "This model does not render tool definitions", "tools");
+    bool continued = false;
+    if (!continue_request_from_openai(request, *msgs, constraint, continued, error))
+        return make_error(400, error, "continue_final_message");
+    std::optional<std::string> effort;
+    if (!resolve_chat_reasoning_effort(request, false, false, false, effort, error, "reasoning_effort"))
+        return make_error(400, error, "reasoning_effort");
+    if (has_value(request, "think") && !request.at("think").is_boolean())
+        return make_error(400, "Expected a boolean", "think");
+    auto& renderer = *host->renderer;
+    if (continued && (renderer.single_turn || !renderer.supports_continue_final_message()))
+        return make_error(400, "This model cannot continue the final message", "continue_final_message");
+    renderer.configure_parameter("enable_think", value_or(request, "think", host->default_think));
+    if (effort) renderer.configure_parameter("reasoning_effort", *effort);
+    try {
+        auto messages = normalize_template(flm::chat::normalize_messages(*msgs, renderer.message_roles()));
+        if (messages.empty()) return make_error(400, "No nonempty messages", "messages");
+        if (continued && !(error = continue_final_message_error(messages)).empty())
+            return make_error(400, error, "continue_final_message");
+        return json{{"prompt", renderer.apply_chat_template(messages, tools, continued)}};
+    } catch (const flm::chat::message_error& e) {
+        return make_error(400, e.what(), "messages");
+    }
 }
 
 void RestHandler::handle_anthropic_messages(const json& request, std::function<void(const json&)> send,
