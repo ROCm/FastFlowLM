@@ -261,7 +261,8 @@ void minicpm_v_4_7_bf16_npu::Impl::_load_vision(){
         }
         factory->enable_mm(npu->register_xclbin(mm_a), npu->register_xclbin(mm_b), mcv_bf16_npu::vision_mm_rtp_addresses{}, mm_c_mgr, mm_p_mgr);
 #if FLM_MINICPM_RECONFIG_SUPPORTED
-        // opt-in (FLM_MINICPM_V_VISION_SINGLE_CTX=1): attention dispatches in vision_mm_a's context between in-stream reconfigurations
+        // default on (FLM_MINICPM_V_VISION_SINGLE_CTX=0 switches it off): attention dispatches in the matmul design's context
+        // (vision_mm_p when P is in use, else vision_mm_a) between in-stream reconfigurations
         factory->enable_single_context(npu->is_preemption_enabled(), dir, attn_used);
 #endif
         this->image_mod = std::make_unique<mcv_bf16::vision_tower>(vision_desc, std::move(factory));

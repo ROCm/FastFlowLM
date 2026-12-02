@@ -407,7 +407,7 @@ private:
         bool             have_seq = false;
         std::vector<int> perm;
 #if FLM_MINICPM_RECONFIG_SUPPORTED
-        npu_app          app_sc;            //!< the same sequence for vision_mm_a's hw_context (single-context path)
+        npu_app          app_sc;            //!< the same sequence for the home design's hw_context (single-context path)
         bool             sc_created = false;
         bool             sc_have_seq = false;
         std::vector<int> sc_perm;
@@ -415,7 +415,7 @@ private:
     };
 
 #if FLM_MINICPM_RECONFIG_SUPPORTED
-    /// the slot's attention sequence for the vision_mm_a context (built once per shape, like the vision_attn one)
+    /// the slot's attention sequence for the home context (built once per shape, like the vision_attn one)
     void _prepare_sc(slot& s, int L_pad, int L, int n, const int* head_perm) {
         if (!s.sc_created) { s.app_sc = sc_->home->create_app(); s.sc_created = true; }
         const bool same = head_perm == nullptr ? s.sc_perm.empty()
@@ -429,11 +429,11 @@ private:
     }
 
     /// One submission for one dispatch. The array is reconfigured to vision_attn first unless a previous dispatch of this call left it
-    /// there (armed_), and back to vision_mm_a after the last dispatch of the call (grp_last_): a call with several groups (a 720p image
+    /// there (armed_), and back to the home design after the last dispatch of the call (grp_last_): a call with several groups (a 720p image
     /// attends its source view and its slices separately) enters and leaves the attention configuration once, like the two-context path
     /// switches once. Returns false when the submission failed: the single-context path is then off for good (armed_ cleared) and the caller
-    /// runs this dispatch through vision_attn's own context, which also makes the firmware load that PDI, so the next vision_mm_a dispatch
-    /// reloads design A's instead of trusting a half-reconfigured array. Redoing the dispatch is harmless whichever part of the submission
+    /// runs this dispatch through vision_attn's own context, which also makes the firmware load that PDI, so the next home-design dispatch
+    /// reloads its PDI instead of trusting a half-reconfigured array. Redoing the dispatch is harmless whichever part of the submission
     /// failed, and so is a failed leave: the attention already ran and is simply run again.
     bool _launch_single_ctx(slot& sl, int L_pad, int L, int n, const int* head_perm,
                             buffer<bf16>& q, buffer<bf16>& k, buffer<bf16>& v, buffer<bf16>& o) {
@@ -476,9 +476,9 @@ private:
         }
     }
 
-    /// An exception left a call (or the previous call ended) with the array still in the attention configuration of vision_mm_a's context:
-    /// the firmware believes design A is loaded, so the next matmul would run on the wrong array. Disable the path and run one dispatch in
-    /// vision_attn's own context so that the firmware reloads design A's PDI for the next matmul.
+    /// An exception left a call (or the previous call ended) with the array still in the attention configuration of the home context:
+    /// the firmware believes the home design is loaded, so the next matmul would run on the wrong array. Disable the path and run one
+    /// dispatch in vision_attn's own context so that the firmware reloads the home design's PDI for the next matmul.
     void _abort_armed() {
         if (!armed_) return;
         armed_ = false;
@@ -635,7 +635,7 @@ private:
 #if FLM_MINICPM_RECONFIG_SUPPORTED
     vision_attn_reconfig*               sc_      = nullptr;
     path_mode                           mode_    = path_mode::AUTO;
-    bool                                armed_   = false;   //!< the array is in vision_attn's configuration inside vision_mm_a's context
+    bool                                armed_   = false;   //!< the array is in vision_attn's configuration inside the home context
     bool                                grp_last_ = true;   //!< the dispatch being made is the last of its call (leaves the configuration)
     slot*                               last_slot_ = nullptr;
 #endif

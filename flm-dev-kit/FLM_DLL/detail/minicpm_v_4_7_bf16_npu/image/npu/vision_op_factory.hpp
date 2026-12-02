@@ -87,15 +87,19 @@ public:
     }
 
 #if FLM_MINICPM_RECONFIG_SUPPORTED
-    /// FLM_MINICPM_V_VISION_SINGLE_CTX=1: let the attention dispatches run in vision_mm_a's context between two in-stream
-    /// reconfigurations (see vision_attn_reconfig.hpp). Call after enable_mm(), before make_attn(). Builds the transactions
+    /// FLM_MINICPM_V_VISION_SINGLE_CTX=1: let the attention dispatches run in the matmul design's context between two in-stream
+    /// reconfigurations (see vision_attn_reconfig.hpp). The home is vision_mm_p when design P is in use (it then runs every
+    /// matmul but the merger's fc2), else vision_mm_a. Call after enable_mm(), before make_attn(). Builds the transactions
     /// and validates them with a known-answer test; any failure leaves the separate-context path in charge.
     /// \param dir the model's xclbin directory
     /// \param attn the attention xclbin attn_mgr was registered from
     void enable_single_context(bool preemption_enabled, const std::string& dir, const std::string& attn) {
         if (!vision_attn_reconfig::requested() || !mm_on_device()) return;
         sc_ = std::make_unique<vision_attn_reconfig>();
-        sc_->build(preemption_enabled, arena_a_->mgr(), dir, attn);
+        const bool home_p = _p_in_use();
+        npu_app_manager* home = home_p ? arena_p_->mgr() : arena_a_->mgr();
+        const std::string home_xclbin = dir + (home_p ? "/vision_mm_p.xclbin" : "/vision_mm_a.xclbin");
+        sc_->build(preemption_enabled, home, home_xclbin, attn);
         if (sc_->built) _self_test();
     }
 #endif
@@ -103,11 +107,14 @@ public:
     const char* name() const override { return mm_on_device() ? "npu" : "npu-attn"; }
 
 private:
+    /// the same test npu_vision_mm_op uses to put an op on P (its N check aside: the self-test's N of 1152 passes it)
+    bool _p_in_use() const { return arena_p_ && !mm_p_disabled() && preround_enabled(); }
+
 #if FLM_MINICPM_RECONFIG_SUPPORTED
     /// Known-answer test of the single-context attention on the real overlays, once at load, on an NPU this process has to itself:
     /// 512 deterministic rows (16 heads x 72) through vision_attn's own context (reference) and through the round trip -- 4 round trips,
     /// one of them twice in a row, and a two-group call (the array stays in the attention configuration between its two dispatches) --
-    /// each followed by a design-A matmul of fixed data. Attention outputs and matmul outputs must be
+    /// each followed by a matmul of fixed data on the home design (N 1152: P when it is the home, else A). Attention outputs and matmul outputs must be
     /// bit-identical to the references (same overlays, same sequences, deterministic arithmetic), so a replay that does not restore
     /// the array is caught. Any exception, timeout or mismatch disables the path for the process.
     void _self_test() {
@@ -117,7 +124,7 @@ private:
             minicpm_bf16_reconfig::disable("another process has hw contexts on the NPU (" + ver + ")");
             return;
         }
-        constexpr int LT = 512, H = 16, DH = 72, D = H * DH;   // D = 1152 = 3 x A's tile_N 384 and K
+        constexpr int LT = 512, H = 16, DH = 72, D = H * DH;   // D = 1152 = 3 x the 384 tile_N of A and P, and K
         npu_vision_attn_op op(attn_mgr_, rtp_, sc_.get());
         try {
             uint64_t st = 0xD1B54A32D192ED03ULL;
@@ -155,7 +162,7 @@ private:
                 }
                 std::memset(y_sc.data(), 0xFF, y_sc.size() * sizeof(float));
                 mm->run(x.data(), LT, y_sc.data());
-                if (!same(y_sc, y_ref)) throw std::runtime_error("design A matmul after round trip " + std::to_string(n_trips) + " differs from the reference (array state not restored)");
+                if (!same(y_sc, y_ref)) throw std::runtime_error(sc_->home_name + " matmul after round trip " + std::to_string(n_trips) + " differs from the reference (array state not restored)");
             }
             op.set_path_mode(npu_vision_attn_op::path_mode::CONTEXT_ONLY);
             std::memset(o_sc.data(), 0xFF, o_sc.size() * sizeof(float));
@@ -165,10 +172,10 @@ private:
             op.run_views(q.data(), k.data(), v.data(), D, two_groups, o_sc.data());
             if (!same(o_sc, o_ref2)) throw std::runtime_error("two-group attention through vision_attn's context after the round trips differs from the reference");
             sc_->validated = true;
-            header_print_r("INFO", "minicpm_v: vision single-context reconfiguration self-test passed (" << n_trips << " round trips + matmul checks; " << ver << ")");
+            header_print_r("INFO", "minicpm_v: vision single-context reconfiguration self-test passed (home " << sc_->home_name << ", " << n_trips << " round trips + matmul checks; " << ver << ")");
         } catch (const std::exception& e) {
             minicpm_bf16_reconfig::disable(std::string("vision self-test failed: ") + e.what() + " (" + ver + ")");
-            // recovery: a dispatch in vision_attn's own context makes the firmware load that PDI, so the next matmul reloads design A's
+            // recovery: a dispatch in vision_attn's own context makes the firmware load that PDI, so the next matmul reloads the home design's
             try {
                 std::vector<float> z((size_t)LT * D, 0.0f), o((size_t)LT * D);
                 op.set_path_mode(npu_vision_attn_op::path_mode::CONTEXT_ONLY);
@@ -186,7 +193,7 @@ private:
     // declared before the arenas: it must outlive everything that submits to it
     std::unique_ptr<dispatch_lane>   lane_ = std::make_unique<dispatch_lane>();
     std::unique_ptr<vision_mm_arena> arena_a_, arena_b_, arena_c_, arena_p_;
-    // declared last: destroyed first (its chains hold apps of arena A's manager)
+    // declared last: destroyed first (its chains hold apps of the home arena's manager)
     std::unique_ptr<vision_attn_reconfig> sc_;
 };
 

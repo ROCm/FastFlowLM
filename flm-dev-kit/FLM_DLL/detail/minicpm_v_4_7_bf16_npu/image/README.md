@@ -136,8 +136,8 @@ arithmetic in the same order whatever the chunking, so `image_embeds` are
 **bit-identical** to the sequential path (checked by hash on every encode).
 
 Context switches (mm <-> attn, two per block) are ~2.4 ms each and cost ~130 ms an image whatever the host does.
-Single-context reconfiguration (default on; `FLM_MINICPM_V_VISION_SINGLE_CTX=0` switches it off) replaces them: the attention dispatches of a call run in `vision_mm_a`'s
-hw_context between two in-stream reconfigurations of the array
+Single-context reconfiguration (default on; `FLM_MINICPM_V_VISION_SINGLE_CTX=0` switches it off) replaces them: the attention dispatches of a call run in the
+matmul design's hw_context (the "home": `vision_mm_p` when design P is in use, else `vision_mm_a`) between two in-stream reconfigurations of the array
 (`npu/vision_attn_reconfig.hpp`; the mechanism, its lock quiesce and its safeguards are
 `../minicpm_v_bf16_reconfig.hpp`'s). A call with several
 dispatches (a 720p image attends its source view and its slices separately) enters the
@@ -146,7 +146,7 @@ against 4.9 ms for two context switches (measured on the shipped overlays); an i
 80-100 ms (448x448: 423 -> 333 ms TTFT, 1080p: 1727 -> 1647 ms). Gates, each falling back to
 the separate contexts: built (no preemption, CDOs parse), validated (a known-answer test at
 load: attention rows through the round trip and through a two-dispatch call must equal the
-separate-context result bit for bit, and a design-A matmul before and after must too), and
+separate-context result bit for bit, and a home-design matmul before and after must too), and
 per call (not disabled, this process owns every hw_context on the NPU). A failure disables
 it for the process (one kill switch; in the Q4 engine it is shared with `FLM_MINICPM_SINGLE_CTX`, the
 language model's attention, which this engine does not have) and the dispatch is redone through `vision_attn`'s own context. Off on
