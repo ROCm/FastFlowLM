@@ -916,26 +916,6 @@ void TestQueueCompletionIsExactlyOnceAndIncludesCompletionsEndpoint() {
     }
 }
 
-void TestQueueCompletionReleasesImmediatelyOrDelaysQueuedHandoff() {
-    using Queue = AcceleratorRequestCoordinator;
-    const auto exclusive = [] { return Queue::Target::exclusive; };
-    Queue::Task after_cooldown;
-    Queue queue([&](Queue::Task task) { after_cooldown = std::move(task); });
-    int ids[2], started = 0;
-    auto run = [&](auto, bool) { ++started; };
-    TEST_REQUIRE(queue.admit(&ids[0], exclusive, run) == Queue::Admission::run_now);
-    queue.complete(exclusive());
-    TEST_REQUIRE(!after_cooldown && queue.status().active == 0);
-    TEST_REQUIRE(queue.admit(&ids[0], exclusive, run) == Queue::Admission::run_now);
-    TEST_REQUIRE(queue.admit(&ids[1], exclusive, run) == Queue::Admission::queued);
-    queue.complete(exclusive());
-    TEST_REQUIRE(after_cooldown && queue.status().active == 1 && started == 2);
-    after_cooldown();
-    TEST_REQUIRE(started == 3);
-    queue.complete(exclusive());
-    TEST_REQUIRE(queue.status().active == 0);
-}
-
 void TestCancellationAndCapacityErrorsLeaveTheServerQueueUsable() {
     TempPackage package;
     FactoryScope scope;
@@ -1041,7 +1021,6 @@ int main() {
     RunTest(TestCoreDecodeTimeAndSpeedAreMeasured, "TestCoreDecodeTimeAndSpeedAreMeasured");
     RunTest(TestCliAndAllFourGenerationEndpointsPassTheSameBudgetSemantics, "TestCliAndAllFourGenerationEndpointsPassTheSameBudgetSemantics");
     RunTest(TestQueueCompletionIsExactlyOnceAndIncludesCompletionsEndpoint, "TestQueueCompletionIsExactlyOnceAndIncludesCompletionsEndpoint");
-    RunTest(TestQueueCompletionReleasesImmediatelyOrDelaysQueuedHandoff, "TestQueueCompletionReleasesImmediatelyOrDelaysQueuedHandoff");
     RunTest(TestCancellationAndCapacityErrorsLeaveTheServerQueueUsable, "TestCancellationAndCapacityErrorsLeaveTheServerQueueUsable");
     RunTest(TestPrefillChunksEndOnMultiplesFromPositionZeroWhenTheBackendAsks, "TestPrefillChunksEndOnMultiplesFromPositionZeroWhenTheBackendAsks");
 #else

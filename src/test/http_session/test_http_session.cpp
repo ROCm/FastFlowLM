@@ -226,6 +226,58 @@ void control_during_two_turns() {
     require(!server.accelerator_status().active && !server.get_active_requests() && !server.get_active_connections(), "two-worker test did not drain");
 }
 
+void ordinary_close_cancels_before_writing() {
+    std::promise<void> owner_entered, successor_entered;
+    std::atomic<bool> owner_cancelled{false}, abandoned_waiter_ran{false};
+    WebServer server("127.0.0.1", 0, false);
+    server.set_io_threads(1);
+    server.set_npu_queue_length(1);
+    server.register_handler("POST", "/v1/completions", [&](const auto& request, auto reply, auto, auto, auto token) {
+        if (request.body() == "owner") {
+            owner_entered.set_value();
+            const auto deadline = std::chrono::steady_clock::now() + 5s;
+            while (!token->cancelled() && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(2ms);
+            owner_cancelled = token->cancelled();
+        } else if (request.body() == "abandon") {
+            abandoned_waiter_ran = true;
+        } else {
+            successor_entered.set_value();
+            reply("granted");
+        }
+    });
+    server.start();
+    net::io_context io;
+    auto turn = [&](const std::string& body) {
+        auto peer = connect(io, server);
+        send(peer, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+             std::to_string(body.size()) + "\r\n\r\n" + body);
+        return peer;
+    };
+    auto wait_for_queue = [&](std::size_t wanted) {
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        while (server.accelerator_status().queued != wanted && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(2ms);
+        return server.accelerator_status().queued == wanted;
+    };
+
+    auto owner = turn("owner");
+    require(owner_entered.get_future().wait_for(2s) == std::future_status::ready, "owner never entered");
+    auto pending = turn("abandon");
+    require(wait_for_queue(1), "waiter never entered the queue");
+    pending.close();  // No abortive linger: this sends an ordinary FIN.
+    require(wait_for_queue(0) && server.accelerator_status().active == 1,
+            "ordinary close did not remove the waiter while the owner was active");
+
+    auto successor = turn("successor");
+    require(wait_for_queue(1), "replacement did not take the freed queue slot");
+    owner.close();
+    require(successor_entered.get_future().wait_for(2s) == std::future_status::ready && owner_cancelled,
+            "ordinary close did not cancel the owner before it wrote a reply");
+    require(response(successor, 200).body() == "granted" && !abandoned_waiter_ran,
+            "the abandoned waiter ran or the live successor did not complete");
+}
+
 int main() {
     try {
         WebServer server("127.0.0.1", 0, true);
@@ -250,6 +302,7 @@ int main() {
         streaming_handoff(false);
         streaming_handoff(true);
         control_during_two_turns();
+        ordinary_close_cancels_before_writing();
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
