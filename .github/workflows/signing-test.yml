@@ -8,13 +8,14 @@ name: Signing Test
 #
 # Dispatch only. The signing environment holds the secrets and limits which
 # refs may use them, so dispatch it on a ref that environment allows.
-# "sample" signs flm.exe and one DLL, a quick check; turn it off to sign the
+# "sample" signs flm.exe and the first two DLLs (one third-party the signing
+# service skips, one AMD-built), a quick check; turn it off to sign the
 # whole zip, as a release would.
 on:
   workflow_dispatch:
     inputs:
       sample:
-        description: Sign only flm.exe and one DLL from the zip (faster)
+        description: Sign only flm.exe and two DLLs from the zip (faster)
         type: boolean
         default: true
 
@@ -74,7 +75,7 @@ jobs:
 
           if os.environ["SAMPLE"] == "true":
               keep = {"flm.exe"}
-              keep.add(sorted(p.name for p in (out / "windows").glob("*.dll"))[0])
+              keep.update(sorted(p.name for p in (out / "windows").glob("*.dll"))[:2])
               for p in sorted((out / "windows").rglob("*"), reverse=True):
                   if p.is_file() and p.name not in keep:
                       p.unlink()

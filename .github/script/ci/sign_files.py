@@ -13,8 +13,9 @@ both that server and the shared staging directory the workflow reads from.
 For each call: copy the files into a fresh folder under --staging-root, start
 the signing workflow on that folder (its input_to_ci input), wait for the run,
 take the signed files from "<folder>-signed", check each now carries an
-Authenticode signature, and copy them over the originals. Both staging
-folders are removed afterwards.
+Authenticode signature, and copy them over the originals. Third-party files
+the signing service skips come back unchanged and are kept as they were (see
+take_signed). Both staging folders are removed afterwards.
 
 The run is found by its title, so the signing workflow must put input_to_ci in
 its run-name, e.g. "run-name: Signing ${{ inputs.input_to_ci }}".
@@ -27,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import filecmp
 import json
 import os
 import shutil
@@ -171,16 +173,32 @@ class Api:
 
 
 def take_signed(files: list[Path], signed: Path, kind: str) -> None:
-    """Check every signed file came back signed, then copy them over the originals."""
+    """Check the signed files, then copy them over the originals.
+
+    The signing service leaves third-party files on its exclude list (open-source
+    DLLs, which are not AMD's to sign) as they were. For --kind dll, a file that
+    comes back unsigned and byte-identical to what was sent counts as skipped and
+    is kept as it is; one that comes back changed but unsigned fails. At least one
+    file must come back signed, and an MSI must always be signed."""
     check = msi_is_signed if kind == "msi" else pe_is_signed
+    skipped = []
     for f in files:
         result = signed / f.name
         if not result.is_file():
             fail(f"the signing run did not return {f.name} (looked in {signed})")
-        if not check(result):
-            fail(f"{f.name} came back without a signature")
+        if check(result):
+            continue
+        if kind == "dll" and filecmp.cmp(f, result, shallow=False):
+            skipped.append(f)
+            continue
+        fail(f"{f.name} came back without a signature")
+    if len(skipped) == len(files):
+        fail("the signing run signed none of the files")
     # Only overwrite once every file checked out, so a failure leaves the inputs whole.
     for f in files:
+        if f in skipped:
+            print(f"::warning::sign_files: {f.name} not signed: the signing service skips it (third-party)")
+            continue
         shutil.copyfile(signed / f.name, f)
         print(f"sign_files: signed {f}")
 

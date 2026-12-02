@@ -114,13 +114,32 @@ class TakeSignedTest(Case):
         a = self.write("dist/a.dll", pe(False))
         b = self.write("dist/b.dll", pe(False))
         self.write("out/a.dll", pe(True))
-        self.write("out/b.dll", pe(False))
+        self.write("out/b.dll", pe(False) + b"changed")
         self.assertFails(sf.take_signed, [a, b], self.root / "out", "dll", contains="b.dll came back without")
         self.assertFalse(sf.pe_is_signed(a))
 
         self.write("out/b.dll", pe(True))
         sf.take_signed([a, b], self.root / "out", "dll")
         self.assertTrue(sf.pe_is_signed(a) and sf.pe_is_signed(b))
+
+    def test_unchanged_unsigned_dll_is_skipped(self):
+        ours = self.write("dist/ours.dll", pe(False))
+        third = self.write("dist/zlib1.dll", pe(False))
+        self.write("out/ours.dll", pe(True))
+        self.write("out/zlib1.dll", pe(False))
+        sf.take_signed([ours, third], self.root / "out", "dll")
+        self.assertTrue(sf.pe_is_signed(ours))
+        self.assertFalse(sf.pe_is_signed(third))
+
+    def test_nothing_signed_fails(self):
+        a = self.write("dist/a.dll", pe(False))
+        self.write("out/a.dll", pe(False))
+        self.assertFails(sf.take_signed, [a], self.root / "out", "dll", contains="signed none")
+
+    def test_unsigned_msi_fails_even_if_unchanged(self):
+        m = self.write("dist/flm-setup.msi", msi(False))
+        self.write("out/flm-setup.msi", msi(False))
+        self.assertFails(sf.take_signed, [m], self.root / "out", "msi", contains="came back without")
 
     def test_missing_result_fails(self):
         a = self.write("dist/a.dll", pe(False))

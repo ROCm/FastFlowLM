@@ -4,7 +4,9 @@ description: >
   the signing workflow (.github/script/ci/sign_files.py). Run it on the
   self-hosted signing runner: only that runner can reach the signing server
   and its staging directory. The files are sent flat, so two files of one
-  name under the directory fail the step.
+  name under the directory fail the step. Third-party DLLs the signing
+  service does not sign (open-source ones on its exclude list) are left as
+  they were, with a warning.
 
 inputs:
   directory:
