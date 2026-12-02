@@ -9,6 +9,11 @@ from enum import IntEnum, auto
 # languages move together.
 L_TOKENS = int(os.environ.get("L_TOKENS", "8"))
 
+# Query rows scored per streamed KV chunk (top-level Makefile, -DATTN_G for the
+# kernels and the host). 1 replays the context once per token.
+ATTN_G = int(os.environ.get("ATTN_G", "1"))
+assert ATTN_G in (1, 2, 4) and L_TOKENS % ATTN_G == 0, f"ATTN_G = {ATTN_G}"
+
 class proj_pkt_id(IntEnum):
   
     to_rms = 2    # o,      -> the residual's memtile

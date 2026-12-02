@@ -114,19 +114,34 @@ class proj_tile_main(AIE_CT_IP):
                     self.proj(self.y_buffer_0, self.w_buffer_0, self.x_buffer_0, self.y_buffer_1, self.w_buffer_1, self.x_buffer_1, constant(1), *self.extra_args)
                 else:
                     self.proj(self.y_buffer_0, self.w_buffer_0, self.x_buffer_0, self.y_buffer_1, self.w_buffer_1, self.x_buffer_1, constant(0), *self.extra_args)
-        
+
+        # x arrives [token][col]. With FLM_Q4K_XT the write is regrouped into
+        # [col / 8][token][8]: one 8 x 8 tile of the matrix unit per 8 columns,
+        # contiguous, so the kernel loads it instead of stitching 8 pieces.
+        # Same byte count, same locks; only the write addresses change.
+        x_dims = None
+        if os.environ.get("FLM_Q4K_XT", "0") == "1":
+            assert self.x_slice_size % 8 == 0
+            x_dims = [(L_TOKENS, 8), (self.x_slice_size // 8, 8 * L_TOKENS), (8, 1)]
+
         @aie.mem(self.ct)
         def mem_body(block):
             s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[1], chain=block[3])
             with block[1]:
                 lock_acquire(self.x_prod_lock, 1)
-                aie.dma_bd(self.x_buffer_0)
+                if x_dims is None:
+                    aie.dma_bd(self.x_buffer_0)
+                else:
+                    aie.dma_bd(self.x_buffer_0, offset = 0, len = self.x_slice_size * L_TOKENS, dimensions = x_dims)
                 lock_release(self.x_cons_lock, 1)
                 aie.next_bd(block[2])
 
             with block[2]:
                 lock_acquire(self.x_prod_lock, 1)
-                aie.dma_bd(self.x_buffer_1)
+                if x_dims is None:
+                    aie.dma_bd(self.x_buffer_1)
+                else:
+                    aie.dma_bd(self.x_buffer_1, offset = 0, len = self.x_slice_size * L_TOKENS, dimensions = x_dims)
                 lock_release(self.x_cons_lock, 1)
                 aie.next_bd(block[1])
             
