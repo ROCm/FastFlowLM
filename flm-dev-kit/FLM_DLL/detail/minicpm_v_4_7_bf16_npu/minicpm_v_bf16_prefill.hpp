@@ -1703,6 +1703,7 @@ struct minicpm_v_bf16_prefill_context{
         this->mlp->layer_idx          = layer_idx;
 #endif
 #if MINICPM_V_MM_ON_NPU
+        if (layer_idx == 0) this->mm.reserve_x(L);
         this->mm.layer = layer_idx;
         this->linear_block->mmw = &(*mm_weights)[layer_idx];
         this->attn_block->mmw   = &(*mm_weights)[layer_idx];

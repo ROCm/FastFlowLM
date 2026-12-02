@@ -13,6 +13,7 @@
 #define __MINICPM_V_BF16_MM_BFP16_HPP__
 #pragma once
 #include <cassert>
+#include <cstdio>
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -291,6 +292,8 @@ struct minicpm_v_bf16_mm_bfp16 {
     npu_xclbin_manager* npu = nullptr;
     buffer<u8> xb[XSLOT_COUNT];
     size_t xb_rows[XSLOT_COUNT] = {0, 0, 0, 0};
+    std::vector<buffer<u8>> retired_xb;   //!< X buffers replaced during a prefill, kept until the next reserve_x()
+    bool x_reserved = false;              //!< reserve_x() has run, so pack_x should never have to grow a slot
     std::map<std::tuple<int, uint32_t, uint32_t, size_t, uint32_t>, std::unique_ptr<npu_app>> apps;
     int layer = -1;   //!< for the debug lines
 
@@ -379,16 +382,41 @@ struct minicpm_v_bf16_mm_bfp16 {
 
     static uint32_t rounds_of(int rows) { return (uint32_t)((rows + 255) / 256); }
 
+    /// Sizes every X slot for an L-row prefill before its first run starts. A started run reads its slot's buffer
+    /// until it is waited for, and the pipelined linear layer starts the runs of one row group before it packs the
+    /// next, so a slot replaced mid-prefill would be freed while still being read. Call with no run in flight.
+    void reserve_x(int L) {
+        retired_xb.clear();
+        const int end = (int)rounds_of(L) * 256;
+        for (int s = 0; s < XSLOT_COUNT; s++) {
+            uint32_t K = 0;
+            for (int p = 0; p < PROJ_COUNT; p++) {
+                if (proj[p].slot == s && proj[p].K > K) K = proj[p].K;
+            }
+            if (K > 0) _grow_x((xslot_t)s, end, K, -1);
+        }
+        x_reserved = true;
+    }
+
+    /// slot s holds at least `end` rows of K afterwards; a replaced buffer is kept in retired_xb, not freed
+    void _grow_x(xslot_t s, int end, uint32_t K, int r0) {
+        if (xb_rows[s] >= (size_t)end) return;
+        const size_t rows = (size_t)(end + 511) / 512 * 512;
+        if (r0 >= 0 && x_reserved) {
+            std::fprintf(stderr, "[WARNING] minicpm_v bfp16 mm: X slot %d grew inside a prefill (%zu -> %zu rows); "
+                                 "the old buffer is kept alive until the next prefill\n", (int)s, xb_rows[s], rows);
+        }
+        if (xb_rows[s] > 0) retired_xb.push_back(std::move(xb[s]));
+        xb[s] = npu->create_bo_buffer<u8>(mcv_bf16_mm::x_bytes((uint32_t)rows, K));
+        xb_rows[s] = rows;
+    }
+
     /// rows [r0, r0 + n) of src (bf16, row pitch ld) into slot s, rows up to the next 256 boundary zero. r0 % 256 == 0.
     void pack_x(xslot_t s, const bf16* src, int ld, int r0, int n, uint32_t K) {
         assert(r0 % 256 == 0);
         const uint32_t KC = K / 128;
         const int end = (int)rounds_of(r0 + n) * 256;
-        if (xb_rows[s] < (size_t)end) {
-            const size_t rows = (size_t)(end + 511) / 512 * 512;
-            xb[s] = npu->create_bo_buffer<u8>(mcv_bf16_mm::x_bytes((uint32_t)rows, K));
-            xb_rows[s] = rows;
-        }
+        _grow_x(s, end, K, r0);
         uint8_t* dst = xb[s].data();
         const int blocks = (end - r0) / 16;
         #pragma omp parallel for num_threads(mcv_bf16_host_team_threads()) schedule(static)
