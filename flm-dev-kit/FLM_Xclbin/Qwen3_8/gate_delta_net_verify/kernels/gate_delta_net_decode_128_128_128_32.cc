@@ -111,6 +111,13 @@ inline bf16_limb::limbs3<VL> load_limbs(const bfloat16* p)
 
 extern "C" {
 
+    // Called once when the core starts, before its loop. The flag buffer is zero only after a new hw_context: when
+    // the design is loaded again in the same context (an app switch), it holds another app's data, which started the
+    // kernel on pong while the DMA filled ping. The tile has no data memory left for a static.
+    void gate_delta_net_pp_reset(int* ping_pong_flag){
+        for (int i = 0; i < 16; i++) ping_pong_flag[i] = 0;
+    }
+
     ///TODO: have the lock id sync with python version
     // dq, dk, dv, chunk_size
     //
@@ -138,7 +145,6 @@ extern "C" {
         int chunk_idx, // which chunk of V to process, assume chunk_idx <= dV/V_chunk
         int* ping_pong_flag// size of 16 ints, 0 for ping, 1 for pong
     ){
-
         constexpr int vec_len = 32;
         static_assert(V_chunk%vec_len == 0, "V_chunk must be divisible by vec_len for this simple implementation");
 
