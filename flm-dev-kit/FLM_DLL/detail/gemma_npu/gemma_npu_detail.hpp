@@ -51,9 +51,12 @@ struct gemma_npu::Impl{
     buffer<bf16> _prefill_with_mm(std::vector<int>& ids, void* payload = nullptr);
 
     void set_context_length(int L);
-    /// @brief set_context_length emptied layers_run; _build_layers_run fills it for the current length
+    /// @brief set_context_length left _layers_run() empty; _build_layers_run fills it for the current length
     bool layers_run_stale = false;
     void _build_layers_run();
+    flm_rt::runlist& _layers_run(){ return this->layers_runs[this->layers_run_cur]; }
+    void _retire_layers_run();
+    void _free_retired_layers_run();
     buffer<bf16> _prefill_logits(buffer<bf16>& predict, int L_effective);
     void load_weights(Q4NX& q4nx);
     void update_max_length(uint32_t MAX_L);
@@ -267,7 +270,11 @@ struct gemma_npu::Impl{
     buffer<bf16> lm_head_unused;
     buffer<bf16> final_rms_weight;
     
-    flm_rt::runlist layers_run;
+    // two decode runlists used in turn: the previous length's one is emptied after the next one started (README "Old
+    // decode runlist emptied while the next token runs")
+    flm_rt::runlist layers_runs[2];
+    int layers_run_cur = 0;
+    bool layers_run_retired = false;
     flm_rt::run lm_head_run;
     flm_rt::runlist dequant_all;
 

@@ -51,7 +51,8 @@ gemma_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MA
     this->layer = layer_app_manager->create_app();
     this->sliding_layer = layer_app_manager->create_app();
     if (!this->npu->is_preemption_enabled()){
-        this->layers_run = layer_app_manager->create_runlist();
+        this->layers_runs[0] = layer_app_manager->create_runlist();
+        this->layers_runs[1] = layer_app_manager->create_runlist();
     }
 
     {
@@ -372,7 +373,7 @@ void gemma_npu::Impl::set_context_length(int L){
     this->_set_rope_rms_weights(L);
 
     if (!this->npu->is_preemption_enabled()){
-        this->layers_run.reset();
+        this->_retire_layers_run();
         this->layers_run_stale = true;
     }
 }
@@ -382,13 +383,31 @@ void gemma_npu::Impl::_build_layers_run(){
     if (!this->layers_run_stale) return;
     for (uint32_t i = 0; i < num_hidden_layers; i++){
         if (is_sliding_window(i)){
-            this->layers_run.add(this->sliding_layer.create_run(this->x, this->proj_weights[i], this->rms_weights[i], this->rope_rms_weights[i], this->kv_caches[i]));
+            this->_layers_run().add(this->sliding_layer.create_run(this->x, this->proj_weights[i], this->rms_weights[i], this->rope_rms_weights[i], this->kv_caches[i]));
         }
         else{
-            this->layers_run.add(this->layer.create_run(this->x, this->proj_weights[i], this->rms_weights[i], this->rope_rms_weights[i], this->kv_caches[i]));
+            this->_layers_run().add(this->layer.create_run(this->x, this->proj_weights[i], this->rms_weights[i], this->rope_rms_weights[i], this->kv_caches[i]));
         }
     }
     this->layers_run_stale = false;
+}
+
+// README "Old decode runlist emptied while the next token runs"
+void gemma_npu::Impl::_retire_layers_run(){
+#if defined(FLM_USE_HRX)
+    this->_layers_run().reset();
+#else
+    if (this->layers_run_stale) return;
+    this->_free_retired_layers_run();
+    this->layers_run_cur = 1 - this->layers_run_cur;
+    this->layers_run_retired = true;
+#endif
+}
+
+void gemma_npu::Impl::_free_retired_layers_run(){
+    if (!this->layers_run_retired) return;
+    this->layers_runs[1 - this->layers_run_cur].reset();
+    this->layers_run_retired = false;
 }
 
 // lm_head on the last prompt row; the next decode step's runlist is built while it runs, as in forward()
@@ -409,8 +428,9 @@ buffer<bf16> gemma_npu::Impl::forward(int ids){
     this->x.sync_to_device(this->x.size());
     if (!this->npu->is_preemption_enabled()){
         this->_build_layers_run();
-        this->layers_run.execute();
-        flm::npu::wait_for_completion(this->layers_run, "layers_run");
+        this->_layers_run().execute();
+        this->_free_retired_layers_run();
+        flm::npu::wait_for_completion(this->_layers_run(), "layers_run");
     }
     else{
         for (uint32_t i = 0; i < num_hidden_layers; i++){
@@ -453,8 +473,9 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_mv(std::vector<int>& ids, void* payl
         this->x.sync_to_device();
         if (!this->npu->is_preemption_enabled()){
             this->_build_layers_run();
-            this->layers_run.execute();
-            flm::npu::wait_for_completion(this->layers_run, "layers_run");
+            this->_layers_run().execute();
+            this->_free_retired_layers_run();
+            flm::npu::wait_for_completion(this->_layers_run(), "layers_run");
         }
         else{
             for (uint32_t i = 0; i < num_hidden_layers; i++){
@@ -1904,6 +1925,7 @@ void gemma_npu::Impl::update_max_length(uint32_t MAX_L){
     this->temp_dirty = true; // the new scratch was never zeroed
     this->mha_seq_max_l = 0; // the attention sequences depend on MAX_L
     this->set_context_length(this->current_context_length); // regenerate sequence
+    this->_free_retired_layers_run(); // it holds the old K/V caches
     this->is_checkpoint_valid = false; // invalidate checkpoint since the underlying buffer has changed
 }
 

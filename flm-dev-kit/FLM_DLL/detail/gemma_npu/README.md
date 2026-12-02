@@ -367,3 +367,15 @@ empties `layers_run` (as before, so the old runs and their buffers are released 
 and `_prefill_with_mv`. `forward()` and the end of the prefill (`_prefill_logits`, both prefill paths) also build it right
 after `set_context_length` while the lm_head run is in flight, the order `forward()` already used, so decode is unchanged and
 the prefill's rebuild is hidden behind its lm_head.
+
+## Old decode runlist emptied while the next token runs (2026-12-01)
+
+Emptying the decode runlist (`xrt::runlist::reset()`) took ~6 ms on the host per decode token, after lm_head started and
+before the next token could start. Most of it is the runlist's own cleanup: keeping copies of the 34 run handles alive did
+not make `reset()` cheaper. So there are two runlists, `layers_runs[0]` and `[1]`, made once and used in turn
+(`_layers_run()` is the current one). On XRT, `set_context_length` no longer empties the current list: it switches to the
+other, empty list and marks the old one retired. `forward()` (and `_prefill_with_mv`) empty the retired list right after
+`execute()` of the new one, so the cleanup runs while the NPU computes the layers. The retired list has completed (it was
+waited on); its runs point only at buffers that live as long as the engine, except in `update_max_length` (old K/V
+caches), which empties it at once. If a second length change comes before any `forward()`, the older retired list is
+emptied there, as before. The runlist objects are never copied. HRX builds keep the old order (an HRX run has no buffer).
