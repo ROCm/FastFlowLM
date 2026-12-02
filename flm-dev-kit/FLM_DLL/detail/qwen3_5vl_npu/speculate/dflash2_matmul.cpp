@@ -160,6 +160,11 @@ npu_matmul::npu_matmul(npu_xclbin_manager* npu, const std::string& xclbin) : p_(
     p_->am = npu->register_xclbin(xclbin);
     p_->app = p_->am->create_app();
 }
+npu_matmul::npu_matmul(npu_app_manager* guest) : p_(new impl) {
+    p_->npu = nullptr;
+    p_->am = guest;
+    p_->app = p_->am->create_app();
+}
 npu_matmul::~npu_matmul() = default;
 double npu_matmul::seconds() const { return p_->secs; }
 long long npu_matmul::runs() const { return p_->nruns; }
@@ -656,6 +661,7 @@ void npu_matmul::run_q4k(int id, const float* X, int T, float* Y, int ldy) {
 namespace qwen35_dflash2 {
 struct npu_matmul::impl {};
 npu_matmul::npu_matmul(npu_xclbin_manager*, const std::string&) { throw std::runtime_error("dflash2: no NPU backend on HRX"); }
+npu_matmul::npu_matmul(npu_app_manager*) { throw std::runtime_error("dflash2: no NPU backend on HRX"); }
 npu_matmul::~npu_matmul() = default;
 int npu_matmul::add(const std::vector<part>&, int) { return -1; }
 void npu_matmul::commit() {}

@@ -22,6 +22,9 @@ class npu_matmul : public matmul_backend {
 public:
     using part = mm_part;
     npu_matmul(npu_xclbin_manager* npu, const std::string& xclbin);
+    /// \brief a guest of another kernel's hw_context (aie2p-launchlib): the runs go to that context, and the caller
+    ///        switches the array to the drafter overlay before them (<x>_then_draft) and away after
+    explicit npu_matmul(npu_app_manager* guest);
     ~npu_matmul();
     /// \brief a matrix of the parts' rows one after the other (all K columns); returns its id. Before commit()
     int add(const std::vector<part>& parts, int K) override;

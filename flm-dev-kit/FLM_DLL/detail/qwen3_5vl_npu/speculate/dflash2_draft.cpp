@@ -28,6 +28,9 @@ constexpr int H = 16, KVH = 4, HD = 256, NL = 5, WIN = 2048, G = 16, QD = H * HD
 constexpr int RANK = 256, TOPK = 16, VPAD = 248320, NG = D / G;
 constexpr float EPS = 1e-6f, THETA = 10000.0f, ATTN_SCALE = 0.0625f;   // 1 / sqrt(256)
 constexpr int CAP = 4096;   // context ring (positions): window + room for the block
+// Host thread team per draft. A full-width team (24 on Strix) oversubscribes the host while XRT waits, so a draft
+// that follows NPU work spends 30-200 ms in these small loops; 8 threads keep it at ~1 ms, bit-identical.
+constexpr int OMP_T = 8;
 
 inline float bf2f(u16 v) {
     const uint32_t u = (uint32_t)v << 16;
@@ -81,7 +84,7 @@ struct bmat {
 
 /// \brief Y[T][ldy] (N columns) = X[T][K] W^T
 void mm(const bmat& w, const float* X, int T, float* Y, int ldy) {
-#pragma omp parallel
+#pragma omp parallel num_threads(OMP_T)
     {
         std::vector<float> row(w.K);
 #pragma omp for schedule(static)
@@ -167,7 +170,7 @@ struct drafter::impl {
 
     /// \brief out[l] = sum_o (base[o] + dyn[l][o][c / G]) * x[l - o][c]; dyn [T][2][NG], base [2][D]; x row -1 is zero
     static void conv(const float* x, const float* dyn, const float* base, int T, float* out) {
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for num_threads(OMP_T) schedule(static)
         for (int l = 0; l < T; l++)
             for (int c = 0; c < D; c++) {
                 const int g = c / G;
@@ -423,7 +426,7 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
     for (int l = 0; l < NL; l++) {
         const layer& L = s.L[l];
         // ---- attention
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for num_threads(OMP_T) schedule(static)
         for (int t = 0; t < T; t++) rms(&x[(size_t)t * D], &h[(size_t)t * D], L.in_norm.data(), D);
         auto t0 = now();
         if (s.be) s.be->run(s.bid[l].adyn, x.data(), T, dyn.data(), 640);
@@ -490,7 +493,7 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
             const int qpos = a + t;
             const int first = std::max(s.base, qpos - WIN + 1);   // visible ctx keys: [first, a)
             const int nctx = std::max(0, a - first);
-#pragma omp parallel for schedule(static) firstprivate(sc)
+#pragma omp parallel for num_threads(OMP_T) schedule(static) firstprivate(sc)
             for (int hh = 0; hh < H; hh++) {
                 const int kv = hh / (H / KVH);
                 sc.assign((size_t)nctx + T, 0.0f);
@@ -522,7 +525,7 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
         impl::conv(y.data(), d1.data(), L.a_base.data() + 2 * D, T, xc.data());
         for (size_t i = 0; i < (size_t)T * D; i++) h[i] += xc[i];
         // ---- MLP
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for num_threads(OMP_T) schedule(static)
         for (int t = 0; t < T; t++) rms(&x[(size_t)t * D], &h[(size_t)t * D], L.post_norm.data(), D);
         t0 = now();
         if (s.be) s.be->run(s.bid[l].mdyn, x.data(), T, dyn.data(), 640);
@@ -546,7 +549,7 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
             TM(mm(L.up, xc.data(), T, u.data(), FF));
         }
         const int64_t nff = (int64_t)T * FF;
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for num_threads(OMP_T) schedule(static)
         // silu: exp(-g) overflows below g = -88, and -ffast-math makes g / inf a NaN there; the clamp keeps silu = -0 exactly
         for (int64_t i = 0; i < nff; i++) g[(size_t)i] = g[(size_t)i] / (1.0f + std::exp(std::min(-g[(size_t)i], 80.0f))) * u[(size_t)i];
         if (s.be) TM(s.be->run(s.bid[l].down, g.data(), T, y.data(), D));
@@ -556,12 +559,12 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
     }
     s.ph.elem = std::chrono::duration<double>(clk::now() - t_start).count() - s.ph.mm - s.ph.dyn - s.ph.attn;
     const auto t_sel = now();
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for num_threads(OMP_T) schedule(static)
     for (int t = 0; t < T; t++) rms(&s.hn[(size_t)t * D], &h[(size_t)t * D], s.norm.data(), D);
 
     // ---- candidate selector: raw target logits of rows 1..7, top 16, then the predecessor x successor correction
     std::vector<float> proj((size_t)T * RANK);   // row 0 (the anchor) is not drafted
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for num_threads(OMP_T) schedule(static)
     for (int i = 0; i < NDRAFT * RANK; i++) {
         const int t = 1 + i / RANK, r = i % RANK;
         proj[(size_t)t * RANK + r] = dot(&s.hn[(size_t)t * D], &s.sel_proj[(size_t)r * D], D);
@@ -576,7 +579,7 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
     // top 16 of every row (rows in parallel; the minimum is tracked, so a scan step is one compare)
     int cid[NDRAFT][TOPK];
     float cval[NDRAFT][TOPK];
-#pragma omp parallel for schedule(static, 1)
+#pragma omp parallel for num_threads(OMP_T) schedule(static, 1)
     for (int j = 1; j < T; j++) {
         const float* lg = &logits[(size_t)(j - 1) * NV];
         int* ids = cid[j - 1];
