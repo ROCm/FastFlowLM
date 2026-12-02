@@ -43,6 +43,12 @@ USAGE_PASSED = re.compile(r"^Test (\d+) PASSED$")
 USAGE_FAIL = re.compile(r"^FAIL: (.*)$")
 
 
+# Content logging mode pinned on this suite's server and declared to run_all.py
+# so test_request_id.py and test_log_privacy.py match the server even if the
+# runner environment sets FLM_LOG_CONTENT or FLM_LOG_RAW_OUTPUT.
+LOG_CONTENT = "0"
+
+
 def run(ctx) -> None:
     models = ctx.plan.suite(NAME)
     if not models:
@@ -61,7 +67,11 @@ def run(ctx) -> None:
 
     # The hook fails only prompts that contain FLM_TEST_PREFILL_FAULT, which only
     # test_errors.py's prefill_fault case sends; it skips without the hook.
-    with ctx.server(NAME, env={"FLM_TEST_PREFILL_FAULT": "throw"}) as server:
+    with ctx.server(NAME, env={
+        "FLM_TEST_PREFILL_FAULT": "throw",
+        "FLM_LOG_CONTENT": LOG_CONTENT,
+        "FLM_LOG_RAW_OUTPUT": LOG_CONTENT,
+    }) as server:
         for i, model in enumerate(models):
             try:
                 test_model(ctx, server, model, run_all, usage)
@@ -140,7 +150,10 @@ def run_script(ctx, script: Path, args: list[str], model: str, timeout: float,
     env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8",
                PYTHONDONTWRITEBYTECODE="1")
     if server_log is not None:
-        env["FLM_TEST_MESSAGES_SERVER_LOG"] = str(server_log.resolve())
+        resolved_log = str(server_log.resolve())
+        env["FLM_TEST_MESSAGES_SERVER_LOG"] = resolved_log
+        env["FLM_TEST_SERVER_LOG"] = resolved_log
+        env["FLM_TEST_LOG_CONTENT"] = LOG_CONTENT
     # The catalog the package under test ships (beside flm in the Linux portable tarball
     # and the Windows zip): the test jobs check out only src/test, not src/model_list.json.
     # Absolute: the script runs in its own directory.
