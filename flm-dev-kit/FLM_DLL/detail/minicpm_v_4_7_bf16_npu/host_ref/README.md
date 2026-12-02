@@ -29,7 +29,7 @@ Defined in `../minicpm_v_bf16_prefill_cpu.hpp`. A plain `make` uses the Makefile
 | `PREFILL_ATTN=cpu` | `MINICPM_V_ATTN_ON_NPU` | full-attention layers' attention | `attn.xclbin` | S5 |
 | `PREFILL_GDN=cpu` | `MINICPM_V_GDN_ON_NPU` | gated delta rule | `GateDeltaNet_prefill.xclbin` | S5 |
 | `PREFILL_CONV=cpu` | `MINICPM_V_CONV_ON_NPU` | causal conv1d + silu + q/k L2 norm | `conv.xclbin` | S5 |
-| `DECODE=cpu` | `MINICPM_V_DECODE_ON_NPU` | decode **and the lm_head** | `layer.xclbin`, `lm_head.xclbin` | S4 |
+| `DECODE=cpu` | `MINICPM_V_DECODE_ON_NPU` | decode **and the lm_head** | `layer.xclbin` (lm_head inside) | S4 |
 
 Each stage is a pair, `_<stage>_npu()` and `_<stage>_host()`, over the same buffers. The NPU
 helper returns `false` when its macro is 0 or when it declines at run time, and the caller

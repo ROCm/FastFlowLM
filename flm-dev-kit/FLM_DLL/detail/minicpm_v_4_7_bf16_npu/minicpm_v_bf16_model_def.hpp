@@ -22,10 +22,12 @@
 /// existing Qwen35 converter path.
 ///
 /// bf16 package (MiniCPM-V-4.7-1B-BF16-NPU2): every 2-D language weight is flm_bf16, stored row-major (N, K)
-/// in the file and copied unchanged into the device buffers (copy_weight). The descriptor shapes keep the
-/// Q4 engine's {K, N} order (shape[1] is the output dimension the up/gate slicing reads). reorder_cpy*,
-/// minicpm_v_bf16_glu_repack and the lm_head-in-layer helpers are the Q4 device layouts of the NPU kernels;
-/// the engine refuses the NPU language paths at load until the bf16 kernels exist, so they are not used.
+/// in the file. The device buffers hold the decode kernel's block layout (FLM_Xclbin/MiniCPM_V_BF16/decoding,
+/// __BF16__): 32 rows x 64 columns per block, column-major inside the block, the two row blocks of a pair
+/// interleaved per 64 columns (copy_weight / reorder_cpy_bf16). The host matmuls read the same blocks
+/// (minicpm_v_bf16_cpu::bf16_row_block). The descriptor shapes keep the Q4 engine's {K, N} order (shape[1] is
+/// the output dimension the up/gate slicing reads). minicpm_v_bf16_glu_repack is the Q4 prefill-mm layout;
+/// the engine refuses the NPU prefill matmuls at load, so it is not used.
 ///
 /// Two points the port depends on and that must not be "fixed" without re-measuring:
 ///   * inv_freq[32] below is rope_theta = 1e7 over RoPE_DIM = 256 * 0.25 = 64, i.e.
@@ -360,132 +362,78 @@ struct minicpm_v_bf16_desc {
         linear_ssm_weights_byte_size = linear_ssm_weights_helper.get_size();
     }
 
-    void reorder_cpy(u8 *dst, buffer<u8> &src, const int col, flm_dtype_t dtype, const int vertical_blocks = 2)
-    {
-        assert(is_quantize(dtype));
-        const int a_block_size = get_quantization_byte_size(QXNX_ROW_BLOCK_SIZE * QXNX_COL_BLOCK_SIZE, dtype);
-
-        const int blocks_per_row = col / QXNX_COL_BLOCK_SIZE;
-        const int rows = src.size() / a_block_size / blocks_per_row;
-
-        // Step 1: vertical block reorder at a_block_size granularity
-        u8 *dst_ptr = dst;
-        std::vector<u8 *> src_ptr(vertical_blocks);
-        for (int i = 0; i < vertical_blocks; i++)
-            src_ptr[i] = src.data() + i * a_block_size * blocks_per_row;
-
-        for (int r = 0; r < rows; r += vertical_blocks)
-        {
-            for (int c = 0; c < blocks_per_row; c++)
-            {
-                for (int i = 0; i < vertical_blocks; i++)
-                {
-                    memcpy(dst_ptr, src_ptr[i], a_block_size);
-                    dst_ptr += a_block_size;
-                    src_ptr[i] += a_block_size;
-                }
-            }
-            for (int i = 0; i < vertical_blocks; i++)
-            {
-                src_ptr[i] += (vertical_blocks - 1) * a_block_size * blocks_per_row;
-                if (src_ptr[i] + a_block_size * blocks_per_row > src.end())
-                    src_ptr[i] = src.data(); // useless padding
-            }
+    /// @brief bytes of one QXNX_ROW_BLOCK_SIZE x QXNX_COL_BLOCK_SIZE span of a weight in the device layout (the unit the decode
+    ///        sequences count weight DMAs in)
+    static size_t span_bytes(flm_dtype_t dtype) {
+        if (dtype == flm_bf16) {
+            return (size_t)QXNX_ROW_BLOCK_SIZE * QXNX_COL_BLOCK_SIZE * sizeof(bf16);
         }
+        return get_quantization_byte_size((size_t)QXNX_ROW_BLOCK_SIZE * QXNX_COL_BLOCK_SIZE, dtype);
     }
 
-    /// @brief lm_head variant of reorder_cpy: lays a band's rows out as two
-    ///        contiguous halves instead of interleaving them.
-    /// @note  Each column of the lm_head xclbin is now fed by two independent shim
-    ///        MM2S channels, one per pair of cores, because a single channel
-    ///        saturates at roughly a quarter of what the column can consume. The two
-    ///        halves have to sit back to back in DDR so gen_lm_head_seq can issue one
-    ///        contiguous descriptor per stream. This is deliberately separate from
-    ///        the generic reorder_cpy above: that one still feeds the body weights,
-    ///        whose xclbin wants the old interleave.
-    void reorder_cpy_lm_head(u8 *dst, buffer<u8> &src, const int col, flm_dtype_t dtype, const int vertical_blocks = 4)
+    /// @brief the decode kernel's bf16 weight block: QXNX_ROW_BLOCK_SIZE rows x BF16_COL_BLOCK columns, column-major
+    static constexpr int BF16_COL_BLOCK = 64;
+    static constexpr int BF16_PAIR_BLOCKS = 2;
+
+    /// @brief Copies one bf16 weight block (QXNX_ROW_BLOCK_SIZE rows from row0, BF16_COL_BLOCK columns from col0)
+    ///        out of a row-major (rows_kept, K) matrix, column major; rows past rows_kept are zero.
+    static bf16* copy_bf16_block(bf16* dst, const bf16* src, int rows_kept, int K, int row0, int col0)
     {
-        assert(is_quantize(dtype));
-        assert(vertical_blocks % 2 == 0 && "the two weight streams split the band evenly");
+        for (int c = col0; c < col0 + BF16_COL_BLOCK; c++) {
+            for (int r = row0; r < row0 + QXNX_ROW_BLOCK_SIZE; r++) {
+                *dst++ = (r < rows_kept) ? src[(size_t)r * K + c] : bf16(0.0f);
+            }
+        }
+        return dst;
+    }
 
-        const int a_block_size = get_quantization_byte_size(QXNX_ROW_BLOCK_SIZE * QXNX_COL_BLOCK_SIZE, dtype);
-
-        const int blocks_per_row = col / QXNX_COL_BLOCK_SIZE;
-        const int rows = src.size() / a_block_size / blocks_per_row;
-        const int rows_per_stream = vertical_blocks / 2;
-
-        u8 *dst_ptr = dst;
-        for (int r = 0; r < rows; r += vertical_blocks)
-        {
-            for (int half = 0; half < 2; half++)
-            {
-                for (int c = 0; c < blocks_per_row; c++)
-                {
-                    for (int i = 0; i < rows_per_stream; i++)
-                    {
-                        const int row = r + half * rows_per_stream + i;
-                        const u8 *src_ptr = (row < rows)
-                            ? src.data() + (size_t)(row * blocks_per_row + c) * a_block_size
-                            : src.data(); // useless padding
-                        memcpy(dst_ptr, src_ptr, a_block_size);
-                        dst_ptr += a_block_size;
-                    }
+    /// @brief bf16 device layout: for each group of vertical_blocks row blocks, for each BF16_COL_BLOCK columns, the
+    ///        group's blocks one after another. rows is the padded row count.
+    static void reorder_cpy_bf16(u8* dst, const u8* src, int rows_kept, int rows, int K, int vertical_blocks)
+    {
+        assert(rows % (QXNX_ROW_BLOCK_SIZE * vertical_blocks) == 0);
+        assert(K % BF16_COL_BLOCK == 0);
+        const bf16* s = reinterpret_cast<const bf16*>(src);
+        bf16* d = reinterpret_cast<bf16*>(dst);
+        for (int group = 0; group < rows; group += QXNX_ROW_BLOCK_SIZE * vertical_blocks) {
+            for (int col0 = 0; col0 < K; col0 += BF16_COL_BLOCK) {
+                for (int i = 0; i < vertical_blocks; i++) {
+                    d = copy_bf16_block(d, s, rows_kept, K, group + i * QXNX_ROW_BLOCK_SIZE, col0);
                 }
             }
         }
     }
 
-    /// @brief lm_head for the layer design's projection engine (mode 2 of layer_lm.xclbin): every Q8_0 32 x 256 chunk is cut into two
-    ///        32 x 128 halves, each padded to one Q4_K chunk; laid out one weight stream after another (8 streams, 512-row rounds).
-    /// @note  Same layout as the Qwen3.5-2B flash engine (FLM_Xclbin/MiniCPM_V/decoding/host/README.md, "lm_head inside layer.xclbin").
+    /// @brief a row-major (N, K) bf16 weight from model.q4nx into the device buffer, in the decode kernel's block layout
+    static void copy_weight(u8* dst, const buffer<u8>& src, int K){
+        const int rows = (int)(src.size() / sizeof(bf16) / K);
+        reorder_cpy_bf16(dst, src.data(), rows, rows, K, BF16_PAIR_BLOCKS);
+    }
+
+    /// @brief lm_head as a run of layer.xclbin's projection engine (mode 2): 8 weight streams one after another; stream (col, ch) holds,
+    ///        per 512-row round, row-block pair round * 8 + stream in reorder_cpy_bf16's order; rows past the file are zero.
     static constexpr int lm_head_streams = 8;
     static constexpr int lm_head_rows_per_round = 512;
     inline int get_lm_head_in_layer_rows() const { return (vocab_size + lm_head_rows_per_round - 1) / lm_head_rows_per_round * lm_head_rows_per_round; }
-    inline size_t get_lm_head_in_layer_w_size() const {
-        const size_t padded_block = get_quantization_byte_size(QXNX_ROW_BLOCK_SIZE * QXNX_COL_BLOCK_SIZE, flm_q4k);
-        const size_t half_blocks_per_row_block = 2 * (D / QXNX_COL_BLOCK_SIZE);
-        return (size_t)get_lm_head_in_layer_rows() / QXNX_ROW_BLOCK_SIZE * half_blocks_per_row_block * padded_block;
-    }
+    inline size_t get_lm_head_in_layer_w_size() const { return (size_t)get_lm_head_in_layer_rows() * D * sizeof(bf16); }
 
     void reorder_cpy_lm_head_in_layer(u8 *dst, const buffer<u8> &src) const
     {
-        const size_t chunk = get_quantization_byte_size(QXNX_ROW_BLOCK_SIZE * QXNX_COL_BLOCK_SIZE, flm_q80);
-        const size_t padded_block = get_quantization_byte_size(QXNX_ROW_BLOCK_SIZE * QXNX_COL_BLOCK_SIZE, flm_q4k);
-        const size_t scale_bytes = QXNX_ROW_BLOCK_SIZE * (QXNX_COL_BLOCK_SIZE / 32) * sizeof(bf16);
-        const size_t half_scale_bytes = scale_bytes / 2;
-        const size_t half_q_bytes = (chunk - scale_bytes) / 2;
-        const int chunks_per_row_block = D / QXNX_COL_BLOCK_SIZE;
-        const int stored_row_blocks = src.size() / chunk / chunks_per_row_block;
+        const int rows_kept = std::min<int>(src.size() / sizeof(bf16) / D, get_lm_head_in_layer_rows());
         const int rounds = get_lm_head_in_layer_rows() / lm_head_rows_per_round;
-        const int row_blocks_per_pair = 2;
-
-        memset(dst, 0, get_lm_head_in_layer_w_size());
-        u8 *dst_ptr = dst;
+        const int pair_rows = BF16_PAIR_BLOCKS * QXNX_ROW_BLOCK_SIZE;
+        const bf16* s = reinterpret_cast<const bf16*>(src.data());
+        bf16* d = reinterpret_cast<bf16*>(dst);
         for (int stream = 0; stream < lm_head_streams; stream++) {
             for (int r = 0; r < rounds; r++) {
-                const int pair = r * lm_head_streams + stream;
-                for (int c = 0; c < chunks_per_row_block; c++) {
-                    for (int half = 0; half < 2; half++) {
-                        for (int i = 0; i < row_blocks_per_pair; i++) {
-                            const int row_block = pair * row_blocks_per_pair + i;
-                            if (row_block < stored_row_blocks) {
-                                const u8 *src_chunk = src.data() + ((size_t)row_block * chunks_per_row_block + c) * chunk;
-                                memcpy(dst_ptr, src_chunk + half * half_scale_bytes, half_scale_bytes);
-                                memcpy(dst_ptr + half_scale_bytes, src_chunk + scale_bytes + half * half_q_bytes, half_q_bytes);
-                            }
-                            dst_ptr += padded_block;
-                        }
+                const int row0 = (r * lm_head_streams + stream) * pair_rows;
+                for (int col0 = 0; col0 < (int)D; col0 += BF16_COL_BLOCK) {
+                    for (int i = 0; i < BF16_PAIR_BLOCKS; i++) {
+                        d = copy_bf16_block(d, s, rows_kept, D, row0 + i * QXNX_ROW_BLOCK_SIZE, col0);
                     }
                 }
             }
         }
-    }
-
-    /// @brief A bf16 weight goes to the device buffer exactly as model.q4nx stores it: row-major (N, K).
-    ///        The bf16 decode/prefill kernels may need a blocked layout later; only this function and
-    ///        minicpm_v_bf16_cpu::dequant_row_block() would change.
-    static void copy_weight(u8* dst, const buffer<u8>& src){
-        memcpy(dst, src.data(), src.size());
     }
 
     void load_linear_weights(int layer_idx, Q4NX& q4nx, buffer<u8>& proj_weights, buffer<bf16>& rms_weights, buffer<bf16>& ssm_weights, buffer<bf16>& alpha_proj_cpu, buffer<bf16>& beta_proj_cpu){
@@ -500,7 +448,7 @@ struct minicpm_v_bf16_desc {
             buffer<u8> w;
             q4nx.load_weights(w, desc.format_name(layer_idx));
             LOG_VERBOSE(1, "Copying qkv weights to buffer");
-            copy_weight(w_ptr, w);
+            copy_weight(w_ptr, w, D);
             desc.load();
         }
         // read gate weights
@@ -511,7 +459,7 @@ struct minicpm_v_bf16_desc {
             buffer<u8> w;
             q4nx.load_weights(w, desc.format_name(layer_idx));
             LOG_VERBOSE(1, "Copying qkv weights to buffer");
-            copy_weight(w_ptr, w);
+            copy_weight(w_ptr, w, D);
             desc.load();
         }
         // read o weights
@@ -522,7 +470,7 @@ struct minicpm_v_bf16_desc {
             buffer<u8> w;
             q4nx.load_weights(w, desc.format_name(layer_idx));
             assert(w_ptr + w.size() <= proj_weights.end());
-            copy_weight(w_ptr, w);
+            copy_weight(w_ptr, w, Linear_DV);
             desc.load();
         }
         // read up weights
@@ -546,9 +494,9 @@ struct minicpm_v_bf16_desc {
             for (int i = 0; i < slices; i++) {
                 buffer<u8> up_slice = buffer<u8>(w_up.data() + i * slice_size, slice_size);
                 buffer<u8> gate_slice = buffer<u8>(w_gate.data() + i * slice_size, slice_size);
-                copy_weight(w_ptr, up_slice);
+                copy_weight(w_ptr, up_slice, D);
                 w_ptr += slice_size;
-                copy_weight(w_ptr, gate_slice);
+                copy_weight(w_ptr, gate_slice, D);
                 w_ptr += slice_size;
             }
             desc_up.load();
@@ -562,7 +510,7 @@ struct minicpm_v_bf16_desc {
             u8* w_ptr = w_ptr_begin + desc.offset;
             buffer<u8> w;
             q4nx.load_weights(w, desc.format_name(layer_idx));
-            copy_weight(w_ptr, w);
+            copy_weight(w_ptr, w, intermediate_size);
             desc.load();
         }
 
@@ -632,11 +580,11 @@ struct minicpm_v_bf16_desc {
             q4nx.load_weights(alpha, desc_alpha.format_name(layer_idx));
             q4nx.load_weights(beta, desc_beta.format_name(layer_idx));
 
-            // the file has the 16 real heads; the descriptor rows up to linear_num_v_heads_padded stay zero
-            memset(other_weights_begin + desc_alpha.offset, 0, desc_alpha.get_size());
-            memset(other_weights_begin + desc_beta.offset, 0, desc_beta.get_size());
-            memcpy(other_weights_begin + desc_alpha.offset, alpha.data(), alpha.size() * sizeof(bf16));
-            memcpy(other_weights_begin + desc_beta.offset, beta.data(), beta.size() * sizeof(bf16));
+            // the file has the 16 real heads; the rows up to linear_num_v_heads_padded are zero. One row block, so no pairs.
+            reorder_cpy_bf16(other_weights_begin + desc_alpha.offset, (const u8*)alpha.data(), alpha.size() / D,
+                             linear_num_v_heads_padded, D, 1);
+            reorder_cpy_bf16(other_weights_begin + desc_beta.offset, (const u8*)beta.data(), beta.size() / D,
+                             linear_num_v_heads_padded, D, 1);
 
             desc_alpha.load();
             desc_beta.load();
@@ -685,13 +633,13 @@ struct minicpm_v_bf16_desc {
             size_t w_q_gate_size = w_q.size();
             buffer<u8> w_q_q(w_q.data(),w_q_gate_size / 2);
             buffer<u8> w_gate(w_q.data() + w_q_gate_size / 2, w_q_gate_size / 2);
-            copy_weight(w_ptr, w_q_q);
+            copy_weight(w_ptr, w_q_q, D);
             w_ptr += desc_q.get_size();
-            copy_weight(w_ptr, w_k);
+            copy_weight(w_ptr, w_k, D);
             w_ptr += desc_k.get_size();
-            copy_weight(w_ptr, w_v);
+            copy_weight(w_ptr, w_v, D);
             w_ptr += desc_v.get_size();
-            copy_weight(w_ptr, w_gate);
+            copy_weight(w_ptr, w_gate, D);
             desc_q.load();
             desc_k.load();
             desc_v.load();
@@ -704,7 +652,7 @@ struct minicpm_v_bf16_desc {
             u8* w_ptr = w_ptr_begin + desc.offset;
             buffer<u8> w_o;
             q4nx.load_weights(w_o, desc.format_name(layer_idx));
-            copy_weight(w_ptr, w_o);
+            copy_weight(w_ptr, w_o, DQ);
             desc.load();
         }
         // read up/gate weights
@@ -727,9 +675,9 @@ struct minicpm_v_bf16_desc {
             for (int i = 0; i < slices; i++) {
                 buffer<u8> up_slice = buffer<u8>(w_up.data() + i * slice_size, slice_size);
                 buffer<u8> gate_slice = buffer<u8>(w_gate.data() + i * slice_size, slice_size);
-                copy_weight(w_ptr, up_slice);
+                copy_weight(w_ptr, up_slice, D);
                 w_ptr += slice_size;
-                copy_weight(w_ptr, gate_slice);
+                copy_weight(w_ptr, gate_slice, D);
                 w_ptr += slice_size;
             }
             desc_up.load();
@@ -743,7 +691,7 @@ struct minicpm_v_bf16_desc {
             u8* w_ptr = w_ptr_begin + desc.offset;
             buffer<u8> w_down;
             q4nx.load_weights(w_down, desc.format_name(layer_idx));
-            copy_weight(w_ptr, w_down);
+            copy_weight(w_ptr, w_down, intermediate_size);
             desc.load();
         }
         // read rms weights

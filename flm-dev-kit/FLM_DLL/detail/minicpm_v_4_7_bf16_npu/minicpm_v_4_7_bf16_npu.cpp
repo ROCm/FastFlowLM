@@ -21,10 +21,10 @@
 #include <filesystem>
 minicpm_v_4_7_bf16_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, minicpm_v_4_7_bf16_npu* parent_ptr, int MAX_L )
     : config(config), npu(npu_instance), parent_ptr(parent_ptr){
-#if MINICPM_V_DECODE_ON_NPU || MINICPM_V_MM_ON_NPU
-    // The decode layer, the lm_head and the prefill matmul kernels still read the Q4 device layout.
-    throw std::runtime_error("minicpm_v_4_7_bf16_npu: bf16 decode/prefill kernels not ready; build with the =cpu flags "
-                             "(make PREFILL_MM=cpu PREFILL_ATTN=cpu PREFILL_GDN=cpu PREFILL_CONV=cpu DECODE=cpu)");
+#if MINICPM_V_MM_ON_NPU
+    // The prefill matmul kernels still read the Q4 device layout.
+    throw std::runtime_error("minicpm_v_4_7_bf16_npu: bf16 prefill matmul kernels not ready; build with PREFILL_MM=cpu "
+                             "(make PREFILL_MM=cpu PREFILL_GDN=cpu PREFILL_CONV=cpu)");
 #endif
     is_vlm = config.get<bool>("is_vlm", false);
     current_context_length = 0;
@@ -57,27 +57,14 @@ minicpm_v_4_7_bf16_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_ins
         lin.ssm_beta_cpu.indp();
     }
 
-    // layer.xclbin and lm_head.xclbin belong to decode; with DECODE=cpu neither is
-    // registered and a token runs through the prefill graph at L = 1 plus a host lm_head.
+    // Decode is layer.xclbin only: the bf16 decode design (FLM_Xclbin/MiniCPM_V_BF16/decoding, QWEN3_5_08B_BF16_SL) with the lm_head as one more
+    // run of it (mode 2). Every run takes x from DDR and gives it back, so other processes' NPU commands between two runs cannot corrupt a token.
+    // This model has no lm_head.xclbin and no layer_lm*.xclbin. With DECODE=cpu nothing is registered and a token runs through the prefill graph
+    // at L = 1 plus a host lm_head.
 #if MINICPM_V_DECODE_ON_NPU
-    {
-        const std::string xdir = utils::path_join(config.exec_path, "xclbins", config.model_name);
-        const char* env = std::getenv("FLM_MINICPM_LM_IN_LAYER");
-        const char* env_sl = std::getenv("FLM_MINICPM_LM_STATELESS");   // =0: do not use layer_lm_sl.xclbin even if the folder has it
-        const bool lm_off = env && std::atoi(env) == 0;
-        // layer_lm_sl.xclbin (every run takes x from DDR and returns it: correct under any interleaving with other processes' NPU commands) is preferred
-        // to layer_lm.xclbin (x stays on the array inside a layer group: needs the foreign-context witness), which is preferred to the two-xclbin path.
-        this->lm_stateless = !lm_off && !(env_sl && std::atoi(env_sl) == 0) && std::filesystem::exists(utils::path_join(xdir, "layer_lm_sl.xclbin"));
-        this->lm_in_layer = this->lm_stateless || (!lm_off && std::filesystem::exists(utils::path_join(xdir, "layer_lm.xclbin")));
-        this->sequence->lm_in_layer = this->lm_in_layer;
-        this->sequence->stateless = this->lm_stateless;
-        if (this->lm_in_layer){
-            header_print_r("INFO", (this->lm_stateless ? "minicpm_v: lm_head runs inside layer_lm_sl.xclbin (one xclbin; every run takes x from DDR, so other processes' NPU use cannot corrupt a token)"
-                                                       : "minicpm_v: lm_head runs inside layer_lm.xclbin (no xclbin switch per token)"));
-        }
-    }
-    layer_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name,
-                                              this->lm_stateless ? "layer_lm_sl.xclbin" : this->lm_in_layer ? "layer_lm.xclbin" : "layer.xclbin"));
+    this->sequence->lm_in_layer = true;
+    this->sequence->stateless = true;
+    layer_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "layer.xclbin"));
 #ifdef FLM_MINICPM_FAULT_RELOAD
     if (std::getenv("FLM_MINICPM_FAULT_RELOAD")){
         auto dm = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "conv.xclbin"));
@@ -93,11 +80,6 @@ minicpm_v_4_7_bf16_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_ins
     this->set_layer_rtp = layer_app_manager->create_app();
     if (!this->npu->is_preemption_enabled()){
         this->layers_run = layer_app_manager->create_runlist();
-    }
-
-    if (!this->lm_in_layer){
-        lm_head_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "lm_head.xclbin"));
-        this->lm_head = lm_head_app_manager->create_app();
     }
 #endif
 
@@ -157,9 +139,12 @@ minicpm_v_4_7_bf16_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_ins
 
     is_checkpoint_valid = false; // checkpoint is not valid until we load kv cache to device after resizing buffers
     x = npu->create_bo_buffer<bf16>(desc.D * 2);
-    lm_head_weights = npu->create_bo_buffer<u8>(this->lm_in_layer ? desc.get_lm_head_in_layer_w_size() : desc.get_lm_head_w_size());
-    // reorder_cpy_lm_head fills only the bands the checkpoint has; zero the rest so the
-    // host lm_head never reads uninitialised scales
+#if MINICPM_V_DECODE_ON_NPU
+    lm_head_weights = npu->create_bo_buffer<u8>(desc.get_lm_head_in_layer_w_size());
+#else
+    lm_head_weights = npu->create_bo_buffer<u8>(desc.get_lm_head_w_size());
+#endif
+    // the file's rows are fewer than the buffer's: the rest stays zero
     memset(lm_head_weights.data(), 0, lm_head_weights.size());
     logits = npu->create_bo_buffer<bf16>(desc.vocab_size_padded);
     logits_valid = buffer<bf16>(logits.data(), desc.vocab_size);
@@ -172,33 +157,11 @@ minicpm_v_4_7_bf16_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_ins
     pctx = std::make_unique<minicpm_v_bf16_prefill_context>(npu, &desc, sequence.get(), config);
 
 #if MINICPM_V_DECODE_ON_NPU
-    if (this->lm_in_layer){
-        // the lm_head is a run of the layer design: x, lm_head weights, final norm weight, (unused), logits
-        this->lm_head = this->layer_app_manager->create_app();
-        this->lm_head_norm = npu->create_bo_buffer<bf16>(desc.D);
-        this->sequence->gen_lm_head_in_layer_seq(lm_head.seq());
-    }
-    else{
-        lm_head = this->lm_head_app_manager->create_app();
-        this->sequence->gen_lm_head_seq(lm_head.seq(), desc.vocab_size_padded, desc.D);
-    }
+    // the lm_head is a run of the layer design: x, lm_head weights, final norm weight, (unused), logits
+    this->lm_head = this->layer_app_manager->create_app();
+    this->lm_head_norm = npu->create_bo_buffer<bf16>(desc.D);
+    this->sequence->gen_lm_head_in_layer_seq(lm_head.seq());
     this->make_lm_head_run();
-#if FLM_MINICPM_RECONFIG_SUPPORTED
-    if (dec_single_ctx_wanted() && !this->lm_in_layer && !this->npu->is_preemption_enabled()){
-        try{
-            const std::string dir = utils::path_join(config.exec_path, "xclbins", config.model_name);
-            auto mk = [&] { return layer_app_manager->create_app(); };
-            this->dec_to_lm.build(dir + "/lm_head.xclbin", dir + "/layer.xclbin", mk);
-            this->dec_to_layer.build(dir + "/layer.xclbin", dir + "/lm_head.xclbin", mk);
-            this->lm_head_sc = layer_app_manager->create_app();
-            this->sequence->gen_lm_head_seq(lm_head_sc.seq(), desc.vocab_size_padded, desc.D);
-            this->dec_sc_built = true;
-            header_print_r("INFO", "minicpm_v: single-context decode built (" << minicpm_bf16_reconfig::versions() << "); known-answer test when the weights are loaded");
-        } catch (const std::exception& e){
-            header_print_r("WARNING", "minicpm_v: single-context decode unavailable: " << e.what());
-        }
-    }
-#endif
 
     this->sequence->gen_layer_seq(this->linear_layer.seq(), 0, false, false);
     this->sequence->gen_layer_seq(this->first_linear_layer.seq(), 0, false, true);
@@ -338,28 +301,30 @@ void minicpm_v_4_7_bf16_npu::Impl::load_weights(Q4NX& q4nx){
         q4nx.load_weights(final_rms_norm_weight, "model.norm.weight");
         memcpy(this->x.data() + desc.D, final_rms_norm_weight.data(), desc.D * sizeof(bf16));
         this->x.sync_to_device();
-        if (this->lm_in_layer){
-            memcpy(this->lm_head_norm.data(), final_rms_norm_weight.data(), desc.D * sizeof(bf16));
-            this->lm_head_norm.sync_to_device();
-        }
+#if MINICPM_V_DECODE_ON_NPU
+        memcpy(this->lm_head_norm.data(), final_rms_norm_weight.data(), desc.D * sizeof(bf16));
+        this->lm_head_norm.sync_to_device();
+#endif
     }
     {
-        // bf16 (rows, D) row-major as stored; the buffer was zeroed, so rows past the file stay zero
+        // bf16 (rows, D) row-major in the file; the buffer was zeroed, so rows past the file stay zero
         buffer<u8> lm_head_w;
         q4nx.load_weights(lm_head_w, "lm_head.weight");
-        if (lm_head_w.size() > this->lm_head_weights.size() || lm_head_w.size() % (desc.D * sizeof(bf16)) != 0){
+        const size_t row_major_bytes = (size_t)desc.get_lm_head_in_layer_rows() * desc.D * sizeof(bf16);
+        if (lm_head_w.size() > std::min(row_major_bytes, this->lm_head_weights.size()) || lm_head_w.size() % (desc.D * sizeof(bf16)) != 0){
             throw std::runtime_error("minicpm_v_4_7_bf16_npu: lm_head.weight is " + std::to_string(lm_head_w.size()) +
                                      " B, expected bf16 rows of " + std::to_string(desc.D) + " and at most " +
-                                     std::to_string(this->lm_head_weights.size()) + " B");
+                                     std::to_string(std::min(row_major_bytes, this->lm_head_weights.size())) + " B");
         }
+#if MINICPM_V_DECODE_ON_NPU
+        desc.reorder_cpy_lm_head_in_layer(this->lm_head_weights.data(), lm_head_w);
+#else
         memcpy(this->lm_head_weights.data(), lm_head_w.data(), lm_head_w.size());
+#endif
         this->lm_head_weights.sync_to_device();
     }
 
     this->_check_descriptors(q4nx);
-#if MINICPM_V_DECODE_ON_NPU && FLM_MINICPM_RECONFIG_SUPPORTED
-    if (this->dec_sc_built) this->dec_sc_selftest();
-#endif
 #if MINICPM_V_ATTN_ON_NPU && MINICPM_V_MM_ON_NPU && FLM_MINICPM_RECONFIG_SUPPORTED
     // opt-in single-context attention: known-answer test on the real weights and the real K/V buffer (rows it dirties are zeroed below)
     pctx->validate_single_context(this->proj_weights[desc.attn_idx], this->kv_caches[desc.attn_idx], this->kv_hwm_rows);
@@ -471,24 +436,6 @@ void minicpm_v_4_7_bf16_npu::Impl::set_context_length(int L, int new_general_tok
 #if MINICPM_V_DECODE_PROFILE
         this->prof_runs.push_back(this->set_layer_rtp.create_run());
 #endif
-#if FLM_MINICPM_RECONFIG_SUPPORTED
-        const bool build_sc = this->dec_sc_built && !minicpm_bf16_reconfig::disabled();
-        if (build_sc){
-            if (!this->dec_rl_ready){
-                this->dec_rl1 = layer_app_manager->create_runlist();
-                this->dec_rl2 = layer_app_manager->create_runlist();
-                this->dec_rl_ready = true;
-            } else {
-                this->dec_rl1.reset();
-            }
-            this->dec_rl1.add(this->set_layer_rtp.create_run());
-            for (uint32_t i = 0; i < desc.num_hidden_layers; i++){
-                npu_app& a = is_attn_layer(i) ? this->layer : (is_first_linear_layer(i) ? this->first_linear_layer : this->linear_layer);
-                this->dec_rl1.add(a.create_run(this->x, this->proj_weights[i], this->rms_weights[i], this->rope_rms_weights[i], this->kv_caches[i]));
-            }
-            this->dec_to_lm.add_to(this->dec_rl1);
-        }
-#endif
         for (uint32_t i = 0; i < desc.num_hidden_layers; i++){
             if (is_attn_layer(i)){
                 this->layers_run.add(this->layer.create_run(this->x, this->proj_weights[i], this->rms_weights[i], this->rope_rms_weights[i], this->kv_caches[i]));
@@ -516,100 +463,6 @@ void minicpm_v_4_7_bf16_npu::Impl::set_context_length(int L, int new_general_tok
     this->_set_rope_rms_weights(new_general_token_idx);
 #endif
 }
-
-#if MINICPM_V_DECODE_ON_NPU && FLM_MINICPM_RECONFIG_SUPPORTED
-/// @brief one decode token after the embedding, without hw-context switches (see Impl::dec_chain_t)
-buffer<bf16> minicpm_v_4_7_bf16_npu::Impl::forward_single_ctx(){
-    const long tok = this->dec_sc_tokens;
-    try{
-        this->dec_rl1.execute();
-        this->wait_layers.start();
-        this->wait_layers.wait(this->dec_rl1);
-    } catch (const std::exception& e){
-        this->dec_to_lm.release();
-        minicpm_bf16_reconfig::disable(std::string("decode layers round failed at single-context token ") + std::to_string(tok) + ": " + e.what());
-        this->dec_sc_recover();
-        throw;
-    }
-    this->dec_to_lm.release();
-    this->x.sync_to_device();
-    this->dec_rl2.reset();
-    this->dec_rl2.add(this->lm_head_sc.create_run(this->logits, this->lm_head_weights, this->x));
-    this->dec_to_layer.add_to(this->dec_rl2);
-    this->dec_rl2.execute();
-    this->wait_lm.start();
-    // the next token's runlists (and the layer/rtp instruction streams for L + 1) are built while the lm_head round runs: it uses none of them
-    this->set_context_length(this->current_context_length + 1, this->general_token_idx + 1);
-    try{
-        this->wait_lm.wait(this->dec_rl2);
-    } catch (const std::exception& e){
-        this->dec_to_layer.release();
-        minicpm_bf16_reconfig::disable(std::string("decode lm_head round failed at single-context token ") + std::to_string(tok) + ": " + e.what());
-        this->dec_sc_recover();
-        throw;
-    }
-    this->dec_to_layer.release();
-    this->logits.sync_from_device();
-    this->dec_sc_tokens++;
-    return this->logits_valid;
-}
-
-/// @brief after a failed single-context round the firmware may still believe the layer PDI is loaded while the array holds something else; a run in
-///        the lm_head context makes it load a different PDI, so the next layer run reloads its own
-void minicpm_v_4_7_bf16_npu::Impl::dec_sc_recover(){
-    try{
-        this->x.sync_to_device();
-        this->lm_head_run.start();
-        flm::npu::wait_for_completion(this->lm_head_run, "lm_head_run");
-    } catch (const std::exception& e){
-        header_print_r("WARNING", "minicpm_v: recovery dispatch after a failed single-context round also failed: " << e.what());
-    }
-}
-
-/// @brief known-answer test on the real weights: 160 greedy decode tokens (each step feeds back its own argmax, so the data is the model's own text, not random
-///        ids: forced random ids did not trigger the old unwaited-token hang) through the two-context path and through the single-context path from the same
-///        empty state; the logits of every token must match bit for bit.
-void minicpm_v_4_7_bf16_npu::Impl::dec_sc_selftest(){
-    constexpr int N = 160, START = 64;
-    auto fnv = [&](const buffer<bf16>& b){ uint64_t h = 1469598103934665603ull; const uint16_t* p = reinterpret_cast<const uint16_t*>(b.data()); for (int i = 0; i < vocab_size; i++){ h ^= p[i]; h *= 1099511628211ull; } return h; };
-    if (!minicpm_bf16_reconfig::npu_exclusive()){
-        header_print_r("WARNING", "minicpm_v: single-context decode not validated (another process is on the NPU): two-context decode");
-        return;
-    }
-    std::vector<uint64_t> ref(N, 0), got(N, 1);
-    auto run = [&](bool single, std::vector<uint64_t>& out){
-        this->clear_context();
-        this->set_context_length(START, START);
-        this->dec_force_two_ctx = !single;
-        this->dec_sc_testing = single;
-        this->dec_sc_tokens = 0;
-        int id = 1000;
-        for (int k = 0; k < N; k++){
-            buffer<bf16> lg = this->forward(id);
-            out[k] = fnv(lg);
-            const uint16_t* p = reinterpret_cast<const uint16_t*>(lg.data());
-            float best = -1e30f; int arg = 0;
-            for (int i = 0; i < vocab_size; i++){ uint32_t u = (uint32_t)p[i] << 16; float f; std::memcpy(&f, &u, 4); if (f > best){ best = f; arg = i; } }
-            id = arg;
-        }
-    };
-    bool ok = false;
-    try{
-        run(false, ref);
-        run(true, got);
-        ok = (this->dec_sc_tokens == N) && !minicpm_bf16_reconfig::disabled() && ref == got;
-        if (!ok && !minicpm_bf16_reconfig::disabled()) minicpm_bf16_reconfig::disable("decode self-test: logits differ from the two-context path or the single-context path was not taken");
-    } catch (const std::exception& e){
-        minicpm_bf16_reconfig::disable(std::string("decode self-test failed: ") + e.what());
-    }
-    this->dec_force_two_ctx = false;
-    this->dec_sc_testing = false;
-    this->dec_sc_validated = ok;
-    if (!ok) this->dec_sc_recover();
-    header_print_r("INFO", "minicpm_v: single-context decode self-test " << (ok ? "passed" : "FAILED (two-context decode)") << " (" << N << " greedy tokens)");
-    this->dec_sc_tokens = 0;
-}
-#endif
 
 /// @note  The host fallback (MINICPM_V_DECODE_ON_NPU == 0) runs the prefill graph at
 ///        L = 1, so its conv state, recurrent state and kv cache are the same buffers in
@@ -700,9 +553,6 @@ buffer<bf16> minicpm_v_4_7_bf16_npu::Impl::forward(int ids){
     this->embed_forward(ids, this->x);
     this->x.sync_to_device();
     MINICPM_V_TICK(t_embed);
-#if FLM_MINICPM_RECONFIG_SUPPORTED
-    if (!this->npu->is_preemption_enabled() && this->dec_sc_usable()) return this->forward_single_ctx();
-#endif
 
 #if MINICPM_V_DECODE_PROFILE
     static const bool per_layer = std::getenv("FLM_MCV_DEC_PERLAYER") != nullptr;
@@ -729,11 +579,9 @@ buffer<bf16> minicpm_v_4_7_bf16_npu::Impl::forward(int ids){
         else
 #endif
         {
-        // Witness for foreign NPU work: the residual stream stays on the array across the runs of a layer group, so another process's command
-        // between two of them makes the firmware reload this design and the token comes out as garbage (never an error). Refuse instead.
-        // The stateless design (layer_lm_sl.xclbin) does not need the witness: its tokens are correct whatever runs in between; it stays available
+        // Witness for foreign NPU work: not needed by the stateless design (its tokens are correct whatever runs in between); it stays available
         // through an explicit FLM_MINICPM_NPU_GUARD=1 (refuse instead of sharing the NPU).
-        const bool guarded = this->lm_stateless ? minicpm_bf16_reconfig::guard_forced() : minicpm_bf16_reconfig::guard_enabled();
+        const bool guarded = minicpm_bf16_reconfig::guard_forced();
         const minicpm_bf16_reconfig::ForeignSig g0 = guarded ? minicpm_bf16_reconfig::foreign_sig() : minicpm_bf16_reconfig::ForeignSig{};
 #ifdef FLM_MINICPM_FAULT_RELOAD
         if (this->fault_dummy) this->fault_layers(); else
@@ -1050,13 +898,8 @@ buffer<bf16> minicpm_v_4_7_bf16_npu::Impl::get_v_cache(int layer_idx, int idx){
 
 #if MINICPM_V_DECODE_ON_NPU
 void minicpm_v_4_7_bf16_npu::Impl::make_lm_head_run(){
-    if (this->lm_in_layer){
-        // the lm_head is a run of the layer design: x, lm_head weights, final norm weight, (unused), logits
-        this->lm_head_run = lm_head.create_run(this->x, this->lm_head_weights, this->lm_head_norm, this->lm_head_norm, this->logits);
-    }
-    else{
-        this->lm_head_run = lm_head.create_run(this->logits, this->lm_head_weights, this->x);
-    }
+    // the lm_head is a run of the layer design: x, lm_head weights, final norm weight, (unused), logits
+    this->lm_head_run = lm_head.create_run(this->x, this->lm_head_weights, this->lm_head_norm, this->lm_head_norm, this->logits);
 }
 #endif
 
@@ -1065,14 +908,6 @@ void minicpm_v_4_7_bf16_npu::Impl::npu_recover(const char* where){
     static const bool off = [] { const char* e = std::getenv("FLM_MINICPM_RECOVER"); return e && std::atoi(e) == 0; }();
     if (off) return;
     try{
-#if FLM_MINICPM_RECONFIG_SUPPORTED
-        this->dec_to_lm.release();
-        this->dec_to_layer.release();
-        if (this->dec_rl_ready){
-            this->dec_rl1.reset();
-            this->dec_rl2.reset();
-        }
-#endif
         if (!this->npu->is_preemption_enabled()) this->layers_run.reset();
         // The persistent run may still be in flight (an exception between start() and wait()): XRT aborts the process when a run object is destroyed
         // while its command is in progress. It is waited for first (XRT builds) and then parked instead of destroyed.
@@ -1111,9 +946,8 @@ buffer<bf16> minicpm_v_4_7_bf16_npu::Impl::get_logits(buffer<bf16>& predict){
     return this->logits_valid;
 }
 
-/// @brief the lm_head.xclbin run on the host: final RMSNorm of x[0, D) by the weight the
-///        loader stored behind it at x[D, 2D), then the q8_0 matvec over the lm_head bands
-///        in reorder_cpy_lm_head's layout. Leaves logits exactly where the array would.
+/// @brief the lm_head on the host (DECODE=cpu builds): final RMSNorm of x[0, D) by the weight the
+///        loader stored behind it at x[D, 2D), then the bf16 matvec over the row-major lm_head.
 void minicpm_v_4_7_bf16_npu::Impl::_lm_head_host(){
     buffer<bf16> normed(desc.D);
     mcv_bf16_cpu_func::_rms_norm(normed.data(), this->x.data(), this->x.data() + desc.D, desc.D, 1, 0, 0);

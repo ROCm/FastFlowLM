@@ -39,7 +39,6 @@ struct minicpm_v_4_7_bf16_npu::Impl{
     std::vector<buffer<bf16>> cache_checkpoint;
 
     npu_app_manager* layer_app_manager;
-    npu_app_manager* lm_head_app_manager = nullptr;
 
     npu_app layer;
     npu_app first_linear_layer;
@@ -88,11 +87,8 @@ struct minicpm_v_4_7_bf16_npu::Impl{
     buffer<bf16> logits;
     buffer<bf16> logits_valid;
     buffer<u8> lm_head_weights;
-    /// @brief FLM_MINICPM_LM_IN_LAYER (default on when the model folder ships layer_lm.xclbin; =0 forces the two-xclbin path): the lm_head is a run
-    ///        of the layer design (mode 2 of layer_lm.xclbin), so a decode token needs one xclbin / hw context and no reconfiguration. The weights are
-    ///        then in the projection engine's layout (reorder_cpy_lm_head_in_layer) and the final norm weight sits in lm_head_norm.
-    bool lm_in_layer = false;
-    bool lm_stateless = false;   //!< layer_lm_sl.xclbin
+    /// @brief decode on the array: the lm_head is a run of layer.xclbin (mode 2), so a decode token needs one xclbin / hw context. lm_head_weights
+    ///        are then in the projection engine's layout (minicpm_v_bf16_desc::reorder_cpy_lm_head_in_layer) and the final norm weight sits in lm_head_norm.
     buffer<bf16> lm_head_norm;
     /// @brief the one-token hidden state of a host decode (MINICPM_V_DECODE_ON_NPU == 0)
     buffer<bf16> decode_hidden;
@@ -107,27 +103,6 @@ struct minicpm_v_4_7_bf16_npu::Impl{
     std::unique_ptr<npu_app> fault_dummy;   //!< an empty sequence on conv.xclbin: dispatching it makes the firmware reload the layer design
     void fault_layers();                    //!< one token's layer runs, one by one, with the reloads FLM_MINICPM_FAULT_RELOAD asks for
     void fault_before_lm_head();
-#endif
-#if MINICPM_V_DECODE_ON_NPU && FLM_MINICPM_RECONFIG_SUPPORTED
-    // FLM_MINICPM_DEC_SINGLE_CTX=1 (opt-in, default off): a decode token stays in layer.xclbin's hw_context. The array is reconfigured to the lm_head design
-    // and back from inside the instruction stream (the quiesced CDO replay of minicpm_v_bf16_reconfig.hpp) instead of two hw-context switches (2 x ~2.4 ms).
-    //   round 1 (one runlist): rtp, the 24 layer runs, reconfigure to lm_head
-    //   round 2 (one runlist): the lm_head run, reconfigure back to the layer design; set_context_length for the next token overlaps it
-    // Three gates, each falling back to the ordinary two-context decode: built (CDOs parse) -> validated (known-answer test at weight load, longer
-    // than the 70 tokens at which the unwaited GDN state tokens used to hang the array) -> usable per token (not disabled, this process alone on the NPU).
-    using dec_chain_t = minicpm_bf16_reconfig::Chain<npu_app, xrt::run>;
-    dec_chain_t dec_to_lm, dec_to_layer;
-    npu_app lm_head_sc;                     //!< the lm_head sequence as an app of the layer context
-    xrt::runlist dec_rl1, dec_rl2;          //!< persistent: reset() and refilled per token
-    bool dec_rl_ready = false, dec_sc_built = false, dec_sc_validated = false, dec_sc_testing = false, dec_force_two_ctx = false;
-    long dec_sc_tokens = 0;
-    static bool dec_single_ctx_wanted() { static const bool v = [] { const char* e = std::getenv("FLM_MINICPM_DEC_SINGLE_CTX"); return e && std::atoi(e) != 0; }(); return v; }
-    bool dec_sc_usable() {
-        return dec_sc_built && (dec_sc_validated || dec_sc_testing) && !dec_force_two_ctx && !minicpm_bf16_reconfig::disabled() && minicpm_bf16_reconfig::npu_exclusive();
-    }
-    buffer<bf16> forward_single_ctx();      //!< a decode token after the embedding, single-context
-    void dec_sc_selftest();                 //!< known-answer test against the two-context path (load time)
-    void dec_sc_recover();                  //!< force the firmware to reload the layer PDI after a failed round
 #endif
     int current_context_length;
     /// @brief K/V rows (per attention layer) that any request since the last clear_context() may have written
@@ -158,7 +133,7 @@ struct minicpm_v_4_7_bf16_npu::Impl{
     /// @brief after a request failed with an exception: a persistent run that was started but never waited for (an exception between start() and wait())
     ///        or ended in an error state cannot be started again ("bad command state, can't launch"), so every later request would fail until the server
     ///        restarted. Waits for an in-flight lm_head run, parks it (never destroys it: XRT aborts the process for a run destroyed while in flight), creates
-    ///        a new one, resets the persistent runlists and releases the single-context chains. Never throws.
+    ///        a new one and resets the persistent runlist. Never throws.
     void npu_recover(const char* where);
     int npu_recoveries = 0;
 #ifdef FLM_MINICPM_FAULT_RUNSTATE

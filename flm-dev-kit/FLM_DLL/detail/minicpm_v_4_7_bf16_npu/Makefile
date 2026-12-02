@@ -60,7 +60,7 @@ CXX_FLAGS += -MMD -MP -DDEBUG_LEVEL=$(DEBUG_LEVEL) -DVERBOSE=$(VERBOSE)
 #   PREFILL_ATTN=cpu  the full-attention layers' attention (attn.xclbin)
 #   PREFILL_GDN=cpu   the gated delta rule               (GateDeltaNet_prefill.xclbin)
 #   PREFILL_CONV=cpu  the causal conv1d + q/k L2 norm    (conv.xclbin)
-#   DECODE=cpu        decode and the lm_head             (layer.xclbin, lm_head.xclbin)
+#   DECODE=cpu        decode and the lm_head             (layer.xclbin, lm_head inside)
 # All five set to cpu registers no xclbin at all: the whole model runs on the host.
 #
 # GDN and CONV default to the HOST, and that is a measured choice, not an unfinished

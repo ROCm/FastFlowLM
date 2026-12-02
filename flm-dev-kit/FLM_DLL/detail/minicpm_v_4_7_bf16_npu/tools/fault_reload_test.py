@@ -8,12 +8,12 @@ A decode token is a list of 25 runs on one hw context. Another process's command
 the design keeps on the array. A test build can force that without a second process: with FLM_MINICPM_FAULT_RELOAD=<kinds> it issues the runs one by one and
 dispatches an empty sequence of another xclbin before the chosen ones (R = the context-length run, F = first linear, L = other linear, A = attention,
 H = the lm_head run, `all`, `rand:P` percent of the runs, `at:2,5` run indices). The answers must equal the exclusive one for a design that keeps no state
-between runs (layer_lm_sl.xclbin).
+between runs (this model's layer.xclbin).
 
   fault_reload_test.py --flm /path/to/flm [--modes A,L,F,all,rand:30,rand:70] [--max-tokens 64] [--expect-diff]
 
-Exit code 0 iff every mode gives the exclusive answer (--expect-diff: iff some mode differs, to check that the test bites on the stateful layer_lm.xclbin
-with FLM_MINICPM_LM_STATELESS=0). Same environment as `flm serve` (FLM_MODEL_PATH, LD_LIBRARY_PATH pointing at the test build's lib).
+Exit code 0 iff every mode gives the exclusive answer (--expect-diff: iff some mode differs, to check that the test bites on a stateful design;
+this engine has none since the bf16 decode, so that check needs the Q4 engine). Same environment as `flm serve` (FLM_MODEL_PATH, LD_LIBRARY_PATH pointing at the test build's lib).
 """
 import argparse, json, os, subprocess, sys, time, urllib.request
 

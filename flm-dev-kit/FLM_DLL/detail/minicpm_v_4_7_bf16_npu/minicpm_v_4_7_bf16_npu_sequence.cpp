@@ -716,117 +716,6 @@ void minicpm_v_4_7_bf16_npu_sequence::gen_dequant_mm_512(npu_sequence* seq, cons
     seq->cmds2seq();
 }
 
-void minicpm_v_4_7_bf16_npu_sequence::gen_lm_head_seq(npu_sequence* seq, int VOCAB_SIZE, int D){
-    static constexpr int y_arg_id = 0;
-    static constexpr int w_arg_id = 1;
-    static constexpr int x_arg_id = 2;
-    static constexpr int M_PER_ROUND = 32 * 32;
-    static constexpr int M    = 32;
-    static constexpr int M_PER_COL    = M * 4;
-    static constexpr int COLS = 8;
-    static npu_tiles ITs[] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
-    // Packet ids for the two flows that share IT0's MM2S 0 -- must match X_PKT_ID /
-    // W_PKT_ID in FLM_Xclbin/MiniCPM_V/lm_head_npu_bin/iron/q4k_mm.py. Every other
-    // shim MM2S port carries a single circuit-switched flow.
-    static constexpr int X_PKT_ID = 0;
-    static constexpr int W_PKT_ID = 1;
-    static constexpr int NO_PKT   = -1;
-    // Rounds of shim BD ping-pong; also how far the y waits lag the y issues. Three
-    // sets in flight ahead of the sequencer was the knee, four bought nothing.
-    static constexpr int LOOKAHEAD = 3;
-    assert(VOCAB_SIZE % M_PER_ROUND == 0);
-    int rounds = VOCAB_SIZE / M_PER_ROUND;
-    size_t W_PER_COL = q8_0_size(M_PER_COL * D) / sizeof(bf16);
-    size_t W_PER_ROUND = W_PER_COL * COLS;
-    // A column's four cores are fed by two independent shim MM2S channels, one per
-    // pair of cores: a single channel saturates at roughly a quarter of what the
-    // column can consume, which is what made this kernel purely data-movement bound.
-    // reorder_cpy_lm_head has already laid the two halves out back to back in DDR.
-    size_t W_PER_STREAM = W_PER_COL / 2;
-
-    seq->clear_cmds();
-    seq->npu_dma_memcpy_nd(
-        sizeof(bf16),
-        x_arg_id,
-        MM2S,
-        ITs[0],
-        npu_bd_id(bd_0),
-        it_channel_0,
-        {0, 0, 0, 0},
-        {1, 1, 1, (uint32_t)D * 2},
-        {0, 0, 0, 1},
-        X_PKT_ID, 0, false, aggressive_cache
-    );
-
-    for (int r = 0; r < rounds; r++) {
-        int bd_offset = (r % (LOOKAHEAD + 1)) * 3;
-        npu_bd_id bd_y  = npu_bd_id(bd_1 + bd_offset);
-        npu_bd_id bd_wa = npu_bd_id(bd_2 + bd_offset);
-        npu_bd_id bd_wb = npu_bd_id(bd_3 + bd_offset);
-        for (size_t col = 0; col < std::size(ITs); col++){
-            size_t w_col_offset = r * W_PER_ROUND + col * W_PER_COL;
-            uint32_t y_offset = r * M_PER_ROUND + col * M_PER_COL;
-            seq->npu_dma_memcpy_nd(
-                sizeof(bf16),
-                y_arg_id,
-                S2MM,
-                ITs[col],
-                bd_y,
-                it_channel_0,
-                {0, 0, 0, (uint32_t)(y_offset)},
-                {1, 1, 1, (uint32_t)M_PER_COL},
-                {0, 0, 0, 1},
-                NO_PKT, 0, true, aggressive_cache
-            );
-            // Group a: cores 0 and 1.
-            seq->npu_dma_memcpy_nd(
-                sizeof(bf16),
-                w_arg_id,
-                MM2S,
-                ITs[col],
-                bd_wa,
-                it_channel_1,
-                {0, 0, 0, (uint32_t)(w_col_offset)},
-                {1, 1, 1, (uint32_t)W_PER_STREAM},
-                {0, 0, 0, 1},
-                NO_PKT, 0, false, aggressive_cache
-            );
-            // Group b: cores 2 and 3. On column 0 this port also carries x, so both
-            // flows on it have to be packet-switched.
-            seq->npu_dma_memcpy_nd(
-                sizeof(bf16),
-                w_arg_id,
-                MM2S,
-                ITs[col],
-                bd_wb,
-                it_channel_0,
-                {0, 0, 0, (uint32_t)(w_col_offset + W_PER_STREAM)},
-                {1, 1, 1, (uint32_t)W_PER_STREAM},
-                {0, 0, 0, 1},
-                col == 0 ? W_PKT_ID : NO_PKT, 0, false, aggressive_cache
-            );
-            if (r > LOOKAHEAD - 1){
-                seq->npu_dma_wait(
-                    ITs[col],
-                    S2MM,
-                    it_channel_0
-                );
-            }
-        }
-    }
-    for (size_t col = 0; col < std::size(ITs); col++){
-        for (int i = 0; i < LOOKAHEAD; i++){
-            seq->npu_dma_wait(
-                ITs[col],
-                S2MM,
-                it_channel_0
-            );
-        }
-    }
-
-    seq->cmds2seq();
-}
-
 void minicpm_v_4_7_bf16_npu_sequence::_set_modes(npu_sequence* seq, int proj_mode, int rms_mode){
     for (npu_tiles tile : proj_tiles){
         seq->rtp_write(tile, proj_mode_addr, proj_mode);
@@ -841,7 +730,7 @@ void minicpm_v_4_7_bf16_npu_sequence::_set_modes(npu_sequence* seq, int proj_mod
 }
 
 /// @note  Same dataflow as the Qwen3.5-2B flash engine's lm_head phase (one linear BD per weight channel, 8 channels, logits on IT1 S2MM 0), sized by
-///        the MiniCPM shape: D = 1024, 485 rounds of 512 rows.
+///        the MiniCPM shape: D = 1024, 485 rounds of 512 rows; each stream is 485 x 2 x 16 bf16 blocks (63.6 MB).
 void minicpm_v_4_7_bf16_npu_sequence::gen_lm_head_in_layer_seq(npu_sequence* seq){
     const uint32_t rows = desc->get_lm_head_in_layer_rows();
     const uint32_t stream_size = desc->get_lm_head_in_layer_w_size() / minicpm_v_bf16_desc::lm_head_streams / sizeof(bf16);
@@ -1039,7 +928,7 @@ void minicpm_v_4_7_bf16_npu_sequence::_move_weights(npu_sequence* seq, const siz
     const int m = 32;
     const int k = 256;
     const uint32_t columns = 4;
-    const uint32_t a_block_size = get_quantization_byte_size(m * k, dtype) / sizeof(bf16);
+    const uint32_t a_block_size = minicpm_v_bf16_desc::span_bytes(dtype) / sizeof(bf16);
     const uint32_t blocks_per_row = Din / k;
     const uint32_t cores = columns * 4;
     assert(Dout / m / cores > 0);
@@ -1301,7 +1190,7 @@ void minicpm_v_4_7_bf16_npu_sequence::_move_alpha_beta_weights(npu_sequence* seq
     // currently, only on DMA channel 0 of IT5
     const int m = 32;
     const int k = 256;
-    const uint32_t block_size = q8_0_size(m * k) / sizeof(bf16);
+    const uint32_t block_size = minicpm_v_bf16_desc::span_bytes(static_cast<const minicpm_v_bf16_linear_layer&>(*desc->weight_desc[desc->lin_idx]).ssm_alpha.dtype) / sizeof(bf16);
     const uint32_t total_blocks = (Dout / m) * (Din / k);
     const uint32_t data2move = block_size * total_blocks;
     seq->npu_dma_memcpy_nd(

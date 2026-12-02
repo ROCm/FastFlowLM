@@ -29,7 +29,7 @@ struct minicpm_v_4_7_bf16_npu_sequence{
                                             };
     static constexpr npu_tiles rms_tile = CT02;
     static constexpr npu_tiles gate_tile = CT22;
-    /// the gate core (gate_tile above, hw row 4, column 2): in layer_lm_sl.xclbin it reads what kind of layer a run is from an RTP (kernels/gate.cc, built
+    /// the gate core (gate_tile above, hw row 4, column 2): in layer.xclbin (the _SL design) it reads what kind of layer a run is from an RTP (kernels/gate.cc, built
     /// with STATELESS_X) instead of counting the layers of a period itself
     static constexpr uint32_t gate_mode_addr = 36864;
     static constexpr int gate_mode_linear = 0;
@@ -48,9 +48,8 @@ struct minicpm_v_4_7_bf16_npu_sequence{
 
     static constexpr uint32_t attn_qk_addr = 53248;
     static constexpr uint32_t attn_kv_addr = 53536;
-    // Layer design with the lm_head phase (layer_lm.xclbin, FLM_Xclbin/MiniCPM_V/decoding built for QWEN3_5_08B): every run starts by
-    // reading a mode RTP that the host writes and releases with lock 6. The old layer.xclbin has no such RTP, so these writes are only emitted when
-    // lm_in_layer is set (the engine sets it iff it loaded layer_lm.xclbin).
+    // Layer design with the lm_head phase (layer.xclbin = FLM_Xclbin/MiniCPM_V_BF16/decoding built for QWEN3_5_08B_BF16_SL): every run starts by
+    // reading a mode RTP that the host writes and releases with lock 6. The engine sets lm_in_layer and stateless for every decode on the array.
     static constexpr uint32_t proj_mode_addr = 33280;
     static constexpr uint32_t ct_lock_base = 0x1F000;
     static constexpr int proj_rtp_lock_id = 6;
@@ -63,7 +62,7 @@ struct minicpm_v_4_7_bf16_npu_sequence{
     static constexpr int rms_mode_attn = 2;
     static constexpr int rms_mode_lm_head = 3;
     bool lm_in_layer = false;
-    /// layer_lm_sl.xclbin (the design built with STATELESS_X, FLM_Xclbin/MiniCPM_V/decoding MODEL_TYPE=QWEN3_5_08B_SL): nothing but DDR
+    /// layer.xclbin (the design built with STATELESS_X, FLM_Xclbin/MiniCPM_V_BF16/decoding MODEL_TYPE=QWEN3_5_08B_BF16_SL): nothing but DDR
     /// carries state from one run to the next. Every layer run sends x in and receives the new x, and the attention run writes its context-length RTPs
     /// itself, so a firmware design reload between two runs (another process's command) cannot change the result. Implies lm_in_layer.
     bool stateless = false;
@@ -109,9 +108,8 @@ struct minicpm_v_4_7_bf16_npu_sequence{
     void _flush_mvm(npu_sequence* seq);
     int mvm_pending_ = 0;
     int mvm_set_ = 0;
-    void gen_lm_head_seq(npu_sequence* seq, int VOCAB_SIZE, int D);
     void _set_modes(npu_sequence* seq, int proj_mode, int rms_mode);
-    /// @brief the lm_head as a run of the layer design: final RMS norm, then the Q8_0 head streamed through the projection cores (8 weight streams)
+    /// @brief the lm_head as a run of the layer design: final RMS norm, then the bf16 head streamed through the projection cores (8 weight streams)
     void gen_lm_head_in_layer_seq(npu_sequence* seq);
 
     void _gen_linear_sequence(npu_sequence* seq, bool is_first = true);

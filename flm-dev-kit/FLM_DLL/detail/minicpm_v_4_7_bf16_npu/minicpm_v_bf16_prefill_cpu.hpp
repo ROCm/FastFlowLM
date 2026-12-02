@@ -10,8 +10,9 @@
 /// reads (reorder_cpy'd q4_k / q8_0 blocks, the conv/recurrent state in the kv-cache slot,
 /// the [K | V] attention cache) and leaves behind *exactly* what the array leaves behind, so
 /// any single stage can move between host and array without touching its neighbours.
-/// bf16 package: BODY_LAYOUT and LM_HEAD_LAYOUT are plain row-major bf16 (flm_bf16), read by
-/// bf16_row_block(); the q4_k / q8_0 decoders below are kept from the Q4 engine and unused.
+/// bf16 package: BODY_LAYOUT is the decode kernel's bf16 block layout (minicpm_v_bf16_desc::copy_weight),
+/// LM_HEAD_LAYOUT (host lm_head, DECODE=cpu builds only) plain row-major bf16; both read by
+/// bf16_row_block(). The q4_k / q8_0 decoders below are kept from the Q4 engine and unused.
 ///
 /// It lives apart from minicpm_v_bf16_prefill.hpp only to keep the CPU section (S3) and the NPU
 /// prefill section (S5) off each other's files; it is the one deviation from the qwen3_5vl
@@ -50,7 +51,7 @@
 //   make PREFILL_ATTN=cpu  -> -DFLM_PREFILL_ATTN_ON_CPU -> MINICPM_V_ATTN_ON_NPU   = 0  (S5, attn.xclbin)
 //   make PREFILL_GDN=cpu   -> -DFLM_PREFILL_GDN_ON_CPU  -> MINICPM_V_GDN_ON_NPU    = 0  (S5, GateDeltaNet_prefill.xclbin)
 //   make PREFILL_CONV=cpu  -> -DFLM_PREFILL_CONV_ON_CPU -> MINICPM_V_CONV_ON_NPU   = 0  (S5, conv.xclbin)
-//   make DECODE=cpu        -> -DFLM_DECODE_ON_CPU       -> MINICPM_V_DECODE_ON_NPU = 0  (S4, layer.xclbin + lm_head.xclbin)
+//   make DECODE=cpu        -> -DFLM_DECODE_ON_CPU       -> MINICPM_V_DECODE_ON_NPU = 0  (S4, layer.xclbin, lm_head inside)
 //
 // Every array path is host-fallback-clean: its _*_npu() helper returns false when its
 // macro is 0 (or when it declines at run time) and the caller runs the host kernel, so
@@ -249,18 +250,36 @@ namespace minicpm_v_bf16_cpu {
         int streams;   //!< contiguous halves per band (1 = plain interleave)
     };
 
-    /// every projection in proj_weights: plain row-major bf16 (minicpm_v_bf16_desc::copy_weight)
-    static constexpr weight_layout BODY_LAYOUT    = {flm_bf16, 1, 1};
-    /// lm_head_weights: plain row-major bf16, vocab_size_padded rows, the rows past the file's zero
+    /// every projection in proj_weights: bf16 blocks of 32 rows x 64 columns, row-block pairs (minicpm_v_bf16_desc::copy_weight)
+    static constexpr weight_layout BODY_LAYOUT    = {flm_bf16, 2, 1};
+    /// lm_head_weights of a DECODE=cpu build: plain row-major bf16, vocab_size_padded rows, the rows past the file's zero
     static constexpr weight_layout LM_HEAD_LAYOUT = {flm_bf16, 1, 1};
 
     inline size_t block_bytes(flm_dtype_t dtype) {
         return get_quantization_byte_size((size_t)QB_ROWS * QB_COLS, dtype);
     }
 
-    /// \brief The bf16 case of dequant_row_block: rows [rb*32, rb*32+32) of a row-major N x K bf16
-    ///        weight, transposed to [K][32] fp32. Converting bf16 to fp32 is exact.
-    inline void bf16_row_block(float* dst, const u8* w, int rb, int K) {
+    /// \brief The bf16 case of dequant_row_block: rows [rb*32, rb*32+32) of an N x K bf16 weight as [K][32] fp32.
+    ///        Converting bf16 to fp32 is exact, so both layouts give the same floats.
+    ///        vblocks == 1: row-major, transposed here. Otherwise the decode kernel's blocks
+    ///        (minicpm_v_bf16_desc::reorder_cpy_bf16): a block is 64 columns x 32 rows, column-major, which is
+    ///        already the [K][32] order, so each block converts straight into its 64 columns of dst.
+    inline void bf16_row_block(float* dst, const u8* w, int rb, int K, int vblocks) {
+        if (vblocks > 1) {
+            constexpr int BLOCK_COLS = 64;
+            constexpr int BLOCK_ELEMS = BLOCK_COLS * QB_ROWS;
+            const int col_blocks = K / BLOCK_COLS;
+            const bf16* band = reinterpret_cast<const bf16*>(w)
+                             + ((size_t)(rb / vblocks) * col_blocks * vblocks + (rb % vblocks)) * BLOCK_ELEMS;
+            for (int cb = 0; cb < col_blocks; cb++) {
+                const bf16* blk = band + (size_t)cb * vblocks * BLOCK_ELEMS;
+                float* out = dst + (size_t)cb * BLOCK_ELEMS;
+                for (int i = 0; i < BLOCK_ELEMS; i += 16) {
+                    _mm512_storeu_ps(out + i, bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(blk + i))));
+                }
+            }
+            return;
+        }
         const bf16* rows = reinterpret_cast<const bf16*>(w) + (size_t)rb * QB_ROWS * K;
         const __m512i to_column = _mm512_mullo_epi32(_mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
                                                      _mm512_set1_epi32(QB_ROWS));
@@ -292,7 +311,7 @@ namespace minicpm_v_bf16_cpu {
     inline void dequant_row_block(float* dst, const u8* w, int rb, int K, const weight_layout& lay) {
         const int blocks_per_row = K / QB_COLS;
         if (lay.dtype == flm_bf16) {
-            bf16_row_block(dst, w, rb, K);
+            bf16_row_block(dst, w, rb, K, lay.vblocks);
         }
         else if (lay.dtype == flm_q4k) {
             // rows 0..15 come from bytes 0..7 and rows 16..31 from bytes 8..15, low nibble
