@@ -159,7 +159,7 @@ class ApiSuiteServerLogEnv(unittest.TestCase):
 
         self.ctx.plan = SimpleNamespace(
             suite=lambda name: ["qwen3:0.6b"],
-            model=lambda m: SimpleNamespace(always_thinks=False),
+            model=lambda m: SimpleNamespace(always_thinks=False, reasoning_budget=None),
         )
         self.ctx.server = fake_server
         self.ctx.case = lambda *a, **kw: _FakeCase()
