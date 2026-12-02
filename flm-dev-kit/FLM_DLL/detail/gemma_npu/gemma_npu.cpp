@@ -1294,6 +1294,7 @@ void gemma_npu::Impl::fill_kv_cache_sliding(buffer<bf16>& local_kv_cache, buffer
         memcpy(tensor_system_v23[ring_idx].data(), v_cache[2 * i + 1].data(), row_bytes);
     }
     this->_ring_positions_sync(this->kv_caches[layer_idx], L_begin + ring_first, L_end, true);
+    this->dirty_rows = std::max(this->dirty_rows, static_cast<size_t>(L_end));
 
     // only rows [in_memory, L_end) of the scratch were written; parts 1 and 4 are still zero from _zero_temp_cache
     const size_t offsets[4] = {this->K01_offset, this->K23_offset, this->V01_offset, this->V23_offset};
@@ -1615,12 +1616,26 @@ void gemma_npu::Impl::clear_context(){
     const size_t rows = std::min(this->dirty_rows + 1, static_cast<size_t>(this->MAX_L));
     const size_t packed_chunks = (std::min(this->packed_rows_hw, static_cast<size_t>(this->MAX_L)) + KV_CHUNK - 1) / KV_CHUNK;
     const size_t packed_bytes = packed_chunks * gemma_npu_bfp16::unit_bytes;
+    // sliding rings: the rows of those positions (all once they wrap) and the packed chunks below ring_packed_chunks_hw,
+    // unless restore() put whole rings back
+    const size_t ring_rows = std::min(this->dirty_rows + 1, static_cast<size_t>(SLIDING_WINDOW));
+    const size_t ring_packed_bytes = this->ring_packed_chunks_hw * gemma_npu_bfp16::unit_bytes;
     for (uint32_t i = 0; i < num_hidden_layers; i++){
         buffer<bf16>& kv_cache = this->kv_caches[i];
-        if (is_sliding_window(i) || this->kv_never_cleared){
+        if (this->kv_never_cleared || (is_sliding_window(i) && this->rings_restored)){
             kv_cache.sync_from_device();
             memset(static_cast<void*>(kv_cache.data()), 0, kv_cache.size() * sizeof(bf16));
             kv_cache.sync_to_device();
+            continue;
+        }
+        if (is_sliding_window(i)){
+            this->_ring_rows_zero(kv_cache, 0, ring_rows);
+            if (ring_packed_bytes == 0) continue;
+            for (int s = 0; s < 4; s++){
+                const size_t unit_offset_bytes = this->sequence->get_kv_bfp16_offset(true, s) * sizeof(bf16);
+                memset(reinterpret_cast<uint8_t*>(kv_cache.data()) + unit_offset_bytes, 0, ring_packed_bytes);
+                kv_cache.sync_range_to_device_exact(unit_offset_bytes, ring_packed_bytes);
+            }
             continue;
         }
         this->_kv_rows_sync(kv_cache, global_offsets, 0, rows, false);
@@ -1638,6 +1653,8 @@ void gemma_npu::Impl::clear_context(){
     }
     this->dirty_rows = 0;
     this->packed_rows_hw = 0;
+    this->ring_packed_chunks_hw = 0;
+    this->rings_restored = false;
     this->kv_never_cleared = false;
     this->_kv_bfp16_invalidate_all();
     this->_zero_temp_cache();
@@ -1752,6 +1769,9 @@ void gemma_npu::Impl::_kv_bfp16_ensure(int L_next){
         this->kv_packed_valid[layer][chunk] = 1;
         if (!sliding){
             this->packed_rows_hw = std::max(this->packed_rows_hw, (size_t)(chunk + 1) * KV_CHUNK);
+        }
+        else{
+            this->ring_packed_chunks_hw = std::max(this->ring_packed_chunks_hw, (size_t)chunk + 1);
         }
     }
 }
@@ -1991,6 +2011,7 @@ int gemma_npu::Impl::restore() {
             std::fill(this->kv_packed_valid[i].begin(), this->kv_packed_valid[i].end(), 0);
         }
     }
+    this->rings_restored = true;
     // global layers: rows above the checkpoint still hold what was decoded after it; zero them as write_state does, so
     // the decode replays bit for bit (the attention's max also sees the rows past the context in the newest chunk)
     const size_t restored = static_cast<size_t>(checkpoint_context_length);

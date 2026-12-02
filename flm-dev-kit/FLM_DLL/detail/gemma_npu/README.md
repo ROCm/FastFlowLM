@@ -169,7 +169,9 @@ changed in `_prefill_with_mm` and around it:
 - **clear_context**: global layers zero only rows below `dirty_rows + 1` and the packed units below
   `packed_rows_hw` (the highest chunk `_kv_bfp16_ensure` packed); every other byte is still zero. The first call
   (from `load_weights`) still zeroes everything (`kv_never_cleared`), since nothing zeroed the new buffers on the
-  host. Sliding layers (small rings) are zeroed whole as before. 63-73 ms -> 8-14 ms.
+  host. 63-73 ms -> 8-14 ms. Sliding rings (K9b) the same way: the ring rows below `min(dirty_rows + 1, 1024)` and
+  the packed chunks below `ring_packed_chunks_hw`; whole rings only after `restore` (it copies whole rings back,
+  `rings_restored`). clear_context 8.3 -> 3.2 ms per fresh prompt on Krackan.
 - **Sequences cached**: the 7 mm sequences are rebuilt only when the padded length changes, the 2 attention
   sequences only when the chunk range or MAX_L changes (`_prefill_sequences`).
 - **Removed**: the 50 MB `dequanted_gate_weights` read-back per layer (nothing on the host reads it), the second

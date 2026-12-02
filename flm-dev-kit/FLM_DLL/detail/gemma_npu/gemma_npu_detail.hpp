@@ -94,6 +94,10 @@ struct gemma_npu::Impl{
     size_t temp_rows_hi = 0;
     /// @brief global layers: packed bfp16 units below this row may be non-zero
     size_t packed_rows_hw = 0;
+    /// @brief sliding rings: packed bfp16 chunks below this may be non-zero
+    size_t ring_packed_chunks_hw = 0;
+    /// @brief restore() copied whole rings back: rows above dirty_rows may be non-zero until the next clear_context
+    bool rings_restored = false;
     /// @brief the K/V caches were never zeroed on the host (the first clear_context zeroes all of them)
     bool kv_never_cleared = true;
     void _zero_temp_cache();
