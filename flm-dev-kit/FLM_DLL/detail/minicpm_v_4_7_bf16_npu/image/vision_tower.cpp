@@ -9,6 +9,7 @@
 #include "image/vision_profile.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -569,6 +570,11 @@ void vision_tower::_encode_blocks_streamed(std::vector<view_grid>& views, int& L
         if (merge) {
             _vit_merger_streamed(views, L, last ? -1 : i + 1);
             L /= 4;
+        }
+        if (mcv_bf16_nan::level()) {
+            char name[32];
+            std::snprintf(name, sizeof name, "vision.blk%02d.out", i);
+            mcv_bf16_nan::check(name, -1, x_.data(), (size_t)L, (size_t)D);
         }
     }
 }

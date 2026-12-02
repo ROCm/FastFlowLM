@@ -20,6 +20,7 @@
 #define __MINICPM_V_VISION_TOWER_HPP__
 #pragma once
 
+#include "minicpm_v_bf16_nan_trace.hpp"
 #include "image/image_module.hpp"
 #include "image/vision_model_def.hpp"
 #include "image/vision_ops.hpp"
@@ -52,6 +53,7 @@ private:
     void _ensure_scratch(int L);
     void _emit(const char* name, const float* p, int rows, int cols) const {
         if (tap_) tap_(name, p, rows, cols);
+        mcv_bf16_nan::check(name, -1, p, (size_t)rows, (size_t)cols);
     }
 
     /// Build every op's device state for this call's shapes, in parallel.

@@ -555,7 +555,9 @@ buffer<bf16> minicpm_v_4_7_bf16_npu::Impl::forward(int ids){
 #else
     #define MINICPM_V_TICK(acc) do {} while (0)
 #endif
+    const bool nan_trace = mcv_bf16_nan::decode_step_begin();
     this->embed_forward(ids, this->x);
+    if (nan_trace) mcv_bf16_nan::check("dec.embed", -1, this->x.data(), 1, desc.D);
     this->x.sync_to_device();
     MINICPM_V_TICK(t_embed);
 
@@ -622,6 +624,10 @@ buffer<bf16> minicpm_v_4_7_bf16_npu::Impl::forward(int ids){
     }
 
     MINICPM_V_TICK(t_layers);
+    if (nan_trace && mcv_bf16_nan::level() >= 2) {
+        this->x.sync_from_device();
+        mcv_bf16_nan::check("dec.layers_out", -1, this->x.data(), 1, desc.D);
+    }
     this->x.sync_to_device();
 #ifdef FLM_MINICPM_FAULT_RELOAD
     this->fault_before_lm_head();
@@ -637,6 +643,7 @@ buffer<bf16> minicpm_v_4_7_bf16_npu::Impl::forward(int ids){
     this->wait_lm.wait(this->lm_head_run, "lm_head_run");
     MINICPM_V_TICK(t_lmwait);
     this->logits.sync_from_device();
+    if (nan_trace) mcv_bf16_nan::check("dec.logits", -1, this->logits_valid.data(), 1, desc.vocab_size);
 #if MINICPM_V_DECODE_PROFILE
     MINICPM_V_TICK(t_sync);
     // set_ctx sits between lm_head's start() and wait(), so it is free until it exceeds
@@ -711,6 +718,7 @@ buffer<bf16> minicpm_v_4_7_bf16_npu::Impl::prefill(std::vector<int>& ids, void* 
 ///        m-rope (image/mrope.hpp) whenever images are present.
 buffer<bf16> minicpm_v_4_7_bf16_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* payload){
     int L_in = ids.size();
+    mcv_bf16_nan::begin_prefill(L_in);
     const auto* p = static_cast<const minicpm_v_bf16_image_payload_t*>(payload);
     const bool has_images = p != nullptr && !p->images.empty();
 
@@ -780,6 +788,14 @@ buffer<bf16> minicpm_v_4_7_bf16_npu::Impl::_prefill_with_mm(std::vector<int>& id
     for (int layer_idx = 0; layer_idx < desc.num_hidden_layers; layer_idx++) {
         time_utils::time_point t0 = time_utils::now();
         pctx->forward(layer_idx, hidden_states, L_in, proj_weights[layer_idx], rms_weights[layer_idx], rope_rms_weights[layer_idx], kv_caches[layer_idx], input_idx, alpha_proj_cpu[layer_idx], beta_proj_cpu[layer_idx], this->current_context_length);
+        if (mcv_bf16_nan::level()) {
+            mcv_bf16_nan::check("layer_out", layer_idx, hidden_states.data(), (size_t)L_in, desc.D);
+            if (!is_attn_layer(layer_idx)) {
+                const float* state = reinterpret_cast<const float*>(kv_caches[layer_idx].data() + desc.get_s_offset());
+                mcv_bf16_nan::check("gdn_state", layer_idx, state,
+                                    (size_t)desc.linear_num_v_heads * desc.linear_qk_head_dim, desc.linear_v_head_dim);
+            }
+        }
         if (profile_layers){
             const bool attn = is_attn_layer(layer_idx);
             double ms = time_utils::duration_ms(t0, time_utils::now()).first;
@@ -855,6 +871,7 @@ std::vector<bf16> minicpm_v_4_7_bf16_npu::Impl::_encode_images(const minicpm_v_b
     }
     std::vector<float> pixels(p->_data__processed.size());
     mcv_bf16::simd::bf16_to_f32(pixels.data(), p->_data__processed.data(), pixels.size());
+    mcv_bf16_nan::check("vision.pixels", -1, pixels.data(), patches, patch_dim);
     std::vector<float> out((size_t)rows * desc.D);
     mcv_bf16::vision::prof::reset();
     image_mod->encode(pixels.data(), views, out.data());
@@ -863,6 +880,7 @@ std::vector<bf16> minicpm_v_4_7_bf16_npu::Impl::_encode_images(const minicpm_v_b
 
     std::vector<bf16> image_rows(out.size());
     mcv_bf16::simd::f32_to_bf16(image_rows.data(), out.data(), out.size());
+    mcv_bf16_nan::check("vision.image_rows", -1, image_rows.data(), (size_t)rows, desc.D);
     if (const char* tf = std::getenv("FLM_TF_IMGEMB_FILE")){
         tf_append(tf, "TFE1", nullptr, rows, (int)desc.D, image_rows.data());
     }

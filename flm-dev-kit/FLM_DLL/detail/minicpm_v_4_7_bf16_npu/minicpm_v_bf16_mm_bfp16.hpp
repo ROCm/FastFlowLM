@@ -22,6 +22,8 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+
+#include "minicpm_v_bf16_nan_trace.hpp"
 #include <immintrin.h>
 #include <omp.h>
 #include "npu_utils/npu_utils.hpp"
@@ -402,6 +404,10 @@ struct minicpm_v_bf16_mm_bfp16 {
     void _grow_x(xslot_t s, int end, uint32_t K, int r0) {
         if (xb_rows[s] >= (size_t)end) return;
         const size_t rows = (size_t)(end + 511) / 512 * 512;
+        if (mcv_bf16_nan::level()) {
+            std::fprintf(stderr, "[NAN_TRACE] mm X slot %d grows %zu -> %zu rows at r0 %d%s\n", (int)s, xb_rows[s], rows, r0,
+                         r0 < 0 ? " (reserve, no run in flight)" : " (runs started earlier may still read the old buffer)");
+        }
         if (r0 >= 0 && x_reserved) {
             std::fprintf(stderr, "[WARNING] minicpm_v bfp16 mm: X slot %d grew inside a prefill (%zu -> %zu rows); "
                                  "the old buffer is kept alive until the next prefill\n", (int)s, xb_rows[s], rows);

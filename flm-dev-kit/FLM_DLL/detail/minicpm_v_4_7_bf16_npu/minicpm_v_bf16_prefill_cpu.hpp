@@ -30,6 +30,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "minicpm_v_bf16_nan_trace.hpp"
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -922,8 +924,8 @@ namespace minicpm_v_bf16_cpu {
 #define MINICPM_V_DUMP(...) minicpm_v_bf16_cpu::dumper()(__VA_ARGS__)
 #define MINICPM_V_DUMP3(...) minicpm_v_bf16_cpu::dumper().dump3(__VA_ARGS__)
 #else
-#define MINICPM_V_DUMP(...) do {} while (0)
-#define MINICPM_V_DUMP3(...) do {} while (0)
+#define MINICPM_V_DUMP(...) do { if (mcv_bf16_nan::level()) mcv_bf16_nan::dump_hook(minicpm_v_bf16_cpu::dumper().layer, __VA_ARGS__); } while (0)
+#define MINICPM_V_DUMP3(...) do { if (mcv_bf16_nan::level()) mcv_bf16_nan::dump3_hook(minicpm_v_bf16_cpu::dumper().layer, __VA_ARGS__); } while (0)
 #endif
 
 #endif // __MINICPM_V_PREFILL_CPU_HPP__
