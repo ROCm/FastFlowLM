@@ -366,6 +366,7 @@ class Cli(unittest.TestCase):
         self.assertEqual(cli("--files", "src/detail/gemma4e_npu/gemma4e_image.cpp")["asr_full"], "false")
         # No git to read the changed lines from: assume they matter.
         self.assertEqual(cli("--files", "src/server/server.cpp")["asr_full"], "true")
+        self.assertEqual(cli("--files", "src/server/server_routes.cpp")["asr_full"], "true")
 
     def test_unknown_base_runs_everything(self):
         out = cli("--base", "0" * 40, "--head", "HEAD")

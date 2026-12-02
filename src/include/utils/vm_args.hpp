@@ -154,6 +154,12 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
             "Set the maximum number of socket connections allowed (for serve command)")
             ("max-loaded-models", po::value<int>(&parsed_args.max_loaded_models)->default_value(1),
              "Serve: keep one chat model (1), or one per NPU/GPU when memory permits (2)")
+            ("idle-timeout", po::value<int>(&parsed_args.idle_timeout)->default_value(5),
+             "Seconds to receive a complete request header (serve)")
+            ("read-timeout", po::value<int>(&parsed_args.read_timeout)->default_value(30),
+             "Seconds without progress while reading a request body (serve)")
+            ("write-timeout", po::value<int>(&parsed_args.write_timeout)->default_value(30),
+             "Seconds to complete one response write (serve)")
             ("q-len,q", po::value<size_t>(&parsed_args.max_npu_queue)->default_value(10),
             "Set number of max npu queue length (for serve command)")
             ("cors", po::value<bool>(&parsed_args.cors)->default_value(1),
@@ -233,6 +239,14 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
         if (parsed_args.dry_run && (parsed_args.command != "pull" || vm.count("version"))) {
             std::cerr << "Error: --dry-run is only supported with pull" << std::endl;
             return false;
+        }
+
+        for (const char* name : {"idle-timeout", "read-timeout", "write-timeout"}) {
+            if (vm[name].defaulted()) continue;
+            if (parsed_args.command != "serve" || vm.count("version") || vm[name].as<int>() <= 0) {
+                std::cerr << "Error: --" << name << " requires serve and a positive number of seconds\n";
+                return false;
+            }
         }
 
         if (vm.count("version")) {

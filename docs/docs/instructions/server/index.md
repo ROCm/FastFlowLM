@@ -170,6 +170,17 @@ To change it at launch, in PowerShell, run:
 flm serve llama3.2:1b --socket 20
 ```
 
+## Connection Timeouts and Lifecycle
+
+`flm serve` bounds each network phase with three serve-only options (positive whole seconds): `--idle-timeout` (default `5` s), `--read-timeout` (default `30` s), and `--write-timeout` (default `30` s).
+
+- **`--idle-timeout`** is a **header deadline** measured from TCP accept until the full request headers arrive — not a keep-alive idle timeout.
+- **`--read-timeout`** bounds stalls while reading a request body (reset as bytes arrive).
+- **`--write-timeout`** bounds each response or streaming chunk write. If a client stops reading a stream (slow consumer or paused UI) for 30 s, FLM cancels the active generation and closes the connection so the accelerator and connection slot are released.
+- **`Connection: close`:** FLM currently sends `Connection: close` on every response, including CORS `OPTIONS` preflight replies, and closes the TCP socket afterward.
+
+See [Connection Timeouts (Server Mode)](https://fastflowlm.com/docs/instructions/cli/#-connection-timeouts-server-mode) for the CLI flags and defaults.
+
 ### Cross-Origin Resource Sharing (CORS)
 
 Browser pages can call the FLM server only from allowed origins. Without any option these are:

@@ -54,7 +54,7 @@ void test_route_path() {
 }
 
 /// Every POST route whose handler runs the model must be in requires_npu_access, so it takes the
-/// NPU lock or queue. Reads server.cpp; a handler this test does not know must be classified here.
+/// NPU lock or queue. A handler in the route table that this test does not know must be classified here.
 void test_engine_routes_take_npu_queue() {
     std::printf("engine routes take the NPU queue\n");
     std::ifstream in(FLM_SERVER_CPP);
