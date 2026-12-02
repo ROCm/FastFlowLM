@@ -517,6 +517,14 @@ del stream, client
 gc.collect()
 ```
 
+### Media Input Validation
+
+Inline images and audio on `/v1/chat/completions` (`image_url`, `input_audio`, and legacy `images` / `audios` fields) are validated **before the model is loaded or streaming begins**. Any malformed media rejects the whole request with HTTP 400 (`"type": "invalid_request_error"`) and names the failing field in `error.param` (for example, `messages[0].content[1].image_url.url`, `messages[0].content[1].input_audio.data`, or `messages[0].images[0]`), using the original request message indices:
+
+- **Images (`image_url` / `images`):** Allowed only in `user` messages (images in `system` or `assistant` messages return HTTP 400). Send inline base64 — either a `data:image/...;base64,...` data URL or bare base64 — containing a decodable PNG, JPEG, or WebP image within the pixel limit. Remote `http://`/`https://` URLs, non-image or non-base64 data URLs, empty or invalid base64, unsupported formats (such as GIF, BMP, or TIFF), truncated or corrupt bytes, and malformed `image_url` objects return HTTP 400.
+- **Audio (`input_audio` / `audios`):** Send raw base64 audio bytes in `input_audio.data` — **not** a `data:` URL. Malformed `input_audio` objects, missing/non-string/empty `input_audio.data`, `data:` URLs, invalid base64, unrecognized audio containers, and clips containing no audio samples return HTTP 400.
+- **Legacy `images` / `audios` arrays:** Non-array values or non-string entries return HTTP 400. An explicit `null` or empty array (`[]`) is treated as unset.
+
 ---
 
 ## ⚡ Example: Flash Models (Single-Turn, Pinned System Prompt)

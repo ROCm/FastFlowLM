@@ -202,6 +202,32 @@ def messages_unknown_model(api: Api):
 
 
 @case
+def messages_invalid_image(api: Api):
+    """Malformed inline image reports the Anthropic source path before loading any model."""
+    status, _, catalog = call(api, "GET", "/v1/models")
+    expect(status == 200 and isinstance(catalog, dict), f"GET /v1/models returned {status}: {catalog}")
+    vision_models = [m["id"] for m in catalog.get("data", []) if "vision" in (m.get("capabilities") or [])]
+    if not vision_models:
+        raise flm_api.Skip("no vision model in the local catalog")
+    target = api.model if api.model in vision_models else vision_models[0]
+    bad_image = {
+        "model": target,
+        "system": "Be brief.",
+        "messages": [{
+            "role": "user",
+            "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "!!!not-base64!!!"}}],
+        }],
+    }
+    for reply in (post(api, **bad_image), post_stream_error(api, **bad_image)):
+        expect(reply.status == 400 and reply.body.get("type") == "error" and
+               reply.body.get("error", {}).get("type") == "invalid_request_error",
+               f"expected 400 invalid_request_error: {reply.status} {reply.body}")
+        msg = reply.body["error"]["message"]
+        expect(msg.count("messages[0].content[0].source.data") == 1 and "image_url" not in msg,
+               f"expected single Anthropic source path without OpenAI image_url: {msg!r}")
+
+
+@case
 def messages_unsupported_budget(api: Api):
     # Must refuse at ingress; this model must not be downloaded or made resident.
     reply = post_stream_error(api, model="gpt-oss:20b", max_tokens=2048,

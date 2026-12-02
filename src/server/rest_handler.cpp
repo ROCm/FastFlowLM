@@ -244,6 +244,8 @@ static bool validate_inline_image(std::string& url, ImageReader& reader, std::st
 }
 
 /// @brief Check what the audio readers can decode, independent of the model's resample rate or channels.
+/// @note Runs during pre-load validation, so each inline clip in the conversation history is base64-decoded
+///       and probed on every turn before the model is loaded.
 static bool validate_inline_audio(const std::string& data, std::string& why) {
     if (data.empty()) {
         why = "the audio data is empty";
@@ -266,9 +268,13 @@ static bool validate_inline_audio(const std::string& data, std::string& why) {
 
 /// @brief Check inline Chat media before loading/configuring a model or merging adjacent turns.
 /// @note Validate the supplied spellings without flattening; typed parts still replace legacy arrays at flattening.
-static std::optional<chat_error> validate_chat_media(json& messages) {
+static std::optional<chat_error> validate_chat_media(json& messages, bool use_source_paths = false) {
     ImageReader image_reader;
-    auto invalid = [](std::string param, std::string why) -> chat_error {
+    auto invalid = [use_source_paths](std::string param, std::string why) -> chat_error {
+        // Anthropic wire formatting prepends `param + ": "` to `message` in error_model::body_for.
+        if (use_source_paths) {
+            return {400, "invalid_request_error", std::move(why), std::move(param), std::nullopt};
+        }
         return {400, "invalid_request_error", param + ": " + why, param, std::nullopt};
     };
     for (size_t m = 0; m < messages.size(); ++m) {
@@ -288,16 +294,22 @@ static std::optional<chat_error> validate_chat_media(json& messages) {
                     if (!part.contains("text") || !part.at("text").is_string())
                         return invalid(path + ".text", "'text' must be a string");
                 } else if (*type == "image_url") {
+                    const auto image_param = [&](std::string fallback) -> std::string {
+                        if (use_source_paths && part.contains("_source_path") && part.at("_source_path").is_string()) {
+                            return part.at("_source_path").get<std::string>();
+                        }
+                        return fallback;
+                    };
                     if (!is_user)
-                        return invalid(path + ".image_url", "images are only supported in user messages");
+                        return invalid(image_param(path + ".image_url"), "images are only supported in user messages");
                     auto image = part.find("image_url");
                     if (image == part.end() || !image->is_object())
-                        return invalid(path + ".image_url", "'image_url' must be an object");
+                        return invalid(image_param(path + ".image_url"), "'image_url' must be an object");
                     auto url = image->find("url");
                     if (url == image->end() || !url->is_string())
-                        return invalid(path + ".image_url.url", "'image_url.url' is missing or not a string");
+                        return invalid(image_param(path + ".image_url.url"), "'image_url.url' is missing or not a string");
                     if (!validate_inline_image(url->get_ref<std::string&>(), image_reader, why))
-                        return invalid(path + ".image_url.url", why);
+                        return invalid(image_param(path + ".image_url.url"), why);
                 } else if (*type == "input_audio") {
                     const auto input = part.find("input_audio");
                     if (input == part.end() || !input->is_object())
@@ -1659,16 +1671,10 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& sink,
             return;
         }
 
-        const auto reasoning = request.find("reasoning");
-        const bool has_reasoning_budget = reasoning != request.end() && reasoning->is_object() &&
-                                          has_value(*reasoning, "max_tokens");
         auto read_template_think = [&](std::optional<bool>& value) {
             if (chat_thinking_override_from_openai(request, value, request_error)) return true;
-            const char* param = "";
-            if (has_reasoning_budget) {
-                param = request.at("chat_template_kwargs").is_object()
-                    ? "chat_template_kwargs.enable_thinking" : "chat_template_kwargs";
-            }
+            const char* param = request.at("chat_template_kwargs").is_object()
+                ? "chat_template_kwargs.enable_thinking" : "chat_template_kwargs";
             bad_request(request_error, param);
             return false;
         };
@@ -1681,7 +1687,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& sink,
             return;
         }
 
-        if (auto error = validate_chat_media(current_messages)) {
+        if (auto error = validate_chat_media(current_messages, use_source_paths)) {
             sink.on_error(*error);
             return;
         }

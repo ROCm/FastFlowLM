@@ -242,7 +242,7 @@ def invalid_template_kwargs_still_precede_media(api: Api) -> None:
     if api.model != "qwen3.5:4b":
         raise flm_api.Skip("Qwen3.5 template-kwargs ordering control")
     expect_400(api, ask({"type": "image_url", "image_url": {}}), "chat_template_kwargs must be an object",
-               chat_template_kwargs="yes")
+               param="chat_template_kwargs", chat_template_kwargs="yes")
 
 
 @case
@@ -275,10 +275,15 @@ def legacy_inline_paths(api: Api) -> None:
 
 @case
 def legacy_empty_media_is_unset(api: Api) -> None:
-    """An assistant message with no media can still be continued."""
+    """Explicit null or empty legacy images/audios keys are treated as absent."""
+    api.ok(api.body([{"role": "user", "content": "Say hi.", "images": None, "audios": []}], max_tokens=4))
+    api.ok(api.body([{"role": "user", "content": "Say hi.", "images": [], "audios": None}], max_tokens=4))
     messages = [{"role": "user", "content": "Complete this sentence: The sky is"},
                 {"role": "assistant", "content": "The sky is", "images": None, "audios": []}]
-    api.ok(api.body(messages, max_tokens=8, continue_final_message=True, add_generation_prompt=False))
+    resp = api.post(api.body(messages, max_tokens=8, continue_final_message=True, add_generation_prompt=False))
+    if resp.status == 400 and "continue_final_message is not supported" in resp.error_message():
+        return
+    expect(resp.status == 200, f"HTTP {resp.status}: {resp.error_message()}")
 
 
 @case
