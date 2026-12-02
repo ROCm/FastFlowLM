@@ -787,6 +787,15 @@ static int run_flm(int argc, char* argv[]) {
                 return 1;
             }
         }
+        if (parsed_args.command == "serve" && parsed_args.auto_model) {
+            try {
+                const int effective_ctx = parsed_args.ctx_length != -1 ? std::max(parsed_args.ctx_length, 512) : -1;
+                (void)validate_auto_model_config(availble_models, parsed_args, effective_ctx);
+            } catch (const std::exception& e) {
+                header_print("ERROR", e.what());
+                return 1;
+            }
+        }
     }
 
     if (starts_model && !utils::valid_npu_power_mode(parsed_args.power_mode)) {

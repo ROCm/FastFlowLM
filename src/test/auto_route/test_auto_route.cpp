@@ -1,0 +1,449 @@
+/// \file test_auto_route.cpp
+/// \brief Pure unit tests for WP-41 automatic model routing: parameter size parsing,
+///        --auto-models list parsing, signal extraction, d3 state/reply handling,
+///        Q2 capability aggregation, and the complete routing rule table.
+///        No engine, HTTP, Boost, or file I/O.
+#include "route/auto_route.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <limits>
+#include <string>
+#include <vector>
+
+using namespace flm::route;
+using ojson = nlohmann::ordered_json;
+
+namespace {
+
+int failures = 0;
+
+#define CHECK(cond)                                                              \
+    do {                                                                         \
+        if (!(cond)) {                                                           \
+            std::printf("  FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);        \
+            ++failures;                                                          \
+        }                                                                        \
+    } while (0)
+
+Candidate make_candidate(std::string tag, std::string device, std::string size_raw,
+                         bool vision = false, bool audio = false, bool tools = true,
+                         bool thinking = true, long long ctx = 16384,
+                         bool installed = true, bool warm = false, bool is_default = false,
+                         bool completion = true) {
+    Candidate c;
+    c.tag = std::move(tag);
+    c.device = std::move(device);
+    c.backend = c.device == "gpu" ? "oga-hipep" : "flm";
+    c.provider = "builtin";
+    c.parameter_size_raw = size_raw;
+    c.parameter_size_b = parse_parameter_size(size_raw);
+    c.completion = completion;
+    c.tools = tools;
+    c.vision = vision;
+    c.audio = audio;
+    c.thinking = thinking;
+    c.context_length = ctx;
+    c.installed = installed;
+    c.warm = warm;
+    c.is_default = is_default;
+    return c;
+}
+
+void test_parameter_size_parsing() {
+    std::printf("parameter size parsing\n");
+    auto near = [](std::optional<double> v, double expected) {
+        return v.has_value() && std::fabs(*v - expected) < 1e-6;
+    };
+    CHECK(near(parse_parameter_size("0.6B"), 0.6));
+    CHECK(near(parse_parameter_size("0.8B"), 0.8));
+    CHECK(near(parse_parameter_size("4B"), 4.0));
+    CHECK(near(parse_parameter_size("9b"), 9.0));
+    CHECK(near(parse_parameter_size("30B-A3B"), 30.0));
+    CHECK(near(parse_parameter_size("26B-A3B+0.4B"), 26.0));
+    CHECK(near(parse_parameter_size("8B+0.36B"), 8.0));
+    CHECK(near(parse_parameter_size("122B-A10B"), 122.0));
+    CHECK(near(parse_parameter_size("300M"), 0.3));
+    CHECK(near(parse_parameter_size("1.5T"), 1500.0));
+    CHECK(near(parse_parameter_size("  14B "), 14.0));
+    CHECK(!parse_parameter_size("local").has_value());
+    CHECK(!parse_parameter_size("").has_value());
+    CHECK(!parse_parameter_size("unknown").has_value());
+    CHECK(!parse_parameter_size("0B").has_value());
+    CHECK(!parse_parameter_size("-4B").has_value());
+    CHECK(!parse_parameter_size("4").has_value());
+}
+
+void test_auto_models_list_parsing() {
+    std::printf("auto-models list parsing\n");
+    std::vector<std::string> out;
+    std::string err;
+
+    CHECK(parse_auto_models_list("qwen3.5:4b", out, err));
+    CHECK(out == std::vector<std::string>({"qwen3.5:4b"}));
+
+    CHECK(parse_auto_models_list(" qwen3.5:4b , qwen3.5-oga-hipep:9b ", out, err));
+    CHECK(out == std::vector<std::string>({"qwen3.5:4b", "qwen3.5-oga-hipep:9b"}));
+
+    for (const char* bad : {"", "   ", ",qwen3.5:4b", "qwen3.5:4b,", "a,,b", "a, ,b", "auto", "qwen3.5:4b,auto", " AUTO "}) {
+        CHECK(!parse_auto_models_list(bad, out, err));
+        CHECK(!err.empty());
+    }
+}
+
+void test_signal_extraction() {
+    std::printf("signal extraction\n");
+    // Base64 image must NOT inflate estimated_prompt_tokens as prose.
+    const std::string big_b64(40000, 'A');
+    const ojson req_img = {
+        {"model", "auto"},
+        {"stream", true},
+        {"messages", {
+            {{"role", "developer"}, {"content", "Be concise."}},
+            {{"role", "user"}, {"content", {
+                {{"type", "text"}, {"text", "What is in this picture?"}},
+                {{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64," + big_b64}}}}
+            }}}
+        }},
+        {"tools", {{{"type", "function"}, {"function", {{"name", "lookup"}, {"parameters", {{"type", "object"}}}}}}}},
+        {"tool_choice", "auto"}
+    };
+    const auto sig = extract_request_signals(req_img, /*tools_effective=*/true);
+    CHECK(sig.has_image);
+    CHECK(!sig.has_audio);
+    CHECK(sig.has_tools);
+    CHECK(sig.stream);
+    CHECK(sig.has_system);
+    CHECK(sig.estimated_prompt_tokens > 0 && sig.estimated_prompt_tokens < 1000);
+
+    // tool_choice: none disables effective tools.
+    const auto sig_no_tools = extract_request_signals(req_img, /*tools_effective=*/false);
+    CHECK(!sig_no_tools.has_tools);
+
+    // Audio part and legacy images/audios arrays.
+    const ojson req_audio = {
+        {"messages", {
+            {{"role", "user"}, {"content", {
+                {{"type", "text"}, {"text", "Transcribe"}},
+                {{"type", "input_audio"}, {"input_audio", {{"data", std::string(20000, 'B')}, {"format", "wav"}}}}
+            }}}
+        }}
+    };
+    const auto sig_audio = extract_request_signals(req_audio, false);
+    CHECK(!sig_audio.has_image);
+    CHECK(sig_audio.has_audio);
+    CHECK(!sig_audio.has_system);
+    CHECK(!sig_audio.stream);
+    CHECK(sig_audio.estimated_prompt_tokens < 500);
+}
+
+void test_d3_state_builder_and_reply_parser() {
+    std::printf("d3 state builder and reply parser\n");
+    const ojson messages = {
+        {{"role", "system"}, {"content", "System instruction."}},
+        {{"role", "user"}, {"content", "SECRET_EARLIER_TURN_MARKER"}},
+        {{"role", "assistant"}, {"content", "SECRET_ASSISTANT_MARKER"}},
+        {{"role", "user"}, {"content", {
+            {{"type", "text"}, {"text", "Latest user question."}},
+            {{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64,SECRET_IMAGE_PAYLOAD"}}}}
+        }}}
+    };
+    const std::string state = build_d3_state(messages, 512);
+    CHECK(state.find("System: System instruction.") != std::string::npos);
+    CHECK(state.find("User: Latest user question.") != std::string::npos);
+    CHECK(state.find("SECRET_EARLIER_TURN_MARKER") == std::string::npos);
+    CHECK(state.find("SECRET_ASSISTANT_MARKER") == std::string::npos);
+    CHECK(state.find("SECRET_IMAGE_PAYLOAD") == std::string::npos);
+
+    // UTF-8 safe truncation: multi-byte CJK characters must never be cut mid-codepoint.
+    std::string cjk;
+    for (int i = 0; i < 600; ++i) cjk += "\xE4\xB8\xAD"; // "中" (3 bytes each)
+    const ojson long_msgs = {{{"role", "user"}, {"content", cjk}}};
+    const std::string trunc = build_d3_state(long_msgs, 64);
+    CHECK(!trunc.empty() && trunc.size() < cjk.size());
+    // Verify valid UTF-8 endings (no orphaned leading or truncated multi-byte sequence).
+    size_t idx = 0;
+    bool valid_utf8 = true;
+    while (idx < trunc.size()) {
+        const unsigned char c = static_cast<unsigned char>(trunc[idx]);
+        size_t len = (c < 0x80) ? 1 : ((c & 0xE0) == 0xC0) ? 2 : ((c & 0xF0) == 0xE0) ? 3 : ((c & 0xF8) == 0xF0) ? 4 : 0;
+        if (len == 0 || idx + len > trunc.size()) { valid_utf8 = false; break; }
+        for (size_t k = 1; k < len; ++k) {
+            if ((static_cast<unsigned char>(trunc[idx + k]) & 0xC0) != 0x80) { valid_utf8 = false; break; }
+        }
+        if (!valid_utf8) break;
+        idx += len;
+    }
+    CHECK(valid_utf8);
+
+    // Build two-question request JSON and confirm ONLY difficulty and background exist.
+    const ojson d3_req = build_d3_request(state);
+    CHECK(d3_req.at("state") == state);
+    CHECK(d3_req.at("questions").size() == 2);
+    CHECK(d3_req.at("questions").contains("difficulty"));
+    CHECK(d3_req.at("questions").contains("background"));
+    CHECK(!d3_req.at("questions").contains("waiting"));
+    CHECK(!d3_req.at("questions").contains("model"));
+
+    // Reply parsing: threshold boundary 0.49 vs 0.50.
+    DecisionAnswer ans;
+    std::string reason;
+    const ojson ok_49 = {{"answers", {
+        {"difficulty", {{"choice", "hard"}, {"confidence", 0.9}}},
+        {"background", {{"noul", 0.49}}}
+    }}};
+    CHECK(parse_d3_decision(200, ok_49, 0.5, ans, reason));
+    CHECK(ans.difficulty == Difficulty::Hard && !ans.background);
+
+    const ojson ok_50 = {{"answers", {
+        {"difficulty", {{"choice", "easy"}, {"confidence", 0.8}}},
+        {"background", {{"noul", 0.50}}}
+    }}};
+    CHECK(parse_d3_decision(200, ok_50, 0.5, ans, reason));
+    CHECK(ans.difficulty == Difficulty::Easy && ans.background);
+
+    // Non-200, per-question error in 200, missing field, bad choice, out-of-range, non-finite.
+    CHECK(!parse_d3_decision(422, ok_50, 0.5, ans, reason));
+    CHECK(!parse_d3_decision(200, ojson{{"answers", {
+        {"difficulty", {{"error", "max_length_exceeded"}}},
+        {"background", {{"noul", 0.2}}}
+    }}}, 0.5, ans, reason));
+    CHECK(!parse_d3_decision(200, ojson{{"answers", {
+        {"difficulty", {{"choice", "extreme"}, {"confidence", 0.8}}},
+        {"background", {{"noul", 0.2}}}
+    }}}, 0.5, ans, reason));
+    CHECK(!parse_d3_decision(200, ojson{{"answers", {
+        {"difficulty", {{"choice", "medium"}, {"confidence", 0.5}}},
+        {"background", {{"noul", 1.5}}}
+    }}}, 0.5, ans, reason));
+    CHECK(!parse_d3_decision(200, ojson{{"answers", {
+        {"difficulty", {{"choice", "medium"}, {"confidence", -0.1}}},
+        {"background", {{"noul", 0.2}}}
+    }}}, 0.5, ans, reason));
+    CHECK(!parse_d3_decision(200, ojson{{"answers", {
+        {"difficulty", {{"choice", "medium"}, {"confidence", 0.5}}},
+        {"background", {{"noul", std::numeric_limits<double>::quiet_NaN()}}}
+    }}}, 0.5, ans, reason));
+}
+
+void test_q2_capability_aggregation() {
+    std::printf("Q2 capability aggregation\n");
+    // Empty pool -> empty capabilities and no context length.
+    const auto empty = aggregate_auto_capabilities({});
+    CHECK(!empty.completion && !empty.tools && !empty.vision && !empty.audio && !empty.thinking && empty.context_length == 0);
+
+    // Text-only non-thinking + vision/tools/thinking pool.
+    const std::vector<Candidate> mixed = {
+        make_candidate("llama3.2:1b", "npu", "1B", /*vision=*/false, /*audio=*/false, /*tools=*/false, /*thinking=*/false, 8192),
+        make_candidate("qwen3.5:4b", "npu", "4B", /*vision=*/true, /*audio=*/false, /*tools=*/true, /*thinking=*/true, 32768),
+    };
+    const auto agg_mixed = aggregate_auto_capabilities(mixed);
+    CHECK(agg_mixed.completion);
+    CHECK(agg_mixed.tools);
+    CHECK(agg_mixed.vision);
+    CHECK(!agg_mixed.audio);
+    CHECK(!agg_mixed.thinking); // intersection: llama3.2 does not think
+    CHECK(agg_mixed.context_length == 32768);
+
+    // Both think -> thinking is true.
+    const std::vector<Candidate> both_think = {
+        make_candidate("qwen3.5:4b", "npu", "4B", true, false, true, true, 16384),
+        make_candidate("qwen3.5-oga-hipep:9b", "gpu", "9B", true, false, true, true, 32768),
+    };
+    const auto agg_think = aggregate_auto_capabilities(both_think);
+    CHECK(agg_think.completion && agg_think.thinking && agg_think.context_length == 32768);
+}
+
+void test_routing_truth_table() {
+    std::printf("routing truth table\n");
+    const RouteSettings settings;
+    const RequestSignals simple{false, false, false, false, false, 32, false};
+    const RequestSignals streamed{false, false, false, true, false, 32, false};
+
+    const auto c4_npu = make_candidate("qwen3.5:4b", "npu", "4B", true, false, true, true, 16384, true, true, true);
+    const auto c9_gpu = make_candidate("qwen3.5-oga-hipep:9b", "gpu", "9B", true, false, true, true, 32768, true, true, false);
+    const auto c4_gpu = make_candidate("gemma3-oga-hipep:4b", "gpu", "4B", true, false, false, false, 16384, true, false, false);
+    const auto c1_npu = make_candidate("llama3.2:1b", "npu", "1B", false, false, false, false, 8192, true, false, false);
+
+    // 1. Hard -> largest eligible (9B GPU).
+    {
+        DeviceState dev;
+        dev.warm_npu_tag = "qwen3.5:4b";
+        dev.warm_gpu_tag = "qwen3.5-oga-hipep:9b";
+        dev.default_tag = "qwen3.5:4b";
+        const DecisionAnswer hard{Difficulty::Hard, 0.9, false, 0.1};
+        const auto r = select_route(simple, hard, {c4_npu, c9_gpu}, dev, settings);
+        CHECK(r.ok && r.model == "qwen3.5-oga-hipep:9b" && r.rule == "hard-largest");
+
+        // Hard + background -> hard takes priority!
+        const DecisionAnswer hard_bg{Difficulty::Hard, 0.8, true, 0.9};
+        const auto r2 = select_route(simple, hard_bg, {c4_npu, c9_gpu}, dev, settings);
+        CHECK(r2.ok && r2.model == "qwen3.5-oga-hipep:9b" && r2.rule == "hard-largest");
+    }
+
+    // 2. Hard tie on size -> GPU wins over NPU; unknown size loses to known size.
+    {
+        DeviceState dev;
+        const auto unk_gpu = make_candidate("local-gpu:local", "gpu", "local");
+        const DecisionAnswer hard{Difficulty::Hard, 0.9, false, 0.0};
+        const auto r_tie = select_route(simple, hard, {c4_npu, c4_gpu, unk_gpu}, dev, settings);
+        CHECK(r_tie.ok && r_tie.model == "gemma3-oga-hipep:4b" && r_tie.rule == "hard-largest");
+        // Permuted input order gives identical result.
+        const auto r_tie2 = select_route(simple, hard, {unk_gpu, c4_gpu, c4_npu}, dev, settings);
+        CHECK(r_tie2.ok && r_tie2.model == r_tie.model && r_tie2.rule == r_tie.rule);
+    }
+
+    // 3. Background non-hard -> smallest eligible NPU when idle; warm idle GPU if NPU busy.
+    {
+        DeviceState dev;
+        dev.warm_npu_tag = "qwen3.5:4b";
+        dev.warm_gpu_tag = "qwen3.5-oga-hipep:9b";
+        dev.default_tag = "qwen3.5-oga-hipep:9b";
+        const DecisionAnswer bg{Difficulty::Easy, 0.85, true, 0.8};
+        const auto r_idle = select_route(simple, bg, {c4_npu, c9_gpu, c1_npu}, dev, settings);
+        CHECK(r_idle.ok && r_idle.model == "llama3.2:1b" && r_idle.rule == "background-npu");
+
+        // NPU busy + warm idle GPU -> bypass to warm GPU!
+        dev.npu_busy = true;
+        const auto r_busy = select_route(simple, bg, {c4_npu, c9_gpu, c1_npu}, dev, settings);
+        CHECK(r_busy.ok && r_busy.model == "qwen3.5-oga-hipep:9b" && r_busy.rule == "background-gpu-busy-npu");
+
+        // Both busy -> no bypass!
+        dev.gpu_busy = true;
+        const auto r_both_busy = select_route(simple, bg, {c4_npu, c9_gpu, c1_npu}, dev, settings);
+        CHECK(r_both_busy.ok && r_both_busy.model == "llama3.2:1b" && r_both_busy.rule == "background-npu");
+    }
+
+    // 4. Non-hard non-background -> retain eligible warm default; else smallest NPU; else smallest remaining.
+    {
+        DeviceState dev;
+        dev.warm_npu_tag = "qwen3.5:4b";
+        dev.warm_gpu_tag = "qwen3.5-oga-hipep:9b";
+        dev.default_tag = "qwen3.5:4b";
+        const DecisionAnswer easy{Difficulty::Easy, 0.9, false, 0.1};
+        const auto r = select_route(streamed, easy, {c4_npu, c9_gpu, c1_npu}, dev, settings);
+        CHECK(r.ok && r.model == "qwen3.5:4b" && r.rule == "warm-default");
+
+        // Single warm GPU (not NPU) when idle -> keep warm GPU, do not reload NPU.
+        DeviceState gpu_only_warm;
+        gpu_only_warm.warm_gpu_tag = "qwen3.5-oga-hipep:9b";
+        gpu_only_warm.default_tag = "qwen3.5-oga-hipep:9b";
+        auto c4_cold = c4_npu; c4_cold.warm = false; c4_cold.is_default = false;
+        auto c9_warm = c9_gpu; c9_warm.warm = true; c9_warm.is_default = true;
+        const auto r_keep = select_route(streamed, easy, {c4_cold, c9_warm}, gpu_only_warm, settings);
+        CHECK(r_keep.ok && r_keep.model == "qwen3.5-oga-hipep:9b" && r_keep.rule == "warm-default");
+
+        // Nothing warm -> smallest NPU.
+        DeviceState cold;
+        auto c9_cold = c9_gpu; c9_cold.warm = false; c9_cold.is_default = false;
+        const auto r_cold = select_route(streamed, easy, {c4_cold, c9_cold, c1_npu}, cold, settings);
+        CHECK(r_cold.ok && r_cold.model == "llama3.2:1b" && r_cold.rule == "default-npu");
+
+        // GPU-only pool, nothing warm -> smallest GPU.
+        const auto r_gpu_only = select_route(streamed, easy, {c9_cold, c4_gpu}, cold, settings);
+        CHECK(r_gpu_only.ok && r_gpu_only.model == "gemma3-oga-hipep:4b" && r_gpu_only.rule == "default-smallest");
+    }
+
+    // 5. Rules-only path (no decision): tools or long prompt -> hard; non-streamed -> background; busy bypass both directions.
+    {
+        DeviceState dev;
+        dev.warm_npu_tag = "qwen3.5:4b";
+        dev.warm_gpu_tag = "qwen3.5-oga-hipep:9b";
+        dev.default_tag = "qwen3.5:4b";
+
+        // Tools -> hard -> 9B GPU, rule "rules-only".
+        RequestSignals with_tools = streamed;
+        with_tools.has_tools = true;
+        const auto r_tools = select_route(with_tools, std::nullopt, {c4_npu, c9_gpu}, dev, settings, "no_decision_model");
+        CHECK(r_tools.ok && r_tools.model == "qwen3.5-oga-hipep:9b" && r_tools.rule == "rules-only");
+
+        // Long prompt (>512) -> hard -> 9B GPU, rule "rules-only".
+        RequestSignals long_prompt = streamed;
+        long_prompt.estimated_prompt_tokens = 600;
+        const auto r_long = select_route(long_prompt, std::nullopt, {c4_npu, c9_gpu}, dev, settings, "no_decision_model");
+        CHECK(r_long.ok && r_long.model == "qwen3.5-oga-hipep:9b" && r_long.rule == "rules-only");
+
+        // Short streamed, NPU busy, warm idle GPU -> bypass to warm GPU!
+        dev.npu_busy = true;
+        const auto r_npu_busy = select_route(streamed, std::nullopt, {c4_npu, c9_gpu}, dev, settings, "npu_busy");
+        CHECK(r_npu_busy.ok && r_npu_busy.model == "qwen3.5-oga-hipep:9b" && r_npu_busy.rule == "rules-only");
+
+        // Reversed: GPU busy, GPU is default, warm idle NPU -> bypass to warm NPU!
+        DeviceState rev;
+        rev.gpu_busy = true;
+        rev.warm_npu_tag = "qwen3.5:4b";
+        rev.warm_gpu_tag = "qwen3.5-oga-hipep:9b";
+        rev.default_tag = "qwen3.5-oga-hipep:9b";
+        auto c4_w = c4_npu; c4_w.is_default = false;
+        auto c9_w = c9_gpu; c9_w.is_default = true;
+        const auto r_gpu_busy = select_route(streamed, std::nullopt, {c4_w, c9_w}, rev, settings, "gpu_busy");
+        CHECK(r_gpu_busy.ok && r_gpu_busy.model == "qwen3.5:4b" && r_gpu_busy.rule == "rules-only");
+
+        // NPU busy + single-slot (GPU cold) -> do NOT reload GPU, stick to warm NPU!
+        DeviceState single;
+        single.npu_busy = true;
+        single.warm_npu_tag = "qwen3.5:4b";
+        single.default_tag = "qwen3.5:4b";
+        auto c9_cold = c9_gpu; c9_cold.warm = false; c9_cold.is_default = false;
+        const auto r_single = select_route(streamed, std::nullopt, {c4_npu, c9_cold}, single, settings, "npu_busy");
+        CHECK(r_single.ok && r_single.model == "qwen3.5:4b" && r_single.rule == "rules-only");
+    }
+
+    // 6. Single eligible candidate skips d3.
+    {
+        DeviceState dev;
+        CHECK(!decision_can_change_winner(streamed, {c4_npu}, dev, settings));
+        CHECK(decision_can_change_winner(streamed, {c4_npu, c9_gpu}, dev, settings));
+        const auto r = select_route(streamed, std::nullopt, {c4_npu}, dev, settings, "single_candidate");
+        CHECK(r.ok && r.model == "qwen3.5:4b" && r.rule == "single-candidate");
+    }
+
+    // 7. Filtering: disjoint features -> empty 404 diagnostic; context fit; uninstalled/non-chat excluded.
+    {
+        DeviceState dev;
+        const auto vision_only = make_candidate("vis:4b", "npu", "4B", /*vision=*/true, false, /*tools=*/false);
+        const auto tools_only = make_candidate("tls:4b", "npu", "4B", /*vision=*/false, false, /*tools=*/true);
+        const auto uninstalled_both = make_candidate("both:9b", "gpu", "9B", true, false, true, true, 16384, /*installed=*/false);
+        const auto non_chat = make_candidate("d3:mini", "npu", "4B", true, true, true, true, 32768, true, false, false, /*completion=*/false);
+
+        RequestSignals img_and_tools;
+        img_and_tools.has_image = true;
+        img_and_tools.has_tools = true;
+        img_and_tools.estimated_prompt_tokens = 40;
+        const auto r_disjoint = select_route(img_and_tools, std::nullopt, {vision_only, tools_only, uninstalled_both, non_chat}, dev, settings);
+        CHECK(!r_disjoint.ok);
+        CHECK(r_disjoint.error_message.find("vision") != std::string::npos || r_disjoint.error_message.find("image") != std::string::npos);
+        CHECK(r_disjoint.error_message.find("tools") != std::string::npos);
+        CHECK(r_disjoint.error_message.find("vis:4b") != std::string::npos);
+        CHECK(r_disjoint.error_message.find("tls:4b") != std::string::npos);
+        CHECK(r_disjoint.error_message.find("d3:mini") == std::string::npos);
+
+        // Prompt exceeds context length -> excluded.
+        RequestSignals huge;
+        huge.estimated_prompt_tokens = 20000;
+        const auto r_ctx = select_route(huge, std::nullopt, {c4_npu, c9_gpu}, dev, settings);
+        CHECK(r_ctx.ok && r_ctx.model == "qwen3.5-oga-hipep:9b" && r_ctx.rule == "single-candidate");
+
+        // Empty candidate list -> diagnostic names "none".
+        const auto r_empty = select_route(simple, std::nullopt, {}, dev, settings);
+        CHECK(!r_empty.ok && r_empty.error_message.find("none") != std::string::npos);
+    }
+}
+
+}  // namespace
+
+int main() {
+    test_parameter_size_parsing();
+    test_auto_models_list_parsing();
+    test_signal_extraction();
+    test_d3_state_builder_and_reply_parser();
+    test_q2_capability_aggregation();
+    test_routing_truth_table();
+    if (failures) {
+        std::printf("%d check(s) failed\n", failures);
+        return 1;
+    }
+    std::printf("PASS all auto_route tests\n");
+    return 0;
+}

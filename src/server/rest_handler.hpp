@@ -31,6 +31,7 @@
 #include <functional>
 #include "prompt_cache.hpp"
 #include "accelerator_queue.hpp"
+#include "route/auto_route.hpp"
 
 using json = nlohmann::ordered_json;
 
@@ -106,13 +107,36 @@ public:
                       StreamResponseCallback send_streaming_response);
 
     using Target = AcceleratorRequestCoordinator::Target;
+    struct RouteHooks {
+        std::function<AcceleratorRequestCoordinator::BusyState()> busy_state;
+        std::function<bool()> try_acquire_decision_turn;
+        std::function<void()> release_decision_turn;
+    };
+    void set_route_hooks(RouteHooks hooks) { route_hooks_ = std::move(hooks); }
+    /// Validate --auto-model / --auto-models against the catalog; throws std::invalid_argument on error.
+    static std::vector<std::string> validate_auto_model_config(const model_list& models,
+                                                               const program_args_t& args,
+                                                               int effective_ctx_length);
+    /// Pre-admission auto-routing hook for POST /v1/chat/completions (only active for exact model "auto").
+    std::optional<json> prepare_auto_chat_route(json& body, bool& auto_routed, bool& preflighted,
+                                                std::string& routed_model, std::string& routed_rule,
+                                                std::string& effort_param,
+                                                const std::shared_ptr<CancellationToken>& cancellation_token);
+    /// POST /v1/route: side-effect-free routing preview (no chat lease, load, or generation).
+    void handle_openai_route(const json& request, std::function<void(const json&)> send_response,
+                             std::shared_ptr<CancellationToken> cancellation_token = nullptr);
     /// Called under admission, outside an exclusive turn. Inspects published records only.
     Target warm_chat_target(const json& request);
     void handle_openai_chat_completion(json request,
                                       std::function<void(const json&)> send_response,
                                       StreamResponseCallback send_streaming_response,
                                       std::shared_ptr<CancellationToken> cancellation_token = nullptr,
-                                      Target target = Target::exclusive);
+                                      Target target = Target::exclusive,
+                                      bool auto_routed = false,
+                                      bool preflighted = false,
+                                      const std::string& preflight_effort_param = "",
+                                      const std::string& routed_rule = "",
+                                      std::function<void(const std::string&)> set_route_header = nullptr);
     void handle_anthropic_messages(const json& request, std::function<void(const json&)> send_response,
                                    StreamResponseCallback send_streaming_response,
                                    std::shared_ptr<CancellationToken> cancellation_token);
@@ -158,10 +182,29 @@ private:
         std::shared_ptr<DiagnosticFrontend> diagnostic;
     };
     ChatModel* ensure_model_loaded(const std::string& model_tag,
-                             const std::string& request_backend = "", std::string* refusal = nullptr);
+                             const std::string& request_backend = "", std::string* refusal = nullptr,
+                             bool allow_pull = true, int* refusal_status = nullptr);
     std::string current_chat_tag() const;
     void evict_chat(std::size_t index);
     std::optional<json> generation_model_error(const std::string& model_tag);
+    std::optional<json> chat_model_error(const std::string& model_tag);
+    nlohmann::json build_auto_model_inventory_row();
+    void collect_route_snapshot(const std::string& request_backend,
+                                std::vector<flm::route::Candidate>& candidates,
+                                flm::route::DeviceState& device_state,
+                                std::shared_ptr<DiagnosticFrontend>* diagnostic_out = nullptr);
+    struct AutoRouteOutcome {
+        std::optional<json> error_json;
+        flm::route::RequestSignals signals;
+        flm::route::DeviceState device_state;
+        flm::route::RouteResult result;
+        std::optional<flm::route::DecisionAnswer> decision;
+        long long decision_elapsed_ms = -1;
+        std::string decision_fallback_reason;
+    };
+    AutoRouteOutcome evaluate_auto_route(const json& request, const json& effective_tools,
+                                         const std::string& effort_param,
+                                         const std::shared_ptr<CancellationToken>& cancellation_token);
     void ensure_asr_model_loaded(const std::string& model_tag);
     void ensure_embed_model_loaded(const std::string& model_tag);
     void ensure_decision_model_loaded(const std::string& model_tag);
@@ -172,7 +215,9 @@ private:
     void run_chat_turn(const json& request, chat_sink& sink,
                        std::shared_ptr<CancellationToken> cancellation_token, bool discard_failed_stream_tail,
                        const std::string& effort_param = "reasoning_effort", int thinking_budget = 0,
-                       bool use_source_paths = false, Target target = Target::exclusive);
+                       bool use_source_paths = false, Target target = Target::exclusive,
+                       bool allow_pull = true, bool report_canonical_tag = false,
+                       const std::function<void()>& on_before_begin = nullptr);
 
 
     flm_rt::device* npu_device_inst;
@@ -215,4 +260,7 @@ private:
     bool preemption;
     /// \brief the --backend value, empty when the flag was not given
     std::string backend;
+    bool auto_model_enabled = false;
+    std::vector<std::string> auto_model_allowlist;
+    RouteHooks route_hooks_;
 };

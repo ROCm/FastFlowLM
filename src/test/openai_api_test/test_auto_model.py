@@ -1,0 +1,402 @@
+#!/usr/bin/env python3
+"""WP-41 automatic model routing (`model: "auto"`, `POST /v1/route`) and wrong-kind Chat refusals.
+
+Explicit environment declarations (so misconfigured runs fail instead of silently skipping):
+  FLM_TEST_AUTO_MODEL=off|on    Expected server routing mode (default: off when unset).
+  FLM_TEST_AUTO_D3=1|0          When AUTO_MODEL=on, whether a d3 decision sidecar is loaded.
+  FLM_TEST_AUTO_DUAL=1          When AUTO_MODEL=on, dual-device (NPU + GPU) busy-bypass checks.
+  FLM_TEST_AUTO_EMPTY=1         When AUTO_MODEL=on, empty installed candidate pool check.
+  FLM_TEST_AUTO_DISJOINT=1      When AUTO_MODEL=on, disjoint-capability 404 check.
+  FLM_TEST_NO_ENGINE=1          Skip cases that generate tokens on hardware.
+
+Usage::
+
+    python3 test_auto_model.py <model> [--endpoint URL] [-k NAME] [-v]
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from typing import Any
+from urllib.parse import urlsplit
+
+import flm_api
+from fixtures import WEATHER_TOOLS, user
+from flm_api import Api, Skip, case, expect
+from test_http_safety import LOCAL_ORIGIN, call, cors_mode
+
+CHAT = "/v1/chat/completions"
+ROUTE = "/v1/route"
+PIXEL = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGA"
+         "hKmMIQAAAABJRU5ErkJggg==")
+
+
+def auto_mode() -> str:
+    return os.getenv("FLM_TEST_AUTO_MODEL", "off").strip().lower()
+
+
+def raw_request(api: Api, method: str, path: str, body: bytes | None = None,
+                headers: dict[str, str] | None = None) -> tuple[int, http.client.HTTPMessage, bytes]:
+    u = urlsplit(api.url)
+    cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+    req_headers = {"Content-Type": "application/json", **(headers or {})}
+    with closing(cls(u.hostname, u.port, timeout=api.timeout)) as conn:
+        conn.request(method, path, body, req_headers)
+        resp = conn.getresponse()
+        return resp.status, resp.headers, resp.read()
+
+
+def exposed(headers: http.client.HTTPMessage) -> set[str]:
+    return {v.strip().lower() for line in headers.get_all("Access-Control-Expose-Headers", []) for v in line.split(",")}
+
+
+def ps_models(api: Api) -> list[str]:
+    status, _, body = call(api, "GET", "/api/ps")
+    expect(status == 200, f"/api/ps: {status} {body}")
+    return [m.get("name") for m in body.get("models", [])]
+
+
+def health_model(api: Api) -> Any:
+    status, _, body = call(api, "GET", "/health")
+    expect(status == 200, f"/health: {status} {body}")
+    return body.get("model")
+
+
+def read_sse_stream(api: Api, payload: dict[str, Any], headers: dict[str, str] | None = None,
+                    on_first_delta=None) -> tuple[int, http.client.HTTPMessage, list[dict[str, Any]], bool]:
+    u = urlsplit(api.url)
+    cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+    req_headers = {"Content-Type": "application/json", **(headers or {})}
+    with closing(cls(u.hostname, u.port, timeout=api.timeout)) as conn:
+        conn.request("POST", CHAT, json.dumps(payload).encode(), req_headers)
+        resp = conn.getresponse()
+        if resp.status != 200:
+            return resp.status, resp.headers, [json.loads(resp.read() or b"{}")], False
+        chunks: list[dict[str, Any]] = []
+        done = False
+        signalled = False
+        for line in resp:
+            if not line.startswith(b"data:"):
+                continue
+            data = line[5:].strip()
+            if data == b"[DONE]":
+                done = True
+                break
+            obj = json.loads(data)
+            chunks.append(obj)
+            if not signalled and on_first_delta:
+                for ch in obj.get("choices", []):
+                    delta = ch.get("delta", {})
+                    if delta.get("content") or delta.get("reasoning_content"):
+                        signalled = True
+                        on_first_delta()
+                        break
+        return resp.status, resp.headers, chunks, done
+
+
+@case
+def off_by_default_contract(api: Api) -> None:
+    """When --auto-model is off: auto is 404, /v1/route is 404, /v1/models has no auto."""
+    if auto_mode() != "off":
+        raise Skip("FLM_TEST_AUTO_MODEL is not off")
+    status, _, body = call(api, "GET", "/v1/models")
+    expect(status == 200, str(body))
+    ids = [r["id"] for r in body["data"]]
+    expect("auto" not in ids, f"disabled server listed auto: {ids}")
+
+    status, _, body = call(api, "GET", "/v1/models/auto")
+    expect(status == 404 and body["error"]["param"] == "model", f"/v1/models/auto: {status} {body}")
+
+    status, hdr, raw = raw_request(api, "POST", ROUTE, json.dumps({"model": "auto", "messages": user("hi")}).encode())
+    body = json.loads(raw)
+    expect(status == 404 and body["error"]["type"] == "not_found_error", f"/v1/route off: {status} {body}")
+    expect(not hdr.get_all("x-flm-route"), "disabled /v1/route emitted x-flm-route")
+
+    status, hdr, raw = raw_request(api, "POST", CHAT, json.dumps({"model": "auto", "messages": user("hi"), "max_tokens": 4}).encode())
+    body = json.loads(raw)
+    expect(status == 404 and body["error"]["param"] == "model", f"chat auto off: {status} {body}")
+    expect(not hdr.get_all("x-flm-route"), "disabled chat auto emitted x-flm-route")
+
+
+@case
+def q3_wrong_kind_chat_refusals(api: Api) -> None:
+    """Known non-chat models (!caps.completion) are refused with 400 param:model in both stream modes, on or off."""
+    ps_before = ps_models(api)
+    health_before = health_model(api)
+    cases = [
+        ("d3:mini", "/v1/systemone"),
+        ("d3", "/v1/systemone"),
+        ("whisper-v3:turbo", "/v1/audio/transcriptions"),
+        ("whisper-v3", "/v1/audio/transcriptions"),
+        ("embed-gemma:300m", "embedding model"),
+    ]
+    # Include r2t2 if supported in this catalog build.
+    status_m, _, all_models = call(api, "GET", "/v1/models")
+    if status_m == 200:
+        r2t2 = next((r["id"] for r in all_models["data"] if r["id"].startswith("r2t2:")), None)
+        if r2t2:
+            cases.append((r2t2, "/v1/audio/transcriptions"))
+
+    for tag, expected_hint in cases:
+        for stream in (False, True):
+            payload = {"model": tag, "messages": user("hi"), "max_tokens": 4, "stream": stream}
+            status, hdr, raw = raw_request(api, "POST", CHAT, json.dumps(payload).encode())
+            expect(status == 400, f"{tag} stream={stream}: expected 400, got {status} {raw[:200]!r}")
+            expect("application/json" in (hdr.get("Content-Type") or ""), f"{tag} stream={stream}: expected JSON error")
+            expect(not hdr.get_all("x-flm-route"), f"{tag}: error emitted x-flm-route")
+            body = json.loads(raw)
+            err = body.get("error", {})
+            expect(err.get("code") == 400 and err.get("param") == "model" and err.get("type") == "invalid_request_error",
+                   f"{tag}: wrong error shape: {body}")
+            expect(expected_hint in err.get("message", ""), f"{tag}: missing {expected_hint!r} in {err}")
+
+    # Unknown name stays 404.
+    status, _, raw = raw_request(api, "POST", CHAT, json.dumps({"model": "no-such-wp41-model:1b", "messages": user("hi")}).encode())
+    body = json.loads(raw)
+    expect(status == 404 and body["error"]["param"] == "model", f"unknown model: {status} {body}")
+    expect(ps_models(api) == ps_before and health_model(api) == health_before,
+           f"wrong-kind refusal mutated server state: before={ps_before}/{health_before} after={ps_models(api)}/{health_model(api)}")
+
+
+@case
+def q2_enabled_discovery_and_isolation(api: Api) -> None:
+    """When --auto-model is on: virtual 'auto' row appended last, detail matches, excluded from installed/Ollama."""
+    if auto_mode() != "on":
+        raise Skip("set FLM_TEST_AUTO_MODEL=on for enabled routing checks")
+    status, _, full = call(api, "GET", "/v1/models")
+    expect(status == 200, str(full))
+    rows = full["data"]
+    auto_rows = [r for r in rows if r["id"] == "auto"]
+    expect(len(auto_rows) == 1 and rows[-1]["id"] == "auto", f"expected single trailing auto row: {[r['id'] for r in rows[-3:]]}")
+    row = auto_rows[0]
+    expect(row.get("installed") is False, f"auto must have installed=false: {row}")
+    expect("backend" not in row and "device" not in row, f"auto must not name backend/device: {row}")
+
+    status, _, detail = call(api, "GET", "/v1/models/auto")
+    expect(status == 200, f"/v1/models/auto: {status} {detail}")
+    expect({k: v for k, v in detail.items() if k != "created"} ==
+           {k: v for k, v in row.items() if k != "created"}, f"detail differs from list: {detail} vs {row}")
+
+    # Absent from ?installed=true and Ollama /api/tags and /api/ps.
+    status, _, inst = call(api, "GET", "/v1/models?installed=true")
+    expect(status == 200 and all(r["id"] != "auto" for r in inst["data"]), "auto leaked into installed=true")
+    status, _, tags = call(api, "GET", "/api/tags")
+    expect(status == 200 and all(r.get("name") != "auto" for r in tags.get("models", [])), "auto leaked into /api/tags")
+    expect("auto" not in ps_models(api), "auto leaked into /api/ps")
+
+    if os.getenv("FLM_TEST_AUTO_EMPTY") == "1":
+        expect(row["capabilities"] == [] and "context_length" not in row, f"empty pool auto row wrong: {row}")
+        status, _, body = call(api, "POST", ROUTE, {"model": "auto", "messages": user("hi")})
+        expect(status == 404 and body["error"]["param"] == "model", f"empty pool /v1/route: {status} {body}")
+        status, _, body = call(api, "POST", CHAT, {"model": "auto", "messages": user("hi"), "stream": True})
+        expect(status == 404 and body["error"]["param"] == "model", f"empty pool chat stream: {status} {body}")
+    else:
+        expect("completion" in row["capabilities"] and isinstance(row.get("context_length"), int) and row["context_length"] > 0,
+               f"non-empty pool auto row missing completion/context: {row}")
+
+
+@case
+def validation_ordering_and_named_preview(api: Api) -> None:
+    """Validation runs before routing/d3 on both /v1/route and auto Chat; named preview validates only that tag."""
+    if auto_mode() != "on":
+        raise Skip("set FLM_TEST_AUTO_MODEL=on")
+    ps_before = ps_models(api)
+
+    # Invalid JSON -> 400 on /v1/route.
+    status, _, raw = raw_request(api, "POST", ROUTE, b"{")
+    expect(status == 400, f"invalid JSON /v1/route: {status} {raw[:200]!r}")
+
+    bad_payloads = [
+        ({"model": "auto", "messages": []}, "messages"),
+        ({"model": "auto", "messages": user("hi"), "n": 2}, "n"),
+        ({"model": "auto", "messages": user("hi"), "stream": "yes"}, "stream"),
+        ({"model": "auto", "messages": user("hi"), "tools": "bad"}, "tools"),
+        ({"model": 123, "messages": user("hi")}, "model"),
+        ({"model": "auto", "messages": user("hi"), "continue_final_message": True, "add_generation_prompt": True}, None),
+        ({"model": "auto", "messages": user("hi"), "reasoning": {"effort": "bogus"}}, "reasoning.effort"),
+        ({"model": "auto", "messages": user("hi"), "reasoning_effort": "totally-invalid"}, "reasoning_effort"),
+    ]
+    for payload, expected_param in bad_payloads:
+        for path in (ROUTE, CHAT):
+            status, hdr, raw = raw_request(api, "POST", path, json.dumps(payload).encode())
+            body = json.loads(raw)
+            expect(status == 400, f"{path} {payload}: expected 400, got {status} {body}")
+            expect(not hdr.get_all("x-flm-route"), f"{path}: error emitted x-flm-route")
+            if expected_param:
+                expect(body["error"]["param"] == expected_param, f"{path} {payload}: param={body['error']['param']!r}")
+
+    # Named preview refuses non-chat (400) and unknown (404), never runs semantic selection.
+    status, _, body = call(api, "POST", ROUTE, {"model": "d3:mini", "messages": user("hi")})
+    expect(status == 400 and body["error"]["param"] == "model", f"named preview d3: {status} {body}")
+    status, _, body = call(api, "POST", ROUTE, {"model": "no-such-wp41:1b", "messages": user("hi")})
+    expect(status == 404 and body["error"]["param"] == "model", f"named preview unknown: {status} {body}")
+
+    expect(ps_models(api) == ps_before, "validation/preview changed /api/ps")
+
+
+@case
+def preview_isolation_and_privacy(api: Api) -> None:
+    """POST /v1/route is side-effect-free, handles stream:true as JSON, leaks no prompt text, respects d3/rules-only."""
+    if auto_mode() != "on" or os.getenv("FLM_TEST_AUTO_EMPTY") == "1":
+        raise Skip("requires FLM_TEST_AUTO_MODEL=on with installed candidates")
+    ps_before = ps_models(api)
+    health_before = health_model(api)
+    system_marker = "PRIVATE_SYS_MARKER_91827"
+    user_marker = "PRIVATE_USER_MARKER_64532"
+    payload = {
+        "model": None,  # null model previews auto
+        "stream": True,  # preview still returns JSON, never SSE
+        "messages": [
+            {"role": "system", "content": system_marker},
+            {"role": "user", "content": f"What is 2+2? {user_marker}"},
+        ],
+    }
+    status, hdr, raw = raw_request(api, "POST", ROUTE, json.dumps(payload).encode())
+    expect(status == 200, f"/v1/route: {status} {raw[:300]!r}")
+    expect("application/json" in (hdr.get("Content-Type") or ""), f"/v1/route stream:true returned non-JSON: {hdr.get('Content-Type')}")
+    expect(not hdr.get_all("x-flm-route"), "/v1/route should not emit Chat x-flm-route header")
+    text = raw.decode("utf-8", "replace")
+    expect(system_marker not in text and user_marker not in text, f"prompt text leaked in /v1/route: {text[:400]}")
+    body = json.loads(text)
+    expect({"model", "rule", "signals", "decision", "candidates", "device_state"} <= body.keys(), str(body))
+    expect(body["signals"].get("stream") is True, str(body["signals"]))
+    d3_flag = os.getenv("FLM_TEST_AUTO_D3")
+    if d3_flag == "0":
+        expect(body["decision"] is None and body["rule"] in ("rules-only", "single-candidate"), str(body))
+    elif d3_flag == "1" and len([c for c in body["candidates"] if c.get("eligible")]) > 1:
+        expect(isinstance(body["decision"], dict) and body["rule"] != "rules-only", str(body))
+
+    expect(ps_models(api) == ps_before and health_model(api) == health_before,
+           f"preview mutated resident state: {ps_before}/{health_before} -> {ps_models(api)}/{health_model(api)}")
+
+
+@case
+def routed_chat_json_sse_headers_and_named_isolation(api: Api) -> None:
+    """Real auto Chat returns canonical executing tag in JSON and every SSE frame (incl usage), plus x-flm-route & CORS."""
+    if auto_mode() != "on" or os.getenv("FLM_TEST_NO_ENGINE") == "1" or os.getenv("FLM_TEST_AUTO_EMPTY") == "1":
+        raise Skip("requires FLM_TEST_AUTO_MODEL=on with live engine")
+    mode = cors_mode(api)
+    prompt = user("Answer with one word: what is the capital of France?")
+
+    # 1. Preview first, then compare with real routed Chat JSON.
+    st_p, _, prev = call(api, "POST", ROUTE, {"model": "auto", "messages": prompt})
+    expect(st_p == 200, str(prev))
+
+    st, hdr, raw = raw_request(
+        api, "POST", CHAT,
+        json.dumps({"model": "auto", "messages": prompt, "max_tokens": 12, "temperature": 0, "think": False}).encode(),
+        headers={"Origin": LOCAL_ORIGIN},
+    )
+    expect(st == 200, f"routed chat JSON: {st} {raw[:300]!r}")
+    reply = json.loads(raw)
+    expect(reply["model"] == prev["model"] and reply["model"] != "auto", f"JSON model mismatch: {reply['model']} vs {prev['model']}")
+    route_hdrs = hdr.get_all("x-flm-route") or []
+    expect(route_hdrs == [prev["rule"]], f"JSON x-flm-route {route_hdrs!r} != {prev['rule']!r}")
+    expect(len(hdr.get_all("x-request-id") or []) == 1, "missing x-request-id on routed JSON")
+    if mode != "off":
+        exp = exposed(hdr)
+        expect("x-flm-route" in exp and "x-request-id" in exp, f"CORS expose missing on JSON: {exp}")
+
+    # 2. Routed SSE with stream_options.include_usage=True.
+    st_s, hdr_s, chunks, done = read_sse_stream(
+        api,
+        {"model": "auto", "messages": prompt, "max_tokens": 12, "temperature": 0, "think": False,
+         "stream": True, "stream_options": {"include_usage": True}},
+        headers={"Origin": LOCAL_ORIGIN},
+    )
+    expect(st_s == 200 and done and len(chunks) >= 2, f"routed SSE failed: status={st_s} done={done} n={len(chunks)}")
+    route_s = hdr_s.get_all("x-flm-route") or []
+    expect(len(route_s) == 1 and route_s[0], f"SSE missing x-flm-route: {route_s!r}")
+    if mode != "off":
+        exp_s = exposed(hdr_s)
+        expect("x-flm-route" in exp_s and "x-request-id" in exp_s, f"CORS expose missing on SSE: {exp_s}")
+    served_tag = chunks[0]["model"]
+    expect(served_tag != "auto" and all(c.get("model") == served_tag for c in chunks),
+           f"SSE chunks disagreed on model: {[c.get('model') for c in chunks]}")
+    usage_chunks = [c for c in chunks if c.get("choices") == [] and isinstance(c.get("usage"), dict)]
+    expect(len(usage_chunks) == 1 and usage_chunks[0]["model"] == served_tag,
+           f"usage-only SSE chunk missing canonical model: {usage_chunks}")
+
+    # 3. Named and omitted-model requests get NO x-flm-route header.
+    for body in (
+        {"model": served_tag, "messages": prompt, "max_tokens": 8, "temperature": 0, "think": False},
+        {"messages": prompt, "max_tokens": 8, "temperature": 0, "think": False},
+    ):
+        st_n, hdr_n, raw_n = raw_request(api, "POST", CHAT, json.dumps(body).encode(), headers={"Origin": LOCAL_ORIGIN})
+        expect(st_n == 200, f"named/default chat: {st_n} {raw_n[:200]!r}")
+        expect(not hdr_n.get_all("x-flm-route"), f"named/default emitted x-flm-route: {body.get('model')}")
+        if mode != "off":
+            expect("x-flm-route" not in exposed(hdr_n), "named/default exposed x-flm-route")
+
+
+@case
+def dual_device_busy_bypass(api: Api) -> None:
+    """While NPU is busy streaming, auto bypasses to warm idle GPU without waiting/reloading; and reversed."""
+    if auto_mode() != "on" or os.getenv("FLM_TEST_AUTO_DUAL") != "1" or os.getenv("FLM_TEST_NO_ENGINE") == "1":
+        raise Skip("set FLM_TEST_AUTO_MODEL=on FLM_TEST_AUTO_DUAL=1 on a warm dual-device server")
+    status, _, ps = call(api, "GET", "/api/ps")
+    expect(status == 200, str(ps))
+    by_dev = {m["details"].get("device"): m["name"] for m in ps["models"]}
+    expect("npu" in by_dev and "gpu" in by_dev, f"expected both NPU and GPU warm: {by_dev}")
+    npu_tag, gpu_tag = by_dev["npu"], by_dev["gpu"]
+
+    for busy_tag, peer_tag in ((npu_tag, gpu_tag), (gpu_tag, npu_tag)):
+        started = threading.Event()
+        long_end = [0.0]
+
+        def run_long():
+            st, _, _, done = read_sse_stream(
+                api,
+                {"model": busy_tag, "messages": user("Explain in detail how a four-stroke petrol engine works."),
+                 "stream": True, "think": False, "temperature": 0, "min_tokens": 120, "max_tokens": 120},
+                on_first_delta=started.set,
+            )
+            long_end[0] = time.monotonic()
+            expect(st == 200 and done, f"long stream on {busy_tag} failed: {st} {done}")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut = pool.submit(run_long)
+            expect(started.wait(120), f"no delta from {busy_tag}")
+            st_a, hdr_a, raw_a = raw_request(
+                api, "POST", CHAT,
+                json.dumps({"model": "auto", "messages": user("What is 2+2? Answer in one word."),
+                            "max_tokens": 8, "temperature": 0, "think": False}).encode(),
+            )
+            auto_done = time.monotonic()
+            fut.result()
+        expect(st_a == 200, f"busy bypass auto failed: {st_a} {raw_a[:200]!r}")
+        reply_a = json.loads(raw_a)
+        expect(reply_a["model"] == peer_tag, f"expected bypass to {peer_tag} while {busy_tag} busy, got {reply_a['model']}")
+        expect((hdr_a.get_all("x-flm-route") or []) == ["rules-only"], f"expected rules-only bypass header: {hdr_a.get_all('x-flm-route')}")
+        expect(auto_done < long_end[0], f"auto did not finish on {peer_tag} before {busy_tag} ended ({auto_done} vs {long_end[0]})")
+
+
+@case
+def disjoint_capabilities_return_404(api: Api) -> None:
+    """Q2: combined capabilities across models do not satisfy a request needing both on one candidate."""
+    if auto_mode() != "on" or os.getenv("FLM_TEST_AUTO_DISJOINT") != "1":
+        raise Skip("set FLM_TEST_AUTO_MODEL=on FLM_TEST_AUTO_DISJOINT=1")
+    payload = {
+        "model": "auto",
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "Use a tool on this image."},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + PIXEL}},
+        ]}],
+        "tools": WEATHER_TOOLS,
+        "tool_choice": "auto",
+    }
+    for path in (ROUTE, CHAT):
+        status, _, body = call(api, "POST", path, payload)
+        expect(status == 404 and body["error"]["param"] == "model", f"disjoint {path}: {status} {body}")
+
+
+CASES = flm_api.collect(globals())
+
+if __name__ == "__main__":
+    flm_api.main(CASES, __doc__.splitlines()[0])

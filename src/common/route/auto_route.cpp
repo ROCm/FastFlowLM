@@ -1,0 +1,600 @@
+/// \file auto_route.cpp
+/// \brief Pure automatic model routing implementation for WP-41.
+#include "route/auto_route.hpp"
+
+#include <cmath>
+#include <cstdlib>
+#include <sstream>
+
+namespace flm::route {
+
+namespace {
+
+constexpr double kSizeEps = 1e-9;
+
+std::string utf8_truncate_bytes(const std::string& text, size_t max_bytes) {
+    if (text.size() <= max_bytes) return text;
+    size_t cut = max_bytes;
+    // Step back over UTF-8 continuation bytes (10xxxxxx) to land on a codepoint boundary.
+    while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) {
+        --cut;
+    }
+    return text.substr(0, cut);
+}
+
+std::string extract_text_only(const ojson& message) {
+    if (!message.is_object()) return {};
+    const auto it = message.find("content");
+    if (it == message.end() || it->is_null()) return {};
+    if (it->is_string()) return it->get<std::string>();
+    if (!it->is_array()) return {};
+    std::string out;
+    for (const auto& part : *it) {
+        if (!part.is_object()) continue;
+        const auto type = part.find("type");
+        if (type != part.end() && type->is_string() && *type == "text") {
+            const auto txt = part.find("text");
+            if (txt != part.end() && txt->is_string()) {
+                if (!out.empty()) out += '\n';
+                out += txt->get<std::string>();
+            }
+        }
+    }
+    return out;
+}
+
+bool better_largest(const Candidate& a, const Candidate& b) {
+    const bool a_known = a.parameter_size_b.has_value();
+    const bool b_known = b.parameter_size_b.has_value();
+    if (a_known != b_known) return a_known;
+    if (a_known && b_known) {
+        if (std::fabs(*a.parameter_size_b - *b.parameter_size_b) > kSizeEps) {
+            return *a.parameter_size_b > *b.parameter_size_b;
+        }
+    }
+    const bool a_gpu = a.device == "gpu";
+    const bool b_gpu = b.device == "gpu";
+    if (a_gpu != b_gpu) return a_gpu;
+    return a.tag < b.tag;
+}
+
+bool better_smallest(const Candidate& a, const Candidate& b) {
+    const bool a_known = a.parameter_size_b.has_value();
+    const bool b_known = b.parameter_size_b.has_value();
+    if (a_known != b_known) return a_known;
+    if (a_known && b_known) {
+        if (std::fabs(*a.parameter_size_b - *b.parameter_size_b) > kSizeEps) {
+            return *a.parameter_size_b < *b.parameter_size_b;
+        }
+    }
+    return a.tag < b.tag;
+}
+
+const Candidate* pick_largest(const std::vector<const Candidate*>& list) {
+    const Candidate* best = nullptr;
+    for (const Candidate* c : list) {
+        if (!best || better_largest(*c, *best)) best = c;
+    }
+    return best;
+}
+
+const Candidate* pick_smallest(const std::vector<const Candidate*>& list) {
+    const Candidate* best = nullptr;
+    for (const Candidate* c : list) {
+        if (!best || better_smallest(*c, *best)) best = c;
+    }
+    return best;
+}
+
+bool is_candidate_warm(const Candidate& c, const DeviceState& dev) {
+    if (c.warm) return true;
+    if (c.device == "npu" && !dev.warm_npu_tag.empty() && c.tag == dev.warm_npu_tag) return true;
+    if (c.device == "gpu" && !dev.warm_gpu_tag.empty() && c.tag == dev.warm_gpu_tag) return true;
+    return false;
+}
+
+bool is_candidate_default(const Candidate& c, const DeviceState& dev) {
+    if (c.is_default) return true;
+    return !dev.default_tag.empty() && c.tag == dev.default_tag;
+}
+
+std::string join_strings(const std::vector<std::string>& items, std::string_view sep) {
+    std::string out;
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) out += sep;
+        out += items[i];
+    }
+    return out;
+}
+
+}  // namespace
+
+std::optional<double> parse_parameter_size(std::string_view raw) {
+    size_t i = 0;
+    while (i < raw.size() && std::isspace(static_cast<unsigned char>(raw[i]))) ++i;
+    if (i >= raw.size()) return std::nullopt;
+    if (!std::isdigit(static_cast<unsigned char>(raw[i])) && raw[i] != '.') return std::nullopt;
+
+    size_t num_start = i;
+    bool saw_digit = false;
+    bool saw_dot = false;
+    while (i < raw.size()) {
+        const unsigned char c = static_cast<unsigned char>(raw[i]);
+        if (std::isdigit(c)) {
+            saw_digit = true;
+            ++i;
+        } else if (c == '.' && !saw_dot) {
+            saw_dot = true;
+            ++i;
+        } else {
+            break;
+        }
+    }
+    if (!saw_digit || i >= raw.size()) return std::nullopt;
+
+    const char unit = static_cast<char>(std::toupper(static_cast<unsigned char>(raw[i])));
+    double scale = 0.0;
+    if (unit == 'B') scale = 1.0;
+    else if (unit == 'M') scale = 1e-3;
+    else if (unit == 'K') scale = 1e-6;
+    else if (unit == 'T') scale = 1e3;
+    else return std::nullopt;
+
+    const std::string num_str(raw.substr(num_start, i - num_start));
+    char* end_ptr = nullptr;
+    const double value = std::strtod(num_str.c_str(), &end_ptr);
+    if (end_ptr == num_str.c_str() || !std::isfinite(value) || value <= 0.0) return std::nullopt;
+    const double billions = value * scale;
+    if (!std::isfinite(billions) || billions <= 0.0) return std::nullopt;
+    return billions;
+}
+
+RequestSignals extract_request_signals(const ojson& request, bool tools_effective) {
+    RequestSignals sig;
+    if (!request.is_object()) return sig;
+
+    if (const auto st = request.find("stream"); st != request.end() && st->is_boolean()) {
+        sig.stream = st->get<bool>();
+    }
+    sig.has_tools = tools_effective;
+
+    size_t text_bytes = 0;
+    size_t message_count = 0;
+    size_t image_count = 0;
+    size_t audio_count = 0;
+
+    if (const auto msgs = request.find("messages"); msgs != request.end() && msgs->is_array()) {
+        message_count = msgs->size();
+        for (const auto& msg : *msgs) {
+            if (!msg.is_object()) continue;
+            const std::string role = (msg.contains("role") && msg["role"].is_string())
+                ? msg["role"].get<std::string>() : std::string();
+            const bool is_sys = (role == "system" || role == "developer");
+
+            const auto content = msg.find("content");
+            if (content != msg.end() && content->is_string()) {
+                const auto& s = content->get_ref<const std::string&>();
+                text_bytes += s.size();
+                if (is_sys && !s.empty()) sig.has_system = true;
+            } else if (content != msg.end() && content->is_array()) {
+                for (const auto& part : *content) {
+                    if (!part.is_object()) continue;
+                    const auto type_it = part.find("type");
+                    const std::string type = (type_it != part.end() && type_it->is_string())
+                        ? type_it->get<std::string>() : std::string();
+                    if (type == "text") {
+                        const auto txt = part.find("text");
+                        if (txt != part.end() && txt->is_string()) {
+                            const auto& s = txt->get_ref<const std::string&>();
+                            text_bytes += s.size();
+                            if (is_sys && !s.empty()) sig.has_system = true;
+                        }
+                    } else if (type == "image_url" || type == "image_raw") {
+                        sig.has_image = true;
+                        ++image_count;
+                    } else if (type == "input_audio") {
+                        sig.has_audio = true;
+                        ++audio_count;
+                    }
+                }
+            }
+
+            if (const auto imgs = msg.find("images"); imgs != msg.end() && imgs->is_array() && !imgs->empty()) {
+                sig.has_image = true;
+                image_count += imgs->size();
+            }
+            if (const auto auds = msg.find("audios"); auds != msg.end() && auds->is_array() && !auds->empty()) {
+                sig.has_audio = true;
+                audio_count += auds->size();
+            }
+            if (const auto calls = msg.find("tool_calls"); calls != msg.end() && calls->is_array() && !calls->empty()) {
+                text_bytes += calls->dump().size();
+            }
+        }
+    }
+
+    if (tools_effective) {
+        if (const auto tools = request.find("tools"); tools != request.end() && tools->is_array() && !tools->empty()) {
+            text_bytes += tools->dump().size();
+        }
+    }
+
+    // Bounded prompt token estimate (~4 UTF-8 bytes/token + framing + modest media token placeholders).
+    const long long text_tokens = static_cast<long long>((text_bytes + 3) / 4);
+    const long long framing_tokens = static_cast<long long>(message_count * 4);
+    const long long media_tokens = static_cast<long long>(image_count * 256 + audio_count * 128);
+    sig.estimated_prompt_tokens = text_tokens + framing_tokens + media_tokens;
+    sig.prompt_tokens_exact = false;
+    return sig;
+}
+
+std::string build_d3_state(const ojson& messages, int max_tokens) {
+    if (!messages.is_array()) return {};
+    std::string system_text;
+    std::string last_user_text;
+    std::string last_any_text;
+
+    for (const auto& msg : messages) {
+        if (!msg.is_object()) continue;
+        const std::string role = (msg.contains("role") && msg["role"].is_string())
+            ? msg["role"].get<std::string>() : std::string();
+        const std::string text = extract_text_only(msg);
+        if (text.empty()) continue;
+        if (role == "system" || role == "developer") {
+            if (!system_text.empty()) system_text += '\n';
+            system_text += text;
+        } else if (role == "user") {
+            last_user_text = text;
+        }
+        last_any_text = text;
+    }
+
+    const std::string& user_part = !last_user_text.empty() ? last_user_text : last_any_text;
+    std::string combined;
+    if (!system_text.empty()) {
+        combined += "System: ";
+        combined += system_text;
+        if (!user_part.empty()) combined += '\n';
+    }
+    if (!user_part.empty()) {
+        combined += "User: ";
+        combined += user_part;
+    }
+
+    // Reserve ~160 tokens for d3's template and question definitions inside the budget.
+    const int state_tokens = max_tokens > 192 ? (max_tokens - 160) : std::max(1, max_tokens);
+    const size_t max_bytes = static_cast<size_t>(state_tokens) * 4;
+    return utf8_truncate_bytes(combined, max_bytes);
+}
+
+ojson build_d3_request(const std::string& state) {
+    return ojson{
+        {"state", state},
+        {"questions", {
+            {"difficulty", {
+                {"type", "choice"},
+                {"instructions", kDifficultyInstructions},
+                {"criteria", {
+                    {"easy", kDifficultyEasy},
+                    {"medium", kDifficultyMedium},
+                    {"hard", kDifficultyHard},
+                }},
+            }},
+            {"background", {
+                {"type", "noul"},
+                {"instructions", kBackgroundInstructions},
+            }},
+        }},
+    };
+}
+
+bool parse_d3_decision(int http_status, const ojson& body, double background_threshold,
+                       DecisionAnswer& out, std::string& error_reason) {
+    error_reason.clear();
+    if (http_status != 200) {
+        error_reason = "d3_http_error";
+        return false;
+    }
+    if (!body.is_object() || !body.contains("answers") || !body["answers"].is_object()) {
+        error_reason = "d3_invalid_answer";
+        return false;
+    }
+    const auto& answers = body["answers"];
+    const auto diff_it = answers.find("difficulty");
+    const auto bg_it = answers.find("background");
+    if (diff_it == answers.end() || !diff_it->is_object() ||
+        bg_it == answers.end() || !bg_it->is_object()) {
+        error_reason = "d3_missing_answer";
+        return false;
+    }
+    if (diff_it->contains("error") || bg_it->contains("error")) {
+        error_reason = "d3_question_error";
+        return false;
+    }
+
+    const auto choice_it = diff_it->find("choice");
+    if (choice_it == diff_it->end() || !choice_it->is_string()) {
+        error_reason = "d3_invalid_answer";
+        return false;
+    }
+    const std::string& choice = choice_it->get_ref<const std::string&>();
+    Difficulty parsed_diff;
+    if (choice == "easy") parsed_diff = Difficulty::Easy;
+    else if (choice == "medium") parsed_diff = Difficulty::Medium;
+    else if (choice == "hard") parsed_diff = Difficulty::Hard;
+    else {
+        error_reason = "d3_invalid_answer";
+        return false;
+    }
+
+    double conf = 0.0;
+    const auto conf_it = diff_it->find("confidence");
+    if (conf_it == diff_it->end() || !conf_it->is_number()) {
+        error_reason = "d3_invalid_answer";
+        return false;
+    }
+    conf = conf_it->get<double>();
+    if (!std::isfinite(conf) || conf < 0.0 || conf > 1.0) {
+        error_reason = "d3_invalid_answer";
+        return false;
+    }
+
+    const auto noul_it = bg_it->find("noul");
+    if (noul_it == bg_it->end() || !noul_it->is_number()) {
+        error_reason = "d3_invalid_answer";
+        return false;
+    }
+    const double noul = noul_it->get<double>();
+    if (!std::isfinite(noul) || noul < 0.0 || noul > 1.0) {
+        error_reason = "d3_invalid_answer";
+        return false;
+    }
+
+    out.difficulty = parsed_diff;
+    out.difficulty_confidence = conf;
+    out.background_score = noul;
+    out.background = noul >= background_threshold;
+    return true;
+}
+
+AutoCapabilities aggregate_auto_capabilities(const std::vector<Candidate>& candidates) {
+    AutoCapabilities agg;
+    bool first = true;
+    for (const auto& c : candidates) {
+        if (!c.completion || !c.installed) continue;
+        if (first) {
+            agg.completion = true;
+            agg.thinking = c.thinking;
+            first = false;
+        } else {
+            agg.thinking = agg.thinking && c.thinking;
+        }
+        agg.tools = agg.tools || c.tools;
+        agg.vision = agg.vision || c.vision;
+        agg.audio = agg.audio || c.audio;
+        if (c.context_length > agg.context_length) {
+            agg.context_length = c.context_length;
+        }
+    }
+    return agg;
+}
+
+bool filter_candidates(const RequestSignals& signals, const std::vector<Candidate>& all_candidates,
+                       std::vector<Candidate>& eligible, std::vector<CandidateEvaluation>& evaluations,
+                       std::string& error_message) {
+    eligible.clear();
+    evaluations.clear();
+    error_message.clear();
+
+    std::vector<std::string> considered_tags;
+    bool missing_vision = false;
+    bool missing_audio = false;
+    bool missing_tools = false;
+    bool missing_context = false;
+
+    for (const auto& c : all_candidates) {
+        if (!c.completion || !c.installed) continue;
+        considered_tags.push_back(c.tag);
+
+        std::vector<std::string> deficits;
+        if (signals.has_image && !c.vision) {
+            deficits.push_back("vision");
+            missing_vision = true;
+        }
+        if (signals.has_audio && !c.audio) {
+            deficits.push_back("audio");
+            missing_audio = true;
+        }
+        if (signals.has_tools && !c.tools) {
+            deficits.push_back("tools");
+            missing_tools = true;
+        }
+        if (c.context_length > 0 && signals.estimated_prompt_tokens > c.context_length) {
+            deficits.push_back("context_length");
+            missing_context = true;
+        }
+
+        CandidateEvaluation ev;
+        ev.tag = c.tag;
+        ev.device = c.device;
+        ev.backend = c.backend;
+        ev.parameter_size = c.parameter_size_raw;
+        ev.context_length = c.context_length;
+        ev.warm = c.warm;
+        ev.eligible = deficits.empty();
+        if (!deficits.empty()) {
+            ev.rejected_reason = "missing:" + join_strings(deficits, ",");
+        }
+        evaluations.push_back(std::move(ev));
+
+        if (deficits.empty()) {
+            eligible.push_back(c);
+        }
+    }
+
+    if (!eligible.empty()) return true;
+
+    std::sort(considered_tags.begin(), considered_tags.end());
+    std::ostringstream os;
+    os << "No installed eligible chat model can serve this 'auto' request";
+    std::vector<std::string> reqs;
+    if (signals.has_image && missing_vision) reqs.push_back("vision/image");
+    if (signals.has_audio && missing_audio) reqs.push_back("audio");
+    if (signals.has_tools && missing_tools) reqs.push_back("tools");
+    if (missing_context) {
+        reqs.push_back("context >= " + std::to_string(signals.estimated_prompt_tokens) + " estimated tokens");
+    }
+    if (!reqs.empty()) {
+        os << " (required on a single model: " << join_strings(reqs, ", ") << ")";
+    } else if (considered_tags.empty()) {
+        os << " (no locally installed chat models match the active allowlist/backend)";
+    }
+    os << "; locally considered: " << (considered_tags.empty() ? std::string("none") : join_strings(considered_tags, ", ")) << ".";
+    error_message = os.str();
+    return false;
+}
+
+namespace {
+
+std::pair<std::string, std::string> choose_from_eligible(
+    const RequestSignals& signals,
+    bool is_hard,
+    bool is_background,
+    const std::vector<Candidate>& eligible,
+    const DeviceState& device_state) {
+    std::vector<const Candidate*> all_ptrs;
+    std::vector<const Candidate*> npu_ptrs;
+    std::vector<const Candidate*> gpu_ptrs;
+    std::vector<const Candidate*> warm_npu_ptrs;
+    std::vector<const Candidate*> warm_gpu_ptrs;
+    const Candidate* warm_default = nullptr;
+
+    all_ptrs.reserve(eligible.size());
+    for (const auto& c : eligible) {
+        all_ptrs.push_back(&c);
+        const bool warm = is_candidate_warm(c, device_state);
+        if (c.device == "npu") {
+            npu_ptrs.push_back(&c);
+            if (warm) warm_npu_ptrs.push_back(&c);
+        } else if (c.device == "gpu") {
+            gpu_ptrs.push_back(&c);
+            if (warm) warm_gpu_ptrs.push_back(&c);
+        }
+        if (warm && is_candidate_default(c, device_state)) {
+            if (!warm_default || c.tag < warm_default->tag) warm_default = &c;
+        }
+    }
+
+    const Candidate* warm_idle_gpu =
+        (!device_state.gpu_busy && !device_state.exclusive_busy && !warm_gpu_ptrs.empty())
+            ? pick_smallest(warm_gpu_ptrs) : nullptr;
+    const Candidate* warm_idle_npu =
+        (!device_state.npu_busy && !device_state.exclusive_busy && !warm_npu_ptrs.empty())
+            ? pick_smallest(warm_npu_ptrs) : nullptr;
+
+    if (is_hard) {
+        return {pick_largest(all_ptrs)->tag, "hard-largest"};
+    }
+
+    if (is_background) {
+        if (device_state.npu_busy && warm_idle_gpu) {
+            return {warm_idle_gpu->tag, "background-gpu-busy-npu"};
+        }
+        // Do not reload another model for a non-hard preference when only one eligible chat record is warm.
+        if (warm_npu_ptrs.size() + warm_gpu_ptrs.size() == 1) {
+            const Candidate* sole_warm = !warm_npu_ptrs.empty() ? warm_npu_ptrs[0] : warm_gpu_ptrs[0];
+            return {sole_warm->tag, "warm-default"};
+        }
+        if (!npu_ptrs.empty()) {
+            return {pick_smallest(npu_ptrs)->tag, "background-npu"};
+        }
+        return {pick_smallest(all_ptrs)->tag, "background-smallest"};
+    }
+
+    // Non-hard, non-background: busy-device bypass to an eligible warm idle peer first.
+    if (device_state.npu_busy && warm_idle_gpu) {
+        return {warm_idle_gpu->tag, "busy-npu-gpu-bypass"};
+    }
+    if (device_state.gpu_busy && warm_idle_npu) {
+        return {warm_idle_npu->tag, "busy-gpu-npu-bypass"};
+    }
+
+    if (warm_default) {
+        return {warm_default->tag, "warm-default"};
+    }
+    if (!warm_npu_ptrs.empty() || !warm_gpu_ptrs.empty()) {
+        // Keep an eligible warm resident instead of reloading; prefer NPU on deterministic tie.
+        const Candidate* kept = !warm_npu_ptrs.empty() ? pick_smallest(warm_npu_ptrs) : pick_smallest(warm_gpu_ptrs);
+        return {kept->tag, "warm-resident"};
+    }
+    if (!npu_ptrs.empty()) {
+        return {pick_smallest(npu_ptrs)->tag, "default-npu"};
+    }
+    (void)signals;
+    return {pick_smallest(all_ptrs)->tag, "default-smallest"};
+}
+
+}  // namespace
+
+bool decision_can_change_winner(const RequestSignals& signals, const std::vector<Candidate>& eligible,
+                                const DeviceState& device_state, const RouteSettings& settings) {
+    (void)settings;
+    if (eligible.size() <= 1) return false;
+    const std::string first = choose_from_eligible(signals, false, false, eligible, device_state).first;
+    if (choose_from_eligible(signals, false, true, eligible, device_state).first != first) return true;
+    if (choose_from_eligible(signals, true, false, eligible, device_state).first != first) return true;
+    if (choose_from_eligible(signals, true, true, eligible, device_state).first != first) return true;
+    return false;
+}
+
+RouteResult select_route(const RequestSignals& signals, const std::optional<DecisionAnswer>& decision,
+                         const std::vector<Candidate>& all_candidates, const DeviceState& device_state,
+                         const RouteSettings& settings, std::string_view decision_fallback_reason) {
+    RouteResult res;
+    std::vector<Candidate> eligible;
+    if (!filter_candidates(signals, all_candidates, eligible, res.evaluations, res.error_message)) {
+        res.ok = false;
+        return res;
+    }
+
+    res.eligible_tags.reserve(eligible.size());
+    for (const auto& c : eligible) res.eligible_tags.push_back(c.tag);
+    std::sort(res.eligible_tags.begin(), res.eligible_tags.end());
+
+    if (eligible.size() == 1) {
+        res.ok = true;
+        res.model = eligible[0].tag;
+        res.rule = "single-candidate";
+        res.reasons.push_back("single_eligible_candidate");
+        return res;
+    }
+
+    bool is_hard = false;
+    bool is_background = false;
+    if (decision.has_value()) {
+        is_hard = decision->difficulty == Difficulty::Hard;
+        is_background = decision->background;
+        res.reasons.push_back(std::string("d3_difficulty:") + difficulty_to_string(decision->difficulty));
+        res.reasons.push_back(decision->background ? "d3_background:true" : "d3_background:false");
+    } else {
+        if (!decision_fallback_reason.empty()) {
+            res.reasons.push_back("d3_skipped:" + std::string(decision_fallback_reason));
+        }
+        is_hard = signals.has_tools || (signals.estimated_prompt_tokens > settings.rules_only_hard_prompt_tokens);
+        is_background = !signals.stream;
+        if (signals.has_tools) res.reasons.push_back("rule_hard:tools");
+        if (signals.estimated_prompt_tokens > settings.rules_only_hard_prompt_tokens) {
+            res.reasons.push_back("rule_hard:long_prompt");
+        }
+        if (is_background) res.reasons.push_back("rule_background:non_streamed");
+    }
+
+    auto [chosen, sub_rule] = choose_from_eligible(signals, is_hard, is_background, eligible, device_state);
+    res.ok = true;
+    res.model = std::move(chosen);
+    res.reasons.push_back("selected_by:" + sub_rule);
+    res.rule = decision.has_value() ? std::move(sub_rule) : std::string("rules-only");
+    return res;
+}
+
+}  // namespace flm::route

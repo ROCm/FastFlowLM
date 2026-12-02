@@ -1,6 +1,7 @@
 #include "http_server.hpp"
 
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <iostream>
 #include <mutex>
@@ -689,10 +690,88 @@ void idle_between_requests() {
     server.stop();
 }
 
+void route_header_isolation() {
+    using Target = AcceleratorRequestCoordinator::Target;
+    WebServer server("127.0.0.1", 0, true);
+    server.set_io_threads(1);
+    server.set_chat_classifier([](const json& body) {
+        return body.value("model", "") == "gpu" ? Target::gpu : Target::npu;
+    });
+    std::barrier both_in(2);
+    server.register_handler("POST", "/v1/chat/completions", [&](const auto&, auto reply, auto stream, auto session, auto) {
+        const auto& body = session->chat_request.body;
+        const std::string mode = body.value("mode", "named");
+        if (mode == "routed_json") {
+            session->set_route_header(body.at("rule").get<std::string>());
+            if (body.value("sync", false)) both_in.arrive_and_wait();
+            reply(json{{"model", body.at("model")}});
+        } else if (mode == "routed_sse") {
+            session->set_route_header(body.at("rule").get<std::string>());
+            stream(json("data: {\"ok\":true}\n\n"), false);
+            stream(json("data: [DONE]\n\n"), true);
+        } else if (mode == "routed_err") {
+            session->set_route_header("should-not-emit");
+            reply(flm::error_model::make_error(400, "bad request", "messages"));
+        } else {
+            reply(json{{"model", body.value("model", "named")}});
+        }
+    });
+    server.start();
+    net::io_context io;
+    auto post_chat = [&](const json& payload, const std::string& origin = "") {
+        auto peer = connect(io, server);
+        const std::string body = payload.dump();
+        std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\n";
+        if (!origin.empty()) req += "Origin: " + origin + "\r\n";
+        req += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+        send(peer, req);
+        return peer;
+    };
+
+    // Concurrent routed requests with different rules must not cross-contaminate.
+    auto p1 = post_chat({{"model", "npu"}, {"mode", "routed_json"}, {"rule", "warm-default"}, {"sync", true}}, "http://localhost:3000");
+    auto p2 = post_chat({{"model", "gpu"}, {"mode", "routed_json"}, {"rule", "hard-largest"}, {"sync", true}}, "http://localhost:3000");
+    auto r1 = response(p1, 200);
+    auto r2 = response(p2, 200);
+    require(r1["x-flm-route"] == "warm-default" && !r1["x-request-id"].empty(), "p1 route header wrong");
+    require(r2["x-flm-route"] == "hard-largest" && !r2["x-request-id"].empty(), "p2 route header wrong");
+    require(std::string(r1[http::field::access_control_expose_headers]).find("x-flm-route") != std::string::npos,
+            "allowed origin did not expose x-flm-route on JSON");
+    require(std::string(r1[http::field::access_control_expose_headers]).find("x-request-id") != std::string::npos,
+            "allowed origin lost x-request-id exposure");
+
+    // SSE routed success carries x-flm-route and exposes it for allowed origin.
+    {
+        auto peer = post_chat({{"model", "npu"}, {"mode", "routed_sse"}, {"rule", "rules-only"}}, "http://localhost:3000");
+        auto reply = response(peer, 200);
+        require(reply["x-flm-route"] == "rules-only", "SSE missing x-flm-route");
+        require(std::string(reply[http::field::access_control_expose_headers]).find("x-flm-route") != std::string::npos,
+                "allowed origin did not expose x-flm-route on SSE");
+    }
+
+    // Error and named requests must never emit x-flm-route.
+    {
+        auto peer = post_chat({{"model", "npu"}, {"mode", "routed_err"}}, "http://localhost:3000");
+        auto reply = response(peer, 400);
+        require(reply.count("x-flm-route") == 0, "error emitted x-flm-route");
+        require(std::string(reply[http::field::access_control_expose_headers]).find("x-flm-route") == std::string::npos,
+                "error exposed x-flm-route");
+    }
+    {
+        auto peer = post_chat({{"model", "npu"}, {"mode", "named"}}, "http://localhost:3000");
+        auto reply = response(peer, 200);
+        require(reply.count("x-flm-route") == 0, "named request emitted x-flm-route");
+        require(std::string(reply[http::field::access_control_expose_headers]).find("x-flm-route") == std::string::npos,
+                "named request exposed x-flm-route");
+    }
+    server.stop();
+}
+
 int main() {
     int failures = 0;
     for (const auto& [name, test] : std::initializer_list<std::pair<const char*, void (*)()>>{
              {"reuse_one_socket", reuse_one_socket},
+             {"route_header_isolation", route_header_isolation},
              {"close_matrix", close_matrix},
              {"idle_between_requests", idle_between_requests},
              {"queued_handoff", queued_handoff},

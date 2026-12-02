@@ -243,6 +243,7 @@ void HttpSession::read_request() {
     req_ = {};
     res_ = {};
     chat_request = {};
+    route_header_.clear();
     parser_.emplace();
     parser_->body_limit(server_.get_max_body_size_bytes());
     arm_deadline(server_.idle_timeout_, requests_ > 0);
@@ -482,9 +483,14 @@ void HttpSession::prepare_response_headers(http::response_header<>& headers, boo
 
     const auto id = new_http_request_id();
     headers.set("x-request-id", id.data());
+    const bool has_route = !preflight && !route_header_.empty() && headers.result_int() == 200;
+    if (has_route) {
+        headers.set("x-flm-route", route_header_);
+    }
     if (!preflight && !origin.empty() && headers.count(http::field::access_control_allow_origin)) {
         // Expose-Headers is a list: add an entry without replacing any already exposed fields.
-        headers.insert(http::field::access_control_expose_headers, "x-request-id");
+        headers.insert(http::field::access_control_expose_headers,
+                       has_route ? "x-request-id, x-flm-route" : "x-request-id");
     }
 
     const std::string method = req_.method() == http::verb::unknown ? "UNKNOWN" : std::string(http::to_string(req_.method()));
@@ -884,6 +890,20 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
     }
     auto cancellation_token = std::make_shared<CancellationToken>(session);
     session->set_cancellation_token(cancellation_token);
+
+    if (is_chat && prepare_chat_ && !chat_parse_error) {
+        if (auto early_error = prepare_chat_(session->chat_request, cancellation_token)) {
+            cancellation_token->complete();
+            const auto err = flm::error_model::extract_error(*early_error)
+                .value_or(flm::error_model::ErrorValue{400, "invalid_request_error", "Invalid chat routing request"});
+            apply_error_response(res, route_proto, err);
+            return false;
+        }
+        if (cancellation_token->cancelled()) {
+            session->close_connection();
+            return true;
+        }
+    }
 
     // Store stable pointers for deferred execution to avoid reference lifetime issues.
     auto* req_ptr = &req;

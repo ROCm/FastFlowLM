@@ -15,6 +15,13 @@ public:
     enum class Target : unsigned { npu = 1, gpu = 2, exclusive = 3 };
     enum class Admission { run_now, queued, queue_full };
     struct Status { unsigned active; std::size_t queued; };
+    struct BusyState {
+        bool npu = false;
+        bool gpu = false;
+        bool exclusive = false;
+        unsigned active = 0;
+        std::size_t queued = 0;
+    };
     using Task = std::function<void()>;
     using Scheduler = std::function<void(Task)>;
     using Classify = std::function<Target()>;
@@ -44,6 +51,14 @@ public:
 
     // Called once, after the task has stopped using its engine, including on unwind.
     void complete(Target target) { dispatch(target, nullptr); }
+    /// Acquire an immediate exclusive turn only when completely idle with no pending waiters.
+    /// Never enqueues or overtakes waiters; caller must call complete(Target::exclusive) if true.
+    bool try_acquire_exclusive() {
+        std::lock_guard lock(mutex_);
+        if (occupied_ != 0 || blocked_ != 0 || !pending_.empty()) return false;
+        reserve(Target::exclusive);
+        return true;
+    }
     // A pending socket has no lease. Cancellation of an active socket signals its
     // generator but does not make its device available to another request.
     void cancel(const void* key) { dispatch(Target::exclusive, key); }
@@ -59,6 +74,16 @@ public:
     Status status() const {
         std::lock_guard lock(mutex_);
         return {active_, pending_.size()};
+    }
+    BusyState busy_state() const {
+        std::lock_guard lock(mutex_);
+        return {
+            (blocked_ & mask(Target::npu)) != 0,
+            (blocked_ & mask(Target::gpu)) != 0,
+            occupied_ == both || (!pending_.empty() && blocked_ == both),
+            active_,
+            pending_.size(),
+        };
     }
 
 private:

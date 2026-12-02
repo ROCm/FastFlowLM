@@ -135,6 +135,20 @@ public:
     void set_chat_classifier(std::function<AcceleratorRequestCoordinator::Target(const json&)> classify) {
         classify_chat_ = std::move(classify);
     }
+    struct ChatRequestState {
+        json body;
+        AcceleratorRequestCoordinator::Target target = AcceleratorRequestCoordinator::Target::exclusive;
+        bool auto_routed = false;
+        bool preflighted = false;
+        std::string routed_model;
+        std::string routed_rule;
+        std::string effort_param;
+    };
+    using ChatPrepare = std::function<std::optional<json>(ChatRequestState&, const std::shared_ptr<CancellationToken>&)>;
+    void set_chat_prepare(ChatPrepare prepare) { prepare_chat_ = std::move(prepare); }
+    AcceleratorRequestCoordinator::BusyState accelerator_busy_state() const { return npu_request_coordinator_.busy_state(); }
+    bool try_acquire_decision_turn() { return npu_request_coordinator_.try_acquire_exclusive(); }
+    void release_decision_turn() { npu_request_coordinator_.complete(AcceleratorRequestCoordinator::Target::exclusive); }
     // Maximum accepted HTTP request body size (in bytes)
     void set_max_body_size_bytes(std::size_t bytes) { max_body_size_bytes_ = bytes; }
     /// --cors-origins: comma-separated origins allowed besides the local ones; "*" allows all.
@@ -203,6 +217,7 @@ private:
     std::vector<std::thread> io_threads_;
     AcceleratorRequestCoordinator npu_request_coordinator_;
     std::function<AcceleratorRequestCoordinator::Target(const json&)> classify_chat_;
+    ChatPrepare prepare_chat_;
     // Friend declaration for HttpSession to access private members
     friend class HttpSession;
 };
@@ -218,10 +233,10 @@ public:
     void close_connection();
     void write_response_from_callback();
     void set_cancellation_token(std::shared_ptr<CancellationToken> token);
-    struct ChatRequest {
-        json body;
-        AcceleratorRequestCoordinator::Target target = AcceleratorRequestCoordinator::Target::exclusive;
-    } chat_request;
+    /// Request-local routing rule header (`x-flm-route`), emitted on HTTP 200 non-preflight /v1 replies only.
+    void set_route_header(std::string rule) { route_header_ = std::move(rule); }
+    using ChatRequest = WebServer::ChatRequestState;
+    ChatRequest chat_request;
     bool is_streaming() const noexcept { return is_streaming_.load(); }
     bool try_begin_response() noexcept { return !is_streaming_.load() && !response_started_.exchange(true); }
     /// The current request failed after its reply began: close the connection once the reply ends.
@@ -277,6 +292,8 @@ private:
     std::shared_ptr<CancellationToken> cancellation_token_;
     ///@brief whether this session's slot in active_connections_ was already released
     std::atomic<bool> connection_released_{false};
+    ///@brief request-local x-flm-route value for routed Chat Completions success
+    std::string route_header_;
     /// Whether the current request may leave the connection open; only ever cleared while it runs.
     std::atomic<bool> keep_alive_{false};
     unsigned requests_ = 0;  // read on this connection; strand-only, stable while a handler runs

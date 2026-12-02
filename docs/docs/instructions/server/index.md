@@ -71,6 +71,10 @@ model takes one NPU hardware context, two once a prompt of 1,536 tokens or more 
 request with images; mind this when the chat model and others already use most of the device's 16. Request format, a smoke test and latency:
 [Decision 3.0 (d3)](https://fastflowlm.com/docs/models/d3/).
 
+## Automatic Model Routing (Experimental)
+
+Add `--auto-model` (and optionally `--auto-models "<tag1>,<tag2>"`) to `flm serve` to enable `model: "auto"` on `POST /v1/chat/completions`, a virtual `auto` row in `GET /v1/models`, and the read-only `POST /v1/route` preview endpoint. Combining `--auto-model` with `--max-loaded-models 2` and `--decision d3:mini` enables dual-device busy bypass and semantic difficulty routing. See [Automatic Model Routing](auto_model_routing.md).
+
 ## Set Context Length at Launch
 
 The default context length for each model can be found [here](https://fastflowlm.com/docs/models/). 

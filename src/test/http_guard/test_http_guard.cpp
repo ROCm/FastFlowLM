@@ -247,6 +247,51 @@ void test_failed_lookup_falls_back_to_exclusive() {
     CHECK(queue.status().active == 0 && queue.status().queued == 0);
 }
 
+void test_try_acquire_exclusive_and_busy_state() {
+    using Queue = AcceleratorRequestCoordinator;
+    using Target = Queue::Target;
+    using Admission = Queue::Admission;
+    std::vector<Queue::Task> timers;
+    Queue queue([&](Queue::Task task) { timers.push_back(std::move(task)); }, 3);
+    int keys[4]{};
+    std::vector<int> started;
+    auto run = [&](int id) { return [&, id](Target, bool) { started.push_back(id); }; };
+
+    // Idle: busy_state all false; try_acquire_exclusive succeeds.
+    auto st = queue.busy_state();
+    CHECK(!st.npu && !st.gpu && !st.exclusive && st.active == 0 && st.queued == 0);
+    CHECK(queue.try_acquire_exclusive());
+    st = queue.busy_state();
+    CHECK(st.npu && st.gpu && st.exclusive && st.active == 1);
+    // Second try_acquire fails while exclusive decision turn is held.
+    CHECK(!queue.try_acquire_exclusive());
+    // Chat request queues behind held exclusive decision turn; no overlap.
+    CHECK(queue.admit(&keys[0], [] { return Target::npu; }, run(0)) == Admission::queued);
+    CHECK(started.empty());
+    // Releasing decision turn reserves the queued NPU handoff; try_acquire must NOT overtake handoff!
+    queue.complete(Target::exclusive);
+    CHECK(timers.size() == 1);
+    CHECK(!queue.try_acquire_exclusive());
+    st = queue.busy_state();
+    CHECK(st.npu && !st.gpu);
+    timers[0]();
+    CHECK(started == std::vector<int>{0});
+    CHECK(!queue.try_acquire_exclusive());
+    queue.complete(Target::npu);
+
+    // Active GPU blocks try_acquire_exclusive and sets gpu=true, npu=false.
+    CHECK(queue.admit(&keys[1], [] { return Target::gpu; }, run(1)) == Admission::run_now);
+    st = queue.busy_state();
+    CHECK(!st.npu && st.gpu && !st.exclusive);
+    CHECK(!queue.try_acquire_exclusive());
+    queue.complete(Target::gpu);
+
+    // Back to idle: try_acquire_exclusive succeeds again.
+    CHECK(queue.try_acquire_exclusive());
+    queue.complete(Target::exclusive);
+    CHECK(queue.status().active == 0 && queue.status().queued == 0);
+}
+
 void test_route_path() {
     std::printf("route path\n");
     CHECK(route_path("/v1/models") == "/v1/models");
@@ -275,6 +320,8 @@ void test_engine_routes_take_npu_queue() {
     const std::set<std::string> engine = {"handle_generate", "handle_chat", "handle_embeddings",
         "handle_openai_chat_completion", "handle_openai_responses", "handle_anthropic_messages", "handle_openai_completion", "handle_openai_audio_transcriptions",
         "handle_systemone"};
+    // Routes that optionally acquire a non-blocking exclusive decision turn without globally queueing on the NPU.
+    const std::set<std::string> optional_decision = {"handle_openai_route"};
     const std::set<std::string> no_engine = {"handle_show", "handle_ps", "handle_models", "model_inventory", "health", "prompt_diagnostic",
         "handle_version", "handle_pull", "handle_systemone_models"};
 
@@ -309,7 +356,7 @@ void test_engine_routes_take_npu_queue() {
         std::smatch c;
         if (!std::regex_search(body, c, call)) continue;  // inline handler (cancel, npu/status): no engine
         const std::string handler = c[1];
-        const bool known = engine.count(handler) || no_engine.count(handler);
+        const bool known = engine.count(handler) || optional_decision.count(handler) || no_engine.count(handler);
         if (!known) std::printf("  unknown handler %s: add it to one of the sets in this test\n", handler.c_str());
         CHECK(known);
         for (const auto& path : paths) {
@@ -317,6 +364,9 @@ void test_engine_routes_take_npu_queue() {
                 ++engine_routes;
                 if (!requires_npu_access(method, path)) std::printf("  %s %s calls %s but skips the NPU queue\n", method.c_str(), path.c_str(), handler.c_str());
                 CHECK(requires_npu_access(method, path));
+            } else if (optional_decision.count(handler)) {
+                // Dry-run routing tries a non-blocking exclusive decision turn only when d3 can change the winner.
+                CHECK(!requires_npu_access(method, path));
             } else if (no_engine.count(handler)) {
                 CHECK(!requires_npu_access(method, path));
             }
@@ -325,6 +375,7 @@ void test_engine_routes_take_npu_queue() {
     CHECK(engine_routes >= 9);
     CHECK(requires_npu_access("POST", "/api/embeddings"));
     CHECK(requires_npu_access("POST", "/v1/messages"));
+    CHECK(!requires_npu_access("POST", "/v1/route"));
     CHECK(!requires_npu_access("POST", "/v1/messages/count_tokens"));
     CHECK(!requires_npu_access("GET", "/api/embeddings"));
     CHECK(!requires_npu_access("POST", "/api/show"));
@@ -550,6 +601,7 @@ int main() {
     test_dispatch_with_an_occupied_peer();
     test_exclusive_queue_drains_once();
     test_failed_lookup_falls_back_to_exclusive();
+    test_try_acquire_exclusive_and_busy_state();
     test_route_path();
     test_engine_routes_take_npu_queue();
     test_origins();

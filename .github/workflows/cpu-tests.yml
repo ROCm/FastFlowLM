@@ -28,6 +28,18 @@ jobs:
           cmake --build build-residency
           ctest --test-dir build-residency --output-on-failure
 
+  auto-route:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run automatic model routing tests
+        run: |
+          cmake -S src/test/auto_route -B build-auto-route -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-auto-route -j"$(nproc)"
+          ctest --test-dir build-auto-route --output-on-failure
+
   http-session:
     runs-on: ubuntu-latest
     steps:
