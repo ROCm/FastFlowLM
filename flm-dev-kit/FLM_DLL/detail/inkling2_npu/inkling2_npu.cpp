@@ -326,6 +326,11 @@ bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits, bool retry) {
         if (const int hv = this->v8->hvisits - hv0)
             std::fprintf(stderr, "v8 host share: route %.1f host %.1f merge %.1f ms (overflow %d), per visit nu %.1f npu rounds %.2f host experts %.1f\n", this->v8->t_route - rt0, this->v8->t_host - h0, this->v8->t_merge - m0, this->v8->hovf - ho0,
                          (double)(this->v8->hnu_sum - hu0) / hv, (double)(this->v8->hk_sum - hk0) / hv, (double)(this->v8->hn_sum - hn0) / hv);
+        if (const int c = inkling2_host::expert_phase().calls) {   // INKLING2_HOST_PHASE=1 (temporary): since the start
+            const inkling2_host::host_phase& P = inkling2_host::expert_phase();
+            std::fprintf(stderr, "v8 host phase: %d calls, per call ms: last in %.3f gate_up %.3f act %.3f down %.3f, busy mean %.3f max %.3f, rows %.1f\n", c,
+                         P.in / c, P.gu / c, P.act / c, P.down / c, P.busy / c, P.busy_max / c, (double)P.rows / c);
+        }
         // per run kind (stage mask): runs x ms per run (start .. completion), and the share of the run time
         static const char* const SN[] = {"A", "PROJ", "ATTN", "OPROJ", "F", "MOE", "Z", "EXP", "HR"};
         std::string by;

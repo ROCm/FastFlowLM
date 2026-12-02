@@ -341,6 +341,14 @@ void control_norm_rows(const ctrl_rows* jobs, int nj, int T, const std::function
 ///        verify's host share of a visit)
 void expert_rows(const layer_weights& L, int n, const int* expert, const int* count, const float* x, float* z);
 
+/// \brief expert_rows' phase times in ms, summed over calls (INKLING2_HOST_PHASE=1, diagnostic, temporary): the last
+///        worker's entry, gate_up done, the activation done, down done (all from the call's start), per-thread busy ms
+struct host_phase {
+    double in = 0, gu = 0, act = 0, down = 0, busy = 0, busy_max = 0;
+    int calls = 0, rows = 0;
+};
+host_phase& expert_phase();
+
 /// \brief logits[VOCAB] = softcap(lm_head . x) of one final-normed token
 void lm_head(const weights& w, const float* x, float* logits);
 

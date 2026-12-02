@@ -1562,14 +1562,53 @@ void expert_rows(const layer_weights& L, int n, const int* expert, const int* co
     };
     // gate_up, the activation and down in one region: a region per step woke the sleeping team 3 times per visit
     std::atomic<int64_t> next1{0}, next2{0};
+    static const bool ph = [] { const char* e = std::getenv("INKLING2_HOST_PHASE"); return e && *e == '1'; }();
+    using clk = std::chrono::steady_clock;
+    const clk::time_point t0 = clk::now();
+    std::atomic<int64_t> last_in{0}, busy_sum{0}, busy_max{0};
+    int64_t t_gu = 0, t_act = 0;
+    auto since = [&] { return std::chrono::duration_cast<std::chrono::nanoseconds>(clk::now() - t0).count(); };
     inkling2_pool::region([&](const inkling2_pool::team& tm) {
+        int64_t in = 0, busy = 0;
+        if (ph) {
+            in = since();
+            for (int64_t v = last_in.load(); v < in && !last_in.compare_exchange_weak(v, in);) {}
+        }
         float* const tile = qmm_tile(kmax);
         tm.for_dynamic((int64_t)w1.size(), next1, [&](int64_t i) { qmm_item(j1[w1[i].first], w1[i].second, tile); });
+        if (ph) busy += since() - in;
         tm.barrier();
+        if (ph && tm.tid == 0) t_gu = since();
+        int64_t b = ph ? since() : 0;
         tm.for_static(M, act_row);
+        if (ph) busy += since() - b;
         tm.barrier();
+        if (ph && tm.tid == 0) t_act = since();
+        b = ph ? since() : 0;
         tm.for_dynamic((int64_t)w2.size(), next2, [&](int64_t i) { qmm_item(j2[w2[i].first], w2[i].second, tile); });
+        if (ph) {
+            busy += since() - b;
+            busy_sum.fetch_add(busy);
+            for (int64_t v = busy_max.load(); v < busy && !busy_max.compare_exchange_weak(v, busy);) {}
+        }
     });
+    if (ph) {
+        host_phase& P = expert_phase();
+        const int nt = inkling2_pool::get() ? inkling2_pool::get()->size() : omp_get_max_threads();
+        P.in += 1e-6 * last_in.load();
+        P.gu += 1e-6 * t_gu;
+        P.act += 1e-6 * t_act;
+        P.down += 1e-6 * since();
+        P.busy += 1e-6 * busy_sum.load() / nt;
+        P.busy_max += 1e-6 * busy_max.load();
+        P.calls++;
+        P.rows += M;
+    }
+}
+
+host_phase& expert_phase() {
+    static host_phase p;
+    return p;
 }
 
 void lm_head(const weights& w, const float* x, float* logits) {

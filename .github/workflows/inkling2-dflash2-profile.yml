@@ -33,7 +33,7 @@ env:
   CASES: ""                                     # plain vs dflash2 table: none, the 46932826387 baseline has it
   V8_CASES: chat1,code0,doc8k                   # INKLING2_V8_TIME cases, one server per host arm
   OMP_ARMS: ""                                  # OMP_NUM_THREADS per v8 session ("default" = one per core)
-  HOST_ARMS: "16,2;8,3;16,2@16;8,3@16;48,0"  # INKLING2_V8_HOST c,r[@OMP_NUM_THREADS] per arm (16,2 = shipped)
+  HOST_ARMS: "16,2;8,3;48,0"  # INKLING2_V8_HOST c,r[@OMP_NUM_THREADS] per arm (16,2 = shipped)
   REPS: "1"
 
 jobs:
@@ -135,6 +135,7 @@ jobs:
           sha256sum new/lib/libinkling2_npu.so libs/libinkling2_npu.so
           cp -f libs/libinkling2_npu.so new/lib/libinkling2_npu.so
           export FLM_MODEL_PATH="${FLM_MODEL_PATH:-/scratch}"
+          export INKLING2_HOST_PHASE=1   # expert_rows phase times in the v8 time lines
           pgrep -a -x 'flm|flm-real' && echo "WARNING: other flm processes" || true
           python3 .github/script/inkling_perf/perf.py --flm new --out perf-out --cases "$CASES" --v8-cases "$V8_CASES" \
             --omp-arms "$OMP_ARMS" --host-arms "$HOST_ARMS" --reps "$REPS" 2>&1 | tee perf-out.log
