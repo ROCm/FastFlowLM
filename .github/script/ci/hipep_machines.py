@@ -46,13 +46,16 @@ by a job of its own:
                    on every tier
 
 --tier is the run's tier; each machine in the matrix carries the tier its job
-runs. --changed-models, the change's (changes.py's hipep_models), goes to the
+runs, and the job's minutes (its timeout-minutes; MINUTES below).
+--changed-models, the change's (changes.py's hipep_models), goes to the
 machines that test them, and an empty list to the rest. --only, from the
 FLM_HIPEP_MACHINES repository variable, runs the named kinds instead of the
 enabled ones ("none" for none), to take one out or put it back without a
 commit. --families (changes.py's hipep_families) and --models (a dispatch's)
-decide whether a standby kind runs, from the sizes in src/model_list.json. Prints the matrix, a JSON list that is empty when no kind runs;
---github-output also writes it to $GITHUB_OUTPUT as "machines".
+decide whether a standby kind runs, and which jobs test a model with a long
+API run, from the families and sizes in src/model_list.json. Prints the
+matrix, a JSON list that is empty when no kind runs; --github-output also
+writes it to $GITHUB_OUTPUT as "machines".
 
 Standard library only.
 """
@@ -73,6 +76,13 @@ MODEL_LIST = "src/model_list.json"
 ID = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 # npu_test's tiers, lowest first.
 TIERS = ("install", "pr", "full")
+# A job's minutes, as an NPU test job gets them: 600 when it downloads the
+# change's models, else 360 on the full tier and 120 below it. One that tests
+# a model with a long API run (a plan.REASONING_BUDGETS family, whose run_all.py
+# gets suites/api.py's LONG_REASONING_RUN_ALL_TIMEOUT) gets LONG_RUN_MINUTES
+# more: Step 3.5 Flash's takes about 80 minutes on the STX Halo runner.
+MINUTES = {"changed": 600, "full": 360, "below": 120}
+LONG_RUN_MINUTES = 120
 
 
 def load(text: str) -> list[dict]:
@@ -205,14 +215,39 @@ def takes_changed(machines: list[dict]) -> set[str]:
     return takers or {m["id"] for m in machines}
 
 
-def matrix(machines: list[dict], tier: str, changed: str = "") -> str:
-    """The job matrix's include list, on one line for $GITHUB_OUTPUT."""
+def long_runs(machine: dict, tier: str, changed: list, sizes: dict[str, tuple[str, float]],
+              families: set, models: list) -> list:
+    """The models with a long API run (plan.REASONING_BUDGETS) that a
+    machine's job tests and holds: on its tier's models (every one on the
+    full tier, unless a dispatch names models) and the change's it gets."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from npu_test.plan import REASONING_BUDGETS  # noqa: E402
+    if tier == "full" and not models:
+        tested = list(sizes)
+    else:
+        tested = tested_models(sizes, families, models)
+    limit = machine["max-model-gb"]
+    return [m for m in dict.fromkeys(tested + changed)
+            if m in sizes and sizes[m][0] in REASONING_BUDGETS and not 0 < limit < sizes[m][1]]
+
+
+def matrix(machines: list[dict], tier: str, changed: str = "",
+           sizes: Optional[dict[str, tuple[str, float]]] = None,
+           families: frozenset = frozenset(), models: tuple = ()) -> str:
+    """The job matrix's include list, on one line for $GITHUB_OUTPUT. sizes
+    (gpu_sizes) lets it see the long API runs a job has; without it none."""
     takers = takes_changed(machines)
-    return json.dumps([{"id": m["id"], "runs-on": m["runs-on"], "max-model-gb": m["max-model-gb"],
-                        "tier": tier_on(m, tier),
-                        "changed-models": changed if m["id"] in takers else ""}
-                       for m in machines],
-                      separators=(",", ":"))
+    rows = []
+    for m in machines:
+        mine = changed if m["id"] in takers else ""
+        on = tier_on(m, tier)
+        minutes = MINUTES["changed" if mine else "full" if on == "full" else "below"]
+        mine_list = [x.strip() for x in mine.split(",") if x.strip()]
+        if sizes and long_runs(m, on, mine_list, sizes, set(families), list(models)):
+            minutes += LONG_RUN_MINUTES
+        rows.append({"id": m["id"], "runs-on": m["runs-on"], "max-model-gb": m["max-model-gb"],
+                     "tier": on, "changed-models": mine, "minutes": minutes})
+    return json.dumps(rows, separators=(",", ":"))
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -246,8 +281,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     except OSError:
         catalog_text = None
     split = lambda v: [x.strip() for x in v.split(",") if x.strip()]  # noqa: E731
-    chosen, notes = standby(chosen, args.tier, changed, set(split(args.families)),
-                            split(args.models), catalog_text)
+    families, models = set(split(args.families)), split(args.models)
+    chosen, notes = standby(chosen, args.tier, changed, families, models, catalog_text)
     for note in notes:
         print(note)
     if changed and not chosen:
@@ -257,8 +292,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"::warning::no HIPEP machine that runs tests changed models, so "
               f"{', '.join(m['id'] for m in chosen)} test{'s' if len(chosen) == 1 else ''} "
               f"them, bar those larger than its max-model-gb: {changed}")
-    value = matrix(chosen, args.tier, changed)
-    names = [f"{m['id']} ({tier_on(m, args.tier)} tier)" for m in chosen]
+    sizes = gpu_sizes(catalog_text) if catalog_text is not None else None
+    value = matrix(chosen, args.tier, changed, sizes, frozenset(families), tuple(models))
+    names = [f"{m['id']} ({m['tier']} tier, {m['minutes']} min)" for m in json.loads(value)]
     print(f"HIPEP machines: {', '.join(names) or 'none'}")
     print(f"machines={value}")
     if args.github_output:
