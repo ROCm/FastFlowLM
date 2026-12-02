@@ -29,7 +29,7 @@ public:
             std::lock_guard lock(mutex_);
             // blocked_ includes all older waiters. In particular, never look up a
             // resident during an exclusive turn (it may be replacing that record).
-            target = blocked_ == both ? Target::exclusive : classify();
+            target = blocked_ == both ? Target::exclusive : classify_or_exclusive(classify);
             if (blocked_ & mask(target)) {
                 if (pending_.size() >= capacity_) return Admission::queue_full;
                 pending_.push_back({key, std::move(classify), std::move(run)});
@@ -67,6 +67,13 @@ private:
     static constexpr unsigned mask(Target target) { return static_cast<unsigned>(target); }
     static constexpr unsigned both = static_cast<unsigned>(Target::exclusive);
 
+    // A catalog lookup only establishes eligibility for the parallel fast path.
+    // The exclusive handler owns the normal validation and error response.
+    static Target classify_or_exclusive(const Classify& classify) noexcept {
+        try { return classify(); }
+        catch (...) { return Target::exclusive; }
+    }
+
     void reserve(Target target) {
         occupied_ |= mask(target);
         blocked_ |= mask(target);
@@ -91,7 +98,7 @@ private:
             for (auto it = pending_.begin(); it != pending_.end() && blocked_ != both;) {
                 // Re-resolve against today's records; a preceding exclusive turn
                 // may have evicted even a model that was warm when it arrived.
-                const Target target = it->classify();
+                const Target target = classify_or_exclusive(it->classify);
                 if (blocked_ & mask(target)) {
                     blocked_ |= mask(target);
                     ++it;

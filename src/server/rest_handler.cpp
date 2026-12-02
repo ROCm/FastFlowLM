@@ -1538,15 +1538,11 @@ RestHandler::Target RestHandler::warm_chat_target(const json& request) {
     // immutable record fields, so health/inventory need not wait for catalog resolution.
     for (const auto& record : chat_models) {
         if (!record || record->tag != tag || record->parallel_target == Target::exclusive) continue;
-        try {
-            const auto override = value_or(request, "backend", std::string());
-            const auto selection = flm::backend::resolve_model_backend(supported_models.get_model_info(tag).second,
-                                                                        override.empty() ? backend : override);
-            if (selection.backend == record->selection.backend && selection.provider == record->selection.provider)
-                return record->parallel_target;
-        } catch (const std::exception&) {
-            // The exclusive handler owns validation/error precedence and model load failures.
-        }
+        const auto override = value_or(request, "backend", std::string());
+        const auto selection = flm::backend::resolve_model_backend(supported_models.get_model_info(tag).second,
+                                                                    override.empty() ? backend : override);
+        if (selection.backend == record->selection.backend && selection.provider == record->selection.provider)
+            return record->parallel_target;
     }
     return Target::exclusive;
 }

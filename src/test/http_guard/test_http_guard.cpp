@@ -13,6 +13,7 @@
 #include <regex>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -148,6 +149,35 @@ void test_cancel_racing_device_release() {
         CHECK(switches <= 1 && followers == 1);
         CHECK(queue.status().active == 0 && queue.status().queued == 0);
     }
+}
+
+void test_failed_lookup_falls_back_to_exclusive() {
+    using Queue = AcceleratorRequestCoordinator;
+    using Target = Queue::Target;
+    std::vector<Target> started;
+    Queue queue([](Queue::Task task) { task(); });
+    int keys[3];
+    auto run = [&](Target target, bool) { started.push_back(target); };
+    auto unclassified = []() -> Target { throw std::runtime_error("catalog lookup failed"); };
+    queue.admit(&keys[0], [] { return Target::exclusive; }, run);
+    queue.admit(&keys[1], [] { return Target::npu; }, run);
+    queue.admit(&keys[2], unclassified, run);
+    // A failure after reserving the first waiter must still deliver it. The second
+    // waiter runs only when the normal exclusive handler can validate its request.
+    bool escaped = false;
+    try {
+        queue.complete(Target::exclusive);
+        CHECK(queue.status().active == 1 && queue.status().queued == 1);
+        queue.complete(Target::npu);
+        queue.complete(Target::exclusive);
+        queue.admit(&keys[2], unclassified, run);  // same fallback on immediate admission
+        queue.complete(Target::exclusive);
+    } catch (const std::exception&) {
+        escaped = true;
+    }
+    CHECK(!escaped);
+    CHECK((started == std::vector<Target>{Target::exclusive, Target::npu, Target::exclusive, Target::exclusive}));
+    CHECK(queue.status().active == 0 && queue.status().queued == 0);
 }
 
 void test_route_path() {
@@ -450,6 +480,7 @@ int main() {
     test_device_queue();
     test_exclusive_fence_and_cancellation();
     test_cancel_racing_device_release();
+    test_failed_lookup_falls_back_to_exclusive();
     test_route_path();
     test_engine_routes_take_npu_queue();
     test_origins();

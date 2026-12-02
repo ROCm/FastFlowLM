@@ -7,9 +7,14 @@ Manual-only for now (not wired into build-and-test.yml / npu_test/plan.py):
   visible to Windows GlobalMemoryStatusEx(). available_host_mib() reads only Windows host
   memory, so loading qwen3.5:4b followed by qwen3.5-oga-hipep:9b trips the conservative
   headroom guard and falls back to single-model switching on that split.
+
+For producer evidence, start FLM with FLM_TEST_TRACE_DECODE=1, capture its stderr
+with stdout and pass --server-log PATH. Without it, overlap is checked on the wire only.
 """
 import argparse
 import json
+from pathlib import Path
+import re
 import statistics
 import threading
 import time
@@ -83,8 +88,26 @@ def counted_turn(ep, model, budget, on_delta=None):
     return times
 
 
-def check_turn_admission(ep, order, devices, limit):
+def producer_turns(path, offset):
+    with path.open("rb") as log:
+        log.seek(offset)
+        text = log.read().decode("utf-8", errors="replace")
+    assert "Loading model:" not in text and "Model loaded in" not in text, "warm turn reloaded weights"
+    progress, completed = {}, []
+    for line in text.splitlines():
+        tick = re.search(r"flm\.test_decode model=(\S+) us=(\d+)", line)
+        if tick:
+            progress.setdefault(tick[1], []).append(int(tick[2]))
+        end = re.search(r"flm\.test_decode_end model=(\S+) tokens=(\d+) cancelled=([01])", line)
+        if end:
+            completed.append((end[1], int(end[2]), end[3] == "1", progress.pop(end[1], [])))
+    assert completed and not progress, "incomplete producer trace; start the server with FLM_TEST_TRACE_DECODE=1"
+    return completed
+
+
+def check_turn_admission(ep, order, devices, limit, server_log=None):
     long, short = order
+    offset = server_log.stat().st_size if server_log else 0
     first_long, first_short = threading.Event(), threading.Event()
     epoch = time.monotonic()
     with ThreadPoolExecutor(max_workers=3) as pool:
@@ -104,12 +127,20 @@ def check_turn_admission(ep, order, devices, limit):
         assert inventory(ep) == devices
         assert any(y[0] < t < y[-1] for t in x), "warm streams did not interleave"
         assert active == 2 and z[0] > x[-1], (active, z[0], x[-1])
+        if server_log:
+            turns = producer_turns(server_log, offset)
+            windows = {(m, n): t for m, n, cancelled, t in turns if not cancelled}
+            assert len(turns) == len(windows) == 3, [(m, n, c) for m, n, c, _ in turns]
+            x, y, z = windows[long, 200], windows[short, 36], windows[long, 8]
+            assert any(y[0] < t < y[-1] for t in x) and z[0] > x[-1], "producer progress did not match admission"
+            print("producer windows (monotonic us):", {key: (ts[0], ts[-1]) for key, ts in windows.items()})
     else:
         assert active == 1 and x[-1] < y[0] and inventory(ep) == {short: devices[short]}
 
 
-def check_disconnect(ep, target, survivor, devices):
+def check_disconnect(ep, target, survivor, devices, server_log=None):
     target_started, peer_started = threading.Event(), threading.Event()
+    offset = server_log.stat().st_size if server_log else 0
 
     class DropConnection(Exception):
         pass
@@ -138,6 +169,12 @@ def check_disconnect(ep, target, survivor, devices):
         deltas = peer.result()
     assert deltas[0] <= closed < recovered < deltas[-1], (closed, recovered, deltas[-1])
     assert inventory(ep) == devices
+    if server_log:
+        turns = producer_turns(server_log, offset)
+        print("disconnect producer finishes:", [(m, n, c) for m, n, c, _ in turns])
+        assert len(turns) == 2
+        assert any(m == target and c and 0 < n < 240 and ts for m, n, c, ts in turns)
+        assert any(m == survivor and not c and n == 200 and ts for m, n, c, ts in turns)
 
 
 def main():
@@ -147,6 +184,7 @@ def main():
     p.add_argument("--gpu", required=True)
     p.add_argument("--limit", type=int, choices=(1, 2), required=True, help="expected server setting")
     p.add_argument("--gpu-first", action="store_true")
+    p.add_argument("--server-log", type=Path, help="combined FLM stdout/stderr from FLM_TEST_TRACE_DECODE=1")
     p.add_argument("--third-gpu", help="installed model on the GPU, to replace the first GPU model")
     p.add_argument("--third-npu", help="installed replacement on the NPU; the GPU must survive")
     p.add_argument("--bad-frontend", help="installed fixture with a nonexistent frontend_provider")
@@ -193,9 +231,9 @@ def main():
               f"range={min(values):.3f}..{max(values):.3f}s n={len(values)}")
         if a.limit == 2:
             assert max(values) < 3, values
-    check_turn_admission(ep, order, devices, a.limit)
+    check_turn_admission(ep, order, devices, a.limit, a.server_log)
     if a.limit == 2:
-        check_disconnect(ep, *order, devices)
+        check_disconnect(ep, *order, devices, a.server_log)
         # Plain completions invalidates its own conversation. It must not reset the
         # other model, including on the cancelled stream's cleanup path.
         cached_body = {"model": a.gpu, "messages": [{"role": "user", "content":

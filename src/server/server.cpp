@@ -882,6 +882,7 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
         }
         catch (const std::exception& e) {
             header_print("LOG", "Invalid JSON request body: " + json_log::what(e, flm::log_privacy::content_enabled()));
+            cancellation_token->complete();
             apply_error_response(res_ref, route_proto,
                                  flm::error_model::ErrorValue{400, "invalid_request_error", "Invalid JSON: " + json_log::what(e)});
 

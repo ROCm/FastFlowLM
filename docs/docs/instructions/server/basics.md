@@ -20,6 +20,9 @@ switch, an omitted model, or another inference endpoint waits for exclusive
 access. The default `--max-loaded-models 1` keeps turns serial.
 `GET /api/ps` shows what is currently loaded;
 `GET /v1/models` is the catalog, not the resident set.
+On the legacy `GET /api/npu/status`, `active_requests` counts turns that hold
+either device, including a reservation during a queued handoff. A single GPU
+turn counts as one; two independent warm turns count as two.
 
 On Windows the reference pair is `qwen3.5:4b` (NPU) and `qwen3.5-oga-hipep:9b`
 (GPU), using their default cache and prefill settings and at most the package's
