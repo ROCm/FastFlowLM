@@ -53,7 +53,7 @@ FLM follows the OpenAI API format in **Server Mode**.
 
 The following endpoints are actively supported and maintained:
 
-- `v1/models` and [`/v1/models/{id}`](../model_capabilities/) (supports `?installed=true|false`)
+- `v1/models` and [`/v1/models/{id}`](../model_capabilities/) (supports `?installed=true`)
 - `v1/chat/completions`
 - [`v1/responses`](../responses/) (stateless text generation and client-executed function calls)
 - [`POST /v1/messages`](../reasoning_and_tools/#anthropic-messages-clients) for Anthropic-compatible clients
