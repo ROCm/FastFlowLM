@@ -207,6 +207,18 @@ flm serve llama3.2:1b
 
 ---
 
+### 🧠 Keep Two Chat Models Loaded (`--max-loaded-models`)
+
+By default (`--max-loaded-models 1`), the server keeps one chat model loaded at a time. To retain at most one NPU chat model and one GPU chat model between serial requests, pass `--max-loaded-models 2` (only `1` and `2` are accepted):
+
+```shell
+flm serve qwen3.5:4b --max-loaded-models 2
+```
+
+Then send requests naming the NPU or GPU model (for example `qwen3.5:4b` and `qwen3.5-oga-hipep:9b`). A request that omits `model` routes to the most recently used resident model. See [server residency](server/basics.md#keeping-two-chat-models-loaded) for memory limits and fallback rules.
+
+---
+
 ### 🔌 Show Server Port 
 
 Show current FLM port (default) in PowerShell:  

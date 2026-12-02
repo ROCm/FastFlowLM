@@ -16,6 +16,18 @@ permissions:
   contents: read
 
 jobs:
+  model-residency:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check shared-memory admission
+        run: |
+          cmake -S src/test/model_residency -B build-residency
+          cmake --build build-residency
+          ctest --test-dir build-residency --output-on-failure
+
   http-session:
     runs-on: ubuntu-latest
     steps:
