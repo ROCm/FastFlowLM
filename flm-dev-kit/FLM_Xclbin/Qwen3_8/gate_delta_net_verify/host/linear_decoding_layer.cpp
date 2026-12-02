@@ -477,7 +477,7 @@ bool linear_decoding_layer::probe_prefix(buffer<bf16>& input, int stages) {
     return state == ERT_CMD_STATE_COMPLETED;
 }
 
-bool linear_decoding_layer::probe_runlist(buffer<bf16>& input, int n) {
+bool linear_decoding_layer::probe_runlist(buffer<bf16>& input, int n, double* ms) {
     const size_t in_size = static_cast<size_t>(L_TOKENS) * D;
     memcpy(this->hidden_states_buffer.data(), input.data(), in_size * sizeof(bf16));
     this->hidden_states_buffer.sync_to_device();
@@ -490,6 +490,7 @@ bool linear_decoding_layer::probe_runlist(buffer<bf16>& input, int n) {
     // throwing, so the state has to be read back off the list rather than
     // returned.
     bool ok = true;
+    time_utils::time_point t0 = time_utils::now();
     try {
         rl.execute();
         rl.wait();
@@ -497,6 +498,7 @@ bool linear_decoding_layer::probe_runlist(buffer<bf16>& input, int n) {
         header_print("error", "  runlist threw: " << e.what());
         ok = false;
     }
+    if (ms) *ms = time_utils::duration_us(t0, time_utils::now()).first / 1000.0;
     this->hidden_states_buffer.sync_from_device();
     return ok;
 }

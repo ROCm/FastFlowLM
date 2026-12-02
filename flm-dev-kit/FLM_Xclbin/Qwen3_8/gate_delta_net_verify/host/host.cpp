@@ -544,6 +544,19 @@ void run_layer_test(const test_env& env, const std::string& ref_path) {
             break;
         }
 
+    // FLM_PROBE_RL=n: the same pass n times on one runlist (no host wait between
+    // runs), against the single dispatches above. The gap per run is what the
+    // host round trip costs; what is left is the array's own fill and drain.
+    if (const char* rl = getenv("FLM_PROBE_RL")) {
+        const int n = atoi(rl);
+        for (int k = 0; k < 3; k++) {
+            double ms = 0;
+            if (!npu_layer.probe_runlist(input, n, &ms)) break;
+            header_print("info", "runlist of " + std::to_string(n) + ": " + std::to_string(ms) +
+                                     " ms, " + std::to_string(ms / n) + " ms per run");
+        }
+    }
+
     // ---- can the state replay hide inside the dispatch? --------------------
     // The replay reads only layer i's arena and S_0, and a dispatch does not
     // touch host memory until it writes back, so in principle the whole thing
