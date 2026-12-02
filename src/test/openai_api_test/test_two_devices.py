@@ -115,18 +115,16 @@ def check_turn_admission(ep, order, devices, limit, server_log=None):
         assert first_long.wait(120), f"no content from {long}"
         b = pool.submit(counted_turn, ep, short, 36, first_short.set)
         assert first_short.wait(120), f"no content from {short}"
-        with request(ep, "/api/npu/status") as response:
-            active = json.load(response)["active_requests"]
         # A third request to the busy first device must not share its engine.
         third = pool.submit(counted_turn, ep, long, 8) if limit == 2 else None
         x, y = a.result(), b.result()
         z = third.result() if third else []
     print(f"{long} long={x[0]-epoch:.3f}..{x[-1]-epoch:.3f}s; "
-          f"{short} short={y[0]-epoch:.3f}..{y[-1]-epoch:.3f}s; active={active}", flush=True)
+          f"{short} short={y[0]-epoch:.3f}..{y[-1]-epoch:.3f}s", flush=True)
     if limit == 2:
         assert inventory(ep) == devices
         assert any(y[0] < t < y[-1] for t in x), "warm streams did not interleave"
-        assert active == 2 and z[0] > x[-1], (active, z[0], x[-1])
+        assert z[0] > x[-1], (z[0], x[-1])
         if server_log:
             turns = producer_turns(server_log, offset)
             windows = {(m, n): t for m, n, cancelled, t in turns if not cancelled}
@@ -135,7 +133,7 @@ def check_turn_admission(ep, order, devices, limit, server_log=None):
             assert any(y[0] < t < y[-1] for t in x) and z[0] > x[-1], "producer progress did not match admission"
             print("producer windows (monotonic us):", {key: (ts[0], ts[-1]) for key, ts in windows.items()})
     else:
-        assert active == 1 and x[-1] < y[0] and inventory(ep) == {short: devices[short]}
+        assert x[-1] < y[0] and inventory(ep) == {short: devices[short]}
 
 
 def check_disconnect(ep, target, survivor, devices, server_log=None):

@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 
 using namespace flm::http_guard;
 
@@ -149,6 +150,72 @@ void test_cancel_racing_device_release() {
         CHECK(switches <= 1 && followers == 1);
         CHECK(queue.status().active == 0 && queue.status().queued == 0);
     }
+}
+
+void test_dispatch_with_an_occupied_peer() {
+    using Queue = AcceleratorRequestCoordinator;
+    using Target = Queue::Target;
+    using Admission = Queue::Admission;
+    Queue queue([](Queue::Task task) { task(); });
+    int keys[7]{};
+    std::vector<int> started;
+    auto add = [&](int id, Target target) {
+        return queue.admit(&keys[id], [target] { return target; }, [&, id](Target, bool) { started.push_back(id); });
+    };
+    CHECK(add(0, Target::exclusive) == Admission::run_now);
+    CHECK(add(1, Target::npu) == Admission::queued);
+    CHECK(add(2, Target::gpu) == Admission::queued);
+    queue.complete(Target::exclusive);
+    CHECK((started == std::vector<int>{0, 1, 2}));
+    CHECK(queue.status().active == 2 && queue.status().queued == 0);
+
+    CHECK(add(3, Target::npu) == Admission::queued);
+    CHECK(add(4, Target::gpu) == Admission::queued);
+    queue.complete(Target::gpu);  // skip the still-blocked NPU waiter
+    CHECK((started == std::vector<int>{0, 1, 2, 4}));
+    CHECK(queue.status().active == 2 && queue.status().queued == 1);
+    queue.complete(Target::gpu);
+    queue.complete(Target::npu);
+
+    CHECK(add(5, Target::exclusive) == Admission::queued);
+    CHECK(add(6, Target::gpu) == Admission::queued);
+    CHECK(queue.status().active == 1 && queue.status().queued == 2);
+    queue.cancel(&keys[5]);  // the NPU is still running; the fence no longer blocks GPU
+    CHECK((started == std::vector<int>{0, 1, 2, 4, 3, 6}));
+    CHECK(queue.status().active == 2 && queue.status().queued == 0);
+    queue.complete(Target::gpu);
+    queue.complete(Target::npu);
+    CHECK(queue.status().active == 0 && queue.status().queued == 0);
+}
+
+void test_exclusive_queue_drains_once() {
+    using Queue = AcceleratorRequestCoordinator;
+    using Target = Queue::Target;
+    Queue::Task handoff;
+    Queue queue([&](Queue::Task task) { handoff = std::move(task); }, 3);
+    int keys[5]{};
+    std::vector<int> completed;
+    int idle_transitions = 0;
+    auto finish = [&](int id) {
+        completed.push_back(id);
+        queue.complete(Target::exclusive);
+        if (queue.status().active == 0) ++idle_transitions;
+    };
+    auto submit = [&](int id) {
+        return queue.admit(&keys[id], [] { return Target::exclusive; }, [&, id](Target, bool deferred) {
+            if (deferred) finish(id);
+        });
+    };
+    CHECK(submit(0) == Queue::Admission::run_now);
+    for (int id : {1, 2, 3}) CHECK(submit(id) == Queue::Admission::queued);
+    CHECK(submit(4) == Queue::Admission::queue_full);
+    finish(0);
+    while (handoff) {
+        auto next = std::exchange(handoff, {});
+        next();
+    }
+    CHECK((completed == std::vector<int>{0, 1, 2, 3}));
+    CHECK(idle_transitions == 1 && queue.status().active == 0 && queue.status().queued == 0);
 }
 
 void test_failed_lookup_falls_back_to_exclusive() {
@@ -480,6 +547,8 @@ int main() {
     test_device_queue();
     test_exclusive_fence_and_cancellation();
     test_cancel_racing_device_release();
+    test_dispatch_with_an_occupied_peer();
+    test_exclusive_queue_drains_once();
     test_failed_lookup_falls_back_to_exclusive();
     test_route_path();
     test_engine_routes_take_npu_queue();
