@@ -25,6 +25,7 @@
 #include <thread>
 #include <vector>
 #include <future>
+#include <optional>
 #include "http_guard.hpp"
 #include "error_model.hpp"
 #include <queue>
@@ -291,18 +292,23 @@ class HttpSession : public std::enable_shared_from_this<HttpSession> {
 public:
     HttpSession(tcp::socket socket, WebServer& server, bool admitted = true);
     ~HttpSession();
-    void start(bool cors);
+    void start();
     void write_streaming_response(const json& data, bool is_final);
     void abort_open_stream(flm::error_model::Protocol proto, const flm::error_model::ErrorValue& err);
     void close_connection();
     void write_response_from_callback();
     void set_cancellation_token(std::shared_ptr<CancellationToken> token);
     bool is_streaming() const noexcept { return is_streaming_.load(); }
-    bool stream_finished() const noexcept { return stream_finished_.load(); }
     bool try_begin_response() noexcept { return !is_streaming_.load() && !response_started_.exchange(true); }
     /// The current request failed after its reply began: close the connection once the reply ends.
-    void close_after_reply() noexcept {}
+    void close_after_reply() noexcept { keep_alive_.store(false); }
+    /// A queued handler returned: it no longer uses this request or its response.
+    void handler_returned();
 private:
+    void read_request();
+    /// On the strand: the reply is written, or the handler returned. After both, read on or close.
+    void request_part_done();
+    bool reusable(unsigned status) const;
     void read_body(bool cors);
     void drain_unread_request();
     void release_slot();
@@ -310,7 +316,8 @@ private:
     void arm_deadline(std::chrono::milliseconds timeout);
     void clear_deadline();
     void finish(bool failed);
-    void handle_request(bool cors);
+    /// \return true when the handler was queued and reports its own return (handler_returned)
+    bool handle_request(bool cors);
     void write_response(bool preflight = false);
     void prepare_response_headers(http::response_header<>& headers, bool preflight = false);
     bool write_stream_bytes(std::string bytes, bool last);
@@ -323,7 +330,8 @@ private:
     net::strand<net::any_io_executor> strand_;
     net::steady_timer deadline_;
     std::uint64_t operation_ = 0;
-    http::request_parser<http::string_body> parser_;
+    /// A fresh parser for every request; the buffer below keeps bytes of the next one.
+    std::optional<http::request_parser<http::string_body>> parser_{std::in_place};
     ///@brief buffer
     beast::flat_buffer buffer_;
     ///@brief request
@@ -343,4 +351,8 @@ private:
     std::shared_ptr<CancellationToken> cancellation_token_;
     ///@brief whether this session's slot in active_connections_ was already released
     std::atomic<bool> connection_released_{false};
+    /// Whether the current request may leave the connection open; only ever cleared while it runs.
+    std::atomic<bool> keep_alive_{false};
+    unsigned requests_ = 0;  // read on this connection; strand-only, stable while a handler runs
+    int pending_ = 0;        // the current request's reply and handler still running; strand-only
 };

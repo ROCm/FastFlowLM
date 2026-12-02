@@ -126,6 +126,33 @@ chat_finish chat_finish_from(stop_reason_t reason) {
     return chat_finish::FAILED;
 }
 
+namespace {
+/// \brief Passes a chat turn to its protocol's sink. A failed turn may still end its stream with an
+///        ordinary final event ([DONE], response.failed, an Anthropic error): its connection then
+///        closes instead of carrying another request.
+class failed_turn_closes final : public chat_sink {
+public:
+    failed_turn_closes(chat_sink& sink, const std::shared_ptr<CancellationToken>& token) : sink(sink), token(token) {}
+    void on_begin(const chat_turn_begin& begin) override { sink.on_begin(begin); }
+    void on_start(const chat_turn_start& start) override { sink.on_start(start); }
+    void on_delta(const chat_msg_delta& delta) override { sink.on_delta(delta); }
+    void on_end(const chat_turn_end& end) override {
+        if (end.finish == chat_finish::FAILED) close();
+        sink.on_end(end);
+    }
+    void on_error(const chat_error& error) override {
+        close();
+        sink.on_error(error);
+    }
+private:
+    void close() {
+        if (const auto session = token ? token->session.lock() : nullptr) session->close_after_reply();
+    }
+    chat_sink& sink;
+    std::shared_ptr<CancellationToken> token;
+};
+} // namespace
+
 json ModelErrorResponse(const ModelRequestError& error) {
     return openai_error_json(model_error(error));
 }
@@ -1800,10 +1827,11 @@ void RestHandler::handle_openai_responses(const json& request,
 ///@param sink receives the turn: its start, its deltas when streamed, its end, or an error
 ///@param cancellation_token set when the client goes away
 ///@param discard_failed_stream_tail leave buffered output unsent on a reported generation failure
-void RestHandler::run_chat_turn(const json& request, chat_sink& sink,
+void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
                                 std::shared_ptr<CancellationToken> cancellation_token,
                                 bool discard_failed_stream_tail, const std::string& effort_param,
                                 int thinking_budget, bool use_source_paths) {
+    failed_turn_closes sink(protocol_sink, cancellation_token);
     auto bad_request = [&sink](const std::string& message, const std::string& param = std::string()) {
         sink.on_error({400, "invalid_request_error", message, param, std::nullopt});
     };
@@ -2525,9 +2553,7 @@ void RestHandler::handle_openai_completion(const json& request,
 
         if (stream) {
             // Create a wrapper callback that passes the pre-formatted SSE string directly
-            bool stream_started = false;
-            auto openai_stream_callback = [&send_streaming_response, &stream_started](const std::string& data, bool is_final) {
-                stream_started = true;
+            auto openai_stream_callback = [&send_streaming_response](const std::string& data, bool is_final) {
                 json data_json = data;
                 send_streaming_response(data_json, is_final);
                 };
@@ -2536,21 +2562,8 @@ void RestHandler::handle_openai_completion(const json& request,
             const auto finalize = [&] {
                 ostream.finalize(finish_reason(), include_usage ? completion_usage() : json());
             };
-            // Once a chunk is out the headers are sent, so an error can only go
-            // out as one more event, and the stream still has to be ended or the
-            // client waits on it until its own timeout
-            auto send_stream_error = [&](const json& error_response) {
-                if (stream_started) {
-                    const auto ev = flm::error_model::extract_error(error_response);
-                    const std::string frame = ev
-                        ? flm::error_model::stream_error_frame(flm::error_model::Protocol::OpenAI, *ev)
-                        : "data: " + flm::error_model::dump_json(error_response) + "\n\n";
-                    send_streaming_response(json(frame), false);
-                    send_streaming_response(json("data: [DONE]\n\n"), true);
-                } else {
-                    send_response(error_response);
-                }
-                };
+            // Once a chunk is out the headers are sent: send_response then ends the stream with
+            // one error event and [DONE], and closes the connection after it.
             uniformed_input.prompt = prompt;
             try {
                 bool success = auto_chat_engine->insert(meta_info, uniformed_input, [&] { return cancellation_token && cancellation_token->cancelled(); });
@@ -2562,22 +2575,22 @@ void RestHandler::handle_openai_completion(const json& request,
                         auto_chat_engine->clear_context();
                         return;
                     }
-                    send_stream_error(PrefillFailedResponse(meta_info));
+                    send_response(PrefillFailedResponse(meta_info));
                     auto_chat_engine->clear_context();
                     return;
                 }
             } catch (const std::exception& e) {
-                send_stream_error(EngineExceptionResponse(e));
+                send_response(EngineExceptionResponse(e));
                 auto_chat_engine->clear_context();
                 return;
             }
             try {
                 generate(ostream);
             } catch (const ModelRequestError& error) {
-                send_stream_error(ModelErrorResponse(error));
+                send_response(ModelErrorResponse(error));
                 return;
             } catch (const std::exception& e) {
-                send_stream_error(EngineExceptionResponse(e));
+                send_response(EngineExceptionResponse(e));
                 auto_chat_engine->clear_context();
                 return;
             }
@@ -2585,7 +2598,7 @@ void RestHandler::handle_openai_completion(const json& request,
                 finalize();
             } catch (const std::exception& e) {
                 header_print("ERROR", std::string("Finishing the stream failed: ") + e.what());
-                send_stream_error(EngineExceptionResponse(e));
+                send_response(EngineExceptionResponse(e));
             }
             log_request_summary(meta_info, auto_chat_engine->get_current_context_length(), auto_chat_engine->get_max_length());
 

@@ -78,7 +78,7 @@ def normalized_scope_and_errors(api: Api) -> None:
 
 @case
 def cors_and_preflight_reuse(api: Api) -> None:
-    """Preflight closes the connection and the follow-up GET gets its own ID on a fresh socket."""
+    """The follow-up GET reuses the preflight's connection and gets its own ID and CORS headers."""
     mode = cors_mode(api)
     log = os.getenv('FLM_TEST_SERVER_LOG')
     offset = log_size(log) if log else 0
@@ -89,8 +89,9 @@ def cors_and_preflight_reuse(api: Api) -> None:
         first_sock = conn.sock
         first = conn.getresponse()
         first_id = response_id(first.headers)
-        expect((first.getheader('Connection') or '').lower() == 'close',
-               'preflight did not send Connection: close')
+        # Without CORS the preflight is an unmatched 404, which closes the connection.
+        expect(((first.getheader('Connection') or '').lower() == 'close') == (mode == 'off'),
+               'preflight Connection header does not match the CORS mode')
         first.read()
         if mode == 'off':
             expect(not any(k.lower().startswith('access-control-') for k in first.headers), 'CORS off changed')
@@ -98,10 +99,8 @@ def cors_and_preflight_reuse(api: Api) -> None:
             expect(first.status == 200 and first.getheader('Access-Control-Allow-Headers') == 'x-example',
                    'preflight permissions changed')
             expect('x-request-id' not in exposed(first.headers), 'expose the ID only on actual responses')
-        expect(conn.sock is None, 'HTTPConnection did not close the socket after preflight Connection: close')
         conn.request('GET', '/v1/models', headers=origin)
-        expect(conn.sock is not None and conn.sock is not first_sock,
-               'follow-up GET did not use a new TCP connection')
+        expect((conn.sock is first_sock) == (mode != 'off'), 'follow-up GET did not reuse the preflight connection')
         second = conn.getresponse()
         second_id = response_id(second.headers)
         expect(second.status == 200 and second_id != first_id, 'GET did not get its own ID')

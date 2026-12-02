@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import socket
 import time
 import urllib.parse
@@ -30,6 +31,7 @@ from typing import Any
 import flm_api
 from flm_api import Api, case, expect
 from fixtures import user
+from test_http_safety import cors_mode
 
 LIMIT = 10  # the default --socket
 DROPS = LIMIT + 2  # more than the limit, so a leak per drop cannot go unnoticed
@@ -129,31 +131,68 @@ def expect_exact_limit(api: Api) -> None:
 
 
 @case
-def responses_advertise_and_enforce_close(api: Api) -> None:
-    """HTTP/1.1 responses tell the client's pool to open a fresh connection."""
+def connections_are_reused_up_to_the_cap(api: Api) -> None:
+    """Fully read replies keep one TCP connection for --max-requests-per-connection requests.
+
+    FLM_TEST_MAX_REQUESTS names the server's value (default 100); 1 checks close-only mode.
+    """
+    cap = int(os.environ.get("FLM_TEST_MAX_REQUESTS", "100"))
     host, port = address(api)
     client = http.client.HTTPConnection(host, port, timeout=api.timeout)
-    body = json.dumps(api.body(user("Say hi."), max_tokens=4, stream=True))
+    stream = json.dumps(api.body(user("Say hi."), max_tokens=4, stream=True))
+    plain = json.dumps(api.body(user("Say hi."), max_tokens=4))
+    exchanges = [("GET", "/v1/models", None), ("POST", "/v1/chat/completions", stream),
+                 ("POST", "/v1/chat/completions", plain)]
+    if cors_mode(api) != "off":  # without CORS, OPTIONS is a 404 and closes
+        exchanges.insert(1, ("OPTIONS", "/v1/models", None))
+    exchanges += [("GET", "/v1/models", None)] * max(0, cap + 1 - len(exchanges))
+    sockets: list[tuple[str, int]] = []
     try:
-        for method, path, payload in (("GET", "/v1/models", None), ("OPTIONS", "/v1/models", None),
-                                      ("POST", "/v1/chat/completions", body), ("GET", "/v1/models", None)):
+        for n, (method, path, payload) in enumerate(exchanges, 1):
             headers = {"Content-Type": "application/json"}
             if method == "OPTIONS":
                 headers.update({"Origin": "http://localhost", "Access-Control-Request-Method": "GET"})
             client.request(method, path, body=payload, headers=headers)
+            sockets.append(client.sock.getsockname())
             # HTTPConnection drops its reference as soon as it sees Connection: close.
             # Retain a file handle to check that the peer actually sends EOF after the body.
             with client.sock.makefile("rb", buffering=0) as raw, client.getresponse() as reply:
-                # Preflight is handled only when CORS is enabled; otherwise there is no OPTIONS route.
-                expected = 404 if method == "OPTIONS" and not reply.getheader("Access-Control-Allow-Methods") else 200
-                expect(reply.status == expected, f"{method} {path}: {reply.status}, expected {expected}")
-                expect(reply.getheader("Connection") == "close", f"{method} {path}: missing Connection: close")
+                expect(reply.status == 200, f"request {n} {method} {path}: {reply.status}")
                 data = reply.read()
-                if payload:
+                if payload == stream:
                     expect(b"data: [DONE]" in data, "incomplete SSE stream")
-                expect(raw.read(1) == b"", f"{method} {path}: expected EOF")
+                last = n % cap == 0
+                expect((reply.getheader("Connection") == "close") == last,
+                       f"request {n} {method} {path}: Connection {reply.getheader('Connection')!r}, cap {cap}")
+                if last:
+                    expect(raw.read(1) == b"", f"request {n}: expected EOF after Connection: close")
+        # Request n travels on connection (n - 1) // cap, and every connection is a new one.
+        groups = [sockets[i:i + cap] for i in range(0, len(sockets), cap)]
+        expect(all(len(set(g)) == 1 for g in groups) and len({g[0] for g in groups}) == len(groups),
+               f"{len(sockets)} requests used {len(set(sockets))} connections with cap {cap}")
     finally:
         client.close()
+
+
+@case
+def closed_requests_and_errors_end_the_connection(api: Api) -> None:
+    """Connection: close, HTTP/1.0 and an error reply each end the connection after the reply."""
+    host, port = address(api)
+    for request, status in ((b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", 200),
+                            (b"GET /v1/models HTTP/1.0\r\nHost: localhost\r\n\r\n", 200),
+                            (b"GET /v1/missing HTTP/1.1\r\nHost: localhost\r\n\r\n", 404)):
+        with socket.create_connection((host, port), timeout=api.timeout) as sock:
+            # A second request on the same socket must not be answered.
+            sock.sendall(request + b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            sock.settimeout(3.0)  # well under the 5 s header deadline: the server closes, not its timer
+            data = b""
+            try:
+                while chunk := sock.recv(65536):
+                    data += chunk
+            except ConnectionResetError:
+                pass  # unread pipelined bytes may turn the close into a reset
+            expect(data.count(b"HTTP/1.") == 1, f"{request.splitlines()[0]!r}: {data.count(b'HTTP/1.')} replies")
+            expect(data[9:12] == b"%d" % status, f"{request.splitlines()[0]!r}: {data[:40]!r}")
 
 
 @case

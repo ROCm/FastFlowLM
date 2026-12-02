@@ -240,8 +240,8 @@ void HttpSession::release_slot() {
 }
 
 ///@brief start
-void HttpSession::start(bool cors) {
-    net::dispatch(strand_, [self = shared_from_this(), cors] {
+void HttpSession::start() {
+    net::dispatch(strand_, [self = shared_from_this()] {
         if (self->connection_released_.load()) return;
         if (!self->owns_slot_) {
             apply_error_response(self->res_, flm::error_model::Protocol::OpenAI, {503, "service_unavailable_error",
@@ -250,18 +250,55 @@ void HttpSession::start(bool cors) {
             self->write_response();
             return;
         }
-        self->parser_.body_limit(self->server_.get_max_body_size_bytes());
-        self->arm_deadline(self->server_.idle_timeout_);
-        http::async_read_header(self->socket_, self->buffer_, self->parser_,
-            net::bind_executor(self->strand_, [self, cors](beast::error_code ec, size_t) {
-                self->clear_deadline();
-                if (ec || self->parser_.is_done()) self->on_read(ec, cors);
-                else self->read_body(cors);
-            }));
+        self->read_request();
     });
 }
 
+// On the strand, when nothing else uses the previous request: its reply is written and its
+// handler returned. Retire that request's disconnect watcher (the only pending socket operation)
+// and start the next request's absolute header deadline.
+void HttpSession::read_request() {
+    beast::error_code ignored;
+    socket_.cancel(ignored);
+    cancellation_token_.reset();
+    is_streaming_.store(false);
+    stream_finished_.store(false);
+    response_started_.store(false);
+    keep_alive_.store(true);
+    res_ = {};
+    parser_.emplace();
+    parser_->body_limit(server_.get_max_body_size_bytes());
+    arm_deadline(server_.idle_timeout_);
+    http::async_read_header(socket_, buffer_, *parser_,
+        net::bind_executor(strand_, [self = shared_from_this()](beast::error_code ec, size_t) {
+            self->clear_deadline();
+            if (ec || self->parser_->is_done()) self->on_read(ec, self->server_.cors);
+            else self->read_body(self->server_.cors);
+        }));
+}
+
+void HttpSession::handler_returned() {
+    net::dispatch(strand_, [self = shared_from_this()] { self->request_part_done(); });
+}
+
+void HttpSession::request_part_done() {
+    if (connection_released_.load() || --pending_ > 0) return;
+    if (keep_alive_.load() && server_.running && !(cancellation_token_ && cancellation_token_->cancelled())) {
+        read_request();
+    } else {
+        finish(false);
+    }
+}
+
+// A reply may leave the connection open for the next request: a complete HTTP/1.1 request that
+// did not ask to close (status < 400 implies it was read whole), below the per-connection cap.
+bool HttpSession::reusable(unsigned status) const {
+    return status < 400 && req_.version() == 11 && req_.keep_alive() &&
+           requests_ < server_.max_requests_per_connection_;
+}
+
 void HttpSession::abort_open_stream(flm::error_model::Protocol proto, const flm::error_model::ErrorValue& err) {
+    close_after_reply();  // even when the stream already ended: the handler failed after its reply
     if (stream_finished_.load()) {
         return;
     }
@@ -307,13 +344,13 @@ void HttpSession::finish(bool failed) {
 
 void HttpSession::read_body(bool cors) {
     if (connection_released_.load()) return;
-    parser_.eager(true);
+    parser_->eager(true);
     beast::error_code ec;
     if (buffer_.size()) {
-        buffer_.consume(parser_.put(buffer_.data(), ec));
+        buffer_.consume(parser_->put(buffer_.data(), ec));
         if (ec == http::error::need_more) ec.clear();
     }
-    if (ec || parser_.is_done()) { on_read(ec, cors); return; }
+    if (ec || parser_->is_done()) { on_read(ec, cors); return; }
     arm_deadline(server_.read_timeout_);
     socket_.async_read_some(buffer_.prepare(8192), net::bind_executor(strand_,
         [self = shared_from_this(), cors](beast::error_code error, size_t bytes) {
@@ -327,7 +364,7 @@ void HttpSession::on_read(beast::error_code ec, bool cors) {
     clear_deadline();
     if (connection_released_.load()) return;
     if (ec && ec != http::error::body_limit) { finish(true); return; }
-    req_ = parser_.release();
+    req_ = parser_->release();
     if (ec == http::error::body_limit) {
         std::string().swap(req_.body()); // do not retain a partial upload while draining the socket
         res_.version(11);
@@ -338,12 +375,17 @@ void HttpSession::on_read(beast::error_code ec, bool cors) {
         return;
     }
     std::lock_guard lock(server_.sessions_mutex_);
-    if (server_.running) net::post(*server_.workers_, [self = shared_from_this(), cors] { self->handle_request(cors); });
+    if (!server_.running) return;
+    ++requests_;
+    pending_ = 2;  // the reply and the handler: the next request waits for both
+    net::post(*server_.workers_, [self = shared_from_this(), cors] {
+        if (!self->handle_request(cors)) self->handler_returned();
+    });
 }
 
 ///@brief handle request
 
-void HttpSession::handle_request(bool cors) {
+bool HttpSession::handle_request(bool cors) {
     // --- Origin and Host checks, before anything else (preflight included) ---
     // A web page may send "simple" requests here without a preflight, and they have effects
     // (/api/pull, /api/cancel, model switches) even when the page cannot read the reply. A page
@@ -367,7 +409,7 @@ void HttpSession::handle_request(bool cors) {
             res_.version(req_.version());
             apply_error_response(res_, proto, flm::error_model::ErrorValue{403, "invalid_request_error", message});
             write_response();
-            return;
+            return false;
         }
     }
 
@@ -381,7 +423,7 @@ void HttpSession::handle_request(bool cors) {
 
         res_.prepare_payload();
         write_response(true);
-        return;
+        return false;
     }
     // --- END: Preflight (OPTIONS) request handling ---
 
@@ -426,6 +468,7 @@ void HttpSession::handle_request(bool cors) {
     if (!deferred && !is_streaming_.load()) {
         write_response();
     }
+    return deferred;
 }
 
 // Called only by a final header writer, after a handler may have replaced the staged response.
@@ -481,11 +524,18 @@ void HttpSession::write_response(bool preflight) {
             // Over the socket limit we have not read the Origin.
             self->res_.set(http::field::access_control_allow_origin, "*");
         }
-        self->res_.keep_alive(false);
+        // A reply without Content-Length would end at EOF.
+        if (!self->res_.has_content_length() || !self->reusable(self->res_.result_int())) self->close_after_reply();
+        self->res_.keep_alive(self->keep_alive_.load());
         self->arm_deadline(self->server_.write_timeout_);
         http::async_write(self->socket_, self->res_, net::bind_executor(self->strand_,
             [self](beast::error_code ec, size_t) {
-                if (ec || self->connection_released_.load() || self->parser_.is_done()) {
+                if (!ec && !self->connection_released_.load() && self->keep_alive_.load()) {
+                    self->clear_deadline();
+                    self->request_part_done();
+                    return;
+                }
+                if (ec || self->connection_released_.load() || self->parser_->is_done()) {
                     self->finish(!!ec);
                     return;
                 }
@@ -574,7 +624,8 @@ void HttpSession::write_streaming_response(const json& data, bool is_final) {
         http::response<http::empty_body> head{http::status::ok, 11};
         head.set(http::field::content_type, "text/event-stream");
         head.set(http::field::cache_control, "no-cache");
-        head.set(http::field::connection, "close");
+        if (!reusable(200)) close_after_reply();
+        head.keep_alive(keep_alive_.load());
         head.chunked(true);
         prepare_response_headers(head);
         std::ostringstream head_bytes;
@@ -608,8 +659,15 @@ bool HttpSession::write_stream_bytes(std::string bytes, bool last) {
         net::async_write(self->socket_, net::buffer(bytes), net::bind_executor(self->strand_,
             [self, result = std::move(result), last](beast::error_code ec, size_t) mutable {
                 bool ok = !ec && !self->connection_released_.load();
-                if (!ok || last) self->finish(!ok);
-                else self->clear_deadline();
+                if (ok && last && self->keep_alive_.load()) {
+                    self->stream_finished_.store(true);  // before the producer may write again
+                    self->clear_deadline();
+                    self->request_part_done();
+                } else if (!ok || last) {
+                    self->finish(!ok);
+                } else {
+                    self->clear_deadline();
+                }
                 result.set_value(ok);
             }));
     });
@@ -741,7 +799,7 @@ void WebServer::do_accept() {
                     std::lock_guard lock(sessions_mutex_);
                     sessions_.emplace(session.get(), session);
                 }
-                session->start(cors);
+                session->start();
             }
             if (running) {
                 do_accept();
@@ -834,6 +892,10 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
         AcceleratorRequestCompletionGuard completion([this, needs_npu] {
             if (needs_npu) process_next_npu_request();
         });
+        // Declared after `completion`, so it runs first: the connection does not wait for the handoff.
+        AcceleratorRequestCompletionGuard returned([session, is_deferred] {
+            if (is_deferred) session->handler_returned();
+        });
         if (!running) return;
 
         // Parse JSON request body
@@ -875,11 +937,10 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
         // catch is_deferred
         auto send_response = [res_ptr, session, route_proto, is_deferred, cancellation_token](const json& response_data) {
             if (session && session->is_streaming()) {
-                if (!session->stream_finished()) {
-                    const auto err = flm::error_model::extract_error(response_data)
-                        .value_or(flm::error_model::ErrorValue{500, "server_error", "Internal server error"});
-                    session->abort_open_stream(route_proto, err);
-                }
+                // An error reported after the stream ended still ends the connection.
+                const auto err = flm::error_model::extract_error(response_data)
+                    .value_or(flm::error_model::ErrorValue{500, "server_error", "Internal server error"});
+                session->abort_open_stream(route_proto, err);
                 return;
             }
             // Prepare the payload before claiming the session response slot so a throw here
