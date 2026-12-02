@@ -69,6 +69,7 @@ V8 = re.compile(r"v8 time: begin ([\d.]+) .*?apps ([\d.]+) \(device ([\d.]+), bu
                 r"sync ([\d.]+), ctrl ([\d.]+), post ([\d.]+), (\d+) runs\) lmh8 ([\d.]+) .*?taps ([\d.]+) total ([\d.]+) ms")
 V8H = re.compile(r"v8 host share: route ([\d.]+) host ([\d.]+) merge ([\d.]+) ms .*?per visit nu ([\d.]+) npu rounds "
                  r"([\d.]+) host experts ([\d.]+)")
+RUN = re.compile(r"\[([A-Z|]+): (\d+) x ([\d.]+) = [\d.]+%\]")
 
 
 def sh(cmd, timeout=60):
@@ -165,6 +166,13 @@ def v8_split(txt):
         out.update({k: med(i, hrows) for i, k in enumerate(["route", "host", "merge", "nu", "npu_rounds", "host_experts"])})
     runs = re.findall(r"v8 runs:(.*)", txt)
     out["runs_last"] = runs[-1].strip() if runs else ""
+    # per run kind: median runs per verify and median ms per run
+    by = {}
+    for line in runs[3:]:
+        for kind, n, t in RUN.findall(line):
+            by.setdefault(kind, []).append((int(n), float(t)))
+    out["kinds"] = {k: [statistics.median(n for n, _ in v), round(statistics.median(t for _, t in v), 3)]
+                    for k, v in by.items()}
     return out
 
 
@@ -206,10 +214,16 @@ def table(R):
                 md.append(f"| {s['env'].get('OMP_NUM_THREADS', 'default')} | {c} | {r['tps']:.2f} | {r['al']} | "
                           f"{r.get('cycle_ms')} | {v.get('total')} | {v.get('apps')} | {v.get('device')} | {v.get('lmh8')} | "
                           f"{v.get('host')} | {v.get('route')} | {v.get('host_experts')} | {v.get('n')} |")
-        for s in v8:
-            for c, rr in s["cases"].items():
-                v = rr[-1].get("v8") or {}
-                md.append(f"\n`{s['env'].get('OMP_NUM_THREADS', 'default')} {c} v8 runs:{v.get('runs_last', '')}`")
+        kinds = sorted({k for s in v8 for rr in s["cases"].values() for k in ((rr[-1].get("v8") or {}).get("kinds") or {})})
+        if kinds:
+            md += ["", "Per run kind (median runs per verify x median ms per run = ms per verify)", "",
+                   "| arm | case | prompt tok | " + " | ".join(k.replace("|", "+") for k in kinds) + " |", "|---|---|--:|" + "--:|" * len(kinds)]
+            for s in v8:
+                for c, rr in s["cases"].items():
+                    kv = (rr[-1].get("v8") or {}).get("kinds") or {}
+                    cell = lambda k: f"{kv[k][0]:g} x {kv[k][1]:.3f} = {kv[k][0] * kv[k][1]:.1f}" if k in kv else ""  # noqa: E731
+                    md.append(f"| {s['env'].get('OMP_NUM_THREADS', 'default')} | {c} | {rr[-1]['prompt']} | "
+                              + " | ".join(cell(k) for k in kinds) + " |")
     return "\n".join(md)
 
 

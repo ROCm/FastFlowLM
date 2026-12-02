@@ -2,7 +2,7 @@
 # Portions of this file consist of AI-generated content.
 
 # inkling-2-dflash2:mini decode speed on Strix Point (FLM#1176: HX 370 reported 0.91-0.93x, Strix Halo has 1.09-2.7x).
-# Branch perf/inkling-2-dflash2-strix only, never merged. Push to the branch to run.
+# Branch perf/inkling-2-dflash2-profile only, never merged. Push to the branch to run.
 #
 # The runners carry no CPU label, so the workflow fans out JOBS jobs on the Linux NPU sweep runners and each one checks
 # its CPU: on a WANT class (point = Ryzen AI 9 HX 370/375/365, halo = Ryzen AI MAX 385/390/395) and a runner name
@@ -10,28 +10,28 @@
 # on the same machine one after another measure it twice (a repeatability check). The package is the Linux portable
 # of main's latest green Build and Test run unless PKG_RUN names one. The report job merges every machine's summary.
 
-name: inkling-2-dflash2 Strix perf (temporary)
+name: inkling-2-dflash2 verify profile (temporary)
 
 on:
   push:
-    branches: [perf/inkling-2-dflash2-strix]
+    branches: [perf/inkling-2-dflash2-profile]
 
 permissions:
   contents: read
 
 concurrency:
-  group: inkling2-dflash2-strix-perf
+  group: inkling2-dflash2-profile
   cancel-in-progress: false
 
 env:
-  PKG_RUN: ""                                   # Build and Test run id; "" = main's latest successful run
+  PKG_RUN: "46852280929"                        # Build and Test run id (the 46932826387 baseline's); "" = main's latest
   PKG_ARTIFACT: models-from-source-portable     # the Linux XRT portable package of that run
-  WANT: point,halo                              # CPU classes that run the bench (point, halo, krackan, other)
-  RUNNERS: ""                                   # extended regex on the runner name; "" = any
+  WANT: point                                   # CPU classes that run the bench (point, halo, krackan, other)
+  RUNNERS: "^xconucstr261$"                     # extended regex on the runner name; "" = any
   JOBS: "11"                                    # jobs fanned out over the sweep runners (11 Linux ones, 2026-12)
-  CASES: code0,code1,math0,math3,chat0,chat1,json0,prose,doc4k,doc8k,doc21k
-  V8_CASES: chat1,code0                         # INKLING2_V8_TIME sessions (per-verify split)
-  OMP_ARMS: default,8,24                        # OMP_NUM_THREADS per v8 session ("default" = one per core)
+  CASES: ""                                     # plain vs dflash2 table: none, the 46932826387 baseline has it
+  V8_CASES: chat1,prose,doc4k,doc8k,doc21k      # INKLING2_V8_TIME sessions: the verify split against context length
+  OMP_ARMS: default                             # OMP_NUM_THREADS per v8 session ("default" = one per core)
   REPS: "1"
 
 jobs:
