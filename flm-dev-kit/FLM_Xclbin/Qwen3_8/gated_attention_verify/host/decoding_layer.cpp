@@ -7,7 +7,9 @@
 #include <sstream>
 
 void decoding_layer::_load_rtp_addresses() {
-    const std::string path = "build/QWEN3_8_27B/xclbins/rtp_addresses.txt";
+    // Next to the model's layer.xclbin, which is the build it describes.
+    std::string path = model_list::get_layer_xclbin_path(model_type);
+    path = path.substr(0, path.rfind('/') + 1) + "rtp_addresses.txt";
     std::ifstream f(path);
     if (!f) {
         header_print("error", "cannot open " << path

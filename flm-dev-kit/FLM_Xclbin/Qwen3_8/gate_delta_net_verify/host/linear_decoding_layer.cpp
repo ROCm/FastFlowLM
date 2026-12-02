@@ -404,7 +404,7 @@ bool linear_decoding_layer::probe_pass(buffer<bf16>& input, const std::string& l
                                               rms_weights_buffer, aux_w_buffer, kv_cache);
     run.start();
     ert_cmd_state state = run.wait();
-    const double ms = time_utils::duration_ms(t0, time_utils::now()).first;
+    const double ms = (time_utils::duration_us(t0, time_utils::now()).first / 1000.0);
 
     this->hidden_states_buffer.sync_from_device();
     this->kv_cache.sync_from_device();
@@ -471,7 +471,7 @@ bool linear_decoding_layer::probe_prefix(buffer<bf16>& input, int stages) {
                                               rms_weights_buffer, aux_w_buffer, kv_cache);
     run.start();
     ert_cmd_state state = run.wait();
-    const double ms = time_utils::duration_ms(t0, time_utils::now()).first;
+    const double ms = (time_utils::duration_us(t0, time_utils::now()).first / 1000.0);
     header_print("info", "prefix " << stages << ": ert state " << (int)state << ", "
                                    << ms << " ms");
     return state == ERT_CMD_STATE_COMPLETED;
@@ -1004,7 +1004,9 @@ void linear_decoding_layer::_send_arena_to_delta(npu_sequence* seq){
 /// the router keeps the two apart; see rms_pkt_id in iron/constants.py.
 void linear_decoding_layer::_receive_layer_out(npu_sequence* seq){
     static_assert(L_TOKENS < 64, "iter_size is 6 bits");
-    assert(D % 1024 == 0);
+    // 5120 = 5 x 1024 (27B), 2560 = 5 x 512 (4B).
+    const uint32_t split = (D % 1024 == 0) ? 1024 : 512;
+    assert(D % split == 0);
     seq->npu_dma_memcpy_nd(
         sizeof(bf16),
         x_arg_id,
@@ -1013,8 +1015,8 @@ void linear_decoding_layer::_receive_layer_out(npu_sequence* seq){
         bd_9,
         it_channel_1,
         {0, 0, 0, (uint32_t)layer_out_offset},
-        {(uint32_t)L_TOKENS, 1, (uint32_t)(D / 1024), 1024},
-        {(uint32_t)D, 0, 1024, 1},
+        {(uint32_t)L_TOKENS, 1, (uint32_t)D / split, split},
+        {(uint32_t)D, 0, split, 1},
         -1, 0, true
     );
 }

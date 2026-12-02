@@ -504,7 +504,7 @@ void run_layer_test(const test_env& env, const std::string& ref_path) {
     buffer<bf16> npu_layer_out_buffer = npu_layer(input);
 
     time_utils::time_point end = time_utils::now();
-    const double pass_ms = time_utils::duration_ms(start, end).first;
+    const double pass_ms = (time_utils::duration_us(start, end).first / 1000.0);
     header_print("info", "Latency: " + std::to_string(pass_ms) + " ms for " +
                              std::to_string(L) + " rows");
 
@@ -555,7 +555,7 @@ void run_layer_test(const test_env& env, const std::string& ref_path) {
         time_utils::time_point r0 = time_utils::now();
         for (int r = 0; r < 20; r++) npu_layer.get_all_S_at(L, S_replay);
         time_utils::time_point r1 = time_utils::now();
-        const double replay_ms = time_utils::duration_ms(r0, r1).first / 20.0;
+        const double replay_ms = (time_utils::duration_us(r0, r1).first / 1000.0) / 20.0;
 
         // Attribution: the replay reads its inputs out of XRT BOs, which are
         // mapped for the device rather than the CPU. get_all_S_at() stages them
@@ -565,7 +565,7 @@ void run_layer_test(const test_env& env, const std::string& ref_path) {
         time_utils::time_point c0 = time_utils::now();
         for (int r = 0; r < 20; r++) npu_layer.sync_state_in();
         time_utils::time_point c1 = time_utils::now();
-        const double sync_ms = time_utils::duration_ms(c0, c1).first / 20.0;
+        const double sync_ms = (time_utils::duration_us(c0, c1).first / 1000.0) / 20.0;
 
         header_print("info", "state replay, all " + std::to_string(NV) + " heads: " +
                                  std::to_string(replay_ms) + " ms (BO sync " +
@@ -754,8 +754,11 @@ int main(int argc, char** argv) {
     // Leave `embed` empty in that case; check_embeddings() skips itself and the
     // test takes its inputs from the reference dump either way.
     buffer<bf16> embed;
+    // Qwen3.5-4B ties the table to lm_head and ships only lm_head.weight.
     const std::string embed_dtype =
-        q4nx_model->get_tensor_metadata("model.embed_tokens.weight").dtype;
+        q4nx_model->has_tensor("model.embed_tokens.weight")
+            ? q4nx_model->get_tensor_metadata("model.embed_tokens.weight").dtype
+            : std::string("absent");
     if (embed_dtype == "BF16" || embed_dtype == "F16") {
         q4nx_model->load_weights(embed, "model.embed_tokens.weight");
         header_print("info", "Embedding weights:");
