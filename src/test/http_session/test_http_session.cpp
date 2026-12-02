@@ -767,11 +767,98 @@ void route_header_isolation() {
     server.stop();
 }
 
+// SOL-04: A slow optional d3 decision turn runs on turn_workers_ (while holding the exclusive
+// decision lease) so general workers_ remain free to answer /health immediately.
+void async_decision_does_not_block_control() {
+    WebServer server("127.0.0.1", 0, true);
+    server.set_io_threads(2);
+    server.set_idle_timeout(2s);
+    server.set_read_timeout(2s);
+    server.set_write_timeout(2s);
+    server.set_chat_classifier([](const json&) { return AcceleratorRequestCoordinator::Target::npu; });
+    server.register_handler("GET", "/health", [](const auto&, auto reply, auto, auto, auto) {
+        reply(json{{"status", "ok"}});
+    });
+    std::atomic<bool> decision_entered{false};
+    std::atomic<bool> release_decision{false};
+    server.set_chat_prepare([&](WebServer::ChatRequestState& chat, const std::shared_ptr<CancellationToken>& token,
+                                std::function<void(std::optional<json>, bool)> done) {
+        if (chat.body.value("model", "") != "auto") {
+            done(std::nullopt, false);
+            return false;
+        }
+        require(server.try_acquire_decision_turn(), "expected idle exclusive decision lease");
+        AcceleratorRequestCompletionGuard acquire_guard([&] { server.release_decision_turn(); });
+        auto lease_guard = std::make_shared<AcceleratorRequestCompletionGuard>(std::move(acquire_guard));
+        auto done_sp = std::make_shared<decltype(done)>(std::move(done));
+        const bool posted = server.post_turn_work([&chat, &decision_entered, &release_decision, token, lease_guard, done_sp] {
+            if (token && token->cancelled()) {
+                lease_guard->complete();
+                (*done_sp)(std::nullopt, true);
+                return;
+            }
+            decision_entered.store(true);
+            while (!release_decision.load()) std::this_thread::sleep_for(5ms);
+            lease_guard->complete();
+            chat.body["model"] = "npu";
+            chat.auto_routed = true;
+            chat.routed_rule = "hard-largest";
+            (*done_sp)(std::nullopt, true);
+        });
+        require(posted, "post_turn_work failed");
+        return true;
+    });
+    server.register_handler("POST", "/v1/chat/completions", [](const auto&, auto reply, auto, auto session, auto) {
+        if (session->chat_request.auto_routed) session->set_route_header(session->chat_request.routed_rule);
+        reply(json{{"model", session->chat_request.body.at("model")}});
+    });
+    server.start();
+    net::io_context io;
+    auto chat_peer = connect(io, server);
+    const std::string body = json{{"model", "auto"}}.dump();
+    send(chat_peer, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+                    std::to_string(body.size()) + "\r\n\r\n" + body);
+    const auto wait_start = std::chrono::steady_clock::now();
+    while (!decision_entered.load()) {
+        require(std::chrono::steady_clock::now() - wait_start < 2s, "async decision never started on turn_workers_");
+        std::this_thread::sleep_for(2ms);
+    }
+    // While the decision turn is held on turn_workers_, /health must still reply immediately.
+    auto health_peer = connect(io, server);
+    send(health_peer, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    auto health_reply = response(health_peer, 200);
+    require(health_reply.body().find("\"ok\"") != std::string::npos, "health failed during async decision");
+
+    release_decision.store(true);
+    beast::flat_buffer buffer;
+    auto chat_reply = kept(chat_peer, buffer, 200);
+    require(chat_reply["x-flm-route"] == "hard-largest", "async routed chat missing x-flm-route");
+    const std::string named = json{{"model", "npu"}}.dump();
+    send(chat_peer, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+                    std::to_string(named.size()) + "\r\n\r\n" + named);
+    const auto named_reply = kept(chat_peer, buffer, 200);
+    require(named_reply.count("x-flm-route") == 0 && named_reply["x-request-id"] != chat_reply["x-request-id"],
+            "named request inherited state from the async routed request");
+    server.stop();
+
+    // After stop(), post_turn_work must return false and an owning guard must release cleanly.
+    require(server.try_acquire_decision_turn(), "expected free lease after stop");
+    {
+        AcceleratorRequestCompletionGuard guard([&] { server.release_decision_turn(); });
+        bool ran = false;
+        require(!server.post_turn_work([&] { ran = true; }), "post_turn_work succeeded after stop");
+        require(!ran, "post_turn_work ran task after stop");
+    }
+    require(server.try_acquire_decision_turn(), "lease leaked on failed post_turn_work");
+    server.release_decision_turn();
+}
+
 int main() {
     int failures = 0;
     for (const auto& [name, test] : std::initializer_list<std::pair<const char*, void (*)()>>{
              {"reuse_one_socket", reuse_one_socket},
              {"route_header_isolation", route_header_isolation},
+             {"async_decision_does_not_block_control", async_decision_does_not_block_control},
              {"close_matrix", close_matrix},
              {"idle_between_requests", idle_between_requests},
              {"queued_handoff", queued_handoff},

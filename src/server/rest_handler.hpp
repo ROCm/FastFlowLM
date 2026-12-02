@@ -42,7 +42,7 @@ class chat_sink;
 ///@brief Stream callback type for sending streaming responses
 using StreamResponseCallback = std::function<void(const json&, bool)>; // data, is_final
 
-class RestHandler {
+class RestHandler : public std::enable_shared_from_this<RestHandler> {
 public:
     RestHandler(model_list& models, ModelDownloader& downloader, program_args_t& args,
                 flm_rt::device* npu_device);
@@ -111,6 +111,7 @@ public:
         std::function<AcceleratorRequestCoordinator::BusyState()> busy_state;
         std::function<bool()> try_acquire_decision_turn;
         std::function<void()> release_decision_turn;
+        std::function<bool(std::function<void()>)> post_decision_work;
     };
     void set_route_hooks(RouteHooks hooks) { route_hooks_ = std::move(hooks); }
     /// Validate --auto-model / --auto-models against the catalog; throws std::invalid_argument on error.
@@ -118,10 +119,11 @@ public:
                                                                const program_args_t& args,
                                                                int effective_ctx_length);
     /// Pre-admission auto-routing hook for POST /v1/chat/completions (only active for exact model "auto").
-    std::optional<json> prepare_auto_chat_route(json& body, bool& auto_routed, bool& preflighted,
-                                                std::string& routed_model, std::string& routed_rule,
-                                                std::string& effort_param,
-                                                const std::shared_ptr<CancellationToken>& cancellation_token);
+    /// Returns true if an optional d3 decision turn was posted asynchronously on turn_workers_.
+    bool prepare_auto_chat_route(json& body, bool& auto_routed, bool& preflighted,
+                                 std::string& routed_rule, std::string& effort_param,
+                                 const std::shared_ptr<CancellationToken>& cancellation_token,
+                                 std::function<void(std::optional<json>, bool)> done);
     /// POST /v1/route: side-effect-free routing preview (no chat lease, load, or generation).
     void handle_openai_route(const json& request, std::function<void(const json&)> send_response,
                              std::shared_ptr<CancellationToken> cancellation_token = nullptr);
@@ -183,12 +185,15 @@ private:
     };
     ChatModel* ensure_model_loaded(const std::string& model_tag,
                              const std::string& request_backend = "", std::string* refusal = nullptr,
-                             bool allow_pull = true, int* refusal_status = nullptr);
+                             bool allow_pull = true, int* refusal_status = nullptr,
+                             bool promote_default = true);
     std::string current_chat_tag() const;
     void evict_chat(std::size_t index);
     std::optional<json> generation_model_error(const std::string& model_tag);
     std::optional<json> chat_model_error(const std::string& model_tag);
     nlohmann::json build_auto_model_inventory_row();
+    void collect_device_state(flm::route::DeviceState& device_state,
+                              std::shared_ptr<DiagnosticFrontend>* diagnostic_out = nullptr);
     void collect_route_snapshot(const std::string& request_backend,
                                 std::vector<flm::route::Candidate>& candidates,
                                 flm::route::DeviceState& device_state,
@@ -202,9 +207,12 @@ private:
         long long decision_elapsed_ms = -1;
         std::string decision_fallback_reason;
     };
-    AutoRouteOutcome evaluate_auto_route(const json& request, const json& effective_tools,
-                                         const std::string& effort_param,
-                                         const std::shared_ptr<CancellationToken>& cancellation_token);
+    /// Evaluates auto routing; invokes `on_complete(outcome, is_async)` either synchronously
+    /// (returning false) or on turn_workers_ after an exclusive d3 turn (returning true).
+    bool evaluate_auto_route(const json& request, const json& effective_tools,
+                             const std::string& effort_param,
+                             const std::shared_ptr<CancellationToken>& cancellation_token,
+                             std::function<void(AutoRouteOutcome, bool)> on_complete);
     void ensure_asr_model_loaded(const std::string& model_tag);
     void ensure_embed_model_loaded(const std::string& model_tag);
     void ensure_decision_model_loaded(const std::string& model_tag);

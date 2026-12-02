@@ -879,6 +879,7 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
     const auto route_proto = flm::error_model::protocol_for_path(path);
     const bool needs_npu = requires_npu_access(std::string(req.method_string()), path);
     const bool is_chat = key == "POST /v1/chat/completions" && classify_chat_;
+    const bool is_route_preview = key == "POST /v1/route";
     std::exception_ptr chat_parse_error;
     if (is_chat && !req.body().empty()) {
         try {
@@ -891,20 +892,6 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
     auto cancellation_token = std::make_shared<CancellationToken>(session);
     session->set_cancellation_token(cancellation_token);
 
-    if (is_chat && prepare_chat_ && !chat_parse_error) {
-        if (auto early_error = prepare_chat_(session->chat_request, cancellation_token)) {
-            cancellation_token->complete();
-            const auto err = flm::error_model::extract_error(*early_error)
-                .value_or(flm::error_model::ErrorValue{400, "invalid_request_error", "Invalid chat routing request"});
-            apply_error_response(res, route_proto, err);
-            return false;
-        }
-        if (cancellation_token->cancelled()) {
-            session->close_connection();
-            return true;
-        }
-    }
-
     // Store stable pointers for deferred execution to avoid reference lifetime issues.
     auto* req_ptr = &req;
     auto* res_ptr = &res;
@@ -912,7 +899,8 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
     // Define a task lambda with is_deferred flag
     using Target = AcceleratorRequestCoordinator::Target;
     auto process_task = [this, it, route_proto, req_ptr, res_ptr, session, needs_npu, path, is_json, is_chat,
-                         cancellation_token, chat_parse_error = std::move(chat_parse_error)](Target target, bool is_deferred) {
+                         is_route_preview, cancellation_token,
+                         chat_parse_error = std::move(chat_parse_error)](Target target, bool is_deferred) {
         auto& req_ref = *req_ptr;
         auto& res_ref = *res_ptr;
         AcceleratorRequestCompletionGuard completion([this, needs_npu, target] {
@@ -954,18 +942,25 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
         }
 
         register_active_request(request_id, cancellation_token);
-        AcceleratorRequestCompletionGuard unregister([&] {
+        auto unregister = std::make_shared<AcceleratorRequestCompletionGuard>([this, request_id, cancellation_token] {
             cancellation_token->complete();
             unregister_active_request(request_id, cancellation_token);
         });
+        // For synchronous handlers, unregister runs on scope exit; for POST /v1/route,
+        // send_response also holds a reference so an async d3 turn stays cancellable until reply.
+        AcceleratorRequestCompletionGuard sync_unregister([unregister, is_route_preview] {
+            if (!is_route_preview) unregister->complete();
+        });
 
         // catch is_deferred
-        auto send_response = [res_ptr, session, route_proto, is_deferred, cancellation_token](const json& response_data) {
+        auto send_response = [res_ptr, session, route_proto, is_deferred, cancellation_token,
+                              unregister, request_use](const json& response_data) {
             if (session && session->is_streaming()) {
                 // An error reported after the stream ended still ends the connection.
                 const auto err = flm::error_model::extract_error(response_data)
                     .value_or(flm::error_model::ErrorValue{500, "server_error", "Internal server error"});
                 session->abort_open_stream(route_proto, err);
+                unregister->complete();
                 return;
             }
             // Prepare the payload before claiming the session response slot so a throw here
@@ -997,11 +992,11 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
                 staged.prepare_payload();
             }
             if (session && !session->try_begin_response()) {
-                cancellation_token->complete();
+                unregister->complete();
                 return;
             }
             *res_ptr = std::move(staged);
-            cancellation_token->complete();
+            unregister->complete();
 
             if (is_deferred && session) {
                 session->write_response_from_callback();
@@ -1017,9 +1012,10 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
         auto finish_with_error = [&](const flm::error_model::ErrorValue& err) {
             if (session && session->is_streaming()) {
                 session->abort_open_stream(route_proto, err);
+                unregister->complete();
                 return;
             }
-            cancellation_token->complete();
+            unregister->complete();
             if (session && !session->try_begin_response()) {
                 return;
             }
@@ -1064,40 +1060,83 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
     // --- Logic to run or queue the task ---
 
     if (!needs_npu) {
+        if (is_route_preview) {
+            process_task(Target::exclusive, true);
+            return true;
+        }
         process_task(Target::exclusive, false);
         return false;
     }
 
-    // Keep the turn executor alive across pending admissions and handoffs during stop().
-    auto executor = net::prefer(turn_workers_.get_executor(), net::execution::outstanding_work.tracked);
-    const auto admission = npu_request_coordinator_.admit(cancellation_token.get(), [this, session, is_chat] {
-        return is_chat ? classify_chat_(session->chat_request.body) : Target::exclusive;
-    }, [executor, task = std::move(process_task), request_use](Target target, bool) mutable {
-        net::post(executor, [task = std::move(task), target, request_use = std::move(request_use)] {
-            task(target, true);
+    auto admit_task = [this, process_task = std::move(process_task), route_proto, res_ptr, session,
+                       is_chat, cancellation_token, key, request_use](bool async_resume) mutable -> bool {
+        if (!running || cancellation_token->cancelled()) {
+            cancellation_token->complete();
+            session->close_connection();
+            return true;
+        }
+        // Keep the turn executor alive across pending admissions and handoffs during stop().
+        auto executor = net::prefer(turn_workers_.get_executor(), net::execution::outstanding_work.tracked);
+        const auto admission = npu_request_coordinator_.admit(cancellation_token.get(), [this, session, is_chat] {
+            return is_chat ? classify_chat_(session->chat_request.body) : Target::exclusive;
+        }, [executor, task = std::move(process_task), request_use](Target target, bool) mutable {
+            net::post(executor, [task = std::move(task), target, request_use = std::move(request_use)] {
+                task(target, true);
+            });
         });
-    });
-    if (admission == AcceleratorRequestCoordinator::Admission::run_now) {
-        return true; // even an immediate grant now writes back from its worker
+        if (admission == AcceleratorRequestCoordinator::Admission::run_now) {
+            return true; // even an immediate grant now writes back from its worker
+        }
+
+        if (admission == AcceleratorRequestCoordinator::Admission::queue_full) {
+            cancellation_token->complete();
+            apply_error_response(*res_ptr, route_proto, flm::error_model::ErrorValue{
+                503,
+                "service_unavailable_error",
+                "NPU is in use and request queue is full (limit: " +
+                    std::to_string(npu_request_coordinator_.capacity()) +
+                    "). Please try again later."
+            });
+            header_print("🚫 ", "Accelerator busy and queue full, request denied: " + key);
+            if (async_resume && session) session->write_response_from_callback();
+            return async_resume;
+        }
+
+        // If the socket closed just before enqueue, its monitor could not yet remove it.
+        if (cancellation_token->cancelled()) npu_request_coordinator_.cancel(cancellation_token.get());
+        header_print("🕒 ", "Accelerator busy, request queued (" +
+            std::to_string(npu_request_coordinator_.status().queued) + "/" +
+            std::to_string(npu_request_coordinator_.capacity()) + "): " + key);
+        return true;
+    };
+
+    if (is_chat && prepare_chat_ && !chat_parse_error) {
+        auto admit_shared = std::make_shared<decltype(admit_task)>(std::move(admit_task));
+        bool sync_deferred = true;
+        const bool async_pending = prepare_chat_(
+            session->chat_request, cancellation_token,
+            [admit_shared, res_ptr, route_proto, session, cancellation_token,
+             sync_ptr = &sync_deferred](std::optional<json> early_error, bool is_async) {
+                if (early_error) {
+                    cancellation_token->complete();
+                    const auto err = flm::error_model::extract_error(*early_error)
+                        .value_or(flm::error_model::ErrorValue{400, "invalid_request_error", "Invalid chat routing request"});
+                    apply_error_response(*res_ptr, route_proto, err);
+                    if (is_async && session) session->write_response_from_callback();
+                    if (!is_async) *sync_ptr = false;
+                    return;
+                }
+                if (cancellation_token->cancelled()) {
+                    cancellation_token->complete();
+                    session->close_connection();
+                    if (!is_async) *sync_ptr = true;
+                    return;
+                }
+                const bool deferred = (*admit_shared)(is_async);
+                if (!is_async) *sync_ptr = deferred;
+            });
+        return async_pending ? true : sync_deferred;
     }
 
-    if (admission == AcceleratorRequestCoordinator::Admission::queue_full) {
-        cancellation_token->complete();
-        apply_error_response(res, route_proto, flm::error_model::ErrorValue{
-            503,
-            "service_unavailable_error",
-            "NPU is in use and request queue is full (limit: " +
-                std::to_string(npu_request_coordinator_.capacity()) +
-                "). Please try again later."
-        });
-        header_print("🚫 ", "Accelerator busy and queue full, request denied: " + key);
-        return false;
-    }
-
-    // If the socket closed just before enqueue, its monitor could not yet remove it.
-    if (cancellation_token->cancelled()) npu_request_coordinator_.cancel(cancellation_token.get());
-    header_print("🕒 ", "Accelerator busy, request queued (" +
-        std::to_string(npu_request_coordinator_.status().queued) + "/" +
-        std::to_string(npu_request_coordinator_.capacity()) + "): " + key);
-    return true;
+    return admit_task(false);
 }

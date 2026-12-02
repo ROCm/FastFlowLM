@@ -140,15 +140,29 @@ public:
         AcceleratorRequestCoordinator::Target target = AcceleratorRequestCoordinator::Target::exclusive;
         bool auto_routed = false;
         bool preflighted = false;
-        std::string routed_model;
         std::string routed_rule;
         std::string effort_param;
     };
-    using ChatPrepare = std::function<std::optional<json>(ChatRequestState&, const std::shared_ptr<CancellationToken>&)>;
+    // Prepare a chat request before admission. Invokes `done(early_error, is_async)` either
+    // synchronously (is_async=false, returns false) or asynchronously on turn_workers_
+    // (is_async=true, returns true) when an exclusive optional decision turn is run.
+    using ChatPrepare = std::function<bool(
+        ChatRequestState&,
+        const std::shared_ptr<CancellationToken>&,
+        std::function<void(std::optional<json>, bool)>)>;
     void set_chat_prepare(ChatPrepare prepare) { prepare_chat_ = std::move(prepare); }
     AcceleratorRequestCoordinator::BusyState accelerator_busy_state() const { return npu_request_coordinator_.busy_state(); }
     bool try_acquire_decision_turn() { return npu_request_coordinator_.try_acquire_exclusive(); }
     void release_decision_turn() { npu_request_coordinator_.complete(AcceleratorRequestCoordinator::Target::exclusive); }
+    bool post_turn_work(std::function<void()> task) {
+        if (!running) return false;
+        auto executor = net::prefer(turn_workers_.get_executor(), net::execution::outstanding_work.tracked);
+        net::post(executor, [this, task = std::move(task)]() mutable {
+            if (!running) return;
+            task();
+        });
+        return true;
+    }
     // Maximum accepted HTTP request body size (in bytes)
     void set_max_body_size_bytes(std::size_t bytes) { max_body_size_bytes_ = bytes; }
     /// --cors-origins: comma-separated origins allowed besides the local ones; "*" allows all.

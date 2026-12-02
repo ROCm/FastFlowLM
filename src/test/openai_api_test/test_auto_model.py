@@ -129,19 +129,29 @@ def q3_wrong_kind_chat_refusals(api: Api) -> None:
     """Known non-chat models (!caps.completion) are refused with 400 param:model in both stream modes, on or off."""
     ps_before = ps_models(api)
     health_before = health_model(api)
-    cases = [
-        ("d3:mini", "/v1/systemone"),
-        ("d3", "/v1/systemone"),
-        ("whisper-v3:turbo", "/v1/audio/transcriptions"),
-        ("whisper-v3", "/v1/audio/transcriptions"),
-        ("embed-gemma:300m", "embedding model"),
-    ]
-    # Include r2t2 if supported in this catalog build.
     status_m, _, all_models = call(api, "GET", "/v1/models")
-    if status_m == 200:
-        r2t2 = next((r["id"] for r in all_models["data"] if r["id"].startswith("r2t2:")), None)
-        if r2t2:
-            cases.append((r2t2, "/v1/audio/transcriptions"))
+    expect(status_m == 200, f"/v1/models: {status_m} {all_models}")
+    catalog_ids = {r["id"] for r in all_models["data"]}
+
+    # Build platform-portable checks from models actually present in this platform's catalog
+    # (e.g. aie2p includes d3/whisper/embed-gemma/r2t2, whereas dev04 prunes aie2p-only entries).
+    candidate_checks = [
+        ("d3:mini", "d3", "/v1/systemone"),
+        ("whisper-v3:turbo", "whisper-v3", "/v1/audio/transcriptions"),
+        ("embed-gemma:300m", None, "embedding model"),
+    ]
+    cases: list[tuple[str, str]] = []
+    absent_tags: list[str] = []
+    for canon, alias, hint in candidate_checks:
+        if canon in catalog_ids:
+            cases.append((canon, hint))
+            if alias:
+                cases.append((alias, hint))
+        else:
+            absent_tags.append(canon)
+    r2t2 = next((r["id"] for r in all_models["data"] if r["id"].startswith("r2t2:")), None)
+    if r2t2:
+        cases.append((r2t2, "/v1/audio/transcriptions"))
 
     for tag, expected_hint in cases:
         for stream in (False, True):
@@ -156,10 +166,11 @@ def q3_wrong_kind_chat_refusals(api: Api) -> None:
                    f"{tag}: wrong error shape: {body}")
             expect(expected_hint in err.get("message", ""), f"{tag}: missing {expected_hint!r} in {err}")
 
-    # Unknown name stays 404.
-    status, _, raw = raw_request(api, "POST", CHAT, json.dumps({"model": "no-such-wp41-model:1b", "messages": user("hi")}).encode())
-    body = json.loads(raw)
-    expect(status == 404 and body["error"]["param"] == "model", f"unknown model: {status} {body}")
+    # Pruned platform entries and unknown names stay 404.
+    for unknown in ["no-such-wp41-model:1b", *absent_tags]:
+        status, _, raw = raw_request(api, "POST", CHAT, json.dumps({"model": unknown, "messages": user("hi")}).encode())
+        body = json.loads(raw)
+        expect(status == 404 and body["error"]["param"] == "model", f"unknown/pruned model {unknown}: {status} {body}")
     expect(ps_models(api) == ps_before and health_model(api) == health_before,
            f"wrong-kind refusal mutated server state: before={ps_before}/{health_before} after={ps_models(api)}/{health_model(api)}")
 
@@ -231,11 +242,31 @@ def validation_ordering_and_named_preview(api: Api) -> None:
             if expected_param:
                 expect(body["error"]["param"] == expected_param, f"{path} {payload}: param={body['error']['param']!r}")
 
-    # Named preview refuses non-chat (400) and unknown (404), never runs semantic selection.
-    status, _, body = call(api, "POST", ROUTE, {"model": "d3:mini", "messages": user("hi")})
-    expect(status == 400 and body["error"]["param"] == "model", f"named preview d3: {status} {body}")
+    # Named preview refuses non-chat (400 when in catalog), unknown (404), and capability mismatch (WP41-1).
+    status_m, _, all_models = call(api, "GET", "/v1/models")
+    catalog_rows = all_models["data"] if status_m == 200 else []
+    catalog_ids = {r["id"] for r in catalog_rows}
+    if "d3:mini" in catalog_ids:
+        status, _, body = call(api, "POST", ROUTE, {"model": "d3:mini", "messages": user("hi")})
+        expect(status == 400 and body["error"]["param"] == "model", f"named preview d3: {status} {body}")
     status, _, body = call(api, "POST", ROUTE, {"model": "no-such-wp41:1b", "messages": user("hi")})
     expect(status == 404 and body["error"]["param"] == "model", f"named preview unknown: {status} {body}")
+
+    # WP41-1: Named preview on an installed text-only model rejects image input with 404.
+    text_only_inst = next(
+        (r["id"] for r in catalog_rows
+         if r.get("installed") is True and "completion" in r.get("capabilities", [])
+         and "vision" not in r.get("capabilities", [])),
+        None,
+    )
+    if text_only_inst:
+        img_msg = [{"role": "user", "content": [
+            {"type": "text", "text": "describe"},
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{PIXEL}"}},
+        ]}]
+        status, _, body = call(api, "POST", ROUTE, {"model": text_only_inst, "messages": img_msg})
+        expect(status == 404 and body["error"]["param"] == "model",
+               f"named preview text-only {text_only_inst} with image: {status} {body}")
 
     expect(ps_models(api) == ps_before, "validation/preview changed /api/ps")
 
@@ -269,8 +300,11 @@ def preview_isolation_and_privacy(api: Api) -> None:
     d3_flag = os.getenv("FLM_TEST_AUTO_D3")
     if d3_flag == "0":
         expect(body["decision"] is None and body["rule"] in ("rules-only", "single-candidate"), str(body))
-    elif d3_flag == "1" and len([c for c in body["candidates"] if c.get("eligible")]) > 1:
-        expect(isinstance(body["decision"], dict) and body["rule"] != "rules-only", str(body))
+    elif d3_flag == "1":
+        # Verify d3 actually runs when multiple differently-sized candidates make the winner decision-dependent.
+        eligible_sizes = {c.get("parameter_size") for c in body["candidates"] if c.get("eligible")}
+        if len(eligible_sizes) > 1 and not body["device_state"].get("npu_busy") and not body["device_state"].get("gpu_busy"):
+            expect(isinstance(body["decision"], dict) and body["rule"] != "rules-only", str(body))
 
     expect(ps_models(api) == ps_before and health_model(api) == health_before,
            f"preview mutated resident state: {ps_before}/{health_before} -> {ps_models(api)}/{health_model(api)}")
@@ -375,6 +409,75 @@ def dual_device_busy_bypass(api: Api) -> None:
         expect(reply_a["model"] == peer_tag, f"expected bypass to {peer_tag} while {busy_tag} busy, got {reply_a['model']}")
         expect((hdr_a.get_all("x-flm-route") or []) == ["rules-only"], f"expected rules-only bypass header: {hdr_a.get_all('x-flm-route')}")
         expect(auto_done < long_end[0], f"auto did not finish on {peer_tag} before {busy_tag} ended ({auto_done} vs {long_end[0]})")
+
+    # SOL-02: busy GPU + tools still bypasses to warm idle NPU (both models support tools).
+    started = threading.Event()
+    long_end = [0.0]
+
+    def run_gpu_long():
+        st, _, _, done = read_sse_stream(
+            api,
+            {"model": gpu_tag, "messages": user("Explain in detail how a four-stroke petrol engine works."),
+             "stream": True, "think": False, "temperature": 0, "min_tokens": 120, "max_tokens": 120},
+            on_first_delta=started.set,
+        )
+        long_end[0] = time.monotonic()
+        expect(st == 200 and done, f"long GPU stream failed: {st} {done}")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut = pool.submit(run_gpu_long)
+        expect(started.wait(120), f"no delta from {gpu_tag}")
+        st_t, hdr_t, raw_t = raw_request(
+            api, "POST", CHAT,
+            json.dumps({"model": "auto", "messages": user("What is 2+2? Answer in one word."),
+                        "tools": WEATHER_TOOLS, "max_tokens": 8, "temperature": 0, "think": False}).encode(),
+        )
+        auto_done = time.monotonic()
+        fut.result()
+    expect(st_t == 200, f"busy GPU + tools bypass failed: {st_t} {raw_t[:200]!r}")
+    reply_t = json.loads(raw_t)
+    expect(reply_t["model"] == npu_tag, f"busy GPU + tools expected warm NPU {npu_tag}, got {reply_t['model']}")
+    expect((hdr_t.get_all("x-flm-route") or []) == ["rules-only"], f"busy GPU + tools route header: {hdr_t.get_all('x-flm-route')}")
+    expect(auto_done < long_end[0], f"busy GPU + tools did not finish on {npu_tag} before {gpu_tag} ended")
+
+
+@case
+def q3_warm_r2t2_default_and_transcription(api: Api) -> None:
+    """Q3/SOL-05: warming r2t2 via /v1/audio/transcriptions (no sidecar) keeps transcription working while Chat refuses omitted/null/model-faker."""
+    wav_path = os.getenv("FLM_TEST_R2T2_AUDIO")
+    r2t2_tag = os.getenv("FLM_TEST_R2T2_MODEL", "r2t2:1.7b")
+    if not wav_path:
+        raise Skip("set FLM_TEST_R2T2_AUDIO=<wav path> on a server with r2t2 installed and no -a sidecar")
+    with open(wav_path, "rb") as f:
+        wav_bytes = f.read()
+
+    boundary = "----flmWp41R2t2Boundary"
+    mp_body = (
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{r2t2_tag}\r\n"
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.wav\"\r\n"
+        f"Content-Type: audio/wav\r\n\r\n"
+    ).encode() + wav_bytes + f"\r\n--{boundary}--\r\n".encode()
+    mp_headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+
+    # 1. Warm r2t2 via /v1/audio/transcriptions.
+    st, _, raw = raw_request(api, "POST", "/v1/audio/transcriptions", mp_body, mp_headers)
+    expect(st == 200, f"r2t2 transcription warm failed: {st} {raw[:300]!r}")
+
+    # 2. Omitted model, null model, and internal "model-faker" sentinel all return 400 pointing to /v1/audio/transcriptions.
+    for payload in (
+        {"messages": user("hi"), "max_tokens": 4},
+        {"model": None, "messages": user("hi"), "max_tokens": 4},
+        {"model": "model-faker", "messages": user("hi"), "max_tokens": 4},
+    ):
+        st_c, hdr_c, raw_c = raw_request(api, "POST", CHAT, json.dumps(payload).encode())
+        body_c = json.loads(raw_c)
+        expect(st_c == 400 and body_c["error"]["param"] == "model", f"warm r2t2 chat {payload}: {st_c} {body_c}")
+        expect("/v1/audio/transcriptions" in body_c["error"]["message"], f"warm r2t2 hint missing: {body_c}")
+        expect(not hdr_c.get_all("x-flm-route"), f"warm r2t2 chat error emitted x-flm-route")
+
+    # 3. Transcription still succeeds afterward.
+    st2, _, raw2 = raw_request(api, "POST", "/v1/audio/transcriptions", mp_body, mp_headers)
+    expect(st2 == 200, f"r2t2 transcription follow-up failed: {st2} {raw2[:300]!r}")
 
 
 @case

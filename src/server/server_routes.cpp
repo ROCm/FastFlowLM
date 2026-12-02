@@ -31,14 +31,16 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
         [host_ptr] { return host_ptr->accelerator_busy_state(); },
         [host_ptr] { return host_ptr->try_acquire_decision_turn(); },
         [host_ptr] { host_ptr->release_decision_turn(); },
+        [host_ptr](std::function<void()> task) { return host_ptr->post_turn_work(std::move(task)); },
     });
     server->set_chat_classifier([rest_handler](const json& body) { return rest_handler->warm_chat_target(body); });
     if (args.auto_model) {
         server->set_chat_prepare([rest_handler](WebServer::ChatRequestState& chat,
-                                                const std::shared_ptr<CancellationToken>& token) {
+                                                const std::shared_ptr<CancellationToken>& token,
+                                                std::function<void(std::optional<json>, bool)> done) {
             return rest_handler->prepare_auto_chat_route(
-                chat.body, chat.auto_routed, chat.preflighted, chat.routed_model,
-                chat.routed_rule, chat.effort_param, token);
+                chat.body, chat.auto_routed, chat.preflighted,
+                chat.routed_rule, chat.effort_param, token, std::move(done));
         });
     }
 

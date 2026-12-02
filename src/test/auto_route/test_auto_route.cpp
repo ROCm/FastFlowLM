@@ -380,7 +380,17 @@ void test_routing_truth_table() {
         const auto r_gpu_busy = select_route(streamed, std::nullopt, {c4_w, c9_w}, rev, settings, "gpu_busy");
         CHECK(r_gpu_busy.ok && r_gpu_busy.model == "qwen3.5:4b" && r_gpu_busy.rule == "rules-only");
 
-        // NPU busy + single-slot (GPU cold) -> do NOT reload GPU, stick to warm NPU!
+        // SOL-02: GPU busy + tools/hard -> still bypasses to warm idle NPU rather than queueing behind busy GPU!
+        const auto r_gpu_busy_tools = select_route(with_tools, std::nullopt, {c4_w, c9_w}, rev, settings, "gpu_busy");
+        CHECK(r_gpu_busy_tools.ok && r_gpu_busy_tools.model == "qwen3.5:4b" && r_gpu_busy_tools.rule == "rules-only");
+        CHECK(!decision_can_change_winner(with_tools, {c4_w, c9_w}, rev, settings));
+
+        // SOL-02: NPU busy + tools/hard -> bypasses to warm idle GPU!
+        const auto r_npu_busy_tools = select_route(with_tools, std::nullopt, {c4_npu, c9_gpu}, dev, settings, "npu_busy");
+        CHECK(r_npu_busy_tools.ok && r_npu_busy_tools.model == "qwen3.5-oga-hipep:9b" && r_npu_busy_tools.rule == "rules-only");
+        CHECK(!decision_can_change_winner(with_tools, {c4_npu, c9_gpu}, dev, settings));
+
+        // NPU busy + single-slot (GPU cold) -> do NOT reload GPU for easy turn, stick to warm NPU!
         DeviceState single;
         single.npu_busy = true;
         single.warm_npu_tag = "qwen3.5:4b";
@@ -428,6 +438,22 @@ void test_routing_truth_table() {
         // Empty candidate list -> diagnostic names "none".
         const auto r_empty = select_route(simple, std::nullopt, {}, dev, settings);
         CHECK(!r_empty.ok && r_empty.error_message.find("none") != std::string::npos);
+
+        // SOL-03: image_raw requires supports_raw_image (MiniCPM-V), rejected on generic vision models.
+        const ojson raw_req = {
+            {"messages", {{{"role", "user"}, {"content", {
+                {{"type", "text"}, {"text", "describe"}},
+                {{"type", "image_raw"}, {"image_raw", {{"width", 1}, {"height", 1}, {"data", "AAAA"}}}}
+            }}}}}
+        };
+        const auto raw_sig = extract_request_signals(raw_req, false);
+        CHECK(raw_sig.has_image && raw_sig.has_raw_image);
+        const auto r_raw_reject = select_route(raw_sig, std::nullopt, {c4_npu, c9_gpu}, dev, settings);
+        CHECK(!r_raw_reject.ok && r_raw_reject.error_message.find("raw_rgb8_image") != std::string::npos);
+        auto minicpm = make_candidate("minicpm-v-4.7:8b", "npu", "8B", /*vision=*/true, false, false);
+        minicpm.supports_raw_image = true;
+        const auto r_raw_ok = select_route(raw_sig, std::nullopt, {c4_npu, minicpm}, dev, settings);
+        CHECK(r_raw_ok.ok && r_raw_ok.model == "minicpm-v-4.7:8b" && r_raw_ok.rule == "single-candidate");
     }
 }
 

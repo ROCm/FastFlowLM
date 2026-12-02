@@ -39,6 +39,7 @@ inline constexpr const char* kBackgroundInstructions =
 
 struct RequestSignals {
     bool has_image = false;
+    bool has_raw_image = false;
     bool has_audio = false;
     bool has_tools = false;  ///< effective tools (false when tools empty or tool_choice == "none")
     bool stream = false;
@@ -75,6 +76,7 @@ struct Candidate {
     bool completion = false;
     bool tools = false;
     bool vision = false;
+    bool supports_raw_image = false;
     bool audio = false;
     bool thinking = false;
     long long context_length = 0;
@@ -115,7 +117,6 @@ struct RouteResult {
     std::string model;
     std::string rule;
     std::vector<std::string> reasons;
-    std::vector<std::string> eligible_tags;
     std::vector<CandidateEvaluation> evaluations;
     std::string error_message;
 };
@@ -206,6 +207,15 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
 /// \brief Whether querying d3 can change the selected model over this eligible set.
 bool decision_can_change_winner(const RequestSignals& signals, const std::vector<Candidate>& eligible,
                                 const DeviceState& device_state, const RouteSettings& settings);
+
+/// \brief Pure routing selector operating on an already-filtered eligible set.
+RouteResult select_route_from_eligible(const RequestSignals& signals,
+                                       const std::optional<DecisionAnswer>& decision,
+                                       const std::vector<Candidate>& eligible,
+                                       std::vector<CandidateEvaluation> evaluations,
+                                       const DeviceState& device_state,
+                                       const RouteSettings& settings,
+                                       std::string_view decision_fallback_reason = {});
 
 /// \brief Pure routing selector: filters candidates, applies rule table or rules-only fallback,
 ///        and returns the chosen canonical tag, rule id, reasons, and diagnostics.

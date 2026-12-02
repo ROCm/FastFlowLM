@@ -189,8 +189,12 @@ RequestSignals extract_request_signals(const ojson& request, bool tools_effectiv
                             text_bytes += s.size();
                             if (is_sys && !s.empty()) sig.has_system = true;
                         }
-                    } else if (type == "image_url" || type == "image_raw") {
+                    } else if (type == "image_url") {
                         sig.has_image = true;
+                        ++image_count;
+                    } else if (type == "image_raw") {
+                        sig.has_image = true;
+                        sig.has_raw_image = true;
                         ++image_count;
                     } else if (type == "input_audio") {
                         sig.has_audio = true;
@@ -388,6 +392,7 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
 
     std::vector<std::string> considered_tags;
     bool missing_vision = false;
+    bool missing_raw_image = false;
     bool missing_audio = false;
     bool missing_tools = false;
     bool missing_context = false;
@@ -400,6 +405,10 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
         if (signals.has_image && !c.vision) {
             deficits.push_back("vision");
             missing_vision = true;
+        }
+        if (signals.has_raw_image && !c.supports_raw_image) {
+            deficits.push_back("raw_rgb8_image");
+            missing_raw_image = true;
         }
         if (signals.has_audio && !c.audio) {
             deficits.push_back("audio");
@@ -439,6 +448,7 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
     os << "No installed eligible chat model can serve this 'auto' request";
     std::vector<std::string> reqs;
     if (signals.has_image && missing_vision) reqs.push_back("vision/image");
+    if (signals.has_raw_image && missing_raw_image) reqs.push_back("raw_rgb8_image");
     if (signals.has_audio && missing_audio) reqs.push_back("audio");
     if (signals.has_tools && missing_tools) reqs.push_back("tools");
     if (missing_context) {
@@ -492,14 +502,21 @@ std::pair<std::string, std::string> choose_from_eligible(
         (!device_state.npu_busy && !device_state.exclusive_busy && !warm_npu_ptrs.empty())
             ? pick_smallest(warm_npu_ptrs) : nullptr;
 
+    // Busy-device bypass to an eligible warm idle peer takes precedence over difficulty/background
+    // tiering so a request with tools or a long prompt uses the idle accelerator immediately
+    // instead of queueing behind the busy device.
+    if (device_state.npu_busy && warm_idle_gpu) {
+        return {warm_idle_gpu->tag, is_background ? "background-gpu-busy-npu" : "busy-npu-gpu-bypass"};
+    }
+    if (device_state.gpu_busy && warm_idle_npu) {
+        return {warm_idle_npu->tag, "busy-gpu-npu-bypass"};
+    }
+
     if (is_hard) {
         return {pick_largest(all_ptrs)->tag, "hard-largest"};
     }
 
     if (is_background) {
-        if (device_state.npu_busy && warm_idle_gpu) {
-            return {warm_idle_gpu->tag, "background-gpu-busy-npu"};
-        }
         // Do not reload another model for a non-hard preference when only one eligible chat record is warm.
         if (warm_npu_ptrs.size() + warm_gpu_ptrs.size() == 1) {
             const Candidate* sole_warm = !warm_npu_ptrs.empty() ? warm_npu_ptrs[0] : warm_gpu_ptrs[0];
@@ -509,14 +526,6 @@ std::pair<std::string, std::string> choose_from_eligible(
             return {pick_smallest(npu_ptrs)->tag, "background-npu"};
         }
         return {pick_smallest(all_ptrs)->tag, "background-smallest"};
-    }
-
-    // Non-hard, non-background: busy-device bypass to an eligible warm idle peer first.
-    if (device_state.npu_busy && warm_idle_gpu) {
-        return {warm_idle_gpu->tag, "busy-npu-gpu-bypass"};
-    }
-    if (device_state.gpu_busy && warm_idle_npu) {
-        return {warm_idle_npu->tag, "busy-gpu-npu-bypass"};
     }
 
     if (warm_default) {
@@ -547,19 +556,20 @@ bool decision_can_change_winner(const RequestSignals& signals, const std::vector
     return false;
 }
 
-RouteResult select_route(const RequestSignals& signals, const std::optional<DecisionAnswer>& decision,
-                         const std::vector<Candidate>& all_candidates, const DeviceState& device_state,
-                         const RouteSettings& settings, std::string_view decision_fallback_reason) {
+RouteResult select_route_from_eligible(const RequestSignals& signals,
+                                       const std::optional<DecisionAnswer>& decision,
+                                       const std::vector<Candidate>& eligible,
+                                       std::vector<CandidateEvaluation> evaluations,
+                                       const DeviceState& device_state,
+                                       const RouteSettings& settings,
+                                       std::string_view decision_fallback_reason) {
     RouteResult res;
-    std::vector<Candidate> eligible;
-    if (!filter_candidates(signals, all_candidates, eligible, res.evaluations, res.error_message)) {
+    res.evaluations = std::move(evaluations);
+    if (eligible.empty()) {
         res.ok = false;
+        res.error_message = "No installed eligible chat model can serve this 'auto' request.";
         return res;
     }
-
-    res.eligible_tags.reserve(eligible.size());
-    for (const auto& c : eligible) res.eligible_tags.push_back(c.tag);
-    std::sort(res.eligible_tags.begin(), res.eligible_tags.end());
 
     if (eligible.size() == 1) {
         res.ok = true;
@@ -595,6 +605,19 @@ RouteResult select_route(const RequestSignals& signals, const std::optional<Deci
     res.reasons.push_back("selected_by:" + sub_rule);
     res.rule = decision.has_value() ? std::move(sub_rule) : std::string("rules-only");
     return res;
+}
+
+RouteResult select_route(const RequestSignals& signals, const std::optional<DecisionAnswer>& decision,
+                         const std::vector<Candidate>& all_candidates, const DeviceState& device_state,
+                         const RouteSettings& settings, std::string_view decision_fallback_reason) {
+    RouteResult res;
+    std::vector<Candidate> eligible;
+    if (!filter_candidates(signals, all_candidates, eligible, res.evaluations, res.error_message)) {
+        res.ok = false;
+        return res;
+    }
+    return select_route_from_eligible(signals, decision, eligible, std::move(res.evaluations),
+                                      device_state, settings, decision_fallback_reason);
 }
 
 }  // namespace flm::route
