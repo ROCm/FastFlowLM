@@ -146,14 +146,14 @@ def connections_are_reused_up_to_the_cap(api: Api) -> None:
     if cors_mode(api) != "off":  # without CORS, OPTIONS is a 404 and closes
         exchanges.insert(1, ("OPTIONS", "/v1/models", None))
     exchanges += [("GET", "/v1/models", None)] * max(0, cap + 1 - len(exchanges))
-    sockets: list[tuple[str, int]] = []
+    sockets: list[socket.socket] = []  # kept alive: a closed client port may be reused, an object is not
     try:
         for n, (method, path, payload) in enumerate(exchanges, 1):
             headers = {"Content-Type": "application/json"}
             if method == "OPTIONS":
                 headers.update({"Origin": "http://localhost", "Access-Control-Request-Method": "GET"})
             client.request(method, path, body=payload, headers=headers)
-            sockets.append(client.sock.getsockname())
+            sockets.append(client.sock)
             # HTTPConnection drops its reference as soon as it sees Connection: close.
             # Retain a file handle to check that the peer actually sends EOF after the body.
             with client.sock.makefile("rb", buffering=0) as raw, client.getresponse() as reply:
@@ -167,9 +167,10 @@ def connections_are_reused_up_to_the_cap(api: Api) -> None:
                 if last:
                     expect(raw.read(1) == b"", f"request {n}: expected EOF after Connection: close")
         # Request n travels on connection (n - 1) // cap, and every connection is a new one.
-        groups = [sockets[i:i + cap] for i in range(0, len(sockets), cap)]
+        ids = [id(s) for s in sockets]
+        groups = [ids[i:i + cap] for i in range(0, len(ids), cap)]
         expect(all(len(set(g)) == 1 for g in groups) and len({g[0] for g in groups}) == len(groups),
-               f"{len(sockets)} requests used {len(set(sockets))} connections with cap {cap}")
+               f"{len(ids)} requests used {len(set(ids))} connections with cap {cap}")
     finally:
         client.close()
 
