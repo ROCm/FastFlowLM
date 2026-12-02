@@ -916,33 +916,25 @@ void TestQueueCompletionIsExactlyOnceAndIncludesCompletionsEndpoint() {
     }
 }
 
-void TestQueueCompletionReleasesImmediatelyOrDelaysQueuedHandoff() {
-    constexpr auto cooldown = std::chrono::milliseconds(100);
-
+void TestQueueCompletionReleasesOnlyWhenNothingIsQueued() {
     AcceleratorRequestCoordinator empty;
     bool released = false;
-    const auto empty_start = std::chrono::steady_clock::now();
     empty.complete_current([](auto) { TEST_REQUIRE(false); },
-                           [&] { released = true; }, cooldown);
-    const auto empty_elapsed = std::chrono::steady_clock::now() - empty_start;
+                           [&] { released = true; });
     TEST_REQUIRE(released);
-    TEST_REQUIRE(empty_elapsed < std::chrono::milliseconds(50));
 
     AcceleratorRequestCoordinator queued;
     bool handed_off = false;
     bool released_while_queued = false;
     TEST_REQUIRE(queued.try_enqueue([] {}));
-    const auto queued_start = std::chrono::steady_clock::now();
     queued.complete_current(
         [&](auto task) {
             handed_off = true;
             task();
         },
-        [&] { released_while_queued = true; }, cooldown);
-    const auto queued_elapsed = std::chrono::steady_clock::now() - queued_start;
+        [&] { released_while_queued = true; });
     TEST_REQUIRE(handed_off);
     TEST_REQUIRE(!released_while_queued);
-    TEST_REQUIRE(queued_elapsed >= std::chrono::milliseconds(75));
 }
 
 void TestCancellationAndCapacityErrorsLeaveTheServerQueueUsable() {
@@ -982,8 +974,7 @@ void TestCancellationAndCapacityErrorsLeaveTheServerQueueUsable() {
     std::function<void(std::function<void()>)> execute;
     const auto complete = [&] {
         ++completion_callbacks;
-        coordinator.complete_current(execute, [&] { ++accelerator_releases; },
-                                     std::chrono::milliseconds(0));
+        coordinator.complete_current(execute, [&] { ++accelerator_releases; });
     };
     execute = [&](std::function<void()> task) {
         AcceleratorRequestCompletionGuard completion(complete);
@@ -1039,7 +1030,7 @@ int main() {
     RunTest(TestCoreDecodeTimeAndSpeedAreMeasured, "TestCoreDecodeTimeAndSpeedAreMeasured");
     RunTest(TestCliAndAllFourGenerationEndpointsPassTheSameBudgetSemantics, "TestCliAndAllFourGenerationEndpointsPassTheSameBudgetSemantics");
     RunTest(TestQueueCompletionIsExactlyOnceAndIncludesCompletionsEndpoint, "TestQueueCompletionIsExactlyOnceAndIncludesCompletionsEndpoint");
-    RunTest(TestQueueCompletionReleasesImmediatelyOrDelaysQueuedHandoff, "TestQueueCompletionReleasesImmediatelyOrDelaysQueuedHandoff");
+    RunTest(TestQueueCompletionReleasesOnlyWhenNothingIsQueued, "TestQueueCompletionReleasesOnlyWhenNothingIsQueued");
     RunTest(TestCancellationAndCapacityErrorsLeaveTheServerQueueUsable, "TestCancellationAndCapacityErrorsLeaveTheServerQueueUsable");
     RunTest(TestPrefillChunksEndOnMultiplesFromPositionZeroWhenTheBackendAsks, "TestPrefillChunksEndOnMultiplesFromPositionZeroWhenTheBackendAsks");
 #else
