@@ -43,6 +43,12 @@ USAGE_PASSED = re.compile(r"^Test (\d+) PASSED$")
 USAGE_FAIL = re.compile(r"^FAIL: (.*)$")
 
 
+# Content logging mode pinned on this suite's server and declared to run_all.py
+# so test_request_id.py and test_log_privacy.py match the server even if the
+# runner environment sets FLM_LOG_CONTENT or FLM_LOG_RAW_OUTPUT.
+LOG_CONTENT = "0"
+
+
 def run(ctx) -> None:
     models = ctx.plan.suite(NAME)
     if not models:
@@ -61,12 +67,10 @@ def run(ctx) -> None:
 
     # The hook fails only prompts that contain FLM_TEST_PREFILL_FAULT, which only
     # test_errors.py's prefill_fault case sends; it skips without the hook.
-    # Pin content and raw-output logging off so FLM_TEST_LOG_CONTENT=0 matches
-    # the server even if the runner environment sets them.
     with ctx.server(NAME, env={
         "FLM_TEST_PREFILL_FAULT": "throw",
-        "FLM_LOG_CONTENT": "0",
-        "FLM_LOG_RAW_OUTPUT": "0",
+        "FLM_LOG_CONTENT": LOG_CONTENT,
+        "FLM_LOG_RAW_OUTPUT": LOG_CONTENT,
     }) as server:
         for i, model in enumerate(models):
             try:
@@ -74,15 +78,6 @@ def run(ctx) -> None:
             except ServerGone:
                 ctx.not_attempted(NAME, models[i + 1:], "server could not be restarted")
                 raise
-
-
-def _log_content_mode(server) -> str:
-    """Matches flm::log_privacy::content_enabled() for the server process."""
-    server_env = getattr(server, "env", None) or {}
-    value = server_env.get("FLM_LOG_CONTENT")
-    if value is None:
-        value = os.environ.get("FLM_LOG_CONTENT", "")
-    return "1" if value not in ("", "0") else "0"
 
 
 def test_model(ctx, server, model: str, run_all: Path, usage: Path) -> None:
@@ -99,8 +94,7 @@ def test_model(ctx, server, model: str, run_all: Path, usage: Path) -> None:
     with ctx.case(NAME, "openai_api_test", model, server) as case:
         parser = RunAllParser(ctx, model, server)
         out = run_script(ctx, run_all, common + always_thinks, model, RUN_ALL_TIMEOUT,
-                         on_line=parser.feed, server_log=server.log_path,
-                         log_content=_log_content_mode(server))
+                         on_line=parser.feed, server_log=server.log_path)
         case.data.update(out.data())
         parser.flush()
         # Before the output checks: after a crash, they would only blame run_all.py.
@@ -144,8 +138,7 @@ class ScriptOutput:
 
 
 def run_script(ctx, script: Path, args: list[str], model: str, timeout: float,
-               on_line=None, *, server_log: Path | None = None,
-               log_content: str = "0") -> ScriptOutput:
+               on_line=None, *, server_log: Path | None = None) -> ScriptOutput:
     """Runs one test script to completion or timeout, keeping its output.
 
     on_line sees each line as it comes and may return a reason to stop the
@@ -160,7 +153,7 @@ def run_script(ctx, script: Path, args: list[str], model: str, timeout: float,
         resolved_log = str(server_log.resolve())
         env["FLM_TEST_MESSAGES_SERVER_LOG"] = resolved_log
         env["FLM_TEST_SERVER_LOG"] = resolved_log
-        env["FLM_TEST_LOG_CONTENT"] = log_content
+        env["FLM_TEST_LOG_CONTENT"] = LOG_CONTENT
     # The catalog the package under test ships (beside flm in the Linux portable tarball
     # and the Windows zip): the test jobs check out only src/test, not src/model_list.json.
     # Absolute: the script runs in its own directory.

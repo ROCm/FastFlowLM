@@ -126,17 +126,6 @@ class ApiSuiteServerLogEnv(unittest.TestCase):
             "FLM_TEST_LOG_CONTENT": None,
         })
 
-    def test_log_content_mode_matches_server_env(self) -> None:
-        with mock.patch.dict(os.environ, {"FLM_LOG_CONTENT": "1"}):
-            self.assertEqual(api._log_content_mode(SimpleNamespace(env={"FLM_LOG_CONTENT": "0"})), "0")
-            self.assertEqual(api._log_content_mode(SimpleNamespace(env={"FLM_LOG_CONTENT": ""})), "0")
-            self.assertEqual(api._log_content_mode(SimpleNamespace(env={"FLM_LOG_CONTENT": "1"})), "1")
-            self.assertEqual(api._log_content_mode(SimpleNamespace(env={"FLM_LOG_CONTENT": "true"})), "1")
-            self.assertEqual(api._log_content_mode(SimpleNamespace(env={})), "1")
-        with mock.patch.dict(os.environ, {"FLM_LOG_CONTENT": "0"}):
-            self.assertEqual(api._log_content_mode(SimpleNamespace(env={})), "0")
-            self.assertEqual(api._log_content_mode(SimpleNamespace(env={"FLM_LOG_CONTENT": "1"})), "1")
-
     def test_run_pins_server_logging_off_and_wires_run_all_env(self) -> None:
         run_all = self.root / "src" / "test" / "openai_api_test" / "run_all.py"
         usage = self.root / "src" / "test" / "openai_usage" / "test_usage_contract.py"
