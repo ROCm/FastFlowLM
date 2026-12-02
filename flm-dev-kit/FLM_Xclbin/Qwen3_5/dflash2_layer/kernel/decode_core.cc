@@ -278,12 +278,30 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
                         for (int r = 0; r < reps; r++) gemv_block8(acc8 + 256 * b, blk, (const bfp16ebs8*)((const uint8*)xt + 32 * 72 * cb), (const bfp16ebs8*)((const uint8*)b2 + 72 * cb), ss8);
                         give();
                     }
+                // y of token m: [32 b + 16 H + 2 r + par] = acc8[64 s + 8 r + m], s = 4 b + 2 H + par. Pair p = 2 b + H
+                // (tiles 2p, 2p + 1) is y[16 p, 16 p + 16): transposed to [m][r] and zipped by par, in place, it holds
+                // token m's 16 values at 128 p + 16 m
+                for (int p = 0; p < 6; p++) {
+                    float* const a = acc8 + 128 * p;
+                    aie::vector<float, 32> t[2][2];   // [par][half] of the 8 x 8 tile: lane 8 r + m, then 8 m + r
+                    for (int q = 0; q < 2; q++) {
+                        t[q][0] = aie::load_v<32>(a + 64 * q);
+                        t[q][1] = aie::load_v<32>(a + 64 * q + 32);
+                        for (int i = 0; i < 3; i++) {   // an unzip moves the lowest lane index bit to the top
+                            const auto u = aie::interleave_unzip(t[q][0], t[q][1], 1);
+                            t[q][0] = u.first;
+                            t[q][1] = u.second;
+                        }
+                    }
+                    for (int hf = 0; hf < 2; hf++) {
+                        const auto z = aie::interleave_zip(t[0][hf], t[1][hf], 1);
+                        aie::store_v(a + 64 * hf, z.first);
+                        aie::store_v(a + 64 * hf + 32, z.second);
+                    }
+                }
                 for (int m = 0; m < 8; m++) {
                     float* y = y_get();
-                    for (int s = 0; s < 12; s++) {
-                        const int b = s >> 2, H = (s >> 1) & 1, par = s & 1;
-                        for (int r = 0; r < 8; r++) y[32 * b + 16 * H + 2 * r + par] = acc8[64 * s + 8 * r + m];
-                    }
+                    for (int p = 0; p < 6; p++) aie::store_v(y + 16 * p, aie::load_v<16>(acc8 + 128 * p + 16 * m));
                     y_put();
                 }
             }
