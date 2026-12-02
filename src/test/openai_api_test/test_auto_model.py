@@ -274,7 +274,7 @@ def preview_isolation_and_privacy(api: Api) -> None:
     system_marker = "PRIVATE_SYS_MARKER_91827"
     user_marker = "PRIVATE_USER_MARKER_64532"
     payload = {
-        "model": None,  # null model previews auto
+        "model": "auto",  # exact "auto" previews semantic routing
         "stream": True,  # preview still returns JSON, never SSE
         "messages": [
             {"role": "system", "content": system_marker},
@@ -301,6 +301,88 @@ def preview_isolation_and_privacy(api: Api) -> None:
 
     expect(ps_models(api) == ps_before and health_model(api) == health_before,
            f"preview mutated resident state: {ps_before}/{health_before} -> {ps_models(api)}/{health_model(api)}")
+
+
+@case
+def default_and_null_preview_match_chat_default(api: Api) -> None:
+    """F2: omitted, null, and model-faker /v1/route preview the current default without d3/auto, matching Chat."""
+    if auto_mode() != "on" or os.getenv("FLM_TEST_AUTO_EMPTY") == "1":
+        raise Skip("requires FLM_TEST_AUTO_MODEL=on with installed candidates")
+
+    hard_prompt = (
+        "Prove that there are infinitely many primes, then design and prove "
+        "the correctness and linearizability of a lock-free concurrent B+ tree "
+        "deletion algorithm in C++20 with full memory-ordering invariants."
+    )
+    if os.getenv("FLM_TEST_AUTO_D3") == "0":
+        hard_prompt += " " + ("Verify every invariant carefully across concurrent readers and writers. " * 40)
+    hard_msgs = user(hard_prompt)
+
+    default_before = health_model(api)
+    if default_before is None:
+        # No model loaded: omitted, null, and model-faker match Chat's 400 param:model refusal.
+        for payload in (
+            {"messages": hard_msgs},
+            {"model": None, "messages": hard_msgs},
+            {"model": "model-faker", "messages": hard_msgs},
+        ):
+            st, _, body = call(api, "POST", ROUTE, payload)
+            expect(st == 400 and body["error"]["param"] == "model", f"unloaded default preview {payload}: {st} {body}")
+        return
+
+    st_auto, _, auto_prev = call(api, "POST", ROUTE, {"model": "auto", "messages": hard_msgs})
+    expect(st_auto == 200, f"auto hard preview failed: {st_auto} {auto_prev}")
+
+    # If the current warm default already happens to be auto's hard winner, switch default to another
+    # warm resident (when live engine is available) so omitted/null preview and auto genuinely diverge.
+    current_default = default_before
+    warm_residents = ps_models(api)
+    if current_default == auto_prev["model"] and os.getenv("FLM_TEST_NO_ENGINE") != "1":
+        alt = next((m for m in warm_residents if m and m != auto_prev["model"]), None)
+        if alt:
+            st_w, _, raw_w = raw_request(
+                api, "POST", CHAT,
+                json.dumps({"model": alt, "messages": user("Hi"), "max_tokens": 1, "temperature": 0, "think": False}).encode(),
+            )
+            expect(st_w == 200, f"failed to select warm default {alt}: {st_w} {raw_w[:200]!r}")
+            current_default = health_model(api)
+            expect(current_default == alt, f"expected warm default {alt}, got {current_default}")
+            st_auto, _, auto_prev = call(api, "POST", ROUTE, {"model": "auto", "messages": hard_msgs})
+            expect(st_auto == 200, f"auto hard preview recheck failed: {st_auto} {auto_prev}")
+
+    ps_before = ps_models(api)
+    health_before = health_model(api)
+
+    st_named, _, named_prev = call(api, "POST", ROUTE, {"model": current_default, "messages": hard_msgs})
+    expect(st_named == 200, f"named default preview failed: {st_named} {named_prev}")
+    expect(named_prev["model"] == current_default and named_prev["rule"] == "explicit" and named_prev["decision"] is None,
+           f"named default preview shape wrong: {named_prev}")
+
+    for label, payload in (
+        ("omitted", {"messages": hard_msgs}),
+        ("null", {"model": None, "messages": hard_msgs}),
+        ("model-faker", {"model": "model-faker", "messages": hard_msgs}),
+    ):
+        st_p, hdr_p, raw_p = raw_request(api, "POST", ROUTE, json.dumps(payload).encode())
+        expect(st_p == 200, f"{label} preview failed: {st_p} {raw_p[:300]!r}")
+        expect(not hdr_p.get_all("x-flm-route"), f"{label} preview emitted x-flm-route")
+        prev = json.loads(raw_p)
+        expect(prev["model"] == named_prev["model"] == current_default,
+               f"{label} preview model {prev['model']!r} != warm default {current_default!r}")
+        expect(prev["rule"] == "default" and prev["reasons"] == ["default_model"],
+               f"{label} preview rule/reasons wrong: {prev}")
+        expect(prev["decision"] is None and prev["signals"].get("decision_fallback_reason") == "default_model",
+               f"{label} preview must not invoke d3: {prev}")
+        expect(prev["candidates"] == named_prev["candidates"],
+               f"{label} preview candidates differed from named default: {prev['candidates']} vs {named_prev['candidates']}")
+        if os.getenv("FLM_TEST_AUTO_DUAL") == "1" or auto_prev["model"] != current_default:
+            expect(auto_prev["model"] != current_default,
+                   f"expected hard auto preview to differ from warm default {current_default!r}: {auto_prev}")
+            expect(prev["model"] != auto_prev["model"],
+                   f"{label} preview unexpectedly matched auto hard winner {auto_prev['model']!r}")
+
+    expect(ps_models(api) == ps_before and health_model(api) == health_before,
+           f"default/null preview mutated resident state: {ps_before}/{health_before} -> {ps_models(api)}/{health_model(api)}")
 
 
 @case
@@ -457,16 +539,18 @@ def q3_warm_r2t2_default_and_transcription(api: Api) -> None:
     expect(st == 200, f"r2t2 transcription warm failed: {st} {raw[:300]!r}")
 
     # 2. Omitted model, null model, and internal "model-faker" sentinel all return 400 pointing to /v1/audio/transcriptions.
-    for payload in (
-        {"messages": user("hi"), "max_tokens": 4},
-        {"model": None, "messages": user("hi"), "max_tokens": 4},
-        {"model": "model-faker", "messages": user("hi"), "max_tokens": 4},
-    ):
-        st_c, hdr_c, raw_c = raw_request(api, "POST", CHAT, json.dumps(payload).encode())
-        body_c = json.loads(raw_c)
-        expect(st_c == 400 and body_c["error"]["param"] == "model", f"warm r2t2 chat {payload}: {st_c} {body_c}")
-        expect("/v1/audio/transcriptions" in body_c["error"]["message"], f"warm r2t2 hint missing: {body_c}")
-        expect(not hdr_c.get_all("x-flm-route"), f"warm r2t2 chat error emitted x-flm-route")
+    paths = [CHAT, ROUTE] if auto_mode() == "on" else [CHAT]
+    for path in paths:
+        for payload in (
+            {"messages": user("hi"), "max_tokens": 4},
+            {"model": None, "messages": user("hi"), "max_tokens": 4},
+            {"model": "model-faker", "messages": user("hi"), "max_tokens": 4},
+        ):
+            st_c, hdr_c, raw_c = raw_request(api, "POST", path, json.dumps(payload).encode())
+            body_c = json.loads(raw_c)
+            expect(st_c == 400 and body_c["error"]["param"] == "model", f"warm r2t2 {path} {payload}: {st_c} {body_c}")
+            expect("/v1/audio/transcriptions" in body_c["error"]["message"], f"warm r2t2 {path} hint missing: {body_c}")
+            expect(not hdr_c.get_all("x-flm-route"), f"warm r2t2 {path} error emitted x-flm-route")
 
     # 3. Transcription still succeeds afterward.
     st2, _, raw2 = raw_request(api, "POST", "/v1/audio/transcriptions", mp_body, mp_headers)
@@ -490,6 +574,60 @@ def disjoint_capabilities_return_404(api: Api) -> None:
     for path in (ROUTE, CHAT):
         status, _, body = call(api, "POST", path, payload)
         expect(status == 404 and body["error"]["param"] == "model", f"disjoint {path}: {status} {body}")
+
+
+@case
+def pinned_named_promotion_vs_routed_deferred(api: Api) -> None:
+    """F11: eligible named pinned Chat restores parent promotion before post-load validation, while auto Chat stays deferred."""
+    if auto_mode() != "on" or os.getenv("FLM_TEST_AUTO_DUAL") != "1" or os.getenv("FLM_TEST_NO_ENGINE") == "1":
+        raise Skip("set FLM_TEST_AUTO_MODEL=on FLM_TEST_AUTO_DUAL=1 on a warm dual-device server")
+    status, _, ps = call(api, "GET", "/api/ps")
+    expect(status == 200, str(ps))
+    by_dev = {m["details"].get("device"): m["name"] for m in ps["models"]}
+    expect("npu" in by_dev and "gpu" in by_dev, f"expected both NPU and GPU warm: {by_dev}")
+    npu_tag, gpu_tag = by_dev["npu"], by_dev["gpu"]
+
+    # Ensure npu_tag is the current default before testing promotion toward gpu_tag.
+    if health_model(api) != npu_tag:
+        st_w, _, raw_w = raw_request(
+            api, "POST", CHAT,
+            json.dumps({"model": npu_tag, "messages": user("Hi"), "max_tokens": 1, "temperature": 0, "think": False}).encode(),
+        )
+        expect(st_w == 200, f"failed to make {npu_tag} default: {st_w} {raw_w[:200]!r}")
+    expect(health_model(api) == npu_tag, f"expected default {npu_tag}, got {health_model(api)}")
+
+    # 1. Routed Chat that selects gpu_tag and fails post-load validation must NOT promote gpu_tag.
+    hard_prompt = "Prove that there are infinitely many primes and explain every step rigorously."
+    if os.getenv("FLM_TEST_AUTO_D3") == "0":
+        hard_prompt += " " + ("Verify every invariant carefully across concurrent readers and writers. " * 40)
+    bad_asst_img_msgs = [
+        {"role": "assistant", "content": [
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{PIXEL}"}},
+        ]},
+        {"role": "user", "content": hard_prompt},
+    ]
+    st_p, _, prev = call(api, "POST", ROUTE, {"model": "auto", "messages": bad_asst_img_msgs})
+    if st_p == 200 and prev.get("model") == gpu_tag:
+        st_r, hdr_r, raw_r = raw_request(
+            api, "POST", CHAT,
+            json.dumps({"model": "auto", "messages": bad_asst_img_msgs, "max_tokens": 4}).encode(),
+        )
+        expect(st_r == 400, f"expected 400 for routed assistant image_url, got {st_r} {raw_r[:200]!r}")
+        expect(not hdr_r.get_all("x-flm-route"), "failed routed chat emitted x-flm-route")
+        expect(health_model(api) == npu_tag,
+               f"failed routed chat promoted default from {npu_tag} to {health_model(api)}")
+
+    # 2. Eligible named pinned Chat on gpu_tag that fails post-load validation restores parent promotion to gpu_tag.
+    bad_named_payload = {
+        "model": gpu_tag,
+        "messages": [{"role": "user", "content": [{"type": "image_raw", "image_raw": {}}]}],
+        "max_tokens": 4,
+    }
+    st_n, hdr_n, raw_n = raw_request(api, "POST", CHAT, json.dumps(bad_named_payload).encode())
+    expect(st_n == 400, f"expected 400 for named pinned image_raw failure, got {st_n} {raw_n[:200]!r}")
+    expect(not hdr_n.get_all("x-flm-route"), "failed named chat emitted x-flm-route")
+    expect(health_model(api) == gpu_tag,
+           f"eligible named pinned chat did not restore parent promotion to {gpu_tag}: got {health_model(api)}")
 
 
 CASES = flm_api.collect(globals())

@@ -236,39 +236,90 @@ std::string build_d3_state(const ojson& messages, int max_tokens) {
     if (!messages.is_array()) return {};
     std::string system_text;
     std::string last_user_text;
-    std::string last_any_text;
 
     for (const auto& msg : messages) {
         if (!msg.is_object()) continue;
         const std::string role = (msg.contains("role") && msg["role"].is_string())
             ? msg["role"].get<std::string>() : std::string();
         const std::string text = extract_text_only(msg);
-        if (text.empty()) continue;
         if (role == "system" || role == "developer") {
-            if (!system_text.empty()) system_text += '\n';
-            system_text += text;
+            if (!text.empty()) {
+                if (!system_text.empty()) system_text += '\n';
+                system_text += text;
+            }
         } else if (role == "user") {
+            // Overwrite even when textless so a textless last user turn never leaks
+            // earlier assistant/tool text or silently substitutes a prior user turn.
             last_user_text = text;
         }
-        last_any_text = text;
-    }
-
-    const std::string& user_part = !last_user_text.empty() ? last_user_text : last_any_text;
-    std::string combined;
-    if (!system_text.empty()) {
-        combined += "System: ";
-        combined += system_text;
-        if (!user_part.empty()) combined += '\n';
-    }
-    if (!user_part.empty()) {
-        combined += "User: ";
-        combined += user_part;
     }
 
     // Reserve ~160 tokens for d3's template and question definitions inside the budget.
     const int state_tokens = max_tokens > 192 ? (max_tokens - 160) : std::max(1, max_tokens);
     const size_t max_bytes = static_cast<size_t>(state_tokens) * 4;
-    return utf8_truncate_bytes(combined, max_bytes);
+
+    constexpr std::string_view kSysPrefix = "System: ";
+    constexpr std::string_view kUsrPrefix = "User: ";
+
+    if (system_text.empty() && last_user_text.empty()) {
+        return {};
+    }
+    if (system_text.empty()) {
+        return utf8_truncate_bytes(std::string(kUsrPrefix) + last_user_text, max_bytes);
+    }
+    if (last_user_text.empty()) {
+        return utf8_truncate_bytes(std::string(kSysPrefix) + system_text, max_bytes);
+    }
+
+    const size_t sys_overhead = kSysPrefix.size() + 1;  // "System: " + '\n'
+    const size_t usr_overhead = kUsrPrefix.size();      // "User: "
+    const size_t sys_needed = sys_overhead + system_text.size();
+    const size_t usr_needed = usr_overhead + last_user_text.size();
+
+    // Keep existing short inputs byte-identical.
+    if (sys_needed <= max_bytes && usr_needed <= max_bytes - sys_needed) {
+        std::string combined;
+        combined.reserve(sys_needed + usr_needed);
+        combined += kSysPrefix;
+        combined += system_text;
+        combined += '\n';
+        combined += kUsrPrefix;
+        combined += last_user_text;
+        return combined;
+    }
+
+    // Over budget: prioritize last_user_text (reserving at least 3/4 of the overall budget
+    // for the user section when both exceed budget) so a long system/developer prompt never
+    // drops the last user turn while keeping UTF-8 codepoints and overall budget intact.
+    const size_t min_usr_section = (max_bytes * 3 + 3) / 4;
+    const size_t spare_after_sys = max_bytes > sys_needed ? (max_bytes - sys_needed) : size_t{0};
+    const size_t usr_budget = std::min(usr_needed, std::max(min_usr_section, spare_after_sys));
+    if (usr_budget <= usr_overhead) {
+        return utf8_truncate_bytes(std::string(kUsrPrefix) + last_user_text, max_bytes);
+    }
+    const std::string usr_trunc = utf8_truncate_bytes(last_user_text, usr_budget - usr_overhead);
+    if (usr_trunc.empty()) {
+        return utf8_truncate_bytes(std::string(kUsrPrefix) + last_user_text, max_bytes);
+    }
+
+    const size_t used_usr = usr_overhead + usr_trunc.size();
+    const size_t sys_budget = max_bytes > used_usr ? (max_bytes - used_usr) : size_t{0};
+    if (sys_budget <= sys_overhead) {
+        return utf8_truncate_bytes(std::string(kUsrPrefix) + last_user_text, max_bytes);
+    }
+    const std::string sys_trunc = utf8_truncate_bytes(system_text, sys_budget - sys_overhead);
+    if (sys_trunc.empty()) {
+        return utf8_truncate_bytes(std::string(kUsrPrefix) + last_user_text, max_bytes);
+    }
+
+    std::string combined;
+    combined.reserve(sys_overhead + sys_trunc.size() + used_usr);
+    combined += kSysPrefix;
+    combined += sys_trunc;
+    combined += '\n';
+    combined += kUsrPrefix;
+    combined += usr_trunc;
+    return combined;
 }
 
 ojson build_d3_request(const std::string& state) {

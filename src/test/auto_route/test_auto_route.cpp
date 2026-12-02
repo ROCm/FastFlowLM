@@ -27,6 +27,23 @@ int failures = 0;
         }                                                                        \
     } while (0)
 
+bool is_valid_utf8(const std::string& s) {
+    size_t idx = 0;
+    while (idx < s.size()) {
+        const unsigned char c = static_cast<unsigned char>(s[idx]);
+        const size_t len = (c < 0x80) ? 1
+            : ((c & 0xE0) == 0xC0) ? 2
+            : ((c & 0xF0) == 0xE0) ? 3
+            : ((c & 0xF8) == 0xF0) ? 4 : 0;
+        if (len == 0 || idx + len > s.size()) return false;
+        for (size_t k = 1; k < len; ++k) {
+            if ((static_cast<unsigned char>(s[idx + k]) & 0xC0) != 0x80) return false;
+        }
+        idx += len;
+    }
+    return true;
+}
+
 Candidate make_candidate(std::string tag, std::string device, std::string size_raw,
                          bool vision = false, bool audio = false, bool tools = true,
                          bool thinking = true, long long ctx = 16384,
@@ -150,32 +167,123 @@ void test_d3_state_builder_and_reply_parser() {
         }}}
     };
     const std::string state = build_d3_state(messages, 512);
-    CHECK(state.find("System: System instruction.") != std::string::npos);
-    CHECK(state.find("User: Latest user question.") != std::string::npos);
+    CHECK(state == "System: System instruction.\nUser: Latest user question.");
     CHECK(state.find("SECRET_EARLIER_TURN_MARKER") == std::string::npos);
     CHECK(state.find("SECRET_ASSISTANT_MARKER") == std::string::npos);
     CHECK(state.find("SECRET_IMAGE_PAYLOAD") == std::string::npos);
+    CHECK(build_d3_state(ojson::array({{{"role", "user"}, {"content", "Short prompt."}}}), 512) == "User: Short prompt.");
 
     // UTF-8 safe truncation: multi-byte CJK characters must never be cut mid-codepoint.
     std::string cjk;
     for (int i = 0; i < 600; ++i) cjk += "\xE4\xB8\xAD"; // "中" (3 bytes each)
     const ojson long_msgs = {{{"role", "user"}, {"content", cjk}}};
     const std::string trunc = build_d3_state(long_msgs, 64);
-    CHECK(!trunc.empty() && trunc.size() < cjk.size());
-    // Verify valid UTF-8 endings (no orphaned leading or truncated multi-byte sequence).
-    size_t idx = 0;
-    bool valid_utf8 = true;
-    while (idx < trunc.size()) {
-        const unsigned char c = static_cast<unsigned char>(trunc[idx]);
-        size_t len = (c < 0x80) ? 1 : ((c & 0xE0) == 0xC0) ? 2 : ((c & 0xF0) == 0xE0) ? 3 : ((c & 0xF8) == 0xF0) ? 4 : 0;
-        if (len == 0 || idx + len > trunc.size()) { valid_utf8 = false; break; }
-        for (size_t k = 1; k < len; ++k) {
-            if ((static_cast<unsigned char>(trunc[idx + k]) & 0xC0) != 0x80) { valid_utf8 = false; break; }
-        }
-        if (!valid_utf8) break;
-        idx += len;
+    CHECK(!trunc.empty() && trunc.size() <= static_cast<size_t>(64 * 4) && trunc.size() < cjk.size());
+    CHECK(is_valid_utf8(trunc));
+
+    // F1: Long system/developer prompt must never crowd out the last user turn (ASCII and multibyte).
+    const size_t default_budget = static_cast<size_t>((512 - 160) * 4);
+    {
+        const std::string long_sys(2500, 'S');
+        const std::string short_usr = "Prove there are infinitely many primes.";
+        const ojson msgs = {
+            {{"role", "system"}, {"content", long_sys}},
+            {{"role", "developer"}, {"content", "Extra developer policy."}},
+            {{"role", "user"}, {"content", short_usr}},
+        };
+        const std::string s = build_d3_state(msgs, 512);
+        CHECK(s.size() <= default_budget);
+        CHECK(is_valid_utf8(s));
+        CHECK(s.rfind("System: ", 0) == 0);
+        CHECK(s.find("\nUser: " + short_usr) != std::string::npos);
     }
-    CHECK(valid_utf8);
+    {
+        std::string long_cjk_sys;
+        for (int i = 0; i < 700; ++i) long_cjk_sys += "\xE7\xB3\xBB"; // "系" (3 bytes each, 2100 bytes)
+        const std::string short_cjk_usr = "\xE8\xAF\xB7\xE8\xAF\x81\xE6\x98\x8E\xE7\xB4\xA0\xE6\x95\xB0\xE6\x9C\x89\xE6\x97\xA0\xE7\xA9\xB7\xE5\xA4\x9A\xE4\xB8\xAA\xE3\x80\x82";
+        const ojson msgs = {
+            {{"role", "system"}, {"content", long_cjk_sys}},
+            {{"role", "user"}, {"content", short_cjk_usr}},
+        };
+        const std::string s = build_d3_state(msgs, 512);
+        CHECK(s.size() <= default_budget);
+        CHECK(is_valid_utf8(s));
+        CHECK(s.rfind("System: ", 0) == 0);
+        CHECK(s.find("\nUser: " + short_cjk_usr) != std::string::npos);
+    }
+
+    // F1: When both system and last user exceed budget, keep overall budget + UTF-8 and prioritize last user text.
+    {
+        const std::string long_sys(2000, 'S');
+        const std::string long_usr(2000, 'U');
+        const ojson msgs = {
+            {{"role", "system"}, {"content", long_sys}},
+            {{"role", "user"}, {"content", long_usr}},
+        };
+        const std::string s = build_d3_state(msgs, 512);
+        CHECK(s.size() <= default_budget);
+        CHECK(is_valid_utf8(s));
+        const size_t u_pos = s.find("\nUser: ");
+        CHECK(u_pos != std::string::npos);
+        const size_t sys_len = u_pos > 8 ? (u_pos - 8) : 0;
+        const size_t usr_len = (u_pos != std::string::npos) ? (s.size() - (u_pos + 7)) : 0;
+        CHECK(usr_len > sys_len && usr_len >= default_budget / 2);
+    }
+    {
+        const ojson msgs = {
+            {{"role", "system"}, {"content", cjk}},
+            {{"role", "user"}, {"content", cjk}},
+        };
+        const std::string s = build_d3_state(msgs, 64);
+        CHECK(s.size() <= static_cast<size_t>(64 * 4));
+        CHECK(is_valid_utf8(s));
+        const size_t u_pos = s.find("\nUser: ");
+        CHECK(u_pos != std::string::npos);
+        const size_t sys_len = u_pos > 8 ? (u_pos - 8) : 0;
+        const size_t usr_len = (u_pos != std::string::npos) ? (s.size() - (u_pos + 7)) : 0;
+        CHECK(usr_len > sys_len && usr_len >= 128);
+    }
+
+    // F1: A textless last user turn must not leak earlier assistant/tool text or substitute a prior user turn.
+    {
+        const ojson textless_last_user = {
+            {{"role", "system"}, {"content", "System policy."}},
+            {{"role", "user"}, {"content", "SECRET_PRIOR_USER_TURN"}},
+            {{"role", "assistant"}, {"content", "SECRET_ASSISTANT_REPLY"}},
+            {{"role", "tool"}, {"content", "SECRET_TOOL_OUTPUT"}},
+            {{"role", "user"}, {"content", {
+                {{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64,SECRET_IMG"}}}}
+            }}}
+        };
+        const std::string s = build_d3_state(textless_last_user, 512);
+        CHECK(s == "System: System policy.");
+        CHECK(s.find("SECRET_PRIOR_USER_TURN") == std::string::npos);
+        CHECK(s.find("SECRET_ASSISTANT_REPLY") == std::string::npos);
+        CHECK(s.find("SECRET_TOOL_OUTPUT") == std::string::npos);
+        CHECK(s.find("SECRET_IMG") == std::string::npos);
+        CHECK(s.find("User:") == std::string::npos);
+
+        const ojson no_sys_textless = {
+            {{"role", "user"}, {"content", "SECRET_PRIOR_USER_TURN"}},
+            {{"role", "assistant"}, {"content", "SECRET_ASSISTANT_REPLY"}},
+            {{"role", "tool"}, {"content", "SECRET_TOOL_OUTPUT"}},
+            {{"role", "user"}, {"content", ""}}
+        };
+        CHECK(build_d3_state(no_sys_textless, 512).empty());
+
+        const ojson no_user_at_all = {
+            {{"role", "assistant"}, {"content", "SECRET_ASSISTANT_REPLY"}},
+            {{"role", "tool"}, {"content", "SECRET_TOOL_OUTPUT"}}
+        };
+        CHECK(build_d3_state(no_user_at_all, 512).empty());
+
+        const ojson null_last_user = {
+            {{"role", "developer"}, {"content", "Developer rule."}},
+            {{"role", "user"}, {"content", "SECRET_PRIOR_USER_TURN"}},
+            {{"role", "user"}, {"content", nullptr}}
+        };
+        CHECK(build_d3_state(null_last_user, 512) == "System: Developer rule.");
+    }
 
     // Build two-question request JSON and confirm ONLY difficulty and background exist.
     const ojson d3_req = build_d3_request(state);

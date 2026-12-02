@@ -2274,11 +2274,27 @@ void RestHandler::handle_openai_route(const json& raw_request,
             };
         };
 
-        // Explicit concrete model tag: validate that tag only without semantic selection or d3.
-        const bool is_auto_preview = !has_value(request, "model") ||
+        // Only exact model "auto" runs semantic routing/d3; omitted, null, and "model-faker"
+        // preview the current default resident model using Chat's model resolution rules.
+        const bool is_auto_preview = has_value(request, "model") &&
             request.at("model").get_ref<const std::string&>() == "auto";
         if (!is_auto_preview) {
-            const std::string requested = request.at("model").get<std::string>();
+            auto locked_current_chat_tag = [this]() {
+                std::lock_guard lock(model_info_mutex);
+                return current_chat_tag();
+            };
+            bool used_default = !has_value(request, "model");
+            std::string requested = used_default
+                ? locked_current_chat_tag()
+                : request.at("model").get<std::string>();
+            if (requested == "model-faker") {
+                used_default = true;
+                requested = locked_current_chat_tag();
+            }
+            if (requested == "model-faker") {
+                send_response(openai_error_json(model_load_failed_error(requested, "")));
+                return;
+            }
             if (auto err = chat_model_error(requested)) {
                 send_response(*err);
                 return;
@@ -2320,8 +2336,18 @@ void RestHandler::handle_openai_route(const json& raw_request,
             const std::string device = std::string(flm::backend::device_for_backend(sel.backend));
             const std::string family = info.contains("details") && info["details"].is_object()
                 ? info["details"].value("family", std::string()) : std::string();
-            const bool warm = (device == "npu" && dev.warm_npu_tag == canon) ||
-                              (device == "gpu" && dev.warm_gpu_tag == canon);
+            bool warm = false;
+            {
+                std::lock_guard lock(model_info_mutex);
+                for (const auto& rec : chat_models) {
+                    if (rec && rec->tag == canon &&
+                        rec->selection.backend == sel.backend &&
+                        rec->selection.provider == sel.provider) {
+                        warm = true;
+                        break;
+                    }
+                }
+            }
             flm::route::Candidate cand;
             cand.tag = canon;
             cand.backend = sel.backend;
@@ -2347,10 +2373,12 @@ void RestHandler::handle_openai_route(const json& raw_request,
                 return;
             }
 
+            const char* preview_rule = used_default ? "default" : "explicit";
+            const char* preview_reason = used_default ? "default_model" : "explicit_model";
             json reply = {
                 {"model", canon},
-                {"rule", "explicit"},
-                {"reasons", json::array({"explicit_model"})},
+                {"rule", preview_rule},
+                {"reasons", json::array({preview_reason})},
                 {"signals", {
                     {"has_image", signals.has_image},
                     {"has_audio", signals.has_audio},
@@ -2359,7 +2387,7 @@ void RestHandler::handle_openai_route(const json& raw_request,
                     {"has_system", signals.has_system},
                     {"estimated_prompt_tokens", signals.estimated_prompt_tokens},
                     {"prompt_tokens_exact", signals.prompt_tokens_exact},
-                    {"decision_fallback_reason", "explicit_model"},
+                    {"decision_fallback_reason", preview_reason},
                 }},
                 {"decision", nullptr},
                 {"candidates", json::array({{
@@ -2377,9 +2405,10 @@ void RestHandler::handle_openai_route(const json& raw_request,
             return;
         }
 
+        // Keep the outer send_response valid in case evaluate_auto_route throws synchronously before invoking the callback.
         evaluate_auto_route(
             request, preflight.tools, preflight.effort_param, cancellation_token,
-            [send_response = std::move(send_response), decision_tag,
+            [send_response, decision_tag,
              build_device_state_json = std::move(build_device_state_json)](AutoRouteOutcome outcome, bool) {
                 if (outcome.error_json) {
                     send_response(*outcome.error_json);
@@ -2792,7 +2821,9 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             }
         } else {
             // Admission has pinned this slot until the handler unwinds. Verify the resident slot
-            // still matches the requested tag/backend, and defer promoting last_chat until validation passes.
+            // still matches the requested tag/backend; promote immediately for eligible named
+            // pinned requests (matching pre-WP-41 order) while keeping routed promotion deferred
+            // until post-load validation passes.
             const std::size_t slot_idx = target == Target::gpu ? 1 : 0;
             std::lock_guard lock(model_info_mutex);
             ChatModel* candidate_chat = chat_models[slot_idx].get();
@@ -2809,7 +2840,11 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
                 }
                 if (matches) {
                     chat = candidate_chat;
-                    pending_last_chat = slot_idx;
+                    if (report_canonical_tag) {
+                        pending_last_chat = slot_idx;
+                    } else {
+                        last_chat = slot_idx;
+                    }
                 } else {
                     refusal = "Pinned resident slot no longer matches requested model '" + expected_tag + "'.";
                 }
