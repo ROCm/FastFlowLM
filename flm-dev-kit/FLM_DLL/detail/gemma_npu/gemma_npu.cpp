@@ -767,9 +767,8 @@ void gemma_npu::Impl::_bfp_setup(int variant, int rows){
     generate_sequence(a[BFP_K].seq(), rows, D, DK, w_off_k, band_bytes(D), ACT_NONE, var);
     generate_sequence(a[BFP_V].seq(), rows, D, DV, w_off_v, band_bytes(D), ACT_NONE, var);
     generate_sequence(a[BFP_O].seq(), rows, DQ, D, w_off_o, band_bytes(DQ), ACT_NONE, var);
-    // up and gate alternate in 512-row bands: [up 0][gate 0][up 1][gate 1] ...
-    generate_sequence(a[BFP_UP].seq(), rows, D, I, w_off_upgate, 2 * band_bytes(D), ACT_NONE, var);
-    generate_sequence(a[BFP_GATE].seq(), rows, D, I, w_off_upgate + band_bytes(D), 2 * band_bytes(D), ACT_GELU, var);
+    // up and gate alternate in 512-row bands: [up 0][gate 0][up 1][gate 1] ...; both in BFP_UP's run (BFP_GATE has no sequence)
+    generate_upgate_sequence(a[BFP_UP].seq(), rows, D, I, w_off_upgate, w_off_upgate + band_bytes(D), 2 * band_bytes(D), var);
     generate_sequence(a[BFP_DOWN].seq(), rows, I, D, w_off_down, band_bytes(I), ACT_NONE, var);
     this->bfp_seq_rows[variant] = rows;
 }
@@ -1082,10 +1081,9 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_bfp(std::vector<int>& ids, void* pay
         // the in-place norm above wrote these rows of buffer_o: flush them before the down run writes buffer_o
         sync_rows_to(buffer_o, D, L_offset, L_effective);
 
-        // up and gate (GELU on the core) from one packed x, gate * up packed in one pass, then down
+        // up and gate (GELU on the core) in one run from one packed x, gate * up packed in one pass, then down
         pack(packed.hidden, buffer_x, D);
-        _prefill_call(apps[BFP_UP], layer_idx, keep, buffer_up, packed.hidden, weights);
-        _prefill_call(apps[BFP_GATE], layer_idx, keep, buffer_gate, packed.hidden, weights);
+        _prefill_call(apps[BFP_UP], layer_idx, keep, buffer_up, packed.hidden, weights, buffer_gate);
         sync_rows_from(buffer_up, INTERMEDIATE_SIZE, L_offset, L_effective);
         sync_rows_from(buffer_gate, INTERMEDIATE_SIZE, L_offset, L_effective);
         check(BFP_UP, layer_idx, buffer_x, D, buffer_up, INTERMEDIATE_SIZE, w_off_upgate, 2 * band_bytes(D), false);

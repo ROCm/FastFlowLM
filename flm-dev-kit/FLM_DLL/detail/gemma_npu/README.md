@@ -379,3 +379,12 @@ other, empty list and marks the old one retired. `forward()` (and `_prefill_with
 waited on); its runs point only at buffers that live as long as the engine, except in `update_max_length` (old K/V
 caches), which empties it at once. If a second length change comes before any `forward()`, the older retired list is
 emptied there, as before. The runlist objects are never copied. HRX builds keep the old order (an HRX run has no buffer).
+
+## Up and gate in one run (2026-12-01)
+
+The MLP's up and gate projections are one run of the block-float kernel (`generate_upgate_sequence`): the RTPs (act = none),
+every up pass into argument 0 (`buffer_up`), a wait for every up Y task, the act RTP set to GELU, every gate pass into
+argument 3 (`buffer_gate`, the xclbin's fourth buffer slot), a wait for every gate Y task. The cores read `rtp_act` once
+per pass, after the last k slab and before the pass's Y. When every up Y has arrived, every core has read its act and waits
+for the next pass's weights, which are only sent after the GELU write: the cores are in the same state as between two runs,
+and the bytes are the same as with two runs. `BFP_GATE` has no sequence any more (its slot is kept for `FLM_GEMMA3_BFP_CHECK`).

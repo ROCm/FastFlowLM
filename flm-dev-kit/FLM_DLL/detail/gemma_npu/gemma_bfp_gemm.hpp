@@ -207,12 +207,27 @@ inline void pack_tiles(uint8_t* dst, const uint16_t* a, const uint16_t* b, size_
     }
 }
 
-/// \brief The control sequence of one projection Y[L, Dout] = act(X[L, Din] W^T): X is kernel argument 1, Y argument 0, the layer
-///        weight buffer argument 2. `weight_offset` is the byte offset of the matrix in it, `band_stride` the bytes between its
-///        512-row bands (band_bytes(Din) for a plain matrix; twice that for up and gate, which alternate band by band).
-///        Every Y task issues a token and every token is waited; the X and W reads issue none (they are done before the last Y).
-inline void generate_sequence(npu_sequence* seq, uint32_t L, uint32_t Din, uint32_t Dout, size_t weight_offset, size_t band_stride,
-                              int activation, const variant_t& var) {
+/// the runtime parameters of all 16 cores: k slabs per output pass (`k_slabs` 0: leave it) and the activation
+inline void write_rtps(npu_sequence* seq, uint32_t k_slabs, int activation, const variant_t& var) {
+    for (int row = 2; row < 6; row += 2) {
+        for (uint32_t col = 0; col < COLUMNS; col++) {
+            npu_tiles tile = get_tile(row, col);
+            if (k_slabs) seq->rtp_write(tile, var.ct_even, k_slabs);
+            seq->rtp_write(tile, var.act_even, activation);
+        }
+    }
+    for (int row = 3; row < 6; row += 2) {
+        for (uint32_t col = 0; col < COLUMNS; col++) {
+            npu_tiles tile = get_tile(row, col);
+            if (k_slabs) seq->rtp_write(tile, var.ct_odd, k_slabs);
+            seq->rtp_write(tile, var.act_odd, activation);
+        }
+    }
+}
+
+/// every pass of Y[L, Dout] = X[L, Din] W^T into kernel argument `y_arg`, then a wait for every Y task still open
+inline void emit_passes(npu_sequence* seq, uint32_t L, uint32_t Din, uint32_t Dout, size_t weight_offset, size_t band_stride,
+                        int y_arg, const variant_t& var) {
     const npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};   // not static: a static local of an inline function is one object per process
     assert(L % var.pass_rows() == 0 && Din % K_PER_SLAB == 0 && Dout % OUT_PER_PASS == 0);
 
@@ -222,22 +237,6 @@ inline void generate_sequence(npu_sequence* seq, uint32_t L, uint32_t Din, uint3
     const uint32_t x_block_bytes = (uint32_t)(k_slabs * var.slab_bytes());
     const uint32_t w_group_bytes = (uint32_t)((size_t)OUT_PER_CORE * Din * 5 / 8);
     const uint32_t m = var.rows_per_core;
-
-    seq->clear_cmds();
-    for (int row = 2; row < 6; row += 2) {
-        for (uint32_t col = 0; col < COLUMNS; col++) {
-            npu_tiles tile = get_tile(row, col);
-            seq->rtp_write(tile, var.ct_even, k_slabs);
-            seq->rtp_write(tile, var.act_even, activation);
-        }
-    }
-    for (int row = 3; row < 6; row += 2) {
-        for (uint32_t col = 0; col < COLUMNS; col++) {
-            npu_tiles tile = get_tile(row, col);
-            seq->rtp_write(tile, var.ct_odd, k_slabs);
-            seq->rtp_write(tile, var.act_odd, activation);
-        }
-    }
 
     for (uint32_t i = 0; i < row_passes; i++) {
         for (uint32_t j = 0; j < out_passes; j++) {
@@ -259,10 +258,10 @@ inline void generate_sequence(npu_sequence* seq, uint32_t L, uint32_t Din, uint3
                 seq->npu_dma_memcpy_nd(sizeof(char), 2, MM2S, IT[c + 4], w_bd_hi, it_channel_1,
                     {0, 0, 0, (uint32_t)(w_band + (size_t)(c + 4) * w_group_bytes)},
                     {1, 1, 1, w_group_bytes}, {0, 0, 0, 1}, -1, 0, false, aggressive_cache);
-                seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[c], y_bd_lo, it_channel_0,
+                seq->npu_dma_memcpy_nd(2, y_arg, S2MM, IT[c], y_bd_lo, it_channel_0,
                     {0, 0, 0, (uint32_t)(y_offset + (size_t)c * m * Dout)},
                     {1, 1, m, OUT_PER_CORE * 4}, {0, 0, Dout, 1}, -1, 0, true);
-                seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[c + 4], y_bd_hi, it_channel_0,
+                seq->npu_dma_memcpy_nd(2, y_arg, S2MM, IT[c + 4], y_bd_hi, it_channel_0,
                     {0, 0, 0, (uint32_t)(y_offset + (size_t)c * m * Dout + OUT_PER_CORE * 4)},
                     {1, 1, m, OUT_PER_CORE * 4}, {0, 0, Dout, 1}, -1, 0, true);
                 seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[2 * c], x_bd, it_channel_0,
@@ -281,6 +280,30 @@ inline void generate_sequence(npu_sequence* seq, uint32_t L, uint32_t Din, uint3
         seq->npu_dma_wait(IT[r], S2MM, it_channel_0);
         seq->npu_dma_wait(IT[r + 4], S2MM, it_channel_0);
     }
+}
+
+/// \brief The control sequence of one projection Y[L, Dout] = act(X[L, Din] W^T): X is kernel argument 1, Y argument 0, the layer
+///        weight buffer argument 2. `weight_offset` is the byte offset of the matrix in it, `band_stride` the bytes between its
+///        512-row bands (band_bytes(Din) for a plain matrix; twice that for up and gate, which alternate band by band).
+///        Every Y task issues a token and every token is waited; the X and W reads issue none (they are done before the last Y).
+inline void generate_sequence(npu_sequence* seq, uint32_t L, uint32_t Din, uint32_t Dout, size_t weight_offset, size_t band_stride,
+                              int activation, const variant_t& var) {
+    seq->clear_cmds();
+    write_rtps(seq, Din / K_PER_SLAB, activation, var);
+    emit_passes(seq, L, Din, Dout, weight_offset, band_stride, 0, var);
+    seq->cmds2seq();
+}
+
+/// \brief up (no activation) into argument 0, then gate (GELU) into argument 3, in one run. The cores read the activation once a
+///        pass, after its last k slab and before its Y: once every up Y has arrived they wait for the next pass's data, which
+///        comes only after the GELU write (README "Up and gate in one run").
+inline void generate_upgate_sequence(npu_sequence* seq, uint32_t L, uint32_t Din, uint32_t Dout, size_t up_offset,
+                                     size_t gate_offset, size_t band_stride, const variant_t& var) {
+    seq->clear_cmds();
+    write_rtps(seq, Din / K_PER_SLAB, ACT_NONE, var);
+    emit_passes(seq, L, Din, Dout, up_offset, band_stride, 0, var);
+    write_rtps(seq, 0, ACT_GELU, var);
+    emit_passes(seq, L, Din, Dout, gate_offset, band_stride, 3, var);
     seq->cmds2seq();
 }
 
