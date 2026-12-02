@@ -130,6 +130,7 @@ struct gemma_npu::Impl{
     void _ring_rows_save(buffer<bf16>& ring, bf16* saved, size_t rows);
     void _ring_rows_load(buffer<bf16>& ring, const bf16* saved, size_t rows);
     void _ring_rows_zero(buffer<bf16>& ring, size_t from, size_t to);
+    void _ring_positions_sync(buffer<bf16>& ring, size_t pos_begin, size_t pos_end, bool to_device);
     /// @brief one layer as the kv_rows_* helpers see it: its syncs cover only rows [row0, row0 + rows) of the four streams
     struct kv_rows_view {
         buffer<bf16>* cache;

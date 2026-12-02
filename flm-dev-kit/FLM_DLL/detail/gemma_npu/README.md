@@ -161,6 +161,9 @@ changed in `_prefill_with_mm` and around it:
   `[in_memory, L_end)` of its 4 regions are flushed; the rest of the window is still zero from `_zero_temp_cache`,
   which now zeroes only the rows prefills wrote (`temp_rows_lo` / `temp_rows_hi`; the whole buffer only when
   `temp_dirty`, i.e. never zeroed). Was 2 x 256 MB per sliding layer.
+- **Sliding ring fill**: reads back only the ring rows of positions `[in_memory, L_begin)` and flushes only the rows
+  it wrote (`_ring_positions_sync`: one row range, or two when the positions wrap). Was the whole 4 MB ring both ways
+  per sliding layer, ~3.4 ms per 128-token prompt on Krackan.
 - **Global K/V fill**: only rows `[L_begin, L_end)` of the 4 regions are synced (was the whole bf16 region, 256 MB,
   both ways); `dirty_rows` now also grows here, so a prefill that fails half-way still gets its rows cleared.
 - **clear_context**: global layers zero only rows below `dirty_rows + 1` and the packed units below

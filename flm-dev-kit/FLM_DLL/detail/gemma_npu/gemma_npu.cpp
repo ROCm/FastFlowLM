@@ -696,7 +696,6 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* payl
 
         if (is_sliding_window(layer_idx)){
             fill_kv_cache_sliding(this->sliding_temp_cache, buffer_k, buffer_v, L_offset, L_begin, L_end, L_effective, sliding_l_begin, L_end_chunked, layer_idx);
-            this->kv_caches[layer_idx].sync_to_device(kv_bf16_elems(layer_idx));
         }
         else{
             fill_kv_cache(buffer_k, buffer_v, L_offset, L_begin, L_effective, layer_idx);
@@ -1041,7 +1040,6 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_bfp(std::vector<int>& ids, void* pay
         const bool npu_attn = !host_attn || this->bfp_check;
         if (is_sliding_window(layer_idx)){
             fill_kv_cache_sliding(this->sliding_temp_cache, buffer_k, buffer_v, L_offset, L_begin, L_end, L_effective, sliding_l_begin, L_end_chunked, layer_idx, npu_attn);
-            this->kv_caches[layer_idx].sync_to_device(kv_bf16_elems(layer_idx));
         }
         else{
             fill_kv_cache(buffer_k, buffer_v, L_offset, L_begin, L_effective, layer_idx);
@@ -1243,8 +1241,9 @@ void gemma_npu::Impl::fill_kv_cache_sliding(buffer<bf16>& local_kv_cache, buffer
     tensor_2d<bf16> k_cache(buffer_k, DK / 2, L_offset * 2);
     tensor_2d<bf16> v_cache(buffer_v, DV / 2, L_offset * 2);
 
-    // part 2 reads the ring the array wrote; the scratch is only written by the host, so it is not read back
-    this->kv_caches[layer_idx].sync_from_device(kv_bf16_elems(layer_idx));
+    // part 2 reads the ring rows of positions [in_memory, L_begin) the array wrote; the scratch is only written by the host,
+    // so it is not read back
+    this->_ring_positions_sync(this->kv_caches[layer_idx], in_memory, L_begin, false);
 
     buffer<bf16> system_k01 = buffer<bf16>(this->kv_caches[layer_idx].data() + this->sliding_K01_offset, SLIDING_WINDOW * DK / 2);
     buffer<bf16> system_k23 = buffer<bf16>(this->kv_caches[layer_idx].data() + this->sliding_K23_offset, SLIDING_WINDOW * DK / 2);
@@ -1294,6 +1293,7 @@ void gemma_npu::Impl::fill_kv_cache_sliding(buffer<bf16>& local_kv_cache, buffer
         memcpy(tensor_system_v01[ring_idx].data(), v_cache[2 * i].data(), row_bytes);
         memcpy(tensor_system_v23[ring_idx].data(), v_cache[2 * i + 1].data(), row_bytes);
     }
+    this->_ring_positions_sync(this->kv_caches[layer_idx], L_begin + ring_first, L_end, true);
 
     // only rows [in_memory, L_end) of the scratch were written; parts 1 and 4 are still zero from _zero_temp_cache
     const size_t offsets[4] = {this->K01_offset, this->K23_offset, this->V01_offset, this->V23_offset};
@@ -1800,6 +1800,30 @@ void gemma_npu::Impl::_ring_rows_zero(buffer<bf16>& ring, size_t from, size_t to
     for (int s = 0; s < 4; s++){
         memset(static_cast<void*>(ring.data() + offsets[s] + from * row), 0, (to - from) * row * sizeof(bf16));
         ring.sync_range_to_device_exact((offsets[s] + from * row) * sizeof(bf16), (to - from) * row * sizeof(bf16));
+    }
+}
+
+// the ring rows of positions [pos_begin, pos_end) (at most SLIDING_WINDOW of them): one row range, or two when they wrap
+void gemma_npu::Impl::_ring_positions_sync(buffer<bf16>& ring, size_t pos_begin, size_t pos_end, bool to_device){
+    if (pos_end <= pos_begin) return;
+    const size_t offsets[4] = {sliding_K01_offset, sliding_K23_offset, sliding_V01_offset, sliding_V23_offset};
+    const size_t row_bytes = DK / 2 * sizeof(bf16);
+    const size_t window = static_cast<size_t>(SLIDING_WINDOW);
+    const size_t count = std::min(pos_end - pos_begin, window);
+    const size_t first = pos_begin % window;
+    const size_t head_rows = std::min(count, window - first);
+    const size_t ranges[2][2] = {{first, head_rows}, {0, count - head_rows}};
+    for (const auto& range : ranges){
+        if (range[1] == 0) continue;
+        for (int s = 0; s < 4; s++){
+            const size_t offset_bytes = offsets[s] * sizeof(bf16) + range[0] * row_bytes;
+            if (to_device){
+                ring.sync_range_to_device_exact(offset_bytes, range[1] * row_bytes);
+            }
+            else{
+                ring.sync_range_from_device_exact(offset_bytes, range[1] * row_bytes);
+            }
+        }
     }
 }
 
