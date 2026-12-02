@@ -37,16 +37,26 @@ def discovery(api: Api):
 def passive_model_selection(api: Api):
     status, _, body = call(api, "POST", "/tokenize", {"model": "no-such-wp11-model", "content": "hi"})
     expect(status == 404 and body["error"]["param"] == "model", str(body))
-    status, _, body = call(api, "GET", "/health")
+    status, _, health = call(api, "GET", "/health")
     if os.getenv("FLM_TEST_NO_ENGINE") == "1":
+        expect(status == 200 and health == {"status": "ok", "model": None}, str(health))
+        status, _, body = call(api, "POST", "/tokenize", {"content": "hi"})
         expect(status == 503 and body["error"]["code"] == 503, str(body))
+        status, _, models = call(api, "GET", "/v1/models")
+        expect(status == 200 and models["data"], str(models))
+        status, _, body = call(api, "POST", "/tokenize", {"model": models["data"][0]["id"], "content": "hi"})
+        expect(status == 409 and body["error"]["param"] == "model", str(body))
         return
-    expect(status == 200 and body == {"status": "ok"}, str(body))
+    status_ps, _, resident = call(api, "GET", "/api/ps")
+    expect(status_ps == 200, str(resident))
+    loaded = {r["model"] for r in resident["models"] if r["model"] != "model-faker"}
+    expected_model = next(iter(loaded)) if loaded else None
+    expect(status == 200 and health == {"status": "ok", "model": expected_model}, str(health))
+    if not loaded:
+        status, _, body = call(api, "POST", "/tokenize", {"content": "hi"})
+        expect(status == 503 and body["error"]["code"] == 503, str(body))
     status, _, body = call(api, "GET", "/v1/models")
     expect(status == 200, str(body))
-    status, _, resident = call(api, "GET", "/api/ps")
-    expect(status == 200, str(resident))
-    loaded = {r["model"] for r in resident["models"]}
     other = next(r["id"] for r in body["data"] if r["id"] not in loaded)
     status, _, body = call(api, "POST", "/tokenize", {"model": other, "content": "hi"})
     expect(status == 409 and body["error"]["param"] == "model", str(body))
@@ -60,7 +70,7 @@ def resident_prompt(api: Api):
     if api.model not in ("qwen3:4b", "qwen3:0.6b") or os.getenv("FLM_TEST_NO_ENGINE") == "1":
         raise Skip("requires a loaded built-in Qwen3 frontend")
     status, _, body = call(api, "GET", "/health")
-    expect(status == 200 and body == {"status": "ok"}, str(body))
+    expect(status == 200 and body == {"status": "ok", "model": api.model}, str(body))
 
     def post(path, **fields):
         status, _, body = call(api, "POST", path, {"model": api.model, **fields})

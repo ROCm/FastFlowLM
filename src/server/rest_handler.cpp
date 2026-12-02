@@ -663,6 +663,12 @@ bool RestHandler::ensure_model_loaded(const std::string& model_tag,
         if (auto_chat_engine && current_model_tag == plan.tag && loaded_selection.backend == plan.selection.backend &&
             loaded_selection.provider == plan.selection.provider) return true;
 
+        struct LoadGuard {
+            std::atomic<bool>& flag;
+            explicit LoadGuard(std::atomic<bool>& f) : flag(f) { flag.store(true, std::memory_order_release); }
+            ~LoadGuard() { flag.store(false, std::memory_order_release); }
+        } loading_guard(model_loading_);
+
         auto* device = plan.prepare_device(npu_device_inst, power_mode);
         switch (downloader.is_model_downloaded(plan.tag, false, /*fast_check=*/true)) {
             case ModelDownloader::ModelStatus::Ready:
@@ -1306,10 +1312,8 @@ json RestHandler::model_inventory(std::string_view target) {
         bool installed = false;
         try {
             installed = downloader.is_model_downloaded(tag, true, true) == ModelDownloader::ModelStatus::Ready;
-        } catch (const nlohmann::json::exception&) {
-            // A partial or malformed package is not usable. Keep the other entries visible.
-        } catch (const std::runtime_error&) {
-            // The package may have disappeared between the presence check and opening its config.
+        } catch (const std::exception&) {
+            // A partial, malformed, or vanished package is not usable. Keep the other entries visible.
         }
         row["installed"] = installed;
         if (!id.empty()) return row;
@@ -1324,9 +1328,10 @@ json RestHandler::model_inventory(std::string_view target) {
 
 json RestHandler::health() {
     std::lock_guard lock(model_info_mutex);
-    if (current_model_tag == "model-faker")
-        return flm::error_model::make_error(503, "No chat model is ready");
-    return json{{"status", "ok"}};
+    if (model_loading_.load(std::memory_order_acquire))
+        return flm::error_model::make_error(503, "Model load in progress");
+    return json{{"status", "ok"},
+                {"model", current_model_tag == "model-faker" ? json(nullptr) : json(current_model_tag)}};
 }
 
 ///@brief Handle the ps request

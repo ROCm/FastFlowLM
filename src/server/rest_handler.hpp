@@ -7,6 +7,7 @@
  *  \version 0.9.24
  */
 #pragma once
+#include <atomic>
 #include <optional>
 #include <mutex>
 
@@ -170,6 +171,7 @@ private:
         bool default_think;
     };
     std::shared_ptr<DiagnosticFrontend> diagnostic_frontend;
+    std::atomic<bool> model_loading_{false};
     std::string current_model_tag = "model-faker";
     std::string loaded_backend;
     std::string default_model_tag;
