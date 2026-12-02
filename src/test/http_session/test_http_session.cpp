@@ -263,8 +263,14 @@ void reuse_one_socket() {
     server.register_handler("POST", "/echo", [](const auto& request, auto reply, auto, auto, auto) {
         reply(request.body());
     });
+    std::mutex token_mutex;
+    std::shared_ptr<CancellationToken> stream_token;
     // The producer keeps running after its final chunk; nothing it writes then reaches the next reply.
-    server.register_handler("POST", "/v1/completions", [](const auto&, auto, auto stream, auto, auto) {
+    server.register_handler("POST", "/v1/completions", [&](const auto&, auto, auto stream, auto, auto token) {
+        {
+            std::lock_guard lock(token_mutex);
+            stream_token = token;
+        }
         stream("a", false);
         stream("b", true);
         std::this_thread::sleep_for(200ms);
@@ -301,6 +307,12 @@ void reuse_one_socket() {
     id(streamed);
     require(kept(peer, buffer, 200).body() == "1" && kept(peer, buffer, 200).body() == "2",
             "pipelined requests were not answered in order");
+    // The next request was read, so the stream's watcher was retired with its token.
+    const auto retired = [&] {
+        std::lock_guard lock(token_mutex);
+        return stream_token && stream_token->completed() && !stream_token->cancelled();
+    };
+    require(retired(), "a reused connection did not retire the finished stream's token");
     for (int served = 5; served < 99; ++served) {
         send(peer, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
         id(kept(peer, buffer, 200));
@@ -311,6 +323,7 @@ void reuse_one_socket() {
     require(last[http::field::connection] == "close", "the 100th request did not announce close");
     id(last);
     closed(peer, buffer, "the 100th reply did not close the connection");
+    require(retired(), "closing the connection cancelled an earlier request's token");
     require(ids.size() == v1, "a connection repeated a request ID");
     auto again = connect(io, server);
     beast::flat_buffer again_buffer;

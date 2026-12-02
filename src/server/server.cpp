@@ -260,6 +260,8 @@ void HttpSession::start() {
 void HttpSession::read_request() {
     beast::error_code ignored;
     socket_.cancel(ignored);
+    // Retire the finished request's token: a watcher wakeup already queued must not cancel it.
+    if (cancellation_token_) cancellation_token_->complete();
     cancellation_token_.reset();
     is_streaming_.store(false);
     stream_finished_.store(false);
@@ -581,7 +583,8 @@ void HttpSession::start_client_disconnect_monitor(std::shared_ptr<CancellationTo
     auto self = shared_from_this();
     socket_.async_wait(tcp::socket::wait_read,
         net::bind_executor(strand_, [self, token](beast::error_code ec) {
-            if (!token || token->cancelled() || token->completed()) {
+            // A watcher of an earlier request on this connection has nothing left to cancel.
+            if (!token || token != self->cancellation_token_ || token->cancelled() || token->completed()) {
                 return;
             }
 

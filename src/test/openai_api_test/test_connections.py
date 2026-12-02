@@ -196,6 +196,44 @@ def closed_requests_and_errors_end_the_connection(api: Api) -> None:
             expect(data[9:12] == b"%d" % status, f"{request.splitlines()[0]!r}: {data[:40]!r}")
 
 
+OLLAMA_FAULT = "FLM_TEST_PREFILL_FAULT: say hi."  # the test_errors.py hook
+
+
+@case
+def ollama_failures_end_the_connection(api: Api) -> None:
+    """A failed /api/generate or /api/chat ends its connection, even when its reply is a 200.
+
+    Needs a server started with FLM_TEST_PREFILL_FAULT=false: the refused prefill then answers
+    {"error": "Max length reached"}, or done_reason "error" on non-streaming /api/chat, with
+    HTTP 200. With =throw every reply is a 500, which closes anyway.
+    """
+    host, port = address(api)
+    requests = [("/api/generate", {"model": api.model, "prompt": OLLAMA_FAULT, "stream": stream})
+                for stream in (True, False)]
+    requests += [("/api/chat", {"model": api.model, "messages": user(OLLAMA_FAULT), "stream": stream})
+                 for stream in (True, False)]
+    for n, (path, body) in enumerate(requests):
+        where = f"{path} stream={body['stream']}"
+        payload = json.dumps(body).encode()
+        with socket.create_connection((host, port), timeout=api.timeout) as sock:
+            # A second request on the same socket must not be answered.
+            sock.sendall(f"POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+                         f"Content-Length: {len(payload)}\r\n\r\n".encode() + payload
+                         + b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            data = b""
+            try:
+                while chunk := sock.recv(65536):
+                    data += chunk
+            except ConnectionResetError:
+                pass  # unread pipelined bytes may turn the close into a reset
+        first = data.split(b"HTTP/1.1 ")[1] if data.startswith(b"HTTP/1.1 ") else b""
+        if not (first.startswith(b"500") or (first.startswith(b"200") and b'"error"' in first)):
+            if n == 0:
+                raise flm_api.Skip("the server was not started with FLM_TEST_PREFILL_FAULT")
+            expect(False, f"{where}: the injected fault did not fail the request: {data[:300]!r}")
+        expect(data.count(b"HTTP/1.1 ") == 1, f"{where}: {data.count(b'HTTP/1.1 ')} replies on one connection")
+
+
 @case
 def dropped_streams_release_their_slot(api: Api) -> None:
     """More hang-ups mid-stream than the limit allows leave the limit intact."""
