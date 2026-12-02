@@ -1,14 +1,14 @@
 name: Sign DLLs
 description: >
-  Signs every *.dll under a directory, in place, through the signing workflow
-  (.github/script/ci/sign_files.py). Run it on the self-hosted signing runner:
-  only that runner can reach the signing server and its staging directory.
-  The DLLs are sent flat, so two DLLs of one name under the directory fail
-  the step.
+  Signs every *.dll and *.exe (flm.exe) under a directory, in place, through
+  the signing workflow (.github/script/ci/sign_files.py). Run it on the
+  self-hosted signing runner: only that runner can reach the signing server
+  and its staging directory. The files are sent flat, so two files of one
+  name under the directory fail the step.
 
 inputs:
   directory:
-    description: The directory whose DLLs to sign, subdirectories included, relative to the workspace.
+    description: The directory whose DLLs and EXEs to sign, subdirectories included, relative to the workspace.
     required: true
   token:
     description: Token for the signing server, allowed to dispatch the signing workflow.

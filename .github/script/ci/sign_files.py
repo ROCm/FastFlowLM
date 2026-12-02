@@ -3,7 +3,7 @@
 # Portions of this file consist of AI-generated content.
 """Sign Windows binaries in place through the signing workflow.
 
-    sign_files.py --kind dll --path <dir>  [signing options]
+    sign_files.py --kind dll --path <dir>  [signing options]   (every .dll and .exe)
     sign_files.py --kind msi --path <file> [signing options]
 
 The signing workflow lives on a separate GitHub server that a public runner
@@ -46,6 +46,8 @@ FIND_RUN_SECONDS = 300
 OLE_MAGIC = bytes.fromhex("d0cf11e0a1b11ae1")
 MSI_SIGNATURE_STREAM = "\x05DigitalSignature".encode("utf-16-le")
 PE_HEADER_PROBE = 4096
+# What --kind dll signs: the DLLs and the executables beside them (flm.exe).
+PE_SUFFIXES = {".dll", ".exe"}
 
 
 def fail(message: str) -> NoReturn:
@@ -100,15 +102,15 @@ def collect(kind: str, path: Path) -> list[Path]:
         return [path]
     if not path.is_dir():
         fail(f"{path} is not a directory")
-    files = sorted(p for p in path.rglob("*") if p.is_file() and p.suffix.lower() == ".dll")
+    files = sorted(p for p in path.rglob("*") if p.is_file() and p.suffix.lower() in PE_SUFFIXES)
     if not files:
-        fail(f"no .dll files under {path}")
+        fail(f"no .dll or .exe files under {path}")
     # The signing workflow takes a flat folder, so the names must be unique.
     seen: dict[str, Path] = {}
     for f in files:
         other = seen.setdefault(f.name.lower(), f)
         if other is not f:
-            fail(f"two DLLs named {f.name}: {other} and {f}")
+            fail(f"two files named {f.name}: {other} and {f}")
     return files
 
 

@@ -3,8 +3,8 @@ description: >
   Signs one .msi, in place, through the signing workflow
   (.github/script/ci/sign_files.py). Run it on the self-hosted signing runner:
   only that runner can reach the signing server and its staging directory.
-  Sign the DLLs (sign-dlls) before the MSI is built, since the MSI carries
-  them.
+  Sign the DLLs and flm.exe (sign-dlls) before the MSI is built, since the
+  MSI carries them.
 
 inputs:
   msi:

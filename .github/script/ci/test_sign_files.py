@@ -87,21 +87,22 @@ class SignatureCheckTest(Case):
 
 
 class CollectTest(Case):
-    def test_dlls_in_subdirectories(self):
+    def test_dlls_and_exes_in_subdirectories(self):
         self.write("dist/a.dll", b"")
         self.write("dist/sub/B.DLL", b"")
         self.write("dist/flm.exe", b"")
+        self.write("dist/model_list.json", b"")
         found = sf.collect("dll", self.root / "dist")
-        self.assertEqual(sorted(p.name for p in found), ["B.DLL", "a.dll"])
+        self.assertEqual(sorted(p.name for p in found), ["B.DLL", "a.dll", "flm.exe"])
 
     def test_same_name_twice_fails(self):
         self.write("dist/a.dll", b"")
         self.write("dist/sub/A.dll", b"")
-        self.assertFails(sf.collect, "dll", self.root / "dist", contains="two DLLs named")
+        self.assertFails(sf.collect, "dll", self.root / "dist", contains="two files named")
 
-    def test_no_dlls_fails(self):
-        self.write("dist/flm.exe", b"")
-        self.assertFails(sf.collect, "dll", self.root / "dist", contains="no .dll files")
+    def test_nothing_to_sign_fails(self):
+        self.write("dist/model_list.json", b"")
+        self.assertFails(sf.collect, "dll", self.root / "dist", contains="no .dll or .exe files")
 
     def test_msi_must_be_an_msi_file(self):
         self.assertEqual(sf.collect("msi", self.write("flm-setup.msi", b"")), [self.root / "flm-setup.msi"])
@@ -150,6 +151,7 @@ class MainTest(Case):
             ]}
 
         self.write("dist/a.dll", pe(False))
+        self.write("dist/flm.exe", pe(False))
         staging = self.root / "staging"
         argv = ["--kind", "dll", "--path", str(self.root / "dist"), "--api-url", "https://h/api/v3",
                 "--repository", "o/r", "--workflow", "signing_ci.yml", "--ref", "main",
@@ -167,6 +169,7 @@ class MainTest(Case):
         result, staging = self.run_main("success")
         self.assertEqual(result, 0)
         self.assertTrue(sf.pe_is_signed(self.root / "dist/a.dll"))
+        self.assertTrue(sf.pe_is_signed(self.root / "dist/flm.exe"))
         self.assertEqual(list(staging.iterdir()), [])
 
     def test_failed_run_leaves_input_unsigned(self):
