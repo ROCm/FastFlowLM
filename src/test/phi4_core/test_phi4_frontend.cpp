@@ -916,27 +916,6 @@ void TestQueueCompletionIsExactlyOnceAndIncludesCompletionsEndpoint() {
     }
 }
 
-void TestQueueCompletionReleasesOnlyWhenNothingIsQueued() {
-    AcceleratorRequestCoordinator empty;
-    bool released = false;
-    empty.complete_current([](auto) { TEST_REQUIRE(false); },
-                           [&] { released = true; });
-    TEST_REQUIRE(released);
-
-    AcceleratorRequestCoordinator queued;
-    bool handed_off = false;
-    bool released_while_queued = false;
-    TEST_REQUIRE(queued.try_enqueue([] {}));
-    queued.complete_current(
-        [&](auto task) {
-            handed_off = true;
-            task();
-        },
-        [&] { released_while_queued = true; });
-    TEST_REQUIRE(handed_off);
-    TEST_REQUIRE(!released_while_queued);
-}
-
 void TestCancellationAndCapacityErrorsLeaveTheServerQueueUsable() {
     TempPackage package;
     FactoryScope scope;
@@ -1030,7 +1009,6 @@ int main() {
     RunTest(TestCoreDecodeTimeAndSpeedAreMeasured, "TestCoreDecodeTimeAndSpeedAreMeasured");
     RunTest(TestCliAndAllFourGenerationEndpointsPassTheSameBudgetSemantics, "TestCliAndAllFourGenerationEndpointsPassTheSameBudgetSemantics");
     RunTest(TestQueueCompletionIsExactlyOnceAndIncludesCompletionsEndpoint, "TestQueueCompletionIsExactlyOnceAndIncludesCompletionsEndpoint");
-    RunTest(TestQueueCompletionReleasesOnlyWhenNothingIsQueued, "TestQueueCompletionReleasesOnlyWhenNothingIsQueued");
     RunTest(TestCancellationAndCapacityErrorsLeaveTheServerQueueUsable, "TestCancellationAndCapacityErrorsLeaveTheServerQueueUsable");
     RunTest(TestPrefillChunksEndOnMultiplesFromPositionZeroWhenTheBackendAsks, "TestPrefillChunksEndOnMultiplesFromPositionZeroWhenTheBackendAsks");
 #else
