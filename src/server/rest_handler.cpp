@@ -1898,7 +1898,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& sink,
             std::optional<bool> preflight_override;
             if (!read_template_think(preflight_override)) return;
         }
-        if (model == "model-faker" && !auto_chat_engine) {
+        if (model == "model-faker" && !chat_models[last_chat]) {
             sink.on_error(model_load_failed_error(model, {}));
             return;
         }
