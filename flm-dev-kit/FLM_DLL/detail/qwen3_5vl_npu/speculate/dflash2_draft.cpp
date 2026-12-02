@@ -453,6 +453,7 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
             TM(mm(L.v, xc.data(), T, vn.data(), KVD));
         }
         const auto t_attn = now();
+#pragma omp parallel for num_threads(OMP_T) schedule(static)
         for (int t = 0; t < T; t++) {
             float* qt = &q[(size_t)t * QD];
             for (int hh = 0; hh < H; hh++) rms(qt + hh * HD, qt + hh * HD, L.q_norm.data(), HD);
@@ -467,8 +468,9 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
             std::fill(cm.begin(), cm.end(), 0.0f);
             std::fill(cl.begin(), cl.end(), 0.0f);
             s.be->attn_ctx(l, q.data(), T, QS, a, s.base, cm.data(), cl.data(), o.data());
-            for (int t = 0; t < T; t++)
-                for (int hh = 0; hh < H; hh++) {
+#pragma omp parallel for num_threads(OMP_T) schedule(static)
+            for (int th = 0; th < T * H; th++) {
+                    const int t = th / H, hh = th % H;
                     const int kv = hh / (H / KVH);
                     const float* qh = &q[(size_t)t * QD + hh * HD];
                     float sj[T], M = cm[(size_t)t * H + hh];
@@ -538,20 +540,27 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
             std::memcpy(&d1[(size_t)t * 2 * NG], &dyn[(size_t)t * 640 + 2 * NG], 2 * NG * sizeof(float));
         }
         impl::conv(x.data(), d0.data(), L.m_base.data(), T, xc.data());
+        // silu(g) * u into g; the NPU's gu rows are [g FF][u FF] per token, read in place
+        const float* gp = g.data();
+        const float* up = u.data();
+        size_t ld = FF;
         if (s.be) {
             TM(s.be->run(s.bid[l].gu, xc.data(), T, gu.data(), 2 * FF));
-            for (int t = 0; t < T; t++) {
-                std::memcpy(&g[(size_t)t * FF], &gu[(size_t)t * 2 * FF], FF * 4);
-                std::memcpy(&u[(size_t)t * FF], &gu[(size_t)t * 2 * FF + FF], FF * 4);
-            }
+            gp = gu.data();
+            up = gu.data() + FF;
+            ld = 2 * FF;
         } else {
             TM(mm(L.gate, xc.data(), T, g.data(), FF));
             TM(mm(L.up, xc.data(), T, u.data(), FF));
         }
-        const int64_t nff = (int64_t)T * FF;
 #pragma omp parallel for num_threads(OMP_T) schedule(static)
-        // silu: exp(-g) overflows below g = -88, and -ffast-math makes g / inf a NaN there; the clamp keeps silu = -0 exactly
-        for (int64_t i = 0; i < nff; i++) g[(size_t)i] = g[(size_t)i] / (1.0f + std::exp(std::min(-g[(size_t)i], 80.0f))) * u[(size_t)i];
+        for (int t = 0; t < T; t++) {
+            const float* gt = gp + (size_t)t * ld;
+            const float* ut = up + (size_t)t * ld;
+            float* o = &g[(size_t)t * FF];
+            // silu: exp(-g) overflows below g = -88, and -ffast-math makes g / inf a NaN there; the clamp keeps silu = -0 exactly
+            for (int i = 0; i < FF; i++) o[i] = gt[i] / (1.0f + std::exp(std::min(-gt[i], 80.0f))) * ut[i];
+        }
         if (s.be) TM(s.be->run(s.bid[l].down, g.data(), T, y.data(), D));
         else TM(mm(L.down, g.data(), T, y.data(), D));
         impl::conv(y.data(), d1.data(), L.m_base.data() + 2 * D, T, xc.data());

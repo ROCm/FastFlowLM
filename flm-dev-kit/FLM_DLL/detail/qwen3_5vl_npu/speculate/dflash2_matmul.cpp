@@ -627,16 +627,18 @@ void npu_matmul::run_q4k(int id, const float* X, int T, float* Y, int ldy) {
     s.io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, mx.y_units * YU * 4 * NCH, 0);
     const auto t3 = std::chrono::steady_clock::now();
     const float* y = (const float*)s.io.data();
-    for (int t = 0; t < T; t++) std::memset(Y + (size_t)t * ldy, 0, (size_t)mx.N * 4);
-    for (int c = 0; c < NCH; c++)
-        for (int j = 0; j < mx.ng[c]; j++) {
-            const int row0 = 96 * (mx.g0[c] + j), n = std::min(96, mx.N - row0);
-            for (int t = 0; t < T; t++) {
+    // the channels go slice by slice and every slice covers all rows: slice 0 writes, the others add
+#pragma omp parallel for num_threads(8) schedule(static) if ((size_t)T * mx.N >= 65536)
+    for (int t = 0; t < T; t++)
+        for (int c = 0; c < NCH; c++)
+            for (int j = 0; j < mx.ng[c]; j++) {
+                const int row0 = 96 * (mx.g0[c] + j), n = std::min(96, mx.N - row0);
                 const float* u = y + ((size_t)c * mx.y_units + (size_t)j * 8 + t) * YU;
                 float* yo = Y + (size_t)t * ldy + row0;
-                for (int i = 0; i < n; i++) yo[i] += u[i];
+                if (mx.cs[c] == 0) std::memcpy(yo, u, (size_t)n * 4);
+                else
+                    for (int i = 0; i < n; i++) yo[i] += u[i];
             }
-        }
     size_t wb = 0;
     for (int c = 0; c < NCH; c++) wb += mx.wlen[c];
     if (s.counting) {
@@ -655,6 +657,7 @@ void npu_matmul::run_q4k(int id, const float* X, int T, float* Y, int ldy) {
         s.wbytes += (double)wb;
     }
 }
+
 
 }  // namespace qwen35_dflash2
 #else   // FLM_USE_HRX: the runs below are XRT runs; the drafter has no NPU backend there (the engine does not speculate)
