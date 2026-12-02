@@ -19,6 +19,7 @@
 std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader& downloader, program_args_t& args,
                                             flm_rt::device* npu_device) {
     auto server = std::make_unique<WebServer>(args.host, args.port, args.cors);
+    server->set_allow_request_half_close(args.allow_request_half_close);
     server->set_idle_timeout(std::chrono::seconds(args.idle_timeout));
     server->set_read_timeout(std::chrono::seconds(args.read_timeout));
     server->set_write_timeout(std::chrono::seconds(args.write_timeout));

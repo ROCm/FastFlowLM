@@ -64,6 +64,7 @@ struct program_args_t {
     size_t max_socket_connections = 10;
     size_t max_npu_queue = 10;
     int max_loaded_models = 1;  // serve: at most one chat engine per device
+    bool allow_request_half_close = false;
     int idle_timeout = 5;
     int read_timeout = 30;
     int write_timeout = 30;

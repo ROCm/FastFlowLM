@@ -427,6 +427,7 @@ flm serve llama3.2:1b --idle-timeout 5 --read-timeout 30 --write-timeout 30
 | `--write-timeout N` | `30` | Maximum seconds for a single response or stream-chunk write to complete. If a client stops reading a stream (for example, a slow consumer or paused UI) for 30 s, generation is cancelled and the connection is closed. |
 
 - **Connection reuse:** The server currently sends `Connection: close` on every response (including CORS `OPTIONS` preflight replies) and closes the TCP connection after sending it.
+- **Client disconnects:** By default, FLM cancels a pending request when it receives TCP EOF. Use the serve-only `--allow-request-half-close` switch for clients that shut down sending after a complete request and keep reading the reply. In that mode, a normal disconnect also looks like a half-close, so work can continue until it finishes or a response write fails.
 - See [Connection Timeouts and Lifecycle](https://fastflowlm.com/docs/instructions/server/#connection-timeouts-and-lifecycle) for server-side details.
 
 ---
@@ -841,4 +842,3 @@ You can also change the `default_context_length` setting.
 > - **gemma3:4b** → up to **128k** tokens
 > - **gemma3:1b** → up to **32k** tokens
 > - **llama3.x** → up to **128k** tokens
-

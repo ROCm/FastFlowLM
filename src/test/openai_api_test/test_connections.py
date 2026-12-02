@@ -11,6 +11,8 @@ idle sockets do not. A leaked slot fails the first check, a slot released twice
 fails the second.
 
 Needs a server started with the default ``--socket 10``.
+For the intentional half-close cases, start it with ``--allow-request-half-close``
+and set ``FLM_TEST_ALLOW_REQUEST_HALF_CLOSE=1`` for the test process.
 
 Usage::
 
@@ -21,6 +23,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import socket
 import threading
 import time
@@ -70,9 +73,8 @@ def drop_clients(api: Api, *, stream: bool, wait_for_reply: bool) -> None:
 def drain(api: Api) -> None:
     """Wait until the server has unwound every dropped request.
 
-    A dropped request keeps its slot until it is dequeued and cancelled, and the
-    server runs one request at a time, so a short request that completes proves
-    all the earlier ones are gone. (It may be turned away while the queue is full.)
+    A short request for the same model waits for earlier turns to unwind. It
+    may be turned away while the queue or connection slots are full.
     """
     deadline = time.monotonic() + BARRIER_S
     while time.monotonic() < deadline:
@@ -168,12 +170,16 @@ def half_closed_chat(api: Api, *, stream: bool, queued: bool) -> None:
 
 @case
 def write_half_close_idle(api: Api) -> None:
+    if os.getenv("FLM_TEST_ALLOW_REQUEST_HALF_CLOSE") != "1":
+        raise flm_api.Skip("requires --allow-request-half-close")
     for stream in (True, False):
         half_closed_chat(api, stream=stream, queued=False)
 
 
 @case
 def write_half_close_queued(api: Api) -> None:
+    if os.getenv("FLM_TEST_ALLOW_REQUEST_HALF_CLOSE") != "1":
+        raise flm_api.Skip("requires --allow-request-half-close")
     endpoint = api.url.removesuffix("/v1/chat/completions")
     for stream in (True, False):
         started = threading.Event()

@@ -122,6 +122,7 @@ public:
 
     // Configuration methods for concurrency
     void set_max_connections(size_t max_conns) { max_connections_ = max_conns; }
+    void set_allow_request_half_close(bool allow) { allow_request_half_close_ = allow; }
     void set_idle_timeout(std::chrono::milliseconds timeout) { idle_timeout_ = timeout; }
     void set_read_timeout(std::chrono::milliseconds timeout) { read_timeout_ = timeout; }
     void set_write_timeout(std::chrono::milliseconds timeout) { write_timeout_ = timeout; }
@@ -181,6 +182,7 @@ private:
 
     // Concurrency configuration
     size_t max_connections_ = 10;
+    bool allow_request_half_close_ = false;
     std::chrono::milliseconds idle_timeout_{5000}, read_timeout_{30000}, write_timeout_{30000};
     size_t io_thread_count_ = 5;
     std::size_t max_body_size_bytes_ = 256ull * 1024 * 1024; // 256 MB default

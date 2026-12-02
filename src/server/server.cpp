@@ -509,12 +509,13 @@ void HttpSession::start_client_disconnect_monitor(std::shared_ptr<CancellationTo
 
             if (!ec) {
                 char byte;
-                self->socket_.receive(net::buffer(&byte, 1), tcp::socket::message_peek, ec);
+                const auto bytes = self->socket_.receive(net::buffer(&byte, 1), tcp::socket::message_peek, ec);
+                if (!ec && bytes == 0) ec = net::error::eof;
             }
-            // The entire request has been read. EOF (FIN) closes only the peer's
-            // sending half; it can still read our reply, even after a queue wait.
-            // Don't rearm on EOF. A reset or a failed response write signals loss.
-            if ((ec == net::error::connection_reset || ec == net::error::connection_aborted ||
+            // Both an ordinary close and shutdown(SHUT_WR) send FIN. Cancel by
+            // default; opted-in half-closed clients can still read the reply.
+            const bool abandoned = ec == net::error::eof && !self->server_.allow_request_half_close_;
+            if ((abandoned || ec == net::error::connection_reset || ec == net::error::connection_aborted ||
                  ec == net::error::network_reset || ec == net::error::broken_pipe ||
                  ec == net::error::timed_out) && !token->completed()) {
                 header_print("🔴 ", "Client connection lost; cancelling request: " + ec.message());
