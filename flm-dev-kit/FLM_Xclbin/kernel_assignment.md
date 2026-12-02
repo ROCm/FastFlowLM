@@ -270,8 +270,10 @@ columns on each of the two DDR channels.
 | `qwen3_5.switches` | `xclbins-Qwen3_5_prefill_switches` | Peano |
 | `qwen3_5_acc16.switches` | `xclbins-Qwen3_5_prefill_switches_acc16` | Peano |
 | `qwen3_5_decode.switches` | `xclbins-Qwen3_5_decode_switches` | Peano |
+| `qwen3_5_verify.switches` | `xclbins-Qwen3_5_verify_switches` | Peano |
 | `qwen3_5_vision.switches` | `xclbins-Qwen3_5_vision_switches` | Peano |
 | `qwen3_5_vision_acc16.switches` | `xclbins-Qwen3_5_vision_switches_acc16` | Peano |
+| `verify.xclbin` | `xclbins-Qwen3_5_verify_switches` | Peano |
 | `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_5_4B-VISION-ATTENTION` | Peano |
 | `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_QWEN3_5_4B-VISION-MM` | Peano |
 | `vision_mm_acc16.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_VISION` | Peano |
@@ -290,6 +292,12 @@ the same for the vision encoder: its attention runs in the hardware context of `
 `Qwen3_5/vision_switches/README.md`); `QWEN35_VISION_NO_SWITCH=1` turns it off. `qwen3_5_decode.switches` lets the
 decode's q4_k lm_head run in the hardware context of `layer.xclbin` (see `Qwen3_5/decode_switches/README.md`);
 `QWEN35_DECODE_NO_SWITCH=1` turns it off.
+
+Speculative decoding (`qwen3.5-dflash2:4b`, which uses this folder) adds `verify.xclbin`, the 8-row verify context,
+with `qwen3_5_verify.switches`: the 8-row gated delta net and attention layers (`Qwen3_8/gate_delta_net_verify` and
+`Qwen3_8/gated_attention_verify` built for the 4B), the 8-row q4_k lm_head (`Qwen3_5/lm_head8`) and the DFlash2
+drafter (`Qwen3_5/dflash2_layer`) as apps of one hardware context (`Qwen3_5/verify_switches` builds both). The XRT
+engine only; HRX runs `qwen3.5-dflash2:4b` as plain decode.
 
 #### `qwen3.5:9b` → `Qwen3.5-9B-NPU2`
 

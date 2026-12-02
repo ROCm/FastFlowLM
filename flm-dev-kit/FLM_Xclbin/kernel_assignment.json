@@ -186,8 +186,10 @@
         "qwen3_5.switches": "xclbins-Qwen3_5_prefill_switches",
         "qwen3_5_acc16.switches": "xclbins-Qwen3_5_prefill_switches_acc16",
         "qwen3_5_decode.switches": "xclbins-Qwen3_5_decode_switches",
+        "qwen3_5_verify.switches": "xclbins-Qwen3_5_verify_switches",
         "qwen3_5_vision.switches": "xclbins-Qwen3_5_vision_switches",
         "qwen3_5_vision_acc16.switches": "xclbins-Qwen3_5_vision_switches_acc16",
+        "verify.xclbin": "xclbins-Qwen3_5_verify_switches",
         "vision_mm.xclbin" : "xclbins-MM_host7_mt_variant_bias_QWEN3_5_4B-VISION-MM",
         "vision_mm_acc16.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_VISION",
         "vision_attn.xclbin": "xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_5_4B-VISION-ATTENTION"
