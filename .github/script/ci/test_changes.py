@@ -223,11 +223,16 @@ class Cli(unittest.TestCase):
                      ".github/workflows/smolvla-package.yml"):
             with self.subTest(path=path):
                 self.assertNotIn(path, c)
-        # Every action is used by Build and Test today.
+        # Every action is used by Build and Test, or by a workflow outside it
+        # (sign-dlls and sign-msi: signing-test.yml, and later release.yml).
         root = changes.REPO_ROOT
+        others = " ".join(p.read_text(encoding="utf-8", errors="replace")
+                          for p in (root / ".github/workflows").glob("*.y*ml")
+                          if f".github/workflows/{p.name}" not in c)
         for d in (root / ".github/actions").iterdir():
             with self.subTest(action=d.name):
-                self.assertIn(f".github/actions/{d.name}/", c)
+                self.assertTrue(f".github/actions/{d.name}/" in c or f"./.github/actions/{d.name}\n" in others,
+                                f"{d.name}: no workflow uses it")
 
     def test_closure_follows_uses_names_and_imports(self):
         with tempfile.TemporaryDirectory() as tmp:
