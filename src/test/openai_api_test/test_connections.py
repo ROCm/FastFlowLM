@@ -109,14 +109,26 @@ def expect_exact_limit(api: Api) -> None:
     for idle, admitted in ((LIMIT - 1, True), (LIMIT, False)):
         socks = idle_sockets(api, idle)
         try:
-            got = models_ok(api)
+            if admitted:
+                got = models_ok(api)
+            else:
+                with socket.create_connection(address(api), timeout=5) as peer:
+                    peer.sendall(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    with http.client.HTTPResponse(peer) as reply:
+                        reply.begin()
+                        expect(reply.status == 503, f"socket limit returned {reply.status}")
+                        expect(reply.getheader("Retry-After") == "1", "missing Retry-After: 1")
+                        expect(reply.getheader("Connection") == "close", "missing Connection: close")
+                        expect(json.loads(reply.read())["error"]["type"] == "service_unavailable_error",
+                               "unexpected socket-limit error")
+                got = False
         finally:
             for sock in socks:
                 sock.close()
         time.sleep(0.5)
         expect(got == admitted, f"with {idle} idle connections a request was "
-                                 f"{'served' if got else 'turned away'}, expected "
-                                 f"{'served' if admitted else 'turned away'} (leaked or double-released slots)")
+                                f"{'served' if got else 'turned away'}, expected "
+                                f"{'served' if admitted else 'turned away'} (leaked or double-released slots)")
 
 
 def half_closed_chat(api: Api, *, stream: bool, queued: bool) -> None:
@@ -139,7 +151,9 @@ def half_closed_chat(api: Api, *, stream: bool, queued: bool) -> None:
         with http.client.HTTPResponse(sock) as response:
             response.begin()
             expect(response.status == 200, f"half-closed client got HTTP {response.status}")
+            expect(response.getheader("Connection") == "close", "missing Connection: close")
             if stream:
+                expect(response.headers.get_content_type() == "text/event-stream", "expected SSE")
                 _, _, tokens = read_stream(response, api.model)  # content, finish and [DONE]
             else:
                 expect(response.headers.get_content_type() == "application/json", "expected JSON")
@@ -168,6 +182,34 @@ def write_half_close_queued(api: Api) -> None:
             expect(started.wait(api.timeout), "no content from leading request")
             half_closed_chat(api, stream=stream, queued=True)
             expect(len(leader.result()) > 1, "leading stream did not finish normally")
+
+
+@case
+def responses_advertise_and_enforce_close(api: Api) -> None:
+    """HTTP/1.1 responses tell the client's pool to open a fresh connection."""
+    host, port = address(api)
+    client = http.client.HTTPConnection(host, port, timeout=api.timeout)
+    body = json.dumps(api.body(user("Say hi."), max_tokens=4, stream=True))
+    try:
+        for method, path, payload in (("GET", "/v1/models", None), ("OPTIONS", "/v1/models", None),
+                                      ("POST", "/v1/chat/completions", body), ("GET", "/v1/models", None)):
+            headers = {"Content-Type": "application/json"}
+            if method == "OPTIONS":
+                headers.update({"Origin": "http://localhost", "Access-Control-Request-Method": "GET"})
+            client.request(method, path, body=payload, headers=headers)
+            # HTTPConnection drops its reference as soon as it sees Connection: close.
+            # Retain a file handle to check that the peer actually sends EOF after the body.
+            with client.sock.makefile("rb", buffering=0) as raw, client.getresponse() as reply:
+                # Preflight is handled only when CORS is enabled; otherwise there is no OPTIONS route.
+                expected = 404 if method == "OPTIONS" and not reply.getheader("Access-Control-Allow-Methods") else 200
+                expect(reply.status == expected, f"{method} {path}: {reply.status}, expected {expected}")
+                expect(reply.getheader("Connection") == "close", f"{method} {path}: missing Connection: close")
+                data = reply.read()
+                if payload:
+                    expect(b"data: [DONE]" in data, "incomplete SSE stream")
+                expect(raw.read(1) == b"", f"{method} {path}: expected EOF")
+    finally:
+        client.close()
 
 
 @case

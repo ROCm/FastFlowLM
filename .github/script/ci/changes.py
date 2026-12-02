@@ -719,7 +719,7 @@ ASR_ONLY = re.compile(
     r"|\.github/script/npu_test/assets/asr_eval/)")
 # These host /v1/audio/transcriptions but also every other endpoint, so they
 # count only when a changed line is about audio or speech.
-ASR_SHARED = re.compile(r"^src/server/(rest_handler|server)\.cpp$")
+ASR_SHARED = re.compile(r"^src/server/(rest_handler|server|server_routes)\.cpp$")
 ASR_WORDS = re.compile(r"audio|transcri|whisper|multipart|speech|\basr\b|\bwav\b|mp3|flac"
                        r"|\bogg\b|opus|m4a|\bpcm\b|resampl", re.IGNORECASE)
 
