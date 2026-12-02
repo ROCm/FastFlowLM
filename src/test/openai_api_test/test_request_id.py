@@ -4,6 +4,7 @@
 Run against an isolated server with FLM_TEST_SERVER_LOG set to the file capturing its stdout. Set
 FLM_TEST_LOG_CONTENT to the server's FLM_LOG_CONTENT value (0 or 1) for the concurrent log
 case. The wire checks still run without log access; FLM_TEST_NO_ENGINE skips only real chat.
+Set FLM_TEST_MAX_REQUESTS to the server's --max-requests-per-connection when it is not 100.
 """
 
 from __future__ import annotations
@@ -78,32 +79,48 @@ def normalized_scope_and_errors(api: Api) -> None:
 
 @case
 def cors_and_preflight_reuse(api: Api) -> None:
-    """The follow-up GET reuses the preflight's connection and gets its own ID and CORS headers."""
+    """A preflight and its follow-up GET each get their own ID, CORS headers and log record.
+
+    They share one TCP connection exactly when the preflight succeeds (CORS on; without CORS it is an
+    unmatched 404) and FLM_TEST_MAX_REQUESTS, the server's --max-requests-per-connection (default
+    100), allows a second request. A reply that announces close must be followed by EOF.
+    """
     mode = cors_mode(api)
+    cap = int(os.environ.get('FLM_TEST_MAX_REQUESTS', '100'))
+    reuse = mode != 'off' and cap > 1
     log = os.getenv('FLM_TEST_SERVER_LOG')
     offset = log_size(log) if log else 0
     origin = {'Origin': LOCAL_ORIGIN}
     with closing(connect(api)) as conn:
         conn.request('OPTIONS', '/v1/models', headers={**origin, 'Access-Control-Request-Method': 'GET',
                                                       'Access-Control-Request-Headers': 'x-example'})
-        first_sock = conn.sock
-        first = conn.getresponse()
-        first_id = response_id(first.headers)
-        # Without CORS the preflight is an unmatched 404, which closes the connection.
-        expect(((first.getheader('Connection') or '').lower() == 'close') == (mode == 'off'),
-               'preflight Connection header does not match the CORS mode')
-        first.read()
+        first_sock, first_addr = conn.sock, conn.sock.getsockname()
+        # HTTPConnection drops its socket on Connection: close; keep a handle to see the server's EOF.
+        with first_sock.makefile('rb', buffering=0) as raw:
+            first = conn.getresponse()
+            first_id = response_id(first.headers)
+            expect(closes(first) == (not reuse),
+                   f'preflight Connection {first.getheader("Connection")!r} with CORS {mode}, cap {cap}')
+            first.read()
+            if not reuse:
+                expect_eof(first_sock, raw, 'preflight')
         if mode == 'off':
+            expect(first.status == 404, f'preflight without CORS: {first.status}')
             expect(not any(k.lower().startswith('access-control-') for k in first.headers), 'CORS off changed')
         else:
             expect(first.status == 200 and first.getheader('Access-Control-Allow-Headers') == 'x-example',
                    'preflight permissions changed')
             expect('x-request-id' not in exposed(first.headers), 'expose the ID only on actual responses')
         conn.request('GET', '/v1/models', headers=origin)
-        expect((conn.sock is first_sock) == (mode != 'off'), 'follow-up GET did not reuse the preflight connection')
+        same = conn.sock is first_sock and conn.sock.getsockname() == first_addr
+        expect(same == reuse, f'follow-up GET {"reused" if same else "did not reuse"} the preflight connection '
+                              f'with CORS {mode}, cap {cap}')
         second = conn.getresponse()
         second_id = response_id(second.headers)
         expect(second.status == 200 and second_id != first_id, 'GET did not get its own ID')
+        # The GET is request 2 on a reused connection, otherwise request 1 on a new one.
+        expect(closes(second) == (cap == (2 if reuse else 1)),
+               f'GET Connection {second.getheader("Connection")!r} with cap {cap}')
         expect(('x-request-id' in exposed(second.headers)) == (mode != 'off'), 'wrong header exposure on GET')
         if mode == 'off':
             expect(not any(k.lower().startswith('access-control-') for k in second.headers), 'CORS off changed')
@@ -113,8 +130,21 @@ def cors_and_preflight_reuse(api: Api) -> None:
         status, hdr, _ = request(api, 'GET', '/v1/models', headers={'Origin': FOREIGN_ORIGIN})
         expect(status == 403 and 'x-request-id' not in exposed(hdr), 'denied origin gained permission')
         seen.append((response_id(hdr), 'GET', '/v1/models', 403))
+    expect(len({r[0] for r in seen}) == len(seen), f'replies shared an ID: {seen}')
     if log:
         check_records(log, offset, seen)
+
+
+def closes(reply):
+    return (reply.getheader('Connection') or '').lower() == 'close'
+
+
+def expect_eof(sock, raw, what):
+    sock.settimeout(3.0)  # well under the 5 s header deadline: the server closes, not its timer
+    try:
+        expect(raw.read(1) == b'', f'{what}: data after a Connection: close reply')
+    except TimeoutError:
+        expect(False, f'{what}: announced Connection: close but kept the connection open')
 
 
 def exposed(headers):
