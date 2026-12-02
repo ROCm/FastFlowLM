@@ -350,7 +350,8 @@ BENCH_CI = re.compile(
 # pr-security-scan.yml reads the scan configs, smolvla-package.yml tests
 # itself. The rest run on a schedule or dispatch (build-container.yml, which
 # builds the root Dockerfile into the image the Linux builds pull; the weekly
-# scan; release.yml, which calls Build and Test, never the other way), or by
+# scan; release.yml, which calls Build and Test, never the other way;
+# signing-test.yml, which signs the latest release's files), or by
 # hand (the engine test harnesses under src/test, the developer scripts).
 # src/test is all of it but NPU_TEST_INPUTS, which a Build and Test job reads.
 # Workflows, actions and script/ci files are also outside when they are not
@@ -364,7 +365,7 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
     r"|\.github/(dependabot\.yml|actionlint\.yaml)$"
     r"|\.github/scan_tools_configs/"
     r"|\.github/workflows/(smolvla-package|cpu-tests|pr-security-scan|weekly-security-scan"
-    r"|build-container|release)\.yml$"
+    r"|build-container|release|signing-test)\.yml$"
     r"|\.github/script/ci/(test_[^/]*\.py|check_internal_refs\.py|merge_reports\.py|oga_hipep_tests\.ps1)$"
     r"|\.github/script/npu_test/tools/(build_asr_eval|make_vision_assets)\.py$"
     r"|\.github/script/npu_test/assets/(test_audio\.mp3|test_image2\.jpg)$"
@@ -636,7 +637,7 @@ ENGINES = {
     # its streaming frontend.
     ("qwen3_asr", "qwen3_asr_stream"):       ("r2t2",),
     # A frontend with no engine library: its families run on oga-hipep alone.
-    ("template_chat",):                      ("laguna", "nemotron-h"),
+    ("template_chat",):                      ("laguna", "nemotron-h", "step3.5"),
     # Built but registered for no catalog family.
     ("qwen3_5_omni",):                       (),
 }
@@ -720,7 +721,7 @@ ASR_ONLY = re.compile(
     r"|\.github/script/npu_test/assets/asr_eval/)")
 # These host /v1/audio/transcriptions but also every other endpoint, so they
 # count only when a changed line is about audio or speech.
-ASR_SHARED = re.compile(r"^src/server/(rest_handler|server)\.cpp$")
+ASR_SHARED = re.compile(r"^src/server/(rest_handler|server|server_routes)\.cpp$")
 ASR_WORDS = re.compile(r"audio|transcri|whisper|multipart|speech|\basr\b|\bwav\b|mp3|flac"
                        r"|\bogg\b|opus|m4a|\bpcm\b|resampl", re.IGNORECASE)
 

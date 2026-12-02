@@ -95,7 +95,7 @@ class Pick(unittest.TestCase):
         self.assertEqual(json.loads(hipep_machines.matrix(chosen, "pr")),
                          [{"id": "npu-runners",
                            "runs-on": ["self-hosted", "windows", "x64", "npu", "sweep", "oga-hipep"],
-                           "max-model-gb": 32, "tier": "pr", "changed-models": ""}])
+                           "max-model-gb": 32, "tier": "pr", "changed-models": "", "minutes": 120}])
         self.assertEqual(hipep_machines.matrix([], "full"), "[]")
 
     def test_changed_models(self):
@@ -193,7 +193,51 @@ class Standby(unittest.TestCase):
         self.assertEqual(ids(families=["qwen2", "gemma3", "gemma4-12b", "laguna", "nemotron-h"]),
                          ["npu-runners"])
         self.assertEqual(ids(families=["gpt-oss"]), ["stx-halo", "npu-runners"])
+        self.assertEqual(ids(families=["step3.5"]), ["stx-halo", "npu-runners"])
         self.assertEqual(ids(tier="full"), ["stx-halo", "npu-runners"])
+
+
+class Minutes(unittest.TestCase):
+    """A job's timeout: 600 with the change's models, 360 on the full tier, 120
+    below it, and two hours more when it tests a model with a long API run."""
+    MACHINES = hipep_machines.load(config(machine("stx-halo", "stx-halo"), NPU_RUNNERS))
+    CATALOG = json.loads(CATALOG)
+    CATALOG["models"]["step3.5-flash-oga-hipep"] = {
+        "196b-a11b": {"name": "s35", "size": 64e9, "details": {"family": "step3.5"}}}
+    SIZES = hipep_machines.gpu_sizes(json.dumps(CATALOG))
+    STEP = "step3.5-flash-oga-hipep:196b-a11b"
+
+    def minutes(self, tier="pr", changed="", families=(), models=(), sizes=SIZES):
+        rows = json.loads(hipep_machines.matrix(self.MACHINES, tier, changed, sizes,
+                                                frozenset(families), tuple(models)))
+        return [(m["id"], m["minutes"]) for m in rows]
+
+    def test_without_a_long_run(self):
+        self.assertEqual(self.minutes(), [("stx-halo", 120), ("npu-runners", 120)])
+        self.assertEqual(self.minutes("full"), [("stx-halo", 480), ("npu-runners", 120)])
+        self.assertEqual(self.minutes(changed="gemma3-oga-hipep:4b"), [("stx-halo", 600), ("npu-runners", 120)])
+        self.assertEqual(self.minutes(sizes=None), [("stx-halo", 120), ("npu-runners", 120)])
+
+    def test_a_touched_family_with_a_long_run(self):
+        # The shared runners skip the 64 GB model, so their job keeps its time.
+        self.assertEqual(self.minutes(families=["step3.5"]), [("stx-halo", 240), ("npu-runners", 120)])
+        self.assertEqual(self.minutes(families=["laguna"]), [("stx-halo", 120), ("npu-runners", 120)])
+
+    def test_new_weights_with_a_long_run(self):
+        self.assertEqual(self.minutes(changed=self.STEP), [("stx-halo", 720), ("npu-runners", 120)])
+
+    def test_a_dispatch_naming_the_model(self):
+        self.assertEqual(self.minutes(models=[self.STEP]), [("stx-halo", 240), ("npu-runners", 120)])
+        self.assertEqual(self.minutes("full", models=["gemma3-oga-hipep:4b"]),
+                         [("stx-halo", 360), ("npu-runners", 120)])
+
+    def test_the_repository_catalog(self):
+        text = (hipep_machines.REPO_ROOT / hipep_machines.MODEL_LIST).read_text(encoding="utf-8")
+        sizes = hipep_machines.gpu_sizes(text)
+        self.assertEqual(self.minutes(sizes=sizes), [("stx-halo", 120), ("npu-runners", 120)])
+        self.assertEqual(self.minutes(families=["laguna", "nemotron-h", "step3.5"], sizes=sizes),
+                         [("stx-halo", 240), ("npu-runners", 120)])
+        self.assertEqual(self.minutes("full", sizes=sizes), [("stx-halo", 480), ("npu-runners", 120)])
 
 
 class Cli(unittest.TestCase):

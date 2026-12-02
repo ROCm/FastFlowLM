@@ -1,0 +1,60 @@
+name: Sign DLLs
+description: >
+  Signs every *.dll and *.exe (flm.exe) under a directory, in place, through
+  the signing workflow (.github/script/ci/sign_files.py). Run it on the
+  self-hosted signing runner: only that runner can reach the signing server
+  and its staging directory. The files are sent flat, so two files of one
+  name under the directory fail the step. Third-party DLLs the signing
+  service does not sign (open-source ones on its exclude list) are left as
+  they were, with a warning.
+
+inputs:
+  directory:
+    description: The directory whose DLLs and EXEs to sign, subdirectories included, relative to the workspace.
+    required: true
+  token:
+    description: Token for the signing server, allowed to dispatch the signing workflow.
+    required: true
+  api-url:
+    description: REST API root of the server hosting the signing workflow, e.g. https://<host>/api/v3.
+    required: true
+  repository:
+    description: owner/repo holding the signing workflow.
+    required: true
+  workflow:
+    description: The signing workflow's file name.
+    default: signing_ci.yml
+  ref:
+    description: Branch of the signing workflow to run.
+    default: main
+  staging-root:
+    description: >
+      Shared directory the signing workflow can read and write. Each call
+      stages its files in a fresh folder under it and removes it afterwards.
+    required: true
+  timeout-minutes:
+    description: How long to wait for the signing run.
+    default: '60'
+
+runs:
+  using: composite
+  steps:
+    - name: Sign DLLs
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        SIGNING_TOKEN: ${{ inputs.token }}
+        DIRECTORY: ${{ inputs.directory }}
+        API_URL: ${{ inputs.api-url }}
+        REPOSITORY: ${{ inputs.repository }}
+        WORKFLOW: ${{ inputs.workflow }}
+        REF: ${{ inputs.ref }}
+        STAGING_ROOT: ${{ inputs.staging-root }}
+        TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+      run: |
+        set -euo pipefail
+        python3 "${GITHUB_ACTION_PATH}/../../script/ci/sign_files.py" \
+          --kind dll --path "${DIRECTORY}" \
+          --api-url "${API_URL}" --repository "${REPOSITORY}" \
+          --workflow "${WORKFLOW}" --ref "${REF}" \
+          --staging-root "${STAGING_ROOT}" --timeout-minutes "${TIMEOUT_MINUTES}"

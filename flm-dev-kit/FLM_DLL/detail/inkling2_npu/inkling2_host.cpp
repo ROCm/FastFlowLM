@@ -126,7 +126,8 @@ int n_threads() {
 
 /// \brief the activations' allocator: no zero fill (every caller writes the whole buffer), and blocks of 2 MB and
 ///        more on huge pages where the kernel offers them (THP madvise): a 2k-token activation is ~4600 page faults
-///        on first touch in 4 KB pages, 9 in 2 MB ones (the first prompt allocates ~40 of them)
+///        on first touch in 4 KB pages, 9 in 2 MB ones (the first prompt allocates ~40 of them). Those blocks are
+///        mapped directly, so freeing one returns it to the system (malloc would keep it in its heap)
 template <typename T>
 struct act_alloc {
     using value_type = T;
@@ -134,22 +135,37 @@ struct act_alloc {
     act_alloc() = default;
     template <typename U>
     act_alloc(const act_alloc<U>&) {}
+    /// \brief the elements a block for n holds: whole huge pages where those are used
+    static size_t block(size_t n) {
+#if !defined(_WIN32)
+        constexpr size_t hp = HUGE_PAGE / sizeof(T);
+        if (n * sizeof(T) >= HUGE_PAGE) return (n + hp - 1) / hp * hp;
+#endif
+        return n;
+    }
     T* allocate(size_t n) {
         const size_t bytes = n * sizeof(T);
 #if !defined(_WIN32)
         if (bytes >= HUGE_PAGE) {
-            const size_t size = (bytes + HUGE_PAGE - 1) / HUGE_PAGE * HUGE_PAGE;
-            void* p = std::aligned_alloc(HUGE_PAGE, size);
-            if (!p) throw std::bad_alloc();
+            const size_t size = block(n) * sizeof(T);
+            // map a huge page more, then unmap the ends around the aligned block
+            char* m = static_cast<char*>(mmap(nullptr, size + HUGE_PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+            if (m == MAP_FAILED) throw std::bad_alloc();
+            char* p = reinterpret_cast<char*>(((uintptr_t)m + HUGE_PAGE - 1) & ~(uintptr_t)(HUGE_PAGE - 1));
+            if (p > m) munmap(m, p - m);
+            if (m + HUGE_PAGE > p) munmap(p + size, m + HUGE_PAGE - p);
             madvise(p, size, MADV_HUGEPAGE);
-            return static_cast<T*>(p);
+            return reinterpret_cast<T*>(p);
         }
 #endif
         return static_cast<T*>(::operator new(bytes));
     }
     void deallocate(T* p, size_t n) {
 #if !defined(_WIN32)
-        if (n * sizeof(T) >= HUGE_PAGE) return std::free(p);
+        if (n * sizeof(T) >= HUGE_PAGE) {
+            munmap(p, block(n) * sizeof(T));
+            return;
+        }
 #else
         (void)n;
 #endif
@@ -171,29 +187,57 @@ struct act_alloc {
 using act_vec = std::vector<float, act_alloc<float>>;
 using act = std::shared_ptr<act_vec>;
 // activations come from a pool: a fresh multi-MB vector page-faults on every layer. Contents are undefined.
-std::mutex& act_mutex() {
-    static std::mutex m;
-    return m;
-}
-std::multimap<size_t, act_vec*>& act_pool() {
-    static std::multimap<size_t, act_vec*> p;
+// A request of n takes the smallest idle buffer that holds n .. 2n. The sizes follow the step's token count, so a
+// server's prompts of many lengths would keep a set of buffers per length for good: a prompt step frees the idle
+// buffers that neither the step before it nor any decode since used (act_pool_next_step)
+struct act_pool_t {
+    std::mutex mu;
+    std::multimap<size_t, std::pair<act_vec*, uint64_t>> idle;   // by capacity: the buffer, the step that last used it
+    uint64_t step = 0;
+};
+act_pool_t& act_pool() {
+    static act_pool_t p;
     return p;
 }
 act make_act(size_t n) {
+    act_pool_t& P = act_pool();
     act_vec* v = nullptr;
     {
-        std::lock_guard<std::mutex> lock(act_mutex());
-        auto it = act_pool().find(n);
-        if (it != act_pool().end()) {
-            v = it->second;
-            act_pool().erase(it);
+        std::lock_guard<std::mutex> lock(P.mu);
+        auto it = P.idle.lower_bound(n);
+        if (it != P.idle.end() && it->first <= 2 * n) {
+            v = it->second.first;
+            P.idle.erase(it);
         }
     }
-    if (!v) v = new act_vec(n);
+    if (!v) {
+        v = new act_vec();
+        v->reserve(act_alloc<float>::block(n));
+    }
+    v->resize(n);
     return act(v, [](act_vec* p) {
-        std::lock_guard<std::mutex> lock(act_mutex());
-        act_pool().emplace(p->size(), p);
+        act_pool_t& P = act_pool();
+        std::lock_guard<std::mutex> lock(P.mu);
+        P.idle.emplace(p->capacity(), std::make_pair(p, P.step));
     });
+}
+/// \brief a prompt step starts: free the idle buffers the previous one did not use
+void act_pool_next_step() {
+    act_pool_t& P = act_pool();
+    std::vector<act_vec*> drop;
+    {
+        std::lock_guard<std::mutex> lock(P.mu);
+        P.step++;
+        for (auto it = P.idle.begin(); it != P.idle.end();) {
+            if (it->second.second + 1 < P.step) {
+                drop.push_back(it->second.first);
+                it = P.idle.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (act_vec* v : drop) delete v;
 }
 
 /// INKLING2_PROF=1: time per part of the model, printed at exit
@@ -1741,6 +1785,7 @@ void model::step(const int* ids, int T, float* logits, const u16* image_rows, in
     const weights& w = *w_;
     state& s = *s_;
     const int p0 = s.pos;
+    if (T > 1) act_pool_next_step();
 
     act cur = make_act((size_t)T * D);
     // the image rows enter as they are; the k-th placeholder of the step takes the k-th row

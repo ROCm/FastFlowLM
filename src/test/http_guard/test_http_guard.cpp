@@ -47,10 +47,14 @@ void test_route_path() {
     CHECK(route_path("/") == "/");
     CHECK(route_path("") == "/");
     CHECK(route_path("/?x") == "/");
+    CHECK(model_detail_id("/v1/models/qwen3%3A4b") == "qwen3:4b");
+    CHECK(model_detail_id("/v1/models/qwen3:4b") == "qwen3:4b");
+    CHECK(model_detail_id("/v1/models/a/b").empty());
+    CHECK(model_detail_id("/v1/models/").empty());
 }
 
 /// Every POST route whose handler runs the model must be in requires_npu_access, so it takes the
-/// NPU lock or queue. Reads server.cpp; a handler this test does not know must be classified here.
+/// NPU lock or queue. A handler in the route table that this test does not know must be classified here.
 void test_engine_routes_take_npu_queue() {
     std::printf("engine routes take the NPU queue\n");
     std::ifstream in(FLM_SERVER_CPP);
@@ -60,13 +64,13 @@ void test_engine_routes_take_npu_queue() {
     const std::string src = ss.str();
 
     const std::set<std::string> engine = {"handle_generate", "handle_chat", "handle_embeddings",
-        "handle_openai_chat_completion", "handle_openai_responses", "handle_openai_completion", "handle_openai_audio_transcriptions",
+        "handle_openai_chat_completion", "handle_openai_responses", "handle_anthropic_messages", "handle_openai_completion", "handle_openai_audio_transcriptions",
         "handle_systemone"};
-    const std::set<std::string> no_engine = {"handle_show", "handle_ps", "handle_models", "handle_models_openai",
+    const std::set<std::string> no_engine = {"handle_show", "handle_ps", "handle_models", "model_inventory", "health", "prompt_diagnostic",
         "handle_version", "handle_pull", "handle_systemone_models"};
 
     const std::regex reg(R"re(register_handler\(\s*"(GET|POST)"\s*,\s*("([^"]+)"|path))re");
-    const std::regex call(R"(rest_handler->(handle_\w+))");
+    const std::regex call(R"(rest_handler->(\w+)\()");
     const std::regex for_paths(R"re(for\s*\(\s*const\s+char\s*\*\s*path\s*:\s*\{([^}]*)\})re");
     const std::regex literal(R"re("([^"]+)")re");
 
@@ -104,11 +108,15 @@ void test_engine_routes_take_npu_queue() {
                 ++engine_routes;
                 if (!requires_npu_access(method, path)) std::printf("  %s %s calls %s but skips the NPU queue\n", method.c_str(), path.c_str(), handler.c_str());
                 CHECK(requires_npu_access(method, path));
+            } else if (no_engine.count(handler)) {
+                CHECK(!requires_npu_access(method, path));
             }
         }
     }
     CHECK(engine_routes >= 9);
     CHECK(requires_npu_access("POST", "/api/embeddings"));
+    CHECK(requires_npu_access("POST", "/v1/messages"));
+    CHECK(!requires_npu_access("POST", "/v1/messages/count_tokens"));
     CHECK(!requires_npu_access("GET", "/api/embeddings"));
     CHECK(!requires_npu_access("POST", "/api/show"));
 }
@@ -223,6 +231,8 @@ void test_cors_headers() {
     CHECK(header(h, "Access-Control-Allow-Origin") == "http://localhost:3000");
     CHECK(header(h, "Vary") == "Origin");
     CHECK(header(h, "Access-Control-Allow-Headers").find("X-Stainless-OS") != std::string::npos);
+    CHECK(allow_headers_for("bad: header",true).find("anthropic-version") != std::string::npos);
+    CHECK(allow_headers_for("bad: header").find("anthropic-version") == std::string::npos);
 
     auto pre = cors_headers(local, "http://localhost:3000", "x-stainless-os, openai-beta, content-type", true);
     CHECK(header(pre, "Access-Control-Allow-Headers") == "x-stainless-os, openai-beta, content-type");

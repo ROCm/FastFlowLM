@@ -182,6 +182,7 @@ set(FLM_PRODUCTION_FRONTEND_SOURCES
     "${FLM_SOURCE_DIR}/common/AutoModel/builtin_backends.cpp"
     "${FLM_SOURCE_DIR}/runner/runner.cpp"
     "${FLM_SOURCE_DIR}/server/rest_handler.cpp"
+    "${FLM_SOURCE_DIR}/server/server_routes.cpp"
     "${FLM_SOURCE_DIR}/server/server.cpp")
 function(add_frontend_compile_guard TARGET_NAME ENABLE_CORELIB)
   add_library(${TARGET_NAME} OBJECT ${FLM_PRODUCTION_FRONTEND_SOURCES})

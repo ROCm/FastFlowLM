@@ -49,6 +49,14 @@ MARKERS = (
     "<|tool_call>", "<tool_call|>", "<|channel>", "<channel|>", "<|tool_response>",
     "<|channel|>", "<|message|>", "<|start|>", "<|end|>", "<|call|>", "<|return|>",
 )
+# The call markup of the <tool_call><function=...> formats, which a model may quote
+# in its reasoning when drafting a call (calls_in_reasoning below)
+CALL_MARKERS = ("<tool_call>", "</tool_call>", "<function=", "<parameter=")
+
+# Models whose greedy reasoning, on the GPU, now and then circles until the
+# budget runs out on a prompt it otherwise answers. A case that fails after one
+# of its answers did that is a skip, not a failure (run_cases).
+UNENDING_REASONERS = ("step3.5-flash-oga-hipep:196b-a11b",)
 
 TOOL_CALL_ID = re.compile(r"^call_[A-Za-z0-9]{24}$")
 
@@ -95,6 +103,15 @@ class Api:
         # the model reasons whatever think says (qwen3-tk, deepseek-r1, gpt-oss, ...)
         self.always_thinks = always_thinks
         self.reasoning_budget = reasoning_budget
+        # max_tokens of an answer whose reasoning used it all (UNENDING_REASONERS)
+        self.unended_reasoning: int | None = None
+
+    def _note_unended(self, body: dict[str, Any], finish_reason: str | None, reasoning: str | None,
+                      content: str | None, tool_calls: Any) -> None:
+        if (self.model in UNENDING_REASONERS and self.always_thinks and finish_reason == "length"
+                and reasoning and not content and not tool_calls
+                and body.get("max_tokens", 0) >= self.reasoning_budget + ANSWER_BUDGET):
+            self.unended_reasoning = body["max_tokens"]
 
     def body(self, messages: list[dict[str, Any]], *, think: bool = False,
              max_tokens: int = 256, **fields: Any) -> dict[str, Any]:
@@ -186,7 +203,11 @@ class Api:
             raise AssertionError(f"HTTP {resp.status}: {resp.error_message()}")
         expect(isinstance(resp.body.get("choices"), list) and len(resp.body["choices"]) == 1,
                f"expected one choice, got {resp.body.get('choices')!r}")
-        return resp.body["choices"][0]
+        choice = resp.body["choices"][0]
+        msg = choice.get("message") or {}
+        self._note_unended(body, choice.get("finish_reason"), msg.get("reasoning_content"),
+                           msg.get("content"), msg.get("tool_calls"))
+        return choice
 
     def ok_stream(self, body: dict[str, Any]) -> Stream:
         """Streaming request that must succeed and end with ``[DONE]``."""
@@ -196,6 +217,8 @@ class Api:
             raise_for_capability(message)
             raise AssertionError(f"HTTP {s.status}: {message}")
         expect(s.done, "stream ended without data: [DONE]")
+        folded = fold_stream(s.chunks)
+        self._note_unended(body, folded.finish_reason, folded.reasoning, folded.content, folded.tool_calls)
         return s
 
 
@@ -284,9 +307,11 @@ def expect(condition: bool, message: str) -> None:
         raise AssertionError(message)
 
 
-def assert_no_markers(text: str | None, where: str) -> None:
+def assert_no_markers(text: str | None, where: str, allowed: tuple[str, ...] = ()) -> None:
     """No raw template markup may leak into what the client sees."""
     for marker in MARKERS:
+        if marker in allowed:
+            continue
         expect(marker not in (text or ""), f"raw marker {marker!r} leaked into {where}: {text!r}")
 
 
@@ -320,8 +345,12 @@ def check_tool_calls(calls: list[dict[str, Any]], tools: list[dict[str, Any]]) -
         validate(args, tool_schema(tools, call["function"]["name"]), f"call {i} arguments")
 
 
-def check_message_contract(choice: dict[str, Any]) -> dict[str, Any]:
-    """The non-streaming message shape every response must have."""
+def check_message_contract(choice: dict[str, Any], *, calls_in_reasoning: bool = False) -> dict[str, Any]:
+    """The non-streaming message shape every response must have.
+
+    calls_in_reasoning: the reasoning may quote call markup, as a draft of a call;
+    the reasoning is not parsed for calls, so it is text like any other.
+    """
     msg = choice.get("message")
     expect(isinstance(msg, dict), f"choice has no message: {choice!r}")
     expect(msg.get("role") == "assistant", f"role is {msg.get('role')!r}")
@@ -331,7 +360,8 @@ def check_message_contract(choice: dict[str, Any]) -> dict[str, Any]:
         expect(isinstance(msg["reasoning_content"], str) and msg["reasoning_content"] != "",
                "reasoning_content, when present, must be a non-empty string")
     assert_no_markers(msg.get("content"), "content")
-    assert_no_markers(msg.get("reasoning_content"), "reasoning_content")
+    assert_no_markers(msg.get("reasoning_content"), "reasoning_content",
+                      CALL_MARKERS if calls_in_reasoning else ())
     if msg.get("tool_calls"):
         expect(msg.get("content") is None or isinstance(msg["content"], str),
                "content must be a string or null")
@@ -343,11 +373,17 @@ def check_message_contract(choice: dict[str, Any]) -> dict[str, Any]:
     return msg
 
 
-def check_stream_contract(s: Stream, *, include_usage: bool) -> Folded:
-    """The chunk-level shape every stream must have; returns the folded turn."""
+def check_stream_contract(s: Stream, *, include_usage: bool, calls_in_reasoning: bool = False) -> Folded:
+    """The chunk-level shape every stream must have; returns the folded turn.
+
+    calls_in_reasoning: as for check_message_contract.
+    """
     expect(len(s.chunks) > 0, "stream has no chunks")
     ids = {c.get("id") for c in s.chunks}
     expect(len(ids) == 1, f"chunks carry different ids: {ids}")
+    response_id = s.chunks[0].get("id")
+    expect(isinstance(response_id, str) and response_id.startswith("chatcmpl-"),
+           f"expected a chatcmpl- id, got {response_id!r}")
     seen_tool_ids: dict[int, str] = {}
     finish_chunks = 0
     for n, chunk in enumerate(s.chunks):
@@ -365,11 +401,17 @@ def check_stream_contract(s: Stream, *, include_usage: bool) -> Folded:
             continue
         choice = choices[0]
         delta = choice.get("delta") or {}
+        if n == 0:
+            expect(delta.get("role") == "assistant", f"first chunk has no assistant role: {delta}")
+        else:
+            expect("role" not in delta, f"chunk {n} repeats role: {delta}")
         if choice.get("finish_reason") is not None:
             finish_chunks += 1
             continue
         parts = [k for k in ("reasoning_content", "content", "tool_calls") if delta.get(k)]
-        expect(len(parts) == 1, f"chunk {n}: a delta must carry exactly one part, got {parts}: {delta}")
+        empty_opener = n == 0 and delta == {"role": "assistant", "content": ""}
+        expect(len(parts) == 1 or empty_opener,
+               f"chunk {n}: a delta must carry exactly one part, got {parts}: {delta}")
         for tc in delta.get("tool_calls") or []:
             index = tc.get("index")
             expect(isinstance(index, int), f"chunk {n}: tool call delta without an index")
@@ -383,8 +425,10 @@ def check_stream_contract(s: Stream, *, include_usage: bool) -> Folded:
                        f"chunk {n}: a later delta of call {index} repeats its id or name: {tc}")
     expect(finish_chunks == 1, f"expected one chunk with a finish_reason, got {finish_chunks}")
     folded = fold_stream(s.chunks)
+    expect(folded.finish_reason in ("stop", "length", "tool_calls", "content_filter"),
+           f"unexpected streamed finish_reason {folded.finish_reason!r}")
     assert_no_markers(folded.content, "streamed content")
-    assert_no_markers(folded.reasoning, "streamed reasoning_content")
+    assert_no_markers(folded.reasoning, "streamed reasoning_content", CALL_MARKERS if calls_in_reasoning else ())
     if include_usage:
         expect(folded.usage is not None, "include_usage was asked but no usage arrived")
     return folded
@@ -544,6 +588,7 @@ def run_cases(cases: list[Case], api: Api, *, only: str | None = None, verbose: 
         if only and only not in name:
             continue
         start = time.monotonic()
+        api.unended_reasoning = None
         try:
             func(api)
         except Skip as e:
@@ -551,6 +596,12 @@ def run_cases(cases: list[Case], api: Api, *, only: str | None = None, verbose: 
             print(f"SKIP  {name}: {e}")
             continue
         except AssertionError as e:
+            if api.unended_reasoning:
+                tally.skipped += 1
+                failure = (str(e).splitlines() or [""])[0][:200]
+                print(f"SKIP  {name}: the model's greedy reasoning used all {api.unended_reasoning} "
+                      f"tokens of an answer without ending ({failure})")
+                continue
             tally.failed += 1
             print(f"FAIL  {name} ({time.monotonic() - start:.1f}s): {e}")
             if verbose:

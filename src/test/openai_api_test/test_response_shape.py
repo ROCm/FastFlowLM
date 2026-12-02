@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Response shape of /v1/chat/completions, streamed and not.
+"""Response shape of /v1/chat/completions and /v1/completions, streamed and not.
 
 Checks the contract every client relies on, whatever the model:
 
 * a non-streaming message has the OpenAI fields, no raw template markup,
   and a finish_reason that agrees with its tool calls;
-* every stream chunk carries exactly one kind of delta, one stream id,
-  one finish chunk, then ``data: [DONE]``;
+* only the first chat stream chunk carries the role. The stream has one id
+  and one finish chunk, then ``data: [DONE]``;
 * usage is only streamed when ``stream_options.include_usage`` asks, as
   one last chunk with no choices;
 * streaming and non-streaming produce the same message: the server
@@ -39,6 +39,9 @@ def nonstream_message(api: Api) -> None:
     resp = api.post(api.body(user(PROMPT), max_tokens=64))
     expect(resp.status == 200, f"HTTP {resp.status}: {resp.error_message()}")
     expect(resp.body.get("object") == "chat.completion", f"object is {resp.body.get('object')!r}")
+    response_id = resp.body.get("id")
+    expect(isinstance(response_id, str) and response_id.startswith("chatcmpl-"),
+           f"expected a chatcmpl- id, got {response_id!r}")
     choice = resp.body["choices"][0]
     msg = flm_api.check_message_contract(choice)
     expect(msg["content"].strip() != "", "content is empty")
@@ -82,6 +85,40 @@ def length_finish(api: Api) -> None:
 
 
 @case
+def text_completion_shape(api: Api) -> None:
+    """Legacy text completions use cmpl IDs and full choices, including the finish chunk."""
+    url = api.completions_url()
+    body = api.body([], max_tokens=16)
+    del body["messages"]
+    body["prompt"] = "The capital of France is"
+    plain = api.post(body, url=url)
+    expect(plain.status == 200, f"HTTP {plain.status}: {plain.error_message()}")
+    expect(plain.body.get("object") == "text_completion", f"not a text completion: {plain.body}")
+    plain_id = plain.body.get("id")
+    expect(isinstance(plain_id, str) and plain_id.startswith("cmpl-"), f"plain id is {plain_id!r}")
+    plain_choice = plain.body["choices"][0]
+    expect(plain_choice["finish_reason"] in ("stop", "length"), f"unexpected choice: {plain_choice}")
+
+    streamed = api.stream(dict(body, stream_options={"include_usage": True}), url=url)
+    expect(streamed.status == 200 and streamed.done and len(streamed.chunks) >= 2,
+           f"expected a completed text stream with usage: {streamed}")
+    stream_id = streamed.chunks[0].get("id")
+    expect(isinstance(stream_id, str) and stream_id.startswith("cmpl-"), f"stream id is {stream_id!r}")
+    expect(stream_id != plain_id, f"text completions reused id {plain_id!r}")
+    for chunk in streamed.chunks:
+        expect(chunk.get("object") == "text_completion" and chunk.get("id") == stream_id,
+               f"unexpected envelope: {chunk}")
+    finish = streamed.chunks[-2]["choices"][0]
+    expect(finish.get("text") == "" and finish.get("index") == 0
+           and "logprobs" in finish and finish["logprobs"] is None
+           and finish.get("finish_reason") in ("stop", "length") and "delta" not in finish,
+           f"incomplete finish choice: {finish}")
+    usage = streamed.chunks[-1]
+    expect(usage["choices"] == [] and isinstance(usage.get("usage"), dict),
+           f"expected a final choice-less usage chunk: {usage}")
+
+
+@case
 def stream_matches_nonstream(api: Api) -> None:
     """Greedy streaming and non-streaming answers are the same text."""
     body = api.body(user("Name three primary colors, comma separated."), max_tokens=48)
@@ -105,7 +142,7 @@ EXACT_RETRY_FAMILIES = ("qwen2", "qwen3.5")
 # off. An exact retry there replays the prompt (cached_tokens 0). Follow-up of WP-33.
 EXACT_RETRY_MISSING_FAMILIES = ("gemma3", "gemma4e")
 # Not known either way: the cases have not run on a model of these families.
-EXACT_RETRY_UNVERIFIED_FAMILIES = ("gemma4-12b", "gpt-oss", "laguna", "nemotron-h")
+EXACT_RETRY_UNVERIFIED_FAMILIES = ("gemma4-12b", "gpt-oss", "laguna", "nemotron-h", "step3.5")
 # check_exact_retry_families.py (CPU CI) holds the three lists to the catalog: every family with an
 # oga-hipep model is in exactly one of them, and none names a family the catalog does not have.
 

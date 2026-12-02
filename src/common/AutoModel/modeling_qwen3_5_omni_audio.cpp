@@ -14,20 +14,24 @@
 audio_data_t Qwen3_5_Omni::load_audio(const std::string& filename, int resample_rate, MonoDownmixMode downmix) {
     audio_data_t result;
     if (!audio_reader_.load_audio(filename, result, resample_rate, downmix)) {
-        header_print("ERROR", "Qwen3_5_Omni failed to load audio: " << filename);
-        exit(-1);
+        throw std::runtime_error("Failed to load audio file: " + filename);
     }
     return result;
 }
 
 audio_data_t Qwen3_5_Omni::load_audio_base64(const std::string& base64_str, int resample_rate, MonoDownmixMode downmix) {
+    if (resample_rate <= 0) throw std::runtime_error("Invalid model audio sample rate");
     audio_data_t result;
-    std::string audio_bytes = base64::from_base64(base64_str);
+    std::string audio_bytes;
+    try {
+        audio_bytes = base64::from_base64(base64_str);
+    } catch (const std::runtime_error&) {
+        throw ModelRequestError(400, false, "The audio data is not valid base64");
+    }
     if (!audio_reader_.load_audio_from_memory(
             reinterpret_cast<const uint8_t*>(audio_bytes.data()), audio_bytes.size(),
             result, resample_rate, downmix)) {
-        header_print("ERROR", "Qwen3_5_Omni failed to load audio from base64 string");
-        exit(-1);
+        throw ModelRequestError(400, false, "The audio data could not be decoded for this model");
     }
     return result;
 }
