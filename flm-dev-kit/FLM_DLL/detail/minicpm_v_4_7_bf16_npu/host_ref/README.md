@@ -25,7 +25,7 @@ Defined in `../minicpm_v_bf16_prefill_cpu.hpp`. A plain `make` uses the Makefile
 
 | make flag | macro | stage | overlay | owner |
 |---|---|---|---|---|
-| `PREFILL_MM=cpu` | `MINICPM_V_MM_ON_NPU` | every prefill projection | `mm.xclbin` | S5 |
+| `PREFILL_MM=cpu` | `MINICPM_V_MM_ON_NPU` | every prefill projection | `mm_bfp16.xclbin` | S5 |
 | `PREFILL_ATTN=cpu` | `MINICPM_V_ATTN_ON_NPU` | full-attention layers' attention | `attn.xclbin` | S5 |
 | `PREFILL_GDN=cpu` | `MINICPM_V_GDN_ON_NPU` | gated delta rule | `GateDeltaNet_prefill.xclbin` | S5 |
 | `PREFILL_CONV=cpu` | `MINICPM_V_CONV_ON_NPU` | causal conv1d + silu + q/k L2 norm | `conv.xclbin` | S5 |

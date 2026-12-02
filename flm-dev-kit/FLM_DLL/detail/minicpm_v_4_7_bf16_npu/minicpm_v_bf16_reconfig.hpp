@@ -5,6 +5,8 @@
 // Reconfigure the NPU array from inside an instruction stream, instead of switching hardware contexts.
 // (Adapted from the Gemma4e vision single-context reconfiguration.)
 //
+// In this engine only the vision tower uses it (image/npu/vision_attn_reconfig.hpp); the language prefill's round trip (mm -> attn -> mm,
+// FLM_MINICPM_SINGLE_CTX) was removed with the Q4 mm.xclbin it replayed. The text below describes that original use.
 // The MiniCPM-V language prefill alternates between two overlays: mm.xclbin (projections) and attn.xclbin (full attention, 6 layers).
 // Each overlay is its own xclbin = its own hw_context, and every switch between contexts costs about 2.4 ms (the firmware reloads the PDI);
 // the same switch as an in-stream reconfiguration costs 0.7 ms (measured).

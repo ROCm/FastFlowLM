@@ -118,23 +118,6 @@ struct minicpm_v_4_7_bf16_npu_sequence{
     void _move_linear_kv_cache(npu_sequence* seq);
     void _move_s(npu_sequence* seq);
     void _move_alpha_beta_weights(npu_sequence* seq, const size_t Dout, const size_t Din, const size_t w_offset);
-    /// \param valid_rows rows of real data (0 = L). Only the runtime-m mm (mm_rtm = true) uses it: the dispatch
-    ///        then covers ceil(valid_rows / 64) x 64 rows (spread over blocks of at most 512) instead of L.
-    void gen_dequant_mm_512(npu_sequence* seq, const uint32_t L, const uint32_t Din, const uint32_t Dout, const size_t weight_offset, const size_t out_offset, const int rtp_act, const uint32_t row_base = 0, const uint32_t valid_rows = 0);
-
-    // ---- runtime-m mm (FLM_Xclbin/dequant_mm_bfp16_rtm2_glu_512x512x512, shipped as mm_rtm2_glu.xclbin) ----
-    bool mm_rtm = false;   //!< the mm xclbin is the runtime-m design
-    bool mm_yjoin_par = false;   //!< ... in its v2 form (mm_rtm2.xclbin): the memtile y join is parallel (2 x 4 producer credits, 2 consumer counters)
-    bool mm_glu = false;   //!< ... and it is mm_rtm_glu.xclbin (rtp_act 3: fused silu(gate) * up epilogue; needs mm_rtm)
-    struct mm_geometry { uint32_t blocks, m, covered; };   //!< `blocks` blocks of 4 x m rows; m a multiple of 16, <= 128
-    static mm_geometry mm_pick_geometry(uint32_t rows);
-    /// what a cached mm sequence depends on besides L_padded
-    uint32_t mm_seq_key(uint32_t L_padded, uint32_t valid_rows) const { return mm_rtm ? L_padded * 256u + mm_pick_geometry(valid_rows).m : L_padded; }
-    void gen_dequant_mm_rtm(npu_sequence* seq, const uint32_t rows, const uint32_t Din, const uint32_t Dout, const size_t weight_offset, const size_t out_offset, const int rtp_act, const uint32_t row_base);
-    /// y descriptor set of the memtiles: the design's, the fused GLU one (rtp_act 3), or the design's again after one
-    enum mm_y_mode : uint32_t { MM_Y_PLAIN = 0, MM_Y_GLU = 1, MM_Y_RESTORE = 2 };
-    static void mm_rearm(npu_sequence* seq, const uint32_t m, const bool yjoin_par, const uint32_t ymode = MM_Y_PLAIN);
-    static void mm_set_core_rows(npu_sequence* seq, const uint32_t m);
     inline size_t q8_0_size(size_t elems) { return elems + elems / 32 * 2;}
 
     minicpm_v_4_7_bf16_npu_sequence(){}

@@ -47,7 +47,7 @@
 // One macro per overlay, one owning section per macro. All default to the array; the
 // make flags are opt-OUT and move one stage back to the host:
 //
-//   make PREFILL_MM=cpu    -> -DFLM_PREFILL_MM_ON_CPU   -> MINICPM_V_MM_ON_NPU     = 0  (S5, mm.xclbin)
+//   make PREFILL_MM=cpu    -> -DFLM_PREFILL_MM_ON_CPU   -> MINICPM_V_MM_ON_NPU     = 0  (S5, mm_bfp16.xclbin)
 //   make PREFILL_ATTN=cpu  -> -DFLM_PREFILL_ATTN_ON_CPU -> MINICPM_V_ATTN_ON_NPU   = 0  (S5, attn.xclbin)
 //   make PREFILL_GDN=cpu   -> -DFLM_PREFILL_GDN_ON_CPU  -> MINICPM_V_GDN_ON_NPU    = 0  (S5, GateDeltaNet_prefill.xclbin)
 //   make PREFILL_CONV=cpu  -> -DFLM_PREFILL_CONV_ON_CPU -> MINICPM_V_CONV_ON_NPU   = 0  (S5, conv.xclbin)
@@ -381,7 +381,7 @@ namespace minicpm_v_bf16_cpu {
     /// \param x   activations, row l at x + l * ldx, bf16
     /// \param N   output rows actually stored; the band covering a ragged tail is still
     ///            dequantized whole (the lm_head's 248094 rows sit in 7753 bands)
-    /// \note The host equivalent of one gen_dequant_mm_512() run. Each band is dequantized
+    /// \note The host equivalent of one prefill projection. Each band is dequantized
     ///       once and reused across all L rows, so weight traffic is the weight size, not
     ///       L times it. fp32 accumulation, rounded to bf16 once at the end.
     inline void dequant_mm(bf16* y, int ldy, const u8* w, const bf16* x, int ldx,

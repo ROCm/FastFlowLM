@@ -21,11 +21,6 @@
 #include <filesystem>
 minicpm_v_4_7_bf16_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, minicpm_v_4_7_bf16_npu* parent_ptr, int MAX_L )
     : config(config), npu(npu_instance), parent_ptr(parent_ptr){
-#if MINICPM_V_MM_ON_NPU
-    // The prefill matmul kernels still read the Q4 device layout.
-    throw std::runtime_error("minicpm_v_4_7_bf16_npu: bf16 prefill matmul kernels not ready; build with PREFILL_MM=cpu "
-                             "(make PREFILL_MM=cpu PREFILL_GDN=cpu PREFILL_CONV=cpu)");
-#endif
     is_vlm = config.get<bool>("is_vlm", false);
     current_context_length = 0;
     // build the weight-shape definition (dimensions + per-layer weight descriptors)
@@ -94,20 +89,8 @@ minicpm_v_4_7_bf16_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_ins
     alpha_proj_cpu.resize(desc.num_hidden_layers);
     beta_proj_cpu.resize(desc.num_hidden_layers);
 
-#if MINICPM_V_MM_ON_NPU
-    {
-        // fused GLU matmul (default on when mm_rtm2_glu.xclbin is in the model's xclbin folder; FLM_MINICPM_GLU_FUSED=0 switches it off).
-        // Every layer's proj_weights BO then carries a re-packed copy of the up/gate weights behind the regular ones.
-        const char* glu_env = std::getenv("FLM_MINICPM_GLU_FUSED");
-        if (!(glu_env && std::atoi(glu_env) == 0) &&
-            std::filesystem::exists(utils::path_join(config.exec_path, "xclbins", config.model_name, "mm_rtm2_glu.xclbin"))){
-            desc.enable_glu_fused();
-            LOG_VERBOSE(1, "Fused GLU matmul enabled: up/gate weights re-packed");
-        }
-    }
-#endif
-    size_t attn_total_proj_weights_byte_size = desc.proj_weights_bo_bytes(desc.attn_total_proj_weights_byte_size);
-    size_t linear_total_proj_weights_byte_size = desc.proj_weights_bo_bytes(desc.linear_total_proj_weights_byte_size);
+    size_t attn_total_proj_weights_byte_size = desc.attn_total_proj_weights_byte_size;
+    size_t linear_total_proj_weights_byte_size = desc.linear_total_proj_weights_byte_size;
     size_t attn_rms_weights_byte_size = desc.attn_rms_weights_byte_size;
 
     size_t linear_rms_weights_byte_size = desc.linear_rms_weights_byte_size;
@@ -155,6 +138,14 @@ minicpm_v_4_7_bf16_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_ins
     // checkpoint stores model.embed_tokens or only the tied q8_0 lm_head.
 
     pctx = std::make_unique<minicpm_v_bf16_prefill_context>(npu, &desc, sequence.get(), config);
+#if MINICPM_V_MM_ON_NPU
+    // the prefill projections' bfp16 weights (mm_bfp16.xclbin), one BO per layer, packed in load_weights()
+    mm_weights.resize(desc.num_hidden_layers);
+    for (size_t i = 0; i < desc.num_hidden_layers; i++){
+        this->mm_weights[i] = npu->create_bo_buffer<u8>(pctx->mm.layer_bytes(is_attn_layer(i)));
+    }
+    pctx->mm_weights = &this->mm_weights;
+#endif
 
 #if MINICPM_V_DECODE_ON_NPU
     // the lm_head is a run of the layer design: x, lm_head weights, final norm weight, (unused), logits
@@ -325,9 +316,22 @@ void minicpm_v_4_7_bf16_npu::Impl::load_weights(Q4NX& q4nx){
     }
 
     this->_check_descriptors(q4nx);
-#if MINICPM_V_ATTN_ON_NPU && MINICPM_V_MM_ON_NPU && FLM_MINICPM_RECONFIG_SUPPORTED
-    // opt-in single-context attention: known-answer test on the real weights and the real K/V buffer (rows it dirties are zeroed below)
-    pctx->validate_single_context(this->proj_weights[desc.attn_idx], this->kv_caches[desc.attn_idx], this->kv_hwm_rows);
+#if MINICPM_V_MM_ON_NPU
+    {
+        // bfp16 copies of the prefill projections, packed from the file's row-major bf16 tensors (round to nearest even)
+        time_utils::time_point t0 = time_utils::now();
+        size_t bytes = 0;
+        for (int i = 0; i < desc.num_hidden_layers; i++){
+            pctx->mm.pack_layer(desc, i, q4nx, this->mm_weights[i]);
+            bytes += this->mm_weights[i].size();
+        }
+        const double ms = time_utils::duration_us(t0, time_utils::now()).first / 1000.0;
+        LOG_VERBOSE(1, "bfp16 prefill weights packed: " << bytes << " B in " << ms << " ms");
+        if (std::getenv("FLM_MCV_MM_LOAD_INFO")){
+            std::printf("[mm_bfp16] packed prefill weights: %zu B in %.1f ms\n", bytes, ms);
+            std::fflush(stdout);
+        }
+    }
 #endif
     this->clear_context();
 }

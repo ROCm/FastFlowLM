@@ -65,6 +65,7 @@ struct minicpm_v_4_7_bf16_npu::Impl{
     std::vector<buffer<bf16>> rms_weights;
     std::vector<buffer<bf16>> rope_rms_weights;
     std::vector<buffer<u8>> proj_weights;
+    std::vector<buffer<u8>> mm_weights;   //!< per layer, bfp16 copies of the prefill projections (PREFILL_MM=npu only)
     std::vector<buffer<bf16>> kv_caches;
     std::vector<buffer<bf16>> alpha_proj_cpu;
     std::vector<buffer<bf16>> beta_proj_cpu;

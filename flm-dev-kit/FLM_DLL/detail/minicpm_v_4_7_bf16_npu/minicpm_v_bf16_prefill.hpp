@@ -20,7 +20,7 @@
 #include <fstream>
 #include <filesystem>
 #include "image/npu/vision_bo.hpp"
-#include "minicpm_v_bf16_reconfig.hpp"
+#include "minicpm_v_bf16_mm_bfp16.hpp"
 
 // ---------------------------------------------------------------------------
 // Prefill profiling.
@@ -114,7 +114,7 @@ struct minicpm_v_bf16_common_buffers{
 
 struct minicpm_v_bf16_linear_block_prefill_context{
     int L_padded_old = -1;
-    int seq_padded_old = -1;   //!< mm_seq_key the whole-L array sequences were generated for
+    int seq_padded_old = -1;   //!< L_padded the conv sequence was generated for
     int L_old = -1;
 #ifdef ENABLE_DEBUG
     //!< set by minicpm_v_bf16_prefill_context::forward() before every call, so the xref lines
@@ -129,9 +129,8 @@ struct minicpm_v_bf16_linear_block_prefill_context{
     npu_xclbin_manager* npu;
 
 #if MINICPM_V_MM_ON_NPU
-    npu_app linear_qkv_proj;
-    npu_app linear_g_proj;
-    npu_app linear_o_proj;
+    minicpm_v_bf16_mm_bfp16* mm = nullptr;
+    buffer<u8>* mmw = nullptr;   //!< this layer's packed weights, set by minicpm_v_bf16_prefill_context::forward()
 #endif
 #if MINICPM_V_CONV_ON_NPU
     npu_app conv1d;
@@ -149,15 +148,15 @@ struct minicpm_v_bf16_linear_block_prefill_context{
         minicpm_v_4_7_bf16_npu_sequence* seq_gen,
         minicpm_v_bf16_common_buffers* common_bufs,
         npu_xclbin_manager* npu,
-        npu_app_manager* gemm_app_manager,
+        minicpm_v_bf16_mm_bfp16* mm_npu,
         npu_app_manager* conv1d_app_manager,
         npu_app_manager* gate_delta_net_manager
     ) : desc(desc), seq_gen(seq_gen), common_bufs(common_bufs), npu(npu)
     {
 #if MINICPM_V_MM_ON_NPU
-        this->linear_qkv_proj = gemm_app_manager->create_app();
-        this->linear_g_proj = gemm_app_manager->create_app();
-        this->linear_o_proj = gemm_app_manager->create_app();
+        this->mm = mm_npu;
+#else
+        (void)mm_npu;
 #endif
 #if MINICPM_V_CONV_ON_NPU
         this->conv1d = conv1d_app_manager->create_app();
@@ -172,24 +171,14 @@ struct minicpm_v_bf16_linear_block_prefill_context{
     }
 
     /// @brief grow the scratch and regenerate the array sequences for this L
-    /// @param want_seq false when the block-pipelined path runs the projections (it has its own,
-    ///        L independent sequences) so the whole-L ones are not generated for nothing
-    void reserve(int L, int L_padded, bool want_seq = true) {
-#if MINICPM_V_MM_ON_NPU || MINICPM_V_CONV_ON_NPU
-        const int seq_key = (int)seq_gen->mm_seq_key(L_padded, L);   // L_padded, or also the rows a runtime-m mm covers
-        if (want_seq && seq_padded_old != seq_key){
-#if MINICPM_V_MM_ON_NPU
-            seq_gen->gen_dequant_mm_512(this->linear_qkv_proj.seq(), L_padded, desc->D, (desc->Linear_DQKV), desc->get_linear_qkv_offset(), (size_t)(desc->conv_kernel_size - 1) * (desc->Linear_DQKV), 0, 0, L);
-            seq_gen->gen_dequant_mm_512(this->linear_g_proj.seq(), L_padded, desc->D, desc->Linear_DV, desc->get_linear_g_offset(), 0, 1, 0, L);
-            seq_gen->gen_dequant_mm_512(this->linear_o_proj.seq(), L_padded, desc->Linear_DV, desc->D, desc->get_linear_o_offset(), 0, 0, 0, L);
-#endif
+    void reserve(int L, int L_padded) {
 #if MINICPM_V_CONV_ON_NPU
+        if (seq_padded_old != L_padded){
             seq_gen->gen_seq_conv1d(
                 this->conv1d.seq(),
                 L_padded + (desc->conv_kernel_size - 1),  desc->Linear_DQKV , L_padded, 0
             );
-#endif
-            seq_padded_old = seq_key;
+            seq_padded_old = L_padded;
         }
 #endif
         if (L_padded_old != L_padded){
@@ -220,15 +209,18 @@ struct minicpm_v_bf16_linear_block_prefill_context{
     }
 
     /// @brief in_proj_qkv into qkv rows [KS-1, KS-1+L), in_proj_z into common gate with
-    ///        the silu applied (the array fuses it, rtp_act = 1)
+    ///        the silu applied (on the host after the array run)
     bool _in_proj_npu(int L, buffer<u8>& proj_weights) {
 #if MINICPM_V_MM_ON_NPU
-        linear_qkv_proj(qkv, common_bufs->x, proj_weights);
-        linear_g_proj(common_bufs->gate, common_bufs->x, proj_weights);
-
+        (void)proj_weights;
         const size_t pad = desc->conv_kernel_size - 1;
+        mm->pack_x(minicpm_v_bf16_mm_bfp16::X_IN, common_bufs->x.data(), desc->D, 0, L, desc->D);
+        mm->run(minicpm_v_bf16_mm_bfp16::LIN_QKV, *mmw, qkv, pad * desc->Linear_DQKV, desc->Linear_DQKV, 0, L, "qkv");
+        mm->run(minicpm_v_bf16_mm_bfp16::LIN_Z, *mmw, common_bufs->gate, 0, desc->Linear_DV, 0, L, "z");
         minicpm_v_bf16_cpu::scratch_pull_rows(qkv, pad, L, desc->Linear_DQKV);
         minicpm_v_bf16_cpu::scratch_pull_rows(common_bufs->gate, 0, L, desc->Linear_DV);
+        minicpm_v_bf16_cpu::silu_inplace(common_bufs->gate.data(), (size_t)L * desc->Linear_DV);
+        minicpm_v_bf16_cpu::scratch_push_rows(common_bufs->gate, 0, L, desc->Linear_DV);   // the array writes gate again next layer
         return true;
 #else
         (void)L; (void)proj_weights;
@@ -329,7 +321,9 @@ struct minicpm_v_bf16_linear_block_prefill_context{
     /// @brief out_proj of after_mix into common x
     bool _o_proj_npu(int L, buffer<u8>& proj_weights) {
 #if MINICPM_V_MM_ON_NPU
-        linear_o_proj(common_bufs->x, common_bufs->after_mix, proj_weights);
+        (void)proj_weights;
+        mm->pack_x(minicpm_v_bf16_mm_bfp16::X_MIX, common_bufs->after_mix.data(), desc->Linear_DV, 0, L, desc->Linear_DV);
+        mm->run(minicpm_v_bf16_mm_bfp16::LIN_O, *mmw, common_bufs->x, 0, desc->D, 0, L, "linear_o");
         minicpm_v_bf16_cpu::scratch_pull_rows(common_bufs->x, 0, L, desc->D);
         return true;
 #else
@@ -372,8 +366,8 @@ struct minicpm_v_bf16_linear_block_prefill_context{
             xref->check("linear_qkv", layer_idx, got, want.data(), DQKV, DQKV, rows);
         }
 
-        // the array fuses the silu into the g projection (rtp_act = 1); the host does the
-        // matmul and then silu_inplace, so the reference has to do both to be comparable
+        // gate holds silu(z) (applied on the host after the array run), so the reference
+        // does the matmul and then silu_inplace
         const int DV = desc->Linear_DV;
         std::vector<bf16> want_g((size_t)rows * DV);
         minicpm_v_bf16_cpu::dequant_mm(want_g.data(), DV, proj_weights.data() + desc->get_linear_g_offset(),
@@ -539,14 +533,13 @@ struct minicpm_v_bf16_linear_block_prefill_context{
         // The three host-only inputs are independent of the array's work: alpha/beta need only x,
         // so they run while the qkv projection does, and the z projection (consumed by the gated
         // norm at the very end) runs while the host does the conv and the delta rule.
-        auto qkv_run = linear_qkv_proj.create_run(qkv, common_bufs->x, proj_weights);
-        qkv_run.start();
+        mm->pack_x(minicpm_v_bf16_mm_bfp16::X_IN, common_bufs->x.data(), desc->D, 0, L, desc->D);
+        auto qkv_run = mm->start(minicpm_v_bf16_mm_bfp16::LIN_QKV, *mmw, qkv, (size_t)pad * DQKV, DQKV, 0, L);
         _alpha_beta(L, ssm_weights, alpha_proj_cpu, beta_proj_cpu);
         PREFILL_PROF_TICK("linear:alpha_beta");
-        flm::npu::wait_for_completion(qkv_run, "qkv_run");
+        mm->wait(qkv_run, "qkv_run");
         minicpm_v_bf16_cpu::scratch_pull_rows(qkv, pad, L, DQKV);
-        auto g_run = linear_g_proj.create_run(common_bufs->gate, common_bufs->x, proj_weights);
-        g_run.start();
+        auto g_run = mm->start(minicpm_v_bf16_mm_bfp16::LIN_Z, *mmw, common_bufs->gate, 0, desc->Linear_DV, 0, L);
         PREFILL_PROF_TICK("linear:qkv_proj");
 #else
         if (!_in_proj_npu(L, proj_weights)) {
@@ -604,8 +597,10 @@ struct minicpm_v_bf16_linear_block_prefill_context{
         _xref_gdn(L, cache, S_before);
 #endif
 #if LINEAR_ASYNC_Z
-        flm::npu::wait_for_completion(g_run, "g_run");
+        mm->wait(g_run, "g_run");
         minicpm_v_bf16_cpu::scratch_pull_rows(common_bufs->gate, 0, L, desc->Linear_DV);
+        minicpm_v_bf16_cpu::silu_inplace(common_bufs->gate.data(), (size_t)L * desc->Linear_DV);
+        minicpm_v_bf16_cpu::scratch_push_rows(common_bufs->gate, 0, L, desc->Linear_DV);
         PREFILL_PROF_TICK("linear:wait_z");
 #endif
         MINICPM_V_DUMP("linear_core", common_bufs->after_mix.data(), L, desc->Linear_DV);
@@ -648,59 +643,6 @@ struct minicpm_v_bf16_linear_block_prefill_context{
     }
 };
 
-#if MINICPM_V_ATTN_ON_NPU && MINICPM_V_MM_ON_NPU && FLM_MINICPM_RECONFIG_SUPPORTED
-/// @brief the two in-stream reconfigurations (mm -> attn, attn -> mm), built once from the shipped xclbins and shared by every attention layer.
-///        Opt-in (FLM_MINICPM_SINGLE_CTX=1). Three gates, each with the two-context path as the fallback:
-///          built      the NPU runs without preemption and both CDOs parse (init)
-///          validated  a known-answer round trip on the real overlays passed at load, on an NPU this process has to itself (self-test)
-///          usable()   per call: validated, not disabled by an earlier failure, and every hw_context on the NPU still belongs to this process
-struct minicpm_v_bf16_attn_reconfig {
-    using chain_t = minicpm_bf16_reconfig::Chain<npu_app, xrt::run>;
-    chain_t to_attn, to_mm;
-    bool built = false;
-    bool validated = false;
-    std::atomic<long> trips{0};     //!< attention layers run through the round trip
-    std::atomic<long> skipped{0};   //!< attention layers that took the two-context path because another process was on the NPU
-    ~minicpm_v_bf16_attn_reconfig() {
-        if (built) header_print_r("INFO", "minicpm_v: single-context attention: " << trips.load() << " layers by round trip, " << skipped.load() << " skipped (NPU shared)");
-    }
-#ifdef FLM_MINICPM_RECONFIG_FAULT_INJECT
-    // test build only: the Nth round trip (FLM_MCPM_FAULT_AT=N, 1-based, counted after the self-test) starts with the pre-fix prelude, which
-    // hangs the attention dispatch; used to prove the failure path (timeout, disable, recovery, two-context fallback).
-    chain_t to_attn_unquiesced;
-    std::atomic<long> calls{0};
-    long fault_at = 0;
-#endif
-    /// \param mm_xclbin the mm overlay actually in use (the home hw_context; mm.xclbin or mm_rtm.xclbin), \param attn_xclbin the attention overlay
-    void init(npu_xclbin_manager* npu, npu_app_manager* gemm_app_manager, const std::string& mm_xclbin, const std::string& attn_xclbin) {
-        if (!minicpm_bf16_reconfig::single_context()) return;
-        if (npu->is_preemption_enabled()) {
-            header_print_r("WARNING", "minicpm_v: single-context reconfiguration needs the NPU without preemption, using two contexts");
-            return;
-        }
-        try {
-            auto mk = [&] { return gemm_app_manager->create_app(); };
-            to_attn.build(attn_xclbin, mm_xclbin, mk);
-            to_mm.build(mm_xclbin, attn_xclbin, mk);
-#ifdef FLM_MINICPM_RECONFIG_FAULT_INJECT
-            to_attn_unquiesced.build(attn_xclbin, mm_xclbin, mk, false);
-            if (const char* f = std::getenv("FLM_MCPM_FAULT_AT")) fault_at = std::atol(f);
-#endif
-            built = true;
-        } catch (const std::exception& e) {
-            header_print_r("WARNING", "minicpm_v: attention single-context reconfiguration unavailable (" << e.what() << "), using two contexts");
-        }
-    }
-    /// usable for this call (re-checked every time: another process can appear at any moment)
-    bool usable() {
-        if (!built || !validated || minicpm_bf16_reconfig::disabled()) return false;
-        if (minicpm_bf16_reconfig::npu_exclusive()) return true;
-        skipped++;
-        return false;
-    }
-};
-#endif
-
 struct minicpm_v_bf16_attn_block_prefill_context{
     minicpm_v_bf16_desc* desc;
     minicpm_v_4_7_bf16_npu_sequence* seq_gen;
@@ -708,7 +650,6 @@ struct minicpm_v_bf16_attn_block_prefill_context{
     npu_xclbin_manager* npu;
 
     int L_padded_old = -1;
-    int mm_seq_key_old = -1;   //!< mm_seq_key the projection sequences were generated for
     int L_begin_old = -1;
     int mha_seq_begin = -1;    //!< (L_begin, L_padded) the mha sequence was last generated for
     int mha_seq_padded = -1;
@@ -782,23 +723,12 @@ struct minicpm_v_bf16_attn_block_prefill_context{
 #endif // ENABLE_DEBUG
 
 #if MINICPM_V_MM_ON_NPU
-    npu_app q_proj;
-    npu_app k_proj;
-    npu_app v_proj;
-    npu_app g_proj;
-    npu_app o_proj;
+    minicpm_v_bf16_mm_bfp16* mm = nullptr;
+    buffer<u8>* mmw = nullptr;   //!< this layer's packed weights, set by minicpm_v_bf16_prefill_context::forward()
+    buffer<bf16> kv;             //!< [L][DK + DV]: the fused k + v projection, copied into k and v
 #endif
 #if MINICPM_V_ATTN_ON_NPU
     npu_app mha;
-#if MINICPM_V_ATTN_ON_NPU && MINICPM_V_MM_ON_NPU && FLM_MINICPM_RECONFIG_SUPPORTED
-    // the same attention sequence for the mm hw_context: it runs between the two in-stream reconfigurations of `reconf`
-    minicpm_v_bf16_attn_reconfig* reconf = nullptr;
-    npu_app_manager* gemm_mgr = nullptr;
-    npu_app_manager* mha_mgr = nullptr;
-    npu_app mha_sc;
-    bool mha_sc_valid = false;
-    int sc_L_begin = -1, sc_L_padded = -1, sc_kv_rows = -1;
-#endif
 #endif
 #if MINICPM_V_ATTN_BFP16
     /// \brief true when `mha` runs attn_bfp16.xclbin (q and the KV cache go to the array as bfp16 tiles)
@@ -832,20 +762,11 @@ struct minicpm_v_bf16_attn_block_prefill_context{
         minicpm_v_4_7_bf16_npu_sequence* seq_gen,
         minicpm_v_bf16_common_buffers* common_bufs,
         npu_xclbin_manager* npu,
-        npu_app_manager* gemm_app_manager,
+        minicpm_v_bf16_mm_bfp16* mm_npu,
         npu_app_manager* mha_app_manager,
-        void* attn_reconfig = nullptr,
         bool attn_bfp16 = false,
         bool attn_chunked = false
     ) : desc(desc), seq_gen(seq_gen), common_bufs(common_bufs), npu(npu){
-#if MINICPM_V_ATTN_ON_NPU && MINICPM_V_MM_ON_NPU && FLM_MINICPM_RECONFIG_SUPPORTED
-        this->reconf = static_cast<minicpm_v_bf16_attn_reconfig*>(attn_reconfig);
-        this->gemm_mgr = gemm_app_manager;
-        this->mha_mgr = mha_app_manager;
-        if (this->reconf != nullptr && this->reconf->built) { this->mha_sc = gemm_app_manager->create_app(); this->mha_sc_valid = true; }
-#else
-        (void)attn_reconfig;
-#endif
 #if MINICPM_V_ATTN_BFP16
         this->mha_bfp16 = attn_bfp16;
         this->kv_chunked = attn_chunked;
@@ -853,31 +774,24 @@ struct minicpm_v_bf16_attn_block_prefill_context{
         (void)attn_bfp16; (void)attn_chunked;
 #endif
 #if MINICPM_V_MM_ON_NPU
-        this->q_proj = gemm_app_manager->create_app();
-        this->k_proj = gemm_app_manager->create_app();
-        this->v_proj = gemm_app_manager->create_app();
-        this->g_proj = gemm_app_manager->create_app();
-        this->o_proj = gemm_app_manager->create_app();
+        this->mm = mm_npu;
+#else
+        (void)mm_npu;
 #endif
 #if MINICPM_V_ATTN_ON_NPU
         this->mha = mha_app_manager->create_app();
+#else
+        (void)mha_app_manager;
 #endif
     }
 
     /// @brief grow the scratch and regenerate the array sequences for this L / L_begin
     void reserve(int L_padded, int L_begin, int L) {
-#if MINICPM_V_MM_ON_NPU
-        const int seq_key = (int)seq_gen->mm_seq_key(L_padded, L);   // L_padded, or also the rows a runtime-m mm covers
-        if (mm_seq_key_old != seq_key){
-            seq_gen->gen_dequant_mm_512(this->q_proj.seq(), L_padded, desc->D, desc->DQ, desc->get_attn_q_offset(), 0, 0, 0, L);
-            seq_gen->gen_dequant_mm_512(this->k_proj.seq(), L_padded, desc->D, desc->DK, desc->get_attn_k_offset(), 0, 0, 0, L);
-            seq_gen->gen_dequant_mm_512(this->v_proj.seq(), L_padded, desc->D, desc->DV, desc->get_attn_v_offset(), 0, 0, 0, L);
-            seq_gen->gen_dequant_mm_512(this->g_proj.seq(), L_padded, desc->D, desc->DQ, desc->get_attn_g_offset(), 0, 0, 0, L);
-            seq_gen->gen_dequant_mm_512(this->o_proj.seq(), L_padded, desc->DQ, desc->D, desc->get_attn_o_offset(), 0, 0, 0, L);
-            mm_seq_key_old = seq_key;
-        }
-#endif
+        (void)L;
         if (L_padded_old != L_padded){
+#if MINICPM_V_MM_ON_NPU
+            kv = minicpm_v_bf16_cpu::scratch_alloc<bf16>(npu, (size_t)L_padded * (desc->DK + desc->DV));
+#endif
             q  = minicpm_v_bf16_cpu::scratch_alloc<bf16>(npu, (size_t)L_padded * desc->DQ);
             k  = minicpm_v_bf16_cpu::scratch_alloc<bf16>(npu, (size_t)L_padded * desc->DK);
             v  = minicpm_v_bf16_cpu::scratch_alloc<bf16>(npu, (size_t)L_padded * desc->DV);
@@ -899,7 +813,9 @@ struct minicpm_v_bf16_attn_block_prefill_context{
     ///        the gate into g_sigmoid. On the array the host stages overlap the next run.
     bool _qkvg_proj_npu(int L, buffer<u8>& proj_weights, bf16* q_norm_weight, bf16* k_norm_weight, std::vector<int>& input_idx) {
 #if MINICPM_V_MM_ON_NPU
-        q_proj(q, common_bufs->x, proj_weights);
+        using mmb = minicpm_v_bf16_mm_bfp16;
+        mm->pack_x(mmb::X_IN, common_bufs->x.data(), desc->D, 0, L, desc->D);
+        mm->run(mmb::ATT_Q, *mmw, q, 0, desc->DQ, 0, L, "attn_q");
 
         minicpm_v_bf16_cpu::scratch_pull_rows(q, 0, L, desc->DQ);
         MINICPM_V_DUMP("attn_q_raw", q.data(), L, desc->DQ);
@@ -907,35 +823,33 @@ struct minicpm_v_bf16_attn_block_prefill_context{
         //!< q and k are rotated in place below, so the raw projection has to be scored here
         _xref_proj("attn_q", L, q.data(), desc->get_attn_q_offset(), proj_weights, desc->DQ);
 #endif
-        auto g_run = g_proj.create_run(g, common_bufs->x, proj_weights);
-        g_run.start();
+        auto g_run = mm->start(mmb::ATT_G, *mmw, g, 0, desc->DQ, 0, L);
         mcv_bf16_cpu_func::_rope_rms_batch(q, desc->DQ, input_idx, L, desc->num_heads, q_norm_weight, desc->RoPE_DIM, desc->DH, desc->inv_freq);
         minicpm_v_bf16_cpu::scratch_push_rows(q, 0, L, desc->DQ);   // also on the host-attention path: flushes the rotated q before the array rewrites it
-        flm::npu::wait_for_completion(g_run, "g_run");
+        mm->wait(g_run, "g_run");
         minicpm_v_bf16_cpu::scratch_pull_rows(g, 0, L, desc->DQ);
         MINICPM_V_DUMP("attn_gate_raw", g.data(), L, desc->DQ);
 #ifdef ENABLE_DEBUG
         _xref_proj("attn_gate", L, g.data(), desc->get_attn_g_offset(), proj_weights, desc->DQ);
 #endif
 
-        auto k_run = k_proj.create_run(k, common_bufs->x, proj_weights);
-        k_run.start();
+        const int DKV = desc->DK + desc->DV;
+        auto kv_run = mm->start(mmb::ATT_KV, *mmw, kv, 0, DKV, 0, L);
         mcv_bf16_cpu_func::_sigmoid(g_sigmoid.data(), g.data(), L * desc->DQ);
-        flm::npu::wait_for_completion(k_run, "k_run");
-        minicpm_v_bf16_cpu::scratch_pull_rows(k, 0, L, desc->DK);
+        mm->wait(kv_run, "kv_run");
+        minicpm_v_bf16_cpu::scratch_pull_rows(kv, 0, L, DKV);
+        #pragma omp parallel for num_threads(minicpm_v_bf16_cpu::prefill_threads()) schedule(static)
+        for (int l = 0; l < L; l++) {
+            memcpy(k.data() + (size_t)l * desc->DK, kv.data() + (size_t)l * DKV, desc->DK * sizeof(bf16));
+            memcpy(v.data() + (size_t)l * desc->DV, kv.data() + (size_t)l * DKV + desc->DK, desc->DV * sizeof(bf16));
+        }
 #ifdef ENABLE_DEBUG
         _xref_proj("attn_k", L, k.data(), desc->get_attn_k_offset(), proj_weights, desc->DK);
-#endif
-
-        auto v_run = v_proj.create_run(v, common_bufs->x, proj_weights);
-        v_run.start();
-        mcv_bf16_cpu_func::_rope_rms_batch(k, desc->DK, input_idx, L, desc->num_kv_heads, k_norm_weight, desc->RoPE_DIM, desc->DH, desc->inv_freq);
-        minicpm_v_bf16_cpu::scratch_push_rows(k, 0, L, desc->DK);
-        flm::npu::wait_for_completion(v_run, "v_run");
-        minicpm_v_bf16_cpu::scratch_pull_rows(v, 0, L, desc->DV);
-#ifdef ENABLE_DEBUG
         _xref_proj("attn_v", L, v.data(), desc->get_attn_v_offset(), proj_weights, desc->DV);
 #endif
+        mcv_bf16_cpu_func::_rope_rms_batch(k, desc->DK, input_idx, L, desc->num_kv_heads, k_norm_weight, desc->RoPE_DIM, desc->DH, desc->inv_freq);
+        minicpm_v_bf16_cpu::scratch_push_rows(k, 0, L, desc->DK);
+        minicpm_v_bf16_cpu::scratch_push_rows(v, 0, L, desc->DV);
         return true;
 #else
         (void)L; (void)proj_weights; (void)q_norm_weight; (void)k_norm_weight; (void)input_idx;
@@ -961,228 +875,6 @@ struct minicpm_v_bf16_attn_block_prefill_context{
         minicpm_v_bf16_cpu::scratch_push(v);
         minicpm_v_bf16_cpu::scratch_push(g);
     }
-
-#if MINICPM_V_ATTN_ON_NPU && MINICPM_V_MM_ON_NPU && FLM_MINICPM_RECONFIG_SUPPORTED
-    /// one submission: reconfigure the array to attn, attention, reconfigure back to mm. The firmware cannot run another process's command
-    /// in between (that would reload the mm PDI and lose the attention configuration). Returns false when the round trip failed: the single-
-    /// context path is then off for good and the caller runs this layer's attention through attn.xclbin's own hw_context, which is also the
-    /// recovery (the firmware loads the attn PDI, so the next mm run reloads the mm PDI instead of trusting a half-reconfigured array).
-    template <class MakeRun>
-    bool _submit_single_ctx(MakeRun&& make_attn_run) {
-        try {
-            xrt::runlist rl = gemm_mgr->create_runlist();
-#ifdef FLM_MINICPM_RECONFIG_FAULT_INJECT
-            if (reconf->fault_at > 0 && ++reconf->calls == reconf->fault_at) reconf->to_attn_unquiesced.add_to(rl);
-            else
-#endif
-            reconf->to_attn.add_to(rl);
-            xrt::run attn_run = make_attn_run();
-            rl.add(attn_run);
-            reconf->to_mm.add_to(rl);
-            rl.execute();
-            // the driver ends a hung command by itself (ERT timeout -> command_error); this bound is a backstop for a wait that never returns
-            if (rl.wait(std::chrono::milliseconds(30000)) == std::cv_status::timeout) throw std::runtime_error("round trip did not complete in 30 s");
-            reconf->to_attn.release();
-            reconf->to_mm.release();
-            if (reconf->trips.fetch_add(1) == 0) header_print_r("INFO", "minicpm_v: attention runs through single-context reconfiguration (first round trip done)");
-            return true;
-        } catch (const std::exception& e) {
-            reconf->to_attn.release();
-            reconf->to_mm.release();
-            minicpm_bf16_reconfig::disable(std::string("attention round trip failed: ") + e.what());
-            return false;
-        }
-    }
-
-    bool _attend_single_ctx(buffer<bf16>& cache) {
-        if (sc_L_begin != L_begin_old || sc_L_padded != L_padded_old) {
-            seq_gen->gen_mha_engine_seq(mha_sc.seq(), L_begin_old, L_padded_old);
-            sc_L_begin = L_begin_old; sc_L_padded = L_padded_old;
-        }
-        return _submit_single_ctx([&] { return mha_sc.create_run(common_bufs->after_mix, q, cache); });
-    }
-
-#if MINICPM_V_ATTN_BFP16
-    /// the same for the bfp16 attention kernels (attn_bfp16.xclbin / attn_bfp16c.xclbin): the arguments are q and the layer's K / V^T as
-    /// bfp16 tiles, the sequence depends on (L_begin, L_padded, kv rows); q tiles and K / V^T tiles are already converted (forward())
-    bool _attend_single_ctx_bfp16(int layer_idx) {
-        if (sc_L_begin != L_begin_old || sc_L_padded != L_padded_old || sc_kv_rows != kv_bfp16_rows) {
-            seq_gen->gen_mha_engine_seq_bfp16(mha_sc.seq(), L_begin_old, L_padded_old, kv_bfp16_rows);
-            sc_L_begin = L_begin_old; sc_L_padded = L_padded_old; sc_kv_rows = kv_bfp16_rows;
-        }
-        return _submit_single_ctx([&] { return mha_sc.create_run(common_bufs->after_mix, qb, kv_bfp16[layer_idx].tiles); });
-    }
-#endif
-
-    /// Known-answer test of the single-context path on the real overlays, run once at load (after the weights are in) on an NPU this process
-    /// has to itself. Attention of 512 deterministic rows against the real K/V cache buffer, k projection with this layer's real weights:
-    ///   reference attention through attn.xclbin's own hw_context and reference k projection (mm context)
-    ///   then 4 round trips (one of them twice in a row), each followed by the k projection again, and a last attention through attn.xclbin
-    /// Every output must equal its reference bit for bit (same overlays, same sequences, deterministic arithmetic). Any exception, timeout or
-    /// mismatch disables the feature for the process. The cache rows the test wrote (the first 512) are reported in `kv_rows`, so the
-    /// caller zeroes them again (clear_context does that for rows below the high-water mark).
-    bool single_ctx_self_test(buffer<u8>& proj_weights, buffer<bf16>& cache, int& kv_rows) {
-        if (reconf == nullptr || !reconf->built || minicpm_bf16_reconfig::disabled()) return false;
-        const std::string ver = minicpm_bf16_reconfig::versions();
-        if (!minicpm_bf16_reconfig::npu_exclusive()) {
-            minicpm_bf16_reconfig::disable("another process has hw contexts on the NPU (" + ver + ")");
-            return false;
-        }
-        constexpr int LT = 512;
-        const int D = desc->D, DQ = desc->DQ, DK = desc->DK, DV = desc->DV;
-        auto rnd = [](uint64_t& st) { st = st * 6364136223846793005ULL + 1442695040888963407ULL; return (float)((int)(st >> 40) & 0xFFFF) / 32768.0f - 1.0f; };
-        try {
-            uint64_t st = 0x9E3779B97F4A7C15ULL;
-            buffer<bf16> tx = minicpm_v_bf16_cpu::scratch_alloc<bf16>(npu, (size_t)LT * D);
-            buffer<bf16> tq = minicpm_v_bf16_cpu::scratch_alloc<bf16>(npu, (size_t)LT * DQ);
-            buffer<bf16> o_ref = minicpm_v_bf16_cpu::scratch_alloc<bf16>(npu, (size_t)LT * DQ);
-            buffer<bf16> o_sc = minicpm_v_bf16_cpu::scratch_alloc<bf16>(npu, (size_t)LT * DQ);
-            buffer<bf16> k_ref = minicpm_v_bf16_cpu::scratch_alloc<bf16>(npu, (size_t)LT * DK);
-            buffer<bf16> k_sc = minicpm_v_bf16_cpu::scratch_alloc<bf16>(npu, (size_t)LT * DK);
-            for (size_t i = 0; i < tx.size(); i++) tx.data()[i] = (bf16)(0.5f * rnd(st));
-            for (size_t i = 0; i < tq.size(); i++) tq.data()[i] = (bf16)rnd(st);
-            for (int r = 0; r < LT; r++) {
-                bf16* kp = cache.data() + (size_t)r * DK;
-                bf16* vp = cache.data() + cache.size() / 2 + (size_t)r * DV;
-                for (int j = 0; j < DK; j++) kp[j] = (bf16)rnd(st);
-                for (int j = 0; j < DV; j++) vp[j] = (bf16)rnd(st);
-            }
-            minicpm_v_bf16_cpu::scratch_push(tx);
-            minicpm_v_bf16_cpu::scratch_push(tq);
-            mcv_bf16_npu::sync_to_device_range(cache, 0, (size_t)LT * DK);
-            mcv_bf16_npu::sync_to_device_range(cache, cache.size() / 2, (size_t)LT * DV);
-            kv_rows = std::max(kv_rows, LT);
-
-            npu_app t_mm = gemm_mgr->create_app();
-            npu_app t_mm_small = gemm_mgr->create_app();   // runtime-m mm (mm_rtm.xclbin): a reduced-row dispatch rewrites memtile registers; with the fixed mm it is the same dispatch
-            npu_app t_attn = mha_mgr->create_app();
-            npu_app t_attn_sc = gemm_mgr->create_app();
-            seq_gen->gen_dequant_mm_512(t_mm.seq(), LT, D, DK, desc->get_attn_k_offset(), 0, 0);
-            seq_gen->gen_dequant_mm_512(t_mm_small.seq(), LT, D, DK, desc->get_attn_k_offset(), 0, 0, 0, 64);
-            bool bfp16_attn = false;
-#if MINICPM_V_ATTN_BFP16
-            bfp16_attn = mha_bfp16;
-#endif
-            if (!bfp16_attn) {
-                seq_gen->gen_mha_engine_seq(t_attn.seq(), 0, LT);
-                seq_gen->gen_mha_engine_seq(t_attn_sc.seq(), 0, LT);
-            }
-#if MINICPM_V_ATTN_BFP16
-            else {
-                // the bfp16 attention kernels take q and layer 0's K / V^T as bfp16 tiles made by the engine's own conversion; the test uses the
-                // real members and the first attention layer's slot (marked stale again below, so the first request rebuilds it from the cleared cache)
-                reserve(LT, 0, LT);
-                std::memcpy(q.data(), tq.data(), (size_t)LT * DQ * sizeof(bf16));
-                minicpm_v_bf16_cpu::scratch_push(q);   // q is written by the array (q projection): a host write must be flushed first
-                convert_q(LT, LT);
-                update_kv_bfp16(0, cache, 0, LT, LT);
-                seq_gen->gen_mha_engine_seq_bfp16(mha.seq(), 0, LT, kv_bfp16_rows);
-                seq_gen->gen_mha_engine_seq_bfp16(mha_sc.seq(), 0, LT, kv_bfp16_rows);
-            }
-#endif
-            auto ref_attn = [&] {
-#if MINICPM_V_ATTN_BFP16
-                if (bfp16_attn) { mha(o_ref, qb, kv_bfp16[0].tiles); return; }
-#endif
-                t_attn(o_ref, tq, cache);
-            };
-            auto make_sc_run = [&]() -> xrt::run {
-#if MINICPM_V_ATTN_BFP16
-                if (bfp16_attn) return mha_sc.create_run(o_sc, qb, kv_bfp16[0].tiles);
-#endif
-                return t_attn_sc.create_run(o_sc, tq, cache);
-            };
-
-            auto grab = [&](buffer<bf16>& b, int rows, int ld) {
-                minicpm_v_bf16_cpu::scratch_pull_rows(b, 0, rows, ld);
-                return std::vector<bf16>(b.data(), b.data() + (size_t)rows * ld);
-            };
-            auto same = [](const std::vector<bf16>& a, const std::vector<bf16>& b) { return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(bf16)) == 0; };
-
-            t_mm(k_ref, tx, proj_weights);
-            const std::vector<bf16> want_k = grab(k_ref, LT, DK);
-            std::memset(k_sc.data(), 0xFF, k_sc.size() * sizeof(bf16));
-            minicpm_v_bf16_cpu::scratch_push(k_sc);
-            t_mm_small(k_sc, tx, proj_weights);
-            const std::vector<bf16> want_ks = grab(k_sc, LT, DK);
-            ref_attn();
-            const std::vector<bf16> want_o = grab(o_ref, LT, DQ);
-
-            auto round_trip = [&] {
-                xrt::runlist rl = gemm_mgr->create_runlist();
-                reconf->to_attn.add_to(rl);
-                xrt::run r = make_sc_run();
-                rl.add(r);
-                reconf->to_mm.add_to(rl);
-                rl.execute();
-                if (rl.wait(std::chrono::milliseconds(30000)) == std::cv_status::timeout) throw std::runtime_error("self-test round trip did not complete in 30 s");
-                reconf->to_attn.release();
-                reconf->to_mm.release();
-            };
-            const int trips[4] = {1, 2, 1, 1};
-            time_utils::time_point t0 = time_utils::now();
-            int n_trips = 0;
-            for (int it = 0; it < 4; it++) {
-                for (int j = 0; j < trips[it]; j++) {
-                    std::memset(o_sc.data(), 0xFF, o_sc.size() * sizeof(bf16));
-                    minicpm_v_bf16_cpu::scratch_push(o_sc);
-                    round_trip();
-                    n_trips++;
-                    if (!same(grab(o_sc, LT, DQ), want_o)) throw std::runtime_error("attention output after round trip " + std::to_string(n_trips) + " differs from the two-context result");
-                }
-                std::memset(k_sc.data(), 0xFF, k_sc.size() * sizeof(bf16));
-                minicpm_v_bf16_cpu::scratch_push(k_sc);
-                t_mm(k_sc, tx, proj_weights);
-                if (!same(grab(k_sc, LT, DK), want_k)) throw std::runtime_error("mm output after round trip " + std::to_string(n_trips) + " differs from the reference (array state not restored)");
-                std::memset(k_sc.data(), 0xFF, k_sc.size() * sizeof(bf16));
-                minicpm_v_bf16_cpu::scratch_push(k_sc);
-                t_mm_small(k_sc, tx, proj_weights);
-                if (!same(grab(k_sc, LT, DK), want_ks)) throw std::runtime_error("reduced-row mm output after round trip " + std::to_string(n_trips) + " differs from the reference");
-            }
-            const double ms = time_utils::duration_us(t0, time_utils::now()).first / 1000.0;
-            std::memset(o_ref.data(), 0xFF, o_ref.size() * sizeof(bf16));
-            minicpm_v_bf16_cpu::scratch_push(o_ref);
-            ref_attn();
-            if (!same(grab(o_ref, LT, DQ), want_o)) throw std::runtime_error("attention through the attention overlay's own context after the round trips differs from the reference");
-#if MINICPM_V_ATTN_BFP16
-            if (bfp16_attn) {
-                // leave no trace of the test in the members the requests use
-                kv_cache_changed(0);
-                mha_seq_L_begin = mha_seq_L_padded = mha_kv_rows_old = -1;
-                mha_seq_begin = mha_seq_padded = -1;
-                sc_L_begin = sc_L_padded = sc_kv_rows = -1;
-            }
-#endif
-            reconf->validated = true;
-            header_print_r("INFO", "minicpm_v: single-context reconfiguration self-test passed (" << n_trips << " round trips + mm checks in " << ms << " ms; " << ver << ")");
-            return true;
-        } catch (const std::exception& e) {
-            minicpm_bf16_reconfig::disable(std::string("self-test failed: ") + e.what() + " (" + ver + ")");
-            // recovery: a dispatch in attn.xclbin's own context makes the firmware load the attn PDI, so the next mm run reloads the mm PDI
-            try {
-                buffer<bf16> to = minicpm_v_bf16_cpu::scratch_alloc<bf16>(npu, (size_t)LT * DQ);
-#if MINICPM_V_ATTN_BFP16
-                if (mha_bfp16 && !kv_bfp16.empty() && kv_bfp16[0].rows > 0 && qb_rows == LT) {
-                    kv_cache_changed(0);
-                    seq_gen->gen_mha_engine_seq_bfp16(mha.seq(), 0, LT, kv_bfp16_rows);
-                    mha_seq_L_begin = mha_seq_L_padded = mha_kv_rows_old = -1;
-                    sc_L_begin = sc_L_padded = sc_kv_rows = -1;
-                    mha(to, qb, kv_bfp16[0].tiles);
-                } else
-#endif
-                {
-                    npu_app t_attn = mha_mgr->create_app();
-                    buffer<bf16> tq = minicpm_v_bf16_cpu::scratch_alloc<bf16>(npu, (size_t)LT * DQ);
-                    seq_gen->gen_mha_engine_seq(t_attn.seq(), 0, LT);
-                    t_attn(to, tq, cache);
-                }
-            } catch (const std::exception& e2) {
-                header_print_r("WARNING", "minicpm_v: recovery dispatch after the failed self-test failed too: " << e2.what());
-            }
-            return false;
-        }
-    }
-#endif
 
 #if MINICPM_V_ATTN_BFP16
     /// \brief whether the array attention of this chunk takes bfp16 tiles
@@ -1351,19 +1043,13 @@ struct minicpm_v_bf16_attn_block_prefill_context{
 #if MINICPM_V_ATTN_ON_NPU
 #if MINICPM_V_ATTN_BFP16
         if (mha_bfp16) {
-#if MINICPM_V_MM_ON_NPU && FLM_MINICPM_RECONFIG_SUPPORTED
-            if (!(mha_sc_valid && reconf->usable() && _attend_single_ctx_bfp16(layer_idx)))
-#endif
-                mha(common_bufs->after_mix, qb, kv_bfp16[layer_idx].tiles);
+            mha(common_bufs->after_mix, qb, kv_bfp16[layer_idx].tiles);
             minicpm_v_bf16_cpu::scratch_pull_rows(common_bufs->after_mix, 0, L, desc->DQ);
             return true;
         }
 #endif
         (void)layer_idx;
-#if MINICPM_V_MM_ON_NPU && FLM_MINICPM_RECONFIG_SUPPORTED
-        if (!(mha_sc_valid && reconf->usable() && _attend_single_ctx(cache)))
-#endif
-            mha(common_bufs->after_mix, q, cache);
+        mha(common_bufs->after_mix, q, cache);
 
         minicpm_v_bf16_cpu::scratch_pull_rows(common_bufs->after_mix, 0, L, desc->DQ);
         return true;
@@ -1389,7 +1075,9 @@ struct minicpm_v_bf16_attn_block_prefill_context{
     /// @brief o_proj of the gated attention (g) into common x
     bool _o_proj_npu(int L, buffer<u8>& proj_weights) {
 #if MINICPM_V_MM_ON_NPU
-        o_proj(common_bufs->x, g, proj_weights);
+        (void)proj_weights;
+        mm->pack_x(minicpm_v_bf16_mm_bfp16::X_MIX, g.data(), desc->DQ, 0, L, desc->DQ);
+        mm->run(minicpm_v_bf16_mm_bfp16::ATT_O, *mmw, common_bufs->x, 0, desc->D, 0, L, "attn_o");
 
         minicpm_v_bf16_cpu::scratch_pull_rows(common_bufs->x, 0, L, desc->D);
         return true;
@@ -1494,15 +1182,6 @@ struct minicpm_v_bf16_mlp_prefill_context{
     npu_xclbin_manager* npu;
 
     int L_old = -1;
-    int seq_padded_old = -1;   //!< mm_seq_key the whole-L array sequences were generated for
-    /// Whether this call's up/gate projection is the fused GLU one (seq_gen->mm_glu and enough rows: the fused epilogue saves
-    /// nothing on short prompts and differs numerically from the host GLU, so it is used from FLM_MINICPM_GLU_MIN_ROWS padded rows
-    /// up, default 1024). A function of L_padded only, so the sequence key and the scratch sizes stay consistent.
-    bool glu_now = false;
-    static int glu_min_rows() {
-        static const int v = [] { const char* e = std::getenv("FLM_MINICPM_GLU_MIN_ROWS"); return e && *e ? std::max(0, std::atoi(e)) : 1024; }();
-        return v;
-    }
 #ifdef ENABLE_DEBUG
     //!< set by minicpm_v_bf16_prefill_context::forward() before every call
     int layer_idx = -1;
@@ -1511,8 +1190,8 @@ struct minicpm_v_bf16_mlp_prefill_context{
 #endif
 
 #if MINICPM_V_MM_ON_NPU
-    npu_app upgate_proj;
-    npu_app down_proj;
+    minicpm_v_bf16_mm_bfp16* mm = nullptr;
+    buffer<u8>* mmw = nullptr;   //!< this layer's packed weights, set by minicpm_v_bf16_prefill_context::forward()
 #endif
 
     /// @brief [L, 2 * IS]: interleaved 512-row up/gate slabs, raw, from the array run; or
@@ -1525,31 +1204,20 @@ struct minicpm_v_bf16_mlp_prefill_context{
         minicpm_v_4_7_bf16_npu_sequence* seq_gen,
         minicpm_v_bf16_common_buffers* common_bufs,
         npu_xclbin_manager* npu,
-        npu_app_manager* gemm_app_manager
+        minicpm_v_bf16_mm_bfp16* mm_npu
     ) : desc(desc), seq_gen(seq_gen), common_bufs(common_bufs), npu(npu){
 #if MINICPM_V_MM_ON_NPU
-        upgate_proj = gemm_app_manager->create_app();
-        down_proj = gemm_app_manager->create_app();
+        this->mm = mm_npu;
+#else
+        (void)mm_npu;
 #endif
     }
 
-    /// @brief grow the scratch and regenerate the array sequences for this L
-    /// @param want_seq false when the block-pipelined path runs the projections
-    void reserve(int L_padded, bool want_seq = true, int L = 0) {
-#if MINICPM_V_MM_ON_NPU
-        glu_now = seq_gen->mm_glu && L_padded >= glu_min_rows();
-        const int seq_key = (int)seq_gen->mm_seq_key(L_padded, L ? L : L_padded);
-        if (want_seq && seq_padded_old != seq_key){
-            // fused GLU (mm_rtm2_glu.xclbin): the array writes silu(gate) * up straight into hid, from the re-packed copy of the weights
-            if (glu_now) seq_gen->gen_dequant_mm_512(this->upgate_proj.seq(), L_padded, desc->D, desc->intermediate_size * 2, desc->get_upgate_glu_offset(), 0, 3, 0, L);
-            else seq_gen->gen_dequant_mm_512(this->upgate_proj.seq(), L_padded, desc->D, desc->intermediate_size * 2, desc->get_upgate_offset(), 0, 0, 0, L);
-            seq_gen->gen_dequant_mm_512(this->down_proj.seq(), L_padded, desc->intermediate_size, desc->D, desc->get_down_offset(), 0, 0, 0, L);
-            seq_padded_old = seq_key;
-        }
-#endif
+    /// @brief grow the scratch for this L
+    void reserve(int L_padded) {
         if (L_old != L_padded){
             L_old = L_padded;
-            if (!glu_now) upgate = minicpm_v_bf16_cpu::scratch_alloc<bf16>(npu, (size_t)L_padded * desc->intermediate_size * 2);
+            upgate = minicpm_v_bf16_cpu::scratch_alloc<bf16>(npu, (size_t)L_padded * desc->intermediate_size * 2);
             hid = minicpm_v_bf16_cpu::scratch_alloc<bf16>(npu, (size_t)L_padded * desc->intermediate_size);
             memset(hid.data(), 0, hid.size() * sizeof(bf16));
             minicpm_v_bf16_cpu::scratch_push(hid);
@@ -1559,19 +1227,15 @@ struct minicpm_v_bf16_mlp_prefill_context{
     /// @brief up/gate projection and the glu, into hid
     bool _upgate_npu(int L, buffer<u8>& proj_weights) {
 #if MINICPM_V_MM_ON_NPU
-        if (glu_now) {
-            // the array leaves silu(gate) * up in hid (the host never touches it: no pull, no GLU, no push)
-            this->upgate_proj(hid, this->common_bufs->x, proj_weights);
-            return true;
-        }
-        this->upgate_proj(upgate, this->common_bufs->x, proj_weights);
-        minicpm_v_bf16_cpu::scratch_pull_rows(upgate, 0, L, (size_t)desc->intermediate_size * 2);
+        (void)proj_weights;
+        const int IS = desc->intermediate_size;
+        mm->pack_x(minicpm_v_bf16_mm_bfp16::X_MLP, common_bufs->x.data(), desc->D, 0, L, desc->D);
+        mm->run(minicpm_v_bf16_mm_bfp16::UPGATE, *mmw, upgate, 0, 2 * IS, 0, L, "upgate");
+        minicpm_v_bf16_cpu::scratch_pull_rows(upgate, 0, L, (size_t)IS * 2);
 
-        // hid is written by the host only (no read-back needed); the array reads its first L rows
+        // the up/gate weights are packed in 512-row slabs [up | gate | up | ...]; the array reads hid packed as bfp16 (no push)
         // nothing overlaps this stage, so it gets the host kernels' full team
-        mcv_bf16_cpu_func::_exp_glu(hid.data(), upgate.data(), L, desc->intermediate_size, 512, minicpm_v_bf16_cpu::prefill_threads());
-
-        minicpm_v_bf16_cpu::scratch_push_rows(hid, 0, L, desc->intermediate_size);
+        mcv_bf16_cpu_func::_exp_glu(hid.data(), upgate.data(), L, IS, 512, minicpm_v_bf16_cpu::prefill_threads());
         return true;
 #else
         (void)L; (void)proj_weights;
@@ -1593,7 +1257,9 @@ struct minicpm_v_bf16_mlp_prefill_context{
     /// @brief down projection of hid into common x
     bool _down_npu(int L, buffer<u8>& proj_weights) {
 #if MINICPM_V_MM_ON_NPU
-        this->down_proj(common_bufs->x, hid, proj_weights);
+        (void)proj_weights;
+        mm->pack_x(minicpm_v_bf16_mm_bfp16::X_HID, hid.data(), desc->intermediate_size, 0, L, desc->intermediate_size);
+        mm->run(minicpm_v_bf16_mm_bfp16::DOWN, *mmw, common_bufs->x, 0, desc->D, 0, L, "down");
 
         minicpm_v_bf16_cpu::scratch_pull_rows(common_bufs->x, 0, L, desc->D);
         return true;
@@ -1625,14 +1291,7 @@ struct minicpm_v_bf16_mlp_prefill_context{
         if (rows <= 0) { return; }
         const int IS = desc->intermediate_size;
 
-        if (glu_now) {
-            // fused GLU: the array wrote hid directly and upgate was never allocated, so only mlp_glu can be scored
-            static bool told = false;
-            if (!told) {
-                header_print("xref", "INFO fused GLU: mlp_upgate not scored (no upgate buffer), mlp_glu still is");
-                told = true;
-            }
-        } else {
+        {
             std::vector<bf16> want((size_t)rows * IS * 2);
             minicpm_v_bf16_cpu::dequant_mm(want.data(), IS * 2, proj_weights.data() + desc->get_upgate_offset(),
                                       common_bufs->x.data(), desc->D, rows, desc->D, IS * 2,
@@ -1673,7 +1332,7 @@ struct minicpm_v_bf16_mlp_prefill_context{
     buffer<bf16> forward(int L, buffer<u8>& proj_weights, buffer<bf16>& rms_weights) {
         PREFILL_PROF_INIT();
         int L_padded = (L + 511) / 512 * 512;
-        this->reserve(L_padded, true, L);
+        this->reserve(L_padded);
         PREFILL_PROF_TICK("mlp:seq_gen+alloc");
 
         if (!_upgate_npu(L, proj_weights)) {
@@ -1710,18 +1369,15 @@ struct minicpm_v_bf16_prefill_context{
     std::unique_ptr<minicpm_v_bf16_mlp_prefill_context> mlp;
 
     // for xclbins; null for every overlay whose stage is on the host
-    npu_app_manager* gemm_app_manager = nullptr;
-    std::string mm_xclbin_path;   //!< the mm overlay in use (mm.xclbin or the runtime-m mm_rtm.xclbin)
+    npu_app_manager* gemm_app_manager = nullptr;   //!< mm_bfp16.xclbin
+    minicpm_v_bf16_mm_bfp16 mm;                    //!< the projections on it (packed weights are the engine's mm_weights)
+    std::vector<buffer<u8>>* mm_weights = nullptr;  //!< per layer, set by the engine
     std::string mha_xclbin_path;  //!< the attention overlay in use (attn.xclbin, attn_bfp16.xclbin or attn_bfp16c.xclbin)
     npu_app_manager* mha_app_manager = nullptr;
     bool attn_bfp16 = false;   //!< mha_app_manager is attn_bfp16.xclbin or attn_bfp16c.xclbin
     bool attn_chunked = false; //!< ... the latter (chunk-major V^T tiles)
     npu_app_manager * conv1d_app_manager = nullptr;
     npu_app_manager * gate_delta_net_manager = nullptr;
-#if MINICPM_V_ATTN_ON_NPU && MINICPM_V_MM_ON_NPU && FLM_MINICPM_RECONFIG_SUPPORTED
-    std::unique_ptr<minicpm_v_bf16_attn_reconfig> attn_reconfig;
-#endif
-
 #ifdef ENABLE_DEBUG
     //!< the cpu/npu cross reference. Constructed in every debug build; whether it scores
     //!< anything is FLM_XREF_LAYERS / DEBUG_LEVEL. See minicpm_v_bf16_prefill_xref.hpp.
@@ -1746,33 +1402,9 @@ struct minicpm_v_bf16_prefill_context{
         LM_Config& config
     ) : desc(model_desc), seq_gen(seq_gen), npu(npu) {
 #if MINICPM_V_MM_ON_NPU
-        {
-            // mm_rtm.xclbin (a first-generation runtime-m design, still accepted if a model folder has it): the same mm with the row count chosen per
-            // dispatch (see minicpm_v_4_7_bf16_npu_sequence::gen_dequant_mm_rtm). Its sequences only work with that xclbin,
-            // so the choice is made by which file is there; FLM_MINICPM_MM_RTM=0 forces the fixed 512-row mm.xclbin.
-            const std::string xdir = utils::path_join(config.exec_path, "xclbins", config.model_name);
-            const std::string rtm = utils::path_join(xdir, "mm_rtm.xclbin");
-            // mm_rtm2.xclbin (the same overlay without the GLU epilogue, also accepted): the same overlay with a parallel memtile y join
-            // (no serialised 4-core drain), the accumulator zero pass and the byte ping flags removed: bit-identical, 7-30% faster
-            // kernel. Preferred over mm_rtm.xclbin when present (its re-arm sequences use other memtile lock values).
-            const std::string rtm2 = utils::path_join(xdir, "mm_rtm2.xclbin");
-            const char* env = std::getenv("FLM_MINICPM_MM_RTM");
-            const bool want = !(env && std::atoi(env) == 0);
-            // mm_rtm2_glu.xclbin = FLM_Xclbin/dequant_mm_bfp16_rtm2_glu_512x512x512: mm_rtm2 plus the fused GLU epilogue (rtp_act 3); plain
-            // dispatches are bit-identical to mm_rtm2.xclbin, so it serves as the runtime-m overlay with or without GLU. GLU is used when the
-            // engine re-packed the up/gate weights (desc->glu_fused, FLM_MINICPM_GLU_FUSED=0 switches that off)
-            const std::string rtm2_glu = utils::path_join(xdir, "mm_rtm2_glu.xclbin");
-            const bool have_glu_file = std::filesystem::exists(rtm2_glu);
-            const bool use_glu = want && desc->glu_fused && have_glu_file;
-            const bool use_rtm2 = use_glu || (want && (have_glu_file || std::filesystem::exists(rtm2)));
-            const bool use_rtm = use_rtm2 || (want && std::filesystem::exists(rtm));
-            this->seq_gen->mm_rtm = use_rtm;
-            this->seq_gen->mm_yjoin_par = use_rtm2;
-            this->seq_gen->mm_glu = use_glu;
-            this->mm_xclbin_path = use_rtm2 ? ((use_glu || have_glu_file) ? rtm2_glu : rtm2)
-                                            : (use_rtm ? rtm : utils::path_join(xdir, "mm.xclbin"));
-            this->gemm_app_manager = npu->register_xclbin(this->mm_xclbin_path);
-        }
+        // FLM_Xclbin/MiniCPM_V_BF16/bfp16_mm: Y = X W^T on bfp16 operands; the weights are packed at load (minicpm_v_bf16_mm_bfp16)
+        this->gemm_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "mm_bfp16.xclbin"));
+        this->mm.init(npu, this->gemm_app_manager, *desc);
 #endif
 #if MINICPM_V_CONV_ON_NPU
         this->conv1d_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "conv.xclbin"));
@@ -1795,11 +1427,6 @@ struct minicpm_v_bf16_prefill_context{
             this->mha_xclbin_path = utils::path_join(dir, have_c ? "attn_bfp16c.xclbin" : (have_b ? "attn_bfp16.xclbin" : "attn.xclbin"));
             this->mha_app_manager = npu->register_xclbin(this->mha_xclbin_path);
         }
-#if MINICPM_V_MM_ON_NPU && FLM_MINICPM_RECONFIG_SUPPORTED
-        // the single-context chains replay the overlays in use (mm.xclbin / mm_rtm.xclbin, attn.xclbin / attn_bfp16.xclbin / attn_bfp16c.xclbin)
-        this->attn_reconfig = std::make_unique<minicpm_v_bf16_attn_reconfig>();
-        this->attn_reconfig->init(npu, gemm_app_manager, mm_xclbin_path, mha_xclbin_path);
-#endif
 #endif
 
         // this is to ensure they have same out projection
@@ -1810,7 +1437,7 @@ struct minicpm_v_bf16_prefill_context{
             seq_gen,
             &common_bufs,
             npu,
-            gemm_app_manager,
+            &mm,
             conv1d_app_manager,
             gate_delta_net_manager
         );
@@ -1820,13 +1447,8 @@ struct minicpm_v_bf16_prefill_context{
             seq_gen,
             &common_bufs,
             npu,
-            gemm_app_manager,
+            &mm,
             mha_app_manager,
-#if MINICPM_V_ATTN_ON_NPU && MINICPM_V_MM_ON_NPU && FLM_MINICPM_RECONFIG_SUPPORTED
-            attn_reconfig.get(),
-#else
-            nullptr,
-#endif
             attn_bfp16,
             attn_chunked
         );
@@ -1836,7 +1458,7 @@ struct minicpm_v_bf16_prefill_context{
             seq_gen,
             &common_bufs,
             npu,
-            gemm_app_manager
+            &mm
         );
 
 #ifdef ENABLE_DEBUG
@@ -1851,21 +1473,13 @@ struct minicpm_v_bf16_prefill_context{
     }
 
 
-#if MINICPM_V_ATTN_ON_NPU && MINICPM_V_MM_ON_NPU && FLM_MINICPM_RECONFIG_SUPPORTED
-    /// FLM_MINICPM_SINGLE_CTX=1: validate the single-context attention path once the weights are loaded (see the attn block's self test).
-    /// `kv_rows` is raised to the number of K/V cache rows the test dirtied so the caller's clear_context() zeroes them.
-    void validate_single_context(buffer<u8>& attn_proj_weights, buffer<bf16>& attn_kv_cache, int& kv_rows) {
-        if (attn_reconfig && attn_reconfig->built && !attn_reconfig->validated) attn_block->single_ctx_self_test(attn_proj_weights, attn_kv_cache, kv_rows);
-    }
-#endif
-
 #if LINEAR_PIPELINE
     // -----------------------------------------------------------------------------------------
     // Block-pipelined linear (gated delta net) layer + its MLP.
     //
-    // The array does 512-row passes. For L > 512 the rows are cut into groups of whole 512-row
-    // blocks; each projection of a group is one array run over just those rows (same kernel, the
-    // sequence only carries a row base), so the host stages of group g (conv, delta rule, gated
+    // For L > 512 the rows are cut into groups of whole 512-row blocks; each projection of a group
+    // is one bfp16 mm run over just those rows (its X is packed per group, the sequence carries the
+    // row offsets), so the host stages of group g (conv, delta rule, gated
     // norm, residual + norm, GLU) run while the array works on the other groups. Every host stage
     // is row independent except the conv (reads 3 rows of the previous group's qkv, already there)
     // and the delta rule (carries the state; groups run in order, so its arithmetic is the one-call
@@ -1873,39 +1487,12 @@ struct minicpm_v_bf16_prefill_context{
     //
     // The stage order is a plain list (pipe_order()), so it can be tuned without touching the code:
     //   R(g) input norm + submit qkv, z      A(g) alpha/beta       C(g) wait qkv, conv, delta rule
-    //   G(g) wait z, gated norm, submit o    P(g) wait o, residual, norm, submit up/gate
+    //   G(g) wait z, silu, gated norm, submit o    P(g) wait o, residual, norm, submit up/gate
     //   U(g) wait up/gate, GLU, submit down  F(g) wait down, residual
     // -----------------------------------------------------------------------------------------
-    using pipe_run_t = decltype(std::declval<npu_app&>().create_run(std::declval<buffer<bf16>&>(), std::declval<buffer<bf16>&>(), std::declval<buffer<u8>&>()));
-    enum pipe_op { OP_QKV = 0, OP_Z, OP_O, OP_UP, OP_DN };
-    std::map<std::tuple<int, int, int, int>, std::unique_ptr<npu_app>> pipe_apps;
     int pipe_group_blocks = -1;
     int pipe_csub = 2;   //!< pieces the delta rule of a group is cut into (gaps for the other stages)
     std::string pipe_order_cfg;
-
-    /// the array app that runs `op` over blocks [b0, b0 + nb) (512 rows each, `n` of them real); L independent
-    /// (a runtime-m mm also keys on the rows it covers), so cached for good
-    npu_app& pipe_app(int op, int b0, int nb, int n) {
-        const uint32_t valid = (uint32_t)std::min(n, nb * 512);
-        const bool glu = mlp->glu_now;   // set by ml.reserve() of this call
-        auto key = std::make_tuple(op, b0, nb, (seq_gen->mm_rtm ? (int)seq_gen->mm_pick_geometry(valid).m : 0) + (glu ? 4096 : 0));
-        auto it = pipe_apps.find(key);
-        if (it != pipe_apps.end()) return *it->second;
-        auto app = std::make_unique<npu_app>(gemm_app_manager->create_app());
-        const uint32_t rows = (uint32_t)nb * 512, base = (uint32_t)b0 * 512;
-        const int pad = desc->conv_kernel_size - 1;
-        switch (op) {
-        case OP_QKV: seq_gen->gen_dequant_mm_512(app->seq(), rows, desc->D, desc->Linear_DQKV, desc->get_linear_qkv_offset(), (size_t)pad * desc->Linear_DQKV, 0, base, valid); break;
-        case OP_Z:   seq_gen->gen_dequant_mm_512(app->seq(), rows, desc->D, desc->Linear_DV, desc->get_linear_g_offset(), 0, 1, base, valid); break;
-        case OP_O:   seq_gen->gen_dequant_mm_512(app->seq(), rows, desc->Linear_DV, desc->D, desc->get_linear_o_offset(), 0, 0, base, valid); break;
-        case OP_UP:
-            if (glu) seq_gen->gen_dequant_mm_512(app->seq(), rows, desc->D, desc->intermediate_size * 2, desc->get_upgate_glu_offset(), 0, 3, base, valid);
-            else seq_gen->gen_dequant_mm_512(app->seq(), rows, desc->D, desc->intermediate_size * 2, desc->get_upgate_offset(), 0, 0, base, valid);
-            break;
-        default:     seq_gen->gen_dequant_mm_512(app->seq(), rows, desc->intermediate_size, desc->D, desc->get_down_offset(), 0, 0, base, valid); break;
-        }
-        return *pipe_apps.emplace(key, std::move(app)).first->second;
-    }
 
     /// FLM_MCPM_PIPE=0 turns the pipeline off; FLM_MCPM_GROUP = blocks per group (default 1)
     bool pipe_active(int L) {
@@ -1983,8 +1570,10 @@ struct minicpm_v_bf16_prefill_context{
         const int D = desc->D, DQKV = desc->Linear_DQKV, DV = desc->Linear_DV, IS = desc->intermediate_size;
         const int pad = desc->conv_kernel_size - 1;
         const int Hv = desc->linear_num_v_heads;
-        lb.reserve(L, L_padded, false);
-        ml.reserve(L_padded, false);
+        lb.reserve(L, L_padded);
+        ml.reserve(L_padded);
+        using mmb = minicpm_v_bf16_mm_bfp16;
+        buffer<u8>& MW = (*mm_weights)[layer_idx];
 
         struct group_t { int b0, nb, r0, n; };
         std::vector<group_t> grp;
@@ -1993,15 +1582,14 @@ struct minicpm_v_bf16_prefill_context{
             grp.push_back({b, nb, b * 512, std::min(L, (b + nb) * 512) - b * 512});
         }
         const int G = (int)grp.size();
-        std::vector<std::optional<pipe_run_t>> rq(G), rz(G), ro(G), rup(G), rdn(G);
+        (void)W;
+        std::vector<mmb::pending_t> rq(G), rz(G), ro(G), rup(G), rdn(G);
         std::vector<int> cdone(G, 0);
-        auto submit = [&](std::optional<pipe_run_t>& slot, int op, int g, buffer<bf16>& out, buffer<bf16>& in) {
-            slot.emplace(pipe_app(op, grp[g].b0, grp[g].nb, grp[g].n).create_run(out, in, W));
-            slot->start();
+        auto submit = [&](mmb::pending_t& slot, mmb::proj_t p, int g, buffer<bf16>& out, size_t y_base, uint32_t ldy) {
+            slot = mm.start(p, MW, out, y_base, ldy, grp[g].r0, grp[g].n);
         };
-        auto finish = [&](std::optional<pipe_run_t>& slot, const char* what) {
-            flm::npu::wait_for_completion(*slot, pipe_where + what);
-            slot.reset();
+        auto finish = [&](mmb::pending_t& slot, const char* what) {
+            mm.wait(slot, (pipe_where + what).c_str());
         };
 
         float* S = reinterpret_cast<float*>(cache.data() + desc->get_s_offset());
@@ -2024,9 +1612,10 @@ struct minicpm_v_bf16_prefill_context{
             switch (st) {
             case 'R':
                 mcv_bf16_cpu_func::_rms_norm(x, res, rms_w.data(), D, n, r0, r0);
-                minicpm_v_bf16_cpu::scratch_push_rows(common_bufs.x, r0, n, D);
-                submit(rq[g], OP_QKV, g, lb.qkv, common_bufs.x);
-                submit(rz[g], OP_Z, g, common_bufs.gate, common_bufs.x);
+                minicpm_v_bf16_cpu::scratch_push_rows(common_bufs.x, r0, n, D);   // the array writes x later: no dirty host lines may stay
+                mm.pack_x(mmb::X_IN, x, D, r0, n, D);
+                submit(rq[g], mmb::LIN_QKV, g, lb.qkv, (size_t)pad * DQKV, DQKV);
+                submit(rz[g], mmb::LIN_Z, g, common_bufs.gate, 0, DV);
                 break;
             case 'A':
                 lb._alpha_beta(n, ssm_w, alpha_proj_cpu, beta_proj_cpu, r0);
@@ -2060,6 +1649,8 @@ struct minicpm_v_bf16_prefill_context{
                 assert(cdone[g] == n);
                 finish(rz[g], "z");
                 minicpm_v_bf16_cpu::scratch_pull_rows(common_bufs.gate, r0, n, DV);
+                minicpm_v_bf16_cpu::silu_inplace(common_bufs.gate.data() + (size_t)r0 * DV, (size_t)n * DV);
+                minicpm_v_bf16_cpu::scratch_push_rows(common_bufs.gate, r0, n, DV);
                 PREFILL_PROF_TICK("wG" << g);
                 #pragma omp parallel for num_threads(minicpm_v_bf16_cpu::prefill_threads()) schedule(static)
                 for (int ll = r0; ll < r0 + n; ll++) {
@@ -2069,7 +1660,8 @@ struct minicpm_v_bf16_prefill_context{
                     }
                 }
                 minicpm_v_bf16_cpu::scratch_push_rows(common_bufs.after_mix, r0, n, DV);
-                submit(ro[g], OP_O, g, common_bufs.x, common_bufs.after_mix);
+                mm.pack_x(mmb::X_MIX, common_bufs.after_mix.data(), DV, r0, n, DV);
+                submit(ro[g], mmb::LIN_O, g, common_bufs.x, 0, D);
                 break;
             case 'P':
                 finish(ro[g], "o");
@@ -2078,18 +1670,16 @@ struct minicpm_v_bf16_prefill_context{
                 mcv_bf16_cpu_func::_residual_add(res + (size_t)r0 * D, x + (size_t)r0 * D, res + (size_t)r0 * D, (size_t)n * D);
                 mcv_bf16_cpu_func::_rms_norm(x, res, rms_w.data() + D, D, n, r0, r0);
                 minicpm_v_bf16_cpu::scratch_push_rows(common_bufs.x, r0, n, D);
-                submit(rup[g], OP_UP, g, ml.glu_now ? ml.hid : ml.upgate, common_bufs.x);
+                mm.pack_x(mmb::X_MLP, x, D, r0, n, D);
+                submit(rup[g], mmb::UPGATE, g, ml.upgate, 0, 2 * IS);
                 break;
             case 'U':
                 finish(rup[g], "up");
-                if (!ml.glu_now) {
-                    minicpm_v_bf16_cpu::scratch_pull_rows(ml.upgate, r0, n, (size_t)IS * 2);
-                    PREFILL_PROF_TICK("wU" << g);
-                    mcv_bf16_cpu_func::_exp_glu(ml.hid.data() + (size_t)r0 * IS, ml.upgate.data() + (size_t)r0 * IS * 2, n, IS, 512, minicpm_v_bf16_cpu::prefill_threads());
-                    minicpm_v_bf16_cpu::scratch_push_rows(ml.hid, r0, n, IS);
-                }
-                else PREFILL_PROF_TICK("wU" << g);   // the array wrote hid
-                submit(rdn[g], OP_DN, g, common_bufs.x, ml.hid);
+                minicpm_v_bf16_cpu::scratch_pull_rows(ml.upgate, r0, n, (size_t)IS * 2);
+                PREFILL_PROF_TICK("wU" << g);
+                mcv_bf16_cpu_func::_exp_glu(ml.hid.data() + (size_t)r0 * IS, ml.upgate.data() + (size_t)r0 * IS * 2, n, IS, 512, minicpm_v_bf16_cpu::prefill_threads());
+                mm.pack_x(mmb::X_HID, ml.hid.data(), IS, r0, n, IS);
+                submit(rdn[g], mmb::DOWN, g, common_bufs.x, 0, D);
                 break;
             case 'F':
                 finish(rdn[g], "down");
@@ -2112,6 +1702,12 @@ struct minicpm_v_bf16_prefill_context{
         this->attn_block->layer_idx   = layer_idx;
         this->mlp->layer_idx          = layer_idx;
 #endif
+#if MINICPM_V_MM_ON_NPU
+        this->mm.layer = layer_idx;
+        this->linear_block->mmw = &(*mm_weights)[layer_idx];
+        this->attn_block->mmw   = &(*mm_weights)[layer_idx];
+        this->mlp->mmw          = &(*mm_weights)[layer_idx];
+#endif
         int L_padded = (L + 511) / 512 * 512;
         size_t x_size = (size_t)L_padded * desc->D;
 
@@ -2119,7 +1715,7 @@ struct minicpm_v_bf16_prefill_context{
             common_bufs.x = minicpm_v_bf16_cpu::scratch_alloc<bf16>(npu, (size_t)L_padded * desc->D);
             common_bufs.after_mix = minicpm_v_bf16_cpu::scratch_alloc<bf16>(npu, (size_t)L_padded * desc->Linear_DV);
             common_bufs.gate = minicpm_v_bf16_cpu::scratch_alloc<bf16>(npu, (size_t)L_padded * desc->Linear_DV);
-            // The rows past L are padding for the array's 512-row passes; start them at zero once
+            // The rows past L are padding (the scratch is sized in 512-row steps); start them at zero once
             // (host and device). Every stage then syncs only its first L rows, so the padding is
             // never re-zeroed or re-flushed per layer; whatever a later, shorter request leaves
             // there is finite and, the projections being row independent, never read.

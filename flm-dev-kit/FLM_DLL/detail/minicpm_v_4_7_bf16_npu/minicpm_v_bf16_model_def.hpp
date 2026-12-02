@@ -26,8 +26,8 @@
 /// __BF16__): 32 rows x 64 columns per block, column-major inside the block, the two row blocks of a pair
 /// interleaved per 64 columns (copy_weight / reorder_cpy_bf16). The host matmuls read the same blocks
 /// (minicpm_v_bf16_cpu::bf16_row_block). The descriptor shapes keep the Q4 engine's {K, N} order (shape[1] is
-/// the output dimension the up/gate slicing reads). minicpm_v_bf16_glu_repack is the Q4 prefill-mm layout;
-/// the engine refuses the NPU prefill matmuls at load, so it is not used.
+/// the output dimension the up/gate slicing reads). The prefill matmuls on the array read a second, bfp16 copy
+/// packed at load (minicpm_v_bf16_mm_bfp16.hpp).
 ///
 /// Two points the port depends on and that must not be "fixed" without re-measuring:
 ///   * inv_freq[32] below is rope_theta = 1e7 over RoPE_DIM = 256 * 0.25 = 64, i.e.
@@ -99,33 +99,6 @@ public:
 /// @brief  Owns the weight-shape definition for the MiniCPM-V-4.7-1B model: the
 ///         model dimensions derived from LM_Config, the per-layer weight
 ///         descriptors, and the aggregated buffer byte sizes.
-/// \brief Gate/up weights for the fused GLU matmul (mm_rtm_glu.xclbin, rtp_act 3), device layout -> device layout.
-///
-/// The projection is stored as slabs of 1024 output rows [up 512 | gate 512] in 32-row blocks (QXNX_ROW_BLOCK_SIZE),
-/// pairs of consecutive row blocks interleaved along the column blocks (reorder_cpy, vertical_blocks = 2); one array
-/// core owns one such pair (its two n slices). The fused kernel needs the up channels and the gate channels of the same
-/// hidden channels in the SAME core, so pair P = 8 * (2 * slab + half) + c becomes
-/// [up row block 32 * slab + 8 * half + c | gate row block 32 * slab + 16 + 8 * half + c]: a pass of 512 weight rows
-/// then yields 256 hidden channels, core c channels 32 c .. 32 c + 31 of the pass. Pure block copies.
-/// \param dst, src  weight regions of Dout x Din (Dout a multiple of 1024), not overlapping
-inline void minicpm_v_bf16_glu_repack(u8* dst, const u8* src, uint32_t Din, uint32_t Dout){
-    assert(Dout % 1024 == 0 && Din % QXNX_COL_BLOCK_SIZE == 0);
-    const size_t bb = get_quantization_byte_size((size_t)QXNX_ROW_BLOCK_SIZE * QXNX_COL_BLOCK_SIZE, flm_q4k);
-    const uint32_t bpr = Din / QXNX_COL_BLOCK_SIZE;
-    auto off = [&](uint32_t rb, uint32_t cb){ return ((size_t)(rb / 2) * 2 * bpr + (size_t)cb * 2 + (rb % 2)) * bb; };
-    const uint32_t slabs = Dout / 1024;
-    for (uint32_t sl = 0; sl < slabs; sl++)
-        for (uint32_t h = 0; h < 2; h++)
-            for (uint32_t c = 0; c < 8; c++){
-                const uint32_t P = (2 * sl + h) * 8 + c;
-                const uint32_t rb_up = 32 * sl + 8 * h + c, rb_gate = 32 * sl + 16 + 8 * h + c;
-                for (uint32_t cb = 0; cb < bpr; cb++){
-                    memcpy(dst + off(2 * P, cb), src + off(rb_up, cb), bb);
-                    memcpy(dst + off(2 * P + 1, cb), src + off(rb_gate, cb), bb);
-                }
-            }
-}
-
 struct minicpm_v_bf16_desc {
     static constexpr f32 inv_freq[32] = {
         1.000000000e+00, 6.042963862e-01, 3.651741445e-01, 2.206733972e-01, 1.333521456e-01, 8.058421314e-02, 4.869675264e-02, 2.942727320e-02,
@@ -171,20 +144,6 @@ struct minicpm_v_bf16_desc {
     size_t linear_total_proj_weights_byte_size = 0;
     size_t linear_rms_weights_byte_size = 0;
     size_t linear_ssm_weights_byte_size = 0;
-
-    // Fused GLU matmul (FLM_MINICPM_GLU_FUSED=1 and mm_rtm_glu.xclbin in the model's xclbin folder; set by the engine before
-    // the weights are created): every layer's proj_weights BO carries a second, re-packed copy of its up/gate weights
-    // (minicpm_v_bf16_glu_repack) behind the regular weights, at the same offset for both layer kinds (the prefill's mlp
-    // context is shared). Decode keeps reading the original copy.
-    bool glu_fused = false;
-    size_t glu_region_offset = 0, glu_region_bytes = 0;
-    size_t proj_weights_bo_bytes(size_t total) const { return glu_fused ? glu_region_offset + glu_region_bytes : total; }
-    inline uint32_t get_upgate_glu_offset() const { return (uint32_t)glu_region_offset; }
-    void enable_glu_fused() {
-        glu_fused = true;
-        glu_region_offset = (std::max(attn_total_proj_weights_byte_size, linear_total_proj_weights_byte_size) + 4095) / 4096 * 4096;
-        glu_region_bytes = get_quantization_byte_size((size_t)D * intermediate_size * 2, flm_q4k);
-    }
 
     minicpm_v_bf16_desc() {}
     minicpm_v_bf16_desc(LM_Config config) { build(config); }
@@ -501,7 +460,6 @@ struct minicpm_v_bf16_desc {
             }
             desc_up.load();
             desc_gate.load();
-            if (glu_fused) minicpm_v_bf16_glu_repack(w_ptr_begin + glu_region_offset, w_ptr_begin + desc_up.offset, D, 2 * intermediate_size);
         }
         // read down weights
         {
@@ -682,7 +640,6 @@ struct minicpm_v_bf16_desc {
             }
             desc_up.load();
             desc_gate.load();
-            if (glu_fused) minicpm_v_bf16_glu_repack(w_ptr_begin + glu_region_offset, w_ptr_begin + desc_up.offset, D, 2 * intermediate_size);
         }
         // read down weights
         {

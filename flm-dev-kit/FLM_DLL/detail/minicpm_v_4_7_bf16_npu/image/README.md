@@ -148,8 +148,8 @@ the separate contexts: built (no preemption, CDOs parse), validated (a known-ans
 load: attention rows through the round trip and through a two-dispatch call must equal the
 separate-context result bit for bit, and a design-A matmul before and after must too), and
 per call (not disabled, this process owns every hw_context on the NPU). A failure disables
-it for the process (one kill switch shared with `FLM_MINICPM_SINGLE_CTX`, the language
-model's attention) and the dispatch is redone through `vision_attn`'s own context. Off on
+it for the process (one kill switch; in the Q4 engine it is shared with `FLM_MINICPM_SINGLE_CTX`, the
+language model's attention, which this engine does not have) and the dispatch is redone through `vision_attn`'s own context. Off on
 Windows and the HRX backend.
 
 `FLM_MINICPM_V_VISION_PIPE=0` selects the sequential path (the A/B arm, and what

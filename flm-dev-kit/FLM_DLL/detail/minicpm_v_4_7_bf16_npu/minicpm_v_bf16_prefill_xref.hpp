@@ -19,7 +19,7 @@
 ///
 /// | overlay                      | scored tensors                                  |
 /// |------------------------------|-------------------------------------------------|
-/// | `mm.xclbin`                  | `linear_qkv`, `linear_z`, `linear_o`,           |
+/// | `mm_bfp16.xclbin`            | `linear_qkv`, `linear_z`, `linear_o`,           |
 /// |                              | `attn_q`, `attn_k`, `attn_v`, `attn_gate`,      |
 /// |                              | `attn_o`, `mlp_upgate`, `mlp_glu`, `mlp_down`   |
 /// | `conv.xclbin`                | `conv_qkv`                                      |

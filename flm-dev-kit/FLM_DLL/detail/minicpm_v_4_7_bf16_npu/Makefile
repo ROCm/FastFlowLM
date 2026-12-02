@@ -56,7 +56,7 @@ CXX_FLAGS += -MMD -MP -DDEBUG_LEVEL=$(DEBUG_LEVEL) -DVERBOSE=$(VERBOSE)
 
 # Backend selection, one flag per overlay (minicpm_v_bf16_prefill_cpu.hpp). Each flag moves
 # one stage between the array and the host:
-#   PREFILL_MM=cpu    the prefill projections            (mm.xclbin)
+#   PREFILL_MM=cpu    the prefill projections            (mm_bfp16.xclbin)
 #   PREFILL_ATTN=cpu  the full-attention layers' attention (attn.xclbin)
 #   PREFILL_GDN=cpu   the gated delta rule               (GateDeltaNet_prefill.xclbin)
 #   PREFILL_CONV=cpu  the causal conv1d + q/k L2 norm    (conv.xclbin)
