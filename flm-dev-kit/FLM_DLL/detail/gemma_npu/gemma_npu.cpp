@@ -123,6 +123,7 @@ gemma_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MA
     proj_weights.resize(num_hidden_layers);
     kv_caches.resize(num_hidden_layers);
     kv_packed_valid.resize(num_hidden_layers);
+    ring_zero_pending.assign(num_hidden_layers, 0);
     attn_mask.resize(num_hidden_layers);
     for (uint32_t i = 0; i < num_hidden_layers; i++) attn_mask[i] = !is_sliding_window(i);
     rope_rms_weights.resize(num_hidden_layers);
@@ -370,7 +371,7 @@ void gemma_npu::Impl::_set_rope_rms_weights(int idx){
     }
 }
 
-void gemma_npu::Impl::set_context_length(int L){
+void gemma_npu::Impl::set_context_length(int L, bool defer_retire){
     this->current_context_length = L;
     this->dirty_rows = std::max(this->dirty_rows, static_cast<size_t>(L));
 
@@ -381,6 +382,12 @@ void gemma_npu::Impl::set_context_length(int L){
     this->_set_rope_rms_weights(L);
 
     if (!this->npu->is_preemption_enabled()){
+#if !defined(FLM_USE_HRX)
+        if (defer_retire){
+            this->retire_pending = true;
+            return;
+        }
+#endif
         this->_retire_layers_run();
         this->layers_run_stale = true;
     }
@@ -388,6 +395,7 @@ void gemma_npu::Impl::set_context_length(int L){
 
 // the decode runlist for the current length (README "Decode runlist built when needed"): built only by its users
 void gemma_npu::Impl::_build_layers_run(){
+    this->_finish_retire();
     if (!this->layers_run_stale) return;
     for (uint32_t i = 0; i < num_hidden_layers; i++){
         if (is_sliding_window(i)){
@@ -402,6 +410,7 @@ void gemma_npu::Impl::_build_layers_run(){
 
 // README "Old decode runlist emptied while the next token runs"
 void gemma_npu::Impl::_retire_layers_run(){
+    this->retire_pending = false;
 #if defined(FLM_USE_HRX)
     this->_layers_run().reset();
 #else
@@ -410,6 +419,12 @@ void gemma_npu::Impl::_retire_layers_run(){
     this->layers_run_cur = 1 - this->layers_run_cur;
     this->layers_run_retired = true;
 #endif
+}
+
+void gemma_npu::Impl::_finish_retire(){
+    if (!this->retire_pending) return;
+    this->_retire_layers_run();
+    this->layers_run_stale = true;
 }
 
 void gemma_npu::Impl::_free_retired_layers_run(){
@@ -476,6 +491,7 @@ buffer<bf16> gemma_npu::Impl::prefill(std::vector<int>& ids, void* payload){
 }
 
 buffer<bf16> gemma_npu::Impl::_prefill_with_mv(std::vector<int>& ids, void* payload){
+    this->_finish_clear();
     for (int i = 0; i < ids.size(); i++){
         this->embedding->forward(ids[i], this->x);
         this->x.sync_to_device();
@@ -557,6 +573,7 @@ void gemma_npu::Impl::_prefill_sequences(int L_padded, int L_begin_chunked, int 
 }
 
 buffer<bf16> gemma_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* payload){
+    this->_finish_clear();
     const int L_MIN = 256;
     const int L_CHUNK_SIZE = this->mha_seq_generator->get_chunk_size();
     int L_in = ids.size();
@@ -1050,7 +1067,10 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_bfp(std::vector<int>& ids, void* pay
             _rms_norm(tensor_x[i], tensor_residual[i], rms_w[0]);
         }
         pack(packed.hidden, buffer_x, D);
-        _prefill_call(apps[BFP_Q], layer_idx, keep, buffer_q, packed.hidden, weights);
+        flm_rt::run run_q = _prefill_run(apps[BFP_Q], layer_idx, keep, buffer_q, packed.hidden, weights);
+        run_q.start();
+        this->_ring_zero_layer(layer_idx);
+        flm::npu::wait_for_completion(run_q, "run_q");
         flm_rt::run run_k = _prefill_run(apps[BFP_K], layer_idx, keep, buffer_k, packed.hidden, weights);
         run_k.start();
         sync_rows_from(buffer_q, DQ, L_offset, L_effective);
@@ -1141,7 +1161,10 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_bfp(std::vector<int>& ids, void* pay
         }
         check(BFP_UP, layer_idx, buffer_x, D, buffer_up, INTERMEDIATE_SIZE, w_off_upgate, 2 * band_bytes(D), false);
         check(BFP_GATE, layer_idx, buffer_x, D, buffer_gate, INTERMEDIATE_SIZE, w_off_upgate + band_bytes(D), 2 * band_bytes(D), true);
-        _prefill_call(apps[BFP_DOWN], layer_idx, keep, buffer_o, packed.mlp, weights);
+        flm_rt::run run_down = _prefill_run(apps[BFP_DOWN], layer_idx, keep, buffer_o, packed.mlp, weights);
+        run_down.start();
+        this->_finish_retire();
+        flm::npu::wait_for_completion(run_down, "run_down");
         sync_rows_from(buffer_o, D, L_offset, L_effective);
         if (this->bfp_check){
             // down's input is the bf16 product the packer rounded (gate * up, half to even)
@@ -1182,6 +1205,7 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_bfp(std::vector<int>& ids, void* pay
         }
     }
 
+    this->_finish_clear();
     buffer<bf16> predict = tensor_residual[L_effective - 1];
     buffer<bf16> logits = _prefill_logits(predict, L_effective);
     return logits;
@@ -1671,21 +1695,25 @@ void gemma_npu::Impl::clear_context(){
     // unless restore() put whole rings back
     const size_t ring_rows = std::min(this->dirty_rows + 1, static_cast<size_t>(SLIDING_WINDOW));
     const size_t ring_packed_bytes = this->ring_packed_chunks_hw * gemma_npu_bfp16::unit_bytes;
+    // the zeroing itself is left to the next prefill; with one still left from an earlier clear, both ranges
+    this->ring_zero_rows = std::max(this->ring_zero_rows, ring_rows);
+    this->ring_zero_packed_bytes = std::max(this->ring_zero_packed_bytes, ring_packed_bytes);
     for (uint32_t i = 0; i < num_hidden_layers; i++){
         buffer<bf16>& kv_cache = this->kv_caches[i];
         if (this->kv_never_cleared || (is_sliding_window(i) && this->rings_restored)){
             kv_cache.sync_from_device();
             memset(static_cast<void*>(kv_cache.data()), 0, kv_cache.size() * sizeof(bf16));
             kv_cache.sync_to_device();
+            if (this->ring_zero_pending[i]){
+                this->ring_zero_pending[i] = 0;
+                this->ring_zero_left--;
+            }
             continue;
         }
         if (is_sliding_window(i)){
-            this->_ring_rows_zero(kv_cache, 0, ring_rows);
-            if (ring_packed_bytes == 0) continue;
-            for (int s = 0; s < 4; s++){
-                const size_t unit_offset_bytes = this->sequence->get_kv_bfp16_offset(true, s) * sizeof(bf16);
-                memset(reinterpret_cast<uint8_t*>(kv_cache.data()) + unit_offset_bytes, 0, ring_packed_bytes);
-                kv_cache.sync_range_to_device_exact(unit_offset_bytes, ring_packed_bytes);
+            if (!this->ring_zero_pending[i]){
+                this->ring_zero_pending[i] = 1;
+                this->ring_zero_left++;
             }
             continue;
         }
@@ -1707,9 +1735,41 @@ void gemma_npu::Impl::clear_context(){
     this->ring_packed_chunks_hw = 0;
     this->rings_restored = false;
     this->kv_never_cleared = false;
+    if (this->ring_zero_left == 0){
+        this->ring_zero_rows = 0;
+        this->ring_zero_packed_bytes = 0;
+    }
     this->_kv_bfp16_invalidate_all();
     this->_zero_temp_cache();
-    this->set_context_length(0);
+    this->set_context_length(0, true);
+#if defined(FLM_USE_HRX)
+    this->_finish_clear();
+#endif
+}
+
+// clear_context's zeroing of one sliding ring: the rows and packed chunks it would have zeroed itself
+void gemma_npu::Impl::_ring_zero_layer(uint32_t layer){
+    if (!this->ring_zero_pending[layer]) return;
+    buffer<bf16>& kv_cache = this->kv_caches[layer];
+    this->_ring_rows_zero(kv_cache, 0, this->ring_zero_rows);
+    for (int s = 0; s < 4 && this->ring_zero_packed_bytes > 0; s++){
+        const size_t unit_offset_bytes = this->sequence->get_kv_bfp16_offset(true, s) * sizeof(bf16);
+        memset(reinterpret_cast<uint8_t*>(kv_cache.data()) + unit_offset_bytes, 0, this->ring_zero_packed_bytes);
+        kv_cache.sync_range_to_device_exact(unit_offset_bytes, this->ring_zero_packed_bytes);
+    }
+    this->ring_zero_pending[layer] = 0;
+    if (--this->ring_zero_left == 0){
+        this->ring_zero_rows = 0;
+        this->ring_zero_packed_bytes = 0;
+    }
+}
+
+// what clear_context left to the next prefill, done now: before anything else reads or writes the rings or the runlists
+void gemma_npu::Impl::_finish_clear(){
+    for (uint32_t i = 0; i < num_hidden_layers && this->ring_zero_left > 0; i++){
+        this->_ring_zero_layer(i);
+    }
+    this->_finish_retire();
 }
 
 void gemma_npu::Impl::_zero_temp_cache(){
@@ -2105,6 +2165,7 @@ gemma_npu::gemma_npu(LM_Config config, npu_xclbin_manager *npu_instance, int MAX
 }
 
 buffer<bf16> gemma_npu::forward(int ids){
+    this->_impl->_finish_clear();
     return this->_impl->forward(ids);
 }
 
@@ -2120,14 +2181,17 @@ buffer<bf16> gemma_npu::prefill(std::vector<int>& ids, void* payload){
 }
 
 void gemma_npu::set_context_length(int L){
+    this->_impl->_finish_clear();
     this->_impl->set_context_length(L);
 }
 
 void gemma_npu::load_weights(Q4NX& q4nx){
+    this->_impl->_finish_clear();
     this->_impl->load_weights(q4nx);
 }
 
 void gemma_npu::update_max_length(uint32_t MAX_L){
+    this->_impl->_finish_clear();
     this->_impl->update_max_length(MAX_L);
 }
 
@@ -2136,10 +2200,12 @@ void gemma_npu::clear_context(){
 }
 
 buffer<bf16> gemma_npu::get_k_cache(int layer_idx, int idx){
+    this->_impl->_finish_clear();
     return this->_impl->get_k_cache(layer_idx, idx);
 }
 
 buffer<bf16> gemma_npu::get_v_cache(int layer_idx, int idx){
+    this->_impl->_finish_clear();
     return this->_impl->get_v_cache(layer_idx, idx);
 }
 
@@ -2148,10 +2214,12 @@ int gemma_npu::get_current_context_length(){
 }
 
 int gemma_npu::checkpoint(){
+    this->_impl->_finish_clear();
     return this->_impl->checkpoint();
 }
 
 int gemma_npu::restore(){
+    this->_impl->_finish_clear();
     return this->_impl->restore();
 }
 
@@ -2160,14 +2228,17 @@ std::unique_ptr<hybrid_engine_state> gemma_npu::new_state(){
 }
 
 int gemma_npu::read_state(hybrid_engine_state& state, int kv_from){
+    this->_impl->_finish_clear();
     return this->_impl->read_state(state, kv_from);
 }
 
 int gemma_npu::write_state(const hybrid_engine_state& state){
+    this->_impl->_finish_clear();
     return this->_impl->write_state(state);
 }
 
 int gemma_npu::write_state_kv(const hybrid_engine_state& state){
+    this->_impl->_finish_clear();
     return this->_impl->write_state_kv(state);
 }
 

@@ -50,13 +50,23 @@ struct gemma_npu::Impl{
     buffer<bf16> _prefill_with_mv(std::vector<int>& ids, void* payload = nullptr);
     buffer<bf16> _prefill_with_mm(std::vector<int>& ids, void* payload = nullptr);
 
-    void set_context_length(int L);
+    void set_context_length(int L, bool defer_retire = false);
     /// @brief set_context_length left _layers_run() empty; _build_layers_run fills it for the current length
     bool layers_run_stale = false;
     void _build_layers_run();
     flm_rt::runlist& _layers_run(){ return this->layers_runs[this->layers_run_cur]; }
     void _retire_layers_run();
     void _free_retired_layers_run();
+    // clear_context leaves the sliding rings' zeroing and (XRT) the old decode runlist's release to the next prefill, which
+    // does them while the array runs; every other entry finishes them first (README "clear_context work done in the next prefill")
+    std::vector<uint8_t> ring_zero_pending;   // per layer
+    size_t ring_zero_left = 0;
+    size_t ring_zero_rows = 0;
+    size_t ring_zero_packed_bytes = 0;
+    bool retire_pending = false;
+    void _ring_zero_layer(uint32_t layer);
+    void _finish_retire();
+    void _finish_clear();
     buffer<bf16> _prefill_logits(buffer<bf16>& predict, int L_effective);
     void load_weights(Q4NX& q4nx);
     void update_max_length(uint32_t MAX_L);

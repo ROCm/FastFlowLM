@@ -412,3 +412,15 @@ of up/gate is k slab j of down, and `pack_tiles` writes each slab of each m-row 
 columns, so packing by halves gives the same bytes as one pack. The second read-back is again over whole rows: while the
 array was writing the second half, the cache may have pulled in some of its lines. HRX keeps one run with no host work
 during it (`GEMMA3_UPGATE_HALVES`), because HRX syncs whole buffers.
+
+## clear_context work done in the next prefill (2026-12-02)
+
+On XRT `clear_context` no longer zeroes the sliding rings or empties the old decode runlist itself. It marks each sliding
+ring (`ring_zero_pending`, with the row count and packed bytes it would have zeroed; a second clear before they are done
+zeroes the larger of both ranges, and the rows above both are zero already) and passes `defer_retire` to
+`set_context_length(0)` (`retire_pending`). The block-float prefill zeroes ring i while the array computes layer i's q
+projection, before that layer's fill, and empties the runlist while the array computes layer 0's down projection. Nothing
+reads a ring between `clear_context` and its layer's fill, so every fill sees the same bytes as before. Every other way in
+(`forward`, `read_state`, `write_state`, `restore`, `set_context_length`, the mm and decoder prefills, ...) first does what is
+left (`_finish_clear`); `_build_layers_run` and any later retire do a pending retire first. HRX builds still do both inside
+`clear_context`.
