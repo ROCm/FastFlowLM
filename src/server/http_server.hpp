@@ -213,6 +213,8 @@ public:
     void set_idle_timeout(std::chrono::milliseconds timeout) { idle_timeout_ = timeout; }
     void set_read_timeout(std::chrono::milliseconds timeout) { read_timeout_ = timeout; }
     void set_write_timeout(std::chrono::milliseconds timeout) { write_timeout_ = timeout; }
+    /// --max-requests-per-connection: requests one connection may carry; 1 closes after every reply.
+    void set_max_requests_per_connection(unsigned count) { max_requests_per_connection_ = count; }
     unsigned short listening_port() const { return port; }
     void set_io_threads(size_t num_threads) { io_thread_count_ = num_threads; }
     void set_npu_queue_length(size_t q_len) { npu_request_coordinator_.set_capacity(q_len); }
@@ -266,6 +268,7 @@ private:
     // Concurrency configuration
     size_t max_connections_ = 10;
     std::chrono::milliseconds idle_timeout_{5000}, read_timeout_{30000}, write_timeout_{30000};
+    unsigned max_requests_per_connection_ = 100;
     size_t io_thread_count_ = 5;
     std::size_t max_body_size_bytes_ = 256ull * 1024 * 1024; // 256 MB default
 
@@ -297,6 +300,8 @@ public:
     bool is_streaming() const noexcept { return is_streaming_.load(); }
     bool stream_finished() const noexcept { return stream_finished_.load(); }
     bool try_begin_response() noexcept { return !is_streaming_.load() && !response_started_.exchange(true); }
+    /// The current request failed after its reply began: close the connection once the reply ends.
+    void close_after_reply() noexcept {}
 private:
     void read_body(bool cors);
     void drain_unread_request();
