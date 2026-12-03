@@ -14,10 +14,36 @@
 #include <algorithm>
 #include <cassert>
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <stdexcept>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
+namespace {
+
+/// Hand the heap's free memory back to the OS once a speculative reply is done.
+///
+/// Each verify step rebuilds the attention instruction streams for its position, and the commit job runs on
+/// worker threads; glibc keeps the freed chunks in each thread's arena, so a server that decodes ever longer
+/// contexts holds more and more free heap (measured: +724 MB anonymous over 60 requests up to 3k tokens, +22 MB
+/// when the same requests run again). Trimming after the reply keeps RSS at what is live. FLM_HEAP_TRIM_LOG=1
+/// prints the time it takes.
+void release_idle_heap() {
+#if defined(__GLIBC__)
+    const auto t0 = std::chrono::steady_clock::now();
+    malloc_trim(0);
+    if (std::getenv("FLM_HEAP_TRIM_LOG")) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        header_print("FLM", "heap trim took " << ms << " ms");
+    }
+#endif
+}
+
+}  // namespace
 
 
 /************              Qwen3_5VL family            **************/
@@ -581,11 +607,16 @@ std::string Qwen3_5VL::generate(chat_meta_info_t& meta_info, int length_limit, s
     if (meta_info.continue_final_message) {
         return this->_shared_generate(meta_info, length_limit, os, std::move(is_cancelled));
     }
-    if (qwen3_5vl_npu* engine = this->_speculation_engine()) {
+    qwen3_5vl_npu* engine = this->_speculation_engine();
+    // Past the verify's longest context every step would decline: the preamble's prefill (which feeds the drafter)
+    // and the declines would only make the reply slower than plain decoding. 4: the longer preamble.
+    if (engine && !engine->speculation_fits(this->lm_engine->get_current_context_length() + 4)) engine = nullptr;
+    if (engine) {
         std::string result = this->_speculative_generate(meta_info, length_limit, os, std::move(is_cancelled));
         // A drafter that drafts badly costs only speed (verify overrides every rejected draft), so say how it did.
         // Counted since the session started (clear_context()).
         if (engine->speculation_cycles() > 0) header_print("FLM", engine->speculation_stats() + ".");
+        release_idle_heap();
         return result;
     }
     std::vector<int> sampled_tokens;

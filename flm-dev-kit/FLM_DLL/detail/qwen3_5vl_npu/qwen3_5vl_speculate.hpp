@@ -162,7 +162,7 @@ struct qwen35_spec {
 
     // ---- per reply (from the prompt's prefill): one token at a time once speculation is slower than that ----
     int fb_cycles = 8;                      ///< cycles before the check (QWEN35_FALLBACK_CYCLES; 0: never)
-    float fb_min = 2.0f;                    ///< tokens per cycle below which a cycle is slower than one-token decode (QWEN35_FALLBACK_MIN)
+    float fb_min = 2.0f;                    ///< tokens per cycle below which a cycle is slower than one-token decode, at a short context (QWEN35_FALLBACK_MIN); see fallback_min()
     int reply_cycles = 0, reply_tokens = 0;
     bool reply_off = false;
 

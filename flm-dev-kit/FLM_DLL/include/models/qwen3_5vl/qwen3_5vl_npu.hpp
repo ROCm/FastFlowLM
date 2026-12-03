@@ -153,6 +153,8 @@ public:
 
     // ---- speculative decoding (qwen3.5-dflash2): a DFlash2 drafter + an 8-row verify on the NPU ----
     bool supports_speculation() const override;
+    /// @brief whether a verify pass can run at this context length; past it every speculate() declines
+    bool speculation_fits(int context_length) const;
     std::vector<int> speculate(int last_token, int max_draft) override;
     uint64_t last_speculation_prime_us() const override;
     void set_stop_tokens(const std::vector<int>& ids);

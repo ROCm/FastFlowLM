@@ -41,6 +41,15 @@ constexpr int LAYER_IN[32]  = {S0, S1, T0, S0, S1, S0, S1, S0, S1, S0, T1, S0, S
 constexpr int LAYER_OUT[32] = {S1, T0, S0, S1, S0, S1, S0, S1, S0, T1, S0, S1, S0, S1, S0, S1,
                                T2, S1, S0, S1, S0, T3, S1, T3, S0, S1, S0, S1, T4, S1, S0, S1};
 constexpr int TAP_SLOT[qwen35_spec::NTAP] = {T0, T1, T2, T3, T4};
+
+// The tokens per cycle a reply must reach at context `ctx` to beat one-token decode. The verify's attention streams
+// the context once per two rows, so a cycle grows much faster with the context than a one-token step: measured on the
+// 4B (256-token replies at 2k .. 16k), a cycle takes 93 + 7.95 ms and a step 49 + 1.26 ms per 1k tokens of context.
+// fb_min is the short-context threshold; its margin over the break-even scales with the ratio.
+double fallback_min(double fb_min, int ctx) {
+    const double k = std::max(0, ctx) / 1000.0;
+    return fb_min * ((93.0 + 7.95 * k) / (49.0 + 1.26 * k)) / (93.0 / 49.0);
+}
 }  // namespace
 
 #if !defined(FLM_USE_HRX)
@@ -554,10 +563,11 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
         s.sc.cycle_us += us(t0, t5);
     }
     s.prime_pending = false;
-    // the reply's first cycles say whether drafting pays on it: below fb_min tokens per cycle, one-token decode is faster
+    // the reply's first cycles say whether drafting pays on it: below fallback_min() tokens per cycle, one-token decode
+    // is faster
     s.reply_cycles++;
     s.reply_tokens += commit;
-    if (s.fb_cycles > 0 && s.reply_cycles == s.fb_cycles && s.reply_tokens < s.fb_min * s.reply_cycles) {
+    if (s.fb_cycles > 0 && s.reply_cycles == s.fb_cycles && s.reply_tokens < fallback_min(s.fb_min, pos) * s.reply_cycles) {
         s.reply_off = true;
         s.sc.fallback_replies++;
     }
@@ -613,7 +623,8 @@ std::string qwen3_5vl_npu::Impl::spec_timing_block() const {
     for (int i = 0; i < qwen35_spec::R; i++) n += std::snprintf(buf + n, sizeof buf - n, " %llu", (unsigned long long)c.hist[i]);
     if (c.restarts) n += std::snprintf(buf + n, sizeof buf - n, "; %llu cold restarts", (unsigned long long)c.restarts);
     if (c.fallback_replies)
-        n += std::snprintf(buf + n, sizeof buf - n, "; %llu replies one token at a time after %d cycles below %.2f tokens/cycle (%llu tokens)",
+        n += std::snprintf(buf + n, sizeof buf - n,
+                           "; %llu replies one token at a time after %d cycles below %.2f tokens/cycle, more at long context (%llu tokens)",
                            (unsigned long long)c.fallback_replies, this->spec->fb_cycles, this->spec->fb_min,
                            (unsigned long long)c.fallback_steps);
     std::snprintf(buf + n, sizeof buf - n, "\n");
@@ -626,6 +637,20 @@ std::string qwen3_5vl_npu::Impl::spec_timing_block() const {
 bool qwen3_5vl_npu::supports_speculation() const {
     const Impl* d = this->_impl;
     return d->spec && d->spec->ready && d->spec->df && !d->spec->df_broken;
+}
+
+bool qwen3_5vl_npu::speculation_fits(int context_length) const {
+#if defined(FLM_USE_HRX)
+    (void)context_length;
+    return false;
+#else
+    const Impl* d = this->_impl;
+    if (!this->supports_speculation()) return false;
+    // the layout as the next cycle rebuilds it after update_max_length()
+    q35v::attn_layout al = d->spec->al;
+    al.MAX_L = (int)d->MAX_L;
+    return al.fits(context_length);
+#endif
 }
 
 std::vector<int> qwen3_5vl_npu::speculate(int last_token, int max_draft) {
