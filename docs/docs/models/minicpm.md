@@ -58,3 +58,34 @@ flm run minicpm-v-4.7-moe:35b-a3b
 - Video and audio input are not supported. Speculative decoding (DSpark) is not used.
 
 ---
+
+## 🧩 Model Card: [MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B)
+
+- **Type:** Text-to-Text (Mixture of Experts: 15B parameters, about 2.5B active per token)
+- **Think:** Toggleable (on by default, as in the model's chat template)
+- **Tool Calling Support:** Yes
+- **Prefix cache (server mode):** Yes (see [Prefix Cache (Prompt Reuse)](https://fastflowlm.com/docs/instructions/server/prefix_cache/))
+- **Base Model:** [openbmb/MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B) (Apache-2.0)
+- **Quantization:** Q4_K (Q8_0 LM head), with the importance matrix from [bartowski/MiniCPM5-15B-A2.5B-GGUF](https://huggingface.co/bartowski/MiniCPM5-15B-A2.5B-GGUF)
+- **Memory:** about 16 GB at the default 128k context, up to about 21.5 GB while it holds a full 128k prompt
+- **Max Context Length:** 128k tokens
+- **Default Context Length:** 128k tokens ([change default](https://fastflowlm.com/docs/instructions/cli/#-change-default-context-length-max))  
+- **[Set Context Length at Launch](https://fastflowlm.com/docs/instructions/cli/#-set-context-length-at-launch)**
+- **Minimum FLM version:** v1.0.15 (first release that supports this model)
+
+▶️ Run with FastFlowLM in PowerShell:  
+
+```powershell
+flm run minicpm5:15b-a2.5b
+```
+
+📝 **Note**
+
+- **Requires FastFlowLM v1.0.15 or later.**
+- Thinking is on unless you turn it off: `think: false` in a request, `"chat_template_kwargs": {"enable_thinking": false}` (OpenAI API), or the interactive toggle.
+- Sampling follows the model card's thinking-mode settings: temperature 1.0, top_p 0.95, min_p 0 (top_k 50).
+- Tool calls use the model's own XML format (`<function name="..."><param name="...">...</param></function>`); the server returns them as OpenAI `tool_calls`.
+- Text only. Speculative decoding is not used.
+- Speeds: see [MiniCPM5 benchmarks](https://fastflowlm.com/docs/benchmarks/minicpm5_results/).
+
+---

@@ -4,7 +4,7 @@
 /// \file minicpm5_moe_npu.hpp
 /// \brief minicpm5_moe_npu class
 /// \author FastFlowLM Team
-/// \date 2026-10-26
+/// \date 2026-12-03
 /// \note The engine for MiniCPM5-15B-A2.5B (minicpm5_moe): 28 layers, layer 0 dense
 ///       (8192 wide, run as 16 fixed experts of 512) and layers 1..27 MoE (160
 ///       experts, top 16, + a shared expert), gated attention, Q4_K body, Q8_0

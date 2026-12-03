@@ -189,6 +189,15 @@
       ],
       "uses": []
     },
+    "minicpm5_moe_npu": {
+      "families": [
+        "minicpm5"
+      ],
+      "models": [
+        "minicpm5:15b-a2.5b"
+      ],
+      "uses": []
+    },
     "minicpm_ocr_npu": {
       "families": [
         "minicpm-ocr"
