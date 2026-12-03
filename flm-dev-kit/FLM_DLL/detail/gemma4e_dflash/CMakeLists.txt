@@ -60,7 +60,7 @@ file(GLOB SOURCES
     "*.cpp"
     "../vision_common/norm.cpp"
 )
-set_source_files_properties("mtp_draft.cpp" PROPERTIES
+set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/mtp_draft.cpp" PROPERTIES
     COMPILE_OPTIONS "$<$<BOOL:${MSVC}>:/fp:precise>$<$<NOT:$<BOOL:${MSVC}>>:-fno-fast-math>"
 )
 file(GLOB HEADERS "../../include/*.hpp" "*.hpp")
