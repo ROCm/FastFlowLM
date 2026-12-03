@@ -1964,7 +1964,7 @@
         },
         {
             "type": "file",
-            "oid": "164c35a009d4af811b7010398fdc01a7157d25ce",
+            "oid": "4f95386eea6c7ec38e413e76c408f71a9bca0002",
             "size": 1717,
             "path": "config.json"
         },
@@ -2086,7 +2086,7 @@
     "translategemma:4b": [
         {
             "type": "file",
-            "oid": "ae47bc8d7b0c81f69a91382953f1d4de82d31884",
+            "oid": "4f95386eea6c7ec38e413e76c408f71a9bca0002",
             "size": 1717,
             "path": "config.json"
         },
@@ -2136,7 +2136,7 @@
     "medgemma:4b": [
         {
             "type": "file",
-            "oid": "800a0f9a44558920d7d6296ed7ac8af1673efacb",
+            "oid": "4f95386eea6c7ec38e413e76c408f71a9bca0002",
             "size": 1717,
             "path": "config.json"
         },
@@ -2186,7 +2186,7 @@
     "medgemma1.5:4b": [
         {
             "type": "file",
-            "oid": "800a0f9a44558920d7d6296ed7ac8af1673efacb",
+            "oid": "4f95386eea6c7ec38e413e76c408f71a9bca0002",
             "size": 1717,
             "path": "config.json"
         },
