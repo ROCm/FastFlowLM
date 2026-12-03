@@ -126,6 +126,37 @@ chat_finish chat_finish_from(stop_reason_t reason) {
     return chat_finish::FAILED;
 }
 
+namespace {
+/// \brief The current reply reports a failure its framing does not show (a 200 body, a normal final
+///        event): its connection closes once the reply ends instead of carrying another request.
+void close_after_reply(const std::shared_ptr<CancellationToken>& token) {
+    if (const auto session = token ? token->session.lock() : nullptr) session->close_after_reply();
+}
+
+/// \brief Passes a chat turn to its protocol's sink. A failed turn may still end its stream with an
+///        ordinary final event ([DONE], response.failed, an Anthropic error): its connection then
+///        closes instead of carrying another request.
+class failed_turn_closes final : public chat_sink {
+public:
+    failed_turn_closes(chat_sink& sink, const std::shared_ptr<CancellationToken>& token) : sink(sink), token(token) {}
+    void on_begin(const chat_turn_begin& begin) override { sink.on_begin(begin); }
+    void on_start(const chat_turn_start& start) override { sink.on_start(start); }
+    void on_delta(const chat_msg_delta& delta) override { sink.on_delta(delta); }
+    void on_end(const chat_turn_end& end) override {
+        if (end.finish == chat_finish::FAILED) close();
+        sink.on_end(end);
+    }
+    void on_error(const chat_error& error) override {
+        close();
+        sink.on_error(error);
+    }
+private:
+    void close() { close_after_reply(token); }
+    chat_sink& sink;
+    std::shared_ptr<CancellationToken> token;
+};
+} // namespace
+
 json ModelErrorResponse(const ModelRequestError& error) {
     return openai_error_json(model_error(error));
 }
@@ -1192,6 +1223,7 @@ void RestHandler::handle_generate(const json& request,
                 bool success = auto_chat_engine->insert(meta_info, uniformed_input, [&] { return cancellation_token && cancellation_token->cancelled(); });
                 if (!success){
                     json error_response = {{"error", "Max length reached"}};
+                    close_after_reply(cancellation_token);  // a 200 the error extractor does not recognize
                     send_response(error_response);
                     auto_chat_engine->clear_context();
                     return;
@@ -1214,6 +1246,7 @@ void RestHandler::handle_generate(const json& request,
             auto history = auto_chat_engine->get_history();
             // std::cout << "history: " << history.first << std::endl;
             meta_info.total_duration = (uint64_t)time_utils::duration_ns(total_start_time, total_end_time).first;
+            if (meta_info.stop_reason == ERROR_DETECTED) close_after_reply(cancellation_token);  // done_reason "error"
             ostream.finalize_generate(meta_info, history.second);
             log_request_summary(meta_info, auto_chat_engine->get_current_context_length(), auto_chat_engine->get_max_length());
         } else {
@@ -1226,6 +1259,7 @@ void RestHandler::handle_generate(const json& request,
                 bool success = auto_chat_engine->insert(meta_info, uniformed_input, [&] { return cancellation_token && cancellation_token->cancelled(); });
                 if (!success){
                     json error_response = {{"error", "Max length reached"}};
+                    close_after_reply(cancellation_token);  // a 200 the error extractor does not recognize
                     send_response(error_response);
                     auto_chat_engine->clear_context();
                     return;
@@ -1261,6 +1295,7 @@ void RestHandler::handle_generate(const json& request,
             };
             // std::cout << "history: " << history.first << std::endl;
             log_request_summary(meta_info, auto_chat_engine->get_current_context_length(), auto_chat_engine->get_max_length());
+            if (meta_info.stop_reason == ERROR_DETECTED) close_after_reply(cancellation_token);  // done_reason "error"
             send_response(response);
         }
     } catch (const std::exception& e) {
@@ -1328,6 +1363,7 @@ void RestHandler::handle_chat(const json& request,
                 bool success = auto_chat_engine->insert(meta_info, uniformed_input, [&] { return cancellation_token && cancellation_token->cancelled(); });
                 if (!success){
                     json error_response = {{"error", "Max length reached"}};
+                    close_after_reply(cancellation_token);  // a 200 the error extractor does not recognize
                     send_response(error_response);
                     auto_chat_engine->clear_context();
                     return;
@@ -1350,6 +1386,7 @@ void RestHandler::handle_chat(const json& request,
             auto total_end_time = time_utils::now();
             meta_info.total_duration = (uint64_t)time_utils::duration_ns(total_start_time, total_end_time).first;
             
+            if (meta_info.stop_reason == ERROR_DETECTED) close_after_reply(cancellation_token);  // done_reason "error"
             ostream.finalize_chat(meta_info);
             log_request_summary(meta_info, auto_chat_engine->get_current_context_length(), auto_chat_engine->get_max_length());
             // auto history = this->chat_engine->get_history();
@@ -1395,6 +1432,7 @@ void RestHandler::handle_chat(const json& request,
                 {"done_reason", stop_reason_to_string(meta_info.stop_reason)}
             };
             log_request_summary(meta_info, auto_chat_engine->get_current_context_length(), auto_chat_engine->get_max_length());
+            if (meta_info.stop_reason == ERROR_DETECTED) close_after_reply(cancellation_token);  // done_reason "error"
             send_response(response);
 
             // auto history = this->chat_engine->get_history();
@@ -1800,10 +1838,11 @@ void RestHandler::handle_openai_responses(const json& request,
 ///@param sink receives the turn: its start, its deltas when streamed, its end, or an error
 ///@param cancellation_token set when the client goes away
 ///@param discard_failed_stream_tail leave buffered output unsent on a reported generation failure
-void RestHandler::run_chat_turn(const json& request, chat_sink& sink,
+void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
                                 std::shared_ptr<CancellationToken> cancellation_token,
                                 bool discard_failed_stream_tail, const std::string& effort_param,
                                 int thinking_budget, bool use_source_paths) {
+    failed_turn_closes sink(protocol_sink, cancellation_token);
     auto bad_request = [&sink](const std::string& message, const std::string& param = std::string()) {
         sink.on_error({400, "invalid_request_error", message, param, std::nullopt});
     };
@@ -2541,6 +2580,7 @@ void RestHandler::handle_openai_completion(const json& request,
             // client waits on it until its own timeout
             auto send_stream_error = [&](const json& error_response) {
                 if (stream_started) {
+                    close_after_reply(cancellation_token);  // [DONE] ends a failed stream normally
                     const auto ev = flm::error_model::extract_error(error_response);
                     const std::string frame = ev
                         ? flm::error_model::stream_error_frame(flm::error_model::Protocol::OpenAI, *ev)
