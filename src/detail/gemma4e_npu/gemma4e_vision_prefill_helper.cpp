@@ -1172,7 +1172,7 @@ void rmsnorm_gelu_nchw(bf16* data, const bf16* norm_weight, int C, int HW, float
         double sq_sum = 0.0;
         for(int c = 0; c < C; c++){
             float val = static_cast<float>(data[c * HW + hw]);
-            sq_sum += val * val;
+            sq_sum += (double)val * val;
         }
         float var = sq_sum / C;
         float inv_std = 1.0f / std::sqrt(var + eps);
