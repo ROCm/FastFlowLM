@@ -25,7 +25,7 @@ def real_catalog() -> dict[str, dict]:
 # SWAP_CI_PATHS, so a verified swap cannot come with it), so the line lands first.
 # Drop the family here once its entry is in src/model_list.json; it is harmless
 # to leave, since the entry then satisfies the check on its own.
-PR_CHAT_AHEAD_OF_CATALOG = {"inkling-2", "inkling-2-dflash2", "minicpm-v-4.7-bf16"}
+PR_CHAT_AHEAD_OF_CATALOG = {"inkling-2", "inkling-2-dflash2", "minicpm-v-4.7-bf16", "qwen3.5-dflash2"}
 
 
 class Tables(unittest.TestCase):

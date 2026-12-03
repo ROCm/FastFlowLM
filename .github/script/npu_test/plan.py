@@ -49,6 +49,8 @@ PR_CHAT = {
     "gemma4e-dflash-flash": None,   # same 9 GB nemotron3.5-bolt:e4b package; runs when the change touches it
     "gemma4e-dflash": None,   # needs the 9 GB nemotron3.5-bolt:e4b package; runs when the change touches it
     "qwen3.5": "qwen3.5:0.8b",
+    # The qwen3.5 engine with a draft package (needs the qwen3.5:4b package); runs when the change touches it.
+    "qwen3.5-dflash2": None,
     "minicpm-v-4.7": "minicpm-v-4.7:1b",
     "minicpm-ocr": "minicpm-ocr:1.0",
     # Large, but on their own engines and among the most used: their six chat
