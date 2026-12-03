@@ -1518,8 +1518,12 @@ void RestHandler::handle_ps(const json& request,
         
         // Calculate timezone offset in minutes
         int offset_minutes = (local_tm->tm_hour - utc_tm->tm_hour) * 60 + (local_tm->tm_min - utc_tm->tm_min);
-        if (local_tm->tm_mday != utc_tm->tm_mday) {
-            offset_minutes += (local_tm->tm_mday > utc_tm->tm_mday) ? 1440 : -1440;
+        // Compare calendar dates by (year, day-of-year) so month and year
+        // boundaries resolve to the right side.
+        const int local_day = local_tm->tm_year * 366 + local_tm->tm_yday;
+        const int utc_day = utc_tm->tm_year * 366 + utc_tm->tm_yday;
+        if (local_day != utc_day) {
+            offset_minutes += (local_day > utc_day) ? 1440 : -1440;
         }
         
         std::stringstream expires_ss;
