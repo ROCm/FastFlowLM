@@ -32,7 +32,12 @@ void Qwen3_5VL::load_model(std::string model_path, json model_info, int default_
     if (auto* engine = dynamic_cast<qwen3_5vl_npu*>(this->lm_engine)) engine->set_stop_tokens(this->eos_token_ids);
     this->sampler.reset();
 
-    this->enable_tool = (model_info["size"] > 800000000)? true : false;
+    // The catalog's "tools" flag decides; without it, the size does (the 0.8B is too small). A draft package's
+    // size is the drafter's, which says nothing about the model.
+    const auto shown = model_info.find("tools");
+    this->enable_tool = (shown != model_info.end() && shown->is_boolean())
+        ? shown->get<bool>()
+        : model_info["size"] > 800000000;
 
     sampler_config config;
     config.top_k = 20;
