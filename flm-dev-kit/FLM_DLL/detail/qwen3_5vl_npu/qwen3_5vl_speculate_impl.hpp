@@ -413,7 +413,7 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
         tl = clk::now();
         run_window(rl, "layers");
         t3 = clk::now();
-        s.xbo.sync_from_device();
+        s.xbo.sync_range_from_device_exact((size_t)S1 * LD * sizeof(bf16), (size_t)R * D * sizeof(bf16));   // the last layer's rows
         s.lm->pack(s.xbo.data() + (size_t)S1 * LD, R, D, this->x.data() + D);
         tq = clk::now();
         {

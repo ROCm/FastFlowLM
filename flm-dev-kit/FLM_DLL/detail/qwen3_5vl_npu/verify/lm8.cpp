@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <immintrin.h>
 #include <vector>
 
 namespace q35v {
@@ -53,6 +54,47 @@ void bfp_pair8(uint8_t* hi, uint8_t* lo, const double* v, double* d) {
     bfp_enc8(lo, b);
     bfp_dec8(dl, lo);
     for (int i = 0; i < 8; i++) d[i] = (double)dh[i] + dl[i];
+}
+// bfp_enc8 on two groups of 8 (lanes 0-7, 8-15), bf16 bits in each lane's low half: q per lane, the groups' exponent
+// in *mx_out
+inline __m512i bfp_enc16(__m512i b, __m512i* mx_out) {
+    const __m512i ex = _mm512_and_si512(_mm512_srli_epi32(b, 7), _mm512_set1_epi32(0xFF));
+    __m512i mx = _mm512_max_epi32(ex, _mm512_shuffle_epi32(ex, _MM_PERM_CDAB));
+    mx = _mm512_max_epi32(mx, _mm512_shuffle_epi32(mx, _MM_PERM_BADC));
+    mx = _mm512_max_epi32(mx, _mm512_shuffle_i32x4(mx, mx, _MM_SHUFFLE(2, 3, 0, 1)));
+    __m512i mag = _mm512_slli_epi32(_mm512_and_si512(b, _mm512_set1_epi32(0x7F)), 16);
+    mag = _mm512_mask_or_epi32(mag, _mm512_test_epi32_mask(ex, ex), mag, _mm512_set1_epi32(0x800000));
+    const __mmask16 neg = _mm512_test_epi32_mask(b, _mm512_set1_epi32(0x8000));
+    const __m512i sg = _mm512_mask_sub_epi32(mag, neg, _mm512_setzero_si512(), mag);
+    const __m512i sh = _mm512_min_epi32(_mm512_sub_epi32(_mm512_add_epi32(mx, _mm512_set1_epi32(17)), ex), _mm512_set1_epi32(31));
+    __m512i q = _mm512_srav_epi32(sg, sh);
+    const __m512i rem = _mm512_sub_epi32(sg, _mm512_sllv_epi32(q, sh));
+    const __m512i half = _mm512_sllv_epi32(_mm512_set1_epi32(1), _mm512_sub_epi32(sh, _mm512_set1_epi32(1)));
+    const __mmask16 up = _mm512_cmpgt_epi32_mask(rem, half) | (_mm512_cmpeq_epi32_mask(rem, half) & _mm512_test_epi32_mask(q, _mm512_set1_epi32(1)));
+    q = _mm512_mask_add_epi32(q, up, q, _mm512_set1_epi32(1));
+    *mx_out = mx;
+    return _mm512_min_epi32(q, _mm512_set1_epi32(127));
+}
+// f2bf per lane (the bf16 bits in the low half)
+inline __m512i f2bf16(__m512 f) {
+    const __m512i u = _mm512_castps_si512(f);
+    return _mm512_srli_epi32(_mm512_add_epi32(_mm512_add_epi32(u, _mm512_set1_epi32(0x7FFF)), _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1))), 16);
+}
+// bfp_dec8 per lane: q * 2^(mx - 133), exact in float
+inline __m512 bfp_dec16(__m512i q, __m512i mx) {
+    return _mm512_scalef_ps(_mm512_cvtepi32_ps(q), _mm512_cvtepi32_ps(_mm512_sub_epi32(mx, _mm512_set1_epi32(133))));
+}
+// the two groups as two 9-byte bfp rows, at o and o + 9
+inline void put9x2(uint8_t* o, __m512i q, __m512i mx) {
+    alignas(64) int32_t qa[16], ma[16];
+    _mm512_store_si512((__m512i*)qa, q);
+    _mm512_store_si512((__m512i*)ma, mx);
+    o[0] = (uint8_t)ma[0];
+    o[9] = (uint8_t)ma[8];
+    for (int i = 0; i < 8; i++) {
+        o[1 + i] = (uint8_t)(int8_t)qa[i];
+        o[10 + i] = (uint8_t)(int8_t)qa[8 + i];
+    }
 }
 size_t y_at(int row, int t) {
     const int r = row / M_PER_ROUND, col = (row % M_PER_ROUND) / 128, core = (row % 128) / 32, rt = (row % 32) / 8, ri = row % 8;
@@ -108,13 +150,22 @@ void lm8::pack(const bf16* h, int T, size_t ld, const bf16* norm_w) {
         for (int i = 0; i < D; i++) x[(size_t)t * D + i] = bf2f(f2bf(bf2f(r[i]) * bf2f(nw[i]) * dr));
     }
     uint8_t* xb = xb_.data();
-    // x and xe are this thread's: the workers below see empty vectors of their own, so they get the pointers
-    const double* xp = x.data();
-    double* xep = xe.data();
-#pragma omp parallel for schedule(static)
+    // bfp_pair8 on two tokens at a time, on this thread: a team woken after the layers window costs more than the work
     for (int kt = 0; kt < D / 8; kt++)
-        for (int t = 0; t < TOK; t++)
-            bfp_pair8(xb + (size_t)kt * 72 + t * 9, xb + XT + (size_t)kt * 72 + t * 9, xp + (size_t)t * D + 8 * kt, xep + (size_t)t * D + 8 * kt);
+        for (int t = 0; t < TOK; t += 2) {
+            const double* v0 = x.data() + (size_t)t * D + 8 * kt;
+            const __m512 v = _mm512_insertf32x8(_mm512_castps256_ps512(_mm512_cvtpd_ps(_mm512_loadu_pd(v0))), _mm512_cvtpd_ps(_mm512_loadu_pd(v0 + D)), 1);
+            __m512i mh, ml;
+            const __m512i qh = bfp_enc16(f2bf16(v), &mh);
+            const __m512 dh = bfp_dec16(qh, mh);
+            const __m512i ql = bfp_enc16(f2bf16(_mm512_sub_ps(v, dh)), &ml);
+            const __m512 dl = bfp_dec16(ql, ml);
+            put9x2(xb + (size_t)kt * 72 + t * 9, qh, mh);
+            put9x2(xb + XT + (size_t)kt * 72 + t * 9, ql, ml);
+            double* e0 = xe.data() + (size_t)t * D + 8 * kt;
+            _mm512_storeu_pd(e0, _mm512_add_pd(_mm512_cvtps_pd(_mm512_castps512_ps256(dh)), _mm512_cvtps_pd(_mm512_castps512_ps256(dl))));
+            _mm512_storeu_pd(e0 + D, _mm512_add_pd(_mm512_cvtps_pd(_mm512_extractf32x8_ps(dh, 1)), _mm512_cvtps_pd(_mm512_extractf32x8_ps(dl, 1))));
+        }
     for (int b = 0; b < KB; b++)
         for (int t = 0; t < TOK; t++) {
             double s[8], d[8];
@@ -131,33 +182,43 @@ void lm8::sync_y() { y_.sync_from_device(); }
 
 void lm8::argmax(int T, int vocab, int* out) {
     // y in memory order: per (round, col, core, row tile) 64 words = [token 8][row 8]
+    // so tile b holds rows 8b .. 8b + 7. On this thread: per (token, row in tile) lane the first maximum over the
+    // tiles, then per token the largest lane, ties to the smaller row
     const uint16_t* y = y_.data();
-    float bv[TOK];
-    int bi[TOK];
-    for (int t = 0; t < TOK; t++) { bv[t] = -INFINITY; bi[t] = 0; }
-#pragma omp parallel
-    {
-        float lv[TOK];
-        int li[TOK];
-        for (int t = 0; t < TOK; t++) { lv[t] = -INFINITY; li[t] = 0; }
-#pragma omp for schedule(static) nowait
-        for (int blk = 0; blk < ROUNDS * 128; blk++) {
-            const int r = blk / 128, col = (blk / 16) % 8, core = (blk / 4) % 4, rt = blk % 4;
-            const int row0 = r * M_PER_ROUND + col * 128 + core * 32 + rt * 8;
-            if (row0 >= vocab) continue;
-            const uint16_t* yp = y + (size_t)blk * 64;
-            const int n = std::min(8, vocab - row0);
-            for (int t = 0; t < T; t++)
-                for (int ri = 0; ri < n; ri++) {
-                    const float v = bf2f(yp[t * 8 + ri]);
-                    if (v > lv[t] || (v == lv[t] && row0 + ri < li[t])) { lv[t] = v; li[t] = row0 + ri; }
-                }
+    const int nblk = std::min(vocab, ROUNDS * M_PER_ROUND) / 8;
+    __m512 m[4];
+    __m512i bi[4];
+    for (int q = 0; q < 4; q++) { m[q] = _mm512_set1_ps(-INFINITY); bi[q] = _mm512_setzero_si512(); }
+    for (int blk = 0; blk < nblk; blk++) {
+        const __m512i b = _mm512_set1_epi32(blk);
+        const uint16_t* yp = y + (size_t)blk * 64;
+        for (int q = 0; q < 4; q++) {
+            const __m512 v = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(yp + 16 * q))), 16));
+            const __mmask16 k = _mm512_cmp_ps_mask(v, m[q], _CMP_GT_OQ);
+            m[q] = _mm512_mask_mov_ps(m[q], k, v);
+            bi[q] = _mm512_mask_mov_epi32(bi[q], k, b);
         }
-#pragma omp critical
-        for (int t = 0; t < T; t++)
-            if (lv[t] > bv[t] || (lv[t] == bv[t] && li[t] < bi[t])) { bv[t] = lv[t]; bi[t] = li[t]; }
     }
-    for (int t = 0; t < T; t++) out[t] = bi[t];
+    alignas(64) float mv[64];
+    alignas(64) int32_t iv[64];
+    for (int q = 0; q < 4; q++) {
+        _mm512_store_ps(mv + 16 * q, m[q]);
+        _mm512_store_si512((__m512i*)(iv + 16 * q), bi[q]);
+    }
+    for (int t = 0; t < T; t++) {
+        float bv = -INFINITY;
+        int br = 0;
+        for (int ri = 0; ri < 8; ri++) {
+            const float v = mv[t * 8 + ri];
+            const int row = iv[t * 8 + ri] * 8 + ri;
+            if (v > bv || (v == bv && row < br)) { bv = v; br = row; }
+        }
+        for (int row = nblk * 8; row < vocab && row < ROUNDS * M_PER_ROUND; row++) {   // a partial last tile
+            const float v = bf2f(y[(size_t)(row / 8) * 64 + t * 8 + row % 8]);
+            if (v > bv) { bv = v; br = row; }
+        }
+        out[t] = br;
+    }
 }
 
 void lm8::logits(int t, int vocab, float* out) {
