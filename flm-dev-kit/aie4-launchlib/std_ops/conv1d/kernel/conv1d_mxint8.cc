@@ -4,9 +4,9 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 // One call is one launch: L = rtp[RTP_IDX_ROW_COUNT] rows of the W channels of this core. The core gets w (TAPS
-// rows) and the STATE_ROWS state rows (bf16) on S2MM 0, and L x rows (MX36, W / 32 units of 36 B) into a ring of
+// rows) and the STATE_ROWS state rows (bf16) on S2MM 0, and L x rows (MX33, W / 32 blocks of 33 B) into a ring of
 // RING slots on S2MM 1 (no once-only BD: a `rerun` works). It copies the state rows into its own ring xb of XB bf16
-// rows and makes each x row bf16 there (identity MX MMAC, exact). On its output stream it sends L y rows in MXINT8
+// rows and makes each x row bf16 there (identity MX MMAC, exact). On its output stream it sends L y rows in MX33
 // (W / 32 blocks of 33 B each), then the last STATE_ROWS rows of xb (the state of the next launch) as 2 pieces a
 // row (iron/conv1d_mxint8_design.py). The host writes the RTP word before it pushes the first BD: the kernel
 // reads it after w and st are there.
@@ -31,6 +31,7 @@
 
 #include <aie_api/aie.hpp>
 
+#include "aie4_mx.hpp"
 #include "conv1d_mxint8_params.hpp"
 
 namespace conv1d_mxint8 {
@@ -96,24 +97,19 @@ __attribute__((noinline)) static void pass_d(float *restrict d, const float *res
   }
 }
 
-/// y = MX(s r0 (1 + c + c^2)) with r0 = the seed of 1 / d (0x7EF311C7 - bits of d), c = 1 - d r0, 4 nq vectors,
-/// on the output stream (one 33 B block a vector). Hand-scheduled (kernel/asm/rcy_put.s, made by
-/// kernel/asm/gen_rcy_asm.py): 21 cycles per 4 vectors (5.25 cyc/vec). The same instructions, operand order and config
-/// words as the old Peano loops (rc, rc2, r1y), so the same bits:
-///   r0 = (magic - d.cast<int32>).cast<float>; c = msc(1, d, r0); q = mac(c, c, c); r = mac(r0, r0, q);
-///   put_ms_v32mxint8_ebs32(mul(s, r), 0)
+/// y = MX33(s r0 (1 + c + c^2)) on MS0 (one 33 B block per 32-lane vector, 4 nq vectors, 5.25 cyc/vec).
 extern "C" void rcy_put(const float *s, const float *d, int32_t nq);
-
-/// rcy_put of 4 nq vectors, and in the same loop (21 cycles = 4 vectors = 1 unit, 5.25 cyc/vec) the nq units of the
-/// MX36 row xs to bf16 at xd: deq_row in the free slots (pop in A, MMAC in V2). kernel/asm/rcy_deq_put.s.
+/// MX33 -> bf16 dequant via staged E=127 identity eye (nq units of 132 B = 128 ch, 1.25 cyc/vec).
+extern "C" void deq_mx33_row(bf16 *xd, const int8_t *xs, int32_t nq);
+/// rcy_put of 4 nq vectors + fused MX33 -> bf16 dequant of nq 132-B units in the free A/V2 slots (5.25 cyc/vec).
 extern "C" void rcy_deq_put(const float *s, const float *d, int32_t nq, const int8_t *xs, bf16 *xd);
-/// ACT_NONE: y = MX(s) (4 nq vectors in 10 cycles = 2.50 cyc/vec) and the same deq of xs to xd. kernel/asm/cvt_deq_put.s.
+/// ACT_NONE: y = MX33(s) (4 nq vectors in 10 cycles = 2.50 cyc/vec) + fused MX33 -> bf16 dequant.
 extern "C" void cvt_deq_put(const float *s, const float *d, int32_t nq, const int8_t *xs, bf16 *xd);
 constexpr auto put_deq = ACT == ACT_SILU ? rcy_deq_put : cvt_deq_put;
-static_assert(W_MIN / 128 >= 2, "rcy_put / rcy_deq_put / cvt_deq_put: lc = nq - 1");
+static_assert(W_MIN >= 512 && W_MIN % 128 == 0, "deq_mx33_row / rcy_put / rcy_deq_put / cvt_deq_put: nq >= 4");
 static_assert(XB % 4 == 0 && (STATE_ROWS + 1) % 4 == 0, "step4: the xb rows of x rows t + 4 .. t + 7 never wrap");
 
-/// y = MX(s), n vectors, on the output stream (ACT_NONE).
+/// y = MX33(s), n vectors, on the output stream (ACT_NONE).
 __attribute__((noinline)) static void pass_cvt_mx(const float *restrict s, int n) {
 #pragma clang loop min_iteration_count(W_MIN / VEC)
   for (int i = 0; i < n; i++) {
@@ -124,51 +120,10 @@ __attribute__((noinline)) static void pass_cvt_mx(const float *restrict s, int n
   }
 }
 
-/// The identity MX matrix (B of the MMAC), as rms_gated_mxint8: column c has m = 64 at k = c, E = 127 in its own
-/// block (c / 32). Unit j (132 B): columns 2j, 2j + 1. The bytes are built one time (build != 0).
-__attribute__((noinline)) void load_identity(int8_t *restrict id) {
-  for (int i = 0; i < ID_BYTES / 4; ++i)
-    ((int32_t *)id)[i] = 0;
-  for (int c = 0; c < 64; ++c) {
-    int8_t *col = id + (c / 2) * 132 + (c % 2) * 66 + (c / 32) * 33;
-    col[0] = 127;
-    col[1 + c % 32] = 64;
-  }
-  fifo_state_t f;
-  for (unsigned j = 0; j < 32; j++) {
-    v128mxint8_ebs32_unaligned *restrict pB = (v128mxint8_ebs32_unaligned *)(id + j * 132);
-    fifo_ld_reset(pB, f);
-    fifo_ld_pop_1d_byte_staging(pB, f, 0, j);
-  }
-  staging_to_matrix_m64x64mxint8();
-}
-
-/// 64 MX values as bf16 (the identity MMAC; an int8 times 2^E is exact in bf16).
-static inline aie::vector<bf16, 64> dequant(v64mxint8_ebs8 a) {
-  aie::accum<accfloat, 64> yf(mac_conf(a, v64accfloat{}, 1));
-  return yf.to_vector<bf16>();
-}
-
-/// The bf16 row y of the MX36 row x (n units of 128 channels = 144 B each).
-__attribute__((noinline)) void deq_row(bf16 *restrict y, const int8_t *restrict x, int n) {
-  // A FIFO reset for each unit (as rms_gated_mxint8): one FIFO over a whole row gave wrong values on HW.
-#pragma clang loop min_iteration_count(W_MIN / 128)
-  for (int u = 0; u < n; u++) {
-    v128mxint8_ebs8_unaligned *restrict pA = (v128mxint8_ebs8_unaligned *)(x + u * 144);
-    fifo_state_t f;
-    addr_t cnt = 0;
-    fifo_ld_reset(pA, f);
-    const v128mxint8_ebs8 a = fifo_ld_pop_2d_byte(pA, f, 0, 0, cnt, 0);
-    aie::store_v(y, dequant(extract_v64mxint8_ebs8(a, 0)));
-    aie::store_v(y + 64, dequant(extract_v64mxint8_ebs8(a, 1)));
-    y += 128;
-  }
-}
-
 /// n 32-bit words from p (4 B aligned) on the output stream.
 __attribute__((noinline)) static void put_words(const int32_t *p, int n) {
   int i = 0;
-  for (; i + 64 <= n; i += 64) { // 4 loads ahead of 4 puts: the load latency does not set the trip
+  for (; i + 64 <= n; i += 64) {
     const v16int32 a = aie::load_unaligned_v<16>(p + i), b = aie::load_unaligned_v<16>(p + i + 16);
     const v16int32 c = aie::load_unaligned_v<16>(p + i + 32), d = aie::load_unaligned_v<16>(p + i + 48);
     put_ms(a, 0), put_ms(b, 0), put_ms(c, 0), put_ms(d, 0);
@@ -188,7 +143,7 @@ struct Locks {
   unsigned x_prod, x_cons, h_prod, h_cons;
 };
 
-/// The buffers of a core: the x ring (MX36), the bf16 rows xb and the fp32 rows of 2 rows.
+/// The buffers of a core: the x ring (MX33), the bf16 rows xb, and fp32 rows s, d.
 struct Rows {
   int8_t *ring;
   bf16 *xb;
@@ -196,7 +151,7 @@ struct Rows {
   int32_t *pp;
   const Locks &lk;
   int W;
-  int xs; // bytes of a x ring slot (W / 128 units of 144 B)
+  int xs; // bytes of a contiguous x ring slot (W / 32 * 33 = 132 * W / 128)
 
   /// Input row i of this launch (0 is the first state row) in xb. Rows back to back; + 1: the 4 deq rows of step4 never wrap.
   bf16 *x(int i) const { return xb + (unsigned)(i + 1) % XB * W; }
@@ -205,15 +160,20 @@ struct Rows {
   const int8_t *slot(int t) const { return ring + (unsigned)(pp[PP_IDX_RING] + t) % RING * xs; }
 };
 
-/// The x row t of this launch into xb (C path: rows 0 and 1 of a launch).
-void take_row(const Rows &rows, int t) {
-  acquire_greater_equal(rows.ring, rows.lk.x_cons, 1);
-  deq_row(rows.x(t + STATE_ROWS), rows.slot(t), rows.W / 128);
-  release(rows.ring, rows.lk.x_prod, 1);
+/// Dequantize k MX33 rows starting at x row t0 into xb (contiguous across non-wrapping ring slots).
+static inline void take_rows(const Rows &rows, int t0, int k) {
+  const int nq = rows.W / 128;
+  const int r = (int)((unsigned)(rows.pp[PP_IDX_RING] + t0) % RING);
+  const int k1 = RING - r < k ? RING - r : k;
+  acquire_greater_equal(rows.ring, rows.lk.x_cons, k);
+  deq_mx33_row(rows.x(t0 + STATE_ROWS), rows.ring + r * rows.xs, k1 * nq);
+  if (k > k1)
+    deq_mx33_row(rows.x(t0 + k1 + STATE_ROWS), rows.ring, (k - k1) * nq);
+  release(rows.ring, rows.lk.x_prod, k);
 }
 
-/// A step of the row loop at t = 4 j (mod XB): the cv_conv2 arguments of rows t, t + 1 and rows t + 2, t + 3, the
-/// ring slot and the xb row of x row t + 4, and n1 = the x rows from t + 4 before the ring wraps to slot 0.
+/// A step of the row loop at t = 4 j (mod XB): the cv_conv2 arguments of rows t, t + 1 and rows t + 2, t + 3,
+/// the ring slot and xb row of x row t + 4, and n1 = the x rows from t + 4 before the ring wraps to slot 0.
 struct Step {
   ConvArgs a[2];
   const int8_t *xs;
@@ -263,15 +223,11 @@ __attribute__((noinline)) void copy_row(bf16 *restrict y, const bf16 *restrict x
   }
 }
 
-/// One launch. w is [W / VEC][TAPS][VEC] (the stream order), st [STATE_ROWS][W].
+/// One launch. w is [W / VEC][TAPS][VEC] (transposed by MemTile DMA), st [STATE_ROWS][W].
 void conv_launch(const Rows &rows, const bf16 *restrict w, bf16 *restrict st, int8_t *ident,
                  const int32_t *rtp) {
   const Locks &lk = rows.lk;
-  // The work that needs no input first: it hides in the wait for w and st.
-  if (rows.pp[PP_IDX_ID] == 0) {
-    load_identity(ident);
-    rows.pp[PP_IDX_ID] = 1;
-  }
+  // Overlap step table + identity matrix staging with the header DMA wait.
   Step steps[XB / 4];
   for (int j = 0; j < XB / 4; j++) {
     const int t = 4 * j, r = (unsigned)(rows.pp[PP_IDX_RING] + t + 4) % RING;
@@ -280,18 +236,25 @@ void conv_launch(const Rows &rows, const bf16 *restrict w, bf16 *restrict st, in
                   rows.x(t + 5), rows.x(t + 6)}},
                 rows.slot(t + 4), rows.x(t + 4 + STATE_ROWS), RING - r < 4 ? RING - r : 4};
   }
-  acquire_greater_equal(lk.h_cons, 2); // w and st (one lock for 2 buffers: the id form)
+  if (rows.pp[PP_IDX_ID] == 0) {
+    aie4_common::mx_make_identity(ident, 127);
+    rows.pp[PP_IDX_ID] = 1;
+  }
+  aie4_common::mx_stage_identity(ident);
+  acquire_greater_equal(lk.h_cons, 2); // w and st
   const int L = rtp[RTP_IDX_ROW_COUNT], V = rtp[RTP_IDX_VALID];
   for (int j = 0; j < STATE_ROWS; j++)
     copy_row(rows.x(j), st + j * rows.W, rows.W / VEC);
 
-  // x row t + 4 goes into xb in the output loop of rows t .. t + 3 (step4); rows 0 .. 3 here.
-  for (int t = 0; t < 4 && t < L; t++)
-    take_row(rows, t);
+  // x rows 0 .. min(4, L) - 1 into xb before the main loop.
+  const int init_k = L < 4 ? L : 4;
+  if (init_k > 0)
+    take_rows(rows, 0, init_k);
   const int t_save = V < L && V > 4 ? ((V - 1) / 4 - 1) * 4 : -1;
   if (V < L && V <= 4)
     for (int j = 0; j < STATE_ROWS; j++)
       copy_row(st + j * rows.W, rows.x(V + j), rows.W / VEC);
+
   int t = 0;
   unsigned j = 0;
   for (; t + 7 < L; t += 4, j = (j + 1) % (XB / 4)) {
@@ -308,7 +271,7 @@ void conv_launch(const Rows &rows, const bf16 *restrict w, bf16 *restrict st, in
         copy_row(st + r * rows.W, rows.x(V + r), rows.W / VEC);
   }
 
-  // The last STATE_ROWS rows of xb (or st when V < L) go out as the state of the next launch.
+  // The last STATE_ROWS rows of xb (or st when V < L) go out on MS0 as 2 overlapping U-word pieces per tap row.
   const int unit = rows.W / VEC * MX_BLOCK_BYTES / 4, half = rows.W / 2;
   for (int j = 0; j < STATE_ROWS; j++) {
     const int32_t *p = (const int32_t *)(V < L ? st + j * rows.W : rows.x(L + j));
@@ -338,7 +301,7 @@ extern "C" void conv1d_core(int8_t *ring, bfloat16 *xb, bfloat16 *w, bfloat16 *s
                             int32_t h_prod, int32_t h_cons) {
   aie::set_rounding(aie::rounding_mode::conv_even);
   const conv1d_mxint8::Locks lk{(unsigned)x_prod, (unsigned)x_cons, (unsigned)h_prod, (unsigned)h_cons};
-  const conv1d_mxint8::Rows rows{ring, xb, s, d, pp, lk, W, W / 128 * 144};
+  const conv1d_mxint8::Rows rows{ring, xb, s, d, pp, lk, W, W / 32 * 33};
   trace_sync0();
   conv1d_mxint8::conv_launch(rows, w, st, ident, rtp);
   trace_sync1();

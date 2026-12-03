@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 // Tests rms_add_mxint8 across all [io] combinations:
-//   - r = "bf16" or r = "mx36" (bit-exact h = bf16(fp32(x) + fp32(dequant_mx36(r))), cos == 1.0)
+//   - r = "bf16" or r = "mx33" (bit-exact h = bf16(fp32(x) + fp32(dequant_mx33(r))), cos == 1.0)
 //   - out_h = "bf16" or out_h = "none" (verifies zero writes past y)
 //   - Both 5-arg yh Bind (compatible with --save/--cmp) and 6-arg separate (y, h) Binds
 //     with compact y [L * Y_ROW_BYTES], 0xa5 canary gap, and separate h [L * D] bf16.
@@ -72,8 +72,8 @@ static void reference(const uint16_t *x, const uint8_t *r_raw, const uint16_t *w
   std::vector<uint8_t> E(D / 32);
   for (int t = 0; t < L; ++t) {
     const size_t at = (size_t)t * D;
-    if constexpr (rms_add_mxint8::FMT_R == rms_add_mxint8::FMT_MX36) {
-      mxint8_ref::unpack36(r_raw + (size_t)t * R_ROW_BYTES, D, m.data(), E.data());
+    if constexpr (rms_add_mxint8::FMT_R == rms_add_mxint8::FMT_MX33) {
+      mxint8_ref::unpack33(r_raw + (size_t)t * R_ROW_BYTES, D, m.data(), E.data());
       mxint8_ref::dequantize(m.data(), E.data(), D, rf.data());
     } else {
       const uint16_t *rb = reinterpret_cast<const uint16_t *>(r_raw) + at;
@@ -92,12 +92,12 @@ static void reference(const uint16_t *x, const uint8_t *r_raw, const uint16_t *w
       y32[at + i] = p * s32;
     }
     mxint8_ref::quantize(yf.data(), D, m.data(), E.data());
-    mxint8_ref::pack36(m.data(), E.data(), D, y + (size_t)t * Y_ROW_BYTES);
+    mxint8_ref::pack33(m.data(), E.data(), D, y + (size_t)t * Y_ROW_BYTES);
   }
 }
 
 struct Error {
-  size_t h_bad = 0, y_bad = 0, e_bad = 0;
+  size_t h_bad = 0, y_bad = 0;
   bool ok = false;
 };
 
@@ -150,14 +150,14 @@ int main(int argc, char **argv) {
   auto fill_inputs = [&](uint8_t *ab, size_t x_at, size_t r_at, size_t w_at, int L) {
     uint16_t *ax = reinterpret_cast<uint16_t *>(ab + x_at);
     uint16_t *aw = reinterpret_cast<uint16_t *>(ab + w_at);
-    if constexpr (rms_add_mxint8::FMT_R == rms_add_mxint8::FMT_MX36) {
+    if constexpr (rms_add_mxint8::FMT_R == rms_add_mxint8::FMT_MX33) {
       std::vector<float> r_row(D);
       for (int t = 0; t < L; ++t) {
         for (int i = 0; i < D; ++i) {
           ax[(size_t)t * D + i] = bf16(x_scale[t % 5] * nd(gen));
           r_row[i] = f32(bf16(r_scale[t % 5] * nd(gen)));
         }
-        mxint8_ref::round_mx36(r_row.data(), D, ab + r_at + (size_t)t * R_ROW_BYTES, nullptr);
+        mxint8_ref::round_mx33(r_row.data(), D, ab + r_at + (size_t)t * R_ROW_BYTES, nullptr);
       }
     } else {
       uint16_t *ar = reinterpret_cast<uint16_t *>(ab + r_at);
@@ -264,13 +264,11 @@ int main(int argc, char **argv) {
       h_ok = !e.h_bad;
     }
     for (size_t i = 0; i < y_ref.size(); ++i) e.y_bad += y[i] != y_ref[i];
-    for (size_t u = 0; u < y_ref.size() / 36; ++u)
-      e.e_bad += y[36 * u] != y[36 * u + 9] || y[36 * u] != y[36 * u + 18] || y[36 * u] != y[36 * u + 27];
     std::vector<int8_t> m(D);
     std::vector<uint8_t> E(D / 32);
     std::vector<float> yg(n);
     for (int t = 0; t < L; ++t) {
-      mxint8_ref::unpack36(y + (size_t)t * Y_ROW_BYTES, D, m.data(), E.data());
+      mxint8_ref::unpack33(y + (size_t)t * Y_ROW_BYTES, D, m.data(), E.data());
       mxint8_ref::dequantize(m.data(), E.data(), D, yg.data() + (size_t)t * D);
     }
     const std::string yname = std::format("L {:5d} {:4s} y", L, when);
@@ -278,7 +276,7 @@ int main(int argc, char **argv) {
       const auto sc = mxint8_ref::score(y32_ref.data(), yg.data(), n);
       return sc.nonfinite == 0 && sc.cos >= mxint8_ref::COS_MX && sc.rel_l2 <= mxint8_ref::L2_MX;
     }();
-    e.ok = h_ok && y_ok && !e.e_bad;
+    e.ok = h_ok && y_ok;
     return e;
   };
   auto check = [&](Case &c, const char *when) {
@@ -313,8 +311,8 @@ int main(int argc, char **argv) {
     fails += !ok;
     const double row_bytes = 2.0 * D + R_ROW_BYTES + Y_ROW_BYTES + (rms_add_mxint8::WRITE_H ? 2.0 * D : 0.0);
     const double bytes = (size_t)c.L * row_bytes;
-    std::printf("L %5d  %s  h/guard off %zu, unequal E %zu, y bytes off the kernel model %zu (cold %zu, %zu, %zu)\n",
-                c.L, ok ? "PASS" : "FAIL", warm.h_bad, warm.e_bad, warm.y_bad, cold.h_bad, cold.e_bad, cold.y_bad);
+    std::printf("L %5d  %s  h/guard off %zu, y bytes off the kernel model %zu (cold %zu, %zu)\n",
+                c.L, ok ? "PASS" : "FAIL", warm.h_bad, warm.y_bad, cold.h_bad, cold.y_bad);
     std::printf("        %8.1f us/call (median of %d, %.1f..%.1f; %s)  %6.1f GB/s\n", us, iters, t.front(), t.back(),
                 rerun ? "1 cold + reruns" : "no rerun", bytes / us / 1e3);
     const uint8_t *got = c.arena.map<uint8_t *>() + c.out_at;

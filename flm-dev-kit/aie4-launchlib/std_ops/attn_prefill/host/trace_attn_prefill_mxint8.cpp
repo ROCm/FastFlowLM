@@ -5,7 +5,7 @@
 //
 // Runs the ELF of the trace build (aiecc, the design's own runtime sequence; one call of TRACE_L tokens at
 // TRACE_POS, static lengths) with plain XRT. The inputs are those of test_attn_prefill_mx.cpp: MXINT8 K / V caches,
-// MX36 q, an MX36 gate (rows of Q_HEADS x HEAD_DIM). The CPU check is on a few tokens. The trace goes to trace.bin.
+// MX33 q, an MX33 gate (rows of Q_HEADS x HEAD_DIM). The CPU check is on a few tokens. The trace goes to trace.bin.
 // The buffers are hdr, q, gate, k, v, scratch, out; with no HAS_GATE: hdr, q, k, v, scratch, out
 // (trace_nogate.toml has buffer_index 6).
 //
@@ -41,7 +41,7 @@ int main(int argc, char **argv) {
   constexpr int TIMEOUT_MS = 20000;
   constexpr int QH = apr::Q_HEADS, KVH = apr::KV_HEADS, HD = apr::HEAD_DIM, QD = QH * HD, NB = HD / 32;
   constexpr int MXB = apr::MX_ROW_BYTES;
-  constexpr size_t QMB = (size_t)QD / 32 * 36;  // bytes of a q (or out) row: MX36 units
+  constexpr size_t QMB = (size_t)QD / 32 * 33;  // bytes of a q (or out) row: MX33 units
   constexpr bool HAS_GATE = apr::HAS_GATE;
   const int kv_rows = apr::TRACE_KV_ROWS, pos = apr::TRACE_POS, L = apr::TRACE_L, blocks = apr::TRACE_BLOCKS;
   const int L8 = (L + apr::TOKENS - 1) / apr::TOKENS * apr::TOKENS, rows = pos + L;
@@ -69,16 +69,16 @@ int main(int argc, char **argv) {
   std::mt19937 gen(7);
   std::normal_distribution<float> nd(0, 1);
   std::vector<float> qf((size_t)L8 * QD), gf((size_t)L8 * QD), kf((size_t)KVH * kv_rows * HD), vf(kf.size());
-  for (int t = 0; t < L8; ++t) {  // MX36 q; qf: the values that it holds
+  for (int t = 0; t < L8; ++t) {  // MX33 q; qf: the values that it holds
     std::vector<float> x(QD);
     for (float &a : x) a = nd(gen);
-    mxint8_ref::round_mx36(x.data(), QD, bo[1].map<uint8_t *>() + t * QMB, qf.data() + (size_t)t * QD);
+    mxint8_ref::round_mx33(x.data(), QD, bo[1].map<uint8_t *>() + t * QMB, qf.data() + (size_t)t * QD);
   }
   if (HAS_GATE) {
     std::vector<float> x(QD);
     for (int t = 0; t < L8; ++t) {
       for (float &a : x) a = nd(gen);
-      mxint8_ref::round_mx36(x.data(), QD, bo[2].map<uint8_t *>() + t * QMB, gf.data() + (size_t)t * QD);
+      mxint8_ref::round_mx33(x.data(), QD, bo[2].map<uint8_t *>() + t * QMB, gf.data() + (size_t)t * QD);
     }
   }
   for (int pass = 0; pass < 2; ++pass) {  // MXINT8 caches; the rows past the chunk: E = 255 (must be masked)
@@ -128,7 +128,7 @@ int main(int argc, char **argv) {
   std::vector<uint8_t> E(QD / 32);
   std::vector<float> outf(QD);
   for (int t : toks) {
-    mxint8_ref::unpack36(bo[OUT].map<uint8_t *>() + t * QMB, QD, m.data(), E.data());
+    mxint8_ref::unpack33(bo[OUT].map<uint8_t *>() + t * QMB, QD, m.data(), E.data());
     mxint8_ref::dequantize(m.data(), E.data(), QD, outf.data());
     for (int h = 0; h < QH; ++h) {
       const int g = h / (QH / KVH), n = pos + t + 1;

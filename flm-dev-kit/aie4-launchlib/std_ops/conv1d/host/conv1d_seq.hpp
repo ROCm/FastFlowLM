@@ -54,20 +54,17 @@ inline void sequence(npu_utils::npu_sequence &seq, int L, Bind x, Bind w, Bind s
     }
   for (int c = 0; c < COLS; ++c) {
     const uint32_t W = (uint32_t)COL_WIDTH[c];
-    for (int k = 0; k < CORES; ++k) {
-      const uint32_t bd = SHIM_BD_BANK * (k / 2) + SHIM_BDS_MM2S * (k % 2),
-                     at = (uint32_t)(COL_BASE[c] + k * COL_WIDTH[c]);
-      const npu_utils::shim_channel ch{c, dma_dir::mm2s, SHIM_MM2S_CORE0 + k};
-      batch.copy(ch, bd + SHIM_BD_W, Dtype::bf16, w, at, {1, W / VEC, TAPS, VEC}, {0, VEC, D, 1});
-      batch.copy(ch, bd + SHIM_BD_STATE_IN, Dtype::bf16, state_in, at, {1, 1, STATE_ROWS, W}, {0, 0, D, 1});
-      batch.copy(ch, bd + SHIM_BD_X, Dtype::bf16, x, at, {n, 1, 1, W}, {D, 0, 0, 1});
-    }
     const uint32_t at = (uint32_t)COL_BASE[c];
-    const npu_utils::shim_channel ch{c, dma_dir::s2mm, SHIM_S2MM_Y};
-    batch.copy(ch, SHIM_BD_Y, Dtype::bf16, y, at, {n, 1, 1, CORES * W}, {D, 0, 0, 1});
-    batch.copy(ch, SHIM_BD_STATE_OUT, Dtype::bf16, state_out, at, {1, 1, STATE_ROWS, CORES * W}, {0, 0, D, 1}, true);
-    batch.emit();
+    const npu_utils::shim_channel ch_in{c, dma_dir::mm2s, SHIM_MM2S_X};
+    batch.copy(ch_in, SHIM_BD_W, Dtype::bf16, w, at, {1, 1, TAPS, CORES * W}, {0, 0, D, 1});
+    batch.copy(ch_in, SHIM_BD_STATE_IN, Dtype::bf16, state_in, at, {1, 1, STATE_ROWS, CORES * W}, {0, 0, D, 1});
+    batch.copy(ch_in, SHIM_BD_X, Dtype::bf16, x, at, {n, 1, 1, CORES * W}, {D, 0, 0, 1});
+    const npu_utils::shim_channel ch_out{c, dma_dir::s2mm, SHIM_S2MM_Y};
+    batch.copy(ch_out, SHIM_BD_Y, Dtype::bf16, y, at, {n, 1, 1, CORES * W}, {D, 0, 0, 1});
+    batch.copy(ch_out, SHIM_BD_STATE_OUT, Dtype::bf16, state_out, at, {1, 1, STATE_ROWS, CORES * W}, {0, 0, D, 1},
+               true);
   }
+  batch.emit();
   for (int c = 0; c < COLS; ++c)
     seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_S2MM_Y});
 }

@@ -53,26 +53,21 @@ inline void sequence(npu_utils::npu_sequence &seq, int L, Bind x, Bind w, Bind s
       batch.write(seq.buffer_addr(rtp_name, RTP_IDX_VALID), (uint32_t)v);
     }
   for (int c = 0; c < COLS; ++c) {
-    const uint32_t W = (uint32_t)COL_WIDTH[c];
-    for (int k = 0; k < CORES; ++k) {
-      const uint32_t bd = SHIM_BD_BANK * (k / 2) + SHIM_BDS_MM2S * (k % 2),
-                     at = (uint32_t)(COL_BASE[c] + k * COL_WIDTH[c]);
-      const npu_utils::shim_channel ch{c, dma_dir::mm2s, SHIM_MM2S_CORE0 + k};
-      batch.copy(ch, bd + SHIM_BD_W, Dtype::bf16, w, at, {1, W / VEC, TAPS, VEC}, {0, VEC, D, 1}, false, true,
-                 PKT_HDR[k]);
-      batch.copy(ch, bd + SHIM_BD_STATE_IN, Dtype::bf16, state_in, at, {1, 1, STATE_ROWS, W}, {0, 0, D, 1}, false,
-                 true, PKT_HDR[k]);
-      batch.copy(ch, bd + SHIM_BD_X, Dtype::word, x, at / 32 * X_UNIT_BYTES / 4, {n, 1, 1, W / 32 * X_UNIT_BYTES / 4},
-                 {X_ROW_BYTES / 4, 0, 0, 1}, false, true, PKT_X[k]);
-    }
-    const uint32_t U = (uint32_t)COL_Y_WORDS[c];
-    const npu_utils::shim_channel ch{c, dma_dir::s2mm, SHIM_S2MM_Y};
-    batch.copy(ch, SHIM_BD_Y, Dtype::word, y, (uint32_t)COL_BASE[c] / 32 * MX_BLOCK_BYTES / 4, {n, 1, 1, CORES * U},
+    const uint32_t W = (uint32_t)COL_WIDTH[c], U = (uint32_t)COL_Y_WORDS[c];
+    const uint32_t at = (uint32_t)COL_BASE[c];
+    const npu_utils::shim_channel ch_hdr{c, dma_dir::mm2s, SHIM_MM2S_HDR};
+    batch.copy(ch_hdr, SHIM_BD_W, Dtype::bf16, w, at, {1, CORES, TAPS, W}, {0, W, D, 1});
+    batch.copy(ch_hdr, SHIM_BD_STATE_IN, Dtype::bf16, state_in, at, {1, CORES, STATE_ROWS, W}, {0, W, D, 1});
+    const npu_utils::shim_channel ch_x{c, dma_dir::mm2s, SHIM_MM2S_X};
+    batch.copy(ch_x, SHIM_BD_X, Dtype::word, x, at / 32 * MX_BLOCK_BYTES / 4, {n, 1, 1, CORES * U},
+               {X_ROW_BYTES / 4, 0, 0, 1});
+    const npu_utils::shim_channel ch_y{c, dma_dir::s2mm, SHIM_S2MM_Y};
+    batch.copy(ch_y, SHIM_BD_Y, Dtype::word, y, at / 32 * MX_BLOCK_BYTES / 4, {n, 1, 1, CORES * U},
                {Y_ROW_BYTES / 4, 0, 0, 1});
-    batch.copy(ch, SHIM_BD_STATE_OUT, Dtype::word, state_out, (uint32_t)COL_BASE[c] / 2, {STATE_ROWS, 2, CORES, U},
+    batch.copy(ch_y, SHIM_BD_STATE_OUT, Dtype::word, state_out, at / 2, {STATE_ROWS, 2, CORES, U},
                {D / 2, W / 2 - U, W / 2, 1}, true);
-    batch.emit();
   }
+  batch.emit();
   for (int c = 0; c < COLS; ++c)
     seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_S2MM_Y});
 }

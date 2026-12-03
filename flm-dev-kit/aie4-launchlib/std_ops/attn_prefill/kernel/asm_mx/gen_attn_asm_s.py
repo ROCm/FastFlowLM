@@ -81,6 +81,12 @@ class Sched:
 
 
 def wrap_fn(name, lines):
+    aligned = []
+    for ln in lines:
+        if re.match(r"^\.L\w+:$", ln.strip()):
+            if not aligned or aligned[-1].strip() != ".p2align\t5":
+                aligned.append("\t.p2align\t5")
+        aligned.append(ln)
     out = [
         f"\t.section\t.text.{name},\"ax\",@progbits",
         f"\t.globl\t{name}",
@@ -88,7 +94,7 @@ def wrap_fn(name, lines):
         f"\t.type\t{name},@function",
         f"{name}:",
     ]
-    out += lines
+    out += aligned
     out += [
         f".L{name}_end:",
         f"\t.size\t{name}, .L{name}_end-{name}",
@@ -109,68 +115,88 @@ def half(r, h):
 
 
 def gen_qk_mx64():
-    """qk_mx64(const int8_t *q /*p0*/, const int8_t *kv0 /*p1*/, const int8_t *kv1 /*p2*/)"""
+    """qk_mx64(const int8_t *q /*p0*/, const int8_t *kv0 /*p1*/, const int8_t *kv1 /*p2*/)
+    Computes full 64x256x64 MX33 QK^T scores into dma0..31 / dmb0..31.
+    q at p0 is [step=0..3][row=0..63][66 B] (4 x 4224 B, 128-B aligned).
+    Pre-stages q0 before the 2-trip loop, and stages q1, q2, q3 (plus harmless in-bounds q0) overlapped with MMACs!
+    """
     LA, D, ZP, E, ZN = 6, 7, 6, 2, 2
-    use_i0_inc = legal("vldb.pop.ebs8\tmxi_za[i0++], [p0, lf0, r24]")
+    pre_lines = [
+        "\tmovs\ti0, #0",
+        "\tvldb.fill\t[p0, lf0, r24]",
+        "\tnop",
+        "\tnop",
+        ".Lqk_pre:",
+        "\tvldb.pop\tmxi_za[i0++], [p0, lf0, r24] ;\tadd\tr22, r22, #-1",
+        "\tvldb.pop\tmxi_za[i0++], [p0, lf0, r24]",
+        "\tvldb.pop\tmxi_za[i0++], [p0, lf0, r24]",
+        "\tvldb.pop\tmxi_za[i0++], [p0, lf0, r24]",
+        "\tvldb.pop\tmxi_za[i0++], [p0, lf0, r24] ;\tjnz\tr22, #.Lqk_pre",
+        "\tvldb.pop\tmxi_za[i0++], [p0, lf0, r24]",
+        "\tvldb.pop\tmxi_za[i0++], [p0, lf0, r24]",
+        "\tvldb.pop\tmxi_za[i0++], [p0, lf0, r24]",
+        "\tnop",
+        "\tnop",
+        "\tnop",
+        "\tnop",
+        "\tnop",
+    ]
+
     sc = Sched("qk_mx64")
+    sc.put(0, "m", "vmov\tmxi_zb, mxi_za")
     sc.put(0, "s", "movs\tp5, p1")
     sc.put(0, "a", "mova\tr25, #0")
-    tb = 1
+
+    ti0 = sc.first_ok(1, "s", "movs\ti0, #0")
+    tb = sc.first_ok(max(ZN, 2), "b", "vldb.fill\t[p0, lf0, r24]")
+    for j in range(32):
+        tb = sc.first_ok(max(tb + 1, ti0 + 3), "b", "vldb.pop\tmxi_za[i0++], [p0, lf0, r24]")
+    tb0_end = tb
+    tp0_set = sc.first_ok(tb0_end + 4, "s", "movs\tp0, p4")
+    sc.first_ok(tp0_set + 1, "s", "movs\tp4, p3")
+
     ta = 1
-    fb = 0
+    fa = 0
     last_mm = -99
     last_read = {0: -99, 1: -99}
-    V = {}
+    for k in range(64):
+        while fa < -(-(k + 1) // 32):
+            ta = sc.first_ok(ta + 1, "a", "vlda.fill\t[p1, lf1, r25]")
+            fa += 1
+        reg = k % 2
+        tp = sc.first_ok(max(ta + 1, last_read[reg] - 3), "a", f"vlda.pop\tmxi_y{reg}, [p1, lf1, r25]")
+        ta = tp
+        tm = sc.first_ok(max(tp + LA, D, last_mm + 1), "v2", f"mmac.f\t{acc(k)}, {acc(k)}, mxi_x{2 * reg}, mxi_zb, r8")
+        last_mm = tm
+        last_read[reg] = tm
+    last_mm0 = last_mm
+    sc.first_ok(last_mm0 + 4, "x", "movx\tr8, #776")
 
-    for u in range(2):
-        if use_i0_inc:
-            ti0 = sc.first_ok(max(tb - 2, V.get(u - 1, -99) + ZN - 3, 1), "s", "movs\ti0, #0")
-        for j in range(32):
-            n = u * 32 + j
-            while fb < -(-(n + 1) // 8):
-                tb = sc.first_ok(tb + 1, "b", "vldb.fill\t[p0, lf0, r24]")
-                fb += 1
-            if use_i0_inc:
-                tb = sc.first_ok(max(tb + 1, V.get(u - 1, -99) + ZN, ti0 + 3), "b",
-                                 "vldb.pop.ebs8\tmxi_za[i0++], [p0, lf0, r24]")
-            else:
-                t = max(tb + 1, V.get(u - 1, -99) + ZN, 4)
-                while not sc.can_put(t - 3, "s", f"movs\ti{j % 4}, #{j}") or not sc.can_put(
-                    t, "b", f"vldb.pop.ebs8\tmxi_za[i{j % 4}], [p0, lf0, r24]"
-                ):
-                    t += 1
-                sc.put(t - 3, "s", f"movs\ti{j % 4}, #{j}")
-                sc.put(t, "b", f"vldb.pop.ebs8\tmxi_za[i{j % 4}], [p0, lf0, r24]")
-                tb = t
-        v = sc.first_ok(max(tb + ZP, last_mm + E), "m", "vmov\tmxi_zb, mxi_za")
-        V[u] = v
+    v1 = sc.first_ok(max(tb0_end + ZP, last_mm0 + E), "m", "vmov\tmxi_zb, mxi_za")
 
-        if u == 1:
-            tset = sc.first_ok(ta + 4, "s", "movs\tp1, p5")
-            trst = sc.first_ok(tset + 3, "a", "mova\tr25, #0")
-            ta = trst
-        fa = 0
-        cfg = "r8" if u == 0 else "r9"
-        for k in range(64):
-            while fa < -(-(k + 1) // 32):
-                ta = sc.first_ok(ta + 1, "a", "vlda.fill\t[p1, lf1, r25]")
-                fa += 1
-            reg = k % 2
-            tp = sc.first_ok(max(ta + 1, last_read[reg] - 3), "a", f"vlda.pop\tmxi_y{reg}, [p1, lf1, r25]")
-            ta = tp
-            x_op = f"mxi_x{2 * reg + u}"
-            tm = sc.first_ok(
-                max(tp + LA, V[u] + D, last_mm + 1),
-                "v2",
-                f"mmac.f\t{acc(k)}, {acc(k)}, {x_op}, mxi_zb, {cfg}",
-            )
-            assert tm >= tp + LA and tm >= V[u] + D
-            last_mm = tm
-            last_read[reg] = tm
+    ti1 = sc.first_ok(max(v1 + ZN - 3, tp0_set + 4), "s", "movs\ti0, #0")
+    tb = sc.first_ok(max(v1 + ZN, tp0_set + 4), "b", "vldb.fill\t[p0, lf0, r24]")
+    for j in range(32):
+        tb = sc.first_ok(max(tb + 1, ti1 + 3), "b", "vldb.pop\tmxi_za[i0++], [p0, lf0, r24]")
+    tb1_end = tb
+
+    tset = sc.first_ok(ta + 4, "s", "movs\tp1, p5")
+    trst = sc.first_ok(tset + 3, "a", "mova\tr25, #0")
+    ta = max(trst, v1 + D - LA - 3)
+    fa = 0
+    for k in range(64):
+        while fa < -(-(k + 1) // 32):
+            ta = sc.first_ok(ta + 1, "a", "vlda.fill\t[p1, lf1, r25]")
+            fa += 1
+        reg = k % 2
+        tp = sc.first_ok(max(ta + 1, last_read[reg] - 3), "a", f"vlda.pop\tmxi_y{reg}, [p1, lf1, r25]")
+        ta = tp
+        tm = sc.first_ok(max(tp + LA, v1 + D, last_mm + 1), "v2", f"mmac.f\t{acc(k)}, {acc(k)}, mxi_x{2 * reg + 1}, mxi_zb, r9")
+        last_mm = tm
+        last_read[reg] = tm
 
     tp_next = sc.first_ok(ta + 4, "s", "movs\tp1, p2")
-    tr_next = sc.first_ok(last_mm + 1, "x", "movx\tr8, #776")
-    R = max(max(sc.ops) + 1, tp_next + 4, tr_next + 2, last_mm + 8)
+    R = max(max(sc.ops) + 1, tp_next + 4, tb1_end + ZP, last_mm + 8)
     while not sc.can_put(R - 10, "alu", "add\tr21, r21, #-1") or not sc.can_put(R - 6, "j", "jnz\tr21, #.Lqk_body"):
         R += 1
     sc.put(R - 10, "alu", "add\tr21, r21, #-1")
@@ -179,18 +205,25 @@ def gen_qk_mx64():
     lines = [
         "\tmov\tr26, r8",
         "\tmov\tr27, r9",
+        "\tmov\tr28, m2",
         "\tmovx\tr8, #777",
         "\tmovx\tr9, #776",
         "\tmovx\tcrintmmode, #2",
         "\tmovx\tr24, #0",
         "\tmovx\tr21, #2",
+        "\tmovx\tr22, #4",
+        "\tmovxm\tm2, #8448",
+        "\tmov\tp3, p0",
+        "\tmov\tp4, p0",
         "\tnop",
-        "\t.p2align\t5",
+        "\tnop",
+        "\tnop",
+        "\tpadds\t[p4], m2",
+        "\tnop",
+    ] + pre_lines + [
         ".Lqk_body:",
-    ]
-    lines += sc.render(0, R - 1)
-    lines += [
-        "\tnop",
+    ] + sc.render(0, R - 1) + [
+        "\tmov\tm2, r28",
         "\tret\tlr",
         "\tmov\tr8, r26",
         "\tmov\tr9, r27",
@@ -420,7 +453,6 @@ def gen_fv_pv64_m():
         "\tmovx\tr24, #0",
         "\tmovxm\tm2, #-8128",
         "\tnop",
-        "\t.p2align\t5",
         ".Lfv_body:",
     ]
     lines += sc.render(0, R - 1)
@@ -440,8 +472,7 @@ def gen_fv_pv64_m():
 
 def gen_deq_gate():
     """deq_mx_gate_asm(bfloat16 *o /*p0*/, const uint8_t *mx /*p1*/, const int8_t *eye /*p2*/)
-    Stages 64x64 MX33 eye into mxi_zb, then decodes 32 pairs (64 x 144 B pops) at mx -> 64x128 bf16 at o.
-    Uses per-pop FIFO reset (qnr_deq36_asm HW pattern) and zeroed dma0.
+    Stages 64x64 MX33 eye into mxi_zb, then decodes 64 contiguous 132-B MX33 pops at mx -> 8192 bf16 at o.
     """
     sp = Sched("deq_gate_pop8")
     for n in range(8):
@@ -450,66 +481,54 @@ def gen_deq_gate():
     sp.put(4, "j", "jnz\tr22, #.Ldg_eye")
 
     sc = Sched("deq_gate_pair")
-    sc.put(0, "x", "movx\tr24, #0")
-    sc.put(0, "m", "mov\tp0, p4")
-    sc.put(1, "b", "vldb.fill\t[p0, lf0, r24]")
-    sc.put(1, "a", "padda\t[p4], m4")
-    sc.put(1, "s", "movs\tdc0, dc1")
-    sc.put(2, "a", "vlda.pop.ebs8.2d\tmxi_y0, [p0, lf0, r24, d0]")
-    sc.put(2, "x", "movx\tr25, #0")
-    sc.put(2, "m", "mov\tp1, p4")
-    sc.put(3, "b", "vldb.fill\t[p1, lf1, r25]")
-    sc.put(3, "a", "padda\t[p4], m4")
-    sc.put(3, "s", "movs\tdc0, dc1")
-    sc.put(4, "a", "vlda.pop.ebs8.2d\tmxi_y1, [p1, lf1, r25, d0]")
-    sc.put(8, "v2", "mmac.f\tdma1, dma0, mxi_x0, mxi_zb, r8")
-    sc.put(9, "v2", "mmac.f\tdma2, dma0, mxi_x1, mxi_zb, r8")
-    sc.put(10, "v2", "mmac.f\tdma3, dma0, mxi_x2, mxi_zb, r8")
-    sc.put(11, "v2", "mmac.f\tdma4, dma0, mxi_x3, mxi_zb, r8")
-    sc.put(16, "s", "vst.conv.bf16.fp32\tdma1, [p3], #128")
-    sc.put(17, "s", "vst.conv.bf16.fp32\tdma2, [p3], #128")
-    sc.put(18, "s", "vst.conv.bf16.fp32\tdma3, [p3], #128")
-    sc.put(19, "s", "vst.conv.bf16.fp32\tdma4, [p3], #128")
-    R = 22
+    sc.put(0, "a", "vlda.pop\tmxi_y0, [p1, lf1, r25]")
+    sc.put(1, "a", "vlda.pop\tmxi_y1, [p1, lf1, r25]")
+    sc.put(6, "v2", "mmac.f\tdma1, dma0, mxi_x0, mxi_zb, r8")
+    sc.put(7, "v2", "mmac.f\tdma2, dma0, mxi_x1, mxi_zb, r8")
+    sc.put(8, "v2", "mmac.f\tdma3, dma0, mxi_x2, mxi_zb, r8")
+    sc.put(9, "v2", "mmac.f\tdma4, dma0, mxi_x3, mxi_zb, r8")
+    sc.put(14, "s", "vst.conv.bf16.fp32\tdma1, [p3], #128")
+    sc.put(15, "s", "vst.conv.bf16.fp32\tdma2, [p3], #128")
+    sc.put(16, "s", "vst.conv.bf16.fp32\tdma3, [p3], #128")
+    sc.put(17, "s", "vst.conv.bf16.fp32\tdma4, [p3], #128")
+    R = 20
     sc.put(R - 10, "alu", "add\tr21, r21, #-1")
     sc.put(R - 6, "j", "jnz\tr21, #.Ldg_loop")
 
     lines = [
         "\tmov\tr26, r8",
-        "\tmov\tr29, m4",
-        "\tmov\tr30, m0",
         "\tmov\tp3, p0",
-        "\tmov\tp4, p1",
         "\tmov\tp0, p2",
         "\tmova\tr8, #777",
         "\tmovx\tcrintmmode, #2",
         "\tmova\tr4, #0",
-        "\tmova\tm0, #0",
-        "\tmova\tm4, #144",
         "\tmovx\tr24, #0",
-        "\tmovx\tr21, #32",
+        "\tmova\tr25, #0",
         "\tmovx\tr22, #4",
         "\tmovs\ti0, #0",
         "\tvbcst.32\ty2, r4",
-        "\tmovs\tdn0, m0",
-        "\tmovs\tdj0, m0",
-        "\tmovs\tdn1, m0",
-        "\tmovs\tdj1, m0",
-        "\tmovs\tdc1, m0",
         "\tvldb.fill\t[p0, lf0, r24]",
+        "\tnop",
+        "\tnop",
+        "\tnop",
+        "\tnop",
         "\tvmov\tcmal0, y2",
         "\tvmov\tcmah0, y2",
-        "\t.p2align\t5",
         ".Ldg_eye:",
     ] + sp.render(0, 9) + [
         "\tnop", "\tnop", "\tnop", "\tnop", "\tnop", "\tnop",
         "\tvmov\tmxi_zb, mxi_za",
+        "\tmovx\tr22, #2",
         "\tnop", "\tnop", "\tnop", "\tnop", "\tnop", "\tnop",
-        "\t.p2align\t5",
+        ".Ldg_outer:",
+        "\tvlda.fill\t[p1, lf1, r25]",
+        "\tmovx\tr21, #16",
         ".Ldg_loop:",
     ] + sc.render(0, R - 1) + [
-        "\tmov\tm4, r29",
-        "\tmov\tm0, r30",
+        "\tadd\tr22, r22, #-1",
+        "\tnop", "\tnop", "\tnop",
+        "\tjnz\tr22, #.Ldg_outer",
+        "\tnop", "\tnop", "\tnop", "\tnop", "\tnop",
         "\tret\tlr",
         "\tmov\tr8, r26",
         "\tnop",
@@ -520,57 +539,67 @@ def gen_deq_gate():
     return wrap_fn("deq_mx_gate_asm", lines)
 
 
-def gen_quant_out():
-    """quant_out_asm(bfloat16 *P /*p0*/): 256 blocks of 32 bf16 -> MX36 in place (9 cycles / 8 blocks, compact bundles)."""
-    sc = Sched("quant_out_body")
-    for c in range(9):
-        if c == 0:
-            sc.put(c, "a", "vlda.conv.fp32.bf16\ty7, [p0], #64")
-        elif c >= 2 and c < 8:
-            sc.put(c, "a", f"vlda.conv.fp32.bf16\ty{c - 2}, [p0], #64")
-        elif c == 8:
-            sc.put(c, "a", "vlda.conv.fp32.bf16\ty6, [p0], #64")
-        if c < 8:
-            sc.put(c, "s", f"vst.push.288.conv.mxint8.fp32\ty{c}, r0, [p2, sf, r26]")
-    sc.put(0, "alu", "add\tr1, r1, #-1")
-    sc.put(4, "j", "jnz\tr1, #.Lqo_loop")
+def gen_put_out_mx33():
+    """put_out_mx33_asm(const bfloat16 *P /*p0*/): streams 256 blocks of 32 bf16 -> exact 33 B MX33 blocks on MS0
+    at II = 2.0 cycles/block (16 cycles / 8 blocks, compact bundles, 8448 B = 2112 int32 words total).
+    """
+    sc = Sched("put_out_mx33_body")
+    YS = ["y2", "y3", "y4", "y5"]
+    for i in range(8):
+        sc.put(2 * i, "a", f"vlda.conv.fp32.bf16\t{YS[(i + 3) % 4]}, [p0], #64")
+        sc.put(2 * i + 1, "s", f"vmov.conv.mxint8.fp32\tms, {YS[i % 4]}, r0")
+    sc.put(6, "alu", "add\tr1, r1, #-1")
+    sc.put(10, "j", "jnz\tr1, #.Lpo_loop")
 
     lines = [
-        "\tmov\tp2, p0",
         "\tmova\tr1, #31",
-        "\tmova\tr26, #0",
         "\tmova\tr0, #0",
         "\tmovx\tcrf2bconvebs, #2",
-    ]
-    for k in range(7):
-        lines.append(f"\tvlda.conv.fp32.bf16\ty{k}, [p0], #64")
-    lines += [
+        "\tvlda.conv.fp32.bf16\ty2, [p0], #64",
+        "\tnop",
+        "\tvlda.conv.fp32.bf16\ty3, [p0], #64",
+        "\tnop",
+        "\tvlda.conv.fp32.bf16\ty4, [p0], #64",
+        "\tnop",
         "\t.p2align\t5",
-        ".Lqo_loop:",
-    ] + sc.render(0, 9) + [
-        "\tvlda.conv.fp32.bf16\ty7, [p0], #64 ;\tvst.push.288.conv.mxint8.fp32\ty0, r0, [p2, sf, r26]",
-    ]
-    for e in range(1, 8):
-        lines.append(f"\tvst.push.288.conv.mxint8.fp32\ty{e}, r0, [p2, sf, r26]")
-    lines += [
-        "\tnop", "\tnop", "\tnop", "\tnop", "\tnop", "\tnop",
-        "\tvst.flush\t[p2, sf, r26]",
+        ".Lpo_loop:",
+    ] + sc.render(0, 15) + [
+        "\tvlda.conv.fp32.bf16\ty5, [p0], #64",
+        "\tvmov.conv.mxint8.fp32\tms, y2, r0",
+        "\tvlda.conv.fp32.bf16\ty2, [p0], #64",
+        "\tvmov.conv.mxint8.fp32\tms, y3, r0",
+        "\tvlda.conv.fp32.bf16\ty3, [p0], #64",
+        "\tvmov.conv.mxint8.fp32\tms, y4, r0",
+        "\tvlda.conv.fp32.bf16\ty4, [p0], #64",
+        "\tvmov.conv.mxint8.fp32\tms, y5, r0",
+        "\tvlda.conv.fp32.bf16\ty5, [p0], #64",
+        "\tvmov.conv.mxint8.fp32\tms, y2, r0",
         "\tret\tlr",
-        "\tnop", "\tnop", "\tnop", "\tnop", "\tnop",
+        "\tvmov.conv.mxint8.fp32\tms, y3, r0",
+        "\tnop",
+        "\tvmov.conv.mxint8.fp32\tms, y4, r0",
+        "\tnop",
+        "\tvmov.conv.mxint8.fp32\tms, y5, r0",
     ]
-    return wrap_fn("quant_out_asm", lines)
+    return wrap_fn("put_out_mx33_asm", lines)
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("-o", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "attn_asm_s.s"))
     a = ap.parse_args()
-    parts = [gen_qk_mx64(), gen_st_ld_ab(), gen_attn_exp(), gen_attn_tr(), gen_fv_pv64_m(), gen_deq_gate(), gen_quant_out()]
+    parts = [gen_qk_mx64(), gen_st_ld_ab(), gen_attn_exp(), gen_attn_tr(), gen_fv_pv64_m(), gen_deq_gate(), gen_put_out_mx33()]
     full_txt = "// Generated by gen_attn_asm_s.py. Do not edit.\n\t.text\n" + "".join(parts)
     tag = f"/tmp/ap_mx_s_full_{os.getpid()}.o"
     r = assemble(full_txt, tag)
     if r.returncode != 0:
         raise SystemExit(f"Assembly failed:\n{r.stderr[:4000]}")
+    syms_addr = subprocess.run([f"{PEANO}/llvm-nm", tag], check=True, capture_output=True, text=True).stdout
+    for line in syms_addr.splitlines():
+        cols = line.split()
+        if len(cols) == 3 and cols[2].startswith(".L") and not cols[2].endswith("_end"):
+            addr = int(cols[0], 16)
+            assert addr % 32 == 0, f"Misaligned branch target {cols[2]} at 0x{addr:x}"
     syms = subprocess.run([f"{PEANO}/llvm-nm", "-S", tag], check=True, capture_output=True, text=True).stdout
     total = 0
     for line in syms.splitlines():

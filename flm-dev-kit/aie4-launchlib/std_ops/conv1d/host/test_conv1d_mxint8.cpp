@@ -3,7 +3,7 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
-// Random x (MX36: fp32 values made MX by common/mxint8_ref.hpp round_mx36), w and state; conv1d_mxint8 on the NPU
+// Random x (MX33: fp32 values made MX by common/mxint8_ref.hpp round_mx33), w and state; conv1d_mxint8 on the NPU
 // (12 cores). The reference models the kernel bit for bit: x as its exact bf16 values, the fp32 steps of
 // kernel/conv1d_mxint8.cc in their order (fused mac, FTZ, the VEXP2 table host/exp2_t12.hpp, the 1 / d seed and the
 // cubic step), then the fp32 y through common/mxint8_ref.hpp quantize + pack33 (no bf16 step).
@@ -19,7 +19,7 @@
 //   test_conv1d_mxint8.exe --package DIR [--L 1,2,3,..,65536] [--calls N] [--runs R] [--rerun 0|1]
 //
 // Pass: y bytes bit-exact (every block), state bit-exact, guard rows (one row after y and state_out) untouched.
-// Quality (printed): the dequantized y against fp64 act(conv) of the MX36 x (cosine, rel L2), and against bf16(y).
+// Quality (printed): the dequantized y against fp64 act(conv) of the MX33 x (cosine, rel L2), and against bf16(y).
 // Layout (printed, if gdn_prefill_mxint8/build/gen has its params header): a y row is a qkv row of
 // gdn_prefill_mxint8 (QKV_ROW_WORDS), and the counts of blocks that its identity-MMAC dequant does not take exactly
 // (an exponent gap > 144 in a pair, or a denormal value): its test reference refuses those.
@@ -39,10 +39,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <random>
 #include <sstream>
+#include <vector>
 
 namespace cm = conv1d_mxint8;
 using mxint8_ref::f2u;
@@ -84,7 +87,7 @@ float act_core(float s) {
 
 float from_bf16(uint16_t b) { return u2f((uint32_t)b << 16); }
 
-/// The reference: the kernel's fp32 y of L rows (x: the bf16 values of the MX36 x), and the state (in place).
+/// The reference: the kernel's fp32 y of L rows (x: the bf16 values of the MX33 x), and the state (in place).
 void conv_ref(const uint16_t *x, const uint16_t *w, int L, uint16_t *state, float *y) {
   std::vector<uint16_t> xs((size_t)(L + STATE) * C);
   std::memcpy(xs.data(), state, (size_t)STATE * C * 2);
@@ -100,34 +103,26 @@ void conv_ref(const uint16_t *x, const uint16_t *w, int L, uint16_t *state, floa
   std::memcpy(state, xs.data() + (size_t)L * C, (size_t)STATE * C * 2);
 }
 
-/// fp32 y rows -> MXINT8 rows (Y_ROW_BYTES each).
+/// fp32 y rows -> MX33 rows (Y_ROW_BYTES = D / 32 * 33 each).
 void quantize_rows(const float *y, int L, uint8_t *out) {
 #pragma omp parallel for num_threads(16) if (L > 4)
-  for (int t = 0; t < L; ++t) {
-    std::vector<int8_t> m(C);
-    std::vector<uint8_t> E(C / 32);
-    mxint8_ref::quantize(y + (size_t)t * C, C, m.data(), E.data());
-    mxint8_ref::pack33(m.data(), E.data(), C, out + (size_t)t * YB);
-  }
+  for (int t = 0; t < L; ++t)
+    mxint8_ref::round_mx33(y + (size_t)t * C, C, out + (size_t)t * YB, nullptr);
 }
 
-/// MXINT8 rows -> fp32 values.
+/// MX33 rows -> fp32 values.
 void dequantize_rows(const uint8_t *q, int L, std::vector<float> &v) {
   v.resize((size_t)L * C);
 #pragma omp parallel for num_threads(16) if (L > 4)
   for (int t = 0; t < L; ++t) {
     std::vector<int8_t> m(C);
     std::vector<uint8_t> E(C / 32);
-    for (int b = 0; b < C / 32; ++b) {
-      const uint8_t *blk = q + (size_t)t * YB + (size_t)b * 33;
-      E[b] = blk[0];
-      std::memcpy(m.data() + b * 32, blk + 1, 32);
-    }
+    mxint8_ref::unpack33(q + (size_t)t * YB, C, m.data(), E.data());
     mxint8_ref::dequantize(m.data(), E.data(), C, v.data() + (size_t)t * C);
   }
 }
 
-/// Blocks of the NPU y that differ from the reference.
+/// 33 B blocks of the NPU y that differ from the reference.
 size_t blocks_off(const uint8_t *a, const uint8_t *b, int L) {
   size_t n = 0;
   for (size_t i = 0; i < (size_t)L * C / 32; ++i) n += std::memcmp(a + i * 33, b + i * 33, 33) != 0;
@@ -177,9 +172,10 @@ int main(int argc, char **argv) {
   std::printf("conv1d_mxint8: D %d, TAPS %d, ACTIVATION %s, y row %zu B, core widths %d %d %d\n", C, TAPS,
               cm::ACTIVATION, YB, cm::COL_WIDTH[0], cm::COL_WIDTH[1], cm::COL_WIDTH[2]);
 #ifdef HAVE_GDN_MX
-  const bool layout_ok = (size_t)gdn_prefill_mxint8::QKV_ROW_WORDS * 4 == YB;
+  const size_t gdn_qkv_bytes = (size_t)gdn_prefill_mxint8::QKV_ROW_WORDS * 4;
+  const bool layout_ok = gdn_qkv_bytes == YB;
   std::printf("layout: y row %zu B, gdn_prefill_mxint8 qkv row %zu B: %s\n", YB,
-              (size_t)gdn_prefill_mxint8::QKV_ROW_WORDS * 4, layout_ok ? "same" : "DIFFERENT");
+              gdn_qkv_bytes, layout_ok ? "same (MX33)" : "MISMATCH");
 #else
   const bool layout_ok = true;
   std::printf("layout: gdn_prefill_mxint8_params.hpp not found (build gdn_prefill_mxint8 first): not checked\n");
@@ -188,7 +184,7 @@ int main(int argc, char **argv) {
     int L;
     bool outliers;
     xrt::bo x, w, state, y, state_out;
-    std::vector<uint16_t> state0, xbf; // xbf: the bf16 values of the MX36 x
+    std::vector<uint16_t> state0, xbf; // xbf: the bf16 values of the MX33 x
     uint64_t hash = 0; // of the timed y
   };
   std::vector<Case> cases;
@@ -206,7 +202,7 @@ int main(int argc, char **argv) {
         v = nd(gen);
         if (c.outliers && ud(gen) < 1.0f / 64) v = (ud(gen) < 0.5f ? -1 : 1) * (20 + 180 * ud(gen));
       }
-      mxint8_ref::round_mx36(xf.data(), xf.size(), c.x.map<uint8_t *>(), xd.data());
+      mxint8_ref::round_mx33(xf.data(), xf.size(), c.x.map<uint8_t *>(), xd.data());
       c.xbf.resize(xd.size());
       for (size_t i = 0; i < xd.size(); ++i) c.xbf[i] = mxint8_ref::to_bf16(xd[i]); // exact
     }
@@ -369,7 +365,7 @@ int main(int argc, char **argv) {
                xrt::ext::bo{device, (size_t)(L + 1) * YB}, xrt::ext::bo{device, (size_t)(STATE + 1) * C * 2}, {}, {}};
       std::vector<float> xf((size_t)L * C), xd((size_t)L * C);
       for (float &v : xf) v = nd(gen);
-      mxint8_ref::round_mx36(xf.data(), xf.size(), vc.x.map<uint8_t *>(), xd.data());
+      mxint8_ref::round_mx33(xf.data(), xf.size(), vc.x.map<uint8_t *>(), xd.data());
       vc.xbf.resize(xd.size());
       for (size_t i = 0; i < xd.size(); ++i) vc.xbf[i] = mxint8_ref::to_bf16(xd[i]);
       for (size_t i = 0; i < (size_t)TAPS * C; ++i) vc.w.map<uint16_t *>()[i] = cpux::to_bf16(0.5f * nd(gen));

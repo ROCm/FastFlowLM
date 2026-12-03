@@ -84,9 +84,74 @@ rcy_put_lend:
 	nop
 	nop
 	vmov.conv.mxint8.fp32	ms, y7, r0 ;	mov	r8, r26
+	.p2align	5
 .Lrcy_put_end:
 	.size	rcy_put, .Lrcy_put_end-rcy_put
 	.section	.stack_sizes,"o",@progbits,.text.rcy_put
 	.long	rcy_put
+	.byte	0
+
+	.section	.text.deq_mx33_row,"ax",@progbits
+	.globl	deq_mx33_row
+	.p2align	5
+	.type	deq_mx33_row,@function
+deq_mx33_row:
+	nopa ; nops ; nopxm ; nopv ; nopv2
+	nopa ; nopxm
+	mov	r28, r8
+	nop
+	mova	r8, #777 ;	mov	r1, r0
+	mova	r6, #0
+	vbcst.32	y2, r6
+	mova	m4, #132
+	nop
+	nop
+	mov	p2, p1
+	vmov	cmal0, y2
+	vmov	cmah0, y2
+	movxm	ls, #deq_mx33_row_loop
+	movxm	le, #deq_mx33_row_lend
+	nop
+	nop
+	nop
+	movx	r25, #0 ;	mov	p1, p2
+	vldb.fill	[p1, lf1, r25] ;	padda	[p2], m4
+	vlda.pop	mxi_y0, [p1, lf1, r25]
+	nop
+	nop
+	movx	r25, #0 ;	mov	p1, p2
+	vldb.fill	[p1, lf1, r25] ;	padda	[p2], m4
+	vlda.pop	mxi_y0, [p1, lf1, r25]
+	mmac.f	dma1, dma0, mxi_x0, mxi_zb, r8
+	mmac.f	dma2, dma0, mxi_x1, mxi_zb, r8
+	movx	r25, #0 ;	mov	p1, p2
+	vldb.fill	[p1, lf1, r25] ;	padda	[p2], m4 ;	add.nc	lc, r1, #-3
+deq_mx33_row_loop:
+	nop ;	vlda.pop	mxi_y0, [p1, lf1, r25] ;	nopb ;	nops ;	nopx ;	nopm ;	nopv ;	nopv2
+	nop ;	nopa ;	nopb ;	nops ;	nopx ;	nopm ;	nopv ;	mmac.f	dma1, dma0, mxi_x0, mxi_zb, r8
+	nop ;	nopa ;	nopb ;	vst.conv.bf16.fp32	dma1, [p0], #128 ;	nopx ;	nopm ;	nopv ;	mmac.f	dma2, dma0, mxi_x1, mxi_zb, r8
+	nop ;	nopa ;	nopb ;	nops ;	movx	r25, #0 ;	mov	p1, p2 ;	nopv ;	nopv2
+deq_mx33_row_lend:
+	nop ;	padda	[p2], m4 ;	vldb.fill	[p1, lf1, r25] ;	vst.conv.bf16.fp32	dma2, [p0], #128 ;	nopx ;	nopm ;	nopv ;	nopv2
+	vlda.pop	mxi_y0, [p1, lf1, r25]
+	mmac.f	dma1, dma0, mxi_x0, mxi_zb, r8
+	vst.conv.bf16.fp32	dma1, [p0], #128 ;	mmac.f	dma2, dma0, mxi_x1, mxi_zb, r8
+	nop
+	vst.conv.bf16.fp32	dma2, [p0], #128
+	nop
+	mmac.f	dma1, dma0, mxi_x0, mxi_zb, r8
+	vst.conv.bf16.fp32	dma1, [p0], #128 ;	mmac.f	dma2, dma0, mxi_x1, mxi_zb, r8
+	nop
+	vst.conv.bf16.fp32	dma2, [p0], #128 ;	ret	lr
+	nop
+	nop
+	vst.conv.bf16.fp32	dma1, [p0], #128
+	nop
+	vst.conv.bf16.fp32	dma2, [p0], #128 ;	mov	r8, r28
+	.p2align	5
+.Ldeq_mx33_row_end:
+	.size	deq_mx33_row, .Ldeq_mx33_row_end-deq_mx33_row
+	.section	.stack_sizes,"o",@progbits,.text.deq_mx33_row
+	.long	deq_mx33_row
 	.byte	0
 

@@ -49,6 +49,8 @@ Rows before 11-12 name `gdn_prefill` = token-serial, `gdn_prefill_chunk` = the c
 | 11-18 | FIX: single uC (user rule, `b3be78ff9`) | sequence on uC 0, no `seq.uc()` | not measured | a per-column sequence hangs at random |
 | 11-18 | valid rows V (`3c9ed0bd4`) | run-time word `ABW_VALID`; engine pads the last chunk | not measured | the engine can pad the last chunk (commit title) |
 | 11-28 | BdBatch + asm leaves + gates/upd_rows | per-column `BdBatch` (col 0 first); `gdn_coef_asm` (6 cyc/row), `gdn_sub_asm` (8 cyc/2j); vectorized `gates` mask + unrolled prefix/suffix, `g_last` fused into `upd_rows`, walking `o_block`/`copy_slot`, `static` linkage | L 4096 8293.3 -> 7420.5 us (-10.5 %); L 2048 4155.5 -> 3719.1 us; L 1 75.7 -> 63.8 us; PM 15872 -> 15032 B (1096 B free) |verified 2026-11-28, HW run|
+| 11-29 | `gdn_yo2_asm` + `mmac_rows` prologue + Bank-0 `scr` + `inv_norms` | conflict-free `gdn_yo2_asm` (`P=15, LO=2`, `S0_PIECES=2`), overlapped `gdn_mmac_rows_asm` prologue, `scr/rtp/pp` in Bank 0, 2-accum `inv_norms`, `.p2align 5` asm tails | L 1 60.3 -> 58.8 us; L 2048 3548.8 -> 3453.4 us (-2.7 %); L 8192 14173.3 -> 13751.3 us (-3.0 %); L 32768 56507.5 -> 54917.1 us (-2.8 %); PM 15700 B (428 B free, GROUP 1 & 2) |verified 2026-11-29, HW run|
+| 12-02 | Shim AXI 1 `SHIM_S2MM_OUT = 1` + MemTile bank placement + GROUP 1 `scr` bank | `SHIM_S2MM_OUT = 1` (`SHIM_BD_OUT = 19`) separates `S`+`QK` DDR reads (AXI 0) from `o`+`S` DDR writes (AXI 1); explicit MemTile `address` step `131264` B across 22 buffers; `scr` in Bank 1 at `GROUP = 1` | L 1 59.2 us; L 2048 3457.8 us (1.688 us/tok); L 8192 13771.1 us; L 16384 27490.4 us (1.678 us/tok); PM 15700 B (428 B free, GROUP 1 & 2) |verified 2026-12-02, HW run|
 
 - Why the chunk form is faster: the MMAC does 2048 MACs a cycle, the fp32 vector MAC 32. The old form needs 768 vector cycles
   a unit-token (3 x 128 x 64 MACs); it ran at 1083.
@@ -156,9 +158,8 @@ L 2048 4145 us (2.02 us a token), L 8192 16527 us. Final benchmark 2026-11-14 (b
 
 # gdn_prefill_mxint8: notes
 
-The gated delta rule prefill (Qwen3.6 linear attention) with MXINT8 q, k, v inputs. Output o MX36, state S fp32.
-The bf16 twin is `../bf16` (its NOTES.md has the chunk math, the trace history and its failed tries).
-Decode stays bf16 (`../../gdn_decode/bf16`). Facts carry (verified YYYY-MM-DD, how).
+The gated delta rule prefill (Qwen3.6 linear attention) with MX33 q, k, v inputs. Output o MX33, state S fp32.
+The bf16 twin is `gdn_prefill` (above). Decode stays bf16 (`../gdn_decode`). Facts carry (verified YYYY-MM-DD, how).
 
 ## 1. Programs
 
@@ -166,20 +167,26 @@ Decode stays bf16 (`../../gdn_decode/bf16`). Facts carry (verified YYYY-MM-DD, h
 |---|---|---|---|
 | `gdn_prefill_mxint8` | `iron/gdn_prefill_mxint8_design.py` | `host/gdn_prefill_mxint8_seq.hpp` | `kernel/gdn_prefill_mxint8.cc`, `kernel/asm/*.s` |
 
-- qkv `[Lp][QKV_ROW_WORDS]`: the conv1d_mxint8 output; per head a list of OCP MXINT8 blocks (33 B: E8M0 + 32 int8).
-  The q|k and v BDs move QH_BYTES / VH_BYTES 132 a head; a core FIFO pop is 4 blocks (verified 2026-11-25, code grep).
-- o `[ceil32(L)][V_HEADS DV / 32][36]` MX36 (O_ROW_WORDS 1152). Rows L..ceil32(L)-1 are zeros.
+- qkv `[Lp][QKV_ROW_WORDS]`: the `conv1d_mxint8` output in native 33-B MX33 (`[E8M0][32 int8]`, `QKV_ROW_WORDS` 2112 = 8448 B
+  at GROUP 2). The q|k and v BDs move `QH_BYTES` / `VH_BYTES` 132 B per head; a core FIFO pop is 4 MX33 blocks (`132 B` via
+  `vlda.pop mxi_y0/y1`). The odd v half starts at `+66 B` (`(vcol % DV) / 32 * 33`) in L1 and uses `gdn_deq_asm` (`mxi_x0/x1`
+  or `mxi_x2`). The L1 identity matrix `IDM` uses 33-B `mxi_za` staging (`IDM_WORDS` 1056) (verified 2026-12-02, HW run).
+- o `[ceil32(L)][V_HEADS DV / 32][33]` MX33 (`OH_WORDS` 33, `O_ROW_WORDS` 1056 = 4224 B). Rows `L..ceil32(L)-1` are zeros.
 - ab, ab_w, S in / out (fp32), L (run time, any L >= 1, passes of PASS_ROWS 4064), RTPs, buffer order: as the twin.
-- Interface diff vs the twin: qkv in MX 33-B blocks (twin bf16); o MX36, ceil32 rows (twin bf16 rows). Rest equal.
-- Bit-exact contract: o bytes and S bits equal the CPU model `host/gdn_prefill_mxint8_ref.hpp` + `round_mx36`
-  (verified 2026-11-25, HW run test6.log, 17 cases). The MMAC flushes a block with a denormal bf16 result or an
-  exponent gap above 144 to the identity scale; real conv1d output does not do this.
-- Kernel: `deq_block` + asm `gdn_deq_asm` (identity MX MMAC, 4 blocks -> 2 x 64 bf16), `ingest` (l2 norm, Newton
-  1/sqrt), the twin's chunk math (S0 and U' in 1 bf16 piece), asm `gdn_sub_asm` (forward substitution), asm
-  `gdn_pieces_asm` (k loop of make_pieces), `o_chunk` (vconv to MX36, 4 rows a trip, 2 copy loops).
-- Output: core MM2S 0 -> MT ob[r][i] -> MT_MM2S_OUT -> shim S2MM 0. State out: 576-word slot, S_SLOTS 15, step 544.
+- Interface diff vs the twin: qkv in MX33 33-B blocks (twin bf16); o in MX33 33-B blocks, ceil32 rows (twin bf16 rows). Rest equal.
+- Bit-exact contract: o bytes and S bits equal the CPU model `host/gdn_prefill_mxint8_ref.hpp` + `round_mx33`
+  (verified 2026-12-02, HW run, 17 cases + GROUP 1 + `test_conv1d_gdn_chain`).
+- Kernel: `deq_block` + asm `gdn_deq_asm` (identity MX MMAC, 4 blocks -> 2 x 64 bf16), `ingest` + `gdn_ingest_norm_asm`,
+  chunk math (`S0_PIECES = 1`, `U_PIECES = 1`) with `gdn_pieces_asm`, `gdn_mmac_rows_asm`, `gdn_yo_asm`, `gdn_coef_asm`,
+  `gdn_sub_asm`, `gdn_transpose_asm`, `gdn_upd1_asm`, and `MS0` output leaves `gdn_o_even_asm`, `gdn_o_odd_asm`,
+  `gdn_o_zero_asm`, `gdn_put32_asm`, `gdn_put1_asm`.
+- Output: because 64 MX33 elements = 66 B is not 4-byte aligned, paired cores `(0,1)` and `(2,3)` exchange 16 rows (1024 fp32
+  words) symmetrically via Core DMA `MM2S 0 -> Core SS0` and emit full 128-d MX33 heads (`528` words = 16 rows x 132 B) onto
+  `Core MS0` via `movx crf2bconvebs, #2` + `vmov.conv.mxint8.fp32 ms` (`II = 2` cyc/block) -> `MT ob[r][i]` -> `MT_MM2S_OUT` ->
+  `SHIM_S2MM_OUT = 1` (AXI 1). State `S` streams on the same `Core MS0` in `S_SLOTS = 16` overlapping 64-B-aligned 528-word
+  slices (`S_OUT_D3 = 2`, `S_OUT_D2 = 8`, `S_OUT_S2 = 512`, `S_OUT_S3 = 4080`) (verified 2026-12-02, HW run).
 - `rerun = true` in the metadata ctor (decision 19, 2026-11-25): every launch is the same sequence; the test
-  chains reruns bit-exact (test5.log, test6.log). The bf16 twin also sets `rerun = true` (`host/gdn_prefill_seq.hpp:233`).
+  chains reruns bit-exact. The bf16 twin also sets `rerun = true` (`host/gdn_prefill_seq.hpp`).
 
 ## 2. Progress log
 
@@ -195,7 +202,9 @@ Decode stays bf16 (`../../gdn_decode/bf16`). Facts carry (verified YYYY-MM-DD, h
 | 2026-11-28 | Per-column `BdBatch` sequence (`host/gdn_prefill_mxint8_seq.hpp`) | col 0 (6 rounds) starts while uC 0 issues cols 1-2; L 1 73.6 -> 63.4 us |
 | 2026-11-28 | Hand asm `gdn_coef_asm` (6 cyc/row, 221 cyc at n=32) + `gdn_yo_asm` (9 cyc/tok, 314 cyc at n=32) | coef 17 -> 6 cyc/row; init_yo 36 -> 9 cyc/tok; 0 bytes/bits off |
 | 2026-11-28 | Walking `upd_col` (II=3 cyc/row, 1 staging load/chunk, 352 B), `bf.tq` bank-0 reuse, `2x9` `copy_slot`, unrolled `gates` | L 2048 3469.6 -> 3027.6 us (-12.7 %); L 4096 6924.6 -> 6039.3 us (-12.8 %); PM 14768 -> 14360 B (1768 B free) |
-| 2026-11-28 | Wave-2: `IN_SLOTS = 2` (`STACK_BYTES = 1536`, stack max 384 B), asm `gdn_transpose_asm`, `gdn_o_asm` (`II = 8`), `gdn_mmac_rows_asm` (`c >= 34` `cma` overlap, 32-B aligned `jnz` target, `>= 6` cyc `vmov zb,za -> mmac.f`, `>= 7` cyc `mmac.f -> vmov zb,za`), `gdn_ingest_norm_asm` (`II = 13` 2-stage ZOL), inlined/unrolled `exp2_c`/`recip_1_2`/`inv_norms` | `mxint8` L 2048 3027.6 -> 2799.0 us (-228.6 us, -7.6 %), L 4096 6039.3 -> 5611.4 us (-427.9 us), L 32768 48050.4 -> 44515.8 us (-3.53 ms); `bf16` L 2048 3719.1 -> 3553.1 us (-166.0 us); `o bytes off 0`, `S bits off 0` across all cases; PM `mxint8` 15172 B (956 B free), `bf16` 15364 B (764 B free) (verified 2026-11-28, HW run) |
+| 2026-11-28 | Wave-2: `IN_SLOTS = 2` (`STACK_BYTES = 1536`, stack max 384 B), asm `gdn_transpose_asm`, `gdn_o_asm` (`II = 8`), `gdn_mmac_rows_asm` (`c >= 34` `cma` overlap, 32-B aligned `jnz` target, `>= 6` cyc `vmov zb,za -> mmac.f`, `>= 7` cyc `mmac.f -> vmov zb,za`), `gdn_ingest_norm_asm` (`II = 13` 2-stage ZOL), inlined/unrolled `exp2_c`/`recip_1_2`/`inv_norms` | `mxint8` (MX33) L 2048 3027.6 -> 2803.1 us, L 4096 6039.3 -> 5595.3 us, L 32768 48050.4 -> 44515.1 us; `bf16` L 2048 3719.1 -> 3548.8 us; `o bytes off 0`, `S bits off 0`; PM `mxint8` 15172 B, `bf16` 15364 B (verified 2026-11-28, HW run) |
+| 2026-11-29 | Migrate `qkv` input MX33 -> MX36 (`36 B / 32`, `QH_BYTES = VH_BYTES = 144`, `IDM` kept 33 B); single `gdn_deq_asm` (`.2d` 144-B pop + `+72 B` v-half offset); asm `gdn_upd1_asm` (128-row state update on `dma0..7`, internal `gm` staging, zero bank conflict), Bank-2 `unat`, inline `o_chunk` | `o bytes off 0` (of 150,994,944 at L 32768), `S bits off 0` (of 524,288) for GROUP 2 and GROUP 1; L 1 62.4 us, L 2048 2862.9 us (+9.1 % MX36 I/O bytes vs MX33 2803.1 us; 0.827x vs optimized `bf16` 3458.2 us); PM 15840 B (288 B free, GROUP 1 & 2) (verified 2026-11-29, HW run) |
+| 2026-12-02 | Restore `qkv` input to 33-B MX33 (`QH_BYTES = VH_BYTES = 132`, `vlda.pop mxi_y0/y1`) and migrate `o` output from MX36 to native 33-B MX33 (`OH_WORDS = 33`, `O_ROW_WORDS = 1056`, `OUT_WORDS = 528`); symmetric Core DMA `MM2S 0 -> Core SS0` 16-row peer exchange + `Core MS0` `vmov.conv.mxint8.fp32 ms` (`gdn_o_even_asm`, `gdn_o_odd_asm`, `gdn_o_zero_asm`, `gdn_put32_asm`, `gdn_put1_asm`); `SHIM_S2MM_OUT = 1` (AXI 1) + MemTile bank step `131264`; kept `gdn_upd1_asm` | `o bytes off 0` (of 138,412,032 at L 32768), `S bits off 0` (of 524,288) across GROUP 2, GROUP 1, and `test_conv1d_gdn_chain`; L 1 63.9 us, L 32 74.3 us, L 2048 3013.5 us (1.471 us/tok, 0.873x vs `bf16` 3453.8 us), L 32768 47892.1 us (1.462 us/tok, 0.871x vs `bf16`); PM 15968 B (160 B free, GROUP 2) / 16000 B (128 B free, GROUP 1) (verified 2026-12-02, HW run) |
 
 ## 3. Speed today
 
@@ -246,7 +255,21 @@ Speed 2026-11-28 (HW run, `test_gdn_prefill_mxint8.exe`, median of 5, 1 cold + 2
 | 8192 | 13828.5 | 12053.4 | 16566.4 | 14804.5 | 0.814 |
 | 32768 | 55104.7 | 48050.4 | 66055.2 | 59626.2 | 0.806 |
 
-PM: `mxint8` largest image 14360 B of 16128 (1768 B free); `bf16` largest image 15032 B of 16128 (1096 B free) (verified 2026-11-28, `make package`).
+PM: `mxint8` (MX33 in/out) largest image 15968 B of 16128 (160 B free, GROUP 2) and 16000 B (128 B free, GROUP 1); `bf16` largest image 15700 B of 16128 (428 B free, GROUP 1 & 2) (verified 2026-12-02, `make package`).
+
+Speed 2026-12-02 (HW run, `make all_tests`, median of 3, 1 cold + 100 reruns for L <= 2048 and 1 cold + 20 reruns for L >= 4096, flock; `o bytes off 0`, `S bits off 0`, `bf16` `cos = 1.0000000`):
+
+| L | mx (MX33 in/out) us | bf16 us | mx / bf16 | mx us/tok | bf16 us/tok |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 63.9 | 59.2 | 1.079 | 63.919 | 59.212 |
+| 32 | 74.3 | 79.0 | 0.941 | 2.322 | 2.468 |
+| 64 | 120.9 | 134.0 | 0.903 | 1.890 | 2.094 |
+| 256 | 404.7 | 457.9 | 0.884 | 1.581 | 1.789 |
+| 1024 | 1525.2 | 1744.4 | 0.874 | 1.489 | 1.704 |
+| 2048 | 3013.5 | 3453.8 | 0.873 | 1.471 | 1.686 |
+| 4096 | 6012.9 | 6891.9 | 0.872 | 1.468 | 1.683 |
+| 8192 | 11986.3 | 13749.3 | 0.872 | 1.463 | 1.678 |
+| 32768 | 47892.1 | 54956.3 | 0.871 | 1.462 | 1.677 |
 
 ## 4. What limits the speed now
 
@@ -268,17 +291,20 @@ Trace L 2048 (2026-11-25, <work>/r2/mxint8/w/W1b-gdn/, cores 0,2 and 0,4): issue
 ## 5. Tries that did not work
 
 - `gdn_yo_asm` (agent H, 11-25): failed on HW at L >= 5 when `vmul.f` writeback and next `vldb` on `y4` were 1 cycle apart. Fixed 2026-11-28 (`P=9`, 3-cycle gap): bit-exact on HW across L 1 .. 32768.
+- `cascade_flow` for core-to-core MX33 `o` exchange: `aie4-launchlib` rejects `cascade_flow` (`register 0x6a1060 has no class`);
+  use symmetric Core DMA `MM2S 0 -> Core SS0` instead (`1024` words = 1024 cycles/chunk) (verified 2026-12-02, `make package` + HW run).
+- `minsize` on `deq_block` (32-pop `fifo_ld_pop_1d_byte_staging` loop): Peano rotates the loop and places `vmov mxi_zb, mxi_za`
+  into the `jnz` delay slot, firing `vmov` on iteration 0 and hanging with an NPI fault (verified 2026-12-02, objdump + HW run).
+  Keep `deq_block` without `minsize`.
+- Peano `llvm-mc` text assembler bug on `vmov cmal{12..31}, y` and `vmov cmah{12..31}, y`: emits `c0` instead of `c2`, aliasing
+  accumulators 12..31 onto 0..10 (verified 2026-11-29, `llvm-mc --show-encoding` + HW run). Hand asm must use `cmal0..11` /
+  `cmah0..11` (`dma0..11`) for `vmov` from `y` (`vst cmal0..31` and `mmac.f dma0..31` encode cleanly).
 - `minsize` on a function with a hot loop kills the modulo schedule (ZOL lost). Use it only on cold code.
 - coef_rows as one fused mac or a log-cumsum: changes the numerics of the bit-exact model. Not done.
 - o_chunk 1 row a trip: 15 bundles a row (vlda -> vconv -> vst.push latency). 4 rows: 5 bundles a row (kept).
 
 ## 6. Open items
 
-- More asm (mmac_rows store overlap about 1.5 %, ingest about 2 %) needs PM; 40 B are free. Trade candidates:
-  cold `minsize` C (gates, prefill, _init, _core) is already small; a lever must replace C code of the same size.
-- coef_rows latency chain (3.7 %): needs an interleave of 2 independent rows in the loop (same math, same order).
-- Chain to all-MX36: conv1d_mxint8 writes MX36 -> QH_BYTES / VH_BYTES 144, 36-B deq pops (deq leaf change).
-  rms_gated_mxint8 must read o MX36 with ceil32(L) rows.
 - Mixed runlist with other ops: not tested. Covered: repeated calls (33x3, 1024x2) with rerun = true.
 - Decision 18 audit items (report, not changed): `cfg/` keeps copies of 3 tomls (drift risk; the twin has none);
   Makefile extras TEST_OPS, TEST_INCLUDES, MX_DIR, `CONFIG ?= cfg/...`, `OP_BLD ?= build/self`, PKG_CACHE.
@@ -294,7 +320,7 @@ Trace L 2048 (2026-11-25, <work>/r2/mxint8/w/W1b-gdn/, cores 0,2 and 0,4): issue
 
 ## 8. Engine change list
 
-- Engine input qkv: MX 33-B blocks (conv1d_mxint8 output). Output o: MX36, size ceil32(L) rows.
+- Engine input qkv: MX33 33-B blocks (`conv1d_mxint8` MX33 output, 8448 B/row at GROUP 2). Output o: MX33 33-B blocks (`O_ROW_WORDS = 1056` = 4224 B/row), size `ceil32(L)` rows.
 - `rerun = true`: the engine copies `op->rerun` (skel_prefill.hpp:212).
 
 ## 9. How to build, test, trace; where the detail is

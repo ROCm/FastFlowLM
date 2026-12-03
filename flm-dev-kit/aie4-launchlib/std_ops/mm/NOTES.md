@@ -169,3 +169,52 @@ make -C mm/bf16 package | test | dataflow     # test: test_mm (+ test_vision, TE
   1267.9 -> 1145.9 (-9.6 %); `out` `L = 2048` 1711.9 -> 1634.0 (-4.6 %).
 - `make -C mm test` (`test_mm` + mixed runlists, `test_mm_k` 12/12, `test_mm_limits` 51/51, `test_vision` 4/4): 0 FAIL.
   (verified 2026-11-29, HW run)
+
+## 11. Roofline dataflow upgrades: 3-MemTile pooled X, dynamic `y_buf_1`, `mm_glu` splits, and `mm_k` W-broadcast (2026-11-30)
+
+- **`mm` and `mm_glu` resident images** (`iron/mm_design.py`, `host/mm_seq.hpp`, `kernel/mm_glu.cc`):
+  - Dynamic `y_buf_1` inside MemTile `arena` enables double-buffered MemTile `Y` whenever `X + W` leaves room, overlapping DDR `Y` drain with core compute.
+  - Added 3-column MemTile `X` pooling (`X_SRC = 3` Inter-MEM cascade) for large `L`, cutting `X` DDR traffic by `3x` and raising `X` residency to `768..1536` rows per pass.
+  - Extended `mm_glu` with runtime `s/m/b` splits matching `mm`.
+  - Warm throughput (`--calls 20`, 12 cores, bit-exact `cos = 1.0000000`):
+    - `mm` (`K = 2048, N = 8192`): `L = 4096` `37.2 TFLOP/s`, `L = 8192` **`37.5 TFLOP/s`** (`63.6 %` of `58.98 TFLOP/s` BF16 peak).
+    - `mm` (`K = 4096, N = 8192`): `L = 4096` `32.7 TFLOP/s`, `L = 8192` **`33.1 TFLOP/s`** (`+22 %` over baseline `27.1 TFLOP/s`).
+    - `mm_glu` (`K = 2048, N = 8192`): `L = 4096` **`27.5 TFLOP/s`** (`+10 %` over baseline `25.0 TFLOP/s`).
+- **`mm_k` and `mm_glu_k` streamed-K images** (`iron/mm_k_design.py`, `host/mm_seq.hpp`, `kernel/mm_k.cc`, `host/test_mm_k.cpp`):
+  - Replaced `64`-row core-local `W` loading (`W` re-read per `64` rows) with a `256`-row `W`-broadcast (`MT_MM2S_W -> 4` cores) + 3-MemTile pooled `X` (`768` rows per pass across 3 columns = **`12x` reduction in `W` DDR reads**).
+  - Warm throughput on `K = 8192, L = 8192, N = 8192` (`1099.5` GFLOP):
+    - `mm_k`: `169,700 -> 35,987 us` (**`30.55 TFLOP/s`** avg, `30.59 TFLOP/s` min, **`123.1 GB/s` physical DDR read**, **`4.72x` speedup** over `6.48 TFLOP/s`).
+    - `mm_glu_k`: `169,100 -> 35,876 us` (**`30.65 TFLOP/s`**, **`4.73x` speedup**).
+  - 512-to-8192 square `M = K = N` runlist sweep (`20` calls/runlist, `10` at 8K³, `5` runs): `512` `84.4 us` (`3.18 TFLOP/s`, `12.4 GB/s` read), `1024` `213.8 us` (`10.05 TFLOP/s`, `19.6 GB/s`), `2048` `743.2 us` (`23.12 TFLOP/s`, `45.2 GB/s`), `4096` `4,661.4 us` (`29.48 TFLOP/s`, `50.4 GB/s`), `8192` `35,987.0 us` (`30.55 TFLOP/s`, `123.1 GB/s`); peak `K = 2048, M = 8192, N = 8192` `7,281.7 us` (**`37.75 TFLOP/s`** avg, `38.00` min, `55.3 GB/s` DDR read).
+- Verification: `make -C mm test` (`test_mm`, `test_mm_k`, `test_mm_limits`, `test_vision`): 0 FAIL. (verified 2026-11-30, HW run)
+
+## 12. Skinny-N M-parallelism (`dqmm_ab` replacement), AXI Intf 1 split, bank-skew pad, and 512..16384 sweep (2026-12-01)
+
+- **Skinny-N (`N in {64, 128, 192}`) + 3-column M-parallelism** (`iron/mm_design.py`, `iron/mm_k_design.py`, `host/mm_seq.hpp`, `kernel/mm.cc`, `kernel/mm_glu.cc`):
+  - Relaxed `N >= 256` to `N > 0` (`padded to 64`) across resident `mm` (`mm_t8`, `mm_h6`, `mm`) and streamed-K `mm_k`, replacing `dqmm_ab` in all BF16 DLL engines (`qwen3_6_moe_npu`, `qwen3_6_pruned_npu3`, `qwen3_5vl_npu` 2B & 4B, `skel`) with standard `[64, K]` row-major `mm::pack_rows`.
+  - When `panels == 1` (`N <= 64`) and `segs >= 2`, `Plan::m_par` distributes `M`-segments round-robin across all 3 columns (`SHIM_MM2S_X0` per col -> local `MT_S2MM_X0` via `mem_tile_local_x_writes`), reading `W` once per active column on the first segment (`seg < COLS`) and keeping `W` resident in MemTile across subsequent segments on that column.
+  - Fixed persistent `.bss` `yp` parity across calls when `y_bufs == 2` and `(segs * groups)` on a column is odd by adding a dummy `y` flip when `(total_panels & 1) && y_bufs == 2` in `mm.cc` and `mm_glu.cc`.
+- **AXI-MM Interface 1 output split & MemTile Skewed-Storage bank-skew pad** (`iron/mm_design.py`, `host/mm_seq.hpp`):
+  - Moved `SHIM_S2MM_OUT` from `0` to `1` (`BDs 16..31`, AXI-MM Intf 1), separating DDR `Y` writes from `SHIM_MM2S_X0` (`ch 0`) and `SHIM_MM2S_W` (`ch 1`) on AXI-MM Intf 0 (`K = 512, L = 2048, N = 2048`: `578 -> 380.4 us`, **`+52 %`**; `K = 1024, L = 2048, N = 2048`: `615 -> 480.2 us`, **`+28 %`**).
+  - Padded `x_row_stride` in `layout()` when `x_row_words % 384 == 0` (`+16` words = `+1` 512-bit bank) and staggered `w_base` / `y_base` / `y1_base` by `+48` words (`+3` banks) to break AIE4 MemTile Skewed-Storage period aliasing (spec §6.2.2.1).
+  - Refitted `cost_us` (`seg_us` + `pan_us`) against silicon measurements across resident splits and `mm_k`.
+- **512..16384 `(M, K, N)` hardware-limits sweep (`1` cold + reruns, `5` timed runs, `0 FAIL`)**:
+  - Peak resident throughput: `L = 16384, K = 2048, N = 16384`: `27,324.0 us` (**`40.24 TFLOP/s`**, `68.2 %` of 59 TFLOP/s 12-core BF16 MAC roof); `L = 8192, K = 2048, N = 16384`: `13,821.5 us` (**`39.78 TFLOP/s`**); `L = 16384, K = 2048, N = 4096`: `8,479.2 us` (`32.42 TFLOP/s`).
+  - `L = 2048, N = 4096` across `K = 512..16384`: `K = 512` `657.1 us` (`13.07 TFLOP/s`), `K = 1024` `791.8 us` (`21.69 TFLOP/s`), `K = 2048` `1,140.6 us` (`30.12 TFLOP/s`), `K = 4096` `2,519.5 us` (`27.27 TFLOP/s`), `K = 8192` (`mm_k`) `4,999.7 us` (`27.49 TFLOP/s`), `K = 16384` (`mm_k`) `43,808.1 us`; `L = 2048, K = 8192, N = 8192` (`mm_k`): `9,185.8 us` (**`29.92 TFLOP/s`**).
+  - Skinny `N = 64` (`L = 2048` across `K = 512..16384`): `K = 512` `108.2 us`, `K = 1024` `146.5 us`, `K = 2048` `211.6 us` (`L = 8192`: `630.4 us`, `L = 16384`: `1,048.5 us`), `K = 4096` `313.2 us`, `K = 8192` (`mm_k`) `964.9 us`, `K = 16384` (`mm_k`) `3,027.3 us`.
+- Verification: `make -C mm test` (`test_mm`, `test_mm_k`, `test_mm_limits` `47/47`, `test_vision`) and all 4 DLL engines (`make all`): 0 FAIL. (verified 2026-12-01, HW run)
+
+## 13. M-partitioned `mm_w` / `mm_glu_w` (`W`-broadcast + 100% local MemTile `X`) and `mm_k` `P = 3` resident `X` up to `K = 16384` (2026-12-02..03)
+
+- **New resident images `mm_w`, `mm_glu_w`** (`iron/mm_design.py`, `host/mm_seq.hpp`, `op.toml`):
+  - Eliminates Inter-MEM `X` read contention (`+/-2` column hop is `47 B/cycle` + `15`-cycle boundary stall, Spec Tables 9-10 & 9-11) on large `L >= 1536`: each column loads its own disjoint `seg_rows` slice of `X` into local MemTile (`MT_MM2S_X = (0, 2, 5, 7)`, 100 % local `64 B/cycle`), while `SHIM_MM2S_WA = 1` on all 3 shims broadcasts `1/3` of `W` each across all 3 columns (`1.0x` DDR `W` read at ~`124 GB/s`). Note: `SHIM_MM2S_WB = 2` in `mm_design.py` is unused because `w_ch = SHIM_MM2S_WA` on all 3 columns (`mm_design.py` line 461).
+  - Added 6-piece half-panel `W` ping-pong (`w_mode = 6`), TLAST-suppressed wave `Y` super-BDs (`wave_y`, `Suppress_TLAST = bit 31`), and `1536 -> 768` adaptive tail wave sizing.
+  - **Event 169 hardware/switch fault & `MM_WBCAST=0` default (user decision, 2026-12-03, verified HW)**: Under both `powersave` and `Power Mode : performance` (`xrt-smi configure`), sustained mixed `mm` + `mm_w` switching triggers intermittent `Event 169` Memory Stream parity errors (`Tile (1, 2)` / `Tile (1, 1)`, `UC_CRITICAL_ERROR` `0x16`; reproduced on run 7/20 of `down` `L = 129`). Per user decision (Option 1), `mm::plan()` defaults `allow_wbcast = false` (`mm_w` / `mm_glu_w` gated behind `MM_WBCAST=1`); `test_mm` sets `MM_WBCAST=1` only when `--program mm_w|mm_glu_w` is requested explicitly.
+  - Warm throughput with `MM_WBCAST=1` (`--calls 20`, bit-exact `cos = 0.9999986` vs fp32, `0` diffs vs `mm`):
+    - `K = 4096, L = 6144, N = 8192`: **`8,880.6 us` (`46.43 TFLOP/s`**, `77.4 %` of `60.0 TFLOP/s` 1.2 GHz 12-core BF16 MAC ceiling; `mm_w.t:g8`: `8,942.1 us` = `46.11 TFLOP/s`).
+    - `K = 4096, L = 4096, N = 8192`: `8,560.9 -> 6,728.7 us` (**`40.85 TFLOP/s`**, **`1.27x` faster** than `mm.b:g4`).
+    - `K = 2048, L = 16384, N = 16384`: `27,324.0 -> 24,476.7 us` (**`44.92 TFLOP/s`**); `K = 2048, L = 6144, N = 8192`: **`4,601.2 us` (`44.81 TFLOP/s`)**.
+- **`mm_k` / `mm_glu_k` `P = 3` resident distributed `X` up to `K = 16,384` (active by default)** (`iron/mm_k_design.py`, `host/mm_seq.hpp`, `kernel/mm_k.cc`):
+  - Raised `P_MAX` `2 -> 3` (`S_MAX = 180`, `C <= 5760`) so `K` up to **`17,280`** (including `K = 16,384`) keeps all `3` `K`-parts of `X` (`768` rows) resident across the 3 MemTiles (`MT c` holds Part `(p + c) % 3` of sub-seg `c`, so every column reads local/East/West collision-free across `p = 0..2`) instead of falling back to `P > P_MAX` per-panel `X` DDR re-streaming.
+  - Warm throughput at `K = 16,384`: `L = 2048, N = 4096`: `43,808.1 -> 9,255.5 us` (**`29.70 TFLOP/s`, `4.73x` speedup**); `L = 1536, N = 4096`: `6,896.5 us` (`29.87 TFLOP/s`; up to **`8.98x` speedup** at `N = 8192`).
+- Verification: `make -C mm test` (`test_mm` + mixed suites + `test_mm_k` `12/12` + `test_mm_limits` `53/53` + `test_vision`), 28/28 `run_all_tests.sh`, and all 4 DLL engines (`make copy && make all`): 0 FAIL, 0 Event 169 errors. (verified 2026-12-03, HW run)

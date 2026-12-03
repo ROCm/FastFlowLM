@@ -37,12 +37,12 @@
 // M-RoPE rows that mix the t / h / w frequencies), at fixed addresses.
 //
 // Buffers: pos   int32: pos (the cache row), rope_offset (PARAM_LEN words read)
-//          qkv   [L][QKV_ROW_WORDS] MX36 (q | gate | k | v): ROW / 32 units of 4 x [E uint8][8 int8]
+//          qkv   [L][QKV_ROW_WORDS] MX33 (q | gate | k | v): ROW / 32 blocks of [E uint8][32 int8] (33 B)
 //          norm  [q_norm HEAD_DIM | k_norm HEAD_DIM] bf16, as q4nx keeps them
 //          rope  [>= pos + rope_offset + L][ROPE_DIM] bf16: row p = cos | sin;
 //                with rope_per_chunk: [L][ROPE_DIM], row t for row t of the call
-//          q     [L][QM_ROW_BYTES] MX36 out: a row is Q_LEN / 32 units of 4 x [E uint8][8 int8] (36 B)
-//          k, v  caches [KV_HEADS][kv_rows][MX_ROW_BYTES] MXINT8: a row is HEAD_DIM / 32 blocks of
+//          q     [L][QM_ROW_BYTES] MX33 out: a row is Q_LEN / 32 blocks of [E uint8][32 int8] (33 B)
+//          k, v  caches [KV_HEADS][kv_rows][MX_ROW_BYTES] MX33: a row is HEAD_DIM / 32 blocks of
 //                [E uint8][32 int8] (33 B); rows pos .. pos + L - 1 written (K after norm + rope)
 //
 //===----------------------------------------------------------------------===//

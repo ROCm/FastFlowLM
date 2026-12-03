@@ -5,7 +5,7 @@
 //
 // Runs the ELF of the trace build (aiecc, the design's own runtime sequence: x, z, w, y,
 // one plain call of TRACE_L rows) with plain XRT. The CPU check is that of
-// test_rms_gated_mxint8.cpp (fp64 reference from the MX36 inputs). The trace goes to trace.bin.
+// test_rms_gated_mxint8.cpp (fp64 reference from the MX33 inputs). The trace goes to trace.bin.
 //
 //   trace_rms_gated_mxint8.exe <program>.elf
 //
@@ -33,7 +33,7 @@ using rms_gated_mxint8::HEAD;
 using rms_gated_mxint8::HEADS;
 
 constexpr int D = HEADS * HEAD;        // values of a row
-constexpr int ROW_BYTES = D / 32 * 36; // MX36 bytes of a row
+constexpr int ROW_BYTES = D / 32 * 33; // MX33 bytes of a row
 
 static uint16_t bf16(float f) {
   uint32_t u;
@@ -48,22 +48,22 @@ static float f32(uint16_t b) {
   return f;
 }
 
-/// MX36 (n values) -> fp32
-static std::vector<float> dequant36(const uint8_t *u, size_t n) {
+/// MX33 (n values) -> fp32
+static std::vector<float> dequant33(const uint8_t *u, size_t n) {
   std::vector<int8_t> m(n);
   std::vector<uint8_t> E(n / 32);
   std::vector<float> v(n);
-  mxint8_ref::unpack36(u, n, m.data(), E.data());
+  mxint8_ref::unpack33(u, n, m.data(), E.data());
   mxint8_ref::dequantize(m.data(), E.data(), n, v.data());
   return v;
 }
 
-/// fp32 -> MX36 (n values)
-static void quant36(const std::vector<float> &v, uint8_t *u) {
+/// fp32 -> MX33 (n values)
+static void quant33(const std::vector<float> &v, uint8_t *u) {
   std::vector<int8_t> m(v.size());
   std::vector<uint8_t> E(v.size() / 32);
   mxint8_ref::quantize(v.data(), v.size(), m.data(), E.data());
-  mxint8_ref::pack36(m.data(), E.data(), v.size(), u);
+  mxint8_ref::pack33(m.data(), E.data(), v.size(), u);
 }
 
 int main(int argc, char **argv) {
@@ -91,8 +91,8 @@ int main(int argc, char **argv) {
     xv[i] = nd(gen);
     zv[i] = 4 * nd(gen);
   }
-  quant36(xv, x);
-  quant36(zv, z);
+  quant33(xv, x);
+  quant33(zv, z);
   for (int i = 0; i < HEAD; ++i) w[i] = bf16(0.9f + 0.2f * nd(gen));
   std::memset(y, 0xff, bytes);
   for (xrt::bo &b : bo) b.sync(XCL_BO_SYNC_BO_TO_DEVICE);
@@ -113,8 +113,8 @@ int main(int argc, char **argv) {
   }
   bo[3].sync(XCL_BO_SYNC_BO_FROM_DEVICE);
 
-  // the CPU reference (fp64 from the MX36 inputs)
-  const std::vector<float> xf = dequant36(x, n), zf = dequant36(z, n), got = dequant36(y, n);
+  // the CPU reference (fp64 from the MX33 inputs)
+  const std::vector<float> xf = dequant33(x, n), zf = dequant33(z, n), got = dequant33(y, n);
   double dot = 0, gg = 0, ww = 0, d2 = 0;
   size_t bad = 0;
   for (int t = 0; t < L; ++t)

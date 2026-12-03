@@ -1,13 +1,13 @@
-//===- rms_gated_mxint8.cc - rms_gated with MX36 x, z and y, one core of the design -*- C++ -*-===//
+//===- rms_gated_mxint8.cc - rms_gated with MX33 x, z and y, one core of the design -*- C++ -*-===//
 //
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 // The core body (iron/rms_gated_mxint8_design.py) does all the locks. Once before the forever loop:
 // rms_gated_mxint8_init zeros pp and stages the E = 126 MX identity matrix. Each launch:
-// rms_gated_mxint8_take_w copies w CHUNK_HEADS times into wb; rms_gated_mxint8_chunk decodes x and z
+// rms_gated_mxint8_take_w copies w CHUNK_HEADS times into wb; rms_gated_mxint8_chunk decodes MX33 x and z
 // into bf16 xb = x / 2 and zb = z / 2 (exact: int8 has 7 bits), computes sc = 2 / rms(x) per head,
-// and runs rgm_gate_asm (4.0 cycles/vector at the fp32 FMA slot bound, pushing MX36 into L1 y).
+// and runs rgm_gate_asm (5.0 cycles/vector, streaming 33-B MX33 blocks directly onto MS0).
 //
 //===----------------------------------------------------------------------===//
 
@@ -18,7 +18,7 @@
 #include "rms_gated_mxint8_params.hpp"
 
 extern "C" void rgm_deq_xz_asm(const int8_t *x, const int8_t *z, bfloat16 *xb, bfloat16 *zb, int32_t units);
-extern "C" void rgm_gate_asm(const bfloat16 *xb, const bfloat16 *zb, int8_t *y, const bfloat16 *wb,
+extern "C" void rgm_gate_asm(const bfloat16 *xb, const bfloat16 *zb, const bfloat16 *wb,
                              const float *sc, int32_t nvec);
 
 namespace rms_gated_mxint8 {
@@ -34,14 +34,13 @@ static_assert(ID_BYTES == aie4_common::MX_IDENTITY_BYTES, "MX identity size");
 static_assert(HEAD % 64 == 0, "HEAD must be a multiple of 64 (even VECS)");
 
 constexpr int VECS = HEAD / 32;           // 32-lane vectors of a head (always even)
-constexpr int PAIRS = VECS / 2;           // 64-lane pairs of a head
 constexpr int NVEC = CHUNK_LEN / 32;      // 32-lane vectors of a chunk
-constexpr int UNITS = CHUNK_LEN / 128;    // dequant units of a chunk (4 x 36 B)
+constexpr int UNITS = CHUNK_LEN / 128;    // dequant units of a chunk (4 x 33 B = 132 B)
 constexpr int GROUPS = (CHUNK_HEADS + 15) / 16;
-constexpr bool DEQ_ASM = UNITS >= 6 && UNITS % 2 == 0;
+constexpr bool DEQ_ASM = UNITS >= 8 && UNITS % 2 == 0;
 constexpr bool GATE_ASM = NVEC >= 24 && NVEC % 4 == 0;
 
-static inline v64bf dequant_bf16(v64mxint8_ebs8 a) {
+static inline v64bf dequant_bf16(v64mxint8_ebs32 a) {
   aie::accum<accfloat, 64> yf(mac_conf(a, v64accfloat{}, 1));
   return yf.to_vector<bf16>();
 }
@@ -52,24 +51,28 @@ static inline v16f merge(v16f a, v16f b) {
 }
 
 __attribute__((noinline)) void gate_chunk(const int8_t *restrict x, const int8_t *restrict z,
-                                          const bf16 *restrict wb, bf16 *restrict xb, bf16 *restrict zb,
-                                          int8_t *restrict y) {
+                                          const bf16 *restrict wb, bf16 *restrict xb, bf16 *restrict zb) {
   if constexpr (DEQ_ASM) {
     rgm_deq_xz_asm(x, z, xb, zb, UNITS);
   } else {
+    v128mxint8_ebs32_unaligned *restrict pa = (v128mxint8_ebs32_unaligned *)x;
+    v128mxint8_ebs32_unaligned *restrict pb = (v128mxint8_ebs32_unaligned *)z;
+    fifo_state_t fa, fb;
+    fifo_ld_reset(pa, fa);
+    fifo_ld_reset(pb, fb);
     for (int u = 0; u < UNITS; u++) {
-      v128mxint8_ebs8_unaligned *restrict pa = (v128mxint8_ebs8_unaligned *)(x + u * 144);
-      v128mxint8_ebs8_unaligned *restrict pb = (v128mxint8_ebs8_unaligned *)(z + u * 144);
-      fifo_state_t fa, fb;
-      addr_t ca = 0, cb = 0;
-      fifo_ld_reset(pa, fa);
-      fifo_ld_reset(pb, fb);
-      const v128mxint8_ebs8 a = fifo_ld_pop_2d_byte(pa, fa, 0, 0, ca, 0);
-      const v128mxint8_ebs8 b = fifo_ld_pop_2d_byte(pb, fb, 0, 0, cb, 0);
-      aie::store_v(xb + u * 128, dequant_bf16(extract_v64mxint8_ebs8(a, 0)));
-      aie::store_v(xb + u * 128 + 64, dequant_bf16(extract_v64mxint8_ebs8(a, 1)));
-      aie::store_v(zb + u * 128, dequant_bf16(extract_v64mxint8_ebs8(b, 0)));
-      aie::store_v(zb + u * 128 + 64, dequant_bf16(extract_v64mxint8_ebs8(b, 1)));
+      if constexpr (UNITS > 32) {
+        if (u > 0 && (u & 31) == 0) {
+          fifo_ld_fill(pa, fa);
+          fifo_ld_fill(pb, fb);
+        }
+      }
+      const v128mxint8_ebs32 a = fifo_ld_pop(pa, fa);
+      const v128mxint8_ebs32 b = fifo_ld_pop(pb, fb);
+      aie::store_v(xb + u * 128, dequant_bf16(extract_v64mxint8_ebs32(a, 0)));
+      aie::store_v(xb + u * 128 + 64, dequant_bf16(extract_v64mxint8_ebs32(a, 1)));
+      aie::store_v(zb + u * 128, dequant_bf16(extract_v64mxint8_ebs32(b, 0)));
+      aie::store_v(zb + u * 128 + 64, dequant_bf16(extract_v64mxint8_ebs32(b, 1)));
     }
   }
 
@@ -133,16 +136,12 @@ __attribute__((noinline)) void gate_chunk(const int8_t *restrict x, const int8_t
   }
 
   if constexpr (GATE_ASM) {
-    rgm_gate_asm(xb, zb, y, wb, sc, NVEC);
+    rgm_gate_asm(xb, zb, wb, sc, NVEC);
     return;
   }
 
-  v64mxint8_ebs32_unaligned *py = (v64mxint8_ebs32_unaligned *)y;
-  fifo_state_t fs;
-  fifo_st_reset(fs);
-  auto head = [&](int hd, v32f *yv) __attribute__((always_inline)) {
+  for (int hd = 0; hd < CHUNK_HEADS; hd++) {
     const float sh = sc[hd * VECS];
-#pragma unroll
     for (int i = 0; i < VECS; i++) {
       const int at = hd * HEAD + i * 32;
       accf zfa;
@@ -153,25 +152,14 @@ __attribute__((noinline)) void gate_chunk(const int8_t *restrict x, const int8_t
       tf.from_vector(t);
       const v32f xw = aie::mul(aie::load_v<32>(xb + at), aie::load_v<32>(wb + at)).to_vector<float>();
       const v32f q = aie::mul(aie::mul(xw, sh).to_vector<float>(), zh).to_vector<float>();
-      yv[i] = aie::mac(accf(q), q, tf.to_vector<float>()).to_vector<float>();
+      const accf yv = aie::mac(accf(q), q, tf.to_vector<float>());
+      const bool last = (hd == CHUNK_HEADS - 1) && (i == VECS - 1);
+      if (last)
+        put_ms_v32mxint8_ebs32((v32accfloat)yv, 1);
+      else
+        put_ms_v32mxint8_ebs32((v32accfloat)yv, 0);
     }
-  };
-  v32f yp[VECS];
-  head(0, yp);
-  for (int hd = 1; hd < CHUNK_HEADS; hd++) {
-    v32f yv[VECS];
-    head(hd, yv);
-#pragma unroll
-    for (int i = 0; i < VECS; i += 2)
-      fifo_st_push_conv_v64mxint8_ebs32(py, (v64accfloat)aie::accum<accfloat, 64>(aie::concat(yp[i], yp[i + 1])), fs);
-#pragma unroll
-    for (int i = 0; i < VECS; i++)
-      yp[i] = yv[i];
   }
-#pragma unroll
-  for (int i = 0; i < VECS; i += 2)
-    fifo_st_push_conv_v64mxint8_ebs32(py, (v64accfloat)aie::accum<accfloat, 64>(aie::concat(yp[i], yp[i + 1])), fs);
-  fifo_st_flush(py, fs);
 }
 
 } // namespace rms_gated_mxint8
@@ -192,17 +180,15 @@ extern "C" void rms_gated_mxint8_take_w(const bfloat16 *restrict w_in, bfloat16 
       aie::store_v(wb + h * HEAD + i, aie::load_v<32>(w_in + i));
 }
 
-extern "C" void rms_gated_mxint8_chunk(int8_t *x0, int8_t *x1, int8_t *z0, int8_t *z1, int8_t *y0, int8_t *y1,
+extern "C" void rms_gated_mxint8_chunk(int32_t *x0, int32_t *x1, int32_t *z0, int32_t *z1,
                                        bfloat16 *wb, bfloat16 *xb, bfloat16 *zb, int32_t *pp) {
   using namespace rms_gated_mxint8;
-  const int8_t *x = pp[PP_IDX_X] ? x1 : x0;
-  const int8_t *z = pp[PP_IDX_Z] ? z1 : z0;
-  int8_t *y = pp[PP_IDX_Y] ? y1 : y0;
+  const int8_t *x = (const int8_t *)(pp[PP_IDX_X] ? x1 : x0);
+  const int8_t *z = (const int8_t *)(pp[PP_IDX_Z] ? z1 : z0);
   pp[PP_IDX_X] ^= 1;
   pp[PP_IDX_Z] ^= 1;
-  pp[PP_IDX_Y] ^= 1;
   aie::set_rounding(aie::rounding_mode::conv_even);
   trace_sync0();
-  gate_chunk(x, z, wb, xb, zb, y);
+  gate_chunk(x, z, wb, xb, zb);
   trace_sync1();
 }

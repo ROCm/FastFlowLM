@@ -32,7 +32,7 @@ namespace gdn_prefill_mxint8_ref {
 
 namespace P = gdn_prefill_mxint8;
 constexpr int CH = P::CHUNK, LN = P::LANES, KD = P::DK, VD = P::DV, VC = P::VC, KB = P::KB, TB = P::T;
-constexpr int H = P::V_HEADS, QKH = P::QK_HEADS, CV = 2 * QKH * KD + H * VD, O_ROW = H * VD; // fp32 values of an o row (the kernel converts them to MX36)
+constexpr int H = P::V_HEADS, QKH = P::QK_HEADS, CV = 2 * QKH * KD + H * VD, O_ROW = H * VD; // fp32 values of an o row (the kernel converts them to MX33)
 constexpr int S0_PIECES = P::S0_PIECES; // bf16 pieces of the state for X and P (kernel make_pieces)
 constexpr int SUB_MIN = 4;   // kernel SUB_MIN: rows up to max(n, SUB_MIN) are computed
 static_assert(CH == LN && CH == 2 * TB && VC == 2 * LN && KB * LN == KD && VD % VC == 0);
@@ -279,7 +279,7 @@ inline void run_unit(const uint16_t *qbf, const uint16_t *ab, float A, float dt,
 }
 
 /// All units: qbf [L][CV] (dequantized rows), ab [L][2 H] bf16, A, dt [H]; S [H][KD][VD] (model order) in place;
-/// o [L][O_ROW] fp32, before the MX36 conversion (all rows written). V: the valid tokens (rows from V on: null tokens, zero o rows).
+/// o [L][O_ROW] fp32, before the MX33 conversion (all rows written). V: the valid tokens (rows from V on: null tokens, zero o rows).
 inline void run(const uint16_t *qbf, const uint16_t *ab, const float *A, const float *dt, int L, int V, float *S,
                 float *o) {
   std::fill(o, o + (size_t)L * O_ROW, 0.0f);

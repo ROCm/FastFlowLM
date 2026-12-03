@@ -5,8 +5,6 @@
 	.p2align	5
 	.type	gdn_mmac_rows_asm,@function
 gdn_mmac_rows_asm:
-	nopa ; nops ; nopxm ; nopv ; nopv2
-	nopxm
 	mova	r8, #1 ;	mov	r3, r8
 	mova	r1, #3 ;	movx	crintmmode, #2
 	movx	i0, #0
@@ -52,20 +50,17 @@ gdn_mmac_rows_asm:
 	vldb	za[i1], [p1], #128 ;	vlda	x5, [p0], #64
 	vldb	za[i2], [p1], #128 ;	vlda	x6, [p0], #64
 	vldb	za[i3], [p1], #128 ;	vlda	x7, [p0], #64
-	movx	i0, #0
+	nop
+	nop
+	nop
+	nop
+	vmov	zb, za ;	movx	i0, #0
 	movx	i1, #1
 	movx	i2, #2
 	movx	i3, #3
 	movx	i4, #4
 	movx	i5, #5
 	movx	i6, #6
-	vmov	zb, za
-	nop
-	nop
-	nop
-	nop
-	nop
-	nop
 gdn_mmac_rows_asm_mid:
 	vlda	x0, [p0], #64 ;	mmac.f	dma0, dma0, x0, zb, r8
 	vlda	x1, [p0], #64 ;	mmac.f	dma1, dma1, x1, zb, r8

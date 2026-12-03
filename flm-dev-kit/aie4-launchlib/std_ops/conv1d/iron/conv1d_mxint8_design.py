@@ -1,6 +1,6 @@
 #
-# conv1d/mxint8/iron/conv1d_mxint8_design.py -- causal depthwise conv1d (+ SiLU) on the 12 cores of npu3,
-# MX36 x in, MXINT8 y out.
+# conv1d/iron/conv1d_mxint8_design.py -- causal depthwise conv1d (+ SiLU) on the 12 cores of npu3,
+# MX33 x in, MX33 y out.
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
@@ -13,26 +13,25 @@
                                                                   trace units of column 0 and one plain call of
                                                                   TRACE_L rows (a copy of host/conv1d_mxint8_seq.hpp)
 
-The config (default conv1d/mxint8/config.toml) has the model numbers: D, TAPS, ACTIVATION.
+The config (default conv1d/config.toml) has the model numbers: D, TAPS, ACTIVATION.
 
 y[t][c] = act(sum_k w[k][c] xs[t + k][c]), xs = [state (STATE_ROWS rows); x]. w, state bf16.
-x is MX36 (the y of dqmm_mxint8): per 32 channels one 36 B unit, 4 x [E][8 int8] with the same E (ebs32
-values in the ebs8 memory form); a x row is D / 32 units (X_ROW_BYTES). The core makes each x row bf16
-(exact: an int8 times 2^E fits bf16) with an identity MX MMAC.
-y is MXINT8 (OCP, block 32 along the channels, 33 B a block [E8M0][32 int8]): a y row is D / 32 blocks
+x is MX33 (OCP MXINT8, block 32 along the channels, 33 B a block [E8M0][32 int8]): an x row is D / 32 blocks
+(X_ROW_BYTES). The core makes each x row bf16 (exact: an int8 times 2^E fits bf16) with an identity MX MMAC.
+y is MX33 (OCP MXINT8, block 32 along the channels, 33 B a block [E8M0][32 int8]): a y row is D / 32 blocks
 (Y_ROW_BYTES), the qkv row of gdn_prefill_mxint8. The core quantizes the fp32 y in its output stream port
-(put_ms_v32mxint8_ebs32; no bf16 step).
+(put_ms_v32mxint8_ebs32; no bf16 step, no L1 y bounce).
 The last STATE_ROWS rows of xs go out as the new state (bf16, [STATE_ROWS][D]).
 
 COLS columns, CORES cores each. Core k of column c does COL_WIDTH[c] channels from COL_BASE[c] + k * COL_WIDTH[c].
-COL_WIDTH is a multiple of 128 channels (4 MX blocks = 132 B): a y band of a core is a whole number of 32-bit words,
-so the mem tile and the shim can place it. Per column:
+COL_WIDTH is a multiple of 128 channels (4 MX33 blocks = 132 B = 33 words): an x or y band of a core is a whole
+number of 32-bit words, so the mem tile and the shim place it linearly across Dual-AXI Shim channels. Per column:
 
-  DDR w, state --shim MM2S k (packet PKT_HDR[k])--> core k S2MM CT_S2MM_HDR: the w buffer, then the st buffer
-  DDR x (MX36) --shim MM2S k (packet PKT_X[k])--> core k S2MM CT_S2MM_X: a ring of RING x row slots
+  DDR w, state --shim MM2S 1 (AXI 0)--> mem S2MM 1 -> mem MM2S 5 (w transposed, PKT_HDR[k]) -> core k S2MM CT_S2MM_HDR
+  DDR x (MX33) --shim MM2S 0 (AXI 0)--> mem S2MM 0 -> mem MM2S k -> core k S2MM CT_S2MM_X (RING x row slots)
   core k output stream (put_ms) --> mem S2MM MT_S2MM_Y[k] (MT_SLOTS slots of Y_UNIT bytes)
-       L y rows (MXINT8, Y_UNIT bytes each), then 2 STATE_ROWS state pieces (bf16 bytes, Y_UNIT each)
-  mem MM2S MT_MM2S_Y --> the units of cores 0 .. 3 in turn --> shim S2MM SHIM_S2MM_Y
+       L y rows (MX33, Y_UNIT bytes each), then 2 STATE_ROWS state pieces (bf16 bytes, Y_UNIT each)
+  mem MM2S MT_MM2S_Y --> the units of cores 0 .. 3 in turn --> shim S2MM 1 (AXI 1)
 
 The state pieces: a state row of a core is 2 W bytes; piece 0 is its bytes [0, Y_UNIT), piece 1 its bytes
 [2 W - Y_UNIT, 2 W). The two overlap by W / 16 bytes (same data written twice). So every unit of the stream has
@@ -99,39 +98,38 @@ CONFIG = {
 ACTIVATIONS = ("none", "silu")  # the value of ACT is the index
 
 FIRST_ROW = 2  # array row of the first core
-MT_SLOTS = 2   # mem tile slots for each core
-MX_BLOCK = 32  # values of an MXINT8 block
-MX_BLOCK_BYTES = 33
-X_UNIT_BYTES = 36  # MX36: 4 x [E][8 int8] a 32-channel unit
-CH_UNIT = 128  # channels of a core band step: 4 y blocks = 132 B (whole words), one 144 B x pop
+MT_SLOTS = 4   # mem tile slots for each core (x in and y out)
+MX_BLOCK = 32  # values of an MX33 block
+MX_BLOCK_BYTES = 33  # OCP MX33: [E8M0][32 int8] = 33 B a 32-channel block
+CH_UNIT = 128        # channels of a core band step: 4 MX33 blocks = 132 B = 33 words
 ID_BYTES = 32 * 132  # the identity MX matrix of the dequant (32 staged units of 132 B)
 
 # Core DMA channels
 CT_S2MM_HDR = 0  # w, then st (bf16)
-CT_S2MM_X = 1    # the x ring (MX36)
+CT_S2MM_X = 1    # the x ring (MX33)
 
 # Core lock ids of the locks that the kernel uses (it gets CORE_LOCK_BASE + id)
 LOCK_X_PROD, LOCK_X_CONS, LOCK_H_PROD, LOCK_H_CONS = range(4)
 
 
 def make_numbers(config):
-    n = Numbers("conv1d_mxint8", "conv1d_mxint8/iron/conv1d_mxint8_design.py")
+    n = Numbers("conv1d_mxint8", "conv1d/iron/conv1d_mxint8_design.py")
     if not hasattr(n, "PKG_NAME"):
         n.add("PKG_NAME", "conv1d_mxint8", "Package instance name under the images/ root.")
     n.load_config(config, CONFIG)
     assert n.TAPS == 4, "the kernel does 4 taps"
     assert n.ACTIVATION in ACTIVATIONS, f"ACTIVATION {n.ACTIVATION!r} is not one of {ACTIVATIONS}"
-    n.add("ACT_NONE", ACTIVATIONS.index("none"), "ACT: y is the conv sum, rounded to bf16, then MXINT8.")
-    n.add("ACT_SILU", ACTIVATIONS.index("silu"), "ACT: y = silu(the conv sum), rounded to bf16, then MXINT8.")
+    n.add("ACT_NONE", ACTIVATIONS.index("none"), "ACT: y is the conv sum, quantized to MX33.")
+    n.add("ACT_SILU", ACTIVATIONS.index("silu"), "ACT: y = silu(the conv sum), quantized to MX33.")
     n.add("ACT", ACTIVATIONS.index(n.ACTIVATION), "The function after the conv (ACT_NONE or ACT_SILU), from ACTIVATION.")
     n.add("STATE_ROWS", n.TAPS - 1, "Rows of the state.")
-    n.add("VEC", 32, "bf16 in a kernel step (one MXINT8 block).")
-    n.add("RING", 8, "x row slots (MX36) of the input ring of a core.")
+    n.add("VEC", 32, "bf16 in a kernel step (one MX33 block).")
+    n.add("RING", 8, "x row slots (MX33) of the input ring of a core.")
     n.add("XB", 8, "bf16 rows of the kernel's own ring: STATE_ROWS + STEP_ROWS in a step, the rest free.")
     n.add("STEP_ROWS", 4, "Rows of a kernel step: rows of the fp32 work buffers.")
     assert n.XB >= n.STATE_ROWS + n.STEP_ROWS
-    assert n.RING >= n.STEP_ROWS, "a step dequantizes STEP_ROWS x rows"
-    assert n.RING + 2 <= 16, "a core tile has 16 BDs: the ring slots, w and st"
+    assert n.RING == n.XB and n.RING >= n.STEP_ROWS, "one step table covers both ring and xb"
+    assert 2 + n.RING <= 16, "a core tile has 16 BDs: 2 hdr, RING x (y goes out on MS0)"
     # Array
     n.add("COLS", 3, "Columns of the design.")
     n.add("CORES", 4, "Cores in a column.")
@@ -146,15 +144,18 @@ def make_numbers(config):
     n.add("COL_BASE", base, "First channel of column c.")
     n.add("W_MIN", min(width), "Fewest channels of a core.")
     n.add("W_MAX", max(width), "Most channels of a core: the row stride of the ring.")
-    n.add("MX_BLOCK_BYTES", MX_BLOCK_BYTES, "Bytes of an MXINT8 block: E8M0 E, then 32 int8.")
-    n.add("Y_ROW_BYTES", n.D // MX_BLOCK * MX_BLOCK_BYTES, "Bytes of a y row (D / 32 blocks).")
-    n.add("X_UNIT_BYTES", X_UNIT_BYTES, "Bytes of an MX36 x unit (32 channels).")
-    n.add("X_ROW_BYTES", n.D // MX_BLOCK * X_UNIT_BYTES, "Bytes of a x row (D / 32 MX36 units).")
-    n.add("XS_MAX", max(width) // MX_BLOCK * X_UNIT_BYTES, "Bytes of the largest x slot (a x band of a core).")
+    n.add("MX_BLOCK_BYTES", MX_BLOCK_BYTES, "Bytes of an MX33 block: [E8M0][32 int8] = 33 B.")
+    n.add("Y_ROW_BYTES", n.D // MX_BLOCK * MX_BLOCK_BYTES, "Bytes of a y row (D / 32 MX33 blocks of 33 B).")
+    n.add("X_ROW_BYTES", n.D // MX_BLOCK * MX_BLOCK_BYTES, "Bytes of an x row (D / 32 MX33 blocks of 33 B).")
+    xs_max = max(width) // MX_BLOCK * MX_BLOCK_BYTES
+    n.add("XS_MAX", xs_max, "Bytes of the largest x slot (an x band of a core, 4 B aligned).")
+    n.add("RING_BYTES", ((n.RING * xs_max + 128 + 63) // 64) * 64,
+          "Bytes of the L1 x ring buffer (contiguous xs slots + 128 B FIFO guard).")
     n.add("ID_BYTES", ID_BYTES, "Bytes of the identity MX matrix of the dequant.")
-    n.add("COL_Y_WORDS", tuple(w // MX_BLOCK * MX_BLOCK_BYTES // 4 for w in width),
-          "32-bit words of a unit of the output stream of a core of column c: a y band, or a state piece.")
-    n.add("Y_UNIT_MAX", max(width) // MX_BLOCK * MX_BLOCK_BYTES, "Bytes of the largest unit (mem tile slot).")
+    col_y_words = tuple(w // MX_BLOCK * MX_BLOCK_BYTES // 4 for w in width)
+    n.add("COL_Y_WORDS", col_y_words,
+          "32-bit words of an x/y band of a core of column c (33 * W / 128), or one state piece.")
+    n.add("Y_UNIT_MAX", max(col_y_words) * 4, "Bytes of the largest x/y unit (mem tile slot).")
     # RTP buffer of a core (int32): the host writes it for each launch
     n.add("RTP_IDX_ROW_COUNT", 0, "Index in the RTP buffer: the x rows processed in this launch.")
     n.add("RTP_IDX_VALID", 1, "Index in the RTP buffer: valid token count (state_out captured at row valid).")
@@ -164,59 +165,59 @@ def make_numbers(config):
     n.add("PP_IDX_RING", 0, "Index in the ping-pong buffer: the x ring slot of the next x row.")
     n.add("PP_IDX_ID", 1, "Index in the ping-pong buffer: not 0 when the identity bytes of the dequant are built.")
     n.add("PP_LEN", 2, "int32 in the ping-pong buffer of a core.")
-    # Shim DMA channels
-    n.add("SHIM_MM2S_CORE0", 0, "Shim MM2S channel of core 0; core k uses SHIM_MM2S_CORE0 + k.")
-    n.add("SHIM_S2MM_Y", 0, "Shim S2MM channel of y and state_out (the units of the 4 cores of a column in turn).")
-    # Shim BDs. MM2S 0, 1 and S2MM 0 use BDs 0..15 (they report on Control32 channel 0), MM2S 2, 3 and S2MM 1 use
-    # BDs 16..31 (channel 1): core k takes SHIM_BD_BANK * (k // 2) + SHIM_BDS_MM2S * (k % 2) + SHIM_BD_*, S2MM 0
-    # takes SHIM_BD_*.
-    n.add("SHIM_BD_BANK", 16, "BDs in a shim BD bank.")
-    n.add("SHIM_BDS_MM2S", 3, "BDs of a shim MM2S channel (w, state_in, x); the next channel of a bank starts after them.")
-    n.add("PKT_HDR", (8, 9, 10, 11), "Packet id of w and state_in of core k (shim MM2S to core S2MM CT_S2MM_HDR).")
-    n.add("PKT_X", (12, 13, 14, 15), "Packet id of the x rows of core k (shim MM2S to core S2MM CT_S2MM_X).")
-    n.add("SHIM_BD_W", 0, "Shim BD of w, on the MM2S channel of a core (from the start of its BDs).")
-    n.add("SHIM_BD_STATE_IN", 1, "Shim BD of state_in, on the MM2S channel of a core.")
-    n.add("SHIM_BD_X", 2, "Shim BD of the x rows, on the MM2S channel of a core.")
-    n.add("SHIM_BD_Y", 2 * 3, "Shim BD of the y rows, on S2MM SHIM_S2MM_Y (after the 2 MM2S channels of a bank).")
-    n.add("SHIM_BD_STATE_OUT", 2 * 3 + 1, "Shim BD of state_out, on S2MM SHIM_S2MM_Y.")
+    # Dual-AXI shim split: SHIM_MM2S_X = 0 and SHIM_MM2S_HDR = 1 on AXI-MM Intf 0 (BDs 0..15)
+    # and SHIM_S2MM_Y = 1 on AXI-MM Intf 1 (BDs 16..31).
+    n.add("SHIM_MM2S_X", 0, "Shim MM2S channel of the x rows (AXI-MM Intf 0, 4 U words a row).")
+    n.add("SHIM_MM2S_HDR", 1, "Shim MM2S channel of w and state_in (AXI-MM Intf 0, 4 W bf16 a row).")
+    n.add("SHIM_S2MM_Y", 1, "Shim S2MM channel of y and state_out (AXI-MM Intf 1, 4 U words a row).")
+    n.add("PKT_HDR", (8, 9, 10, 11), "Packet id of w and state_in of core k (mem MM2S to core S2MM CT_S2MM_HDR).")
+    n.add("SHIM_BD_X", 0, "Shim BD of the x rows, on SHIM_MM2S_X (AXI-MM Intf 0).")
+    n.add("SHIM_BD_W", 1, "Shim BD of w, on SHIM_MM2S_HDR (AXI-MM Intf 0).")
+    n.add("SHIM_BD_STATE_IN", 2, "Shim BD of state_in, on SHIM_MM2S_HDR (AXI-MM Intf 0).")
+    n.add("SHIM_BD_Y", 16, "Shim BD of the y rows, on SHIM_S2MM_Y (AXI-MM Intf 1, BDs 16..31).")
+    n.add("SHIM_BD_STATE_OUT", 17, "Shim BD of state_out, on SHIM_S2MM_Y (AXI-MM Intf 1, BDs 16..31).")
     # make trace
     n.add("TRACE_L", 256, "L of the traced call (host/trace_conv1d_mxint8.cpp).")
     return n
 
 
 def design(n, trace_size=0):
-    ring_ty = vector(n.RING * n.XS_MAX, np.int8)
+    ring_ty = vector(n.RING_BYTES, np.int8)
     xb_ty = vector(n.XB * n.W_MAX, bfloat16)
     w_ty = vector(n.TAPS * n.W_MAX, bfloat16)
     st_ty = vector(n.STATE_ROWS * n.W_MAX, bfloat16)
     id_ty = vector(n.ID_BYTES, np.int8)
-    unit_ty = vector(n.Y_UNIT_MAX, np.int8)
+    unit_ty = vector(n.Y_UNIT_MAX // 4, np.int32)
     work_ty = vector(n.STEP_ROWS * n.W_MAX, np.float32)
     rtp_ty = vector(n.RTP_LEN, np.int32)
     pp_ty = vector(n.PP_LEN, np.int32)
 
-    # Mem tile DMA channels. From the cores (mem north 0..3) the mem switch
-    # reaches S2MM {0,1,2} {0,1,3} {0,1,4,5,6} {0,1,4,5,7} only (AIE4 spec
-    # Figure 6-7): 2, 3, 6, 7 is one match. MM2S 4 and 9 reach each south port.
-    MT_S2MM_Y = (2, 3, 6, 7)  # output stream of core k
-    MT_MM2S_Y = 4             # the units of the 4 cores in turn (reaches south port 0: shim S2MM 0)
+    MT_S2MM_X = 0
+    MT_S2MM_HDR = 1
+    MT_MM2S_X = (0, 1, 2, 3)
+    MT_S2MM_Y = (2, 3, 6, 7)  # MS0 stream of core k
+    MT_MM2S_Y = 4             # the units of the 4 cores in turn (reaches south port 1: shim S2MM 1)
+    MT_MM2S_HDR = 5           # transposed w + state_in packets to cores 0..3
 
     def core_tile(ct, c, k, conv1d_core, zero_int32):
         """Core k of column c: L1 buffers, locks, the core body and its DMA."""
         tag = f"{c}_{k}"
         width = n.COL_WIDTH[c]
-        xs = width // MX_BLOCK * X_UNIT_BYTES  # bytes of a x slot
-        ring = buffer(ct, ring_ty, name=f"cm_ring_{tag}", mem_bank=2)
-        xb = buffer(ct, xb_ty, name=f"cm_xb_{tag}", mem_bank=1)
-        w = buffer(ct, w_ty, name=f"cm_w_{tag}", mem_bank=2)
-        st = buffer(ct, st_ty, name=f"cm_st_{tag}", mem_bank=0)
-        ident = buffer(ct, id_ty, name=f"cm_id_{tag}", mem_bank=3)
-        # fp32 rows of STEP_ROWS rows between the passes (kernel/conv1d_mxint8.cc). Each pass reads and writes
-        # other banks: s 0, d 3.
+        xs = width // MX_BLOCK * MX_BLOCK_BYTES  # bytes of an x slot (132 B * width / 128)
+        # Disjoint L1 banks across every hot loop:
+        #   Bank 0: s, st   (cv_conv4 writes s; rcy_deq_put reads s)
+        #   Bank 1: xb      (cv_conv4 reads xb; rcy_deq_put writes xb)
+        #   Bank 2: ring, w (cv_conv4 reads w; rcy_deq_put pops ring)
+        #   Bank 3: d, ident (+ stack; pass_d writes d; rcy_deq_put reads d)
         s = buffer(ct, work_ty, name=f"cm_s_{tag}", mem_bank=0)
+        st = buffer(ct, st_ty, name=f"cm_st_{tag}", mem_bank=0)
+        xb = buffer(ct, xb_ty, name=f"cm_xb_{tag}", mem_bank=1)
+        ring = buffer(ct, ring_ty, name=f"cm_ring_{tag}", mem_bank=2)
+        w = buffer(ct, w_ty, name=f"cm_w_{tag}", mem_bank=2)
         d = buffer(ct, work_ty, name=f"cm_d_{tag}", mem_bank=3)
-        rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, k))
-        pp = buffer(ct, pp_ty, name=f"cm_pp_{tag}")
+        ident = buffer(ct, id_ty, name=f"cm_id_{tag}", mem_bank=3)
+        rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, k), mem_bank=0)
+        pp = buffer(ct, pp_ty, name=f"cm_pp_{tag}", mem_bank=0)
 
         x_prod = lock(ct, lock_id=LOCK_X_PROD, init=n.RING)
         x_cons = lock(ct, lock_id=LOCK_X_CONS, init=0)
@@ -242,21 +243,53 @@ def design(n, trace_size=0):
             ])
 
     def mem_tile(mt, c):
-        """The mem tile of column c: the units of each core into MT_SLOTS slots, then out in one stream,
-        the units of the 4 cores in turn (a y row: one run of 4 bands)."""
-        unit = 4 * n.COL_Y_WORDS[c]
+        """The mem tile of column c: fans out linear w, state_in and MX33 x rows to the 4 cores,
+        and merges the 4 cores' MX33 MS0 y / state_out units into 4 U output runs in disjoint banks."""
+        width = n.COL_WIDTH[c]
+        u_words = n.COL_Y_WORDS[c]
         cores = range(n.CORES)
-        mt_y = [[buffer(mt, unit_ty, name=f"cm_mt_y{k}_{i}_{c}") for i in range(MT_SLOTS)] for k in cores]
-        y_free = [[lock(mt, init=1) for _ in range(MT_SLOTS)] for _ in cores]
-        y_full = [[lock(mt, init=0) for _ in range(MT_SLOTS)] for _ in cores]
+        mt_step = 131264  # 128 KiB + 192 B (coprime to 24 64-B banks)
+        mt_sub = 4160     # 65 * 64 B (coprime to 24 64-B banks)
+        mt_x = [[buffer(mt, unit_ty, name=f"cm_mt_x{k}_{i}_{c}", address=i * mt_step + k * mt_sub)
+                 for i in range(MT_SLOTS)] for k in cores]
+        mt_y = [[buffer(mt, unit_ty, name=f"cm_mt_y{k}_{i}_{c}", address=(MT_SLOTS + i) * mt_step + k * mt_sub)
+                 for i in range(MT_SLOTS)] for k in cores]
+        mt_w = [buffer(mt, vector(n.TAPS * width, bfloat16), name=f"cm_mt_w{k}_{c}",
+                       address=(2 * MT_SLOTS + k) * mt_step) for k in cores]
+        mt_st = [buffer(mt, vector(n.STATE_ROWS * width, bfloat16), name=f"cm_mt_st{k}_{c}",
+                        address=(2 * MT_SLOTS + n.CORES + k) * mt_step) for k in cores]
+        w_free = [lock(mt, init=1) for _ in cores]
+        w_full = [lock(mt, init=0) for _ in cores]
+        st_free = [lock(mt, init=1) for _ in cores]
+        st_full = [lock(mt, init=0) for _ in cores]
+        x_free = [lock(mt, init=MT_SLOTS) for _ in cores]
+        x_full = [lock(mt, init=0) for _ in cores]
+        y_free = [lock(mt, init=MT_SLOTS) for _ in cores]
+        y_full = [lock(mt, init=0) for _ in cores]
+
+        hdr_s2mm = ([Bd(mt_w[k], w_free[k], w_full[k], length=n.TAPS * width) for k in cores]
+                    + [Bd(mt_st[k], st_free[k], st_full[k], length=n.STATE_ROWS * width) for k in cores])
+        hdr_mm2s = ([Bd(mt_w[k], w_full[k], w_free[k], length=n.TAPS * width,
+                        sizes=(width // n.VEC, n.TAPS, n.VEC), strides=(n.VEC, width, 1),
+                        packet=(0, n.PKT_HDR[k])) for k in cores]
+                    + [Bd(mt_st[k], st_full[k], st_free[k], length=n.STATE_ROWS * width,
+                          packet=(0, n.PKT_HDR[k])) for k in cores])
+
         chains = [
-            Chain(DMAChannelDir.S2MM, MT_S2MM_Y[k],
-                  [Bd(mt_y[k][i], y_free[k][i], y_full[k][i], length=unit) for i in range(MT_SLOTS)])
-            for k in cores
+            Chain(DMAChannelDir.S2MM, MT_S2MM_X,
+                  [Bd(mt_x[k][i], x_free[k], x_full[k], length=u_words) for i in range(MT_SLOTS) for k in cores]),
+            Chain(DMAChannelDir.S2MM, MT_S2MM_HDR, hdr_s2mm),
+            Chain(DMAChannelDir.MM2S, MT_MM2S_HDR, hdr_mm2s),
+            Chain(DMAChannelDir.MM2S, MT_MM2S_Y,
+                  [Bd(mt_y[k][i], y_full[k], y_free[k], length=u_words) for i in range(MT_SLOTS) for k in cores]),
         ]
-        chains.append(Chain(DMAChannelDir.MM2S, MT_MM2S_Y,
-                            [Bd(mt_y[k][i], y_full[k][i], y_free[k][i], length=unit)
-                             for i in range(MT_SLOTS) for k in cores]))
+        for k in cores:
+            chains += [
+                Chain(DMAChannelDir.MM2S, MT_MM2S_X[k],
+                      [Bd(mt_x[k][i], x_full[k], x_free[k], length=u_words) for i in range(MT_SLOTS)]),
+                Chain(DMAChannelDir.S2MM, MT_S2MM_Y[k],
+                      [Bd(mt_y[k][i], y_free[k], y_full[k], length=u_words) for i in range(MT_SLOTS)]),
+            ]
 
         @memtile_dma(mt)
         def _(block):
@@ -293,10 +326,12 @@ def design(n, trace_size=0):
                 core_tile(cores[c][k], c, k, conv1d_core, zero_int32)
             mem_tile(mems[c], c)
 
+            dma_flow(shims[c], n.SHIM_MM2S_X, mems[c], MT_S2MM_X)
+            dma_flow(shims[c], n.SHIM_MM2S_HDR, mems[c], MT_S2MM_HDR)
             for k in range(n.CORES):
-                for pid, ch in ((n.PKT_HDR[k], CT_S2MM_HDR), (n.PKT_X[k], CT_S2MM_X)):
-                    packetflow(pid, shims[c], WireBundle.DMA, n.SHIM_MM2S_CORE0 + k,
-                               [{"dest": cores[c][k], "port": WireBundle.DMA, "channel": ch}])
+                packetflow(n.PKT_HDR[k], mems[c], WireBundle.DMA, MT_MM2S_HDR,
+                           [{"dest": cores[c][k], "port": WireBundle.DMA, "channel": CT_S2MM_HDR}])
+                dma_flow(mems[c], MT_MM2S_X[k], cores[c][k], CT_S2MM_X)
                 flow(cores[c][k], WireBundle.Core, 0, mems[c], WireBundle.DMA, MT_S2MM_Y[k])
             dma_flow(mems[c], MT_MM2S_Y, shims[c], n.SHIM_S2MM_Y)
 
@@ -310,24 +345,24 @@ def design(n, trace_size=0):
 
         # ---- make trace: the units, and one call of TRACE_L rows (a copy of host/conv1d_mxint8_seq.hpp) ----
         from design.common import trace_api as ptrace  # NPU_Visualization (trace.mk sets PYTHONPATH)
-        # Column 0: 4 cores (core unit + mem unit each) and its mem tile, ids 16..24. Data packets use ids 8..15,
+        # Column 0: 4 cores (core unit + mem unit each) and its mem tile, ids 16..24. Data packets use ids 8..11,
         # the token flows 0..COLS-1. Mem tile unit: S2MM y of core 0, MM2S of y.
         traces = ptrace.add_traces(trace_size, cores=cores[0], memtiles=mems[:1],
                                    memtile_channel=(MT_S2MM_Y[0], MT_MM2S_Y), first_packet_id=16)
         L, D = n.TRACE_L, n.D
         for c in range(n.COLS):
-            for k in range(n.CORES):
-                shim_dma_allocation(f"cm_shim_mm2s{k}_{c}", shims[c], DMAChannelDir.MM2S, n.SHIM_MM2S_CORE0 + k)
+            shim_dma_allocation(f"cm_shim_mm2s_x_{c}", shims[c], DMAChannelDir.MM2S, n.SHIM_MM2S_X)
+            shim_dma_allocation(f"cm_shim_mm2s_hdr_{c}", shims[c], DMAChannelDir.MM2S, n.SHIM_MM2S_HDR)
             shim_dma_allocation(f"cm_shim_s2mm_{c}", shims[c], DMAChannelDir.S2MM, n.SHIM_S2MM_Y)
 
         @runtime_sequence(vector(L * n.X_ROW_BYTES // 4, np.int32), vector(n.TAPS * D, bfloat16),
                           vector(n.STATE_ROWS * D, bfloat16), vector(L * n.Y_ROW_BYTES // 4, np.int32),
                           vector(n.STATE_ROWS * D // 2, np.int32))
         def sequence(x, w, state_in, y, state_out):
-            def nd(ch, bd, mem, offset, sizes, strides, packet=None, token=False):
+            def nd(ch, bd, mem, offset, sizes, strides, token=False):
                 """One shim BD: sizes / strides [d3, d2, d1, d0] (the 5-entry form: repeat 1 in front)."""
                 npu_dma_memcpy_nd(metadata=ch, bd_id=bd, mem=mem, offsets=[0, 0, 0, 0, offset], sizes=[1] + sizes,
-                                  strides=[0] + strides, packet=packet, issue_token=token)
+                                  strides=[0] + strides, issue_token=token)
 
             ptrace.start_traces(trace_size, traces)
             for c in range(n.COLS):  # the RTP words before the first push
@@ -335,22 +370,19 @@ def design(n, trace_size=0):
                     npu_rtp_write(core_name(n.RTP_BUF_NAME, c, k), n.RTP_IDX_ROW_COUNT, L)
                     npu_rtp_write(core_name(n.RTP_BUF_NAME, c, k), n.RTP_IDX_VALID, L)
             for c in range(n.COLS):
-                W = n.COL_WIDTH[c]
-                for k in range(n.CORES):
-                    ch = f"cm_shim_mm2s{k}_{c}"
-                    bd = n.SHIM_BD_BANK * (k // 2) + n.SHIM_BDS_MM2S * (k % 2)
-                    at = n.COL_BASE[c] + k * W
-                    hdr, px = (0, n.PKT_HDR[k]), (0, n.PKT_X[k])
-                    nd(ch, bd + n.SHIM_BD_W, w, at, [1, W // n.VEC, n.TAPS, n.VEC], [0, n.VEC, D, 1], hdr)
-                    nd(ch, bd + n.SHIM_BD_STATE_IN, state_in, at, [1, 1, n.STATE_ROWS, W], [0, 0, D, 1], hdr)
-                    nd(ch, bd + n.SHIM_BD_X, x, at // 32 * n.X_UNIT_BYTES // 4, [L, 1, 1, W // 32 * n.X_UNIT_BYTES // 4],
-                       [n.X_ROW_BYTES // 4, 0, 0, 1], px)
-                ch, U = f"cm_shim_s2mm_{c}", n.COL_Y_WORDS[c]
-                nd(ch, n.SHIM_BD_Y, y, n.COL_BASE[c] // 32 * n.MX_BLOCK_BYTES // 4, [L, 1, 1, n.CORES * U],
-                   [n.Y_ROW_BYTES // 4, 0, 0, 1])
-                nd(ch, n.SHIM_BD_STATE_OUT, state_out, n.COL_BASE[c] // 2, [n.STATE_ROWS, 2, n.CORES, U],
+                W, U = n.COL_WIDTH[c], n.COL_Y_WORDS[c]
+                at = n.COL_BASE[c]
+                ch_hdr, ch_x, ch_y = f"cm_shim_mm2s_hdr_{c}", f"cm_shim_mm2s_x_{c}", f"cm_shim_s2mm_{c}"
+                nd(ch_hdr, n.SHIM_BD_W, w, at, [1, n.CORES, n.TAPS, W], [0, W, D, 1])
+                nd(ch_hdr, n.SHIM_BD_STATE_IN, state_in, at, [1, n.CORES, n.STATE_ROWS, W], [0, W, D, 1])
+                nd(ch_x, n.SHIM_BD_X, x, at // 32 * n.MX_BLOCK_BYTES // 4, [L, 1, 1, n.CORES * U],
+                   [n.X_ROW_BYTES // 4, 0, 0, 1])
+                nd(ch_y, n.SHIM_BD_Y, y, at // 32 * n.MX_BLOCK_BYTES // 4, [L, 1, 1, n.CORES * U],
+                   [n.Y_ROW_BYTES // 4, 0, 0, 1], token=True)
+                nd(ch_y, n.SHIM_BD_STATE_OUT, state_out, at // 2, [n.STATE_ROWS, 2, n.CORES, U],
                    [D // 2, W // 2 - U, W // 2, 1], token=True)
             for c in range(n.COLS):
+                npu_dma_wait(f"cm_shim_s2mm_{c}")
                 npu_dma_wait(f"cm_shim_s2mm_{c}")
 
 

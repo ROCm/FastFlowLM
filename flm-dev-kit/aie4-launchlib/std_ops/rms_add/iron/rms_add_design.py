@@ -88,16 +88,18 @@ def make_numbers(config):
     n.add("RTP_BUF_NAME", "ra_rtp", "The RTP buffer of core (c, k) is <RTP_BUF_NAME>_<c>_<k>.")
     n.add("COLS", 3, "Columns of the design.")
     n.add("CORES", 4, "Cores in a column.")
-    n.add("SHIM_MM2S_X", 0, "Shim MM2S channel of w and x.")
-    n.add("SHIM_MM2S_R", 1, "Shim MM2S channel of r.")
-    n.add("SHIM_S2MM_OUT_Y", 0, "Shim S2MM channel of the y rows.")
-    n.add("SHIM_S2MM_OUT_H", 1, "Shim S2MM channel of the h rows.")
+    # When WRITE_H == 0: AXI 0 reads (x on MM2S 0, r on MM2S 1) while AXI 1 writes (y on S2MM 1).
+    # When WRITE_H == 1: AXI 0 does x read + y write (MM2S 0, S2MM 0) while AXI 1 does r read + h write (MM2S 2, S2MM 1).
+    n.add("SHIM_MM2S_X", 0, "Shim MM2S channel of w and x (AXI 0).")
+    n.add("SHIM_MM2S_R", 2 if write_h else 1, "Shim MM2S channel of r.")
+    n.add("SHIM_S2MM_OUT_Y", 0 if write_h else 1, "Shim S2MM channel of the y rows.")
+    n.add("SHIM_S2MM_OUT_H", 1, "Shim S2MM channel of the h rows (AXI 1).")
     n.add("SHIM_BD_W", 0, "Shim BD of w, CORES + PAD times (on SHIM_MM2S_X).")
     n.add("SHIM_BD_X", 1, "Shim BD of the x rows (on SHIM_MM2S_X).")
-    n.add("SHIM_BD_R", 2, "Shim BD of the r rows (on SHIM_MM2S_R).")
-    n.add("SHIM_BD_OUT_Y", 3, "Shim BD of the y rows (on SHIM_S2MM_OUT_Y).")
-    n.add("SHIM_BD_R_PAD", 4, "Shim BD of the r pad rows (on SHIM_MM2S_R).")
-    n.add("SHIM_BD_OUT_Y_PAD", 5, "Shim BD of the y of the pad rows (on SHIM_S2MM_OUT_Y).")
+    n.add("SHIM_BD_R", 18 if write_h else 2, "Shim BD of the r rows (on SHIM_MM2S_R).")
+    n.add("SHIM_BD_OUT_Y", 3 if write_h else 16, "Shim BD of the y rows (on SHIM_S2MM_OUT_Y).")
+    n.add("SHIM_BD_R_PAD", 19 if write_h else 4, "Shim BD of the r pad rows (on SHIM_MM2S_R).")
+    n.add("SHIM_BD_OUT_Y_PAD", 5 if write_h else 17, "Shim BD of the y of the pad rows (on SHIM_S2MM_OUT_Y).")
     n.add("SHIM_BD_OUT_H", 16, "Shim BD of the h rows (on SHIM_S2MM_OUT_H, bank 1).")
     n.add("SHIM_BD_OUT_H_PAD", 17, "Shim BD of the h of the pad rows (on SHIM_S2MM_OUT_H, bank 1).")
     n.add("TRACE_L", 96, "L of the traced call (host/trace_rms_add.cpp).")
@@ -110,9 +112,11 @@ def design(n, trace_size=0):
     pp_ty = vector(n.PP_LEN, np.int32)
     rtp_ty = vector(n.RTP_LEN, np.int32)
 
-    MT_S2MM_X, MT_S2MM_R, MT_S2MM_OUT = 0, 1, 2
+    MT_S2MM_X = 0
+    MT_S2MM_R = 4 if n.WRITE_H else 1
+    MT_S2MM_OUT = (2, 3, 6, 7)
     MT_MM2S_X, MT_MM2S_R, MT_MM2S_OUT = 0, n.CORES, 2 * n.CORES
-    MT_MM2S_OUT_Y, MT_MM2S_OUT_H = MT_MM2S_OUT, MT_MM2S_OUT + 1
+    MT_MM2S_OUT_Y, MT_MM2S_OUT_H = (MT_MM2S_OUT, MT_MM2S_OUT + 1) if n.WRITE_H else (MT_MM2S_OUT + 1, MT_MM2S_OUT)
 
     def core_tile(ct, c, k, row_fn, rms_add_take_w, zero_int32):
         tag = f"{c}_{k}"
@@ -157,11 +161,14 @@ def design(n, trace_size=0):
 
     def mem_tile(mt, c):
         cores = range(n.CORES)
-        x = [buffer(mt, vector(n.CORES * n.D, bfloat16), name=f"ra_mt_x{i}_{c}") for i in range(SLOTS)]
+        x = [buffer(mt, vector(n.CORES * n.D, bfloat16), name=f"ra_mt_x{i}_{c}",
+                    address=i * 131072 + i * 192) for i in range(SLOTS)]
         x_free, x_full = [lock(mt, init=SLOTS) for _ in cores], [lock(mt, init=0) for _ in cores]
-        r = [buffer(mt, vector(n.CORES * n.D, bfloat16), name=f"ra_mt_r{i}_{c}") for i in range(SLOTS)]
+        r = [buffer(mt, vector(n.CORES * n.D, bfloat16), name=f"ra_mt_r{i}_{c}",
+                    address=(2 + i) * 131072 + (2 + i) * 192) for i in range(SLOTS)]
         r_free, r_full = [lock(mt, init=SLOTS) for _ in cores], [lock(mt, init=0) for _ in cores]
-        out = [buffer(mt, vector(n.CORES * n.OUT_LEN, bfloat16), name=f"ra_mt_out{i}_{c}") for i in range(SLOTS)]
+        out = [buffer(mt, vector(n.CORES * n.OUT_LEN, bfloat16), name=f"ra_mt_out{i}_{c}",
+                      address=(4 + i) * 131072 + (4 + i) * 192) for i in range(SLOTS)]
         out_free, out_full = [lock(mt, init=SLOTS) for _ in cores], [lock(mt, init=0) for _ in cores]
         out_mid = [lock(mt, init=0) for _ in cores] if n.WRITE_H else None
 
@@ -191,7 +198,7 @@ def design(n, trace_size=0):
             chains += [
                 Chain(DMAChannelDir.MM2S, MT_MM2S_X + k, [d_part(b, k, x_full, x_free) for b in x]),
                 Chain(DMAChannelDir.MM2S, MT_MM2S_R + k, [d_part(b, k, r_full, r_free) for b in r]),
-                Chain(DMAChannelDir.S2MM, MT_S2MM_OUT + k, [out_part(b, k, out_free, out_full) for b in out]),
+                Chain(DMAChannelDir.S2MM, MT_S2MM_OUT[k], [out_part(b, k, out_free, out_full) for b in out]),
             ]
 
         @memtile_dma(mt)
@@ -236,7 +243,7 @@ def design(n, trace_size=0):
             for k in range(n.CORES):
                 dma_flow(mems[c], MT_MM2S_X + k, cores[c][k], CT_S2MM_X)
                 dma_flow(mems[c], MT_MM2S_R + k, cores[c][k], CT_S2MM_R)
-                dma_flow(cores[c][k], CT_MM2S_OUT, mems[c], MT_S2MM_OUT + k)
+                dma_flow(cores[c][k], CT_MM2S_OUT, mems[c], MT_S2MM_OUT[k])
             dma_flow(mems[c], MT_MM2S_OUT_Y, shims[c], n.SHIM_S2MM_OUT_Y)
             if n.WRITE_H:
                 dma_flow(mems[c], MT_MM2S_OUT_H, shims[c], n.SHIM_S2MM_OUT_H)

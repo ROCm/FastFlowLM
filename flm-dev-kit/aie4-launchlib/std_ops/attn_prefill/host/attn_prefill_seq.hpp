@@ -138,75 +138,103 @@ inline void prefill(npu_utils::npu_sequence &seq, int L, int cap, int kv_rows, i
     if (col_groups(L, c))
       seq.lock_acquire(std::format("{}_{}_0", HDR_LOCK_NAME, c), 1);  // the header is in L1 of core (c, 0)
   const int heads = split ? 1 : KV_HEADS;  // the kv heads of a column
-  for (int j = 0; j < heads; ++j)
-  for (int phase = 0; phase < 3; ++phase)
-  for (int c = 0; c < COLS; ++c) {
-    const uint32_t n = col_groups(L, c);
-    if (!n)
-      continue;
-    const uint32_t rounds = (n + ROWS - 1) / ROWS, pad = rounds * ROWS - n, classes = (rounds + per - 1) / per;
-    const shim_channel ck{c, dma_dir::mm2s, SHIM_K}, cv{c, dma_dir::mm2s, SHIM_V}, cq{c, dma_dir::mm2s, SHIM_Q};
-    [[maybe_unused]] const shim_channel cg{c, dma_dir::mm2s, SHIM_G};  // HAS_GATE only
-    const shim_channel co{c, dma_dir::s2mm, SHIM_OUT};
-    const std::string core0 = std::format("_{}_0", c);
-    const int h = split ? c : j;
-    const uint32_t g0 = group0(L, c), at = g0 * TOKENS * row_words + h * Q_WORDS;
-    if (phase == 2) {
-      seq.npu_dma_wait(co);  // the out of the head
-      continue;
+  for (int j = 0; j < heads; ++j) {
+    // Phase 0a: launch natural V -> V^T transposer across all active columns immediately
+    {
+      std_ops::BdBatch bv(seq);
+      std::vector<npu_utils::uc_op> ops_v;
+      uint32_t r_idx = 0;
+      for (int c = 0; c < COLS; ++c) {
+        if (!col_groups(L, c))
+          continue;
+        const shim_channel ck{c, dma_dir::mm2s, SHIM_K}, co{c, dma_dir::s2mm, SHIM_OUT};
+        const std::string hbuf = HDR_BUF_NAME + std::format("_{}_0", c);
+        const int h = split ? c : j;
+        bv.linear(ck, SHIM_BD_VNAT, i32, v, h * head_words, BLOCK_WORDS, false, false);
+        bv.linear(co, SHIM_BD_OUT, i32, scratch, h * cap_words, BLOCK_WORDS, false, false);
+        ops_v.push_back(npu_utils::uc_read32{r_idx, seq.buffer_addr(hbuf, HDR_IDX_CAP)});
+        ops_v.push_back(npu_utils::uc_write32_d{npu_utils::npu_sequence::shim_bd_addr(ck, SHIM_BD_VNAT, 2), r_idx});
+        ops_v.push_back(npu_utils::uc_write32_d{npu_utils::npu_sequence::shim_bd_addr(co, SHIM_BD_OUT, 2), r_idx});
+        ++r_idx;
+      }
+      bv.emit(ops_v);
+      for (int c = 0; c < COLS; ++c) {
+        if (!col_groups(L, c))
+          continue;
+        seq.npu_push_bd({c, dma_dir::mm2s, SHIM_K}, SHIM_BD_VNAT);
+        seq.npu_push_bd({c, dma_dir::s2mm, SHIM_OUT}, SHIM_BD_OUT, true);
+      }
     }
-    if (phase == 1) {
-      seq.npu_dma_wait(co);  // the V^T of the head is in the scratch buffer
+
+    // Phase 0b (hidden behind Phase-1 V -> V^T compute): configure Q, GATE, K, VT, and OUT BDs across all columns,
+    // push Q + GATE immediately, and queue K right behind VNAT on SHIM_K
+    {
+      std_ops::BdBatch b2(seq);
+      std::vector<npu_utils::uc_op> ops_kv;
+      for (int c = 0; c < COLS; ++c) {
+        const uint32_t n = col_groups(L, c);
+        if (!n)
+          continue;
+        const uint32_t rounds = (n + ROWS - 1) / ROWS, pad = rounds * ROWS - n, classes = (rounds + per - 1) / per;
+        const shim_channel ck{c, dma_dir::mm2s, SHIM_K}, cv{c, dma_dir::mm2s, SHIM_V}, cq{c, dma_dir::mm2s, SHIM_Q};
+        [[maybe_unused]] const shim_channel cg{c, dma_dir::mm2s, SHIM_G};
+        const shim_channel co{c, dma_dir::s2mm, SHIM_OUT};
+        const std::string hbuf = HDR_BUF_NAME + std::format("_{}_0", c);
+        const int h = split ? c : j;
+        const uint32_t g0 = group0(L, c), at = g0 * TOKENS * row_words + h * Q_WORDS;
+
+        b2.copy(cq, SHIM_BD_Q, i32, q, at, {n, 1, TOKENS, Q_WORDS}, {step * row_words, 0, row_words, 1});
+        if constexpr (HAS_GATE)
+          b2.copy(cg, SHIM_BD_GATE, i32, gate, g0 * TOKENS * gate_words + h * Q_WORDS,
+                  {n, 1, TOKENS, Q_WORDS}, {step * gate_words, 0, gate_words, 1});
+        if (pad) {
+          b2.linear(cq, SHIM_BD_Q + 1, i32, scratch, dump, pad * CORE_WORDS);
+          if constexpr (HAS_GATE)
+            b2.linear(cg, SHIM_BD_GATE + 1, i32, scratch, dump, pad * CORE_WORDS);
+        }
+        b2.copy(co, SHIM_BD_OUT + 1, i32, out, at, {n, 1, TOKENS, Q_WORDS}, {step * row_words, 0, row_words, 1},
+                pad == 0, false);
+        if (pad)
+          b2.linear(co, SHIM_BD_OUT + 2, i32, scratch, dump, pad * CORE_WORDS, true, false);
+        for (uint32_t i = 0; i < classes; ++i) {
+          b2.linear(ck, SHIM_BD_K + i, i32, k, h * head_words, BLOCK_WORDS, false, false);
+          b2.copy(cv, SHIM_BD_VT + i, i32, scratch, h * cap_words, {2, TILES, PASS, TILE_WORDS},
+                  {PASS * BLOCK_WORDS, TILE_WORDS, BLOCK_WORDS, 1}, false, false);
+          ops_kv.push_back(npu_utils::uc_read32{0, seq.buffer_addr(hbuf, HDR_IDX_LEN + K_CLASSES * c + i)});
+          ops_kv.push_back(npu_utils::uc_write32_d{npu_utils::npu_sequence::shim_bd_addr(ck, SHIM_BD_K + i, 2), 0});
+          ops_kv.push_back(npu_utils::uc_write32_d{npu_utils::npu_sequence::shim_bd_addr(cv, SHIM_BD_VT + i, 2), 0});
+        }
+      }
+      b2.emit(ops_kv);
+      for (int c = 0; c < COLS; ++c) {
+        const uint32_t n = col_groups(L, c);
+        if (!n)
+          continue;
+        const uint32_t rounds = (n + ROWS - 1) / ROWS, classes = (rounds + per - 1) / per;
+        for (uint32_t i = 0; i < classes; ++i)
+          seq.npu_push_bd({c, dma_dir::mm2s, SHIM_K}, SHIM_BD_K + i, false, std::min(per, rounds - i * per) - 1);
+      }
+    }
+
+    // Phase 1: as each column's V^T completes in scratch, push pre-written VT and OUT BDs immediately
+    for (int c = 0; c < COLS; ++c) {
+      const uint32_t n = col_groups(L, c);
+      if (!n)
+        continue;
+      const uint32_t rounds = (n + ROWS - 1) / ROWS, pad = rounds * ROWS - n, classes = (rounds + per - 1) / per;
+      const shim_channel cv{c, dma_dir::mm2s, SHIM_V}, co{c, dma_dir::s2mm, SHIM_OUT};
+      seq.npu_dma_wait(co);
       for (uint32_t i = 0; i < classes; ++i)
         seq.npu_push_bd(cv, SHIM_BD_VT + i, false, std::min(per, rounds - i * per) - 1);
-      std_ops::BdBatch bo(seq);
-      bo.copy(co, SHIM_BD_OUT + 1, i32, out, at, {n, 1, TOKENS, Q_WORDS}, {step * row_words, 0, row_words, 1},
-              pad == 0);
+      seq.npu_push_bd(co, SHIM_BD_OUT + 1, pad == 0);
       if (pad)
-        bo.linear(co, SHIM_BD_OUT + 2, i32, scratch, dump, pad * CORE_WORDS, true);
-      bo.emit();
-      continue;
+        seq.npu_push_bd(co, SHIM_BD_OUT + 2, true);
     }
-    {
-      // A kv head writes its shim BDs again (the BDs of the head before are complete: its out token came).
-      // The BDs with a run-time length (word 2): the natural V blocks in and the V^T blocks out (the transposer), the
-      // K blocks and the V^T pass units ([pass][d tile][block of the pass][TILE_WORDS]) of a round of each class.
-      // Written with a length of one unit, not pushed; then the uC copies the lengths of the header.
-      std_ops::BdBatch b0(seq);
-      b0.linear(ck, SHIM_BD_VNAT, i32, v, h * head_words, BLOCK_WORDS, false, false);
-      b0.linear(co, SHIM_BD_OUT, i32, scratch, h * cap_words, BLOCK_WORDS, false, false);
-      std::vector<npu_utils::uc_op> ops{npu_utils::uc_read32{0, seq.buffer_addr(HDR_BUF_NAME + core0, HDR_IDX_CAP)}};
-      for (uint32_t i = 0; i < classes; ++i) {
-        b0.linear(ck, SHIM_BD_K + i, i32, k, h * head_words, BLOCK_WORDS, false, false);
-        b0.copy(cv, SHIM_BD_VT + i, i32, scratch, h * cap_words, {2, TILES, PASS, TILE_WORDS},
-                {PASS * BLOCK_WORDS, TILE_WORDS, BLOCK_WORDS, 1}, false, false);
-        ops.push_back(npu_utils::uc_read32{1 + i, seq.buffer_addr(HDR_BUF_NAME + core0, HDR_IDX_LEN + K_CLASSES * c + i)});
-      }
-      ops.push_back(npu_utils::uc_write32_d{npu_utils::npu_sequence::shim_bd_addr(ck, SHIM_BD_VNAT, 2), 0});
-      ops.push_back(npu_utils::uc_write32_d{npu_utils::npu_sequence::shim_bd_addr(co, SHIM_BD_OUT, 2), 0});
-      for (uint32_t i = 0; i < classes; ++i) {
-        ops.push_back(npu_utils::uc_write32_d{npu_utils::npu_sequence::shim_bd_addr(ck, SHIM_BD_K + i, 2), 1 + i});
-        ops.push_back(npu_utils::uc_write32_d{npu_utils::npu_sequence::shim_bd_addr(cv, SHIM_BD_VT + i, 2), 1 + i});
-      }
-      b0.emit(ops);
-      // the transposer, then the K blocks of the rounds (class i: the rounds i per .. i per + per - 1)
-      seq.npu_push_bd(ck, SHIM_BD_VNAT);
-      seq.npu_push_bd(co, SHIM_BD_OUT, true);
-      for (uint32_t i = 0; i < classes; ++i)
-        seq.npu_push_bd(ck, SHIM_BD_K + i, false, std::min(per, rounds - i * per) - 1);
-      // q and gate of the groups of the column (kv head h); a last round with less than ROWS groups reads the dump area
-      std_ops::BdBatch bq(seq);
-      bq.copy(cq, SHIM_BD_Q, i32, q, at, {n, 1, TOKENS, Q_WORDS}, {step * row_words, 0, row_words, 1});
-      if constexpr (HAS_GATE)
-        bq.copy(cg, SHIM_BD_GATE, i32, gate, g0 * TOKENS * gate_words + h * Q_WORDS, {n, 1, TOKENS, Q_WORDS},
-                {step * gate_words, 0, gate_words, 1});
-      if (pad) {
-        bq.linear(cq, SHIM_BD_Q + 1, i32, scratch, dump, pad * CORE_WORDS);
-        if constexpr (HAS_GATE)
-          bq.linear(cg, SHIM_BD_GATE + 1, i32, scratch, dump, pad * CORE_WORDS);
-      }
-      bq.emit();
-    }
+
+    // Phase 2: wait for head output completion across all active columns
+    for (int c = 0; c < COLS; ++c)
+      if (col_groups(L, c))
+        seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_OUT});
   }
 }
 

@@ -1,25 +1,19 @@
 #!/usr/bin/env python3
-"""gen_glu_asm.py - hand-scheduled AIE4 asm of the GLU tail of dqmm_mxint8 (glu_asm.s).
+"""gen_glu_asm.py - hand-scheduled AIE4 asm of GLU bf16 staging + MS0 MX33/raw stream epilogues (glu_asm.s, glus_asm.s).
 
-    python3 gen_glu_asm.py [-o glu_asm.s] [--seed S] [--tries N]
-
-C ABI: extern "C" void mx_glu(const float *acc /*p0*/, const float *tbl /*p1*/, int8_t *y /*p2*/, int rows /*r0*/);
-       extern "C" void mx_glus(bf16 *y /*p0*/, const float *tbl /*p1*/, int rows /*r0*/);
-mx_glu: fp32 rows of 256 B [g 32 | u 32], g and u are rounded to bf16 first. mx_glus: bf16 rows of 128 B, in place.
-tbl = fp32 [4][32], 128-B aligned: 24/17, 2.0, 1.0, -0.0. Row: e = 2^-|g log2e| (vbor with the -0.0 sign mask), d = e + 1, r = (c0 - d c1)(2 - d (c0 - d c1)),
-sig = g < -0.0 ? e r : r (e = 1 at g = +-0, so this is bit-exact), h = bf16(bf16(g sig) u) as glu_tile in dqmm_mx.cc; then 1 conv push of fp32(h) (row [h36], 36 B).
-Modulo schedule of one row (II), NB rows a ZOL trip with rotating registers. rows: a multiple of NB, >= P + NB (header).
-Registers: r0 rows (read once, then r0 = 0), r2 log2e, r3 exp2 bias, r5 1.0, r7 c1, cfg r8 fp32 / r9 bf16 / r10 add; masks r17..r25. g is kept in cm for g sig, sel(1, e) in cm for its multiply (V ops read cm as the first multiplicand).
-r8..r10 are kept in r27..r29. Fifo: p2 / sf / r26, r0 = 0.
-HW rules (verified 2026-11-26, HW run; else the output is not bit-exact): a vst.push.conv reads its source up to
-6 cycles late (GLU_STR=6); no S-slot vconv 1..6 cycles after a conv push (GLU_PW=6); no CH in the bundle of a push
-(GLU_CH0=1). Default command: python3 gen_glu_asm.py (mx_glu II 14, mx_glus II 13).
+C ABI:
+  extern "C" void mx_glu_bf16(const float *acc /*p0*/, const float *tbl /*p1*/, bfloat16 *h /*p2*/, int rows /*r0*/);
+  extern "C" void mx_glus_bf16(const bfloat16 *gu /*p0*/, const float *tbl /*p1*/, bfloat16 *h /*p2*/, int rows /*r0*/);
+  extern "C" void put_n64_ms(const void *src /*p0*/, int n_vecs64 /*r0*/, int tlast /*r1*/);
+  extern "C" void mx_pair_fp32_ms(const float *p0 /*p0*/, const float *p1 /*p1*/, int rows /*r0*/, int tlast /*r1*/);
+  extern "C" void mx_pair_bf16_fp32_ms(const bfloat16 *p0 /*p0*/, const float *p1 /*p1*/, int rows /*r0*/, int tlast /*r1*/);
+  extern "C" void mx_quad_bf16_ms(const bfloat16 *h0 /*p0*/, const bfloat16 *h3 /*p1*/, int panel_bytes /*r0*/, int rows /*r1*/, int tlast /*r2*/);
 """
 import argparse, os, random, subprocess, functools
 
-PEANO = os.environ.get("PEANO_BIN", "/opt/aietools/lnx64.o/tools/peano/bin")
+PEANO = os.environ.get("PEANO_BIN", os.path.join(os.environ.get("AIETOOLS_ROOT", "/opt/aietools"), "lnx64.o/tools/peano/bin"))
 LAND = {"vld": (5, 5), "vldc": (5, 7), "M": (1, 2), "V": (5, 5), "S": (4, 4), "st": (0, 0)}
-READ = {"Vm": (1, 2), "Va": (1, 2), "Mv": (0, 1), "Ms": (-1, 1), "Sv": (0, 1), "st": (0, int(os.environ.get("GLU_STR", "6")))}
+READ = {"Vm": (1, 2), "Va": (1, 2), "Mv": (0, 1), "Ms": (-1, 1), "Sv": (0, 1), "st": (0, 1)}
 EARLY = {"V", "vld", "vldc"}  # an M op reads a vector or load result 1 cycle early (V -> M gap 6)
 FULL = [("lng", "nop"), ("a", "nopa"), ("b", "nopb"), ("s", "nops"), ("x", "nopx"), ("m", "nopm"), ("v", "nopv"),
         ("v2", "nopv2")]
@@ -28,12 +22,12 @@ FILL = {0: [], 2: ["nop"], 4: ["nopa"], 6: ["nopa ; nopb"], 8: ["nopxm"], 10: ["
         20: ["nopa ; nops ; nopxm ; nopv ; nopv2"]}
 for _d in range(22, 32, 2):
     FILL[_d] = FILL[20] + FILL[_d - 20]
-ALLOC_TRIES = 30
-SCONV = {"CBG", "CBU", "CS", "CHB"}
-CH0 = int(os.environ.get("GLU_CH0", "1"))  # no CH conv in the bundle of a push
-PUMIN = int(os.environ.get("GLU_PUMIN", "0"))
-PUD = int(os.environ.get("GLU_PUD", "99"))
-PW = range(1, int(os.environ.get("GLU_PW", "6")) + 1)  # S conv not 1..PW cycles after a conv push
+ALLOC_TRIES = 40
+SCONV = set()
+CH0 = 0
+PUMIN = 0
+PUD = 32
+PW = range(0)
 CONSTS = [("r2", "#0x3fb8aa3b"), ("r3", "#0x445fc010"), ("r5", "#0x3f800000"),
           ("r7", "#0x3ef0f0f1")]
 
@@ -83,8 +77,7 @@ def template(mode):
     add("CS", "s", "S", "vconv.bf16.fp32\t{s}, {sp}", ["s"], [("sp", "Sv")], c="X")
     add("SU", "v", "V", "vmul.f\t{h}, {s}, {u}, r9", ["h"], [("s", "Vm"), ("u", "Vm")])
     add("CHB", "s", "S", "vconv.bf16.fp32\t{hb}, {h}", ["hb"], [("h", "Sv")], c="X")
-    add("CH", "m", "M", "vconv.fp32.bf16\t{hf}, {hb}", ["hf"], [("hb", "Mv")])
-    add("PU0", "s", "st", "vst.push.288.conv.mxint8.fp32\t{hf}, r0, [p2, sf, r26]", [], [("hf", "st")])
+    add("PU0", "s", "st", "vst\t{hb}, [p2], #64", [], [("hb", "st")])
     return ops, vc
 
 
@@ -123,7 +116,7 @@ def schedule(mode, II, rng):
         o.t, o.u = t, s
         used.add((s, t % II))
 
-    for o in ops:  # forward: the chain
+    for o in ops:
         if o.alap:
             continue
         t = 0
@@ -142,7 +135,7 @@ def schedule(mode, II, rng):
                 break
         else:
             return None
-    for o in reversed(ops):  # backward: the late loads and converts
+    for o in reversed(ops):
         if not o.alap:
             continue
         dl = min(c.t - gap(o, kind) for v in o.writes for c, kind in cons[v])
@@ -231,13 +224,7 @@ def check(ops, vc, reg, II, NB, n):
         k = (t, o.u)
         assert k not in slots, f"slot clash {k}: {slots[k]} / {txt}"
         slots[k] = (txt, o)
-    for t, h, o, txt in ev:  # no S conversion 1..PW cycles after a conv push
-        if o.cls == "st":
-            for d in PW:
-                x = slots.get((t + d, "s"))
-                assert not x or x[1].key not in SCONV, f"push hazard {txt} @{t} / {x[0]}"
-            x = slots.get((t, "m"))
-            assert not CH0 or not x or x[1].key != "CH", f"push/CH hazard {txt} @{t} / {x[0]}"
+    prod = {v: o for v_o in ops for v in v_o.writes}
     prod = {v: o for o in ops for v in o.writes}
     W = {}
     for t, h, o, txt in ev:
@@ -257,7 +244,7 @@ def check(ops, vc, reg, II, NB, n):
                     assert other == (v, h) or b < lo or a > r1, f"WAR {txt} @{t} row {h}: {v} in {u} [{lo},{r1}] hit by {other} [{a},{b}]"
     pushes = [(t, h, o.key) for t, h, o, txt in sorted(ev, key=lambda e: e[0]) if o.cls == "st"]
     assert len({t for t, _, _ in pushes}) == n
-    assert [(h, k) for _, h, k in pushes] == [(h, "PU0") for h in range(n)], "push order"
+    assert [(h, k) for _, h, k in pushes] == [(h, "PU0") for h in range(n)], "store order"
 
 
 def assemble(text, obj):
@@ -309,13 +296,41 @@ def setup_lines(name, mode, NB, P):
         seq.append((f"mov\tr{27 + k}, r{8 + k}", []))
     seq += [("mova\tr8, #0x31a", [(3, 1)]), ("mova\tr9, #0x36a", [(4, 1)]), ("mova\tr10, #0", [(5, 1)])]
     seq += [(f"movxm\t{r}, {v}", [(1, 1)]) for r, v in CONSTS]
-    seq += [("mova\tr0, #0", [(1, 1)]), ("mova\tr26, #0", []), ("movx\tcrf2bconvebs, #0x2", []), ("mov\tp3, p0", []),
-            ("mov\tp4, p0", [])]
+    seq += [("mov\tp4, p0", [])]
     seq.append((f"padda\t[p4], #{128 if mode == 'acc' else 64}", [(len(seq) - 1, 2)]))
-    if mode != "acc":
-        seq.append(("mov\tp2, p0", []))
     seq += [(f"movxm\tls, #{name}_loop", []), (f"movxm\tle, #{name}_lend", [])]
     return pack(seq)
+
+
+@functools.lru_cache(maxsize=None)
+def bundle_size(btxt):
+    obj = f"/tmp/glu_bsz_{os.getpid()}.o"
+    r = assemble(f"\t.text\nf:\n\t{btxt}\nf_end:\n", obj)
+    assert r.returncode == 0, btxt
+    syms = subprocess.run([f"{PEANO}/llvm-nm", obj], check=True, capture_output=True, text=True).stdout
+    mp = {l.split()[2]: int(l.split()[0], 16) for l in syms.splitlines() if len(l.split()) == 3}
+    return mp["f_end"] - mp["f"]
+
+
+def compact_zol_body(bundles):
+    """Encode ZOL body bundles compactly (last bundle `lend` forced 32 B), upgrading <=3 bundles to 32 B so body % 32 == 0."""
+    L = len(bundles)
+    comp = [bundle_text(bundles[c], c == L - 1) for c in range(L)]
+    full = [bundle_text(bundles[c], True) for c in range(L)]
+    sz = [bundle_size(t) for t in comp]
+    need = (-sum(sz[:-1])) % 32
+    if need != 0:
+        gains = [(c, 32 - sz[c]) for c in range(L - 1) if sz[c] < 32]
+        dp = {0: []}
+        for c, g in gains:
+            for s, idxs in list(dp.items()):
+                ns = (s + g) % 32
+                if ns not in dp or len(idxs) + 1 < len(dp[ns]):
+                    dp[ns] = idxs + [c]
+        assert need in dp, f"cannot pad ZOL body by {need} B from {[g for _, g in gains]}"
+        for c in dp[need]:
+            comp[c] = full[c]
+    return comp
 
 
 def emit(name, mode, ops, vc, reg, II, NB, fill):
@@ -330,6 +345,7 @@ def emit(name, mode, ops, vc, reg, II, NB, fill):
     k0 = P * II
     for c in range(L):
         assert tl.get(k0 + c, {}) == tl.get(k0 + L + c, {}), f"kernel window cycle {c} differs"
+    body_txt = compact_zol_body([tl.get(k0 + c, {}) for c in range(L)])
     out = [f"\t.section\t.text.{name},\"ax\",@progbits", f"\t.globl\t{name}", "\t.p2align\t5",
            f"\t.type\t{name},@function", f"{name}:"]
     out += ["\t" + f for f in FILL[fill]]
@@ -341,13 +357,13 @@ def emit(name, mode, ops, vc, reg, II, NB, fill):
     for c in range(L):
         if c == L - 1:
             out.append(f"{name}_lend:")
-        out.append("\t" + bundle_text(tl.get(k0 + c, {}), True))
+        out.append("\t" + body_txt[c])
     tend = max(tl)
     for t in range(k0 + 2 * L, tend + 1):
         out.append("\t" + bundle_text(tl.get(t, {}), False))
-    out += ["\tnop"] * 4 + ["\tvst.flush\t[p2, sf, r26]", "\tret\tlr"]
+    out += ["\tnop", "\tret\tlr"]
     out += [f"\tmov\tr{8 + k}, r{27 + k}" for k in range(3)] + ["\tnop"] * 2
-    out += [f".L{name}_end:", f"\t.size\t{name}, .L{name}_end-{name}",
+    out += ["\t.p2align\t5", f".L{name}_end:", f"\t.size\t{name}, .L{name}_end-{name}",
             f"\t.section\t.stack_sizes,\"o\",@progbits,.text.{name}", f"\t.long\t{name}", "\t.byte\t0", ""]
     return out, S, P
 
@@ -406,55 +422,227 @@ def gen(name, mode, seed, tries, iis, nbs):
     return hdr, lines
 
 
+def wrap_fn(name, body):
+    lines = [
+        f"\t.section\t.text.{name},\"ax\",@progbits",
+        f"\t.globl\t{name}",
+        "\t.p2align\t5",
+        f"\t.type\t{name},@function",
+        f"{name}:",
+    ] + ["\t" + b for b in body] + [
+        "\t.p2align\t5",
+        f".L{name}_end:",
+        f"\t.size\t{name}, .L{name}_end-{name}",
+        f"\t.section\t.stack_sizes,\"o\",@progbits,.text.{name}",
+        f"\t.long\t{name}",
+        "\t.byte\t0",
+        "",
+    ]
+    obj = f"/tmp/glu_wrap_{name}_{os.getpid()}.o"
+    r = assemble("\t.text\n" + "\n".join(lines) + "\n", obj)
+    assert r.returncode == 0, f"{name}:\n{r.stderr[:2000]}"
+    return lines
 
-def emit_plain(name, fill):
-    out = [f"\t.section\t.text.{name},\"ax\",@progbits", f"\t.globl\t{name}", "\t.p2align\t5", f"\t.type\t{name},@function", f"{name}:"]
-    out += ["\t" + f for f in FILL[fill]]
-    out += ["\tmov\tp2, p1 ;\tmova\tr2, #-2", "\tlshl\tr1, r0, r2 ;\tmova\tr26, #0", "\tmovx\tcrf2bconvebs, #2",
-            f"\tmova\tr0, #0 ;\tmovxm\tls, #{name}_loop", "\tadd.nc\tlc, r1, #-1", f"\tmovxm\tle, #{name}_lend"]
-    for k in range(5): out.append(f"\tvlda\ty{k}, [p0], #128")
-    out.append(f"{name}_loop:")
-    for c in range(8):
-        if c == 7: out.append(f"{name}_lend:")
-        out.append("\t" + bundle_text({"a": f"vlda\ty{(5 + c) % 8}, [p0], #128", "s": f"vst.push.288.conv.mxint8.fp32\ty{c}, r0, [p2, sf, r26]"}, True))
-    for e in range(3): out.append(f"\tvlda\ty{5 + e}, [p0], #128 ;\tvst.push.288.conv.mxint8.fp32\ty{e}, r0, [p2, sf, r26]")
-    for e in range(3, 8): out.append(f"\tvst.push.288.conv.mxint8.fp32\ty{e}, r0, [p2, sf, r26]")
-    out += ["\tnop"] * 6 + ["\tvst.flush\t[p2, sf, r26]", "\tret\tlr"] + ["\tnop"] * 5 + [f".L{name}_end:", f"\t.size\t{name}, .L{name}_end-{name}", ""]
-    return out
 
-def emit_rows(name, fill):
-    out = [f"\t.section\t.text.{name},\"ax\",@progbits", f"\t.globl\t{name}", "\t.p2align\t5", f"\t.type\t{name},@function", f"{name}:"]
-    out += ["\t" + f for f in FILL[fill]]
-    out += ["\tmov\tp2, p0 ;\tmova\tr2, #-2", "\tlshl\tr1, r0, r2 ;\tmova\tr26, #0", "\tmovx\tcrf2bconvebs, #2",
-            f"\tmova\tr0, #0 ;\tmovxm\tls, #{name}_loop", "\tadd.nc\tlc, r1, #-1", f"\tmovxm\tle, #{name}_lend"]
-    for k in range(7): out.append(f"\tvlda.conv.fp32.bf16\ty{k}, [p0], #64")
-    out.append(f"{name}_loop:")
-    for c in range(9):
-        if c == 8: out.append(f"{name}_lend:")
-        ops_at = {}
-        if c == 0: ops_at["a"] = "vlda.conv.fp32.bf16\ty7, [p0], #64"
-        elif c >= 2: ops_at["a"] = f"vlda.conv.fp32.bf16\ty{c - 2}, [p0], #64"
-        if c < 8: ops_at["s"] = f"vst.push.288.conv.mxint8.fp32\ty{c}, r0, [p2, sf, r26]"
-        out.append("\t" + bundle_text(ops_at, True))
-    out.append("\tvlda.conv.fp32.bf16\ty7, [p0], #64 ;\tvst.push.288.conv.mxint8.fp32\ty0, r0, [p2, sf, r26]")
-    for e in range(1, 8): out.append(f"\tvst.push.288.conv.mxint8.fp32\ty{e}, r0, [p2, sf, r26]")
-    out += ["\tnop"] * 6 + ["\tvst.flush\t[p2, sf, r26]", "\tret\tlr"] + ["\tnop"] * 5 + [f".L{name}_end:", f"\t.size\t{name}, .L{name}_end-{name}", ""]
-    return out
+def gen_copy_n64():
+    """copy_n64(const void *src /*p0*/, void *dst /*p1*/, int n_vecs64 /*r0*/): n_vecs64 >= 1."""
+    body = [
+        "mov\tr1, r0",
+        ".Lcopy_n64_loop:",
+        "vlda\tx0, [p0], #64 ;\tadd\tr1, r1, #-1",
+        "nop",
+        "jnz\tr1, #.Lcopy_n64_loop",
+        "nop",
+        "nop",
+        "nop",
+        "nop",
+        "vst\tx0, [p1], #64",
+        "ret\tlr",
+        "nop",
+        "nop",
+        "nop",
+        "nop",
+        "nop",
+    ]
+    return wrap_fn("copy_n64", body)
 
-def gen_simple(name, fn):
+
+def gen_put_n64_ms():
+    """put_n64_ms(const void *src /*p0*/, int n_vecs64 /*r0*/, int tlast /*r1*/): n_vecs64 % 8 == 0, n_vecs64 >= 16."""
+    body = [
+        "mova\tr2, #-3 ;\tmov\tr28, r1",
+        "lshl\tr1, r0, r2",
+        "add\tr1, r1, #-1",
+        "vlda\tx0, [p0], #64",
+        "vlda\tx1, [p0], #64",
+        "vlda\tx2, [p0], #64",
+        "vlda\tx3, [p0], #64",
+        "vlda\tx4, [p0], #64",
+        ".Lput_n64_loop:",
+        "vlda\tx5, [p0], #64 ;\tvmov\tms, x0 ;\tadd\tr1, r1, #-1",
+        "vlda\tx6, [p0], #64 ;\tvmov\tms, x1",
+        "vlda\tx7, [p0], #64 ;\tvmov\tms, x2 ;\tjnz\tr1, #.Lput_n64_loop",
+        "vlda\tx0, [p0], #64 ;\tvmov\tms, x3",
+        "vlda\tx1, [p0], #64 ;\tvmov\tms, x4",
+        "vlda\tx2, [p0], #64 ;\tvmov\tms, x5",
+        "vlda\tx3, [p0], #64 ;\tvmov\tms, x6",
+        "vlda\tx4, [p0], #64 ;\tvmov\tms, x7",
+        "vlda\tx5, [p0], #64 ;\tvmov\tms, x0",
+        "vlda\tx6, [p0], #64 ;\tvmov\tms, x1",
+        "vlda\tx7, [p0], #64 ;\tvmov\tms, x2 ;\tret\tlr",
+        "vmov\tms, x3",
+        "vmov\tms, x4",
+        "vmov\tms, x5",
+        "vmov\tms, x6",
+        "vmov\tms, x7, r28",
+    ]
+    return wrap_fn("put_n64_ms", body)
+
+
+def flat_slots(step_fn, n_rows, t0, t1):
+    d = {}
+    for u in range(n_rows):
+        for t, s, txt in step_fn(u):
+            if t0 <= t < t1:
+                b = d.setdefault(t, {})
+                assert s not in b, (t, s, b, txt)
+                b[s] = txt
+    return [d.get(t, {}) for t in range(t0, t1)]
+
+
+def gen_zol_fn(name, setup_fn, pro, ker, epi):
+    ker_txt = compact_zol_body(ker)
     fill = 0
     for _ in range(20):
-        lines = fn(name, fill)
-        r = assemble("\t.text\n" + "\n".join(lines) + "\n", f"/tmp/glu_s_{os.getpid()}.o")
-        assert r.returncode == 0, r.stderr[:2000]
-        syms = subprocess.run([f"{PEANO}/llvm-nm", f"/tmp/glu_s_{os.getpid()}.o"], check=True, capture_output=True, text=True).stdout
+        lines = [
+            f"\t.section\t.text.{name},\"ax\",@progbits",
+            f"\t.globl\t{name}",
+            "\t.p2align\t5",
+            f"\t.type\t{name},@function",
+            f"{name}:",
+        ]
+        lines += ["\t" + f for f in FILL[fill]]
+        lines += ["\t" + s for s in setup_fn(name)]
+        lines += ["\t" + bundle_text(b, False) for b in pro]
+        lines.append(f"{name}_loop:")
+        for c, btxt in enumerate(ker_txt):
+            if c == len(ker_txt) - 1:
+                lines.append(f"{name}_lend:")
+            lines.append("\t" + btxt)
+        for b in epi:
+            if "lng" in b:
+                assert len(b) == 1, b
+                lines.append("\t" + b["lng"])
+            else:
+                lines.append("\t" + bundle_text(b, False))
+        lines += [
+            "\t.p2align\t5",
+            f".L{name}_end:",
+            f"\t.size\t{name}, .L{name}_end-{name}",
+            f"\t.section\t.stack_sizes,\"o\",@progbits,.text.{name}",
+            f"\t.long\t{name}",
+            "\t.byte\t0",
+            "",
+        ]
+        obj = f"/tmp/glu_zol_{name}_{os.getpid()}.o"
+        r = assemble("\t.text\n" + "\n".join(lines) + "\n", obj)
+        assert r.returncode == 0, f"{name}:\n{r.stderr[:2000]}"
+        syms = subprocess.run([f"{PEANO}/llvm-nm", obj], check=True, capture_output=True, text=True).stdout
         syms = {l.split()[2]: int(l.split()[0], 16) for l in syms.splitlines() if len(l.split()) == 3}
         lo, le = syms[f"{name}_loop"] - syms[name], syms[f"{name}_lend"] - syms[name]
         if lo % 32 == 0 and le % 32 == 0:
             print(f"{name}: loop @{lo} lend @{le} fill {fill}")
-            return [f"// {name}: loop @{lo} lend @{le}"], lines
+            return lines
         fill = (fill + (32 - lo % 32)) % 32
-    raise AssertionError("no ZOL alignment")
+    raise AssertionError(f"{name}: no ZOL alignment")
+
+
+def gen_pair_ms(name, bf16_p0, bf16_p1=False):
+    """mx_pair_*_ms(p0, p1, rows /*r0*/, tlast /*r1*/): rows >= 4, rows % 2 == 0 -> 4 MX33 blocks/row on MS0."""
+    ld0 = "vlda.conv.fp32.bf16\t{r}, [p0], #64" if bf16_p0 else "vlda\t{r}, [p0], #128"
+    ld1 = "vlda.conv.fp32.bf16\t{r}, [p1], #64" if bf16_p1 else "vlda\t{r}, [p1], #128"
+
+    def step(u):
+        B = 8 * u
+        base = 4 * (u % 2)
+        return [
+            (B + 0, "a", ld0.format(r=f"y{base + 0}")),
+            (B + 2, "a", ld0.format(r=f"y{base + 1}")),
+            (B + 4, "a", ld1.format(r=f"y{base + 2}")),
+            (B + 6, "a", ld1.format(r=f"y{base + 3}")),
+            (B + 7, "s", f"vmov.conv.mxint8.fp32\tms, y{base + 0}, r0"),
+            (B + 9, "s", f"vmov.conv.mxint8.fp32\tms, y{base + 1}, r0"),
+            (B + 11, "s", f"vmov.conv.mxint8.fp32\tms, y{base + 2}, r0"),
+            (B + 13, "s", f"vmov.conv.mxint8.fp32\tms, y{base + 3}, r0"),
+        ]
+
+    R = 8
+    full = flat_slots(step, R, 0, 8 * R + 6)
+    pro = flat_slots(step, R, 0, 8)
+    ker = flat_slots(step, R, 8, 24)
+    for w in range(1, R // 2 - 1):
+        assert flat_slots(step, R, 8 + 16 * w, 24 + 16 * w) == ker
+    epi = flat_slots(step, R, 8 * (R - 1), 8 * R + 6)
+    assert pro + ker * (R // 2 - 1) + epi == full
+    assert not epi[8]
+    epi[8]["lng"] = "ret\tlr"
+    assert epi[13]["s"] == "vmov.conv.mxint8.fp32\tms, y7, r0"
+    epi[13]["s"] = "vmov.conv.mxint8.fp32\tms, y7, r0, r28"
+    setup = lambda nm: [
+        "mova\tr2, #-1 ;\tmovx\tcrf2bconvebs, #2 ;\tmov\tr28, r1",
+        "lshl\tr1, r0, r2",
+        f"movxm\tls, #{nm}_loop",
+        f"movxm\tle, #{nm}_lend",
+        "add.nc\tlc, r1, #-1 ;\tmova\tr0, #0",
+    ]
+    return gen_zol_fn(name, setup, pro, ker, epi)
+
+
+def gen_quad_bf16_ms():
+    """mx_quad_bf16_ms(const bfloat16 *h0 /*p0*/, const bfloat16 *h3 /*p1*/, int panel_bytes /*r0*/, int rows /*r1*/, int tlast /*r2*/)."""
+    def step(u):
+        B = 8 * u
+        base = 4 * (u % 2)
+        return [
+            (B + 0, "a", f"vlda.conv.fp32.bf16\ty{base + 0}, [p0], #64"),
+            (B + 2, "a", f"vlda.conv.fp32.bf16\ty{base + 1}, [p2], #64"),
+            (B + 4, "a", f"vlda.conv.fp32.bf16\ty{base + 2}, [p3], #64"),
+            (B + 6, "a", f"vlda.conv.fp32.bf16\ty{base + 3}, [p1], #64"),
+            (B + 7, "s", f"vmov.conv.mxint8.fp32\tms, y{base + 0}, r0"),
+            (B + 9, "s", f"vmov.conv.mxint8.fp32\tms, y{base + 1}, r0"),
+            (B + 11, "s", f"vmov.conv.mxint8.fp32\tms, y{base + 2}, r0"),
+            (B + 13, "s", f"vmov.conv.mxint8.fp32\tms, y{base + 3}, r0"),
+        ]
+
+    R = 8
+    full = flat_slots(step, R, 0, 8 * R + 6)
+    pro = flat_slots(step, R, 0, 8)
+    ker = flat_slots(step, R, 8, 24)
+    for w in range(1, R // 2 - 1):
+        assert flat_slots(step, R, 8 + 16 * w, 24 + 16 * w) == ker
+    epi = flat_slots(step, R, 8 * (R - 1), 8 * R + 6)
+    assert pro + ker * (R // 2 - 1) + epi == full
+    assert not epi[8] and not epi[10]
+    epi[8]["lng"] = "ret\tlr"
+    epi[10]["x"] = "mov\tm5, r23"
+    assert epi[13]["s"] == "vmov.conv.mxint8.fp32\tms, y7, r0"
+    epi[13]["s"] = "vmov.conv.mxint8.fp32\tms, y7, r0, r28"
+    setup = lambda nm: [
+        "mov\tr23, m5",
+        "mov\tr28, r2",
+        "mov\tm5, r0",
+        "mov\tp2, p0",
+        "mova\tr3, #-1 ;\tmovx\tcrf2bconvebs, #2",
+        "lshl\tr2, r1, r3",
+        "padda\t[p2], m5",
+        f"movxm\tls, #{nm}_loop",
+        "mov\tp3, p2",
+        f"movxm\tle, #{nm}_lend",
+        "add.nc\tlc, r2, #-1 ;\tmova\tr0, #0",
+        "padda\t[p3], m5",
+    ]
+    return gen_zol_fn("mx_quad_bf16_ms", setup, pro, ker, epi)
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -469,13 +657,17 @@ def main():
     iis = [int(x) for x in a.ii.split(",")]
     nbs = [int(x) for x in a.nb.split(",")]
     ban = f"// Generated by gen_glu_asm.py --seed {a.seed} --tries {a.tries} --ii {a.ii} --nb {a.nb}. Do not edit."
-    h1, l1 = gen("mx_glu", "acc", a.seed, a.tries, [x for x in iis if x >= 14] or iis, nbs)
-    hp, lp = gen_simple("mx_plain", emit_plain)
-    open(a.o, "w").write("\n".join([ban] + h1 + hp + ["\t.text"] + l1 + lp) + "\n")
-    h2, l2 = gen("mx_glus", "bf16", a.seed, min(a.tries, 2000), iis, nbs)
-    hr, lr = gen_simple("mx_rows_asm", emit_rows)
-    open(so, "w").write("\n".join([ban] + h2 + hr + ["\t.text"] + l2 + lr) + "\n")
+    h1, l1 = gen("mx_glu_bf16", "acc", a.seed, a.tries, [x for x in iis if x >= 14] or iis, nbs)
+    l_cpy = gen_copy_n64()
+    l_put = gen_put_n64_ms()
+    l_pbf = gen_pair_ms("mx_pair_bf16_fp32_ms", True, False)
+    l_pbb = gen_pair_ms("mx_pair_bf16_ms", True, True)
+    l_quad = gen_quad_bf16_ms()
+    open(a.o, "w").write("\n".join([ban] + h1 + ["\t.text"] + l1 + l_cpy + l_put + l_pbf + l_quad) + "\n")
+    h2, l2 = gen("mx_glus_bf16", "bf16", a.seed, min(a.tries, 2000), iis, nbs)
+    open(so, "w").write("\n".join([ban] + h2 + ["\t.text"] + l2 + l_put + l_pbb + l_quad) + "\n")
     print(f"wrote {a.o} and {so}")
+
 
 if __name__ == "__main__":
     main()

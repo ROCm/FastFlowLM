@@ -95,8 +95,8 @@ def design(n):
         tag = f"{c}_{k}"
         x = [buffer(ct, x_ty, name=f"vd_x{i}_{tag}", mem_bank=1 + i) for i in range(2)]
         w = buffer(ct, w_ty, name=f"vd_w_{tag}", mem_bank=3)
-        pp = buffer(ct, pp_ty, name=f"vd_pp_{tag}")
-        rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, k))
+        pp = buffer(ct, pp_ty, name=f"vd_pp_{tag}", mem_bank=0)
+        rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, k), mem_bank=0)
         x_prod, x_cons = lock(ct, lock_id=0, init=2), lock(ct, lock_id=1, init=0)
         w_prod, w_cons = lock(ct, lock_id=2, init=1), lock(ct, lock_id=3, init=0)
 
@@ -117,12 +117,14 @@ def design(n):
 
     def mem_tile(mt, c):
         cores = range(n.CORES)
-        x = [[buffer(mt, vector(n.HALF_CORES * n.K, bfloat16), name=f"vd_mt_x{h}_{i}_{c}")
+        x = [[buffer(mt, vector(n.HALF_CORES * n.K, bfloat16), name=f"vd_mt_x{h}_{i}_{c}",
+                     address=(2 * h + i) * 131072 + (2 * h + i) * 192)
               for i in range(SLOTS)] for h in range(n.HALVES)]
         x_free, x_full = [lock(mt, init=SLOTS) for _ in cores], [lock(mt, init=0) for _ in cores]
-        w = buffer(mt, vector(n.CORES * n.N * n.K, bfloat16), name=f"vd_mt_w_{c}")
+        w = buffer(mt, vector(n.CORES * n.N * n.K, bfloat16), name=f"vd_mt_w_{c}", address=4 * 131072 + 4 * 192)
         w_free, w_full = [lock(mt, init=1) for _ in cores], [lock(mt, init=0) for _ in cores]
-        out = [buffer(mt, vector(n.CORES * n.N, np.int32), name=f"vd_mt_out{i}_{c}") for i in range(SLOTS)]
+        out = [buffer(mt, vector(n.CORES * n.N, np.int32), name=f"vd_mt_out{i}_{c}",
+                      address=(6 + i) * 131072 + (5 + i) * 192) for i in range(SLOTS)]
         out_free, out_full = [lock(mt, init=SLOTS) for _ in cores], [lock(mt, init=0) for _ in cores]
 
         def x_part(b, k, acq, rel):

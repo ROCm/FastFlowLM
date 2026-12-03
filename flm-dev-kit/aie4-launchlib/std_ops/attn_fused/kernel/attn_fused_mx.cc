@@ -169,7 +169,7 @@ __attribute__((noinline)) void quant_kv_rows(const bf16 *__restrict k_new, const
   fifo_st_flush(p, fs);
 }
 
-/// Pack 4 MX36 blocks (144 B = 36 uint32) into 4 MX33 blocks (132 B = 33 aligned uint32) with word shifts/ors.
+/// Pack 4 288-bit store-FIFO blocks (144 B = 36 uint32) into 4 MX33 blocks (132 B = 33 aligned uint32) with word shifts/ors.
 __attribute__((noinline)) void repack_half132(uint32_t *__restrict dst, const uint32_t *__restrict src) {
   uint32_t rem = 0;
   for (int b = 0; b < 4; b++) {

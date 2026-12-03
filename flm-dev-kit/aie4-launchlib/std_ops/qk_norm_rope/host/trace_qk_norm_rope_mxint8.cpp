@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 // Runs the ELF of the trace build (aiecc, the design's own runtime sequence: one call of TRACE_L rows at pos 0,
-// kv_rows = TRACE_L) with plain XRT, then checks it against an fp32 CPU reference: q (MX36, dequantized) and K
+// kv_rows = TRACE_L) with plain XRT, then checks it against an fp32 CPU reference: q (MX33, dequantized) and K
 // (MXINT8 33-B blocks, dequantized) cos >= 0.999 and rel L2 <= 3e-2, V equal to the MXINT8 pack of the bf16 v.
 // The trace goes to trace.bin.
 //
@@ -58,11 +58,11 @@ int main(int argc, char **argv) {
   std::memset(bo[0].map<char *>(), 0, PARAM_LEN * 4);
   uint16_t *norm = bo[2].map<uint16_t *>(), *rope = bo[3].map<uint16_t *>();
   uint8_t *q = bo[4].map<uint8_t *>(), *k = bo[5].map<uint8_t *>(), *v = bo[6].map<uint8_t *>();
-  std::vector<uint16_t> qkv_bf((size_t)L * ROW);   // qkv is MX36; the CPU check takes the rounded values
+  std::vector<uint16_t> qkv_bf((size_t)L * ROW);   // qkv is MX33; the CPU check takes the rounded values
   {
     std::vector<float> f(qkv_bf.size()), y(f.size());
     for (float &x : f) x = nd(gen);
-    mxint8_ref::round_mx36(f.data(), f.size(), bo[1].map<uint8_t *>(), y.data());
+    mxint8_ref::round_mx33(f.data(), f.size(), bo[1].map<uint8_t *>(), y.data());
     for (size_t i = 0; i < f.size(); ++i) qkv_bf[i] = to_bf16(y[i]);
   }
   const uint16_t *qkv = qkv_bf.data();
@@ -127,7 +127,7 @@ int main(int argc, char **argv) {
         if (is_k) unpack33(k + ((size_t)h * KV_ROWS + t) * MX_ROW_BYTES, &k_got[((size_t)t * KV_HEADS + h) * HEAD_DIM]);
       }
     }
-    mxint8_ref::unpack36(q + (size_t)t * QM_ROW_BYTES, Q_LEN, m.data(), E.data());
+    mxint8_ref::unpack33(q + (size_t)t * QM_ROW_BYTES, Q_LEN, m.data(), E.data());
     mxint8_ref::dequantize(m.data(), E.data(), Q_LEN, &q_got[(size_t)t * Q_LEN]);
     for (int h = 0; h < KV_HEADS; ++h) { // v: the MXINT8 pack of the bf16 row, byte for byte
       for (int i = 0; i < HEAD_DIM; ++i) f[i] = from_bf16(qkv[(size_t)t * ROW + V_AT + h * HEAD_DIM + i]);

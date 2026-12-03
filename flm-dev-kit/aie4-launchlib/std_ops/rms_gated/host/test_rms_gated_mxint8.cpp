@@ -4,10 +4,10 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 // Random rows (x row scales 1, 0.01, 100, 1, 0; z row scales 4, 0.1, 30, 300; w = 0.9 + 0.2 N), x and z
-// quantized to MX36 (common/mxint8_ref), tensors at word offsets of one arena BO. The reference is
+// quantized to MX33 (common/mxint8_ref), tensors at word offsets of one arena BO. The reference is
 // rmsnorm(x) w silu(z) in fp64 of the dequantized x and z, made before any run (stored as fp32).
 // Pass (user 2026-11-25, not bit-exact): the dequantized y against the reference, mxint8_ref::check (MX out),
-// and every 36 B unit of y has the same E 4 times (the MX36 edge).
+// and no 33 B block of y has NaN E = 255 (poison).
 // Each L: a cold call alone (checked), then the runlist of 1 cold call + `--calls` reruns, `--iters` timed runs
 // into a poisoned out; the output of the first timed run is checked (no CPU work between timed runs).
 // `--save FILE` writes the y bytes of every case after the timed run. `--cmp FILE` compares them with a
@@ -34,7 +34,7 @@ using rms_gated_mxint8::HEAD;
 using rms_gated_mxint8::HEADS;
 
 constexpr int D = HEADS * HEAD;        // values of a row
-constexpr int ROW_BYTES = D / 32 * 36; // MX36 bytes of a row
+constexpr int ROW_BYTES = D / 32 * 33; // MX33 bytes of a row
 
 static uint16_t bf16(float f) {
   uint32_t u;
@@ -49,20 +49,20 @@ static float f32(uint16_t b) {
   return f;
 }
 
-/// MX36 rows (n values) -> fp32
-static void dequant36(const uint8_t *u, size_t n, float *v) {
+/// MX33 rows (n values) -> fp32
+static void dequant33(const uint8_t *u, size_t n, float *v) {
   std::vector<int8_t> m(n);
   std::vector<uint8_t> E(n / 32);
-  mxint8_ref::unpack36(u, n, m.data(), E.data());
+  mxint8_ref::unpack33(u, n, m.data(), E.data());
   mxint8_ref::dequantize(m.data(), E.data(), n, v);
 }
 
-/// The fp64 y of L rows (as fp32), from the MX36 x and z rows.
+/// The fp64 y of L rows (as fp32), from the MX33 x and z rows.
 static void reference(const uint8_t *x, const uint8_t *z, const uint16_t *w, int L, float *y) {
   std::vector<float> xf(D), zf(D);
   for (int t = 0; t < L; ++t) {
-    dequant36(x + (size_t)t * ROW_BYTES, D, xf.data());
-    dequant36(z + (size_t)t * ROW_BYTES, D, zf.data());
+    dequant33(x + (size_t)t * ROW_BYTES, D, xf.data());
+    dequant33(z + (size_t)t * ROW_BYTES, D, zf.data());
     for (int h = 0; h < HEADS; ++h) {
       const float *xh = xf.data() + h * HEAD, *zh = zf.data() + h * HEAD;
       double ss = 0;
@@ -75,14 +75,14 @@ static void reference(const uint8_t *x, const uint8_t *z, const uint16_t *w, int
   }
 }
 
-/// MX36 rows of v (L x D fp32) into out; returns the largest E gap of a non-zero block pair (64 values).
+/// MX33 rows of v (L x D fp32) into out; returns the largest E gap of a non-zero block pair (64 values).
 static int quantize_rows(const std::vector<float> &v, int L, uint8_t *out) {
   std::vector<int8_t> m(D);
   std::vector<uint8_t> E(D / 32);
   int gap = 0;
   for (int t = 0; t < L; ++t) {
     mxint8_ref::quantize(v.data() + (size_t)t * D, D, m.data(), E.data());
-    mxint8_ref::pack36(m.data(), E.data(), D, out + (size_t)t * ROW_BYTES);
+    mxint8_ref::pack33(m.data(), E.data(), D, out + (size_t)t * ROW_BYTES);
     for (int b = 0; b < D / 32; b += 2) {
       bool z0 = true, z1 = true;
       for (int i = 0; i < 32; ++i) z0 &= m[32 * b + i] == 0, z1 &= m[32 * b + 32 + i] == 0;
@@ -187,13 +187,12 @@ int main(int argc, char **argv) {
     const uint8_t *y = c.arena.map<uint8_t *>() + c.y_at;
     const size_t n = (size_t)c.L * D;
     Error e;
-    for (size_t u = 0; u < n / 32; ++u)
-      for (int j = 1; j < 4; ++j) e.e_bad += y[u * 36 + 9 * j] != y[u * 36];
+    for (size_t u = 0; u < n / 32; ++u) e.e_bad += y[u * 33] == 255;
     std::vector<float> v(n);
-    dequant36(y, n, v.data());
+    dequant33(y, n, v.data());
     const std::string name = std::format("  L {} {}: y", c.L, when);
     e.ok = mxint8_ref::check(name.c_str(), c.ref.data(), v.data(), n, true) && !e.e_bad;
-    if (e.e_bad) std::printf("  L %d %s: %zu units with 4 different E\n", c.L, when, e.e_bad);
+    if (e.e_bad) std::printf("  L %d %s: %zu blocks with NaN E=255\n", c.L, when, e.e_bad);
     return e;
   };
   auto poison = [](Case &c) {
@@ -233,8 +232,8 @@ int main(int argc, char **argv) {
       size_t diff = 0;
       for (size_t i = 0; i < r; ++i) diff += got[i] != other[i];
       std::vector<float> a((size_t)c.L * D), b((size_t)c.L * D);
-      dequant36(got, a.size(), a.data());
-      dequant36(other.data(), b.size(), b.data());
+      dequant33(got, a.size(), a.data());
+      dequant33(other.data(), b.size(), b.data());
       double md = 0;
       for (size_t i = 0; i < a.size(); ++i) md = std::max(md, (double)std::fabs(a[i] - b[i]));
       std::printf("        vs %s: %zu of %zu bytes differ, largest value change %.3g%s\n", cmp.c_str(), diff, nb, md,

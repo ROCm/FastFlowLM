@@ -104,12 +104,12 @@ __attribute__((noinline)) static void epilogue_gelu(const float *restrict sums, 
 }
 #endif
 
-/// act 2: `tiles` tiles of `steps` MMAC steps; tile t goes to y slot t % 2 (an even count: the slots are back at y0).
-static void group_gelu(bf16 *y0, bf16 *y1, float *sums, int steps, int tiles, int lock_prod, int lock_cons) {
+/// act 1: `tiles` tiles of `steps` MMAC steps; `yp` tracks the active L1 y slot across odd-tile groups and reruns.
+static void group_gelu(bf16 *y0, bf16 *y1, float *sums, int steps, int tiles, int lock_prod, int lock_cons, int &yp) {
   bf16 *const y[2] = {y0, y1};
   for (int t = 0; t < tiles; t++) {
     mm_xr_tile_f32(sums, steps);
-    bf16 *ys = y[t & 1];
+    bf16 *ys = y[(yp + t) & 1];
     acquire_greater_equal(ys, lock_prod, 1);
 #if MM_XR_GELU_C
     epilogue_gelu(sums, ys);
@@ -118,23 +118,25 @@ static void group_gelu(bf16 *y0, bf16 *y1, float *sums, int steps, int tiles, in
 #endif
     release(ys, lock_cons, 1);
   }
+  yp ^= (tiles & 1);
 }
 
-/// One call. `rtp`: the words the host wrote: word 0 = groups << (RTP_ACT_BITS + RTP_TILES_BITS) | tiles << RTP_ACT_BITS | act,
-/// word 1 = `steps` (K / 32: DYN, the MMAC steps of a tile; the leaf takes it as a register argument and runs steps - 3 loop
-/// trips); `go`: the lock the host gave after them. `tiles` (the tiles of a y group: the y group x the passes) is even (the y slots
-/// are back at y0 after a group). The trace sync points (make trace) are the start and the end of each group.
+/// One call. `rtp`: word 0 = groups << (RTP_ACT_BITS + RTP_TILES_BITS) | tiles << RTP_ACT_BITS | act, word 1 = `steps`.
+/// `yp` persists in .bss across rerun calls to stay in step with the core's 2-BD CT_MM2S_Y ring when `tiles` is odd (g = 1).
 extern "C" void mm_call(int *rtp, bf16 *y0, bf16 *y1, float *sums, int lock_prod, int lock_cons, int lock_go) {
+  static int yp;
   acquire_greater_equal(rtp, lock_go, 1);
   const int word = ((volatile int *)rtp)[0], steps = ((volatile int *)rtp)[1];
   const int act = word & ((1 << RTP_ACT_BITS) - 1), tiles = (word >> RTP_ACT_BITS) & ((1 << RTP_TILES_BITS) - 1),
             groups = word >> (RTP_ACT_BITS + RTP_TILES_BITS);
   for (int g = 0; g < groups; g++) {
     trace_sync0();
-    if (act == ACT_GELU)
-      group_gelu(y0, y1, sums, steps, tiles, lock_prod, lock_cons);
-    else
-      mm_xr_tiles(y0, y1, steps, tiles, lock_prod, lock_cons);
+    if (act == ACT_GELU) {
+      group_gelu(y0, y1, sums, steps, tiles, lock_prod, lock_cons, yp);
+    } else {
+      mm_xr_tiles(yp ? y1 : y0, yp ? y0 : y1, steps, tiles, lock_prod, lock_cons);
+      yp ^= (tiles & 1);
+    }
     trace_sync1();
   }
 }

@@ -16,6 +16,7 @@
 
 #include "npu_utils/bind.hpp"
 #include "rms_add_params.hpp"
+#include "seq_common.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -49,14 +50,13 @@ inline void sequence(npu_utils::npu_sequence &seq, int L, Bind x, Bind r, Bind w
       y.byte_offset + last_first * 2 * D > 0xffffffffull ||
       (FMT_OUT_H != FMT_NONE && h.byte_offset + last_first * 2 * D > 0xffffffffull))
     throw std::invalid_argument(std::format("rms_add: L {} is too large (32-bit BD byte offset)", L));
-  std::vector<npu_utils::uc_write32> rtp;
+  std_ops::BdBatch batch(seq);
   for (int c = 0; c < COLS; ++c) {
     const uint32_t n = (uint32_t)column_rows(L, c).count;
     for (int k = 0; n && k < CORES; ++k)
-      rtp.push_back({seq.buffer_addr(std::format("{}_{}_{}", RTP_BUF_NAME, c, k), RTP_IDX_ROW_COUNT),
-                     (n + CORES - 1) / CORES});
+      batch.write(seq.buffer_addr(std::format("{}_{}_{}", RTP_BUF_NAME, c, k), RTP_IDX_ROW_COUNT),
+                  (n + CORES - 1) / CORES);
   }
-  seq.npu_write32_chain(rtp);
   for (int c = 0; c < COLS; ++c) {
     const Range rows = column_rows(L, c);
     if (!rows.count)
@@ -65,19 +65,20 @@ inline void sequence(npu_utils::npu_sequence &seq, int L, Bind x, Bind r, Bind w
         ych{c, dma_dir::s2mm, SHIM_S2MM_OUT_Y}, hch{c, dma_dir::s2mm, SHIM_S2MM_OUT_H};
     const uint32_t n = (uint32_t)rows.count, at = (uint32_t)rows.first * D;
     const uint32_t pad = (CORES - n % CORES) % CORES;
-    shim_copy(seq, xch, SHIM_BD_W, Dtype::bf16, w, 0, {1, 1, CORES + pad, D}, {0, 0, 0, 1});
+    batch.copy(xch, SHIM_BD_W, Dtype::bf16, w, 0, {1, 1, CORES + pad, D}, {0, 0, 0, 1});
     if (pad) {
-      shim_copy(seq, rch, SHIM_BD_R_PAD, Dtype::bf16, r, at, {1, 1, pad, D}, {0, 0, 0, 1});
-      shim_copy(seq, ych, SHIM_BD_OUT_Y_PAD, Dtype::bf16, y, at, {1, 1, pad, D}, {0, 0, 0, 1});
+      batch.copy(rch, SHIM_BD_R_PAD, Dtype::bf16, r, at, {1, 1, pad, D}, {0, 0, 0, 1});
+      batch.copy(ych, SHIM_BD_OUT_Y_PAD, Dtype::bf16, y, at, {1, 1, pad, D}, {0, 0, 0, 1});
       if constexpr (FMT_OUT_H != FMT_NONE)
-        shim_copy(seq, hch, SHIM_BD_OUT_H_PAD, Dtype::bf16, h, at, {1, 1, pad, D}, {0, 0, 0, 1});
+        batch.copy(hch, SHIM_BD_OUT_H_PAD, Dtype::bf16, h, at, {1, 1, pad, D}, {0, 0, 0, 1});
     }
-    shim_linear(seq, xch, SHIM_BD_X, Dtype::bf16, x, at, n * D);
-    shim_linear(seq, rch, SHIM_BD_R, Dtype::bf16, r, at, n * D);
-    shim_linear(seq, ych, SHIM_BD_OUT_Y, Dtype::bf16, y, at, n * D, true);
+    batch.linear(xch, SHIM_BD_X, Dtype::bf16, x, at, n * D);
+    batch.linear(rch, SHIM_BD_R, Dtype::bf16, r, at, n * D);
+    batch.linear(ych, SHIM_BD_OUT_Y, Dtype::bf16, y, at, n * D, true);
     if constexpr (FMT_OUT_H != FMT_NONE)
-      shim_linear(seq, hch, SHIM_BD_OUT_H, Dtype::bf16, h, at, n * D, true);
+      batch.linear(hch, SHIM_BD_OUT_H, Dtype::bf16, h, at, n * D, true);
   }
+  batch.emit();
   for (int c = 0; c < COLS; ++c)
     if (column_rows(L, c).count) {
       seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_S2MM_OUT_Y});

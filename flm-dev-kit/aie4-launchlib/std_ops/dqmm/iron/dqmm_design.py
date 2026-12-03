@@ -97,7 +97,6 @@ from aie4_hw import CORE_LOCK_BASE
 
 # The model numbers in the config: {key: (type, doc)}
 CONFIG = {
-    "AB_K": (int, "K of dqmm_ab (alpha | beta, bf16 W): the hidden size of the model. The only program with a K built in."),
     "K_PAD": (int, "Padding granule of K of the run-time programs (dqmm, dqmm_s): K is a multiple of it."),
     "X_K": (int, "K of the x store of the run-time images dqmm and dqmm_s: the largest K of a call (a multiple of K_PAD)."),
     "X_ROWS": (int, "Rows of x in one mem tile block of the use-once image dqmm: 32, 64 or 128 (the largest L block of a call)."),
@@ -128,7 +127,6 @@ K_CHUNKS_MAX = 31  # the RTP word has 5 bits for the K chunks of a call
 # dqmm_m2_dyn = k="V_DIM" m_tiles=2 dyn=1.
 PROGRAMS = {
     "dqmm": dict(k="X_K", glu=0, bf16w=0, m_tiles=4, trace_l=128, trace_n=2048, dyn=1),
-    "dqmm_ab": dict(k="AB_K", glu=0, bf16w=1, m_tiles=2, trace_l=256, trace_n=256),
 }
 
 FIRST_ROW = 2  # array row of the first core
@@ -197,20 +195,20 @@ def add_panel_numbers(n, k_total, glu, bf16w, m_tiles):
 
 
 def read_config(n, config):
-    """Read the config into the numbers `n` and check the keys that every program has (dqmm_o_design.py and dqmm_s_design.py also call
-    this). An old config (D, V_DIM, MOE_I; no X_K, X_ROWS, STREAM_ROWS, AB_K) stops with a message."""
+    """Read the config into the numbers `n` and check the keys that every program has (dqmm_s_design.py and dqmm_k_design.py also call
+    this). Old keys (D, V_DIM, MOE_I, AB_K) stop with a message."""
     with open(config, "rb") as f:
         keys = tomllib.load(f).keys()
-    gone = [k for k in ("V_DIM", "MOE_I") if k in keys]
-    if gone or "D" in keys:
-        sys.exit(f"{config}: the keys D, V_DIM and MOE_I are gone (stage D, 2026-11-13): the call gives K, L and N, so no program needs the model's "
-                 f"sizes. D is now AB_K (K of dqmm_ab); V_DIM and MOE_I: delete them. New keys: X_K, X_ROWS (image dqmm), STREAM_ROWS (image dqmm_s).")
-    new = [k for k in ("AB_K", "X_K", "X_ROWS", "STREAM_ROWS") if k not in keys]
+    gone = [k for k in ("D", "V_DIM", "MOE_I", "AB_K") if k in keys]
+    if gone:
+        sys.exit(f"{config}: the keys {', '.join(gone)} are gone: the call gives K, L and N, and bf16 alpha | beta runs on std_ops/mm. "
+                 f"Keep only K_PAD, X_K, X_ROWS and STREAM_ROWS.")
+    new = [k for k in ("X_K", "X_ROWS", "STREAM_ROWS") if k not in keys]
     if new:
         sys.exit(f"{config}: the key{'s' if len(new) > 1 else ''} {', '.join(new)} {'are' if len(new) > 1 else 'is'} missing. "
-                 f"AB_K is K of dqmm_ab; X_K is K of the x store of the run-time images dqmm and dqmm_s (the largest K of a call, a multiple of K_PAD); "
+                 f"X_K is K of the x store of the run-time images dqmm and dqmm_s (the largest K of a call, a multiple of K_PAD); "
                  f"X_ROWS the rows of x in a mem tile block of dqmm (32, 64 or 128); STREAM_ROWS the rows of x that dqmm_s holds at K = X_K "
-                 f"(a multiple of 256). The defaults: AB_K = 2048, X_K = 4096, X_ROWS = 128, STREAM_ROWS = 256.")
+                 f"(a multiple of 256). The defaults: X_K = 4096, X_ROWS = 128, STREAM_ROWS = 256.")
     n.load_config(config, CONFIG)
     if n.K_PAD <= 0 or n.X_K <= 0 or n.X_K % n.K_PAD:
         sys.exit(f"{config}: X_K {n.X_K} must be a positive multiple of K_PAD {n.K_PAD}")

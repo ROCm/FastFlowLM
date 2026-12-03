@@ -5,20 +5,21 @@
 	.p2align	5
 	.type	rcy_deq_put,@function
 rcy_deq_put:
-	nopa ; nopb ; nops ; nopxm ; nopv
+	nopa ; nops ; nopxm ; nopv ; nopv2
+	nop
 	mov	r27, r9
 	mova	r9, #777
-	mova	m4, #144
-	mova	m0, #0
+	mova	m4, #132
+	mova	r6, #0
 	mov	p5, p1
-	movs	dn0, m0
+	vbcst.32	y7, r6
 	movxm	r2, #1065353216
 	vbcst.32	y1, r2
 	movxm	r3, #2129859015
 	vbcst.32	y6, r3
 	mov	p4, p1
-	movs	dj0, m0
-	movs	dc1, m0
+	vmov	cmal0, y7
+	vmov	cmah0, y7
 	nop
 	mov	r1, r0
 	mova	r0, #0
@@ -34,8 +35,8 @@ rcy_deq_put:
 	nop
 	vldb	y2, [p5], #128
 	movx	r25, #0 ;	mov	p1, p2
-	vldb.fill	[p1, lf1, r25] ;	padda	[p2], m4 ;	movs	dc0, dc1
-	vldb	y3, [p5], #128 ;	vlda.pop.ebs8.2d	mxi_y0, [p1, lf1, r25, d0]
+	vldb.fill	[p1, lf1, r25] ;	padda	[p2], m4
+	vldb	y3, [p5], #128 ;	vlda.pop	mxi_y0, [p1, lf1, r25]
 	nop
 	vsub.32	x8, x12, x4 ;	vldb	y4, [p5], #128
 	vsub.32	x9, x12, x5
@@ -56,8 +57,8 @@ rcy_deq_put_loop:
 	nop ;	nopa ;	vldb	y4, [p0], #128 ;	nops ;	nopx ;	vsub.32	x4, x12, x4 ;	vmac.f	y5, y4, y3, y4, r8 ;	nopv2
 	nop ;	nopa ;	vldb	y2, [p5], #128 ;	nops ;	nopx ;	vsub.32	x5, x12, x5 ;	vmac.f	y4, y7, y7, y7, r8 ;	nopv2
 	nop ;	nopa ;	vldb	y5, [p0], #128 ;	nops ;	movx	r25, #0 ;	mov	p1, p2 ;	vmac.f	y7, y2, y5, y2, r8 ;	nopv2
-	nop ;	padda	[p2], m4 ;	vldb.fill	[p1, lf1, r25] ;	movs	dc0, dc1 ;	nopx ;	vsub.32	x6, x12, x6 ;	nopv ;	nopv2
-	nop ;	vlda.pop.ebs8.2d	mxi_y0, [p1, lf1, r25, d0] ;	vldb	y3, [p5], #128 ;	vmov.conv.mxint8.fp32	ms, y5, r0 ;	nopx ;	vsub.32	x7, x12, x7 ;	vmul.f	y7, y4, y5, r8 ;	nopv2
+	nop ;	padda	[p2], m4 ;	vldb.fill	[p1, lf1, r25] ;	nops ;	nopx ;	vsub.32	x6, x12, x6 ;	nopv ;	nopv2
+	nop ;	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb	y3, [p5], #128 ;	vmov.conv.mxint8.fp32	ms, y5, r0 ;	nopx ;	vsub.32	x7, x12, x7 ;	vmul.f	y7, y4, y5, r8 ;	nopv2
 	nop ;	nopa ;	vldb	y5, [p0], #128 ;	nops ;	nopx ;	nopm ;	vmac.f	y7, y3, y4, y3, r8 ;	nopv2
 	nop ;	nopa ;	vldb	y4, [p5], #128 ;	nops ;	nopx ;	vsub.32	x8, x12, x4 ;	vmul.f	y5, y5, y7, r8 ;	nopv2
 	nop ;	nopa ;	nopb ;	nops ;	nopx ;	vsub.32	x9, x12, x5 ;	nopv ;	nopv2
@@ -90,6 +91,7 @@ rcy_deq_put_lend:
 	nop
 	mov	r9, r27
 	vmov.conv.mxint8.fp32	ms, y7, r0 ;	mov	r8, r26
+	.p2align	5
 .Lrcy_deq_put_end:
 	.size	rcy_deq_put, .Lrcy_deq_put_end-rcy_deq_put
 	.section	.stack_sizes,"o",@progbits,.text.rcy_deq_put

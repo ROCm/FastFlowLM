@@ -41,12 +41,12 @@ trace_toml = "trace_mxint8.toml"
 [designs.mxint8.asms]
 rms_gated_mxint8 = ["kernel/asm/rms_gated_mx.s"]
 [designs.mxint8.io]
-in = { x = "mx36", z = "mx36", w = "bf16" }
-out = { y = "mx36" }
+in = { x = "mx33", z = "mx33", w = "bf16" }
+out = { y = "mx33" }
 notes = ""
 [[designs.mxint8.combo]]
 name = "mxint8_default"
-types = { x = "mx36", z = "mx36", w = "bf16", y = "mx36" }
+types = { x = "mx33", z = "mx33", w = "bf16", y = "mx33" }
 mode = ""
 program = "rms_gated_mxint8"
 api = "metadata"

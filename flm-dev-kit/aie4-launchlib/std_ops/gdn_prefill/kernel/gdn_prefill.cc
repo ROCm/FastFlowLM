@@ -134,10 +134,10 @@ static __attribute__((noinline)) void inv_norms(const bf16 *restrict q, const bf
   const int nn = ntok < SUB_MIN ? SUB_MIN : ntok;
 #pragma clang loop min_iteration_count(SUB_MIN)
   for (int t = 0; t < nn; t++) {
-    accf sq = aie::zeros<accfloat, LANES>();
-    accf sk = aie::zeros<accfloat, LANES>();
+    accf sq = aie::mul_square(aie::load_v<LANES>(q));
+    accf sk = aie::mul_square(aie::load_v<LANES>(k));
 #pragma unroll
-    for (int i = 0; i < KB; i++) {
+    for (int i = 1; i < KB; i++) {
       sq = aie::mac_square(sq, aie::load_v<LANES>(q + i * LANES));
       sk = aie::mac_square(sk, aie::load_v<LANES>(k + i * LANES));
     }
@@ -352,6 +352,7 @@ static __attribute__((noinline)) void init_yo(float *restrict x, float *restrict
 /// o_i = G_i P_i + sum_{j<=i} cq_ij u_j (rows CHUNK ..), for the n tokens of the chunk. g: the coefficient rows
 /// of coef_rows.
 extern "C" void gdn_coef_asm(float *g, const bf16 *onehot, const float *scr, int n);
+extern "C" void gdn_yo2_asm(float *xp, const float *gm, const bf16 *vb, const float *scr, int n, float one);
 extern "C" void gdn_sub_asm(float *xp, const float *g, int n);
 static __attribute__((noinline)) void substitute(float *xp, const float *restrict g, int n) {
 #pragma clang loop min_iteration_count(1)
@@ -570,7 +571,10 @@ static void prefill(const Bufs &bf, int L, int nr, int head0, int vcol) {
         gates(A[j], dt_bias[j], n, scr);
         if constexpr (KB == 4 && ROWS == 64 && LANES == 32 && ROW == 64 && MAT == 2048) gdn_mmac_rows_asm(kq, bf.pt0, xp); else mmac_rows_c(kq, bf.pt0, xp); // X, P of the hi piece
         if constexpr (KB == 4 && ROWS == 64 && LANES == 32 && ROW == 64 && MAT == 2048) gdn_mmac_rows_asm(kq, bf.pt1, gm); else mmac_rows_c(kq, bf.pt1, gm); // X, P of the lo piece
-        init_yo(xp, xp + CHUNK * VC, gm, gm + CHUNK * VC, vb, scr, n);
+        if constexpr (CHUNK == 32 && VC == 64 && LANES == 32 && SUB_MIN == 4 && SCR_BETA == 96 && SCR_G == 128 && SCR_BG == 160)
+          gdn_yo2_asm(xp, gm, vb, scr, n, 1.0f);
+        else
+          init_yo(xp, xp + CHUNK * VC, gm, gm + CHUNK * VC, vb, scr, n);
         if constexpr (KB == 4 && ROWS == 64 && LANES == 32 && ROW == 64 && MAT == 2048) gdn_mmac_rows_asm(kq, kq, gm); else mmac_rows_c(kq, kq, gm);     // K^ K^^T, Q^ K^^T
         if constexpr (CHUNK == 32 && ROW == 64 && LANES == 32 && SUB_MIN == 4 && SCR_DECAY == 64 && SCR_BETA == 96)
           gdn_coef_asm(gm, onehot, scr, n);

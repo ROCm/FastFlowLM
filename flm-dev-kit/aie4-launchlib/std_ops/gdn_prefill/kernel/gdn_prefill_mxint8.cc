@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 // One call is one launch: L = rtp[RTP_IDX_L] tokens on nr units (units, blocks of T tokens, locks and state layout
-// as in gdn_prefill/bf16/kernel/gdn_prefill.cc). Input q, k, v rows are MXINT8 (33 B blocks of 32 along DK / DV);
+// as in gdn_prefill/bf16/kernel/gdn_prefill.cc). Input q, k, v rows are MX33 (33 B blocks of 32 along DK / DV);
 // deq_block makes them bf16 per T block with the identity MX MMAC (exact), then the bf16 chunk math runs unchanged.
 // A chunk is CHUNK = 2 T tokens.
 // Any L >= 1 works: a last chunk of fewer tokens has null tokens. For a chunk (K^, Q^: the l2-normed keys and
@@ -136,10 +136,10 @@ static __attribute__((noinline)) void inv_norms(const bf16 *restrict q, const bf
   const int nn = ntok < SUB_MIN ? SUB_MIN : ntok;
 #pragma clang loop min_iteration_count(SUB_MIN)
   for (int t = 0; t < nn; t++) {
-    accf sq = aie::zeros<accfloat, LANES>();
-    accf sk = aie::zeros<accfloat, LANES>();
+    accf sq = aie::mul_square(aie::load_v<LANES>(q));
+    accf sk = aie::mul_square(aie::load_v<LANES>(k));
 #pragma unroll
-    for (int i = 0; i < KB; i++) {
+    for (int i = 1; i < KB; i++) {
       sq = aie::mac_square(sq, aie::load_v<LANES>(q + i * LANES));
       sk = aie::mac_square(sk, aie::load_v<LANES>(k + i * LANES));
     }
@@ -161,20 +161,20 @@ static __attribute__((noinline)) void inv_norms(const bf16 *restrict q, const bf
   aie::store_v(iq, y);
 }
 
-// Hand asm (asm/gen_deq_asm.py): the token loop, 6 cycles a token (at least 4 tokens): q, k, v pops, 5 MMAC
-// (zero acc), 5 vst.conv; tq rows [q | k] contiguous, vr rows VC bf16 apart.
-extern "C" void gdn_deq_asm(const uint8_t *qk, const uint8_t *vm, int nn, bf16 *tq, bf16 *vr, int qk_step,
-                            int v_step);
-static_assert(QK_K_OFF == 132 && TQ_STEP == 4 * 2 * LANES && VC == 2 * LANES && SUB_MIN >= 4, "gdn_deq_asm sizes");
+// Hand asm (asm/gen_deq_asm.py): the token loop, 6 cycles a token (at least 4 tokens): q, k, v MX33 pops (132 B),
+// 5 MMAC (zero acc), 5 vst.conv; tq rows [q | k] contiguous, vr rows VC bf16 apart; vm points at the 66 B MX33 half.
+extern "C" void gdn_deq_asm(const uint8_t *qk, const uint8_t *vm, int nn, bf16 *tq, bf16 *vr, int qk_k_off, int v_step);
+static_assert(QK_TOK_BYTES == 2 * QK_K_OFF && TQ_STEP == 4 * 2 * LANES && VC == 2 * LANES && SUB_MIN >= 4,
+              "gdn_deq_asm sizes");
 
-/// MXINT8 to bf16 for the tokens 0 .. nn - 1 of a block, exact (the identity MX MMAC: m / 64 2^(E - 127) has 7 bits):
-/// q, k of the core's head (a pop at qk, at qk + QK_K_OFF) to tq [T][q | k][DK]; the VC v of the unit (the first 2
-/// blocks of a pop at vm) to the rows vr (VC bf16 apart). stage: put the identity into the matrix (once a chunk:
-/// nothing between the 2 blocks of a chunk uses the matrix).
+/// MX33 to bf16 for the tokens 0 .. nn - 1 of a block, exact (the identity MX MMAC: m / 64 2^(E - 127) has 7 bits):
+/// q, k of the core's head (a pop at qk, at qk + QK_K_OFF) to tq [T][q | k][DK]; the VC v of the unit (66 B MX33 at vm)
+/// to the rows vr (VC bf16 apart). stage: put the identity into the matrix (once a chunk).
 static __attribute__((noinline)) void deq_block(const uint8_t *restrict qk, const uint8_t *restrict vm, int nn,
-                                         const uint8_t *restrict idm, bf16 *restrict tq, bf16 *restrict vr,
-                                         bool stage) {
-  static_assert(VC == 2 * MX_BLOCK && DK == 4 * MX_BLOCK, "a pop is a q (k) head; one MMAC vec is the v of a unit");
+                                                const uint8_t *restrict idm, bf16 *restrict tq, bf16 *restrict vr,
+                                                bool stage) {
+  static_assert(VC == 2 * MX_BLOCK && DK == 4 * MX_BLOCK && VH_BYTES == MX_POP_BYTES,
+                "a pop is a q (k, v) head (4 MX33 blocks = 132 B)");
   if (stage) {
     fifo_state_t fb;
 #pragma clang loop unroll(disable)
@@ -185,7 +185,7 @@ static __attribute__((noinline)) void deq_block(const uint8_t *restrict qk, cons
     }
     staging_to_matrix_m64x64mxint8();
   }
-  gdn_deq_asm(qk, vm, nn, tq, vr, QK_TOK_BYTES - QK_K_OFF, V_TOK_BYTES);
+  gdn_deq_asm(qk, vm, nn, tq, vr, QK_K_OFF, V_TOK_BYTES);
 }
 
 /// One input block of ntok tokens into the chunk rows t0 .. t0 + T - 1: K^ row r and Q^ row CHUNK + r of each k
@@ -193,8 +193,8 @@ static __attribute__((noinline)) void deq_block(const uint8_t *restrict qk, cons
 /// (the block is not read there).
 extern "C" void gdn_ingest_norm_asm(const bf16 *q, const bf16 *k, const float *siq, const float *sik, bf16 *kr, bf16 *qr, int nn, int qk_tail_bytes);
 static __attribute__((noinline)) void ingest(const uint8_t *restrict in, int t0, int ntok, int h, int vcol,
-                                      bf16 *restrict kq, bf16 *restrict vb, float *restrict scr, bf16 *restrict tq,
-                                      const uint8_t *restrict idm) {
+                                             bf16 *restrict kq, bf16 *restrict vb, float *restrict scr, bf16 *restrict tq,
+                                             const uint8_t *restrict idm) {
   // the q, k head of this core in the round: the v head of the round (vcol / DV) when the round has 2 (GROUP 1)
   const unsigned uv = (unsigned)vcol;
   const uint8_t *qk = in + (QK_ROUND == 2 ? uv / DV * QH_BYTES : 0);
@@ -323,7 +323,7 @@ static_assert(MAT == 2048 && LANES == 32, "gdn_pieces_asm sizes");
 /// The 2 bf16 pieces of the state (lo: v 0 .. LANES - 1, hi: the next LANES v; [DK k][LANES v] fp32 each) as MMAC
 /// matrices: pt0 (hi piece), pt1 (lo piece) = [KB][VC v][LANES k]. nat: room for 4 matrices. S0_PIECES 1: pt0 only.
 static __attribute__((noinline)) void make_pieces(const float *restrict lo, const float *restrict hi, bf16 *restrict nat,
-                                           const bf16 *restrict onehot, bf16 *restrict pt0, bf16 *restrict pt1) {
+                                                  const bf16 *restrict onehot, bf16 *restrict pt0, bf16 *restrict pt1) {
 #pragma clang loop unroll(disable)
   for (int h = 0; h < 2; h++) {
     // 2 k blocks: the rows of the even v (lo | hi lanes 0, 2, ..) and of the odd v of each piece to nat (even hi,
@@ -483,23 +483,30 @@ static __attribute__((noinline)) void upd_rows(float *restrict lo, float *restri
   }
 }
 
+extern "C" void gdn_upd1_asm(float *lo, float *hi, const bf16 *kt, const bf16 *gm, float gl);
+
 /// The state update of a chunk on the MMAC: S = G_C S + K^^T U', u'_t = R_t u_t in U_PIECES bf16 pieces.
 /// kq: K^ | Q^ rows (then the place of the natural u' pieces); xp: the u rows, then the place of K^^T (the o
 /// rows are sent); gm: the place of the transposed u' pieces.
 static __attribute__((noinline)) void update(float *restrict lo, float *restrict hi, bf16 *restrict kq, float *restrict xp,
-                                      bf16 *restrict gm, bf16 *restrict tq, const bf16 *restrict onehot, const float *restrict scr) {
+                                             bf16 *restrict gm, bf16 *restrict tq, const bf16 *restrict onehot, const float *restrict scr) {
   bf16 *kt = TQ_WORDS * 2 >= (KB / 2) * MAT ? tq : (bf16 *)(xp + CHUNK * VC);
+  bf16 *unat = kq;
   if constexpr (CHUNK == 32 && ROW == 64 && LANES == 32) gdn_transpose_asm(kq, kq + MAT, 2 * MAT, onehot, KB / 2, kt); else transpose_c(kq, kq + MAT, 2 * MAT, onehot, KB / 2, kt, 0);
-  u_pieces(xp, scr, kq);
-  if constexpr (CHUNK == 32 && ROW == 64 && LANES == 32) gdn_transpose_asm(kq, kq + MAT / 2, MAT, onehot, U_PIECES, gm); else transpose_c(kq, kq + MAT / 2, MAT, onehot, U_PIECES, gm, 0);
+  u_pieces(xp, scr, unat);
+  if constexpr (CHUNK == 32 && ROW == 64 && LANES == 32) gdn_transpose_asm(unat, unat + MAT / 2, MAT, onehot, U_PIECES, gm); else transpose_c(unat, unat + MAT / 2, MAT, onehot, U_PIECES, gm, 0);
   const float gl = scr[SCR_G + CHUNK - 1];
   if constexpr (U_PIECES == 1) {
-    load_staging((v64bfloat16 *)gm);
-    staging_to_matrix_m32x64bfloat16();
+    if constexpr (KB == 4 && CHUNK == 32 && ROW == 64 && LANES == 32 && MAT == 2048) {
+      gdn_upd1_asm(lo, hi, kt, gm, gl);
+    } else {
+      load_staging((v64bfloat16 *)gm);
+      staging_to_matrix_m32x64bfloat16();
 #pragma clang loop unroll(disable)
-    for (int b = 0; b < KB; b++) {
-      float *pl = lo + b * LANES * LANES, *ph = hi + b * LANES * LANES;
-      upd_col(pl, ph, pl, ph, kt + b / 2 * MAT + b % 2 * LANES, gl);
+      for (int b = 0; b < KB; b++) {
+        float *pl = lo + b * LANES * LANES, *ph = hi + b * LANES * LANES;
+        upd_col(pl, ph, pl, ph, kt + b / 2 * MAT + b % 2 * LANES, gl);
+      }
     }
   } else {
     scale_half(lo, lo, gl);
@@ -510,69 +517,39 @@ static __attribute__((noinline)) void update(float *restrict lo, float *restrict
   }
 }
 
-/// CHUNK rows of o (fp32, VC apart; step 0: row o again) to an output slot: [CHUNK][VC / 32 MX36 units], by the
-/// conversion of the store FIFO (each push: 64 values = 2 units of [E][8 int8] x 4).
-extern "C" void gdn_o_asm(const float *o, int8_t *out, int rows);
-static __attribute__((noinline)) void o_chunk(int32_t *restrict out, const float *restrict o, int step) {
-  if constexpr (CHUNK == 32 && VC == 64) {
-    if (step == VC) {
-      gdn_o_asm(o, (int8_t *)out, CHUNK);
-      return;
-    }
-  }
-  static_assert(VC == 64 && OUT_WORDS * 4 == CHUNK * 2 * MX36_BYTES);
-  v64mxint8_ebs32_unaligned *p = (v64mxint8_ebs32_unaligned *)out;
-  fifo_state_t fs;
-  fifo_st_reset(fs);
-#pragma clang loop min_iteration_count(CHUNK / 4)
-  for (int t = 0; t < CHUNK; t += 4) { // 4 rows a trip: the loads and converts overlap
-    const v64accfloat a0 = concat(*(const v32accfloat *)o, *(const v32accfloat *)(o + LANES));
-    const v64accfloat a1 = concat(*(const v32accfloat *)(o + step), *(const v32accfloat *)(o + step + LANES));
-    const v64accfloat a2 = concat(*(const v32accfloat *)(o + 2 * step), *(const v32accfloat *)(o + 2 * step + LANES));
-    const v64accfloat a3 = concat(*(const v32accfloat *)(o + 3 * step), *(const v32accfloat *)(o + 3 * step + LANES));
-    fifo_st_push_conv_v64mxint8_ebs32(p, a0, fs);
-    fifo_st_push_conv_v64mxint8_ebs32(p, a1, fs);
-    fifo_st_push_conv_v64mxint8_ebs32(p, a2, fs);
-    fifo_st_push_conv_v64mxint8_ebs32(p, a3, fs);
-    o += 4 * step;
-  }
-  fifo_st_flush(p, fs);
-}
+// Hand asm (asm/gen_o_asm.py): native 33-B MX33 o + state S streaming on Core MS0.
+extern "C" void gdn_o_even_asm(const float *o_lo);
+extern "C" void gdn_o_odd_asm(const float *o_hi);
+extern "C" void gdn_o_zero_asm();
+extern "C" void gdn_put32_asm(const float *p);
+extern "C" void gdn_put1_asm(const float *p);
 
-/// Slot j of the unit state: the words [S_SLOT_STEP j, S_SLOT_STEP j + OUT_WORDS) of lo | hi.
-static __attribute__((noinline)) void copy_slot(int32_t *restrict dst, const float *restrict lo, const float *restrict hi, int j) {
-  static_assert(OUT_WORDS % LANES == 0 && S_SLOT_STEP % LANES == 0 && S_HALF_WORDS % LANES == 0);
-  if constexpr (OUT_WORDS % (2 * LANES) == 0 && S_HALF_WORDS % S_SLOT_STEP == OUT_WORDS / 2) {
-    constexpr int H = OUT_WORDS / 2;
-    const int g0 = j * S_SLOT_STEP, g1 = g0 + H;
-    const float *restrict s0 = g0 < S_HALF_WORDS ? lo + g0 : hi + (g0 - S_HALF_WORDS);
-    const float *restrict s1 = g1 < S_HALF_WORDS ? lo + g1 : hi + (g1 - S_HALF_WORDS);
-    float *restrict d0 = (float *)dst, *restrict d1 = (float *)dst + H;
-#pragma unroll
-    for (int w = 0; w < H / LANES; w++) aie::store_v(d0 + w * LANES, aie::load_v<LANES>(s0 + w * LANES));
-#pragma unroll
-    for (int w = 0; w < H / LANES; w++) aie::store_v(d1 + w * LANES, aie::load_v<LANES>(s1 + w * LANES));
-  } else {
-    const int g = j * S_SLOT_STEP, nv = OUT_WORDS / LANES;
-    const int nlo = g >= S_HALF_WORDS ? 0 : (S_HALF_WORDS - g) / LANES < nv ? (S_HALF_WORDS - g) / LANES : nv;
-    float *d = (float *)dst;
-    const float *s = lo + (nlo ? g : 0);
-    for (int w = 0; w < nlo; w++, s += LANES, d += LANES) aie::store_v(d, aie::load_v<LANES>(s));
-    s = hi + (nlo < nv ? g + nlo * LANES - S_HALF_WORDS : 0);
-    for (int w = nlo; w < nv; w++, s += LANES, d += LANES) aie::store_v(d, aie::load_v<LANES>(s));
+/// Stream the unit state (lo | hi) on MS0 in [S_OUT_D3][S_OUT_D2] overlapping 64-B-aligned slices of OUT_WORDS.
+static inline void put_state(const float *restrict lo, const float *restrict hi) {
+  static_assert(S_OUT_D3 == 2 && S_OUT_D2 == 8 && S_OUT_S2 == 512 && OUT_WORDS == 528 && S_HALF_WORDS == 4096);
+#pragma clang loop unroll(disable)
+  for (int i = 0; i < S_OUT_D2; i++) {
+    const float *p = lo + i * S_OUT_S2;
+    gdn_put32_asm(p);
+    gdn_put1_asm(i < S_OUT_D2 - 1 ? p + S_OUT_S2 : hi);
+  }
+#pragma clang loop unroll(disable)
+  for (int i = 0; i < S_OUT_D2; i++) {
+    const float *p = hi + i * S_OUT_S2;
+    gdn_put1_asm(i ? p - 16 : lo + S_HALF_WORDS - 16);
+    gdn_put32_asm(p);
   }
 }
 
 /// The locks of the kernel (lock values for the lock intrinsics).
 struct Locks {
-  unsigned s_prod, s_cons, in_prod, in_cons, out_prod, out_cons;
+  unsigned s_prod, s_cons, in_prod, in_cons, peer_prod, peer_cons;
 };
 
-/// The L1 buffers of a core. One state unit, one input slot, two output slots (pp[PP_IDX_OUT] is the next).
+/// The L1 buffers of a core. One state unit, IN_SLOTS input slots; o and state stream out on Core MS0.
 struct Bufs {
   float *lo, *hi;
   uint8_t *in[2];
-  int32_t *out[2];
   bf16 *pt0, *pt1, *ck, *tq;
   float *scr;
   int32_t *pp;
@@ -586,14 +563,6 @@ struct Bufs {
     release(in[pp[PP_IDX_IN]], lk.in_prod, 1);
     if constexpr (IN_SLOTS == 2)
       pp[PP_IDX_IN] ^= 1;
-  }
-  inline __attribute__((always_inline)) int32_t *out_get() const {
-    acquire_greater_equal(out[pp[PP_IDX_OUT]], lk.out_prod, 1);
-    return out[pp[PP_IDX_OUT]];
-  }
-  inline __attribute__((always_inline)) void out_put() const {
-    release(out[pp[PP_IDX_OUT]], lk.out_cons, 1);
-    pp[PP_IDX_OUT] ^= 1;
   }
 };
 
@@ -632,8 +601,7 @@ static void prefill(const Bufs &bf, int L, int nr, int head0, int vcol) {
       // the input blocks of the chunk (1 or 2)
       const int nb = nblk - b0 < 2 ? 1 : 2;
       const int n = V - b0 * T < 0 ? 0 : V - b0 * T < CHUNK ? V - b0 * T : CHUNK;
-      // a chunk past the valid tokens (n = 0): its inputs taken as null tokens, zero o rows (from the zero K^ rows
-      // of kq), the state as it is
+      // a chunk past the valid tokens (n = 0): its inputs taken as null tokens, zero o rows on MS0, the state as it is
       if (n)
         make_pieces(bf.lo, bf.hi, (S0_PIECES == 1 && TQ_WORDS * 2 >= 2 * MAT) ? bf.tq : kq, onehot, bf.pt0, bf.pt1); // kq is free here: the natural pieces
 #pragma clang loop unroll(disable)
@@ -647,8 +615,9 @@ static void prefill(const Bufs &bf, int L, int nr, int head0, int vcol) {
       if (n) {
         gates(A[j], dt_bias[j], n, scr);
         if constexpr (KB == 4 && ROWS == 64 && LANES == 32 && ROW == 64 && MAT == 2048) gdn_mmac_rows_asm(kq, bf.pt0, xp); else mmac_rows_c(kq, bf.pt0, xp); // X, P of the hi piece
-        if constexpr (S0_PIECES == 2)
+        if constexpr (S0_PIECES == 2) {
           if constexpr (KB == 4 && ROWS == 64 && LANES == 32 && ROW == 64 && MAT == 2048) gdn_mmac_rows_asm(kq, bf.pt1, gm); else mmac_rows_c(kq, bf.pt1, gm); // X, P of the lo piece
+        }
         if constexpr (S0_PIECES == 1 && CHUNK == 32 && VC == 64 && LANES == 32 && SUB_MIN == 4 && SCR_BETA == 96 && SCR_G == 128 && SCR_BG == 160)
           gdn_yo_asm(xp, vb, scr, n);
         else
@@ -659,19 +628,21 @@ static void prefill(const Bufs &bf, int L, int nr, int head0, int vcol) {
         else
           coef_rows(gm, onehot, scr, n);
         gdn_sub_asm(xp, gm, n);
-      }
-      o_chunk(bf.out_get(), n ? xp + CHUNK * VC : (const float *)kq, n ? VC : 0); // rows past n: 0
-      bf.out_put();
-      if (n)
+        // Symmetric peer exchange via Core DMA MM2S 0 -> peer SS0; emit T full-head MX33 o rows on Core MS0.
+        release(bf.pt0, bf.lk.peer_cons, 1);
+        if (vcol & VC)
+          gdn_o_odd_asm(xp + (CHUNK + T) * VC);
+        else
+          gdn_o_even_asm(xp + CHUNK * VC);
+        acquire_greater_equal(bf.pt0, bf.lk.peer_prod, 1);
         update(bf.lo, bf.hi, kq, xp, bf.pt1, bf.tq, onehot, scr);
+      } else {
+        gdn_o_zero_asm();
+      }
     }
 
-    // The state out: S_SLOTS overlapping slots of lo | hi.
-#pragma clang loop unroll(disable)
-    for (int i = 0; i < S_SLOTS; i++) {
-      copy_slot(bf.out_get(), bf.lo, bf.hi, i);
-      bf.out_put();
-    }
+    // The state out on MS0: S_OUT_D3 x S_OUT_D2 overlapping slices of lo | hi.
+    put_state(bf.lo, bf.hi);
     release(bf.lo, bf.lk.s_prod, 2);
   }
 }
@@ -706,16 +677,16 @@ __attribute__((noinline)) static void trace_sync0() { event0(); }
 __attribute__((noinline)) static void trace_sync1() { event1(); }
 
 /// One launch of a core: rtp[RTP_IDX_L] tokens on nr units.
-extern "C" __attribute__((minsize)) void gdn_prefill_mxint8_core(float *slo, float *shi, uint8_t *in0, uint8_t *in1, int32_t *out0, int32_t *out1,
+extern "C" __attribute__((minsize)) void gdn_prefill_mxint8_core(float *slo, float *shi, uint8_t *in0, uint8_t *in1,
                                        bfloat16 *pt0, bfloat16 *pt1, bfloat16 *ck, bfloat16 *tq,
                                        float *scr, const int32_t *rtp,
                                        int32_t *pp, int32_t nr, int32_t head0, int32_t vcol, int32_t s_prod,
-                                       int32_t s_cons, int32_t in_prod, int32_t in_cons, int32_t out_prod,
-                                       int32_t out_cons) {
+                                       int32_t s_cons, int32_t in_prod, int32_t in_cons, int32_t peer_prod,
+                                       int32_t peer_cons) {
   aie::set_rounding(aie::rounding_mode::conv_even);
-  const gdn_prefill_mxint8::Locks lk{(unsigned)s_prod,  (unsigned)s_cons,   (unsigned)in_prod,
-                                    (unsigned)in_cons, (unsigned)out_prod, (unsigned)out_cons};
-  const gdn_prefill_mxint8::Bufs bf{slo, shi, {in0, in1}, {out0, out1}, pt0, pt1, ck, tq, scr, pp, lk};
+  const gdn_prefill_mxint8::Locks lk{(unsigned)s_prod,  (unsigned)s_cons,    (unsigned)in_prod,
+                                    (unsigned)in_cons, (unsigned)peer_prod, (unsigned)peer_cons};
+  const gdn_prefill_mxint8::Bufs bf{slo, shi, {in0, in1}, pt0, pt1, ck, tq, scr, pp, lk};
   trace_sync0();
   gdn_prefill_mxint8::prefill(bf, rtp[gdn_prefill_mxint8::RTP_IDX_L], nr, head0, vcol);
   trace_sync1();

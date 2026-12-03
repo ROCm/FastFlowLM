@@ -1,6 +1,6 @@
 #
 # attn_prefill/iron/attn_prefill_mx_design.py -- V-only dequant+transpose + direct-MX33 K prefill attention
-# (causal, native MX33 K/V cache, MX36 q/gate/out) with ROWS_Q = 64 q rows a core on the 12 cores of npu3.
+# (causal, native MX33 q/gate/k/v/out) with ROWS_Q = 64 q rows a core on the 12 cores of npu3.
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
@@ -12,14 +12,14 @@
 
 Two-phase dataflow (K is never dequantized to DDR; V is dequantized+transposed once per launch):
   Phase 1 (V -> bf16 V^T in scratch):
-    shim MM2S SHIM_K: header block, then MX33 V blocks --> mem S2MM MT_S2MM_K (kb[0..1], 1 MX33 block each)
+    shim MM2S SHIM_K: header block, then MX33 V blocks --> mem S2MM MT_S2MM_K (kb[0..1], 2 MX33 blocks each)
                     --> mem MM2S MT_MM2S_K (splits 264 B row into two 132 B 128-d halves) --> core S2MM CT_S2MM_KV
-    core r MM2S CT_MM2S_OUT (2 V^T d-tiles per 2-block group) --> mem S2MM MT_S2MM_O[r] --> mem MM2S MT_MM2S_O --> shim SHIM_OUT
+    core r stream MS0 (2 V^T d-tiles per 2-block group) --> mem S2MM MT_S2MM_O[r] --> mem MM2S MT_MM2S_O --> shim SHIM_OUT
   Phase 2 (attention rounds):
     shim MM2S SHIM_K: MX33 K blocks from cache --> kb[0..1] --> MT_MM2S_K --> core S2MM CT_S2MM_KV (qk_mx64)
     shim MM2S SHIM_V: bf16 V^T pass units from scratch --> vb[0..1] --> MT_MM2S_V --> core stream PORT_V (pv_bf16_pass)
-    shim MM2S SHIM_Q / SHIM_G: MX36 q / gate --> mq / mg --> MT_MM2S_QG[r] --> core S2MM CT_S2MM_QG
-    core r MM2S CT_MM2S_OUT (2 MX36 out chunks a round) --> MT_S2MM_O[r] --> MT_MM2S_O --> shim SHIM_OUT
+    shim MM2S SHIM_Q / SHIM_G: MX33 q / gate --> mq / mg --> MT_MM2S_QG[r] --> core S2MM CT_S2MM_QG
+    core r stream MS0 (2 MX33 out chunks a round, put_ms_v32mxint8_ebs32) --> MT_S2MM_O[r] --> MT_MM2S_O --> shim SHIM_OUT
 """
 
 import argparse
@@ -66,11 +66,22 @@ CONFIG = {
 FIRST_ROW = 2
 STACK_BYTES = 2560
 
-# Core DMA channels & stream port
-CT_S2MM_QG = 0    # MX36 q, then (HAS_GATE) the 2 MX36 gate chunks of each round
+# Explicit Core L1 byte addresses (4 banks of 32 KiB: 0x00000, 0x08000, 0x10000, 0x18000; 0x0000..0x2000 free for stack+rodata,
+# y[3] ends at 0x17C00 so attn_fin_asm's +256 B software-pipelined epilogue over-read stays inside valid L1!)
+L1_Q_ADDR = 0x02000     # 16896 B (0x4200, Bank 0)
+L1_EYE_ADDR = 0x06200   # 4352 B  (0x1100, Bank 0)
+L1_BL_ADDR = 0x07700    # 640 B   (0x0280, Bank 0)
+L1_HDR_ADDR = 0x07980   # 384 B   (0x0180, Bank 0)
+L1_Y_ADDRS = (0x07C00, 0x0BC00, 0x0FC00, 0x13C00)  # 4 x 16 KiB across Banks 1 & 2
+L1_P_ADDR = 0x17C00     # 16640 B (0x4100, Bank 3)
+L1_KV0_ADDR = 0x1BD00   # 8448 B  (0x2100, Bank 3)
+L1_KV1_ADDR = 0x1DE00   # 8448 B  (0x2100, Bank 3, ends at 0x1FF00 < 0x20000)
+
+# Core DMA channels & stream ports
+CT_S2MM_QG = 0    # MX33 q, then (HAS_GATE) the 2 MX33 gate chunks of each round
 CT_S2MM_KV = 1    # broadcast MX33 half-blocks (128 d x 64 keys = 8448 B)
-CT_MM2S_OUT = 0   # Phase 1: 2 bf16 V^T d-tile chunks; Phase 2: 2 MX36 out chunks
 PORT_V = 0        # Phase 2: broadcast bf16 V^T images from MT_MM2S_V
+PORT_OUT = 0      # Core MS0 output stream -> MT_S2MM_O[r] (Phase 1 bf16 V^T, Phase 2 MX33 out)
 
 # Mem tile DMA channels
 MT_S2MM_K = 0
@@ -89,12 +100,10 @@ MT_MM2S_V = 6
     LOCK_Q_CONS,
     LOCK_G_PROD,
     LOCK_G_CONS,
-    LOCK_O_CONS,
-    LOCK_O_DONE,
     LOCK_HDR,
     LOCK_KV_PROD,
     LOCK_KV_CONS,
-) = range(9)
+) = range(7)
 
 
 def make_numbers(config):
@@ -144,22 +153,21 @@ def make_numbers(config):
     n.add("PIECE_WORDS", n.BLOCK_WORDS // n.TILES, "int32 of one 64x64 bf16 V^T d-tile (2048 words = 8192 B).")
     n.add("VT_PASS_WORDS", n.PASS * n.BLOCK_WORDS, "int32 of PASS bf16 V^T blocks in MemTile (16384 words = 65536 B).")
 
-    # MX36 q, gate, out geometry (int32 words)
-    n.add("QM_UNIT_WORDS", 9, "int32 of an MX36 unit (32 values = 36 B).")
-    n.add("QM_PAIR_WORDS", 2 * n.QM_UNIT_WORDS, "int32 of an MX36 64-d pair (18 words = 72 B).")
-    n.add("QM_ROW_WORDS", n.HEAD_DIM // 32 * n.QM_UNIT_WORDS, "int32 of the MX36 q (or out) of a q head (72 words).")
-    n.add("QM_WORDS", n.GROUP * n.QM_ROW_WORDS, "int32 of the MX36 q (or out) of a token and a kv head.")
+    # MX33 q, gate, out geometry (int32 words)
+    n.add("QM_STEP_WORDS", n.ROWS_Q * 66 // 4, "int32 of one 64-row x 64-d MX33 Q step matrix in L1 (1056 words = 4224 B).")
+    n.add("QM_ROW_WORDS", n.MX_ROW_WORDS, "int32 of the MX33 q (or out) of a q head (66 words = 264 B).")
+    n.add("QM_WORDS", n.GROUP * n.QM_ROW_WORDS, "int32 of the MX33 q (or out) of a token and a kv head.")
     if n.QM_WORDS > 4095:
         sys.exit(f"attn_prefill_mx: QM_WORDS {n.QM_WORDS} > 4095")
-    n.add("QM_CORE_WORDS", n.TOKENS * n.QM_WORDS, "int32 of the MX36 q (or out) of a core in a round (4608 words).")
+    n.add("QM_CORE_WORDS", n.TOKENS * n.QM_WORDS, "int32 of the MX33 q (or out) of a core in a round (4224 words = 16896 B).")
     n.add("CHUNK_WORDS", n.CHUNK_ROWS * n.HEAD_DIM // 2, "int32 of a bf16 gate / out chunk in P (4096 words = 16384 B).")
-    n.add("OUT_CHUNK_WORDS", n.CHUNK_ROWS * n.QM_ROW_WORDS, "int32 of a core out / gate / V^T-piece chunk (2304 words = 9216 B).")
+    n.add("OUT_CHUNK_WORDS", n.CHUNK_ROWS * n.QM_ROW_WORDS, "int32 of a core MX33 out / gate / V^T-piece chunk (2112 words = 8448 B).")
     assert n.PIECE_WORDS <= n.OUT_CHUNK_WORDS
-    n.add("SBLOCK_WORDS", n.TILES * n.OUT_CHUNK_WORDS, "int32 of a V^T block in scratch (4 chunks of OUT_CHUNK_WORDS = 9216 words).")
-    n.add("GM_OFFSET", n.CHUNK_WORDS - n.OUT_CHUNK_WORDS, "int32 offset of the MX36 gate chunk in P (1792 words).")
-    pops = n.OUT_CHUNK_WORDS // 36
-    assert 112 * (pops - 1) <= 4 * n.GM_OFFSET and n.CHUNK_WORDS == 64 * pops
-    n.add("P_WORDS", n.PASS * 2048, "int32 of the P buffer (PASS key blocks x 64 rows x 64 bf16 = 4096 words).")
+    n.add("SBLOCK_WORDS", n.TILES * n.OUT_CHUNK_WORDS, "int32 of a V^T block in scratch (4 chunks of OUT_CHUNK_WORDS = 8448 words).")
+    n.add("P_WORDS", 4160, "int32 of the P buffer (4160 words = 16640 B, holds 2 P blocks or in-place MX33 gate decode).")
+    n.add("GM_OFFSET", n.P_WORDS - n.OUT_CHUNK_WORDS, "int32 offset of the MX33 gate chunk in P (2048 words = 8192 B).")
+    pops = n.OUT_CHUNK_WORDS // n.MX_POP_WORDS
+    assert 256 * (pops - 1) + 256 <= 4 * n.GM_OFFSET + 132 * (pops - 1) and n.CHUNK_WORDS == 64 * pops
     assert n.CHUNK_WORDS <= n.P_WORDS
     n.add("HALF_ELEMS", n.ROWS_Q * (n.BLK // 2), "bf16 elements of one 32-key half of Pb (2048 bf16 = 4096 B).")
     n.add("Y_WORDS", n.ROWS_Q * 64, "int32 of a d tile of y (fp32 [64][64] = 4096 words).")
@@ -192,8 +200,6 @@ def make_numbers(config):
         ("Q_CONS", LOCK_Q_CONS, "the q block is in L1"),
         ("G_PROD", LOCK_G_PROD, "a gate chunk can come"),
         ("G_CONS", LOCK_G_CONS, "the gate chunk is in L1"),
-        ("O_CONS", LOCK_O_CONS, "an out chunk is ready"),
-        ("O_DONE", LOCK_O_DONE, "the out chunk is sent"),
         ("HDR", LOCK_HDR, "the header is in L1 (core (c, 0); uC 0 takes it)"),
         ("KV_PROD", LOCK_KV_PROD, "a kv half-slot in L1 is free"),
         ("KV_CONS", LOCK_KV_CONS, "a kv half-slot in L1 is full"),
@@ -204,17 +210,17 @@ def make_numbers(config):
 
     # Shim channels & BDs: split high-volume K (AXI 0: MM2S 0/1, BDs 0..15) and V^T (AXI 1: MM2S 2/3 + S2MM 1, BDs 16..31)
     n.add("SHIM_K", 0, "Shim MM2S (AXI 0) of header, Phase-1 MX33 V blocks, and Phase-2 MX33 K blocks.")
-    n.add("SHIM_Q", 1, "Shim MM2S (AXI 0) of MX36 q.")
+    n.add("SHIM_Q", 1, "Shim MM2S (AXI 0) of MX33 q.")
     n.add("SHIM_V", 2, "Shim MM2S (AXI 1) of Phase-2 bf16 V^T pass units from scratch.")
-    n.add("SHIM_G", 3, "Shim MM2S (AXI 1) of MX36 gate.")
-    n.add("SHIM_OUT", 1, "Shim S2MM (AXI 1) of Phase-1 bf16 V^T blocks and Phase-2 MX36 out.")
+    n.add("SHIM_G", 3, "Shim MM2S (AXI 1) of MX33 gate.")
+    n.add("SHIM_OUT", 1, "Shim S2MM (AXI 1) of Phase-1 bf16 V^T blocks and Phase-2 MX33 out.")
     n.add("SHIM_BD_HDR", 0, "Shim BD of header block on SHIM_K (Phase 1).")
     n.add("SHIM_BD_V_IN", 1, "First shim BD of Phase-1 MX33 V blocks on SHIM_K (+ kv head; reused by SHIM_BD_K in Phase 2).")
     n.add("SHIM_BD_K", 0, "First shim BD of Phase-2 MX33 K classes on SHIM_K (+ class, after Phase 1 wait).")
-    n.add("SHIM_BD_Q", 12, "Shim BD of MX36 q on SHIM_Q (+ 1: pad; + 2: odd head).")
+    n.add("SHIM_BD_Q", 12, "Shim BD of MX33 q on SHIM_Q (+ 1: pad; + 2: odd head).")
     assert 1 + n.KV_HEADS <= n.SHIM_BD_Q and n.SHIM_BD_K + n.K_CLASSES <= n.SHIM_BD_Q and n.SHIM_BD_Q + 4 <= 16
-    n.add("SHIM_BD_GATE", 16, "Shim BD of MX36 gate on SHIM_G (+ 1: pad).")
-    n.add("SHIM_BD_OUT", 18, "Shim BD of Phase-2 MX36 out on SHIM_OUT (+ 1: pad).")
+    n.add("SHIM_BD_GATE", 16, "Shim BD of MX33 gate on SHIM_G (+ 1: pad).")
+    n.add("SHIM_BD_OUT", 18, "Shim BD of Phase-2 MX33 out on SHIM_OUT (+ 1: pad).")
     n.add("SHIM_BD_VT_OUT", 20, "First shim BD of Phase-1 bf16 V^T blocks on SHIM_OUT (+ kv head; reused by SHIM_BD_VT in Phase 2).")
     n.add("SHIM_BD_VT", 20, "First shim BD of Phase-2 bf16 V^T classes on SHIM_V (+ class, after Phase 1 wait).")
     assert n.SHIM_BD_OUT + 2 <= n.SHIM_BD_VT_OUT and n.SHIM_BD_VT_OUT + n.KV_HEADS <= 32 and n.SHIM_BD_VT + n.K_CLASSES <= 32
@@ -251,30 +257,28 @@ def design(n, trace_size=0):
         sizes=[n.TILES * n.PASS, 2, 64, 16],
         strides=[n.PIECE_WORDS, 16, 32, 1],
     )
-    # MX36 q rows [row][STEPS64 pairs of 18 words] -> [step64][row][18 words]
+    # MX33 q rows [row=0..63][m=0..1][33 words] -> [m=0..1][row=0..63][33 words]
     qm_dims = dict(
-        sizes=[n.STEPS64, n.ROWS_Q, n.QM_PAIR_WORDS],
-        strides=[n.QM_PAIR_WORDS, n.QM_ROW_WORDS, 1],
+        sizes=[2, n.ROWS_Q, n.MX_POP_WORDS],
+        strides=[n.MX_POP_WORDS, n.QM_ROW_WORDS, 1],
     )
 
     def core_tile(ct, c, r, init_eye, kernel):
         tag = f"{c}_{r}"
-        q = buffer(ct, q_ty, name=f"apr_q_{tag}")
-        kv0 = buffer(ct, kv_ty, name=f"apr_kv0_{tag}")
-        kv1 = buffer(ct, kv_ty, name=f"apr_kv1_{tag}")
-        y = [buffer(ct, y_ty, name=f"apr_y{t}_{tag}") for t in range(n.TILES)]
-        p = buffer(ct, p_ty, name=f"apr_p_{tag}")
-        eye = buffer(ct, eye_ty, name=f"apr_eye_{tag}")
-        bl = buffer(ct, bl_ty, name=f"apr_bl_{tag}")
-        hdr = buffer(ct, hdr_ty, name=f"{n.HDR_BUF_NAME}_{tag}")
+        q = buffer(ct, q_ty, name=f"apr_q_{tag}", address=L1_Q_ADDR)
+        kv0 = buffer(ct, kv_ty, name=f"apr_kv0_{tag}", address=L1_KV0_ADDR)
+        kv1 = buffer(ct, kv_ty, name=f"apr_kv1_{tag}", address=L1_KV1_ADDR)
+        y = [buffer(ct, y_ty, name=f"apr_y{t}_{tag}", address=L1_Y_ADDRS[t]) for t in range(n.TILES)]
+        p = buffer(ct, p_ty, name=f"apr_p_{tag}", address=L1_P_ADDR)
+        eye = buffer(ct, eye_ty, name=f"apr_eye_{tag}", address=L1_EYE_ADDR)
+        bl = buffer(ct, bl_ty, name=f"apr_bl_{tag}", address=L1_BL_ADDR)
+        hdr = buffer(ct, hdr_ty, name=f"{n.HDR_BUF_NAME}_{tag}", address=L1_HDR_ADDR)
 
         q_prod = lock(ct, lock_id=LOCK_Q_PROD, init=0)
         q_cons = lock(ct, lock_id=LOCK_Q_CONS, init=0)
         if n.HAS_GATE:
             g_prod = lock(ct, lock_id=LOCK_G_PROD, init=0)
             g_cons = lock(ct, lock_id=LOCK_G_CONS, init=0)
-        o_cons = lock(ct, lock_id=LOCK_O_CONS, init=0)
-        o_done = lock(ct, lock_id=LOCK_O_DONE, init=0)
         lock(ct, lock_id=LOCK_HDR, init=0, sym_name=f"{n.HDR_LOCK_NAME}_{tag}")
         kv_prod = lock(ct, lock_id=LOCK_KV_PROD, init=2)
         kv_cons = lock(ct, lock_id=LOCK_KV_CONS, init=0)
@@ -303,7 +307,6 @@ def design(n, trace_size=0):
         chains = [
             Chain(DMAChannelDir.S2MM, CT_S2MM_QG, qg),
             Chain(DMAChannelDir.S2MM, CT_S2MM_KV, [Bd(kv0, kv_prod, kv_cons), Bd(kv1, kv_prod, kv_cons)]),
-            Chain(DMAChannelDir.MM2S, CT_MM2S_OUT, [Bd(p, o_cons, o_done, length=n.OUT_CHUNK_WORDS)]),
         ]
 
         @mem(ct)
@@ -433,7 +436,7 @@ def design(n, trace_size=0):
                 dma_flow(shims[c], n.SHIM_G, mems[c], MT_S2MM_G)
             for r in range(n.ROWS):
                 dma_flow(mems[c], MT_MM2S_QG[r], cores[c][r], CT_S2MM_QG)
-                dma_flow(cores[c][r], CT_MM2S_OUT, mems[c], MT_S2MM_O[r])
+                flow(cores[c][r], WireBundle.Core, PORT_OUT, mems[c], WireBundle.DMA, MT_S2MM_O[r])
             dma_flow(mems[c], MT_MM2S_O, shims[c], n.SHIM_OUT)
 
         if not trace_size:
@@ -547,8 +550,8 @@ def design(n, trace_size=0):
                         bd_id=n.SHIM_BD_VT_OUT + h,
                         mem=scratch,
                         offsets=[0, 0, 0, h * cap_words + c * n.SBLOCK_WORDS],
-                        sizes=[out_cnt, 1, n.SBLOCK_WORDS // 1024, 1024],
-                        strides=[n.COLS * n.SBLOCK_WORDS, 0, 1024, 1],
+                        sizes=[out_cnt, 1, 16, n.SBLOCK_WORDS // 16],
+                        strides=[n.COLS * n.SBLOCK_WORDS, 0, n.SBLOCK_WORDS // 16, 1],
                         issue_token=(h == n.KV_HEADS - 1),
                     )
             for c in range(n.COLS):

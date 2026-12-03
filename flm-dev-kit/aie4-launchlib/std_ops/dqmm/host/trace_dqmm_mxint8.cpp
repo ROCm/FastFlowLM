@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 // Runs the ELF of the trace build (aiecc, the design's own runtime sequence: x, w, y; one jobs call of TRACE_JOBS 64-row
-// jobs, K TRACE_K, N TRACE_N, GLU TRACE_GLU; job j's W at j N K / 256 chunks of w) with plain XRT. x and y are MX36.
+// jobs, K TRACE_K, N TRACE_N, GLU TRACE_GLU; job j's W at j N K / 256 chunks of w) with plain XRT. x and y are MX33.
 // Check: the first 4 and the last 4 rows of each job against the fp32 MX reference (as test_dqmm_mxint8.cpp). The trace
 // goes to trace.bin.
 //
@@ -41,8 +41,7 @@ int main(int argc, char **argv) {
   constexpr int TIMEOUT_MS = 20000, J = TRACE_JOBS, K = TRACE_K, N = TRACE_N, KB = K / 32, RJ = 64;
   constexpr bool GLU = TRACE_GLU;
   constexpr int y_cols = GLU ? N / 2 : N;
-  // yb: bytes of a y row; GLU: the trace build writes the 2nd [h36] half of a row after the row (pitch 2 yb)
-  const size_t xb = (size_t)K / 32 * 36, yb = (size_t)y_cols / 32 * 36, wj = q4kc::chunk_bytes(N, K);
+  const size_t xb = (size_t)K / 32 * 33, yb = (size_t)y_cols / 32 * 33, wj = q4kc::chunk_bytes(N, K);
   xrt::device device(0);
   xrt::elf elf{argv[1]};
   xrt::hw_context context(device, elf);
@@ -66,7 +65,7 @@ int main(int argc, char **argv) {
   std::vector<int8_t> Am(xf.size());
   std::vector<uint8_t> Ae(xf.size() / 32);
   mxint8_ref::quantize(xf.data(), xf.size(), Am.data(), Ae.data());
-  mxint8_ref::pack36(Am.data(), Ae.data(), xf.size(), x);
+  mxint8_ref::pack33(Am.data(), Ae.data(), xf.size(), x);
   std::memset(y, 0xff, J * RJ * yb);
   for (xrt::bo &b : bo) b.sync(XCL_BO_SYNC_BO_TO_DEVICE);
   aie_trace::Buffer trace{device};
@@ -124,7 +123,7 @@ int main(int argc, char **argv) {
           want.push_back(s[n]);
         }
       }
-      mxint8_ref::unpack36(y + r * yb, y_cols, m.data(), e.data());
+      mxint8_ref::unpack33(y + r * yb, y_cols, m.data(), e.data());
       got.resize(want.size());
       mxint8_ref::dequantize(m.data(), e.data(), y_cols, &got[want.size() - y_cols]);
     }

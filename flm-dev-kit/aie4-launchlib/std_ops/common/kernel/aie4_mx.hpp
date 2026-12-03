@@ -5,8 +5,8 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
-// Reusable MX36 / MX33 load, identity-MMAC dequantization, staging, and direct
-// MX36 -> MX33 repack primitives for AIE4 cores.
+// Reusable MX33 (OCP MXINT8 ebs32, 33 B / 32 values) load, identity-MMAC
+// dequantization, and staging primitives for AIE4 cores.
 //===----------------------------------------------------------------------===//
 
 #pragma once

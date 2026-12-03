@@ -1,13 +1,13 @@
-//===- dqmm_mxs.cc - dqmm_mxint8 / dqmm_mxs: convert a panel part once, then the MX MMAC leaf over each L block -*- C++ -*-===//
+//===- dqmm_mxs.cc - dqmm_mxint8 / dqmm_mxs: Phase-1 W stream + Phase-2 wstream + MS0 out -*- C++ -*-===//
 //
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
-// One call of dqmm_mxs_panel is one panel (64 output features) of the group. Phase 1: convert the `fill` Q4_K chunks of this core
-// (they come in the Q4_K / x slots) to W36 and send them to the mem tile. Phase 2: for each of the `lb` L blocks of this core, the
-// mem tile sends x (Q4_K / x slots) and the panel W36 (W slots) chunk by chunk; the asm leaf mx_leafs keeps the fp32 sums in the
-// accumulator registers over the K chunks and writes bf16 y at the last chunk; then y becomes MX36 rows of 72 B in place
-// (GLU: h = bf16(bf16(silu(g)) u), the row is [h36][h36]: the shim writes both halves to one place).
+// One call of dqmm_mxs_panel computes one word-aligned output unit across `lb` 64-row blocks:
+//   - ybf == 1, glu == 0: 1 W panel  (64 cols)  -> lb x (64 x 64 bf16 = 2048 words) on MS0
+//   - ybf == 1, glu == 1: 1 W panel  (64 cols)  -> lb x (64 x 32 bf16 = 1024 words) on MS0
+//   - ybf == 0, glu == 0: 2 W panels (128 cols) -> lb x (64 x 128 MX33 = 2112 words) on MS0
+//   - ybf == 0, glu == 1: 4 W panels (256 cols) -> lb x (64 x 128 MX33 = 2112 words) on MS0
 //
 //===----------------------------------------------------------------------===//
 
@@ -19,93 +19,130 @@
 typedef bfloat16 bf16;
 using namespace dqmm_mxs;
 
-extern "C" void mx_leafs(bf16 *y, const int8_t *x, const int8_t *w, int chunks, int first, int last);
+// flags: bit 0 = zero_acc, bit 1 = load_acc, bit 2 = store_acc (fp32), bit 3 = store_bf16
+extern "C" void mx_leafs(bf16 *dst_bf16, float *dst_acc, const int8_t *x0, const int8_t *x1, int chunks, int flags,
+                         int x_prod, int x_cons);
 
 namespace {
 
 #include "dqmm_mx_cvt.hpp"
 
-// Peano moves a bare event0() past a call. A call to a noinline function keeps the order.
+constexpr int TILE_BF16 = L_BLOCK * N_TILE;     // 4096 bf16 = 8192 B
+constexpr int HALF_BF16 = L_BLOCK * (N_TILE / 2); // 2048 bf16 = 4096 B
+
+// Convert `fill` Q4_K chunks of one sub-panel and stream each 18432 B staging chunk on MS0 -> MT_S2MM_WY0 + r.
+__attribute__((noinline, minsize)) void emit_w_sub(uint8 *restrict o, int8_t *const qs[2], int &pq,
+                                                   uint8 *restrict scale, const bf16 *restrict pick, int fill,
+                                                   int q_prod, int q_cons) {
+#pragma clang loop unroll(disable)
+  for (int i = 0; i < fill; ++i) {
+    uint8 *q = (uint8 *)qs[pq];
+    pq ^= 1;
+    acquire_greater_equal(q, q_cons, 1);
+    convert_chunk(o, q, scale, pick);
+    release(q, q_prod, 1);
+    put_n64_ms(o, W_STAGE_BYTES / 64, 0);
+  }
+}
+
 __attribute__((noinline)) void trace_sync0() { event0(); }
 __attribute__((noinline)) void trace_sync1() { event1(); }
 
 } // namespace
 
-/// pp[0 .. n) = 0. The core calls it one time, before its loop.
-extern "C" __attribute__((noinline)) void zero_int32(int32_t *p, int32_t n) {
+extern "C" __attribute__((noinline, minsize)) void zero_int32(int32_t *p, int32_t n) {
 #pragma clang loop unroll(disable)
   for (int32_t i = 0; i < n; i++)
     p[i] = 0;
 }
 
-/// The picker rows of mx_scales in the order of use: row t = ((h 4 + s) 2 + g) 2 + c picks lane 16 h + 8 c + 2 s + g.
-/// Vector zero, then one scalar a row (the optnone scalar form took 43.6k cycles at each core start).
-extern "C" __attribute__((noinline)) void make_pick(bf16 *pick) {
+extern "C" __attribute__((noinline, minsize)) void make_pick(bf16 *pick) {
+#pragma clang loop unroll(disable)
   for (int t = 0; t < PICK_LANES; t++)
     aie::store_v(pick + PICK_LANES * t, aie::zeros<bf16, PICK_LANES>());
+#pragma clang loop unroll(disable)
   for (int t = 0; t < PICK_LANES; t++)
     pick[PICK_LANES * t + 16 * (t >> 4) + 8 * (t & 1) + 2 * ((t >> 2) & 3) + ((t >> 1) & 1)] = bf16(PICK_SCALE);
 }
 
-/// One panel. RTP word 0: fill | lb << RTP_LB_SHIFT | glu << RTP_GLU_SHIFT | K chunks << RTP_KC_SHIFT |
-/// bf16 y << RTP_YBF_SHIFT; word 1: panels of the call.
-extern "C" void dqmm_mxs_panel(int32_t *rtp, int8_t *qx0, int8_t *qx1, int8_t *w0, int8_t *w1, uint8 *o0, uint8 *o1, bf16 *y,
-                               uint8 *scale, bf16 *pick, int32_t *pp, int32_t qx_prod, int32_t qx_cons, int32_t w_prod,
-                               int32_t w_cons, int32_t o_prod, int32_t o_cons, int32_t y_prod, int32_t y_cons, int32_t go) {
-  static int left, fill, lb, glu, kc, ybf;
-  static bool hold_o; // an odd fill: the call keeps one unit of `o free` (the ring restarts at slot fill & 1 each panel)
+extern "C" __attribute__((minsize)) void dqmm_mxs_panel(int32_t *rtp, int8_t *q0, int8_t *q1, int8_t *x0, int8_t *x1,
+                                                        uint8 *o, float *acc, uint8 *scale, bf16 *pick, int32_t *pp,
+                                                        int32_t q_prod, int32_t q_cons, int32_t x_prod, int32_t x_cons,
+                                                        int32_t go) {
+  static int left, fill, lb, glu, kc_sub, k_subs, ybf;
   while (left == 0) {
     acquire_greater_equal(rtp, go, 1);
-    const int32_t word = ((volatile int32_t *)rtp)[RTP_IDX_PARAMS], panels = ((volatile int32_t *)rtp)[RTP_IDX_PANELS];
+    const int32_t word = ((volatile int32_t *)rtp)[RTP_IDX_PARAMS];
+    const int32_t units = ((volatile int32_t *)rtp)[RTP_IDX_UNITS];
     fill = word & ((1 << RTP_FILL_BITS) - 1);
-    lb = (word >> RTP_LB_SHIFT) & 7;
+    lb = (word >> RTP_LB_SHIFT) & 15;
     glu = (word >> RTP_GLU_SHIFT) & 1;
-    kc = (word >> RTP_KC_SHIFT) & 63;
+    kc_sub = (word >> RTP_KC_SHIFT) & 31;
+    k_subs = (word >> RTP_KSUBS_SHIFT) & 15;
     ybf = (word >> RTP_YBF_SHIFT) & 1;
-    left = panels;
-    hold_o = (fill & 1) != 0;
-    if (left > 0 && hold_o)
-      acquire_greater_equal(o0, o_prod, 1);
+    left = units;
   }
+  left--;
   aie::set_rounding(aie::rounding_mode::conv_even);
   trace_sync0();
-  int8_t *const qx[2] = {qx0, qx1};
-  int8_t *const w[2] = {w0, w1};
-  int pq = pp[PP_IDX_QX], pw = pp[PP_IDX_W];
-  const int head = F_MAX - fill; // the core ring starts at O_head: the out slot of fill i is (head + i) mod 2
-  for (int i = 0; i < fill; i++) {
-    uint8 *o = ((head + i) & 1) ? o1 : o0;
-    uint8 *q = (uint8 *)qx[pq];
-    acquire_greater_equal(q, qx_cons, 1);
-    acquire_greater_equal(o, o_prod, 1);
-    convert_chunk(o, q, scale, pick);
-    release(q, qx_prod, 1);
-    release(o, o_cons, 1);
-    pq ^= 1;
-  }
-  for (int s = 0; s < lb; s++) {
-    for (int c = 0; c < kc; c++) {
-      int8_t *xs = qx[pq], *ws = w[pw];
-      acquire_greater_equal(ws, w_cons, 1);
-      acquire_greater_equal(xs, qx_cons, 1);
-      const int last = c == kc - 1;
-      if (last)
-        acquire_greater_equal(y, y_prod, 1);
-      mx_leafs(y, xs, ws, 1, c == 0, last);
-      release(ws, w_prod, 1);
-      release(xs, qx_prod, 1);
-      pq ^= 1;
-      pw ^= 1;
+  int8_t *const qs[2] = {q0, q1};
+  int pq = pp[PP_IDX_Q];
+  bf16 *acc_bf = (bf16 *)acc;
+  bf16 *o_bf = (bf16 *)o;
+  const int sub_panels = ybf ? 1 : (glu ? 4 : 2);
+  bf16 *const h_base = (k_subs == 1) ? acc_bf : acc_bf + 2 * TILE_BF16;
+
+#pragma clang loop unroll(disable)
+  for (int sp = 0; sp < sub_panels; ++sp) {
+#pragma clang loop unroll(disable)
+    for (int sub = 0; sub < k_subs; ++sub) {
+      emit_w_sub(o, qs, pq, scale, pick, fill, q_prod, q_cons);
+      const bool first = (sub == 0), last = (sub + 1 == k_subs);
+      const int flags = (first ? 1 : 2) | (last ? 8 : 4);
+#pragma clang loop unroll(disable)
+      for (int s = 0; s < lb; ++s) {
+        if (!last) {
+          mx_leafs(nullptr, acc + s * ACC_ELEMS, x0, x1, kc_sub, flags, x_prod, x_cons);
+        } else if (glu) {
+          bf16 *gu_tmp = (sp < 3) ? o_bf : o_bf + 2 * HALF_BF16;
+          bf16 *h_dst = (sp < 3) ? h_base + (sp * lb + s) * HALF_BF16 : o_bf + s * HALF_BF16;
+          mx_leafs(gu_tmp, acc + s * ACC_ELEMS, x0, x1, kc_sub, flags, x_prod, x_cons);
+          mx_glus_bf16(gu_tmp, GLU_TBL.v, h_dst, L_BLOCK);
+        } else if (ybf) {
+          bf16 *dst = (k_subs == 1) ? (s < 6 ? acc_bf + s * TILE_BF16 : o_bf + (s - 6) * TILE_BF16)
+                                    : (s < 2 ? o_bf + s * TILE_BF16 : acc_bf);
+          mx_leafs(dst, acc + s * ACC_ELEMS, x0, x1, kc_sub, flags, x_prod, x_cons);
+        } else {
+          bf16 *dst = (sp == 0) ? ((k_subs == 1 ? acc_bf : acc_bf + 4 * TILE_BF16) + s * TILE_BF16)
+                                : ((k_subs == 1 && s < 2) ? acc_bf + (4 + s) * TILE_BF16
+                                                          : o_bf + (k_subs == 1 ? s - 2 : s) * TILE_BF16);
+          mx_leafs(dst, acc + s * ACC_ELEMS, x0, x1, kc_sub, flags, x_prod, x_cons);
+        }
+      }
     }
-    if (glu)
-      mx_glus(y, GLU_TBL.v, L_BLOCK); // in place: row r ends at 72 (r + 1), before row r + 1 at 128 (r + 1)
-    else if (!ybf) // bf16 y: the leaf rows go out as they are
-      mx_rows_asm(y, L_BLOCK);
-    release(y, y_cons, 1);
   }
-  pp[PP_IDX_QX] = pq;
-  pp[PP_IDX_W] = pw;
+
+#pragma clang loop unroll(disable)
+  for (int s = 0; s < lb; ++s) {
+    const int tlast = (left == 0 && s == lb - 1);
+    if (ybf) {
+      if (!glu) {
+        const bf16 *src = (k_subs == 1) ? (s < 6 ? acc_bf + s * TILE_BF16 : o_bf + (s - 6) * TILE_BF16)
+                                        : (s < 2 ? o_bf + s * TILE_BF16 : acc_bf);
+        put_n64_ms(src, L_BLOCK * 2, tlast);
+      } else {
+        put_n64_ms(h_base + s * HALF_BF16, L_BLOCK, tlast);
+      }
+    } else if (!glu) {
+      const bf16 *p0_base = (k_subs == 1) ? acc_bf : acc_bf + 4 * TILE_BF16;
+      const bf16 *p1_s = (k_subs == 1 && s < 2) ? acc_bf + (4 + s) * TILE_BF16
+                                                : o_bf + (k_subs == 1 ? s - 2 : s) * TILE_BF16;
+      mx_pair_bf16_ms(p0_base + s * TILE_BF16, p1_s, L_BLOCK, tlast);
+    } else {
+      mx_quad_bf16_ms(h_base + s * HALF_BF16, o_bf + s * HALF_BF16, lb * HALF_BF16 * 2, L_BLOCK, tlast);
+    }
+  }
+
+  pp[PP_IDX_Q] = pq;
   trace_sync1();
-  if (--left == 0 && hold_o)
-    release(o0, o_prod, 1);
 }

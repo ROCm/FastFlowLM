@@ -15,14 +15,14 @@ file adds the design numbers. The kernel (kernel/qk_norm_rope_mx.cc) and the
 host (host/qk_norm_rope_mxint8_seq.hpp) include qk_norm_rope_mx_params.hpp. Do not
 write its numbers again in C++.
 
-A launch: L rows of qkv at the positions pos .. pos + L - 1. The qkv input is MX36 ([L][ROW / 32][36 B], the
-dqmm_mxint8 x36 output): a core DMAs a row into the tail of its bf16 slot and decodes it in place (deq36).
-  q rows = MX36(rope(rmsnorm(q) q_norm))  -> the q output: [L][Q_LEN / 32][36 B] (4 x [E][8 int8] a unit)
+A launch: L rows of qkv at the positions pos .. pos + L - 1. The qkv input is MX33 ([L][ROW / 32][33 B]):
+a core DMAs its MX33 row into the tail of its bf16 slot and decodes it in place (deq33).
+  q rows = MX33(rope(rmsnorm(q) q_norm))  -> the q output: [L][Q_LEN / 32][33 B] ([E8M0][32 int8] a block)
   k rows = MX(rope(rmsnorm(k) k_norm))    -> the K cache, rows pos ..  (head-major)
   v rows = MX(v)                          -> the V cache, rows pos ..
-MX: the bf16 row as HEAD_DIM / 32 MXINT8 blocks [E][32 int8] (33 B each, MX_ROW_BYTES a row). The k core
-converts on its output stream (put_ms_v32mxint8_ebs32): the cache row (head x kv_rows + row) is at
-byte (head x kv_rows + row) x MX_ROW_BYTES.
+MX: the bf16 row as HEAD_DIM / 32 MXINT8 blocks [E][32 int8] (33 B each, MX_ROW_BYTES a row). Both the q cores and
+the k core convert on their output stream (put_ms_v32mxint8_ebs32 / vmov.conv.mxint8.fp32 ms): no L1 bounce buffer
+and no core MM2S. The cache row (head x kv_rows + row) is at byte (head x kv_rows + row) x MX_ROW_BYTES.
 The rope is on dims 0 .. ROPE_DIM - 1 (rotate-half). A rope row is
 [cos | sin] (ROPE_DIM bf16) of one position.
 
@@ -33,10 +33,10 @@ then its v rows of each head (a copy). Per column:
 
   shim MM2S SHIM_MM2S_Q     -> q rows       -> mem S2MM 2 (MT_Q_SLOTS) -> MM2S r     -> core r S2MM 0
   shim MM2S SHIM_MM2S_Q_AUX -> q_norm, rope -> mem S2MM 3 (MT_Q_SLOTS) -> MM2S 5 + r -> core r S2MM 1
-  core r MM2S 0 -> q row (MX36) -> mem S2MM 0 / 1 / 4 -> MM2S 4 (core 0, 1, 2 in turn) -> shim S2MM SHIM_S2MM_Q
+  core r output stream (put_ms, MX33 q row) -> mem S2MM 0 / 1 / 4 -> MM2S 4 (core 0, 1, 2 in turn) -> shim S2MM SHIM_S2MM_Q
   shim MM2S SHIM_MM2S_K     -> k rows, v rows                 -> core K_CORE S2MM 0
   shim MM2S SHIM_MM2S_K_AUX -> pos param, k_norm, rope rows   -> core K_CORE S2MM 1
-  core K_CORE output stream (put_ms, MXINT8 rows) -> shim S2MM SHIM_S2MM_KV
+  core K_CORE output stream (put_ms, MX33 rows) -> shim S2MM SHIM_S2MM_KV
 
 All BD chains are rings (no BD runs only once): a `rerun` works. The norm tables and the pos param
 come in each launch as a header, in items of the rope ring (ROPE_DIM bf16):
@@ -55,8 +55,7 @@ The k core output stream ends each launch with TLAST: without it the last
 partial 512-bit beat (odd rows) stays in the core and the K/V S2MM hangs.
 
 Locks (counting semaphores):
-  q core:  q slots: free (init Q_SLOTS) and full (init 0); the kernel frees a slot after it converts the row
-           qm slots (MX36 rows): free (init QM_SLOTS) and full (init 0)
+  q core:  q slots: free (init Q_SLOTS) and full (init 0); the kernel frees a slot after it streams out the row
            rope:    free (init ROPE_SLOTS) and full (init 0)
   k core:  k ring: K_SLOTS row slots, a BD of K_BLOCK_ROWS rows; a lock operation counts rows.
            free (init K_SLOTS) and full (init 0): the kernel frees a row after it sends it on the stream
@@ -123,28 +122,25 @@ FIRST_ROW = 2  # array row of the first core
 # Core DMA channels
 CT_S2MM_IN = 0
 CT_S2MM_AUX = 1
-CT_MM2S_OUT = 0
-CT_STREAM_OUT = 0  # core output stream port of the k core (put_ms)
+CT_STREAM_OUT = 0  # core output stream port of the q cores and k core (put_ms)
 
-# Core lock ids of the locks that the kernels use (they get CORE_LOCK_BASE + id): rows full / done (q rows of a
+# Core lock ids of the locks that the kernels use (they get CORE_LOCK_BASE + id): rows full / free (q rows of a
 # q core; the k core: k / v rows full / free), rope items free / full, and the BDW lock of the k core
 LOCK_K_FULL, LOCK_K_DONE, LOCK_ROPE_FREE, LOCK_ROPE_FULL, LOCK_BDW = range(5)
-LOCK_K_FREE = LOCK_K_DONE  # the k core has no done lock (no MM2S): the id is its free lock
-LOCK_Q_FREE = LOCK_K_DONE  # the q core: the kernel frees the q slot (the MM2S sends the qm slot)
-LOCK_QM_FREE, LOCK_QM_FULL = 5, 6  # the qm slots of a q core
+LOCK_K_FREE = LOCK_K_DONE  # no core MM2S: the id is the free lock
+LOCK_Q_FREE = LOCK_K_DONE  # the q core: the kernel frees the q slot after streaming out on MS0
 
 
 def make_numbers(config):
     n = Numbers("qk_norm_rope_mx", "qk_norm_rope_mxint8/iron/qk_norm_rope_mx_design.py")
     n.load_config(config, CONFIG)
     n.add("VEC", 32, "bf16 in a kernel step.")
-    # MXINT8 cache rows (OCP MXINT8, block 32: [E8M0][32 int8] = 33 B, no pad)
-    n.add("MX_BLOCK", 32, "Values in an MXINT8 block.")
-    n.add("MX_BLOCK_BYTES", 33, "Bytes of an MXINT8 block: E, then 32 int8.")
-    assert n.HEAD_DIM % 128 == 0, "an MX cache row must be whole 32-bit words (HEAD_DIM a multiple of 128)"
-    n.add("MX_ROW_BYTES", n.HEAD_DIM // n.MX_BLOCK * n.MX_BLOCK_BYTES, "Bytes of an MXINT8 K / V cache row (one head).")
-    n.add("MX_ROW_WORDS", n.MX_ROW_BYTES // 4, "32-bit words of an MXINT8 K / V cache row.")
-    n.add("MX_UNIT_BYTES", 36, "Bytes of an MX36 unit of the q output: 32 values as 4 x [E][8 int8].")
+    # MX33 rows (OCP MXINT8, block 32: [E8M0][32 int8] = 33 B, no pad)
+    n.add("MX_BLOCK", 32, "Values in an MX33 block.")
+    n.add("MX_BLOCK_BYTES", 33, "Bytes of an MX33 block: E, then 32 int8.")
+    assert n.HEAD_DIM % 128 == 0, "an MX row must be whole 32-bit words (HEAD_DIM a multiple of 128)"
+    n.add("MX_ROW_BYTES", n.HEAD_DIM // n.MX_BLOCK * n.MX_BLOCK_BYTES, "Bytes of an MX33 K / V cache row (one head).")
+    n.add("MX_ROW_WORDS", n.MX_ROW_BYTES // 4, "32-bit words of an MX33 K / V cache row.")
     n.add("MAX_HEADS", 16, "Most heads in one kernel call (the lanes of one rsqrt vector).")
     assert n.HEAD_DIM % n.VEC == 0, "HEAD_DIM must be whole vectors"
     assert n.ROPE_DIM == 2 * n.VEC, "the kernel does the rope halves as one vector each"
@@ -152,20 +148,19 @@ def make_numbers(config):
     n.add("ROPE_HALF", n.ROPE_DIM // 2, "bf16 of cos (then of sin) in a rope row.")
     # A qkv row: [q Q_HEADS | gate Q_HEADS | k KV_HEADS | v KV_HEADS] heads
     n.add("Q_LEN", n.Q_HEADS * n.HEAD_DIM, "bf16 of the q heads of a row.")
-    assert n.Q_LEN % 64 == 0, "the kernel converts 64 values at a time"
-    n.add("QM_ROW_BYTES", n.Q_LEN // n.MX_BLOCK * n.MX_UNIT_BYTES, "Bytes of an MX36 q output row.")
-    n.add("QM_ROW_WORDS", n.QM_ROW_BYTES // 4, "32-bit words of an MX36 q output row.")
+    assert n.Q_LEN % 128 == 0, "an MX33 q row must be whole 32-bit words"
+    n.add("QM_ROW_BYTES", n.Q_LEN // n.MX_BLOCK * n.MX_BLOCK_BYTES, "Bytes of an MX33 q output row.")
+    n.add("QM_ROW_WORDS", n.QM_ROW_BYTES // 4, "32-bit words of an MX33 q output row.")
     n.add("K_AT", 2 * n.Q_HEADS * n.HEAD_DIM, "bf16 index of k in a qkv row.")
     n.add("V_AT", n.K_AT + n.KV_HEADS * n.HEAD_DIM, "bf16 index of v in a qkv row.")
     n.add("ROW", n.V_AT + n.KV_HEADS * n.HEAD_DIM, "Values in a qkv row.")
-    # The qkv input is MX36 (32 values = 36 B = 9 words): the cores DMA a row into the tail of a bf16 slot and
-    # decode it in place (an identity MX MMAC, kernel deq36)
-    n.add("MX_UNIT_WORDS", n.MX_UNIT_BYTES // 4, "32-bit words of an MX36 unit.")
-    n.add("QKV_ROW_WORDS", n.ROW // n.MX_BLOCK * n.MX_UNIT_WORDS, "32-bit words of an MX36 qkv row.")
-    n.add("K_AT_WORDS", n.K_AT // n.MX_BLOCK * n.MX_UNIT_WORDS, "Word index of k in an MX36 qkv row.")
-    n.add("HEAD_MX_WORDS", n.HEAD_DIM // n.MX_BLOCK * n.MX_UNIT_WORDS, "32-bit words of an MX36 head.")
-    n.add("Q_MX_OFFSET", n.Q_LEN - n.QM_ROW_BYTES // 2, "bf16 index in a q slot of the MX36 q row (the tail).")
-    n.add("HEAD_MX_OFFSET", n.HEAD_DIM - n.HEAD_MX_WORDS * 2, "bf16 index in a k ring row of the MX36 head (the tail).")
+    # The qkv input is MX33 (128 values = 132 B = 33 words): the cores DMA a row into the tail of a bf16 slot and
+    # decode it in place (an identity MX MMAC, kernel deq33)
+    n.add("QKV_ROW_WORDS", (n.ROW // n.MX_BLOCK * n.MX_BLOCK_BYTES) // 4, "32-bit words of an MX33 qkv row.")
+    n.add("K_AT_WORDS", (n.K_AT // n.MX_BLOCK * n.MX_BLOCK_BYTES) // 4, "Word index of k in an MX33 qkv row.")
+    n.add("HEAD_MX_WORDS", n.MX_ROW_WORDS, "32-bit words of an MX33 head.")
+    n.add("Q_MX_OFFSET", n.Q_LEN - n.QM_ROW_BYTES // 2, "bf16 index in a q slot of the MX33 q row (the tail).")
+    n.add("HEAD_MX_OFFSET", n.HEAD_DIM - n.HEAD_MX_WORDS * 2, "bf16 index in a k ring row of the MX33 head (the tail).")
     n.add("IDM_BYTES", 4224, "Bytes of the identity matrix in the MX form of the stage (64 columns x 66 B).")
     # Array
     # 3 columns: the launch library loads the next program (attn_prefill: 3 columns) on the packet routes of this one.
@@ -178,7 +173,6 @@ def make_numbers(config):
     assert n.Q_CORES == 3 and n.K_CORE == 3, "the mem tile channels below are for 3 q cores"
     # Slots
     n.add("Q_SLOTS", 2, "q row slots of a q core.")
-    n.add("QM_SLOTS", 2, "MX36 output row slots of a q core.")
     # A core tile has 16 BDs for all its channels. The k core streams 4 passes of n rows (k head 0,
     # k head 1, v head 0, v head 1) and 2 passes of n rope rows. 4 n is a multiple of 4 and 2 n of 2:
     # a BD is a block of rows (a lock operation counts rows), whatever n is.
@@ -232,28 +226,28 @@ def make_numbers(config):
     n.add("PP_IDX_SLOT", 0, "Index in the ping-pong buffer: the slot of the next row.")
     n.add("PP_IDX_ROPE", 1, "Index in the ping-pong buffer: the slot of the next rope row.")
     n.add("PP_IDX_PHASE", 2, "Index in the ping-pong buffer (q core): rows of the column so far, mod Q_CORES.")
-    n.add("PP_IDX_QM", 3, "Index in the ping-pong buffer (q core): the qm slot of the next row.")
-    n.add("PP_LEN", 4, "int32 in the ping-pong buffer of a core.")
-    # Shim DMA channels
-    n.add("SHIM_MM2S_Q", 0, "Shim MM2S channel of the q rows.")
-    n.add("SHIM_MM2S_Q_AUX", 1, "Shim MM2S channel of q_norm and the q rope rows.")
-    n.add("SHIM_MM2S_K", 2, "Shim MM2S channel of the k rows and the v rows.")
-    n.add("SHIM_MM2S_K_AUX", 3, "Shim MM2S channel of the pos param, k_norm and the k rope rows.")
-    n.add("SHIM_S2MM_Q", 0, "Shim S2MM channel of the q output.")
-    n.add("SHIM_S2MM_KV", 1, "Shim S2MM channel of the K and V cache rows.")
-    # Shim BD ids. BDs 0..15 report on Control32 channel 0, BDs 16..31 on channel 1: MM2S 0, 1 and S2MM 0
-    # use bank 0, MM2S 2, 3 and S2MM 1 bank 1.
+    n.add("PP_LEN", 3, "int32 in the ping-pong buffer of a core.")
+    # Shim DMA channels: split heavy Q read (AXI Intf 0: MM2S 0/1) from heavy Q write (AXI Intf 1: S2MM 1),
+    # and pair smaller KV read (AXI Intf 1: MM2S 2/3) with KV write (AXI Intf 0: S2MM 0) for 50/50 NoC balance.
+    n.add("SHIM_MM2S_Q", 0, "Shim MM2S channel of the q rows (AXI interface 0).")
+    n.add("SHIM_MM2S_Q_AUX", 1, "Shim MM2S channel of q_norm and the q rope rows (AXI interface 0).")
+    n.add("SHIM_MM2S_K", 2, "Shim MM2S channel of the k rows and the v rows (AXI interface 1).")
+    n.add("SHIM_MM2S_K_AUX", 3, "Shim MM2S channel of the pos param, k_norm and the k rope rows (AXI interface 1).")
+    n.add("SHIM_S2MM_KV", 0, "Shim S2MM channel of the K and V cache rows (AXI interface 0).")
+    n.add("SHIM_S2MM_Q", 1, "Shim S2MM channel of the q output (AXI interface 1).")
+    # Shim BD ids. BDs 0..15 report on Control32 channel 0 (MM2S 0, 1 and S2MM 0),
+    # BDs 16..31 report on Control32 channel 1 (MM2S 2, 3 and S2MM 1).
     n.add("BD_BANK", 16, "First shim BD id of bank 1.")
     n.add("BD_Q", 0, "Shim BD id: q rows.")
     n.add("BD_Q_NORM", 1, "Shim BD id: q_norm (the header of the q aux stream).")
     n.add("BD_ROPE_Q", 2, "Shim BD id: the rope rows of the q rows.")
-    n.add("BD_Q_OUT", 3, "Shim BD id: the q output.")
+    n.add("BD_OUT", 4, "Shim BD id: the K cache rows of head 0, ..., then of the V cache: BD_OUT + i.")
     n.add("BD_PARAM", n.BD_BANK, "Shim BD id: the pos param (the start of the header of the k aux stream).")
     n.add("BD_KV", n.BD_BANK + 1, "Shim BD id: the k rows of all heads, then the v rows (v follows k in a qkv row).")
     n.add("BD_K_NORM", n.BD_BANK + 2, "Shim BD id: the pad (the end of q_norm) and k_norm.")
     n.add("BD_ROPE_K", n.BD_BANK + 3, "Shim BD id: the rope rows of the k rows.")
-    n.add("BD_OUT", n.BD_BANK + 4, "Shim BD id: the K cache rows of head 0, ..., then of the V cache: BD_OUT + i.")
-    assert n.BD_OUT + 2 * n.KV_HEADS <= 2 * n.BD_BANK and n.V_AT == n.K_AT + n.KV_HEADS * n.HEAD_DIM
+    n.add("BD_Q_OUT", n.BD_BANK + 4, "Shim BD id: the q output.")
+    assert n.BD_OUT + 2 * n.KV_HEADS <= n.BD_BANK and n.V_AT == n.K_AT + n.KV_HEADS * n.HEAD_DIM
     # make trace: one plain call (a copy of host/qk_norm_rope_mxint8_seq.hpp at pos 0, kv_rows = TRACE_L)
     n.add("TRACE_L", 768, "L of the traced call (a multiple of RUN_COLS, above ONE_COL_ROWS).")
     n.add("TRACE_K_CORE", 0, "1: trace the k core of column 0 too (the twin qk_norm_rope: its walk is flaky).")
@@ -263,7 +257,7 @@ def make_numbers(config):
 
 def design(n, trace_size=0):
     q_ty = vector(n.Q_LEN, bfloat16)
-    qm_ty = vector(n.QM_ROW_BYTES, np.int8)
+    qm_ty = vector(n.QM_ROW_WORDS, np.int32)
     idm_ty = vector(n.IDM_BYTES, np.int8)
     h_ty = vector(n.HEAD_DIM, bfloat16)
     r_ty = vector(n.ROPE_DIM, bfloat16)
@@ -287,17 +281,14 @@ def design(n, trace_size=0):
     def q_core(ct, c, r, qr_q, init_fn):
         """q core r of column c: its q rows (all heads of a row) a launch."""
         tag = f"{c}_{r}"
-        qa = [buffer(ct, q_ty, name=f"qr_q{i}_{tag}") for i in range(n.Q_SLOTS)]
-        w = buffer(ct, h_ty, name=f"qr_w_{tag}")
-        ro = [buffer(ct, r_ty, name=f"qr_rope{i}_{tag}") for i in range(n.ROPE_SLOTS)]
-        qm = [buffer(ct, qm_ty, name=f"qr_qm{i}_{tag}") for i in range(n.QM_SLOTS)]
-        idm = buffer(ct, idm_ty, name=f"qr_idm_{tag}")
+        qa = [buffer(ct, q_ty, name=f"qr_q{i}_{tag}", mem_bank=i) for i in range(n.Q_SLOTS)]
+        w = buffer(ct, h_ty, name=f"qr_w_{tag}", mem_bank=2)
+        idm = buffer(ct, idm_ty, name=f"qr_idm_{tag}", mem_bank=2)
+        ro = [buffer(ct, r_ty, name=f"qr_rope{i}_{tag}", mem_bank=3) for i in range(n.ROPE_SLOTS)]
         rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, r))
         pp = buffer(ct, pp_ty, name=f"qr_pp_{tag}")
         q_free = lock(ct, lock_id=LOCK_Q_FREE, init=n.Q_SLOTS)
         q_full = lock(ct, lock_id=LOCK_K_FULL, init=0)
-        qm_free = lock(ct, lock_id=LOCK_QM_FREE, init=n.QM_SLOTS)
-        qm_full = lock(ct, lock_id=LOCK_QM_FULL, init=0)
         r_free = lock(ct, lock_id=LOCK_ROPE_FREE, init=n.ROPE_SLOTS)
         r_full = lock(ct, lock_id=LOCK_ROPE_FULL, init=0)
 
@@ -305,29 +296,27 @@ def design(n, trace_size=0):
         def _():
             init_fn(pp, n.PP_LEN, idm)  # one time: pp = 0 and stage E = 127 MX identity
             for _ in range_(sys.maxsize):  # one iteration a launch: the kernel waits for its header
-                qr_q(*qa, *qm, w, *ro, rtp, pp, constant(r),
-                     *[constant(CORE_LOCK_BASE + i) for i in (LOCK_K_FULL, LOCK_Q_FREE, LOCK_ROPE_FREE, LOCK_ROPE_FULL,
-                                                              LOCK_QM_FREE, LOCK_QM_FULL)])
+                qr_q(*qa, w, *ro, rtp, pp, constant(r),
+                     *[constant(CORE_LOCK_BASE + i) for i in (LOCK_K_FULL, LOCK_Q_FREE, LOCK_ROPE_FREE, LOCK_ROPE_FULL)])
 
         @mem(ct)
         def _(block):
             dma_chains(block, [
-                Chain(DMAChannelDir.S2MM, CT_S2MM_IN,  # the MX36 row into the tail of the slot
+                Chain(DMAChannelDir.S2MM, CT_S2MM_IN,  # the MX33 row into the tail of the slot
                       [Bd(b, q_free, q_full, offset=n.Q_MX_OFFSET, length=n.QM_ROW_BYTES // 2) for b in qa]),
                 Chain(DMAChannelDir.S2MM, CT_S2MM_AUX, [Bd(b, r_free, r_full) for b in ro]),
-                Chain(DMAChannelDir.MM2S, CT_MM2S_OUT, [Bd(b, qm_full, qm_free) for b in qm]),
             ])
 
     def k_core(ct, c, qr_kv, init_fn):
         """The k core of column c: its k rows and v rows a launch."""
         tag = f"{c}_{n.K_CORE}"
-        ka = buffer(ct, kring_ty, name=f"qr_k_{tag}")      # K_SLOTS rows, one BD a row
-        w = buffer(ct, h_ty, name=f"qr_w_{tag}")
-        ro = buffer(ct, rring_ty, name=f"qr_rope_{tag}")   # ROPE_SLOTS_K rope rows
+        ka = buffer(ct, kring_ty, name=f"qr_k_{tag}", mem_bank=0)      # K_SLOTS rows, one BD a row
+        w = buffer(ct, h_ty, name=f"qr_w_{tag}", mem_bank=2)
+        idm = buffer(ct, idm_ty, name=f"qr_idm_{tag}", mem_bank=2)
+        ro = buffer(ct, rring_ty, name=f"qr_rope_{tag}", mem_bank=3)   # ROPE_SLOTS_K rope rows
         rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, n.K_CORE))
         bdw = buffer(ct, bdw_ty, name=core_name(n.BDW_BUF_NAME, c, n.K_CORE))
         pp = buffer(ct, pp_ty, name=f"qr_pp_{tag}")
-        idm = buffer(ct, idm_ty, name=f"qr_idm_{tag}")
         k_free = lock(ct, lock_id=LOCK_K_FREE, init=n.K_SLOTS)
         k_full = lock(ct, lock_id=LOCK_K_FULL, init=0)
         r_free = lock(ct, lock_id=LOCK_ROPE_FREE, init=n.ROPE_SLOTS_K)
@@ -346,7 +335,7 @@ def design(n, trace_size=0):
         def _(block):
             dma_chains(block, [
                 Chain(DMAChannelDir.S2MM, CT_S2MM_IN,
-                      # each MX36 head into the tail of its row slot
+                      # each MX33 head into the tail of its row slot
                       [Bd(ka, k_free, k_full, offset=i * n.K_BLOCK_ROWS * n.HEAD_DIM + n.HEAD_MX_OFFSET,
                           length=n.K_BLOCK_ROWS * n.HEAD_MX_WORDS * 2, sizes=(n.K_BLOCK_ROWS, n.HEAD_MX_WORDS * 2),
                           strides=(n.HEAD_DIM, 1), acquire_count=n.K_BLOCK_ROWS, release_count=n.K_BLOCK_ROWS)
@@ -359,12 +348,15 @@ def design(n, trace_size=0):
 
     def mem_tile(mt, c):
         """The mem tile of column c: q rows and rope rows dealt to the q
-        cores in turn, and their q rows back in the same order."""
+        cores in turn, and their MX33 q rows back in the same order across disjoint 128-KiB banks."""
         NS = n.MT_Q_SLOTS
-        mq = [buffer(mt, qm_ty, name=f"qr_mt_q{i}_{c}") for i in range(NS)]  # MX36 q rows
-        mr = [buffer(mt, r_ty, name=f"qr_mt_rope{i}_{c}") for i in range(NS)]
-        mo = [[buffer(mt, qm_ty, name=f"qr_mt_out{r}_{s}_{c}") for s in range(n.MT_OUT_SLOTS)]
+        mt_step = 131264  # 128 KiB + 192 B (coprime to 24 64-B banks; disjoint 128-KiB macro-banks)
+        mq = [buffer(mt, qm_ty, name=f"qr_mt_q{i}_{c}", address=i * mt_step) for i in range(NS)]  # MX33 q rows
+        mo = [[buffer(mt, qm_ty, name=f"qr_mt_out{r}_{s}_{c}",
+                      address=(NS + r * n.MT_OUT_SLOTS + s) * mt_step) for s in range(n.MT_OUT_SLOTS)]
               for r in range(n.Q_CORES)]
+        mr = [buffer(mt, r_ty, name=f"qr_mt_rope{i}_{c}",
+                     address=(NS + n.Q_CORES * n.MT_OUT_SLOTS + i) * mt_step) for i in range(NS)]
         mq_free = [lock(mt, init=1) for _ in range(NS)]
         mq_full = [lock(mt, init=0) for _ in range(NS)]
         mr_free = [lock(mt, init=1) for _ in range(NS)]
@@ -393,8 +385,8 @@ def design(n, trace_size=0):
 
     @device(AIEDevice.npu3)
     def _():
-        qr_q = external_func("qr_q", inputs=[q_ty] * n.Q_SLOTS + [qm_ty] * n.QM_SLOTS + [h_ty] + [r_ty] * n.ROPE_SLOTS +
-                             [rtp_ty, pp_ty] + [np.int32] * 7, link_with="qk_norm_rope_mx.o")
+        qr_q = external_func("qr_q", inputs=[q_ty] * n.Q_SLOTS + [h_ty] + [r_ty] * n.ROPE_SLOTS +
+                             [rtp_ty, pp_ty] + [np.int32] * 5, link_with="qk_norm_rope_mx.o")
         qr_kv = external_func("qr_kv", inputs=[kring_ty, h_ty, rring_ty, rtp_ty, bdw_ty, pp_ty] + [np.int32] * 5,
                               link_with="qk_norm_rope_mx.o")
         init_fn = external_func("qk_norm_rope_mx_init", inputs=[pp_ty, np.int32, idm_ty], link_with="qk_norm_rope_mx.o")
@@ -430,7 +422,7 @@ def design(n, trace_size=0):
             for r in range(n.Q_CORES):
                 dma_flow(mt, MT_MM2S_Q0 + r, cores[c][r], CT_S2MM_IN)
                 dma_flow(mt, MT_MM2S_AUX0 + r, cores[c][r], CT_S2MM_AUX)
-                dma_flow(cores[c][r], CT_MM2S_OUT, mt, MT_S2MM_OUT[r])
+                flow(cores[c][r], WireBundle.Core, CT_STREAM_OUT, mt, WireBundle.DMA, MT_S2MM_OUT[r])
             dma_flow(mt, MT_MM2S_OUT, shim, n.SHIM_S2MM_Q)
             dma_flow(shim, n.SHIM_MM2S_K, kc, CT_S2MM_IN)
             dma_flow(shim, n.SHIM_MM2S_K_AUX, kc, CT_S2MM_AUX)
@@ -479,7 +471,7 @@ def design(n, trace_size=0):
                 npu_rtp_write(kc, n.RTP_IDX_ROW0, c * rows)
             for c in range(cols):
                 row0 = c * rows
-                # outputs first: the K rows of all heads (one BD), then the V rows; then the q output (MX36)
+                # outputs first: the K rows of all heads (one BD), then the V rows; then the q output (MX33)
                 for i, t in enumerate((k, v)):
                     npu_dma_memcpy_nd(metadata=shim_s2mm(n.SHIM_S2MM_KV, c), bd_id=n.BD_OUT + i * n.KV_HEADS, mem=t,
                                       offsets=[0, 0, 0, row0 * n.MX_ROW_WORDS],

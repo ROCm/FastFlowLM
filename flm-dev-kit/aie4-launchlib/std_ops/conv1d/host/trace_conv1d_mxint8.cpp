@@ -4,8 +4,8 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 // Runs the ELF of the trace build (aiecc, the design's own runtime sequence: x, w, state_in, y,
-// state_out, one plain call of TRACE_L rows) with plain XRT. x is MX36 (round_mx36). The CPU check is an
-// fp64 reference on the MX36 x values: y (MXINT8) cosine and rel L2 against it, state_out bit-exact.
+// state_out, one plain call of TRACE_L rows) with plain XRT. x is MX33 (round_mx33). The CPU check is an
+// fp64 reference on the MX33 x values: y (MX33) cosine and rel L2 against it, state_out bit-exact.
 // The trace goes to trace.bin.
 //
 //   trace_conv1d_mxint8.exe <program>.elf
@@ -23,8 +23,11 @@
 #include <xrt/xrt_device.h>
 #include <xrt/xrt_kernel.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -58,7 +61,7 @@ int main(int argc, char **argv) {
   std::normal_distribution<float> nd(0, 1);
   std::vector<float> xf(n), xd(n);
   for (float &v : xf) v = nd(gen);
-  mxint8_ref::round_mx36(xf.data(), n, x, xd.data()); // the rows are D apart: the same as row by row
+  mxint8_ref::round_mx33(xf.data(), n, x, xd.data()); // the rows are D apart: the same as row by row
   for (size_t i = 0; i < (size_t)TAPS * D; ++i) w[i] = mxint8_ref::to_bf16(0.5f * nd(gen));
   for (size_t i = 0; i < ns; ++i) st[i] = mxint8_ref::to_bf16(nd(gen));
   std::memset(y, 0xff, (size_t)L * cm::Y_ROW_BYTES);
@@ -80,14 +83,11 @@ int main(int argc, char **argv) {
   }
   bo[3].sync(XCL_BO_SYNC_BO_FROM_DEVICE);
   bo[4].sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-  // y blocks [E][32 m] -> fp32
+  // y MX33 blocks ([E][32 m]) -> fp32
   std::vector<float> got(n), ref(n);
   std::vector<int8_t> m(n);
   std::vector<uint8_t> E(n / 32);
-  for (size_t b = 0; b < n / 32; ++b) {
-    E[b] = y[b * 33];
-    std::memcpy(&m[b * 32], y + b * 33 + 1, 32);
-  }
+  mxint8_ref::unpack33(y, n, m.data(), E.data());
   mxint8_ref::dequantize(m.data(), E.data(), n, got.data());
   // the fp64 reference: xs = [state; x], y[t] = silu(sum_k w[k] xs[t + k]); state_out = the last rows of xs
   auto xs = [&](int row, int c) {

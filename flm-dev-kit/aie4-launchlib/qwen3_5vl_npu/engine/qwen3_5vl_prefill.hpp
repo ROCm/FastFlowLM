@@ -53,6 +53,7 @@
 #include "conv1d_seq.hpp"
 #include "dqmm_seq.hpp"
 #include "gdn_prefill_seq.hpp"
+#include "mm_seq.hpp"
 #include "qk_norm_rope_seq.hpp"
 #include "rms_add_seq.hpp"
 #include "rms_gated_seq.hpp"
@@ -67,8 +68,8 @@ static_assert(attn_prefill_row::HEAD_DIM == qwen3_5vl_spec::head_dim &&
                   attn_prefill_row::Q_HEADS == qwen3_5vl_spec::num_attention_heads &&
                   attn_prefill_row::KV_HEADS == qwen3_5vl_spec::num_key_value_heads && attn_prefill_row::HAS_GATE,
               "config/attn_prefill.toml: a head number is not the model's");
-static_assert(dqmm::AB_K == qwen3_5vl_spec::hidden_size && dqmm::kRoundCols >= 2 * qwen3_5vl_spec::linear_num_value_heads,
-              "config/dqmm.toml: AB_K is not the model's hidden size");
+static_assert(2 * qwen3_5vl_spec::linear_num_value_heads <= 64,
+              "ab_mm panel has 64 columns");
 static_assert(rms_add::D == qwen3_5vl_spec::hidden_size && rms_add::EPS == qwen3_5vl_spec::rms_norm_eps,
               "config/rms_add.toml: a number is not the model's");
 static_assert(qk_norm_rope::HEAD_DIM == qwen3_5vl_spec::head_dim &&
@@ -114,7 +115,7 @@ public:
     activations.reserve("xh_post", 2 * rows * ROW_BYTES); // [x rows | h rows]
     activations.reserve("qkv", rows * std::max(LIN_QKV, ATT_QKV) * 2);
     activations.reserve("z", rows * LIN_V * 2);
-    activations.reserve("ab", rows * dqmm::kRoundCols * 2); // dqmm_ab's y: [a NV | b NV | 0] a row
+    activations.reserve("ab", rows * 64 * 2); // mm's y [L][64]: [a NV | b NV | 0] a row
     activations.reserve("qkvc", rows * LIN_QKV * 2);
     activations.reserve("o", rows * LIN_V * 2);
     activations.reserve("mix", rows * std::max(LIN_V, DQ) * 2); // rms_gated out; full: q [L][Q heads][256]
@@ -293,16 +294,20 @@ private:
         // 5a #2-3 dqmm: qkv and z projections
         project(D, false, LIN_QKV, xh_in, lin_weights.bind(kArgWeights, "lin_qkv"), activation("qkv")),
         project(D, false, LIN_V, xh_in, lin_weights.bind(kArgWeights, "lin_z"), activation("z")),
-        // 5a #4 dqmm_ab: alpha | beta on the bf16 panel, y row [a NV | b NV | 0]
-        create(std::make_unique<dqmm::panel_metadata>(length, xh_in, lin_weights.bind(kArgWeights, "ab_mm"),
-                                                      activation("ab"))),
+        // 5a #4 mm: alpha | beta on the bf16 N=64 panel, y row [a NV | b NV]
+        [&] {
+          auto op = std::make_unique<mm::metadata>(D, length, 64, mm::Act::none, xh_in,
+                                                   lin_weights.bind(kArgWeights, "ab_mm"), activation("ab"));
+          const bool rerun = op->rerun;
+          return create(std::move(op), rerun);
+        }(),
         // 5a #5 conv1d: causal conv + SiLU, conv state in place
         create(std::make_unique<conv1d::metadata>(length, activation("qkv"), lin_tables.bind(kArgTables, "conv_w"),
                                                   lin_cache.bind(kArgCache, "conv_state"), activation("qkvc"),
                                                   lin_cache.bind(kArgCache, "conv_state")),
                true),
         // 5a #6 gdn_prefill: gated delta rule over the chunk (32-token chunks, any length), S in place
-        create(std::make_unique<gdn_prefill::metadata>(length, dqmm::kRoundCols, activation("qkvc"), activation("ab"),
+        create(std::make_unique<gdn_prefill::metadata>(length, 64, activation("qkvc"), activation("ab"),
                                                        lin_tables.bind(kArgTables, "ab_w"),
                                                        lin_cache.bind(kArgCache, "S"), activation("o"))),
         // 5a #7 rms_gated: gated RMSNorm

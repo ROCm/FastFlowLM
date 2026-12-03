@@ -4,22 +4,22 @@
 C ABI:
   extern "C" void rgm_deq_xz_asm(const int8_t *x /*p0*/, const int8_t *z /*p1*/,
                                  bfloat16 *xb /*p2*/, bfloat16 *zb /*p3*/, int32_t units /*r0*/);
-  extern "C" void rgm_gate_asm(const bfloat16 *xb /*p0*/, const bfloat16 *zb /*p1*/, int8_t *y /*p2*/,
-                               const bfloat16 *wb /*p3*/, const float *sc /*p4*/, int32_t nvec /*r0*/);
+  extern "C" void rgm_gate_asm(const bfloat16 *xb /*p0*/, const bfloat16 *zb /*p1*/,
+                               const bfloat16 *wb /*p2*/, const float *sc /*p3*/, int32_t nvec /*r0*/);
 
-1. rgm_deq_xz_asm: decodes `units` (>= 4, even) MX36 144-B units (128 values each) of x and z into bf16
+1. rgm_deq_xz_asm: decodes `units` (>= 8, even) MX33 132-B units (128 values each) of x and z into bf16
    xb = x/2 and zb = z/2 using the pre-staged E=126 identity matrix in mxi_zb (exact: 7-bit int8 fits bf16).
    Modulo schedule at II = 8 cycles/unit (NB = 2 units = 16-cycle ZOL).
 
-2. rgm_gate_asm: over `nvec` (multiple of 4, >= 12) 32-lane vectors at II = 5 cycles/vector (NB = 4 vectors =
-   20-cycle ZOL, 80% V-slot utilization, 2.8x faster than bf16's 14 cycles/vector):
+2. rgm_gate_asm: over `nvec` (multiple of 4, >= 24) 32-lane vectors at II = 5 cycles/vector (NB = 4 vectors =
+   20-cycle ZOL, 80% V-slot utilization):
      xw  = fp32(xb[i] * wb[i])                (vmul.f bf16, cfg 874)
      zh  = fp32(zb[i])                        (vlda.conv.fp32.bf16)
      xz  = xw * zh                            (vmul.f fp32, cfg 794)
      tf  = fp32(vtanh(zh))                    (vtanh + vconv.fp32.bf16)
      q   = xz * sc[i]                         (vmul.f fp32 x scalar; sc = 2 / rms(x))
      yv  = q + q * tf                         (vmac.f fp32)
-     push MX36(yv)                            (vst.push.288.conv.mxint8.fp32)
+     stream MX33(yv) on MS0                   (vmov.conv.mxint8.fp32[.tlast] ms, yv, r0)
 """
 import os
 import sys
@@ -87,16 +87,12 @@ def gen_deq_xz():
     k.op(-18, "a", "mova\tr8, #777")
     tcfg = k.swrite(-18, "r8", 1)
     k.op(-17, "a", "mova\tr2, #-1")
-    k.op(-16, "a", "mova\tm0, #0")
     k.op(-15, "x", "lshl\tr1, r0, r2")
     k.op(-15, "m", "mov\tp4, p0")
     k.op(-15, "a", "mova\tr3, #0")
     k.op(-14, "m", "mov\tp5, p1")
-    k.op(-14, "a", "mova\tm4, #144")
+    k.op(-14, "a", "mova\tm4, #132")
     k.op(-12, "m", "vbcst.32\ty2, r3")
-    k.op(-11, "s", "movs\tdn0, m0")
-    k.op(-10, "s", "movs\tdj0, m0")
-    k.op(-9, "s", "movs\tdc1, m0")
     k.op(-8, "m", "vmov\tcmal0, y2")
     k.op(-7, "m", "vmov\tcmah0, y2")
     k.restore.append("mov\tr8, r27")
@@ -104,20 +100,18 @@ def gen_deq_xz():
     for u in range(NSIM):
         B = II * u
         dm4 = "dma4" if (u % 2 == 0) else "dma5"
+        k.op(B - 1, "m", "mov\tp0, p4")
         k.op(B + 0, "x", "movx\tr24, #0")
-        k.op(B + 0, "m", "mov\tp0, p4")
+        k.op(B + 0, "a", "padda\t[p4], m4")
         k.op(B + 1, "b", "vldb.fill\t[p0, lf0, r24]")
-        k.op(B + 1, "a", "padda\t[p4], m4")
-        k.op(B + 1, "s", "movs\tdc0, dc1")
-        k.op(B + 2, "a", "vlda.pop.ebs8.2d\tmxi_y0, [p0, lf0, r24, d0]")
+        k.op(B + 1, "m", "mov\tp1, p5")
+        k.op(B + 2, "a", "vlda.pop\tmxi_y0, [p0, lf0, r24]")
         tx = wc.w(B + 2, "y0", (5, 6))
 
         k.op(B + 2, "x", "movx\tr25, #0")
-        k.op(B + 2, "m", "mov\tp1, p5")
-        k.op(B + 3, "b", "vldb.fill\t[p1, lf1, r25]")
         k.op(B + 3, "a", "padda\t[p5], m4")
-        k.op(B + 3, "s", "movs\tdc0, dc1")
-        k.op(B + 4, "a", "vlda.pop.ebs8.2d\tmxi_y1, [p1, lf1, r25, d0]")
+        k.op(B + 3, "b", "vldb.fill\t[p1, lf1, r25]")
+        k.op(B + 4, "a", "vlda.pop\tmxi_y1, [p1, lf1, r25]")
         tz = wc.w(B + 4, "y1", (5, 6))
 
         k.op(B + 8, "v2", "mmac.f\tdma1, dma0, mxi_x0, mxi_zb, r8")
@@ -141,7 +135,7 @@ def gen_deq_xz():
 
 
 def gen_gate():
-    """rgm_gate_asm(xb p0, zb p1, y p2, wb p3, sc p4, nvec r0): II=5, NB=4 (L=20), nvec % 4 == 0, nvec >= 24."""
+    """rgm_gate_asm(xb p0, zb p1, wb p2, sc p3, nvec r0): II=5, NB=4 (L=20), nvec % 4 == 0, nvec >= 24."""
     II, NB, NSIM = 5, 4, 24
     L = II * NB
     k = K8("rgm_gate_asm")
@@ -160,7 +154,6 @@ def gen_gate():
     k.sread(-12, "r0", tr0_in, "nvec")
     k.sread(-12, "r2", tr2, "sh2")
     k.op(-10, "a", "mova\tr0, #0")
-    k.op(-9, "a", "mova\tr26, #0")
     k.op(-8, "xm", "movx\tcrf2bconvebs, #0x2")
     k.restore.extend(["mov\tr8, r27", "mov\tr9, r28"])
 
@@ -184,7 +177,7 @@ def gen_gate():
 
         k.op(B + 0, "a", f"vlda\t{R['xx']}, [p0], #64")
         txx = wc.w(B + 0, R["xx"], (5, 5))
-        k.op(B + 0, "b", f"vldb\t{R['wx']}, [p3], #64")
+        k.op(B + 0, "b", f"vldb\t{R['wx']}, [p2], #64")
         twx = wc.w(B + 0, R["wx"], (5, 5))
 
         k.op(B + 4, "a", f"vlda.conv.fp32.bf16\t{R['zh']}, [p1], #64")
@@ -196,8 +189,8 @@ def gen_gate():
         k.sread(B + 5, "r8", tcfg8, "cfg8")
         txw = wc.w(B + 5, R["xw"], (5, 5))
 
-        k.op(B + 8, "a", f"lda\t{rs}, [p4], #4")
-        trs = k.swrite(B + 8, rs, 4)
+        k.op(B + 8, "a", f"lda\t{rs}, [p3], #4")
+        trs = k.swrite(B + 8, rs, 5)
 
         k.op(B + 11, "v", f"vmul.f\t{R['xz']}, {R['xw']}, {R['zh']}, r9")
         wc.r(B + 11, R["xw"], (1, 2), txw, f"xz xw {i}")
@@ -223,19 +216,12 @@ def gen_gate():
         wc.r(B + 23, R["tf"], (1, 2), ttf, f"yv tf {i}")
         tyv = wc.w(B + 23, R["yv"], (5, 5))
 
-        k.op(B + 28, "s", f"vst.push.288.conv.mxint8.fp32\t{R['yv']}, r0, [p2, sf, r26]")
-        wc.r(B + 28, R["yv"], (0, 6), tyv, f"pu yv {i}")
+        mnem = "vmov.conv.mxint8.fp32.tlast" if i == NSIM - 1 else "vmov.conv.mxint8.fp32"
+        k.op(B + 28, "s", f"{mnem}\tms, {R['yv']}, r0")
+        wc.r(B + 28, R["yv"], (0, 1), tyv, f"put yv {i}")
 
-    for t, b in k.ops.items():
-        if "vst.push" in b.get("s", ""):
-            assert "vconv" not in b.get("m", ""), f"CH0 push/vconv hazard at {t}: {b}"
-            for d in range(1, 7):
-                assert "vconv" not in k.ops.get(t + d, {}).get("s", ""), f"PW push/sconv hazard at {t}+{d}"
-
-    last_push = max(t for t, b in k.ops.items() if "vst.push" in b.get("s", ""))
-    tfl = last_push + 6
-    k.op(tfl, "s", "vst.flush\t[p2, sf, r26]")
-    k.end_extra = (tfl + 1,)
+    last_ms = II * (NSIM - 1) + 28
+    k.end_extra = (last_ms + 1,)
 
     wc.check(k.name)
     k.check()
@@ -273,7 +259,7 @@ def emit_rt(k, L, sim_trips, cnt_reg, fill):
         out.append("\t" + k.bundle(t, full=True))
     for t in range(e0, tend + 1):
         out.append("\t" + k.bundle(t))
-    out += [f".L{nm}_end:", f"\t.size\t{nm}, .L{nm}_end-{nm}",
+    out += ["\t.p2align\t5", f".L{nm}_end:", f"\t.size\t{nm}, .L{nm}_end-{nm}",
             f"\t.section\t.stack_sizes,\"o\",@progbits,.text.{nm}",
             f"\t.long\t{nm}", "\t.byte\t0", ""]
     return out, s, n, K

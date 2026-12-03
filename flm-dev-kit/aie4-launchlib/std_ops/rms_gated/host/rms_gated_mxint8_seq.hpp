@@ -4,8 +4,8 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 // The gated norm over L rows on up to COLS * CORES cores (iron/rms_gated_mxint8_design.py), rows packed:
-//   x [L][HEADS * HEAD / 32] MX36 units (4 x [E][8 int8], 36 B), z the same, w = ssm_norm [HEAD] bf16
-//   y [L][HEADS * HEAD / 32] MX36 units = rmsnorm_HEAD(x) w silu(z), for each head
+//   x [L][HEADS * HEAD / 32] MX33 blocks ([E8M0][32 int8], 33 B), z the same, w = ssm_norm [HEAD] bf16
+//   y [L][HEADS * HEAD / 32] MX33 blocks = rmsnorm_HEAD(x) w silu(z), for each head
 // A chunk is CHUNK_HEADS heads (CHUNK_BYTES bytes, a whole count of words); the L * CHUNKS_PER_ROW chunks
 // are in a line. The chunks go in groups of CORES, one chunk per core of a column, as rms_gated.
 //
@@ -107,7 +107,7 @@ inline void sequence(npu_utils::npu_sequence &seq, int L, Bind x, Bind z, Bind w
 /// sequence as an op of an app (program rms_gated_mxint8/rms_gated_mxint8).
 struct metadata : npu_utils::npu_metadata {
   metadata(int L, Bind x, Bind z, Bind w, Bind y)
-      : npu_metadata("rms_gated_mxint8/rms_gated_mxint8", seq_gen), L(L), x(x), z(z), w(w), y(y) {
+      : npu_metadata(std::string(PKG_NAME) + "/rms_gated_mxint8", seq_gen), L(L), x(x), z(z), w(w), y(y) {
     rerun = true; // the same sequence each launch (HW run 2026-11-25: rerun test and mixed runlist pass)
   }
   int L;

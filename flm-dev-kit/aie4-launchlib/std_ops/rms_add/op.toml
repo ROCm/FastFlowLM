@@ -44,34 +44,41 @@ trace_program = "rms_add_mxint8"
 trace_host = "trace_rms_add_mxint8"
 trace_toml = "trace_mxint8.toml"
 [designs.mxint8.io]
-in = { x = "bf16", r = "bf16|mx36", w = "bf16" }
-out = { y = "mx36", out_h = "bf16|none" }
-notes = "sequence(L, x, r, w, y, h) or 5-arg sequence(L, x, r, w, yh). r is bf16 or mx36; out_h is bf16 or none."
+in = { x = "bf16", r = "bf16|mx33", w = "bf16" }
+out = { y = "mx33", out_h = "bf16|none", yh = "none|yh_mx33" }
+notes = "sequence(L, x, r, w, y, h) or 5-arg sequence(L, x, r, w, yh). r is bf16 or mx33; out_h is bf16 or none; yh is yh_mx33 for 5-arg packed [y | h]."
 [[designs.mxint8.combo]]
 name = "mxint8_default"
-types = { x = "bf16", r = "bf16", w = "bf16", y = "mx36", out_h = "bf16" }
+types = { x = "bf16", r = "bf16", w = "bf16", y = "mx33", out_h = "bf16", yh = "-" }
 mode = ""
 program = "rms_add_mxint8"
 api = "metadata"
 status = "general"
 [[designs.mxint8.combo]]
-name = "mxint8_r_mx36"
-types = { x = "bf16", r = "mx36", w = "bf16", y = "mx36", out_h = "bf16" }
-mode = "r=mx36"
+name = "mxint8_yh"
+types = { x = "bf16", r = "bf16", w = "bf16", y = "-", out_h = "-", yh = "yh_mx33" }
+mode = "5-arg"
+program = "rms_add_mxint8"
+api = "metadata"
+status = "general"
+[[designs.mxint8.combo]]
+name = "mxint8_r_mx33"
+types = { x = "bf16", r = "mx33", w = "bf16", y = "mx33", out_h = "bf16", yh = "-" }
+mode = "r=mx33"
 program = "rms_add_mxint8"
 api = "metadata"
 status = "general"
 [[designs.mxint8.combo]]
 name = "mxint8_no_h"
-types = { x = "bf16", r = "bf16", w = "bf16", y = "mx36", out_h = "none" }
+types = { x = "bf16", r = "bf16", w = "bf16", y = "mx33", out_h = "none", yh = "-" }
 mode = "out_h=none"
 program = "rms_add_mxint8"
 api = "metadata"
 status = "general"
 [[designs.mxint8.combo]]
-name = "mxint8_r_mx36_no_h"
-types = { x = "bf16", r = "mx36", w = "bf16", y = "mx36", out_h = "none" }
-mode = "r=mx36,out_h=none"
+name = "mxint8_r_mx33_no_h"
+types = { x = "bf16", r = "mx33", w = "bf16", y = "mx33", out_h = "none", yh = "-" }
+mode = "r=mx33,out_h=none"
 program = "rms_add_mxint8"
 api = "metadata"
 status = "general"

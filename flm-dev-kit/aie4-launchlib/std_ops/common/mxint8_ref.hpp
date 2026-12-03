@@ -69,28 +69,19 @@ inline void pack33(const int8_t *m, const uint8_t *E, size_t n, uint8_t *out) {
   }
 }
 
-// 36 B units 4 x [E][8 m] (conv output) -> m[n], E[n / 32].
-inline void unpack36(const uint8_t *u, size_t n, int8_t *m, uint8_t *E) {
+// 33 B blocks [E][32 m] -> m[n], E[n / 32].
+inline void unpack33(const uint8_t *u, size_t n, int8_t *m, uint8_t *E) {
   for (size_t b = 0; b < n / BLK; b++) {
-    E[b] = u[b * 36];
-    for (int j = 0; j < 4; j++) std::memcpy(m + b * BLK + j * 8, u + b * 36 + j * 9 + 1, 8);
+    E[b] = u[b * 33];
+    std::memcpy(m + b * BLK, u + b * 33 + 1, BLK);
   }
 }
 
-// m[n], E[n / 32] -> n / 32 units of 36 B: 4 x [E][8 m] (the MX36 edge, E written 4 times).
-inline void pack36(const int8_t *m, const uint8_t *E, size_t n, uint8_t *u) {
-  for (size_t b = 0; b < n / BLK; b++)
-    for (int j = 0; j < 4; j++) {
-      u[b * 36 + j * 9] = E[b];
-      std::memcpy(u + b * 36 + j * 9 + 1, m + b * BLK + j * 8, 8);
-    }
-}
-
-// fp32 x[n] -> MX36 edge bytes and the fp32 values that the edge holds (the reference of an MX output).
-inline void round_mx36(const float *x, size_t n, uint8_t *u, float *y) {
+// fp32 x[n] -> MX33 blocks [E][32 m] and the fp32 values that the edge holds.
+inline void round_mx33(const float *x, size_t n, uint8_t *u, float *y) {
   std::vector<int8_t> m(n); std::vector<uint8_t> E(n / BLK);
   quantize(x, n, m.data(), E.data());
-  if (u) pack36(m.data(), E.data(), n, u);
+  if (u) pack33(m.data(), E.data(), n, u);
   if (y) dequantize(m.data(), E.data(), n, y);
 }
 
@@ -107,7 +98,7 @@ inline Score score(const float *ref, const float *got, size_t n) {
   return {c, rr == 0 ? std::sqrt(d) : std::sqrt(d / rr), bad};
 }
 constexpr double COS_F = 0.9999, L2_F = 1e-2;   // bf16 or fp32 outputs
-constexpr double COS_MX = 0.999, L2_MX = 3e-2;  // MX outputs (36 B edge, 33 B cache)
+constexpr double COS_MX = 0.999, L2_MX = 3e-2;  // MX33 outputs (33 B block)
 // Print one line "<name> cos .. relL2 .. PASS|FAIL" and return the result.
 inline bool check(const char *name, const float *ref, const float *got, size_t n, bool mx_out) {
   Score s = score(ref, got, n);
@@ -205,14 +196,14 @@ inline bool self_test(bool verbose = true) {
   }
   dequantize(a.data(), ae.data(), a.size(), D.data());
   uint64_t hd = fnv64(D.data(), D.size() * 4);
-  std::vector<uint8_t> u(x.size() / BLK * 36), E2(E.size()); std::vector<int8_t> m2(x.size());
-  pack36(m.data(), E.data(), x.size(), u.data());
-  unpack36(u.data(), x.size(), m2.data(), E2.data());
+  std::vector<uint8_t> u(x.size() / BLK * 33), E2(E.size()); std::vector<int8_t> m2(x.size());
+  pack33(m.data(), E.data(), x.size(), u.data());
+  unpack33(u.data(), x.size(), m2.data(), E2.data());
   bool rt = m2 == m && E2 == E;
   std::vector<float> g(D); for (auto &v : g) v *= 1.001f;
   bool tol = check("tol", D.data(), g.data(), D.size(), true);
   bool ok = hq == HASH_QUANT && hm == HASH_MM && hd == HASH_DEQ && rt && tol;
-  if (verbose) std::printf("pack36 round trip %s\n", rt ? "OK" : "FAIL");
+  if (verbose) std::printf("pack33 round trip %s\n", rt ? "OK" : "FAIL");
   if (verbose)
     std::printf("quant %016llx %s\nmm    %016llx %s\ndeq   %016llx %s\n", (unsigned long long)hq,
                 hq == HASH_QUANT ? "OK" : "FAIL", (unsigned long long)hm, hm == HASH_MM ? "OK" : "FAIL",

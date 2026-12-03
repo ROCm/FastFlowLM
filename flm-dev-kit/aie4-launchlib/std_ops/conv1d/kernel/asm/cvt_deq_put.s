@@ -5,21 +5,20 @@
 	.p2align	5
 	.type	cvt_deq_put,@function
 cvt_deq_put:
-	nopa ; nops ; nopxm ; nopv ; nopv2
-	nopa ; nopxm
+	nop
 	mov	r27, r9
 	mova	r9, #777
-	mova	m4, #144
-	mova	m0, #0
+	mova	m4, #132
+	mova	r6, #0
 	nop
-	movs	dn0, m0
-	nop
-	nop
+	vbcst.32	y7, r6
 	nop
 	nop
 	nop
-	movs	dj0, m0
-	movs	dc1, m0
+	nop
+	nop
+	vmov	cmal0, y7
+	vmov	cmah0, y7
 	nop
 	mov	r1, r0
 	mova	r0, #0
@@ -34,8 +33,8 @@ cvt_deq_put:
 	nop
 	nop
 	vldb	y2, [p0], #128 ;	movx	r25, #0 ;	mov	p1, p2
-	vldb.fill	[p1, lf1, r25] ;	padda	[p2], m4 ;	movs	dc0, dc1
-	vldb	y3, [p0], #128 ;	vlda.pop.ebs8.2d	mxi_y0, [p1, lf1, r25, d0]
+	vldb.fill	[p1, lf1, r25] ;	padda	[p2], m4
+	vldb	y3, [p0], #128 ;	vlda.pop	mxi_y0, [p1, lf1, r25]
 	vldb	y4, [p0], #128
 	vldb	y5, [p0], #128
 	vmov.conv.mxint8.fp32	ms, y2, r0
@@ -45,8 +44,8 @@ cvt_deq_put_loop:
 	nop ;	nopa ;	nopb ;	vmov.conv.mxint8.fp32	ms, y4, r0 ;	nopx ;	nopm ;	nopv ;	mmac.f	dma1, dma0, mxi_x0, mxi_zb, r9
 	nop ;	nopa ;	nopb ;	vmov.conv.mxint8.fp32	ms, y5, r0 ;	nopx ;	nopm ;	nopv ;	mmac.f	dma2, dma0, mxi_x1, mxi_zb, r9
 	nop ;	nopa ;	vldb	y2, [p0], #128 ;	nops ;	movx	r25, #0 ;	mov	p1, p2 ;	nopv ;	nopv2
-	nop ;	padda	[p2], m4 ;	vldb.fill	[p1, lf1, r25] ;	movs	dc0, dc1 ;	nopx ;	nopm ;	nopv ;	nopv2
-	nop ;	vlda.pop.ebs8.2d	mxi_y0, [p1, lf1, r25, d0] ;	vldb	y3, [p0], #128 ;	nops ;	nopx ;	nopm ;	nopv ;	nopv2
+	nop ;	padda	[p2], m4 ;	vldb.fill	[p1, lf1, r25] ;	nops ;	nopx ;	nopm ;	nopv ;	nopv2
+	nop ;	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb	y3, [p0], #128 ;	nops ;	nopx ;	nopm ;	nopv ;	nopv2
 	nop ;	nopa ;	vldb	y4, [p0], #128 ;	nops ;	nopx ;	nopm ;	nopv ;	nopv2
 	nop ;	nopa ;	vldb	y5, [p0], #128 ;	vst.conv.bf16.fp32	dma1, [p3], #128 ;	nopx ;	nopm ;	nopv ;	nopv2
 	nop ;	nopa ;	nopb ;	vmov.conv.mxint8.fp32	ms, y2, r0 ;	nopx ;	nopm ;	nopv ;	nopv2
@@ -62,6 +61,7 @@ cvt_deq_put_lend:
 	vst.conv.bf16.fp32	dma1, [p3], #128
 	mov	r9, r27
 	vst.conv.bf16.fp32	dma2, [p3], #128 ;	mov	r8, r26
+	.p2align	5
 .Lcvt_deq_put_end:
 	.size	cvt_deq_put, .Lcvt_deq_put_end-cvt_deq_put
 	.section	.stack_sizes,"o",@progbits,.text.cvt_deq_put

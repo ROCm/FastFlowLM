@@ -5,7 +5,7 @@
 //
 // Runs the ELF of the trace build (aiecc, the design's own runtime sequence: x, r, w, out,
 // one plain call of TRACE_L rows) with plain XRT. The CPU check is that of test_rms_add_mxint8.cpp:
-// h bit-exact, y (MX36 rows from byte 0 of out) dequantized against the fp64 y (cos >= 0.999, rel L2 <= 3e-2).
+// h bit-exact, y (MX33 rows from byte 0 of out) dequantized against the fp64 y (cos >= 0.999, rel L2 <= 3e-2).
 // The trace goes to trace.bin.
 //
 //   trace_rms_add_mxint8.exe <program>.elf
@@ -88,11 +88,11 @@ int main(int argc, char **argv) {
   }
   bo[3].sync(XCL_BO_SYNC_BO_FROM_DEVICE);
 
-  // the CPU reference: out = [y rows (MX36, from byte 0) | h rows (bf16, from L D bf16)]
+  // the CPU reference: out = [y rows (MX33, from byte 0) | h rows (bf16, from L D bf16)]
   std::vector<int8_t> m(n);
   std::vector<uint8_t> E(n / 32);
   std::vector<float> got(n);
-  mxint8_ref::unpack36(reinterpret_cast<const uint8_t *>(out), n, m.data(), E.data());
+  mxint8_ref::unpack33(reinterpret_cast<const uint8_t *>(out), n, m.data(), E.data());
   mxint8_ref::dequantize(m.data(), E.data(), n, got.data());
   double dot = 0, gg = 0, ww = 0, d2 = 0;
   size_t bad = 0, h_bad = 0;

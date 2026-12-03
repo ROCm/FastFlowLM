@@ -7,12 +7,13 @@
 	.p2align	5
 	.type	qn_heads_asm,@function
 qn_heads_asm:
-	nopa ; nopb ; nops ; nopxm ; nopv
-	vldb	x14, [p4, #0] ;	mov	r27, r8
-	vldb	x15, [p4, #64] ;	mov	r28, r9
+	nopa ; nops ; nopxm ; nopv ; nopv2
+	nop
+	vldb	x14, [p3, #0] ;	mov	r27, r8
+	vldb	x15, [p3, #64] ;	mov	r28, r9
 	mov	r29, p6 ;	mova	r8, #874
 	mov	r30, p7 ;	mova	r9, #794
-	mov	r24, r0 ;	mova	r26, #0
+	mov	r24, r0
 	movx	crf2bconvebs, #0x2 ;	mova	m0, #448
 	mov	p4, p0 ;	mova	r0, #0
 	mov	p5, p0
@@ -24,7 +25,7 @@ qn_heads_asm:
 	vlda	x0, [p0], #64 ;	vldb	x2, [p1, #64]
 	vlda	x9, [p0], #64 ;	vldb	x7, [p1, #128]
 	vlda	x0, [p0], #64 ;	vldb	x13, [p1, #192]
-	lda	r7, [p3], #4 ;	vmul.f	y4, x9, x3, r8
+	lda	r7, [p2], #4 ;	vmul.f	y4, x9, x3, r8
 	vmul.f	y6, x0, x2, r8
 	vmul.f	y0, x9, x7, r8
 	vmul.f	y6, x0, x13, r8
@@ -48,7 +49,7 @@ qn_heads_asm:
 	vlda	x13, [p0], #64 ;	vldb	x1, [p1, #64]
 	vlda	x5, [p0], #64 ;	vldb	x0, [p1, #128]
 	vlda	x1, [p0], #64 ;	vldb	x4, [p1, #192]
-	lda	r2, [p3], #4 ;	vmul.f	y5, x8, x0, r8
+	lda	r2, [p2], #4 ;	vmul.f	y5, x8, x0, r8
 	vmul.f	y0, x13, x1, r8
 	vmul.f	y5, x5, x0, r8
 	vmul.f	y3, x1, x4, r8
@@ -72,7 +73,7 @@ qn_heads_asm:
 	vmac.f	y6, y5, x0, x15, r8 ;	vlda	x0, [p0], #64 ;	vldb	x2, [p1, #64]
 	vlda	x9, [p0], #64 ;	vldb	x7, [p1, #128]
 	vlda	x0, [p0], #64 ;	vldb	x13, [p1, #192]
-	lda	r7, [p3], #4 ;	vmul.f	y4, x9, x3, r8
+	lda	r7, [p2], #4 ;	vmul.f	y4, x9, x3, r8
 	vst.conv.bf16.fp32	y2, [p6], #64 ;	vmul.f	y6, x0, x2, r8
 	vst.conv.bf16.fp32	y6, [p6], m0 ;	vmul.f	y0, x9, x7, r8
 	vmul.f	y6, x0, x13, r8
@@ -94,150 +95,152 @@ qn_heads_asm_loop:
 	nop ;	vlda	x6, [p7], #64 ;	nopb ;	vst.conv.bf16.fp32	y2, [p5], #64 ;	nopx ;	nopm ;	nopv ;	nopv2
 	nop ;	vlda	x7, [p7], #64 ;	nopb ;	vst.conv.bf16.fp32	y5, [p5], #64 ;	nopx ;	vconv.fp32.bf16	y2, x8 ;	nopv ;	nopv2
 	nop ;	vlda	x8, [p0], #64 ;	vldb	x0, [p1, #0] ;	vst.conv.bf16.fp32	y1, [p5], #64 ;	nopx ;	vconv.fp32.bf16	y6, x0 ;	vmsc.f	y2, y0, x6, x15, r8 ;	nopv2
-	nop ;	vlda	x13, [p0], #64 ;	vldb	x1, [p1, #64] ;	vst.push.288.conv.mxint8.fp32	y2, r0, [p2, sf, r26] ;	nopx ;	nopm ;	vmac.f	y5, y1, x7, x15, r8 ;	nopv2
-	nop ;	vlda	x5, [p0], #64 ;	vldb	x0, [p1, #128] ;	vst.push.288.conv.mxint8.fp32	y6, r0, [p2, sf, r26] ;	nopx ;	nopm ;	nopv ;	nopv2
+	nop ;	vlda	x13, [p0], #64 ;	vldb	x1, [p1, #64] ;	vmov.conv.mxint8.fp32	ms, y2, r0 ;	nopx ;	nopm ;	vmac.f	y5, y1, x7, x15, r8 ;	nopv2
+	nop ;	vlda	x5, [p0], #64 ;	vldb	x0, [p1, #128] ;	vmov.conv.mxint8.fp32	ms, y6, r0 ;	nopx ;	nopm ;	nopv ;	nopv2
 	nop ;	vlda	x1, [p0], #64 ;	vldb	x4, [p1, #192] ;	nops ;	nopx ;	nopm ;	nopv ;	nopv2
-	nop ;	lda	r2, [p3], #4 ;	nopb ;	nops ;	nopx ;	nopm ;	vmul.f	y5, x8, x0, r8 ;	nopv2
+	nop ;	lda	r2, [p2], #4 ;	nopb ;	nops ;	nopx ;	nopm ;	vmul.f	y5, x8, x0, r8 ;	nopv2
 	nop ;	nopa ;	nopb ;	vst.conv.bf16.fp32	y2, [p6], #64 ;	nopx ;	vconv.fp32.bf16	y1, x10 ;	vmul.f	y0, x13, x1, r8 ;	nopv2
 	nop ;	vlda	x3, [p7], #64 ;	nopb ;	vst.conv.bf16.fp32	y5, [p6], m0 ;	nopx ;	vconv.fp32.bf16	y4, x9 ;	vmul.f	y5, x5, x0, r8 ;	nopv2
-	nop ;	vlda	x12, [p7], #64 ;	nopb ;	vst.push.288.conv.mxint8.fp32	y1, r0, [p2, sf, r26] ;	nopx ;	vconv.fp32.bf16	y6, x6 ;	vmul.f	y3, x1, x4, r8 ;	nopv2
-	nop ;	vlda	x1, [p0], #64 ;	vldb	x13, [p1, #256] ;	vst.push.288.conv.mxint8.fp32	y4, r0, [p2, sf, r26] ;	nopx ;	vconv.fp32.bf16	y3, x7 ;	vmul.f	y4, y5, r2, r9 ;	nopv2
-	nop ;	vlda	x2, [p0], #64 ;	vldb	x6, [p1, #320] ;	vst.push.288.conv.mxint8.fp32	y6, r0, [p2, sf, r26] ;	nopx ;	nopm ;	vmul.f	y5, y0, r2, r9 ;	nopv2
-	nop ;	vlda	x5, [p0], #64 ;	vldb	x9, [p1, #384] ;	vst.push.288.conv.mxint8.fp32	y3, r0, [p2, sf, r26] ;	nopx ;	nopm ;	vmul.f	y0, y5, r2, r9 ;	nopv2
+	nop ;	vlda	x12, [p7], #64 ;	nopb ;	vmov.conv.mxint8.fp32	ms, y1, r0 ;	nopx ;	vconv.fp32.bf16	y6, x6 ;	vmul.f	y3, x1, x4, r8 ;	nopv2
+	nop ;	vlda	x1, [p0], #64 ;	vldb	x13, [p1, #256] ;	vmov.conv.mxint8.fp32	ms, y4, r0 ;	nopx ;	vconv.fp32.bf16	y3, x7 ;	vmul.f	y4, y5, r2, r9 ;	nopv2
+	nop ;	vlda	x2, [p0], #64 ;	vldb	x6, [p1, #320] ;	vmov.conv.mxint8.fp32	ms, y6, r0 ;	nopx ;	nopm ;	vmul.f	y5, y0, r2, r9 ;	nopv2
+	nop ;	vlda	x5, [p0], #64 ;	vldb	x9, [p1, #384] ;	vmov.conv.mxint8.fp32	ms, y3, r0 ;	nopx ;	nopm ;	vmul.f	y0, y5, r2, r9 ;	nopv2
 	nop ;	vlda	x2, [p0], #64 ;	vldb	x4, [p1, #448] ;	nops ;	nopx ;	nopm ;	vmul.f	y3, y3, r2, r9 ;	nopv2
 	nop ;	nopa ;	nopb ;	nops ;	nopx ;	nopm ;	vmul.f	y4, x1, x13, r8 ;	nopv2
 	nop ;	nopa ;	nopb ;	vst.conv.bf16.fp32	y4, [p5], #64 ;	nopx ;	nopm ;	vmul.f	y1, x2, x6, r8 ;	nopv2
 	nop ;	nopa ;	nopb ;	vst.conv.bf16.fp32	y5, [p5], #64 ;	nopx ;	nopm ;	vmul.f	y2, x5, x9, r8 ;	nopv2
 	nop ;	nopa ;	nopb ;	vst.conv.bf16.fp32	y0, [p5], #64 ;	nopx ;	vconv.fp32.bf16	y5, x3 ;	vmul.f	y6, x2, x4, r8 ;	nopv2
 	nop ;	vlda	x0, [p4], #64 ;	nopb ;	vst.conv.bf16.fp32	y3, [p5], #64 ;	nopx ;	vconv.fp32.bf16	y6, x12 ;	vmul.f	y2, y4, r2, r9 ;	nopv2
-	nop ;	vlda	x1, [p4], m0 ;	nopb ;	vst.push.288.conv.mxint8.fp32	y5, r0, [p2, sf, r26] ;	nopx ;	nopm ;	vmul.f	y4, y1, r2, r9 ;	nopv2
-	nop ;	vlda	x11, [p7], #64 ;	nopb ;	vst.push.288.conv.mxint8.fp32	y6, r0, [p2, sf, r26] ;	nopx ;	nopm ;	vmul.f	y2, y2, r2, r9 ;	nopv2
+	nop ;	vlda	x1, [p4], m0 ;	nopb ;	vmov.conv.mxint8.fp32	ms, y5, r0 ;	nopx ;	nopm ;	vmul.f	y4, y1, r2, r9 ;	nopv2
+	nop ;	vlda	x11, [p7], #64 ;	nopb ;	vmov.conv.mxint8.fp32	ms, y6, r0 ;	nopx ;	nopm ;	vmul.f	y2, y2, r2, r9 ;	nopv2
 	nop ;	vlda	x8, [p7], #64 ;	nopb ;	nops ;	nopx ;	nopm ;	vmul.f	y5, y6, r2, r9 ;	nopv2
 	nop ;	vlda	x2, [p7], #64 ;	nopb ;	nops ;	nopx ;	nopm ;	vmul.f	y2, x0, x14, r8 ;	nopv2
 	nop ;	vlda	x8, [p7], #64 ;	nopb ;	vst.conv.bf16.fp32	y2, [p5], #64 ;	nopx ;	nopm ;	vmul.f	y5, x1, x14, r8 ;	nopv2
 	nop ;	vlda	x6, [p7], #64 ;	nopb ;	vst.conv.bf16.fp32	y4, [p5], #64 ;	nopx ;	nopm ;	nopv ;	nopv2
 	nop ;	vlda	x1, [p7], #64 ;	nopb ;	vst.conv.bf16.fp32	y2, [p5], #64 ;	nopx ;	vconv.fp32.bf16	y3, x11 ;	nopv ;	nopv2
 	nop ;	vlda	x9, [p0], #64 ;	vldb	x3, [p1, #0] ;	vst.conv.bf16.fp32	y5, [p5], #64 ;	nopx ;	vconv.fp32.bf16	y6, x8 ;	vmsc.f	y2, y2, x1, x15, r8 ;	nopv2
-	nop ;	vlda	x0, [p0], #64 ;	vldb	x2, [p1, #64] ;	vst.push.288.conv.mxint8.fp32	y3, r0, [p2, sf, r26] ;	nopx ;	nopm ;	vmac.f	y6, y5, x0, x15, r8 ;	nopv2
-	nop ;	vlda	x9, [p0], #64 ;	vldb	x7, [p1, #128] ;	vst.push.288.conv.mxint8.fp32	y6, r0, [p2, sf, r26] ;	nopx ;	nopm ;	nopv ;	nopv2
+	nop ;	vlda	x0, [p0], #64 ;	vldb	x2, [p1, #64] ;	vmov.conv.mxint8.fp32	ms, y3, r0 ;	nopx ;	nopm ;	vmac.f	y6, y5, x0, x15, r8 ;	nopv2
+	nop ;	vlda	x9, [p0], #64 ;	vldb	x7, [p1, #128] ;	vmov.conv.mxint8.fp32	ms, y6, r0 ;	nopx ;	nopm ;	nopv ;	nopv2
 	nop ;	vlda	x0, [p0], #64 ;	vldb	x13, [p1, #192] ;	nops ;	nopx ;	nopm ;	nopv ;	nopv2
-	nop ;	lda	r7, [p3], #4 ;	nopb ;	nops ;	nopx ;	nopm ;	vmul.f	y4, x9, x3, r8 ;	nopv2
+	nop ;	lda	r7, [p2], #4 ;	nopb ;	nops ;	nopx ;	nopm ;	vmul.f	y4, x9, x3, r8 ;	nopv2
 	nop ;	nopa ;	nopb ;	vst.conv.bf16.fp32	y2, [p6], #64 ;	nopx ;	vconv.fp32.bf16	y5, x2 ;	vmul.f	y6, x0, x2, r8 ;	nopv2
 	nop ;	vlda	x5, [p7], #64 ;	nopb ;	vst.conv.bf16.fp32	y6, [p6], m0 ;	nopx ;	vconv.fp32.bf16	y2, x8 ;	vmul.f	y0, x9, x7, r8 ;	nopv2
-	nop ;	vlda	x6, [p7], #64 ;	nopb ;	vst.push.288.conv.mxint8.fp32	y5, r0, [p2, sf, r26] ;	nopx ;	vconv.fp32.bf16	y1, x6 ;	vmul.f	y6, x0, x13, r8 ;	nopv2
-	nop ;	vlda	x0, [p0], #64 ;	vldb	x7, [p1, #256] ;	vst.push.288.conv.mxint8.fp32	y2, r0, [p2, sf, r26] ;	nopx ;	vconv.fp32.bf16	y5, x1 ;	vmul.f	y1, y4, r7, r9 ;	nopv2
-	nop ;	vlda	x4, [p0], #64 ;	vldb	x13, [p1, #320] ;	vst.push.288.conv.mxint8.fp32	y1, r0, [p2, sf, r26] ;	nopx ;	nopm ;	vmul.f	y5, y6, r7, r9 ;	nopv2
-	nop ;	vlda	x7, [p0], #64 ;	vldb	x1, [p1, #384] ;	vst.push.288.conv.mxint8.fp32	y5, r0, [p2, sf, r26] ;	nopx ;	nopm ;	vmul.f	y1, y0, r7, r9 ;	nopv2
+	nop ;	vlda	x6, [p7], #64 ;	nopb ;	vmov.conv.mxint8.fp32	ms, y5, r0 ;	nopx ;	vconv.fp32.bf16	y1, x6 ;	vmul.f	y6, x0, x13, r8 ;	nopv2
+	nop ;	vlda	x0, [p0], #64 ;	vldb	x7, [p1, #256] ;	vmov.conv.mxint8.fp32	ms, y2, r0 ;	nopx ;	vconv.fp32.bf16	y5, x1 ;	vmul.f	y1, y4, r7, r9 ;	nopv2
+	nop ;	vlda	x4, [p0], #64 ;	vldb	x13, [p1, #320] ;	vmov.conv.mxint8.fp32	ms, y1, r0 ;	nopx ;	nopm ;	vmul.f	y5, y6, r7, r9 ;	nopv2
+	nop ;	vlda	x7, [p0], #64 ;	vldb	x1, [p1, #384] ;	vmov.conv.mxint8.fp32	ms, y5, r0 ;	nopx ;	nopm ;	vmul.f	y1, y0, r7, r9 ;	nopv2
 	nop ;	vlda	x8, [p0], #64 ;	vldb	x9, [p1, #448] ;	nops ;	nopx ;	nopm ;	vmul.f	y6, y6, r7, r9 ;	nopv2
 	nop ;	nopa ;	nopb ;	nops ;	nopx ;	nopm ;	vmul.f	y2, x0, x7, r8 ;	nopv2
 	nop ;	nopa ;	nopb ;	vst.conv.bf16.fp32	y1, [p5], #64 ;	nopx ;	nopm ;	vmul.f	y4, x4, x13, r8 ;	nopv2
 	nop ;	nopa ;	nopb ;	vst.conv.bf16.fp32	y5, [p5], #64 ;	nopx ;	nopm ;	vmul.f	y3, x7, x1, r8 ;	nopv2
 	nop ;	nopa ;	nopb ;	vst.conv.bf16.fp32	y1, [p5], #64 ;	nopx ;	vconv.fp32.bf16	y5, x5 ;	vmul.f	y2, x8, x9, r8 ;	nopv2
 	nop ;	vlda	x7, [p4], #64 ;	nopb ;	vst.conv.bf16.fp32	y6, [p5], #64 ;	nopx ;	vconv.fp32.bf16	y0, x6 ;	vmul.f	y0, y2, r7, r9 ;	nopv2
-	nop ;	vlda	x6, [p4], m0 ;	nopb ;	vst.push.288.conv.mxint8.fp32	y5, r0, [p2, sf, r26] ;	nopx ;	nopm ;	vmul.f	y2, y4, r7, r9 ;	nopv2
+	nop ;	vlda	x6, [p4], m0 ;	nopb ;	vmov.conv.mxint8.fp32	ms, y5, r0 ;	nopx ;	nopm ;	vmul.f	y2, y4, r7, r9 ;	nopv2
 qn_heads_asm_lend:
-	nop ;	vlda	x8, [p7], #64 ;	nopb ;	vst.push.288.conv.mxint8.fp32	y0, r0, [p2, sf, r26] ;	nopx ;	nopm ;	vmul.f	y5, y3, r7, r9 ;	nopv2
+	nop ;	vlda	x8, [p7], #64 ;	nopb ;	vmov.conv.mxint8.fp32	ms, y0, r0 ;	nopx ;	nopm ;	vmul.f	y5, y3, r7, r9 ;	nopv2
 	vlda	x0, [p7], #64 ;	vmul.f	y1, y2, r7, r9
 	vlda	x10, [p7], #64 ;	vmul.f	y0, x7, x14, r8
 	vlda	x9, [p7], #64 ;	vmul.f	y1, x6, x14, r8 ;	vst.conv.bf16.fp32	y0, [p5], #64
 	vlda	x6, [p7], #64 ;	vst.conv.bf16.fp32	y2, [p5], #64
 	vconv.fp32.bf16	y2, x8 ;	vlda	x7, [p7], #64 ;	vst.conv.bf16.fp32	y5, [p5], #64
 	vconv.fp32.bf16	y6, x0 ;	vmsc.f	y2, y0, x6, x15, r8 ;	vst.conv.bf16.fp32	y1, [p5], #64 ;	vlda	x8, [p0], #64 ;	vldb	x0, [p1, #0]
-	vst.push.288.conv.mxint8.fp32	y2, r0, [p2, sf, r26] ;	vmac.f	y5, y1, x7, x15, r8 ;	vlda	x13, [p0], #64 ;	vldb	x1, [p1, #64]
-	vst.push.288.conv.mxint8.fp32	y6, r0, [p2, sf, r26] ;	vlda	x5, [p0], #64 ;	vldb	x0, [p1, #128]
+	vmov.conv.mxint8.fp32	ms, y2, r0 ;	vmac.f	y5, y1, x7, x15, r8 ;	vlda	x13, [p0], #64 ;	vldb	x1, [p1, #64]
+	vmov.conv.mxint8.fp32	ms, y6, r0 ;	vlda	x5, [p0], #64 ;	vldb	x0, [p1, #128]
 	vlda	x1, [p0], #64 ;	vldb	x4, [p1, #192]
-	lda	r2, [p3], #4 ;	vmul.f	y5, x8, x0, r8
+	lda	r2, [p2], #4 ;	vmul.f	y5, x8, x0, r8
 	vconv.fp32.bf16	y1, x10 ;	vst.conv.bf16.fp32	y2, [p6], #64 ;	vmul.f	y0, x13, x1, r8
 	vconv.fp32.bf16	y4, x9 ;	vlda	x3, [p7], #64 ;	vst.conv.bf16.fp32	y5, [p6], m0 ;	vmul.f	y5, x5, x0, r8
-	vst.push.288.conv.mxint8.fp32	y1, r0, [p2, sf, r26] ;	vconv.fp32.bf16	y6, x6 ;	vlda	x12, [p7], #64 ;	vmul.f	y3, x1, x4, r8
-	vst.push.288.conv.mxint8.fp32	y4, r0, [p2, sf, r26] ;	vconv.fp32.bf16	y3, x7 ;	vmul.f	y4, y5, r2, r9 ;	vlda	x1, [p0], #64 ;	vldb	x13, [p1, #256]
-	vst.push.288.conv.mxint8.fp32	y6, r0, [p2, sf, r26] ;	vmul.f	y5, y0, r2, r9 ;	vlda	x2, [p0], #64 ;	vldb	x6, [p1, #320]
-	vst.push.288.conv.mxint8.fp32	y3, r0, [p2, sf, r26] ;	vmul.f	y0, y5, r2, r9 ;	vlda	x5, [p0], #64 ;	vldb	x9, [p1, #384]
+	vmov.conv.mxint8.fp32	ms, y1, r0 ;	vconv.fp32.bf16	y6, x6 ;	vlda	x12, [p7], #64 ;	vmul.f	y3, x1, x4, r8
+	vmov.conv.mxint8.fp32	ms, y4, r0 ;	vconv.fp32.bf16	y3, x7 ;	vmul.f	y4, y5, r2, r9 ;	vlda	x1, [p0], #64 ;	vldb	x13, [p1, #256]
+	vmov.conv.mxint8.fp32	ms, y6, r0 ;	vmul.f	y5, y0, r2, r9 ;	vlda	x2, [p0], #64 ;	vldb	x6, [p1, #320]
+	vmov.conv.mxint8.fp32	ms, y3, r0 ;	vmul.f	y0, y5, r2, r9 ;	vlda	x5, [p0], #64 ;	vldb	x9, [p1, #384]
 	vmul.f	y3, y3, r2, r9 ;	vlda	x2, [p0], #64 ;	vldb	x4, [p1, #448]
 	vmul.f	y4, x1, x13, r8
 	vst.conv.bf16.fp32	y4, [p5], #64 ;	vmul.f	y1, x2, x6, r8
 	vst.conv.bf16.fp32	y5, [p5], #64 ;	vmul.f	y2, x5, x9, r8
 	vconv.fp32.bf16	y5, x3 ;	vst.conv.bf16.fp32	y0, [p5], #64 ;	vmul.f	y6, x2, x4, r8
 	vconv.fp32.bf16	y6, x12 ;	vlda	x0, [p4], #64 ;	vst.conv.bf16.fp32	y3, [p5], #64 ;	vmul.f	y2, y4, r2, r9
-	vst.push.288.conv.mxint8.fp32	y5, r0, [p2, sf, r26] ;	vlda	x1, [p4], m0 ;	vmul.f	y4, y1, r2, r9
-	vst.push.288.conv.mxint8.fp32	y6, r0, [p2, sf, r26] ;	vlda	x11, [p7], #64 ;	vmul.f	y2, y2, r2, r9
+	vmov.conv.mxint8.fp32	ms, y5, r0 ;	vlda	x1, [p4], m0 ;	vmul.f	y4, y1, r2, r9
+	vmov.conv.mxint8.fp32	ms, y6, r0 ;	vlda	x11, [p7], #64 ;	vmul.f	y2, y2, r2, r9
 	vlda	x8, [p7], #64 ;	vmul.f	y5, y6, r2, r9
 	vlda	x2, [p7], #64 ;	vmul.f	y2, x0, x14, r8
 	vlda	x8, [p7], #64 ;	vmul.f	y5, x1, x14, r8 ;	vst.conv.bf16.fp32	y2, [p5], #64
 	vlda	x6, [p7], #64 ;	vst.conv.bf16.fp32	y4, [p5], #64
 	vconv.fp32.bf16	y3, x11 ;	vlda	x1, [p7], #64 ;	vst.conv.bf16.fp32	y2, [p5], #64
 	vconv.fp32.bf16	y6, x8 ;	vmsc.f	y2, y2, x1, x15, r8 ;	vst.conv.bf16.fp32	y5, [p5], #64
-	vst.push.288.conv.mxint8.fp32	y3, r0, [p2, sf, r26] ;	vmac.f	y6, y5, x0, x15, r8
-	vst.push.288.conv.mxint8.fp32	y6, r0, [p2, sf, r26]
+	vmov.conv.mxint8.fp32	ms, y3, r0 ;	vmac.f	y6, y5, x0, x15, r8
+	vmov.conv.mxint8.fp32	ms, y6, r0
 	nop
 	nop
 	vconv.fp32.bf16	y5, x2 ;	vst.conv.bf16.fp32	y2, [p6], #64
 	vconv.fp32.bf16	y2, x8 ;	vlda	x5, [p7], #64 ;	vst.conv.bf16.fp32	y6, [p6], m0
-	vst.push.288.conv.mxint8.fp32	y5, r0, [p2, sf, r26] ;	vconv.fp32.bf16	y1, x6 ;	vlda	x6, [p7], #64
-	vst.push.288.conv.mxint8.fp32	y2, r0, [p2, sf, r26] ;	vconv.fp32.bf16	y5, x1
-	vst.push.288.conv.mxint8.fp32	y1, r0, [p2, sf, r26]
-	vst.push.288.conv.mxint8.fp32	y5, r0, [p2, sf, r26]
+	vmov.conv.mxint8.fp32	ms, y5, r0 ;	vconv.fp32.bf16	y1, x6 ;	vlda	x6, [p7], #64
+	vmov.conv.mxint8.fp32	ms, y2, r0 ;	vconv.fp32.bf16	y5, x1
+	vmov.conv.mxint8.fp32	ms, y1, r0
+	vmov.conv.mxint8.fp32	ms, y5, r0
 	nop
 	nop
 	nop
 	nop
 	vconv.fp32.bf16	y5, x5
 	vconv.fp32.bf16	y0, x6 ;	vlda	x7, [p4], #64
-	vst.push.288.conv.mxint8.fp32	y5, r0, [p2, sf, r26] ;	vlda	x6, [p4], m0
-	vst.push.288.conv.mxint8.fp32	y0, r0, [p2, sf, r26] ;	vlda	x8, [p7], #64
+	vmov.conv.mxint8.fp32	ms, y5, r0 ;	vlda	x6, [p4], m0
+	vmov.conv.mxint8.fp32	ms, y0, r0 ;	vlda	x8, [p7], #64
 	vlda	x0, [p7], #64
 	vlda	x10, [p7], #64 ;	vmul.f	y0, x7, x14, r8
 	vlda	x9, [p7], #64 ;	vmul.f	y1, x6, x14, r8
 	vlda	x6, [p7], #64
 	vconv.fp32.bf16	y2, x8 ;	vlda	x7, [p7], #64
 	vconv.fp32.bf16	y6, x0 ;	vmsc.f	y2, y0, x6, x15, r8
-	vst.push.288.conv.mxint8.fp32	y2, r0, [p2, sf, r26] ;	vmac.f	y5, y1, x7, x15, r8
-	vst.push.288.conv.mxint8.fp32	y6, r0, [p2, sf, r26]
+	vmov.conv.mxint8.fp32	ms, y2, r0 ;	vmac.f	y5, y1, x7, x15, r8
+	vmov.conv.mxint8.fp32	ms, y6, r0
 	nop
 	nop
 	vconv.fp32.bf16	y1, x10 ;	vst.conv.bf16.fp32	y2, [p6], #64
 	vconv.fp32.bf16	y4, x9 ;	vlda	x3, [p7], #64 ;	vst.conv.bf16.fp32	y5, [p6], m0
-	vst.push.288.conv.mxint8.fp32	y1, r0, [p2, sf, r26] ;	vconv.fp32.bf16	y6, x6 ;	vlda	x12, [p7], #64
-	vst.push.288.conv.mxint8.fp32	y4, r0, [p2, sf, r26] ;	vconv.fp32.bf16	y3, x7
-	vst.push.288.conv.mxint8.fp32	y6, r0, [p2, sf, r26]
-	vst.push.288.conv.mxint8.fp32	y3, r0, [p2, sf, r26]
+	vmov.conv.mxint8.fp32	ms, y1, r0 ;	vconv.fp32.bf16	y6, x6 ;	vlda	x12, [p7], #64
+	vmov.conv.mxint8.fp32	ms, y4, r0 ;	vconv.fp32.bf16	y3, x7
+	vmov.conv.mxint8.fp32	ms, y6, r0
+	vmov.conv.mxint8.fp32	ms, y3, r0
 	nop
 	nop
 	nop
 	nop
 	vconv.fp32.bf16	y5, x3
 	vconv.fp32.bf16	y6, x12
-	vst.push.288.conv.mxint8.fp32	y5, r0, [p2, sf, r26]
-	vst.push.288.conv.mxint8.fp32	y6, r0, [p2, sf, r26] ;	vlda	x11, [p7], #64
+	vmov.conv.mxint8.fp32	ms, y5, r0
+	vmov.conv.mxint8.fp32	ms, y6, r0 ;	vlda	x11, [p7], #64
 	vlda	x8, [p7], #64
 	vlda	x2, [p7], #64
 	vlda	x8, [p7], #64
 	vlda	x6, [p7], #64
 	vconv.fp32.bf16	y3, x11 ;	vlda	x1, [p7], #64
 	vconv.fp32.bf16	y6, x8
-	vst.push.288.conv.mxint8.fp32	y3, r0, [p2, sf, r26]
-	vst.push.288.conv.mxint8.fp32	y6, r0, [p2, sf, r26]
+	vmov.conv.mxint8.fp32	ms, y3, r0
+	vmov.conv.mxint8.fp32	ms, y6, r0
 	nop
 	nop
 	vconv.fp32.bf16	y5, x2
 	vconv.fp32.bf16	y2, x8 ;	vlda	x5, [p7], #64
-	vst.push.288.conv.mxint8.fp32	y5, r0, [p2, sf, r26] ;	vconv.fp32.bf16	y1, x6 ;	vlda	x6, [p7], #64
-	vst.push.288.conv.mxint8.fp32	y2, r0, [p2, sf, r26] ;	vconv.fp32.bf16	y5, x1
-	vst.push.288.conv.mxint8.fp32	y1, r0, [p2, sf, r26]
-	vst.push.288.conv.mxint8.fp32	y5, r0, [p2, sf, r26]
+	vmov.conv.mxint8.fp32	ms, y5, r0 ;	vconv.fp32.bf16	y1, x6 ;	vlda	x6, [p7], #64
+	vmov.conv.mxint8.fp32	ms, y2, r0 ;	vconv.fp32.bf16	y5, x1
+	vmov.conv.mxint8.fp32	ms, y1, r0
+	vmov.conv.mxint8.fp32	ms, y5, r0
 	nop
 	nop
 	nop
 	nop
 	vconv.fp32.bf16	y5, x5
 	vconv.fp32.bf16	y0, x6
-	vst.push.288.conv.mxint8.fp32	y5, r0, [p2, sf, r26]
-	vst.push.288.conv.mxint8.fp32	y0, r0, [p2, sf, r26] ;	ret	lr
+	vmov.conv.mxint8.fp32	ms, y5, r0
+	vmov.conv.mxint8.fp32.tlast	ms, y0, r0
+	ret	lr
 	nop
 	mov	p7, r30
 	mov	p6, r29
-	vst.flush	[p2, sf, r26] ;	mov	r9, r28
+	mov	r9, r28
 	mov	r8, r27
+	.p2align	5
 .Lqn_heads_asm_end:
 	.size	qn_heads_asm, .Lqn_heads_asm_end-qn_heads_asm
 	.section	.stack_sizes,"o",@progbits,.text.qn_heads_asm

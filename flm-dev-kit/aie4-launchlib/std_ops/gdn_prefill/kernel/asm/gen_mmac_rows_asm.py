@@ -23,8 +23,8 @@ def build_bundles():
         if k >= 24: d["a"] = f"vlda\tx{k - 24}, [p0], #64"
         if k + 7 < 32: d["x"] = f"movx\ti{(k + 7) % 7}, #{k + 7}"
         B.append(d)
-    for j in range(7): B.append({"x": f"movx\ti{j}, #{j}"})
-    B += [{"m": "vmov\tzb, za"}, {}, {}, {}, {}, {}, {}]
+    B += [{}, {}, {}, {}, {"m": "vmov\tzb, za", "x": "movx\ti0, #0"}]
+    for j in range(1, 7): B.append({"x": f"movx\ti{j}, #{j}"})
     MID = []
     for c in range(64):
         d = {"a": f"vlda\tx{c % 8}, [p0], #64", "v2": mmac_op(c)}

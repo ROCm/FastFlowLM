@@ -63,6 +63,7 @@ cv_conv2_lend:
 	mov	p7, r29
 	mov	p6, r28
 	vst	y7, [p1], #128 ;	mov	r8, r26
+	.p2align	5
 .Lcv_conv2_end:
 	.size	cv_conv2, .Lcv_conv2_end-cv_conv2
 	.section	.stack_sizes,"o",@progbits,.text.cv_conv2
@@ -145,6 +146,7 @@ cv_conv4_lend:
 	vst	y5, [p0], m0 ;	mov	p6, r28
 	vst	y6, [p0], m0 ;	mov	p7, r29
 	vst	y7, [p0], m1 ;	mov	r8, r26
+	.p2align	5
 .Lcv_conv4_end:
 	.size	cv_conv4, .Lcv_conv4_end-cv_conv4
 	.section	.stack_sizes,"o",@progbits,.text.cv_conv4

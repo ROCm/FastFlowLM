@@ -1,5 +1,5 @@
 #
-# vec_dot_proj/iron/vec_dot_proj_mxint8_design.py -- y = act(x W), x MX36, small N, over L rows on the 12 cores of npu3.
+# vec_dot_proj/iron/vec_dot_proj_mxint8_design.py -- y = act(x W), x MX33, small N, over L rows on the 12 cores of npu3.
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
@@ -57,9 +57,9 @@ def make_numbers(config):
     n = Numbers("vec_dot_proj_mxint8", "vec_dot_proj/iron/vec_dot_proj_mxint8_design.py")
     n.load_config(config, CONFIG)
     if n.K % 128 or n.K < 128:
-        sys.exit(f"vec_dot_proj_mxint8: K {n.K} is not supported: K must be a multiple of 128 (a 144 B MX36 load)")
-    n.add("X_ROW_BYTES", n.K // 32 * 36, "Bytes of x in a row (MX36).")
-    n.add("X_ROW_WORDS", n.K // 32 * 9, "32-bit words of x in a row.")
+        sys.exit(f"vec_dot_proj_mxint8: K {n.K} is not supported: K must be a multiple of 128 (a 132 B MX33 load)")
+    n.add("X_ROW_BYTES", n.K // 32 * 33, "Bytes of x in a row (MX33).")
+    n.add("X_ROW_WORDS", n.K // 128 * 33, "32-bit words of x in a row.")
     n.add("ID_BYTES", 32 * 132, "Bytes of the identity MX matrix of the dequantizing MMAC (32 units of 132 B).")
     n.add("COLS", 3, "Columns of the design.")
     n.add("CORES", 4, "Cores in a column.")
@@ -104,9 +104,9 @@ def design(n):
         tag = f"{c}_{k}"
         x = [buffer(ct, x_ty, name=f"vdm_x{i}_{tag}", mem_bank=1 + i) for i in range(2)]
         w = buffer(ct, w_ty, name=f"vdm_w_{tag}", mem_bank=3)
-        ident = buffer(ct, id_ty, name=f"vdm_id_{tag}")
-        pp = buffer(ct, pp_ty, name=f"vdm_pp_{tag}")
-        rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, k))
+        ident = buffer(ct, id_ty, name=f"vdm_id_{tag}", mem_bank=0)
+        pp = buffer(ct, pp_ty, name=f"vdm_pp_{tag}", mem_bank=0)
+        rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, k), mem_bank=0)
         x_prod, x_cons = lock(ct, lock_id=0, init=2), lock(ct, lock_id=1, init=0)
         w_prod, w_cons = lock(ct, lock_id=2, init=1), lock(ct, lock_id=3, init=0)
 
@@ -127,12 +127,14 @@ def design(n):
 
     def mem_tile(mt, c):
         cores = range(n.CORES)
-        x = [[buffer(mt, vector(n.HALF_CORES * n.X_ROW_WORDS, np.int32), name=f"vdm_mt_x{h}_{i}_{c}")
+        x = [[buffer(mt, vector(n.HALF_CORES * n.X_ROW_WORDS, np.int32), name=f"vdm_mt_x{h}_{i}_{c}",
+                     address=(2 * h + i) * 131072 + (2 * h + i) * 192)
               for i in range(SLOTS)] for h in range(n.HALVES)]
         x_free, x_full = [lock(mt, init=SLOTS) for _ in cores], [lock(mt, init=0) for _ in cores]
-        w = buffer(mt, vector(n.CORES * n.N * n.K, bfloat16), name=f"vdm_mt_w_{c}")
+        w = buffer(mt, vector(n.CORES * n.N * n.K, bfloat16), name=f"vdm_mt_w_{c}", address=4 * 131072 + 4 * 192)
         w_free, w_full = [lock(mt, init=1) for _ in cores], [lock(mt, init=0) for _ in cores]
-        out = [buffer(mt, vector(n.CORES * n.N, np.int32), name=f"vdm_mt_out{i}_{c}") for i in range(SLOTS)]
+        out = [buffer(mt, vector(n.CORES * n.N, np.int32), name=f"vdm_mt_out{i}_{c}",
+                      address=(6 + i) * 131072 + (5 + i) * 192) for i in range(SLOTS)]
         out_free, out_full = [lock(mt, init=SLOTS) for _ in cores], [lock(mt, init=0) for _ in cores]
 
         def x_part(b, k, acq, rel):

@@ -128,21 +128,20 @@ def make_numbers(config):
     # Array
     n.add("COLS", 3, "Columns of the design.")
     n.add("CORES", 4, "Cores in a column.")
-    # Shim DMA channels
-    # x, z and y are on AXI interface 0 (MM2S 0, 1 and S2MM 0), w on interface 1. z on MM2S 3 (interface 1)
-    # was not faster at any L (HW A/B, 2026-11-11).
-    n.add("SHIM_MM2S_X", 0, "Shim MM2S channel of x.")
-    n.add("SHIM_MM2S_Z", 1, "Shim MM2S channel of z.")
-    n.add("SHIM_MM2S_W", 2, "Shim MM2S channel of w.")
-    n.add("SHIM_S2MM_Y", 0, "Shim S2MM channel of y.")
+    # Shim DMA channels: x and z read on AXI interface 0 (MM2S 0, 1); w and y use AXI interface 1
+    # (MM2S 2 and S2MM 1), eliminating AXI 0 read/write turnaround stalls.
+    n.add("SHIM_MM2S_X", 0, "Shim MM2S channel of x (AXI 0).")
+    n.add("SHIM_MM2S_Z", 1, "Shim MM2S channel of z (AXI 0).")
+    n.add("SHIM_MM2S_W", 2, "Shim MM2S channel of w (AXI 1).")
+    n.add("SHIM_S2MM_Y", 1, "Shim S2MM channel of y (AXI 1).")
     # Shim BDs of a column: MM2S 0, 1 and S2MM 0 use BDs 0..15, MM2S 2, 3 and S2MM 1 use BDs 16..31 (AIE4 spec S0512)
     n.add("SHIM_BD_W", 16, "Shim BD of w (on SHIM_MM2S_W).")
     n.add("SHIM_BD_X", 1, "Shim BD of the x chunks (on SHIM_MM2S_X).")
     n.add("SHIM_BD_Z", 2, "Shim BD of the z chunks (on SHIM_MM2S_Z).")
-    n.add("SHIM_BD_Y", 3, "Shim BD of the y chunks (on SHIM_S2MM_Y).")
+    n.add("SHIM_BD_Y", 17, "Shim BD of the y chunks (on SHIM_S2MM_Y, bank 1).")
     n.add("SHIM_BD_X_PAD", 4, "Shim BD of the x pad chunks (on SHIM_MM2S_X).")
     n.add("SHIM_BD_Z_PAD", 5, "Shim BD of the z pad chunks (on SHIM_MM2S_Z).")
-    n.add("SHIM_BD_Y_PAD", 6, "Shim BD of the y of the pad chunks (on SHIM_S2MM_Y).")
+    n.add("SHIM_BD_Y_PAD", 18, "Shim BD of the y of the pad chunks (on SHIM_S2MM_Y, bank 1).")
     # make trace
     n.add("TRACE_L", 64, "L of the traced call (host/trace_rms_gated.cpp).")
     return n
@@ -153,10 +152,9 @@ def design(n, trace_size=0):
     rtp_ty = vector(n.RTP_LEN, np.int32)
     pp_ty = vector(n.PP_LEN, np.int32)
 
-    # Mem tile DMA channels. They are not on the 32-bit stream network (op.mk
-    # checks it).
+    # Mem tile DMA channels. MT_MM2S 9 connects directly to South 1 (SHIM_S2MM 1) on the 512-bit crossbar.
     MT_S2MM_X, MT_S2MM_Z, MT_S2MM_Y = 0, 1, 2  # y of core k on MT_S2MM_Y + k
-    MT_MM2S_XZ, MT_MM2S_Y = 0, n.CORES         # x and z to core k on MT_MM2S_XZ + k
+    MT_MM2S_XZ, MT_MM2S_Y = 0, 9               # x and z to core k on MT_MM2S_XZ + k
     w_ty = vector(n.HEAD, bfloat16)
 
     def core_tile(ct, c, k, rms_gated_chunk, rms_gated_take_w, zero_int32):
@@ -165,11 +163,11 @@ def design(n, trace_size=0):
         x = [buffer(ct, chunk_ty, name=f"rg_x{i}_{tag}", mem_bank=1) for i in range(2)]
         z = [buffer(ct, chunk_ty, name=f"rg_z{i}_{tag}", mem_bank=2) for i in range(2)]
         y = [buffer(ct, chunk_ty, name=f"rg_y{i}_{tag}", mem_bank=3) for i in range(2)]
-        w = buffer(ct, chunk_ty, name=f"rg_w_{tag}", mem_bank=1)  # w, CHUNK_HEADS times (the kernel's copy)
-        w_in = buffer(ct, w_ty, name=f"rg_w_in_{tag}")
+        w = buffer(ct, chunk_ty, name=f"rg_w_{tag}", mem_bank=0)  # w in bank 0 (separate from x/z/y banks 1/2/3)
+        w_in = buffer(ct, w_ty, name=f"rg_w_in_{tag}", mem_bank=0)
         tab = buffer(ct, vector(n.TAB_LEN, np.float32), name=f"rg_tab_{tag}", mem_bank=0)
-        rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, k))
-        pp = buffer(ct, pp_ty, name=f"rg_pp_{tag}")
+        rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, k), mem_bank=0)
+        pp = buffer(ct, pp_ty, name=f"rg_pp_{tag}", mem_bank=0)
 
         x_prod, x_cons = lock(ct, init=2), lock(ct, init=0)
         z_prod, z_cons = lock(ct, init=2), lock(ct, init=0)
@@ -210,11 +208,14 @@ def design(n, trace_size=0):
         Core k gets its x chunk and its z chunk in turn on one channel. w does not stop here."""
         cores = range(n.CORES)
         mt_ty = vector(n.CORES * n.CHUNK_LEN, bfloat16)
-        x = [buffer(mt, mt_ty, name=f"rg_mt_x{i}_{c}") for i in range(SLOTS)]
+        x = [buffer(mt, mt_ty, name=f"rg_mt_x{i}_{c}",
+                    address=i * 131072 + i * 192) for i in range(SLOTS)]
         x_free, x_full = [lock(mt, init=SLOTS) for _ in cores], [lock(mt, init=0) for _ in cores]
-        z = [buffer(mt, mt_ty, name=f"rg_mt_z{i}_{c}") for i in range(SLOTS)]
+        z = [buffer(mt, mt_ty, name=f"rg_mt_z{i}_{c}",
+                    address=(SLOTS + i) * 131072 + (SLOTS + i) * 192) for i in range(SLOTS)]
         z_free, z_full = [lock(mt, init=SLOTS) for _ in cores], [lock(mt, init=0) for _ in cores]
-        y = [buffer(mt, mt_ty, name=f"rg_mt_y{i}_{c}") for i in range(SLOTS)]
+        y = [buffer(mt, mt_ty, name=f"rg_mt_y{i}_{c}",
+                    address=(2 * SLOTS + i) * 131072 + (2 * SLOTS + i) * 192) for i in range(SLOTS)]
         y_free, y_full = [lock(mt, init=SLOTS) for _ in cores], [lock(mt, init=0) for _ in cores]
 
         def chunk(b, k, acq, rel):

@@ -130,7 +130,8 @@ def emit_rt2(k, L, fill):
     k.op(tret, "c", "ret\tlr")
     for t in range(e0, tret + 6):
         out.append("\t" + k.bundle(t))
-    out += [f".L{nm}_end:", f"\t.size\t{nm}, .L{nm}_end-{nm}",
+    out += ["\t.p2align\t5",
+            f".L{nm}_end:", f"\t.size\t{nm}, .L{nm}_end-{nm}",
             f"\t.section\t.stack_sizes,\"o\",@progbits,.text.{nm}",
             f"\t.long\t{nm}", "\t.byte\t0", ""]
     return out, s, n, K
@@ -244,7 +245,8 @@ def emit_rt4(k, L, fill):
         out.append("\t" + k.bundle(t, full=True))
     for t in range(e0, tret + 6):
         out.append("\t" + k.bundle(t))
-    out += [f".L{nm}_end:", f"\t.size\t{nm}, .L{nm}_end-{nm}",
+    out += ["\t.p2align\t5",
+            f".L{nm}_end:", f"\t.size\t{nm}, .L{nm}_end-{nm}",
             f"\t.section\t.stack_sizes,\"o\",@progbits,.text.{nm}",
             f"\t.long\t{nm}", "\t.byte\t0", ""]
     return out, s, n, K

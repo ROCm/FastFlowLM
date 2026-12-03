@@ -7,12 +7,12 @@
 //   out[d]             = n[d] cos[d] - n[d + ROPE_HALF] sin[d]
 //   out[d + ROPE_HALF] = n[d + ROPE_HALF] cos[d] + n[d] sin[d]     d < ROPE_HALF
 // w is q_norm or k_norm as q4nx keeps it (it is 1 + w already).
-// A copy of qk_norm_rope.cc. Changes: the k core sends its k and v rows as MXINT8 blocks on its output
-// stream (put_ms_v32mxint8_ebs32 of the bf16 values; no core MM2S), the BD offsets use MX_ROW_BYTES, and the
-// sum of squares ends in a fixed lane tree (not aie::reduce_add) so that the test models q and K bit for bit.
-// The q row goes out as MX36 units (QM_ROW_BYTES): the q core converts its bf16 row into a qm slot.
-// The qkv input is MX36 (the dqmm_mxint8 x36 output): each core decodes its rows to bf16 in place (deq36,
-// an identity MX MMAC; stage() once a launch, norm_rope does not change the matrix).
+// A copy of qk_norm_rope.cc. Changes: both the q cores and the k core send their MX33 rows on their output
+// stream (put_ms_v32mxint8_ebs32 / vmov.conv.mxint8.fp32 ms; no core MM2S, no L1 q bounce buffer), the BD
+// offsets use MX_ROW_BYTES / QM_ROW_WORDS, and the sum of squares ends in a fixed lane tree (not aie::reduce_add)
+// so that the test models q and K bit for bit.
+// The qkv input is MX33: each core DMAs its rows into the tail of its bf16 slot and decodes them to bf16 in place
+// (deq33, an identity MX MMAC; mx_load_identity once at init, norm_rope does not change the matrix).
 //
 // qr_q: one launch of a q core. qr_kv: one launch of the k core. The kernels
 // do their locks (iron/qk_norm_rope_mx_design.py gives the lock values as
@@ -22,8 +22,8 @@
 // before it pushes the header: a kernel reads them when the header is there.
 // pp[PP_IDX_SLOT] is the slot of the next row, pp[PP_IDX_ROPE] the slot of
 // the next rope item, pp[PP_IDX_PHASE] (q core) the count of rows of the
-// column so far, mod Q_CORES, pp[PP_IDX_QM] (q core) the qm slot of the next row. The numbers come
-// from qk_norm_rope_mx_params.hpp, which qk_norm_rope_mx_design.py --header makes (read-only).
+// column so far, mod Q_CORES. The numbers come from qk_norm_rope_mx_params.hpp,
+// which qk_norm_rope_mx_design.py --header makes (read-only).
 //
 //===----------------------------------------------------------------------===//
 
@@ -35,11 +35,10 @@
 #include "qk_norm_rope_mx_params.hpp"
 
 /// Step 3 of norm_rope for a q row (heads = 2 pairs): kernel/asm/qn_heads.s (made by gen_qn_asm.py for these sizes).
-extern "C" void qn_heads_asm(bfloat16 *x, const bfloat16 *w, int8_t *mx, const float *inv, const bfloat16 *cs,
-                             int32_t pairs);
-extern "C" void qnr_deq36_asm(bfloat16 *o, const uint8_t *mx, int32_t pairs, int32_t step);
+extern "C" void qn_heads_asm(bfloat16 *x, const bfloat16 *w, const float *inv, const bfloat16 *cs, int32_t pairs);
+extern "C" void qnr_deq33_asm(bfloat16 *o, const uint8_t *mx, int32_t pairs, int32_t step);
 extern "C" void qnr_put_mx33_asm(const bfloat16 *x, int32_t blocks, int32_t tlast_last);
-extern "C" void qnr_v_deq36_put_asm(const uint8_t *mx, int32_t heads, int32_t step, int32_t tlast_last);
+extern "C" void qnr_v_deq33_put_asm(const uint8_t *mx, int32_t heads, int32_t step, int32_t tlast_last);
 
 namespace qk_norm_rope_mx {
 
@@ -92,7 +91,7 @@ inline float lane_sum(aie::accum<accfloat, VEC> s) {
 /// 3. the norm and the rope, 2 heads at a time (independent chains).
 template <int HPR>
 __attribute__((noinline)) void norm_rope(bf16 *restrict x, const bf16 *restrict w, const bf16 *restrict cs,
-                                         int heads, int8_t *restrict mx) {
+                                         int heads) {
   alignas(64) float inv[MAX_HEADS];
   int h = 0;
   for (; h + 4 <= heads; h += 4) {
@@ -135,14 +134,10 @@ __attribute__((noinline)) void norm_rope(bf16 *restrict x, const bf16 *restrict 
   // the q call passes heads = Q_HEADS = HPR (any head count up to MAX_HEADS), the k call HPR = 1
   static_assert(HPR == 1 || HPR == Q_HEADS, "all the heads of a q row share a rope row, or each k row has its own");
   if constexpr (HPR != 1 && QN_ASM) {
-    qn_heads_asm(x, w, mx, inv, cs, Q_HEADS / 2);
+    qn_heads_asm(x, w, inv, cs, Q_HEADS / 2);
     return;
   }
   constexpr int CS_STEP = HPR == 1 ? ROPE_DIM : 0;
-  v64mxint8_ebs32_unaligned *pm = (v64mxint8_ebs32_unaligned *)mx;
-  fifo_state_t fs;
-  if constexpr (HPR != 1)
-    fifo_st_reset(fs);
   auto stage1 = [&](bf16 *xh, float r, vbf &n0, vbf &n1) __attribute__((always_inline)) {
     vbf n[STEPS];
 #pragma unroll
@@ -165,20 +160,8 @@ __attribute__((noinline)) void norm_rope(bf16 *restrict x, const bf16 *restrict 
     lo = aie::msc(lo, n1, sn);
     aie::accum<accfloat, VEC> hi = aie::mul(n1, c);
     hi = aie::mac(hi, n0, sn);
-    if constexpr (HPR == 1) {
-      aie::store_v(xh, lo.to_vector<bf16>());
-      aie::store_v(xh + VEC, hi.to_vector<bf16>());
-    } else { // q: the head goes out as MX36; the rope half from the registers, the rest from x
-      constexpr int N = HEAD_DIM / (2 * VEC);
-      aie::accum<accfloat, 2 * VEC> a[N]; // all loads before the first push: a push orders the memory
-      a[0].from_vector(aie::concat(lo.to_vector<bf16>(), hi.to_vector<bf16>()));
-#pragma unroll
-      for (int i = 1; i < N; i++)
-        a[i].from_vector(aie::load_v<2 * VEC>(xh + 2 * VEC * i));
-#pragma unroll
-      for (int i = 0; i < N; i++)
-        fifo_st_push_conv_v64mxint8_ebs32(pm, a[i].to_native(), fs);
-    }
+    aie::store_v(xh, lo.to_vector<bf16>());
+    aie::store_v(xh + VEC, hi.to_vector<bf16>());
   };
   if (heads > 0) {
     vbf n0, n1;
@@ -196,8 +179,21 @@ __attribute__((noinline)) void norm_rope(bf16 *restrict x, const bf16 *restrict 
     }
     rope(xp, csp, n0, n1);
   }
-  if constexpr (HPR != 1)
-    fifo_st_flush(pm, fs);
+  if constexpr (HPR != 1) {
+    const int q_blocks = heads * (HEAD_DIM / MX_BLOCK);
+    if (q_blocks >= 8 && q_blocks % 4 == 0) {
+      qnr_put_mx33_asm(x, q_blocks, 1);
+    } else {
+      for (int i = 0; i < heads * HEAD_DIM - MX_BLOCK; i += MX_BLOCK) {
+        aie::accum<accfloat, MX_BLOCK> a;
+        a.from_vector(aie::load_v<MX_BLOCK>(x + i));
+        put_ms_v32mxint8_ebs32((v32accfloat)a, 0);
+      }
+      aie::accum<accfloat, MX_BLOCK> a;
+      a.from_vector(aie::load_v<MX_BLOCK>(x + heads * HEAD_DIM - MX_BLOCK));
+      put_ms_v32mxint8_ebs32((v32accfloat)a, 1);
+    }
+  }
 }
 
 /// BD words 0, 1 of `base` (BD word 1, word 0) + `bytes`. The bits of word 0
@@ -218,60 +214,33 @@ inline void copy_piece(bf16 *restrict dst, const bf16 *restrict src) {
     aie::store_v(dst + i, aie::load_v<VEC>(src + i));
 }
 
-/// The locks of a kernel (lock values for the lock intrinsics): rows full / done (free), rope items free / full.
-// The MX36 qkv input (a copy of attn_prefill_mx.cc): the identity MX MMAC makes the units bf16 (exact: an int8 has
-// 7 bits). The matrix is 32 pops of 132 B (pop j = columns 2 j, 2 j + 1); the identity is 64 columns of 2 blocks.
+// The MX33 qkv input: the pre-staged E = 127 identity MX MMAC converts MX33 blocks to bf16 (exact: an int8 has
+// 7 magnitude bits). Each pop of 132 B decodes 128 values (4 MX33 blocks).
 constexpr int MX_POP = 132;
-static_assert(QM_ROW_WORDS == 32 * 36 && HEAD_MX_WORDS == 2 * 36 && IDM_BYTES == 32 * MX_POP && Q_MX_OFFSET % 32 == 0, "the identity and the slot tail");
+static_assert(IDM_BYTES == 32 * MX_POP && Q_MX_OFFSET % 2 == 0 && HEAD_MX_OFFSET % 2 == 0, "the identity and the slot tail");
 
-__attribute__((noinline)) void stage(const uint8_t *p) {
-  fifo_state_t f;
-#pragma clang loop unroll(disable)
-  for (unsigned j = 0; j < 32; j++) {
-    v128mxint8_ebs32_unaligned *pb = (v128mxint8_ebs32_unaligned *)(p + j * MX_POP);
-    fifo_ld_reset(pb, f);
-    fifo_ld_pop_1d_byte_staging(pb, f, 0, j);
-  }
-  staging_to_matrix_m64x64mxint8();
-}
-
-/// The identity at idm (column n < 32: block 0 has E 127, m 64 at k = n, block 1 is 0; n >= 32: the other way).
-__attribute__((noinline)) void make_identity(int8_t *idm) {
-#pragma clang loop unroll(disable)
-  for (int i = 0; i < IDM_BYTES / 64; i++)
-    aie::store_v(idm + 64 * i, aie::zeros<int8_t, 64>());
-#pragma clang loop unroll(disable)
-  for (int n = 0; n < 64; n++) {
-    int8_t *b = idm + n * 66 + n / 32 * 33;
-    b[0] = 127;
-    b[1 + n % 32] = 64;
-  }
-}
-
-/// MX36 -> bf16, in place: `pairs` steps; each step decodes 2 ebs8 pops of 144 B (4 units, 128 values each) at q
-/// and q + 144 into 256 bf16 at y, then q += step B, y += 256. A write never passes a later read, so the loads can
-/// move up (restrict). The matrix holds the identity. A FIFO reset for each pop (conv1d: one FIFO gave wrong values).
-__attribute__((noinline)) void deq36(bf16 *restrict o, const uint8_t *restrict mx, int pairs, int step) {
-  if (pairs >= 4 && (pairs & 1) == 0) {
-    qnr_deq36_asm(o, mx, pairs, step);
-    return;
+/// MX33 -> bf16, in place: `heads` heads of HEAD_DIM values; each head decodes HEAD_DIM / 128 pops of 132 B at q,
+/// stepping q += step B and y += HEAD_DIM per head. A write never passes a later read, so the loads can move up.
+__attribute__((noinline)) void deq33(bf16 *restrict o, const uint8_t *restrict mx, int heads, int step) {
+  if constexpr (HEAD_DIM == 256) {
+    if (heads >= 4 && (heads & 1) == 0) {
+      qnr_deq33_asm(o, mx, heads, step);
+      return;
+    }
   }
   const uint8_t *restrict q = mx;
   bf16 *restrict y = o;
 #pragma clang loop min_iteration_count(1)
-  for (int i = 0; i < pairs; i++, q += step, y += 256) {
-    v128mxint8_ebs8_unaligned *restrict p0 = (v128mxint8_ebs8_unaligned *)q;
-    v128mxint8_ebs8_unaligned *restrict p1 = (v128mxint8_ebs8_unaligned *)(q + 144);
-    fifo_state_t f0, f1;
-    addr_t c0 = 0, c1 = 0;
-    fifo_ld_reset(p0, f0);
-    const v128mxint8_ebs8 a0 = fifo_ld_pop_2d_byte(p0, f0, 0, 0, c0, 0);
-    fifo_ld_reset(p1, f1);
-    const v128mxint8_ebs8 a1 = fifo_ld_pop_2d_byte(p1, f1, 0, 0, c1, 0);
-    aie::store_v(y, aie::accum<accfloat, 64>(mac_conf(extract_v64mxint8_ebs8(a0, 0), v64accfloat{}, 1)).to_vector<bf16>());
-    aie::store_v(y + 64, aie::accum<accfloat, 64>(mac_conf(extract_v64mxint8_ebs8(a0, 1), v64accfloat{}, 1)).to_vector<bf16>());
-    aie::store_v(y + 128, aie::accum<accfloat, 64>(mac_conf(extract_v64mxint8_ebs8(a1, 0), v64accfloat{}, 1)).to_vector<bf16>());
-    aie::store_v(y + 192, aie::accum<accfloat, 64>(mac_conf(extract_v64mxint8_ebs8(a1, 1), v64accfloat{}, 1)).to_vector<bf16>());
+  for (int h = 0; h < heads; h++, q += step, y += HEAD_DIM) {
+#pragma unroll
+    for (int u = 0; u < HEAD_DIM / 128; u++) {
+      v128mxint8_ebs32_unaligned *restrict p = (v128mxint8_ebs32_unaligned *)(q + MX_POP * u);
+      fifo_state_t f;
+      fifo_ld_reset(p, f);
+      const v128mxint8_ebs32 a = fifo_ld_pop(p, f);
+      aie::store_v(y + 128 * u, aie::accum<accfloat, 64>(mac_conf(extract_v64mxint8_ebs32(a, 0), v64accfloat{}, 1)).to_vector<bf16>());
+      aie::store_v(y + 128 * u + 64, aie::accum<accfloat, 64>(mac_conf(extract_v64mxint8_ebs32(a, 1), v64accfloat{}, 1)).to_vector<bf16>());
+    }
   }
 }
 
@@ -284,7 +253,7 @@ struct Locks {
 using namespace qk_norm_rope_mx;
 
 // The q entry point takes one argument for each slot.
-static_assert(Q_SLOTS == 2 && ROPE_SLOTS == 2 && QM_SLOTS == 2 && HEAD_DIM % 64 == 0, "change the slot arguments of qr_q");
+static_assert(Q_SLOTS == 2 && ROPE_SLOTS == 2 && HEAD_DIM % 128 == 0, "change the slot arguments of qr_q");
 static_assert(W_PIECES * ROPE_DIM == HEAD_DIM && K_HDR_ROWS == K_HDR_PARAM_ROWS + W_PIECES, "the header layout");
 static_assert(K_BATCH <= MAX_HEADS && K_BATCH <= K_SLOTS && K_BATCH <= ROPE_SLOTS_K, "a k batch is one rsqrt");
 
@@ -302,17 +271,15 @@ extern "C" void qk_norm_rope_mx_init(int32_t *p, int32_t n, int8_t *idm) {
 /// One launch of q core r of a column. The header: W_PIECES rope items = q_norm. Then the column has
 /// rtp[RTP_IDX_ROW_COUNT] rows; the mem tile deals them (and their rope rows) to the q cores in turn, and it
 /// goes on where the launch before stopped: row i of the launch is for core (pp[PP_IDX_PHASE] + i) % Q_CORES.
-/// A row (Q_HEADS heads) is in the slot pp[PP_IDX_SLOT], its rope row in the slot pp[PP_IDX_ROPE], its MX36
-/// output in the qm slot pp[PP_IDX_QM].
-extern "C" void qr_q(bf16 *qa0, bf16 *qa1, int8_t *qm0, int8_t *qm1, bf16 *w, bf16 *ro0, bf16 *ro1,
-                     const int32_t *rtp, int32_t *pp, int32_t r, int32_t q_full, int32_t q_free, int32_t rope_free,
-                     int32_t rope_full, int32_t qm_free, int32_t qm_full) {
+/// A row (Q_HEADS heads) is in the slot pp[PP_IDX_SLOT], its rope row in the slot pp[PP_IDX_ROPE], and its MX33
+/// output streams out directly on MS0 -> MemTile S2MM -> Shim S2MM.
+extern "C" void qr_q(bf16 *qa0, bf16 *qa1, bf16 *w, bf16 *ro0, bf16 *ro1, const int32_t *rtp, int32_t *pp,
+                     int32_t r, int32_t q_full, int32_t q_free, int32_t rope_free, int32_t rope_full) {
   aie::set_rounding(aie::rounding_mode::conv_even);
   bf16 *const qa[Q_SLOTS] = {qa0, qa1};
   bf16 *const ro[ROPE_SLOTS] = {ro0, ro1};
-  int8_t *const qm[QM_SLOTS] = {qm0, qm1};
   const Locks lk{(unsigned)q_full, (unsigned)q_free, (unsigned)rope_free, (unsigned)rope_full};
-  int slot = pp[PP_IDX_SLOT], rope = pp[PP_IDX_ROPE], qs = pp[PP_IDX_QM];
+  int slot = pp[PP_IDX_SLOT], rope = pp[PP_IDX_ROPE];
   for (int i = 0; i < W_PIECES; i++) { // the header
     acquire_greater_equal(ro[rope], lk.rope_full, 1);
     copy_piece(w + i * ROPE_DIM, ro[rope]);
@@ -326,24 +293,20 @@ extern "C" void qr_q(bf16 *qa0, bf16 *qa1, int8_t *qm0, int8_t *qm1, bf16 *w, bf
   for (; i < rows; i += Q_CORES) {
     acquire_greater_equal(ro[rope], lk.rope_full, 1);
     acquire_greater_equal(qa[slot], lk.k_full, 1);
-    acquire_greater_equal(qm[qs], (unsigned)qm_free, 1);
     trace_sync0(); // trace sync points (make trace)
-    deq36(qa[slot], (const uint8_t *)(qa[slot] + Q_MX_OFFSET), 16, 288); // 32 pops
-    norm_rope<Q_HEADS>(qa[slot], w, ro[rope], Q_HEADS, qm[qs]);
+    deq33(qa[slot], (const uint8_t *)(qa[slot] + Q_MX_OFFSET), Q_HEADS, MX_ROW_BYTES);
+    norm_rope<Q_HEADS>(qa[slot], w, ro[rope], Q_HEADS);
     trace_sync1();
     release(ro[rope], lk.rope_free, 1);
-    release(qm[qs], (unsigned)qm_full, 1);
     release(qa[slot], lk.k_done, 1); // the q core: k_done is the free lock of qa
     slot = next_slot(slot, Q_SLOTS);
     rope = next_slot(rope, ROPE_SLOTS);
-    qs = next_slot(qs, QM_SLOTS);
   }
   // i - rows rows of the next launch go to other cores first: the phase of the next launch
   const int phase = r - (i - rows);
   pp[PP_IDX_PHASE] = phase < 0 ? phase + Q_CORES : phase;
   pp[PP_IDX_SLOT] = slot;
   pp[PP_IDX_ROPE] = rope;
-  pp[PP_IDX_QM] = qs;
 }
 
 /// The k core of each column: the pos-dependent shim BD words of its column. pos is
@@ -389,8 +352,8 @@ extern "C" void qr_kv(bf16 *ka, bf16 *w, bf16 *ro, const int32_t *rtp, int32_t *
     bf16 *x = ka + slot * HEAD_DIM, *cs = ro + rope * ROPE_DIM;
     acquire_greater_equal(x, lk.k_full, b);
     acquire_greater_equal(cs, lk.rope_full, b);
-    deq36(x, (const uint8_t *)(x + HEAD_MX_OFFSET), b, 2 * HEAD_DIM);
-    norm_rope<1>(x, w, cs, b, nullptr);
+    deq33(x, (const uint8_t *)(x + HEAD_MX_OFFSET), b, 2 * HEAD_DIM);
+    norm_rope<1>(x, w, cs, b);
     release(cs, lk.rope_free, b);
     const int k_blocks = b * (HEAD_DIM / MX_BLOCK);
     if (k_blocks >= 8 && k_blocks % 4 == 0) {
@@ -418,13 +381,13 @@ extern "C" void qr_kv(bf16 *ka, bf16 *w, bf16 *ro, const int32_t *rtp, int32_t *
     acquire_greater_equal(x, lk.k_full, b);
     if constexpr (HEAD_DIM == 256) {
       if (b >= 3) {
-        qnr_v_deq36_put_asm((const uint8_t *)(x + HEAD_MX_OFFSET), b, 2 * HEAD_DIM, last);
+        qnr_v_deq33_put_asm((const uint8_t *)(x + HEAD_MX_OFFSET), b, 2 * HEAD_DIM, last);
       } else {
-        deq36(x, (const uint8_t *)(x + HEAD_MX_OFFSET), b, 2 * HEAD_DIM);
+        deq33(x, (const uint8_t *)(x + HEAD_MX_OFFSET), b, 2 * HEAD_DIM);
         qnr_put_mx33_asm(x, b * (HEAD_DIM / MX_BLOCK), last);
       }
     } else {
-      deq36(x, (const uint8_t *)(x + HEAD_MX_OFFSET), b, 2 * HEAD_DIM);
+      deq33(x, (const uint8_t *)(x + HEAD_MX_OFFSET), b, 2 * HEAD_DIM);
       const int v_blocks = b * (HEAD_DIM / MX_BLOCK);
       if (v_blocks >= 8 && v_blocks % 4 == 0) {
         qnr_put_mx33_asm(x, v_blocks, last);

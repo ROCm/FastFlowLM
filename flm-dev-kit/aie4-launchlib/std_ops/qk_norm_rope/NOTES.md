@@ -46,6 +46,7 @@ Entry point: `qk_norm_rope::metadata(L, kv_rows, pos, qkv, norm, rope, q, k, v, 
 | 2026-11-12 | no limit on L (user rule) | sequence: `MAX_ROWS` (4095) removed. `sequence_pass` = the old per-column body for the rows p0 .. p0 + Lp - 1; `sequence` runs `ceil(L / (cols 4095))` equal passes, each waits for its tokens. Design constant `BD_ROWS_MAX` = 4095 (the D1 wrap of a shim BD), not a limit on L. Kernel, dataflow, program unchanged (same ELF of the cores). | L 1 / 36 / 256 / 2048: 11.6 / 17.15 / 64.0 / 436.4 us before, 11.6 / 17.15 / 63.6 / 440.2 us after (A/B, 4 rounds, same checksums). L 4096 .. 16384 and 40000 work (section 3). | the BD field that depends on L is the D1 size; a pass is a launch (rings go on as in a rerun) |
 | 2026-11-14 | final benchmark after `fill_idle` | no code change. One method for all ops: 1 cold + 100 reruns, 3 rounds, load 0.4 to 1.5 (`../../BENCHMARK_2026-11-14.md`) | L 1 11.6 -> 14.6; L 8 13.4 -> 16.5; L 64 22.2 -> 22.9; L 256 67.3 -> 65.1; L 1024 225.2 -> 225.6; L 2048 459.9 -> 438.0; L 40000 8065 -> 8174. Unit: us a call. | `fill_idle`: +2.9 us at L 1 and L 8; L >= 256 within 5 % (L 2048 -4.8 % is noise of the notes) |
 | 2026-11-18 | `BdBatch` (decode fixed time) | sequence only: steps 1 + 2 of all columns are one BdBatch (RTP + BD words in one uC DMA chain, the base-word reads/writes in the same uC job, then the pushes by rank, q_out token last). Step 3: the pushes of rope Q/K and of all out BDs but the last are WRITE_32 in the same Bundle as the BD-word copies. Single uC. | A/B, 2 rounds, same checksums: 1@100 rerun 15.1 -> 13.0, warm 19.2 -> 17.4; 1@100m rerun 13.2 -> 11.6, warm 17.3 -> 16.0; 2048@0 432.6-433.5 -> 425.7-430.5 us | fewer uC actions; the round trip to the k core stays (lock + base words) |
+| 2026-12-02 | Dual-AXI Shim split + bank separation + 3 cols | design + sequence: `SHIM_S2MM_KV = 0` (AXI 0) and `SHIM_S2MM_Q = 1` (AXI 1, 50/50 NoC balance); L1 `mem_bank` separation on q and k cores; 18 MemTile buffers on disjoint 128-KiB hardware banks (`mt_step = 131264`); `RUN_COLS = 3` above `TWO_COL_ROWS = 64` (1 col <= 24, 2 cols 25..64). | 1@100 13.1 us, 64@0 25.9, 256@300 66.6, 1024@2000 219.8, 2048@0 431.1, 4096@0 839.7, 8192@17 1663.6, 16384@1000 3317.0 us (51 PASS, verified 2026-12-02, HW run). | removes Shim AXI 0 congestion and MemTile / L1 bank stalls |
 
 Test 2026-11-12 (HW): `make test` 3 times PASS (25 cases + mixed runlist, 51 PASS lines each time); 20 cold process starts (37@5, 2048@0, 12286@5) PASS; `make trace`, `make dataflow` rc 0. The 20 cases of before have the same checksums as the build of 2026-11-12 08:25 (old exe + old package, same run).
 
@@ -198,130 +199,109 @@ Q_HEADS 1 .. 16, KV_HEADS even 2 .. 16 (not run on HW). Not supported: see secti
 
 # qk_norm_rope_mxint8: notes
 
-Op entry: README.md. Parent op: `../bf16` (its NOTES.md holds the history of the shared design).
-State (verified 2026-11-28, HW): all 25 test cases + 50-call mixed runlist PASS, bit-exact to the CPU model
-(identical output hashes). Decode (L 1) is launch bound; prefill (L > 64) runs on 3 columns at the DDR floor.
+Op entry: README.md. Parent design: `bf16` above.
+State (verified 2026-12-02, HW run): all MX ports (`qkv` in, `q` out, `k` and `v` caches) are native 33-B `mx33`
+(`[E8M0][32 int8]`). All 25 test cases + 50-call mixed runlist PASS bit-exact (`bad q 0 k 0 v 0 out 0`), and the
+`qk_norm_rope_mxint8 -> attn_prefill_mx` chain test PASSes (`cos 0.9999502`, `rel L2 9.98e-3`).
 
 ## 1. Programs
 
 | Program | Cores | What | PM image |
 |---|---|---|---|
-| `qk_norm_rope_mx` | 3 cols x (3 q + 1 k) | MX36 qkv in, norm + rope, q MX36 out, K / V MXINT8 (33 B) out | largest image 8416 B (7712 B free) |
+| `qk_norm_rope_mx` | 3 cols x (3 q + 1 k) | MX33 qkv in, norm + rope, MX33 q / K / V out via Core MS0 streams | q core 7680 B, k core 8288 B (7840 B free) |
 
-Asm leaves: `qn_heads_asm` (`kernel/asm/gen_qn_asm.py`, II 24/head) and `kernel/asm/qnr_mx.s` (`kernel/asm/gen_qnr_mx_asm.py`:
-`qnr_deq36_asm` II 8/pair, `qnr_put_mx33_asm` II 2/block, `qnr_v_deq36_put_asm` II 12/head). (verified 2026-11-28, HW)
+Asm leaves: `qn_heads_asm` (`kernel/asm/gen_qn_asm.py`, II 24/head, streams MX33 onto `ms` with `.tlast` on final block)
+and `kernel/asm/qnr_mx.s` (`kernel/asm/gen_qnr_mx_asm.py`: `qnr_deq33_asm` II 8/pair, `qnr_put_mx33_asm` II 2/block,
+`qnr_v_deq33_put_asm` II 12/head). (verified 2026-12-02, HW run)
 
 ## 2. Progress log (changes vs qk_norm_rope)
 
-- k core: k rows (norm + rope) and v rows go out with `put_ms_v32mxint8_ebs32` per 32 values. No core MM2S.
-  A direct flow core stream -> `SHIM_S2MM_KV` (works; verified 2026-11-23, MLIR flow + HW).
+- k core: k rows (norm + rope) and v rows go out with `put_ms_v32mxint8_ebs32` / `qnr_put_mx33_asm` / `qnr_v_deq33_put_asm`
+  per 32 values (33 B). No core MM2S. Direct flow `Core MS0 -> SHIM_S2MM_KV` (AXI 0; verified 2026-11-23, MLIR flow + HW).
 - The k row slot is freed by the kernel (`LOCK_K_FREE` = the k done lock) after the puts.
 - Shim out BDs: Dtype word, `{1, KV_HEADS, n, 66}` / `{0, kv_rows*66, 66, 1}`; one BD a head if the step is too large.
-- q cores (2026-11-25, W1-qknr): q goes out as MX36 `[L][Q_LEN/32][36 B]` (36 B = 4 x [E][8 int8], the
-  `vst.push.576` conv-store form). The rope step pushes each head with `fifo_st_push_conv_v64mxint8_ebs32` into a
-  qm double buffer (`QM_SLOTS` 2, locks QM_FREE / QM_FULL, slot in `pp[PP_IDX_QM]`), core MM2S -> mem tile -> shim.
-  The rope half goes bf16 -> fp32 before the conversion, so q matches `pack36(quantize(bf16 q))` bit for bit.
 - Sum of squares: a fixed lane tree (32 -> 16, then shuffle_down 8, 4, 2, 1), not `aie::reduce_add`, so the test
-  can model q and K bit for bit. q can differ in the last bit from the bf16 op.
-- 2026-11-23 hang (fixed): L odd hung (ERT timeout, uC 0 waits on the KV token). 264 n words on the core stream
+  models q and K bit for bit.
+- 2026-11-23 hang (fixed): L odd hung (ERT timeout, uC 0 waits on the KV token). 264 n B (`66 n` words) on the core stream
   is not a multiple of one 512-bit beat for n odd (spec 3.5.1.2 p.126); the last beat stays in the core. Fix: the
-  last block of a launch goes out with TLAST. Rule: a core stream (put_ms) must end each launch with TLAST.
-- 2026-11-25 (W2b-dec): `make trace` added (`TRACE_L` 768, `TRACE_K_CORE` 0 in the design; host
-  `host/trace_qk_norm_rope_mxint8.cpp`, `trace.toml`). Outputs stay bit-exact (hash of all test outputs = the
-  hash at commit 84386ce79).
-- 2026-11-27 (plan step 9, "4c"): the qkv input is MX36 (the `dqmm_mxint8` x36 output). Each core DMAs its MX36
-  row into the tail of its bf16 slot and `deq36` decodes it in place (identity MX MMAC, a copy of the
-  `attn_prefill_mx.cc` decode). `stage()` once a launch is valid: norm_rope does not touch the MX matrix.
-  Decode tuning at L 4096: v3 991 us, v4 962, v5 908.7 (2 ebs8 pops a step, restrict loads, a FIFO reset a pop);
-  `pipeline_initiation_interval(8)` 913 (no gain). Bound with the decode skipped: 781.7 us. 51 cases PASS.
-  Times: L1 13.4 (old 13.3), L64 30.2 (28.3), L4096 907.7 (775.6), L8192 1807 (1540), L16384 3699 (3171) us.
-  Engine A/B (ED synth): attention layer L512 2.084 vs 2.076 ms, L2048 8.22 vs 8.25 ms: neutral, KEEP (the DDR
-  write and read of bf16 qkv are gone). Chain test with `attn_prefill_mxint8` at L64: cos 0.9999498.
-- 2026-11-28: once-only `qk_norm_rope_mx_init` (`mx_load_identity(idm, 127)` before `range_(sys.maxsize)` on all 12 cores),
-  hand asm `qnr_deq36_asm` (II 8 per 256-lane pair), `qnr_put_mx33_asm` (II 2 per 32-lane K/V block with TLAST predicate),
-  fused `qnr_v_deq36_put_asm` (II 12 per 256-lane V head, MX36 -> MX33 direct to stream), and `RUN_COLS = 3` above
-  `TWO_COL_ROWS = 64` (1 col for L <= 24, 2 cols for 25..64, 3 cols for > 64). All output hashes stay bit-identical
-  (verified 2026-11-28, HW).
+  last block goes out with TLAST. Rule: a core stream (`put_ms`) must end each transfer with TLAST.
+- 2026-11-25..28: `make trace` added (`TRACE_L` 768, `trace_to_ddr_shim_col = 3`); once-only `qk_norm_rope_mx_init`
+  (`aie4_common::mx_load_identity(idm, 127)` before `range_(sys.maxsize)` on all 12 cores); `RUN_COLS = 3` above
+  `TWO_COL_ROWS = 64` (1 col <= 24, 2 cols 25..64, 3 cols > 64).
+- 2026-12-02: migrated all MX ports (`qkv`, `q`, `k`, `v`) to native 33-B `MX33` (`HEAD_MX_WORDS = 66`,
+  `QM_ROW_BYTES = 4224 = 1056` words, `QKV_ROW_WORDS = 2376` words; zero MX36 left). Replaced L1 `qm` bounce buffers
+  and Core MM2S on all 9 q cores with direct `Core MS0 -> MT_S2MM_OUT[r] -> MT_MM2S_OUT -> SHIM_S2MM_Q` (`qn_heads_asm`
+  `vmov.conv.mxint8.fp32 ms` + `.tlast` at II 24/head). Updated `qnr_deq33_asm` and `qnr_v_deq33_put_asm` to 132-B
+  `vlda.pop mxi_y0/y1`. Applied Dual-AXI Shim split (`SHIM_S2MM_KV = 0` on AXI 0: `5,408 B`/row; `SHIM_S2MM_Q = 1`
+  on AXI 1: `5,536 B`/row), Core L1 bank separation (`mem_bank = 0/1/2/3`), and 18-bank MemTile separation (`mt_step = 131264`).
+  L 4096 improved from 569.5 us to 536.9 us; L 16384 from 2230.3 us to 2096.2 us (1.58x faster than `bf16` 3317.0 us;
+  verified 2026-12-02, HW run).
 
 ## 3. Speed today
 
-HW 2026-11-28 (`--calls 20`, 1 cold + 20 reruns, median of 5 runs): 1@100 14.5 us (bf16 14.9), 8@100 16.7 (16.6),
-37@5 23.9 (23.5), 64@0 29.4 (27.9), 256@300 53.4 (68.1), 1024@2000 191.5 (243.7), 2048@0 304.7 (449.8),
-4096@0 605.9 (863.4; 569.5 us at 100 reruns), 8192@17 1163.6 (1679.6; 1115.4 us at 100 reruns), 16384@1000 2230.3 us (100 reruns).
+HW 2026-12-02 (`make all_tests`, 1 cold + 100 reruns, median of 5 runs):
 
-Historical before MX36 qkv / asm decode (HW 2026-11-26, 1 cold + 100 reruns): 4096 775.6 us (bf16 op 838.5), 8192 1540, 16384 3171.
-Decode, L = 1 (HW 2026-11-25, same session, `make test`, 1 cold + 100 reruns):
-
-| L@pos | bf16 twin us | mx us | mx / twin |
-|---|---|---|---|
-| 1@0 | 13.3 | 13.3 | 1.00 |
-| 1@1000 | 13.2 | 13.3 | 1.01 |
-| 1@5000 | 13.2 | 13.3 | 1.01 |
-| 8@100 | 15.1 | 15.2 | 1.01 |
-| 64@0 | 26.2 | 28.3 | 1.08 |
+| L@pos | `bf16` (`qk_norm_rope`) us | `mx33` (`qk_norm_rope_mxint8`) us | `mx33 / bf16` |
+|---|---:|---:|---:|
+| `1@100` | 13.1 | 13.1 | 1.00 |
+| `1@1000` | 13.1 | 13.2 | 1.01 |
+| `2@7` | 13.2 | 13.2 | 1.00 |
+| `4@0` | 14.0 | 14.2 | 1.01 |
+| `16@0` | 17.5 | 18.4 | 1.05 |
+| `37@5` | 22.0 | 22.7 | 1.03 |
+| `64@0` | 25.9 | 27.5 | 1.06 |
+| `64@300m` | 24.8 | 23.6 | 0.95 |
+| `256@300` | 66.6 | 50.0 | 0.75 |
+| `1024@2000` | 219.8 | 151.3 | 0.69 |
+| `2048@0` | 431.1 | 277.2 | 0.64 |
+| `4096@0` | 839.7 | 536.9 | 0.64 |
+| `8192@17` | 1663.6 | 1055.3 | 0.63 |
+| `12286@5` (2 passes) | 2488.7 | 1591.3 | 0.64 |
+| `16384@1000` (2 passes) | 3317.0 | 2096.2 | 0.63 |
 
 ## 4. What limits the speed now
 
-- L 1: launch bound (the twin has the same time). The kernel work of one row is a few us.
-- `make trace` (L 768, 2026-11-25, the 3 q cores of column 0; the k core is not traced, `TRACE_K_CORE` 0):
-  1091 cycles a row a q core (bf16 op: 1065), issue 82 %. Steady LOCK stall 46 cycles a row (4 %); the 12.9k
-  LOCK cycles of L2 are the one wait for the first input. Inner loops (funcs.txt has no source line for them):
-  L4 4 x 90 cycles a row (slot bound 52), L7 6 x 56 (bound 40, 7.7 MEMORY stall). At L 768 the q cores are compute bound.
-  At L 4096 they need about 621 us of the 775: the k core or the DMA path is the bound there (below).
-- L >= 256 (verified 2026-11-28, HW): DDR / strided-shim bound on 3 columns (L 4096: 569.5-605.9 us against the
-  604 us DDR model; Q cores need ~240 us and KV cores ~170 us across 3 columns).
+- L <= 16: launch bound (13.1 us at L 1, equal to `bf16`).
+- L >= 256 (verified 2026-12-02, HW run): DDR / strided-shim bound across 3 columns with 50/50 Dual-AXI NoC balance
+  (L 4096: 536.9 us = 83.4 GB/s; L 16384: 2096.2 us = 85.5 GB/s for `10,944 B`/row strided mixed R/W; Q cores take
+  ~170 us and KV cores ~110 us across 3 columns at L 4096).
 
 ## 5. Tries that did not work (levers, Peano + asm, 2026-11-25/26)
 
 | Lever | Result |
 |---|---|
 | separate MX pass after rope (`row_to_mx`) | 1155 us at 4096: rejected |
-| fused conversion in rope (kept) | 47 bundles/head, 795-802 us |
 | rope before stage1 | 60 bundles: rejected |
-| pre-load chunks 1..3 before stage1 | 47 bundles: no gain |
-| convert in head h, push in head h+1 | compiler sinks the pushes back: 47 |
 | `#pragma clang loop unroll_count(2)` / 2-step lambda | Peano crash: G_EXTRACT_VECTOR_ELT <9 x s32> |
-| manual 2 heads a trip | 61.5 bundles/head, no zero-overhead loop: rejected |
-| hand asm q head loop (kept) | 775.6 us at 4096 (-2.5 %), L 1 no change |
-
-- Why the Peano q loop was slow: a push is a memory barrier for the scheduler; the tail rope -> vconv bf16 ->
-  fp32 -> mxint8 -> 4 x vst.push.576 is serial, nothing overlaps across heads.
-- HW rule (2026-11-26): in asm, a `vst.flush` 1 cycle after the last `vst.push.288` loses the data of that push.
-  Flush at last push + 4 works (`QN_FLUSHD`, default 4).
+| manual 2 heads a trip in C | 61.5 bundles/head, no zero-overhead loop: rejected |
+| S-slot `vst.conv.bf16.fp32` 1-2 cycles after `vmov.conv.mxint8.fp32` | converter hazard (`QN_HAZ = 1,2` keeps >= 3-cycle gap) |
 
 ## 6. Open items
 
-1. Readers of MX36 q: `attn_prefill_mxint8` reads it in prefill (the engine passes it, 2026-11-27). Decode:
-   `attn_fused_mxint8` reads bf16 q from qkv (it does its own norm + rope), so the decode chain does not use
-   this q (see ../../attn_fused/mxint8/NOTES.md §8).
-2. Speed at long L: the k core put loop or the DMA path; with the MX36 qkv input also the in-place decode
-   (907.7 vs 781.7 us at 4096). Next lever: move v rows to a q core.
-3. Mid L (16..64) is 3-8 % slower than bf16 (64@0: 28.3 vs 26.2 us). Not traced at mid L; the q core per row is
-   about the same as bf16 (§4), so the cause is likely the k core (MX puts) or the q DMA tail.
-4. `../bf16/host/qk_norm_rope_seq.hpp` still says "uC 2c" in its head comment. Not my folder.
+1. Readers of MX33 q: `attn_prefill_mxint8` reads it in prefill (chain test L 64 at pos 0: `cos 0.9999502`, `rel L2 9.98e-3`,
+   256.4 us cold run of both, PASS; verified 2026-12-02, HW run). Decode: `attn_fused_mxint8` reads K/V cache rows.
+2. Mid L (16..64) without `rope_per_chunk` is 0.7-1.6 us above `bf16`; with `rope_per_chunk` (`64@300m`: 23.6 vs 24.8 us)
+   `mxint8` is faster.
 
 ## 7. Known faults and limits
 
 - None open. Odd L hang fixed (TLAST, §2). `rerun` works (mixed runlist of 50 calls PASS).
 
-## 8. Engine change list (interface diff vs `../bf16`)
+## 8. Engine change list (interface diff vs `bf16`)
 
-| Item | bf16 twin | this op |
+| Item | `bf16` (`qk_norm_rope`) | `mxint8` (`qk_norm_rope_mxint8`) |
 |---|---|---|
 | app / kernel | `qk_norm_rope/qk_norm_rope` | `qk_norm_rope_mxint8/qk_norm_rope_mx` |
 | `metadata(L, kv_rows, pos, qkv, norm, rope, q, k, v, ...)` | same | same arguments, same order |
-| q out | `[L][Q_LEN]` bf16 (8192 B a row) | `[L][Q_LEN/32][36]` uint8 MX36 (`QM_ROW_BYTES` 4608) |
-| K / V cache row | 512 B bf16 | 264 B MXINT8 (`MX_ROW_BYTES`, 8 x [E][32 int8]) |
+| qkv in | `[L][9216]` bf16 (`18,432 B`/row) | `[L][2376]` word MX33 (`9,504 B`/row) |
+| q out | `[L][4096]` bf16 (`8,192 B`/row) | `[L][4224]` uint8 MX33 (`QM_ROW_BYTES = 4224`, `QM_ROW_WORDS = 1056`) |
+| K / V cache row | 512 B bf16 | 264 B MX33 (`MX_ROW_BYTES = 264`, `MX_ROW_WORDS = 66`, 8 x `[E][32 int8]`) |
 | K / V cache size | `KV_HEADS * kv_rows * 512` | `KV_HEADS * kv_rows * 264` |
-| pp buffer | `PP_LEN` 3 | `PP_LEN` 4 (`PP_IDX_QM` 3) |
-| new constants | - | `MX_UNIT_BYTES` 36, `QM_SLOTS` 2 |
-
-The K / V cache written here is the cache that `attn_fused_mxint8` reads (same 264-B row, same
-`(h * kv_rows + r) * 264` address). Checked on HW by the chain test of `attn_fused_mxint8` (`--chain`).
+| pp buffer | `PP_LEN` 3 | `PP_LEN` 3 |
 
 ## 9. How to build, test, trace; where the detail is
 
-- `make package`; `make test NPU_LOCK="flock /tmp/npu_hw.lock" ARGS="--cases 37@5,1024@2000"`.
-- `make trace` (L = `TRACE_L`): `build/trace/qk_norm_rope_mx/summary.txt`, `funcs.txt`.
+- `make all_packages`; `make all_tests` (`op.mk` acquires `/tmp/npu_hw.lock` internally).
+- `make trace DESIGN=mxint8` (L = `TRACE_L`): `build/qk_norm_rope_mxint8/trace/qk_norm_rope_mx/summary.txt`, `funcs.txt`.
 - Tests: 25 cases (L 1 .. 16384, pos up to 131000, rope offset +/-, M-RoPE) + a mixed runlist of 50 calls: all
-  PASS, bad q / k / v / out = 0. Quality vs fp: q cos 0.99996, q rel L2 8.7-9.1e-3, k rel 8.9e-3, v rel 8.6e-3.
+  PASS, `bad q 0 k 0 v 0 out 0`. Quality vs fp64: q cos 0.99996, q rel L2 8.5-9.0e-3, k rel 8.3-9.2e-3, v rel 0.00.

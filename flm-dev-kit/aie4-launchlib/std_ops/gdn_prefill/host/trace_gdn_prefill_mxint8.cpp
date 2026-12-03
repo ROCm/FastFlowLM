@@ -12,12 +12,25 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
+
 #include "aie_trace.hpp" // NPU_Visualization/design/targets/aie4/host
 #include "cpu_ref.hpp"
 #include "gdn_decode_seq.hpp"
 #include "gdn_prefill_mxint8_params.hpp"
 #include "gdn_prefill_mxint8_ref.hpp"
+struct _mx_hdr_guard {}
+#define namespace ; namespace
 #include "mxint8_ref.hpp"
+#undef namespace
 #include "qwen_model.hpp"
 
 #include <xrt/experimental/xrt_elf.h>
@@ -26,13 +39,6 @@
 #include <xrt/xrt_bo.h>
 #include <xrt/xrt_device.h>
 #include <xrt/xrt_kernel.h>
-
-#include <chrono>
-#include <cmath>
-#include <cstdio>
-#include <cstring>
-#include <random>
-#include <vector>
 
 int main(int argc, char **argv) {
   if (argc < 2) {
@@ -52,7 +58,7 @@ int main(int argc, char **argv) {
   std::vector<xrt::bo> bo; // in the argument order of the sequence: qkv, ab, ab_w, S, o
   constexpr int CV = gdn_prefill_mxint8_ref::CV, O_ROW = gdn_prefill_mxint8_ref::O_ROW;
   constexpr size_t ROWB = (size_t)gdn_prefill_mxint8::QKV_ROW_WORDS * 4;
-  constexpr size_t OB = (size_t)gdn_prefill_mxint8::O_ROW_WORDS * 4, HB = LIN_DV / 32 * 36; // MX36 o row, a head
+  constexpr size_t OB = (size_t)gdn_prefill_mxint8::O_ROW_WORDS * 4, HB = LIN_DV / 32 * 33; // MX33 o row, a head
   constexpr int Lc = (L + gdn_prefill_mxint8::CHUNK - 1) / gdn_prefill_mxint8::CHUNK * gdn_prefill_mxint8::CHUNK;
   for (size_t n : {(size_t)Lp * ROWB, (size_t)Lp * 2 * H * 2, (size_t)H * gdn_decode::ABW_WORDS * 4,
                    kStateFloats * 4, (size_t)Lc * OB})
@@ -116,8 +122,8 @@ int main(int argc, char **argv) {
   // the CPU model of the kernel, bit for bit; only the heads that ran (o row 0 written) are compared
   std::vector<float> o_ref((size_t)L * O_ROW), S_ref(S0);
   gdn_prefill_mxint8_ref::run(qbf.data(), ab, A.data(), dt.data(), L, L, S_ref.data(), o_ref.data());
-  std::vector<uint8_t> ob_ref((size_t)L * OB); // the model o rounded to MX36 (the HW conversion rule)
-  for (int t = 0; t < L; ++t) mxint8_ref::round_mx36(o_ref.data() + (size_t)t * O_ROW, O_ROW, ob_ref.data() + t * OB, nullptr);
+  std::vector<uint8_t> ob_ref((size_t)L * OB); // the model o rounded to MX33 (the HW conversion rule)
+  for (int t = 0; t < L; ++t) mxint8_ref::round_mx33(o_ref.data() + (size_t)t * O_ROW, O_ROW, ob_ref.data() + t * OB, nullptr);
   size_t odiff = 0, sdiff = 0, nan = 0;
   int heads = 0;
   for (int h = 0; h < H; ++h) {
@@ -132,7 +138,7 @@ int main(int argc, char **argv) {
       }
   }
   const bool ok = heads && !odiff && !sdiff && !nan;
-  std::printf("trace L %d: %d heads ran; bit-exact vs CPU model (o: MX36 bytes): o diff %zu S diff %zu NaN %zu  %s\n", L, heads, odiff,
+  std::printf("trace L %d: %d heads ran; bit-exact vs CPU model (o: MX33 bytes): o diff %zu S diff %zu NaN %zu  %s\n", L, heads, odiff,
               sdiff, nan, ok ? "PASS" : "FAIL");
   return ok ? 0 : 1;
 }

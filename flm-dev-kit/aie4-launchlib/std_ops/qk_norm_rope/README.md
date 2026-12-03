@@ -175,103 +175,81 @@ fail (the trace loses the frame of a runtime loop count) and `make trace` then e
 
 ---
 
-# qk_norm_rope_mxint8 — q / k RMSNorm + partial rope, q as MX36, k and v into an MXINT8 KV cache
+# qk_norm_rope_mxint8 — q / k RMSNorm + partial rope, q, k and v as MX33
 
-A copy of `../bf16` (prefill and decode, L is a run-time value). Same math, same floorplan, same rope
+A copy of `bf16` (prefill and decode, L is a run-time value). Same math, same floorplan, same rope
 modes (plain, rope offset, M-RoPE rows per chunk), same position independence (pos is in device memory).
-The difference: the K and V cache rows are MXINT8 (33-B blocks), q goes out as MX36 (36-B units), and the qkv
-input is MX36 (2026-11-27, plan step 9 "4c"), not bf16.
+All MX ports (`qkv` in, `q` out, `k` and `v` caches) use native 33-B `MX33` blocks (`[E8M0][32 int8]`).
 
-## qkv input (MX36)
+## qkv input (MX33)
 
-- qkv = `[L][ROW / 32][36 B]` uint8: the x36 output of `dqmm_mxint8` (no bf16 qkv in DDR any more).
-- A core DMAs its MX36 row into the tail of its bf16 slot and decodes it in place (`deq36`: an identity MX MMAC,
-  2 ebs8 pops a step). `stage()` sets the identity matrix once a launch; norm_rope does not change it.
+- qkv = `[L][ROW / 32][33 B]` uint8 (`QKV_ROW_WORDS = 2376` int32 words at `ROW = 9216`): the `MX33` output of `dqmm_mxint8`.
+- A core DMAs its MX33 row into the tail of its bf16 slot and decodes it in place (`deq33` / `qnr_deq33_asm`: an
+  identity MX MMAC, 2 x 132-B pops per 256-d head). `aie4_common::mx_load_identity(idm, 127)` stages the identity
+  matrix once at init before the launch loop; `norm_rope` does not change it.
 - The decode is exact (an int8 times a power of two fits bf16), so the outputs are the bf16-input outputs of the
   decoded qkv.
 
-## Cache format
+## Cache and q format (MX33)
 
-- A cache row (one head, one token) = HEAD_DIM / 32 blocks of 33 B: `[E uint8][32 int8]`.
-  HEAD_DIM 256: 8 blocks = `MX_ROW_BYTES` 264 B (`MX_ROW_WORDS` 66).
-- Row r of head h is at byte `(h * kv_rows + r) * 264` of the k (or v) cache. The rows are packed (no pad).
-- The quantizer is the hardware conversion `put_ms_v32mxint8_ebs32` (shared exponent of 32 values) on the
-  bf16 values (K after norm + rope, V as it comes). `common/mxint8_ref` models it bit for bit.
-- The engine must size the K / V cache at `KV_HEADS * kv_rows * 264` B (bf16: `* 512`).
+- A head (`HEAD_DIM = 256`) = `HEAD_DIM / 32 = 8` blocks of 33 B (`[E uint8][32 int8]`) = `MX_ROW_BYTES` 264 B (`MX_ROW_WORDS` 66).
+- K / V cache row r of head h is at byte `(h * kv_rows + r) * 264` (`KV_HEADS * kv_rows * 264` B per cache).
+- A q row (`Q_LEN = 4096`) = `Q_LEN / 32 = 128` blocks of 33 B = `QM_ROW_BYTES` 4224 B (`QM_ROW_WORDS` 1056; bf16: 8192 B).
+- q buffer: `[L][QM_ROW_BYTES]` uint8, rows packed. `common/mxint8_ref::pack33 / unpack33` model it bit for bit.
+- Both the q cores (`qn_heads_asm`, II = 24 cyc/head) and the k core (`qnr_put_mx33_asm` II = 2 cyc/block,
+  `qnr_v_deq33_put_asm` II = 12 cyc/head) emit exact 33-B MX33 blocks on their core output stream (`MS0`
+  `vmov.conv.mxint8.fp32 ms` / `put_ms_v32mxint8_ebs32`) with no L1 bounce buffer and no core MM2S.
+- Readers: `attn_prefill_mxint8` (prefill) and `attn_fused_mxint8` (decode KV cache).
 
-## q format (MX36)
+## Dataflow (3 columns, Dual-AXI Shim split + bank separation)
 
-- A q row = Q_LEN / 32 units of 36 B: `4 x [E uint8][8 int8]` (the AIE4 conv-store form of
-  `fifo_st_push_conv_v64mxint8_ebs32`). Q_LEN 4096: 128 units = `QM_ROW_BYTES` 4608 B (bf16: 8192 B).
-- q buffer: `[L][QM_ROW_BYTES]` uint8, rows packed. `common/mxint8_ref::pack36 / unpack36` model it bit for bit.
-- The value = the bf16 q after norm + rope, quantized with a shared exponent of 32 values.
-- Readers: `attn_prefill_mxint8` (prefill). The engine passes the q buffer from this op to it.
-
-## Dataflow (3 columns, as the bf16 op)
-
-- Rows 2..4 of a column: q cores. The rope step converts each head and pushes it into a qm double buffer
-  (2 slots, slot in the pp buffer); core MM2S -> mem tile -> `SHIM_S2MM_Q` (words). Row 5: the k core.
-- The k core has no MM2S. It sends its k and v rows as MXINT8 on its core output stream. A direct flow
-  `core stream -> SHIM_S2MM_KV` takes them to the shim. The shim BD writes words (Dtype word):
-  dims `{1, KV_HEADS, n, 66}`, strides `{0, kv_rows * 66, 66, 1}` (one BD for K and V heads when the step fits).
-- The kernel releases its k row slot (k_free = the k done lock) after the puts.
-- TLAST: the last block of a launch goes out with TLAST. Without it an odd row count leaves a partial
-  512-bit beat in the core, the S2MM BD does not end, and uC 0 hangs on the KV wait.
-- Single uC: all shim tokens go to the Controller32 of column 0. `rerun` works.
+- Rows 2..4 of a column: q cores (`qa[0..1]` in L1 banks 0/1, `w`/`idm` in bank 2, `ro` in bank 3). Each q row
+  streams out directly on `Core MS0 -> MT_S2MM_OUT[r] -> MT_MM2S_OUT -> SHIM_S2MM_Q` (AXI interface 1), with
+  `TLAST` on the last block of each row; the 18 MemTile buffers occupy disjoint 128-KiB hardware banks (`mt_step = 131264`).
+- Row 5: the k core (`ka` in bank 0, `w`/`idm` in bank 2, `ro` in bank 3). It sends its k and v rows as MX33 on
+  `Core MS0 -> SHIM_S2MM_KV` (AXI interface 0), asserting `TLAST` on the final block of the launch.
+- Shim channels split 50/50 across the two NoC AXI interfaces: AXI 0 carries `Q` read + `KV` write (`5,408 B`/row),
+  AXI 1 carries `KV` read + `Q` write (`5,536 B`/row).
+- Single uC: all shim tokens go to the Controller32 of column 0 (`BdBatch` sequence). `rerun` works.
 
 ## Sequence
 
 ```c++
 #include "qk_norm_rope_mxint8_seq.hpp"
-qk_norm_rope_mxint8::sequence(seq, L, kv_rows, pos, qkv, norm, rope, q, k, v, rope_per_chunk);
+qk_norm_rope_mx::sequence(seq, L, kv_rows, pos, qkv, norm, rope, q, k, v, rope_per_chunk);
 ```
-Buffers: see the head comment of `host/qk_norm_rope_mxint8_seq.hpp`. q is `[L][4608]` uint8 (MX36). k and v are
-`[KV_HEADS][kv_rows][264]` uint8. The rest is as `../bf16`.
+Buffers: see the head comment of `host/qk_norm_rope_mxint8_seq.hpp`. q is `[L][4224]` uint8 (MX33). k and v are
+`[KV_HEADS][kv_rows][264]` uint8 (MX33).
 
 ## Sizes
 
-`config.toml`: HEAD_DIM (a multiple of 32), Q_HEADS (<= 16), KV_HEADS, ROPE_DIM (64), EPS.
+`config.toml`: HEAD_DIM (a multiple of 128), Q_HEADS (<= 16), KV_HEADS, ROPE_DIM (64), EPS.
 L has no limit (passes of at most 3 * 4095 rows, as the bf16 op).
 
-## Measured (HW, 2026-11-25, same session, `make test`: 1 cold + 100 reruns, median of 5)
+## Measured (HW, 2026-12-02, `make all_tests`: 1 cold + 100 reruns, median of 5)
 
-| L | MX36 q us | old mx (bf16 q) us | bf16 op us | MX36 / bf16 |
-|---|---|---|---|---|
-| 1 | 13.3 | 13.3 | 13.0 | 1.02 |
-| 16 | 19.0 | 18.2 | 17.2 | 1.10 |
-| 64 | 28.9 | 28.2 | 25.8 | 1.12 |
-| 1024 | 213.0 | 212.6 | 222.0 | 0.96 |
-| 2048 | 411.5 | 409.1 | 431.3 | 0.95 |
-| 4096 | 795.2 | 809.2 | 838.5 | 0.95 |
-| 4097 | 804.6 | 810.9 | 830.8 | 0.97 |
-| 8192 | 1582.3 | 1591.1 | 1661.8 | 0.95 |
+| L | `qk_norm_rope_mxint8` (MX33) us | `qk_norm_rope` (bf16) us | MX33 / bf16 |
+|---:|---:|---:|---:|
+| 1 | 13.1 | 13.1 | 1.00 |
+| 16 | 18.4 | 17.5 | 1.05 |
+| 37 | 22.7 | 22.0 | 1.03 |
+| 64 | 27.5 | 25.9 | 1.06 |
+| 256 | 50.0 | 66.6 | 0.75 |
+| 1024 | 151.3 | 219.8 | 0.69 |
+| 2048 | 277.2 | 431.1 | 0.64 |
+| 4096 | 536.9 | 839.7 | 0.64 |
+| 8192 | 1055.3 | 1663.6 | 0.63 |
+| 12286 | 1591.3 | 2488.7 | 0.64 |
+| 16384 | 2096.2 | 3317.0 | 0.63 |
 
-2026-11-26, q head loop in hand asm (`kernel/asm/`): 1024 212.1, 2048 397.4, 4096 773.6-775.6, 4097 799.9,
-8192 1539.9, 16384 3170.7 us; L 1 13.3. The q core is no longer the bound: the k core (norm_rope + MX puts)
-or the DMA path is. DDR floor about 604 us at 4096. See NOTES §5. All cases bit-exact (bad q / k / v / out = 0). Quality vs fp: q cos 0.99996, q rel L2 8.9e-3,
-k rel 8.9e-3 (k cos 0.99996), v rel 8.6e-3.
-
-Decode (2026-11-25, same session as the bf16 op): L 1 13.3 us at pos 0 / 1000 / 5000 (bf16 13.2-13.3),
-L 8 15.2 (15.1), L 64 28.3 (26.2). L 1 is launch bound. Outputs bit-exact to commit 84386ce79 (hash of all 25 cases).
-
-MX36 qkv input (HW 2026-11-27, 1 cold + 100 reruns; 51 cases PASS, bit-exact):
-
-| L | MX36 qkv us | bf16 qkv us (above) | no-decode bound us |
-|---|---|---|---|
-| 1 | 13.4 | 13.3 | |
-| 64 | 30.2 | 28.3 | |
-| 4096 | 907.7 | 775.6 | 781.7 |
-| 8192 | 1807 | 1540 | |
-| 16384 | 3699 | 3171 | |
-
-The op is about 17 % slower at long L, but the engine saves the bf16 qkv write and read in DDR: attention layer
-L512 2.084 vs 2.076 ms, L2048 8.22 vs 8.25 ms (neutral, kept). Decode tuning: NOTES §2.
+All 25 cases + 50-call mixed rerun runlist PASS bit-exact (`bad q 0 k 0 v 0 out 0`). Quality vs fp64:
+q cos 0.99996, q rel L2 8.5-9.0e-3, k rel 8.3-9.2e-3 (k cos 0.99996), v rel 0.00.
 
 ## Build, test
 
 ```
-make package
-make test NPU_LOCK="flock /tmp/npu_hw.lock" ARGS="--cases 37@5,1024@2000"
+make all_packages
+make all_tests
 ```
 `--cases L@pos[:off|m]` (off: rope offset, m: M-RoPE rows), `--calls N`, `--runs R`, `--cols N`.
 `make trace`: one call at L = `TRACE_L` (768), the q cores of column 0 traced;

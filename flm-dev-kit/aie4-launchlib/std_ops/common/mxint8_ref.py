@@ -9,8 +9,7 @@ Run `python mxint8_ref.py` for the self test (HW golden hashes).
 
 Format. A block is 32 values: an E8M0 exponent E and 32 int8 mantissas m.
   value = m / 64 * 2^(E - 127)
-  33 B block (MMAC operand, DMA moves it as plain bytes): [E][m0 .. m31].
-  36 B unit (output of fifo_st_push_conv_v64mxint8_ebs32): 4 x [E][8 m].
+  33 B block (OCP MXINT8 block, MMAC & stream put_ms_v32mxint8_ebs32): [E][m0 .. m31].
 
 quantize (fp32 -> MXINT8, the HW conv rule):
   - Denormal inputs are zero (DAZ).
@@ -83,17 +82,17 @@ def pack33(m, E):
     return np.concatenate([np.asarray(E, np.uint8).reshape(-1, 1), m], 1)
 
 
-def pack36(m, E):
-    """(m, E) -> uint8 [nblocks, 36], the conv output unit 4 x [E][8 m]."""
-    m = np.asarray(m, np.int8).reshape(-1, 4, 8).view(np.uint8)
-    e = np.repeat(np.asarray(E, np.uint8).reshape(-1, 1, 1), 4, 1)
-    return np.concatenate([e, m], 2).reshape(-1, 36)
+def unpack33(u):
+    """uint8 [nblocks*33] -> (m int8 [nblocks, 32], E uint8 [nblocks])."""
+    u = np.asarray(u, np.uint8).reshape(-1, 33)
+    return u[:, 1:].reshape(-1, BLK).view(np.int8).copy(), u[:, 0].copy()
 
 
-def unpack36(u):
-    """uint8 [nblocks*36] -> (m int8 [nblocks, 32], E uint8 [nblocks])."""
-    u = np.asarray(u, np.uint8).reshape(-1, 4, 9)
-    return u[:, :, 1:].reshape(-1, BLK).view(np.int8), u[:, 0, 0].copy()
+def round_mx33(x):
+    """fp32 [..., K] -> (u uint8 [..., K/32*33], y fp32 [..., K])."""
+    m, E = quantize(x)
+    u = pack33(m, E).reshape(x.shape[:-1] + (x.shape[-1] // BLK * 33,))
+    return u, dequantize(m, E)
 
 
 def mx_matmul(Am, Ae, Bm, Be):

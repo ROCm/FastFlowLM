@@ -3,7 +3,7 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
-// Random qkv rows (MX36, mxint8_ref round_mx36; the CPU model takes the rounded values), norm weights and a static rope table; q, and k / v in the
+// Random qkv rows (MX33, mxint8_ref round_mx33; the CPU model takes the rounded values), norm weights and a static rope table; q, and k / v in the
 // cache rows of their positions, against a CPU reference. One sequence per
 // L serves every position (pos is a device-side parameter): each case is one
 // call alone (checked: q, k, v, and the cache rows around them untouched),
@@ -19,7 +19,7 @@
 // L@pos:off (rope_offset off in word 1 of the pos block: rope rows pos + off ..),
 // L@posm (a per-chunk M-RoPE table [L][ROPE_DIM], frequency j at position t / h / w
 // for j % 3 = 0 / 1 / 2). The shapes come from the op's config.
-// Bit-exact check: model_head does the fp32 / bf16 operations of the kernel in its order (q = the MX36 pack of
+// Bit-exact check: model_head does the fp32 / bf16 operations of the kernel in its order (q = the MX33 pack of
 // the quantize of the bf16 normed + roped q; K = the same quantize of k; V = the quantize of v). Each q and cache
 // byte must be equal. Quality: dequantized q (mxint8_ref::check, cos >= 0.999, rel L2 <= 3e-2), K and V against
 // a double reference;
@@ -129,7 +129,7 @@ int main(int argc, char **argv) {
     std::string key;     // its app
     uint64_t hash = 0;   // of the timed q / k / v
     xrt::bo param, qkv, q, k, v, table;
-    std::vector<uint16_t> qkv_bf;   // the MX36 qkv rows as bf16 (exact): the CPU model's input
+    std::vector<uint16_t> qkv_bf;   // the MX33 qkv rows as bf16 (exact): the CPU model's input
     std::vector<int> t, h, w;   // M-RoPE positions per row
   };
   std::vector<Case> cases;
@@ -200,10 +200,10 @@ int main(int argc, char **argv) {
       }
       c.table.sync(XCL_BO_SYNC_BO_TO_DEVICE);
     }
-    {   // qkv is MX36 (ROW is a multiple of 32: the rows round as one array)
+    {   // qkv is MX33 (ROW is a multiple of 32: the rows round as one array)
       std::vector<float> f((size_t)c.L * ROW), y(f.size());
       for (float &x : f) x = nd(gen);
-      mxint8_ref::round_mx36(f.data(), f.size(), c.qkv.map<uint8_t *>(), y.data());
+      mxint8_ref::round_mx33(f.data(), f.size(), c.qkv.map<uint8_t *>(), y.data());
       c.qkv_bf.resize(f.size());
       for (size_t i = 0; i < f.size(); ++i) c.qkv_bf[i] = to_bf16(y[i]);
     }
@@ -286,7 +286,7 @@ int main(int argc, char **argv) {
         }
       }
     }
-    // q: the MX36 pack of each bf16 row; the fp32 reference of the quality
+    // q: the MX33 pack of each bf16 row; the fp32 reference of the quality
     std::vector<uint8_t> qm_exp((size_t)c.L * QM_ROW_BYTES);
     std::vector<float> q_ref(q64.begin(), q64.end()), q_got(q64.size());
     {
@@ -296,7 +296,7 @@ int main(int argc, char **argv) {
       for (int t = 0; t < c.L; ++t) {
         for (int i = 0; i < Q_LEN; ++i) f[i] = from_bf16(q_exp[(size_t)t * Q_LEN + i]);
         mxint8_ref::quantize(f.data(), Q_LEN, m.data(), E.data());
-        mxint8_ref::pack36(m.data(), E.data(), Q_LEN, qm_exp.data() + (size_t)t * QM_ROW_BYTES);
+        mxint8_ref::pack33(m.data(), E.data(), Q_LEN, qm_exp.data() + (size_t)t * QM_ROW_BYTES);
       }
     }
     // check: q, K, V bit for bit, the cache rows around the written ones; the quality
@@ -313,7 +313,7 @@ int main(int argc, char **argv) {
         std::vector<int8_t> m(Q_LEN);
         std::vector<uint8_t> E(Q_LEN / 32);
         for (int t = 0; t < c.L; ++t) {
-          mxint8_ref::unpack36(q + (size_t)t * QM_ROW_BYTES, Q_LEN, m.data(), E.data());
+          mxint8_ref::unpack33(q + (size_t)t * QM_ROW_BYTES, Q_LEN, m.data(), E.data());
           mxint8_ref::dequantize(m.data(), E.data(), Q_LEN, q_got.data() + (size_t)t * Q_LEN);
         }
       }

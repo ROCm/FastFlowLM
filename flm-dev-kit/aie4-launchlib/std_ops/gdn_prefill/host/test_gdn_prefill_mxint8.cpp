@@ -3,14 +3,14 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
-// gdn_prefill_mxint8 is gdn_prefill with q, k, v in MXINT8 (the conv1d_mxint8 output, 33 B blocks) and o in MX36
-// ([L][H DV / 32][36]: E, then 4 x (E, 8 int8)). The kernel makes bf16 q, k, v from the blocks by the identity MX MMAC
-// (exact), runs the chunk math of gdn_prefill and converts o with the MX conversion of the output FIFO. Cases: L, LvV
+// gdn_prefill_mxint8 is gdn_prefill with q, k, v in MX33 (the conv1d_mxint8 output, 33 B blocks) and o in MX33
+// ([L][H DV / 32][33]: [E8M0][32 int8]). The kernel makes bf16 q, k, v from the blocks by the identity MX MMAC
+// (exact), runs the chunk math of gdn_prefill and converts o on the core output stream (put_ms_v32mxint8_ebs32). Cases: L, LvV
 // (L rows of which V are valid, word ABW_VALID of ab_w), LxN (N calls in one runlist on the same rows, S in place).
 //   1. the gate (mx tolerance, user 2026-11-25): against the fp32 recurrence (fp32 S) on the dequantized rows:
 //      o (MX, the valid rows) cos >= 0.999, rel L2 <= 3e-2; S cos >= 0.9999, rel L2 <= 1e-2; no NaN, no poison;
-//      the 4 E bytes of each 36 B unit are equal; o rows n .. ceil32(L) - 1 are zeros;
-//   2. info: against the CPU model of the kernel (gdn_prefill_mxint8_ref.hpp; its fp32 o rounded to MX36 by the
+//      o rows n .. ceil32(L) - 1 are zeros;
+//   2. info: against the CPU model of the kernel (gdn_prefill_mxint8_ref.hpp; its fp32 o rounded to MX33 by the
 //      reference rule): o bytes and S bits that differ;
 //   3. info: against gdn_prefill on the bf16 rows before the quantization: o (dequantized) and S, o by chunk of 32;
 //   4. time A/B (L and LvV): one runlist of 1 cold + N reruns (--calls, at most 20 above 2048 tokens) for each op,
@@ -20,22 +20,28 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "cpu_ref.hpp"
-#include "gdn_decode_seq.hpp"
-#include "gdn_prefill_mxint8_ref.hpp"
-#include "gdn_prefill_mxint8_seq.hpp"
-#include "gdn_prefill_seq.hpp"
-#include "mxint8_ref.hpp"
-#include "npu_utils/npu_utils.hpp"
-#include "qwen_model.hpp"
-
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <map>
 #include <random>
 #include <sstream>
+#include <vector>
+
+#include "cpu_ref.hpp"
+#include "gdn_decode_seq.hpp"
+#include "gdn_prefill_mxint8_ref.hpp"
+#include "gdn_prefill_mxint8_seq.hpp"
+#include "gdn_prefill_seq.hpp"
+struct _mx_hdr_guard {}
+#define namespace ; namespace
+#include "mxint8_ref.hpp"
+#undef namespace
+#include "npu_utils/npu_utils.hpp"
+#include "qwen_model.hpp"
 
 namespace {
 
@@ -44,13 +50,13 @@ namespace bfop = gdn_prefill;
 constexpr int H = mx::V_HEADS, QKH = mx::QK_HEADS, KD = LIN_DK, VD = LIN_DV, KVD = LIN_DK * LIN_DV;
 constexpr int CV = 2 * QKH * KD + H * VD;                  // values of a qkv row
 constexpr int OV = H * VD;                                 // values of an o row
-constexpr size_t MX_ROW_BYTES = (size_t)mx::QKV_ROW_WORDS * 4; // bytes of an MXINT8 qkv row (33 B blocks)
-constexpr size_t O_ROW_BYTES = (size_t)mx::O_ROW_WORDS * 4;    // bytes of an MX36 o row
+constexpr size_t MX_ROW_BYTES = (size_t)mx::QKV_ROW_WORDS * 4; // bytes of an MX33 qkv row (33 B blocks)
+constexpr size_t O_ROW_BYTES = (size_t)mx::O_ROW_WORDS * 4;    // bytes of an MX33 o row
 constexpr int BF_O_ROW = 2 * bfop::O_ROW_WORDS;            // bf16 of a gdn_prefill o row
 static_assert(mx::DK == LIN_DK && mx::DV == LIN_DV && 2 * bfop::QKV_ROW_WORDS == CV && bfop::V_HEADS == H &&
               bfop::QK_HEADS == QKH && BF_O_ROW == OV && bfop::T == mx::T);
-static_assert(MX_ROW_BYTES == (size_t)CV / 32 * 33, "the MXINT8 row is CV / 32 blocks of 33 B, no pad");
-static_assert(O_ROW_BYTES == (size_t)OV / 32 * 36, "the o row is OV / 32 MX36 units");
+static_assert(MX_ROW_BYTES == (size_t)CV / 32 * 33, "the MX33 qkv row is CV / 32 blocks of 33 B");
+static_assert(O_ROW_BYTES == (size_t)OV / 32 * 33, "the o row is OV / 32 MX33 blocks");
 static_assert(gdn_decode::V_HEADS == H && gdn_decode::D == mx::D, "ab_w comes from gdn_decode::pack_ab_w");
 constexpr size_t kStateFloats = (size_t)H * KVD;
 
@@ -95,14 +101,14 @@ void ref32(const uint16_t *qkv, const std::vector<float> &alpha, const std::vect
   }
 }
 
-/// MX36 o rows [0, rows) -> fp32 values.
+/// MX33 o rows [0, rows) -> fp32 values.
 std::vector<float> deq_o(const uint8_t *o, size_t rows) {
   std::vector<float> y(rows * OV);
 #pragma omp parallel for num_threads(16) schedule(static)
   for (size_t t = 0; t < rows; ++t) {
     std::vector<int8_t> m(OV);
     std::vector<uint8_t> E(OV / 32);
-    mxint8_ref::unpack36(o + t * O_ROW_BYTES, OV, m.data(), E.data());
+    mxint8_ref::unpack33(o + t * O_ROW_BYTES, OV, m.data(), E.data());
     mxint8_ref::dequantize(m.data(), E.data(), OV, y.data() + t * OV);
   }
   return y;
@@ -153,7 +159,7 @@ int main(int argc, char **argv) {
   }
   struct Case {
     int ci, L, Lp, Lc; // Lp: rows of the inputs (ceil T); Lc: rows of the MX o (ceil CHUNK)
-    xrt::bo qmx, qbf, ab, S, o, ob; // qmx: MXINT8 rows; qbf: bf16 rows; o: MX36 o; ob: bf16 o of gdn_prefill
+    xrt::bo qmx, qbf, ab, S, o, ob; // qmx: MX33 rows; qbf: bf16 rows; o: MX33 o; ob: bf16 o of gdn_prefill
     std::vector<float> S0;
     int V = 0, N = 1; // V: valid rows (0: all); N: calls in a chain
     xrt::bo abw_v;
@@ -255,13 +261,13 @@ int main(int argc, char **argv) {
       for (int k = 0; k < KD; ++k)
         for (int v = 0; v < VD; ++v) S[(size_t)h * KVD + k * VD + v] = c.S.map<float *>()[gdn_state_at(h, k, v)];
   };
-  // MX36 units of rows [0, rows): E bytes not equal, units all 0xff (poison)
+  // MX33 blocks of rows [0, rows): NaN E (255), blocks all 0xff (poison)
   auto units = [&](const uint8_t *o, size_t rows, size_t &e_bad, size_t &poison) {
     e_bad = poison = 0;
     for (size_t u = 0; u < rows * OV / 32; ++u) {
-      const uint8_t *p = o + u * 36;
-      e_bad += p[0] != p[9] || p[0] != p[18] || p[0] != p[27];
-      poison += std::all_of(p, p + 36, [](uint8_t b) { return b == 0xff; });
+      const uint8_t *p = o + u * 33;
+      e_bad += p[0] == mxint8_ref::NAN_E;
+      poison += std::all_of(p, p + 33, [](uint8_t b) { return b == 0xff; });
     }
   };
 
@@ -291,11 +297,11 @@ int main(int argc, char **argv) {
     std::vector<float> S32(c.S0), o32;
     for (int i = 0; i < c.N; ++i) ref32(c.qbf.map<uint16_t *>(), alpha, beta, A, dt, n, S32, o32);
     const std::string tag = std::format("gdn_prefill_mxint8 L {:>8}", name);
-    const bool go = mxint8_ref::check((tag + " o (MX36)").c_str(), o32.data(), y_mx.data(), (size_t)n * OV, true);
+    const bool go = mxint8_ref::check((tag + " o (MX33)").c_str(), o32.data(), y_mx.data(), (size_t)n * OV, true);
     const bool gs = mxint8_ref::check((tag + " S (fp32)").c_str(), S32.data(), S_mx.data(), kStateFloats, false);
     std::vector<float>().swap(o32);
     std::vector<float>().swap(S32);
-    // 2. info: the CPU model of the kernel, its o rounded to MX36
+    // 2. info: the CPU model of the kernel, its o rounded to MX33
     size_t obytes = 0, sdiff = 0;
     {
       std::vector<float> S_bd(c.S0), o_bd((size_t)c.L * OV);
@@ -305,7 +311,7 @@ int main(int argc, char **argv) {
 #pragma omp parallel for num_threads(16) schedule(static) reduction(+ : obytes)
       for (int t = 0; t < n; ++t) {
         std::vector<uint8_t> u(O_ROW_BYTES);
-        mxint8_ref::round_mx36(o_bd.data() + (size_t)t * OV, OV, u.data(), nullptr);
+        mxint8_ref::round_mx33(o_bd.data() + (size_t)t * OV, OV, u.data(), nullptr);
         for (size_t b = 0; b < O_ROW_BYTES; ++b) obytes += u[b] != o_mx[(size_t)t * O_ROW_BYTES + b];
       }
       for (size_t i = 0; i < kStateFloats; ++i) sdiff += std::memcmp(&S_mx[i], &S_bd[i], 4) != 0;
@@ -367,9 +373,9 @@ int main(int argc, char **argv) {
 
     const bool ok = go && gs && !bad && !e_bad && !poison && !nonzero && !poison2;
     fails += !ok;
-    std::printf("%s  E unequal %zu poison %zu/%zu  rows>n nonzero %zu  S NaN %zu  %s\n", tag.c_str(), e_bad, poison,
+    std::printf("%s  E NaN %zu poison %zu/%zu  rows>n nonzero %zu  S NaN %zu  %s\n", tag.c_str(), e_bad, poison,
                 poison2, nonzero, bad, ok ? "PASS" : "FAIL");
-    std::printf("         info vs CPU model (o -> MX36): o bytes off %zu of %zu  S bits off %zu of %zu\n", obytes,
+    std::printf("         info vs CPU model (o -> MX33): o bytes off %zu of %zu  S bits off %zu of %zu\n", obytes,
                 (size_t)n * O_ROW_BYTES, sdiff, kStateFloats);
     std::printf("         quality vs gdn_prefill(bf16 rows): o cos %.7f rel %.2e  S cos %.7f rel %.2e  o rel by chunk: "
                 "first %.2e mid %.2e last %.2e max %.2e (%d chunks)\n",

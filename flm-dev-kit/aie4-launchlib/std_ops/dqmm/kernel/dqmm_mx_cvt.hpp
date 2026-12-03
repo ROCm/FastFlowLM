@@ -1,4 +1,4 @@
-//===- dqmm_mx_cvt.hpp - dqmm_mxint8: the Q4_K -> MXINT8 W36 convert of a chunk (dqmm_mx and dqmm_mxs) -*- C++ -*-===//
+//===- dqmm_mx_cvt.hpp - dqmm_mxint8: Q4_K -> internal mxi_za W convert + GLU/MS0 asm decls -*- C++ -*-===//
 //
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
@@ -12,9 +12,8 @@
 
 constexpr float PICK_SCALE = 0x1p120f;
 
-// The GLU tail (kernel/asm/glu_asm.s, gen_glu_asm.py): h = bf16(bf16(silu(g)) u) per row, the row is [h36] (36 B).
-// The sigmoid: e = 2^(-|g| log2 e), r = 1 / (1 + e) by one Newton step from the guess 24/17 - 8/17 (1 + e).
-// tbl [4][32]: 24/17, 2.0, 1.0, -0.0. Rows: a multiple of 4, at least 12.
+// The GLU tail (kernel/asm/glu_asm.s, glus_asm.s): h = bf16(bf16(silu(g)) u) -> [rows][32 bf16] (64 B / row).
+// tbl [4][32]: 24/17, 2.0, 1.0, -0.0. Rows: a multiple of 4, at least 8.
 struct GluTbl {
   float v[4 * 32];
 };
@@ -25,11 +24,13 @@ constexpr GluTbl glu_tbl() {
   return t;
 }
 alignas(128) constexpr GluTbl GLU_TBL = glu_tbl();
-extern "C" void mx_glu(const float *acc, const float *tbl, int8_t *y, int rows);
-extern "C" void mx_glus(bf16 *y, const float *tbl, int rows);
-extern "C" void mx_plain(const float *acc, int8_t *y, int rows);
-extern "C" void mx_rows_asm(bf16 *y, int rows);
-
+extern "C" void mx_glu_bf16(const float *acc, const float *tbl, bf16 *h, int rows);
+extern "C" void mx_glus_bf16(const bf16 *gu, const float *tbl, bf16 *h, int rows);
+extern "C" void copy_n64(const void *src, void *dst, int n_vecs64);
+extern "C" void put_n64_ms(const void *src, int n_vecs64, int tlast);
+extern "C" void mx_pair_bf16_fp32_ms(const bf16 *p0, const float *p1, int rows, int tlast);
+extern "C" void mx_pair_bf16_ms(const bf16 *p0, const bf16 *p1, int rows, int tlast);
+extern "C" void mx_quad_bf16_ms(const bf16 *h0, const bf16 *h3, int panel_bytes, int rows, int tlast);
 
 extern "C" void mx_cvt(uint8 *W, const uint8 *qs, const bf16 *a2, const float *c2);
 // Scales a = bf16(S s), c' = fp32(c - 128 a) in the order of mx_cvt: block b = 2 s + h, a2 [b][rr][g] (zip 1),

@@ -40,12 +40,12 @@ op = "dqmm"
 tag = "mxint8"
 package = "dqmm_mxint8"
 [io]
-in  = { x = "mx36", w = "q4k" }          # operand = "fmt|fmt": all the formats the tag accepts
-out = { y = "mx36|bf16" }
+in  = { x = "mx33", w = "q4k" }          # operand = "fmt|fmt": all the formats the tag accepts
+out = { y = "mx33|bf16" }
 notes = "..."
 [[combo]]                                 # one for each (types, mode)
 name = "default"                          # unique in the tag
-types = { x = "mx36", w = "q4k", y = "mx36" }   # one io format for each operand, "-" = absent
+types = { x = "mx33", w = "q4k", y = "mx33" }   # one io format for each operand, "-" = absent
 mode = "y_bf16=0"                         # the run-time choice; "" when none
 program = "dqmm_mx dqmm_mxs"              # PROGRAMS that serve it
 api = "linear_metadata"                   # the host struct or call

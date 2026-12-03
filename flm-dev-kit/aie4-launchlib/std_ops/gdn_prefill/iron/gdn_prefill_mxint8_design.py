@@ -37,12 +37,12 @@ Per column:
          --mem MM2S r--> core r S2MM 0: 4 half-state slots (2 units)
   DDR qkv, ab, ab_w --shim MM2S 1, 2, 3--> mem S2MM 1, 4, 5 (2 slots each)
          --mem MM2S 5 (a q|k, v, ab block in turn)--> each core S2MM 1
-                          (2 input slots of IN_WORDS)
-  core r MM2S 0 --> for each unit: the o chunks (MX36), then S_SLOTS state slots
-                --> mem S2MM MT_S2MM_OUT[r] (2 slots)
+                          (IN_SLOTS input slots of IN_WORDS)
+  core 2u <-> core 2u+1 (cascade 2u+1->2u for rows 0..T-1; core 2u MM2S 0 -> core 2u+1 SS0 for rows T..CHUNK-1):
+         each core MS0 --> T full-head MX33 o rows (put_ms_v32mxint8_ebs32), then S_SLOTS state slots
+                       --> mem S2MM MT_S2MM_OUT[r] (2 slots)
   mem MM2S MT_MM2S_OUT --> the slots of the 4 cores in turn
-                           --> shim S2MM SHIM_S2MM_OUT (one channel for the output: it is
-                               1 GB/s at most; S2MM 1 stays free for the trace)
+                       --> shim S2MM SHIM_S2MM_OUT (AXI 1)
 
 The pre block: each launch sends one input block first. Its ab part is the A
 and dt_bias of each v head (PRE_STRIDE words for each head, from ab_w). Its
@@ -85,6 +85,7 @@ from aie.dialects.aie import (
     core,
     device,
     external_func,
+    flow,
     lock,
     mem,
     memtile_dma,
@@ -120,10 +121,10 @@ MT_SLOTS = 2   # mem tile slots for each ring
 # Core DMA channels
 CT_S2MM_S = 0
 CT_S2MM_IN = 1
-CT_MM2S_OUT = 0
+CT_MM2S_PEER = 0  # even core -> odd core SS0 (rows T..CHUNK-1 of o_lo)
 
 # Core lock ids of the locks that the kernel uses (it gets CORE_LOCK_BASE + id)
-LOCK_S_PROD, LOCK_S_CONS, LOCK_IN_PROD, LOCK_IN_CONS, LOCK_OUT_PROD, LOCK_OUT_CONS = range(6)
+LOCK_S_PROD, LOCK_S_CONS, LOCK_IN_PROD, LOCK_IN_CONS, LOCK_PEER_PROD, LOCK_PEER_CONS = range(6)
 
 
 def make_numbers(config):
@@ -157,28 +158,27 @@ def make_numbers(config):
     # State of a unit: [DK k][VC v] fp32, a low and a high half of DK / 2 k rows
     n.add("S_WORDS", n.DK * n.VC, "Words of the state of a unit.")
     n.add("S_HALF_WORDS", n.S_WORDS // 2, "Words of a half-state slot of a core.")
-    # qkv row in MXINT8 (the conv1d_mxint8 output): q [QK_HEADS][DK] | k [QK_HEADS][DK] | v [V_HEADS][DV] values as a
-    # flat list of blocks: 1 exponent byte, then MX_BLOCK int8 (OCP MXINT8, no pad). A head is DK / MX_BLOCK blocks.
-    n.add("MX_BLOCK", 32, "Values of an MXINT8 block.")
-    n.add("MX_BLOCK_BYTES", 33, "Bytes of an MXINT8 block: the exponent byte, then MX_BLOCK int8.")
-    n.add("MX_POP_BYTES", 4 * n.MX_BLOCK_BYTES, "Bytes of one load FIFO pop (4 blocks: 2 MMAC vecs of 64 values).")
+    # qkv row in MX33 (the conv1d_mxint8 output): q [QK_HEADS][DK] | k [QK_HEADS][DK] | v [V_HEADS][DV] values as a
+    # flat list of blocks: 1 exponent byte, then MX_BLOCK int8 (OCP MXINT8, 33 B a block). A head is DK / MX_BLOCK blocks.
+    n.add("MX_BLOCK", 32, "Values of an MX33 block.")
+    n.add("MX_BLOCK_BYTES", 33, "Bytes of an MX33 block: [E8M0][32 int8].")
+    n.add("MX_POP_BYTES", 4 * n.MX_BLOCK_BYTES, "Bytes of one MX33 load FIFO pop (4 blocks = 128 values = 132 B).")
     if n.DK % (4 * n.MX_BLOCK) or n.DV % (4 * n.MX_BLOCK) or (2 * n.QK_HEADS * n.DK + n.V_HEADS * n.DV) % 128:
         sys.exit(f"gdn_prefill_mxint8: DK {n.DK} and DV {n.DV} must be multiples of {4 * n.MX_BLOCK} (a FIFO pop)")
-    n.add("QH_BYTES", n.DK // n.MX_BLOCK * n.MX_BLOCK_BYTES, "Bytes of a q (or k) head of a token (MXINT8).")
-    n.add("VH_BYTES", n.DV // n.MX_BLOCK * n.MX_BLOCK_BYTES, "Bytes of a v head of a token (MXINT8).")
-    n.add("QKV_ROW_WORDS", (2 * n.QK_HEADS * n.QH_BYTES + n.V_HEADS * n.VH_BYTES) // 4, "Words of a qkv row (MXINT8).")
+    n.add("QH_BYTES", n.DK // n.MX_BLOCK * n.MX_BLOCK_BYTES, "Bytes of a q (or k) head of a token (MX33, 132 B).")
+    n.add("VH_BYTES", n.DV // n.MX_BLOCK * n.MX_BLOCK_BYTES, "Bytes of a v head of a token (MX33, 132 B).")
+    n.add("QKV_ROW_WORDS", (2 * n.QK_HEADS * n.QH_BYTES + n.V_HEADS * n.VH_BYTES) // 4, "Words of a qkv row (MX33).")
     n.add("QKV_K_OFF", n.QK_HEADS * n.QH_BYTES // 4, "Word of k in a qkv row.")
     n.add("QKV_V_OFF", 2 * n.QK_HEADS * n.QH_BYTES // 4, "Word of v in a qkv row.")
-    # o row in MX36 (the rms_gated_mxint8 input): V_HEADS DV / 32 units of 36 B, each [E][8 int8] x 4 (the same E)
-    n.add("MX36_BYTES", 36, "Bytes of an MX36 unit (32 values).")
-    n.add("O_ROW_WORDS", n.V_HEADS * n.DV // n.MX_BLOCK * n.MX36_BYTES // 4, "Words of an o row (MX36).")
-    n.add("O_UNIT_WORDS", n.VC // n.MX_BLOCK * n.MX36_BYTES // 4, "Words of the VC o values of a unit in a row (MX36).")
+    # o row in MX33 (the rms_gated_mxint8 input): V_HEADS DV / 32 blocks of 33 B ([E8M0][32 int8]), 33 words per 128-d head
+    n.add("OH_WORDS", n.DV // n.MX_BLOCK * n.MX_BLOCK_BYTES // 4, "Words of a 128-d v head in an o row (MX33, 33 words).")
+    n.add("O_ROW_WORDS", n.V_HEADS * n.OH_WORDS, "Words of an o row (MX33).")
     n.add("AB_ROW_WORDS", n.V_HEADS, "Words of an ab row: a [V_HEADS] | b [V_HEADS] bf16.")
-    # An input block of a round: q|k [T][q | k][QK_ROUND][DK], v [T][HEAD_STEP][DV] MXINT8, ab [T][2 V_HEADS] bf16
-    n.add("QK_TOK_BYTES", 2 * n.QK_ROUND * n.QH_BYTES, "Bytes of a q|k token of an input block (MXINT8).")
+    # An input block of a round: q|k [T][q | k][QK_ROUND][DK], v [T][HEAD_STEP][DV] MX33, ab [T][2 V_HEADS] bf16
+    n.add("QK_TOK_BYTES", 2 * n.QK_ROUND * n.QH_BYTES, "Bytes of a q|k token of an input block (MX33).")
     n.add("QK_K_OFF", n.QK_ROUND * n.QH_BYTES, "Byte of k in a q|k token of an input block.")
     n.add("QK_WORDS", n.T * n.QK_TOK_BYTES // 4, "Words of the q|k part of an input block.")
-    n.add("V_TOK_BYTES", n.HEAD_STEP * n.VH_BYTES, "Bytes of a v token of an input block (MXINT8).")
+    n.add("V_TOK_BYTES", n.HEAD_STEP * n.VH_BYTES, "Bytes of a v token of an input block (MX33).")
     n.add("V_WORDS", n.T * n.V_TOK_BYTES // 4, "Words of the v part of an input block.")
     n.add("AB_WORDS", n.T * n.V_HEADS, "Words of the ab part of an input block.")
     n.add("V_OFF", n.QK_WORDS, "Word of v in an input block.")
@@ -191,12 +191,18 @@ def make_numbers(config):
     n.add("ABW_WORDS", n.D + 16, "Words of an ab_w record.")
     n.add("PRE_STRIDE", n.ABW_WORDS - n.ABW_A, "Words of a head in the ab part of the pre block.")
     assert n.V_HEADS * n.PRE_STRIDE == n.AB_WORDS, "the A, dt_bias of all the heads fill one ab part"
-    # Output slot: CHUNK o rows of a unit (MX36), or a part of a unit state: slot j holds the state words
-    # [S_SLOT_STEP j, S_SLOT_STEP j + OUT_WORDS); the slots overlap (the same words twice: the order of the writes is free)
-    n.add("OUT_WORDS", n.CHUNK * n.O_UNIT_WORDS, "Words of an output slot.")
-    n.add("S_SLOTS", -(-(n.S_WORDS - n.OUT_WORDS) // n.OUT_WORDS) + 1, "Output slots of a unit state.")
-    n.add("S_SLOT_STEP", (n.S_WORDS - n.OUT_WORDS) // (n.S_SLOTS - 1) // 32 * 32, "Words from a state slot to the next.")
-    assert n.OUT_WORDS % 32 == 0 and (n.S_SLOTS - 1) * n.S_SLOT_STEP + n.OUT_WORDS == n.S_WORDS, "state slots cover the unit"
+    # Output slot on MS0: T full-head MX33 o rows (528 words = 33 x 64 B), or one 64-B-aligned overlapping slice of a
+    # unit state ([S_OUT_D3=2][S_OUT_D2=8] slices of OUT_WORDS covering all S_WORDS = 8192 words).
+    n.add("OUT_WORDS", n.T * n.OH_WORDS, "Words of an MS0 output slot (T full-head MX33 o rows = 528 words).")
+    n.add("S_OUT_D3", 2, "Outer dimension of state output slots (low half, high half).")
+    n.add("S_OUT_D2", 8, "Inner dimension of state output slots per half.")
+    n.add("S_SLOTS", n.S_OUT_D3 * n.S_OUT_D2, "Output slots of a unit state (16).")
+    n.add("S_OUT_S2", 512, "Word stride between consecutive state slots within a half (32 x 64 B).")
+    n.add("S_OUT_S3", n.S_WORDS - n.OUT_WORDS - (n.S_OUT_D2 - 1) * n.S_OUT_S2,
+          "Word stride between the two state half-groups (255 x 64 B = 4080 words).")
+    assert n.OUT_WORDS % 16 == 0 and n.S_OUT_S2 % 16 == 0 and n.S_OUT_S3 % 16 == 0
+    assert n.S_OUT_S2 <= n.OUT_WORDS and n.S_OUT_S3 <= (n.S_OUT_D2 - 1) * n.S_OUT_S2 + n.OUT_WORDS
+    assert (n.S_OUT_D3 - 1) * n.S_OUT_S3 + (n.S_OUT_D2 - 1) * n.S_OUT_S2 + n.OUT_WORDS == n.S_WORDS
     # The kernel is tuned for DK 128, DV 128, CHUNK 32 (the L1 budget and the MMAC tile fix these sizes).
     # The head counts (V_HEADS even, QK_HEADS = V_HEADS / GROUP) are general.
     if n.CHUNK != n.LANES or n.CHUNK != 2 * n.T:
@@ -217,8 +223,8 @@ def make_numbers(config):
     n.add("CK_VB", n.KB * n.MAT // 2, "Word of the v rows [CHUNK][VC] bf16 in the chunk buffer (after K^ | Q^ [KB][ROWS][LANES]).")
     n.add("TQ_WORDS", n.T * n.DK, "Words of the dequantized q|k rows of a block of a core: [T][q | k][DK] bf16.")
     n.add("IDM_WORDS", 2 * n.LANES * 2 * n.MX_BLOCK_BYTES // 4,
-          "Words of the identity of the MX MMAC: [64 n][2 blocks] MXINT8 (value 1 at n = k).")
-    n.add("CK_WORDS", n.KB * n.MAT // 2 + n.CHUNK * n.VC // 2, "Words of the chunk buffer.")
+          "Words of the identity of the MX MMAC: [64 n][2 blocks] MX33 (value 1 at n = k).")
+    n.add("CK_WORDS", n.KB * n.MAT // 2 + n.CHUNK * n.VC // 2 + 32, "Words of the chunk buffer (with 128 B ZOL tail pad).")
     # Scratch of a core (fp32 words): one lane a token
     for i, (name, doc) in enumerate((("A", "a"), ("B", "b"), ("DECAY", "the decay d"), ("BETA", "beta"),
                                      ("G", "G_i = d_0 .. d_i"), ("BG", "beta_i G_i"),
@@ -226,7 +232,7 @@ def make_numbers(config):
         n.add(f"SCR_{name}", i * n.LANES, f"Word of {doc} of the tokens in the scratch.")
     n.add("SCR_ONEHOT", 9 * n.LANES, "Word of the one-hot vecs [LANES][LANES] bf16 in the scratch.")
     n.add("SCR_IDM", n.SCR_ONEHOT + n.LANES * n.LANES // 2, "Word of the identity of the MX MMAC in the scratch.")
-    n.add("SCR_WORDS", n.SCR_IDM + n.IDM_WORDS, "Words of the scratch.")
+    n.add("SCR_WORDS", n.SCR_IDM + n.IDM_WORDS + 32, "Words of the scratch (with 128 B FIFO tail pad).")
     assert (n.SCR_ONEHOT * 4) % 128 == 0 and (n.SCR_WORDS * 4) % 128 == 0, "the vectors of the scratch are 128-byte aligned"
     n.add("Q_SCALE", float(bfloat16(1.0 / math.sqrt(n.DK))), "Scale of q: 1 / sqrt(DK) in bf16.")
     n.add("SCALE_MIN", 2.0 ** -64, "Smallest state scale before the kernel folds it into S.")
@@ -247,14 +253,13 @@ def make_numbers(config):
     # Ping-pong buffer of a core (int32)
     n.add("PP_IDX_S", 0, "Index in the ping-pong buffer: the slot of the next state unit.")
     n.add("PP_IDX_IN", 1, "Index in the ping-pong buffer: the slot of the next input block.")
-    n.add("PP_IDX_OUT", 2, "Index in the ping-pong buffer: the slot of the next output.")
-    n.add("PP_LEN", 3, "int32 in the ping-pong buffer of a core.")
-    # Shim DMA channels
-    n.add("SHIM_MM2S_S", 0, "Shim MM2S channel of the state.")
-    n.add("SHIM_MM2S_QK", 1, "Shim MM2S channel of q|k.")
-    n.add("SHIM_MM2S_V", 2, "Shim MM2S channel of v.")
-    n.add("SHIM_MM2S_AB", 3, "Shim MM2S channel of ab (and A, dt_bias).")
-    n.add("SHIM_S2MM_OUT", 0, "Shim S2MM channel of o and the state (the 4 cores of a column in turn).")
+    n.add("PP_LEN", 2, "int32 in the ping-pong buffer of a core.")
+    # Shim DMA channels: S and q|k read on AXI 0 (MM2S 0, 1); v, ab read and o/S write on AXI 1 (MM2S 2, 3, S2MM 1).
+    n.add("SHIM_MM2S_S", 0, "Shim MM2S channel of the state (AXI 0).")
+    n.add("SHIM_MM2S_QK", 1, "Shim MM2S channel of q|k (AXI 0).")
+    n.add("SHIM_MM2S_V", 2, "Shim MM2S channel of v (AXI 1).")
+    n.add("SHIM_MM2S_AB", 3, "Shim MM2S channel of ab (and A, dt_bias) (AXI 1).")
+    n.add("SHIM_S2MM_OUT", 1, "Shim S2MM channel of o and the state (AXI 1; the 4 cores of a column in turn).")
     # Shim BDs (the host sequence and the trace sequence use them). MM2S 0, 1 and S2MM 0 use BDs 0..15, MM2S 2, 3 and
     # S2MM 1 use BDs 16..31.
     n.add("SHIM_BD_S", 0, "Shim BD of the state, on MM2S SHIM_MM2S_S.")
@@ -264,8 +269,8 @@ def make_numbers(config):
     n.add("SHIM_BD_V_PRE", 31, "Shim BD of the filler v block, on MM2S SHIM_MM2S_V.")
     n.add("SHIM_BD_AB_PRE", 17, "Shim BD of A, dt_bias of the heads, on MM2S SHIM_MM2S_AB.")
     n.add("SHIM_BD_AB", 18, "Shim BD of a|b of the rounds, on MM2S SHIM_MM2S_AB.")
-    n.add("SHIM_BD_OUT", 2, "Shim BD of the o blocks of round 0 on S2MM SHIM_S2MM_OUT; its state is + 1, round j: + 2 j.")
-    assert n.SHIM_BD_OUT + 2 * n.NR_MAX <= n.SHIM_BD_QK_PRE, "the o and state BDs of all rounds fit in BDs 2 .. 13 (15 is the trace's)"
+    n.add("SHIM_BD_OUT", 19, "Shim BD of the o blocks of round 0 on S2MM SHIM_S2MM_OUT; its state is + 1, round j: + 2 j.")
+    assert n.SHIM_BD_OUT + 2 * n.NR_MAX <= n.SHIM_BD_V_PRE, "the o and state BDs of all rounds fit in BDs 19 .. 30"
     # make trace
     n.add("TRACE_L", int(os.environ.get("TRACE_L", 128)), "L of the traced call (host/trace_gdn_prefill_mxint8.cpp; env TRACE_L).")
     return n
@@ -298,11 +303,9 @@ def design(n, trace_size=0):
     def core_tile(ct, c, r, gdn_prefill_mxint8_core, zero_int32):
         """Core r of column c: L1 buffers, locks, the core body and its DMA."""
         tag = f"{c}_{r}"
-        # The low halves of a unit in bank 2, the high halves in bank 3
+        # The low halves of a unit in bank 2, the high halves in bank 3; o and state stream out on MS0 (no L1 out bounce)
         s = [buffer(ct, half_ty, name=f"gp_s{i}_{tag}", mem_bank=2 + i % 2) for i in range(n.S_HALF_SLOTS)]
         inb = [buffer(ct, in_ty, name=f"gp_in{i}_{tag}", mem_bank=0) for i in range(n.IN_SLOTS)]
-        # GROUP 1: the input block (2 q, k heads) and the stack fill bank 0; the out slots go to bank 1
-        out = [buffer(ct, out_ty, name=f"gp_out{i}_{tag}", mem_bank=1) for i in range(2)]
         scr = buffer(ct, scr_ty, name=f"gp_scr_{tag}", mem_bank=1)
         rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, r), mem_bank=0)
         pp = buffer(ct, pp_ty, name=f"gp_pp_{tag}", mem_bank=0)
@@ -315,8 +318,8 @@ def design(n, trace_size=0):
         s_cons = lock(ct, lock_id=LOCK_S_CONS, init=0)
         in_prod = lock(ct, lock_id=LOCK_IN_PROD, init=n.IN_SLOTS)
         in_cons = lock(ct, lock_id=LOCK_IN_CONS, init=0)
-        out_prod = lock(ct, lock_id=LOCK_OUT_PROD, init=2)
-        out_cons = lock(ct, lock_id=LOCK_OUT_CONS, init=0)
+        peer_prod = lock(ct, lock_id=LOCK_PEER_PROD, init=0)
+        peer_cons = lock(ct, lock_id=LOCK_PEER_CONS, init=0)
         rtp_lock = lock(ct, init=0, sym_name=core_name(n.RTP_LOCK_NAME, c, r))
 
         nr = n.COL_NR[c]
@@ -329,31 +332,35 @@ def design(n, trace_size=0):
             zero_int32(scr, pp)  # one time: the ping-pong words, the one-hot vecs, the MX identity
             for _ in range_(sys.maxsize):  # one iteration a launch
                 acquire(rtp_lock)
-                gdn_prefill_mxint8_core(*s, inb[0], inb[-1], out[0], out[1], pt[0], pt[1], ck, tq, scr, rtp, pp,
+                gdn_prefill_mxint8_core(*s, inb[0], inb[-1], pt[0], pt[1], ck, tq, scr, rtp, pp,
                                  constant(nr), constant(head0), constant(vcol),
                                  *[constant(CORE_LOCK_BASE + i) for i in
                                    (LOCK_S_PROD, LOCK_S_CONS, LOCK_IN_PROD, LOCK_IN_CONS,
-                                    LOCK_OUT_PROD, LOCK_OUT_CONS)])
+                                    LOCK_PEER_PROD, LOCK_PEER_CONS)])
 
         @mem(ct)
         def _(block):
-            dma_chains(block, [
+            peer_off = (n.CHUNK + (0 if (r % 2) else n.T)) * n.VC
+            chains = [
                 Chain(DMAChannelDir.S2MM, CT_S2MM_S, [Bd(b, s_prod, s_cons) for b in s]),
                 Chain(DMAChannelDir.S2MM, CT_S2MM_IN, [Bd(b, in_prod, in_cons) for b in inb]),
-                Chain(DMAChannelDir.MM2S, CT_MM2S_OUT, [Bd(b, out_cons, out_prod) for b in out]),
-            ])
+                Chain(DMAChannelDir.MM2S, CT_MM2S_PEER,
+                      [Bd(pt[0], peer_cons, peer_prod, offset=peer_off, length=n.T * n.VC)]),
+            ]
+            dma_chains(block, chains)
 
         return rtp_lock
 
     def mem_tile(mt, c):
-        """The mem tile of column c."""
+        """The mem tile of column c: 22 buffers placed across disjoint 128-KiB hardware banks."""
         cores = range(n.CORES)
         slots = range(MT_SLOTS)
-        sb = [[buffer(mt, s_ty, name=f"gp_mt_s{r}_{i}_{c}") for i in slots] for r in cores]
-        qk = [buffer(mt, qk_ty, name=f"gp_mt_qk{i}_{c}") for i in slots]
-        vb = [buffer(mt, v_ty, name=f"gp_mt_v{i}_{c}") for i in slots]
-        ab = [buffer(mt, ab_ty, name=f"gp_mt_ab{i}_{c}") for i in slots]
-        ob = [[buffer(mt, out_ty, name=f"gp_mt_o{r}_{i}_{c}") for i in slots] for r in cores]
+        mt_step = 131264  # 128 KiB + 192 B (coprime to 24 64-B banks; disjoint 128-KiB banks)
+        sb = [[buffer(mt, s_ty, name=f"gp_mt_s{r}_{i}_{c}", address=(2 * r + i) * mt_step) for i in slots] for r in cores]
+        qk = [buffer(mt, qk_ty, name=f"gp_mt_qk{i}_{c}", address=(8 + i) * mt_step) for i in slots]
+        vb = [buffer(mt, v_ty, name=f"gp_mt_v{i}_{c}", address=(10 + i) * mt_step) for i in slots]
+        ab = [buffer(mt, ab_ty, name=f"gp_mt_ab{i}_{c}", address=(12 + i) * mt_step) for i in slots]
+        ob = [[buffer(mt, out_ty, name=f"gp_mt_o{r}_{i}_{c}", address=(14 + 2 * r + i) * mt_step) for i in slots] for r in cores]
 
         def pair():
             return lock(mt, init=1), lock(mt, init=0)  # free, full
@@ -394,7 +401,7 @@ def design(n, trace_size=0):
     def _():
         gdn_prefill_mxint8_core = external_func(
             "gdn_prefill_mxint8_core",
-            inputs=[half_ty] * 2 + [in_ty, in_ty, out_ty, out_ty, pt_ty, pt_ty, ck_ty, tq_ty, scr_ty, rtp_ty, pp_ty]
+            inputs=[half_ty] * 2 + [in_ty, in_ty, pt_ty, pt_ty, ck_ty, tq_ty, scr_ty, rtp_ty, pp_ty]
             + [np.int32] * 9,
             link_with="gdn_prefill_mxint8.o")
         zero_int32 = external_func("gdn_prefill_mxint8_init", inputs=[scr_ty, pp_ty], link_with="gdn_prefill_mxint8.o")
@@ -429,7 +436,10 @@ def design(n, trace_size=0):
             for r in range(n.CORES):
                 dma_flow(mems[c], r, cores[c][r], CT_S2MM_S)
                 dma_flow(mems[c], MT_MM2S_BCAST, cores[c][r], CT_S2MM_IN)
-                dma_flow(cores[c][r], CT_MM2S_OUT, mems[c], MT_S2MM_OUT[r])
+                flow(cores[c][r], WireBundle.Core, 0, mems[c], WireBundle.DMA, MT_S2MM_OUT[r])
+            for r in (0, 2):
+                flow(cores[c][r], WireBundle.DMA, CT_MM2S_PEER, cores[c][r + 1], WireBundle.Core, 0)
+                flow(cores[c][r + 1], WireBundle.DMA, CT_MM2S_PEER, cores[c][r], WireBundle.Core, 0)
             dma_flow(mems[c], MT_MM2S_OUT, shims[c], n.SHIM_S2MM_OUT)
 
         if not trace_size:
@@ -485,10 +495,11 @@ def design(n, trace_size=0):
                 nd("ab", c, n.SHIM_BD_AB, ab, 0, [1, nr, Lp, n.AB_ROW_WORDS], [0, 0, ab_row_words, 1])
                 for j in range(nr):
                     bd, m = n.SHIM_BD_OUT + 2 * j, m0 + j
-                    nd("o", c, bd, o, m * n.CORES * n.O_UNIT_WORDS, [nchunk, n.CORES, n.CHUNK, n.O_UNIT_WORDS],
-                       [n.CHUNK * n.O_ROW_WORDS, n.O_UNIT_WORDS, n.O_ROW_WORDS, 1])
-                    nd("o", c, bd + 1, S, n.CORES * m * n.S_WORDS, [1, n.S_SLOTS, n.CORES, n.OUT_WORDS],
-                       [0, n.S_SLOT_STEP, n.S_WORDS, 1])
+                    nd("o", c, bd, o, m * n.HEAD_STEP * n.OH_WORDS, [nchunk, n.HEAD_STEP, n.CHUNK, n.OH_WORDS],
+                       [n.CHUNK * n.O_ROW_WORDS, n.OH_WORDS, n.O_ROW_WORDS, 1])
+                    nd("o", c, bd + 1, S, n.CORES * m * n.S_WORDS,
+                       [n.S_OUT_D3, n.S_OUT_D2, n.CORES, n.OUT_WORDS],
+                       [n.S_OUT_S3, n.S_OUT_S2, n.S_WORDS, 1])
             for c in range(n.COLS):
                 for r in range(n.CORES):
                     npu_rtp_write(core_name(n.RTP_BUF_NAME, c, r), n.RTP_IDX_L, L)

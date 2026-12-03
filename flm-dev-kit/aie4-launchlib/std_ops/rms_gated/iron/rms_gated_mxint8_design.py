@@ -1,5 +1,5 @@
 #
-# rms_gated/mxint8/iron/rms_gated_mxint8_design.py -- the gated norm with MXINT8 o, z and y on the 12 cores of npu3.
+# rms_gated/iron/rms_gated_mxint8_design.py -- the gated norm with MX33 x, z and y on the 12 cores of npu3.
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
@@ -12,23 +12,23 @@
                                                                      trace units of column 0 and a sequence of one
                                                                      call of TRACE_L rows (a copy of host/rms_gated_mxint8_seq.hpp)
 
-The config (default rms_gated/mxint8/config.toml) has the model numbers: HEAD, HEADS, EPS.
+The config (default rms_gated/config.toml) has the model numbers: HEAD, HEADS, EPS.
 
 For each head of each row: y = rmsnorm_HEAD(x) w silu(z), as rms_gated. x (o in the model), z and y are
-MX36: a row is HEADS * HEAD / 32 units of 36 B, 4 x [E8M0 E][8 int8] (the same E 4 times). w (ssm_norm) is
-bf16. The math is fp32 (kernel/rms_gated_mxint8.cc has the order of operations). A chunk is CHUNK_HEADS heads (CHUNK_LEN
+MX33: a row is HEADS * HEAD / 32 blocks of 33 B ([E8M0][32 int8]). w (ssm_norm) is bf16.
+The math is fp32 (kernel/rms_gated_mxint8.cc has the order of operations). A chunk is CHUNK_HEADS heads (CHUNK_LEN
 values, CHUNK_BYTES bytes); a row is CHUNKS_PER_ROW chunks. The chunks of all rows are in a line.
 
-COLS columns, CORES cores each. Per column (the dataflow of rms_gated; y goes out by the core DMA):
+COLS columns, CORES cores each. Per column (y streams directly out of Core MS0 -> MemTile S2MM):
 
-  DDR x    --shim MM2S 0--> mem S2MM 0: x chunks core by core
-  DDR z    --shim MM2S 1--> mem S2MM 1: z chunks core by core
-                            mem MM2S k        --> core k S2MM 0 (x chunk, z chunk, in turn)
-  DDR w    --shim MM2S 2--> core k S2MM 1, all cores of the column at once (a broadcast): HEAD bf16
-  core k L1 y (2 slots) --core MM2S 0--> mem S2MM 2+k --> mem MM2S CORES (cores in turn) --> shim S2MM 0
+  DDR x    --shim MM2S 0 (AXI 0)--> mem S2MM 0: x chunks core by core
+  DDR z    --shim MM2S 1 (AXI 0)--> mem S2MM 1: z chunks core by core
+                                    mem MM2S k --> core k S2MM 0 (x chunk, z chunk, in turn)
+  DDR w    --shim MM2S 2 (AXI 1)--> core k S2MM 1, all cores of the column at once (a broadcast): HEAD bf16
+  core k MS0 stream --> mem S2MM 2+k --> mem MM2S 9 (cores in turn) --> shim S2MM 1 (AXI 1)
 
-The kernel pushes y as MX36 into an L1 slot (the conv store fifo). Locks, pads, RTP and ping-pong are as
-rms_gated (PP: x, z and y).
+The kernel streams y as MX33 on MS0 (put_ms_v32mxint8_ebs32 / vmov.conv.mxint8.fp32 ms). Locks, pads, RTP and
+ping-pong are as rms_gated (PP: x and z).
 """
 
 import argparse
@@ -46,6 +46,7 @@ from aie.dialects.aie import (
     core,
     device,
     external_func,
+    flow,
     lock,
     mem,
     memtile_dma,
@@ -69,32 +70,34 @@ CONFIG = {
     "EPS": (float, "Epsilon of the norm."),
 }
 
-MAX_CHUNK_LEN = 2048  # most values in a chunk: L1 has x, z, y (2 slots MX), w, x and z as fp32, the identity
+MAX_CHUNK_LEN = 2048  # most values in a chunk: L1 has x, z (2 slots MX33), w, xb, zb, and the identity
 FIRST_ROW = 2         # array row of the first core
 SLOTS = 4             # mem tile slots for each core and stream
 
-# Core DMA channels
+# Core DMA channels (y streams directly out of Core MS0 -> MemTile S2MM)
 CT_S2MM_XZ, CT_S2MM_W = 0, 1
-CT_MM2S_Y = 0
 
 
 def make_numbers(config):
-    n = Numbers("rms_gated_mxint8", "rms_gated_mxint8/iron/rms_gated_mxint8_design.py")
+    n = Numbers("rms_gated_mxint8", "rms_gated/iron/rms_gated_mxint8_design.py")
+    if not hasattr(n, "PKG_NAME"):
+        n.add("PKG_NAME", "rms_gated_mxint8", "Package instance name under the images/ root.")
     n.load_config(config, CONFIG)
     if n.HEAD % 64 or not 64 <= n.HEAD <= MAX_CHUNK_LEN or n.HEADS < 1:
         sys.exit(f"rms_gated_mxint8: HEAD {n.HEAD} x HEADS {n.HEADS} is not supported: HEAD must be a multiple "
                  f"of 64 (2 MX blocks a dequant) and at most {MAX_CHUNK_LEN} (a chunk must fit in L1)")
-    # A chunk is a multiple of 128 values: 4 units = 144 B (one dequant load).
+    # A chunk is a multiple of 128 values: 4 blocks = 132 B (one 1D vlda.pop dequant load).
     heads = [h for h in range(1, n.HEADS + 1)
              if n.HEADS % h == 0 and h * n.HEAD <= MAX_CHUNK_LEN and h * n.HEAD % 128 == 0]
     if not heads:
         sys.exit(f"rms_gated_mxint8: HEAD {n.HEAD} x HEADS {n.HEADS}: no chunk of whole heads is a multiple of 128")
     chunk_heads = max(heads)
     chunk_len = chunk_heads * n.HEAD
+    chunk_bytes = chunk_len // 32 * 33
     n.add("CHUNK_HEADS", chunk_heads, "Heads in a chunk (the most that divide HEADS and fit in L1).")
     n.add("CHUNK_LEN", chunk_len, "Values in a chunk.")
-    n.add("CHUNK_BYTES", chunk_len // 32 * 36, "Bytes of an MX chunk (x, z, y): CHUNK_LEN / 32 units of 36 B.")
-    n.add("CHUNK_WORDS", chunk_len // 32 * 36 // 4, "32-bit words of an MX chunk.")
+    n.add("CHUNK_BYTES", chunk_bytes, "Bytes of an MX33 chunk (x, z, y): CHUNK_LEN / 32 blocks of 33 B.")
+    n.add("CHUNK_WORDS", chunk_bytes // 4, "32-bit words of an MX33 chunk.")
     n.add("CHUNKS_PER_ROW", n.HEADS // chunk_heads, "Chunks in a row.")
     n.add("ID_BYTES", 4224, "Bytes of the identity matrix of the MX dequant (32 rows of 132 B).")
     n.add("RTP_IDX_CHUNK_COUNT", 0, "Index in the RTP buffer: the chunks of the core in this launch (pad chunks too).")
@@ -102,56 +105,62 @@ def make_numbers(config):
     n.add("RTP_BUF_NAME", "rgm_rtp", "The RTP buffer of core (c, k) is <RTP_BUF_NAME>_<c>_<k>.")
     n.add("PP_IDX_X", 0, "Index in the ping-pong buffer: the slot of the next x.")
     n.add("PP_IDX_Z", 1, "Index in the ping-pong buffer: the slot of the next z.")
-    n.add("PP_IDX_Y", 2, "Index in the ping-pong buffer: the slot of the next y.")
-    n.add("PP_LEN", 3, "int32 in the ping-pong buffer of a core.")
+    n.add("PP_LEN", 2, "int32 in the ping-pong buffer of a core.")
     n.add("COLS", 3, "Columns of the design.")
     n.add("CORES", 4, "Cores in a column.")
     # make trace
     n.add("TRACE_L", 64, "L of the traced call (host/trace_rms_gated_mxint8.cpp).")
-    n.add("SHIM_MM2S_X", 0, "Shim MM2S channel of x.")
-    n.add("SHIM_MM2S_Z", 1, "Shim MM2S channel of z.")
-    n.add("SHIM_MM2S_W", 2, "Shim MM2S channel of w.")
-    n.add("SHIM_S2MM_Y", 0, "Shim S2MM channel of y.")
+    # Shim DMA: x, z read on AXI 0 (MM2S 0, 1); w and y use AXI 1 (MM2S 2, S2MM 1).
+    n.add("SHIM_MM2S_X", 0, "Shim MM2S channel of x (AXI 0).")
+    n.add("SHIM_MM2S_Z", 1, "Shim MM2S channel of z (AXI 0).")
+    n.add("SHIM_MM2S_W", 2, "Shim MM2S channel of w (AXI 1).")
+    n.add("SHIM_S2MM_Y", 1, "Shim S2MM channel of y (AXI 1).")
     # Shim BDs of a column: MM2S 0, 1 and S2MM 0 use BDs 0..15, MM2S 2, 3 and S2MM 1 use BDs 16..31 (AIE4 spec S0512)
     n.add("SHIM_BD_W", 16, "Shim BD of w (on SHIM_MM2S_W).")
     n.add("SHIM_BD_X", 1, "Shim BD of the x chunks (on SHIM_MM2S_X).")
     n.add("SHIM_BD_Z", 2, "Shim BD of the z chunks (on SHIM_MM2S_Z).")
-    n.add("SHIM_BD_Y", 3, "Shim BD of the y chunks (on SHIM_S2MM_Y).")
+    n.add("SHIM_BD_Y", 17, "Shim BD of the y chunks (on SHIM_S2MM_Y, bank 1).")
     n.add("SHIM_BD_X_PAD", 4, "Shim BD of the x pad chunks (on SHIM_MM2S_X).")
     n.add("SHIM_BD_Z_PAD", 5, "Shim BD of the z pad chunks (on SHIM_MM2S_Z).")
-    n.add("SHIM_BD_Y_PAD", 6, "Shim BD of the y of the pad chunks (on SHIM_S2MM_Y).")
+    n.add("SHIM_BD_Y_PAD", 18, "Shim BD of the y of the pad chunks (on SHIM_S2MM_Y, bank 1).")
     return n
 
 
 def design(n, trace_size=0):
-    mx_ty = vector(n.CHUNK_BYTES, np.int8)
+    mx_ty = vector(n.CHUNK_WORDS, np.int32)
     b_ty = vector(n.CHUNK_LEN, bfloat16)
     id_ty = vector(n.ID_BYTES, np.int8)
     w_ty = vector(n.HEAD, bfloat16)
     rtp_ty = vector(n.RTP_LEN, np.int32)
     pp_ty = vector(n.PP_LEN, np.int32)
 
-    MT_S2MM_X, MT_S2MM_Z, MT_S2MM_Y = 0, 1, 2  # y of core k on MT_S2MM_Y + k
-    MT_MM2S_XZ, MT_MM2S_Y = 0, n.CORES         # x and z to core k on MT_MM2S_XZ + k
+    MT_S2MM_X, MT_S2MM_Z = 0, 1
+    MT_S2MM_Y = (2, 3, 6, 7)                    # MS0 stream of core k on 512-bit North ports
+    MT_MM2S_XZ, MT_MM2S_Y = 0, 9               # MT_MM2S 9 connects directly to South 1 (SHIM_S2MM 1)
+    mx_stride = (n.CHUNK_BYTES + 128 + 127) & ~127  # 128-B aligned stride + 128-B FIFO read-ahead guard
 
     def core_tile(ct, c, k, chunk_fn, take_w, init_fn):
         """Core k of column c: L1 buffers, locks, the core body and its DMA."""
         tag = f"{c}_{k}"
-        x = [buffer(ct, mx_ty, name=f"rgm_x{i}_{tag}", mem_bank=2 * i) for i in range(2)]
-        z = [buffer(ct, mx_ty, name=f"rgm_z{i}_{tag}", mem_bank=2 * i + 1) for i in range(2)]
-        y = [buffer(ct, mx_ty, name=f"rgm_y{i}_{tag}", mem_bank=3 * i) for i in range(2)]
-        xb = buffer(ct, b_ty, name=f"rgm_xb_{tag}", mem_bank=1)
-        zb = buffer(ct, b_ty, name=f"rgm_zb_{tag}", mem_bank=2)
-        wb = buffer(ct, b_ty, name=f"rgm_wb_{tag}", mem_bank=3)
-        ident = buffer(ct, id_ty, name=f"rgm_id_{tag}", mem_bank=0)
-        w_in = buffer(ct, w_ty, name=f"rgm_w_in_{tag}", mem_bank=0)
-        rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, k))
-        pp = buffer(ct, pp_ty, name=f"rgm_pp_{tag}")
+        # Bank 0: stack [0..4096), x[0..1], ident, w_in, rtp, pp. Bank 1: xb. Bank 2: zb. Bank 3: wb, z[0..1].
+        b0 = 4096
+        x = [buffer(ct, mx_ty, name=f"rgm_x{i}_{tag}", address=b0 + i * mx_stride) for i in range(2)]
+        xb = buffer(ct, b_ty, name=f"rgm_xb_{tag}", address=32768)
+        zb = buffer(ct, b_ty, name=f"rgm_zb_{tag}", address=65536)
+        wb = buffer(ct, b_ty, name=f"rgm_wb_{tag}", address=98304)
+        z_base = 98304 + ((2 * n.CHUNK_LEN + 127) & ~127)
+        z = [buffer(ct, mx_ty, name=f"rgm_z{i}_{tag}", address=z_base + i * mx_stride) for i in range(2)]
+        id_base = b0 + 2 * mx_stride
+        ident = buffer(ct, id_ty, name=f"rgm_id_{tag}", address=id_base)
+        w_base = id_base + ((n.ID_BYTES + 127) & ~127)
+        w_in = buffer(ct, w_ty, name=f"rgm_w_in_{tag}", address=w_base)
+        rtp_base = w_base + ((2 * n.HEAD + 127) & ~127)
+        rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, k), address=rtp_base)
+        pp = buffer(ct, pp_ty, name=f"rgm_pp_{tag}", address=rtp_base + 128)
 
         x_prod, x_cons = lock(ct, init=2), lock(ct, init=0)
         z_prod, z_cons = lock(ct, init=2), lock(ct, init=0)
         w_prod, w_cons = lock(ct, init=1), lock(ct, init=0)
-        y_prod, y_cons = lock(ct, init=2), lock(ct, init=0)
 
         @core(ct, stack_size=4096)
         def _():
@@ -162,9 +171,7 @@ def design(n, trace_size=0):
                 for _ in range_(rtp[n.RTP_IDX_CHUNK_COUNT]):
                     acquire(x_cons)
                     acquire(z_cons)
-                    acquire(y_prod)
-                    chunk_fn(x[0], x[1], z[0], z[1], y[0], y[1], wb, xb, zb, pp)
-                    release(y_cons)
+                    chunk_fn(x[0], x[1], z[0], z[1], wb, xb, zb, pp)
                     release(z_prod)
                     release(x_prod)
                 release(w_prod)            # the w of the next launch can come
@@ -175,22 +182,24 @@ def design(n, trace_size=0):
                 Chain(DMAChannelDir.S2MM, CT_S2MM_XZ,
                       [bd for i in range(2) for bd in (Bd(x[i], x_prod, x_cons), Bd(z[i], z_prod, z_cons))]),
                 Chain(DMAChannelDir.S2MM, CT_S2MM_W, [Bd(w_in, w_prod, w_cons)]),
-                Chain(DMAChannelDir.MM2S, CT_MM2S_Y, [Bd(y[i], y_cons, y_prod) for i in range(2)]),
             ])
 
     def mem_tile(mt, c):
-        """The mem tile of column c: x, z and y each have SLOTS buffers of CORES MX chunks (bytes)."""
+        """The mem tile of column c: x, z and y each have SLOTS buffers of CORES MX33 chunks (words)."""
         cores = range(n.CORES)
-        mt_ty = vector(n.CORES * n.CHUNK_BYTES, np.int8)
-        x = [buffer(mt, mt_ty, name=f"rgm_mt_x{i}_{c}") for i in range(SLOTS)]
+        mt_ty = vector(n.CORES * n.CHUNK_WORDS, np.int32)
+        x = [buffer(mt, mt_ty, name=f"rgm_mt_x{i}_{c}",
+                    address=i * 131072 + i * 192) for i in range(SLOTS)]
         x_free, x_full = [lock(mt, init=SLOTS) for _ in cores], [lock(mt, init=0) for _ in cores]
-        z = [buffer(mt, mt_ty, name=f"rgm_mt_z{i}_{c}") for i in range(SLOTS)]
+        z = [buffer(mt, mt_ty, name=f"rgm_mt_z{i}_{c}",
+                    address=(SLOTS + i) * 131072 + (SLOTS + i) * 192) for i in range(SLOTS)]
         z_free, z_full = [lock(mt, init=SLOTS) for _ in cores], [lock(mt, init=0) for _ in cores]
-        y = [buffer(mt, mt_ty, name=f"rgm_mt_y{i}_{c}") for i in range(SLOTS)]
+        y = [buffer(mt, mt_ty, name=f"rgm_mt_y{i}_{c}",
+                    address=(2 * SLOTS + i) * 131072 + (2 * SLOTS + i) * 192) for i in range(SLOTS)]
         y_free, y_full = [lock(mt, init=SLOTS) for _ in cores], [lock(mt, init=0) for _ in cores]
 
         def chunk(b, k, acq, rel):
-            return Bd(b, acq[k], rel[k], offset=k * n.CHUNK_BYTES, length=n.CHUNK_BYTES)
+            return Bd(b, acq[k], rel[k], offset=k * n.CHUNK_WORDS, length=n.CHUNK_WORDS)
 
         chains = [
             Chain(DMAChannelDir.S2MM, MT_S2MM_X, [chunk(b, k, x_free, x_full) for b in x for k in cores]),
@@ -201,7 +210,7 @@ def design(n, trace_size=0):
             chains += [
                 Chain(DMAChannelDir.MM2S, MT_MM2S_XZ + k,
                       [bd for i in range(SLOTS) for bd in (chunk(x[i], k, x_full, x_free), chunk(z[i], k, z_full, z_free))]),
-                Chain(DMAChannelDir.S2MM, MT_S2MM_Y + k, [chunk(b, k, y_free, y_full) for b in y]),
+                Chain(DMAChannelDir.S2MM, MT_S2MM_Y[k], [chunk(b, k, y_free, y_full) for b in y]),
             ]
 
         @memtile_dma(mt)
@@ -210,7 +219,7 @@ def design(n, trace_size=0):
 
     @device(AIEDevice.npu3)
     def _():
-        chunk_fn = external_func("rms_gated_mxint8_chunk", inputs=[mx_ty] * 6 + [b_ty, b_ty, b_ty, pp_ty],
+        chunk_fn = external_func("rms_gated_mxint8_chunk", inputs=[mx_ty] * 4 + [b_ty, b_ty, b_ty, pp_ty],
                                  link_with="rms_gated_mxint8.o")
         take_w = external_func("rms_gated_mxint8_take_w", inputs=[w_ty, b_ty], link_with="rms_gated_mxint8.o")
         init_fn = external_func("rms_gated_mxint8_init", inputs=[pp_ty, np.int32, id_ty], link_with="rms_gated_mxint8.o")
@@ -241,7 +250,7 @@ def design(n, trace_size=0):
             for k in range(n.CORES):
                 dma_flow(mems[c], MT_MM2S_XZ + k, cores[c][k], CT_S2MM_XZ)
                 dma_flow(shims[c], n.SHIM_MM2S_W, cores[c][k], CT_S2MM_W)  # one source, CORES sinks
-                dma_flow(cores[c][k], CT_MM2S_Y, mems[c], MT_S2MM_Y + k)
+                flow(cores[c][k], WireBundle.Core, 0, mems[c], WireBundle.DMA, MT_S2MM_Y[k])
             dma_flow(mems[c], MT_MM2S_Y, shims[c], n.SHIM_S2MM_Y)
 
         if not trace_size:

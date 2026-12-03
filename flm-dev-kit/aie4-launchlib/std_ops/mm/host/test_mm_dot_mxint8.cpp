@@ -3,8 +3,8 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
-// Random x rows (row scales 1, 0.01, 3, 0) as MX36 rows (common/mxint8_ref round_mx36), W = 0.05 N(0, 1) bf16,
-// at odd offsets of one arena BO. The references use the values that the MX36 rows hold (exact in bf16).
+// Random x rows (row scales 1, 0.01, 3, 0) as MX33 rows (common/mxint8_ref round_mx33), W = 0.05 N(0, 1) bf16,
+// at odd offsets of one arena BO. The references use the values that the MX33 rows hold (exact in bf16).
 // Cases: each L of --L with act sigmoid, and L 64 with each act of --acts.
 // Pass: each out word has a zero low half, and its bf16 y is within 1 bf16 ulp of the double reference
 // act(sum x w), or within 1.2e-5 sum |x w| of it (cancellation in the dot). Info: words that differ from a model
@@ -169,12 +169,12 @@ int main(int argc, char **argv) {
     uint8_t *xq = c.arena.map<uint8_t *>() + c.x_at;
     uint16_t *w = a + c.w_at / 2;
     std::vector<uint16_t> xd(n);
-    uint16_t *x = xd.data(); // the values of the MX36 rows, as bf16 (exact)
+    uint16_t *x = xd.data(); // the values of the MX33 rows, as bf16 (exact)
     std::vector<float> row(K), y(K);
     static const float x_scale[] = {1.0f, 0.01f, 3.0f, 0.0f};
     for (int t = 0; t < c.L; ++t) {
       for (int i = 0; i < K; ++i) row[i] = x_scale[t % 4] * nd(gen);
-      mxint8_ref::round_mx36(row.data(), K, xq + (size_t)t * X_ROW_BYTES, y.data());
+      mxint8_ref::round_mx33(row.data(), K, xq + (size_t)t * X_ROW_BYTES, y.data());
       for (int i = 0; i < K; ++i) x[(size_t)t * K + i] = bf16(y[i]);
     }
     for (int i = 0; i < N * K; ++i) w[i] = bf16(0.05f * nd(gen));

@@ -1,11 +1,11 @@
-//===- attn_prefill_mx.cc - native MX33/MX36 prefill attention, 64 q rows a core -*- C++ -*-===//
+//===- attn_prefill_mx_s.cc - native MX33 prefill attention, 64 q rows a core -*- C++ -*-===//
 //
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
-// Single-phase on-chip MX prefill attention (no DDR dequant pass, no DDR V^T scratch).
+// Single-phase on-chip MX33 prefill attention (no DDR dequant pass, no DDR V^T scratch).
 // K and V stream directly as MX33 half-blocks (64 keys x 132 B = 8448 B) into L1 kv0 / kv1.
-// QK^T runs on the m64x64mxint8 MMAC (qk_mx64_half), softmax + transpose runs in registers (attn_exp_t),
+// QK^T runs on the m64x64mxint8 MMAC (qk_mx64), softmax + transpose runs in registers,
 // and PV transposes MX33 V on the fly via the 64x64 MX identity into m32x64bfloat16 MMACs (fv_pv64_m).
 //
 //===----------------------------------------------------------------------===//
@@ -26,7 +26,7 @@ void attn_exp(bf16 *Pb, const float *bias_f, float scale);
 void attn_tr(bf16 *Pb, const bf16 *one_hot32);
 void fv_pv64_m(const int8_t *v_half, const int8_t *eye_ih, const bf16 *P_blk, float *save_1k, int zero_init);
 void deq_mx_gate_asm(bf16 *o, const uint8_t *mx, const int8_t *eye);
-void quant_out_asm(bf16 *P);
+void put_out_mx33_asm(const bf16 *P);
 void attn_fin_asm(bf16 *g, const float *y, const float *l, int n);
 }
 
@@ -62,17 +62,31 @@ __attribute__((noinline, minsize)) void zero_tail_mx(int8_t *__restrict kv_half,
     aie::store_v(p + i, z);
 }
 
-/// Zero pad q rows valid_rows .. 63 across all 4 64-d steps in L1 q (18 int32 words per row-step).
-__attribute__((noinline, minsize)) void zero_pad_q(int8_t *__restrict q, int valid_rows) {
-  const aie::vector<int32, 8> z = aie::zeros<int32, 8>();
-  for (int s = 0; s < STEPS64; s++) {
-    int32_t *__restrict p = (int32_t *)q + s * (ROWS_Q * QM_PAIR_WORDS);
-    int i = valid_rows * QM_PAIR_WORDS;
-    const int end = ROWS_Q * QM_PAIR_WORDS;
-    for (; i & 7; i++)
-      p[i] = 0;
-    for (; i + 8 <= end; i += 8)
-      aie::store_v(p + i, z);
+/// Repack L1 MX33 Q from [half=0..1][row=0..63][132 B] into [step=0..3][row=0..63][66 B], zeroing rows >= valid_rows.
+__attribute__((noinline, minsize)) void repack_q_mx33(int32_t *__restrict qi, int32_t *__restrict tmp, int valid_rows) {
+  for (int h = 0; h < 2; h++) {
+    uint32_t *__restrict base = (uint32_t *)(qi + h * MX_HALF_WORDS);
+    const uint32_t *__restrict w = base;
+    uint32_t *__restrict d0 = (uint32_t *)tmp;
+    uint32_t *__restrict d1 = (uint32_t *)(tmp + QM_STEP_WORDS);
+#pragma clang loop unroll(disable)
+    for (int p = 0; p < ROWS_Q / 2; p++, w += 66, d0 += 33, d1 += 33) {
+      const uint32_t mask = (2 * p < valid_rows) ? 0xffffffffu : 0u;
+#pragma clang loop unroll(disable)
+      for (int k = 0; k < 16; k++) {
+        d0[k] = w[k] & mask;
+        d0[17 + k] = ((w[33 + k] >> 16) | (w[34 + k] << 16)) & mask;
+        d1[k] = ((w[16 + k] >> 16) | (w[17 + k] << 16)) & mask;
+        d1[17 + k] = w[50 + k] & mask;
+      }
+      d0[16] = ((w[16] & 0xffffu) | (w[33] << 16)) & mask;
+      d1[16] = ((w[32] >> 16) | (w[49] & 0xffff0000u)) & mask;
+    }
+    const int32_t *__restrict s = tmp;
+    int32_t *__restrict dst = (int32_t *)base;
+#pragma clang loop unroll(disable)
+    for (int i = 0; i < MX_HALF_WORDS; i += 32)
+      aie::store_v(dst + i, aie::load_v<32>(s + i));
   }
 }
 
@@ -201,7 +215,6 @@ __attribute__((noinline, unused)) void finalize_plain(bf16 *__restrict o, float 
   }
 }
 
-/// Stage the pre-built 64x64 MX identity in eye, then decode MX36 gate chunk at mx into bf16 at o in place.
 } // namespace
 
 extern "C" __attribute__((minsize)) void attn_prefill_mx_init(int32_t *eye_i32) {
@@ -266,8 +279,8 @@ extern "C" __attribute__((minsize)) void attn_prefill_mx_core(int32_t *qi, int32
       acquire_greater_equal(q, CORE_LOCK_Q_CONS, 1);
 
       const int valid_rows = kv_end <= t0 ? 0 : (kv_end - t0 < TOKENS ? (kv_end - t0) * GROUP : ROWS_Q);
-      if (valid_rows > 0 && valid_rows < ROWS_Q)
-        zero_pad_q(q, valid_rows);
+      if (valid_rows > 0)
+        repack_q_mx33(qi, Pi, valid_rows);
       const int last_tok = valid_rows == 0 ? -1 : ((t0 + TOKENS - 1 < kv_end) ? (t0 + TOKENS - 1) : (kv_end - 1));
 
       aie::store_v(l, aie::zeros<float, 32>());
@@ -378,10 +391,7 @@ extern "C" __attribute__((minsize)) void attn_prefill_mx_core(int32_t *qi, int32
         } else if (active_chunk) {
           finalize_plain(P, y, l, CHUNK_ROWS * chunk);
         }
-        if (active_chunk)
-          quant_out_asm(P);
-        release(P, CORE_LOCK_O_CONS, 1);
-        acquire_greater_equal(P, CORE_LOCK_O_DONE, 1);
+        put_out_mx33_asm(P);
       }
     }
   }

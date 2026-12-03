@@ -43,7 +43,7 @@ inline constexpr int ROWS = attn_prefill_mx_v::ROWS;
 inline constexpr int PASS = attn_prefill_mx_v::PASS;
 inline constexpr int MX_ROW_BYTES = attn_prefill_mx_v::MX_ROW_BYTES;
 inline constexpr int MX_ROW_WORDS = attn_prefill_mx_v::MX_ROW_WORDS;
-inline constexpr int QM_UNIT_WORDS = attn_prefill_mx_v::QM_UNIT_WORDS;
+inline constexpr int MX_POP_WORDS = attn_prefill_mx_v::MX_POP_WORDS;
 inline constexpr int QM_WORDS = attn_prefill_mx_v::QM_WORDS;
 inline constexpr int QM_CORE_WORDS = attn_prefill_mx_v::QM_CORE_WORDS;
 inline constexpr int HDR_WORDS = std::max(attn_prefill_mx_v::HDR_WORDS, attn_prefill_mx_s::HDR_WORDS);
@@ -150,7 +150,7 @@ inline void prefill_s(npu_utils::npu_sequence &seq, int L, int kv_rows, int gate
   namespace S = attn_prefill_mx_s;
   const Dtype i32{4};
   const uint32_t mx_head_words = (uint32_t)kv_rows * MX_ROW_WORDS, row_words = KV_HEADS * QM_WORDS;
-  [[maybe_unused]] const uint32_t gate_words = (uint32_t)gate_stride / 32 * QM_UNIT_WORDS;
+  [[maybe_unused]] const uint32_t gate_words = (uint32_t)(gate_stride / 128) * MX_POP_WORDS;
   const uint32_t step = group_stride(L) * TOKENS;
   const uint32_t per = class_rounds(L);
   const bool split = split_heads(L);
@@ -272,7 +272,7 @@ inline void prefill_v(npu_utils::npu_sequence &seq, int L, int cap, int kv_rows,
   const Dtype i32{4};
   const uint32_t mx_head_words = (uint32_t)kv_rows * MX_ROW_WORDS, row_words = KV_HEADS * QM_WORDS;
   const uint32_t cap_words = (uint32_t)cap * V::SBLOCK_WORDS, dump_at = (uint32_t)KV_HEADS * cap_words;
-  [[maybe_unused]] const uint32_t gate_words = (uint32_t)gate_stride / 32 * QM_UNIT_WORDS;
+  [[maybe_unused]] const uint32_t gate_words = (uint32_t)(gate_stride / 128) * MX_POP_WORDS;
   const uint32_t step = group_stride(L) * TOKENS;
   const uint32_t per = class_rounds(L);
   const bool split = split_heads(L);
@@ -299,7 +299,7 @@ inline void prefill_v(npu_utils::npu_sequence &seq, int L, int cap, int kv_rows,
         bp1.copy(ck, uint32_t(V::SHIM_BD_V_IN + h), i32, v, h * mx_head_words + c * V::MX_BLOCK_WORDS,
                  {2, 1, 2 * BLK, V::MX_POP_WORDS}, {COLS * V::MX_BLOCK_WORDS, 0, V::MX_POP_WORDS, 1}, false, false);
         bp1.copy(co, uint32_t(V::SHIM_BD_VT_OUT + h), i32, scratch, h * cap_words + c * V::SBLOCK_WORDS,
-                 {2, 1, V::SBLOCK_WORDS / 1024, 1024}, {COLS * V::SBLOCK_WORDS, 0, 1024, 1}, false, false);
+                 {2, 1, 16, V::SBLOCK_WORDS / 16}, {COLS * V::SBLOCK_WORDS, 0, V::SBLOCK_WORDS / 16, 1}, false, false);
       }
     }
     bp1.emit();
@@ -560,7 +560,7 @@ inline void prefill_v(npu_utils::npu_sequence &seq, int L, int cap, int kv_rows,
 
 inline void prefill(npu_utils::npu_sequence &seq, int L, int cap, int kv_rows, int gate_stride, Bind hdr, Bind q,
                     Bind gate, Bind k, Bind v, Bind scratch, Bind out) {
-  if (L < 1 || cap < ROWS || cap % ROWS || cap * BLK > kv_rows || (HAS_GATE && gate_stride % 32))
+  if (L < 1 || cap < ROWS || cap % ROWS || cap * BLK > kv_rows || (HAS_GATE && gate_stride % 128))
     throw std::invalid_argument(std::format("attn_prefill_mx: L {}, capacity {} blocks (a multiple of {}), kv_rows {}, "
                                             "gate_stride {}", L, cap, ROWS, kv_rows, gate_stride));
   if (use_short(L))

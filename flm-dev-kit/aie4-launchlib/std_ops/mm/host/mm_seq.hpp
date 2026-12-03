@@ -38,6 +38,8 @@
 #include "mm_h6_params.hpp"
 #include "mm_params.hpp"
 #include "mm_glu_params.hpp"
+#include "mm_w_params.hpp"
+#include "mm_glu_w_params.hpp"
 #include "mm_k_params.hpp"
 #include "mm_glu_k_params.hpp"
 
@@ -63,12 +65,13 @@ using npu_utils::dma_dir;
 /// The codes come from the params header (iron/mm_design.py takes them from common/act_codes.py, as mvm does).
 enum class Act : int { none = mm_img::ACT_NONE, gelu = mm_img::ACT_GELU, silu = mm_img::ACT_SILU };
 #define MM_SAME_ACT(P) static_assert(P::ACT_NONE == mm_img::ACT_NONE && P::ACT_GELU == mm_img::ACT_GELU && P::ACT_SILU == mm_img::ACT_SILU)
-MM_SAME_ACT(mm_t8); MM_SAME_ACT(mm_h6); MM_SAME_ACT(mm_glu);
+MM_SAME_ACT(mm_t8); MM_SAME_ACT(mm_h6); MM_SAME_ACT(mm_glu); MM_SAME_ACT(mm_w); MM_SAME_ACT(mm_glu_w);
 #undef MM_SAME_ACT
 // every resident image holds the same largest K, so k_streamed() is the same for the plain and the GLU op
-static_assert(mm_t8::STEPS_MAX == mm_img::STEPS_MAX && mm_h6::STEPS_MAX == mm_img::STEPS_MAX && mm_glu::STEPS_MAX == mm_img::STEPS_MAX);
+static_assert(mm_t8::STEPS_MAX == mm_img::STEPS_MAX && mm_h6::STEPS_MAX == mm_img::STEPS_MAX && mm_glu::STEPS_MAX == mm_img::STEPS_MAX &&
+              mm_w::STEPS_MAX == mm_img::STEPS_MAX && mm_glu_w::STEPS_MAX == mm_img::STEPS_MAX);
 
-/// A split of an image: the passes (L tiles a core does against one W piece) and the parts (W pieces of a panel: 1 or 2). The y group of a
+/// A split of an image: the passes (L tiles a core does against one W piece) and the parts (W pieces of a panel: 1, 2 or 3). The y group of a
 /// call is at most `group_max`; the cost model has its numbers for each group (index (group - 4) / 2: 4, 6, 8).
 struct Split {
   const char *name;
@@ -78,7 +81,7 @@ struct Split {
 /// An image: the numbers of its params header as one record.
 struct Image {
   int rows, group_max, tokens, k_cap; // k_cap: the largest K of the image (X_K of the config): (STEPS_MAX - 1) x K_INNER
-  int glu, n_out, y_tile_words;       // GLU image (y half as wide), y columns of a panel (64, GLU: 32), int32 of a y tile
+  int glu, w_bcast, n_out, y_tile_words;
   int passes_max, y_words_max;        // above 1: the pass dimensions of the replay and y BDs; y buffer 1 starts at y_words_max
   int split_count;
   Split splits[3];
@@ -94,13 +97,13 @@ struct Image {
   }
 #define MM_IMAGE(P)                                                                                                        \
   Image {                                                                                                                  \
-    P::ROWS, P::GROUP_MAX, P::TOKENS, (P::STEPS_MAX - 1) * P::K_INNER, P::GLU, P::N_OUT, P::Y_TILE_WORDS, P::PASSES_MAX,   \
-        P::Y_WORDS_MAX, P::SPLIT_COUNT,                                                                                    \
+    P::ROWS, P::GROUP_MAX, P::TOKENS, (P::STEPS_MAX - 1) * P::K_INNER, P::GLU, P::W_BCAST, P::N_OUT, P::Y_TILE_WORDS,      \
+        P::PASSES_MAX, P::Y_WORDS_MAX, P::SPLIT_COUNT,                                                                     \
         {MM_SPLIT(P, 0), MM_SPLIT(P, 1), MM_SPLIT(P, 2)}, P::PROGRAM, P::RTP_BUF_NAME, P::GO_LOCK_NAME, P::MT_WFREE_NAME,  \
         P::MT_WREADY_NAME, P::MT_YFREE_NAME, P::MT_YFULL_NAME                                                              \
   }
-// The images of the product (iron/mm_design.py PROGRAMS), in the order of a tie of plan().
-inline const Image kImages[] = {MM_IMAGE(mm_t8), MM_IMAGE(mm_h6), MM_IMAGE(mm_img), MM_IMAGE(mm_glu)};
+// The images of the product (iron/mm_design.py PROGRAMS), in the order of a tie of plan(). Indices 0..3 stay fixed for force tests.
+inline const Image kImages[] = {MM_IMAGE(mm_t8), MM_IMAGE(mm_h6), MM_IMAGE(mm_img), MM_IMAGE(mm_glu), MM_IMAGE(mm_w), MM_IMAGE(mm_glu_w)};
 #undef MM_IMAGE
 #undef MM_SPLIT
 
@@ -112,10 +115,14 @@ inline constexpr int COLS = mm_img::COLS, STEP_WORDS = mm_img::STEP_WORDS, N_TIL
                      SHIM_MM2S_X = mm_img::SHIM_MM2S_X, SHIM_MM2S_WA = mm_img::SHIM_MM2S_WA, SHIM_MM2S_WB = mm_img::SHIM_MM2S_WB,
                      SHIM_S2MM_OUT = mm_img::SHIM_S2MM_OUT, SHIM_BD_X = mm_img::SHIM_BD_X, SHIM_BD_HEAD = mm_img::SHIM_BD_HEAD,
                      SHIM_BD_WA = mm_img::SHIM_BD_WA, SHIM_BD_WB = mm_img::SHIM_BD_WB, SHIM_BD_OUT = mm_img::SHIM_BD_OUT,
-                     MT_S2MM_X = mm_img::MT_S2MM_X, MT_S2MM_WA = mm_img::MT_S2MM_WA, MT_S2MM_WB = mm_img::MT_S2MM_WB,
-                     MT_MM2S_X0 = mm_img::MT_MM2S_X0, MT_MM2S_W = mm_img::MT_MM2S_W, MT_MM2S_Y = mm_img::MT_MM2S_Y,
+                     MT_S2MM_X = mm_img::MT_S2MM_X, MT_S2MM_WA = mm_img::MT_S2MM_WA, MT_S2MM_W1 = mm_img::MT_S2MM_W1,
+                     MT_S2MM_WB = mm_img::MT_S2MM_WB, MT_MM2S_W = mm_img::MT_MM2S_W, MT_MM2S_Y = mm_img::MT_MM2S_Y,
                      MT_S2MM_Y0 = mm_img::MT_S2MM_Y0, RTP_TILES_BITS = mm_img::RTP_TILES_BITS, W_BUFS_MIN = mm_img::W_BUFS_MIN,
-                     W_BUFS_MAX = mm_img::W_BUFS_MAX, Y_BUFS_MAX = mm_img::Y_BUFS_MAX, GROUP_MIN = mm_img::GROUP_MIN;
+                     W_BUFS_MAX = mm_img::W_BUFS_MAX, Y_BUFS_MAX = mm_img::Y_BUFS_MAX, POOL_MAX = mm_img::POOL_MAX,
+                     MT_WFREE_ID0 = mm_img::MT_WFREE_ID0, MT_WREADY_ID0 = mm_img::MT_WREADY_ID0, GROUP_MIN = mm_img::GROUP_MIN,
+                     MT_YFREE_ID0 = 12, MT_YFULL_ID0 = 14, W_LOCKS_BCAST = 6;
+inline constexpr int MT_S2MM_W_BCAST[3] = {MT_S2MM_WA, MT_S2MM_W1, MT_S2MM_WB};
+inline constexpr int MT_MM2S_X[4] = {mm_img::MT_MM2S_X[0], mm_img::MT_MM2S_X[1], mm_img::MT_MM2S_X[2], mm_img::MT_MM2S_X[3]};
 inline constexpr uint32_t MT_WORDS = mm_img::MT_BYTES / 4;
 inline constexpr int MEM_ROW = 1;
 inline constexpr uint32_t kSpreadRows = 32, kSpreadTurns = 16; // a segment with fewer rows spreads the copies of its y rows
@@ -157,7 +164,24 @@ constexpr uint32_t mt_s2mm_ctrl(int ch) { return ch < 4 ? 0x9E00u + 8u * ch : 0x
 constexpr uint32_t mt_mm2s_ctrl(int ch) { return ch < 5 ? 0x9E60u + 8u * ch : 0x49E60u + 8u * (ch - 5); }
 /// Word 1 of a BD: acquire "greater or equal n" (7 bits, -n) and the length (words).
 constexpr uint32_t bd_w1(uint32_t acquire, uint32_t words) { return ((uint32_t)(-(int)acquire) & 0x7fu) << 25 | words; }
-inline constexpr uint32_t kLocalBase = 0x800000; // word 0 of a BD of the first buffer of the mem tile (the x block)
+/// Word 2 of a BD: Lock_Acq_ID [29:20], Lock_Rel_Value [17:11], Lock_Rel_ID [10:1], Lock_Acq_Enable [0].
+constexpr uint32_t bd_w2(bool acq, uint32_t acq_id, uint32_t rel_val, uint32_t rel_id) {
+  return (acq ? (acq_id & 0x3ffu) << 20 | 1u : 0u) | ((rel_val & 0x7fu) << 11) | (rel_val ? (rel_id & 0x3ffu) << 1 : 0u);
+}
+inline constexpr uint32_t kLocalBase = 0x800000, kMtLockBase = 448;
+/// Word-0 base of `dst_col`'s mem tile as seen from `src_col`'s mem tile DMA (Spec Table 6-7, 32-bit word address).
+constexpr uint32_t mt_base(int src_col, int dst_col) { return kLocalBase + (uint32_t)((dst_col - src_col) * 0x0C0000); }
+/// Which mem tile column `c` reads on sub-segment `u` (0 .. pool - 1).
+/// For pool == 2, [MT 0, MT 1, MT 2] load [seg+0, seg+1, seg+0] so every read is 0 or +-1 hop (64 B/cyc; +-2 hop is 47 B/cyc).
+constexpr int mt_col(int c, int u, int pool) {
+  return pool == 1 ? c : pool == 2 ? (c == 1 ? 1 - u : (u == 0 ? c : 1)) : (c + u) % 3;
+}
+constexpr int seg_off_of(int c, int u, int pool) {
+  return pool == 1 ? 0 : pool == 2 ? (c == 1 ? 1 - u : u) : (c + u) % 3;
+}
+constexpr int load_seg_off(int c, int pool) {
+  return pool == 1 ? 0 : pool == 2 ? (c == 1 ? 1 : 0) : c;
+}
 
 /// One op of a column's mem tile: mask 0 = write the word, else mask write; mask kLockFree / kLockReady: set the value of the
 /// lock `free` / `ready` of W buffer `offset`, kLockYFree / kLockYFull: of y group buffer `offset` (by name).
@@ -166,130 +190,286 @@ struct Wr {
 };
 inline constexpr uint32_t kLockFree = 0xF0000001u, kLockReady = 0xF0000002u, kLockYFree = 0xF0000003u, kLockYFull = 0xF0000004u;
 
-/// The mem tile of a call: [y group buffers | x block | W buffers] (int32 offsets in the buffer). y buffer 0 is at 0, y buffer 1 at
-/// Y_WORDS_MAX (static bases); x follows the last y buffer of the call, the W buffers (steps_a steps each) follow the x block.
+/// The mem tile of a call: [y group buffers | x block (+ core bank-skew pad) | W buffers] (int32 offsets in the buffer).
 struct Arena {
-  uint32_t steps_a, steps_b, pitch, seg, y_words, x_at, w_words;
-  uint32_t w_at(int j) const { return x_at + seg * pitch + (uint32_t)j * w_words; }
-  bool fits(int w_bufs) const { return w_at(w_bufs) <= MT_WORDS; }
+  uint32_t steps_a, steps_b, steps_c, half_steps, ha, hb, hc, pitch, seg, skew, y_words, x_at, x_words, w_words, w_end;
+  int w_mode; // 0: standard mm; 1: w_bcast whole-panel ring; 2: w_bcast 2-panel ping-pong; 6: w_bcast 6-piece 1-panel ping-pong; 3: w_bcast 3-piece 1-panel
+  uint32_t w_off[6];
+  uint32_t w_at(int j) const { return w_mode ? w_off[j] : x_at + x_words + (uint32_t)j * w_words; }
+  bool fits(int w_bufs) const { return (w_mode ? w_end : w_at(w_bufs)) <= MT_WORDS; }
 };
-inline Arena arena(const Image &q, const Split &s, const Layout &lay, int group, int y_bufs) {
-  Arena a;
+inline Arena arena(const Image &q, const Split &s, const Layout &lay, int group, int y_bufs, int pool = 1, bool allow_skew = true) {
+  Arena a{};
   const uint32_t steps = (uint32_t)lay.steps;
-  a.steps_a = s.parts == 1 ? steps : (steps + 1) / 2;
-  a.steps_b = s.parts == 1 ? steps : steps - a.steps_a;
+  if (s.parts == 1) {
+    a.steps_a = a.steps_b = a.steps_c = steps;
+  } else if (s.parts == 2) {
+    a.steps_a = (steps + 1) / 2;
+    a.steps_b = steps - a.steps_a;
+  } else {
+    a.steps_a = (steps + 2) / 3;
+    a.steps_b = (steps - a.steps_a + 1) / 2;
+    a.steps_c = steps - a.steps_a - a.steps_b;
+  }
   a.pitch = steps * (K_INNER / 2);
   a.seg = 64u * (uint32_t)(q.rows * s.passes);
-  a.y_words = a.seg * (uint32_t)group * (uint32_t)(q.n_out / 2);
-  a.x_at = y_bufs == 2 ? (uint32_t)q.y_words_max + a.y_words : a.y_words;
+  // Spec 6.2.2.1: 24-bank Skewed Storage has period 576 lines (9 steps x 64 rows). When steps % 9 == 0, all 4 cores
+  // collide on the same bank unless shifted by 1 line (16 words = 64 B) per core block.
+  a.skew = (allow_skew && s.passes == 1 && lay.xp == 1 && q.rows > 1 && (steps % 9u) == 0) ? 16u : 0u;
+  a.y_words = (uint32_t)pool * a.seg * (uint32_t)group * (uint32_t)(q.n_out / 2);
+  a.x_at = (uint32_t)y_bufs * a.y_words;
+  a.x_words = a.seg * a.pitch + (uint32_t)(q.rows - 1) * a.skew;
   a.w_words = a.steps_a * STEP_WORDS;
+  if (q.w_bcast) {
+    const uint32_t x_end = a.x_at + a.x_words;
+    if (s.parts == 1) {
+      a.w_mode = 1;
+      for (int k = 0; k < 3; ++k) a.w_off[2 * k] = a.w_off[2 * k + 1] = x_end + (uint32_t)k * steps * STEP_WORDS;
+      a.w_end = x_end + 3u * steps * STEP_WORDS;
+    } else if (x_end + 2u * steps * STEP_WORDS <= MT_WORDS) {
+      a.w_mode = 2;
+      const uint32_t st_p[3] = {a.steps_a, a.steps_b, a.steps_c};
+      uint32_t cur = x_end;
+      for (int k = 0; k < 3; ++k)
+        for (int sl = 0; sl < 2; ++sl) a.w_off[2 * k + sl] = cur, cur += st_p[k] * STEP_WORDS;
+      a.w_end = cur;
+    } else if (s.passes == 1 && steps >= 6 && (steps % 2u) == 0) {
+      a.w_mode = 6;
+      a.half_steps = steps / 2u;
+      a.ha = (a.half_steps + 2u) / 3u;
+      a.hb = (a.half_steps - a.ha + 1u) / 2u;
+      a.hc = a.half_steps - a.ha - a.hb;
+      const uint32_t hp[3] = {a.ha, a.hb, a.hc};
+      uint32_t cur = x_end;
+      for (int k = 0; k < 3; ++k)
+        for (int sl = 0; sl < 2; ++sl) a.w_off[2 * k + sl] = cur, cur += hp[k] * STEP_WORDS;
+      a.w_end = cur;
+    } else {
+      a.w_mode = 3;
+      const uint32_t st_p[3] = {a.steps_a, a.steps_b, a.steps_c};
+      uint32_t cur = x_end;
+      for (int k = 0; k < 3; ++k) a.w_off[2 * k] = a.w_off[2 * k + 1] = cur, cur += st_p[k] * STEP_WORDS;
+      a.w_end = cur;
+    }
+  }
   return a;
 }
 
-/// The ops of a call on the mem tile of a column, in order: the channel resets (assert, then release), the lock values, the BD
-/// words that depend on the call, the task pushes. The channels are rings that never end (a BD of a running channel cannot be
-/// written). rows_in / rows_out: the rows of the x block / of y of a call of one short segment (0: the full block).
-inline std::vector<Wr> mem_tile_writes(const Image &q, const Split &s, const Layout &lay, int group, int rows_in, int rows_out, int w_bufs, int y_bufs) {
-  const Arena a = arena(q, s, lay, group, y_bufs);
-  if (w_bufs < W_BUFS_MIN || w_bufs > W_BUFS_MAX || y_bufs < 1 || y_bufs > Y_BUFS_MAX || !a.fits(w_bufs))
-    throw std::invalid_argument(std::format("mm: {} W buffers and {} y buffers do not fit", w_bufs, y_bufs));
+/// The ops of a call on the mem tile of column `col`, in order: the channel resets (assert, then release), the lock values, the BD
+/// words that depend on the call, the task pushes. `pool` (1..3): mem tiles sharing one W stream; `wave_y`: TLAST-suppressed wave y runs.
+inline std::vector<Wr> mem_tile_writes(const Image &q, const Split &s, const Layout &lay, int group, int rows_in, int rows_out, int w_bufs, int y_bufs,
+                                       int col = 0, int pool = 1, bool load_x = true, bool wave_y = false) {
+  const bool use_skew = rows_in == 0 && (!std::getenv("MM_SKEW") || std::atoi(std::getenv("MM_SKEW")) != 0);
+  const Arena a = arena(q, s, lay, group, y_bufs, pool, use_skew);
+  if (w_bufs < (q.w_bcast ? W_BUFS_MAX : W_BUFS_MIN) || w_bufs > W_BUFS_MAX || y_bufs < 1 || y_bufs > Y_BUFS_MAX || pool < 1 || pool > POOL_MAX || !a.fits(w_bufs))
+    throw std::invalid_argument(std::format("mm: {} W buffers and {} y buffers (pool {}) do not fit", w_bufs, y_bufs, pool));
   const uint32_t hw = (uint32_t)lay.head_words(), kw = (uint32_t)lay.x_words(), P = (uint32_t)s.passes, R = (uint32_t)q.rows;
-  const uint32_t T = (uint32_t)q.y_tile_words, G = (uint32_t)group, half = (uint32_t)q.n_out / 2, pitch = a.pitch;
-  const bool multi = q.passes_max > 1;
+  const uint32_t T = (uint32_t)q.y_tile_words, G = (uint32_t)group, half = (uint32_t)q.n_out / 2, pitch = a.pitch, skew = a.skew;
   const uint32_t seg = rows_in ? (uint32_t)rows_in : a.seg, lb = kLocalBase;
-  // The (W buffer, first step, steps) of a turn: a BD of the replay rings (BD t has the locks of buffer t mod W_BUFS_MAX)
   struct Turn {
-    int buf, first, steps;
+    int buf, first, steps, u, pass_idx;
+    bool acq, rel;
   };
   std::vector<Turn> turns;
-  if (s.parts == 1)
-    for (int j = 0; j < w_bufs; ++j) turns.push_back({j, 0, (int)a.steps_a});
-  else
-    for (int t = 0; t < std::lcm(w_bufs, 2); ++t) turns.push_back({t % w_bufs, (t % 2) * (int)a.steps_a, (int)(t % 2 ? a.steps_b : a.steps_a)});
+  if (q.w_bcast) {
+    const uint32_t st_p[3] = {a.steps_a, a.steps_b, a.steps_c};
+    const uint32_t fi_p[3] = {0, s.parts == 3 ? a.steps_a : 0, s.parts == 3 ? a.steps_a + a.steps_b : 0};
+    if (a.w_mode == 2) {
+      for (int sl = 0; sl < 2; ++sl) {
+        if (s.passes == 2) {
+          for (int p_i = 0; p_i < 2; ++p_i)
+            for (int k = 0; k < 3; ++k) turns.push_back({2 * k + sl, (int)fi_p[k], (int)st_p[k], 0, p_i, p_i == 0, p_i == 1});
+        } else {
+          for (int k = 0; k < 3; ++k) turns.push_back({2 * k + sl, (int)fi_p[k], (int)st_p[k], 0, -1, true, true});
+        }
+      }
+    } else if (a.w_mode == 6) {
+      const uint32_t hp[3] = {a.ha, a.hb, a.hc};
+      const uint32_t fh[3] = {0, a.ha, a.ha + a.hb};
+      for (int sl = 0; sl < 2; ++sl)
+        for (int k = 0; k < 3; ++k)
+          turns.push_back({2 * k + sl, (int)(sl * a.half_steps + fh[k]), (int)hp[k], 0, -1, true, true});
+    } else if (s.parts == 3 && s.passes == 2) {
+      for (int p_i = 0; p_i < 2; ++p_i)
+        for (int k = 0; k < 3; ++k) turns.push_back({2 * k, (int)fi_p[k], (int)st_p[k], 0, p_i, p_i == 0, p_i == 1});
+    } else {
+      for (int k = 0; k < 3; ++k) turns.push_back({2 * k, (int)fi_p[k], (int)st_p[k], 0, -1, true, true});
+    }
+  } else if (s.parts == 1) {
+    for (int j = 0; j < w_bufs; ++j)
+      for (int u = 0; u < pool; ++u) turns.push_back({j, 0, (int)a.steps_a, u, -1, u == 0, u + 1 == pool});
+  } else if (pool == 1) {
+    for (int t = 0; t < std::lcm(w_bufs, 2); ++t)
+      turns.push_back({t % w_bufs, (t % 2) * (int)a.steps_a, (int)(t % 2 ? a.steps_b : a.steps_a), 0, -1, true, true});
+  } else {
+    for (int u = 0; u < pool; ++u) {
+      turns.push_back({0, 0, (int)a.steps_a, u, -1, u == 0, u + 1 == pool});
+      turns.push_back({1, (int)a.steps_a, (int)a.steps_b, u, -1, u == 0, u + 1 == pool});
+    }
+  }
   std::vector<Wr> w;
-  std::vector<uint32_t> ctrl = {mt_s2mm_ctrl(MT_S2MM_X), mt_s2mm_ctrl(MT_S2MM_WA), mt_s2mm_ctrl(MT_S2MM_WB)};
-  for (int r = 0; r < q.rows; ++r) ctrl.push_back(mt_mm2s_ctrl(MT_MM2S_X0 + r));
+  std::vector<uint32_t> ctrl;
+  if (load_x) ctrl.push_back(mt_s2mm_ctrl(MT_S2MM_X));
+  if (q.w_bcast) {
+    for (int k = 0; k < 3; ++k) ctrl.push_back(mt_s2mm_ctrl(MT_S2MM_W_BCAST[k]));
+  } else {
+    ctrl.push_back(mt_s2mm_ctrl(MT_S2MM_WA)), ctrl.push_back(mt_s2mm_ctrl(MT_S2MM_WB));
+  }
+  for (int r = 0; r < q.rows; ++r) ctrl.push_back(mt_mm2s_ctrl(MT_MM2S_X[r]));
   ctrl.push_back(mt_mm2s_ctrl(MT_MM2S_W));
-  // the y channels too: their BDs are numbers of the call. The S2MM y channels of the cores go back to BD 0 with them.
   for (int r = 0; r < q.rows; ++r) ctrl.push_back(mt_s2mm_ctrl(MT_S2MM_Y0 + r));
   ctrl.push_back(mt_mm2s_ctrl(MT_MM2S_Y));
   for (uint32_t c : ctrl) w.push_back({c, 2, 2});
   for (uint32_t c : ctrl) w.push_back({c, 0, 2});
-  // a BD that waits holds its free lock acquired: after the reset the rings restart at BD 0 and need the start values of the `free` locks
-  for (int j = 0; j < W_BUFS_MAX; ++j) w.push_back({(uint32_t)j, (uint32_t)q.tokens, kLockFree});
-  for (int j = 0; j < y_bufs; ++j) w.push_back({(uint32_t)j, R, kLockYFree});
-  // x in: BD 0 the head columns (rows of hw words, a row apart), BD 1 the x rows (D0 a block of a row; 3 dimensions when the
-  // row has more than MT_WRAP_MAX words). With no head the channel starts at BD 1 and BD 1 is a ring of its own.
-  if (hw) {
-    w.push_back({mt_s2mm_bd(MT_S2MM_X, 0), lb + a.x_at, 0});
-    w.push_back({mt_s2mm_bd(MT_S2MM_X, 0) + 4, bd_w1(0, seg * hw), 0});
-    w.push_back({mt_s2mm_bd(MT_S2MM_X, 0) + 12, pitch, 0});
-    w.push_back({mt_s2mm_bd(MT_S2MM_X, 0) + 36, seg << 19 | hw << 5, 0});
+  const int w_lks = q.w_bcast ? W_LOCKS_BCAST : W_BUFS_MAX;
+  for (int j = 0; j < w_lks; ++j) w.push_back({(uint32_t)j, (uint32_t)q.tokens, kLockFree}), w.push_back({(uint32_t)j, 0, kLockReady});
+  for (int j = 0; j < Y_BUFS_MAX; ++j) w.push_back({(uint32_t)j, R, kLockYFree}), w.push_back({(uint32_t)j, 0, kLockYFull});
+  if (load_x) {
+    const uint32_t xp = (uint32_t)lay.xp, pw = (uint32_t)lay.pw;
+    if (hw) {
+      const uint32_t h_bd = mt_s2mm_bd(MT_S2MM_X, 0);
+      w.push_back({h_bd, lb + a.x_at, 0});
+      w.push_back({h_bd + 4, bd_w1(0, seg * hw), 0});
+      w.push_back({h_bd + 12, pitch, 0});
+      if (skew) {
+        w.push_back({h_bd + 16, 64u * pitch + skew, 0});
+        w.push_back({h_bd + 36, 64u << 19 | hw << 5, 0});
+        w.push_back({h_bd + 40, 1u << 27 | 1u << 26 | R << 14, 0});
+      } else {
+        w.push_back({h_bd + 16, 1, 0});
+        w.push_back({h_bd + 36, seg << 19 | hw << 5, 0});
+        w.push_back({h_bd + 40, 1u << 27 | 1u << 26, 0});
+      }
+    }
+    const uint32_t x_bd = mt_s2mm_bd(MT_S2MM_X, 1), x_next = hw ? 0u : 1u;
+    w.push_back({x_bd, lb + a.x_at + hw, 0});
+    w.push_back({x_bd + 4, bd_w1(0, seg * kw), 0});
+    if (skew) {
+      w.push_back({x_bd + 12, pitch, 0});
+      w.push_back({x_bd + 16, 64u * pitch + skew, 0});
+      w.push_back({x_bd + 36, 64u << 19 | pw << 5, 0});
+      w.push_back({x_bd + 40, x_next << 27 | 1u << 26 | R << 14, 0});
+    } else if (xp == 1) {
+      w.push_back({x_bd + 12, pitch, 0});
+      w.push_back({x_bd + 16, 1, 0});
+      w.push_back({x_bd + 36, seg << 19 | pw << 5, 0});
+      w.push_back({x_bd + 40, x_next << 27 | 1u << 26, 0});
+    } else {
+      w.push_back({x_bd + 12, pw, 0});
+      w.push_back({x_bd + 16, pitch, 0});
+      w.push_back({x_bd + 36, xp << 19 | pw << 5, 0});
+      w.push_back({x_bd + 40, x_next << 27 | 1u << 26 | seg << 14, 0});
+    }
   }
-  const uint32_t xp = (uint32_t)lay.xp, pw = (uint32_t)lay.pw;
-  const uint32_t x_bd = mt_s2mm_bd(MT_S2MM_X, 1), x_next = hw ? 0u : 1u;
-  w.push_back({x_bd, lb + a.x_at + hw, 0});
-  w.push_back({x_bd + 4, bd_w1(0, seg * kw), 0});
-  if (xp == 1) {
-    w.push_back({x_bd + 12, pitch, 0});
-    w.push_back({x_bd + 16, 1, 0}); // the unused D2 step (as aiecc makes it)
-    w.push_back({x_bd + 36, seg << 19 | pw << 5, 0});
-    w.push_back({x_bd + 40, x_next << 27 | 1u << 26, 0});
+  if (q.w_bcast) {
+    const uint32_t st_p[3] = {a.w_mode == 6 ? a.ha : a.steps_a, a.w_mode == 6 ? a.hb : a.steps_b, a.w_mode == 6 ? a.hc : a.steps_c};
+    const bool pp_w = (a.w_mode == 2 || a.w_mode == 6);
+    for (int k = 0; k < 3; ++k) {
+      if (pp_w) {
+        for (int sl = 0; sl < 2; ++sl) {
+          const uint32_t at = mt_s2mm_bd(MT_S2MM_W_BCAST[k], sl), jb = (uint32_t)(2 * k + sl);
+          const uint32_t lk_in = bd_w2(true, kMtLockBase + (uint32_t)MT_WFREE_ID0 + jb, (uint32_t)q.tokens, kMtLockBase + (uint32_t)MT_WREADY_ID0 + jb);
+          w.push_back({at, lb + a.w_at((int)jb), 0});
+          w.push_back({at + 4, bd_w1((uint32_t)q.tokens, st_p[k] * STEP_WORDS), 0});
+          w.push_back({at + 8, lk_in, 0});
+          w.push_back({at + 40, (uint32_t)(1 - sl) << 27 | 1u << 26, 0});
+        }
+      } else {
+        const uint32_t at = mt_s2mm_bd(MT_S2MM_W_BCAST[k], 0), jb = (uint32_t)(2 * k);
+        const uint32_t lk_in = bd_w2(true, kMtLockBase + (uint32_t)MT_WFREE_ID0 + jb, (uint32_t)q.tokens, kMtLockBase + (uint32_t)MT_WREADY_ID0 + jb);
+        w.push_back({at, lb + a.w_at((int)jb), 0});
+        w.push_back({at + 4, bd_w1((uint32_t)q.tokens, st_p[k] * STEP_WORDS), 0});
+        w.push_back({at + 8, lk_in, 0});
+        w.push_back({at + 40, 1u << 26, 0});
+      }
+    }
   } else {
-    w.push_back({x_bd + 12, pw, 0});
-    w.push_back({x_bd + 16, pitch, 0});
-    w.push_back({x_bd + 36, xp << 19 | pw << 5, 0});
-    w.push_back({x_bd + 40, x_next << 27 | 1u << 26 | seg << 14, 0});
+    const int ring = w_bufs / std::gcd(w_bufs, 2);
+    for (int side = 0; side < 2; ++side)
+      for (int i = 0; i < ring; ++i) {
+        const uint32_t at = mt_s2mm_bd(side ? MT_S2MM_WB : MT_S2MM_WA, i);
+        w.push_back({at, lb + a.w_at((2 * i + side) % W_BUFS_MAX), 0});
+        w.push_back({at + 4, bd_w1((uint32_t)q.tokens, (side ? a.steps_b : a.steps_a) * STEP_WORDS), 0});
+        w.push_back({at + 40, (uint32_t)((i + 1) % ring) << 27 | 1u << 26, 0});
+      }
   }
-  // W in: channel A fills the even pieces, B the odd ones; the ring of a channel has w_bufs / gcd(w_bufs, 2) BDs. BD i of channel
-  // `side` has the buffer (2 i + side) mod W_BUFS_MAX (its locks are static).
-  const int ring = w_bufs / std::gcd(w_bufs, 2);
-  for (int side = 0; side < 2; ++side)
-    for (int i = 0; i < ring; ++i) {
-      const uint32_t at = mt_s2mm_bd(side ? MT_S2MM_WB : MT_S2MM_WA, i);
-      w.push_back({at, lb + a.w_at((2 * i + side) % W_BUFS_MAX), 0});
-      w.push_back({at + 4, bd_w1((uint32_t)q.tokens, (side ? a.steps_b : a.steps_a) * STEP_WORDS), 0});
-      w.push_back({at + 40, (uint32_t)((i + 1) % ring) << 27 | 1u << 26, 0});
-    }
-  // W out (the piece P times) and x out to core r (its tile of each pass, from step `first`): a BD a turn
   for (size_t t = 0; t < turns.size(); ++t) {
-    const uint32_t wo = mt_mm2s_bd(MT_MM2S_W, (int)t), next = (uint32_t)((t + 1) % turns.size()) << 27 | 1u << 26, st = (uint32_t)turns[t].steps;
-    w.push_back({wo, lb + a.w_at(turns[t].buf), 0});
-    w.push_back({wo + 4, bd_w1(1, P * st * STEP_WORDS), 0});
-    if (multi) {
-      w.push_back({wo + 36, st << 19 | (uint32_t)STEP_WORDS << 5, 0});
-      if (P == 2) w.push_back({wo + 16, 0, 0}); // the pass dimension: step 0 (the same piece again)
-    }
+    const Turn &tr = turns[t];
+    const uint32_t P_bd = tr.pass_idx >= 0 ? 1u : P;
+    const uint32_t pass_off = tr.pass_idx > 0 ? (uint32_t)tr.pass_idx * R * 64u * pitch : 0u;
+    const uint32_t wo = mt_mm2s_bd(MT_MM2S_W, (int)t), next = (uint32_t)((t + 1) % turns.size()) << 27 | 1u << 26, st = (uint32_t)tr.steps;
+    const uint32_t wr_id = kMtLockBase + (uint32_t)MT_WREADY_ID0 + (uint32_t)tr.buf;
+    const uint32_t wf_id = kMtLockBase + (uint32_t)MT_WFREE_ID0 + (uint32_t)tr.buf;
+    const uint32_t w_lk = bd_w2(tr.acq, wr_id, tr.rel ? 1u : 0u, wf_id);
+    w.push_back({wo, lb + a.w_at(tr.buf), 0});
+    w.push_back({wo + 4, bd_w1(tr.acq ? 1u : 0u, P_bd * st * STEP_WORDS), 0});
+    w.push_back({wo + 8, w_lk, 0});
+    w.push_back({wo + 16, P_bd > 1 ? 0u : 1u, 0});
+    w.push_back({wo + 36, st << 19 | (uint32_t)STEP_WORDS << 5, 0});
     w.push_back({wo + 40, next, 0});
+    const uint32_t xb_base = mt_base(col, mt_col(col, tr.u, pool));
     for (uint32_t r = 0; r < R; ++r) {
-      const uint32_t at = mt_mm2s_bd(MT_MM2S_X0 + (int)r, (int)t);
-      w.push_back({at, lb + a.x_at + r * 64u * pitch + (uint32_t)turns[t].first * (K_INNER / 2), 0});
-      w.push_back({at + 4, bd_w1(1, P * st * 64 * (K_INNER / 2)), 0});
+      const uint32_t at = mt_mm2s_bd(MT_MM2S_X[r], (int)t);
+      w.push_back({at, xb_base + a.x_at + pass_off + r * (64u * pitch + skew) + (uint32_t)tr.first * (K_INNER / 2), 0});
+      w.push_back({at + 4, bd_w1(tr.acq ? 1u : 0u, P_bd * st * 64u * (K_INNER / 2)), 0});
+      w.push_back({at + 8, w_lk, 0});
       w.push_back({at + 12, pitch, 0});
-      if (P == 2) w.push_back({at + 20, R * 64u * pitch, 0}); // the pass dimension: the rows of the next ROWS tiles
+      w.push_back({at + 20, P_bd > 1 ? R * 64u * pitch : 0u, 0});
       w.push_back({at + 40, next | st << 14, 0});
     }
   }
-  // y in from core r: [pass][panel][ROWS tiles][T] (the bases are static); y out: the buffer row by row, the panels of a row in turn
+  const uint32_t U = (uint32_t)pool;
   for (uint32_t r = 0; r < R; ++r)
     for (int j = 0; j < y_bufs; ++j) {
-      const uint32_t at = mt_s2mm_bd(MT_S2MM_Y0 + (int)r, j);
-      w.push_back({at + 4, bd_w1(1, G * P * T), 0});
-      if (multi) {
-        w.push_back({at + 36, P << 19 | T << 5, 0});
-        if (P == 2) w.push_back({at + 12, G * R * T, 0});
-      }
-      if (j == 0) w.push_back({at + 40, (uint32_t)(y_bufs == 2) << 27 | 1u << 26 | (multi ? G << 14 : 0u), 0});
+      const uint32_t at = mt_s2mm_bd(MT_S2MM_Y0 + (int)r, j), next_j = (uint32_t)((j + 1) % y_bufs);
+      w.push_back({at, lb + (uint32_t)j * a.y_words + r * T, 0});
+      w.push_back({at + 4, bd_w1(1, G * U * P * T), 0});
+      w.push_back({at + 12, G * R * T, 0});
+      w.push_back({at + 16, P * G * R * T, 0});
+      w.push_back({at + 20, R * T, 0});
+      w.push_back({at + 36, P << 19 | T << 5, 0});
+      w.push_back({at + 40, next_j << 27 | 1u << 26 | U << 14, 0});
     }
-  const uint32_t yrows = rows_out ? (uint32_t)rows_out : a.seg;
-  for (int j = 0; j < y_bufs; ++j) {
-    const uint32_t at = mt_mm2s_bd(MT_MM2S_Y, j);
-    w.push_back({at + 4, bd_w1(R, yrows * G * half), 0});
-    w.push_back({at + 36, G << 19 | half << 5, 0});
-    if (P == 2) w.push_back({at + 20, G * R * T, 0});
-    if (j == 0) w.push_back({at + 40, (uint32_t)(y_bufs == 2) << 27 | 1u << 26 | R * 64u << 14, 0});
+  const uint32_t yrows = U > 1 ? U * a.seg : (rows_out ? (uint32_t)rows_out : a.seg);
+  if (q.w_bcast && wave_y) {
+    // 10 BDs (5 starting at y0, 5 at y1) for TLAST-suppressed wave runs: +0..+1 non-last pair, +2..+3 final pair, +4 final single.
+    for (uint32_t s_par = 0; s_par < 2; ++s_par)
+      for (uint32_t k = 0; k < 5; ++k) {
+        const uint32_t bd_i = 5u * s_par + k, slot_j = y_bufs == 2 ? (s_par ^ (k & 1u)) : 0u;
+        const uint32_t at = mt_mm2s_bd(MT_MM2S_Y, (int)bd_i);
+        const uint32_t y_lk = bd_w2(true, kMtLockBase + (uint32_t)MT_YFULL_ID0 + slot_j, R, kMtLockBase + (uint32_t)MT_YFREE_ID0 + slot_j);
+        const uint32_t supp = (k <= 2u) ? (1u << 31) : 0u;
+        const uint32_t use_nxt = (k == 0u || k == 2u) ? 1u : 0u;
+        const uint32_t nxt = k == 0u ? (5u * s_par + 1u) : k == 2u ? (5u * s_par + 3u) : 0u;
+        w.push_back({at, lb + slot_j * a.y_words, 0});
+        w.push_back({at + 4, bd_w1(R, yrows * G * half), 0});
+        w.push_back({at + 8, y_lk, 0});
+        w.push_back({at + 12, R * T, 0});
+        w.push_back({at + 16, half, 0});
+        w.push_back({at + 20, G * R * T, 0});
+        w.push_back({at + 24, supp, 0});
+        w.push_back({at + 36, G << 19 | half << 5, 0});
+        w.push_back({at + 40, nxt << 27 | use_nxt << 26 | R * 64u << 14, 0});
+      }
+  } else {
+    for (int j = 0; j < y_bufs; ++j) {
+      const uint32_t at = mt_mm2s_bd(MT_MM2S_Y, j), next_j = (uint32_t)((j + 1) % y_bufs);
+      const uint32_t y_lk = bd_w2(true, kMtLockBase + (uint32_t)MT_YFULL_ID0 + (uint32_t)j, R, kMtLockBase + (uint32_t)MT_YFREE_ID0 + (uint32_t)j);
+      w.push_back({at, lb + (uint32_t)j * a.y_words, 0});
+      w.push_back({at + 4, bd_w1(R, yrows * G * half), 0});
+      w.push_back({at + 8, y_lk, 0});
+      w.push_back({at + 12, R * T, 0});
+      w.push_back({at + 16, half, 0});
+      w.push_back({at + 20, G * R * T, 0});
+      if (q.w_bcast) w.push_back({at + 24, 0u, 0});
+      w.push_back({at + 36, G << 19 | half << 5, 0});
+      w.push_back({at + 40, next_j << 27 | 1u << 26 | R * 64u << 14, 0});
+    }
   }
-  for (uint32_t c : ctrl) w.push_back({c + 4, c == mt_s2mm_ctrl(MT_S2MM_X) && !hw ? 1u : 0u, 0});
+  for (uint32_t c : ctrl) {
+    if (q.w_bcast && wave_y && c == mt_mm2s_ctrl(MT_MM2S_Y)) continue;
+    w.push_back({c + 4, c == mt_s2mm_ctrl(MT_S2MM_X) && !hw ? 1u : 0u, 0});
+  }
   return w;
 }
 
@@ -306,7 +486,10 @@ namespace mm_k {
 
 using mm::Act;
 using mm::bd_w1;
+using mm::bd_w2;
 using mm::kLocalBase;
+using mm::kMtLockBase;
+using mm::mt_base;
 using mm::mt_mm2s_bd;
 using mm::mt_mm2s_ctrl;
 using mm::mt_s2mm_bd;
@@ -315,14 +498,17 @@ using npu_utils::dma_dir;
 namespace P0 = mm_k_img;
 
 #define MMK_SAME(X) static_assert(mm_k_img::X == mm_glu_k_img::X)
-MMK_SAME(ROWS); MMK_SAME(COLS); MMK_SAME(STEP_WORDS); MMK_SAME(HEAD_WORDS); MMK_SAME(SLOTS); MMK_SAME(MT_S2MM_X); MMK_SAME(MT_MM2S_X);
-MMK_SAME(MT_S2MM_WA); MMK_SAME(MT_S2MM_WB); MMK_SAME(MT_S2MM_Y0); MMK_SAME(MT_MM2S_W0); MMK_SAME(MT_MM2S_Y); MMK_SAME(SHIM_BD_X);
-MMK_SAME(SHIM_BD_HEAD); MMK_SAME(SHIM_BD_WA); MMK_SAME(SHIM_BD_WB); MMK_SAME(SHIM_BD_OUT); MMK_SAME(SHIM_MM2S_X); MMK_SAME(SHIM_MM2S_WA);
-MMK_SAME(SHIM_MM2S_WB); MMK_SAME(SHIM_S2MM_OUT); MMK_SAME(RTP_ACT_BITS); MMK_SAME(RTP_TILES_BITS); MMK_SAME(MIN_STEPS);
+MMK_SAME(ROWS); MMK_SAME(COLS); MMK_SAME(GROUP); MMK_SAME(SEG_ROWS); MMK_SAME(TOKENS); MMK_SAME(STEP_WORDS); MMK_SAME(HEAD_WORDS);
+MMK_SAME(SLOTS); MMK_SAME(S_DIST_MAX); MMK_SAME(S_STREAM_MAX); MMK_SAME(MT_S2MM_X); MMK_SAME(MT_S2MM_WA); MMK_SAME(MT_S2MM_WB);
+MMK_SAME(MT_S2MM_Y0); MMK_SAME(MT_MM2S_W); MMK_SAME(MT_MM2S_Y); MMK_SAME(WFREE_ID0); MMK_SAME(WREADY_ID0); MMK_SAME(XFREE_ID0);
+MMK_SAME(XREADY_ID0); MMK_SAME(SHIM_BD_X); MMK_SAME(SHIM_BD_HEAD); MMK_SAME(SHIM_BD_WA); MMK_SAME(SHIM_BD_WB); MMK_SAME(SHIM_BD_OUT);
+MMK_SAME(SHIM_MM2S_X); MMK_SAME(SHIM_MM2S_WA); MMK_SAME(SHIM_MM2S_WB); MMK_SAME(SHIM_S2MM_OUT); MMK_SAME(RTP_ACT_BITS);
+MMK_SAME(RTP_TILES_BITS); MMK_SAME(MIN_STEPS);
 #undef MMK_SAME
 static_assert(P0::ACT_GELU == (int)Act::gelu && P0::ACT_SILU == (int)Act::silu);
 
-inline constexpr int ROWS = P0::ROWS, COLS = P0::COLS, MEM_ROW = 1;
+inline constexpr int ROWS = P0::ROWS, COLS = P0::COLS, GROUP = P0::GROUP, SEG_ROWS = P0::SEG_ROWS, MEM_ROW = 1;
+inline constexpr int MT_MM2S_X[4] = {P0::MT_MM2S_X[0], P0::MT_MM2S_X[1], P0::MT_MM2S_X[2], P0::MT_MM2S_X[3]};
 inline constexpr uint32_t SW = P0::STEP_WORDS;
 
 /// The numbers that differ between the two images.
@@ -335,21 +521,21 @@ inline constexpr Image kImages[] = {
     {mm_k_img::PROGRAM, false, mm_k_img::N_OUT, mm_k_img::Y_TILE_WORDS, mm_k_img::S_MAX, mm_k_img::X_AT},
     {mm_glu_k_img::PROGRAM, true, mm_glu_k_img::N_OUT, mm_glu_k_img::Y_TILE_WORDS, mm_glu_k_img::S_MAX, mm_glu_k_img::X_AT}};
 
-/// The steps limit of a part in both images: one pack serves the plain and the GLU image.
-inline constexpr int kSMax = std::min(mm_k_img::S_MAX, mm_glu_k_img::S_MAX);
+inline constexpr int kSMax = std::min(mm_k_img::S_DIST_MAX, mm_glu_k_img::S_DIST_MAX);
 
-/// The K parts of a call: P parts of C columns, part j at column j D, S = hs + C / 32 steps a part.
+/// The K parts of a call: P parts of C columns, part j at column j D, S = hs + C / 32 steps a part (sub x ws sub-chunks when S > S_DIST_MAX).
 struct Parts {
-  int P = 0, S = 0, C = 0, D = 0, hs = 0;
+  int P = 0, S = 0, C = 0, D = 0, hs = 0, sub = 1, ws = 0;
 };
-/// The least P S (>= MIN_STEPS) with S <= s_max; a tie: the smaller P. Throws if K is odd or below 32.
+/// The least P S (>= MIN_STEPS) with S <= S_DIST_MAX (P <= 3), or P == 3 with sub x ws = S (up to K ~ 17280), else S_STREAM_MAX (P >= 4: any K).
 inline Parts parts(int k, bool bias, int s_max = kSMax) {
   if (k < 32 || k % 2) throw std::invalid_argument(std::format("mm_k: K {} must be even and >= 32", k));
   const int hs = bias ? 1 : 0;
   Parts best;
   long best_cost = 0;
-  for (int P = 1; P <= k / 32 + 6; ++P)
-    for (int ps = 1; ps <= s_max - hs; ++ps) {
+  for (int P = 1; P <= k / 32 + 6; ++P) {
+    const int cap = P <= COLS ? s_max : std::min(s_max, P0::S_STREAM_MAX);
+    for (int ps = 1; ps <= cap - hs; ++ps) {
       const int C = 32 * ps;
       if (C > k + 31) break;
       int D = 0;
@@ -362,48 +548,80 @@ inline Parts parts(int k, bool bias, int s_max = kSMax) {
       }
       const long cost = (long)P * (hs + ps);
       if (cost < P0::MIN_STEPS) continue;
-      if (!best.P || cost < best_cost) best = {P, hs + ps, C, D, hs}, best_cost = cost;
+      const bool dist = P <= COLS, best_dist = best.P && best.P <= COLS;
+      if (best_dist && !dist) continue;
+      if (!best.P || (dist && !best_dist) || cost < best_cost) best = {P, hs + ps, C, D, hs, 1, hs + ps}, best_cost = cost;
     }
+  }
+  if (best.P > COLS && s_max == kSMax) {
+    // Sub-chunked 3-MemTile resident X (1 y buffer = 32768 words -> 736 step-units for 4 S + 3 ws): keeps X resident up to K ~ 17280.
+    constexpr int kSubStepBudget = (P0::MT_BYTES / 4 - 32768) / (int)SW;
+    long sub_best = 0;
+    for (int ps = s_max - hs + 1; ps <= kSubStepBudget / ROWS - hs; ++ps) {
+      const int S = hs + ps, C = 32 * ps;
+      if (C > k) break;
+      if ((k - C) % (COLS - 1)) continue;
+      const int D = (k - C) / (COLS - 1);
+      if (D % 2 || D > C || D <= 0) continue;
+      int pick_sub = 0, pick_ws = 0;
+      for (int sub = 2; sub <= 64 && sub <= S; ++sub) {
+        if (S % sub) continue;
+        const int ws = S / sub;
+        if (ws >= 4 && ROWS * S + 3 * ws <= kSubStepBudget && 2 * COLS * sub <= 4095) {
+          pick_sub = sub, pick_ws = ws;
+          break;
+        }
+      }
+      if (!pick_sub) continue;
+      const long cost = (long)COLS * S;
+      if (!sub_best || cost < sub_best) best = {COLS, S, C, D, hs, pick_sub, pick_ws}, sub_best = cost;
+    }
+  }
   if (!best.P) throw std::invalid_argument(std::format("mm_k: no K parts for K {}", k));
   return best;
 }
 
-/// A call: the image, the parts, the units of each column.
+/// A call: the image, the parts, the 256-row segments (NB), and the 4-panel groups (Q).
 struct Plan {
   const Image *img = nullptr;
   Parts pt;
   int k = 0, L = 0, N = 0, panels = 0, NB = 0, Q = 0, units = 0;
   Act act = Act::none;
   bool bias = false;
+  int grp_first[COLS + 1] = {};
   int col_first[COLS + 1] = {};
+  bool dist_x() const { return pt.P <= COLS; }
   uint32_t panel_words() const { return (uint32_t)(pt.P * pt.S) * SW; }
-  int block_row0(int b) const { return NB == 1 ? 0 : std::min(64 * b, L - 64); }
-  int rows() const { return NB == 1 ? L : 64; }
-  int unit_panel(int q) const { return std::min(4 * q, panels - 4); }
+  int block_row0(int b) const { return NB == 1 ? 0 : std::min(SEG_ROWS * b, L - SEG_ROWS); }
+  int rows() const { return NB == 1 ? L : SEG_ROWS; }
+  int unit_panel(int q) const { return panels <= GROUP ? 0 : std::min(GROUP * q, panels - GROUP); }
 };
 
-/// N: rows of W (GLU: gate and up together, panels of 32 gate over 32 up rows); rounded up to 64, at least 4 panels.
+/// N: rows of W (GLU: gate and up together, panels of 32 gate over 32 up rows); rounded up to 64 (skinny N < 256 pads W to 4 panels).
 inline Plan plan(int k, int L, int N, Act act, bool bias, bool glu) {
   Plan p;
   p.img = &kImages[glu ? 1 : 0];
   if (act == Act::silu && !glu) throw std::invalid_argument("mm_k: silu needs glu");
-  if (L < 1) throw std::invalid_argument("mm_k: L >= 1");
+  if (L < 1 || N < 1) throw std::invalid_argument("mm_k: L, N >= 1");
   p.pt = parts(k, bias);
   p.k = k, p.L = L, p.act = act, p.bias = bias;
   p.panels = mm::round_up(N, 64) / 64;
   p.N = p.panels * 64;
-  if (p.panels < 4) throw std::invalid_argument(std::format("mm_k: N {} below 256 (the smallest y group is 4 panels)", N));
-  if (p.panel_words() >= (1u << 22)) throw std::invalid_argument("mm_k: a panel above the 22-bit shim step");
-  p.NB = L <= 64 ? 1 : (L + 63) / 64;
-  p.Q = (p.panels + 3) / 4;
+  if (p.panel_words() >= (1u << 22) || 2 * p.pt.P * p.pt.sub > 4095) throw std::invalid_argument("mm_k: panel or K parts above shim BD limits");
+  p.NB = L <= SEG_ROWS ? 1 : (L + SEG_ROWS - 1) / SEG_ROWS;
+  p.Q = (p.panels + GROUP - 1) / GROUP;
   p.units = p.NB * p.Q;
-  for (int c = 0; c < COLS; ++c) p.col_first[c + 1] = p.col_first[c] + p.units / COLS + (c < p.units % COLS);
+  for (int c = 0; c < COLS; ++c) {
+    p.grp_first[c + 1] = p.grp_first[c] + p.Q / COLS + (c < p.Q % COLS);
+    p.col_first[c + 1] = p.dist_x() ? p.NB * p.grp_first[c + 1] : p.col_first[c] + p.units / COLS + (c < p.units % COLS);
+  }
   return p;
 }
 
 inline size_t weight_bytes(int k, int N, bool bias) {
   const Parts pt = parts(k, bias);
-  return ((size_t)P0::HEAD_WORDS + (size_t)mm::round_up(N, 64) / 64 * pt.P * pt.S * SW) * 4;
+  const int w_panels = std::max(GROUP, mm::round_up(N, 64) / 64);
+  return ((size_t)P0::HEAD_WORDS + (size_t)w_panels * pt.P * pt.S * SW) * 4;
 }
 
 /// get(n, kk): bf16 bits of W[n][kk], n < N, kk < k; bias_v[n_bias] (nullptr: no bias).
@@ -415,23 +633,27 @@ inline void pack(int k, uint8_t *dst, int N, Get get, const uint16_t *bias_v, in
   std::memset(head, 0, (size_t)P0::HEAD_WORDS * 4);
   for (int r = 0; r < 64; ++r) head[r * 32] = 0x3f80;
   uint16_t *out = head + 2 * P0::HEAD_WORDS;
-  const int panels = mm::round_up(N, 64) / 64;
+  const int panels = std::max(GROUP, mm::round_up(N, 64) / 64);
 #pragma omp parallel for num_threads(8) schedule(static)
   for (int p = 0; p < panels; ++p)
-    for (int j = 0; j < pt.P; ++j)
-      for (int s = 0; s < pt.S; ++s)
-        for (int r = 0; r < 64; ++r) {
-          uint16_t *row = out + ((((size_t)p * pt.P + j) * pt.S + s) * 64 + r) * 32;
-          const int n = p * 64 + r;
-          if (s < pt.hs) {
-            std::memset(row, 0, 64);
-            if (j == 0 && n < n_bias) row[0] = bias_v[n];
-            continue;
-          }
-          for (int kk = 0; kk < 32; ++kk) {
-            const int in = (s - pt.hs) * 32 + kk, col = j * pt.D + in;
-            const bool own = j == pt.P - 1 || in < pt.D;
-            row[kk] = own && col < k && n < N ? get(n, col) : 0;
+    for (int u = 0; u < pt.sub; ++u)
+      for (int j = 0; j < pt.P; ++j)
+        for (int sw = 0; sw < pt.ws; ++sw) {
+          const int s = u * pt.ws + sw;
+          uint16_t *row_base = out + ((((size_t)p * pt.sub + u) * pt.P + j) * pt.ws + sw) * 64 * 32;
+          for (int r = 0; r < 64; ++r) {
+            uint16_t *row = row_base + r * 32;
+            const int n = p * 64 + r;
+            if (s < pt.hs) {
+              std::memset(row, 0, 64);
+              if (j == 0 && n < n_bias) row[0] = bias_v[n];
+              continue;
+            }
+            for (int kk = 0; kk < 32; ++kk) {
+              const int in = (s - pt.hs) * 32 + kk, col = j * pt.D + in;
+              const bool own = j == pt.P - 1 || in < pt.D;
+              row[kk] = own && col < k && n < N ? get(n, col) : 0;
+            }
           }
         }
 }
@@ -457,8 +679,9 @@ inline void pack_glu_rows(int k, uint8_t *dst, const uint16_t *gate, const uint1
        bias_gate ? bias_pan.data() : nullptr, 2 * n_half);
 }
 
-/// The sequence of plan `p`. All actions run on uC 0 (the tokens of all shims go to the controller of column 0); the units of the
-/// columns go in turns, so a wait of one column does not stop the others. A column with no unit does nothing (column 0 always has one).
+/// The sequence of plan `p`. For P <= 3 (all K <= 9504), K-parts 0..P-1 of each 256-row segment live in MemTiles 0..P-1 and all
+/// active columns read them via East/West inter-MEM ports (X read once per call, W read once per 256 rows). For P >= 4 (any K),
+/// each column streams 256-row K-parts through 2 local x slots and 2 local W slots.
 inline void emit(npu_utils::npu_sequence &seq, const Plan &p, Bind x, Bind wb, Bind y, int x_stride = 0, int y_stride = 0) {
   const Image &q = *p.img;
   const Parts &pt = p.pt;
@@ -468,21 +691,165 @@ inline void emit(npu_utils::npu_sequence &seq, const Plan &p, Bind x, Bind wb, B
   if ((x_stride | y_stride) % 2 || xs < (uint32_t)p.k / 2 || ys < y_row || xs >= (1u << 22) || ys >= (1u << 22))
     throw std::invalid_argument(std::format("mm_k: x_stride {} / y_stride {}: even, at least K {} / the y width {}, below 2^23 (a shim BD "
                                             "stride has 22 bits of words)", x_stride, y_stride, p.k, y_row * 2));
-  auto xa = [&](uint32_t s) { return (uint32_t)q.x_at + s * XS; };
-  auto wa = [&](uint32_t r, uint32_t s) { return (uint32_t)q.x_at + 2 * XS + (2 * r + s) * XS; };
   auto lk = [](const char *name, int c, int i) { return std::format("{}_{}_{}", name, c, i); };
+
+  if (p.dist_x()) {
+    const uint32_t y_bufs_k = pt.sub > 1 ? 1u : 2u, T_w = (uint32_t)q.T;
+    const uint32_t x_at = pt.sub > 1 ? (uint32_t)(q.x_at / 2) : (uint32_t)q.x_at;
+    const uint32_t WS = (uint32_t)pt.ws, XS_w = WS * SW, w_base = x_at + ROWS * XS;
+    auto w_at = [&](int j) { return w_base + (uint32_t)j * XS_w; };
+    const int nt = std::lcm(3, pt.P);
+    int most_grp = 0;
+    for (int c = 0; c < COLS; ++c) most_grp = std::max(most_grp, p.grp_first[c + 1] - p.grp_first[c]);
+
+    std::vector<npu_utils::uc_write32> set, bds, starts;
+    for (int c = 0; c < COLS; ++c) {
+      const int grp_c = p.grp_first[c + 1] - p.grp_first[c];
+      const bool has_x = c < pt.P, has_w = grp_c > 0;
+      if (!has_x && !has_w) continue;
+      auto w32 = [&](uint32_t off, uint32_t v) { bds.push_back({seq.tile_addr(c, MEM_ROW, off), v}); };
+      std::vector<uint32_t> ctrl;
+      if (has_x) ctrl.push_back(mt_s2mm_ctrl(P0::MT_S2MM_X));
+      if (has_w) {
+        ctrl.push_back(mt_s2mm_ctrl(P0::MT_S2MM_WA)), ctrl.push_back(mt_s2mm_ctrl(P0::MT_S2MM_WB));
+        for (int r = 0; r < ROWS; ++r) ctrl.push_back(mt_mm2s_ctrl(MT_MM2S_X[r])), ctrl.push_back(mt_s2mm_ctrl(P0::MT_S2MM_Y0 + r));
+        ctrl.push_back(mt_mm2s_ctrl(P0::MT_MM2S_W)), ctrl.push_back(mt_mm2s_ctrl(P0::MT_MM2S_Y));
+      }
+      for (uint32_t a : ctrl) {
+        set.push_back({seq.tile_addr(c, MEM_ROW, a), 2});
+        w32(a, 0);
+        starts.push_back({seq.tile_addr(c, MEM_ROW, a + 4), a == mt_s2mm_ctrl(P0::MT_S2MM_X) && !hs ? 2u : 0u});
+      }
+      if (has_x) {
+        if (hs) {
+          const uint32_t h = mt_s2mm_bd(P0::MT_S2MM_X, 0);
+          w32(h, lb + x_at), w32(h + 4, bd_w1(0, rows * 16u)), w32(h + 8, 0), w32(h + 12, Pt);
+          w32(h + 36, rows << 19 | 16u << 5), w32(h + 40, 2u << 27 | 1u << 26);
+        }
+        const uint32_t xb = mt_s2mm_bd(P0::MT_S2MM_X, 2), x_next = hs ? 0u : 2u;
+        w32(xb, lb + x_at + 16u * hs), w32(xb + 4, bd_w1(0, rows * ch)), w32(xb + 8, 0), w32(xb + 12, Pt);
+        w32(xb + 36, rows << 19 | ch << 5), w32(xb + 40, x_next << 27 | 1u << 26);
+      }
+      if (has_w) {
+        for (int side = 0; side < 2; ++side)
+          for (int i = 0; i < 3; ++i) {
+            const int jb = (2 * i + side) % 3;
+            const uint32_t at = mt_s2mm_bd(side ? P0::MT_S2MM_WB : P0::MT_S2MM_WA, i);
+            const uint32_t lk_w = bd_w2(true, kMtLockBase + P0::WFREE_ID0 + jb, P0::TOKENS, kMtLockBase + P0::WREADY_ID0 + jb);
+            w32(at, lb + w_at(jb)), w32(at + 4, bd_w1(P0::TOKENS, XS_w)), w32(at + 8, lk_w), w32(at + 40, (uint32_t)((i + 1) % 3) << 27 | 1u << 26);
+          }
+        for (int t = 0; t < nt; ++t) {
+          const int jb = t % 3, jp = t % pt.P;
+          const uint32_t next = (uint32_t)((t + 1) % nt) << 27 | 1u << 26;
+          const uint32_t lk_r = bd_w2(true, kMtLockBase + P0::WREADY_ID0 + jb, 1, kMtLockBase + P0::WFREE_ID0 + jb);
+          const uint32_t wo = mt_mm2s_bd(P0::MT_MM2S_W, t);
+          w32(wo, lb + w_at(jb)), w32(wo + 4, bd_w1(1, XS_w)), w32(wo + 8, lk_r), w32(wo + 40, next);
+          const uint32_t xb_base = mt_base(c, jp);
+          for (uint32_t r = 0; r < ROWS; ++r) {
+            const uint32_t at = mt_mm2s_bd(MT_MM2S_X[r], t);
+            w32(at, xb_base + x_at + r * 64u * Pt), w32(at + 4, bd_w1(1, XS_w)), w32(at + 8, lk_r), w32(at + 12, Pt);
+            w32(at + 24, pt.sub > 1 ? WS * 16u : 0u), w32(at + 28, 0u);
+            w32(at + 40, next | WS << 14 | (uint32_t)(pt.sub - 1));
+          }
+        }
+        const uint32_t g_out = (uint32_t)std::min(GROUP, p.panels);
+        for (uint32_t r = 0; r < ROWS; ++r)
+          for (uint32_t j = 0; j < y_bufs_k; ++j) {
+            const uint32_t ay_in = mt_s2mm_bd(P0::MT_S2MM_Y0 + (int)r, (int)j), nxt_j = (j + 1u) % y_bufs_k;
+            w32(ay_in, lb + j * GROUP * ROWS * T_w + r * T_w), w32(ay_in + 40, nxt_j << 27 | 1u << 26);
+          }
+        for (uint32_t j = 0; j < y_bufs_k; ++j) {
+          const uint32_t at = mt_mm2s_bd(P0::MT_MM2S_Y, (int)j), nxt_j = (j + 1u) % y_bufs_k;
+          w32(at + 4, bd_w1(ROWS, rows * g_out * half)), w32(at + 36, g_out << 19 | half << 5), w32(at + 40, nxt_j << 27 | 1u << 26 | rows << 14);
+        }
+        const uint32_t word = (uint32_t)(grp_c * p.NB) << (P0::RTP_ACT_BITS + P0::RTP_TILES_BITS) |
+                              (uint32_t)GROUP << P0::RTP_ACT_BITS | (uint32_t)p.act;
+        for (int r = 0; r < ROWS; ++r) {
+          const std::string rtp = lk(P0::RTP_BUF_NAME, c, r);
+          bds.push_back({seq.buffer_addr(rtp, P0::RTP_IDX_PARAMS), word});
+          bds.push_back({seq.buffer_addr(rtp, P0::RTP_IDX_STEPS), (uint32_t)(pt.P * pt.S)});
+        }
+      }
+    }
+    seq.npu_write32_chain(set);
+    seq.npu_write32_chain(bds);
+    for (int c = 0; c < COLS; ++c) {
+      if (p.grp_first[c + 1] == p.grp_first[c]) continue;
+      for (int j = 0; j < 3; ++j) seq.set_lock_value(lk(P0::WFREE_NAME, c, j), P0::TOKENS), seq.set_lock_value(lk(P0::WREADY_NAME, c, j), 0);
+      for (int j = 0; j < 2; ++j) seq.set_lock_value(lk(P0::YFREE_NAME, c, j), ROWS), seq.set_lock_value(lk(P0::YFULL_NAME, c, j), 0);
+    }
+    seq.npu_write32_chain(starts);
+    for (int c = 0; c < COLS; ++c)
+      if (p.grp_first[c + 1] > p.grp_first[c])
+        for (int r = 0; r < ROWS; ++r) seq.lock_release(lk(P0::GO_LOCK_NAME, c, r), 1);
+
+    const uint32_t g_out = (uint32_t)std::min(GROUP, p.panels);
+    const uint32_t w_pieces = 2u * (uint32_t)(pt.P * pt.sub), w_stride = 2u * XS_w, run = g_out * half;
+    for (int b = 0; b < p.NB; ++b) {
+      const uint32_t row0 = (uint32_t)p.block_row0(b);
+      {
+        std_ops::BdBatch bx(seq);
+        for (int c = 0; c < pt.P; ++c) {
+          const npu_utils::shim_channel xch{c, dma_dir::mm2s, P0::SHIM_MM2S_X};
+          if (hs) bx.copy(xch, P0::SHIM_BD_HEAD, Dtype::i32, wb, 0, {1, 1, rows, 16}, {0, 0, 0, 1});
+          bx.copy(xch, P0::SHIM_BD_X, Dtype::i32, x, row0 * xs + (uint32_t)c * ((uint32_t)pt.D / 2), {1, 1, rows, ch}, {0, 0, xs, 1}, true);
+        }
+        bx.emit();
+      }
+      std::vector<int> flights(COLS, 0);
+      for (int i = 0; i < most_grp; ++i) {
+        for (int c = 0; c < COLS; ++c) {
+          const int grp_c = p.grp_first[c + 1] - p.grp_first[c];
+          if (i < grp_c && flights[c] == P0::SLOTS)
+            seq.npu_dma_wait({c, dma_dir::s2mm, P0::SHIM_S2MM_OUT}), --flights[c];
+        }
+        std_ops::BdBatch batch(seq);
+        for (int c = 0; c < COLS; ++c) {
+          const int qg = p.grp_first[c] + i, grp_c = p.grp_first[c + 1] - p.grp_first[c];
+          if (i >= grp_c) continue;
+          ++flights[c];
+          const uint32_t slot = (uint32_t)i % P0::SLOTS, pg = (uint32_t)p.unit_panel(qg);
+          batch.copy({c, dma_dir::s2mm, P0::SHIM_S2MM_OUT}, P0::SHIM_BD_OUT + slot, Dtype::i32, y, row0 * ys + pg * half,
+                     {1, 1, rows, run}, {0, 0, ys, 1}, true);
+          batch.copy({c, dma_dir::mm2s, P0::SHIM_MM2S_WB}, P0::SHIM_BD_WB + slot, Dtype::i32, wb, P0::HEAD_WORDS + pg * pw + XS_w,
+                     {1, w_pieces, WS, SW}, {0, w_stride, SW, 1});
+          if (i > 0)
+            batch.copy({c, dma_dir::mm2s, P0::SHIM_MM2S_WA}, P0::SHIM_BD_WA + slot, Dtype::i32, wb, P0::HEAD_WORDS + pg * pw,
+                       {1, w_pieces, WS, SW}, {0, w_stride, SW, 1});
+        }
+        batch.emit();
+        if (i == 0) {
+          for (int c = 0; c < pt.P; ++c) seq.npu_dma_wait({c, dma_dir::mm2s, P0::SHIM_MM2S_X});
+          std_ops::BdBatch bwa(seq);
+          for (int c = 0; c < COLS; ++c) {
+            const int qg = p.grp_first[c], grp_c = p.grp_first[c + 1] - p.grp_first[c];
+            if (grp_c == 0) continue;
+            const uint32_t pg = (uint32_t)p.unit_panel(qg);
+            bwa.copy({c, dma_dir::mm2s, P0::SHIM_MM2S_WA}, P0::SHIM_BD_WA, Dtype::i32, wb, P0::HEAD_WORDS + pg * pw,
+                     {1, w_pieces, WS, SW}, {0, w_stride, SW, 1});
+          }
+          bwa.emit();
+        }
+      }
+      for (int c = 0; c < COLS; ++c)
+        for (; flights[c] > 0; --flights[c]) seq.npu_dma_wait({c, dma_dir::s2mm, P0::SHIM_S2MM_OUT});
+    }
+    return;
+  }
+
+  // Streamed 2-slot local x mode (P >= 4: arbitrary K > 9504, no upper limit)
+  const uint32_t x_blk = ROWS * XS;
+  auto xa = [&](uint32_t s) { return (uint32_t)q.x_at + s * x_blk; };
+  auto wa = [&](uint32_t s) { return (uint32_t)q.x_at + 2 * x_blk + s * XS; };
   std::vector<std::vector<int>> col_us(COLS);
   size_t most = 0;
   for (int c = 0; c < COLS; ++c) {
-    std::vector<int> &us = col_us[c];
-    for (int u = p.col_first[c]; u < p.col_first[c + 1]; ++u) us.push_back(u);
-    if (us.empty()) continue;
-    if (us.size() % 2) us.push_back(us.back());
-    most = std::max(most, us.size());
+    for (int u = p.col_first[c]; u < p.col_first[c + 1]; ++u) col_us[c].push_back(u);
+    most = std::max(most, col_us[c].size());
   }
   std::vector<uint32_t> ctrl = {mt_s2mm_ctrl(P0::MT_S2MM_X), mt_s2mm_ctrl(P0::MT_S2MM_WA), mt_s2mm_ctrl(P0::MT_S2MM_WB),
-                                mt_mm2s_ctrl(P0::MT_MM2S_X), mt_mm2s_ctrl(P0::MT_MM2S_Y)};
-  for (int r = 0; r < ROWS; ++r) ctrl.push_back(mt_s2mm_ctrl(P0::MT_S2MM_Y0 + r)), ctrl.push_back(mt_mm2s_ctrl(P0::MT_MM2S_W0 + r));
+                                mt_mm2s_ctrl(P0::MT_MM2S_W), mt_mm2s_ctrl(P0::MT_MM2S_Y)};
+  for (int r = 0; r < ROWS; ++r) ctrl.push_back(mt_s2mm_ctrl(P0::MT_S2MM_Y0 + r)), ctrl.push_back(mt_mm2s_ctrl(MT_MM2S_X[r]));
   std::vector<npu_utils::uc_write32> set, bds, starts;
   for (int c = 0; c < COLS; ++c) {
     if (col_us[c].empty()) continue;
@@ -495,28 +862,31 @@ inline void emit(npu_utils::npu_sequence &seq, const Plan &p, Bind x, Bind wb, B
     for (uint32_t s = 0; s < 2; ++s) {
       if (hs) {
         const uint32_t h = mt_s2mm_bd(P0::MT_S2MM_X, (int)s);
-        w32(h, lb + xa(s)), w32(h + 4, bd_w1(0, 1024)), w32(h + 12, Pt);
+        w32(h, lb + xa(s)), w32(h + 4, bd_w1(0, rows * 16u)), w32(h + 8, 0), w32(h + 12, Pt);
+        w32(h + 36, rows << 19 | 16u << 5), w32(h + 40, (s + 1) << 27 | 1u << 26);
       }
       const uint32_t xb = mt_s2mm_bd(P0::MT_S2MM_X, 2 + (int)s);
-      w32(xb, lb + xa(s) + 16 * hs), w32(xb + 4, bd_w1(1, rows * ch)), w32(xb + 12, Pt), w32(xb + 36, rows << 19 | ch << 5);
-      const uint32_t mb = mt_mm2s_bd(P0::MT_MM2S_X, (int)s);
-      w32(mb, lb + xa(s)), w32(mb + 4, bd_w1(1, XS)), w32(mb + 12, Pt), w32(mb + 40, (1 - s) << 27 | 1u << 26 | S << 14);
-    }
-    for (int side = 0; side < 2; ++side)
-      for (int i = 0; i < 4; ++i) {
-        const uint32_t at = mt_s2mm_bd(side ? P0::MT_S2MM_WB : P0::MT_S2MM_WA, i);
-        w32(at, lb + wa(2 * side + i % 2, i / 2)), w32(at + 4, bd_w1(1, XS));
+      const uint32_t lk_xw = bd_w2(true, kMtLockBase + P0::XFREE_ID0 + s, ROWS, kMtLockBase + P0::XREADY_ID0 + s);
+      w32(xb, lb + xa(s) + 16u * hs), w32(xb + 4, bd_w1(ROWS, rows * ch)), w32(xb + 8, lk_xw), w32(xb + 12, Pt);
+      w32(xb + 36, rows << 19 | ch << 5), w32(xb + 40, (3 - s) << 27 | 1u << 26);
+      const uint32_t lk_xr = bd_w2(true, kMtLockBase + P0::XREADY_ID0 + s, 1, kMtLockBase + P0::XFREE_ID0 + s);
+      for (uint32_t r = 0; r < ROWS; ++r) {
+        const uint32_t mb = mt_mm2s_bd(MT_MM2S_X[r], (int)s);
+        w32(mb, lb + xa(s) + r * 64u * Pt), w32(mb + 4, bd_w1(1, XS)), w32(mb + 8, lk_xr), w32(mb + 12, Pt);
+        w32(mb + 40, (1 - s) << 27 | 1u << 26 | S << 14);
       }
-    for (uint32_t r = 0; r < ROWS; ++r)
-      for (uint32_t s = 0; s < 2; ++s) {
-        const uint32_t at = mt_mm2s_bd(P0::MT_MM2S_W0 + (int)r, (int)s);
-        w32(at, lb + wa(r, s)), w32(at + 4, bd_w1(1, XS));
-      }
-    for (uint32_t j = 0; j < 2; ++j) {
-      const uint32_t at = mt_mm2s_bd(P0::MT_MM2S_Y, (int)j);
-      w32(at + 4, bd_w1(ROWS, rows * ROWS * half)), w32(at + 40, (1 - j) << 27 | 1u << 26 | rows << 14);
+      const uint32_t at_w = mt_s2mm_bd(s ? P0::MT_S2MM_WB : P0::MT_S2MM_WA, 0);
+      const uint32_t lk_ww = bd_w2(true, kMtLockBase + P0::WFREE_ID0 + s, 1, kMtLockBase + P0::WREADY_ID0 + s);
+      w32(at_w, lb + wa(s)), w32(at_w + 4, bd_w1(1, XS)), w32(at_w + 8, lk_ww), w32(at_w + 40, 1u << 26);
+      const uint32_t wo = mt_mm2s_bd(P0::MT_MM2S_W, (int)s);
+      const uint32_t lk_wr = bd_w2(true, kMtLockBase + P0::WREADY_ID0 + s, 1, kMtLockBase + P0::WFREE_ID0 + s);
+      w32(wo, lb + wa(s)), w32(wo + 4, bd_w1(1, XS)), w32(wo + 8, lk_wr), w32(wo + 40, (1 - s) << 27 | 1u << 26);
+      const uint32_t g_out = (uint32_t)std::min(GROUP, p.panels);
+      const uint32_t ay = mt_mm2s_bd(P0::MT_MM2S_Y, (int)s);
+      w32(ay + 4, bd_w1(ROWS, rows * g_out * half)), w32(ay + 36, g_out << 19 | half << 5), w32(ay + 40, (1 - s) << 27 | 1u << 26 | rows << 14);
     }
-    const uint32_t word = (uint32_t)(col_us[c].size() / 2) << (P0::RTP_ACT_BITS + P0::RTP_TILES_BITS) | 2u << P0::RTP_ACT_BITS | (uint32_t)p.act;
+    const uint32_t word = (uint32_t)col_us[c].size() << (P0::RTP_ACT_BITS + P0::RTP_TILES_BITS) |
+                          (uint32_t)GROUP << P0::RTP_ACT_BITS | (uint32_t)p.act;
     for (int r = 0; r < ROWS; ++r) {
       const std::string rtp = lk(P0::RTP_BUF_NAME, c, r);
       bds.push_back({seq.buffer_addr(rtp, P0::RTP_IDX_PARAMS), word});
@@ -527,9 +897,11 @@ inline void emit(npu_utils::npu_sequence &seq, const Plan &p, Bind x, Bind wb, B
   seq.npu_write32_chain(bds);
   for (int c = 0; c < COLS; ++c) {
     if (col_us[c].empty()) continue;
-    for (int s = 0; s < 2; ++s) seq.set_lock_value(lk(P0::XFREE_NAME, c, s), 1), seq.set_lock_value(lk(P0::XREADY_NAME, c, s), 0);
-    for (int i = 0; i < 2 * ROWS; ++i) seq.set_lock_value(lk(P0::WFREE_NAME, c, i), 1), seq.set_lock_value(lk(P0::WREADY_NAME, c, i), 0);
-    for (int j = 0; j < 2; ++j) seq.set_lock_value(lk(P0::YFREE_NAME, c, j), ROWS), seq.set_lock_value(lk(P0::YFULL_NAME, c, j), 0);
+    for (int s = 0; s < 2; ++s) {
+      seq.set_lock_value(lk(P0::XFREE_NAME, c, s), ROWS), seq.set_lock_value(lk(P0::XREADY_NAME, c, s), 0);
+      seq.set_lock_value(lk(P0::WFREE_NAME, c, s), 1), seq.set_lock_value(lk(P0::WREADY_NAME, c, s), 0);
+      seq.set_lock_value(lk(P0::YFREE_NAME, c, s), ROWS), seq.set_lock_value(lk(P0::YFULL_NAME, c, s), 0);
+    }
   }
   seq.npu_write32_chain(starts);
   for (int c = 0; c < COLS; ++c)
@@ -541,42 +913,35 @@ inline void emit(npu_utils::npu_sequence &seq, const Plan &p, Bind x, Bind wb, B
     std_ops::BdBatch bh(seq);
     for (int c = 0; c < COLS; ++c)
       if (!col_us[c].empty())
-        bh.copy({c, dma_dir::mm2s, P0::SHIM_MM2S_X}, P0::SHIM_BD_HEAD, Dtype::i32, wb, 0, {1, 1, 2, 1024}, {0, 0, 0, 1});
+        bh.copy({c, dma_dir::mm2s, P0::SHIM_MM2S_X}, P0::SHIM_BD_HEAD, Dtype::i32, wb, 0, {1, 2, rows, 16}, {0, 0, 0, 1});
     bh.emit();
   }
+  const uint32_t g_out = (uint32_t)std::min(GROUP, p.panels);
+  const uint32_t w_pieces = 2u * (uint32_t)pt.P, w_stride = 2u * XS, run = g_out * half;
   for (size_t i = 0; i < most; ++i) {
     for (int c = 0; c < COLS; ++c) {
       const std::vector<int> &us = col_us[c];
       if (i >= us.size()) continue;
-      const int b = us[i] / p.Q;
-      if ((i == 0 || us[i - 1] / p.Q != b) && x_flights[c] == 2)
-        seq.npu_dma_wait({c, dma_dir::mm2s, P0::SHIM_MM2S_X}), --x_flights[c];
-      if (y_flights[c] == P0::SLOTS)
-        seq.npu_dma_wait({c, dma_dir::s2mm, P0::SHIM_S2MM_OUT}), --y_flights[c];
+      if (x_flights[c] == 2) seq.npu_dma_wait({c, dma_dir::mm2s, P0::SHIM_MM2S_X}), --x_flights[c];
+      if (y_flights[c] == P0::SLOTS) seq.npu_dma_wait({c, dma_dir::s2mm, P0::SHIM_S2MM_OUT}), --y_flights[c];
     }
     std_ops::BdBatch batch(seq);
     for (int c = 0; c < COLS; ++c) {
       const std::vector<int> &us = col_us[c];
       if (i >= us.size()) continue;
       const npu_utils::shim_channel xch{c, dma_dir::mm2s, P0::SHIM_MM2S_X}, out{c, dma_dir::s2mm, P0::SHIM_S2MM_OUT};
-      int &run = runs[c], &x_flight = x_flights[c], &y_flight = y_flights[c];
       const int b = us[i] / p.Q, qq = us[i] % p.Q;
-      if (i == 0 || us[i - 1] / p.Q != b) {
-        uint32_t n = 0;
-        for (size_t t = i; t < us.size() && us[t] / p.Q == b; ++t) ++n;
-        const uint32_t at = (uint32_t)p.block_row0(b) * xs;
-        if (pt.P == 1) batch.copy(xch, P0::SHIM_BD_X + run % 2, Dtype::i32, x, at, {1, n, rows, ch}, {0, 0, xs, 1}, true);
-        else batch.copy(xch, P0::SHIM_BD_X + run % 2, Dtype::i32, x, at, {n, (uint32_t)pt.P, rows, ch}, {0, (uint32_t)pt.D / 2, xs, 1}, true);
-        ++run, ++x_flight;
-      }
+      const uint32_t at = (uint32_t)p.block_row0(b) * xs;
+      batch.copy(xch, P0::SHIM_BD_X + runs[c] % 2, Dtype::i32, x, at, {GROUP, (uint32_t)pt.P, rows, ch}, {0, (uint32_t)pt.D / 2, xs, 1}, true);
+      ++runs[c], ++x_flights[c];
       const uint32_t slot = (uint32_t)(i % P0::SLOTS), pg = (uint32_t)p.unit_panel(qq);
       batch.copy({c, dma_dir::mm2s, P0::SHIM_MM2S_WA}, P0::SHIM_BD_WA + slot, Dtype::i32, wb, P0::HEAD_WORDS + pg * pw,
-                 {(uint32_t)pt.P, 2, S, SW}, {XS, pw, SW, 1});
-      batch.copy({c, dma_dir::mm2s, P0::SHIM_MM2S_WB}, P0::SHIM_BD_WB + slot, Dtype::i32, wb, P0::HEAD_WORDS + (pg + 2) * pw,
-                 {(uint32_t)pt.P, 2, S, SW}, {XS, pw, SW, 1});
-      batch.copy(out, P0::SHIM_BD_OUT + slot, Dtype::i32, y, (uint32_t)p.block_row0(b) * ys + pg * half, {1, 1, rows, ROWS * half},
+                 {1, w_pieces, S, SW}, {0, w_stride, SW, 1});
+      batch.copy({c, dma_dir::mm2s, P0::SHIM_MM2S_WB}, P0::SHIM_BD_WB + slot, Dtype::i32, wb, P0::HEAD_WORDS + pg * pw + XS,
+                 {1, w_pieces, S, SW}, {0, w_stride, SW, 1});
+      batch.copy(out, P0::SHIM_BD_OUT + slot, Dtype::i32, y, (uint32_t)p.block_row0(b) * ys + pg * half, {1, 1, rows, run},
                  {0, 0, ys, 1}, true);
-      ++y_flight;
+      ++y_flights[c];
     }
     batch.emit();
   }
@@ -606,17 +971,14 @@ struct metadata : npu_utils::npu_metadata {
 
 namespace mm {
 
-/// K above every resident image (K padded to K_PAD > X_K): the call goes to mm_k / mm_glu_k, and the weights have the mm_k pack. A rule of K
-/// only (the resident images are slower at each L: NOTES.md), so weight_bytes(), the packs and plan() agree for each K.
 inline bool k_streamed(int k, bool bias) { return layout(k, bias).k_pad > (mm_img::STEPS_MAX - 1) * K_INNER; }
 
-// ------------------------------------------------------------------ plan
-/// What a call does: the image and its split, the layout, the segments of L, the y groups of N and the groups of each column.
 struct Plan {
   const Image *img = nullptr;
   const Split *split = nullptr;
   int group = 0;                // the y group of the call (panels): even, 4 .. split->group_max
   int w_bufs = 0, y_bufs = 0;   // W buffers (3 when they fit, else 2), y buffers (2 when they fit, else 1)
+  int pool = 1;                 // mem tiles sharing one W stream via cyclic inter-MEM reads (1 .. POOL_MAX)
   int seg_rows = 0;             // rows of the x block: 64 x ROWS x passes
   Layout lay{};
   int L = 0, N = 0; // N: rounded up to N_PAD (GLU: the gate and up rows together; y has N / 2 columns)
@@ -631,23 +993,66 @@ struct Plan {
   const char *name() const { return streamed ? k_plan.img->name : img->name; }
 };
 
-/// The model time of a call on image `q`, split `s`, y group `g` (us): its fixed time + (panel_ns + k_ns K / 2048) for each panel of the
-/// busiest column in each segment of L. A segment always computes its whole block, so L counts only in segments. Fitted (calib.py).
-inline double cost_us(const Image &q, const Split &s, int g, int L, int panels, int k_pad) {
+/// The model time of a call on image `q`, split `s`, y group `g` (us), including `pool` (1..3) and `w_bcast` M-partitioned waves.
+inline double cost_us(const Image &q, const Split &s, int g, int L, int panels, int k_pad, int pool = 1, Act act = Act::none, int y_bufs = 2) {
   const long seg_rows = 64L * q.rows * s.passes, segs = (L + seg_rows - 1) / seg_rows, groups = (panels + g - 1) / g;
-  const double rows = segs == 1 ? (double)L : (double)(segs * seg_rows); // one segment: a short call moves only its L rows
-  const int gi = (g - 4) / 2;
+  if (q.w_bcast) {
+    const long wave_rows = COLS * seg_rows, full_waves = L / wave_rows, rem_rows = L % wave_rows;
+    const double eff_panels = (double)(groups * g);
+    const double tail_grp_pen = (panels % g) ? 18.0 : 0.0;
+    const Layout lay_est = layout(k_pad, false);
+    const Arena ar_est = arena(q, s, lay_est, g, y_bufs, 1);
+    const bool w_ovlp = (ar_est.w_mode == 1 || ar_est.w_mode == 2 || ar_est.w_mode == 6);
+    const double tile_ns = 1.70 * k_pad + (act == Act::gelu ? 1950.0 : q.glu ? 1450.0 : 0.0);
+    auto wave_cost = [&](double r_col, int yb_w, int g_w, bool ovlp) {
+      const double x_us = 48.0 + (3.0 * r_col * k_pad * 2.0) / 115e3;
+      const double comp_us = 1e-3 * (r_col / 256.0) * eff_panels * tile_ns;
+      const double w_us = (eff_panels * 64.0 * k_pad * 2.0) / 124e3;
+      const double y_jump_us = ((eff_panels / std::max(1, g_w)) * 7.2) * (r_col / 256.0);
+      const double y_data_us = (3.0 * r_col * eff_panels * q.n_out * 2.0) / 105e3;
+      const double core_w = ovlp ? (std::max(comp_us, w_us) + 0.28 * std::min(comp_us, w_us)) : (comp_us + 0.85 * w_us);
+      const double body = yb_w == 2 ? core_w + 0.70 * y_jump_us + std::max(0.0, y_data_us - 0.85 * core_w)
+                                    : core_w + y_data_us + y_jump_us;
+      return x_us + body + tail_grp_pen;
+    };
+    double total = 52.0 + (double)full_waves * wave_cost((double)seg_rows, y_bufs, g, w_ovlp);
+    if (rem_rows > 0 || full_waves == 0) {
+      double tail_r = (double)seg_rows;
+      int tail_yb = y_bufs, tail_g = g;
+      bool tail_ovlp = w_ovlp;
+      if (full_waves > 0 && s.passes > 1 && rem_rows <= 768)
+        tail_r = 256.0, tail_yb = 2, tail_g = std::min(panels, 16), tail_ovlp = true, total += 18.0;
+      else if (full_waves > 0 && s.passes == 4 && rem_rows <= 1536 && k_pad <= 2048)
+        tail_r = 512.0, tail_ovlp = true, total += 18.0;
+      total += wave_cost(tail_r, tail_yb, tail_g, tail_ovlp);
+    }
+    return total;
+  }
+  const int gi = g < 4 ? 0 : (g - 4) / 2;
+  // M-parallel skinny-N: when groups == 1 and segs > 1 (N = 64 or 128), segments distribute across all 3 columns.
+  const long eff_segs = (groups == 1 && pool == 1 && segs > 1) ? (segs + COLS - 1) / COLS : segs;
   const double busy = (double)(((groups + COLS - 1) / COLS) * g);
-  return s.cost_fixed_us[gi] + 1e-3 * busy * (s.cost_panel_ns[gi] * segs + s.cost_k_ns[gi] * segs * k_pad / 2048.0 + s.cost_row_ns[gi] * rows / 64.0);
+  const double eff_p = pool > 1 ? 0.7 * busy + 0.3 * ((double)(groups * g) / COLS) : busy;
+  const double rows = segs == 1 ? (double)L : (double)(eff_segs * seg_rows);
+  double pn = s.cost_panel_ns[gi];
+  if (s.passes == 2 && g == 6 && y_bufs == 2) pn = 180.0;
+  // On dedicated AXI Intf 1 (S2MM 1), g = 8 emits 1 KiB contiguous Y bursts/row (~145 ns/64 rows vs 311 ns on shared S2MM 0).
+  const double rn = (s.passes == 1 && g == 8 && !q.glu && y_bufs == 2) ? 145.0 : s.cost_row_ns[gi];
+  const double seg_w = pn + s.cost_k_ns[gi] * k_pad / 2048.0;
+  // Per-wave X DDR read cost (~8 us per 256 rows at K=2048) favors larger q.rows when skinny-N is X-dominated.
+  const double x_wave_us = (panels < 4 ? 6.5 : 0.0) * (double)eff_segs * (k_pad / 2048.0);
+  const long full_segs = L / seg_rows, waves = full_segs / pool, rem_full = full_segs % pool, tail_rows = L % seg_rows;
+  const long w_reads = pool <= 1 ? eff_segs : waves + (rem_full > 0) + (tail_rows > 0);
+  const long saved_reads = eff_segs - w_reads;
+  const int phases = pool <= 1 ? 1 : (waves > 0) + (rem_full > 0) + (tail_rows > 0);
+  const double alpha = act == Act::gelu ? 0.36 : q.glu ? 0.42 : (s.passes > 1 ? 0.28 : s.parts > 1 ? 0.18 : 0.54);
+  const double save_ns = (double)saved_reads * alpha * seg_w;
+  const double y_w = (double)pool * (double)seg_rows * (double)g * (double)(q.n_out / 2);
+  const double yb1_pen = y_bufs == 1 ? 1100.0 * (double)w_reads * std::max(0.0, (y_w - 65536.0) / 32768.0) : 0.0;
+  return s.cost_fixed_us[gi] + x_wave_us + 20.0 * std::max(0, phases - 1) +
+         1e-3 * eff_p * (seg_w * eff_segs + rn * rows / 64.0 - save_ns + yb1_pen);
 }
 
-/// The plan of y = act(x wb^T + b) (pure). The image, the split and the y group: the least cost_us among the ones whose buffers fit the mem tile
-/// (2 W buffers, 1 y buffer) for K, with the even groups from 4 up to the group of the split (and at most N / 64 panels). Then 3 W buffers if they
-/// fit, and 2 y buffers if they fit too. Test forces: `force` the index in kImages, `force_split` the split index, `force_group` the group,
-/// `force_wbufs` 2 or 3, `force_ybufs` 1 or 2 (0 / -1: the plan picks); a forced buffer count that does not fit throws. A tie: the first image and
-/// split, then the larger group. `glu` (y = act(gate) up, N = the gate and up rows together, y has N / 2 columns): only the GLU image serves it,
-/// and only it serves `glu` (act none, gelu or silu); a plain call may not have act silu. A K above X_K (k_streamed) with no `force`: the plan of
-/// mm_k / mm_glu_k (p.streamed).
 inline Plan plan(int k, int L, int N, Act act = Act::none, bool bias = false, int force = -1, int force_group = 0, int force_wbufs = 0, bool glu = false,
                  int force_split = -1, int force_ybufs = 0) {
   if (L <= 0 || N <= 0) throw std::invalid_argument(std::format("mm: L {} and N {} must be positive", L, N));
@@ -662,31 +1067,92 @@ inline Plan plan(int k, int L, int N, Act act = Act::none, bool bias = false, in
     p.streamed = true, p.k_plan = mm_k::plan(k, L, N, act, bias, glu);
     return p;
   }
+  const bool allow_pool = !std::getenv("MM_POOL") || std::atoi(std::getenv("MM_POOL")) != 0;
+  const int forced_pool = std::getenv("MM_POOL") ? std::atoi(std::getenv("MM_POOL")) : 0;
+  const bool allow_wbcast = std::getenv("MM_WBCAST") && std::atoi(std::getenv("MM_WBCAST")) != 0;
   double best = 0;
   for (int i = 0; i < (int)std::size(kImages); ++i) {
     const Image &q = kImages[i];
     if ((force >= 0 && force != i) || (bool)q.glu != glu || p.lay.k_pad > q.k_cap) continue;
+    if (q.w_bcast && force < 0 && !allow_wbcast) continue;
+    if (q.w_bcast && force_wbufs == W_BUFS_MIN) continue;
     for (int si = 0; si < q.split_count; ++si) {
       const Split &s = q.splits[si];
       if (force_split >= 0 && force_split != si) continue;
-      for (int g = GROUP_MIN; g <= s.group_max && g <= p.panels; g += 2) {
-        if ((force_group && force_group != g) || !arena(q, s, p.lay, g, 1).fits(W_BUFS_MIN)) continue;
-        const double c = cost_us(q, s, g, L, p.panels, p.lay.k_pad);
-        if (!p.img || c < best || (c == best && g > p.group && p.split == &s)) p.img = &q, p.split = &s, p.group = g, best = c;
+      const int seg_r = 64 * q.rows * s.passes, full_segs = L / seg_r;
+      std::vector<int> gs;
+      if (q.w_bcast) {
+        if (p.panels == 1) gs.push_back(1);
+        else {
+          if (s.passes > 1) gs.push_back(1);
+          for (int g : {2, 4, 6, 8, 12, 16, 24, 32})
+            if (g <= s.group_max && g <= p.panels) gs.push_back(g);
+        }
+      } else if (p.panels >= 4) {
+        if (force_group == 2) gs.push_back(2);
+        for (int g = 4; g <= s.group_max && g <= p.panels; g += 2) gs.push_back(g);
+      } else if (p.panels == 2) {
+        gs.push_back(2);
+      } else if (s.parts == 2) {
+        gs.push_back(1);
+      }
+      for (int g : gs) {
+        if (force_group && force_group != g) continue;
+        const int grps = (p.panels + g - 1) / g;
+        const int max_u = (!q.w_bcast && allow_pool) ? std::min({POOL_MAX, COLS, grps, std::max(1, full_segs)}) : 1;
+        for (int u = 1; u <= max_u; ++u) {
+          if (!q.w_bcast && forced_pool > 0 && u != forced_pool && max_u >= forced_pool) continue;
+          const int req_w = q.w_bcast ? W_BUFS_MAX : (force_wbufs ? force_wbufs : W_BUFS_MIN);
+          const int req_y = force_ybufs ? force_ybufs : 1;
+          if ((s.parts == 2 && u > 1 && req_w > 2) || !arena(q, s, p.lay, g, req_y, u).fits(req_w)) {
+            if (u == 1 && !arena(q, s, p.lay, g, 1, 1).fits(q.w_bcast ? W_BUFS_MAX : W_BUFS_MIN)) break;
+            continue;
+          }
+          const int max_w_u = (s.parts == 2 && u > 1) ? W_BUFS_MIN : W_BUFS_MAX;
+          const int wb_u = q.w_bcast ? W_BUFS_MAX : (force_wbufs ? force_wbufs : arena(q, s, p.lay, g, 1, u).fits(max_w_u) ? max_w_u : W_BUFS_MIN);
+          const int yb_u = force_ybufs ? force_ybufs : arena(q, s, p.lay, g, Y_BUFS_MAX, u).fits(wb_u) ? Y_BUFS_MAX : 1;
+          if (!q.w_bcast && !forced_pool && u > 1 && s.passes > 1 && (yb_u < 2 || u > 2)) continue;
+          const double c = cost_us(q, s, g, L, p.panels, p.lay.k_pad, u, act, yb_u);
+          if (!p.img || c < best || (c == best && g > p.group && p.split == &s && p.pool == u))
+            p.img = &q, p.split = &s, p.group = g, p.pool = u, p.w_bufs = wb_u, p.y_bufs = yb_u, best = c;
+        }
       }
     }
   }
   if (!p.img) {
-    int most = 0;
-    for (const Image &q : kImages) most = std::max(most, q.k_cap);
-    throw std::invalid_argument(std::format("mm: no image for K {} (padded {}), N {} ({} panels): the largest K of an image is {} (the mem tile holds the x "
-                                            "block and the W buffers), the smallest y group is 4 panels (N 256)", k, p.lay.k_pad, N, p.panels, most));
+    if (force_wbufs || force_ybufs) {
+      for (int i = 0; i < (int)std::size(kImages); ++i) {
+        const Image &q = kImages[i];
+        if ((force >= 0 && force != i) || (bool)q.glu != glu || p.lay.k_pad > q.k_cap) continue;
+        if (q.w_bcast && force < 0 && !allow_wbcast) continue;
+        for (int si = 0; si < q.split_count; ++si) {
+          const Split &s = q.splits[si];
+          if (force_split >= 0 && force_split != si) continue;
+          std::vector<int> gs;
+          if (p.panels >= 4) {
+            for (int g = 4; g <= s.group_max && g <= p.panels; g += 2) gs.push_back(g);
+          } else if (p.panels == 2) {
+            gs.push_back(2);
+          } else if (s.parts == 2) {
+            gs.push_back(1);
+          }
+          for (int g : gs)
+            if ((!force_group || force_group == g) && arena(q, s, p.lay, g, 1, 1).fits(W_BUFS_MIN))
+              p.img = &q, p.split = &s, p.group = g, p.pool = 1, p.w_bufs = force_wbufs ? force_wbufs : W_BUFS_MIN,
+              p.y_bufs = force_ybufs ? force_ybufs : 1;
+        }
+      }
+    }
+    if (!p.img) {
+      int most = 0;
+      for (const Image &q : kImages) most = std::max(most, q.k_cap);
+      throw std::invalid_argument(std::format("mm: no image for K {} (padded {}), N {} ({} panels): the largest K of an image is {} (the mem tile holds the x "
+                                              "block and the W buffers)", k, p.lay.k_pad, N, p.panels, most));
+    }
   }
   const Image &q = *p.img;
   const Split &s = *p.split;
-  p.w_bufs = force_wbufs ? force_wbufs : arena(q, s, p.lay, p.group, 1).fits(W_BUFS_MAX) ? W_BUFS_MAX : W_BUFS_MIN;
-  p.y_bufs = force_ybufs ? force_ybufs : arena(q, s, p.lay, p.group, Y_BUFS_MAX).fits(p.w_bufs) ? Y_BUFS_MAX : 1;
-  if (!arena(q, s, p.lay, p.group, p.y_bufs).fits(p.w_bufs))
+  if ((s.parts == 2 && p.pool > 1 && p.w_bufs > 2) || !arena(q, s, p.lay, p.group, p.y_bufs, p.pool).fits(p.w_bufs))
     throw std::invalid_argument(std::format("mm: {} split {} group {}: {} W buffers and {} y buffers do not fit for K {}", q.name, s.name, p.group,
                                             p.w_bufs, p.y_bufs, k));
   p.seg_rows = 64 * q.rows * s.passes;
@@ -749,21 +1215,15 @@ inline void pack_weights(int k, uint8_t *dst, const uint16_t *w_blocks, const ui
        bias, n_bias);
 }
 
-/// W as rows ([N][K] bf16) -> dst (as pack_weights).
 inline void pack_rows(int k, uint8_t *dst, const uint16_t *w, const uint16_t *bias, int n_bias, int N) {
   pack(k, bias != nullptr, dst, N, [&](int n, int kk) { return w[(size_t)n * k + kk]; }, bias, n_bias);
 }
 
-/// W as the "wb" output of dequant holds it ([N / 64][K / 32][64][32] bf16; K a multiple of 32) -> dst (as pack_weights).
 inline void pack_from_dequant(int k, uint8_t *dst, const uint16_t *wb, const uint16_t *bias, int n_bias, int N) {
   pack(k, bias != nullptr, dst, N,
        [&](int n, int kk) { return wb[(((size_t)(n / N_TILE) * (k / 32) + kk / 32) * N_TILE + n % N_TILE) * 32 + kk % 32]; }, bias, n_bias);
 }
 
-/// The GLU weights: gate[n_half][K] and up[n_half][K] (bf16 rows) -> dst. Panel p (64 rows of W) is gate rows 32 p .. 32 p + 31 over up rows 32 p ..
-/// 32 p + 31 (the layout of mm_xr_glu: a weight buffer of the static GLU programs works as it is). n_half is a multiple of 32; the bias (nullptr: none)
-/// is the gate bias and the up bias. The buffer size is weight_bytes(k, 2 n_half, bias != nullptr). The pack functions above copy any panel
-/// as it is, so a source that is in the panel layout (for example the dequant output) needs no GLU flag.
 inline void pack_glu_rows(int k, uint8_t *dst, const uint16_t *gate, const uint16_t *up, const uint16_t *bias_gate, const uint16_t *bias_up, int n_half) {
   if (n_half % (N_TILE / 2)) throw std::invalid_argument(std::format("mm: GLU n_half {} must be a multiple of {}", n_half, N_TILE / 2));
   const int half = N_TILE / 2;
@@ -784,15 +1244,11 @@ inline void pack_glu_rows(int k, uint8_t *dst, const uint16_t *gate, const uint1
        bias_gate ? bias_pan.data() : nullptr, 2 * n_half);
 }
 
-// ------------------------------------------------------------------ the sequence
-/// The sequence of plan `p`. All actions run on uC 0: the tokens of all shims go to the controller of column 0. In each segment the
-/// groups of the columns go in turns, so a wait of one column does not stop the others. x_stride, y_stride: bf16 between rows (0: K,
-/// the y width).
 inline void emit(npu_utils::npu_sequence &seq, const Plan &p, Bind x, Bind wb, Bind y, int x_stride = 0, int y_stride = 0) {
   if (p.streamed) return mm_k::emit(seq, p.k_plan, x, wb, y, x_stride, y_stride);
   const Image &q = *p.img;
   const Layout &lay = p.lay;
-  const uint32_t half_out = (uint32_t)q.n_out / 2; // int32 of the y of a row and panel (GLU: 16)
+  const uint32_t half_out = (uint32_t)q.n_out / 2;
   const uint32_t x_row = (uint32_t)lay.x_words(), xs = x_stride ? (uint32_t)x_stride / 2 : x_row;
   const uint32_t y_row = (uint32_t)p.panels * half_out, ys = y_stride ? (uint32_t)y_stride / 2 : y_row, run = (uint32_t)p.group * half_out;
   if ((x_stride | y_stride) % 2 || xs < x_row || ys < y_row || xs >= (1u << 22) || ys >= (1u << 22))
@@ -800,116 +1256,335 @@ inline void emit(npu_utils::npu_sequence &seq, const Plan &p, Bind x, Bind wb, B
                                             "stride has 22 bits of words)", x_stride, y_stride, lay.k, y_row * 2));
   const uint32_t steps = (uint32_t)lay.steps, head = (uint32_t)HEAD_ROWS * (uint32_t)lay.head_words(), panel = steps * STEP_WORDS;
   const uint32_t parts = (uint32_t)p.split->parts, steps_a = parts == 1 ? steps : (steps + 1) / 2, steps_b = parts == 1 ? steps : steps - steps_a;
-  const uint32_t w_pieces = (uint32_t)p.group * parts / 2; // pieces of a group that go to one W channel
-  const uint32_t piece_stride = panel * 2 / parts;         // from a piece of a channel to its next one
+  const uint32_t w_pieces = (uint32_t)p.group * parts / 2;
+  const uint32_t piece_stride = panel * 2 / parts;
   const uint32_t at_b = parts == 1 ? panel : steps_a * STEP_WORDS;
   const uint32_t xp = (uint32_t)lay.xp, pw = (uint32_t)lay.pw;
-  const int trim_mode = std::getenv("MM_TRIM") ? std::atoi(std::getenv("MM_TRIM")) : 3; // 1: x, 2: y, 3: both
-  const bool one_short = p.segs == 1 && p.L < p.seg_rows; // one short segment: the block has L rows, no copies of the rows
-  const bool trim = one_short && (trim_mode & 1), trim_y = one_short && (trim_mode & 2);
-  const uint32_t seg_eff = trim ? (uint32_t)p.L : (uint32_t)p.seg_rows, seg_y = trim_y ? (uint32_t)p.L : (uint32_t)p.seg_rows;
-  const std::vector<Wr> ws = mem_tile_writes(q, *p.split, lay, p.group, trim ? p.L : 0, trim_y ? p.L : 0, p.w_bufs, p.y_bufs);
-  std::set<uint32_t> resets;
-  for (const Wr &w : ws)
-    if (w.mask == 2) resets.insert(w.offset);
-  std::vector<npu_utils::uc_write32> set, bds, starts;
-  int most = 0;
-  for (int c = 0; c < COLS; ++c) {
-    const int groups_c = p.col_first[c + 1] - p.col_first[c];
-    most = std::max(most, groups_c);
-    if (groups_c == 0) continue;
-    for (const Wr &w : ws) {
-      const npu_utils::uc_write32 u = {seq.tile_addr(c, MEM_ROW, w.offset), w.value};
-      if (w.mask == 2) (w.value ? set : bds).push_back(u);
-      else if (!w.mask) (resets.count(w.offset - 4) ? starts : bds).push_back(u);
-    }
-    const uint32_t word = (uint32_t)(groups_c * p.segs) << (RTP_ACT_BITS + RTP_TILES_BITS) |
-                          (uint32_t)(p.group * p.split->passes) << RTP_ACT_BITS | (uint32_t)p.act;
-    for (int r = 0; r < q.rows; ++r) {
-      const std::string rtp = std::format("{}_{}_{}", q.rtp_name, c, r);
-      bds.push_back({seq.buffer_addr(rtp, RTP_IDX_PARAMS), word});
-      bds.push_back({seq.buffer_addr(rtp, RTP_IDX_STEPS), steps});
-    }
-  }
-  seq.npu_write32_chain(set);
-  seq.npu_write32_chain(bds);
-  for (int c = 0; c < COLS; ++c) {
-    if (p.col_first[c + 1] == p.col_first[c]) continue;
-    for (const Wr &w : ws)
-      if (w.mask >= kLockFree && w.mask <= kLockYFull)
-        seq.set_lock_value(std::format("{}_{}_{}", w.mask == kLockFree ? q.wfree_name : w.mask == kLockReady ? q.wready_name : w.mask == kLockYFree ? q.yfree_name : q.yfull_name, c, w.offset), w.value);
-      else if (w.mask && w.mask != 2)
-        seq.npu_maskwrite32(c, MEM_ROW, w.offset, w.value, w.mask);
-  }
-  seq.npu_write32_chain(starts);
-  for (int c = 0; c < COLS; ++c)
-    if (p.col_first[c + 1] > p.col_first[c])
-      for (int r = 0; r < q.rows; ++r) seq.lock_release(std::format("{}_{}_{}", q.go_name, c, r), 1);
+  const int trim_mode = std::getenv("MM_TRIM") ? std::atoi(std::getenv("MM_TRIM")) : 3;
 
-  for (int seg = 0; seg < p.segs; ++seg) {
-    const uint32_t row0 = (uint32_t)seg * p.seg_rows, rows = std::min<uint32_t>(seg_eff, p.L - row0);
-    const uint32_t again = seg_eff / rows, rest = seg_eff % rows, again_y = seg_y / rows, rest_y = seg_y % rows;
-    {
-      std_ops::BdBatch bx(seq);
-      auto x_copy_b = [&](const npu_utils::shim_channel &ch, uint32_t bd, uint32_t at, uint32_t ag, uint32_t rw, bool tok) {
-        if (xp == 1) bx.copy(ch, bd, Dtype::i32, x, at, {1, ag, rw, x_row}, {0, 0, xs, 1}, tok);
-        else bx.copy(ch, bd, Dtype::i32, x, at, {ag, rw, xp, pw}, {0, xs, pw, 1}, tok);
-      };
+  if (q.w_bcast) {
+    auto run_wbcast_phase = [&](const Split &sp, int grp, int yb, int row_start, int rows_rem) {
+      const int seg_r = 64 * q.rows * sp.passes, wave_r = COLS * seg_r;
+      const int n_wv = std::max(1, (rows_rem + wave_r - 1) / wave_r);
+      const bool wave_y = p.L >= seg_r;
+      const int grps = (p.panels + grp - 1) / grp, n_full_grps = p.panels / grp;
+      const bool has_tail_grp = (p.panels % grp) != 0;
+      const uint32_t run_g = (uint32_t)grp * half_out;
+      const Arena ar = arena(q, sp, lay, grp, yb, 1);
+
+      std::vector<std::vector<Wr>> col_ws(COLS);
+      std::vector<npu_utils::uc_write32> set, bds, starts;
       for (int c = 0; c < COLS; ++c) {
-        if (p.col_first[c + 1] == p.col_first[c]) continue;
-        const npu_utils::shim_channel ch{c, dma_dir::mm2s, SHIM_MM2S_X};
-        if (head) bx.linear(ch, SHIM_BD_HEAD, Dtype::i32, wb, 0, seg_eff * (uint32_t)lay.head_words());
-        x_copy_b(ch, SHIM_BD_X, row0 * xs, again, rows, rest == 0);
-        if (rest) x_copy_b(ch, SHIM_BD_X + 1, row0 * xs, 1, rest, true);
-      }
-      bx.emit();
-    }
-    std::vector<int> flights(COLS, 0);
-    for (int i = 0; i < most; ++i) {
-      for (int c = 0; c < COLS; ++c) {
-        const int groups_c = p.col_first[c + 1] - p.col_first[c];
-        if (i < groups_c && flights[c] == SLOTS)
-          seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_S2MM_OUT}), --flights[c];
-      }
-      std_ops::BdBatch batch(seq);
-      for (int c = 0; c < COLS; ++c) {
-        const int g = p.col_first[c] + i, groups_c = p.col_first[c + 1] - p.col_first[c];
-        if (i >= groups_c) continue;
-        ++flights[c];
-        const npu_utils::shim_channel out{c, dma_dir::s2mm, SHIM_S2MM_OUT};
-        const uint32_t slot = (uint32_t)(g - p.col_first[c]) % SLOTS, pg = (uint32_t)p.group_panel(g);
-        const uint32_t y_at = row0 * ys + pg * half_out;
-        uint32_t turn = 1;
-        if (rows < kSpreadRows)
-          turn = std::min({again_y, kSpreadTurns, (uint32_t)(p.col_first[c + 1] - g), ((uint32_t)p.panels - pg) / (uint32_t)p.group});
-        const uint32_t more = again_y % turn, bd = SHIM_BD_OUT + 3 * slot;
-        batch.copy(out, bd, Dtype::i32, y, y_at, {again_y / turn, turn, rows, run}, {0, run, ys, 1}, !more && !rest_y);
-        if (more) batch.copy(out, bd + 1, Dtype::i32, y, y_at, {1, more, rows, run}, {0, run, ys, 1}, !rest_y);
-        if (rest_y) batch.copy(out, bd + 2, Dtype::i32, y, y_at, {1, 1, rest_y, run}, {0, 0, ys, 1}, true);
-        batch.copy({c, dma_dir::mm2s, SHIM_MM2S_WB}, SHIM_BD_WB + slot, Dtype::i32, wb, head + pg * panel + at_b,
-                   {1, w_pieces, steps_b, STEP_WORDS}, {0, piece_stride, STEP_WORDS, 1});
-        if (i > 0)
-          batch.copy({c, dma_dir::mm2s, SHIM_MM2S_WA}, SHIM_BD_WA + slot, Dtype::i32, wb, head + pg * panel,
-                     {1, w_pieces, steps_a, STEP_WORDS}, {0, piece_stride, STEP_WORDS, 1});
-      }
-      batch.emit();
-      if (i == 0) {
-        for (int c = 0; c < COLS; ++c)
-          if (p.col_first[c + 1] > p.col_first[c])
-            seq.npu_dma_wait({c, dma_dir::mm2s, SHIM_MM2S_X});
-        std_ops::BdBatch bwa(seq);
-        for (int c = 0; c < COLS; ++c) {
-          const int g = p.col_first[c], groups_c = p.col_first[c + 1] - p.col_first[c];
-          if (groups_c == 0) continue;
-          const uint32_t pg = (uint32_t)p.group_panel(g);
-          bwa.copy({c, dma_dir::mm2s, SHIM_MM2S_WA}, SHIM_BD_WA, Dtype::i32, wb, head + pg * panel,
-                   {1, w_pieces, steps_a, STEP_WORDS}, {0, piece_stride, STEP_WORDS, 1});
+        col_ws[c] = mem_tile_writes(q, sp, lay, grp, 0, 0, W_BUFS_MAX, yb, c, 1, true, wave_y);
+        std::set<uint32_t> resets;
+        for (const Wr &w : col_ws[c])
+          if (w.mask == 2) resets.insert(w.offset);
+        for (const Wr &w : col_ws[c]) {
+          const npu_utils::uc_write32 u = {seq.tile_addr(c, MEM_ROW, w.offset), w.value};
+          if (w.mask == 2) (w.value ? set : bds).push_back(u);
+          else if (!w.mask) (resets.count(w.offset - 4) ? starts : bds).push_back(u);
         }
-        bwa.emit();
+        const uint32_t word = (uint32_t)(grps * n_wv) << (RTP_ACT_BITS + RTP_TILES_BITS) |
+                              (uint32_t)(grp * sp.passes) << RTP_ACT_BITS | (uint32_t)p.act;
+        for (int r = 0; r < q.rows; ++r) {
+          const std::string rtp = std::format("{}_{}_{}", q.rtp_name, c, r);
+          bds.push_back({seq.buffer_addr(rtp, RTP_IDX_PARAMS), word});
+          bds.push_back({seq.buffer_addr(rtp, RTP_IDX_STEPS), steps});
+        }
+      }
+      seq.npu_write32_chain(set);
+      seq.npu_write32_chain(bds);
+      for (int c = 0; c < COLS; ++c) {
+        for (const Wr &w : col_ws[c])
+          if (w.mask >= kLockFree && w.mask <= kLockYFull)
+            seq.set_lock_value(std::format("{}_{}_{}", w.mask == kLockFree ? q.wfree_name : w.mask == kLockReady ? q.wready_name : w.mask == kLockYFree ? q.yfree_name : q.yfull_name, c, w.offset), w.value);
+          else if (w.mask && w.mask != 2)
+            seq.npu_maskwrite32(c, MEM_ROW, w.offset, w.value, w.mask);
+      }
+      seq.npu_write32_chain(starts);
+      for (int c = 0; c < COLS; ++c)
+        for (int r = 0; r < q.rows; ++r) seq.lock_release(std::format("{}_{}_{}", q.go_name, c, r), 1);
+
+      uint32_t y_par[COLS] = {};
+      int w_rot = 0;
+      auto enqueue_y_run = [&](std_ops::BdBatch &bx, int c, int m) {
+        const uint32_t sq = seq.tile_addr(c, MEM_ROW, mt_mm2s_ctrl(MT_MM2S_Y) + 4), s_p = y_par[c];
+        if (m % 2 == 0) {
+          const int pre = m / 2 - 1;
+          if (pre > 0) bx.write(sq, ((uint32_t)(pre - 1) << 16) | (5u * s_p + 0u));
+          bx.write(sq, 5u * s_p + 2u);
+        } else {
+          const int pre = (m - 1) / 2;
+          if (pre > 0) bx.write(sq, ((uint32_t)(pre - 1) << 16) | (5u * s_p + 0u));
+          bx.write(sq, 5u * s_p + 4u);
+          y_par[c] ^= 1u;
+        }
+      };
+      auto push_w_run = [&](std_ops::BdBatch &bw, uint32_t bd_id, int p_base, int m_panels) {
+        if (sp.parts == 1) {
+          for (int sc = 0; sc < COLS; ++sc) {
+            const int off_p = (sc - w_rot + COLS) % COLS;
+            const int cnt = off_p < m_panels ? (m_panels - 1 - off_p) / COLS + 1 : 0;
+            if (cnt > 0)
+              bw.copy({sc, dma_dir::mm2s, SHIM_MM2S_WA}, bd_id, Dtype::i32, wb, head + (uint32_t)(p_base + off_p) * panel,
+                      {(uint32_t)cnt, 1, steps, STEP_WORDS}, {3u * panel, 0, STEP_WORDS, 1});
+          }
+          w_rot = (w_rot + m_panels) % COLS;
+        } else if (ar.w_mode == 6) {
+          const uint32_t hp[3] = {ar.ha, ar.hb, ar.hc};
+          const uint32_t fh[3] = {0, ar.ha, ar.ha + ar.hb};
+          for (int sc = 0; sc < COLS; ++sc)
+            bw.copy({sc, dma_dir::mm2s, SHIM_MM2S_WA}, bd_id, Dtype::i32, wb, head + (uint32_t)p_base * panel + fh[sc] * STEP_WORDS,
+                    {(uint32_t)m_panels, 2, hp[sc], STEP_WORDS}, {panel, ar.half_steps * STEP_WORDS, STEP_WORDS, 1});
+        } else {
+          const uint32_t st_p[3] = {ar.steps_a, ar.steps_b, ar.steps_c};
+          const uint32_t off_s[3] = {0, ar.steps_a, ar.steps_a + ar.steps_b};
+          for (int sc = 0; sc < COLS; ++sc)
+            bw.copy({sc, dma_dir::mm2s, SHIM_MM2S_WA}, bd_id, Dtype::i32, wb, head + (uint32_t)p_base * panel + off_s[sc] * STEP_WORDS,
+                    {(uint32_t)m_panels, 1, st_p[sc], STEP_WORDS}, {panel, 0, STEP_WORDS, 1});
+        }
+      };
+
+      for (int wv = 0; wv < n_wv; ++wv) {
+        uint32_t r0_col[COLS] = {};
+        {
+          std_ops::BdBatch bx(seq);
+          auto x_copy_b = [&](const npu_utils::shim_channel &ch, uint32_t bd, uint32_t at, uint32_t ag, uint32_t rw, bool tok) {
+            if (xp == 1) bx.copy(ch, bd, Dtype::i32, x, at, {1, ag, rw, x_row}, {0, 0, xs, 1}, tok);
+            else bx.copy(ch, bd, Dtype::i32, x, at, {ag, rw, xp, pw}, {0, xs, pw, 1}, tok);
+          };
+          for (int c = 0; c < COLS; ++c) {
+            r0_col[c] = wave_y ? (uint32_t)std::min(row_start + (wv * COLS + c) * seg_r, p.L - seg_r) : 0u;
+            const uint32_t valid_r = wave_y ? (uint32_t)seg_r : (uint32_t)p.L;
+            const uint32_t again = (uint32_t)seg_r / valid_r, rest = (uint32_t)seg_r % valid_r;
+            const npu_utils::shim_channel xch{c, dma_dir::mm2s, SHIM_MM2S_X};
+            if (head) bx.copy(xch, SHIM_BD_HEAD, Dtype::i32, wb, 0, {1, 1, (uint32_t)seg_r, (uint32_t)lay.head_words()}, {0, 0, 0, 1});
+            x_copy_b(xch, SHIM_BD_X, r0_col[c] * xs, again, valid_r, rest == 0);
+            if (rest) x_copy_b(xch, SHIM_BD_X + 1, r0_col[c] * xs, 1, rest, true);
+            if (wave_y) {
+              const npu_utils::shim_channel out{c, dma_dir::s2mm, SHIM_S2MM_OUT};
+              if (n_full_grps > 0) {
+                enqueue_y_run(bx, c, n_full_grps);
+                bx.copy(out, SHIM_BD_OUT, Dtype::i32, y, r0_col[c] * ys,
+                        {(uint32_t)n_full_grps, 1, (uint32_t)seg_r, run_g}, {run_g, 0, ys, 1}, !has_tail_grp);
+              }
+              if (has_tail_grp) {
+                enqueue_y_run(bx, c, 1);
+                bx.copy(out, SHIM_BD_OUT + 1, Dtype::i32, y, r0_col[c] * ys + (uint32_t)(p.panels - grp) * half_out,
+                        {1, 1, (uint32_t)seg_r, run_g}, {0, 0, ys, 1}, true);
+              }
+            }
+          }
+          bx.emit();
+        }
+        for (int c = 0; c < COLS; ++c) seq.npu_dma_wait({c, dma_dir::mm2s, SHIM_MM2S_X});
+        {
+          std_ops::BdBatch bw(seq);
+          if (n_full_grps > 0) push_w_run(bw, SHIM_BD_WA, 0, n_full_grps * grp);
+          if (has_tail_grp) push_w_run(bw, SHIM_BD_WA + 1, p.panels - grp, grp);
+          bw.emit();
+        }
+        if (wave_y) {
+          for (int c = 0; c < COLS; ++c) seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_S2MM_OUT});
+        } else {
+          std::vector<int> flights(COLS, 0);
+          const uint32_t valid_r = (uint32_t)p.L, again_y = (uint32_t)seg_r / valid_r, rest_y = (uint32_t)seg_r % valid_r;
+          for (int g = 0; g < grps; ++g) {
+            for (int c = 0; c < COLS; ++c)
+              if (flights[c] == SLOTS) seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_S2MM_OUT}), --flights[c];
+            std_ops::BdBatch by(seq);
+            const uint32_t slot = (uint32_t)g % SLOTS, pg = (uint32_t)std::min(g * grp, p.panels - grp), bd = SHIM_BD_OUT + 3 * slot;
+            for (int c = 0; c < COLS; ++c) {
+              ++flights[c];
+              const npu_utils::shim_channel out{c, dma_dir::s2mm, SHIM_S2MM_OUT};
+              const uint32_t y_at = pg * half_out;
+              by.copy(out, bd, Dtype::i32, y, y_at, {again_y, 1, valid_r, run_g}, {0, 0, ys, 1}, !rest_y);
+              if (rest_y) by.copy(out, bd + 2, Dtype::i32, y, y_at, {1, 1, rest_y, run_g}, {0, 0, ys, 1}, true);
+            }
+            by.emit();
+          }
+          for (int c = 0; c < COLS; ++c)
+            for (; flights[c] > 0; --flights[c]) seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_S2MM_OUT});
+        }
+      }
+    };
+
+    const int wave_rows = COLS * p.seg_rows, full_waves = p.L / wave_rows, rem_rows = p.L % wave_rows;
+    if (full_waves > 0 && rem_rows > 0 && p.split->passes > 1) {
+      const Split *tail_sp = nullptr;
+      if (rem_rows <= 768) tail_sp = &q.splits[2];
+      else if (p.split->passes == 4 && rem_rows <= 1536 && arena(q, q.splits[1], lay, 1, 1, 1).fits(W_BUFS_MAX)) tail_sp = &q.splits[1];
+      if (tail_sp) {
+        int tail_g = p.panels == 1 ? 1 : 2;
+        for (int g : {2, 4, 6, 8, 12, 16, 24, 32})
+          if (g <= tail_sp->group_max && g <= p.panels && arena(q, *tail_sp, lay, g, Y_BUFS_MAX, 1).fits(W_BUFS_MAX)) tail_g = g;
+        const int tail_yb = arena(q, *tail_sp, lay, tail_g, Y_BUFS_MAX, 1).fits(W_BUFS_MAX) ? Y_BUFS_MAX : 1;
+        run_wbcast_phase(*p.split, p.group, p.y_bufs, 0, full_waves * wave_rows);
+        run_wbcast_phase(*tail_sp, tail_g, tail_yb, full_waves * wave_rows, rem_rows);
+        return;
       }
     }
+    run_wbcast_phase(*p.split, p.group, p.y_bufs, 0, p.L);
+    return;
+  }
+
+  auto run_phase = [&](int U, int seg_start, int n_waves, bool one_short_phase, bool m_par = false) {
+    const bool trim = one_short_phase && (trim_mode & 1), trim_y = one_short_phase && (trim_mode & 2);
+    const uint32_t seg_eff = trim ? (uint32_t)(p.L - seg_start * p.seg_rows) : (uint32_t)p.seg_rows;
+    const uint32_t seg_y = trim_y ? (uint32_t)(p.L - seg_start * p.seg_rows) : (uint32_t)p.seg_rows;
+    int col_g0[COLS] = {}, col_gc[COLS] = {}, col_waves[COLS] = {};
+    int most_c = 0;
+    for (int c = 0; c < COLS; ++c) {
+      if (m_par) {
+        const int rem = p.segs - seg_start - c;
+        col_waves[c] = rem > 0 ? std::min(n_waves, (rem + COLS - 1) / COLS) : 0;
+        col_g0[c] = 0;
+        col_gc[c] = col_waves[c] > 0 ? 1 : 0;
+      } else {
+        col_g0[c] = p.col_first[c];
+        col_gc[c] = p.col_first[c + 1] - p.col_first[c];
+        col_waves[c] = col_gc[c] > 0 ? n_waves : 0;
+      }
+      most_c = std::max(most_c, col_gc[c]);
+    }
+    std::vector<std::vector<Wr>> col_ws(COLS);
+    std::vector<npu_utils::uc_write32> set, bds, starts;
+    for (int c = 0; c < COLS; ++c) {
+      if (col_waves[c] == 0) continue;
+      col_ws[c] = mem_tile_writes(q, *p.split, lay, p.group, trim ? (int)seg_eff : 0, trim_y ? (int)seg_y : 0, p.w_bufs, p.y_bufs, c, U, true);
+      std::set<uint32_t> resets;
+      for (const Wr &w : col_ws[c])
+        if (w.mask == 2) resets.insert(w.offset);
+      for (const Wr &w : col_ws[c]) {
+        const npu_utils::uc_write32 u = {seq.tile_addr(c, MEM_ROW, w.offset), w.value};
+        if (w.mask == 2) (w.value ? set : bds).push_back(u);
+        else if (!w.mask) (resets.count(w.offset - 4) ? starts : bds).push_back(u);
+      }
+      const uint32_t word = (uint32_t)(col_gc[c] * col_waves[c]) << (RTP_ACT_BITS + RTP_TILES_BITS) |
+                            (uint32_t)(p.group * p.split->passes * U) << RTP_ACT_BITS | (uint32_t)p.act;
+      for (int r = 0; r < q.rows; ++r) {
+        const std::string rtp = std::format("{}_{}_{}", q.rtp_name, c, r);
+        bds.push_back({seq.buffer_addr(rtp, RTP_IDX_PARAMS), word});
+        bds.push_back({seq.buffer_addr(rtp, RTP_IDX_STEPS), steps});
+      }
+    }
+    seq.npu_write32_chain(set);
+    seq.npu_write32_chain(bds);
+    for (int c = 0; c < COLS; ++c) {
+      if (col_waves[c] == 0) continue;
+      for (const Wr &w : col_ws[c])
+        if (w.mask >= kLockFree && w.mask <= kLockYFull)
+          seq.set_lock_value(std::format("{}_{}_{}", w.mask == kLockFree ? q.wfree_name : w.mask == kLockReady ? q.wready_name : w.mask == kLockYFree ? q.yfree_name : q.yfull_name, c, w.offset), w.value);
+        else if (w.mask && w.mask != 2)
+          seq.npu_maskwrite32(c, MEM_ROW, w.offset, w.value, w.mask);
+    }
+    seq.npu_write32_chain(starts);
     for (int c = 0; c < COLS; ++c)
-      for (; flights[c] > 0; --flights[c]) seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_S2MM_OUT});
+      if (col_waves[c] > 0)
+        for (int r = 0; r < q.rows; ++r) seq.lock_release(std::format("{}_{}_{}", q.go_name, c, r), 1);
+
+    for (int wv = 0; wv < n_waves; ++wv) {
+      const int seg0 = seg_start + wv * (m_par ? COLS : U);
+      {
+        std_ops::BdBatch bx(seq);
+        auto x_copy_b = [&](const npu_utils::shim_channel &ch, uint32_t bd, uint32_t at, uint32_t ag, uint32_t rw, bool tok) {
+          if (xp == 1) bx.copy(ch, bd, Dtype::i32, x, at, {1, ag, rw, x_row}, {0, 0, xs, 1}, tok);
+          else bx.copy(ch, bd, Dtype::i32, x, at, {ag, rw, xp, pw}, {0, xs, pw, 1}, tok);
+        };
+        for (int c = 0; c < COLS; ++c) {
+          if (wv >= col_waves[c]) continue;
+          const uint32_t s_idx = (uint32_t)(m_par ? seg0 + c : seg0 + load_seg_off(c, U));
+          const uint32_t row0 = s_idx * (uint32_t)p.seg_rows, rows = std::min<uint32_t>(seg_eff, p.L - row0);
+          const uint32_t again = seg_eff / rows, rest = seg_eff % rows;
+          const npu_utils::shim_channel ch{c, dma_dir::mm2s, SHIM_MM2S_X};
+          if (head) bx.linear(ch, SHIM_BD_HEAD, Dtype::i32, wb, 0, seg_eff * (uint32_t)lay.head_words());
+          x_copy_b(ch, SHIM_BD_X, row0 * xs, again, rows, rest == 0);
+          if (rest) x_copy_b(ch, SHIM_BD_X + 1, row0 * xs, 1, rest, true);
+        }
+        bx.emit();
+      }
+      std::vector<int> flights(COLS, 0);
+      for (int i = 0; i < most_c; ++i) {
+        for (int c = 0; c < COLS; ++c) {
+          if (wv < col_waves[c] && i < col_gc[c] && flights[c] == SLOTS)
+            seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_S2MM_OUT}), --flights[c];
+        }
+        std_ops::BdBatch batch(seq);
+        for (int c = 0; c < COLS; ++c) {
+          if (wv >= col_waves[c] || i >= col_gc[c]) continue;
+          const int g = col_g0[c] + i;
+          ++flights[c];
+          const npu_utils::shim_channel out{c, dma_dir::s2mm, SHIM_S2MM_OUT};
+          const uint32_t slot = (uint32_t)i % SLOTS, pg = (uint32_t)p.group_panel(g), bd = SHIM_BD_OUT + 3 * slot;
+          if (U == 1) {
+            const uint32_t s_cur = (uint32_t)(m_par ? seg0 + c : seg0);
+            const uint32_t row0 = s_cur * (uint32_t)p.seg_rows, rows = std::min<uint32_t>(seg_eff, p.L - row0);
+            const uint32_t again_y = seg_y / rows, rest_y = seg_y % rows, y_at = row0 * ys + pg * half_out;
+            uint32_t turn = 1;
+            if (rows < kSpreadRows)
+              turn = std::min({again_y, kSpreadTurns, (uint32_t)(col_gc[c] - i), ((uint32_t)p.panels - pg) / (uint32_t)p.group});
+            const uint32_t more = again_y % turn;
+            batch.copy(out, bd, Dtype::i32, y, y_at, {again_y / turn, turn, rows, run}, {0, run, ys, 1}, !more && !rest_y);
+            if (more) batch.copy(out, bd + 1, Dtype::i32, y, y_at, {1, more, rows, run}, {0, run, ys, 1}, !rest_y);
+            if (rest_y) batch.copy(out, bd + 2, Dtype::i32, y, y_at, {1, 1, rest_y, run}, {0, 0, ys, 1}, true);
+          } else {
+            struct SegRun { int s0, cnt; };
+            std::vector<SegRun> runs_y;
+            for (int u = 0; u < U; ++u) {
+              const int s_cur = seg0 + seg_off_of(c, u, U);
+              if (!runs_y.empty() && runs_y.back().s0 + runs_y.back().cnt == s_cur) ++runs_y.back().cnt;
+              else runs_y.push_back({s_cur, 1});
+            }
+            for (size_t ri = 0; ri < runs_y.size(); ++ri) {
+              const uint32_t y_at = (uint32_t)(runs_y[ri].s0 * p.seg_rows) * ys + pg * half_out;
+              batch.copy(out, bd + (uint32_t)ri, Dtype::i32, y, y_at, {1, 1, (uint32_t)(runs_y[ri].cnt * p.seg_rows), run}, {0, 0, ys, 1},
+                         ri + 1 == runs_y.size());
+            }
+          }
+          batch.copy({c, dma_dir::mm2s, SHIM_MM2S_WB}, SHIM_BD_WB + slot, Dtype::i32, wb, head + pg * panel + at_b,
+                     {1, w_pieces, steps_b, STEP_WORDS}, {0, piece_stride, STEP_WORDS, 1});
+          if (i > 0)
+            batch.copy({c, dma_dir::mm2s, SHIM_MM2S_WA}, SHIM_BD_WA + slot, Dtype::i32, wb, head + pg * panel,
+                       {1, w_pieces, steps_a, STEP_WORDS}, {0, piece_stride, STEP_WORDS, 1});
+        }
+        batch.emit();
+        if (i == 0) {
+          for (int c = 0; c < COLS; ++c)
+            if (wv < col_waves[c]) seq.npu_dma_wait({c, dma_dir::mm2s, SHIM_MM2S_X});
+          std_ops::BdBatch bwa(seq);
+          for (int c = 0; c < COLS; ++c) {
+            if (wv >= col_waves[c] || col_gc[c] == 0) continue;
+            const uint32_t pg = (uint32_t)p.group_panel(col_g0[c]);
+            bwa.copy({c, dma_dir::mm2s, SHIM_MM2S_WA}, SHIM_BD_WA, Dtype::i32, wb, head + pg * panel,
+                     {1, w_pieces, steps_a, STEP_WORDS}, {0, piece_stride, STEP_WORDS, 1});
+          }
+          bwa.emit();
+        }
+      }
+      for (int c = 0; c < COLS; ++c)
+        for (; flights[c] > 0; --flights[c]) seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_S2MM_OUT});
+    }
+  };
+
+  if (p.pool <= 1) {
+    if (p.groups == 1 && p.segs > 1)
+      run_phase(1, 0, (p.segs + COLS - 1) / COLS, false, true);
+    else
+      run_phase(1, 0, p.segs, p.segs == 1 && p.L < p.seg_rows);
+  } else {
+    const int full_segs = p.L / p.seg_rows, waves = full_segs / p.pool, rem_full = full_segs % p.pool;
+    const bool has_tail = (p.L % p.seg_rows) != 0;
+    int cur = 0;
+    if (waves > 0) run_phase(p.pool, cur, waves, false), cur += waves * p.pool;
+    if (rem_full > 0) {
+      if (rem_full == 1 && has_tail) run_phase(1, cur, 2, false), cur += 2;
+      else {
+        run_phase(rem_full, cur, 1, false), cur += rem_full;
+        if (has_tail) run_phase(1, cur, 1, true);
+      }
+    } else if (has_tail) {
+      run_phase(1, cur, 1, true);
+    }
   }
 }
 

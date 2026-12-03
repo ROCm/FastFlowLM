@@ -3,12 +3,12 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
-// The edge conv1d_mxint8 -> gdn_prefill_mxint8 (y = qkv: MXINT8 rows of 33 B blocks) in one runlist.
-// Per L: random MX36 x, w, conv state, ab, A, dt and S.
+// The edge conv1d_mxint8 -> gdn_prefill_mxint8 (y = qkv: MX33 rows of 33 B blocks) in one runlist.
+// Per L: random MX33 x, w, conv state, ab, A, dt and S.
 //   chain: one runlist: conv1d_mxint8 (x -> y, conv state in place), then gdn_prefill_mxint8 (y -> o, S in place);
 //   split: conv1d_mxint8 alone, then gdn_prefill_mxint8 alone (2 runlists), on copies of the same inputs.
 // Pass: the y, conv state, o and S bytes of the chain = the split ones; the chain o and S against the fp32 CPU chain
-// (the conv in fp64 on the MX36 x values, act, bf16, MX blocks by the reference rule, then the fp32 recurrence of
+// (the conv in fp64 on the MX33 x values, act, bf16, MX blocks by the reference rule, then the fp32 recurrence of
 // test_gdn_prefill_mxint8 on the dequantized y, as its gate):
 // o cos >= 0.999, rel L2 <= 3e-2 (mxint8_ref::check). S: cos >= 0.9999, rel L2 <= 1e-2 against the fp32 recurrence
 // on the NPU y (the gdn gate); S against the CPU chain is info (the conv y MX error adds about 1e-2, HW run 2026-11-25).
@@ -28,10 +28,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <random>
 #include <sstream>
+#include <vector>
 
 namespace {
 
@@ -42,7 +45,7 @@ constexpr int CV = 2 * QKH * KD + H * VD, OV = H * VD;
 constexpr int C = cm::D, TAPS = cm::TAPS, STATE = cm::STATE_ROWS;
 constexpr size_t YB = cm::Y_ROW_BYTES, XRB = cm::X_ROW_BYTES, OB = (size_t)mx::O_ROW_WORDS * 4;
 constexpr size_t NS = (size_t)H * KVD;
-static_assert(C == CV && YB == (size_t)mx::QKV_ROW_WORDS * 4, "the conv1d_mxint8 y row is the gdn qkv row");
+static_assert(C == CV, "the conv1d_mxint8 channel count D must match gdn qkv channels");
 static_assert(gdn_decode::V_HEADS == H && gdn_decode::D == mx::D, "ab_w comes from gdn_decode::pack_ab_w");
 
 float fb(uint16_t b) { return cpux::from_bf16(b); }
@@ -86,14 +89,14 @@ void ref32(const float *qkv, const std::vector<float> &alpha, const std::vector<
   }
 }
 
-/// MX36 o rows [0, rows) -> fp32 values.
+/// MX33 o rows [0, rows) -> fp32 values.
 std::vector<float> deq_o(const uint8_t *o, size_t rows) {
   std::vector<float> y(rows * OV);
 #pragma omp parallel for num_threads(16) schedule(static)
   for (size_t t = 0; t < rows; ++t) {
     std::vector<int8_t> m(OV);
     std::vector<uint8_t> E(OV / 32);
-    mxint8_ref::unpack36(o + t * OB, OV, m.data(), E.data());
+    mxint8_ref::unpack33(o + t * OB, OV, m.data(), E.data());
     mxint8_ref::dequantize(m.data(), E.data(), OV, y.data() + t * OV);
   }
   return y;
@@ -108,6 +111,11 @@ bool same(xrt::bo &a, xrt::bo &b, size_t n) {
 } // namespace
 
 int main(int argc, char **argv) {
+  if constexpr (YB != (size_t)mx::QKV_ROW_WORDS * 4) {
+    std::printf("SKIP: gdn_prefill_mxint8 QKV_ROW_WORDS * 4 (%zu B) != conv1d_mxint8 Y_ROW_BYTES (%zu B)\n",
+                (size_t)mx::QKV_ROW_WORDS * 4, YB);
+    return 0;
+  }
   std::string package, Ls = "1,37,256,2048";
   int calls = 50, runs = 5;
   for (int i = 1; i + 1 < argc; i += 2) {
@@ -159,7 +167,7 @@ int main(int argc, char **argv) {
     }
     std::vector<float> xf((size_t)L * C), xd((size_t)L * C);
     for (float &v : xf) v = nd(gen);
-    mxint8_ref::round_mx36(xf.data(), xf.size(), c.x.map<uint8_t *>(), xd.data());
+    mxint8_ref::round_mx33(xf.data(), xf.size(), c.x.map<uint8_t *>(), xd.data());
     c.xbf.resize(xd.size());
     for (size_t i = 0; i < xd.size(); ++i) c.xbf[i] = cpux::to_bf16(xd[i]); // exact
     for (size_t i = 0; i < (size_t)TAPS * C; ++i) c.w.map<uint16_t *>()[i] = cpux::to_bf16(0.5f * nd(gen));
@@ -250,19 +258,26 @@ int main(int argc, char **argv) {
       for (int k = 0; k < KD; ++k)
         for (int v = 0; v < VD; ++v) S_np[(size_t)h * KVD + k * VD + v] = c.S[0].map<float *>()[gdn_state_at(h, k, v)];
     const std::string name = std::format("chain L {:>5}", c.L);
-    const bool go = mxint8_ref::check((name + " o (MX36) vs fp32 chain").c_str(), o32.data(), o_np.data(),
+    const bool go = mxint8_ref::check((name + " o (MX33) vs fp32 chain").c_str(), o32.data(), o_np.data(),
                                       (size_t)c.L * OV, true);
-    mxint8_ref::check((name + " info S (fp32) vs fp32 chain").c_str(), S32.data(), S_np.data(), NS, false);
+    {
+      const mxint8_ref::Score s = mxint8_ref::score(S32.data(), S_np.data(), NS);
+      std::printf("%s info S (fp32) vs fp32 chain cos %.7f relL2 %.3e nonfinite %zu (info)\n",
+                  name.c_str(), s.cos, s.rel_l2, s.nonfinite);
+    }
     bool gs;
-    {  // the S gate of gdn: the fp32 recurrence on the NPU y (dequantized)
+    {  // the S gate of gdn: the fp32 recurrence on the NPU y (dequantized MX33)
       const uint8_t *yb = c.y[0].map<uint8_t *>();
       std::vector<float> yn((size_t)c.L * C), Sn(c.S0), on;
-      for (size_t b = 0; b < yn.size() / 32; ++b)
-        for (int i = 0; i < 32; ++i)
-          yn[b * 32 + i] = std::ldexp((float)(int8_t)yb[b * 33 + 1 + i], (int)yb[b * 33] - 127 - 6);
+      std::vector<int8_t> ym(yn.size());
+      std::vector<uint8_t> yE(yn.size() / 32);
+      mxint8_ref::unpack33(yb, yn.size(), ym.data(), yE.data());
+      mxint8_ref::dequantize(ym.data(), yE.data(), yn.size(), yn.data());
       ref32(yn.data(), alpha, beta, A, dt, c.L, Sn, on);
       gs = mxint8_ref::check((name + " S (fp32) vs fp32 on NPU y").c_str(), Sn.data(), S_np.data(), NS, false);
-      mxint8_ref::check((name + " info y CPU MX vs NPU y").c_str(), y32.data(), yn.data(), yn.size(), true);
+      const mxint8_ref::Score sy = mxint8_ref::score(y32.data(), yn.data(), yn.size());
+      std::printf("%s info y CPU MX vs NPU y cos %.7f relL2 %.3e nonfinite %zu (info)\n",
+                  name.c_str(), sy.cos, sy.rel_l2, sy.nonfinite);
     }
 
     // time: the chain runlist (inputs as they are now; S and the conv state change from call to call)

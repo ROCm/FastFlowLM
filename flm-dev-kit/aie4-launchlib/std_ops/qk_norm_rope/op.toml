@@ -40,13 +40,13 @@ trace_toml = "trace_mxint8.toml"
 [designs.mxint8.asms]
 qk_norm_rope_mx = ["kernel/asm/qn_heads.s", "kernel/asm/qnr_mx.s"]
 [designs.mxint8.io]
-in = { pos = "int32", qkv = "mx36", norm = "bf16", rope = "bf16" }
-out = { q = "mx36" }
+in = { pos = "int32", qkv = "mx33", norm = "bf16", rope = "bf16" }
+out = { q = "mx33" }
 inout = { k = "mx33", v = "mx33" }
 notes = ""
 [[designs.mxint8.combo]]
 name = "mxint8_default"
-types = { pos = "int32", qkv = "mx36", norm = "bf16", rope = "bf16", q = "mx36", k = "mx33", v = "mx33" }
+types = { pos = "int32", qkv = "mx33", norm = "bf16", rope = "bf16", q = "mx33", k = "mx33", v = "mx33" }
 mode = ""
 program = "qk_norm_rope_mx"
 api = "metadata"

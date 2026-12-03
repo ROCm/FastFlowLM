@@ -4,8 +4,8 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 // rms_add_mxint8 over L rows on up to COLS * CORES cores (iron/rms_add_mxint8_design.py).
-//   x [L][D] bf16, r [L][D] bf16 (FMT_R == FMT_BF16) or [L][R_ROW_BYTES] MX36 (FMT_R == FMT_MX36),
-//   w [D] bf16, y [L][Y_ROW_BYTES] MX36, and (when FMT_OUT_H != FMT_NONE) h [L][D] bf16.
+//   x [L][D] bf16, r [L][D] bf16 (FMT_R == FMT_BF16) or [L][R_ROW_BYTES] MX33 (FMT_R == FMT_MX33),
+//   w [D] bf16, y [L][Y_ROW_BYTES] MX33, and (when FMT_OUT_H != FMT_NONE) h [L][D] bf16.
 // 6-argument sequence/metadata takes separate (y, h) Binds; 5-argument sequence/metadata
 // keeps backwards compatibility with yh = [y | h] (h at yh + L * D * 2 bytes), or takes y
 // alone when FMT_OUT_H == FMT_NONE.
@@ -16,6 +16,7 @@
 
 #include "npu_utils/bind.hpp"
 #include "rms_add_mxint8_params.hpp"
+#include "seq_common.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -51,14 +52,13 @@ inline void sequence(npu_utils::npu_sequence &seq, int L, Bind x, Bind r, Bind w
     throw std::invalid_argument(std::format("rms_add_mxint8: L {} is too large (32-bit BD byte offset)", L));
   constexpr uint32_t Y_WORDS = Y_ROW_BYTES / 4;
   constexpr uint32_t R_WORDS = R_ROW_BYTES / 4;
-  std::vector<npu_utils::uc_write32> rtp;
+  std_ops::BdBatch batch(seq);
   for (int c = 0; c < COLS; ++c) {
     const uint32_t n = (uint32_t)column_rows(L, c).count;
     for (int k = 0; n && k < CORES; ++k)
-      rtp.push_back({seq.buffer_addr(std::format("{}_{}_{}", RTP_BUF_NAME, c, k), RTP_IDX_ROW_COUNT),
-                     (n + CORES - 1) / CORES});
+      batch.write(seq.buffer_addr(std::format("{}_{}_{}", RTP_BUF_NAME, c, k), RTP_IDX_ROW_COUNT),
+                  (n + CORES - 1) / CORES);
   }
-  seq.npu_write32_chain(rtp);
   for (int c = 0; c < COLS; ++c) {
     const Range rows = column_rows(L, c);
     if (!rows.count)
@@ -68,25 +68,26 @@ inline void sequence(npu_utils::npu_sequence &seq, int L, Bind x, Bind r, Bind w
     const uint32_t n = (uint32_t)rows.count, at = (uint32_t)rows.first * D,
                    r_at = (uint32_t)rows.first * R_WORDS, y_at = (uint32_t)rows.first * Y_WORDS;
     const uint32_t pad = (CORES - n % CORES) % CORES;
-    shim_copy(seq, xch, SHIM_BD_W, Dtype::bf16, w, 0, {1, 1, CORES + pad, D}, {0, 0, 0, 1});
+    batch.copy(xch, SHIM_BD_W, Dtype::bf16, w, 0, {1, 1, CORES + pad, D}, {0, 0, 0, 1});
     if (pad) {
-      if constexpr (FMT_R == FMT_MX36)
-        shim_copy(seq, rch, SHIM_BD_R_PAD, Dtype::word, r, r_at, {1, 1, pad, R_WORDS}, {0, 0, 0, 1});
+      if constexpr (FMT_R == FMT_MX33)
+        batch.copy(rch, SHIM_BD_R_PAD, Dtype::word, r, r_at, {1, 1, pad, R_WORDS}, {0, 0, 0, 1});
       else
-        shim_copy(seq, rch, SHIM_BD_R_PAD, Dtype::bf16, r, at, {1, 1, pad, D}, {0, 0, 0, 1});
-      shim_copy(seq, ych, SHIM_BD_OUT_Y_PAD, Dtype::word, y, y_at, {1, 1, pad, Y_WORDS}, {0, 0, 0, 1});
+        batch.copy(rch, SHIM_BD_R_PAD, Dtype::bf16, r, at, {1, 1, pad, D}, {0, 0, 0, 1});
+      batch.copy(ych, SHIM_BD_OUT_Y_PAD, Dtype::word, y, y_at, {1, 1, pad, Y_WORDS}, {0, 0, 0, 1});
       if constexpr (FMT_OUT_H != FMT_NONE)
-        shim_copy(seq, hch, SHIM_BD_OUT_H_PAD, Dtype::bf16, h, at, {1, 1, pad, D}, {0, 0, 0, 1});
+        batch.copy(hch, SHIM_BD_OUT_H_PAD, Dtype::bf16, h, at, {1, 1, pad, D}, {0, 0, 0, 1});
     }
-    shim_linear(seq, xch, SHIM_BD_X, Dtype::bf16, x, at, n * D);
-    if constexpr (FMT_R == FMT_MX36)
-      shim_linear(seq, rch, SHIM_BD_R, Dtype::word, r, r_at, n * R_WORDS);
+    batch.linear(xch, SHIM_BD_X, Dtype::bf16, x, at, n * D);
+    if constexpr (FMT_R == FMT_MX33)
+      batch.linear(rch, SHIM_BD_R, Dtype::word, r, r_at, n * R_WORDS);
     else
-      shim_linear(seq, rch, SHIM_BD_R, Dtype::bf16, r, at, n * D);
-    shim_linear(seq, ych, SHIM_BD_OUT_Y, Dtype::word, y, y_at, n * Y_WORDS, true);
+      batch.linear(rch, SHIM_BD_R, Dtype::bf16, r, at, n * D);
+    batch.linear(ych, SHIM_BD_OUT_Y, Dtype::word, y, y_at, n * Y_WORDS, true);
     if constexpr (FMT_OUT_H != FMT_NONE)
-      shim_linear(seq, hch, SHIM_BD_OUT_H, Dtype::bf16, h, at, n * D, true);
+      batch.linear(hch, SHIM_BD_OUT_H, Dtype::bf16, h, at, n * D, true);
   }
+  batch.emit();
   for (int c = 0; c < COLS; ++c)
     if (column_rows(L, c).count) {
       seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_S2MM_OUT_Y});

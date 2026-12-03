@@ -2,10 +2,11 @@
 	.text
 	.section	.text.gdn_deq_asm,"ax",@progbits
 	.globl	gdn_deq_asm
-	.p2align	4
+	.p2align	5
 	.type	gdn_deq_asm,@function
 gdn_deq_asm:
-	mov	r26, r8 ;	movs	p5, p1 ;	mova	m4, #132
+	mov	r26, r8 ;	movs	p5, p1
+	movs	m4, r1
 	mova	r8, #777 ;	mov	p4, p0 ;	add	r20, r0, #-4 ;	movs	m6, r1
 	mov	m5, r2
 	movs	p0, p5 ;	movx	r24, #0
@@ -47,6 +48,7 @@ gdn_deq_asm_loop:
 	vst.conv.bf16.fp32	dma5, [p2], #128
 	nop
 	mov	r8, r26
+	.p2align	5
 .Lgdn_deq_asm_end:
 	.size	gdn_deq_asm, .Lgdn_deq_asm_end-gdn_deq_asm
 	.section	.stack_sizes,"o",@progbits,.text.gdn_deq_asm

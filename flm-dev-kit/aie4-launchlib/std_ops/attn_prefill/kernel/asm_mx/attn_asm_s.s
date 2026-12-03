@@ -7,97 +7,83 @@
 qk_mx64:
 	mov	r26, r8
 	mov	r27, r9
+	mov	r28, m2
 	movx	r8, #777
 	movx	r9, #776
 	movx	crintmmode, #2
 	movx	r24, #0
 	movx	r21, #2
+	movx	r22, #4
+	movxm	m2, #8448
+	mov	p3, p0
+	mov	p4, p0
+	nop
+	nop
+	nop
+	padds	[p4], m2
+	nop
+	movs	i0, #0
+	vldb.fill	[p0, lf0, r24]
+	nop
+	nop
+	.p2align	5
+.Lqk_pre:
+	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	add	r22, r22, #-1
+	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	jnz	r22, #.Lqk_pre
+	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	nop
+	nop
+	nop
+	nop
 	nop
 	.p2align	5
 .Lqk_body:
-	mova	r25, #0 ;	movs	p5, p1
+	mova	r25, #0 ;	movs	p5, p1 ;	vmov	mxi_zb, mxi_za
 	movs	i0, #0
 	vlda.fill	[p1, lf1, r25] ;	vldb.fill	[p0, lf0, r24]
 	vlda.pop	mxi_y0, [p1, lf1, r25]
-	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.fill	[p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.fill	[p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.fill	[p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.fill	[p0, lf0, r24]
+	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma0, dma0, mxi_x0, mxi_zb, r8
+	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma1, dma1, mxi_x2, mxi_zb, r8
+	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma2, dma2, mxi_x0, mxi_zb, r8
+	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma3, dma3, mxi_x2, mxi_zb, r8
+	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma4, dma4, mxi_x0, mxi_zb, r8
+	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma5, dma5, mxi_x2, mxi_zb, r8
+	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma6, dma6, mxi_x0, mxi_zb, r8
+	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma7, dma7, mxi_x2, mxi_zb, r8
+	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma8, dma8, mxi_x0, mxi_zb, r8
+	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma9, dma9, mxi_x2, mxi_zb, r8
+	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma10, dma10, mxi_x0, mxi_zb, r8
+	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma11, dma11, mxi_x2, mxi_zb, r8
+	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma12, dma12, mxi_x0, mxi_zb, r8
+	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma13, dma13, mxi_x2, mxi_zb, r8
+	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma14, dma14, mxi_x0, mxi_zb, r8
+	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma15, dma15, mxi_x2, mxi_zb, r8
+	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma16, dma16, mxi_x0, mxi_zb, r8
+	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma17, dma17, mxi_x2, mxi_zb, r8
+	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vlda.pop	mxi_y0, [p1, lf1, r25] ;	mmac.f	dma18, dma18, mxi_x0, mxi_zb, r8
+	vlda.pop	mxi_y1, [p1, lf1, r25] ;	mmac.f	dma19, dma19, mxi_x2, mxi_zb, r8
 	nop
-	nop
-	nop
-	movs	i0, #0
-	vmov	mxi_zb, mxi_za
-	nop
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma0, dma0, mxi_x0, mxi_zb, r8
-	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma1, dma1, mxi_x2, mxi_zb, r8
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.fill	[p0, lf0, r24] ;	mmac.f	dma2, dma2, mxi_x0, mxi_zb, r8
-	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma3, dma3, mxi_x2, mxi_zb, r8
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma4, dma4, mxi_x0, mxi_zb, r8
-	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma5, dma5, mxi_x2, mxi_zb, r8
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma6, dma6, mxi_x0, mxi_zb, r8
-	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma7, dma7, mxi_x2, mxi_zb, r8
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.fill	[p0, lf0, r24] ;	mmac.f	dma8, dma8, mxi_x0, mxi_zb, r8
-	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma9, dma9, mxi_x2, mxi_zb, r8
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma10, dma10, mxi_x0, mxi_zb, r8
-	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma11, dma11, mxi_x2, mxi_zb, r8
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma12, dma12, mxi_x0, mxi_zb, r8
-	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma13, dma13, mxi_x2, mxi_zb, r8
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.fill	[p0, lf0, r24] ;	mmac.f	dma14, dma14, mxi_x0, mxi_zb, r8
-	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma15, dma15, mxi_x2, mxi_zb, r8
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma16, dma16, mxi_x0, mxi_zb, r8
-	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma17, dma17, mxi_x2, mxi_zb, r8
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma18, dma18, mxi_x0, mxi_zb, r8
-	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma19, dma19, mxi_x2, mxi_zb, r8
-	vldb.pop.ebs8	mxi_za[i0++], [p0, lf0, r24]
-	vlda.pop	mxi_y0, [p1, lf1, r25] ;	mmac.f	dma20, dma20, mxi_x0, mxi_zb, r8
-	vlda.pop	mxi_y1, [p1, lf1, r25] ;	mmac.f	dma21, dma21, mxi_x2, mxi_zb, r8
+	vlda.pop	mxi_y0, [p1, lf1, r25] ;	movs	p0, p4 ;	mmac.f	dma20, dma20, mxi_x0, mxi_zb, r8
+	vlda.pop	mxi_y1, [p1, lf1, r25] ;	movs	p4, p3 ;	mmac.f	dma21, dma21, mxi_x2, mxi_zb, r8
 	nop
 	vlda.pop	mxi_y0, [p1, lf1, r25] ;	mmac.f	dma22, dma22, mxi_x0, mxi_zb, r8
 	vlda.pop	mxi_y1, [p1, lf1, r25] ;	mmac.f	dma23, dma23, mxi_x2, mxi_zb, r8
@@ -161,42 +147,42 @@ qk_mx64:
 	movs	p1, p5
 	mmac.f	dmb30, dmb30, mxi_x0, mxi_zb, r8
 	mmac.f	dmb31, dmb31, mxi_x2, mxi_zb, r8
-	mova	r25, #0
+	mova	r25, #0 ;	movs	i0, #0
 	vlda.fill	[p1, lf1, r25] ;	vmov	mxi_zb, mxi_za
 	vlda.pop	mxi_y0, [p1, lf1, r25]
-	vlda.pop	mxi_y1, [p1, lf1, r25]
-	nop
-	vlda.pop	mxi_y0, [p1, lf1, r25]
-	vlda.pop	mxi_y1, [p1, lf1, r25]
-	nop
-	vlda.pop	mxi_y0, [p1, lf1, r25] ;	mmac.f	dma0, dma0, mxi_x1, mxi_zb, r9
-	vlda.pop	mxi_y1, [p1, lf1, r25] ;	mmac.f	dma1, dma1, mxi_x3, mxi_zb, r9
-	nop
-	vlda.pop	mxi_y0, [p1, lf1, r25] ;	mmac.f	dma2, dma2, mxi_x1, mxi_zb, r9
-	vlda.pop	mxi_y1, [p1, lf1, r25] ;	mmac.f	dma3, dma3, mxi_x3, mxi_zb, r9
-	nop
-	vlda.pop	mxi_y0, [p1, lf1, r25] ;	mmac.f	dma4, dma4, mxi_x1, mxi_zb, r9
-	vlda.pop	mxi_y1, [p1, lf1, r25] ;	mmac.f	dma5, dma5, mxi_x3, mxi_zb, r9
-	nop
-	vlda.pop	mxi_y0, [p1, lf1, r25] ;	mmac.f	dma6, dma6, mxi_x1, mxi_zb, r9
-	vlda.pop	mxi_y1, [p1, lf1, r25] ;	mmac.f	dma7, dma7, mxi_x3, mxi_zb, r9
-	nop
-	vlda.pop	mxi_y0, [p1, lf1, r25] ;	mmac.f	dma8, dma8, mxi_x1, mxi_zb, r9
-	vlda.pop	mxi_y1, [p1, lf1, r25] ;	mmac.f	dma9, dma9, mxi_x3, mxi_zb, r9
-	nop
-	vlda.pop	mxi_y0, [p1, lf1, r25] ;	mmac.f	dma10, dma10, mxi_x1, mxi_zb, r9
-	vlda.pop	mxi_y1, [p1, lf1, r25] ;	mmac.f	dma11, dma11, mxi_x3, mxi_zb, r9
-	nop
-	vlda.pop	mxi_y0, [p1, lf1, r25] ;	mmac.f	dma12, dma12, mxi_x1, mxi_zb, r9
-	vlda.pop	mxi_y1, [p1, lf1, r25] ;	mmac.f	dma13, dma13, mxi_x3, mxi_zb, r9
-	nop
-	vlda.pop	mxi_y0, [p1, lf1, r25] ;	mmac.f	dma14, dma14, mxi_x1, mxi_zb, r9
-	vlda.pop	mxi_y1, [p1, lf1, r25] ;	mmac.f	dma15, dma15, mxi_x3, mxi_zb, r9
-	nop
-	vlda.pop	mxi_y0, [p1, lf1, r25] ;	mmac.f	dma16, dma16, mxi_x1, mxi_zb, r9
-	vlda.pop	mxi_y1, [p1, lf1, r25] ;	mmac.f	dma17, dma17, mxi_x3, mxi_zb, r9
-	nop
-	vlda.pop	mxi_y0, [p1, lf1, r25] ;	mmac.f	dma18, dma18, mxi_x1, mxi_zb, r9
+	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.fill	[p0, lf0, r24] ;	movx	r8, #776
+	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma0, dma0, mxi_x1, mxi_zb, r9
+	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma1, dma1, mxi_x3, mxi_zb, r9
+	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma2, dma2, mxi_x1, mxi_zb, r9
+	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma3, dma3, mxi_x3, mxi_zb, r9
+	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma4, dma4, mxi_x1, mxi_zb, r9
+	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma5, dma5, mxi_x3, mxi_zb, r9
+	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma6, dma6, mxi_x1, mxi_zb, r9
+	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma7, dma7, mxi_x3, mxi_zb, r9
+	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma8, dma8, mxi_x1, mxi_zb, r9
+	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma9, dma9, mxi_x3, mxi_zb, r9
+	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma10, dma10, mxi_x1, mxi_zb, r9
+	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma11, dma11, mxi_x3, mxi_zb, r9
+	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma12, dma12, mxi_x1, mxi_zb, r9
+	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma13, dma13, mxi_x3, mxi_zb, r9
+	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma14, dma14, mxi_x1, mxi_zb, r9
+	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma15, dma15, mxi_x3, mxi_zb, r9
+	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma16, dma16, mxi_x1, mxi_zb, r9
+	vlda.pop	mxi_y1, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma17, dma17, mxi_x3, mxi_zb, r9
+	vldb.pop	mxi_za[i0++], [p0, lf0, r24]
+	vlda.pop	mxi_y0, [p1, lf1, r25] ;	vldb.pop	mxi_za[i0++], [p0, lf0, r24] ;	mmac.f	dma18, dma18, mxi_x1, mxi_zb, r9
 	vlda.pop	mxi_y1, [p1, lf1, r25] ;	mmac.f	dma19, dma19, mxi_x3, mxi_zb, r9
 	nop
 	vlda.pop	mxi_y0, [p1, lf1, r25] ;	mmac.f	dma20, dma20, mxi_x1, mxi_zb, r9
@@ -264,14 +250,14 @@ qk_mx64:
 	movs	p1, p2 ;	add	r21, r21, #-1
 	mmac.f	dmb30, dmb30, mxi_x1, mxi_zb, r9
 	mmac.f	dmb31, dmb31, mxi_x3, mxi_zb, r9
-	movx	r8, #776
+	nop
 	jnz	r21, #.Lqk_body
 	nop
 	nop
 	nop
 	nop
 	nop
-	nop
+	mov	m2, r28
 	ret	lr
 	mov	r8, r26
 	mov	r9, r27
@@ -365,6 +351,7 @@ attn_st_ab:
 	nop
 	nop
 	nop
+	.p2align	5
 .Lst_ab_hi:
 	vst	cmbl0, [p0], #128
 	vst	cmbh0, [p0], #128
@@ -529,6 +516,7 @@ attn_ld_ab:
 	nop
 	nop
 	nop
+	.p2align	5
 .Lld_ab_hi:
 	vlda	cmbl0, [p0], #128
 	vlda	cmbh0, [p0], #128
@@ -1205,27 +1193,21 @@ fv_pv64_m:
 	.type	deq_mx_gate_asm,@function
 deq_mx_gate_asm:
 	mov	r26, r8
-	mov	r29, m4
-	mov	r30, m0
 	mov	p3, p0
-	mov	p4, p1
 	mov	p0, p2
 	mova	r8, #777
 	movx	crintmmode, #2
 	mova	r4, #0
-	mova	m0, #0
-	mova	m4, #144
 	movx	r24, #0
-	movx	r21, #32
+	mova	r25, #0
 	movx	r22, #4
 	movs	i0, #0
 	vbcst.32	y2, r4
-	movs	dn0, m0
-	movs	dj0, m0
-	movs	dn1, m0
-	movs	dj1, m0
-	movs	dc1, m0
 	vldb.fill	[p0, lf0, r24]
+	nop
+	nop
+	nop
+	nop
 	vmov	cmal0, y2
 	vmov	cmah0, y2
 	.p2align	5
@@ -1247,6 +1229,7 @@ deq_mx_gate_asm:
 	nop
 	nop
 	vmov	mxi_zb, mxi_za
+	movx	r22, #2
 	nop
 	nop
 	nop
@@ -1254,12 +1237,14 @@ deq_mx_gate_asm:
 	nop
 	nop
 	.p2align	5
+.Ldg_outer:
+	vlda.fill	[p1, lf1, r25]
+	movx	r21, #16
+	.p2align	5
 .Ldg_loop:
-	movx	r24, #0 ;	mov	p0, p4
-	padda	[p4], m4 ;	vldb.fill	[p0, lf0, r24] ;	movs	dc0, dc1
-	vlda.pop.ebs8.2d	mxi_y0, [p0, lf0, r24, d0] ;	movx	r25, #0 ;	mov	p1, p4
-	padda	[p4], m4 ;	vldb.fill	[p1, lf1, r25] ;	movs	dc0, dc1
-	vlda.pop.ebs8.2d	mxi_y1, [p1, lf1, r25, d0]
+	vlda.pop	mxi_y0, [p1, lf1, r25]
+	vlda.pop	mxi_y1, [p1, lf1, r25]
+	nop
 	nop
 	nop
 	nop
@@ -1277,8 +1262,16 @@ deq_mx_gate_asm:
 	vst.conv.bf16.fp32	dma4, [p3], #128
 	nop
 	nop
-	mov	m4, r29
-	mov	m0, r30
+	add	r22, r22, #-1
+	nop
+	nop
+	nop
+	jnz	r22, #.Ldg_outer
+	nop
+	nop
+	nop
+	nop
+	nop
 	ret	lr
 	mov	r8, r26
 	nop
@@ -1290,58 +1283,56 @@ deq_mx_gate_asm:
 	.section	.stack_sizes,"o",@progbits,.text.deq_mx_gate_asm
 	.long	deq_mx_gate_asm
 	.byte	0
-	.section	.text.quant_out_asm,"ax",@progbits
-	.globl	quant_out_asm
+	.section	.text.put_out_mx33_asm,"ax",@progbits
+	.globl	put_out_mx33_asm
 	.p2align	5
-	.type	quant_out_asm,@function
-quant_out_asm:
-	mov	p2, p0
+	.type	put_out_mx33_asm,@function
+put_out_mx33_asm:
 	mova	r1, #31
-	mova	r26, #0
 	mova	r0, #0
 	movx	crf2bconvebs, #2
-	vlda.conv.fp32.bf16	y0, [p0], #64
-	vlda.conv.fp32.bf16	y1, [p0], #64
 	vlda.conv.fp32.bf16	y2, [p0], #64
+	nop
 	vlda.conv.fp32.bf16	y3, [p0], #64
+	nop
 	vlda.conv.fp32.bf16	y4, [p0], #64
-	vlda.conv.fp32.bf16	y5, [p0], #64
-	vlda.conv.fp32.bf16	y6, [p0], #64
+	nop
 	.p2align	5
-.Lqo_loop:
-	vlda.conv.fp32.bf16	y7, [p0], #64 ;	vst.push.288.conv.mxint8.fp32	y0, r0, [p2, sf, r26] ;	add	r1, r1, #-1
-	vst.push.288.conv.mxint8.fp32	y1, r0, [p2, sf, r26]
-	vlda.conv.fp32.bf16	y0, [p0], #64 ;	vst.push.288.conv.mxint8.fp32	y2, r0, [p2, sf, r26]
-	vlda.conv.fp32.bf16	y1, [p0], #64 ;	vst.push.288.conv.mxint8.fp32	y3, r0, [p2, sf, r26]
-	vlda.conv.fp32.bf16	y2, [p0], #64 ;	vst.push.288.conv.mxint8.fp32	y4, r0, [p2, sf, r26] ;	jnz	r1, #.Lqo_loop
-	vlda.conv.fp32.bf16	y3, [p0], #64 ;	vst.push.288.conv.mxint8.fp32	y5, r0, [p2, sf, r26]
-	vlda.conv.fp32.bf16	y4, [p0], #64 ;	vst.push.288.conv.mxint8.fp32	y6, r0, [p2, sf, r26]
-	vlda.conv.fp32.bf16	y5, [p0], #64 ;	vst.push.288.conv.mxint8.fp32	y7, r0, [p2, sf, r26]
-	vlda.conv.fp32.bf16	y6, [p0], #64
-	nop
-	vlda.conv.fp32.bf16	y7, [p0], #64 ;	vst.push.288.conv.mxint8.fp32	y0, r0, [p2, sf, r26]
-	vst.push.288.conv.mxint8.fp32	y1, r0, [p2, sf, r26]
-	vst.push.288.conv.mxint8.fp32	y2, r0, [p2, sf, r26]
-	vst.push.288.conv.mxint8.fp32	y3, r0, [p2, sf, r26]
-	vst.push.288.conv.mxint8.fp32	y4, r0, [p2, sf, r26]
-	vst.push.288.conv.mxint8.fp32	y5, r0, [p2, sf, r26]
-	vst.push.288.conv.mxint8.fp32	y6, r0, [p2, sf, r26]
-	vst.push.288.conv.mxint8.fp32	y7, r0, [p2, sf, r26]
-	nop
-	nop
-	nop
-	nop
-	nop
-	nop
-	vst.flush	[p2, sf, r26]
+.Lpo_loop:
+	vlda.conv.fp32.bf16	y5, [p0], #64
+	vmov.conv.mxint8.fp32	ms, y2, r0
+	vlda.conv.fp32.bf16	y2, [p0], #64
+	vmov.conv.mxint8.fp32	ms, y3, r0
+	vlda.conv.fp32.bf16	y3, [p0], #64
+	vmov.conv.mxint8.fp32	ms, y4, r0
+	vlda.conv.fp32.bf16	y4, [p0], #64 ;	add	r1, r1, #-1
+	vmov.conv.mxint8.fp32	ms, y5, r0
+	vlda.conv.fp32.bf16	y5, [p0], #64
+	vmov.conv.mxint8.fp32	ms, y2, r0
+	vlda.conv.fp32.bf16	y2, [p0], #64 ;	jnz	r1, #.Lpo_loop
+	vmov.conv.mxint8.fp32	ms, y3, r0
+	vlda.conv.fp32.bf16	y3, [p0], #64
+	vmov.conv.mxint8.fp32	ms, y4, r0
+	vlda.conv.fp32.bf16	y4, [p0], #64
+	vmov.conv.mxint8.fp32	ms, y5, r0
+	vlda.conv.fp32.bf16	y5, [p0], #64
+	vmov.conv.mxint8.fp32	ms, y2, r0
+	vlda.conv.fp32.bf16	y2, [p0], #64
+	vmov.conv.mxint8.fp32	ms, y3, r0
+	vlda.conv.fp32.bf16	y3, [p0], #64
+	vmov.conv.mxint8.fp32	ms, y4, r0
+	vlda.conv.fp32.bf16	y4, [p0], #64
+	vmov.conv.mxint8.fp32	ms, y5, r0
+	vlda.conv.fp32.bf16	y5, [p0], #64
+	vmov.conv.mxint8.fp32	ms, y2, r0
 	ret	lr
+	vmov.conv.mxint8.fp32	ms, y3, r0
 	nop
+	vmov.conv.mxint8.fp32	ms, y4, r0
 	nop
-	nop
-	nop
-	nop
-.Lquant_out_asm_end:
-	.size	quant_out_asm, .Lquant_out_asm_end-quant_out_asm
-	.section	.stack_sizes,"o",@progbits,.text.quant_out_asm
-	.long	quant_out_asm
+	vmov.conv.mxint8.fp32	ms, y5, r0
+.Lput_out_mx33_asm_end:
+	.size	put_out_mx33_asm, .Lput_out_mx33_asm_end-put_out_mx33_asm
+	.section	.stack_sizes,"o",@progbits,.text.put_out_mx33_asm
+	.long	put_out_mx33_asm
 	.byte	0

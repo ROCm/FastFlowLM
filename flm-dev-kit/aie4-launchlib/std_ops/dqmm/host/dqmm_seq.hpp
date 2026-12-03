@@ -29,7 +29,6 @@
 #include "npu_utils/bind.hpp"
 #include "seq_common.hpp"
 #include "dqmm_params.hpp"
-#include "dqmm_ab_params.hpp"
 #include "dqmm_s_params.hpp"
 #include "dqmm_k_params.hpp"
 
@@ -62,21 +61,9 @@ struct Shape {
   uint32_t chunk_words() const { return bf16w ? N_TILE * K_CHUNK / 2 : CHUNK_WORDS; }
 };
 
-/// The knobs of the app with the numbers of namespace P. In git history (01b1d046a^:FLM_Xclbin_AIE4/qwen3_6_moe_launch/deprecated/dqmm/README.md): the programs that the run-time image
-/// (program dqmm, stage C 2026-11-13) took over: the static K 2048 program with 4 M tiles, dqmm_glu, dqmm_k512_m4, the 32-row job
-/// programs dqmm_glu_j1 and dqmm_k512_j1, the stage B image dqmm_m2_dyn, and before them the 2 M tile programs of K 2048, 4096
-/// and 512 and the others of 2026-11-12.
-#define DQMM_SHAPE(P) Shape{P::K_TOTAL, P::GLU != 0, P::BF16W != 0, P::M_TILES, P::PROGRAM}
-constexpr Shape kAb = DQMM_SHAPE(dqmm_ab);
-#undef DQMM_SHAPE
-constexpr Shape kApps[] = {kAb};
-
 /// The app built with `s`'s knobs.
 inline const char *app_name(const Shape &s) {
   if (s.rt_k) return s.app; // the run-time image: one app for each K, M tiles and GLU
-  for (const Shape &a : kApps)
-    if (a.k == s.k && a.glu == s.glu && a.bf16w == s.bf16w && a.m_tiles == s.m_tiles)
-      return a.app;
   throw std::invalid_argument(
       std::format("dqmm: no app for K {} glu {} bf16w {} m_tiles {}", s.k, s.glu, s.bf16w, s.m_tiles));
 }
@@ -280,13 +267,6 @@ inline void sequence(npu_utils::npu_sequence &seq, const Shape &s, int L, int N,
   send_items(seq, s, items(s, padded_rows(L), N, w, false), N, x, y, false);
 }
 
-/// bf16w: y = x W^T for one 64-wide panel (alpha | beta), on every core:
-/// y [L_pad][256] holds the panel once per core; its first 64 columns are y.
-inline void shared_panel(npu_utils::npu_sequence &seq, int L, Bind x, Bind w, Bind y) {
-  check(kAb, L, kRoundCols);
-  send_items(seq, kAb, items(kAb, padded_rows(L), kRoundCols, w, false), kRoundCols, x, y, true);
-}
-
 /// The MoE's grouped work: job j is rows [l j, l j + l) of x and y (l = s.l_block(), 64 or 32) against
 /// its own weights, buffer w.arg + j of the call from byte w.byte_offset (an
 /// expert: gate|up at 0, down at EXPERT_DOWN_AT). The engine passes each job's
@@ -311,19 +291,6 @@ struct metadata : npu_utils::npu_metadata {
   static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
     const metadata &op = npu_utils::metadata_cast<metadata>(meta);
     sequence(seq, op.s, op.L, op.N, op.x, op.w, op.y);
-  }
-};
-
-/// shared_panel as an app's op (program dqmm/dqmm_ab).
-struct panel_metadata : npu_utils::npu_metadata {
-  panel_metadata(int L, Bind x, Bind w, Bind y) : npu_metadata(std::string("dqmm/") + app_name(kAb), seq_gen), L(L), x(x), w(w), y(y) {
-    rerun = true;
-  }
-  int L;
-  Bind x, w, y;
-  static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
-    const panel_metadata &op = npu_utils::metadata_cast<panel_metadata>(meta);
-    shared_panel(seq, op.L, op.x, op.w, op.y);
   }
 };
 

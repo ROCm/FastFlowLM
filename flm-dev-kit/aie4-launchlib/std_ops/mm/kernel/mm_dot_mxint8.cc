@@ -3,7 +3,7 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
-// The vec_dot_proj_mxint8 kernel: MX36 x rows are dequantized directly in registers via the
+// The vec_dot_proj_mxint8 kernel: MX33 x rows are dequantized directly in registers via the
 // identity MX MMAC (staged once in vec_dot_proj_mxint8_init) and accumulated into fp32 dot
 // accumulators against W[n] with zero L1 xb round-trip, followed by 16-lane vector fp32 activation.
 //
@@ -71,23 +71,22 @@ static __attribute__((noinline)) void emit_act_batch(const float *restrict dbuf,
     put_ms((int32_t)((uint32_t)bbuf[i] << 16), true);
 }
 
-static inline __attribute__((always_inline)) v128mxint8_ebs8 load_unit(const int8_t *p) {
-  v128mxint8_ebs8_unaligned *restrict pA = (v128mxint8_ebs8_unaligned *)p;
-  fifo_state_t f;
-  addr_t cnt = 0;
-  fifo_ld_reset(pA, f);
-  return fifo_ld_pop_2d_byte(pA, f, 0, 0, cnt, 0);
-}
-
-static inline __attribute__((always_inline)) float dot_mx36(const int8_t *restrict xq, const bf16 *restrict pw) {
+static inline __attribute__((always_inline)) float dot_mx33(const int8_t *restrict xq, const bf16 *restrict pw) {
   accf32 d0 = aie::zeros<accfloat, 32>(), d1 = aie::zeros<accfloat, 32>();
+  v128mxint8_ebs32_unaligned *restrict pA = (v128mxint8_ebs32_unaligned *)xq;
+  fifo_state_t f;
+  fifo_ld_reset(pA, f);
 #pragma clang loop min_iteration_count(K / 128)
   for (int u = 0; u < K / 128; ++u) {
-    const v128mxint8_ebs8 a = load_unit(xq + u * 144);
+    if constexpr (K > 4096) {
+      if (u > 0 && (u & 31) == 0)
+        fifo_ld_fill(pA, f);
+    }
+    const v128mxint8_ebs32 a = fifo_ld_pop(pA, f);
     const aie::vector<bf16, 64> xv0 =
-        aie::accum<accfloat, 64>(mac_conf(extract_v64mxint8_ebs8(a, 0), v64accfloat{}, 1)).to_vector<bf16>();
+        aie::accum<accfloat, 64>(mac_conf(extract_v64mxint8_ebs32(a, 0), v64accfloat{}, 1)).to_vector<bf16>();
     const aie::vector<bf16, 64> xv1 =
-        aie::accum<accfloat, 64>(mac_conf(extract_v64mxint8_ebs8(a, 1), v64accfloat{}, 1)).to_vector<bf16>();
+        aie::accum<accfloat, 64>(mac_conf(extract_v64mxint8_ebs32(a, 1), v64accfloat{}, 1)).to_vector<bf16>();
     const aie::vector<bf16, 64> wv0 = aie::load_v<64>(pw);
     const aie::vector<bf16, 64> wv1 = aie::load_v<64>(pw + 64);
     d0 = aie::mac(d0, xv0.extract<32>(0), wv0.extract<32>(0));
@@ -126,7 +125,7 @@ extern "C" void vec_dot_proj_mxint8_rows(int8_t *x0, int8_t *x1, bf16 *w, int32_
         acquire_greater_equal(x0, x_cons, 1);
         const int8_t *restrict xq = slot ? x1 : x0;
         slot ^= 1;
-        dbuf[m] = dot_mx36(xq, w);
+        dbuf[m] = dot_mx33(xq, w);
         release(x0, x_prod, 1);
       }
       emit_act_batch(dbuf, batch, act);
@@ -137,7 +136,7 @@ extern "C" void vec_dot_proj_mxint8_rows(int8_t *x0, int8_t *x1, bf16 *w, int32_
       const int8_t *restrict xq = slot ? x1 : x0;
       slot ^= 1;
       for (int n = 0; n < N; ++n)
-        put_ms(aie4_common::act_bf16_word_scalar(dot_mx36(xq, w + n * K), act), n == N - 1);
+        put_ms(aie4_common::act_bf16_word_scalar(dot_mx33(xq, w + n * K), act), n == N - 1);
       release(x0, x_prod, 1);
     }
   }

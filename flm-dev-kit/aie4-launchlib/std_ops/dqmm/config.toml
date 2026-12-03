@@ -3,10 +3,7 @@
 # The dqmm programs (dqmm/bf16/iron/dqmm_design.py, dqmm_s_design.py, dqmm_k_design.py) read this file. An engine can give its own file:
 # make -C dqmm/bf16 package CONFIG=PATH. The file must have each key below and no other key.
 # No program has the model's sizes (hidden size, expert size, v dim): the call gives K, L and N (stage D, 2026-11-13).
-
-# K of dqmm_ab (alpha | beta of a linear layer, bf16 W): the hidden size of the model. dqmm_ab is the one program with a K
-# built in. (It was the key D.)
-AB_K = 2048
+# Linear-layer alpha | beta (bf16 W, N = 64) runs on std_ops/mm.
 
 # Padding granule of K of the run-time programs dqmm and dqmm_s: the K of a call is a multiple of it.
 # The K of a core loop is a whole number of Q4_K chunks of 256 k, and the x and Q4_K slots of a

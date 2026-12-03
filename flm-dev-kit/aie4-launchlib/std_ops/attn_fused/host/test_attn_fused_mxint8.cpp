@@ -191,7 +191,7 @@ int main(int argc, char **argv) {
     std::string name;
     bool chain = false;
   };
-  std::vector<uint16_t> c_qkv_bf; // the chain qkv rows (MX36-rounded) as bf16
+  std::vector<uint16_t> c_qkv_bf; // the chain qkv rows (MX33-rounded) as bf16
   xrt::bo c_param, c_qkv, c_q, c_out; // the chain: qk_norm_rope_mxint8 param, P qkv rows, q out; attn_fused out
   std::vector<Case> cases;
   for (auto [pos, off] : positions) {
@@ -212,10 +212,10 @@ int main(int argc, char **argv) {
       c_q = xrt::ext::bo{device, (size_t)chain * qk_norm_rope_mx::QM_ROW_BYTES};
       std::memset(c_param.map<char *>(), 0, 4096); // pos 0, rope offset 0
       std::mt19937 g3(11);
-      { // qk_norm_rope_mxint8 takes MX36 qkv (2026-11-27); the check uses the rounded values as bf16
+      { // qk_norm_rope_mxint8 takes MX33 qkv; the check uses the rounded values as bf16
         std::vector<float> f((size_t)chain * QKV_LEN), y(f.size());
         for (float &e : f) e = nd(g3);
-        mxint8_ref::round_mx36(f.data(), f.size(), c_qkv.map<uint8_t *>(), y.data());
+        mxint8_ref::round_mx33(f.data(), f.size(), c_qkv.map<uint8_t *>(), y.data());
         c_qkv_bf.resize(f.size());
         for (size_t i = 0; i < f.size(); ++i) c_qkv_bf[i] = to_bf16(y[i]);
       }
