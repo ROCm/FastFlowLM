@@ -28,9 +28,6 @@
 #include "speculate/dflash2_matmul.hpp"
 
 namespace qd = qwen35_dflash2;
-#ifdef DFLASH2_PROBE
-namespace qwen35_dflash2 { extern double g_probe_ms[24]; }
-#endif
 using clk = std::chrono::steady_clock;
 static double since(clk::time_point t) { return std::chrono::duration<double>(clk::now() - t).count(); }
 
@@ -262,9 +259,6 @@ static int bench(int argc, char** argv) {
     std::vector<int> got(7);
     dr.draft(a, ref["ids"][a].get<int>(), emb.data() + (size_t)a * D, mask.data(), lmf, got.data());   // warm-up
     if (npu) npu->reset_stats();
-#ifdef DFLASH2_PROBE
-    std::fill(qd::g_probe_ms, qd::g_probe_ms + 24, 0.0);
-#endif
     qd::drafter::phases s;
     std::vector<double> ts;
     for (int i = 0; i < N; i++) {
@@ -279,17 +273,6 @@ static int bench(int argc, char** argv) {
                 name.c_str(), a, N, ts[0], ts[N / 2], s.mm * 1e3 / N, s.dyn * 1e3 / N, s.attn * 1e3 / N, s.elem * 1e3 / N, s.sel * 1e3 / N, s.lm * 1e3 / N,
                 pruned ? "lm = the pruned head, counted" : "lm = a zero-fill stand-in, not a real head");
     print_npu(npu.get(), N);
-#ifdef DFLASH2_PROBE
-    {
-        const char* nm[22] = {"rms in", "adyn run", "split+conv in", "qkv run", "qkv split+norm+rope", "attn_ctx", "attn merge",
-                              "o run", "conv+resid a", "rms post", "mdyn run", "split+conv m", "gu run", "gu split", "silu",
-                              "down run", "conv+resid m", "final rms", "sel proj", "head run", "top16", "correction"};
-        double tot = 0;
-        for (int i = 0; i < 22; i++) tot += qd::g_probe_ms[i] / N;
-        std::printf("probe sections, ms per draft (sum %.3f):\n", tot);
-        for (int i = 0; i < 22; i++) std::printf("  %-22s %7.3f\n", nm[i], qd::g_probe_ms[i] / N);
-    }
-#endif
     if (npu) {
         const char* cls[6] = {"qkv (6144x2560)", "o proj (2560x4096)", "gate+up (18432x2560)", "down (2560x9216)", "attn conv kp (640x2560)", "mlp conv kp (640x2560)"};
         std::printf("  %-26s %8s %8s %8s\n", "engine (5 layers)", "ms", "MB", "GB/s");
@@ -310,74 +293,7 @@ static int bench(int argc, char** argv) {
     return 0;
 }
 
-#ifdef DFLASH2_PROBE
-// experiment: every matrix kind run R times back to back (T 8, random x), then R empty runs: the fixed cost of a run
-static int floor_runs(int argc, char** argv) {
-    const std::string pkg = argv[2], dir = argv[3];
-    const int R = argc > 4 ? std::atoi(argv[4]) : 50;
-    qd::drafter dr;
-    dr.load(pkg);
-    set_pruned_head(dr, dir);
-    auto npu = attach_npu(dr);
-    if (!npu) { std::fprintf(stderr, "floor needs DFLASH2_NPU\n"); return 2; }
-    std::mt19937 rng(1);
-    std::normal_distribution<float> nd(0.0f, 1.0f);
-    std::vector<int> ids = {0, 1, 2, 3, 4, 5};
-    for (int id = 30; id < npu->matrices(); id++) ids.push_back(id);
-    std::printf("  %-4s %-12s %8s %8s %8s %8s %8s %8s\n", "id", "N x K", "MB", "wall", "median", "dev", "sync", "prep");
-    for (int id : ids) {
-        const auto st0 = npu->stats(id);
-        std::vector<float> X((size_t)8 * st0.K), Y((size_t)8 * st0.N);
-        for (auto& v : X) v = nd(rng);
-        npu->count_stats(false);
-        npu->run(id, X.data(), 8, Y.data(), st0.N);
-        npu->count_stats(true);
-        npu->reset_stats();
-        std::vector<double> w;
-        for (int i = 0; i < R; i++) {
-            const auto t = clk::now();
-            npu->run(id, X.data(), 8, Y.data(), st0.N);
-            w.push_back(since(t) * 1e3);
-        }
-        const auto st = npu->stats(id);
-        double sum = 0;
-        for (double v : w) sum += v;
-        std::sort(w.begin(), w.end());
-        std::printf("  %-4d %5dx%-6d %8.2f %8.3f %8.3f %8.3f %8.3f %8.3f\n", id, st.N, st.K, st.bytes / 1e6 / R, sum / R, w[R / 2],
-                    st.dev * 1e3 / R, st.sync * 1e3 / R, st.prep * 1e3 / R);
-    }
-    // one layer's six products back to back, no host work between them
-    {
-        std::vector<std::vector<float>> X(6), Y(6);
-        for (int c = 0; c < 6; c++) {
-            const auto st = npu->stats(c);
-            X[c].resize((size_t)8 * st.K);
-            Y[c].resize((size_t)8 * st.N);
-            for (auto& v : X[c]) v = nd(rng);
-        }
-        npu->reset_stats();
-        std::vector<double> w;
-        for (int i = 0; i < R; i++) {
-            const auto t = clk::now();
-            for (int c : {4, 0, 1, 5, 2, 3}) npu->run(c, X[c].data(), 8, Y[c].data(), npu->stats(c).N);
-            w.push_back(since(t) * 1e3);
-        }
-        std::sort(w.begin(), w.end());
-        std::printf("layer of 6 products back to back: median %.3f ms, min %.3f\n", w[R / 2], w[0]);
-    }
-    auto e = npu->probe_empty(R);
-    double sum = 0;
-    for (double v : e) sum += v;
-    std::sort(e.begin(), e.end());
-    std::printf("empty run (submit + complete): mean %.4f median %.4f min %.4f max %.4f ms\n", sum / R, e[R / 2], e[0], e.back());
-    return 0;
-}
-#endif
-
 int main(int argc, char** argv) {
-#ifdef DFLASH2_PROBE
-    if (argc >= 4 && !std::strcmp(argv[1], "floor")) return floor_runs(argc, argv);
-#endif
     if (argc >= 5 && !std::strcmp(argv[1], "check")) return check(argv);
     if (argc >= 4 && !std::strcmp(argv[1], "long")) return long_ctx(argc, argv);
     if (argc >= 5 && !std::strcmp(argv[1], "bench")) return bench(argc, argv);

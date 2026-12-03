@@ -45,10 +45,11 @@ constexpr int TAP_SLOT[qwen35_spec::NTAP] = {T0, T1, T2, T3, T4};
 // The tokens per cycle a reply must reach at context `ctx` to beat one-token decode. The verify's attention streams
 // the context once per two rows, so a cycle grows much faster with the context than a one-token step: measured on the
 // 4B (256-token replies at 2k .. 16k), a cycle takes 93 + 7.95 ms and a step 49 + 1.26 ms per 1k tokens of context.
-// fb_min is the short-context threshold; its margin over the break-even scales with the ratio.
+// fb_min holds below ~1k tokens, where the break-even is under 2; past it, the break-even itself (a reply's first
+// cycles accept a little less than the rest of it, so no margin on top).
 double fallback_min(double fb_min, int ctx) {
     const double k = std::max(0, ctx) / 1000.0;
-    return fb_min * ((93.0 + 7.95 * k) / (49.0 + 1.26 * k)) / (93.0 / 49.0);
+    return std::max(fb_min, (93.0 + 7.95 * k) / (49.0 + 1.26 * k));
 }
 }  // namespace
 
