@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -152,7 +153,11 @@ Loaded load_all(const std::string& dir_in) {
         if (const char* env = std::getenv("FLM_FFMPEG_DIR")) {
             std::error_code ec;
             const std::filesystem::path p(env);
-            if (p.is_absolute() && std::filesystem::is_directory(p, ec)) dir = p.lexically_normal().string();
+            if (p.is_absolute() && std::filesystem::is_directory(p, ec)) {
+                dir = p.lexically_normal().string();
+            } else {
+                std::fprintf(stderr, "[video] ignoring FLM_FFMPEG_DIR='%s': not an absolute path to an existing directory\n", env);
+            }
         }
     }
     std::string last;
