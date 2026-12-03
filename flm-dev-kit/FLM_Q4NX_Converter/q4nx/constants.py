@@ -41,6 +41,7 @@ class ModelArch(IntEnum):
     INKLING2_DFLASH2 = auto()
     MINICPM5_MOE = auto()
     MINICPM_V_1B_BF16 = auto()
+    GEMMA4_MTP = auto()
 
 
 ModelArchNames: dict[ModelArch, list[str]] = {
@@ -95,6 +96,8 @@ ModelArchNames: dict[ModelArch, list[str]] = {
     ModelArch.INKLING2_DFLASH2: [],
     # MiniCPM5-15B-A2.5B reports general.architecture = "minicpm5_moe".
     ModelArch.MINICPM5_MOE: ["minicpm5_moe", "minicpm5"],
+    # Read from the HF safetensors by convert_gemma4_mtp.py, never detected from a GGUF.
+    ModelArch.GEMMA4_MTP: [],
 }
 
 ModelArchConfigs: dict[ModelArch, str] = {
@@ -131,4 +134,5 @@ ModelArchConfigs: dict[ModelArch, str] = {
     ModelArch.INKLING2_LOOP: "inkling2_loop.json",
     ModelArch.INKLING2_DFLASH2: "inkling2_dflash2.json",
     ModelArch.MINICPM5_MOE: "minicpm5_moe.json",
+    ModelArch.GEMMA4_MTP: "gemma4_mtp.json",
 }
