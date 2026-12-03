@@ -15,7 +15,7 @@ void create_sliding_window_attention_mask(
     std::vector<int> &mask
 
 ){
-    mask.assign(seq_len * seq_len, 0);
+    mask.assign((size_t)seq_len * seq_len, 0);
     for (int q_idx = 0; q_idx < seq_len; ++q_idx) {
         for (int kv_idx = 0; kv_idx < seq_len; ++kv_idx) {
             int dist = q_idx - kv_idx;
@@ -46,7 +46,7 @@ void convert_mask_to_blocked(
     num_blocks = (seq_len + chunk_size - 1) / chunk_size;
     context_size = chunk_size + max_past_horizon + max_future_horizon;
 
-    blocked_mask.assign(num_blocks * chunk_size * context_size, 0);
+    blocked_mask.assign((size_t)num_blocks * chunk_size * context_size, 0);
 
     for (int b = 0; b < num_blocks; ++b) {
         for (int c = 0; c < chunk_size; ++c) {
@@ -165,7 +165,7 @@ static void rel_shift_block(
         memcpy(&padded[c * padded_col], &input[c * position_length],
                position_length * sizeof(float));
     }
-    memcpy(output, padded, chunk_size * context_size * sizeof(float));
+    memcpy(output, padded, (size_t)chunk_size * context_size * sizeof(float));
     if (padded_size > 512) delete[] padded;
 }
 
@@ -194,9 +194,9 @@ void compute_audio_blocked_attention(
     float inv_softcap = 1.0f / softcap;
 
     // Pre-allocate per-thread buffers to avoid repeated heap allocation inside OMP loop
-    std::vector<std::vector<float>> thread_matrix_bd(num_heads, std::vector<float>(total_q_rows * num_positions));
-    std::vector<std::vector<float>> thread_shifted_bd(num_heads, std::vector<float>(total_q_rows * context_size));
-    std::vector<std::vector<float>> thread_attn_weights(num_heads, std::vector<float>(chunk_size * context_size));
+    std::vector<std::vector<float>> thread_matrix_bd(num_heads, std::vector<float>((size_t)total_q_rows * num_positions));
+    std::vector<std::vector<float>> thread_shifted_bd(num_heads, std::vector<float>((size_t)total_q_rows * context_size));
+    std::vector<std::vector<float>> thread_attn_weights(num_heads, std::vector<float>((size_t)chunk_size * context_size));
 
     // Parallelize across heads — each head writes to non-overlapping columns
     #pragma omp parallel for num_threads(max_prefill_threads) schedule(static)
@@ -410,7 +410,7 @@ void compute_audio_self_attention(
     }
 
     // ---- Compute relative_key_states = position_embedding @ k_rel_weight^T ----
-    std::vector<bf16> relative_key_states(num_positions * hidden_size, bf16(0));
+    std::vector<bf16> relative_key_states((size_t)num_positions * hidden_size, bf16(0));
     simd_gemm_abt_bf16(
         position_embedding,
         k_rel_weight,

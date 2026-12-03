@@ -9,8 +9,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <type_traits>
@@ -146,7 +148,17 @@ Loaded load_all(const std::string& dir_in) {
     Loaded L;
     std::string dir = dir_in;
     if (dir.empty()) {
-        if (const char* env = std::getenv("FLM_FFMPEG_DIR")) dir = env;
+        // Only honour FLM_FFMPEG_DIR when it names an existing absolute directory, so a relative or bogus value
+        // cannot make the loader pick up libraries relative to the current working directory.
+        if (const char* env = std::getenv("FLM_FFMPEG_DIR")) {
+            std::error_code ec;
+            const std::filesystem::path p(env);
+            if (p.is_absolute() && std::filesystem::is_directory(p, ec)) {
+                dir = p.lexically_normal().string();
+            } else {
+                std::fprintf(stderr, "[video] ignoring FLM_FFMPEG_DIR='%s': not an absolute path to an existing directory\n", env);
+            }
+        }
     }
     std::string last;
     for (const Release& r : RELEASES) {

@@ -34,7 +34,7 @@ on Windows: `avformat-60.dll`, ...). Without them the request is refused with 42
   newer releases ship the 7.x / 8.x sonames. Fedora: `sudo dnf install ffmpeg-free-libs` (or the RPM Fusion `ffmpeg-libs`).
 * Windows: put an LGPL shared build (`avformat-6x.dll`, `avcodec-6x.dll`, `avutil-5x.dll`, `swscale-x.dll`) next to
   `flm.exe`, or set `FLM_FFMPEG_DIR`.
-* `FLM_FFMPEG_DIR=<dir>` is searched first. CMake option `FLM_VIDEO_FFMPEG` (default ON) controls run-time loading; `-DFLM_VIDEO_FFMPEG=OFF` leaves the decoder out (the build then answers encoded videos with 422 and does not list `video` / `track`).
+* `FLM_FFMPEG_DIR=<dir>` (an absolute path to an existing directory; other values are ignored) is searched first. CMake option `FLM_VIDEO_FFMPEG` (default ON) controls run-time loading; `-DFLM_VIDEO_FFMPEG=OFF` leaves the decoder out (the build then answers encoded videos with 422 and does not list `video` / `track`).
 
 **Licensing.** FLM does not contain, link against, bundle or redistribute FFmpeg: no FFmpeg code or header is compiled into `flm`,
 `libd3_npu.so` / `d3_npu.dll` or the xclbins (the binaries only carry the library names above and our own wrapper code, which

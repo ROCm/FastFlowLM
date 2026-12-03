@@ -232,8 +232,8 @@ void gemma4e_attn_block_prefill_context::sync_kv_cache(
     // copy the existing cache up to L_begin from decoding_cache to prefill_cache, and then copy the new k cache from buffer_k and v cache from buffer_v to prefill_cache at the appropriate location, then sync the prefill_cache to device for the attention run
     decoding_cache.sync_from_device();
     prefill_cache.sync_from_device();
-    memcpy(prefill_k_cache_ptr, decoding_k_cache_ptr, L_begin * DK * sizeof(bf16)); // copy the existing cache up to L_begin
-    memcpy(prefill_v_cache_ptr, decoding_v_cache_ptr, L_begin * DV * sizeof(bf16)); // copy the existing cache up to L_begin
+    memcpy(prefill_k_cache_ptr, decoding_k_cache_ptr, (size_t)L_begin * DK * sizeof(bf16)); // copy the existing cache up to L_begin
+    memcpy(prefill_v_cache_ptr, decoding_v_cache_ptr, (size_t)L_begin * DV * sizeof(bf16)); // copy the existing cache up to L_begin
 
     prefill_k_cache_ptr += L_begin * DK;
     prefill_v_cache_ptr += L_begin * DV;
@@ -244,10 +244,10 @@ void gemma4e_attn_block_prefill_context::sync_kv_cache(
     bf16* new_k_cache_ptr = buffer_k.data() + L_offset * DK;
     bf16* new_v_cache_ptr = buffer_v.data() + L_offset * DV;
 
-    memcpy(prefill_k_cache_ptr, new_k_cache_ptr, L_effective * DK * sizeof(bf16));
-    memcpy(prefill_v_cache_ptr, new_v_cache_ptr, L_effective * DV * sizeof(bf16));
-    memcpy(decoding_k_cache_ptr, new_k_cache_ptr, L_effective * DK * sizeof(bf16));
-    memcpy(decoding_v_cache_ptr, new_v_cache_ptr, L_effective * DV * sizeof(bf16));
+    memcpy(prefill_k_cache_ptr, new_k_cache_ptr, (size_t)L_effective * DK * sizeof(bf16));
+    memcpy(prefill_v_cache_ptr, new_v_cache_ptr, (size_t)L_effective * DV * sizeof(bf16));
+    memcpy(decoding_k_cache_ptr, new_k_cache_ptr, (size_t)L_effective * DK * sizeof(bf16));
+    memcpy(decoding_v_cache_ptr, new_v_cache_ptr, (size_t)L_effective * DV * sizeof(bf16));
     global_scratch_rows = std::max(global_scratch_rows, static_cast<size_t>(L_begin + L_effective));
 
     decoding_cache.sync_to_device();
@@ -296,8 +296,8 @@ void gemma4e_attn_block_prefill_context::sync_sliding_kv_cache(
 
     // part 1: padded, no actual data exists
     if (part_1_length > 0){
-        memset(prefill_k_cache_ptr, 0, part_1_length * DK * sizeof(bf16));
-        memset(prefill_v_cache_ptr, 0, part_1_length * DV * sizeof(bf16));
+        memset(prefill_k_cache_ptr, 0, (size_t)part_1_length * DK * sizeof(bf16));
+        memset(prefill_v_cache_ptr, 0, (size_t)part_1_length * DV * sizeof(bf16));
         prefill_k_cache_ptr += part_1_length * DK;
         prefill_v_cache_ptr += part_1_length * DV;
     }

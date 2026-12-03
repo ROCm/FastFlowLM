@@ -526,7 +526,7 @@ bool Qwen3_5VL::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, s
     flm::oga::OgaVisionInput oga_vision;
     if (oga && has_images) {
         const qwen3_5vl_vision_geometry_t& geometry = this->vision_geometry;
-        const size_t values = 3u * geometry.temporal_patch_size * geometry.patch_size * geometry.patch_size;
+        const size_t values = size_t{3} * geometry.temporal_patch_size * geometry.patch_size * geometry.patch_size;
         size_t offset = 0;
         for (const auto& img : image_payload.images) {
             flm::oga::OgaImage image;
