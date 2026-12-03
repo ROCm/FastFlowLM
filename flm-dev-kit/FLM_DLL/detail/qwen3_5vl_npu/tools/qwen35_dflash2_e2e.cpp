@@ -180,10 +180,12 @@ int main(int argc, char** argv) {
         double ss = 0, prime = 0, pkl = 0, pkmax = 0;
         long pkn = 0;
         int cycles = 0, dec = 0, diff = -1;
+        std::string trace;   // tokens per speculate() call, '.' for a declined step
         while ((int)stoks.size() <= n_new && !is_stop(tok)) {
             t = clk::now();
             std::vector<int> out = e.speculate(tok, 7);
             const double dt = since(t);
+            trace += out.empty() ? '.' : (char)('0' + std::min<size_t>(out.size(), 9));
             if (out.empty()) {
                 dec++;
                 t = clk::now();
@@ -225,6 +227,7 @@ int main(int argc, char** argv) {
                     pkn ? pkl / pkn : 0.0, pkmax, pkn, diff < 0 ? "== plain" : ("DIFF at " + std::to_string(diff)).c_str(),
                     dec ? (" " + std::to_string(dec) + " DECLINED").c_str() : "",
                     pre_ms > 0 ? (" | pre " + std::to_string(pre) + " tok " + std::to_string(pre_ms) + " ms").c_str() : "");
+        std::printf("   trace %s\n", trace.c_str());
         if (diff >= 0) {
             const int g = diff - 1;
             if (g < (int)pref.size())

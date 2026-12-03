@@ -150,6 +150,9 @@ struct qwen3_5vl_npu::Impl{
     bool spec_make_verify();
     void spec_taps(int layer_idx, const bf16* hs, int L_in, int pos0);
     void spec_forget(int L, bool reset);
+    /// waits for the commit job and brings the decode sequence up to the context length:
+    /// call before anything reads or writes the cache BOs or runs the decode layers
+    void spec_settle(bool sequence = true);
     void speculate_cycle(int last_token, int max_draft, std::vector<int>& out);
     std::string spec_stats_line() const;
     std::string spec_timing_block() const;

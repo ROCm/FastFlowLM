@@ -21,6 +21,8 @@
 #include <stdexcept>
 #include <thread>
 
+#include <omp.h>
+
 #include "nlohmann/json.hpp"
 #include "verify/gdn_replay.hpp"
 
@@ -148,6 +150,10 @@ void qwen3_5vl_npu::Impl::spec_load(buffer<u8>& lm_head_q80) {
     if ((int)desc.D != dq::D || this->vocab_size != dq::VOCAB || desc.num_hidden_layers != 32) return warn("not the 4B target");
     this->spec = std::make_unique<qwen35_spec>();
     qwen35_spec& s = *this->spec;
+    if (const char* e = std::getenv("QWEN35_COMMIT_SYNC")) s.commit_sync = std::strcmp(e, "0") != 0;
+    if (const char* e = std::getenv("QWEN35_COMMIT_THREADS")) s.commit_threads = std::clamp(std::atoi(e), 1, 32);
+    if (const char* e = std::getenv("QWEN35_FALLBACK_CYCLES")) s.fb_cycles = std::max(0, std::atoi(e));
+    if (const char* e = std::getenv("QWEN35_FALLBACK_MIN")) s.fb_min = (float)std::atof(e);
     size_t head_rows = 0;
     try {
         int mask_id = 248077;
@@ -225,6 +231,9 @@ void qwen3_5vl_npu::Impl::spec_taps(int layer_idx, const bf16* hs, int L_in, int
         s.tap_hi = pos0 + L_in;
         s.tap_lo = std::max(s.tap_lo, s.tap_hi - qwen35_spec::TAP_WINDOW);
         s.prime_pending = true;
+        // a prompt: a new reply
+        s.reply_cycles = s.reply_tokens = 0;
+        s.reply_off = false;
     }
 }
 
@@ -233,7 +242,33 @@ void qwen3_5vl_npu::Impl::spec_forget(int L, bool reset) {
     qwen35_spec& s = *this->spec;
     s.kv_host_ok = false;
     s.tap_lo = s.tap_hi = std::max(0, L);
-    if (reset) s.df_reset_pending = true;
+    if (reset) {
+        s.df_reset_pending = true;
+        s.reply_cycles = s.reply_tokens = 0;
+        s.reply_off = false;
+    }
+}
+
+void qwen3_5vl_npu::Impl::spec_settle(bool sequence) {
+    if (!this->spec) return;
+    qwen35_spec& s = *this->spec;
+    if (sequence && s.ctx_stale) {
+        s.ctx_stale = false;
+        this->set_context_length(this->current_context_length, this->general_token_idx);
+    }
+    try {
+        s.cw.wait();
+    } catch (...) {
+        // the delta-net state is half written: no more speculation, and the caller sees the error
+        s.commit_failed = true;
+        s.df_broken = true;
+        throw;
+    }
+    s.sc.c_read_us += s.job_read_us;
+    s.sc.c_replay_us += s.job_replay_us;
+    s.sc.c_write_us += s.job_write_us;
+    s.sc.c_attn_us += s.job_attn_us;
+    s.job_read_us = s.job_replay_us = s.job_write_us = s.job_attn_us = 0;
 }
 
 void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::vector<int>& out) {
@@ -247,7 +282,50 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
     constexpr int R = qwen35_spec::R, D = qwen35_spec::D, NTAP = qwen35_spec::NTAP;
     const int k = std::min(max_draft, R - 1);
     const int pos = this->current_context_length, gidx = this->general_token_idx;
-    if (s.al.MAX_L != (int)this->MAX_L) s.al = q35v::attn_layout::build(desc, R, (int)this->MAX_L, 2);
+    if (s.al.MAX_L != (int)this->MAX_L) {
+        // update_max_length settled the commit job, then gave the attention layers new caches
+        s.al = q35v::attn_layout::build(desc, R, (int)this->MAX_L, 2);
+        s.attn_pos = s.attn_gidx = -1;
+    }
+    // the attention layers' sequence, runs and rope rows for position p (gidx gx): a new instruction stream
+    // costs a new ELF and kernel, so the commit job makes the next cycle's under the draft
+    auto prep_attn = [this, &s](int p, int gx) {
+        const int rd = s.al.rope_dim;
+        bf16* r0 = nullptr;
+        for (int i = 0; i < (int)desc.num_hidden_layers; i++) {
+            if (!is_attn_layer(i)) continue;
+            bf16* rp = s.rope[i].data();
+            if (!r0) {
+                for (int r = 0; r < R; r++)
+                    for (int j = 0; j < rd / 2; j++) {
+                        rp[(size_t)r * rd + j] = (bf16)cos(inv_freq[j] * (gx + r));
+                        rp[(size_t)r * rd + rd / 2 + j] = (bf16)sin(inv_freq[j] * (gx + r));
+                    }
+                r0 = rp;
+            } else {
+                std::memcpy(rp, r0, (size_t)R * rd * sizeof(bf16));
+            }
+            s.rope[i].sync_range_to_device_exact(0, (size_t)R * rd * sizeof(bf16));
+        }
+        s.attn_pos = s.attn_gidx = -1;
+        q35v::gen_attn_seq(s.attn_app.seq(), s.al, p, 0, LD, q35v::attn_rtp{});
+        s.attn_runs.resize(desc.num_hidden_layers);
+        for (int i = 0; i < (int)desc.num_hidden_layers; i++) {
+            if (!is_attn_layer(i)) continue;
+            // layer 23 reads S1 and writes T3: the same sequence one slot up
+            if (LAYER_IN[i] == S0)
+                s.attn_runs[i] = s.attn_app.create_run(s.xbo, this->proj_weights[i], this->rms_weights[i], s.rope[i], this->kv_caches[i]);
+            else
+                s.attn_runs[i] = s.attn_app.create_run(bound_arg{&s.xbo, LD * sizeof(bf16)}, this->proj_weights[i], this->rms_weights[i],
+                                                       s.rope[i], this->kv_caches[i]);
+        }
+        s.attn_pos = p;
+        s.attn_gidx = gx;
+    };
+    if (s.reply_off) {
+        s.sc.fallback_steps++;
+        return;
+    }
     if (!s.ready || !s.df || s.df_broken || k <= 0 || pos <= 0 || !s.al.fits(pos) || last_token < 0 || last_token >= this->vocab_size) {
         s.sc.declines++;
         return;
@@ -255,7 +333,7 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
     const auto t0 = clk::now();
     int blk[R];
     int ext_rows = 0;
-    clk::time_point t1, t2, t3, t4, t5, tp, tq, tr, ca, cb;
+    clk::time_point t1, t2, t3, t4, t5, tp, tq, tr, tw, tl;
     try {
         // the array to the drafter (cold first: another context may have run since)
         {
@@ -315,25 +393,13 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
             this->embed_forward(blk[r], row);
         }
         s.xbo.sync_range_to_device_exact(0, LD * sizeof(bf16));
-        // rope rows of positions gidx .. gidx + R - 1, the base's expression
-        const int rd = s.al.rope_dim;
-        bf16* r0 = nullptr;
-        for (int i = 0; i < (int)desc.num_hidden_layers; i++) {
-            if (!is_attn_layer(i)) continue;
-            bf16* rp = s.rope[i].data();
-            if (!r0) {
-                for (int r = 0; r < R; r++)
-                    for (int j = 0; j < rd / 2; j++) {
-                        rp[(size_t)r * rd + j] = (bf16)cos(inv_freq[j] * (gidx + r));
-                        rp[(size_t)r * rd + rd / 2 + j] = (bf16)sin(inv_freq[j] * (gidx + r));
-                    }
-                r0 = rp;
-            } else {
-                std::memcpy(rp, r0, (size_t)R * rd * sizeof(bf16));
-            }
-            s.rope[i].sync_range_to_device_exact(0, (size_t)R * rd * sizeof(bf16));
+        tw = clk::now();
+        spec_settle(false);   // the previous cycle's commit job, which ran under the draft
+        tp = clk::now();
+        if (s.attn_pos != pos || s.attn_gidx != gidx) {
+            prep_attn(pos, gidx);
+            s.sc.attn_misses++;
         }
-        q35v::gen_attn_seq(s.attn_app.seq(), s.al, pos, 0, LD, q35v::attn_rtp{});
         xrt::runlist rl = s.vmgr->create_runlist();
         rl.add(s.vll.make_run("draft_then_gdn"));
         bool attn = false;
@@ -341,19 +407,10 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
             const bool a = is_attn_layer(i);
             if (a != attn) rl.add(s.vll.make_run(a ? "gdn_then_attn" : "attn_then_gdn"));
             attn = a;
-            if (a) {
-                // layer 23 reads S1 and writes T3: the same sequence one slot up
-                if (LAYER_IN[i] == S0)
-                    rl.add(s.attn_app.create_run(s.xbo, this->proj_weights[i], this->rms_weights[i], s.rope[i], this->kv_caches[i]));
-                else
-                    rl.add(s.attn_app.create_run(bound_arg{&s.xbo, LD * sizeof(bf16)}, this->proj_weights[i], this->rms_weights[i], s.rope[i],
-                                                 this->kv_caches[i]));
-            } else {
-                rl.add(s.gdn_runs[i]);
-            }
+            rl.add(a ? s.attn_runs[i] : s.gdn_runs[i]);
         }
         rl.add(s.vll.make_run(attn ? "attn_then_lm8" : "gdn_then_attn"));
-        tp = clk::now();
+        tl = clk::now();
         run_window(rl, "layers");
         t3 = clk::now();
         s.xbo.sync_from_device();
@@ -370,6 +427,7 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
         s.lm->argmax(R, this->vocab_size, arg.data());
         t4 = clk::now();
     } catch (const std::exception& e) {
+        if (s.commit_failed) throw;
         // the target's state is untouched: the delta-net layers only read theirs, the attention rows past pos are free
         header_print_r("WARNING", std::string("qwen3.5: the verify failed (") + e.what() + "); decoding one token at a time");
         s.df_broken = true;
@@ -405,22 +463,45 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
         while (acc_stat < k && arg[acc_stat] == blk[acc_stat + 1]) acc_stat++;
     }
 
-    // ---- commit: delta-net state over blk[0 .. commit), the taps, the attention rows past the commit ----
+    // ---- commit: delta-net state over blk[0 .. commit) (a job under the next draft), the taps, the attention rows past the commit ----
     try {
-        const q35v::gdn_layout& g = s.gl;
-        std::vector<q35v::gdn_replay_layer> ly;
-        for (int i = 0; i < (int)desc.num_hidden_layers; i++) {
-            if (is_attn_layer(i)) continue;
-            s.aux[i].sync_range_from_device_exact(g.conv_out_offset * sizeof(bf16), (g.aux_words - g.conv_out_offset) * sizeof(bf16));
-            if (!s.kv_host_ok) this->kv_caches[i].sync_from_device();
-            ly.push_back({s.aux[i].data(), this->kv_caches[i].data()});
-        }
-        ca = clk::now();
-        q35v::gdn_replay(g, ly, commit);
-        cb = clk::now();
-        for (int i = 0; i < (int)desc.num_hidden_layers; i++)
-            if (!is_attn_layer(i)) this->kv_caches[i].sync_range_to_device_exact(0, g.state_words * sizeof(bf16));
+        const bool read_kv = !s.kv_host_ok;
+        const int next = pos + commit, next_gidx = gidx + commit;
+        const bool next_attn = s.al.fits(next);
+        auto job = [this, &s, commit, read_kv, prep_attn, next, next_gidx, next_attn] {
+            const q35v::gdn_layout& g = s.gl;
+            const auto a = clk::now();
+            std::vector<q35v::gdn_replay_layer> ly;
+            for (int i = 0; i < (int)desc.num_hidden_layers; i++) {
+                if (is_attn_layer(i)) continue;
+                s.aux[i].sync_range_from_device_exact(g.conv_out_offset * sizeof(bf16), (g.aux_words - g.conv_out_offset) * sizeof(bf16));
+                if (read_kv) this->kv_caches[i].sync_from_device();
+                ly.push_back({s.aux[i].data(), this->kv_caches[i].data()});
+            }
+            const auto b = clk::now();
+            q35v::gdn_replay(g, ly, commit);
+            const auto c = clk::now();
+            for (int i = 0; i < (int)desc.num_hidden_layers; i++)
+                if (!is_attn_layer(i)) this->kv_caches[i].sync_range_to_device_exact(0, g.state_words * sizeof(bf16));
+            const auto d = clk::now();
+            // the next cycle's attention runs (the verify makes them itself if the next call is not that cycle)
+            if (next_attn) prep_attn(next, next_gidx);
+            s.job_read_us = us(a, b);
+            s.job_replay_us = us(b, c);
+            s.job_write_us = us(c, d);
+            s.job_attn_us = us(d, clk::now());
+        };
+        // current once the job is done: everything that reads the caches settles first
         s.kv_host_ok = true;
+        if (s.commit_sync) {
+            job();
+        } else {
+            const int nt = s.commit_threads;
+            s.cw.post([job, nt] {
+                omp_set_num_threads(nt);
+                job();
+            });
+        }
         for (int i = 0; i < (int)desc.num_hidden_layers; i++) {
             if (!is_attn_layer(i) || commit == R) continue;
             bf16* kv = this->kv_caches[i].data();
@@ -438,7 +519,10 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
                 std::memcpy(s.tap_row(pos + r) + (size_t)t * D, xs + (size_t)TAP_SLOT[t] * LD + (size_t)r * D, D * sizeof(uint16_t));
         s.tap_hi = pos + commit;
         s.tap_lo = std::max(s.tap_lo, s.tap_hi - qwen35_spec::TAP_WINDOW);
-        this->set_context_length(pos + commit, gidx + commit);
+        // the verify does not use the decode sequence: it is rebuilt when one-token decode needs it (spec_settle)
+        this->current_context_length = pos + commit;
+        this->general_token_idx = gidx + commit;
+        s.ctx_stale = true;
     } catch (...) {
         out.clear();
         throw;
@@ -455,12 +539,10 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
     s.sc.layers_us += us(t2, t3);
     s.sc.lm_us += us(t3, t4);
     s.sc.commit_us += us(t4, t5);
-    s.sc.prep_us += us(t2, tp);
+    s.sc.prep_us += us(t2, tw) + us(tp, tl);
+    s.sc.c_wait_us += us(tw, tp);
     s.sc.pack_us += us(t3, tq);
     s.sc.lm_read_us += us(tr, t4);
-    s.sc.c_read_us += us(t4, ca);
-    s.sc.c_replay_us += us(ca, cb);
-    s.sc.c_write_us += us(cb, t5);
     if (s.prime_pending && ext_rows > 0) {
         s.last_prime_us = us(t0, t1);
         s.sc.prime_us += s.last_prime_us;
@@ -473,6 +555,13 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
         s.sc.cycle_us += us(t0, t5);
     }
     s.prime_pending = false;
+    // the reply's first cycles say whether drafting pays on it: below fb_min tokens per cycle, one-token decode is faster
+    s.reply_cycles++;
+    s.reply_tokens += commit;
+    if (s.fb_cycles > 0 && s.reply_cycles == s.fb_cycles && s.reply_tokens < s.fb_min * s.reply_cycles) {
+        s.reply_off = true;
+        s.sc.fallback_replies++;
+    }
 #endif
 }
 
@@ -484,6 +573,9 @@ std::string qwen3_5vl_npu::Impl::spec_stats_line() const {
                   100.0 * c.accepted / std::max<uint64_t>(1, c.drafted));
     std::string s(buf);
     if (c.declines) s += ", " + std::to_string((unsigned long long)c.declines) + " declined";
+    if (c.fallback_replies)
+        s += ", " + std::to_string((unsigned long long)c.fallback_replies) + " replies (" +
+             std::to_string((unsigned long long)c.fallback_steps) + " tokens) decoded one token at a time";
     return s;
 }
 
@@ -492,7 +584,7 @@ std::string qwen3_5vl_npu::Impl::spec_timing_block() const {
     const qwen35_spec::counters& c = this->spec->sc;
     const double cyc = (double)c.cycle_us;
     auto pct = [cyc](uint64_t v) { return cyc > 0 ? 100.0 * v / cyc : 0.0; };
-    char buf[2048];
+    char buf[4096];
     int n = 0;
     n += std::snprintf(buf + n, sizeof buf - n, "    DFlash phase breakdown (%llu cycles, %llu tokens):\n", (unsigned long long)c.cycles,
                        (unsigned long long)c.tokens);
@@ -511,13 +603,20 @@ std::string qwen3_5vl_npu::Impl::spec_timing_block() const {
                        c.prep_us / 1e3 / c.cycles, c.pack_us / 1e3 / c.cycles, c.lm_read_us / 1e3 / c.cycles);
     n += std::snprintf(buf + n, sizeof buf - n, "      Commit  (accept + rollback):        %9.1f ms  %5.1f%%  %8.2f ms/cycle\n", c.commit_us / 1e3,
                        pct(c.commit_us), c.commit_us / 1e3 / c.cycles);
-    n += std::snprintf(buf + n, sizeof buf - n, "        read arenas %.2f, replay %.2f, write state + rest %.2f (ms/cycle)\n",
-                       c.c_read_us / 1e3 / c.cycles, c.c_replay_us / 1e3 / c.cycles, c.c_write_us / 1e3 / c.cycles);
+    n += std::snprintf(buf + n, sizeof buf - n,
+                       "        job under the next draft: read arenas %.2f, replay %.2f, write state %.2f, next attention runs %.2f; "
+                       "the verify waited %.2f for it (ms/cycle); %llu cycles made their attention runs inline\n",
+                       c.c_read_us / 1e3 / c.cycles, c.c_replay_us / 1e3 / c.cycles, c.c_write_us / 1e3 / c.cycles,
+                       c.c_attn_us / 1e3 / c.cycles, c.c_wait_us / 1e3 / c.cycles, (unsigned long long)c.attn_misses);
     n += std::snprintf(buf + n, sizeof buf - n, "      Cycle total:                        %9.1f ms  %8.1f ms/cycle  %.1f ms/token\n", cyc / 1e3,
                        cyc / 1e3 / c.cycles, c.tokens ? cyc / 1e3 / c.tokens : 0.0);
     n += std::snprintf(buf + n, sizeof buf - n, "      Drafts accepted per cycle (0..7):");
     for (int i = 0; i < qwen35_spec::R; i++) n += std::snprintf(buf + n, sizeof buf - n, " %llu", (unsigned long long)c.hist[i]);
     if (c.restarts) n += std::snprintf(buf + n, sizeof buf - n, "; %llu cold restarts", (unsigned long long)c.restarts);
+    if (c.fallback_replies)
+        n += std::snprintf(buf + n, sizeof buf - n, "; %llu replies one token at a time after %d cycles below %.2f tokens/cycle (%llu tokens)",
+                           (unsigned long long)c.fallback_replies, this->spec->fb_cycles, this->spec->fb_min,
+                           (unsigned long long)c.fallback_steps);
     std::snprintf(buf + n, sizeof buf - n, "\n");
     return std::string(buf);
 }

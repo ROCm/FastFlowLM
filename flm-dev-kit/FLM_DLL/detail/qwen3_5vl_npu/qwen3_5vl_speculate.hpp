@@ -21,10 +21,14 @@
 #pragma once
 
 #include <array>   // before npu_utils.hpp, which uses std::array
+#include <condition_variable>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "buffer.hpp"
@@ -36,6 +40,71 @@
 #include "verify/attn_sequence.hpp"
 #include "verify/gdn_sequence.hpp"
 #include "verify/lm8.hpp"
+
+/// one host thread: a cycle's delta-net commit runs on it while the next cycle drafts on the NPU
+class qwen35_commit_worker {
+public:
+    qwen35_commit_worker() = default;
+    qwen35_commit_worker(const qwen35_commit_worker&) = delete;
+    qwen35_commit_worker& operator=(const qwen35_commit_worker&) = delete;
+    /// a posted job still runs before the thread ends
+    ~qwen35_commit_worker() {
+        {
+            std::lock_guard<std::mutex> g(m_);
+            quit_ = true;
+        }
+        cv_.notify_all();
+        if (th_.joinable()) th_.join();
+    }
+    /// runs `job` on the thread; the previous job must have been waited for
+    void post(std::function<void()> job) {
+        if (!th_.joinable()) th_ = std::thread([this] { loop(); });
+        {
+            std::lock_guard<std::mutex> g(m_);
+            job_ = std::move(job);
+            pending_ = true;
+        }
+        cv_.notify_all();
+    }
+    /// waits for the posted job, if any, and rethrows its exception
+    void wait() {
+        std::unique_lock<std::mutex> g(m_);
+        cv_.wait(g, [this] { return !pending_; });
+        if (err_) {
+            std::exception_ptr e = err_;
+            err_ = nullptr;
+            std::rethrow_exception(e);
+        }
+    }
+
+private:
+    void loop() {
+        std::unique_lock<std::mutex> g(m_);
+        for (;;) {
+            cv_.wait(g, [this] { return quit_ || pending_; });
+            if (!pending_) return;
+            std::function<void()> job = std::move(job_);
+            job_ = nullptr;
+            g.unlock();
+            std::exception_ptr e;
+            try {
+                job();
+            } catch (...) {
+                e = std::current_exception();
+            }
+            g.lock();
+            err_ = e;
+            pending_ = false;
+            cv_.notify_all();
+        }
+    }
+    std::thread th_;
+    std::mutex m_;
+    std::condition_variable cv_;
+    std::function<void()> job_;
+    std::exception_ptr err_;
+    bool pending_ = false, quit_ = false;
+};
 
 struct qwen35_spec {
     static constexpr int D = qwen35_dflash2::D;
@@ -68,12 +137,21 @@ struct qwen35_spec {
     std::vector<xrt::run> gdn_runs;         ///< per layer (attention layers: empty)
     std::vector<buffer<bf16>> aux;          ///< per delta-net layer: the verify aux BO
     npu_app attn_app;
+    std::vector<xrt::run> attn_runs;        ///< per attention layer, for the sequence of attn_pos (other layers: empty)
+    int attn_pos = -1, attn_gidx = -1;      ///< the position the attention sequence and the rope rows were made for
     std::vector<buffer<bf16>> rope;         ///< per attention layer: | cos|sin per row | q_norm | k_norm |
     std::unique_ptr<q35v::lm8> lm;
     buffer<bf16> xbo;                       ///< 7 slots of R x D
 #endif
     bool ready = false;
-    bool kv_host_ok = false;                ///< the delta-net caches' host copies are current
+    bool kv_host_ok = false;                ///< the delta-net caches' host copies are current (once the commit job is done)
+
+    // ---- the delta-net commit: on the worker, under the next cycle's draft; every state access waits for it ----
+    bool commit_sync = false;               ///< QWEN35_COMMIT_SYNC=1: the commit runs in the cycle
+    int commit_threads = 4;                 ///< the worker's OpenMP team (QWEN35_COMMIT_THREADS)
+    bool commit_failed = false;
+    bool ctx_stale = false;                 ///< the decode sequence is behind the context length (rebuilt on settle)
+    uint64_t job_read_us = 0, job_replay_us = 0, job_write_us = 0, job_attn_us = 0;   ///< the last job's parts, written by the worker
 
     // ---- the speculation API's state ----
     std::vector<int> stop_tokens;
@@ -83,8 +161,15 @@ struct qwen35_spec {
     bool prime_pending = false;
     uint64_t last_prime_us = 0;
 
+    // ---- per reply (from the prompt's prefill): one token at a time once speculation is slower than that ----
+    int fb_cycles = 8;                      ///< cycles before the check (QWEN35_FALLBACK_CYCLES; 0: never)
+    float fb_min = 2.0f;                    ///< tokens per cycle below which a cycle is slower than one-token decode (QWEN35_FALLBACK_MIN)
+    int reply_cycles = 0, reply_tokens = 0;
+    bool reply_off = false;
+
     struct counters {
         uint64_t cycles = 0, drafted = 0, accepted = 0, tokens = 0, declines = 0, restarts = 0;
+        uint64_t fallback_replies = 0, fallback_steps = 0;   ///< replies switched to one-token decode, and their steps
         uint64_t hist[R] = {};
         uint64_t extend_us = 0, extend_rows = 0, draft_us = 0, verify_us = 0, commit_us = 0, cycle_us = 0;
         uint64_t prime_us = 0, prime_cycles = 0, prime_rows = 0;
@@ -92,5 +177,9 @@ struct qwen35_spec {
         /// host parts: before the layers window (embeddings, rope, sequences, runlist), around the lm_head window
         /// (read x, norm + pack | read y + argmax), of the commit (read the delta-net arenas, replay, write S back)
         uint64_t prep_us = 0, pack_us = 0, lm_read_us = 0, c_read_us = 0, c_replay_us = 0, c_write_us = 0;
+        uint64_t c_wait_us = 0;             ///< the verify waiting for the previous commit job
+        uint64_t c_attn_us = 0, attn_misses = 0;   ///< the job making the next cycle's attention runs; cycles that made them inline
     } sc;
+
+    qwen35_commit_worker cw;                ///< last member: it ends, finishing its job, before the rest
 };

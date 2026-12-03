@@ -278,6 +278,7 @@ void qwen3_5vl_npu::Impl::lm_head_wait(){
 }
 
 buffer<bf16> qwen3_5vl_npu::Impl::forward(int ids){
+    spec_settle();
 #ifdef QWEN35_DECODE_PROF
     auto t0 = DP_NOW();
 #endif
@@ -368,6 +369,7 @@ buffer<bf16> qwen3_5vl_npu::Impl::forward(int ids){
 }
 
 buffer<bf16> qwen3_5vl_npu::Impl::prefill(std::vector<int>& ids, void* payload){
+    spec_settle();
 #ifdef MVPREFILL
     header_print("warning", "Prefilling with Decoder, Slow!");
     return this->_prefill_with_mv(ids);
@@ -548,6 +550,7 @@ std::vector<int> qwen3_5vl_npu::Impl::get_input_idx(std::vector<bool>& vision_ma
 }
 
 buffer<bf16> qwen3_5vl_npu::Impl::get_k_cache(int layer_idx, int idx){
+    spec_settle();
     this->kv_caches[layer_idx].sync_from_device();
     buffer<bf16> k_cache(desc.DK);
     bf16* k_cache_ptr = this->kv_caches[layer_idx].data();
@@ -558,6 +561,7 @@ buffer<bf16> qwen3_5vl_npu::Impl::get_k_cache(int layer_idx, int idx){
 }
 
 buffer<bf16> qwen3_5vl_npu::Impl::get_v_cache(int layer_idx, int idx){
+    spec_settle();
     this->kv_caches[layer_idx].sync_from_device();
     buffer<bf16> v_cache(desc.DV);
     bf16* v_cache_ptr = this->kv_caches[layer_idx].data();
@@ -598,6 +602,7 @@ std::unique_ptr<hybrid_engine_state> qwen3_5vl_npu::Impl::new_state() {
 }
 
 int qwen3_5vl_npu::Impl::read_state(hybrid_engine_state& base, int kv_from) {
+    spec_settle();
     auto* st = &base;
     if (st == nullptr) {
         return -1;
@@ -655,6 +660,7 @@ static bool qwen3_5vl_state_fits(const hybrid_engine_state* st, const std::vecto
 }
 
 int qwen3_5vl_npu::Impl::write_state_kv(const hybrid_engine_state& base) {
+    spec_settle();
     const auto* st = &base;
     if (!qwen3_5vl_state_fits(st, this->kv_caches, desc, full_attention_interval)) {
         return -1;
@@ -675,6 +681,7 @@ int qwen3_5vl_npu::Impl::write_state_kv(const hybrid_engine_state& base) {
 }
 
 int qwen3_5vl_npu::Impl::write_state(const hybrid_engine_state& base) {
+    spec_settle();
     const auto* st = &base;
     if (!qwen3_5vl_state_fits(st, this->kv_caches, desc, full_attention_interval)) {
         header_print_r("FLM", "No valid state to write");
@@ -710,6 +717,7 @@ int qwen3_5vl_npu::Impl::write_state(const hybrid_engine_state& base) {
 }
 
 void qwen3_5vl_npu::Impl::clear_context(){
+    spec_settle();
     spec_forget(0, true);
     // Checkpoint slots survive a clear: each holds its own copy of the recurrent state and of
     // the K/V rows it needs, so zeroing the live cache does not touch them. A request that
@@ -730,6 +738,7 @@ int qwen3_5vl_npu::Impl::get_current_context_length(){
 }
 
 void qwen3_5vl_npu::Impl::update_max_length(uint32_t MAX_L){
+    spec_settle();
     if (MAX_L <= this->MAX_L){
         header_print("FLM", "New length is shorter than the current length, no need to update!");
         return; // no need to update
@@ -759,7 +768,13 @@ void qwen3_5vl_npu::Impl::update_max_length(uint32_t MAX_L){
     this->legacy_checkpoint.reset(); // the legacy copy was taken against the old buffers
 }
 ///@brief destructor of qwen3vl_npu
-qwen3_5vl_npu::Impl::~Impl() = default;
+qwen3_5vl_npu::Impl::~Impl(){
+    try {
+        spec_settle(false);
+    } catch (const std::exception& e) {
+        header_print_r("WARNING", std::string("qwen3.5: the last speculation commit failed: ") + e.what());
+    }
+}
 
 // ===============================================
 // Externals for qwen3vl_npu
