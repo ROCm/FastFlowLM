@@ -30,6 +30,8 @@ constexpr float EPS = 1e-6f, THETA = 10000.0f, ATTN_SCALE = 0.0625f;   // 1 / sq
 constexpr int CAP = 4096;   // context ring (positions): window + room for the block
 // Host thread team per draft. A full-width team (24 on Strix) oversubscribes the host while XRT waits, so a draft
 // that follows NPU work spends 30-200 ms in these small loops; 8 threads keep it at ~1 ms, bit-identical.
+// The per-element steps on the 8 rows (norms, conv, rope, the attention merge, silu) run on the calling thread:
+// a team woken after an NPU run costs more than the work (~0.5 ms per draft in the speculative cycle).
 constexpr int OMP_T = 8;
 
 inline float bf2f(u16 v) {
@@ -46,6 +48,22 @@ inline float dot(const float* a, const float* b, int n) {
     float s = _mm512_reduce_add_ps(acc);
     for (; i < n; i++) s += a[i] * b[i];
     return s;
+}
+
+/// \brief e^x for x <= 88 (relative error ~2e-7): x = n ln2 + r, |r| <= ln2 / 2, a degree-6 Taylor polynomial, scaled by 2^n
+inline __m512 exp16(__m512 x) {
+    x = _mm512_max_ps(x, _mm512_set1_ps(-104.0f));   // below that e^x is 0 in float
+    const __m512 n = _mm512_roundscale_ps(_mm512_mul_ps(x, _mm512_set1_ps(1.44269504088896341f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m512 r = _mm512_fnmadd_ps(n, _mm512_set1_ps(0.693145751953125f), x);
+    r = _mm512_fnmadd_ps(n, _mm512_set1_ps(1.428606765330187e-06f), r);
+    __m512 p = _mm512_set1_ps(1.0f / 720);
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f / 120));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f / 24));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f / 6));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.5f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+    return _mm512_scalef_ps(p, n);
 }
 
 inline void rms(float* y, const float* x, const float* g, int n) {
@@ -170,7 +188,6 @@ struct drafter::impl {
 
     /// \brief out[l] = sum_o (base[o] + dyn[l][o][c / G]) * x[l - o][c]; dyn [T][2][NG], base [2][D]; x row -1 is zero
     static void conv(const float* x, const float* dyn, const float* base, int T, float* out) {
-#pragma omp parallel for num_threads(OMP_T) schedule(static)
         for (int l = 0; l < T; l++)
             for (int c = 0; c < D; c++) {
                 const int g = c / G;
@@ -426,7 +443,6 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
     for (int l = 0; l < NL; l++) {
         const layer& L = s.L[l];
         // ---- attention
-#pragma omp parallel for num_threads(OMP_T) schedule(static)
         for (int t = 0; t < T; t++) rms(&x[(size_t)t * D], &h[(size_t)t * D], L.in_norm.data(), D);
         auto t0 = now();
         if (s.be) s.be->run(s.bid[l].adyn, x.data(), T, dyn.data(), 640);
@@ -453,7 +469,6 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
             TM(mm(L.v, xc.data(), T, vn.data(), KVD));
         }
         const auto t_attn = now();
-#pragma omp parallel for num_threads(OMP_T) schedule(static)
         for (int t = 0; t < T; t++) {
             float* qt = &q[(size_t)t * QD];
             for (int hh = 0; hh < H; hh++) rms(qt + hh * HD, qt + hh * HD, L.q_norm.data(), HD);
@@ -468,7 +483,6 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
             std::fill(cm.begin(), cm.end(), 0.0f);
             std::fill(cl.begin(), cl.end(), 0.0f);
             s.be->attn_ctx(l, q.data(), T, QS, a, s.base, cm.data(), cl.data(), o.data());
-#pragma omp parallel for num_threads(OMP_T) schedule(static)
             for (int th = 0; th < T * H; th++) {
                     const int t = th / H, hh = th % H;
                     const int kv = hh / (H / KVH);
@@ -527,7 +541,6 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
         impl::conv(y.data(), d1.data(), L.a_base.data() + 2 * D, T, xc.data());
         for (size_t i = 0; i < (size_t)T * D; i++) h[i] += xc[i];
         // ---- MLP
-#pragma omp parallel for num_threads(OMP_T) schedule(static)
         for (int t = 0; t < T; t++) rms(&x[(size_t)t * D], &h[(size_t)t * D], L.post_norm.data(), D);
         t0 = now();
         if (s.be) s.be->run(s.bid[l].mdyn, x.data(), T, dyn.data(), 640);
@@ -553,13 +566,17 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
             TM(mm(L.gate, xc.data(), T, g.data(), FF));
             TM(mm(L.up, xc.data(), T, u.data(), FF));
         }
-#pragma omp parallel for num_threads(OMP_T) schedule(static)
         for (int t = 0; t < T; t++) {
             const float* gt = gp + (size_t)t * ld;
             const float* ut = up + (size_t)t * ld;
             float* o = &g[(size_t)t * FF];
             // silu: exp(-g) overflows below g = -88, and -ffast-math makes g / inf a NaN there; the clamp keeps silu = -0 exactly
-            for (int i = 0; i < FF; i++) o[i] = gt[i] / (1.0f + std::exp(std::min(-gt[i], 80.0f))) * ut[i];
+            static_assert(FF % 16 == 0);
+            for (int i = 0; i < FF; i += 16) {
+                const __m512 gv = _mm512_loadu_ps(gt + i);
+                const __m512 e = exp16(_mm512_min_ps(_mm512_sub_ps(_mm512_setzero_ps(), gv), _mm512_set1_ps(80.0f)));
+                _mm512_storeu_ps(o + i, _mm512_mul_ps(_mm512_div_ps(gv, _mm512_add_ps(_mm512_set1_ps(1.0f), e)), _mm512_loadu_ps(ut + i)));
+            }
         }
         if (s.be) TM(s.be->run(s.bid[l].down, g.data(), T, y.data(), D));
         else TM(mm(L.down, g.data(), T, y.data(), D));
@@ -568,7 +585,6 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
     }
     s.ph.elem = std::chrono::duration<double>(clk::now() - t_start).count() - s.ph.mm - s.ph.dyn - s.ph.attn;
     const auto t_sel = now();
-#pragma omp parallel for num_threads(OMP_T) schedule(static)
     for (int t = 0; t < T; t++) rms(&s.hn[(size_t)t * D], &h[(size_t)t * D], s.norm.data(), D);
 
     // ---- candidate selector: raw target logits of rows 1..7, top 16, then the predecessor x successor correction
