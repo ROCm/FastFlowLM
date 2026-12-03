@@ -18,7 +18,7 @@ constexpr bool GEMMA3_UPGATE_HALVES = false;
 constexpr bool GEMMA3_UPGATE_HALVES = true;
 #endif
 
-// FLM_GEMMA3_GLU_NPU: the same two halves with the GLU kernel (README "GLU on the array")
+// the same two halves with the GLU kernel, on by default; FLM_GEMMA3_GLU_NPU=0 turns it off (README "GLU on the array")
 constexpr bool GEMMA3_GLU_HALVES = true;
 
 gemma_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MAX_L)
@@ -83,7 +83,7 @@ gemma_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MA
         const bool glu_on = false;
 #else
         const char* glu_env = std::getenv("FLM_GEMMA3_GLU_NPU");
-        const bool glu_on = glu_env != nullptr && std::atoi(glu_env) != 0;
+        const bool glu_on = glu_env == nullptr || std::atoi(glu_env) != 0;
 #endif
         const char* check_env = std::getenv("FLM_GEMMA3_BFP_CHECK");
         this->bfp_check = check_env != nullptr ? std::atoi(check_env) : 0;

@@ -427,7 +427,7 @@ left (`_finish_clear`); `_build_layers_run` and any later retire do a pending re
 
 ## GLU on the array (FLM_GEMMA3_GLU_NPU, 2026-12-02)
 
-With `FLM_GEMMA3_GLU_NPU=1` (XRT builds; the variable is read once, when the engine loads) the 256- and 128-row builds load
+By default (XRT builds; `FLM_GEMMA3_GLU_NPU=0` turns it off; the variable is read once, when the engine loads) the 256- and 128-row builds load
 `dequant_mm_bfp_glu_m64.xclbin` / `dequant_mm_bfp_glu_m32.xclbin` instead of `dequant_mm_bfp_m64` / `_m32`, each only when its
 file is there. These come from `FLM_Xclbin/Gemma3/dequant_mm_bfp16_glu`: acts 0-2 are the plain kernel's, so q, k, v, o and
 down run on the same xclbin (one hw context), with that build's RTP addresses (`VARIANT_M64_GLU`, `VARIANT_M32_GLU`). Act 3
@@ -435,4 +435,4 @@ down run on the same xclbin (one hw context), with that build's RTP addresses (`
 bit what the host computed before, so the host reads back only the product and packs it with `pack_tiles<false>`
 (`_bfp_mlp_pack` without a gate buffer). The two halves of the previous section stay: `apps[BFP_UP]` runs bands 0-9,
 `apps[BFP_GATE]` bands 10-19, and the first half is packed while the second runs. The 512-row build (more than 768 padded
-rows), the dequant + mm path and HRX keep the plain kernel; unset or 0 is the path above.
+rows), the dequant + mm path and HRX keep the plain kernel; `FLM_GEMMA3_GLU_NPU=0` is the path above.
