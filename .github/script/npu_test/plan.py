@@ -38,6 +38,8 @@ PR_CHAT = {
     "hunyuan": "hy-mt2-flash:1.8b",
     "hy-memory": None,        # 30B; runs when the change touches it
     "inkling-2": None,        # 15 GB package; runs when the change touches it
+    # The inkling-2 engine with a draft package (needs the same 15 GB package); runs when the change touches it.
+    "inkling-2-dflash2": None,
     "nanbeige": "nanbeige4.1:3b",
     "qwen3vl": "qwen3vl-it:4b",
     "qwen3vl-flash": "qwen3vl-flash:4b",
@@ -58,6 +60,7 @@ PR_CHAT = {
     # Qwen3_8MTP), which qwen3.8-mtp:27b already covers; up to 3 min on Windows.
     "qwen3.8-dflash2": None,
     "minicpm-v-4.7-moe": None,  # 22 GB, the only model of its engine; runs when the change touches it
+    "minicpm-v-4.7-bf16": None,  # 3 GB unquantized package, the only model of its engine; runs when the change touches it
     "lfm2": "lfm2:1.2b",
     "lfm3": "lfm3:1.7b",
     "lfm2.5-tk": "lfm2.5-tk:1.2b",
@@ -97,15 +100,17 @@ PR_GPU = {
     "gpt-oss": "gpt-oss-oga-hipep:120b",
     "laguna": "laguna2.1-oga-hipep:33b-a3b",
     "nemotron-h": "nemotron3.5-lightning-oga-hipep:30b-a3b",
+    "step3.5": "step3.5-flash-oga-hipep:196b-a11b",
 }
 
 # Families whose PR_GPU model the install and pr tiers test only when the
 # change touches the family (--families), so that every pull request tests
 # just the newest Qwen and Gemma: Qwen2.5 and Gemma 3, the generations before;
 # gemma4-12b, a second Gemma 4 family; gpt-oss, whose one model is 69 GB; and
-# laguna and nemotron-h, on the TemplateChat frontend that only they use.
+# laguna, nemotron-h and step3.5, on the TemplateChat frontend that only they
+# use (Step's one model is 60 GB).
 PR_GPU_WHEN_TOUCHED = {"qwen2", "gemma3", "gemma4-12b", "gpt-oss",
-                       "laguna", "nemotron-h"}
+                       "laguna", "nemotron-h", "step3.5"}
 
 # Suites with a fixed NPU model list that a GPU backend run gives its own chat
 # models instead: the OpenAI contract (tools, streaming, errors, usage) holds
@@ -116,7 +121,13 @@ BACKEND_SUITES = {"api", "shutdown"}
 # Models that reason even when asked not to. Their answer comes after the
 # reasoning, so they need a larger token budget before any content appears.
 ALWAYS_THINKS_FAMILIES = {"qwen3-tk", "lfm2.5-tk", "deepseek-r1", "deepseek-r1-0528",
-                          "nanbeige", "gpt-oss", "inkling-2"}
+                          "nanbeige", "gpt-oss", "inkling-2", "inkling-2-dflash2",
+                          "step3.5"}
+
+# Of those, the ones whose reasoning outgrows the API tests' default budget
+# (run_all.py --reasoning-budget, 1024 tokens): Step 3.5 Flash reasons for
+# about 2,900 tokens before a JSON schema answer.
+REASONING_BUDGETS = {"step3.5": 4096}
 
 # Per-suite model lists for the tiers that do not derive from PR_CHAT.
 SUITE_MODELS = {
@@ -124,7 +135,7 @@ SUITE_MODELS = {
         "install": [],
         "pr": ["qwen3:0.6b", "gemma4-it:e2b"],
         "full": ["qwen3:0.6b", "qwen3:4b", "qwen3-it:4b", "gemma4-it:e2b", "qwen3.5:2b",
-                 "llama3.2:3b", "gpt-oss:20b", "lfm2.5-tk:1.2b"],
+                 "llama3.2:3b", "gpt-oss:20b", "lfm2.5-tk:1.2b", "qwen2.5-it:3b"],
     },
     "prefix_cache": {
         "install": [],
@@ -191,6 +202,10 @@ class Model:
     @property
     def always_thinks(self) -> bool:
         return self.family in ALWAYS_THINKS_FAMILIES
+
+    @property
+    def reasoning_budget(self) -> int | None:
+        return REASONING_BUDGETS.get(self.family) if self.always_thinks else None
 
     @property
     def translation(self) -> bool:

@@ -18,7 +18,7 @@ parent: Models
 
 ▶️ Run with FastFlowLM in PowerShell:
 
-```shell
+```powershell
 flm run hy-memory:30b-a3b
 ```
 

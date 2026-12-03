@@ -223,11 +223,16 @@ class Cli(unittest.TestCase):
                      ".github/workflows/smolvla-package.yml"):
             with self.subTest(path=path):
                 self.assertNotIn(path, c)
-        # Every action is used by Build and Test today.
+        # Every action is used by Build and Test, or by a workflow outside it
+        # (sign-dlls and sign-msi: signing-test.yml, and later release.yml).
         root = changes.REPO_ROOT
+        others = " ".join(p.read_text(encoding="utf-8", errors="replace")
+                          for p in (root / ".github/workflows").glob("*.y*ml")
+                          if f".github/workflows/{p.name}" not in c)
         for d in (root / ".github/actions").iterdir():
             with self.subTest(action=d.name):
-                self.assertIn(f".github/actions/{d.name}/", c)
+                self.assertTrue(f".github/actions/{d.name}/" in c or f"./.github/actions/{d.name}\n" in others,
+                                f"{d.name}: no workflow uses it")
 
     def test_closure_follows_uses_names_and_imports(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -366,6 +371,7 @@ class Cli(unittest.TestCase):
         self.assertEqual(cli("--files", "src/detail/gemma4e_npu/gemma4e_image.cpp")["asr_full"], "false")
         # No git to read the changed lines from: assume they matter.
         self.assertEqual(cli("--files", "src/server/server.cpp")["asr_full"], "true")
+        self.assertEqual(cli("--files", "src/server/server_routes.cpp")["asr_full"], "true")
 
     def test_unknown_base_runs_everything(self):
         out = cli("--base", "0" * 40, "--head", "HEAD")
@@ -1234,7 +1240,7 @@ class Prebuilts(unittest.TestCase):
             "src/lib/hrx/gemma4e_dflash.lib": {"gemma4e-dflash"},
             "src/lib/xrt/libqwen3vl_flash.so": {"qwen3vl-flash"},
             "src/lib/hrx/libhy_mem_npu.so": {"hy-memory"},
-            "src/lib/xrt/inkling2_npu.dll": {"inkling-2"},
+            "src/lib/xrt/inkling2_npu.dll": {"inkling-2", "inkling-2-dflash2"},
         }
         for path, expected in cases.items():
             with self.subTest(path=path):

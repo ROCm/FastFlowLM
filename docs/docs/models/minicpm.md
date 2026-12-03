@@ -19,7 +19,7 @@ parent: Models
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run minicpm-v-4.7:1b
 ```
 
@@ -46,7 +46,7 @@ flm run minicpm-v-4.7:1b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run minicpm-v-4.7-moe:35b-a3b
 ```
 

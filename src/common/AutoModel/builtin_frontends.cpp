@@ -102,9 +102,11 @@ void register_builtin_frontends(FrontendRegistry& registry) {
     Register<Hunyuan>(registry, "hunyuan");
     Register<HyMemory>(registry, "hy-memory");
     Register<Inkling2>(registry, "inkling-2");
+    Register<Inkling2>(registry, "inkling-2-dflash2");   // the same frontend; it speculates when the engine loaded the drafter
     Register<Phi4>(registry, "phi4");
     Register<Laguna>(registry, "laguna");
     Register<NemotronH>(registry, "nemotron-h");
+    Register<Step3_5>(registry, "step3.5");
 }
 
 }  // namespace flm::frontend

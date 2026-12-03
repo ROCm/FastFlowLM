@@ -392,6 +392,14 @@ bool inkling2_prefill::attn_out(int il, const float* O, int T, float* y, bf16_ro
     return true;
 }
 
+int inkling2_prefill::rebind_weights() {
+    const int T = std::max(1, this->min_T);
+    std::vector<float> O((size_t)T * QD, 0.0f), y((size_t)T * D);
+    int n = 0;
+    for (int il = 0; il < NL; il++) n += this->attn_out(il, O.data(), T, y.data(), nullptr) ? 1 : 0;
+    return n;
+}
+
 bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_of, const int* count, const int* start,
                                 const int* slot_of, const float* wsel, float* out) {
     if (T < this->min_T) return false;

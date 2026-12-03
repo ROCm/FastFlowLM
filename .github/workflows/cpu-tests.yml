@@ -16,6 +16,31 @@ permissions:
   contents: read
 
 jobs:
+  model-residency:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check shared-memory admission
+        run: |
+          cmake -S src/test/model_residency -B build-residency
+          cmake --build build-residency
+          ctest --test-dir build-residency --output-on-failure
+
+  http-session:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and test the HTTP transport without an accelerator
+        run: |
+          sudo apt-get update && sudo apt-get install -y libboost-dev
+          cmake -S src/test/http_session -B build-http-session -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-http-session -j2
+          ctest --test-dir build-http-session --output-on-failure
+
   # The d3 System One contract (src/common/decision) against fixtures written by the upstream
   # package: prompt bytes, request/question errors and answer objects. CPU only, no NPU.
   d3-contract:
@@ -299,6 +324,62 @@ jobs:
           cmake --build build-local-model-oga -j"$(nproc)"
           ctest --test-dir build-local-model-oga --output-on-failure
 
+  # --think / --tools on the command line: the on/off parser, and parse_options refusing a flag without --model-dir.
+  # Needs Boost program_options. The headers and library live under .ci-cache, same as the other
+  # caches in this repo (actions/cache, pinned), so a hit does not apt-get install them again.
+  # Restore only from a pull request (zizmor cache-poisoning); main saves a miss. A miss still
+  # installs, then the next main run fills the cache.
+  cli-switches:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore Boost program_options
+        id: boost
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-cache/boost-program-options
+          key: boost-program-options-${{ runner.os }}-${{ runner.arch }}
+      - name: Install Boost program_options
+        if: steps.boost.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libboost-program-options-dev
+          root="${GITHUB_WORKSPACE}/.ci-cache/boost-program-options"
+          rm -rf "${root}"
+          mkdir -p "${root}"
+          while read -r pkg; do
+            while read -r path; do
+              if [ -f "${path}" ] || [ -L "${path}" ]; then
+                mkdir -p "${root}$(dirname "${path}")"
+                cp -a "${path}" "${root}${path}"
+              fi
+            done < <(dpkg -L "${pkg}")
+          done < <(dpkg-query -W -f '${db:Status-Status} ${Package}\n' 'libboost*' | awk '$1=="installed" {print $2}')
+          test -f "${root}/usr/include/boost/program_options.hpp"
+          test -n "$(find "${root}/usr/lib" -name 'libboost_program_options.so*' -print -quit)"
+      - name: Save Boost program_options
+        if: github.ref == 'refs/heads/main' && steps.boost.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-cache/boost-program-options
+          key: boost-program-options-${{ runner.os }}-${{ runner.arch }}
+      - name: Build and run the CLI switch test
+        run: |
+          set -euo pipefail
+          root="${GITHUB_WORKSPACE}/.ci-cache/boost-program-options"
+          test -f "${root}/usr/include/boost/program_options.hpp"
+          libdir="$(find "${root}/usr/lib" -name 'libboost_program_options.so' -printf '%h\n' -quit)"
+          test -n "${libdir}"
+          cmake -S src/test/cli_switches -B build-cli-switches -DCMAKE_BUILD_TYPE=Release \
+            -DBoost_ROOT="${root}/usr"
+          cmake --build build-cli-switches -j"$(nproc)"
+          LD_LIBRARY_PATH="${libdir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
+            ctest --test-dir build-cli-switches --output-on-failure
+
   # Log privacy and download TLS (WP-15): the request log hides user text unless FLM_LOG_CONTENT=1, every
   # "Model RAW Output" dump goes through one switch, downloads verify TLS unless FLM_INSECURE_DOWNLOAD=1. CPU only.
   log-privacy:
@@ -478,6 +559,55 @@ jobs:
           persist-credentials: false
       - name: Check the exact-retry family lists against the catalog
         run: python3 src/test/openai_api_test/check_exact_retry_families.py
+
+  # The Gemma 4 frontend over a stub engine; no NPU. Only test_gemma4_frontend: the other src/test/gemma4_core
+  # tests need a product build.
+  gemma4-frontend-windows:
+    runs-on: windows-2025
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Checkout submodules
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            git submodule update --init --depth 1 third_party/xgrammar third_party/tokenizers-cpp &&
+              git -C third_party/xgrammar submodule update --init --depth 1 3rdparty/dlpack && exit 0
+            echo "Submodule fetch failed (attempt ${attempt}), retrying..."
+            sleep 10
+          done
+          exit 1
+      # Restore only, as in oga-hipep-windows.
+      - name: Restore build dependencies
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: C:\dev
+          key: windows-deps-${{ hashFiles('.github/script/ci/setup_windows_deps.ps1', '.github/windows-deps/**') }}
+      - name: Set up build dependencies
+        shell: powershell
+        run: .github\script\ci\setup_windows_deps.ps1
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+        with:
+          arch: x64
+      # No $ErrorActionPreference = "Stop": configure warns on stderr about the targets it skips.
+      - name: Build and run the Gemma 4 frontend test
+        shell: powershell
+        run: |
+          cmake -S src/test/gemma4_core -B build-gemma4-frontend -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DBOOST_INCLUDE_DIR=C:\dev\boost_1_88_0 `
+            -DXRT_INCLUDE_DIR=C:\dev\XRT\src\runtime_src\core\include `
+            -DXRT_LIB_DIR=C:\dev\xrtNPUfromDLL
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-gemma4-frontend --target test_gemma4_frontend --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Also matches the _WAS_NOT_BUILT placeholder, so a skipped target fails the job.
+          ctest --test-dir build-gemma4-frontend --output-on-failure --no-tests=error `
+            -R '^test_gemma4_frontend(_WAS_NOT_BUILT)?$'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   # The oga-hipep backend (src/common/oga, src/include/oga) against a fake OGA C API: generator reuse and
   # rewind, images, package discovery, runtime install and uninstall; and the Qwen3.5 / GPT-OSS frontends that

@@ -236,6 +236,12 @@ chat_constraint_request tools_request(chat_tool_choice choice = chat_tool_choice
 void test_qwen_xml_grammar_takes_template_calls() {
     std::printf("qwen_xml grammar takes every call the template renders\n");
     grammar_fixture grammar;
+    auto forced_request=tools_request(chat_tool_choice::REQUIRED);
+    forced_request.allow_reasoning=true;
+    auto constrained=grammar.constraint(forced_request);
+    CHECK(!constrained->failed());
+    constrained->accept_forced('!'); // neither a reasoning nor a required tool opener
+    CHECK(constrained->failed());
     const std::vector<std::pair<const char*, json>> calls = {
         {"no arguments", json::array({call("ping", json::object())})},
         {"no parameters schema", json::array({call("now", json::object())})},
@@ -295,6 +301,9 @@ void test_qwen_xml_grammar_takes_template_calls() {
     // the value cannot swallow the end of its own call
     CHECK(!grammar.takes(one_call, render_calls(json::array({call("write_file", {{"path", "p"}, {"content", "a"}})})) +
                                        "\n<tool_call>\n<function=ping>\n</function>\n</tool_call>"));
+    // nor can a second call without its opener, which the parser would read as a call
+    CHECK(!grammar.takes(one_call, render_calls(json::array({call("write_file", {{"path", "p"}, {"content", "a"}})})) +
+                                       "\n<function=ping>\n</function>\n</tool_call>"));
 }
 
 // ---------------------------------------------------------------- parser
@@ -366,6 +375,60 @@ void test_tool_tag_in_prose() {
     CHECK_EQ(parse(QWEN_XML, "Sure.\n<tool_call>\n", true).content, "Sure.");
     // and a cut off generation leaves no tag behind
     CHECK_EQ(parse(QWEN_XML, "Sure.\n<tool_call>\n").content, "Sure.");
+}
+
+void test_call_without_opener_after_call() {
+    std::printf("a parallel call that left out its <tool_call> opener is still a call\n");
+    // Qwen3.6-35B-A3B on the NPU writes the second call of a batch this way: after the first </tool_call> it goes
+    // straight to <function=...>, and still closes with </tool_call>. Taken as prose, that call never ran.
+    const std::string text = "I'll start by writing the spec.\n\n"
+                             "<tool_call>\n<function=write_file>\n<parameter=path>\n/a/SPEC.md\n</parameter>\n"
+                             "<parameter=content>\nx\n</parameter>\n</function>\n</tool_call>\n"
+                             "<function=set_flag>\n<parameter=on>\ntrue\n</parameter>\n<parameter=count>\n5\n"
+                             "</parameter>\n</function>\n</tool_call>";
+    chat_msg msg = parse(QWEN_XML, text);
+    CHECK_EQ(msg.content, "I'll start by writing the spec.");
+    CHECK(msg.tool_calls.size() == 2);
+    if (msg.tool_calls.size() == 2) {
+        CHECK_EQ(msg.tool_calls[0].name, "write_file");
+        CHECK_EQ(msg.tool_calls[1].name, "set_flag");
+        CHECK_EQ(msg.tool_calls[1].arguments, "{\"on\":true,\"count\":5}");
+    }
+    check_prefix_stable(QWEN_XML, text, "call without opener after a call");
+
+    // a third one the same way, and one cut off by the end of the generation
+    const std::string three = text + "\n<function=ping>\n</function>\n</tool_call>\n<function=set_flag>\n<parameter=on>\nfalse\n";
+    msg = parse(QWEN_XML, three);
+    CHECK(msg.tool_calls.size() == 4);
+    CHECK_EQ(msg.content, "I'll start by writing the spec.");
+    check_prefix_stable(QWEN_XML, three, "calls without opener, the last cut off");
+
+    // only right after a call: "<function=" elsewhere is text
+    CHECK_EQ(parse(QWEN_XML, "Write <function=name> to start a call.").content, "Write <function=name> to start a call.");
+    const std::string after_prose = render_calls(json::array({call("ping", json::object())})) +
+                                    "\nThen <function=ping> again.";
+    msg = parse(QWEN_XML, after_prose);
+    CHECK(msg.tool_calls.size() == 1);
+    CHECK_EQ(msg.content, "Then <function=ping> again.");
+    check_prefix_stable(QWEN_XML, after_prose, "prose naming <function= after a call");
+    // known limit: prose that starts with the tag right after a call is read as a call, as after a bare <tool_call>
+    msg = parse(QWEN_XML, render_calls(json::array({call("ping", json::object())})) +
+                          "\n<function=name> is the tag that starts a call.");
+    CHECK(msg.tool_calls.size() == 2);
+
+    // one that left out its </tool_call> too ends where the next call starts, rather than taking that call's end
+    const std::string call_a = render_calls(json::array({call("write_file", {{"path", "/a"}, {"content", "x"}})}));
+    const std::string call_c = render_calls(json::array({call("write_file", {{"path", "/c"}, {"content", "z"}})}));
+    const std::string unclosed = call_a + "\n<function=write_file>\n<parameter=path>\n/b\n</parameter>\n"
+                                          "<parameter=content>\ny\n</parameter>\n</function>\n" + call_c;
+    msg = parse(QWEN_XML, unclosed);
+    CHECK(msg.tool_calls.size() == 3);
+    if (msg.tool_calls.size() == 3) {
+        CHECK_EQ(msg.tool_calls[1].arguments, json({{"path", "/b"}, {"content", "y"}}).dump());
+        CHECK_EQ(msg.tool_calls[2].arguments, json({{"path", "/c"}, {"content", "z"}}).dump());
+    }
+    CHECK_EQ(msg.content, "");
+    check_prefix_stable(QWEN_XML, unclosed, "call without opener or end before a call");
 }
 
 void test_value_holding_closing_tags() {
@@ -578,6 +641,79 @@ void test_no_tools_after_tool_turns() {
     chat_constraint_request plain_request;
     chat_constraint_request_from_openai(plain, no_tools, plain_request, error);
     CHECK(chat_make_constraint(QWEN_XML, plain_request, vocab, never) == nullptr);
+}
+
+void test_openrouter_reasoning() {
+    auto check = [](json req, const char* level, const char* path, bool valid = true) {
+        const auto before = req;
+        std::string param, error;
+        CHECK(normalize_chat_reasoning(req, param, error) == valid);
+        CHECK_EQ(param, path);
+        if (valid && level) {
+            auto expected = before;
+            expected["reasoning_effort"] = level;
+            CHECK(req == expected);
+            const json tools = json::array();
+            chat_constraint_request constraint;
+            CHECK(chat_constraint_request_from_openai(req, tools, constraint, error));
+            CHECK(constraint.allow_reasoning == (std::string(level) != "none"));
+        } else {
+            CHECK(req == before);
+        }
+        CHECK(valid == error.empty());
+    };
+    for (const char* level : {"none", "minimal", "low", "medium", "high", "xhigh", "max"}) {
+        check({{"reasoning", {{"effort", level}}}}, level, "reasoning.effort");
+        check({{"reasoning", {{"effort", level}}}, {"reasoning_effort", level}}, level, "reasoning.effort");
+    }
+    check({{"reasoning", {{"enabled", true}}}}, "medium", "reasoning.enabled");
+    check({{"reasoning", {{"enabled", false}}}}, "none", "reasoning.enabled");
+    check({{"reasoning", {{"enabled", true}}}, {"reasoning_effort", "high"}}, "high", "reasoning.enabled");
+    check({{"reasoning", {{"effort", "low"}, {"enabled", true}}}, {"think", true}}, "low", "reasoning.effort");
+    for (auto no_op : {json(nullptr), json::object(), json{{"effort", nullptr}, {"enabled", nullptr},
+                                                            {"max_tokens", nullptr}, {"exclude", nullptr}}}) {
+        check({{"reasoning", no_op}, {"reasoning_effort", "no_think"}}, nullptr, "reasoning_effort");
+    }
+    check({{"reasoning_effort", "0.5"}}, nullptr, "reasoning_effort");
+    check({{"reasoning", false}}, nullptr, "reasoning", false);
+    for (auto bad : {json("0.5"), json("no_think"), json("HIGH"), json(3)}) {
+        check({{"reasoning", {{"effort", bad}}}}, nullptr, "reasoning.effort", false);
+    }
+    check({{"reasoning", {{"effort", "xhigh"}}}, {"reasoning_effort", "max"}}, nullptr, "reasoning.effort", false);
+    check({{"reasoning", {{"enabled", true}}}, {"reasoning_effort", "0.5"}}, nullptr, "reasoning_effort", false);
+    check({{"reasoning", {{"effort", "none"}, {"enabled", true}}}}, nullptr, "reasoning.enabled", false);
+    check({{"reasoning", {{"enabled", "false"}}}}, nullptr, "reasoning.enabled", false);
+    check({{"reasoning", {{"exclude", false}, {"summary", "concise"}}}, {"reasoning_effort", "no_think"}},
+          nullptr, "reasoning_effort");
+    check({{"reasoning", {{"effort", "low"}, {"exclude", false}, {"future_option", 1}}}},
+          "low", "reasoning.effort");
+    for (auto bad : {json(true), json("false")}) {
+        check({{"reasoning", {{"exclude", bad}}}}, nullptr, "reasoning.exclude", false);
+    }
+    check({{"reasoning", {{"max_tokens", 1}}}, {"max_tokens", 64}}, "medium", "reasoning.max_tokens");
+    check({{"reasoning", {{"max_tokens", json::number_unsigned_t{1} << 63}}}}, "medium", "reasoning.max_tokens");
+    check({{"reasoning", {{"max_tokens", 16}, {"enabled", true}}}}, "medium", "reasoning.enabled");
+    check({{"reasoning", {{"max_tokens", 16}, {"enabled", false}}}}, "none", "reasoning.enabled");
+    for (bool value : {false, true}) {
+        check({{"reasoning", {{"max_tokens", 16}}}, {"think", value}}, nullptr, "reasoning_effort");
+        check({{"reasoning", {{"max_tokens", 16}}}, {"chat_template_kwargs", {{"enable_thinking", value}}}},
+              nullptr, "reasoning_effort");
+    }
+    check({{"reasoning", {{"max_tokens", 16}, {"enabled", true}}}, {"think", false}},
+          nullptr, "reasoning.enabled", false);
+    check({{"reasoning", {{"max_tokens", 16}, {"effort", "none"}}}}, nullptr, "reasoning.max_tokens", false);
+    check({{"reasoning", {{"max_tokens", 16}}}, {"reasoning_effort", "high"}}, nullptr, "reasoning.max_tokens", false);
+    for (auto bad : {json(0), json(-1), json(4.0), json("4"), json(true)}) {
+        check({{"reasoning", {{"max_tokens", bad}}}}, nullptr, "reasoning.max_tokens", false);
+    }
+    check({{"reasoning", {{"max_tokens", 16}}}, {"chat_template_kwargs", {{"enable_thinking", "false"}}}},
+          "medium", "reasoning.max_tokens");
+    check({{"reasoning", {{"max_tokens", 16}}}, {"chat_template_kwargs", {{"enable_thinking", "false"}}},
+           {"think", false}}, nullptr, "reasoning_effort");
+    check({{"reasoning", {{"enabled", true}}}, {"think", false}}, nullptr, "reasoning.enabled", false);
+    check({{"reasoning", {{"effort", "none"}}}, {"chat_template_kwargs", {{"enable_thinking", true}}}},
+          nullptr, "reasoning.effort", false);
+    check({{"reasoning", {{"enabled", true}}}, {"think", 1}}, nullptr, "think", false);
 }
 
 void test_reasoning_effort_levels() {
@@ -962,7 +1098,7 @@ void test_glm_detection() {
     CHECK(spec.has_reasoning());
     CHECK_EQ(spec.tool_start, "<tool_call>");
     CHECK_EQ(spec.tool_end, "</tool_call>");
-    // Nemotron 3.5 writes Qwen XML inside <tool_call>
+    // Nemotron 3.5 and Step 3.5 write Qwen XML inside <tool_call>
     CHECK(chat_format_detect("<tool_call>\n<function=f>\n<parameter=k>\n", no_token).kind == chat_format_kind::QWEN_XML);
     CHECK(chat_format_detect("<tool_call>\n{\"name\": f}\n</tool_call>", no_token).kind == chat_format_kind::HERMES_JSON);
     // Hy-Memory (NPU) puts <tool_sep> after the name: it stays on Hermes
@@ -1095,7 +1231,7 @@ void test_glm_string_length() {
 // ---------------------------------------------------------------- minja on the new templates
 
 void test_minja_tojson_ensure_ascii() {
-    std::printf("minja's tojson takes ensure_ascii, as the Laguna 2.1 template writes it\n");
+    std::printf("minja's tojson takes ensure_ascii, as the Step 3.5 and Laguna 2.1 templates write it\n");
     auto render = [](const std::string& source, const json& context) {
         auto tmpl = minja::Parser::parse(source, {true, true, false});
         return tmpl->render(minja::Context::make(minja::Value(context)));
@@ -1107,6 +1243,32 @@ void test_minja_tojson_ensure_ascii() {
     CHECK_EQ(render("{{ v | tojson(ensure_ascii=True) }}", ctx),
              "{\"city\": \"Z\\u00fcrich \\u2713 \\ud83d\\ude00\", \"n\": 1}");
     CHECK_EQ(render("{{ v | tojson(indent=2, ensure_ascii=False) }}", json{{"v", {{"a", 1}}}}), "{\n  \"a\": 1\n}");
+}
+
+void test_minja_call_postfix() {
+    std::printf("minja indexes and calls on the result of a call, as the Step 3.5 template does\n");
+    auto render = [](const std::string& source, const json& context) {
+        auto tmpl = minja::Parser::parse(source, {true, true, false});
+        return tmpl->render(minja::Context::make(minja::Value(context)));
+    };
+    // Step-3.5-Flash's search for the last user query that is not a tool response
+    const std::string last_query =
+        "{% macro render_content(content) %}{% if content is string %}{{- content }}{% endif %}{% endmacro %}"
+        "{%- set ns = namespace(multi_step_tool=true, last_query_index=messages|length - 1) %}"
+        "{%- for message in messages[::-1] %}"
+        "{%- set index = (messages|length - 1) - loop.index0 %}"
+        "{%- if ns.multi_step_tool and message.role == \"user\" and render_content(message.content) is string and "
+        "not(render_content(message.content).startswith('<tool_response>') and "
+        "render_content(message.content).endswith('</tool_response>')) %}"
+        "{%- set ns.multi_step_tool = false %}{%- set ns.last_query_index = index %}"
+        "{%- endif %}{%- endfor %}{{ ns.last_query_index }}";
+    const json messages = json::array({
+        {{"role", "user"}, {"content", "Weather in Paris?"}},
+        {{"role", "assistant"}, {"content", "Checking."}},
+        {{"role", "user"}, {"content", "<tool_response>18 C</tool_response>"}},
+    });
+    CHECK_EQ(render(last_query, json{{"messages", messages}}), "0");
+    CHECK_EQ(render("{{ range(5)[2] }} {{ namespace(a=7).a }} {{ 'Ab'.upper().lower() }}", json::object()), "2 7 ab");
 }
 
 // Laguna-XS-2.1's chat_template.jinja without its comments and its literal BOS
@@ -1224,6 +1386,12 @@ void test_glm_template_capabilities() {
                       "<arg_key>days</arg_key><arg_value>3</arg_value></tool_call></assistant>\n"
                       "<tool_response>18 C</tool_response>\n<assistant></think>") != std::string::npos);
     CHECK(prompt.find("\"tool_calls\"") == std::string::npos);
+
+    // Step 3.5 lists its tools with tojson(ensure_ascii=False); a template that throws there has no tools
+    minja::chat_template step("{%- if tools %}<tools>{%- for tool in tools %}\n{{- tool | tojson(ensure_ascii=False) }}"
+                              "{%- endfor %}\n</tools>{%- endif %}{%- for m in messages %}{{ m.content }}{%- endfor %}",
+                              "", "");
+    CHECK(step.original_caps().supports_tools);
 }
 
 void test_minja_template_exception() {
@@ -1516,12 +1684,14 @@ int main() {
     test_call_without_arguments();
     test_stray_reasoning_end();
     test_tool_tag_in_prose();
+    test_call_without_opener_after_call();
     test_value_holding_closing_tags();
     test_argument_types();
     test_streams_extend();
     test_continued_call();
     test_no_tools_after_tool_turns();
     test_reasoning_effort_levels();
+    test_openrouter_reasoning();
     test_model_reasoning_effort_levels();
     test_thinking_switch_in_chat_template_kwargs();
     test_gemma4_nullable_types();
@@ -1535,6 +1705,7 @@ int main() {
     test_glm_grammar();
     test_glm_string_length();
     test_minja_tojson_ensure_ascii();
+    test_minja_call_postfix();
     test_glm_template_capabilities();
     test_minja_template_exception();
     test_inkling();

@@ -368,6 +368,25 @@ person = llm.with_structured_output(Person, method="function_calling").invoke("A
 
 ### 🐚 curl
 
+PowerShell:
+
+```powershell
+$body = @'
+{
+  "model": "qwen3:4b",
+  "think": false,
+  "messages": [{"role": "user", "content": "Extract: Alice is 31 and lives in Berlin."}],
+  "response_format": {"type": "json_schema", "json_schema": {"name": "person", "schema": {
+    "type": "object",
+    "properties": {"name": {"type": "string"}, "age": {"type": "integer"}, "city": {"type": "string"}},
+    "required": ["name", "age", "city"], "additionalProperties": false}}}
+}
+'@
+Invoke-RestMethod http://127.0.0.1:52625/v1/chat/completions -Method Post -ContentType "application/json" -Body $body | ConvertTo-Json -Depth 10
+```
+
+bash:
+
 ```bash
 curl http://127.0.0.1:52625/v1/chat/completions \
   -H "Content-Type: application/json" \
@@ -381,6 +400,8 @@ curl http://127.0.0.1:52625/v1/chat/completions \
       "required": ["name", "age", "city"], "additionalProperties": false}}}
   }'
 ```
+
+> In PowerShell, `curl` is an alias for `Invoke-WebRequest`, which does not understand `-H` or `-d`. Use `Invoke-RestMethod` as above, or `curl.exe` with the body in a file (`curl.exe ... -d "@body.json"`).
 
 ---
 
@@ -404,7 +425,7 @@ In the OpenAI Python SDK this raises `openai.BadRequestError`.
 | `json_schema` without `schema` | `response_format json_schema needs json_schema.schema` |
 | A schema xgrammar can't compile (e.g. a dangling `$ref`) | `cannot build the decoding grammar: …` with xgrammar's reason |
 | `"required"` / function form on a model without tool syntax | `this model's chat format (content_only) has no tool call syntax to constrain` |
-| `"required"` / function form on a model too small to be shown tools | `this model does not support tool calling; tool_choice must be "auto" or "none"` |
+| `"required"` / function form on a model that is not shown tools | `this model does not support tool calling; tool_choice must be "auto" or "none"` |
 
 Options sent as `null`, as some clients do for the ones they leave unset, are treated as unset, not as errors.
 

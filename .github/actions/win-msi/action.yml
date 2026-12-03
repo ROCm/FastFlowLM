@@ -1,9 +1,9 @@
 name: Windows MSI
 description: >
   Builds the MSI installer around an already-built flm.exe, so the MSI and the
-  portable zip ship the same binary. Everything else the installer stages
-  (DLLs, xclbins, model lists) comes from the checkout, so no submodules or
-  history are needed.
+  portable zip ship the same binary; with dlls set, the package's DLLs too.
+  Everything else the installer stages (xclbins, model lists) comes from the
+  checkout, so no submodules or history are needed.
 
 inputs:
   flm-exe:
@@ -14,6 +14,16 @@ inputs:
       The portable package root whose model-extension SDK (include\, lib\cmake\,
       share\) the installer ships, relative to the workspace.
     required: true
+  dlls:
+    description: >
+      Optional: a portable package root whose DLLs the installer ships instead
+      of the checkout's, relative to the workspace. Every DLL the installer
+      takes from src\lib and src\lib\xrt is replaced by the package's copy,
+      which must be there. release.yml passes its signed package, so the MSI
+      carries signed DLLs. Left empty, the checkout's DLLs are shipped (a pull
+      request's staged dev-kit files are not in the checkout here, kernels
+      included, so its MSI keeps the checkout's matching DLLs and kernels).
+    default: ''
 
 outputs:
   msi:
@@ -34,6 +44,28 @@ runs:
         $ErrorActionPreference = "Stop"
         New-Item -ItemType Directory -Force src\build | Out-Null
         Copy-Item -Path $env:FLM_EXE -Destination src\build\flm.exe -Force
+
+    # get_files.bat (inno and wix) stage the DLLs from src\lib and src\lib\xrt.
+    # Put the package's copies there first, so the MSI ships the same DLLs as
+    # the portable zip: the signed ones in a release (release.yml).
+    - name: Place package DLLs
+      if: inputs.dlls != ''
+      shell: powershell
+      working-directory: ${{ github.workspace }}
+      env:
+        DLLS: ${{ inputs.dlls }}
+      run: |
+        $ErrorActionPreference = "Stop"
+        $staged = @(Get-ChildItem -Path src\lib\*.dll, src\lib\xrt\*.dll -File)
+        if ($staged.Count -eq 0) { throw "No DLLs under src\lib and src\lib\xrt." }
+        foreach ($dll in $staged) {
+          $source = Join-Path $env:DLLS $dll.Name
+          if (-not (Test-Path $source -PathType Leaf)) {
+            throw "The package has no $($dll.Name), which the installer ships."
+          }
+          Copy-Item -Path $source -Destination $dll.FullName -Force
+        }
+        Write-Host "Placed $($staged.Count) DLLs from $env:DLLS"
 
     # The model-extension SDK comes from the same package as flm.exe, so the
     # MSI and the zip ship the same header, CMake package and schemas.

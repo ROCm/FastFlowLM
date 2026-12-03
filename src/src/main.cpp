@@ -572,14 +572,9 @@ static bool register_local_model(program_args_t& args, model_list& models, const
     auto& frontends = flm::frontend::FrontendRegistry::instance();
     auto& backends = flm::backend::BackendRegistry::instance();
     try {
-        // --think / --tools: -1 leaves the chat template in charge, 0 and 1 set the flag
-        const auto as_override = [](int mode) -> std::optional<bool> {
-            if (mode < 0) return std::nullopt;
-            return mode == 1;
-        };
+        // --think / --tools: unset leaves the chat template in charge
         auto local = flm::catalog::build_local_model_entry(args.model_dir, args.family, platform,
-                                                           as_override(args.think_mode),
-                                                           as_override(args.tools_mode));
+                                                           args.think_override, args.tools_override);
         const std::string backend = local.backend;
         if (!frontends.has(args.family) || !backends.has(args.family, backend)) {
             std::string runnable;
@@ -943,7 +938,6 @@ static int run_flm(int argc, char* argv[]) {
             server->set_max_connections(parsed_args.max_socket_connections);           // Allow up to 10 concurrent connections
             server->set_io_threads(10);          // Allow up to 5 io threads
             server->set_npu_queue_length(parsed_args.max_npu_queue);           // Allow up to 10 concurrent queue
-            server->set_request_timeout(std::chrono::seconds(600)); // 10 minute timeout for long requests
             // Start the server
             header_print("FLM", "Starting server on port " << port << "...");
             server->start();
