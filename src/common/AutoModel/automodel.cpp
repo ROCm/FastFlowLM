@@ -946,6 +946,10 @@ int AutoModel::_sample_masked(std::size_t n, At at, Draw draw, chat_meta_info_t&
     return token;
 }
 
+bool AutoModel::_eos_masked(const chat_meta_info_t& meta_info, int ahead) const {
+    return meta_info.ignore_eos || meta_info.generated_tokens + ahead < meta_info.min_tokens;
+}
+
 int AutoModel::_sample(buffer<bf16>& logits, chat_meta_info_t& meta_info, int ahead) {
     if (!this->sampler ||
         logits.size() < static_cast<std::size_t>(this->sampler->in_features)) {
@@ -960,7 +964,7 @@ int AutoModel::_sample(buffer<bf16>& logits, chat_meta_info_t& meta_info, int ah
         [this, &logits](const std::vector<uint32_t>* mask, sample_logprobs_t* lp) {
             return this->sampler->sample(logits, mask, lp);
         },
-        meta_info, meta_info.ignore_eos || meta_info.generated_tokens + ahead < meta_info.min_tokens,
+        meta_info, this->_eos_masked(meta_info, ahead),
         meta_info.logprobs_top_n >= 0 ? &raw : nullptr);
     // The chosen token's logprob is read here rather than in the sampler: the
     // fallback in _sample_masked() may have replaced what the sampler picked.
@@ -999,7 +1003,7 @@ int AutoModel::_sample_row(const float* row, int vocab, chat_meta_info_t& meta_i
             if (token < 0 && mask != nullptr) token = Sampler::argmax(row, vocab);
             return token < 0 ? 0 : token;
         },
-        meta_info, meta_info.ignore_eos || meta_info.generated_tokens + ahead < meta_info.min_tokens, nullptr);
+        meta_info, this->_eos_masked(meta_info, ahead), nullptr);
 }
 
 bool AutoModel::_record_logprob(chat_meta_info_t& meta_info, int token, float token_logit,

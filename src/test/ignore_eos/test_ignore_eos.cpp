@@ -7,16 +7,18 @@
 #include "chat/chat_grammar.hpp"
 #include "chat/decode_constraint.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <stdexcept>
 #include <vector>
 
 // The real tokenizer links the Rust tokenizers library, and the real builtin
-// registry pulls in every NPU engine. This test only calls _sample and _sample_row, so both
+// registry pulls in every NPU engine. This test calls _sample, _sample_row, and _sample_draft, so both
 // stay empty, the same way src/test/model_backend stubs the registry.
 Tokenizer::Tokenizer(const std::string&) : is_doubled_encoded(false) {}
 Tokenizer::~Tokenizer() = default;
@@ -212,8 +214,14 @@ void check_gemma_tool_draft() {
     using json = nlohmann::ordered_json;
     json vocab_json = json::object();
     for (int c = 1; c < 127; ++c) vocab_json[std::string(1, static_cast<char>(c))] = c;
+    vocab_json["<|tool_call>"] = 126;
+    vocab_json["<tool_call|>"] = 127;
     json tokenizer = {{"model", {{"type", "BPE"}, {"vocab", vocab_json}}},
-                      {"decoder", {{"type", "Fuse"}}}, {"added_tokens", json::array()}};
+                      {"decoder", {{"type", "Fuse"}}},
+                      {"added_tokens", json::array({
+                          {{"id", 126}, {"content", "<|tool_call>"}},
+                          {{"id", 127}, {"content", "<tool_call|>"}}
+                      })}};
     const auto path = std::filesystem::temp_directory_path() /
         ("flm_draft_tokenizer_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".json");
     struct cleanup {
@@ -270,6 +278,26 @@ void check_gemma_tool_draft() {
         }
         meta.generated_tokens += static_cast<int>(count);
         pos += count;
+    }
+
+    chat_meta_info_t special_meta;
+    special_meta.constraint = grammar.make(format, request);
+    if (!special_meta.constraint) throw std::runtime_error("special-token tool grammar was not created");
+    special_meta.constraint->start("");
+    std::vector<int> special_call;
+    special_call.push_back(126);
+    for (unsigned char c : std::string("call:ping{}")) special_call.push_back(static_cast<int>(c));
+    special_call.push_back(127);
+
+    std::vector<bf16> special_rows(special_call.size() * 128, 0.0f);
+    for (size_t i = 0; i < special_call.size(); ++i) {
+        special_rows[i * 128 + special_call[i]] = 10.0f;
+    }
+    std::vector<int> special_drafts(special_call.begin(), special_call.end() - 1);
+    const auto special_emitted = model.draft(special_rows, 128, special_drafts, special_meta);
+    if (special_emitted != special_call) {
+        std::printf("FAIL: Gemma tool grammar rejected or changed a call with special marker tokens\n");
+        failures++;
     }
 }
 

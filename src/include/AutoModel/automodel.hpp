@@ -427,6 +427,9 @@ protected:
 	/// \return the sampled token, already reported to the constraint
 	int _sample(buffer<bf16>& logits, chat_meta_info_t& meta_info, int ahead = 0);
 
+	/// \brief Whether EOS must be masked before this verify-row or plain-sample token
+	bool _eos_masked(const chat_meta_info_t& meta_info, int ahead) const;
+
 	/// \brief Sample verify rows until a draft differs, a stop token, or the bonus row
 	std::vector<int> _sample_draft(const bf16* rows, int vocab, const int* drafts, int n_drafts,
 	                               chat_meta_info_t& meta_info);
