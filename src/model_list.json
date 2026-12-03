@@ -779,7 +779,7 @@
                 "url": "https://huggingface.co/FastFlowLM/Qwen3.5-4B-DFlash2-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3.5-4B-DFlash2-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Qwen3.5-4B-DFlash2-NPU2",
-                "size": 588364336,
+                "size": 588364363,
                 "flm_min_version": "1.0.15",
                 "files": [
                     "config.json",

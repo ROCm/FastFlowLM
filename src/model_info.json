@@ -1013,6 +1013,31 @@
             "path": "dflash_weight.q4nx"
         }
     ],
+    "qwen3.5-dflash2:4b": [
+        {
+            "type": "file",
+            "oid": "ca28c1bc15181e1e7eff9b080dacfd94b3975a71",
+            "size": 2051,
+            "path": "config.json"
+        },
+        {
+            "type": "file",
+            "oid": "e45d2a1ce09a10e02705f121d010a83f87330ddb",
+            "size": 587954312,
+            "lfs": {
+                "oid": "1332cae1db3624ece4ec9b77d8537df20d73386f41928aea4dd732f1725b8104",
+                "size": 587954312,
+                "pointerSize": 134
+            },
+            "path": "dflash_weight.q4nx"
+        },
+        {
+            "type": "file",
+            "oid": "ac2547cbc831a3b85f0cd2b4925914f0298b8dd4",
+            "size": 408000,
+            "path": "draft_vocab.txt"
+        }
+    ],
     "minicpm-v-4.7:1b": [
         {
             "type": "file",
