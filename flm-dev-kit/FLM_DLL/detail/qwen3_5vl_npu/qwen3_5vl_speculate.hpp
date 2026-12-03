@@ -128,8 +128,7 @@ struct qwen35_spec {
     // ---- the verify ----
 #if !defined(FLM_USE_HRX)
     npu_app_manager* vmgr = nullptr;
-    qwen3_5vl_launch vll{{"cold_gdn", "gdn_then_attn", "attn_then_gdn", "attn_then_lm8", "lm8_then_gdn", "draft_then_gdn",
-                          "gdn_then_draft"},
+    qwen3_5vl_launch vll{{"cold_draft", "gdn_then_attn", "attn_then_gdn", "attn_then_lm8", "lm8_then_gdn", "draft_then_gdn"},
                          "QWEN35_VERIFY"};
     q35v::gdn_layout gl;
     q35v::attn_layout al;

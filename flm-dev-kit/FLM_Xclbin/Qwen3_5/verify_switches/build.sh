@@ -9,7 +9,7 @@
 #   attn   the 8-row gated attention layer  (Qwen3_8/gated_attention_verify, MODEL_TYPE QWEN3_5_4B, ATTN_G 2)
 #   lm8    the 8-row q4_k lm_head           (Qwen3_5/lm_head8, MODEL_TYPE QWEN3_5_4B_Q4K)
 #   draft  the drafter overlay              (Qwen3_5/dflash2_layer)
-# and from them cold_gdn plus the switches of the cycle, packed into qwen3_5_verify.switches (same format as
+# and from them cold_draft plus the switches of the cycle, packed into qwen3_5_verify.switches (same format as
 # ../prefill_switches).
 #
 #   build.sh <out dir>        out/: qwen3_5_verify.switches, verify.xclbin (the gdn build's xclbin, the context's)
@@ -71,11 +71,12 @@ grep -hoE 'address = [0-9]+ : i32, mem_bank = [0-9]+ : i32, sym_name = "RTP_L_at
 python3 "$LL/tools/make_package.py" -o "$WORK/pkg" gdn="$WORK/gdn" attn="$WORK/attn" lm8="$WORK/lm8" draft="$WORK/draft"
 
 # The switch generator (../prefill_switches/switch_files.cpp) needs no NPU and no XRT. The cycle: the drafter, the 32
-# verify layers (gdn x3, attn), the lm_head; a cycle starts from cold_gdn or from the drafter.
+# verify layers (gdn x3, attn), the lm_head; a cycle starts from cold_draft (another context may have run since the last
+# cycle).
 ${CXX:-g++} -std=c++20 -O2 -Wall -I "$LL/include" -I "$X/../FLM_DLL/include" "$HERE/../prefill_switches/switch_files.cpp" \
     -o "$WORK/switch_files"
 "$WORK/switch_files" --package "$WORK/pkg" --out "$OUT" --apps gdn,attn,lm8,draft --file qwen3_5_verify.switches \
-    --pairs gdn:attn,attn:gdn,attn:lm8,lm8:draft,lm8:gdn,draft:gdn,gdn:draft
+    --cold draft --pairs gdn:attn,attn:gdn,attn:lm8,lm8:gdn,draft:gdn
 
 # The xclbin the switches were built against (the engine's verify context is this unit's gdn xclbin).
 cp "$WORK/gdn/gdn.xclbin" "$OUT/verify.xclbin"

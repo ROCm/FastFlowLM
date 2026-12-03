@@ -335,11 +335,10 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
     int ext_rows = 0;
     clk::time_point t1, t2, t3, t4, t5, tp, tq, tr, tw, tl;
     try {
-        // the array to the drafter (cold first: another context may have run since)
+        // the array to the drafter, cold: another context may have run since
         {
             xrt::runlist rl = s.vmgr->create_runlist();
-            rl.add(s.vll.make_run("cold_gdn"));
-            rl.add(s.vll.make_run("gdn_then_draft"));
+            rl.add(s.vll.make_run("cold_draft"));
             run_window(rl, "draft");
         }
         if (s.df_reset_pending) {
