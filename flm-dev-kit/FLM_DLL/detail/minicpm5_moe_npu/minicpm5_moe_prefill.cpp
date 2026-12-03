@@ -17,6 +17,11 @@ const bool attn_forced_host = std::getenv("MINICPM5_MOE_ATTN_HOST") != nullptr;
 const bool mm_forced_host = std::getenv("MINICPM5_MOE_MM_HOST") != nullptr;
 // MC5_MM_CHECK=1: every NPU dequant_mm also on the host, cosine printed
 const int mm_check = std::getenv("MC5_MM_CHECK") ? std::atoi(std::getenv("MC5_MM_CHECK")) : 0;
+// MINICPM5_MOE_HOST_GLU=1: the batched experts' GLU on the host (up|gate out of the
+// NPU) instead of fused into the up_gate run; MC5_BATCH_CHECK=1: every batched run
+// checked against the host, cosine printed
+const bool host_glu = std::getenv("MINICPM5_MOE_HOST_GLU") != nullptr;
+const bool batch_check = std::getenv("MC5_BATCH_CHECK") != nullptr;
 // Shortest prompt chunk whose routed experts go to the overlay (MINICPM5_MOE_MM_NPU_MIN).
 // 0 = always, which is the default: the prefill is meant to run on the NPU, and a
 // size-dependent fallback would also make the path depend on how a prompt was
@@ -348,12 +353,11 @@ void minicpm5_moe_prefill_context::_moe_batched(int layer, int L, const std::vec
                                                 minicpm5_moe_layer_buffers& buf) {
     using overlay_t = minicpm5_moe_prefill_overlay;
     const int D = desc.D, W = desc.expert_width;
-    const int R = overlay_t::DQ_ROWS_PER_ROUND;
     host_clock::time_point t = host_clock::now();
 
     // One job per matrix: the shared expert first (MoE layers; every token), then the
-    // routed experts in task order. Each job owns whole rounds of the batch buffers,
-    // its padding rows hold whatever was there (their outputs are never read).
+    // routed experts in task order. Each job owns overlay_t::dq_rows(n) rows of the batch
+    // buffers; its padding rows hold whatever was there (their outputs are never read).
     struct job_t {
         int task;          // index into tasks, -1: the shared expert
         int n;             // its tokens
@@ -366,6 +370,9 @@ void minicpm5_moe_prefill_context::_moe_batched(int layer, int L, const std::vec
         jobs.push_back({k, (int)tasks[k].tokens.size(), 0, expert_up_gate(layer, tasks[k].expert, *buf.proj),
                         expert_down(layer, tasks[k].expert, *buf.proj)});
     }
+    auto glu_piece = [](const job_t& job) {
+        return job.task < 0 ? minicpm5_moe_desc::SHARED_ROWS_PER_ROUND : minicpm5_moe_desc::EXPERT_ROWS_PER_ROUND;
+    };
 
     // each token's routed rows, in task order: the order the per-expert path adds them in
     std::vector<int> first(L + 1, 0), at(L);
@@ -385,8 +392,10 @@ void minicpm5_moe_prefill_context::_moe_batched(int layer, int L, const std::vec
     // Jobs go in about batch_groups groups of equal rows, consecutive in task order
     // (so every token still adds its experts in the same order), pipelined: while
     // the NPU runs one group's projection, the host works on another group.
-    //   NPU:  U0 U1 D0 U2 D1 .. U(G-1) D(G-2) D(G-1)     (U: up_gate, D: down)
-    //   host: during U(g+1) GLU(g); during D(g) scatter(g-1), then gather(g+2)
+    //   NPU:  U0 U1 D0 U2 D1 .. U(G-1) D(G-2) D(G-1)     (U: up_gate + GLU, D: down)
+    //   host: during D(g) scatter(g-1), then gather(g+2)
+    // U writes the GLU's output itself (y = silu(gate) * up). MINICPM5_MOE_HOST_GLU=1:
+    // U writes up|gate and the host does the GLU during U(g+1), as the per-expert path.
     // x (and the down output) has 3 buffer sets (g % 3), the up_gate and GLU
     // outputs 2 (g % 2): no run touches a buffer the host is using.
     struct group_t {
@@ -397,20 +406,20 @@ void minicpm5_moe_prefill_context::_moe_batched(int layer, int L, const std::vec
     std::vector<group_t> groups;
     {
         int total = 0;
-        for (const job_t& job : jobs) total += (job.n + R - 1) / R * R;
+        for (const job_t& job : jobs) total += overlay_t::dq_rows(job.n);
         const int target = (total + batch_groups - 1) / std::max(1, batch_groups);
         for (int j0 = 0; j0 < (int)jobs.size();) {
             group_t g{j0, j0, 0, {}, {}, {}};
             while (g.j1 < (int)jobs.size() && (g.j1 == j0 || g.rows < target)) {
                 const int j = g.j1++;
                 job_t& job = jobs[j];
-                const int pad = (job.n + R - 1) / R * R;
                 const bool experts = job.task >= 0;
                 job.row = g.rows;
-                g.ug.push_back({g.rows, pad, _w_offset(job.ug, buf), experts ? job.ug.channel_bytes : 0});
-                g.dn.push_back({g.rows, pad, _w_offset(job.dn, buf), experts ? job.dn.channel_bytes : 0});
+                g.ug.push_back({g.rows, job.n, _w_offset(job.ug, buf), experts ? job.ug.channel_bytes : 0,
+                                host_glu ? 0 : glu_piece(job)});
+                g.dn.push_back({g.rows, job.n, _w_offset(job.dn, buf), experts ? job.dn.channel_bytes : 0});
                 for (int i = 0; i < job.n; i++) g.rows_of.push_back({j, i});
-                g.rows += pad;
+                g.rows += overlay_t::dq_rows(job.n);
             }
             j0 = g.j1;
             groups.push_back(std::move(g));
@@ -420,20 +429,20 @@ void minicpm5_moe_prefill_context::_moe_batched(int layer, int L, const std::vec
 
     // buffers: grown here, before any run uses them
     enum { X_SET = 0, F_SET = 3, H_SET = 5, SETS = 7 };
-    std::vector<buffer<bf16>*> xs(G), fs(G), hs(G);
+    std::vector<buffer<bf16>*> xs(G), fs(G, nullptr), hs(G);
     {
         size_t need[SETS] = {};
         for (int g = 0; g < G; g++) {
             const size_t rows = groups[g].rows;
             need[X_SET + g % 3] = std::max(need[X_SET + g % 3], rows * D);
-            need[F_SET + g % 2] = std::max(need[F_SET + g % 2], rows * 2 * W);
+            if (host_glu) need[F_SET + g % 2] = std::max(need[F_SET + g % 2], rows * 2 * W);
             need[H_SET + g % 2] = std::max(need[H_SET + g % 2], rows * W);
         }
         for (int i = 0; i < SETS; i++)
             if (need[i]) overlay->batch_buffer(i, need[i]);
         for (int g = 0; g < G; g++) {
             xs[g] = &overlay->batch_buffer(X_SET + g % 3, 0);
-            fs[g] = &overlay->batch_buffer(F_SET + g % 2, 0);
+            if (host_glu) fs[g] = &overlay->batch_buffer(F_SET + g % 2, 0);
             hs[g] = &overlay->batch_buffer(H_SET + g % 2, 0);
         }
     }
@@ -455,8 +464,11 @@ void minicpm5_moe_prefill_context::_moe_batched(int layer, int L, const std::vec
             const int id = order[k];
             try {
                 const group_t& gr = groups[id / 2];
-                if (id % 2 == 0) overlay->prepare_batch(id, gr.ug, D, 2 * W, id == 0 ? first_op : (int)overlay_t::OP_DQ);
-                else overlay->prepare_batch(id, gr.dn, W, D, overlay_t::OP_DQ);
+                if (id % 2 == 0) {
+                    overlay->prepare_batch(id, gr.ug, D, 2 * W, id == 0 ? first_op : (int)overlay_t::OP_DQ, !host_glu);
+                } else {
+                    overlay->prepare_batch(id, gr.dn, W, D, overlay_t::OP_DQ);
+                }
                 prepared[id].set_value();
             } catch (...) {
                 for (; k < order.size(); k++) prepared[order[k]].set_exception(std::current_exception());
@@ -490,8 +502,10 @@ void minicpm5_moe_prefill_context::_moe_batched(int layer, int L, const std::vec
         }
         lap(stage_us[S_GATHER], t);
     };
-    // GLU per row; the shared expert's up|gate slabs are wider than a routed one's
+    // host GLU per row (MINICPM5_MOE_HOST_GLU); the shared expert's up|gate slabs are
+    // wider than a routed one's
     auto glu = [&](int g) {
+        if (!host_glu) return;
         const group_t& gr = groups[g];
         const bf16* fd = fs[g]->data();
         bf16* hd = hs[g]->data();
@@ -499,8 +513,7 @@ void minicpm5_moe_prefill_context::_moe_batched(int layer, int L, const std::vec
         for (int r = 0; r < (int)gr.rows_of.size(); r++) {
             const job_t& job = jobs[gr.rows_of[r].first];
             const size_t row = (size_t)job.row + gr.rows_of[r].second;
-            silu_glu_row(hd + row * W, fd + row * 2 * W, W,
-                         job.task < 0 ? minicpm5_moe_desc::SHARED_ROWS_PER_ROUND : minicpm5_moe_desc::EXPERT_ROWS_PER_ROUND);
+            silu_glu_row(hd + row * W, fd + row * 2 * W, W, glu_piece(job));
         }
         lap(stage_us[S_GLU_ADD], t);
     };
@@ -527,19 +540,69 @@ void minicpm5_moe_prefill_context::_moe_batched(int layer, int L, const std::vec
         }
         lap(stage_us[S_SCATTER], t);
     };
+    // MC5_BATCH_CHECK=1: a finished run against the host (dequant_mm, silu_glu) on
+    // the same inputs, cosine per group; U(g) while xs[g] is still its input, D(g)
+    // while hs[g] still is
+    auto check = [&](int g, bool up) {
+        if (!batch_check) return;
+        const group_t& gr = groups[g];
+        double dot = 0, na = 0, nb = 0;
+        std::vector<bf16> ref, f;
+        for (int j = gr.j0; j < gr.j1; j++) {
+            const job_t& job = jobs[j];
+            const size_t n = job.n;
+            const bf16* got;
+            size_t cols;
+            if (up) {
+                f.resize(n * 2 * W);
+                dequant_mm(f.data(), job.ug, xs[g]->data() + (size_t)job.row * D, job.n);
+                if (host_glu) {
+                    ref = f;
+                    cols = 2 * W;
+                    got = fs[g]->data() + (size_t)job.row * cols;
+                } else {
+                    ref.resize(n * W);
+                    silu_glu(ref.data(), f.data(), job.n, W, glu_piece(job));
+                    cols = W;
+                    got = hs[g]->data() + (size_t)job.row * cols;
+                }
+            } else {
+                ref.resize(n * D);
+                dequant_mm(ref.data(), job.dn, hs[g]->data() + (size_t)job.row * W, job.n);
+                cols = D;
+                got = xs[g]->data() + (size_t)job.row * cols;
+            }
+            for (size_t i = 0; i < n * cols; i++) {
+                const double a = (double)got[i], b = (double)ref[i];
+                dot += a * b; na += a * a; nb += b * b;
+            }
+        }
+        const double cos = (na > 0 && nb > 0) ? dot / std::sqrt(na * nb) : 0.0;
+        std::cout << "[minicpm5_moe batch] layer " << layer << " group " << g << (up ? " up_gate" : " down")
+                  << (up && !host_glu ? "+glu" : "") << ", " << gr.j1 - gr.j0 << " matrices, " << gr.rows
+                  << " rows: cos " << cos << (cos > 0.99 ? "  OK" : "  BAD") << std::endl;
+        t = host_clock::now();
+    };
 
+    // U(g) writes the hidden rows (fused GLU) or the up|gate rows (host GLU)
+    auto up_out = [&](int g) { return host_glu ? fs[g] : hs[g]; };
     gather(0);
-    launch(0, fs[0], xs[0]);
+    launch(0, up_out(0), xs[0]);
     if (G > 1) gather(1);
     wait_npu();
+    check(0, true);
     for (int g = 0; g < G; g++) {
-        if (g + 1 < G) launch(2 * (g + 1), fs[g + 1], xs[g + 1]);
+        if (g + 1 < G) launch(2 * (g + 1), up_out(g + 1), xs[g + 1]);
         glu(g);
-        if (g + 1 < G) wait_npu();
+        if (g + 1 < G) {
+            wait_npu();
+            check(g + 1, true);
+        }
         launch(2 * g + 1, xs[g], hs[g]);   // down into the x buffer, which up_gate is done with
         if (g >= 1) scatter(g - 1);
         if (g + 2 < G) gather(g + 2);
         wait_npu();
+        check(g, false);
     }
     scatter(G - 1);
     writer.get();

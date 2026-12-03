@@ -311,7 +311,7 @@
       "kernels": {
         "moe_layer.xclbin": "xclbins-MiniCPM5_moe_decoding",
         "lm_head.xclbin": "xclbins-MiniCPM5_lm_head_npu_bin",
-        "prefill_overlay.xclbin": "xclbins-Hy_mem_30BA3B_prefill_overlay"
+        "prefill_overlay.xclbin": "xclbins-MiniCPM5_prefill_overlay"
       }
     },
     "gemma3:1b": {

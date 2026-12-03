@@ -487,6 +487,12 @@
         "xclbins-MiniCPM5_moe_decoding"
       ]
     },
+    "MiniCPM5/prefill_overlay": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM5_prefill_overlay"
+      ]
+    },
     "MiniCPM_V/decoding": {
       "model_types": [
         "QWEN3_5_08B_SL"

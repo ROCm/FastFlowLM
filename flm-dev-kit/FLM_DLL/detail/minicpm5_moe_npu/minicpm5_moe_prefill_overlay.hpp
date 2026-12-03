@@ -3,7 +3,10 @@
 
 /// \file minicpm5_moe_prefill_overlay.hpp
 /// \brief The prefill overlay: dequant_mm and attention in one xclbin
-///        (FLM_Xclbin/Hy_mem_30BA3B/prefill_overlay, its README has the design)
+///        (FLM_Xclbin/MiniCPM5/prefill_overlay, its README has the design).
+///        dequant_mm is the bfp16 one: Q4_K weights dequantized to bfp16 in the core,
+///        bf16 activations, 4 x m rows per block with m picked per call (dq_rows), and
+///        an optional fused GLU (y = silu(gate) * up) on the output.
 /// \note An xclbin fixes its stream routes, DMA BDs and lock values at load time,
 ///       and the two ops need different ones. So the overlay xclbin holds only what
 ///       both share (core programs, memory arenas), and the host writes the
@@ -44,12 +47,12 @@ public:
     void attention(bf16* out, const bf16* q, int q_stride, buffer<bf16>& kv_cache);
 
     /// \brief y[L][Dout] = x[L][Din] W^T, W the Q4_K matrix at `w_offset` bytes into
-    ///        `weights`, in the overlay's (int8-mmul) block order
+    ///        `weights`, in the overlay's block order (pairs, relaid blocks)
     /// \param y   [L][Dout] bf16, row major; rows past L are not written
     /// \param x   [L][Din] bf16, row major
     /// \param weights the layer's prefill projection buffer, on the device
-    /// \note L is padded up to DQ_ROWS_PER_ROUND with zero rows, whose outputs are
-    ///       dropped. Din % 256 and Dout % 512 must hold; fits() says so.
+    /// \note L is padded up to dq_rows(L) with zero rows, whose outputs are dropped.
+    ///       Din % 512 and Dout % 512 must hold; fits() says so.
     /// \param channel_bytes 0 for a `pairs` matrix; a routed expert's channel stride
     ///        for an `expert_channels` one (minicpm5_moe_cpu::q4k_matrix)
     void dequant_mm(bf16* y, const bf16* x, int L, buffer<u8>& weights, size_t w_offset, int Din, int Dout,
@@ -57,23 +60,34 @@ public:
 
     /// \brief one matrix of a batched run: rows row .. row + rows - 1 of the batch's
     ///        x / y buffers times the Q4_K matrix at w_offset (channel_bytes as in
-    ///        dequant_mm). row and rows are multiples of DQ_ROWS_PER_ROUND.
+    ///        dequant_mm). The run computes dq_rows(rows) rows from `row`: the job
+    ///        owns them, the ones past `rows` only have to be finite in x.
+    /// \param glu_piece a fused-GLU run's [up | gate] interleave, in rows (the
+    ///        shared expert's SHARED_ROWS_PER_ROUND, a routed one's EXPERT_ROWS_PER_ROUND)
     struct dq_job {
         int row, rows;
         size_t w_offset, channel_bytes;
+        int glu_piece = 0;
     };
+    /// \brief how a dequant_mm runs `rows` rows: blocks of 4 core rows x m rows
+    struct dq_geometry {
+        uint32_t blocks, m, covered;   // covered = blocks * 4 * m >= rows
+    };
+    /// \brief rows a dequant_mm of `rows` rows computes (and its x / y must span)
+    static int dq_rows(int rows);
     /// \brief staging buffer `index` of the batched runs, grown to at least `elems`
     ///        and kept (0 and 1 are also dequant_mm's own x / y staging)
     buffer<bf16>& batch_buffer(int index, size_t elems);
 
     /// \brief every job's y rows = its x rows W^T, all in ONE overlay run (one
     ///        dispatch instead of one per matrix). Same Din / Dout for every job.
-    /// \param y, x batch_buffer()s, rows [Din] / [Dout]; x is synced to the device
-    ///        here and y back, up to the last job's rows
+    /// \param y, x batch_buffer()s, rows [Din] / [Dout] (glu: [Dout / 2], y =
+    ///        silu(gate) * up); x is synced to the device here and y back, up to the
+    ///        last job's rows
     /// \note Every output row depends on its own input row only, so a row's result
     ///       is the same as in a dequant_mm of that matrix alone.
     void dequant_mm_batch(buffer<bf16>& y, buffer<bf16>& x, const std::vector<dq_job>& jobs, buffer<u8>& weights,
-                          int Din, int Dout);
+                          int Din, int Dout, bool glu = false);
 
     /// \brief dequant_mm_batch in two steps, so that runs can be written while
     ///        others are on the NPU
@@ -81,7 +95,7 @@ public:
     ///        another thread during run_batch of another (runs themselves in turn)
     /// \param from the op the array will be in when the run starts (current_op(),
     ///        or OP_DQ after another batch run)
-    void prepare_batch(int slot, const std::vector<dq_job>& jobs, int Din, int Dout, int from);
+    void prepare_batch(int slot, const std::vector<dq_job>& jobs, int Din, int Dout, int from, bool glu = false);
     void run_batch(int slot, buffer<bf16>& y, buffer<bf16>& x, buffer<u8>& weights);
     /// \brief at least n slots (not while any prepare / run is in flight)
     void batch_slots(int n);
@@ -92,12 +106,10 @@ public:
     double seq_us = 0.0, elf_us = 0.0, run_us = 0.0;
 
     /// \brief can dequant_mm take this shape? (the host version takes any)
-    static bool fits(int Din, int Dout) { return Din % 256 == 0 && Dout % 512 == 0; }
+    static bool fits(int Din, int Dout) { return Din % 512 == 0 && Dout % 512 == 0; }
 
     /// \brief largest chunk the q / o buffers hold
     static constexpr int MAX_ROWS = 4096;
-    /// \brief tokens of one dequant_mm round (4 core rows x NPU_M_TILE 64)
-    static constexpr int DQ_ROWS_PER_ROUND = 256;
 private:
     /// \brief x / y staging big enough for these element counts, kept across calls
     void _ensure_mm_buffers(size_t x_elems, size_t y_elems);
@@ -115,8 +127,8 @@ private:
     buffer<bf16> q_buf;   // [MAX_ROWS][DQ]: q rows packed, padded to 128 rows
     buffer<bf16> o_buf;   // [MAX_ROWS][DQ]
 
-    // dequant_mm: one run per (shape, weight offset, op the array comes from).
-    // The weight buffer is a call argument, so all 28 layers share one run.
+    // dequant_mm: one run per (rows computed, shape, weight offset, op the array comes
+    // from). The weight buffer is a call argument, so all 28 layers share one run.
     struct dq_key {
         int L_pad, Din, Dout, from;
         size_t w_offset, channel_bytes;
@@ -130,8 +142,8 @@ private:
     /// can grow without bound over a long session; past this many it is dropped and
     /// rebuilt. Each entry is an npu_app (an XRT run plus its instruction buffer).
     static constexpr size_t MAX_DQ_RUNS = 2048;
-    buffer<bf16> mm_x;    // [L_pad][Din] staging, grown as needed
-    buffer<bf16> mm_y;    // [L_pad][Dout]
+    buffer<bf16> mm_x;    // [dq_rows(L)][Din] staging, grown as needed
+    buffer<bf16> mm_y;    // [dq_rows(L)][Dout]
     std::vector<std::unique_ptr<buffer<bf16>>> batch_extra;   // batch_buffer(2 ..)
     // the batch runs, their sequences rewritten per call
     struct batch_slot {

@@ -3,13 +3,15 @@
 
 /// \file minicpm5_moe_prefill_overlay.cpp
 /// \brief The prefill overlay: switching the array between its ops, and the ops' runs
-/// \note gen_switch / gen_dispatch / gen_attn_seq are the ones the overlay's own test
-///       checks bit for bit against the standalone xclbins
-///       (FLM_Xclbin/Hy_mem_30BA3B/prefill_overlay/host/overlay_host.hpp).
+/// \note gen_switch / gen_dispatch / gen_attn_seq / rtm_rearm / glu_gather_dma are the
+///       ones the overlay's own test checks bit for bit against the standalone xclbins
+///       (FLM_Xclbin/MiniCPM5/prefill_overlay/host/overlay_host.hpp).
 #include <algorithm>
+#include <cassert>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <numeric>
 #include <set>
 #include <tuple>
 #include <vector>
@@ -19,7 +21,7 @@
 #endif
 
 // Each op's configuration (routes, BDs, lock values, chain starts), generated from
-// the overlay build by FLM_Xclbin/Hy_mem_30BA3B/prefill_overlay/tools/extract_txn2.py
+// the overlay build by FLM_Xclbin/MiniCPM5/prefill_overlay/tools/extract_txn2.py
 // (its host/op_configs.hpp). Copy it again whenever the overlay is rebuilt.
 namespace minicpm5_overlay_cfg {
 #include "minicpm5_moe_overlay_configs.hpp"
@@ -29,9 +31,11 @@ namespace {
 using namespace minicpm5_overlay_cfg;
 
 // must match the overlay's iron/layout.py
-constexpr uint32_t RTP_ADDR = 61696;                   // every core's RTP block
+constexpr uint32_t RTP_ADDR = 64768;                   // every core's RTP block
 constexpr int RTP_OP = 0, RTP_CALLS = 1, RTP_SWITCHED = 2;
-constexpr int RTP_DQ_K_DIV_K = 4, RTP_DQ_ACT = 5;
+// K_div_k[0] = Din / 512, K_div_k[1] = rows per core row / 16: two consecutive words
+constexpr int RTP_DQ_K_DIV_K = 4, RTP_DQ_M = 5, RTP_DQ_ACT = 6;
+constexpr uint32_t DQ_ACT_GLU = 3;                     // y = silu(gate) * up of the core's two n slices
 constexpr int RTP_AT_L_BEGIN = 8, RTP_AT_L_CHUNKS = 9, RTP_AT_WINDOW = 10;
 constexpr uint32_t OP_LOCK_REG = 0x1F000 + 16 * 15;    // core lock 15 value register
 constexpr uint32_t DMA_CTRL_RESET = 0x2;               // bit 1 of a DMA channel control register
@@ -134,6 +138,91 @@ void gen_dispatch(npu_sequence* seq, int op, int calls, bool switched, int cols,
         for (int c = 0; c < cols; c++) write_reg(seq, r + 2, c, OP_LOCK_REG, 1);
 }
 
+// ---- dequant_mm: runtime m (rows per core row) and the fused GLU -------------------
+// The array works on blocks of 4 core rows x m rows, m a multiple of 16 up to the 128
+// the design is built for. m lives in the cores' RTP (RTP_DQ_M, read once a call's
+// first weights are in), the shim x / y descriptors and the memtile DMA lengths, which
+// the switch loads for m = 128: a run with another m (or the GLU) re-arms the memtiles
+// and puts them back at its end, so the switch's picture of the dq op stays true.
+// The overlay's tools/check_memtile_bds.py checks the ids and values below.
+constexpr uint32_t MT_BD_BASE = 0xA0000, MT_BD_STRIDE = 0x20, MT_LOCK_BASE = 0xC0000, MT_LOCK_STRIDE = 0x10;
+struct rtm_channel { uint32_t ctrl; uint32_t start_bd; };
+constexpr rtm_channel MT_X_CH[] = {{0xA0600, 0}, {0xA0630, 2}};                                                 // S2MM0, MM2S0
+constexpr rtm_channel MT_Y_CH[] = {{0xA0608, 24}, {0xA0610, 6}, {0xA0618, 26}, {0xA0620, 8}, {0xA0638, 28}};   // S2MM1-4, MM2S1
+constexpr uint32_t MT_X_S2MM[] = {0, 1};
+constexpr uint32_t MT_X_MM2S[] = {2, 3, 4, 5};
+constexpr uint32_t MT_Y_S2MM[] = {6, 7, 8, 9, 24, 25, 26, 27};
+constexpr uint32_t MT_Y_MM2S[] = {28, 29};
+constexpr uint32_t MT_X_LOCKS[] = {0, 1, 2, 3, 4}, MT_X_LOCK_INIT[] = {2, 0, 0, 0, 0};
+constexpr uint32_t MT_Y_LOCKS[] = {5, 6, 7, 8},    MT_Y_LOCK_INIT[] = {4, 4, 0, 0};
+// GLU: a core sends 32 columns per row instead of 64 (y S2MM D2 wrap 8 -> 4 tiles,
+// y MM2S D0 wrap 32 -> 16 words, lengths halve)
+enum rtm_y_mode : uint32_t { RTM_Y_PLAIN = 0, RTM_Y_GLU = 1, RTM_Y_RESTORE = 2 };
+constexpr uint32_t MT_Y_S2MM_D2_PLAIN = (8u << 17) | 3u, MT_Y_S2MM_D2_GLU = (4u << 17) | 3u;   // word 4
+constexpr uint32_t MT_Y_MM2S_D0_PLAIN = 32u << 17,       MT_Y_MM2S_D0_GLU = 16u << 17;          // word 2
+
+/// \brief put the memtile x / y paths on m rows per core row (m = 128, RTM_Y_RESTORE:
+///        back to what the switch loads). Reset the channels, put their locks back
+///        (writing the maximum first grants an acquire still pending), rewrite the
+///        lengths, start the chains again.
+void rtm_rearm(npu_sequence* seq, uint32_t m, uint32_t ymode) {
+    auto bd_word = [](uint32_t bd, uint32_t word) { return MT_BD_BASE + MT_BD_STRIDE * bd + 4 * word; };
+    const bool glu = ymode == RTM_Y_GLU;
+    for (uint32_t col = 0; col < (uint32_t)DQ_COLS; col++) {
+        const npu_tiles mt = get_tile(1, col);
+        const bool has_x = (col % 2) == 0;     // the x of core row r enters through memtile 2r
+        if (has_x) for (auto& c : MT_X_CH) seq->rtp_write(mt, c.ctrl, DMA_CTRL_RESET);
+        for (auto& c : MT_Y_CH) seq->rtp_write(mt, c.ctrl, DMA_CTRL_RESET);
+        if (has_x)
+            for (uint32_t i = 0; i < 5; i++) {
+                seq->rtp_write(mt, MT_LOCK_BASE + MT_LOCK_STRIDE * MT_X_LOCKS[i], 63);
+                seq->rtp_write(mt, MT_LOCK_BASE + MT_LOCK_STRIDE * MT_X_LOCKS[i], MT_X_LOCK_INIT[i]);
+            }
+        for (uint32_t i = 0; i < 4; i++) {
+            seq->rtp_write(mt, MT_LOCK_BASE + MT_LOCK_STRIDE * MT_Y_LOCKS[i], 63);
+            seq->rtp_write(mt, MT_LOCK_BASE + MT_LOCK_STRIDE * MT_Y_LOCKS[i], MT_Y_LOCK_INIT[i]);
+        }
+        if (has_x) {
+            for (uint32_t bd : MT_X_S2MM) seq->rtp_write(mt, bd_word(bd, 0), m * 256);
+            for (uint32_t bd : MT_X_MM2S) seq->rtp_write(mt, bd_word(bd, 0), m * 128);
+        }
+        for (uint32_t bd : MT_Y_S2MM) {
+            seq->rtp_write(mt, bd_word(bd, 0), glu ? m * 16 : m * 32);
+            if (ymode != RTM_Y_PLAIN) seq->rtp_write(mt, bd_word(bd, 4), glu ? MT_Y_S2MM_D2_GLU : MT_Y_S2MM_D2_PLAIN);
+        }
+        for (uint32_t bd : MT_Y_MM2S) {
+            seq->rtp_write(mt, bd_word(bd, 0), glu ? m * 64 : m * 128);
+            if (ymode != RTM_Y_PLAIN) seq->rtp_write(mt, bd_word(bd, 2), glu ? MT_Y_MM2S_D0_GLU : MT_Y_MM2S_D0_PLAIN);
+            seq->rtp_write(mt, bd_word(bd, 4), (m << 17) | 0x1F);
+        }
+        if (has_x) for (auto& c : MT_X_CH) { seq->rtp_write(mt, c.ctrl, 0); seq->rtp_write(mt, c.ctrl + 4, c.start_bd); }
+        for (auto& c : MT_Y_CH) { seq->rtp_write(mt, c.ctrl, 0); seq->rtp_write(mt, c.ctrl + 4, c.start_bd); }
+    }
+}
+
+/// \brief every dq core's rows per core row (between two jobs of one run: the cores
+///        are parked on the next job's first weights, and read it once they are in)
+void set_core_m(npu_sequence* seq, uint32_t m) {
+    for (int r = 0; r < ROWS; r++)
+        for (int c = 0; c < DQ_COLS; c++) write_reg(seq, r + 2, c, RTP_ADDR + 4 * RTP_DQ_M, m / 16);
+}
+
+/// \brief shim DMA of one core pair's GLU weights: [up block | gate block] per column
+///        block, the up rows' first block at `up` and the gate rows' at `gate` (bytes
+///        into the weight buffer), both in the `pairs` order (row block rb's column
+///        block cb at (rb / 2) 2 bpr + 2 cb + rb % 2). A Q4_K block (1184 words) is
+///        longer than a DMA wrap (1024), so each moves as two halves; the column
+///        blocks are the iteration.
+void glu_gather_dma(npu_sequence* seq, npu_tiles tile, npu_bd_id bd, size_t up, size_t gate, uint32_t Din) {
+    const size_t bb = get_quantization_byte_size((size_t)QXNX_ROW_BLOCK_SIZE * QXNX_COL_BLOCK_SIZE, flm_q4k);
+    const uint32_t bpr = Din / QXNX_COL_BLOCK_SIZE;
+    assert(bpr < 64 && bb % 8 == 0 && gate > up);
+    seq->npu_dma_memcpy_nd(sizeof(char), 2, MM2S, tile, bd, it_channel_1,
+        {0, 0, 0, (uint32_t)up},
+        {bpr, 2, 2, (uint32_t)(bb / 2)},
+        {(uint32_t)(2 * bb), (uint32_t)(gate - up), (uint32_t)(bb / 2), 1}, -1, 0, false, aggressive_cache);
+}
+
 /// \brief one attention run: buffers arg 0 = o, 1 = q, 2 = the layer's KV cache
 ///        ([K col0][K col1][V col0][V col1], MAX_L x 2 heads x DH each).
 ///        gen_seq_1_4 of FLM_Xclbin/Hy_mem_30BA3B/attention_prefill with the
@@ -202,52 +291,95 @@ void gen_attn_seq(npu_sequence* seq, int from, uint32_t L_begin, uint32_t L_want
     seq->cmds2seq();
 }
 
+/// \brief the rows per core row (m) and 4 x m row blocks a dequant_mm of `rows` rows runs
+///        with: the fewest blocks of at most 512 rows, m as small as covers them. A re-arm
+///        costs ~50 us, so below ~128 rows saved the plain m = 128 blocks are faster.
+minicpm5_moe_prefill_overlay::dq_geometry pick_geometry(uint32_t rows) {
+    assert(rows > 0);
+    minicpm5_moe_prefill_overlay::dq_geometry g;
+    g.blocks = (rows + 511) / 512;
+    g.m = 16 * ((rows + g.blocks * 64 - 1) / (g.blocks * 64));
+    g.covered = g.blocks * 4 * g.m;
+    if (g.blocks * 512 - g.covered < 128) { g.m = 128; g.covered = g.blocks * 512; }
+    return g;
+}
+
 /// \brief dequant_mm runs back to back in one sequence: for each job,
-///        y[row .. row + rows][Dout] = x[row .. row + rows][Din] W^T, W Q4_K in the
-///        overlay's block order at the job's w_offset. Buffers: arg 0 = y, 1 = x,
-///        2 = the weight buffer. One job is the plain single run.
-/// \note gen_dq_run of FLM_Xclbin/Hy_mem_30BA3B/prefill_overlay/host/overlay_host.hpp
-///       with the overlay's switch + RTP blocks in front. Core column c of 8 takes
-///       64 output rows; the 4 cores of a column split the 256 tokens of a round.
-///       The cores only count rounds (RTP calls), so the jobs' rounds simply
-///       follow each other, ping-ponging their BDs as within one job.
+///        y[row .. row + covered][Dy] = x[row .. row + covered][Din] W^T, W Q4_K (relaid
+///        blocks) at the job's w_offset, covered = dq_rows(rows). Buffers: arg 0 = y,
+///        1 = x, 2 = the weight buffer. One job is the plain single run.
+/// \note gen_dq_run of FLM_Xclbin/MiniCPM5/prefill_overlay/host/overlay_host.hpp with
+///       many jobs. Core column c of 8 takes 64 output rows (32 GLU channels); the 4 cores
+///       of a column split the 4 m rows of a block. The cores only count rounds (RTP
+///       calls), so the jobs' rounds follow each other, ping-ponging their BDs as within
+///       one job. Jobs go by m, largest first: a change of m waits for the rounds in
+///       flight, gives the cores the new m (each reads it once its next weights are in)
+///       and re-arms the memtiles.
 /// \note A job's channel_bytes 0: the rows run straight through the buffer (`pairs`,
-///        what the attention / dense / shared weights use). Otherwise a routed
-///        expert's `expert_channels` view: its row blocks alternate between two
-///        streams this far apart, 4 row blocks at a time, so 64 output rows come from
-///        one stream and the stream is chosen by the array column (see w_chunk below).
+///       what the attention / shared weights use). Otherwise a routed expert's
+///       `expert_channels` view: its 64-row chunks alternate between two streams this
+///       far apart, so 64 output rows come from one stream (see w_chunk below).
+/// \param glu the fused GLU (act 3): y = silu(gate) * up, Dy = Dout / 2; W's up and gate
+///        rows interleave in pieces of each job's glu_piece rows
 void gen_dq_seq(npu_sequence* seq, int from, const std::vector<minicpm5_moe_prefill_overlay::dq_job>& jobs,
-                uint32_t Din, uint32_t Dout, int rtp_act) {
+                uint32_t Din, uint32_t Dout, bool glu) {
     static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
-    static constexpr uint32_t desired_m = 64;    // kernel/dq/common.hpp NPU_M_TILE
-    static constexpr uint32_t desired_k = 256;   // NPU_K_TILE: one Q4_K block
+    static constexpr uint32_t desired_k = 512;   // kernel/dq/common.hpp NPU_K_TILE
     static constexpr uint32_t desired_n = 64;
     const uint32_t columns = DQ_COLS;
     const int K_div_k = Din / desired_k;
     const int N_div_n = Dout / desired_n / columns;
-    assert(Din % desired_k == 0 && Dout % (desired_n * columns) == 0);
+    assert(Din % desired_k == 0 && Dout % (desired_n * columns) == 0 && !jobs.empty());
+    const uint32_t Dy = glu ? Dout / 2 : Dout;                                       // row pitch of y
+    const uint32_t pass_cols = glu ? desired_n * columns / 2 : desired_n * columns;  // y columns per pass
+    const uint32_t half_cols = pass_cols / 2;                                        // per memtile group
 
+    // by m, largest first (stable: equal m keep their order)
+    std::vector<int> order(jobs.size());
+    std::vector<minicpm5_moe_prefill_overlay::dq_geometry> geo(jobs.size());
     int calls = 0;
-    for (const auto& job : jobs) {
-        assert(job.rows % (desired_m * 4) == 0 && job.row % (desired_m * 4) == 0);
-        calls += job.rows / (desired_m * 4) * N_div_n;
+    for (size_t k = 0; k < jobs.size(); k++) {
+        order[k] = (int)k;
+        geo[k] = pick_geometry((uint32_t)jobs[k].rows);
+        calls += (int)geo[k].blocks * N_div_n;
     }
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return geo[a].m > geo[b].m; });
 
     seq->clear_cmds();
     const bool switched = from != minicpm5_moe_prefill_overlay::OP_DQ;
     if (switched) gen_switch(seq, minicpm5_moe_prefill_overlay::OP_DQ, from);
-    // every core computes one 128 x 64 tile per round
+    uint32_t cur_m = geo[order[0]].m;
+    if (glu) rtm_rearm(seq, cur_m, RTM_Y_GLU); else if (cur_m != 128) rtm_rearm(seq, cur_m, RTM_Y_PLAIN);
+    // every core computes one m x 64 tile per round
     gen_dispatch(seq, minicpm5_moe_prefill_overlay::OP_DQ, calls, switched, DQ_COLS,
-                 {{RTP_DQ_K_DIV_K, (uint32_t)K_div_k}, {RTP_DQ_ACT, (uint32_t)rtp_act}});
+                 {{RTP_DQ_K_DIV_K, (uint32_t)K_div_k}, {RTP_DQ_M, cur_m / 16}, {RTP_DQ_ACT, glu ? DQ_ACT_GLU : 0u}});
 
     auto w_bytes = [](size_t elems) { return get_quantization_byte_size(elems, flm_q4k); };
-    // bytes of the 64 output rows one array column takes in a round
-    const size_t chunk_bytes = w_bytes((size_t)desired_n * Din);
+    const size_t chunk_bytes = w_bytes((size_t)desired_n * Din);   // the 64 rows of one array column
+    const size_t bb = w_bytes((size_t)QXNX_ROW_BLOCK_SIZE * QXNX_COL_BLOCK_SIZE);
+    const uint32_t bpr = Din / QXNX_COL_BLOCK_SIZE;
 
-    int round = 0;
-    for (const auto& job : jobs) {
+    // a round's y rows are written when the round after it has been issued: at most
+    // two rounds in flight, each BD set (round % 2) reused only once its round is out
+    int round = 0, outstanding = 0;
+    auto wait_round = [&] {
+        for (int r = 0; r < 4; r++) {
+            seq->npu_dma_wait(IT[r], S2MM, it_channel_0);
+            seq->npu_dma_wait(IT[r + 4], S2MM, it_channel_0);
+        }
+        outstanding--;
+    };
+    for (int k : order) {
+        const minicpm5_moe_prefill_overlay::dq_job& job = jobs[k];
+        const uint32_t m = geo[k].m;
+        if (m != cur_m) {
+            while (outstanding > 0) wait_round();
+            set_core_m(seq, m);
+            rtm_rearm(seq, m, glu ? RTM_Y_GLU : RTM_Y_PLAIN);
+            cur_m = m;
+        }
         const size_t w_offset = job.w_offset, channel_bytes = job.channel_bytes;
-        /// where array column `c` of round `j` finds its 64 rows.
+        /// where array column `c` of pass `j` finds its 64 rows (plain).
         /// Both layouts keep a column's 64 rows contiguous (2 row blocks x every column
         /// block); only their starts differ. For expert_channels the row blocks go
         /// [ch0 ch0 ch1 ch1] in fours, so chunk g = j * columns + c lands in channel
@@ -257,47 +389,65 @@ void gen_dq_seq(npu_sequence* seq, int from, const std::vector<minicpm5_moe_pref
             if (channel_bytes == 0) return w_offset + chunk_bytes * g;
             return w_offset + (c % 2) * channel_bytes + chunk_bytes * (g / 2);
         };
+        /// GLU: the first up and gate row blocks of hidden channels 32 u .. 32 u + 31.
+        /// pairs: [up piece | gate piece] repeated, row block rb at (rb / 2) 2 bpr + rb % 2.
+        /// expert_channels (pieces of 64 = one chunk): up piece p is chunk 2 p (channel 0's
+        /// chunk p), its gate piece chunk 2 p + 1 (channel 1's chunk p), in pairs order.
+        auto glu_rows = [&](uint32_t u) {
+            const uint32_t r = QXNX_ROW_BLOCK_SIZE * u;
+            if (channel_bytes == 0) {
+                const uint32_t piece = (uint32_t)job.glu_piece;
+                auto block_of = [&](uint32_t row) {
+                    const uint32_t rb = row / QXNX_ROW_BLOCK_SIZE;
+                    return w_offset + ((size_t)(rb / 2) * 2 * bpr + rb % 2) * bb;
+                };
+                const uint32_t up_row = 2 * piece * (r / piece) + r % piece;
+                return std::make_pair(block_of(up_row), block_of(up_row + piece));
+            }
+            assert(job.glu_piece == (int)desired_n);
+            const size_t up = w_offset + chunk_bytes * (r / desired_n) + (size_t)((r % desired_n) / QXNX_ROW_BLOCK_SIZE) * bb;
+            return std::make_pair(up, up + channel_bytes);
+        };
 
-        const int M_div_m = job.rows / (desired_m * 4);
-        for (int i = 0; i < M_div_m; i++) {
+        for (uint32_t i = 0; i < geo[k].blocks; i++) {
             for (int j = 0; j < N_div_n; j++, round++) {
                 const int bd_offset = (round % 2) * 8;
-                const uint32_t row = job.row + i * desired_m * 4;
-                const uint32_t y_offset = row * Dout + j * desired_n * columns;
+                const uint32_t row = job.row + i * m * 4;
+                const uint32_t y_offset = row * Dy + j * pass_cols;
                 const uint32_t x_offset = row * Din;
                 const npu_bd_id y_bd_0 = npu_bd_id(0 + bd_offset), y_bd_1 = npu_bd_id(3 + bd_offset);
                 const npu_bd_id x_bd = npu_bd_id(1 + bd_offset);
                 const npu_bd_id w_bd_0 = npu_bd_id(2 + bd_offset), w_bd_1 = npu_bd_id(4 + bd_offset);
                 for (uint32_t col = 0; col < 4; col++) {
-                    seq->npu_dma_memcpy_nd(sizeof(char), 2, MM2S, IT[col], w_bd_0, it_channel_1,
-                        {0, 0, 0, (uint32_t)w_chunk(j, col)}, {1, 1, 1, (uint32_t)chunk_bytes},
-                        {0, 0, 0, 1}, -1, 0, false, aggressive_cache);
-                    seq->npu_dma_memcpy_nd(sizeof(char), 2, MM2S, IT[col + 4], w_bd_1, it_channel_1,
-                        {0, 0, 0, (uint32_t)w_chunk(j, col + 4)}, {1, 1, 1, (uint32_t)chunk_bytes},
-                        {0, 0, 0, 1}, -1, 0, false, aggressive_cache);
-                    seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[col], y_bd_0, it_channel_0,
-                        {0, 0, 0, (uint32_t)(y_offset + col * desired_m * Dout)},
-                        {1, 1, desired_m, desired_n * 4}, {0, 0, Dout, 1}, -1, 0, true);
-                    seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[col + 4], y_bd_1, it_channel_0,
-                        {0, 0, 0, (uint32_t)(y_offset + col * desired_m * Dout + 4 * desired_n)},
-                        {1, 1, desired_m, desired_n * 4}, {0, 0, Dout, 1}, -1, 0, true);
-                    seq->npu_dma_memcpy_nd(2, 1, MM2S, IT[2 * col], x_bd, it_channel_0,
-                        {0, 0, 0, x_offset + col * desired_m * Din},
-                        {1, (uint32_t)K_div_k, desired_m, desired_k}, {0, desired_k, Din, 1}, -1, 0, false);
-                }
-                if (round > 0) {
-                    for (int r = 0; r < 4; r++) {
-                        seq->npu_dma_wait(IT[r], S2MM, it_channel_0);
-                        seq->npu_dma_wait(IT[r + 4], S2MM, it_channel_0);
+                    if (glu) {
+                        const auto a = glu_rows(columns * j + col), b = glu_rows(columns * j + col + 4);
+                        glu_gather_dma(seq, IT[col], w_bd_0, a.first, a.second, Din);
+                        glu_gather_dma(seq, IT[col + 4], w_bd_1, b.first, b.second, Din);
+                    } else {
+                        seq->npu_dma_memcpy_nd(sizeof(char), 2, MM2S, IT[col], w_bd_0, it_channel_1,
+                            {0, 0, 0, (uint32_t)w_chunk(j, col)}, {1, 1, 1, (uint32_t)chunk_bytes},
+                            {0, 0, 0, 1}, -1, 0, false, aggressive_cache);
+                        seq->npu_dma_memcpy_nd(sizeof(char), 2, MM2S, IT[col + 4], w_bd_1, it_channel_1,
+                            {0, 0, 0, (uint32_t)w_chunk(j, col + 4)}, {1, 1, 1, (uint32_t)chunk_bytes},
+                            {0, 0, 0, 1}, -1, 0, false, aggressive_cache);
                     }
+                    seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[col], y_bd_0, it_channel_0,
+                        {0, 0, 0, (uint32_t)(y_offset + col * m * Dy)},
+                        {1, 1, m, half_cols}, {0, 0, Dy, 1}, -1, 0, true);
+                    seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[col + 4], y_bd_1, it_channel_0,
+                        {0, 0, 0, (uint32_t)(y_offset + col * m * Dy + half_cols)},
+                        {1, 1, m, half_cols}, {0, 0, Dy, 1}, -1, 0, true);
+                    seq->npu_dma_memcpy_nd(2, 1, MM2S, IT[2 * col], x_bd, it_channel_0,
+                        {0, 0, 0, x_offset + col * m * Din},
+                        {1, (uint32_t)K_div_k, m, desired_k}, {0, desired_k, Din, 1}, -1, 0, false);
                 }
+                if (++outstanding == 2) wait_round();
             }
         }
     }
-    for (int r = 0; r < 4; r++) {
-        seq->npu_dma_wait(IT[r], S2MM, it_channel_0);
-        seq->npu_dma_wait(IT[r + 4], S2MM, it_channel_0);
-    }
+    while (outstanding > 0) wait_round();
+    // leave the switch's configuration behind (the cores get m with every run)
+    if (glu) rtm_rearm(seq, 128, RTM_Y_RESTORE); else if (cur_m != 128) rtm_rearm(seq, 128, RTM_Y_PLAIN);
     seq->cmds2seq();
 }
 
@@ -370,7 +520,7 @@ void minicpm5_moe_prefill_overlay::dequant_mm(bf16* y, const bf16* x, int L, buf
         throw std::runtime_error("minicpm5_moe_prefill_overlay: dequant_mm " + std::to_string(Din) + " -> "
                                  + std::to_string(Dout) + " is not a shape the overlay takes");
     }
-    const int L_pad = round_up(L, DQ_ROWS_PER_ROUND);
+    const int L_pad = dq_rows(L);
     _ensure_mm_buffers((size_t)L_pad * Din, (size_t)L_pad * Dout);
 
     // the padding rows only have to be finite; their output rows are dropped
@@ -386,7 +536,7 @@ void minicpm5_moe_prefill_overlay::dequant_mm(bf16* y, const bf16* x, int L, buf
     if (it == dq_runs.end()) {
         if (dq_runs.size() >= MAX_DQ_RUNS) dq_runs.clear();
         npu_app app = mgr->create_app();
-        gen_dq_seq(app.seq(), configured, {{0, L_pad, w_offset, channel_bytes}}, (uint32_t)Din, (uint32_t)Dout, 0);
+        gen_dq_seq(app.seq(), configured, {{0, L, w_offset, channel_bytes}}, (uint32_t)Din, (uint32_t)Dout, false);
         it = dq_runs.emplace(key, std::move(app)).first;
     }
     it->second(mm_y, mm_x, weights);
@@ -420,16 +570,19 @@ void minicpm5_moe_prefill_overlay::batch_slots(int n) {
     }
 }
 
-void minicpm5_moe_prefill_overlay::prepare_batch(int slot, const std::vector<dq_job>& jobs, int Din, int Dout, int from) {
+int minicpm5_moe_prefill_overlay::dq_rows(int rows) { return (int)pick_geometry((uint32_t)rows).covered; }
+
+void minicpm5_moe_prefill_overlay::prepare_batch(int slot, const std::vector<dq_job>& jobs, int Din, int Dout, int from,
+                                                 bool glu) {
     if (!fits(Din, Dout)) {
         throw std::runtime_error("minicpm5_moe_prefill_overlay: dequant_mm_batch " + std::to_string(Din) + " -> "
                                  + std::to_string(Dout) + " is not a shape the overlay takes");
     }
     batch_slot& s = *slots.at(slot);
     size_t rows = 0;
-    for (const dq_job& job : jobs) rows = std::max(rows, (size_t)job.row + job.rows);
+    for (const dq_job& job : jobs) rows = std::max(rows, (size_t)job.row + dq_rows(job.rows));
     s.x_elems = rows * Din;
-    s.y_elems = rows * Dout;
+    s.y_elems = rows * (glu ? Dout / 2 : Dout);
     s.from = from;
     if (jobs.empty()) return;
 
@@ -443,7 +596,7 @@ void minicpm5_moe_prefill_overlay::prepare_batch(int slot, const std::vector<dq_
         acc += std::chrono::duration<double, std::micro>(now - t).count();
         t = now;
     };
-    gen_dq_seq(s.app.seq(), from, jobs, (uint32_t)Din, (uint32_t)Dout, 0);
+    gen_dq_seq(s.app.seq(), from, jobs, (uint32_t)Din, (uint32_t)Dout, glu);
     lap(seq_us);
     s.app.update_ctrl_seq();
     lap(elf_us);
@@ -465,8 +618,8 @@ void minicpm5_moe_prefill_overlay::run_batch(int slot, buffer<bf16>& y, buffer<b
 }
 
 void minicpm5_moe_prefill_overlay::dequant_mm_batch(buffer<bf16>& y, buffer<bf16>& x, const std::vector<dq_job>& jobs,
-                                                    buffer<u8>& weights, int Din, int Dout) {
-    prepare_batch(0, jobs, Din, Dout, configured);
+                                                    buffer<u8>& weights, int Din, int Dout, bool glu) {
+    prepare_batch(0, jobs, Din, Dout, configured, glu);
     run_batch(0, y, x, weights);
 }
 

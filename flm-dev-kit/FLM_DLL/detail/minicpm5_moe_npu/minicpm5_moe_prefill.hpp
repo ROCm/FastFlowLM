@@ -108,7 +108,8 @@ private:
     void _moe(int layer, bf16* x, int L, minicpm5_moe_layer_buffers& buf);
     /// \brief moe_sum += the shared expert (MoE layers; it starts the sum) and every
     ///        routed expert, all of a group of experts in one overlay run per
-    ///        projection; bit for bit the per-expert path's result
+    ///        projection (the GLU fused into the up_gate run). With
+    ///        MINICPM5_MOE_HOST_GLU=1 bit for bit the per-expert path's result
     /// \note moe_sum must be zero for a dense layer (it has no shared expert)
     void _moe_batched(int layer, int L, const std::vector<minicpm5_moe_cpu::expert_task>& tasks, bool dense,
                       minicpm5_moe_layer_buffers& buf);

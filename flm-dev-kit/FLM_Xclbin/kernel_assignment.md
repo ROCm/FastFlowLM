@@ -586,15 +586,16 @@ the sliding-window CU, so the array is never reconfigured mid-layer.
 #### `minicpm5:15b-a2.5b` → `MiniCPM5-15B-A2.5B-NPU2`
 
 OpenBMB MiniCPM5-15B-A2.5B (MoE). One layer xclbin serves all 28 layers: layer 0's dense MLP
-(8,192 wide) runs as 16 fixed experts of 512 on the MoE overlay. Batched prefill uses the
-Hy-Memory prefill overlay (the same 32 q / 4 kv heads of 128 after the host duplicates the 2 KV
-heads); no prefill kernel is built for it.
+(8,192 wide) runs as 16 fixed experts of 512 on the MoE overlay. Batched prefill has its own
+overlay: the Hy-Memory prefill attention (the same 32 q / 4 kv heads of 128 after the host
+duplicates the 2 KV heads) beside a bfp16 dequant_mm with a run-time row count and a fused GLU,
+reading the decode weight buffers.
 
 | Kernels | Artifacts | Compiler |
 |---|---|---|
 | `moe_layer.xclbin` | `xclbins-MiniCPM5_moe_decoding` | Peano |
 | `lm_head.xclbin` | `xclbins-MiniCPM5_lm_head_npu_bin` | Peano |
-| `prefill_overlay.xclbin` | `xclbins-Hy_mem_30BA3B_prefill_overlay` | Peano |
+| `prefill_overlay.xclbin` | `xclbins-MiniCPM5_prefill_overlay` | Peano |
 
 ### MiniCPM-V
 
