@@ -195,6 +195,8 @@ void qwen3_5vl_npu::Impl::load_weights(Q4NX& q4nx){
             desc.reorder_cpy_lm_head(this->lm_head_weights.data(), lm_head_w, desc.D, flm_q80, 4);
         }
         this->lm_head_weights.sync_to_device();
+        // qwen3.5-dflash2: the drafter's head rows come from the Q8_0 lm_head
+        spec_load(lm_head_w);
     }
 
     this->clear_context();
@@ -279,6 +281,8 @@ buffer<bf16> qwen3_5vl_npu::Impl::forward(int ids){
 #ifdef QWEN35_DECODE_PROF
     auto t0 = DP_NOW();
 #endif
+    // a token without taps: the drafter restarts at the next cycle's anchor
+    spec_forget(this->current_context_length + 1, false);
     this->embed_forward(ids, this->x);
     this->x.sync_to_device();
 
@@ -701,6 +705,7 @@ int qwen3_5vl_npu::Impl::write_state(const hybrid_engine_state& base) {
     this->current_context_length = st->context_length;
     this->general_token_idx = st->general_token_idx;
     this->set_context_length(this->current_context_length, this->general_token_idx);
+    spec_forget(this->current_context_length, true);
     return this->current_context_length;
 }
 
@@ -851,3 +856,6 @@ qwen3_5vl_npu::~qwen3_5vl_npu(){
 extern "C" const flm_state_api* qwen3_5vl_state_api(void* engine){
     return hybrid_state_api<qwen3_5vl_npu>(engine);
 }
+
+// qwen3.5-dflash2 speculation: in this translation unit, the only one that may include the detail header
+#include "qwen3_5vl_speculate_impl.hpp"

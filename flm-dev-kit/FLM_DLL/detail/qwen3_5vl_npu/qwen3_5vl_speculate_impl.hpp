@@ -1,8 +1,12 @@
 // Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 // Portions of this file consist of AI-generated content.
 
-/// \file qwen3_5vl_speculate.cpp
+/// \file qwen3_5vl_speculate_impl.hpp
 /// \brief see qwen3_5vl_speculate.hpp: the drafter, the verify and the causal_lm speculation hooks of qwen3_5vl_npu
+///
+/// Included once, at the end of qwen3_5vl_npu.cpp: qwen3_5vl_npu_detail.hpp pulls in headers
+/// that define functions out of line, so only one translation unit may include it.
+#pragma once
 #include "qwen3_5vl_npu_detail.hpp"
 #include "qwen3_5vl_speculate.hpp"
 

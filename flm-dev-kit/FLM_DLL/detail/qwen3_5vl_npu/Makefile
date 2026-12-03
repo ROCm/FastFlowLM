@@ -93,7 +93,8 @@ endif
 # Each source compiles to a flattened object in LIB_DIR so dependency (.d)
 # files are emitted next to the objects and -include picks up header changes.
 LOCAL_SOURCES = $(wildcard *.cpp) \
-                $(wildcard verify/*.cpp)
+                $(wildcard verify/*.cpp) \
+                $(wildcard speculate/*.cpp)
 GEMM_SOURCES = $(wildcard ../gemm/*.cpp)
 LMHEAD_SOURCES = $(wildcard ../lm_head/*.cpp)
 VISION_SOURCES = $(wildcard ../vision_common/*.cpp)
@@ -119,6 +120,10 @@ directories:
 	mkdir -p $(FINAL_LIB_DIR)
 	mkdir -p $(BIN_DIR)
 	mkdir -p $(LIB_DIR)
+
+# speculate/: the qwen3.5-dflash2 drafter uses AVX-512 BF16 intrinsics (vdpbf16ps), which FLM_MARCH
+# does not enable. Only those files get the flag, so the base engine's code is unchanged.
+$(LIB_DIR)/speculate/%.o: CXX_FLAGS += -mavx512bf16
 
 $(LIB_DIR)/%.o: %.cpp
 	@mkdir -p $(dir $@)
