@@ -18,6 +18,7 @@ static const bool DP_SPLIT = dp_env("QWEN35_DPROF_SPLIT"), DP_LMX2 = dp_env("QWE
 static std::chrono::steady_clock::time_point dp_last_end{};
 #endif
 #include "qwen3_5vl_npu_detail.hpp"
+#include "qwen3_5vl_speculate.hpp"
 #include "lm_head_q4k.hpp"
 #include "metrices.hpp"
 #include "utils/error_measure.hpp"
@@ -462,6 +463,8 @@ buffer<bf16> qwen3_5vl_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* 
     time_utils::time_point start = time_utils::now();
     for (int layer_idx = 0; layer_idx < desc.num_hidden_layers; layer_idx++) {
         auto ret = pctx->forward(layer_idx, hidden_states, L_in, proj_weights[layer_idx], rms_weights[layer_idx], rope_rms_weights[layer_idx], kv_caches[layer_idx], input_idx, alpha_proj_cpu[layer_idx], beta_proj_cpu[layer_idx], this->current_context_length);
+        // the drafter's taps: hidden_states holds this layer's output
+        spec_taps(layer_idx, hidden_states.data(), L_in, this->current_context_length);
 
         // buffer<bf16> ref;
         // aref.load_weights(ref, "layer_output");
@@ -702,6 +705,7 @@ int qwen3_5vl_npu::Impl::write_state(const hybrid_engine_state& base) {
 }
 
 void qwen3_5vl_npu::Impl::clear_context(){
+    spec_forget(0, true);
     // Checkpoint slots survive a clear: each holds its own copy of the recurrent state and of
     // the K/V rows it needs, so zeroing the live cache does not touch them. A request that
     // shares nothing with the cache (another conversation's side call) can clear it and the
