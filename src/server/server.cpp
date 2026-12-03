@@ -758,8 +758,7 @@ void WebServer::process_next_npu_request() {
                 std::to_string(remaining) + " remaining)...");
             net::post(*workers_, std::move(task));
         },
-        [] { AcceleratorAccessManager::release_npu_access(); },
-        std::chrono::milliseconds(333));
+        [] { AcceleratorAccessManager::release_npu_access(); });
 }
 
 ///@brief handle request

@@ -1,8 +1,13 @@
 #include "http_server.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <iostream>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
+#include <utility>
+#include <vector>
 
 using namespace std::chrono_literals;
 
@@ -91,6 +96,63 @@ void request_deadlines() {
     response(missing, 404);
 }
 
+// The finishing request hands the accelerator to the FIFO head without releasing it in between;
+// the successor is scheduled as soon as it is dequeued, and only an empty queue releases.
+void queued_handoff() {
+    using Coordinator = AcceleratorRequestCoordinator;
+    Coordinator coordinator(2);
+    bool held = false;
+    const auto acquire = [&] { return !std::exchange(held, true); };
+    int releases = 0;
+    std::vector<int> ran;
+    std::vector<Coordinator::Task> scheduled;
+    const auto schedule = [&](Coordinator::Task task) { scheduled.push_back(std::move(task)); };
+    const auto release = [&] { ++releases; held = false; };
+
+    require(coordinator.admit([] {}, acquire) == Coordinator::Admission::run_now, "idle accelerator was not granted");
+    for (int id : {1, 2})
+        require(coordinator.admit([&, id] { ran.push_back(id); }, acquire) == Coordinator::Admission::queued, "waiter not queued");
+    require(coordinator.admit([] {}, acquire) == Coordinator::Admission::queue_full, "queue limit ignored");
+
+    coordinator.complete_current(schedule, release);
+    require(scheduled.size() == 1 && releases == 0 && held, "successor not scheduled with the accelerator reserved");
+    // Dispatched but not yet started: a newcomer still waits behind it.
+    require(coordinator.admit([&] { ran.push_back(3); }, acquire) == Coordinator::Admission::queued,
+            "newcomer overtook the reserved successor");
+    for (std::size_t turn = 0; turn < 3; ++turn) {
+        scheduled[turn]();
+        coordinator.complete_current(schedule, release);
+    }
+    require(ran == std::vector<int>{1, 2, 3} && scheduled.size() == 3, "queued requests did not run once each in FIFO order");
+    require(releases == 1 && !held && coordinator.empty(), "the empty queue must release exactly once");
+
+    // admit racing the owner's completion: the newcomer either queues and is handed the
+    // accelerator, or finds it released and runs now. It is never stranded.
+    for (int round = 0; round < 2000; ++round) {
+        Coordinator raced;
+        std::mutex flag;
+        bool in_use = true;
+        int round_releases = 0;
+        std::vector<Coordinator::Task> handed;
+        const auto try_acquire = [&] { std::lock_guard lock(flag); return !std::exchange(in_use, true); };
+        std::atomic<int> ready{0};
+        Coordinator::Admission admission{};
+        std::thread newcomer([&] {
+            ++ready;
+            while (ready < 2) std::this_thread::yield();
+            admission = raced.admit([] {}, try_acquire);
+        });
+        ++ready;
+        while (ready < 2) std::this_thread::yield();
+        raced.complete_current([&](Coordinator::Task task) { handed.push_back(std::move(task)); },
+                               [&] { std::lock_guard lock(flag); ++round_releases; in_use = false; });
+        newcomer.join();
+        const bool granted = admission == Coordinator::Admission::run_now && round_releases == 1 && handed.empty();
+        const bool queued = admission == Coordinator::Admission::queued && round_releases == 0 && handed.size() == 1;
+        require((granted || queued) && in_use && raced.empty(), "admit raced the handoff and stranded or overtook a request");
+    }
+}
+
 void stop_during_rejection_drain() {
     WebServer server("127.0.0.1", 0, true);
     server.set_max_connections(0);
@@ -116,7 +178,9 @@ void streaming_handoff(bool shutdown) {
     std::promise<void> entered, proceed;
     auto gate = proceed.get_future();
     std::promise<bool> cancelled;
+    std::atomic<int> followers{0};
     server.register_handler("POST", "/v1/completions", [&](const auto& request, auto, auto stream, auto, auto token) {
+        if (request.body() != "first") ++followers;
         if (request.body() == "first") {
             stream("start", false);
             entered.set_value();
@@ -159,6 +223,8 @@ void streaming_handoff(bool shutdown) {
         server.stop();
     }
     require(queued && producer.get(), "producer not queued/cancelled as expected");
+    require(followers == (shutdown ? 0 : 1), shutdown ? "a stopped server started the queued request"
+                                                       : "the queued request did not run exactly once");
     require(server.get_active_connections() == 0 && !server.accelerator_status().first && server.get_active_requests() == 0,
             "socket, request or accelerator leaked after producer exit");
 }
@@ -182,6 +248,7 @@ int main() {
         require(reply[http::field::vary] == "Origin", "preflight lost Vary: Origin");
         require(reply[http::field::access_control_allow_headers] == "x-test", "preflight lost requested headers");
         server.stop();
+        queued_handoff();
         request_deadlines();
         stop_during_rejection_drain();
         streaming_handoff(false);

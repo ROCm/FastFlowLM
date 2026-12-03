@@ -89,8 +89,7 @@ public:
         return task;
     }
     void complete_current(const Scheduler& schedule,
-                          const std::function<void()>& release,
-                          std::chrono::milliseconds cooldown) {
+                          const std::function<void()>& release) {
         Task task;
         {
             std::lock_guard<std::mutex> lock(mutex_);   // dequeue or release as one step (see admit)
@@ -101,7 +100,6 @@ public:
             task = std::move(tasks_.front());
             tasks_.pop();
         }
-        if (cooldown.count() > 0) std::this_thread::sleep_for(cooldown);
         schedule(std::move(task));
     }
     bool empty() const {
