@@ -146,6 +146,10 @@ void register_builtin_backends(BackendRegistry& registry) {
     registry.register_backend("gpt-oss", flm::backend::kOgaHipepBackendId,
                               flm::oga::hipep_factory(),
                               flm::oga::hipep_traits());
+    // OGA has no MiniCPM-V image processor: the frontend preprocesses the pictures.
+    registry.register_backend("minicpm-v-4.7", flm::backend::kOgaHipepBackendId,
+                              flm::oga::hipep_factory(),
+                              flm::oga::hipep_traits());
     // Text models with no NPU engine: their packages run only here.
     registry.register_backend("laguna", flm::backend::kOgaHipepBackendId,
                               flm::oga::hipep_factory(),

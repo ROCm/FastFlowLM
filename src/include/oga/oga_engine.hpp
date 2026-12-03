@@ -18,16 +18,31 @@
 
 namespace flm::oga {
 
+/// \brief the tensors a generator's first call gives a package's vision model
+enum class OgaVisionLayout {
+    /// \brief Qwen3.5: pixel_values [patches, patch_values], image_grid_thw [images, 3] and
+    ///        num_image_tokens [images]
+    kPatchRows,
+    /// \brief MiniCPM-V (NaViT): pixel_values [1, channels, patch, patches * patch] with the
+    ///        patches of every image side by side, target_sizes [images, 2] and
+    ///        num_image_tokens [1]
+    kPackedPatches,
+};
+
 /// \brief how a package's prompts carry images
 struct OgaVisionConfig {
     /// \brief the token an image's run is made of, one per merged patch
     int image_token_id = -1;
-    /// \brief the token before each run, which is how OGA finds the images
+    /// \brief kPatchRows: the token before each run, which is how OGA finds the images
+    /// \note A kPackedPatches package has none: OGA puts the features where the image tokens are.
     int vision_start_token_id = -1;
     /// \brief patches merged into one image token, along each side
     std::int64_t spatial_merge_size = 0;
-    /// \brief values in one patch row of pixel_values
+    /// \brief values in one patch row of an OgaImage: channels * temporal patch * patch * patch
     std::int64_t patch_values = 0;
+    OgaVisionLayout layout = OgaVisionLayout::kPatchRows;
+    /// \brief kPackedPatches: the side of a patch, in pixels
+    std::int64_t patch_size = 0;
 };
 
 /// \brief how many generators an engine keeps, one per conversation, and the memory they may take
@@ -233,10 +248,13 @@ private:
     /// \brief give the empty generator of `run` the text `ids`, starting with a run of the
     ///        first token alone once a first run has given all-zero logits (split_first_run_)
     void AppendFirst(Live& run, const std::vector<int>& ids, bool skip_logits);
-    /// \brief give an empty generator `ids` and `images` in one call
+    /// \brief give an empty generator `ids` and `images` in one call, in the package's layout
     /// \note No images: the batch of one image without pixels (empty_image_batch)
     void SetInputs(OgaGenerator* generator, const std::vector<int>& ids,
                    const std::vector<const OgaImage*>& images) const;
+    /// \brief pixel_values of the kPackedPatches layout: every patch of `images`, in order,
+    ///        as `patch_size` columns of one image that is one patch high
+    OgaApi::Owned<OgaTensor> PackedPixels(const std::vector<const OgaImage*>& images) const;
     /// \brief a tensor that OGA owns, with `bytes` of `data` copied in when given
     OgaApi::Owned<OgaTensor> NewTensor(const std::vector<std::int64_t>& shape,
                                        OgaElementType type, const void* data,

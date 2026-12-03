@@ -25,6 +25,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <set>
@@ -85,6 +86,8 @@ struct FakeOga {
         std::vector<std::uint16_t> pixels;
         std::vector<std::int64_t> grids;
         std::vector<std::int64_t> image_tokens;
+        /// \brief target_sizes, which a MiniCPM-V prompt has in place of image_grid_thw
+        std::vector<std::int32_t> sizes;
     };
 
     int generators_created = 0;
@@ -342,7 +345,21 @@ OgaResult* OGA_API_CALL FakeSetInputs(OgaGenerator* generator, const OgaNamedTen
     if (ids.type != OgaElementType_int32 || ids.shape.size() != 2 || ids.shape[0] != 1)
         return Error("input_ids is not int32 [1, n]");
     FakeOga::Inputs inputs;
-    if (!t.count("image_grid_thw") && !t.count("num_image_tokens")) {
+    if (t.count("target_sizes")) {
+        // a MiniCPM-V prompt: the patches of every image side by side, and one count of image tokens
+        if (t.count("image_grid_thw")) return Error("image_grid_thw next to target_sizes");
+        if (!t.count("num_image_tokens")) return Error("no num_image_tokens");
+        const OgaTensor& sizes = t.at("target_sizes");
+        const OgaTensor& counts = t.at("num_image_tokens");
+        if (pixels.type != OgaElementType_float16 || pixels.shape.size() != 4 || pixels.shape[0] != 1)
+            return Error("pixel_values is not float16 [1, channels, patch, width]");
+        if (sizes.type != OgaElementType_int32 || sizes.shape.size() != 2 || sizes.shape[1] != 2)
+            return Error("target_sizes is not int32 [images, 2]");
+        if (counts.type != OgaElementType_int64 || counts.shape != std::vector<std::int64_t>{1})
+            return Error("num_image_tokens is not int64 [1]");
+        inputs.sizes = Values<std::int32_t>(sizes);
+        inputs.image_tokens = Values<std::int64_t>(counts);
+    } else if (!t.count("image_grid_thw") && !t.count("num_image_tokens")) {
         // a text prompt's batch of one image without pixels
         if (pixels.type != OgaElementType_float16 || pixels.shape != std::vector<std::int64_t>{1, 0, 0})
             return Error("pixel_values is not float16 [1, 0, 0]");
@@ -1473,6 +1490,175 @@ void TestAnInvalidVisionConfigurationIsRefused() {
     config = VisionConfig();
     config.patch_values = 0;
     RequireThrows<std::invalid_argument>([&] { ConstructOn(FakeApi(), 32, 64, config); });
+}
+
+// ---- the packed layout of a MiniCPM-V package --------------------------------
+
+constexpr std::int64_t kPackedPatch = 2;
+constexpr std::int64_t kPackedChannels = 2;
+constexpr std::int64_t kPackedPatchValues = kPackedChannels * kPackedPatch * kPackedPatch;
+
+/// \brief 2x2 patches to an image token, patches of 2 channels of 2x2 pixels, and no vision start token
+flm::oga::OgaVisionConfig PackedConfig() {
+    flm::oga::OgaVisionConfig config;
+    config.layout = flm::oga::OgaVisionLayout::kPackedPatches;
+    config.image_token_id = kImageToken;
+    config.spatial_merge_size = 2;
+    config.patch_size = kPackedPatch;
+    config.patch_values = kPackedPatchValues;
+    return config;
+}
+
+std::unique_ptr<flm::oga::OgaEngine> MakePackedEngine(flm::oga::FileVersion version = {0, 19, 0, 0}) {
+    g_fake = FakeOga{};
+    return ConstructOn(FakeApi(FakeSymbols(), {"test", {}, version}), 64, 128, PackedConfig());
+}
+
+/// \brief a view of `h` x `w` patches whose values count up from `first`: patch, then channel, row and column
+flm::oga::OgaImage PackedView(std::int64_t h, std::int64_t w, std::uint16_t first) {
+    flm::oga::OgaImage view;
+    view.grid_h = h;
+    view.grid_w = w;
+    view.pixels.resize(static_cast<std::size_t>(h * w * kPackedPatchValues));
+    std::iota(view.pixels.begin(), view.pixels.end(), first);
+    return view;
+}
+
+/// \brief the pixel_values of `views`: [1, channels, patch, patches * patch], one patch after the other along the width
+std::vector<std::uint16_t> PackedPixelsOf(const std::vector<flm::oga::OgaImage>& views) {
+    std::int64_t patches = 0;
+    for (const auto& view : views) patches += view.grid_h * view.grid_w;
+    const std::int64_t width = patches * kPackedPatch;
+    std::vector<std::uint16_t> packed(static_cast<std::size_t>(kPackedChannels * kPackedPatch * width));
+    std::int64_t patch = 0;
+    for (const auto& view : views)
+        for (std::int64_t p = 0; p < view.grid_h * view.grid_w; ++p, ++patch)
+            for (std::int64_t c = 0; c < kPackedChannels; ++c)
+                for (std::int64_t y = 0; y < kPackedPatch; ++y)
+                    for (std::int64_t x = 0; x < kPackedPatch; ++x)
+                        packed[static_cast<std::size_t>((c * kPackedPatch + y) * width + patch * kPackedPatch + x)] =
+                            view.pixels[static_cast<std::size_t>(((p * kPackedChannels + c) * kPackedPatch + y) *
+                                                                     kPackedPatch + x)];
+    return packed;
+}
+
+/// \brief `count` image tokens
+std::vector<int> ImageRun(std::size_t count) { return std::vector<int>(count, kImageToken); }
+
+void TestAPackedPromptPutsThePatchesOfEveryViewSideBySide() {
+    auto engine = MakePackedEngine();
+    const auto whole = PackedView(4, 4, 100);
+    const auto slice = PackedView(2, 4, 1000);
+    flm::oga::OgaVisionInput vision{{whole, slice}};
+    // a run of image tokens per view, the first one where the prompt starts: no token marks them
+    std::vector<int> prompt = Concat(Concat(ImageRun(4), {1}), Concat(ImageRun(2), {2}));
+    RequireRan(engine->prefill(prompt, &vision), prompt);
+    TEST_REQUIRE(g_fake.set_inputs.size() == 1);
+    const auto& run = g_fake.set_inputs[0];
+    TEST_REQUIRE(run.ids == prompt);
+    TEST_REQUIRE(run.pixel_shape == (std::vector<std::int64_t>{1, kPackedChannels, kPackedPatch, 24 * kPackedPatch}));
+    TEST_REQUIRE(run.pixels == PackedPixelsOf({whole, slice}));
+    // the first patch's first row, then the second patch's
+    TEST_REQUIRE((std::vector<std::uint16_t>(run.pixels.begin(), run.pixels.begin() + 4) ==
+                  std::vector<std::uint16_t>{100, 101, 108, 109}));
+    TEST_REQUIRE(run.sizes == (std::vector<std::int32_t>{4, 4, 2, 4}));
+    // one total, not one count per view
+    TEST_REQUIRE(run.image_tokens == (std::vector<std::int64_t>{6}));
+    TEST_REQUIRE(run.grids.empty());
+    TEST_REQUIRE(g_fake.appends.empty());
+
+    // what follows the views continues the same generator
+    RequireRan(engine->forward(3), Concat(prompt, {3}));
+    TEST_REQUIRE(g_fake.appends == (std::vector<Tokens>{{3}}));
+    TEST_REQUIRE(g_fake.generators_created == 1);
+    TEST_REQUIRE(engine->replayed_tokens() == 0);
+}
+
+void TestANewPackedViewReplaysTheHistoryWithEveryView() {
+    auto engine = MakePackedEngine();
+    const auto first = PackedView(4, 4, 100);
+    const auto second = PackedView(2, 2, 1000);
+    flm::oga::OgaVisionInput one{{first}};
+    flm::oga::OgaVisionInput two{{second}};
+    std::vector<int> turn1 = Concat({1}, Concat(ImageRun(4), {2}));
+    engine->prefill(turn1, &one);
+    engine->checkpoint();
+    engine->forward(3);
+    // OGA takes pictures only in a generator's first call, so the rewind is not taken
+    engine->restore();
+    std::vector<int> turn2 = Concat({4}, Concat(ImageRun(1), {5}));
+    const auto all = Concat(turn1, turn2);
+    RequireRan(engine->prefill(turn2, &two), all);
+    TEST_REQUIRE(g_fake.rewinds.empty());
+    TEST_REQUIRE(g_fake.set_inputs.size() == 2);
+    const auto& replay = g_fake.set_inputs.back();
+    TEST_REQUIRE(replay.ids == all);
+    TEST_REQUIRE(replay.sizes == (std::vector<std::int32_t>{4, 4, 2, 2}));
+    TEST_REQUIRE(replay.image_tokens == (std::vector<std::int64_t>{5}));
+    TEST_REQUIRE(replay.pixels == PackedPixelsOf({first, second}));
+    TEST_REQUIRE(g_fake.generators_live == 1);
+
+    // a text turn after the checkpoint rewinds to it, views and all
+    engine->checkpoint();
+    engine->forward(6);
+    engine->restore();
+    std::vector<int> turn3{7};
+    RequireRan(engine->prefill(turn3), Concat(all, turn3));
+    TEST_REQUIRE(g_fake.rewinds == (std::vector<std::size_t>{all.size()}));
+    TEST_REQUIRE(g_fake.set_inputs.size() == 2);
+}
+
+void TestPackedRunsAndViewsMustAgree() {
+    auto engine = MakePackedEngine();
+    const auto view = PackedView(4, 4, 100);
+    flm::oga::OgaVisionInput one{{view}};
+    const std::vector<int> prompt = Concat({1}, Concat(ImageRun(4), {2}));
+    const auto fails = [&](std::vector<int> ids, flm::oga::OgaVisionInput* vision) {
+        return RequireThrows<std::invalid_argument>([&] { engine->prefill(ids, vision); });
+    };
+    RequireContains(fails(prompt, nullptr), "more runs of image tokens than its 0 image(s)");
+    RequireContains(fails({1, 2}, &one), "has 0 runs of image tokens for 1 image(s)");
+    RequireContains(fails(Concat({1}, Concat(ImageRun(2), {2})), &one),
+                    "image 1 has 4 image tokens, but its run in the prompt has 2");
+    // two views in one run: the tokens that close a view and open the next are missing
+    flm::oga::OgaVisionInput pair{{view, view}};
+    RequireContains(fails(Concat({1}, Concat(ImageRun(8), {2})), &pair),
+                    "image 1 has 4 image tokens, but its run in the prompt has 8");
+    flm::oga::OgaVisionInput odd{{PackedView(3, 4, 100)}};
+    RequireContains(fails(prompt, &odd), "image 1 has an invalid grid");
+    // target_sizes has no place for frames
+    flm::oga::OgaVisionInput frames{{view}};
+    frames.images[0].grid_t = 2;
+    frames.images[0].pixels.resize(frames.images[0].pixels.size() * 2);
+    RequireContains(fails(prompt, &frames), "image 1 has an invalid grid");
+    flm::oga::OgaVisionInput thin{{view}};
+    thin.images[0].pixels.pop_back();
+    RequireContains(fails(prompt, &thin), "image 1 has 127 pixel values, not 128");
+    TEST_REQUIRE(g_fake.generators_created == 0);
+    TEST_REQUIRE(engine->get_current_context_length() == 0);
+}
+
+void TestAnInvalidPackedVisionConfigurationIsRefused() {
+    g_fake = FakeOga{};
+    const auto refused = [](const flm::oga::OgaVisionConfig& config) {
+        RequireContains(RequireThrows<std::invalid_argument>([&] { ConstructOn(FakeApi(), 32, 64, config); }),
+                        "vision configuration is invalid");
+    };
+    // no vision start token is fine: OGA finds the views by their image tokens
+    TEST_REQUIRE(ConstructOn(FakeApi(), 32, 64, PackedConfig()) != nullptr);
+    auto config = PackedConfig();
+    config.image_token_id = -1;
+    refused(config);
+    config = PackedConfig();
+    config.spatial_merge_size = 0;
+    refused(config);
+    config = PackedConfig();
+    config.patch_size = 0;
+    refused(config);
+    // a patch row must hold whole channels of patch_size x patch_size pixels
+    config = PackedConfig();
+    config.patch_values = kPackedPatchValues + 1;
+    refused(config);
 }
 
 void TestFloatToHalfRoundsToNearestEven() {
@@ -2733,6 +2919,102 @@ void TestTheBackendRunsTheTextOfAnotherTypesVisionPackage() {
     TEST_REQUIRE(g_fake.appends.back() == (Tokens{1, 2}));
 }
 
+/// \brief a phi3v package as OGA's builder writes one for MiniCPM-V, with the upstream config.json beside it
+/// \note A patch is 2 channels of 2x2 pixels, as PackedView makes them.
+struct MiniCpmPackageDir : PackageDir {
+    /// \param downsample_mode config.json's downsample_mode, nullptr for none
+    explicit MiniCpmPackageDir(const char* downsample_mode = "16x")
+        : PackageDir(kVocab, "<|im_end|>",
+                     R"(,"image_token_id":40,"vision":{"filename":"vision_encoder/model.onnx",)"
+                     R"("config_filename":"image_processor.json"})",
+                     "phi3v") {
+        config._json_config["model_type"] = "minicpmv4_7";
+        if (downsample_mode) config._json_config["downsample_mode"] = downsample_mode;
+        config._json_config["vision_config"] = {{"patch_size", kPackedPatch}, {"num_channels", kPackedChannels}};
+    }
+};
+
+void TestTheBackendRunsAMiniCpmPackagesViews() {
+    auto api = flm::oga::OgaApi::GetOrCreateWith([] { return FakeApi(); });
+    {
+        // 16x: one image token for 4x4 patches
+        g_fake = FakeOga{};
+        MiniCpmPackageDir package;
+        auto backend = flm::oga::hipep_factory()(package.Context(64));
+        const auto whole = PackedView(4, 8, 100);
+        const auto slice = PackedView(4, 4, 1000);
+        flm::oga::OgaVisionInput vision{{whole, slice}};
+        // as the placeholder has them: no vision start token, and the views apart
+        std::vector<int> prompt = Concat(Concat({1}, ImageRun(2)), Concat({2}, Concat(ImageRun(1), {3})));
+        backend->engine().prefill(prompt, &vision);
+        TEST_REQUIRE(g_fake.set_inputs.size() == 1);
+        const auto& run = g_fake.set_inputs[0];
+        TEST_REQUIRE(run.ids == prompt);
+        TEST_REQUIRE(run.pixel_shape ==
+                     (std::vector<std::int64_t>{1, kPackedChannels, kPackedPatch, 48 * kPackedPatch}));
+        TEST_REQUIRE(run.pixels == PackedPixelsOf({whole, slice}));
+        TEST_REQUIRE(run.sizes == (std::vector<std::int32_t>{4, 8, 4, 4}));
+        TEST_REQUIRE(run.image_tokens == (std::vector<std::int64_t>{3}));
+        // text alone runs as tokens, without an image batch
+        backend->engine().clear_context();
+        std::vector<int> text{1, 2};
+        backend->engine().prefill(text);
+        TEST_REQUIRE(g_fake.set_inputs.size() == 1);
+        TEST_REQUIRE(g_fake.appends.back() == (Tokens{1, 2}));
+    }
+    {
+        // 4x: one image token for 2x2 patches
+        g_fake = FakeOga{};
+        MiniCpmPackageDir package("4x");
+        auto backend = flm::oga::hipep_factory()(package.Context(64));
+        const auto view = PackedView(2, 4, 100);
+        flm::oga::OgaVisionInput vision{{view}};
+        std::vector<int> prompt = Concat({1}, Concat(ImageRun(2), {2}));
+        backend->engine().prefill(prompt, &vision);
+        TEST_REQUIRE(g_fake.set_inputs.size() == 1);
+        TEST_REQUIRE(g_fake.set_inputs[0].sizes == (std::vector<std::int32_t>{2, 4}));
+        TEST_REQUIRE(g_fake.set_inputs[0].image_tokens == (std::vector<std::int64_t>{2}));
+    }
+}
+
+void TestAMiniCpmPackageMustStateItsImageGeometry() {
+    g_fake = FakeOga{};
+    auto api = flm::oga::OgaApi::GetOrCreateWith([] { return FakeApi(); });
+    const auto factory = flm::oga::hipep_factory();
+    const auto refused = [&](const PackageDir& package) {
+        return RequireThrows<std::runtime_error>([&] { factory(package.Context(64)); });
+    };
+    MiniCpmPackageDir no_mode(nullptr);
+    RequireContains(refused(no_mode), "config.json must state downsample_mode (16x or 4x) and vision_config.patch_size");
+    MiniCpmPackageDir other_mode("8x");
+    RequireContains(refused(other_mode), "config.json must state downsample_mode");
+    MiniCpmPackageDir no_patch;
+    no_patch.config._json_config["vision_config"].erase("patch_size");
+    RequireContains(refused(no_patch), "config.json must state downsample_mode");
+    PackageDir no_token(kVocab, "<|im_end|>", R"(,"vision":{"filename":"vision_encoder/model.onnx"})", "phi3v");
+    no_token.config._json_config["model_type"] = "minicpmv4_7";
+    no_token.config._json_config["downsample_mode"] = "16x";
+    RequireContains(refused(no_token), "has a vision model but does not state image_token_id");
+}
+
+void TestAnotherPhi3vPackageRunsText() {
+    g_fake = FakeOga{};
+    auto api = flm::oga::OgaApi::GetOrCreateWith([] { return FakeApi(); });
+    // phi3v is OGA's type for any vision, embedding and decoder pipeline: config.json names the model
+    MiniCpmPackageDir package;
+    package.config._json_config["model_type"] = "phi3_v";
+    auto backend = flm::oga::hipep_factory()(package.Context(64));
+    const auto view = PackedView(4, 4, 100);
+    flm::oga::OgaVisionInput vision{{view}};
+    std::vector<int> prompt = Concat({1}, Concat(ImageRun(1), {2}));
+    RequireContains(RequireThrows<std::invalid_argument>([&] { backend->engine().prefill(prompt, &vision); }),
+                    "does not run a vision payload");
+    std::vector<int> text{1, 2};
+    backend->engine().prefill(text);
+    TEST_REQUIRE(g_fake.set_inputs.empty());
+    TEST_REQUIRE(g_fake.appends.back() == (Tokens{1, 2}));
+}
+
 void TestAGemma3PackageGivesItsTextAnEmptyImageBatch() {
     g_fake = FakeOga{};
     auto api = flm::oga::OgaApi::GetOrCreateWith([] { return FakeApi(); });
@@ -3202,6 +3484,10 @@ int main(int argc, char** argv) {
     RUN(TestSetContextLengthKeepsWholeImagesOnly);
     RUN(TestAPackageWithoutVisionTakesNoImages);
     RUN(TestAnInvalidVisionConfigurationIsRefused);
+    RUN(TestAPackedPromptPutsThePatchesOfEveryViewSideBySide);
+    RUN(TestANewPackedViewReplaysTheHistoryWithEveryView);
+    RUN(TestPackedRunsAndViewsMustAgree);
+    RUN(TestAnInvalidPackedVisionConfigurationIsRefused);
     RUN(TestFloatToHalfRoundsToNearestEven);
     RUN(TestAFreshApiAfterFullReleaseWorksAgain);
     RUN(TestTheEpLibraryIsRegisteredUnderTheNameOgaLooksUp);
@@ -3264,6 +3550,9 @@ int main(int argc, char** argv) {
     RUN(TestTheBackendRejectsWhatThePackageCannotRun);
     RUN(TestTheBackendRunsThePackagesImages);
     RUN(TestTheBackendRunsTheTextOfAnotherTypesVisionPackage);
+    RUN(TestTheBackendRunsAMiniCpmPackagesViews);
+    RUN(TestAMiniCpmPackageMustStateItsImageGeometry);
+    RUN(TestAnotherPhi3vPackageRunsText);
     RUN(TestAGemma3PackageGivesItsTextAnEmptyImageBatch);
     RUN(TestABackendOnOga019KeepsItsStateOnRestore);
     RUN(TestTheBackendSaysHowToGetHipep);

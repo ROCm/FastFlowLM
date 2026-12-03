@@ -207,10 +207,13 @@ OgaEngine::OgaEngine(std::shared_ptr<const OgaApi> api, OgaApi::Owned<OgaModel> 
         const auto in_vocabulary = [&](int id) {
             return id >= 0 && static_cast<std::uint32_t>(id) < vocab_size_;
         };
-        if (!in_vocabulary(v.image_token_id) || !in_vocabulary(v.vision_start_token_id) ||
-            v.image_token_id == v.vision_start_token_id || v.spatial_merge_size <= 0 ||
-            v.patch_values <= 0)
-            throw std::invalid_argument(display_name_ + " vision configuration is invalid");
+        bool valid = in_vocabulary(v.image_token_id) && v.spatial_merge_size > 0 && v.patch_values > 0;
+        if (v.layout == OgaVisionLayout::kPatchRows)
+            valid = valid && in_vocabulary(v.vision_start_token_id) &&
+                    v.image_token_id != v.vision_start_token_id;
+        else  // a patch row holds whole channels of patch_size x patch_size pixels
+            valid = valid && v.patch_size > 0 && v.patch_values % (v.patch_size * v.patch_size) == 0;
+        if (!valid) throw std::invalid_argument(display_name_ + " vision configuration is invalid");
     }
     const OgaFunctions& f = api_->functions();
     rewinds_ = AtLeast(api_->package().oga_version, kRewindOgaVersion) &&
@@ -412,11 +415,15 @@ std::vector<OgaEngine::ImageSpan> OgaEngine::ImageSpans(const std::vector<int>& 
         if (spans.size() == images)
             throw std::invalid_argument(display_name_ + " prompt has more runs of image tokens than its " +
                                         std::to_string(images) + " image(s)");
-        const int before = i ? fresh[i - 1] : (offset ? logical_[offset - 1] : -1);
-        if (before != config.vision_start_token_id)
-            throw std::invalid_argument(which + " does not follow a vision start token");
+        const bool packed = config.layout == OgaVisionLayout::kPackedPatches;
+        if (!packed) {
+            const int before = i ? fresh[i - 1] : (offset ? logical_[offset - 1] : -1);
+            if (before != config.vision_start_token_id)
+                throw std::invalid_argument(which + " does not follow a vision start token");
+        }
         const OgaImage& image = vision->images[spans.size()];
-        if (image.grid_t <= 0 || image.grid_h <= 0 || image.grid_w <= 0 ||
+        // the packed layout states two sizes per image: it has no temporal axis
+        if (image.grid_t <= 0 || image.grid_h <= 0 || image.grid_w <= 0 || (packed && image.grid_t != 1) ||
             image.grid_h % config.spatial_merge_size || image.grid_w % config.spatial_merge_size)
             throw std::invalid_argument(which + " has an invalid grid");
         const std::int64_t grid = image.grid_t * image.grid_h * image.grid_w;
@@ -609,6 +616,23 @@ void OgaEngine::SetInputs(OgaGenerator* generator, const std::vector<int>& ids,
         return;
     }
     const std::int64_t merged = vision_->spatial_merge_size * vision_->spatial_merge_size;
+    if (vision_->layout == OgaVisionLayout::kPackedPatches) {
+        // The vision model reads each image's size from target_sizes, an input OGA passes on to
+        // it by name; num_image_tokens is the one total of the image tokens in the prompt.
+        std::vector<std::int32_t> sizes;
+        std::int64_t image_tokens = 0;
+        for (const OgaImage* image : images) {
+            sizes.insert(sizes.end(), {static_cast<std::int32_t>(image->grid_h),
+                                       static_cast<std::int32_t>(image->grid_w)});
+            image_tokens += image->grid_h * image->grid_w / merged;
+        }
+        set("pixel_values", PackedPixels(images));
+        set("target_sizes", NewTensor({static_cast<std::int64_t>(images.size()), 2}, OgaElementType_int32,
+                                      sizes.data(), sizes.size() * sizeof(std::int32_t)));
+        set("num_image_tokens", NewTensor({1}, OgaElementType_int64, &image_tokens, sizeof image_tokens));
+        api_->Check(f.generator_set_inputs(generator, named.get()), "OgaGenerator_SetInputs");
+        return;
+    }
     std::int64_t patches = 0;
     std::vector<std::int64_t> grids;
     std::vector<std::int64_t> tokens;
@@ -631,6 +655,29 @@ void OgaEngine::SetInputs(OgaGenerator* generator, const std::vector<int>& ids,
     set("num_image_tokens", NewTensor({count}, OgaElementType_int64, tokens.data(),
                                       tokens.size() * sizeof(std::int64_t)));
     api_->Check(f.generator_set_inputs(generator, named.get()), "OgaGenerator_SetInputs");
+}
+
+OgaApi::Owned<OgaTensor> OgaEngine::PackedPixels(const std::vector<const OgaImage*>& images) const {
+    const std::int64_t patch = vision_->patch_size;
+    // a patch row of an OgaImage is `rows` rows of `patch` pixels: (channel, y) by x
+    const std::int64_t rows = vision_->patch_values / patch;
+    std::int64_t patches = 0;
+    for (const OgaImage* image : images) patches += image->grid_h * image->grid_w;
+    const std::int64_t width = patches * patch;
+    OgaApi::Owned<OgaTensor> pixels =
+        NewTensor({1, rows / patch, patch, width}, OgaElementType_float16, nullptr, 0);
+    void* data = nullptr;
+    api_->Check(api_->functions().tensor_get_data(pixels.get(), &data), "OgaTensorGetData(pixel_values)");
+    auto* to = static_cast<std::uint16_t*>(data);
+    std::int64_t column = 0;
+    for (const OgaImage* image : images) {
+        const std::uint16_t* from = image->pixels.data();
+        const std::int64_t count = image->grid_h * image->grid_w;
+        for (std::int64_t p = 0; p < count; ++p, column += patch)
+            for (std::int64_t row = 0; row < rows; ++row, from += patch)
+                std::copy(from, from + patch, to + row * width + column);
+    }
+    return pixels;
 }
 
 OgaApi::Owned<OgaTensor> OgaEngine::NewTensor(const std::vector<std::int64_t>& shape,

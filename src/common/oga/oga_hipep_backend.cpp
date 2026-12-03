@@ -93,6 +93,10 @@ struct GenaiConfig {
     std::vector<int> eos_ids;
     /// \brief image token ids and merge size, when the package has a vision model the engine runs
     std::optional<OgaVisionConfig> vision;
+    /// \brief whether the package has a vision model, run by the engine or not
+    bool has_vision_model = false;
+    /// \brief model.image_token_id, -1 when it does not state one
+    int image_token_id = -1;
     /// \brief whether a text prompt needs a batch of one image without pixels (OgaEngine)
     /// \note gemma3 packages take 3-D image_features, [images, tokens, hidden]
     bool empty_image_batch = false;
@@ -106,10 +110,17 @@ struct GenaiConfig {
 /// \note The engine feeds OGA the inputs of its Qwen3.5 vision pipeline (pixel_values per
 ///       patch, image_grid_thw, num_image_tokens). A package of another type that ships a
 ///       vision model, such as gemma3 or gemma4, runs text on that pipeline. gemma4_unified
-///       images go through the package processor (OgaEngine::StagePromptImages) instead.
+///       images go through the package processor (OgaEngine::StagePromptImages) instead, and
+///       a MiniCPM-V package has inputs of its own (MiniCpmVision).
 bool RunsVisionOf(const std::string& type) {
     return type == "qwen3_5" || type == "qwen3_5_moe";
 }
+
+/// \brief the model type OGA gives a MiniCPM-V package
+/// \note phi3v is OGA's type for any vision, embedding and decoder pipeline, Phi-3 vision
+///       included, so genai_config.json alone does not tell what the vision model takes:
+///       config.json's model_type does (kMiniCpmVModelType).
+constexpr const char* kMiniCpmGenaiType = "phi3v";
 
 GenaiConfig ReadGenaiConfig(const std::filesystem::path& root) {
     const auto file = root / "genai_config.json";
@@ -135,8 +146,10 @@ GenaiConfig ReadGenaiConfig(const std::filesystem::path& root) {
         out.head_size = cfg_get<std::uint64_t>(*decoder, "head_size", 0);
     }
     const auto vision = model->find("vision");
-    out.empty_image_batch = out.type == "gemma3" && vision != model->end() && vision->is_object();
-    if (vision != model->end() && vision->is_object() && RunsVisionOf(out.type)) {
+    out.has_vision_model = vision != model->end() && vision->is_object();
+    out.image_token_id = cfg_get<int>(*model, "image_token_id", -1);
+    out.empty_image_batch = out.type == "gemma3" && out.has_vision_model;
+    if (out.has_vision_model && RunsVisionOf(out.type)) {
         OgaVisionConfig config;
         config.image_token_id = model->value("image_token_id", -1);
         config.vision_start_token_id = model->value("vision_start_token_id", -1);
@@ -157,6 +170,35 @@ std::int64_t PatchValues(const nlohmann::json& vision_config) {
     const auto patch = cfg_get<std::int64_t>(vision_config, "patch_size", 0);
     return cfg_get<std::int64_t>(vision_config, "in_channels", 3) *
            cfg_get<std::int64_t>(vision_config, "temporal_patch_size", 1) * patch * patch;
+}
+
+/// \brief how the prompts of a MiniCPM-V package carry images; nothing for any other package
+/// \note OGA has no image processor for MiniCPM-V, so the frontend preprocesses the pictures
+///       and the engine gives the vision model its inputs (OgaVisionLayout::kPackedPatches).
+///       Each view of a picture, the whole picture or one slice of it, is one image there, and
+///       one image token stands for downsample_mode patches: 16x merges 4 along each side.
+/// \throws std::runtime_error when the package is one but does not state its image geometry
+std::optional<OgaVisionConfig> MiniCpmVision(const GenaiConfig& genai, const LM_Config& config,
+                                             const std::string& name) {
+    if (genai.type != kMiniCpmGenaiType || !genai.has_vision_model ||
+        config.get<std::string>("model_type", "") != kMiniCpmVModelType)
+        return std::nullopt;
+    const nlohmann::json& vision_config = config.sub("vision_config");
+    const std::string downsample = config.get<std::string>("downsample_mode", "");
+    OgaVisionConfig vision;
+    vision.layout = OgaVisionLayout::kPackedPatches;
+    vision.image_token_id = genai.image_token_id;
+    vision.spatial_merge_size = downsample == "16x" ? 4 : downsample == "4x" ? 2 : 0;
+    vision.patch_size = cfg_get<std::int64_t>(vision_config, "patch_size", 0);
+    vision.patch_values =
+        cfg_get<std::int64_t>(vision_config, "num_channels", 3) * vision.patch_size * vision.patch_size;
+    if (vision.image_token_id < 0)
+        throw std::runtime_error(name + " genai_config.json has a vision model but does not state "
+                                        "image_token_id");
+    if (vision.spatial_merge_size <= 0 || vision.patch_values <= 0)
+        throw std::runtime_error(name + " config.json must state downsample_mode (16x or 4x) and "
+                                        "vision_config.patch_size");
+    return vision;
 }
 
 /// \brief whether genai_config.json names a gemma4_unified package
@@ -274,6 +316,8 @@ public:
             genai.vision->patch_values = PatchValues(context.config->sub("vision_config"));
             if (genai.vision->patch_values <= 0)
                 throw std::runtime_error(name + " config.json vision_config states no patch_size");
+        } else {
+            genai.vision = MiniCpmVision(genai, *context.config, name);
         }
 
         const auto tokenizer_config = context.tokenizer_config
