@@ -32,6 +32,7 @@ namespace audio {
 namespace {
 
 constexpr size_t kChunkFrames = 65536;
+constexpr size_t kProbeFrames = 4096;
 constexpr int kMaxChannels = 64;
 
 const char* const kUnsupportedHint =
@@ -117,7 +118,7 @@ Format sniff(const uint8_t* data, size_t size, size_t& offset) {
 // ———————————————————————————————————————————————
 // dr_libs / libvorbis
 // ———————————————————————————————————————————————
-bool decode_wav(const uint8_t* data, size_t size, DecodedAudio& out, std::string& error) {
+bool decode_wav(const uint8_t* data, size_t size, DecodedAudio& out, std::string& error, bool probe) {
     drwav wav;
     if (!drwav_init_memory(&wav, data, size, nullptr)) {
         error = "invalid or unsupported WAV/AIFF file";
@@ -133,11 +134,12 @@ bool decode_wav(const uint8_t* data, size_t size, DecodedAudio& out, std::string
     // dr_wav maps 8-bit PCM as u8/255*2-1; FFmpeg (and libsndfile) use
     // (u8-128)/128, so convert those samples here to keep the previous values.
     const bool u8_pcm = wav.translatedFormatTag == DR_WAVE_FORMAT_PCM && wav.bitsPerSample == 8;
-    std::vector<float> chunk(kChunkFrames * out.channels);
-    std::vector<uint8_t> raw(u8_pcm ? kChunkFrames * out.channels : 0);
+    const size_t frames = probe ? kProbeFrames : kChunkFrames;
+    std::vector<float> chunk(frames * out.channels);
+    std::vector<uint8_t> raw(u8_pcm ? frames * out.channels : 0);
     for (;;) {
-        const drwav_uint64 n = u8_pcm ? drwav_read_pcm_frames(&wav, kChunkFrames, raw.data())
-                                      : drwav_read_pcm_frames_f32(&wav, kChunkFrames, chunk.data());
+        const drwav_uint64 n = u8_pcm ? drwav_read_pcm_frames(&wav, frames, raw.data())
+                                      : drwav_read_pcm_frames_f32(&wav, frames, chunk.data());
         if (n == 0) {
             break;
         }
@@ -147,12 +149,13 @@ bool decode_wav(const uint8_t* data, size_t size, DecodedAudio& out, std::string
             }
         }
         out.samples.insert(out.samples.end(), chunk.begin(), chunk.begin() + n * out.channels);
+        if (probe) break;
     }
     drwav_uninit(&wav);
     return true;
 }
 
-bool decode_flac(const uint8_t* data, size_t size, DecodedAudio& out, std::string& error) {
+bool decode_flac(const uint8_t* data, size_t size, DecodedAudio& out, std::string& error, bool probe) {
     drflac* flac = drflac_open_memory(data, size, nullptr);
     if (!flac) {
         error = "invalid FLAC file";
@@ -165,19 +168,21 @@ bool decode_flac(const uint8_t* data, size_t size, DecodedAudio& out, std::strin
         error = "FLAC file has an invalid sample rate or channel count";
         return false;
     }
-    std::vector<float> chunk(kChunkFrames * out.channels);
+    const size_t frames = probe ? kProbeFrames : kChunkFrames;
+    std::vector<float> chunk(frames * out.channels);
     for (;;) {
-        const drflac_uint64 n = drflac_read_pcm_frames_f32(flac, kChunkFrames, chunk.data());
+        const drflac_uint64 n = drflac_read_pcm_frames_f32(flac, frames, chunk.data());
         if (n == 0) {
             break;
         }
         out.samples.insert(out.samples.end(), chunk.begin(), chunk.begin() + n * out.channels);
+        if (probe) break;
     }
     drflac_close(flac);
     return true;
 }
 
-bool decode_mp3(const uint8_t* data, size_t size, DecodedAudio& out, std::string& error) {
+bool decode_mp3(const uint8_t* data, size_t size, DecodedAudio& out, std::string& error, bool probe) {
     drmp3 mp3;
     if (!drmp3_init_memory(&mp3, data, size, nullptr)) {
         error = "invalid MP3 file";
@@ -190,13 +195,15 @@ bool decode_mp3(const uint8_t* data, size_t size, DecodedAudio& out, std::string
         error = "MP3 file has an invalid sample rate or channel count";
         return false;
     }
-    std::vector<float> chunk(kChunkFrames * out.channels);
+    const size_t frames = probe ? kProbeFrames : kChunkFrames;
+    std::vector<float> chunk(frames * out.channels);
     for (;;) {
-        const drmp3_uint64 n = drmp3_read_pcm_frames_f32(&mp3, kChunkFrames, chunk.data());
+        const drmp3_uint64 n = drmp3_read_pcm_frames_f32(&mp3, frames, chunk.data());
         if (n == 0) {
             break;
         }
         out.samples.insert(out.samples.end(), chunk.begin(), chunk.begin() + n * out.channels);
+        if (probe) break;
     }
     drmp3_uninit(&mp3);
     return true;
@@ -240,7 +247,7 @@ int memory_seek(void* source, ogg_int64_t offset, int whence) {
 
 long memory_tell(void* source) { return static_cast<long>(static_cast<MemoryFile*>(source)->pos); }
 
-bool decode_vorbis(const uint8_t* data, size_t size, DecodedAudio& out, std::string& error) {
+bool decode_vorbis(const uint8_t* data, size_t size, DecodedAudio& out, std::string& error, bool probe) {
     MemoryFile file{data, size, 0};
     const ov_callbacks callbacks{memory_read, memory_seek, nullptr, memory_tell};
     OggVorbis_File vf;
@@ -279,6 +286,7 @@ bool decode_vorbis(const uint8_t* data, size_t size, DecodedAudio& out, std::str
                 out.samples[base + static_cast<size_t>(i) * out.channels + c] = pcm[c][i];
             }
         }
+        if (probe) break;
     }
     ov_clear(&vf);
     return true;
@@ -293,7 +301,7 @@ struct OpusPacket {
 };
 
 bool decode_opus(const std::vector<uint8_t>& head, const std::vector<OpusPacket>& packets,
-                 int64_t total_samples, DecodedAudio& out, std::string& error) {
+                 int64_t total_samples, DecodedAudio& out, std::string& error, bool probe) {
     if (head.size() < 19 || std::memcmp(head.data(), "OpusHead", 8) != 0 || (head[8] >> 4) != 0) {
         error = "invalid Opus header";
         return false;
@@ -335,6 +343,7 @@ bool decode_opus(const std::vector<uint8_t>& head, const std::vector<OpusPacket>
 
     constexpr int kMaxFrame = 5760;  // 120 ms at 48 kHz
     std::vector<float> pcm(static_cast<size_t>(kMaxFrame) * channels);
+    int remaining_pre_skip = pre_skip;
     for (const OpusPacket& p : packets) {
         if (p.data.empty() || p.data.size() > static_cast<size_t>(INT32_MAX)) {
             continue;
@@ -345,11 +354,15 @@ bool decode_opus(const std::vector<uint8_t>& head, const std::vector<OpusPacket>
             continue;  // skip a corrupt packet, as FFmpeg does
         }
         n -= static_cast<int>(std::min<int64_t>(std::max<int64_t>(p.discard_end, 0), n));
-        out.samples.insert(out.samples.end(), pcm.begin(), pcm.begin() + static_cast<size_t>(n) * channels);
+        // Apply pre-skip across packets before saving PCM. The probe must not mistake samples
+        // in the initial decoder delay (or padding discarded from a packet's tail) for audio.
+        const int skip = std::min(n, remaining_pre_skip);
+        remaining_pre_skip -= skip;
+        out.samples.insert(out.samples.end(), pcm.begin() + static_cast<size_t>(skip) * channels,
+                           pcm.begin() + static_cast<size_t>(n) * channels);
+        if (probe && !out.samples.empty()) break;
     }
 
-    const size_t skip = std::min(out.samples.size(), static_cast<size_t>(pre_skip) * channels);
-    out.samples.erase(out.samples.begin(), out.samples.begin() + skip);
     if (total_samples >= 0 && static_cast<size_t>(total_samples) * channels < out.samples.size()) {
         out.samples.resize(static_cast<size_t>(total_samples) * channels);
     }
@@ -423,7 +436,7 @@ bool read_ogg_stream(const uint8_t* data, size_t size, OggStream& stream) {
     return !stream.packets.empty();
 }
 
-bool decode_ogg(const uint8_t* data, size_t size, DecodedAudio& out, std::string& error) {
+bool decode_ogg(const uint8_t* data, size_t size, DecodedAudio& out, std::string& error, bool probe) {
     OggStream stream;
     if (!read_ogg_stream(data, size, stream)) {
         error = "invalid Ogg file";
@@ -431,10 +444,10 @@ bool decode_ogg(const uint8_t* data, size_t size, DecodedAudio& out, std::string
     }
     const std::vector<uint8_t>& first = stream.packets.front();
     if (first.size() >= 7 && std::memcmp(first.data(), "\x01vorbis", 7) == 0) {
-        return decode_vorbis(data, size, out, error);
+        return decode_vorbis(data, size, out, error, probe);
     }
     if (first.size() >= 5 && std::memcmp(first.data(), "\x7F""FLAC", 5) == 0) {
-        return decode_flac(data, size, out, error);
+        return decode_flac(data, size, out, error, probe);
     }
     if (first.size() >= 8 && std::memcmp(first.data(), "OpusHead", 8) == 0) {
         // Packet 0 is OpusHead, packet 1 OpusTags; audio follows. Playback
@@ -460,7 +473,7 @@ bool decode_ogg(const uint8_t* data, size_t size, DecodedAudio& out, std::string
         for (size_t i = 2; i < stream.packets.size(); ++i) {
             packets.push_back({std::move(stream.packets[i]), 0});
         }
-        return decode_opus(first, packets, total >= 0 ? total : -1, out, error);
+        return decode_opus(first, packets, total >= 0 ? total : -1, out, error, probe);
     }
     error = std::string("unsupported codec in Ogg file; ") + kUnsupportedHint;
     return false;
@@ -618,7 +631,7 @@ bool block_frames(const uint8_t* d, size_t n, uint64_t track, std::vector<std::v
 }
 } // namespace ebml
 
-bool decode_matroska(const uint8_t* data, size_t size, DecodedAudio& out, std::string& error) {
+bool decode_matroska(const uint8_t* data, size_t size, DecodedAudio& out, std::string& error, bool probe) {
     struct Track {
         uint64_t number = 0;
         uint64_t type = 0;
@@ -731,12 +744,10 @@ bool decode_matroska(const uint8_t* data, size_t size, DecodedAudio& out, std::s
         error = "no audio data in Matroska/WebM file";
         return false;
     }
-    return decode_opus(tracks[audio_index].codec_private, packets, -1, out, error);
+    return decode_opus(tracks[audio_index].codec_private, packets, -1, out, error, probe);
 }
 
-} // namespace
-
-bool decode_audio_file(const uint8_t* data, size_t size, DecodedAudio& out, std::string& error) {
+bool decode_file(const uint8_t* data, size_t size, DecodedAudio& out, std::string& error, bool probe) {
     out = DecodedAudio{};
     if (!data || size == 0) {
         error = "empty audio data";
@@ -746,19 +757,19 @@ bool decode_audio_file(const uint8_t* data, size_t size, DecodedAudio& out, std:
     bool ok = false;
     switch (sniff(data, size, offset)) {
         case Format::Wav:
-            ok = decode_wav(data, size, out, error);
+            ok = decode_wav(data, size, out, error, probe);
             break;
         case Format::Flac:
-            ok = decode_flac(data + offset, size - offset, out, error);
+            ok = decode_flac(data + offset, size - offset, out, error, probe);
             break;
         case Format::Mp3:
-            ok = decode_mp3(data, size, out, error);
+            ok = decode_mp3(data, size, out, error, probe);
             break;
         case Format::Ogg:
-            ok = decode_ogg(data, size, out, error);
+            ok = decode_ogg(data, size, out, error, probe);
             break;
         case Format::Matroska:
-            ok = decode_matroska(data, size, out, error);
+            ok = decode_matroska(data, size, out, error, probe);
             break;
         case Format::Mp4:
         case Format::Adts:
@@ -773,6 +784,17 @@ bool decode_audio_file(const uint8_t* data, size_t size, DecodedAudio& out, std:
         return false;
     }
     return ok;
+}
+
+} // namespace
+
+bool decode_audio_file(const uint8_t* data, size_t size, DecodedAudio& out, std::string& error) {
+    return decode_file(data, size, out, error, /*probe=*/false);
+}
+
+bool probe_audio_file(const uint8_t* data, size_t size, std::string& error) {
+    DecodedAudio first;
+    return decode_file(data, size, first, error, /*probe=*/true);
 }
 
 } // namespace audio
