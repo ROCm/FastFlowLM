@@ -12,6 +12,7 @@ This section reports the performance of Qwen 3.5 on NPU with FastFlowLM (FLM).
 > **Note:** 
 > - Results are based on FastFlowLM v0.9.38.  
 > - Qwen3.5-4B prefill, decoding and image input are faster from v1.0.15: see [Test System 2](#test-system-2-qwen35-4b-from-v1015) below.  
+> - `qwen3.5-dflash2:4b` (v1.0.15) decodes Qwen3.5-4B with a DFlash 2 draft, 1.37× faster on average and up to 2.5× on math: see [DFlash 2 draft](#-dflash-2-draft-qwen35-dflash24b-against-qwen354b-tps-greedy-decode) below.  
 > - Under FLM's default NPU power mode (Performance)    
 > - Newer versions may deliver improved performance.
 > - Fine-tuned models show performance comparable to their base models.   
@@ -112,3 +113,28 @@ A 1k-token prompt now answers in 0.65 s instead of 1.82 s.
 > - Decoding and prefill: `flm bench qwen3.5:4b -c 32768`, mean of 3 runs.
 > - Images: one photo cropped to 16:9 and scaled to each resolution (JPEG), the prompt “Describe this image.”, `flm serve -r 0` (no pre-resize), prefix cache off; streamed time to the first token, median of 5 runs after a warm-up.
 > - The answers do not change beyond quantization noise: top-100 KL divergence against v1.0.14 over 35 prompts (text, multi-turn chat, images), mean 0.018; the bf16 running sums alone add mean 0.0016 against the build before them.
+
+---
+
+### 🚀 DFlash 2 draft: `qwen3.5-dflash2:4b` against `qwen3.5:4b` (TPS, greedy, decode)
+
+Same machine as Test System 2, FLM v1.0.15, NPU power mode Performance. `qwen3.5-dflash2:4b` is Qwen3.5-4B decoded with the [DFlash 2 draft](https://huggingface.co/vllm/Qwen3.5-4B-DFlash2): the draft proposes 7 tokens per step and the NPU checks them in one 8-row pass (about 4 tokens per step on average here). Decoding speed is **prompt-dependent**: predictable text gains the most.
+
+| **Group** | **Prompts** | **`qwen3.5:4b`** | **`qwen3.5-dflash2:4b`** | **Speed-up** |
+|-----------|------------:|-----------------:|-------------------------:|-------------:|
+| Math | 16 | 20.2 | 51.1 | 2.53× |
+| Tool calls | 8 | 20.2 | 42.8 | 2.12× |
+| Reasoning (thinking on) | 6 | 20.2 | 36.9 | 1.83× |
+| Code | 16 | 20.2 | 32.9 | 1.63× |
+| Chat | 14 | 20.2 | 24.1 | 1.19× |
+| Long documents | 7 | 19.0 | 21.8 | 1.14× |
+| Long code | 3 | 19.1 | 21.1 | 1.10× |
+| Translation | 10 | 20.2 | 21.1 | 1.04× |
+| Chinese / Japanese / Korean | 10 | 20.2 | 19.8 | 0.98× |
+| Creative writing | 14 | 20.2 | 19.6 | 0.97× |
+| **All 104 (total tokens / total time)** | **104** | **20.1** | **27.6** | **1.37×** |
+
+> - Up to 256 new tokens per prompt, `temperature 0`, `top_k 1`, no penalties; both tags in the same run.
+> - When a reply turns out to be unpredictable (fewer than 2 tokens per step after 8 steps), the tag decodes it one token at a time, which keeps open writing and CJK text within about 3% of `qwen3.5:4b`.
+> - The prompts here are short (up to 3k tokens). A step costs more as the context grows, so the gain shrinks with it and the 2-token bar rises (2.7 at 8k tokens of context): from 8k to 16k expect about 0.93× to 1.2×. Past about 16k tokens of context the tag decodes one token at a time, at the speed of `qwen3.5:4b`.
+> - The answers do not change beyond near-ties: top-100 KL divergence of the checked rows against one-token decoding, mean 0.0016. With `FLM_DISABLE_SPECULATION=1` the output is bit for bit that of `qwen3.5:4b`.
