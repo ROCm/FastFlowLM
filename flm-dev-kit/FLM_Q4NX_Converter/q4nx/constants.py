@@ -43,6 +43,7 @@ class ModelArch(IntEnum):
     MINICPM_V_1B_BF16 = auto()
     QWEN4_A3B = auto()
     LFM3_DSPARK = auto()
+    GEMMA4_MTP = auto()
 
 
 ModelArchNames: dict[ModelArch, list[str]] = {
@@ -102,6 +103,8 @@ ModelArchNames: dict[ModelArch, list[str]] = {
     # Qwen4-35B-A3B reports general.architecture = "qwen4exp"; its mmproj ("clip", no basename) is
     # matched by general.name. No bare "qwen4" alias: -f matching is by prefix.
     ModelArch.QWEN4_A3B: ["qwen4exp", "qwen4-35b-a3b", "qwen4_35b_a3b"],
+    # Read from the HF safetensors by convert_gemma4_mtp.py, never detected from a GGUF.
+    ModelArch.GEMMA4_MTP: [],
 }
 
 ModelArchConfigs: dict[ModelArch, str] = {
@@ -140,4 +143,5 @@ ModelArchConfigs: dict[ModelArch, str] = {
     ModelArch.LFM3_DSPARK: "lfm3_dspark.json",
     ModelArch.MINICPM5_MOE: "minicpm5_moe.json",
     ModelArch.QWEN4_A3B: "qwen4_a3b.json",
+    ModelArch.GEMMA4_MTP: "gemma4_mtp.json",
 }
