@@ -84,6 +84,11 @@ int main(int argc, char** argv) {
     decode_trace = nullptr;
     inkling2_verify8 V(&mgr, argv[5], F);
     V.sync_full = !getenv("V8_FAST");
+    if (const char* hs = getenv("INKLING2_V8_HOST")) {   // c,r: the host expert share
+        int c, r;
+        if (std::sscanf(hs, "%d,%d", &c, &r) == 2) V.set_host_share(c, r);
+        printf("host share c %d r %d\n", V.host_c, V.host_r);
+    }
     V.begin(row_ids);
     printf("rows:");
     for (int t = 0; t < 8; t++) printf(" %d", row_ids[t]);
