@@ -20,23 +20,25 @@ def real_catalog() -> dict[str, dict]:
     return changes.load_catalog((changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8"))
 
 
-# PR_CHAT entries whose catalog entry has not reached main yet. A model's pull
-# request cannot carry its PR_CHAT line (npu_test/ is in devkit_swap.py's
-# SWAP_CI_PATHS, so a verified swap cannot come with it), so the line lands first.
-# Drop the family here once its entry is in src/model_list.json; it is harmless
-# to leave, since the entry then satisfies the check on its own.
-PR_CHAT_AHEAD_OF_CATALOG = {"inkling-2", "inkling-2-dflash2", "minicpm-v-4.7-bf16", "qwen3.5-dflash2"}
+# PR_CHAT entries that landed before their family's catalog entry, back when
+# every family needed one (a model's pull request cannot carry the line:
+# npu_test/ is in devkit_swap.py's SWAP_CI_PATHS). A new family needs no line
+# now; drop a family here once its entry is in src/model_list.json.
+PR_CHAT_AHEAD_OF_CATALOG = {"minicpm-v-4.7-bf16", "qwen3.5-dflash2"}
 
 
 class Tables(unittest.TestCase):
-    def test_pr_chat_names_every_chat_family(self):
-        """A family missing from PR_CHAT gets its smallest model on every pull
-        request, however large: name it, with None to leave it to the changes
-        that touch it."""
+    def test_pr_chat_names_only_catalog_chat_families(self):
+        """A new family needs no PR_CHAT line, so its pull request need not
+        edit npu_test/ (SWAP_CI_PATHS) and can carry its swap: missing, it
+        gets its smallest model on every pull request (plan.py). If that
+        model is too large to load on every pull request, set the family to
+        None afterwards, in a CI-only pull request (no swap). A line must
+        still name an NPU chat family of the catalog."""
         cat = real_catalog()
         npu = {changes.family_of(e) for mid, e in cat.items() if not changes.runs_on_gpu(mid, e)}
-        self.assertEqual(npu - NON_CHAT_FAMILIES - set(PR_CHAT), set())
         self.assertEqual(set(PR_CHAT) - npu - PR_CHAT_AHEAD_OF_CATALOG, set())
+        self.assertEqual(set(PR_CHAT) & NON_CHAT_FAMILIES, set())
 
     def test_pr_chat_models_are_npu_models_of_their_family(self):
         cat = real_catalog()
@@ -70,6 +72,17 @@ class Required(unittest.TestCase):
         self.assertEqual(plan().chat(), ["big:8b", "qwen3:0.6b"])
         self.assertEqual(p.suite("decision"), ["d3:lite", "d3:huge"])
         self.assertEqual(p.missing(["chat", "decision"])[-1], "big:120b")
+
+    def test_a_family_missing_from_pr_chat_is_never_untested(self):
+        """What lets a new family land without a PR_CHAT line: its smallest
+        model runs on every pull request, even one whose change information
+        names no family (every engine restaged, or the changed files unknown),
+        so a swap of its engine is always tested."""
+        self.assertIn("big:8b", plan().chat())
+        self.assertIn("big:8b", plan(families=[], required=[]).chat())
+        # Its own pull request runs every model it adds besides.
+        p = plan(families=["big"], required=["big:120b", "big:8b"])
+        self.assertEqual(sorted(p.chat()), ["big:120b", "big:8b", "qwen3:0.6b"])
 
     def test_every_tier_tests_a_new_model(self):
         for tier in ("install", "pr", "full"):
