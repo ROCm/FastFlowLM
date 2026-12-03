@@ -20,6 +20,10 @@
 #include "sha1.hpp"
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace download_utils {
@@ -134,7 +138,15 @@ FILE* open_part_file(const std::filesystem::path& path, bool append) {
 #ifdef _WIN32
     return _wfopen(path.c_str(), append ? L"ab" : L"wb");
 #else
-    return fopen(path.c_str(), append ? "ab" : "wb");
+    // Create with an explicit 0644 rather than fopen's implicit 0666, so a
+    // permissive umask never leaves downloaded model files world-writable.
+    const int fd = ::open(path.c_str(),
+                          O_WRONLY | O_CREAT | O_CLOEXEC | (append ? O_APPEND : O_TRUNC),
+                          S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
+    if (fd < 0) return nullptr;
+    FILE* fp = fdopen(fd, append ? "ab" : "wb");
+    if (!fp) ::close(fd);
+    return fp;
 #endif
 }
 
@@ -377,7 +389,7 @@ bool download_file(const std::string& url, const std::string& local_path, bool i
     std::filesystem::path path(local_path);
     std::filesystem::create_directories(path.parent_path());
 
-    FILE* fp = fopen(local_path.c_str(), "wb");
+    FILE* fp = open_part_file(path, false);
     if (!fp) {
         std::cerr << "Failed to open file for writing: " << local_path << std::endl;
         curl_easy_cleanup(curl);
