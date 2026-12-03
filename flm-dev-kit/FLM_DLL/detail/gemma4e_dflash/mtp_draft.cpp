@@ -226,6 +226,26 @@ private:
 // Device-derived 65536-entry BF16 GELU LUT with underflow / signed-zero NPU fallback.
 class cached_gelu {
 public:
+    void warmup(npu_ops& ops, buffer<bf16>& x, buffer<bf16>& aux, buffer<bf16>& y) {
+        if (!table_.empty())
+            return;
+        // Populate a temporary vector so an NPU failure mid-loop never leaves a partial table.
+        std::vector<bf16> table(65536);
+        for (uint32_t base = 0; base < 65536; base += 4096) {
+            for (uint32_t i = 0; i < 4096; ++i) {
+                const uint16_t bits = static_cast<uint16_t>(base + i);
+                x[i] = (bits & 0x7fff) <= 0x4180 ? std::bit_cast<bf16>(bits) : bf16(0.f);
+                aux[i] = bf16(1.f);
+            }
+            x.sync_to_device();
+            aux.sync_to_device();
+            ops.run(mtp_op::gelu_mul, 4096, 4096, x, aux, y);
+            y.sync_from_device();
+            std::copy_n(y.data(), 4096, table.data() + base);
+        }
+        table_ = std::move(table);
+    }
+
     bool run(std::span<const bf16> gate, std::span<const bf16> up, std::vector<bf16>& output, npu_ops& ops,
              buffer<bf16>& x, buffer<bf16>& aux, buffer<bf16>& y) {
         for (size_t i = 0; i < gate.size(); ++i) {
@@ -234,23 +254,7 @@ public:
             if (a > 0x4180 || b > 0x4780 || (a < 0x80 && a != 0) || !normal_operand(b))
                 return false;
         }
-        if (table_.empty()) {
-            // Populate a temporary vector so an NPU failure mid-loop never leaves a partial table.
-            std::vector<bf16> table(65536);
-            for (uint32_t base = 0; base < 65536; base += 4096) {
-                for (uint32_t i = 0; i < 4096; ++i) {
-                    const uint16_t bits = static_cast<uint16_t>(base + i);
-                    x[i] = (bits & 0x7fff) <= 0x4180 ? std::bit_cast<bf16>(bits) : bf16(0.f);
-                    aux[i] = bf16(1.f);
-                }
-                x.sync_to_device();
-                aux.sync_to_device();
-                ops.run(mtp_op::gelu_mul, 4096, 4096, x, aux, y);
-                y.sync_from_device();
-                std::copy_n(y.data(), 4096, table.data() + base);
-            }
-            table_ = std::move(table);
-        }
+        warmup(ops, x, aux, y);
 
         output.resize(gate.size());
         std::vector<size_t> fallback;
@@ -505,6 +509,9 @@ struct mtp_draft::Impl {
                 cluster_head[uint64_t(row / 32) * 8192 + col * 32 + row % 32] =
                     table[uint64_t(id) * kAssistantHidden + col];
         }
+
+        // Pre-build the 65536-entry device GELU LUT at load so Cycle 1 latency is not skewed.
+        gelu.warmup(ops, a, b, c);
     }
 
     std::vector<bf16> run_op(mtp_op op, std::span<const bf16> input, std::span<const bf16> aux, uint32_t dim = 0) {
