@@ -530,11 +530,17 @@ buffer<bf16> gemma4e_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* pa
         gemma4e_multi_modal_payload_t* multi_modal_payload_ptr = (gemma4e_multi_modal_payload_t*)payload;
 
         if(is_audio && multi_modal_payload_ptr->audio_payload.num_audios > 0){
+            std::lock_guard<std::mutex> g(this->enc_mu);
+            this->load_audio_weights();
             audio_embedding = this->gemma4e_audio_encoder->encode(&multi_modal_payload_ptr->audio_payload);
+            this->audio_used = std::chrono::steady_clock::now();
             PROF_TICK("audio.encode");
         }
         if(is_vlm && multi_modal_payload_ptr->image_payload.num_images > 0){
+            std::lock_guard<std::mutex> g(this->enc_mu);
+            this->load_vision_weights();
             image_embedding = this->gemma4e_image_encoder->encode(&multi_modal_payload_ptr->image_payload);
+            this->vision_used = std::chrono::steady_clock::now();
             PROF_TICK("vision.encode");
         }
 
@@ -845,30 +851,53 @@ void gemma4e_npu::Impl::load_weights(Q4NX& q4nx){
     header_print("info", "Finished clearing context after loading weights");
     )
 
-    // read qkv weights
-    if(is_vlm){
-        DEBUG_BLOCK(1,
-        std::cout << "[DBG] gemma4e_npu::Impl::load_weights: entering VLM branch, path="
-                  << config.get<std::string>("vision_model_weight", "") << std::endl;
-        )
-        {
-            SafeTensors vision_weights(config.get<std::string>("vision_model_weight", ""));
-            DEBUG_BLOCK(1,
-            std::cout << "[DBG] gemma4e_npu::Impl::load_weights: SafeTensors constructed" << std::endl;
-            )
-            this->gemma4e_image_encoder->init_weights(vision_weights);
-            DEBUG_BLOCK(1,
-            std::cout << "[DBG] gemma4e_npu::Impl::load_weights: init_weights returned" << std::endl;
-            )
+    // the encoders' weights on first use (load_vision_weights / load_audio_weights)
+    if (std::getenv("GEMMA4E_EAGER_ENCODERS")) {
+        std::lock_guard<std::mutex> g(this->enc_mu);
+        if (is_vlm) this->load_vision_weights();
+        if (is_audio) this->load_audio_weights();
+    } else if ((is_vlm || is_audio) && !this->enc_reaper.joinable()) {
+        this->enc_reaper = std::jthread([this](std::stop_token st) { this->reap_encoders(st); });
+    }
+}
+
+// every 10 s, drop an encoder's weights that went unused for GEMMA4E_ENCODER_IDLE_S (default 60) seconds
+void gemma4e_npu::Impl::reap_encoders(std::stop_token st){
+    const char* e = std::getenv("GEMMA4E_ENCODER_IDLE_S");
+    const auto idle = std::chrono::seconds(e ? std::max(1, std::atoi(e)) : 60);
+    std::unique_lock<std::mutex> lk(this->enc_mu);
+    while (!st.stop_requested()){
+        this->enc_cv.wait_for(lk, st, std::chrono::seconds(10), [] { return false; });
+        const auto now = std::chrono::steady_clock::now();
+        if (this->vision_loaded && now - this->vision_used > idle){
+            this->gemma4e_image_encoder->release_weights();
+            this->vision_loaded = false;
+            header_print("FLM", "Vision weights unloaded (unused for " << idle.count() << " s)");
         }
-        DEBUG_BLOCK(1,
-        std::cout << "[DBG] gemma4e_npu::Impl::load_weights: SafeTensors out of scope" << std::endl;
-        )
+        if (this->audio_loaded && now - this->audio_used > idle){
+            this->gemma4e_audio_encoder->release_weights();
+            this->audio_loaded = false;
+            header_print("FLM", "Audio weights unloaded (unused for " << idle.count() << " s)");
+        }
     }
-    if(is_audio){
-        SafeTensors audio_weights(config.get<std::string>("audio_model_weight", ""));
-        this->gemma4e_audio_encoder->init_weights(audio_weights);
-    }
+}
+
+void gemma4e_npu::Impl::load_vision_weights(){
+    if (this->vision_loaded) return;
+    SafeTensors vision_weights(config.get<std::string>("vision_model_weight", ""));
+    this->gemma4e_image_encoder->init_weights(vision_weights);
+    this->vision_loaded = true;
+    this->vision_used = std::chrono::steady_clock::now();
+    header_print("FLM", "Vision weights loaded");
+}
+
+void gemma4e_npu::Impl::load_audio_weights(){
+    if (this->audio_loaded) return;
+    SafeTensors audio_weights(config.get<std::string>("audio_model_weight", ""));
+    this->gemma4e_audio_encoder->init_weights(audio_weights);
+    this->audio_loaded = true;
+    this->audio_used = std::chrono::steady_clock::now();
+    header_print("FLM", "Audio weights loaded");
 }
 
 int gemma4e_npu::Impl::checkpoint(){

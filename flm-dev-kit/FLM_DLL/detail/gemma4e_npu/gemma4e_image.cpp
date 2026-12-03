@@ -1965,3 +1965,23 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
     PROF_TICK("vis.pool_and_project");
     return final_res;
 }
+
+// drop the weights init_weights loaded (their BOs), sizes kept for the next init_weights
+void Gemma4e_ImageEncoder::release_weights(){
+    this->patch_embedder_position_embedding_table = buffer<bf16>();
+    this->patch_embd_weight = buffer<bf16>();
+    this->vision_to_language_input_projection_weight = buffer<bf16>();
+    for (auto& b : this->q_proj_weight) b = buffer<bf16>();
+    for (auto& b : this->k_proj_weight) b = buffer<bf16>();
+    for (auto& b : this->v_proj_weight) b = buffer<bf16>();
+    for (auto& b : this->o_proj_weight) b = buffer<bf16>();
+    for (auto& b : this->gate_proj_weight) b = buffer<bf16>();
+    for (auto& b : this->up_proj_weight) b = buffer<bf16>();
+    for (auto& b : this->down_proj_weight) b = buffer<bf16>();
+    for (auto& b : this->q_norm_weight) b = buffer<bf16>();
+    for (auto& b : this->k_norm_weight) b = buffer<bf16>();
+    for (auto& b : this->post_o_norm_weight) b = buffer<bf16>();
+    for (auto& b : this->post_ffn_norm_weight) b = buffer<bf16>();
+    for (auto& b : this->layer_norm_1_weight) b = buffer<bf16>();
+    for (auto& b : this->layer_norm_2_weight) b = buffer<bf16>();
+}
