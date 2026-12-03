@@ -53,7 +53,9 @@ kernels under `flm-dev-kit/FLM_Xclbin/`) with its `engines.json` and `kernel_ass
 entries, its `src/model_list.json` entry, the engine's line in `FLM_ENGINE_LINK_LIBS`
 (`src/CMakeLists.txt`) and the engine table in `.github/script/ci/changes.py`, but nothing under
 `src/lib/` or `src/xclbins/` and no change to the NPU test harness (`.github/script/npu_test/`,
-which goes in a pull request of its own: a swap cannot come with it). CI builds the
+which goes in a pull request of its own: a swap cannot come with it; a new family needs no entry
+there, except one that reasons even when asked not to, whose `ALWAYS_THINKS_FAMILIES` line in
+`plan.py` lands first). CI builds the
 engine for both NPU backends and the kernels, stages them into the product builds (which then
 link the new engine), tests the model, and says "Dev-kit swap pending"; fetch and push as above.
 The walkthrough: "Adding a model" in [flm-dev-kit/AGENTS.md](flm-dev-kit/AGENTS.md).
