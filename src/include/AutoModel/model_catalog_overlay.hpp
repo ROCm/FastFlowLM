@@ -22,6 +22,21 @@ inline constexpr const char* kGenerationModelKind = "generation";
 inline constexpr const char* kEmbeddingModelKind = "embedding";
 
 /// \brief Read a model's kind; catalogs without it describe generation models.
+/// \brief The context length to load a model with: the requested one (-1: the model's default), capped by
+///        the catalog entry's optional max_context_length (for a model whose weights leave no memory for a
+///        larger KV cache on the machines it targets).
+inline int capped_context_length(const nlohmann::json& info, int requested) {
+    const int cap = info.value("max_context_length", 0);
+    if (cap <= 0) return requested;
+    return requested == -1 ? std::min(cap, info.value("default_context_length", cap)) : std::min(requested, cap);
+}
+
+/// \brief Prefix cache slots for a model: --prefix-slots when given (>= 0), else the catalog entry's optional
+///        prefix_slots (0 turns the cache off for a model whose snapshots would not fit in memory), else -1.
+inline int model_prefix_slots(const nlohmann::json& info, int requested) {
+    return requested >= 0 ? requested : info.value("prefix_slots", requested);
+}
+
 inline std::string model_kind(const nlohmann::json& info) {
     return info.value("model_kind", kGenerationModelKind);
 }

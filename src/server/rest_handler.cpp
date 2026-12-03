@@ -7,6 +7,7 @@
  *  \version 0.9.24
  */
 #include "rest_handler.hpp"
+#include "AutoModel/model_catalog_overlay.hpp"
 #include "error_model.hpp"
 #include "http_guard.hpp"
 #include "openai_generation_params.hpp"
@@ -690,9 +691,10 @@ bool RestHandler::ensure_model_loaded(const std::string& model_tag,
         auto engine = flm::frontend::FrontendRegistry::instance().create(plan.family, device, plan.info.value("frontend_provider", ""));
         engine->set_server_mode(true);
         engine->configure_parameter("img_pre_resize", img_pre_resize);
-        engine->set_prefix_limits(prefix_cache_mb, prefix_slots, prefix_min_gain);
+        engine->set_prefix_limits(prefix_cache_mb, flm::catalog::model_prefix_slots(plan.info, prefix_slots), prefix_min_gain);
         const auto load_started = std::chrono::steady_clock::now();
-        engine->load_model(path, plan.info, ctx_length, preemption, plan.selection.backend);
+        engine->load_model(path, plan.info, flm::catalog::capped_context_length(plan.info, ctx_length), preemption,
+                           plan.selection.backend);
         engine->save_request_settings();
         report_load_time(load_started);
         prefill_chunk_len = chunk;

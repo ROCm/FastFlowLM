@@ -7,6 +7,7 @@
 *  \version 0.9.21
 */
 #include "runner.hpp"
+#include "AutoModel/model_catalog_overlay.hpp"
 #include "model_loader.hpp"
 #include "harmony_filter.hpp"
 #include "inkling_filter.hpp"
@@ -73,7 +74,9 @@ Runner::Runner(model_list& supported_models, ModelDownloader& downloader, progra
     this->auto_chat_engine->configure_parameter("img_pre_resize", this->img_pre_resize);
     try {
         const auto load_started = std::chrono::steady_clock::now();
-        this->auto_chat_engine->load_model(this->supported_models.get_load_path(new_tag), model_info, this->ctx_length, this->preemption, this->backend);
+        this->auto_chat_engine->load_model(this->supported_models.get_load_path(new_tag), model_info,
+                                            flm::catalog::capped_context_length(model_info, this->ctx_length), this->preemption,
+                                            this->backend);
         report_load_time(load_started);
     }
     catch (const std::exception& e) {
@@ -461,7 +464,9 @@ void Runner::cmd_load(std::vector<std::string>& input_list) {
             auto [new_tag, model_info] = this->supported_models.get_model_info(this->tag);
             this->auto_chat_engine->configure_parameter("img_pre_resize", this->img_pre_resize);
             const auto load_started = std::chrono::steady_clock::now();
-            this->auto_chat_engine->load_model(this->supported_models.get_load_path(new_tag), model_info, this->ctx_length, this->preemption, this->backend);
+            this->auto_chat_engine->load_model(this->supported_models.get_load_path(new_tag), model_info,
+                                            flm::catalog::capped_context_length(model_info, this->ctx_length), this->preemption,
+                                            this->backend);
             report_load_time(load_started);
         }
         catch (const std::exception& e) {
