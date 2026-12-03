@@ -717,6 +717,21 @@ RTP_LM8_FINAL_SCALE_5_5 61440
 RTP_LM8_FINAL_SCALE_5_6 61440
 RTP_LM8_FINAL_SCALE_5_7 61440
 
+[xclbins-Gemma4_mtp_assistant/mtp_projection_rtp_addresses.txt]
+RTP_mtp_projection_2_0 4128
+RTP_mtp_projection_2_1 4128
+RTP_mtp_projection_2_2 4128
+RTP_mtp_projection_2_3 4128
+
+[xclbins-Gemma4_mtp_assistant_attention/mtp_attention_rtp_addresses.txt]
+RTP_mtp_attention_2_0 4128
+RTP_mtp_attention_2_1 4128
+RTP_mtp_attention_2_2 4128
+RTP_mtp_attention_2_3 4128
+
+[xclbins-Gemma4_mtp_assistant_ops/mtp_ops_rtp_addresses.txt]
+RTP_mtp_ops_2_0 4128
+
 [xclbins-Gemma4_verify_decoding_GEMMA4_E4B/fused8_rtp_addresses.txt]
 RTP_PROJ_IS_SWA_BUFFER_2_0 53248
 RTP_PROJ_IS_SWA_BUFFER_2_1 53248

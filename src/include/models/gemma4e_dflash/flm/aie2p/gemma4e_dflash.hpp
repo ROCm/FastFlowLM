@@ -168,6 +168,8 @@ public:
 
     /// \brief load the draft package (draft_dir/config.json + its draft_weight file); false = speculation stays off
     bool load_draft(const std::string& draft_dir);
+    /// \brief load the Gemma4 MTP assistant package (assistant_dir/config.json + mtp_weight.q4nx); false = speculation stays off
+    bool load_mtp_assistant(const std::string& assistant_dir);
     /// \brief true when the draft is loaded and FLM_DFLASH != 0 and no decline condition holds right now
     bool draft_ready() const;
     /// \brief token ids that end a generation (a verify batch is cut one past the first one inside the accepted prefix)
