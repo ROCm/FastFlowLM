@@ -159,11 +159,13 @@ private:
     }
 
     std::string _offset_time_stamp(std::string& time_stamp, float offset){
-        float time;
-        sscanf(time_stamp.c_str(), "<|%f|>", &time);
+        float time = 0.0f;
+        if (sscanf(time_stamp.c_str(), "<|%f|>", &time) != 1) {
+            return time_stamp;
+        }
         time += offset;
         char buffer[128];
-        sprintf(buffer, "<|%.2f|>", time);
+        snprintf(buffer, sizeof(buffer), "<|%.2f|>", time);
         return std::string(buffer);
     }
 public:
