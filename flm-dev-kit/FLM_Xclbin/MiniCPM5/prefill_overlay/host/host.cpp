@@ -13,12 +13,13 @@
 //      are bit for bit against the overlay's own 2048-row run, and both are scored against
 //      fp64 beside plain dispatch + host GLU (the engine's fallback).
 //   2. switches dq <-> attn in both directions (dq at reduced m and GLU next to a switch):
-//      dq bit for bit as above, attention against the CPU reference and its first run
+//      dq bit for bit as above, attention (--attn-l rows, causal, as many keys) against
+//      the CPU reference (cos >= 0.999) and its first run
 //   3. soak: --soak dispatches per shape, row counts and shapes in random order, each
 //      bit for bit against its first run
 //   4. speed: overlay vs standalone per shape
 //
-//   run.exe [--iters N] [--soak N]
+//   run.exe [--iters N] [--soak N] [--attn-l L]
 
 #include <bits/stdc++.h>
 #include <boost/program_options.hpp>
@@ -170,12 +171,14 @@ static size_t rows_written(const bf16* y, uint32_t from, uint32_t to, uint32_t w
 int main(int argc, char** argv) {
     po::options_description desc("Allowed options");
     desc.add_options()("iters,i", po::value<int>()->default_value(20), "timing iterations")
-        ("soak", po::value<int>()->default_value(400), "soak dispatches per shape");
+        ("soak", po::value<int>()->default_value(400), "soak dispatches per shape")
+        ("attn-l", po::value<int>()->default_value(512), "attention query rows = keys (multiple of 128)");
     po::variables_map vm;
     po::store(po::parse_command_line(argc, argv, desc), vm);
     po::notify(vm);
     const int ITERS = vm["iters"].as<int>();
     const int SOAK = vm["soak"].as<int>();
+    const int AL = vm["attn-l"].as<int>();
 
     xrt::device device(0);
     npu_xclbin_manager mgr(device_npu2, &device, false);
@@ -201,7 +204,8 @@ int main(int argc, char** argv) {
     // x is [LMAX][Din] for every shape: the first LMAX * Din values of x_host
 
     // ---- attention data (32 q / 4 kv heads, dh 128, decode KV layout) ------------------
-    const int AL = 512, MAX_L = 1024, HEADS = 32, KV_HEADS = 4, DH = 128, PER_COL = 2;
+    if (AL % 128 != 0 || AL <= 0) { std::cout << "--attn-l must be a positive multiple of 128" << std::endl; return 1; }
+    const int MAX_L = std::max(1024, AL), HEADS = 32, KV_HEADS = 4, DH = 128, PER_COL = 2;
     const int DQ = HEADS * DH, DK = KV_HEADS * DH;
     const int KV_CACHE_SIZE = MAX_L * 2 * DK;
     buffer<bf16> q_host((size_t)AL * DQ), k_host((size_t)AL * DK), v_host((size_t)AL * DK);
@@ -295,7 +299,7 @@ int main(int argc, char** argv) {
     };
     auto make_attn = [&](int from) {
         auto app = std::make_unique<npu_app>(ovl_mgr->create_app());
-        overlay::gen_attn_run(app->seq(), from, 0, AL, MAX_L, 512, 16, DH, HEADS, KV_HEADS, PER_COL, KV_CACHE_SIZE);
+        overlay::gen_attn_run(app->seq(), from, 0, AL, MAX_L, MAX_L, 16, DH, HEADS, KV_HEADS, PER_COL, KV_CACHE_SIZE);
         return app;
     };
     // run a dq app; bit for bit against the standalone on `rows` rows, nothing past `covered` written
@@ -327,7 +331,7 @@ int main(int argc, char** argv) {
         error_metrics m = get_error_metrics(g, c);
         if (attn_first.empty()) attn_first.assign(o_o.data(), o_o.data() + g.size());
         const size_t diff = rows_differing(o_o.data(), attn_first.data(), AL, DQ);
-        const bool ok = st == ERT_CMD_STATE_COMPLETED && m.CosineSimilarity > 0.998f && diff == 0;
+        const bool ok = st == ERT_CMD_STATE_COMPLETED && m.CosineSimilarity >= 0.999f && diff == 0;
         std::cout << "[check] " << std::left << std::setw(44) << label << " cos vs CPU " << std::setprecision(6)
                   << m.CosineSimilarity << ", rows != first run " << diff << (ok ? "  OK" : "  FAIL") << std::endl;
         return ok;

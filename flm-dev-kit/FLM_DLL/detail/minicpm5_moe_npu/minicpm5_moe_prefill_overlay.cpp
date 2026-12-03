@@ -39,7 +39,7 @@ constexpr uint32_t DQ_ACT_GLU = 3;                     // y = silu(gate) * up of
 constexpr int RTP_AT_L_BEGIN = 8, RTP_AT_L_CHUNKS = 9, RTP_AT_WINDOW = 10;
 constexpr uint32_t OP_LOCK_REG = 0x1F000 + 16 * 15;    // core lock 15 value register
 constexpr uint32_t DMA_CTRL_RESET = 0x2;               // bit 1 of a DMA channel control register
-constexpr int ROWS = 4, ATTN_COLS = 4, DQ_COLS = 8;
+constexpr int ROWS = 4, ATTN_COLS = 8, DQ_COLS = 8;
 constexpr int ATTN_ROWS_PER_ROUND = 128;               // q rows of one attention round (lc 16 x 8)
 
 void write_reg(npu_sequence* seq, uint32_t row, uint32_t col, uint32_t offset, uint32_t value) {
@@ -225,18 +225,19 @@ void glu_gather_dma(npu_sequence* seq, npu_tiles tile, npu_bd_id bd, size_t up, 
 
 /// \brief one attention run: buffers arg 0 = o, 1 = q, 2 = the layer's KV cache
 ///        ([K col0][K col1][V col0][V col1], MAX_L x 2 heads x DH each).
-///        gen_seq_1_4 of FLM_Xclbin/Hy_mem_30BA3B/attention_prefill with the
-///        overlay's switch + RTP blocks in front.
+///        gen_seq_1_4 of FLM_Xclbin/Hy_mem_30BA3B/attention_prefill on all 8
+///        columns (4 CUs), with the overlay's switch + RTP blocks in front.
 void gen_attn_seq(npu_sequence* seq, int from, uint32_t L_begin, uint32_t L_wanted, int MAX_L, int DH, int Heads,
                   int KV_Heads, int heads_per_col) {
-    npu_tiles IT[2][2] = {{IT0, IT1}, {IT2, IT3}};
+    // 4 CUs of 2 columns; CUs 2h, 2h + 1 (columns 4h .. 4h + 3) share the K / V stream of shim 4h + 3
+    npu_tiles IT[4][2] = {{IT0, IT1}, {IT2, IT3}, {IT4, IT5}, {IT6, IT7}};
     const int lc = 16;
-    const int num_cu = 2;
+    const int num_cu = 4;
     const int q_per_kv = Heads / KV_Heads;
     const int Q_chunks = L_wanted / (lc * 8);
     const int window = MAX_L;                       // plain causal
     const size_t KV_CACHE_SIZE = (size_t)MAX_L * 2 * KV_Heads * DH;
-    assert(L_wanted % (lc * 8) == 0 && q_per_kv % num_cu == 0);
+    assert(L_wanted % (lc * 8) == 0 && Heads % num_cu == 0 && q_per_kv % 2 == 0);
 
     seq->clear_cmds();
     const bool switched = from != minicpm5_moe_prefill_overlay::OP_ATTN;
@@ -269,17 +270,20 @@ void gen_attn_seq(npu_sequence* seq, int from, uint32_t L_begin, uint32_t L_want
                     {0, 0, 0, (uint32_t)(q_offset + (size_t)lc * 4 * DH * Heads)}, {1, 1, (uint32_t)lc * 4, (uint32_t)DH},
                     {0, 0, (uint32_t)DH * Heads, 1}, -1, 0, false);
             }
-            // both CUs' q heads share this KV head (GQA); its column block and half of the row
-            const int kv_head = head * num_cu / q_per_kv;
-            const size_t k_offset = (size_t)(kv_head / heads_per_col) * MAX_L * DH * heads_per_col
-                                    + (size_t)(kv_head % heads_per_col) * DH + (size_t)kv_begin * DH * heads_per_col;
-            const size_t v_offset = k_offset + KV_CACHE_SIZE / 2;
+            // per half of the array, both CUs' q heads share one KV head (GQA): its column
+            // block and half of the row, from shim 4h + 3
             const std::vector<uint32_t> kv_size = {1, (uint32_t)kv_length / 128, 128, (uint32_t)DH};
             const std::vector<uint32_t> kv_stride = {0, (uint32_t)(128 * DH * heads_per_col), (uint32_t)(DH * heads_per_col), 1};
-            seq->npu_dma_memcpy_nd(2, 2, MM2S, IT[1][1], (npu_bd_id)(bd_offset + 3), it_channel_0,
-                {0, 0, 0, (uint32_t)k_offset}, kv_size, kv_stride, -1, 0, false);
-            seq->npu_dma_memcpy_nd(2, 2, MM2S, IT[1][1], (npu_bd_id)(bd_offset + 4), it_channel_1,
-                {0, 0, 0, (uint32_t)v_offset}, kv_size, kv_stride, -1, 0, false);
+            for (int half = 0; half < num_cu / 2; half++) {
+                const int kv_head = (head * num_cu + 2 * half) / q_per_kv;
+                const size_t k_offset = (size_t)(kv_head / heads_per_col) * MAX_L * DH * heads_per_col
+                                        + (size_t)(kv_head % heads_per_col) * DH + (size_t)kv_begin * DH * heads_per_col;
+                const size_t v_offset = k_offset + KV_CACHE_SIZE / 2;
+                seq->npu_dma_memcpy_nd(2, 2, MM2S, IT[2 * half + 1][1], (npu_bd_id)(bd_offset + 3), it_channel_0,
+                    {0, 0, 0, (uint32_t)k_offset}, kv_size, kv_stride, -1, 0, false);
+                seq->npu_dma_memcpy_nd(2, 2, MM2S, IT[2 * half + 1][1], (npu_bd_id)(bd_offset + 4), it_channel_1,
+                    {0, 0, 0, (uint32_t)v_offset}, kv_size, kv_stride, -1, 0, false);
+            }
             if (round > 0) {
                 for (int cu = 0; cu < num_cu; cu++)
                     for (int col = 0; col < 2; col++) seq->npu_dma_wait(IT[cu][col], S2MM, it_channel_0);

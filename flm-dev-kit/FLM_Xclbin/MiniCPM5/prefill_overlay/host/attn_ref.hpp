@@ -77,10 +77,11 @@ inline void attn_cpu_ref(
     for (size_t i = 0; i < kf.size(); i++) kf[i] = (float)k.data()[i];
     for (size_t i = 0; i < vf.size(); i++) vf[i] = (float)v.data()[i];
 
-    std::vector<float> scores;
-    std::vector<float> acc(dh);
-
+    // rows are independent (8K keys take minutes on one thread)
+    #pragma omp parallel for schedule(dynamic, 16)
     for (int r = 0; r < L_q; r++) {
+        std::vector<float> scores;
+        std::vector<float> acc(dh);
         const int q_pos = L_begin + r;
         // causal upper bound, sliding window lower bound (both inclusive)
         const int k_hi = q_pos;

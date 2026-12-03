@@ -22,7 +22,7 @@ STACK = 4096          # bytes; attention used 3 KB, dequant_mm 2 KB
 CT_DQ_E = dict(x0=0, x1=4096, y_acc=8192, qw0=40960, qw1=45696, y0=50432, y1=50944, ws=51456)
 # dequant_mm odd core (rows 3, 5): w slice 1 and the converted x chunks of both cores
 CT_DQ_O = dict(x0=0, x1=4096, y_acc=8192, ws=40960, xce=50176, xco=54784, y0=59392, y1=59904)
-# attention (every core of columns 0..3)
+# attention (every core)
 CT_AT = dict(q=0, s=8192, y=12288, m=20480, in0=28672, o0=32768, in1=45056, o1=49152)
 CT_ARENA_BYTES = 60672
 

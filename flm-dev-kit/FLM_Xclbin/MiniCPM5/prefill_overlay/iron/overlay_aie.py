@@ -8,7 +8,8 @@
                    the xclbin that runs.
     variant dq   : base + dequant_mm_bfp16_rtm2_glu_512x512x512's locks, chains
                    and routes (q4_k weights in the relaid order, see kernel/dq/q4_core.h)
-    variant attn : base + the Hy-Memory overlay's attention locks, chains and routes
+    variant attn : base + the Hy-Memory overlay's attention locks, chains and routes,
+                   repeated on columns 4..7 (4 CUs, a K / V stream per half)
 
 The dq / attn variants are never run. aiecc --aie-generate-txn dumps their
 load-time configuration, tools/extract_txn2.py turns it into host/op_configs.hpp,
@@ -34,7 +35,7 @@ from attn_tiles import attn_core, attn_memtile_even, attn_memtile_odd
 
 COLS = 8
 ROWS = 4
-ATTN_COLS = 4
+ATTN_COLS = 8  # 4 CUs of 2 columns
 
 
 def flow_arch(variant):
@@ -121,12 +122,15 @@ def flow_arch(variant):
                     for r in range(ROWS):
                         connect_dma(MT[2 * j], CT[r][2 * j], r, 0)
                         connect_dma(MT[2 * j], CT[r][2 * j + 1], r, 0)
-                # k / v: shim 3 -> mem 3 -> every attention core (both CUs share a KV head)
-                connect_dma(IT[3], MT[3], 0, 0)
-                connect_dma(IT[3], MT[3], 1, 1)
-                for c in range(ATTN_COLS):
-                    for r in range(ROWS):
-                        connect_dma(MT[3], CT[r][c], 0, 1)
+                # k / v: per half of the array (columns 4h .. 4h + 3, two CUs that
+                # share a KV head), shim 4h + 3 -> mem 4h + 3 -> every core of the half
+                for h in range(ATTN_COLS // 4):
+                    kv = 4 * h + 3
+                    connect_dma(IT[kv], MT[kv], 0, 0)
+                    connect_dma(IT[kv], MT[kv], 1, 1)
+                    for c in range(4 * h, 4 * h + 4):
+                        for r in range(ROWS):
+                            connect_dma(MT[kv], CT[r][c], 0, 1)
                 # o: rows 0, 1 into mem 2j, rows 2, 3 into mem 2j + 1, then to the shim
                 for j in range(ATTN_COLS // 2):
                     connect_dma(CT[0][2 * j], MT[2 * j], 0, 2)

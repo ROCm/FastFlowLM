@@ -27,7 +27,7 @@ constexpr int RTP_AT_L_BEGIN = 8, RTP_AT_L_CHUNKS = 9, RTP_AT_WINDOW = 10;
 constexpr int OP_DQ = 1, OP_ATTN = 2;
 constexpr uint32_t OP_LOCK_REG = 0x1F000 + 16 * 15;   // core lock 15 value register
 constexpr uint32_t DMA_CTRL_RESET = 0x2;              // bit 1 of a DMA channel control register
-constexpr int ROWS = 4, COLS = 8, ATTN_COLS = 4;
+constexpr int ROWS = 4, COLS = 8, ATTN_COLS = 8;
 
 inline void write_reg(npu_sequence* seq, uint32_t row, uint32_t col, uint32_t offset, uint32_t value) {
     seq->rtp_write(get_tile(row, col), offset, value);
@@ -361,13 +361,15 @@ inline void gen_attn_run(npu_sequence* seq, int& configured, const uint32_t L_be
                          const int MAX_L, const int WINDOW_SIZE, const int lc, const int DH, const int Heads,
                          const int KV_Heads, const int Num_of_d_in_KV_cache, const int KV_CACHE_SIZE,
                          bool is_sliding_window = false) {
-    npu_tiles IT[2][2] = {{IT0, IT1}, {IT2, IT3}};
+    // 4 CUs of 2 columns; CUs 2h, 2h + 1 (columns 4h .. 4h + 3) share one K / V
+    // stream from shim 4h + 3, so their two heads must share a KV head
+    npu_tiles IT[4][2] = {{IT0, IT1}, {IT2, IT3}, {IT4, IT5}, {IT6, IT7}};
     assert(L_wanted % (lc * 8) == 0);
     const int q_per_kv = Heads / KV_Heads;
     const int using_window_size = is_sliding_window ? WINDOW_SIZE : MAX_L;
     const int Q_chunks = L_wanted / (lc * 8);
-    const int num_cu = 2;
-    assert(q_per_kv % num_cu == 0);
+    const int num_cu = 4;
+    assert(Heads % num_cu == 0 && q_per_kv % 2 == 0);
 
     seq->clear_cmds();
     const bool switched = configured != OP_ATTN;
@@ -402,18 +404,20 @@ inline void gen_attn_run(npu_sequence* seq, int& configured, const uint32_t L_be
                     {0, 0, 0, (uint32_t)(q_offset + (size_t)lc * 4 * DH * Heads)}, {1, 1, (uint32_t)lc * 4, (uint32_t)DH},
                     {0, 0, (uint32_t)DH * Heads, 1}, -1, 0, false);
             }
-            int kv_head_offset = head * num_cu / q_per_kv;
-            int kv_chunk_offset = kv_head_offset / Num_of_d_in_KV_cache;
-            int kv_head_offset_in_chunk = kv_head_offset % Num_of_d_in_KV_cache;
-            size_t k_offset = (size_t)kv_chunk_offset * MAX_L * DH * Num_of_d_in_KV_cache
-                              + (size_t)kv_head_offset_in_chunk * DH + (size_t)kv_begin * DH * Num_of_d_in_KV_cache;
-            seq->npu_dma_memcpy_nd(2, 2, MM2S, IT[1][1], (npu_bd_id)(bd_offset + 3), it_channel_0,
-                {0, 0, 0, (uint32_t)k_offset}, {1, (uint32_t)kv_length / 128, (uint32_t)128, (uint32_t)DH},
-                {0, (uint32_t)128 * DH * Num_of_d_in_KV_cache, (uint32_t)DH * Num_of_d_in_KV_cache, 1}, -1, 0, false);
-            size_t v_offset = k_offset + KV_CACHE_SIZE / 2;
-            seq->npu_dma_memcpy_nd(2, 2, MM2S, IT[1][1], (npu_bd_id)(bd_offset + 4), it_channel_1,
-                {0, 0, 0, (uint32_t)v_offset}, {1, (uint32_t)kv_length / 128, (uint32_t)128, (uint32_t)DH},
-                {0, (uint32_t)128 * DH * Num_of_d_in_KV_cache, (uint32_t)DH * Num_of_d_in_KV_cache, 1}, -1, 0, false);
+            for (int half = 0; half < num_cu / 2; half++) {
+                int kv_head_offset = (head * num_cu + 2 * half) / q_per_kv;
+                int kv_chunk_offset = kv_head_offset / Num_of_d_in_KV_cache;
+                int kv_head_offset_in_chunk = kv_head_offset % Num_of_d_in_KV_cache;
+                size_t k_offset = (size_t)kv_chunk_offset * MAX_L * DH * Num_of_d_in_KV_cache
+                                  + (size_t)kv_head_offset_in_chunk * DH + (size_t)kv_begin * DH * Num_of_d_in_KV_cache;
+                seq->npu_dma_memcpy_nd(2, 2, MM2S, IT[2 * half + 1][1], (npu_bd_id)(bd_offset + 3), it_channel_0,
+                    {0, 0, 0, (uint32_t)k_offset}, {1, (uint32_t)kv_length / 128, (uint32_t)128, (uint32_t)DH},
+                    {0, (uint32_t)128 * DH * Num_of_d_in_KV_cache, (uint32_t)DH * Num_of_d_in_KV_cache, 1}, -1, 0, false);
+                size_t v_offset = k_offset + KV_CACHE_SIZE / 2;
+                seq->npu_dma_memcpy_nd(2, 2, MM2S, IT[2 * half + 1][1], (npu_bd_id)(bd_offset + 4), it_channel_1,
+                    {0, 0, 0, (uint32_t)v_offset}, {1, (uint32_t)kv_length / 128, (uint32_t)128, (uint32_t)DH},
+                    {0, (uint32_t)128 * DH * Num_of_d_in_KV_cache, (uint32_t)DH * Num_of_d_in_KV_cache, 1}, -1, 0, false);
+            }
             if (round > 0) {
                 for (int cu = 0; cu < num_cu; cu++)
                     for (int col = 0; col < 2; col++) seq->npu_dma_wait(IT[cu][col], S2MM, it_channel_0);
