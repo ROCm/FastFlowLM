@@ -1,4 +1,5 @@
 // Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
 
 ///@file qwen3.5-4b.h
 ///@brief Define the model parameters for the qwen3.5-4b model

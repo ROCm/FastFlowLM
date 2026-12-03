@@ -5,6 +5,7 @@
 #
 # Copyright (C) 2024, Advanced Micro Devices, Inc.
 # Modified by Alfred
+# Portions of this file consist of AI-generated content.
 
 include makefiles/common.mk
 MODEL_TYPE ?= QWEN3_5_4B_Q4K
