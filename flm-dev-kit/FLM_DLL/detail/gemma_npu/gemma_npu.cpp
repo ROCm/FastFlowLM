@@ -18,6 +18,9 @@ constexpr bool GEMMA3_UPGATE_HALVES = false;
 constexpr bool GEMMA3_UPGATE_HALVES = true;
 #endif
 
+// FLM_GEMMA3_GLU_NPU: the same two halves with the GLU kernel (README "GLU on the array")
+constexpr bool GEMMA3_GLU_HALVES = true;
+
 gemma_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MAX_L)
     : config(config), npu(npu_instance){
     is_vlm = config.get<bool>("is_vlm", false);
@@ -72,6 +75,16 @@ gemma_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MA
         const bool bfp_off = bfp_env != nullptr && std::string(bfp_env) == "0";
         this->use_bfp = !bfp_off && std::filesystem::exists(bfp_xclbins[BFP_M128]) && std::filesystem::exists(bfp_xclbins[BFP_M64]);
         this->bfp_has_m32 = this->use_bfp && std::filesystem::exists(bfp_xclbins[BFP_M32]);
+        const std::string glu_xclbins[BFP_BUILDS] = {
+            "",
+            utils::path_join(config.exec_path, "xclbins", config.model_name, "dequant_mm_bfp_glu_m64.xclbin"),
+            utils::path_join(config.exec_path, "xclbins", config.model_name, "dequant_mm_bfp_glu_m32.xclbin")};
+#if defined(FLM_USE_HRX)
+        const bool glu_on = false;
+#else
+        const char* glu_env = std::getenv("FLM_GEMMA3_GLU_NPU");
+        const bool glu_on = glu_env != nullptr && std::atoi(glu_env) != 0;
+#endif
         const char* check_env = std::getenv("FLM_GEMMA3_BFP_CHECK");
         this->bfp_check = check_env != nullptr ? std::atoi(check_env) : 0;
         const char* host_attn_env = std::getenv("FLM_GEMMA3_HOST_ATTN");
@@ -80,7 +93,8 @@ gemma_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MA
         if (this->use_bfp){
             const int builds = this->bfp_has_m32 ? BFP_BUILDS : BFP_M32;
             for (int v = 0; v < builds; v++){
-                bfp_app_manager[v] = npu->register_xclbin(bfp_xclbins[v]);
+                this->bfp_glu[v] = glu_on && v != BFP_M128 && std::filesystem::exists(glu_xclbins[v]);
+                bfp_app_manager[v] = npu->register_xclbin(this->bfp_glu[v] ? glu_xclbins[v] : bfp_xclbins[v]);
                 for (int kind = 0; kind < BFP_KINDS; kind++){
                     this->bfp_apps[v][kind] = bfp_app_manager[v]->create_app();
                 }
@@ -89,6 +103,11 @@ gemma_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MA
         std::string prefill_kind = "dequant + mm";
         if (this->use_bfp){
             prefill_kind = this->bfp_has_m32 ? "block-float kernel, 128-row passes" : "block-float kernel";
+            if (this->bfp_glu[BFP_M64] || this->bfp_glu[BFP_M32]){
+                prefill_kind += std::string(", GLU on the array (") + (this->bfp_glu[BFP_M64] ? "256" : "") +
+                                (this->bfp_glu[BFP_M64] && this->bfp_glu[BFP_M32] ? ", " : "") +
+                                (this->bfp_glu[BFP_M32] ? "128" : "") + "-row passes)";
+            }
         }
         header_print("FLM", "gemma3 prefill: " + prefill_kind);
     }
@@ -781,10 +800,18 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* payl
     return logits;
 }
 
+const gemma_npu_bfp::variant_t& gemma_npu::Impl::_bfp_variant(int build) const{
+    using namespace gemma_npu_bfp;
+    if (this->bfp_glu[build]){
+        return build == BFP_M64 ? VARIANT_M64_GLU : VARIANT_M32_GLU;
+    }
+    return VARIANTS[build];
+}
+
 void gemma_npu::Impl::_bfp_setup(int variant, int rows){
     if (this->bfp_seq_rows[variant] == rows) return;
     using namespace gemma_npu_bfp;
-    const variant_t& var = VARIANTS[variant];
+    const variant_t& var = this->_bfp_variant(variant);
     npu_app* a = this->bfp_apps[variant];
     const size_t I = INTERMEDIATE_SIZE;
     generate_sequence(a[BFP_Q].seq(), rows, D, DQ, w_off_q, band_bytes(D), ACT_NONE, var);
@@ -796,7 +823,18 @@ void gemma_npu::Impl::_bfp_setup(int variant, int rows){
     const size_t up_off = w_off_upgate;
     const size_t gate_off = w_off_upgate + band_bytes(D);
     const size_t upgate_stride = 2 * band_bytes(D);
-    if (GEMMA3_UPGATE_HALVES){
+    if (this->bfp_glu[variant]){
+        // the gelu(gate) * up product, all bands in BFP_UP's run, or with halves the second half of the bands in BFP_GATE's
+        if (GEMMA3_GLU_HALVES){
+            const uint32_t half = (uint32_t)(I / OUT_PER_PASS / 2);
+            generate_glu_sequence(a[BFP_UP].seq(), rows, D, I, up_off, band_bytes(D), upgate_stride, var, 0, half);
+            generate_glu_sequence(a[BFP_GATE].seq(), rows, D, I, up_off, band_bytes(D), upgate_stride, var, half);
+        }
+        else{
+            generate_glu_sequence(a[BFP_UP].seq(), rows, D, I, up_off, band_bytes(D), upgate_stride, var);
+        }
+    }
+    else if (GEMMA3_UPGATE_HALVES){
         const uint32_t half = (uint32_t)(I / OUT_PER_PASS / 2);
         generate_upgate_sequence(a[BFP_UP].seq(), rows, D, I, up_off, gate_off, upgate_stride, var, 0, half);
         generate_upgate_sequence(a[BFP_GATE].seq(), rows, D, I, up_off, gate_off, upgate_stride, var, half);
@@ -810,15 +848,22 @@ void gemma_npu::Impl::_bfp_setup(int variant, int rows){
 
 // gate * up of the k slabs [slab_begin, slab_end) of down's input: read back the prompt rows of up and gate (whole rows: a
 // line of the other half may have been pulled into the cache while the array was still writing it), pack those slabs, and
-// flush them, one range per block of m rows (README "Up and gate in two halves")
-void gemma_npu::Impl::_bfp_mlp_pack(buffer<bf16>& up, buffer<bf16>& gate, buffer<u8>& mlp, int L_offset, int L_effective, int R,
+// flush them, one range per block of m rows (README "Up and gate in two halves"). Without `gate`, `up` holds the product the
+// array computed (GLU on the array).
+void gemma_npu::Impl::_bfp_mlp_pack(buffer<bf16>& up, buffer<bf16>* gate, buffer<u8>& mlp, int L_offset, int L_effective, int R,
                                     const gemma_npu_bfp::variant_t& var, size_t slab_begin, size_t slab_end){
     using namespace gemma_npu_bfp;
     const size_t I = INTERMEDIATE_SIZE;
     sync_rows_from(up, I, L_offset, L_effective);
-    sync_rows_from(gate, I, L_offset, L_effective);
-    pack_tiles<true>(mlp.data(), reinterpret_cast<const uint16_t*>(gate.data()), reinterpret_cast<const uint16_t*>(up.data()),
-                     L_offset, L_offset + L_effective, R, I, I, var, (int)TOTAL_OPENMP_THREAD, slab_begin, slab_end);
+    if (gate != nullptr){
+        sync_rows_from(*gate, I, L_offset, L_effective);
+        pack_tiles<true>(mlp.data(), reinterpret_cast<const uint16_t*>(gate->data()), reinterpret_cast<const uint16_t*>(up.data()),
+                         L_offset, L_offset + L_effective, R, I, I, var, (int)TOTAL_OPENMP_THREAD, slab_begin, slab_end);
+    }
+    else{
+        pack_tiles<false>(mlp.data(), reinterpret_cast<const uint16_t*>(up.data()), nullptr,
+                          L_offset, L_offset + L_effective, R, I, I, var, (int)TOTAL_OPENMP_THREAD, slab_begin, slab_end);
+    }
     const size_t slabs = I / K_PER_SLAB;
     const size_t blocks = (size_t)R / var.rows_per_core;
     for (size_t blk = 0; blk < blocks; blk++){
@@ -994,6 +1039,7 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_bfp(std::vector<int>& ids, void* pay
     const int gemm_rows = variant == BFP_M32 ? row_end : L_padded;
     const int R = (gemm_rows + (int)var.pass_rows() - 1) / (int)var.pass_rows() * (int)var.pass_rows();
     npu_app* apps = this->bfp_apps[variant];
+    const bool glu = this->bfp_glu[variant];
     const int threads = (int)TOTAL_OPENMP_THREAD;
 
     // host attention when the prompt's attention work is small: no switch into attn.xclbin and back in any layer
@@ -1137,18 +1183,33 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_bfp(std::vector<int>& ids, void* pay
         sync_rows_to(buffer_o, D, L_offset, L_effective);
 
         // up and gate (GELU on the core) from one packed x, gate * up packed into down's input, then down. With halves, the
-        // packing of the first half's slabs runs while the array computes the second half
+        // packing of the first half's slabs runs while the array computes the second half. With the GLU build the array writes
+        // gate * up itself (into buffer_up)
         pack(packed.hidden, buffer_x, D);
-        if (GEMMA3_UPGATE_HALVES){
-            const size_t mlp_slabs = INTERMEDIATE_SIZE / K_PER_SLAB;
+        const size_t mlp_slabs = INTERMEDIATE_SIZE / K_PER_SLAB;
+        if (glu && GEMMA3_GLU_HALVES){
+            flm_rt::run run_first = _prefill_run(apps[BFP_UP], layer_idx, keep, buffer_up, packed.hidden, weights);
+            flm_rt::run run_second = _prefill_run(apps[BFP_GATE], layer_idx, keep, buffer_up, packed.hidden, weights);
+            run_first.start();
+            run_second.start();
+            flm::npu::wait_for_completion(run_first, "run_glu_first");
+            _bfp_mlp_pack(buffer_up, nullptr, packed.mlp, L_offset, L_effective, R, var, 0, mlp_slabs / 2);
+            flm::npu::wait_for_completion(run_second, "run_glu_second");
+            _bfp_mlp_pack(buffer_up, nullptr, packed.mlp, L_offset, L_effective, R, var, mlp_slabs / 2, mlp_slabs);
+        }
+        else if (glu){
+            _prefill_call(apps[BFP_UP], layer_idx, keep, buffer_up, packed.hidden, weights);
+            _bfp_mlp_pack(buffer_up, nullptr, packed.mlp, L_offset, L_effective, R, var, 0, mlp_slabs);
+        }
+        else if (GEMMA3_UPGATE_HALVES){
             flm_rt::run run_first = _prefill_run(apps[BFP_UP], layer_idx, keep, buffer_up, packed.hidden, weights, buffer_gate);
             flm_rt::run run_second = _prefill_run(apps[BFP_GATE], layer_idx, keep, buffer_up, packed.hidden, weights, buffer_gate);
             run_first.start();
             run_second.start();
             flm::npu::wait_for_completion(run_first, "run_upgate_first");
-            _bfp_mlp_pack(buffer_up, buffer_gate, packed.mlp, L_offset, L_effective, R, var, 0, mlp_slabs / 2);
+            _bfp_mlp_pack(buffer_up, &buffer_gate, packed.mlp, L_offset, L_effective, R, var, 0, mlp_slabs / 2);
             flm::npu::wait_for_completion(run_second, "run_upgate_second");
-            _bfp_mlp_pack(buffer_up, buffer_gate, packed.mlp, L_offset, L_effective, R, var, mlp_slabs / 2, mlp_slabs);
+            _bfp_mlp_pack(buffer_up, &buffer_gate, packed.mlp, L_offset, L_effective, R, var, mlp_slabs / 2, mlp_slabs);
         }
         else{
             _prefill_call(apps[BFP_UP], layer_idx, keep, buffer_up, packed.hidden, weights, buffer_gate);
@@ -1159,14 +1220,19 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_bfp(std::vector<int>& ids, void* pay
                              INTERMEDIATE_SIZE, var, threads);
             packed.mlp.sync_to_device(x_bytes(R, INTERMEDIATE_SIZE));
         }
-        check(BFP_UP, layer_idx, buffer_x, D, buffer_up, INTERMEDIATE_SIZE, w_off_upgate, 2 * band_bytes(D), false);
-        check(BFP_GATE, layer_idx, buffer_x, D, buffer_gate, INTERMEDIATE_SIZE, w_off_upgate + band_bytes(D), 2 * band_bytes(D), true);
+        if (!glu){
+            check(BFP_UP, layer_idx, buffer_x, D, buffer_up, INTERMEDIATE_SIZE, w_off_upgate, 2 * band_bytes(D), false);
+            check(BFP_GATE, layer_idx, buffer_x, D, buffer_gate, INTERMEDIATE_SIZE, w_off_upgate + band_bytes(D), 2 * band_bytes(D), true);
+        }
         flm_rt::run run_down = _prefill_run(apps[BFP_DOWN], layer_idx, keep, buffer_o, packed.mlp, weights);
         run_down.start();
         this->_finish_retire();
         flm::npu::wait_for_completion(run_down, "run_down");
         sync_rows_from(buffer_o, D, L_offset, L_effective);
-        if (this->bfp_check){
+        if (this->bfp_check && glu){
+            check(BFP_DOWN, layer_idx, buffer_up, INTERMEDIATE_SIZE, buffer_o, D, w_off_down, band_bytes(INTERMEDIATE_SIZE), false);
+        }
+        else if (this->bfp_check){
             // down's input is the bf16 product the packer rounded (gate * up, half to even)
             buffer<bf16> hid((size_t)R * INTERMEDIATE_SIZE);
             for (int r = L_offset; r < row_end; r++){

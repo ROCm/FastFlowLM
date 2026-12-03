@@ -24,7 +24,7 @@ constexpr uint32_t OUT_PER_PASS = OUT_PER_CORE * COLUMNS;   // 512
 constexpr uint32_t K_PER_SLAB = 512;
 constexpr size_t Q41_BLOCK_BYTES = 32 * 256 * 5 / 8;      // one 32 x 256 block: 5120
 
-enum activation_t { ACT_NONE = 0, ACT_SILU = 1, ACT_GELU = 2 };
+enum activation_t { ACT_NONE = 0, ACT_SILU = 1, ACT_GELU = 2, ACT_GLU_PAIR = 3 };
 
 /// one build of the kernel: batch rows per core row, and where its RTP buffers landed (build/<type>/xclbins/rtp_addresses.txt)
 struct variant_t {
@@ -41,6 +41,10 @@ constexpr variant_t VARIANT_M64 = {64, 40192, 55296, 45568, 45632};
 constexpr variant_t VARIANT_M32 = {32, 51456, 14592, 37376, 37440};
 /// indexed by the engine's build number: 0 = 512-row passes, 1 = 256, 2 = 128
 constexpr variant_t VARIANTS[3] = {VARIANT_M128, VARIANT_M64, VARIANT_M32};
+/// the 256- and 128-row builds of FLM_Xclbin/Gemma3/dequant_mm_bfp16_glu (acts 0-2 as above, plus ACT_GLU_PAIR): its product
+/// buffers moved the RTPs
+constexpr variant_t VARIANT_M64_GLU = {64, 56576, 9216, 49664, 49728};
+constexpr variant_t VARIANT_M32_GLU = {32, 14592, 23552, 39424, 39488};
 
 inline size_t x_bytes(size_t rows, size_t k) { return rows * k * 9 / 8; }
 /// bytes of 512 output rows of a Q4_1 matrix with `din` inputs
@@ -310,6 +314,72 @@ inline void generate_upgate_sequence(npu_sequence* seq, uint32_t L, uint32_t Din
     emit_passes(seq, L, Din, Dout, up_offset, band_stride, 0, var, band_begin, band_end);
     write_rtps(seq, 0, ACT_GELU, var);
     emit_passes(seq, L, Din, Dout, gate_offset, band_stride, 3, var, band_begin, band_end);
+    seq->cmds2seq();
+}
+
+/// \brief gelu(gate) * up on the array (ACT_GLU_PAIR, _glu builds only): the bf16 product [L, I] into argument 0, X argument 1,
+///        the weights argument 2. Up band j is at up_offset + j band_stride, gate band j `gate_delta` bytes after it. One kernel
+///        call per row pass and 512-channel band: pass A reads column c's up and gate blocks of channels 512 j + 64 c + [0, 32),
+///        pass B those of [32, 64) and writes the 64 products like a plain pass's Y (README of
+///        FLM_Xclbin/Gemma3/dequant_mm_bfp16_glu, "GLU pair"). BD set = pass number % 4, so a set is written again only after
+///        its pair's Y was waited. Only the bands [band_begin, band_end).
+inline void generate_glu_sequence(npu_sequence* seq, uint32_t L, uint32_t Din, uint32_t I, size_t up_offset, size_t gate_delta,
+                                  size_t band_stride, const variant_t& var, uint32_t band_begin = 0, uint32_t band_end = UINT32_MAX) {
+    const npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
+    assert(L % var.pass_rows() == 0 && Din % K_PER_SLAB == 0 && I % OUT_PER_PASS == 0);
+
+    const uint32_t row_passes = L / var.pass_rows();
+    const uint32_t first_band = band_begin;
+    const uint32_t bands = std::min(band_end, I / OUT_PER_PASS) - first_band;
+    const uint32_t x_block_bytes = (uint32_t)(Din / K_PER_SLAB * var.slab_bytes());
+    const uint32_t w_group_bytes = (uint32_t)((size_t)OUT_PER_CORE * Din * 5 / 8);
+    const uint32_t block_bytes = (uint32_t)Q41_BLOCK_BYTES;
+    const uint32_t m = var.rows_per_core;
+
+    seq->clear_cmds();
+    write_rtps(seq, Din / K_PER_SLAB, ACT_GLU_PAIR, var);
+
+    auto wait_y = [&]() {
+        for (int r = 0; r < 4; r++) {
+            seq->npu_dma_wait(IT[r], S2MM, it_channel_0);
+            seq->npu_dma_wait(IT[r + 4], S2MM, it_channel_0);
+        }
+    };
+    auto pass = [&](uint32_t i, uint32_t j, uint32_t half, uint32_t pass_number) {
+        const uint32_t base = (pass_number % 4) * 4;
+        const size_t w_half = up_offset + (size_t)j * band_stride + (size_t)half * block_bytes;
+        for (uint32_t c = 0; c < COLUMNS; c++) {
+            // [k block, 2 blocks apart][up, gate][one 5120-byte block as 4 x 1280: a dimension holds at most 1023 words]
+            seq->npu_dma_memcpy_nd(sizeof(char), 2, MM2S, IT[c], npu_bd_id(base + 2), it_channel_1,
+                {0, 0, 0, (uint32_t)(w_half + (size_t)c * w_group_bytes)},
+                {Din / 256, 2, 4, block_bytes / 4}, {2 * block_bytes, (uint32_t)gate_delta, block_bytes / 4, 1},
+                -1, 0, false, aggressive_cache);
+        }
+        for (uint32_t c = 0; c < 4; c++) {
+            seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[2 * c], npu_bd_id(base + 1), it_channel_0,
+                {0, 0, 0, (uint32_t)((size_t)(i * CORE_ROWS + c) * x_block_bytes)},
+                {1, 1, 1, x_block_bytes}, {0, 0, 0, 1}, -1, 0, false);
+        }
+        if (half == 0) return;
+        const size_t y_offset = (size_t)i * var.pass_rows() * I + (size_t)j * OUT_PER_PASS;
+        for (uint32_t c = 0; c < 4; c++) {
+            seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[c], npu_bd_id(base + 0), it_channel_0,
+                {0, 0, 0, (uint32_t)(y_offset + (size_t)c * m * I)},
+                {1, 1, m, OUT_PER_CORE * 4}, {0, 0, I, 1}, -1, 0, true);
+            seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[c + 4], npu_bd_id(base + 0), it_channel_0,
+                {0, 0, 0, (uint32_t)(y_offset + (size_t)c * m * I + OUT_PER_CORE * 4)},
+                {1, 1, m, OUT_PER_CORE * 4}, {0, 0, I, 1}, -1, 0, true);
+        }
+    };
+    for (uint32_t i = 0; i < row_passes; i++) {
+        for (uint32_t j = first_band; j < first_band + bands; j++) {
+            const uint32_t pair = i * bands + (j - first_band);
+            pass(i, j, 0, 2 * pair);
+            if (pair > 0) wait_y();
+            pass(i, j, 1, 2 * pair + 1);
+        }
+    }
+    wait_y();
     seq->cmds2seq();
 }
 

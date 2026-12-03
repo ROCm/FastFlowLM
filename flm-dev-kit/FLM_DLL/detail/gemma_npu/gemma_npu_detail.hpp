@@ -167,9 +167,13 @@ struct gemma_npu::Impl{
     npu_app_manager* bfp_app_manager[BFP_BUILDS] = {nullptr, nullptr, nullptr};
     npu_app bfp_apps[BFP_BUILDS][BFP_KINDS];
     int bfp_seq_rows[BFP_BUILDS] = {-1, -1, -1};
-    void _bfp_mlp_pack(buffer<bf16>& up, buffer<bf16>& gate, buffer<u8>& mlp, int L_offset, int L_effective, int R,
+    void _bfp_mlp_pack(buffer<bf16>& up, buffer<bf16>* gate, buffer<u8>& mlp, int L_offset, int L_effective, int R,
                        const gemma_npu_bfp::variant_t& var, size_t slab_begin, size_t slab_end);
     bool bfp_has_m32 = false;
+    // FLM_GEMMA3_GLU_NPU=1 (XRT): the 256- and 128-row builds load dequant_mm_bfp_glu_m64 / _m32.xclbin when present, and the
+    // array computes gelu(gate) * up (README "GLU on the array")
+    bool bfp_glu[BFP_BUILDS] = {false, false, false};
+    const gemma_npu_bfp::variant_t& _bfp_variant(int build) const;
     struct bfp_packed {
         buffer<u8> hidden, attn, mlp;
         int rows = 0;

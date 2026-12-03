@@ -332,6 +332,8 @@ use. `—` means CI has no build target for that kernel yet; FastFlowLM ships a 
 | `attn.xclbin` | `xclbins-Gemma3_prefill_attention_DH256_GEMMA3_4B_RNE` | Peano |
 | `dequant.xclbin` | `xclbins-Dequant_Q4_1_w128x512` | Peano |
 | `dequant_mm_bfp.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B` | Peano |
+| `dequant_mm_bfp_glu_m32.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_glu_GEMMA3_4B_M32` | Peano |
+| `dequant_mm_bfp_glu_m64.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_glu_GEMMA3_4B_M64` | Peano |
 | `dequant_mm_bfp_m32.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B_M32` | Peano |
 | `dequant_mm_bfp_m64.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B_M64` | Peano |
 | `layer_lm.xclbin` | `xclbins-Gemma3_gemma_npu_lm_bin` | Peano |
@@ -495,6 +497,8 @@ the sliding-window CU, so the array is never reconfigured mid-layer.
 | `attn.xclbin` | `xclbins-Gemma3_prefill_attention_DH256_GEMMA3_4B_RNE` | Peano |
 | `dequant.xclbin` | `xclbins-Dequant_Q4_1_w128x512` | Peano |
 | `dequant_mm_bfp.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B` | Peano |
+| `dequant_mm_bfp_glu_m32.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_glu_GEMMA3_4B_M32` | Peano |
+| `dequant_mm_bfp_glu_m64.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_glu_GEMMA3_4B_M64` | Peano |
 | `dequant_mm_bfp_m32.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B_M32` | Peano |
 | `dequant_mm_bfp_m64.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B_M64` | Peano |
 | `layer_lm.xclbin` | `xclbins-Gemma3_gemma_npu_lm_bin` | Peano |
@@ -509,6 +513,8 @@ the sliding-window CU, so the array is never reconfigured mid-layer.
 | `attn.xclbin` | `xclbins-Gemma3_prefill_attention_DH256_GEMMA3_4B_RNE` | Peano |
 | `dequant.xclbin` | `xclbins-Dequant_Q4_1_w128x512` | Peano |
 | `dequant_mm_bfp.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B` | Peano |
+| `dequant_mm_bfp_glu_m32.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_glu_GEMMA3_4B_M32` | Peano |
+| `dequant_mm_bfp_glu_m64.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_glu_GEMMA3_4B_M64` | Peano |
 | `dequant_mm_bfp_m32.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B_M32` | Peano |
 | `dequant_mm_bfp_m64.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B_M64` | Peano |
 | `layer_lm.xclbin` | `xclbins-Gemma3_gemma_npu_lm_bin` | Peano |
@@ -525,6 +531,8 @@ the sliding-window CU, so the array is never reconfigured mid-layer.
 | `attn.xclbin` | `xclbins-Gemma3_prefill_attention_DH256_GEMMA3_4B_RNE` | Peano |
 | `dequant.xclbin` | `xclbins-Dequant_Q4_1_w128x512` | Peano |
 | `dequant_mm_bfp.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B` | Peano |
+| `dequant_mm_bfp_glu_m32.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_glu_GEMMA3_4B_M32` | Peano |
+| `dequant_mm_bfp_glu_m64.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_glu_GEMMA3_4B_M64` | Peano |
 | `dequant_mm_bfp_m32.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B_M32` | Peano |
 | `dequant_mm_bfp_m64.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B_M64` | Peano |
 | `layer_lm.xclbin` | `xclbins-Gemma3_gemma_npu_lm_bin` | Peano |
