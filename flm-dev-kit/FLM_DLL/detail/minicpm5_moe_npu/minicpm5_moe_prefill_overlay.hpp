@@ -15,6 +15,7 @@
 ///       invalidate() then, and the next run writes the full configuration again.
 #pragma once
 #include <map>
+#include <memory>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -53,6 +54,42 @@ public:
     ///        for an `expert_channels` one (minicpm5_moe_cpu::q4k_matrix)
     void dequant_mm(bf16* y, const bf16* x, int L, buffer<u8>& weights, size_t w_offset, int Din, int Dout,
                     size_t channel_bytes = 0);
+
+    /// \brief one matrix of a batched run: rows row .. row + rows - 1 of the batch's
+    ///        x / y buffers times the Q4_K matrix at w_offset (channel_bytes as in
+    ///        dequant_mm). row and rows are multiples of DQ_ROWS_PER_ROUND.
+    struct dq_job {
+        int row, rows;
+        size_t w_offset, channel_bytes;
+    };
+    /// \brief staging buffer `index` of the batched runs, grown to at least `elems`
+    ///        and kept (0 and 1 are also dequant_mm's own x / y staging)
+    buffer<bf16>& batch_buffer(int index, size_t elems);
+
+    /// \brief every job's y rows = its x rows W^T, all in ONE overlay run (one
+    ///        dispatch instead of one per matrix). Same Din / Dout for every job.
+    /// \param y, x batch_buffer()s, rows [Din] / [Dout]; x is synced to the device
+    ///        here and y back, up to the last job's rows
+    /// \note Every output row depends on its own input row only, so a row's result
+    ///       is the same as in a dequant_mm of that matrix alone.
+    void dequant_mm_batch(buffer<bf16>& y, buffer<bf16>& x, const std::vector<dq_job>& jobs, buffer<u8>& weights,
+                          int Din, int Dout);
+
+    /// \brief dequant_mm_batch in two steps, so that runs can be written while
+    ///        others are on the NPU
+    /// \param slot 0 .. batch_slots(n) - 1; prepare_batch of one slot may run on
+    ///        another thread during run_batch of another (runs themselves in turn)
+    /// \param from the op the array will be in when the run starts (current_op(),
+    ///        or OP_DQ after another batch run)
+    void prepare_batch(int slot, const std::vector<dq_job>& jobs, int Din, int Dout, int from);
+    void run_batch(int slot, buffer<bf16>& y, buffer<bf16>& x, buffer<u8>& weights);
+    /// \brief at least n slots (not while any prepare / run is in flight)
+    void batch_slots(int n);
+    int current_op() const { return configured; }
+
+    /// \brief batch time, summed: writing the sequences, building their kernels
+    ///        (ELF), whether or not hidden behind a run, and the runs themselves
+    double seq_us = 0.0, elf_us = 0.0, run_us = 0.0;
 
     /// \brief can dequant_mm take this shape? (the host version takes any)
     static bool fits(int Din, int Dout) { return Din % 256 == 0 && Dout % 512 == 0; }
@@ -95,4 +132,12 @@ private:
     static constexpr size_t MAX_DQ_RUNS = 2048;
     buffer<bf16> mm_x;    // [L_pad][Din] staging, grown as needed
     buffer<bf16> mm_y;    // [L_pad][Dout]
+    std::vector<std::unique_ptr<buffer<bf16>>> batch_extra;   // batch_buffer(2 ..)
+    // the batch runs, their sequences rewritten per call
+    struct batch_slot {
+        npu_app app;
+        int from = OP_NONE;               // the op it was written for
+        size_t x_elems = 0, y_elems = 0;  // what it reads / writes
+    };
+    std::vector<std::unique_ptr<batch_slot>> slots;
 };

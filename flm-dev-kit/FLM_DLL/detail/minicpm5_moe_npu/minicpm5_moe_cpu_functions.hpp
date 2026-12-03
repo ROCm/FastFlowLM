@@ -98,21 +98,22 @@ inline void store_kv(const kv_cache_view& kv, const bf16* kvq, int L, const mini
 /// \brief hid[l] = silu(gate) * up, from rows stored as the decode GLU reads them:
 ///        [up slab | gate slab] repeated (minicpm5_moe_model_def.cpp interleave_up_gate)
 /// \param width the MLP width (512, shared and routed experts); fused rows are 2 * width
-inline void silu_glu(bf16* hid, const bf16* fused, int L, int width, int slab) {
-    #pragma omp parallel for num_threads(prefill_threads()) schedule(static)
-    for (int l = 0; l < L; l++) {
-        const bf16* f = fused + (size_t)l * 2 * width;
-        bf16* o = hid + (size_t)l * width;
-        for (int s = 0; s < width / slab; s++) {
-            const bf16* up = f + (size_t)s * 2 * slab;
-            const bf16* gate = up + slab;
-            for (int i = 0; i < slab; i++) {
-                const float g = (float)gate[i];
-                const float silu = (float)(bf16)(g / (1.0f + std::exp(-g)));
-                o[s * slab + i] = (bf16)(silu * (float)up[i]);
-            }
+inline void silu_glu_row(bf16* o, const bf16* f, int width, int slab) {
+    for (int s = 0; s < width / slab; s++) {
+        const bf16* up = f + (size_t)s * 2 * slab;
+        const bf16* gate = up + slab;
+        for (int i = 0; i < slab; i++) {
+            const float g = (float)gate[i];
+            const float silu = (float)(bf16)(g / (1.0f + std::exp(-g)));
+            o[s * slab + i] = (bf16)(silu * (float)up[i]);
         }
     }
+}
+
+/// \brief silu_glu_row over L rows
+inline void silu_glu(bf16* hid, const bf16* fused, int L, int width, int slab) {
+    #pragma omp parallel for num_threads(prefill_threads()) schedule(static)
+    for (int l = 0; l < L; l++) silu_glu_row(hid + (size_t)l * width, fused + (size_t)l * 2 * width, width, slab);
 }
 
 /// \brief x += y, rows of D, rounded to bf16 (the residual stream is bf16)

@@ -21,6 +21,8 @@
 ///       The other prefill, PREFILL_WITH_MV (Makefile PREFILL_WITH_MV=1), feeds the
 ///       prompt through the decode overlays one token at a time instead.
 #pragma once
+#include <algorithm>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
@@ -104,8 +106,20 @@ private:
     void _attention_block(int layer, bf16* x, int L, int pos0, minicpm5_moe_layer_buffers& buf, uint32_t MAX_L);
     /// \brief the MLP of either layer kind (layer 0: fixed experts, no router or shared expert)
     void _moe(int layer, bf16* x, int L, minicpm5_moe_layer_buffers& buf);
+    /// \brief moe_sum += the shared expert (MoE layers; it starts the sum) and every
+    ///        routed expert, all of a group of experts in one overlay run per
+    ///        projection; bit for bit the per-expert path's result
+    /// \note moe_sum must be zero for a dense layer (it has no shared expert)
+    void _moe_batched(int layer, int L, const std::vector<minicpm5_moe_cpu::expert_task>& tasks, bool dense,
+                      minicpm5_moe_layer_buffers& buf);
+    /// \brief groups a layer's experts are split into, pipelined against each other
+    ///        (MC5_BATCH_GROUPS). 2K warm: 1 group 3.61 s, 2: 3.40, 3: 3.49, 4: 3.62,
+    ///        6: 3.89 (more groups: more dispatches, and the host's memory traffic
+    ///        slows the runs it overlaps)
+    int batch_groups = std::max(1, std::getenv("MC5_BATCH_GROUPS") ? std::atoi(std::getenv("MC5_BATCH_GROUPS")) : 2);
 
     // MC5_TIME_HOST=1: time per stage, summed over a forward() and printed at its end
-    enum stage_t { S_NORM, S_MM_ATTN, S_ROPE_KV, S_ATTN, S_MM_MLP, S_ROUTER, S_MM_EXPERT, S_GLU_ADD, S_SYNC, S_COUNT };
+    enum stage_t { S_NORM, S_MM_ATTN, S_ROPE_KV, S_ATTN, S_MM_MLP, S_ROUTER, S_MM_EXPERT, S_GLU_ADD, S_SYNC,
+                   S_GATHER, S_SCATTER, S_COUNT };
     double stage_us[S_COUNT] = {};
 };
