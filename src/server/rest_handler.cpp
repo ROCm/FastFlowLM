@@ -1540,13 +1540,28 @@ void RestHandler::handle_ps(const json& request,
         auto fractional_seconds = std::chrono::duration_cast<std::chrono::microseconds>(expires_time - expires_tp).count();
         
         // Get local time and timezone offset
-        std::tm* local_tm = std::localtime(&expires_time_t);
-        std::tm* utc_tm = std::gmtime(&expires_time_t);
+        // Thread-safe conversions into separate buffers (localtime/gmtime
+        // share one static buffer, so the second call clobbered the first).
+        std::tm local_tm_buf{};
+        std::tm utc_tm_buf{};
+#ifdef _WIN32
+        localtime_s(&local_tm_buf, &expires_time_t);
+        gmtime_s(&utc_tm_buf, &expires_time_t);
+#else
+        localtime_r(&expires_time_t, &local_tm_buf);
+        gmtime_r(&expires_time_t, &utc_tm_buf);
+#endif
+        const std::tm* local_tm = &local_tm_buf;
+        const std::tm* utc_tm = &utc_tm_buf;
         
         // Calculate timezone offset in minutes
         int offset_minutes = (local_tm->tm_hour - utc_tm->tm_hour) * 60 + (local_tm->tm_min - utc_tm->tm_min);
-        if (local_tm->tm_mday != utc_tm->tm_mday) {
-            offset_minutes += (local_tm->tm_mday > utc_tm->tm_mday) ? 1440 : -1440;
+        // Compare calendar dates by (year, day-of-year) so month and year
+        // boundaries resolve to the right side.
+        const int local_day = local_tm->tm_year * 366 + local_tm->tm_yday;
+        const int utc_day = utc_tm->tm_year * 366 + utc_tm->tm_yday;
+        if (local_day != utc_day) {
+            offset_minutes += (local_day > utc_day) ? 1440 : -1440;
         }
         
         std::stringstream expires_ss;
