@@ -40,7 +40,8 @@
         "gemma4e-dflash"
       ],
       "models": [
-        "nemotron3.5-bolt-dflash:e4b"
+        "nemotron3.5-bolt-dflash:e4b",
+        "gemma4-mtp:e4b"
       ],
       "uses": [
         "gemma4e_npu"
@@ -51,7 +52,8 @@
         "gemma4e-dflash-flash"
       ],
       "models": [
-        "nemotron3.5-bolt-dflash-flash:e4b"
+        "nemotron3.5-bolt-dflash-flash:e4b",
+        "gemma4e-mtp-flash:e4b"
       ],
       "uses": [
         "gemma4e_npu",
