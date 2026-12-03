@@ -147,7 +147,7 @@ struct qwen35_spec {
 
     // ---- the delta-net commit: on the worker, under the next cycle's draft; every state access waits for it ----
     bool commit_sync = false;               ///< QWEN35_COMMIT_SYNC=1: the commit runs in the cycle
-    int commit_threads = 4;                 ///< the worker's OpenMP team (QWEN35_COMMIT_THREADS)
+    int commit_threads = 8;                 ///< the worker's OpenMP team (QWEN35_COMMIT_THREADS): 8 ends the job sooner, so it slows the draft less
     bool commit_failed = false;
     bool ctx_stale = false;                 ///< the decode sequence is behind the context length (rebuilt on settle)
     uint64_t job_read_us = 0, job_replay_us = 0, job_write_us = 0, job_attn_us = 0;   ///< the last job's parts, written by the worker
