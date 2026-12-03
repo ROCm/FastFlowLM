@@ -1502,8 +1502,19 @@ void RestHandler::handle_ps(const json& request,
         auto fractional_seconds = std::chrono::duration_cast<std::chrono::microseconds>(expires_time - expires_tp).count();
         
         // Get local time and timezone offset
-        std::tm* local_tm = std::localtime(&expires_time_t);
-        std::tm* utc_tm = std::gmtime(&expires_time_t);
+        // Thread-safe conversions into separate buffers (localtime/gmtime
+        // share one static buffer, so the second call clobbered the first).
+        std::tm local_tm_buf{};
+        std::tm utc_tm_buf{};
+#ifdef _WIN32
+        localtime_s(&local_tm_buf, &expires_time_t);
+        gmtime_s(&utc_tm_buf, &expires_time_t);
+#else
+        localtime_r(&expires_time_t, &local_tm_buf);
+        gmtime_r(&expires_time_t, &utc_tm_buf);
+#endif
+        const std::tm* local_tm = &local_tm_buf;
+        const std::tm* utc_tm = &utc_tm_buf;
         
         // Calculate timezone offset in minutes
         int offset_minutes = (local_tm->tm_hour - utc_tm->tm_hour) * 60 + (local_tm->tm_min - utc_tm->tm_min);

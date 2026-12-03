@@ -71,8 +71,14 @@ std::atomic<int> g_npu_active_requests{0};
 std::string get_current_time_string() {
     auto now = std::chrono::system_clock::now();
     auto in_time_t = std::chrono::system_clock::to_time_t(now);
+    std::tm local_tm{};
+#ifdef _WIN32
+    localtime_s(&local_tm, &in_time_t);
+#else
+    localtime_r(&in_time_t, &local_tm);
+#endif
     std::stringstream ss;
-    ss << std::put_time(std::localtime(&in_time_t), "%H:%M:%S %m:%d:%Y");
+    ss << std::put_time(&local_tm, "%H:%M:%S %m:%d:%Y");
     return ss.str();
 }
 
