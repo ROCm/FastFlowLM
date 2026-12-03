@@ -92,7 +92,8 @@ endif
 
 # Each source compiles to a flattened object in LIB_DIR so dependency (.d)
 # files are emitted next to the objects and -include picks up header changes.
-LOCAL_SOURCES = $(wildcard *.cpp)
+LOCAL_SOURCES = $(wildcard *.cpp) \
+                $(wildcard verify/*.cpp)
 GEMM_SOURCES = $(wildcard ../gemm/*.cpp)
 LMHEAD_SOURCES = $(wildcard ../lm_head/*.cpp)
 VISION_SOURCES = $(wildcard ../vision_common/*.cpp)
@@ -120,6 +121,7 @@ directories:
 	mkdir -p $(LIB_DIR)
 
 $(LIB_DIR)/%.o: %.cpp
+	@mkdir -p $(dir $@)
 	$(CXX) $(CXX_FLAGS) -c -o $@ $<
 
 $(LIB_DIR)/gemm_%.o: ../gemm/%.cpp

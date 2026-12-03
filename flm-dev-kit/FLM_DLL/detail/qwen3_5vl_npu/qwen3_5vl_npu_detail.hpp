@@ -143,4 +143,14 @@ struct qwen3_5vl_npu::Impl{
     size_t state_row_bytes();
     /// @brief host bytes of the recurrent state, summed over the linear layers
     size_t state_fixed_bytes();
+
+    // ---- qwen3.5-dflash2 (qwen3_5vl_speculate.cpp) ----
+    std::unique_ptr<struct qwen35_spec> spec;
+    void spec_load(buffer<u8>& lm_head_q80);
+    bool spec_make_verify();
+    void spec_taps(int layer_idx, const bf16* hs, int L_in, int pos0);
+    void spec_forget(int L, bool reset);
+    void speculate_cycle(int last_token, int max_draft, std::vector<int>& out);
+    std::string spec_stats_line() const;
+    std::string spec_timing_block() const;
 };

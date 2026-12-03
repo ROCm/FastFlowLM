@@ -150,6 +150,24 @@ public:
         QWEN3_5_MERGE_SIZE = QWEN3_5_IMAGE_MERGE_SIZE;
 
     }
+
+    // ---- speculative decoding (qwen3.5-dflash2): a DFlash2 drafter + an 8-row verify on the NPU ----
+    bool supports_speculation() const override;
+    std::vector<int> speculate(int last_token, int max_draft) override;
+    uint64_t last_speculation_prime_us() const override;
+    void set_stop_tokens(const std::vector<int>& ids);
+    /// @brief row j's token from its logits (sampling); unset: the argmax
+    void set_speculation_chooser(std::function<int(int, const float*, int)> chooser);
+    double mean_accepted_length() const;
+    double draft_hit_rate() const;
+    uint64_t speculation_cycles() const;
+    std::string speculation_stats() const;
+    void report_speculation_stats() const;
+    std::string speculation_timing() const;
+    double speculation_phase_fraction() const;
+    /// @brief the last cycle's verify logits, [rows][vocab]
+    const float* last_speculation_logits(int& rows, int& vocab) const;
+    void reset_speculation_stats();
 private:
     struct Impl;
     Impl* _impl;

@@ -57,9 +57,10 @@ endif()
 # ———————————————————————————————————————————————
 file(GLOB SOURCES
     "*.cpp"
+    "verify/*.cpp"
     "../vision_common/*.cpp"
 )
-file(GLOB HEADERS "../../include/*.hpp" "*.hpp")
+file(GLOB HEADERS "../../include/*.hpp" "*.hpp" "verify/*.hpp")
 
 
 # ———————————————————————————————————————————————
