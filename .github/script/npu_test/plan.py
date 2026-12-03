@@ -365,6 +365,10 @@ class Plan:
             }.get(name, [])
         elif self.tier == "pr":
             extra = {
+                "api": self._touched(lambda m: m.family in {
+                    "gemma4e-dflash",
+                    "gemma4e-dflash-flash",
+                }),
                 "asr_chat": self._touched(lambda m: m.asr and m.family != "whisper-v3"),
                 "decision": self._touched(lambda m: m.family == "d3"),
                 "embedding": self._touched(lambda m: m.family == "embed-gemma"),
