@@ -2,7 +2,7 @@ D = 2048
 EPS = 1e-06
 
 [io]
-r = "mx36"
+r = "mx33"
 
 [instance]
 namespace = "rms_post_mxint8"
