@@ -39,6 +39,7 @@ class ModelArch(IntEnum):
     QWEN3_ASR = auto()
     INKLING2_LOOP = auto()
     INKLING2_DFLASH2 = auto()
+    MINICPM5_MOE = auto()
 
 
 ModelArchNames: dict[ModelArch, list[str]] = {
@@ -89,6 +90,8 @@ ModelArchNames: dict[ModelArch, list[str]] = {
     ModelArch.INKLING2_LOOP: ["inkling2_loop", "inkling-2", "inkling2"],
     # Read from the HF safetensors by convert_inkling2_dflash2.py, never detected from a GGUF.
     ModelArch.INKLING2_DFLASH2: [],
+    # MiniCPM5-15B-A2.5B reports general.architecture = "minicpm5_moe".
+    ModelArch.MINICPM5_MOE: ["minicpm5_moe", "minicpm5"],
 }
 
 ModelArchConfigs: dict[ModelArch, str] = {
@@ -123,4 +126,5 @@ ModelArchConfigs: dict[ModelArch, str] = {
     ModelArch.QWEN3_ASR: "qwen3_asr.json",
     ModelArch.INKLING2_LOOP: "inkling2_loop.json",
     ModelArch.INKLING2_DFLASH2: "inkling2_dflash2.json",
+    ModelArch.MINICPM5_MOE: "minicpm5_moe.json",
 }

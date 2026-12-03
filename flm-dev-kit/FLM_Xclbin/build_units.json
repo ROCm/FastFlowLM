@@ -475,6 +475,18 @@
         "xclbins-MM_host7_mt_variant_bias_QWEN3_5-OMNI-VISION-MM-HIGH"
       ]
     },
+    "MiniCPM5/lm_head_npu_bin": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM5_lm_head_npu_bin"
+      ]
+    },
+    "MiniCPM5/moe_decoding": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM5_moe_decoding"
+      ]
+    },
     "MiniCPM_V/decoding": {
       "model_types": [
         "QWEN3_5_08B_SL"
