@@ -255,7 +255,7 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
     const auto t0 = clk::now();
     int blk[R];
     int ext_rows = 0;
-    clk::time_point t1, t2, t3, t4, t5;
+    clk::time_point t1, t2, t3, t4, t5, tp, tq, tr, ca, cb;
     try {
         // the array to the drafter (cold first: another context may have run since)
         {
@@ -353,16 +353,19 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
             }
         }
         rl.add(s.vll.make_run(attn ? "attn_then_lm8" : "gdn_then_attn"));
+        tp = clk::now();
         run_window(rl, "layers");
         t3 = clk::now();
         s.xbo.sync_from_device();
         s.lm->pack(s.xbo.data() + (size_t)S1 * LD, R, D, this->x.data() + D);
+        tq = clk::now();
         {
             xrt::runlist rl2 = s.vmgr->create_runlist();
             rl2.add(s.lm->run());
             rl2.add(s.vll.make_run("lm8_then_gdn"));
             run_window(rl2, "lm_head");
         }
+        tr = clk::now();
         s.lm->sync_y();
         s.lm->argmax(R, this->vocab_size, arg.data());
         t4 = clk::now();
@@ -412,7 +415,9 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
             if (!s.kv_host_ok) this->kv_caches[i].sync_from_device();
             ly.push_back({s.aux[i].data(), this->kv_caches[i].data()});
         }
+        ca = clk::now();
         q35v::gdn_replay(g, ly, commit);
+        cb = clk::now();
         for (int i = 0; i < (int)desc.num_hidden_layers; i++)
             if (!is_attn_layer(i)) this->kv_caches[i].sync_range_to_device_exact(0, g.state_words * sizeof(bf16));
         s.kv_host_ok = true;
@@ -450,6 +455,12 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
     s.sc.layers_us += us(t2, t3);
     s.sc.lm_us += us(t3, t4);
     s.sc.commit_us += us(t4, t5);
+    s.sc.prep_us += us(t2, tp);
+    s.sc.pack_us += us(t3, tq);
+    s.sc.lm_read_us += us(tr, t4);
+    s.sc.c_read_us += us(t4, ca);
+    s.sc.c_replay_us += us(ca, cb);
+    s.sc.c_write_us += us(cb, t5);
     if (s.prime_pending && ext_rows > 0) {
         s.last_prime_us = us(t0, t1);
         s.sc.prime_us += s.last_prime_us;
@@ -481,7 +492,7 @@ std::string qwen3_5vl_npu::Impl::spec_timing_block() const {
     const qwen35_spec::counters& c = this->spec->sc;
     const double cyc = (double)c.cycle_us;
     auto pct = [cyc](uint64_t v) { return cyc > 0 ? 100.0 * v / cyc : 0.0; };
-    char buf[1536];
+    char buf[2048];
     int n = 0;
     n += std::snprintf(buf + n, sizeof buf - n, "    DFlash phase breakdown (%llu cycles, %llu tokens):\n", (unsigned long long)c.cycles,
                        (unsigned long long)c.tokens);
@@ -496,8 +507,12 @@ std::string qwen3_5vl_npu::Impl::spec_timing_block() const {
     n += std::snprintf(buf + n, sizeof buf - n, "      Verify  (%llu x %d rows):             %9.1f ms  %5.1f%%  %8.2f ms/verify (layers %.2f, lm_head %.2f)\n",
                        (unsigned long long)c.cycles, qwen35_spec::R, c.verify_us / 1e3, pct(c.verify_us), c.verify_us / 1e3 / c.cycles,
                        c.layers_us / 1e3 / c.cycles, c.lm_us / 1e3 / c.cycles);
+    n += std::snprintf(buf + n, sizeof buf - n, "        host: %.2f before the layers window, %.2f read x + pack, %.2f read y + argmax (ms/cycle)\n",
+                       c.prep_us / 1e3 / c.cycles, c.pack_us / 1e3 / c.cycles, c.lm_read_us / 1e3 / c.cycles);
     n += std::snprintf(buf + n, sizeof buf - n, "      Commit  (accept + rollback):        %9.1f ms  %5.1f%%  %8.2f ms/cycle\n", c.commit_us / 1e3,
                        pct(c.commit_us), c.commit_us / 1e3 / c.cycles);
+    n += std::snprintf(buf + n, sizeof buf - n, "        read arenas %.2f, replay %.2f, write state + rest %.2f (ms/cycle)\n",
+                       c.c_read_us / 1e3 / c.cycles, c.c_replay_us / 1e3 / c.cycles, c.c_write_us / 1e3 / c.cycles);
     n += std::snprintf(buf + n, sizeof buf - n, "      Cycle total:                        %9.1f ms  %8.1f ms/cycle  %.1f ms/token\n", cyc / 1e3,
                        cyc / 1e3 / c.cycles, c.tokens ? cyc / 1e3 / c.tokens : 0.0);
     n += std::snprintf(buf + n, sizeof buf - n, "      Drafts accepted per cycle (0..7):");

@@ -108,10 +108,13 @@ void lm8::pack(const bf16* h, int T, size_t ld, const bf16* norm_w) {
         for (int i = 0; i < D; i++) x[(size_t)t * D + i] = bf2f(f2bf(bf2f(r[i]) * bf2f(nw[i]) * dr));
     }
     uint8_t* xb = xb_.data();
+    // x and xe are this thread's: the workers below see empty vectors of their own, so they get the pointers
+    const double* xp = x.data();
+    double* xep = xe.data();
 #pragma omp parallel for schedule(static)
     for (int kt = 0; kt < D / 8; kt++)
         for (int t = 0; t < TOK; t++)
-            bfp_pair8(xb + (size_t)kt * 72 + t * 9, xb + XT + (size_t)kt * 72 + t * 9, &x[(size_t)t * D + 8 * kt], &xe[(size_t)t * D + 8 * kt]);
+            bfp_pair8(xb + (size_t)kt * 72 + t * 9, xb + XT + (size_t)kt * 72 + t * 9, xp + (size_t)t * D + 8 * kt, xep + (size_t)t * D + 8 * kt);
     for (int b = 0; b < KB; b++)
         for (int t = 0; t < TOK; t++) {
             double s[8], d[8];

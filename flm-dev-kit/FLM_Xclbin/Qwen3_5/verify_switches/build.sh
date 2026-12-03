@@ -26,15 +26,15 @@ WORK=$HERE/build/work
 FLAGS="--aie-generate-cdo --no-compile-host --no-xchesscc --no-xbridge"
 export ENABLE_CHESSCC=0
 
-# build_one APP UNIT IRON_SCRIPT "MAKE_VARS" ["EXTRA_AIECC_FLAGS"]
+# [KX="-D..."] build_one APP UNIT IRON_SCRIPT "MAKE_VARS" ["EXTRA_AIECC_FLAGS"]   KX: extra kernel defines
 build_one() {
-    local app=$1 src=$X/$2 script=$3 vars=$4 extra=${5:-}
+    local app=$1 src=$X/$2 script=$3 vars=$4 extra=${5:-} kx=${KX:-}
     local unit=$WORK/src_$app out=$WORK/$app
-    echo "== $app ($src, $vars)"
+    echo "== $app ($src, $vars, $kx)"
     mkdir -p "$unit"
     (cd "$src" && tar cf - --exclude=./build --exclude='*.exe' --exclude='*.log' --exclude=__pycache__ .) | (cd "$unit" && tar xf -)
     # shellcheck disable=SC2086
-    (cd "$unit" && env $vars make -j"$(nproc)" kernel)
+    (cd "$unit" && env $vars make -j"$(nproc)" kernel KERNEL_PEANO_EXTRA="$kx")
     local args
     # shellcheck disable=SC2086
     args=$(cd "$unit" && env $vars make -pn kernel 2>/dev/null | sed -n 's/^IRON_ARGS := //p')
@@ -50,8 +50,12 @@ build_one() {
 }
 
 rm -rf "$WORK" && mkdir -p "$WORK"
-build_one gdn   Qwen3_8/gate_delta_net_verify  deltanet_layer_aie.py "MODEL_TYPE=QWEN3_5_4B L_TOKENS=8"
-build_one attn  Qwen3_8/gated_attention_verify layer_aie.py          "MODEL_TYPE=QWEN3_5_4B L_TOKENS=8 ATTN_G=2"
+# The verify kernels' fast paths: the chunked delta rule (gdn), the 8-row Q4_K block (Q4K_V2) with x tiled by the core's
+# DMA (Q4K_XT in the kernel, FLM_Q4K_XT=1 in the IRON design; the two go together). ~2.3 ms per GDN layer instead of ~4.2.
+KX="-DDELTA_CHUNKED -DQ4K_V2 -DQ4K_XT" \
+build_one gdn   Qwen3_8/gate_delta_net_verify  deltanet_layer_aie.py "MODEL_TYPE=QWEN3_5_4B L_TOKENS=8 FLM_Q4K_XT=1"
+KX="-DQ4K_V2 -DQ4K_XT" \
+build_one attn  Qwen3_8/gated_attention_verify layer_aie.py          "MODEL_TYPE=QWEN3_5_4B L_TOKENS=8 ATTN_G=2 FLM_Q4K_XT=1"
 build_one lm8   Qwen3_5/lm_head8               lm_head_aie.py        "MODEL_TYPE=QWEN3_5_4B_Q4K"
 build_one draft Qwen3_5/dflash2_layer          verify_aie.py         "" "--alloc-scheme=basic-sequential"
 

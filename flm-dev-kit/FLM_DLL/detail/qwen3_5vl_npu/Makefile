@@ -152,9 +152,14 @@ clean:
 dflash2run: directories
 	$(CXX) $(CXX_FLAGS) -mavx512bf16 -I. -o $(BIN_DIR)/dflash2_run tools/dflash2_run.cpp speculate/dflash2_draft.cpp speculate/dflash2_matmul.cpp $(LDFLAGS)
 
+# tools/qwen35_dflash2_e2e.cpp: qwen3.5-dflash2:4b end to end in the engine, speculate() against plain forward()
+e2e: all
+	$(CXX) $(CXX_FLAGS) -I. -o $(BIN_DIR)/qwen35_dflash2_e2e tools/qwen35_dflash2_e2e.cpp \
+		-L$(LIB_DIR) -L$(FINAL_LIB_DIR) -lqwen3_5vl_npu -lq4_npu_eXpress $(LDFLAGS) -Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN/../../lib'
+
 
 -include $(DEPS)
-.PHONY: all clean test directories dflash2run
+.PHONY: all clean test directories dflash2run e2e
 
 else
 

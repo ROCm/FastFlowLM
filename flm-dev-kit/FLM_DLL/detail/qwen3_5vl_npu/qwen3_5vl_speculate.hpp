@@ -89,5 +89,8 @@ struct qwen35_spec {
         uint64_t extend_us = 0, extend_rows = 0, draft_us = 0, verify_us = 0, commit_us = 0, cycle_us = 0;
         uint64_t prime_us = 0, prime_cycles = 0, prime_rows = 0;
         uint64_t layers_us = 0, lm_us = 0;  ///< of verify: the 32-layer window, the lm_head window
+        /// host parts: before the layers window (embeddings, rope, sequences, runlist), around the lm_head window
+        /// (read x, norm + pack | read y + argmax), of the commit (read the delta-net arenas, replay, write S back)
+        uint64_t prep_us = 0, pack_us = 0, lm_read_us = 0, c_read_us = 0, c_replay_us = 0, c_write_us = 0;
     } sc;
 };
