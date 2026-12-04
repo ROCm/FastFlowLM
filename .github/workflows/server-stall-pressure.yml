@@ -1,0 +1,139 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+
+# flm serve reply stall (blocking disconnect peek on the session strand): Linux and Windows pressure before the
+# pull request (branch pressure/server-reply-stall-2 only, never merged). Builds the XRT packages of this commit
+# (the fix) and runs .github/script/server_stall_pressure.py on an NPU runner of each OS: first main's package
+# (1f114305, Build and Test run 47401419773, the base arm, reported only), then this commit's package, which
+# must finish with no stalled or failed request. Ordinary chat traffic on qwen3:0.6b; no deliberate hangs.
+
+name: server stall pressure (temporary)
+
+on:
+  push:
+    branches: [pressure/server-reply-stall-2]
+
+permissions:
+  contents: read
+
+env:
+  BASE_RUN: "47401419773"
+  BASE_SHA: 1f114305655f910bc47a982d4f9f07e7a0da5074
+
+concurrency:
+  group: server-stall-pressure
+  cancel-in-progress: true
+
+jobs:
+  package-win:
+    uses: ./.github/workflows/win-build.yml
+    with:
+      variants: XRT
+      msi: false
+
+  package-lin:
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/lin-build.yml
+    with:
+      variants: XRT-portable
+
+  pressure-win:
+    name: Pressure Windows
+    needs: package-win
+    runs-on: [self-hosted, windows, x64, npu, sweep]
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Clean workspace
+        shell: powershell
+        run: Remove-Item -Recurse -Force -ErrorAction SilentlyContinue base, fix, pressure-out
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/script
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fastflowlm-windows-${{ github.sha }}
+          path: fix
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fastflowlm-windows-${{ env.BASE_SHA }}
+          path: base
+          run-id: ${{ env.BASE_RUN }}
+          github-token: ${{ github.token }}
+      - name: Pressure
+        shell: powershell
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          Write-Host "runner $env:RUNNER_NAME"
+          Get-CimInstance Win32_Processor | Select-Object -First 1 Name | Format-List
+          Get-Process -Name flm -ErrorAction SilentlyContinue | Format-Table Id, Path
+          Get-FileHash base\flm.exe, fix\flm.exe | Format-Table Hash, Path
+          New-Item -ItemType Directory -Force pressure-out | Out-Null
+          python .github\script\server_stall_pressure.py --arm base=base\flm.exe --arm fix=fix\flm.exe --expect-clean fix --minutes 30 --minutes 45 --out pressure-out *>&1 | Tee-Object -FilePath pressure-out\pressure-out.log
+          if ($LASTEXITCODE -ne 0) { throw "pressure failed ($LASTEXITCODE)" }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: server-stall-pressure-win
+          path: pressure-out
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Clear stale flm
+        if: always()
+        shell: powershell
+        run: |
+          $work = Split-Path (Split-Path $env:GITHUB_WORKSPACE)
+          Get-Process -Name flm -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -and $_.Path.StartsWith($work, [StringComparison]::OrdinalIgnoreCase) } |
+            Stop-Process -Force -ErrorAction SilentlyContinue
+
+  pressure-lin:
+    name: Pressure Linux
+    needs: package-lin
+    runs-on: [self-hosted, linux, x64, npu, sweep]
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/script
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: portable
+          path: fix-package
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: portable
+          path: base-package
+          run-id: ${{ env.BASE_RUN }}
+          github-token: ${{ github.token }}
+      - name: Pressure
+        run: |
+          set -uo pipefail
+          rm -rf base fix pressure-out && mkdir -p base fix pressure-out
+          tar xzf "$(ls base-package/*_linux.tar.gz | head -1)" -C base
+          tar xzf "$(ls fix-package/*_linux.tar.gz | head -1)" -C fix
+          echo "runner ${RUNNER_NAME}"; grep -m1 "model name" /proc/cpuinfo
+          sha256sum base/flm-real fix/flm-real
+          python3 .github/script/server_stall_pressure.py --arm base=base/flm --arm fix=fix/flm --expect-clean fix \
+            --minutes 30 --minutes 45 --out pressure-out 2>&1 | tee pressure-out/pressure-out.log
+          exit "${PIPESTATUS[0]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: server-stall-pressure-lin
+          path: pressure-out
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Clear stale flm
+        if: always()
+        run: pkill -f "${GITHUB_WORKSPACE}/(base|fix)/flm" || true
