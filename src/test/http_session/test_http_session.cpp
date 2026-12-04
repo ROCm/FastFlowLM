@@ -231,6 +231,7 @@ void stop_during_rejection_drain() {
 // The only peer is our own ephemeral loopback server; use a bounded, synthetic response
 // so this exercises transport backpressure without a model or an external endpoint.
 void streaming_handoff(bool shutdown) {
+    LogCapture log;
     WebServer server("127.0.0.1", 0, true);
     server.set_io_threads(1);
     server.set_write_timeout(shutdown ? 20s : 400ms);
@@ -281,6 +282,7 @@ void streaming_handoff(bool shutdown) {
     } else {
         require(response(second, 200).body() == "ab", "queued streaming handler did not complete");
         server.stop();
+        require(log.count("Connection operation timed out") == 1, "a stalled response write lost its timeout log");
     }
     require(queued && producer.get(), "producer not queued/cancelled as expected");
     require(followers == (shutdown ? 0 : 1), shutdown ? "a stopped server started the queued request"
@@ -454,9 +456,6 @@ void idle_between_requests() {
     server.register_handler("POST", "/echo", [](const auto& request, auto reply, auto, auto, auto) {
         reply(request.body());
     });
-    server.register_handler("GET", "/big", [](const auto&, auto reply, auto, auto, auto) {
-        reply(std::string(8 * 1024 * 1024, 'x'));  // more than the unread peer's buffers hold
-    });
     server.register_handler("GET", "/slow", [](const auto&, auto reply, auto, auto, auto) {
         std::this_thread::sleep_for(800ms);
         reply("slow");
@@ -516,9 +515,8 @@ void idle_between_requests() {
                 "partial-header progress restarted the next request's deadline");
         expired(before, true, "a partial next header kept its slot or lost its timeout log");
     }
-    // One unparsed byte, a body or a reply in progress is not an idle pool entry: still logged.
-    for (const std::string bytes : {"G", "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\na",
-                                   "GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n"}) {
+    // One unparsed byte or a body in progress is not an idle pool entry: still logged.
+    for (const std::string bytes : {"G", "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\na"}) {
         auto peer = connect(io, server);
         beast::flat_buffer buffer;
         send(peer, "GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n");
