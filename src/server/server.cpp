@@ -575,19 +575,19 @@ void HttpSession::start_client_disconnect_monitor(std::shared_ptr<CancellationTo
         return;
     }
 
-    auto self = shared_from_this();
-    socket_.async_wait(tcp::socket::wait_read,
-        net::bind_executor(strand_, [self, token](beast::error_code ec) {
+    // Peek asynchronously; never receive synchronously on the strand. A read readiness can be
+    // stale (the header read already took those bytes), and a blocking peek would then hold the
+    // strand, and with it this request's reply and deadline, until the peer sends or closes.
+    auto peek_byte = std::make_shared<char>(0);
+    socket_.async_receive(net::buffer(peek_byte.get(), 1), tcp::socket::message_peek,
+        net::bind_executor(strand_, [self = shared_from_this(), token, peek_byte](beast::error_code ec, std::size_t bytes) {
             // A watcher of an earlier request on this connection has nothing left to cancel.
             if (!token || token != self->cancellation_token_ || token->cancelled() || token->completed()) {
                 return;
             }
 
-            if (!ec) {
-                char byte;
-                const auto bytes = self->socket_.receive(net::buffer(&byte, 1), tcp::socket::message_peek, ec);
-                if (!ec && bytes == 0) ec = net::error::eof;
-            }
+            // Bytes waiting (a pipelined request) mean the peer is still there; none means EOF.
+            if (!ec && bytes == 0) ec = net::error::eof;
             // An opted-in client may read its reply after FIN, then the connection closes.
             if (ec == net::error::eof && self->server_.allow_request_half_close_) {
                 self->close_after_reply();
