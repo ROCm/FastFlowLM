@@ -432,7 +432,7 @@ void minicpm_v_4_7_q80_npu_sequence::_set_modes(npu_sequence* seq, int proj_mode
 }
 
 /// @note  Same dataflow as the Qwen3.5-2B flash engine's lm_head phase (one linear BD per weight channel, 8 channels, logits on IT1 S2MM 0), sized by
-///        the MiniCPM shape: D = 1024, 485 rounds of 512 rows; each stream is 485 x 2 x 16 bf16 blocks (63.6 MB).
+///        the MiniCPM shape: D = 1024, 485 rounds of 512 rows; each stream is 485 x 4 x 2 Q8_0 blocks of 8,704 B (33.8 MB).
 void minicpm_v_4_7_q80_npu_sequence::gen_lm_head_in_layer_seq(npu_sequence* seq){
     const uint32_t rows = desc->get_lm_head_in_layer_rows();
     const uint32_t stream_size = desc->get_lm_head_in_layer_w_size() / minicpm_v_q80_desc::lm_head_streams / sizeof(bf16);

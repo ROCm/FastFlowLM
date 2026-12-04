@@ -337,14 +337,15 @@ struct minicpm_v_q80_mm_bfp16 {
 
     size_t layer_bytes(bool is_attn) const { return is_attn ? attn_bytes : linear_bytes; }
 
-    /// one layer's packed weights from the row-major bf16 tensors of model.q4nx
+    /// one layer's packed weights from the Q8_0 tensors of model.q4nx, dequantized to row-major bf16 first, so prefill
+    /// reads the weights decode reads (bf16(q * d), K = the descriptor's shape[0])
     void pack_layer(minicpm_v_q80_desc& d, int layer_idx, Q4NX& q4nx, buffer<u8>& dst) {
         const bool is_attn = d.is_attn_layer(layer_idx);
         u8* base = dst.data();
         auto load = [&](weight_desc_t& wd) {
             buffer<u8> w;
             q4nx.load_weights(w, wd.format_name(layer_idx));
-            return w;
+            return minicpm_v_q80_desc::dequant_q80_to_bf16(w, (int)wd.shape[0]);
         };
         auto pack = [&](proj_t p, const u8* rows) {
             mcv_q80_mm::pack_w(base + proj[p].w_off, reinterpret_cast<const uint16_t*>(rows), proj[p].N, proj[p].K);

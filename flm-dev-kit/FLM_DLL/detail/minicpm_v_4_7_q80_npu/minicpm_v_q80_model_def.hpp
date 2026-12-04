@@ -21,13 +21,14 @@
 /// tensor names are the qwen3.5 q4nx names because the weights come through the
 /// existing Qwen35 converter path.
 ///
-/// bf16 package (MiniCPM-V-4.7-1B-BF16-NPU2): every 2-D language weight is flm_bf16, stored row-major (N, K)
-/// in the file. The device buffers hold the decode kernel's block layout (FLM_Xclbin/MiniCPM_V_BF16/decoding,
-/// __BF16__): 32 rows x 64 columns per block, column-major inside the block, the two row blocks of a pair
-/// interleaved per 64 columns (copy_weight / reorder_cpy_bf16). The host matmuls read the same blocks
-/// (minicpm_v_q80_cpu::bf16_row_block). The descriptor shapes keep the Q4 engine's {K, N} order (shape[1] is
-/// the output dimension the up/gate slicing reads). The prefill matmuls on the array read a second, bfp16 copy
-/// packed at load (minicpm_v_q80_mm_bfp16.hpp).
+/// Q8_0 package (MiniCPM-V-4.7-1B-Q80-NPU2): every projection and the lm_head are flm_q80, stored as
+/// [rows / 32][K / 256] blocks of 8,704 B (256 bf16 scales, then 8,192 int8, both column-major). The device
+/// buffers hold the decode kernel's layout (FLM_Xclbin/MiniCPM_V_Q80/decoding, __Q8_0__): whole blocks, the two
+/// row blocks of a pair interleaved per 256 columns (reorder_cpy). The host matmuls read the same blocks
+/// (minicpm_v_q80_cpu::dequant_row_block). ssm_alpha / ssm_beta stay bf16 (the kernel's AB_QUANT_TYPE) in
+/// the bf16 block layout (reorder_cpy_bf16). The descriptor shapes keep the Q4 engine's {K, N} order (shape[1]
+/// is the output dimension the up/gate slicing reads). The prefill matmuls on the array read a second, bfp16
+/// copy packed at load from the Q8_0 blocks dequantized to bf16 (dequant_q80_to_bf16, minicpm_v_q80_mm_bfp16.hpp).
 ///
 /// Two points the port depends on and that must not be "fixed" without re-measuring:
 ///   * inv_freq[32] below is rope_theta = 1e7 over RoPE_DIM = 256 * 0.25 = 64, i.e.
@@ -107,6 +108,11 @@ struct minicpm_v_q80_desc {
         5.623413472e-06, 3.398208264e-06, 2.053524895e-06, 1.240937763e-06, 7.498942409e-07, 4.531583784e-07, 2.738419767e-07, 1.654817083e-07,
     };
 
+    /// @brief every projection and the lm_head; alpha/beta stay flm_bf16
+    static constexpr flm_dtype_t proj_dtype = flm_q80;
+    /// @brief bytes of one 32 x 256 Q8_0 block
+    static size_t q80_block_bytes() { return get_quantization_byte_size((size_t)QXNX_ROW_BLOCK_SIZE * QXNX_COL_BLOCK_SIZE, flm_q80); }
+
     int full_attention_interval = 4;
     int attn_idx;
     int lin_idx;
@@ -154,7 +160,8 @@ struct minicpm_v_q80_desc {
 
     inline size_t get_kv_cache_size(uint32_t MAX_L) const { return (size_t)MAX_L * (DK + DV); }
     inline size_t get_linear_cache_size() { return (size_t)(conv_kernel_size - 1) * (Linear_DQ + Linear_DK + Linear_DV) * sizeof(bf16) + (size_t)linear_num_v_heads * linear_v_head_dim * linear_qk_head_dim * sizeof(float); }
-    inline size_t get_lm_head_w_size() { return (size_t)vocab_size_padded * D * sizeof(bf16); }
+    /// @brief the DECODE=cpu lm_head buffer: the file's [rows / 32][D / 256] Q8_0 blocks, zero blocks up to vocab_size_padded rows
+    inline size_t get_lm_head_w_size() { return (size_t)vocab_size_padded / QXNX_ROW_BLOCK_SIZE * (D / QXNX_COL_BLOCK_SIZE) * q80_block_bytes(); }
     inline size_t get_conv_w_size() { return (size_t)conv_kernel_size * (Linear_DQ + Linear_DK + Linear_DV) * sizeof(bf16); }
     inline size_t get_s_offset() { return (size_t)(conv_kernel_size - 1) * (Linear_DQ + Linear_DK + Linear_DV); }
 
@@ -243,18 +250,18 @@ struct minicpm_v_q80_desc {
         for (size_t i = 0; i < num_hidden_layers; i++){
             if (is_attn_layer(i)){
                 auto layer = std::make_unique<minicpm_v_q80_attn_layer>();
-                layer->attn_k = weight_desc_t(flm_bf16, {D, DK}, "model.layers.%d.self_attn.k_proj.weight");
+                layer->attn_k = weight_desc_t(proj_dtype, {D, DK}, "model.layers.%d.self_attn.k_proj.weight");
                 layer->attn_k_norm = weight_desc_t(flm_bf16, {DH}, "model.layers.%d.self_attn.k_norm.weight");
                 layer->input_layer_norm = weight_desc_t(flm_bf16, {D}, "model.layers.%d.input_layernorm.weight");
-                layer->attn_q = weight_desc_t(flm_bf16, {D, DQ}, "model.layers.%d.self_attn.q_proj.weight");
+                layer->attn_q = weight_desc_t(proj_dtype, {D, DQ}, "model.layers.%d.self_attn.q_proj.weight");
                 layer->attn_q_norm = weight_desc_t(flm_bf16, {DH}, "model.layers.%d.self_attn.q_norm.weight");
-                layer->attn_v = weight_desc_t(flm_bf16, {D, DV}, "model.layers.%d.self_attn.v_proj.weight");
-                layer->ffn_down = weight_desc_t(flm_bf16, {intermediate_size, D}, "model.layers.%d.mlp.down_proj.weight");
-                layer->ffn_up = weight_desc_t(flm_bf16, {D, intermediate_size}, "model.layers.%d.mlp.up_proj.weight");
-                layer->ffn_gate = weight_desc_t(flm_bf16, {D, intermediate_size}, "model.layers.%d.mlp.gate_proj.weight");
+                layer->attn_v = weight_desc_t(proj_dtype, {D, DV}, "model.layers.%d.self_attn.v_proj.weight");
+                layer->ffn_down = weight_desc_t(proj_dtype, {intermediate_size, D}, "model.layers.%d.mlp.down_proj.weight");
+                layer->ffn_up = weight_desc_t(proj_dtype, {D, intermediate_size}, "model.layers.%d.mlp.up_proj.weight");
+                layer->ffn_gate = weight_desc_t(proj_dtype, {D, intermediate_size}, "model.layers.%d.mlp.gate_proj.weight");
                 layer->post_attntion_norm = weight_desc_t(flm_bf16, {D}, "model.layers.%d.post_attention_layernorm.weight");
-                layer->attn_output = weight_desc_t(flm_bf16, {DQ, D}, "model.layers.%d.self_attn.o_proj.weight");
-                layer->attn_gate = weight_desc_t(flm_bf16, {D, DQ}, "model.layers.%d.self_attn.q_proj.weight"); // special actully merged with q
+                layer->attn_output = weight_desc_t(proj_dtype, {DQ, D}, "model.layers.%d.self_attn.o_proj.weight");
+                layer->attn_gate = weight_desc_t(proj_dtype, {D, DQ}, "model.layers.%d.self_attn.q_proj.weight"); // special actully merged with q
                 if (!is_attn_helper_initialized) {
                     attn_proj_weights_helper.add_weight(layer->ffn_up);
                     attn_proj_weights_helper.add_weight(layer->ffn_gate);
@@ -274,22 +281,22 @@ struct minicpm_v_q80_desc {
             }
             else{
                 auto layer = std::make_unique<minicpm_v_q80_linear_layer>();
-                layer->linear_attn_qkv = weight_desc_t(flm_bf16, {D, Linear_DQ + Linear_DK + Linear_DV}, "model.layers.%d.linear_attn.qkv_proj.weight");
-                layer->attn_gate = weight_desc_t(flm_bf16, {D, Linear_DV}, "model.layers.%d.self_attn.gate_proj.weight");
+                layer->linear_attn_qkv = weight_desc_t(proj_dtype, {D, Linear_DQ + Linear_DK + Linear_DV}, "model.layers.%d.linear_attn.qkv_proj.weight");
+                layer->attn_gate = weight_desc_t(proj_dtype, {D, Linear_DV}, "model.layers.%d.self_attn.gate_proj.weight");
                 layer->ssm_a = weight_desc_t(flm_f32, {linear_num_v_heads_padded}, "model.layers.%d.linear_attn.ssm_a");
                 layer->ssm_alpha = weight_desc_t(flm_bf16, {D, linear_num_v_heads_padded}, "model.layers.%d.linear_attn.ssm_alpha_proj.weight");
                 layer->ssm_beta = weight_desc_t(flm_bf16, {D, linear_num_v_heads_padded}, "model.layers.%d.linear_attn.ssm_beta_proj.weight");
                 layer->ssm_conv1d = weight_desc_t(flm_bf16, {Linear_DV + Linear_DQ + Linear_DK, conv_kernel_size}, "model.layers.%d.linear_attn.ssm_conv1d.weight");
                 layer->ssm_dt = weight_desc_t(flm_f32, {linear_num_v_heads_padded}, "model.layers.%d.linear_attn.ssm_dt.bias");
                 layer->ssm_norm = weight_desc_t(flm_bf16, {linear_v_head_dim}, "model.layers.%d.linear_attn.ssm_norm.weight");
-                layer->ssm_out = weight_desc_t(flm_bf16, {Linear_DV, D}, "model.layers.%d.linear_attn.ssm_out_proj.weight");
+                layer->ssm_out = weight_desc_t(proj_dtype, {Linear_DV, D}, "model.layers.%d.linear_attn.ssm_out_proj.weight");
                 layer->ssm_alpha_cpu = weight_desc_t(flm_bf16, {D, linear_num_v_heads}, "model.layers.%d.linear_attn.ssm_alpha_proj.bf16.weight");
                 layer->ssm_beta_cpu = weight_desc_t(flm_bf16, {D, linear_num_v_heads}, "model.layers.%d.linear_attn.ssm_beta_proj.bf16.weight");
                 layer->post_attntion_norm = weight_desc_t(flm_bf16, {D}, "model.layers.%d.post_attention_layernorm.weight");
                 layer->input_layer_norm = weight_desc_t(flm_bf16, {D}, "model.layers.%d.input_layernorm.weight");
-                layer->ffn_down = weight_desc_t(flm_bf16, {intermediate_size, D}, "model.layers.%d.mlp.down_proj.weight");
-                layer->ffn_up = weight_desc_t(flm_bf16, {D, intermediate_size}, "model.layers.%d.mlp.up_proj.weight");
-                layer->ffn_gate = weight_desc_t(flm_bf16, {D, intermediate_size}, "model.layers.%d.mlp.gate_proj.weight");
+                layer->ffn_down = weight_desc_t(proj_dtype, {intermediate_size, D}, "model.layers.%d.mlp.down_proj.weight");
+                layer->ffn_up = weight_desc_t(proj_dtype, {D, intermediate_size}, "model.layers.%d.mlp.up_proj.weight");
+                layer->ffn_gate = weight_desc_t(proj_dtype, {D, intermediate_size}, "model.layers.%d.mlp.gate_proj.weight");
                 if (!is_linear_helper_initialized) {
                     linear_proj_weights_helper.add_weight(layer->ffn_up);
                     linear_proj_weights_helper.add_weight(layer->ffn_gate);
@@ -313,12 +320,26 @@ struct minicpm_v_q80_desc {
             }
         }
 
+        check_q80_alignment(static_cast<minicpm_v_q80_attn_layer&>(*weight_desc[attn_idx]).all());
+        check_q80_alignment(static_cast<minicpm_v_q80_linear_layer&>(*weight_desc[lin_idx]).all());
+
         attn_total_proj_weights_byte_size = attn_proj_weights_helper.get_size();
         attn_rms_weights_byte_size = attn_rms_weights_helper.get_size();
 
         linear_total_proj_weights_byte_size = linear_proj_weights_helper.get_size();
         linear_rms_weights_byte_size = linear_rms_weights_helper.get_size();
         linear_ssm_weights_byte_size = linear_ssm_weights_helper.get_size();
+    }
+
+    /// @brief every Q8_0 weight must start 64-byte aligned in its buffer: the kernel reads the scales with 512-bit loads,
+    ///        and a 32-byte aligned block gives shifted scales, not an error
+    static void check_q80_alignment(const std::vector<weight_desc_t*>& all) {
+        for (weight_desc_t* d : all) {
+            if (d->dtype == proj_dtype && d->offset % 64 != 0) {
+                throw std::runtime_error("minicpm_v_q80_desc: " + d->format_name(0) + " offset " + std::to_string(d->offset) +
+                                         " is not 64-byte aligned");
+            }
+        }
     }
 
     /// @brief bytes of one QXNX_ROW_BLOCK_SIZE x QXNX_COL_BLOCK_SIZE span of a weight in the device layout (the unit the decode
@@ -332,7 +353,7 @@ struct minicpm_v_q80_desc {
 
     /// @brief the decode kernel's bf16 weight block: QXNX_ROW_BLOCK_SIZE rows x BF16_COL_BLOCK columns, column-major
     static constexpr int BF16_COL_BLOCK = 64;
-    static constexpr int BF16_PAIR_BLOCKS = 2;
+    static constexpr int PAIR_BLOCKS = 2;
 
     /// @brief Copies one bf16 weight block (QXNX_ROW_BLOCK_SIZE rows from row0, BF16_COL_BLOCK columns from col0)
     ///        out of a row-major (rows_kept, K) matrix, column major; rows past rows_kept are zero.
@@ -363,32 +384,123 @@ struct minicpm_v_q80_desc {
         }
     }
 
-    /// @brief a row-major (N, K) bf16 weight from model.q4nx into the device buffer, in the decode kernel's block layout
+    /// @brief a Q8_0 weight of model.q4nx ([rows / 32][K / 256] blocks) into the device buffer in the decode kernel's
+    ///        layout: for each pair of row blocks, for each 256-column block, the pair's two blocks (FLM_Xclbin/MiniCPM_V_Q80/
+    ///        decoding/host reorder_cpy). Every projection has an even number of row blocks.
     static void copy_weight(u8* dst, const buffer<u8>& src, int K){
-        const int rows = (int)(src.size() / sizeof(bf16) / K);
-        reorder_cpy_bf16(dst, src.data(), rows, rows, K, BF16_PAIR_BLOCKS);
+        const size_t block = q80_block_bytes();
+        const int blocks_per_row = K / QXNX_COL_BLOCK_SIZE;
+        const size_t row_block_bytes = block * blocks_per_row;
+        if (K % QXNX_COL_BLOCK_SIZE != 0 || src.size() % (row_block_bytes * PAIR_BLOCKS) != 0) {
+            throw std::runtime_error("minicpm_v_q80_desc::copy_weight: " + std::to_string(src.size()) + " B is not whole Q8_0 row-block pairs of K = " +
+                                     std::to_string(K));
+        }
+        const int row_blocks = (int)(src.size() / row_block_bytes);
+        u8* d = dst;
+        for (int rb = 0; rb < row_blocks; rb += PAIR_BLOCKS) {
+            for (int cb = 0; cb < blocks_per_row; cb++) {
+                for (int i = 0; i < PAIR_BLOCKS; i++) {
+                    memcpy(d, src.data() + (size_t)(rb + i) * row_block_bytes + (size_t)cb * block, block);
+                    d += block;
+                }
+            }
+        }
+    }
+
+    /// @brief shift a positive integer right by `shift` bits, rounding to nearest even
+    static uint32_t shift_right_rne(uint32_t v, int shift){
+        if (shift <= 0) return v << -shift;
+        const uint32_t kept = v >> shift;
+        const uint32_t rest = v & ((1u << shift) - 1);
+        const uint32_t half = 1u << (shift - 1);
+        const bool round_up = rest > half || (rest == half && (kept & 1u));
+        return kept + (round_up ? 1u : 0u);
+    }
+
+    /// @brief bf16 bits of q * d, rounded to nearest even, in integer math only (exact for bf16 denormal scales whatever
+    ///        the FPU's flush-to-zero mode is)
+    static uint16_t q80_value_bf16(int8_t q, uint16_t d_bits){
+        const uint32_t d_exp = (d_bits >> 7) & 0xFFu;
+        const uint32_t d_mant = d_bits & 0x7Fu;
+        const uint16_t sign = (uint16_t)((d_bits & 0x8000u) ^ (q < 0 ? 0x8000u : 0u));
+        const uint32_t d_significand = d_exp ? (d_mant | 0x80u) : d_mant;
+        const uint32_t product = (uint32_t)(q < 0 ? -q : q) * d_significand;
+        if (product == 0) return sign;
+        // d = d_significand * 2^(d_field - 134), with d_field = 1 for denormals; a bf16 result is significand * 2^(field - 134)
+        const int d_field = d_exp ? (int)d_exp : 1;
+        const int top_bit = 31 - __builtin_clz(product);
+        const int result_field = d_field + top_bit - 7;
+        if (result_field >= 1) {
+            uint32_t significand = shift_right_rne(product, top_bit - 7);
+            int field = result_field;
+            if (significand == 0x100u) { significand >>= 1; field++; }
+            if (field >= 0xFF) return (uint16_t)(sign | 0x7F80u);
+            return (uint16_t)(sign | (uint32_t)field << 7 | (significand & 0x7Fu));
+        }
+        // a denormal result is exact: its mantissa field is product * 2^(d_field - 1), below 0x80
+        return (uint16_t)(sign | (product << (d_field - 1)));
+    }
+
+    /// @brief a Q8_0 weight of model.q4nx ([rows / 32][K / 256] blocks) as row-major (rows, K) bf16: bf16(q * d), the values the
+    ///        converter's quantizer was checked against (fake_quant "d5"; it keeps -0 where int8 has only 0). Feeds the
+    ///        prefill's bfp16 packing.
+    static buffer<u8> dequant_q80_to_bf16(const buffer<u8>& src, int K){
+        const size_t block = q80_block_bytes();
+        const int blocks_per_row = K / QXNX_COL_BLOCK_SIZE;
+        const size_t row_block_bytes = block * blocks_per_row;
+        if (K % QXNX_COL_BLOCK_SIZE != 0 || src.size() % row_block_bytes != 0) {
+            throw std::runtime_error("minicpm_v_q80_desc::dequant_q80_to_bf16: " + std::to_string(src.size()) + " B is not whole Q8_0 row blocks of K = " +
+                                     std::to_string(K));
+        }
+        const int row_blocks = (int)(src.size() / row_block_bytes);
+        constexpr int groups = QXNX_COL_BLOCK_SIZE / GGML_GROUP_SIZE;
+        buffer<u8> out((size_t)row_blocks * QXNX_ROW_BLOCK_SIZE * K * sizeof(bf16));
+        uint16_t* dst = reinterpret_cast<uint16_t*>(out.data());
+        #pragma omp parallel for schedule(static)
+        for (int rb = 0; rb < row_blocks; rb++) {
+            for (int cb = 0; cb < blocks_per_row; cb++) {
+                const u8* blk = src.data() + (size_t)rb * row_block_bytes + (size_t)cb * block;
+                const uint16_t* scales = reinterpret_cast<const uint16_t*>(blk);
+                const int8_t* qs = reinterpret_cast<const int8_t*>(blk + groups * QXNX_ROW_BLOCK_SIZE * sizeof(bf16));
+                for (int r = 0; r < QXNX_ROW_BLOCK_SIZE; r++) {
+                    uint16_t* row = dst + ((size_t)rb * QXNX_ROW_BLOCK_SIZE + r) * K + (size_t)cb * QXNX_COL_BLOCK_SIZE;
+                    for (int c = 0; c < QXNX_COL_BLOCK_SIZE; c++) {
+                        const uint16_t d = scales[(c / GGML_GROUP_SIZE) * QXNX_ROW_BLOCK_SIZE + r];
+                        row[c] = q80_value_bf16(qs[c * QXNX_ROW_BLOCK_SIZE + r], d);
+                    }
+                }
+            }
+        }
+        return out;
     }
 
     /// @brief lm_head as a run of layer.xclbin's projection engine (mode 2): 8 weight streams one after another; stream (col, ch) holds,
-    ///        per 512-row round, row-block pair round * 8 + stream in reorder_cpy_bf16's order; rows past the file are zero.
+    ///        per 512-row round, row-block pair round * 8 + stream: for each 256-column block the pair's two whole Q8_0 blocks (no halves,
+    ///        no padding); row blocks past the file are zero. FLM_Xclbin/MiniCPM_V_Q80/decoding/host reorder_cpy_lm_head_in_layer_q80.
     static constexpr int lm_head_streams = 8;
     static constexpr int lm_head_rows_per_round = 512;
     inline int get_lm_head_in_layer_rows() const { return (vocab_size + lm_head_rows_per_round - 1) / lm_head_rows_per_round * lm_head_rows_per_round; }
-    inline size_t get_lm_head_in_layer_w_size() const { return (size_t)get_lm_head_in_layer_rows() * D * sizeof(bf16); }
+    inline size_t get_lm_head_in_layer_w_size() const { return (size_t)get_lm_head_in_layer_rows() / QXNX_ROW_BLOCK_SIZE * (D / QXNX_COL_BLOCK_SIZE) * q80_block_bytes(); }
 
     void reorder_cpy_lm_head_in_layer(u8 *dst, const buffer<u8> &src) const
     {
-        const int rows_kept = std::min<int>(src.size() / sizeof(bf16) / D, get_lm_head_in_layer_rows());
+        const size_t block = q80_block_bytes();
+        const int blocks_per_row = D / QXNX_COL_BLOCK_SIZE;
+        const int stored_row_blocks = (int)(src.size() / block / blocks_per_row);
         const int rounds = get_lm_head_in_layer_rows() / lm_head_rows_per_round;
-        const int pair_rows = BF16_PAIR_BLOCKS * QXNX_ROW_BLOCK_SIZE;
-        const bf16* s = reinterpret_cast<const bf16*>(src.data());
-        bf16* d = reinterpret_cast<bf16*>(dst);
+        u8* d = dst;
         for (int stream = 0; stream < lm_head_streams; stream++) {
             for (int r = 0; r < rounds; r++) {
-                const int row0 = (r * lm_head_streams + stream) * pair_rows;
-                for (int col0 = 0; col0 < (int)D; col0 += BF16_COL_BLOCK) {
-                    for (int i = 0; i < BF16_PAIR_BLOCKS; i++) {
-                        d = copy_bf16_block(d, s, rows_kept, D, row0 + i * QXNX_ROW_BLOCK_SIZE, col0);
+                const int pair = r * lm_head_streams + stream;
+                for (int cb = 0; cb < blocks_per_row; cb++) {
+                    for (int i = 0; i < PAIR_BLOCKS; i++) {
+                        const int row_block = pair * PAIR_BLOCKS + i;
+                        if (row_block < stored_row_blocks) {
+                            memcpy(d, src.data() + ((size_t)row_block * blocks_per_row + cb) * block, block);
+                        } else {
+                            memset(d, 0, block);
+                        }
+                        d += block;
                     }
                 }
             }

@@ -48,7 +48,7 @@ struct minicpm_v_4_7_q80_npu_sequence{
 
     static constexpr uint32_t attn_qk_addr = 53248;
     static constexpr uint32_t attn_kv_addr = 53536;
-    // Layer design with the lm_head phase (layer.xclbin = FLM_Xclbin/MiniCPM_V_BF16/decoding built for QWEN3_5_08B_BF16_SL): every run starts by
+    // Layer design with the lm_head phase (layer.xclbin = FLM_Xclbin/MiniCPM_V_Q80/decoding built for QWEN3_5_08B_Q80_SL; same RTP addresses as BF16_SL): every run starts by
     // reading a mode RTP that the host writes and releases with lock 6. The engine sets lm_in_layer and stateless for every decode on the array.
     static constexpr uint32_t proj_mode_addr = 33280;
     static constexpr uint32_t ct_lock_base = 0x1F000;
@@ -62,7 +62,7 @@ struct minicpm_v_4_7_q80_npu_sequence{
     static constexpr int rms_mode_attn = 2;
     static constexpr int rms_mode_lm_head = 3;
     bool lm_in_layer = false;
-    /// layer.xclbin (the design built with STATELESS_X, FLM_Xclbin/MiniCPM_V_BF16/decoding MODEL_TYPE=QWEN3_5_08B_BF16_SL): nothing but DDR
+    /// layer.xclbin (the design built with STATELESS_X, FLM_Xclbin/MiniCPM_V_Q80/decoding MODEL_TYPE=QWEN3_5_08B_Q80_SL): nothing but DDR
     /// carries state from one run to the next. Every layer run sends x in and receives the new x, and the attention run writes its context-length RTPs
     /// itself, so a firmware design reload between two runs (another process's command) cannot change the result. Implies lm_in_layer.
     bool stateless = false;
@@ -109,7 +109,7 @@ struct minicpm_v_4_7_q80_npu_sequence{
     int mvm_pending_ = 0;
     int mvm_set_ = 0;
     void _set_modes(npu_sequence* seq, int proj_mode, int rms_mode);
-    /// @brief the lm_head as a run of the layer design: final RMS norm, then the bf16 head streamed through the projection cores (8 weight streams)
+    /// @brief the lm_head as a run of the layer design: final RMS norm, then the Q8_0 head streamed through the projection cores (8 weight streams)
     void gen_lm_head_in_layer_seq(npu_sequence* seq);
 
     void _gen_linear_sequence(npu_sequence* seq, bool is_first = true);

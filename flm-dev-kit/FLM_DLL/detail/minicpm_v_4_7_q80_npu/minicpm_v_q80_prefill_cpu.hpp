@@ -10,9 +10,10 @@
 /// reads (reorder_cpy'd q4_k / q8_0 blocks, the conv/recurrent state in the kv-cache slot,
 /// the [K | V] attention cache) and leaves behind *exactly* what the array leaves behind, so
 /// any single stage can move between host and array without touching its neighbours.
-/// bf16 package: BODY_LAYOUT is the decode kernel's bf16 block layout (minicpm_v_q80_desc::copy_weight),
-/// LM_HEAD_LAYOUT (host lm_head, DECODE=cpu builds only) plain row-major bf16; both read by
-/// bf16_row_block(). The q4_k / q8_0 decoders below are kept from the Q4 engine and unused.
+/// Q8_0 package: BODY_LAYOUT is the decode kernel's Q8_0 layout (minicpm_v_q80_desc::copy_weight, row-block
+/// pairs), LM_HEAD_LAYOUT (host lm_head, DECODE=cpu builds only) the file's own block order; both read by
+/// dequant_row_block()'s q8_0 decoder (exact q * d in fp32, as the decode kernel computes it). The bf16 and
+/// q4_k decoders below are kept from the bf16 / Q4 engines and unused.
 ///
 /// It lives apart from minicpm_v_q80_prefill.hpp only to keep the CPU section (S3) and the NPU
 /// prefill section (S5) off each other's files; it is the one deviation from the qwen3_5vl
@@ -252,10 +253,10 @@ namespace minicpm_v_q80_cpu {
         int streams;   //!< contiguous halves per band (1 = plain interleave)
     };
 
-    /// every projection in proj_weights: bf16 blocks of 32 rows x 64 columns, row-block pairs (minicpm_v_q80_desc::copy_weight)
-    static constexpr weight_layout BODY_LAYOUT    = {flm_bf16, 2, 1};
-    /// lm_head_weights of a DECODE=cpu build: plain row-major bf16, vocab_size_padded rows, the rows past the file's zero
-    static constexpr weight_layout LM_HEAD_LAYOUT = {flm_bf16, 1, 1};
+    /// every projection in proj_weights: Q8_0 blocks, row-block pairs (minicpm_v_q80_desc::copy_weight)
+    static constexpr weight_layout BODY_LAYOUT    = {flm_q80, 2, 1};
+    /// lm_head_weights of a DECODE=cpu build: the file's Q8_0 blocks in row-block order, zero blocks up to vocab_size_padded rows
+    static constexpr weight_layout LM_HEAD_LAYOUT = {flm_q80, 1, 1};
 
     inline size_t block_bytes(flm_dtype_t dtype) {
         return get_quantization_byte_size((size_t)QB_ROWS * QB_COLS, dtype);

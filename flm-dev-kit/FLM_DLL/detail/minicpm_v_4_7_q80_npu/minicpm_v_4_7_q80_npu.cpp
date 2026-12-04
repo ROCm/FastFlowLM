@@ -52,7 +52,7 @@ minicpm_v_4_7_q80_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_inst
         lin.ssm_beta_cpu.indp();
     }
 
-    // Decode is layer.xclbin only: the bf16 decode design (FLM_Xclbin/MiniCPM_V_BF16/decoding, QWEN3_5_08B_BF16_SL) with the lm_head as one more
+    // Decode is layer.xclbin only: the Q8_0 decode design (FLM_Xclbin/MiniCPM_V_Q80/decoding, QWEN3_5_08B_Q80_SL) with the lm_head as one more
     // run of it (mode 2). Every run takes x from DDR and gives it back, so other processes' NPU commands between two runs cannot corrupt a token.
     // This model has no lm_head.xclbin and no layer_lm*.xclbin. With DECODE=cpu nothing is registered and a token runs through the prefill graph
     // at L = 1 plus a host lm_head.
@@ -274,7 +274,7 @@ void minicpm_v_4_7_q80_npu::Impl::_load_vision(){
 
 void minicpm_v_4_7_q80_npu::Impl::load_weights(Q4NX& q4nx){
     if (!q4nx.has_tensor("model.embed_tokens.weight")){
-        throw std::runtime_error("minicpm_v_4_7_q80_npu: model.q4nx has no model.embed_tokens.weight (not a bf16 package?)");
+        throw std::runtime_error("minicpm_v_4_7_q80_npu: model.q4nx has no model.embed_tokens.weight (not a MiniCPM-V-4.7 package?)");
     }
     this->embedding = std::make_unique<minicpm_v_q80_embedding_mapped>(desc.vocab_size, desc.D);
     this->embedding->init_weights(q4nx, utils::path_join(config.model_path, "model.q4nx"), "model.embed_tokens");
@@ -299,14 +299,17 @@ void minicpm_v_4_7_q80_npu::Impl::load_weights(Q4NX& q4nx){
 #endif
     }
     {
-        // bf16 (rows, D) row-major in the file; the buffer was zeroed, so rows past the file stay zero
+        // Q8_0 [rows / 32][D / 256] blocks in the file; the buffer was zeroed, so row blocks past the file stay zero
         buffer<u8> lm_head_w;
         q4nx.load_weights(lm_head_w, "lm_head.weight");
-        const size_t row_major_bytes = (size_t)desc.get_lm_head_in_layer_rows() * desc.D * sizeof(bf16);
-        if (lm_head_w.size() > std::min(row_major_bytes, this->lm_head_weights.size()) || lm_head_w.size() % (desc.D * sizeof(bf16)) != 0){
+        const size_t row_block_bytes = (size_t)(desc.D / QXNX_COL_BLOCK_SIZE) * minicpm_v_q80_desc::q80_block_bytes();
+        const size_t in_layer_bytes = (size_t)desc.get_lm_head_in_layer_rows() / QXNX_ROW_BLOCK_SIZE * row_block_bytes;
+        const size_t max_bytes = std::min(in_layer_bytes, this->lm_head_weights.size());
+        if (lm_head_w.size() > max_bytes || lm_head_w.size() % row_block_bytes != 0 ||
+            lm_head_w.size() / row_block_bytes * QXNX_ROW_BLOCK_SIZE < desc.vocab_size){
             throw std::runtime_error("minicpm_v_4_7_q80_npu: lm_head.weight is " + std::to_string(lm_head_w.size()) +
-                                     " B, expected bf16 rows of " + std::to_string(desc.D) + " and at most " +
-                                     std::to_string(std::min(row_major_bytes, this->lm_head_weights.size())) + " B");
+                                     " B, expected Q8_0 row blocks of " + std::to_string(row_block_bytes) + " B covering " +
+                                     std::to_string(desc.vocab_size) + " rows and at most " + std::to_string(max_bytes) + " B (not a Q8_0 package?)");
         }
 #if MINICPM_V_DECODE_ON_NPU
         desc.reorder_cpy_lm_head_in_layer(this->lm_head_weights.data(), lm_head_w);
@@ -319,7 +322,7 @@ void minicpm_v_4_7_q80_npu::Impl::load_weights(Q4NX& q4nx){
     this->_check_descriptors(q4nx);
 #if MINICPM_V_MM_ON_NPU
     {
-        // bfp16 copies of the prefill projections, packed from the file's row-major bf16 tensors (round to nearest even)
+        // bfp16 copies of the prefill projections, packed from the file's Q8_0 tensors dequantized to bf16 (round to nearest even)
         time_utils::time_point t0 = time_utils::now();
         size_t bytes = 0;
         for (int i = 0; i < desc.num_hidden_layers; i++){
@@ -970,7 +973,7 @@ buffer<bf16> minicpm_v_4_7_q80_npu::Impl::get_logits(buffer<bf16>& predict){
 }
 
 /// @brief the lm_head on the host (DECODE=cpu builds): final RMSNorm of x[0, D) by the weight the
-///        loader stored behind it at x[D, 2D), then the bf16 matvec over the row-major lm_head.
+///        loader stored behind it at x[D, 2D), then the matvec over the file's Q8_0 lm_head blocks.
 void minicpm_v_4_7_q80_npu::Impl::_lm_head_host(){
     buffer<bf16> normed(desc.D);
     mcv_q80_cpu_func::_rms_norm(normed.data(), this->x.data(), this->x.data() + desc.D, desc.D, 1, 0, 0);

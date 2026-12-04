@@ -72,7 +72,7 @@ struct minicpm_v_4_7_q80_npu::Impl{
 
     buffer<bf16> x;
     /// @brief bf16 token embedding table, model.embed_tokens.weight (mapped from model.q4nx,
-    ///        copied if it cannot be mapped). The bf16 package always stores it.
+    ///        copied if it cannot be mapped). The Q8_0 package stores it as bf16 (never rows of the Q8_0 lm_head).
     std::unique_ptr<minicpm_v_q80_embedding_mapped> embedding;
 
     /// @brief token embedding lookup
