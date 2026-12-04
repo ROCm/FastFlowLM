@@ -5,7 +5,10 @@
 # pull request (branch pressure/server-reply-stall-2 only, never merged). Builds the XRT packages of this commit
 # (the fix) and runs .github/script/server_stall_pressure.py on an NPU runner of each OS: first main's package
 # (1f114305, Build and Test run 47401419773, the base arm, reported only), then this commit's package, which
-# must finish with no stalled or failed request. Ordinary chat traffic on qwen3:0.6b; no deliberate hangs.
+# must finish with no stalled or failed request. Then four clients at once: the first PR head's package (prev4,
+# Build and Test run 47426486471, reported only; its reactor peek kept closed connections' slots) and this
+# commit's package (fix4), which must finish with no 503 or other failure. Ordinary chat traffic on qwen3:0.6b;
+# no deliberate hangs.
 
 name: server stall pressure (temporary)
 
@@ -19,6 +22,8 @@ permissions:
 env:
   BASE_RUN: "47401419773"
   BASE_SHA: 1f114305655f910bc47a982d4f9f07e7a0da5074
+  PREV_RUN: "47426486471"
+  PREV_SHA: b827814e84d987dc2f95dad000096535f53cd40c
 
 concurrency:
   group: server-stall-pressure
@@ -43,14 +48,14 @@ jobs:
     name: Pressure Windows
     needs: package-win
     runs-on: [self-hosted, windows, x64, npu, sweep]
-    timeout-minutes: 150
+    timeout-minutes: 200
     permissions:
       contents: read
       actions: read
     steps:
       - name: Clean workspace
         shell: powershell
-        run: Remove-Item -Recurse -Force -ErrorAction SilentlyContinue base, fix, pressure-out
+        run: Remove-Item -Recurse -Force -ErrorAction SilentlyContinue base, fix, prev, pressure-out
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -65,6 +70,12 @@ jobs:
           path: base
           run-id: ${{ env.BASE_RUN }}
           github-token: ${{ github.token }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fastflowlm-windows-${{ env.PREV_SHA }}
+          path: prev
+          run-id: ${{ env.PREV_RUN }}
+          github-token: ${{ github.token }}
       - name: Pressure
         shell: powershell
         env:
@@ -73,9 +84,11 @@ jobs:
           Write-Host "runner $env:RUNNER_NAME"
           Get-CimInstance Win32_Processor | Select-Object -First 1 Name | Format-List
           Get-Process -Name flm -ErrorAction SilentlyContinue | Format-Table Id, Path
-          Get-FileHash base\flm.exe, fix\flm.exe | Format-Table Hash, Path
+          Get-FileHash base\flm.exe, fix\flm.exe, prev\flm.exe | Format-Table Hash, Path
           New-Item -ItemType Directory -Force pressure-out | Out-Null
-          python .github\script\server_stall_pressure.py --arm base=base\flm.exe --arm fix=fix\flm.exe --expect-clean fix --minutes 30 --minutes 45 --out pressure-out *>&1 | Tee-Object -FilePath pressure-out\pressure-out.log
+          python .github\script\server_stall_pressure.py --arm base=base\flm.exe --arm fix=fix\flm.exe --arm prev4=prev\flm.exe --arm fix4=fix\flm.exe `
+            --expect-clean fix --expect-clean fix4 --minutes 30 --minutes 45 --minutes 10 --minutes 20 `
+            --clients 1 --clients 1 --clients 4 --clients 4 --out pressure-out *>&1 | Tee-Object -FilePath pressure-out\pressure-out.log
           if ($LASTEXITCODE -ne 0) { throw "pressure failed ($LASTEXITCODE)" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -97,7 +110,7 @@ jobs:
     name: Pressure Linux
     needs: package-lin
     runs-on: [self-hosted, linux, x64, npu, sweep]
-    timeout-minutes: 150
+    timeout-minutes: 200
     permissions:
       contents: read
       actions: read
@@ -116,16 +129,24 @@ jobs:
           path: base-package
           run-id: ${{ env.BASE_RUN }}
           github-token: ${{ github.token }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: portable
+          path: prev-package
+          run-id: ${{ env.PREV_RUN }}
+          github-token: ${{ github.token }}
       - name: Pressure
         run: |
           set -uo pipefail
-          rm -rf base fix pressure-out && mkdir -p base fix pressure-out
+          rm -rf base fix prev pressure-out && mkdir -p base fix prev pressure-out
           tar xzf "$(ls base-package/*_linux.tar.gz | head -1)" -C base
           tar xzf "$(ls fix-package/*_linux.tar.gz | head -1)" -C fix
+          tar xzf "$(ls prev-package/*_linux.tar.gz | head -1)" -C prev
           echo "runner ${RUNNER_NAME}"; grep -m1 "model name" /proc/cpuinfo
-          sha256sum base/flm-real fix/flm-real
-          python3 .github/script/server_stall_pressure.py --arm base=base/flm --arm fix=fix/flm --expect-clean fix \
-            --minutes 30 --minutes 45 --out pressure-out 2>&1 | tee pressure-out/pressure-out.log
+          sha256sum base/flm-real fix/flm-real prev/flm-real
+          python3 .github/script/server_stall_pressure.py --arm base=base/flm --arm fix=fix/flm --arm prev4=prev/flm \
+            --arm fix4=fix/flm --expect-clean fix --expect-clean fix4 --minutes 30 --minutes 45 --minutes 10 \
+            --minutes 20 --clients 1 --clients 1 --clients 4 --clients 4 --out pressure-out 2>&1 | tee pressure-out/pressure-out.log
           exit "${PIPESTATUS[0]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -136,4 +157,4 @@ jobs:
           retention-days: 14
       - name: Clear stale flm
         if: always()
-        run: pkill -f "${GITHUB_WORKSPACE}/(base|fix)/flm" || true
+        run: pkill -f "${GITHUB_WORKSPACE}/(base|fix|prev)/flm" || true

@@ -9,6 +9,8 @@ Each arm (name=path to flm) gets its own `flm serve` (the CI harness's FlmServer
          chat, then GETs up to the per-connection cap) and the EOF after the 100th reply;
   bad    400 replies for bad seed / repeat_last_n, streamed and not, then a 200;
   plain  a plain and a streamed chat.
+With several clients, a 503 at the connection cap is a failure: a connection whose client
+has closed must free its slot at once, not at the idle deadline.
 A request with no reply within --timeout seconds is a stall. Arms named in --expect-clean
 must finish with no stall and no other failure; the others are reported only.
 Standard library only.
@@ -154,17 +156,19 @@ def main() -> int:
     ap.add_argument("--arm", action="append", required=True, help="name=path/to/flm, run in order")
     ap.add_argument("--expect-clean", action="append", default=[], help="arm that must have no stall/failure")
     ap.add_argument("--minutes", type=float, action="append", help="per arm, in --arm order (last repeats)")
-    ap.add_argument("--clients", type=int, default=1)
+    ap.add_argument("--clients", type=int, action="append", help="per arm, in --arm order (last repeats)")
     ap.add_argument("--timeout", type=float, default=20.0)
     ap.add_argument("--model", default="qwen3:0.6b")
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     minutes = args.minutes or [30.0]
+    clients = args.clients or [1]
     summary = {}
     for k, arm in enumerate(args.arm):
         name, flm = arm.split("=", 1)
         args.minutes = minutes[min(k, len(minutes) - 1)]
+        args.clients = clients[min(k, len(clients) - 1)]
         print(f"=== arm {name}: {flm}, {args.minutes} min, {args.clients} clients", flush=True)
         summary[name] = run_arm(name, flm, args, args.out)
         r = summary[name]
