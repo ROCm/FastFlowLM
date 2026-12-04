@@ -38,6 +38,7 @@
 ///     same tensor twice and splits it.
 #ifndef __MINICPM_V_Q80_MODEL_DEF_HPP__
 #define __MINICPM_V_Q80_MODEL_DEF_HPP__
+#include <bit>
 #include <memory>
 #include "lm_config.hpp"
 #include "weight_desc.hpp"
@@ -428,7 +429,7 @@ struct minicpm_v_q80_desc {
         if (product == 0) return sign;
         // d = d_significand * 2^(d_field - 134), with d_field = 1 for denormals; a bf16 result is significand * 2^(field - 134)
         const int d_field = d_exp ? (int)d_exp : 1;
-        const int top_bit = 31 - __builtin_clz(product);
+        const int top_bit = (int)std::bit_width(product) - 1;
         const int result_field = d_field + top_bit - 7;
         if (result_field >= 1) {
             uint32_t significand = shift_right_rne(product, top_bit - 7);
