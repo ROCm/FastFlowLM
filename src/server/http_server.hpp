@@ -313,7 +313,12 @@ private:
     void drain_unread_request();
     void release_slot();
     void on_read(beast::error_code ec, bool cors);
-    void arm_deadline(std::chrono::milliseconds timeout);
+    /// \param between_requests a reused connection awaits its next header: expiry with no byte of it is not logged
+    void arm_deadline(std::chrono::milliseconds timeout, bool between_requests = false);
+    /// On the strand: no byte of the next request is parsed, buffered or waiting in the socket.
+    bool next_request_unstarted();
+    /// On the strand, from the header completion after a possibly idle expiry closed the socket.
+    void end_idle_expiry();
     void clear_deadline();
     void finish(bool failed);
     /// \return true when the handler was queued and reports its own return (handler_returned)
@@ -330,6 +335,8 @@ private:
     net::strand<net::any_io_executor> strand_;
     net::steady_timer deadline_;
     std::uint64_t operation_ = 0;
+    /// The next header's deadline closed the socket; its read completion ends the connection. Strand-only.
+    bool idle_expired_ = false;
     /// A fresh parser for every request; the buffer below keeps bytes of the next one.
     std::optional<http::request_parser<http::string_body>> parser_{std::in_place};
     ///@brief buffer

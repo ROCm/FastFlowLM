@@ -276,10 +276,11 @@ void HttpSession::read_request() {
     res_ = {};
     parser_.emplace();
     parser_->body_limit(server_.get_max_body_size_bytes());
-    arm_deadline(server_.idle_timeout_);
+    arm_deadline(server_.idle_timeout_, requests_ > 0);
     http::async_read_header(socket_, buffer_, *parser_,
         net::bind_executor(strand_, [self = shared_from_this()](beast::error_code ec, size_t) {
             self->clear_deadline();
+            if (self->idle_expired_) { self->end_idle_expiry(); return; }
             if (ec || self->parser_->is_done()) self->on_read(ec, self->server_.cors);
             else self->read_body(self->server_.cors);
         }));
@@ -323,14 +324,39 @@ void HttpSession::close_connection() {
     net::dispatch(strand_, [self = shared_from_this()] { self->finish(true); });
 }
 
-void HttpSession::arm_deadline(std::chrono::milliseconds timeout) {
+void HttpSession::arm_deadline(std::chrono::milliseconds timeout, bool between_requests) {
     deadline_.expires_after(timeout);
-    deadline_.async_wait([self = shared_from_this(), operation = ++operation_](beast::error_code ec) {
+    deadline_.async_wait([self = shared_from_this(), operation = ++operation_, between_requests](beast::error_code ec) {
         if (!ec && operation == self->operation_) {
+            if (between_requests && self->next_request_unstarted()) {
+                // A read may already hold bytes Beast has not committed yet (IOCP fills the buffer
+                // before its completion runs). Close now; the header completion, which closing
+                // guarantees, decides whether this was an idle pooled connection.
+                self->idle_expired_ = true;
+                beast::error_code ignored;
+                self->socket_.shutdown(tcp::socket::shutdown_both, ignored);
+                self->socket_.close(ignored);
+                return;
+            }
             header_print("TCP", "Connection operation timed out");
             self->finish(true);
         }
     });
+}
+
+// Beast keeps an incomplete header in buffer_ until it parses whole.
+bool HttpSession::next_request_unstarted() {
+    beast::error_code ec;
+    const auto waiting = socket_.available(ec);
+    return !ec && waiting == 0 && buffer_.size() == 0 && !(parser_ && parser_->got_some());
+}
+
+// The header read of an expired reused connection completed, even with a whole request: drop it.
+// Only an idle pooled connection, with no byte of a next request, expires unlogged.
+void HttpSession::end_idle_expiry() {
+    if (connection_released_.load()) return;
+    if (buffer_.size() || parser_->got_some()) header_print("TCP", "Connection operation timed out");
+    finish(true);
 }
 
 void HttpSession::clear_deadline() {
