@@ -24,7 +24,7 @@ def real_catalog() -> dict[str, dict]:
 # every family needed one (a model's pull request cannot carry the line:
 # npu_test/ is in devkit_swap.py's SWAP_CI_PATHS). A new family needs no line
 # now; drop a family here once its entry is in src/model_list.json.
-PR_CHAT_AHEAD_OF_CATALOG = {"minicpm-v-4.7-bf16", "qwen3.5-dflash2"}
+PR_CHAT_AHEAD_OF_CATALOG = {"minicpm-v-4.7-bf16", "minicpm-v-4.7-q80", "qwen3.5-dflash2"}
 
 
 class Tables(unittest.TestCase):
