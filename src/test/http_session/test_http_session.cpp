@@ -285,6 +285,7 @@ void streaming_handoff(bool shutdown) {
         require(log.count("Connection operation timed out") == 1, "a stalled response write lost its timeout log");
     }
     require(queued && producer.get(), "producer not queued/cancelled as expected");
+    if (shutdown) require(log.count("Connection operation timed out") == 0, "clean shutdown logged a timeout");
     require(followers == (shutdown ? 0 : 1), shutdown ? "a stopped server started the queued request"
                                                        : "the queued request did not run exactly once");
     require(server.get_active_connections() == 0 && !server.accelerator_status().first && server.get_active_requests() == 0,
@@ -446,11 +447,10 @@ void close_matrix() {
 void idle_between_requests() {
     LogCapture log;  // outlives the server's threads
     WebServer server("127.0.0.1", 0, true);
-    server.set_io_threads(1);
+    server.set_io_threads(2);
     server.set_max_connections(1);
     server.set_idle_timeout(500ms);
     server.set_read_timeout(500ms);
-    server.set_write_timeout(500ms);
     std::promise<bool> noticed;
     server.register_handler("GET", "/ok", [](const auto&, auto reply, auto, auto, auto) { reply("ok"); });
     server.register_handler("POST", "/echo", [](const auto& request, auto reply, auto, auto, auto) {
@@ -473,7 +473,7 @@ void idle_between_requests() {
         return server.get_active_connections() == 0;
     };
     const auto timeouts = [&] { return log.count("Connection operation timed out"); };
-    // The server ended the connection at a deadline (the slot is released after the log line).
+    // For a header or body already in progress, the timeout is logged before closing.
     const auto expired = [&](std::size_t before, bool logged, const char* what) {
         require(released(), what);
         require(timeouts() - before == (logged ? 1u : 0u), what);
@@ -485,17 +485,20 @@ void idle_between_requests() {
         require(kept(peer, buffer, 200).body() == "slow", "slow reply changed");
         send(peer, "GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n");
         require(kept(peer, buffer, 200).body() == "ok", "handling time counted against the next header");
+        const auto start = std::chrono::steady_clock::now();
         const auto before = timeouts();
         auto other = connect(io, server);
         send(other, "GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n");
         response(other, 503);  // the idle connection still holds the only slot
         other.close();  // ends the rejection's drain now, not at its own 5 s deadline
-        const auto start = std::chrono::steady_clock::now();
         char byte;
         beast::error_code ec;
         peer.read_some(net::buffer(&byte, 1), ec);
         const auto idle = std::chrono::steady_clock::now() - start;
         require(ec == net::error::eof && idle > 300ms && idle < 2s, "idle connection did not end at its deadline");
+        auto replacement = connect(io, server);
+        send(replacement, "GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        response(replacement, 200);
         expired(before, false, "an idle reused connection kept its slot or logged its expected expiry");
     }
     {
@@ -524,6 +527,14 @@ void idle_between_requests() {
         const auto before = timeouts();
         send(peer, bytes);
         expired(before, true, ("a reused connection lost its timeout log after '" + bytes.substr(0, 16) + "'").c_str());
+    }
+    {
+        auto peer = connect(io, server);
+        beast::flat_buffer buffer;
+        const auto before = timeouts();
+        send(peer, "GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\nG");
+        kept(peer, buffer, 200);
+        expired(before, true, "a pipelined partial header was mistaken for an idle connection");
     }
     {
         const auto before = timeouts();
