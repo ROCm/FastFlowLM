@@ -57,11 +57,20 @@ size_t write_rows(const model& m, const std::string& key, const std::vector<int>
     return ids.size();
 }
 
-/// \brief the top-100 log-probabilities after every position
-size_t write_logits(model& m, const std::string& key, const std::vector<int>& ids, FILE* out) {
+/// \brief the top-100 log-probabilities after every position; decode > 0: the last decode positions one token per pass
+///        (timed alone), the ones before in passes of chunk tokens (top-100 of the last decode positions only)
+size_t write_logits(model& m, const std::string& key, const std::vector<int>& ids, FILE* out, int decode, int chunk) {
     std::vector<int> idx(VOCAB);
     m.reset();
-    m.run_all(ids.data(), (int)ids.size(), [&](int pos, const float* lg) {
+    int first = 0;
+    if (decode > 0) {
+        first = std::max(0, (int)ids.size() - decode);
+        if (first > 0) m.run(ids.data(), first, nullptr);
+        m.set_chunk(1);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    m.run_all(ids.data() + first, (int)ids.size() - first, [&](int p, const float* lg) {
+        const int pos = first + p;
         float mx = lg[0];
         for (int i = 1; i < VOCAB; ++i) mx = std::max(mx, lg[i]);
         double s = 0;
@@ -74,6 +83,12 @@ size_t write_logits(model& m, const std::string& key, const std::vector<int>& id
         std::fprintf(out, "\n");
     });
     std::fflush(out);
+    if (decode > 0) {
+        const int n = (int)ids.size() - first;
+        std::fprintf(stderr, "%s decode of %d tokens after %d: %.1f ms/token\n", key.c_str(), n, first,
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / std::max(n, 1));
+        m.set_chunk(chunk);
+    }
     return ids.size();
 }
 
@@ -81,7 +96,7 @@ size_t write_logits(model& m, const std::string& key, const std::vector<int>& id
 
 int main(int argc, char** argv) {
     bool logits = false;
-    int chunk = 512, max_len = 4096;
+    int chunk = 512, max_len = 4096, decode = 0;
     std::string npu;
     std::vector<std::string> args;
     for (int i = 1; i < argc; ++i) {
@@ -90,10 +105,11 @@ int main(int argc, char** argv) {
         else if (a == "--npu" && i + 1 < argc) npu = argv[++i];
         else if (a == "--chunk" && i + 1 < argc) chunk = std::stoi(argv[++i]);
         else if (a == "--max-len" && i + 1 < argc) max_len = std::stoi(argv[++i]);
+        else if (a == "--decode" && i + 1 < argc) decode = std::stoi(argv[++i]);
         else args.push_back(a);
     }
     if (args.size() < 2) {
-        std::fprintf(stderr, "usage: %s [--logits] [--chunk N] [--max-len N] <model_dir> <prompt_ids.json> [out.txt] [prompt keys ...]\n",
+        std::fprintf(stderr, "usage: %s [--logits] [--chunk N] [--max-len N] [--decode N] <model_dir> <prompt_ids.json> [out.txt] [prompt keys ...]\n",
                      argv[0]);
         return 2;
     }
@@ -146,12 +162,12 @@ int main(int argc, char** argv) {
         for (const auto& key : keys) {
             const std::vector<int> ids = prompts[key]["ids"].get<std::vector<int>>();
             const auto tk = std::chrono::steady_clock::now();
-            positions += logits ? write_logits(m, key, ids, out) : write_rows(m, key, ids, out);
+            positions += logits ? write_logits(m, key, ids, out, decode, chunk) : write_rows(m, key, ids, out);
             if (logits)
                 std::fprintf(stderr, "%s %zu tokens %.1f s\n", key.c_str(), ids.size(),
                              std::chrono::duration<double>(std::chrono::steady_clock::now() - tk).count());
 #ifndef FLM_USE_HRX
-            if (nd && prof) nd->print_profile((int)ids.size());
+            if (nd && prof) nd->print_profile(decode > 0 ? std::min(decode, (int)ids.size()) : (int)ids.size());
 #endif
         }
         const double gms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
