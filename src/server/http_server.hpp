@@ -235,7 +235,10 @@ private:
     void drain_unread_request();
     void release_slot();
     void on_read(beast::error_code ec, bool cors);
-    void arm_deadline(std::chrono::milliseconds timeout);
+    /// \param between_requests a reused connection awaits its next header: expiry with no byte of it is not logged
+    void arm_deadline(std::chrono::milliseconds timeout, bool between_requests = false);
+    /// On the strand: no byte of the next request is parsed, buffered or waiting in the socket.
+    bool next_request_unstarted();
     void clear_deadline();
     void finish(bool failed);
     void handle_request(bool cors, const std::shared_ptr<AcceleratorRequestCompletionGuard>& request_use);
@@ -243,7 +246,7 @@ private:
     void prepare_response_headers(http::response_header<>& headers, bool preflight = false);
     bool write_stream_bytes(std::string bytes, bool last);
     void start_client_disconnect_monitor(std::shared_ptr<CancellationToken> token);
-    /// Give this connection's slot back to the server's connection limit, exactly once.
+    /// Close the socket and give its slot back to the server, exactly once.
     void release_connection();
 
     ///@brief socket
@@ -251,6 +254,8 @@ private:
     net::strand<net::any_io_executor> strand_;
     net::steady_timer deadline_;
     std::uint64_t operation_ = 0;
+    /// A reused socket expired with no next request visible yet. Strand-only.
+    bool possibly_idle_expiry_ = false;
     /// A fresh parser for every request; the buffer below keeps bytes of the next one.
     std::optional<http::request_parser<http::string_body>> parser_{std::in_place};
     ///@brief buffer
