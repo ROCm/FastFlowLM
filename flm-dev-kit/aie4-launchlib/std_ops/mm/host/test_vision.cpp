@@ -18,7 +18,7 @@
 //              --stress N: then the last image's runlists (no CPU work between) N times over: the hang check
 //
 // Each projection alone (each L, K, N, bias, activation): test_mm.cpp. The tests of the 26 static programs (mm_xr*, replaced by the run-time
-// images on 2026-11-13) are in ../../deprecated/mm_static/host/.
+// images on 2026-11-13) are in deprecated/mm_static/host/ (removed in 01b1d046a, git history).
 //
 //===----------------------------------------------------------------------===//
 

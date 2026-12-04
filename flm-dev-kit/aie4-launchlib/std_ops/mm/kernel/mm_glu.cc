@@ -130,32 +130,34 @@ extern "C" void mm_glu_init() { aie::set_rounding(aie::rounding_mode::conv_even)
 /// lock_gu: the private lock of gu (the leaf takes it and gives it). The trace sync points (make trace) are the
 /// start and the end of the group.
 template <int ACT>
-static void group_glu(bf16 *y0, bf16 *y1, bf16 *gu, int steps, int tiles, int lock_prod, int lock_cons, int lock_gu) {
+static void group_glu(bf16 *y0, bf16 *y1, bf16 *gu, int steps, int tiles, int lock_prod, int lock_cons, int lock_gu, int &yp) {
   trace_sync0();
   bf16 *const y[2] = {y0, y1};
   for (int t = 0; t < tiles; t++) {
     mm_xr_tiles(gu, gu, steps, 1, lock_gu, lock_gu);
-    bf16 *ys = y[t & 1];
+    bf16 *ys = y[(yp + t) & 1];
     acquire_greater_equal(ys, lock_prod, 1);
     glu_rows<ACT>(gu, ys);
     release(ys, lock_cons, 1);
   }
+  yp ^= (tiles & 1);
   trace_sync1();
 }
 
 /// One call: wait for the lock `go` (the host gave it after the RTP words), then run the y groups of the words
 /// (word 0 = groups << (RTP_ACT_BITS + RTP_TILES_BITS) | tiles << RTP_ACT_BITS | act, word 1 = steps).
 extern "C" void mm_call_glu(int *rtp, bf16 *y0, bf16 *y1, bf16 *gu, int lock_prod, int lock_cons, int lock_gu, int lock_go) {
+  static int yp;
   acquire_greater_equal(rtp, lock_go, 1);
   const int word = ((volatile int *)rtp)[RTP_IDX_PARAMS], steps = ((volatile int *)rtp)[RTP_IDX_STEPS];
   const int act = word & ((1 << RTP_ACT_BITS) - 1), tiles = (word >> RTP_ACT_BITS) & ((1 << RTP_TILES_BITS) - 1),
             groups = word >> (RTP_ACT_BITS + RTP_TILES_BITS);
   for (int g = 0; g < groups; g++) {
     if (act == ACT_SILU)
-      group_glu<ACT_SILU>(y0, y1, gu, steps, tiles, lock_prod, lock_cons, lock_gu);
+      group_glu<ACT_SILU>(y0, y1, gu, steps, tiles, lock_prod, lock_cons, lock_gu, yp);
     else if (act == ACT_GELU)
-      group_glu<ACT_GELU>(y0, y1, gu, steps, tiles, lock_prod, lock_cons, lock_gu);
+      group_glu<ACT_GELU>(y0, y1, gu, steps, tiles, lock_prod, lock_cons, lock_gu, yp);
     else
-      group_glu<ACT_NONE>(y0, y1, gu, steps, tiles, lock_prod, lock_cons, lock_gu);
+      group_glu<ACT_NONE>(y0, y1, gu, steps, tiles, lock_prod, lock_cons, lock_gu, yp);
   }
 }

@@ -112,10 +112,10 @@ L >= 1 with no upper limit (passes of 4064 tokens; `NOTES.md` section 7 lists th
 ## Run
 
 ```
-make -C gdn_prefill test [ARGS="--L 1,2,5,8,15,16,31,32,33,100,256,2048,2048s,4095,4096,4097,8192,16384 --calls 100"]
+make -C gdn_prefill/bf16 test [ARGS="--L 1,2,5,8,15,16,31,32,33,100,256,2048,2048s,4095,4096,4097,8192,16384 --calls 100"]
                                # NPU vs the fp64 recurrence; an L with the suffix s uses slow gates
-make -C gdn_prefill trace      # build/trace/gdn_prefill/: studio.html, summary.txt, funcs.txt (L 128, column 0)
-make -C gdn_prefill dataflow   # build/trace/gdn_prefill/dataflow.html (no run)
+make -C gdn_prefill/bf16 trace      # build/trace/gdn_prefill/: studio.html, summary.txt, funcs.txt (L 128, column 0)
+make -C gdn_prefill/bf16 dataflow   # build/trace/gdn_prefill/dataflow.html (no run)
 ```
 
 `GP_DIAG=1` in the environment of the test prints the o error by token, by head and by column of a unit.
@@ -123,3 +123,33 @@ make -C gdn_prefill dataflow   # build/trace/gdn_prefill/dataflow.html (no run)
 The test checks o and S against the fp64 recurrence (o rounded to bf16): cosine >= 0.99999 and relative L2 <= 1e-3;
 then 3 calls (cold + 2 reruns) on one state (L <= 256); then the timing: 1 cold call + `--calls` reruns, run once untimed,
 o poisoned, run timed, o and S finite and no poison left. The rows after L in qkv and ab are NaN: a kernel that uses them fails.
+
+---
+
+# gdn_prefill_mxint8
+
+The gated delta rule prefill (Qwen3.6 linear attention) with MXINT8 q, k, v inputs (the conv1d_mxint8 output,
+33-B blocks). Output o is MX36 `[ceil32(L)][V_HEADS DV / 32][36]` (the rms_gated input format; rows >= L are zero).
+State S is fp32. o bytes and S bits are equal to the CPU model `host/gdn_prefill_mxint8_ref.hpp` + `round_mx36`.
+Design notes, results and open items: `NOTES.md`. The chunk math is in `../bf16/README.md` and its NOTES.md.
+
+## Program
+| Program | Design | Sequence | Kernel |
+|---|---|---|---|
+| `gdn_prefill_mxint8` | `iron/gdn_prefill_mxint8_design.py` | `host/gdn_prefill_mxint8_seq.hpp` | `kernel/gdn_prefill_mxint8.cc`, `kernel/asm/*.s` |
+
+- The core dequantizes each pop of 4 MX blocks with an identity MX MMAC (`deq_block`, asm leaf `gdn_deq_asm`),
+  runs the chunk math (forward substitution in the asm leaf `gdn_sub_asm`, make_pieces k loop in `gdn_pieces_asm`),
+  and writes o as MX36 (`o_chunk`).
+- L is a run-time value. The runtime sequence runs on uC 0 (single uC). `rerun = true`.
+- Speed (2026-11-25, HW): L 1 72.6 us, L 2048 3465.4 us, L 32768 55104.7 us; 0.83-0.97 x the bf16 twin (NOTES.md §3).
+- `cfg/` holds copies of the configs of this op, gdn_prefill and gdn_decode (the test builds gdn_prefill too).
+
+## Run
+```
+make -C gdn_prefill/mxint8 package
+flock /tmp/npu_hw.lock make -C gdn_prefill/mxint8 test
+```
+The test checks o and S against an fp32 CPU reference (o cos >= 0.999, rel L2 <= 3e-2; S cos >= 0.9999,
+rel L2 <= 1e-2), bit-exact against the CPU model, and times the op against gdn_prefill (bf16).
+`--L 1,33,1024x2` picks cases; `AxN` runs N chained calls.

@@ -1,633 +1,762 @@
 # dqmm: notes
 
-Note: commit 01b1d046a (2026-11-16) removed `../deprecated/`. A path `../deprecated/X` here is in git history: `git show 01b1d046a^:FLM_Xclbin_AIE4/qwen3_6_moe_launch/deprecated/X`.
+> STATE 2026-11-18 (verified 2026-11-23, git + code grep): 4 programs (`dqmm`, `dqmm_ab`, `dqmm_s`, `dqmm_k`; Makefile
+> `PROGRAMS`; 6 A/B copies `dqmm_o*` only with `make STAGE_D_AB=1`). Config keys `AB_K K_PAD X_K X_ROWS STREAM_ROWS`.
+> 11-17: the dequant word loop is the asm leaf `dq_words` (8 -> 6.5 cycles a word; jobs -10 to -13 %).
+> 11-17 (`8af1e1f7c`): `dqmm_s` `per_column` off on Windows. 11-18 (`b3be78ff9`, single-uC rule, user): every sequence runs
+> on uC 0 only; the per-column split and the uC barriers of `stream_sequence` are gone. NOT measured after 11-18.
+> Last full speed (11-14): qkv L 1024 1097, L 2048 2180 us (31.5 TFLOP/s, 54 % of model); MoE round L 1024 9.41 ms.
+> Open: warm MoE-call hang (section 7; the engine uses cold calls), `plan()` misses (router L 257 to 384 +22 %,
+> `down` L 513 to 640 +15 %), `linear_metadata` without rerun (+24 to 30 us at L <= 64).
+> Overview: [../../HANDOVER.md](../../HANDOVER.md). Full text before 2026-11-23 (all tables, the fault study, the 11-12 records):
+> [NOTES_ARCHIVE.md](NOTES_ARCHIVE.md). Old programs: git history before `01b1d046a` (`../deprecated/dqmm/` was removed).
 
-> STATE 2026-11-14 (late): 4 programs. New: `dqmm_k` (streamed K, any K a multiple of 256, section 1.9). `plan()` takes it for K > `X_K` and for a plain call (no GLU) of L <= 128 (measured faster at all 52 A/B points there).
-> STATE 2026-11-14 (step 9 check): 3 programs (`dqmm`, `dqmm_s`, `dqmm_ab`; Makefile `PROGRAMS`; 6 A/B copies `dqmm_o*` only with `make STAGE_D_AB=1`). Keys `AB_K K_PAD X_K X_ROWS STREAM_ROWS`.
-> `make test` 273 PASS, 0 timeouts (`<work>/r2/fault/optests_summary.txt`; the 3 "FAIL" are the text "0 FAIL"). Final speed: qkv L 1024 1097, L 2048 2180 us (31.5 TFLOP/s, 54 % of model); MoE round L 1024 9.41 ms.
-> Open: warm MoE-call hang (section 7; not a regression; the engine uses cold calls), `plan()` misses (router L 257 to 384 +22 %, `down` L 513 to 640 +15 %), `linear_metadata` without rerun (+24 to 30 us at L <= 64).
-> Overview: [../HANDOVER.md](../HANDOVER.md). The older names `dqmm_s_*`, `D`, `V_DIM`, `MOE_I` in the sections below are history.
-
-`dqmm` computes `y[L x N] = x[L x K] W^T` on 12 cores (3 columns x 4). W is Q4_K in DDR (chunks of 64 rows x 256 k, 9472 B).
-x and y are bf16. The weights are dequantized to bf16 on the core, right before the MMAC. The Q4_K format is frozen (user, 2026-11-11).
-The prefill calls the op for the projections of a layer (qkv, z, router, out, the shared expert, alpha | beta) and for the MoE
-expert jobs (each expert: gate | up with GLU, then down). The engine names no program: it calls `linear_metadata` or `jobs_metadata`
-and the op picks the program (section 1.1).
-
-State 2026-11-13 (stage D): 3 programs. Two run-time images (`dqmm` use-once, L1-fed; `dqmm_s` stream) and one bf16 program (`dqmm_ab`).
-Each image takes K, the rows of the x block, GLU, L and N from the CALL (section 1.8). The config has the keys `AB_K`, `K_PAD`, `X_K`, `X_ROWS`,
-`STREAM_ROWS` and no model constant of the other projections (`D`, `V_DIM`, `MOE_I` are gone). `plan()` is pure on K, L, N, GLU.
-Sections 2 to 5 and 8 are history and keep the names of programs that went to `../deprecated/dqmm/` (section 1.4; now removed).
-Numbers: us a call, 1 cold call + 100 reruns in one runlist, y poisoned before the timed run and checked after it, measured on HW.
-TFLOP/s = 2 L N K / time. A MoE round = all 256 expert jobs of one layer (256 experts, top 8, random logits).
+`dqmm` computes `y[L x N] = x[L x K] W^T` on 12 cores (3 columns x 4). W is Q4_K in DDR (chunks of 64 rows x 256 k,
+9472 B; the format is frozen, user 2026-11-11). x and y are bf16. The core dequantizes W to bf16 right before the MMAC.
+The prefill calls it for the projections of a layer (qkv, z, router, out, shared expert, alpha | beta) and for the MoE
+expert jobs (gate | up with GLU, then down). The engine names no program: it calls `linear_metadata` or `jobs_metadata`.
+Numbers: us a call, 1 cold call + 100 reruns in one runlist, y poisoned and checked, HW. TFLOP/s = 2 L N K / time.
+A MoE round = all 256 expert jobs of one layer (top 8, random logits).
 
 ## 1. Programs
 
-### 1.1 One call, start to end
+| program | kernel | design | mode | used for |
+|---|---|---|---|---|
+| `dqmm` | `dqmm.cc` -> `dqmm_panel_dyn.hpp` | `iron/dqmm_design.py` | use-once, L1-fed, run-time image. Built for K = `X_K` and an x block of `X_ROWS` rows. The call sets K (multiple of `K_PAD`), M tiles 1 / 2 / 4, GLU, panels | plain projections at L <= 128 (K 2048, 512), L <= 64 (K 4096, GLU); all MoE jobs |
+| `dqmm_ab` | `dqmm_ab.cc` -> `dqmm_panel.hpp` (`BF16W`) | `iron/dqmm_design.py` | use-once, bf16 W, one panel of 64; K `AB_K` 2048, 2 M tiles | alpha \| beta |
+| `dqmm_s` | `dqmm_s.cc` -> `dqmm_stream.hpp` + `asm/mm_steps.s` | `iron/dqmm_s_design.py` | stream, reuse, run-time image. The 4 cores of a column dequantize a W panel once into the mem tile; it replays it to the MMAC leaf. x of a group (256 or 512 rows) stays in the mem tiles. The call sets K, group, GLU, N, L | projections at the L where `plan()` takes it (most L >= 65 or 129) |
+| `dqmm_k` | `dqmm_k.cc` -> `dqmm_panel_k.hpp` | `iron/dqmm_k_design.py` | streamed K, run-time image. x and W in parts of <= 4 chunks through the mem tile; fp32 sums stay in L1 over all K | K > `X_K`; plain calls of L <= 128 where `cost_k_us` wins |
 
-1. **The engine** calls `dqmm::linear_metadata(K, L, N, glu, x, w, y)` for a projection, or `dqmm::jobs_metadata(K, glu, job_rows, n_jobs, N, x, w, y)`
-   for MoE jobs. `dqmm::plan()` picks the program from K, L, N and `glu`. `linear_rows(K, L, N, glu)` gives the rows that x and y need.
-2. **Many rows: stream mode.** If `plan()` takes the stream image (`cost_stream_us` below `cost_image_us`; HW: qkv, z, down from L 129;
-   out, router and the GLU projection from L 65; `test_dqmm_plan` holds the choice), the call runs the image `dqmm_s`. The 4 cores of a column dequantize
-   a panel of W one time into the mem tile. The mem tile replays it to the MMAC leaf (hand asm). x of a group of 256 or 512 rows stays in
-   the mem tiles (the host takes the group with the least modelled time). The dequant is done one time for the whole group, so the cost per
-   row falls as L grows. K is any multiple of 512 up to `X_K`; GLU is a word of the call.
-3. **Few rows: use-once mode.** Below that, the call runs the image `dqmm` (L1-fed). Each weight panel is dequantized and used one time,
-   so there is no reuse to gain at L <= 64 and the stream design would only add latency. The call sets the mode of the image (section 1.2):
-   2 M tiles up to L 64, 4 M tiles (128-row blocks) from L 65 for K 2048 and K 512. K 4096 and GLU have no 4 M tile mode: they run 64-row blocks.
-4. **MoE jobs.** A job is 64 rows (image, 2 M tiles) or 32 rows (image, 1 M tile) of x against the weights of one expert. gate | up runs
-   with GLU, down runs without. A call takes 1 to 64 jobs; each job's weights are the buffer `w.arg + j` (the engine points it at the expert).
-   The stream design has no job mode.
-5. **K above `X_K`.** `plan()` takes the streamed-K image `dqmm_k` (section 1.9). It has no K limit (K a multiple of 256). Below `X_K` it also takes a plain call of L <= `kKSmallRows` (128) when `cost_k_us` is not above the resident model (A/B in 1.9). Other calls stay on the resident images.
-6. **alpha | beta** is `dqmm::panel_metadata(L, x, w, y)` on `dqmm_ab` (bf16 W, one panel of 64 features, W read one time a column and sent by the mem tile).
-
-### 1.2 The programs and their modes
-
-| program | kernel (`kernel/`) | design | mode | what a call sets / what is built in | used for |
-|---|---|---|---|---|---|
-| `dqmm` | `dqmm.cc` -> `dqmm_panel_dyn.hpp` (`panel_dyn<1\|2\|4>`, `dequant_mm_panel_dyn`) | `iron/dqmm_design.py` (`dyn=1`) | **use-once, L1-fed, run-time image** | Built for K = `X_K` (4096) with an x store of `X_ROWS` (128) rows; the L1 and the y chain are for 4 M tiles. The call sets K (a multiple of `K_PAD` 512, at most `X_K`), M tiles 1 / 2 / 4 (at most `X_ROWS` / 32), GLU, and the panels of each core. | plain projections at L <= 128 (K 2048, 512) and L <= 64 (K 4096, GLU); the shared gate \| up at L <= 64; all MoE jobs |
-| `dqmm_ab` | `dqmm_ab.cc` -> `dqmm_panel.hpp` (static, `BF16W`) | `iron/dqmm_design.py` | use-once, bf16 W, one panel | built in: K 2048, 2 M tiles | alpha \| beta of a linear layer |
-| `dqmm_s` | `dqmm_s.cc` -> `dqmm_stream.hpp` (`dq_panel_dyn`) + `asm/mm_steps.s` | `iron/dqmm_s_design.py` | **stream, reuse, run-time image** | Built for K = `X_K` (4096) with an x store of `STREAM_ROWS` (256) rows at that K. The call sets K, the group (256 or 512 rows), GLU, N, L: BD and lock writes, one RTP word a core, `go` lock | qkv, qkv_attn, z, out, down, router, the shared gate \| up (plain and GLU) at the L where `plan()` takes it |
-| `dqmm_k` | `dqmm_k.cc` -> `dqmm_panel_k.hpp` (`panel_k<2\|4>`, `dequant_mm_panel_k`) | `iron/dqmm_k_design.py` | **streamed K, run-time image** | Nothing of K is built in. The call sets K chunks, M tiles 2 / 4, GLU, panels, L, N. x and W go through the mem tile in parts of at most 4 chunks; the fp32 sums stay in L1 over K | any call with K > `X_K` (section 1.9) |
-
-GLU: a panel of W is 32 gate rows over 32 up rows. The kernel writes h = bf16(bf16(silu(gate)) x up), 32 values a panel; y is `[L_pad][N / 2]`.
-The image and the stream programs read the same W bytes and give the same y bits.
-
-### 1.3 The modes of the image `dqmm`
-
-The image is one binary (PM 15872 B of 16128 B). The sequence of each call writes the words that make its mode. Nothing else changes.
-
-| what the call sets | how (`host/dqmm_seq.hpp`, `send_items`, `dyn_k_writes`) |
-|---|---|
-| K chunks, M tiles (1 / 2 / 4), GLU, panels of the launch | one RTP word a core + the `go` lock (the core waits for `go` before it reads the word). One uC a column. |
-| K | mem tile words: x S2MM BD length (2 BDs); x MM2S BDs length, D1 step (a row, K / 2 words), D2 step (an M tile); 2 lock values; channel resets and restarts at BD 0 |
-| M tiles | x send BD D2 wrap and next-BD fields; the y MM2S chain (16 BDs built for 4 M tiles; the `kNext` table gives the next-BD word of 8 BDs for 1, 2 or 4 tiles) |
-| GLU | the shim y BD: `{R*ROWS, lb_rows, 2, half_out}` with a stride-0 dimension (the core sends the whole 64-wide row, h in the second half, both halves go to the same words) |
-| L, N | the shim BDs of each item (x block, W panels, y block), as in every program |
-
-Rules: M tiles 1, 2 or 4, at most `X_ROWS / 32` (`kImgTiles`; `img_shape` throws otherwise; `img_tiles(n)` clamps); GLU only with 1 or 2 M tiles; K a multiple of `K_PAD`, at most `X_K` (`kRtMax`).
-The 64-row MoE jobs need `X_ROWS` >= 64 (`job_shape` throws). Shapes in the header:
-`kK2048` (4 M tiles), `kGlu` (2 M tiles, GLU), `kGluJ1` (1 M tile, GLU), `kGluJ2` (= `kGlu`), `kK512J1` (1 M tile), `rt_shape(K)` (2 M tiles), `img_shape(K, M tiles, glu)`.
-`for_rows(shape, L)` takes 4 M tiles for L_pad > 64 only for K 2048 and K 512.
-Config keys of the image (step 3, 2026-11-13; `iron/dqmm_design.py`: `read_config`, `check_image`):
-
-| key | meaning | rule | default |
-|---|---|---|---|
-| `X_K` | K of the x store: the largest K of a call | a multiple of `K_PAD` and of 512; at least 4 chunks of 256 k (one for each core of a column); at most 7680 (the RTP word has 5 bits for the K chunks: 31, even: 30) | 4096 (the most that `dqmm_s` holds at `STREAM_ROWS` 256) |
-| `X_ROWS` | rows of x in one mem tile block (the largest L block of a call) | 32, 64 or 128: the fp32 sums of 4 M tiles take 32 KB of L1, so no image has more | 128 (= 4 M tiles: what the image had) |
-
-The mem tile holds 2 x buffers of `X_ROWS` x `X_K` bf16, 2 W and 2 y buffers a core (108544 B) in 3 MiB: at 128 rows `X_K` <= 5632; at 64 or 32 rows the RTP limit 7680 binds first.
-**The build STOPS with a message** (no silent lower K) when the image cannot hold `X_K`, for `X_ROWS` above 128 or not 32 / 64 / 128, for `X_K` above 7680 or below the model's K, and for an old config without
-`X_K` and `X_ROWS` (`<work>/r2/dq3/bad_config.log`). The L1 (4 M tile sums, 1 y slot) and the y chain (16 BDs) do not depend on `X_ROWS`: the same kernel and host tables for each value.
-With the defaults the 8 MLIR files and the params headers are the same as before (only `X_K`, `X_ROWS` are added to each header).
-Checked on HW (2026-11-13, `<work>/r2/dq3/`): defaults 4096 / 128 (`make test`: `test_dqmm` 50, `test_dqmm_img` 17 cases + mixed, `test_dqmm_s` 102 PASS, `test_dqmm_plan` 61 cases);
-7680 / 64 (a case K 7680; 2 M tiles at most: 171 PASS lines); 5632 / 128 (a case K 5632: 171 PASS lines; the K 5632 case runs 2 M tiles, the 4 M tile mode runs at K 4096). X_ROWS 32 was not run. `test_dqmm_img` skips a case with K above `X_K` and adds one case K = `X_K` (L 64) when no case has it; `c.mt` follows `img_tiles`.
-
-Cost: a fixed 3 to 10 us a call against the static programs the image replaced (RTP words, `go`, the BD writes). The user accepted it
-(2026-11-13: validate correctness first). Checks: `test_dqmm_img` (17 cases, K 512 to 4096, L 1 to 192, 1 / 2 / 4 M tiles, GLU; a mixed runlist where K, M tiles,
-GLU, L and N change at each call; y equal to the single runs; CPU rel L2 < 6e-5) and the MoE rounds of `test_dqmm`.
-
-Speed of the image (us a call, 2026-11-13): K 2048 N 2048: L 64 89, L 100 130, L 192 188. K 512 N 2048: L 64 33, L 100 49. K 4096 N 2048: L 64 163, L 100 245 (64-row blocks).
-GLU K 2048 N 1024: L 1 to 64 57 to 58. The stream programs (section 3, 2026-11-12): qkv L 1024 1048 us; L 3000 3159; out L 1024 783; down L 1024 118; shared gate | up L 1024 249.
-A MoE round runs in 8.0 to 9.4 ms (L 256 and 1024).
-
-### 1.4 Programs that are gone (were in `../deprecated/dqmm/`; its README in git history has files, numbers and how to build one again)
-
-| date | programs | replaced by |
-|---|---|---|
-| 2026-11-12 | `dqmm_k4096`, `dqmm_glu_m4`, `dqmm_glu_m1`, `dqmm_k512_m1`, `dqmm_glu_j2`, `dqmm_k512_j2` | `dqmm_s_k4096`, `dqmm_s_glu*`, the job programs |
-| 2026-11-12 night (stage B) | `dqmm_m2` (K 2048), `dqmm_k4096_m2` (K 4096), `dqmm_k512` (K 512): 2 M tiles | the image with K set by the call (`dqmm_m2_dyn`) |
-| 2026-11-13 (stage C) | the static `dqmm` (K 2048, 4 M tiles; `kernel/dqmm_k2048.cc`), `dqmm_k512_m4`, `dqmm_glu`, `dqmm_glu_j1`, `dqmm_k512_j1`, `dqmm_m2_dyn` | the image `dqmm` with M tiles and GLU set by the call |
-| 2026-11-13 (stage D) | `dqmm_s` (K 2048, 512 rows), `dqmm_s_l256`, `dqmm_s_k4096`, `dqmm_s_k512`, `dqmm_s_glu`, `dqmm_s_glu_l256` | the image `dqmm_s` with K, the group, GLU set by the call |
-
-One image for the L1-fed and the stream-fed programs together is not possible without a run-time switch of the core DMA and of the mem tile BD chains
-(section 5). Two images are the limit (user, 2026-11-13).
-
-### 1.8 Stage D: one stream image `dqmm_s` (2026-11-13; in the main tree and in the engine since 2026-11-13; the old files: `../deprecated/dqmm/before_stage_d/` and `stage_d_ab/`)
-
-The six `dqmm_s*` programs are ONE image. K (a multiple of `K_PAD` 512, at most `X_K`), the group (256 or 512 rows), GLU, N and L are words of the CALL,
-as for the image `dqmm`. The kernel and the dataflow are the old ones. Files: `iron/dqmm_s_design.py`, `kernel/dqmm_stream.hpp` (`dq_panel_dyn`),
-`kernel/dqmm_s.cc`, `host/dqmm_seq.hpp` (`stream_*`, `plan()`). PM 10580 B (limit 16128).
-
-What the call sets:
-
-| word | how |
-|---|---|
-| K chunks of a core (fill), L blocks of a group (`lb`), GLU, MMAC steps of a panel, panels of the launch | RTP word 0 (`fill \| lb << 4 \| glu << 6 \| steps << 7`) and word 1 (panels), then the `go` lock; one `dq_panel_dyn` call a panel |
-| the core ring `[W_0 .. W_(F_MAX-1), Y_0, Y_1]` | a call resets the MM2S channel of the core DMA, writes the next-BD fields of Y_0 and Y_1 (mask write) and starts at BD `F_MAX - fill`. The kernel holds one `w_prod` unit when `fill` is odd and one `y_prod` unit when `lb` is 1 (a W slot of fill i is `(F_MAX - fill + i) & 1`) |
-| the mem tile (ONE arena `[x store \| W panel \| Q4_K of 4 cores \| y slots]`, 3 MiB at most) | channel resets, lock values, BD words (base, length, acquire value, steps, the next-BD cut, the release value of W) and the start queue |
-| x | one linear BD a source shim (half of the group); the group fits the x store: 256 rows at `X_K` 4096, 512 rows up to K 2048 |
-| K 512 | core r takes chunk r // 2 (the send order is the core order) |
-| the shim BDs | as in every program |
-
-Config keys: `X_K` (the largest K), `STREAM_ROWS` (rows of the x store at K = `X_K`; 256), `X_ROWS` (the image `dqmm`), `K_PAD`, `AB_K` (K of `dqmm_ab`; it was `D`).
-The build STOPS with a message when the arena (3 MiB) cannot hold `X_K` at `STREAM_ROWS` (the most: `X_K` 4096 at 256 rows, 2048 at 512 rows).
-The old keys `D`, `V_DIM`, `MOE_I` stop the build with a message. No trace build of `dqmm_s` (`trace_dqmm.cpp` has `dqmm`, `dqmm_ab`).
-
-**The sequence of a stream call** (`stream_sequence`): the writes go on the uCs 1 .. 5, the data on uC 0.
-The first op of all 6 uCs is a barrier (rb4). Phase A (minor uCs): the x channels of the mem tiles. Barrier rb5, then uC 0 sends the x of group 0.
-Phase B (uCs 1 .. 5, jobs, the biggest first): the other mem tile channels and the cores, while the x data is on its way (about 8 us a group of 256 rows).
-Barrier rb6 before the Q4_K. All the writes on uC 0 would take about 35 us more (ESTIMATE: 460 ops of 75 ns).
-**Cold-start fault (found 2026-11-13 in `test_dqmm_s --first 1`, k1536 L 1000):** without the first barrier 12 of 20 cold starts gave wrong x rows
-(1 to 3 columns, the x of group 1 was stale); reruns never. A delay of 6 reads on each uC gave 20 of 20 and 3 reads gave 14 of 20, so a uC 1 .. 5 must not write before
-uC 0 is done with the work of the cold start (a GUESS about what it is). With the barrier: 20 of 20 and 30 of 30 clean starts
-(`logs/coldloop_dly*_summary.txt`, `coldloop_fin_*`). Plain writes instead of mask writes, a read after each write, and a delay before the Q4_K did not change it.
-
-**`plan()`** is pure on K, L, N, GLU. `cost_image_us` and `cost_stream_us` are linear in the work (the weights `kCost`, fitted to 66 + 222 HW points: mean error
-3.8 % / 1.9 %, at most 16 % / 11 %). The image takes 4 M tiles only for K <= `kFourTileKMax` (2048). The stream group (256 or 512 rows) is the one with the least modelled time (`stream_cost_g_us`; a tie: the larger): a group costs a fixed time
-(`s_group_us`, the x load), so K 512 at L 513 takes 2 groups of 512, not 3 of 256 (measured: 119 against 142 us). Model constants are in no code.
-
-**Checks (HW, 2026-11-13, logs in `<work>/r2/dyn_stream/logs/`, all 0 FAIL):** `test_dqmm_s`: default shapes (16 shapes, L 1 .. 3000) 138 PASS; the odd L list
-(1, 2, 7, 8, 33, 63, 64, 65, 100, 127, 128, 129, 255, 256, 257, 300, 511, 512, 513, 1000, 1023, 1024, 2048, 3000, 4095) 400 PASS; K 512 / 1024 / 1536 / 2048 / 4096 x GLU on and off x
-N 64, 192, 256, 320, 448, 512, 576, 1024, 1088, 2048, 4096, 4160, 8192, 9216 x the odd L list: 10 x 350 PASS, and a mixed runlist (K, group, GLU, L, N change at each call) each.
-y has the same bits as the old static program in every case that has one (K 2048 plain and GLU, K 4096, K 512: 42 of 42 in the A/B, 102 + 300 + 4 x 350 in the sweeps).
-Cold starts (`--first 1`, a new process each): 20 starts x 28 cases, 8 shapes x 15 to 30 starts: 0 wrong. `make test`: `test_dqmm` 50 PASS + 2 MoE rounds (8.1 and 9.4 ms, as before),
-`test_dqmm_img` 17 cases + mixed, `test_dqmm_plan` 63 cases (5 choices changed against the rule before stage D: router L 1, 8, 32 take the image; shared down K 512 L 256, 511 take the
-stream image), `test_dqmm_s` 139 PASS.
-
-**Speed against the six old static stream programs** (us a call, 1 cold + 100 reruns, median of 3, `logs/ab_final.log`, `ab_final_compact.txt`; new / old: median 1.04, 42 cases, y bit-equal in all):
-
-| shape (N x K) | new / old over L 65 .. 2048 | new - old (us) |
-|---|---|---|
-| qkv 8192 x 2048 | 1.00 .. 1.05 | 4 .. 64 |
-| qkv_attn 9216 x 2048 | 1.01 .. 1.04 | 6 .. 57 |
-| z 4096 x 2048 | 1.03 .. 1.04 | 7 .. 31 |
-| out 2048 x 4096 | 1.01 .. 1.04 | 6 .. 14 |
-| router 512 x 2048 | 1.04 .. 1.16 | 7 .. 10 |
-| down 2048 x 512 | 0.93 .. 1.17 | -4 .. 10 |
-| shared gate \| up 1024 x 2048 (GLU) | 1.03 .. 1.12 | 7 .. 14 |
-
-The cost is a fixed 5 to 10 us a call (three barriers and the writes), not a per-row cost. Old more than 10 % faster (6 of 42, all small calls): router L 65 (47.1 / 40.5 us), 129 (47.5 / 40.9),
-257 (67.4 / 60.3); down L 257 (68.9 / 58.8); shared gate | up L 65 (81.6 / 73.8), 129 (82.0 / 73.6). The user rule (2026-11-13): keep a tuned program only if it is more than 10 % faster on the
-shapes it serves. These cases are 7 to 10 us and the programs are not faster on the rest of their shapes, so none is kept: THE USER DECIDES.
-
-### 1.9 `dqmm_k`: streamed K (2026-11-14)
-
-Design (the docstring of `iron/dqmm_k_design.py` is the full note):
-- An item = one L block (B = 32 x M tiles rows, M tiles 2 or 4) x one round of 4 panels (one panel a core). The 3 columns take the items in turn.
-- x goes in parts of KP <= 4 chunks through a ring of `X_BUFS` part buffers in the mem tile; the mem tile broadcasts each part to the 4 cores. W goes to each core in the same parts.
-- The fp32 sums stay in L1 over all of K: y is bit-equal to the image `dqmm` (same MMAC order). No K limit: K a multiple of 256 (the W stride limits K to about 453 k).
-- x is read again for each round of 4 panels: DDR traffic of x +46 % (B 128) or +30 % (B 64) against the image. The op stays core-bound.
-- RTP: word 0 = mt | glu << 3 | panels << 4; word 1 = K chunks. `rerun` is set. PM 12032 B. N a multiple of 64, at least 256.
-
-Results (HW 2026-11-14, `test_dqmm_k`, 1 cold + 20 reruns, y poisoned; CPU check on sampled rows): 25 cases, 0 FAIL, cos 1.0000000, rel L2 <= 1.96e-4.
-Bit-equal to `dqmm` at all 7 cases with K <= 4096 and N % 512 == 0. Mixed runlist of 48 calls (K, L, N, GLU change at each call): PASS.
-
-| K | L 1 | L 64 | L 300 | L 1024 | L 4096 |
-|---|---|---|---|---|---|
-| 8192 | 225.8 (N 2048 glu) | 428.3 (N 4096) | 227.7 (N 320) | 1220.9 (N 1024 glu) | - |
-| 12288 | 217.5 (N 1024) | 331.6 (N 2048 glu) | 2401.7 (N 4096) | - | 1745.3 (N 256 glu) |
-| 16384 | 823.7 (N 4096) | 154.6 (N 576) | 1655.9 (N 2048 glu) | 4367.3 (N 2048) | 8464.2 (N 1024) |
-
-A/B (us, `dqmm_k` / resident `plan()` program; `--ab 1` and `--ab 2`):
-
-| K x N | L 1 | L 8 | L 32 | L 64 | L 100 | L 128 | L 300 | L 1024 | L 4096 |
-|---|---|---|---|---|---|---|---|---|---|
-| 2048 x 512 | 34.2 / 76.5 | 34.7 / 76.6 | 34.4 / 76.8 | 34.7 / 76.8 | 45.9 / 48.4 s | 45.7 / 48.4 s | | | |
-| 2048 x 1024 | 51.8 / 78.5 | 51.9 / 78.8 | 51.7 / 78.7 | 51.8 / 78.5 | 72.8 / 97.9 | 72.8 / 97.9 | 130.3 / 110.8 s | 333.1 / 236.9 s | 1169.3 / 814.4 s |
-| 2048 x 2048 | 70.5 / 135.2 | 72.2 / 113.8 | 72.2 / 115.4 | 71.9 / 133.1 | 102.3 / 131.4 s | 102.1 / 114.8 s | | | |
-| 2048 x 4096 | 121.2 / 153.8 | 121.8 / 152.8 | 144.4 / 173.9 | 144.7 / 153.5 | 182.9 / 234.8 | 183.0 / 211.1 | 458.0 / 320.7 s | 1157.0 / 585.8 s | 4526.6 / 2311.4 s |
-| 2048 x 8192 | 233.1 / 276.7 | 233.3 / 257.6 | 232.4 / 277.0 | 210.8 / 254.2 | 314.3 / 372.4 | 314.9 / 388.4 | | | |
-| 512 x 2048 | 30.7 / 63.3 | 30.7 / 62.3 | 30.6 / 61.9 | 30.5 / 62.2 | 43.0 / 78.0 | 43.0 / 78.1 | | | |
-| 4096 x 1024 | 86.6 / 112.9 | | | 86.1 / 113.3 | | | 259.5 / 277.0 s | 614.3 / 520.8 s | 2194.5 / 1956.6 s |
-| 4096 x 2048 | 122.0 / 203.2 | 143.8 / 184.0 | 145.2 / 182.5 | 144.8 / 180.9 | 176.3 / 206.7 s | 176.4 / 207.5 s | | | |
-| 4096 x 4096 | 246.9 / 255.7 | | | 247.9 / 276.6 | | | 863.0 / 735.4 s | 2227.7 / 1451.2 s | 8632.7 / 5761.6 s |
-
-(s: the resident program is `dqmm_s`, else `dqmm`.) At L <= 128 `dqmm_k` is faster at all 52 points: 0.45 .. 0.97 x, median 0.78 x.
-Much of the gain at L <= 64 is the fixed cost of the image without `rerun` (open item of `linear_metadata`), the rest is 1 round an item
-(the image takes 2 rounds an item: more columns busy at small N). At L >= 300 the resident images win (1.1 .. 2.0 x): x is read again
-for each round and there is no dequant reuse.
-
-`plan()` rule (`kKSmallRows` = 128): K > `X_K` -> `dqmm_k`. K <= `X_K`, no GLU, L <= 128, N >= 256 and `cost_k_us` <= the least resident model
--> `dqmm_k`. Else `dqmm` or `dqmm_s` as before. GLU calls at small L are not measured against `dqmm_k`: they stay on the resident images.
-The rule moves qkv, qkv_attn, z (L <= 128), router (L <= 128), out (L <= 128) and down (L <= 128) to `dqmm_k` (`test_dqmm_plan`).
-`cost_k_us` = the image formula with 1 round an item; it is close to the HW (50.2 / 51.9, 123 / 146.5, 2472 / 2194 us).
-
-### 1.5 Entry points (`host/dqmm_seq.hpp`)
-
-- `dqmm::linear_metadata(K, L, N, glu, x, w, y)` and `dqmm::jobs_metadata(K, glu, job_rows, n_jobs, N, x, w, y)`: the engine's two entries. `test_dqmm_plan` (CPU only, 61 cases) holds the choice of program.
-- `dqmm::panel_metadata(L, x, w, y)`: `dqmm_ab`.
-- `dqmm_k`: `Plan::k_img`; `dqmm::k_metadata(K, L, N, x, w, y, glu)` (`rerun` set); `k_check`, `k_rows(L)`, `k_tiles(L)`, `cost_k_us`. Test: `test_dqmm_k` (NPU, `--calls`, `--ab 0|1|2`, `--only`). `plan(K, L, N, glu, resident)`: `resident` = only `dqmm` / `dqmm_s` (for an A/B).
-- Inside: `dqmm::metadata(shape, L, N, x, w, y)` (image or `dqmm_ab` shape), `dqmm::stream_metadata(K, L, N, x, w, y, glu)` (`dqmm_s`), `jobs_metadata(shape, ...)`.
-- `rerun` is set for the stream programs only (they end each call at the start of their chains; the image does not: measured, engine switch 2026-11-12).
-- Build: `make -j12 AIECC_PAR=1 AIECC_J=3` (shared `makefiles/op.mk`; the aiecc runs go at the same time: 8 programs in about 45 s).
-  The engine's package is built from `FLM_DLL/.../qwen3_6_moe_npu/config/dqmm.toml` (keys `AB_K`, `K_PAD`, `X_K`, `X_ROWS`, `STREAM_ROWS`).
-
-### 1.6 Program memory (limit 16128 B)
-
-Since 11-17 (asm `dq_words`): `dqmm` 15756 B, `dqmm_s` 10452 B, `dqmm_k` 11916 B (verified 2026-11-17, `make package`). Before:
-Image `dqmm` 15872 B (256 B free; it needed a 3-bit M-tile field, one shared plain epilogue through L1, and `optnone` on the one-time fill loop).
-`dqmm_ab` 4032 B. `dqmm_k` 12032 B (2026-11-14). `dqmm_s` 10580 B (stage D; before: `dqmm_s` 8820 B, `dqmm_s_glu_l256` 9748 B, the epilogue `glu_rows` is 928 B).
-Stack: no function of the `dqmm_s*` cores needs more than 0x280 B; `STACK_BYTES` 4096.
-
-### 1.7 Engine today (verified on HW with the synthetic 4-layer model, `SWITCH_NOTES.md` of the engine)
-
-`project()` calls `linear_metadata`; the MoE round calls `jobs_metadata`; the engine always calls `dqmm_ab`; it calls no `dequant` and no `mm` program.
-With the chunks 8, 16, 32, 128, 512, 2048 the programs that run are `dqmm`, `dqmm_s`, `dqmm_ab` (stage D, in the engine since 2026-11-13). After stage C the engine gives the same h, moe_out and logits as before, bit for bit (34 of 34 records).
+- `plan()` (`host/dqmm_seq.hpp`) is pure on K, L, N, GLU. `cost_image_us`, `cost_stream_us`, `cost_k_us` are linear models
+  (fit to 66 + 222 HW points: mean error 3.8 % / 1.9 %). `test_dqmm_plan` (CPU only) holds the choices. Model constants are in no code.
+- GLU: a panel of W is 32 gate rows over 32 up rows; the kernel writes h = bf16(bf16(silu(gate)) x up); y is `[L_pad][N / 2]`.
+- All images give the same y bits as the static programs they replaced. `dqmm_k` is bit-equal to `dqmm` (same MMAC order).
+- MoE jobs: a job is 64 rows (2 M tiles) or 32 rows (1 M tile) of x against one expert; 1 to 64 jobs a call; W of job j is
+  the buffer `w.arg + j`. The stream design has no job mode.
+- Two images (L1-fed and stream-fed) are the limit: one image needs a run-time switch of the core DMA and mem tile BD chains
+  (task mode; user U3: no single-program refactor now). `X_K` rule: multiple of `K_PAD` and 512, >= 4 chunks, <= 7680 (5-bit
+  RTP field); the build STOPS with a message when the mem tile cannot hold it (at 128 rows `X_K` <= 5632) or for old keys.
+- Entry points: `linear_metadata(K, L, N, glu, x, w, y)`, `jobs_metadata(K, glu, job_rows, n_jobs, N, x, w, y)`,
+  `linear_rows(K, L, N, glu)`, `panel_metadata(L, x, w, y)` (`dqmm_ab`), `k_metadata(K, L, N, x, w, y, glu)`,
+  `plan(K, L, N, glu, resident)`. `rerun` is set for `dqmm_s` and `dqmm_k`; the entry runs the image `dqmm` without rerun.
+- Program memory (limit 16128 B; 11-17, `make package`): `dqmm` 15756, `dqmm_s` 10452, `dqmm_k` 11916, `dqmm_ab` 4032 B.
+  Stack: no function needs more than 0x280 B; `STACK_BYTES` 4096.
 
 ## 2. Progress log
 
-All dates are 2026. Shapes: qkv 8192 x 2048, z 4096 x 2048, out 2048 x 4096, shared gate | up 1024 x 2048 (GLU),
-down 2048 x 512, alpha | beta 64 x 2048. A cycle count is for one core.
+Shapes: qkv 8192 x 2048, qkv_attn 9216 x 2048, z 4096 x 2048, out 2048 x 4096, router 512 x 2048, shared gate | up
+1024 x 2048 (GLU), down 2048 x 512, alpha | beta 64 x 2048. All rows with numbers: [NOTES_ARCHIVE.md](NOTES_ARCHIVE.md) section 2.
 
-| date | change | what changed | before -> after | why it helped |
-|---|---|---|---|---|
-| 11-10 | METHOD: new test | test: 1 cold + 100 reruns, y poisoned before the timed run, cosine and rel L2 limits, edge L | the baseline row below uses it | the old test could pass with a y that was not written |
-| 11-10 | baseline | Peano port of the FLM `dequant_mm` kernel, 2 M tiles | qkv L 1024 3896 us; L 2048 7730 us (8.9 TFLOP/s); MoE round L 1024 12.64 ms | - |
-| 11-10 | MMAC staging overlap | kernel: the staging of step kb + 1 is in the same block as the 32 MMACs of step kb | qkv L 1024 3896 -> 3219 us; kb step 75.3 -> 36.2 cycles (slot bound 32) | staging and MMACs ran one after the other |
-| 11-10 | 4 M tiles + 2 M tile twins | design, kernel, sequence: L blocks of 128 rows, one y slot, y chain of 16 BDs; `_m2` twins for L_pad = 64 | qkv L 1024 3219 -> 2487 us (13.8 TFLOP/s); L 64 290 -> 243 us | one dequant of a chunk serves 128 rows (was 64) |
-| 11-10 | flat dequant loop | kernel: one loop of 128 words a chunk (was 8 groups x 16) | qkv L 1024 2487 -> 2403 us; L 256 700 -> 655 us | the loop pipeline fills and drains one time a chunk |
-| 11-10 | `dqmm_ab`: W multicast | dataflow: W one time from DDR a column, the mem tile sends it to 4 cores (was 4 DDR copies) | L 1024 168 -> 81 us; L 256 52.6 -> 30 us | 3 of 4 W reads from DDR removed |
-| 11-10 | 4 M tile twins for the shared expert | design: `dqmm_glu_m4`, `dqmm_k512_m4` | gate \| up L 1024 675 -> 497 us; down 253 -> 188 us | as the 4 M tile row above |
-| 11-10 | GLU epilogue | kernel: `aie::min(-g c, g c)` in place of `aie::abs`; 4 rows a trip | gate \| up L 1024 497 -> 374 us; 136 -> 41 cycles a row; bit-exact | `aie::abs` of an fp32 vector is a scalar lane loop (about 100 cycles a row) |
-| 11-10 | FIX: 2 items in flight a column | sequence: `SLOTS` 4 -> 2 | qkv L 1024 2404 -> 2359 us; L 256 655 -> 634 us | a guard against the hang (section 7); not slower |
-| 11-11 | `dqmm_s` (new design) | design, kernel, sequence: panel dequant one time into the mem tile, stream-fed MMAC leaf in hand asm, x of a group resident | qkv L 1024 2368 -> 1140 us (30.1 TFLOP/s); L 512 1236 -> 574 us | the dequant runs one time for 512 rows (was one time for 128); 64 MMACs in 69.8 cycles |
-| 11-11 | x of a group read one time | dataflow: shims 0 and 1 read half of x each; each stream goes to the 3 mem tiles (was one read a column) | qkv L 1024 1140 -> 1082 us (31.8 TFLOP/s); L 512 574 -> 543 us; x load of a group 47 -> about 17 us | 2 of 3 x reads from DDR removed |
-| 11-11 | general `dqmm_s` programs | design: `dqmm_s_l256`, `dqmm_s_k4096`, `dqmm_s_k512` from one source (`fill_plan`) | qkv L 256 644 -> 358 us; out L 1024 1212 -> 806 us; down L 1024 207 -> 123 us | the same design for the other K and for a group of 256 rows |
-| 11-12 | two-pass dequant for the MoE jobs | kernel: low nibble rows, then high nibble rows; offset as `1.0 x c'` (V slot). New programs `_j1`, `_j2` | MoE round, 32 jobs a call: L 256 8.26 -> 7.30 ms; L 1024 9.34 -> 8.35 ms; 10.0 -> 8.4 cycles a word | the one-pass loop was M slot bound (6 `vshuffle` + 4 `vbcst.32`) |
-| 11-12 | 64 jobs a call | test (an engine setting; the engine has 32) | old programs: L 256 8.27 -> 8.02 ms; L 1024 9.45 -> 9.07 ms. Two-pass: 7.30 -> 7.02; 8.35 -> 8.05 ms | a call costs 20 to 30 us |
-| 11-12 | GLU in the stream design | design (knob `glu`), kernel (`dqmm_stream_glu.hpp`), sequence (`glu` flag): new programs `dqmm_s_glu`, `dqmm_s_glu_l256` | shared gate \| up, `dqmm_glu_m4` -> new (median of 3 tests): L 256 136.2 -> 76.4; L 512 196.5 -> 121.6; L 1024 373.8 -> 253.0; L 2048 671.9 -> 505.2 us (17 TFLOP/s). L <= 64: 51.8 (`dqmm_glu`) -> 75.9 (slower). y bit-identical | the dequant runs one time for 256 or 512 rows; the MMAC leaf is stream-fed. The epilogue did not change (C, about 41 cycles a row) |
-| 11-12 | engine: GLU on `dqmm_s_glu*` | engine (`project()` with the GLU flag, `kStreamGlu` 65); `dequant` + `mm_glu_cols` and `dqmm_glu_m4` not called any more | synthetic 4-layer model, NPU runlists of a chunk: 512 tokens 17.49 -> 16.40 ms and 16.97 -> 16.47 ms (2 runs); 2048 tokens 55.92 -> 55.33 and 58.28 -> 55.78 ms; h, moe_out, logits of each chunk: the same bits | one call in place of two (L a multiple of 512); the faster program |
-| 11-12 | old programs moved to deprecated/ | `dqmm_k4096`, `dqmm_glu_m1`, `dqmm_k512_m1`, `dqmm_glu_m4` (design wrappers, kernel files) -> `../deprecated/dqmm/`; out of `PROGRAMS`, `dqmm_seq.hpp`, the tests | 21 -> 17 programs; no speed change of the programs that stay (`make test` x2: 159 PASS + the stream test) | - |
-| 11-12 eve | two-pass dequant in ALL programs | kernel: `dqmm_dequant.hpp` has only the two-pass loop (the one-pass loop and `DQMM_DEQUANT_2PASS` are out) | A/B, same session, new / old us: qkv L <= 64 207.0 / 229.3 (`dqmm_m2`); L 1024 2249 / 2353 (`dqmm`); out L 1024 1428 / 1596; `dqmm_glu` L 64 48.4 / 51.8; `dqmm_k512` L 64 22.6 / 24.5; `dqmm_s` qkv L 1024 1047.6 / 1101.3; L 3000 3158.9 / 3294.8; `dqmm_s_glu` L 1024 248.7 / 254.6. rel L2 against the CPU equal at every case; MoE round equal; PM +96 B a program | 8 cycles a word against 10; the dequant is 26 to 46 % of the core time |
-| 11-12 eve | `_j2` programs merged | `dqmm_glu_j2`, `dqmm_k512_j2` -> `../deprecated/dqmm/`; `kGluJ2 = kGlu`, `kK512J2 = kK512`; `Shape::two_pass` out | 17 -> 15 programs; `make test` rc 0, 159 PASS; MoE round L 256 7.28 ms, L 1024 8.39 ms (as before) | with the two-pass loop in all programs they were the same programs |
-| 11-12 eve | STUDY, one image for both paths | no code | answer: not without a run-time switch of the BD chains (section 5) | - |
-| 11-17 | dequant word loop in hand asm | kernel: `dq_words` leaf (`kernel/asm/dq_words.s`, made by `gen_dq_asm.py`, II 13 for 2 words, both nibble halves in one pass; S rows put the off accumulator in slot m with `vbcst.32`). The two-pass C loop is out | 8 -> 6.5 cycles a word. A/B base / new, warm median of 3 interleaved rounds, us: jobs GLU K 2048 N 1024 L 64 x 32 1252.6 / 1093.4, x 64 1706.4 / 1523.5, L 8 x 32 190.2 / 166.1, L 1 x 32 46.1 / 42.5; down K 512 N 2048 L 64 x 32 640.5 / 561.0, x 64 838.0 / 747.2, L 1 x 32 30.1 / 28.8. lin L 2048: qkv 2194.9 / 2118.7, z 1168.3 / 1129.4, out 1578.7 / 1475.3, router 274.3 / 271.3, shared GLU 512.8 / 512.8, shared down 258.2 / 251.1, attn qkv 2426.5 / 2351.1. y bit-identical (11 of 11 hashes; `make test` all PASS). PM -116 B (verified 2026-11-17, HW run, `<work>/r2/mx/dqasm/logs/ab_ii13.log`) | M slot 13 / 13 and V slot 13 / 13 a trip: slot bound for this op mix |
-| 2026-11-14 | final benchmark after `fill_idle` | no code change. One method for all ops: 1 cold + 100 reruns, 3 rounds, load 0.4 to 1.5 (`../BENCHMARK_2026-11-14.md`) | qkv L 64 207.0 -> 252.9 (image rerun 227.3); qkv L 1024 1047.6 -> 1097; router L 64 41.8 -> 76.1; down L 64 22.6 -> 61.1; down L 1024 118.3 -> 127.3; GLU L 64 48.4 -> 80.8; alpha \| beta L 64 18.6 -> 21.4; MoE round L 256 7.29 -> 8.09 ms, L 1024 8.41 -> 9.41 ms. Unit: us a call. | stage D (run-time images, accepted): use-once image 8 to 41 % slower than the static programs; the entry runs the image without rerun (+25 us); `fill_idle` +2.9 us for `dqmm_ab` |
-
-- Sum of 11-10 (old programs, baseline -> end of the day): qkv L 64 288 -> 229; L 256 1006 -> 636; L 1024 3896 -> 2350;
-  L 2048 7728 -> 4650 us (8.9 -> 14.8 TFLOP/s). z L 1024 1956 -> 1206. out L 1024 2021 -> 1208. Router L 1024 288 -> 185.
-  Down L 1024 254 -> 198. alpha | beta L 2048 301 -> 145. MoE round L 256 10.6 -> 8.3 ms; L 1024 12.6 -> 9.4 ms.
-- Other shapes of the 11-10 rows, us. Staging overlap: z 1958 -> 1625; out 2022 -> 1688. 4 M tiles: z 1625 -> 1262;
-  out 1688 -> 1260; qkv L 256 838 -> 700. Flat loop: z 1262 -> 1228. GLU epilogue: L 256 177 -> 136; L 64 63 -> 52.
-  MoE round after the staging overlap and the flat loop: L 256 10.67 -> 9.14 ms; L 1024 12.64 -> 10.63 ms.
-- `dqmm_s` rows, old -> new on 11-11, us: qkv_attn L 512 1361 -> 610, L 1024 2651 -> 1219. z L 256 / 512 / 1024
-  358 / 638 / 1218 -> 194 / 294 / 584. Router 70 / 126 / 188 -> 42 / 61 / 134. Out 362 / 678 / 1212 -> 205 / 405 / 806.
-  Down 64 / 107 / 207 -> 61 / 61 / 123.
-- An older table (2026-10-29, for example qkv L 1024 3049 us) is in no log of this machine. It did not reproduce.
+| date | change | before -> after | why it helped |
+|---|---|---|---|
+| 11-10 | METHOD: 1 cold + 100 reruns, y poisoned | - | the old test could pass with a y not written |
+| 11-10 | baseline: Peano port of FLM `dequant_mm`, 2 M tiles | qkv L 1024 3896 us (8.9 TFLOP/s); MoE L 1024 12.64 ms | - |
+| 11-10 | MMAC staging overlap | qkv L 1024 3896 -> 3219; kb step 75.3 -> 36.2 cycles | staging ran after the MMACs |
+| 11-10 | 4 M tiles (+ 2 M tile twins for L_pad 64) | qkv L 1024 3219 -> 2487 | one dequant serves 128 rows |
+| 11-10 | flat dequant loop; `dqmm_ab` W multicast; GLU epilogue `aie::min(-g c, g c)` | qkv 2487 -> 2403; ab L 1024 168 -> 81; GLU L 1024 497 -> 374 | fewer fills; 3 of 4 W reads gone; `aie::abs` fp32 is scalar |
+| 11-10 | FIX: `SLOTS` 4 -> 2 items in flight | qkv L 1024 2404 -> 2359 | guard against the hang (section 7) |
+| 11-11 | `dqmm_s` (panel dequant once into the mem tile, stream-fed asm MMAC leaf, x of a group resident) | qkv L 1024 2368 -> 1140 (30.1 TFLOP/s) | dequant once for 512 rows; 64 MMACs in 69.8 cycles |
+| 11-11 | x of a group read once for all columns | qkv L 1024 1140 -> 1082 (31.8 TFLOP/s) | 2 of 3 x reads gone |
+| 11-11 | general `dqmm_s` programs (L 256, K 4096, K 512) | out L 1024 1212 -> 806; down 207 -> 123 | the same design for other K |
+| 11-12 | two-pass dequant (MoE jobs first, then all programs) | MoE L 1024 9.34 -> 8.35 ms; 10.0 -> 8 cycles a word | one-pass loop was M slot bound |
+| 11-12 | GLU in the stream design; engine switch | GLU L 1024 373.8 -> 253.0; 2048 tokens 55.9 -> 55.3 ms | dequant once for 256 / 512 rows |
+| 11-12 / 13 | stages B, C, D: static programs -> run-time images `dqmm` and `dqmm_s` (K, M tiles, GLU, group, N, L set by the call) | 15 -> 3 programs; a fixed 3 to 10 us (image), 5 to 10 us (stream) a call (user accepted) | user rule: one op a kernel family |
+| 11-13 | FIX cold start of `dqmm_s`: first op of all uCs a barrier | 12 of 20 cold starts wrong x -> 50 of 50 clean | minor uCs wrote before uC 0 was done (superseded by single uC 11-18) |
+| 11-14 | `dqmm_k` (streamed K) | at L <= 128 faster at all 52 A/B points (median 0.78 x) | 1 round an item, rerun |
+| 11-14 | final benchmark after `fill_idle` (no code change) | qkv L 1024 1047.6 -> 1097; MoE L 1024 8.41 -> 9.41 ms | stage D cost (images) |
+| 11-17 | asm dequant leaf `dq_words` (`gen_dq_asm.py`, II 13 for 2 words) | 8 -> 6.5 cycles a word; jobs GLU L 64 x 32 1252.6 -> 1093.4; down L 64 x 32 640.5 -> 561.0; out L 2048 1578.7 -> 1475.3; qkv L 2048 2194.9 -> 2118.7 | M and V slot 13 / 13: slot bound |
+| 11-17 | `per_column` off on Windows (`8af1e1f7c`, cert `kMajorUcsOnly`) | Linux 139 PASS both ways | 24-run chain exceeded the 4 KiB Windows command |
+| 11-18 | single uC (`b3be78ff9`, user rule): all on uC 0, tokens to column 0 | not measured | per-column sequences hang at random |
 
 ## 3. Speed today
 
-<!-- bench-2026-11-14 -->
-Final benchmark 2026-11-14 (after the `fill_idle` fix of the launch library; load 0.4 to 1.5; 1 cold call + 100 reruns, median of 5 runs, median of 3 rounds; logs `<work>/r2/t7d/logs/`; every case, the method and the model in `../BENCHMARK_2026-11-14.md`). These tables replace the numbers of 2026-11-12 (the tables below; the change against them is in the first remark). `% of model` = model time / measured time.
+Final benchmark 2026-11-14 (1 cold + 100 reruns, median of 5 runs, median of 3 rounds; `../../BENCHMARK_2026-11-14.md`).
+Before `dq_words` (11-17: -3 to -13 %) and before single uC. Engine entry (`linear_metadata`; `i` image without rerun,
+`s` stream image with rerun), us a call:
 
-Engine entry (`dqmm::linear_metadata`: `plan()` picks the image `i` or the stream image `s`; the image runs WITHOUT rerun, the stream image with rerun), us a call:
+| shape (N x K) | L 1 | L 64 | L 129 | L 257 | L 513 | L 1024 | L 2048 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| qkv (8192 x 2048) | 252.7 i | 252.9 i | 364.0 s | 557.7 s | 1058 s | 1097 s | 2180 s |
+| qkv_attn (9216 x 2048) | 255.6 i | 255.7 i | 397.6 s | 611.8 s | 1177 s | 1207 s | 2404 s |
+| z (4096 x 2048) | 150.5 i | 150.4 i | 202.8 s | 300.4 s | 574.6 s | 586.7 s | 1153 s |
+| router (512 x 2048) | 76.0 i | 76.1 i | 49.0 s | 100.4 i | 132.4 s | 139.1 s | 267.9 s |
+| out (2048 x 4096) | 178.6 i | 178.8 i | 204.4 s | 403.8 s | 599.0 s | 796.5 s | 1580 s |
+| down (2048 x 512) | 61.0 i | 61.1 i | 55.6 s | 69.5 s | 177.3 i | 127.3 s | 242.0 s |
+| shared gate\|up (GLU) | 80.6 i | 80.8 i | 81.7 s | 127.0 s | 232.3 s | 256.4 s | 505.2 s |
 
-| shape (N x K) | L 1 | L 8 | L 64 | L 129 | L 257 | L 513 | L 1024 | L 2048 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| qkv (8192 x 2048) | 252.7 i | 253.0 i | 252.9 i | 364.0 s | 557.7 s | 1058 s | 1097 s | 2180 s |
-| qkv_attn (9216 x 2048) | 255.6 i | 255.5 i | 255.7 i | 397.6 s | 611.8 s | 1177 s | 1207 s | 2404 s |
-| z (4096 x 2048) | 150.5 i | 153.8 i | 150.4 i | 202.8 s | 300.4 s | 574.6 s | 586.7 s | 1153 s |
-| router (512 x 2048) | 76.0 i | 76.2 i | 76.1 i | 49.0 s | 100.4 i | 132.4 s | 139.1 s | 267.9 s |
-| out (2048 x 4096) | 178.6 i | 179.0 i | 178.8 i | 204.4 s | 403.8 s | 599.0 s | 796.5 s | 1580 s |
-| down (2048 x 512) | 61.0 i | 61.1 i | 61.1 i | 55.6 s | 69.5 s | 177.3 i | 127.3 s | 242.0 s |
-| shared gate\|up (GLU) (1024 x 2048) | 80.6 i | 80.9 i | 80.8 i | 81.7 s | 127.0 s | 232.3 s | 256.4 s | 505.2 s |
-
-Forced paths, both with rerun (`test_dqmm_sweep --mode img`, `test_dqmm_s`): image / stream, us a call:
-
-| shape | L 1 | L 8 | L 64 | L 129 | L 257 | L 513 |
-|---|---:|---:|---:|---:|---:|---:|
-| qkv | 227.3 / 358.6 | 227.5 / 363.2 | 227.3 / 364.7 | 630.1 / 361.7 | 898.8 / 555.3 | 1481 / 1061 |
-| qkv_attn | 231.6 / 403.1 | 231.2 / 400.0 | 231.5 / 400.0 | 688.9 / 401.2 | 1005 / 612.0 | 1641 / 1184 |
-| z | 125.4 / 195.4 | 126.4 / 198.1 | 127.2 / 199.2 | 358.1 / 196.5 | 466.9 / 295.3 | 782.0 / 570.4 |
-| router | 50.7 / 47.9 | 50.8 / 50.5 | 50.8 / 49.8 | 76.6 / 46.9 | 82.1 / 67.6 | 133.1 / 132.9 |
-| out | 162.3 / 207.3 | 162.4 / 209.2 | 161.9 / 207.7 | 305.7 / 207.2 | 514.7 / 408.6 | 856.9 / 604.3 |
-| down | 31.6 / 55.7 | 31.7 / 55.8 | 31.9 / 55.4 | 70.5 / 55.0 | 92.7 / 68.9 | 149.2 / 127.5 |
-| shared gate\|up (GLU) | 55.9 / 82.4 | 56.0 / 82.3 | 56.2 / 82.3 | 98.1 / 82.6 | 171.5 / 127.1 | 251.5 / 234.0 |
-
-TFLOP/s and % of model (model `7 us + max(2 L N K / 59 TFLOP/s, DDR time)`), engine entry:
-
-| shape | L 1024 TFLOP/s | % of model | L 2048 TFLOP/s | % of model |
-|---|---:|---:|---:|---:|
-| qkv | 31.3 | 54 | 31.5 | 54 |
-| qkv_attn | 32.0 | 55 | 32.2 | 55 |
-| z | 29.3 | 51 | 29.8 | 51 |
-| router | 15.4 | 37 | 16.0 | 34 |
-| out | 21.6 | 37 | 21.7 | 37 |
-| down | 16.9 | 45 | 17.7 | 43 |
-| shared gate\|up (GLU) | 16.8 | 31 | 17.0 | 30 |
-
-alpha | beta (`dqmm_ab`, N 64, K 2048), us a call: L 1 21.4, L 8 21.4, L 64 21.4, L 129 25.6, L 257 32.8, L 513 50.3, L 1024 83.7, L 2048 148.9.
-
-MoE round (256 jobs, `test_dqmm --moe`): L 256 8.09 ms (44 % of 3.58 ms), L 1024 9.41 ms (44 % of 4.1 ms).
-
-- Against the notes of 2026-11-12 (the static programs of that day): L <= 64 is 19 to 170 % slower in the entry (use-once image: +8 to +41 % with rerun, and the entry runs the image without rerun: +24 to +30 us). L >= 129 (stream image): +2 to +8 % at L 1024 (7 to 10 us; stage D, accepted by the user). The MoE round is 8.09 / 9.41 ms (7.29 / 8.41 ms before stage D): +11 %.
-- `plan()` takes the image at L <= 64 for the router, where the stream image is 4 to 7 % faster (rerun); and `down` at L 513 (image 148.6 against stream 126.4 with rerun). Step 7c has the table.
-- `fill_idle`: `dqmm_ab` 21.4 us at L 1 .. 64 (18.5 OFF). The other `dqmm` programs: no effect (the ELF uses 6 uCs).
-
-Reference: the measurement of 2026-11-12 (kept; the `change` column above is against it).
-
-
-After the two-pass dequant in all programs (measured HW, 2026-11-12 18:57 to 19:11: 1 cold call + 100 reruns, y poisoned and
-checked, median of 2 runs of the new package against 2 of the package before, in turn). us a call; the first value is the
-program the engine calls at that L. rel L2 against the CPU is the same as before in each case.
-
-| case | L 64 | L 100 | L 128 | L 256 | L 1024 | L 3000 |
-|---|---:|---:|---:|---:|---:|---:|
-| qkv: `dqmm_m2` / `dqmm` / `dqmm_s_l256` / `dqmm_s` | 207.0 | 337.4 | 335.5 | 348.4 (stream) | 1047.6 | 3158.9 |
-| qkv_attn | 209.3 | 350.6 | 353.4 | 389.5 (stream) | 1182.1 | 3527.9 |
-| z | 112.7 | 184.4 | 183.8 | 189.8 (stream) | 565.5 | 1672.4 |
-| router (the engine: stream from L 1) | 42.7 (`dqmm_m2`), 41.8 (stream) | 62.3 / 41.4 | 62.3 / 40.5 | 40.2 | 131.7 | 385.1 |
-| out: `dqmm_k4096_m2` / `dqmm_s_k4096` | 150.2 / 198.6 | 215.0 / 198.2 | 215.4 / 197.9 | 405.4 / 197.9 | 1428.3 / 782.8 | 2339.3 (stream) |
-| down: `dqmm_k512` or `_m4` / `dqmm_s_k512` | 22.6 / 59.2 | 36.0 / 59.0 | 36.4 / 58.9 | 59.2 / 59.0 | 192.6 / 118.3 | 343.5 (stream) |
-| shared gate \| up: `dqmm_glu` / `dqmm_s_glu*` | 48.4 / 73.3 | 87.2 / 75.3 | 86.8 / 73.3 | 124.8 / 73.3 | 418.2 / 248.7 | 739.6 (stream) |
-| alpha \| beta `dqmm_ab` | 18.6 | 19.9 | - | 29.1 | 80.6 | - |
-
-At 64 < L <= 128 the 4 M tile `dqmm` beats the stream program for qkv by 4 to 7 % (L 65 334.6 against 349.1; L 96 330.6
-against 354.2), for qkv_attn by 9 to 10 %, for z by 2 to 3 %. `dqmm_k512_m4` beats `dqmm_s_k512` by 38 % there. The rest of this
-section is the record of 2026-11-12 before the two-pass loop (every `dqmm` number above 4 % too high, every `dqmm_s*` number
-about 4 % too high).
-
-Measured 2026-11-12 in place (final test, quiet machine), before 4 old programs moved to `../deprecated/dqmm/`. Each
-cell is old / new in us. `-` = not measured on that date (old programs at L 512 on 11-11: section 2).
-The old program of the out row at L > 64 (`dqmm_k4096`) and of the GLU row at L > 64 (`dqmm_glu_m4`) are moved: their
-cells are the record of the A/B. What the test runs there now is below the tables.
-
-| shape | old program | new program | L 64 | L 100 | L 256 | L 512 | L 1024 | L 3000 | new TFLOP/s, L 1024 | floor us, L 1024 (model) | % of floor |
-|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| qkv | `dqmm`, `dqmm_m2` | `dqmm_s`, `_l256` | 228.9 / 374.3 | 347.7 / 365.4 | 636.7 / 367.0 | - / 556.5 | 2360.8 / 1110.3 | - / 3321.9 | 30.9 | 589 | 53 |
-| qkv_attn 9216 x 2048 | `dqmm`, `dqmm_m2` | `dqmm_s`, `_l256` | 231.7 / 405.2 | 362.2 / 409.4 | 700.6 / 407.8 | - / 608.5 | 2620.4 / 1218.3 | - / 3652.6 | 31.7 | - | - |
-| z | `dqmm`, `dqmm_m2` | `dqmm_s`, `_l256` | 122.7 / 193.6 | 188.0 / 194.5 | 347.4 / 195.2 | - / 294.8 | 1206.5 / 589.4 | - / 1748.5 | 29.1 | 298 | 51 |
-| router 512 x 2048 | `dqmm`, `dqmm_m2` | `dqmm_s`, `_l256` | 46.4 / 42.6 | 64.8 / 42.4 | 67.6 / 42.0 | - / 61.9 | 184.8 / 134.8 | - / 396.5 | 15.9 | 56 | 42 |
-| out | `dqmm_k4096`, `_m2` | `dqmm_s_k4096` | 164.6 / 205.7 | 243.0 / 205.3 | 362.4 / 204.9 | - / 412.3 | 1211.0 / 814.9 | - / 2415.6 | 21.1 | 298 | 37 |
-| down | `dqmm_k512`, `_m4` | `dqmm_s_k512` | 24.5 / 61.4 | 37.4 / 61.2 | 59.3 / 60.7 | - / 60.3 | 197.2 / 121.6 | - / 352.9 | 17.7 | 61 | 50 |
-| shared gate \| up (GLU; median of 3 tests) | `dqmm_glu`, `_m4` | `dqmm_s_glu`, `_l256` | 51.8 / 75.9 | 74.3 / 76.0 | 136.2 / 76.4 | 196.5 / 121.6 | 373.8 / 253.0 | 965.9 / 752.2 | 17.0 | 80 | 32 |
-| alpha \| beta | `dqmm_ab` | none | 18.5 | 19.8 | 28.8 | - | 79.2 | - | 3.4 (old) | 41 | 52 |
-
-| MoE round | old job programs | two-pass job programs | floor (model) | % of floor |
-|---|---:|---:|---:|---:|
-| L 256, 32 jobs a call (final test) | 8.33 ms | 7.29 ms | 3.58 ms | 49 |
-| L 256, 64 jobs a call (best of 7) | 7.99 ms | 7.02 ms | 3.58 ms | 51 |
-| L 1024, 32 jobs a call (final test) | 9.38 ms | 8.41 ms | 4.1 ms | 49 |
-| L 1024, 64 jobs a call (best of 7) | 9.03 ms | 8.05 ms | 4.1 ms | 51 |
-
-- GLU, shared gate | up 1024 x 2048 (2026-11-12, median of 3 in-place `make test`, new and old in turn in each case,
-  1 cold + 100 reruns), new / old us: L 1 76.8 / 52.1; L 33 76.3 / 51.9; L 64 75.9 / 51.8; L 100 76.0 / 74.3;
-  L 256 76.4 / 136.2; L 512 121.6 / 196.5; L 513 231.2 / 253.7; L 1024 253.0 / 373.8; L 2048 505.2 / 671.9;
-  L 3000 752.2 / 965.9. y has the same bits as the old program at each L in each run. Against the CPU: rel L2 3.7e-6 to
-  1.8e-4, cosine 1.0000000. Other N (first test): N 64 24.8 (L <= 256), 38.7, 74.9, 172.2 (L 512, 1024, 2048); N 1088
-  75.4 to 78.6, 120.5, 252.8, 499.8. Run to run: within 3 %.
-  Where the stream GLU wins: L > 128 (25 to 44 %). 64 < L <= 128: equal (2 % slower). L <= 64: `dqmm_glu` wins (the new
-  program is 47 % slower).
-  Against `dequant` + `mm_glu_cols` (L a multiple of 512; `mm` test of the same hour: 170.8 / 269.9 / 548.1 us at L 512 /
-  1024 / 2048 for `mm_glu_cols` alone, the `dequant` call not counted): 121.6 / 253.0 / 505.2 us. The stream GLU wins.
-- After the move (2026-11-12 13:37, `make test`): `test_dqmm` runs the out shape on `dqmm_k4096_m2` at each L (L 1 /
-  64 / 100 / 256 / 1024: 165.1 / 165.1 / 238.1 / 451.5 / 1594.7 us) and the shared gate | up on `dqmm_glu` at each L
-  (52.0 / 52.1 / 94.4 / 135.7 / 457.3 us): correct, and slower than the moved 4 M tile programs above 64 rows. From
-  L 65 the `dqmm_s*` programs are the ones to call (out 207 / 207 / 812 at L 100 / 256 / 1024). The MoE round runs on
-  the `_j1` / `_j2` programs only: L 256 7.28 ms, L 1024 8.36 ms (32 jobs a call), against the CPU rel L2 1.5e-4, 1.9e-4.
-- A `dqmm_s*` call runs whole groups: qkv L 1 365.7 us, L 256 367.0 us; L 513 (`dqmm_s_l256`, 3 groups) 1097.5 us.
-- `dqmm_s*` with other N (plain, K 2048), us at L 256 / 512 / 1024: N 64 23.0 / 35.1 / 69.2; N 1024 65.8 / 98.0 / 205.7;
-  N 1088 64.7 / 102.9 / 205.4. N 8192 x K 512 at L 1024: 862 us (2026-11-11; slow, section 6).
-- Floors: design report (7 us + the larger of the DDR time and the MMAC time at 59 TFLOP/s). qkv L 64: 94 us (41 %
-  with 228.9 us). qkv L 256: 153 us (42 % with 367.0 us).
-- Run to run: the old programs repeat within about 3 % (11-10 to 11-12). `dqmm_s` qkv L 1024: 1104.4 us in the first run of 11-12.
-- Numerics against the CPU reference: cosine 1.0000000; rel L2 0 to 5.7e-5 for the projections in the final test (2.6e-4
-  for the GLU at L 2048 on 11-10), 1.5e-4 and 1.9e-4 for a MoE round. Test limits: cosine >= 0.99999, rel L2 <= 1e-3 (user).
-  The two-pass job programs give the same bits as the old job programs. `dequant` + `mm` gives the same bits as old `dqmm`.
+- With rerun the image is 25 to 30 us faster at L <= 64 (qkv 227.3, router 50.7, down 31.6, GLU 55.9).
+- TFLOP/s at L 2048 (% of model `7 us + max(2 L N K / 59 TFLOP/s, DDR time)`): qkv 31.5 (54), qkv_attn 32.2 (55),
+  z 29.8 (51), router 16.0 (34), out 21.7 (37), down 17.7 (43), GLU 17.0 (30).
+- alpha | beta (`dqmm_ab`): L 1 .. 64 21.4, L 1024 83.7, L 2048 148.9 us.
+- MoE round: L 256 8.09 ms (44 % of 3.58), L 1024 9.41 ms (44 % of 4.1).
+- `dqmm_k` (11-14): K 8192 L 64 N 4096 428.3; K 16384 L 1024 N 2048 4367.3 us. At L >= 300 the resident images win 1.1 to 2.0 x.
+- Numerics: cosine 1.0000000; rel L2 0 to 5.7e-5 (projections), 1.5e-4 / 1.9e-4 (MoE round). Limits: cos >= 0.99999, rel L2 <= 1e-3 (user).
 
 ## 4. What limits the speed now
 
-- `dqmm_s` is core bound at 31 TFLOP/s (MMAC peak 59). Trace of 2026-11-11 (K 2048, a panel of 64 features x 512 rows):
-  14.5 k cycles a core = dequant 3.8 k (26 %; 2 chunks x (302 read + 1600 dequant)) + MMAC steps 2 x 4.9 k (68 %;
-  69.8 cycles a step = 64 + 5.8 stream stall) + 0.8 k other waits. The MMAC is busy 56 % of the time.
-- `dqmm_s_glu` (trace of 2026-11-12, L 512, N 768 = 4 panels a column): 21.8 k cycles a panel and core = the `dqmm_s`
-  work + 2 x 2352 cycles of the epilogue (17 % of the core cycles). The epilogue loop is 147.0 cycles for 4 rows (36.75 a
-  row, no stall). Its slot bound is 62 cycles for 4 rows: 62 M slot operations (the register moves to and from the
-  accumulator registers count here) and 48 V slot operations. The MMAC step is 70.2 cycles (64 + 6.2 stream stall).
-- Time model of `dqmm_s` (fit): 7 us + for each group (x load about 17 us + 12.1 us x the panels of the fullest column).
-  The dequant runs again for each group (L 1024 = 2 x L 512). A call runs whole groups, so the old programs win at small L.
-- Old programs: kernel bound. Trace of 11-10 (4 M tiles): about 3500 cycles a chunk of 128 rows; dequant 1616 (46 %);
-  fp32 sums to L1 and back 115 cycles a tile (13 %). Small L: launch 12 to 15 us + one item a column.
-- MoE jobs: dequant bound. A job of 32 rows takes 30.5 us on 12 cores (old programs). The cores are 93 % busy and the
-  dequant is 65 % of the work. With two passes the dequant is about 230 k of 395 k core cycles a job. The word loop is
-  8.4 cycles a word (4.0 issued + 0.25 memory stall a half word; V slot bound); since 11-17 the asm `dq_words`, 6.5
-  (II 13 for 2 words; M and V slot bound). The DDR floor of a round is 4.1 ms (model).
-- MoE jobs of `dqmm` (dyn image, 2026-11-17): TWO bounds of about the same size. Warm us, `test_dqmm_sweep --mode jobs`,
-  GLU K 2048 N 1024 L 64 x 32 rows: real 1245; no dequant word loop 1204; no compute at all 1196. The no-compute time is
-  the y path: y is written to DDR in 64 to 128 B runs at a 1 to 4 KB stride (GLU writes each run 2 times). With y in DDR
-  row order ("y item order", section 5): no compute 770, no dequant word loop 775, real 1236. So the dequant word loop
-  (about 460 us of 1236) and the y write pattern each bound the job alone. A gain needs both. Down K 512 N 2048: the y
-  path costs only 3 to 13 % (no compute 545 -> 494 at L 64 x 32). (verified 2026-11-17, HW run, `<work>/r2/mx/dq/*_jobs.log`)
-  Correction (11-17, later): the asm word loop (6.5 cycles a word, was 8.4) alone gives GLU L 64 x 32 1253 -> 1093
-  (-12.7 %). So the y path does not fully hide the dequant (verified 2026-11-17, HW run, section 2).
-- `dqmm_ab`: DDR bound (x 4 MB + W 4 MB + y 1 MB at L 1024): 79 us against a floor of 41 us (model).
-- Clock: 1.2 GHz (design report, HW). The old notes used "about 1 GHz". The cycle counts are from traces.
+- `dqmm_s` is core bound at 31 TFLOP/s (MMAC peak 59). Trace 11-11 (K 2048, panel 64 x 512 rows): 14.5 k cycles a core =
+  dequant 3.8 k (26 %) + MMAC steps 2 x 4.9 k (68 %; 69.8 cycles a step = 64 + 5.8 stream stall) + 0.8 k waits.
+- Model of `dqmm_s`: 7 us + per group (x load about 17 us + 12.1 us x panels of the fullest column). Whole groups only.
+- `dqmm_s` GLU: the C epilogue is 36.75 cycles a row (17 % of the core cycles; slot bound about 15.5).
+- MoE jobs: two bounds of the same size: the dequant word loop and the y write pattern (64 to 128 B runs at 1 to 4 KB stride).
+  After `dq_words` (6.5 cycles a word, M and V slots full) a gain needs both. GLU L 64 x 32: no compute 1196 us, real 1093.
+- `dqmm_ab`: DDR bound, 79 us against a floor of 41 us at L 1024 (model).
+- Small L: the image entry runs without rerun (+25 us); the stream design runs whole groups (qkv L 1 365.7 us).
+- Clock 1.2 GHz.
 
 ## 5. Tries that did not work
 
-One image for both paths (user decision U2, 2026-11-12: try it first). Studied, not built (the numbers are measured on the
-built packages, section 1 and "How to build"):
-
-| quantity | reuse path (`dqmm_s_glu`) | use-once path (`dqmm_glu`) | one image |
-|---|---|---|---|
-| PM image | 9736 B (before the two-pass loop) | 8948 B | about 14.6 to 15.1 KB if the dequant, `fill_pick` and the core body are shared (code only in one path: `mm_steps` 4212 B, `glu_rows` 928, `dq_panel_glu` 192, `dq_fill` 128, `read_chunk` 160): fits 16128 B |
-| core DMA | no S2MM; 2 stream input ports (W, Q4_K + x); MM2S 0 chain [W, W, y, y] | S2MM 0 (x) and 1 (W) with lock chains; MM2S 0 chain [y, y] | one static CDO: one BD chain on core MM2S 0, one set of S2MM chains |
-| mem tile channels | S2MM 0, 6 (x), 1 (Q4_K), 2..5 (W part, y); MM2S 0 (W to the 4 cores' stream port 0), 1 2 3 5 (Q4_K + x to port 1), 4 (y) | S2MM 0 (x), 1 (W), 2..5 (y); MM2S 0 (x to the 4 cores' DMA), 1 2 3 5 (W), 4 (y) | the same MM2S channels need other destinations (core stream port against core DMA) and other BD chains and lock inits |
-| mem tile BDs a column (as generated) | 68 | 62 | 130 |
-| L1 of a core (128 KB) | 94.5 KB (W 2 x 32, Q4_K 9.5, y 2 x 4, GLU tile 8, scale 3, pick 2) | 108 KB (2 M tiles; 124 KB with 4) | 203 KB without a shared buffer |
-
-So PM is not the problem. The array is: a circuit route has one destination per channel, and a BD chain is in the CDO.
-The path would be chosen by the sequence writing mem tile and core BD words and pushing tasks ("task mode", `../redesign/single_pdi/REPORT.md`
-Q4): the user said no single-program refactor now (U3). The programs stay separate by L range and by K.
-
 | try | result | rule to keep |
 |---|---|---|
-| One image for both paths (above) | not possible without task mode | Keep the programs; the engine picks by L. |
-| 4 M tiles for L_pad = 64 (11-10) | qkv L 64 240 -> 360 us: the 64 rows run two times | Keep the 2 M tile twins for L_pad = 64. |
-| M tiles stay in the accumulators, M_TILES <= 2 (11-11) | qkv L 64 230.1 -> 238.5 us; MoE round L 256 8.35 -> 9.06 ms, L 1024 9.41 -> 9.96 ms. Reverted | With the dequant inline, Peano makes the word loop 14 bundles (10 as a function). With the dequant as a call, Peano saves all 64 accumulators. |
-| Fused dequant + MMAC leaf (11-11, slot count only) | today's chunk order: a step is 128 cycles or more (limit about 90): 128 scalar loads and 112 M slot ops. Not built. A new Q4_K order (design report, model: qkv L 1024 692 us): not allowed, the format is frozen (user) | Today's Q4_K order needs a pre-pass dequant (`dqmm_s`). |
-| `dqmm_s` first form: x of a group read one time a column | qkv L 512 574 us against 543 us | Read x one time for all columns. |
-| One-pass dequant with `1.0 x c'` (11-12, compile only) | 11 bundles a word (10 before) | Register pressure: the ones vector and the bias reload in each trip. |
-| Low pass with `vsel.8`, both a of a word in one 32-bit load (11-12, compile only) | 5 bundles a half word (two-pass: 4) | The store pointer with a conditional step keeps the loop long. |
-| `aie::select` on 128 bytes, `load_unaligned_v` (11-11, compile only) | scalar code | Do not use them in the dequant. |
-| One uC a column for `dqmm_s` (11-11, not built) | 9 BDs and 5 tokens a group on uC 0; x comes from shims 0 and 1 for all columns | A uC split does not pay for 9 BDs. |
-| Stream leaf of `dqmm_s` for a MoE job (11-12, from trace numbers) | saves 2 k of 22 k cycles a panel; the stream read of the Q4_K costs 1.2 to 2.4 k. Not built | A job has one L block. The lever is the dequant loop. |
-| `unroll_count(4)` alone on the GLU epilogue (11-10) | 65 cycles a row (41 with the stage-by-stage form) | Write the 4 rows stage by stage. |
-| Other C forms of the GLU epilogue (11-12, compile only, bundles of the loop a row; `<work>/r2/glu_epi`) | 4 rows a trip 36.75 (the form in use); 1 row 68; 2 rows 49; 8 rows 40.75; g and u read again from L1 for the last stage 40.75 (4 rows), 44.5 (2 rows); three loops of one row with fp32 scratch (e, sigmoid, h) 21 + 38 + 21; the same three loops with 4 rows a trip 13.25 + 27.75 + 8 = 49 | Peano does not pipeline these loops over their trips: a loop of one row costs the latency of its chain. The stage-by-stage form with 4 rows is the best C form. Less needs hand asm. |
-| 4 items in flight a column (`SLOTS` 4) | not faster; 1 hang in 3 test runs (not proven as the cause) | Keep 2. |
-| y item order (dyn image, 11-17): the mem tile puts y of an item in DDR row order (3 item buffers of `X_ROWS` x 256 words, 6 S2MM BDs a core, 3 MM2S BDs, D1 wrap 1 for GLU), the shim writes 512 B / 1 KB row runs, GLU writes once | bit-exact (12 of 12 job cases PASS, cos 1.0). Jobs: GLU L 64 x 32 1245 -> 1236, x 64 1697 -> 1696; down L 64 x 32 615 -> 631; L 1 +2.5 to +3 us (6 more control writes a call). No-compute time 1196 -> 770. Max `X_K` at 128 rows 5632 -> 5120. Reverted; patch `<work>/r2/mx/dq/yi_y_item_order.patch` (verified 2026-11-17, HW run) | Apply it again only with a dequant word loop below about 5 cycles a word. With the 6.5 cycle asm loop (11-17), new / new + patch, us: GLU L 64 x 32 1098.5 / 1083.8, x 64 1538.4 / 1557.5; down L 64 x 32 566.0 / 565.0, x 64 755.1 / 739.2; L 1 jobs +2 to +3 us. No gain: not applied (verified 2026-11-17, HW run, `<work>/r2/mx/dqasm/logs/ab_new_vs_yi.log`). |
-| W on shim MM2S 2 (W off the x shim channel, 11-17) | hang: `wait_tcts` shim S2MM 0, ERT timeout | Dropped. |
-| x mem tile send linear (probe, 11-17, no compute) | 1196 -> 1156 us | The x read is not the bound. |
+| One image for both paths (study, 11-12) | PM fits; core DMA, mem tile routes and BD chains differ (130 BDs a column) | needs task mode; keep two images |
+| 4 M tiles for L_pad = 64 | qkv L 64 240 -> 360 | the 64 rows run twice; use 2 M tiles |
+| M tiles stay in the accumulators | qkv L 64 230.1 -> 238.5; MoE L 256 +8 % | Peano saves all 64 accumulators around a call |
+| Fused dequant + MMAC leaf (slot count) | a step >= 128 cycles (limit 90) | needs a new Q4_K order: format frozen (user) |
+| x of a group read once a column | qkv L 512 574 against 543 | read x once for all columns |
+| One-pass dequant with `1.0 x c'`; low pass with `vsel.8` | 11 and 5 bundles (worse) | register pressure; conditional pointer step |
+| `aie::select` on 128 B, `load_unaligned_v` | scalar code | not in the dequant |
+| Stream leaf for a MoE job | saves 2 k of 22 k cycles a panel | a job has one L block; lever is the dequant |
+| Other C forms of the GLU epilogue | 4 rows a trip 36.75 is the best C form | Peano does not pipeline them; less needs asm |
+| `SLOTS` 4 | not faster; 1 hang in 3 runs | keep 2 |
+| y item order (11-17, DDR row order of y) | bit-exact; jobs GLU 1245 -> 1236, down +3 %; max `X_K` 5632 -> 5120 | reverted; apply only with a faster dequant |
+| W on shim MM2S 2 (11-17) | hang (`wait_tcts` shim S2MM 0) | dropped |
+| x mem tile send linear (probe) | 1196 -> 1156 us no compute | x read is not the bound |
 
 ## 6. Open items
 
-1. (done 2026-11-12) Engine switch (section 8). Open: the real model (40 layers) on a machine that has it.
-2. `dqmm_s`: dequant one time a call, not one time a group of 512 rows. The MMAC waits during the dequant (26 % of a panel).
-3. `dqmm_s`: stream stall 5.8 cycles a step (the `mm_stream` leaf has 2.8). The Q4_K read loop is 4 cycles a read (slot bound 2).
-4. MoE round: (a) 64 jobs a call in the engine, -3 % (measured). (b) Dequant below 8 cycles a word: needs fewer scalar
-   loads and a store pointer with no conditional step, or hand asm. Done 11-17: asm `dq_words`, 6.5 cycles a word,
-   jobs -10 to -13 % (section 2). Below 6.5 needs fewer M + V ops a word (both slots are full). The y item order
-   patch gave no gain on top of it (section 5). (c) GLU epilogue: 164 cycles for 4 rows, slot bound 60;
-   5 % of a job (model). (d) fp32 spill of the M tiles: 900 cycles a panel at 32 rows; 5 % (model).
-5. (done 2026-11-12 evening) Two-pass dequant for all programs: old programs -4 to -10 %, `dqmm_s*` -2 to -5 % (measured, section 2).
-5b. `dqmm` (4 M tiles, K 2048) wins only 2 to 10 % at 64 < L <= 128 (qkv 335 against 349 us, qkv_attn 353 against 389, z 184 against
-   188 at L 128, measured 2026-11-12). The user rule "no old design for a small gain" would remove it: the engine would call
-   `dqmm_s_l256` from L 65 (kStreamQkv 65 in `qwen3_6_moe_prefill.hpp`; about 5 us a call at the 128-token chunk). Not done: the engine calls it.
-6. GLU epilogue of `dqmm_s_glu*` in hand asm. The C epilogue (`glu_rows`, the code of `glu_tile`) is 36.75 cycles a
-   row (trace). Its cost by difference to the plain program at the same N in the same test (N 1024: 65.0 / 98.5 / 205.4
-   us at L 256 / 512 / 1024, 11-12): 11.4 / 22.2 / 46.2 us, 15 to 18 % of the call. A row has 12 V slot operations: the
-   bound is about 12 cycles a row if the values wait in L1 and not in the accumulator registers (model: -15 us at
-   L 512). Not built: the chain of a row is about 68 cycles long (16 operations), so 5 rows are in flight with 8 vector
-   registers; the gain for the DLL is small (one call a layer). The same epilogue is in the MoE job programs (item 4c).
-7a. Small L of the GLU (and of each `dqmm_s` shape): at L <= 64 the stream design does 256 rows for 6 panels a column,
-   one after the other (76 us); `dqmm_glu` does 12 panels at a time (52 us). The cause is the structure (PROGRAMS.md
-   section 7, class C3). A form that can win (model, not built): a program for L <= 64 where 3 cores of a column
-   dequantize the panel while the 4th core does the MMAC and the epilogue of the panel before (2 panel W buffers in the
-   mem tile): about 7.1 k cycles a panel in place of 10.9 k, 48 us for the shared gate | up.
-7. `dqmm_ab`: W resident for more L blocks, or a fusion into the qkv launch (same x). Floor 41 us against 79 us (model).
-8. N 8192 x K 512 on `dqmm_s_k512`: 9 us a panel at L 1024 (862 us). The cause is not known.
-9. The cause of the hang (section 7).
-10. `dqmm_k` (2026-11-14): (a) GLU at L <= 128 against `dqmm_k` not measured (plan keeps the resident images). (b) x is read again for
-   each round of 4 panels (no broadcast of x across the 3 columns). (c) Kernel instances `panel_k<2>` and `<4>` only. (d) The mem tile BD
-   step encodings mirror `dyn_k_writes`; not checked against the KB. (e) The engine package must be copied again (`make copy`) to get `dqmm_k`.
+1. Measure after single uC (11-18): `make test` and the 11-14 cases. The 11-13 estimate for all writes on uC 0 was +35 us a
+   stream call (460 ops of 75 ns); check it.
+2. `plan()` fit: router L 257 to 384 (+22 %), `down` L 513 to 640 (+15 %), router L 1 to 64 (+5 to 7 %). A new fit is the user's decision.
+3. `linear_metadata` with rerun for the image (+24 to 30 us at L <= 64).
+4. `dqmm_s`: dequant once a call, not once a group; stream stall 5.8 cycles a step (`mm_stream` leaf has 2.8).
+5. MoE round: 64 jobs a call (-3 %, measured); dequant below 6.5 cycles a word needs fewer M + V ops; y write pattern.
+6. GLU epilogue in hand asm (12 V ops a row; model -15 us at L 512). Small-L GLU: 3 cores dequantize while 1 does MMAC (model 48 us).
+7. `dqmm_ab`: W resident for more L blocks, or fused with the qkv launch (same x).
+8. N 8192 x K 512 on the stream image: 9 us a panel at L 1024 (862 us). Cause not known.
+9. `dqmm_k`: GLU at L <= 128 not measured; x read again for each round of 4 panels; mem tile BD step encodings not checked against the KB.
 
 ## 7. Known faults and limits
 
-- `dqmm_k` (2026-11-14): K a multiple of 256 (about 453 k at most: the 22-bit W step), N a multiple of 64 and at least 256 (else `k_check` stops
-  with a message). L has no limit (rows padded to 64 or 128, `k_rows`). The CPU-vs-NPU bf16 differences of the test are rounding (the image `dqmm` gives the same y bit for bit).
-
-- Step 7c (2026-11-14, `<work>/r2/t7c/summary.md`, about 460 NPU processes; logs not in git). `make test` rc 0 (50 + 17 + mixed + 139 + 63, 0 FAIL). New host tests: `test_dqmm_limits` (60 rows with `--package`, 42 host only: K above `X_K`, K not a multiple of 512,
-  L 0, N not a multiple of 64 (stream) or 256 (image), M tiles, job rows, n_jobs <= 0, strides: each stops with a message), `test_dqmm_sweep` (modes `lin` = `linear_metadata`, `img` = the image forced, `jobs` = `jobs_metadata`; CPU check on sampled rows,
-  guard rows, cold y = rerun y bit for bit, `--first 1` = cold start only). Result: the plan path at 35 L values (1 .. 4097, the odd ones) for qkv, qkv_attn, z, router, out, down, shared gate | up: 245 PASS; the image forced, K 512 .. 4096 x N 512 .. 9216 x GLU x 26 L: 1820 PASS;
-  plan at K 512 .. 4096 x N 64 .. 9216 x GLU x 9 L: 900 PASS; jobs: 5 K / N sets x 13 job counts (1 .. 64) x 32 and 64 rows: 130 PASS; 65, 96 and 128 jobs a call PASS (64 is only the engine's largest call size); alpha | beta at 35 L: 35 PASS.
-  Cold starts: image 20, `dqmm_s` (K 1536 L 1000 and qkv L 257) 20, plan 20: all clean (the barrier fix holds). Mixed runlists, 3 rounds: `test_dqmm_img` 3 x (17 + mixed), `test_dqmm_s` 3 x (30 + mixed of 14): PASS.
-  Fix: `jobs()` with 0 jobs now says "n_jobs 0: at least one job" (it threw `vector::_M_range_check`).
-- Step 7f (2026-11-14, `<work>/r2/fault2/LOG.md`, about 2000 NPU processes, logs `p1_` .. `p44_`, `vf_`, `vf2_`) = FINDING 1, `test_dqmm --moe <35 L> --jobs J`
-  ends with `ERT_CMD_STATE_TIMEOUT` (`HWSCH_FAILURE`, 0 uC reported). State: the cause in hardware terms is NOT proven. It is NOT a fault of the call
-  sequence of the image and NOT a regression of stage C / D. What is VERIFIED (numbers: processes that fail of processes run, same driver, 300 loops
-  of the round or list; the reproducers are in `fault2/drv/test_pair.cpp` and the test below):
-  1. A hang inside ONE call, in ONE column. Poison probes (64 B of y at rows 0 and 31 of the 4 column blocks of every call, set before each
-     run; `--poison 4`): the calls before the hanging call are complete; the hanging call has written 3 of its 4 column blocks; the missing one
-     is item 1 (column 1) or item 2 (column 2) (5 faults read). The first and the last call of the list are not special (`--poison 2/3`). The
-     host gets the timeout after 1.0 s (the driver's timeout), the y of the calls after it is untouched: it is not a lost completion interrupt.
-  2. The DATA of one job decides. `h_ctl.bin` = the h of a gate|up run (75 % zero rows). The hanging call is always the call that reads the
-     rows 4224 .. 4607 (jobs 132 .. 143, "window 11"); with the windows shifted by 5 calls the hanging call moves from 11 to 6 (10 of 40). Alone:
-     job 133 (15 non-zero rows, then 17 zero rows) 3 of 8; expert 133 with the rows of job 20: 0 of 8; expert 20 with the rows of job 133: 1 of 8.
-     Change the data of that job a little and the fault is gone (8 procs each, ctl 2 of 8): rows interleaved with zero rows 0, zero rows
-     filled, rows reversed, Gaussian values, 5 rows: 0 of 8 each. x data 4 variants of the whole pool (scale, clip): same rate; dense or
-     Gaussian (zero rows kept): 0 of 15. A list that does not read that window never fails: this is why "short lists", "J = 4, 5, 8" and
-     "needs the gate|up -> down switch" looked true (they were not: a dn-only list with the same h fails 5 of 20).
-  3. Only WARM kernels. One list of 40 dn1 calls of job 133: 7 of 16 (blocking wait). Every call a cold kernel (`--maxruns 1`, own submit, blocking
-     wait): 0 of 16. The engine's `npu_dynamic_list` (every call a cold kernel): 0 of 16 (and 0 of 15 on the dn12 x 21 list, 0 of 30 on the round).
-     Cold + warm pairs (`--maxruns 2`): 2 of 16.
-  4. The state of the HOST changes the rate. Polling `runlist::state()` instead of the blocking `wait()`: 0 of 16 (blocking 7 of 16) and 0 of 15
-     (3 of 15). 4 busy CPU threads: 0 of 15 (1 busy thread: 6 of 15; idle machine 5 of 15 and 6 of 15). A busy-wait of 100 / 300 / 1000 us after the
-     run (host awake): 0 of 15 each; a sleeping gap of 2 ms: 7 of 15; host work of about 1 ms before each submit (memset and sync of 3 MB): 0 of 25;
-     a busy-wait before the submit, blocking wait: 500 us 1 of 15, 100 us 3 of 15 (0 us 4 of 15); a CPU thread that streams a 1 GiB array: 6 of 16 (4 of 16 without).
-     The loaded host runs the list 9 % faster (3.30 against 3.6 ms).
-  5. The old static programs hang too: the 32-row job program `dqmm_k512_j1` (package of 2026-11-13 00:16, the 2026-11-12 test) on the same
-     40-call list of job 133: 11 of 16 (the image: 4 of 16). The earlier "old programs 0 of 20" came from a list that runs job 133 300 times
-     a process. The rate of the same data depends on what the other columns do at the same time (job 133 alone 2e-5 per run on the image,
-     inside a 12-job call about 1e-3).
-  6. REFUTED (one change per variant, 12 to 40 procs): the per-column uC split (all on uC 0, tokens to column 0: 4 of 20; image 4 of 10); the
-     order RTP word -> `go` lock (words first, locks last: 7 of 20); idle uCs (every kernel uses 6 uCs); runlist chains (`max_runs` 8 and 16: the
-     same rate; lists of 16, 21, 30 calls: the same); time in the run (call of 100, 154, 290 us: the same call); a gu -> dn transition (dn only
-     fails); the unbalanced 4-job tail; OpenMP passive wait (3 of 12 as the baseline); a lost interrupt.
-  7. The program memory reload removes it. Launch library recipe of the WARM kernel changed in a private copy (`fault2/ll_w*/launch/kernel/pipeline.hpp`),
-     job 133 list, 16 procs each: baseline 7 of 16; the warm kernel resets the whole array like cold (w1): 7 of 16; the warm kernel also loads the
-     PM of the cores (w2): 0 of 16; both (w3): 0 of 16 (+5 us a call). R (`--moe 256 --jobs 12 --iters 300`) with w2: 0 of 20 (the baseline of the same script 2 of 10). Extra time
-     without PM traffic (8 more reset parts a warm call, +16 us a call): 7 of 16 (baseline 4 of 16; w2 0 of 16 again): the PM load matters, the time does not.
-  GUESSES (ranked): 1. a timing / power margin of this machine (an engineering-sample CPU, `AMD Eng Sample`): the data of one job, the
-  activity of the other columns and the power state of the host together set the rate; no software state of the sequence is involved.
-  2. The PM of the cores (item 7): the state of the program memory that a cold kernel rewrites in every call and a warm kernel keeps (a corrupted instruction word, or a
-  PM / ECC state); time alone does not help. 3. The firmware (HWSCH) with the host's wait mode.
-  Not testable without admin: `xrt::aie::device::read_aie_reg` (needs admin mode) after a stall would show the column's DMA / lock state.
-  Smallest reproducer (3 s a process, 5 to 8 of 15 fail on this machine, blocking wait): `fault2/bin/pair.exe --package build/pkg --hfile h_ctl.bin
-  --offsets 1 --spec dn12x21 --loops 300`; for one job: `--spec dn1x40 --fixjob 133 --loops 400`. The job data file and the drivers are in
-  `<work>/r2/fault2/` (not in git).
-  MITIGATION (verified): run job calls as the engine does, through `npu_dynamic_list`: `test_dqmm --moe L --jobs J --dyn 1` (new option, default 0 =
-  the old runlist). VERIFIED with `--dyn 1`: the round R 0 of 30 (main test exe; warm control 2 of 10) and 0 of 30 (private copy; warm control 4 of 10); the 35 L list at J = 1, 2, 3, 7
-  0 of 20 each (warm control, 3 runs each: 0, 1, 1, 2 fail); `make -C dqmm test` rc 0, 273 PASS lines, 0 FAIL (image 17, plan 63, dqmm_s 139).
-  The engine's MoE path is the dynamic list; no fault in its tests (4 layers x many rounds). A warm runlist of job calls (the test default, a
-  `rerun` or warm list of other ops) can still hang at random on data like this; keep polling-wait or cold calls for such a path.
-- Step 7c FINDING 2 (plan(), not a regression): the cost model of the image underrates a call of 3 or more 128-row blocks. With both paths run with rerun 1 (90 cases, 15 L x 6 shapes): router L 257 .. 384 takes the image (82 us, model 72) and the stream image runs 67 us (+22 %);
-  down L 513 .. 640 takes the image (147 us) and the stream image 127 us (+15 %). Router L 1 .. 64: image 50.1, stream 47 us (+5 to 7 %). The other 78 cases are within 5 %. Not changed (a new fit is your decision; `test_dqmm_plan` holds the choices).
-- Step 7c NOTE (timing): the engine's entry `linear_metadata` runs the image without rerun (a full launch): qkv L 1 .. 64 252.4 us against 227.3 us with rerun, router 75.9 against 50.1, down 61.0 against 30.9, GLU 80.5 against 55.4.
-  The numbers of section 3 are rerun numbers; the 11-12 static programs were 7 to 37 % faster at L 64 than the image with rerun (qkv 207.0 / 227.3, qkv_attn 209.3 / 232.0, z 112.7 / 124.1, router 42.7 / 50.1, out 150.2 / 161.3, down 22.6 / 30.9, GLU 48.4 / 55.4),
-  the same as after stage C (section 1.3: K 512 N 2048 33, K 4096 N 2048 163, GLU 57 to 58 us). The stream numbers are those of `ab_final` (0.97 to 1.01). MoE round 8.09 ms (L 256), 9.4 ms (L 1024); alpha | beta 18.5 us.
-- OPEN. Intermittent hang: the y token of one column (shim S2MM 0) does not come (`ERT_CMD_STATE_TIMEOUT`, uC
-  `wait_tcts`). Seen 3 times, each time in an OLD program: 2026-11-10 on the baseline (chain test, a program switch from
-  `dqmm_glu` to `dqmm_k512`); 2026-11-10 with `SLOTS` 4 (`dqmm_m2`, the 40th call of a rerun runlist); 2026-11-12
-  (`dqmm_m2`, a rerun call in the first runlist, just after tests of other ops used the NPU). The same binary passed
-  after each hang. Not seen: in 30000 reruns of qkv L 64 on each of 2 builds, in 30 test runs of the `SLOTS` 2 build of 11-10,
-  in 3 test runs and 20 cold starts after the hang of 11-12. A test run is about 7000 launches. The cause is not found.
-  Suspects: mem tile double buffers with lock chains that keep their phase over launches; shim BD reuse after a token wait.
-  The hang of 11-12 has the signature of the platform fault (a rerun kernel times out): its cause (a uC with no work in a call of a runlist) is fixed in the launch library, 2026-11-14, see `../rms_add/NOTES.md` section 7.
-- No hang in `dqmm_s*`: 3 test runs (129 PASS each), 20 cold starts, the final test of 11-12 (131 PASS, 0 FAIL).
-  `dqmm_s_glu*` (2026-11-12, 12:20 to 13:04): the first cold call of each program alone, 4 `make test` (161 PASS, 0 FAIL
-  each; the last one on the final files), 20 process starts with a cold call of each program (40 PASS), the trace run
-  (PASS). No fault.
-  The 4 M tile hang of the FLM design did not reproduce here (30 test runs).
-- Final pass (2026-11-12 evening, two-pass dequant in all programs, 15 programs): `make test` 3 times (19:32, 19:33, 19:34: 159 PASS,
-  0 FAIL each; the first run of a new kernel was the A/B of 18:57, one `make package` before); 20 process starts (each a cold call)
-  of: `test_dqmm` qkv / out / shared gate | up / down / ab at L 64 (the 2 M tile programs and `dqmm_ab`), qkv / down at L 128 (the 4 M tile
-  programs), qkv + a MoE round at L 256 (the job programs), and `test_dqmm_s --first 1` (the 6 stream programs, 102 cases a start):
-  0 bad exit codes, 0 FAIL, no `ERT_CMD_STATE_TIMEOUT`. y has the same error against the CPU as before in each case. Stack: no function
-  of any program needs more than 0x280 B (`llvm-readobj --stack-sizes`). `make trace TRACE_PROGRAM=dqmm_glu` and `=dqmm_s` rc 0 (the
-  traced run PASS), `make dataflow` for both rc 0 (2026-11-12 19:41 and 19:44; no `KERNEL_SRCS`, so every kernel was built again).
-- Limits, old programs: N a multiple of 256, at least 512 (`dqmm_ab`: one panel of 64). L_pad = L rounded up to 64; rows
-  past L are read and written. K a multiple of 512 (only this model's K ran on HW). 1 to 64 jobs a call (32 and 64 ran on HW).
-- Limits, `dqmm_s*`: K = 256, 512, or a multiple of 256 from 1024. N a multiple of 64. x and y need
-  `stream_padded_rows(K, L)` rows (a multiple of 256 or 512). The group (x + panel W) must fit the mem tile of 3 MiB:
-  K 2048 holds 512 rows, K 4096 holds 256 rows. GLU: only K = `D` (2048) has programs; another K needs a line in
-  `PROGRAMS` of `iron/dqmm_s_design.py` (`glu=1`) and the two small files of a program. `stream_program` throws
-  "no program for K .. with GLU" for a K with no GLU program. Not supported: K 768, bf16 W, MoE jobs.
-- Test. `make test ARGS=...` gives the options to both tests, and their shapes differ. Run one test by hand for options.
-  `make test` built the whole package again one time (2026-11-12); the cause was not looked for.
-  `kernel/asm/mm_steps.s` links into each kernel object, so a change of it relinks the old programs too.
-- Trace. 4 traced cores overrun the 4 MiB buffer: trace 2 cores. Give `KERNEL_SRCS` (4x faster). `trace_dqmm.cpp` has a `kProgs` line for each program of `PROGRAMS`.
+- FINDING 1 (11-14, about 2000 NPU processes): a WARM runlist of MoE job calls can end in `ERT_CMD_STATE_TIMEOUT`
+  (`HWSCH_FAILURE`). One call, one column, decided by the data of one job; only warm kernels; host load changes the rate; the
+  old static programs hang too. A warm kernel that also reloads the core PM: 0 of 16. Not a fault of the call sequence; cause
+  not proven (guesses: timing margin of this engineering-sample machine; PM state; firmware with the host wait mode).
+  MITIGATION: run job calls as the engine does (`npu_dynamic_list`, cold kernels): `test_dqmm --moe L --jobs J --dyn 1`.
+  Keep polling-wait or cold calls for a warm list of job calls. Detail: archive section 7.
+- OPEN: intermittent hang (y token of one column does not come) seen 3 times in OLD programs (11-10, 11-12). Not seen in
+  `dqmm_s*`. The 11-12 case had the signature of the uC-with-no-work platform fault, fixed in the launch library 11-14.
+- Limits `dqmm` image: M tiles 1, 2, 4 (at most `X_ROWS` / 32); GLU only with 1 or 2 M tiles; K a multiple of `K_PAD`, at
+  most `X_K`; N a multiple of 256.
+- Limits `dqmm_s`: K a multiple of `K_PAD`, at most `X_K`; N a multiple of 64; x and y need `linear_rows` rows (groups of 256 / 512).
+  The group must fit the 3 MiB mem tile (K 4096: 256 rows; K 2048: 512 rows).
+- Limits `dqmm_k`: K a multiple of 256 (about 453 k at most: 22-bit W step); N a multiple of 64, at least 256. L free.
+- `test_dqmm_limits` checks that each bad call stops with a message. `jobs()` with 0 jobs says "n_jobs 0: at least one job".
+- Test: `make test ARGS=...` gives the options to all tests and their shapes differ: run one test by hand for options.
+- `kernel/asm/mm_steps.s` and `dq_words.s` link into each kernel object.
+- Trace: 4 traced cores overrun the 4 MiB buffer: trace 2 cores. Give `KERNEL_SRCS` (4x faster).
 
 ## 8. Engine change list
 
-State 2026-11-12: DONE (items 1 to 6; since the night of 2026-11-12 the thresholds are in the op: `dqmm::linear_metadata`). The list
-stays as the interface of the op. The engine must not name `kK4096`, `kGluM4`, `kGluM1`, `kK512M1` (moved).
-
-1. Projections with L > 128 (qkv, qkv_attn, z, router, out, shared down): create the app with
-   `dqmm::stream_metadata(K, L, N, x, w, y)`. `rerun` is allowed. `w` is the same Q4_K buffer as for `dqmm::metadata`.
-2. x and y need `dqmm::stream_padded_rows(K, L)` rows. Rows past L are read and their y rows are written.
-   N: a multiple of 64 is enough (the router can be N 256; its 256 zero rows are not needed).
-3. Where `stream_metadata` is used, the pair `dequant` + `mm` and the "wb" buffer are not needed for that projection.
-4. L <= 128, alpha | beta: no change (`dqmm::metadata`, `dqmm::panel_metadata`). Section 3
-   shows that the router (each L) and out (L > 64) are faster on `dqmm_s*` at smaller L too.
-4b. Shared gate | up (GLU), new on 2026-11-12. For L > 64 call
-   `dqmm::stream_metadata(D, L, 2 * MOE_I, x, w, y, true)` (the last argument is the GLU flag; `rerun` is allowed).
-   `w` is the Q4_K buffer that `dqmm::metadata(dqmm::kGlu, ...)` takes. y is `[L_pad][MOE_I]` bf16 with the same
-   layout and the same bits. x and y need `dqmm::stream_padded_rows(D, L, true)` rows. For L <= 64 keep
-   `dqmm::metadata(dqmm::kGlu, ...)` (`dqmm_glu`: 52 us against 76 us). In the engine's `project()` this is the
-   stream call with `shape.glu` as the flag and a threshold of 65 rows.
-   Then the engine needs no `dequant` + `mm::metadata(mm::kGlu, ...)` pair, no "wb" buffer for the shared expert, and
-   no `dqmm_glu_m4`. Programs that the DLL then does not call: `dqmm_glu_m4`, `mm_glu_cols`, and `dequant` (if no
-   other call uses it). Done on 2026-11-12: the engine includes neither `mm_seq.hpp` nor `dequant_seq.hpp`.
-5. MoE jobs (no engine change on 2026-11-12 evening: `kGluJ2` and `kK512J2` are the names of `kGlu` and `kK512` now; the engine's
-   package copy loses the folders `dqmm_glu_j2`, `dqmm_k512_j2`, delete them there): take the shapes `dqmm::kGluJ2` / `kGluJ1` (gate | up, 64 / 32 rows) and `dqmm::kK512J2` / `kK512J1` (down) in
-   `dqmm::jobs_metadata`. Arguments, binds, pool layout and Q4_K bytes are the same. y is bit-identical.
-6. `kJobsPerCall` can start at 64 (`{64, 32, 16, 8, 4, 2, 1}`): -3 % a round.
-7. Copy the package as one unit: 15 programs, `dqmm_seq.hpp` and the params headers it includes. The engine's `pkg/dqmm/` of an earlier copy
-   still has `dqmm_glu_j2` and `dqmm_k512_j2` (moved 2026-11-12 evening): delete them (no API change: `kGluJ2`, `kK512J2` name
-   `dqmm_glu`, `dqmm_k512`). Both programs are the same code as before plus the two-pass loop: no engine test is needed beyond `make synth`.
+Done (2026-11-13): the engine calls `dqmm::linear_metadata` for each projection, `jobs_metadata` for MoE jobs and
+`panel_metadata` for alpha | beta. It calls no `dequant` and no `mm`. Config keys: `AB_K`, `K_PAD`, `X_K`, `X_ROWS`, `STREAM_ROWS`.
+1. x and y need `linear_rows(K, L, N, glu)` rows; rows past L are read and written.
+2. Copy the package as one unit (`make copy`): 4 programs, `dqmm_seq.hpp` and the params headers. `dqmm_k` needs a new copy.
+3. `kJobsPerCall` can start at 64 (`{64, 32, 16, 8, 4, 2, 1}`): -3 % a round.
 
 ## 9. How to build, test, trace; where the detail is
 
-- `make -C dqmm package | test | trace | dataflow`. `make test` runs `test_dqmm` (the L1-fed programs, chain, MoE rounds
-  with the job programs against the CPU) and `test_dqmm_s` (`dqmm_s*`). Options of the tests: `--shapes`, `--L`,
-  `--calls`, `--moe`, `--jobs`. A full `make test` takes about 1 minute.
-  `test_dqmm_s` has the GLU shapes `gu_glu` (1024 x 2048), `glu64`, `glu1088`. For `gu_glu` it runs `dqmm_glu` (64-row
-  blocks at each L) on the same data, in turn with the new one, and compares y bit for bit (`--old 0`: not).
-  `--first 1`: only one cold call of each case (the first run of a new program).
-- More tests (step 7c): `test_dqmm_sweep.exe --package build/pkg --mode lin|img|jobs --K .. --N .. --L .. --glu 0|1|2 [--calls 100] [--rows 32,64] [--tiles 2|4] [--first 1]`;
-  `test_dqmm_limits.exe [--package build/pkg]` (host throws; with the package also the sequence refusals).
-- Old programs: git history, `../deprecated/dqmm/README.md` (files, reasons, how to build one again).
-- `make trace TRACE_PROGRAM=<program> KERNEL_SRCS=<abs path>/dqmm/kernel/<program>.cc` (default program `dqmm`). The trace
-  shape of a program is `trace_l`, `trace_n` in `PROGRAMS` of the design file. Output in `build/trace/<program>/`.
-- `config.toml`: `D` (K of the plain, GLU and `dqmm_ab` programs, 2048), `V_DIM` (K of out, 4096), `MOE_I` (K of down, 512), `K_PAD` (512), `X_K` (K of the image's x store, 4096), `X_ROWS` (rows of its x block, 128).
-  Tuned: `dqmm_s`, `dqmm_s_glu` (K 2048, groups of 512 rows). General: the other `dqmm_s*` programs and each K of section 7.
-- Logs of the final pass of 2026-11-12 evening: `<work>/r2/dfinal/` (`sum.txt`, `logs/`, `cmp_a.txt` / `cmp_s.txt`: the A/B
-  tables of the two-pass loop; `l128cmp.txt`: L 65 / 96 / 128; `base/`: the package and the tests before the change).
-- Logs of the GLU pass of 2026-11-12: `<work>/r2/glu_logs/` (`inplace_dqmm_test1.log`, `v1_dqmm_test2.log`,
-  `v2_dqmm_test3.log`, `v1_dqmm_cold20.log`, `run1.log` to `run3.log`; the work log `dqmm_worklog.md`). Trace of
-  `dqmm_s_glu`: `build/trace/dqmm_s_glu/`. C forms of the epilogue: `<work>/r2/glu_epi/`.
-- Detail: [README.md](README.md) (floorplans, dataflow of both families, MoE job mapping, full tables of 11-10 and 11-11),
-  `../redesign/matmul_quant/REPORT.md` (floors, gap tables, the fused-leaf design that was not built),
-  `../redesign/notes_archive_2026-11-12/dqmm_NOTES.md` (the full old log: trace tables, assumption audit, hang analysis).
-- Lineage: staging overlap rule from `aie4-prototypes/Q4_K_bf16_MVM_single_tile`; `mm_steps.s` is a copy of the `mm_stream` leaf.
+- `make -C dqmm/bf16 package | test | trace | dataflow` (`make -j12 AIECC_PAR=1 AIECC_J=3` runs aiecc in parallel).
+- Tests (`host/`): `test_dqmm` (projections, MoE rounds; `--shapes --L --calls --moe --jobs --dyn`), `test_dqmm_img`,
+  `test_dqmm_s` (`--first 1`: cold call only), `test_dqmm_plan` (CPU), `test_dqmm_k` (`--ab 0|1|2`), `test_dqmm_sweep`
+  (`--mode lin|img|jobs --K --N --L --glu --rows --tiles --first`), `test_dqmm_limits`.
+- `make trace TRACE_PROGRAM=<program> KERNEL_SRCS=<abs path>/dqmm/kernel/<program>.cc` (`trace_dqmm.cpp` has `dqmm`, `dqmm_ab`).
+- `config.toml`: `AB_K` 2048, `K_PAD` 512, `X_K` 4096, `X_ROWS` 128, `STREAM_ROWS` 256.
+- Asm: `kernel/asm/gen_dq_asm.py` -> `dq_words.s`; `gen_mm_asm.py` -> `mm_steps.s` (copy of the `mm_stream` leaf).
+- Detail: [README.md](README.md), `../../redesign/matmul_quant/REPORT.md`, `../../redesign/notes_archive_2026-11-12/dqmm_NOTES.md`,
+  the docstring of `iron/dqmm_k_design.py`.
+
+---
+
+# dqmm_mxint8 — notes
+
+MXINT8 version of the prefill op dqmm (BRIEF <work>/r2/mxint8/BRIEF.md, proposal rev 8 `../../../MXINT8_ENGINE_PROPOSAL.md`).
+y[L x N] = x W^T. x and y are MX36 (36 B for 32 values: 4 x [E][8 int8], proposal §2). W is Q4_K in DDR (frozen format).
+Optional GLU (silu, act code 2) on interleaved gate/up panels: h = bf16(bf16(silu(g)) u), then MX36.
+Tolerance (user, 2026-11-25: mx ops need not be bit-exact): `mxint8_ref::check`, cos >= 0.999, rel L2 <= 3e-2.
+The sections after "Design" up to "Wave 1" are history: they measured x MX33 and y bf16 (bit-exact then).
+
+## Design
+- Two programs; `dqmm_mxint8::plan()` picks one per call (as `dqmm::plan()`), see "Wave 1".
+- dqmm_mx: 12 cores, single uC sequence. An item is one L block (64 or 128 rows) against R rounds; a round gives a
+  64-wide panel to each core of a column. The fp32 sums stay in L1 over all K chunks (`mx_leaf`).
+  A K above X_K, or `--prog k`: x goes through the mem tile in K parts (one program, no own image).
+- dqmm_mxs: the stream image (dqmm_s structure). A core converts its share of a panel to W36 once; the mem tile
+  broadcasts W36 to the 4 cores of a column; each core has its own 256-row L block of x. Sums in registers (`mx_leafs`).
+- Each K chunk (256 k): Q4_K -> W36 convert (`mx_cvt` asm + `chunk_scales` C), then the MX MMAC.
+- Device convert model (the CPU reference uses the same): a = bf16(S·s), c = bf16(M·m), c' = fp32(c − 128a),
+  w = fp32((128+q)·a + c'), then the HW quantize to MXINT8 per 32 k.
+- Sizes in `config.toml`: K_PAD 512, X_K 4096, X_ROWS 128, STREAM_ROWS 512 (mxs x store).
+
+## Files
+- `iron/dqmm_mx_design.py`, `iron/dqmm_mxs_design.py` designs + params headers. `host/dqmm_mxint8_seq.hpp` sequences
+  (`dqmm_mx`, `dqmm_mxs`) and `dqmm_mxint8` (plan, linear_rows, linear_metadata). `host/test_dqmm_mxint8.cpp` test.
+- `kernel/dqmm_mx.cc`, `kernel/dqmm_mxs.cc` core loops; `kernel/dqmm_mx_cvt.hpp` convert of a chunk.
+- `kernel/asm/gen_leaf36_asm.py` -> `mx_leaf.s` (`acc`) and `mx_leafs.s` (`regs`): MX36 MMAC leaves, 288 cyc per
+  64x64x256 tile (generator). Regenerated 2026-11-25: identical to the checked-in files.
+- `kernel/asm/gen_cvt_asm.py` -> `mx_cvt.s`: Q4_K -> MXINT8 convert, II 15, 1252 cyc per chunk (C version: 3070-3500).
+  It sets crunpacksize 0 and crf2bconvebs 2. Pointers a2 + 7 and c2 + 6 match its address schedule.
+- `kernel/asm/gen_glu_asm.py` -> `glu_asm.s`: GLU tail `mx_glu` (`dqmm_mx`, II 14) and `mx_glus` (`dqmm_mxs`, II 13),
+  4 rows a ZOL trip. Table `GLU_TBL` and the externs are in `dqmm_mx_cvt.hpp`.
+
+## Results, x MX33 / y bf16 (HW 2026-11-25, `--calls 20`, min of 3 alternating runs, µs). bf16 = dqmm_img.
+"before" = 2026-11-24 build (R fixed at 2). "after" = run-time R (see Balance). Same session, A/B alternated.
+| Case (K, L, N) | MX before | MX after | bf16 |
+|---|---|---|---|
+| K2048 L128 N2048 | 113.8 | 95.8 | 129.0 |
+| K2048 L100 N2048 | 114.9 | 95.3 | 128.8 |
+| K2048 L64 N2048 | 88.3 | 73.4 | 88.9 |
+| K2048 L33 N2048 | 87.4 | 73.6 | 88.7 |
+| K2048 L1 N512 | 49.9 | 39.8 | - |
+| K512 L128 N2048 | 47.1 | 44.3 | 55.2 |
+| K512 L64 N2048 | 40.0 | 37.8 | 39.3 |
+| K4096 L100 N2048 | 201.7 | 161.2 | 229.7 |
+| K4096 L64 N2048 | 151.3 | 122.8 | 152.0 |
+| K1536 L192 N2048 | 126.2 | 126.2 | - |
+| K2048 L256 N2048 | 158.2 | 157.1 | - |
+| glu K2048 L64 N1024 | 57.4 | 57.7 | 58.9 |
+| glu K2048 L1 N1024 | 57.6 | 57.8 | 59.3 |
+| glu K2048 L200 N2304 | 229.2 | 180.1 | - |
+| mixed runlist, mx set (42 calls, per call) | 111.0 | 96.6 | - |
+| mixed runlist, img set (51 calls, the 17 cases of dqmm_img) | - | 79.8 | 98.6 |
+- `--set img` runs the 17 cases of `dqmm/bf16/host/test_dqmm_img.cpp`. On that set each case is MX <= bf16
+  (K2048 L192 158.3 vs 178.9, K1536 L100 80.1 vs 105.0, glu N2304 L64 82.0 vs 97.6, K512 L64 37.8 vs 39.3).
+- The old "mixed is 10 % slower" (110.8 vs 100.7) compared two different case sets. The mx set holds heavier cases.
+- Final `make test` (DQ_SKIP removed): 14 cases, 0 FAIL, mixed 97.0 µs/call PASS; times within 1 µs of "after".
+- All plain cases bit-exact (0 differ). GLU vs MX ref: rel L2 <= 6e-5, cos 1.0000000. Mixed runlist hashes PASS.
+- Quality vs the bf16 op: plain rel L2 about 1.07e-2, cos 0.99994; GLU rel 1.6e-2, cos 0.99987.
+- PM: largest image 11560 B (4568 B free). The change is host-only (runtime sequence).
+
+## Balance: rounds per x fill (R) at run time (2026-11-25)
+- An item is (L block, R rounds); the mem tile sends one x fill R times. With R = 2 at N 2048 there are 4 items on
+  3 columns, so the busiest column did 4 rounds instead of 3 (25 % waste). N 512 used 1 column.
+- `sequence()` picks R = 1 when it gives the busiest column fewer rounds, else R = X_REPLAYS (2). The x fill lock
+  release (BD word 2), x_free (2R) and the x send BD chain (every BD or every 2nd BD) are set per call.
+- R = 1 gives a column an odd panel count. The mem tile y S2MM 2-slot chain then ends at slot 1, while the y MM2S
+  restarts at BD 0 each call: the next call mixes rows. Fix: at the call end, only for a column with an odd panel
+  count, reset the 4 y S2MM channels, set `dqmx_mt_yfree_c_r` to 2 (the reset drops the slot it holds) and start at BD 0.
+- A reset at the call start for all columns hung (ERT timeout on the rerun: y_free not reset) and, once fixed,
+  cost 2-4 µs in R = 2 calls. The call-end form costs nothing in R = 2 calls.
+
+## Bound (HW split 2026-11-25, DQ_SKIP build, cycles per 256-k chunk per core, K4096 minus K2048)
+- L64: about 2400 cyc. chunk_scales (C) about 280, mx_cvt about 1130, leaf + x feed about 670 per M tile
+  (bench leaf 288), about 320 rest (locks, waits).
+- Feed floor (all compute skipped): 1316 cyc at L64, 1474 at L128: W from DDR + x feed. So the op is core-bound,
+  by about 1.8x over the feed floor.
+- The 2nd M tile adds about 830-860 cyc, mostly leaf time (skip-all adds only about 160 for the x feed).
+- Fixed cost per call: about 22 µs (launch, fill, drain, sequence).
+
+## Open items
+1. mx_cvt (1130 cyc) is the largest part. Fewer ops per chunk or a convert shared by more M tiles.
+2. Leaf in place costs about 670 cyc per M tile vs 288 in the bench: find the stall (acc load/store, x lock).
+3. chunk_scales to asm (about 280 cyc).
+4. The fixed cost of about 22 µs per call dominates small K (K512).
+
+## mxs (stream program) - agent A, 2026-11-24
+
+**Design.** 12 cores (3 columns x 4). The 64-row panels are interleaved over the columns. A core converts its `fill`
+Q4_K chunks of a panel to W36 (mxint8, 36 B per 32 values) once per panel (`mx_cvt` asm + `chunk_scales` C) and sends
+them to the mem tile. The mem tile broadcasts W36 for each K chunk to the 4 cores of the column, with the x of each
+core's own L block (256 rows). The fp32 acc stays in registers (`mx_leafs`). y goes out at the last chunk. A group has
+`lb x 256` rows of x in the mem tile (`lb = group_lb(k, L)`, 1..LB_MAX 4). GLU runs `glu_rows`. Bit-exact vs the CPU ref.
+
+**Option A (lead plan: P = 4 adjacent panels per column, 512 B y drain runs): rejected.** Implemented, bit-exact,
+A/B back to back, 9 rounds, median us (base / A):
+K1024 L512 N8192 444.6 / 458.6; K2048 L256 349.9 / 380.5; L512 552.6 / 549.3; L1024 922.8 / 952.7; L2048 1727.6 / 1753.9;
+K2048 L512 N2048 187.2 / 210.7; L64 N2048 126.1 / 137.0; L1 N512 73.7 / 85.3; glu L200 N2304 155.3 / 167.9.
+A adds about 11 us fixed cost (about 130 more slow ops a call: per-(r,s) y_free set_lock_value, drain maskwrites,
+core y length maskwrites) and gives no drain gain at large L. Reverted. Code kept in `<work>/r2/mxint8/opt/A/{design.py,seq.hpp}.optA`.
+
+**Bound (verified 2026-11-24, HW skip probes, K2048 N8192, us).**
+
+| Probe | L1024 | L2048 |
+|---|---|---|
+| none skipped | 970-983 | 1691 |
+| leaf skipped | 981-990 | 1759 |
+| cvt skipped | 1107 | 1892 |
+| both skipped | 966-990 | 1770 |
+
+Compute is not the bound. The bound is the feed (DMA / lock) path: about 650-690 cyc per (chunk x L block) step, vs
+288 cyc stream ideal (x 16896 B + W36 18432 B a step on 2 S2MM at 64 B/cyc). The convert amortizes to about 78 cyc/step
+(K2048, lb 4). Open: the cause of the slow feed. Suspects: lock / BD switch latency with 2-slot ping-pong, and the W
+broadcast that couples 4 cores (the slowest core sets the pace). Next step: a `make trace` of one core's S2MM ports.
+
+**Times vs bf16 dqmm (K2048 N8192, us, min of 2 runs, --calls 20, 2026-11-24).**
+
+| L | bf16 dqmm | mxs | mxs / bf16 |
+|---|---|---|---|
+| 256 | 379.8 | 349.3 | 0.92 |
+| 512 | 586.8 | 533.6 | 0.91 |
+| 1024 | 1095.0 | 907.1 | 0.83 |
+| 2048 | 2061.4 | 1732.5 | 0.84 |
+
+Raw: `<work>/r2/mxint8/opt/A/final_vs_bf16.txt`. Both PASS (mxs bit-exact vs its CPU ref, bf16 cos 1.0).
+Other shapes (mxs, us): K1024 L512 N8192 438.5-444.6; K2048 L512 N2048 184.5-187.2; K2048 L64 N2048 126.1;
+K2048 L1 N512 73.7; glu K2048 L200 N2304 155-157. Old `mx` program: L64 201.3, L256 496.2, L1024 1808.5, L2048 3555.3.
+Fixed cost: about 22 us a call (open).
+
+**PM (verified 2026-11-24, build log).** dqmm_mxs largest image 10612 B (5516 B free). dqmm_mx 11560 B (4568 B free).
+
+**Hot loops (for agent G, MoE mxint8).**
+- `mx_cvt` (Q4_K -> W36) asm, II 15: about 1130-1252 cyc per chunk in place.
+- `chunk_scales` C: about 280 cyc per chunk.
+- `mx_leafs` leaf: 288 cyc in a bench, about 670 in place (feed-bound, not compute-bound).
+
+**Tests.** `build/test_dqmm_mxint8.exe --package build/pkg --prog mxs --calls 20 [--cases K:L:N:glu,...]`.
+`DQMM_ROUNDS=n` prints a sorted `times:` line. Matrix 14 cases 0 FAIL. Mixed runlist 42 calls 128.1 us/call PASS.
+
+## mxs feed work - agent G, 2026-11-24
+
+**Trace.** `make trace` built, but the run failed in XRT ("Failed to detach BO 2 ... err=-22"); no trace data (open,
+trace infra). The trace hooks are removed again. Analysis from the BD programs instead (verified by A/B below):
+- The old x path cost about 384 DMA cycles a step: the mem tile MM2S sent x as [row 64][kp 2][33 words] and the core S2MM
+  re-ordered it to [kp 2][row 64][33] (128 runs of 132 B, not 64 B aligned) + W36 288 = 672, close to the 650-690 measured.
+- The sequence loaded the whole x of a group (both sources, all LB blocks) and waited for its tokens before it started W.
+
+**Change kept: x pre-layout in the mem tile.** `MT_S2MM_X[s]` stores each 64-row block as [chunk][kp 2][row 64][33]
+(one 4D BD, iteration over the blocks of a source); the QX MM2S x send and the core S2MM are linear; the Q4_K send is 4D
+(F, 2, 2, 1056) so each run is 64 B aligned. Host `mem_writes` programs the same BD (8 x writes a source, was 5).
+Bit-exact: `make test` 14 cases 0 FAIL, mixed runlist PASS.
+
+**Tried and rejected: x gate lock (v1).** A mem tile lock `x_ready[s]` released by the S2MM_X BD once a block; each
+core x send starts with a 16-word gate BD that acquires 2 slot + r % 2 + 1; the host waits for SHIM_X after it issues W/Y.
+Bit-exact, but A/B mixed: -3 % at L512, -1 % at L2048, 0 at L256/L1024, +4.7 % at L1 N512, +1.6 % at K1024. Reverted.
+Code: `<work>/r2/mxint8/opt/G/v1/` (patch_design.py, patch_host.py).
+
+**A/B (back to back, 5 rounds, median us; base = agent A, new = kept, v1 = gate).** Raw: `.../opt/G/ab2.txt`, `ab1.txt`.
+
+| K:L:N:glu | base | new | v1 | bf16 dqmm | new / bf16 |
+|---|---|---|---|---|---|
+| 2048:256:8192 | 345-369 | 340.7 | 339.7 | 379.8 | 0.90 |
+| 2048:512:8192 | 550.6 | 542.4 | 525.0 | 586.8 | 0.92 |
+| 2048:1024:8192 | 909-952 | 893-905 | 903.1 | 1095.0 | 0.82 |
+| 2048:2048:8192 | 1731.6 | 1719.3 | 1702.7 | 2061.4 | 0.83 |
+| 1024:512:8192 | 437.5 | 449.9 | 457.2 | | |
+| 2048:512:2048 | 183.3 | 180.3 | 180.5 | | |
+| 2048:64:2048 | 125.4 | 124.6 | 124.7 | | |
+| 2048:1:512 | 73.4 | 72.8 | 76.2 | | |
+| glu 2048:200:2304 | 155.0 | 154.7 | 154.1 | | |
+
+K1024 L512 is noisy run to run (393-450 in both builds). The gain of the pre-layout is 1-2 % (up to 6 % at L1024 in ab1):
+the x re-order was not the main limit. The feed bound (about 650 cyc a step vs 288 ideal) and the about 22 us fixed
+cost a call stay open. Next: a working trace (fix the BO detach in the plain-XRT trace runner), then look at the W36
+broadcast lock pace (the slowest of 4 cores sets the step) and at the per-group shim waits.
+
+**PM (build log 2026-11-24).** dqmm_mxs largest image 10612 B (5516 B free), unchanged.
+
+## Wave 1: MX36 x / y, plan() - agent dqmm, 2026-11-25
+
+**Change.** x is MX36 (36 B / 32 k, the layout of the leaf: one 64-row step is 72 B a row, 4 B aligned). y is MX36
+(plain: fp32 acc -> MX36 with `fifo_st_push_conv`; GLU: h in bf16, then MX36). The leaf generator is
+`gen_leaf36_asm.py` (`acc` -> `mx_leaf.s`, `regs` -> `mx_leafs.s`), 288 cyc a chunk. The y epilogue loops are
+unrolled by rows (`GLU_ROWS`). Test on tolerance (user 2026-11-25). PM: dqmm_mx 11212 B, dqmm_mxs 10712 B (build log).
+Interface as the twin `dqmm`: namespace `dqmm_mxint8` in `host/dqmm_mxint8_seq.hpp`. `--prog auto` is the test default.
+
+**plan() cost model (fit on HW grids, weighted least squares on 1/t, <work>/r2/mxint8/w/fit.py).**
+- mx: 26.28 + P (1.309 + kc (1.394 + mt 0.733 + glu 0.456)) us; P = panels of the busiest column (same logic as
+  the sequence), kc = 256-k chunks, mt = M tiles. Error: rms 6 %, max 14 %.
+- mxs: 15.98 + groups (15.98 + busiest (1.759 F + lb (2.239 + kc 0.420 + glu 1.376))) us, x 1.2 when
+  (glu ? N/2 : N) % 8192 == 0. Error: rms 6 %, max 18 %.
+- K > X_K: only mx with K parts. `resident = true` refuses it. mxs needs K % K_PAD == 0, N % 64 == 0, `check()`.
+
+**Results (HW 2026-11-25, `--calls 20`, us).** mx / mxs = one program forced; base = mxs at x33 / y bf16.
+| K:L:N:glu | mx | mxs | base mxs | auto (pick) |
+|---|---|---|---|---|
+| 512:64:2048 | 40.6 | 82.4 | 80.9 | 40.0 mx |
+| 512:256:2048 | 66.5 | 88.8 | 82.7 | 66.2 mx |
+| 512:512:2048 | 115-142 | 122-143 | 111.0 | 114-140 mx |
+| 1024:256:2048 | 99.5 | 93.5 | 91.6 | 94.0 mxs |
+| 2048:128:2048 | 100.0 | 128.7 | 126.5 | 99.3 mx |
+| 2048:256:2048 | 162-190 | 129-152 | 126.6 | 130-153 mxs |
+| 2048:512:2048 | 292.8 | 211.3 | 181.6 | 209.9 mxs |
+| 4096:128:2048 | 189.2 | 203.7 | 201.8 | 188.7 mx |
+| 4096:512:2048 | 514.1 | 307.3 | 323.0 | 328.2 mxs |
+| 2048:128:4096:1 | 209.1 | 255.6 | 242.6 | 208.0 mx |
+| 2048:512:4096:1 | 603.2 | 420.4 | 379.5 | 420.0 mxs |
+| 2048:128:8192 | 320.3 | 414.2 | 338.8 | 299.3 mx |
+| 2048:1024:8192 | 1878.2 | 1288.4 | 907.4 | 1261.1 mxs |
+| 6144:128:2048 / 8192:64:2048 | | | | 239.2 / 225.6 mx (K parts) |
+- Full auto run: 40 cases 0 FAIL, mixed runlist 120 calls PASS. Raw: `<work>/r2/mxint8/w/{g_mx,g_mxs2,g_base,g_auto,ab_auto}.txt`.
+- The pick is within the run-to-run noise of the faster program in all grid cases. Noise: the same program and case
+  gives two levels about 15-20 % apart between runs (K512 L512 mx 115.5 / 142.0, K2048 L256 mxs 129.3 / 151.7). Open.
+- Quality vs fp32 ref: cos >= 0.99993, rel L2 <= 1.2e-2 (GLU included).
+
+**Limit: y write at N % 8192 == 0 (mxs).** y rows are MX36; a 64-wide panel piece is 72 B, not 64 B aligned. When the
+y row stride (N/32 x 36 B) is a multiple of 1 KiB the pieces of all rows hit the same DDR lane: +15-40 % vs N - 64
+(K2048 L1024 N8192 1248 vs N8128 882; L512 N16384 1122 vs N16320 966). Wave 1b (below): a rotated panel order per column cuts it to +14..22 %.
+At other N, mxs is +3-6 % vs base (more y bytes per row piece, unaligned).
+
+**Open.** (1) Closed in Wave 1b: rerun for all programs. (2) The 15-20 % bimodal noise. (3) The N % 8192 y-lane limit: a padded y
+row stride (N + 64) in the engine would remove it. (4) The open items of the sections above stay.
+
+## Wave 1b - agent W1b-dqmm, 2026-11-25
+Raw logs: `<work>/r2/mxint8/w/W1b-dqmm/`. Times in µs, `--calls 20`.
+
+**y DDR lane (user decision 20).** Lane = (addr >> 8) & 3. At y row stride % 1 KiB == 0 (plain N % 8192, GLU N/2 % 8192) all
+row pieces of a panel hit one lane. Proof (test-only padded stride, removed): K2048 L1024 N8192 1259.5 -> 904.2 with
+stride + 256 B (N8128: 879). No stride padding (user). Fix in the op: `dqmm_mxs::sequence` rotates the panel order
+per column, so the 3 columns write different lanes. K2048 L1024 N8192 1312 -> 1021..1096 (N8128 878..902), L2048 N8192
+1939..1972 (N8128 1709), L512 N16384 1062..1179 (N16320 965..988). Rest gap +14..22 %: needs several panels in flight per
+column (open). `kSYAlias` refit to 1.18 (verified 2026-11-25, HW).
+
+**Rerun for all programs (decision 19).** `dqmm_mx` rewrites its BDs and ends with the y chains at BD 0; the core rings
+stay in step. HW 2026-11-25, `--rerun 1`: sets mx, img, k, mxk and 7 odd-panel cases (L 1, 17, 33, 100, 200, 300; glu;
+`--calls 50`) 0 FAIL, mixed PASS. Gain at small L: -15..25 µs a call (img mixed runlist 102.5 -> 82.6 µs/call;
+K512 L64 N2048 65.2 -> 39.4; glu L1 N1024 80 -> 58). `linear_metadata` sets `rerun = true` on all paths.
+`iron/dqmm_mxs_design.py`: BD_GROUPS 3 (5 ids a group).
+
+**Bound (decision 22), skip probes on mxs (DQ_SKIP build, removed), µs:**
+| Case | none | skip cvt | skip leaf | skip rows | skip all |
+|---|---|---|---|---|---|
+| K2048 L1024 N8128 | 877 | 806 | 780 | 835 | 757 |
+| K2048 L2048 N8128 | 1708 | 1502 | 1417 | 1602 | 1357 |
+| K2048 L1024 N8192 | 1017 | 1005 | 1014 | 1037 | 1060 |
+| K2048 L1024 N2048 | 306 | 276 | 252 | 312 | 248 |
+| K4096 L1024 N2048 | 557 | 472 | 435 | 548 | 322 |
+| glu K2048 L1024 N1024 | 282 | 247 | 238 | 200 | 163 |
+- N8192: y write bound (compute does not matter). N8128: feed bound (skip all = 79..86 %). K4096: compute shows (58 %).
+- The 288-cycle leaf is at its slot bound (hand asm). The largest exposed non-leaf cost is `glu_rows` (GLU -26..29 %).
+- `glu_rows`: 177 bundles per 4 rows, not modulo scheduled. One Newton step for 1/(1+e) instead of two: 115 bundles,
+  GLU -10..12 % (L2048 N1024 468 -> 416, L512 N4096 412 -> 374, L1024 N16320 2386 -> 2109), rel L2 1.10e-2 -> 1.20e-2
+  (sigmoid rel err 0.35 %, below MX int8). Kept in `dqmm_mx.cc` and `dqmm_mxs.cc`. `abs(g)` instead of min(): 386
+  bundles (scalarized), rejected. Hand asm of `glu_rows` is the next lever (open).
+
+**Noise (`DQMM_ROUNDS=10`, mxs).** Two levels inside one process: L1024 N2048 298..304 / 323..326 (+7 %), L2048 N8192
+1829..1864 / 1897..1949. The same BOs in all rounds, so not the buffer place. Cause not found (DDR or clock state?). Open.
+
+**vs old bf16-y mxs.** Non-alias N8128 877 vs old 882..905: no slowdown. The old 3-6 % was the alias case.
+
+**Final (HW 2026-11-25):** sets mx 14, img 17, k 6 (`--prog k`), mxk 14, L sweep 9: 0 FAIL, mixed PASS.
+PM: dqmm_mx 11052 B, dqmm_mxs 10584 B.
+
+## Wave 2: MoE jobs path - agent W2-dqmm, 2026-11-25
+Raw logs and patch scripts: `<work>/r2/mxint8/w/W2-dqmm/`.
+
+**API (as the twin `dqmm`).** `jobs_metadata(k, glu, job_rows, n_jobs, N, x, w, y)` (or with a `Shape` from
+`job_shape(k, glu, job_rows)`), `jobs(seq, s, n_jobs, N, x, w, y)`. A job is 64 or 32 rows of x against its own
+weight (job j reads `w.arg + lb`). `Shape::job_rows` 0 = linear. Program `dqmm_mx` only; `rerun = true`.
+- A 32-row job sends its 32 x rows once (wave 4, see below). `dyn_writes` sets the length of the 8
+  mem tile y MM2S BDs in every call (32 or M rows), so a 32-row job writes only its 32 rows.
+
+**Test.** `test_dqmm_mxint8 --set none --moe 64,256,1024,2048,4096 [--jobs 32] [--iters 5] [--dyn 0|1]`, as the
+twin: top-8 of 256 experts from random logits, gate|up (GLU, N 1024, K 2048) then down (N 2048, K 512), 64-row
+jobs then 32-row jobs. Every 37th pool row: h and y vs the fp32 MX path (`convert_w` + `mx_matmul`), y vs
+`cpux::expert_ffn` (bf16 op). Time: 1 cold run + `--iters` reruns, y poisoned, hash equal to the first run.
+`--shapes` (qkv, qkv_attn, z, router, out, shared_gu, down) runs the model linear shapes at `--L`.
+
+**Results (HW 2026-11-25, runlist, ms a round, best of 5).** All PASS, 0 runs differ. h vs fp32 cos 0.99994,
+rel L2 1.2e-2; y vs fp32 rel L2 1.0e-2; y vs bf16 op rel L2 1.5-1.7e-2, cos 0.99987.
+| L | mx | twin bf16 | mx vs twin |
+|---|---|---|---|
+| 64 | 8.21 | 6.53 | +26 % |
+| 256 | 9.18 | 7.10 | +29 % |
+| 1024 | 9.30 | 8.23 | +13 % |
+| 2048 | 13.51 | 12.60 | +7 % |
+| 4096 | 22.85 | 21.85 | +4.6 % |
+- Core-bound: L64 reads about 413 MB of W a round (50 GB/s mx, 63 GB/s twin; DDR ceiling 137).
+- The twin (exe of 11-18) hung once (timeout, core dump) with all 5 L in one process; one process a L passed.
+
+**Trace (`make trace`, 6 GLU jobs, K 2048, N 1024, cores 0,2 / 0,3).** Knobs: TRACE_K, TRACE_N, TRACE_GLU,
+TRACE_JOBS (env); host `host/trace_dqmm_mxint8.cpp` (plain XRT, checks rows vs fp32). Issue 96 %, stalls LOCK 273,
+MEMORY 7292 of 188009 cyc. Cycles per 256-k chunk (64 chunks):
+| Part | cyc | Note |
+|---|---|---|
+| convert (chunk_scales + mx_cvt) | 1442 | mx_cvt loop 63 trips x 16.4 (bound 14, MEMORY 1.44 a trip) |
+| leaf call | 716 | MMAC body 288 (slot bound 256), acc load 128 vlda + store 128 vst + rest |
+| glu_tile (gate\|up only) | 244 | 122 per 4 rows, slot bound 66 (M) |
+- `make_pick` (init only, 32 x 1141 cyc) shows in the trace because the trace starts at core load.
+- VLDB cannot load cm registers (KB isa rule-1067, dst mWb): the acc load stays at 1 a cycle on slot A.
+- Trace build: Python refuses a stride of 0 (the GLU y uses a pitch of 2 y rows); no launch_routes in trace mode.
+
+**Wave 2 results (verified 2026-11-25, HW run + make trace; all hashes equal the base log, 14 cases 0 FAIL).**
+- Step 1: the MoE leaf keeps its sums in registers when M tiles = 1 (`mx_leaf` acc mode with load/store flags),
+  and `mx_scales.s` (asm, 230 cyc, dmb28..31) replaces the C `chunk_scales`. Convert 1442 -> 1375 cyc a chunk
+  (`mx_cvt` 1119 + `mx_scales` 256), leaf 716 -> 470, glu_tile 248.
+- Step 2: `mx_cvt` II 14 has no schedule. `schedule()` finds slots, but `allocate()` fails: the vmac/vmul scalar
+  pairs must be in r0..r7 (pool r2/r4/r6) and their lifetimes do not fit (8 seeds x 100k tries, nS 2..4). Gain was <= 3 %.
+- Bank pins in `iron/dqmm_mx_design.py`: W and y bank 0, x_i and qw_i bank 1+i, scale 1, pick 2, acc 3. Before,
+  W and qw0 shared bank 0. MEMORY stalls 6063 -> 4102 for `mx_cvt`; core 185950 -> 182428 cyc (-1.9 %).
+- `GLU_ROWS` 8 is worse: glu_tile 15850 -> 22947 cyc. It stays 4.
+| L | mx before | mx now (best / median) | twin bf16 | now vs twin |
+|---|---|---|---|---|
+| 64 | 8.21 | 7.52 / 7.56 | 6.53 | +15 % |
+| 256 | 9.18 | 8.38 / 8.86 | 7.10 | +18 % |
+| 1024 | 9.30 | 8.91 / 8.96 | 8.23 | +8 % |
+| 2048 | 13.51 | 12.37 / 12.68 | 12.60 | -2 % |
+| 4096 | 22.85 | 20.41 / 20.83 | 21.85 | -7 % |
+
+**Open (wave 2).** a) DONE in wave 4 (32-row leaf, below).
+b) glu_tile hand asm (-112 cyc a chunk on gate|up). c) Faster convert (open items 1, 3).
+
+**Wave 4: 32-row leaf (verified 2026-11-26, HW run; all hashes equal the base log; 14 + 6 (set k, prog mxk) cases
+0 FAIL; --moe with --jobs 32 and --dyn 1: hashes equal).**
+- A 32-row job sends 32 x rows once. The mem tile x send BDs get D1 wrap 32 (word 9, bits 30:19, maskwrite in
+  `dyn_writes`; `sequence()` writes M back after its last wait, so other calls stay as before). A core x slot (64-row
+  BD, [row 64][step 4] -> [step 4][row 64]) then holds 2 chunks: step s = [chunk A rows 32][chunk B rows 32].
+- RTP M tiles 0 = one 32-row tile. The kernel takes the x slot at the even chunk and frees it after the odd chunk
+  (K_PAD 512: the chunk count is even). glu_tile / plain_tile take the row count.
+- `mx_leaf32.s` (`gen_leaf36_asm.py out.s acc 32`): 16 x pops a step, then `padda [p1], m0` (m0 = 2304, saved in r22)
+  jumps over the other chunk (the FIFO is empty after 16 pops + 2 fills). No load path. Body 164 cyc a chunk
+  (41 cyc a step, bound by the za staging window), prologue 53; mx_leaf: 288 + 115. Size 2316 B; dqmm_mx PM 13360 B.
+- `padda` immediate range is [-512, 511]; `mova m1, #2304` truncates silently: use `movxm`.
+ms per round, best of the run (--moe; L4096 median 20.71 vs 20.83 before):
+| L | before | 32-row leaf | same, --jobs 32 | twin bf16 |
+|---|---|---|---|---|
+| 64 | 7.49 | 6.41 | 6.39 | 6.53 |
+| 256 | 8.37 | 7.15 | 7.16 | 7.10 |
+| 1024 | 8.47 | 7.91 | 7.98 | 8.23 |
+| 2048 | 12.28 | 11.91 | 11.84 | 12.60 |
+| 4096 | 20.36 | 20.68 | 20.09 | 21.85 |
+- glu_tile hand asm: not done. Upper bound (glu_tile removed, wrong bits): 6.14 / 6.88 / 7.41 / 11.00 / 18.66 ms
+  at L 64 / 256 / 1024 / 2048 / 4096 (-4 % to -10 %). The M slot bound (66 of 122 cyc per 4 rows) caps the gain at about 2-4.5 % (46 % of that); the chain is about
+  60 cyc deep and there are 8 y registers, so a 66-cycle schedule needs cm parking moves on the same slot.
+  C variants are slower: GLU_ROWS 2: 84 cyc per 2 rows, 1: 79 per row; a 2-pass split (sig pass, then mul + push)
+  is not pipelined by Peano (61 cyc per row). Peano latencies from the unpipelined pass (for a later asm): vlda acc
+  -> vconv.bf16.fp32 6, -> vconv.fp32.bf16 3, -> vmul 1, vmul -> vmin_ge 6, -> vadd 1, -> vexp2 6, -> vadd 1,
+  -> vmsc 4, -> vmsc 4, -> vmul 4, -> vmul 4, -> vsel 6, -> vmul 1, -> vconv.bf16 5, -> vst 3; vmul bf16 -> vconv 5,
+  -> vmov x 4, -> vconv.fp32.bf16 acc 1, -> vconv.mxint8 3, -> vst.push 3.
+- Convert is now about 80 % of a 32-row chunk (mx_scales 256 + mx_cvt 1119 of about 1700). The pinned banks are
+  nearly full (bank 1: x0 + qw0 + scale = 30976 B; acc 32 KB in bank 3), so moving the scale buffer off the qw0 bank
+  (to cut the mx_cvt MEMORY stalls, about 90 cyc a chunk) was not tried.
+
+## bf16 y option - 2026-11-26
+Request: the MX engine needs MX36 x / bf16 y at the attention qkv (N 9216), the router (N 256) and `project()`.
+**Design.** One run-time RTP bit (YBF), one op, one `plan()`, rows unchanged.
+- dqmm_mx: bit 15. `panel()` rounds the fp32 sums to bf16 (`bf16_half`, noinline) in 32-row halves.
+  A half uses 1024 of the 1152 words of the y slot. The mem tile has 8 more MM2S BDs (ids 8..15,
+  `MT_Y_BF16_BD0` = 8; acquire/release 2, len 2048, sizes [2,1024], strides [1152,1]). The sequence
+  starts these BD ids when y is bf16.
+- dqmm_mxs: bit 14. The kernel skips `mx_rows()`. The y slot grows to `Y_STAGE_WORDS` (2048 words).
+- `host/dqmm_mxint8_seq.hpp`: `y_bf16` (default false) on `dqmm_mx`, `dqmm_mxs` and `dqmm_mxint8::linear_metadata`.
+  GLU + bf16 y throws. Why not a second op: the K loop, convert and leaf are the same; only the epilogue differs.
+- PM .text: dqmm_mx 13904 B (total 14618), dqmm_mxs 10192 B (total 10884), limit 16128.
+**HW results (verified 2026-11-26, HW run).**
+- MX36 y is bit-exact against the build before the change (DQMM_HASH, 0 differ): --set mx 14/14, img 17/17,
+  k 6/6, mx --prog mxs 14/14, img --prog mx 17/17, --moe 128,1024 identical.
+- `--set ybf` (24 cases, auto, --calls 100): 0 FAIL, mixed runlist PASS. The bf16 y equals RNE(fp32 ref) in
+  100 % of values. cos 0.9999986, rel L2 1.63e-3..1.75e-3 (mx bar and bf16 bar PASS).
+  `--prog mxs --set ybf` 24 cases 0 FAIL; `--prog k --ybf 1` 4 cases 0 FAIL.
+- The bf16 dqmm op (bf16 x) on the same shapes: rel L2 about 1.0e-2 vs the same fp32 ref (MX36 x error).
+- Time, K 2048, warm median, us (1 cold + 100 reruns). bf16 op = `../bf16` (bf16 x; its router shape is N 512):
+| N | L | bf16 y | MX36 y | bf16 op |
+|---|---|---|---|---|
+| 9216 | 1 / 8 / 128 | 188.6 / 189.0 / 278.1 | 194.7 / 194.4 / 287.3 | 206.3 / 205.8 / 331.2 |
+| 9216 | 512 / 2048 / 4097 | 561.4 / 1790.7 / 4358.3 | 582.0 / 1879.0 / 4576.2 | 1197.3 / 4610.9 / 9460.4 |
+| 4096 | 1 / 8 / 128 | 108.3 / 108.4 / 155.7 | 112.4 / 111.5 / 162.4 | - |
+| 4096 | 512 / 2048 / 4097 | 293.3 / 894.3 / 2129.0 | 309.3 / 942.4 / 2231.2 | - |
+| 512 | 1 / 8 / 128 | 37.8 / 37.9 / 48.8 | 38.7 / 38.7 / 49.9 | 49.5 / 49.5 / 69.6 |
+| 512 | 512 / 2048 / 4097 | 100.8 / 242.3 / 499.3 | 102.3 / 253.2 / 517.4 | 130.6 / 318.5 / 558.0 |
+| 256 | 1 / 8 / 128 | 66.3 / 66.3 / 66.5 | 68.3 / 67.2 / 67.4 | - |
+| 256 | 512 / 2048 / 4097 | 90.1 / 206.4 / 410.4 | 91.0 / 210.1 / 420.0 | - |
+- Open: GLU with a bf16 y; MoE jobs with a bf16 y; the engine does not use the option yet. N 256 at small L
+  (66 us, mxs) is slower than N 512 on dqmm_mx (38 us): `plan()` sends N 256 to mxs (not tuned here).
+
+## Engine qkv (step 4b) - 2026-11-26
+- The step 4b baseline was wrong. At L >= 129 the bf16 engine runs the `dqmm_s` image for qkv, not `dqmm_img`:
+  1225 us at L 1024, 2317 us at L 2048 (op test). (verified 2026-11-26, HW run)
+- mx qkv (mxs image, bf16 y): 1.13-1.17 ms (L 1024), 1.88 ms (L 2048). In the engine, one extra mx qkv call
+  costs 1.02 / 1.89 ms (L 1024 / 2048). (verified 2026-11-26, HW run)
+- So the gain of 4b is about 0.1-0.2 ms (L 1024) and 0.4 ms (L 2048) a qkv call, not 2.4x. (verified 2026-11-26, HW run)
+
+## MoE expert path optimization - 2026-11-26
+- Jobs are core-bound. Floor (launch + compute): gate|up about 8.6 us a job, down about 4.3 us a job.
+  The DDR time is less than the compute time. (verified 2026-11-26, trace + model)
+- Cause 1: `plain_tile` (down jobs) took about 14 cycles a row (objdump). Fix: 4 rows a trip
+  (4 loads, then 4 `fifo_st_push_conv_v64mxint8_ebs32`). Now about 6 cycles a row. (verified 2026-11-26, objdump)
+- Cause 2: `make_pick` was `optnone` and took 43.6k cycles at each core start. The engine reloads the PDI,
+  so each runlist paid it. Fix: noinline, a vector zero store of each 32-lane row, then one scalar
+  `PICK_SCALE` store a row. Same change in `dqmm_mxs.cc`. (verified 2026-11-26, trace)
+- `glu_tile` (gate|up jobs): 127 bundles for 4 rows (about 32 cycles a row), 8 stack spills, 42 vmov.
+  The vector-op bound is about 20 cycles a row. `GLU_ROWS` 2 gave 42 cycles a row, `GLU_ROWS` 8 gave 44 (spills).
+  `GLU_ROWS` stays 4. Now hand asm: see "glu_tile hand asm" below. (verified 2026-11-26, objdump)
+- Trace-only: `dqmm_mx_design.py` drops the bf16 y BDs when `trace_size` is set (no change in production).
+  The gate|up trace still fails (N 1024: assert "call takes R 1"; N 2048 GLU: ert state 8 timeout). Open.
+- Time, us a job, 32-job calls, `--moe 1024,2048 --dyn 1`, L 1024 (L 2048 is noisy):
+| job | bf16 | mx before | mx after |
+|---|---|---|---|
+| down 32 rows | 11.0 | 12.16 | 10.84-10.88 |
+| down 64 rows | 13.9 | 14.52 | 12.99-13.39 |
+| gate,up 32 rows | 20.2 | 20.08 | 19.28-20.86 |
+| gate,up 64 rows | 25.9 | 23.04 | 23.06-23.33 |
+  (verified 2026-11-26, HW run)
+- Output hashes identical (moe_1024 `8e34854402b245f1 ed77d2db089e918f`, moe_2048 `40c8473f26ce6015 e04347c2f83abbc6`).
+  `make test` 20 cases 0 FAIL; `run_all_tests.sh` dqmm_mxint8 27 PASS, dqmm 304 PASS. (verified 2026-11-26, HW run)
+- PM: `dqmm_mx` 14000 B (2128 B free), `dqmm_mxs` 10192 -> 10096 B. (verified 2026-11-26, build)
+- Engine `qwen3_6_moe_mxint8_npu`, same synth, only the pkg changes, 3 rounds x 3 passes, medians:
+  chunk 1024 total 71.02 -> 68.06 ms (-4.2 %), MoE jobs 34.75 -> 32.15 ms (-7.5 %);
+  chunk 2048 total 116.94 -> 113.82 ms (-2.7 %), MoE jobs 53.54 -> 50.72 ms (-5.3 %); decode 4.11 -> 4.13 ms a token.
+  (verified 2026-11-26, HW run)
+
+## glu_tile hand asm - 2026-11-26
+- `glu_tile` is now the asm leaf `mx_glu` / `mx_glus` (`kernel/asm/glu_asm.s`, from `gen_glu_asm.py`).
+  Cycles a row: C 32 (static, objdump) -> asm 14 (`dqmm_mx`) / 13 (`dqmm_mxs`). (verified 2026-11-26, generator)
+- Three HW rules for a `vst.push.288.conv.mxint8.fp32`. If one is broken, the output is not bit-exact:
+  1. The push reads its source register up to 6 cycles late. Do not write that register in the 6 cycles after the push
+     (`GLU_STR` 6). Symptom: garbage from row 4 on (`mxs` at II 14 with `vmul.f` into the source 1 cycle later).
+  2. No S-slot `vconv.bf16.fp32` 1..6 cycles after a push (`GLU_PW` 6). Symptom: +-1 mantissa LSB on 2-8 % of the
+     elements, row 0 exact, the same bits for each bad schedule. A conv 5 cycles after the push failed.
+  3. No M-slot `vconv.fp32.bf16` in the same bundle as a push (`GLU_CH0` 1). Same symptom as rule 2.
+  (verified 2026-11-26, HW run: 13 schedules, 3 glu cases compared bit by bit with the C output)
+- Rules 2 and 3 set the II: 2 pushes + 4 S convs in the S slot, 7 cycles after a push closed to S convs.
+  II 12 found no schedule (20000 tries x 3 seeds).
+- Bisect tool: a serial schedule (II 66, nothing overlaps) was exact. Then add overlap one rule at a time.
+- PM (.text): `dqmm_mx` 14000 -> 15632 B (496 B free), `dqmm_mxs` 10096 -> 12048 B. (verified 2026-11-26, llvm-size)
+- Hashes of all 20 `make test` cases and of the MoE jobs are identical to the C version. `make test` 20 cases 0 FAIL;
+  `run_all_tests.sh` dqmm_mxint8 27 PASS. (verified 2026-11-26, HW run)
+- Time, us a job, `--moe 1024,2048 --dyn 1`, median of 3 alternating runs (skip = GLU removed, wrong bits):
+| job | C | asm | skip |
+|---|---|---|---|
+| gate,up 32 rows L 1024 | 19.68 | 19.12 (-2.8 %) | 18.96 |
+| gate,up 64 rows L 1024 | 22.53 | 21.45 (-4.8 %) | 21.14 |
+| gate,up 32 rows L 2048 | 20.06 | 18.97 (-5.4 %) | 19.12 |
+| gate,up 64 rows L 2048 | 22.95 | 21.42 (-6.7 %) | 21.14 |
+  The asm is within 0.3 us of the skip bound. (verified 2026-11-26, HW run)
+- Engine `qwen3_6_moe_mxint8_npu`, same synth, only the pkg changes, 3 rounds x 3 passes, medians:
+  chunk 1024 total 67.99 -> 65.94 ms, MoE jobs 31.95 -> 31.48 ms (-1.5 %);
+  chunk 2048 total 111.94 -> 110.87 ms, MoE jobs 50.53 -> 49.85 ms (-1.3 %); decode 4.11 -> 4.11 ms a token.
+  `--cpu 1`: all 34 cos / rel lines identical to the C version. (verified 2026-11-26, HW run)
+
+## dqmm_ab_mx and mxint8 optimization - 2026-11-28
+- **New program `dqmm_ab_mx`** (`iron/dqmm_ab_mx_design.py`, `kernel/dqmm_ab_mx.cc`, `configs/mxint8.toml` `AB_K = 2048` with
+  default 2048 in all mx Python designs, `op.toml` `[designs.mxint8]`): computes bf16 `y[L, 64]` from MX36 `x[L_pad, AB_K]`
+  and shared bf16 `w` `[AB_K/256][8][64][32]`. Exports `AB_K`, `kRoundCols = 64`, `padded_rows(L)`, `shared_panel` and
+  `panel_metadata` (`rerun = true`) in `namespace dqmm_mxint8`. Each column loads `w` once per pass (`MT_S2MM_W` BD 0) and
+  broadcasts it `bc` times (`MT_MM2S_W` BD 0 + BD 1 repeat), while splitting 64-row `x` blocks across 4 cores (16 rows each).
+  Each core dequantizes MX36 `x` (`16 x 128`) with identity MX (`mx_make_identity`, `127`) and accumulates fp32 (`mac_conf`)
+  into RNE bf16. Exact 100 % bf16 unit match vs fp32 ref on `xm` (`cos 0.9999986, rel L2 1.65e-3`). Warm time: L 1..64 28.0,
+  L 128 34.2, L 256 52.1, L 512 63.2, L 1024 91.1, L 2048 141.2 us. (verified 2026-11-28, HW run)
+- **`dqmm_mxs` and shared asm** (`iron/dqmm_mxs_design.py`, `kernel/dqmm_mx_cvt.hpp`, `gen_leaf36_asm.py`, `gen_glu_asm.py`):
+  1. Pinned core L1 buffers across all 4 banks (`pick/w0` bank 0, `w1/scale` bank 1, `qx0` bank 2, `qx1/y` bank 3; `o0/o1`
+     phase-1 only).
+  2. Replaced the 6-rep multi-chunk leaf schedule (410 cyc/chunk + 38 OOB 144-B pops) with a single-chunk loop (`mx_leaf` /
+     `mx_leafs` 330 cyc, `mx_leaf32` 205 cyc, exact 18432 B read). Trimmed unused cross-program `.s` files in `op.toml` and
+     removed `optnone` on `zero_int32`.
+  3. Cut GLU output from 2 conv pushes/row (`[h36][h36]`, 72 B, written twice to DDR with stride 0) to 1 conv push/row (`[h36]`,
+     36 B, 1x DMA/DDR write) in `glu_asm.s`, `dqmm_mx_design.py` and `dqmm_mxint8_seq.hpp`. HW rule 4: `mx_glu` (`acc` mode)
+     requires `II >= 14` for bit-exact output (at `II = 13`, exact units drop from 20.7 % to 3.1 %); `mx_glus` stays `II = 13`.
+  (verified 2026-11-28, HW run)
+- **`dqmm_mx`** (`iron/dqmm_mx_design.py`, `host/dqmm_mxint8_seq.hpp`):
+  1. Increased `X_REPLAYS` from 2 to 8 (16 BDs on `MT_MM2S_X`, locks `2*R = 16 <= 63`, MemTile 2.13 MiB <= 3 MiB) and added
+     `pick_replays` (`R` in `1..min(rounds, 8)`). Relaxed `check_n` and `plan()` so `dqmm_mx` serves `N >= 256` (`R = 1`:
+     router `N = 256, L = 8` drops from 66.3 us on `mxs` to 31.0 us on `mx`).
+  2. Replaced the 32 `npu_maskwrite32` RMW ops per column on 32-row jobs with direct BD word 9 (`+36`) writes inside `dyn_writes`.
+  (verified 2026-11-28, HW run)
+- **Wave-2 convert + epilogue asm** (`kernel/asm/gen_cvt_asm.py`, `gen_glu_asm.py`, `glu_asm.s`, `glus_asm.s`, `dqmm_mx.cc`,
+  `dqmm_mxs.cc`, `op.toml`):
+  1. `mx_cvt` (`gen_cvt_asm.py`) dropped from `II = 15` (`lc = 63`) to the hardware slot floor **`II = 14`** (`m: 14, a: 14, v: 14`,
+     `lc = 62`, 3 stages) by keeping `1.0f` in `cmbl31` (spilled/restored at `[sp, #-128]` with 256-B frame), freeing `y6`, and
+     splitting `g == 0` `c2` into four 32-bit `lda` ops.
+  2. Split `glu_asm.s` (`mx_glu` + `mx_plain` at `II = 8`, 2.0 cyc/row vs 5.75 cyc/row C++ `plain_tile`) for `dqmm_mx` and
+     `glus_asm.s` (`mx_glus` + `mx_rows_asm` at `II = 9`, 2.25 cyc/row vs 4.5 cyc/row C++ `mx_rows`) for `dqmm_mxs`.
+  3. Q4_K DMA audit: `SHIM_W -> MT_S2MM_Q` in `dqmm_mxs` already transfers `CHUNK_BYTES = 9472 B` (zero extra DDR traffic); only
+     `MT_MM2S_QX -> CT_S2MM_QX` pads to `18432 B` so `CT_S2MM_QX` stays a uniform 2-BD ring across `q` and `x` blocks.
+  4. Bit-identical output hashes across all 32 shapes and all 4 MoE rounds (`moe_64..moe_2048`, `--jobs 32 --dyn 1` best / med ms:
+     `moe_64` 6.80/6.82, `moe_256` 7.55/7.57, `moe_1024` 8.04/8.17, `moe_2048` 12.11/12.16 vs 13.25/13.62 = -8.6 % / -10.7 %).
+  (verified 2026-11-28, HW run)
+- **PM bank sizes** (limit 16128 B): `dqmm_mx` 15152 B (976 B free), `dqmm_mxs` 11536 B (4592 B free), `dqmm_ab_mx` 4384 B
+  (11744 B free). (verified 2026-11-28, `make package`)
+- **Warm timings before -> after** (`--calls 50..100`, 1 cold + reruns, us; MoE `--jobs 32 --dyn 1`, ms/round best / med):
+  - `qkv` (K 2048 N 8192): L 64 191.8 -> 188.2, L 128 306.9 -> 286.0 (-6.8 %), L 256 346.2 -> 330.4, L 512 556.3 -> 489.1 (-12.1 %).
+  - `qkv_attn` (K 2048 N 9216): L 128 276.8 -> 269.2, L 256 379.3 -> 360.3 (-5.0 %), L 512 576.9 -> 535.5 (-7.2 %),
+    L 1024 974.1 -> 892.0 (-8.4 %), L 2048 1875.0 -> 1703.4 (-9.2 %).
+  - `z` (K 2048 N 4096): L 128 157.2 -> 151.4, L 256 211.3 -> 196.3 (-7.1 %), L 512 313.7 -> 284.5 (-9.3 %),
+    L 1024 514.1 -> 467.9 (-9.0 %), L 2048 943.2 -> 865.6 (-8.2 %).
+  - `out` (K 4096 N 2048): L 100 164.6 -> 155.5 (-5.5 %), L 256 203.6 -> 194.8, L 512 307.2 -> 286.0 (-6.9 %),
+    L 1024 560.5 -> 525.8 (-6.2 %), L 2048 1073.9 -> 993.5 (-7.5 %).
+  - `shared_gu` (GLU K 2048 N 1024): L 8 60.9 -> 49.7 (-18.4 %), L 64 50.6 -> 49.7, L 128 70.1 -> 67.4,
+    L 512 141.9 -> 135.1, L 1024 228.4 -> 215.8 (-5.5 %), L 2048 395.1 -> 362.0 (-8.4 %); `glu` L 200 N 2304 150.1 -> 138.3 (-7.9 %).
+  - MoE round: L 64 6.65/6.69 -> 6.74/6.77, L 256 7.57/7.64 -> 7.71/7.72, L 1024 9.57/9.99 -> 8.44/8.53 (-14.5 %),
+    L 2048 14.45/14.47 -> 12.64/12.68 (-12.3 %).
+  - `make test DESIGN=mxint8` (32 cases + mixed runlist) and `make test DESIGN=bf16` (all 7 test suites): 0 FAIL.
+  (verified 2026-11-28, HW run)
+
+### 10.2 Norm-fused BF16 panel (`dqmm_ab_n`) and `bf16` single-uC batching / `kCost` refit (2026-11-29)
+
+- **`dqmm_ab_n`** (`iron/dqmm_ab_n_design.py`, `kernel/dqmm_ab_n.cc`, `host/dqmm_mxint8_seq.hpp`, `configs/mxint8.toml`, `op.toml`):
+  - Computes `y = rmsnorm(h, nw, EPS) @ ab_mm^T` in BF16 (`EPS = 1e-6`, `N_AB = 64`, `AB_K = 2048`, 3 cols x 4 cores, `L_BLOCK = 64`,
+    `M = 16` rows/core, `K_STEP = 128`, 3 distinct BOs / 4 binds <= 5 BOs, PM 4864 B with 11264 B free).
+  - MemTile loads `nw` (`[AB_K]` bf16) once per pass on BDs `0..3` before `x_l2` ping-pong BDs `4..11`; core keeps 16 `v64accfloat`
+    accumulators in registers (0 L1 spills) across 4 pinned L1 banks.
+  - Accuracy: 0 ULP (`0 / 246720` diffs) vs unfused NPU `rms_add -> dqmm_ab`; `cos = 1.0000000`, `max_ulp <= 1` vs CPU reference across
+    `L = 1, 8, 16, 32, 37, 64, 128, 512, 1024, 2048`.
+  - Warm latency (`--calls 50`): `L = 1..64` 29.2-29.4 us, `L = 128` 36.3 us, `L = 256` 54.1 us, `L = 512` 61.1 us, `L = 1024` 84.6 us,
+    `L = 2048` 122.7 us, `L = 4097` 207.3 us (faster than `dqmm_ab_mx` 141.7 us and unfused `dqmm_ab` 149.1 us at `L = 2048`).
+  - Applied `std_ops::BdBatch` across `dqmm_mx`, `dqmm_ab_mx`, and `dqmm_ab_n`; `dqmm_ab_mx` stays intact (`make -C dqmm test PKG=dqmm_mxint8`: 42/42 PASS).
+  (verified 2026-11-29, HW run)
+- **`dqmm` (`bf16`) sequence batching, `rerun`, and `plan()` refit** (`host/dqmm_seq.hpp`, `host/test_dqmm_plan.cpp`):
+  - Applied `std_ops::BdBatch` (`#include "seq_common.hpp"`) to `send_items`, `stream_sequence`, and `k_sequence`, and merged multi-column
+    `npu_write32_chain` resets, BD+RTP writes, and starts. Enabled `rerun = true` on `linear_metadata`, `metadata`, and `panel_metadata`
+    (`jobs_metadata` stays `rerun = false`).
+  - Refitted `kCost` on 84 single-uC silicon sweep points (`0.00 %` regret): `shared_gu` `L = 1..64` 76.5 -> 57.3 us (-25.1 %),
+    `L = 128` 109.8 -> 95.9 us (-12.7 %); `router` `L = 257` 94.3 -> 84.3 us (-10.6 %), `L = 384` 93.9 -> 88.6 us (-5.6 %),
+    `L = 513` 158.1 -> 136.3 us (-13.8 %), `L = 640` 154.8 -> 130.7 us (-15.6 %); `down` `L = 513` 175.5 -> 158.0 us (-10.0 %),
+    `L = 640` 174.4 -> 161.5 us (-7.4 %); `qkv` `L = 64` 201.4 -> 189.0 us (-6.2 %), `L = 2048` 2048.0 us (32.8 TFLOP/s).
+  - `make -C dqmm test` (all 7 suites, including `test_dqmm_plan` 71/71): 0 FAIL. (verified 2026-11-29, HW run)
+
+### 10.3 `dqmm_mxint8` (`dqmm_mxs`) stream W36, explicit Core/MemTile `address=`, 3-MT pooled X, and G-panel Y coalescing (2026-11-30)
+
+- **Core L1 and stream dataflow** (`iron/dqmm_mxs_design.py`, `kernel/dqmm_mxs.cc`, `kernel/asm/gen_leaf36_asm.py`, `mx_leafs.s`):
+  - Routed `MT_MM2S_W` directly to core stream `SS0` (`vldb.fill` / `vldb.pop.ebs8 ss[p0, lf0, r24, srfifoa_wd]`), removing `w0/w1` (`36 KiB`) from Core L1 and eliminating `CT_S2MM_W` lock contention.
+  - Placed Core L1 buffers by explicit byte `address=` across all 4 `16 KiB` banks (`o0/y0` Bank 0 `0x0000`, `o1/y1/pick/scale` Bank 1 `0x4000`, `qx0` Bank 2 `0x8000`, `qx1` Bank 3 `0xC000`).
+  - Made `mx_leafs` a multi-chunk register-accumulated leaf (`11,312 B` PM, `4,816 B` free, `337` cycles/chunk with inline `acq`/`rel` and overlapped tail `jnz`). HW rules verified on silicon: (1) end hand-asm functions with `.p2align 5` so downstream ZOL loops (`ls`/`le` in `glus_asm.s` / `mx_cvt.s`) never shift off 32-byte alignment; (2) never co-issue `vlda` with stream `ss[...]` (`ab_ok`); (3) keep `movx r8, #776` >= 3 cycles after `mmac.f ... r8` reads `r8`.
+- **MemTile explicit `address=`, 3-MT pooled `X`, 2-slot `Q4_K`/`Y`, and `G`-panel DDR write coalescing** (`iron/dqmm_mxs_design.py`, `host/dqmm_mxint8_seq.hpp`):
+  - Pooled `X` across all 3 MemTiles via Inter-MEM cascade (`X_SRC = 3`, `LB_MAX = 8`: up to `2,048` rows/group at `K <= 2048` and `1,024` rows/group at `K = 4096`), cutting `Q4_K -> MXINT8` weight dequantization and `W` DDR reads by `2x` on large `L`, and staggered per-column step start `s0` cyclically to cut Inter-MEM wire contention.
+  - Placed MemTile buffers (`dqmxs_mt_x/w/q/y`) at explicit byte `address=` separated by `W_SKEW = 48` words (`+3` 512-bit banks), moved `SHIM_W = 2` (`AXI Intf 1`) vs `SHIM_X = 0` (`AXI Intf 0`), double-buffered `Q4_K` (`q_free = 2`), added `x_stride` / `y_stride` and `std_ops::BdBatch` to `dqmm_mxs::sequence`, and refitted `cost_mxs_us`.
+  - Coalesced `G` panels (`G` in `{4, 2, 1}`, up to `288 B`/row bursts, including `K = 512` `dup > 1` via `{m, uG * kc, dup, cw}`) into 2 ping-pong super-panel buffers in MemTile, removing the `N % 8192 == 0` single-lane `72 B` DDR write stall without output stride padding (`K2048 L1024 N8192`: `1,027 -> 905.9 us`, matching the `904.2 us` padded-stride roof; `K512 L4096 N8192`: `4,213 -> 2,506 us`, `+68 %`).
+- **512-to-8192 `(M, K, N)` runlist sweep (`1` cold + `19` reruns = `20` calls/runlist, `10` for >= 500 GOPS, `5` timed runlist runs, 12 cores)**:
+  - Square `M = K = N`: `512` `47.9 us` (`5.60 TOPS`, `25.0 GB/s` DDR read, `dqmm_mx`), `1024` `173.7 us` (`12.36 TOPS`, `10.3 GB/s`, `dqmm_mxs`), `2048` `480.2 us` (`35.78 TOPS`, `14.9 GB/s`, `dqmm_mxs`), `4096` `3,178.0 us` (`43.25 TOPS`, `18.2 GB/s`, `dqmm_mxs`), `8192` `49,660.0 us` (`22.14 TOPS`, `98.6 GB/s` DDR read, `dqmm_mx` `k_parts`).
+  - Peak shapes (`avg` / `min` us): `K = 2048, M = 8192, N = 8192` **`5,619.1 / 5,601.4 us`** (**`48.92 / 49.07 TOPS`**, `10.3 GB/s` physical DDR read, `5.1 GB/s` tensor read; vs `dqmm` bf16 `7,989.7 us` / `34.40 TFLOP/s`); `K = 2048, M = 8192, N = 4096` `2,884.2 us` (**`47.65 TOPS`**); `K = 4096, M = 8192, N = 8192` `12,221.2 us` (**`44.98 TOPS`**, `15.8 GB/s` DDR read); `K = 2048, M = 8192, N = 8192` (`GLU`) `6,083.2 us` (**`45.2 TOPS`**).
+- **Verification**: `make -C dqmm DESIGN=mxint8 test` (`42/42 PASS`, mixed PASS), `--set img` (`17/17`), `--set k --prog k` (`6/6`), `--set ybf` (`24/24`), `--moe 8,64,256` (`0 FAIL`), and `make -C dqmm test` (`bf16` suite): 0 FAIL. (verified 2026-11-30, HW run)
+
+### 10.4 Remove `dqmm_ab`/`dqmm_ab_mx`, `dqmm_mxs` `X_K = 8192` dynamic 3 MiB arena, `dqmm_mx` AXI Intf 1 split, and 512..16384 sweep (2026-12-01)
+
+- **Removed `dqmm_ab` (`bf16`) and `dqmm_ab_mx` (`mxint8`); kept `dqmm_ab_n`** (`op.toml`, `config.toml`, `configs/mxint8.toml`, `host/dqmm_seq.hpp`, `host/dqmm_mxint8_seq.hpp`):
+  - Deleted `iron/dqmm_ab_design.py`, `iron/dqmm_ab_mx_design.py`, `kernel/dqmm_ab.cc`, `kernel/dqmm_ab_mx.cc`, and `host/test_dqmm_ab.cpp`. All BF16 engines now call `mm` (`N = 64`); `qwen3_6_moe_mxint8_npu` keeps norm-fused `dqmm_ab_n`.
+- **`dqmm_mxs` dynamic 3 MiB arena, `X_K = 8192`, and `pool_x` selector** (`configs/mxint8.toml`, `iron/dqmm_mxs_design.py`, `host/dqmm_mxint8_seq.hpp`, `kernel/asm/gen_leaf36_asm.py`):
+  - Replaced static MemTile sub-buffers with a single `MT_ARENA_WORDS = 784,384` (`3 MiB - 8 KiB`) buffer per MemTile; `layout(k, lb, G, half_out)` partitions `[X | W | Q | Y]` dynamically per call (`W_SKEW = 48`, `Y_PANEL_SKEW = 48`, `X_BLK_SKEW = 96`), extending `X_K` from `4,096` to **`8,192`** (`STREAM_ROWS = 512`, `F_MAX = 8`, `LB_MAX = 6` within the 16-BD compute-tile pool).
+  - Routed `SHIM_X = 0` (`local Shim c -> MT c`) + `SHIM_W = 1` (`AXI Intf 0`) and `SHIM_Y = 1` (`BDs 16..31`, AXI Intf 1); `choose_mode` selects `pool_x` (`local MT` vs `3-MT pooled`), `lb`, and `G` (`with 55 us uC setup offset so L <= 128 stays on dqmm_mx`).
+  - **HW rule (`mxi_za` & `mxi_zb` across `acq`)**: on AIE4, NEITHER `mxi_za` nor `mxi_zb` survives a blocking `acq` lock stall (both are transient matrix staging latches; preloading next chunk's `k = 0` `W36` into `mxi_za` or `mxi_zb` across `acq r17, r22` corrupts rows whenever `CT_S2MM_QX` stalls `acq`). Kept the 1-chunk `337`-cycle `.Lbody` (`PM 11,344 B`, `4,784 B` free).
+- **`dqmm_mx` AXI Intf 1 split & `R`-replay `k_parts` batching** (`iron/dqmm_mx_design.py`, `host/dqmm_mxint8_seq.hpp`):
+  - Moved `dqmm_mx` `SHIM_W` from `1` (`AXI Intf 0`) to `2` (`AXI Intf 1`, `BDs 16..31`, connected to `MT_S2MM_W = 7` since Shim `North 2` connects only to `MT_S2MM {4, 6, 7}`): `K2048 L128 N2048` `108.5 -> 91.7 us` (**`-15.5 %`**), `K4096 L100 N2048` `185.0 -> 153.3 us` (**`-17.1 %`**), 32-case `mixed` `120.7 -> 89.6 us/call` (**`-25.8 %`**).
+  - Enabled `R = pick_replays(...)` batching on `parts > 1` (`SHIM_X` `{R, parts, rows, xp_row}` with stride `0` on `d3`), cutting DDR `X` re-reads by up to `8x` at `K > X_K`.
+- **512..16384 `(M, K, N)` hardware-limits sweep (`22/22 PASS`, `66`-call `mixed` `0 differ`)**:
+  - `K = 8192` (`dqmm_mxs` vs prior `dqmm_mx` `k_parts`): `L = 8192, N = 8192` `49,660 -> 26,782.5 us` (**`1.85x` faster, `41.05 TOPS`** vs `22.14 TOPS`); `L = 4096, N = 8192` `24,911 -> 13,501.8 us` (**`1.85x` faster, `40.72 TOPS`**); `L = 2048, N = 4096` `6,295 -> 3,745.2 us` (**`1.68x` faster, `36.69 TOPS`**); `L = 512, N = 4096` `1,077.3 us` (`31.90 TOPS`).
+  - Other sweep highlights: `K = 2048, L = 8192, N = 8192` `6,039.5 us` (**`45.51 TOPS`**); `K = 2048, L = 16384, N = 4096` `6,089.8 us` (**`45.14 TOPS`**); `K = 4096, L = 4096, N = 8192` `6,273.6 us` (**`43.82 TOPS`**); `K = 2048, L = 2048, N = 16384` `3,477.2 us` (`39.53 TOPS`); `K = 16384, L = 4096, N = 8192` (`dqmm_mx` `R`-replay) `49,767.8 us` (`22.09 TOPS`).
+- **Verification**: `make -C dqmm test PKG=dqmm_mxint8` (`32/32` + `img 17/17` + `k 7/7` + `ybf 24/24` + `moe L=1,8,128`), `make -C dqmm test` (`bf16`), and `qwen3_6_moe_mxint8_npu` `make all`: 0 FAIL. (verified 2026-12-01, HW run)
+
+### 10.5 `dqmm_mxs` dual-stream `SS0 + SS1` ZOL (`II = 80`), 3-Shim broadcast `X`, packet `Q4_K`, and `k_subs` sub-paneling up to `K = 16384` (2026-12-02)
+
+- **Dual-stream `SS0` (`W36`) + `SS1` (`X36`) ZOL leaf & packet-switched `Q4_K`** (`iron/dqmm_mxs_design.py`, `kernel/dqmm_mxs.cc`, `kernel/asm/gen_leaf36_asm.py`, `mx_leafs.s`, `host/dqmm_mxint8_seq.hpp`):
+  - Routed `MT_MM2S_X = (0, 2, 5, 7)` (1 channel per Inter-MEM read port, Spec §6.3.4.1.3 Table 6-8) directly to core stream `SS1` (`vlda.fill` / `vlda.pop.ebs8 ss[p1, lf1, r25, srfifob_wd]`) while `MT_MM2S_W` streams `W36` on `SS0` (`p0, lf0`), freeing `36 KiB` in Core L1 for `ACC_SLOTS = 3` (`48 KiB` fp32 `64 x 64` sub-panel accumulators) + dedicated `9,472 B` `q0/q1` (`CT_S2MM_Q` fed via `MT_MM2S_Q` packet IDs `8..11`, removing the `18,432 B` `Q4_K` L1 padding).
+  - **Two critical AIE4 HW findings verified on silicon**:
+    1. **Even/odd stream interleaving (`II = 80`, `320` cyc/chunk = `94.37 TOPS` ceiling)**: each `#0x400` (`1024`-bit) stream FIFO read takes `2` beats on a `512`-bit/cycle stream port; bunching `36` `SS0` reads in `[0..36]` and `36` `SS1` reads in `[37..74]` stalls the entire VLIW pipeline to `507` cyc/chunk (`+58 %`). Placing all `36` `SS0` ops on even cycles (`0, 2, ..., 70`) and all `36` `SS1` ops on odd cycles (`77, 79, ..., 149`) spaces every 1024-bit read `>= 2` cycles apart on both ports (`PM 14,288 B`, `1,840 B` free).
+    2. **Static CDO `Start_Queue` gate BD (`x_gate`)**: `dma_chains` emits `Start_Queue = 0` in `main_aie_cdo_init.bin`; a lockless `MT_MM2S_X` BD 0 immediately pumps premature zero words into the Stream Switch before runtime channel reset (`{ctrl, 2}, {ctrl, 0}` resets the DMA engine, NOT words already buffered in the Stream Switch!). Placing BD `0` on `x_gate` (`init = 0`) and running runtime `X` on BDs `1..8` (`Start_Queue = ((n_panels - 1) << 16) | 1`) keeps `SS1` 100 % clean across cold and warm calls.
+- **3-Shim broadcast `X` (`1.0x` DDR `X` read in both `local_x` and `pool_x`) & `k_subs` sub-paneling up to `K = 16,384`**:
+  - `SHIM_X` (`ch 0` on all 3 shims) broadcasts `1/3` of `X` each to `MT_S2MM_X = (0, 1, 6)` across all 3 MemTiles (`BD 0` stores owned blocks; `BD 1` sinks non-owned blocks in `pool_x` into `18` scratch words before Phase 1).
+  - For `K > 4,096` (`K <= 16,384`), `sub_split(k)` splits each panel into `k_subs in {2, 4}` sub-panels of `kc_sub = 16` (`4,096 K`), pairing `[o0 | o1]` into 2-chunk Core MM2S BDs (`0..7`) and accumulating across sub-panels in Core L1 `acc[0..2]`.
+- **Warm silicon results (`--calls 20`, `cos >= 0.99996` vs fp32, `0 FAIL`)**:
+  - Peak sustained throughput: `K = 2048, L = 4096, N = 12288`: **`3,698.7 us` (`55.74 TOPS`)**; `bf16-y` `K = 4096, L = 2048, N = 12288`: **`3,751.3 us` (`54.96 TOPS`, `100 %` unit match)**; `K = 4096, L = 2048, N = 12288`: **`3,857.0 us` (`53.45 TOPS`)**.
+  - Apples-to-apples vs §10.4: `K = 2048, L = 8192, N = 8192`: `6,039.5 -> 5,142.1 us` (**`53.46 TOPS`, `+17.5 %`**); `K = 8192, L = 1536, N = 8192`: **`3,995.2 us` (`51.61 TOPS`)**; `K = 8192, L = 8192, N = 8192`: `26,782.5 -> 25,674.0 us` (**`42.82 TOPS`**); `K = 16384, L = 4096, N = 8192`: `49,767.8 -> 35,270.3 us` (**`31.17 TOPS`, `1.41x` faster** than `dqmm_mx` `k_parts`).
+- **Verification**: `make -C dqmm PKG=dqmm_mxint8 test` (`34/34` + `102`-call mixed `0 differ`), `make -C dqmm test` (all 7 `bf16` test binaries, `--dyn 1` default on `test_dqmm`), and both DLL engines (`make copy && make all`): 0 FAIL. (verified 2026-12-02, HW run)
+
+### 10.6 Pure `MX33` (`33 B / 32`, zero `MX36` / zero `dqmm_ab_n`) migration (2026-12-02)
+
+- **Format & removal of `MX36` / `dqmm_ab_n`** (`op.toml`, `configs/mxint8.toml`, `iron/dqmm_mx*_design.py`, `kernel/`, `host/`):
+  - Migrated `dqmm_mx` (`gen_leaf_mx33_asm.py` -> `mx_leaf.s`/`mx_leaf32.s` using `vlda.pop [p1, lf1, r25]` with `-8448`/`-4224` B rewind, `330`/`205` cyc/chunk) and `dqmm_mxs` (`mx_leafs.s` L1 `X33` + `SS0` `W` stream, `473` cyc/chunk) to native `MX33` (`33 B / 32 values`, `132 B = 33 words` per `128` values).
+  - Both programs emit `MX33` outputs directly via Core `MS0` (`mx_pair_bf16_fp32_ms`, `mx_pair_bf16_ms`, `mx_quad_bf16_ms` in `gen_glu_asm.py` with `movx crf2bconvebs, #2`) or `bf16` via `put_n64_ms` (`ybf=1`), with `sub_panels = ybf ? 1 : (glu ? 4 : 2)` (word-aligned `128`-col `MX33` units, `64`-col `bf16` units).
+  - Deleted `dqmm_ab_n` (`alpha|beta` moves to Choice A: `rms_add` `h` -> `std_ops/mm`). Zero `mx36`/`abn` references in code/configs.
+  - `dqmm_mxs` sequence enforces `MT_S2MM_WY0 + r` even-BD (`W` locks) / odd-BD (`Y` locks) pairing (`u_slots = 1` when `5 <= w_cnt <= 8`, `G = 1`), `max_lb_for_k(k, glu, ybf)` L1 tile capacity (`8` for `ybf`, `4` for plain `MX33`, `2` for GLU at `k_subs = 1`), and `kp = k > X_K || (k % K_PAD != 0)`.
+- **PM bank sizes**: `dqmm_mx` `15,856 B` (`272 B` free), `dqmm_mxs` `13,584 B` (`2,544 B` free).
+- **HW results (`test_dqmm_mxint8`, 2026-12-02, `0 FAIL` across all sets)**:
+  - `--set mx` (`24/24` + `72`-call mixed `0 differ`), `--set img` (`17/17`), `--set k` (`7/7`), `--set ybf` (`24/24`).
+  - `--shapes qkv,qkv_attn,z,router,out,shared_gu,down --L 64,512,1024,2048` (`28/28` + `84`-call mixed `0 differ`): `qkv L2048` `1,895.2 us` (`36.2 TFLOP/s`), `qkv_attn L2048` `2,031.4 us` (`38.0 TFLOP/s`; `ybf` `1,814.0 us` = `42.5 TFLOP/s`), `z L2048` `1,019.3 us` (`33.7 TFLOP/s`; `ybf` `956.5 us` = `35.9 TFLOP/s`), `shared_gu L2048` `587.9 us`.
+  - `--moe 8,64,256`: runlist `1.93 / 7.76 / 8.59 ms` (`0 differ`); `--dyn 1` (cold kernels) `1.98 / 7.90 / 8.83 ms` (`0 differ`, `cos >= 0.99993` vs fp32 ref). (verified 2026-12-02, HW run)

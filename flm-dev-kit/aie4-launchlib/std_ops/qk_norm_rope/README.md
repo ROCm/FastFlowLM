@@ -172,3 +172,85 @@ The trace build has no launch routes and a Python sequence at pos 0 with static 
 (the uC copy of the pos-dependent words is not in the trace). It traces the 3 q cores
 and the mem tile; `TRACE_K_CORE = 1` (design number) adds the k core, but its walk can
 fail (the trace loses the frame of a runtime loop count) and `make trace` then exits 1.
+
+---
+
+# qk_norm_rope_mxint8 — q / k RMSNorm + partial rope, q, k and v as MX33
+
+A copy of `bf16` (prefill and decode, L is a run-time value). Same math, same floorplan, same rope
+modes (plain, rope offset, M-RoPE rows per chunk), same position independence (pos is in device memory).
+All MX ports (`qkv` in, `q` out, `k` and `v` caches) use native 33-B `MX33` blocks (`[E8M0][32 int8]`).
+
+## qkv input (MX33)
+
+- qkv = `[L][ROW / 32][33 B]` uint8 (`QKV_ROW_WORDS = 2376` int32 words at `ROW = 9216`): the `MX33` output of `dqmm_mxint8`.
+- A core DMAs its MX33 row into the tail of its bf16 slot and decodes it in place (`deq33` / `qnr_deq33_asm`: an
+  identity MX MMAC, 2 x 132-B pops per 256-d head). `aie4_common::mx_load_identity(idm, 127)` stages the identity
+  matrix once at init before the launch loop; `norm_rope` does not change it.
+- The decode is exact (an int8 times a power of two fits bf16), so the outputs are the bf16-input outputs of the
+  decoded qkv.
+
+## Cache and q format (MX33)
+
+- A head (`HEAD_DIM = 256`) = `HEAD_DIM / 32 = 8` blocks of 33 B (`[E uint8][32 int8]`) = `MX_ROW_BYTES` 264 B (`MX_ROW_WORDS` 66).
+- K / V cache row r of head h is at byte `(h * kv_rows + r) * 264` (`KV_HEADS * kv_rows * 264` B per cache).
+- A q row (`Q_LEN = 4096`) = `Q_LEN / 32 = 128` blocks of 33 B = `QM_ROW_BYTES` 4224 B (`QM_ROW_WORDS` 1056; bf16: 8192 B).
+- q buffer: `[L][QM_ROW_BYTES]` uint8, rows packed. `common/mxint8_ref::pack33 / unpack33` model it bit for bit.
+- Both the q cores (`qn_heads_asm`, II = 24 cyc/head) and the k core (`qnr_put_mx33_asm` II = 2 cyc/block,
+  `qnr_v_deq33_put_asm` II = 12 cyc/head) emit exact 33-B MX33 blocks on their core output stream (`MS0`
+  `vmov.conv.mxint8.fp32 ms` / `put_ms_v32mxint8_ebs32`) with no L1 bounce buffer and no core MM2S.
+- Readers: `attn_prefill_mxint8` (prefill) and `attn_fused_mxint8` (decode KV cache).
+
+## Dataflow (3 columns, Dual-AXI Shim split + bank separation)
+
+- Rows 2..4 of a column: q cores (`qa[0..1]` in L1 banks 0/1, `w`/`idm` in bank 2, `ro` in bank 3). Each q row
+  streams out directly on `Core MS0 -> MT_S2MM_OUT[r] -> MT_MM2S_OUT -> SHIM_S2MM_Q` (AXI interface 1), with
+  `TLAST` on the last block of each row; the 18 MemTile buffers occupy disjoint 128-KiB hardware banks (`mt_step = 131264`).
+- Row 5: the k core (`ka` in bank 0, `w`/`idm` in bank 2, `ro` in bank 3). It sends its k and v rows as MX33 on
+  `Core MS0 -> SHIM_S2MM_KV` (AXI interface 0), asserting `TLAST` on the final block of the launch.
+- Shim channels split 50/50 across the two NoC AXI interfaces: AXI 0 carries `Q` read + `KV` write (`5,408 B`/row),
+  AXI 1 carries `KV` read + `Q` write (`5,536 B`/row).
+- Single uC: all shim tokens go to the Controller32 of column 0 (`BdBatch` sequence). `rerun` works.
+
+## Sequence
+
+```c++
+#include "qk_norm_rope_mxint8_seq.hpp"
+qk_norm_rope_mx::sequence(seq, L, kv_rows, pos, qkv, norm, rope, q, k, v, rope_per_chunk);
+```
+Buffers: see the head comment of `host/qk_norm_rope_mxint8_seq.hpp`. q is `[L][4224]` uint8 (MX33). k and v are
+`[KV_HEADS][kv_rows][264]` uint8 (MX33).
+
+## Sizes
+
+`config.toml`: HEAD_DIM (a multiple of 128), Q_HEADS (<= 16), KV_HEADS, ROPE_DIM (64), EPS.
+L has no limit (passes of at most 3 * 4095 rows, as the bf16 op).
+
+## Measured (HW, 2026-12-02, `make all_tests`: 1 cold + 100 reruns, median of 5)
+
+| L | `qk_norm_rope_mxint8` (MX33) us | `qk_norm_rope` (bf16) us | MX33 / bf16 |
+|---:|---:|---:|---:|
+| 1 | 13.1 | 13.1 | 1.00 |
+| 16 | 18.4 | 17.5 | 1.05 |
+| 37 | 22.7 | 22.0 | 1.03 |
+| 64 | 27.5 | 25.9 | 1.06 |
+| 256 | 50.0 | 66.6 | 0.75 |
+| 1024 | 151.3 | 219.8 | 0.69 |
+| 2048 | 277.2 | 431.1 | 0.64 |
+| 4096 | 536.9 | 839.7 | 0.64 |
+| 8192 | 1055.3 | 1663.6 | 0.63 |
+| 12286 | 1591.3 | 2488.7 | 0.64 |
+| 16384 | 2096.2 | 3317.0 | 0.63 |
+
+All 25 cases + 50-call mixed rerun runlist PASS bit-exact (`bad q 0 k 0 v 0 out 0`). Quality vs fp64:
+q cos 0.99996, q rel L2 8.5-9.0e-3, k rel 8.3-9.2e-3 (k cos 0.99996), v rel 0.00.
+
+## Build, test
+
+```
+make all_packages
+make all_tests
+```
+`--cases L@pos[:off|m]` (off: rope offset, m: M-RoPE rows), `--calls N`, `--runs R`, `--cols N`.
+`make trace`: one call at L = `TRACE_L` (768), the q cores of column 0 traced;
+`build/trace/qk_norm_rope_mx/summary.txt`, `funcs.txt`. Result: NOTES.md section 4.

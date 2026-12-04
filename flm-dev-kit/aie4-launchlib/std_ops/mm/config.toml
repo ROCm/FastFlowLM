@@ -1,8 +1,8 @@
-# mm/config.toml -- the numbers of the op `mm` that a model can set. The model sizes (L, K, N) are not here: they are
+# mm/bf16/config.toml -- the numbers of the op `mm` that a model can set. The model sizes (L, K, N) are not here: they are
 # arguments of each call.
 #
-# The images of mm (mm/iron/mm_design.py) read this file. An engine can give its own file:
-# make -C mm package CONFIG=PATH. The file must have each key below and no other key.
+# The images of mm (mm/bf16/iron/mm_design.py) read this file. An engine can give its own file:
+# make -C mm/bf16 package CONFIG=PATH. The file must have each key below and no other key.
 #
 # The three sizes of a call are run-time values. The host rounds each up to its granule; a granule is a multiple of the
 # unit that the cores compute (a tile of 64 x 64 and an MMAC step of 32 in K).

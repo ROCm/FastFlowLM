@@ -1,0 +1,5 @@
+# `make trace` settings (NPU_Visualization/design/common/trace_config.py).
+# No gate (config_nogate.toml). Column 0: its 4 cores and its mem tile; one call of TRACE_L tokens at TRACE_POS (iron/attn_prefill_mx_design.py).
+size = 4194304              # 4 MiB
+buffer_index = 6            # after the 6 tensors of the sequence (hdr, q, k, v, scratch, out)
+trace_to_ddr_shim_col = 0   # shim column that writes the trace to DDR

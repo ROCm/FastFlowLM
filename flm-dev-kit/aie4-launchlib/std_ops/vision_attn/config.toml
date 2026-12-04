@@ -1,8 +1,8 @@
-# vision_attn/config.toml -- the default model numbers of vision_attn
+# vision_attn/bf16/config.toml -- the default model numbers of vision_attn
 # (the vision tower of Qwen3.6-35B-A3B).
 #
-# vision_attn/iron/vision_attn_design.py reads this file. An engine can give
-# its own file: make -C vision_attn package CONFIG=PATH. The file must have
+# vision_attn/bf16/iron/vision_attn_design.py reads this file. An engine can give
+# its own file: make -C vision_attn/bf16 package CONFIG=PATH. The file must have
 # each key below and no other key.
 
 # Attention heads.

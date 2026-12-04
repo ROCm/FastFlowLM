@@ -23,6 +23,8 @@ HW 2026-11-17: an `lda m0` 4 cycles before the vst that post-modifies by m0 is t
 m0: each row got the next row). 6 cycles (M0_MARGIN 2) is right. vexp2.fp32 needs the input + 0x445fc010 (as Peano).
 Run: python3 gen_fin_asm.py [out.s]     (PEANO_BIN: the Peano bin dir)
 """
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "../../../common"))
 import os
 import subprocess
 import sys

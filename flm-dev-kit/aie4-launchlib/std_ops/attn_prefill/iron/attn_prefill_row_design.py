@@ -97,6 +97,16 @@ CONFIG = {
 FIRST_ROW = 2  # array row of the first core
 STACK_BYTES = 3072
 
+# Explicit Core L1 byte addresses (4 banks of 32 KiB: 0x00000, 0x08000, 0x10000, 0x18000;
+# P in Bank 0, y[0..3] in Banks 1 & 2, q in Bank 3 -> zero Core L1 bank conflicts in QK, PV, and attn_fin_asm)
+L1_IMG_ADDR = 0x01C00   # 4096 B  (0x1000, Bank 0)
+L1_XB_ADDR = 0x02C00    # 4096 B  (0x1000, Bank 0)
+L1_OL_ADDR = 0x03C00    # 512 B   (0x0200, Bank 0)
+L1_HDR_ADDR = 0x03E00   # 128 B   (0x0080, Bank 0)
+L1_P_ADDR = 0x04000     # 16384 B (0x4000, Bank 0)
+L1_Y_ADDRS = (0x08000, 0x0C000, 0x10000, 0x14000)  # 4 x 16 KiB across Banks 1 & 2
+L1_Q_ADDR = 0x18000     # 32768 B (0x8000, Bank 3)
+
 # Core DMA channels
 CT_S2MM_QG = 0   # q, then the gate chunks of each round
 CT_MM2S_OUT = 0  # the out chunks of each round (and the V^T chunks of the transposer)
@@ -185,7 +195,7 @@ def make_numbers(config):
     n.add("HDR_IDX_L", 1, "Index in the header: L, the tokens of the call.")
     n.add("HDR_IDX_BLOCKS", 2, "Index in the header: key blocks of the call (a multiple of ROWS; pos + L <= BLK blocks).")
     n.add("HDR_IDX_ROUNDS", 3, "Index in the header: the rounds of column 0; + column.")
-    n.add("K_CLASSES", 6, "Largest number of classes of rounds of a column (a shim BD each on K and on V^T).")
+    n.add("K_CLASSES", 7, "Largest number of classes of rounds of a column (a shim BD each on K and on V^T).")
     n.add("HDR_IDX_PER", 3 + n.COLS, "Index in the header: the rounds of a class (rounds in a row with one block count).")
     n.add("HDR_IDX_CAP", 4 + n.COLS, "Index in the header: words of the V (and V^T) blocks of a kv head (a BD length).")
     n.add("HDR_IDX_LEN", 5 + n.COLS, "Index in the header: words of the K blocks of a round of class 0 of column 0 "
@@ -207,22 +217,23 @@ def make_numbers(config):
         n.add(f"CORE_LOCK_{name}", CORE_LOCK_BASE + lock_id, f"Core lock: {doc}.")
     n.add("HDR_BUF_NAME", "apr_hdr", "The header buffer of core (c, r) is <HDR_BUF_NAME>_<c>_<r>.")
     n.add("HDR_LOCK_NAME", "apr_hdr_lock", "The header lock of core (c, r) is <HDR_LOCK_NAME>_<c>_<r>.")
-    # Shim channels
-    n.add("SHIM_K", 0, "Shim MM2S of the header block, the natural V blocks and the K blocks.")
-    n.add("SHIM_V", 1, "Shim MM2S of the V^T pass units (from the scratch buffer).")
-    n.add("SHIM_Q", 2, "Shim MM2S of q.")
-    n.add("SHIM_G", 3, "Shim MM2S of the gate.")
-    n.add("SHIM_OUT", 1, "Shim S2MM of the output and of the V^T blocks (to the scratch buffer).")
+    # Shim channels: split K (AXI 0: MM2S 0/1, BDs 0..15) and V^T (AXI 1: MM2S 2/3 + S2MM 1, BDs 16..31)
+    n.add("SHIM_K", 0, "Shim MM2S (AXI 0) of the header block, the natural V blocks and the K blocks.")
+    n.add("SHIM_Q", 1, "Shim MM2S (AXI 0) of q.")
+    n.add("SHIM_V", 2, "Shim MM2S (AXI 1) of the V^T pass units (from the scratch buffer).")
+    n.add("SHIM_G", 3, "Shim MM2S (AXI 1) of the gate.")
+    n.add("SHIM_OUT", 1, "Shim S2MM (AXI 1) of the output and of the V^T blocks (to the scratch buffer).")
     # Shim BDs: MM2S 0 / 1 and S2MM 0 have BDs 0..15, MM2S 2 / 3 and S2MM 1 16..31
     n.add("SHIM_BD_HDR", 0, "Shim BD of the header block (SHIM_K).")
     n.add("SHIM_BD_VNAT", 1, "Shim BD of the natural V blocks of a kv head (SHIM_K).")
-    n.add("SHIM_BD_K", 3, "First shim BD of the K blocks (SHIM_K): + class of rounds.")
-    n.add("SHIM_BD_VT", 3 + n.K_CLASSES, "First shim BD of the V^T pass units (SHIM_V): + class of rounds.")
-    assert n.SHIM_BD_VT + n.K_CLASSES <= 16
-    n.add("SHIM_BD_Q", 16, "Shim BD of q (SHIM_Q): the groups; + 1: the dump pad.")
-    n.add("SHIM_BD_GATE", 20, "Shim BD of the gate (SHIM_G): the groups; + 1: the dump pad.")
-    n.add("SHIM_BD_OUT", 24, "Shim BD of the V^T blocks to the scratch (SHIM_OUT); + 1: the output of the groups; "
+    n.add("SHIM_BD_K", 2, "First shim BD of the K blocks (SHIM_K): + class of rounds.")
+    n.add("SHIM_BD_Q", 12, "Shim BD of q (SHIM_Q): the groups; + 1: the dump pad.")
+    assert n.SHIM_BD_K + n.K_CLASSES <= n.SHIM_BD_Q and n.SHIM_BD_Q + 2 <= 16
+    n.add("SHIM_BD_GATE", 16, "Shim BD of the gate (SHIM_G): the groups; + 1: the dump pad.")
+    n.add("SHIM_BD_OUT", 18, "Shim BD of the V^T blocks to the scratch (SHIM_OUT); + 1: the output of the groups; "
           "+ 2: the dump pad.")
+    n.add("SHIM_BD_VT", 21, "First shim BD of the V^T pass units (SHIM_V): + class of rounds.")
+    assert n.SHIM_BD_OUT + 3 <= n.SHIM_BD_VT and n.SHIM_BD_VT + n.K_CLASSES <= 32
     # make trace: one call (the sequence at the end of design(); host/trace_attn_prefill.cpp runs it)
     n.add("TRACE_L", 256, "Tokens of the traced call.")
     n.add("TRACE_POS", 1000, "pos of the traced call.")
@@ -249,13 +260,13 @@ def design(n, trace_size=0):
     def core_tile(ct, c, r, kernel):
         """Core r of column c: L1 buffers, locks, the core body and its DMA."""
         tag = f"{c}_{r}"
-        q = buffer(ct, q_ty, name=f"apr_q_{tag}")
-        y = [buffer(ct, y_ty, name=f"apr_y{t}_{tag}") for t in range(n.TILES)]
-        ol = buffer(ct, ol_ty, name=f"apr_ol_{tag}")
-        p = buffer(ct, p_ty, name=f"apr_p_{tag}")
-        img = buffer(ct, img_ty, name=f"apr_img_{tag}")
-        xb = buffer(ct, img_ty, name=f"apr_xb_{tag}")
-        hdr = buffer(ct, hdr_ty, name=f"{n.HDR_BUF_NAME}_{tag}")
+        q = buffer(ct, q_ty, name=f"apr_q_{tag}", address=L1_Q_ADDR)
+        y = [buffer(ct, y_ty, name=f"apr_y{t}_{tag}", address=L1_Y_ADDRS[t]) for t in range(n.TILES)]
+        ol = buffer(ct, ol_ty, name=f"apr_ol_{tag}", address=L1_OL_ADDR)
+        p = buffer(ct, p_ty, name=f"apr_p_{tag}", address=L1_P_ADDR)
+        img = buffer(ct, img_ty, name=f"apr_img_{tag}", address=L1_IMG_ADDR)
+        xb = buffer(ct, img_ty, name=f"apr_xb_{tag}", address=L1_XB_ADDR)
+        hdr = buffer(ct, hdr_ty, name=f"{n.HDR_BUF_NAME}_{tag}", address=L1_HDR_ADDR)
         q_prod = lock(ct, lock_id=LOCK_Q_PROD, init=0)
         q_cons = lock(ct, lock_id=LOCK_Q_CONS, init=0)
         if n.HAS_GATE:  # no gate: the kernel never takes these locks

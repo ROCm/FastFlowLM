@@ -82,6 +82,9 @@ struct Var {
 };
 const std::vector<Shape> kShapes = {
     {"qkv", D, LIN_QKV, Act::none, false},
+    {"ab", D, 64, Act::none, false},
+    {"ab128", D, 128, Act::none, true},
+    {"ab192", D, 192, Act::gelu, false},
     {"qkv_attn", D, ATT_QKV, Act::none, false},
     {"z", D, LIN_O, Act::none, false},
     {"router", D, MOE_ROUTER_ROWS, Act::none, false},
@@ -181,7 +184,7 @@ struct StaticMeta : npu_utils::npu_metadata {
 int main(int argc, char **argv) {
   std::string package, mode = "check", shapes, lens, cases_arg, wbufs_arg = "auto", only_image;
   std::vector<int> mixed_range;
-  int only_group = 0, all_static = 0, mixed_max = 0; // all_static (check): every static program of the shape, not only the planned one; mixed_max: at most this many cases in a mixed list of the GLU image (0: 12)
+  int only_group = 0, mixed_max = 0; // mixed_max: at most this many cases in a mixed list of the GLU image (0: 12)
   int calls = 100, iters = 5, rounds = 3, extras = 1, with_static = -1, dump = 0, dump_bias = 0, dump_group = 0, dump_rows = 0, all_images = 0, mixed_only = 0, mixed_idx = 0, mixed_all = 0;
   double prune = 2.5;
   bool with_mixed = true, with_def = true;
@@ -215,7 +218,6 @@ int main(int argc, char **argv) {
     else if (o == "--ysplit") dump_ybufs = std::atoi(argv[i + 1]);
     else if (o == "--only-image") only_image = argv[i + 1];
     else if (o == "--only-group") only_group = std::atoi(argv[i + 1]); // the candidates have this y group only
-    else if (o == "--all-static") all_static = std::atoi(argv[i + 1]);
     else if (o == "--mixed-max") mixed_max = std::atoi(argv[i + 1]);
     else if (o == "--mixed") with_mixed = std::atoi(argv[i + 1]) != 0;  // 0: no mixed runlists (a sweep of many L)
     else if (o == "--def") with_def = std::atoi(argv[i + 1]) != 0;      // 0: the --extras variants only
@@ -260,8 +262,11 @@ int main(int argc, char **argv) {
     for (const Shape &sh : table)
       for (int L : ints(lens.empty() ? "1,33,64,100,129,256,257,512,1024,2048" : lens)) {
         const mm::Plan p = mm::plan(sh.K, L, sh.N, sh.act, sh.bias, -1, 0, 0, sh.glu);
-        std::printf("PLAN|%s|%d|%s.%s:g%d:w%d:y%d|%.1f us\n", sh.name, L, p.img->name, p.split->name, p.group, p.w_bufs, p.y_bufs,
-                    mm::cost_us(*p.img, *p.split, p.group, L, p.panels, p.lay.k_pad));
+        if (p.streamed)
+          std::printf("PLAN|%s|%d|%s:P%d:S%d|streamed\n", sh.name, L, p.name(), p.k_plan.pt.P, p.k_plan.pt.S);
+        else
+          std::printf("PLAN|%s|%d|%s.%s:g%d:w%d:y%d|%.1f us\n", sh.name, L, p.img->name, p.split->name, p.group, p.w_bufs, p.y_bufs,
+                      mm::cost_us(*p.img, *p.split, p.group, L, p.panels, p.lay.k_pad));
       }
     return 0;
   }
@@ -379,6 +384,22 @@ int main(int argc, char **argv) {
       const int xa = v.strided ? xs : 0, ya = v.strided ? ys : 0;
       // the planned image first; in ab mode every image that holds K (pruned by the cost), then the static programs
       const mm::Plan planned = mm::plan(K, L, N, v.act, bias, -1, 0, 0, s.glu);
+      if (planned.streamed) {
+        c->planned = std::format("{}:P{}:S{}", planned.name(), planned.k_plan.pt.P, planned.k_plan.pt.S);
+        if (!only_group && (only_image.empty() || only_image == planned.name())) {
+          Variant var;
+          var.tag = c->planned, var.program = planned.name();
+          add_variant(var, std::make_unique<mm::metadata>(K, L, N, v.act, b0, b1, b2, xa, ya, bias, -1, 0, 0, s.glu), ws->wp);
+        }
+        if (s.glu && !ab) {
+          c->y_plain = xrt::ext::bo{device, (size_t)(L + kGuardRows) * N_pad * 2};
+          auto meta = std::make_unique<mm::metadata>(K, L, N, Act::none, b0, b1, b2, xa, 0, bias);
+          meta->rerun = false;
+          npu.runlist("plain_" + c->key).add(npu.create_app(std::move(meta)), {c->x, ws->wp, c->y_plain});
+        }
+        cases.push_back(std::move(c));
+        continue;
+      }
       c->planned = std::format("{}.{}:g{}", planned.img->name, planned.split->name, planned.group);
       double least = 0;
       struct Cand {
@@ -387,17 +408,21 @@ int main(int argc, char **argv) {
         int wbufs = 0, ybufs = 0; // 0: plan() takes the most that fit
       };
       std::vector<Cand> cand;
-      for (int i = 0; i < (int)std::size(mm::kImages); ++i)
+      const bool allow_wbcast = std::getenv("MM_WBCAST") && std::atoi(std::getenv("MM_WBCAST")) != 0;
+      for (int i = 0; i < (int)std::size(mm::kImages); ++i) {
+        if (mm::kImages[i].w_bcast && only_image.empty() && !allow_wbcast) continue;
         for (int si = 0; si < mm::kImages[i].split_count; ++si)
-          for (int g = 4; g <= mm::kImages[i].splits[si].group_max; g += 2) {
-            try {
-              const mm::Plan p = mm::plan(K, L, N, v.act, bias, i, g, 0, s.glu, si);
-              const double cost = mm::cost_us(*p.img, *p.split, g, L, p.panels, p.lay.k_pad);
-              cand.push_back({i, si, g, cost});
-              least = least == 0 ? cost : std::min(least, cost);
-            } catch (const std::invalid_argument &) {
+          for (int g : {1, 2, 4, 6, 8, 12, 16, 24, 32})
+            if (g <= mm::kImages[i].splits[si].group_max) {
+              try {
+                const mm::Plan p = mm::plan(K, L, N, v.act, bias, i, g, 0, s.glu, si);
+                const double cost = mm::cost_us(*p.img, *p.split, g, L, p.panels, p.lay.k_pad, p.pool, v.act, p.y_bufs);
+                cand.push_back({i, si, g, cost});
+                least = least == 0 ? cost : std::min(least, cost);
+              } catch (const std::invalid_argument &) {
+              }
             }
-          }
+      }
       const int planned_i = (int)(planned.img - mm::kImages), planned_s = (int)(planned.split - planned.img->splits);
       auto is_planned = [&](const Cand &c) { return c.image == planned_i && c.split == planned_s && c.group == planned.group; };
       if (!ab && !all_images && only_image.empty()) cand = {{planned_i, planned_s, planned.group, 0}};

@@ -205,19 +205,19 @@ def make_numbers(config, cols=3, rows=4):
         sys.exit(f"vision_attn_row: HEAD_DIM {D} is not supported: {n.TILES} d tiles, L1 {l1} B of {L1_BYTES} B "
                  "(at most 2 d tiles = HEAD_DIM <= 126)")
     assert n.MREF_D + 2 < n.DQ - 2 and n.BLOCK_WORDS % 64 == 0  # bias word, count word, then the 2 header lanes
-    # Shim
-    n.add("SHIM_KV", 0, "Shim MM2S of the K / V^T images.")
-    n.add("SHIM_Q", 1, "Shim MM2S of q.")
-    n.add("SHIM_O", 0, "Shim S2MM of the output.")
+    # Shim: dedicate AXI 0 (MM2S 0, BDs 0..15) exclusively to K / V^T reads; place q (MM2S 2) and out (S2MM 1) on AXI 1 (BDs 16..31)
+    n.add("SHIM_KV", 0, "Shim MM2S (AXI 0) of the K / V^T images.")
+    n.add("SHIM_Q", 2, "Shim MM2S (AXI 1) of q.")
+    n.add("SHIM_O", 1, "Shim S2MM (AXI 1) of the output.")
     # The rounds of a call (head order) are split over the columns in runs of the same length: a column has all rounds
     # of some heads and a part of the rounds of at most two more.
     n.add("COL_SEGS", -(-n.HEADS // n.COLS) + 1, "Maximum heads with rounds on one column.")
-    n.add("BD_Q", 0, "Shim BD of q (one a column).")
-    n.add("BD_KV", 1, "First shim BD of K / V^T (one a head of the column).")
-    n.add("BD_O", 1 + n.COL_SEGS, "First shim BD of the output (one a head of the column).")
-    if n.BD_O + n.COL_SEGS > 16:
-        sys.exit(f"vision_attn_row: HEADS {n.HEADS} is not supported: {n.COL_SEGS} heads on a column, at most 7 "
-                 f"(shim BDs): at most {(7 - 1) * n.COLS} heads")
+    n.add("BD_KV", 0, "First shim BD of K / V^T on AXI 0 (one a head of the column).")
+    n.add("BD_Q", 16, "Shim BD of q on AXI 1 (one a column).")
+    n.add("BD_O", 17, "First shim BD of the output on AXI 1 (ring of COL_SEGS BDs).")
+    if n.BD_KV + n.COL_SEGS > 16 or n.BD_O + n.COL_SEGS > 32:
+        sys.exit(f"vision_attn_row: HEADS {n.HEADS} is not supported: {n.COL_SEGS} heads on a column, at most 15 "
+                 f"(shim BDs): at most {(15 - 1) * n.COLS} heads")
     # The rows of a call are not in the design: the BD fields that depend on R or S are checked in sequence()
     # (host/vision_attn_seq.hpp). make trace: one call (the plain sequence at the end of design(); host/trace_vision_attn.cpp runs it)
     n.add("TRACE_R", n.GROUP_ROWS, "Rows of the traced call (one round: 4 key blocks a unit, one pass).")
@@ -234,14 +234,31 @@ def design(n, trace_size=0, plain=None):
     pp_ty = vector(n.PP_LEN, np.int32)
     R = n.ROWS
 
+    # Dedicated 4-bank Core L1 placement (Bank 0: stack/rodata/pp + q[0..1]; Bank 1: o; Bank 2: p; Bank 3: y)
+    # when q[0..1], o, p, y each fit in their own 32 KiB quadrant (true for tuned HEAD_DIM = 72)
+    use_explicit_l1 = (
+        STACK_BYTES + 2048 + 4 * (2 * n.Q_WORDS) <= 0x08000
+        and 4 * n.O_L1_WORDS <= 0x08000
+        and 4 * n.P_WORDS <= 0x08000
+        and 4 * n.Y_WORDS <= 0x08000
+    )
+
     def core_tile(ct, c, r, kernel, init):
         """Core r of column c: L1 buffers, locks, the core body and its DMA."""
         tag = f"{c}_{r}"
-        q = [buffer(ct, q_ty, name=f"vr_q{i}_{tag}") for i in range(2)]
-        y = buffer(ct, y_ty, name=f"vr_y_{tag}")
-        p = buffer(ct, p_ty, name=f"vr_p_{tag}")
-        o = buffer(ct, o_l1_ty, name=f"vr_o_{tag}")
-        pp = buffer(ct, pp_ty, name=f"vr_pp_{tag}")
+        if use_explicit_l1:
+            q0_addr = 0x08000 - 4 * (2 * n.Q_WORDS)
+            q = [buffer(ct, q_ty, name=f"vr_q{i}_{tag}", address=q0_addr + i * 4 * n.Q_WORDS) for i in range(2)]
+            o = buffer(ct, o_l1_ty, name=f"vr_o_{tag}", address=0x08000)
+            p = buffer(ct, p_ty, name=f"vr_p_{tag}", address=0x10000)
+            y = buffer(ct, y_ty, name=f"vr_y_{tag}", address=0x18000)
+            pp = buffer(ct, pp_ty, name=f"vr_pp_{tag}", address=q0_addr - 128)
+        else:
+            q = [buffer(ct, q_ty, name=f"vr_q{i}_{tag}") for i in range(2)]
+            y = buffer(ct, y_ty, name=f"vr_y_{tag}")
+            p = buffer(ct, p_ty, name=f"vr_p_{tag}")
+            o = buffer(ct, o_l1_ty, name=f"vr_o_{tag}")
+            pp = buffer(ct, pp_ty, name=f"vr_pp_{tag}")
         q_prod = lock(ct, lock_id=LOCK_Q_PROD, init=2)
         q_cons = lock(ct, lock_id=LOCK_Q_CONS, init=0)
         o_prod = lock(ct, lock_id=LOCK_O_PROD, init=1)

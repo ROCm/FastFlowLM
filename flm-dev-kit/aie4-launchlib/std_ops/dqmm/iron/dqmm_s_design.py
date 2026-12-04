@@ -11,7 +11,7 @@
 
 y[L x N] = x[L x K] W^T, W in Q4_K chunks (the bytes in DDR as dqmm reads them). ONE image serves every K (a multiple of K_PAD, up to
 X_K), a group of 256 or 512 rows, with or without GLU. The six static programs that it replaced (dqmm_s, _l256, _k4096, _k512, _glu,
-_glu_l256) are in ../../deprecated/dqmm/. The array is static; the CALL sets what differs (host/dqmm_seq.hpp, the sequence of a call):
+_glu_l256) are in deprecated/dqmm/ (removed in 01b1d046a, git history). The array is static; the CALL sets what differs (host/dqmm_seq.hpp, the sequence of a call):
 
   * the cores: an RTP word (fill chunks of the core, y blocks a panel, GLU, MMAC steps) and the number of panels, then the lock `go`;
     the core DMA: the ring is [W_0 .. W_(F_MAX - 1), Y_0, Y_1]; a call starts it at BD F_MAX - fill (the W BDs that the core

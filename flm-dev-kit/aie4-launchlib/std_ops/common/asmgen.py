@@ -1,6 +1,6 @@
-"""asmgen.py - small framework to write hand-scheduled AIE4 (peano) asm loops.
+"""common/asmgen.py - shared framework to write hand-scheduled AIE4 (Peano) asm loops.
 
-Copy this file next to your asm/gen_*_asm.py. Skill:
+Import from std_ops/common/asmgen.py (do not copy per op). Skill:
 .github/skills/aie4-peano-hand-asm/SKILL.md. Worked example (same code,
 inlined): aie4-prototypes/Gate_Delta_Net_decode_single_tile/asm/gen_gdn_asm.py
 

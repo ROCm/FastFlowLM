@@ -50,16 +50,18 @@ Row kRows[] = {
       {0, nullptr, nullptr}}},
     {"router", D, MOE_ROUTER_ROWS, false,
      {{1, "dqmm_s_l256", "dqmm_k"}, {8, "dqmm_s_l256", "dqmm_k"}, {32, "dqmm_s_l256", "dqmm_k"}, {128, "dqmm_s_l256", "dqmm_k"},
-      {256, "dqmm_s_l256", "dqmm_s"}, {512, "dqmm_s", "dqmm_s"}, {2048, "dqmm_s", "dqmm_s"}, {0, nullptr, nullptr}}},
+      {256, "dqmm_s_l256", "dqmm"}, {257, "dqmm_s_l256", "dqmm"}, {384, "dqmm_s_l256", "dqmm"}, {512, "dqmm_s", "dqmm_s"},
+      {513, "dqmm_s", "dqmm"}, {640, "dqmm_s", "dqmm"}, {1024, "dqmm_s", "dqmm_s"}, {2048, "dqmm_s", "dqmm_s"}, {0, nullptr, nullptr}}},
     {"out", LIN_O, D, false,
      {{8, "dqmm", "dqmm_k"}, {16, "dqmm", "dqmm_k"}, {32, "dqmm", "dqmm_k"}, {64, "dqmm", "dqmm_k"}, {65, "dqmm_s_k4096", "dqmm_k"},
       {128, "dqmm_s_k4096", "dqmm_k"}, {512, "dqmm_s_k4096", "dqmm_s"}, {2048, "dqmm_s_k4096", "dqmm_s"}, {0, nullptr, nullptr}}},
     {"shared_gu", D, 2 * MOE_I, true,
-     {{8, "dqmm", "dqmm"}, {32, "dqmm", "dqmm"}, {64, "dqmm", "dqmm"}, {65, "dqmm_s_glu_l256", "dqmm_s"}, {128, "dqmm_s_glu_l256", "dqmm_s"},
+     {{8, "dqmm", "dqmm"}, {32, "dqmm", "dqmm"}, {64, "dqmm", "dqmm"}, {65, "dqmm_s_glu_l256", "dqmm"}, {128, "dqmm_s_glu_l256", "dqmm"},
       {256, "dqmm_s_glu_l256", "dqmm_s"}, {512, "dqmm_s_glu", "dqmm_s"}, {2048, "dqmm_s_glu", "dqmm_s"}, {0, nullptr, nullptr}}},
     {"down", MOE_I, D, false,
      {{8, "dqmm", "dqmm_k"}, {16, "dqmm", "dqmm_k"}, {32, "dqmm", "dqmm_k"}, {64, "dqmm", "dqmm_k"}, {65, "dqmm", "dqmm_k"}, {128, "dqmm", "dqmm_k"},
-      {256, "dqmm", "dqmm_s"}, {511, "dqmm", "dqmm_s"}, {512, "dqmm_s_k512", "dqmm_s"}, {2048, "dqmm_s_k512", "dqmm_s"}, {0, nullptr, nullptr}}},
+      {256, "dqmm", "dqmm"}, {257, "dqmm", "dqmm_s"}, {511, "dqmm", "dqmm_s"}, {512, "dqmm_s_k512", "dqmm_s"},
+      {513, "dqmm_s_k512", "dqmm_s"}, {640, "dqmm_s_k512", "dqmm_s"}, {2048, "dqmm_s_k512", "dqmm_s"}, {0, nullptr, nullptr}}},
 };
 
 int fails = 0;
@@ -97,7 +99,7 @@ int main(int argc, char **argv) {
       check(rows >= a.L && rows % 64 == 0, "linear_rows", a.L, rows);
       // the metadata names the same program and sets rerun for the stream image only
       dqmm::linear_metadata m(r.k, a.L, r.n, r.glu, Bind{0, 0}, Bind{1, 0}, Bind{2, 0});
-      check(m.rerun == (p.stream || p.k_img), "rerun", a.L, p.stream);
+      check(m.rerun, "rerun", a.L, (int)m.rerun);
     }
   // the expert jobs: gate | up with GLU and down; 64 and 32 rows
   const struct {

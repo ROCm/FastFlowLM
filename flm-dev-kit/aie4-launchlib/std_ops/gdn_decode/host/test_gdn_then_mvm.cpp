@@ -3,7 +3,7 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
-// The test of ../gdn_decode/host/test_gdn_then_mvm.cpp for this op: gdn_decode, then at once the out projection
+// gdn_decode/bf16/host/test_gdn_then_mvm.cpp: gdn_decode, then at once the out projection
 // (mvm, K = V_HEADS DV, M = D) on the y that gdn_decode wrote. The out of the NPU against the CPU mvm of that y:
 //   one runlist    gdn_decode, mvm: the mvm is a warm program switch
 //   two runlists   gdn_decode; then mvm in its own runlist (a cold start)

@@ -63,12 +63,14 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstring>
 #include <deque>
 #include <format>
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -150,18 +152,37 @@ inline constexpr size_t xrt_chain_runs = 24, chain_hang_run = 8;
 /// xrt::runlist, or a few in order, like npu_runlist).
 class npu_dynamic_list {
 public:
+  struct call_spec {
+    npu_app app;
+    const xrt::bo *const *buffers = nullptr;
+    size_t count = 0;
+  };
+
   /// Drop the calls of the last use (after wait()).
   void clear() {
-    lists_.clear();
-    in_last_ = 0;
-    used_.clear();
+    for (; waited_ < started_; ++waited_)
+      lists_[waited_].wait();
+    for (size_t i = 0; i < list_count_; ++i)
+      lists_[i].reset();
+    list_count_ = in_last_ = started_ = waited_ = 0;
+    std::fill(used_.begin(), used_.end(), 0);
   }
   /// Append a call of `app` (a dynamic app) on `buffers`. After build() only.
-  void add(const npu_app &app, const std::vector<xrt::bo> &buffers);
+  void add(const npu_app &app, std::span<const xrt::bo> buffers);
+  void add(const npu_app &app, const std::vector<xrt::bo> &buffers) { add(app, std::span<const xrt::bo>(buffers)); }
+  void add_ptrs(const npu_app &app, const xrt::bo *const *buffers, size_t count);
+  /// Bind `batch` and append in order.
+  void add_batch(std::span<const call_spec> batch);
+  /// Start the calls added since the last start; the host can add more while they run (a new xrt::runlist).
+  void start_part();
+  /// The calls added and not yet started.
+  size_t pending() const { return list_count_ > started_ ? in_last_ : 0; }
+  /// Start the calls not yet started.
   void execute();
   void wait() {
     try {
-      lists_.back().wait();
+      for (; waited_ < list_count_; ++waited_)
+        lists_[waited_].wait();
     } catch (const std::exception &e) {
       detail::submit_log::get().fail("dynamic", e.what());
       throw;
@@ -171,12 +192,22 @@ public:
 
 private:
   friend class npu_app_manager;
+  struct cached_run {
+    xrt::run run;
+    std::vector<xrt::bo> bound;
+  };
   explicit npu_dynamic_list(npu_app_manager &manager) : manager_(manager) {}
+  cached_run &take_run(const npu_app &app);
+  static void bind_changed(cached_run &entry, const xrt::bo *const *buffers, size_t count);
+  void push_run(xrt::run &run);
+
   npu_app_manager &manager_;
-  std::vector<xrt::runlist> lists_;
-  size_t in_last_ = 0; // runs in lists_.back()
-  std::map<size_t, size_t> used_;               // [app]: runs taken this use
-  std::map<size_t, std::deque<xrt::run>> runs_; // [app]: made on first need, kept
+  std::deque<xrt::runlist> lists_;
+  size_t list_count_ = 0;           // active lists in this use
+  size_t in_last_ = 0;              // runs in lists_[list_count_ - 1]
+  size_t started_ = 0, waited_ = 0; // lists executed, lists waited for
+  std::vector<size_t> used_;                 // [app]: runs taken this use
+  std::vector<std::deque<cached_run>> runs_; // [app]: made on first need, kept
 };
 
 class npu_app_manager {
@@ -303,6 +334,8 @@ public:
           part.add(runlist->runs_[index]);
       }
     }
+    dynamic_list_.used_.assign(apps_.size(), 0);
+    dynamic_list_.runs_.resize(apps_.size());
     built_ = true;
     build_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
   }
@@ -404,36 +437,84 @@ inline void npu_runlist::wait() {
   detail::submit_log::get().done(name_);
 }
 
-inline void npu_dynamic_list::add(const npu_app &app, const std::vector<xrt::bo> &buffers) {
+inline npu_dynamic_list::cached_run &npu_dynamic_list::take_run(const npu_app &app) {
   const size_t index = manager_.index_of(app);
   if (!manager_.built_ || !manager_.apps_[index].dynamic)
     throw std::logic_error("npu_utils: dynamic call of '" + app.name() + "' needs create_dynamic_app and build()");
-  std::deque<xrt::run> &runs = runs_[index];
+  std::deque<cached_run> &runs = runs_[index];
   size_t &used = used_[index];
-  if (used == runs.size())
-    runs.emplace_back(manager_.kernels_[manager_.apps_[index].dynamic_kernel]);
-  xrt::run &run = runs[used++];
-  manager_.set_buffers(run, buffers);
-  if (lists_.empty() || in_last_ == manager_.max_runs_) {
-    lists_.emplace_back(manager_.context_);
+  if (used == runs.size()) {
+    cached_run &fresh = runs.emplace_back(
+        cached_run{xrt::run(manager_.kernels_[manager_.apps_[index].dynamic_kernel]), {}});
+    fresh.run.set_arg(detail::kPacketArg, manager_.packets_);
+  }
+  return runs[used++];
+}
+
+inline void npu_dynamic_list::bind_changed(cached_run &entry, const xrt::bo *const *buffers, size_t count) {
+  if (entry.bound.size() < count)
+    entry.bound.resize(count);
+  for (size_t i = 0; i < count; ++i)
+    if (!entry.bound[i] || !(entry.bound[i] == *buffers[i])) {
+      entry.run.set_arg((int)(detail::kFirstBufferArg + i), *buffers[i]);
+      entry.bound[i] = *buffers[i];
+    }
+}
+
+inline void npu_dynamic_list::push_run(xrt::run &run) {
+  if (list_count_ == started_ || in_last_ == manager_.max_runs_) {
+    if (list_count_ == lists_.size())
+      lists_.emplace_back(manager_.context_);
+    ++list_count_;
     in_last_ = 0;
   }
-  lists_.back().add(run);
+  lists_[list_count_ - 1].add(run);
   ++in_last_;
 }
 
+inline void npu_dynamic_list::add(const npu_app &app, std::span<const xrt::bo> buffers) {
+  cached_run &entry = take_run(app);
+  if (entry.bound.size() < buffers.size())
+    entry.bound.resize(buffers.size());
+  for (size_t i = 0; i < buffers.size(); ++i)
+    if (!entry.bound[i] || !(entry.bound[i] == buffers[i])) {
+      entry.run.set_arg((int)(detail::kFirstBufferArg + i), buffers[i]);
+      entry.bound[i] = buffers[i];
+    }
+  push_run(entry.run);
+}
+
+inline void npu_dynamic_list::add_ptrs(const npu_app &app, const xrt::bo *const *buffers, size_t count) {
+  cached_run &entry = take_run(app);
+  bind_changed(entry, buffers, count);
+  push_run(entry.run);
+}
+
+inline void npu_dynamic_list::add_batch(std::span<const call_spec> batch) {
+  for (const call_spec &spec : batch)
+    add_ptrs(spec.app, spec.buffers, spec.count);
+}
+
 inline void npu_dynamic_list::execute() {
-  if (lists_.empty())
+  if (list_count_ == 0)
     throw std::logic_error("npu_utils: empty dynamic list");
   size_t runs = 0;
-  for (const auto &[app, used] : used_)
-    runs += used;
+  for (size_t u : used_)
+    runs += u;
   detail::submit_log::get().execute("dynamic", runs);
-  for (size_t index = 0; index + 1 < lists_.size(); ++index) {
-    lists_[index].execute();
-    lists_[index].wait();
+  start_part();
+}
+
+inline void npu_dynamic_list::start_part() {
+  if (list_count_ == started_)
+    return;
+  // several lists of a part run in order: each waits for the one before it
+  for (; started_ + 1 < list_count_; ++started_) {
+    lists_[started_].execute();
+    lists_[started_].wait();
+    waited_ = started_ + 1;
   }
-  lists_.back().execute();
+  lists_[started_++].execute();
 }
 
 } // namespace npu_utils

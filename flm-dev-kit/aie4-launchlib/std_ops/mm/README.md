@@ -55,16 +55,16 @@ void pack_glu_rows(int k, uint8_t *dst, const uint16_t *gate, const uint16_t *up
 
 ## Config (`config.toml`)
 
-Only granules and the x store: `M_PAD` (64), `K_PAD` (128), `N_PAD` (64), `X_K` (4608: K of the x store, the largest K), `X_ROWS` (512: the rows of x in the largest block of any image, the head block of the weight buffer). An image that cannot hold `X_K`, or has a block larger than `X_ROWS`, stops the build. An old key `K_MAX` stops with "K_MAX is now X_K". No model size. An engine gives its own file: `make -C mm package CONFIG=PATH`.
+Only granules and the x store: `M_PAD` (64), `K_PAD` (128), `N_PAD` (64), `X_K` (4608: K of the x store, the largest K), `X_ROWS` (512: the rows of x in the largest block of any image, the head block of the weight buffer). An image that cannot hold `X_K`, or has a block larger than `X_ROWS`, stops the build. An old key `K_MAX` stops with "K_MAX is now X_K". No model size. An engine gives its own file: `make -C mm/bf16 package CONFIG=PATH`.
 
 ## Build and test
 
 ```
 source ~/setup.sh                 # the AIE4 toolchain (util-scripts/setup-mlir-environment.sh)
-make -C mm package                # build/pkg/mm/<image>/ and include/  (about 2 minutes)
-make -C mm host                   # build/test_mm.exe, build/test_vision.exe
-make -C mm test                   # package + host + both tests on the NPU (ARGS="..." goes to both)
-make -C mm dataflow               # build/trace/<image>/dataflow.html (TRACE_PROGRAM=<image>); make trace is not built (NOTES.md section 6)
+make -C mm/bf16 package                # build/pkg/mm/<image>/ and include/  (about 2 minutes)
+make -C mm/bf16 host                   # build/test_mm.exe, build/test_vision.exe
+make -C mm/bf16 test                   # package + host + both tests on the NPU (ARGS="..." goes to both)
+make -C mm/bf16 dataflow               # build/trace/<image>/dataflow.html (TRACE_PROGRAM=<image>); make trace is not built (NOTES.md section 6)
 ```
 
 `test_mm.exe --package DIR`: each image, each y group and 2 / 3 W buffers, against the CPU, with cold call, 100 reruns, guard rows, strides and one

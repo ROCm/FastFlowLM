@@ -8,7 +8,7 @@ Note: commit 01b1d046a (2026-11-16) removed `../deprecated/`. A path `../depreca
 > STATE 2026-11-14 (READ THIS FIRST). `dqmm` has 3 programs (Makefile `PROGRAMS`): `dqmm` (run-time use-once image, L1-fed: K, M tiles 1/2/4 and GLU by the call; small L and the MoE jobs),
 > `dqmm_s` (run-time stream image: K, group of 256 or 512 rows, GLU, N and L by the call; large L) and `dqmm_ab` (bf16 alpha | beta). `dqmm::plan()` picks the image and the group; the engine calls
 > `dqmm::linear_metadata` and `dqmm::jobs_metadata`. Config keys: `AB_K`, `K_PAD` 512, `X_K` 4096, `X_ROWS` 128, `STREAM_ROWS` 256. K is a multiple of `K_PAD` up to `X_K`; N is a multiple of 64; any L.
-> A build stops when an image cannot hold `X_K`. `make -C dqmm test`: 273 PASS (2026-11-14). Speed: `../BENCHMARK_2026-11-14.md`. Faults and open items: `NOTES.md` section 7 and `../HANDOVER.md` section 6.
+> A build stops when an image cannot hold `X_K`. `make -C dqmm/bf16 test`: 273 PASS (2026-11-14). Speed: `../../BENCHMARK_2026-11-14.md`. Faults and open items: `NOTES.md` section 7 and `../../HANDOVER.md` section 6.
 > The sections below (the table "Apps", "Stream-fed family `dqmm_s`", the program tables and the measurements) describe the 14 static programs that the two images replaced (2026-11-13). They are HISTORY:
 > the dataflow pictures and the measurements stay valid for the images, the program names do not (`dqmm_s_l256`, `dqmm_s_k4096`, `dqmm_s_k512`, `dqmm_s_glu*`, `dqmm_m2`, `dqmm_k512*`, `dqmm_glu*`; keys `D`, `V_DIM`, `MOE_I`).
 >
@@ -276,13 +276,13 @@ the time). Small L is the launch cost (about 12-15 us) plus one item a column.
 ## Test, trace, dataflow
 
 ```
-make -C dqmm test                                           # test_dqmm (dqmm*) and test_dqmm_s (dqmm_s*): cosine >= 0.99999, rel L2 <= 1e-3
+make -C dqmm/bf16 test                                           # test_dqmm (dqmm*) and test_dqmm_s (dqmm_s*): cosine >= 0.99999, rel L2 <= 1e-3
 build/test_dqmm.exe --package build/pkg --L 64,256 --calls 20 --shapes qkv,z --moe ''        # one test with options
 build/test_dqmm_s.exe --package build/pkg --shapes qkv,out,down --L 256,512,1024 --repeat 5   # (under flock /tmp/iron_npu.lock)
 build/test_dqmm_s.exe --package build/pkg --shapes gu_glu --L 64,512,1024                     # GLU: A/B and bit compare with dqmm_glu
-make -C dqmm trace TRACE_PROGRAM=dqmm                       # build/trace/dqmm/{studio.html,summary.txt,funcs.txt}
-make -C dqmm dataflow TRACE_PROGRAM=dqmm                    # build/trace/dqmm/dataflow.html
-make -C dqmm trace TRACE_PROGRAM=dqmm_s KERNEL_SRCS=$PWD/dqmm/kernel/dqmm_s.cc   # a dqmm_s program: one group, 4 panels a column
+make -C dqmm/bf16 trace TRACE_PROGRAM=dqmm                       # build/trace/dqmm/{studio.html,summary.txt,funcs.txt}
+make -C dqmm/bf16 dataflow TRACE_PROGRAM=dqmm                    # build/trace/dqmm/dataflow.html
+make -C dqmm/bf16 trace TRACE_PROGRAM=dqmm_s KERNEL_SRCS=$PWD/dqmm/kernel/dqmm_s.cc   # a dqmm_s program: one group, 4 panels a column
 ```
 
 `make test ARGS=...` gives the options to both tests (they do not have the same shapes: run one test by hand for options).
@@ -310,3 +310,53 @@ and 1 of column 0 and its mem tile (all 4 cores overran the 4 MiB buffer).
 - The fp32 partial sums are spilled to L1 per chunk and tile (64 vlda + 64 vst, about 13 %).
 - `dqmm_ab` runs the one panel on all 4 cores of a column (x is broadcast): its time is the
   DDR time of x, W and the 4-copy y (81 us at L = 1024).
+
+---
+
+# dqmm_mxint8
+
+y[L x N] = x W^T on the 12 cores of npu3. x and y are MX36 (32 values a block: 4 x [exponent][8 int8], 36 B).
+W is Q4_K in DDR (frozen format). Optional GLU: h = bf16(bf16(silu(g)) u) on interleaved gate/up panels, then MX36.
+This is the MXINT8 version of `../bf16`. The interface matches it: `dqmm_mxint8::plan()`, `linear_rows(k, L, N, glu)`,
+`linear_metadata(K, L, N, glu, x, w, y[, resident[, y_bf16]])`, MoE `jobs_metadata(k, glu, job_rows, n_jobs, N, x, w, y)`,
+and `panel_metadata(L, x, w, y)` (`shared_panel`, `padded_rows`, `AB_K`, `kRoundCols = 64`) in `host/dqmm_mxint8_seq.hpp`.
+Notes and results: `NOTES.md`.
+The MX36 output path uses `mxint8_ref::check` (cos >= 0.999, rel L2 <= 3e-2). `dqmm_ab_mx` and `y_bf16` match RNE(fp32) on `xm`.
+
+## bf16 y (run-time option)
+- `y_bf16 = true` writes y as bf16 (row-major, `linear_rows(K, L, N, false)` x N x 2 B). x stays MX36, W stays Q4_K.
+- Call: `dqmm_mxint8::linear_metadata(K, L, N, false, x, w, y, false, true)`. Rows from L up are padding.
+- The fp32 sums are rounded to bf16 (RNE). No MX quantize step. Error vs the fp32 reference: rel L2 about 1.7e-3.
+- GLU with a bf16 y is refused (exception). MoE `jobs_metadata` has no bf16 y.
+- Both `dqmm_mx` (N >= 256) and `dqmm_mxs` (N % 64 == 0) support it. `plan()` selects the faster program.
+- The test: `--set ybf` (K 2048, N 9216/4096/512/256, L 1..4097), or `--ybf 1` with `--cases`.
+
+## Programs
+| Program | Design | Kernel | Use |
+|---|---|---|---|
+| `dqmm_mx` | `iron/dqmm_mx_design.py` | `kernel/dqmm_mx.cc` + `asm/mx_leaf.s`, `asm/mx_leaf32.s`, `asm/mx_cvt.s`, `asm/glu_asm.s` | small L (N >= 256, R = 1..8); MoE jobs; K above X_K |
+| `dqmm_mxs` | `iron/dqmm_mxs_design.py` | `kernel/dqmm_mxs.cc` + `asm/mx_leafs.s`, `asm/mx_cvt.s`, `asm/glu_asm.s` | large L (stream) |
+| `dqmm_ab_mx` | `iron/dqmm_ab_mx_design.py` | `kernel/dqmm_ab_mx.cc` | shared bf16 panel `[AB_K/256][8][64][32]` from MX36 x -> bf16 y `[L, 64]` |
+
+- `plan()` picks the program with the lower cost model. `resident = true` refuses K > X_K.
+- L, K, N and GLU are run-time values. `configs/mxint8.toml`: `AB_K` (optional, default 2048), `K_PAD`, `X_K`, `X_ROWS`, `STREAM_ROWS`.
+- The runtime sequence runs on uC 0 (single uC). All programs set `rerun = true`.
+
+## Hand asm
+The `.s` files are checked in. The Makefile does not generate them. To regenerate (from `kernel/asm/`, PEANO_BIN set):
+```
+python3 gen_leaf36_asm.py mx_leaf.s acc
+python3 gen_leaf36_asm.py mx_leafs.s regs
+python3 gen_leaf36_asm.py mx_leaf32.s acc 32
+python3 gen_glu_asm.py
+CV_II=15 python3 gen_cvt_asm.py --seed 1 --tries 20000 -o mx_cvt.s
+```
+The leaf commands give the checked-in files (checked 2026-11-25). The convert command was checked 2026-11-23.
+
+## Run
+```
+make -C dqmm/mxint8 package
+make -C dqmm/mxint8 test   # test_dqmm_mxint8.exe --package DIR [--set mx|img|k] [--prog auto|mx|mxs|k|mxk] [--set ybf] [--ybf 0|1] [--rerun meta|0|1] [--calls 20] [--cases K:L:N:glu,...]
+#   MoE rounds: --set none --moe 64,256,1024 [--jobs 32] [--iters 5]; model shapes: --shapes qkv,down --L 256
+make -C dqmm/mxint8 trace  # 6 GLU jobs (TRACE_K, TRACE_N, TRACE_GLU, TRACE_JOBS), summary in build/trace/dqmm_mx
+```

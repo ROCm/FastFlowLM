@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include "seq_common.hpp"
 #include "npu_utils/bind.hpp"
 #include "gdn_prefill_params.hpp"
 
@@ -37,39 +38,40 @@ inline void pass(npu_utils::npu_sequence &seq, int L, int ab_row, Bind qkv, Bind
   const uint32_t nblk = (L + T - 1) / T, Lp = nblk * T;
   const uint32_t ab_row_words = ab_row / 2;
   for (int c = 0; c < COLS; ++c) {
+    std_ops::BdBatch batch(seq);
+    for (int k = 0; k < CORES; ++k)
+      batch.write(seq.buffer_addr(std::format("{}_{}_{}", RTP_BUF_NAME, c, k), RTP_IDX_L), (uint32_t)L);
     const uint32_t nr = COL_NR[c], m0 = COL_M0[c];
     // The units CORES m0 .. CORES (m0 + nr) of the column: one run of state.
-    shim_linear(seq, {c, dma_dir::mm2s, SHIM_MM2S_S}, SHIM_BD_S, S, CORES * m0 * S_WORDS, CORES * nr * S_WORDS);
+    batch.linear({c, dma_dir::mm2s, SHIM_MM2S_S}, SHIM_BD_S, Dtype::word, S, CORES * m0 * S_WORDS, CORES * nr * S_WORDS);
     // The pre block (a filler q|k block, a filler v block, A and dt_bias of
     // each head), then for each round m: q, k of its QK_ROUND q, k heads, v of
     // the v heads HEAD_STEP m .., a|b.
     const npu_utils::shim_channel qk{c, dma_dir::mm2s, SHIM_MM2S_QK};
-    shim_linear(seq, qk, SHIM_BD_QK_PRE, qkv, 0, QK_WORDS);
+    batch.linear(qk, SHIM_BD_QK_PRE, Dtype::word, qkv, 0, QK_WORDS);
     constexpr uint32_t QW = QK_ROUND * DK / 2; // words of the q (or k) heads of a round
-    shim_copy(seq, qk, SHIM_BD_QK, qkv, m0 * QW, {nr, Lp, 2, QW}, {QW, QKV_ROW_WORDS, QKV_K_OFF, 1});
+    batch.copy(qk, SHIM_BD_QK, Dtype::word, qkv, m0 * QW, {nr, Lp, 2, QW}, {QW, QKV_ROW_WORDS, QKV_K_OFF, 1});
     const npu_utils::shim_channel v{c, dma_dir::mm2s, SHIM_MM2S_V};
-    shim_linear(seq, v, SHIM_BD_V_PRE, qkv, 0, V_WORDS);
-    shim_copy(seq, v, SHIM_BD_V, qkv, QKV_V_OFF + m0 * HEAD_STEP * DV / 2, {1, nr, Lp, HEAD_STEP * DV / 2},
+    batch.linear(v, SHIM_BD_V_PRE, Dtype::word, qkv, 0, V_WORDS);
+    batch.copy(v, SHIM_BD_V, Dtype::word, qkv, QKV_V_OFF + m0 * HEAD_STEP * DV / 2, {1, nr, Lp, HEAD_STEP * DV / 2},
               {0, HEAD_STEP * DV / 2, QKV_ROW_WORDS, 1});
     const npu_utils::shim_channel abc{c, dma_dir::mm2s, SHIM_MM2S_AB};
-    shim_copy(seq, abc, SHIM_BD_AB_PRE, ab_w, ABW_A, {1, 1, V_HEADS, PRE_STRIDE}, {0, 0, ABW_WORDS, 1});
-    shim_copy(seq, abc, SHIM_BD_AB, ab, 0, {1, nr, Lp, AB_ROW_WORDS}, {0, 0, ab_row_words, 1});
+    batch.copy(abc, SHIM_BD_AB_PRE, Dtype::word, ab_w, ABW_A, {1, 1, V_HEADS, PRE_STRIDE}, {0, 0, ABW_WORDS, 1});
+    batch.copy(abc, SHIM_BD_AB, Dtype::word, ab, 0, {1, nr, Lp, AB_ROW_WORDS}, {0, 0, ab_row_words, 1});
     // For each round m, the 4 cores in turn (slot by slot): the o blocks of the v heads HEAD_STEP m ..
     // ([T rows][32 words of each core], core r: columns r VC / 2 of the 2 heads), then the states (S_WORDS apart).
     const npu_utils::shim_channel ch{c, dma_dir::s2mm, SHIM_S2MM_OUT};
     for (uint32_t j = 0; j < nr; ++j) {
       const uint32_t bd = SHIM_BD_OUT + 2 * j, m = m0 + j;
-      shim_copy(seq, ch, bd, o, m * HEAD_STEP * DV / 2, {nblk, CORES, T, VC / 2},
+      batch.copy(ch, bd, Dtype::word, o, m * HEAD_STEP * DV / 2, {nblk, CORES, T, VC / 2},
                 {T * O_ROW_WORDS, VC / 2, O_ROW_WORDS, 1});
-      shim_copy(seq, ch, bd + 1, S, CORES * m * S_WORDS, {1, S_SLOTS, CORES, OUT_WORDS},
+      batch.copy(ch, bd + 1, Dtype::word, S, CORES * m * S_WORDS, {1, S_SLOTS, CORES, OUT_WORDS},
                 {0, OUT_WORDS, S_WORDS, 1}, j + 1 == nr);
     }
-  }
-  for (int c = 0; c < COLS; ++c)
-    for (int k = 0; k < CORES; ++k) {
-      seq.npu_rtp_write(std::format("{}_{}_{}", RTP_BUF_NAME, c, k), RTP_IDX_L, L);
+    batch.emit();
+    for (int k = 0; k < CORES; ++k)
       seq.set_lock_value(std::format("{}_{}_{}", RTP_LOCK_NAME, c, k), 1);
-    }
+  }
   for (int c = 0; c < COLS; ++c) seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_S2MM_OUT});
 }
 
@@ -92,7 +94,9 @@ inline void sequence(npu_utils::npu_sequence &seq, int L, int ab_row, Bind qkv, 
 struct metadata : npu_utils::npu_metadata {
   metadata(int L, int ab_row, Bind qkv, Bind ab, Bind ab_w, Bind S, Bind o)
       : npu_metadata("gdn_prefill/gdn_prefill", seq_gen), L(L), ab_row(ab_row), qkv(qkv), ab(ab), ab_w(ab_w), S(S),
-        o(o) {}
+        o(o) {
+    rerun = true;
+  }
   int L, ab_row;
   Bind qkv, ab, ab_w, S, o;
   static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {

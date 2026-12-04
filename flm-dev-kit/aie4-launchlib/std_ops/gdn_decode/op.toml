@@ -1,0 +1,34 @@
+# gdn_decode/op.toml -- active manifest for op family gdn_decode.
+
+[op]
+name = "gdn_decode"
+default_design = "bf16"
+default_pkg = "gdn_decode"
+
+[designs.bf16]
+programs = ["gdn_decode"]
+kernels = ["gdn_decode"]
+seq = "host/gdn_decode_seq.hpp"
+config = "config.toml"
+tests = ["test_gdn_decode", "test_gdn_then_mvm"]
+default_config_tests = ["test_gdn_then_mvm"]
+test_ops = ["conv1d", "mvm"]
+trace_program = "gdn_decode"
+trace_host = "trace_gdn_decode"
+trace_toml = "trace.toml"
+[designs.bf16.io]
+in = { qkvz = "bf16", conv_w = "bf16", x = "bf16", ab_w = "gdn_abw", ssm_norm = "bf16" }
+out = { y = "bf16" }
+inout = { conv_state = "bf16", S = "gdn_state" }
+notes = "sequence_fused(qkvz, conv_w, conv_state, x, ab_w, S, ssm_norm, y). qkvz = q | k | v, then z at Z_OFFSET."
+[[designs.bf16.combo]]
+name = "default"
+types = { qkvz = "bf16", conv_w = "bf16", x = "bf16", ab_w = "gdn_abw", ssm_norm = "bf16", y = "bf16", conv_state = "bf16", S = "gdn_state" }
+mode = ""
+program = "gdn_decode"
+api = "metadata"
+status = "general"
+
+[presets.gdn_decode]
+design = "bf16"
+config = "config.toml"

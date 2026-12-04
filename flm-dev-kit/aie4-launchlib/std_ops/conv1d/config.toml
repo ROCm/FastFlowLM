@@ -1,7 +1,7 @@
-# conv1d/config.toml -- the default model numbers of conv1d (Qwen3.6-35B-A3B).
+# conv1d/bf16/config.toml -- the default model numbers of conv1d (Qwen3.6-35B-A3B).
 #
-# conv1d/iron/conv1d_design.py reads this file. An engine can give its own
-# file: make -C conv1d package CONFIG=PATH. The file must have each key
+# conv1d/bf16/iron/conv1d_design.py reads this file. An engine can give its own
+# file: make -C conv1d/bf16 package CONFIG=PATH. The file must have each key
 # below and no other key.
 
 # Channels of the conv (q | k | v). A multiple of 32 * 4 (vector * cores in a
@@ -13,5 +13,5 @@ TAPS = 4
 
 # Function after the conv: "silu" (y = silu(sum), the linear attention of
 # Qwen3.6) or "none" (y = sum, a plain depthwise conv). Fixed at build time:
-# one kernel a build. conv1d/config_none.toml builds the "none" version.
+# one kernel a build. conv1d/bf16/config_none.toml builds the "none" version.
 ACTIVATION = "silu"

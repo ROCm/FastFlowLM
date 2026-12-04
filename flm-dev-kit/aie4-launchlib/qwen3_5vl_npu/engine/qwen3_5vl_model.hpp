@@ -21,7 +21,7 @@
 // Device layout (reserve order; Q4_K = 64 x 256 chunks of 9472 B; NV = v heads):
 //   weights, linear: lin_qkv [LIN_QKV x D] | lin_z [LIN_V x D] | lin_out [D x LIN_V] |
 //                    gate_up [2 MLP_I x D] ([32 gate | 32 up] panels) | down [D x MLP_I] |
-//                    ab_mm bf16 [D / 256][8][64][32] (dqmm_ab's panel: column c < NV alpha's c,
+//                    ab_mm bf16 [D / 256][8][64][32] (mm's N=64 panel: column c < NV alpha's c,
 //                    NV <= c < 2 NV beta's c - NV, the rest zero)
 //   weights, full:   att_qkv [ATT_QKV x D] (q | gate | k | v) | att_o | gate_up | down
 //   tables, linear:  input_norm | post_norm | conv_w bf16 [4][LIN_QKV] | ab_w (pack_ab_w) | ssm_norm [128]

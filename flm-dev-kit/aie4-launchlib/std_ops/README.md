@@ -12,27 +12,28 @@ one runs), not a `LOAD_PDI`, so there is no dataflow image: **every program
 owns the whole array (3 columns x 4 cores, at least 2 columns)** and runs
 alone; a token (or a prefill chunk) is an `xrt::runlist` of ops.
 
-Every op is a folder of its own, independent of the host: its kernels, its
+Every op is a folder of its own, independent of the host (one subfolder
+`<op>/<tag>/` for each I/O variant; `<pkg>` below is its package name): its kernels, its
 arrays, its host header and its test. Its package carries the programs *and*
 the header, so a host (the engine) only includes `<op>_seq.hpp` from the
 package and hands the op a metadata object.
 
 ```
-<op>/config.toml       the model numbers of the op (D, HEADS, EPS, ...)
-<op>/kernel/          the cores' C++ (Peano); the numbers come from gen/<program>_params.hpp
-<op>/iron/            <program>_design.py: a program's array (common/placed.py) and all
+<op>/<tag>/config.toml the model numbers of the op (D, HEADS, EPS, ...)
+<op>/<tag>/kernel/    the cores' C++ (Peano); the numbers come from gen/<program>_params.hpp
+<op>/<tag>/iron/      <program>_design.py: a program's array (common/placed.py) and all
                       its numbers; --header writes gen/<program>_params.hpp
-<op>/host/            <op>_seq.hpp: the runtime sequence(s) and the op's metadata classes
+<op>/<tag>/host/      <op>_seq.hpp: the runtime sequence(s) and the op's metadata classes
                       (npu_utils::npu_metadata, seq_gen); test_*.cpp: the op on the NPU
                       against the CPU reference (cpux)
-<op>/Makefile         OP, PROGRAMS, TEST_OPS / HEADER_OPS; make package | test | host | clean
-<op>/build/           the op's build: gen/ (the params headers), kernel/ (objects),
+<op>/<tag>/Makefile   OP, PROGRAMS, TEST_OPS / HEADER_OPS; make package | test | host | clean
+<op>/<tag>/build/     the op's build: gen/ (the params headers), kernel/ (objects),
                       <program>/ (mlir, aiecc), work/, test_*.exe
-<op>/build/pkg/<op>/  the op's package: <program>/ (what launchlib reads: init.cdo, the
+<op>/<tag>/build/pkg/<pkg>/ the op's package: <program>/ (what launchlib reads: init.cdo, the
                       cores at both banks, manifest) and include/ (<op>_seq.hpp, the params
-                      headers); the engine's `make copy` takes every <op>/build/pkg/<op>
-                      into its pkg/. <op>/build/pkg/ is the tests' package root: a TEST_OPS
-                      op there is a link to <test_op>/build/pkg/<test_op>
+                      headers); the engine's `make copy` takes every <op>/<tag>/build/pkg/<pkg>
+                      into its pkg/. build/pkg/ is the tests' package root: a TEST_OPS
+                      op there is a link to the build/pkg/<test_op> of its variant folder
 include/              what the tests share: cpu_ref (cpux, the CPU reference), qwen_model
                       (bind.hpp is in FLM_DLL/include/aie_next/npu_utils, q4k_chunk.hpp in .../q4nx)
 common/placed.py      Numbers (the params header), Bd, Chain, dma_chains, dma_flow,
@@ -59,35 +60,41 @@ makefiles/            op.mk (Peano, the design, aiecc, make_package, the header;
 | `vision_attn` | vision_attn_row | the tower's attention | images |
 
 14 ops, 24 programs (state of 2026-11-16; commit 01b1d046a removed the op `dequant` and the old ops `attn` and `vision_mm`; the tower's projections run on `mm`,
-`mm/host/test_vision.cpp` runs the whole tower). Each op's README has its floorplan; its `NOTES.md` has the numbers.
+`mm/bf16/host/test_vision.cpp` runs the whole tower). Each op's README has its floorplan; its `NOTES.md` has the numbers.
 All ops use Peano. Old programs that a new design replaced are removed. Git history keeps them (before 01b1d046a, under `qwen3_6_moe_launch/deprecated/`). The state, the speed, the faults and the hand-over are in
 [HANDOVER.md](HANDOVER.md); the report of 2026-11-12 to 11-14 is [FINAL_REPORT_2026-11-14.md](FINAL_REPORT_2026-11-14.md).
 
 ## Build and run
 
+Each op has one folder for each I/O variant: `<op>/<tag>/` (tag `bf16` or `mxint8`).
+The package name is `<op>` for tag `bf16` and `<op>_<tag>` for other tags.
+`tools/op_dir.sh NAME` prints the folder of package NAME.
+Each `variant.toml` holds the operand types. [FORMATS.md](FORMATS.md) lists them for all packages.
+`tools/run_all_tests.sh` tests all 26 packages.
+
 ```bash
 # first: the environment of the entry file .github/copilot-instructions.md section 1 (also in HANDOVER.md section 3.1)
-make -C mvm package       # one op: kernels, aiecc (one at a time, 8 threads), mvm/build/pkg/mvm/
-make -C mvm test          # its package, its tests' hosts, the tests on the NPU against the CPU
-make -C mvm test ARGS="--shapes 2048x2048"   # options to every test of the op
+make -C mvm/bf16 package       # one op: kernels, aiecc (one at a time, 8 threads), mvm/bf16/build/pkg/mvm/
+make -C mvm/bf16 test          # its package, its tests' hosts, the tests on the NPU against the CPU
+make -C mvm/bf16 test ARGS="--shapes 2048x2048"   # options to every test of the op
 make                      # every op's package and host (make packages | hosts | <op> | test_<op> | clean)
 ```
 
 Tests default to small sizes; every size is an option (`--L`, `--shapes`, ...).
-`tools/run_all_tests.sh` runs `make -C <op> test` for each op of its list one after another and prints a summary table (HANDOVER.md section 3.3).
+`tools/run_all_tests.sh` runs `make -C <op>/<tag> test` for each package of its list one after another and prints a summary table (HANDOVER.md section 3.3).
 
 ### The model config
 
 Each op has these files:
 
 ```
-<op>/config.toml                 the model numbers of the op (D, HEADS, EPS, ...); the default
-<op>/iron/<program>_design.py    the array (common/placed.py); reads the config, makes all the
+<op>/<tag>/config.toml           the model numbers of the op (D, HEADS, EPS, ...); the default
+<op>/<tag>/iron/<program>_design.py the array (common/placed.py); reads the config, makes all the
                                  other numbers and writes them as a header
-<op>/build/config.toml           the copy of CONFIG that the build used
-<op>/build/gen/<program>_params.hpp  the generated header (read-only, not in git): kernel,
+<op>/<tag>/build/config.toml     the copy of CONFIG that the build used
+<op>/<tag>/build/gen/<program>_params.hpp the generated header (read-only, not in git): kernel,
                                  host and package include/ use it
-<op>/build/pkg/<op>/config.toml  the config of the package
+<op>/<tag>/build/pkg/<pkg>/config.toml the config of the package
 ```
 
 `make package CONFIG=/abs/x.toml OP_BLD=/abs/dir` builds the op for another
@@ -110,12 +117,12 @@ engine DLL is built (XRT headers, `xrt_coreutil.lib` and aiebu under `C:/dev`):
 make                      # every op's tests' hosts (make hosts | packages | clean)
 make test_rms             # one op's tests on the NPU, on the prebuilt programs
 make tests                # every op's tests, one op after another
-make -C mvm test HOST_HEADERS=src   # see below
+make -C mvm/bf16 test HOST_HEADERS=src   # see below
 ```
 
 `make packages` (and an op's `package`) only checks that its programs are in
 the prebuilt package root. The hosts compile against the package's own headers
-(`pkg/<op>/include/`, ahead of `host/` and `kernel/`; the test is compiled from
+(`pkg/<pkg>/include/`, ahead of `host/` and `kernel/`; the test is compiled from
 a copy in `build/src/` so the quoted `#include "<op>_seq.hpp"` does not find
 `host/`'s first): they are the ones the images were built with. When an op's
 sources have moved on since the package was last refreshed and its test no
@@ -123,16 +130,17 @@ longer compiles against them, `HOST_HEADERS=src` builds it against the sources'
 `host/` headers as on Linux (the generated `*_params.hpp` still come from the
 package: the designs are not run on Windows); it still runs the prebuilt images,
 so a failure there may only mean the package is stale (rebuild it on Linux).
-Switching it, `make -C <op> clean` first: make does not see a flag change.
+Switching it, `make -C <op>/<tag> clean` first: make does not see a flag change.
 `libomp140.x86_64.dll` (`-openmp:llvm`) is copied
 next to the tests from VS's `debug_nonredist`.
 
 ## Writing an op
 
-1. **Folder** `NAME/` with `kernel/`, `iron/`, `host/` and a Makefile:
-   `OP := NAME`, `PROGRAMS := NAME [variants]`, `include $(dir $(lastword $(MAKEFILE_LIST)))../makefiles/op.mk`.
-2. **Config** `NAME/config.toml`: the model numbers only.
-3. **Design** `NAME/iron/PROGRAM_design.py` (see `rms_add/iron/rms_add_design.py`):
+1. **Folder** `NAME/TAG/` (`bash ../skel/new_op.sh NAME [TAG]` makes it) with `kernel/`, `iron/`, `host/`,
+   `variant.toml` (op, tag, package, operand types) and a Makefile:
+   `OP := NAME`, `PROGRAMS := NAME [variants]`, `include $(dir $(lastword $(MAKEFILE_LIST)))../../makefiles/op.mk`.
+2. **Config** `NAME/TAG/config.toml`: the model numbers only.
+3. **Design** `NAME/TAG/iron/PROGRAM_design.py` (see `rms_add/bf16/iron/rms_add_design.py`):
    it reads the config, makes all the other numbers (`placed.Numbers`) and
    declares the tiles, buffers, locks, cores, BD chains (`placed.Bd`,
    `Chain`, `dma_chains`) and flows. The mem tile layout, the flows and
@@ -146,7 +154,7 @@ next to the tests from VS's `debug_nonredist`.
    extern "C" name is not the namespace name. Do not use signed `%`. Keep
    one live accumulator in a loop (Peano can miscompile more). Program
    memory is split in two banks: **a core's program must fit in 16 KiB**.
-5. **Sequence and metadata** `NAME/host/NAME_seq.hpp` (it includes the params
+5. **Sequence and metadata** `NAME/TAG/host/NAME_seq.hpp` (it includes the params
    header and uses its names; one sequence function): `namespace NAME { void
    sequence(npu_utils::npu_sequence &, shape..., Bind in..., Bind out...) }`, and
    per op its metadata class `struct metadata : npu_utils::npu_metadata` (the
@@ -156,7 +164,7 @@ next to the tests from VS's `debug_nonredist`.
    Shim BD rules: MM2S 0/1 and S2MM 0 take BDs 0..15, MM2S 2/3 and S2MM 1 take
    16..31; only shim MM2S 0..3 and S2MM 0..1 route; D0..D2 sizes are 12 bits;
    wait (`npu_dma_wait`) on the outputs at the end, so the next op reads DDR.
-6. **Test** `NAME/host/test_NAME.cpp`: an `npu_utils::npu_app_manager` on
+6. **Test** `NAME/TAG/host/test_NAME.cpp`: an `npu_utils::npu_app_manager` on
    `--package` (the package root), one `create_app(std::make_unique<NAME::metadata>(...))`
    per shape, runlists of calls, `build()`, check against the CPU reference
    (`include/cpu_ref.hpp`), time a runlist of repeated calls (us/call). Small

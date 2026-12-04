@@ -83,20 +83,28 @@ PROGRAMS = {"mm_k": dict(glu=0), "mm_glu_k": dict(glu=1)}
 KERNEL_OBJ = {"mm_k": "mm.o", "mm_glu_k": "mm_glu.o"}
 NAMESPACES = {"mm_k": "mm_k_img", "mm_glu_k": "mm_glu_k_img"}
 
-ROWS = 4                 # cores of a column (all work)
+ROWS = 4                 # cores of a column (each core owns 64 rows -> 256 rows a block)
 COLS = 3
+GROUP = 4                # panels of a y group (even -> no dummy group repeat)
+SEG_ROWS = ROWS * L_TILE # 256 rows per block
+TOKENS = 1 + ROWS        # 1 W broadcast + 4 core x streams
+TURNS_MAX = 6            # lcm(3, P) for P in 1..3 is at most 6; streamed mode P>=4 uses 2
 RTP_ACT_BITS = 4         # the RTP word of kernel/mm.cc: groups << 12 | tiles << 4 | act
 RTP_TILES_BITS = 8
 assert RTP_ACT_BITS >= ACT_BITS
 CORE_PORT_X, CORE_PORT_W, CT_MM2S_Y = 0, 1, 0
 LOCK_Y_PROD, LOCK_Y_CONS, LOCK_GU, LOCK_GO = 0, 1, 2, 3
 HEAD_WORDS = L_TILE * K_INNER // 2  # the head block at the start of wb: 64 rows of (1, 0 x 31) bf16
-SLOT_WORDS = L_TILE * K_INNER // 2  # int32 of a step of an x slot (= STEP_WORDS)
-S_REF = MIN_STEPS + 4    # the steps of a part in the static BDs (the host writes the real ones)
+SLOT_WORDS = L_TILE * K_INNER // 2  # int32 of a step of a 64-row core slice (= STEP_WORDS)
+S_REF = MIN_STEPS + 6    # static reference steps (11 -> st[t] = 11..6 >= MIN_STEPS)
 
-# Mem tile channels
+# Mem tile channels: MM2S (0, 2, 5, 7) put each core on its own East/West inter-MEM read port; MM2S 3 broadcasts W; MM2S 4 drains y.
 MT_S2MM_X, MT_S2MM_WA, MT_S2MM_WB, MT_S2MM_Y0 = 0, 1, 7, 2
-MT_MM2S_W0, MT_MM2S_Y, MT_MM2S_X = 0, 4, 5
+MT_MM2S_X = (0, 2, 5, 7)
+MT_MM2S_W, MT_MM2S_Y = 3, 4
+WFREE_ID0, WREADY_ID0 = 0, 3
+YFREE_ID0, YFULL_ID0 = 6, 8
+XFREE_ID0, XREADY_ID0 = 10, 12
 
 
 def make_numbers(program, config):
@@ -105,50 +113,61 @@ def make_numbers(program, config):
     n.load_config(config, CONFIG, RENAMED)  # the keys of mm/config.toml (mm_k uses none of the K / L limits)
     n_out = N_TILE // 2 if glu else N_TILE
     T = L_TILE * n_out // 2
-    s_max = (MT_BYTES // 4 - 8 * T) // (10 * STEP_WORDS)
-    assert s_max >= S_REF
+    x_at_common = 2 * GROUP * ROWS * (L_TILE * N_TILE // 2)  # 65536 words: identical across plain and GLU so parts() agrees
+    s_dist_max = (MT_BYTES // 4 - x_at_common) // ((ROWS + 3) * STEP_WORDS)      # P <= 3: 1 256-row x part + 3 W buffers (100 steps -> K <= 9504)
+    s_stream_max = (MT_BYTES // 4 - x_at_common) // ((2 * ROWS + 2) * STEP_WORDS) # P >= 4: 2 256-row x slots + 2 W slots (70 steps -> any K)
+    assert s_dist_max >= S_REF and s_stream_max >= S_REF
     n.add("PROGRAM", program, "The name of this image in the package.")
     n.add("GLU", glu, "1: a panel is 32 gate rows over 32 up rows; y = act(gate) up, 32 columns a panel.")
     n.add("N_OUT", n_out, "y columns of a panel.")
     n.add("Y_TILE_WORDS", T, "int32 of a y tile (64 rows x N_OUT bf16).")
     n.add("ROWS", ROWS, "Cores of a column.")
     n.add("COLS", COLS, "Columns of the design.")
+    n.add("GROUP", GROUP, "Panels of a y group.")
+    n.add("SEG_ROWS", SEG_ROWS, "Rows of a segment (ROWS x 64 = 256).")
+    n.add("TOKENS", TOKENS, "Acquire/release count of W buffers in distributed-x mode (1 + ROWS).")
     n.add("K_INNER", K_INNER, "k of an MMAC step.")
     n.add("N_TILE", N_TILE, "Rows of W in a panel.")
-    n.add("L_TILE", L_TILE, "Rows of a block (a tile).")
-    n.add("STEP_WORDS", STEP_WORDS, "int32 of a W step ([64 n][32 k] bf16) and of an x step (64 rows x 32 k).")
+    n.add("L_TILE", L_TILE, "Rows of a core tile.")
+    n.add("STEP_WORDS", STEP_WORDS, "int32 of a W step ([64 n][32 k] bf16) and of a 64-row x step.")
     n.add("MIN_STEPS", MIN_STEPS, "The asm leaf needs at least 5 MMAC steps a tile (P S).")
-    n.add("S_MAX", s_max, "The most steps of a part: 2 x slots and 8 W slots of S x STEP_WORDS after the 2 y buffers.")
+    n.add("S_MAX", s_dist_max, "The most steps of a part in distributed 3-MemTile mode (P <= 3).")
+    n.add("S_DIST_MAX", s_dist_max, "Steps cap per part when P <= 3 (distributed across MemTiles 0..P-1).")
+    n.add("S_STREAM_MAX", s_stream_max, "Steps cap per part when P >= 4 (2 local 256-row x slots + 2 W slots).")
     n.add("HEAD_WORDS", HEAD_WORDS, "int32 of the head block at the start of wb (64 rows of (1, 0 x 31) bf16).")
-    n.add("X_AT", 8 * T, "int32 offset of x slot 0 in the mem tile (after the 2 y buffers of 4 tiles).")
+    n.add("X_AT", 2 * GROUP * ROWS * T, "int32 offset of x in the mem tile (after the 2 y group buffers).")
     n.add("MT_BYTES", MT_BYTES, "Bytes of the data memory of a mem tile.")
     n.add("SHIM_MM2S_X", 0, "Shim MM2S channel of x and the head.")
-    n.add("SHIM_MM2S_WA", 1, "Shim MM2S channel of W for cores 0, 1.")
-    n.add("SHIM_MM2S_WB", 2, "Shim MM2S channel of W for cores 2, 3 (BDs 16..31).")
-    n.add("SHIM_S2MM_OUT", 0, "Shim S2MM channel of y.")
-    n.add("SHIM_BD_X", 0, "Shim BDs of x: SHIM_BD_X + run % 2.")
+    n.add("SHIM_MM2S_WA", 1, "Shim MM2S channel of even W pieces.")
+    n.add("SHIM_MM2S_WB", 2, "Shim MM2S channel of odd W pieces (BDs 16..31).")
+    n.add("SHIM_S2MM_OUT", 1, "Shim S2MM channel of y (AXI interface 1, BDs 16..31).")
+    n.add("SHIM_BD_X", 0, "Shim BDs of x: SHIM_BD_X + slot % 2.")
     n.add("SHIM_BD_HEAD", 2, "Shim BD of the head.")
     n.add("SHIM_BD_WA", 3, "Shim BDs of W A: + slot.")
     n.add("SHIM_BD_WB", 16, "Shim BDs of W B: + slot.")
-    n.add("SHIM_BD_OUT", 6, "Shim BDs of y: + slot.")
-    n.add("SLOTS", 3, "Units in flight in a column.")
+    n.add("SHIM_BD_OUT", 20, "Shim BDs of y on S2MM 1: + slot (BDs 20..22).")
+    n.add("SLOTS", 3, "Groups in flight in a column.")
     n.add("MT_S2MM_X", MT_S2MM_X, "Mem tile S2MM of x: BDs H0, H1, X0, X1.")
-    n.add("MT_S2MM_WA", MT_S2MM_WA, "Mem tile S2MM of W A: BDs r0 s0, r1 s0, r0 s1, r1 s1.")
-    n.add("MT_S2MM_WB", MT_S2MM_WB, "Mem tile S2MM of W B (cores 2, 3).")
+    n.add("MT_S2MM_WA", MT_S2MM_WA, "Mem tile S2MM of W A.")
+    n.add("MT_S2MM_WB", MT_S2MM_WB, "Mem tile S2MM of W B.")
     n.add("MT_S2MM_Y0", MT_S2MM_Y0, "Mem tile S2MM of y from core 0 (core r: + r).")
-    n.add("MT_MM2S_W0", MT_MM2S_W0, "Mem tile MM2S of W to core 0 (core r: + r).")
+    n.add("MT_MM2S_X", MT_MM2S_X, "Mem tile MM2S channels of x to cores 0..3 (1 per inter-MEM port).")
+    n.add("MT_MM2S_W", MT_MM2S_W, "Mem tile MM2S broadcast of W to cores 0..3.")
     n.add("MT_MM2S_Y", MT_MM2S_Y, "Mem tile MM2S of y out.")
-    n.add("MT_MM2S_X", MT_MM2S_X, "Mem tile MM2S of the x broadcast.")
+    n.add("WFREE_ID0", WFREE_ID0, "First local mem tile lock id of W free (3 locks).")
+    n.add("WREADY_ID0", WREADY_ID0, "First local mem tile lock id of W ready (3 locks).")
+    n.add("XFREE_ID0", XFREE_ID0, "First local mem tile lock id of x free (2 locks, P >= 4).")
+    n.add("XREADY_ID0", XREADY_ID0, "First local mem tile lock id of x ready (2 locks, P >= 4).")
     n.add("RTP_BUF_NAME", "mmk_rtp", "The RTP buffer (2 int32) of core (c, r): <name>_<c>_<r>.")
     n.add("GO_LOCK_NAME", "mmk_go", "The lock go of core (c, r): <name>_<c>_<r>.")
     n.add("RTP_IDX_PARAMS", 0, "RTP word: groups << (RTP_ACT_BITS + RTP_TILES_BITS) | tiles << RTP_ACT_BITS | act.")
     n.add("RTP_IDX_STEPS", 1, "RTP word: the MMAC steps of a tile (P S).")
     n.add("RTP_ACT_BITS", RTP_ACT_BITS, "Bits of act in the RTP word.")
     n.add("RTP_TILES_BITS", RTP_TILES_BITS, "Bits of the tiles of a group in the RTP word.")
-    n.add("XFREE_NAME", "mmk_xfree", "Mem tile lock: x slot s free, <name>_<c>_<s> (start 1).")
-    n.add("XREADY_NAME", "mmk_xready", "Mem tile lock: x slot s ready, <name>_<c>_<s> (start 0).")
-    n.add("WFREE_NAME", "mmk_wfree", "Mem tile lock: W slot (r, s) free, <name>_<c>_<2 r + s> (start 1).")
-    n.add("WREADY_NAME", "mmk_wready", "Mem tile lock: W slot (r, s) ready, <name>_<c>_<2 r + s> (start 0).")
+    n.add("XFREE_NAME", "mmk_xfree", "Mem tile lock: x slot s free, <name>_<c>_<s>.")
+    n.add("XREADY_NAME", "mmk_xready", "Mem tile lock: x slot s ready, <name>_<c>_<s>.")
+    n.add("WFREE_NAME", "mmk_wfree", "Mem tile lock: W buffer j free, <name>_<c>_<j>.")
+    n.add("WREADY_NAME", "mmk_wready", "Mem tile lock: W buffer j ready, <name>_<c>_<j>.")
     n.add("YFREE_NAME", "mmk_yfree", "Mem tile lock: y buffer j free, <name>_<c>_<j> (start 4).")
     n.add("YFULL_NAME", "mmk_yfull", "Mem tile lock: y buffer j full, <name>_<c>_<j> (start 0).")
     add_act_codes(n, "RTP activation", none_note=" (GLU: h = gate up)", silu_note=". Only the GLU image computes it")
@@ -166,11 +185,11 @@ def design(n, program):
     arena_ty = vector(MT_BYTES // 4, np.int32)
     S = S_REF
     pitch = 16 * S
-    xs_words = S * SLOT_WORDS
-    x_at = [n.X_AT + s * xs_words for s in range(2)]
-    w_at = [[n.X_AT + 2 * xs_words + (2 * r + s) * xs_words for s in range(2)] for r in range(ROWS)]
-    y_at = [j * 4 * T for j in range(2)]
-    c_half = (S - 1) * 16  # C / 2 of the reference call (with a bias)
+    x_blk_words = ROWS * S * SLOT_WORDS
+    x_at = [n.X_AT + s * x_blk_words for s in range(2)]
+    w_at = [n.X_AT + 2 * x_blk_words + j * S * STEP_WORDS for j in range(3)]
+    y_at = [j * GROUP * ROWS * T for j in range(2)]
+    c_half = (S - 1) * 16
 
     def core_tile(ct, c, r, call):
         tag = f"{c}_{r}"
@@ -198,34 +217,37 @@ def design(n, program):
 
     def mem_tile(mt, c):
         arena = buffer(mt, arena_ty, name=f"mmk_mt_{c}")
-        x_free = [lock(mt, init=1, sym_name=f"{n.XFREE_NAME}_{c}_{s}") for s in range(2)]
-        x_ready = [lock(mt, init=0, sym_name=f"{n.XREADY_NAME}_{c}_{s}") for s in range(2)]
-        w_free = [lock(mt, init=1, sym_name=f"{n.WFREE_NAME}_{c}_{i}") for i in range(2 * ROWS)]
-        w_ready = [lock(mt, init=0, sym_name=f"{n.WREADY_NAME}_{c}_{i}") for i in range(2 * ROWS)]
-        y_free = [lock(mt, init=ROWS, sym_name=f"{n.YFREE_NAME}_{c}_{j}") for j in range(2)]
-        y_full = [lock(mt, init=0, sym_name=f"{n.YFULL_NAME}_{c}_{j}") for j in range(2)]
-        # x in: the head of each slot (no lock, bias only), then the parts in turn into the 2 slots
+        w_free = [lock(mt, lock_id=WFREE_ID0 + j, init=TOKENS, sym_name=f"{n.WFREE_NAME}_{c}_{j}") for j in range(3)]
+        w_ready = [lock(mt, lock_id=WREADY_ID0 + j, init=0, sym_name=f"{n.WREADY_NAME}_{c}_{j}") for j in range(3)]
+        y_free = [lock(mt, lock_id=YFREE_ID0 + j, init=ROWS, sym_name=f"{n.YFREE_NAME}_{c}_{j}") for j in range(2)]
+        y_full = [lock(mt, lock_id=YFULL_ID0 + j, init=0, sym_name=f"{n.YFULL_NAME}_{c}_{j}") for j in range(2)]
+        x_free = [lock(mt, lock_id=XFREE_ID0 + s, init=ROWS, sym_name=f"{n.XFREE_NAME}_{c}_{s}") for s in range(2)]
+        x_ready = [lock(mt, lock_id=XREADY_ID0 + s, init=0, sym_name=f"{n.XREADY_NAME}_{c}_{s}") for s in range(2)]
+        # x in: [H0, H1, X0, X1] (the host rewires Next_BD and locks for distributed P<=3 vs streamed P>=4).
         chains = [Chain(DMAChannelDir.S2MM, MT_S2MM_X, [
-            Bd(arena, None, None, offset=x_at[s], length=L_TILE * 16, sizes=(L_TILE, 16), strides=(pitch, 1)) for s in range(2)] + [
-            Bd(arena, x_free[s], x_ready[s], offset=x_at[s] + 16, length=L_TILE * c_half, sizes=(L_TILE, c_half), strides=(pitch, 1))
-            for s in range(2)], loop_from=2)]
-        chains.append(Chain(DMAChannelDir.MM2S, MT_MM2S_X, [
-            Bd(arena, x_ready[s], x_free[s], offset=x_at[s], length=S * SLOT_WORDS, sizes=(S, L_TILE, 16), strides=(16, pitch, 1))
-            for s in range(2)]))
-        # W in: channel A for cores 0, 1, B for 2, 3: [r0 s0, r1 s0, r0 s1, r1 s1]
-        for side, ch in enumerate((MT_S2MM_WA, MT_S2MM_WB)):
-            ring = [(2 * side + i % 2, i // 2) for i in range(4)]
-            chains.append(Chain(DMAChannelDir.S2MM, ch, [
-                Bd(arena, w_free[2 * r + s], w_ready[2 * r + s], offset=w_at[r][s], length=S * STEP_WORDS) for r, s in ring]))
+            Bd(arena, None, None, offset=x_at[s], length=SEG_ROWS * 16, sizes=(SEG_ROWS, 16), strides=(pitch, 1)) for s in range(2)] + [
+            Bd(arena, x_free[s], x_ready[s], acquire_count=ROWS, release_count=ROWS, offset=x_at[s] + 16, length=SEG_ROWS * c_half,
+               sizes=(SEG_ROWS, c_half), strides=(pitch, 1)) for s in range(2)], loop_from=2)]
+        # W in: 3-BD rings on WA (0, 2, 1) and WB (1, 0, 2); in P>=4 mode the host sets BD 0 to a 1-BD self-ring.
+        chains += [Chain(DMAChannelDir.S2MM, ch, [
+            Bd(arena, w_free[j], w_ready[j], offset=w_at[j] + i, length=(S - i) * STEP_WORDS, acquire_count=TOKENS, release_count=TOKENS)
+            for i, j in enumerate([(2 * k + side) % 3 for k in range(3)])]) for side, ch in enumerate((MT_S2MM_WA, MT_S2MM_WB))]
+        # x out (per core on its own inter-MEM port) and W broadcast: 6 distinct BDs so aiecc never merges two BDs.
+        st = [S - t for t in range(TURNS_MAX)]
         for r in range(ROWS):
-            chains.append(Chain(DMAChannelDir.MM2S, MT_MM2S_W0 + r, [
-                Bd(arena, w_ready[2 * r + s], w_free[2 * r + s], offset=w_at[r][s], length=S * STEP_WORDS) for s in range(2)]))
+            chains.append(Chain(DMAChannelDir.MM2S, MT_MM2S_X[r], [
+                Bd(arena, w_ready[t % 3], w_free[t % 3], offset=x_at[0] + t + r * L_TILE * pitch, length=st[t] * SLOT_WORDS,
+                   sizes=(st[t], L_TILE, 16), strides=(16, pitch, 1)) for t in range(TURNS_MAX)]))
+        chains.append(Chain(DMAChannelDir.MM2S, MT_MM2S_W, [
+            Bd(arena, w_ready[t % 3], w_free[t % 3], offset=w_at[t % 3] + t, length=st[t] * STEP_WORDS) for t in range(TURNS_MAX)]))
+        # y in from core r: GROUP tiles of T words -> [GROUP][ROWS][T]; y out: [SEG_ROWS][GROUP][half] row-coalesced.
         for r in range(ROWS):
             chains.append(Chain(DMAChannelDir.S2MM, MT_S2MM_Y0 + r, [
-                Bd(arena, y_free[j], y_full[j], offset=y_at[j] + r * T, length=T) for j in range(2)]))
+                Bd(arena, y_free[j], y_full[j], offset=y_at[j] + r * T, length=GROUP * T, sizes=(GROUP, T), strides=(ROWS * T, 1))
+                for j in range(2)]))
         chains.append(Chain(DMAChannelDir.MM2S, MT_MM2S_Y, [
-            Bd(arena, y_full[j], y_free[j], acquire_count=ROWS, release_count=ROWS, offset=y_at[j], length=L_TILE * ROWS * half,
-               sizes=(L_TILE, ROWS, half), strides=(half, T, 1)) for j in range(2)]))
+            Bd(arena, y_full[j], y_free[j], acquire_count=ROWS, release_count=ROWS, offset=y_at[j], length=SEG_ROWS * GROUP * half,
+               sizes=(SEG_ROWS, GROUP, half), strides=(half, ROWS * T, 1)) for j in range(2)]))
 
         @memtile_dma(mt)
         def _(block):
@@ -259,8 +281,8 @@ def design(n, program):
             dma_flow(shims[c], n.SHIM_MM2S_WA, mems[c], MT_S2MM_WA)
             dma_flow(shims[c], n.SHIM_MM2S_WB, mems[c], MT_S2MM_WB)
             for r in range(ROWS):
-                flow(mems[c], WireBundle.DMA, MT_MM2S_X, cores[c][r], WireBundle.Core, CORE_PORT_X)
-                flow(mems[c], WireBundle.DMA, MT_MM2S_W0 + r, cores[c][r], WireBundle.Core, CORE_PORT_W)
+                flow(mems[c], WireBundle.DMA, MT_MM2S_X[r], cores[c][r], WireBundle.Core, CORE_PORT_X)
+                flow(mems[c], WireBundle.DMA, MT_MM2S_W, cores[c][r], WireBundle.Core, CORE_PORT_W)
                 dma_flow(cores[c][r], CT_MM2S_Y, mems[c], MT_S2MM_Y0 + r)
             dma_flow(mems[c], MT_MM2S_Y, shims[c], n.SHIM_S2MM_OUT)
 

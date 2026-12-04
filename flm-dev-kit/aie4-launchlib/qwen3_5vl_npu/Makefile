@@ -210,7 +210,7 @@ copy:
 	@test -f $(AIE_SETUP) || { echo "copy: no AIE toolchain at AIE_SETUP=$(AIE_SETUP)"; exit 1; }
 	bash -c 'source $(AIE_SETUP) >/dev/null && export MAKEFLAGS= && \
 		for set in $(CONFIG_SETS); do for config in config/$$set/*.toml; do op=$$(basename $$config .toml); \
-			make -C $(KERNEL_ROOT)/$$op cached_package CONFIG=$(abspath config)/$$set/$$op.toml OP_BLD=$(OPS_BUILD)/$$set/$$op || exit 1; \
+			d=$$($(KERNEL_ROOT)/tools/op_dir.sh $$op) || exit 1; make -C $(KERNEL_ROOT)/$$d cached_package PKG=$$op CONFIG=$(abspath config)/$$set/$$op.toml OP_BLD=$(OPS_BUILD)/$$set/$$op || exit 1; \
 		done; done'
 	for set in $(CONFIG_SETS); do rm -rf pkg/$$set && mkdir -p pkg/$$set && \
 		for config in config/$$set/*.toml; do op=$$(basename $$config .toml); \

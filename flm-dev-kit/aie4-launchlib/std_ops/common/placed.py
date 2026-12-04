@@ -9,26 +9,10 @@
 Placed (raw) style, as aie4-launchlib/pm_runtime_load_singletile: explicit
 buffers, locks, DMA BD chains and flows. aiecc gives the lock ids.
 
-  Numbers     the numbers of a design. The model numbers come from a config
-              file (TOML). The design adds its own numbers. Numbers writes
-              all of them to <op>_params.hpp (read-only).
-  Bd, Chain   the BDs of one DMA channel
-  dma_chains  the body of @mem or @memtile_dma
-
-The tiles, the mem tile layout, the array flows and the command line are
-in each design: they are different for each op.
-
-The config file
----------------
-A config file has the model numbers of one op, for example:
-
-    # Hidden size: bf16 in a row.
-    D = 2048
-
-The op folder has the default config (<op>/config.toml). An engine can give
-its own config (make CONFIG=PATH). The design reads the config. The config
-must have each key of the design's schema and no other key. The design
-checks the values (assert).
+  Numbers             model/design/io constants -> <program>_params.hpp
+  Bd, Chain           the BDs of one DMA channel
+  dma_chains          the body of @mem or @memtile_dma
+  setup_array_routes  single-uC Control32 token routes + 3-col launch_routes
 """
 
 import os
@@ -47,8 +31,13 @@ from aie.dialects.aie import (
     dma_start,
     flow,
     next_bd,
+    packetflow,
+    tile,
     use_lock,
 )
+from aie.ir import AttrBuilder
+
+from formats import FORMAT_SPEC
 
 
 # ------------------------------------------------------------ the numbers
@@ -62,15 +51,20 @@ class Number:
 
 
 class Numbers:
-    """The numbers of a design, in namespace `namespace` of the header.
+    """The numbers of a design, in namespace `namespace` of the header."""
 
-    numbers.add("D", 2048, "doc") records a number and returns it. After
-    that, numbers.D is the value."""
+    RESERVED_TABLES = {"instance", "io", "params"}
 
     def __init__(self, namespace, source):
-        self._namespace = namespace
-        self._source = source  # the design file, for the header comment
+        ns_override = os.environ.get("STD_OPS_NS", "").strip()
+        self._namespace = ns_override if ns_override else namespace
+        self._default_namespace = namespace
+        self._source = source
         self._items: list[Number] = []
+        self.io: dict[str, str] = {}
+        pkg = os.environ.get("STD_OPS_PKG", "").strip()
+        if pkg:
+            self.add("PKG_NAME", pkg, "Package instance name under the images/ root.")
 
     def add(self, name, value, doc):
         if any(n.name == name for n in self._items):
@@ -84,20 +78,24 @@ class Numbers:
                 return n.value
         raise AttributeError(name)
 
-    def load_config(self, path, schema, renamed=None):
+    def load_config(self, path, schema, renamed=None, optional=None):
         """Read the config file at `path` (TOML) and add its numbers.
 
-        schema: {key: (type, doc)}. The file must have each key and no other
-        key. Each value must be of the type (a float key also takes an int).
-        renamed: {old key: new key}. An old key in the file stops with the
-        message "<old> is now <new>"."""
+        Ignores optional `[instance]` and `[io]` metadata tables so one instance
+        config file can specify op/design/io alongside model size parameters.
+        `optional`: {key: (type, default_val, doc)} for backward-compatible keys."""
         with open(path, "rb") as f:
-            config = tomllib.load(f)
+            raw = tomllib.load(f)
+        config = {k: v for k, v in raw.items() if not (k in self.RESERVED_TABLES and isinstance(v, dict))}
+        if isinstance(raw.get("params"), dict):
+            config.update(raw["params"])
         old = sorted(k for k in (renamed or {}) if k in config)
         if old:
             sys.exit(f"{path}: " + ", ".join(f"{k} is now {renamed[k]}" for k in old) + " (rename the key in the config)")
-        missing = sorted(schema.keys() - config.keys())
-        unknown = sorted(config.keys() - schema.keys())
+        opt = optional or {}
+        allowed = set(schema.keys()) | set(opt.keys())
+        missing = sorted(set(schema.keys()) - set(config.keys()))
+        unknown = sorted(set(config.keys()) - allowed)
         if missing or unknown:
             sys.exit(f"{path}: missing keys {missing}, unknown keys {unknown}")
         for key, (kind, doc) in schema.items():
@@ -107,6 +105,35 @@ class Numbers:
             if type(value) is not kind:
                 sys.exit(f"{path}: {key} = {value!r} is not {kind.__name__}")
             self.add(key, value, doc)
+        for key, (kind, default, doc) in opt.items():
+            value = config.get(key, default)
+            if kind is float and isinstance(value, int) and not isinstance(value, bool):
+                value = float(value)
+            if type(value) is not kind:
+                sys.exit(f"{path}: {key} = {value!r} is not {kind.__name__}")
+            self.add(key, value, doc)
+
+    def load_io(self, path, defaults: dict[str, str]):
+        """Load port formats from `[io]` in `path` merged over `defaults`, and emit `FMT_<PORT>` constants."""
+        with open(path, "rb") as f:
+            raw = tomllib.load(f)
+        cfg_io = raw.get("io", {})
+        if not isinstance(cfg_io, dict):
+            sys.exit(f"{path}: [io] must be a table")
+        unknown = sorted(set(cfg_io.keys()) - set(defaults.keys()))
+        if unknown:
+            sys.exit(f"{path}: unknown [io] ports {unknown}, allowed {sorted(defaults.keys())}")
+        for port, def_fmt in defaults.items():
+            fmt = cfg_io.get(port, def_fmt)
+            if fmt not in FORMAT_SPEC:
+                sys.exit(f"{path}: [io].{port} = {fmt!r} is not in common/formats.py")
+            self.io[port] = fmt
+            code, bvals, bbytes, _, _ = FORMAT_SPEC[fmt]
+            p = port.upper()
+            self.add(f"FMT_{p}", code, f"Format code of port {port} ({fmt}).")
+            self.add(f"{p}_BLOCK_VALS", bvals, f"Values per block of port {port} ({fmt}).")
+            self.add(f"{p}_BLOCK_BYTES", bbytes, f"Bytes per block of port {port} ({fmt}).")
+        return self.io
 
     def header(self, path):
         """The text of the header: each number as a constant."""
@@ -133,7 +160,7 @@ class Numbers:
         with open(tmp, "w") as f:
             f.write(self.header(path))
         os.chmod(tmp, 0o444)
-        os.replace(tmp, path)  # the directory must be writable, not the old file
+        os.replace(tmp, path)
 
 
 def _cxx_constant(n):
@@ -149,8 +176,6 @@ def _cxx_constant(n):
 
 
 def core_name(prefix, c, k):
-    """The symbol of a buffer or lock of core (c, k). The host makes the same
-    name from the prefix in the params header."""
     return f"{prefix}_{c}_{k}"
 
 
@@ -158,7 +183,7 @@ def vector(n, dtype):
     return np.ndarray[(n,), np.dtype[dtype]]
 
 
-# ------------------------------------------------------------ DMA helpers
+# ------------------------------------------------------------ DMA & Route helpers
 def acquire(lk, n=1):
     use_lock(lk, LockAction.AcquireGreaterEqual, value=n)
 
@@ -169,12 +194,6 @@ def release(lk, n=1):
 
 @dataclass(frozen=True)
 class Bd:
-    """One BD: acquire `acq` by `acquire_count`, move `length` elements of
-    `buf` from element `offset` (None: all of `buf`), then release `rel` by
-    `release_count`. `sizes` and `strides` (elements, outer first) give an
-    access pattern; None: linear. A BD has the two locks or no lock: `acq`
-    and `rel` None."""
-
     buf: object
     acq: object
     rel: object
@@ -184,18 +203,12 @@ class Bd:
     acquire_count: int = 1
     sizes: tuple[int, ...] | None = None
     strides: tuple[int, ...] | None = None
-    packet: tuple[int, int] | None = None  # (type, id): send as packets of that id (MM2S)
-    # (size, stride, current): use k of the BD adds ((current + k) % size) * stride elements to its
-    # address (AIE4 spec 3.5.1.1): one BD runs a ring of `size` slots of `buf`
+    packet: tuple[int, int] | None = None
     iteration: tuple[int, int, int] | None = None
 
 
 @dataclass(frozen=True)
 class Chain:
-    """The BDs of one DMA channel. They run in order. After the last BD, the
-    channel goes back to BD `loop_from`: 0 makes a ring of all BDs; 1 runs
-    the first BD one time, then makes a ring of the others."""
-
     direction: DMAChannelDir
     channel: int
     bds: list[Bd] = field(default_factory=list)
@@ -204,9 +217,9 @@ class Chain:
 
 def dma_chains(block, chains):
     """Write all DMA channels of one tile (the body of @mem or @memtile_dma)."""
-    at = 0  # the block of the dma_start of this chain
+    at = 0
     for chain in chains:
-        first, end = at + 1, at + 1 + len(chain.bds)  # BD blocks; `end`: start of the next chain
+        first, end = at + 1, at + 1 + len(chain.bds)
         if at == 0:
             dma_start(chain.direction, chain.channel, dest=block[first], chain=block[end])
         else:
@@ -238,3 +251,31 @@ def dma_chains(block, chains):
 
 def dma_flow(src, src_channel, dst, dst_channel):
     flow(src, WireBundle.DMA, src_channel, dst, WireBundle.DMA, dst_channel)
+
+
+def setup_array_routes(shims, mems, cores, trace_size=0, route_cols=3, first_row=2, n_cores=4):
+    """Set single-uC Control32 token routes to column 0 and add 3-column launch_routes.
+
+    If `len(shims) < route_cols` and `not trace_size`, instantiates spare columns
+    `len(shims) .. route_cols - 1` so `PacketsStrategy` can preload a 3-column
+    next program's PM on this app's routes."""
+    from launch_routes import launch_routes
+
+    all_shims = list(shims)
+    all_mems = list(mems)
+    all_cores = list(cores)
+    if not trace_size and len(all_shims) < route_cols:
+        for c in range(len(all_shims), route_cols):
+            all_shims.append(tile(c, 0))
+            all_mems.append(tile(c, 1))
+            all_cores.append([tile(c, first_row + k) for k in range(n_cores)])
+
+    for c, sh in enumerate(all_shims):
+        sh.attributes["controller_id"] = AttrBuilder.get("PacketInfoAttr")([0, c])
+    for c, sh in enumerate(all_shims):
+        for channel in (0, 1):
+            packetflow(c, sh, WireBundle.Control32, channel,
+                       [{"dest": all_shims[0], "port": WireBundle.Controller32, "channel": 0}])
+    if not trace_size:
+        for c in range(len(all_shims)):
+            launch_routes(all_shims[c], all_mems[c], all_cores[c], c)

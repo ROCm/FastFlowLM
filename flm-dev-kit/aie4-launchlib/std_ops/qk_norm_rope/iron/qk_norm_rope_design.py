@@ -139,8 +139,8 @@ def make_numbers(config):
     # Array
     # 3 columns: the launch library loads the next program (attn_prefill: 3 columns) on the packet routes of this one.
     n.add("COLS", 3, "Columns of the design.")
-    # With one uC, a 3rd column was slower at each L (L 4095: 830 -> 866 us; L 64: 25.7 -> 27.1 us; 2026-11-18)
-    n.add("RUN_COLS", 2, "Columns that a launch of more than ONE_COL_ROWS rows uses (host/qk_norm_rope_seq.hpp).")
+    # With SHIM_S2MM_Q split onto AXI interface 1, 3 columns saturate DDR above TWO_COL_ROWS.
+    n.add("RUN_COLS", 3, "Columns that a launch of more than TWO_COL_ROWS rows uses (host/qk_norm_rope_seq.hpp).")
     n.add("CORES", 4, "Cores in a column.")
     n.add("Q_CORES", 3, "Cores of a column that do q rows: 0 .. Q_CORES - 1.")
     n.add("K_CORE", 3, "The core of a column that does the k and v rows.")
@@ -189,6 +189,7 @@ def make_numbers(config):
           "This is a BD field, not a limit on L: the host sequence runs a longer call in passes.")
     # L 16: 17.5 us on 1 column, 19.3 on 2; L 24: 19.3 / 20.1; L 32: 21.5 / 21.4 (2026-11-18, single uC)
     n.add("ONE_COL_ROWS", 24, "A launch of up to this many rows runs on column 0 only (host/qk_norm_rope_seq.hpp).")
+    n.add("TWO_COL_ROWS", 64, "A launch of ONE_COL_ROWS + 1 .. TWO_COL_ROWS rows runs on 2 columns.")
     # BDW buffer of a k core (int32): the pos-dependent BD words 0, 1 of its column
     n.add("BDW_IDX_ROPE", 0, "Index in the BDW words: the rope rows.")
     n.add("BDW_IDX_OUT", 2, "Index in the BDW words: output i (K heads, then V heads) at BDW_IDX_OUT + 2 i.")
@@ -200,26 +201,27 @@ def make_numbers(config):
     n.add("PP_IDX_ROPE", 1, "Index in the ping-pong buffer: the slot of the next rope row.")
     n.add("PP_IDX_PHASE", 2, "Index in the ping-pong buffer (q core): rows of the column so far, mod Q_CORES.")
     n.add("PP_LEN", 3, "int32 in the ping-pong buffer of a core.")
-    # Shim DMA channels
-    n.add("SHIM_MM2S_Q", 0, "Shim MM2S channel of the q rows.")
-    n.add("SHIM_MM2S_Q_AUX", 1, "Shim MM2S channel of q_norm and the q rope rows.")
-    n.add("SHIM_MM2S_K", 2, "Shim MM2S channel of the k rows and the v rows.")
-    n.add("SHIM_MM2S_K_AUX", 3, "Shim MM2S channel of the pos param, k_norm and the k rope rows.")
-    n.add("SHIM_S2MM_Q", 0, "Shim S2MM channel of the q output.")
-    n.add("SHIM_S2MM_KV", 1, "Shim S2MM channel of the K and V cache rows.")
-    # Shim BD ids. BDs 0..15 report on Control32 channel 0, BDs 16..31 on channel 1: MM2S 0, 1 and S2MM 0
-    # use bank 0, MM2S 2, 3 and S2MM 1 bank 1.
+    # Shim DMA channels: split heavy Q read (AXI Intf 0: MM2S 0/1) from heavy Q write (AXI Intf 1: S2MM 1),
+    # and pair smaller KV read (AXI Intf 1: MM2S 2/3) with KV write (AXI Intf 0: S2MM 0) for 50/50 NoC balance.
+    n.add("SHIM_MM2S_Q", 0, "Shim MM2S channel of the q rows (AXI interface 0).")
+    n.add("SHIM_MM2S_Q_AUX", 1, "Shim MM2S channel of q_norm and the q rope rows (AXI interface 0).")
+    n.add("SHIM_MM2S_K", 2, "Shim MM2S channel of the k rows and the v rows (AXI interface 1).")
+    n.add("SHIM_MM2S_K_AUX", 3, "Shim MM2S channel of the pos param, k_norm and the k rope rows (AXI interface 1).")
+    n.add("SHIM_S2MM_KV", 0, "Shim S2MM channel of the K and V cache rows (AXI interface 0).")
+    n.add("SHIM_S2MM_Q", 1, "Shim S2MM channel of the q output (AXI interface 1).")
+    # Shim BD ids. BDs 0..15 report on Control32 channel 0 (MM2S 0, 1 and S2MM 0),
+    # BDs 16..31 report on Control32 channel 1 (MM2S 2, 3 and S2MM 1).
     n.add("BD_BANK", 16, "First shim BD id of bank 1.")
     n.add("BD_Q", 0, "Shim BD id: q rows.")
     n.add("BD_Q_NORM", 1, "Shim BD id: q_norm (the header of the q aux stream).")
     n.add("BD_ROPE_Q", 2, "Shim BD id: the rope rows of the q rows.")
-    n.add("BD_Q_OUT", 3, "Shim BD id: the q output.")
+    n.add("BD_OUT", 4, "Shim BD id: the K cache rows of head 0, ..., then of the V cache: BD_OUT + i.")
     n.add("BD_PARAM", n.BD_BANK, "Shim BD id: the pos param (the start of the header of the k aux stream).")
     n.add("BD_KV", n.BD_BANK + 1, "Shim BD id: the k rows of all heads, then the v rows (v follows k in a qkv row).")
     n.add("BD_K_NORM", n.BD_BANK + 2, "Shim BD id: the pad (the end of q_norm) and k_norm.")
     n.add("BD_ROPE_K", n.BD_BANK + 3, "Shim BD id: the rope rows of the k rows.")
-    n.add("BD_OUT", n.BD_BANK + 4, "Shim BD id: the K cache rows of head 0, ..., then of the V cache: BD_OUT + i.")
-    assert n.BD_OUT + 2 * n.KV_HEADS <= 2 * n.BD_BANK and n.V_AT == n.K_AT + n.KV_HEADS * n.HEAD_DIM
+    n.add("BD_Q_OUT", n.BD_BANK + 4, "Shim BD id: the q output.")
+    assert n.BD_OUT + 2 * n.KV_HEADS <= n.BD_BANK and n.V_AT == n.K_AT + n.KV_HEADS * n.HEAD_DIM
     # make trace: one plain call (a copy of host/qk_norm_rope_seq.hpp at pos 0, no pos-dependent patch)
     n.add("TRACE_L", 768, "L of the traced call (a multiple of COLS).")
     n.add("TRACE_K_CORE", 0, "1: trace the k core of column 0 too. Its walk is flaky (a runtime loop count: the trace can "
@@ -251,9 +253,9 @@ def design(n, trace_size=0):
     def q_core(ct, c, r, qr_q, zero_int32):
         """q core r of column c: its q rows (all heads of a row) a launch."""
         tag = f"{c}_{r}"
-        qa = [buffer(ct, q_ty, name=f"qr_q{i}_{tag}") for i in range(n.Q_SLOTS)]
-        w = buffer(ct, h_ty, name=f"qr_w_{tag}")
-        ro = [buffer(ct, r_ty, name=f"qr_rope{i}_{tag}") for i in range(n.ROPE_SLOTS)]
+        qa = [buffer(ct, q_ty, name=f"qr_q{i}_{tag}", mem_bank=i) for i in range(n.Q_SLOTS)]
+        w = buffer(ct, h_ty, name=f"qr_w_{tag}", mem_bank=2)
+        ro = [buffer(ct, r_ty, name=f"qr_rope{i}_{tag}", mem_bank=3) for i in range(n.ROPE_SLOTS)]
         rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, r))
         pp = buffer(ct, pp_ty, name=f"qr_pp_{tag}")
         q_free = lock(ct, init=n.Q_SLOTS)
@@ -280,9 +282,9 @@ def design(n, trace_size=0):
     def k_core(ct, c, qr_kv, zero_int32):
         """The k core of column c: its k rows and v rows a launch."""
         tag = f"{c}_{n.K_CORE}"
-        ka = buffer(ct, kring_ty, name=f"qr_k_{tag}")      # K_SLOTS rows, one BD a row
-        w = buffer(ct, h_ty, name=f"qr_w_{tag}")
-        ro = buffer(ct, rring_ty, name=f"qr_rope_{tag}")   # ROPE_SLOTS_K rope rows
+        ka = buffer(ct, kring_ty, name=f"qr_k_{tag}", mem_bank=0)      # K_SLOTS rows, one BD a row
+        w = buffer(ct, h_ty, name=f"qr_w_{tag}", mem_bank=2)
+        ro = buffer(ct, rring_ty, name=f"qr_rope_{tag}", mem_bank=3)   # ROPE_SLOTS_K rope rows
         rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, n.K_CORE))
         bdw = buffer(ct, bdw_ty, name=core_name(n.BDW_BUF_NAME, c, n.K_CORE))
         pp = buffer(ct, pp_ty, name=f"qr_pp_{tag}")
@@ -318,12 +320,15 @@ def design(n, trace_size=0):
 
     def mem_tile(mt, c):
         """The mem tile of column c: q rows and rope rows dealt to the q
-        cores in turn, and their q rows back in the same order."""
+        cores in turn, and their q rows back in the same order across disjoint 128-KiB banks."""
         NS = n.MT_Q_SLOTS
-        mq = [buffer(mt, q_ty, name=f"qr_mt_q{i}_{c}") for i in range(NS)]
-        mr = [buffer(mt, r_ty, name=f"qr_mt_rope{i}_{c}") for i in range(NS)]
-        mo = [[buffer(mt, q_ty, name=f"qr_mt_out{r}_{s}_{c}") for s in range(n.MT_OUT_SLOTS)]
+        mt_step = 131264  # 128 KiB + 192 B (coprime to 24 64-B banks; disjoint 128-KiB macro-banks)
+        mq = [buffer(mt, q_ty, name=f"qr_mt_q{i}_{c}", address=i * mt_step) for i in range(NS)]
+        mo = [[buffer(mt, q_ty, name=f"qr_mt_out{r}_{s}_{c}",
+                      address=(NS + r * n.MT_OUT_SLOTS + s) * mt_step) for s in range(n.MT_OUT_SLOTS)]
               for r in range(n.Q_CORES)]
+        mr = [buffer(mt, r_ty, name=f"qr_mt_rope{i}_{c}",
+                     address=(NS + n.Q_CORES * n.MT_OUT_SLOTS + i) * mt_step) for i in range(NS)]
         mq_free = [lock(mt, init=1) for _ in range(NS)]
         mq_full = [lock(mt, init=0) for _ in range(NS)]
         mr_free = [lock(mt, init=1) for _ in range(NS)]

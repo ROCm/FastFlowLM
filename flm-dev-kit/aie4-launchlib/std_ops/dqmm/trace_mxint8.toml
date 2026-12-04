@@ -1,0 +1,5 @@
+# `make trace` settings (NPU_Visualization/design/common/trace_config.py).
+# Cores 0 and 1 of column 0 and its mem tile; one jobs call of TRACE_JOBS 64-row jobs (iron/dqmm_mx_design.py, env TRACE_*).
+size = 4194304              # 4 MiB
+buffer_index = 3            # after the 3 tensors of the sequence (x, w, y)
+trace_to_ddr_shim_col = 0   # shim column that writes the trace to DDR (S2MM 1 is free)

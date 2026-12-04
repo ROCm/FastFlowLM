@@ -1,0 +1,71 @@
+# dqmm/op.toml -- active manifest for op family dqmm.
+
+[op]
+name = "dqmm"
+default_design = "bf16"
+default_pkg = "dqmm"
+
+[designs.bf16]
+programs = ["dqmm", "dqmm_s", "dqmm_k"]
+kernels = ["dqmm", "dqmm_k", "dqmm_s"]
+seq = "host/dqmm_seq.hpp"
+config = "config.toml"
+tests = ["test_dqmm", "test_dqmm_img", "test_dqmm_k", "test_dqmm_limits", "test_dqmm_plan", "test_dqmm_s", "test_dqmm_sweep"]
+trace_program = "dqmm"
+trace_host = "trace_dqmm"
+trace_toml = "trace.toml"
+[designs.bf16.asms]
+dqmm = ["kernel/asm/dq_words.s", "kernel/asm/mm_steps.s"]
+dqmm_k = ["kernel/asm/dq_words.s", "kernel/asm/mm_steps.s"]
+dqmm_s = ["kernel/asm/dq_words.s", "kernel/asm/mm_steps.s"]
+[designs.bf16.io]
+in = { x = "bf16", w = "q4k" }
+out = { y = "bf16" }
+notes = "linear_metadata(k, L, N, glu, x, w, y), programs dqmm, dqmm_s, dqmm_k. GLU: gate | up rows by 32 in each panel."
+[[designs.bf16.combo]]
+name = "default"
+types = { x = "bf16", w = "q4k", y = "bf16" }
+mode = ""
+program = "dqmm dqmm_s dqmm_k"
+api = "linear_metadata"
+status = "general"
+
+[designs.mxint8]
+namespace = "dqmm_mxint8"
+programs = ["dqmm_mx", "dqmm_mxs"]
+kernels = ["dqmm_mx", "dqmm_mxs"]
+seq = "host/dqmm_mxint8_seq.hpp"
+config = "configs/mxint8.toml"
+tests = ["test_dqmm_mxint8"]
+trace_program = "dqmm_mx"
+trace_host = "trace_dqmm_mxint8"
+trace_toml = "trace_mxint8.toml"
+[designs.mxint8.asms]
+dqmm_mx = ["kernel/asm/glu_asm.s", "kernel/asm/mx_cvt.s", "kernel/asm/mx_leaf.s", "kernel/asm/mx_leaf32.s", "kernel/asm/mx_scales.s"]
+dqmm_mxs = ["kernel/asm/glus_asm.s", "kernel/asm/mx_cvt.s", "kernel/asm/mx_leafs.s", "kernel/asm/mx_scales.s"]
+[designs.mxint8.io]
+in = { x = "mx33", w = "q4k" }
+out = { y = "mx33|bf16" }
+notes = "Programs dqmm_mx, dqmm_mxs. linear_metadata(K, L, N, glu, x, w, y, resident, y_bf16) and jobs_metadata."
+[[designs.mxint8.combo]]
+name = "mxint8_default"
+types = { x = "mx33", w = "q4k", y = "mx33" }
+mode = "y_bf16=0"
+program = "dqmm_mx dqmm_mxs"
+api = "linear_metadata"
+status = "general"
+[[designs.mxint8.combo]]
+name = "ybf"
+types = { x = "mx33", w = "q4k", y = "bf16" }
+mode = "y_bf16=1"
+program = "dqmm_mx dqmm_mxs"
+api = "linear_metadata"
+status = "general"
+
+[presets.dqmm]
+design = "bf16"
+config = "config.toml"
+
+[presets.dqmm_mxint8]
+design = "mxint8"
+config = "configs/mxint8.toml"

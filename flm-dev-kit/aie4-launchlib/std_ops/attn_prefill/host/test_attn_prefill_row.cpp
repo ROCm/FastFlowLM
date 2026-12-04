@@ -13,7 +13,7 @@
 // Timing: one cold call (checked). Then a runlist of --calls calls of the same app (1 cold + reruns: only the
 // runtime sequence) runs once untimed; then out and the scratch buffer are poisoned and the runlist runs --reps
 // times, timed (median us/call); the output of the last timed run is checked. The old program attn_prefill/attn_prefill
-// is in deprecated/attn_prefill since 2026-11-12 (no A/B).
+// is in deprecated/attn_prefill (removed in 01b1d046a, git history) since 2026-11-12 (no A/B).
 // --rows N checks N tokens of the output (first, last, block edges, spread). --stress N: N more checked runlists.
 // Chain (--chain L, default 64; 0: none; only with the default config, which has the program of qk_norm_rope): one
 // runlist qk_norm_rope(L) -> attn_prefill_row(L) at pos 0, as the engine runs a prefill chunk: the cache is filled by

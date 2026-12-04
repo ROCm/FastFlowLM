@@ -155,6 +155,9 @@ __attribute__((noinline)) static void pass_rc2(float *restrict r0, float *restri
   }
 }
 
+/// Hand-scheduled fused reciprocal + SiLU + bf16 store (kernel/asm/rcy_bf16.s): 2 npairs vectors at 5.00 cyc/vec.
+extern "C" void rcy_bf16(const float *s, const float *d, bf16 *y, int32_t npairs);
+
 /// y = bf16(s r0 (1 + c + c^2)), n vectors.
 __attribute__((noinline)) static void pass_r1y(bf16 *restrict y, const float *restrict s, const float *restrict r0,
                                         const float *restrict c, int n) {
@@ -186,19 +189,38 @@ __attribute__((noinline)) void copy_row(bf16 *restrict y, const bf16 *restrict x
   }
 }
 
+/// Transpose 4 linear tap rows w0..w3 ([TAPS][W]) into w ([W / VEC][TAPS][VEC]).
+__attribute__((noinline)) static void transpose_w(bf16 *restrict w, const bf16 *restrict w0, const bf16 *restrict w1,
+                                                  const bf16 *restrict w2, const bf16 *restrict w3, int n) {
+#pragma clang loop min_iteration_count(W_MIN / VEC)
+  for (int i = 0; i < n; i++) {
+    aie::store_v(w, aie::load_v<VEC>(w0));
+    aie::store_v(w + VEC, aie::load_v<VEC>(w1));
+    aie::store_v(w + 2 * VEC, aie::load_v<VEC>(w2));
+    aie::store_v(w + 3 * VEC, aie::load_v<VEC>(w3));
+    w0 += VEC;
+    w1 += VEC;
+    w2 += VEC;
+    w3 += VEC;
+    w += 4 * VEC;
+  }
+}
+
 /// The locks of the kernel (lock values for the lock intrinsics).
 struct Locks {
   unsigned x_prod, x_cons, y_prod, y_cons;
 };
 
-/// The buffers of a core: the x ring, the 2 y slots (side by side, W apart), and the fp32 rows of 2 rows.
+/// The buffers of a core: the x ring, the Y_SLOTS y slots (side by side, W apart), and the fp32 rows of 2 rows.
 struct Rows {
   bf16 *ring;
+  bf16 *st;
   bf16 *y;
   float *s, *d, *r0, *c;
   int32_t *pp;
   const Locks &lk;
   int W;
+  int v_save;
 
   /// Input row i of this launch (0 is the first state row).
   const bf16 *x(int i) const { return slot(pp[PP_IDX_RING] + i); }
@@ -215,11 +237,11 @@ struct Rows {
   /// Send `n` y slots.
   void y_put(int n) const {
     release(y, lk.y_cons, n);
-    pp[PP_IDX_Y] = (pp[PP_IDX_Y] + n) & 1;
+    pp[PP_IDX_Y] = (pp[PP_IDX_Y] + n) & (Y_SLOTS - 1);
   }
 };
 
-/// The rows t and t + 1 (2 y rows side by side in the y slots 0 and 1: pp[PP_IDX_Y] is 0 and stays 0).
+/// The rows t and t + 1 (2 y rows side by side in y slots 0..1 or 2..3: pp[PP_IDX_Y] is even).
 void rows2(const Rows &rows, const bf16 *restrict w, int t) {
   const int n = rows.W / VEC;
   const unsigned k = rows.pp[PP_IDX_RING] + t; // the ring slot of the row t
@@ -229,14 +251,14 @@ void rows2(const Rows &rows, const bf16 *restrict w, int t) {
   cv_conv2(&args, n);
   if constexpr (ACT == ACT_SILU) {
     pass_d(rows.d, rows.s, 2 * n);
-    pass_rc2(rows.r0, rows.c, rows.d, n);
-    acquire_greater_equal(rows.y, rows.lk.y_prod, 2);
-    pass_r1y(rows.y, rows.s, rows.r0, rows.c, 2 * n);
+    rcy_bf16(rows.s, rows.d, rows.y_get(2), n);
   } else {
-    acquire_greater_equal(rows.y, rows.lk.y_prod, 2);
-    pass_cvt(rows.y, rows.s, 2 * n);
+    pass_cvt(rows.y_get(2), rows.s, 2 * n);
   }
-  release(rows.y, rows.lk.y_cons, 2);
+  rows.y_put(2);
+  if (rows.v_save == t + 1 || rows.v_save == t + 2)
+    for (int j = 0; j < STATE_ROWS; j++)
+      copy_row(rows.st + j * rows.W, rows.x(rows.v_save + j), n);
   release(rows.ring, rows.lk.x_prod, 2); // rows t, t + 1 are in no later window
 }
 
@@ -253,23 +275,26 @@ void rows1(const Rows &rows, const bf16 *restrict w, int t) {
     pass_cvt(rows.y_get(1), rows.s, n);
   }
   rows.y_put(1);
+  if (rows.v_save == t + 1)
+    for (int j = 0; j < STATE_ROWS; j++)
+      copy_row(rows.st + j * rows.W, rows.x(rows.v_save + j), n);
   release(rows.ring, rows.lk.x_prod, 1);
 }
 
 /// One launch.
-void conv_launch(const Rows &rows, bf16 *restrict w, const int32_t *rtp) {
+void conv_launch(Rows &rows, bf16 *restrict w, const int32_t *rtp) {
   const Locks &lk = rows.lk;
-  // w: the first TAPS rows of the ring. The stream is [W / VEC][TAPS][VEC]: ring row j is its bf16 j W .. (j + 1) W.
+  // w: the first TAPS rows of the ring arrive linearly ([TAPS][W]) and transpose into [W / VEC][TAPS][VEC].
   acquire_greater_equal(rows.ring, lk.x_cons, TAPS);
-  for (int j = 0; j < TAPS; j++)
-    copy_row(w + j * rows.W, rows.x(j), rows.W / VEC);
+  transpose_w(w, rows.x(0), rows.x(1), rows.x(2), rows.x(3), rows.W / VEC);
   release(rows.ring, lk.x_prod, TAPS);
   rows.pp[PP_IDX_RING] = (unsigned)(rows.pp[PP_IDX_RING] + TAPS) % RING;
-  const int L = rtp[RTP_IDX_ROW_COUNT]; // written before the first BD push of this launch
+  const int L = rtp[RTP_IDX_ROW_COUNT], V = rtp[RTP_IDX_VALID];
+  rows.v_save = V < L ? V : -1;
   acquire_greater_equal(rows.ring, lk.x_cons, STATE_ROWS);
 
   int t = 0;
-  if (rows.pp[PP_IDX_Y] && L > 0) // a pair needs the y slot 0 (a launch starts at slot 0: this does not run)
+  if ((rows.pp[PP_IDX_Y] & 1) && L > 0) // align to an even y slot (0 or 2) before rows2
     rows1(rows, w, t++);
   for (; t + 1 < L; t += 2)
     rows2(rows, w, t);
@@ -278,7 +303,7 @@ void conv_launch(const Rows &rows, bf16 *restrict w, const int32_t *rtp) {
 
   // The last STATE_ROWS input rows go out as the state of the next launch.
   for (int j = 0; j < STATE_ROWS; j++) {
-    copy_row(rows.y_get(1), rows.x(L + j), rows.W / VEC);
+    copy_row(rows.y_get(1), V < L ? rows.st + j * rows.W : rows.x(L + j), rows.W / VEC);
     rows.y_put(1);
     release(rows.ring, lk.x_prod, 1);
   }
@@ -298,12 +323,12 @@ __attribute__((noinline)) static void trace_sync0() { event0(); }
 __attribute__((noinline)) static void trace_sync1() { event1(); }
 
 /// One launch of a core: rtp[RTP_IDX_ROW_COUNT] rows of W channels.
-extern "C" void conv1d_core(bfloat16 *ring, bfloat16 *w, bfloat16 *y, float *s, float *d, float *r0, float *c,
-                            const int32_t *rtp, int32_t *pp, int32_t W, int32_t x_prod, int32_t x_cons,
+extern "C" void conv1d_core(bfloat16 *ring, bfloat16 *w, bfloat16 *st, bfloat16 *y, float *s, float *d, float *r0,
+                            float *c, const int32_t *rtp, int32_t *pp, int32_t W, int32_t x_prod, int32_t x_cons,
                             int32_t y_prod, int32_t y_cons) {
   aie::set_rounding(aie::rounding_mode::conv_even);
   const conv1d::Locks lk{(unsigned)x_prod, (unsigned)x_cons, (unsigned)y_prod, (unsigned)y_cons};
-  const conv1d::Rows rows{ring, y, s, d, r0, c, pp, lk, W};
+  conv1d::Rows rows{ring, st, y, s, d, r0, c, pp, lk, W, -1};
   trace_sync0();
   conv1d::conv_launch(rows, w, rtp);
   trace_sync1();

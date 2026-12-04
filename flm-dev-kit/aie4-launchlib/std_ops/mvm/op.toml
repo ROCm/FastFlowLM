@@ -1,0 +1,42 @@
+# mvm/op.toml -- active manifest for op family mvm.
+
+[op]
+name = "mvm"
+default_design = "bf16"
+default_pkg = "mvm"
+
+[designs.bf16]
+programs = ["mvm", "mvm_glu"]
+kernels = ["mvm", "mvm_glu"]
+seq = "host/mvm_seq.hpp"
+config = "config.toml"
+tests = ["test_mvm", "test_mvm_norm"]
+test_ops = ["rms_add"]
+trace_program = "mvm"
+trace_host = "trace_mvm"
+trace_toml = "trace.toml"
+[designs.bf16.asms]
+mvm = ["kernel/asm/q4k_groups.s"]
+mvm_glu = ["kernel/asm/q4k_groups.s"]
+[designs.bf16.io]
+in = { x = "bf16", w = "q4k", h = "bf16", add = "bf16", gamma = "bf16" }
+out = { y = "bf16", xh = "bf16" }
+notes = "metadata(K, x, segs, act), Segment{w, y, M}: w and y repeat for each segment. mvm_glu: y has M/2. norm_metadata adds h, add, gamma (bf16 in) and xh (bf16 out, [x | h + add])."
+[[designs.bf16.combo]]
+name = "default"
+types = { x = "bf16", w = "q4k", h = "-", add = "-", gamma = "-", y = "bf16", xh = "-" }
+mode = ""
+program = "mvm mvm_glu"
+api = "metadata"
+status = "general"
+[[designs.bf16.combo]]
+name = "norm"
+types = { x = "-", w = "q4k", h = "bf16", add = "bf16", gamma = "bf16", y = "bf16", xh = "bf16" }
+mode = ""
+program = "mvm mvm_glu"
+api = "norm_metadata"
+status = "general"
+
+[presets.mvm]
+design = "bf16"
+config = "config.toml"

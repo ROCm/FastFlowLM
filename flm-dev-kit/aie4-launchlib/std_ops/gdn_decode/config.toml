@@ -1,7 +1,7 @@
-# gdn_decode/config.toml -- the default model numbers of gdn_decode (Qwen3.6-35B-A3B).
+# gdn_decode/bf16/config.toml -- the default model numbers of gdn_decode (Qwen3.6-35B-A3B).
 #
-# gdn_decode/iron/gdn_decode_design.py reads this file. An engine can give its
-# own file: make -C gdn_decode package CONFIG=PATH. The file must have each key
+# gdn_decode/bf16/iron/gdn_decode_design.py reads this file. An engine can give its
+# own file: make -C gdn_decode/bf16 package CONFIG=PATH. The file must have each key
 # below and no other key.
 
 # Hidden size: bf16 in a row of x.

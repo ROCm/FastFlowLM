@@ -107,27 +107,38 @@ RENAMED = {"K_MAX": "X_K"}
 # largest group of its splits (COSTS). Why more than one image: the W broadcast goes to every core of the column (an idle core would stop it),
 # so the cores of a column are fixed. mm_t8 (1 core): faster for a short L (one 64-row tile: the fixed time of 1 core is less).
 PROGRAMS = {
-    "mm_t8": dict(rows=1, splits="s"),
-    "mm_h6": dict(rows=2, splits="s"),
+    "mm_t8": dict(rows=1, splits="sb"),
+    "mm_h6": dict(rows=2, splits="sb"),
     "mm": dict(rows=4, splits="smb"),
-    "mm_glu": dict(rows=4, splits="b", glu=1),
+    "mm_glu": dict(rows=4, splits="smb", glu=1),
+    "mm_w": dict(rows=4, splits="qpt", w_bcast=1, group_max=32),
+    "mm_glu_w": dict(rows=4, splits="qpt", glu=1, w_bcast=1, group_max=32),
 }
 # The namespace of the params header (default: the image name). `mm` is the namespace of the host.
 NAMESPACES = {"mm": "mm_img"}
-# The splits: (passes, parts). s: 1 pass, whole W panels; m: 2 passes (a block of 2 x 64 x ROWS rows); b: 1 pass, half panels.
-SPLITS = {"s": (1, 1), "m": (2, 1), "b": (1, 2)}
+# The splits: (passes, parts). s: (1,1); m: (2,1); b: (1,2); q: (4,1); p: (2,3); t: (1,3).
+SPLITS = {"s": (1, 1), "m": (2, 1), "b": (1, 2), "q": (4, 1), "p": (2, 3), "t": (1, 3)}
 SPLIT_SLOTS = 3  # splits in the header (unused ones have PASSES 0)
 # The cost model of plan() (host/mm_seq.hpp cost_us): for each image, split and y group G (4, 6, 8) the numbers (fixed_us, panel_ns, k_ns, row_ns):
 # the time of a call is fixed_us + (panel_ns + k_ns K / 2048 + row_ns R / 64) ns for each panel of the busiest column in each segment.
 # The numbers are the ones of the old images (step 2, calib.py): mm s = mm_s8, mm m = mm_m6, mm b = mm_b4 (G 4) and mm_b6 (G 6).
 COSTS = {
-    ("mm_t8", "s"): {4: (12.6, 447, 6481), 6: (14.1, 396, 6687), 8: (14.1, 396, 6687)},
-    ("mm_h6", "s"): {4: (16.3, 702, 6982), 6: (16.3, 702, 6982)},
-    ("mm", "s"): {4: (24.8, 140, 8181), 6: (24.8, 140, 8181), 8: (24.8, 140, 8181)},
-    ("mm", "m"): {4: (35.5, 1543, 11497), 6: (40.5, 2636, 9760)},
-    ("mm", "b"): {4: (15.2, 1111, 8732), 6: (18.4, 1329, 8248)},
-    # mm_glu: the numbers of mm_b6 (GUESS: not fitted; the cost only picks the y group)
-    ("mm_glu", "b"): {4: (15.2, 1111, 8732), 6: (18.4, 1329, 8248)},
+    ("mm_t8", "s"): {4: (33.3, 52, 5646, 890), 6: (37.9, 9, 5698, 581), 8: (35.9, 98, 5508, 720)},
+    ("mm_t8", "b"): {4: (36.0, 200, 5800, 900), 6: (39.0, 150, 5850, 620)},
+    ("mm_h6", "s"): {4: (43.5, 0, 5431, 900), 6: (41.6, 0, 5591, 690)},
+    ("mm_h6", "b"): {4: (46.0, 250, 5600, 900), 6: (44.0, 200, 5750, 700)},
+    ("mm", "s"): {4: (48.6, 943, 5887, 256), 6: (46.7, 45, 6111, 621), 8: (44.7, 412, 5881, 311)},
+    ("mm", "m"): {4: (66.8, 241, 7617, 400), 6: (66.1, 792, 7153, 387)},
+    ("mm", "b"): {4: (71.6, 1515, 4420, 633), 6: (57.6, 546, 5659, 464)},
+    ("mm_glu", "s"): {4: (48.0, 900, 6200, 260), 6: (46.5, 250, 6350, 380), 8: (45.0, 420, 6150, 260)},
+    ("mm_glu", "m"): {4: (66.0, 350, 8200, 360), 6: (65.5, 320, 7950, 350)},
+    ("mm_glu", "b"): {4: (50.0, 2589, 4854, 746), 6: (49.8, 509, 6939, 752)},
+    ("mm_w", "q"): {4: (70.0, 60, 13800, 145), 6: (70.0, 60, 13800, 145), 8: (70.0, 60, 13800, 145)},
+    ("mm_w", "p"): {4: (65.0, 60, 6900, 145), 6: (65.0, 60, 6900, 145), 8: (65.0, 60, 6900, 145)},
+    ("mm_w", "t"): {4: (58.0, 80, 3500, 145), 6: (58.0, 80, 3500, 145), 8: (58.0, 80, 3500, 145)},
+    ("mm_glu_w", "q"): {4: (70.0, 80, 14400, 160), 6: (70.0, 80, 14400, 160), 8: (70.0, 80, 14400, 160)},
+    ("mm_glu_w", "p"): {4: (65.0, 80, 7200, 160), 6: (65.0, 80, 7200, 160), 8: (65.0, 80, 7200, 160)},
+    ("mm_glu_w", "t"): {4: (58.0, 100, 3700, 160), 6: (58.0, 100, 3700, 160), 8: (58.0, 100, 3700, 160)},
 }
 
 FIRST_ROW = 2            # array row of the first core
@@ -139,7 +150,8 @@ LOCK_MAX = 63            # largest lock value
 W_BUFS_MIN = 2           # W buffers every call has room for (the check of the build is for them)
 W_BUFS_MAX = 3           # W buffers (rings) declared; a call has 2 or 3
 Y_BUFS_MAX = 2           # y group buffers declared; a call has 1 or 2
-TURNS_MAX = math.lcm(W_BUFS_MAX, 2)  # BDs of a replay ring (half panels with 3 buffers: 6 turns)
+POOL_MAX = 3             # mem tiles in a shared x wave (1: local only; 2, 3: cyclic inter-MEM read across columns)
+TURNS_MAX = max(W_BUFS_MAX * POOL_MAX, math.lcm(W_BUFS_MAX, 2))  # BDs of a replay ring (up to 9 turns)
 N_TILE = L_TILE = 64
 K_INNER = 32
 STEP_WORDS = N_TILE * K_INNER // 2   # int32 of a W step ([64 n][32 k] bf16)
@@ -158,21 +170,30 @@ CT_MM2S_Y = 0
 # Core lock ids (the kernel gets CORE_LOCK_BASE + id). LOCK_GO: the host gives it for each call, after the RTP words.
 LOCK_Y_PROD, LOCK_Y_CONS, LOCK_GU, LOCK_GO = 0, 1, 2, 3   # LOCK_GU: GLU only, the private lock of the gu buffer
 
-# Mem tile DMA channels. MM2S 4 reaches only the south ports (y); S2MM 2..5 take the 4 cores.
+# Mem tile DMA channels. MM2S (0, 2, 5, 7) put each core on its own East/West inter-MEM read port (Spec Table 6-8).
+# MM2S 3 broadcasts local W; MM2S 4 drains local y to the south port; S2MM 2..5 take the 4 cores.
 MT_S2MM_X = 0
 MT_S2MM_WA = 1
+MT_S2MM_W1 = 6
 MT_S2MM_WB = 7
+MT_S2MM_W_BCAST = (MT_S2MM_WA, MT_S2MM_W1, MT_S2MM_WB)
 MT_S2MM_Y0 = 2
-MT_MM2S_X = (0, 1, 2, 3)
-MT_MM2S_W = 5
+MT_MM2S_X = (0, 2, 5, 7)
+MT_MM2S_W = 3
 MT_MM2S_Y = 4
+MT_WFREE_ID0 = 0
+MT_WREADY_ID0 = 6
+MT_YFREE_ID0 = 12
+MT_YFULL_ID0 = 14
+W_LOCKS_BCAST = 6
+TURNS_BCAST = 12
 
 
 def mt_bytes(steps, seg_rows, parts, run_words, w_bufs, y_bufs):
     """Bytes of the mem tile buffers of a call with 1 y buffer (2 y buffers: buffer 1 is at Y_WORDS_MAX): the y group buffer (rows of
-    run_words), the x block (rows of `steps` x 32 bf16), the W buffers (a panel or its first half). host/mm_seq.hpp arena() has the same sum."""
+    run_words), the x block (rows of `steps` x 32 bf16), the W buffers (a panel or 1/parts of a panel). host/mm_seq.hpp arena() has the same sum."""
     assert y_bufs == 1
-    steps_a = steps if parts == 1 else (steps + 1) // 2
+    steps_a = steps if parts == 1 else (steps + parts - 1) // parts
     return 4 * (y_bufs * seg_rows * run_words + seg_rows * steps * (K_INNER // 2) + w_bufs * steps_a * STEP_WORDS)
 
 
@@ -185,23 +206,25 @@ def make_numbers(program, config):
         sys.exit(f"{config}: M_PAD {n.M_PAD} must be a multiple of {L_TILE}, N_PAD {n.N_PAD} of {N_TILE}, K_PAD {n.K_PAD} of {K_INNER}")
     if n.X_K <= 0 or n.X_K % n.K_PAD or n.X_ROWS <= 0 or n.X_ROWS % L_TILE:
         sys.exit(f"{config}: X_K {n.X_K} must be a positive multiple of K_PAD {n.K_PAD}, X_ROWS {n.X_ROWS} a positive multiple of {L_TILE}")
-    rows, splits, glu = knobs["rows"], knobs["splits"], int(knobs.get("glu", 0))
+    rows, splits, glu, w_bcast = knobs["rows"], knobs["splits"], int(knobs.get("glu", 0)), int(knobs.get("w_bcast", 0))
     n_out = N_TILE // 2 if glu else N_TILE
     if not 1 <= rows <= 4 or not 1 <= len(splits) <= SPLIT_SLOTS:
         sys.exit(f"{program}: rows {rows} must be 1 .. 4, splits '{splits}' 1 .. {SPLIT_SLOTS}")
-    group = max(max(COSTS[(program, s)]) for s in splits)
-    # Each split: its block fits the head block (X_ROWS rows); the largest K it holds with 2 W buffers, 1 y buffer and y group 4
+    group = int(knobs.get("group_max", max(max(COSTS[(program, s)]) for s in splits)))
+    # Each split: its block fits the head block (X_ROWS rows); the largest K it holds with 2 W buffers (3 for w_bcast), 1 y buffer and y group 4
     steps_x = n.X_K // K_INNER + 1  # the steps of X_K with the bias step
+    req_w = W_BUFS_MAX if w_bcast else W_BUFS_MIN
     k_holds = {}
     for s in splits:
         passes, parts = SPLITS[s]
         seg = L_TILE * rows * passes
-        if seg > n.X_ROWS:
+        if not w_bcast and seg > n.X_ROWS:
             sys.exit(f"{program}: split {s}: the x block of {seg} rows is larger than X_ROWS {n.X_ROWS} of {config}: set X_ROWS to at least {seg}")
-        if group * passes >= 1 << RTP_TILES_BITS or parts not in (1, 2) or (parts == 2 and passes != 1):
-            sys.exit(f"{program}: split {s}: passes {passes} parts {parts} (half panels take 1 pass)")
+        eff_pool = 1 if w_bcast else POOL_MAX
+        if group * passes * eff_pool >= 1 << RTP_TILES_BITS or parts not in (1, 2, 3) or (parts == 2 and passes != 1) or (parts == 3 and passes > 2):
+            sys.exit(f"{program}: split {s}: passes {passes} parts {parts}")
         st = steps_x
-        while st >= MIN_STEPS and mt_bytes(st, seg, parts, GROUP_MIN * n_out // 2, W_BUFS_MIN, 1) > MT_BYTES:
+        while st >= MIN_STEPS and mt_bytes(st, seg, parts, GROUP_MIN * n_out // 2, req_w, 1) > MT_BYTES:
             st -= n.K_PAD // K_INNER
         k_holds[s] = max(0, (st - 1) * K_INNER)
     if max(k_holds.values()) < n.X_K:
@@ -219,6 +242,7 @@ def make_numbers(program, config):
     n.add("GROUP_MAX", group, "The largest y group of the image (panels): the largest of its splits.")
     n.add("GROUP_MIN", GROUP_MIN, "The smallest y group (panels). A call takes an even group from it up to the group of its split.")
     n.add("GLU", glu, "1: a panel is N_TILE / 2 gate rows over N_TILE / 2 up rows; y is h = act(gate) up, N_TILE / 2 wide a panel (the image mm_glu).")
+    n.add("W_BCAST", w_bcast, "1: M-partitioned local x across 3 columns + 3-shim stream-broadcast W on SHIM_MM2S_WA.")
     n.add("N_OUT", n_out, "y columns of a panel.")
     n.add("SPLIT_COUNT", len(splits), "Splits of the image (SPLIT<i>_*: i < SPLIT_COUNT).")
     for i in range(SPLIT_SLOTS):
@@ -227,8 +251,9 @@ def make_numbers(program, config):
         costs = COSTS.get((program, s), {})
         n.add(f"SPLIT{i}_NAME", s, f"Split {i}: its name (s, m, b; empty: none).")
         n.add(f"SPLIT{i}_PASSES", passes, f"Split {i}: L tiles a core does against one W piece (the x block has 64 x ROWS x PASSES rows).")
-        n.add(f"SPLIT{i}_PARTS", parts, f"Split {i}: W pieces of a panel (1: whole panels; 2: halves, for a larger K).")
-        n.add(f"SPLIT{i}_GROUP_MAX", max(costs) if costs else 0, f"Split {i}: the largest y group (panels).")
+        n.add(f"SPLIT{i}_PARTS", parts, f"Split {i}: W pieces of a panel (1: whole panels; 2: halves; 3: thirds).")
+        s_gmax = group if (w_bcast and costs) else (max(costs) if costs else 0)
+        n.add(f"SPLIT{i}_GROUP_MAX", s_gmax, f"Split {i}: the largest y group (panels).")
         for g in (4, 6, 8):
             fixed, panel, k_ns, row_ns = (tuple(costs.get(g, (0.0, 0.0, 0.0))) + (0.0,))[:4]
             n.add(f"SPLIT{i}_COST_FIXED_US_{g}", float(fixed), f"plan(), split {i}, y group {g}: the time of a call with no work, in us (0: no such group). Fitted (calib.py).")
@@ -243,7 +268,8 @@ def make_numbers(program, config):
           "shim channel A, the odd ones from B.")
     n.add("W_BUFS_MIN", W_BUFS_MIN, "W buffers of a call when 3 do not fit the mem tile.")
     n.add("Y_BUFS_MAX", Y_BUFS_MAX, "y group buffers (rings) of the image. A call has 2 when they fit (a group fills while the one before goes out), else 1.")
-    n.add("TURNS_MAX", TURNS_MAX, "BDs of a replay ring: BD t holds W buffer t mod W_BUFS_MAX. A call uses a prefix.")
+    n.add("POOL_MAX", POOL_MAX, "Mem tiles in a shared x wave (1: local only; 2, 3: cyclic inter-MEM read across columns).")
+    n.add("TURNS_MAX", TURNS_MAX, "BDs of a replay ring: a call uses a prefix.")
     n.add("MT_BYTES", MT_BYTES, "Bytes of the data memory of a mem tile: one buffer [y group buffers | x block | W buffers].")
     n.add("TOKENS", rows + 1, "Tokens of a W buffer fill: one to the W replay BD and one to the x replay BD of each core.")
     n.add("HEAD_ROWS", n.X_ROWS, "Rows of the head block at the start of the weight buffer: the largest x block of all images.")
@@ -255,14 +281,14 @@ def make_numbers(program, config):
     n.add("SHIM_MM2S_X", 0, "Shim MM2S channel of x (and of the head block).")
     n.add("SHIM_MM2S_WA", 1, "Shim MM2S channel of the W pieces A (AXI interface 0).")
     n.add("SHIM_MM2S_WB", 2, "Shim MM2S channel of the W pieces B (AXI interface 1).")
-    n.add("SHIM_S2MM_OUT", 0, "Shim S2MM channel of y.")
+    n.add("SHIM_S2MM_OUT", 1, "Shim S2MM channel of y (AXI interface 1, BDs 16..31).")
     n.add("SLOTS", 2, "y groups in flight in a column.")
     n.add("SHIM_BD_X", 0, "Shim BD ids of the x block: SHIM_BD_X (the rows again), + 1 (the rest rows).")
     n.add("SHIM_BD_HEAD", 2, "Shim BD id of the head block.")
     n.add("SHIM_BD_WA", 3, "Shim BD ids of the W pieces A: SHIM_BD_WA + slot.")
     # a shim channel reaches only its half of the BDs: 0..15 for MM2S 0, 1 and S2MM 0; 16..31 for MM2S 2, 3 and S2MM 1
     n.add("SHIM_BD_WB", 16, "Shim BD ids of the W pieces B: SHIM_BD_WB + slot (MM2S 2: the BDs 16..31).")
-    n.add("SHIM_BD_OUT", 6, "Shim BD ids of y: SHIM_BD_OUT + 3 slot, + 1, + 2.")
+    n.add("SHIM_BD_OUT", 20, "Shim BD ids of y on S2MM 1: SHIM_BD_OUT + 3 slot, + 1, + 2 (BDs 20..25).")
     # The RTP words of a core: its buffer and the lock `go` (the symbols of core (c, r) are <NAME>_<c>_<r>)
     n.add("RTP_BUF_NAME", "mm_rtp", "The RTP buffer (2 int32) of core (c, r) is <RTP_BUF_NAME>_<c>_<r>.")
     n.add("GO_LOCK_NAME", "mm_go", "The lock `go` of core (c, r) is <GO_LOCK_NAME>_<c>_<r>: the host gives it after the RTP words.")
@@ -271,12 +297,15 @@ def make_numbers(program, config):
     n.add("MT_WFREE_NAME", "mm_mt_wfree", "The mem tile lock `free` of W buffer j of column c is <MT_WFREE_NAME>_<c>_<j> (start value TOKENS).")
     n.add("MT_WREADY_NAME", "mm_mt_wready", "The mem tile lock `ready` of W buffer j of column c is <MT_WREADY_NAME>_<c>_<j> (start value 0).")
     n.add("MT_S2MM_X", MT_S2MM_X, "Mem tile S2MM channel of x (BD 0: the head columns, BD 1: the x rows).")
-    n.add("MT_S2MM_WA", MT_S2MM_WA, "Mem tile S2MM channel of the W pieces A.")
-    n.add("MT_S2MM_WB", MT_S2MM_WB, "Mem tile S2MM channel of the W pieces B.")
-    n.add("MT_MM2S_X0", MT_MM2S_X[0], "Mem tile MM2S channel of the x replay to core 0 of the column (core r: + r).")
+    n.add("MT_S2MM_WA", MT_S2MM_WA, "Mem tile S2MM channel of the W pieces A (or shim 0 W broadcast in w_bcast).")
+    n.add("MT_S2MM_W1", MT_S2MM_W1, "Mem tile S2MM channel of shim 1 W broadcast in w_bcast.")
+    n.add("MT_S2MM_WB", MT_S2MM_WB, "Mem tile S2MM channel of the W pieces B (or shim 2 W broadcast in w_bcast).")
+    n.add("MT_MM2S_X", MT_MM2S_X, "Mem tile MM2S channels of the x replay to cores 0..3 (1 channel per inter-MEM port).")
     n.add("MT_MM2S_W", MT_MM2S_W, "Mem tile MM2S channel of the W replay.")
     n.add("MT_MM2S_Y", MT_MM2S_Y, "Mem tile MM2S channel of y out (the BDs of the y group buffers).")
     n.add("MT_S2MM_Y0", MT_S2MM_Y0, "Mem tile S2MM channel of y from core 0 of the column (core r: + r).")
+    n.add("MT_WFREE_ID0", MT_WFREE_ID0, "First local mem tile lock id of W free.")
+    n.add("MT_WREADY_ID0", MT_WREADY_ID0, "First local mem tile lock id of W ready.")
     n.add("MT_YFREE_NAME", "mm_mt_yfree", "The mem tile lock `free` of y group buffer j of column c is <MT_YFREE_NAME>_<c>_<j> (start value ROWS).")
     n.add("MT_YFULL_NAME", "mm_mt_yfull", "The mem tile lock `full` of y group buffer j of column c is <MT_YFULL_NAME>_<c>_<j> (start value 0).")
     n.add("RTP_TILES_BITS", RTP_TILES_BITS, "Bits of the tiles of a y group in the RTP word (above the activation); above them: the y groups of the core.")
@@ -300,19 +329,17 @@ def design(n):
     R, G = n.ROWS, n.GROUP_MAX
     half_out = n.N_OUT // 2  # int32 of the y of a row and panel
     # The static BD values are the ones of a small reference call; the host writes every word that depends on the call
-    # (host/mm_seq.hpp mem_tile_writes). Static and kept: the lock ids and counts, the y bases (y buffer j at j Y_WORDS_MAX), the
-    # step of the replay steps (16), the wraps of a tile (64 rows) and of a y piece (half_out words), the y panel step (ROWS tiles).
-    # An image with 2 passes has a pass dimension in the W replay (step 0), y in and y out; the host writes its wrap and step.
-    multi = n.PASSES_MAX > 1
     T = n.Y_TILE_WORDS
     steps_ref = MIN_STEPS + 4
     pitch_ref = steps_ref * (K_INNER // 2)        # int32 between the rows of the x block
     seg_ref = L_TILE * R                          # rows of the x block (1 pass)
     head_ref, x_ref = K_INNER // 2, (steps_ref - 1) * (K_INNER // 2)
-    y_at = [j * n.Y_WORDS_MAX for j in range(Y_BUFS_MAX)]
-    x_at = Y_BUFS_MAX * n.Y_WORDS_MAX
+    G_ref = min(G, 8)
+    y_ref_words = 4 * G_ref * R * T if n.W_BCAST else max(n.Y_WORDS_MAX, 4 * G_ref * R * T)
+    y_at = [j * y_ref_words for j in range(Y_BUFS_MAX)]
+    x_at = Y_BUFS_MAX * y_ref_words
     w_words_ref = steps_ref * STEP_WORDS
-    w_at = [x_at + seg_ref * pitch_ref + j * w_words_ref for j in range(W_BUFS_MAX)]
+    w_at = [x_at + seg_ref * pitch_ref + 64 + j * w_words_ref for j in range(W_BUFS_MAX)]
     assert w_at[-1] + w_words_ref <= n.MT_BYTES // 4, "the mem tile does not hold the reference call"
 
     def core_tile(ct, c, r, call):
@@ -344,48 +371,63 @@ def design(n):
     def mem_tile(mt, c):
         """The mem tile of column c: one buffer [y group buffers | x block | W buffers] and the BD rings on it."""
         arena = buffer(mt, arena_ty, name=f"mm_mt_x_{c}")  # all of the mem tile (the host writes addresses)
-        # The locks have names: the sequence sets the `free` ones after the reset of the channels.
-        w_free = [lock(mt, init=n.TOKENS, sym_name=f"{n.MT_WFREE_NAME}_{c}_{j}") for j in range(W_BUFS_MAX)]
-        w_ready = [lock(mt, init=0, sym_name=f"{n.MT_WREADY_NAME}_{c}_{j}") for j in range(W_BUFS_MAX)]
-        y_free = [lock(mt, init=R, sym_name=f"{n.MT_YFREE_NAME}_{c}_{j}") for j in range(Y_BUFS_MAX)]
-        y_full = [lock(mt, init=0, sym_name=f"{n.MT_YFULL_NAME}_{c}_{j}") for j in range(Y_BUFS_MAX)]
-        # x in, no lock (the host waits for the x BD before it sends the first W of channel A): BD 0 the head columns of every row,
-        # BD 1 the x rows behind them (a ring of the two; the host starts a call with no head at BD 1).
+        w_lks = W_LOCKS_BCAST if n.W_BCAST else W_BUFS_MAX
+        # Explicit lock ids so the host can program BD lock words across any (parts, w_bufs, pool) turn ring.
+        w_free = [lock(mt, lock_id=MT_WFREE_ID0 + j, init=n.TOKENS, sym_name=f"{n.MT_WFREE_NAME}_{c}_{j}") for j in range(w_lks)]
+        w_ready = [lock(mt, lock_id=MT_WREADY_ID0 + j, init=0, sym_name=f"{n.MT_WREADY_NAME}_{c}_{j}") for j in range(w_lks)]
+        y_free = [lock(mt, lock_id=MT_YFREE_ID0 + j, init=R, sym_name=f"{n.MT_YFREE_NAME}_{c}_{j}") for j in range(Y_BUFS_MAX)]
+        y_full = [lock(mt, lock_id=MT_YFULL_ID0 + j, init=0, sym_name=f"{n.MT_YFULL_NAME}_{c}_{j}") for j in range(Y_BUFS_MAX)]
+        # x in, no lock (the host waits for the x BD before it sends the first W of channel A): BD 0 head, BD 1 x rows.
         chains = [Chain(DMAChannelDir.S2MM, MT_S2MM_X, [
             Bd(arena, None, None, offset=x_at, length=seg_ref * head_ref, sizes=(seg_ref, head_ref), strides=(pitch_ref, 1)),
             Bd(arena, None, None, offset=x_at + head_ref, length=seg_ref * x_ref, sizes=(seg_ref, x_ref), strides=(pitch_ref, 1))])]
-        # W in: channel A has the even pieces (buffers 2 i mod 3: 0, 2, 1), channel B the odd ones (1, 0, 2)
-        chains += [Chain(DMAChannelDir.S2MM, ch, [Bd(arena, w_free[j], w_ready[j], offset=w_at[j], length=w_words_ref,
-                                                     acquire_count=n.TOKENS, release_count=n.TOKENS)
-                                                  for j in [(2 * i + side) % W_BUFS_MAX for i in range(W_BUFS_MAX)]])
-                   for side, ch in enumerate((MT_S2MM_WA, MT_S2MM_WB))]
-        # A replay BD t has st[t] steps: BD t and BD t + 3 must differ, else aiecc merges the two blocks (a ring of 3 BDs).
-        st = [steps_ref - t // W_BUFS_MAX for t in range(TURNS_MAX)]
-        # x out to core r: a BD a turn (W buffer t mod 3), step by step, each step the 64 rows of its 32 k (64 B pieces a row apart)
-        for r in range(R):
-            chains.append(Chain(DMAChannelDir.MM2S, MT_MM2S_X[r], [
-                Bd(arena, w_ready[t % W_BUFS_MAX], w_free[t % W_BUFS_MAX], offset=x_at + r * L_TILE * pitch_ref,
-                   length=st[t] * L_TILE * (K_INNER // 2), sizes=(st[t], L_TILE, K_INNER // 2), strides=(K_INNER // 2, pitch_ref, 1))
+        if n.W_BCAST:
+            # 3-shim stream-broadcast W: shims 0, 1, 2 feed MT_S2MM (1, 6, 7), 2 ping-pong BDs per shim -> 6 W locks, up to 12 replay BDs.
+            chains += [Chain(DMAChannelDir.S2MM, ch, [
+                Bd(arena, w_free[2 * k + s], w_ready[2 * k + s], offset=w_at[k] + s, length=w_words_ref - s,
+                   acquire_count=n.TOKENS, release_count=n.TOKENS)
+                for s in range(2)])
+                for k, ch in enumerate(MT_S2MM_W_BCAST)]
+            st_w = [max(1, steps_ref - t // 2) for t in range(TURNS_BCAST)]
+            for r in range(R):
+                chains.append(Chain(DMAChannelDir.MM2S, MT_MM2S_X[r], [
+                    Bd(arena, w_ready[t % w_lks], w_free[t % w_lks], offset=x_at + t + r * L_TILE * pitch_ref,
+                       length=st_w[t] * L_TILE * (K_INNER // 2), sizes=(st_w[t], L_TILE, K_INNER // 2), strides=(K_INNER // 2, pitch_ref, 1))
+                    for t in range(TURNS_BCAST)]))
+            chains.append(Chain(DMAChannelDir.MM2S, MT_MM2S_W, [
+                Bd(arena, w_ready[t % w_lks], w_free[t % w_lks], offset=w_at[t % W_BUFS_MAX] + t,
+                   length=2 * st_w[t] * STEP_WORDS, sizes=(2, st_w[t], STEP_WORDS), strides=(1, STEP_WORDS, 1))
+                for t in range(TURNS_BCAST)]))
+        else:
+            # W in: channel A has the even pieces (buffers 2 i mod 3: 0, 2, 1), channel B the odd ones (1, 0, 2)
+            chains += [Chain(DMAChannelDir.S2MM, ch, [Bd(arena, w_free[j], w_ready[j], offset=w_at[j], length=w_words_ref,
+                                                         acquire_count=n.TOKENS, release_count=n.TOKENS)
+                                                      for j in [(2 * i + side) % W_BUFS_MAX for i in range(W_BUFS_MAX)]])
+                       for side, ch in enumerate((MT_S2MM_WA, MT_S2MM_WB))]
+            # Each BD t has a distinct static st[t] and offset so aiecc never merges two BDs; the host writes all active BD words.
+            st = [steps_ref - t // W_BUFS_MAX for t in range(TURNS_MAX)]
+            for r in range(R):
+                chains.append(Chain(DMAChannelDir.MM2S, MT_MM2S_X[r], [
+                    Bd(arena, w_ready[t % W_BUFS_MAX], w_free[t % W_BUFS_MAX], offset=x_at + t + r * L_TILE * pitch_ref,
+                       length=st[t] * L_TILE * (K_INNER // 2), sizes=(st[t], L_TILE, K_INNER // 2), strides=(K_INNER // 2, pitch_ref, 1))
+                    for t in range(TURNS_MAX)]))
+            chains.append(Chain(DMAChannelDir.MM2S, MT_MM2S_W, [
+                Bd(arena, w_ready[t % W_BUFS_MAX], w_free[t % W_BUFS_MAX], offset=w_at[t % W_BUFS_MAX] + t,
+                   length=2 * st[t] * STEP_WORDS, sizes=(2, st[t], STEP_WORDS), strides=(1, STEP_WORDS, 1))
                 for t in range(TURNS_MAX)]))
-        # W out: the piece once a turn, to the cores of the column. 2 passes: a pass dimension of step 0 (the verifier refuses a
-        # step 0: the static step is 1, the host writes 0 for a call with 2 passes).
-        w_pat = [dict(sizes=(2, st[t], STEP_WORDS), strides=(1, STEP_WORDS, 1)) if multi else {} for t in range(TURNS_MAX)]
-        chains.append(Chain(DMAChannelDir.MM2S, MT_MM2S_W, [
-            Bd(arena, w_ready[t % W_BUFS_MAX], w_free[t % W_BUFS_MAX], offset=w_at[t % W_BUFS_MAX], length=st[t] * STEP_WORDS, **w_pat[t])
-            for t in range(TURNS_MAX)]))
-        # y in from core r: for each panel of the group (for each pass) the tile of core r: [pass][panel][ROWS tiles][T]
-        y_pat = dict(sizes=(G, 2, T), strides=(R * T, G * R * T, 1)) if multi else dict(sizes=(G, T), strides=(R * T, 1))
+        # y in from core r: 4D [panel G][u POOL][pass P][T] -> laid out in y_buf as [u][pass][panel][R][T].
         for r in range(R):
             chains.append(Chain(DMAChannelDir.S2MM, MT_S2MM_Y0 + r, [
-                Bd(arena, y_free[j], y_full[j], offset=y_at[j] + r * T, length=G * (2 if multi else 1) * T, **y_pat)
+                Bd(arena, y_free[j], y_full[j], offset=y_at[j] + r * T, length=G_ref * 4 * T,
+                   sizes=(G_ref, 2, 2, T), strides=(R * T, 2 * G_ref * R * T, G_ref * R * T, 1))
                 for j in range(Y_BUFS_MAX)]))
-        # y out: the group buffer row by row, the G panels of a row in turn (2 passes: then the rows of pass 1)
+        # y out: 4D [u * pass][rows_p][G][half_out]; w_bcast reserves 10 BDs (5 starting at y0, 5 at y1) for TLAST-suppressed wave runs.
         rows_p = R * L_TILE
-        o_pat = (dict(sizes=(2, rows_p, G, half_out), strides=(G * R * T, half_out, R * T, 1)) if multi
-                 else dict(sizes=(rows_p, G, half_out), strides=(half_out, R * T, 1)))
+        y_out_slots = [(s ^ (k & 1), i) for i, (s, k) in enumerate([(s, k) for s in range(2) for k in range(5)])] if n.W_BCAST else [(j, j) for j in range(Y_BUFS_MAX)]
         chains.append(Chain(DMAChannelDir.MM2S, MT_MM2S_Y, [
-            Bd(arena, y_full[j], y_free[j], acquire_count=R, release_count=R, offset=y_at[j], length=seg_ref * G * half_out, **o_pat)
-            for j in range(Y_BUFS_MAX)]))
+            Bd(arena, y_full[j], y_free[j], acquire_count=R, release_count=R, offset=y_at[j] + idx, length=4 * rows_p * G_ref * half_out,
+               sizes=(4, rows_p, G_ref, half_out), strides=(G_ref * R * T, half_out, R * T, 1))
+            for j, idx in y_out_slots]))
 
         @memtile_dma(mt)
         def _(block):
@@ -423,8 +465,12 @@ def design(n):
                 core_tile(cores[c][r], c, r, call)
             mem_tile(mems[c], c)
             dma_flow(shims[c], n.SHIM_MM2S_X, mems[c], MT_S2MM_X)
-            dma_flow(shims[c], n.SHIM_MM2S_WA, mems[c], MT_S2MM_WA)
-            dma_flow(shims[c], n.SHIM_MM2S_WB, mems[c], MT_S2MM_WB)
+            if n.W_BCAST:
+                for sc, wch in enumerate(MT_S2MM_W_BCAST):
+                    flow(shims[sc], WireBundle.DMA, n.SHIM_MM2S_WA, mems[c], WireBundle.DMA, wch)
+            else:
+                dma_flow(shims[c], n.SHIM_MM2S_WA, mems[c], MT_S2MM_WA)
+                dma_flow(shims[c], n.SHIM_MM2S_WB, mems[c], MT_S2MM_WB)
             for r in range(R):
                 flow(mems[c], WireBundle.DMA, MT_MM2S_X[r], cores[c][r], WireBundle.Core, CORE_PORT_X)
                 flow(mems[c], WireBundle.DMA, MT_MM2S_W, cores[c][r], WireBundle.Core, CORE_PORT_W)

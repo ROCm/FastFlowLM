@@ -17,7 +17,7 @@ kernel (kernel/gdn_prefill.cc) and the host (host/gdn_prefill_seq.hpp)
 include gdn_prefill_params.hpp. Do not write its numbers again in C++.
 
 One program, for every L >= 1: the tokens go in chunks of CHUNK = 32 (the matrix products on the MMAC; a last
-chunk of fewer tokens has null tokens). The token-serial program that served L < 16 is in ../../deprecated/gdn_prefill
+chunk of fewer tokens has null tokens). The token-serial program that served L < 16 is in deprecated/gdn_prefill (removed in 01b1d046a, git history)
 (2026-11-12).
 
 For each v head h and token t (q, k l2-normed, q also times Q_SCALE):
@@ -198,7 +198,7 @@ def make_numbers(config):
     assert n.U_PIECES <= n.KB and (n.U_PIECES * n.MAT + n.LANES * n.LANES) // 2 <= n.PT_WORDS, \
         "the u' pieces fit in the chunk buffer and in a piece buffer"
     n.add("CK_VB", n.KB * n.MAT // 2, "Word of the v rows [CHUNK][VC] bf16 in the chunk buffer (after K^ | Q^ [KB][ROWS][LANES]).")
-    n.add("CK_WORDS", n.KB * n.MAT // 2 + n.CHUNK * n.VC // 2, "Words of the chunk buffer.")
+    n.add("CK_WORDS", n.KB * n.MAT // 2 + n.CHUNK * n.VC // 2 + 32, "Words of the chunk buffer (with 128 B ZOL tail pad).")
     # Scratch of a core (fp32 words): one lane a token
     for i, (name, doc) in enumerate((("A", "a"), ("B", "b"), ("DECAY", "the decay d"), ("BETA", "beta"),
                                      ("G", "G_i = d_0 .. d_i"), ("BG", "beta_i G_i"),
@@ -220,7 +220,7 @@ def make_numbers(config):
     n.add("PASS_ROWS", n.BD_WRAP_MAX // n.CHUNK * n.CHUNK,
           "Tokens of a pass: the most that fits the 12-bit wrap, a multiple of CHUNK and of T. The host cuts a longer call into passes.")
     assert n.PASS_ROWS % n.T == 0 and n.PASS_ROWS % n.CHUNK == 0 and 0 < n.PASS_ROWS <= n.BD_WRAP_MAX
-    n.add("STACK_BYTES", 6144, "Stack of a core.")
+    n.add("STACK_BYTES", 4096, "Stack of a core.")
     n.add("S_HALF_SLOTS", 2, "Half-state slots of a core (2 for a unit: the kernel holds one unit).")
     n.add("IN_SLOTS", 1, "Input slots of a core.")
     # Ping-pong buffer of a core (int32)
@@ -228,12 +228,12 @@ def make_numbers(config):
     n.add("PP_IDX_IN", 1, "Index in the ping-pong buffer: the slot of the next input block.")
     n.add("PP_IDX_OUT", 2, "Index in the ping-pong buffer: the slot of the next output.")
     n.add("PP_LEN", 3, "int32 in the ping-pong buffer of a core.")
-    # Shim DMA channels
-    n.add("SHIM_MM2S_S", 0, "Shim MM2S channel of the state.")
-    n.add("SHIM_MM2S_QK", 1, "Shim MM2S channel of q|k.")
-    n.add("SHIM_MM2S_V", 2, "Shim MM2S channel of v.")
-    n.add("SHIM_MM2S_AB", 3, "Shim MM2S channel of ab (and A, dt_bias).")
-    n.add("SHIM_S2MM_OUT", 0, "Shim S2MM channel of o and the state (the 4 cores of a column in turn).")
+    # Shim DMA channels: S and q|k read on AXI 0 (MM2S 0, 1); v, ab read and o/S write on AXI 1 (MM2S 2, 3, S2MM 1).
+    n.add("SHIM_MM2S_S", 0, "Shim MM2S channel of the state (AXI 0).")
+    n.add("SHIM_MM2S_QK", 1, "Shim MM2S channel of q|k (AXI 0).")
+    n.add("SHIM_MM2S_V", 2, "Shim MM2S channel of v (AXI 1).")
+    n.add("SHIM_MM2S_AB", 3, "Shim MM2S channel of ab (and A, dt_bias) (AXI 1).")
+    n.add("SHIM_S2MM_OUT", 1, "Shim S2MM channel of o and the state (AXI 1; the 4 cores of a column in turn).")
     # Shim BDs (the host sequence and the trace sequence use them). MM2S 0, 1 and S2MM 0 use BDs 0..15, MM2S 2, 3 and
     # S2MM 1 use BDs 16..31.
     n.add("SHIM_BD_S", 0, "Shim BD of the state, on MM2S SHIM_MM2S_S.")
@@ -243,8 +243,8 @@ def make_numbers(config):
     n.add("SHIM_BD_V_PRE", 31, "Shim BD of the filler v block, on MM2S SHIM_MM2S_V.")
     n.add("SHIM_BD_AB_PRE", 17, "Shim BD of A, dt_bias of the heads, on MM2S SHIM_MM2S_AB.")
     n.add("SHIM_BD_AB", 18, "Shim BD of a|b of the rounds, on MM2S SHIM_MM2S_AB.")
-    n.add("SHIM_BD_OUT", 2, "Shim BD of the o blocks of round 0 on S2MM SHIM_S2MM_OUT; its state is + 1, round j: + 2 j.")
-    assert n.SHIM_BD_OUT + 2 * n.NR_MAX <= n.SHIM_BD_QK_PRE, "the o and state BDs of all rounds fit in BDs 2 .. 13 (15 is the trace's)"
+    n.add("SHIM_BD_OUT", 19, "Shim BD of the o blocks of round 0 on S2MM SHIM_S2MM_OUT; its state is + 1, round j: + 2 j.")
+    assert n.SHIM_BD_OUT + 2 * n.NR_MAX <= n.SHIM_BD_V_PRE, "the o and state BDs of all rounds fit in BDs 19 .. 30"
     # make trace
     n.add("TRACE_L", 128, "L of the traced call (host/trace_gdn_prefill.cpp).")
     return n
@@ -279,11 +279,11 @@ def design(n, trace_size=0):
         # The low halves of a unit in bank 2, the high halves in bank 3
         s = [buffer(ct, half_ty, name=f"gp_s{i}_{tag}", mem_bank=2 + i % 2) for i in range(n.S_HALF_SLOTS)]
         inb = [buffer(ct, in_ty, name=f"gp_in{i}_{tag}", mem_bank=i) for i in range(n.IN_SLOTS)]
-        # GROUP 1: the input block (2 q, k heads) and the stack fill bank 0; the out slots go to bank 1
+        # GROUP 1: the input block (2 q, k heads) and the stack fill bank 0; the out slots and scr go to bank 1
         out = [buffer(ct, out_ty, name=f"gp_out{i}_{tag}", mem_bank=0 if n.QK_ROUND == 1 else 1) for i in range(2)]
-        scr = buffer(ct, scr_ty, name=f"gp_scr_{tag}", mem_bank=1)
-        rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, r))
-        pp = buffer(ct, pp_ty, name=f"gp_pp_{tag}")
+        scr = buffer(ct, scr_ty, name=f"gp_scr_{tag}", mem_bank=0 if n.QK_ROUND == 1 else 1)
+        rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, r), mem_bank=0)
+        pp = buffer(ct, pp_ty, name=f"gp_pp_{tag}", mem_bank=0)
         # the piece buffers beside the state halves (banks 2, 3), the chunk buffer in bank 1
         pt = [buffer(ct, pt_ty, name=f"gp_pt{i}_{tag}", mem_bank=2 + i) for i in range(2)]
         ck = buffer(ct, ck_ty, name=f"gp_ck_{tag}", mem_bank=1)
@@ -323,14 +323,15 @@ def design(n, trace_size=0):
         return rtp_lock
 
     def mem_tile(mt, c):
-        """The mem tile of column c."""
+        """The mem tile of column c: 22 buffers placed across disjoint 128-KiB hardware banks."""
         cores = range(n.CORES)
         slots = range(MT_SLOTS)
-        sb = [[buffer(mt, s_ty, name=f"gp_mt_s{r}_{i}_{c}") for i in slots] for r in cores]
-        qk = [buffer(mt, qk_ty, name=f"gp_mt_qk{i}_{c}") for i in slots]
-        vb = [buffer(mt, v_ty, name=f"gp_mt_v{i}_{c}") for i in slots]
-        ab = [buffer(mt, ab_ty, name=f"gp_mt_ab{i}_{c}") for i in slots]
-        ob = [[buffer(mt, out_ty, name=f"gp_mt_o{r}_{i}_{c}") for i in slots] for r in cores]
+        mt_step = 131264  # 128 KiB + 192 B (coprime to 24 64-B banks; disjoint 128-KiB banks)
+        sb = [[buffer(mt, s_ty, name=f"gp_mt_s{r}_{i}_{c}", address=(2 * r + i) * mt_step) for i in slots] for r in cores]
+        qk = [buffer(mt, qk_ty, name=f"gp_mt_qk{i}_{c}", address=(8 + i) * mt_step) for i in slots]
+        vb = [buffer(mt, v_ty, name=f"gp_mt_v{i}_{c}", address=(10 + i) * mt_step) for i in slots]
+        ab = [buffer(mt, ab_ty, name=f"gp_mt_ab{i}_{c}", address=(12 + i) * mt_step) for i in slots]
+        ob = [[buffer(mt, out_ty, name=f"gp_mt_o{r}_{i}_{c}", address=(14 + 2 * r + i) * mt_step) for i in slots] for r in cores]
 
         def pair():
             return lock(mt, init=1), lock(mt, init=0)  # free, full

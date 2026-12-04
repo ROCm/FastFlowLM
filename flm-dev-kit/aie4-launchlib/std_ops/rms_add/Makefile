@@ -1,17 +1,14 @@
-##===- rms_add/Makefile ------------------------------------------------===##
+##===- rms_add/Makefile ---------------------------------------------------===##
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-#
-# rms_add: h = x + r, y = rmsnorm(h) w over L rows, any L. One program: rms_add (mem tile rings, 12 cores).
-# The small-L program rms_add_s is in ../deprecated/rms_add (2026-11-12).
-#   make package    build/pkg/rms_add/: rms_add and include/ (the op's headers)
-#   make test       the tests on the NPU against the CPU reference (ARGS="..." passes options)
-#   make host       only the tests' hosts
-#   make package CONFIG=PATH OP_BLD=DIR   the same for other model numbers
-# Needs `source ~/setup.sh` for package (makefiles/op.mk has the steps).
 ##===---------------------------------------------------------------------===##
 
-OP := rms_add
-PROGRAMS := rms_add
 include $(dir $(lastword $(MAKEFILE_LIST)))../makefiles/op.mk
+
+test_io:
+	$(MAKE) test PKG=rms_noh DESIGN=bf16 CONFIG=${OP_DIR}/io_configs/out_h_none.toml OP_BLD=${OP_DIR}/build/rms_noh ARGS="${ARGS}"
+	$(MAKE) test PKG=mxint8_r_mx33 DESIGN=mxint8 CONFIG=${OP_DIR}/io_configs/r_mx33.toml OP_BLD=${OP_DIR}/build/mxint8_r_mx33 ARGS="${ARGS}"
+	$(MAKE) test PKG=mxint8_no_h DESIGN=mxint8 CONFIG=${OP_DIR}/io_configs/out_h_none.toml OP_BLD=${OP_DIR}/build/mxint8_no_h ARGS="${ARGS}"
+	$(MAKE) test PKG=mxint8_r_mx33_no_h DESIGN=mxint8 CONFIG=${OP_DIR}/io_configs/r_mx33_out_h_none.toml OP_BLD=${OP_DIR}/build/mxint8_r_mx33_no_h ARGS="${ARGS}"
+.PHONY: test_io

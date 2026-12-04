@@ -53,7 +53,7 @@ attn_prefill_row`; history: NOTES.md section 2):
   reciprocal a value), 2 chunks a core.
 - The rounds of a column are in at most 6 classes (rounds in a row, by L only; a shim BD with a repeat count each). A
   round reads the key blocks up to the key of the last token of its class (`class_blocks`), a multiple of 2 blocks.
-- Not as the report (`../redesign/attention/REPORT.md` 2.4): K and V^T are not resident in the mem tile, and there is
+- Not as the report (`../../redesign/attention/REPORT.md` 2.4): K and V^T are not resident in the mem tile, and there is
   no state store for long context: a core keeps its 64 q rows over all key blocks of its round, and each round reads K
   and V^T from DDR (measured: the rounds are core bound, the streams keep up).
 
@@ -117,10 +117,10 @@ Buffers of a call (`attn_prefill_row::metadata(L, kv_rows, gate_stride, hdr, q, 
 | scratch | `scratch_elems(kv_rows / 64)` bf16: the op writes V^T there and reads it back (the size of the V cache + 3 blocks) |
 | out | [L8][Q_HEADS][256] bf16 (rows >= L: garbage) |
 
-Build and test: `make -C attn_prefill test` (the row test and the chain `qk_norm_rope -> attn_prefill_row`). One shape:
+Build and test: `make -C attn_prefill/bf16 test` (the row test and the chain `qk_norm_rope -> attn_prefill_row`). One shape:
 `build/test_attn_prefill_row.exe --package build/pkg --prefill 256@1000 --calls 100 --reps 3`. Long context:
 `--prefill 256@30000 --calls 10` (the table of NOTES.md section 3: pos + L 4096 .. 32768). Adversarial scores: `--prefill
-64@4000a`. No chain: `--chain 0`. Trace: `make -C attn_prefill trace TRACE_PROGRAM=attn_prefill_row`, then `make dataflow
+64@4000a`. No chain: `--chain 0`. Trace: `make -C attn_prefill/bf16 trace TRACE_PROGRAM=attn_prefill_row`, then `make dataflow
 TRACE_PROGRAM=attn_prefill_row`. Engine use: NOTES.md section 8.
 
 ### attn_prefill_row: the kernel leaves (verified on one core, `bench_row/`, 2026-11-11)
@@ -212,7 +212,7 @@ BDW_LEN grows to 2 + 4 KV_HEADS words. The test makes its CPU reference from
 the config's numbers. Its chain runs qk_norm_rope and attn with the 35B
 numbers, so the Makefile gives them (TEST_OPS) only with the default config:
 
-    make -C attn_prefill test CONFIG=/abs/qwen3_5vl_npu/config/attn_prefill.toml OP_BLD=/abs/bld \
+    make -C attn_prefill/bf16 test CONFIG=/abs/qwen3_5vl_npu/config/attn_prefill.toml OP_BLD=/abs/bld \
         ARGS="--prefill 256@0,1024@0,64@16384 --max-l 16640"
 
 ## Sequence
@@ -238,10 +238,10 @@ written in whole groups of 8 rows, so their buffers must have L rounded up to 8
 
 ## Run
 
-    make -C attn_prefill test                      # all shapes below + the chain; rel L2 and us/call
-    make -C attn_prefill test ARGS="--prefill 256@30000 --rows 24 --reps 1"
-    make -C attn_prefill trace                     # 256 tokens at pos 1000, column 0: build/trace/attn_prefill/{summary,funcs}.txt
-    make -C attn_prefill dataflow
+    make -C attn_prefill/bf16 test                      # all shapes below + the chain; rel L2 and us/call
+    make -C attn_prefill/bf16 test ARGS="--prefill 256@30000 --rows 24 --reps 1"
+    make -C attn_prefill/bf16 trace                     # 256 tokens at pos 1000, column 0: build/trace/attn_prefill/{summary,funcs}.txt
+    make -C attn_prefill/bf16 dataflow
 
 The default shapes are the edges (L = 1, 7, 8, 9, 37, 64, 100, 128, 130, 256, 1024; pos 0 .. 4032 with a first
 block that ends inside the chunk). Each call is checked on `--rows` tokens (first, last, block edges, spread).
@@ -296,3 +296,38 @@ K / V block (V transposes and DDR traffic shared), not done here.
 One run of the long-context set timed out once (ERT_CMD_STATE_TIMEOUT on the
 L = 256, pos 30000 call, HWSCH_FAILURE, no uC report); three reruns and a
 60 ms call (L = 512, pos 30000) passed. Not understood.
+
+---
+
+# attn_prefill_mxint8 — prefill attention with an MXINT8 K / V cache (causal, L rows at pos, all 12 cores)
+
+```
+out[L][16][256] = sigmoid(gate) * softmax(q K^T / 16, causal) V    K, V = dequant(MXINT8 cache rows)
+```
+
+Copy of `attn_prefill` (program `attn_prefill_row`) with MX tensors: each cache row of a kv head is 8 MXINT8
+blocks of 33 B (`[E][32 int8]`, 264 B); q, out and the gate rows (the MX36 qkv of the dqmm) are MX36 (36 B units); the kernel decodes the gate in
+L1. The bf16 round math is as in `attn_prefill`. Decision 12 phase 1 only: the MX QK and the V dequant in L1 are not built (L1 blocker, NOTES.md).
+The dataflow of the rounds, floorplan and position independence: [../bf16/README.md](../bf16/README.md).
+The MX changes, PM, test and times: [NOTES.md](NOTES.md).
+
+## Program
+- `attn_prefill_mx` (`iron/attn_prefill_mx_design.py`, `kernel/attn_prefill_mx.cc`).
+- A launch starts with one dequant pass over all 12 cores (MX K / V to bf16 K and V^T blocks in the scratch buffer),
+  then runs the rounds of `attn_prefill`.
+- The runtime sequence (`host/attn_prefill_mxint8_seq.hpp`) runs on uC 0 only.
+- The op has no key or constant that limits L or pos + L.
+
+## Asm leaves
+- `kernel/asm_row/attn_asm.s` and `fin_asm.s` are generated and checked in. The Makefile does not regenerate them.
+- Regenerate (in `kernel/asm_row/`, `PEANO_BIN` = Peano bin dir):
+  `python3 gen_attn_asm.py -o attn_asm.s` and `python3 gen_fin_asm.py fin_asm.s`.
+- `attn_pv` has a zero-overhead loop with compact bundles. Only `_loop` and `_lend` are 32-B aligned, and the
+  `_lend` bundle uses the full form. The generator pads one body bundle to keep this (NOTES.md, PM).
+
+## Run
+```
+make -C attn_prefill/mxint8 package     # build the PDI / ELF
+make -C attn_prefill/mxint8 trace       # traced call (trace.toml; nogate: trace_nogate.toml)
+make -C attn_prefill/mxint8 test        # HW test (host/test_attn_prefill_mx.cpp), CPU ref = common/mxint8_ref.hpp
+```

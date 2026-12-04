@@ -20,7 +20,7 @@
 // a kernel argument pointed at its expert. Checked: sampled pairs' y against
 // cpux::expert_ffn (scale 1); time: best of --iters. The A/B against the
 // one-pass job programs (same y bits, 2026-11-12) is in
-// ../../deprecated/dqmm/host/test_dqmm.cpp.
+// deprecated/dqmm/host/test_dqmm.cpp (removed in 01b1d046a, git history).
 //
 // chain: the first case of four programs A B C D in one runlist A B C D C' C D'
 // (C', D': a second case of C's and D's program, else the first; the second C
@@ -32,8 +32,8 @@
 //   test_dqmm.exe --package DIR [--shapes qkv,z,...] [--L 256,1024,2048] [--calls 100] [--moe 1024] [--jobs 32]
 //                 [--rerun 0|1] [--dyn 0|1]
 //
-// --dyn 1: the MoE rounds run as the engine runs them, through npu_dynamic_list (every call a cold kernel). Default 0: one
-// runlist (a cold call, then warm calls), which can time out at random on some data (dqmm/NOTES.md section 7).
+// --dyn 1 (default): the MoE rounds run as the engine runs them, through npu_dynamic_list (every call a cold kernel).
+// --dyn 0: one warm runlist, which can time out at random on some data (dqmm/NOTES.md section 7).
 //
 //===----------------------------------------------------------------------===//
 
@@ -58,19 +58,19 @@ namespace {
 struct Proj {
   const char *name;
   int K;
-  bool glu, ab;
+  bool glu;
   int N;
 };
 // The projections of the model (the K of each is the model's: the op has no model number). A plain projection runs on the run-time image
 // dqmm with the M tiles that dqmm::image_tiles takes for its rows (the engine's dqmm::linear_metadata picks them, and the stream image dqmm_s
-// where it is faster: test_dqmm_s); the shared gate | up has GLU; ab is dqmm_ab (bf16 W).
+// where it is faster: test_dqmm_s); the shared gate | up has GLU.
 const Proj kProjs[] = {
-    {"qkv", D, false, false, LIN_QKV}, {"qkv_attn", D, false, false, ATT_QKV}, {"z", D, false, false, LIN_O},
-    {"router", D, false, false, MOE_ROUTER_ROWS}, {"out", LIN_O, false, false, D}, {"shared_gu", D, true, false, 2 * MOE_I},
-    {"down", MOE_I, false, false, D}, {"ab", dqmm_ab::K_TOTAL, false, true, dqmm::kRoundCols},
+    {"qkv", D, false, LIN_QKV}, {"qkv_attn", D, false, ATT_QKV}, {"z", D, false, LIN_O},
+    {"router", D, false, MOE_ROUTER_ROWS}, {"out", LIN_O, false, D}, {"shared_gu", D, true, 2 * MOE_I},
+    {"down", MOE_I, false, D},
 };
 /// The shape that a case of `p` runs at L rows.
-dqmm::Shape shape_of(const Proj &p, int L) { return p.ab ? dqmm::kAb : dqmm::img_shape(p.K, dqmm::image_tiles(p.K, L, p.glu), p.glu); }
+dqmm::Shape shape_of(const Proj &p, int L) { return dqmm::img_shape(p.K, dqmm::image_tiles(p.K, L, p.glu), p.glu); }
 
 /// Random Q4_K chunks: s, m < 64, S and M bf16 scaled so w stays O(scale).
 void random_chunks(uint8_t *w, size_t bytes, uint64_t seed, float scale) {
@@ -99,10 +99,10 @@ constexpr double kMaxRel = 1e-3, kMinCos = 0.99999;
 } // namespace
 
 int main(int argc, char **argv) {
-  std::string package, shapes = "qkv,qkv_attn,z,router,out,shared_gu,down,ab", lens = "1,33,64,100,256,1024",
+  std::string package, shapes = "qkv,qkv_attn,z,router,out,shared_gu,down", lens = "1,33,64,100,256,1024",
               moe = "256,1024";
   int iters = 5, jobs_per_call = 32, calls = 100;
-  bool rerun = true, dyn = false;
+  bool rerun = true, dyn = true;
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string o = argv[i];
     if (o == "--package") package = argv[i + 1];
@@ -146,14 +146,9 @@ int main(int argc, char **argv) {
       continue;
     }
     const int K = p->K;
-    const size_t wb = p->ab ? (size_t)K * dqmm::kRoundCols / 4 * 2 : q4kc::chunk_bytes(p->N, K);
+    const size_t wb = q4kc::chunk_bytes(p->N, K);
     xrt::bo w = xrt::ext::bo{device, wb};
-    if (p->ab) {
-      uint16_t *wp = w.map<uint16_t *>();
-      cpux::normal_fill(wb / 2, 3, [wp](size_t i, float v) { wp[i] = cpux::to_bf16(0.05f * v); });
-    } else {
-      random_chunks(w.map<uint8_t *>(), wb, 17 + p->N + K, 0.25f);
-    }
+    random_chunks(w.map<uint8_t *>(), wb, 17 + p->N + K, 0.25f);
     w.sync(XCL_BO_SYNC_BO_TO_DEVICE);
     for (const std::string &ls : split(lens)) {
       const int L = std::stoi(ls), Lp = dqmm::padded_rows(L);
@@ -168,11 +163,7 @@ int main(int argc, char **argv) {
       c.y.sync(XCL_BO_SYNC_BO_TO_DEVICE);
       const Bind bx{0, 0}, bw{1, 0}, by{2, 0};
       const int N = p->N;
-      std::unique_ptr<npu_utils::npu_metadata> meta;
-      if (s.bf16w)
-        meta = std::make_unique<dqmm::panel_metadata>(L, bx, bw, by);
-      else
-        meta = std::make_unique<dqmm::metadata>(s, L, N, bx, bw, by);
+      auto meta = std::make_unique<dqmm::metadata>(s, L, N, bx, bw, by);
       meta->rerun = rerun;
       apps[c.key] = npu.create_app(std::move(meta));
       for (int i = 0; i <= calls; ++i) npu.runlist("many_" + c.key).add(apps.at(c.key), {c.x, c.w, c.y});

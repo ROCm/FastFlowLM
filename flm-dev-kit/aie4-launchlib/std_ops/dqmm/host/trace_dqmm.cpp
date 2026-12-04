@@ -14,7 +14,6 @@
 
 #include "aie_trace.hpp" // NPU_Visualization/design/targets/aie4/host
 #include "cpu_ref.hpp"
-#include "dqmm_ab_params.hpp"
 #include "dqmm_params.hpp"
 #include "q4nx/q4k_chunk.hpp"
 
@@ -43,8 +42,8 @@ struct Prog {
 #define PROG(ns) {#ns, ns::K_TOTAL, ns::GLU, ns::BF16W, ns::TRACE_L, ns::TRACE_N, ns::N_TILE, ns::N_OUT}
 // (The run-time images have no trace of a call with its own K, M tiles and GLU: the design's runtime sequence of the trace build does not write the
 // RTP words and the mem tile words, host/dqmm_seq.hpp. dqmm_s, the stream image, has no trace build at all (stage D, 2026-11-13): its dataflow is
-// the one of the six static programs in ../../deprecated/dqmm/, which have one.)
-const Prog kProgs[] = {PROG(dqmm), PROG(dqmm_ab)};
+// the one of the six static programs in deprecated/dqmm/ (removed in 01b1d046a, git history), which have one.)
+const Prog kProgs[] = {PROG(dqmm)};
 #undef PROG
 
 float silu(float g) { return g / (1.0f + std::exp(-g)); }

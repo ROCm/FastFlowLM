@@ -1,0 +1,5 @@
+# `make trace` settings (NPU_Visualization/design/common/trace_config.py).
+# Column 0: the 3 q cores + 1 mem tile unit; one plain call of TRACE_L rows (iron/qk_norm_rope_mx_design.py).
+size = 4194304              # 4 MiB
+buffer_index = 7            # after the 7 tensors of the sequence (pos, qkv, norm, rope, q, k, v)
+trace_to_ddr_shim_col = 3   # shim column that writes the trace to DDR (col 3 is unused by the 3-col design)

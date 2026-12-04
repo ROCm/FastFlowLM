@@ -127,7 +127,6 @@ int main(int argc, char **argv) {
     // 65 jobs: no host limit (the engine takes at most 64; a larger count is not tested on the NPU: see the sweep logs of 2026-11-14)
     expect("build jobs 65 jobs (no host limit)", [&] { build_with([&] { return std::make_unique<dqmm::jobs_metadata>(2048, false, 64, 65, 2048, b0, b1, b2); }); });
     expect("build jobs N 100", [&] { build_with([&] { return std::make_unique<dqmm::jobs_metadata>(2048, false, 64, 4, 100, b0, b1, b2); }); }, "multiple of");
-    expect("build ab L 0", [&] { build_with([&] { return std::make_unique<dqmm::panel_metadata>(0, b0, b1, b2); }); }, "L 0");
     expect("build stream L 64 N 2048 (works)", [&] { build_with([&] { return std::make_unique<dqmm::stream_metadata>(2048, 64, 2048, b0, b1, b2); }); });
     expect("build stream L 0", [&] { build_with([&] { return std::make_unique<dqmm::stream_metadata>(2048, 0, 2048, b0, b1, b2); }); }, "L 0");
     expect("build stream N 100", [&] { build_with([&] { return std::make_unique<dqmm::stream_metadata>(2048, 8, 100, b0, b1, b2); }); }, "multiple of");

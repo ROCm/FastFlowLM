@@ -5,7 +5,7 @@
 //
 // The merge of two partials, the sigmoid of the gate and the gated output, with several independent
 // chains in flight (a loop with one chain a trip is latency-bound: 14 cycles for 2 vector ops).
-// The one-chain forms went out on 2026-11-12 (deprecated/attn has them). Include attn_core.hpp first.
+// The one-chain forms went out on 2026-11-12 (deprecated/attn (removed in 01b1d046a, git history) has them). Include attn_core.hpp first.
 //
 //===----------------------------------------------------------------------===//
 

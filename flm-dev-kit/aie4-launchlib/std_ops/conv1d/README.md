@@ -28,9 +28,8 @@ the DDR writes were 25 to 40 % slower, and noisy, with the short runs.
 L1 of a core: ring 11 KB, w 5.5 KB, y 2.8 KB, 4 fp32 rows of 2 rows (s, d, r0, c) 22 KB, in
 the 4 banks so that no loop reads and writes one bank.
 
-Each column has its own uC: the tokens of shim c go to its own `Controller32`, and
-`host/conv1d_seq.hpp` splits the sequence per column (`seq.uc(per_column)`). Per column:
-4 RTP words (L, written before the first push), 14 shim BDs (w, state, x for 4 cores; y, state_out), 1 token.
+The runtime sequence runs on uC 0 (all shim tokens route to column 0 `Controller32`). Per column:
+8 RTP words (`n` and `valid`, written before the first push), 14 shim BDs (w, state, x for 4 cores; y, state_out), 1 token.
 All BD chains are rings: w goes through the ring of a core in each launch and the kernel copies it to its w
 buffer. So each launch is the same sequence and the program can `rerun`.
 
@@ -39,7 +38,7 @@ buffer. So each launch is the same sequence and the program can `rerun`.
 `host/conv1d_seq.hpp`:
 
 ```cpp
-void conv1d::sequence(npu_utils::npu_sequence &seq, int L, Bind x, Bind w, Bind state_in, Bind y, Bind state_out);
+void conv1d::sequence(npu_utils::npu_sequence &seq, int L, Bind x, Bind w, Bind state_in, Bind y, Bind state_out, int valid = 0);
 ```
 
 | Bind | layout |
@@ -97,10 +96,10 @@ the same as before the change (the same y bits on normal data).
 ## Run
 
 ```
-make -C conv1d package     # build/pkg/conv1d/
-make -C conv1d test        # the test on the NPU; ARGS="--L 1,37,256,37o --calls 100"
-make -C conv1d trace       # build/trace/conv1d/studio.html, summary.txt, funcs.txt (one call, 256 rows)
-make -C conv1d dataflow    # build/trace/conv1d/dataflow.html (no run)
+make -C conv1d/bf16 package     # build/pkg/conv1d/
+make -C conv1d/bf16 test        # the test on the NPU; ARGS="--L 1,37,256,37o --calls 100"
+make -C conv1d/bf16 trace       # build/trace/conv1d/studio.html, summary.txt, funcs.txt (one call, 256 rows)
+make -C conv1d/bf16 dataflow    # build/trace/conv1d/dataflow.html (no run)
 PEANO_BIN=<peano>/bin python3 kernel/asm/gen_conv_asm.py kernel/asm/cv_conv2.s   # only after a change of the asm loop
 ```
 
@@ -115,3 +114,39 @@ Remove `build/*.exe` after you change `host/conv1d_seq.hpp` (the Makefile does n
 
 gdn_decode's `sequence_fused` does the decode conv itself; this app is for
 prefill (it still runs L = 1).
+
+---
+
+# conv1d_mxint8 — causal depthwise conv1d + activation, MX36 x in, MXINT8 y out (all 12 cores)
+
+```
+y[L][D/32 blocks] = MX(act(conv(state_in | dequant(x), w)))    state_out = last STATE_ROWS rows of (state_in | x)
+```
+
+`conv1d` with MX rows. x is `[L][36 D / 32 B]`: D / 32 MX36 units (4 x [E][8 int8], the y of `dqmm_mxint8`). The kernel
+makes each x row bf16 with the identity MX MMAC (exact). y is `[L][33 D / 32 B]`: D / 32 OCP MXINT8 blocks
+`[E8M0][32 int8]`, quantized by the core stream port (`put_ms_v32mxint8_ebs32`), bit-exact to `common/mxint8_ref`;
+the y row is the qkv row of `gdn_prefill_mxint8`. w and the state stay bf16.
+Base design: [../bf16/README.md](../bf16/README.md). Interface diff, results, bound, faults: [NOTES.md](NOTES.md).
+
+## Program
+- `conv1d_mxint8` (`iron/conv1d_mxint8_design.py`, `kernel/conv1d_mxint8.cc`, `host/conv1d_mxint8_seq.hpp`).
+- Activation from the config: `config.toml` (silu), `config_none.toml` (none). D must be a multiple of 512.
+- L is a run-time value (no limit). The runtime sequence runs on uC 0 only. `rerun` works.
+
+## Asm leaves
+- `kernel/asm/cv_conv2.s` (conv, as `conv1d`), `kernel/asm/rcy_put.s` and `kernel/asm/rcy_deq_put.s` (silu + MX put,
+  6 cycles a vector; `rcy_deq_put` also makes the next x rows bf16 in the same loop), `kernel/asm/cvt_deq_put.s`
+  (ACTIVATION none: MX put + the same deq). Generated and checked in; the
+  Makefile assembles them, it does not regenerate them.
+- Regenerate (in `kernel/asm/`, `PEANO_BIN` = Peano bin dir): `python3 gen_conv_asm.py cv_conv2.s`,
+  `python3 gen_rcy_asm.py` (writes `rcy_put.s`, `rcy_deq_put.s`, `cvt_deq_put.s`).
+
+## Run
+```
+make -C conv1d/mxint8 package
+make -C conv1d/mxint8 test       # silu; also makes the gdn_prefill_mxint8 / gdn_decode params headers (row check)
+make -C conv1d/mxint8 trace      # column 0, one call of TRACE_L rows; build/trace/conv1d_mxint8/
+build/test_conv1d_gdn_chain.exe --package build/pkg   # needs build/pkg/gdn_prefill_mxint8 (NOTES.md section 9)
+```
+The none build and test: NOTES.md section 9.

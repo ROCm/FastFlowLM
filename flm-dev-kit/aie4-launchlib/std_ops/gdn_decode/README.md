@@ -76,7 +76,7 @@ make test      # cold, chain and rerun checks against the CPU, timing (the heade
 make trace     # build/trace/gdn_decode/{studio.html, summary.txt, funcs.txt}: cores 0_2, 0_3 + the mem tile of column 0
 make dataflow  # build/trace/gdn_decode/dataflow.html (no run)
 # other shapes (V_HEADS 12, 24, 36, 48; QK_HEADS = V_HEADS / 2; Z_OFFSET 12288 at 48): a folder with gdn_decode.toml (the config),
-# conv1d.toml and conv1d/ (a copy of conv1d/build); the test maps the 35B data to the heads h % 32
+# conv1d.toml and conv1d/bf16 (a copy of conv1d/bf16/build); the test maps the 35B data to the heads h % 32
 make test CONFIG=/abs/dir/gdn_decode.toml OP_BLD=/abs/dir/gdn_decode
 ```
 

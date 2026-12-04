@@ -35,6 +35,7 @@ became one image, `dqmm_s` (K, group, GLU, N and L are numbers of the call).)
 | gdn_prefill | `gdn_prefill` | one program | passes of 4064 tokens; tested to 16384 |
 | rms_add | `rms_add` | one program | no cap on L |
 | rms_gated | `rms_gated` | one program | no cap on L |
+| vec_dot_proj | `vec_dot_proj` (bf16, mxint8; 2026-11-27) | one program; act an RTP code | y[t] = act(dot(x[t], w)); the shared-expert gate of both MoE engines |
 | moe_route | `moe_route` | one program | passes for long L |
 | vision_attn | `vision_attn_row` | one program | rows up to about 1 M; a unit outside the softmax range is NaN |
 | gdn_decode | `gdn_decode` | one program | decode, L = 1; 12 to 48 v heads; z inside the qkv Bind (it was `gdn_decode_qk_1`) |
@@ -42,7 +43,7 @@ became one image, `dqmm_s` (K, group, GLU, N and L are numbers of the call).)
 | moe | `moe_norm`, `moe` | `moe_norm` (one row); `moe` for rows > 1 | decode |
 | attn_fused | `attn_fused_s` (flags `HAS_QK_NORM`, `HAS_GATE`) | `attn_fused_s`; `attn_fused`, `attn_fused_r` were removed (git history: `deprecated/attn_fused/`) | decode |
 | mm | 6 run-time images since 2026-11-16: `mm_t8` (1 core a column), `mm_h6` (2 cores), `mm` (4 cores; splits s, m, b chosen at run time; replaced `mm_s8 mm_m6 mm_b4 mm_b6`), `mm_glu` (y = act(gate) up), streamed-K `mm_k`, `mm_glu_k` (any K; `plan()` picks them when K is above every resident image) | `mm::plan(k, L, N, act, bias, ..., glu)` picks the image and the y group (the least modelled time); K, N, L, bias, act, W buffers (2 or 3) are numbers of the call; act: 0 none, 1 GELU, 2 silu (GLU only) | the engine calls it for the vision tower; the LLM uses `dqmm`. PM 13956 B (10180 B `mm_glu`). The old 26 programs were removed (git history: `deprecated/mm_static`) |
-| dqmm | 4 programs since 2026-11-14: stage D (2026-11-13) plus `dqmm_k` (streamed K, any K a multiple of 256; `plan()` picks it for K > `X_K` and for a plain call with L <= 128 when its modelled cost is lower). `dqmm` = one run-time image for every use-once call (K, M tiles, GLU by the call; L <= 128 and the MoE jobs; config keys `X_K` 4096, `X_ROWS` 128), `dqmm_s` = one run-time stream image (K, group of 256 or 512 rows, GLU, N, L by the call; config key `STREAM_ROWS` 256), `dqmm_ab` (bf16 alpha \| beta; `AB_K`). The build stops if a mem tile cannot hold `X_K`. | `dqmm::linear_metadata(K, L, N, glu, ...)` and `jobs_metadata(K, glu, rows, ...)`: `plan()` picks the image and the group by a cost model | y bit-equal to the six old stream programs in every case that has one; median time new / old 1.04 (6 of 42 cases more than 10 % slower, 7 to 10 us); PM 15872 B (`dqmm`), 10580 B (`dqmm_s`), 4032 B (`dqmm_ab`); the use-once image is 8 to 41 % slower than the static programs it replaced (BENCHMARK section 3); see `dqmm/NOTES.md` section 1.8 |
+| dqmm | 4 programs since 2026-11-14: stage D (2026-11-13) plus `dqmm_k` (streamed K, any K a multiple of 256; `plan()` picks it for K > `X_K` and for a plain call with L <= 128 when its modelled cost is lower). `dqmm` = one run-time image for every use-once call (K, M tiles, GLU by the call; L <= 128 and the MoE jobs; config keys `X_K` 4096, `X_ROWS` 128), `dqmm_s` = one run-time stream image (K, group of 256 or 512 rows, GLU, N, L by the call; config key `STREAM_ROWS` 256), `dqmm_ab` (bf16 alpha \| beta; `AB_K`). The build stops if a mem tile cannot hold `X_K`. | `dqmm::linear_metadata(K, L, N, glu, ...)` and `jobs_metadata(K, glu, rows, ...)`: `plan()` picks the image and the group by a cost model | y bit-equal to the six old stream programs in every case that has one; median time new / old 1.04 (6 of 42 cases more than 10 % slower, 7 to 10 us); PM 15872 B (`dqmm`), 10580 B (`dqmm_s`), 4032 B (`dqmm_ab`); the use-once image is 8 to 41 % slower than the static programs it replaced (BENCHMARK section 3); see `dqmm/bf16/NOTES.md` section 1.8 |
 
 The programs of one family (`mm` images, `dqmm_s*`) share one design file and differ in a few numbers
 (rows a core, passes, group size). One selecting function (`plan()`) makes them one op for the caller.
@@ -80,7 +81,7 @@ Each folder had a README with the file list and the date (git history).
 | 8 | small-size variants of `mm_xr` (`_h`, `_k512_m`), vision `_hid` | decided 2026-11-13: gone; the 7 images replace them (10 % rule, 117 A/B cases) |
 | 9 | `mm` router at small L | decided 2026-11-13: gone with the static programs |
 | 10 | K limit of `mm` | decided 2026-11-13: config key `X_K` (4608 default); an image that cannot hold it stops the build. Changed 2026-11-16 (user): no `kcap` (merged image `mm`); a K above the resident images goes to `mm_k` / `mm_glu_k` |
-| 11 | mixed-runlist hang of `mm` (18 or more apps) | FIXED 2026-11-14: `cert::fill_idle` in the launch library (step 7e; `rms_add/NOTES.md` section 7) |
+| 11 | mixed-runlist hang of `mm` (18 or more apps) | FIXED 2026-11-14: `cert::fill_idle` in the launch library (step 7e; `rms_add/bf16/NOTES.md` section 7) |
 
 Open for speed (not for judgement): the cost of `fill_idle` at small L (3 us, op tests only), `plan()` misses and `linear_metadata` without rerun: [PROGRESS.md](PROGRESS.md) section 4.
 
@@ -109,7 +110,7 @@ One op with a knob, not a fusion. Speed gate: at most 3 % slower; the program me
 | 1 | `dequant` into `mm` (a weight-prep program) | none | the dequant kernel is a copy of the `dqmm` one (97 %); no other op or test uses `dequant` now (2026-11-14) | low | closed: `dequant` was removed in 01b1d046a (git history keeps it) |
 | 2 | `rms_add` + `rms_gated` | build knobs `HAS_ADD`, `HAS_GATE`, `HEAD` | about 40 %: row loop, w broadcast, sum of squares, ping-pong, the 3 x 4 skeleton; both at the DDR rate | medium | possible; two engine calls change; small gain |
 | 3 | `attn_prefill` + `vision_attn` | causal, gate, head dim, K / V source | about 30 %: 2 asm leaves and the design skeleton; PM of `attn_prefill_row` is 15904 B (224 B free) | high | not now: the data contracts differ (cache + V transposer against host-packed K, V^T) |
-| 4 | `mm` + `dqmm_s` (W as bf16 or Q4_K) | `W_FORMAT` | the `mm_xr` MMAC leaf | high | no: one image for both is not possible (`dqmm/NOTES.md`) |
+| 4 | `mm` + `dqmm_s` (W as bf16 or Q4_K) | `W_FORMAT` | the `mm_xr` MMAC leaf | high | no: one image for both is not possible (`dqmm/bf16/NOTES.md`) |
 
 Stay separate: `mvm` and `dqmm` (0 % shared dequant: `mvm` reduces first; `dqmm` at L 1 is 3.4 to 4.1 x slower); `moe` and `mvm`
 (fused decode block at the DDR floor); `moe` and `moe_route` (vector loop against a bitonic network); `attn_fused` and
@@ -130,5 +131,5 @@ Copied code inside ops (`add_norm`, Newton reciprocal, `norm_rope`) follows your
 - `mm` run-time (2026-11-13): one op, 7 images; K, N, L, bias, activation and the number of W buffers are numbers of the call; a tuned image stays only when more than 10 % faster.
   The 26 static programs went to `deprecated/mm_static` (now removed). The mixed-runlist hang was open on 2026-11-13; it is fixed (item 11 of section 4).
 - `gdn_decode` (2026-11-12): the C-kernel op went to `deprecated/gdn_decode_old`; the hand asm design (`gdn_decode_qk_1`) is `gdn_decode` and the engine calls it. The two were equal in speed; the kept one has no limit of 3 quads a column.
-- `dqmm` stage D (2026-11-13): one stream image `dqmm_s`; K, the group (256 or 512 rows), GLU, N and L are numbers of the call; the keys `D`, `V_DIM`, `MOE_I` are gone (`AB_K`, `X_K`, `X_ROWS`, `STREAM_ROWS` instead). The old six went to `deprecated/dqmm/before_stage_d` and `stage_d_ab` (now removed). Cold start needs a barrier over all uCs (`dqmm/NOTES.md` section 1.8).
+- `dqmm` stage D (2026-11-13): one stream image `dqmm_s`; K, the group (256 or 512 rows), GLU, N and L are numbers of the call; the keys `D`, `V_DIM`, `MOE_I` are gone (`AB_K`, `X_K`, `X_ROWS`, `STREAM_ROWS` instead). The old six went to `deprecated/dqmm/before_stage_d` and `stage_d_ab` (now removed). Cold start needs a barrier over all uCs (`dqmm/bf16/NOTES.md` section 1.8).
 - `fill_idle` stays ON (step 8, 2026-11-14; decided by the agent from the A/B, not by you): the engine ELFs use all 6 uCs, so it costs 0 there; the op tests pay 3 us at small L ([BENCHMARK_2026-11-14.md](BENCHMARK_2026-11-14.md) section 4). The switch is the 4th argument of `npu_app_manager`. Tell me if you want it off for some ELF.

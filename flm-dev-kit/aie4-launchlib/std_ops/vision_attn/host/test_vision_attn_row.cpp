@@ -14,7 +14,7 @@
 //
 // Gate: cosine >= 0.99999 and the excess sqrt(rel^2 - floor^2) <= 2e-3 (floor: the bf16 rounding of the out, so
 // rel L2 alone cannot be below it). The error source is the bf16 P. The old program (a unit = 64 q rows against all
-// key blocks) and the A/B of the two are in ../deprecated/vision_attn.
+// key blocks) and the A/B of the two are in deprecated/vision_attn (removed in 01b1d046a, git history).
 // Softmax range cases, the same gate: "<S>m": scores of later keys up to about 100 log2 units above those of block
 // 0. "<S>s": up to about 300 log2 units above. "<S>a" (adversarial): for every q row the last key has the largest
 // score, and each key 256 before it is 141 log2 units (98 in the natural-log score) lower: S 1024: 566 log2 units

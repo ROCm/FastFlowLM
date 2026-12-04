@@ -1,0 +1,32 @@
+# vision_attn/op.toml -- active manifest for op family vision_attn.
+
+[op]
+name = "vision_attn"
+default_design = "bf16"
+default_pkg = "vision_attn"
+
+[designs.bf16]
+namespace = "vision_attn_row"
+programs = ["vision_attn_row"]
+kernels = ["vision_attn_row"]
+seq = "host/vision_attn_seq.hpp"
+config = "config.toml"
+tests = ["test_vision_attn_row"]
+trace_program = "vision_attn_row"
+trace_host = "trace_vision_attn"
+trace_toml = "trace.toml"
+[designs.bf16.io]
+in = { q = "vattn_q", kv = "vattn_kv" }
+out = { out = "bf16" }
+notes = "sequence(S, R, q, kv, out, o_row, piece_override). out [R][o_row]."
+[[designs.bf16.combo]]
+name = "default"
+types = { q = "vattn_q", kv = "vattn_kv", out = "bf16" }
+mode = ""
+program = "vision_attn_row"
+api = "metadata"
+status = "general"
+
+[presets.vision_attn]
+design = "bf16"
+config = "config.toml"
