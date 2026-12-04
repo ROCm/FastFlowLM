@@ -238,6 +238,8 @@ committed only by the swap:
    `../src/xclbins/`, and do not change the NPU test harness (`../.github/script/npu_test/`) in this
    pull request: it is swap CI (above). A new family needs no `plan.py` entry (the pr tier then
    takes its smallest model); a pr-tier entry or a new suite goes in a pull request of its own.
+   So does a family that reasons even when asked not to (`ALWAYS_THINKS_FAMILIES` in `plan.py`):
+   land that line first, or its own pull request fails the chat tests' token budget.
 3. Push. `devkit-static` reports the engine's libraries and the model's kernel slots as pending
    (not in `../src/` yet); `devkit-engines` and `devkit-xclbins` build them; `devkit-stage` stages
    them as new files (declared by `engines.json` and `kernel_assignment.json`), so the product builds
