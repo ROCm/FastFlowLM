@@ -575,19 +575,31 @@ void HttpSession::start_client_disconnect_monitor(std::shared_ptr<CancellationTo
         return;
     }
 
-    // Peek asynchronously; never receive synchronously on the strand. A read readiness can be
-    // stale (the header read already took those bytes), and a blocking peek would then hold the
-    // strand, and with it this request's reply and deadline, until the peer sends or closes.
-    auto peek_byte = std::make_shared<char>(0);
-    socket_.async_receive(net::buffer(peek_byte.get(), 1), tcp::socket::message_peek,
-        net::bind_executor(strand_, [self = shared_from_this(), token, peek_byte](beast::error_code ec, std::size_t bytes) {
+    auto self = shared_from_this();
+    socket_.async_wait(tcp::socket::wait_read,
+        net::bind_executor(strand_, [self, token](beast::error_code ec) {
             // A watcher of an earlier request on this connection has nothing left to cancel.
             if (!token || token != self->cancellation_token_ || token->cancelled() || token->completed()) {
                 return;
             }
 
-            // Bytes waiting (a pipelined request) mean the peer is still there; none means EOF.
-            if (!ec && bytes == 0) ec = net::error::eof;
+            if (!ec) {
+                // Never block on the strand: a readiness can be stale (the header read already took
+                // those bytes), and a blocking peek would hold this request's reply and deadline
+                // until the peer sends or closes. Wait for the next readiness instead. The peek
+                // stays outside the reactor: a reactor receive that sees EOF stops the next header
+                // read from trying the socket first, so the connection would wait for its deadline.
+                if (!self->socket_.non_blocking()) self->socket_.non_blocking(true, ec);
+                char byte;
+                std::size_t bytes = 0;
+                if (!ec) bytes = self->socket_.receive(net::buffer(&byte, 1), tcp::socket::message_peek, ec);
+                if (ec == net::error::would_block || ec == net::error::try_again) {
+                    self->start_client_disconnect_monitor(token);
+                    return;
+                }
+                // Bytes waiting (a pipelined request) mean the peer is still there; none means EOF.
+                if (!ec && bytes == 0) ec = net::error::eof;
+            }
             // An opted-in client may read its reply after FIN, then the connection closes.
             if (ec == net::error::eof && self->server_.allow_request_half_close_) {
                 self->close_after_reply();
