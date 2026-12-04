@@ -66,6 +66,12 @@ public:
     /// \param MAX_L the KV cache length the caches were allocated with
     void forward(bf16* x, int L, int pos0, std::vector<minicpm5_moe_layer_buffers>& layers, uint32_t MAX_L);
 
+    /// \brief at load: what the first forward() of up to L tokens would otherwise
+    ///        set up itself (scratch, the host pool's threads, the batch runs and
+    ///        buffers), ~0.2 s of a cold 2K prefill. The batch buffers are sized for an
+    ///        even routing; a skewed one grows them on the way, as without this.
+    void prewarm(int L);
+
     // ---- where each weight is in a layer's proj buffer (see minicpm5_moe_model_def.cpp) ----
     // (every block is in the int8-mmul order; both layer kinds share the offsets
     // up to the routed region's size, so the views take the layer)
@@ -101,6 +107,7 @@ private:
     int capacity = 0;
     std::vector<bf16> xn, kvq_out, attn_out, proj_out, fused, hid;
     std::vector<float> logits, moe_sum;
+    minicpm5_moe_cpu::rope_table rope;   // this chunk's positions, every layer
     void _reserve(int L);
 
     void _attention_block(int layer, bf16* x, int L, int pos0, minicpm5_moe_layer_buffers& buf, uint32_t MAX_L);
@@ -114,9 +121,9 @@ private:
     void _moe_batched(int layer, int L, const std::vector<minicpm5_moe_cpu::expert_task>& tasks, bool dense,
                       minicpm5_moe_layer_buffers& buf);
     /// \brief groups a layer's experts are split into, pipelined against each other
-    ///        (MC5_BATCH_GROUPS). 2K warm: 1 group 3.61 s, 2: 3.40, 3: 3.49, 4: 3.62,
-    ///        6: 3.89 (more groups: more dispatches, and the host's memory traffic
-    ///        slows the runs it overlaps)
+    ///        (MC5_BATCH_GROUPS). 2K warm: 2 groups 1.50 s, 3: 1.50, 4: 1.49 (more
+    ///        groups hide more of the gather / scatter but add dispatches, and short
+    ///        chunks get small groups)
     int batch_groups = std::max(1, std::getenv("MC5_BATCH_GROUPS") ? std::atoi(std::getenv("MC5_BATCH_GROUPS")) : 2);
 
     // MC5_TIME_HOST=1: time per stage, summed over a forward() and printed at its end

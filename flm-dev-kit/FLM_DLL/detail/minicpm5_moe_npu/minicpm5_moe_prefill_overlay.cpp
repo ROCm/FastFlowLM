@@ -16,6 +16,7 @@
 #include <tuple>
 #include <vector>
 #include "minicpm5_moe_prefill_overlay.hpp"
+#include "minicpm5_moe_prefill_ops.hpp"
 #if !defined(FLM_USE_HRX)
 #include "launch/txn/elf.hpp"
 #endif
@@ -41,6 +42,17 @@ constexpr uint32_t OP_LOCK_REG = 0x1F000 + 16 * 15;    // core lock 15 value reg
 constexpr uint32_t DMA_CTRL_RESET = 0x2;               // bit 1 of a DMA channel control register
 constexpr int ROWS = 4, ATTN_COLS = 8, DQ_COLS = 8;
 constexpr int ATTN_ROWS_PER_ROUND = 128;               // q rows of one attention round (lc 16 x 8)
+
+/// \brief lap(acc): adds the time since the last lap (or reset) to acc
+struct stopwatch {
+    std::chrono::steady_clock::time_point t = std::chrono::steady_clock::now();
+    void reset() { t = std::chrono::steady_clock::now(); }
+    void lap(double& acc) {
+        const auto now = std::chrono::steady_clock::now();
+        acc += std::chrono::duration<double, std::micro>(now - t).count();
+        t = now;
+    }
+};
 
 void write_reg(npu_sequence* seq, uint32_t row, uint32_t col, uint32_t offset, uint32_t value) {
     seq->rtp_write(get_tile(row, col), offset, value);   // a plain register write
@@ -492,8 +504,11 @@ void minicpm5_moe_prefill_overlay::prepare_attention(int L, int pos0, uint32_t M
 
 void minicpm5_moe_prefill_overlay::attention(bf16* out, const bf16* q, int q_stride, buffer<bf16>& kv_cache) {
     const size_t DQ = desc.DQ;
-    for (int l = 0; l < attn_L; l++) memcpy(q_buf.data() + l * DQ, q + (size_t)l * q_stride, DQ * sizeof(bf16));
+    stopwatch sw;
+    minicpm5_moe_cpu::copy_rows(q_buf.data(), DQ, q, (size_t)q_stride, attn_L, DQ * sizeof(bf16));
+    sw.lap(copy_us);
     q_buf.sync_to_device((size_t)attn_L_pad * DQ);   // the buffer holds MAX_ROWS, this chunk is smaller
+    sw.lap(sync_us);
 
     // the switch (if any) is part of the run, so there is one run per op the array may come from
     auto it = attn_runs.find(configured);
@@ -503,11 +518,15 @@ void minicpm5_moe_prefill_overlay::attention(bf16* out, const bf16* q, int q_str
                      desc.num_kv_heads, desc.num_kv_heads / minicpm5_moe_desc::ATTN_COLS);
         it = attn_runs.emplace(configured, std::move(app)).first;
     }
+    sw.reset();
     it->second(o_buf, q_buf, kv_cache);
     configured = OP_ATTN;
+    sw.lap(attn_us);
 
     o_buf.sync_from_device((size_t)attn_L_pad * DQ);
-    memcpy(out, o_buf.data(), (size_t)attn_L * DQ * sizeof(bf16));
+    sw.lap(sync_us);
+    minicpm5_moe_cpu::copy_rows(out, DQ, o_buf.data(), DQ, attn_L, DQ * sizeof(bf16));
+    sw.lap(copy_us);
 }
 
 void minicpm5_moe_prefill_overlay::_ensure_mm_buffers(size_t x_elems, size_t y_elems) {
@@ -528,11 +547,14 @@ void minicpm5_moe_prefill_overlay::dequant_mm(bf16* y, const bf16* x, int L, buf
     _ensure_mm_buffers((size_t)L_pad * Din, (size_t)L_pad * Dout);
 
     // the padding rows only have to be finite; their output rows are dropped
-    memcpy(mm_x.data(), x, (size_t)L * Din * sizeof(bf16));
+    stopwatch sw;
+    minicpm5_moe_cpu::copy_rows(mm_x.data(), (size_t)Din, x, (size_t)Din, L, Din * sizeof(bf16));
     std::fill(mm_x.data() + (size_t)L * Din, mm_x.data() + (size_t)L_pad * Din, (bf16)0.0f);
+    sw.lap(copy_us);
     mm_x.sync_to_device((size_t)L_pad * Din);     // not the whole allocation: it is
                                                   // sized for the largest call, and the
                                                   // routed experts are the smallest
+    sw.lap(sync_us);
 
     // the switch (if any) is part of the run, so the op the array comes from is part of the key
     const dq_key key{L_pad, Din, Dout, configured, w_offset, channel_bytes};
@@ -543,11 +565,15 @@ void minicpm5_moe_prefill_overlay::dequant_mm(bf16* y, const bf16* x, int L, buf
         gen_dq_seq(app.seq(), configured, {{0, L, w_offset, channel_bytes}}, (uint32_t)Din, (uint32_t)Dout, false);
         it = dq_runs.emplace(key, std::move(app)).first;
     }
+    sw.reset();
     it->second(mm_y, mm_x, weights);
     configured = OP_DQ;
+    sw.lap(mm_us);
 
     mm_y.sync_from_device((size_t)L_pad * Dout);
-    memcpy(y, mm_y.data(), (size_t)L * Dout * sizeof(bf16));
+    sw.lap(sync_us);
+    minicpm5_moe_cpu::copy_rows(y, (size_t)Dout, mm_y.data(), (size_t)Dout, L, Dout * sizeof(bf16));
+    sw.lap(copy_us);
 }
 
 buffer<bf16>& minicpm5_moe_prefill_overlay::batch_buffer(int index, size_t elems) {
@@ -555,7 +581,10 @@ buffer<bf16>& minicpm5_moe_prefill_overlay::batch_buffer(int index, size_t elems
         while ((int)batch_extra.size() <= index - 2) batch_extra.push_back(std::make_unique<buffer<bf16>>());
     }
     buffer<bf16>& b = index == 0 ? mm_x : index == 1 ? mm_y : *batch_extra[index - 2];
-    if (b.size() < elems) b = buf_owner.create_bo_buffer<bf16>(elems);
+    if (b.size() < elems) {
+        b = buf_owner.create_bo_buffer<bf16>(elems);
+        b.sync_to_device();
+    }
     return b;
 }
 
@@ -606,19 +635,22 @@ void minicpm5_moe_prefill_overlay::prepare_batch(int slot, const std::vector<dq_
     lap(elf_us);
 }
 
-void minicpm5_moe_prefill_overlay::run_batch(int slot, buffer<bf16>& y, buffer<bf16>& x, buffer<u8>& weights) {
+void minicpm5_moe_prefill_overlay::run_batch(int slot, buffer<bf16>& y, buffer<bf16>& x, buffer<u8>& weights,
+                                             unsigned sync) {
     batch_slot& s = *slots.at(slot);
     if (s.x_elems == 0) return;
     if (s.from != configured) {
         throw std::logic_error("minicpm5_moe_prefill_overlay: batch run prepared for another op of the array");
     }
     assert(x.size() >= s.x_elems && y.size() >= s.y_elems);
-    x.sync_to_device(s.x_elems);
-    const auto t = std::chrono::steady_clock::now();
+    stopwatch sw;
+    if (sync & SYNC_X) x.sync_to_device(s.x_elems);
+    sw.lap(sync_us);
     s.app(y, x, weights);
     configured = OP_DQ;
-    run_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t).count();
-    y.sync_from_device(s.y_elems);
+    sw.lap(run_us);
+    if (sync & SYNC_Y) y.sync_from_device(s.y_elems);
+    sw.lap(sync_us);
 }
 
 void minicpm5_moe_prefill_overlay::dequant_mm_batch(buffer<bf16>& y, buffer<bf16>& x, const std::vector<dq_job>& jobs,

@@ -40,6 +40,10 @@ void lap(double& acc, host_clock::time_point& t) {
 ///        each, D columns) and its down (D rows, 512 columns)
 size_t expert_gate_up_bytes(const minicpm5_moe_desc& d) { return 2 * (size_t)(d.expert_width / 32) * (d.D / 256) * Q4K_BLOCK; }
 size_t expert_down_bytes(const minicpm5_moe_desc& d) { return (size_t)(d.D / 32) * (d.expert_width / 256) * Q4K_BLOCK; }
+
+/// the batched experts' buffer sets, as overlay batch_buffer() indices: x (and the
+/// down output) 3, the up_gate output (host GLU only) 2, the GLU output 2
+enum { X_SET = 0, F_SET = 3, H_SET = 5, SETS = 7 };
 }  // namespace
 
 // =============================================================================
@@ -120,10 +124,34 @@ void minicpm5_moe_prefill_context::_reserve(int L) {
     moe_sum.resize((size_t)L * D);
 }
 
+void minicpm5_moe_prefill_context::prewarm(int L) {
+    _reserve(L);
+    prefill_pool();   // its threads start here
+    if (!overlay || !MINICPM5_MOE_MM_ON_NPU || mm_forced_host) return;
+
+    // A MoE layer's batch rows (the dense layer has fewer): the shared expert's, then
+    // every routed expert's at an even share of the L * top_k routed tokens. A group
+    // closes on the job that reaches its share of them, the shared expert's at most.
+    using overlay_t = minicpm5_moe_prefill_overlay;
+    const int per_expert = (int)(((size_t)L * desc.top_k + desc.num_experts - 1) / desc.num_experts);
+    const size_t total = overlay_t::dq_rows(L) + (size_t)desc.num_experts * overlay_t::dq_rows(per_expert);
+    const int G = std::max(1, batch_groups);
+    const size_t rows = (total + G - 1) / G + overlay_t::dq_rows(L);
+    for (int g = 0; g < std::min(G, 3); g++) overlay->batch_buffer(X_SET + g, rows * desc.D);
+    for (int g = 0; g < std::min(G, 2); g++) {
+        if (host_glu) overlay->batch_buffer(F_SET + g, rows * 2 * desc.expert_width);
+        overlay->batch_buffer(H_SET + g, rows * desc.expert_width);
+    }
+    overlay->batch_slots(2 * G);
+}
+
 void minicpm5_moe_prefill_context::forward(bf16* x, int L, int pos0, std::vector<minicpm5_moe_layer_buffers>& layers, uint32_t MAX_L) {
     _reserve(L);
     std::fill(std::begin(stage_us), std::end(stage_us), 0.0);
-    if (overlay) overlay->seq_us = overlay->elf_us = overlay->run_us = 0.0;
+    if (overlay) {
+        overlay->seq_us = overlay->elf_us = overlay->run_us = 0.0;
+        overlay->sync_us = overlay->copy_us = overlay->mm_us = overlay->attn_us = 0.0;
+    }
     const host_clock::time_point t0 = host_clock::now();
 
     // the attention run is the same for every layer of this chunk (each on its own cache)
@@ -140,6 +168,7 @@ void minicpm5_moe_prefill_context::forward(bf16* x, int L, int pos0, std::vector
     // tokens would then take different code paths.
     experts_on_npu = mm_on_npu && L >= mm_npu_min;
     if (attn_on_npu) overlay->prepare_attention(L, pos0, MAX_L);
+    rope.build(L, desc, pos0);
 
     for (uint32_t layer = 0; layer < desc.num_hidden_layers; layer++) {
         _attention_block(layer, x, L, pos0, layers[layer], MAX_L);
@@ -163,6 +192,9 @@ void minicpm5_moe_prefill_context::forward(bf16* x, int L, int pos0, std::vector
         if (overlay) {
             std::cout << "    (of the routed experts: writing batched runs " << overlay->seq_us / 1000.0 << " ms, their ELF "
                       << overlay->elf_us / 1000.0 << " ms, the runs " << overlay->run_us / 1000.0 << " ms)" << std::endl;
+            std::cout << "    (overlay: BO syncs " << overlay->sync_us / 1000.0 << " ms, copies " << overlay->copy_us / 1000.0
+                      << " ms, dequant_mm runs " << overlay->mm_us / 1000.0 << " ms, attention runs "
+                      << overlay->attn_us / 1000.0 << " ms)" << std::endl;
         }
     }
 }
@@ -223,9 +255,6 @@ void minicpm5_moe_prefill_context::_attention_block(int layer, bf16* x, int L, i
     _mm(kvq_out.data(), kvqg(layer, *buf.proj), xn.data(), L, buf);
     lap(stage_us[S_MM_ATTN], t);
 
-    rope_kq(kvq_out.data(), L, desc, pos0);
-    lap(stage_us[S_ROPE_KV], t);
-
     kv_cache_view kv;
     kv.base = buf.kv_cache->data();
     kv.MAX_L = MAX_L;
@@ -234,7 +263,7 @@ void minicpm5_moe_prefill_context::_attention_block(int layer, bf16* x, int L, i
     // rows before pos0 may have come from the NPU: see them before writing ours
     if (pos0 > 0) buf.kv_cache->sync_from_device();
     lap(stage_us[S_SYNC], t);
-    store_kv(kv, kvq_out.data(), L, desc, pos0);
+    rope_store_kv(kvq_out.data(), L, desc, rope, kv, pos0);
     // Nothing to clean up past our rows: the engine keeps everything at or past the
     // context length zero (minicpm5_moe_npu::Impl::set_context_length), so the round the
     // attention reads beyond this chunk is already zeros.
@@ -337,12 +366,13 @@ void minicpm5_moe_prefill_context::_moe(int layer, bf16* x, int L, minicpm5_moe_
         _mm(ye.data(), expert_down(layer, task.expert, *buf.proj), he.data(), n, buf);
         lap(stage_us[S_MM_EXPERT], t);
         // a token appears once per expert, so rows never collide inside one task
-        #pragma omp parallel for num_threads(prefill_threads()) schedule(static)
-        for (int i = 0; i < n; i++) {
-            float* acc = moe_sum.data() + (size_t)task.tokens[i] * D;
-            const bf16* y = ye.data() + (size_t)i * D;
-            for (int d = 0; d < D; d++) acc[d] += task.weights[i] * (float)y[d];
-        }
+        prefill_pool().run(n, [&](int64_t i0, int64_t i1, int) {
+            for (int64_t i = i0; i < i1; i++) {
+                float* acc = moe_sum.data() + (size_t)task.tokens[i] * D;
+                const bf16* y = ye.data() + (size_t)i * D;
+                for (int d = 0; d < D; d++) acc[d] += task.weights[i] * (float)y[d];
+            }
+        });
         lap(stage_us[S_GLU_ADD], t);
     }
     add_rows_f32(x, moe_sum.data(), (size_t)L * D);
@@ -428,7 +458,6 @@ void minicpm5_moe_prefill_context::_moe_batched(int layer, int L, const std::vec
     const int G = (int)groups.size();
 
     // buffers: grown here, before any run uses them
-    enum { X_SET = 0, F_SET = 3, H_SET = 5, SETS = 7 };
     std::vector<buffer<bf16>*> xs(G), fs(G, nullptr), hs(G);
     {
         size_t need[SETS] = {};
@@ -477,29 +506,42 @@ void minicpm5_moe_prefill_context::_moe_batched(int layer, int L, const std::vec
         }
     });
 
+    // Syncs: x is flushed by gather and the down output invalidated by scatter, on
+    // this thread while the NPU runs another projection; the hidden rows are the
+    // NPU's alone (fused GLU), so they are never synced (host GLU: by the runs).
     std::future<void> npu;   // the run in flight
-    auto launch = [&](int id, buffer<bf16>* y, buffer<bf16>* x) {
-        npu = std::async(std::launch::async, [&, id, y, x] {
+    auto launch = [&](int id, buffer<bf16>* y, buffer<bf16>* x, unsigned sync) {
+        npu = std::async(std::launch::async, [&, id, y, x, sync] {
             ready[id].get();
-            overlay->run_batch(id, *y, *x, *buf.proj);
+            overlay->run_batch(id, *y, *x, *buf.proj, sync);
         });
     };
+    const unsigned up_sync = host_glu ? overlay_t::SYNC_Y : overlay_t::SYNC_NONE;
+    const unsigned down_sync = host_glu ? overlay_t::SYNC_X : overlay_t::SYNC_NONE;
     auto wait_npu = [&] {
         npu.get();
         lap(stage_us[S_MM_EXPERT], t);
     };
 
-    // gather: each real row is its token's normed input
+    // gather: each real row is its token's normed input. Streaming stores: the host
+    // never reads these rows back, and the flush then finds no dirty line
+    assert((D * sizeof(bf16)) % 64 == 0);
     auto gather = [&](int g) {
         const group_t& gr = groups[g];
         bf16* xd = xs[g]->data();
-        #pragma omp parallel for num_threads(prefill_threads()) schedule(static)
-        for (int r = 0; r < (int)gr.rows_of.size(); r++) {
-            const job_t& job = jobs[gr.rows_of[r].first];
-            const int i = gr.rows_of[r].second;
-            const int tok = job.task < 0 ? i : tasks[job.task].tokens[i];
-            memcpy(xd + (size_t)(job.row + i) * D, xn.data() + (size_t)tok * D, D * sizeof(bf16));
-        }
+        assert(reinterpret_cast<uintptr_t>(xd) % 64 == 0);
+        prefill_pool().run((int64_t)gr.rows_of.size(), [&](int64_t r0, int64_t r1, int) {
+            for (int64_t r = r0; r < r1; r++) {
+                const job_t& job = jobs[gr.rows_of[r].first];
+                const int i = gr.rows_of[r].second;
+                const int tok = job.task < 0 ? i : tasks[job.task].tokens[i];
+                const __m512i* src = reinterpret_cast<const __m512i*>(xn.data() + (size_t)tok * D);
+                __m512i* dst = reinterpret_cast<__m512i*>(xd + (size_t)(job.row + i) * D);
+                for (size_t k = 0; k < D * sizeof(bf16) / 64; k++) _mm512_stream_si512(dst + k, _mm512_loadu_si512(src + k));
+            }
+            _mm_sfence();
+        });
+        xs[g]->sync_to_device((size_t)gr.rows * D);
         lap(stage_us[S_GATHER], t);
     };
     // host GLU per row (MINICPM5_MOE_HOST_GLU); the shared expert's up|gate slabs are
@@ -509,35 +551,39 @@ void minicpm5_moe_prefill_context::_moe_batched(int layer, int L, const std::vec
         const group_t& gr = groups[g];
         const bf16* fd = fs[g]->data();
         bf16* hd = hs[g]->data();
-        #pragma omp parallel for num_threads(prefill_threads()) schedule(static)
-        for (int r = 0; r < (int)gr.rows_of.size(); r++) {
-            const job_t& job = jobs[gr.rows_of[r].first];
-            const size_t row = (size_t)job.row + gr.rows_of[r].second;
-            silu_glu_row(hd + row * W, fd + row * 2 * W, W, glu_piece(job));
-        }
+        prefill_pool().run((int64_t)gr.rows_of.size(), [&](int64_t r0, int64_t r1, int) {
+            for (int64_t r = r0; r < r1; r++) {
+                const job_t& job = jobs[gr.rows_of[r].first];
+                const size_t row = (size_t)job.row + gr.rows_of[r].second;
+                silu_glu_row(hd + row * W, fd + row * 2 * W, W, glu_piece(job));
+            }
+        });
         lap(stage_us[S_GLU_ADD], t);
     };
     // scatter: the shared expert (if in this group) starts each token's fp32 sum,
     // then the token's routed rows of this group, weighted, in task order
     auto scatter = [&](int g) {
         const group_t& gr = groups[g];
+        xs[g]->sync_from_device((size_t)gr.rows * D);
         const bf16* yd = xs[g]->data();
         const bool shared_here = jobs[gr.j0].task < 0;
-        #pragma omp parallel for num_threads(prefill_threads()) schedule(static)
-        for (int l = 0; l < L; l++) {
-            float* acc = moe_sum.data() + (size_t)l * D;
-            if (shared_here) {
-                const bf16* y = yd + (size_t)(jobs[gr.j0].row + l) * D;
-                for (int d = 0; d < D; d++) acc[d] = (float)y[d];
+        prefill_pool().run(L, [&](int64_t l0, int64_t l1, int) {
+            for (int64_t l = l0; l < l1; l++) {
+                float* acc = moe_sum.data() + (size_t)l * D;
+                if (shared_here) {
+                    const bf16* y = yd + (size_t)(jobs[gr.j0].row + l) * D;
+                    for (int d = 0; d < D; d += 16) _mm512_storeu_ps(acc + d, load_bfloat16_to_m512(y + d));
+                }
+                for (; at[l] < first[l + 1] && entry[at[l]].first < gr.j1; at[l]++) {
+                    const job_t& job = jobs[entry[at[l]].first];
+                    const int i = entry[at[l]].second;
+                    const __m512 w = _mm512_set1_ps(tasks[job.task].weights[i]);
+                    const bf16* y = yd + (size_t)(job.row + i) * D;
+                    for (int d = 0; d < D; d += 16)
+                        _mm512_storeu_ps(acc + d, _mm512_fmadd_ps(w, load_bfloat16_to_m512(y + d), _mm512_loadu_ps(acc + d)));
+                }
             }
-            for (; at[l] < first[l + 1] && entry[at[l]].first < gr.j1; at[l]++) {
-                const job_t& job = jobs[entry[at[l]].first];
-                const int i = entry[at[l]].second;
-                const float w = tasks[job.task].weights[i];
-                const bf16* y = yd + (size_t)(job.row + i) * D;
-                for (int d = 0; d < D; d++) acc[d] += w * (float)y[d];
-            }
-        }
+        });
         lap(stage_us[S_SCATTER], t);
     };
     // MC5_BATCH_CHECK=1: a finished run against the host (dequant_mm, silu_glu) on
@@ -546,6 +592,8 @@ void minicpm5_moe_prefill_context::_moe_batched(int layer, int L, const std::vec
     auto check = [&](int g, bool up) {
         if (!batch_check) return;
         const group_t& gr = groups[g];
+        for (buffer<bf16>* b : {xs[g], fs[g], hs[g]})   // the runs leave some unsynced
+            if (b) b->sync_from_device();
         double dot = 0, na = 0, nb = 0;
         std::vector<bf16> ref, f;
         for (int j = gr.j0; j < gr.j1; j++) {
@@ -587,18 +635,18 @@ void minicpm5_moe_prefill_context::_moe_batched(int layer, int L, const std::vec
     // U(g) writes the hidden rows (fused GLU) or the up|gate rows (host GLU)
     auto up_out = [&](int g) { return host_glu ? fs[g] : hs[g]; };
     gather(0);
-    launch(0, up_out(0), xs[0]);
+    launch(0, up_out(0), xs[0], up_sync);
     if (G > 1) gather(1);
     wait_npu();
     check(0, true);
     for (int g = 0; g < G; g++) {
-        if (g + 1 < G) launch(2 * (g + 1), up_out(g + 1), xs[g + 1]);
+        if (g + 1 < G) launch(2 * (g + 1), up_out(g + 1), xs[g + 1], up_sync);
         glu(g);
         if (g + 1 < G) {
             wait_npu();
             check(g + 1, true);
         }
-        launch(2 * g + 1, xs[g], hs[g]);   // down into the x buffer, which up_gate is done with
+        launch(2 * g + 1, xs[g], hs[g], down_sync);   // down into the x buffer, which up_gate is done with
         if (g >= 1) scatter(g - 1);
         if (g + 2 < G) gather(g + 2);
         wait_npu();

@@ -77,6 +77,9 @@ public:
     static int dq_rows(int rows);
     /// \brief staging buffer `index` of the batched runs, grown to at least `elems`
     ///        and kept (0 and 1 are also dequant_mm's own x / y staging)
+    /// \note A new buffer is flushed once (its zero fill), so one that only the NPU
+    ///       writes and reads never needs a sync again: no dirty host line is left
+    ///       to be written back over it.
     buffer<bf16>& batch_buffer(int index, size_t elems);
 
     /// \brief every job's y rows = its x rows W^T, all in ONE overlay run (one
@@ -96,7 +99,10 @@ public:
     /// \param from the op the array will be in when the run starts (current_op(),
     ///        or OP_DQ after another batch run)
     void prepare_batch(int slot, const std::vector<dq_job>& jobs, int Din, int Dout, int from, bool glu = false);
-    void run_batch(int slot, buffer<bf16>& y, buffer<bf16>& x, buffer<u8>& weights);
+    /// \param sync which of x (to the device, before) and y (back, after) the run
+    ///        syncs; the caller syncs the others itself, or the host never touches them
+    enum : unsigned { SYNC_NONE = 0, SYNC_X = 1, SYNC_Y = 2, SYNC_XY = 3 };
+    void run_batch(int slot, buffer<bf16>& y, buffer<bf16>& x, buffer<u8>& weights, unsigned sync = SYNC_XY);
     /// \brief at least n slots (not while any prepare / run is in flight)
     void batch_slots(int n);
     int current_op() const { return configured; }
@@ -104,6 +110,9 @@ public:
     /// \brief batch time, summed: writing the sequences, building their kernels
     ///        (ELF), whether or not hidden behind a run, and the runs themselves
     double seq_us = 0.0, elf_us = 0.0, run_us = 0.0;
+    /// \brief every op's time, summed: BO syncs, host copies in / out of the BOs, the
+    ///        dequant_mm and attention runs (not the batched ones)
+    double sync_us = 0.0, copy_us = 0.0, mm_us = 0.0, attn_us = 0.0;
 
     /// \brief can dequant_mm take this shape? (the host version takes any)
     static bool fits(int Din, int Dout) { return Din % 512 == 0 && Dout % 512 == 0; }

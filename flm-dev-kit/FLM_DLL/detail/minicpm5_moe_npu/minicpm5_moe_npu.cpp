@@ -9,6 +9,16 @@
 #include "minicpm5_moe_npu_detail.hpp"
 #include "npu_utils/runtime_wait.hpp"
 
+namespace {
+// MC5_TIME_HOST=1: print where each token's host time goes, in microseconds (the
+// same switch as the kernel host test in FLM_Xclbin/MiniCPM5/moe_decoding)
+const bool time_host = std::getenv("MC5_TIME_HOST") != nullptr;
+using host_clock = std::chrono::steady_clock;
+long us_between(host_clock::time_point a, host_clock::time_point b) {
+    return (long)std::chrono::duration_cast<std::chrono::microseconds>(b - a).count();
+}
+}  // namespace
+
 minicpm5_moe_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MAX_L)
     : config(config), npu(npu_instance) {
     current_context_length = 0;
@@ -123,6 +133,11 @@ void minicpm5_moe_npu::Impl::load_weights(Q4NX& q4nx) {
     desc.load_lm_head(q4nx, lm_head_weights);
     lm_head_weights.sync_to_device();
 
+    // the prefill's buffers and threads now, not in the first prompt's time to first token
+    const host_clock::time_point t0 = host_clock::now();
+    pctx->prewarm(std::min<int>(PREFILL_CHUNK, (int)MAX_L));
+    if (time_host) std::cout << "[minicpm5_moe time] prefill prewarm " << us_between(t0, host_clock::now()) << " us" << std::endl;
+
     clear_context();
 }
 
@@ -141,16 +156,6 @@ void minicpm5_moe_npu::Impl::_set_rope(int pos) {
         rope_rms_weights[l].sync_to_device();
     }
 }
-
-namespace {
-// MC5_TIME_HOST=1: print where each token's host time goes, in microseconds (the
-// same switch as the kernel host test in FLM_Xclbin/MiniCPM5/moe_decoding)
-const bool time_host = std::getenv("MC5_TIME_HOST") != nullptr;
-using host_clock = std::chrono::steady_clock;
-long us_between(host_clock::time_point a, host_clock::time_point b) {
-    return (long)std::chrono::duration_cast<std::chrono::microseconds>(b - a).count();
-}
-}  // namespace
 
 /// L = tokens already in the cache; prepares the runs for the token at position L
 void minicpm5_moe_npu::Impl::set_context_length(int L) {
