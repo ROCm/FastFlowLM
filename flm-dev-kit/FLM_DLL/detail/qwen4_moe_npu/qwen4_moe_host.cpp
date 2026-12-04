@@ -160,21 +160,11 @@ void ple_table::prefetch(const int32_t* rows, int n) const {
         if (rows[i] >= 0 && (size_t)rows[i] < this->n_rows) this->map.will_need((size_t)rows[i] * this->row_bytes, this->row_bytes);
 }
 
-// ---- model
-
-struct model::state {
-    int max_len = 0;
-    std::vector<int> tokens;   // the sequence so far (the n-gram hash reads the two before each token)
-};
-
-model::model() : w_(std::make_unique<weights>()), ple_(std::make_unique<ple_table>()), s_(std::make_unique<state>()) {}
-model::~model() = default;
+// ---- model (its state and forward pass: qwen4_moe_forward.cpp)
 
 const weights& model::w() const { return *w_; }
 const ple_table& model::ple() const { return *ple_; }
 int model::tensors_located() const { return located_; }
-int model::max_length() const { return s_->max_len; }
-int model::position() const { return (int)s_->tokens.size(); }
 
 namespace {
 
@@ -211,8 +201,8 @@ void model::load(const std::string& q4nx_path, const std::string& table_dir) {
             L.k = f.q(a + "k_proj.weight", qfmt::q80, KVD, D);
             L.v = f.q(a + "v_proj.weight", qfmt::q80, KVD, D);
             L.o = f.q(a + "o_proj.weight", qfmt::q80, D, QD);
-            L.q_norm = f.bf16(a + "q_norm.weight", {DH});
-            L.k_norm = f.bf16(a + "k_norm.weight", {DH});
+            L.q_norm = f.f32(a + "q_norm.weight", {DH});
+            L.k_norm = f.f32(a + "k_norm.weight", {DH});
             L.idx_q = f.bf16(a + "indexer.q_proj.weight", {IDX_NH * IDX_DH, D});
             L.idx_k = f.bf16(a + "indexer.k_proj.weight", {IDX_DH, D});
             L.idx_q_norm = f.f32(a + "indexer.q_norm.weight", {IDX_DH});
@@ -290,22 +280,10 @@ void model::load(const std::string& q4nx_path, const std::string& table_dir) {
            (size_t)f.meta_int("ple.table_file_size"));
 }
 
-void model::set_max_length(int max_len) {
-    if (max_len <= 0) throw std::runtime_error("qwen4_moe: max length must be positive");
-    if ((int)s_->tokens.size() > max_len) s_->tokens.clear();
-    s_->max_len = max_len;
-}
-
-void model::reset() { s_->tokens.clear(); }
-
 void model::embed_token(int id, float* out) const {
     if (id < 0 || id >= VOCAB) throw std::runtime_error("qwen4_moe: token id out of range");
     const u16* e = w_->embed + (size_t)id * D;
     for (int i = 0; i < D; i += 16) _mm512_storeu_ps(out + i, load_bf16x16(e + i));
-}
-
-void model::run(const int*, int, float*) {
-    throw std::runtime_error("qwen4_moe: the forward pass is not implemented yet");
 }
 
 }  // namespace q4m

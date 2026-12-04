@@ -24,7 +24,7 @@
         "q_norm": {
             "gguf_name": "blk.{bid}.attn_q_norm.weight",
             "q4nx_name": "model.layer.{bid}.self_attn.q_norm.weight",
-            "default_tensor_type": "BF16"
+            "default_tensor_type": "F32"
         },
         "k_proj": {
             "gguf_name": "blk.{bid}.attn_k.weight",
@@ -34,7 +34,7 @@
         "k_norm": {
             "gguf_name": "blk.{bid}.attn_k_norm.weight",
             "q4nx_name": "model.layer.{bid}.self_attn.k_norm.weight",
-            "default_tensor_type": "BF16"
+            "default_tensor_type": "F32"
         },
         "v_proj": {
             "gguf_name": "blk.{bid}.attn_v.weight",

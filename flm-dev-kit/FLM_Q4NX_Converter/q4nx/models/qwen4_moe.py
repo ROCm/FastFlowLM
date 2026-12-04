@@ -47,8 +47,9 @@ class Qwen4_A3B(__Q4NX_Converter, model_arch=ModelArch.QWEN4_A3B):
         shared expert, lm_head                 Q8_0 -> q8nx blocks
         token_embd                             any  -> BF16 (dequantized)
         router, shared-expert gate,
-        q/k/ssm norms, conv1d                  -> BF16 (as Qwen3.6)
-        mHC / indexer / PLE norms, ssm_a,
+        ssm norm, conv1d                       -> BF16 (as Qwen3.6; exact)
+        q/k norms (folded 1 + w, not exact in
+        BF16), mHC / indexer / PLE norms, ssm_a,
         ssm_dt, mHC inject, ple conv1d         -> F32
         indexer and PLE projections            BF16 pass-through
 

@@ -103,7 +103,7 @@ $(TARGET): $(OBJS)
 
 # tools/q4m_run.cpp drives the host model alone (no NPU, no engine library)
 harness: directories
-	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/q4m_run tools/q4m_run.cpp qwen4_moe_host.cpp
+	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/q4m_run tools/q4m_run.cpp qwen4_moe_host.cpp qwen4_moe_forward.cpp
 
 clean:
 	rm -rf $(BUILD_DIR)

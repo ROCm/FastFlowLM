@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -126,8 +127,8 @@ struct layer_weights {
     qmat q;                          // Q8_0 [2 QD] x D: all q heads, then all gate heads
     qmat k, v;                       // Q8_0 [KVD] x D
     qmat o;                          // Q8_0 [D] x QD
-    const u16* q_norm = nullptr;     // bf16 [DH]
-    const u16* k_norm = nullptr;
+    const float* q_norm = nullptr;   // [DH], folded 1 + w
+    const float* k_norm = nullptr;
     const u16* idx_q = nullptr;      // bf16 [IDX_NH IDX_DH][D]
     const u16* idx_k = nullptr;      // bf16 [IDX_DH][D]
     const float* idx_q_norm = nullptr;   // [IDX_DH]
@@ -215,9 +216,18 @@ public:
     /// \brief tokens so far
     int position() const;
 
-    /// \brief run n tokens
+    /// \brief run n tokens, in passes of at most set_chunk() tokens (the result does not depend on the chunk)
     /// \param logits if not null, [VOCAB] logits of the last token
     void run(const int* ids, int n, float* logits);
+    /// \brief run n tokens; each(i, logits) gets the [VOCAB] logits after token i, in order
+    void run_all(const int* ids, int n, const std::function<void(int, const float*)>& each);
+    /// \brief the most tokens one pass takes (default 512)
+    void set_chunk(int n);
+
+    /// \brief one pass of T tokens appended to the sequence: head[T][D] = the head mixer's output (lm_head's input)
+    void forward(const int* ids, int T, float* head);
+    /// \brief logits[T][VOCAB] = lm_head(head[T][D])
+    void lm_head(const float* head, int T, float* logits) const;
 
     /// \brief the input row of a token: embed[id] (every stream starts as it)
     void embed_token(int id, float* out) const;
