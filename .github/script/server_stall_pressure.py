@@ -64,15 +64,17 @@ class Mix:
         try:
             for n, (method, path, payload) in enumerate(ex, 1):
                 c.request(method, path, body=payload, headers={"Content-Type": "application/json"})
-                sock = c.sock
+                # http.client closes the socket after a "Connection: close" reply; an open
+                # makefile() keeps the descriptor alive so the EOF can still be read.
+                raw = c.sock.makefile("rb", buffering=0) if n == 100 else None
                 with c.getresponse() as r:
                     r.read()
                     if r.status != 200:
                         raise AssertionError(f"request {n}: status {r.status}")
-                if n == 100:
-                    sock.settimeout(self.timeout)
-                    if sock.recv(1) != b"":
-                        raise AssertionError("no EOF after the 100th reply")
+                if raw is not None:
+                    with raw:
+                        if raw.read(1) != b"":
+                            raise AssertionError("no EOF after the 100th reply")
                     c.close()
                     c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=self.timeout)
         finally:
