@@ -586,33 +586,25 @@ void HttpSession::start_client_disconnect_monitor(std::shared_ptr<CancellationTo
         return;
     }
 
-    auto self = shared_from_this();
-    socket_.async_wait(tcp::socket::wait_read,
-        net::bind_executor(strand_, [self, token](beast::error_code ec) {
+    // Peek asynchronously; never receive synchronously on the strand. A read readiness can be
+    // stale (the header read already took those bytes), and a blocking peek would then hold the
+    // strand, and with it this request's reply and deadline, until the peer sends or closes.
+    auto peek_byte = std::make_shared<char>(0);
+    socket_.async_receive(net::buffer(peek_byte.get(), 1), tcp::socket::message_peek,
+        net::bind_executor(strand_, [self = shared_from_this(), token, peek_byte](beast::error_code ec, std::size_t) {
             // A watcher of an earlier request on this connection has nothing left to cancel.
             if (!token || token != self->cancellation_token_ || token->cancelled() || token->completed()) {
                 return;
             }
-
-            if (ec) {
-                if (ec != net::error::operation_aborted && !token->completed()) {
-                    token->cancel();
-                    header_print("🔴 ", "Client socket wait failed; cancelling active request: " + ec.message());
-                }
+            // Bytes waiting (a pipelined request) mean the peer is still there.
+            if (!ec || ec == net::error::operation_aborted) {
                 return;
             }
-
-            char peek_buffer = 0;
-            boost::system::error_code peek_ec;
-            std::size_t bytes_read = self->socket_.receive(
-                net::buffer(&peek_buffer, 1),
-                boost::asio::socket_base::message_peek,
-                peek_ec);
-
-            if ((peek_ec || bytes_read == 0) && !token->completed()) {
-                token->cancel();
+            token->cancel();
+            if (ec == net::error::eof) {
                 header_print("🔴 ", "Client disconnected; cancelling active request");
-                return;
+            } else {
+                header_print("🔴 ", "Client socket failed; cancelling active request: " + ec.message());
             }
         }));
 }
