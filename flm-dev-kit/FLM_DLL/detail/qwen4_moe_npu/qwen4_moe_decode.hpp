@@ -7,9 +7,9 @@
 /// \note Every product is one run of the overlay: 16 stream cores, each fed one GEMV task (a header with x, then its
 ///       weight units) per run. Weights are reordered into the cores' units once, at construction, into per-layer
 ///       buffers: Q8_0 half blocks (16 rows x 256 columns) for every dense matrix, Q4_K blocks for the routed experts
-///       (reached by the hub at absolute addresses), bf16 rows for the router. The MoE run is router + top-8 +
-///       experts + the shared expert's down projection; the host does the rest (norms, gates, attention, the delta
-///       rule, the combines). XRT only.
+///       (reached by the hub at absolute addresses), bf16 rows for the router. The MoE run is the shared expert's
+///       gate | up + router + top-8 + experts + the shared expert's down projection; an mHC mixer is one run (down,
+///       then up); the host does the rest (norms, gates, attention, the delta rule, the combines). XRT only.
 #pragma once
 #include <memory>
 #include <string>
@@ -28,8 +28,8 @@ public:
     npu_decode(const npu_decode&) = delete;
     npu_decode& operator=(const npu_decode&) = delete;
 
-    void hc_down(int il, int mixer, const float* xn, float* lo) override;
-    void hc_up(int il, int mixer, const float* lo, float* gate) override;
+    /// \brief one run (down, silu on the cores, up); Q4M_NPU_UNFUSED=1: two runs, silu on the host
+    void hc(int il, int mixer, const float* xn, float* gate) override;
     void in_proj(int il, const float* x, float* y) override;
     void out_proj(int il, const float* o, float* out) override;
     void moe(int il, const float* x, float* out) override;

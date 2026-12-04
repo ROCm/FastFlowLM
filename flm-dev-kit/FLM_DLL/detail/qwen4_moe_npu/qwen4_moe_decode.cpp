@@ -14,6 +14,10 @@
 ///       A dense product is one round: its column blocks split S ways (nc <= 16 per task), the 16 / S channels of
 ///       a split each take G groups of nb units (one task), every channel the same shape. A product of several
 ///       matrices stacks their rows (in_proj: qkv | z | alpha | beta, or q | k | v).
+///       Two rounds can chain inside one run (OP_YX): the first writes its y to Impl::yh, the second's header unit is
+///       followed by those y units, and the cores sum the splits and make the second's x themselves: an mHC mixer
+///       (down, then up on silu(down x); the 1 / HC is folded into the down weights) and the shared expert (gate |
+///       up, then down on silu(gate) up, around the MoE). Q4M_NPU_UNFUSED=1: separate runs, the glue on the host.
 #ifndef FLM_USE_HRX
 #include "qwen4_moe_decode.hpp"
 
@@ -37,7 +41,8 @@ using clk = std::chrono::steady_clock;
 constexpr int UNIT = 4736, X_OFF = 128, Y_UNIT = 96;
 constexpr size_t Y_BYTES = Y_UNIT * sizeof(float);
 constexpr int CH = 16;
-constexpr int OP_EXPERT = 3, OP_DOT = 4, OP_TOPK = 5, OP_GEMV_Q8 = 8;
+constexpr int OP_EXPERT = 3, OP_DOT = 4, OP_TOPK = 5, OP_GEMV_Q8 = 8, OP_YX = 9;
+constexpr int X_BYTES = 8192;   // a core's x buffer (OP_YX reads the first round's y into it)
 constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
 const npu_tiles HUB = get_tile(5, 0);
 constexpr uint32_t HUB_ARGS = 0x8200, HUB_START_LOCK = 0x1F000 + 16 * 10;
@@ -53,7 +58,10 @@ constexpr size_t E_HDR = 7 * UNIT;             // experts: x hi
 constexpr size_t RY = 8 * UNIT;                // router logits, 2 units (the top-k reads them back)
 constexpr size_t TY = 10 * UNIT;               // top-k: int32 ids[8], float weights[8]
 constexpr size_t EY = TY + Y_BYTES;            // experts: slot e, half r at (e + 8 r) 16 y units
-constexpr size_t YD = EY + 16 * 16 * Y_BYTES;  // a dense round's y: channel c's G units at c G
+constexpr size_t U_HDR = EY + 16 * 16 * Y_BYTES;   // mHC up round: OP_YX (1 unit, the same for every mixer)
+constexpr size_t V_HDR = U_HDR + UNIT;         // shared expert down round: OP_YX (glu)
+constexpr size_t YD = V_HDR + UNIT;            // a dense round's y: channel c's G units at c G (a chained run's first
+                                               // round's at Impl::yh, past the second's)
 
 npu_it_channel chn(int r) { return r ? it_channel_1 : it_channel_0; }
 
@@ -73,10 +81,16 @@ float silu(float v) { return v / (1.0f + std::exp(-v)); }
 float sigmoid(float v) { return 1.0f / (1.0f + std::exp(-v)); }
 
 /// \brief rows 16 h .. 16 h + 15 of a q4nx Q8_0 block (d bf16 [g 8][row 32], q int8 [col 256][row 32]) as one unit
-///        of the kernel: d bf16 [g 8][row 16], then q [hp 2][kt 32][r 8][k 8] (row 8 hp + r, column 8 kt + k), zeros
-void q8_to_npu(u8* dst, const u8* src, int h) {
+///        of the kernel: d bf16 [g 8][row 16] (times ds, a power of 2: exact), then q [hp 2][kt 32][r 8][k 8] (row
+///        8 hp + r, column 8 kt + k), zeros
+void q8_to_npu(u8* dst, const u8* src, int h, float ds) {
     for (int g = 0; g < 8; g++)
-        for (int i = 0; i < 16; i++) std::memcpy(dst + 2 * (16 * g + i), src + 2 * (g * 32 + 16 * h + i), 2);
+        for (int i = 0; i < 16; i++) {
+            u16 d;
+            std::memcpy(&d, src + 2 * (g * 32 + 16 * h + i), 2);
+            if (ds != 1.0f) d = f2bf(bf2f(d) * ds);
+            std::memcpy(dst + 2 * (16 * g + i), &d, 2);
+        }
     for (int hp = 0; hp < 2; hp++)
         for (int kt = 0; kt < 32; kt++)
             for (int r = 0; r < 8; r++) {
@@ -167,8 +181,9 @@ int rows_of(std::initializer_list<qmat> parts) {
     return n;
 }
 
-/// \brief the weights of a round into its buffer: the stacked Q8_0 matrices parts, zero units past their rows
-void pack(const round_t& r, const std::vector<qmat>& parts, u8* base) {
+/// \brief the weights of a round into its buffer: the stacked Q8_0 matrices parts (times ds), zero units past their
+///        rows
+void pack(const round_t& r, const std::vector<qmat>& parts, u8* base, float ds = 1.0f) {
     int rows = 0;
     for (const qmat& q : parts) {
         if (q.fmt != qfmt::q80 || q.K != r.K || !q.data) throw std::runtime_error("qwen4_moe npu: a dense weight is not Q8_0 of the planned shape");
@@ -188,7 +203,7 @@ void pack(const round_t& r, const std::vector<qmat>& parts, u8* base) {
         size_t p = 0;
         while (u >= first[p + 1]) p++;
         const int lu = u - first[p];
-        q8_to_npu(dst, parts[p].block(lu / 2, s * r.nc + cb), lu % 2);
+        q8_to_npu(dst, parts[p].block(lu / 2, s * r.nc + cb), lu % 2, ds);
     }
 }
 
@@ -207,23 +222,49 @@ void gather(const round_t& r, const float* Yf, float* y) {
             }
 }
 
-/// \brief the round's commands: per channel its y, its header (the split's x), its weights (run argument 1); then
-///        wait for every channel's y
-void seq_round(npu_sequence* seq, const round_t& r) {
+/// \brief the round's commands: per channel its y (at y_off), its header (the split's x; yx: the one OP_YX unit at
+///        yx_hdr, then yx units of the first round's y at yh), its weights (run argument 1); then wait for every
+///        channel's y
+void seq_round(npu_sequence* seq, const round_t& r, size_t y_off = YD, int yx = 0, size_t yx_hdr = 0, size_t yh = 0) {
     for (int c = 0; c < CH; c++) {
         const int col = c % 8, rr = c / 8, s = c / r.cps();
-        seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(8 + rr), chn(rr), {0, 0, 0, (uint32_t)((YD + c * r.G * Y_BYTES) / 4)},
+        seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(8 + rr), chn(rr), {0, 0, 0, (uint32_t)((y_off + c * r.G * Y_BYTES) / 4)},
                                {1, 1, 1, (uint32_t)(r.G * Y_UNIT)}, {0, 0, 0, 1});
-        seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(2 * rr), chn(rr), {0, 0, 0, (uint32_t)(HDR + (size_t)s * r.xu * UNIT)},
-                               {1, 1, 1, (uint32_t)(r.xu * UNIT)}, {0, 0, 0, 1});
+        if (yx) {
+            seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(2 * rr), chn(rr), {0, 0, 0, (uint32_t)yx_hdr}, {1, 1, 1, (uint32_t)UNIT}, {0, 0, 0, 1});
+            seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(4 + rr), chn(rr), {0, 0, 0, (uint32_t)yh}, {1, 1, 1, (uint32_t)(yx * UNIT)},
+                                   {0, 0, 0, 1});
+        } else {
+            seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(2 * rr), chn(rr), {0, 0, 0, (uint32_t)(HDR + (size_t)s * r.xu * UNIT)},
+                                   {1, 1, 1, (uint32_t)(r.xu * UNIT)}, {0, 0, 0, 1});
+        }
         seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(2 * rr + 1), chn(rr), {0, 0, 0, (uint32_t)(r.w_off + c * r.w_ch)},
                                {1, 1, 1, (uint32_t)r.w_ch}, {0, 0, 0, 1});
     }
     for (int c = 0; c < CH; c++) seq->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
 }
 
-enum prof_cat { P_HCD, P_HCU, P_IN, P_OUT, P_SHGU, P_MOE, P_LM, P_N };
-const char* const PROF_NAME[P_N] = {"hc_down", "hc_up", "in_proj", "out_proj", "sh_gate_up", "moe", "lm_head"};
+enum prof_cat { P_HC, P_HCD, P_HCU, P_IN, P_OUT, P_SHGU, P_MOE, P_LM, P_N };
+const char* const PROF_NAME[P_N] = {"hc", "hc_down", "hc_up", "in_proj", "out_proj", "sh_gate_up", "moe", "lm_head"};
+
+/// \brief Q4M_NPU_UNFUSED=1: an mHC mixer as two runs (down, host silu, up), the shared expert's gate | up as a run of
+///        its own (host silu) before the MoE run
+bool unfused() {
+    static const bool on = std::getenv("Q4M_NPU_UNFUSED") && std::atoi(std::getenv("Q4M_NPU_UNFUSED")) > 0;
+    return on;
+}
+
+/// \brief the y units a chained round reads back
+int units_of(size_t bytes) { return (int)((bytes + UNIT - 1) / UNIT); }
+
+/// \brief the OP_YX header of round `second`, made from round `first`'s y (rows R; glu: x = silu(v[:R/2]) v[R/2:])
+void yx_header(u8* dst, const round_t& first, const round_t& second, int glu) {
+    const int K = glu ? first.rows() / 2 : first.rows();
+    if (second.K != K || second.S != 1 || K % 256 || (int)first.y_bytes() > X_BYTES || first.rows() > (glu ? 1024 : 512))
+        throw std::runtime_error("qwen4_moe npu: rounds that do not chain (OP_YX)");
+    const int h[10] = {OP_YX, second.G, second.nc, second.nb, first.S, first.G, first.nb, (int)first.y_bytes(), first.rows(), glu};
+    std::memcpy(dst, h, sizeof(h));
+}
 
 }  // namespace
 
@@ -240,13 +281,15 @@ struct npu_decode::Impl {
     // rounds (the layer buffer: hcd_a hcu_a hcd_f hcu_f shgu shd router out in; the head buffer: hcd hcu as hcd_a hcu_a)
     round_t hcd_a, hcu_a, hcd_f, hcu_f, shgu, shd, out, in_g, in_a, lmr;
     size_t router_off = 0;
+    size_t yh = 0;   // a chained run's first round's y, read back as hc_yu (mHC down) / sh_yu (shared gate | up) units
+    int hc_yu = 0, sh_yu = 0;
     npu_app *a_hcd_a = nullptr, *a_hcu_a = nullptr, *a_hcd_f = nullptr, *a_hcu_f = nullptr, *a_shgu = nullptr, *a_out = nullptr,
-            *a_in_g = nullptr, *a_in_a = nullptr, *a_lm = nullptr;
+            *a_in_g = nullptr, *a_in_a = nullptr, *a_lm = nullptr, *a_hc_a = nullptr, *a_hc_f = nullptr;
     std::vector<npu_app*> a_moe;
 
-    struct layer_runs { xrt::run hcd_a, hcu_a, hcd_f, hcu_f, shgu, out, in, moe; };
+    struct layer_runs { xrt::run hcd_a, hcu_a, hcd_f, hcu_f, hc_a, hc_f, shgu, out, in, moe; };
     std::vector<layer_runs> runs;
-    xrt::run head_hcd, head_hcu, lm_run;
+    xrt::run head_hcd, head_hcu, head_hc, lm_run;
 
     struct prof { long calls = 0; double run_ms = 0, total_ms = 0, bytes = 0; } pf[P_N];
 
@@ -264,12 +307,25 @@ struct npu_decode::Impl {
         return a;
     }
 
-    /// \brief the MoE of a layer: router (16 bf16 rows per channel) + top-k + the experts (the hub reaches gu / dn at
-    ///        their device addresses), then the shared expert's down projection (round shd, header at HDR)
-    npu_app* moe_app(buffer<u8>& gub, buffer<u8>& dnb) {
+    /// \brief an mHC mixer: round down (y at yh), then round up (OP_YX at U_HDR) on the down round's y
+    npu_app* hc_app(const round_t& down, const round_t& up) {
         npu_app* a = new_app();
         npu_sequence* seq = a->seq();
         seq->clear_cmds();
+        seq_round(seq, down, yh);
+        seq_round(seq, up, YD, hc_yu, U_HDR, yh);
+        seq->cmds2seq();
+        return a;
+    }
+
+    /// \brief the MoE of a layer: router (16 bf16 rows per channel) + top-k + the experts (the hub reaches gu / dn at
+    ///        their device addresses), then the shared expert's down projection: fused, after its gate | up round
+    ///        (header at HDR, y at yh) as the run's first, on its y (OP_YX at V_HDR); else on a header at HDR
+    npu_app* moe_app(buffer<u8>& gub, buffer<u8>& dnb, bool fused) {
+        npu_app* a = new_app();
+        npu_sequence* seq = a->seq();
+        seq->clear_cmds();
+        if (fused) seq_round(seq, shgu, yh);
         const uint64_t gu_a = gub.bo().address() + 0x80000000ull, dn_a = dnb.bo().address() + 0x80000000ull;
         // the BDs the hub points at the experts: linear, not started
         for (int col = 0; col < 8; col++)
@@ -306,7 +362,8 @@ struct npu_decode::Impl {
         }
         seq->npu_dma_wait(IT[0], S2MM, it_channel_1);
         for (int c = 0; c < CH; c++) seq->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
-        seq_round(seq, shd);
+        if (fused) seq_round(seq, shd, YD, sh_yu, V_HDR, yh);
+        else seq_round(seq, shd);
         seq->cmds2seq();
         return a;
     }
@@ -358,6 +415,17 @@ struct npu_decode::Impl {
         gather(r, reinterpret_cast<const float*>(io->data() + YD), y);
         pf[cat].total_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
     }
+
+    /// \brief gate = up . silu(down . xn / HC): one run (hc_app; the down weights carry the 1 / HC)
+    void hc(const round_t& down, const round_t& up, xrt::run& run, const float* xn, float* gate) {
+        const auto t0 = clk::now();
+        write_headers(down, xn);
+        io->sync_range_to_device(HDR, down.hdr_bytes());
+        exec(run, P_HC, (double)(down.bytes() + up.bytes()));
+        io->sync_range_from_device(YD, up.y_bytes());
+        gather(up, reinterpret_cast<const float*>(io->data() + YD), gate);
+        pf[P_HC].total_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+    }
 };
 
 npu_decode::npu_decode(npu_xclbin_manager& mgr, const std::string& xclbin, const weights& w) : p_(std::make_unique<Impl>()) {
@@ -393,9 +461,17 @@ npu_decode::npu_decode(npu_xclbin_manager& mgr, const std::string& xclbin, const
 
     int gmax = 0;
     for (const round_t* r : {&P.hcd_a, &P.hcu_a, &P.shgu, &P.shd, &P.out, &P.in_g, &P.in_a, &P.lmr}) gmax = std::max(gmax, r->G);
-    P.io = std::make_unique<buffer<u8>>(*P.am->get_device(), YD + (size_t)CH * gmax * Y_BYTES);
+    // the chained runs: the second round reads the first's y (all 16 channels') from yh, whole units
+    const bool uf = unfused();
+    P.yh = YD + std::max(P.hcu_a.y_bytes(), P.shd.y_bytes());
+    P.hc_yu = units_of(P.hcd_a.y_bytes());
+    P.sh_yu = units_of(P.shgu.y_bytes());
+    P.io = std::make_unique<buffer<u8>>(*P.am->get_device(),
+                                        std::max(YD + (size_t)CH * gmax * Y_BYTES, P.yh + (size_t)std::max(P.hc_yu, P.sh_yu) * UNIT));
     std::memset(P.io->data(), 0, P.io->size());
     {
+        yx_header(P.io->data() + U_HDR, P.hcd_a, P.hcu_a, 0);
+        yx_header(P.io->data() + V_HDR, P.shgu, P.shd, 1);
         int* rh = reinterpret_cast<int*>(P.io->data() + R_HDR);
         rh[0] = OP_DOT; rh[1] = 16; rh[2] = D; rh[3] = 1;
         int* th = reinterpret_cast<int*>(P.io->data() + T_HDR);
@@ -404,11 +480,16 @@ npu_decode::npu_decode(npu_xclbin_manager& mgr, const std::string& xclbin, const
     }
     P.io->sync_to_device();
 
-    P.a_hcd_a = P.dense_app(P.hcd_a);
-    P.a_hcu_a = P.dense_app(P.hcu_a);
-    P.a_hcd_f = P.dense_app(P.hcd_f);
-    P.a_hcu_f = P.dense_app(P.hcu_f);
-    P.a_shgu = P.dense_app(P.shgu);
+    if (uf) {
+        P.a_hcd_a = P.dense_app(P.hcd_a);
+        P.a_hcu_a = P.dense_app(P.hcu_a);
+        P.a_hcd_f = P.dense_app(P.hcd_f);
+        P.a_hcu_f = P.dense_app(P.hcu_f);
+        P.a_shgu = P.dense_app(P.shgu);
+    } else {
+        P.a_hc_a = P.hc_app(P.hcd_a, P.hcu_a);
+        P.a_hc_f = P.hc_app(P.hcd_f, P.hcu_f);
+    }
     P.a_out = P.dense_app(P.out);
     P.a_in_g = P.dense_app(P.in_g);
     P.a_in_a = P.dense_app(P.in_a);
@@ -421,9 +502,9 @@ npu_decode::npu_decode(npu_xclbin_manager& mgr, const std::string& xclbin, const
         const round_t& in = is_attn(il) ? P.in_a : P.in_g;
         P.lbo.push_back(std::make_unique<buffer<u8>>(*P.am->get_device(), in.w_off + in.bytes()));
         u8* base = P.lbo.back()->data();
-        pack(P.hcd_a, {L.hc_attn.down}, base);
+        pack(P.hcd_a, {L.hc_attn.down}, base, 1.0f / HC);
         pack(P.hcu_a, {L.hc_attn.up}, base);
-        pack(P.hcd_f, {L.hc_ffn.down}, base);
+        pack(P.hcd_f, {L.hc_ffn.down}, base, 1.0f / HC);
         pack(P.hcu_f, {L.hc_ffn.up}, base);
         pack(P.shgu, {L.sh_gate, L.sh_up}, base);
         pack(P.shd, {L.sh_down}, base);
@@ -465,14 +546,19 @@ npu_decode::npu_decode(npu_xclbin_manager& mgr, const std::string& xclbin, const
         P.dn.back()->sync_to_device();
         P.weight_bytes += P.lbo.back()->size() + P.gu.back()->size() + P.dn.back()->size();
 
-        P.a_moe.push_back(P.moe_app(*P.gu.back(), *P.dn.back()));
+        P.a_moe.push_back(P.moe_app(*P.gu.back(), *P.dn.back(), !uf));
         Impl::layer_runs& R = P.runs[il];
         buffer<u8>& lb = *P.lbo.back();
-        R.hcd_a = P.a_hcd_a->create_run(*P.io, lb);
-        R.hcu_a = P.a_hcu_a->create_run(*P.io, lb);
-        R.hcd_f = P.a_hcd_f->create_run(*P.io, lb);
-        R.hcu_f = P.a_hcu_f->create_run(*P.io, lb);
-        R.shgu = P.a_shgu->create_run(*P.io, lb);
+        if (uf) {
+            R.hcd_a = P.a_hcd_a->create_run(*P.io, lb);
+            R.hcu_a = P.a_hcu_a->create_run(*P.io, lb);
+            R.hcd_f = P.a_hcd_f->create_run(*P.io, lb);
+            R.hcu_f = P.a_hcu_f->create_run(*P.io, lb);
+            R.shgu = P.a_shgu->create_run(*P.io, lb);
+        } else {
+            R.hc_a = P.a_hc_a->create_run(*P.io, lb);
+            R.hc_f = P.a_hc_f->create_run(*P.io, lb);
+        }
         R.out = P.a_out->create_run(*P.io, lb);
         R.in = (is_attn(il) ? P.a_in_a : P.a_in_g)->create_run(*P.io, lb);
         R.moe = P.a_moe.back()->create_run(*P.io, lb);
@@ -481,15 +567,19 @@ npu_decode::npu_decode(npu_xclbin_manager& mgr, const std::string& xclbin, const
                          std::chrono::duration<double>(clk::now() - t0).count());
     }
     P.head = std::make_unique<buffer<u8>>(*P.am->get_device(), P.hcu_a.w_off + P.hcu_a.bytes());
-    pack(P.hcd_a, {w.hc_head.down}, P.head->data());
+    pack(P.hcd_a, {w.hc_head.down}, P.head->data(), 1.0f / HC);
     pack(P.hcu_a, {w.hc_head.up}, P.head->data());
     P.head->sync_to_device();
     P.lm = std::make_unique<buffer<u8>>(*P.am->get_device(), P.lmr.bytes());
     pack(P.lmr, {w.lm_head}, P.lm->data());
     P.lm->sync_to_device();
     P.weight_bytes += P.head->size() + P.lm->size();
-    P.head_hcd = P.a_hcd_a->create_run(*P.io, *P.head);
-    P.head_hcu = P.a_hcu_a->create_run(*P.io, *P.head);
+    if (uf) {
+        P.head_hcd = P.a_hcd_a->create_run(*P.io, *P.head);
+        P.head_hcu = P.a_hcu_a->create_run(*P.io, *P.head);
+    } else {
+        P.head_hc = P.a_hc_a->create_run(*P.io, *P.head);
+    }
     P.lm_run = P.a_lm->create_run(*P.io, *P.lm);
     std::fprintf(stderr, "qwen4_moe npu: %.2f GB of weights in %.1f s; rounds (S nc nb G): in %d %d %d %d / %d %d %d %d, out %d %d %d %d, lm_head %d %d %d %d\n",
                  P.weight_bytes / 1e9, std::chrono::duration<double>(clk::now() - t0).count(), P.in_g.S, P.in_g.nc, P.in_g.nb, P.in_g.G, P.in_a.S,
@@ -500,16 +590,18 @@ npu_decode::~npu_decode() = default;
 
 size_t npu_decode::weight_bytes() const { return p_->weight_bytes; }
 
-void npu_decode::hc_down(int il, int mixer, const float* xn, float* lo) {
+void npu_decode::hc(int il, int mixer, const float* xn, float* gate) {
     Impl& P = *p_;
-    if (mixer == 2) P.dense(P.hcd_a, P.head_hcd, P_HCD, xn, lo);
-    else P.dense(mixer ? P.hcd_f : P.hcd_a, mixer ? P.runs[il].hcd_f : P.runs[il].hcd_a, P_HCD, xn, lo);
-}
-
-void npu_decode::hc_up(int il, int mixer, const float* lo, float* gate) {
-    Impl& P = *p_;
-    if (mixer == 2) P.dense(P.hcu_a, P.head_hcu, P_HCU, lo, gate);
-    else P.dense(mixer ? P.hcu_f : P.hcu_a, mixer ? P.runs[il].hcu_f : P.runs[il].hcu_a, P_HCU, lo, gate);
+    const bool f = mixer == 1;
+    const round_t &down = f ? P.hcd_f : P.hcd_a, &up = f ? P.hcu_f : P.hcu_a;
+    if (!unfused()) {
+        P.hc(down, up, mixer == 2 ? P.head_hc : f ? P.runs[il].hc_f : P.runs[il].hc_a, xn, gate);
+        return;
+    }
+    float lo[HC_RANK];   // down . xn / HC
+    P.dense(down, mixer == 2 ? P.head_hcd : f ? P.runs[il].hcd_f : P.runs[il].hcd_a, P_HCD, xn, lo);
+    for (float& v : lo) v = silu(v);
+    P.dense(up, mixer == 2 ? P.head_hcu : f ? P.runs[il].hcu_f : P.runs[il].hcu_a, P_HCU, lo, gate);
 }
 
 void npu_decode::in_proj(int il, const float* x, float* y) {
@@ -527,10 +619,15 @@ void npu_decode::out_proj(int il, const float* o, float* out) {
 
 void npu_decode::moe(int il, const float* x, float* out) {
     Impl& P = *p_;
-    // shared expert: gate and up (one round), h = silu(gate) up
-    std::vector<float> gu(2 * SFF), h(SFF);
-    P.dense(P.shgu, P.runs[il].shgu, P_SHGU, x, gu.data());
-    for (int i = 0; i < SFF; i++) h[i] = silu(gu[i]) * gu[SFF + i];
+    const bool uf = unfused();
+    std::vector<float> h;
+    if (uf) {
+        // shared expert: gate and up (a run of its own), h = silu(gate) up
+        std::vector<float> gu(2 * SFF);
+        h.resize(SFF);
+        P.dense(P.shgu, P.runs[il].shgu, P_SHGU, x, gu.data());
+        for (int i = 0; i < SFF; i++) h[i] = silu(gu[i]) * gu[SFF + i];
+    }
 
     const auto t0 = clk::now();
     u8* io = P.io->data();
@@ -542,9 +639,11 @@ void npu_decode::moe(int il, const float* x, float* out) {
         rx[D + i] = f2bf(x[i] - bf2f(hi));
         ex[i] = hi;
     }
-    P.write_headers(P.shd, h.data());
+    // fused: the run starts with the shared expert's gate | up round on x and makes the down round's x itself
+    if (uf) P.write_headers(P.shd, h.data());
+    else P.write_headers(P.shgu, x);
     P.io->sync_range_to_device(HDR, RY);
-    const double bytes = (double)(16 * 16 * UNIT) + (double)TOPK * 2 * (GU_HALF + DN_HALF) + (double)P.shd.bytes();
+    const double bytes = (double)(16 * 16 * UNIT) + (double)TOPK * 2 * (GU_HALF + DN_HALF) + (double)P.shd.bytes() + (uf ? 0.0 : (double)P.shgu.bytes());
     P.exec(P.runs[il].moe, P_MOE, bytes);
     P.io->sync_range_from_device(TY, YD - TY + P.shd.y_bytes());
 
@@ -583,6 +682,7 @@ void npu_decode::print_profile(int tokens) {
     std::fprintf(stderr, "npu decode profile, per token (%d tokens):\n  %-11s %6s %9s %9s %6s %8s\n", tokens, "product", "runs", "run ms", "total ms", "%",
                  "GB/s");
     for (int c = 0; c < P_N; c++) {
+        if (!P.pf[c].calls) continue;
         const auto& p = P.pf[c];
         std::fprintf(stderr, "  %-11s %6.1f %9.2f %9.2f %5.1f%% %8.1f\n", PROF_NAME[c], (double)p.calls / tokens, p.run_ms / tokens, p.total_ms / tokens,
                      100.0 * p.total_ms / std::max(total, 1e-9), p.run_ms > 0 ? p.bytes / p.run_ms / 1e6 : 0.0);

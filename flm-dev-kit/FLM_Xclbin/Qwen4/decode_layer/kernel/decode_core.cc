@@ -15,6 +15,12 @@
 //   OP_GEMV_Q4K  [1] groups, [2] col blocks nc, [3] row blocks per group nb (1-3), x = nc * 256 bf16: y = W x, the
 //                weights as [group][cb][nb blocks]; one y unit per group, row 32 b + i of the group at y[32 b + i]
 //   OP_GEMV_Q8   the same for Q8_0 half blocks, nb 1-6: row 16 b + i of the group at y[16 b + i]
+//   OP_YX        OP_GEMV_Q8 ([1]-[3] as there) whose x is made here from the y units of an earlier Q8 round of the
+//                same run, which follow the header unit: [4] its splits S, [5] its groups per channel Gd, [6] its nb,
+//                [7] its y bytes (16 Gd 96 floats, <= 8 KB), [8] its rows R (<= 1024, n x a multiple of 256), [9] glu;
+//                v = the R rows (splits summed): x = bf16(silu(v)) (R = 256 nc, the mHC down -> up; the host folds
+//                the mHC scale into the down weights), glu: bf16(silu(v[:R/2]) v[R/2:]) (R = 512 nc, the shared
+//                expert's gate | up -> down)
 //   OP_DOT       [1] rows nd, [2] length n (a multiple of 64, <= 2304), [3] 1: x as bf16 hi then lo (2 n each),
 //                0: hi only; then nd units, one bf16 row each: y[i] = row i . x, fp32 accumulation, 96 per y unit
 //   OP_EXPERT    x = 2048 bf16: half `row` of one expert (Q4_K): gate / up, silu(gate) up, the halves of h meet in
@@ -32,7 +38,7 @@
 static constexpr int UNIT = 4736;
 static constexpr int RING = 4;
 static constexpr int X_OFF = 128;
-static constexpr int OP_SINK = 1, OP_GEMV_Q4K = 2, OP_EXPERT = 3, OP_DOT = 4, OP_TOPK = 5, OP_GEMV_Q8 = 8, OP_GLUE = 16;
+static constexpr int OP_SINK = 1, OP_GEMV_Q4K = 2, OP_EXPERT = 3, OP_DOT = 4, OP_TOPK = 5, OP_GEMV_Q8 = 8, OP_YX = 9, OP_GLUE = 16;
 static constexpr int W_PROD = 0, W_CONS = 1, Y_PROD = 2, Y_CONS = 3;
 static constexpr int HB_H2 = 4, HB_H3 = 5, HB_C2 = 6, HB_C3 = 7;   // the h exchange, locks of the row 3 tile
 static constexpr int GL_GO = 8, GL_DONE = 9;                       // the glue core hand-off, own locks
@@ -234,6 +240,29 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
             read((uint8*)x, a2 * 512);
             give();
             gemv(a1, a2, a3, op == OP_GEMV_Q4K, false, x);
+        } else if (op == OP_YX) {
+            const int S = h[4], Gd = h[5], nbd = h[6], ybytes = h[7], rows = h[8], glu = h[9];
+            const int n = glu ? rows / 2 : rows;   // x
+            float* yd = (float*)x;   // the earlier round's y, then x over it
+            float* v = gu;           // its rows (splits summed); not glu: ones after them
+            off = UNIT;
+            read((uint8*)yd, ybytes);
+            give();
+            for (int i = 0; i < rows; i += 16) aie::store_v(v + i, aie::zeros<float, 16>());
+            if (!glu)
+                for (int i = 0; i < n; i += 16) aie::store_v(v + n + i, aie::broadcast<float, 16>(1.0f));
+            // channel c's y unit g: rows 16 u + i, u = ((c % (16 / S)) Gd + g) nbd + b, at 16 b + i
+            const int cps = 16 / S;
+            for (int c = 0; c < 16; c++)
+                for (int g = 0; g < Gd; g++)
+                    for (int b = 0; b < nbd; b++) {
+                        const int u = ((c % cps) * Gd + g) * nbd + b;
+                        if (16 * u >= rows) continue;
+                        const float* src = yd + (c * Gd + g) * 96 + 16 * b;
+                        aie::store_v(v + 16 * u, aie::add(aie::load_v<16>(v + 16 * u), aie::load_v<16>(src)));
+                    }
+            for (int i = 0; i < n; i += HF) silu_glu(x + i, v + i, v + n + i, acc, HF);
+            gemv(a1, a2, a3, false, false, x);
         } else if (op == OP_SINK) {
             give();
             uint32_t s = 0;

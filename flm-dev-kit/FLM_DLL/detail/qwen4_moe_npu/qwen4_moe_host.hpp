@@ -200,10 +200,8 @@ class q4nx_file;
 class mv_backend {
 public:
     virtual ~mv_backend() = default;
-    /// \brief mixer 0 = layer il's hc_attn, 1 = its hc_ffn, 2 = hc_head (il = NL): lo[HC_RANK] = down . xn[HCD]
-    virtual void hc_down(int il, int mixer, const float* xn, float* lo) = 0;
-    /// \brief gate[HCD] = up . lo[HC_RANK]
-    virtual void hc_up(int il, int mixer, const float* lo, float* gate) = 0;
+    /// \brief mixer 0 = layer il's hc_attn, 1 = its hc_ffn, 2 = hc_head (il = NL): gate[HCD] = up . silu(down . xn[HCD] / HC)
+    virtual void hc(int il, int mixer, const float* xn, float* gate) = 0;
     /// \brief GDN layer: y = [qkv | z | alpha | beta] . x (IN_GDN rows); attention layer: y = [q | k | v] . x (IN_ATTN)
     virtual void in_proj(int il, const float* x, float* y) = 0;
     /// \brief out[D] = ssm_out . o[GVD] (GDN) or o_proj . o[QD] (attention)

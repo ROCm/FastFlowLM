@@ -459,16 +459,13 @@ void hc_mix(const hc_mixer& m, const float* res, int T, float* x, float* inj, in
         rms_norm(xn.data() + i * D, res + i * D, m.norm + (size_t)s * D, D);
     }
     const int bl = il < 0 ? NL : il, mx = il < 0 ? 2 : (int)ffn;
-    if (be) {
-        decode_mm("hc_down", bl, [&](float* y) { be->hc_down(bl, mx, xn.data(), y); }, {{m.down, xn.data(), 0}}, lo.data(), HC_RANK);
-    } else {
+    if (be) be->hc(bl, mx, xn.data(), gate.data());
+    if (!be || npu_checking()) {
+        std::vector<float> ref(be ? HCD : 0);
         qmm1(m.down, xn.data(), T, lo.data());
-    }
-    for (auto& v : lo) v = silu(v / HC);
-    if (be) {
-        decode_mm("hc_up", bl, [&](float* y) { be->hc_up(bl, mx, lo.data(), y); }, {{m.up, lo.data(), 0}}, gate.data(), HCD);
-    } else {
-        qmm1(m.up, lo.data(), T, gate.data());
+        for (auto& v : lo) v = silu(v / HC);
+        qmm1(m.up, lo.data(), T, be ? ref.data() : gate.data());
+        if (be) npu_check("hc", bl, gate.data(), ref.data(), HCD);
     }
     trace(ffn ? "norm_f" : "norm_a", il, xn.data(), HCD, T);
     trace(ffn ? "gate_f" : "gate_a", il, gate.data(), HCD, T);
