@@ -207,6 +207,15 @@
       ],
       "uses": []
     },
+    "minicpm_v_4_7_bf16_npu": {
+      "families": [
+        "minicpm-v-4.7-bf16"
+      ],
+      "models": [
+        "minicpm-v-4.7-bf16:1b"
+      ],
+      "uses": []
+    },
     "minicpm_v_4_7_moe_npu": {
       "families": [
         "minicpm-v-4.7-moe"

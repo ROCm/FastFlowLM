@@ -26,6 +26,7 @@
 #include "models/minicpm_ocr/flm/aie2p/minicpm_ocr_npu.hpp"
 #include "models/minicpm_v_4_7/flm/aie2p/minicpm_v_4_7_npu.hpp"
 #include "models/minicpm_v_4_7_moe/flm/aie2p/minicpm_v_4_7_moe_npu.hpp"
+#include "models/minicpm_v_4_7_bf16/flm/aie2p/minicpm_v_4_7_bf16_npu.hpp"
 #include "models/nanbeige/flm/aie2p/nanbeige_npu.hpp"
 #include "models/phi4/flm/aie2p/phi4_npu.hpp"
 #include "models/qwen2/flm/aie2p/qwen2_npu.hpp"
@@ -83,6 +84,7 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<minicpm_v_4_7_npu>(registry, "minicpm-v-4.7");
     RegisterFlm<minicpm_ocr_npu>(registry, "minicpm-ocr");
     RegisterFlm<minicpm_v_4_7_moe_npu>(registry, "minicpm-v-4.7-moe");
+    RegisterFlm<minicpm_v_4_7_bf16_npu>(registry, "minicpm-v-4.7-bf16");
     RegisterFlm<qwen3_6_moe_npu>(registry, "qwen3.6-moe");
     RegisterFlm<qwen3_8mtp_npu>(registry, "qwen3.8-mtp");
     RegisterFlm<qwen3_8mtp_npu>(registry, "qwen3.8-dflash2");   // the same engine; the draft package turns the DFlash2 drafter on
