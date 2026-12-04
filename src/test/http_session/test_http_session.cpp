@@ -699,7 +699,7 @@ void route_header_isolation() {
     });
     std::barrier both_in(2);
     server.register_handler("POST", "/v1/chat/completions", [&](const auto&, auto reply, auto stream, auto session, auto) {
-        const auto& body = session->chat_request.body;
+        const json& body = session->chat_request.body;
         const std::string mode = body.value("mode", "named");
         if (mode == "routed_json") {
             session->set_route_header(body.at("rule").get<std::string>());
