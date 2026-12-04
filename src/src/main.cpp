@@ -58,6 +58,7 @@
 #include <libdrm/drm.h>
 #include <sys/utsname.h>
 #include <cerrno>
+#include <signal.h>
 #include "npu_utils/amdxdna_accel.h"
 #endif
 
@@ -584,6 +585,20 @@ static BOOL WINAPI end_hipep_process_on_console_event(DWORD event) {
 ///@param argv the arguments
 ///@return the exit code
 static int run_flm(int argc, char* argv[]) {
+#ifndef _WIN32
+    // Block SIGINT/SIGTERM before any thread exists, so every thread inherits the mask
+    // and no signal interrupts an NPU submit ioctl. amdxdna publishes a command chain
+    // one command at a time; a signal between two of them leaves a chain without its
+    // last command that never completes, and the job then holds the process's mm, so
+    // its NPU buffers (~22 GB for qwen3.6) outlive the process until a reboot.
+    // serve takes the signal with sigwait() and shuts down; the other commands unblock
+    // it below and keep the default Ctrl+C.
+    sigset_t stop_signals;
+    sigemptyset(&stop_signals);
+    sigaddset(&stop_signals, SIGINT);
+    sigaddset(&stop_signals, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &stop_signals, nullptr);
+#endif
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
@@ -602,6 +617,11 @@ static int run_flm(int argc, char* argv[]) {
     if (!arg_utils::parse_options(argc, argv, parsed_args)) {
         return 1;
     }
+#ifndef _WIN32
+    if (parsed_args.command != "serve") {
+        pthread_sigmask(SIG_UNBLOCK, &stop_signals, nullptr);
+    }
+#endif
 
     if (parsed_args.command == "help") {
         return 0;
@@ -971,12 +991,21 @@ static int run_flm(int argc, char* argv[]) {
             header_print("FLM", "Starting server on port " << port << "...");
             server->start();
             header_print("FLM", "Press Ctrl+C to stop.");
+#ifdef _WIN32
             {
                 std::unique_lock<std::mutex> lock(mtx);
                 cv.wait(lock, [] { return !running.load(); });
             }
-            // header_print("FLM", "Stopping server...");
-            // server->stop();
+#else
+            int stop_signal = 0;
+            sigwait(&stop_signals, &stop_signal);
+            header_print("FLM", "Stopping server...");
+            // A second Ctrl+C ends the process at once, should the shutdown hang.
+            pthread_sigmask(SIG_UNBLOCK, &stop_signals, nullptr);
+            // Join the I/O threads (a running request finishes), then free the models and
+            // their hardware contexts before the device, a function-local static, goes at exit.
+            server.reset();
+#endif
         }
         else if (parsed_args.command == "pull") {
                 bool success = downloader.pull_model(parsed_args.model_tag, parsed_args.modelscope, parsed_args.force_redownload);
