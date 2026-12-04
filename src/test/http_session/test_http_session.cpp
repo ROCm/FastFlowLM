@@ -290,7 +290,7 @@ void control_during_two_turns() {
     };
     auto status = [&] {
         auto peer = connect(io, server);
-        send(peer, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        send(peer, "GET /status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         return json::parse(response(peer, 200).body());
     };
     auto npu = turn("npu", "owner");
