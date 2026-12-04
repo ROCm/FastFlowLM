@@ -106,6 +106,43 @@
                 "footprint": 22.0
             }
         },
+        "minicpm5": {
+            "15b-a2.5b": {
+                "supported_platforms": ["aie2p"],
+                "tools": true,
+                "name": "MiniCPM5-15B-A2.5B-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/MiniCPM5-15B-A2.5B-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/MiniCPM5-15B-A2.5B-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/MiniCPM5-15B-A2.5B-NPU2",
+                "modified_at": "2026-12-03T00:00:00Z",
+                "size": 9205863328,
+                "flm_min_version": "1.0.15",
+                "default_context_length": 131072,
+                "max_prefill_len": 4096,
+                "files": [
+                    "config.json",
+                    "model.q4nx",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "chat_template.jinja"
+                ],
+                "vlm": false,
+                "asr": false,
+                "details": {
+                    "format": "NPU2",
+                    "family": "minicpm5",
+                    "think": true,
+                    "think_toggleable": true,
+                    "parameter_size": "15B-A2.5B",
+                    "quantization_level": "Q4_K"
+                },
+                "label": [
+                    "reasoning",
+                    "tool-calling"
+                ],
+                "footprint": 21.5
+            }
+        },
         "inkling-2": {
             "mini": {
                 "supported_platforms": ["aie2p"],

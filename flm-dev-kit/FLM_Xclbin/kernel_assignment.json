@@ -322,6 +322,14 @@
         "prefill_overlay.xclbin": "xclbins-Hy_mem_30BA3B_prefill_overlay"
       }
     },
+    "minicpm5:15b-a2.5b": {
+      "folder": "MiniCPM5-15B-A2.5B-NPU2",
+      "kernels": {
+        "moe_layer.xclbin": "xclbins-MiniCPM5_moe_decoding",
+        "lm_head.xclbin": "xclbins-MiniCPM5_lm_head_npu_bin",
+        "prefill_overlay.xclbin": "xclbins-MiniCPM5_prefill_overlay"
+      }
+    },
     "gemma3:1b": {
       "folder": "Gemma3-1B-NPU2",
       "kernels": {

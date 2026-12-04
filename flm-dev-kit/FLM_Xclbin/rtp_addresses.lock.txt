@@ -825,6 +825,18 @@ RTP_L_attn_qk_core_4_4 5120
 RTP_router_expert_bias 53248
 RTP_router_layer 53760
 
+[xclbins-MiniCPM5_moe_decoding/rtp_addresses.txt]
+RTP_L_attn_kv_core_3_3 34816
+RTP_L_attn_kv_core_3_4 34816
+RTP_L_attn_kv_core_5_3 34816
+RTP_L_attn_kv_core_5_4 34816
+RTP_L_attn_qk_core_2_3 5120
+RTP_L_attn_qk_core_2_4 5120
+RTP_L_attn_qk_core_4_3 5120
+RTP_L_attn_qk_core_4_4 5120
+RTP_router_expert_bias 53248
+RTP_router_layer 53888
+
 [xclbins-MiniCPM_V_BF16_bfp16_mm/rtp_addresses.txt]
 rtp_2_0 58112
 rtp_2_1 58112

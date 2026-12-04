@@ -780,6 +780,84 @@ json glm_arguments(const json& schema, const json& sent) {
     return sequence(std::move(pairs));
 }
 
+// ---------------------------------------------------------------- minicpm xml arguments
+
+json regex(const std::string& pattern) {
+    return {{"type", "regex"}, {"pattern", pattern}};
+}
+
+/// \brief A value as MiniCPM5 writes it: raw, or in a CDATA section when it holds "<", "&" or a newline
+/// \param raw the value outside CDATA, which holds none of those
+/// \param cdata the value inside the section, which the parser ends at its first "]]>"
+json minicpm_value(json raw, json cdata) {
+    return {{"type", "or"}, {"elements", {std::move(raw), tag("<![CDATA[", std::move(cdata), "]]>")}}};
+}
+
+/// \brief The arguments of a MiniCPM call: <param name="k">v</param> for each
+/// \note MiniCPM5's template writes a string raw and anything else as JSON, with nothing
+///       between the parts. As in the GLM dialect, declared properties come in their
+///       order, each optional one free to be left out, and a string keeps its
+///       minLength/maxLength (inside CDATA it may then hold no "]"); a schema without
+///       declared properties takes any keys.
+/// \param schema the parameters schema, normalized for xgrammar
+/// \param sent the schema as the request sent it, where a string still has its bounds
+json minicpm_arguments(const json& schema, const json& sent) {
+    static const std::string RAW = "[^<&\\n]*";
+    const bool declared = schema.is_object() && schema.contains("properties") && schema["properties"].is_object() &&
+                          !schema["properties"].empty() && schema.value("additionalProperties", false) == false;
+    const json none;
+    const json& sent_properties =
+        sent.is_object() && sent.contains("properties") && sent["properties"].is_object() ? sent["properties"] : none;
+    if (!declared) {
+        return {{"type", "star"},
+                {"content", sequence({tag("<param name=\"", regex("[^\"<>\\n]+"), "\">"),
+                                      minicpm_value(regex(RAW), any_text()), const_string("</param>")})}};
+    }
+    std::set<std::string> required;
+    for (const auto& name : schema.value("required", json::array())) {
+        if (name.is_string()) required.insert(name.get<std::string>());
+    }
+    std::vector<json> pairs;
+    for (const auto& [name, property] : schema["properties"].items()) {
+        json value;
+        const bool string_enum = property.is_object() && property.contains("enum") && property["enum"].is_array() &&
+                                 !property["enum"].empty() &&
+                                 std::all_of(property["enum"].begin(), property["enum"].end(),
+                                             [](const json& v) { return v.is_string(); });
+        if (string_enum) {
+            std::vector<json> options;
+            for (const auto& option : property["enum"]) {
+                const std::string text = option.get<std::string>();
+                const bool wrapped = text.find_first_of("<&\n") != std::string::npos;
+                options.push_back(const_string(wrapped ? "<![CDATA[" + text + "]]>" : text));
+            }
+            value = {{"type", "or"}, {"elements", std::move(options)}};
+        } else if (glm_raw_value(property, schema)) {
+            std::optional<std::pair<int64_t, int64_t>> bounds;
+            if (sent_properties.contains(name) && sent_properties[name].is_object()) {
+                bounds = string_length_bounds(sent_properties[name]);
+            }
+            if (bounds) {
+                const std::string count = "{" + std::to_string(bounds->first) + "," +
+                                          (bounds->second < 0 ? "" : std::to_string(bounds->second)) + "}";
+                value = minicpm_value(regex("[^<&\\n]" + count), regex("[^\\]]" + count));
+            } else {
+                value = minicpm_value(regex(RAW), any_text());
+            }
+        } else {
+            // a $ref in the property points into the schema it came from
+            json sub = property;
+            for (const char* defs : {"$defs", "definitions"}) {
+                if (schema.contains(defs) && !sub.contains(defs)) sub[defs] = schema[defs];
+            }
+            value = minicpm_value(schema_content(sub), schema_content(sub));
+        }
+        json pair = tag("<param name=\"" + name + "\">", std::move(value), "</param>");
+        pairs.push_back(required.count(name) ? std::move(pair) : optional_format(std::move(pair)));
+    }
+    return sequence(std::move(pairs));
+}
+
 // ---------------------------------------------------------------- per format tool tags
 
 /// \brief Where the request's grammar dictates the text, see decode_constraint::penalty_free()
@@ -833,6 +911,11 @@ tool_syntax tool_tags(const chat_format_spec& spec, const std::vector<tool_def>&
                 syntax.trigger = "<tool_call>";
                 syntax.tags.push_back(
                     tag("<tool_call>" + tool.name, glm_arguments(tool.parameters, tool.declared), "</tool_call>"));
+                break;
+            case chat_format_kind::MINICPM_XML:
+                syntax.trigger = "<function name=\"";
+                syntax.tags.push_back(tag("<function name=\"" + tool.name + "\">",
+                                          minicpm_arguments(tool.parameters, tool.declared), "</function>"));
                 break;
             case chat_format_kind::LFM2_PYTHONIC:
             case chat_format_kind::CONTENT_ONLY:

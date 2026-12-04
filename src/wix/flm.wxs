@@ -195,6 +195,9 @@
       <Component Id="Comp_minicpm_v_4_7_bf16_npu.dll" Guid="*">
         <File Id="File_minicpm_v_4_7_bf16_npu.dll" Source="$(SourceDir)\minicpm_v_4_7_bf16_npu.dll" KeyPath="yes" />
       </Component>
+      <Component Id="Comp_minicpm5_moe_npu.dll" Guid="*">
+        <File Id="File_minicpm5_moe_npu.dll" Source="$(SourceDir)\minicpm5_moe_npu.dll" KeyPath="yes" />
+      </Component>
       <Component Id="Comp_qwen3_5_omni_npu.dll" Guid="*">
         <File Id="File_qwen3_5_omni_npu.dll" Source="$(SourceDir)\qwen3_5_omni_npu.dll" KeyPath="yes" />
       </Component>
