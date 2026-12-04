@@ -494,9 +494,10 @@ void minicpm5_moe_prefill_context::_moe_batched(int layer, int L, const std::vec
             try {
                 const group_t& gr = groups[id / 2];
                 if (id % 2 == 0) {
-                    overlay->prepare_batch(id, gr.ug, D, 2 * W, id == 0 ? first_op : (int)overlay_t::OP_DQ, !host_glu);
+                    overlay->prepare_batch(id, gr.ug, D, 2 * W, id == 0 ? first_op : overlay_t::after(overlay_t::OP_DQ),
+                                           !host_glu);
                 } else {
-                    overlay->prepare_batch(id, gr.dn, W, D, overlay_t::OP_DQ);
+                    overlay->prepare_batch(id, gr.dn, W, D, overlay_t::after(overlay_t::OP_DQ));
                 }
                 prepared[id].set_value();
             } catch (...) {

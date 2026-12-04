@@ -7,12 +7,16 @@
 ///       ones the overlay's own test checks bit for bit against the standalone xclbins
 ///       (FLM_Xclbin/MiniCPM5/prefill_overlay/host/overlay_host.hpp).
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <iostream>
 #include <numeric>
 #include <set>
+#include <stdexcept>
+#include <string>
 #include <tuple>
 #include <vector>
 #include "minicpm5_moe_prefill_overlay.hpp"
@@ -468,6 +472,51 @@ void gen_dq_seq(npu_sequence* seq, int from, const std::vector<minicpm5_moe_pref
 }
 
 int round_up(int x, int m) { return (x + m - 1) / m * m; }
+
+// MC5_FAKE_FAIL_AT=<n>[,<n>...]: the n-th overlay run of the process (0-based) reports a failure
+bool fake_fail() {
+    static const std::set<long> at = [] {
+        std::set<long> s;
+        const char* p = std::getenv("MC5_FAKE_FAIL_AT");
+        while (p && *p) {
+            char* end = nullptr;
+            const long n = std::strtol(p, &end, 10);
+            if (end == p) break;
+            s.insert(n);
+            p = *end ? end + 1 : end;
+        }
+        return s;
+    }();
+    static std::atomic<long> runs{0};
+    if (at.empty()) return false;
+    return at.count(runs++) > 0;
+}
+
+/// \brief after an overlay run of `what` ended with `st`: nothing to do if it completed.
+///        Otherwise the driver ended it (timeout) and reset the array, so the configuration
+///        written into it is gone: forget it (`configured`) and run again from a full switch
+///        (`again()`, which builds its run from OP_NONE). A second failure throws.
+template <typename Again>
+void run_again_on_failure(const char* what, ert_cmd_state st, int& configured, Again again) {
+    if (fake_fail()) st = ERT_CMD_STATE_TIMEOUT;
+    if (st == ERT_CMD_STATE_COMPLETED) return;
+    std::string detail;
+    std::swap(detail, flm::npu::ert_failure_detail());
+    std::cerr << "[minicpm5_moe] prefill overlay run " << what << " ended with state " << (int)st
+              << (detail.empty() ? "" : " (" + detail + ")") << ", not completed: running it again from a full switch"
+              << std::endl;
+    configured = minicpm5_moe_prefill_overlay::OP_NONE;
+    st = again();
+    if (st != ERT_CMD_STATE_COMPLETED) {
+        std::string message = std::string("minicpm5_moe_prefill_overlay: run ") + what + " failed twice (state "
+                            + std::to_string((int)st) + ")";
+        if (!flm::npu::ert_failure_detail().empty()) {
+            message += ": " + flm::npu::ert_failure_detail();
+            flm::npu::ert_failure_detail().clear();
+        }
+        throw std::runtime_error(message);
+    }
+}
 }  // namespace
 
 minicpm5_moe_prefill_overlay::minicpm5_moe_prefill_overlay(npu_xclbin_manager* npu, const std::string& xclbin, const minicpm5_moe_desc& desc)
@@ -511,16 +560,19 @@ void minicpm5_moe_prefill_overlay::attention(bf16* out, const bf16* q, int q_str
     sw.lap(sync_us);
 
     // the switch (if any) is part of the run, so there is one run per op the array may come from
-    auto it = attn_runs.find(configured);
-    if (it == attn_runs.end()) {
-        npu_app app = mgr->create_app();
-        gen_attn_seq(app.seq(), configured, attn_pos0, attn_L_pad, attn_MAX_L, desc.DH, desc.num_heads,
-                     desc.num_kv_heads, desc.num_kv_heads / minicpm5_moe_desc::ATTN_COLS);
-        it = attn_runs.emplace(configured, std::move(app)).first;
-    }
+    auto run = [&]() {
+        auto it = attn_runs.find(configured);
+        if (it == attn_runs.end()) {
+            npu_app app = mgr->create_app();
+            gen_attn_seq(app.seq(), configured, attn_pos0, attn_L_pad, attn_MAX_L, desc.DH, desc.num_heads,
+                         desc.num_kv_heads, desc.num_kv_heads / minicpm5_moe_desc::ATTN_COLS);
+            it = attn_runs.emplace(configured, std::move(app)).first;
+        }
+        return it->second.run_for_state(o_buf, q_buf, kv_cache);
+    };
     sw.reset();
-    it->second(o_buf, q_buf, kv_cache);
-    configured = OP_ATTN;
+    run_again_on_failure("attention", run(), configured, run);
+    configured = after(OP_ATTN);
     sw.lap(attn_us);
 
     o_buf.sync_from_device((size_t)attn_L_pad * DQ);
@@ -557,17 +609,20 @@ void minicpm5_moe_prefill_overlay::dequant_mm(bf16* y, const bf16* x, int L, buf
     sw.lap(sync_us);
 
     // the switch (if any) is part of the run, so the op the array comes from is part of the key
-    const dq_key key{L_pad, Din, Dout, configured, w_offset, channel_bytes};
-    auto it = dq_runs.find(key);
-    if (it == dq_runs.end()) {
-        if (dq_runs.size() >= MAX_DQ_RUNS) dq_runs.clear();
-        npu_app app = mgr->create_app();
-        gen_dq_seq(app.seq(), configured, {{0, L, w_offset, channel_bytes}}, (uint32_t)Din, (uint32_t)Dout, false);
-        it = dq_runs.emplace(key, std::move(app)).first;
-    }
+    auto run = [&]() {
+        const dq_key key{L_pad, Din, Dout, configured, w_offset, channel_bytes};
+        auto it = dq_runs.find(key);
+        if (it == dq_runs.end()) {
+            if (dq_runs.size() >= MAX_DQ_RUNS) dq_runs.clear();
+            npu_app app = mgr->create_app();
+            gen_dq_seq(app.seq(), configured, {{0, L, w_offset, channel_bytes}}, (uint32_t)Din, (uint32_t)Dout, false);
+            it = dq_runs.emplace(key, std::move(app)).first;
+        }
+        return it->second.run_for_state(mm_y, mm_x, weights);
+    };
     sw.reset();
-    it->second(mm_y, mm_x, weights);
-    configured = OP_DQ;
+    run_again_on_failure("dequant_mm", run(), configured, run);
+    configured = after(OP_DQ);
     sw.lap(mm_us);
 
     mm_y.sync_from_device((size_t)L_pad * Dout);
@@ -611,12 +666,19 @@ void minicpm5_moe_prefill_overlay::prepare_batch(int slot, const std::vector<dq_
         throw std::runtime_error("minicpm5_moe_prefill_overlay: dequant_mm_batch " + std::to_string(Din) + " -> "
                                  + std::to_string(Dout) + " is not a shape the overlay takes");
     }
+    // a run made again (run_batch) writes its slot on the NPU thread, maybe while the
+    // writer thread writes another
+    std::lock_guard<std::mutex> lock(prepare_mutex);
     batch_slot& s = *slots.at(slot);
     size_t rows = 0;
     for (const dq_job& job : jobs) rows = std::max(rows, (size_t)job.row + dq_rows(job.rows));
     s.x_elems = rows * Din;
     s.y_elems = rows * (glu ? Dout / 2 : Dout);
     s.from = from;
+    if (&s.jobs != &jobs) s.jobs = jobs;
+    s.Din = Din;
+    s.Dout = Dout;
+    s.glu = glu;
     if (jobs.empty()) return;
 
     // A batch's jobs (experts, their token counts) change with every prompt, so its
@@ -646,8 +708,11 @@ void minicpm5_moe_prefill_overlay::run_batch(int slot, buffer<bf16>& y, buffer<b
     stopwatch sw;
     if (sync & SYNC_X) x.sync_to_device(s.x_elems);
     sw.lap(sync_us);
-    s.app(y, x, weights);
-    configured = OP_DQ;
+    run_again_on_failure("dequant_mm batch", s.app.run_for_state(y, x, weights), configured, [&]() {
+        prepare_batch(slot, s.jobs, s.Din, s.Dout, configured, s.glu);   // from a full switch now
+        return s.app.run_for_state(y, x, weights);
+    });
+    configured = after(OP_DQ);
     sw.lap(run_us);
     if (sync & SYNC_Y) y.sync_from_device(s.y_elems);
     sw.lap(sync_us);

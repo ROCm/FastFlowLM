@@ -16,9 +16,23 @@
 ///       Whenever another xclbin runs (decode layers, lm_head), the NPU reloads the
 ///       overlay on its next run and everything written into it is gone:
 ///       invalidate() then, and the next run writes the full configuration again.
+///
+///       HRX manages the hw contexts itself: it may destroy the overlay's context and
+///       create a new one between two overlay runs (seen when an executable it built
+///       before is released), which loads the overlay again, with nothing written
+///       into it. So on HRX every run writes the full configuration (after()); a
+///       run that relied on the previous one's would wait forever on the cores.
+///
+///       A run that does not complete (the driver ends it after its timeout and
+///       resets the array) loses that configuration too: the run is made again from
+///       a full switch, and only a second failure throws. Every run reads its inputs
+///       and writes only its own output, so running it again gives the same result.
+///       MC5_FAKE_FAIL_AT=<n>[,<n>...] makes the n-th run (0-based) of the process
+///       report a failure, to test that path.
 #pragma once
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -34,6 +48,15 @@ public:
 
     /// \brief another xclbin ran: the next run writes the full configuration
     void invalidate() { configured = OP_NONE; }
+
+    /// \brief the op the array is known to be in after a run of `op`: `op`, or OP_NONE
+    ///        where the runtime may load the overlay again between two runs (HRX), so
+    ///        that every run writes the full configuration
+#if defined(FLM_USE_HRX)
+    static constexpr int after(int) { return OP_NONE; }
+#else
+    static constexpr int after(int op) { return op; }
+#endif
 
     /// \brief builds the attention runs for a chunk of L tokens at pos0. Once per
     ///        chunk: every layer's attention is the same run on its own KV cache.
@@ -95,9 +118,10 @@ public:
     /// \brief dequant_mm_batch in two steps, so that runs can be written while
     ///        others are on the NPU
     /// \param slot 0 .. batch_slots(n) - 1; prepare_batch of one slot may run on
-    ///        another thread during run_batch of another (runs themselves in turn)
+    ///        another thread during run_batch of another (runs themselves in turn); a
+    ///        run_batch that has to run again writes its own slot again
     /// \param from the op the array will be in when the run starts (current_op(),
-    ///        or OP_DQ after another batch run)
+    ///        or after(OP_DQ) after another batch run)
     void prepare_batch(int slot, const std::vector<dq_job>& jobs, int Din, int Dout, int from, bool glu = false);
     /// \param sync which of x (to the device, before) and y (back, after) the run
     ///        syncs; the caller syncs the others itself, or the host never touches them
@@ -159,6 +183,11 @@ private:
         npu_app app;
         int from = OP_NONE;               // the op it was written for
         size_t x_elems = 0, y_elems = 0;  // what it reads / writes
+        // what it was written from, to write it again from a full switch
+        std::vector<dq_job> jobs;
+        int Din = 0, Dout = 0;
+        bool glu = false;
     };
     std::vector<std::unique_ptr<batch_slot>> slots;
+    std::mutex prepare_mutex;   // one prepare_batch at a time
 };

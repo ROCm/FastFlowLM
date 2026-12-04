@@ -85,6 +85,12 @@ m = 128] (`gen_dq_run`, `gen_attn_run`).
 * **After any other xclbin ran** (decode layers, lm_head), pass `configured = -1`:
   the NPU reloads the overlay and everything the host wrote is gone. A partial
   switch then hangs (`qds_device::wait() unexpected command state`).
+* **On HRX, every run is a full switch** (`configured = -1` for each run). HRX
+  manages the hw contexts itself and may destroy the overlay's context and create
+  a new one between two runs of the overlay alone (seen right after it releases an
+  executable built before): the same reload, with no other xclbin in between, so
+  the caller cannot tell when it happens. The full switch costs ~6% of a 2K
+  prefill (measured on XRT, bit-identical output).
 * A dq run computes `rtm_pick_geometry(rows).covered` rows: x and y must span
   that many (the extra rows' outputs are whatever their x gives).
 
