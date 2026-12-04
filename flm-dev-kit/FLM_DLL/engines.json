@@ -238,7 +238,9 @@
       "families": [
         "minicpm-v-4.7-q80"
       ],
-      "models": [],
+      "models": [
+        "minicpm-v-4.7-q80:1b"
+      ],
       "uses": []
     },
     "nanbeige_npu": {
