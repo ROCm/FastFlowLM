@@ -107,9 +107,9 @@ def is_timeout(e: BaseException) -> bool:
 def run_arm(name: str, flm: str, args, out: Path) -> dict:
     server = FlmServer(flm, name=name, log_dir=out, ready_timeout=600.0)
     server.start()
+    # Load the model before the clock starts; a cold load can take longer than --timeout.
+    Mix(server.port, args.model, 600.0).plain()
     mix = Mix(server.port, args.model, args.timeout)
-    # Load the model before the clock starts.
-    mix.plain()
     lock = threading.Lock()
     res = {"ok": 0, "stalls": [], "failures": []}
     stop_at = time.time() + args.minutes * 60
