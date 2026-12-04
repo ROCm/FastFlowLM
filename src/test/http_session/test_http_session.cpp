@@ -284,7 +284,7 @@ void control_during_two_turns() {
     auto turn = [&](const char* model, const char* name) {
         auto peer = connect(io, server);
         const auto body = json{{"model", model}, {"turn", name}}.dump();
-        send(peer, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+        send(peer, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
              std::to_string(body.size()) + "\r\n\r\n" + body);
         return peer;
     };
@@ -342,7 +342,7 @@ void ordinary_close_cancels_before_writing() {
     net::io_context io;
     auto turn = [&](const std::string& body) {
         auto peer = connect(io, server);
-        send(peer, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+        send(peer, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: " +
              std::to_string(body.size()) + "\r\n\r\n" + body);
         return peer;
     };
