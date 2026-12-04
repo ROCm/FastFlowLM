@@ -684,7 +684,7 @@ void gemma4e_npu::Impl::update_max_length(uint32_t MAX_L){
         return; // no need to update
 	}
     this->MAX_L = MAX_L;
-    size_t kv_cache_size = MAX_L * (DK + DV);
+    size_t kv_cache_size = (size_t)MAX_L * (DK + DV);
     this->sequence->set_max_length(MAX_L);
 
     this->prefill_ctx->set_max_length(MAX_L);

@@ -101,12 +101,15 @@ class delta_core(AIE_CT_IP):
             self.CT_O_ty,
             np.int32, self.ping_pong_ty
         ])
+        self.pp_reset = ctx.func("gate_delta_net_pp_reset", [self.ping_pong_ty])
 
         self.__call__()
 
     def __call__(self):
         @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
         def core_body():
+            # the flags are zero only after a new hw_context, not after an app switch in one context
+            self.pp_reset(self.ping_pong_buf[0])
             for _ in range_(0xFFFFFFFF):
                 self.delta_net(
                     self.CT_S_chunk_in_buffer[0],

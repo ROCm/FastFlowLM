@@ -268,13 +268,15 @@
     },
     "qwen3_5vl_npu": {
       "families": [
-        "qwen3.5"
+        "qwen3.5",
+        "qwen3.5-dflash2"
       ],
       "models": [
         "qwen3.5:0.8b",
         "qwen3.5:2b",
         "qwen3.5:4b",
-        "qwen3.5:9b"
+        "qwen3.5:9b",
+        "qwen3.5-dflash2:4b"
       ],
       "uses": []
     },

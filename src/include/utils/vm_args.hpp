@@ -160,6 +160,8 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
              "Seconds without progress while reading a request body (serve)")
             ("write-timeout", po::value<int>(&parsed_args.write_timeout)->default_value(30),
              "Seconds to complete one response write (serve)")
+            ("max-requests-per-connection", po::value<int>(&parsed_args.max_requests_per_connection)->default_value(100),
+             "Requests one HTTP/1.1 connection may carry before the server closes it; 1: close after every reply (serve)")
             ("q-len,q", po::value<size_t>(&parsed_args.max_npu_queue)->default_value(10),
             "Set number of max npu queue length (for serve command)")
             ("cors", po::value<bool>(&parsed_args.cors)->default_value(1),
@@ -241,10 +243,12 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
             return false;
         }
 
-        for (const char* name : {"idle-timeout", "read-timeout", "write-timeout"}) {
+        for (const auto& [name, unit] : std::initializer_list<std::pair<const char*, const char*>>{
+                 {"idle-timeout", "seconds"}, {"read-timeout", "seconds"}, {"write-timeout", "seconds"},
+                 {"max-requests-per-connection", "requests"}}) {
             if (vm[name].defaulted()) continue;
             if (parsed_args.command != "serve" || vm.count("version") || vm[name].as<int>() <= 0) {
-                std::cerr << "Error: --" << name << " requires serve and a positive number of seconds\n";
+                std::cerr << "Error: --" << name << " requires serve and a positive number of " << unit << "\n";
                 return false;
             }
         }

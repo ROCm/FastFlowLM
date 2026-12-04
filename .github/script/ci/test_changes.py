@@ -1142,7 +1142,7 @@ class DevKitFamilies(unittest.TestCase):
         # d3_npu compiles qwen3_5vl_npu's vision sources; gemma4e_flash,
         # gemma4e_dflash and gemma4e_dflash_flash include gemma4e's headers.
         self.assertEqual(devkit_families(cli("--files", "flm-dev-kit/FLM_DLL/detail/qwen3_5vl_npu/rot_pos_emb.cpp")),
-                         {"qwen3.5", "d3"})
+                         {"qwen3.5", "qwen3.5-dflash2", "d3"})
         self.assertEqual(devkit_families(cli("--files", "flm-dev-kit/FLM_DLL/include/models/gemma4e/gemma4e_npu.hpp")),
                          {"gemma4e", "gemma4e-flash", "gemma4e-dflash", "gemma4e-dflash-flash"})
         # A user does not pull in what it uses.

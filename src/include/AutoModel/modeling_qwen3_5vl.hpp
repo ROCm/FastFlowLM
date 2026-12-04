@@ -115,8 +115,20 @@ public:
     std::string generate_with_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& input, int length_limit, std::ostream& os = std::cout) override;
     std::string apply_chat_template(nlohmann::ordered_json& messages, nlohmann::ordered_json tools = nlohmann::ordered_json::object(), bool continue_final_message = false) override;
     bool supports_continue_final_message() const override { return true; }
+    /// \brief the shared profile, plus the speculation phase breakdown when the drafter ran
+    std::string show_profile() override;
+    /// \brief the session boundary: also zeroes the engine's speculation counters
+    void clear_context() override;
 
 private:
+    /// \brief the engine when it speculates (qwen3.5-dflash2: the DFlash2 drafter is loaded) and
+    ///        FLM_DISABLE_SPECULATION is not set; nullptr otherwise
+    qwen3_5vl_npu* _speculation_engine();
+    /// \brief generate() when the engine speculates: each step drafts 7 tokens, verifies the block
+    ///        of 8 in one pass and commits the agreeing prefix plus one token. The tokens and stops
+    ///        are generate()'s (sampled requests by speculative sampling).
+    std::string _speculative_generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os,
+                                      std::function<bool()> is_cancelled);
 
 public:
 

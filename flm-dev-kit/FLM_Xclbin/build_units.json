@@ -627,6 +627,12 @@
         "xclbins-Qwen3_5_conv1d_prefill"
       ]
     },
+    "Qwen3_5/dflash2_layer": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen3_5_dflash2_layer"
+      ]
+    },
     "Qwen3_5/gate_delta_net_prefill/hostDeltaNetPrefill": {
       "model_types": [],
       "artifacts": [
@@ -643,6 +649,12 @@
       "model_types": [],
       "artifacts": [
         "xclbins-Qwen3_5_gated_attention_prefill_chunked"
+      ]
+    },
+    "Qwen3_5/lm_head8": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen3_5_lm_head8"
       ]
     },
     "Qwen3_5/lm_head_npu_bin": {
@@ -671,6 +683,12 @@
       "model_types": [],
       "artifacts": [
         "xclbins-Qwen3_5_decode_switches"
+      ]
+    },
+    "Qwen3_5/verify_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen3_5_verify_switches"
       ]
     },
     "Qwen3_5/vision_switches": {

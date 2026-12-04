@@ -24,6 +24,16 @@ constexpr int o_cons_lock = 1;
 // constexpr int l_prod_lock = 6;
 constexpr int l_cons_lock = 7;
 
+// Query rows per streamed KV chunk; see attn_qk.cc for the score layout.
+#ifndef ATTN_G
+#define ATTN_G 1
+#endif
+#if ATTN_G == 1
+constexpr int S_TOKEN_STRIDE = Q_HEADS_PADDED_PER_CU * 16 + 16;
+#else
+constexpr int S_TOKEN_STRIDE = 192;
+#endif
+
 #if !defined(__chess__)
 // Peano: a separate static y_bf16 does not fit next to y in the attn_kv tile's
 // data region. y is dead once converted, so the bf16 copy goes into its front
@@ -69,21 +79,41 @@ void attn_kv(
     bf16 *__restrict o_ping,
     bf16 *__restrict o_pong,
     int* L                      // L[0]: the pass's largest key count
+#if ATTN_G > 1
+    // One accumulator per row of the group, tile buffers (iron/attn.py kv_tile).
+    , y_acc_dtype *__restrict y_0
+    , y_acc_dtype *__restrict y_1
+#endif
+#if ATTN_G > 2
+    , y_acc_dtype *__restrict y_2
+    , y_acc_dtype *__restrict y_3
+#endif
 )
 {
+#if ATTN_G == 1
     alignas(aie::vector_decl_align) static y_acc_dtype y[8 * DH] = {};
+    y_acc_dtype *const yg[1] = {y};
+#elif ATTN_G == 2
+    y_acc_dtype *const yg[2] = {y_0, y_1};
+#elif ATTN_G == 4
+    y_acc_dtype *const yg[4] = {y_0, y_1, y_2, y_3};
+#else
+#error "ATTN_G must be 1, 2 or 4"
+#endif
 #if defined(__chess__)
     alignas(aie::vector_decl_align) static bf16 y_bf16[8 * DH] = {};
 #endif
-    alignas(aie::vector_decl_align) static float l[16] = {};
+    alignas(aie::vector_decl_align) static float l[16 * ATTN_G] = {};
     const aie::vector<float, 16> zero = aie::broadcast<float, 16>(0);
 
     // Peano's CDO loader does not zero .bss; keep ping/pong selectors in .data.
     AIE_PERSIST_ZERO static bool is_svc_ping = false;
     AIE_PERSIST_ZERO static bool is_lo_ping = false;
 
-    zero_vectorized<y_acc_dtype, 8*DH>(y);
-    aie::store_v(l, zero);
+    for (int g = 0; g < ATTN_G; g++) {
+        zero_vectorized<y_acc_dtype, 8*DH>(yg[g]);
+        aie::store_v(l + 16 * g, zero);
+    }
     _down_lock_acquire(l_cons_lock);
     // The pass's chunk count, identical for every token -- the same derivation
     // from the same single RTP word as attn_qk, and for the same reason: the
@@ -101,24 +131,36 @@ void attn_kv(
         _down_lock_acquire(s_cons_lock);
         _lock_acquire(v_cons_lock);
         is_svc_ping = !is_svc_ping;
-        bf16 *s = is_svc_ping ? s_ping : s_pong;
+        bf16 *s_base = is_svc_ping ? s_ping : s_pong;
         bf16 *v = is_svc_ping ? v_ping : v_pong;
-        float *c = (float *)(s + Q_HEADS_PADDED_PER_CU * 16);
-        calculate_l(s, c, l);
-        attn_fv<DH / 8, GQA_R, GQA_S, GQA_T>(s, v, y, c);
+        for (int g = 0; g < ATTN_G; g++) {
+            bf16 *s = s_base + g * S_TOKEN_STRIDE;
+            float *c = (float *)(s + Q_HEADS_PADDED_PER_CU * 16);
+#if !defined(SKIP_ATTN)  // timing experiment: locks only
+            calculate_l(s, c, l + 16 * g);
+#if !defined(SKIP_FV)  // timing experiment: scores and l only
+            attn_fv<DH / 8, GQA_R, GQA_S, GQA_T>(s, v, yg[g], c);
+#endif
+#else
+            (void)c;
+#endif
+        }
         _down_lock_release(s_prod_lock);
         _lock_release(v_prod_lock);
     }
+    // One output row per token of the group, in token order.
+    for (int g = 0; g < ATTN_G; g++) {
 #if defined(__chess__)
-    passThrough_aie<y_acc_dtype, bf16, 8*DH>(y, y_bf16);
+        passThrough_aie<y_acc_dtype, bf16, 8*DH>(yg[g], y_bf16);
 #else
-    bf16 *y_bf16 = to_bf16_in_place<8 * DH>(y);
+        bf16 *y_bf16 = to_bf16_in_place<8 * DH>(yg[g]);
 #endif
-    is_lo_ping = !is_lo_ping;
-    bf16 *o = is_lo_ping ? o_ping : o_pong;
-    _lock_acquire(o_prod_lock);
-    scale_div_aie<8 * DH>(y_bf16, o, l);
-    _lock_release(o_cons_lock);
+        is_lo_ping = !is_lo_ping;
+        bf16 *o = is_lo_ping ? o_ping : o_pong;
+        _lock_acquire(o_prod_lock);
+        scale_div_aie<8 * DH>(y_bf16, o, l + 16 * g);
+        _lock_release(o_cons_lock);
+    }
 }
 }
 
@@ -197,12 +239,29 @@ void attn_fv(bf16 *__restrict pS, bf16 *__restrict pV, y_acc_dtype *__restrict p
 
 #if !defined(__chess__)
     // The chess form keeps the 64-wide CORRECT vector and four accumulators live
-    // across one loop, which Peano spills past this core's stack. Rescale y in its
-    // own pass instead, then run one accumulator at a time.
+    // across one loop, which Peano spills past this core's stack. Run one
+    // accumulator at a time; the rescale by c is the multiply that seeds it.
+    // The seed must be an emulated multiply: an accumulator built straight from
+    // the stored fp32 y gives wrong sums under the bf16-via-bfp16 emulation.
     aie::vector<bf16, 64> S_up = aie::load_v<64>(pS);
     aie::vector<bf16, 64> S_down = aie::load_v<64>(pS + 64);
     aie::vector<bf16, MMUL::size_A> S0 = aie::concat(aie::filter_even(S_up, 8), aie::filter_even(S_down, 8));
     aie::vector<bf16, MMUL::size_A> S1 = aie::concat(aie::filter_odd(S_up, 8), aie::filter_odd(S_down, 8));
+#if !defined(FV_UNFUSED)
+    aie::vector<y_acc_dtype, 64> CORRECT = aie::concat(
+        aie::broadcast<float, 8>(c[0]), aie::broadcast<float, 8>(c[1]),
+        aie::broadcast<float, 8>(c[2]), aie::broadcast<float, 8>(c[3]),
+        aie::broadcast<float, 8>(c[4]), aie::broadcast<float, 8>(c[5]),
+        aie::broadcast<float, 8>(c[6]), aie::broadcast<float, 8>(c[7]));
+    for (unsigned j = 0; j < colQ; j += 1) {
+        y_acc_dtype *__restrict pYc = pY + j * MMUL::size_C;
+        bf16 *__restrict pVc = pV + j * MMUL::size_B;
+        MMUL Y(aie::mul(CORRECT, aie::load_v<MMUL::size_C>(pYc)));
+        Y.mac(S0, aie::load_v<MMUL::size_B>(pVc));
+        Y.mac(S1, aie::load_v<MMUL::size_B>(pVc + MMUL::size_B * colQ));
+        aie::store_v(pYc, Y.template to_vector<y_acc_dtype>());
+    }
+#else  // experiment: separate rescale pass (before FV fusion)
     // c[h] is exactly 1.0f whenever head h's running max did not move.
     bool need_correct = false;
     for (int h = 0; h < 8; h++)
@@ -228,6 +287,7 @@ void attn_fv(bf16 *__restrict pS, bf16 *__restrict pV, y_acc_dtype *__restrict p
         Y.mac(S1, aie::load_v<MMUL::size_B>(pVc + MMUL::size_B * colQ));
         aie::store_v(pYc, Y.template to_vector<y_acc_dtype>());
     }
+#endif
 #else
 
 
