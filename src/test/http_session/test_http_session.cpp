@@ -689,12 +689,39 @@ void idle_between_requests() {
     server.stop();
 }
 
+// A client may close as soon as it has its reply, while the worker that wrote it is still returning,
+// so its FIN reaches the idle disconnect watcher. The next header read must still see that EOF
+// and free the slot now, not at the idle deadline.
+void close_right_after_reply() {
+    WebServer server("127.0.0.1", 0, true);
+    server.set_io_threads(1);
+    server.set_idle_timeout(5s);
+    server.register_handler("POST", "/v1/chat/completions", [](const auto&, auto reply, auto, auto, auto) {
+        reply("ok");
+        std::this_thread::sleep_for(100ms);
+    });
+    server.start();
+    net::io_context io;
+    for (int i = 0; i < 5; ++i) {
+        auto peer = connect(io, server);
+        beast::flat_buffer buffer;
+        send(peer, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
+        kept(peer, buffer, 200);
+        peer.close();
+        const auto until = std::chrono::steady_clock::now() + 2s;
+        while (server.get_active_connections() && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(10ms);
+        require(server.get_active_connections() == 0, "a client that closed after its reply kept its slot until the idle deadline");
+    }
+    server.stop();
+}
+
 int main() {
     int failures = 0;
     for (const auto& [name, test] : std::initializer_list<std::pair<const char*, void (*)()>>{
              {"reuse_one_socket", reuse_one_socket},
              {"close_matrix", close_matrix},
              {"idle_between_requests", idle_between_requests},
+             {"close_right_after_reply", close_right_after_reply},
              {"queued_handoff", queued_handoff},
              {"request_deadlines", request_deadlines},
              {"stop_during_rejection_drain", stop_during_rejection_drain},
