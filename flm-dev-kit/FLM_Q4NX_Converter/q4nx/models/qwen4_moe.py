@@ -41,9 +41,10 @@ class Qwen4_A3B(__Q4NX_Converter, model_arch=ModelArch.QWEN4_A3B):
 
     Tensor types are fixed per kind and checked, never silently re-quantized:
 
-        experts, shared expert, lm_head        Q4_K -> q4k blocks
+        routed experts                         Q4_K -> q4k blocks
         attention q/k/v/o, qkv_gate,
-        beta_alpha, ssm_out, mHC down/up       Q8_0 -> q8nx blocks
+        beta_alpha, ssm_out, mHC down/up,
+        shared expert, lm_head                 Q8_0 -> q8nx blocks
         token_embd                             any  -> BF16 (dequantized)
         router, shared-expert gate,
         q/k/ssm norms, conv1d                  -> BF16 (as Qwen3.6)

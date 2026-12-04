@@ -198,7 +198,7 @@ def main():
 
     expect = {
         "model.embed_tokens.weight": ("BF16", (vocab, D)),
-        "lm_head.weight": q4k(vocab, D),
+        "lm_head.weight": q8(vocab, D),
         "model.hc_head.norm.weight": ("F32", (N_HC * D,)),
         "model.hc_head.down.weight": q8(HC_LOW, N_HC * D),
         "model.hc_head.up.weight": q8(int(g.t["output_hc_up.weight"].shape[1]), HC_LOW),
@@ -219,9 +219,9 @@ def main():
         expect[p + "mlp.gate_exps_proj.weight"] = q4k(N_EXPERTS * EXPERT_I, D)
         expect[p + "mlp.up_exps_proj.weight"] = q4k(N_EXPERTS * EXPERT_I, D)
         expect[p + "mlp.down_exps_proj.weight"] = q4k(N_EXPERTS * D, EXPERT_I)
-        expect[p + "mlp.share_gate_exps_proj.weight"] = q4k(EXPERT_I, D)
-        expect[p + "mlp.share_up_exps_proj.weight"] = q4k(EXPERT_I, D)
-        expect[p + "mlp.share_down_exps_proj.weight"] = q4k(D, EXPERT_I)
+        expect[p + "mlp.share_gate_exps_proj.weight"] = q8(EXPERT_I, D)
+        expect[p + "mlp.share_up_exps_proj.weight"] = q8(EXPERT_I, D)
+        expect[p + "mlp.share_down_exps_proj.weight"] = q8(D, EXPERT_I)
         if L % 4 == 3:
             expect[p + "self_attn.q_proj.weight"] = q8(2 * QD, D)
             expect[p + "self_attn.k_proj.weight"] = q8(N_KV * HEAD_DIM, D)

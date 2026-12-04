@@ -119,7 +119,7 @@
         "up_share_exp_proj": {
             "gguf_name": "blk.{bid}.ffn_up_shexp.weight",
             "q4nx_name": "model.layer.{bid}.mlp.share_up_exps_proj.weight",
-            "default_tensor_type": "Q4_K"
+            "default_tensor_type": "Q8_0"
         },
         "gate_exp_proj": {
             "gguf_name": "blk.{bid}.ffn_gate_exps.weight",
@@ -129,7 +129,7 @@
         "gate_share_exp_proj": {
             "gguf_name": "blk.{bid}.ffn_gate_shexp.weight",
             "q4nx_name": "model.layer.{bid}.mlp.share_gate_exps_proj.weight",
-            "default_tensor_type": "Q4_K"
+            "default_tensor_type": "Q8_0"
         },
         "down_exp_proj": {
             "gguf_name": "blk.{bid}.ffn_down_exps.weight",
@@ -139,7 +139,7 @@
         "down_share_exp_proj": {
             "gguf_name": "blk.{bid}.ffn_down_shexp.weight",
             "q4nx_name": "model.layer.{bid}.mlp.share_down_exps_proj.weight",
-            "default_tensor_type": "Q4_K"
+            "default_tensor_type": "Q8_0"
         },
         "hc_attn_norm": {
             "gguf_name": "blk.{bid}.hc_attn_norm.weight",
@@ -219,7 +219,7 @@
         "lm_head": {
             "gguf_name": "output.weight",
             "q4nx_name": "lm_head.weight",
-            "default_tensor_type": "Q4_K"
+            "default_tensor_type": "Q8_0"
         },
         "vision_position_embed": {
             "gguf_name": "v.position_embd.weight",
