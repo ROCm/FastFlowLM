@@ -208,12 +208,22 @@ void check_draft_rows() {
         std::printf("FAIL: draft rows did not drop an EOS-only constraint under ignore_eos\n");
         failures++;
     }
+
+    // A drafted stop token that is also sampled ends the batch: no row after it is sampled or accepted.
+    meta.ignore_eos = false;
+    auto at_eos = std::make_shared<set_constraint>(vocab, std::vector<int>{1, eos});
+    meta.constraint = at_eos;
+    const auto drafted_eos = model.draft(rows, vocab, std::vector<int>{eos, 1, 1}, meta);
+    if (drafted_eos != std::vector<int>{eos} || at_eos->accepted != drafted_eos) {
+        std::printf("FAIL: draft rows went on past a drafted stop token\n");
+        failures++;
+    }
 }
 
 void check_gemma_tool_draft() {
     using json = nlohmann::ordered_json;
     json vocab_json = json::object();
-    for (int c = 1; c < 127; ++c) vocab_json[std::string(1, static_cast<char>(c))] = c;
+    for (int c = 1; c < 126; ++c) vocab_json[std::string(1, static_cast<char>(c))] = c;
     vocab_json["<|tool_call>"] = 126;
     vocab_json["<tool_call|>"] = 127;
     json tokenizer = {{"model", {{"type", "BPE"}, {"vocab", vocab_json}}},
