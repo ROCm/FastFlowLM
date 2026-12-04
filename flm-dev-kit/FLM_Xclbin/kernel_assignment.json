@@ -229,6 +229,20 @@
       },
       "vlm": true
     },
+    "minicpm-v-4.7-bf16:1b": {
+      "folder": "MiniCPM-V-4.7-1B-BF16-NPU2",
+      "kernels": {
+        "attn_bfp16c.xclbin": "xclbins-MiniCPM_V_BF16_gated_attention_prefill_chunked",
+        "layer.xclbin": "xclbins-MiniCPM_V_BF16_decoding_QWEN3_5_08B_BF16_SL",
+        "mm_bfp16.xclbin": "xclbins-MiniCPM_V_BF16_bfp16_mm",
+        "vision_attn.xclbin": "xclbins-MiniCPM_V_BF16_vision_attn",
+        "vision_attn_kv.xclbin": "xclbins-MiniCPM_V_BF16_vision_attn_kv",
+        "vision_mm_a.xclbin": "xclbins-MiniCPM_V_BF16_vision_mm",
+        "vision_mm_b.xclbin": "xclbins-MiniCPM_V_BF16_vision_mm",
+        "vision_mm_p.xclbin": "xclbins-MiniCPM_V_BF16_vision_mm_p"
+      },
+      "vlm": true
+    },
     "minicpm-ocr:1.0": {
       "folder": "MiniCPM-OCR-1.0-NPU2",
       "kernels": {

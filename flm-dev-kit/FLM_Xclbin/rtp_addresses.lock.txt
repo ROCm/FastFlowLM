@@ -825,6 +825,62 @@ RTP_L_attn_qk_core_4_4 5120
 RTP_router_expert_bias 53248
 RTP_router_layer 53760
 
+[xclbins-MiniCPM_V_BF16_bfp16_mm/rtp_addresses.txt]
+rtp_2_0 58112
+rtp_2_1 58112
+rtp_2_2 58112
+rtp_2_3 58112
+rtp_2_4 58112
+rtp_2_5 58112
+rtp_2_6 58112
+rtp_2_7 58112
+rtp_3_0 58112
+rtp_3_1 58112
+rtp_3_2 58112
+rtp_3_3 58112
+rtp_3_4 58112
+rtp_3_5 58112
+rtp_3_6 58112
+rtp_3_7 58112
+rtp_4_0 58112
+rtp_4_1 58112
+rtp_4_2 58112
+rtp_4_3 58112
+rtp_4_4 58112
+rtp_4_5 58112
+rtp_4_6 58112
+rtp_4_7 58112
+rtp_5_0 58112
+rtp_5_1 58112
+rtp_5_2 58112
+rtp_5_3 58112
+rtp_5_4 58112
+rtp_5_5 58112
+rtp_5_6 58112
+rtp_5_7 58112
+
+[xclbins-MiniCPM_V_BF16_decoding_QWEN3_5_08B_BF16_SL/rtp_addresses.txt]
+RTP_L_attn_kv_core_3_3 53536
+RTP_L_attn_qk_core_2_3 53248
+RTP_gate_mode_4_2 36864
+RTP_proj_mode_2_0 33280
+RTP_proj_mode_2_1 33280
+RTP_proj_mode_2_6 33280
+RTP_proj_mode_2_7 33280
+RTP_proj_mode_3_0 33280
+RTP_proj_mode_3_1 33280
+RTP_proj_mode_3_6 33280
+RTP_proj_mode_3_7 33280
+RTP_proj_mode_4_0 33280
+RTP_proj_mode_4_1 33280
+RTP_proj_mode_4_6 33280
+RTP_proj_mode_4_7 33280
+RTP_proj_mode_5_0 33280
+RTP_proj_mode_5_1 33280
+RTP_proj_mode_5_6 33280
+RTP_proj_mode_5_7 33280
+RTP_rms_mode_2_2 36864
+
 [xclbins-MiniCPM_V_decoding_QWEN3_5_08B_SL/rtp_addresses.txt]
 RTP_L_attn_kv_core_3_3 53536
 RTP_L_attn_qk_core_2_3 53248
