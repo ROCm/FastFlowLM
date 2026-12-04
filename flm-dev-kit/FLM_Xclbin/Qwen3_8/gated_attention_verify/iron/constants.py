@@ -9,6 +9,11 @@ from enum import IntEnum, auto
 # languages move together.
 L_TOKENS = int(os.environ.get("L_TOKENS", "8"))
 
+# Query rows scored per streamed KV chunk (top-level Makefile, -DATTN_G for the
+# kernels and the host). 1 replays the context once per token.
+ATTN_G = int(os.environ.get("ATTN_G", "1"))
+assert ATTN_G in (1, 2, 4) and L_TOKENS % ATTN_G == 0, f"ATTN_G = {ATTN_G}"
+
 class proj_pkt_id(IntEnum):
   
     to_rms = 2    # o,      -> the residual's memtile
@@ -49,6 +54,7 @@ class aux_to_proj_x_in_pkt_id(IntEnum):
 
 class ModelArch(IntEnum):
     QWEN3_8_27B = auto()
+    QWEN3_5_4B = auto()
 
 class QuantType(IntEnum):
     Q4_1 = auto()
@@ -56,5 +62,6 @@ class QuantType(IntEnum):
     Q4_K = auto()
     
 ModelArchNames: dict[ModelArch, str] = {
-    ModelArch.QWEN3_8_27B: "QWEN3_8_27B"
+    ModelArch.QWEN3_8_27B: "QWEN3_8_27B",
+    ModelArch.QWEN3_5_4B: "QWEN3_5_4B"
 }
