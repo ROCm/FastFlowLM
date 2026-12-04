@@ -6,7 +6,9 @@
 #include <mutex>
 #include <set>
 #include <stdexcept>
+#include <streambuf>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -54,6 +56,41 @@ http::response<http::string_body> kept(tcp::socket& peer, beast::flat_buffer& bu
     require(reply.keep_alive() && reply.count(http::field::connection) == 0, "reply did not keep the connection");
     return reply;
 }
+
+// Collects the server's std::cout log while it lives, then passes it on to the real stdout.
+class LogCapture : public std::streambuf {
+public:
+    LogCapture() : previous_(std::cout.rdbuf(this)) {}
+    ~LogCapture() override {
+        std::cout.rdbuf(previous_);
+        previous_->sputn(text_.data(), static_cast<std::streamsize>(text_.size()));
+    }
+    std::size_t count(std::string_view line) {
+        std::lock_guard lock(mutex_);
+        std::size_t found = 0;
+        for (auto at = text_.find(line); at != std::string::npos; at = text_.find(line, at + line.size())) ++found;
+        return found;
+    }
+
+protected:
+    int_type overflow(int_type ch) override {
+        if (!traits_type::eq_int_type(ch, traits_type::eof())) {
+            std::lock_guard lock(mutex_);
+            text_.push_back(traits_type::to_char_type(ch));
+        }
+        return traits_type::not_eof(ch);
+    }
+    std::streamsize xsputn(const char* bytes, std::streamsize size) override {
+        std::lock_guard lock(mutex_);
+        text_.append(bytes, static_cast<std::size_t>(size));
+        return size;
+    }
+
+private:
+    std::mutex mutex_;
+    std::string text_;
+    std::streambuf* previous_;
+};
 
 http::response<http::string_body> response(tcp::socket& peer, int expected) {
     beast::flat_buffer buffer;
@@ -402,14 +439,24 @@ void close_matrix() {
 }
 
 // The header deadline restarts once a reply is written and its handler returned; handling does not
-// count against it, but partial headers do. An idle connection holds its slot until then.
+// count against it, but partial headers do. An idle connection holds its slot until then. Only a
+// reused connection without a byte of its next request expires unlogged; every expiry closes it.
 void idle_between_requests() {
+    LogCapture log;  // outlives the server's threads
     WebServer server("127.0.0.1", 0, true);
     server.set_io_threads(1);
     server.set_max_connections(1);
     server.set_idle_timeout(500ms);
+    server.set_read_timeout(500ms);
+    server.set_write_timeout(500ms);
     std::promise<bool> noticed;
     server.register_handler("GET", "/ok", [](const auto&, auto reply, auto, auto, auto) { reply("ok"); });
+    server.register_handler("POST", "/echo", [](const auto& request, auto reply, auto, auto, auto) {
+        reply(request.body());
+    });
+    server.register_handler("GET", "/big", [](const auto&, auto reply, auto, auto, auto) {
+        reply(std::string(8 * 1024 * 1024, 'x'));  // more than the unread peer's buffers hold
+    });
     server.register_handler("GET", "/slow", [](const auto&, auto reply, auto, auto, auto) {
         std::this_thread::sleep_for(800ms);
         reply("slow");
@@ -426,6 +473,12 @@ void idle_between_requests() {
         while (server.get_active_connections() && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(10ms);
         return server.get_active_connections() == 0;
     };
+    const auto timeouts = [&] { return log.count("Connection operation timed out"); };
+    // The server ended the connection at a deadline (the slot is released after the log line).
+    const auto expired = [&](std::size_t before, bool logged, const char* what) {
+        require(released(), what);
+        require(timeouts() - before == (logged ? 1u : 0u), what);
+    };
     {
         auto peer = connect(io, server);
         beast::flat_buffer buffer;
@@ -433,22 +486,25 @@ void idle_between_requests() {
         require(kept(peer, buffer, 200).body() == "slow", "slow reply changed");
         send(peer, "GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n");
         require(kept(peer, buffer, 200).body() == "ok", "handling time counted against the next header");
+        const auto before = timeouts();
         auto other = connect(io, server);
         send(other, "GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n");
         response(other, 503);  // the idle connection still holds the only slot
+        other.close();  // ends the rejection's drain now, not at its own 5 s deadline
         const auto start = std::chrono::steady_clock::now();
         char byte;
         beast::error_code ec;
         peer.read_some(net::buffer(&byte, 1), ec);
         const auto idle = std::chrono::steady_clock::now() - start;
         require(ec == net::error::eof && idle > 300ms && idle < 2s, "idle connection did not end at its deadline");
-        require(released(), "an expired idle connection kept its slot");
+        expired(before, false, "an idle reused connection kept its slot or logged its expected expiry");
     }
     {
         auto peer = connect(io, server);
         beast::flat_buffer buffer;
         send(peer, "GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n");
         kept(peer, buffer, 200);
+        const auto before = timeouts();
         const auto start = std::chrono::steady_clock::now();
         send(peer, "GET /ok HTTP/1.1\r\n");
         std::this_thread::sleep_for(250ms);
@@ -458,7 +514,26 @@ void idle_between_requests() {
         peer.read_some(net::buffer(&byte, 1), ec);
         require(ec == net::error::eof && std::chrono::steady_clock::now() - start < 680ms,
                 "partial-header progress restarted the next request's deadline");
-        require(released(), "an expired connection kept its slot");
+        expired(before, true, "a partial next header kept its slot or lost its timeout log");
+    }
+    // One unparsed byte, a body or a reply in progress is not an idle pool entry: still logged.
+    for (const std::string bytes : {"G", "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\na",
+                                   "GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n"}) {
+        auto peer = connect(io, server);
+        beast::flat_buffer buffer;
+        send(peer, "GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        kept(peer, buffer, 200);
+        const auto before = timeouts();
+        send(peer, bytes);
+        expired(before, true, ("a reused connection lost its timeout log after '" + bytes.substr(0, 16) + "'").c_str());
+    }
+    {
+        const auto before = timeouts();
+        auto peer = connect(io, server);  // the first header never arrives
+        const auto until = std::chrono::steady_clock::now() + 2s;
+        while (!server.get_active_connections() && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(1ms);
+        require(server.get_active_connections() == 1, "the first-header connection was not admitted");
+        expired(before, true, "a first-header timeout lost its log");
     }
     {
         auto peer = connect(io, server);
