@@ -89,6 +89,7 @@ class aux_to_rms_pkt_id(IntEnum):
 
 class ModelArch(IntEnum):
     QWEN3_8_27B = auto()
+    QWEN3_5_4B = auto()
 
 class QuantType(IntEnum):
     Q4_1 = auto()
@@ -96,5 +97,6 @@ class QuantType(IntEnum):
     Q4_K = auto()
     
 ModelArchNames: dict[ModelArch, str] = {
-    ModelArch.QWEN3_8_27B: "QWEN3_8_27B"
+    ModelArch.QWEN3_8_27B: "QWEN3_8_27B",
+    ModelArch.QWEN3_5_4B: "QWEN3_5_4B"
 }

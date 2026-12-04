@@ -1,4 +1,5 @@
 // Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
 
 #pragma once
 #include "models/gemma/gemma_npu.hpp"
@@ -7,6 +8,9 @@
 #include "modules/mha.hpp"
 #include "gamma_image.hpp"
 #include "utils/kv_rows_state.hpp"
+#include "gemma_bfp16_pack.hpp"
+#include "gemma_bfp_gemm.hpp"
+#include "gemma_host_attention.hpp"
 
 struct gemma_npu::Impl{
     /// @brief constexprs
@@ -46,7 +50,24 @@ struct gemma_npu::Impl{
     buffer<bf16> _prefill_with_mv(std::vector<int>& ids, void* payload = nullptr);
     buffer<bf16> _prefill_with_mm(std::vector<int>& ids, void* payload = nullptr);
 
-    void set_context_length(int L);
+    void set_context_length(int L, bool defer_retire = false);
+    /// @brief set_context_length left _layers_run() empty; _build_layers_run fills it for the current length
+    bool layers_run_stale = false;
+    void _build_layers_run();
+    flm_rt::runlist& _layers_run(){ return this->layers_runs[this->layers_run_cur]; }
+    void _retire_layers_run();
+    void _free_retired_layers_run();
+    // clear_context leaves the sliding rings' zeroing and (XRT) the old decode runlist's release to the next prefill, which
+    // does them while the array runs; every other entry finishes them first (README "clear_context work done in the next prefill")
+    std::vector<uint8_t> ring_zero_pending;   // per layer
+    size_t ring_zero_left = 0;
+    size_t ring_zero_rows = 0;
+    size_t ring_zero_packed_bytes = 0;
+    bool retire_pending = false;
+    void _ring_zero_layer(uint32_t layer);
+    void _finish_retire();
+    void _finish_clear();
+    buffer<bf16> _prefill_logits(buffer<bf16>& predict, int L_effective);
     void load_weights(Q4NX& q4nx);
     void update_max_length(uint32_t MAX_L);
     void clear_context();
@@ -61,17 +82,121 @@ struct gemma_npu::Impl{
     void _allocate_checkpoint_buffers();
 
     kv_row_layout kv_layout() const;
+
+    // bfp16 copy of the KV cache (README "bfp16 KV cache"): every finished 16-row chunk, packed by the host
+    static constexpr int KV_CHUNK = 16;
+    size_t kv_bf16_elems(uint32_t layer);
+    void _kv_bfp16_invalidate_all();
+    void _kv_bfp16_invalidate_positions(uint32_t layer, size_t begin, size_t end);
+    void _kv_bfp16_ensure(int L_next);
     std::unique_ptr<hybrid_engine_state> new_state();
     int read_state(hybrid_engine_state& state, int kv_from);
     int write_state(const hybrid_engine_state& state);
     int write_state_kv(const hybrid_engine_state& state);
     /// @brief one flag per layer: global attention (keeps K/V rows) or sliding window (keeps a ring)
     std::vector<bool> attn_mask;
-    /// @brief highest context length reached since the global rows past the length were last zero (see kv_rows_zero)
+    /// @brief highest context length reached since the global and ring rows past the length were last zero (kv_rows_zero, write_state)
     size_t dirty_rows = 0;
     /// @brief sliding_temp_cache holds what an earlier prefill left there (or was never zeroed)
     bool temp_dirty = true;
+    /// @brief rows [temp_rows_lo, temp_rows_hi) of each sliding_temp_cache region were written since it was last zero
+    size_t temp_rows_lo = 0;
+    size_t temp_rows_hi = 0;
+    /// @brief global layers: packed bfp16 units below this row may be non-zero
+    size_t packed_rows_hw = 0;
+    /// @brief sliding rings: packed bfp16 chunks below this may be non-zero
+    size_t ring_packed_chunks_hw = 0;
+    /// @brief restore() copied whole rings back: rows above dirty_rows may be non-zero until the next clear_context
+    bool rings_restored = false;
+    /// @brief the K/V caches were never zeroed on the host (the first clear_context zeroes all of them)
+    bool kv_never_cleared = true;
     void _zero_temp_cache();
+
+    // prefill buffers (README "Prefill P1"): kept between prompts up to PREFILL_KEEP_ROWS padded rows
+    struct prefill_bufs {
+        buffer<bf16> q, k, v, o, up, gate, hid, x, attn_out;
+        buffer<bf16> residual;
+        buffer<bf16> attn_host;   // host attention output (host memory: the array never reads it)
+        int rows = 0;
+    };
+#if defined(FLM_USE_HRX)
+    static constexpr int PREFILL_KEEP_ROWS = 0;
+#else
+    static constexpr int PREFILL_KEEP_ROWS = 1024;
+#endif
+    prefill_bufs prefill_kept;
+    int mm_seq_rows = -1;
+    int mha_seq_begin = -1;
+    int mha_seq_end = -1;
+    uint32_t mha_seq_max_l = 0;
+    void _prefill_alloc(prefill_bufs& b, int rows);
+    prefill_bufs& _prefill_buffers(int rows, prefill_bufs& local);
+    void _prefill_sequences(int L_padded, int L_begin_chunked, int L_end_chunked);
+    template <typename T>
+    static void sync_rows_to(buffer<T>& b, size_t width, size_t row0, size_t rows){
+        if (rows > 0) b.sync_range_to_device(row0 * width * sizeof(T), rows * width * sizeof(T));
+    }
+    template <typename T>
+    static void sync_rows_from(buffer<T>& b, size_t width, size_t row0, size_t rows){
+        if (rows > 0) b.sync_range_from_device(row0 * width * sizeof(T), rows * width * sizeof(T));
+    }
+    void _kv_rows_sync(buffer<bf16>& cache, const size_t offsets[4], size_t row0, size_t rows, bool to_device);
+    void _ring_rows_save(buffer<bf16>& ring, bf16* saved, size_t rows);
+    void _ring_rows_load(buffer<bf16>& ring, const bf16* saved, size_t rows);
+    void _ring_rows_zero(buffer<bf16>& ring, size_t from, size_t to);
+    void _ring_positions_sync(buffer<bf16>& ring, size_t pos_begin, size_t pos_end, bool to_device);
+    /// @brief one layer as the kv_rows_* helpers see it: its syncs cover only rows [row0, row0 + rows) of the four streams
+    struct kv_rows_view {
+        buffer<bf16>* cache;
+        size_t offsets[4];
+        size_t row_bytes, row0, rows;
+        bf16* data(){ return cache->data(); }
+        void sync_from_device(){ sync(false); }
+        void sync_to_device(){ sync(true); }
+        void sync(bool to_device);
+    };
+    std::vector<kv_rows_view> _kv_rows_views(size_t row0, size_t row_end);
+
+    // prefill on the block-float kernel (README "Prefill on the block-float kernel (P2)"): FLM_GEMMA3_PREFILL_BFP=0 or a missing
+    // xclbin keeps the dequant + mm path
+    bool use_bfp = false;
+    int bfp_check = 0;
+    enum bfp_kind_t { BFP_Q = 0, BFP_K, BFP_V, BFP_O, BFP_UP, BFP_GATE, BFP_DOWN, BFP_KINDS };
+    // builds: [0] 128 rows per core row (512-row passes), [1] 64 (256-row passes), [2] 32 (128-row passes, optional file)
+    enum bfp_build_t { BFP_M128 = 0, BFP_M64, BFP_M32, BFP_BUILDS };
+    npu_app_manager* bfp_app_manager[BFP_BUILDS] = {nullptr, nullptr, nullptr};
+    npu_app bfp_apps[BFP_BUILDS][BFP_KINDS];
+    int bfp_seq_rows[BFP_BUILDS] = {-1, -1, -1};
+    void _bfp_mlp_pack(buffer<bf16>& up, buffer<bf16>* gate, buffer<u8>& mlp, int L_offset, int L_effective, int R,
+                       const gemma_npu_bfp::variant_t& var, size_t slab_begin, size_t slab_end);
+    bool bfp_has_m32 = false;
+    // FLM_GEMMA3_GLU_NPU=1 (XRT): the 256- and 128-row builds load dequant_mm_bfp_glu_m64 / _m32.xclbin when present, and the
+    // array computes gelu(gate) * up (README "GLU on the array")
+    bool bfp_glu[BFP_BUILDS] = {false, false, false};
+    const gemma_npu_bfp::variant_t& _bfp_variant(int build) const;
+    struct bfp_packed {
+        buffer<u8> hidden, attn, mlp;
+        int rows = 0;
+    };
+    bfp_packed bfp_kept;
+    size_t w_off_q = 0, w_off_k = 0, w_off_v = 0, w_off_o = 0, w_off_upgate = 0, w_off_down = 0;
+    struct bfp_check_stats {
+        double min_cos = 1.0, sum_cos = 0.0, max_ratio = 0.0;
+        int calls = 0;
+    };
+    bfp_check_stats bfp_check_acc[BFP_KINDS];
+    // host attention for short prompts (README "Host attention for short prompts (P3)"): used when a prompt's attention work
+    // (keys seen, summed over its rows) is at most host_attn_limit; FLM_GEMMA3_HOST_ATTN=0 turns it off, =<n> sets the limit
+    size_t host_attn_limit = 0;
+    float attn_scale = 0.0625f;
+    bfp_check_stats attn_check_acc[2];   // [0] host vs fp64, [1] NPU kernel vs host (check mode only)
+    gemma_npu_hattn::layer_io _host_attention(int layer_idx, bool sliding, buffer<bf16>& q, buffer<bf16>& out, int L_offset, int L_begin, int L_effective);
+    void _attn_check(const gemma_npu_hattn::layer_io& io, const buffer<bf16>* npu_out, int L_offset);
+    void _bfp_setup(int variant, int rows);
+    bfp_packed& _bfp_buffers(int rows, bfp_packed& local);
+    buffer<bf16> _prefill_with_bfp(std::vector<int>& ids, void* payload);
+    void _bfp_check(int kind, int layer, const bf16* x, size_t ldx, const bf16* y, size_t ldy, size_t din, size_t dout,
+                    size_t w_off, size_t band_stride, bool gelu, int row0, int rows);
     bool is_checkpoint_valid;
     bool is_vlm;
     std::vector<buffer<bf16>> kv_checkpoint;
@@ -95,7 +220,7 @@ struct gemma_npu::Impl{
     inline void _residual_add(buffer<bf16>& dest, buffer<bf16>& src, buffer<bf16>& residual);
     inline void _elementwise_mul(buffer<bf16>& dest, buffer<bf16>& a, buffer<bf16>& b);
     void fill_kv_cache(buffer<bf16>& buffer_k, buffer<bf16>& buffer_v, int L_offset, int L_begin, int L_effective, int layer_idx);
-    void fill_kv_cache_sliding(buffer<bf16>& local_kv_cache, buffer<bf16>& buffer_k, buffer<bf16>& buffer_v, int L_offset, int L_begin, int L_end, int L_effective, int sliding_l_begin, int slidding_l_end, int layer_idx);
+    void fill_kv_cache_sliding(buffer<bf16>& local_kv_cache, buffer<bf16>& buffer_k, buffer<bf16>& buffer_v, int L_offset, int L_begin, int L_end, int L_effective, int sliding_l_begin, int slidding_l_end, int layer_idx, bool sync_scratch = true);
     inline bool is_sliding_window(int layer_idx) {return (layer_idx + 1) % SLIDING_WINDOW_PATTERN != 0;}
     inline int linear2ring(int l) {return l % SLIDING_WINDOW;}
 
@@ -103,7 +228,6 @@ struct gemma_npu::Impl{
     npu_app_manager* gemm_app_manager;
     npu_app_manager* dequant_app_manager;
     npu_app_manager* mha_app_manager;
-    npu_app_manager* lm_head_app_manager;
 
     npu_app layer;
     npu_app sliding_layer;
@@ -142,12 +266,12 @@ struct gemma_npu::Impl{
     int SLIDING_WINDOW;
     int SLIDING_WINDOW_PATTERN;
     uint32_t vocab_size;
-    uint32_t vocab_size_padded;
     // size
     std::vector<buffer<bf16>> rms_weights;
     std::vector<buffer<bf16>> rope_rms_weights;
     std::vector<buffer<u8>> proj_weights;
     std::vector<buffer<bf16>> kv_caches;
+    std::vector<std::vector<uint8_t>> kv_packed_valid;   // per layer, per chunk: the bfp16 copy matches the rows
 
     buffer<bf16> dequanted_qkv_weights; // QKV
     buffer<bf16> dequanted_o_weights; // O
@@ -163,11 +287,30 @@ struct gemma_npu::Impl{
     buffer<bf16> logits;
     buffer<bf16> logits_valid;
     buffer<u8> lm_head_weights;
+    buffer<bf16> lm_head_norm;
+    buffer<bf16> lm_head_unused;
     buffer<bf16> final_rms_weight;
     
-    flm_rt::runlist layers_run;
+    // two decode runlists used in turn: the previous length's one is emptied after the next one started (README "Old
+    // decode runlist emptied while the next token runs")
+    flm_rt::runlist layers_runs[2];
+    int layers_run_cur = 0;
+    bool layers_run_retired = false;
     flm_rt::run lm_head_run;
     flm_rt::runlist dequant_all;
+
+    // prefill runs kept between prompts (README "Kept prefill runs"): one run per (app, layer), started again while the
+    // app's instruction stream and the bound buffers are the ones it was made with
+    struct kept_run {
+        flm_rt::run run;
+        uint64_t version = UINT64_MAX;
+        std::vector<flm_rt::bo> bos;
+    };
+    std::map<const npu_app*, std::vector<kept_run>> kept_runs;
+    template <typename... Bufs>
+    flm_rt::run _prefill_run(npu_app& app, int layer, bool keep, Bufs&... args);
+    template <typename... Bufs>
+    void _prefill_call(npu_app& app, int layer, bool keep, Bufs&... args);
 
     int current_context_length;
     int checkpoint_context_length;

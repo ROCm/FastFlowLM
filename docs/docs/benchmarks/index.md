@@ -14,7 +14,7 @@ Browse detailed NPU benchmark results for each major model family supported by F
 - [Gemma4](gemma4_results/)
 - [Qwen2.5](qwen2.5_results/)
 - [Qwen3](qwen3_results/)
-- [Qwen3.5](qwen3.5_results/)
+- [Qwen3.5](qwen3.5_results/) (`qwen3.5-dflash2:4b` v1.0.15 or later)
 - [Qwen3.6](qwen3.6_results/)
 - [Qwen3.8](qwen3.8_results/)
 - [gpt-oss](gpt-oss_results/)

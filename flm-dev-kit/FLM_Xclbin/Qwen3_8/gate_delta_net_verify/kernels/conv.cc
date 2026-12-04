@@ -252,9 +252,11 @@ void conv(
             is_w_ping = !is_w_ping;
             bf16* x_using = is_x_ping ? x_ping : x_pong;
             bf16* w_using = is_w_ping ? w_ping : w_pong;
+#if !defined(SKIP_CONV)  // timing experiment: locks only
             _conv(x_using, w_using, q_ptr + i * L_V_HEAD_DIM);
             l2_norm(q_ptr + i * L_V_HEAD_DIM);
             scale_q(q_ptr + i * L_V_HEAD_DIM);
+#endif
             _lock_release(x_prod_lock);
             _lock_release(w_prod_lock);
         }
@@ -266,8 +268,10 @@ void conv(
             is_w_ping = !is_w_ping;
             bf16* x_using = is_x_ping ? x_ping : x_pong;
             bf16* w_using = is_w_ping ? w_ping : w_pong;
+#if !defined(SKIP_CONV)
             _conv(x_using, w_using, k_ptr + i * L_V_HEAD_DIM);
             l2_norm(k_ptr + i * L_V_HEAD_DIM);
+#endif
             _lock_release(x_prod_lock);
             _lock_release(w_prod_lock);
         }
@@ -279,7 +283,9 @@ void conv(
             is_w_ping = !is_w_ping;
             bf16* x_using = is_x_ping ? x_ping : x_pong;
             bf16* w_using = is_w_ping ? w_ping : w_pong;
+#if !defined(SKIP_CONV)
             _conv(x_using, w_using, v_ptr + i * L_V_HEAD_DIM);
+#endif
             _lock_release(x_prod_lock);
             _lock_release(w_prod_lock);
         }
@@ -296,9 +302,11 @@ void conv(
                 _lock_acquire(y_prod_lock, 1);
                 is_y_ping = !is_y_ping;
                 bf16* y_using = is_y_ping ? y_buffer_0 : y_buffer_1;
+#if !defined(SKIP_CONV)
                 _copy_head(y_using, k_ptr);
                 _copy_head(y_using + L_V_HEAD_DIM, v_ptr);
                 _copy_head(y_using + 2 * L_V_HEAD_DIM, q_ptr);
+#endif
                 v_ptr += L_V_HEAD_DIM;
                 _lock_release(y_cons_lock, 1);
             }

@@ -59,6 +59,9 @@ PR_CHAT = {
     # The qwen3.8-mtp engine with a draft package (Qwen3_8DFlash2 derives from
     # Qwen3_8MTP), which qwen3.8-mtp:27b already covers; up to 3 min on Windows.
     "qwen3.8-dflash2": None,
+    # The qwen3.5 engine with a draft package (needs qwen3.5:4b as its base);
+    # runs when the change touches it.
+    "qwen3.5-dflash2": None,
     "minicpm-v-4.7-moe": None,  # 22 GB, the only model of its engine; runs when the change touches it
     "minicpm-v-4.7-bf16": None,  # 3 GB unquantized package, the only model of its engine; runs when the change touches it
     "lfm2": "lfm2:1.2b",

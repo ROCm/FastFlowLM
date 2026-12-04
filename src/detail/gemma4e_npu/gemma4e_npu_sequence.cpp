@@ -980,7 +980,7 @@ void gemma4e_npu_sequence::gen_mha_engine_seq(
                     2, 1,
                     MM2S, IT[cu][0],
                     (npu_bd_id)(bd_offset + 2), it_channel_1,
-                    {0, 0, 0, (uint32_t)(q_offset + lc * 4 * DH * Heads)},
+                    {0, 0, 0, (uint32_t)(q_offset + (size_t)lc * 4 * DH * Heads)},
                     {1, 1, (uint32_t)lc * 4, (uint32_t)(DH)},
                     {0, 0, (uint32_t)DH * Heads, 1},
                     -1, 0, false
@@ -989,7 +989,7 @@ void gemma4e_npu_sequence::gen_mha_engine_seq(
                     2, 1,
                     MM2S, IT[cu][3],
                     (npu_bd_id)(bd_offset + 3), it_channel_0,
-                    {0, 0, 0, (uint32_t)(q_offset + lc * 8 * DH * Heads)},
+                    {0, 0, 0, (uint32_t)(q_offset + (size_t)lc * 8 * DH * Heads)},
                     {1, 1, (uint32_t)lc * 4, (uint32_t)(DH)},
                     {0, 0, (uint32_t)DH * Heads, 1},
                     -1, 0, false
@@ -998,7 +998,7 @@ void gemma4e_npu_sequence::gen_mha_engine_seq(
                     2, 1,
                     MM2S, IT[cu][3],
                     (npu_bd_id)(bd_offset + 4), it_channel_1,
-                    {0, 0, 0, (uint32_t)(q_offset + lc * 12 * DH * Heads)},
+                    {0, 0, 0, (uint32_t)(q_offset + (size_t)lc * 12 * DH * Heads)},
                     {1, 1, (uint32_t)lc * 4, (uint32_t)(DH)},
                     {0, 0, (uint32_t)DH * Heads, 1},
                     -1, 0, false
@@ -1053,7 +1053,7 @@ void gemma4e_npu_sequence::gen_mha_engine_seq(
                     -1, 0, false
                 );
                 int remaining_kv_length = kv_length - 1024 * 128;
-                k_offset = kv_chunk_offset * MAX_L * DH * Num_of_d_in_KV_cache + kv_head_offset_in_chunk * DH + kv_begin * DH * Num_of_d_in_KV_cache + 1024 * 128 * DH * Num_of_d_in_KV_cache;
+                k_offset = kv_chunk_offset * MAX_L * DH * Num_of_d_in_KV_cache + kv_head_offset_in_chunk * DH + kv_begin * DH * Num_of_d_in_KV_cache + (size_t)1024 * 128 * DH * Num_of_d_in_KV_cache;
                 seq->npu_dma_memcpy_nd(
                     2, 2,
                     MM2S, IT[0][2],
@@ -1063,7 +1063,7 @@ void gemma4e_npu_sequence::gen_mha_engine_seq(
                     {0, (uint32_t)128 * DH * Num_of_d_in_KV_cache, (uint32_t)DH * Num_of_d_in_KV_cache, 1},
                     -1, 0, false
                 );
-                v_offset = k_offset + KV_CACHE_SIZE / 2 + 1024 * 128 * DH * Num_of_d_in_KV_cache;
+                v_offset = k_offset + KV_CACHE_SIZE / 2 + (size_t)1024 * 128 * DH * Num_of_d_in_KV_cache;
                 seq->npu_dma_memcpy_nd(
                     2, 2,
                     MM2S, IT[0][2],
@@ -1174,7 +1174,7 @@ void gemma4e_npu_sequence::gen_swa_engine_seq(
                     2, 1,
                     MM2S, IT[cu][0],
                     (npu_bd_id)(bd_offset + 2), it_channel_1,
-                    {0, 0, 0, (uint32_t)(q_offset + lc * 4 * DH * Heads)},
+                    {0, 0, 0, (uint32_t)(q_offset + (size_t)lc * 4 * DH * Heads)},
                     {1, 1, (uint32_t)lc * 4, (uint32_t)(DH)},
                     {0, 0, (uint32_t)DH * Heads, 1},
                     -1, 0, false

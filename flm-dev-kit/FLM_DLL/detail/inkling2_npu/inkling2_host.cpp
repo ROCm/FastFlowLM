@@ -487,39 +487,52 @@ struct mm_job {
     int ldy;
 };
 
+/// \brief NPU-order blocks, few tokens (decode, short prompts): straight from the blocks, no tile
+inline bool qmm_direct(const mm_job& jb) { return jb.w.grouped && jb.w.fmt == qfmt::q4k && jb.T <= NPU_DIRECT_T; }
+
+/// \brief qmm's work items, one per (job, 32-row block); returns the widest K that needs a dequantized tile
+int qmm_work(const std::vector<mm_job>& jobs, std::vector<std::pair<int, int>>& work) {
+    work.clear();
+    int kmax = 0;
+    for (int j = 0; j < (int)jobs.size(); j++) {
+        if (jobs[j].T <= 0) continue;
+        if (!qmm_direct(jobs[j])) kmax = std::max(kmax, jobs[j].w.K);
+        for (int rb = 0; rb < jobs[j].w.row_blocks(); rb++) work.emplace_back(j, rb);
+    }
+    return kmax;
+}
+
+/// \brief the calling thread's tile, at least kmax x 32: it lives as long as the thread (a fresh one per call, up to
+///        384 KB, zero-filled, a decode step makes hundreds of calls, costs page faults and a heap lock on Windows)
+float* qmm_tile(int kmax) {
+    static thread_local std::vector<float> tile;
+    if (tile.size() < (size_t)kmax * QROWS) tile.resize((size_t)kmax * QROWS);
+    return tile.data();
+}
+
+/// \brief one work item: row block rb of job jb
+void qmm_item(const mm_job& jb, int rb, float* tile) {
+    if (qmm_direct(jb)) {
+        mm_npu(jb.y, jb.ldy, jb.w, rb, jb.x, jb.ldx, jb.T);
+        return;
+    }
+    for (int cb = 0; cb < jb.w.col_blocks(); cb++)
+        if (jb.w.grouped && jb.w.fmt == qfmt::q4k)
+            decode_block_npu(tile + (size_t)cb * QCOLS * QROWS, jb.w.block(rb, cb));
+        else
+            decode_block(tile + (size_t)cb * QCOLS * QROWS, jb.w.block(rb, cb), jb.w.fmt);
+    mm_tile(jb.y + (size_t)rb * QROWS, jb.ldy, tile, jb.w.K, jb.x, jb.ldx, jb.T);
+}
+
 /// \brief all jobs in one parallel region, one work item per 32-row block (on the pool if given, else on the OpenMP team)
 void qmm(const std::vector<mm_job>& jobs, inkling2_pool::pool* pool = nullptr) {
     std::vector<std::pair<int, int>> work;
-    int kmax = 0;   // the widest job that needs a dequantized tile
-    // NPU-order blocks, few tokens (decode, short prompts): straight from the blocks, no tile
-    auto direct = [](const mm_job& jb) { return jb.w.grouped && jb.w.fmt == qfmt::q4k && jb.T <= NPU_DIRECT_T; };
-    for (int j = 0; j < (int)jobs.size(); j++) {
-        if (jobs[j].T <= 0) continue;
-        if (!direct(jobs[j])) kmax = std::max(kmax, jobs[j].w.K);
-        for (int rb = 0; rb < jobs[j].w.row_blocks(); rb++) work.emplace_back(j, rb);
-    }
+    const int kmax = qmm_work(jobs, work);
     if (work.empty()) return;
-    // each thread's tile lives as long as the thread: a fresh one per call (up to 384 KB, zero-filled, a
-    // decode step makes hundreds of calls) costs page faults and a heap lock on Windows
-    static thread_local std::vector<float> tile;
-    auto item = [&](int64_t i) {
-        const mm_job& jb = jobs[work[i].first];
-        const int rb = work[i].second;
-        if (direct(jb)) {
-            mm_npu(jb.y, jb.ldy, jb.w, rb, jb.x, jb.ldx, jb.T);
-            return;
-        }
-        for (int cb = 0; cb < jb.w.col_blocks(); cb++)
-            if (jb.w.grouped && jb.w.fmt == qfmt::q4k)
-                decode_block_npu(tile.data() + (size_t)cb * QCOLS * QROWS, jb.w.block(rb, cb));
-            else
-                decode_block(tile.data() + (size_t)cb * QCOLS * QROWS, jb.w.block(rb, cb), jb.w.fmt);
-        mm_tile(jb.y + (size_t)rb * QROWS, jb.ldy, tile.data(), jb.w.K, jb.x, jb.ldx, jb.T);
-    };
     std::atomic<int64_t> next{0};
     auto all = [&](const inkling2_pool::team& tm) {
-        if (tile.size() < (size_t)kmax * QROWS) tile.resize((size_t)kmax * QROWS);
-        tm.for_dynamic((int64_t)work.size(), next, item);
+        float* const tile = qmm_tile(kmax);
+        tm.for_dynamic((int64_t)work.size(), next, [&](int64_t i) { qmm_item(jobs[work[i].first], work[i].second, tile); });
     };
     if (pool) pool->run(all);
     else {
@@ -1519,7 +1532,8 @@ void control_norm_rows(const ctrl_rows* jobs, int nj, int T, const std::function
 void expert_rows(const layer_weights& L, int n, const int* expert, const int* count, const float* x, float* z) {
     // per-thread scratch kept across calls: the verify calls this once per layer visit
     static thread_local std::vector<int> start;
-    static thread_local std::vector<mm_job> jobs;
+    static thread_local std::vector<mm_job> jobs, jobs2;
+    static thread_local std::vector<std::pair<int, int>> work, work2;
     int M = 0;
     start.assign((size_t)n + 1, 0);
     for (int i = 0; i < n; i++) start[i + 1] = M += count[i];
@@ -1529,22 +1543,33 @@ void expert_rows(const layer_weights& L, int n, const int* expert, const int* co
     if (A.size() < (size_t)M * FF_PAD) A.resize((size_t)M * FF_PAD, 0.0f);   // pad columns stay 0
     const int rbe = D / QROWS;
     jobs.clear();
+    jobs2.clear();
     for (int i = 0; i < n; i++)
-        if (count[i]) jobs.push_back({L.gate_up.rows(expert[i] * rbe, 2 * FF), x + (size_t)start[i] * D, D, count[i], GU.data() + (size_t)start[i] * 2 * FF, 2 * FF});
-    inkling2_pool::pool* const pool = inkling2_pool::get();   // the verify's pool (null: the OpenMP team)
-    qmm(jobs, pool);
-    float* const gup = GU.data();   // the buffers are this thread's (thread_local): the team gets the pointers
+        if (count[i]) {
+            jobs.push_back({L.gate_up.rows(expert[i] * rbe, 2 * FF), x + (size_t)start[i] * D, D, count[i], GU.data() + (size_t)start[i] * 2 * FF, 2 * FF});
+            jobs2.push_back({L.down.rows(expert[i] * rbe, D), A.data() + (size_t)start[i] * FF_PAD, FF_PAD, count[i], z + (size_t)start[i] * D, D});
+        }
+    const int kmax = std::max(qmm_work(jobs, work), qmm_work(jobs2, work2));
+    // the buffers are this thread's (thread_local): the team gets references and pointers
+    const std::vector<mm_job>&j1 = jobs, &j2 = jobs2;
+    const std::vector<std::pair<int, int>>&w1 = work, &w2 = work2;
+    float* const gup = GU.data();
     float* const ap = A.data();
     auto act_row = [&](int64_t r) {
         const float* gu = gup + (size_t)r * 2 * FF;
         float* a = ap + (size_t)r * FF_PAD;
         for (int i = 0; i < FF; i += 16) _mm512_storeu_ps(a + i, situ16(_mm512_loadu_ps(gu + i), _mm512_loadu_ps(gu + FF + i)));
     };
-    inkling2_pool::for_static(M, act_row);
-    jobs.clear();
-    for (int i = 0; i < n; i++)
-        if (count[i]) jobs.push_back({L.down.rows(expert[i] * rbe, D), A.data() + (size_t)start[i] * FF_PAD, FF_PAD, count[i], z + (size_t)start[i] * D, D});
-    qmm(jobs, pool);
+    // gate_up, the activation and down in one region: a region per step woke the sleeping team 3 times per visit
+    std::atomic<int64_t> next1{0}, next2{0};
+    inkling2_pool::region([&](const inkling2_pool::team& tm) {
+        float* const tile = qmm_tile(kmax);
+        tm.for_dynamic((int64_t)w1.size(), next1, [&](int64_t i) { qmm_item(j1[w1[i].first], w1[i].second, tile); });
+        tm.barrier();
+        tm.for_static(M, act_row);
+        tm.barrier();
+        tm.for_dynamic((int64_t)w2.size(), next2, [&](int64_t i) { qmm_item(j2[w2[i].first], w2[i].second, tile); });
+    });
 }
 
 void lm_head(const weights& w, const float* x, float* logits) {

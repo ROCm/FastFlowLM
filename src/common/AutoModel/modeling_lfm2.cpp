@@ -19,11 +19,22 @@ void LFM2::load_model(std::string model_path, json model_info, int default_conte
     this->sampler.reset();
 
     sampler_config config;
-    config.top_p = 0.95;
-    config.top_k = 10;
-    config.min_p = 0.1;
-    config.temperature = 0.3;
-    
+    if (model_info.value("details", json::object()).value("think", false)) {
+        // A reasoning LFM2.5 (lfm2.5-core:2.6b): LiquidAI's generation parameters for it,
+        // no top-p or min-p cut.
+        config.top_p = 1.0;
+        config.top_k = 50;
+        config.min_p = 0.0;
+        config.temperature = 0.1;
+        config.rep_penalty = 1.1;
+    }
+    else {
+        config.top_p = 0.95;
+        config.top_k = 10;
+        config.min_p = 0.1;
+        config.temperature = 0.3;
+    }
+
     this->set_sampler(config);
     for (size_t i = 0; i < PROFILER_TYPE_NUM; i++) {
         this->profiler_list[i].reset();

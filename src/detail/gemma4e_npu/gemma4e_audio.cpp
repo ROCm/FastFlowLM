@@ -124,7 +124,7 @@ void Gemma4e_AudioEncoder::conv1d_layer(
     SafeTensors *reference_safetensor
 ){
 
-    memcpy(residual.data(), hidden_state.data(), seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16));
+    memcpy(residual.data(), hidden_state.data(), (size_t)seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16));
 
     // compare the norm weigths
     #ifdef DEBUG_PRINT_ENCODE_ERROR_METRICS
@@ -439,7 +439,7 @@ void Gemma4e_AudioEncoder::ffn_layer(
 
 ){
 
-    memcpy(residual.data(), hidden_state.data(), seq_len * this->Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16));
+    memcpy(residual.data(), hidden_state.data(), (size_t)seq_len * this->Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16));
 
     generate_mm_sequence<bf16, bf16>(
         *this->ffn_up_proj_app.seq(),
@@ -1071,7 +1071,7 @@ std::vector<bf16> Gemma4e_AudioEncoder::encode(void* audio_payload_ptr){
                 this->parent_npu_ptr->Gemma4E_Audio_conv2d_kernel_size, this->parent_npu_ptr->Gemma4E_Audio_conv2d_Stride
             );
             std::vector<bf16> conv_out(
-                this->parent_npu_ptr->Gemma4E_Audio_subsampling_conv_channels_0 * audio_frames_after_conv2d_0[i] * audio_bin_after_conv
+                (size_t)this->parent_npu_ptr->Gemma4E_Audio_subsampling_conv_channels_0 * audio_frames_after_conv2d_0[i] * audio_bin_after_conv
             );
             simd_conv2d(
                 audio_payload->mel_spectrograms[i].data(),
@@ -1191,7 +1191,7 @@ std::vector<bf16> Gemma4e_AudioEncoder::encode(void* audio_payload_ptr){
             );
 
             std::vector<bf16> conv_out(
-                this->parent_npu_ptr->Gemma4E_Audio_subsampling_conv_channels_1 * audio_frames_after_conv2d_1[i] * audio_bin_after_conv_1
+                (size_t)this->parent_npu_ptr->Gemma4E_Audio_subsampling_conv_channels_1 * audio_frames_after_conv2d_1[i] * audio_bin_after_conv_1
             );
             simd_conv2d(
                 subSample_conv_layer_0_res[i].data(),
@@ -1727,10 +1727,10 @@ std::vector<bf16> Gemma4e_AudioEncoder::encode(void* audio_payload_ptr){
         );
     }
 
-    hidden_state.resize(seq_len_padded * this->Padded_GEMMA4E_Audio_HIDDEN_SIZE, 0.0f);
-    residual.resize(seq_len_padded * this->Padded_GEMMA4E_Audio_HIDDEN_SIZE, 0.0f);
+    hidden_state.resize((size_t)seq_len_padded * this->Padded_GEMMA4E_Audio_HIDDEN_SIZE, 0.0f);
+    residual.resize((size_t)seq_len_padded * this->Padded_GEMMA4E_Audio_HIDDEN_SIZE, 0.0f);
 
-    memcpy(hidden_state.data(), audio_embedding_projection_output.data(), seq_len * this->Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16));
+    memcpy(hidden_state.data(), audio_embedding_projection_output.data(), (size_t)seq_len * this->Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16));
     for(int layer_id = 0; layer_id <parent_npu_ptr->Gemma4E_Audio_num_attention_layers; layer_id++){
 
         #ifdef DEBUG_PRINT_ENCODE_ERROR_METRICS
@@ -1800,7 +1800,7 @@ std::vector<bf16> Gemma4e_AudioEncoder::encode(void* audio_payload_ptr){
         }
         #endif
 
-        memcpy(residual.data(), hidden_state.data(), seq_len * this->Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16));
+        memcpy(residual.data(), hidden_state.data(), (size_t)seq_len * this->Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16));
 
         simd_rms_norm(
             hidden_state.data(),
@@ -1936,7 +1936,7 @@ std::vector<bf16> Gemma4e_AudioEncoder::encode(void* audio_payload_ptr){
                 k_proj_output.data(),
                 this->Gemma4E_Audio_k_scale,
                 k_proj_output.data(),
-                seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE
+                (size_t)seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE
             );
             k_proj_output.sync_to_device();
 
@@ -2073,7 +2073,7 @@ std::vector<bf16> Gemma4e_AudioEncoder::encode(void* audio_payload_ptr){
         );
 
         simd_add(hidden_state.data(), residual.data(), hidden_state.data(),
-            seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE
+            (size_t)seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE
         );
 
         // now compare it

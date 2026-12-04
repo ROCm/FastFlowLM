@@ -40,6 +40,7 @@
 
 #if defined(FLM_ENABLE_CORE)
 #include "models/gemma4/core/dev04/gemma4_core_backend.hpp"
+#include "models/lfm2/core/dev04/lfm2_core_backend.hpp"
 #include "models/llama/core/dev04/llama_core_backend.hpp"
 #include "models/phi4/core/dev04/phi4_core_backend.hpp"
 #include "models/qwen3/core/dev04/qwen3_core_backend.hpp"
@@ -78,6 +79,7 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<qwen3vl_npu>(registry, "qwen3vl");
     RegisterFlm<qwen3vl_flash>(registry, "qwen3vl-flash");
     RegisterFlm<qwen3_5vl_npu>(registry, "qwen3.5");
+    RegisterFlm<qwen3_5vl_npu>(registry, "qwen3.5-dflash2");   // the same engine; the draft package turns the DFlash2 drafter on
     RegisterFlm<minicpm_v_4_7_npu>(registry, "minicpm-v-4.7");
     RegisterFlm<minicpm_ocr_npu>(registry, "minicpm-ocr");
     RegisterFlm<minicpm_v_4_7_moe_npu>(registry, "minicpm-v-4.7-moe");
@@ -126,6 +128,9 @@ void register_builtin_backends(BackendRegistry& registry) {
     registry.register_backend("llama3", flm::backend::kCoreBackendId,
                               flm::llama::core_factory(),
                               flm::llama::core_traits());
+    registry.register_backend("lfm2", flm::backend::kCoreBackendId,
+                              flm::lfm2::core_factory(),
+                              flm::lfm2::core_traits());
 #endif
 #if defined(FLM_ENABLE_OGA_HIPEP)
     registry.register_backend("qwen3.5", flm::backend::kOgaHipepBackendId,
