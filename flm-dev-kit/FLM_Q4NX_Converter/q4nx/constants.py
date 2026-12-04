@@ -41,6 +41,7 @@ class ModelArch(IntEnum):
     INKLING2_DFLASH2 = auto()
     MINICPM5_MOE = auto()
     MINICPM_V_1B_BF16 = auto()
+    QWEN4_A3B = auto()
 
 
 ModelArchNames: dict[ModelArch, list[str]] = {
@@ -95,6 +96,9 @@ ModelArchNames: dict[ModelArch, list[str]] = {
     ModelArch.INKLING2_DFLASH2: [],
     # MiniCPM5-15B-A2.5B reports general.architecture = "minicpm5_moe".
     ModelArch.MINICPM5_MOE: ["minicpm5_moe", "minicpm5"],
+    # Qwen4-35B-A3B reports general.architecture = "qwen4exp"; its mmproj ("clip", no basename) is
+    # matched by general.name. No bare "qwen4" alias: -f matching is by prefix.
+    ModelArch.QWEN4_A3B: ["qwen4exp", "qwen4-35b-a3b", "qwen4_35b_a3b"],
 }
 
 ModelArchConfigs: dict[ModelArch, str] = {
@@ -131,4 +135,5 @@ ModelArchConfigs: dict[ModelArch, str] = {
     ModelArch.INKLING2_LOOP: "inkling2_loop.json",
     ModelArch.INKLING2_DFLASH2: "inkling2_dflash2.json",
     ModelArch.MINICPM5_MOE: "minicpm5_moe.json",
+    ModelArch.QWEN4_A3B: "qwen4_a3b.json",
 }
