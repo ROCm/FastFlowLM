@@ -581,6 +581,14 @@
         "xclbins-MiniCPM_V_BF16_vision_mm_p"
       ]
     },
+    "MiniCPM_V_Q80/decoding": {
+      "model_types": [
+        "QWEN3_5_08B_Q80_SL"
+      ],
+      "artifacts": [
+        "xclbins-MiniCPM_V_Q80_decoding_QWEN3_5_08B_Q80_SL"
+      ]
+    },
     "Nanbeige/prefill_attention": {
       "model_types": [],
       "artifacts": [
