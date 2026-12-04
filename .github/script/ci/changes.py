@@ -605,10 +605,13 @@ ENGINES = {
     # Qwen3VL_Flash derives from Qwen3VL and its engine includes qwen3vl_npu.
     ("qwen3vl",):                            ("qwen3vl", "qwen3vl-flash"),
     ("qwen3vl_flash",):                      ("qwen3vl-flash",),
-    ("qwen3_5vl",):                          ("qwen3.5",),
+    # qwen3.5-dflash2 is the same engine and frontend with a draft package.
+    ("qwen3_5vl",):                          ("qwen3.5", "qwen3.5-dflash2"),
     ("minicpm_v_4_7", "minicpm_v"):          ("minicpm-v-4.7",),
     ("minicpm_v_4_7_moe", "minicpm_v_moe"): ("minicpm-v-4.7-moe",),
+    ("minicpm_v_4_7_bf16", "minicpm_v_bf16"): ("minicpm-v-4.7-bf16",),
     ("minicpm_ocr",):                        ("minicpm-ocr",),
+    ("minicpm5_moe", "minicpm5"):            ("minicpm5",),
     ("qwen3_6_moe",):                        ("qwen3.6-moe",),
     # qwen3.8-dflash2 is the same engine with a draft package (Qwen3_8DFlash2 derives from Qwen3_8MTP).
     ("qwen3_8mtp", "qwen3_8_mtp"):           ("qwen3.8-mtp", "qwen3.8-dflash2"),

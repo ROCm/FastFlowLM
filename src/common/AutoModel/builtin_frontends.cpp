@@ -13,9 +13,11 @@
 #include "AutoModel/modeling_lfm2.hpp"
 #include "AutoModel/modeling_lfm3.hpp"
 #include "AutoModel/modeling_llama3.hpp"
+#include "AutoModel/modeling_minicpm5.hpp"
 #include "AutoModel/modeling_minicpm_ocr.hpp"
 #include "AutoModel/modeling_minicpm_v.hpp"
 #include "AutoModel/modeling_minicpm_v_moe.hpp"
+#include "AutoModel/modeling_minicpm_v_bf16.hpp"
 #include "AutoModel/modeling_nanbeige.hpp"
 #include "AutoModel/modeling_phi4.hpp"
 #include "AutoModel/modeling_qwen2.hpp"
@@ -79,8 +81,10 @@ void register_builtin_frontends(FrontendRegistry& registry) {
     Register<Qwen3VL>(registry, "qwen3vl");
     Register<Qwen3VL_Flash>(registry, "qwen3vl-flash");
     Register<Qwen3_5VL>(registry, "qwen3.5");
+    Register<Qwen3_5VL>(registry, "qwen3.5-dflash2");   // the same frontend; it speculates when the engine loaded the drafter
     Register<MiniCPM_V>(registry, "minicpm-v-4.7");
     Register<MiniCPM_V_MOE>(registry, "minicpm-v-4.7-moe");
+    Register<MiniCPM_V_BF16>(registry, "minicpm-v-4.7-bf16");
     Register<MiniCPM_OCR>(registry, "minicpm-ocr");
     Register<Qwen3_5_Omni>(registry, "qwen3.5-omni");
     Register<Qwen3_6_MOE>(registry, "qwen3.6-moe");
@@ -98,6 +102,7 @@ void register_builtin_frontends(FrontendRegistry& registry) {
     Register<LFM2>(registry, "lfm2");
     Register<LFM2_5_TK>(registry, "lfm2.5-tk");
     Register<LFM3>(registry, "lfm3");
+    Register<MiniCPM5>(registry, "minicpm5");
     Register<Nanbeige>(registry, "nanbeige");
     Register<Hunyuan>(registry, "hunyuan");
     Register<HyMemory>(registry, "hy-memory");

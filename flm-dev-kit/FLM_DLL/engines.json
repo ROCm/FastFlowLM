@@ -189,12 +189,30 @@
       ],
       "uses": []
     },
+    "minicpm5_moe_npu": {
+      "families": [
+        "minicpm5"
+      ],
+      "models": [
+        "minicpm5:15b-a2.5b"
+      ],
+      "uses": []
+    },
     "minicpm_ocr_npu": {
       "families": [
         "minicpm-ocr"
       ],
       "models": [
         "minicpm-ocr:1.0"
+      ],
+      "uses": []
+    },
+    "minicpm_v_4_7_bf16_npu": {
+      "families": [
+        "minicpm-v-4.7-bf16"
+      ],
+      "models": [
+        "minicpm-v-4.7-bf16:1b"
       ],
       "uses": []
     },
@@ -259,13 +277,15 @@
     },
     "qwen3_5vl_npu": {
       "families": [
-        "qwen3.5"
+        "qwen3.5",
+        "qwen3.5-dflash2"
       ],
       "models": [
         "qwen3.5:0.8b",
         "qwen3.5:2b",
         "qwen3.5:4b",
-        "qwen3.5:9b"
+        "qwen3.5:9b",
+        "qwen3.5-dflash2:4b"
       ],
       "uses": []
     },

@@ -66,6 +66,7 @@ the toolchain CI uses, or after `source setup.sh` with a local toolchain. The ke
 - [Qwen3.6 MoE](#qwen36-moe)
 - [Qwen3.8 MTP](#qwen38-mtp)
 - [Hy-Memory](#hy-memory)
+- [MiniCPM5](#minicpm5)
 - [MiniCPM-V](#minicpm-v)
 - [GPT-OSS](#gpt-oss)
 - [LiquidAI/LFM](#liquidailfm)
@@ -270,8 +271,10 @@ columns on each of the two DDR channels.
 | `qwen3_5.switches` | `xclbins-Qwen3_5_prefill_switches` | Peano |
 | `qwen3_5_acc16.switches` | `xclbins-Qwen3_5_prefill_switches_acc16` | Peano |
 | `qwen3_5_decode.switches` | `xclbins-Qwen3_5_decode_switches` | Peano |
+| `qwen3_5_verify.switches` | `xclbins-Qwen3_5_verify_switches` | Peano |
 | `qwen3_5_vision.switches` | `xclbins-Qwen3_5_vision_switches` | Peano |
 | `qwen3_5_vision_acc16.switches` | `xclbins-Qwen3_5_vision_switches_acc16` | Peano |
+| `verify.xclbin` | `xclbins-Qwen3_5_verify_switches` | Peano |
 | `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_5_4B-VISION-ATTENTION` | Peano |
 | `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_QWEN3_5_4B-VISION-MM` | Peano |
 | `vision_mm_acc16.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_VISION` | Peano |
@@ -290,6 +293,12 @@ the same for the vision encoder: its attention runs in the hardware context of `
 `Qwen3_5/vision_switches/README.md`); `QWEN35_VISION_NO_SWITCH=1` turns it off. `qwen3_5_decode.switches` lets the
 decode's q4_k lm_head run in the hardware context of `layer.xclbin` (see `Qwen3_5/decode_switches/README.md`);
 `QWEN35_DECODE_NO_SWITCH=1` turns it off.
+
+Speculative decoding (`qwen3.5-dflash2:4b`, which uses this folder) adds `verify.xclbin`, the 8-row verify context,
+with `qwen3_5_verify.switches`: the 8-row gated delta net and attention layers (`Qwen3_8/gate_delta_net_verify` and
+`Qwen3_8/gated_attention_verify` built for the 4B), the 8-row q4_k lm_head (`Qwen3_5/lm_head8`) and the DFlash2
+drafter (`Qwen3_5/dflash2_layer`) as apps of one hardware context (`Qwen3_5/verify_switches` builds both). The XRT
+engine only; HRX runs `qwen3.5-dflash2:4b` as plain decode.
 
 #### `qwen3.5:9b` → `Qwen3.5-9B-NPU2`
 
@@ -596,6 +605,22 @@ the sliding-window CU, so the array is never reconfigured mid-layer.
 | `lm_head.xclbin` | `xclbins-Hy_mem_30BA3B_lm_head_npu_bin` | Peano |
 | `prefill_overlay.xclbin` | `xclbins-Hy_mem_30BA3B_prefill_overlay` | Peano |
 
+### MiniCPM5
+
+#### `minicpm5:15b-a2.5b` → `MiniCPM5-15B-A2.5B-NPU2`
+
+OpenBMB MiniCPM5-15B-A2.5B (MoE). One layer xclbin serves all 28 layers: layer 0's dense MLP
+(8,192 wide) runs as 16 fixed experts of 512 on the MoE overlay. Batched prefill has its own
+overlay: the Hy-Memory prefill attention (the same 32 q / 4 kv heads of 128 after the host
+duplicates the 2 KV heads) beside a bfp16 dequant_mm with a run-time row count and a fused GLU,
+reading the decode weight buffers.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `moe_layer.xclbin` | `xclbins-MiniCPM5_moe_decoding` | Peano |
+| `lm_head.xclbin` | `xclbins-MiniCPM5_lm_head_npu_bin` | Peano |
+| `prefill_overlay.xclbin` | `xclbins-MiniCPM5_prefill_overlay` | Peano |
+
 ### MiniCPM-V
 
 #### `minicpm-v-4.7:1b` → `MiniCPM-V-4.7-1B-NPU2`
@@ -621,6 +646,29 @@ the sliding-window CU, so the array is never reconfigured mid-layer.
 The tower uses `vision_mm_p` (design C on packed bfp16 operands) and `vision_attn_kv` when they are present.
 `vision_mm_c` / `vision_mm_a` / `vision_mm_b` / `vision_attn` are the fallbacks (`FLM_MINICPM_V_VISION_MM_P=0`,
 `FLM_MINICPM_V_VISION_ATTN_KV=0`). `vision_mm_a` is also the single-context home of the attention.
+
+#### `minicpm-v-4.7-bf16:1b` → `MiniCPM-V-4.7-1B-BF16-NPU2`
+
+The unquantized (bf16) MiniCPM-V-4.7-1B. Every kernel builds from its own folder `FLM_Xclbin/MiniCPM_V_BF16/`: copies
+of the 1B model's units, plus a bf16 weight path in `decoding` (`QWEN3_5_08B_BF16_SL`, the lm_head is a run of
+`layer.xclbin`) and `bfp16_mm` (a copy of `bfp16_gemm`) for the prefill projections. The conv1d and the gated delta
+rule run on the host.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `attn_bfp16c.xclbin` | `xclbins-MiniCPM_V_BF16_gated_attention_prefill_chunked` | Peano |
+| `layer.xclbin` | `xclbins-MiniCPM_V_BF16_decoding_QWEN3_5_08B_BF16_SL` | Peano |
+| `mm_bfp16.xclbin` | `xclbins-MiniCPM_V_BF16_bfp16_mm` | Peano |
+| `vision_attn.xclbin` | `xclbins-MiniCPM_V_BF16_vision_attn` | Peano |
+| `vision_attn_kv.xclbin` | `xclbins-MiniCPM_V_BF16_vision_attn_kv` | Peano |
+| `vision_mm_a.xclbin` | `xclbins-MiniCPM_V_BF16_vision_mm` | Peano |
+| `vision_mm_b.xclbin` | `xclbins-MiniCPM_V_BF16_vision_mm` | Peano |
+| `vision_mm_p.xclbin` | `xclbins-MiniCPM_V_BF16_vision_mm_p` | Peano |
+
+As in `minicpm-v-4.7:1b`, the tower uses `vision_mm_p` and `vision_attn_kv`; `vision_mm_a` / `vision_mm_b` /
+`vision_attn` must be present too (fallbacks; A / B also run the ops whose N is not a multiple of 384).
+`MiniCPM_V_BF16/vision_mm_c` is built but not shipped: only `vision_mm_p`'s host test uses it, so
+`FLM_MINICPM_V_VISION_MM_P=0` falls back to A / B.
 
 #### `minicpm-v-4.7-moe:35b-a3b` → `MiniCPM-V-4.7-35B-A3B-NPU2`
 

@@ -186,8 +186,10 @@
         "qwen3_5.switches": "xclbins-Qwen3_5_prefill_switches",
         "qwen3_5_acc16.switches": "xclbins-Qwen3_5_prefill_switches_acc16",
         "qwen3_5_decode.switches": "xclbins-Qwen3_5_decode_switches",
+        "qwen3_5_verify.switches": "xclbins-Qwen3_5_verify_switches",
         "qwen3_5_vision.switches": "xclbins-Qwen3_5_vision_switches",
         "qwen3_5_vision_acc16.switches": "xclbins-Qwen3_5_vision_switches_acc16",
+        "verify.xclbin": "xclbins-Qwen3_5_verify_switches",
         "vision_mm.xclbin" : "xclbins-MM_host7_mt_variant_bias_QWEN3_5_4B-VISION-MM",
         "vision_mm_acc16.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_VISION",
         "vision_attn.xclbin": "xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_5_4B-VISION-ATTENTION"
@@ -226,6 +228,20 @@
         "vision_mm_b.xclbin": "xclbins-Qwen3_8_vision_mm",
         "vision_mm_c.xclbin": "xclbins-MiniCPM_V_vision_mm_c",
         "vision_mm_p.xclbin": "xclbins-MiniCPM_V_vision_mm_p"
+      },
+      "vlm": true
+    },
+    "minicpm-v-4.7-bf16:1b": {
+      "folder": "MiniCPM-V-4.7-1B-BF16-NPU2",
+      "kernels": {
+        "attn_bfp16c.xclbin": "xclbins-MiniCPM_V_BF16_gated_attention_prefill_chunked",
+        "layer.xclbin": "xclbins-MiniCPM_V_BF16_decoding_QWEN3_5_08B_BF16_SL",
+        "mm_bfp16.xclbin": "xclbins-MiniCPM_V_BF16_bfp16_mm",
+        "vision_attn.xclbin": "xclbins-MiniCPM_V_BF16_vision_attn",
+        "vision_attn_kv.xclbin": "xclbins-MiniCPM_V_BF16_vision_attn_kv",
+        "vision_mm_a.xclbin": "xclbins-MiniCPM_V_BF16_vision_mm",
+        "vision_mm_b.xclbin": "xclbins-MiniCPM_V_BF16_vision_mm",
+        "vision_mm_p.xclbin": "xclbins-MiniCPM_V_BF16_vision_mm_p"
       },
       "vlm": true
     },
@@ -304,6 +320,14 @@
         "moe_layer.xclbin": "xclbins-Hy_mem_30BA3B_moe_decoding",
         "lm_head.xclbin": "xclbins-Hy_mem_30BA3B_lm_head_npu_bin",
         "prefill_overlay.xclbin": "xclbins-Hy_mem_30BA3B_prefill_overlay"
+      }
+    },
+    "minicpm5:15b-a2.5b": {
+      "folder": "MiniCPM5-15B-A2.5B-NPU2",
+      "kernels": {
+        "moe_layer.xclbin": "xclbins-MiniCPM5_moe_decoding",
+        "lm_head.xclbin": "xclbins-MiniCPM5_lm_head_npu_bin",
+        "prefill_overlay.xclbin": "xclbins-MiniCPM5_prefill_overlay"
       }
     },
     "gemma3:1b": {

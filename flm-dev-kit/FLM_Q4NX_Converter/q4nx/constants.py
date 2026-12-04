@@ -39,6 +39,8 @@ class ModelArch(IntEnum):
     QWEN3_ASR = auto()
     INKLING2_LOOP = auto()
     INKLING2_DFLASH2 = auto()
+    MINICPM5_MOE = auto()
+    MINICPM_V_1B_BF16 = auto()
 
 
 ModelArchNames: dict[ModelArch, list[str]] = {
@@ -81,6 +83,8 @@ ModelArchNames: dict[ModelArch, list[str]] = {
     # the 35B entry must precede the 1B's: -f matching is by prefix and "minicpm-v" is a prefix of it.
     # (Its GGUFs carry general.architecture = qwen35moe / clip and an unrelated general.name: use -f minicpm-v-35b-a3b.)
     ModelArch.MINICPM_V_35B_A3B: ["minicpm-v-4.7-35b-a3b", "minicpm-v-35b-a3b"],
+    # Same GGUF as the 1B (BF16, not quantized): only reached with -f minicpm-v-4.7-1b-bf16, and must precede the 1B entry.
+    ModelArch.MINICPM_V_1B_BF16: ["minicpm-v-4.7-1b-bf16", "minicpm-v-1b-bf16"],
     ModelArch.MINICPM_V_1B: ["minicpm-v-4.7-1b", "minicpm-v-1b", "minicpm-v"],
     # DFlash speculative-decoding draft (general.architecture = "dflash" in the llama.cpp GGUF).
     ModelArch.DFLASH: ["dflash"],
@@ -89,6 +93,8 @@ ModelArchNames: dict[ModelArch, list[str]] = {
     ModelArch.INKLING2_LOOP: ["inkling2_loop", "inkling-2", "inkling2"],
     # Read from the HF safetensors by convert_inkling2_dflash2.py, never detected from a GGUF.
     ModelArch.INKLING2_DFLASH2: [],
+    # MiniCPM5-15B-A2.5B reports general.architecture = "minicpm5_moe".
+    ModelArch.MINICPM5_MOE: ["minicpm5_moe", "minicpm5"],
 }
 
 ModelArchConfigs: dict[ModelArch, str] = {
@@ -115,6 +121,7 @@ ModelArchConfigs: dict[ModelArch, str] = {
     ModelArch.NANBEIGE: "nanbeige.json",
     ModelArch.HUNYUAN_DENSE: "hunyuan_dense.json",
     ModelArch.MINICPM_V_1B: "minicpm_v_1b.json",
+    ModelArch.MINICPM_V_1B_BF16: "minicpm_v_1b_bf16.json",
     ModelArch.MINICPM_OCR_1B: "minicpm_ocr_1b.json",
     ModelArch.HY_MEMORY_30B_A3B: "hy_mem_30b_a3b.json",
     ModelArch.MINICPM_V_35B_A3B: "minicpm_v_35b_a3b.json",
@@ -123,4 +130,5 @@ ModelArchConfigs: dict[ModelArch, str] = {
     ModelArch.QWEN3_ASR: "qwen3_asr.json",
     ModelArch.INKLING2_LOOP: "inkling2_loop.json",
     ModelArch.INKLING2_DFLASH2: "inkling2_dflash2.json",
+    ModelArch.MINICPM5_MOE: "minicpm5_moe.json",
 }

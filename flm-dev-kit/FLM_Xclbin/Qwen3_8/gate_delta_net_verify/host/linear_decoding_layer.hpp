@@ -229,7 +229,8 @@ public:
     /// commands against one hardware context, so if the array survives n passes
     /// this way but not as n separate commands, the difference is in how XRT
     /// hands the array over between commands and not in the design's own ledger.
-    bool probe_runlist(buffer<bf16>& input, int n);
+    /// `ms`, if given, gets the wall time from execute() to the end of wait().
+    bool probe_runlist(buffer<bf16>& input, int n, double* ms = nullptr);
 
     /// \brief Rebuild the sequence truncated to `stages` steps and dispatch it.
     ///
