@@ -301,12 +301,18 @@ void gemm_nt(float* y, int ldy, const float* x, int ldx, const W* w, int ldw, in
     }
 }
 
+// threads of the host work in a pass of one token: the delta rule, attention and the small projections (the other
+// loops run serial at T == 1). Between two NPU runs idle OpenMP threads go to sleep; waking all of them costs more than
+// the work (p128 decode, forward ms/token: all 32 threads 86, 8 threads 69, 4 threads 67, serial 106; the indexer's key
+// projection alone: 32 threads 1 ms per layer)
+constexpr int DECODE_THREADS = 4;
+
 /// \brief y[T][N] = x[T][K] W^T for a bf16 or fp32 [N][K] matrix (the small projections)
 template <typename W>
 void dense_mm(float* y, const W* w, int N, int K, const float* x, int T) {
     if (T >= 16 && K % 16 == 0) return gemm_nt(y, N, x, K, w, K, T, N, K);
     // flat (gemm_nt): over t alone, a decode step (T = 1) would run on one thread under MSVC
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for schedule(static) num_threads(T == 1 ? DECODE_THREADS : omp_get_max_threads())
     for (int64_t i = 0; i < (int64_t)T * N; i++) {
         const int t = (int)(i / N), n = (int)(i % N);
         if constexpr (std::is_same_v<W, u16>)
@@ -322,10 +328,6 @@ void dense_mm(float* y, const W* w, int N, int K, const float* x, int T) {
 // the sequence state
 // =============================================================================
 constexpr int N_ATTN = NL / 4;   // full-attention layers (il % 4 == 3), cache index il / 4
-// threads of the host work in a pass of one token: the delta rule and attention only (the other loops run serial at
-// T == 1). Between two NPU runs idle OpenMP threads go to sleep; waking all of them costs more than the work
-// (p128 decode, forward ms/token: all 32 threads 86, 8 threads 69, 4 threads 67, serial 106)
-constexpr int DECODE_THREADS = 4;
 
 struct model::state {
     int max_len = 0;
