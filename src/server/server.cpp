@@ -218,10 +218,6 @@ HttpSession::HttpSession(tcp::socket socket, WebServer& server, bool admitted)
     socket_.set_option(tcp::socket::keep_alive(false), ec);
     // Avoid abortive close that can lead to client-side broken pipe on large uploads
     socket_.set_option(tcp::socket::linger(false, 0), ec);
-    
-    // Debug: Log TCP connection formation
-    const auto remote = socket_.remote_endpoint(ec);
-    if (!ec) header_print("🔗 ", "TCP connection established - Remote: " << remote);
 }
 
 ///@brief destructor: a session never outlives its slot in the connection limit
@@ -229,10 +225,14 @@ HttpSession::~HttpSession() {
     release_connection();
 }
 
-///@brief release this connection's slot (idempotent; every close path may call it)
+///@brief close this connection and release its slot exactly once
 void HttpSession::release_connection() {
     if (!connection_released_.exchange(true)) {
+        // A peer that reconnects after EOF must see the released slot at admission.
         std::lock_guard lock(server_.sessions_mutex_);
+        beast::error_code ec;
+        socket_.shutdown(tcp::socket::shutdown_both, ec);
+        socket_.close(ec);
         server_.sessions_.erase(this);
         release_slot();
     }
@@ -279,8 +279,12 @@ void HttpSession::read_request() {
     arm_deadline(server_.idle_timeout_, requests_ > 0);
     http::async_read_header(socket_, buffer_, *parser_,
         net::bind_executor(strand_, [self = shared_from_this()](beast::error_code ec, size_t) {
+            if (self->possibly_idle_expiry_) {
+                if (self->buffer_.size() || self->parser_->got_some())
+                    header_print("TCP", "Connection operation timed out");
+                return;
+            }
             self->clear_deadline();
-            if (self->idle_expired_) { self->end_idle_expiry(); return; }
             if (ec || self->parser_->is_done()) self->on_read(ec, self->server_.cors);
             else self->read_body(self->server_.cors);
         }));
@@ -330,12 +334,10 @@ void HttpSession::arm_deadline(std::chrono::milliseconds timeout, bool between_r
         if (!ec && operation == self->operation_) {
             if (between_requests && self->next_request_unstarted()) {
                 // A read may already hold bytes Beast has not committed yet (IOCP fills the buffer
-                // before its completion runs). Close now; the header completion, which closing
-                // guarantees, decides whether this was an idle pooled connection.
-                self->idle_expired_ = true;
-                beast::error_code ignored;
-                self->socket_.shutdown(tcp::socket::shutdown_both, ignored);
-                self->socket_.close(ignored);
+                // before its completion runs). Close and retire the socket now; let the header
+                // completion decide whether the timeout needs a log.
+                self->possibly_idle_expiry_ = true;
+                self->finish(true);
                 return;
             }
             header_print("TCP", "Connection operation timed out");
@@ -348,15 +350,7 @@ void HttpSession::arm_deadline(std::chrono::milliseconds timeout, bool between_r
 bool HttpSession::next_request_unstarted() {
     beast::error_code ec;
     const auto waiting = socket_.available(ec);
-    return !ec && waiting == 0 && buffer_.size() == 0 && !(parser_ && parser_->got_some());
-}
-
-// The header read of an expired reused connection completed, even with a whole request: drop it.
-// Only an idle pooled connection, with no byte of a next request, expires unlogged.
-void HttpSession::end_idle_expiry() {
-    if (connection_released_.load()) return;
-    if (buffer_.size() || parser_->got_some()) header_print("TCP", "Connection operation timed out");
-    finish(true);
+    return !ec && waiting == 0 && buffer_.size() == 0 && !parser_->got_some();
 }
 
 void HttpSession::clear_deadline() {
@@ -370,9 +364,6 @@ void HttpSession::finish(bool failed) {
     stream_finished_.store(true);
     if (failed && cancellation_token_) cancellation_token_->cancel();
     if (!failed && cancellation_token_ && is_streaming_) cancellation_token_->complete();
-    beast::error_code ec;
-    socket_.shutdown(tcp::socket::shutdown_both, ec);
-    socket_.close(ec);
     release_connection();
 }
 
@@ -827,11 +818,14 @@ void WebServer::do_accept() {
     acceptor.async_accept(ioc,
         [this](beast::error_code ec, tcp::socket socket) {
             if (!ec && running) {
-                const bool admitted = active_connections_.load() < max_connections_;
-                auto session = std::make_shared<HttpSession>(std::move(socket), *this, admitted);
-                if (admitted) active_connections_.fetch_add(1);
+                const auto remote = socket.remote_endpoint(ec);
+                if (!ec) header_print("🔗 ", "TCP connection established - Remote: " << remote);
+                std::shared_ptr<HttpSession> session;
                 {
                     std::lock_guard lock(sessions_mutex_);
+                    const bool admitted = active_connections_.load() < max_connections_;
+                    session = std::make_shared<HttpSession>(std::move(socket), *this, admitted);
+                    if (admitted) active_connections_.fetch_add(1);
                     sessions_.emplace(session.get(), session);
                 }
                 session->start();

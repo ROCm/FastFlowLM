@@ -317,8 +317,6 @@ private:
     void arm_deadline(std::chrono::milliseconds timeout, bool between_requests = false);
     /// On the strand: no byte of the next request is parsed, buffered or waiting in the socket.
     bool next_request_unstarted();
-    /// On the strand, from the header completion after a possibly idle expiry closed the socket.
-    void end_idle_expiry();
     void clear_deadline();
     void finish(bool failed);
     /// \return true when the handler was queued and reports its own return (handler_returned)
@@ -327,7 +325,7 @@ private:
     void prepare_response_headers(http::response_header<>& headers, bool preflight = false);
     bool write_stream_bytes(std::string bytes, bool last);
     void start_client_disconnect_monitor(std::shared_ptr<CancellationToken> token);
-    /// Give this connection's slot back to the server's connection limit, exactly once.
+    /// Close the socket and give its slot back to the server, exactly once.
     void release_connection();
 
     ///@brief socket
@@ -335,8 +333,8 @@ private:
     net::strand<net::any_io_executor> strand_;
     net::steady_timer deadline_;
     std::uint64_t operation_ = 0;
-    /// The next header's deadline closed the socket; its read completion ends the connection. Strand-only.
-    bool idle_expired_ = false;
+    /// A reused socket expired with no next request visible yet. Strand-only.
+    bool possibly_idle_expiry_ = false;
     /// A fresh parser for every request; the buffer below keeps bytes of the next one.
     std::optional<http::request_parser<http::string_body>> parser_{std::in_place};
     ///@brief buffer
