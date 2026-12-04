@@ -899,8 +899,8 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
     // Define a task lambda with is_deferred flag
     using Target = AcceleratorRequestCoordinator::Target;
     auto process_task = [this, it, route_proto, req_ptr, res_ptr, session, needs_npu, path, is_json, is_chat,
-                         is_route_preview, cancellation_token,
-                         chat_parse_error = std::move(chat_parse_error)](Target target, bool is_deferred) {
+                         is_route_preview, cancellation_token, request_use,
+                         chat_parse_error](Target target, bool is_deferred) {
         auto& req_ref = *req_ptr;
         auto& res_ref = *res_ptr;
         AcceleratorRequestCompletionGuard completion([this, needs_npu, target] {
