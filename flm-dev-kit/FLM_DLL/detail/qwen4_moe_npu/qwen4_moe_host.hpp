@@ -1,0 +1,237 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
+
+/// \file qwen4_moe_host.hpp
+/// \brief Qwen4-35B-A3B (qwen4exp) on the host: the whole model, read in place from a memory-mapped model.q4nx,
+///        plus the n-gram embedding table, read in place from its own GGUF file
+/// \note This is the reference the NPU stages are checked against, and the path a stage takes when it is not on
+///       the NPU. fp32 activations.
+///
+///       Model, per token:
+///         four residual streams res[0..3], each starting as embed[id]
+///         per layer: (layer 1: the n-gram block adds to every stream)
+///                    x = hc_attn mix of the streams -> GDN (3 of 4 layers) or gated attention -> combine into the streams
+///                    x = hc_ffn mix                 -> MoE (256 experts top-8 + gated shared expert) -> combine
+///         logits = lm_head(hc_head mix), no final norm
+///       mix:     xn_s = rms(res_s) * norm[s]; [lo] = down . concat(xn) / 4; inject_s = inject[s] . concat(xn) / 4;
+///                gate = up . silu(lo); x = mean_s(xn_s * sigmoid(gate_s))
+///       combine: res_s += 2 sigmoid(inject_s) * out
+///       Layer 1's n-gram block: 16 table rows of 128 per token, hashed from the token and its two predecessors.
+#pragma once
+#include <immintrin.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "nlohmann/json.hpp"
+#include "tensor_utils/mapped_file.hpp"
+
+namespace q4m {
+
+using u8 = uint8_t;
+using u16 = uint16_t;
+
+// ---- dimensions (config.json text_config; checked against it at load, check_config)
+constexpr int D = 2048;              // hidden size
+constexpr int NL = 40;               // layers; layer i is full attention iff i % 4 == 3
+constexpr int HC = 4;                // residual streams
+constexpr int HCD = HC * D;          // 8192
+constexpr int HC_RANK = 256;         // the mixers' low rank
+// gated attention
+constexpr int NH = 16, NKV = 2, DH = 256;
+constexpr int QD = NH * DH;          // 4096 (q_proj holds QD q rows, then QD gate rows)
+constexpr int KVD = NKV * DH;        // 512
+constexpr int ROPE_DIMS = 64;        // rotated dims per head (partial_rotary_factor 0.25)
+constexpr int MROPE_SECTION[3] = {11, 11, 10};   // interleaved (IMROPE) frequency sections
+constexpr float ROPE_THETA = 1e7f;
+// sparse attention indexer (full-attention layers); dense-equivalent up to IDX_DENSE tokens
+constexpr int IDX_NH = 4, IDX_DH = 128;
+constexpr int IDX_POOL = 4;          // keys pooled per 4 tokens
+constexpr int IDX_TOPK = 512;        // pools kept per query
+constexpr int IDX_DENSE = IDX_TOPK * IDX_POOL + IDX_POOL - 1;   // 2051
+// gated delta net
+constexpr int GK_H = 16, GV_H = 32, GDH = 128;
+constexpr int GQKD = GK_H * GDH;     // 2048 (q and k each)
+constexpr int GVD = GV_H * GDH;      // 4096
+constexpr int GCONV_CH = 2 * GQKD + GVD;   // 8192: q, k, v channels of the short convolution
+constexpr int GCONV = 4;             // its taps (index 3 = this token)
+// MoE
+constexpr int NE = 256, TOPK = 8, FF = 512, SFF = 512;
+// vocabulary
+constexpr int VOCAB = 248320;
+constexpr int EOS_ID = 248044;
+constexpr int IMAGE_ID = 248056;
+constexpr float EPS = 1e-6f;
+// n-gram embedding (layer PLE_LAYER only)
+constexpr int PLE_LAYER = 1;
+constexpr int PLE_NGRAM = 3;         // n-grams of 2 and 3 tokens
+constexpr int PLE_PER_GRAM = 8;      // table heads per n-gram size
+constexpr int PLE_HEADS = (PLE_NGRAM - 1) * PLE_PER_GRAM;   // 16
+constexpr int PLE_ROW = 128;         // values per table row
+constexpr int PLE_DIM = PLE_HEADS * PLE_ROW;               // 2048: the gathered row of a token
+constexpr int PLE_CONV = 4;          // depthwise conv taps, dilated by PLE_NGRAM
+constexpr int PLE_HIST = (PLE_CONV - 1) * PLE_NGRAM;       // 9 earlier positions the conv reads
+
+inline bool is_attn(int layer) { return layer % 4 == 3; }
+
+/// \brief throw unless config.json's text_config describes the model this engine was written for
+void check_config(const nlohmann::json& text_config);
+
+// ---- quantized matrices: q4nx blocks of 32 rows x 256 columns, [row block][column block]
+enum class qfmt { q4k, q80 };
+constexpr int QROWS = 32, QCOLS = 256;
+constexpr size_t Q4K_BYTES = 4736, Q80_BYTES = 8704;
+
+struct qmat {
+    qfmt fmt = qfmt::q80;
+    int N = 0, K = 0;        // rows (outputs), columns (inputs)
+    const u8* data = nullptr;
+
+    size_t block_bytes() const { return fmt == qfmt::q4k ? Q4K_BYTES : Q80_BYTES; }
+    int col_blocks() const { return K / QCOLS; }
+    int row_blocks() const { return N / QROWS; }
+    const u8* block(int rb, int cb) const { return data + ((size_t)rb * col_blocks() + cb) * block_bytes(); }
+    /// \brief rows [32 rb0, 32 rb0 + n): one expert of a stacked expert tensor
+    qmat rows(int rb0, int n) const { return {fmt, n, K, block(rb0, 0)}; }
+};
+
+// ---- weights (pointers into the mapped file)
+/// \brief one hyper-connection mixer (hc_attn, hc_ffn, hc_head)
+struct hc_mixer {
+    qmat down;                       // Q8_0 [HC_RANK] x HCD
+    qmat up;                         // Q8_0 [HCD] x HC_RANK
+    const float* inject = nullptr;   // [HC][HCD], none on the head mixer
+    const float* norm = nullptr;     // [HCD]: stream s uses norm[s D ..]
+};
+
+struct layer_weights {
+    hc_mixer hc_attn, hc_ffn;
+    // gated delta net (!is_attn); v rows / channels in the (g, q) head order of the Qwen3.6 kernels
+    qmat qkv;                        // Q8_0 [GCONV_CH] x D: q, k, v
+    qmat z;                          // Q8_0 [GVD] x D: the output gate (self_attn.gate_proj)
+    qmat alpha, beta;                // Q8_0 [GV_H] x D (one row block)
+    const u16* alpha_bf16 = nullptr; // the same, bf16 [GV_H][D]
+    const u16* beta_bf16 = nullptr;
+    const float* ssm_a = nullptr;    // [GV_H]
+    const float* dt_bias = nullptr;  // [GV_H]
+    const u16* conv = nullptr;       // bf16 [GCONV][GCONV_CH], tap-major
+    const u16* ssm_norm = nullptr;   // bf16 [GDH]
+    qmat ssm_out;                    // Q8_0 [D] x GVD
+    // gated attention (is_attn)
+    qmat q;                          // Q8_0 [2 QD] x D: all q heads, then all gate heads
+    qmat k, v;                       // Q8_0 [KVD] x D
+    qmat o;                          // Q8_0 [D] x QD
+    const u16* q_norm = nullptr;     // bf16 [DH]
+    const u16* k_norm = nullptr;
+    const u16* idx_q = nullptr;      // bf16 [IDX_NH IDX_DH][D]
+    const u16* idx_k = nullptr;      // bf16 [IDX_DH][D]
+    const float* idx_q_norm = nullptr;   // [IDX_DH]
+    const float* idx_k_norm = nullptr;
+    // MoE
+    const u16* router = nullptr;     // bf16 [D][NE] (transposed)
+    const u16* shexp_gate = nullptr; // bf16 [D]
+    qmat gate_exps, up_exps;         // Q4_K [NE FF] x D
+    qmat down_exps;                  // Q4_K [NE D] x FF
+    qmat sh_gate, sh_up;             // Q8_0 [SFF] x D
+    qmat sh_down;                    // Q8_0 [D] x SFF
+    // n-gram block (layer PLE_LAYER)
+    const u16* ple_key = nullptr;    // bf16 [HCD][PLE_DIM]
+    const u16* ple_value = nullptr;  // bf16 [D][PLE_DIM]
+    const float* ple_conv = nullptr; // [PLE_CONV][HCD], tap-major
+    const float* ple_norm_key = nullptr;    // [HCD]
+    const float* ple_norm_query = nullptr;
+    const float* ple_norm_conv = nullptr;
+};
+
+struct weights {
+    const u16* embed = nullptr;      // bf16 [VOCAB][D]
+    hc_mixer hc_head;
+    qmat lm_head;                    // Q8_0 [VOCAB] x D
+    layer_weights layer[NL];
+};
+
+/// \brief the n-gram table: Q8_0 rows (4 blocks of fp16 d + 32 int8) read in place from the mapped GGUF, and the hash
+///        that picks a token's 16 rows (llama.cpp qwen4exp, llm_graph_input_qwen4exp_ple::set_input)
+class ple_table {
+public:
+    uint64_t mult[PLE_NGRAM] = {};
+    uint32_t offset[PLE_HEADS] = {};
+    uint32_t vocab[PLE_HEADS] = {};
+    int eos = EOS_ID;
+    int image = IMAGE_ID;
+
+    /// \brief map `rows` rows of `row_bytes` at byte `offset` of the file (whose size must be `file_size`)
+    void open(const std::string& path, size_t offset, size_t rows, size_t row_bytes, size_t file_size);
+    bool is_open() const { return this->base != nullptr; }
+    size_t rows() const { return this->n_rows; }
+
+    /// \brief the 16 rows of a token: tok is the token (IMAGE_ID for an image position), prev[0] the token before it,
+    ///        prev[1] the one before that (-1: none). An EOS among the predecessors, or a missing one, cuts the context
+    ///        at it and everything before it reads as EOS; the token's own EOS does not.
+    void hash(int tok, const int prev[PLE_NGRAM - 1], int32_t rows[PLE_HEADS]) const;
+    /// \brief out[PLE_DIM] = the 16 rows, dequantized, head h at out[h PLE_ROW ..]
+    void gather(const int32_t rows[PLE_HEADS], float* out) const;
+    /// \brief ask the OS to read these rows ahead (they are on disk until first touched)
+    void prefetch(const int32_t* rows, int n) const;
+
+private:
+    mapped_file map;
+    const u8* base = nullptr;
+    size_t n_rows = 0, row_bytes = 0;
+};
+
+/// \brief 16 bf16 values as fp32
+inline __m512 load_bf16x16(const u16* p) {
+    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+    return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(v), 16));
+}
+
+/// \brief the model.q4nx tensors, located in place (safetensors container)
+class q4nx_file;
+
+/// \brief the whole model on the host, one sequence
+class model {
+public:
+    model();
+    ~model();
+    model(const model&) = delete;
+    model& operator=(const model&) = delete;
+
+    /// \brief map model.q4nx and locate every tensor (throws on a missing or misshapen one), then map the n-gram table
+    ///        named by its metadata from table_dir (default: model.q4nx's folder)
+    void load(const std::string& q4nx_path, const std::string& table_dir = "");
+    /// \brief tensors located by load(): every one of model.q4nx is either used or listed as unused (load checks)
+    int tensors_located() const;
+    /// \brief allocate the caches for up to max_len tokens; keeps the sequence when it still fits
+    void set_max_length(int max_len);
+    int max_length() const;
+    /// \brief forget the sequence
+    void reset();
+    /// \brief tokens so far
+    int position() const;
+
+    /// \brief run n tokens
+    /// \param logits if not null, [VOCAB] logits of the last token
+    void run(const int* ids, int n, float* logits);
+
+    /// \brief the input row of a token: embed[id] (every stream starts as it)
+    void embed_token(int id, float* out) const;
+
+    const weights& w() const;
+    const ple_table& ple() const;
+
+    struct state;   // caches + the sequence position
+private:
+    std::unique_ptr<q4nx_file> file_;
+    std::unique_ptr<weights> w_;
+    std::unique_ptr<ple_table> ple_;
+    std::unique_ptr<state> s_;
+    int located_ = 0;
+};
+
+}  // namespace q4m
