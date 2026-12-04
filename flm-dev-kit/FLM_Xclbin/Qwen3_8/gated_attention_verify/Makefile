@@ -18,6 +18,13 @@ HOME_DIR := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
 L_TOKENS ?= 8
 export L_TOKENS
 
+# Query rows the attention CUs score against each streamed KV chunk. The context
+# is replayed L_TOKENS / ATTN_G times per pass instead of once per token, so the
+# KV traffic drops by ATTN_G; the kv core holds one fp32 y accumulator per token
+# of the group. Same three-language rule as L_TOKENS.
+ATTN_G ?= 1
+export ATTN_G
+
 # Debug lever for the a/b stage. The a/b kernel finishes with exp(a * softplus)
 # and a tanh-based sigmoid, both approximated in bf16 (a 64-entry linear-approx
 # LUT for softplus), which is a much coarser floor than the q8_0 mvm feeding
@@ -27,7 +34,7 @@ export L_TOKENS
 # from git history if the a/b stage ever needs re-bisecting.
 AB_SKIP_ACTIVATION ?= 0
 
-KERNEL_ARGS := -DMODEL_TYPE=${MODEL_TYPE} -DL_TOKENS=${L_TOKENS} -DAB_SKIP_ACTIVATION=${AB_SKIP_ACTIVATION}
+KERNEL_ARGS := -DMODEL_TYPE=${MODEL_TYPE} -DL_TOKENS=${L_TOKENS} -DATTN_G=${ATTN_G} -DAB_SKIP_ACTIVATION=${AB_SKIP_ACTIVATION}
 IRON_ARGS := ${MODEL_TYPE}
 
 # Kernel makefile

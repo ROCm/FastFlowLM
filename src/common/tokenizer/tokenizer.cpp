@@ -114,8 +114,8 @@ std::string Tokenizer::cpt_to_utf8(const std::string& input) {
     }
     while (i < input.size()) {
         unsigned char c = input[i];
-        uint32_t cp;
-        size_t width;
+        uint32_t cp = 0;
+        size_t width = 0;
 
         // --- Decode a UTF-8 codepoint ---
         if (c < 0x80) {
@@ -144,7 +144,7 @@ std::string Tokenizer::cpt_to_utf8(const std::string& input) {
             width = 4;
         }
         else {
-            std::cout << std::hex <<"cp: " << cp << std::endl;
+            std::cout << "invalid UTF-8 lead byte: 0x" << std::hex << static_cast<unsigned>(c) << std::dec << std::endl;
             throw std::runtime_error("Invalid UTF-8 byte");
         }
 

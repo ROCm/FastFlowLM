@@ -174,10 +174,10 @@ flm serve llama3.2:1b --socket 20
 
 `flm serve` bounds each network phase with three serve-only options (positive whole seconds): `--idle-timeout` (default `5` s), `--read-timeout` (default `30` s), and `--write-timeout` (default `30` s).
 
-- **`--idle-timeout`** is a **header deadline** measured from TCP accept until the full request headers arrive — not a keep-alive idle timeout.
+- **`--idle-timeout`** is a **header deadline**: the full request headers must arrive within it, counted from TCP accept and, on a reused connection, from the end of the previous reply. Partial header bytes do not extend it, and handling a request does not count against it.
 - **`--read-timeout`** bounds stalls while reading a request body (reset as bytes arrive).
 - **`--write-timeout`** bounds each response or streaming chunk write. If a client stops reading a stream (slow consumer or paused UI) for 30 s, FLM cancels the active generation and closes the connection so the accelerator and connection slot are released.
-- **`Connection: close`:** FLM currently sends `Connection: close` on every response, including CORS `OPTIONS` preflight replies, and closes the TCP socket afterward.
+- **Connection reuse:** an HTTP/1.1 connection carries further requests after a successful reply, a CORS `OPTIONS` preflight reply, or a stream that ended normally; requests on one connection are answered in order. FLM sends `Connection: close` and closes the socket on a client `Connection: close`, on HTTP/1.0, on error replies (status 400 and above), and on the last request allowed by `--max-requests-per-connection` (default `100`; `1` closes after every reply). A stream that is cancelled or fails after its headers were sent still ends with its final event, then the connection closes. An idle connection holds its `--socket` slot until its header deadline expires.
 
 See [Connection Timeouts (Server Mode)](https://fastflowlm.com/docs/instructions/cli/#-connection-timeouts-server-mode) for the CLI flags and defaults.
 

@@ -509,7 +509,12 @@ void Runner::cmd_save(std::vector<std::string>& input_list) {
     // save file to history_hh_mm_mm_dd_yyyy.txt
     // 1) get current date
     std::time_t t = std::time(nullptr);
-    std::tm tm = *std::localtime(&t);
+    std::tm tm{};
+#ifdef _WIN32
+    localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
 
     std::ostringstream date_ss;
     date_ss << std::setw(2) << std::setfill('0') << tm.tm_hour

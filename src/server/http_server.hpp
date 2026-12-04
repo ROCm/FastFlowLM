@@ -25,6 +25,7 @@
 #include <thread>
 #include <vector>
 #include <future>
+#include <optional>
 #include "http_guard.hpp"
 #include "error_model.hpp"
 #include "accelerator_queue.hpp"
@@ -126,6 +127,8 @@ public:
     void set_idle_timeout(std::chrono::milliseconds timeout) { idle_timeout_ = timeout; }
     void set_read_timeout(std::chrono::milliseconds timeout) { read_timeout_ = timeout; }
     void set_write_timeout(std::chrono::milliseconds timeout) { write_timeout_ = timeout; }
+    /// --max-requests-per-connection: requests one connection may carry; 1 closes after every reply.
+    void set_max_requests_per_connection(unsigned count) { max_requests_per_connection_ = count; }
     unsigned short listening_port() const { return port; }
     void set_io_threads(size_t num_threads) { io_thread_count_ = num_threads; }
     void set_npu_queue_length(size_t q_len) { npu_request_coordinator_.set_capacity(q_len); }
@@ -142,8 +145,9 @@ public:
     void register_handler(const std::string& method, const std::string& path, RequestHandler handler);
 
     bool handle_request(http::request<http::string_body>& req,
-                       http::response<http::string_body>& res,
-                       std::shared_ptr<HttpSession> session);
+                        http::response<http::string_body>& res,
+                        std::shared_ptr<HttpSession> session,
+                        const std::shared_ptr<AcceleratorRequestCompletionGuard>& request_use);
 
     // Request tracking methods
     void register_active_request(const std::string& request_id, std::shared_ptr<CancellationToken> token);
@@ -184,6 +188,7 @@ private:
     size_t max_connections_ = 10;
     bool allow_request_half_close_ = false;
     std::chrono::milliseconds idle_timeout_{5000}, read_timeout_{30000}, write_timeout_{30000};
+    unsigned max_requests_per_connection_ = 100;
     size_t io_thread_count_ = 5;
     std::size_t max_body_size_bytes_ = 256ull * 1024 * 1024; // 256 MB default
 
@@ -207,7 +212,7 @@ class HttpSession : public std::enable_shared_from_this<HttpSession> {
 public:
     HttpSession(tcp::socket socket, WebServer& server, bool admitted = true);
     ~HttpSession();
-    void start(bool cors);
+    void start();
     void write_streaming_response(const json& data, bool is_final);
     void abort_open_stream(flm::error_model::Protocol proto, const flm::error_model::ErrorValue& err);
     void close_connection();
@@ -218,9 +223,14 @@ public:
         AcceleratorRequestCoordinator::Target target = AcceleratorRequestCoordinator::Target::exclusive;
     } chat_request;
     bool is_streaming() const noexcept { return is_streaming_.load(); }
-    bool stream_finished() const noexcept { return stream_finished_.load(); }
     bool try_begin_response() noexcept { return !is_streaming_.load() && !response_started_.exchange(true); }
+    /// The current request failed after its reply began: close the connection once the reply ends.
+    void close_after_reply() noexcept { keep_alive_.store(false); }
 private:
+    void read_request();
+    /// On the strand: the reply is written, or the last worker released the request.
+    void request_part_done();
+    bool reusable(unsigned status) const;
     void read_body(bool cors);
     void drain_unread_request();
     void release_slot();
@@ -228,7 +238,7 @@ private:
     void arm_deadline(std::chrono::milliseconds timeout);
     void clear_deadline();
     void finish(bool failed);
-    void handle_request(bool cors);
+    void handle_request(bool cors, const std::shared_ptr<AcceleratorRequestCompletionGuard>& request_use);
     void write_response(bool preflight = false);
     void prepare_response_headers(http::response_header<>& headers, bool preflight = false);
     bool write_stream_bytes(std::string bytes, bool last);
@@ -241,7 +251,8 @@ private:
     net::strand<net::any_io_executor> strand_;
     net::steady_timer deadline_;
     std::uint64_t operation_ = 0;
-    http::request_parser<http::string_body> parser_;
+    /// A fresh parser for every request; the buffer below keeps bytes of the next one.
+    std::optional<http::request_parser<http::string_body>> parser_{std::in_place};
     ///@brief buffer
     beast::flat_buffer buffer_;
     ///@brief request
@@ -261,4 +272,8 @@ private:
     std::shared_ptr<CancellationToken> cancellation_token_;
     ///@brief whether this session's slot in active_connections_ was already released
     std::atomic<bool> connection_released_{false};
+    /// Whether the current request may leave the connection open; only ever cleared while it runs.
+    std::atomic<bool> keep_alive_{false};
+    unsigned requests_ = 0;  // read on this connection; strand-only, stable while a handler runs
+    int pending_ = 0;        // the current request's reply and handler still running; strand-only
 };

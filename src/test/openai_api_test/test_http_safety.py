@@ -282,7 +282,9 @@ def over_connection_cap_reply_follows_cors(api: Api) -> None:
             held.append(sock)
             time.sleep(0.05)
             probe = socket.create_connection((host, port), timeout=5)
-            probe.sendall(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nOrigin: " + LOCAL_ORIGIN.encode() + b"\r\n\r\n")
+            # Read to EOF: an admitted request asks to close, or the reply would keep the connection.
+            probe.sendall(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nOrigin: "
+                          + LOCAL_ORIGIN.encode() + b"\r\n\r\n")
             chunks: list[bytes] = []
             while True:
                 part = probe.recv(4096)

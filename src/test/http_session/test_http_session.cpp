@@ -1,8 +1,15 @@
 #include "http_server.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <iostream>
+#include <mutex>
+#include <set>
 #include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 
 using namespace std::chrono_literals;
 
@@ -22,16 +29,37 @@ void send(tcp::socket& peer, const std::string& bytes) {
     net::write(peer, net::buffer(bytes));
 }
 
-http::response<http::string_body> response(tcp::socket& peer, int expected) {
-    beast::flat_buffer buffer;
+// One reply on a socket that may carry more: `buffer` keeps any bytes of the next reply.
+http::response<http::string_body> next(tcp::socket& peer, beast::flat_buffer& buffer, int expected) {
     http::response<http::string_body> reply;
     http::read(peer, buffer, reply);
     require(reply.result_int() == static_cast<unsigned>(expected), "unexpected status code");
-    require(reply[http::field::connection] == "close", "missing Connection: close");
+    return reply;
+}
+
+// The server ends the connection now, not at its idle deadline (5 s by default), and sends
+// nothing more. A peer that still had unread request bytes may see a reset instead of EOF.
+void closed(tcp::socket& peer, beast::flat_buffer& buffer, const char* what, bool reset_ok = false) {
+    require(buffer.size() == 0, what);
+    const auto start = std::chrono::steady_clock::now();
     char byte;
     beast::error_code ec;
     peer.read_some(net::buffer(&byte, 1), ec);
-    require(ec == net::error::eof, "expected EOF after response");
+    require((ec == net::error::eof || (reset_ok && ec == net::error::connection_reset)) &&
+            std::chrono::steady_clock::now() - start < 2s, what);
+}
+
+http::response<http::string_body> kept(tcp::socket& peer, beast::flat_buffer& buffer, int expected) {
+    auto reply = next(peer, buffer, expected);
+    require(reply.keep_alive() && reply.count(http::field::connection) == 0, "reply did not keep the connection");
+    return reply;
+}
+
+http::response<http::string_body> response(tcp::socket& peer, int expected) {
+    beast::flat_buffer buffer;
+    auto reply = next(peer, buffer, expected);
+    require(reply[http::field::connection] == "close", "missing Connection: close");
+    closed(peer, buffer, "expected EOF after response");
     return reply;
 }
 
@@ -57,7 +85,7 @@ void request_deadlines() {
         require(ec == net::error::eof, "expected idle or body deadline");
         // The expired peer is still open locally. Its slot must already be reusable.
         auto replacement = connect(io, server);
-        send(replacement, header + "Content-Length: 1\r\n\r\nb");
+        send(replacement, header + "Connection: close\r\nContent-Length: 1\r\n\r\nb");
         require(response(replacement, 200).body() == "b", "replacement request did not complete");
     }
     // Additional header bytes must not extend the first-header deadline. Start the
@@ -75,7 +103,7 @@ void request_deadlines() {
                 "partial-header progress restarted the deadline");
     }
     auto upload = connect(io, server);
-    send(upload, header + "Content-Length: 5\r\n\r\na");
+    send(upload, header + "Connection: close\r\nContent-Length: 5\r\n\r\na");
     for (int i = 0; i < 4; ++i) {
         std::this_thread::sleep_for(150ms);
         send(upload, "b");
@@ -89,6 +117,66 @@ void request_deadlines() {
     auto missing = connect(io, server);
     send(missing, "GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n");
     response(missing, 404);
+}
+
+// The finishing request hands the accelerator to the FIFO head without releasing it in between;
+// the successor is scheduled as soon as it is dequeued, and only an empty queue releases.
+void queued_handoff() {
+    using Coordinator = AcceleratorRequestCoordinator;
+    const auto target = Coordinator::Target::exclusive;
+    const auto classify = [target] { return target; };
+    int keys[5]{};
+    std::vector<int> ran;
+    std::vector<Coordinator::Task> scheduled;
+    const auto schedule = [&](Coordinator::Task task) { scheduled.push_back(std::move(task)); };
+    Coordinator coordinator(schedule, 2);
+    const auto enqueue = [&](int id) {
+        return coordinator.admit(&keys[id], classify, [&, id](auto, bool) { ran.push_back(id); });
+    };
+
+    require(coordinator.admit(&keys[0], classify, [](auto, bool) {}) == Coordinator::Admission::run_now,
+            "idle accelerator was not granted");
+    for (int id : {1, 2})
+        require(enqueue(id) == Coordinator::Admission::queued, "waiter not queued");
+    require(enqueue(4) == Coordinator::Admission::queue_full, "queue limit ignored");
+
+    coordinator.complete(target);
+    require(scheduled.size() == 1 && coordinator.status().active == 1,
+            "successor not scheduled with the accelerator reserved");
+    // Dispatched but not yet started: a newcomer still waits behind it.
+    require(enqueue(3) == Coordinator::Admission::queued,
+             "newcomer overtook the reserved successor");
+    for (std::size_t turn = 0; turn < 3; ++turn) {
+        require(scheduled.size() == turn + 1, "queued request was not handed off");
+        scheduled[turn]();
+        coordinator.complete(target);
+    }
+    require(ran == std::vector<int>{1, 2, 3} && scheduled.size() == 3, "queued requests did not run once each in FIFO order");
+    require(!coordinator.status().active && !coordinator.status().queued, "the empty queue must release exactly once");
+
+    // admit racing the owner's completion: the newcomer either queues and is handed the
+    // accelerator, or finds it released and runs now. It is never stranded.
+    for (int round = 0; round < 2000; ++round) {
+        std::vector<Coordinator::Task> handed;
+        Coordinator raced([&](auto task) { handed.push_back(std::move(task)); });
+        require(raced.admit(&keys[0], classify, [](auto, bool) {}) == Coordinator::Admission::run_now,
+                "race setup did not reserve the accelerator");
+        std::atomic<int> ready{0};
+        Coordinator::Admission admission{};
+        std::thread newcomer([&] {
+            ++ready;
+            while (ready < 2) std::this_thread::yield();
+            admission = raced.admit(&keys[1], classify, [](auto, bool) {});
+        });
+        ++ready;
+        while (ready < 2) std::this_thread::yield();
+        raced.complete(target);
+        newcomer.join();
+        const bool granted = admission == Coordinator::Admission::run_now && handed.empty();
+        const bool queued = admission == Coordinator::Admission::queued && handed.size() == 1;
+        require((granted || queued) && raced.status().active == 1 && !raced.status().queued,
+                "admit raced the handoff and stranded or overtook a request");
+    }
 }
 
 void stop_during_rejection_drain() {
@@ -116,7 +204,9 @@ void streaming_handoff(bool shutdown) {
     std::promise<void> entered, proceed;
     auto gate = proceed.get_future();
     std::promise<bool> cancelled;
+    std::atomic<int> followers{0};
     server.register_handler("POST", "/v1/completions", [&](const auto& request, auto, auto stream, auto, auto token) {
+        if (request.body() != "first") ++followers;
         if (request.body() == "first") {
             stream("start", false);
             entered.set_value();
@@ -136,7 +226,7 @@ void streaming_handoff(bool shutdown) {
     send(first, post + "5\r\n\r\nfirst");
     entered.get_future().get();
     auto second = connect(io, server);
-    send(second, post + "0\r\n\r\n");
+    send(second, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
     const auto until = std::chrono::steady_clock::now() + 2s;
     while (server.accelerator_status().queued == 0 && std::chrono::steady_clock::now() < until)
         std::this_thread::yield();
@@ -159,6 +249,8 @@ void streaming_handoff(bool shutdown) {
         server.stop();
     }
     require(queued && producer.get(), "producer not queued/cancelled as expected");
+    require(followers == (shutdown ? 0 : 1), shutdown ? "a stopped server started the queued request"
+                                                       : "the queued request did not run exactly once");
     require(server.get_active_connections() == 0 && !server.accelerator_status().active && server.get_active_requests() == 0,
             "socket, request or accelerator leaked after producer exit");
 }
@@ -278,34 +370,260 @@ void ordinary_close_cancels_before_writing() {
             "the abandoned waiter ran or the live successor did not complete");
 }
 
-int main() {
-    try {
-        WebServer server("127.0.0.1", 0, true);
-        server.set_io_threads(1);
-        server.set_idle_timeout(500ms);
-        server.set_read_timeout(400ms);
-        server.set_write_timeout(1s);
-        server.start();
-        net::io_context io;
-        tcp::socket peer(io);
-        peer.connect({net::ip::make_address("127.0.0.1"), server.listening_port()});
-        send(peer, "OPTIONS / HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nAccess-Control-Request-Headers: x-test\r\n\r\n");
-        beast::flat_buffer buffer;
-        http::response<http::string_body> reply;
-        http::read(peer, buffer, reply);
-        require(reply.result_int() == 200 && !reply.keep_alive(), "preflight must close");
-        require(reply[http::field::vary] == "Origin", "preflight lost Vary: Origin");
-        require(reply[http::field::access_control_allow_headers] == "x-test", "preflight lost requested headers");
-        server.stop();
-        request_deadlines();
-        stop_during_rejection_drain();
-        streaming_handoff(false);
-        streaming_handoff(true);
-        control_during_two_turns();
-        ordinary_close_cancels_before_writing();
-        return 0;
-    } catch (const std::exception& e) {
-        std::cerr << e.what() << '\n';
-        return 1;
+// One accepted socket carries every kind of complete exchange in order, each with its own
+// response state: ordinary and preflight replies, a clean stream, and pipelined requests.
+void reuse_one_socket() {
+    WebServer server("127.0.0.1", 0, true);
+    server.set_io_threads(1);
+    server.set_chat_classifier([](const json&) { return AcceleratorRequestCoordinator::Target::npu; });
+    server.register_handler("POST", "/v1/chat/completions", [](const auto&, auto reply, auto, auto session, auto) {
+        // The parsed body belongs only to the current request, even after a deferred turn.
+        reply(session->chat_request.body.is_null() ? "no-body" : "parsed");
+    });
+    server.register_handler("GET", "/v1/models", [](const auto&, auto reply, auto, auto, auto) {
+        reply(json{{"object", "list"}});
+    });
+    server.register_handler("POST", "/echo", [](const auto& request, auto reply, auto, auto, auto) {
+        reply(request.body());
+    });
+    std::mutex token_mutex;
+    std::shared_ptr<CancellationToken> stream_token;
+    // The producer keeps running after its final chunk; nothing it writes then reaches the next reply.
+    server.register_handler("POST", "/v1/completions", [&](const auto&, auto, auto stream, auto, auto token) {
+        {
+            std::lock_guard lock(token_mutex);
+            stream_token = token;
+        }
+        stream("a", false);
+        stream("b", true);
+        std::this_thread::sleep_for(200ms);
+        stream("late", true);
+    });
+    server.start();
+    net::io_context io;
+    auto peer = connect(io, server);
+    beast::flat_buffer buffer;
+    std::set<std::string> ids;
+    std::size_t v1 = 0;
+    const auto id = [&](const auto& reply) {
+        require(!reply["x-request-id"].empty(), "a /v1 reply has no request ID");
+        ids.emplace(reply["x-request-id"]);
+        ++v1;
+    };
+    send(peer, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:1\r\n\r\n");
+    const auto first = kept(peer, buffer, 200);
+    require(first[http::field::access_control_allow_origin] == "http://localhost:1", "first request lost its CORS");
+    id(first);
+    send(peer, "OPTIONS /v1/models HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:2\r\n"
+               "Access-Control-Request-Headers: x-test\r\n\r\n");
+    const auto preflight = kept(peer, buffer, 200);
+    require(preflight[http::field::access_control_allow_origin] == "http://localhost:2" &&
+            preflight[http::field::access_control_allow_headers] == "x-test" &&
+            preflight[http::field::vary] == "Origin" && preflight.body().empty(), "preflight changed");
+    id(preflight);
+    send(peer, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+               "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\n1"
+               "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\n2");
+    const auto streamed = kept(peer, buffer, 200);
+    require(streamed.chunked() && streamed.body() == "ab", "clean stream changed");
+    require(streamed.count(http::field::access_control_allow_origin) == 0, "a reply kept an earlier request's CORS");
+    id(streamed);
+    require(kept(peer, buffer, 200).body() == "1" && kept(peer, buffer, 200).body() == "2",
+            "pipelined requests were not answered in order");
+    // The next request was read, so the stream's watcher was retired with its token.
+    const auto retired = [&] {
+        std::lock_guard lock(token_mutex);
+        return stream_token && stream_token->completed() && !stream_token->cancelled();
+    };
+    require(retired(), "a reused connection did not retire the finished stream's token");
+    const std::string chat = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                             "Content-Type: application/json\r\nContent-Length: ";
+    send(peer, chat + "2\r\n\r\n{}" + chat + "0\r\n\r\n");
+    const auto parsed = kept(peer, buffer, 200);
+    const auto empty = kept(peer, buffer, 200);
+    require(parsed.body() == "parsed" && empty.body() == "no-body", "reused Chat retained a prior parsed body");
+    id(parsed);
+    id(empty);
+    for (int served = 7; served < 99; ++served) {
+        send(peer, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        id(kept(peer, buffer, 200));
     }
+    require(server.get_active_connections() == 1, "requests were not served on one connection");
+    send(peer, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    const auto last = next(peer, buffer, 200);
+    require(last[http::field::connection] == "close", "the 100th request did not announce close");
+    id(last);
+    closed(peer, buffer, "the 100th reply did not close the connection");
+    require(retired(), "closing the connection cancelled an earlier request's token");
+    require(ids.size() == v1, "a connection repeated a request ID");
+    auto again = connect(io, server);
+    beast::flat_buffer again_buffer;
+    send(again, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    kept(again, again_buffer, 200);
+    const auto start = std::chrono::steady_clock::now();
+    server.stop();  // the connection is idle between requests
+    require(std::chrono::steady_clock::now() - start < 2s, "stop waited for an idle connection");
+    closed(again, again_buffer, "stop left an idle connection open");
+    require(server.get_active_connections() == 0, "stop leaked a connection slot");
+}
+
+// Whatever cannot end cleanly, or was asked to, ends its connection: the next request is not read.
+void close_matrix() {
+    WebServer server("127.0.0.1", 0, true);
+    server.set_io_threads(1);
+    server.set_max_requests_per_connection(2);
+    server.register_handler("GET", "/ok", [](const auto&, auto reply, auto, auto, auto) { reply("ok"); });
+    server.register_handler("POST", "/v1/completions", [](const auto& request, auto, auto stream, auto session, auto token) {
+        const std::string how = request.body();
+        stream("data: a\n\n", false);
+        if (how == "abort") throw std::runtime_error("failed mid-stream");
+        if (how == "cancel") token->cancel();             // the client went away or /api/cancel
+        if (how == "error") session->close_after_reply();  // a protocol error event, then a normal end
+        stream("data: [DONE]\n\n", true);
+        if (how == "late") throw std::runtime_error("failed after the final chunk");
+    });
+    server.start();
+    net::io_context io;
+    const std::string get = "GET /ok HTTP/1.1\r\nHost: localhost\r\n";
+    const auto exchange = [&](const std::string& bytes) {
+        auto peer = connect(io, server);
+        send(peer, bytes);
+        return peer;
+    };
+    {
+        beast::flat_buffer buffer;
+        auto peer = exchange(get + "Connection: close\r\n\r\n" + get + "\r\n");
+        require(next(peer, buffer, 200)[http::field::connection] == "close", "client close not announced");
+        closed(peer, buffer, "client close kept the connection", true);
+    }
+    for (const std::string option : {"", "Connection: keep-alive\r\n"}) {
+        beast::flat_buffer buffer;
+        auto peer = exchange("GET /ok HTTP/1.0\r\nHost: localhost\r\n" + option + "\r\n");
+        require(!next(peer, buffer, 200).keep_alive(), "an HTTP/1.0 reply kept the connection");
+        closed(peer, buffer, "an HTTP/1.0 exchange kept the connection");
+    }
+    {
+        beast::flat_buffer buffer;
+        auto peer = exchange(get + "\r\n" + get + "\r\n");
+        kept(peer, buffer, 200);
+        require(next(peer, buffer, 200)[http::field::connection] == "close", "the request cap did not announce close");
+        closed(peer, buffer, "the request cap kept the connection");
+    }
+    {
+        beast::flat_buffer buffer;
+        auto peer = exchange("GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n" + get + "\r\n");
+        require(next(peer, buffer, 404)[http::field::connection] == "close", "an error did not announce close");
+        closed(peer, buffer, "an error reply kept the connection", true);
+    }
+    for (const std::string how : {"ok", "abort", "cancel", "error", "late"}) {
+        beast::flat_buffer buffer;
+        auto peer = exchange("POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                             std::to_string(how.size()) + "\r\n\r\n" + how + get + "\r\n");
+        const auto reply = kept(peer, buffer, 200);  // the outcome is not known when the headers go out
+        require(reply.body().starts_with("data: a\n\n") && reply.body().ends_with("data: [DONE]\n\n"),
+                "the stream did not end with [DONE]");
+        if (how == "ok") {
+            require(next(peer, buffer, 200)[http::field::connection] == "close", "a clean stream was not reused");
+            closed(peer, buffer, "the request cap kept the connection");
+        } else {
+            closed(peer, buffer, ("a stream that ended with '" + how + "' kept the connection").c_str(), true);
+        }
+    }
+    server.stop();
+}
+
+// The header deadline restarts once a reply is written and its handler returned; handling does not
+// count against it, but partial headers do. An idle connection holds its slot until then.
+void idle_between_requests() {
+    WebServer server("127.0.0.1", 0, true);
+    server.set_io_threads(1);
+    server.set_max_connections(1);
+    server.set_idle_timeout(500ms);
+    std::promise<bool> noticed;
+    server.register_handler("GET", "/ok", [](const auto&, auto reply, auto, auto, auto) { reply("ok"); });
+    server.register_handler("GET", "/slow", [](const auto&, auto reply, auto, auto, auto) {
+        std::this_thread::sleep_for(800ms);
+        reply("slow");
+    });
+    server.register_handler("GET", "/wait", [&](const auto&, auto reply, auto, auto, auto token) {
+        for (int i = 0; i < 300 && !token->cancelled(); ++i) std::this_thread::sleep_for(10ms);
+        noticed.set_value(token->cancelled());
+        reply("gone");
+    });
+    server.start();
+    net::io_context io;
+    const auto released = [&] {
+        const auto until = std::chrono::steady_clock::now() + 2s;
+        while (server.get_active_connections() && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(10ms);
+        return server.get_active_connections() == 0;
+    };
+    {
+        auto peer = connect(io, server);
+        beast::flat_buffer buffer;
+        send(peer, "GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        require(kept(peer, buffer, 200).body() == "slow", "slow reply changed");
+        send(peer, "GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        require(kept(peer, buffer, 200).body() == "ok", "handling time counted against the next header");
+        auto other = connect(io, server);
+        send(other, "GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        response(other, 503);  // the idle connection still holds the only slot
+        const auto start = std::chrono::steady_clock::now();
+        char byte;
+        beast::error_code ec;
+        peer.read_some(net::buffer(&byte, 1), ec);
+        const auto idle = std::chrono::steady_clock::now() - start;
+        require(ec == net::error::eof && idle > 300ms && idle < 2s, "idle connection did not end at its deadline");
+        require(released(), "an expired idle connection kept its slot");
+    }
+    {
+        auto peer = connect(io, server);
+        beast::flat_buffer buffer;
+        send(peer, "GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        kept(peer, buffer, 200);
+        const auto start = std::chrono::steady_clock::now();
+        send(peer, "GET /ok HTTP/1.1\r\n");
+        std::this_thread::sleep_for(250ms);
+        send(peer, "X-Example: test");
+        char byte;
+        beast::error_code ec;
+        peer.read_some(net::buffer(&byte, 1), ec);
+        require(ec == net::error::eof && std::chrono::steady_clock::now() - start < 680ms,
+                "partial-header progress restarted the next request's deadline");
+        require(released(), "an expired connection kept its slot");
+    }
+    {
+        auto peer = connect(io, server);
+        beast::flat_buffer buffer;
+        send(peer, "GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        kept(peer, buffer, 200);
+        send(peer, "GET /wait HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        std::this_thread::sleep_for(100ms);
+        peer.close();
+        require(noticed.get_future().get(), "a reused connection did not notice its client leave");
+        require(released(), "a client that left kept its slot");
+    }
+    server.stop();
+}
+
+int main() {
+    int failures = 0;
+    for (const auto& [name, test] : std::initializer_list<std::pair<const char*, void (*)()>>{
+             {"reuse_one_socket", reuse_one_socket},
+             {"close_matrix", close_matrix},
+             {"idle_between_requests", idle_between_requests},
+             {"queued_handoff", queued_handoff},
+             {"request_deadlines", request_deadlines},
+             {"stop_during_rejection_drain", stop_during_rejection_drain},
+             {"streaming_handoff", [] { streaming_handoff(false); }},
+             {"streaming_handoff_shutdown", [] { streaming_handoff(true); }},
+             {"control_during_two_turns", control_during_two_turns},
+             {"ordinary_close_cancels_before_writing", ordinary_close_cancels_before_writing}}) {
+        try {
+            test();
+        } catch (const std::exception& e) {
+            std::cerr << "FAIL " << name << ": " << e.what() << '\n';
+            ++failures;
+        }
+    }
+    return failures ? 1 : 0;
 }

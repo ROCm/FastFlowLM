@@ -147,8 +147,8 @@ public:
             A(1-1204), D(1-1024), A(1025-2048), D(1025-2048)
 
         */
-        size_t num_data_block = (quant_matrix_row/block_row_size) * (quant_matrix_col/block_col_size);
-        std::vector<uint8_t> temp_buffer(vertical_blocks*a_block_size );
+        size_t num_data_block = (size_t)(quant_matrix_row/block_row_size) * (quant_matrix_col/block_col_size);
+        std::vector<uint8_t> temp_buffer((size_t)vertical_blocks * a_block_size);
 
         size_t num_byte_data_chunk  =  (a_block_size) / vetrical_block_interleave_byte_size;
         assert(a_block_size % vetrical_block_interleave_byte_size == 0);

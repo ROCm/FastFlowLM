@@ -92,10 +92,13 @@ public:
     /// \brief the experts of a visit, split between the NPU and the host. The host routes: router (fp32), top 8 and the
     ///        union of the 8 rows from the FFN input, the tables streamed to the hub-adjacent core. A visit's MoE step is
     ///        then one run (ST_HR: the tables' copies + the expert rounds) after the F step. With nu union experts the NPU
-    ///        takes union slots [0, 8 k), k = min(HOST_R, ceil((nu - HOST_C) / 8)) rounds, the host the rest on the verify
+    ///        takes union slots [0, 8 k), k = min(host_r, ceil((nu - host_c) / 8)) rounds, the host the rest on the verify
     ///        pool while the rounds run, its y written into the slots after them. The ST_HR runs stream exactly k rounds;
-    ///        they are built once per (visit, k) and started again on later verifies.
-    static constexpr int HOST_C = 16, HOST_R = 2;
+    ///        they are built once per (visit, k) and started again on later verifies. The split is set once, before the
+    ///        first verify (set_host_share): it changes which experts the host computes, so the output too.
+    static constexpr int HOST_RMAX = 6;   // the hub's R_MAX
+    int host_c = 16, host_r = 2;
+    void set_host_share(int c, int r);
     int hovf = 0;            // visits whose union had more than 8 R_ROUNDS experts (dropped as on the NPU)
     double t_route = 0;
     int hk_sum = 0, hn_sum = 0, hnu_sum = 0, hvisits = 0;
@@ -180,7 +183,7 @@ private:
     bool next_seg(int j, int stages, int& nj, int& ns) const;
     bool submit(prep_t& pr, int stages);
     prep_t pend;
-    std::vector<prep_t> hr_runs;   // the ST_HR runs per (visit j, k): [j * (HOST_R + 1) + k]
+    std::vector<prep_t> hr_runs;   // the ST_HR runs per (visit j, k): [j * (HOST_RMAX + 1) + k]
 
 public:
     double mb_by[8] = {};   // MB the cores' weight / state streams read, per stage (A, PROJ, ATTN, OPROJ, F), summed over the builds

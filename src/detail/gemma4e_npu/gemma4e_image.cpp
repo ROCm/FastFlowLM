@@ -826,7 +826,7 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
     }
     #endif
 
-    hidden_state.resize(seq_len_padded * Padded_GEMMA4E_VISION_HIDDEN_SIZE);
+    hidden_state.resize((size_t)seq_len_padded * Padded_GEMMA4E_VISION_HIDDEN_SIZE);
     memset(hidden_state.data(), 0, hidden_state.size() * sizeof(bf16));
 
     // now, we sum the two dim
@@ -931,11 +931,11 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
     }
     #endif
 
-    residual_buffer.resize(seq_len_padded * Padded_GEMMA4E_VISION_HIDDEN_SIZE);
+    residual_buffer.resize((size_t)seq_len_padded * Padded_GEMMA4E_VISION_HIDDEN_SIZE);
     memset(residual_buffer.data(), 0, residual_buffer.size() * sizeof(bf16));
     //TODO: FIXME:
     for(int layer_idx = 0; layer_idx < this->parent_npu_ptr->GEMMA4E_VISION_NUM_HIDDEN_LAYERS; layer_idx++){
-        memcpy(residual_buffer.data(), hidden_state.data(), seq_len* Padded_GEMMA4E_VISION_HIDDEN_SIZE * sizeof(bf16));
+        memcpy(residual_buffer.data(), hidden_state.data(), (size_t)seq_len * Padded_GEMMA4E_VISION_HIDDEN_SIZE * sizeof(bf16));
 
         // first, comparew with f"Gemma4VisionEncoderLayer_{layer_idx}_initial_hidden_states"]
         #if DEBUG_PRINT_ENCODE_ERROR_METRICS
@@ -1133,8 +1133,8 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
         simd_rms_norm(
             v_projection_output.data(),
             v_projection_output.data(),
-            seq_len    * (this->parent_npu_ptr->GEMMA4E_VISION_HIDDEN_SIZE / this->parent_npu_ptr->GEMMA4E_VISION_HEAD_DIM),this->parent_npu_ptr->GEMMA4E_VISION_HEAD_DIM,
-            seq_len    * (this->parent_npu_ptr->GEMMA4E_VISION_HIDDEN_SIZE / this->parent_npu_ptr->GEMMA4E_VISION_HEAD_DIM),this->parent_npu_ptr->GEMMA4E_VISION_HEAD_DIM
+            (size_t)seq_len * (this->parent_npu_ptr->GEMMA4E_VISION_HIDDEN_SIZE / this->parent_npu_ptr->GEMMA4E_VISION_HEAD_DIM),this->parent_npu_ptr->GEMMA4E_VISION_HEAD_DIM,
+            (size_t)seq_len * (this->parent_npu_ptr->GEMMA4E_VISION_HIDDEN_SIZE / this->parent_npu_ptr->GEMMA4E_VISION_HEAD_DIM),this->parent_npu_ptr->GEMMA4E_VISION_HEAD_DIM
         );
         v_projection_output.sync_to_device();
 
@@ -1308,7 +1308,7 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
         );
 
         // copy to residual buffer
-        memcpy(residual_buffer.data(), hidden_state.data(), seq_len* Padded_GEMMA4E_VISION_HIDDEN_SIZE * sizeof(bf16));
+        memcpy(residual_buffer.data(), hidden_state.data(), (size_t)seq_len * Padded_GEMMA4E_VISION_HIDDEN_SIZE * sizeof(bf16));
 
         #if DEBUG_PRINT_ENCODE_ERROR_METRICS
         {
@@ -1600,7 +1600,7 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
             hidden_state.data(),
             residual_buffer.data(),
             hidden_state.data(),
-            seq_len * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
+            (size_t)seq_len * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
         );
 
         #if DEBUG_PRINT_ENCODE_ERROR_METRICS
@@ -1744,7 +1744,7 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
         const float scale = 1.0f / (float)k_squared_per_image[i];
 
         // accumulate in float for precision
-        std::vector<float> accum(cur_soft_tokens * HIDDEN_SIZE, 0.0f);
+        std::vector<float> accum((size_t)cur_soft_tokens * HIDDEN_SIZE, 0.0f);
 
         bf16* hidden_base = hidden_state.data() + start_seq_len_index_per_image[i] * Padded_GEMMA4E_VISION_HIDDEN_SIZE;
         for(int l = 0; l < cur_seq_len; l++){

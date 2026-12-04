@@ -65,8 +65,14 @@ std::array<char, 33> new_http_request_id() {
 std::string get_current_time_string() {
     auto now = std::chrono::system_clock::now();
     auto in_time_t = std::chrono::system_clock::to_time_t(now);
+    std::tm local_tm{};
+#ifdef _WIN32
+    localtime_s(&local_tm, &in_time_t);
+#else
+    localtime_r(&in_time_t, &local_tm);
+#endif
     std::stringstream ss;
-    ss << std::put_time(std::localtime(&in_time_t), "%H:%M:%S %m:%d:%Y");
+    ss << std::put_time(&local_tm, "%H:%M:%S %m:%d:%Y");
     return ss.str();
 }
 
@@ -207,8 +213,8 @@ void HttpSession::release_slot() {
 }
 
 ///@brief start
-void HttpSession::start(bool cors) {
-    net::dispatch(strand_, [self = shared_from_this(), cors] {
+void HttpSession::start() {
+    net::dispatch(strand_, [self = shared_from_this()] {
         if (self->connection_released_.load()) return;
         if (!self->owns_slot_) {
             apply_error_response(self->res_, flm::error_model::Protocol::OpenAI, {503, "service_unavailable_error",
@@ -217,18 +223,55 @@ void HttpSession::start(bool cors) {
             self->write_response();
             return;
         }
-        self->parser_.body_limit(self->server_.get_max_body_size_bytes());
-        self->arm_deadline(self->server_.idle_timeout_);
-        http::async_read_header(self->socket_, self->buffer_, self->parser_,
-            net::bind_executor(self->strand_, [self, cors](beast::error_code ec, size_t) {
-                self->clear_deadline();
-                if (ec || self->parser_.is_done()) self->on_read(ec, cors);
-                else self->read_body(cors);
-            }));
+        self->read_request();
     });
 }
 
+// On the strand, after the final write and all workers using the last request have returned.
+// Retire that request's disconnect watcher (the only pending socket operation)
+// and start the next request's absolute header deadline.
+void HttpSession::read_request() {
+    beast::error_code ignored;
+    socket_.cancel(ignored);
+    // Retire the finished request's token: a watcher wakeup already queued must not cancel it.
+    if (cancellation_token_) cancellation_token_->complete();
+    cancellation_token_.reset();
+    is_streaming_.store(false);
+    stream_finished_.store(false);
+    response_started_.store(false);
+    keep_alive_.store(true);
+    req_ = {};
+    res_ = {};
+    chat_request = {};
+    parser_.emplace();
+    parser_->body_limit(server_.get_max_body_size_bytes());
+    arm_deadline(server_.idle_timeout_);
+    http::async_read_header(socket_, buffer_, *parser_,
+        net::bind_executor(strand_, [self = shared_from_this()](beast::error_code ec, size_t) {
+            self->clear_deadline();
+            if (ec || self->parser_->is_done()) self->on_read(ec, self->server_.cors);
+            else self->read_body(self->server_.cors);
+        }));
+}
+
+void HttpSession::request_part_done() {
+    if (connection_released_.load() || --pending_ > 0) return;
+    if (keep_alive_.load() && server_.running && !(cancellation_token_ && cancellation_token_->cancelled())) {
+        read_request();
+    } else {
+        finish(false);
+    }
+}
+
+// A reply may leave the connection open for the next request: a complete HTTP/1.1 request that
+// did not ask to close (status < 400 implies it was read whole), below the per-connection cap.
+bool HttpSession::reusable(unsigned status) const {
+    return status < 400 && req_.version() == 11 && req_.keep_alive() &&
+           requests_ < server_.max_requests_per_connection_;
+}
+
 void HttpSession::abort_open_stream(flm::error_model::Protocol proto, const flm::error_model::ErrorValue& err) {
+    close_after_reply();  // even when the stream already ended: the handler failed after its reply
     if (stream_finished_.load()) {
         return;
     }
@@ -277,13 +320,13 @@ void HttpSession::finish(bool failed) {
 
 void HttpSession::read_body(bool cors) {
     if (connection_released_.load()) return;
-    parser_.eager(true);
+    parser_->eager(true);
     beast::error_code ec;
     if (buffer_.size()) {
-        buffer_.consume(parser_.put(buffer_.data(), ec));
+        buffer_.consume(parser_->put(buffer_.data(), ec));
         if (ec == http::error::need_more) ec.clear();
     }
-    if (ec || parser_.is_done()) { on_read(ec, cors); return; }
+    if (ec || parser_->is_done()) { on_read(ec, cors); return; }
     arm_deadline(server_.read_timeout_);
     socket_.async_read_some(buffer_.prepare(8192), net::bind_executor(strand_,
         [self = shared_from_this(), cors](beast::error_code error, size_t bytes) {
@@ -297,7 +340,7 @@ void HttpSession::on_read(beast::error_code ec, bool cors) {
     clear_deadline();
     if (connection_released_.load()) return;
     if (ec && ec != http::error::body_limit) { finish(true); return; }
-    req_ = parser_.release();
+    req_ = parser_->release();
     if (ec == http::error::body_limit) {
         std::string().swap(req_.body()); // do not retain a partial upload while draining the socket
         res_.version(11);
@@ -308,12 +351,20 @@ void HttpSession::on_read(beast::error_code ec, bool cors) {
         return;
     }
     std::lock_guard lock(server_.sessions_mutex_);
-    if (server_.running) net::post(*server_.workers_, [self = shared_from_this(), cors] { self->handle_request(cors); });
+    if (!server_.running) return;
+    ++requests_;
+    pending_ = 2;  // the final write and the last worker using this request
+    net::post(*server_.workers_, [self = shared_from_this(), cors] {
+        auto request_use = std::make_shared<AcceleratorRequestCompletionGuard>([self] {
+            net::post(self->strand_, [self] { self->request_part_done(); });
+        });
+        self->handle_request(cors, request_use);
+    });
 }
 
 ///@brief handle request
 
-void HttpSession::handle_request(bool cors) {
+void HttpSession::handle_request(bool cors, const std::shared_ptr<AcceleratorRequestCompletionGuard>& request_use) {
     // --- Origin and Host checks, before anything else (preflight included) ---
     // A web page may send "simple" requests here without a preflight, and they have effects
     // (/api/pull, /api/cancel, model switches) even when the page cannot read the reply. A page
@@ -367,7 +418,7 @@ void HttpSession::handle_request(bool cors) {
     const auto proto = flm::error_model::protocol_for_path(
         std::string_view(req_.target().data(), req_.target().size()));
     try {
-        deferred = server_.handle_request(req_, res_, shared_from_this());
+        deferred = server_.handle_request(req_, res_, shared_from_this(), request_use);
     } catch (const std::exception& e) {
         header_print("LOG", "Unhandled exception in request: " + std::string(e.what()));
         deferred = false;
@@ -451,11 +502,18 @@ void HttpSession::write_response(bool preflight) {
             // Over the socket limit we have not read the Origin.
             self->res_.set(http::field::access_control_allow_origin, "*");
         }
-        self->res_.keep_alive(false);
+        // A reply without Content-Length would end at EOF.
+        if (!self->res_.has_content_length() || !self->reusable(self->res_.result_int())) self->close_after_reply();
+        self->res_.keep_alive(self->keep_alive_.load());
         self->arm_deadline(self->server_.write_timeout_);
         http::async_write(self->socket_, self->res_, net::bind_executor(self->strand_,
             [self](beast::error_code ec, size_t) {
-                if (ec || self->connection_released_.load() || self->parser_.is_done()) {
+                if (!ec && !self->connection_released_.load() && self->keep_alive_.load()) {
+                    self->clear_deadline();
+                    self->request_part_done();
+                    return;
+                }
+                if (ec || self->connection_released_.load() || self->parser_->is_done()) {
                     self->finish(!!ec);
                     return;
                 }
@@ -503,7 +561,8 @@ void HttpSession::start_client_disconnect_monitor(std::shared_ptr<CancellationTo
     auto self = shared_from_this();
     socket_.async_wait(tcp::socket::wait_read,
         net::bind_executor(strand_, [self, token](beast::error_code ec) {
-            if (!token || token->cancelled() || token->completed()) {
+            // A watcher of an earlier request on this connection has nothing left to cancel.
+            if (!token || token != self->cancellation_token_ || token->cancelled() || token->completed()) {
                 return;
             }
 
@@ -512,10 +571,12 @@ void HttpSession::start_client_disconnect_monitor(std::shared_ptr<CancellationTo
                 const auto bytes = self->socket_.receive(net::buffer(&byte, 1), tcp::socket::message_peek, ec);
                 if (!ec && bytes == 0) ec = net::error::eof;
             }
-            // Both an ordinary close and shutdown(SHUT_WR) send FIN. Cancel by
-            // default; opted-in half-closed clients can still read the reply.
-            const bool abandoned = ec == net::error::eof && !self->server_.allow_request_half_close_;
-            if ((abandoned || ec == net::error::connection_reset || ec == net::error::connection_aborted ||
+            // An opted-in client may read its reply after FIN, then the connection closes.
+            if (ec == net::error::eof && self->server_.allow_request_half_close_) {
+                self->close_after_reply();
+                return;
+            }
+            if ((ec == net::error::eof || ec == net::error::connection_reset || ec == net::error::connection_aborted ||
                  ec == net::error::network_reset || ec == net::error::broken_pipe ||
                  ec == net::error::timed_out) && !token->completed()) {
                 header_print("🔴 ", "Client connection lost; cancelling request: " + ec.message());
@@ -540,7 +601,8 @@ void HttpSession::write_streaming_response(const json& data, bool is_final) {
         http::response<http::empty_body> head{http::status::ok, 11};
         head.set(http::field::content_type, "text/event-stream");
         head.set(http::field::cache_control, "no-cache");
-        head.set(http::field::connection, "close");
+        if (!reusable(200)) close_after_reply();
+        head.keep_alive(keep_alive_.load());
         head.chunked(true);
         prepare_response_headers(head);
         std::ostringstream head_bytes;
@@ -574,8 +636,15 @@ bool HttpSession::write_stream_bytes(std::string bytes, bool last) {
         net::async_write(self->socket_, net::buffer(bytes), net::bind_executor(self->strand_,
             [self, result = std::move(result), last](beast::error_code ec, size_t) mutable {
                 bool ok = !ec && !self->connection_released_.load();
-                if (!ok || last) self->finish(!ok);
-                else self->clear_deadline();
+                if (ok && last && self->keep_alive_.load()) {
+                    self->stream_finished_.store(true);  // before the producer may write again
+                    self->clear_deadline();
+                    self->request_part_done();
+                } else if (!ok || last) {
+                    self->finish(!ok);
+                } else {
+                    self->clear_deadline();
+                }
                 result.set_value(ok);
             }));
     });
@@ -587,10 +656,9 @@ bool HttpSession::write_stream_bytes(std::string bytes, bool last) {
 WebServer::WebServer(std::string host, int port, bool cors)
     : acceptor(accept_strand_, {net::ip::make_address(host), static_cast<unsigned short>(port)}),
       running(false), port(acceptor.local_endpoint().port()), cors(cors),
-      npu_request_coordinator_([this](auto grant) {
-          auto timer = std::make_shared<net::steady_timer>(ioc, std::chrono::milliseconds(333));
-          // A grant only posts to the inference executor; never run the handler on the I/O thread.
-          timer->async_wait([timer, grant = std::move(grant)](beast::error_code ec) { if (!ec) grant(); });
+      npu_request_coordinator_([](auto grant) {
+          // The queue has already reserved the device. Post the turn without a cooldown.
+          grant();
       }) {
     origin_policy_.cors = cors;
     // On a loopback bind a request must also name a local Host (DNS rebinding); a server bound
@@ -716,7 +784,7 @@ void WebServer::do_accept() {
                     std::lock_guard lock(sessions_mutex_);
                     sessions_.emplace(session.get(), session);
                 }
-                session->start(cors);
+                session->start();
             }
             if (running) {
                 do_accept();
@@ -731,7 +799,8 @@ void WebServer::do_accept() {
 ///@return true if another worker owns the reply, false if the caller should write it
 bool WebServer::handle_request(http::request<http::string_body>& req,
     http::response<http::string_body>& res,
-    std::shared_ptr<HttpSession> session) {
+    std::shared_ptr<HttpSession> session,
+    const std::shared_ptr<AcceleratorRequestCompletionGuard>& request_use) {
     // Log request details
     std::cout << "================================================" << std::endl;
     header_print("⬇️ ", "Incoming Request: " << req.method_string());
@@ -853,11 +922,10 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
         // catch is_deferred
         auto send_response = [res_ptr, session, route_proto, is_deferred, cancellation_token](const json& response_data) {
             if (session && session->is_streaming()) {
-                if (!session->stream_finished()) {
-                    const auto err = flm::error_model::extract_error(response_data)
-                        .value_or(flm::error_model::ErrorValue{500, "server_error", "Internal server error"});
-                    session->abort_open_stream(route_proto, err);
-                }
+                // An error reported after the stream ended still ends the connection.
+                const auto err = flm::error_model::extract_error(response_data)
+                    .value_or(flm::error_model::ErrorValue{500, "server_error", "Internal server error"});
+                session->abort_open_stream(route_proto, err);
                 return;
             }
             // Prepare the payload before claiming the session response slot so a throw here
@@ -960,12 +1028,14 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
         return false;
     }
 
-    // Keep the turn executor alive across pending admissions and timer handoffs during stop().
+    // Keep the turn executor alive across pending admissions and handoffs during stop().
     auto executor = net::prefer(turn_workers_.get_executor(), net::execution::outstanding_work.tracked);
     const auto admission = npu_request_coordinator_.admit(cancellation_token.get(), [this, session, is_chat] {
         return is_chat ? classify_chat_(session->chat_request.body) : Target::exclusive;
-    }, [executor, task = std::move(process_task)](Target target, bool) mutable {
-        net::post(executor, [task = std::move(task), target] { task(target, true); });
+    }, [executor, task = std::move(process_task), request_use](Target target, bool) mutable {
+        net::post(executor, [task = std::move(task), target, request_use = std::move(request_use)] {
+            task(target, true);
+        });
     });
     if (admission == AcceleratorRequestCoordinator::Admission::run_now) {
         return true; // even an immediate grant now writes back from its worker
