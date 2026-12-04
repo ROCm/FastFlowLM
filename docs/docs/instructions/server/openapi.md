@@ -53,10 +53,24 @@ FLM follows the OpenAI API format in **Server Mode**.
 
 The following endpoints are actively supported and maintained:
 
-- `v1/models`
+- `v1/models` and [`/v1/models/{id}`](../model_capabilities/) (supports `?installed=true`)
 - `v1/chat/completions`
+- [`v1/responses`](../responses/) (stateless text generation and client-executed function calls)
+- [`POST /v1/messages`](../reasoning_and_tools/#anthropic-messages-clients) for Anthropic-compatible clients
 - `v1/audio/transcriptions` (Whisper with `--asr 1`, or a speech model such as [`r2t2:1.7b`](/docs/models/r2t2/) when it is the requested `model`)
 - [`v1/embeddings`](../../models/embeddinggemma.md)
+- [`GET /health`](../model_capabilities/#check-readiness-and-inspect-a-prompt) (readiness check)
+- [`POST /tokenize`, `POST /detokenize`, `POST /apply-template`](../model_capabilities/#check-readiness-and-inspect-a-prompt) (resident prompt inspection, without a `/v1` prefix)
+
+---
+
+## Troubleshoot a response with its request ID
+
+When reporting a failed request, copy the `x-request-id` response header. In the [OpenAI Python SDK](https://github.com/openai/openai-python#request-ids), use `completion._request_id` on a successful chat completion, `exc.request_id` on an `openai.APIStatusError`, or `stream.response.headers.get("x-request-id")` before iterating a stream. Browser JavaScript can read the header from an origin already allowed by the server.
+
+Search the server's standard output for `flm.http_response id=<the returned ID>`. The matching line gives the HTTP method, registered route (or `unmatched`), and status, even with content logging off. It marks the start of the response, **not** successful delivery or stream completion.
+
+Each HTTP attempt under `/v1`, including a retry, error or preflight, gets a fresh server ID. It is not an incoming client ID, a JSON completion ID or the `request_id` used to cancel generation. No ID is available if the server never sends headers or refuses the connection before it reads the target. `/api` responses are unchanged.
 
 ---
 
@@ -331,7 +345,7 @@ gc.collect()
 
 ## 🎲 Example: Token Log Probabilities
 
-`/v1/chat/completions` returns per-token log probabilities as OpenAI does. Set `logprobs=True`, and `top_logprobs` (0–100) for the most likely alternatives at each position:
+`/v1/chat/completions` returns per-token log probabilities as OpenAI does. Set `logprobs=True`, and `top_logprobs` (0–20) for the most likely alternatives at each position:
 
 ```python
 from openai import OpenAI
@@ -355,8 +369,8 @@ Streaming works the same way: each content chunk carries `choices[0].logprobs.co
 - The log probabilities are the model's own distribution, before temperature, top-k/top-p, penalties, or the grammar from `tool_choice` / `response_format` are applied. Under a grammar, the chosen token can be one the model itself thought unlikely.
 - Only `content` has log probabilities. Tokens of `reasoning_content` and of tool calls are left out, and chunks that carry them have `logprobs: null`.
 - `bytes` is `null` for special tokens such as end-of-turn, which can appear among `top_logprobs`. A token that holds only part of a UTF-8 character is named by its bytes, for example `"bytes:\xe4\xbd"`.
-- On `qwen3.8-mtp` and `qwen3.8-dflash2`, tokens produced by speculative decoding take their log probabilities from the batched pass that checks the draft. That pass runs different kernels from one-token decoding, so the values can differ slightly from what the same model reports with speculation off.
-- `top_logprobs` without `logprobs=True`, or outside 0–100, gets HTTP 400.
+- On `qwen3.8-mtp`, `qwen3.8-dflash2` and `inkling-2-dflash2`, tokens produced by speculative decoding take their log probabilities from the batched pass that checks the draft. That pass runs different kernels from one-token decoding, so the values can differ slightly from what the same model reports with speculation off.
+- `top_logprobs` without `logprobs=True`, or outside 0–20, gets HTTP 400.
 
 ---
 
@@ -505,11 +519,19 @@ del stream, client
 gc.collect()
 ```
 
+### Media Input Validation
+
+Inline images and audio on `/v1/chat/completions` (`image_url`, `input_audio`, and legacy `images` / `audios` fields) are validated **before the model is loaded or streaming begins**. Any malformed media rejects the whole request with HTTP 400 (`"type": "invalid_request_error"`) and names the failing field in `error.param` (for example, `messages[0].content[1].image_url.url`, `messages[0].content[1].input_audio.data`, or `messages[0].images[0]`), using the original request message indices:
+
+- **Images (`image_url` / `images`):** Allowed only in `user` messages (images in `system` or `assistant` messages return HTTP 400). Send inline base64 — either a `data:image/...;base64,...` data URL or bare base64 — containing a decodable PNG, JPEG, or WebP image within the pixel limit. Remote `http://`/`https://` URLs, non-image or non-base64 data URLs, empty or invalid base64, unsupported formats (such as GIF, BMP, or TIFF), truncated or corrupt bytes, and malformed `image_url` objects return HTTP 400.
+- **Audio (`input_audio` / `audios`):** Send raw base64 audio bytes in `input_audio.data` — **not** a `data:` URL. Malformed `input_audio` objects, missing/non-string/empty `input_audio.data`, `data:` URLs, invalid base64, unrecognized audio containers, and clips containing no audio samples return HTTP 400.
+- **Legacy `images` / `audios` arrays:** Non-array values or non-string entries return HTTP 400. An explicit `null` or empty array (`[]`) is treated as unset.
+
 ---
 
 ## ⚡ Example: Flash Models (Single-Turn, Pinned System Prompt)
 
-**Flash** models — `gemma4e-flash:e2b`, `gemma4e-flash:e4b`, `nemotron3.5-bolt-dflash-flash:e4b`, `qwen3vl-flash:4b`, and `hy-mt2-flash:1.8b` — trade context length for a much faster time-to-first-token. They are built for high-throughput, short, independent requests: classification, captioning, extraction, routing, translation.
+**Flash** models — `gemma4e-flash:e2b`, `gemma4e-flash:e4b`, `nemotron3.5-bolt-dflash-flash:e4b`, `qwen3vl-flash:4b`, `hy-mt2-flash:1.8b`, and `hy-mt3-flash:1.8b` (from FLM v1.0.14) — trade context length for a much faster time-to-first-token. They are built for high-throughput, short, independent requests: classification, captioning, extraction, routing, translation.
 
 They are **single-turn**: every request starts from a clean KV state, so earlier turns are not carried over. The system prompt is the one exception — it is prefilled once and cached, so keep it fixed and vary only the user message (and, for vision models, the image).
 
@@ -572,7 +594,7 @@ gc.collect()
 > 🧠 Changing the system prompt discards the pinned prefix and re-prefills it. Alternating between two different system prompts defeats the optimization entirely.  
 > 📏 Context is **fixed at 1k tokens** for every flash model; context-length overrides are ignored.  
 > 🔧 **Tool calling is not supported** — any `tools` you pass are dropped.  
-> 🌐 `hy-mt2-flash` is text-only and has no default system prompt — pin your own translation instruction as the system prompt, or put it in the user message.  
+> 🌐 `hy-mt2-flash` and `hy-mt3-flash` are text-only and have no default system prompt — pin your own translation instruction as the system prompt, or put it in the user message.  
 > 🖼️ `gemma4e-flash` and `nemotron3.5-bolt-dflash-flash` default to the smallest visual token budget (70) and keeps only the **first 30 seconds** of an audio clip. `qwen3vl-flash` always downscales images to a **256 px longer side**.  
 
 For the full per-model details, see the [`gemma4e-flash:e2b`](https://fastflowlm.com/docs/models/gemma/#-model-card-gemma-4-e2b-it--flash), [`gemma4e-flash:e4b`](https://fastflowlm.com/docs/models/gemma/#-model-card-gemma-4-e4b-it--flash), [`nemotron3.5-bolt-dflash-flash:e4b`](https://fastflowlm.com/docs/models/nemotron3.5-bolt-dflash/#-model-card-nvidia-nemotron-35-bolt-e4b--dflash-flash), [`qwen3vl-flash:4b`](https://fastflowlm.com/docs/models/qwen/#-model-card-qwen3-vl-4b-instruct--flash), and [`hy-mt2-flash:1.8b`](https://fastflowlm.com/docs/models/hy-mt2/) model cards. Performance numbers are on the [Flash benchmarks](https://fastflowlm.com/docs/benchmarks/flash_results/) page.

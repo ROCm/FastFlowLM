@@ -1,11 +1,14 @@
 /// \file test_chat_tools.cpp
 /// \brief Tool calling without a model: the output parser on what models write, the decoding grammar
 ///        against the calls the chat templates render, and the constraint a request gets. No NPU needed.
+#include "AutoModel/reasoning_effort_levels.hpp"
 #include "chat/chat_constraint.hpp"
 #include "chat/chat_format.hpp"
 #include "chat/chat_gemma4_tools.hpp"
 #include "chat/chat_grammar.hpp"
 #include "chat/chat_parser.hpp"
+#include "chat/positional_tool_results.hpp"
+#include "minja/chat-template.hpp"
 #include "minja/minja.hpp"
 
 #include <cstdio>
@@ -74,6 +77,27 @@ const std::string RENDER_CALLS = R"JINJA(
 
 std::string render_calls(const json& calls) {
     auto tmpl = minja::Parser::parse(RENDER_CALLS, {true, true, false});
+    return tmpl->render(minja::Context::make(minja::Value(json{{"calls", calls}})));
+}
+
+const chat_format_spec GLM_XML = chat_format_make(chat_format_kind::GLM_XML, true);
+
+// How Laguna-2.1 renders an assistant's tool calls, verbatim from its chat_template.jinja
+const std::string GLM_RENDER_CALLS = R"JINJA(
+{%- for tool_call in calls -%}
+  {%- set function_data = tool_call.function -%}
+  {{- '<tool_call>' + function_data.name -}}
+  {%- set _args = function_data.arguments -%}
+  {%- for k, v in _args.items() -%}
+    {{- "<arg_key>" ~ k ~ "</arg_key>" -}}
+    {{- "<arg_value>" -}}{{- v | tojson(ensure_ascii=False) if v is not string else v -}}{{- "</arg_value>" -}}
+  {%- endfor -%}
+  {{- "</tool_call>" -}}
+{%- endfor -%}
+)JINJA";
+
+std::string render_glm_calls(const json& calls) {
+    auto tmpl = minja::Parser::parse(GLM_RENDER_CALLS, {true, true, false});
     return tmpl->render(minja::Context::make(minja::Value(json{{"calls", calls}})));
 }
 
@@ -187,6 +211,13 @@ public:
         return true;
     }
 
+    /// \brief The request's constraint, started on prefill
+    std::shared_ptr<decode_constraint> constraint(const chat_constraint_request& request, const std::string& prefill = "") {
+        std::shared_ptr<decode_constraint> c = engine_->make(spec_, request);
+        if (c) c->start(prefill);
+        return c;
+    }
+
 private:
     chat_format_spec spec_;
     std::string path_;
@@ -205,6 +236,12 @@ chat_constraint_request tools_request(chat_tool_choice choice = chat_tool_choice
 void test_qwen_xml_grammar_takes_template_calls() {
     std::printf("qwen_xml grammar takes every call the template renders\n");
     grammar_fixture grammar;
+    auto forced_request=tools_request(chat_tool_choice::REQUIRED);
+    forced_request.allow_reasoning=true;
+    auto constrained=grammar.constraint(forced_request);
+    CHECK(!constrained->failed());
+    constrained->accept_forced('!'); // neither a reasoning nor a required tool opener
+    CHECK(constrained->failed());
     const std::vector<std::pair<const char*, json>> calls = {
         {"no arguments", json::array({call("ping", json::object())})},
         {"no parameters schema", json::array({call("now", json::object())})},
@@ -264,6 +301,9 @@ void test_qwen_xml_grammar_takes_template_calls() {
     // the value cannot swallow the end of its own call
     CHECK(!grammar.takes(one_call, render_calls(json::array({call("write_file", {{"path", "p"}, {"content", "a"}})})) +
                                        "\n<tool_call>\n<function=ping>\n</function>\n</tool_call>"));
+    // nor can a second call without its opener, which the parser would read as a call
+    CHECK(!grammar.takes(one_call, render_calls(json::array({call("write_file", {{"path", "p"}, {"content", "a"}})})) +
+                                       "\n<function=ping>\n</function>\n</tool_call>"));
 }
 
 // ---------------------------------------------------------------- parser
@@ -337,6 +377,60 @@ void test_tool_tag_in_prose() {
     CHECK_EQ(parse(QWEN_XML, "Sure.\n<tool_call>\n").content, "Sure.");
 }
 
+void test_call_without_opener_after_call() {
+    std::printf("a parallel call that left out its <tool_call> opener is still a call\n");
+    // Qwen3.6-35B-A3B on the NPU writes the second call of a batch this way: after the first </tool_call> it goes
+    // straight to <function=...>, and still closes with </tool_call>. Taken as prose, that call never ran.
+    const std::string text = "I'll start by writing the spec.\n\n"
+                             "<tool_call>\n<function=write_file>\n<parameter=path>\n/a/SPEC.md\n</parameter>\n"
+                             "<parameter=content>\nx\n</parameter>\n</function>\n</tool_call>\n"
+                             "<function=set_flag>\n<parameter=on>\ntrue\n</parameter>\n<parameter=count>\n5\n"
+                             "</parameter>\n</function>\n</tool_call>";
+    chat_msg msg = parse(QWEN_XML, text);
+    CHECK_EQ(msg.content, "I'll start by writing the spec.");
+    CHECK(msg.tool_calls.size() == 2);
+    if (msg.tool_calls.size() == 2) {
+        CHECK_EQ(msg.tool_calls[0].name, "write_file");
+        CHECK_EQ(msg.tool_calls[1].name, "set_flag");
+        CHECK_EQ(msg.tool_calls[1].arguments, "{\"on\":true,\"count\":5}");
+    }
+    check_prefix_stable(QWEN_XML, text, "call without opener after a call");
+
+    // a third one the same way, and one cut off by the end of the generation
+    const std::string three = text + "\n<function=ping>\n</function>\n</tool_call>\n<function=set_flag>\n<parameter=on>\nfalse\n";
+    msg = parse(QWEN_XML, three);
+    CHECK(msg.tool_calls.size() == 4);
+    CHECK_EQ(msg.content, "I'll start by writing the spec.");
+    check_prefix_stable(QWEN_XML, three, "calls without opener, the last cut off");
+
+    // only right after a call: "<function=" elsewhere is text
+    CHECK_EQ(parse(QWEN_XML, "Write <function=name> to start a call.").content, "Write <function=name> to start a call.");
+    const std::string after_prose = render_calls(json::array({call("ping", json::object())})) +
+                                    "\nThen <function=ping> again.";
+    msg = parse(QWEN_XML, after_prose);
+    CHECK(msg.tool_calls.size() == 1);
+    CHECK_EQ(msg.content, "Then <function=ping> again.");
+    check_prefix_stable(QWEN_XML, after_prose, "prose naming <function= after a call");
+    // known limit: prose that starts with the tag right after a call is read as a call, as after a bare <tool_call>
+    msg = parse(QWEN_XML, render_calls(json::array({call("ping", json::object())})) +
+                          "\n<function=name> is the tag that starts a call.");
+    CHECK(msg.tool_calls.size() == 2);
+
+    // one that left out its </tool_call> too ends where the next call starts, rather than taking that call's end
+    const std::string call_a = render_calls(json::array({call("write_file", {{"path", "/a"}, {"content", "x"}})}));
+    const std::string call_c = render_calls(json::array({call("write_file", {{"path", "/c"}, {"content", "z"}})}));
+    const std::string unclosed = call_a + "\n<function=write_file>\n<parameter=path>\n/b\n</parameter>\n"
+                                          "<parameter=content>\ny\n</parameter>\n</function>\n" + call_c;
+    msg = parse(QWEN_XML, unclosed);
+    CHECK(msg.tool_calls.size() == 3);
+    if (msg.tool_calls.size() == 3) {
+        CHECK_EQ(msg.tool_calls[1].arguments, json({{"path", "/b"}, {"content", "y"}}).dump());
+        CHECK_EQ(msg.tool_calls[2].arguments, json({{"path", "/c"}, {"content", "z"}}).dump());
+    }
+    CHECK_EQ(msg.content, "");
+    check_prefix_stable(QWEN_XML, unclosed, "call without opener or end before a call");
+}
+
 void test_value_holding_closing_tags() {
     std::printf("a string value may hold </parameter> and </function>\n");
     const std::string content = "<config>\n  <parameter name=\"x\">1</parameter>\n</config>\nend</function>.";
@@ -392,6 +486,27 @@ void test_value_holding_closing_tags() {
     // and a closing tag spelled out with more space is still one, when nothing else closes the value
     msg = parse(QWEN_XML, "<tool_call>\n<function=write_file>\n<parameter=content>\nx\n</parameter>\n\n</function>\n</tool_call>");
     CHECK(msg.tool_calls.size() == 1 && msg.tool_calls[0].arguments == "{\"content\":\"x\"}");
+    // a repeated "</parameter>" is stray, not part of the value (#1183: Qwen3.5-9B wrote
+    // "</parameter></parameter>" under sampling penalties)
+    for (const std::string sep : {"", "\n"}) {
+        const std::string doubled = "<tool_call>\n<function=write_file>\n<parameter=content>\nx\n</parameter>" + sep +
+                                    "</parameter>\n</function>\n</tool_call>";
+        msg = parse(QWEN_XML, doubled);
+        CHECK(msg.tool_calls.size() == 1 && msg.tool_calls[0].arguments == "{\"content\":\"x\"}");
+        check_prefix_stable(QWEN_XML, doubled, "repeated </parameter>");
+        // and before another parameter
+        const std::string then_next = "<tool_call>\n<function=write_file>\n<parameter=content>\nx\n</parameter>" + sep +
+                                      "</parameter>\n<parameter=path>\np\n</parameter>\n</function>\n</tool_call>";
+        msg = parse(QWEN_XML, then_next);
+        CHECK(msg.tool_calls.size() == 1 && msg.tool_calls[0].arguments == "{\"content\":\"x\",\"path\":\"p\"}");
+        check_prefix_stable(QWEN_XML, then_next, "repeated </parameter> before a parameter");
+    }
+    // a value that holds a whole <parameter=..>..</parameter> keeps it
+    const std::string nested = "<tool_call>\n<function=write_file>\n<parameter=content>\na <parameter=k>v</parameter>\n"
+                               "</parameter>\n</function>\n</tool_call>";
+    msg = parse(QWEN_XML, nested);
+    CHECK(msg.tool_calls.size() == 1 &&
+          msg.tool_calls[0].arguments == json({{"content", "a <parameter=k>v</parameter>"}}).dump());
     for (const std::string text : {"<tool_call><function=write_file><parameter=content></parameter><</function>>",
                                    "<tool_call>\n<function=write_file>\n<parameter=content>\nx</parameter>\n</</function>\n"
                                    "</parameter>\n</function>\n</tool_call>"}) {
@@ -526,6 +641,257 @@ void test_no_tools_after_tool_turns() {
     chat_constraint_request plain_request;
     chat_constraint_request_from_openai(plain, no_tools, plain_request, error);
     CHECK(chat_make_constraint(QWEN_XML, plain_request, vocab, never) == nullptr);
+}
+
+void test_openrouter_reasoning() {
+    auto check = [](json req, const char* level, const char* path, bool valid = true) {
+        const auto before = req;
+        std::string param, error;
+        CHECK(normalize_chat_reasoning(req, param, error) == valid);
+        CHECK_EQ(param, path);
+        if (valid && level) {
+            auto expected = before;
+            expected["reasoning_effort"] = level;
+            CHECK(req == expected);
+            const json tools = json::array();
+            chat_constraint_request constraint;
+            CHECK(chat_constraint_request_from_openai(req, tools, constraint, error));
+            CHECK(constraint.allow_reasoning == (std::string(level) != "none"));
+        } else {
+            CHECK(req == before);
+        }
+        CHECK(valid == error.empty());
+    };
+    for (const char* level : {"none", "minimal", "low", "medium", "high", "xhigh", "max"}) {
+        check({{"reasoning", {{"effort", level}}}}, level, "reasoning.effort");
+        check({{"reasoning", {{"effort", level}}}, {"reasoning_effort", level}}, level, "reasoning.effort");
+    }
+    check({{"reasoning", {{"enabled", true}}}}, "medium", "reasoning.enabled");
+    check({{"reasoning", {{"enabled", false}}}}, "none", "reasoning.enabled");
+    check({{"reasoning", {{"enabled", true}}}, {"reasoning_effort", "high"}}, "high", "reasoning.enabled");
+    check({{"reasoning", {{"effort", "low"}, {"enabled", true}}}, {"think", true}}, "low", "reasoning.effort");
+    for (auto no_op : {json(nullptr), json::object(), json{{"effort", nullptr}, {"enabled", nullptr},
+                                                            {"max_tokens", nullptr}, {"exclude", nullptr}}}) {
+        check({{"reasoning", no_op}, {"reasoning_effort", "no_think"}}, nullptr, "reasoning_effort");
+    }
+    check({{"reasoning_effort", "0.5"}}, nullptr, "reasoning_effort");
+    check({{"reasoning", false}}, nullptr, "reasoning", false);
+    for (auto bad : {json("0.5"), json("no_think"), json("HIGH"), json(3)}) {
+        check({{"reasoning", {{"effort", bad}}}}, nullptr, "reasoning.effort", false);
+    }
+    check({{"reasoning", {{"effort", "xhigh"}}}, {"reasoning_effort", "max"}}, nullptr, "reasoning.effort", false);
+    check({{"reasoning", {{"enabled", true}}}, {"reasoning_effort", "0.5"}}, nullptr, "reasoning_effort", false);
+    check({{"reasoning", {{"effort", "none"}, {"enabled", true}}}}, nullptr, "reasoning.enabled", false);
+    check({{"reasoning", {{"enabled", "false"}}}}, nullptr, "reasoning.enabled", false);
+    check({{"reasoning", {{"exclude", false}, {"summary", "concise"}}}, {"reasoning_effort", "no_think"}},
+          nullptr, "reasoning_effort");
+    check({{"reasoning", {{"effort", "low"}, {"exclude", false}, {"future_option", 1}}}},
+          "low", "reasoning.effort");
+    for (auto bad : {json(true), json("false")}) {
+        check({{"reasoning", {{"exclude", bad}}}}, nullptr, "reasoning.exclude", false);
+    }
+    check({{"reasoning", {{"max_tokens", 1}}}, {"max_tokens", 64}}, "medium", "reasoning.max_tokens");
+    check({{"reasoning", {{"max_tokens", json::number_unsigned_t{1} << 63}}}}, "medium", "reasoning.max_tokens");
+    check({{"reasoning", {{"max_tokens", 16}, {"enabled", true}}}}, "medium", "reasoning.enabled");
+    check({{"reasoning", {{"max_tokens", 16}, {"enabled", false}}}}, "none", "reasoning.enabled");
+    for (bool value : {false, true}) {
+        check({{"reasoning", {{"max_tokens", 16}}}, {"think", value}}, nullptr, "reasoning_effort");
+        check({{"reasoning", {{"max_tokens", 16}}}, {"chat_template_kwargs", {{"enable_thinking", value}}}},
+              nullptr, "reasoning_effort");
+    }
+    check({{"reasoning", {{"max_tokens", 16}, {"enabled", true}}}, {"think", false}},
+          nullptr, "reasoning.enabled", false);
+    check({{"reasoning", {{"max_tokens", 16}, {"effort", "none"}}}}, nullptr, "reasoning.max_tokens", false);
+    check({{"reasoning", {{"max_tokens", 16}}}, {"reasoning_effort", "high"}}, nullptr, "reasoning.max_tokens", false);
+    for (auto bad : {json(0), json(-1), json(4.0), json("4"), json(true)}) {
+        check({{"reasoning", {{"max_tokens", bad}}}}, nullptr, "reasoning.max_tokens", false);
+    }
+    check({{"reasoning", {{"max_tokens", 16}}}, {"chat_template_kwargs", {{"enable_thinking", "false"}}}},
+          "medium", "reasoning.max_tokens");
+    check({{"reasoning", {{"max_tokens", 16}}}, {"chat_template_kwargs", {{"enable_thinking", "false"}}},
+           {"think", false}}, nullptr, "reasoning_effort");
+    check({{"reasoning", {{"enabled", true}}}, {"think", false}}, nullptr, "reasoning.enabled", false);
+    check({{"reasoning", {{"effort", "none"}}}, {"chat_template_kwargs", {{"enable_thinking", true}}}},
+          nullptr, "reasoning.effort", false);
+    check({{"reasoning", {{"enabled", true}}}, {"think", 1}}, nullptr, "think", false);
+}
+
+void test_reasoning_effort_levels() {
+    std::printf("reasoning_effort parses the seven OpenAI levels and rejects anything else\n");
+    auto parse = [](const json& request, std::optional<std::string>& out, std::string& error) {
+        error.clear();
+        return chat_reasoning_effort_from_openai(request, out, error);
+    };
+    std::optional<std::string> out;
+    std::string error;
+
+    // absent or null reads as no override
+    CHECK(parse(json::object(), out, error) && !out.has_value());
+    CHECK(parse({{"reasoning_effort", nullptr}}, out, error) && !out.has_value());
+
+    // the seven OpenAI levels map to the four canonical FLM levels
+    const std::vector<std::pair<std::string, std::string>> expected = {
+        {"none", "none"},
+        {"minimal", "low"},
+        {"low", "low"},
+        {"medium", "medium"},
+        {"high", "high"},
+        {"xhigh", "high"},
+        {"max", "high"},
+    };
+    for (const auto& [raw, canonical] : expected) {
+        CHECK(parse({{"reasoning_effort", raw}}, out, error));
+        CHECK(out.has_value() && *out == canonical);
+        // grammar allow_reasoning agrees with the parser
+        chat_constraint_request constraint;
+        std::string constraint_error;
+        const json no_tools = json::array();
+        CHECK(chat_constraint_request_from_openai({{"reasoning_effort", raw}}, no_tools, constraint, constraint_error));
+        CHECK(constraint.allow_reasoning == (canonical != "none"));
+    }
+
+    // reasoning_effort is applied after think, so grammar allow_reasoning follows that precedence
+    {
+        chat_constraint_request constraint;
+        std::string constraint_error;
+        const json no_tools = json::array();
+        CHECK(chat_constraint_request_from_openai({{"think", false}}, no_tools, constraint, constraint_error));
+        CHECK(!constraint.allow_reasoning);
+        CHECK(chat_constraint_request_from_openai({{"think", false}, {"reasoning_effort", "xhigh"}}, no_tools, constraint, constraint_error));
+        CHECK(constraint.allow_reasoning);
+        CHECK(chat_constraint_request_from_openai({{"think", false}, {"reasoning_effort", "minimal"}}, no_tools, constraint, constraint_error));
+        CHECK(constraint.allow_reasoning);
+        CHECK(chat_constraint_request_from_openai({{"think", true}, {"reasoning_effort", "none"}}, no_tools, constraint, constraint_error));
+        CHECK(!constraint.allow_reasoning);
+    }
+
+    // undefined strings and wrong JSON types are refused and name the field
+    const std::vector<json> bad_values = {
+        "bogus", "", "HIGH", "no_think", "0.5", 1, 0.5, true, false, json::array(), json::object(),
+    };
+    for (const auto& bad : bad_values) {
+        CHECK(!parse({{"reasoning_effort", bad}}, out, error));
+        CHECK(!out.has_value());
+        CHECK(error.find("reasoning_effort") != std::string::npos);
+    }
+
+    // Hy-Memory also takes its own no_think, passed on as is; every other model refuses it (above)
+    auto parse_hy_memory = [](const json& request, std::optional<std::string>& out, std::string& error) {
+        error.clear();
+        return chat_reasoning_effort_from_openai(request, out, error, true);
+    };
+    CHECK(parse_hy_memory({{"reasoning_effort", "no_think"}}, out, error));
+    CHECK(out.has_value() && *out == "no_think");
+    for (const auto& [raw, canonical] : expected) {
+        CHECK(parse_hy_memory({{"reasoning_effort", raw}}, out, error));
+        CHECK(out.has_value() && *out == canonical);
+    }
+    for (const auto& bad : bad_values) {
+        if (bad == "no_think") continue;
+        CHECK(!parse_hy_memory({{"reasoning_effort", bad}}, out, error));
+        CHECK(!out.has_value());
+        CHECK(error.find("no_think") != std::string::npos || !bad.is_string());
+    }
+    {
+        chat_constraint_request constraint;
+        std::string constraint_error;
+        const json no_tools = json::array();
+        CHECK(chat_constraint_request_from_openai({{"think", true}, {"reasoning_effort", "no_think"}}, no_tools, constraint, constraint_error));
+        CHECK(!constraint.allow_reasoning);
+    }
+}
+
+void test_model_reasoning_effort_levels() {
+    std::printf("Hy-Memory and Inkling-2 read reasoning_effort into their template levels\n");
+    // Hy-Memory's template knows no_think, low and high
+    const std::vector<std::pair<std::string, std::string>> hy_memory = {
+        {"none", "no_think"}, {"no_think", "no_think"}, {"low", "low"}, {"medium", "high"}, {"high", "high"},
+    };
+    for (const auto& [effort, level] : hy_memory) {
+        const auto got = flm::hy_memory_reasoning_effort(effort);
+        CHECK(got.has_value() && *got == level);
+    }
+    // the server maps minimal/xhigh/max before the model sees them; anything else is refused
+    for (const char* effort : {"minimal", "xhigh", "max", "", "HIGH", "think", "0.5"}) {
+        CHECK(!flm::hy_memory_reasoning_effort(effort).has_value());
+    }
+
+    // Inkling-2: the seven OpenAI names verbatim, or a plain decimal in [0, 0.99]
+    for (const char* effort : {"none", "minimal", "low", "medium", "high", "xhigh", "max",
+                               "0", "0.0", "0.5", ".5", "0.99", "00.25"}) {
+        CHECK(flm::inkling_valid_effort(effort));
+    }
+    for (const char* effort : {"", "HIGH", "no_think", "1", "1.0", "0.991", "-0", "-0.5", "+0.5", " 0.5", "0.5 ",
+                               "0x0.8", "0x1p-1", "inf", "nan", "NaN", "0.5x", "e", ".", "1e-400x"}) {
+        CHECK(!flm::inkling_valid_effort(effort));
+    }
+    double level = -1.0;
+    CHECK(flm::parse_inkling_numeric_effort("0.5", level) && level == 0.5);
+    CHECK(flm::parse_inkling_numeric_effort(".25", level) && level == 0.25);
+    CHECK(flm::parse_inkling_numeric_effort("0", level) && level == 0.0);
+    CHECK(flm::parse_inkling_numeric_effort("0.99", level) && level == 0.99);
+    // names are not numbers: the template gets them as strings
+    level = -1.0;
+    CHECK(!flm::parse_inkling_numeric_effort("high", level) && level == -1.0);
+    CHECK(!flm::parse_inkling_numeric_effort("1", level) && level == -1.0);
+    CHECK(!flm::parse_inkling_numeric_effort("0x0.8", level) && level == -1.0);
+}
+
+void test_thinking_switch_in_chat_template_kwargs() {
+    std::printf("chat_template_kwargs.enable_thinking is the Qwen spelling of think\n");
+    // returns: 0 no override, 1 override on, 2 override off, -1 rejected (message in error)
+    auto resolve = [](const json& request, std::string* message = nullptr) {
+        std::optional<bool> override_value;
+        std::string error;
+        const bool ok = chat_thinking_override_from_openai(request, override_value, error);
+        if (message != nullptr) {
+            *message = error;
+        }
+        return !ok ? -1 : !override_value.has_value() ? 0 : *override_value ? 1 : 2;
+    };
+    CHECK(resolve({{"chat_template_kwargs", {{"enable_thinking", true}}}}) == 1);
+    CHECK(resolve({{"chat_template_kwargs", {{"enable_thinking", false}}}}) == 2);
+    // absent or null at either level means no override, as for every other optional field
+    CHECK(resolve(json::object()) == 0);
+    CHECK(resolve({{"chat_template_kwargs", nullptr}}) == 0);
+    CHECK(resolve({{"chat_template_kwargs", json::object()}}) == 0);
+    CHECK(resolve({{"chat_template_kwargs", {{"enable_thinking", nullptr}}}}) == 0);
+    // only the named key: a neighbouring template variable changes nothing
+    CHECK(resolve({{"chat_template_kwargs", {{"add_generation_prompt", false}, {"enable_thinking", true}}}}) == 1);
+    CHECK(resolve({{"chat_template_kwargs", {{"preserve_thinking", true}}}}) == 0);
+    // wrong types name the field
+    std::string message;
+    CHECK(resolve({{"chat_template_kwargs", "yes"}}, &message) == -1);
+    CHECK(message.find("chat_template_kwargs") != std::string::npos);
+    CHECK(resolve({{"chat_template_kwargs", {{"enable_thinking", "yes"}}}}, &message) == -1);
+    CHECK(message.find("chat_template_kwargs.enable_thinking") != std::string::npos);
+    CHECK(resolve({{"chat_template_kwargs", {{"enable_thinking", 1}}}}) == -1);
+    // an agreeing native control is accepted, a contradicting one is not
+    CHECK(resolve({{"think", true}, {"chat_template_kwargs", {{"enable_thinking", true}}}}) == 1);
+    CHECK(resolve({{"think", false}, {"chat_template_kwargs", {{"enable_thinking", false}}}}) == 2);
+    CHECK(resolve({{"reasoning_effort", "none"}, {"chat_template_kwargs", {{"enable_thinking", false}}}}) == 2);
+    CHECK(resolve({{"reasoning_effort", "high"}, {"chat_template_kwargs", {{"enable_thinking", true}}}}) == 1);
+    CHECK(resolve({{"reasoning_effort", "minimal"}, {"chat_template_kwargs", {{"enable_thinking", true}}}}) == 1);
+    CHECK(resolve({{"reasoning_effort", "xhigh"}, {"chat_template_kwargs", {{"enable_thinking", true}}}}) == 1);
+    CHECK(resolve({{"reasoning_effort", "max"}, {"chat_template_kwargs", {{"enable_thinking", true}}}}) == 1);
+    CHECK(resolve({{"think", false}, {"chat_template_kwargs", {{"enable_thinking", true}}}}, &message) == -1);
+    CHECK(message.find("think") != std::string::npos);
+    CHECK(resolve({{"think", true}, {"chat_template_kwargs", {{"enable_thinking", false}}}}) == -1);
+    CHECK(resolve({{"reasoning_effort", "none"}, {"chat_template_kwargs", {{"enable_thinking", true}}}}) == -1);
+    CHECK(resolve({{"reasoning_effort", "low"}, {"chat_template_kwargs", {{"enable_thinking", false}}}}) == -1);
+    CHECK(resolve({{"reasoning_effort", "minimal"}, {"chat_template_kwargs", {{"enable_thinking", false}}}}, &message) == -1);
+    CHECK(message.find("reasoning_effort") != std::string::npos);
+    CHECK(resolve({{"reasoning_effort", "xhigh"}, {"chat_template_kwargs", {{"enable_thinking", false}}}}, &message) == -1);
+    CHECK(message.find("reasoning_effort") != std::string::npos);
+    CHECK(resolve({{"reasoning_effort", "max"}, {"chat_template_kwargs", {{"enable_thinking", false}}}}, &message) == -1);
+    CHECK(message.find("reasoning_effort") != std::string::npos);
+    // Hy-Memory's no_think is off
+    CHECK(resolve({{"reasoning_effort", "no_think"}, {"chat_template_kwargs", {{"enable_thinking", false}}}}) == 2);
+    CHECK(resolve({{"reasoning_effort", "no_think"}, {"chat_template_kwargs", {{"enable_thinking", true}}}}) == -1);
+    // null native controls count as absent
+    CHECK(resolve({{"think", nullptr}, {"chat_template_kwargs", {{"enable_thinking", false}}}}) == 2);
+    // without the nested field the native controls are not examined here
+    CHECK(resolve({{"think", false}, {"reasoning_effort", "high"}}) == 0);
 }
 
 void test_gemma4_nullable_types() {
@@ -676,24 +1042,674 @@ void test_schema_literals_untouched() {
     CHECK(grammar.takes(request, "{\"v\": {\"type\":\"string\",\"pattern\":\"\\\\S\"}}"));
 }
 
+void test_positional_tool_results() {
+    auto shelf = [](const char* id, const char* args) {
+        auto c = call("read_shelf", args);
+        c["id"] = id;
+        return c;
+    };
+    const json assistant = {{"role", "assistant"}, {"content", nullptr}, {"tool_calls", json::array({
+        shelf("z", R"({"shelf":"red"})"), shelf("a", R"({"shelf":"blue"})"), shelf("m", R"({"shelf":"green"})")})}};
+    const json red = {{"role", "tool"}, {"tool_call_id", "z"}, {"content", "731"}};
+    const json blue = {{"role", "tool"}, {"tool_call_id", "a"}, {"content", "482"}};
+    const json green = {{"role", "tool"}, {"tool_call_id", "m"}, {"content", json::array({
+        {{"type", "text"}, {"text", "993"}}})}};
+    const json boundary = {{"role", "user"}, {"content", "again"}};
+    const json group = json::array({assistant, red, blue, green});
+    // Two outstanding groups may reuse the same IDs; keep every part of the messages intact.
+    for (const json& separator : {boundary, json{{"role", "assistant"}, {"content", "done"}}}) {
+        json history = {assistant, green, red, blue, separator, assistant, blue, green, red};
+        CHECK(!flm::chat::order_parallel_tool_results(history));
+        CHECK(history == json::array({assistant, red, blue, green, separator, assistant, red, blue, green}));
+    }
+    auto invalid = [](json history, const std::string& path) {
+        auto err = flm::chat::order_parallel_tool_results(history);
+        CHECK(err && err->param == path && !err->message.empty());
+    };
+    for (const json& bad_id : {json(nullptr), json(7), json("")}) {
+        json history = group;
+        history[0]["tool_calls"][1]["id"] = bad_id;
+        invalid(history, "messages[0].tool_calls[1].id");
+        history = group;
+        history[2]["tool_call_id"] = bad_id;
+        invalid(history, "messages[2].tool_call_id");
+    }
+    json missing = group;
+    missing[0]["tool_calls"][1].erase("id");
+    invalid(missing, "messages[0].tool_calls[1].id");
+    invalid(json::array({assistant, blue, green, boundary, red}), "messages[0].tool_calls[0].id");
+    invalid(json::array({assistant, blue, green, assistant, red}), "messages[0].tool_calls[0].id");
+    invalid(json::array({assistant, blue, green}), "messages[0].tool_calls[0].id");
+    invalid(json::array({assistant, red, blue, green, red}), "messages[4].tool_call_id");
+    json single = assistant;
+    single["tool_calls"] = json::array({assistant["tool_calls"][0]});
+    json history = json::array({single, red});
+    CHECK(!flm::chat::order_parallel_tool_results(history));
+    CHECK(history == json::array({single, red}));
+}
+
+// ---------------------------------------------------------------- glm xml (Laguna 2.1)
+
+void test_glm_detection() {
+    std::printf("a template that writes <arg_key>/<arg_value> is GLM XML, ahead of Hermes\n");
+    auto no_token = [](const std::string&) { return false; };
+    const chat_format_spec spec = chat_format_detect("<think></think>" + GLM_RENDER_CALLS, no_token);
+    CHECK_EQ(chat_format_name(spec.kind), "glm_xml");
+    CHECK(spec.has_reasoning());
+    CHECK_EQ(spec.tool_start, "<tool_call>");
+    CHECK_EQ(spec.tool_end, "</tool_call>");
+    // Nemotron 3.5 and Step 3.5 write Qwen XML inside <tool_call>
+    CHECK(chat_format_detect("<tool_call>\n<function=f>\n<parameter=k>\n", no_token).kind == chat_format_kind::QWEN_XML);
+    CHECK(chat_format_detect("<tool_call>\n{\"name\": f}\n</tool_call>", no_token).kind == chat_format_kind::HERMES_JSON);
+    // Hy-Memory (NPU) puts <tool_sep> after the name: it stays on Hermes
+    CHECK(chat_format_detect("<tool_calls>\n<tool_call>f<tool_sep>\n<arg_key>k</arg_key>\n<arg_value>v</arg_value>\n"
+                             "</tool_call>\n</tool_calls>",
+                             no_token)
+              .kind == chat_format_kind::HERMES_JSON);
+}
+
+void test_glm_parse() {
+    std::printf("glm xml: the calls Laguna's template renders parse back\n");
+    auto one = [](const json& c) {
+        chat_msg msg = parse(GLM_XML, render_glm_calls(json::array({c})));
+        return msg.tool_calls.size() == 1 ? msg.tool_calls[0].name + " " + msg.tool_calls[0].arguments
+                                          : std::string("<no call>");
+    };
+    CHECK_EQ(one(call("ping", json::object())), "ping {}");
+    CHECK_EQ(one(call("get_weather", {{"city", "Paris"}, {"unit", "celsius"}})),
+             "get_weather {\"city\":\"Paris\",\"unit\":\"celsius\"}");
+    CHECK_EQ(one(call("set_flag", {{"on", true}, {"count", 3}})), "set_flag {\"on\":true,\"count\":3}");
+    // a string is written raw, so a string schema keeps what looks like a number; the rest is JSON
+    CHECK_EQ(one(call("lookup", {{"zip", "90210"}, {"limit", 5}, {"code", "007"}, {"filter", {{"a", 1}}}})),
+             "lookup {\"zip\":\"90210\",\"limit\":5,\"code\":\"007\",\"filter\":{\"a\":1}}");
+    CHECK_EQ(one(call("write_file", {{"path", "a.md"}, {"content", "line 1\nuse <tool_call> here\n"}})),
+             "write_file {\"path\":\"a.md\",\"content\":\"line 1\\nuse <tool_call> here\\n\"}");
+    CHECK_EQ(one(call("write_file", {{"path", "caf\xC3\xA9"}, {"content", "\xE2\x9C\x93"}})),
+             "write_file {\"path\":\"caf\xC3\xA9\",\"content\":\"\xE2\x9C\x93\"}");
+
+    std::printf("glm xml: text, reasoning and parallel calls around it\n");
+    const std::string two =
+        render_glm_calls(json::array({call("ping", json::object()), call("get_weather", {{"city", "Tokyo"}})}));
+    chat_msg msg = parse(GLM_XML, "<think>Need both.</think>Checking." + two);
+    CHECK_EQ(msg.reasoning, "Need both.");
+    CHECK_EQ(msg.content, "Checking.");
+    CHECK(msg.tool_calls.size() == 2);
+    // a call opens with a name, then <arg_key> or </tool_call>; the tag in prose is text
+    const std::string prose = "Each call goes in a <tool_call> tag, closed by </tool_call>. A <tool_call>name is fine.";
+    msg = parse(GLM_XML, prose);
+    CHECK_EQ(msg.content, prose);
+    CHECK(msg.tool_calls.empty());
+    check_prefix_stable(GLM_XML, prose, "glm prose tag");
+
+    std::printf("glm xml: streams only grow\n");
+    const std::vector<std::string> texts = {
+        two,
+        "<think>plan</think>Let me check." +
+            render_glm_calls(json::array({call("lookup", {{"zip", "90210"}, {"limit", 3}, {"filter", {{"a", 1}}}})})),
+        render_glm_calls(json::array({call("write_file", {{"path", "p"}, {"content", "a</arg_key>b<arg_value>c"}})})),
+    };
+    for (size_t i = 0; i < texts.size(); i++) {
+        check_prefix_stable(GLM_XML, texts[i], ("glm stream " + std::to_string(i)).c_str());
+    }
+    // a string streams as it comes, held back from a close still being written
+    msg = parse(GLM_XML, "<tool_call>write_file<arg_key>content</arg_key><arg_value>hello wor", true);
+    CHECK(msg.tool_calls.size() == 1 && msg.tool_calls[0].arguments == "{\"content\":\"hello wor");
+    msg = parse(GLM_XML, "<tool_call>write_file<arg_key>content</arg_key><arg_value>hello</arg_v", true);
+    CHECK(msg.tool_calls.size() == 1 && msg.tool_calls[0].arguments == "{\"content\":\"hello");
+    // a name still being written is no call yet, nor text
+    msg = parse(GLM_XML, "Sure.<tool_call>get_wea", true);
+    CHECK_EQ(msg.content, "Sure.");
+    CHECK(msg.tool_calls.empty());
+    // a generation cut off inside a value keeps what it wrote
+    msg = parse(GLM_XML, "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris");
+    CHECK(msg.tool_calls.size() == 1 && msg.tool_calls[0].arguments == "{\"city\":\"Paris\"}");
+    // a continued message that stops inside a call hands the call on
+    CHECK_EQ(chat_format_prefill(GLM_XML, "Checking.<tool_call>get_weather<arg_key>city</arg_key><arg_value>", true, true),
+             "<tool_call>get_weather<arg_key>city</arg_key><arg_value>");
+}
+
+void test_glm_grammar() {
+    std::printf("glm xml grammar takes every call Laguna's template renders\n");
+    grammar_fixture grammar(GLM_XML);
+    const std::vector<std::pair<const char*, json>> calls = {
+        {"no arguments", json::array({call("ping", json::object())})},
+        {"no parameters schema", json::array({call("now", json::object())})},
+        {"bare object schema", json::array({call("status", {{"any", "thing"}, {"n", 2}})})},
+        {"one argument", json::array({call("get_weather", {{"city", "Paris"}})})},
+        {"optional argument", json::array({call("get_weather", {{"city", "Paris"}, {"unit", "celsius"}})})},
+        {"value with markup", json::array({call("write_file", {{"path", "a.xml"}, {"content", "<a>\n  <arg_value>1</a>\n"}})})},
+        {"boolean and integer", json::array({call("set_flag", {{"on", true}, {"count", 3}})})},
+        {"raw strings and JSON values",
+         json::array({call("lookup", {{"zip", "90210"}, {"limit", 5}, {"code", "007"}, {"level", "2"}, {"note", "n"},
+                                      {"anything", "x"}, {"filter", {{"a", 1}}}})})},
+        {"parallel", json::array({call("ping", json::object()), call("get_weather", {{"city", "Tokyo"}})})},
+    };
+    for (const auto& [label, c] : calls) {
+        grammar.accepts(tools_request(), render_glm_calls(c), label);
+        grammar.accepts(tools_request(chat_tool_choice::REQUIRED), render_glm_calls(c), label);
+    }
+    grammar.accepts(tools_request(chat_tool_choice::FUNCTION, "get_weather"),
+                    render_glm_calls(json::array({call("get_weather", {{"city", "Paris"}})})), "forced call");
+    grammar.accepts(tools_request(), "Let me check." + render_glm_calls(json::array({call("ping", json::object())})),
+                    "text before the call");
+
+    std::printf("glm xml grammar holds a call to its tool's schema\n");
+    auto takes = [&grammar](const json& c) { return grammar.takes(tools_request(), render_glm_calls(json::array({c}))); };
+    CHECK(!takes(call("get_weather", {{"city", "Paris"}, {"unit", "kelvin"}})));
+    CHECK(!takes(call("get_weather", {{"city", "Paris"}, {"country", "FR"}})));
+    CHECK(!takes(call("get_weather", {{"unit", "celsius"}})));
+    CHECK(!takes(call("set_flag", {{"on", "yes"}})));
+    CHECK(!takes(call("unknown", json::object())));
+    // a raw value holds neither its own end nor the call's
+    CHECK(!grammar.takes(tools_request(), "<tool_call>write_file<arg_key>path</arg_key><arg_value>p</arg_value>"
+                                          "<arg_key>content</arg_key><arg_value>a</tool_call>b</arg_value></tool_call>"));
+    chat_constraint_request one_call = tools_request();
+    one_call.parallel_tool_calls = false;
+    CHECK(!grammar.takes(one_call, render_glm_calls(json::array({call("ping", json::object()), call("ping", json::object())}))));
+}
+
+void test_glm_string_length() {
+    std::printf("glm xml grammar holds a raw string to its minLength/maxLength\n");
+    grammar_fixture grammar(GLM_XML);
+    auto note = [](const std::string& text, const std::string& more = "") {
+        return "<tool_call>save_note<arg_key>text</arg_key><arg_value>" + text + "</arg_value>" + more + "</tool_call>";
+    };
+    CHECK(grammar.takes(note_request(), note("ab")));
+    CHECK(grammar.takes(note_request(), note("abcdef")));
+    CHECK(!grammar.takes(note_request(), note("a")));
+    CHECK(!grammar.takes(note_request(), note("abcdefg")));
+    // "<" counts as one character, and "</" still cannot occur in the text
+    CHECK(grammar.takes(note_request(), note("a<b")));
+    CHECK(grammar.takes(note_request(), note("abcd<e")));
+    CHECK(!grammar.takes(note_request(), note("abcde<f")));
+    CHECK(!grammar.takes(note_request(), note("a</b")));
+    // array items, written as JSON, keep their bounds too
+    CHECK(grammar.takes(note_request(), note("ab", "<arg_key>tags</arg_key><arg_value>[\"x\", \"xyz\"]</arg_value>")));
+    CHECK(!grammar.takes(note_request(), note("ab", "<arg_key>tags</arg_key><arg_value>[\"wxyz\"]</arg_value>")));
+}
+
+// ---------------------------------------------------------------- minja on the new templates
+
+void test_minja_tojson_ensure_ascii() {
+    std::printf("minja's tojson takes ensure_ascii, as the Step 3.5 and Laguna 2.1 templates write it\n");
+    auto render = [](const std::string& source, const json& context) {
+        auto tmpl = minja::Parser::parse(source, {true, true, false});
+        return tmpl->render(minja::Context::make(minja::Value(context)));
+    };
+    const json ctx = {{"v", {{"city", "Z\xC3\xBCrich \xE2\x9C\x93 \xF0\x9F\x98\x80"}, {"n", 1}}}};
+    const std::string raw = "{\"city\": \"Z\xC3\xBCrich \xE2\x9C\x93 \xF0\x9F\x98\x80\", \"n\": 1}";
+    CHECK_EQ(render("{{ v | tojson }}", ctx), raw);
+    CHECK_EQ(render("{{ v | tojson(ensure_ascii=False) }}", ctx), raw);
+    CHECK_EQ(render("{{ v | tojson(ensure_ascii=True) }}", ctx),
+             "{\"city\": \"Z\\u00fcrich \\u2713 \\ud83d\\ude00\", \"n\": 1}");
+    CHECK_EQ(render("{{ v | tojson(indent=2, ensure_ascii=False) }}", json{{"v", {{"a", 1}}}}), "{\n  \"a\": 1\n}");
+}
+
+void test_minja_call_postfix() {
+    std::printf("minja indexes and calls on the result of a call, as the Step 3.5 template does\n");
+    auto render = [](const std::string& source, const json& context) {
+        auto tmpl = minja::Parser::parse(source, {true, true, false});
+        return tmpl->render(minja::Context::make(minja::Value(context)));
+    };
+    // Step-3.5-Flash's search for the last user query that is not a tool response
+    const std::string last_query =
+        "{% macro render_content(content) %}{% if content is string %}{{- content }}{% endif %}{% endmacro %}"
+        "{%- set ns = namespace(multi_step_tool=true, last_query_index=messages|length - 1) %}"
+        "{%- for message in messages[::-1] %}"
+        "{%- set index = (messages|length - 1) - loop.index0 %}"
+        "{%- if ns.multi_step_tool and message.role == \"user\" and render_content(message.content) is string and "
+        "not(render_content(message.content).startswith('<tool_response>') and "
+        "render_content(message.content).endswith('</tool_response>')) %}"
+        "{%- set ns.multi_step_tool = false %}{%- set ns.last_query_index = index %}"
+        "{%- endif %}{%- endfor %}{{ ns.last_query_index }}";
+    const json messages = json::array({
+        {{"role", "user"}, {"content", "Weather in Paris?"}},
+        {{"role", "assistant"}, {"content", "Checking."}},
+        {{"role", "user"}, {"content", "<tool_response>18 C</tool_response>"}},
+    });
+    CHECK_EQ(render(last_query, json{{"messages", messages}}), "0");
+    CHECK_EQ(render("{{ range(5)[2] }} {{ namespace(a=7).a }} {{ 'Ab'.upper().lower() }}", json::object()), "2 7 ab");
+}
+
+// Laguna-XS-2.1's chat_template.jinja without its comments and its literal BOS
+const std::string LAGUNA_TEMPLATE = R"JINJA(
+{%- set enable_thinking = enable_thinking | default(false) -%}
+{%- set add_generation_prompt = add_generation_prompt | default(false) -%}
+{%- set system_message = "You are a helpful, conversationally-fluent assistant made by Poolside. You are here to be helpful to users through natural language conversations." -%}
+{%- if messages and messages[0].role == "system" -%}
+  {%- set system_message = messages[0].content -%}
+  {%- set messages = messages[1:] -%}
+{%- endif -%}
+{%- set has_sys = system_message and system_message.strip() -%}
+{%- if has_sys or tools or enable_thinking -%}
+  {{- "<system>" -}}
+  {%- if has_sys -%}
+    {{- system_message.rstrip() -}}
+    {%- if tools -%}{{- "\n\n" -}}{%- endif -%}
+  {%- endif -%}
+  {%- if tools -%}
+    {{- "### Tools\n\n" -}}
+    {{- "You may call functions to assist with the user query.\n" -}}
+    {{- "All available function signatures are listed below:\n" -}}
+    {{- "<available_tools>\n" -}}
+    {%- for tool in tools -%}
+      {{- (tool | tojson) ~ "\n" -}}
+    {%- endfor -%}
+    {{- "</available_tools>" -}}
+  {%- endif -%}
+  {{- "</system>\n" -}}
+{%- endif -%}
+{%- for message in messages -%}
+  {%- set content = message.content if message.content is string else "" -%}
+  {%- if message.role == "user" -%}
+    {{- "<user>" + content + "</user>\n" -}}
+  {%- elif message.role == "assistant" -%}
+    {%- generation -%}
+      {{- "<assistant>" -}}
+      {%- set reasoning_content = '' -%}
+      {%- if message.reasoning is string -%}
+        {%- set reasoning_content = message.reasoning -%}
+      {%- elif message.reasoning_content is string -%}
+        {%- set reasoning_content = message.reasoning_content -%}
+      {%- endif -%}
+      {%- if enable_thinking -%}
+        {{- '<think>' + reasoning_content + '</think>' -}}
+      {%- else -%}
+        {{- '</think>' -}}
+      {%- endif -%}
+      {%- if content -%}
+        {{- content -}}
+      {%- endif -%}
+      {%- if message.tool_calls -%}
+        {%- for tool_call in message.tool_calls -%}
+          {%- set function_data = tool_call.function -%}
+          {{- '<tool_call>' + function_data.name -}}
+          {%- set _args = function_data.arguments -%}
+          {%- for k, v in _args.items() -%}
+            {{- "<arg_key>" ~ k ~ "</arg_key>" -}}
+            {{- "<arg_value>" -}}{{- v | tojson(ensure_ascii=False) if v is not string else v -}}{{- "</arg_value>" -}}
+          {%- endfor -%}
+          {{- "</tool_call>" -}}
+        {%- endfor -%}
+      {%- endif -%}
+      {{- "</assistant>\n" -}}
+    {%- endgeneration -%}
+  {%- elif message.role == "tool" -%}
+    {{- "<tool_response>" + content + "</tool_response>\n" -}}
+  {%- elif message.role == "system" -%}
+    {{- "<system>" + content + "</system>\n" -}}
+  {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+  {{- "<assistant>" -}}
+  {%- if enable_thinking -%}
+    {{- '<think>' -}}
+  {%- else -%}
+    {{- '</think>' -}}
+  {%- endif -%}
+{%- endif -%}
+)JINJA";
+
+void test_glm_template_capabilities() {
+    std::printf("minja renders Laguna's tool calls and tool responses itself, not as polyfilled JSON\n");
+    minja::chat_template laguna(LAGUNA_TEMPLATE, "", "");
+    const minja::chat_template_caps& caps = laguna.original_caps();
+    CHECK(caps.supports_tools);
+    CHECK(caps.supports_tool_calls);
+    CHECK(caps.requires_object_arguments);
+    CHECK(caps.supports_tool_responses);
+    // Hy-Memory's calls, with <tool_sep> after the name, keep the polyfills
+    minja::chat_template hy_memory("{%- for message in messages -%}"
+                                   "{%- if message.tool_calls -%}"
+                                   "{%- for tool in message.tool_calls -%}"
+                                   "{{- '<tool_call>' + tool.function.name + '<tool_sep>\\n' -}}"
+                                   "{%- for key, value in tool.function.arguments.items() -%}"
+                                   "{{- '<arg_key>' + key + '</arg_key>\\n<arg_value>' + value + '</arg_value>\\n' -}}"
+                                   "{%- endfor -%}"
+                                   "{{- '</tool_call>\\n' -}}"
+                                   "{%- endfor -%}"
+                                   "{%- else -%}{{- message.content -}}{%- endif -%}"
+                                   "{%- endfor -%}",
+                                   "", "");
+    CHECK(!hy_memory.original_caps().supports_tool_calls);
+    minja::chat_template_inputs inputs;
+    // as an OpenAI client sends it back: the arguments are a JSON string
+    inputs.messages = json::array({
+        {{"role", "user"}, {"content", "Weather in Paris?"}},
+        {{"role", "assistant"}, {"content", ""},
+         {"tool_calls", json::array({call("get_weather", "{\"city\": \"Paris\", \"days\": 3}")})}},
+        {{"role", "tool"}, {"tool_call_id", "call_1"}, {"content", "18 C"}},
+    });
+    inputs.tools = TOOLS;
+    const std::string prompt = laguna.apply(inputs);
+    CHECK(prompt.find("<assistant></think><tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value>"
+                      "<arg_key>days</arg_key><arg_value>3</arg_value></tool_call></assistant>\n"
+                      "<tool_response>18 C</tool_response>\n<assistant></think>") != std::string::npos);
+    CHECK(prompt.find("\"tool_calls\"") == std::string::npos);
+
+    // Step 3.5 lists its tools with tojson(ensure_ascii=False); a template that throws there has no tools
+    minja::chat_template step("{%- if tools %}<tools>{%- for tool in tools %}\n{{- tool | tojson(ensure_ascii=False) }}"
+                              "{%- endfor %}\n</tools>{%- endif %}{%- for m in messages %}{{ m.content }}{%- endfor %}",
+                              "", "");
+    CHECK(step.original_caps().supports_tools);
+}
+
+void test_minja_template_exception() {
+    std::printf("minja raise_exception throws TemplateException while other errors stay runtime_error\n");
+    // Template calling raise_exception inside nested control flow must surface minja::TemplateException
+    // with the clean message (so AutoModel::_render_chat_template can turn it into HTTP 400).
+    minja::chat_template strict(
+        "{%- for m in messages -%}"
+        "{%- if m.role == 'bad' -%}{{ raise_exception('roles must alternate') }}{%- endif -%}"
+        "{{- m.content -}}"
+        "{%- endfor -%}",
+        "", "");
+    minja::chat_template_inputs inputs;
+    inputs.messages = json::array({{{"role", "bad"}, {"content", "hi"}}});
+    bool caught_template = false;
+    std::string caught_msg;
+    try {
+        (void)strict.apply(inputs);
+    } catch (const minja::TemplateException& e) {
+        caught_template = true;
+        caught_msg = e.what();
+    } catch (const std::exception&) {
+        caught_template = false;
+    }
+    CHECK(caught_template);
+    CHECK_EQ(caught_msg, "roles must alternate");
+
+    // Ordinary render errors (e.g. calling an unsupported method) must remain std::runtime_error,
+    // NOT minja::TemplateException (so they stay HTTP 500).
+    minja::chat_template broken("{{- messages.no_such_method() -}}", "", "");
+    inputs.messages = json::array({{{"role", "user"}, {"content", "hi"}}});
+    bool caught_runtime_only = false;
+    try {
+        (void)broken.apply(inputs);
+    } catch (const minja::TemplateException&) {
+        caught_runtime_only = false;
+    } catch (const std::runtime_error&) {
+        caught_runtime_only = true;
+    }
+    CHECK(caught_runtime_only);
+}
+
+void test_inkling() {
+    std::printf("inkling: typed messages, reasoning, answers and calls\n");
+    const chat_format_spec spec = chat_format_make(chat_format_kind::INKLING, false);
+    CHECK(chat_format_detect("{{ '<|message_model|>' }}", [](const std::string& t) {
+              return t == "<|content_invoke_tool_json|>";
+          }).kind == chat_format_kind::INKLING);
+    // as the model writes a turn; the end token is dropped before parsing, or kept
+    const std::string answer = "<|message_model|><|content_thinking|>84 * 3 = 252, / 2 = 126.<|end_message|>"
+                               "<|message_model|><|content_text|>126<|end_message|>";
+    chat_msg msg = parse(spec, answer);
+    CHECK_EQ(msg.reasoning, "84 * 3 = 252, / 2 = 126.");
+    CHECK_EQ(msg.content, "126");
+    CHECK(msg.tool_calls.empty());
+    CHECK_EQ(parse(spec, answer + "<|content_model_end_sampling|>").content, "126");
+    check_prefix_stable(spec, answer, "inkling answer");
+
+    const std::string calls = "<|message_model|><|content_thinking|>Need the weather.<|end_message|>"
+                              "<|message_model|>get_weather<|content_invoke_tool_json|>"
+                              "{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\",\"unit\":\"celsius\"}}<|end_message|>"
+                              "<|message_model|>ping<|content_invoke_tool_json|>{\"name\":\"ping\",\"args\":{}}<|end_message|>";
+    msg = parse(spec, calls);
+    CHECK_EQ(msg.reasoning, "Need the weather.");
+    CHECK_EQ(msg.content, "");
+    CHECK(msg.tool_calls.size() == 2);
+    if (msg.tool_calls.size() == 2) {
+        CHECK_EQ(msg.tool_calls[0].name, "get_weather");
+        CHECK_EQ(msg.tool_calls[0].arguments, "{\"city\":\"Paris\",\"unit\":\"celsius\"}");
+        CHECK_EQ(msg.tool_calls[1].name, "ping");
+        CHECK_EQ(msg.tool_calls[1].arguments, "{}");
+    }
+    check_prefix_stable(spec, calls, "inkling calls");
+    // tool calls not asked for are dropped, not shown as text
+    msg = parse(spec, calls, false, false);
+    CHECK(msg.tool_calls.empty() && msg.content.empty());
+    // a call with no JSON stands by its header
+    msg = parse(spec, "<|message_model|>now<|content_invoke_tool_json|><|end_message|>");
+    CHECK(msg.tool_calls.size() == 1 && msg.tool_calls[0].name == "now" && msg.tool_calls[0].arguments == "{}");
+    // text before any message is the answer's
+    msg = parse(spec, "hello");
+    CHECK_EQ(msg.content, "hello");
+    // a stream stops at a half written marker
+    msg = parse(spec, "<|message_model|><|content_text|>Hi<|end_mes", true);
+    CHECK_EQ(msg.content, "Hi");
+
+    // a continued answer hands its open message on
+    CHECK_EQ(chat_format_prefill(spec, "<|end_message|><|message_model|><|content_text|>The", true), "<|message_model|><|content_text|>The");
+    CHECK_EQ(chat_format_prefill(spec, "<|message_user|><|content_text|>hi<|end_message|>"), "");
+
+    grammar_fixture grammar(spec);
+    const std::string think = "<|message_model|><|content_thinking|>Let me see.<|end_message|>";
+    const std::string weather = "<|message_model|>get_weather<|content_invoke_tool_json|>"
+                                "{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\",\"unit\":\"celsius\"}}<|end_message|>";
+    CHECK(grammar.accepts(tools_request(), think + weather, "inkling auto call"));
+    CHECK(grammar.accepts(tools_request(), think + "<|message_model|><|content_text|>Hi.<|end_message|>", "inkling auto text"));
+    CHECK(grammar.accepts(tools_request(chat_tool_choice::REQUIRED), think + weather, "inkling required"));
+    CHECK(grammar.accepts(tools_request(chat_tool_choice::FUNCTION, "get_weather"), weather, "inkling function"));
+    CHECK(!grammar.takes(tools_request(chat_tool_choice::REQUIRED), think + "<|message_model|><|content_text|>Hi.<|end_message|>"));
+    // a forced call gets one thinking message: a second one would let the model loop
+    CHECK(!grammar.takes(tools_request(chat_tool_choice::REQUIRED), think + think + weather));
+    CHECK(grammar.accepts(tools_request(), think + think + weather, "inkling auto two thoughts"));
+    CHECK(!grammar.takes(tools_request(chat_tool_choice::FUNCTION, "ping"), weather));
+    CHECK(!grammar.takes(tools_request(), think + "<|message_model|>get_weather<|content_invoke_tool_json|>"
+                                                  "{\"name\":\"get_weather\",\"args\":{\"unit\":\"celsius\"}}<|end_message|>"));
+    chat_constraint_request schema = string_schema_request({{"type", "string"}});
+    CHECK(grammar.accepts(schema, think + "<|message_model|><|content_text|>{\"v\": \"x\"}<|end_message|>", "inkling schema"));
+    CHECK(!grammar.takes(schema, think + "<|message_model|><|content_text|>x<|end_message|>"));
+}
+
+// ---------------------------------------------------------------- penalty-free spans
+
+/// \brief penalty_free() before each character of text is sampled, then after the last: '1' free, '0' penalised
+/// \note The fixture's tokens are single characters, token id = character code
+std::string penalty_marks(decode_constraint& constraint, const std::string& text) {
+    std::string marks;
+    for (char ch : text) {
+        marks += constraint.penalty_free() ? '1' : '0';
+        constraint.accept(static_cast<unsigned char>(ch));
+    }
+    return marks + (constraint.penalty_free() ? '1' : '0');
+}
+
+/// \brief The marks penalty_marks() should give: free from the character after each span's opener up to
+///        the last character of its closer
+/// \param spans [first character with the opener complete, first character after the closer)
+std::string span_marks(const std::string& text, const std::vector<std::pair<size_t, size_t>>& spans) {
+    std::string marks(text.size() + 1, '0');
+    for (const auto& [open, close] : spans) {
+        for (size_t i = open; i < close && i < marks.size(); i++) marks[i] = '1';
+    }
+    return marks;
+}
+
+/// \brief Where marker ends in text, searching from from
+size_t after(const std::string& text, const std::string& marker, size_t from = 0) {
+    const size_t at = text.find(marker, from);
+    return at == std::string::npos ? std::string::npos : at + marker.size();
+}
+
+void check_marks(grammar_fixture& grammar, const chat_constraint_request& request, const std::string& prefill,
+                 const std::string& text, const std::vector<std::pair<size_t, size_t>>& spans, const char* label) {
+    std::shared_ptr<decode_constraint> c = grammar.constraint(request, prefill);
+    if (!c) {
+        std::printf("  FAIL %s: no constraint\n", label);
+        failures++;
+        return;
+    }
+    const std::string got = penalty_marks(*c, text);
+    const std::string want = span_marks(text, spans);
+    if (got != want) {
+        std::printf("  FAIL %s\n    text: [%s]\n    got:  [%s]\n    want: [%s]\n", label, text.c_str(), got.c_str(), want.c_str());
+        failures++;
+    }
+}
+
+void test_penalty_free_spans() {
+    std::printf("sampling penalties stay off inside tool calls and response_format bodies only\n");
+    // qwen xml, auto: prose and the trigger are penalised, the call is not, nor is anything after it
+    grammar_fixture qwen;
+    const std::string prose = "Let me check.\n";
+    const std::string weather = render_calls(json::array({call("get_weather", {{"city", "Paris"}})}));
+    const std::string qwen_trigger = "<tool_call>\n<function=";
+    const std::string qwen_end = "</function>\n</tool_call>";
+    {
+        const std::string text = prose + weather;
+        check_marks(qwen, tools_request(), "", text, {{after(text, qwen_trigger), after(text, qwen_end)}}, "qwen_xml auto");
+        check_marks(qwen, tools_request(chat_tool_choice::REQUIRED), "", weather,
+                    {{after(weather, qwen_trigger), after(weather, qwen_end)}}, "qwen_xml required");
+        const std::string two = prose + render_calls(json::array({call("ping", json::object()), call("get_weather", {{"city", "Rome"}})}));
+        const size_t first_end = after(two, qwen_end);
+        check_marks(qwen, tools_request(), "", two,
+                    {{after(two, qwen_trigger), first_end}, {after(two, qwen_trigger, first_end), after(two, qwen_end, first_end)}},
+                    "qwen_xml two calls");
+    }
+    // a call quoted in reasoning is reasoning, penalised
+    {
+        chat_constraint_request request = tools_request();
+        request.allow_reasoning = true;
+        const std::string text = "I could write <tool_call>\n<function=ping> here.\n</think>\n\n" + weather;
+        const size_t thought = after(text, "</think>");
+        check_marks(qwen, request, "<think>\n", text, {{after(text, qwen_trigger, thought), after(text, qwen_end, thought)}},
+                    "qwen_xml call quoted in reasoning");
+    }
+    // a forced call is free throughout, after reasoning if there is any
+    {
+        check_marks(qwen, tools_request(chat_tool_choice::FUNCTION, "get_weather"), "", weather, {{0, weather.size() + 1}},
+                    "qwen_xml forced call");
+        chat_constraint_request request = tools_request(chat_tool_choice::FUNCTION, "get_weather");
+        request.allow_reasoning = true;
+        const std::string text = "Need it.\n</think>\n\n" + weather;
+        check_marks(qwen, request, "<think>\n", text, {{after(text, "</think>"), text.size() + 1}}, "qwen_xml forced call after reasoning");
+    }
+    // response_format: the body, not the reasoning before it
+    {
+        const chat_constraint_request schema = string_schema_request({{"type", "string"}});
+        const std::string body = "{\"v\": \"x x x\"}";
+        check_marks(qwen, schema, "", body, {{0, body.size() + 1}}, "response_format");
+        chat_constraint_request thinking = schema;
+        thinking.allow_reasoning = true;
+        const std::string text = "<think>ok</think>\n" + body;
+        // "<think" is free: until it is whole it could still be the body's start
+        check_marks(qwen, thinking, "", text, {{0, std::string("<think").size() + 1}, {after(text, "</think>"), text.size() + 1}},
+                    "response_format after reasoning");
+        // a body that writes the reasoning opener stays free
+        const std::string quoting = "{\"v\": \"<think>\"}";
+        check_marks(qwen, thinking, "", quoting, {{0, quoting.size() + 1}}, "response_format quoting <think>");
+    }
+    // the other tag formats
+    {
+        grammar_fixture hermes(HERMES);
+        const std::string call_text = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>";
+        const std::string text = prose + call_text;
+        check_marks(hermes, tools_request(), "", text, {{after(text, "<tool_call>"), text.size()}}, "hermes auto");
+
+        chat_constraint_request auto_note = note_request();
+        auto_note.tool_choice = chat_tool_choice::AUTO;
+        auto_note.function_name.clear();
+        grammar_fixture gemma4(chat_format_make(chat_format_kind::GEMMA4, true));
+        const std::string g = prose + "<|tool_call>call:save_note{text:<|\"|>ab ab<|\"|>}<tool_call|>";
+        check_marks(gemma4, auto_note, "", g, {{after(g, "<|tool_call>"), g.size()}}, "gemma4 auto");
+
+        grammar_fixture lfm2(chat_format_make(chat_format_kind::LFM2_PYTHONIC, true));
+        const std::string l = prose + "<|tool_call_start|>[save_note(text=\"ab ab\")]<|tool_call_end|>";
+        check_marks(lfm2, auto_note, "", l, {{after(l, "<|tool_call_start|>"), l.size()}}, "lfm2 auto");
+
+        grammar_fixture glm(GLM_XML);
+        const std::string glm_call = render_glm_calls(json::array({call("get_weather", {{"city", "Paris"}})}));
+        const std::string t = prose + glm_call;
+        check_marks(glm, tools_request(), "", t, {{after(t, "<tool_call>"), t.size()}}, "glm_xml auto");
+        check_marks(glm, tools_request(chat_tool_choice::FUNCTION, "get_weather"), "", glm_call,
+                    {{0, glm_call.size() + 1}}, "glm_xml forced call");
+        chat_constraint_request thinking = tools_request();
+        thinking.allow_reasoning = true;
+        const std::string quoted = "I could write <tool_call>ping here.</think>" + glm_call;
+        const size_t thought = after(quoted, "</think>");
+        check_marks(glm, thinking, "<think>", quoted, {{after(quoted, "<tool_call>", thought), quoted.size()}},
+                    "glm_xml call quoted in reasoning");
+    }
+    // inkling: the call and schema messages, not the thinking ones
+    {
+        const chat_format_spec spec = chat_format_make(chat_format_kind::INKLING, false);
+        grammar_fixture inkling(spec);
+        const std::string think = "<|message_model|><|content_thinking|>Let me see.<|end_message|>";
+        const std::string call_msg = "<|message_model|>get_weather<|content_invoke_tool_json|>"
+                                     "{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|>";
+        const std::string text = think + call_msg;
+        check_marks(inkling, tools_request(), "", text, {{after(text, "<|content_invoke_tool_json|>"), text.size()}}, "inkling auto");
+        check_marks(inkling, tools_request(chat_tool_choice::FUNCTION, "get_weather"), "", call_msg,
+                    {{after(call_msg, "<|content_invoke_tool_json|>"), call_msg.size()}}, "inkling forced");
+        const std::string answer = think + "<|message_model|><|content_text|>{\"v\": \"x\"}<|end_message|>";
+        check_marks(inkling, string_schema_request({{"type", "string"}}), "", answer,
+                    {{after(answer, "<|content_text|>"), answer.size()}}, "inkling schema");
+        // a plain answer is text, penalised
+        const std::string plain = think + "<|message_model|><|content_text|>Hi.<|end_message|>";
+        check_marks(inkling, tools_request(), "", plain, {}, "inkling plain answer");
+    }
+    // harmony: the call's commentary message, not the analysis
+    {
+        grammar_fixture harmony(chat_format_make(chat_format_kind::HARMONY, true));
+        const std::string text = "<|channel|>analysis<|message|>Need the weather.<|end|><|start|>assistant"
+                                 "<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>{\"city\":\"Paris\"}<|call|>";
+        CHECK(harmony.takes(tools_request(), text));
+        check_marks(harmony, tools_request(), "", text, {{after(text, "to=functions."), text.size()}}, "harmony auto");
+    }
+    // a rollback takes the span back with the tokens
+    {
+        std::shared_ptr<decode_constraint> c = qwen.constraint(tools_request());
+        CHECK(c != nullptr);
+        if (c) {
+            for (char ch : prose + qwen_trigger + "get") c->accept(static_cast<unsigned char>(ch));
+            CHECK(c->penalty_free());
+            c->rollback(3);
+            CHECK(c->penalty_free());
+            c->rollback(1);  // the trigger's "=" again
+            CHECK(!c->penalty_free());
+            c->accept('=');
+            CHECK(c->penalty_free());
+        }
+    }
+    // tool_choice=none bans the call opener and is never a span
+    CHECK(!token_ban_constraint(64, {7}).penalty_free());
+}
+
 } // namespace
 
 int main() {
+    test_positional_tool_results();
     test_qwen_xml_grammar_takes_template_calls();
     test_call_without_arguments();
     test_stray_reasoning_end();
     test_tool_tag_in_prose();
+    test_call_without_opener_after_call();
     test_value_holding_closing_tags();
     test_argument_types();
     test_streams_extend();
     test_continued_call();
     test_no_tools_after_tool_turns();
+    test_reasoning_effort_levels();
+    test_openrouter_reasoning();
+    test_model_reasoning_effort_levels();
+    test_thinking_switch_in_chat_template_kwargs();
     test_gemma4_nullable_types();
     test_gemma4_string_length();
     test_lfm2_string_length();
     test_string_pattern();
     test_string_pattern_inline_flag();
     test_schema_literals_untouched();
+    test_glm_detection();
+    test_glm_parse();
+    test_glm_grammar();
+    test_glm_string_length();
+    test_minja_tojson_ensure_ascii();
+    test_minja_call_postfix();
+    test_glm_template_capabilities();
+    test_minja_template_exception();
+    test_inkling();
+    test_penalty_free_spans();
     if (failures) {
         std::printf("%d check(s) failed\n", failures);
         return 1;

@@ -19,7 +19,9 @@ Usage::
 
 from __future__ import annotations
 
+import http.client
 import json
+import os
 import socket
 import time
 import urllib.parse
@@ -29,6 +31,7 @@ from typing import Any
 import flm_api
 from flm_api import Api, case, expect
 from fixtures import user
+from test_http_safety import cors_mode
 
 LIMIT = 10  # the default --socket
 DROPS = LIMIT + 2  # more than the limit, so a leak per drop cannot go unnoticed
@@ -105,7 +108,19 @@ def expect_exact_limit(api: Api) -> None:
     for idle, admitted in ((LIMIT - 1, True), (LIMIT, False)):
         socks = idle_sockets(api, idle)
         try:
-            got = models_ok(api)
+            if admitted:
+                got = models_ok(api)
+            else:
+                with socket.create_connection(address(api), timeout=5) as peer:
+                    peer.sendall(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    with http.client.HTTPResponse(peer) as reply:
+                        reply.begin()
+                        expect(reply.status == 503, f"socket limit returned {reply.status}")
+                        expect(reply.getheader("Retry-After") == "1", "missing Retry-After: 1")
+                        expect(reply.getheader("Connection") == "close", "missing Connection: close")
+                        expect(json.loads(reply.read())["error"]["type"] == "service_unavailable_error",
+                               "unexpected socket-limit error")
+                got = False
         finally:
             for sock in socks:
                 sock.close()
@@ -113,6 +128,110 @@ def expect_exact_limit(api: Api) -> None:
         expect(got == admitted, f"with {idle} idle connections a request was "
                                 f"{'served' if got else 'turned away'}, expected "
                                 f"{'served' if admitted else 'turned away'} (leaked or double-released slots)")
+
+
+@case
+def connections_are_reused_up_to_the_cap(api: Api) -> None:
+    """Fully read replies keep one TCP connection for --max-requests-per-connection requests.
+
+    FLM_TEST_MAX_REQUESTS names the server's value (default 100); 1 checks close-only mode.
+    """
+    cap = int(os.environ.get("FLM_TEST_MAX_REQUESTS", "100"))
+    host, port = address(api)
+    client = http.client.HTTPConnection(host, port, timeout=api.timeout)
+    stream = json.dumps(api.body(user("Say hi."), max_tokens=4, stream=True))
+    plain = json.dumps(api.body(user("Say hi."), max_tokens=4))
+    exchanges = [("GET", "/v1/models", None), ("POST", "/v1/chat/completions", stream),
+                 ("POST", "/v1/chat/completions", plain)]
+    if cors_mode(api) != "off":  # without CORS, OPTIONS is a 404 and closes
+        exchanges.insert(1, ("OPTIONS", "/v1/models", None))
+    exchanges += [("GET", "/v1/models", None)] * max(0, cap + 1 - len(exchanges))
+    sockets: list[socket.socket] = []  # kept alive: a closed client port may be reused, an object is not
+    try:
+        for n, (method, path, payload) in enumerate(exchanges, 1):
+            headers = {"Content-Type": "application/json"}
+            if method == "OPTIONS":
+                headers.update({"Origin": "http://localhost", "Access-Control-Request-Method": "GET"})
+            client.request(method, path, body=payload, headers=headers)
+            sockets.append(client.sock)
+            # HTTPConnection drops its reference as soon as it sees Connection: close.
+            # Retain a file handle to check that the peer actually sends EOF after the body.
+            with client.sock.makefile("rb", buffering=0) as raw, client.getresponse() as reply:
+                expect(reply.status == 200, f"request {n} {method} {path}: {reply.status}")
+                data = reply.read()
+                if payload == stream:
+                    expect(b"data: [DONE]" in data, "incomplete SSE stream")
+                last = n % cap == 0
+                expect((reply.getheader("Connection") == "close") == last,
+                       f"request {n} {method} {path}: Connection {reply.getheader('Connection')!r}, cap {cap}")
+                if last:
+                    expect(raw.read(1) == b"", f"request {n}: expected EOF after Connection: close")
+        # Request n travels on connection (n - 1) // cap, and every connection is a new one.
+        ids = [id(s) for s in sockets]
+        groups = [ids[i:i + cap] for i in range(0, len(ids), cap)]
+        expect(all(len(set(g)) == 1 for g in groups) and len({g[0] for g in groups}) == len(groups),
+               f"{len(ids)} requests used {len(set(ids))} connections with cap {cap}")
+    finally:
+        client.close()
+
+
+@case
+def closed_requests_and_errors_end_the_connection(api: Api) -> None:
+    """Connection: close, HTTP/1.0 and an error reply each end the connection after the reply."""
+    host, port = address(api)
+    for request, status in ((b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", 200),
+                            (b"GET /v1/models HTTP/1.0\r\nHost: localhost\r\n\r\n", 200),
+                            (b"GET /v1/missing HTTP/1.1\r\nHost: localhost\r\n\r\n", 404)):
+        with socket.create_connection((host, port), timeout=api.timeout) as sock:
+            # A second request on the same socket must not be answered.
+            sock.sendall(request + b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            sock.settimeout(3.0)  # well under the 5 s header deadline: the server closes, not its timer
+            data = b""
+            try:
+                while chunk := sock.recv(65536):
+                    data += chunk
+            except ConnectionResetError:
+                pass  # unread pipelined bytes may turn the close into a reset
+            expect(data.count(b"HTTP/1.") == 1, f"{request.splitlines()[0]!r}: {data.count(b'HTTP/1.')} replies")
+            expect(data[9:12] == b"%d" % status, f"{request.splitlines()[0]!r}: {data[:40]!r}")
+
+
+OLLAMA_FAULT = "FLM_TEST_PREFILL_FAULT: say hi."  # the test_errors.py hook
+
+
+@case
+def ollama_failures_end_the_connection(api: Api) -> None:
+    """A failed /api/generate or /api/chat ends its connection, even when its reply is a 200.
+
+    Needs a server started with FLM_TEST_PREFILL_FAULT=false: the refused prefill then answers
+    {"error": "Max length reached"}, or done_reason "error" on non-streaming /api/chat, with
+    HTTP 200. With =throw every reply is a 500, which closes anyway.
+    """
+    host, port = address(api)
+    requests = [("/api/generate", {"model": api.model, "prompt": OLLAMA_FAULT, "stream": stream})
+                for stream in (True, False)]
+    requests += [("/api/chat", {"model": api.model, "messages": user(OLLAMA_FAULT), "stream": stream})
+                 for stream in (True, False)]
+    for n, (path, body) in enumerate(requests):
+        where = f"{path} stream={body['stream']}"
+        payload = json.dumps(body).encode()
+        with socket.create_connection((host, port), timeout=api.timeout) as sock:
+            # A second request on the same socket must not be answered.
+            sock.sendall(f"POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+                         f"Content-Length: {len(payload)}\r\n\r\n".encode() + payload
+                         + b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            data = b""
+            try:
+                while chunk := sock.recv(65536):
+                    data += chunk
+            except ConnectionResetError:
+                pass  # unread pipelined bytes may turn the close into a reset
+        first = data.split(b"HTTP/1.1 ")[1] if data.startswith(b"HTTP/1.1 ") else b""
+        if not (first.startswith(b"500") or (first.startswith(b"200") and b'"error"' in first)):
+            if n == 0:
+                raise flm_api.Skip("the server was not started with FLM_TEST_PREFILL_FAULT")
+            expect(False, f"{where}: the injected fault did not fail the request: {data[:300]!r}")
+        expect(data.count(b"HTTP/1.1 ") == 1, f"{where}: {data.count(b'HTTP/1.1 ')} replies on one connection")
 
 
 @case

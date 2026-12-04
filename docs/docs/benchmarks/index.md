@@ -25,6 +25,7 @@ Browse detailed NPU benchmark results for each major model family supported by F
 - [Nanbeige4.1](nanbeige4.1_results/)
 - [SmolVLA](smolvla_results/)
 - [Hy-MT2](hy-mt2_results/)
+- [Hy-MT3](hy-mt3_results/) (FLM v1.0.14 or later)
 - [Hy-Memory](hy-memory_results/)
 - [MiniCPM-V 4.7](minicpm-v-4.7_results/)
 - [Nemotron Bolt](nemotron3.5-bolt_results/)
@@ -32,5 +33,6 @@ Browse detailed NPU benchmark results for each major model family supported by F
 - [Flash Models](flash_results/)
 - [Whisper](whisper_results/)
 - [Confucius4-R2T2](r2t2_results/)
+- [Inkling](inkling_results/) (FLM v1.0.14 or later; `inkling-2-dflash2:mini` v1.0.15 or later)
 
 Each page includes decoding and prefill speed metrics (tokens per second; real-time factor for Whisper) and notes about the test setup and hardware. 

@@ -3,6 +3,7 @@
 ///        Origin/Host policy, CORS headers, and the 400s the Ollama-style handlers answer for a
 ///        missing or mistyped field. No NPU needed.
 #include "http_guard.hpp"
+#include "openai_generation_params.hpp"
 
 #include <cstdio>
 #include <fstream>
@@ -46,10 +47,14 @@ void test_route_path() {
     CHECK(route_path("/") == "/");
     CHECK(route_path("") == "/");
     CHECK(route_path("/?x") == "/");
+    CHECK(model_detail_id("/v1/models/qwen3%3A4b") == "qwen3:4b");
+    CHECK(model_detail_id("/v1/models/qwen3:4b") == "qwen3:4b");
+    CHECK(model_detail_id("/v1/models/a/b").empty());
+    CHECK(model_detail_id("/v1/models/").empty());
 }
 
 /// Every POST route whose handler runs the model must be in requires_npu_access, so it takes the
-/// NPU lock or queue. Reads server.cpp; a handler this test does not know must be classified here.
+/// NPU lock or queue. A handler in the route table that this test does not know must be classified here.
 void test_engine_routes_take_npu_queue() {
     std::printf("engine routes take the NPU queue\n");
     std::ifstream in(FLM_SERVER_CPP);
@@ -59,13 +64,13 @@ void test_engine_routes_take_npu_queue() {
     const std::string src = ss.str();
 
     const std::set<std::string> engine = {"handle_generate", "handle_chat", "handle_embeddings",
-        "handle_openai_chat_completion", "handle_openai_completion", "handle_openai_audio_transcriptions",
+        "handle_openai_chat_completion", "handle_openai_responses", "handle_anthropic_messages", "handle_openai_completion", "handle_openai_audio_transcriptions",
         "handle_systemone"};
-    const std::set<std::string> no_engine = {"handle_show", "handle_ps", "handle_models", "handle_models_openai",
+    const std::set<std::string> no_engine = {"handle_show", "handle_ps", "handle_models", "model_inventory", "health", "prompt_diagnostic",
         "handle_version", "handle_pull", "handle_systemone_models"};
 
     const std::regex reg(R"re(register_handler\(\s*"(GET|POST)"\s*,\s*("([^"]+)"|path))re");
-    const std::regex call(R"(rest_handler->(handle_\w+))");
+    const std::regex call(R"(rest_handler->(\w+)\()");
     const std::regex for_paths(R"re(for\s*\(\s*const\s+char\s*\*\s*path\s*:\s*\{([^}]*)\})re");
     const std::regex literal(R"re("([^"]+)")re");
 
@@ -103,11 +108,15 @@ void test_engine_routes_take_npu_queue() {
                 ++engine_routes;
                 if (!requires_npu_access(method, path)) std::printf("  %s %s calls %s but skips the NPU queue\n", method.c_str(), path.c_str(), handler.c_str());
                 CHECK(requires_npu_access(method, path));
+            } else if (no_engine.count(handler)) {
+                CHECK(!requires_npu_access(method, path));
             }
         }
     }
     CHECK(engine_routes >= 9);
     CHECK(requires_npu_access("POST", "/api/embeddings"));
+    CHECK(requires_npu_access("POST", "/v1/messages"));
+    CHECK(!requires_npu_access("POST", "/v1/messages/count_tokens"));
     CHECK(!requires_npu_access("GET", "/api/embeddings"));
     CHECK(!requires_npu_access("POST", "/api/show"));
 }
@@ -222,6 +231,8 @@ void test_cors_headers() {
     CHECK(header(h, "Access-Control-Allow-Origin") == "http://localhost:3000");
     CHECK(header(h, "Vary") == "Origin");
     CHECK(header(h, "Access-Control-Allow-Headers").find("X-Stainless-OS") != std::string::npos);
+    CHECK(allow_headers_for("bad: header",true).find("anthropic-version") != std::string::npos);
+    CHECK(allow_headers_for("bad: header").find("anthropic-version") == std::string::npos);
 
     auto pre = cors_headers(local, "http://localhost:3000", "x-stainless-os, openai-beta, content-type", true);
     CHECK(header(pre, "Access-Control-Allow-Headers") == "x-stainless-os, openai-beta, content-type");
@@ -235,6 +246,48 @@ void test_cors_headers() {
     auto a = cors_headers(any, "");
     CHECK(header(a, "Access-Control-Allow-Origin") == "*");
     CHECK(header(a, "Vary").empty());
+}
+
+void test_generation_parameters() {
+    using flm::openai::validate_generation_params;
+    const auto int_max = (std::numeric_limits<int>::max)();
+    const auto uint_max = (std::numeric_limits<uint64_t>::max)();
+    struct Row { const char* field; ojson valid, invalid; };
+    const Row rows[] = {
+        {"n", {1}, {0, 2, "1", 1.0, true}},
+        {"max_tokens", {1, int_max}, {0, -1, 0.5, "8", uint_max}},
+        {"max_completion_tokens", {1, int_max}, {0, -1, 0.5, true, uint_max}},
+        {"top_k", {-1, 0, 1, int_max}, {-2, 1.5, "2", uint_max}},
+        {"temperature", {0, 0.5, 2}, {-0.1, 2.1, "1"}},
+        {"top_p", {0, 0.5, 1}, {-0.1, 1.1, false}},
+        {"min_p", {0, 0.5, 1}, {-0.1, 1.1, "0"}},
+        {"presence_penalty", {-2, 0, 2}, {-2.1, 2.1, true}},
+        {"frequency_penalty", {-2, 0, 2}, {-2.1, 2.1, "0"}},
+        {"repetition_penalty", {0.5, 1, 2}, {0, -1, "1", 1e-300, 1e300}},
+        {"seed", {-1, 0, uint_max}, {0.5, "7"}},
+        {"repeat_last_n", {-1, 0, uint_max}, {-2, 0.5, false}},
+        {"think", {true, false}, {1, "false"}}, {"stream", {true, false}, {0, "true"}},
+        {"model", {"qwen3:0.6b"}, {1}}, {"backend", {"flm"}, {false}},
+        {"reasoning_effort", {"high", "0.4"}, {0.4}},
+        {"min_tokens", {0, 2}, {-1, 1.5, uint_max}}, {"ignore_eos", {false}, {1}},
+        {"image-max-tokens", {-1, 256}, {0.5, uint_max}}, {"conversational_mode", {true}, {"no"}},
+    };
+    for (bool chat : {true, false}) {
+        CHECK(!validate_generation_params(ojson::object(), chat));
+        CHECK(!validate_generation_params(ojson::array({"hi"}), chat));
+        for (const auto& [field, good, bad] : rows) {
+            CHECK(!validate_generation_params(ojson{{field, nullptr}}, chat));
+            for (const auto& v : good) CHECK(!validate_generation_params(ojson{{field, v}}, chat));
+            for (const auto& v : bad) CHECK(is_400_for(validate_generation_params(ojson{{field, v}}, chat), field));
+        }
+    }
+    for (const auto& n : ojson{0, 20, nullptr})
+        CHECK(!validate_generation_params(ojson{{"logprobs", true}, {"top_logprobs", n}}, true));
+    for (const auto& n : ojson{-1, 21, 0.5, uint_max})
+        CHECK(is_400_for(validate_generation_params(ojson{{"logprobs", true}, {"top_logprobs", n}}, true), "top_logprobs"));
+    CHECK(is_400_for(validate_generation_params(ojson{{"top_logprobs", 0}}, true), "top_logprobs"));
+    CHECK(is_400_for(validate_generation_params(ojson{{"logprobs", 1}}, true), "logprobs"));
+    CHECK(!validate_generation_params(ojson{{"logprobs", 1}}, false));  // not the chat field
 }
 
 void test_required_fields() {
@@ -257,9 +310,9 @@ void test_required_fields() {
 
     CHECK(is_400_for(validate_embeddings(empty), "model"));
     CHECK(is_400_for(validate_embeddings(ojson{{"model", "m"}}), "input"));
-    CHECK(!validate_embeddings(ojson{{"model", "m"}, {"input", 3}})); // provider-defined input
+    CHECK(is_400_for(validate_embeddings(ojson{{"model", "m"}, {"input", 3}}), "input"));
     CHECK(is_400_for(validate_embeddings(ojson{{"model", "m"}, {"input", ojson::array()}}), "input"));
-    CHECK(!validate_embeddings(ojson{{"model", "m"}, {"input", ojson::array({"a", 1})}}));
+    CHECK(is_400_for(validate_embeddings(ojson{{"model", "m"}, {"input", ojson::array({"a", 1})}}), "input"));
     CHECK(!validate_embeddings(ojson{{"model", "m"}, {"input", ojson{{"title", "t"}, {"text", "a"}}}}));
     CHECK(!validate_embeddings(ojson{{"model", "m"}, {"input", "a"}}));
     CHECK(!validate_embeddings(ojson{{"model", "m"}, {"input", ojson::array({"a", "b"})}}));
@@ -268,10 +321,16 @@ void test_required_fields() {
     CHECK(!validate_cancel_request_id(ojson{{"request_id", "req_1"}}));
     CHECK(!validate_cancel_request_id(empty));  // absent: the handler's own message (WP-02)
 
-    // send_response turns error.code into the HTTP status: it must be an integer.
+    // error_body delegates to error_model so server.cpp renders it per route protocol.
     const auto e = error_body("x", 400, "model");
     CHECK(e["error"]["code"].is_number_integer());
     CHECK(error_body("x", 403)["error"]["param"].is_null());
+    const auto extracted = flm::error_model::extract_error(e);
+    CHECK(extracted.has_value() && extracted->status == 400 && extracted->param == "model");
+    if (extracted) {
+        const auto oll = flm::error_model::body_for(flm::error_model::Protocol::Ollama, *extracted);
+        CHECK(oll.size() == 1 && oll["error"] == "x");
+    }
 }
 }  // namespace
 
@@ -281,6 +340,7 @@ int main() {
     test_origins();
     test_hosts();
     test_cors_headers();
+    test_generation_parameters();
     test_required_fields();
     if (failures) {
         std::printf("%d check(s) failed\n", failures);

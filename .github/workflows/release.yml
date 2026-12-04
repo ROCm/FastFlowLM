@@ -9,6 +9,18 @@ name: Release
 # .debs for every distro, the Linux tarball). The models-from-source builds
 # are not released. Each backend is published only when all of its packages
 # passed their NPU tests.
+#
+# Signing: the Windows files are signed before they are published (the sign-*
+# jobs, through .github/actions/sign-dlls and sign-msi). The XRT and HRX
+# packages' DLLs and flm.exe are signed, the MSI is rebuilt from the signed
+# XRT package, and then the MSI itself is signed; the publish jobs ship only
+# the signed files, so a signing failure holds that backend's whole release
+# back (Linux assets included) rather than publish it without Windows. The
+# signing jobs run on the self-hosted signing runner, in the signing
+# environment, which holds the signing secrets and admits only main and v*
+# tags. They run for a tag and for a dispatch on main, so dispatching this
+# workflow on main checks signing end to end without publishing anything (the
+# publish jobs need a tag): the signed files are this run's signed-* artifacts.
 on:
   push:
     tags:
@@ -16,33 +28,223 @@ on:
   workflow_dispatch:
 
 jobs:
+  # What build-and-test.yml's jobs ask for, and no more: a called workflow
+  # gets at most what this job grants, and it builds and tests only (GHCR
+  # pulls need packages: read; its devkit-bench job, which a release skips,
+  # asks for actions: read, and a nested job may not ask for more than this
+  # grants even when skipped). The publish jobs below grant their own write.
   build-and-test:
+    permissions:
+      contents: read
+      packages: read
+      actions: read
     uses: ./.github/workflows/build-and-test.yml
     with:
       tier: pr
       release: true
 
-  # Each publish job downloads only the artifacts it ships, by name, and runs
-  # only when that backend passed: a failed HRX build or test leaves the release
-  # without the HRX assets instead of holding back the default ones.
-  release:
+  # Signs the XRT package's DLLs and flm.exe in place, for the zip and the MSI.
+  # Only on a ref the signing environment admits (see the top), and only once
+  # the XRT packages passed: there is nothing to publish otherwise.
+  sign-windows:
     needs: build-and-test
-    if: ${{ !cancelled() && github.ref_type == 'tag' && needs.build-and-test.outputs.xrt-passed == 'true' }}
+    if: ${{ !cancelled() && (github.ref_type == 'tag' || github.ref == 'refs/heads/main') && needs.build-and-test.outputs.xrt-passed == 'true' }}
+    runs-on: [self-hosted, sign]
+    environment: signing
+    timeout-minutes: 120
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout signing actions
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Self-hosted runners outlive the job: leave no token in .git/config.
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions
+            .github/script
+
+      - name: Download Windows portable artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fastflowlm-windows-${{ github.sha }}
+          path: signing/windows
+
+      - name: Sign DLLs and flm.exe
+        uses: ./.github/actions/sign-dlls
+        with:
+          directory: signing/windows
+          token: ${{ secrets.SIGNING_TOKEN }}
+          api-url: ${{ secrets.SIGNING_API_URL }}
+          repository: ${{ secrets.SIGNING_REPOSITORY }}
+          staging-root: ${{ secrets.SIGNING_STAGING_ROOT }}
+
+      - name: Upload signed Windows portable artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-fastflowlm-windows-${{ github.sha }}
+          path: signing/windows/
+          if-no-files-found: error
+
+      # Self-hosted: leave nothing behind for the next job.
+      - name: Clean up
+        if: always()
+        run: rm -rf signing
+
+  # Rebuilds the MSI around the signed XRT package (flm.exe and, through the
+  # win-msi dlls input, its DLLs), so the installer carries signed binaries.
+  # The MSI Build and Test installed is the same but for the signatures: the
+  # package's DLLs are the checkout's, copied unchanged.
+  msi-signed:
+    needs: sign-windows
+    if: ${{ !cancelled() && needs.sign-windows.result == 'success' }}
+    runs-on: windows-2025
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download signed Windows portable artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-fastflowlm-windows-${{ github.sha }}
+          path: portable-dist
+
+      - name: Build MSI installer
+        id: msi
+        uses: ./.github/actions/win-msi
+        with:
+          flm-exe: portable-dist/flm.exe
+          sdk: portable-dist
+          dlls: portable-dist
+
+      - name: Upload MSI artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-fastflowlm-windows-msi-${{ github.sha }}
+          path: ${{ steps.msi.outputs.msi }}
+          if-no-files-found: error
+
+  sign-msi:
+    needs: msi-signed
+    if: ${{ !cancelled() && needs.msi-signed.result == 'success' }}
+    runs-on: [self-hosted, sign]
+    environment: signing
+    timeout-minutes: 90
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout signing actions
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions
+            .github/script
+
+      - name: Download MSI artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-fastflowlm-windows-msi-${{ github.sha }}
+          path: signing/msi
+
+      - name: Sign MSI
+        uses: ./.github/actions/sign-msi
+        with:
+          msi: signing/msi/flm-setup.msi
+          token: ${{ secrets.SIGNING_TOKEN }}
+          api-url: ${{ secrets.SIGNING_API_URL }}
+          repository: ${{ secrets.SIGNING_REPOSITORY }}
+          staging-root: ${{ secrets.SIGNING_STAGING_ROOT }}
+
+      - name: Upload signed MSI artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-fastflowlm-windows-msi-${{ github.sha }}
+          path: signing/msi/flm-setup.msi
+          if-no-files-found: error
+
+      - name: Clean up
+        if: always()
+        run: rm -rf signing
+
+  # Signs the HRX package's DLLs and flm.exe, as sign-windows does the XRT
+  # one's. HRX has no MSI.
+  sign-windows-hrx:
+    needs: build-and-test
+    if: ${{ !cancelled() && (github.ref_type == 'tag' || github.ref == 'refs/heads/main') && needs.build-and-test.outputs.hrx-passed == 'true' }}
+    runs-on: [self-hosted, sign]
+    environment: signing
+    timeout-minutes: 120
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout signing actions
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions
+            .github/script
+
+      - name: Download Windows HRX portable artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: HRX-fastflowlm-windows-${{ github.sha }}
+          path: signing/windows-hrx
+
+      - name: Sign DLLs and flm.exe
+        uses: ./.github/actions/sign-dlls
+        with:
+          directory: signing/windows-hrx
+          token: ${{ secrets.SIGNING_TOKEN }}
+          api-url: ${{ secrets.SIGNING_API_URL }}
+          repository: ${{ secrets.SIGNING_REPOSITORY }}
+          staging-root: ${{ secrets.SIGNING_STAGING_ROOT }}
+
+      - name: Upload signed Windows HRX portable artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-HRX-fastflowlm-windows-${{ github.sha }}
+          path: signing/windows-hrx/
+          if-no-files-found: error
+
+      - name: Clean up
+        if: always()
+        run: rm -rf signing
+
+  # Each publish job downloads only the artifacts it ships, by name, and runs
+  # only when that backend passed and its Windows files were signed: a failed
+  # HRX build, test or signing leaves the release without the HRX assets
+  # instead of holding back the default ones. A failed XRT signing holds back
+  # all the XRT assets, Linux ones included, rather than publish a release
+  # without its Windows files; fix it and re-run the failed jobs.
+  release:
+    needs: [build-and-test, sign-msi]
+    if: ${{ !cancelled() && github.ref_type == 'tag' && needs.build-and-test.outputs.xrt-passed == 'true' && needs.sign-msi.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
 
     steps:
-      - name: Download Windows portable artifact
+      # sign-windows signed it; sign-msi needs it, so it succeeded.
+      - name: Download signed Windows portable artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: fastflowlm-windows-${{ github.sha }}
+          name: signed-fastflowlm-windows-${{ github.sha }}
           path: windows-dist
 
-      - name: Download Windows MSI artifact
+      - name: Download signed Windows MSI artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: fastflowlm-windows-msi-${{ github.sha }}
+          name: signed-fastflowlm-windows-msi-${{ github.sha }}
           path: msi-dist
 
       - name: Download Linux portable artifact
@@ -98,17 +300,17 @@ jobs:
   # after the default one, whatever that one's outcome, so the two never race
   # to create the release.
   release-hrx:
-    needs: [build-and-test, release]
-    if: ${{ !cancelled() && github.ref_type == 'tag' && needs.build-and-test.outputs.hrx-passed == 'true' }}
+    needs: [build-and-test, release, sign-windows-hrx]
+    if: ${{ !cancelled() && github.ref_type == 'tag' && needs.build-and-test.outputs.hrx-passed == 'true' && needs.sign-windows-hrx.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
 
     steps:
-      - name: Download Windows HRX portable artifact
+      - name: Download signed Windows HRX portable artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: HRX-fastflowlm-windows-${{ github.sha }}
+          name: signed-HRX-fastflowlm-windows-${{ github.sha }}
           path: windows-dist
 
       - name: Download Linux HRX portable artifact

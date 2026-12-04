@@ -23,7 +23,7 @@ Every model has two layers:
 1. **The engine** — `class <model>_npu : public causal_lm`. This is the NPU kernel
    graph (PIMPL-hidden) and is shipped as a *prebuilt* shared library
    (`lib<model>_npu.so` / `<model>_npu.dll`). You normally do **not** write this; it
-   comes from the kernel/IRON project.
+   comes from the developer kit (`flm-dev-kit/FLM_DLL`).
 2. **The AutoModel wrapper** — `class <Model> : public AutoModel`. This is what you
    write. It owns the tokenizer, sampler, chat template and prompt cache, and
    drives the engine through `prefill()` / `forward()` / `checkpoint()` / `restore()`.
@@ -285,6 +285,7 @@ variant. The CLI tag is `<family>:<variant>` (e.g. `gemma4-12b:12b`).
               "tokenizer_config.json", "chat_template.jinja"],
     "vlm": false,
     "asr": false,
+    "tools": true,
     "default_context_length": 32768,
     "max_prefill_len": 4096,
     "details": {
@@ -307,6 +308,11 @@ Field notes:
 - `files` — the minimum set `flm pull` must fetch; a missing entry surfaces as a
   tokenizer or config load failure at first run.
 - `vlm` / `asr` — capability flags read by the runner to enable image / audio CLI paths.
+- `tools` — the model is shown the tools a request offers. This one field is what
+  `GET /v1/models` reports as the `tools` capability, and the `tool-calling` label must say the
+  same (a unit test compares them). Set it only when the frontend passes the tools to a chat
+  template that renders them. The `qwen2` frontend reads it to decide that; the other
+  frontends still decide in code, so keep the field equal to what they do.
 - `flm_min_version` — refuses to load on older FLM builds.
 - `footprint` — GiB of memory reported to the user for model-fits checks.
 
@@ -436,7 +442,7 @@ void register_builtin_backends(BackendRegistry& registry) {
 
 ```bash
 #!/usr/bin/bash
-export FLM_MODEL_PATH="/scratch/michyu"
+export FLM_MODEL_PATH="/path/to/models"
 cp /path/to/kernels/build/lib/libgemma4_12b_npu.so ../../lib/xrt
 # cp -r /path/to/xclbins/Gemma4-12B-IT-NPU2 ../../xclbins/
 ```

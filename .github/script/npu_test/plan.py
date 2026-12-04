@@ -9,6 +9,15 @@ Tiers:
 The chat suite covers language models family by family, so there is no
 separate sweep of every model on a pull request: one model per engine family
 exercises the engine, and the families a change touches run in full.
+
+A GPU backend run (--backend) tests that backend's models instead: one per
+family on the install and pr tiers (PR_GPU; some families only when the
+change touches them), and every one on the full tier.
+
+Every tier also tests the models the change requires (--required-models):
+for the NPU, the entries it adds or whose weights it republishes; for a GPU
+backend, the entries it adds, republishes or moves onto it; an entry it
+only edits counts its family as touched (--families) instead.
 """
 
 from __future__ import annotations
@@ -28,6 +37,9 @@ TIERS = ("install", "pr", "full")
 PR_CHAT = {
     "hunyuan": "hy-mt2-flash:1.8b",
     "hy-memory": None,        # 30B; runs when the change touches it
+    "inkling-2": None,        # 15 GB package; runs when the change touches it
+    # The inkling-2 engine with a draft package (needs the same 15 GB package); runs when the change touches it.
+    "inkling-2-dflash2": None,
     "nanbeige": "nanbeige4.1:3b",
     "qwen3vl": "qwen3vl-it:4b",
     "qwen3vl-flash": "qwen3vl-flash:4b",
@@ -39,9 +51,19 @@ PR_CHAT = {
     "qwen3.5": "qwen3.5:0.8b",
     "minicpm-v-4.7": "minicpm-v-4.7:1b",
     "minicpm-ocr": "minicpm-ocr:1.0",
-    "qwen3.6-moe": None,      # 35 GB
-    "qwen3.8-mtp": None,      # 27 GB, ~2 tok/s
-    "qwen3.8-dflash2": None,   # needs the 27 GB qwen3.8-mtp:27b package; runs when the change touches it
+    # Large, but on their own engines and among the most used: their six chat
+    # cases took 80-110 s per package in the nightly run of 2026-11-18, and
+    # the runners keep the weights, so they are tested on every change.
+    "qwen3.6-moe": "qwen3.6-moe:35b-a3b",
+    "qwen3.8-mtp": "qwen3.8-mtp:27b",
+    # The qwen3.8-mtp engine with a draft package (Qwen3_8DFlash2 derives from
+    # Qwen3_8MTP), which qwen3.8-mtp:27b already covers; up to 3 min on Windows.
+    "qwen3.8-dflash2": None,
+    # The qwen3.5 engine with a draft package (needs qwen3.5:4b as its base);
+    # runs when the change touches it.
+    "qwen3.5-dflash2": None,
+    "minicpm-v-4.7-moe": None,  # 22 GB, the only model of its engine; runs when the change touches it
+    "minicpm-v-4.7-bf16": None,  # 3 GB unquantized package, the only model of its engine; runs when the change touches it
     "lfm2": "lfm2:1.2b",
     "lfm3": "lfm3:1.7b",
     "lfm2.5-tk": "lfm2.5-tk:1.2b",
@@ -63,8 +85,35 @@ PR_CHAT = {
 NON_CHAT_FAMILIES = {"embed-gemma", "d3", "whisper-v3", "r2t2"}
 
 # Backends that run their models on the GPU rather than the NPU. Only a run
-# that asks for one (--backend) tests its models, and then all of them.
+# that asks for one (--backend) tests its models.
 GPU_BACKENDS = {"oga-hipep"}
+
+# One model per family for a GPU backend run on the install and pr tiers. A
+# family's models share its frontend and the backend, and the catalog gives
+# them the same features (vision, reasoning, tool calling), so the rest add
+# only other weights, which the full tier tests. A family missing from this
+# table (one added to the catalog later) gets its smallest model, so it is
+# never silently untested.
+PR_GPU = {
+    "qwen3.5": "qwen3.8-oga-hipep:27b",   # the newest Qwen; Qwen3.5 and 3.6 too
+    "gemma4e": "gemma4-it-oga-hipep:26b-a4b",
+    "qwen2": "qwen2.5-it-oga-hipep:14b",
+    "gemma3": "gemma3-oga-hipep:4b",
+    "gemma4-12b": "gemma4-it-oga-hipep:12b",
+    "gpt-oss": "gpt-oss-oga-hipep:120b",
+    "laguna": "laguna2.1-oga-hipep:33b-a3b",
+    "nemotron-h": "nemotron3.5-lightning-oga-hipep:30b-a3b",
+    "step3.5": "step3.5-flash-oga-hipep:196b-a11b",
+}
+
+# Families whose PR_GPU model the install and pr tiers test only when the
+# change touches the family (--families), so that every pull request tests
+# just the newest Qwen and Gemma: Qwen2.5 and Gemma 3, the generations before;
+# gemma4-12b, a second Gemma 4 family; gpt-oss, whose one model is 69 GB; and
+# laguna, nemotron-h and step3.5, on the TemplateChat frontend that only they
+# use (Step's one model is 60 GB).
+PR_GPU_WHEN_TOUCHED = {"qwen2", "gemma3", "gemma4-12b", "gpt-oss",
+                       "laguna", "nemotron-h", "step3.5"}
 
 # Suites with a fixed NPU model list that a GPU backend run gives its own chat
 # models instead: the OpenAI contract (tools, streaming, errors, usage) holds
@@ -75,7 +124,13 @@ BACKEND_SUITES = {"api", "shutdown"}
 # Models that reason even when asked not to. Their answer comes after the
 # reasoning, so they need a larger token budget before any content appears.
 ALWAYS_THINKS_FAMILIES = {"qwen3-tk", "lfm2.5-tk", "deepseek-r1", "deepseek-r1-0528",
-                          "nanbeige", "gpt-oss"}
+                          "nanbeige", "gpt-oss", "inkling-2", "inkling-2-dflash2",
+                          "step3.5"}
+
+# Of those, the ones whose reasoning outgrows the API tests' default budget
+# (run_all.py --reasoning-budget, 1024 tokens): Step 3.5 Flash reasons for
+# about 2,900 tokens before a JSON schema answer.
+REASONING_BUDGETS = {"step3.5": 4096}
 
 # Per-suite model lists for the tiers that do not derive from PR_CHAT.
 SUITE_MODELS = {
@@ -83,7 +138,7 @@ SUITE_MODELS = {
         "install": [],
         "pr": ["qwen3:0.6b", "gemma4-it:e2b"],
         "full": ["qwen3:0.6b", "qwen3:4b", "qwen3-it:4b", "gemma4-it:e2b", "qwen3.5:2b",
-                 "llama3.2:3b", "gpt-oss:20b", "lfm2.5-tk:1.2b"],
+                 "llama3.2:3b", "gpt-oss:20b", "lfm2.5-tk:1.2b", "qwen2.5-it:3b"],
     },
     "prefix_cache": {
         "install": [],
@@ -152,6 +207,10 @@ class Model:
         return self.family in ALWAYS_THINKS_FAMILIES
 
     @property
+    def reasoning_budget(self) -> int | None:
+        return REASONING_BUDGETS.get(self.family) if self.always_thinks else None
+
+    @property
     def translation(self) -> bool:
         # Not lfm2-trans: that is LFM2-2.6B-Transcript, a meeting summarizer.
         return "translation" in self.labels or self.id.startswith("translategemma")
@@ -195,7 +254,8 @@ def load_catalog(flm_bin: str,
 
 class Plan:
     def __init__(self, catalog: dict[str, Model], tier: str, families: list[str],
-                 only_models: list[str] | None = None, backend: str = ""):
+                 only_models: list[str] | None = None, backend: str = "",
+                 required: list[str] | None = None):
         if tier not in TIERS:
             raise ValueError(f"unknown tier {tier!r}")
         if backend and backend not in GPU_BACKENDS:
@@ -205,13 +265,22 @@ class Plan:
         self.families = set(families)
         self.only_models = only_models
         self.backend = backend  # empty: the NPU backends
-        # Models the run could not pull (Context.pull), which no suite tests.
+        # Models the change adds (changes.py new_models), or for a GPU backend
+        # run the entries with new weights (hipep_models): tested on every
+        # tier, even past --models, and downloaded whatever their size.
+        self.required = list(required or [])
+        # Models no suite tests: ones the run could not pull (Context.pull), or
+        # larger than the runner holds (--max-model-gb).
         self.unavailable: set[str] = set()
 
     def _serves(self, model_id: str) -> bool:
         """Whether the backend under test runs this model, and it is not unavailable."""
         if model_id in self.unavailable:
             return False
+        return self.backend_serves(model_id)
+
+    def backend_serves(self, model_id: str) -> bool:
+        """Whether the backend under test runs this catalog model."""
         backend = self.catalog[model_id].backend
         return backend == self.backend if self.backend else backend not in GPU_BACKENDS
 
@@ -220,27 +289,46 @@ class Plan:
         out = []
         for model_id in ids:
             if model_id in self.catalog and model_id not in out and self._serves(model_id):
-                if not self.only_models or model_id in self.only_models:
+                if (not self.only_models or model_id in self.only_models
+                        or model_id in self.required):
                     out.append(model_id)
         return out
 
     def _family(self, family: str) -> list[str]:
         return [m.id for m in self.catalog.values() if m.family == family]
 
+    def _added(self, predicate) -> list[str]:
+        """The models the change adds that predicate accepts."""
+        return [m for m in self.required if m in self.catalog and predicate(self.catalog[m])]
+
     def _touched(self, predicate) -> list[str]:
+        """Models of the families the change touches, and the models it adds."""
         return [m.id for m in self.catalog.values()
-                if m.family in self.families and predicate(m)]
+                if (m.family in self.families or m.id in self.required) and predicate(m)]
 
     def chat(self) -> list[str]:
         # --models names exactly what to test, whatever the tier would pick.
         if self.only_models:
-            return [m for m in self.only_models if m in self.catalog and self._serves(m)
+            return [m for m in dict.fromkeys(self.only_models + self.required)
+                    if m in self.catalog and self._serves(m)
                     and self.catalog[m].family not in NON_CHAT_FAMILIES]
         if self.backend:
-            return self._known(m.id for m in self.catalog.values()
-                               if m.family not in NON_CHAT_FAMILIES)
+            models = [m for m in self.catalog.values()
+                      if m.backend == self.backend and m.family not in NON_CHAT_FAMILIES]
+            if self.tier == "full":
+                return self._known(m.id for m in models)
+            picked = []
+            for family in sorted({m.family for m in models}):
+                if family in PR_GPU_WHEN_TOUCHED and family not in self.families:
+                    continue
+                members = [m for m in models if m.family == family]
+                smallest = min(members, key=lambda m: (m.size, m.id))
+                # The table's model, unless it left the family or the catalog.
+                pick = PR_GPU.get(family)
+                picked.append(pick if pick in {m.id for m in members} else smallest.id)
+            return self._known(picked + self.required)
         if self.tier == "install":
-            return self._known(INSTALL_CHAT)
+            return self._known(INSTALL_CHAT + self._added(lambda m: m.family not in NON_CHAT_FAMILIES))
         chat_models = [m for m in self.catalog.values() if m.family not in NON_CHAT_FAMILIES]
         if self.tier == "full":
             return self._known(m.id for m in chat_models)
@@ -271,7 +359,14 @@ class Plan:
                 "whisper": self._family("whisper-v3"),
             }[name]
         extra = []
-        if self.tier == "pr":
+        if self.tier == "install":
+            extra = {
+                "asr_chat": self._added(lambda m: m.asr and m.family != "whisper-v3"),
+                "decision": self._added(lambda m: m.family == "d3"),
+                "embedding": self._added(lambda m: m.family == "embed-gemma"),
+                "whisper": self._added(lambda m: m.family == "whisper-v3"),
+            }.get(name, [])
+        elif self.tier == "pr":
             extra = {
                 "asr_chat": self._touched(lambda m: m.asr and m.family != "whisper-v3"),
                 "decision": self._touched(lambda m: m.family == "d3"),

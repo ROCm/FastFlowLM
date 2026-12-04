@@ -655,6 +655,11 @@ struct Location {
     size_t pos;
 };
 
+class TemplateException : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 class Expression {
 protected:
     virtual Value do_evaluate(const std::shared_ptr<Context> & context) const = 0;
@@ -669,6 +674,8 @@ public:
     Value evaluate(const std::shared_ptr<Context> & context) const {
         try {
             return do_evaluate(context);
+        } catch (const TemplateException &) {
+            throw;
         } catch (const std::exception & e) {
             std::ostringstream out;
             out << e.what();
@@ -879,6 +886,8 @@ public:
             err << e.what();
             if (location_.source) err << error_location_suffix(*location_.source, location_.pos);
             throw LoopControlException(err.str(), e.control_type);
+        } catch (const TemplateException &) {
+            throw;
         } catch (const std::exception & e) {
             std::ostringstream err;
             err << e.what();
@@ -2217,7 +2226,10 @@ private:
 
       auto value = parseValue();
 
-      while (it != end && consumeSpaces() && peekSymbols({ "[", "." })) {
+      // Upstream minja parses a call only after the [ and . postfixes, so the result of a
+      // call could not be indexed or called on, and Step-3.5-Flash's chat template, which
+      // writes render_content(message.content).startswith(...), failed to parse.
+      while (it != end && consumeSpaces() && peekSymbols({ "[", ".", "(" })) {
         if (!consumeToken("[").empty()) {
           std::shared_ptr<Expression> index;
           auto slice_loc = get_location();
@@ -2262,14 +2274,12 @@ private:
               auto key = std::make_shared<LiteralExpr>(identifier->location, Value(identifier->get_name()));
               value = std::make_shared<SubscriptExpr>(identifier->location, std::move(value), std::move(key));
             }
+        } else {
+          auto location = get_location();
+          auto callParams = parseCallArgs();
+          value = std::make_shared<CallExpr>(location, std::move(value), std::move(callParams));
         }
         consumeSpaces();
-      }
-
-      if (peekSymbols({ "(" })) {
-        auto location = get_location();
-        auto callParams = parseCallArgs();
-        value = std::make_shared<CallExpr>(location, std::move(value), std::move(callParams));
       }
       return value;
     }
@@ -2748,10 +2758,44 @@ inline std::shared_ptr<Context> Context::builtins() {
   auto globals = Value::object();
 
   globals.set("raise_exception", simple_function("raise_exception", { "message" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
-    throw std::runtime_error(args.at("message").get<std::string>());
+    throw TemplateException(args.at("message").get<std::string>());
   }));
-  globals.set("tojson", simple_function("tojson", { "value", "indent" }, [](const std::shared_ptr<Context> &, Value & args) {
-    return Value(args.at("value").dump(args.get<int64_t>("indent", -1), /* to_json= */ true));
+  // Upstream minja takes no ensure_ascii and throws on an argument it does not
+  // know, so `x | tojson(ensure_ascii=False)` failed the whole render.
+  // Step-3.5-Flash's chat template writes it for every tool it lists, and
+  // Laguna-2.1's for every non-string tool call argument. dump() keeps non-ASCII
+  // text as it is, which is ensure_ascii=False; ensure_ascii=True escapes it as
+  // json.dumps does, \uXXXX with surrogate pairs past U+FFFF.
+  globals.set("tojson", simple_function("tojson", { "value", "indent", "ensure_ascii" }, [](const std::shared_ptr<Context> &, Value & args) {
+    auto text = args.at("value").dump(args.get<int64_t>("indent", -1), /* to_json= */ true);
+    if (!args.get<bool>("ensure_ascii", false)) {
+      return Value(text);
+    }
+    static const char hex[] = "0123456789abcdef";
+    std::string out;
+    auto escape = [&](uint32_t unit) {
+      out += "\\u";
+      for (int shift = 12; shift >= 0; shift -= 4) out += hex[(unit >> shift) & 0xF];
+    };
+    for (size_t i = 0; i < text.size();) {
+      const auto lead = static_cast<unsigned char>(text[i]);
+      if (lead < 0x80) {
+        out += text[i++];
+        continue;
+      }
+      const size_t len = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : 2;
+      uint32_t code = lead & (0x7F >> len);
+      for (size_t k = 1; k < len && i + k < text.size(); ++k) code = (code << 6) | (static_cast<unsigned char>(text[i + k]) & 0x3F);
+      i += len;
+      if (code >= 0x10000) {
+        code -= 0x10000;
+        escape(0xD800 + (code >> 10));
+        escape(0xDC00 + (code & 0x3FF));
+      } else {
+        escape(code);
+      }
+    }
+    return Value(out);
   }));
   globals.set("items", simple_function("items", { "object" }, [](const std::shared_ptr<Context> &, Value & args) {
     auto items = Value::array();

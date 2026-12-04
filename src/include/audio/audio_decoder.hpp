@@ -25,4 +25,8 @@ struct DecodedAudio {
 /// (.m4a/.mp4/ADTS), fails with a descriptive message in \p error.
 bool decode_audio_file(const uint8_t* data, size_t size, DecodedAudio& out, std::string& error);
 
+/// Check whether the decoder can produce playable samples, without retaining an entire PCM buffer.
+/// Uses the same format/layout checks as decode_audio_file and stops once there is audio to play.
+bool probe_audio_file(const uint8_t* data, size_t size, std::string& error);
+
 } // namespace audio

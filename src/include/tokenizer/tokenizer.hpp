@@ -60,6 +60,7 @@ public:
     /// \param tokens the tokens
     /// \return the decoded text
     std::string decode(const std::vector<int>& tokens);
+    size_t vocab_size() const { return tokenizer->GetVocabSize(); }
 
     /// \brief Run time decoder
     /// \param answer_token the answer token
@@ -73,6 +74,10 @@ public:
     ///        Added tokens (<|im_start|>, <think>, ...) count their literal text. Throws for vocabularies
     ///        that are not byte-level, and for ids outside the vocabulary.
     size_t token_byte_length(int id);
+
+    /// \brief The id of a token text (vocabulary or added token), or -1 if the tokenizer has no such token.
+    /// \note  Inline so the test binaries that stub the other methods still link.
+    int token_to_id(const std::string& token) { return tokenizer ? tokenizer->TokenToId(token) : -1; }
 
 private:
     std::once_flag byte_len_once_;

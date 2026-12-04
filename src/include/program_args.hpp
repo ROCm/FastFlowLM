@@ -7,6 +7,9 @@
 /// \note This is to avoid keep add arguments to runner and serve
 #pragma once
 
+#include <algorithm>
+#include <cctype>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -23,9 +26,15 @@ struct program_args_t {
     std::string decision = ""; // --decision <tag>: serve a decision model (POST /v1/systemone)
     bool json_output = false;
     int ctx_length = -1; // let model decide
-    std::string backend = ""; // let the catalog decide; see AutoModel/model_backend.hpp
+     std::string backend = ""; // let the catalog decide; see AutoModel/model_backend.hpp
+     int kv_cache_bits = 0; // core backend: 8 or 16; 0 leaves it to FLM_KV_CACHE_BITS, else 16
     std::vector<std::string> model_extensions; // explicit manifests, in load order
+    std::string model_dir; // --model-dir: run the model package in this folder instead of a catalog model
+    std::string family;    // --family: details.family of that package (which frontend runs it)
+    std::optional<bool> think_override; // --think on|off (or true/false, 1/0) with --model-dir; unset reads the chat template
+    std::optional<bool> tools_override; // --tools on|off (or true/false, 1/0) with --model-dir; unset reads the chat template
     int prefill_chunk_len = -1; // let model decide
+    std::string xclbin_folder; // --xclbin-folder: with an NPU --model-dir, the shipped model whose kernels it runs on
     int prefix_cache_mb = -1;   // host memory (MiB) for saved prompt snapshots; -1 = the model's default
     int prefix_slots = -1;      // how many prompt snapshots to keep; -1 = the model's default, 0 = off
     int max_raw_frames = 128;   // serve: most raw RGB8 frames (image_raw) one request may carry
@@ -45,6 +54,7 @@ struct program_args_t {
 
     // for pull command
     bool force_redownload = false;
+    bool dry_run = false;
     
     // for download related command
     bool modelscope = false;
@@ -53,6 +63,11 @@ struct program_args_t {
     std::string host = "127.0.0.1";
     size_t max_socket_connections = 10;
     size_t max_npu_queue = 10;
+    int max_loaded_models = 1;  // serve: at most one chat engine per device
+    int idle_timeout = 5;
+    int read_timeout = 30;
+    int write_timeout = 30;
+    int max_requests_per_connection = 100;
     int port = -1; // default port
     bool cors = true;  // same default as the --cors option
     // --cors-origins: origins allowed besides the local ones (comma-separated; "*" = any)
@@ -61,3 +76,14 @@ struct program_args_t {
     
     program_args_t() {}
 };
+
+// Parse the value of an on/off switch such as --think or --tools (case-insensitive).
+// Accepts on/off, true/false and 1/0. Anything else, including an empty string, is refused.
+// An omitted flag never reaches here: the caller treats that empty string as unset.
+inline bool parse_on_off(std::string value, std::optional<bool>& out) {
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (value == "on" || value == "true" || value == "1") { out = true; return true; }
+    if (value == "off" || value == "false" || value == "0") { out = false; return true; }
+    return false;
+}

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <deque>
 #include <fstream>
 #include <functional>
 #include <iterator>
@@ -554,20 +555,28 @@ const char* BOUNDED_NUMBER_RULES =
     "integer ::= \"-\"? (\"0\" | [1-9] [0-9]{0,15})\n"
     "number ::= integer (\".\" [0-9]{1,15})? ([eE] [+-]? [0-9]{1,3})?\n";
 
-/// \brief Rules for Gemma4 string text of a bounded length, named gstr_<low>_<high>
-/// \note Gemma4 writes strings raw between <|"|> marks, so the text may hold no "<|".
-///       A step takes one character other than "<", or "<" with the character after
-///       it (neither "<" nor "|"), and counts what it took: the length comes out exact,
-///       which a {low,high} repetition over the two-character step would not give.
-class gemma4_bounded_strings {
+/// \brief Rules for raw string text of a bounded length, named <prefix><low>_<high>
+/// \note Gemma4 and GLM write strings raw up to a mark that starts with "<" (<|"|>,
+///       </arg_value>), so the text may not hold "<" followed by the mark's next
+///       character. A step takes one character other than "<", or "<" with the
+///       character after it (one the dialect allows there), and counts what it took:
+///       the length comes out exact, which a {low,high} repetition over the
+///       two-character step would not give.
+class bounded_raw_strings {
 public:
-    /// \brief EBNF for a string of low..high characters (high -1: no upper bound)
-    std::string value(int64_t low, int64_t high) {
+    /// \param prefix starts the rule names
+    /// \param after_lt EBNF class of the character after a "<" that a step takes
+    /// \param unbounded EBNF for text of any length
+    bounded_raw_strings(std::string prefix, std::string after_lt, std::string unbounded)
+        : prefix_(std::move(prefix)), after_lt_(std::move(after_lt)), unbounded_(std::move(unbounded)) {}
+
+    /// \brief The rule for text of low..high characters (high -1: no upper bound)
+    std::string rule(int64_t low, int64_t high) {
         wanted_.insert({low, high});
-        return "(\"<|\\\"|>\" " + name(low, high) + " \"<|\\\"|>\")";
+        return name(low, high);
     }
 
-    /// \brief The rules every value() so far refers to
+    /// \brief The rules every rule() so far refers to
     std::string rules() const {
         std::ostringstream g;
         std::set<std::pair<int64_t, int64_t>> done;
@@ -579,7 +588,7 @@ public:
                 continue;
             }
             if (low == 0 && high < 0) {
-                g << name(low, high) << " ::= ([^<] | \"<\" [^|])*\n";
+                g << name(low, high) << " ::= " << unbounded_ << "\n";
                 continue;
             }
             std::string steps;
@@ -589,8 +598,8 @@ public:
                 }
                 const std::pair<int64_t, int64_t> next = {std::max<int64_t>(low - width, 0),
                                                           high < 0 ? -1 : high - width};
-                steps += std::string(steps.empty() ? "" : " | ") + (width == 1 ? "[^<]" : "\"<\" [^<|]") + " " +
-                         name(next.first, next.second);
+                steps += std::string(steps.empty() ? "" : " | ") + (width == 1 ? "[^<]" : "\"<\" " + after_lt_) +
+                         " " + name(next.first, next.second);
                 todo.push_back(next);
             }
             if (steps.empty()) {
@@ -605,18 +614,22 @@ public:
     }
 
 private:
-    static std::string name(int64_t low, int64_t high) {
-        return "gstr_" + std::to_string(low) + "_" + (high < 0 ? std::string("x") : std::to_string(high));
+    std::string name(int64_t low, int64_t high) const {
+        return prefix_ + std::to_string(low) + "_" + (high < 0 ? std::string("x") : std::to_string(high));
     }
 
+    std::string prefix_, after_lt_, unbounded_;
     std::set<std::pair<int64_t, int64_t>> wanted_;
 };
 
 /// \brief Gemma4 call arguments: {key:<|"|>text<|"|>,n:5,flag:true,list:[...]}
 std::string gemma4_arguments_grammar(const json& schema) {
-    gemma4_bounded_strings strings;
+    // a string's text may hold no "<|"
+    bounded_raw_strings strings("gstr_", "[^<|]", "([^<] | \"<\" [^|])*");
     const value_syntax syntax{[](const std::string& s) { return ebnf_literal("<|\"|>" + s + "<|\"|>"); }, "\",\"",
-                              [&strings](int64_t low, int64_t high) { return strings.value(low, high); }};
+                              [&strings](int64_t low, int64_t high) {
+                                  return "(\"<|\\\"|>\" " + strings.rule(low, high) + " \"<|\\\"|>\")";
+                              }};
     std::ostringstream g;
     g << "root ::= \"{\" args \"}\"\n"
       << argument_list_rules(schema, "", "\":\"", "\",\"", syntax, true)
@@ -665,7 +678,119 @@ std::string python_calls_grammar(const std::vector<tool_def>& tools, bool parall
     return g.str();
 }
 
+// ---------------------------------------------------------------- glm xml arguments
+
+/// \brief Whether GLM writes a value of this schema raw: it may be a string, or anything
+/// \param root the parameters schema, which a "#/$defs/..." reference points into
+bool glm_raw_value(const json& property, const json& root, int depth = 0) {
+    if (!property.is_object() || depth > 8) {
+        return true;
+    }
+    if (property.contains("$ref")) {
+        const std::string ref = property["$ref"].is_string() ? property["$ref"].get<std::string>() : "";
+        for (const std::string defs : {"$defs", "definitions"}) {
+            const std::string prefix = "#/" + defs + "/";
+            if (ref.compare(0, prefix.size(), prefix) == 0 && root.contains(defs) && root[defs].is_object() &&
+                root[defs].contains(ref.substr(prefix.size()))) {
+                return glm_raw_value(root[defs][ref.substr(prefix.size())], root, depth + 1);
+            }
+        }
+        return false;
+    }
+    if (property.contains("const")) {
+        return property["const"].is_string();
+    }
+    if (property.contains("enum") && property["enum"].is_array()) {
+        return std::any_of(property["enum"].begin(), property["enum"].end(), [](const json& v) { return v.is_string(); });
+    }
+    if (property.contains("type")) {
+        return is_string_schema(property);
+    }
+    for (const char* key : {"anyOf", "oneOf"}) {
+        if (property.contains(key) && property[key].is_array()) {
+            return std::any_of(property[key].begin(), property[key].end(),
+                               [&](const json& option) { return glm_raw_value(option, root, depth + 1); });
+        }
+    }
+    return !property.contains("allOf") && !property.contains("properties") && !property.contains("items");
+}
+
+/// \brief A raw GLM string of low..high characters (high -1: no upper bound)
+/// \note The parser ends a value at its first "</arg_value>", so a "<" in the text is
+///       followed by neither "/" nor "<" (whose step would let a "</" through).
+json glm_bounded_string(int64_t low, int64_t high) {
+    bounded_raw_strings strings("s", "[^</]", "([^<] | \"<\" [^</])*");
+    const std::string root = "root ::= " + strings.rule(low, high) + "\n";
+    return grammar_content(root + strings.rules());
+}
+
+/// \brief The arguments of a GLM call: <arg_key>k</arg_key><arg_value>v</arg_value> for each
+/// \note Laguna's template writes a string raw and anything else as JSON, with nothing
+///       between the parts. The parser ends a value at its first "</arg_value>" and the
+///       call at its first "</tool_call>", so a raw value holds neither. As in the
+///       other dialects, declared properties come in their order, each optional one
+///       free to be left out, and a string keeps its minLength/maxLength; a schema
+///       without declared properties takes any keys.
+/// \param schema the parameters schema, normalized for xgrammar
+/// \param sent the schema as the request sent it, where a string still has its bounds
+json glm_arguments(const json& schema, const json& sent) {
+    static const std::vector<std::string> RAW_EXCLUDES = {"</tool_call>"};
+    const bool declared = schema.is_object() && schema.contains("properties") && schema["properties"].is_object() &&
+                          !schema["properties"].empty() && schema.value("additionalProperties", false) == false;
+    const json none;
+    const json& sent_properties =
+        sent.is_object() && sent.contains("properties") && sent["properties"].is_object() ? sent["properties"] : none;
+    if (!declared) {
+        return {{"type", "star"},
+                {"content", sequence({tag("<arg_key>", any_text(RAW_EXCLUDES), "</arg_key>"),
+                                      tag("<arg_value>", any_text(RAW_EXCLUDES), "</arg_value>")})}};
+    }
+    std::set<std::string> required;
+    for (const auto& name : schema.value("required", json::array())) {
+        if (name.is_string()) required.insert(name.get<std::string>());
+    }
+    std::vector<json> pairs;
+    for (const auto& [name, property] : schema["properties"].items()) {
+        json value;
+        const bool string_enum = property.is_object() && property.contains("enum") && property["enum"].is_array() &&
+                                 !property["enum"].empty() &&
+                                 std::all_of(property["enum"].begin(), property["enum"].end(),
+                                             [](const json& v) { return v.is_string(); });
+        if (string_enum) {
+            std::vector<json> options;
+            for (const auto& option : property["enum"]) options.push_back(const_string(option.get<std::string>()));
+            value = {{"type", "or"}, {"elements", std::move(options)}};
+        } else if (glm_raw_value(property, schema)) {
+            std::optional<std::pair<int64_t, int64_t>> bounds;
+            if (sent_properties.contains(name) && sent_properties[name].is_object()) {
+                bounds = string_length_bounds(sent_properties[name]);
+            }
+            value = bounds ? glm_bounded_string(bounds->first, bounds->second) : any_text(RAW_EXCLUDES);
+        } else {
+            // a $ref in the property points into the schema it came from
+            json sub = property;
+            for (const char* defs : {"$defs", "definitions"}) {
+                if (schema.contains(defs) && !sub.contains(defs)) sub[defs] = schema[defs];
+            }
+            value = schema_content(sub);
+        }
+        json pair = tag("<arg_key>" + name + "</arg_key><arg_value>", std::move(value), "</arg_value>");
+        pairs.push_back(required.count(name) ? std::move(pair) : optional_format(std::move(pair)));
+    }
+    return sequence(std::move(pairs));
+}
+
 // ---------------------------------------------------------------- per format tool tags
+
+/// \brief Where the request's grammar dictates the text, see decode_constraint::penalty_free()
+struct penalty_spans {
+    bool whole = false;                // everything outside reasoning: a forced call, a response_format body
+    std::vector<std::string> begins;   // otherwise a span opens once one of these is written ...
+    std::vector<std::string> ends;     // ... and closes once one of these is
+    std::string reasoning_start;       // reasoning is never a span, whatever it quotes
+    std::string reasoning_end;
+};
+
 
 struct tool_syntax {
     std::string trigger;
@@ -704,9 +829,15 @@ tool_syntax tool_tags(const chat_format_spec& spec, const std::vector<tool_def>&
                 syntax.tags.push_back(tag("<|tool_call>call:" + tool.name,
                                           grammar_content(gemma4_arguments_grammar(tool.declared)), "<tool_call|>"));
                 break;
+            case chat_format_kind::GLM_XML:
+                syntax.trigger = "<tool_call>";
+                syntax.tags.push_back(
+                    tag("<tool_call>" + tool.name, glm_arguments(tool.parameters, tool.declared), "</tool_call>"));
+                break;
             case chat_format_kind::LFM2_PYTHONIC:
             case chat_format_kind::CONTENT_ONLY:
             case chat_format_kind::HARMONY:
+            case chat_format_kind::INKLING:
                 break;
         }
     }
@@ -739,7 +870,7 @@ bool has_response_format(const chat_constraint_request& request) {
     return request.json_object || !request.json_schema.is_null();
 }
 
-json harmony_format(const chat_constraint_request& request, const std::vector<tool_def>& tools) {
+json harmony_format(const chat_constraint_request& request, const std::vector<tool_def>& tools, penalty_spans* spans) {
     // xgrammar's harmony style
     const std::string CALL_END = "<|call|>";
     const json FINAL_END = json::array({"<|end|>", "<|return|>"});
@@ -758,12 +889,20 @@ json harmony_format(const chat_constraint_request& request, const std::vector<to
             call_tags.push_back(tag(" to=functions." + tool.name + "<|channel|>commentary <|constrain|>json<|message|>", content, CALL_END));
             call_tags.push_back(tag(" to=functions." + tool.name + "<|channel|>commentary json<|message|>", content, CALL_END));
         }
+        if (spans) {
+            spans->begins.push_back("to=functions.");
+            spans->ends.push_back(CALL_END);
+        }
     }
     std::vector<json> message_tags;
     message_tags.push_back(tag("<|channel|>analysis<|message|>", any_text(), FINAL_END));
     if (request.tool_choice == chat_tool_choice::AUTO || request.tool_choice == chat_tool_choice::NONE) {
         json final_content = has_response_format(request) ? schema_content(response_schema(request)) : any_text();
         message_tags.push_back(tag("<|channel|>final<|message|>", final_content, FINAL_END));
+        if (spans && has_response_format(request)) {
+            spans->begins.push_back("<|channel|>final<|message|>");
+            for (const auto& end : FINAL_END) spans->ends.push_back(end.get<std::string>());
+        }
     }
 
     if (call_tags.empty()) {
@@ -789,6 +928,67 @@ json harmony_format(const chat_constraint_request& request, const std::vector<to
     return {{"type", "or"}, {"elements", options}};
 }
 
+json inkling_format(const chat_constraint_request& request, const std::vector<tool_def>& tools, penalty_spans* spans) {
+    // typed messages, each opened by <|message_model|>: the model opens the first one
+    // itself, the prompt ends with the user's <|end_message|>
+    const std::string MESSAGE = "<|message_model|>";
+    const std::string END = "<|end_message|>";
+
+    std::vector<json> call_tags;
+    const bool want_tools = request.tool_choice == chat_tool_choice::REQUIRED ||
+                            request.tool_choice == chat_tool_choice::FUNCTION ||
+                            (request.tool_choice == chat_tool_choice::AUTO && !has_response_format(request));
+    if (want_tools) {
+        for (const auto& tool : tools) {
+            // as the template writes a call: the header names it, the JSON again
+            call_tags.push_back(tag(tool.name + "<|content_invoke_tool_json|>{\"name\":" + json(tool.name).dump() + ",\"args\":",
+                                    schema_content(tool.parameters), "}" + END));
+        }
+        if (spans) {
+            spans->begins.push_back("<|content_invoke_tool_json|>");
+            spans->ends.push_back(END);
+        }
+    }
+    // every turn opens with reasoning, at any effort
+    std::vector<json> message_tags;
+    message_tags.push_back(tag("<|content_thinking|>", any_text(), END));
+    if (request.tool_choice == chat_tool_choice::AUTO || request.tool_choice == chat_tool_choice::NONE) {
+        json text = has_response_format(request) ? schema_content(response_schema(request)) : any_text();
+        message_tags.push_back(tag("<|content_text|>", text, END));
+        if (spans && has_response_format(request)) {
+            spans->begins.push_back("<|content_text|>");
+            spans->ends.push_back(END);
+        }
+    }
+
+    json format;
+    if (call_tags.empty()) {
+        format = {{"type", "tags_with_separator"}, {"tags", message_tags}, {"separator", MESSAGE}, {"at_least_one", true}};
+        return sequence({const_string(MESSAGE), format});
+    }
+    const bool must_call = request.tool_choice != chat_tool_choice::AUTO;
+    if (request.parallel_tool_calls && !must_call) {
+        std::vector<json> all = call_tags;
+        all.insert(all.end(), message_tags.begin(), message_tags.end());
+        format = {{"type", "tags_with_separator"}, {"tags", all}, {"separator", MESSAGE}, {"at_least_one", true}};
+        return sequence({const_string(MESSAGE), format});
+    }
+    // reasoning/answer messages, then the call(s), which end the turn. A forced call
+    // gets one thinking message: the model, kept from answering in text, would
+    // otherwise open thinking message after thinking message until the length limit
+    const bool one_call = !request.parallel_tool_calls || request.tool_choice == chat_tool_choice::FUNCTION;
+    json calls = {{"type", "tags_with_separator"}, {"tags", call_tags}, {"separator", MESSAGE},
+                  {"at_least_one", true}, {"stop_after_first", one_call}};
+    json messages = {{"type", "tags_with_separator"}, {"tags", message_tags}, {"separator", MESSAGE},
+                     {"at_least_one", true}, {"stop_after_first", must_call}};
+    json messages_then_calls = sequence({messages, const_string(MESSAGE), calls});
+    std::vector<json> options = {calls, messages_then_calls};
+    if (!must_call) {
+        options.insert(options.begin(), messages);
+    }
+    return sequence({const_string(MESSAGE), json{{"type", "or"}, {"elements", options}}});
+}
+
 /// \brief Stop tokens the grammar matches as text
 /// \note xgrammar never lets a stop token stand for text, so these stay out of the
 ///       stop list although the model's eos list has them (gpt-oss ends a call with <|call|>)
@@ -805,18 +1005,101 @@ std::string prefill_skip(const chat_format_spec& spec) {
     return spec.kind == chat_format_kind::HARMONY ? "assistant" : "";
 }
 
+// ---------------------------------------------------------------- penalty-free spans
+
+/// \brief Follows the generated text through penalty_spans
+class penalty_span_tracker {
+public:
+    /// \brief Everything feed() changes, so a rollback can restore it
+    struct state {
+        std::string tail;      // the text a marker may still be completing
+        bool reasoning = false;
+        bool open = false;
+        bool fresh = true;     // nothing but whitespace yet
+    };
+
+    explicit penalty_span_tracker(penalty_spans spans) : spans_(std::move(spans)) {
+        for (const auto* list : {&spans_.begins, &spans_.ends}) {
+            for (const auto& m : *list) longest_ = std::max(longest_, m.size());
+        }
+        longest_ = std::max({longest_, spans_.reasoning_start.size(), spans_.reasoning_end.size()});
+    }
+
+    bool inside() const {
+        return !state_.reasoning && (spans_.whole || state_.open);
+    }
+
+    const state& get() const { return state_; }
+    void set(state s) { state_ = std::move(s); }
+
+    void feed(const std::string& text) {
+        state& st = state_;
+        st.tail += text;
+        // a marker is only looked for in the state it changes, and the text up to it is
+        // dropped once it matches, so no marker is matched twice
+        for (;;) {
+            size_t best_end = std::string::npos;
+            int what = 0;  // 1 reasoning opens, 2 reasoning closes, 3 span opens, 4 span closes
+            auto look = [&](const std::string& marker, int kind) {
+                if (marker.empty()) return;
+                const size_t at = st.tail.find(marker);
+                if (at != std::string::npos && at + marker.size() < best_end) {
+                    best_end = at + marker.size();
+                    what = kind;
+                }
+            };
+            if (st.reasoning) {
+                look(spans_.reasoning_end, 2);
+            } else if (st.open) {
+                for (const auto& m : spans_.ends) look(m, 4);
+            } else {
+                // a whole-output span only follows reasoning, it never opens it
+                if (!spans_.whole || st.fresh) look(spans_.reasoning_start, 1);
+                if (!spans_.whole) {
+                    for (const auto& m : spans_.begins) look(m, 3);
+                }
+            }
+            if (what == 0) break;
+            st.reasoning = what == 1;
+            st.open = what == 3;
+            st.fresh = false;
+            st.tail.erase(0, best_end);
+        }
+        if (spans_.whole && st.fresh && !st.reasoning) {
+            // the body has begun once the text is more than the start of a reasoning block
+            const size_t first = st.tail.find_first_not_of(" \t\r\n");
+            if (first != std::string::npos &&
+                spans_.reasoning_start.compare(0, st.tail.size() - first, st.tail, first) != 0) {
+                st.fresh = false;
+            }
+        }
+        const size_t keep = longest_ > 0 ? longest_ - 1 : 0;
+        if (st.tail.size() > keep) {
+            st.tail.erase(0, st.tail.size() - keep);
+        }
+    }
+
+private:
+    penalty_spans spans_;
+    size_t longest_ = 0;
+    state state_;
+};
+
 // ---------------------------------------------------------------- the constraint
 
 class xgrammar_constraint : public decode_constraint {
 public:
     /// \param with_reasoning when the grammar leaves reasoning out, the same grammar with
     ///        it: a model made to open a reasoning block switches to this one
+    /// \param spans where the grammar dictates the text, for penalty_free()
     xgrammar_constraint(const xgrammar::CompiledGrammar& grammar, std::optional<xgrammar::CompiledGrammar> with_reasoning,
-                        std::string prefill_skip, size_t vocab_size)
+                        std::string prefill_skip, size_t vocab_size, penalty_spans spans)
         : matcher_(grammar, std::nullopt, false, MAX_ROLLBACK),
           with_reasoning_(std::move(with_reasoning)),
           skip_(std::move(prefill_skip)),
-          words_((vocab_size + 31) / 32) {}
+          words_((vocab_size + 31) / 32),
+          tokenizer_(grammar.GetTokenizerInfo()),
+          spans_(std::move(spans)) {}
 
     void start(const std::string& prefill) override {
         std::string text = prefill;
@@ -824,6 +1107,7 @@ public:
             text = text.substr(skip_.size());
         }
         prefill_ = text;
+        spans_.feed(text);
         if (text.empty() || matcher_.AcceptString(text)) {
             return;
         }
@@ -859,7 +1143,7 @@ public:
             give_up("the grammar rejected token " + std::to_string(token));
             return;
         }
-        history_.push_back(token);
+        accepted(token);
     }
 
     void accept_forced(int token) override {
@@ -867,7 +1151,7 @@ public:
             return;
         }
         if (matcher_.AcceptToken(token)) {
-            history_.push_back(token);
+            accepted(token);
             return;
         }
         // the model is made to reason although the request turned thinking off
@@ -875,14 +1159,23 @@ public:
             give_up("the grammar rejected forced token " + std::to_string(token));
             return;
         }
-        history_.push_back(token);
+        accepted(token);
     }
 
     void rollback(int n) override {
         if (!failed_) {
             matcher_.Rollback(n);
             history_.resize(history_.size() > static_cast<size_t>(n) ? history_.size() - n : 0);
+            for (; n > 0 && !span_undo_.empty(); n--) {
+                spans_.set(std::move(span_undo_.back()));
+                span_undo_.pop_back();
+            }
         }
+    }
+    bool failed() const override { return failed_; }
+
+    bool penalty_free() const override {
+        return !failed_ && spans_.inside();
     }
 
 private:
@@ -906,6 +1199,18 @@ private:
         return ok;
     }
 
+    void accepted(int token) {
+        history_.push_back(token);
+        span_undo_.push_back(spans_.get());
+        if (span_undo_.size() > static_cast<size_t>(MAX_ROLLBACK)) {
+            span_undo_.pop_front();
+        }
+        const auto& decoded = tokenizer_.GetDecodedVocab();
+        if (token >= 0 && static_cast<size_t>(token) < decoded.size()) {
+            spans_.feed(decoded[token]);
+        }
+    }
+
     void give_up(const std::string& why) {
         // a desynchronised grammar would only produce garbage; let the model finish free
         header_print("WARNING", "Constrained decoding disabled for this request: " << why);
@@ -919,6 +1224,9 @@ private:
     std::vector<int> history_;  // accepted tokens, to replay into with_reasoning_
     size_t words_;
     bool failed_ = false;
+    xgrammar::TokenizerInfo tokenizer_;  // its decoded vocabulary is the text the spans follow
+    penalty_span_tracker spans_;
+    std::deque<penalty_span_tracker::state> span_undo_;  // before each of the last MAX_ROLLBACK tokens
 };
 
 /// \brief An xgrammar error as the client should see it
@@ -964,7 +1272,8 @@ std::vector<std::string> encoded_vocab(const nlohmann::json& tokenizer) {
 
 } // namespace
 
-json chat_structural_tag(const chat_format_spec& spec, const chat_constraint_request& request) {
+/// \brief chat_structural_tag(), and where its grammar dictates the text when spans is set
+static json structural_tag(const chat_format_spec& spec, const chat_constraint_request& request, penalty_spans* spans) {
     const std::vector<tool_def> tools = request_tools(request);
     // auto only constrains a format that has a call syntax; required and forced
     // calls on one that has none are an error below
@@ -982,7 +1291,9 @@ json chat_structural_tag(const chat_format_spec& spec, const chat_constraint_req
 
     json format;
     if (spec.kind == chat_format_kind::HARMONY) {
-        format = harmony_format(request, tools);
+        format = harmony_format(request, tools, spans);
+    } else if (spec.kind == chat_format_kind::INKLING) {
+        format = inkling_format(request, tools, spans);
     } else if (tool_grammar) {
         if (!spec.has_tools()) {
             throw std::invalid_argument(std::string("this model's chat format (") + chat_format_name(spec.kind) +
@@ -994,7 +1305,17 @@ json chat_structural_tag(const chat_format_spec& spec, const chat_constraint_req
         json suffix;
         if (request.tool_choice == chat_tool_choice::FUNCTION) {
             suffix = sequence({whitespace(), syntax.tags.front()});
+            if (spans) spans->whole = true;
         } else {
+            if (spans) {
+                spans->begins.push_back(syntax.trigger);
+                for (const auto& t : syntax.tags) {
+                    const std::string end = t["end"].get<std::string>();
+                    if (std::find(spans->ends.begin(), spans->ends.end(), end) == spans->ends.end()) {
+                        spans->ends.push_back(end);
+                    }
+                }
+            }
             std::vector<std::string> excludes;
             if (spec.has_reasoning()) {
                 excludes = {spec.reasoning_start, spec.reasoning_end};
@@ -1013,8 +1334,18 @@ json chat_structural_tag(const chat_format_spec& spec, const chat_constraint_req
         json suffix = sequence({whitespace(), schema_content(response_schema(request))});
         json prefix = reasoning_prefix(spec, request.allow_reasoning);
         format = prefix.is_null() ? suffix : sequence({prefix, suffix});
+        if (spans) spans->whole = true;
+    }
+    // harmony and inkling spans are their call and schema messages, so reasoning needs no markers
+    if (spans && spec.has_reasoning() && spec.kind != chat_format_kind::HARMONY && spec.kind != chat_format_kind::INKLING) {
+        spans->reasoning_start = spec.reasoning_start;
+        spans->reasoning_end = spec.reasoning_end;
     }
     return {{"type", "structural_tag"}, {"format", format}};
+}
+
+json chat_structural_tag(const chat_format_spec& spec, const chat_constraint_request& request) {
+    return structural_tag(spec, request, nullptr);
 }
 
 struct chat_grammar_engine::impl {
@@ -1054,8 +1385,9 @@ chat_grammar_engine::~chat_grammar_engine() = default;
 
 std::shared_ptr<decode_constraint> chat_grammar_engine::make(const chat_format_spec& spec,
                                                              const chat_constraint_request& request) {
-    const json structural_tag = chat_structural_tag(spec, request);
-    if (structural_tag.is_null()) {
+    penalty_spans spans;
+    const json tag_json = structural_tag(spec, request, &spans);
+    if (tag_json.is_null()) {
         return nullptr;
     }
     auto compile = [this](const json& tag) {
@@ -1065,7 +1397,7 @@ std::shared_ptr<decode_constraint> chat_grammar_engine::make(const chat_format_s
             throw std::invalid_argument("cannot build the decoding grammar: " + client_message(e.what()));
         }
     };
-    xgrammar::CompiledGrammar grammar = compile(structural_tag);
+    xgrammar::CompiledGrammar grammar = compile(tag_json);
 
     // thinking turned off keeps reasoning out of the grammar, so no spelling of the
     // opener can be sampled; a thinking-only model is still made to open it
@@ -1076,7 +1408,8 @@ std::shared_ptr<decode_constraint> chat_grammar_engine::make(const chat_format_s
         with_reasoning = compile(chat_structural_tag(spec, reasoning_request));
     }
     try {
-        return std::make_shared<xgrammar_constraint>(grammar, with_reasoning, prefill_skip(spec), impl_->vocab_size);
+        return std::make_shared<xgrammar_constraint>(grammar, with_reasoning, prefill_skip(spec), impl_->vocab_size,
+                                                     std::move(spans));
     } catch (const std::exception& e) {
         throw std::invalid_argument("cannot start the decoding grammar: " + client_message(e.what()));
     }

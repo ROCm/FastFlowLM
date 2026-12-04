@@ -18,6 +18,7 @@
 #include "models/gpt_oss/flm/aie2p/gpt_oss_npu.hpp"
 #include "models/hunyuan/flm/aie2p/hunyuan_npu.hpp"
 #include "models/hy_mem/flm/aie2p/hy_mem_npu.hpp"
+#include "models/inkling2/flm/aie2p/inkling2_npu.hpp"
 #include "models/lfm2/flm/aie2p/lfm2_npu.hpp"
 #include "models/lfm3/flm/aie2p/lfm3_npu.hpp"
 #include "models/llama/flm/aie2p/llama_npu.hpp"
@@ -46,6 +47,7 @@
 
 #if defined(FLM_ENABLE_CORE)
 #include "models/gemma4/core/dev04/gemma4_core_backend.hpp"
+#include "models/lfm2/core/dev04/lfm2_core_backend.hpp"
 #include "models/llama/core/dev04/llama_core_backend.hpp"
 #include "models/phi4/core/dev04/phi4_core_backend.hpp"
 #include "models/qwen3/core/dev04/qwen3_core_backend.hpp"
@@ -107,6 +109,8 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<gemma4_12b_npu>(registry, "gemma4-12b");
     RegisterFlm<hunyuan_npu>(registry, "hunyuan");
     RegisterFlm<hy_mem_npu>(registry, "hy-memory");
+    RegisterFlm<inkling2_npu>(registry, "inkling-2");
+    RegisterFlm<inkling2_npu>(registry, "inkling-2-dflash2");   // the same engine; the draft package turns the DFlash2 drafter on
     RegisterFlm<gpt_oss_npu>(registry, "gpt-oss");
     RegisterFlm<lfm2_npu>(registry, "lfm2");
     RegisterFlm<lfm2_npu>(registry, "lfm2.5-tk");
@@ -136,6 +140,9 @@ void register_builtin_backends(BackendRegistry& registry) {
     registry.register_backend("llama3", flm::backend::kCoreBackendId,
                               flm::llama::core_factory(),
                               flm::llama::core_traits());
+    registry.register_backend("lfm2", flm::backend::kCoreBackendId,
+                              flm::lfm2::core_factory(),
+                              flm::lfm2::core_traits());
 #endif
 #if defined(FLM_ENABLE_OGA_HIPEP)
     registry.register_backend("qwen3.5", flm::backend::kOgaHipepBackendId,
@@ -150,12 +157,22 @@ void register_builtin_backends(BackendRegistry& registry) {
     registry.register_backend("gemma4e", flm::backend::kOgaHipepBackendId,
                               flm::oga::hipep_factory(),
                               flm::oga::hipep_traits());
-    // The Gemma 4 12B GPU package uses the gemma4-12b frontend. The tag
-    // gemma4-12b-oga-hipep selects this backend; details.family stays gemma4-12b.
+    // The Gemma 4 12B GPU package (gemma4-it-oga-hipep:12b) runs on the 12B's
+    // own frontend, as gemma4-it:12b does on the NPU.
     registry.register_backend("gemma4-12b", flm::backend::kOgaHipepBackendId,
                               flm::oga::hipep_factory(),
                               flm::oga::hipep_traits());
     registry.register_backend("gpt-oss", flm::backend::kOgaHipepBackendId,
+                              flm::oga::hipep_factory(),
+                              flm::oga::hipep_traits());
+    // Text models with no NPU engine: their packages run only here.
+    registry.register_backend("laguna", flm::backend::kOgaHipepBackendId,
+                              flm::oga::hipep_factory(),
+                              flm::oga::hipep_traits());
+    registry.register_backend("nemotron-h", flm::backend::kOgaHipepBackendId,
+                              flm::oga::hipep_factory(),
+                              flm::oga::hipep_traits());
+    registry.register_backend("step3.5", flm::backend::kOgaHipepBackendId,
                               flm::oga::hipep_factory(),
                               flm::oga::hipep_traits());
 #endif
