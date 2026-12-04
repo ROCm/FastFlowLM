@@ -167,6 +167,11 @@ private:
                        std::shared_ptr<CancellationToken> cancellation_token, bool discard_failed_stream_tail,
                        const std::string& effort_param = "reasoning_effort", int thinking_budget = 0,
                        bool use_source_paths = false);
+    /// \brief Run the conversations of a Chat Completions request's `batch_messages` together and send
+    ///        one chat.completion with a choice for each
+    void run_chat_batch(const json& request, std::function<void(const json&)> send_response,
+                        std::shared_ptr<CancellationToken> cancellation_token,
+                        const std::string& effort_param = "reasoning_effort");
 
 
     flm_rt::device* npu_device_inst;

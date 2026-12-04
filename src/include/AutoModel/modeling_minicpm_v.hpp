@@ -85,6 +85,23 @@ private:
     /// \brief The token sequence `<|image_pad|>` expands to for picture `index`.
     std::vector<int> image_placeholder(const image_layout& l, int index);
 
+    /// \brief A request's prompt and pictures as the engine takes them
+    struct rendered_prompt {
+        std::vector<int> tokens;                  ///< the whole prompt, each picture's placeholder expanded
+        std::vector<prompt_media_t> media;        ///< each picture's whole placeholder in `tokens`
+        std::vector<uint64_t> image_hashes;       ///< the content of each VIEW, over the full payload
+        std::vector<image_layout> layouts;        ///< one per picture, in prompt order
+        minicpm_v_image_payload_t image_payload;  ///< the VIEWS, for the NPU engine
+        flm::oga::OgaVisionInput oga_vision;      ///< the VIEWS, for the OGA engine
+    };
+    /// \brief Read the request's pictures, render the chat template and expand the placeholders
+    /// \return false for a request that cannot run, with meta_info.error_message when it has one to give
+    bool render_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& input, rendered_prompt& out);
+    /// \brief Run the conversations `members` names, whose prompts have one length, as the rows of one batch
+    /// \param prompts as render_prompt left them, the generation prompt included; the members' are used up
+    void run_batch_rows(std::vector<chat_batch_turn_t>& turns, std::vector<rendered_prompt>& prompts,
+                        const std::vector<size_t>& members, int length_limit, const std::function<bool()>& is_cancelled);
+
     /// \brief Clear the conversation and throw after a failed inference
     [[noreturn]] void fail_inference();
 
@@ -96,6 +113,11 @@ public:
     void load_model(std::string model_path, json model_inf, int default_context_length = -1, bool enable_preemption = false, const std::string& backend = "") override;
     bool insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::function<bool()> is_cancelled = [] { return false; }) override;
     std::string generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled = [] { return false; }) override;
+    /// \note On oga-hipep only: the NPU engine runs one conversation.
+    size_t batch_rows() const override;
+    /// \note Conversations whose prompts have one length run as the rows of one batch, at most batch_rows() of them;
+    ///       the rest run in batches of their own, one after the other.
+    void generate_batch(std::vector<chat_batch_turn_t>& turns, int length_limit, std::function<bool()> is_cancelled = [] { return false; }) override;
     std::string generate_with_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& input, int length_limit, std::ostream& os = std::cout) override;
     std::string apply_chat_template(nlohmann::ordered_json& messages, nlohmann::ordered_json tools = nlohmann::ordered_json::object(), bool continue_final_message = false) override;
 

@@ -8,8 +8,10 @@
 #include "oga/oga_api.hpp"
 #include "oga/oga_vision.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -57,6 +59,31 @@ struct OgaSlotLimits {
 
 /// \brief how many generators of `max_length` positions fit `limits`: always at least one
 std::size_t SlotsWithin(const OgaSlotLimits& limits, std::uint32_t max_length);
+
+/// \brief one conversation of a batch
+struct OgaBatchRow {
+    /// \brief its whole prompt
+    std::vector<int> ids;
+    /// \brief the images of the runs of image tokens in `ids`, or null when it has none
+    const OgaVisionInput* vision = nullptr;
+};
+
+/// \brief chooses the token a row of a batch goes on with
+/// \param row its index in the batch
+/// \param logits the logits after the row's last token, valid during the call
+/// \param count how many there are: the model's vocabulary
+/// \return the token, or nothing to end the row, which is then asked no more
+using OgaBatchPick = std::function<std::optional<int>(std::size_t row, const float* logits, std::size_t count)>;
+
+/// \brief what a batch took
+struct OgaBatchTimes {
+    /// \brief the prompts: the vision model and the prefill of every row
+    std::chrono::nanoseconds prefill{0};
+    /// \brief everything after the prompts, the picks included
+    std::chrono::nanoseconds decode{0};
+    /// \brief how many times the model ran after the prompts
+    std::size_t steps = 0;
+};
 
 /// \brief convert `count` float32 values to bfloat16 with the same rounding and
 ///        special-value rules as `bf16(float)` (RNE, subnormals flushed to signed
@@ -133,6 +160,21 @@ public:
     ///        tokens in `ids`, or null when it has none. A staged image prompt
     ///        ignores this and consumes the processor inputs instead.
     buffer<bf16> prefill(std::vector<int>& ids, void* payload = nullptr) override;
+    /// \brief the most rows RunBatch takes; 0 when this OGA or this package runs no batch
+    /// \note Only a kPackedPatches package: MiniCPM-V's inputs are the ones a batch was run
+    ///       with on hip-ep. Every row holds a generator's memory, so the slot budget bounds
+    ///       the rows too.
+    std::size_t batch_limit() const noexcept;
+    /// \brief Run prompts of one length as the rows of one generator, each to its end.
+    /// \note The generator lasts for the call: it takes no slot and leaves the conversations
+    ///       the engine holds as they are. OGA gives a batch its tokens once, so the rows go
+    ///       on by OGA's own search, which is handed logits that leave it the token `pick`
+    ///       chose. A batch keeps its size: a row that ended runs on with its last token
+    ///       until every row has ended.
+    /// \throws std::invalid_argument when the rows differ in length, or a row's images do
+    ///         not match its runs of image tokens
+    /// \throws std::out_of_range when a row would pass max_length
+    OgaBatchTimes RunBatch(const std::vector<OgaBatchRow>& rows, const OgaBatchPick& pick);
     void set_context_length(int length) override;
     void load_weights(Q4NX&) override;
     void update_max_length(std::uint32_t max_length) override;
@@ -243,15 +285,19 @@ private:
     buffer<bf16> EnsureLogits(Live& run, bool cache_logits);
     /// \brief the active slot
     Live& Active() { return slots_[*active_]; }
-    OgaApi::Owned<OgaGenerator> NewGenerator(std::uint32_t max_length) const;
+    /// \param rows 0: a generator of one conversation, as the package's search options have
+    ///        it; otherwise a batch of that many rows, which picks the top token
+    OgaApi::Owned<OgaGenerator> NewGenerator(std::uint32_t max_length, std::size_t rows = 0) const;
     void AppendTokens(OgaGenerator* generator, const int* ids, std::size_t count) const;
     /// \brief give the empty generator of `run` the text `ids`, starting with a run of the
     ///        first token alone once a first run has given all-zero logits (split_first_run_)
     void AppendFirst(Live& run, const std::vector<int>& ids, bool skip_logits);
     /// \brief give an empty generator `ids` and `images` in one call, in the package's layout
+    /// \param rows the prompts `ids` holds one after the other, each ids.size() / rows long;
+    ///        `images` are theirs in the same order
     /// \note No images: the batch of one image without pixels (empty_image_batch)
     void SetInputs(OgaGenerator* generator, const std::vector<int>& ids,
-                   const std::vector<const OgaImage*>& images) const;
+                   const std::vector<const OgaImage*>& images, std::size_t rows = 1) const;
     /// \brief pixel_values of the kPackedPatches layout: every patch of `images`, in order,
     ///        as `patch_size` columns of one image that is one patch high
     OgaApi::Owned<OgaTensor> PackedPixels(const std::vector<const OgaImage*>& images) const;

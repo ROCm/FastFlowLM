@@ -380,6 +380,16 @@ public:
     bool matches_token_prefixes() const override { return true; }
     std::optional<std::vector<int>> forced_eos_ids() const override { return eos_ids_; }
     std::optional<int> forced_bos_id() const override { return bos_id_; }
+    std::size_t batch_rows() const override { return engine_->batch_limit(); }
+    flm::backend::BatchTimes run_batch(const std::vector<flm::backend::BatchRow>& rows,
+                                       const flm::backend::BatchPick& pick) override {
+        std::vector<OgaBatchRow> batch;
+        batch.reserve(rows.size());
+        for (const flm::backend::BatchRow& row : rows)
+            batch.push_back({row.tokens, static_cast<const OgaVisionInput*>(row.payload)});
+        const OgaBatchTimes times = engine_->RunBatch(batch, pick);
+        return {static_cast<std::uint64_t>(times.prefill.count()), static_cast<std::uint64_t>(times.decode.count())};
+    }
 
 private:
     std::vector<int> eos_ids_;

@@ -32,6 +32,13 @@ static_assert(std::is_trivially_copyable_v<bf16>, "bf16 must be trivially copyab
 ///        all-zero-logits bug (which triggers on runs of 8 or more tokens on hip-ep 0.5.3)
 constexpr std::size_t kFirstRunVerifyMinTokens = 8;
 
+/// \brief the most rows of a batch: the most one was run with on hip-ep (MiniCPM-V 4.7, hip-ep ffc2a9e).
+/// \note A decode step of 8 rows takes 3.4 times as long as a step of one, of 4 rows twice as long.
+constexpr std::size_t kMostBatchRows = 8;
+
+/// \brief what the search is given in place of a logit RunBatch did not choose
+constexpr float kNotChosen = -1.0e9f;
+
 #if FLM_OGA_HAS_SSE2
 /// \brief convert 4 IEEE-754 float32 bit patterns in `v` to 4 bfloat16 bit patterns in
 ///        the low 16 bits of each 32-bit lane, matching biovault::bfloat16_t(float):
@@ -243,6 +250,119 @@ buffer<bf16> OgaEngine::prefill(std::vector<int>& ids, void* payload) {
         throw std::invalid_argument(display_name_ + " on OGA does not run a vision payload");
     if (ids.empty()) throw std::invalid_argument(display_name_ + " request contains no token IDs");
     return Run(ids, static_cast<const OgaVisionInput*>(payload), skip_logits, /*cache_logits=*/true);
+}
+
+std::size_t OgaEngine::batch_limit() const noexcept {
+    const OgaFunctions& f = api_->functions();
+    if (!f.generator_params_set_search_bool || !f.generator_generate_next_token || !f.generator_set_logits)
+        return 0;
+    if (!vision_ || vision_->layout != OgaVisionLayout::kPackedPatches) return 0;
+    if (!limits_.bytes_per_position) return kMostBatchRows;
+    const std::uint64_t row_bytes = limits_.bytes_per_position * max_length_;
+    return static_cast<std::size_t>(
+        std::clamp<std::uint64_t>(limits_.budget_bytes / row_bytes, 1, kMostBatchRows));
+}
+
+OgaBatchTimes OgaEngine::RunBatch(const std::vector<OgaBatchRow>& rows, const OgaBatchPick& pick) {
+    const OgaFunctions& f = api_->functions();
+    const std::size_t limit = batch_limit();
+    if (!limit) throw std::runtime_error(display_name_ + " on OGA does not run a batch");
+    if (rows.empty() || rows.size() > limit)
+        throw std::invalid_argument(display_name_ + " runs a batch of 1 to " + std::to_string(limit) +
+                                    " rows, not " + std::to_string(rows.size()));
+    const std::size_t length = rows.front().ids.size();
+    if (!length) throw std::invalid_argument(display_name_ + " request contains no token IDs");
+    if (length > max_length_)
+        throw std::out_of_range(display_name_ + " request exceeds configured context capacity");
+    std::vector<int> ids;
+    ids.reserve(rows.size() * length);
+    // The spans hold the images they checked, in the order of the rows.
+    std::vector<ImageSpan> spans;
+    for (const OgaBatchRow& row : rows) {
+        if (row.ids.size() != length)
+            throw std::invalid_argument(display_name_ + " batch rows must be prompts of one length, not of " +
+                                        std::to_string(length) + " and " + std::to_string(row.ids.size()) +
+                                        " tokens");
+        CheckIds(row.ids);
+        std::vector<ImageSpan> of_row = ImageSpans(row.ids, 0, row.vision);
+        spans.insert(spans.end(), std::make_move_iterator(of_row.begin()), std::make_move_iterator(of_row.end()));
+        ids.insert(ids.end(), row.ids.begin(), row.ids.end());
+    }
+    std::vector<const OgaImage*> images;
+    images.reserve(spans.size());
+    for (const ImageSpan& span : spans) images.push_back(span.image.get());
+
+    const auto start = std::chrono::steady_clock::now();
+    const OgaApi::Owned<OgaGenerator> generator = NewGenerator(max_length_, rows.size());
+    // As a conversation's first run: text alone goes as tokens, which OGA splits evenly over the rows.
+    if (!images.empty() || empty_image_batch_)
+        SetInputs(generator.get(), ids, images, rows.size());
+    else
+        AppendTokens(generator.get(), ids.data(), ids.size());
+    const auto prefilled = std::chrono::steady_clock::now();
+    header_print("FLM", "OGA generator: a batch of " << rows.size() << " prompt(s) of " << length << " tokens with "
+                            << images.size() << " image(s)");
+
+    // the token each row was given last, which a row that ended goes on with
+    std::vector<int> last(rows.size());
+    for (std::size_t row = 0; row < rows.size(); ++row) last[row] = rows[row].ids.back();
+    std::vector<char> going(rows.size(), 1);
+    std::size_t alive = rows.size();
+    OgaApi::Owned<OgaTensor> choice(nullptr, {f.destroy_tensor});
+    float* chosen = nullptr;
+    OgaBatchTimes times;
+    while (true) {
+        // The prompts left their logits; after that this runs the model on the tokens chosen last.
+        OgaTensor* raw_logits = nullptr;
+        api_->Check(f.generator_get_logits(generator.get(), &raw_logits), "OgaGenerator_GetLogits");
+        const OgaApi::Owned<OgaTensor> logits(raw_logits, {f.destroy_tensor});
+        OgaElementType type = OgaElementType_undefined;
+        api_->Check(f.tensor_get_type(logits.get(), &type), "OgaTensorGetType");
+        std::size_t rank = 0;
+        api_->Check(f.tensor_get_shape_rank(logits.get(), &rank), "OgaTensorGetShapeRank");
+        std::vector<std::int64_t> shape(rank);
+        api_->Check(f.tensor_get_shape(logits.get(), shape.data(), rank), "OgaTensorGetShape");
+        std::size_t count = 1;
+        for (const std::int64_t dim : shape) count *= dim > 0 ? static_cast<std::size_t>(dim) : 0;
+        if (type != OgaElementType_float32 || rank < 2 || shape.front() != static_cast<std::int64_t>(rows.size()) ||
+            shape.back() != vocab_size_ || count != rows.size() * vocab_size_)
+            throw std::runtime_error(display_name_ + " batch logits have shape " + ShapeText(shape) +
+                                     " and OGA element type " + std::to_string(static_cast<int>(type)) +
+                                     ", not float32 [" + std::to_string(rows.size()) + ", ..., " +
+                                     std::to_string(vocab_size_) + "]");
+        void* data = nullptr;
+        api_->Check(f.tensor_get_data(logits.get(), &data), "OgaTensorGetData");
+        const float* values = static_cast<const float*>(data);
+        for (std::size_t row = 0; row < rows.size(); ++row) {
+            if (!going[row]) continue;
+            const std::optional<int> token = pick(row, values + row * vocab_size_, vocab_size_);
+            if (!token) {
+                going[row] = 0;
+                --alive;
+                continue;
+            }
+            CheckIds({*token});
+            last[row] = *token;
+        }
+        if (!alive) break;
+        if (length + times.steps >= max_length_)
+            throw std::out_of_range(display_name_ + " request exceeds configured context capacity");
+        if (!choice) {
+            choice = NewTensor(shape, OgaElementType_float32, nullptr, 0);
+            void* to = nullptr;
+            api_->Check(f.tensor_get_data(choice.get(), &to), "OgaTensorGetData");
+            chosen = static_cast<float*>(to);
+            std::fill(chosen, chosen + count, kNotChosen);
+        }
+        for (std::size_t row = 0; row < rows.size(); ++row) chosen[row * vocab_size_ + last[row]] = 0.0f;
+        api_->Check(f.generator_set_logits(generator.get(), choice.get()), "OgaGenerator_SetLogits");
+        api_->Check(f.generator_generate_next_token(generator.get()), "OgaGenerator_GenerateNextToken");
+        for (std::size_t row = 0; row < rows.size(); ++row) chosen[row * vocab_size_ + last[row]] = kNotChosen;
+        ++times.steps;
+    }
+    times.prefill = prefilled - start;
+    times.decode = std::chrono::steady_clock::now() - prefilled;
+    return times;
 }
 
 void OgaEngine::set_context_length(int length) {
@@ -596,7 +716,7 @@ std::string OgaEngine::SlotText(const char* why) const {
 }
 
 void OgaEngine::SetInputs(OgaGenerator* generator, const std::vector<int>& ids,
-                          const std::vector<const OgaImage*>& images) const {
+                          const std::vector<const OgaImage*>& images, std::size_t rows) const {
     const OgaFunctions& f = api_->functions();
     OgaNamedTensors* raw_named = nullptr;
     api_->Check(f.create_named_tensors(&raw_named), "OgaCreateNamedTensors");
@@ -606,8 +726,10 @@ void OgaEngine::SetInputs(OgaGenerator* generator, const std::vector<int>& ids,
         api_->Check(f.named_tensors_set(named.get(), name, tensor.get()),
                     std::string("OgaNamedTensorsSet(") + name + ")");
     };
-    set("input_ids", NewTensor({1, static_cast<std::int64_t>(ids.size())}, OgaElementType_int32,
-                               ids.data(), ids.size() * sizeof(int)));
+    // The images are not shaped by the rows: OGA puts the features where the image tokens
+    // are, row after row, which is the order `images` has.
+    set("input_ids", NewTensor({static_cast<std::int64_t>(rows), static_cast<std::int64_t>(ids.size() / rows)},
+                               OgaElementType_int32, ids.data(), ids.size() * sizeof(int)));
     if (images.empty()) {
         // OGA counts the images by pixel_values' leading dimension; without image tokens the
         // vision model does not run
@@ -696,13 +818,20 @@ OgaApi::Owned<OgaTensor> OgaEngine::NewTensor(const std::vector<std::int64_t>& s
     return tensor;
 }
 
-OgaApi::Owned<OgaGenerator> OgaEngine::NewGenerator(std::uint32_t max_length) const {
+OgaApi::Owned<OgaGenerator> OgaEngine::NewGenerator(std::uint32_t max_length, std::size_t rows) const {
     const auto& f = api_->functions();
     OgaGeneratorParams* raw_params = nullptr;
     api_->Check(f.create_generator_params(model_.get(), &raw_params), "OgaCreateGeneratorParams");
     OgaApi::Owned<OgaGeneratorParams> params(raw_params, {f.destroy_generator_params});
     api_->Check(f.generator_params_set_search_number(params.get(), "max_length", max_length),
                 "OgaGeneratorParamsSetSearchNumber(max_length)");
+    if (rows) {
+        api_->Check(f.generator_params_set_search_number(params.get(), "batch_size", static_cast<double>(rows)),
+                    "OgaGeneratorParamsSetSearchNumber(batch_size)");
+        // RunBatch leaves the search one token to choose, which a package that samples must not draw from.
+        api_->Check(f.generator_params_set_search_bool(params.get(), "do_sample", false),
+                    "OgaGeneratorParamsSetSearchBool(do_sample)");
+    }
     OgaGenerator* raw_generator = nullptr;
     api_->Check(f.create_generator(model_.get(), params.get(), &raw_generator),
                 "OgaCreateGenerator");
