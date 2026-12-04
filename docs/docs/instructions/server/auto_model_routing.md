@@ -91,7 +91,9 @@ Example response fields:
 - `candidates`: evaluated candidate list with `id`, `device`, `backend`, `parameter_size`, `context_length`, `warm`, `eligible`, and optional `rejected_reason`
 - `device_state`: snapshot of `npu_busy`, `gpu_busy`, `exclusive_busy`, `warm_npu`, `warm_gpu`, `default_model`, `decision_model`
 
-Only exact `model: "auto"` invokes automatic routing (matching `POST /v1/chat/completions`). Passing a concrete model tag validates that tag, its request/family compatibility, and its local readiness without running semantic routing or `d3` (`rule: "explicit"`). Omitting `model`, passing `model: null`, or passing `"model-faker"` previews the current default resident model using Chat's model resolution rules without running semantic routing, `d3`, or promoting the default (`rule: "default"`, or HTTP `400` if no model is loaded or the resident default is a non-chat model).
+Only exact `model: "auto"` invokes automatic routing (matching `POST /v1/chat/completions`). Passing a concrete model tag validates that tag, its request/family compatibility, and its local readiness without running semantic routing or `d3` (`rule: "explicit"`). Omitting `model`, passing `model: null`, or passing `"model-faker"` previews the current default resident model using Chat's model resolution rules without running semantic routing, `d3`, or promoting the default (`rule: "default"`, or HTTP `400` if no model is loaded or the resident default does not serve Chat Completions).
+
+[R2T2 audio](/docs/models/r2t2/) works in Chat Completions when R2T2 is named or is already the default, with routing enabled or disabled. When enabled, `/v1/route` can preview both forms. R2T2 stays out of the automatic routing pool.
 
 ## Chat Completions Response Contract (`model: "auto"`)
 
