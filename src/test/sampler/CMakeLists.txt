@@ -3,8 +3,8 @@
 # so this builds and runs on Linux CI as well as on Windows.
 #   cmake -S src/test/sampler -B build-sampler && cmake --build build-sampler && ctest --test-dir build-sampler
 #
-# The sampler has two code paths for the greedy scan: scalar, and AVX2 (-DUSEAVX2=1, which the NPU test builds use
-# and the release build does not). Both are built and both must pass.
+# The sampler has two code paths for the greedy scan and for the bf16 to fp32 copy of the logits: scalar, and AVX2
+# (-DUSEAVX2=1, which the release build and the NPU test builds use). Both are built and both must pass.
 cmake_minimum_required(VERSION 3.22)
 project(sampler_tests LANGUAGES CXX)
 
