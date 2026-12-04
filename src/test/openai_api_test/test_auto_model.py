@@ -17,6 +17,7 @@ Usage::
 
 from __future__ import annotations
 
+import base64
 import http.client
 import json
 import os
@@ -146,7 +147,6 @@ def q3_wrong_kind_chat_refusals(api: Api) -> None:
         ("whisper-v3:turbo", "/v1/audio/transcriptions"),
         ("whisper-v3", "/v1/audio/transcriptions"),
         ("embed-gemma:300m", "embedding model"),
-        (r2t2, "/v1/audio/transcriptions"),
     ]
     cases = [(tag, hint if is_aie2p else None) for tag, hint in known_non_chat]
     cases.append(("no-such-wp41-model:1b", None))
@@ -518,7 +518,7 @@ def dual_device_busy_bypass(api: Api) -> None:
 
 @case
 def q3_warm_r2t2_default_and_transcription(api: Api) -> None:
-    """Q3/SOL-05: warming r2t2 via /v1/audio/transcriptions (no sidecar) keeps transcription working while Chat refuses omitted/null/model-faker."""
+    """Warm r2t2 via /v1/audio/transcriptions preserves named/default audio-via-Chat while literal auto excludes r2t2."""
     wav_path = os.getenv("FLM_TEST_R2T2_AUDIO")
     r2t2_tag = os.getenv("FLM_TEST_R2T2_MODEL", "r2t2:1.7b")
     if not wav_path:
@@ -538,19 +538,32 @@ def q3_warm_r2t2_default_and_transcription(api: Api) -> None:
     st, _, raw = raw_request(api, "POST", "/v1/audio/transcriptions", mp_body, mp_headers)
     expect(st == 200, f"r2t2 transcription warm failed: {st} {raw[:300]!r}")
 
-    # 2. Omitted model, null model, and internal "model-faker" sentinel all return 400 pointing to /v1/audio/transcriptions.
-    paths = [CHAT, ROUTE] if auto_mode() == "on" else [CHAT]
-    for path in paths:
-        for payload in (
-            {"messages": user("hi"), "max_tokens": 4},
-            {"model": None, "messages": user("hi"), "max_tokens": 4},
-            {"model": "model-faker", "messages": user("hi"), "max_tokens": 4},
-        ):
-            st_c, hdr_c, raw_c = raw_request(api, "POST", path, json.dumps(payload).encode())
-            body_c = json.loads(raw_c)
-            expect(st_c == 400 and body_c["error"]["param"] == "model", f"warm r2t2 {path} {payload}: {st_c} {body_c}")
-            expect("/v1/audio/transcriptions" in body_c["error"]["message"], f"warm r2t2 {path} hint missing: {body_c}")
-            expect(not hdr_c.get_all("x-flm-route"), f"warm r2t2 {path} error emitted x-flm-route")
+    audio_msgs = [{"role": "user", "content": [
+        {"type": "input_audio", "input_audio": {"data": base64.b64encode(wav_bytes).decode("ascii"), "format": "wav"}},
+    ]}]
+
+    # 2. Named and default Chat audio must still work after transcription warms R2T2.
+    for model_field in ({"model": r2t2_tag}, {}, {"model": None}, {"model": "model-faker"}):
+        selection = model_field.get("model", "(omitted)")
+        payload = {**model_field, "messages": audio_msgs, "max_tokens": 128, "temperature": 0}
+        st_c, hdr_c, raw_c = raw_request(api, "POST", CHAT, json.dumps(payload).encode())
+        expect(st_c == 200 and not hdr_c.get_all("x-flm-route"),
+               f"warm r2t2 chat {selection!r}: {st_c} {raw_c[:300]!r}")
+        choice, = json.loads(raw_c)["choices"]
+        expect(choice["finish_reason"] == "stop" and choice["message"]["content"].strip(),
+               f"warm r2t2 chat {selection!r} returned no completed transcript")
+        if auto_mode() == "on":
+            st_r, hdr_r, raw_r = raw_request(api, "POST", ROUTE, json.dumps(payload).encode())
+            body_r = json.loads(raw_r)
+            expected_rule = "explicit" if selection == r2t2_tag else "default"
+            expect(st_r == 200 and body_r.get("model") == r2t2_tag and body_r.get("rule") == expected_rule
+                   and not hdr_r.get_all("x-flm-route"), f"warm r2t2 /v1/route {selection!r}: {st_r} {body_r}")
+
+    if auto_mode() == "on":
+        st_a, _, raw_a = raw_request(api, "POST", ROUTE, json.dumps({"model": "auto", "messages": audio_msgs}).encode())
+        body_a = json.loads(raw_a)
+        expect((st_a == 200 and body_a.get("model") != r2t2_tag) or (st_a == 404 and body_a.get("error", {}).get("param") == "model"),
+               f"literal auto audio /v1/route: {st_a} {body_a}")
 
     # 3. Transcription still succeeds afterward.
     st2, _, raw2 = raw_request(api, "POST", "/v1/audio/transcriptions", mp_body, mp_headers)

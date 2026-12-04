@@ -984,10 +984,11 @@ std::optional<json> RestHandler::chat_model_error(const std::string& model_tag) 
     if (!caps.completion) {
         const std::string family = info.contains("details") && info["details"].is_object()
             ? info["details"].value("family", std::string()) : std::string();
+        if (flm::route::allows_direct_chat_model(caps.completion, family)) return std::nullopt;
         std::string message;
         if (family == "d3") {
             message = "Model '" + tag + "' is a decision model, not a chat model; use POST /v1/systemone.";
-        } else if (family == "whisper-v3" || family == "r2t2") {
+        } else if (family == "whisper-v3") {
             message = "Model '" + tag + "' is a transcription model, not a chat model; use POST /v1/audio/transcriptions.";
         } else {
             message = "Model '" + tag + "' does not support chat completions.";
@@ -2355,7 +2356,7 @@ void RestHandler::handle_openai_route(const json& raw_request,
             cand.device = device;
             cand.parameter_size_raw = info.value("details", nlohmann::json::object()).value("parameter_size", std::string());
             cand.parameter_size_b = flm::route::parse_parameter_size(cand.parameter_size_raw);
-            cand.completion = caps.completion;
+            cand.completion = flm::route::allows_direct_chat_model(caps.completion, family);
             cand.tools = caps.tools;
             cand.vision = caps.vision;
             cand.supports_raw_image = (family == "minicpm-v-4.7");

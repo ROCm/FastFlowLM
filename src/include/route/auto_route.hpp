@@ -199,6 +199,13 @@ bool parse_d3_decision(int http_status, const ojson& body, double background_thr
 ///        Empty pool -> empty capabilities and context_length == 0.
 AutoCapabilities aggregate_auto_capabilities(const std::vector<Candidate>& candidates);
 
+/// \brief Whether a catalog model (already past generation_model_error) is allowed for
+///        explicitly named or already-selected default Chat Completions and non-`auto` preview.
+/// Preserves R2T2 audio-via-Chat compatibility while keeping automatic literal "auto" gated on completion.
+inline bool allows_direct_chat_model(bool completion, std::string_view family) {
+    return completion || family == "r2t2";
+}
+
 /// \brief Filter candidates by completion, installed readiness, required capabilities, and prompt fit.
 bool filter_candidates(const RequestSignals& signals, const std::vector<Candidate>& all_candidates,
                        std::vector<Candidate>& eligible, std::vector<CandidateEvaluation>& evaluations,

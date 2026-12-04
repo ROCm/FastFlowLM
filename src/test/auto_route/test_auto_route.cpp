@@ -565,6 +565,39 @@ void test_routing_truth_table() {
     }
 }
 
+void test_r2t2_direct_chat_and_auto_exclusion() {
+    std::printf("r2t2 direct chat gate and auto exclusion\n");
+    // Direct/default Chat gate allows completion models and R2T2, rejecting d3/Whisper/other non-chat.
+    CHECK(allows_direct_chat_model(true, "qwen3.5"));
+    CHECK(allows_direct_chat_model(false, "r2t2"));
+    CHECK(!allows_direct_chat_model(false, "d3"));
+    CHECK(!allows_direct_chat_model(false, "whisper-v3"));
+    CHECK(!allows_direct_chat_model(false, "embed-gemma"));
+    CHECK(!allows_direct_chat_model(false, "other-non-chat"));
+
+    // Installed audio-capable R2T2 (completion=false from capabilities_of) never enters auto or Q2 virtual capabilities.
+    const RouteSettings settings;
+    const auto r2t2 = make_candidate("r2t2:1.7b", "npu", "2B", false, /*audio=*/true, false, false, 0,
+                                     /*installed=*/true, /*warm=*/true, /*is_default=*/true, /*completion=*/false);
+    const auto qwen_text = make_candidate("qwen3.5:4b", "npu", "4B", true, /*audio=*/false, true, true, 32768);
+    const auto gemma_audio = make_candidate("gemma4e:4b", "npu", "4B", true, /*audio=*/true, true, true, 16384);
+    DeviceState dev;
+    dev.warm_npu_tag = "r2t2:1.7b";
+    dev.default_tag = "r2t2:1.7b";
+
+    const RequestSignals audio_sig{.has_audio = true, .estimated_prompt_tokens = 140};
+    const auto no_audio_chat = select_route(audio_sig, std::nullopt, {r2t2, qwen_text}, dev, settings);
+    CHECK(!no_audio_chat.ok && no_audio_chat.error_message.find("r2t2:1.7b") == std::string::npos);
+
+    const auto with_audio_chat = select_route(audio_sig, std::nullopt, {r2t2, qwen_text, gemma_audio}, dev, settings);
+    CHECK(with_audio_chat.ok && with_audio_chat.model == "gemma4e:4b");
+
+    const auto agg = aggregate_auto_capabilities({r2t2, qwen_text});
+    CHECK(agg.completion && !agg.audio);
+    const auto agg_only_r2t2 = aggregate_auto_capabilities({r2t2});
+    CHECK(!agg_only_r2t2.completion && !agg_only_r2t2.audio && agg_only_r2t2.context_length == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -574,6 +607,7 @@ int main() {
     test_d3_state_builder_and_reply_parser();
     test_q2_capability_aggregation();
     test_routing_truth_table();
+    test_r2t2_direct_chat_and_auto_exclusion();
     if (failures) {
         std::printf("%d check(s) failed\n", failures);
         return 1;
