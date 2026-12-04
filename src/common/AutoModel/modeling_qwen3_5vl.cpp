@@ -12,8 +12,38 @@
 #include "oga/oga_vision.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <cctype>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <iterator>
+#include <stdexcept>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
+namespace {
+
+/// Hand the heap's free memory back to the OS once a speculative reply is done.
+///
+/// Each verify step rebuilds the attention instruction streams for its position, and the commit job runs on
+/// worker threads; glibc keeps the freed chunks in each thread's arena, so a server that decodes ever longer
+/// contexts holds more and more free heap (measured: +724 MB anonymous over 60 requests up to 3k tokens, +22 MB
+/// when the same requests run again). Trimming after the reply keeps RSS at what is live. FLM_HEAP_TRIM_LOG=1
+/// prints the time it takes.
+void release_idle_heap() {
+#if defined(__GLIBC__)
+    const auto t0 = std::chrono::steady_clock::now();
+    malloc_trim(0);
+    if (std::getenv("FLM_HEAP_TRIM_LOG")) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        header_print("FLM", "heap trim took " << ms << " ms");
+    }
+#endif
+}
+
+}  // namespace
 
 
 /************              Qwen3_5VL family            **************/
@@ -23,9 +53,17 @@ void Qwen3_5VL::load_model(std::string model_path, json model_info, int default_
     this->_shared_load_backend(model_path, model_info, default_context_length, enable_preemption, backend);
     this->_load_vision_geometry();
     this->setup_tokenizer(model_path);
+    // The engine cuts a speculative block after its first stop token, so it needs the list is_eos() tests: a token
+    // committed past the stop would be a cache row that token_history does not describe.
+    if (auto* engine = dynamic_cast<qwen3_5vl_npu*>(this->lm_engine)) engine->set_stop_tokens(this->eos_token_ids);
     this->sampler.reset();
 
-    this->enable_tool = (model_info["size"] > 800000000)? true : false;
+    // The catalog's "tools" flag decides; without it, the size does (the 0.8B is too small). A draft package's
+    // size is the drafter's, which says nothing about the model.
+    const auto shown = model_info.find("tools");
+    this->enable_tool = (shown != model_info.end() && shown->is_boolean())
+        ? shown->get<bool>()
+        : model_info["size"] > 800000000;
 
     sampler_config config;
     config.top_k = 20;
@@ -569,6 +607,18 @@ std::string Qwen3_5VL::generate(chat_meta_info_t& meta_info, int length_limit, s
     if (meta_info.continue_final_message) {
         return this->_shared_generate(meta_info, length_limit, os, std::move(is_cancelled));
     }
+    qwen3_5vl_npu* engine = this->_speculation_engine();
+    // Past the verify's longest context every step would decline: the preamble's prefill (which feeds the drafter)
+    // and the declines would only make the reply slower than plain decoding. 4: the longer preamble.
+    if (engine && !engine->speculation_fits(this->lm_engine->get_current_context_length() + 4)) engine = nullptr;
+    if (engine) {
+        std::string result = this->_speculative_generate(meta_info, length_limit, os, std::move(is_cancelled));
+        // A drafter that drafts badly costs only speed (verify overrides every rejected draft), so say how it did.
+        // Counted since the session started (clear_context()).
+        if (engine->speculation_cycles() > 0) header_print("FLM", engine->speculation_stats() + ".");
+        release_idle_heap();
+        return result;
+    }
     std::vector<int> sampled_tokens;
     std::string result;
 
@@ -728,6 +778,243 @@ std::string Qwen3_5VL::generate(chat_meta_info_t& meta_info, int length_limit, s
     this->print_raw_output(result);
     
     return result;
+}
+
+qwen3_5vl_npu* Qwen3_5VL::_speculation_engine() {
+    auto* engine = dynamic_cast<qwen3_5vl_npu*>(this->lm_engine);
+    // FLM_DISABLE_SPECULATION=1 decodes one token at a time with the drafter loaded, to compare against plain
+    // decoding (output, logprobs) on the same build
+    const char* no_spec = std::getenv("FLM_DISABLE_SPECULATION");
+    const bool disabled = no_spec != nullptr && no_spec[0] != '\0' && std::strcmp(no_spec, "0") != 0;
+    return engine != nullptr && !disabled && engine->supports_speculation() ? engine : nullptr;
+}
+
+std::string Qwen3_5VL::_speculative_generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os,
+                                             std::function<bool()> is_cancelled) {
+    auto* engine = static_cast<qwen3_5vl_npu*>(this->lm_engine);   // generate() checked the type
+    if (!this->sampler) throw std::runtime_error("speculation needs a sampler");
+    std::string result;
+    assert(this->last_token != -1);
+    stop_reason_t reason = EOT_DETECTED;
+
+    // generate()'s room under MAX_L for the tokens the engine runs ahead of total_tokens
+    constexpr uint32_t kEngineLead = 4;
+    if (this->total_tokens + kEngineLead >= this->MAX_L) {
+        header_print("WARNING", "Max length reached, stopping generation...");
+        meta_info.stop_reason = MAX_LENGTH_REACHED;
+        return result;
+    }
+
+    // Who picks each verify row's token. A greedy request without penalties or a constraint takes the row's argmax,
+    // which the engine finds itself. Every other request has every row picked by _sample_row(), so it gets _sample()'s
+    // constraint mask, the EOS mask of ignore_eos / min_tokens, the penalties and the seeded draw. The draft is a
+    // fixed token (a one-hot q), so keeping it when the draw lands on it and committing the draw otherwise is
+    // speculative sampling: every committed token is distributed as plain decoding would draw it.
+    // The sampler's rule: a temperature below 1e-6 is greedy (sampler_temp_apply).
+    const bool greedy = this->sampler->top_k == 1 || this->sampler->temperature < 1e-6f;
+    const bool penalties = this->sampler->rep_penalty != 1.0f || this->sampler->freq_penalty != 0.0f ||
+                           this->sampler->pre_penalty != 0.0f;
+    std::vector<int> chosen;   // the tokens the chooser picked in the current speculate() call
+    // Cleared on every way out, so the next request does not inherit this one's sampler or constraint.
+    struct chooser_guard {
+        qwen3_5vl_npu* engine = nullptr;
+        ~chooser_guard() { if (this->engine) this->engine->set_speculation_chooser({}); }
+    } guard;
+    if (!greedy || penalties || meta_info.constraint) {
+        // The engine asks rows in order and stops asking after the first token that differs from its draft or is a
+        // stop token, so the chooser sees exactly the committed tokens. An exception out of _sample_row() goes
+        // through the engine, which cuts the whole block back before rethrowing it.
+        engine->set_speculation_chooser([this, &meta_info, &chosen, greedy, penalties](int row_idx, const float* row,
+                                                                                         int vocab) {
+            int token = 0;
+            if (greedy && !penalties && !meta_info.constraint) {
+                for (int i = 1; i < vocab; i++) if (row[i] > row[token]) token = i;
+            } else {
+                token = this->_sample_row(row, vocab, meta_info, row_idx, greedy && !penalties);
+            }
+            chosen.push_back(token);
+            return token;
+        });
+        guard.engine = engine;
+    }
+    // The drafter always drafts 7 (the verify runs blocks of 8); fewer are accepted near the length limits.
+    const int SPEC_MAX_DRAFT = 7;
+    bool spec_enabled = true;
+
+    this->profiler_list[DECODING_TIME].reset();
+    this->profiler_list[TKOEN_DECODE_TIME].reset();
+
+    // generate()'s think preamble, as one prefill: a forward() runs without the drafter's taps, so after a
+    // one-token-at-a-time preamble the first cycle would draft without the prompt.
+    std::string token_str;
+    std::vector<int> preamble;
+    if (this->enable_think) {
+        preamble = {think_start_id, 198};
+        for (int t : preamble) {
+            this->_force_token(meta_info, t);
+            token_str = this->tokenizer->run_time_decoder(t);
+            result += token_str;
+            os << token_str << std::flush;
+        }
+    } else {
+        // fed for the KV cache only, it never reaches the output
+        preamble = {think_start_id, 271, think_end_id, 271};
+        this->_skip_insert_sample(meta_info);
+    }
+    this->token_history.insert(this->token_history.end(), preamble.begin(), preamble.end());
+    this->profiler_list[DECODING_TIME].start();
+    buffer<bf16> y = this->lm_engine->prefill(preamble);
+    this->profiler_list[DECODING_TIME].stop(this->enable_think ? 2 : 3);   // the steps generate() times
+    int last_sampled_token = this->_sample(y, meta_info);
+
+    this->total_tokens++;
+    // the first sample after the preamble is the reply's first token, and counts toward the limit
+    meta_info.generated_tokens++;
+    this->token_history.push_back(last_sampled_token);
+    token_str = this->tokenizer->run_time_decoder(last_sampled_token);
+    result += token_str;
+    os << token_str << std::flush;
+
+    // Commit one token as generate() does: stream it, record it, test the stops. A speculative block ends at its
+    // first stop token (the engine has the eos list), so an eos out of a block is its last token, the one a block
+    // leaves without a K/V row, and the forward() below gives it its row as in the plain loop.
+    auto consume = [&](int token) -> bool {
+        this->total_tokens++;
+        last_sampled_token = token;
+        this->profiler_list[TKOEN_DECODE_TIME].start();
+        if (this->is_normal_token(token)) {   // filter out special tokens
+            token_str = this->tokenizer->run_time_decoder(token);
+            os << token_str << std::flush;
+            result += token_str;
+        }
+        this->profiler_list[TKOEN_DECODE_TIME].stop(1);
+        this->token_history.push_back(token);
+        meta_info.generated_tokens++;
+        if (this->is_eos(token)) {
+            this->lm_engine->forward(token);
+            return false;
+        }
+        if ((length_limit > 0) && (meta_info.generated_tokens >= length_limit)) {
+            reason = MAX_LENGTH_REACHED;
+            return false;
+        }
+        return true;
+    };
+
+    if (this->is_eos(last_sampled_token)) {
+        this->lm_engine->forward(last_sampled_token);
+    }
+    else if (this->total_tokens + kEngineLead >= this->MAX_L) {
+        header_print("WARNING", "Max length reached, stopping generation...");
+        reason = MAX_LENGTH_REACHED;
+    }
+    else if ((length_limit > 0) && (meta_info.generated_tokens >= length_limit)) {
+        reason = MAX_LENGTH_REACHED;
+    }
+    else while (true) {
+        if (this->total_tokens + kEngineLead >= this->MAX_L) {
+            header_print("WARNING", "Max length reached, stopping generation...");
+            reason = MAX_LENGTH_REACHED;
+            break;
+        }
+        if (is_cancelled()) {
+            reason = CANCEL_DETECTED;
+            break;
+        }
+        // A block of n tokens has its first n - 1 in the caches already, so it must end within the length limit and
+        // the window: size it to the tokens left, and decode the last one plainly.
+        const int tokens_left = std::min<int>(
+            (length_limit > 0) ? length_limit - meta_info.generated_tokens : SPEC_MAX_DRAFT + 1,
+            static_cast<int>(this->MAX_L - kEngineLead - this->total_tokens));
+        // Without a chooser the rows are the engine's raw argmax, past _sample()'s EOS mask: while ignore_eos /
+        // min_tokens forbids an EOS, such a request decodes one token at a time.
+        const bool eos_suppressed = meta_info.ignore_eos || meta_info.generated_tokens < meta_info.min_tokens;
+        if (spec_enabled && tokens_left > 1 && (guard.engine != nullptr || !eos_suppressed)) {
+            this->profiler_list[DECODING_TIME].start();
+            chosen.clear();
+            std::vector<int> accepted = engine->speculate(last_sampled_token, std::min(SPEC_MAX_DRAFT, tokens_left - 1));
+            if (guard.engine && accepted != chosen && !accepted.empty()) {
+                // the engine committed tokens the chooser did not pick: decode the rest of the reply one at a time
+                size_t at = 0;
+                while (at < accepted.size() && at < chosen.size() && accepted[at] == chosen[at]) at++;
+                header_print("WARNING", "speculation committed " << accepted.size() << " token(s) for "
+                             << chosen.size() << " chosen, first difference at row " << at
+                             << "; speculation is off for the rest of this reply");
+                spec_enabled = false;
+            }
+            // charged to the tokens out of it, so tok/s stays comparable with plain decoding
+            this->profiler_list[DECODING_TIME].stop(accepted.empty() ? 1 : static_cast<int>(accepted.size()));
+            // The first cycle after a prompt brings the prompt's taps into the drafter: prompt work, moved to prefill.
+            if (const uint64_t prime_us = engine->last_speculation_prime_us()) {
+                this->profiler_list[DECODING_TIME].add_time(-static_cast<int64_t>(prime_us));
+                this->profiler_list[PREFILL_TIME].add_time(static_cast<int64_t>(prime_us));
+            }
+            if (!accepted.empty()) {
+                meta_info.insert_sample_pending = false;
+                // These never went through _sample(), so their logprobs come from the verify rows they were taken from.
+                const float* rows = nullptr;
+                int row_count = 0, vocab = 0;
+                if (meta_info.logprobs_top_n >= 0) {
+                    rows = engine->last_speculation_logits(row_count, vocab);
+                    if (!rows || row_count < static_cast<int>(accepted.size())) {
+                        throw std::runtime_error("logprobs: the engine returned " + std::to_string(row_count) +
+                                                 " logits rows for " + std::to_string(accepted.size()) +
+                                                 " speculated tokens");
+                    }
+                }
+                bool go_on = true;
+                for (size_t i = 0; i < accepted.size(); i++) {
+                    const int tok = accepted[i];
+                    if (rows) {
+                        const float* row = rows + i * static_cast<size_t>(vocab);
+                        sample_logprobs_t raw;
+                        raw.top_n = meta_info.logprobs_top_n;
+                        raw_logprobs(row, vocab, raw);
+                        meta_info.last_sample_logged = this->_record_logprob(meta_info, tok, row[tok], raw);
+                    }
+                    if (!(go_on = consume(tok))) break;
+                }
+                if (!go_on) break;
+                continue;
+            }
+            // Empty: the engine declined this step (no room for 8 more rows in its window); decode plainly.
+        }
+
+        this->profiler_list[DECODING_TIME].start();
+        buffer<bf16> yf = this->lm_engine->forward(last_sampled_token);
+        this->profiler_list[DECODING_TIME].stop(1);
+
+        this->profiler_list[SAMPLING_TIME].start();
+        int sampled_token = this->_sample(yf, meta_info);
+        this->profiler_list[SAMPLING_TIME].stop(1);
+
+        if (!consume(sampled_token)) break;
+    }
+    meta_info.decoding_duration = (uint64_t)(time_utils::cast_to_us(this->profiler_list[DECODING_TIME].get_total_time()).first) * 1e3;
+    meta_info.stop_reason = reason;
+    if (reason != EOT_DETECTED) {
+        // Cut short after sampling its last token: no engine has run that one,
+        // so the next prompt has to carry it.
+        this->token_history.pop_back();
+    }
+
+    std::cout << std::endl;
+    this->print_raw_output(result);
+    return result;
+}
+
+std::string Qwen3_5VL::show_profile() {
+    std::string ss = this->AutoModel::show_profile();
+    // Decoding has phases with unrelated costs (extend, draft, verify, commit) inside one speculate() call; the engine
+    // times them. Empty before the first cycle, so the plain tag's profile is unchanged.
+    if (auto* engine = dynamic_cast<qwen3_5vl_npu*>(this->lm_engine)) ss += engine->speculation_timing();
+    return ss;
+}
+
+void Qwen3_5VL::clear_context() {
+    this->AutoModel::clear_context();
+    // The engine counts cycles since it was loaded; a session is the runtime's notion, so the reset is here.
+    if (auto* engine = dynamic_cast<qwen3_5vl_npu*>(this->lm_engine)) engine->reset_speculation_stats();
 }
 
 std::string Qwen3_5VL::generate_with_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& input, int length_limit, std::ostream& os) {

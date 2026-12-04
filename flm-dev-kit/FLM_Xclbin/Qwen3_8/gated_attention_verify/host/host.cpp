@@ -581,7 +581,7 @@ void run_post_norm_test(const test_env& env, const std::string& ref_path) {
     buffer<bf16> npu_h2_buffer = npu_layer(input);
     time_utils::time_point end = time_utils::now();
     header_print("info", "Latency: " +
-                             std::to_string(time_utils::duration_ms(start, end).first) + " ms for " +
+                             std::to_string((time_utils::duration_us(start, end).first / 1000.0)) + " ms for " +
                              std::to_string(L) + " rows");
 
     // TEMPORARY probe: does one app survive more than one dispatch? The scored
@@ -602,12 +602,14 @@ void run_post_norm_test(const test_env& env, const std::string& ref_path) {
             const int cur = CTX + i * L;
             if (cur + L > npu_layer.max_context()) break;
             npu_layer.set_context_offset(cur);
+            time_utils::time_point r0 = time_utils::now();
             buffer<bf16> again = npu_layer(input);
+            const double rep_ms = (time_utils::duration_us(r0, time_utils::now()).first / 1000.0);
             size_t diff = 0;
             for (size_t j = 0; j < again.size(); j++)
                 if ((float)again[j] != (float)npu_h2_buffer[j]) diff++;
             header_print("info", "repeat dispatch " << (i + 1) << " at cursor " << cur
-                         << ": ok, h2[0] = " << (float)again[0] << ", "
+                         << ": " << rep_ms << " ms, h2[0] = " << (float)again[0] << ", "
                          << diff << " of " << again.size() << " words differ from pass 1"
                          << (i == 0 ? " (must be 0 -- same cursor, same input)" : ""));
         }
@@ -767,8 +769,11 @@ int main(int argc, char** argv) {
     // Leave `embed` empty in that case; check_embeddings() skips itself and the
     // test takes its input from the reference dump either way.
     buffer<bf16> embed;
+    // Qwen3.5-4B ties the table to lm_head and ships only lm_head.weight.
     const std::string embed_dtype =
-        q4nx_model->get_tensor_metadata("model.embed_tokens.weight").dtype;
+        q4nx_model->has_tensor("model.embed_tokens.weight")
+            ? q4nx_model->get_tensor_metadata("model.embed_tokens.weight").dtype
+            : std::string("absent");
     if (embed_dtype == "BF16" || embed_dtype == "F16") {
         q4nx_model->load_weights(embed, "model.embed_tokens.weight");
         header_print("info", "Embedding weights:");

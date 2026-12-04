@@ -19,12 +19,14 @@
 std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader& downloader, program_args_t& args,
                                             flm_rt::device* npu_device) {
     auto server = std::make_unique<WebServer>(args.host, args.port, args.cors);
+    server->set_allow_request_half_close(args.allow_request_half_close);
     server->set_idle_timeout(std::chrono::seconds(args.idle_timeout));
     server->set_read_timeout(std::chrono::seconds(args.read_timeout));
     server->set_write_timeout(std::chrono::seconds(args.write_timeout));
     server->set_max_requests_per_connection(static_cast<unsigned>(args.max_requests_per_connection));
     server->set_cors_origins(args.cors_origins);
     auto rest_handler = std::make_shared<RestHandler>(models, downloader, args, npu_device);
+    server->set_chat_classifier([rest_handler](const json& body) { return rest_handler->warm_chat_target(body); });
 
     // Register Ollama-compatible routes
     server->register_handler("POST", "/api/show",
@@ -112,15 +114,16 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
 
     // Add NPU status endpoint
     server->register_handler("GET", "/api/npu/status",
-        [](const http::request<http::string_body>& req,
+        [host = server.get()](const http::request<http::string_body>& req,
            std::function<void(const json&)> send_response,
            std::function<void(const json&, bool)> send_streaming_response,
            std::shared_ptr<HttpSession> session,
            std::shared_ptr<CancellationToken> cancellation_token) {
+            const auto status = host->accelerator_status();
             json response = {
-                {"npu_available", AcceleratorAccessManager::is_npu_available()},
-                {"active_requests", AcceleratorAccessManager::get_active_npu_requests()},
-                {"message", AcceleratorAccessManager::is_npu_available() ? "NPU is available" : "NPU is currently in use"}
+                {"npu_available", status.active == 0},
+                {"active_requests", status.active},
+                {"message", status.active == 0 ? "NPU is available" : "NPU is currently in use"}
             };
             send_response(response);
         });
@@ -147,10 +150,10 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
                         {"own_utilization_percent", d.usage.own}, {"memory_shared_bytes", d.shared},
                         {"memory_dedicated_bytes", d.dedicated}};
             };
-            const auto [busy, queued] = host->accelerator_status();
+            const auto [active, queued] = host->accelerator_status();
             send(json{{"devices", {row("npu", sample.npu), row("gpu", sample.gpu)}},
                       {"system_memory_available_bytes", sample.available}, {"sampled_at", sample.sampled_at},
-                      {"server", {{"accelerator_busy", busy}, {"queued_requests", queued}}}});
+                      {"server", {{"accelerator_busy", active != 0}, {"queued_requests", queued}}}});
         });
 
     // Add OpenAI endpoints
@@ -226,11 +229,9 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
                       std::function<void(const json&, bool)> send_streaming_response,
                       std::shared_ptr<HttpSession> session,
                       std::shared_ptr<CancellationToken> cancellation_token) {
-            json request_json;
-            if (!req.body().empty()) {
-                request_json = json::parse(req.body());
-            }
-            rest_handler->handle_openai_chat_completion(std::move(request_json), send_response, send_streaming_response, cancellation_token);
+            auto& chat = session->chat_request;
+            rest_handler->handle_openai_chat_completion(std::move(chat.body), send_response, send_streaming_response,
+                                                       cancellation_token, chat.target);
         });
 
     server->register_handler("POST", "/v1/messages",

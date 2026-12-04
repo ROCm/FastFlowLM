@@ -2,10 +2,10 @@
 // Portions of this file consist of AI-generated content.
 //
 // switch_files.cpp : write the aie2p-launchlib switches of a package for the Qwen3.5 prefill (no NPU, no XRT).
-//   switch_files --package DIR --out DIR --apps mm,conv,gdn,attn [--pairs a:b,c:d,...] [--file qwen3_5.switches]
+//   switch_files --package DIR --out DIR --apps mm,conv,gdn,attn [--pairs a:b,c:d,...] [--cold a,b] [--file qwen3_5.switches]
 // Writes OUT/<file> (also used for the vision encoder, ../vision_switches): per kernel its instruction stream (the engine turns it into an ELF with aiebu) and
-// control packets (XRT argument 3 + packet_arg). Kernels: cold_<first app>, and <a>_then_<b> for every ordered pair, or
-// for the pairs of --pairs only.
+// control packets (XRT argument 3 + packet_arg). Kernels: cold_<app> for the apps of --cold (default: the first app),
+// and <a>_then_<b> for every ordered pair, or for the pairs of --pairs only.
 #include "launch/launch.hpp"
 
 #include <cstdio>
@@ -24,18 +24,21 @@ static std::vector<std::string> split(const std::string &s) {
 }
 
 int main(int argc, char **argv) {
-  std::string package, out, apps_arg = "mm,conv,gdn,attn", pairs_arg, file = "qwen3_5.switches";
+  std::string package, out, apps_arg = "mm,conv,gdn,attn", pairs_arg, cold_arg, file = "qwen3_5.switches";
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string o = argv[i];
     if (o == "--package") package = argv[i + 1];
     else if (o == "--out") out = argv[i + 1];
     else if (o == "--apps") apps_arg = argv[i + 1];
     else if (o == "--pairs") pairs_arg = argv[i + 1];
+    else if (o == "--cold") cold_arg = argv[i + 1];
     else if (o == "--file") file = argv[i + 1];
   }
   try {
     const auto apps = split(apps_arg);
-    std::vector<launch::Config> cfg{launch::cold(apps[0])};
+    std::vector<launch::Config> cfg;
+    for (const std::string &a : cold_arg.empty() ? std::vector<std::string>{apps[0]} : split(cold_arg))
+      cfg.push_back(launch::cold(a));
     if (pairs_arg.empty()) {
       for (auto &a : apps)
         for (auto &b : apps)

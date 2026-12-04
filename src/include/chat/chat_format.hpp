@@ -19,6 +19,7 @@ enum class chat_format_kind {
     HARMONY,        // <|channel|>analysis / commentary to=functions.f / final           (gpt-oss)
     GLM_XML,        // <tool_call>f<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>  (Laguna, GLM-4.5)
     INKLING,        // <|message_model|>f<|content_invoke_tool_json|>{"name":"f","args":{..}}<|end_message|> (Inkling 2)
+    MINICPM_XML,    // <function name="f"><param name="k">v</param></function>, v in CDATA when it holds < & or \n (MiniCPM5)
 };
 
 /// \brief Everything the parser needs to know about one model's output syntax
@@ -84,7 +85,8 @@ chat_call_head chat_format_call_head(const chat_format_spec& spec, const std::st
 /// \return its index, or npos when the text does not close the block (yet)
 /// \note A Qwen XML value may hold the end tag itself: the block's own follows the
 ///       call's "</function>". A call that left that out ends at the first end tag,
-///       which the next call, or the end of the output, settles.
+///       which the next call, or the end of the output, settles. A MiniCPM XML call
+///       ends at the first "</function>" outside a CDATA section.
 size_t chat_format_tool_end(const chat_format_spec& spec, const std::string& text, size_t from, bool is_partial,
                             size_t& hold);
 

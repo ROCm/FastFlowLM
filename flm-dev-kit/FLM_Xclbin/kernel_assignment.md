@@ -66,6 +66,7 @@ the toolchain CI uses, or after `source setup.sh` with a local toolchain. The ke
 - [Qwen3.6 MoE](#qwen36-moe)
 - [Qwen3.8 MTP](#qwen38-mtp)
 - [Hy-Memory](#hy-memory)
+- [MiniCPM5](#minicpm5)
 - [MiniCPM-V](#minicpm-v)
 - [GPT-OSS](#gpt-oss)
 - [LiquidAI/LFM](#liquidailfm)
@@ -270,8 +271,10 @@ columns on each of the two DDR channels.
 | `qwen3_5.switches` | `xclbins-Qwen3_5_prefill_switches` | Peano |
 | `qwen3_5_acc16.switches` | `xclbins-Qwen3_5_prefill_switches_acc16` | Peano |
 | `qwen3_5_decode.switches` | `xclbins-Qwen3_5_decode_switches` | Peano |
+| `qwen3_5_verify.switches` | `xclbins-Qwen3_5_verify_switches` | Peano |
 | `qwen3_5_vision.switches` | `xclbins-Qwen3_5_vision_switches` | Peano |
 | `qwen3_5_vision_acc16.switches` | `xclbins-Qwen3_5_vision_switches_acc16` | Peano |
+| `verify.xclbin` | `xclbins-Qwen3_5_verify_switches` | Peano |
 | `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_5_4B-VISION-ATTENTION` | Peano |
 | `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_QWEN3_5_4B-VISION-MM` | Peano |
 | `vision_mm_acc16.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_VISION` | Peano |
@@ -290,6 +293,12 @@ the same for the vision encoder: its attention runs in the hardware context of `
 `Qwen3_5/vision_switches/README.md`); `QWEN35_VISION_NO_SWITCH=1` turns it off. `qwen3_5_decode.switches` lets the
 decode's q4_k lm_head run in the hardware context of `layer.xclbin` (see `Qwen3_5/decode_switches/README.md`);
 `QWEN35_DECODE_NO_SWITCH=1` turns it off.
+
+Speculative decoding (`qwen3.5-dflash2:4b`, which uses this folder) adds `verify.xclbin`, the 8-row verify context,
+with `qwen3_5_verify.switches`: the 8-row gated delta net and attention layers (`Qwen3_8/gate_delta_net_verify` and
+`Qwen3_8/gated_attention_verify` built for the 4B), the 8-row q4_k lm_head (`Qwen3_5/lm_head8`) and the DFlash2
+drafter (`Qwen3_5/dflash2_layer`) as apps of one hardware context (`Qwen3_5/verify_switches` builds both). The XRT
+engine only; HRX runs `qwen3.5-dflash2:4b` as plain decode.
 
 #### `qwen3.5:9b` → `Qwen3.5-9B-NPU2`
 
@@ -595,6 +604,22 @@ the sliding-window CU, so the array is never reconfigured mid-layer.
 | `moe_layer.xclbin` | `xclbins-Hy_mem_30BA3B_moe_decoding` | Peano |
 | `lm_head.xclbin` | `xclbins-Hy_mem_30BA3B_lm_head_npu_bin` | Peano |
 | `prefill_overlay.xclbin` | `xclbins-Hy_mem_30BA3B_prefill_overlay` | Peano |
+
+### MiniCPM5
+
+#### `minicpm5:15b-a2.5b` → `MiniCPM5-15B-A2.5B-NPU2`
+
+OpenBMB MiniCPM5-15B-A2.5B (MoE). One layer xclbin serves all 28 layers: layer 0's dense MLP
+(8,192 wide) runs as 16 fixed experts of 512 on the MoE overlay. Batched prefill has its own
+overlay: the Hy-Memory prefill attention (the same 32 q / 4 kv heads of 128 after the host
+duplicates the 2 KV heads) beside a bfp16 dequant_mm with a run-time row count and a fused GLU,
+reading the decode weight buffers.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `moe_layer.xclbin` | `xclbins-MiniCPM5_moe_decoding` | Peano |
+| `lm_head.xclbin` | `xclbins-MiniCPM5_lm_head_npu_bin` | Peano |
+| `prefill_overlay.xclbin` | `xclbins-MiniCPM5_prefill_overlay` | Peano |
 
 ### MiniCPM-V
 
