@@ -80,8 +80,8 @@ void generate_gemma4_vision_rotary_pos_emb(
         inv_freq[j] = 1.0f / std::pow(theta, (float)(j * 2) / (float)spatial_dim);
     }
 
-    cos_emb.assign(seq_len_padded * head_dim, bf16(0.0f));
-    sin_emb.assign(seq_len_padded * head_dim, bf16(0.0f));
+    cos_emb.assign((size_t)seq_len_padded * head_dim, bf16(0.0f));
+    sin_emb.assign((size_t)seq_len_padded * head_dim, bf16(0.0f));
 
     for (int img = 0; img < (int)grid_pairs_per_image.size(); img++) {
         const int num_patches = seq_len_per_image[img];

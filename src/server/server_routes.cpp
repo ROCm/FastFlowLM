@@ -22,6 +22,7 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
     server->set_idle_timeout(std::chrono::seconds(args.idle_timeout));
     server->set_read_timeout(std::chrono::seconds(args.read_timeout));
     server->set_write_timeout(std::chrono::seconds(args.write_timeout));
+    server->set_max_requests_per_connection(static_cast<unsigned>(args.max_requests_per_connection));
     server->set_cors_origins(args.cors_origins);
     auto rest_handler = std::make_shared<RestHandler>(models, downloader, args, npu_device);
 

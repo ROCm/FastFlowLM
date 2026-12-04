@@ -67,6 +67,7 @@ struct program_args_t {
     int idle_timeout = 5;
     int read_timeout = 30;
     int write_timeout = 30;
+    int max_requests_per_connection = 100;
     int port = -1; // default port
     bool cors = true;  // same default as the --cors option
     // --cors-origins: origins allowed besides the local ones (comma-separated; "*" = any)

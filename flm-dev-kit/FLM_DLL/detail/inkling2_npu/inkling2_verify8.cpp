@@ -680,7 +680,7 @@ void inkling2_verify8::add_experts(int j, int R) {
     s->rtp_write(HUB, HUB_ARGS + 4 * 16, (uint32_t)x8);
     s->rtp_write(HUB, HUB_ARGS + 4 * 17, (uint32_t)(x8 >> 32));
     s->rtp_write(HUB, HUB_ARGS + 4 * 19, (uint32_t)(8 * UNIT));
-    s->rtp_write(HUB, HUB_ARGS + 4 * 20, (uint32_t)HOST_C);
+    s->rtp_write(HUB, HUB_ARGS + 4 * 20, (uint32_t)this->host_c);
     s->rtp_write(HUB, HUB_ARGS + 4 * 21, (uint32_t)R);
     for (int rho = 0; rho < R; rho++) {
         s->rtp_write(HUB, HUB_ARGS + 4 * 18, (uint32_t)rho);
@@ -827,8 +827,8 @@ inkling2_verify8::prep_t inkling2_verify8::prepare(int j, int stages) {
 bool inkling2_verify8::run_seg(int j, int stages) {
     if (stages == ST_HR) {
         // the visit's expert rounds for its k (built on the first use, then started again)
-        const size_t at = (size_t)j * (HOST_R + 1) + this->hs.k;
-        if (this->hr_runs.size() <= at) this->hr_runs.resize((size_t)inkling2_fused::NAPP * (HOST_R + 1));
+        const size_t at = (size_t)j * (HOST_RMAX + 1) + this->hs.k;
+        if (this->hr_runs.size() <= at) this->hr_runs.resize((size_t)inkling2_fused::NAPP * (HOST_RMAX + 1));
         prep_t& pr = this->hr_runs[at];
         if (!pr.valid) pr = prepare(j, ST_HR);
         this->want = pr.want;
@@ -1028,6 +1028,12 @@ void inkling2_verify8::host_route(int j) {
     this->t_route += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
+void inkling2_verify8::set_host_share(int c, int r) {
+    this->host_c = std::clamp(c, 0, 8 * this->R_ROUNDS);
+    this->host_r = std::clamp(r, 0, std::min(HOST_RMAX, this->R_ROUNDS));
+    this->hr_runs.clear();   // their sequences carry host_c
+}
+
 bool inkling2_verify8::run_experts(int j) {
     const auto t0 = std::chrono::steady_clock::now();
     hshare& H = this->hs;
@@ -1035,7 +1041,7 @@ bool inkling2_verify8::run_experts(int j) {
     const int* ids = H.ids;
     const int* uni = H.uni;
     const int nu = H.nt;
-    const int k = std::min(nu > HOST_C ? (nu - HOST_C + 7) / 8 : 0, HOST_R);
+    const int k = std::min(nu > this->host_c ? (nu - this->host_c + 7) / 8 : 0, this->host_r);
     H.j = j;
     H.k = k;
     H.nu = nu;

@@ -1964,7 +1964,7 @@
         },
         {
             "type": "file",
-            "oid": "164c35a009d4af811b7010398fdc01a7157d25ce",
+            "oid": "4f95386eea6c7ec38e413e76c408f71a9bca0002",
             "size": 1717,
             "path": "config.json"
         },
@@ -2086,7 +2086,7 @@
     "translategemma:4b": [
         {
             "type": "file",
-            "oid": "ae47bc8d7b0c81f69a91382953f1d4de82d31884",
+            "oid": "4f95386eea6c7ec38e413e76c408f71a9bca0002",
             "size": 1717,
             "path": "config.json"
         },
@@ -2136,7 +2136,7 @@
     "medgemma:4b": [
         {
             "type": "file",
-            "oid": "800a0f9a44558920d7d6296ed7ac8af1673efacb",
+            "oid": "4f95386eea6c7ec38e413e76c408f71a9bca0002",
             "size": 1717,
             "path": "config.json"
         },
@@ -2186,7 +2186,7 @@
     "medgemma1.5:4b": [
         {
             "type": "file",
-            "oid": "800a0f9a44558920d7d6296ed7ac8af1673efacb",
+            "oid": "4f95386eea6c7ec38e413e76c408f71a9bca0002",
             "size": 1717,
             "path": "config.json"
         },
@@ -3909,6 +3909,38 @@
             "path": "chat_template.jinja",
             "size": 7764,
             "sha256": "e84f32a23fdda27689f868aa4a1a5621f41133e51a48d7f3efcbea2839574259"
+        }
+    ],
+    "lfm2.5-core:2.6b": [
+        {
+            "type": "file",
+            "path": "LFM2.5-2.6B-Q4_G32.gguf",
+            "size": 2126656160,
+            "sha256": "8ec1e6fe7f948165ec11563503928f7f57bfa80fab49b7a8b06386c553ed2261"
+        },
+        {
+            "type": "file",
+            "path": "tokenizer.json",
+            "size": 17905598,
+            "sha256": "695be7802a0e4b8a81048f0ff5ebb7fc811a0ba5a6be63dbb24deb5a81096f41"
+        },
+        {
+            "type": "file",
+            "path": "tokenizer_config.json",
+            "size": 363,
+            "sha256": "11f1de897317b489dd09199284528382eeb17f566398b16e2039bb2266d26b09"
+        },
+        {
+            "type": "file",
+            "path": "config.json",
+            "size": 1467,
+            "sha256": "480f63fa8e1efa534ae8b92774b3b53b8d6812d62a726e9ecfc866933662f273"
+        },
+        {
+            "type": "file",
+            "path": "chat_template.jinja",
+            "size": 5443,
+            "sha256": "ea663864491de7ade391839479860ca95541f892f72665c73251fbd4643b1bef"
         }
     ],
     "qwen3.5-core:4b": [

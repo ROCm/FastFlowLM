@@ -1246,6 +1246,52 @@
                 "footprint": 3.25
             }
         },
+        "lfm2.5-core": {
+            "2.6b": {
+                "supported_platforms": ["dev04"],
+                "name": "LFM2.5-2.6B-core",
+                "url": "https://huggingface.co/amd/LFM2.5-2.6B-Q4_G32-GGUF/resolve/a676c5f70216cb159aded242b34104a091543385",
+                "file_url": "https://huggingface.co/api/models/amd/LFM2.5-2.6B-Q4_G32-GGUF/tree/a676c5f70216cb159aded242b34104a091543385",
+                "use_hf_token": true,
+                "size": 2144569031,
+                "default_context_length": 32768,
+                "max_prefill_len": 4096,
+                "details": {
+                    "family": "lfm2",
+                    "think": true,
+                    "think_toggleable": false,
+                    "parameter_size": "2.6B",
+                    "quantization_level": "Q4_G32"
+                },
+                "flm_min_version": "1.0.15",
+                "vlm": false,
+                "files": [
+                    "LFM2.5-2.6B-Q4_G32.gguf",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "config.json",
+                    "chat_template.jinja"
+                ],
+                "file_sources": {
+                    "tokenizer_config.json": {
+                        "url": "https://huggingface.co/LiquidAI/LFM2.5-2.6B",
+                        "revision": "7141b56cd4650af95c7c7b86983443aed050c96a"
+                    },
+                    "config.json": {
+                        "url": "https://huggingface.co/LiquidAI/LFM2.5-2.6B",
+                        "revision": "7141b56cd4650af95c7c7b86983443aed050c96a"
+                    },
+                    "chat_template.jinja": {
+                        "url": "https://huggingface.co/LiquidAI/LFM2.5-2.6B",
+                        "revision": "7141b56cd4650af95c7c7b86983443aed050c96a"
+                    }
+                },
+                "footprint": 2.14,
+                "label": [
+                    "reasoning"
+                ]
+            }
+        },
         "embed-gemma": {
             "300m": {
                 "supported_platforms": ["aie2p"],
@@ -1573,7 +1619,7 @@
                 "size": 4000000000,
                 "default_context_length": 65536,
                 "max_prefill_len": 4096,
-                "flm_min_version": "0.9.23",
+                "flm_min_version": "1.0.15",
                 "vlm": true,
                 "files": [
                     "config.json",
@@ -1607,7 +1653,7 @@
                 "default_context_length": 65536,
                 "max_prefill_len": 4096,
                 "vlm": true,
-                "flm_min_version": "0.9.34",
+                "flm_min_version": "1.0.15",
                 "files": [
                     "config.json",
                     "model.q4nx",
@@ -1640,7 +1686,7 @@
                 "default_context_length": 65536,
                 "max_prefill_len": 4096,
                 "vlm": true,
-                "flm_min_version": "0.9.43",
+                "flm_min_version": "1.0.15",
                 "files": [
                     "config.json",
                     "model.q4nx",
@@ -1673,7 +1719,7 @@
                 "default_context_length": 65536,
                 "max_prefill_len": 4096,
                 "vlm": true,
-                "flm_min_version": "0.9.43",
+                "flm_min_version": "1.0.15",
                 "files": [
                     "config.json",
                     "model.q4nx",
