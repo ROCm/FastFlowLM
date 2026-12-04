@@ -34,6 +34,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include "AutoModel/context_length.hpp"
 #include "AutoModel/modeling_gpt_oss.hpp"
 #include "AutoModel/modeling_hy_memory.hpp"
 #include "AutoModel/modeling_inkling2.hpp"
@@ -1693,6 +1694,7 @@ void RestHandler::collect_route_snapshot(const std::string& request_backend,
         c.supports_raw_image = flm::route::model_family_supports_raw_image(family);
         c.audio = caps.audio;
         c.thinking = caps.thinking;
+        c.single_turn = flm::is_single_turn(info);
         c.context_length = caps.context_length;
         c.installed = true;
 
@@ -1929,7 +1931,10 @@ RestHandler::Target RestHandler::warm_chat_target(const json& request) {
     for (const auto& record : chat_models) {
         if (!record || record->tag != tag || record->parallel_target == Target::exclusive) continue;
         const auto info = supported_models.get_model_info(tag).second;
-        if (!model_list::capabilities_of(info, ctx_length).completion) return Target::exclusive;
+        const auto caps = model_list::capabilities_of(info, ctx_length);
+        const std::string family = info.contains("details") && info["details"].is_object()
+            ? info["details"].value("family", std::string()) : std::string();
+        if (!flm::route::allows_direct_chat_model(caps.completion, family)) return Target::exclusive;
         const auto override = value_or(request, "backend", std::string());
         const auto selection = flm::backend::resolve_model_backend(info, override.empty() ? backend : override);
         if (selection.backend == record->selection.backend && selection.provider == record->selection.provider)
@@ -2362,6 +2367,7 @@ void RestHandler::handle_openai_route(const json& raw_request,
             cand.supports_raw_image = flm::route::model_family_supports_raw_image(family);
             cand.audio = caps.audio;
             cand.thinking = caps.thinking;
+            cand.single_turn = flm::is_single_turn(info);
             cand.context_length = caps.context_length;
             cand.installed = true;
             cand.warm = warm;

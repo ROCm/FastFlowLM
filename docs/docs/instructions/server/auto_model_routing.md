@@ -39,6 +39,7 @@ flm serve qwen3.5:4b --max-loaded-models 2 --decision d3:mini \
 1. **Candidate pool & capability filtering.** The router starts from locally installed chat-completion models (filtered by `--auto-models` if provided) and rejects candidates that cannot satisfy the request's required features:
    - Images (`vision`, plus `image_raw` raw RGB8 frames requiring MiniCPM-V) or audio (`audio`) input parts
    - Tool definitions (`tools`)
+   - Multi-turn chat for requests with assistant history or `continue_final_message: true`; single-turn models remain eligible for standalone requests
    - Prompt token count vs. effective context length (using the resident tokenizer when available, with a conservative heuristic fallback; `signals.estimated_prompt_tokens` is always reported with `prompt_tokens_exact: false` because candidate chat templates are not rendered prior to model selection)
    - Request reasoning / backend constraints (`backend` request field -> `--backend` -> `FLM_BACKEND` -> catalog default)
    - A single eligible model must satisfy every required feature of the request. If none does, the server returns HTTP `404` without loading or pulling any model.

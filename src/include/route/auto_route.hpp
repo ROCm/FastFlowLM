@@ -42,6 +42,7 @@ struct RequestSignals {
     bool has_raw_image = false;
     bool has_audio = false;
     bool has_tools = false;  ///< effective tools (false when tools empty or tool_choice == "none")
+    bool requires_multi_turn = false;  ///< assistant history or an assistant continuation
     bool stream = false;
     bool has_system = false;
     long long estimated_prompt_tokens = 0;
@@ -79,6 +80,7 @@ struct Candidate {
     bool supports_raw_image = false;
     bool audio = false;
     bool thinking = false;
+    bool single_turn = false;        ///< catalog label includes "single-turn"
     long long context_length = 0;
     bool installed = false;          ///< locally Ready on disk
     bool warm = false;               ///< resident on its device with matching backend/provider

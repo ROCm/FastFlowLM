@@ -4,6 +4,7 @@
 ///        Q2 capability aggregation, and the complete routing rule table.
 ///        No engine, HTTP, Boost, or file I/O.
 #include "route/auto_route.hpp"
+#include "AutoModel/context_length.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -605,6 +606,46 @@ void test_r2t2_direct_chat_and_auto_exclusion() {
     CHECK(!agg_only_r2t2.completion && !agg_only_r2t2.audio && agg_only_r2t2.context_length == 0);
 }
 
+void test_single_turn_filtering() {
+    std::printf("single-turn filtering\n");
+    auto flash = make_candidate("gemma4e-flash:e4b", "npu", "8B", true, false, false, true, 1024);
+    flash.single_turn = flm::is_single_turn(ojson{{"label", ojson::array({"vision", "single-turn"})}});
+    const auto qwen = make_candidate("qwen3:4b", "npu", "4B", false, false, false, true, 8192);
+    const DecisionAnswer hard{Difficulty::Hard, 0.9, false, 0.1};
+    const ojson user = {{"role", "user"}, {"content", "Summarize this."}};
+    ojson request = {{"messages", ojson::array({user})}};
+    const auto single = extract_request_signals(request, false);
+    const auto largest = select_route(single, hard, {qwen, flash}, {}, {});
+    CHECK(largest.ok && largest.model == flash.tag && largest.rule == "hard-largest");
+    CHECK(select_route(single, hard, {flash}, {}, {}).ok);
+    for (const auto& flag : {ojson(false), ojson(nullptr)}) {
+        request["continue_final_message"] = flag;
+        CHECK(!extract_request_signals(request, false).requires_multi_turn);
+    }
+    request["continue_final_message"] = true;
+    CHECK(extract_request_signals(request, false).requires_multi_turn);
+
+    // A tool-calling assistant turn counts even without text content.
+    const ojson calls = ojson::array({ojson{{"id", "call_1"}, {"type", "function"},
+        {"function", {{"name", "lookup"}, {"arguments", "{}"}}}}});
+    const ojson assistant_call = {{"role", "assistant"}, {"content", nullptr}, {"tool_calls", calls}};
+    const ojson result = {{"role", "tool"}, {"tool_call_id", "call_1"}, {"content", "Ready"}};
+    const ojson assistant_prefix = {{"role", "assistant"}, {"content", "The summary is"}};
+    const ojson history = {{"messages", ojson::array({user, assistant_call, result})}};
+    const ojson continuation = {{"messages", ojson::array({user, assistant_prefix})},
+                                {"continue_final_message", true}};
+    for (const auto& body : {history, continuation}) {
+        const auto signals = extract_request_signals(body, false);
+        CHECK(signals.requires_multi_turn);
+        const auto routed = select_route(signals, hard, {qwen, flash}, {}, {});
+        CHECK(routed.ok && routed.model == qwen.tag && routed.rule == "single-candidate");
+        const auto only_flash = select_route(signals, hard, {flash}, {}, {});
+        CHECK(!only_flash.ok && only_flash.error_message.find("multi-turn") != std::string::npos);
+        CHECK(only_flash.evaluations.size() == 1 && !only_flash.evaluations.front().eligible &&
+              only_flash.evaluations.front().rejected_reason == "missing:multi_turn");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -615,6 +656,7 @@ int main() {
     test_q2_capability_aggregation();
     test_routing_truth_table();
     test_r2t2_direct_chat_and_auto_exclusion();
+    test_single_turn_filtering();
     if (failures) {
         std::printf("%d check(s) failed\n", failures);
         return 1;

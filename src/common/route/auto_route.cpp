@@ -156,6 +156,10 @@ RequestSignals extract_request_signals(const ojson& request, bool tools_effectiv
     if (const auto st = request.find("stream"); st != request.end() && st->is_boolean()) {
         sig.stream = st->get<bool>();
     }
+    if (const auto continuation = request.find("continue_final_message");
+        continuation != request.end() && continuation->is_boolean()) {
+        sig.requires_multi_turn = continuation->get<bool>();
+    }
     sig.has_tools = tools_effective;
 
     size_t text_bytes = 0;
@@ -169,6 +173,7 @@ RequestSignals extract_request_signals(const ojson& request, bool tools_effectiv
             if (!msg.is_object()) continue;
             const std::string role = (msg.contains("role") && msg["role"].is_string())
                 ? msg["role"].get<std::string>() : std::string();
+            sig.requires_multi_turn = sig.requires_multi_turn || role == "assistant";
             const bool is_sys = (role == "system" || role == "developer");
 
             const auto content = msg.find("content");
@@ -446,6 +451,7 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
     bool missing_raw_image = false;
     bool missing_audio = false;
     bool missing_tools = false;
+    bool missing_multi_turn = false;
     bool missing_context = false;
 
     for (const auto& c : all_candidates) {
@@ -468,6 +474,10 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
         if (signals.has_tools && !c.tools) {
             deficits.push_back("tools");
             missing_tools = true;
+        }
+        if (c.single_turn && signals.requires_multi_turn) {
+            deficits.push_back("multi_turn");
+            missing_multi_turn = true;
         }
         if (c.context_length > 0 && signals.estimated_prompt_tokens > c.context_length) {
             deficits.push_back("context_length");
@@ -502,6 +512,7 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
     if (signals.has_raw_image && missing_raw_image) reqs.push_back("raw_rgb8_image");
     if (signals.has_audio && missing_audio) reqs.push_back("audio");
     if (signals.has_tools && missing_tools) reqs.push_back("tools");
+    if (missing_multi_turn) reqs.push_back("multi-turn chat (assistant history or continue_final_message)");
     if (missing_context) {
         reqs.push_back("context >= " + std::to_string(signals.estimated_prompt_tokens) + " estimated tokens");
     }
