@@ -11,17 +11,25 @@
 ///       --logits: <key> <pos> <id>:<logprob> x 100, the next-token distribution after pos, most likely first
 ///       --chunk N    tokens per forward pass (default 512)
 ///       --max-len N  cache length (default 4096)
+///       --npu X      run the decode products (passes of one token) on the NPU with decode.xclbin X (XRT builds);
+///                    Q4M_NPU_PROF=1 prints the per-product profile after every prompt
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <numeric>
 #include <string>
 #include <vector>
 
 #include "../qwen4_moe_host.hpp"
+#ifndef FLM_USE_HRX
+#include "../qwen4_moe_decode.hpp"
+#include "npu_utils/npu_utils.hpp"
+#endif
 
 using namespace q4m;
 
@@ -74,10 +82,12 @@ size_t write_logits(model& m, const std::string& key, const std::vector<int>& id
 int main(int argc, char** argv) {
     bool logits = false;
     int chunk = 512, max_len = 4096;
+    std::string npu;
     std::vector<std::string> args;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--logits") logits = true;
+        else if (a == "--npu" && i + 1 < argc) npu = argv[++i];
         else if (a == "--chunk" && i + 1 < argc) chunk = std::stoi(argv[++i]);
         else if (a == "--max-len" && i + 1 < argc) max_len = std::stoi(argv[++i]);
         else args.push_back(a);
@@ -104,6 +114,24 @@ int main(int argc, char** argv) {
         std::printf("model.q4nx: %d tensors located (all), n-gram table %zu rows, load %.0f ms\n", m.tensors_located(),
                     m.ple().rows(), ms);
 
+#ifndef FLM_USE_HRX
+        std::unique_ptr<xrt::device> dev;
+        std::unique_ptr<npu_xclbin_manager> mgr;
+        std::unique_ptr<npu_decode> nd;
+        if (!npu.empty()) {
+            const auto tn = std::chrono::steady_clock::now();
+            dev = std::make_unique<xrt::device>(0);
+            mgr = std::make_unique<npu_xclbin_manager>(npu_device::device_npu2, dev.get(), false);
+            nd = std::make_unique<npu_decode>(*mgr, npu, m.w());
+            m.set_backend(nd.get());
+            std::printf("npu decode: %.2f GB of weights, setup %.1f s\n", nd->weight_bytes() / 1e9,
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - tn).count());
+        }
+        const bool prof = std::getenv("Q4M_NPU_PROF") != nullptr;
+#else
+        if (!npu.empty()) throw std::runtime_error("--npu needs an XRT build");
+#endif
+
         std::ifstream pf(args[1]);
         if (!pf) throw std::runtime_error("cannot open " + args[1]);
         const auto prompts = nlohmann::json::parse(pf);
@@ -122,6 +150,9 @@ int main(int argc, char** argv) {
             if (logits)
                 std::fprintf(stderr, "%s %zu tokens %.1f s\n", key.c_str(), ids.size(),
                              std::chrono::duration<double>(std::chrono::steady_clock::now() - tk).count());
+#ifndef FLM_USE_HRX
+            if (nd && prof) nd->print_profile((int)ids.size());
+#endif
         }
         const double gms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
         if (out != stdout) std::fclose(out);

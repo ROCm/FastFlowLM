@@ -195,6 +195,27 @@ inline __m512 load_bf16x16(const u16* p) {
 /// \brief the model.q4nx tensors, located in place (safetensors container)
 class q4nx_file;
 
+/// \brief the matrix products of one decode token on another device (the NPU): forward() and lm_head() call them for
+///        a single token when a backend is set, and do the rest (norms, gates, attention, the delta rule) themselves
+class mv_backend {
+public:
+    virtual ~mv_backend() = default;
+    /// \brief mixer 0 = layer il's hc_attn, 1 = its hc_ffn, 2 = hc_head (il = NL): lo[HC_RANK] = down . xn[HCD]
+    virtual void hc_down(int il, int mixer, const float* xn, float* lo) = 0;
+    /// \brief gate[HCD] = up . lo[HC_RANK]
+    virtual void hc_up(int il, int mixer, const float* lo, float* gate) = 0;
+    /// \brief GDN layer: y = [qkv | z | alpha | beta] . x (IN_GDN rows); attention layer: y = [q | k | v] . x (IN_ATTN)
+    virtual void in_proj(int il, const float* x, float* y) = 0;
+    /// \brief out[D] = ssm_out . o[GVD] (GDN) or o_proj . o[QD] (attention)
+    virtual void out_proj(int il, const float* o, float* out) = 0;
+    /// \brief out[D] = the whole MoE block of x[D]: routed experts + gated shared expert
+    virtual void moe(int il, const float* x, float* out) = 0;
+    /// \brief logits[VOCAB] = lm_head . head[D]
+    virtual void lm_head(const float* head, float* logits) = 0;
+};
+constexpr int IN_GDN = GCONV_CH + GVD + 2 * GV_H;   // 12352
+constexpr int IN_ATTN = 2 * QD + 2 * KVD;           // 9216
+
 /// \brief the whole model on the host, one sequence
 class model {
 public:
@@ -235,12 +256,17 @@ public:
     const weights& w() const;
     const ple_table& ple() const;
 
+    /// \brief single-token passes take their matrix products from be (null: the host). Q4M_NPU_CHECK=1 also runs
+    ///        each on the host and prints the relative error to stderr (the backend's result goes on).
+    void set_backend(mv_backend* be) { be_ = be; }
+
     struct state;   // caches + the sequence position
 private:
     std::unique_ptr<q4nx_file> file_;
     std::unique_ptr<weights> w_;
     std::unique_ptr<ple_table> ple_;
     std::unique_ptr<state> s_;
+    mv_backend* be_ = nullptr;
     int located_ = 0;
 };
 

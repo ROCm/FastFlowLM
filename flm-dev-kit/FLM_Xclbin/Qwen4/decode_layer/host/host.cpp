@@ -370,8 +370,14 @@ static int stream_test(const std::string& mode, int argc, char** argv) {
         run.start();
         if (wait_run(run, 5000) != ERT_CMD_STATE_COMPLETED) return 2;
     }
+    // REUSE=1: one prebuilt run, restarted (the engine's way)
+    const bool reuse = getenv("REUSE") && atoi(getenv("REUSE"));
+    xrt::run pre = app.create_run(in, out);
     const auto t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < iters; i++) app(in, out);
+    for (int i = 0; i < iters; i++) {
+        if (reuse) { pre.start(); pre.wait(); }
+        else app(in, out);
+    }
     const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / std::max(iters, 1);
     out.sync_from_device();
     const double bytes = (double)ch_bytes * C;

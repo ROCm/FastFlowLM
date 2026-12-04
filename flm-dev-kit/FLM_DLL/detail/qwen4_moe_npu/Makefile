@@ -101,9 +101,10 @@ $(LIB_DIR)/%.o: %.cpp
 $(TARGET): $(OBJS)
 	$(CXX) $(LIB_FLAGS) -o $@ $^ $(LDFLAGS)
 
-# tools/q4m_run.cpp drives the host model alone (no NPU, no engine library)
+# tools/q4m_run.cpp drives the host model (no engine library); --npu <decode.xclbin> runs the decode products on the NPU
 harness: directories
-	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/q4m_run tools/q4m_run.cpp qwen4_moe_host.cpp qwen4_moe_forward.cpp
+	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/q4m_run tools/q4m_run.cpp qwen4_moe_host.cpp qwen4_moe_forward.cpp \
+		qwen4_moe_decode.cpp $(LDFLAGS)
 
 clean:
 	rm -rf $(BUILD_DIR)

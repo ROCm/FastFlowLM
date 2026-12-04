@@ -1,0 +1,595 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
+
+/// \file qwen4_moe_decode.cpp
+/// \brief npu_decode: the decode token's matrix products on the overlay of FLM_Xclbin/Qwen4/decode_layer
+/// \note The overlay (kernel/decode_core.cc, kernel/hub.cc, iron/decode_aie.py):
+///         channel c = shim MM2S/S2MM channel c / 8 of column c % 8, feeding one stream core; channel 8 also runs
+///         the top-k. A core takes tasks from its stream: a header unit (op, args, then x from byte X_OFF) and the
+///         task's weight units; it writes 96-float y units back.
+///         OP_GEMV_Q8: G groups of nb Q8 half blocks (16 rows) over nc column blocks, weights [g][cb][b]; y unit g
+///         = rows 16 b + i of group g.
+///         The hub (core (5, 0)) runs the MoE's expert step: after the router (OP_DOT) and the top-k it points four
+///         spare BDs of every column at the chosen experts' weights (absolute device addresses) and pushes them.
+///       A dense product is one round: its column blocks split S ways (nc <= 16 per task), the 16 / S channels of
+///       a split each take G groups of nb units (one task), every channel the same shape. A product of several
+///       matrices stacks their rows (in_proj: qkv | z | alpha | beta, or q | k | v).
+#ifndef FLM_USE_HRX
+#include "qwen4_moe_decode.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <thread>
+#include <vector>
+
+#include "npu_utils/npu_utils.hpp"
+
+namespace q4m {
+namespace {
+
+using clk = std::chrono::steady_clock;
+
+constexpr int UNIT = 4736, X_OFF = 128, Y_UNIT = 96;
+constexpr size_t Y_BYTES = Y_UNIT * sizeof(float);
+constexpr int CH = 16;
+constexpr int OP_EXPERT = 3, OP_DOT = 4, OP_TOPK = 5, OP_GEMV_Q8 = 8;
+constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
+const npu_tiles HUB = get_tile(5, 0);
+constexpr uint32_t HUB_ARGS = 0x8200, HUB_START_LOCK = 0x1F000 + 16 * 10;
+constexpr size_t GU_HALF = (size_t)8 * 8 * 2 * UNIT;   // an expert half's gate_up units: [g 8][cb 8][gate, up]
+constexpr size_t DN_HALF = (size_t)16 * 2 * 2 * UNIT;  // its down units: [g 16][cb 2][2 row blocks]
+constexpr int WAIT_MS = 5000;
+
+// io buffer (run argument 0): headers, then y
+constexpr size_t HDR = 0;                      // a dense round's headers: split s at s xu units (<= 4 units)
+constexpr size_t R_HDR = 4 * UNIT;             // router: OP_DOT, x hi + lo (2 units)
+constexpr size_t T_HDR = 6 * UNIT;             // top-k
+constexpr size_t E_HDR = 7 * UNIT;             // experts: x hi
+constexpr size_t RY = 8 * UNIT;                // router logits, 2 units (the top-k reads them back)
+constexpr size_t TY = 10 * UNIT;               // top-k: int32 ids[8], float weights[8]
+constexpr size_t EY = TY + Y_BYTES;            // experts: slot e, half r at (e + 8 r) 16 y units
+constexpr size_t YD = EY + 16 * 16 * Y_BYTES;  // a dense round's y: channel c's G units at c G
+
+npu_it_channel chn(int r) { return r ? it_channel_1 : it_channel_0; }
+
+u16 f2bf(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    u += 0x7FFF + ((u >> 16) & 1);
+    return (u16)(u >> 16);
+}
+float bf2f(u16 v) {
+    const uint32_t u = (uint32_t)v << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+float silu(float v) { return v / (1.0f + std::exp(-v)); }
+float sigmoid(float v) { return 1.0f / (1.0f + std::exp(-v)); }
+
+/// \brief rows 16 h .. 16 h + 15 of a q4nx Q8_0 block (d bf16 [g 8][row 32], q int8 [col 256][row 32]) as one unit
+///        of the kernel: d bf16 [g 8][row 16], then q [hp 2][kt 32][r 8][k 8] (row 8 hp + r, column 8 kt + k), zeros
+void q8_to_npu(u8* dst, const u8* src, int h) {
+    for (int g = 0; g < 8; g++)
+        for (int i = 0; i < 16; i++) std::memcpy(dst + 2 * (16 * g + i), src + 2 * (g * 32 + 16 * h + i), 2);
+    for (int hp = 0; hp < 2; hp++)
+        for (int kt = 0; kt < 32; kt++)
+            for (int r = 0; r < 8; r++) {
+                const int row = 16 * h + 8 * hp + r;
+                u8* d = dst + 256 + 2048 * hp + 64 * kt + 8 * r;
+                for (int k = 0; k < 8; k++) d[k] = src[512 + (8 * kt + k) * 32 + row];
+            }
+    std::memset(dst + 4352, 0, UNIT - 4352);
+}
+
+/// \brief one Q4_K block (scales u8 [8 g][32 row], mins likewise, qs [256 col][16 B] with row 2i in the low nibble of
+///        byte i, S bf16 [32], M bf16 [32]) into the kernel's order: the same 4736 bytes as scales u8 [H][par][g][r],
+///        mins likewise, qs [H][par][kt 32][r 8][k 8] nibbles (low first, col = 8 kt + k), S bf16 [H][par][r], M
+///        likewise; row = 16 H + 2 r + par
+void q4k_to_npu(u8* dst, const u8* src) {
+    for (int H = 0; H < 2; H++)
+        for (int par = 0; par < 2; par++) {
+            const int hp = 2 * H + par;
+            for (int r = 0; r < 8; r++) {
+                const int row = 16 * H + 2 * r + par;
+                for (int g = 0; g < 8; g++) {
+                    dst[hp * 64 + g * 8 + r] = src[g * 32 + row];
+                    dst[256 + hp * 64 + g * 8 + r] = src[256 + g * 32 + row];
+                }
+                std::memcpy(dst + 4608 + hp * 16 + 2 * r, src + 4608 + 2 * row, 2);
+                std::memcpy(dst + 4672 + hp * 16 + 2 * r, src + 4672 + 2 * row, 2);
+            }
+        }
+    for (int H = 0; H < 2; H++)
+        for (int kt = 0; kt < 32; kt++) {
+            u8* d0 = dst + 512 + 2048 * H + 32 * kt;   // par 0
+            u8* d1 = d0 + 1024;                        // par 1
+            for (int r = 0; r < 8; r++)
+                for (int k = 0; k < 8; k += 2) {
+                    // byte 8 H + r of a column: row 16 H + 2 r (low nibble), 16 H + 2 r + 1 (high)
+                    const u8 a = src[512 + (8 * kt + k) * 16 + 8 * H + r], b = src[512 + (8 * kt + k + 1) * 16 + 8 * H + r];
+                    d0[(r * 8 + k) / 2] = (u8)((a & 0x0F) | (b << 4));
+                    d1[(r * 8 + k) / 2] = (u8)((a >> 4) | (b & 0xF0));
+                }
+        }
+}
+
+/// \brief the shape of a dense round and where its weights sit in their buffer
+struct round_t {
+    int K = 0;       // columns
+    int U = 0;       // 16-row units of the stacked rows
+    int S = 1;       // column splits
+    int nc = 0;      // column blocks per task
+    int nb = 0;      // units per group
+    int G = 0;       // groups per channel
+    int xu = 0;      // header units per split
+    size_t w_off = 0, w_ch = 0;   // bytes: channel c's weights at w_off + c w_ch
+
+    int rows() const { return 16 * U; }
+    int cps() const { return CH / S; }
+    size_t bytes() const { return CH * w_ch; }
+    size_t y_bytes() const { return (size_t)CH * G * Y_BYTES; }
+    size_t hdr_bytes() const { return (size_t)S * xu * UNIT; }
+};
+
+/// \brief the round of the stacked matrices (rows N, all K columns) at byte w_off: nb and G minimize the streamed
+///        units plus one per group (a group's y and x pass), ties to the larger nb
+round_t plan(int N, int K, size_t w_off) {
+    if (N % 32 || K % 256) throw std::runtime_error("qwen4_moe npu: a dense product of " + std::to_string(N) + " x " + std::to_string(K));
+    round_t r;
+    r.K = K;
+    r.U = N / 16;
+    const int cols = K / 256;
+    r.S = (cols + 15) / 16;
+    while (cols % r.S || CH % r.S) r.S++;
+    r.nc = cols / r.S;
+    const int per = (r.U + r.cps() - 1) / r.cps();
+    int best = 1 << 30;
+    for (int nb = 1; nb <= 6; nb++) {
+        const int G = (per + nb - 1) / nb, cost = G * (nb + 1);
+        if (cost <= best) { best = cost; r.nb = nb; r.G = G; }
+    }
+    r.xu = (X_OFF + r.nc * 512 + UNIT - 1) / UNIT;
+    r.w_off = w_off;
+    r.w_ch = (size_t)r.G * r.nc * r.nb * UNIT;
+    if (r.S * r.xu * UNIT > (int)R_HDR) throw std::runtime_error("qwen4_moe npu: dense headers overflow");
+    return r;
+}
+
+int rows_of(std::initializer_list<qmat> parts) {
+    int n = 0;
+    for (const qmat& q : parts) n += q.N;
+    return n;
+}
+
+/// \brief the weights of a round into its buffer: the stacked Q8_0 matrices parts, zero units past their rows
+void pack(const round_t& r, const std::vector<qmat>& parts, u8* base) {
+    int rows = 0;
+    for (const qmat& q : parts) {
+        if (q.fmt != qfmt::q80 || q.K != r.K || !q.data) throw std::runtime_error("qwen4_moe npu: a dense weight is not Q8_0 of the planned shape");
+        rows += q.N;
+    }
+    if (rows != r.rows()) throw std::runtime_error("qwen4_moe npu: dense rows do not match the plan");
+    std::vector<int> first(parts.size() + 1, 0);   // the first unit of each part
+    for (size_t p = 0; p < parts.size(); p++) first[p + 1] = first[p] + parts[p].N / 16;
+    const int64_t n = (int64_t)CH * r.G * r.nc * r.nb;
+    #pragma omp parallel for schedule(static)
+    for (int64_t i = 0; i < n; i++) {
+        const int b = (int)(i % r.nb), cb = (int)(i / r.nb % r.nc), g = (int)(i / ((int64_t)r.nb * r.nc) % r.G);
+        const int c = (int)(i / ((int64_t)r.nb * r.nc * r.G));
+        const int s = c / r.cps(), u = ((c % r.cps()) * r.G + g) * r.nb + b;
+        u8* dst = base + r.w_off + c * r.w_ch + (((size_t)g * r.nc + cb) * r.nb + b) * UNIT;
+        if (u >= r.U) { std::memset(dst, 0, UNIT); continue; }
+        size_t p = 0;
+        while (u >= first[p + 1]) p++;
+        const int lu = u - first[p];
+        q8_to_npu(dst, parts[p].block(lu / 2, s * r.nc + cb), lu % 2);
+    }
+}
+
+/// \brief y[rows] from the round's y units (splits summed)
+void gather(const round_t& r, const float* Yf, float* y) {
+    if (r.S > 1) std::fill(y, y + r.rows(), 0.0f);
+    for (int c = 0; c < CH; c++)
+        for (int g = 0; g < r.G; g++)
+            for (int b = 0; b < r.nb; b++) {
+                const int u = ((c % r.cps()) * r.G + g) * r.nb + b;
+                if (u >= r.U) continue;
+                const float* src = Yf + ((size_t)c * r.G + g) * Y_UNIT + 16 * b;
+                float* dst = y + 16 * u;
+                if (r.S > 1) for (int i = 0; i < 16; i++) dst[i] += src[i];
+                else std::memcpy(dst, src, 16 * sizeof(float));
+            }
+}
+
+/// \brief the round's commands: per channel its y, its header (the split's x), its weights (run argument 1); then
+///        wait for every channel's y
+void seq_round(npu_sequence* seq, const round_t& r) {
+    for (int c = 0; c < CH; c++) {
+        const int col = c % 8, rr = c / 8, s = c / r.cps();
+        seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(8 + rr), chn(rr), {0, 0, 0, (uint32_t)((YD + c * r.G * Y_BYTES) / 4)},
+                               {1, 1, 1, (uint32_t)(r.G * Y_UNIT)}, {0, 0, 0, 1});
+        seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(2 * rr), chn(rr), {0, 0, 0, (uint32_t)(HDR + (size_t)s * r.xu * UNIT)},
+                               {1, 1, 1, (uint32_t)(r.xu * UNIT)}, {0, 0, 0, 1});
+        seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(2 * rr + 1), chn(rr), {0, 0, 0, (uint32_t)(r.w_off + c * r.w_ch)},
+                               {1, 1, 1, (uint32_t)r.w_ch}, {0, 0, 0, 1});
+    }
+    for (int c = 0; c < CH; c++) seq->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
+}
+
+enum prof_cat { P_HCD, P_HCU, P_IN, P_OUT, P_SHGU, P_MOE, P_LM, P_N };
+const char* const PROF_NAME[P_N] = {"hc_down", "hc_up", "in_proj", "out_proj", "sh_gate_up", "moe", "lm_head"};
+
+}  // namespace
+
+struct npu_decode::Impl {
+    const weights* w = nullptr;
+    npu_app_manager* am = nullptr;
+    std::vector<std::unique_ptr<npu_app>> apps;
+    std::unique_ptr<buffer<u8>> io;
+    // per layer: the dense weights + router, the experts' gate_up and down; the head mixer; lm_head
+    std::vector<std::unique_ptr<buffer<u8>>> lbo, gu, dn;
+    std::unique_ptr<buffer<u8>> head, lm;
+    size_t weight_bytes = 0;
+
+    // rounds (the layer buffer: hcd_a hcu_a hcd_f hcu_f shgu shd router out in; the head buffer: hcd hcu as hcd_a hcu_a)
+    round_t hcd_a, hcu_a, hcd_f, hcu_f, shgu, shd, out, in_g, in_a, lmr;
+    size_t router_off = 0;
+    npu_app *a_hcd_a = nullptr, *a_hcu_a = nullptr, *a_hcd_f = nullptr, *a_hcu_f = nullptr, *a_shgu = nullptr, *a_out = nullptr,
+            *a_in_g = nullptr, *a_in_a = nullptr, *a_lm = nullptr;
+    std::vector<npu_app*> a_moe;
+
+    struct layer_runs { xrt::run hcd_a, hcu_a, hcd_f, hcu_f, shgu, out, in, moe; };
+    std::vector<layer_runs> runs;
+    xrt::run head_hcd, head_hcu, lm_run;
+
+    struct prof { long calls = 0; double run_ms = 0, total_ms = 0, bytes = 0; } pf[P_N];
+
+    npu_app* new_app() {
+        apps.push_back(std::make_unique<npu_app>(am->create_app()));
+        return apps.back().get();
+    }
+
+    npu_app* dense_app(const round_t& r) {
+        npu_app* a = new_app();
+        npu_sequence* seq = a->seq();
+        seq->clear_cmds();
+        seq_round(seq, r);
+        seq->cmds2seq();
+        return a;
+    }
+
+    /// \brief the MoE of a layer: router (16 bf16 rows per channel) + top-k + the experts (the hub reaches gu / dn at
+    ///        their device addresses), then the shared expert's down projection (round shd, header at HDR)
+    npu_app* moe_app(buffer<u8>& gub, buffer<u8>& dnb) {
+        npu_app* a = new_app();
+        npu_sequence* seq = a->seq();
+        seq->clear_cmds();
+        const uint64_t gu_a = gub.bo().address() + 0x80000000ull, dn_a = dnb.bo().address() + 0x80000000ull;
+        // the BDs the hub points at the experts: linear, not started
+        for (int col = 0; col < 8; col++)
+            for (int b = 12; b < 16; b++)
+                seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(b), chn(b & 1), {0, 0, 0, 0}, {1, 1, 1, (uint32_t)UNIT}, {0, 0, 0, 1}, -1, 0, false,
+                                       normal_cache, 15, false);
+        seq->npu_maskwrite(HUB, 0x32038, 1, 1);
+        seq->rtp_write(HUB, HUB_ARGS + 4 * 4, 0);
+        seq->rtp_write(HUB, HUB_ARGS + 4 * 11, (uint32_t)gu_a);
+        seq->rtp_write(HUB, HUB_ARGS + 4 * 12, (uint32_t)(gu_a >> 32));
+        seq->rtp_write(HUB, HUB_ARGS + 4 * 13, (uint32_t)dn_a);
+        seq->rtp_write(HUB, HUB_ARGS + 4 * 14, (uint32_t)(dn_a >> 32));
+        seq->rtp_write(HUB, HUB_ARGS + 4 * 15, 1);
+        seq->rtp_write(HUB, HUB_START_LOCK, 1);
+        // router
+        for (int c = 0; c < CH; c++) {
+            const int col = c % 8, r = c / 8;
+            seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(8 + r), chn(r), {0, 0, 0, (uint32_t)((RY + c * Y_BYTES) / 4)}, {1, 1, 1, (uint32_t)Y_UNIT},
+                                   {0, 0, 0, 1});
+            seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(2 * r), chn(r), {0, 0, 0, (uint32_t)R_HDR}, {1, 1, 1, (uint32_t)(2 * UNIT)}, {0, 0, 0, 1});
+            seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(2 * r + 1), chn(r), {0, 0, 0, (uint32_t)(router_off + (size_t)c * 16 * UNIT)},
+                                   {1, 1, 1, (uint32_t)(16 * UNIT)}, {0, 0, 0, 1});
+        }
+        for (int c = 0; c < CH; c++) seq->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
+        // top-k on core (0, 4), then the expert headers; the hub pushes the weights
+        seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[0], npu_bd_id(10), it_channel_1, {0, 0, 0, (uint32_t)(TY / 4)}, {1, 1, 1, (uint32_t)Y_UNIT}, {0, 0, 0, 1});
+        seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[0], npu_bd_id(6), it_channel_1, {0, 0, 0, (uint32_t)T_HDR}, {1, 1, 1, (uint32_t)UNIT}, {0, 0, 0, 1});
+        seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[0], npu_bd_id(7), it_channel_1, {0, 0, 0, (uint32_t)RY}, {1, 1, 1, (uint32_t)(2 * UNIT)}, {0, 0, 0, 1});
+        for (int c = 0; c < CH; c++) {
+            const int col = c % 8, r = c / 8;
+            seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(8 + r), chn(r), {0, 0, 0, (uint32_t)((EY + (size_t)c * 16 * Y_BYTES) / 4)},
+                                   {1, 1, 1, (uint32_t)(16 * Y_UNIT)}, {0, 0, 0, 1});
+            seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(4 + r), chn(r), {0, 0, 0, (uint32_t)E_HDR}, {1, 1, 1, (uint32_t)UNIT}, {0, 0, 0, 1});
+        }
+        seq->npu_dma_wait(IT[0], S2MM, it_channel_1);
+        for (int c = 0; c < CH; c++) seq->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
+        seq_round(seq, shd);
+        seq->cmds2seq();
+        return a;
+    }
+
+    /// \brief start a run and wait for it. A run that does not complete leaves cores stalled, and tearing its context
+    ///        down right away can wedge the driver: mark the device suspect, hold the context past the driver's 60 s
+    ///        job timeout, then throw.
+    void exec(xrt::run& run, prof_cat cat, double bytes) {
+        const auto t0 = clk::now();
+        run.start();
+        ert_cmd_state st = ERT_CMD_STATE_TIMEOUT;
+        try { st = run.wait(std::chrono::milliseconds(WAIT_MS)); } catch (const std::exception& e) { std::fprintf(stderr, "qwen4_moe npu wait: %s\n", e.what()); }
+        if (st != ERT_CMD_STATE_COMPLETED) {
+            const char* sf = std::getenv("Q4M_SUSPECT_FILE");
+            const std::string path = sf ? sf : std::string(std::getenv("HOME") ? std::getenv("HOME") : "/tmp") + "/.npu_suspect";
+            if (FILE* f = std::fopen(path.c_str(), "w")) {
+                std::fprintf(f, "qwen4_moe %s run state %d\n", PROF_NAME[cat], (int)st);
+                std::fclose(f);
+            }
+            std::fprintf(stderr, "qwen4_moe npu: %s run did not complete (state %d); holding the context 90 s\n", PROF_NAME[cat], (int)st);
+            std::this_thread::sleep_for(std::chrono::seconds(90));
+            throw std::runtime_error(std::string("qwen4_moe npu: ") + PROF_NAME[cat] + " run did not complete");
+        }
+        prof& p = pf[cat];
+        p.calls++;
+        p.run_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+        p.bytes += bytes;
+    }
+
+    /// \brief the round's headers (x[K] as bf16, split s taking columns s nc 256 ..) at HDR
+    void write_headers(const round_t& r, const float* x) {
+        for (int s = 0; s < r.S; s++) {
+            u8* h = io->data() + HDR + (size_t)s * r.xu * UNIT;
+            const int hv[4] = {OP_GEMV_Q8, r.G, r.nc, r.nb};
+            std::memcpy(h, hv, sizeof(hv));
+            u16* xb = reinterpret_cast<u16*>(h + X_OFF);
+            const float* xs = x + (size_t)s * r.nc * 256;
+            for (int i = 0; i < r.nc * 256; i++) xb[i] = f2bf(xs[i]);
+        }
+    }
+
+    /// \brief y = the round's product of x: one run
+    void dense(const round_t& r, xrt::run& run, prof_cat cat, const float* x, float* y) {
+        const auto t0 = clk::now();
+        write_headers(r, x);
+        io->sync_range_to_device(HDR, r.hdr_bytes());
+        exec(run, cat, (double)r.bytes());
+        io->sync_range_from_device(YD, r.y_bytes());
+        gather(r, reinterpret_cast<const float*>(io->data() + YD), y);
+        pf[cat].total_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+    }
+};
+
+npu_decode::npu_decode(npu_xclbin_manager& mgr, const std::string& xclbin, const weights& w) : p_(std::make_unique<Impl>()) {
+    Impl& P = *p_;
+    P.w = &w;
+    const auto t0 = clk::now();
+    P.am = mgr.register_xclbin(xclbin);
+
+    // shapes (every layer of a kind alike; pack() checks)
+    const layer_weights& Lg = w.layer[0];
+    const layer_weights& La = w.layer[3];
+    size_t off = 0;
+    auto next = [&](int N, int K) {
+        round_t r = plan(N, K, off);
+        off += r.bytes();
+        return r;
+    };
+    P.hcd_a = next(HC_RANK, HCD);
+    P.hcu_a = next(HCD, HC_RANK);
+    P.hcd_f = next(HC_RANK, HCD);
+    P.hcu_f = next(HCD, HC_RANK);
+    P.shgu = next(2 * SFF, D);
+    P.shd = next(D, SFF);
+    P.router_off = off;
+    off += (size_t)NE * UNIT;
+    P.out = next(D, std::max(GVD, QD));
+    if (GVD != QD) throw std::runtime_error("qwen4_moe npu: ssm_out and o_proj differ in width");
+    const size_t in_off = off;
+    P.in_g = plan(rows_of({Lg.qkv, Lg.z, Lg.alpha, Lg.beta}), D, in_off);
+    P.in_a = plan(rows_of({La.q, La.k, La.v}), D, in_off);
+    if (P.in_g.rows() != IN_GDN || P.in_a.rows() != IN_ATTN) throw std::runtime_error("qwen4_moe npu: in_proj rows");
+    P.lmr = plan(VOCAB, D, 0);
+
+    int gmax = 0;
+    for (const round_t* r : {&P.hcd_a, &P.hcu_a, &P.shgu, &P.shd, &P.out, &P.in_g, &P.in_a, &P.lmr}) gmax = std::max(gmax, r->G);
+    P.io = std::make_unique<buffer<u8>>(*P.am->get_device(), YD + (size_t)CH * gmax * Y_BYTES);
+    std::memset(P.io->data(), 0, P.io->size());
+    {
+        int* rh = reinterpret_cast<int*>(P.io->data() + R_HDR);
+        rh[0] = OP_DOT; rh[1] = 16; rh[2] = D; rh[3] = 1;
+        int* th = reinterpret_cast<int*>(P.io->data() + T_HDR);
+        th[0] = OP_TOPK; th[1] = 16;
+        reinterpret_cast<int*>(P.io->data() + E_HDR)[0] = OP_EXPERT;
+    }
+    P.io->sync_to_device();
+
+    P.a_hcd_a = P.dense_app(P.hcd_a);
+    P.a_hcu_a = P.dense_app(P.hcu_a);
+    P.a_hcd_f = P.dense_app(P.hcd_f);
+    P.a_hcu_f = P.dense_app(P.hcu_f);
+    P.a_shgu = P.dense_app(P.shgu);
+    P.a_out = P.dense_app(P.out);
+    P.a_in_g = P.dense_app(P.in_g);
+    P.a_in_a = P.dense_app(P.in_a);
+    P.a_lm = P.dense_app(P.lmr);
+
+    // weights
+    P.runs.resize(NL);
+    for (int il = 0; il < NL; il++) {
+        const layer_weights& L = w.layer[il];
+        const round_t& in = is_attn(il) ? P.in_a : P.in_g;
+        P.lbo.push_back(std::make_unique<buffer<u8>>(*P.am->get_device(), in.w_off + in.bytes()));
+        u8* base = P.lbo.back()->data();
+        pack(P.hcd_a, {L.hc_attn.down}, base);
+        pack(P.hcu_a, {L.hc_attn.up}, base);
+        pack(P.hcd_f, {L.hc_ffn.down}, base);
+        pack(P.hcu_f, {L.hc_ffn.up}, base);
+        pack(P.shgu, {L.sh_gate, L.sh_up}, base);
+        pack(P.shd, {L.sh_down}, base);
+        pack(P.out, {is_attn(il) ? L.o : L.ssm_out}, base);
+        if (is_attn(il)) pack(in, {L.q, L.k, L.v}, base);
+        else pack(in, {L.qkv, L.z, L.alpha, L.beta}, base);
+        // router: expert e's bf16 row (router is [D][NE]) in unit e
+        if (!L.router) throw std::runtime_error("qwen4_moe npu: no router");
+        #pragma omp parallel for schedule(static)
+        for (int e = 0; e < NE; e++) {
+            u16* row = reinterpret_cast<u16*>(base + P.router_off + (size_t)e * UNIT);
+            std::memset(row, 0, UNIT);
+            for (int k = 0; k < D; k++) row[k] = L.router[(size_t)k * NE + e];
+        }
+        P.lbo.back()->sync_to_device();
+
+        // experts
+        for (const qmat* q : {&L.gate_exps, &L.up_exps, &L.down_exps})
+            if (q->fmt != qfmt::q4k || !q->data) throw std::runtime_error("qwen4_moe npu: routed experts are not Q4_K");
+        if (L.gate_exps.N != NE * FF || L.gate_exps.K != D || L.down_exps.N != NE * D || L.down_exps.K != FF)
+            throw std::runtime_error("qwen4_moe npu: expert shapes");
+        P.gu.push_back(std::make_unique<buffer<u8>>(*P.am->get_device(), (size_t)NE * 2 * GU_HALF));
+        P.dn.push_back(std::make_unique<buffer<u8>>(*P.am->get_device(), (size_t)NE * 2 * DN_HALF));
+        u8* gub = P.gu.back()->data();
+        u8* dnb = P.dn.back()->data();
+        // gate_up: unit ((id 2 + h) 64 + g 8 + cb) 2 + b = gate (b 0) / up (b 1) row block id 16 + 8 h + g, column block cb
+        #pragma omp parallel for schedule(static)
+        for (int64_t i = 0; i < (int64_t)(NE * 2 * GU_HALF / UNIT); i++) {
+            const int b = (int)(i % 2), cb = (int)(i / 2 % 8), g = (int)(i / 16 % 8), h = (int)(i / 128 % 2), id = (int)(i / 256);
+            q4k_to_npu(gub + i * UNIT, (b ? L.up_exps : L.gate_exps).block(id * 16 + 8 * h + g, cb));
+        }
+        // down: unit ((id 2 + h) 16 + g) 2 + cb) 2 + b = row block id 64 + 32 h + 2 g + b, column block cb
+        #pragma omp parallel for schedule(static)
+        for (int64_t i = 0; i < (int64_t)(NE * 2 * DN_HALF / UNIT); i++) {
+            const int b = (int)(i % 2), cb = (int)(i / 2 % 2), g = (int)(i / 4 % 16), h = (int)(i / 64 % 2), id = (int)(i / 128);
+            q4k_to_npu(dnb + i * UNIT, L.down_exps.block(id * 64 + 32 * h + 2 * g + b, cb));
+        }
+        P.gu.back()->sync_to_device();
+        P.dn.back()->sync_to_device();
+        P.weight_bytes += P.lbo.back()->size() + P.gu.back()->size() + P.dn.back()->size();
+
+        P.a_moe.push_back(P.moe_app(*P.gu.back(), *P.dn.back()));
+        Impl::layer_runs& R = P.runs[il];
+        buffer<u8>& lb = *P.lbo.back();
+        R.hcd_a = P.a_hcd_a->create_run(*P.io, lb);
+        R.hcu_a = P.a_hcu_a->create_run(*P.io, lb);
+        R.hcd_f = P.a_hcd_f->create_run(*P.io, lb);
+        R.hcu_f = P.a_hcu_f->create_run(*P.io, lb);
+        R.shgu = P.a_shgu->create_run(*P.io, lb);
+        R.out = P.a_out->create_run(*P.io, lb);
+        R.in = (is_attn(il) ? P.a_in_a : P.a_in_g)->create_run(*P.io, lb);
+        R.moe = P.a_moe.back()->create_run(*P.io, lb);
+        if (il % 10 == 9)
+            std::fprintf(stderr, "qwen4_moe npu: %d layers packed, %.1f GB, %.1f s\n", il + 1, P.weight_bytes / 1e9,
+                         std::chrono::duration<double>(clk::now() - t0).count());
+    }
+    P.head = std::make_unique<buffer<u8>>(*P.am->get_device(), P.hcu_a.w_off + P.hcu_a.bytes());
+    pack(P.hcd_a, {w.hc_head.down}, P.head->data());
+    pack(P.hcu_a, {w.hc_head.up}, P.head->data());
+    P.head->sync_to_device();
+    P.lm = std::make_unique<buffer<u8>>(*P.am->get_device(), P.lmr.bytes());
+    pack(P.lmr, {w.lm_head}, P.lm->data());
+    P.lm->sync_to_device();
+    P.weight_bytes += P.head->size() + P.lm->size();
+    P.head_hcd = P.a_hcd_a->create_run(*P.io, *P.head);
+    P.head_hcu = P.a_hcu_a->create_run(*P.io, *P.head);
+    P.lm_run = P.a_lm->create_run(*P.io, *P.lm);
+    std::fprintf(stderr, "qwen4_moe npu: %.2f GB of weights in %.1f s; rounds (S nc nb G): in %d %d %d %d / %d %d %d %d, out %d %d %d %d, lm_head %d %d %d %d\n",
+                 P.weight_bytes / 1e9, std::chrono::duration<double>(clk::now() - t0).count(), P.in_g.S, P.in_g.nc, P.in_g.nb, P.in_g.G, P.in_a.S,
+                 P.in_a.nc, P.in_a.nb, P.in_a.G, P.out.S, P.out.nc, P.out.nb, P.out.G, P.lmr.S, P.lmr.nc, P.lmr.nb, P.lmr.G);
+}
+
+npu_decode::~npu_decode() = default;
+
+size_t npu_decode::weight_bytes() const { return p_->weight_bytes; }
+
+void npu_decode::hc_down(int il, int mixer, const float* xn, float* lo) {
+    Impl& P = *p_;
+    if (mixer == 2) P.dense(P.hcd_a, P.head_hcd, P_HCD, xn, lo);
+    else P.dense(mixer ? P.hcd_f : P.hcd_a, mixer ? P.runs[il].hcd_f : P.runs[il].hcd_a, P_HCD, xn, lo);
+}
+
+void npu_decode::hc_up(int il, int mixer, const float* lo, float* gate) {
+    Impl& P = *p_;
+    if (mixer == 2) P.dense(P.hcu_a, P.head_hcu, P_HCU, lo, gate);
+    else P.dense(mixer ? P.hcu_f : P.hcu_a, mixer ? P.runs[il].hcu_f : P.runs[il].hcu_a, P_HCU, lo, gate);
+}
+
+void npu_decode::in_proj(int il, const float* x, float* y) {
+    Impl& P = *p_;
+    const round_t& r = is_attn(il) ? P.in_a : P.in_g;
+    std::vector<float> yy(r.rows());
+    P.dense(r, P.runs[il].in, P_IN, x, yy.data());
+    std::memcpy(y, yy.data(), (is_attn(il) ? IN_ATTN : IN_GDN) * sizeof(float));
+}
+
+void npu_decode::out_proj(int il, const float* o, float* out) {
+    Impl& P = *p_;
+    P.dense(P.out, P.runs[il].out, P_OUT, o, out);
+}
+
+void npu_decode::moe(int il, const float* x, float* out) {
+    Impl& P = *p_;
+    // shared expert: gate and up (one round), h = silu(gate) up
+    std::vector<float> gu(2 * SFF), h(SFF);
+    P.dense(P.shgu, P.runs[il].shgu, P_SHGU, x, gu.data());
+    for (int i = 0; i < SFF; i++) h[i] = silu(gu[i]) * gu[SFF + i];
+
+    const auto t0 = clk::now();
+    u8* io = P.io->data();
+    u16* rx = reinterpret_cast<u16*>(io + R_HDR + X_OFF);
+    u16* ex = reinterpret_cast<u16*>(io + E_HDR + X_OFF);
+    for (int i = 0; i < D; i++) {
+        const u16 hi = f2bf(x[i]);
+        rx[i] = hi;
+        rx[D + i] = f2bf(x[i] - bf2f(hi));
+        ex[i] = hi;
+    }
+    P.write_headers(P.shd, h.data());
+    P.io->sync_range_to_device(HDR, RY);
+    const double bytes = (double)(16 * 16 * UNIT) + (double)TOPK * 2 * (GU_HALF + DN_HALF) + (double)P.shd.bytes();
+    P.exec(P.runs[il].moe, P_MOE, bytes);
+    P.io->sync_range_from_device(TY, YD - TY + P.shd.y_bytes());
+
+    const int32_t* tid = reinterpret_cast<const int32_t*>(io + TY);
+    const float* tw = reinterpret_cast<const float*>(io + TY) + 8;
+    const float* ey = reinterpret_cast<const float*>(io + EY);
+    std::vector<float> sd(D);
+    gather(P.shd, reinterpret_cast<const float*>(io + YD), sd.data());
+    for (int k = 0; k < TOPK; k++)
+        if (tid[k] < 0 || tid[k] >= NE) throw std::runtime_error("qwen4_moe npu: top-k gave expert " + std::to_string(tid[k]));
+    // the shared expert's gate: sigmoid(shexp_gate . x)
+    const u16* sgw = P.w->layer[il].shexp_gate;
+    float sg = 0.0f;
+    for (int i = 0; i < D; i++) sg += bf2f(sgw[i]) * x[i];
+    sg = sigmoid(sg);
+    for (int d = 0; d < D; d++) out[d] = sg * sd[d];
+    for (int k = 0; k < TOPK; k++)
+        for (int r = 0; r < 2; r++) {
+            const float* y = ey + (size_t)(k + 8 * r) * 16 * Y_UNIT;
+            for (int g = 0; g < 16; g++)
+                for (int i = 0; i < 64; i++) out[1024 * r + 64 * g + i] += tw[k] * y[g * Y_UNIT + i];
+        }
+    P.pf[P_MOE].total_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+}
+
+void npu_decode::lm_head(const float* head, float* logits) {
+    Impl& P = *p_;
+    P.dense(P.lmr, P.lm_run, P_LM, head, logits);
+}
+
+void npu_decode::print_profile(int tokens) {
+    Impl& P = *p_;
+    if (tokens <= 0) return;
+    double run = 0, total = 0;
+    for (const auto& p : P.pf) { run += p.run_ms; total += p.total_ms; }
+    std::fprintf(stderr, "npu decode profile, per token (%d tokens):\n  %-11s %6s %9s %9s %6s %8s\n", tokens, "product", "runs", "run ms", "total ms", "%",
+                 "GB/s");
+    for (int c = 0; c < P_N; c++) {
+        const auto& p = P.pf[c];
+        std::fprintf(stderr, "  %-11s %6.1f %9.2f %9.2f %5.1f%% %8.1f\n", PROF_NAME[c], (double)p.calls / tokens, p.run_ms / tokens, p.total_ms / tokens,
+                     100.0 * p.total_ms / std::max(total, 1e-9), p.run_ms > 0 ? p.bytes / p.run_ms / 1e6 : 0.0);
+    }
+    std::fprintf(stderr, "  %-11s %6s %9.2f %9.2f\n", "sum", "", run / tokens, total / tokens);
+    for (auto& p : P.pf) p = Impl::prof{};
+}
+
+}  // namespace q4m
+#endif  // FLM_USE_HRX
