@@ -771,3 +771,4 @@ minicpm_v_4_7_moe_npu::~minicpm_v_4_7_moe_npu(){
 extern "C" const flm_state_api* minicpm_v_4_7_moe_state_api(void* engine){
     return hybrid_state_api<minicpm_v_4_7_moe_npu>(engine);
 }
+// CI bisect touch: rebuild this engine from main source (no npu_cmd change)
