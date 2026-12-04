@@ -123,56 +123,59 @@ void request_deadlines() {
 // the successor is scheduled as soon as it is dequeued, and only an empty queue releases.
 void queued_handoff() {
     using Coordinator = AcceleratorRequestCoordinator;
-    Coordinator coordinator(2);
-    bool held = false;
-    const auto acquire = [&] { return !std::exchange(held, true); };
-    int releases = 0;
+    const auto target = Coordinator::Target::exclusive;
+    const auto classify = [target] { return target; };
+    int keys[5]{};
     std::vector<int> ran;
     std::vector<Coordinator::Task> scheduled;
     const auto schedule = [&](Coordinator::Task task) { scheduled.push_back(std::move(task)); };
-    const auto release = [&] { ++releases; held = false; };
+    Coordinator coordinator(schedule, 2);
+    const auto enqueue = [&](int id) {
+        return coordinator.admit(&keys[id], classify, [&, id](auto, bool) { ran.push_back(id); });
+    };
 
-    require(coordinator.admit([] {}, acquire) == Coordinator::Admission::run_now, "idle accelerator was not granted");
+    require(coordinator.admit(&keys[0], classify, [](auto, bool) {}) == Coordinator::Admission::run_now,
+            "idle accelerator was not granted");
     for (int id : {1, 2})
-        require(coordinator.admit([&, id] { ran.push_back(id); }, acquire) == Coordinator::Admission::queued, "waiter not queued");
-    require(coordinator.admit([] {}, acquire) == Coordinator::Admission::queue_full, "queue limit ignored");
+        require(enqueue(id) == Coordinator::Admission::queued, "waiter not queued");
+    require(enqueue(4) == Coordinator::Admission::queue_full, "queue limit ignored");
 
-    coordinator.complete_current(schedule, release);
-    require(scheduled.size() == 1 && releases == 0 && held, "successor not scheduled with the accelerator reserved");
+    coordinator.complete(target);
+    require(scheduled.size() == 1 && coordinator.status().active == 1,
+            "successor not scheduled with the accelerator reserved");
     // Dispatched but not yet started: a newcomer still waits behind it.
-    require(coordinator.admit([&] { ran.push_back(3); }, acquire) == Coordinator::Admission::queued,
-            "newcomer overtook the reserved successor");
+    require(enqueue(3) == Coordinator::Admission::queued,
+             "newcomer overtook the reserved successor");
     for (std::size_t turn = 0; turn < 3; ++turn) {
+        require(scheduled.size() == turn + 1, "queued request was not handed off");
         scheduled[turn]();
-        coordinator.complete_current(schedule, release);
+        coordinator.complete(target);
     }
     require(ran == std::vector<int>{1, 2, 3} && scheduled.size() == 3, "queued requests did not run once each in FIFO order");
-    require(releases == 1 && !held && coordinator.empty(), "the empty queue must release exactly once");
+    require(!coordinator.status().active && !coordinator.status().queued, "the empty queue must release exactly once");
 
     // admit racing the owner's completion: the newcomer either queues and is handed the
     // accelerator, or finds it released and runs now. It is never stranded.
     for (int round = 0; round < 2000; ++round) {
-        Coordinator raced;
-        std::mutex flag;
-        bool in_use = true;
-        int round_releases = 0;
         std::vector<Coordinator::Task> handed;
-        const auto try_acquire = [&] { std::lock_guard lock(flag); return !std::exchange(in_use, true); };
+        Coordinator raced([&](auto task) { handed.push_back(std::move(task)); });
+        require(raced.admit(&keys[0], classify, [](auto, bool) {}) == Coordinator::Admission::run_now,
+                "race setup did not reserve the accelerator");
         std::atomic<int> ready{0};
         Coordinator::Admission admission{};
         std::thread newcomer([&] {
             ++ready;
             while (ready < 2) std::this_thread::yield();
-            admission = raced.admit([] {}, try_acquire);
+            admission = raced.admit(&keys[1], classify, [](auto, bool) {});
         });
         ++ready;
         while (ready < 2) std::this_thread::yield();
-        raced.complete_current([&](Coordinator::Task task) { handed.push_back(std::move(task)); },
-                               [&] { std::lock_guard lock(flag); ++round_releases; in_use = false; });
+        raced.complete(target);
         newcomer.join();
-        const bool granted = admission == Coordinator::Admission::run_now && round_releases == 1 && handed.empty();
-        const bool queued = admission == Coordinator::Admission::queued && round_releases == 0 && handed.size() == 1;
-        require((granted || queued) && in_use && raced.empty(), "admit raced the handoff and stranded or overtook a request");
+        const bool granted = admission == Coordinator::Admission::run_now && handed.empty();
+        const bool queued = admission == Coordinator::Admission::queued && handed.size() == 1;
+        require((granted || queued) && raced.status().active == 1 && !raced.status().queued,
+                "admit raced the handoff and stranded or overtook a request");
     }
 }
 
@@ -225,9 +228,9 @@ void streaming_handoff(bool shutdown) {
     auto second = connect(io, server);
     send(second, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
     const auto until = std::chrono::steady_clock::now() + 2s;
-    while (server.accelerator_status().second == 0 && std::chrono::steady_clock::now() < until)
+    while (server.accelerator_status().queued == 0 && std::chrono::steady_clock::now() < until)
         std::this_thread::yield();
-    bool queued = server.accelerator_status().second == 1;
+    bool queued = server.accelerator_status().queued == 1;
     if (!shutdown && queued) {
         auto third = connect(io, server);
         send(third, post + "0\r\n\r\n");
@@ -248,8 +251,123 @@ void streaming_handoff(bool shutdown) {
     require(queued && producer.get(), "producer not queued/cancelled as expected");
     require(followers == (shutdown ? 0 : 1), shutdown ? "a stopped server started the queued request"
                                                        : "the queued request did not run exactly once");
-    require(server.get_active_connections() == 0 && !server.accelerator_status().first && server.get_active_requests() == 0,
+    require(server.get_active_connections() == 0 && !server.accelerator_status().active && server.get_active_requests() == 0,
             "socket, request or accelerator leaked after producer exit");
+}
+
+// Use the minimum worker configuration and real TCP/strands. Hold both synthetic
+// producers until the client has observed status, overload and an active disconnect.
+void control_during_two_turns() {
+    using Target = AcceleratorRequestCoordinator::Target;
+    std::atomic<bool> finish_peer{false}, owner_cancelled{false};
+    WebServer server("127.0.0.1", 0, false);
+    server.set_io_threads(1);
+    server.set_npu_queue_length(1);
+    server.set_chat_classifier([](const json& body) { return body.at("model") == "gpu" ? Target::gpu : Target::npu; });
+    server.register_handler("GET", "/status", [&](const auto&, auto reply, auto, auto, auto) {
+        const auto [active, queued] = server.accelerator_status();
+        reply(json{{"active", active}, {"queued", queued}});
+    });
+    server.register_handler("POST", "/v1/chat/completions", [&](const auto&, auto reply, auto stream, auto session, auto token) {
+        const auto& body = session->chat_request.body;
+        if (body.at("turn") == "follower") { reply("granted"); return; }
+        const bool owner = body.at("turn") == "owner";
+        stream("begin", false);
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (!token->cancelled() && !finish_peer && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(2ms);
+        if (owner) owner_cancelled = token->cancelled();
+        if (!token->cancelled()) stream(finish_peer ? "end" : "expired", true);
+    });
+    server.start();
+    net::io_context io;
+    auto turn = [&](const char* model, const char* name) {
+        auto peer = connect(io, server);
+        const auto body = json{{"model", model}, {"turn", name}}.dump();
+        send(peer, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+             std::to_string(body.size()) + "\r\n\r\n" + body);
+        return peer;
+    };
+    auto status = [&] {
+        auto peer = connect(io, server);
+        send(peer, "GET /status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        return json::parse(response(peer, 200).body());
+    };
+    auto npu = turn("npu", "owner");
+    auto gpu = turn("gpu", "peer");
+    net::streambuf npu_prefix, gpu_prefix;
+    net::read_until(npu, npu_prefix, "begin\r\n");
+    net::read_until(gpu, gpu_prefix, "begin\r\n");
+    auto follower = turn("npu", "follower");
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (server.accelerator_status().queued == 0 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    require(status() == json{{"active", 2}, {"queued", 1}}, "control request could not see both busy producers and their waiter");
+    auto overflow = turn("npu", "follower");
+    require(response(overflow, 503)[http::field::retry_after] == "1", "queue overload did not answer while both producers were busy");
+    npu.set_option(tcp::socket::linger(true, 0));
+    npu.close();
+    require(response(follower, 200).body() == "granted" && owner_cancelled, "owner reset did not hand its device to the waiter");
+    const auto drained = std::chrono::steady_clock::now() + 2s;
+    while (server.accelerator_status().active == 2 && std::chrono::steady_clock::now() < drained)
+        std::this_thread::yield();
+    require(status() == json{{"active", 1}, {"queued", 0}}, "peer did not retain its lease");
+    finish_peer = true;
+    net::read_until(gpu, gpu_prefix, "3\r\nend\r\n0\r\n\r\n");
+    server.stop();
+    require(!server.accelerator_status().active && !server.get_active_requests() && !server.get_active_connections(), "two-worker test did not drain");
+}
+
+void ordinary_close_cancels_before_writing() {
+    std::promise<void> owner_entered, successor_entered;
+    std::atomic<bool> owner_cancelled{false}, abandoned_waiter_ran{false};
+    WebServer server("127.0.0.1", 0, false);
+    server.set_io_threads(1);
+    server.set_npu_queue_length(1);
+    server.register_handler("POST", "/v1/completions", [&](const auto& request, auto reply, auto, auto, auto token) {
+        if (request.body() == "owner") {
+            owner_entered.set_value();
+            const auto deadline = std::chrono::steady_clock::now() + 5s;
+            while (!token->cancelled() && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(2ms);
+            owner_cancelled = token->cancelled();
+        } else if (request.body() == "abandon") {
+            abandoned_waiter_ran = true;
+        } else {
+            successor_entered.set_value();
+            reply("granted");
+        }
+    });
+    server.start();
+    net::io_context io;
+    auto turn = [&](const std::string& body) {
+        auto peer = connect(io, server);
+        send(peer, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: " +
+             std::to_string(body.size()) + "\r\n\r\n" + body);
+        return peer;
+    };
+    auto wait_for_queue = [&](std::size_t wanted) {
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        while (server.accelerator_status().queued != wanted && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(2ms);
+        return server.accelerator_status().queued == wanted;
+    };
+
+    auto owner = turn("owner");
+    require(owner_entered.get_future().wait_for(2s) == std::future_status::ready, "owner never entered");
+    auto pending = turn("abandon");
+    require(wait_for_queue(1), "waiter never entered the queue");
+    pending.close();  // No abortive linger: this sends an ordinary FIN.
+    require(wait_for_queue(0) && server.accelerator_status().active == 1,
+            "ordinary close did not remove the waiter while the owner was active");
+
+    auto successor = turn("successor");
+    require(wait_for_queue(1), "replacement did not take the freed queue slot");
+    owner.close();
+    require(successor_entered.get_future().wait_for(2s) == std::future_status::ready && owner_cancelled,
+            "ordinary close did not cancel the owner before it wrote a reply");
+    require(response(successor, 200).body() == "granted" && !abandoned_waiter_ran,
+            "the abandoned waiter ran or the live successor did not complete");
 }
 
 // One accepted socket carries every kind of complete exchange in order, each with its own
@@ -257,6 +375,11 @@ void streaming_handoff(bool shutdown) {
 void reuse_one_socket() {
     WebServer server("127.0.0.1", 0, true);
     server.set_io_threads(1);
+    server.set_chat_classifier([](const json&) { return AcceleratorRequestCoordinator::Target::npu; });
+    server.register_handler("POST", "/v1/chat/completions", [](const auto&, auto reply, auto, auto session, auto) {
+        // The parsed body belongs only to the current request, even after a deferred turn.
+        reply(session->chat_request.body.is_null() ? "no-body" : "parsed");
+    });
     server.register_handler("GET", "/v1/models", [](const auto&, auto reply, auto, auto, auto) {
         reply(json{{"object", "list"}});
     });
@@ -313,7 +436,15 @@ void reuse_one_socket() {
         return stream_token && stream_token->completed() && !stream_token->cancelled();
     };
     require(retired(), "a reused connection did not retire the finished stream's token");
-    for (int served = 5; served < 99; ++served) {
+    const std::string chat = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                             "Content-Type: application/json\r\nContent-Length: ";
+    send(peer, chat + "2\r\n\r\n{}" + chat + "0\r\n\r\n");
+    const auto parsed = kept(peer, buffer, 200);
+    const auto empty = kept(peer, buffer, 200);
+    require(parsed.body() == "parsed" && empty.body() == "no-body", "reused Chat retained a prior parsed body");
+    id(parsed);
+    id(empty);
+    for (int served = 7; served < 99; ++served) {
         send(peer, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
         id(kept(peer, buffer, 200));
     }
@@ -484,7 +615,9 @@ int main() {
              {"request_deadlines", request_deadlines},
              {"stop_during_rejection_drain", stop_during_rejection_drain},
              {"streaming_handoff", [] { streaming_handoff(false); }},
-             {"streaming_handoff_shutdown", [] { streaming_handoff(true); }}}) {
+             {"streaming_handoff_shutdown", [] { streaming_handoff(true); }},
+             {"control_during_two_turns", control_during_two_turns},
+             {"ordinary_close_cancels_before_writing", ordinary_close_cancels_before_writing}}) {
         try {
             test();
         } catch (const std::exception& e) {

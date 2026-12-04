@@ -1,0 +1,720 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
+
+/// \file qwen3_5vl_speculate_impl.hpp
+/// \brief see qwen3_5vl_speculate.hpp: the drafter, the verify and the causal_lm speculation hooks of qwen3_5vl_npu
+///
+/// Included once, at the end of qwen3_5vl_npu.cpp: qwen3_5vl_npu_detail.hpp pulls in headers
+/// that define functions out of line, so only one translation unit may include it.
+#pragma once
+#include "qwen3_5vl_npu_detail.hpp"
+#include "qwen3_5vl_speculate.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+#include <thread>
+
+#include <omp.h>
+
+#include "nlohmann/json.hpp"
+#include "verify/gdn_replay.hpp"
+
+namespace {
+using clk = std::chrono::steady_clock;
+uint64_t us(clk::time_point a, clk::time_point b) { return (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(b - a).count(); }
+
+inline float bf_bits(uint16_t v) { uint32_t u = (uint32_t)v << 16; float f; std::memcpy(&f, &u, 4); return f; }
+
+// the activation BO's slots, rows of R x D: S0, S1 carry the layers; T0 .. T4 are the drafter's taps
+constexpr size_t LD = (size_t)qwen35_spec::R * qwen35_spec::D;
+enum slot : int { S0 = 0, S1 = 1, T3 = 2, T0 = 3, T1 = 4, T2 = 5, T4 = 6, SLOTS = 7 };
+// per layer: x in, h out (layer 1, 9, 16, 23, 28 write T0 .. T4)
+constexpr int LAYER_IN[32]  = {S0, S1, T0, S0, S1, S0, S1, S0, S1, S0, T1, S0, S1, S0, S1, S0,
+                               S1, T2, S1, S0, S1, S0, T3, S1, T3, S0, S1, S0, S1, T4, S1, S0};
+constexpr int LAYER_OUT[32] = {S1, T0, S0, S1, S0, S1, S0, S1, S0, T1, S0, S1, S0, S1, S0, S1,
+                               T2, S1, S0, S1, S0, T3, S1, T3, S0, S1, S0, S1, T4, S1, S0, S1};
+constexpr int TAP_SLOT[qwen35_spec::NTAP] = {T0, T1, T2, T3, T4};
+
+// The tokens per cycle a reply must reach at context `ctx` to beat one-token decode. The verify's attention streams
+// the context once per two rows, so a cycle grows much faster with the context than a one-token step: measured on the
+// 4B (256-token replies at 2k .. 16k), a cycle takes 93 + 7.95 ms and a step 49 + 1.26 ms per 1k tokens of context.
+// fb_min holds below ~1k tokens, where the break-even is under 2; past it, the break-even itself (a reply's first
+// cycles accept a little less than the rest of it, so no margin on top).
+double fallback_min(double fb_min, int ctx) {
+    const double k = std::max(0, ctx) / 1000.0;
+    return std::max(fb_min, (93.0 + 7.95 * k) / (49.0 + 1.26 * k));
+}
+}  // namespace
+
+#if !defined(FLM_USE_HRX)
+namespace {
+// a window that does not complete leaves the array busy: hold the context so nothing else lands on it, then fail
+void run_window(xrt::runlist& rl, const char* what) {
+    rl.execute();
+    std::cv_status cs = std::cv_status::timeout;
+    try {
+        cs = rl.wait(std::chrono::milliseconds(5000));
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "qwen3.5 verify: %s window: %s\n", what, e.what());
+    }
+    if (cs != std::cv_status::no_timeout) {
+        if (const char* f = std::getenv("QWEN35_SUSPECT_FILE"))
+            if (FILE* fp = std::fopen(f, "w")) { std::fprintf(fp, "qwen3.5 verify %s window did not complete\n", what); std::fclose(fp); }
+        std::fprintf(stderr, "qwen3.5 verify: %s WINDOW DID NOT COMPLETE: holding the context 90 s\n", what);
+        std::this_thread::sleep_for(std::chrono::seconds(90));
+        throw std::runtime_error(std::string("qwen3.5 verify: ") + what + " window did not complete");
+    }
+}
+}  // namespace
+
+bool qwen3_5vl_npu::Impl::spec_make_verify() {
+    qwen35_spec& s = *this->spec;
+    const std::string xdir = utils::path_join(config.exec_path, "xclbins", config.model_name);
+    const std::string xb = utils::path_join(xdir, "verify.xclbin");
+    if (!std::filesystem::exists(xb)) throw std::runtime_error("no " + xb);
+    if (this->npu->is_preemption_enabled()) throw std::runtime_error("preemption is on (the verify needs runlists)");
+    if (!this->lm_head_q4k || !q35v::lm8::fits(this->lm_head_weights.size())) throw std::runtime_error("the lm_head is not Q4_K");
+    s.vmgr = this->npu->register_xclbin(xb);
+    if (!s.vll.ensure(s.vmgr, utils::path_join(xdir, "qwen3_5_verify.switches")))
+        throw std::runtime_error("no control-packet switches for verify.xclbin");
+
+    s.gl = q35v::gdn_layout::build(desc, qwen35_spec::R);
+    s.al = q35v::attn_layout::build(desc, qwen35_spec::R, (int)this->MAX_L, 2);
+    if (s.al.rope_dim != (int)desc.RoPE_DIM) throw std::runtime_error("rope dims disagree");
+    s.xbo = s.vmgr->create_app().create_bo_buffer<bf16>(SLOTS * LD);
+    std::memset(s.xbo.data(), 0, s.xbo.size() * sizeof(bf16));
+    s.xbo.sync_to_device();
+
+    auto& lin = *static_cast<qwen3_5vl_linear_layer*>(desc.weight_desc[desc.lin_idx].get());
+    const q35v::gdn_layout& g = s.gl;
+    const size_t ab_words = g.ab_beta_offset - g.ab_alpha_offset;
+    if (lin.ssm_alpha.get_size() != ab_words * sizeof(bf16) || lin.ssm_beta.get_size() != ab_words * sizeof(bf16))
+        throw std::runtime_error("the a/b projections' size disagrees with the verify layout");
+
+    const int L = (int)desc.num_hidden_layers;
+    s.gdn_runs.resize(L);
+    s.aux.resize(L);
+    s.rope.resize(L);
+    std::vector<std::pair<int, int>> pairs;
+    for (int i = 0; i < L; i++) {
+        if (is_attn_layer(i)) {
+            // | cos|sin rows (per cycle) | q_norm | k_norm |
+            s.rope[i] = s.vmgr->create_app().create_bo_buffer<bf16>(s.al.rope_words);
+            std::memset(s.rope[i].data(), 0, s.rope[i].size() * sizeof(bf16));
+            std::memcpy(s.rope[i].data() + (size_t)s.al.L * s.al.rope_dim, this->rope_rms_weights[i].data() + desc.RoPE_DIM,
+                        2 * (size_t)s.al.DH * sizeof(bf16));
+            continue;
+        }
+        // | conv taps | ssm_norm | bias block (A f32, dt f32) | alpha | beta | conv out | arena |
+        buffer<bf16>& a = s.aux[i];
+        a = s.vmgr->create_app().create_bo_buffer<bf16>(g.aux_words);
+        std::memset(a.data(), 0, a.size() * sizeof(bf16));
+        const u8* src = (const u8*)this->rope_rms_weights[i].data();
+        u8* dst = (u8*)a.data();
+        std::memcpy(dst, src + lin.ssm_conv1d.offset, g.conv_w_words * sizeof(bf16));
+        std::memcpy(dst + g.conv_w_words * sizeof(bf16), src + lin.ssm_norm.offset, (size_t)g.head_dim * sizeof(bf16));
+        std::memcpy(dst + g.ab_bias_offset * sizeof(bf16), src + lin.ssm_a.offset, (size_t)g.v_heads * sizeof(float));
+        std::memcpy(dst + g.ab_bias_offset * sizeof(bf16) + (size_t)g.v_heads_padded * sizeof(float), src + lin.ssm_dt.offset,
+                    (size_t)g.v_heads * sizeof(float));
+        std::memcpy(dst + g.ab_alpha_offset * sizeof(bf16), src + lin.ssm_alpha.offset, ab_words * sizeof(bf16));
+        std::memcpy(dst + g.ab_beta_offset * sizeof(bf16), src + lin.ssm_beta.offset, ab_words * sizeof(bf16));
+        a.sync_to_device();
+
+        const std::pair<int, int> p{LAYER_IN[i], LAYER_OUT[i]};
+        size_t k = std::find(pairs.begin(), pairs.end(), p) - pairs.begin();
+        if (k == pairs.size()) {
+            pairs.push_back(p);
+            s.gdn_apps.push_back(s.vmgr->create_app());
+            q35v::gen_gdn_seq(s.gdn_apps.back().seq(), g, (size_t)p.first * LD, (size_t)p.second * LD);
+        }
+        s.gdn_runs[i] = s.gdn_apps[k].create_run(s.xbo, this->proj_weights[i], this->rms_weights[i], s.aux[i], this->kv_caches[i]);
+    }
+    s.attn_app = s.vmgr->create_app();
+    s.lm = std::make_unique<q35v::lm8>(s.vmgr->create_app(), this->lm_head_weights);
+    s.ready = true;
+    return true;
+}
+
+void qwen3_5vl_npu::Impl::spec_load(buffer<u8>& lm_head_q80) {
+    std::string dir = this->config._json_config.value("draft_model_path", std::string());
+    if (const char* e = std::getenv("FLM_DFLASH_PATH"); e && e[0]) dir = e;
+    if (dir.empty()) return;
+    if (const char* off = std::getenv("FLM_DFLASH"); off && std::strcmp(off, "0") == 0) {
+        header_print("FLM", "FLM_DFLASH=0 -- not loading the DFlash2 drafter");
+        return;
+    }
+    auto warn = [](const std::string& why) {
+        header_print_r("WARNING", "qwen3.5: the DFlash2 drafter is not loaded (" + why + "): decoding one token at a time");
+    };
+    namespace dq = qwen35_dflash2;
+    const std::string wfile = utils::path_join(dir, "dflash_weight.q4nx");
+    const std::string vfile = utils::path_join(dir, "draft_vocab.txt");
+    if (!std::filesystem::exists(wfile)) return warn("no " + wfile);
+    if ((int)desc.D != dq::D || this->vocab_size != dq::VOCAB || desc.num_hidden_layers != 32) return warn("not the 4B target");
+    this->spec = std::make_unique<qwen35_spec>();
+    qwen35_spec& s = *this->spec;
+    if (const char* e = std::getenv("QWEN35_COMMIT_SYNC")) s.commit_sync = std::strcmp(e, "0") != 0;
+    if (const char* e = std::getenv("QWEN35_COMMIT_THREADS")) s.commit_threads = std::clamp(std::atoi(e), 1, 32);
+    if (const char* e = std::getenv("QWEN35_FALLBACK_CYCLES")) s.fb_cycles = std::max(0, std::atoi(e));
+    if (const char* e = std::getenv("QWEN35_FALLBACK_MIN")) s.fb_min = (float)std::atof(e);
+    size_t head_rows = 0;
+    try {
+        int mask_id = 248077;
+        if (std::ifstream cf(utils::path_join(dir, "config.json")); cf) {
+            const nlohmann::json c = nlohmann::json::parse(cf);
+            mask_id = c.value("mask_token_id", mask_id);
+            const std::vector<int> want{2, 10, 17, 24, 29};
+            if (c.contains("aux_hidden_state_layer_ids") && c["aux_hidden_state_layer_ids"].get<std::vector<int>>() != want)
+                throw std::runtime_error("aux_hidden_state_layer_ids are not 2, 10, 17, 24, 29");
+        }
+        if (mask_id < 0 || mask_id >= dq::VOCAB) throw std::runtime_error("mask_token_id out of range");
+        this->spec_make_verify();
+
+        auto dr = std::make_unique<dq::drafter>();
+        dr->load(wfile);
+        std::vector<int> ids;
+        if (std::ifstream f(vfile); f) {
+            for (int id; f >> id;)
+                if (id >= 0 && id < dq::VOCAB) ids.push_back(id);
+            std::sort(ids.begin(), ids.end());
+            ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+        }
+        if (ids.empty()) throw std::runtime_error("no " + vfile);
+        // the pruned head's rows of the tied Q8_0 lm_head ([N/32][K/256] blocks: 32 x 8 bf16 scales, 32 x 256 int8)
+        constexpr size_t QB = 512 + 32 * 256;
+        const int cbs = dq::D / 256;
+        if (lm_head_q80.size() < (size_t)(dq::VOCAB / 32) * cbs * QB) throw std::runtime_error("the lm_head is not Q8_0 [VOCAB][D]");
+        const u8* q = lm_head_q80.data();
+        auto row = [q, cbs](int id, float* dst) {
+            const int r = id % 32;
+            for (int cb = 0; cb < cbs; cb++) {
+                const uint8_t* b = q + ((size_t)(id / 32) * cbs + cb) * QB;
+                const uint16_t* sc = (const uint16_t*)b;
+                const int8_t* qs = (const int8_t*)(b + 512);
+                for (int c = 0; c < 256; c++) dst[256 * cb + c] = bf_bits(sc[(c / 32) * 32 + r]) * (float)qs[c * 32 + r];
+            }
+        };
+        dr->set_vocab(ids, row, true);
+        head_rows = ids.size();
+        auto mm = std::make_unique<dq::npu_matmul>(s.vmgr);
+        dr->set_backend(mm.get());
+        buffer<bf16> e(dq::D);
+        this->embed_forward(mask_id, e);
+        s.mask_emb.resize(dq::D);
+        s.anchor_emb.resize(dq::D);
+        for (int i = 0; i < dq::D; i++) s.mask_emb[i] = (float)e[i];
+        s.df_mm = std::move(mm);
+        s.df = std::move(dr);
+    } catch (const std::exception& ex) {
+        this->spec.reset();
+        return warn(ex.what());
+    }
+    s.taps.assign((size_t)qwen35_spec::TAP_WINDOW * qwen35_spec::NTAP * qwen35_spec::D, 0);
+    header_print("FLM", "DFlash2 drafter loaded from " << dir << " (" << head_rows << "-token draft head, verify of 8 on the NPU)");
+}
+#else
+void qwen3_5vl_npu::Impl::spec_load(buffer<u8>&) {
+    if (!this->config._json_config.value("draft_model_path", std::string()).empty())
+        header_print_r("WARNING", "qwen3.5: the DFlash2 drafter needs the XRT runtime: decoding one token at a time");
+}
+#endif
+
+void qwen3_5vl_npu::Impl::spec_taps(int layer_idx, const bf16* hs, int L_in, int pos0) {
+    if (!this->spec) return;
+    qwen35_spec& s = *this->spec;
+    s.kv_host_ok = false;
+    const int k = (int)(std::find(qwen35_spec::TAP_LAYER, qwen35_spec::TAP_LAYER + qwen35_spec::NTAP, layer_idx) - qwen35_spec::TAP_LAYER);
+    if (k == qwen35_spec::NTAP) return;
+    const int from = std::max(0, L_in - qwen35_spec::TAP_WINDOW);
+    for (int l = from; l < L_in; l++)
+        std::memcpy(s.tap_row(pos0 + l) + (size_t)k * qwen35_spec::D, hs + (size_t)l * qwen35_spec::D, qwen35_spec::D * sizeof(bf16));
+    if (k == qwen35_spec::NTAP - 1) {
+        // contiguous with what is kept, or a new window
+        if (s.tap_hi != pos0 || s.tap_lo > pos0) s.tap_lo = pos0 + from;
+        s.tap_hi = pos0 + L_in;
+        s.tap_lo = std::max(s.tap_lo, s.tap_hi - qwen35_spec::TAP_WINDOW);
+        s.prime_pending = true;
+        // a prompt: a new reply
+        s.reply_cycles = s.reply_tokens = 0;
+        s.reply_off = false;
+    }
+}
+
+void qwen3_5vl_npu::Impl::spec_forget(int L, bool reset) {
+    if (!this->spec) return;
+    qwen35_spec& s = *this->spec;
+    s.kv_host_ok = false;
+    s.tap_lo = s.tap_hi = std::max(0, L);
+    if (reset) {
+        s.df_reset_pending = true;
+        s.reply_cycles = s.reply_tokens = 0;
+        s.reply_off = false;
+    }
+}
+
+void qwen3_5vl_npu::Impl::spec_settle(bool sequence) {
+    if (!this->spec) return;
+    qwen35_spec& s = *this->spec;
+    if (sequence && s.ctx_stale) {
+        s.ctx_stale = false;
+        this->set_context_length(this->current_context_length, this->general_token_idx);
+    }
+    try {
+        s.cw.wait();
+    } catch (...) {
+        // the delta-net state is half written: no more speculation, and the caller sees the error
+        s.commit_failed = true;
+        s.df_broken = true;
+        throw;
+    }
+    s.sc.c_read_us += s.job_read_us;
+    s.sc.c_replay_us += s.job_replay_us;
+    s.sc.c_write_us += s.job_write_us;
+    s.sc.c_attn_us += s.job_attn_us;
+    s.job_read_us = s.job_replay_us = s.job_write_us = s.job_attn_us = 0;
+}
+
+void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::vector<int>& out) {
+    qwen35_spec& s = *this->spec;
+#if defined(FLM_USE_HRX)
+    (void)last_token;
+    (void)max_draft;
+    (void)out;
+    s.sc.declines++;
+#else
+    constexpr int R = qwen35_spec::R, D = qwen35_spec::D, NTAP = qwen35_spec::NTAP;
+    const int k = std::min(max_draft, R - 1);
+    const int pos = this->current_context_length, gidx = this->general_token_idx;
+    if (s.al.MAX_L != (int)this->MAX_L) {
+        // update_max_length settled the commit job, then gave the attention layers new caches
+        s.al = q35v::attn_layout::build(desc, R, (int)this->MAX_L, 2);
+        s.attn_pos = s.attn_gidx = -1;
+    }
+    // the attention layers' sequence, runs and rope rows for position p (gidx gx): a new instruction stream
+    // costs a new ELF and kernel, so the commit job makes the next cycle's under the draft
+    auto prep_attn = [this, &s](int p, int gx) {
+        const int rd = s.al.rope_dim;
+        bf16* r0 = nullptr;
+        for (int i = 0; i < (int)desc.num_hidden_layers; i++) {
+            if (!is_attn_layer(i)) continue;
+            bf16* rp = s.rope[i].data();
+            if (!r0) {
+                for (int r = 0; r < R; r++)
+                    for (int j = 0; j < rd / 2; j++) {
+                        rp[(size_t)r * rd + j] = (bf16)cos(inv_freq[j] * (gx + r));
+                        rp[(size_t)r * rd + rd / 2 + j] = (bf16)sin(inv_freq[j] * (gx + r));
+                    }
+                r0 = rp;
+            } else {
+                std::memcpy(rp, r0, (size_t)R * rd * sizeof(bf16));
+            }
+            s.rope[i].sync_range_to_device_exact(0, (size_t)R * rd * sizeof(bf16));
+        }
+        s.attn_pos = s.attn_gidx = -1;
+        q35v::gen_attn_seq(s.attn_app.seq(), s.al, p, 0, LD, q35v::attn_rtp{});
+        s.attn_runs.resize(desc.num_hidden_layers);
+        for (int i = 0; i < (int)desc.num_hidden_layers; i++) {
+            if (!is_attn_layer(i)) continue;
+            // layer 23 reads S1 and writes T3: the same sequence one slot up
+            if (LAYER_IN[i] == S0)
+                s.attn_runs[i] = s.attn_app.create_run(s.xbo, this->proj_weights[i], this->rms_weights[i], s.rope[i], this->kv_caches[i]);
+            else
+                s.attn_runs[i] = s.attn_app.create_run(bound_arg{&s.xbo, LD * sizeof(bf16)}, this->proj_weights[i], this->rms_weights[i],
+                                                       s.rope[i], this->kv_caches[i]);
+        }
+        s.attn_pos = p;
+        s.attn_gidx = gx;
+    };
+    if (s.reply_off) {
+        s.sc.fallback_steps++;
+        return;
+    }
+    if (!s.ready || !s.df || s.df_broken || k <= 0 || pos <= 0 || !s.al.fits(pos) || last_token < 0 || last_token >= this->vocab_size) {
+        s.sc.declines++;
+        return;
+    }
+    const auto t0 = clk::now();
+    int blk[R];
+    int ext_rows = 0;
+    clk::time_point t1, t2, t3, t4, t5, tp, tq, tr, tw, tl;
+    try {
+        // the array to the drafter, cold: another context may have run since
+        {
+            xrt::runlist rl = s.vmgr->create_runlist();
+            rl.add(s.vll.make_run("cold_draft"));
+            run_window(rl, "draft");
+        }
+        if (s.df_reset_pending) {
+            s.df->reset();
+            s.df_reset_pending = false;
+        }
+        const int have = std::min(s.df->context_length(), pos);
+        if (have < pos) {
+            if (s.tap_hi == pos && s.tap_lo < pos) {
+                const int from = std::max(have, s.tap_lo);
+                if (from > have) s.df->restart(from);
+                ext_rows = pos - from;
+                s.ext.resize((size_t)ext_rows * NTAP * D);
+                for (int p = from; p < pos; p++) {
+                    const uint16_t* src = s.tap_row(p);
+                    float* dst = s.ext.data() + (size_t)(p - from) * NTAP * D;
+                    for (int i = 0; i < NTAP * D; i++) dst[i] = bf_bits(src[i]);
+                }
+                s.df->extend(from, ext_rows, s.ext.data());
+            } else {
+                // tokens ran without taps (one-token decode): the drafter starts over at the anchor
+                s.df->restart(pos);
+                s.sc.restarts++;
+            }
+        } else if (s.df->context_length() != pos) {
+            s.df->extend(pos, 0, nullptr);
+        }
+        t1 = clk::now();
+        {
+            buffer<bf16> e(D);
+            this->embed_forward(last_token, e);
+            for (int i = 0; i < D; i++) s.anchor_emb[i] = (float)e[i];
+        }
+        blk[0] = last_token;
+        const qwen35_dflash2::lm_head_fn no_lm = [](const float*, int, float*) { throw std::runtime_error("no full lm_head"); };
+        s.df->draft(pos, last_token, s.anchor_emb.data(), s.mask_emb.data(), no_lm, blk + 1);
+        t2 = clk::now();
+    } catch (const std::exception& e) {
+        header_print_r("WARNING", std::string("qwen3.5: the DFlash2 drafter failed (") + e.what() + "); decoding one token at a time");
+        s.df_broken = true;
+        s.sc.declines++;
+        return;
+    }
+    for (int j = k + 1; j < R; j++) blk[j] = blk[k];
+
+    // ---- verify: the block's embeddings into S0, 32 layers, the lm_head ----
+    std::vector<int> arg(R);
+    try {
+        for (int r = 0; r < R; r++) {
+            buffer<bf16> row(s.xbo.data() + (size_t)r * D, D);
+            this->embed_forward(blk[r], row);
+        }
+        s.xbo.sync_range_to_device_exact(0, LD * sizeof(bf16));
+        tw = clk::now();
+        spec_settle(false);   // the previous cycle's commit job, which ran under the draft
+        tp = clk::now();
+        if (s.attn_pos != pos || s.attn_gidx != gidx) {
+            prep_attn(pos, gidx);
+            s.sc.attn_misses++;
+        }
+        xrt::runlist rl = s.vmgr->create_runlist();
+        rl.add(s.vll.make_run("draft_then_gdn"));
+        bool attn = false;
+        for (int i = 0; i < (int)desc.num_hidden_layers; i++) {
+            const bool a = is_attn_layer(i);
+            if (a != attn) rl.add(s.vll.make_run(a ? "gdn_then_attn" : "attn_then_gdn"));
+            attn = a;
+            rl.add(a ? s.attn_runs[i] : s.gdn_runs[i]);
+        }
+        rl.add(s.vll.make_run(attn ? "attn_then_lm8" : "gdn_then_attn"));
+        tl = clk::now();
+        run_window(rl, "layers");
+        t3 = clk::now();
+        s.xbo.sync_range_from_device_exact((size_t)S1 * LD * sizeof(bf16), (size_t)R * D * sizeof(bf16));   // the last layer's rows
+        s.lm->pack(s.xbo.data() + (size_t)S1 * LD, R, D, this->x.data() + D);
+        tq = clk::now();
+        {
+            xrt::runlist rl2 = s.vmgr->create_runlist();
+            rl2.add(s.lm->run());
+            rl2.add(s.vll.make_run("lm8_then_gdn"));
+            run_window(rl2, "lm_head");
+        }
+        tr = clk::now();
+        s.lm->sync_y();
+        s.lm->argmax(R, this->vocab_size, arg.data());
+        t4 = clk::now();
+    } catch (const std::exception& e) {
+        if (s.commit_failed) throw;
+        // the target's state is untouched: the delta-net layers only read theirs, the attention rows past pos are free
+        header_print_r("WARNING", std::string("qwen3.5: the verify failed (") + e.what() + "); decoding one token at a time");
+        s.df_broken = true;
+        s.sc.declines++;
+        return;
+    }
+
+    // ---- accept: row j's token (argmax, or the chooser's) against draft j + 1 ----
+    const int V = this->vocab_size;
+    s.logits.resize((size_t)R * V);
+    s.logit_done = 0;
+    auto row_logits = [&](int j) {
+        for (; s.logit_done <= j; s.logit_done++) s.lm->logits(s.logit_done, V, s.logits.data() + (size_t)s.logit_done * V);
+        return s.logits.data() + (size_t)j * V;
+    };
+    auto is_stop = [&s](int t) { return std::find(s.stop_tokens.begin(), s.stop_tokens.end(), t) != s.stop_tokens.end(); };
+    int accepted = 0;
+    bool stopped = false;
+    for (int j = 0; j <= k; j++) {
+        const int c = s.chooser ? s.chooser(j, row_logits(j), V) : arg[j];
+        out.push_back(c);
+        if (is_stop(c)) {
+            stopped = j < k && c == blk[j + 1];
+            break;
+        }
+        if (j == k || c != blk[j + 1]) break;
+        accepted++;
+    }
+    const int commit = (int)out.size();
+    int acc_stat = accepted;
+    if (stopped && !s.chooser) {
+        acc_stat++;
+        while (acc_stat < k && arg[acc_stat] == blk[acc_stat + 1]) acc_stat++;
+    }
+
+    // ---- commit: delta-net state over blk[0 .. commit) (a job under the next draft), the taps, the attention rows past the commit ----
+    try {
+        const bool read_kv = !s.kv_host_ok;
+        const int next = pos + commit, next_gidx = gidx + commit;
+        const bool next_attn = s.al.fits(next);
+        auto job = [this, &s, commit, read_kv, prep_attn, next, next_gidx, next_attn] {
+            const q35v::gdn_layout& g = s.gl;
+            const auto a = clk::now();
+            std::vector<q35v::gdn_replay_layer> ly;
+            for (int i = 0; i < (int)desc.num_hidden_layers; i++) {
+                if (is_attn_layer(i)) continue;
+                s.aux[i].sync_range_from_device_exact(g.conv_out_offset * sizeof(bf16), (g.aux_words - g.conv_out_offset) * sizeof(bf16));
+                if (read_kv) this->kv_caches[i].sync_from_device();
+                ly.push_back({s.aux[i].data(), this->kv_caches[i].data()});
+            }
+            const auto b = clk::now();
+            q35v::gdn_replay(g, ly, commit);
+            const auto c = clk::now();
+            for (int i = 0; i < (int)desc.num_hidden_layers; i++)
+                if (!is_attn_layer(i)) this->kv_caches[i].sync_range_to_device_exact(0, g.state_words * sizeof(bf16));
+            const auto d = clk::now();
+            // the next cycle's attention runs (the verify makes them itself if the next call is not that cycle)
+            if (next_attn) prep_attn(next, next_gidx);
+            s.job_read_us = us(a, b);
+            s.job_replay_us = us(b, c);
+            s.job_write_us = us(c, d);
+            s.job_attn_us = us(d, clk::now());
+        };
+        // current once the job is done: everything that reads the caches settles first
+        s.kv_host_ok = true;
+        if (s.commit_sync) {
+            job();
+        } else {
+            const int nt = s.commit_threads;
+            s.cw.post([job, nt] {
+                omp_set_num_threads(nt);
+                job();
+            });
+        }
+        for (int i = 0; i < (int)desc.num_hidden_layers; i++) {
+            if (!is_attn_layer(i) || commit == R) continue;
+            bf16* kv = this->kv_caches[i].data();
+            const size_t kb = s.al.k_at(pos + commit), ke = s.al.k_at(pos + R), vb = s.al.v_at(pos + commit), ve = s.al.v_at(pos + R);
+            std::memset((void*)(kv + kb), 0, (ke - kb) * sizeof(bf16));
+            std::memset((void*)(kv + vb), 0, (ve - vb) * sizeof(bf16));
+            this->kv_caches[i].sync_range_to_device_exact(kb * sizeof(bf16), (ke - kb) * sizeof(bf16));
+            this->kv_caches[i].sync_range_to_device_exact(vb * sizeof(bf16), (ve - vb) * sizeof(bf16));
+        }
+        // the committed rows' taps continue the window
+        if (s.tap_hi != pos) s.tap_lo = pos;
+        const uint16_t* xs = reinterpret_cast<const uint16_t*>(s.xbo.data());
+        for (int r = 0; r < commit; r++)
+            for (int t = 0; t < NTAP; t++)
+                std::memcpy(s.tap_row(pos + r) + (size_t)t * D, xs + (size_t)TAP_SLOT[t] * LD + (size_t)r * D, D * sizeof(uint16_t));
+        s.tap_hi = pos + commit;
+        s.tap_lo = std::max(s.tap_lo, s.tap_hi - qwen35_spec::TAP_WINDOW);
+        // the verify does not use the decode sequence: it is rebuilt when one-token decode needs it (spec_settle)
+        this->current_context_length = pos + commit;
+        this->general_token_idx = gidx + commit;
+        s.ctx_stale = true;
+    } catch (...) {
+        out.clear();
+        throw;
+    }
+    t5 = clk::now();
+    s.logit_rows = commit;
+    s.sc.cycles++;
+    s.sc.drafted += k;
+    s.sc.accepted += acc_stat;
+    s.sc.tokens += commit;
+    s.sc.hist[std::min(acc_stat, R - 1)]++;
+    s.sc.draft_us += us(t1, t2);
+    s.sc.verify_us += us(t2, t4);
+    s.sc.layers_us += us(t2, t3);
+    s.sc.lm_us += us(t3, t4);
+    s.sc.commit_us += us(t4, t5);
+    s.sc.prep_us += us(t2, tw) + us(tp, tl);
+    s.sc.c_wait_us += us(tw, tp);
+    s.sc.pack_us += us(t3, tq);
+    s.sc.lm_read_us += us(tr, t4);
+    if (s.prime_pending && ext_rows > 0) {
+        s.last_prime_us = us(t0, t1);
+        s.sc.prime_us += s.last_prime_us;
+        s.sc.prime_cycles++;
+        s.sc.prime_rows += ext_rows;
+        s.sc.cycle_us += us(t1, t5);
+    } else {
+        s.sc.extend_us += us(t0, t1);
+        s.sc.extend_rows += ext_rows;
+        s.sc.cycle_us += us(t0, t5);
+    }
+    s.prime_pending = false;
+    // the reply's first cycles say whether drafting pays on it: below fallback_min() tokens per cycle, one-token decode
+    // is faster
+    s.reply_cycles++;
+    s.reply_tokens += commit;
+    if (s.fb_cycles > 0 && s.reply_cycles == s.fb_cycles && s.reply_tokens < fallback_min(s.fb_min, pos) * s.reply_cycles) {
+        s.reply_off = true;
+        s.sc.fallback_replies++;
+    }
+#endif
+}
+
+std::string qwen3_5vl_npu::Impl::spec_stats_line() const {
+    if (!this->spec || this->spec->sc.cycles == 0) return std::string();
+    const qwen35_spec::counters& c = this->spec->sc;
+    char buf[256];
+    std::snprintf(buf, sizeof buf, "DFlash acceptance length: %.2f, hit rate: %.1f%%", (double)c.accepted / c.cycles,
+                  100.0 * c.accepted / std::max<uint64_t>(1, c.drafted));
+    std::string s(buf);
+    if (c.declines) s += ", " + std::to_string((unsigned long long)c.declines) + " declined";
+    if (c.fallback_replies)
+        s += ", " + std::to_string((unsigned long long)c.fallback_replies) + " replies (" +
+             std::to_string((unsigned long long)c.fallback_steps) + " tokens) decoded one token at a time";
+    return s;
+}
+
+std::string qwen3_5vl_npu::Impl::spec_timing_block() const {
+    if (!this->spec || this->spec->sc.cycles == 0) return std::string();
+    const qwen35_spec::counters& c = this->spec->sc;
+    const double cyc = (double)c.cycle_us;
+    auto pct = [cyc](uint64_t v) { return cyc > 0 ? 100.0 * v / cyc : 0.0; };
+    char buf[4096];
+    int n = 0;
+    n += std::snprintf(buf + n, sizeof buf - n, "    DFlash phase breakdown (%llu cycles, %llu tokens):\n", (unsigned long long)c.cycles,
+                       (unsigned long long)c.tokens);
+    if (c.prime_cycles)
+        n += std::snprintf(buf + n, sizeof buf - n, "      Prime   (%llu prompts, %llu rows):    %9.1f ms  %8.3f ms/row   [charged to prefill]\n",
+                           (unsigned long long)c.prime_cycles, (unsigned long long)c.prime_rows, c.prime_us / 1e3,
+                           c.prime_rows ? c.prime_us / 1e3 / c.prime_rows : 0.0);
+    n += std::snprintf(buf + n, sizeof buf - n, "      Extend  (%llu rows):                %9.1f ms  %5.1f%%  %8.2f ms/cycle\n",
+                       (unsigned long long)c.extend_rows, c.extend_us / 1e3, pct(c.extend_us), c.extend_us / 1e3 / c.cycles);
+    n += std::snprintf(buf + n, sizeof buf - n, "      Draft   (%llu block passes, 5 layers): %9.1f ms  %5.1f%%  %8.2f ms/pass\n",
+                       (unsigned long long)c.cycles, c.draft_us / 1e3, pct(c.draft_us), c.draft_us / 1e3 / c.cycles);
+    n += std::snprintf(buf + n, sizeof buf - n, "      Verify  (%llu x %d rows):             %9.1f ms  %5.1f%%  %8.2f ms/verify (layers %.2f, lm_head %.2f)\n",
+                       (unsigned long long)c.cycles, qwen35_spec::R, c.verify_us / 1e3, pct(c.verify_us), c.verify_us / 1e3 / c.cycles,
+                       c.layers_us / 1e3 / c.cycles, c.lm_us / 1e3 / c.cycles);
+    n += std::snprintf(buf + n, sizeof buf - n, "        host: %.2f before the layers window, %.2f read x + pack, %.2f read y + argmax (ms/cycle)\n",
+                       c.prep_us / 1e3 / c.cycles, c.pack_us / 1e3 / c.cycles, c.lm_read_us / 1e3 / c.cycles);
+    n += std::snprintf(buf + n, sizeof buf - n, "      Commit  (accept + rollback):        %9.1f ms  %5.1f%%  %8.2f ms/cycle\n", c.commit_us / 1e3,
+                       pct(c.commit_us), c.commit_us / 1e3 / c.cycles);
+    n += std::snprintf(buf + n, sizeof buf - n,
+                       "        job under the next draft: read arenas %.2f, replay %.2f, write state %.2f, next attention runs %.2f; "
+                       "the verify waited %.2f for it (ms/cycle); %llu cycles made their attention runs inline\n",
+                       c.c_read_us / 1e3 / c.cycles, c.c_replay_us / 1e3 / c.cycles, c.c_write_us / 1e3 / c.cycles,
+                       c.c_attn_us / 1e3 / c.cycles, c.c_wait_us / 1e3 / c.cycles, (unsigned long long)c.attn_misses);
+    n += std::snprintf(buf + n, sizeof buf - n, "      Cycle total:                        %9.1f ms  %8.1f ms/cycle  %.1f ms/token\n", cyc / 1e3,
+                       cyc / 1e3 / c.cycles, c.tokens ? cyc / 1e3 / c.tokens : 0.0);
+    n += std::snprintf(buf + n, sizeof buf - n, "      Drafts accepted per cycle (0..7):");
+    for (int i = 0; i < qwen35_spec::R; i++) n += std::snprintf(buf + n, sizeof buf - n, " %llu", (unsigned long long)c.hist[i]);
+    if (c.restarts) n += std::snprintf(buf + n, sizeof buf - n, "; %llu cold restarts", (unsigned long long)c.restarts);
+    if (c.fallback_replies)
+        n += std::snprintf(buf + n, sizeof buf - n,
+                           "; %llu replies one token at a time after %d cycles below %.2f tokens/cycle, more at long context (%llu tokens)",
+                           (unsigned long long)c.fallback_replies, this->spec->fb_cycles, this->spec->fb_min,
+                           (unsigned long long)c.fallback_steps);
+    std::snprintf(buf + n, sizeof buf - n, "\n");
+    return std::string(buf);
+}
+
+// ===============================================
+// causal_lm speculation hooks
+// ===============================================
+bool qwen3_5vl_npu::supports_speculation() const {
+    const Impl* d = this->_impl;
+    return d->spec && d->spec->ready && d->spec->df && !d->spec->df_broken;
+}
+
+bool qwen3_5vl_npu::speculation_fits(int context_length) const {
+#if defined(FLM_USE_HRX)
+    (void)context_length;
+    return false;
+#else
+    const Impl* d = this->_impl;
+    if (!this->supports_speculation()) return false;
+    // the layout as the next cycle rebuilds it after update_max_length()
+    q35v::attn_layout al = d->spec->al;
+    al.MAX_L = (int)d->MAX_L;
+    return al.fits(context_length);
+#endif
+}
+
+std::vector<int> qwen3_5vl_npu::speculate(int last_token, int max_draft) {
+    Impl* d = this->_impl;
+    std::vector<int> out;
+    if (!d->spec) return out;
+    d->spec->logit_rows = 0;
+    d->spec->last_prime_us = 0;
+    qwen3_5vl_array_lock array(true);
+    d->speculate_cycle(last_token, max_draft, out);
+    return out;
+}
+
+uint64_t qwen3_5vl_npu::last_speculation_prime_us() const { return this->_impl->spec ? this->_impl->spec->last_prime_us : 0; }
+
+void qwen3_5vl_npu::set_stop_tokens(const std::vector<int>& ids) {
+    if (this->_impl->spec) this->_impl->spec->stop_tokens = ids;
+}
+
+void qwen3_5vl_npu::set_speculation_chooser(std::function<int(int, const float*, int)> chooser) {
+    if (this->_impl->spec) this->_impl->spec->chooser = std::move(chooser);
+}
+
+double qwen3_5vl_npu::mean_accepted_length() const {
+    const qwen35_spec* s = this->_impl->spec.get();
+    return s && s->sc.cycles ? (double)s->sc.accepted / s->sc.cycles : 0.0;
+}
+
+double qwen3_5vl_npu::draft_hit_rate() const {
+    const qwen35_spec* s = this->_impl->spec.get();
+    return s && s->sc.drafted ? (double)s->sc.accepted / s->sc.drafted : 0.0;
+}
+
+uint64_t qwen3_5vl_npu::speculation_cycles() const { return this->_impl->spec ? this->_impl->spec->sc.cycles : 0; }
+
+std::string qwen3_5vl_npu::speculation_stats() const { return this->_impl->spec_stats_line(); }
+
+void qwen3_5vl_npu::report_speculation_stats() const {
+    const std::string line = this->_impl->spec_stats_line();
+    if (!line.empty()) header_print("FLM", line);
+}
+
+std::string qwen3_5vl_npu::speculation_timing() const { return this->_impl->spec_timing_block(); }
+
+double qwen3_5vl_npu::speculation_phase_fraction() const {
+    const qwen35_spec* s = this->_impl->spec.get();
+    if (!s || !s->sc.cycle_us) return 0.0;
+    const qwen35_spec::counters& c = s->sc;
+    return (double)(c.extend_us + c.draft_us + c.verify_us + c.commit_us) / c.cycle_us;
+}
+
+const float* qwen3_5vl_npu::last_speculation_logits(int& rows, int& vocab) const {
+    qwen35_spec* s = this->_impl->spec.get();
+    rows = s ? s->logit_rows : 0;
+    vocab = rows > 0 ? this->_impl->vocab_size : 0;
+    if (rows <= 0) return nullptr;
+#if !defined(FLM_USE_HRX)
+    for (; s->logit_done < rows; s->logit_done++)
+        s->lm->logits(s->logit_done, vocab, s->logits.data() + (size_t)s->logit_done * vocab);
+#endif
+    return s->logits.data();
+}
+
+void qwen3_5vl_npu::reset_speculation_stats() {
+    if (this->_impl->spec) this->_impl->spec->sc = qwen35_spec::counters{};
+}

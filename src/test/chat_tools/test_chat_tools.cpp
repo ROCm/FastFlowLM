@@ -1434,6 +1434,365 @@ void test_minja_template_exception() {
     CHECK(caught_runtime_only);
 }
 
+// ---------------------------------------------------------------- minicpm xml (MiniCPM5)
+
+const chat_format_spec MINICPM_XML = chat_format_make(chat_format_kind::MINICPM_XML, true);
+
+// How MiniCPM5 renders an assistant's tool calls, verbatim from its chat_template.jinja
+const std::string MINICPM_RENDER_CALLS = R"JINJA(
+{{- content }}
+{%- for tool_call in calls %}
+    {%- if (loop.first and content) or (not loop.first) %}
+        {{- '\n' }}
+    {%- endif %}
+    {%- if tool_call.function %}
+        {%- set tool_call = tool_call.function %}
+    {%- endif %}
+    {{- '<function name="' ~ tool_call.name ~ '">' }}
+    {%- if tool_call.arguments is mapping %}
+        {%- set args_dict = tool_call.arguments %}
+        {%- for param_name, param_value in args_dict.items() %}
+            {%- if param_value is string %}
+                {%- set val_str = param_value %}
+            {%- else %}
+                {%- set val_str = param_value | tojson(ensure_ascii=False) %}
+            {%- endif %}
+            {{- '<param name="' ~ param_name ~ '">' }}
+            {%- if '<' in val_str or '&' in val_str or '\n' in val_str %}
+                {{- '<![CDATA[' + val_str + ']]>' }}
+            {%- else %}
+                {{- val_str }}
+            {%- endif %}
+            {{- '</param>' }}
+        {%- endfor %}
+    {%- endif %}
+    {{- '</function>' }}
+{%- endfor %}
+)JINJA";
+
+std::string render_minicpm_calls(const json& calls, const std::string& content = "") {
+    auto tmpl = minja::Parser::parse(MINICPM_RENDER_CALLS, {true, true, false});
+    return tmpl->render(minja::Context::make(minja::Value(json{{"calls", calls}, {"content", content}})));
+}
+
+void test_minicpm_detection() {
+    std::printf("a template that writes <function name=..><param name=..> is MiniCPM XML\n");
+    auto no_token = [](const std::string&) { return false; };
+    const chat_format_spec spec = chat_format_detect("<think></think>" + MINICPM_RENDER_CALLS, no_token);
+    CHECK_EQ(chat_format_name(spec.kind), "minicpm_xml");
+    CHECK(spec.has_reasoning());
+    CHECK_EQ(spec.tool_start, "<function name=\"");
+    CHECK_EQ(spec.tool_end, "</function>");
+    chat_format_kind kind;
+    CHECK(chat_format_from_name("minicpm_xml", kind) && kind == chat_format_kind::MINICPM_XML);
+    // Qwen XML writes <function=f> inside <tool_call>: it stays Qwen XML
+    CHECK(chat_format_detect("<tool_call>\n<function=f>\n<parameter=k>\n", no_token).kind == chat_format_kind::QWEN_XML);
+}
+
+void test_minicpm_parse() {
+    std::printf("minicpm xml: the calls MiniCPM5's template renders parse back\n");
+    auto one = [](const json& c) {
+        chat_msg msg = parse(MINICPM_XML, render_minicpm_calls(json::array({c})));
+        return msg.tool_calls.size() == 1 ? msg.tool_calls[0].name + " " + msg.tool_calls[0].arguments
+                                          : std::string("<no call>");
+    };
+    CHECK_EQ(one(call("ping", json::object())), "ping {}");
+    CHECK_EQ(one(call("get_weather", {{"city", "Paris"}, {"unit", "celsius"}})),
+             "get_weather {\"city\":\"Paris\",\"unit\":\"celsius\"}");
+    CHECK_EQ(one(call("set_flag", {{"on", true}, {"count", 3}})), "set_flag {\"on\":true,\"count\":3}");
+    // a string is written raw, so a string schema keeps what looks like a number; the rest is JSON
+    CHECK_EQ(one(call("lookup", {{"zip", "90210"}, {"limit", 5}, {"code", "007"}, {"filter", {{"a", 1}}}})),
+             "lookup {\"zip\":\"90210\",\"limit\":5,\"code\":\"007\",\"filter\":{\"a\":1}}");
+    // a value with < & or a newline goes in CDATA, which may hold the end tags themselves
+    CHECK_EQ(one(call("write_file", {{"path", "a.md"}, {"content", "line 1\nuse </param></function> & <b>\n"}})),
+             "write_file {\"path\":\"a.md\",\"content\":\"line 1\\nuse </param></function> & <b>\\n\"}");
+    CHECK_EQ(one(call("write_file", {{"path", "caf\xC3\xA9"}, {"content", "\xE2\x9C\x93"}})),
+             "write_file {\"path\":\"caf\xC3\xA9\",\"content\":\"\xE2\x9C\x93\"}");
+    // JSON that holds < goes in CDATA too
+    CHECK_EQ(one(call("lookup", {{"filter", {{"a", 1}, {"b", "<x>"}}}})), "lookup {\"filter\":{\"a\":1,\"b\":\"<x>\"}}");
+
+    std::printf("minicpm xml: text, reasoning and parallel calls around it\n");
+    const json pair = json::array({call("ping", json::object()), call("get_weather", {{"city", "Tokyo"}})});
+    chat_msg msg = parse(MINICPM_XML, "<think>\nNeed both.\n</think>\n\n" + render_minicpm_calls(pair, "Checking."));
+    CHECK_EQ(msg.reasoning, "Need both.");
+    CHECK_EQ(msg.content, "Checking.");
+    CHECK(msg.tool_calls.size() == 2);
+    // a call opens with a name and ">; the tag in prose is text
+    const std::string prose = "A <function name=\"get weather\"> tag is text.";
+    msg = parse(MINICPM_XML, prose);
+    CHECK_EQ(msg.content, prose);
+    CHECK(msg.tool_calls.empty());
+    const std::string prose2 = "Write <function name=\"a b\"></function> to call.";
+    msg = parse(MINICPM_XML, prose2);
+    CHECK_EQ(msg.content, prose2);
+    CHECK(msg.tool_calls.empty());
+    check_prefix_stable(MINICPM_XML, prose2, "minicpm prose tag");
+
+    std::printf("minicpm xml: streams only grow\n");
+    const std::vector<std::string> texts = {
+        render_minicpm_calls(pair),
+        "<think>\nplan\n</think>\n\n" +
+            render_minicpm_calls(json::array({call("lookup", {{"zip", "90210"}, {"limit", 3}, {"filter", {{"a", 1}}}})}),
+                                 "Let me check."),
+        render_minicpm_calls(json::array({call("write_file", {{"path", "p"}, {"content", "a</param>b</function>c\n]]"}})})),
+        render_minicpm_calls(json::array({call("set_flag", {{"on", false}}), call("write_file", {{"path", "q"}, {"content", "x&y"}})})),
+    };
+    for (size_t i = 0; i < texts.size(); i++) {
+        check_prefix_stable(MINICPM_XML, texts[i], ("minicpm stream " + std::to_string(i)).c_str());
+    }
+    // a string streams as it comes, held back from a close still being written
+    msg = parse(MINICPM_XML, "<function name=\"write_file\"><param name=\"content\">hello wor", true);
+    CHECK(msg.tool_calls.size() == 1 && msg.tool_calls[0].arguments == "{\"content\":\"hello wor");
+    msg = parse(MINICPM_XML, "<function name=\"write_file\"><param name=\"content\">hello</par", true);
+    CHECK(msg.tool_calls.size() == 1 && msg.tool_calls[0].arguments == "{\"content\":\"hello");
+    msg = parse(MINICPM_XML, "<function name=\"write_file\"><param name=\"content\"><![CDATA[hello <wor", true);
+    CHECK(msg.tool_calls.size() == 1 && msg.tool_calls[0].arguments == "{\"content\":\"hello <wor");
+    msg = parse(MINICPM_XML, "<function name=\"write_file\"><param name=\"content\"><![CDATA[a</function>b]]", true);
+    CHECK(msg.tool_calls.size() == 1 && msg.tool_calls[0].arguments == "{\"content\":\"a</function>b");
+    // a name still being written is no call yet, nor text
+    msg = parse(MINICPM_XML, "Sure.<function name=\"get_wea", true);
+    CHECK_EQ(msg.content, "Sure.");
+    CHECK(msg.tool_calls.empty());
+    // a generation cut off inside a value keeps what it wrote
+    msg = parse(MINICPM_XML, "<function name=\"get_weather\"><param name=\"city\">Paris");
+    CHECK(msg.tool_calls.size() == 1 && msg.tool_calls[0].arguments == "{\"city\":\"Paris\"}");
+    // a continued message that stops inside a call hands the call on
+    CHECK_EQ(chat_format_prefill(MINICPM_XML, "Checking.\n<function name=\"get_weather\"><param name=\"city\">", true, true),
+             "<function name=\"get_weather\"><param name=\"city\">");
+}
+
+void test_minicpm_grammar() {
+    std::printf("minicpm xml grammar takes every call MiniCPM5's template renders\n");
+    grammar_fixture grammar(MINICPM_XML);
+    const std::vector<std::pair<const char*, json>> calls = {
+        {"no arguments", json::array({call("ping", json::object())})},
+        {"no parameters schema", json::array({call("now", json::object())})},
+        {"bare object schema", json::array({call("status", {{"any", "thing"}, {"n", 2}})})},
+        {"one argument", json::array({call("get_weather", {{"city", "Paris"}})})},
+        {"optional argument", json::array({call("get_weather", {{"city", "Paris"}, {"unit", "celsius"}})})},
+        {"value in CDATA", json::array({call("write_file", {{"path", "a.xml"}, {"content", "<a>\n  </param>1</a>\n"}})})},
+        {"boolean and integer", json::array({call("set_flag", {{"on", true}, {"count", 3}})})},
+        {"raw strings and JSON values",
+         json::array({call("lookup", {{"zip", "90210"}, {"limit", 5}, {"code", "007"}, {"level", "2"}, {"note", "n"},
+                                      {"anything", "x"}, {"filter", {{"a", 1}}}})})},
+        {"JSON value in CDATA", json::array({call("status", {{"html", "<b>"}, {"obj", {{"k", "a&b"}}}})})},
+        {"parallel", json::array({call("ping", json::object()), call("get_weather", {{"city", "Tokyo"}})})},
+    };
+    for (const auto& [label, c] : calls) {
+        grammar.accepts(tools_request(), render_minicpm_calls(c), label);
+        grammar.accepts(tools_request(chat_tool_choice::REQUIRED), render_minicpm_calls(c), label);
+    }
+    grammar.accepts(tools_request(chat_tool_choice::FUNCTION, "get_weather"),
+                    render_minicpm_calls(json::array({call("get_weather", {{"city", "Paris"}})})), "forced call");
+    grammar.accepts(tools_request(),
+                    render_minicpm_calls(json::array({call("ping", json::object())}), "Let me check."),
+                    "text before the call");
+
+    std::printf("minicpm xml grammar holds a call to its tool's schema\n");
+    auto takes = [&grammar](const json& c) {
+        return grammar.takes(tools_request(), render_minicpm_calls(json::array({c})));
+    };
+    CHECK(!takes(call("get_weather", {{"city", "Paris"}, {"unit", "kelvin"}})));
+    CHECK(!takes(call("get_weather", {{"city", "Paris"}, {"country", "FR"}})));
+    CHECK(!takes(call("get_weather", {{"unit", "celsius"}})));
+    CHECK(!takes(call("set_flag", {{"on", "yes"}})));
+    CHECK(!takes(call("unknown", json::object())));
+    // a raw value holds neither < nor &, only CDATA does
+    CHECK(!grammar.takes(tools_request(), "<function name=\"write_file\"><param name=\"path\">p</param>"
+                                          "<param name=\"content\">a<b</param></function>"));
+    CHECK(!grammar.takes(tools_request(), "<function name=\"write_file\"><param name=\"path\">p</param>"
+                                          "<param name=\"content\">a</function>b</param></function>"));
+    chat_constraint_request one_call = tools_request();
+    one_call.parallel_tool_calls = false;
+    CHECK(!grammar.takes(one_call,
+                         render_minicpm_calls(json::array({call("ping", json::object()), call("ping", json::object())}))));
+
+    std::printf("minicpm xml grammar holds a string to its minLength/maxLength, raw or in CDATA\n");
+    auto note = [](const std::string& text, const std::string& more = "") {
+        return "<function name=\"save_note\"><param name=\"text\">" + text + "</param>" + more + "</function>";
+    };
+    CHECK(grammar.takes(note_request(), note("ab")));
+    CHECK(grammar.takes(note_request(), note("abcdef")));
+    CHECK(!grammar.takes(note_request(), note("a")));
+    CHECK(!grammar.takes(note_request(), note("abcdefg")));
+    CHECK(grammar.takes(note_request(), note("<![CDATA[a<b]]>")));
+    CHECK(grammar.takes(note_request(), note("<![CDATA[a\nb&c]]>")));
+    CHECK(!grammar.takes(note_request(), note("<![CDATA[a]]>")));
+    CHECK(!grammar.takes(note_request(), note("<![CDATA[abc<efg]]>")));
+    // array items, written as JSON, keep their bounds too
+    CHECK(grammar.takes(note_request(), note("ab", "<param name=\"tags\">[\"x\", \"xyz\"]</param>")));
+    CHECK(!grammar.takes(note_request(), note("ab", "<param name=\"tags\">[\"wxyz\"]</param>")));
+}
+
+// MiniCPM5-15B-A2.5B's chat_template.jinja, verbatim
+const std::string MINICPM5_TEMPLATE = R"JINJA({{- bos_token }}{%- if tools %}
+    {%- set tool_definitions %}
+        {{- "# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>" }}
+        {%- for tool in tools %}
+            {{- "\n" }}
+            {{- tool | tojson(ensure_ascii=False) }}
+        {%- endfor %}
+        {{- '\n</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\n- When calling a function, return an XML object within <function ... </function> using:\n<function name="function-name"><param name="param-name">param-value</param></function>\n- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name="param-name"><![CDATA[...multi-line value...]]></param>' }}
+    {%- endset %}
+    
+    {{- '<|im_start|>system\n' }}
+    {%- if messages[0].role == 'system' %}
+        {%- if '<tool_def_sep>' in messages[0].content %}
+            {{- messages[0].content.replace('<tool_def_sep>', tool_definitions) }}
+        {%- else %}
+            {{- messages[0].content + '\n\n' + tool_definitions }}
+        {%- endif %}
+    {%- else %}
+        {{- tool_definitions.lstrip() }}
+    {%- endif %}
+    {{- '<|im_end|>\n' }}
+{%- else %}
+    {%- if messages[0].role == 'system' %}
+        {{- '<|im_start|>system\n' + messages[0].content + '<|im_end|>\n' }}
+    {%- endif %}
+{%- endif %}
+{%- set ns = namespace(multi_step_tool=true, last_query_index=messages|length - 1) %}
+{%- for message in messages[::-1] %}
+    {%- set index = (messages|length - 1) - loop.index0 %}
+    {%- if ns.multi_step_tool and message.role == "user" and message.content is string and not(message.content.startswith('<tool_response>') and message.content.endswith('</tool_response>')) %}
+        {%- set ns.multi_step_tool = false %}
+        {%- set ns.last_query_index = index %}
+    {%- endif %}
+{%- endfor %}
+{%- for message in messages %}
+    {%- if message.content is string %}
+        {%- set content = message.content %}
+    {%- else %}
+        {%- set content = '' %}
+    {%- endif %}
+    {%- if (message.role == "user") or (message.role == "system" and not loop.first) %}
+        {{- '<|im_start|>' + message.role + '\n' + content + '<|im_end|>' + '\n' }}
+    {%- elif message.role == "assistant" %}
+        {%- set reasoning_content = '' %}
+        {%- if message.reasoning_content is string %}
+            {%- set reasoning_content = message.reasoning_content %}
+        {%- else %}
+            {%- if '</think>' in content %}
+                {%- set reasoning_content = content.split('</think>')[0].rstrip('\n').split('<think>')[-1].lstrip('\n') %}
+                {%- set content = content.split('</think>')[-1].lstrip('\n') %}
+            {%- endif %}
+        {%- endif %}
+        
+        {%- if reasoning_content %}
+            {{- '<|im_start|>' + message.role + '\n<think>\n' + reasoning_content.strip('\n') + '\n</think>\n\n' + content.lstrip('\n') }}
+        {%- elif '<think>' not in content and '</think>' not in content %}
+            {{- '<|im_start|>' + message.role + '\n<think>\n\n</think>\n\n' + content.lstrip('\n') }}
+        {%- else %}
+            {{- '<|im_start|>' + message.role + '\n' + content }}
+        {%- endif %}
+        
+        {%- if message.tool_calls %}
+            {%- for tool_call in message.tool_calls %}
+                {%- if (loop.first and content) or (not loop.first) %}
+                    {{- '\n' }}
+                {%- endif %}
+                {%- if tool_call.function %}
+                    {%- set tool_call = tool_call.function %}
+                {%- endif %}
+                {{- '<function name="' ~ tool_call.name ~ '">' }}
+                {%- if tool_call.arguments is mapping %}
+                    {%- set args_dict = tool_call.arguments %}
+                    {%- for param_name, param_value in args_dict.items() %}
+                        {%- if param_value is string %}
+                            {%- set val_str = param_value %}
+                        {%- else %}
+                            {%- set val_str = param_value | tojson(ensure_ascii=False) %}
+                        {%- endif %}
+                        {{- '<param name="' ~ param_name ~ '">' }}
+                        {%- if '<' in val_str or '&' in val_str or '\n' in val_str %}
+                            {{- '<![CDATA[' + val_str + ']]>' }}
+                        {%- else %}
+                            {{- val_str }}
+                        {%- endif %}
+                        {{- '</param>' }}
+                    {%- endfor %}
+                {%- elif tool_call.arguments is string and tool_call.arguments | trim %}
+                    {{- raise_exception("tool_call.arguments must be a dict/mapping, got a string — please json.loads() it before calling apply_chat_template.") }}
+                {%- endif %}
+                {{- '</function>' }}
+            {%- endfor %}
+        {%- endif %}
+        {{- '<|im_end|>\n' }}
+    {%- elif message.role == "tool" %}
+        {%- if loop.first or (messages[loop.index0 - 1].role != "tool") %}
+            {{- '<|im_start|>user' }}
+        {%- endif %}
+        {{- '\n<tool_response>\n' }}
+        {%- if message.content is string %}
+            {{- content }}
+        {%- else %}
+            {{- message.content | tojson(ensure_ascii=False) }}
+        {%- endif %}
+        {{- '\n</tool_response>' }}
+        {%- if loop.last or (messages[loop.index0 + 1].role != "tool") %}
+            {{- '<|im_end|>\n' }}
+        {%- endif %}
+    {%- endif %}
+{%- endfor %}
+{%- if add_generation_prompt %}
+    {{- '<|im_start|>assistant\n' }}
+    {%- if enable_thinking is defined and enable_thinking is false %}
+        {{- '<think>\n\n</think>\n\n' }}
+    {%- else %}
+        {{- '<think>\n' }}
+    {%- endif %}
+{%- endif %}
+)JINJA";
+
+void test_minicpm_template() {
+    std::printf("minja renders MiniCPM5's template as HF transformers does\n");
+    minja::chat_template minicpm(MINICPM5_TEMPLATE, "<s>", "</s>");
+    const minja::chat_template_caps& caps = minicpm.original_caps();
+    CHECK(caps.supports_tools);
+    CHECK(caps.supports_tool_calls);
+    CHECK(caps.requires_object_arguments);
+    CHECK(caps.supports_tool_responses);
+    minja::chat_template_inputs inputs;
+    // as an OpenAI client sends it back: the arguments are a JSON string
+    inputs.messages = json::array({
+        {{"role", "user"}, {"content", "Weather in Paris?"}},
+        {{"role", "assistant"}, {"content", ""},
+         {"tool_calls", json::array({call("get_weather", "{\"city\": \"Paris\", \"days\": 3}")})}},
+        {{"role", "tool"}, {"tool_call_id", "call_1"}, {"content", "18 C"}},
+    });
+    inputs.tools = json::array({tool("get_weather", object_schema({{"city", {{"type", "string"}}}}, {"city"}))});
+    inputs.extra_context = {{"enable_thinking", false}};
+    // expected: transformers' apply_chat_template on the same messages
+    CHECK_EQ(minicpm.apply(inputs),
+             "<s><|im_start|>system\n# Tools\n\nYou are provided with function signatures within <tools></tools> XML "
+             "tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": "
+             "\"get_weather\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, "
+             "\"required\": [\"city\"]}}}\n</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no "
+             "function calls are needed, just answer normally and do not include any <function ... </function>.\n- When "
+             "calling a function, return an XML object within <function ... </function> using:\n<function "
+             "name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n- param-value may be "
+             "multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param "
+             "name=\"param-name\"><![CDATA[...multi-line value...]]></param><|im_end|>\n<|im_start|>user\nWeather in "
+             "Paris?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<function name=\"get_weather\"><param "
+             "name=\"city\">Paris</param><param name=\"days\">3</param></function><|im_end|>\n<|im_start|>user\n"
+             "<tool_response>\n18 C\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+
+    inputs.messages = json::array({
+        {{"role", "user"}, {"content", "Save it"}},
+        {{"role", "assistant"}, {"content", "Saving."},
+         {"tool_calls", json::array({call("write_file", {{"path", "a.md"}, {"content", "x < y\nz"}}),
+                                     call("set_flag", {{"on", true}, {"count", 3}})})}},
+    });
+    inputs.tools = json();
+    inputs.add_generation_prompt = false;
+    inputs.extra_context = json::object();
+    CHECK_EQ(minicpm.apply(inputs),
+             "<s><|im_start|>user\nSave it<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nSaving.\n<function "
+             "name=\"write_file\"><param name=\"path\">a.md</param><param name=\"content\"><![CDATA[x < y\nz]]></param>"
+             "</function>\n<function name=\"set_flag\"><param name=\"on\">true</param><param name=\"count\">3</param>"
+             "</function><|im_end|>\n");
+}
+
 void test_inkling() {
     std::printf("inkling: typed messages, reasoning, answers and calls\n");
     const chat_format_spec spec = chat_format_make(chat_format_kind::INKLING, false);
@@ -1708,6 +2067,10 @@ int main() {
     test_minja_call_postfix();
     test_glm_template_capabilities();
     test_minja_template_exception();
+    test_minicpm_detection();
+    test_minicpm_parse();
+    test_minicpm_grammar();
+    test_minicpm_template();
     test_inkling();
     test_penalty_free_spans();
     if (failures) {

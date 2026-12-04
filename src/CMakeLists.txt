@@ -639,6 +639,7 @@ list(APPEND FLM_ENGINE_LINK_LIBS
     hunyuan_npu
     hy_mem_npu
     inkling2_npu
+    minicpm5_moe_npu
 )
 
 # The d3 decision engine (--decision d3:lite). Linked where its library is vendored; elsewhere

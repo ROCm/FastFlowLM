@@ -51,6 +51,9 @@ ALLOWED_PREFIXES = {
     # engine. It starts empty. An HRX wait on this thread fills it and the
     # completion check on that same thread reads it back.
     "flm::npu::ert_failure_detail",
+    # The ELF section-name table of aie2p-launchlib's launch/txn/elf.hpp, a constant every
+    # engine that writes run ELFs (inkling2_npu, minicpm5_moe_npu) compiles from that one header.
+    "launch::txn::elf_of(launch::txn::ElfText const&)::kNames",
 }
 SKIPPED_LIBS = ("xrt", "boost")
 
