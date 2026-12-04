@@ -206,6 +206,11 @@ inline bool allows_direct_chat_model(bool completion, std::string_view family) {
     return completion || family == "r2t2";
 }
 
+/// \brief Whether the model family can consume raw RGB frames through Chat Completions.
+constexpr bool model_family_supports_raw_image(std::string_view family) {
+    return family == "minicpm-v-4.7" || family == "minicpm-v-4.7-bf16";
+}
+
 /// \brief Filter candidates by completion, installed readiness, required capabilities, and prompt fit.
 bool filter_candidates(const RequestSignals& signals, const std::vector<Candidate>& all_candidates,
                        std::vector<Candidate>& eligible, std::vector<CandidateEvaluation>& evaluations,

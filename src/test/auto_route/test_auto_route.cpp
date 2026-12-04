@@ -559,9 +559,16 @@ void test_routing_truth_table() {
         const auto r_raw_reject = select_route(raw_sig, std::nullopt, {c4_npu, c9_gpu}, dev, settings);
         CHECK(!r_raw_reject.ok && r_raw_reject.error_message.find("raw_rgb8_image") != std::string::npos);
         auto minicpm = make_candidate("minicpm-v-4.7:8b", "npu", "8B", /*vision=*/true, false, false);
-        minicpm.supports_raw_image = true;
+        minicpm.supports_raw_image = model_family_supports_raw_image("minicpm-v-4.7");
         const auto r_raw_ok = select_route(raw_sig, std::nullopt, {c4_npu, minicpm}, dev, settings);
         CHECK(r_raw_ok.ok && r_raw_ok.model == "minicpm-v-4.7:8b" && r_raw_ok.rule == "single-candidate");
+
+        auto bf16 = make_candidate("minicpm-v-4.7-bf16:1b", "npu", "1B", /*vision=*/true, false, false);
+        bf16.supports_raw_image = model_family_supports_raw_image("minicpm-v-4.7-bf16");
+        const auto r_bf16 = select_route(raw_sig, std::nullopt, {c4_npu, bf16}, dev, settings);
+        CHECK(r_bf16.ok && r_bf16.model == "minicpm-v-4.7-bf16:1b" && r_bf16.rule == "single-candidate");
+        CHECK(!model_family_supports_raw_image("minicpm5"));
+        CHECK(!model_family_supports_raw_image("qwen3.5"));
     }
 }
 

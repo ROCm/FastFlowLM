@@ -1690,7 +1690,7 @@ void RestHandler::collect_route_snapshot(const std::string& request_backend,
         c.completion = caps.completion;
         c.tools = caps.tools;
         c.vision = caps.vision;
-        c.supports_raw_image = (family == "minicpm-v-4.7");
+        c.supports_raw_image = flm::route::model_family_supports_raw_image(family);
         c.audio = caps.audio;
         c.thinking = caps.thinking;
         c.context_length = caps.context_length;
@@ -2359,7 +2359,7 @@ void RestHandler::handle_openai_route(const json& raw_request,
             cand.completion = flm::route::allows_direct_chat_model(caps.completion, family);
             cand.tools = caps.tools;
             cand.vision = caps.vision;
-            cand.supports_raw_image = (family == "minicpm-v-4.7");
+            cand.supports_raw_image = flm::route::model_family_supports_raw_image(family);
             cand.audio = caps.audio;
             cand.thinking = caps.thinking;
             cand.context_length = caps.context_length;
