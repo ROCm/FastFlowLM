@@ -28,7 +28,7 @@
 #include <optional>
 #include "http_guard.hpp"
 #include "error_model.hpp"
-#include <queue>
+#include "accelerator_queue.hpp"
 
 namespace beast = boost::beast;
 namespace http = beast::http;
@@ -40,11 +40,6 @@ using json = nlohmann::ordered_json;
 class RestHandler;
 class HttpSession;
 
-// Global accelerator access control
-extern std::mutex g_npu_access_mutex;
-extern std::atomic<bool> g_npu_in_use;
-extern std::atomic<int> g_npu_active_requests;
-
 // Which routes take the NPU queue, route normalization, Origin/Host/CORS policy and required
 // fields live in http_guard.hpp so the host tests can build them without Boost or XRT.
 using flm::http_guard::requires_npu_access;
@@ -54,76 +49,6 @@ using flm::http_guard::requires_npu_access;
 inline bool reads_raw_body(const std::string& method, const std::string& path) {
     return method == "POST" && (path == "/v1/systemone" || path == "/v1/decisions");
 }
-
-class AcceleratorRequestCoordinator final {
-public:
-    using Task = std::function<void()>;
-    using Scheduler = std::function<void(Task)>;
-
-    explicit AcceleratorRequestCoordinator(std::size_t capacity = 10)
-        : capacity_(capacity) {}
-    void set_capacity(std::size_t capacity) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        capacity_ = capacity;
-    }
-    bool try_enqueue(Task task) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (tasks_.size() >= capacity_) return false;
-        tasks_.push(std::move(task));
-        return true;
-    }
-    enum class Admission { run_now, queued, queue_full };
-    /// \brief Acquire the accelerator or queue the task atomically with respect to complete_current.
-    /// \note A separate acquire and enqueue could strand a request if the running task releases the lock in between.
-    Admission admit(Task task, const std::function<bool()>& try_acquire) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (try_acquire()) return Admission::run_now;
-        if (tasks_.size() >= capacity_) return Admission::queue_full;
-        tasks_.push(std::move(task));
-        return Admission::queued;
-    }
-    Task take_next() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (tasks_.empty()) return {};
-        auto task = std::move(tasks_.front());
-        tasks_.pop();
-        return task;
-    }
-    void complete_current(const Scheduler& schedule,
-                          const std::function<void()>& release) {
-        Task task;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);   // dequeue or release as one step (see admit)
-            if (tasks_.empty()) {
-                release();
-                return;
-            }
-            task = std::move(tasks_.front());
-            tasks_.pop();
-        }
-        schedule(std::move(task));
-    }
-    bool empty() const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return tasks_.empty();
-    }
-    std::size_t size() const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return tasks_.size();
-    }
-    std::size_t capacity() const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return capacity_;
-    }
-    std::pair<bool, std::size_t> status(const std::atomic<bool>& in_use) const {
-        std::lock_guard<std::mutex> lock(mutex_);  // same snapshot as admit / complete_current
-        return {in_use.load(), tasks_.size()};
-    }
-private:
-    mutable std::mutex mutex_;
-    std::queue<Task> tasks_;
-    std::size_t capacity_;
-};
 
 class AcceleratorRequestCompletionGuard final {
 public:
@@ -151,15 +76,6 @@ private:
 ///@return the current time string
 std::string get_current_time_string();
 
-// Shared accelerator access
-class AcceleratorAccessManager {
-public:
-    static bool try_acquire_npu_access();
-    static void release_npu_access();
-    static bool is_npu_available();
-    static int get_active_npu_requests();
-};
-
 // Stream response callback type for handling streaming responses
 using StreamCallback = std::function<void(const std::string&)>;
 
@@ -176,10 +92,6 @@ struct CancellationToken {
     }
     void complete() {
         is_completed.store(true);
-    }
-    void reset() noexcept {
-        is_cancelled.store(false, std::memory_order_relaxed);
-        is_completed.store(false, std::memory_order_relaxed);
     }
     bool cancelled() const {
         return is_cancelled.load();
@@ -211,6 +123,7 @@ public:
 
     // Configuration methods for concurrency
     void set_max_connections(size_t max_conns) { max_connections_ = max_conns; }
+    void set_allow_request_half_close(bool allow) { allow_request_half_close_ = allow; }
     void set_idle_timeout(std::chrono::milliseconds timeout) { idle_timeout_ = timeout; }
     void set_read_timeout(std::chrono::milliseconds timeout) { read_timeout_ = timeout; }
     void set_write_timeout(std::chrono::milliseconds timeout) { write_timeout_ = timeout; }
@@ -219,6 +132,9 @@ public:
     unsigned short listening_port() const { return port; }
     void set_io_threads(size_t num_threads) { io_thread_count_ = num_threads; }
     void set_npu_queue_length(size_t q_len) { npu_request_coordinator_.set_capacity(q_len); }
+    void set_chat_classifier(std::function<AcceleratorRequestCoordinator::Target(const json&)> classify) {
+        classify_chat_ = std::move(classify);
+    }
     // Maximum accepted HTTP request body size (in bytes)
     void set_max_body_size_bytes(std::size_t bytes) { max_body_size_bytes_ = bytes; }
     /// --cors-origins: comma-separated origins allowed besides the local ones; "*" allows all.
@@ -229,16 +145,17 @@ public:
     void register_handler(const std::string& method, const std::string& path, RequestHandler handler);
 
     bool handle_request(http::request<http::string_body>& req,
-                       http::response<http::string_body>& res,
-                       std::shared_ptr<HttpSession> session);
+                        http::response<http::string_body>& res,
+                        std::shared_ptr<HttpSession> session,
+                        const std::shared_ptr<AcceleratorRequestCompletionGuard>& request_use);
 
     // Request tracking methods
     void register_active_request(const std::string& request_id, std::shared_ptr<CancellationToken> token);
-    void unregister_active_request(const std::string& request_id);
+    void unregister_active_request(const std::string& request_id, const std::shared_ptr<CancellationToken>& token);
     bool cancel_request(const std::string& request_id);
 
     // Statistics
-    auto accelerator_status() const { return npu_request_coordinator_.status(g_npu_in_use); }
+    auto accelerator_status() const { return npu_request_coordinator_.status(); }
     size_t get_active_connections() const { return active_connections_.load(); }
     size_t get_active_requests() const {
         std::lock_guard<std::mutex> lock(active_requests_mutex_);
@@ -248,12 +165,13 @@ public:
 private:
     ///@brief do accept
     void do_accept();
-    void process_next_npu_request();
     ///@brief io context
     net::io_context ioc;
     net::strand<net::io_context::executor_type> accept_strand_{ioc.get_executor()};
     net::executor_work_guard<net::io_context::executor_type> io_work_{ioc.get_executor()};
     std::unique_ptr<net::thread_pool> workers_;
+    // Synchronous inference must not occupy the workers that admit or reject new requests.
+    net::thread_pool turn_workers_{2};
     ///@brief acceptor
     tcp::acceptor acceptor;
     ///@brief routes
@@ -268,6 +186,7 @@ private:
 
     // Concurrency configuration
     size_t max_connections_ = 10;
+    bool allow_request_half_close_ = false;
     std::chrono::milliseconds idle_timeout_{5000}, read_timeout_{30000}, write_timeout_{30000};
     unsigned max_requests_per_connection_ = 100;
     size_t io_thread_count_ = 5;
@@ -283,6 +202,7 @@ private:
     std::map<HttpSession*, std::weak_ptr<HttpSession>> sessions_;
     std::vector<std::thread> io_threads_;
     AcceleratorRequestCoordinator npu_request_coordinator_;
+    std::function<AcceleratorRequestCoordinator::Target(const json&)> classify_chat_;
     // Friend declaration for HttpSession to access private members
     friend class HttpSession;
 };
@@ -298,15 +218,17 @@ public:
     void close_connection();
     void write_response_from_callback();
     void set_cancellation_token(std::shared_ptr<CancellationToken> token);
+    struct ChatRequest {
+        json body;
+        AcceleratorRequestCoordinator::Target target = AcceleratorRequestCoordinator::Target::exclusive;
+    } chat_request;
     bool is_streaming() const noexcept { return is_streaming_.load(); }
     bool try_begin_response() noexcept { return !is_streaming_.load() && !response_started_.exchange(true); }
     /// The current request failed after its reply began: close the connection once the reply ends.
     void close_after_reply() noexcept { keep_alive_.store(false); }
-    /// A queued handler returned: it no longer uses this request or its response.
-    void handler_returned();
 private:
     void read_request();
-    /// On the strand: the reply is written, or the handler returned. After both, read on or close.
+    /// On the strand: the reply is written, or the last worker released the request.
     void request_part_done();
     bool reusable(unsigned status) const;
     void read_body(bool cors);
@@ -316,8 +238,7 @@ private:
     void arm_deadline(std::chrono::milliseconds timeout);
     void clear_deadline();
     void finish(bool failed);
-    /// \return true when the handler was queued and reports its own return (handler_returned)
-    bool handle_request(bool cors);
+    void handle_request(bool cors, const std::shared_ptr<AcceleratorRequestCompletionGuard>& request_use);
     void write_response(bool preflight = false);
     void prepare_response_headers(http::response_header<>& headers, bool preflight = false);
     bool write_stream_bytes(std::string bytes, bool last);

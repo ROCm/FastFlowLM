@@ -154,6 +154,8 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
             "Set the maximum number of socket connections allowed (for serve command)")
             ("max-loaded-models", po::value<int>(&parsed_args.max_loaded_models)->default_value(1),
              "Serve: keep one chat model (1), or one per NPU/GPU when memory permits (2)")
+            ("allow-request-half-close", po::bool_switch(&parsed_args.allow_request_half_close),
+             "Serve: let a client finish reading a reply after closing its sending half (default: cancel on EOF)")
             ("idle-timeout", po::value<int>(&parsed_args.idle_timeout)->default_value(5),
              "Seconds to receive a complete request header (serve)")
             ("read-timeout", po::value<int>(&parsed_args.read_timeout)->default_value(30),
@@ -235,6 +237,11 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
             (parsed_args.command != "serve" || vm.count("version") ||
              (parsed_args.max_loaded_models != 1 && parsed_args.max_loaded_models != 2))) {
             std::cerr << "Error: --max-loaded-models requires serve and a value of 1 or 2\n";
+            return false;
+        }
+
+        if (parsed_args.allow_request_half_close && (parsed_args.command != "serve" || vm.count("version"))) {
+            std::cerr << "Error: --allow-request-half-close is only supported with serve\n";
             return false;
         }
 
