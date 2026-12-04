@@ -1,0 +1,200 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+
+# minicpm5:15b-a2.5b, Linux and Windows pressure before the pull request (branch pressure/minicpm5 only, never merged).
+# Builds what a pull request builds: the minicpm5_moe_npu engine (devkit-engines), the MiniCPM5 kernels (devkit-xclbins,
+# changed since the merge base), staged by devkit_stage.py into the XRT packages. Each NPU runner then fetches the
+# weights (not published yet: WEIGHTS_URL, a manifest with sha256 per file, kept between runs) and runs
+# .github/script/minicpm5_pressure.py: prompts of many lengths with the heap watched, run-to-run bit-identity, the
+# reference with the prefix cache off and on, a hammer with dropped requests, a 32K needle. No deliberate hangs.
+
+name: minicpm5 pressure (temporary)
+
+on:
+  push:
+    branches: [pressure/minicpm5]
+
+permissions:
+  contents: read
+
+env:
+  WEIGHTS_URL: http://10.23.186.108:52731/8f109d442e982164ae47d6acd22fb4a8/MiniCPM5-15B-A2.5B-NPU2
+
+concurrency:
+  group: minicpm5-pressure
+  cancel-in-progress: true
+
+jobs:
+  engines:
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/devkit-engines.yml
+    with:
+      engines: minicpm5_moe_npu
+      runtimes: xrt,hrx
+
+  xclbins:
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/devkit-xclbins.yml
+    with:
+      mode: changed
+      base: 79bc51f614d33deddceb229562e84bfcde48459f
+      head: ${{ github.sha }}
+
+  stage:
+    needs: [engines, xclbins]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/script
+            flm-dev-kit/FLM_DLL
+            flm-dev-kit/FLM_Xclbin
+            src/lib
+            src/xclbins
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: devkit-libs-*
+          path: ${{ runner.temp }}/devkit-libs
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: devkit-xclbins
+          path: ${{ runner.temp }}/devkit-xclbins
+      - name: Stage
+        env:
+          DEVKIT_KERNEL_MODELS: ${{ needs.xclbins.outputs.bench-models }}
+        run: |
+          set -euo pipefail
+          args=(--out "${RUNNER_TEMP}/devkit-stage" --head-sha "${GITHUB_SHA}"
+                --base-sha 79bc51f614d33deddceb229562e84bfcde48459f --families minicpm5 --suites all
+                --product-families minicpm5 --new-models minicpm5:15b-a2.5b --runtimes xrt,hrx --github-output)
+          for dir in "${RUNNER_TEMP}"/devkit-libs/devkit-libs-*; do
+            [ -d "${dir}" ] && args+=(--libs "${dir##*/devkit-libs-}=${dir}")
+          done
+          args+=(--xclbins "${RUNNER_TEMP}/devkit-xclbins")
+          python3 .github/script/ci/devkit_stage.py "${args[@]}"
+          find "${RUNNER_TEMP}/devkit-stage/stage-lin-xrt" "${RUNNER_TEMP}/devkit-stage/stage-win-xrt" -type f | sort
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: devkit-stage-lin-xrt
+          path: ${{ runner.temp }}/devkit-stage/stage-lin-xrt/
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: devkit-stage-win-xrt
+          path: ${{ runner.temp }}/devkit-stage/stage-win-xrt/
+          retention-days: 7
+          if-no-files-found: error
+
+  package-win:
+    needs: stage
+    uses: ./.github/workflows/win-build.yml
+    with:
+      variants: XRT
+      msi: false
+      devkit-stage: true
+
+  package-lin:
+    needs: stage
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/lin-build.yml
+    with:
+      variants: XRT-portable
+      devkit-stage: true
+
+  pressure-win:
+    name: Pressure Windows
+    needs: package-win
+    runs-on: [self-hosted, windows, x64, npu, sweep]
+    timeout-minutes: 150
+    steps:
+      - name: Clean workspace
+        shell: powershell
+        run: Remove-Item -Recurse -Force -ErrorAction SilentlyContinue new, pressure-out
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/script
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fastflowlm-windows-${{ github.sha }}
+          path: new
+      - name: Pressure
+        shell: powershell
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          $root = $env:FLM_MODEL_PATH
+          if (-not $root) { $root = Join-Path $env:USERPROFILE ".flm" }
+          $models = Join-Path $root "pressure-minicpm5"
+          New-Item -ItemType Directory -Force $models | Out-Null
+          Write-Host "runner $env:RUNNER_NAME, weights in $models"
+          Get-CimInstance Win32_Processor | Select-Object -First 1 Name | Format-List
+          Get-Process -Name flm -ErrorAction SilentlyContinue | Format-Table Id, Path
+          Get-ChildItem new\*minicpm5*, new\xclbins\MiniCPM5-15B-A2.5B-NPU2 -ErrorAction SilentlyContinue | Get-FileHash | Format-Table Hash, Path
+          New-Item -ItemType Directory -Force pressure-out | Out-Null
+          python .github\script\minicpm5_pressure.py --flm new\flm.exe --models $models --out pressure-out --weights-url "$env:WEIGHTS_URL" --hammer 600 *>&1 | Tee-Object -FilePath pressure-out\pressure-out.log
+          if ($LASTEXITCODE -ne 0) { throw "pressure failed ($LASTEXITCODE)" }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: minicpm5-pressure-win
+          path: pressure-out
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Clear stale flm
+        if: always()
+        shell: powershell
+        run: |
+          $work = Split-Path (Split-Path $env:GITHUB_WORKSPACE)
+          Get-Process -Name flm -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -and $_.Path.StartsWith($work, [StringComparison]::OrdinalIgnoreCase) } |
+            Stop-Process -Force -ErrorAction SilentlyContinue
+
+  pressure-lin:
+    name: Pressure Linux
+    needs: package-lin
+    runs-on: [self-hosted, linux, x64, npu, sweep]
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/script
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: portable
+          path: package
+      - name: Pressure
+        run: |
+          set -uo pipefail
+          models="${FLM_MODEL_PATH:-/scratch}/pressure-minicpm5"
+          mkdir -p "${models}"
+          rm -rf new pressure-out && mkdir -p new pressure-out
+          tar xzf "$(ls package/*_linux.tar.gz | head -1)" -C new
+          echo "runner ${RUNNER_NAME}, weights in ${models}"; grep -m1 "model name" /proc/cpuinfo; df -h "${models}"
+          find new -name "*minicpm5*" -o -path "*MiniCPM5-15B-A2.5B-NPU2*" -type f | xargs -r sha256sum
+          python3 .github/script/minicpm5_pressure.py --flm new/flm --models "${models}" --out pressure-out \
+            --weights-url "${WEIGHTS_URL}" --hammer 600 2>&1 | tee pressure-out/pressure-out.log
+          exit "${PIPESTATUS[0]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: minicpm5-pressure-lin
+          path: pressure-out
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Clear stale flm
+        if: always()
+        run: pkill -f "${GITHUB_WORKSPACE}/new/flm" || true
