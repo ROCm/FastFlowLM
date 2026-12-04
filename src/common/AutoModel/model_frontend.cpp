@@ -348,6 +348,7 @@ bool builtin_frontend_requires_builtin_engine(std::string_view family) {
     // Keep in sync with the frontends that reinterpret_cast lm_engine or
     // dereference an unchecked dynamic_cast of it.
     return family == "qwen3.6-moe" || family == "qwen3.6-moe-pruned" ||
+           family == "qwen3.6-moe-mxint8" ||
            family == "minicpm-v-4.7" ||
            family == "minicpm-v-4.7-moe" || family == "gemma4-12b";
 }

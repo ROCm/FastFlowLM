@@ -230,6 +230,12 @@ void test_dev04_offers_only_ported_flm_families() {
     TEST_REQUIRE(stock_info.contains("ms_url"));
     TEST_REQUIRE(!stock_info.contains("platform_sources"));
 
+    // the MXINT8 engine runs the same dev04 weights, from the same folder
+    const auto mx_info = next.get_model_info("qwen3.6-moe-mxint8:35b-a3b").second;
+    TEST_REQUIRE(mx_info.at("name") == next_info.at("name"));
+    TEST_REQUIRE(mx_info.at("model_info_key") == next_info.at("model_info_key"));
+    TEST_REQUIRE(!open_catalog("aie2p", {"flm"}).is_model_supported("qwen3.6-moe-mxint8:35b-a3b"));
+
     // With corelib linked too, dev04 has two qwen3.6-moe implementations: the
     // FastFlowLM one and the corelib one, each under its own tag.
     auto both = open_core();

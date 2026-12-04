@@ -1,0 +1,5 @@
+M_PAD = 64
+K_PAD = 128
+N_PAD = 64
+X_K = 4608
+X_ROWS = 512
