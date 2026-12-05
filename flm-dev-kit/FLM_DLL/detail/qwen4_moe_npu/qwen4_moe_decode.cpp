@@ -22,6 +22,7 @@
 #include "qwen4_moe_decode.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -703,10 +704,10 @@ struct npu_decode::Impl {
         const size_t ns = p.sent.size();
         uint64_t pend = ns >= 64 ? ~0ull : (1ull << ns) - 1;
         for (int n = 0; pend; n++) {
-            for (uint64_t m = pend; m; m &= m - 1) _mm_clflush(b + p.sent[__builtin_ctzll(m)]);
+            for (uint64_t m = pend; m; m &= m - 1) _mm_clflush(b + p.sent[std::countr_zero(m)]);
             _mm_mfence();
             for (uint64_t m = pend; m; m &= m - 1) {
-                const int i = __builtin_ctzll(m);
+                const int i = std::countr_zero(m);
                 if (*(volatile uint32_t*)(b + p.sent[i]) != SENT) pend &= ~(1ull << i);
             }
             if (pend && (n & 63) == 63) {

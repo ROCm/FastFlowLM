@@ -307,7 +307,7 @@ npu_prefill::npu_prefill(npu_xclbin_manager& mgr, const std::string& xclbin, npu
         use_elf_writer(**a);
     }
     // the shapes the overlay takes (its README); the decode's rounds are planned for them
-    if (P.pitch(npu_decode::SH_GU, true) != SFF || P.pitch(npu_decode::SH_D, false) != D || P.pitch(npu_decode::OUT, false) != D
+    if (P.pitch(npu_decode::SH_GU, true) != SFF || P.pitch(npu_decode::SH_D, false) != D || P.pitch(npu_decode::O_PROJ, false) != D
         || P.pitch(npu_decode::HCU_A, false) != HCD || P.pitch(npu_decode::HCD_A, false) != 512)
         throw std::runtime_error("qwen4_moe prefill: the decode's rounds do not have the overlay's shapes");
 }
@@ -397,7 +397,7 @@ void npu_prefill::out_proj(int il, const float* o, int T, float* out) {
     buffer<u16>& x = P.ensure(P.xa, (size_t)R * K);
     buffer<u16>& y = P.ensure(P.ya, (size_t)R * D);
     P.put(x, K, o, K, T, R);
-    P.dense(P_OUT, npu_decode::OUT, P.dec->dense_buffer(il), T, K, false, 1, x, y, D, 2.0 * T * K * D);
+    P.dense(P_OUT, npu_decode::O_PROJ, P.dec->dense_buffer(il), T, K, false, 1, x, y, D, 2.0 * T * K * D);
     P.get(out, D, y, D, T, R);
     P.pf[P_OUT].total_ms += ms_since(t0);
 }

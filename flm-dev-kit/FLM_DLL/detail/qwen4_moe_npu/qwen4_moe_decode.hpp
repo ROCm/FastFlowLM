@@ -48,7 +48,7 @@ public:
 
     // ---- the weights in place, for the prefill overlay (qwen4_moe_prefill.cpp)
     /// \brief the dense products of a layer
-    enum product { HCD_A, HCU_A, HCD_F, HCU_F, SH_GU, SH_D, OUT, IN_G, IN_A };
+    enum product { HCD_A, HCU_A, HCD_F, HCU_F, SH_GU, SH_D, O_PROJ, IN_G, IN_A };
     /// \brief where a dense product's Q8_0 half-block units sit in dense_buffer(): channel c of 16 at base + c w_ch,
     ///        G groups of nb units over nc column blocks ([g][cb][b]), its K in S splits; U units of 16 stacked rows
     struct dense_units {
