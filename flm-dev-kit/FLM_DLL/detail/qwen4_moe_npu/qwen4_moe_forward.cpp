@@ -991,22 +991,21 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
     trace("conv", il, c, CH, T);
     sp.lap("gd_silu_l2");
 
-    // the delta rule, one v head per work item: S *= exp(g); d = (v - S^T k) beta; S += k d^T; o = S^T q / sqrt(128)
+    // the delta rule, one v head per work item: S *= exp(g); d = (v - S^T k) beta; S += k d^T; o = S^T q / sqrt(128).
+    // One sweep of S per token: token t's update and read-out, then token t + 1's decay and S^T k (the same operations
+    // on every element, in the same order, as a sweep for each)
     float* const o = s.buf(state::SC_O, (size_t)T * GVD);
     const float qscale = 1.0f / std::sqrt((float)GDH);
     auto vhead = [&](int j) {
         float* S = s.ssm[il].data() + (size_t)j * GDH * GDH;
         constexpr int NV = GDH / 16;
-        for (int t = 0; t < T; t++) {
-            const float* ct = c + (size_t)t * GCONV_CH;
-            const float* q = ct + (j / 2) * GDH;
-            const float* k = ct + GQKD + (j / 2) * GDH;
-            const float* v = ct + 2 * GQKD + j * GDH;
-            const float beta = sigmoid(be[(size_t)t * GV_H + j]);
-            const float decay = std::exp(softplus(al[(size_t)t * GV_H + j] + L.dt_bias[j]) * L.ssm_a[j]);
-            const __m512 dv = _mm512_set1_ps(decay);
-            __m512 mem[NV];
-            for (int e = 0; e < NV; e++) mem[e] = _mm512_setzero_ps();
+        auto key = [&](int t) { return c + (size_t)t * GCONV_CH + GQKD + (j / 2) * GDH; };
+        auto decay = [&](int t) { return std::exp(softplus(al[(size_t)t * GV_H + j] + L.dt_bias[j]) * L.ssm_a[j]); };
+        __m512 mem[NV];
+        for (int e = 0; e < NV; e++) mem[e] = _mm512_setzero_ps();
+        {
+            const float* k = key(0);
+            const __m512 dv = _mm512_set1_ps(decay(0));
             for (int i = 0; i < GDH; i++) {
                 float* Si = S + (size_t)i * GDH;
                 const __m512 ki = _mm512_set1_ps(k[i]);
@@ -1016,19 +1015,42 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
                     mem[e] = _mm512_fmadd_ps(ki, sv, mem[e]);
                 }
             }
-            __m512 d[NV];
-            const __m512 bv = _mm512_set1_ps(beta);
-            for (int e = 0; e < NV; e++) d[e] = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(v + e * 16), mem[e]), bv);
-            __m512 acc[NV];
-            for (int e = 0; e < NV; e++) acc[e] = _mm512_setzero_ps();
-            for (int i = 0; i < GDH; i++) {
-                float* Si = S + (size_t)i * GDH;
-                const __m512 ki = _mm512_set1_ps(k[i]);
-                const __m512 qi = _mm512_set1_ps(q[i] * qscale);
-                for (int e = 0; e < NV; e++) {
-                    const __m512 sv = _mm512_fmadd_ps(ki, d[e], _mm512_loadu_ps(Si + e * 16));
-                    _mm512_storeu_ps(Si + e * 16, sv);
-                    acc[e] = _mm512_fmadd_ps(qi, sv, acc[e]);
+        }
+        for (int t = 0; t < T; t++) {
+            const float* ct = c + (size_t)t * GCONV_CH;
+            const float* q = ct + (j / 2) * GDH;
+            const float* k = ct + GQKD + (j / 2) * GDH;
+            const float* v = ct + 2 * GQKD + j * GDH;
+            const __m512 bv = _mm512_set1_ps(sigmoid(be[(size_t)t * GV_H + j]));
+            __m512 d[NV], acc[NV];
+            for (int e = 0; e < NV; e++) {
+                d[e] = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(v + e * 16), mem[e]), bv);
+                acc[e] = _mm512_setzero_ps();
+            }
+            if (t + 1 < T) {
+                const float* kn = key(t + 1);
+                const __m512 dn = _mm512_set1_ps(decay(t + 1));
+                for (int e = 0; e < NV; e++) mem[e] = _mm512_setzero_ps();
+                for (int i = 0; i < GDH; i++) {
+                    float* Si = S + (size_t)i * GDH;
+                    const __m512 ki = _mm512_set1_ps(k[i]), qi = _mm512_set1_ps(q[i] * qscale), kni = _mm512_set1_ps(kn[i]);
+                    for (int e = 0; e < NV; e++) {
+                        const __m512 sv = _mm512_fmadd_ps(ki, d[e], _mm512_loadu_ps(Si + e * 16));
+                        acc[e] = _mm512_fmadd_ps(qi, sv, acc[e]);
+                        const __m512 sn = _mm512_mul_ps(sv, dn);
+                        _mm512_storeu_ps(Si + e * 16, sn);
+                        mem[e] = _mm512_fmadd_ps(kni, sn, mem[e]);
+                    }
+                }
+            } else {
+                for (int i = 0; i < GDH; i++) {
+                    float* Si = S + (size_t)i * GDH;
+                    const __m512 ki = _mm512_set1_ps(k[i]), qi = _mm512_set1_ps(q[i] * qscale);
+                    for (int e = 0; e < NV; e++) {
+                        const __m512 sv = _mm512_fmadd_ps(ki, d[e], _mm512_loadu_ps(Si + e * 16));
+                        _mm512_storeu_ps(Si + e * 16, sv);
+                        acc[e] = _mm512_fmadd_ps(qi, sv, acc[e]);
+                    }
                 }
             }
             float* ot = o + (size_t)t * GVD + j * GDH;
