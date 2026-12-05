@@ -38,6 +38,7 @@
 #include "models/qwen3_asr/flm/aie2p/qwen3_asr_npu.hpp"
 #include "models/qwen3vl/flm/aie2p/qwen3vl_npu.hpp"
 #include "models/qwen3vl_flash/flm/aie2p/qwen3vl_flash.hpp"
+#include "models/qwen4_moe/flm/aie2p/qwen4_moe_npu.hpp"
 
 #if defined(FLM_ENABLE_CORE)
 #include "models/gemma4/core/dev04/gemma4_core_backend.hpp"
@@ -105,6 +106,7 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<lfm2_npu>(registry, "lfm2.5-tk");
     RegisterFlm<lfm3_npu>(registry, "lfm3");
     RegisterFlm<minicpm5_moe_npu>(registry, "minicpm5");
+    RegisterFlm<qwen4_moe_npu>(registry, "qwen4");
     RegisterFlm<nanbeige_npu>(registry, "nanbeige");
     RegisterFlm<phi4_npu>(registry, "phi4");
 

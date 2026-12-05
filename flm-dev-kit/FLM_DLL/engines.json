@@ -198,6 +198,15 @@
       ],
       "uses": []
     },
+    "qwen4_moe_npu": {
+      "families": [
+        "qwen4"
+      ],
+      "models": [
+        "qwen4:35b-a3b"
+      ],
+      "uses": []
+    },
     "minicpm_ocr_npu": {
       "families": [
         "minicpm-ocr"

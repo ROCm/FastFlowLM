@@ -83,6 +83,7 @@ Source: "hunyuan_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "hy_mem_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "inkling2_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "minicpm5_moe_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "qwen4_moe_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "lm_head.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "dequant.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "whisper_npu.dll"; DestDir: "{app}"; Flags: ignoreversion

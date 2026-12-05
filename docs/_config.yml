@@ -181,6 +181,8 @@ docs_nav:
         url: "/docs/benchmarks/qwen3.6_results/"
       - label: Qwen3.8
         url: "/docs/benchmarks/qwen3.8_results/"
+      - label: Qwen4
+        url: "/docs/benchmarks/qwen4_results/"
       - label: gpt-oss
         url: "/docs/benchmarks/gpt-oss_results/"
       - label: Decision 3.0 (d3)

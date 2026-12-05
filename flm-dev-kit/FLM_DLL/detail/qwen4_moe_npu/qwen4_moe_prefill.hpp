@@ -1,0 +1,50 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
+
+/// \file qwen4_moe_prefill.hpp
+/// \brief the matrix products of a prefill pass on the NPU (prefill overlay, FLM_Xclbin/Qwen4/prefill_overlay): an
+///        mm_backend for model::set_prefill_backend
+/// \note Every product is a dequant_mm (bfp16, 32 cores) of the pass's rows, reading the weights in place from
+///       npu_decode's buffers: Q8_0 half-block units of the dense rounds, Q4_K units of the routed experts. Per layer:
+///       mHC down, mHC up (the silu between them on the host), in_proj, out_proj, mHC down / up again, the shared
+///       expert's gate | up (fused GLU) and down, the routed experts' gate | up (fused GLU) and down (one run each for
+///       all experts). The router and the combines stay on the host. XRT only.
+#pragma once
+#include <memory>
+#include <string>
+
+#include "qwen4_moe_host.hpp"
+
+class npu_xclbin_manager;
+
+namespace q4m {
+
+class npu_decode;
+
+class npu_prefill : public mm_backend {
+public:
+    /// \brief register the overlay xclbin; the weights are dec's (dec must outlive this)
+    npu_prefill(npu_xclbin_manager& mgr, const std::string& xclbin, npu_decode& dec);
+    ~npu_prefill() override;
+    npu_prefill(const npu_prefill&) = delete;
+    npu_prefill& operator=(const npu_prefill&) = delete;
+
+    /// \brief the array lost the overlay's configuration (another xclbin ran): the next run switches in full
+    void begin() override;
+    void hc(int il, int mixer, const float* xn, int T, float* gate) override;
+    u16* hc_x(int T) override;
+    const u16* hc_bf16(int il, int mixer, int T) override;
+    void in_proj(int il, const float* x, int T, float* y) override;
+    const u16* in_proj_bf16(int il, const float* x, int T, size_t& ld) override;
+    void out_proj(int il, const float* o, int T, float* out) override;
+    void moe(int il, const float* x, int T, const int* top, const float* topw, const float* sgate, float* out) override;
+
+    /// \brief per product kind: runs, NPU ms and TOPS, ms with the host side; per pass of `passes`; then reset
+    void print_profile(int passes);
+
+    struct Impl;
+private:
+    std::unique_ptr<Impl> p_;
+};
+
+}  // namespace q4m
