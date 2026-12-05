@@ -97,6 +97,15 @@ public:
         m.data = get(name, "I8", {N / QROWS, K / QCOLS, (int64_t)m.block_bytes()}).data;
         return m;
     }
+    const u8* raw_u8(const std::string& name, size_t expect_bytes) const {
+        const auto it = tensors_.find(name);
+        if (it == tensors_.end()) throw std::runtime_error("qwen4_moe: " + path_ + " has no " + name);
+        if (it->second.bytes != expect_bytes)
+            throw std::runtime_error("qwen4_moe: " + name + " has " + std::to_string(it->second.bytes) +
+                                     " B, expected " + std::to_string(expect_bytes));
+        used_.insert(name);
+        return it->second.data;
+    }
 
     size_t used() const { return used_.size(); }
     /// \brief tensors never handed out

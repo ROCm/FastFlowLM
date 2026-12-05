@@ -12,6 +12,9 @@
 #include "AutoModel/modeling_qwen4.hpp"
 #include "utils/utils.hpp"
 #include "metrices.hpp"
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
 
 /************              Qwen4 family            **************/
 Qwen4::Qwen4(flm_rt::device* npu_device_inst) : AutoModel(npu_device_inst, "Qwen4") {}
@@ -33,7 +36,18 @@ void Qwen4::load_model(std::string model_path, json model_info, int default_cont
     for (size_t i = 0; i < PROFILER_TYPE_NUM; i++) {
         this->profiler_list[i].reset();
     }
+    if (auto* eng = dynamic_cast<qwen4_moe_npu*>(this->lm_engine)) {
+        eng->set_speculation_stop_tokens(this->eos_token_ids);
+        eng->reset_speculation_stats();
+    }
     _prefix_attach(lm_engine, qwen4_moe_state_api(lm_engine), qwen4_moe_npu::image_token_id);
+}
+
+void Qwen4::clear_context() {
+    this->AutoModel::clear_context();
+    if (auto* eng = dynamic_cast<qwen4_moe_npu*>(this->lm_engine)) {
+        eng->reset_speculation_stats();
+    }
 }
 
 std::string Qwen4::apply_chat_template(nlohmann::ordered_json& messages, nlohmann::ordered_json tools, bool continue_final_message) {
@@ -178,7 +192,203 @@ bool Qwen4::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::
 }
 
 std::string Qwen4::generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled) {
+    const char* no_spec = std::getenv("FLM_DISABLE_SPECULATION");
+    const bool spec_disabled = (no_spec != nullptr && no_spec[0] != '\0' && std::strcmp(no_spec, "0") != 0);
+    if (this->lm_engine && this->lm_engine->supports_speculation() && !spec_disabled && meta_info.logprobs_top_n < 0) {
+        std::string result = this->_speculative_generate(meta_info, length_limit, os, is_cancelled);
+        if (auto* eng = dynamic_cast<qwen4_moe_npu*>(this->lm_engine)) {
+            if (eng->speculation_cycles() > 0) {
+                if (!this->log_raw_output) std::cout << std::endl;
+                header_print("FLM", eng->speculation_stats() + ".");
+            }
+        }
+        return result;
+    }
     return this->_shared_generate(meta_info, length_limit, os, is_cancelled);
+}
+
+std::string Qwen4::_speculative_generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled) {
+    std::string result;
+    assert(this->last_token != -1);
+
+    stop_reason_t reason = EOT_DETECTED;
+    auto* mtp_engine = dynamic_cast<qwen4_moe_npu*>(this->lm_engine);
+    const bool greedy = this->sampler && (this->sampler->top_k == 1 || this->sampler->temperature < 1e-6f);
+    const bool has_penalties = this->sampler &&
+        (std::fabs(this->sampler->rep_penalty - 1.0f) > 1e-6f ||
+         std::fabs(this->sampler->freq_penalty) > 1e-6f ||
+         std::fabs(this->sampler->pre_penalty) > 1e-6f);
+    const bool eos_suppressed_init = meta_info.ignore_eos || meta_info.min_tokens > 0;
+    const bool use_chooser = mtp_engine != nullptr && (meta_info.constraint || has_penalties || eos_suppressed_init);
+    const bool use_native_stochastic = mtp_engine != nullptr && !greedy && !use_chooser;
+
+    std::vector<int> chosen;
+    std::exception_ptr chooser_error;
+    struct spec_guard {
+        qwen4_moe_npu* engine = nullptr;
+        ~spec_guard() {
+            if (engine) {
+                engine->set_speculation_chooser({});
+                engine->set_speculation_sampling(0.0f, 0, 1.0f, 0.0f, 0);
+            }
+        }
+    } guard{mtp_engine};
+
+    if (use_chooser) {
+        if (!this->sampler) throw std::runtime_error("speculation needs a sampler");
+        auto stopped = std::make_shared<bool>(false);
+        mtp_engine->set_speculation_sampling(0.0f, 0, 1.0f, 0.0f, 0);
+        mtp_engine->set_speculation_chooser([this, &meta_info, stopped, greedy, &chosen, &chooser_error](
+                                                int row_idx, const float* row, int vocab) {
+            auto argmax = [row, vocab]() {
+                int best = 0;
+                for (int i = 1; i < vocab; i++) if (row[i] > row[best]) best = i;
+                return best;
+            };
+            if (*stopped) return argmax();
+            try {
+                const int token = (greedy && !meta_info.constraint && !meta_info.ignore_eos && meta_info.min_tokens == 0)
+                    ? argmax()
+                    : this->_sample_row(row, vocab, meta_info, row_idx, greedy);
+                chosen.push_back(token);
+                if (this->is_eos(token)) *stopped = true;
+                return token;
+            } catch (...) {
+                chooser_error = std::current_exception();
+                *stopped = true;
+                return argmax();
+            }
+        });
+    } else if (use_native_stochastic) {
+        // Exact Leviathan et al. speculative rejection sampling using the draft head's q(x) directly
+        const uint64_t seed = this->sampler ? (this->sampler->rng_() | 1ULL) : 0x9e3779b97f4a7c15ULL;
+        mtp_engine->set_speculation_chooser({});
+        mtp_engine->set_speculation_sampling(this->sampler->temperature, this->sampler->top_k,
+                                             this->sampler->top_p, this->sampler->min_p, seed);
+    } else if (mtp_engine) {
+        mtp_engine->set_speculation_chooser({});
+        mtp_engine->set_speculation_sampling(0.0f, 0, 1.0f, 0.0f, 0);
+    }
+
+    const int SPEC_MAX_DRAFT = 4;
+    bool spec_enabled = true;
+
+    int last_sampled_token = this->last_token;
+    this->token_history.push_back(this->last_token);
+    meta_info.generated_tokens++;
+    if (this->is_normal_token(last_sampled_token) && last_sampled_token != -1) {
+        std::string token_str = this->tokenizer->run_time_decoder(last_sampled_token);
+        result += token_str;
+        os << token_str << std::flush;
+    }
+    if (this->is_eos(last_sampled_token)) {
+        this->token_history.pop_back();
+        meta_info.stop_reason = reason;
+        return result;
+    }
+
+    this->profiler_list[DECODING_TIME].reset();
+    this->profiler_list[TKOEN_DECODE_TIME].reset();
+    const uint32_t decode_cap = this->decode_cap();
+
+    auto consume = [&](int token) -> bool {
+        this->total_tokens++;
+        last_sampled_token = token;
+
+        this->profiler_list[TKOEN_DECODE_TIME].start();
+        if (this->is_normal_token(token)) {
+            std::string token_str = this->tokenizer->run_time_decoder(token);
+            os << token_str << std::flush;
+            result += token_str;
+        }
+        this->profiler_list[TKOEN_DECODE_TIME].stop(1);
+        this->token_history.push_back(token);
+        if (this->is_eos(token)) {
+            meta_info.generated_tokens++;
+            if (this->forward_on_eos && this->total_tokens < decode_cap &&
+                (!this->backend_ || this->backend_->forwards_past_eos())) {
+                this->lm_engine->forward(token);
+            } else {
+                this->token_history.pop_back();
+            }
+            return false;
+        }
+        meta_info.generated_tokens++;
+        if ((length_limit > 0) && (meta_info.generated_tokens >= length_limit)) {
+            reason = MAX_LENGTH_REACHED;
+            return false;
+        }
+        return true;
+    };
+
+    if (this->total_tokens >= decode_cap) {
+        header_print("WARNING", "Max length reached, stopping generation...");
+        reason = MAX_LENGTH_REACHED;
+    } else if ((length_limit > 0) && (meta_info.generated_tokens >= length_limit)) {
+        reason = MAX_LENGTH_REACHED;
+    } else while (true) {
+        if (this->total_tokens >= decode_cap) {
+            reason = MAX_LENGTH_REACHED;
+            break;
+        }
+        if (is_cancelled()) {
+            reason = CANCEL_DETECTED;
+            break;
+        }
+
+        const int tokens_left = std::min<int>(
+            (length_limit > 0) ? length_limit - meta_info.generated_tokens : SPEC_MAX_DRAFT + 1,
+            static_cast<int>(decode_cap - this->total_tokens));
+        const bool eos_suppressed = meta_info.ignore_eos || meta_info.generated_tokens < meta_info.min_tokens;
+        if (spec_enabled && tokens_left > 1 && (!eos_suppressed || use_chooser)) {
+            this->profiler_list[DECODING_TIME].start();
+            chosen.clear();
+            std::vector<int> accepted = this->lm_engine->speculate(
+                last_sampled_token, std::min(SPEC_MAX_DRAFT, tokens_left - 1));
+            if (chooser_error) std::rethrow_exception(chooser_error);
+            if (use_chooser && !accepted.empty() && accepted != chosen) {
+                header_print("WARNING", "MTP speculation diverged from chooser; falling back to single-token decode");
+                spec_enabled = false;
+            }
+            this->profiler_list[DECODING_TIME].stop(accepted.empty() ? 1 : (int)accepted.size());
+            if (const uint64_t prime_us = this->lm_engine->last_speculation_prime_us()) {
+                this->profiler_list[DECODING_TIME].add_time(-(int64_t)prime_us);
+                this->profiler_list[PREFILL_TIME].add_time((int64_t)prime_us);
+            }
+            if (!accepted.empty()) {
+                bool go_on = true;
+                for (int tok : accepted) {
+                    if (!(go_on = consume(tok))) break;
+                }
+                if (!go_on) break;
+                continue;
+            }
+        }
+
+        this->profiler_list[DECODING_TIME].start();
+        buffer<bf16> y = this->lm_engine->forward(last_sampled_token);
+        this->profiler_list[DECODING_TIME].stop(1);
+
+        this->profiler_list[SAMPLING_TIME].start();
+        int sampled_token = this->_sample(y, meta_info);
+        this->profiler_list[SAMPLING_TIME].stop(1);
+
+        if (!consume(sampled_token)) break;
+    }
+
+    meta_info.decoding_duration = (uint64_t)(time_utils::cast_to_us(this->profiler_list[DECODING_TIME].get_total_time()).first) * 1e3;
+    meta_info.stop_reason = reason;
+    if (reason != EOT_DETECTED) {
+        this->token_history.pop_back();
+    }
+    if (reason == MAX_LENGTH_REACHED && this->total_tokens >= decode_cap) {
+        header_print("WARNING", "Max length reached, stopping generation...");
+    }
+    if (this->log_raw_output) {
+        std::cout << std::endl;
+        this->print_raw_output(result);
+    }
+    return result;
 }
 
 std::string Qwen4::generate_with_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& input, int length_limit, std::ostream& os) {

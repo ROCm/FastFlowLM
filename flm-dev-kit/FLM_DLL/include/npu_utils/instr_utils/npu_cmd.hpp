@@ -10,6 +10,7 @@
 #define __NPU_CMD_HPP__
 
 #include <stdlib.h>
+#include <climits>
 #include <iostream>
 #include <string>
 #include <fstream>
@@ -119,6 +120,7 @@ struct npu_cmd{
 #define __NPU_CMD_HPP__
 
 #include <stdlib.h>
+#include <climits>
 #include <iostream>
 #include <string>
 #include <fstream>

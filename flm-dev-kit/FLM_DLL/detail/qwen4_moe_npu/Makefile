@@ -33,11 +33,16 @@ DEBUG_LEVEL ?= 0
 VERBOSE ?= 0
 
 TARGET = $(LIB_DIR)/libqwen4_moe_npu.so
+QUANT_BIN = $(BIN_DIR)/qwen4_q4nx_quantizer
 
-CXX := g++-13
+CXX ?= g++-13
 include ../../flags.mk
 CXX_FLAGS := -std=c++20 -fPIC -Wall -O3 -fopenmp
 CXX_FLAGS += $(FLM_MARCH) -ffast-math
+HAS_AVX512VNNI := $(shell $(CXX) -mavx512vnni -x c++ -E /dev/null >/dev/null 2>&1 && echo 1 || echo 0)
+ifeq ($(HAS_AVX512VNNI),1)
+CXX_FLAGS += -mavx512vnni
+endif
 CXX_FLAGS += -fmax-errors=1
 CXX_FLAGS += -I../../include
 CXX_FLAGS += -I../q4nx
@@ -113,11 +118,16 @@ harness: directories
 	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/q4m_run tools/q4m_run.cpp qwen4_moe_host.cpp qwen4_moe_forward.cpp \
 		qwen4_moe_decode.cpp qwen4_moe_prefill.cpp $(LDFLAGS)
 
+$(QUANT_BIN): tools/qwen4_q4nx_quantizer.cpp qwen4_moe_vnni.hpp directories
+	$(CXX) $(CXX_FLAGS) -I. -o $@ tools/qwen4_q4nx_quantizer.cpp -fopenmp
+
+quantizer: $(QUANT_BIN)
+
 clean:
 	rm -rf $(BUILD_DIR)
 
 -include $(DEPS)
-.PHONY: all clean directories harness
+.PHONY: all clean directories harness quantizer
 
 else
 
