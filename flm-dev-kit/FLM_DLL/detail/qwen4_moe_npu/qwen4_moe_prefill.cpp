@@ -29,6 +29,7 @@
 #include "npu_utils/npu_utils.hpp"
 #include "qwen4_moe_decode.hpp"
 #include "qwen4_moe_overlay.hpp"
+#include "qwen4_moe_pool.hpp"
 
 namespace q4m {
 namespace {
@@ -83,27 +84,25 @@ bool fake_fail() {
 
 /// \brief dst[rows][ld] = src[T][n] as bf16; columns past n and rows past T: zeros
 void to_bf16(u16* dst, size_t ld, const float* src, int n, int T, int rows) {
-    #pragma omp parallel for schedule(static)
-    for (int r = 0; r < rows; r++) {
+    par_for(rows, [&](int r) {
         u16* d = dst + (size_t)r * ld;
         if (r >= T) {
             std::memset(d, 0, ld * sizeof(u16));
-            continue;
+            return;
         }
         const float* s = src + (size_t)r * n;
         for (int i = 0; i < n; i++) d[i] = f2bf(s[i]);
         if ((size_t)n < ld) std::memset(d + n, 0, (ld - n) * sizeof(u16));
-    }
+    });
 }
 
 /// \brief dst[T][n] = the first n columns of src[T][ld]
 void from_bf16(float* dst, int n, const u16* src, size_t ld, int T) {
-    #pragma omp parallel for schedule(static)
-    for (int r = 0; r < T; r++) {
+    par_for(T, [&](int r) {
         const u16* s = src + (size_t)r * ld;
         float* d = dst + (size_t)r * n;
         for (int i = 0; i < n; i++) d[i] = bf2f(s[i]);
-    }
+    });
 }
 
 /// \brief a run did not complete: mark the device suspect (the test scripts stop), like the decode does
@@ -134,7 +133,36 @@ struct npu_prefill::Impl {
     std::unique_ptr<npu_app> exp_gu, exp_dn;
 
     struct prof { long runs = 0; double run_ms = 0, total_ms = 0, ops = 0; } pf[P_N];
-    double seq_ms = 0, gen_ms = 0, moe_ms = 0;
+    double seq_ms = 0, gen_ms = 0, moe_ms = 0, conv_ms = 0, sync_ms = 0;
+
+    /// \brief b[rows][ld] = src[T][n] as bf16 (zero padded), synced to the device
+    void put(buffer<u16>& b, size_t ld, const float* src, int n, int T, int rows) {
+        const auto t0 = clk::now();
+        to_bf16(b.data(), ld, src, n, T, rows);
+        const auto t1 = clk::now();
+        b.sync_to_device((size_t)rows * ld);
+        conv_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        sync_ms += ms_since(t1);
+    }
+    /// \brief dst[T][n] = the first n columns of b[rows][ld], synced from the device
+    void get(float* dst, int n, buffer<u16>& b, size_t ld, int T, int rows) {
+        const auto t0 = clk::now();
+        b.sync_from_device((size_t)rows * ld);
+        const auto t1 = clk::now();
+        from_bf16(dst, n, b.data(), ld, T);
+        sync_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        conv_ms += ms_since(t1);
+    }
+    void sync_to(buffer<u16>& b, size_t elems) {
+        const auto t0 = clk::now();
+        b.sync_to_device(elems);
+        sync_ms += ms_since(t0);
+    }
+    void sync_from(buffer<u16>& b, size_t elems) {
+        const auto t0 = clk::now();
+        b.sync_from_device(elems);
+        sync_ms += ms_since(t0);
+    }
 
     buffer<u16>& ensure(std::unique_ptr<buffer<u16>>& b, size_t elems) {
         // a new buffer only changes a run's argument, never the run
@@ -266,6 +294,26 @@ void npu_prefill::begin() { p_->configured = OP_NONE; }
 
 void npu_prefill::hc(int il, int mixer, const float* xn, int T, float* gate) {
     Impl& P = *p_;
+    u16* x = hc_x(T);
+    const auto t0 = clk::now();
+    to_bf16(x, HCD, xn, HCD, T, T);
+    P.conv_ms += ms_since(t0);
+    const u16* y = hc_bf16(il, mixer, T);
+    const auto t1 = clk::now();
+    from_bf16(gate, HCD, y, HCD, T);
+    P.conv_ms += ms_since(t1);
+}
+
+u16* npu_prefill::hc_x(int T) {
+    Impl& P = *p_;
+    const int R = (int)ov::dq_rows(T);
+    buffer<u16>& x = P.ensure(P.xa, (size_t)R * HCD);
+    std::memset(x.data() + (size_t)T * HCD, 0, (size_t)(R - T) * HCD * sizeof(u16));
+    return x.data();
+}
+
+const u16* npu_prefill::hc_bf16(int il, int mixer, int T) {
+    Impl& P = *p_;
     const auto t0 = clk::now();
     const product down = mixer == 1 ? npu_decode::HCD_F : npu_decode::HCD_A, up = mixer == 1 ? npu_decode::HCU_F : npu_decode::HCU_A;
     buffer<u8>& w = P.dec->dense_buffer(mixer == 2 ? NL : il);
@@ -275,26 +323,32 @@ void npu_prefill::hc(int il, int mixer, const float* xn, int T, float* gate) {
     buffer<u16>& lo = P.ensure(P.ya, (size_t)R * LO);
     buffer<u16>& x2 = P.ensure(P.xb, (size_t)R * UP_DIN);
     buffer<u16>& y = P.ensure(P.yb, (size_t)R * HCD);
-    to_bf16(x.data(), HCD, xn, HCD, T, R);
-    x.sync_to_device((size_t)R * HCD);
+    P.sync_to(x, (size_t)R * HCD);
     P.dense(P_HC, down, w, T, HCD, false, 1, x, lo, LO, 2.0 * T * HCD * HC_RANK);
-    lo.sync_from_device((size_t)R * LO);
+    P.sync_from(lo, (size_t)R * LO);
     // silu (the down weights carry the 1 / HC); mHC up streams its weights twice against the 512 columns
-    #pragma omp parallel for schedule(static)
-    for (int r = 0; r < R; r++) {
+    par_for(R, [&](int r) {
         const u16* s = lo.data() + (size_t)r * LO;
         u16* d = x2.data() + (size_t)r * UP_DIN;
         for (int i = 0; i < HC_RANK; i++) d[i] = r < T ? f2bf(silu(bf2f(s[i]))) : 0;
         std::memset(d + HC_RANK, 0, (UP_DIN - HC_RANK) * sizeof(u16));
-    }
-    x2.sync_to_device((size_t)R * UP_DIN);
+    });
+    P.sync_to(x2, (size_t)R * UP_DIN);
     P.dense(P_HC, up, w, T, UP_DIN, false, 2, x2, y, HCD, 2.0 * T * HC_RANK * HCD);
-    y.sync_from_device((size_t)R * HCD);
-    from_bf16(gate, HCD, y.data(), HCD, T);
+    P.sync_from(y, (size_t)T * HCD);
     P.pf[P_HC].total_ms += ms_since(t0);
+    return y.data();
 }
 
 void npu_prefill::in_proj(int il, const float* xin, int T, float* yout) {
+    size_t ld = 0;
+    const u16* y = in_proj_bf16(il, xin, T, ld);
+    const auto t0 = clk::now();
+    from_bf16(yout, is_attn(il) ? IN_ATTN : IN_GDN, y, ld, T);
+    p_->conv_ms += ms_since(t0);
+}
+
+const u16* npu_prefill::in_proj_bf16(int il, const float* xin, int T, size_t& ld) {
     Impl& P = *p_;
     const auto t0 = clk::now();
     const product p = is_attn(il) ? npu_decode::IN_A : npu_decode::IN_G;
@@ -303,12 +357,12 @@ void npu_prefill::in_proj(int il, const float* xin, int T, float* yout) {
     const int R = (int)ov::dq_rows(T);
     buffer<u16>& x = P.ensure(P.xa, (size_t)R * D);
     buffer<u16>& y = P.ensure(P.ya, (size_t)R * pitch);
-    to_bf16(x.data(), D, xin, D, T, R);
-    x.sync_to_device((size_t)R * D);
+    P.put(x, D, xin, D, T, R);
     P.dense(P_IN, p, P.dec->dense_buffer(il), T, D, false, 1, x, y, pitch, 2.0 * T * D * N);
-    y.sync_from_device((size_t)R * pitch);
-    from_bf16(yout, N, y.data(), pitch, T);
+    P.sync_from(y, (size_t)T * pitch);
     P.pf[P_IN].total_ms += ms_since(t0);
+    ld = pitch;
+    return y.data();
 }
 
 void npu_prefill::out_proj(int il, const float* o, int T, float* out) {
@@ -318,11 +372,9 @@ void npu_prefill::out_proj(int il, const float* o, int T, float* out) {
     const int R = (int)ov::dq_rows(T);
     buffer<u16>& x = P.ensure(P.xa, (size_t)R * K);
     buffer<u16>& y = P.ensure(P.ya, (size_t)R * D);
-    to_bf16(x.data(), K, o, K, T, R);
-    x.sync_to_device((size_t)R * K);
+    P.put(x, K, o, K, T, R);
     P.dense(P_OUT, npu_decode::OUT, P.dec->dense_buffer(il), T, K, false, 1, x, y, D, 2.0 * T * K * D);
-    y.sync_from_device((size_t)R * D);
-    from_bf16(out, D, y.data(), D, T);
+    P.get(out, D, y, D, T, R);
     P.pf[P_OUT].total_ms += ms_since(t0);
 }
 
@@ -334,8 +386,7 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
     buffer<u16>& x = P.ensure(P.xa, (size_t)R * D);
     buffer<u16>& sh = P.ensure(P.ya, (size_t)R * SFF);
     buffer<u16>& sd = P.ensure(P.yb, (size_t)R * D);
-    to_bf16(x.data(), D, xin, D, T, R);
-    x.sync_to_device((size_t)R * D);
+    P.put(x, D, xin, D, T, R);
 
     // the routed experts: tokens grouped by expert, each expert's rows padded to the rows its job computes
     std::vector<int> cnt(NE, 0), row0(NE + 1, 0), slot((size_t)T * TOPK);
@@ -375,21 +426,22 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
     buffer<u16>& xe = P.ensure(P.xe, (size_t)RE * D);
     buffer<u16>& gu = P.ensure(P.ye_gu, (size_t)RE * FF);
     buffer<u16>& dn = P.ensure(P.ye_dn, (size_t)RE * D);
-    #pragma omp parallel for schedule(static)
-    for (int i = 0; i < T * TOPK; i++) std::memcpy(xe.data() + (size_t)slot[i] * D, x.data() + (size_t)(i / TOPK) * D, D * sizeof(u16));
+    auto tg = clk::now();
+    par_for(T * TOPK, [&](int i) { std::memcpy(xe.data() + (size_t)slot[i] * D, x.data() + (size_t)(i / TOPK) * D, D * sizeof(u16)); });
     for (int e = 0; e < NE; e++)
         if (cnt[e]) std::memset(xe.data() + (size_t)(row0[e] + cnt[e]) * D, 0, (size_t)(row0[e + 1] - row0[e] - cnt[e]) * D * sizeof(u16));
-    xe.sync_to_device((size_t)RE * D);
+    P.conv_ms += ms_since(tg);
+    P.sync_to(xe, (size_t)RE * D);
     const double eops = 2.0 * T * TOPK * D * FF;
     P.run(P_EGU, 2 * eops, [&](int from) -> npu_app& { return P.expert_app(*P.exp_gu, cgu, jgu, D, ov::DQ_ACT_GLU, from); }, gu, xe,
           P.dec->experts_gate_up(il));
     P.run(P_EDN, eops, [&](int from) -> npu_app& { return P.expert_app(*P.exp_dn, cdn, jdn, FF, 0, from); }, dn, gu,
           P.dec->experts_down(il));
-    sd.sync_from_device((size_t)R * D);
-    dn.sync_from_device((size_t)RE * D);
+    P.sync_from(sd, (size_t)R * D);
+    P.sync_from(dn, (size_t)RE * D);
 
-    #pragma omp parallel for schedule(static)
-    for (int t = 0; t < T; t++) {
+    tg = clk::now();
+    par_for(T, [&](int t) {
         float* o = out + (size_t)t * D;
         const u16* s = sd.data() + (size_t)t * D;
         for (int d = 0; d < D; d++) o[d] = sgate[t] * bf2f(s[d]);
@@ -398,7 +450,8 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
             const u16* r = dn.data() + (size_t)slot[(size_t)t * TOPK + k] * D;
             for (int d = 0; d < D; d++) o[d] += wk * bf2f(r[d]);
         }
-    }
+    });
+    P.conv_ms += ms_since(tg);
     P.moe_ms += ms_since(t0);
 }
 
@@ -422,8 +475,10 @@ void npu_prefill::print_profile(int passes) {
     total += P.moe_ms;
     std::fprintf(stderr, "  moe (shexp + experts + host glue) %.2f ms; sequences written %.2f ms (commands %.2f); npu %.2f ms; products %.2f ms\n",
                  P.moe_ms / passes, P.seq_ms / passes, P.gen_ms / passes, run / passes, total / passes);
+    std::fprintf(stderr, "  host glue: bf16 conversion / gather / combine %.2f ms, buffer syncs %.2f ms\n", P.conv_ms / passes,
+                 P.sync_ms / passes);
     for (Impl::prof& p : P.pf) p = Impl::prof();
-    P.seq_ms = P.gen_ms = P.moe_ms = 0;
+    P.seq_ms = P.gen_ms = P.moe_ms = P.conv_ms = P.sync_ms = 0;
 }
 
 }  // namespace q4m

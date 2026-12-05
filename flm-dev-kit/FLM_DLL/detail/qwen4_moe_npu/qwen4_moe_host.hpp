@@ -223,6 +223,12 @@ public:
     virtual void begin() {}
     /// \brief gate[T][HCD] = up . silu(down . xn[T][HCD] / HC) (mixer as in mv_backend::hc)
     virtual void hc(int il, int mixer, const float* xn, int T, float* gate) = 0;
+    /// \brief hc without the fp32 copies: the caller writes xn as bf16 to hc_x(T)[T][HCD] (nullptr: no such path; the
+    ///        padding rows are the backend's), then hc_bf16 returns the gate as bf16 [T][HCD], valid until the next product
+    virtual u16* hc_x(int T) { (void)T; return nullptr; }
+    virtual const u16* hc_bf16(int il, int mixer, int T) { (void)il; (void)mixer; (void)T; return nullptr; }
+    /// \brief in_proj's y as bf16 rows of pitch ld, valid until the next product (nullptr: no such path)
+    virtual const u16* in_proj_bf16(int il, const float* x, int T, size_t& ld) { (void)il; (void)x; (void)T; (void)ld; return nullptr; }
     /// \brief y[T][IN_GDN or IN_ATTN] = in_proj . x[T][D]
     virtual void in_proj(int il, const float* x, int T, float* y) = 0;
     /// \brief out[T][D] = out_proj . o[T][GVD or QD]

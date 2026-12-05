@@ -32,7 +32,10 @@ public:
     /// \brief the array lost the overlay's configuration (another xclbin ran): the next run switches in full
     void begin() override;
     void hc(int il, int mixer, const float* xn, int T, float* gate) override;
+    u16* hc_x(int T) override;
+    const u16* hc_bf16(int il, int mixer, int T) override;
     void in_proj(int il, const float* x, int T, float* y) override;
+    const u16* in_proj_bf16(int il, const float* x, int T, size_t& ld) override;
     void out_proj(int il, const float* o, int T, float* out) override;
     void moe(int il, const float* x, int T, const int* top, const float* topw, const float* sgate, float* out) override;
 
