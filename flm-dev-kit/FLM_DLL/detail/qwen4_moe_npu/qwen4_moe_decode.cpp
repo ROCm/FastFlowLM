@@ -233,15 +233,16 @@ void pack(const round_t& r, const std::vector<qmat>& parts, u8* base, float ds =
     }
 }
 
-/// \brief y[rows] from the round's y units (splits summed)
-void gather(const round_t& r, const float* Yf, float* y) {
+/// \brief y[rows] from the round's y units (splits summed), channel c's at c ch_units units (0: G)
+void gather(const round_t& r, const float* Yf, float* y, int ch_units = 0) {
+    const size_t cu = ch_units ? ch_units : r.G;
     if (r.S > 1) std::fill(y, y + r.rows(), 0.0f);
     for (int c = 0; c < CH; c++)
         for (int g = 0; g < r.G; g++)
             for (int b = 0; b < r.nb; b++) {
                 const int u = ((c % r.cps()) * r.G + g) * r.nb + b;
                 if (u >= r.U) continue;
-                const float* src = Yf + ((size_t)c * r.G + g) * Y_UNIT + 16 * b;
+                const float* src = Yf + (c * cu + g) * Y_UNIT + 16 * b;
                 float* dst = y + 16 * u;
                 if (r.S > 1) for (int i = 0; i < 16; i++) dst[i] += src[i];
                 else std::memcpy(dst, src, 16 * sizeof(float));
@@ -445,6 +446,10 @@ struct npu_decode::Impl {
     using ptask = std::vector<pphase>;
     bool pst = false, pst_on = false;   // persist decode; its run going
     size_t P_CMD = 0, P_SINK_HDR = 0, P_SINK_Y = 0;
+    // the MoE's: VY the shared down round's OP_YX unit, then the gate | up y (one BD); MY channel c's y at c MY_CU
+    // units: the shared down's G, then the routed expert's 16 (one BD)
+    size_t VY = 0, MY = 0;
+    int MY_CU = 0;
     npu_app *a_cap = nullptr, *a_pst = nullptr;
     std::unique_ptr<buffer<u8>> dummy;
     run_t pst_run;
@@ -546,35 +551,47 @@ struct npu_decode::Impl {
         return {round_phase(down, wa, yh), round_phase(up, wa, YD, hc_yu, U_HDR, yh)};
     }
 
-    /// \brief the MoE of layer il as moe_app(true): shared gate | up; router; top-k + experts; shared down
+    /// \brief the MoE of layer il as moe_app(true), in two phases:
+    ///        1. the shared expert's gate | up (y at VY + UNIT) and the router: the router's tasks queue behind the
+    ///           shared expert's, on BDs 14 / 4 / 12 + channel (14 an MM2S placeholder the hub points the S2MM queue at)
+    ///        2. the top-k; per channel the shared down round (its OP_YX unit and x in one BD) and the expert's header,
+    ///           which the cores run while the hub routes; then the experts' weights. One S2MM BD per channel takes the
+    ///           shared down's y and the expert's (MY). Column 0's 16 BDs: 6, 7, 10, 11 the run's, 2 / 3 the top-k's
+    ///           header and logits, then channel 1's gate | up and down once the route has its logits
     ptask moe_task(int il) const {
         const uint64_t lb = d_lbo[il], g = d_gu[il], d = d_dn[il];
-        pphase rt, ex;
+        pphase rt = round_phase(shgu, lb, VY + UNIT), ex;
         for (int c = 0; c < CH; c++) {
             const int col = c % 8, r = c / 8;
-            rt.e.push_back({pctl(col, r, 8 + r, E_S2MM), Y_UNIT, d_io + RY + c * Y_BYTES});
-            rt.e.push_back({pctl(col, r, 2 * r), 2 * UNIT / 4, d_io + R_HDR});
-            rt.e.push_back({pctl(col, r, 2 * r + 1), 16 * UNIT / 4, lb + router_off + (size_t)c * 16 * UNIT});
+            rt.e.push_back({pctl(col, r, 14 + r, E_S2MM), Y_UNIT, d_io + RY + c * Y_BYTES});
+            rt.e.push_back({pctl(col, r, 4 + r), 2 * UNIT / 4, d_io + R_HDR});
+            rt.e.push_back({pctl(col, r, 12 + r), 16 * UNIT / 4, lb + router_off + (size_t)c * 16 * UNIT});
             rt.sent.push_back(RY + c * Y_BYTES + 95 * 4);
         }
-        // the top-k on core (0, 4): column 0's channel 1, BDs 11 / 2 / 3 (6, 7 and 10 are the run's own)
+        // the top-k on core (0, 4): column 0's channel 1
         ex.e.push_back({pctl(0, 1, P_TOPK_BD, E_S2MM), Y_UNIT, d_io + TY});
         ex.e.push_back({pctl(0, 1, 2), UNIT / 4, d_io + T_HDR});
         ex.e.push_back({pctl(0, 1, 3), 2 * UNIT / 4, d_io + RY});
         ex.sent.push_back(TY + 95 * 4);
         for (int c = 0; c < CH; c++) {
             const int col = c % 8, r = c / 8;
-            ex.e.push_back({pctl(col, r, 8 + r, E_S2MM), 16 * Y_UNIT, d_io + EY + (size_t)c * 16 * Y_BYTES});
-            ex.e.push_back({pctl(col, r, 4 + r), UNIT / 4, d_io + E_HDR});
-            ex.sent.push_back(EY + ((size_t)c * 16 + 15) * Y_BYTES + 95 * 4);
+            ex.e.push_back({pctl(col, r, 8 + r, E_S2MM), (uint32_t)(MY_CU * Y_UNIT), d_io + MY + (size_t)c * MY_CU * Y_BYTES});
+            ex.e.push_back({pctl(col, r, r), (uint32_t)((1 + sh_yu) * UNIT / 4), d_io + VY});
+            ex.e.push_back({pctl(col, r, 4 + r), (uint32_t)(shd.w_ch / 4), lb + shd.w_off + c * shd.w_ch});
+            ex.e.push_back({pctl(col, r, 12 + r), UNIT / 4, d_io + E_HDR});
+            ex.sent.push_back(MY + ((size_t)(c + 1) * MY_CU - 1) * Y_BYTES + 95 * 4);
         }
+        // every channel's gate | up first: the last channel starts 16 BDs after the route, not 31
         ex.e.push_back({E_ROUTE, 0, 0});
         for (int c = 0; c < CH; c++) {
             const int col = c % 8, r = c / 8;
-            ex.e.push_back({pctl(col, r, 12 + r, E_EXPERT), (uint32_t)(GU_HALF / 4), g + r * GU_HALF});
-            ex.e.push_back({pctl(col, r, 14 + r, E_EXPERT), (uint32_t)(DN_HALF / 4), d + r * DN_HALF});
+            ex.e.push_back({pctl(col, r, r ? 2 : 14, E_EXPERT), (uint32_t)(GU_HALF / 4), g + r * GU_HALF});
         }
-        return {round_phase(shgu, lb, yh), rt, ex, round_phase(shd, lb, YD, sh_yu, V_HDR, yh)};
+        for (int c = 0; c < CH; c++) {
+            const int col = c % 8, r = c / 8;
+            ex.e.push_back({pctl(col, r, r ? 3 : 15, E_EXPERT), (uint32_t)(DN_HALF / 4), d + r * DN_HALF});
+        }
+        return {rt, ex};
     }
 
     volatile uint32_t* cmd() { return reinterpret_cast<volatile uint32_t*>(io->data() + P_CMD); }
@@ -698,9 +715,11 @@ struct npu_decode::Impl {
         return true;
     }
 
-    /// \brief a product: its task on the resident run, else its run
-    void go(run_t& run, const ptask* t, prof_cat cat, double bytes) {
-        if (!(pst && t && !t->empty() && exec_task(*t, cat, bytes))) exec(run, cat, bytes);
+    /// \brief a product: its task on the resident run (true), else its run
+    bool go(run_t& run, const ptask* t, prof_cat cat, double bytes) {
+        if (pst && t && !t->empty() && exec_task(*t, cat, bytes)) return true;
+        exec(run, cat, bytes);
+        return false;
     }
 
     /// \brief io bytes the host wrote, for the NPU / the NPU's, for the host. A resident run gets no runtime syncs (HRX
@@ -792,7 +811,10 @@ npu_decode::npu_decode(npu_xclbin_manager& mgr, const std::string& xclbin, const
     // Q4M_DECODE_PERSIST: the command block, the sink's header and its y past the rest
     P.pst = !uf && !(std::getenv("Q4M_DECODE_PERSIST") && std::atoi(std::getenv("Q4M_DECODE_PERSIST")) == 0);
     const size_t io_end = std::max(YD + (size_t)CH * gmax * Y_BYTES, P.yh + (size_t)std::max(P.hc_yu, P.sh_yu) * UNIT);
-    P.P_CMD = (io_end + 4095) & ~(size_t)4095;
+    P.VY = (io_end + 63) & ~(size_t)63;
+    P.MY = P.VY + (size_t)(1 + P.sh_yu) * UNIT;
+    P.MY_CU = P.shd.G + 16;
+    P.P_CMD = (P.MY + (size_t)CH * P.MY_CU * Y_BYTES + 4095) & ~(size_t)4095;
     P.P_SINK_HDR = P.P_CMD + UNIT;
     P.P_SINK_Y = P.P_SINK_HDR + UNIT;
     P.io = P.bo(P.P_SINK_Y + Y_BYTES);
@@ -802,6 +824,7 @@ npu_decode::npu_decode(npu_xclbin_manager& mgr, const std::string& xclbin, const
         reinterpret_cast<int*>(P.io->data() + P.P_SINK_HDR)[0] = OP_SINK;  // of 0 units
         yx_header(P.io->data() + U_HDR, P.hcd_a, P.hcu_a, 0);
         yx_header(P.io->data() + V_HDR, P.shgu, P.shd, 1);
+        yx_header(P.io->data() + P.VY, P.shgu, P.shd, 1);
         int* rh = reinterpret_cast<int*>(P.io->data() + R_HDR);
         rh[0] = OP_DOT; rh[1] = 16; rh[2] = D; rh[3] = 1;
         int* th = reinterpret_cast<int*>(P.io->data() + T_HDR);
@@ -1037,14 +1060,18 @@ void npu_decode::moe(int il, const float* x, float* out) {
     else P.write_headers(P.shgu, x);
     P.to_dev(HDR, RY);
     const double bytes = (double)(16 * 16 * UNIT) + (double)TOPK * 2 * (GU_HALF + DN_HALF) + (double)P.shd.bytes() + (uf ? 0.0 : (double)P.shgu.bytes());
-    P.go(P.runs[il].moe, P.pst ? &P.tasks[il].moe : nullptr, P_MOE, bytes);
-    P.from_dev(TY, YD - TY + P.shd.y_bytes());
+    // the resident run's y: the shared down's and the experts' per channel at MY; a run's at YD and EY
+    const bool res = P.go(P.runs[il].moe, P.pst ? &P.tasks[il].moe : nullptr, P_MOE, bytes);
+    P.from_dev(TY, Y_BYTES);
+    if (res) P.from_dev(P.MY, (size_t)CH * P.MY_CU * Y_BYTES);
+    else P.from_dev(EY, YD - EY + P.shd.y_bytes());
 
     const int32_t* tid = reinterpret_cast<const int32_t*>(io + TY);
     const float* tw = reinterpret_cast<const float*>(io + TY) + 8;
-    const float* ey = reinterpret_cast<const float*>(io + EY);
+    const float* ey = reinterpret_cast<const float*>(io + (res ? P.MY + (size_t)P.shd.G * Y_BYTES : EY));
+    const size_t ech = (size_t)(res ? P.MY_CU : 16) * Y_UNIT;   // floats from one channel's expert y to the next's
     std::vector<float> sd(D);
-    gather(P.shd, reinterpret_cast<const float*>(io + YD), sd.data());
+    gather(P.shd, reinterpret_cast<const float*>(io + (res ? P.MY : YD)), sd.data(), res ? P.MY_CU : 0);
     for (int k = 0; k < TOPK; k++)
         if (tid[k] < 0 || tid[k] >= NE) throw std::runtime_error("qwen4_moe npu: top-k gave expert " + std::to_string(tid[k]));
     // the shared expert's gate: sigmoid(shexp_gate . x)
@@ -1055,7 +1082,7 @@ void npu_decode::moe(int il, const float* x, float* out) {
     for (int d = 0; d < D; d++) out[d] = sg * sd[d];
     for (int k = 0; k < TOPK; k++)
         for (int r = 0; r < 2; r++) {
-            const float* y = ey + (size_t)(k + 8 * r) * 16 * Y_UNIT;
+            const float* y = ey + (size_t)(k + 8 * r) * ech;
             for (int g = 0; g < 16; g++)
                 for (int i = 0; i < 64; i++) out[1024 * r + 64 * g + i] += tw[k] * y[g * Y_UNIT + i];
         }
