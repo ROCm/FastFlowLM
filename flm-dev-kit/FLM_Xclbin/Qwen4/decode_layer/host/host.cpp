@@ -21,6 +21,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <immintrin.h>
 
 #include "typedef.hpp"
 #include "npu_utils/npu_utils.hpp"
@@ -383,6 +384,39 @@ static int stream_test(const std::string& mode, int argc, char** argv) {
     const double bytes = (double)ch_bytes * C;
     std::printf("%s C=%d task_units=%d T=%d: %.1f us/run, %.2f GB/s (%.2f GB/s per channel)\n", mode.c_str(), C, task_units, T, us,
                 bytes / us / 1e3, bytes / us / 1e3 / C);
+    // LAT=1: a prebuilt run's latency split into start() and the wait, the wait as run.wait() or as a spin on run.state()
+    if (getenv("LAT") && atoi(getenv("LAT"))) {
+        using clk = std::chrono::steady_clock;
+        auto us_of = [](clk::duration d) { return std::chrono::duration<double, std::micro>(d).count(); };
+        auto pct = [](std::vector<double> v, double p) { std::sort(v.begin(), v.end()); return v[(size_t)(p * (v.size() - 1))]; };
+        for (int spin = 0; spin < 2; spin++) {
+            std::vector<double> ts, tw, tt;
+            for (int i = 0; i < iters; i++) {
+                const auto t0 = clk::now();
+                pre.start();
+                const auto t1 = clk::now();
+                if (spin) { while (pre.state() != ERT_CMD_STATE_COMPLETED) {} }
+                else pre.wait();
+                const auto t2 = clk::now();
+                ts.push_back(us_of(t1 - t0)); tw.push_back(us_of(t2 - t1)); tt.push_back(us_of(t2 - t0));
+            }
+            std::printf("lat %s: start p50 %.1f p90 %.1f | wait p50 %.1f p90 %.1f | total p10 %.1f p50 %.1f p90 %.1f us\n", spin ? "spin" : "wait",
+                        pct(ts, 0.5), pct(ts, 0.9), pct(tw, 0.5), pct(tw, 0.9), pct(tt, 0.1), pct(tt, 0.5), pct(tt, 0.9));
+        }
+        // K runs queued back to back, one wait at the end: the device's cost per command without the completion round trip
+        for (int K : {1, 2, 4, 8}) {
+            std::vector<xrt::run> rs;
+            for (int k = 0; k < K; k++) rs.push_back(app.create_run(in, out));
+            std::vector<double> tt;
+            for (int i = 0; i < iters / 4; i++) {
+                const auto t0 = clk::now();
+                for (auto& r : rs) r.start();
+                for (auto& r : rs) r.wait();
+                tt.push_back(us_of(clk::now() - t0));
+            }
+            std::printf("lat queue K=%d: total p50 %.1f us, %.1f us per run\n", K, pct(tt, 0.5), pct(tt, 0.5) / K);
+        }
+    }
 
     if (!gemv && !dot) {
         bool ok = true;
@@ -634,8 +668,95 @@ static int moe_test(int iters) {
     return ok ? 0 : 1;
 }
 
+// A resident run polled by the host (hub cmd_poll): the hub re-reads a command word in DDR through core (0, 4) and
+// echoes it to DDR; the host writes K new words gap_us apart and times each until its echo, then writes the end word.
+//   run.exe cmd [K] [gap_us] [max_polls]   CLF=1: clflush instead of BO syncs
+static int cmd_probe(int K, int gap_us, int R) {
+    constexpr uint32_t END = 0xFFFFFFFFu;
+    const bool clf = getenv("CLF") && atoi(getenv("CLF"));
+    xrt::device dev(0);
+    npu_xclbin_manager* mgr;
+    npu_app app = open_app(dev, mgr);
+    buffer<uint8_t> in = app.create_bo_buffer<uint8_t>(4 * UNIT);
+    buffer<float> out = app.create_bo_buffer<float>(2 * Y_UNIT);
+    memset(in.data(), 0, 4 * UNIT);
+    int* h = (int*)in.data();
+    h[0] = 5; h[1] = 1;                  // OP_TOPK over 1 channel's 16 words: the command word is unit 1's first
+    h = (int*)(in.data() + 3 * UNIT);
+    h[0] = 1; h[1] = 0;                  // the end: OP_SINK of 0 units to core (0, 3)
+    volatile uint32_t* cmd = (volatile uint32_t*)(in.data() + UNIT);
+    volatile uint32_t* echo = (volatile uint32_t*)out.data();
+    in.sync_to_device();
+    for (int i = 0; i < 2 * Y_UNIT; i++) out.data()[i] = 0;
+    out.sync_to_device();
+
+    npu_sequence* seq = app.seq();
+    seq->clear_cmds();
+    // written, not started: the hub pushes them (poll: 3 units to channel 8, echo: its y; end: 1 unit to channel 0)
+    seq->npu_dma_memcpy_nd(1, 0, MM2S, IT0, npu_bd_id(5), it_channel_1, {0, 0, 0, 0}, {1, 1, 1, (uint32_t)(3 * UNIT)}, {0, 0, 0, 1}, -1, 0, false, normal_cache, 15, false);
+    seq->npu_dma_memcpy_nd(4, 1, S2MM, IT0, npu_bd_id(6), it_channel_1, {0, 0, 0, 0}, {1, 1, 1, (uint32_t)Y_UNIT}, {0, 0, 0, 1}, -1, 0, false, normal_cache, 15, false);
+    seq->npu_dma_memcpy_nd(1, 0, MM2S, IT0, npu_bd_id(4), it_channel_0, {0, 0, 0, (uint32_t)(3 * UNIT)}, {1, 1, 1, (uint32_t)UNIT}, {0, 0, 0, 1}, -1, 0, false, normal_cache, 15, false);
+    seq->npu_dma_memcpy_nd(4, 1, S2MM, IT0, npu_bd_id(2), it_channel_0, {0, 0, 0, (uint32_t)Y_UNIT}, {1, 1, 1, (uint32_t)Y_UNIT}, {0, 0, 0, 1});
+    seq->npu_maskwrite(HUB, 0x32038, 1, 1);
+    seq->rtp_write(HUB, HUB_ARGS + 16, 0u);
+    seq->rtp_write(HUB, HUB_ARGS + 24, (uint32_t)R);
+    seq->rtp_write(HUB, HUB_ARGS + 28, getenv("XBD") ? (uint32_t)atoi(getenv("XBD")) : 0u);   // dummy BD writes per poll
+    seq->rtp_write(HUB, HUB_ARGS + 60, 2u);
+    seq->rtp_write(HUB, HUB_START_LOCK, 1);
+    seq->npu_dma_wait(IT0, S2MM, it_channel_0);
+    seq->cmds2seq();
+
+    using clk = std::chrono::steady_clock;
+    auto us_of = [](clk::duration d) { return std::chrono::duration<double, std::micro>(d).count(); };
+    auto put = [&](uint32_t v) {
+        *cmd = v;
+        if (clf) { _mm_clflush((const void*)cmd); _mm_mfence(); }
+        else in.bo().sync(XCL_BO_SYNC_BO_TO_DEVICE, 64, UNIT);
+    };
+    auto get = [&](int i) {
+        if (clf) { _mm_clflush((const void*)echo); _mm_mfence(); }
+        else out.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, 64, 0);
+        return echo[i];
+    };
+    xrt::run run = app.create_run(in, out);
+    const auto ts = clk::now();
+    run.start();
+    // the first echo: the run is resident and polling
+    uint32_t polls0 = 0;
+    while (get(1) == 0 && us_of(clk::now() - ts) < 50000) {}
+    std::printf("first poll after %.1f us\n", us_of(clk::now() - ts));
+    std::vector<double> rt, sync_us;
+    bool ok = true;
+    const auto te = clk::now();
+    for (int k = 1; k <= K && ok; k++) {
+        std::this_thread::sleep_for(std::chrono::microseconds(gap_us));
+        const auto t0 = clk::now();
+        put((uint32_t)k);
+        const auto t1 = clk::now();
+        while (get(0) != (uint32_t)k)
+            if (us_of(clk::now() - t0) > 50000) { std::printf("no echo of %d in 50 ms (echo %u, polls %u)\n", k, echo[0], echo[1]); ok = false; break; }
+        rt.push_back(us_of(clk::now() - t0));
+        sync_us.push_back(us_of(t1 - t0));
+        if (k == 1) polls0 = echo[1];
+    }
+    const double span = us_of(clk::now() - te);
+    const uint32_t polls1 = get(1);
+    if (!getenv("NOEND")) put(END);   // NOEND=1: the hub's poll bound ends the run (a host that died)
+    const ert_cmd_state st = wait_run(run, 5000);
+    const double total = us_of(clk::now() - ts);
+    if (st != ERT_CMD_STATE_COMPLETED) return 2;
+    if (!rt.empty()) {
+        auto pct = [](std::vector<double> v, double p) { std::sort(v.begin(), v.end()); return v[(size_t)(p * (v.size() - 1))]; };
+        std::printf("cmd %s K=%zu gap %d us: round trip p10 %.1f p50 %.1f p90 %.1f max %.1f us (host write %.1f us); %.2f us per poll; run %.1f ms, last echo %u\n",
+                    clf ? "clflush" : "sync", rt.size(), gap_us, pct(rt, 0.1), pct(rt, 0.5), pct(rt, 0.9), pct(rt, 1.0), pct(sync_us, 0.5),
+                    span / std::max(1u, polls1 - polls0), total / 1e3, echo[0]);
+    }
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "sink";
+    if (mode == "cmd") return cmd_probe(argc > 2 ? std::atoi(argv[2]) : 100, argc > 3 ? std::atoi(argv[3]) : 200, argc > 4 ? std::atoi(argv[4]) : 100000);
     if (mode == "moe") return moe_test(argc > 2 ? std::atoi(argv[2]) : 20);
     if (mode == "route") return route(argc > 2 ? std::atoi(argv[2]) : 100, argc > 3 ? std::atoi(argv[3]) : 10, argc > 4 ? std::atoi(argv[4]) : 0, argc > 5 ? std::atoi(argv[5]) : 1);
     if (mode == "gemv4" || mode == "gemv8" || mode == "dot" || mode == "sink") return stream_test(mode, argc, argv);

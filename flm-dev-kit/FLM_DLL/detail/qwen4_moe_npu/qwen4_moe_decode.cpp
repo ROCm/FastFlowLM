@@ -383,7 +383,12 @@ struct npu_decode::Impl {
 #ifdef FLM_USE_HRX
             st = run.wait();   // HRX has no timed wait
 #else
-            st = run.wait(std::chrono::milliseconds(WAIT_MS));
+            // poll the state first: a decode run takes 0.05-0.5 ms and wait() adds 5-20 us of wake-up to each.
+            // Q4M_SPIN_US bounds the poll (0: wait() only); a longer run then blocks as before.
+            static const int spin_us = std::getenv("Q4M_SPIN_US") ? std::atoi(std::getenv("Q4M_SPIN_US")) : 1000;
+            const auto spin_end = t0 + std::chrono::microseconds(spin_us);
+            while (clk::now() < spin_end && (st = run.state()) != ERT_CMD_STATE_COMPLETED && st != ERT_CMD_STATE_ERROR && st != ERT_CMD_STATE_ABORT) {}
+            if (st != ERT_CMD_STATE_COMPLETED) st = run.wait(std::chrono::milliseconds(WAIT_MS));
 #endif
         } catch (const std::exception& e) { std::fprintf(stderr, "qwen4_moe npu wait: %s\n", e.what()); }
         if (st != ERT_CMD_STATE_COMPLETED) {

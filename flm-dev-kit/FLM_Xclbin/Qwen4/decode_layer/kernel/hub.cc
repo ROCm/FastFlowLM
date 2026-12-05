@@ -62,9 +62,35 @@ static void moe(uint32_t* out, uint32_t* in, float* tk) {
     }
 }
 
+// Command poll (args[15] = 2, a probe of a resident run): up to args[6] times, push shim 0's S2MM 1 BD CMD_ECHO_BD
+// and MM2S 1 BD CMD_POLL_BD (both the sequence's, not started): core (0, 4) reads the command descriptor (an OP_TOPK
+// header, then 2 units; the host's word at the first's byte 0) into tk; echo it and the poll count back through the
+// core's y. The word CMD_END (or the count) ends the loop: push MM2S 0 BD CMD_END_BD (a sink header to core (0, 3)),
+// whose y the sequence waits for.
+static constexpr uint32_t CMD_END_BD = 4, CMD_POLL_BD = 5, CMD_ECHO_BD = 6, CMD_END = 0xFFFFFFFFu;
+static void cmd_poll(uint32_t* out, const int32_t* args, float* tk) {
+    const uint32_t R = (uint32_t)args[6], extra = (uint32_t)args[7];
+    for (uint32_t r = 0; r < R; r++) {
+        // timing: args[7] BD writes per poll to shim j's unused BD 7 (the cost of the hub's control packets)
+        for (uint32_t j = 0; j < extra; j++) hub_ctrl::shim_bd(out, CTRL_ID[j & 7], 7, 0, 0, 0, 1);
+        hub_ctrl::shim_push_s2mm(out, CTRL_ID[0], 1, CMD_ECHO_BD);
+        hub_ctrl::shim_push(out, CTRL_ID[0], 1, CMD_POLL_BD);
+        _lock_acquire(TK_CONS);
+        __builtin_aie2p_sched_barrier();
+        const uint32_t s = ((volatile uint32_t*)tk)[0];
+        ((volatile uint32_t*)tk)[NE] = s;
+        ((volatile uint32_t*)tk)[NE + 1] = r;
+        __builtin_aie2p_sched_barrier();
+        _lock_release(TK_DONE);
+        if (s == CMD_END) break;
+    }
+    hub_ctrl::shim_push(out, CTRL_ID[0], 0, CMD_END_BD);
+}
+
 extern "C" void hub(uint32_t* out, uint32_t* in, int32_t* args, uint32_t* tr, float* tk) {
     _lock_acquire(START);
     if (args[15] == 1) { moe(out, in, tk); return; }
+    if (args[15] == 2) { cmd_poll(out, args, tk); return; }
     trace(tr, args, 1);
     static uint32_t base_lo, base_hi;
     static bool known = false;

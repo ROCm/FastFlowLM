@@ -97,5 +97,14 @@ inline void shim_push(uint32_t* out, uint32_t id, uint32_t ch, uint32_t bd) {
     out[2] = bd;
     _lock_release(OUT_CONS);
 }
+// push shim BD `bd` on S2MM channel `ch`'s task queue
+inline void shim_push_s2mm(uint32_t* out, uint32_t id, uint32_t ch, uint32_t bd) {
+    send_len(3);
+    _lock_acquire(OUT_PROD);
+    out[0] = pkt_header(id);
+    out[1] = ctrl_word(0, 0, 0, ch ? 0x1D20Cu : 0x1D204u);
+    out[2] = bd;
+    _lock_release(OUT_CONS);
+}
 
 }  // namespace hub_ctrl
