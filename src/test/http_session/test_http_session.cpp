@@ -1,6 +1,7 @@
 #include "http_server.hpp"
 
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <iostream>
 #include <mutex>
@@ -715,10 +716,175 @@ void close_right_after_reply() {
     server.stop();
 }
 
+void route_header_isolation() {
+    using Target = AcceleratorRequestCoordinator::Target;
+    WebServer server("127.0.0.1", 0, true);
+    server.set_io_threads(1);
+    server.set_chat_classifier([](const json& body) {
+        return body.value("model", "") == "gpu" ? Target::gpu : Target::npu;
+    });
+    std::barrier both_in(2);
+    server.register_handler("POST", "/v1/chat/completions", [&](const auto&, auto reply, auto stream, auto session, auto) {
+        const json& body = session->chat_request.body;
+        const std::string mode = body.value("mode", "named");
+        if (mode == "routed_json") {
+            session->set_route_header(body.at("rule").get<std::string>());
+            if (body.value("sync", false)) both_in.arrive_and_wait();
+            reply(json{{"model", body.at("model")}});
+        } else if (mode == "routed_sse") {
+            session->set_route_header(body.at("rule").get<std::string>());
+            stream(json("data: {\"ok\":true}\n\n"), false);
+            stream(json("data: [DONE]\n\n"), true);
+        } else if (mode == "routed_err") {
+            session->set_route_header("should-not-emit");
+            reply(flm::error_model::make_error(400, "bad request", "messages"));
+        } else {
+            reply(json{{"model", body.value("model", "named")}});
+        }
+    });
+    server.start();
+    net::io_context io;
+    auto post_chat = [&](const json& payload, const std::string& origin = "") {
+        auto peer = connect(io, server);
+        const std::string body = payload.dump();
+        std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\n";
+        if (!origin.empty()) req += "Origin: " + origin + "\r\n";
+        req += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+        send(peer, req);
+        return peer;
+    };
+
+    // Concurrent routed requests with different rules must not cross-contaminate.
+    auto p1 = post_chat({{"model", "npu"}, {"mode", "routed_json"}, {"rule", "warm-default"}, {"sync", true}}, "http://localhost:3000");
+    auto p2 = post_chat({{"model", "gpu"}, {"mode", "routed_json"}, {"rule", "hard-largest"}, {"sync", true}}, "http://localhost:3000");
+    auto r1 = response(p1, 200);
+    auto r2 = response(p2, 200);
+    require(r1["x-flm-route"] == "warm-default" && !r1["x-request-id"].empty(), "p1 route header wrong");
+    require(r2["x-flm-route"] == "hard-largest" && !r2["x-request-id"].empty(), "p2 route header wrong");
+    require(std::string(r1[http::field::access_control_expose_headers]).find("x-flm-route") != std::string::npos,
+            "allowed origin did not expose x-flm-route on JSON");
+    require(std::string(r1[http::field::access_control_expose_headers]).find("x-request-id") != std::string::npos,
+            "allowed origin lost x-request-id exposure");
+
+    // SSE routed success carries x-flm-route and exposes it for allowed origin.
+    {
+        auto peer = post_chat({{"model", "npu"}, {"mode", "routed_sse"}, {"rule", "rules-only"}}, "http://localhost:3000");
+        auto reply = response(peer, 200);
+        require(reply["x-flm-route"] == "rules-only", "SSE missing x-flm-route");
+        require(std::string(reply[http::field::access_control_expose_headers]).find("x-flm-route") != std::string::npos,
+                "allowed origin did not expose x-flm-route on SSE");
+    }
+
+    // Error and named requests must never emit x-flm-route.
+    {
+        auto peer = post_chat({{"model", "npu"}, {"mode", "routed_err"}}, "http://localhost:3000");
+        auto reply = response(peer, 400);
+        require(reply.count("x-flm-route") == 0, "error emitted x-flm-route");
+        require(std::string(reply[http::field::access_control_expose_headers]).find("x-flm-route") == std::string::npos,
+                "error exposed x-flm-route");
+    }
+    {
+        auto peer = post_chat({{"model", "npu"}, {"mode", "named"}}, "http://localhost:3000");
+        auto reply = response(peer, 200);
+        require(reply.count("x-flm-route") == 0, "named request emitted x-flm-route");
+        require(std::string(reply[http::field::access_control_expose_headers]).find("x-flm-route") == std::string::npos,
+                "named request exposed x-flm-route");
+    }
+    server.stop();
+}
+
+// SOL-04: A slow optional d3 decision turn runs on turn_workers_ (while holding the exclusive
+// decision lease) so general workers_ remain free to answer /health immediately.
+void async_decision_does_not_block_control() {
+    WebServer server("127.0.0.1", 0, true);
+    server.set_io_threads(2);
+    server.set_idle_timeout(2s);
+    server.set_read_timeout(2s);
+    server.set_write_timeout(2s);
+    server.set_chat_classifier([](const json&) { return AcceleratorRequestCoordinator::Target::npu; });
+    server.register_handler("GET", "/health", [](const auto&, auto reply, auto, auto, auto) {
+        reply(json{{"status", "ok"}});
+    });
+    std::atomic<bool> decision_entered{false};
+    std::atomic<bool> release_decision{false};
+    server.set_chat_prepare([&](WebServer::ChatRequestState& chat, const std::shared_ptr<CancellationToken>& token,
+                                std::function<void(std::optional<json>, bool)> done) {
+        if (chat.body.value("model", "") != "auto") {
+            done(std::nullopt, false);
+            return false;
+        }
+        require(server.try_acquire_decision_turn(), "expected idle exclusive decision lease");
+        AcceleratorRequestCompletionGuard acquire_guard([&] { server.release_decision_turn(); });
+        auto lease_guard = std::make_shared<AcceleratorRequestCompletionGuard>(std::move(acquire_guard));
+        auto done_sp = std::make_shared<decltype(done)>(std::move(done));
+        const bool posted = server.post_turn_work([&chat, &decision_entered, &release_decision, token, lease_guard, done_sp] {
+            if (token && token->cancelled()) {
+                lease_guard->complete();
+                (*done_sp)(std::nullopt, true);
+                return;
+            }
+            decision_entered.store(true);
+            while (!release_decision.load()) std::this_thread::sleep_for(5ms);
+            lease_guard->complete();
+            chat.body["model"] = "npu";
+            chat.auto_routed = true;
+            chat.routed_rule = "hard-largest";
+            (*done_sp)(std::nullopt, true);
+        });
+        require(posted, "post_turn_work failed");
+        return true;
+    });
+    server.register_handler("POST", "/v1/chat/completions", [](const auto&, auto reply, auto, auto session, auto) {
+        if (session->chat_request.auto_routed) session->set_route_header(session->chat_request.routed_rule);
+        reply(json{{"model", session->chat_request.body.at("model")}});
+    });
+    server.start();
+    net::io_context io;
+    auto chat_peer = connect(io, server);
+    const std::string body = json{{"model", "auto"}}.dump();
+    send(chat_peer, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+                    std::to_string(body.size()) + "\r\n\r\n" + body);
+    const auto wait_start = std::chrono::steady_clock::now();
+    while (!decision_entered.load()) {
+        require(std::chrono::steady_clock::now() - wait_start < 2s, "async decision never started on turn_workers_");
+        std::this_thread::sleep_for(2ms);
+    }
+    // While the decision turn is held on turn_workers_, /health must still reply immediately.
+    auto health_peer = connect(io, server);
+    send(health_peer, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    auto health_reply = response(health_peer, 200);
+    require(health_reply.body().find("\"ok\"") != std::string::npos, "health failed during async decision");
+
+    release_decision.store(true);
+    beast::flat_buffer buffer;
+    auto chat_reply = kept(chat_peer, buffer, 200);
+    require(chat_reply["x-flm-route"] == "hard-largest", "async routed chat missing x-flm-route");
+    const std::string named = json{{"model", "npu"}}.dump();
+    send(chat_peer, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+                    std::to_string(named.size()) + "\r\n\r\n" + named);
+    const auto named_reply = kept(chat_peer, buffer, 200);
+    require(named_reply.count("x-flm-route") == 0 && named_reply["x-request-id"] != chat_reply["x-request-id"],
+            "named request inherited state from the async routed request");
+    server.stop();
+
+    // After stop(), post_turn_work must return false and an owning guard must release cleanly.
+    require(server.try_acquire_decision_turn(), "expected free lease after stop");
+    {
+        AcceleratorRequestCompletionGuard guard([&] { server.release_decision_turn(); });
+        bool ran = false;
+        require(!server.post_turn_work([&] { ran = true; }), "post_turn_work succeeded after stop");
+        require(!ran, "post_turn_work ran task after stop");
+    }
+    require(server.try_acquire_decision_turn(), "lease leaked on failed post_turn_work");
+    server.release_decision_turn();
+}
+
 int main() {
     int failures = 0;
     for (const auto& [name, test] : std::initializer_list<std::pair<const char*, void (*)()>>{
              {"reuse_one_socket", reuse_one_socket},
+             {"route_header_isolation", route_header_isolation},
+             {"async_decision_does_not_block_control", async_decision_does_not_block_control},
              {"close_matrix", close_matrix},
              {"idle_between_requests", idle_between_requests},
              {"close_right_after_reply", close_right_after_reply},

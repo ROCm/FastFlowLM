@@ -1,0 +1,240 @@
+/// \file auto_route.hpp
+/// \brief Pure automatic model routing for WP-41: deterministic signal extraction,
+///        bounded two-question d3 payload/reply helpers, Q2 virtual capability
+///        aggregation, and the pure candidate filter + rule table.
+/// \note  Free of engine, HTTP, Boost, and file I/O dependencies so host T1 tests
+///        cover every rule on any plain CPU runner.
+#pragma once
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cctype>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace flm::route {
+
+using ojson = nlohmann::ordered_json;
+
+// -----------------------------------------------------------------------------
+// Two-question d3 routing prompts (kept in one header for future calibration)
+
+inline constexpr const char* kDifficultyInstructions =
+    "How hard is this request for a language model to answer well?";
+inline constexpr const char* kDifficultyEasy =
+    "A short factual answer, small talk, a simple rewrite, classification or extraction";
+inline constexpr const char* kDifficultyMedium =
+    "A few steps of reasoning, a short function or a structured summary";
+inline constexpr const char* kDifficultyHard =
+    "Multi-step reasoning, long or subtle code, mathematics, or careful analysis of a long input";
+inline constexpr const char* kBackgroundInstructions =
+    "Is this an automated background job (batch classification, tagging, "
+    "extraction, summarising, monitoring) rather than a person chatting and waiting for the reply?";
+
+// -----------------------------------------------------------------------------
+// Data types
+
+struct RequestSignals {
+    bool has_image = false;
+    bool has_raw_image = false;
+    bool has_audio = false;
+    bool has_tools = false;  ///< effective tools (false when tools empty or tool_choice == "none")
+    bool requires_multi_turn = false;  ///< assistant history or an assistant continuation
+    bool stream = false;
+    bool has_system = false;
+    long long estimated_prompt_tokens = 0;
+    bool prompt_tokens_exact = false;
+};
+
+enum class Difficulty { Easy, Medium, Hard };
+
+inline const char* difficulty_to_string(Difficulty d) {
+    switch (d) {
+        case Difficulty::Easy: return "easy";
+        case Difficulty::Medium: return "medium";
+        case Difficulty::Hard: return "hard";
+    }
+    return "easy";
+}
+
+struct DecisionAnswer {
+    Difficulty difficulty = Difficulty::Easy;
+    double difficulty_confidence = 0.0;
+    bool background = false;
+    double background_score = 0.0;
+};
+
+struct Candidate {
+    std::string tag;                 ///< canonical "family:size"
+    std::string backend;             ///< resolved effective backend id
+    std::string provider;            ///< resolved effective provider id
+    std::string device;              ///< "npu", "gpu", or ""
+    std::string parameter_size_raw;
+    std::optional<double> parameter_size_b;
+    bool completion = false;
+    bool tools = false;
+    bool vision = false;
+    bool supports_raw_image = false;
+    bool audio = false;
+    bool thinking = false;
+    bool single_turn = false;        ///< catalog label includes "single-turn"
+    long long context_length = 0;
+    bool installed = false;          ///< locally Ready on disk
+    bool warm = false;               ///< resident on its device with matching backend/provider
+    bool is_default = false;         ///< most recently used resident (last_chat)
+};
+
+struct DeviceState {
+    bool npu_busy = false;
+    bool gpu_busy = false;
+    bool exclusive_busy = false;
+    std::string warm_npu_tag;
+    std::string warm_gpu_tag;
+    std::string default_tag;
+};
+
+struct RouteSettings {
+    long long rules_only_hard_prompt_tokens = 512;
+    double background_threshold = 0.5;
+    int max_d3_state_tokens = 512;
+    int decision_budget_ms = 2000;
+};
+
+struct CandidateEvaluation {
+    std::string tag;
+    std::string device;
+    std::string backend;
+    std::string parameter_size;
+    long long context_length = 0;
+    bool warm = false;
+    bool eligible = false;
+    std::string rejected_reason;
+};
+
+struct RouteResult {
+    bool ok = false;
+    std::string model;
+    std::string rule;
+    std::vector<std::string> reasons;
+    std::vector<CandidateEvaluation> evaluations;
+    std::string error_message;
+};
+
+struct AutoCapabilities {
+    bool completion = false;
+    bool tools = false;
+    bool vision = false;
+    bool audio = false;
+    bool thinking = false;
+    long long context_length = 0;
+};
+
+// -----------------------------------------------------------------------------
+// Inline CLI helper (usable from vm_args.hpp without linking auto_route.cpp)
+
+/// \brief Parse and syntactically validate `--auto-models tag,tag`.
+/// Rejects empty list, empty comma-separated elements, and the recursive alias "auto".
+inline bool parse_auto_models_list(std::string_view raw, std::vector<std::string>& out, std::string& error) {
+    out.clear();
+    error.clear();
+    auto trim_sv = [](std::string_view s) {
+        size_t b = 0, e = s.size();
+        while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+        while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+        return s.substr(b, e - b);
+    };
+    if (trim_sv(raw).empty()) {
+        error = "--auto-models must be a non-empty comma-separated list of model tags";
+        return false;
+    }
+    size_t start = 0;
+    while (start <= raw.size()) {
+        const size_t comma = raw.find(',', start);
+        const std::string_view piece = trim_sv(
+            raw.substr(start, comma == std::string_view::npos ? std::string_view::npos : comma - start));
+        if (piece.empty()) {
+            error = "--auto-models contains an empty element";
+            return false;
+        }
+        std::string lower(piece);
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (lower == "auto") {
+            error = "--auto-models cannot contain the virtual 'auto' alias";
+            return false;
+        }
+        out.emplace_back(piece);
+        if (comma == std::string_view::npos) break;
+        start = comma + 1;
+    }
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// Pure routing functions (defined in src/common/route/auto_route.cpp)
+
+/// \brief Parse catalog `details.parameter_size` primary parameter count into billions.
+/// Examples: "0.8B" -> 0.8, "30B-A3B" -> 30.0, "8B+0.36B" -> 8.0, "300M" -> 0.3, "local" -> nullopt.
+std::optional<double> parse_parameter_size(std::string_view raw);
+
+/// \brief Extract deterministic routing signals from a validated OpenAI Chat Completions body.
+/// Never counts base64 image/audio payloads as prose tokens.
+RequestSignals extract_request_signals(const ojson& request, bool tools_effective);
+
+/// \brief Build the bounded text-only state string for d3 from this request's system/developer
+///        text and last user message, truncated cleanly on UTF-8 codepoint boundaries.
+std::string build_d3_state(const ojson& messages, int max_tokens = 512);
+
+/// \brief Build the two-question (`difficulty`, `background`) System One JSON request.
+ojson build_d3_request(const std::string& state);
+
+/// \brief Validate and parse a System One reply for the two routing questions.
+/// Rejects non-200, missing/malformed answers, per-question error objects, and non-finite/out-of-range values.
+bool parse_d3_decision(int http_status, const ojson& body, double background_threshold,
+                       DecisionAnswer& out, std::string& error_reason);
+
+/// \brief Q2 capability aggregation over allowed, Ready, backend-compatible Chat candidates:
+///        union of tools/vision/audio, max context_length, intersection of thinking.
+///        Empty pool -> empty capabilities and context_length == 0.
+AutoCapabilities aggregate_auto_capabilities(const std::vector<Candidate>& candidates);
+
+/// \brief Whether a catalog model (already past generation_model_error) is allowed for
+///        explicitly named or already-selected default Chat Completions and non-`auto` preview.
+/// Preserves R2T2 audio-via-Chat compatibility while keeping automatic literal "auto" gated on completion.
+inline bool allows_direct_chat_model(bool completion, std::string_view family) {
+    return completion || family == "r2t2";
+}
+
+/// \brief Whether the model family can consume raw RGB frames through Chat Completions.
+constexpr bool model_family_supports_raw_image(std::string_view family) {
+    return family == "minicpm-v-4.7" || family == "minicpm-v-4.7-bf16";
+}
+
+/// \brief Filter candidates by completion, installed readiness, required capabilities, and prompt fit.
+bool filter_candidates(const RequestSignals& signals, const std::vector<Candidate>& all_candidates,
+                       std::vector<Candidate>& eligible, std::vector<CandidateEvaluation>& evaluations,
+                       std::string& error_message);
+
+/// \brief Whether querying d3 can change the selected model over this eligible set.
+bool decision_can_change_winner(const RequestSignals& signals, const std::vector<Candidate>& eligible,
+                                const DeviceState& device_state, const RouteSettings& settings);
+
+/// \brief Pure routing selector operating on an already-filtered eligible set.
+RouteResult select_route_from_eligible(const RequestSignals& signals,
+                                       const std::optional<DecisionAnswer>& decision,
+                                       const std::vector<Candidate>& eligible,
+                                       std::vector<CandidateEvaluation> evaluations,
+                                       const DeviceState& device_state,
+                                       const RouteSettings& settings,
+                                       std::string_view decision_fallback_reason = {});
+
+/// \brief Pure routing selector: filters candidates, applies rule table or rules-only fallback,
+///        and returns the chosen canonical tag, rule id, reasons, and diagnostics.
+RouteResult select_route(const RequestSignals& signals, const std::optional<DecisionAnswer>& decision,
+                         const std::vector<Candidate>& all_candidates, const DeviceState& device_state,
+                         const RouteSettings& settings, std::string_view decision_fallback_reason = {});
+
+}  // namespace flm::route

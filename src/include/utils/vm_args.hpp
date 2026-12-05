@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <vector>
 #include "program_args.hpp"
+#include "route/auto_route.hpp"
 
 namespace arg_utils {
 
@@ -93,6 +94,10 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
             "Embedding model to load: a model tag (e.g. embed-gemma:300m), 1 = the default embedding model, 0 = none")
             ("decision,d", po::value<std::string>(&parsed_args.decision)->default_value(""),
              "Serve a decision model next to the chat model, d3:edge, d3:lite, d3:nano, d3:mini, d3:flash, d3:turbo or d3:ultra (POST /v1/systemone)")
+            ("auto-model", po::bool_switch(&parsed_args.auto_model),
+             "Serve (experimental): enable automatic model selection for model \"auto\" and POST /v1/route")
+            ("auto-models", po::value<std::string>(&parsed_args.auto_models)->default_value(""),
+             "Serve with --auto-model: comma-separated catalog chat model tags allowed for automatic routing")
             ("host", po::value<std::string>(&parsed_args.host)->default_value("127.0.0.1"), 
              "Set the server address (for serve command)")
             ("port,p", po::value<int>(&parsed_args.port)->default_value(-1), 
@@ -243,6 +248,23 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
         if (parsed_args.allow_request_half_close && (parsed_args.command != "serve" || vm.count("version"))) {
             std::cerr << "Error: --allow-request-half-close is only supported with serve\n";
             return false;
+        }
+
+        if (parsed_args.auto_model && (parsed_args.command != "serve" || vm.count("version"))) {
+            std::cerr << "Error: --auto-model is only supported with serve\n";
+            return false;
+        }
+        if (!vm["auto-models"].defaulted()) {
+            if (parsed_args.command != "serve" || vm.count("version") || !parsed_args.auto_model) {
+                std::cerr << "Error: --auto-models requires serve with --auto-model\n";
+                return false;
+            }
+            std::vector<std::string> parsed_list;
+            std::string list_error;
+            if (!flm::route::parse_auto_models_list(parsed_args.auto_models, parsed_list, list_error)) {
+                std::cerr << "Error: " << list_error << "\n";
+                return false;
+            }
         }
 
         if (parsed_args.dry_run && (parsed_args.command != "pull" || vm.count("version"))) {

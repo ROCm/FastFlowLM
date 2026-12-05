@@ -75,6 +75,56 @@ void test_without_the_flags_the_template_decides() {
     TEST_REQUIRE(!args.tools_override.has_value());
 }
 
+void test_auto_model_flags() {
+    // Default off; --decision alone never enables routing.
+    {
+        program_args_t args;
+        TEST_REQUIRE(parse({"flm", "serve", "--decision", "d3:mini"}, args));
+        TEST_REQUIRE(!args.auto_model);
+        TEST_REQUIRE(args.auto_models.empty());
+    }
+    // Serve with --auto-model and optional --auto-models.
+    {
+        program_args_t args;
+        TEST_REQUIRE(parse({"flm", "serve", "--auto-model"}, args));
+        TEST_REQUIRE(args.auto_model);
+        TEST_REQUIRE(args.auto_models.empty());
+    }
+    {
+        program_args_t args;
+        TEST_REQUIRE(parse({"flm", "serve", "--auto-model", "--auto-models", "qwen3.5:4b,qwen3.5-oga-hipep:9b"}, args));
+        TEST_REQUIRE(args.auto_model);
+        TEST_REQUIRE(args.auto_models == "qwen3.5:4b,qwen3.5-oga-hipep:9b");
+    }
+    // --auto-models without --auto-model is refused.
+    {
+        program_args_t args;
+        TEST_REQUIRE(!parse({"flm", "serve", "--auto-models", "qwen3.5:4b"}, args));
+    }
+    // Non-serve commands refuse --auto-model and --auto-models (including early-return commands).
+    for (const char* cmd : {"run", "bench", "list", "pull", "validate", "version"}) {
+        program_args_t args;
+        TEST_REQUIRE(!parse({"flm", cmd, "--auto-model"}, args));
+        program_args_t args2;
+        TEST_REQUIRE(!parse({"flm", cmd, "--auto-model", "--auto-models", "qwen3.5:4b"}, args2));
+    }
+    // --help keeps precedence; --version with --auto-model is refused.
+    {
+        program_args_t args;
+        TEST_REQUIRE(parse({"flm", "serve", "--auto-model", "--help"}, args));
+        TEST_REQUIRE(args.command == "help");
+    }
+    {
+        program_args_t args;
+        TEST_REQUIRE(!parse({"flm", "serve", "--auto-model", "--version"}, args));
+    }
+    // Empty list, empty elements, and recursive 'auto' alias are refused.
+    for (const char* bad : {"", "   ", ",qwen3.5:4b", "qwen3.5:4b,", "qwen3.5:4b,,llama3.2:1b", "auto", "qwen3.5:4b,auto"}) {
+        program_args_t args;
+        TEST_REQUIRE(!parse({"flm", "serve", "--auto-model", "--auto-models", bad}, args));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -85,6 +135,7 @@ int main() {
     RunTest(test_a_value_other_than_on_or_off_is_refused, "--think with a value other than on/off is refused");
     RunTest(test_on_and_off_are_taken_into_the_overrides, "--think on and --tools off become the overrides");
     RunTest(test_without_the_flags_the_template_decides, "without the flags the template decides");
+    RunTest(test_auto_model_flags, "--auto-model and --auto-models parse and validation");
     if (FailureCount() > 0) return 1;
     std::cout << "PASS all cli switch tests\n";
     return 0;
