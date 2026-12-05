@@ -26,6 +26,7 @@
 #endif
 
 #include "qwen4_moe_host.hpp"
+#include "qwen4_moe_loop.hpp"
 #include "qwen4_moe_pool.hpp"
 #include "qwen4_moe_q4nx_file.hpp"
 
@@ -377,6 +378,14 @@ struct model::state {
     // layer PLE_LAYER: its conv's input of position p at p % PLE_HIST
     std::vector<float> ple_hist;               // [PLE_HIST][HCD]
 
+    // optional per-pass caches for core layers [core_start, core_end) when Looped-Qwen4 is active (empty when off)
+    struct pass_cache {
+        std::vector<u16> kc[N_ATTN], vc[N_ATTN];
+        std::vector<float> idx_raw[N_ATTN], idx_pool[N_ATTN];
+        std::vector<float> conv[NL], ssm[NL];
+    };
+    std::vector<pass_cache> extra_pass;
+
     // a pass's work buffers, not sequence state: grown to the largest pass and kept (a fresh 64 MB vector per block
     // costs its page faults every time), never cleared; every user writes what it reads
     enum { SC_RES, SC_X, SC_OUT, SC_XN, SC_GATE, SC_Y, SC_A, SC_B, SC_C, SC_D, SC_O, SC_N };
@@ -396,11 +405,21 @@ struct model::state {
             std::fill(conv[il].begin(), conv[il].end(), 0.0f);
             std::fill(ssm[il].begin(), ssm[il].end(), 0.0f);
         }
+        for (pass_cache& ep : extra_pass) {
+            for (int il = 0; il < NL; il++) {
+                std::fill(ep.conv[il].begin(), ep.conv[il].end(), 0.0f);
+                std::fill(ep.ssm[il].begin(), ep.ssm[il].end(), 0.0f);
+            }
+        }
         std::fill(ple_hist.begin(), ple_hist.end(), 0.0f);
     }
 };
 
-model::model() : w_(std::make_unique<weights>()), ple_(std::make_unique<ple_table>()), s_(std::make_unique<state>()) {}
+model::model()
+    : w_(std::make_unique<weights>()),
+      ple_(std::make_unique<ple_table>()),
+      s_(std::make_unique<state>()),
+      loop_(std::make_unique<loop_adapter>()) {}
 model::~model() = default;
 
 int model::max_length() const { return s_->max_len; }
@@ -427,6 +446,28 @@ void model::set_max_length(int max_len) {
         s.vc[a].resize((size_t)max_len * KVD);
         s.idx_raw[a].resize((size_t)max_len * IDX_DH);
         s.idx_pool[a].resize((size_t)(max_len / IDX_POOL + 1) * IDX_DH);
+    }
+    if (loop_ && loop_->active()) {
+        const int cs = loop_->core_start(), ce = loop_->core_end();
+        const int n_extra = loop_->num_passes() - 1;
+        s.extra_pass.resize((size_t)n_extra);
+        for (int ep_i = 0; ep_i < n_extra; ep_i++) {
+            auto& ep = s.extra_pass[ep_i];
+            for (int il = cs; il < ce; il++) {
+                if (is_attn(il)) {
+                    const int a = il / 4;
+                    ep.kc[a].resize((size_t)max_len * KVD);
+                    ep.vc[a].resize((size_t)max_len * KVD);
+                    ep.idx_raw[a].resize((size_t)max_len * IDX_DH);
+                    ep.idx_pool[a].resize((size_t)(max_len / IDX_POOL + 1) * IDX_DH);
+                } else {
+                    if (ep.conv[il].empty()) ep.conv[il].assign((size_t)(GCONV - 1) * GCONV_CH, 0.0f);
+                    if (ep.ssm[il].empty()) ep.ssm[il].assign((size_t)GV_H * GDH * GDH, 0.0f);
+                }
+            }
+        }
+    } else {
+        s.extra_pass.clear();
     }
     s.max_len = max_len;
 }
@@ -481,6 +522,23 @@ int model::save(snapshot& out, int kv_from) const {
         out.ssm[il] = s.ssm[il];
     }
     out.ple_hist = s.ple_hist;
+    out.extra_pass.resize(s.extra_pass.size());
+    for (size_t p = 0; p < s.extra_pass.size(); p++) {
+        const auto& src = s.extra_pass[p];
+        auto& dst = out.extra_pass[p];
+        for (int a = 0; a < N_ATTN; a++) {
+            if (!src.kc[a].empty()) {
+                copy_rows(dst.kc[a], src.kc[a], from, L, KVD);
+                copy_rows(dst.vc[a], src.vc[a], from, L, KVD);
+                copy_rows(dst.idx_raw[a], src.idx_raw[a], from, L, IDX_DH);
+                copy_rows(dst.idx_pool[a], src.idx_pool[a], from / IDX_POOL, std::max(from / IDX_POOL, L / IDX_POOL), IDX_DH);
+            }
+        }
+        for (int il = 0; il < NL; il++) {
+            dst.conv[il] = src.conv[il];
+            dst.ssm[il] = src.ssm[il];
+        }
+    }
     out.filled = true;
     return L;
 }
@@ -488,6 +546,7 @@ int model::save(snapshot& out, int kv_from) const {
 int model::load_rows(const snapshot& in) {
     state& s = *s_;
     if (!in.filled || in.length > s.max_len) return -1;
+    if (in.extra_pass.size() != s.extra_pass.size()) return -1;
     put_rows(s.pos, in.pos, in.kv_from, 3);
     for (int a = 0; a < N_ATTN; a++) {
         put_rows(s.kc[a], in.kc[a], in.kv_from, KVD);
@@ -495,20 +554,45 @@ int model::load_rows(const snapshot& in) {
         put_rows(s.idx_raw[a], in.idx_raw[a], in.kv_from, IDX_DH);
         put_rows(s.idx_pool[a], in.idx_pool[a], in.kv_from / IDX_POOL, IDX_DH);
     }
+    for (size_t p = 0; p < s.extra_pass.size(); p++) {
+        const auto& src = in.extra_pass[p];
+        auto& dst = s.extra_pass[p];
+        for (int a = 0; a < N_ATTN; a++) {
+            if (!dst.kc[a].empty()) {
+                put_rows(dst.kc[a], src.kc[a], in.kv_from, KVD);
+                put_rows(dst.vc[a], src.vc[a], in.kv_from, KVD);
+                put_rows(dst.idx_raw[a], src.idx_raw[a], in.kv_from, IDX_DH);
+                put_rows(dst.idx_pool[a], src.idx_pool[a], in.kv_from / IDX_POOL, IDX_DH);
+            }
+        }
+    }
     return in.length;
 }
 
 int model::load(const snapshot& in) {
     state& s = *s_;
-    bool fits = in.filled && (int)in.tokens.size() == in.length && in.ple_hist.size() == s.ple_hist.size();
+    bool fits = in.filled && (int)in.tokens.size() == in.length && in.ple_hist.size() == s.ple_hist.size() &&
+                in.extra_pass.size() == s.extra_pass.size();
     for (int il = 0; il < NL && fits; il++)
         fits = s.conv[il].size() == in.conv[il].size() && s.ssm[il].size() == in.ssm[il].size();
+    for (size_t p = 0; p < s.extra_pass.size() && fits; p++)
+        for (int il = 0; il < NL && fits; il++)
+            fits = s.extra_pass[p].conv[il].size() == in.extra_pass[p].conv[il].size() &&
+                   s.extra_pass[p].ssm[il].size() == in.extra_pass[p].ssm[il].size();
     if (!fits || this->load_rows(in) < 0) return -1;
     s.tokens = in.tokens;
     s.next_pos = in.next_pos;
     for (int il = 0; il < NL; il++) {
         std::copy(in.conv[il].begin(), in.conv[il].end(), s.conv[il].begin());
         std::copy(in.ssm[il].begin(), in.ssm[il].end(), s.ssm[il].begin());
+    }
+    for (size_t p = 0; p < s.extra_pass.size(); p++) {
+        for (int il = 0; il < NL; il++) {
+            if (!s.extra_pass[p].conv[il].empty())
+                std::copy(in.extra_pass[p].conv[il].begin(), in.extra_pass[p].conv[il].end(), s.extra_pass[p].conv[il].begin());
+            if (!s.extra_pass[p].ssm[il].empty())
+                std::copy(in.extra_pass[p].ssm[il].begin(), in.extra_pass[p].ssm[il].end(), s.extra_pass[p].ssm[il].begin());
+        }
     }
     std::copy(in.ple_hist.begin(), in.ple_hist.end(), s.ple_hist.begin());
     return in.length;
@@ -1713,7 +1797,7 @@ void model::forward(const int* ids, int T, float* head, const inputs& in) {
         }
     } guard{&s};
     if (posted) s.side.post([&] { ple_products(w.layer[PLE_LAYER], *ple_, s, ids, T); });
-    for (int il = 0; il < NL; il++) {
+    auto run_layer = [&](int il) {
         const layer_weights& L = w.layer[il];
         if (il == PLE_LAYER) {
             ple_block(L, *ple_, s, ids, T, res, posted);
@@ -1740,6 +1824,60 @@ void model::forward(const int* ids, int T, float* head, const inputs& in) {
         hc_combine(res, out, inj.data(), T);
         tr("res", il, res, HCD);
         lap(host_prof::COMB_F);
+    };
+
+    if (!loop_ || !loop_->active()) {
+        for (int il = 0; il < NL; il++) run_layer(il);
+    } else {
+        const int cs = loop_->core_start(), ce = loop_->core_end(), n_passes = loop_->num_passes();
+        // 1. Prelude [0, cs)
+        for (int il = 0; il < cs; il++) run_layer(il);
+        std::vector<float> anchor(res, res + (size_t)T * HCD);
+
+        // 2. Core pass 0 [cs, ce)
+        for (int il = cs; il < ce; il++) run_layer(il);
+        std::vector<float> m0(res, res + (size_t)T * HCD);
+        std::vector<float> m_prev = m0;
+
+        // 3. Recurrent core passes p = 1 .. n_passes - 1 with per-pass KV/GDN caches (O(1) RAII swap)
+        struct pass_swap_guard {
+            state& st;
+            state::pass_cache& ep;
+            int cs, ce;
+            void flip() {
+                for (int il = cs; il < ce; il++) {
+                    if (is_attn(il)) {
+                        const int a = il / 4;
+                        st.kc[a].swap(ep.kc[a]);
+                        st.vc[a].swap(ep.vc[a]);
+                        st.idx_raw[a].swap(ep.idx_raw[a]);
+                        st.idx_pool[a].swap(ep.idx_pool[a]);
+                    } else {
+                        st.conv[il].swap(ep.conv[il]);
+                        st.ssm[il].swap(ep.ssm[il]);
+                    }
+                }
+            }
+            pass_swap_guard(state& s_, state::pass_cache& e_, int cs_, int ce_) : st(s_), ep(e_), cs(cs_), ce(ce_) { flip(); }
+            ~pass_swap_guard() { flip(); }
+        };
+        for (int p = 1; p < n_passes; p++) {
+            loop_->workspace_entry(p, anchor.data(), m_prev.data(), res, T);
+            {
+                pass_swap_guard swap_g(s, s.extra_pass[p - 1], cs, ce);
+                for (int il = cs; il < ce; il++) {
+                    if (loop_->has_mixer(il)) loop_->cross_pass_mix(p, il, res, m_prev.data(), T);
+                    run_layer(il);
+                }
+            }
+            std::memcpy(m_prev.data(), res, (size_t)T * HCD * sizeof(float));
+        }
+
+        // 4. Optional LoopCD-Hidden extrapolation (omega == 0.0 is a no-op)
+        if (loop_->cd_omega() != 0.0f) loop_->apply_loop_cd(res, m0.data(), T);
+
+        // 5. Coda [ce, NL)
+        for (int il = ce; il < NL; il++) run_layer(il);
     }
     hc_mix(s, w.hc_head, res, T, head, nullptr, -1, false, be, mm);
     lap(host_prof::HEAD);
