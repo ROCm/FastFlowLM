@@ -15,6 +15,7 @@
 #include "utils/flm_profile.hpp"
 
 #include <filesystem>
+#include <utility>
 #include <fstream>
 #include <limits>
 #include <numeric>
@@ -500,6 +501,7 @@ bool AutoModel::_prefix_insert(PrefixSlotCache& cache, chat_meta_info_t& meta_in
                                void* payload, int last_image_token_index, std::function<bool()> is_cancelled,
                                std::optional<int> requested_max_new_tokens) {
     bool success = true;
+    const bool skip_end = std::exchange(cache.skip_end_once, false);
     uint64_t head_prefill_ns = 0;
     // Save the end of system + tools while prefilling, so a prompt that shares only that part
     // (another conversation, a side request) can resume there.
@@ -545,7 +547,9 @@ bool AutoModel::_prefix_insert(PrefixSlotCache& cache, chat_meta_info_t& meta_in
     meta_info.prefill_duration += head_prefill_ns;
     cache.set_live(full_tokens);
     // the end of this prompt keeps only what follows the shared head, when a slot holds that head
-    if (!cache.boundary_only) {
+    if (skip_end) {
+        header_print("FLM", "Prefix cache: end snapshot not saved (a single-turn image request cannot be resumed)");
+    } else if (!cache.boundary_only) {
         flm_prof::scope prof_save("app.cache_save");
         cache.save(full_tokens, image_hashes, false, cache.end_kv_from(full_tokens, boundary));
     }

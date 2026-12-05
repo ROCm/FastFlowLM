@@ -617,7 +617,15 @@ buffer<bf16> minicpm_v_4_7_q80_npu::Impl::forward(int ids){
         this->wait_layers.start();
         this->wait_layers.wait(this->layers_run, "layers_run");
         }
-        if (guarded && g0.ok){
+        if (guarded && minicpm_q80_reconfig::hwctx_fix()){
+            const minicpm_q80_reconfig::ForeignSig g1 = minicpm_q80_reconfig::foreign_sig();
+            if (!g0.ok || !g1.ok || g1.h != g0.h){
+                header_print_r("WARNING", "minicpm_v: cannot rule out another process on the NPU during a decode token (FLM_MINICPM_NPU_GUARD=0 disables this check)");
+                throw std::runtime_error("minicpm_v: another process may have used the NPU while a decode token was running (or the NPU could not be "
+                                         "checked), so the array's state may be lost; the request is aborted instead of returning a corrupted answer");
+            }
+        }
+        else if (guarded && g0.ok){
             const minicpm_q80_reconfig::ForeignSig g1 = minicpm_q80_reconfig::foreign_sig();
             if (g1.ok && g1.h != g0.h){
                 header_print_r("WARNING", "minicpm_v: another process ran on the NPU during a decode token (FLM_MINICPM_NPU_GUARD=0 disables this check)");

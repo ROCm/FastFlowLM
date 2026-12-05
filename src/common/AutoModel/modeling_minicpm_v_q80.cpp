@@ -11,6 +11,12 @@
 #include "utils/flm_profile.hpp"
 
 #include <cstdlib>
+#include <algorithm>
+#include <atomic>
+#include <exception>
+#include <system_error>
+#include <thread>
+#include <vector>
 #include <fstream>
 
 static bool think_in_prefill() {
@@ -147,8 +153,103 @@ bool MiniCPM_V_Q80::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& inpu
         flm_prof::since("app.frame_rgb", prof_rgb_start);
         return add_chw(chw, b.max_slice_nums);
     };
+    // FLM_MINICPM_V_PARALLEL_FRAME_PREP=1: the pictures of one message are prepared at the same time, one per thread, each into its own
+    // payload, then appended in message order: the same layouts and bytes as add_raw / add_image one after the other.
+    static const bool parallel_frame_prep = [] { const char* e = std::getenv("FLM_MINICPM_V_PARALLEL_FRAME_PREP"); return e && std::atoi(e) != 0; }();
+    auto prep_parallel = [&](const nlohmann::ordered_json& images) {
+        flm_prof::scope prof_all("app.frame_prep_par");
+        struct job_t {
+            const nlohmann::ordered_json* img = nullptr;
+            const raw_rgb8_batch_t* batch = nullptr;
+            int frame = 0;
+            bool ok = false;
+            image_layout layout;
+            minicpm_v_q80_image_payload_t payload;
+        };
+        const int n = (int)images.size();
+        std::vector<job_t> jobs(n);
+        for (int i = 0; i < n; i++) {
+            jobs[i].img = &images[i];
+            if (!images[i].is_object()) continue;
+            const auto& r = images[i].at("rgb8");
+            const size_t batch = r.at("batch").get<size_t>();
+            const int frame = r.at("frame").get<int>();
+            if (batch < input.raw_rgb8.size() && frame >= 0 && frame < input.raw_rgb8[batch]->frames) {
+                jobs[i].batch = input.raw_rgb8[batch].get();
+                jobs[i].frame = frame;
+            }
+        }
+        auto prep_one = [&](job_t& j) {
+            image_data_t chw;
+            int max_slices = 0;
+            if (j.img->is_object()) {
+                if (j.batch == nullptr) {
+                    header_print("ERROR", "Skipping raw frame that does not exist");
+                    return;
+                }
+                image_data_t decoded;
+                const bool loaded = image_reader_.from_rgb8(j.batch->frame(j.frame), j.batch->height, j.batch->width, decoded)
+                    && image_reader_.reorder_hwc_to_chw(decoded, chw);
+                image_reader_.recycle(decoded);
+                if (!loaded) {
+                    image_reader_.recycle(chw);
+                    header_print("ERROR", "Skipping raw frame that failed to load");
+                    return;
+                }
+                max_slices = j.batch->max_slice_nums;
+            } else if (!this->load_image(j.img->get<std::string>(), true, chw)) {
+                header_print("ERROR", "Skipping image that failed to load");
+                return;
+            }
+            j.layout = this->preprocess_image(chw, j.payload, max_slices);
+            image_reader_.recycle(chw);
+            j.ok = true;
+        };
+        std::vector<std::exception_ptr> errors(n);
+        std::atomic<int> next{0};
+        auto worker = [&] {
+            for (int i = next++; i < n; i = next++) {
+                try {
+                    prep_one(jobs[i]);
+                } catch (...) {
+                    errors[i] = std::current_exception();
+                }
+            }
+        };
+        const int n_threads = std::min(n, (int)std::max(1u, std::thread::hardware_concurrency() / 2));
+        std::vector<std::thread> threads;
+        try {
+            for (int t = 1; t < n_threads; t++) threads.emplace_back(worker);
+        } catch (const std::system_error&) {
+            // fewer threads than asked: the ones running and this one share the frames
+        }
+        worker();
+        for (auto& t : threads) t.join();
+        for (const auto& e : errors) {
+            if (e) std::rethrow_exception(e);
+        }
+        size_t values = image_payload._data__processed.size();
+        for (const auto& j : jobs) values += j.payload._data__processed.size();
+        image_payload._data__processed.reserve(values);
+        std::vector<bool> added;
+        for (auto& j : jobs) {
+            added.push_back(j.ok);
+            if (!j.ok) continue;
+            layouts.push_back(j.layout);
+            image_payload._data__processed.insert(image_payload._data__processed.end(), j.payload._data__processed.begin(), j.payload._data__processed.end());
+            for (auto& v : j.payload.images) image_payload.images.push_back(std::move(v));
+            image_payload.num_images = (unsigned)image_payload.images.size();
+        }
+        return added;
+    };
 
+    bool single_turn_request = false; // a REST request with no assistant (or tool) message: nothing earlier in it was answered
     if (!input.messages.empty()) { // already a formated messages, usually from REST API
+        single_turn_request = !meta_info.continue_final_message;
+        for (const auto& message : input.messages) {
+            const std::string role = message.contains("role") && message["role"].is_string() ? message["role"].get<std::string>() : std::string();
+            if (role != "system" && role != "user") single_turn_request = false;
+        }
         nlohmann::ordered_json messages = nlohmann::ordered_json::array();
         for (auto& message : input.messages) {
             message.erase("audios");
@@ -165,6 +266,11 @@ bool MiniCPM_V_Q80::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& inpu
             // Decode/preprocess up front so an invalid image never gets a
             // placeholder in the template below.
             nlohmann::ordered_json content = nlohmann::ordered_json::array();
+            if (parallel_frame_prep && message["images"].size() > 1) {
+                for (bool ok : prep_parallel(message["images"])) {
+                    if (ok) content.push_back({ {"type", "image"} });
+                }
+            } else
             for (const auto& img : message["images"]) {
                 if (img.is_object() ? add_raw(img) : add_image(img.get<std::string>(), true)) {
                     content.push_back({ {"type", "image"} });
@@ -345,6 +451,10 @@ bool MiniCPM_V_Q80::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& inpu
     }
 
     if (slot_mode) {
+        // FLM_MINICPM_V_SKIP_IMAGE_SNAPSHOT=1: the end snapshot of a request with pictures and no earlier assistant turn could only serve a
+        // later prompt that continues this exact one (an identical prompt is prefilled again anyway): skip it. The flag is read once.
+        static const bool skip_image_snapshot = [] { const char* e = std::getenv("FLM_MINICPM_V_SKIP_IMAGE_SNAPSHOT"); return e && std::atoi(e) != 0; }();
+        this->prefix_cache_.skip_end_once = skip_image_snapshot && single_turn_request && !layouts.empty();
         try {
             flm_prof::scope prof_prefix_insert("app.prefix_insert");
             return this->_prefix_insert(this->prefix_cache_, meta_info, tokens, full_tokens, image_hashes, match_len, "<|im_start|>user",

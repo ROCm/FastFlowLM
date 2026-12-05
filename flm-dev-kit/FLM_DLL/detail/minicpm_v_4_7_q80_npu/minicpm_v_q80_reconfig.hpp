@@ -283,8 +283,57 @@ inline bool get_info(GetInfo& gi) {
     const unsigned long req = (3UL << 30) | ((unsigned long)sizeof gi << 16) | ((unsigned long)'d' << 8) | (0x40 + 7);
     return ::ioctl(fd, req, &gi) == 0;
 }
+/// FLM_MINICPM_V_HWCTX_FIX=1: npu_exclusive() and foreign_sig() read the context list through read_hwctx() (default off: the old count)
+inline bool hwctx_fix() {
+    static const bool on = [] { const char* e = std::getenv("FLM_MINICPM_V_HWCTX_FIX"); return e && std::atoi(e) != 0; }();
+    return on;
+}
+struct HwCtx { uint32_t id, start_col, num_col, pad; int64_t pid; uint64_t submissions, completions, migrations, preemptions, errors; };   // struct amdxdna_drm_query_hwctx
+struct HwCtxList { HwCtx ctx[64]; unsigned n = 0; bool ok = false; };
+/// How many entries of a zeroed 64-entry array the driver filled: the leading entries with a pid (no process has pid 0), accepted only when
+/// that count is what buffer_size says under one of the two conventions (bytes written, or bytes left) and `me` is among them.
+inline bool count_hwctx(const HwCtx* ctx, uint32_t buffer_size, int64_t me, unsigned& n) {
+    constexpr size_t cap = 64 * sizeof(HwCtx);
+    if (buffer_size > cap || buffer_size % sizeof(HwCtx) != 0) return false;
+    unsigned filled = 0;
+    while (filled < 64 && ctx[filled].pid != 0) filled++;
+    const unsigned written = (unsigned)(buffer_size / sizeof(HwCtx));
+    const unsigned left = (unsigned)((cap - buffer_size) / sizeof(HwCtx));
+    if (filled != written && filled != left) return false;
+    bool mine = false;
+    for (unsigned i = 0; i < filled; i++) mine = mine || ctx[i].pid == me;
+    if (!mine) return false;
+    n = filled;
+    return true;
+}
+/// The hw_contexts this process may see (the driver leaves other Linux users' contexts out of the list), checked against the device-wide
+/// count of contexts loaded in the firmware, which does include them: more loaded than listed means another user is on the NPU.
+/// ok = false whenever the reading is not certain.
+inline void read_hwctx(HwCtxList& l) {
+    std::memset(l.ctx, 0, sizeof l.ctx);
+    l.n = 0;
+    l.ok = false;
+    GetInfo gi{5 /* DRM_AMDXDNA_QUERY_HW_CONTEXTS */, (uint32_t)sizeof l.ctx, (uint64_t)(uintptr_t)l.ctx};
+    if (!get_info(gi)) return;
+    unsigned filled = 0;
+    if (!count_hwctx(l.ctx, gi.buffer_size, (int64_t)::getpid(), filled)) return;
+    struct ResourceInfo { uint64_t clk_max, tops_max, task_max, tops_curr, task_curr, curr_clk_max; } ri{};   // struct amdxdna_drm_get_resource_info
+    GetInfo gr{12 /* DRM_AMDXDNA_QUERY_RESOURCE_INFO */, (uint32_t)sizeof ri, (uint64_t)(uintptr_t)&ri};
+    if (!get_info(gr)) return;
+    if (ri.task_curr > filled) return;
+    l.n = filled;
+    l.ok = true;
+}
 inline bool npu_exclusive() {
-    struct HwCtx { uint32_t id, start_col, num_col, pad; int64_t pid; uint64_t submissions, completions, migrations, preemptions, errors; };   // struct amdxdna_drm_query_hwctx
+    if (hwctx_fix()) {
+        HwCtxList l;
+        read_hwctx(l);
+        if (!l.ok) return false;
+        const int64_t me = (int64_t)::getpid();
+        for (unsigned i = 0; i < l.n; i++)
+            if (l.ctx[i].pid != me) return false;
+        return true;
+    }
     HwCtx ctx[64];
     std::memset(ctx, 0, sizeof ctx);
     GetInfo gi{5 /* DRM_AMDXDNA_QUERY_HW_CONTEXTS */, (uint32_t)sizeof ctx, (uint64_t)(uintptr_t)ctx};
@@ -302,9 +351,23 @@ inline bool npu_exclusive() {
 /// design's PDI whenever another process's command ran in between, which wipes that state, and the group then silently computes garbage.
 struct ForeignSig { uint64_t h = 0; bool ok = false; };
 inline ForeignSig foreign_sig() {
-    struct HwCtx { uint32_t id, start_col, num_col, pad; int64_t pid; uint64_t submissions, completions, migrations, preemptions, errors; };   // struct amdxdna_drm_query_hwctx
-    HwCtx ctx[64];
     ForeignSig sig;
+    if (hwctx_fix()) {
+        HwCtxList l;
+        read_hwctx(l);
+        if (!l.ok) return sig;
+        const int64_t me = (int64_t)::getpid();
+        uint64_t h = 1469598103934665603ull;
+        auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+        for (unsigned i = 0; i < l.n; i++) {
+            if (l.ctx[i].pid == me) continue;
+            mix((uint64_t)l.ctx[i].pid); mix(l.ctx[i].id); mix(l.ctx[i].submissions); mix(l.ctx[i].completions);
+        }
+        sig.h = h;
+        sig.ok = true;
+        return sig;
+    }
+    HwCtx ctx[64];
     GetInfo gi{5 /* DRM_AMDXDNA_QUERY_HW_CONTEXTS */, (uint32_t)sizeof ctx, (uint64_t)(uintptr_t)ctx};
     if (!get_info(gi)) return sig;
     const unsigned filled = (sizeof ctx - gi.buffer_size) / sizeof(HwCtx);
@@ -386,6 +449,7 @@ struct Chain {
     template <class Runlist> void add_to(Runlist&) {}
     void release() {}
 };
+inline bool hwctx_fix() { return false; }
 inline bool npu_exclusive() { return false; }
 struct ForeignSig { uint64_t h = 0; bool ok = false; };
 inline ForeignSig foreign_sig() { return {}; }

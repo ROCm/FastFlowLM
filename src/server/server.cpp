@@ -836,6 +836,12 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
     header_print("LOG", "Version: " << req.version());
     header_print("LOG", "Keep-Alive: " << req.keep_alive());
     bool is_json = false;
+    // FLM_MINICPM_V_PARSE_ONCE=1: a JSON chat body is parsed once, here, and its log line is made from that parse (same text)
+    static const bool parse_once = [] { const char* e = std::getenv("FLM_MINICPM_V_PARSE_ONCE"); return e && std::atoi(e) != 0; }();
+    const bool chat_route = parse_once && classify_chat_ && std::string(req.method_string()) == "POST" &&
+        flm::http_guard::route_path(std::string_view(req.target().data(), req.target().size())) == "/v1/chat/completions";
+    bool chat_parsed = false;
+    std::exception_ptr chat_parse_error;
     const auto prof_log_start = flm_prof::now();
     try {
         if (!req.body().empty()) {
@@ -848,6 +854,16 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
                 if (log_content) {
                     // cut long strings (image / audio data) as they are read: never logged, nor copied, whole
                     brief_print_message_request(json_log::parse(req.body()));
+                } else if (chat_route) {
+                    chat_parsed = true;
+                    try {
+                        session->chat_request.body = json::parse(req.body());
+                    } catch (...) {
+                        chat_parse_error = std::current_exception();
+                        throw;
+                    }
+                    header_print("LOG", "Body (" << req.body().size() << " bytes; FLM_LOG_CONTENT=1 shows the text): "
+                                            << json_log::summary_of(session->chat_request.body));
                 } else {
                     header_print("LOG", "Body (" << req.body().size() << " bytes; FLM_LOG_CONTENT=1 shows the text): "
                                             << json_log::summary(req.body()));
@@ -880,8 +896,7 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
     const auto route_proto = flm::error_model::protocol_for_path(path);
     const bool needs_npu = requires_npu_access(std::string(req.method_string()), path);
     const bool is_chat = key == "POST /v1/chat/completions" && classify_chat_;
-    std::exception_ptr chat_parse_error;
-    if (is_chat && !req.body().empty()) {
+    if (is_chat && !req.body().empty() && !chat_parsed) {
         flm_prof::scope prof_parse("srv.json_parse");
         try {
             session->chat_request.body = json::parse(req.body());
