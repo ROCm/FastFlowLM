@@ -27,7 +27,8 @@
 //                hb, then the down rows of the half, see below
 //   OP_TOPK      (core (0, 4)) [1] channels nc: 2 units of their y units (nc x 96 floats, 16 router logits at the
 //                start of each); the hub routes (softmax top 8) and dispatches the experts; the ids (int32) and
-//                weights come back as one y unit
+//                weights come back as one y unit. [1] 0: a command poll of the hub's persistent decode: the header
+//                unit's first 4608 bytes go to tk as they are, no y
 //   op >= OP_GLUE the partner glue core runs the task (kernel/glue.hpp) on this core's ring and y buffers: the ring
 //                and y indices go to rl, GL_GO starts it, GL_DONE gives the core back
 
@@ -321,6 +322,15 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
                 y[i % 96] = aie::reduce_add(aie::add(c0.to_vector<float>(), c1.to_vector<float>()));
                 if (i % 96 == 95 || i == a1 - 1) y_put();
             }
+        } else if (op == OP_TOPK && a1 == 0) {
+            _up_lock_acquire(TK_PROD);
+            mem_barrier();
+            for (int i = 0; i < 4608; i += 64) aie::store_v((uint8*)tk + i, aie::load_v<64>(cur + i));
+            mem_barrier();
+            give();
+            _up_lock_release(TK_CONS);
+            _up_lock_acquire(TK_DONE);
+            _up_lock_release(TK_PROD);
         } else if (op == OP_TOPK) {
             // 2 units of the router's y units after the header: channel c's 16 logits at byte 384 c
             float* logits = gu;

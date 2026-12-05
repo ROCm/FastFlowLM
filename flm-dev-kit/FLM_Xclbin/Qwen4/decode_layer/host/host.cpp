@@ -696,9 +696,12 @@ static int cmd_probe(int K, int gap_us, int R) {
     seq->npu_dma_memcpy_nd(1, 0, MM2S, IT0, npu_bd_id(5), it_channel_1, {0, 0, 0, 0}, {1, 1, 1, (uint32_t)(3 * UNIT)}, {0, 0, 0, 1}, -1, 0, false, normal_cache, 15, false);
     seq->npu_dma_memcpy_nd(4, 1, S2MM, IT0, npu_bd_id(6), it_channel_1, {0, 0, 0, 0}, {1, 1, 1, (uint32_t)Y_UNIT}, {0, 0, 0, 1}, -1, 0, false, normal_cache, 15, false);
     seq->npu_dma_memcpy_nd(1, 0, MM2S, IT0, npu_bd_id(4), it_channel_0, {0, 0, 0, (uint32_t)(3 * UNIT)}, {1, 1, 1, (uint32_t)UNIT}, {0, 0, 0, 1}, -1, 0, false, normal_cache, 15, false);
-    seq->npu_dma_memcpy_nd(4, 1, S2MM, IT0, npu_bd_id(2), it_channel_0, {0, 0, 0, (uint32_t)Y_UNIT}, {1, 1, 1, (uint32_t)Y_UNIT}, {0, 0, 0, 1});
+    const bool tok = getenv("TOK") && atoi(getenv("TOK"));   // TOK=1: the hub queues the end's y with the token
+    if (tok) seq->npu_dma_memcpy_nd(4, 1, S2MM, IT0, npu_bd_id(2), it_channel_0, {0, 0, 0, (uint32_t)Y_UNIT}, {1, 1, 1, (uint32_t)Y_UNIT}, {0, 0, 0, 1}, -1, 0, false, normal_cache, 15, false);
+    else seq->npu_dma_memcpy_nd(4, 1, S2MM, IT0, npu_bd_id(2), it_channel_0, {0, 0, 0, (uint32_t)Y_UNIT}, {1, 1, 1, (uint32_t)Y_UNIT}, {0, 0, 0, 1});
     seq->npu_maskwrite(HUB, 0x32038, 1, 1);
     seq->rtp_write(HUB, HUB_ARGS + 16, 0u);
+    seq->rtp_write(HUB, HUB_ARGS + 32, tok ? 1u : 0u);
     seq->rtp_write(HUB, HUB_ARGS + 24, (uint32_t)R);
     seq->rtp_write(HUB, HUB_ARGS + 28, getenv("XBD") ? (uint32_t)atoi(getenv("XBD")) : 0u);   // dummy BD writes per poll
     seq->rtp_write(HUB, HUB_ARGS + 60, 2u);
@@ -754,8 +757,411 @@ static int cmd_probe(int K, int gap_us, int R) {
     return ok ? 0 : 1;
 }
 
+// Persistent decode (hub args[15] = 4) against the per-run sequences: one run executes phases the host writes as
+// command blocks (kernel/hub.cc persist), each a list of BD entries the hub programs and pushes; the host sees a phase
+// end by sentinels in its y. The BOs' device addresses come from capture runs (hub args[15] = 3), and the persist run
+// binds none of the weight BOs. Checks a dense Q8 round, the router and the experts (routed by the hub) bit for bit
+// against the regular runs, times both, then the run's three ends (K_END with the token, K_END_SINK, the watchdog).
+//   run.exe persist [iters] [idle_polls]
+namespace pst {
+constexpr uint32_t E_S2MM = 1u << 4, E_TOKEN = 1u << 9, E_EXPERT = 1u << 10, E_ROUTE = 1u << 11, K_END = 1, K_END_SINK = 2;
+constexpr int CMD_SEQ = 4, CMD_N = 5, CMD_KIND = 6, CMD_E = 8, CMD_SEQ_END = 1151, MAX_E = 160;
+constexpr uint32_t SENT = 0xFFFFFFFFu;
+// io: the command block, the sink header, a dense header, router / top-k / expert headers, then y
+constexpr size_t CMD = 0, SINK_HDR = UNIT, D_HDR = 2 * UNIT, R_HDR = 3 * UNIT, T_HDR = 5 * UNIT, E_HDR = 6 * UNIT, RY = 7 * UNIT,
+                 TY = 9 * UNIT, EY = TY + Y_UNIT * 4, YD = EY + (size_t)16 * 16 * Y_UNIT * 4, SINK_Y = YD + (size_t)16 * 8 * Y_UNIT * 4,
+                 CAP_Y = SINK_Y + Y_UNIT * 4, IO = CAP_Y + Y_UNIT * 4;
+
+struct entry { uint32_t ctl, words; uint64_t addr; };
+struct phase { std::vector<entry> e; std::vector<size_t> sent; uint32_t kind = 0; };
+
+static void flush(const void* p, size_t n) {
+    for (size_t i = 0; i < n + 64; i += 64) _mm_clflush((const char*)p + i);
+    _mm_mfence();
+}
+static uint32_t ctl(int col, int ch, uint32_t bd, uint32_t flags = 0) { return (uint32_t)col | (uint32_t)ch << 3 | bd << 5 | flags; }
+}  // namespace pst
+
+static int persist_test(int iters, int idle) {
+    using namespace pst;
+    using clk = std::chrono::steady_clock;
+    auto us_of = [](clk::duration d) { return std::chrono::duration<double, std::micro>(d).count(); };
+    auto chn = [](int r) { return r ? it_channel_1 : it_channel_0; };
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    // PST_STAGE: stop after 1 the capture, 2 the regular runs, 3 the first persist phase
+    const int stage = getenv("PST_STAGE") ? atoi(getenv("PST_STAGE")) : 9;
+    xrt::device dev(0);
+    npu_xclbin_manager mgr(npu_device::device_npu2, &dev, false);
+    npu_app_manager* am = mgr.register_xclbin("build/xclbins/decode.xclbin");
+    npu_app a_dense = am->create_app(), a_moe = am->create_app(), a_cap = am->create_app(), a_pst = am->create_app();
+    // a dense Q8 round: 16 channels of G groups (nb units over nc column blocks)
+    constexpr int G = 2, nc = 8, nb = 4;
+    const size_t w_ch = (size_t)G * nc * nb * UNIT;
+    buffer<uint8_t> io = a_dense.create_bo_buffer<uint8_t>(IO);
+    buffer<uint8_t> wd = a_dense.create_bo_buffer<uint8_t>(16 * w_ch);
+    buffer<uint8_t> rw = a_dense.create_bo_buffer<uint8_t>((size_t)16 * 16 * UNIT);
+    buffer<uint8_t> gu = a_dense.create_bo_buffer<uint8_t>((size_t)NE * 2 * GU_HALF);
+    buffer<uint8_t> dn = a_dense.create_bo_buffer<uint8_t>((size_t)NE * 2 * DN_HALF);
+    buffer<uint8_t> dummy = a_dense.create_bo_buffer<uint8_t>(4096);
+    fill_q8(wd.data(), 16 * w_ch / UNIT);
+    fill_q4k(gu.data(), (size_t)NE * 2 * GU_HALF / UNIT);
+    fill_q4k(dn.data(), (size_t)NE * 2 * DN_HALF / UNIT);
+    memset(rw.data(), 0, rw.size());
+    for (int e = 0; e < NE; e++)
+        for (int k = 0; k < D; k++) ((uint16_t*)(rw.data() + (size_t)e * UNIT))[k] = f2bf((float)(0.02 * nrand()));
+    memset(io.data(), 0, IO);
+    uint8_t* b = io.data();
+    ((int*)(b + CMD))[0] = OP_TOPK;   // [1] 0: the poll
+    ((int*)(b + SINK_HDR))[0] = 1;    // OP_SINK of 0 units
+    {
+        int* h = (int*)(b + D_HDR);
+        h[0] = 8; h[1] = G; h[2] = nc; h[3] = nb;
+        for (int i = 0; i < nc * 256; i++) ((uint16_t*)(b + D_HDR + X_OFF))[i] = f2bf((float)nrand());
+        h = (int*)(b + R_HDR);
+        h[0] = OP_DOT; h[1] = 16; h[2] = D; h[3] = 1;
+        for (int i = 0; i < D; i++) {
+            const float v = (float)nrand();
+            const uint16_t hi = f2bf(v), lo = f2bf(v - bf2f(hi));
+            ((uint16_t*)(b + R_HDR + X_OFF))[i] = hi;
+            ((uint16_t*)(b + R_HDR + X_OFF + 2 * D))[i] = lo;
+            ((uint16_t*)(b + E_HDR + X_OFF))[i] = hi;
+        }
+        ((int*)(b + T_HDR))[0] = OP_TOPK; ((int*)(b + T_HDR))[1] = 16;
+        ((int*)(b + E_HDR))[0] = OP_EXPERT;
+    }
+    for (auto* p : {&io, &wd, &rw, &gu, &dn}) p->sync_to_device();
+
+    // regular runs: the dense round (io, wd); router + top-k + experts (io, rw, gu, dn) as the engine's moe_app
+    {
+        npu_sequence* seq = a_dense.seq();
+        seq->clear_cmds();
+        for (int c = 0; c < 16; c++) {
+            const int col = c % 8, r = c / 8;
+            seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(8 + r), chn(r), {0, 0, 0, (uint32_t)((YD + c * G * Y_UNIT * 4) / 4)}, {1, 1, 1, (uint32_t)(G * Y_UNIT)}, {0, 0, 0, 1});
+            seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(2 * r), chn(r), {0, 0, 0, (uint32_t)D_HDR}, {1, 1, 1, (uint32_t)UNIT}, {0, 0, 0, 1});
+            seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(2 * r + 1), chn(r), {0, 0, 0, (uint32_t)(c * w_ch)}, {1, 1, 1, (uint32_t)w_ch}, {0, 0, 0, 1});
+        }
+        for (int c = 0; c < 16; c++) seq->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
+        seq->cmds2seq();
+    }
+    {
+        npu_sequence* seq = a_moe.seq();
+        seq->clear_cmds();
+        for (int col = 0; col < 8; col++)
+            for (int bd = 12; bd < 16; bd++)
+                seq->npu_dma_memcpy_nd(1, col == 0 && bd == 12 ? 2 : col == 0 && bd == 14 ? 3 : 0, MM2S, IT[col], npu_bd_id(bd), chn(bd & 1), {0, 0, 0, 0}, {1, 1, 1, (uint32_t)UNIT}, {0, 0, 0, 1}, -1, 0, false, normal_cache, 15, false);
+        seq->npu_maskwrite(HUB, 0x32038, 1, 1);
+        seq->rtp_write(HUB, HUB_ARGS + 4 * 4, 0);
+        seq->rtp_write(HUB, HUB_ARGS + 4 * 15, 1);
+        seq->rtp_write(HUB, HUB_START_LOCK, 1);
+        for (int c = 0; c < 16; c++) {
+            const int col = c % 8, r = c / 8;
+            seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(8 + r), chn(r), {0, 0, 0, (uint32_t)((RY + c * Y_UNIT * 4) / 4)}, {1, 1, 1, (uint32_t)Y_UNIT}, {0, 0, 0, 1});
+            seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(2 * r), chn(r), {0, 0, 0, (uint32_t)R_HDR}, {1, 1, 1, (uint32_t)(2 * UNIT)}, {0, 0, 0, 1});
+            seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(2 * r + 1), chn(r), {0, 0, 0, (uint32_t)(c * 16 * UNIT)}, {1, 1, 1, (uint32_t)(16 * UNIT)}, {0, 0, 0, 1});
+        }
+        for (int c = 0; c < 16; c++) seq->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
+        seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[0], npu_bd_id(10), it_channel_1, {0, 0, 0, (uint32_t)(TY / 4)}, {1, 1, 1, (uint32_t)Y_UNIT}, {0, 0, 0, 1});
+        seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[0], npu_bd_id(6), it_channel_1, {0, 0, 0, (uint32_t)T_HDR}, {1, 1, 1, (uint32_t)UNIT}, {0, 0, 0, 1});
+        seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[0], npu_bd_id(7), it_channel_1, {0, 0, 0, (uint32_t)RY}, {1, 1, 1, (uint32_t)(2 * UNIT)}, {0, 0, 0, 1});
+        for (int c = 0; c < 16; c++) {
+            const int col = c % 8, r = c / 8;
+            seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(8 + r), chn(r), {0, 0, 0, (uint32_t)((EY + (size_t)c * 16 * Y_UNIT * 4) / 4)}, {1, 1, 1, (uint32_t)(16 * Y_UNIT)}, {0, 0, 0, 1});
+            seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(4 + r), chn(r), {0, 0, 0, (uint32_t)E_HDR}, {1, 1, 1, (uint32_t)UNIT}, {0, 0, 0, 1});
+        }
+        seq->npu_dma_wait(IT[0], S2MM, it_channel_1);
+        for (int c = 0; c < 16; c++) seq->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
+        seq->cmds2seq();
+    }
+    // capture: shim 0 BDs 12-15 on run arguments 0-3; the top-k's y unit carries their address words to CAP_Y
+    {
+        npu_sequence* seq = a_cap.seq();
+        seq->clear_cmds();
+        for (int k = 0; k < 4; k++)
+            seq->npu_dma_memcpy_nd(1, k, MM2S, IT0, npu_bd_id(12 + k), chn(k & 1), {0, 0, 0, 0}, {1, 1, 1, (uint32_t)UNIT}, {0, 0, 0, 1}, -1, 0, false, normal_cache, 15, false);
+        seq->npu_maskwrite(HUB, 0x32038, 1, 1);
+        seq->rtp_write(HUB, HUB_ARGS + 4 * 4, 0);
+        seq->rtp_write(HUB, HUB_ARGS + 4 * 15, 3);
+        seq->rtp_write(HUB, HUB_START_LOCK, 1);
+        seq->npu_dma_memcpy_nd(4, 0, S2MM, IT0, npu_bd_id(11), it_channel_1, {0, 0, 0, (uint32_t)(CAP_Y / 4)}, {1, 1, 1, (uint32_t)Y_UNIT}, {0, 0, 0, 1});
+        seq->npu_dma_memcpy_nd(1, 0, MM2S, IT0, npu_bd_id(2), it_channel_1, {0, 0, 0, (uint32_t)T_HDR}, {1, 1, 1, (uint32_t)UNIT}, {0, 0, 0, 1});
+        seq->npu_dma_memcpy_nd(1, 0, MM2S, IT0, npu_bd_id(3), it_channel_1, {0, 0, 0, (uint32_t)RY}, {1, 1, 1, (uint32_t)(2 * UNIT)}, {0, 0, 0, 1});
+        seq->npu_dma_wait(IT0, S2MM, it_channel_1);
+        seq->cmds2seq();
+    }
+    // persist: placeholders for every BD the hub programs, the poll / sink / end BDs of column 0; waits for the token
+    {
+        npu_sequence* seq = a_pst.seq();
+        seq->clear_cmds();
+        for (int col = 0; col < 8; col++) {
+            for (int bd : {0, 1, 2, 3, 4, 5, 12, 13, 14, 15})
+                seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(bd), chn(bd < 4 ? bd >= 2 : bd & 1), {0, 0, 0, 0}, {1, 1, 1, (uint32_t)UNIT}, {0, 0, 0, 1}, -1, 0, false, normal_cache, 15, false);
+            for (int r = 0; r < 2; r++)
+                seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(8 + r), chn(r), {0, 0, 0, 0}, {1, 1, 1, (uint32_t)Y_UNIT}, {0, 0, 0, 1}, -1, 0, false, normal_cache, 15, false);
+        }
+        seq->npu_dma_memcpy_nd(1, 0, MM2S, IT0, npu_bd_id(6), it_channel_1, {0, 0, 0, (uint32_t)CMD}, {1, 1, 1, (uint32_t)UNIT}, {0, 0, 0, 1}, -1, 0, false, normal_cache, 15, false);
+        seq->npu_dma_memcpy_nd(1, 0, MM2S, IT0, npu_bd_id(7), it_channel_0, {0, 0, 0, (uint32_t)SINK_HDR}, {1, 1, 1, (uint32_t)UNIT}, {0, 0, 0, 1}, -1, 0, false, normal_cache, 15, false);
+        seq->npu_dma_memcpy_nd(4, 0, S2MM, IT0, npu_bd_id(10), it_channel_0, {0, 0, 0, (uint32_t)(SINK_Y / 4)}, {1, 1, 1, (uint32_t)Y_UNIT}, {0, 0, 0, 1}, -1, 0, false, normal_cache, 15, false);
+        seq->npu_dma_memcpy_nd(4, 0, S2MM, IT0, npu_bd_id(11), it_channel_1, {0, 0, 0, 0}, {1, 1, 1, (uint32_t)Y_UNIT}, {0, 0, 0, 1}, -1, 0, false, normal_cache, 15, false);
+        seq->npu_maskwrite(HUB, 0x32038, 1, 1);
+        seq->rtp_write(HUB, HUB_ARGS + 4 * 4, 0);
+        seq->rtp_write(HUB, HUB_ARGS + 4 * 6, (uint32_t)idle);
+        seq->rtp_write(HUB, HUB_ARGS + 4 * 15, 4);
+        seq->rtp_write(HUB, HUB_START_LOCK, 1);
+        seq->npu_dma_wait(IT0, S2MM, it_channel_0);
+        seq->cmds2seq();
+    }
+
+    // 1. addresses
+    auto capture = [&](buffer<uint8_t>& x, buffer<uint8_t>& y, buffer<uint8_t>& z, uint64_t* a) {
+        xrt::run run = a_cap.create_run(io, x, y, z);
+        run.start();
+        if (wait_run(run, 5000) != ERT_CMD_STATE_COMPLETED) return false;
+        io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, Y_UNIT * 4, CAP_Y);
+        const uint32_t* w = (const uint32_t*)(b + CAP_Y);
+        for (int k = 0; k < 4; k++) a[k] = (uint64_t)w[2 * k + 1] << 32 | w[2 * k];
+        return true;
+    };
+    uint64_t A[4], B[4];
+    if (!capture(wd, gu, dn, A) || !capture(rw, rw, rw, B)) return 2;
+    const uint64_t a_io = A[0], a_wd = A[1], a_gu = A[2], a_dn = A[3], a_rw = B[1];
+    std::printf("captured (word 2 as is): io %llx wd %llx gu %llx dn %llx rw %llx\n", (unsigned long long)a_io, (unsigned long long)a_wd,
+                (unsigned long long)a_gu, (unsigned long long)a_dn, (unsigned long long)a_rw);
+    std::printf("bo().address():          io %llx wd %llx gu %llx dn %llx rw %llx\n", (unsigned long long)io.bo().address(),
+                (unsigned long long)wd.bo().address(), (unsigned long long)gu.bo().address(), (unsigned long long)dn.bo().address(),
+                (unsigned long long)rw.bo().address());
+    if (B[0] != a_io) { std::printf("io address differs between captures\n"); return 1; }
+    if (stage == 1) return 0;
+
+    // 2. the reference: regular runs
+    auto clear_y = [&]() {
+        for (size_t i = RY; i < CAP_Y; i += 4) *(uint32_t*)(b + i) = 0x7FC00000u;
+        io.bo().sync(XCL_BO_SYNC_BO_TO_DEVICE, CAP_Y - RY, RY);
+    };
+    clear_y();
+    a_dense(io, wd);
+    {
+        xrt::run run = a_moe.create_run(io, rw, gu, dn);
+        run.start();
+        if (wait_run(run, 5000) != ERT_CMD_STATE_COMPLETED) return 2;
+    }
+    io.sync_from_device();
+    std::vector<uint8_t> ref(b, b + IO);
+    std::printf("regular runs done: top-k ids %d %d %d .. \n", ((int*)(b + TY))[0], ((int*)(b + TY))[1], ((int*)(b + TY))[2]);
+    if (stage == 2) return 0;
+    // the compared words: dense nb 16 of each y unit; router 16 per channel; top-k 16; experts 64 per y unit
+    auto compare = [&](const char* what, bool moe = true) {
+        int bad = 0;
+        auto cmp = [&](size_t off, int n, const char* part) {
+            if (memcmp(b + off, ref.data() + off, 4 * n)) {
+                if (bad++ < 4) std::printf("  %s: %s differs at +%zu (%08x vs %08x)\n", what, part, off, *(uint32_t*)(b + off), *(uint32_t*)(ref.data() + off));
+            }
+        };
+        for (int u = 0; u < 16 * G; u++) cmp(YD + u * Y_UNIT * 4, 16 * nb, "dense");
+        if (!moe) return bad;
+        for (int c = 0; c < 16; c++) cmp(RY + c * Y_UNIT * 4, 16, "router");
+        cmp(TY, 16, "top-k");
+        for (int u = 0; u < 16 * 16; u++) cmp(EY + u * Y_UNIT * 4, 64, "experts");
+        return bad;
+    };
+
+    // 3. the phases
+    auto at = [](uint64_t base, uint64_t off) { return base + off; };
+    phase dense, router, experts;
+    for (int c = 0; c < 16; c++) {
+        const int col = c % 8, r = c / 8;
+        dense.e.push_back({ctl(col, r, 8 + r, E_S2MM), (uint32_t)(G * Y_UNIT), at(a_io, YD + c * G * Y_UNIT * 4)});
+        dense.e.push_back({ctl(col, r, 2 * r), UNIT / 4, at(a_io, D_HDR)});
+        dense.e.push_back({ctl(col, r, 2 * r + 1), (uint32_t)(w_ch / 4), at(a_wd, c * w_ch)});
+        dense.sent.push_back(YD + ((size_t)c * G + G - 1) * Y_UNIT * 4 + 95 * 4);
+        router.e.push_back({ctl(col, r, 8 + r, E_S2MM), Y_UNIT, at(a_io, RY + c * Y_UNIT * 4)});
+        router.e.push_back({ctl(col, r, 2 * r), 2 * UNIT / 4, at(a_io, R_HDR)});
+        router.e.push_back({ctl(col, r, 2 * r + 1), 16 * UNIT / 4, at(a_rw, (size_t)c * 16 * UNIT)});
+        router.sent.push_back(RY + c * Y_UNIT * 4 + 95 * 4);
+    }
+    experts.e.push_back({ctl(0, 1, 11, E_S2MM), Y_UNIT, at(a_io, TY)});
+    experts.e.push_back({ctl(0, 1, 2), UNIT / 4, at(a_io, T_HDR)});
+    experts.e.push_back({ctl(0, 1, 3), 2 * UNIT / 4, at(a_io, RY)});
+    experts.sent.push_back(TY + 95 * 4);
+    for (int c = 0; c < 16; c++) {
+        const int col = c % 8, r = c / 8;
+        experts.e.push_back({ctl(col, r, 8 + r, E_S2MM), 16 * Y_UNIT, at(a_io, EY + (size_t)c * 16 * Y_UNIT * 4)});
+        experts.e.push_back({ctl(col, r, 4 + r), UNIT / 4, at(a_io, E_HDR)});
+        experts.sent.push_back(EY + ((size_t)c * 16 + 15) * Y_UNIT * 4 + 95 * 4);
+    }
+    experts.e.push_back({E_ROUTE, 0, 0});
+    for (int c = 0; c < 16; c++) {
+        const int col = c % 8, r = c / 8;
+        experts.e.push_back({ctl(col, r, 12 + r, E_EXPERT), (uint32_t)(GU_HALF / 4), at(a_gu, r * GU_HALF)});
+        experts.e.push_back({ctl(col, r, 14 + r, E_EXPERT), (uint32_t)(DN_HALF / 4), at(a_dn, r * DN_HALF)});
+    }
+
+    uint32_t seq_no = 0;
+    volatile uint32_t* cw = (volatile uint32_t*)(b + CMD);
+    auto issue = [&](const phase& p) {
+        for (size_t s : p.sent) { *(volatile uint32_t*)(b + s) = SENT; _mm_clflush(b + s); }
+        uint32_t* e = (uint32_t*)(b + CMD) + CMD_E;
+        for (size_t i = 0; i < p.e.size(); i++) {
+            const uint64_t a = p.e[i].addr;
+            // word 2 of the BD: the captured high bits above the address's 16
+            const uint32_t hi = ((uint32_t)(a_io >> 32) & 0xFFFF0000u) | ((uint32_t)(a >> 32) & 0xFFFFu);
+            e[4 * i] = p.e[i].ctl; e[4 * i + 1] = p.e[i].words; e[4 * i + 2] = (uint32_t)a; e[4 * i + 3] = hi;
+        }
+        cw[CMD_N] = (uint32_t)p.e.size();
+        cw[CMD_KIND] = p.kind;
+        flush(b + CMD, 4 * (CMD_E + 4 * p.e.size()));
+        ++seq_no;
+        cw[CMD_SEQ] = seq_no;
+        cw[CMD_SEQ_END] = seq_no;
+        _mm_clflush(b + CMD + 4 * CMD_SEQ);
+        _mm_clflush(b + CMD + 4 * CMD_SEQ_END);
+        _mm_mfence();
+    };
+    auto done = [&](const phase& p, int ms) {
+        const auto t0 = clk::now();
+        for (size_t s : p.sent) {
+            volatile uint32_t* w = (volatile uint32_t*)(b + s);
+            for (;;) {
+                _mm_clflush((const void*)w);
+                _mm_mfence();
+                if (*w != SENT) break;
+                if (us_of(clk::now() - t0) > ms * 1000.0) {
+                    std::printf("phase %u timeout; sentinels:", seq_no);
+                    for (size_t q : p.sent) { _mm_clflush(b + q); _mm_mfence(); std::printf(" %d", *(volatile uint32_t*)(b + q) != SENT); }
+                    std::printf("\n");
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+    auto start = [&](xrt::run& run) {
+        cw[CMD_SEQ] = cw[CMD_SEQ_END] = 0;
+        flush(b + CMD, UNIT);
+        seq_no = 0;
+        run.start();
+    };
+    if ((dense.e.size() > MAX_E) || experts.e.size() > MAX_E) return 3;
+
+    clear_y();
+    flush(b, IO);
+    xrt::run run = a_pst.create_run(io, dummy);
+    start(run);
+    int bad = 0;
+    std::vector<double> t_d, t_r, t_e;
+    // a phase that does not end: the run is stalled; hold its context past the driver's timeout (wait_run)
+    auto fail = [&](xrt::run& r) {
+        // what reached DDR: the top-k ids, then per channel the expert y units written (of 16) and the last's word 95
+        flush(b + RY, CAP_Y - RY);
+        std::printf("top-k ids:");
+        for (int k = 0; k < 8; k++) std::printf(" %d", ((int*)(b + TY))[k]);
+        std::printf("\nexpert units:");
+        for (int c = 0; c < 16; c++) {
+            int n = 0;
+            for (int u = 0; u < 16; u++) n += *(uint32_t*)(b + EY + ((size_t)c * 16 + u) * Y_UNIT * 4) != 0x7FC00000u;
+            std::printf(" %d", n);
+        }
+        std::printf("\n");
+        phase end;
+        end.kind = K_END_SINK;
+        issue(end);
+        std::printf("end sink: %s\n", wait_run(r, 3000) == ERT_CMD_STATE_COMPLETED ? "run ended" : "run still stalled");
+        return 2;
+    };
+    for (int it = 0; it < iters; it++) {
+        auto t0 = clk::now();
+        issue(dense);
+        if (!done(dense, 300)) return fail(run);
+        t_d.push_back(us_of(clk::now() - t0));
+        if (it == 0) std::printf("dense phase ok (%.1f us)\n", t_d[0]);
+        if (stage == 3) {
+            phase end;
+            end.kind = K_END_SINK;
+            issue(end);
+            if (wait_run(run, 2000) != ERT_CMD_STATE_COMPLETED) return 2;
+            flush(b + RY, CAP_Y - RY);
+            const int bd = compare("dense", false);
+            std::printf("stage 3: dense %s\n", bd ? "differs" : "bit-exact");
+            return bd ? 1 : 0;
+        }
+        t0 = clk::now();
+        issue(router);
+        if (!done(router, 300)) return fail(run);
+        t_r.push_back(us_of(clk::now() - t0));
+        if (it == 0) std::printf("router phase ok (%.1f us)\n", t_r[0]);
+        if (stage == 4) {
+            phase end;
+            end.kind = K_END_SINK;
+            issue(end);
+            if (wait_run(run, 2000) != ERT_CMD_STATE_COMPLETED) return 2;
+            flush(b + RY, CAP_Y - RY);
+            int bd = 0;
+            for (int c = 0; c < 16; c++) bd += memcmp(b + RY + c * Y_UNIT * 4, ref.data() + RY + c * Y_UNIT * 4, 64) != 0;
+            std::printf("stage 4: router %s\n", bd ? "differs" : "bit-exact");
+            return bd ? 1 : 0;
+        }
+        t0 = clk::now();
+        issue(experts);
+        if (!done(experts, 300)) return fail(run);
+        t_e.push_back(us_of(clk::now() - t0));
+        flush(b + RY, CAP_Y - RY);
+        bad += compare("persist");
+        clear_y();   // stale y of this iteration must not pass the next one's compare
+    }
+    // the end: K_END_SINK once the last phase's sentinels are in. (K_END, the token on one channel's y, is not an end:
+    // the run completes with that channel and the other columns' transfers in flight never finish.)
+    bool ok = true;
+    {
+        phase end;
+        end.kind = K_END_SINK;
+        issue(end);
+        if (wait_run(run, 2000) != ERT_CMD_STATE_COMPLETED) return 2;
+    }
+    // regular runs, the same phases timed (state spin, as the engine's exec)
+    auto timed = [&](std::function<xrt::run()> mk, std::vector<double>& v) {
+        xrt::run r = mk();
+        for (int it = 0; it < iters; it++) {
+            const auto t0 = clk::now();
+            r.start();
+            while (r.state() != ERT_CMD_STATE_COMPLETED) {}
+            v.push_back(us_of(clk::now() - t0));
+        }
+    };
+    std::vector<double> r_d, r_m;
+    timed([&] { return a_dense.create_run(io, wd); }, r_d);
+    timed([&] { return a_moe.create_run(io, rw, gu, dn); }, r_m);
+    auto p50 = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v.empty() ? 0.0 : v[v.size() / 2]; };
+    std::printf("persist p50: dense %.1f us, router %.1f us, experts %.1f us (router + experts %.1f)\n", p50(t_d), p50(t_r), p50(t_e), p50(t_r) + p50(t_e));
+    std::printf("per run p50: dense %.1f us, moe %.1f us\n", p50(r_d), p50(r_m));
+
+    // K_END_SINK on a new run (the sequence number starts over), then the watchdog on another
+    {
+        xrt::run r2 = a_pst.create_run(io, dummy);
+        start(r2);
+        issue(router);
+        ok &= done(router, 300);
+        phase end;
+        end.kind = K_END_SINK;
+        issue(end);
+        const auto t0 = clk::now();
+        if (wait_run(r2, 2000) != ERT_CMD_STATE_COMPLETED) return 2;
+        std::printf("K_END_SINK: run ended %.1f us after the command\n", us_of(clk::now() - t0));
+    }
+    {
+        xrt::run r3 = a_pst.create_run(io, dummy);
+        const auto t0 = clk::now();
+        start(r3);
+        if (wait_run(r3, 5000) != ERT_CMD_STATE_COMPLETED) return 2;
+        std::printf("watchdog (%d idle polls): run ended after %.1f ms\n", idle, us_of(clk::now() - t0) / 1e3);
+    }
+    ok &= bad == 0;
+    std::printf("persist %d iters: %d mismatches: %s\n", iters, bad, ok ? "PASSED" : "FAILED");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "sink";
+    if (mode == "persist") return persist_test(argc > 2 ? std::atoi(argv[2]) : 20, argc > 3 ? std::atoi(argv[3]) : 60000);
     if (mode == "cmd") return cmd_probe(argc > 2 ? std::atoi(argv[2]) : 100, argc > 3 ? std::atoi(argv[3]) : 200, argc > 4 ? std::atoi(argv[4]) : 100000);
     if (mode == "moe") return moe_test(argc > 2 ? std::atoi(argv[2]) : 20);
     if (mode == "route") return route(argc > 2 ? std::atoi(argv[2]) : 100, argc > 3 ? std::atoi(argv[3]) : 10, argc > 4 ? std::atoi(argv[4]) : 0, argc > 5 ? std::atoi(argv[5]) : 1);

@@ -9,7 +9,9 @@
 ///       buffers: Q8_0 half blocks (16 rows x 256 columns) for every dense matrix, Q4_K blocks for the routed experts
 ///       (reached by the hub at absolute addresses), bf16 rows for the router. The MoE run is the shared expert's
 ///       gate | up + router + top-8 + experts + the shared expert's down projection; an mHC mixer is one run (down,
-///       then up); the host does the rest (norms, gates, attention, the delta rule, the combines). XRT only.
+///       then up); the host does the rest (norms, gates, attention, the delta rule, the combines).
+///       Q4M_DECODE_PERSIST=1: one resident run per token instead; each product is one to four phases the hub reads
+///       from a command block in DDR (kernel/hub.cc persist).
 #pragma once
 #include <memory>
 #include <string>
@@ -36,6 +38,8 @@ public:
     void out_proj(int il, const float* o, float* out) override;
     void moe(int il, const float* x, float* out) override;
     void lm_head(const float* head, float* logits) override;
+    /// \brief Q4M_DECODE_PERSIST: end the token's resident run (lm_head ends it too)
+    void idle() override;
 
     /// \brief bytes of weights in device buffers
     size_t weight_bytes() const;

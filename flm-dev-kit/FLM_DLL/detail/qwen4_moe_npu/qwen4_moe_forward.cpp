@@ -1576,6 +1576,7 @@ void model::forward(const int* ids, int T, float* head, const inputs& in) {
     auto tr = [&](const char* what, int il, const float* v, int n) { trace(what, il, v, n, T); };
     mv_backend* const be = T == 1 ? be_ : nullptr;
     mm_backend* const mm = T > 1 ? mm_ : nullptr;
+    if (be_ && T > 1) be_->idle();
     if (mm) mm->begin();
     for (int il = 0; il < NL; il++) {
         const layer_weights& L = w.layer[il];

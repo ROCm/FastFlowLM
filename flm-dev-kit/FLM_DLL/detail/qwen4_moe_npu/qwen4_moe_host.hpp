@@ -215,6 +215,8 @@ public:
     virtual void moe(int il, const float* x, float* out) = 0;
     /// \brief logits[VOCAB] = lm_head . head[D]
     virtual void lm_head(const float* head, float* logits) = 0;
+    /// \brief end any device work kept between calls (another user of the device follows)
+    virtual void idle() {}
 };
 constexpr int IN_GDN = GCONV_CH + GVD + 2 * GV_H;   // 12352
 constexpr int IN_ATTN = 2 * QD + 2 * KVD;           // 9216

@@ -106,5 +106,10 @@ inline void shim_push_s2mm(uint32_t* out, uint32_t id, uint32_t ch, uint32_t bd)
     out[2] = bd;
     _lock_release(OUT_CONS);
 }
+// the same with a task-complete token to the controller (packet id 15, as the sequence's issue_token): ends the
+// sequence's wait on that channel
+inline void shim_push_s2mm_token(uint32_t* out, uint32_t id, uint32_t ch, uint32_t bd) {
+    shim_push_s2mm(out, id, ch, bd | 15u << 8 | 1u << 31);
+}
 
 }  // namespace hub_ctrl
