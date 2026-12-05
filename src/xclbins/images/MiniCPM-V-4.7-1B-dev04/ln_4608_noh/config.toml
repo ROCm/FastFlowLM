@@ -1,0 +1,10 @@
+D = 4608
+EPS = 1e-6
+
+[instance]
+pkg = "ln_4608_noh"
+design = "bf16"
+namespace = "ln_4608_noh"
+
+[io]
+out_h = "none"
