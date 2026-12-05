@@ -19,8 +19,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  PKG_SHA: ed558b7de7abc53770abb8243e7c57a49b304461
-  PKG_RUN: "47564164798"
+  # fix/issue1264-qwen3-think-prefill (baseline: ed558b7d, run 47564164798)
+  PKG_SHA: 4b54f1ba96a9c60d3aac6eab313f0e301f1a5d0e
+  PKG_RUN: "47578377531"
   N: "200"
 
 jobs:
