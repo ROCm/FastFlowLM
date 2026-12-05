@@ -22,7 +22,9 @@
 ///   * the two device dispatches.
 ///
 /// Like the other two profile flags this is a `-D` with no make dependency, so
-/// **`make clean` first**.
+/// **`make clean` first**. Without it, FLM_MINICPM_V_PROFILE=1 switches the same
+/// counters on at run time and prints one "[MCVPROF] ... eng.vis_split" line per
+/// encode instead of the table (off: one cached bool per bracket, no clock reads).
 ///
 /// The counters are process-global and not thread safe. Every one of them is
 /// written from the serial driver thread — the `#pragma omp parallel for`s in
@@ -32,19 +34,23 @@
 #define __MINICPM_V_Q80_VISION_PROFILE_HPP__
 #pragma once
 
-#ifdef MINICPM_V_VISION_PROFILE
 #include "utils/utils.hpp"
+#include "minicpm_v_q80_profile.hpp"
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <string>
 #include <vector>
-#endif
 
 namespace mcv_q80 {
 namespace vision {
 
 #ifdef MINICPM_V_VISION_PROFILE
+inline bool prof_enabled() { return true; }
+#else
+inline bool prof_enabled() { return mcv_q80_prof::on(); }
+#endif
 
 /// One encode's worth of microseconds, by stage.
 struct prof {
@@ -70,6 +76,7 @@ struct prof {
     static inline double wait_us     = 0; ///< streamed path: host blocked on the device
 
     static inline long   mm_calls    = 0;
+    static inline long   attn_calls  = 0;
 
     // ---- timeline (FLM_MINICPM_V_VISION_TRACE=<file>): every VPROF_EXPR / VTRACE span, appended per encode ----
     struct span { const char* tag; long long t0, t1; };
@@ -103,7 +110,7 @@ struct prof {
         norm_us = split_us = wattn_us = gather_us = resid_us = pos_us = 0;
         mm_x_us = mm_sync_us = mm_y_us = 0;
         mm_dev_us = attn_dev_us = attn_host_us = wait_us = 0;
-        mm_calls = 0;
+        mm_calls = attn_calls = 0;
         std::lock_guard<std::mutex> g(trace_mu);
         trace.clear();
     }
@@ -111,7 +118,18 @@ struct prof {
     /// One table, after an encode. `total_ms` is the caller's wall clock, so
     /// the residual line says how much is in stages nobody brackets.
     static void report(double total_ms) {
+        if (!prof_enabled()) return;
         dump_trace(total_ms);
+        if (mcv_q80_prof::on()) {
+            auto ms = [](double us) { return std::to_string(us / 1000.0); };
+            mcv_q80_prof::emit("eng.vis_split", total_ms,
+                               "dev_mm=" + ms(mm_dev_us) + " dev_attn=" + ms(attn_dev_us) + " mm_calls=" + std::to_string(mm_calls) +
+                               " attn_calls=" + std::to_string(attn_calls) + " host_x=" + ms(mm_x_us) + " host_sync=" + ms(mm_sync_us) +
+                               " host_y=" + ms(mm_y_us) + " host_norm=" + ms(norm_us) + " host_split=" + ms(split_us) +
+                               " host_wattn=" + ms(wattn_us) + " host_gather=" + ms(gather_us) + " host_resid=" + ms(resid_us) +
+                               " host_pos=" + ms(pos_us) + " host_attn_glue=" + ms(attn_host_us) + " wait=" + ms(wait_us));
+        }
+#ifdef MINICPM_V_VISION_PROFILE
         const double dev  = mm_dev_us + attn_dev_us;
         const double host = norm_us + split_us + wattn_us + gather_us + resid_us + pos_us +
                             mm_x_us + mm_sync_us + mm_y_us +
@@ -142,6 +160,7 @@ struct prof {
         std::printf("   %-26s %8.1f ms  %5.1f%%\n", "-- unbracketed",
                     total_ms - (dev + host) / 1000.0,
                     100.0 * (total_ms - (dev + host) / 1000.0) / total_ms);
+#endif
     }
 };
 
@@ -152,12 +171,12 @@ struct prof {
 struct prof_scope {
     double* dst;
     time_utils::time_point t0;
-    explicit prof_scope(double* d) : dst(d), t0(time_utils::now()) {}
+    explicit prof_scope(double* d) : dst(d), t0(prof_enabled() ? time_utils::now() : time_utils::time_point{}) {}
     /// Nanoseconds, scaled: `duration_us` truncates to whole microseconds and
     /// this is accumulated over ~500 brackets an encode, several of which are
     /// genuinely sub-microsecond.
     ~prof_scope() {
-        *dst += time_utils::duration_ns(t0, time_utils::now()).first / 1000.0;
+        if (prof_enabled()) *dst += time_utils::duration_ns(t0, time_utils::now()).first / 1000.0;
     }
 };
 
@@ -179,22 +198,7 @@ struct trace_scope {
 /// Charge one expression, and yield its value.
 #define VPROF_EXPR(field, expr) \
     [&] { VPROF(field); return (expr); }()
-#define VPROF_COUNT(field) (mcv_q80::vision::prof::field++)
-
-#else   // ------------------------------------------------------------------
-
-/// The same two entry points, so a driver can call them unconditionally.
-struct prof {
-    static void reset() {}
-    static void report(double) {}
-};
-
-#define VPROF(field)            do {} while (0)
-#define VPROF_EXPR(field, expr) (expr)
-#define VTRACE(tag)             do {} while (0)
-#define VPROF_COUNT(field)      do {} while (0)
-
-#endif
+#define VPROF_COUNT(field) do { if (mcv_q80::vision::prof_enabled()) mcv_q80::vision::prof::field++; } while (0)
 
 }  // namespace vision
 }  // namespace mcv_q80

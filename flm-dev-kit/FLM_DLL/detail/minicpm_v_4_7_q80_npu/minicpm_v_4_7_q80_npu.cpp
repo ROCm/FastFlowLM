@@ -13,6 +13,7 @@
 #include <chrono>
 #include "minicpm_v_4_7_q80_npu_detail.hpp"
 #include "host_executor.hpp"
+#include "minicpm_v_q80_profile.hpp"
 #include "image/vision_common.hpp"
 #include "image/vision_tower.hpp"
 #include "image/vision_profile.hpp"
@@ -432,10 +433,14 @@ void minicpm_v_4_7_q80_npu::Impl::set_context_length(int L, int new_general_toke
     kv_hwm_rows = std::max(kv_hwm_rows, L + 1);
 
 #if MINICPM_V_DECODE_ON_NPU
+    const auto prof_t0 = mcv_q80_prof::now();
     this->sequence->gen_set_context(this->set_layer_rtp.seq(), L + 1);
     this->sequence->gen_layer_seq(this->layer.seq(), L + 1, true);
+    const auto prof_t1 = mcv_q80_prof::now();
+    auto prof_t2 = prof_t1;
     if (!this->npu->is_preemption_enabled()){
         this->layers_run.reset();
+        prof_t2 = mcv_q80_prof::now();
 #if MINICPM_V_DECODE_PROFILE
         this->prof_runs.clear();
 #endif
@@ -467,8 +472,14 @@ void minicpm_v_4_7_q80_npu::Impl::set_context_length(int L, int new_general_toke
             }
         }
     }
+    const auto prof_t3 = mcv_q80_prof::now();
 
     this->_set_rope_rms_weights(new_general_token_idx);
+    if (mcv_q80_prof::on()){
+        auto d = [](mcv_q80_prof::clock::time_point a, mcv_q80_prof::clock::time_point b) { return std::to_string(mcv_q80_prof::ms_between(a, b)); };
+        mcv_q80_prof::since("eng.set_ctx_parts", prof_t0, "gen_seq=" + d(prof_t0, prof_t1) + " rl_reset=" + d(prof_t1, prof_t2) +
+                                                          " rl_build=" + d(prof_t2, prof_t3) + " rope=" + d(prof_t3, mcv_q80_prof::now()));
+    }
 #endif
 }
 
@@ -558,11 +569,16 @@ buffer<bf16> minicpm_v_4_7_q80_npu::Impl::forward(int ids){
 #else
     #define MINICPM_V_TICK(acc) do {} while (0)
 #endif
+    const bool prof = mcv_q80_prof::on();
+    mcv_q80_prof::clock::time_point prof_t[7];
+    auto prof_mark = [&](int i) { if (prof) prof_t[i] = mcv_q80_prof::clock::now(); };
+    prof_mark(0);
     const bool nan_trace = mcv_q80_nan::decode_step_begin();
     this->embed_forward(ids, this->x);
     if (nan_trace) mcv_q80_nan::check("dec.embed", -1, this->x.data(), 1, desc.D);
     this->x.sync_to_device();
     MINICPM_V_TICK(t_embed);
+    prof_mark(1);
 
 #if MINICPM_V_DECODE_PROFILE
     static const bool per_layer = std::getenv("FLM_MCV_DEC_PERLAYER") != nullptr;
@@ -627,6 +643,7 @@ buffer<bf16> minicpm_v_4_7_q80_npu::Impl::forward(int ids){
     }
 
     MINICPM_V_TICK(t_layers);
+    prof_mark(2);
     if (nan_trace && mcv_q80_nan::level() >= 2) {
         this->x.sync_from_device();
         mcv_q80_nan::check("dec.layers_out", -1, this->x.data(), 1, desc.D);
@@ -638,15 +655,25 @@ buffer<bf16> minicpm_v_4_7_q80_npu::Impl::forward(int ids){
     this->lm_head_run.start();
     this->wait_lm.start();
     MINICPM_V_TICK(t_lmstart);
+    prof_mark(3);
     this->set_context_length(this->current_context_length + 1, this->general_token_idx + 1);
     MINICPM_V_TICK(t_setctx);
+    prof_mark(4);
 #ifdef FLM_MINICPM_FAULT_RUNSTATE
     this->fault_runstate("d");
 #endif
     this->wait_lm.wait(this->lm_head_run, "lm_head_run");
     MINICPM_V_TICK(t_lmwait);
+    prof_mark(5);
     this->logits.sync_from_device();
     if (nan_trace) mcv_q80_nan::check("dec.logits", -1, this->logits_valid.data(), 1, desc.vocab_size);
+    prof_mark(6);
+    if (prof){
+        auto d = [&](int a, int b) { return std::to_string(mcv_q80_prof::ms_between(prof_t[a], prof_t[b])); };
+        mcv_q80_prof::emit("eng.tok", mcv_q80_prof::ms_between(prof_t[0], prof_t[6]),
+                           "embed=" + d(0, 1) + " layers=" + d(1, 2) + " lm_start=" + d(2, 3) + " set_ctx=" + d(3, 4) +
+                           " lm_wait=" + d(4, 5) + " logits_sync=" + d(5, 6) + " ctx=" + std::to_string(this->current_context_length));
+    }
 #if MINICPM_V_DECODE_PROFILE
     MINICPM_V_TICK(t_sync);
     // set_ctx sits between lm_head's start() and wait(), so it is free until it exceeds
@@ -727,7 +754,9 @@ buffer<bf16> minicpm_v_4_7_q80_npu::Impl::_prefill_with_mm(std::vector<int>& ids
 
     // batch the page-ins of the prompt's rows if the mapped table is cold; the kernel reads
     // ahead while the vision tower (if any) runs
+    auto prof_t = mcv_q80_prof::now();
     this->embed_prefetch(ids.data(), (size_t)L_in);
+    mcv_q80_prof::since("eng.embed_prefetch", prof_t);
 
     int n_image_tokens = 0;
     for (int id : ids){
@@ -741,12 +770,15 @@ buffer<bf16> minicpm_v_4_7_q80_npu::Impl::_prefill_with_mm(std::vector<int>& ids
     std::vector<mcv_q80::view_grid> views;
     std::vector<bf16> image_rows;
     if (has_images){
+        prof_t = mcv_q80_prof::now();
         image_rows = this->_encode_images(p, n_image_tokens, views);
+        mcv_q80_prof::since("eng.vision", prof_t, "views=" + std::to_string(views.size()) + " rows=" + std::to_string(n_image_tokens));
     }
     else if (n_image_tokens > 0){
         throw std::runtime_error("the prompt carries " + std::to_string(n_image_tokens) +
                                  " image tokens but no image payload");
     }
+    prof_t = mcv_q80_prof::now();
 
     buffer<bf16> hidden_states((size_t)desc.D * L_in);
     tensor_2d<bf16> hidden_states_2d(hidden_states, desc.D);
@@ -773,6 +805,7 @@ buffer<bf16> minicpm_v_4_7_q80_npu::Impl::_prefill_with_mm(std::vector<int>& ids
         next_position = general_token_idx + L_in;
     }
 
+    mcv_q80_prof::since("eng.embed_rows_mrope", prof_t);
     // FLM_DUMP_DIR scoring hook, DEBUG_LEVEL >= 1 only; decode never dumps
     minicpm_v_q80_cpu::dumper().active = true;
     MINICPM_V_DUMP("embed_tokens", hidden_states.data(), L_in, desc.D);
@@ -788,6 +821,8 @@ buffer<bf16> minicpm_v_4_7_q80_npu::Impl::_prefill_with_mm(std::vector<int>& ids
     kv_hwm_rows = std::max(kv_hwm_rows, this->current_context_length + L_in);
     double t_attn = 0, t_linear = 0;
     int n_attn = 0, n_linear = 0;
+    const bool prof = mcv_q80_prof::on();
+    double prof_attn_ms = 0, prof_linear_ms = 0;
     for (int layer_idx = 0; layer_idx < desc.num_hidden_layers; layer_idx++) {
         time_utils::time_point t0 = time_utils::now();
         pctx->forward(layer_idx, hidden_states, L_in, proj_weights[layer_idx], rms_weights[layer_idx], rope_rms_weights[layer_idx], kv_caches[layer_idx], input_idx, alpha_proj_cpu[layer_idx], beta_proj_cpu[layer_idx], this->current_context_length);
@@ -798,6 +833,10 @@ buffer<bf16> minicpm_v_4_7_q80_npu::Impl::_prefill_with_mm(std::vector<int>& ids
                 mcv_q80_nan::check("gdn_state", layer_idx, state,
                                     (size_t)desc.linear_num_v_heads * desc.linear_qk_head_dim, desc.linear_v_head_dim);
             }
+        }
+        if (prof){
+            const double ms = time_utils::duration_ns(t0, time_utils::now()).first / 1e6;
+            (is_attn_layer(layer_idx) ? prof_attn_ms : prof_linear_ms) += ms;
         }
         if (profile_layers){
             const bool attn = is_attn_layer(layer_idx);
@@ -814,6 +853,10 @@ buffer<bf16> minicpm_v_4_7_q80_npu::Impl::_prefill_with_mm(std::vector<int>& ids
     }
 
     time_utils::time_point t_layers = time_utils::now();
+    if (prof){
+        mcv_q80_prof::emit("eng.layers", time_utils::duration_ns(start, t_layers).first / 1e6,
+                           "L=" + std::to_string(L_in) + " attn=" + std::to_string(prof_attn_ms) + " linear=" + std::to_string(prof_linear_ms));
+    }
 
     if (const char* tf = std::getenv("FLM_TF_HIDDEN_FILE")){
         tf_append(tf, "TFH1", &ids, L_in, desc.D, hidden_states.data());
@@ -823,7 +866,9 @@ buffer<bf16> minicpm_v_4_7_q80_npu::Impl::_prefill_with_mm(std::vector<int>& ids
     // lm_head_weights are synced once, when the loader fills them; the prefill used to
     // flush all 271 MB again before every get_logits (~2.4 ms per request)
     time_utils::time_point t_lmsync = time_utils::now();
+    prof_t = mcv_q80_prof::now();
     get_logits(predict);
+    mcv_q80_prof::since("eng.lm_head", prof_t);
     // only the last row's logits exist; score against logits.npy[-1]
     MINICPM_V_DUMP("logits_last", logits_valid.data(), 1, desc.vocab_size);
     minicpm_v_q80_cpu::dumper().active = false;
@@ -838,7 +883,9 @@ buffer<bf16> minicpm_v_4_7_q80_npu::Impl::_prefill_with_mm(std::vector<int>& ids
                               ", lm_head w sync " + std::to_string((int)time_utils::duration_ms(t_layers, t_lmsync).first) +
                               ", lm_head " + std::to_string((int)time_utils::duration_ms(t_lmsync, done).first) + ")");
     }
+    prof_t = mcv_q80_prof::now();
     this->set_context_length(this->current_context_length + L_in, next_position);
+    mcv_q80_prof::since("eng.set_ctx", prof_t);
 
     return logits_valid;
 }
@@ -872,17 +919,23 @@ std::vector<bf16> minicpm_v_4_7_q80_npu::Impl::_encode_images(const minicpm_v_q8
         for (const minicpm_v_q80_image_t& im : p->images) grids.push_back({(int)im.grid_h, (int)im.grid_w});
         tf_append_pixels(tf, grids, (int)patch_dim, p->_data__processed.data(), p->_data__processed.size());
     }
+    auto prof_t = mcv_q80_prof::now();
     std::vector<float> pixels(p->_data__processed.size());
     mcv_q80::simd::bf16_to_f32(pixels.data(), p->_data__processed.data(), pixels.size());
+    mcv_q80_prof::since("eng.vis_pixels_in", prof_t);
     mcv_q80_nan::check("vision.pixels", -1, pixels.data(), patches, patch_dim);
     std::vector<float> out((size_t)rows * desc.D);
     mcv_q80::vision::prof::reset();
+    prof_t = mcv_q80_prof::now();
     image_mod->encode(pixels.data(), views, out.data());
+    mcv_q80_prof::since("eng.vis_encode", prof_t, "patches=" + std::to_string(patches));
     // per-stage table; compiled out unless built with VISION_PROFILE=1
     mcv_q80::vision::prof::report(time_utils::duration_ms(t0, time_utils::now()).first);
 
+    prof_t = mcv_q80_prof::now();
     std::vector<bf16> image_rows(out.size());
     mcv_q80::simd::f32_to_bf16(image_rows.data(), out.data(), out.size());
+    mcv_q80_prof::since("eng.vis_rows_out", prof_t);
     mcv_q80_nan::check("vision.image_rows", -1, image_rows.data(), (size_t)rows, desc.D);
     if (const char* tf = std::getenv("FLM_TF_IMGEMB_FILE")){
         tf_append(tf, "TFE1", nullptr, rows, (int)desc.D, image_rows.data());
@@ -1044,6 +1097,7 @@ int minicpm_v_4_7_q80_npu::Impl::restore() {
 }
 
 void minicpm_v_4_7_q80_npu::Impl::clear_context(){
+    mcv_q80_prof::scope prof_scope("eng.clear_context");
     this->set_context_length(0, 0);
     // What a fresh context needs: every attention K/V row zero (the kernels do not rely on
     // the length alone to keep rows out of attention, see write_state), and the recurrent
@@ -1101,8 +1155,10 @@ std::unique_ptr<hybrid_engine_state> minicpm_v_4_7_q80_npu::Impl::new_state() {
 }
 
 int minicpm_v_4_7_q80_npu::Impl::read_state(hybrid_engine_state& st, int kv_from) {
+    mcv_q80_prof::scope prof_scope("eng.read_state");
     const int length = this->current_context_length;
     kv_from = std::clamp(kv_from, 0, length);
+    if (mcv_q80_prof::on()) prof_scope.extra = "rows=" + std::to_string(length - kv_from);
     st.state.resize(desc.num_hidden_layers);
     st.kv_k.resize(desc.num_hidden_layers);
     st.kv_v.resize(desc.num_hidden_layers);
@@ -1179,6 +1235,7 @@ int minicpm_v_4_7_q80_npu::Impl::write_state(const hybrid_engine_state& st) {
         return -1;
     }
     header_print_r("FLM", "Writing state at context length " + std::to_string(st.context_length));
+    mcv_q80_prof::scope prof_scope("eng.write_state");
     const size_t rows = static_cast<size_t>(st.context_length - st.kv_from);
     if (pctx) pctx->kv_cache_changed(static_cast<int>(st.kv_from));
     for (int i = 0; i < desc.num_hidden_layers; i++) {
@@ -1266,7 +1323,13 @@ buffer<bf16> minicpm_v_4_7_q80_npu::prefill(std::vector<int>& ids, void* payload
         // On the one persistent host thread (host_executor.hpp): the OpenMP team the host stages and the
         // vision tower use then exists once, not once per FLM I/O thread.
         buffer<bf16> result;
-        mcv_q80::HostExecutor::instance().run([&] { result = this->_impl->prefill(ids, payload); });
+        const auto prof_call = mcv_q80_prof::now();
+        const size_t prof_tokens = ids.size();
+        mcv_q80::HostExecutor::instance().run([&] {
+            mcv_q80_prof::since("eng.executor_wait", prof_call);
+            result = this->_impl->prefill(ids, payload);
+        });
+        mcv_q80_prof::since("eng.prefill", prof_call, "tokens=" + std::to_string(prof_tokens));
         return result;
     }
     catch (const std::exception& e) {

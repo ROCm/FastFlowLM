@@ -229,6 +229,7 @@ private:
             sl.have_seq = true;
         }
 
+        VPROF_COUNT(attn_calls);
         const ert_cmd_state st = VPROF_EXPR(attn_dev_us, _launch(sl, L_pad, L, n, head_perm));
         if (st != ERT_CMD_STATE_COMPLETED) {
             sl.have_seq = false;
@@ -373,6 +374,7 @@ private:
             _keep_perm(sl, nullptr);
             sl.have_seq = true;
         }
+        VPROF_COUNT(attn_calls);
         const ert_cmd_state st = VPROF_EXPR(attn_dev_us, _launch(sl, L_pad, L, n, nullptr, &qb, &kb, &vb, &ob));
         if (st != ERT_CMD_STATE_COMPLETED) {
             sl.have_seq = false;

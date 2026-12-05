@@ -12,6 +12,7 @@
 #include "chat/chat_continue.hpp"
 #include "npu_utils/npu_utils.hpp"
 #include "utils/npu_platform.hpp"
+#include "utils/flm_profile.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -440,8 +441,11 @@ std::string AutoModel::generate_with_prompt(
 size_t AutoModel::_prefix_resume(PrefixSlotCache& cache, const std::vector<int>& full_tokens, const std::vector<uint64_t>& image_hashes) {
     std::vector<int> matched;
     cache.begin_report();
+    const auto prof_lookup_start = flm_prof::now();
     const PrefixSlotCache::resume_t resumed = cache.resume(full_tokens, image_hashes, matched);
+    flm_prof::since("app.cache_lookup", prof_lookup_start, resumed.resumed ? "hit" : "miss");
     if (!resumed.resumed) {
+        flm_prof::scope prof_cold("app.cold_start");
         this->_prefix_cold_start(cache);
         header_print("FLM", "No saved prefix matches: " << resumed.miss_reason << "; prefilling " << full_tokens.size() << " tokens");
         return 0;
@@ -527,6 +531,7 @@ bool AutoModel::_prefix_insert(PrefixSlotCache& cache, chat_meta_info_t& meta_in
         }
     }
     if (success) {
+        flm_prof::scope prof_insert("app.shared_insert");
         success = payload != nullptr
             ? this->_shared_insert(meta_info, tokens, is_cancelled, payload, last_image_token_index, requested_max_new_tokens)
             : this->_shared_insert(meta_info, tokens, is_cancelled, nullptr, 0, requested_max_new_tokens);
@@ -541,6 +546,7 @@ bool AutoModel::_prefix_insert(PrefixSlotCache& cache, chat_meta_info_t& meta_in
     cache.set_live(full_tokens);
     // the end of this prompt keeps only what follows the shared head, when a slot holds that head
     if (!cache.boundary_only) {
+        flm_prof::scope prof_save("app.cache_save");
         cache.save(full_tokens, image_hashes, false, cache.end_kv_from(full_tokens, boundary));
     }
     meta_info.prefix_cache = cache.report();
@@ -657,6 +663,8 @@ bool AutoModel::_shared_insert(chat_meta_info_t& meta_info, std::vector<int>& to
     y = _chunked_insert(meta_info, tokens, is_cancelled, payload, first_len_run);
 
     auto prefill_end_time = this->profiler_list[PREFILL_TIME].stop(tokens.size());
+    flm_prof::emit("app.engine_prefill", (double)time_utils::duration_ns(prefill_start_time, prefill_end_time).first / 1e6,
+                   "tokens=" + std::to_string(tokens.size()) + " skip=" + std::to_string(skip_count));
     meta_info.prefill_duration = (uint64_t)time_utils::duration_ns(prefill_start_time, prefill_end_time).first;
     // `tokens` was trimmed to the uncached suffix above, so add the prefix served
     // from the KV cache back on: usage.prompt_tokens is the whole prompt, and the
@@ -681,7 +689,9 @@ bool AutoModel::_shared_insert(chat_meta_info_t& meta_info, std::vector<int>& to
         return true;
     }
     this->profiler_list[SAMPLING_TIME].start();
+    const auto prof_sample_start = flm_prof::now();
     this->last_token = this->_sample(y, meta_info);
+    flm_prof::since("app.prefill_sample", prof_sample_start);
     meta_info.insert_sample_pending = true;
     this->profiler_list[SAMPLING_TIME].stop(1);
     return true;

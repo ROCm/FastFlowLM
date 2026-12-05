@@ -8,6 +8,7 @@
 
 #include "AutoModel/modeling_minicpm_v_q80.hpp"
 #include "models/minicpm_v_4_7_q80/flm/aie2p/minicpm_v_4_7_q80_npu.hpp"
+#include "utils/flm_profile.hpp"
 
 #include <cstdlib>
 #include <fstream>
@@ -110,7 +111,9 @@ bool MiniCPM_V_Q80::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& inpu
     image_payload.num_images = 0;
     std::vector<image_layout> layouts;
     auto add_chw = [&](image_data_t& chw, int max_slice_nums = 0) {
+        flm_prof::scope prof_prep("app.frame_prep");
         layouts.push_back(this->preprocess_image(chw, image_payload, max_slice_nums));
+        if (flm_prof::on()) prof_prep.extra = std::to_string(chw.width) + "x" + std::to_string(chw.height) + " views=" + std::to_string(layouts.back().views);
         image_reader_.recycle(chw);
         return true;
     };
@@ -133,6 +136,7 @@ bool MiniCPM_V_Q80::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& inpu
         }
         const auto& b = *input.raw_rgb8[batch];
         image_data_t decoded, chw;
+        const auto prof_rgb_start = flm_prof::now();
         if (!image_reader_.from_rgb8(b.frame(frame), b.height, b.width, decoded)
             || !image_reader_.reorder_hwc_to_chw(decoded, chw)) {
             image_reader_.recycle(decoded);
@@ -140,6 +144,7 @@ bool MiniCPM_V_Q80::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& inpu
             return false;
         }
         image_reader_.recycle(decoded);
+        flm_prof::since("app.frame_rgb", prof_rgb_start);
         return add_chw(chw, b.max_slice_nums);
     };
 
@@ -168,6 +173,7 @@ bool MiniCPM_V_Q80::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& inpu
             content.push_back({ {"type", "text"}, {"text", message["content"]} });
             messages.push_back({ {"role", message["role"]}, {"content", content} });
         }
+        flm_prof::scope prof_template("app.template");
         templated_text = this->apply_chat_template(messages, input.tools, meta_info.continue_final_message);
     }
     else if (!input.prompt.empty()) { // a pure text, usually from the cli
@@ -191,7 +197,10 @@ bool MiniCPM_V_Q80::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& inpu
     input.image_payload_types.clear();
 
     // Expand each picture's single <|image_pad|> to the processor's placeholder.
+    const auto prof_tokenize_start = flm_prof::now();
     std::vector<int> tokens_init = this->tokenizer->encode(templated_text);
+    flm_prof::since("app.tokenize", prof_tokenize_start);
+    const auto prof_expand_start = flm_prof::now();
     std::vector<int> tokens;
     // Each picture's whole placeholder, <image_id> through its last </slice> / </image>: the
     // prompt cache must not split it, and the first prefill chunk must hold it whole.
@@ -242,6 +251,7 @@ bool MiniCPM_V_Q80::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& inpu
     }
 
     this->profiler_list[TKOEN_ENCODE_TIME].stop(tokens.size());
+    flm_prof::since("app.expand", prof_expand_start, "tokens=" + std::to_string(tokens.size()));
 
     // ---- prefix slots: resume from the longest saved prefix of this prompt ----
     // The generation prompt ends in "<think>\n" (2 tokens) or, with thinking off, "<think>\n\n</think>\n\n" (4): decode() feeds them,
@@ -253,7 +263,9 @@ bool MiniCPM_V_Q80::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& inpu
     std::vector<int> full_tokens;          // what this prompt leaves in the engine
     if (slot_mode) {
         full_tokens.assign(tokens.begin(), tokens.end() - think_trim);
+        const auto prof_resume_start = flm_prof::now();
         match_len = this->_prefix_resume(this->prefix_cache_, full_tokens, image_hashes);
+        flm_prof::since("app.prefix_resume", prof_resume_start, "match=" + std::to_string(match_len));
         // The single checkpoint keeps only the recurrent state and relies on the attention rows staying as they were: a slot request
         // overwrites them, so drop its token history; the path below then has nothing to restore.
         checkpoint_his.clear();
@@ -280,6 +292,7 @@ bool MiniCPM_V_Q80::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& inpu
     // rule on _shared_insert's inputs: token_history after the restore / slot resume
     // above and `tokens` after the think trim. The pictures sit before the trimmed
     // generation prompt, so their spans still hold.
+    const auto prof_plan_start = flm_prof::now();
     const prompt_reuse_t plan = this->_plan_reuse(tokens, media);
     {
         const size_t drop_pictures = plan.skipped_media[prompt_media_t::kImage];
@@ -300,6 +313,7 @@ bool MiniCPM_V_Q80::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& inpu
     // every image GROUP whole -- through the </slice> / </image> that close it,
     // which the canvas m-rope positions too -- not just up to the last pad row.
     // The media spans end there, so media_end is that length past the skip.
+    flm_prof::since("app.plan_reuse", prof_plan_start);
     const int first_len_run = (int)plan.media_end;
     const bool has_images = !image_payload.images.empty();
 
@@ -332,6 +346,7 @@ bool MiniCPM_V_Q80::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& inpu
 
     if (slot_mode) {
         try {
+            flm_prof::scope prof_prefix_insert("app.prefix_insert");
             return this->_prefix_insert(this->prefix_cache_, meta_info, tokens, full_tokens, image_hashes, match_len, "<|im_start|>user",
                                         has_images ? static_cast<void*>(&image_payload) : nullptr, first_len_run, is_cancelled,
                                         input.requested_max_new_tokens);
@@ -401,7 +416,9 @@ std::string MiniCPM_V_Q80::decode(chat_meta_info_t& meta_info, int length_limit,
         if (this->enable_think) this->_force_token(meta_info, think_prefix[i]);
         this->token_history.push_back(think_prefix[i]);
         if (i > 0) this->profiler_list[DECODING_TIME].start();
+        const auto prof_think_start = flm_prof::now();
         y = this->lm_engine->forward(think_prefix[i]);
+        flm_prof::since("app.think_fwd", prof_think_start);
         if (i > 0) this->profiler_list[DECODING_TIME].stop(1);
         this->total_tokens++;
     }
@@ -413,9 +430,12 @@ std::string MiniCPM_V_Q80::decode(chat_meta_info_t& meta_info, int length_limit,
             os << token_str << std::flush;
         }
     }
+    const auto prof_first_sample_start = flm_prof::now();
     int sampled_token = think_prefix.empty() ? this->last_token : this->_sample(y, meta_info);
+    flm_prof::since("app.first_sample", prof_first_sample_start);
 
     while (true) {
+        const auto prof_detok_start = flm_prof::now();
         this->profiler_list[TKOEN_DECODE_TIME].start();
         if (this->is_normal_token(sampled_token)){ // filter out special tokens
             std::string token_str = this->tokenizer->run_time_decoder(sampled_token);
@@ -423,6 +443,7 @@ std::string MiniCPM_V_Q80::decode(chat_meta_info_t& meta_info, int length_limit,
             result += token_str;
         }
         this->profiler_list[TKOEN_DECODE_TIME].stop(1);
+        const auto prof_detok_end = flm_prof::now();
         this->token_history.push_back(sampled_token);
         meta_info.generated_tokens++;
 
@@ -431,6 +452,7 @@ std::string MiniCPM_V_Q80::decode(chat_meta_info_t& meta_info, int length_limit,
             if (this->forward_on_eos &&
                 (!this->backend_ || this->backend_->forwards_past_eos()) &&
                 this->total_tokens < decode_cap) {
+                flm_prof::scope prof_eos("app.eos_fwd");
                 this->lm_engine->forward(sampled_token);
                 this->total_tokens++;
             } else {
@@ -453,14 +475,24 @@ std::string MiniCPM_V_Q80::decode(chat_meta_info_t& meta_info, int length_limit,
             break;
         }
 
+        const auto prof_forward_start = flm_prof::now();
         this->profiler_list[DECODING_TIME].start();
         y = this->lm_engine->forward(sampled_token);
         this->profiler_list[DECODING_TIME].stop(1);
         this->total_tokens++;
+        const auto prof_forward_end = flm_prof::now();
 
         this->profiler_list[SAMPLING_TIME].start();
         sampled_token = this->_sample(y, meta_info);
         this->profiler_list[SAMPLING_TIME].stop(1);
+        if (flm_prof::on()) {
+            const auto prof_sample_end = flm_prof::now();
+            flm_prof::emit("app.tok", flm_prof::ms_between(prof_detok_start, prof_sample_end),
+                           "detok=" + std::to_string(flm_prof::ms_between(prof_detok_start, prof_detok_end)) +
+                           " gap=" + std::to_string(flm_prof::ms_between(prof_detok_end, prof_forward_start)) +
+                           " fwd=" + std::to_string(flm_prof::ms_between(prof_forward_start, prof_forward_end)) +
+                           " sample=" + std::to_string(flm_prof::ms_between(prof_forward_end, prof_sample_end)));
+        }
     }
     meta_info.decoding_duration = (uint64_t)(time_utils::cast_to_us(this->profiler_list[DECODING_TIME].get_total_time()).first) * 1e3;
     meta_info.stop_reason = reason;

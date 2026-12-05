@@ -30,6 +30,7 @@
 #include "chat/active_tool_reasoning.hpp"
 #include "chat/positional_tool_results.hpp"
 #include "utils/log_privacy.hpp"
+#include "utils/flm_profile.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -1702,6 +1703,7 @@ void RestHandler::handle_openai_chat_completion(json request,
         send_response(*invalid);
         return;
     }
+    flm_prof::point("rest.chat_begin");
     run_chat_turn(request, sink, cancellation_token, /*discard_failed_stream_tail=*/true, effort_param, 0, false, target);
 }
 
@@ -2062,6 +2064,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
                                    dynamic_cast<MiniCPM_V_BF16*>(auto_chat_engine.get()) != nullptr ||
                                    dynamic_cast<MiniCPM_V_Q80*>(auto_chat_engine.get()) != nullptr;
             std::string raw_error;
+            flm_prof::scope prof_normalize("rest.normalize_raw");
             current_messages = normalize_template(current_messages, takes_raw ? &raw_rgb8 : nullptr, &raw_error, this->raw_rgb8_limits, use_source_paths);
             if (!raw_error.empty()) {
                 bad_request(raw_error);
@@ -2323,8 +2326,11 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             std::ostream& out = lstream ? static_cast<std::ostream&>(*lstream) : nstream;
             std::string response_text;
             header_print("FLM", "Start prefill...");
+            flm_prof::point("rest.pre_insert");
+            const auto prof_insert_start = flm_prof::now();
             try {
                 bool success = auto_chat_engine->insert(meta_info, uniformed_input, [&] { return cancellation_token->cancelled(); });
+                flm_prof::since("rest.insert", prof_insert_start);
                 if (!success) {
                     if (meta_info.stop_reason == CANCEL_DETECTED || cancellation_token->cancelled()) {
                         meta_info.stop_reason = CANCEL_DETECTED;
@@ -2361,9 +2367,11 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             }
             sink.on_start(start);
             header_print("FLM", "Start generating...");
+            const auto prof_generate_start = flm_prof::now();
             try {
                 response_text = auto_chat_engine->generate(meta_info, length_limit, out, [&] { return cancellation_token->cancelled(); });
                 out.flush();
+                flm_prof::since("rest.generate", prof_generate_start);
             } catch (const ModelRequestError& error) {
                 sink.on_error(model_error(error));
                 if (error.session_cleared()) {
@@ -2378,6 +2386,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
                 return;
             }
             // A character the generation stopped partway through can never be finished
+            const auto prof_finish_start = flm_prof::now();
             response_text = sanitize_utf8(response_text);
             chat_msg message = chat_parse(spec, output_prefill() + response_text, false, parse_options);
             for (chat_tool_call& call : message.tool_calls) {
@@ -2390,6 +2399,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             }
             log_request_summary(meta_info, auto_chat_engine->get_current_context_length(), auto_chat_engine->get_max_length());
             sink.on_end(end);
+            flm_prof::since("rest.finish", prof_finish_start, "tokens=" + std::to_string(meta_info.generated_tokens));
         }
 
     } catch (const std::exception& e) {
