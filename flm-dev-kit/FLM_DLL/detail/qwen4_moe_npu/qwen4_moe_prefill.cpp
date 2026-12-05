@@ -105,14 +105,13 @@ void from_bf16(float* dst, int n, const u16* src, size_t ld, int T) {
     });
 }
 
-/// \brief a run did not complete: mark the device suspect (the test scripts stop), like the decode does
+/// \brief a run did not complete: Q4M_SUSPECT_FILE (test scripts) marks the device suspect, like the decode does
 void mark_suspect(const char* what, int st) {
-    const char* sf = std::getenv("Q4M_SUSPECT_FILE");
-    const std::string path = sf ? sf : std::string(std::getenv("HOME") ? std::getenv("HOME") : "/tmp") + "/.npu_suspect";
-    if (FILE* f = std::fopen(path.c_str(), "w")) {
-        std::fprintf(f, "qwen4_moe prefill %s run state %d\n", what, st);
-        std::fclose(f);
-    }
+    if (const char* sf = std::getenv("Q4M_SUSPECT_FILE"))
+        if (FILE* f = std::fopen(sf, "w")) {
+            std::fprintf(f, "qwen4_moe prefill %s run state %d\n", what, st);
+            std::fclose(f);
+        }
 }
 
 /// \brief the direct ELF writer, several times faster than aiebu (the experts' sequences are written every call)
@@ -211,7 +210,7 @@ struct npu_prefill::Impl {
                     message += ": " + flm::npu::ert_failure_detail();
                     flm::npu::ert_failure_detail().clear();
                 }
-                throw std::runtime_error(message);
+                throw npu_error(message);
             }
         }
         configured = ov::OP_DQ;

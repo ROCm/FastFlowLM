@@ -393,6 +393,7 @@ model::~model() = default;
 
 int model::max_length() const { return s_->max_len; }
 int model::position() const { return (int)s_->tokens.size(); }
+const std::vector<int>& model::tokens() const { return s_->tokens; }
 
 void model::set_max_length(int max_len) {
     if (max_len <= 0) throw std::runtime_error("qwen4_moe: max length must be positive");

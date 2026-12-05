@@ -98,6 +98,7 @@ set_target_properties(qwen4_moe_npu PROPERTIES
 target_include_directories(qwen4_moe_npu PUBLIC
     ${CMAKE_SOURCE_DIR}/../../include
     ${XRT_INCLUDE_DIR} ${HRX_INCLUDE_DIRS} ${FLM_BOOST_INCLUDE_DIR}
+    ${CMAKE_SOURCE_DIR}/../../../aie2p-launchlib/launchlib/include
 )
 
 # Add AVX2 specific definitions and flags

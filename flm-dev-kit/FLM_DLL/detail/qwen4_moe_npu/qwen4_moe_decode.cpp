@@ -378,15 +378,14 @@ struct npu_decode::Impl {
         ert_cmd_state st = ERT_CMD_STATE_TIMEOUT;
         try { st = run.wait(std::chrono::milliseconds(WAIT_MS)); } catch (const std::exception& e) { std::fprintf(stderr, "qwen4_moe npu wait: %s\n", e.what()); }
         if (st != ERT_CMD_STATE_COMPLETED) {
-            const char* sf = std::getenv("Q4M_SUSPECT_FILE");
-            const std::string path = sf ? sf : std::string(std::getenv("HOME") ? std::getenv("HOME") : "/tmp") + "/.npu_suspect";
-            if (FILE* f = std::fopen(path.c_str(), "w")) {
-                std::fprintf(f, "qwen4_moe %s run state %d\n", PROF_NAME[cat], (int)st);
-                std::fclose(f);
-            }
+            if (const char* sf = std::getenv("Q4M_SUSPECT_FILE"))
+                if (FILE* f = std::fopen(sf, "w")) {
+                    std::fprintf(f, "qwen4_moe %s run state %d\n", PROF_NAME[cat], (int)st);
+                    std::fclose(f);
+                }
             std::fprintf(stderr, "qwen4_moe npu: %s run did not complete (state %d); holding the context 90 s\n", PROF_NAME[cat], (int)st);
             std::this_thread::sleep_for(std::chrono::seconds(90));
-            throw std::runtime_error(std::string("qwen4_moe npu: ") + PROF_NAME[cat] + " run did not complete");
+            throw npu_error(std::string("qwen4_moe npu: ") + PROF_NAME[cat] + " run did not complete");
         }
         prof& p = pf[cat];
         p.calls++;

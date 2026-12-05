@@ -7,12 +7,15 @@
 #include <condition_variable>
 #include <exception>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
 
 #include "models/qwen4_moe/qwen4_moe_npu.hpp"
+#include "qwen4_moe_decode.hpp"
 #include "qwen4_moe_host.hpp"
+#include "qwen4_moe_prefill.hpp"
 
 namespace q4m {
 
@@ -83,12 +86,25 @@ struct qwen4_moe_npu::Impl {
     int MAX_L = 0;
 
     q4m::model model;
+    // the matrix products on the NPU (null: the host); prefill reads the decode's weight buffers, so it goes first
+    std::unique_ptr<q4m::npu_decode> dec;
+    std::unique_ptr<q4m::npu_prefill> pre;
     std::vector<float> logits_f32;
     buffer<bf16> logits;   // vocab_size; forward() / prefill() return a view of it
 
     q4m::compute_thread compute;   // runs model.run(); see compute_thread
 
     Impl(LM_Config config, npu_xclbin_manager* npu, int MAX_L);
+    ~Impl();
+
+    /// \brief after the load: the decode and prefill backends from xclbins/<model>/ (Q4M_NPU_DECODE=0: decode and
+    ///        prefill on the host, Q4M_NPU_PREFILL=0: prefill on the host)
+    void make_backends();
+    /// \brief the host takes every product from now on
+    void drop_backends(const std::string& why);
+    /// \brief model.run() of n tokens into logits_f32 on the compute thread. An NPU run that does not complete moves
+    ///        the engine to the host, which replays the context and runs the tokens again.
+    void run(const int* ids, int n);
 
     /// \brief logits_f32 -> logits
     buffer<bf16>& publish_logits();

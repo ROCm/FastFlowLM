@@ -195,6 +195,11 @@ inline __m512 load_bf16x16(const u16* p) {
 /// \brief the model.q4nx tensors, located in place (safetensors container)
 class q4nx_file;
 
+/// \brief an NPU run that did not complete: the pass's state is part-written, the device suspect
+struct npu_error : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 /// \brief the matrix products of one decode token on another device (the NPU): forward() and lm_head() call them for
 ///        a single token when a backend is set, and do the rest (norms, gates, attention, the delta rule) themselves
 class mv_backend {
@@ -257,6 +262,8 @@ public:
     void reset();
     /// \brief tokens so far
     int position() const;
+    /// \brief the sequence so far
+    const std::vector<int>& tokens() const;
 
     /// \brief run n tokens, in passes of at most set_chunk() tokens (the result does not depend on the chunk)
     /// \param logits if not null, [VOCAB] logits of the last token
