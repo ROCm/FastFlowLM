@@ -10,3 +10,7 @@ _site
 
 # CI compiler and download caches (actions/cache restores them here)
 .ci-cache/
+
+# Local Q4NX converter GGUF/model output artifacts (published to Hugging Face, not Git)
+flm-dev-kit/gguf_files/
+flm-dev-kit/q4nx_out/

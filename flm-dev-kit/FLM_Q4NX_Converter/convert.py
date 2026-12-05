@@ -11,13 +11,14 @@ from q4nx import create_converter
 
 
 def convert_gguf_to_q4nx(gguf_path: str, q4nx_path: str, override_model_arch:str, weights_type: str = 'language',
-                         embed_bf16: str = None, head_bf16: str = None,
+                         embed_bf16: str = None, head_bf16: str = None, ngram_gguf: str = None,
                          allow_f16_vision: bool = False, require_bf16_vision: bool = False):
     model = create_converter(gguf_path, override_model_arch)
     # Optional: take token_embd.weight from a BF16 checkpoint instead of the GGUF.
     # Set before convert() so it does not change the abstract convert() signature.
     model.embed_bf16_path = embed_bf16
     model.head_bf16_path = head_bf16
+    model.ngram_gguf_path = ngram_gguf
     model.allow_f16_vision = allow_f16_vision
     model.require_bf16_vision = require_bf16_vision
     model.convert(q4nx_path=q4nx_path, weights_type=weights_type)
@@ -67,6 +68,10 @@ def main():
     parser.add_argument('--head-bf16', dest='head_bf16', default=None,
                         help='Safetensors shard holding lm_head.weight in BF16: the output head is quantized to Q8_0 from it '
                              'instead of from the GGUF copy (MiniCPM-V-35B-A3B only, where the GGUF has it at Q6_K).')
+    parser.add_argument('--ngram-gguf', dest='ngram_gguf', default=None,
+                        help='Qwen4 only: optional sidecar GGUF holding per_layer_token_embd.weight (the PLE n-gram '
+                             'embedding table). Preserved row-wise without full dequantization into ple_ngram.q4nx '
+                             'next to model.q4nx for zero-copy mmap lookup.')
 
     args = parser.parse_args()
 
@@ -91,9 +96,11 @@ def main():
     print(f"[INFO] Converting {input_path} to {output_folder}...")
     if args.embed_bf16 and not os.path.exists(args.embed_bf16):
         parser.error(f'--embed-bf16 file does not exist: {args.embed_bf16}')
+    if args.ngram_gguf and not os.path.exists(args.ngram_gguf):
+        parser.error(f'--ngram-gguf file does not exist: {args.ngram_gguf}')
 
     model = convert_gguf_to_q4nx(input_path, output_folder, args.force_model_type, weights_type=args.weights_type,
-                         embed_bf16=args.embed_bf16, head_bf16=args.head_bf16,
+                         embed_bf16=args.embed_bf16, head_bf16=args.head_bf16, ngram_gguf=args.ngram_gguf,
                          allow_f16_vision=args.allow_f16_vision, require_bf16_vision=args.require_bf16_vision)
     verifier_name = getattr(model, 'vision_hf_verifier', None)
     if args.weights_type == 'vision' and args.verify_hf:

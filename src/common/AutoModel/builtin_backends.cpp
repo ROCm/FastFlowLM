@@ -38,6 +38,7 @@
 #include "models/qwen3_asr/flm/aie2p/qwen3_asr_npu.hpp"
 #include "models/qwen3vl/flm/aie2p/qwen3vl_npu.hpp"
 #include "models/qwen3vl_flash/flm/aie2p/qwen3vl_flash.hpp"
+#include "models/qwen4_moe/flm/aie2p/qwen4_moe_npu.hpp"
 
 #if defined(FLM_ENABLE_CORE)
 #include "models/gemma4/core/dev04/gemma4_core_backend.hpp"
@@ -86,6 +87,7 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<minicpm_v_4_7_moe_npu>(registry, "minicpm-v-4.7-moe");
     RegisterFlm<minicpm_v_4_7_bf16_npu>(registry, "minicpm-v-4.7-bf16");
     RegisterFlm<qwen3_6_moe_npu>(registry, "qwen3.6-moe");
+    RegisterFlm<qwen4_moe_npu>(registry, "qwen4-moe");
     RegisterFlm<qwen3_8mtp_npu>(registry, "qwen3.8-mtp");
     RegisterFlm<qwen3_8mtp_npu>(registry, "qwen3.8-dflash2");   // the same engine; the draft package turns the DFlash2 drafter on
     RegisterFlm<qwen3_asr_npu>(registry, "r2t2");

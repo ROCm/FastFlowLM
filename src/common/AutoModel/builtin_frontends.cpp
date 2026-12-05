@@ -29,6 +29,7 @@
 #include "AutoModel/modeling_qwen3_8mtp.hpp"
 #include "AutoModel/modeling_qwen3_asr.hpp"
 #include "AutoModel/modeling_qwen3vl.hpp"
+#include "AutoModel/modeling_qwen4_moe.hpp"
 #include "AutoModel/modeling_template_chat.hpp"
 
 #ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
@@ -88,6 +89,7 @@ void register_builtin_frontends(FrontendRegistry& registry) {
     Register<MiniCPM_OCR>(registry, "minicpm-ocr");
     Register<Qwen3_5_Omni>(registry, "qwen3.5-omni");
     Register<Qwen3_6_MOE>(registry, "qwen3.6-moe");
+    Register<Qwen4_MOE>(registry, "qwen4-moe");
     Register<Qwen3_8MTP>(registry, "qwen3.8-mtp");
     Register<Qwen3_8DFlash2>(registry, "qwen3.8-dflash2");
     Register<Qwen3_ASR>(registry, "r2t2");

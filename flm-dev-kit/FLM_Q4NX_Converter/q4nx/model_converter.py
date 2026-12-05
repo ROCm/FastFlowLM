@@ -60,6 +60,9 @@ class __Q4NX_Converter(ABC):
     # Optional safetensors file to take token_embd.weight from instead of the GGUF.
     # Set by convert.py --embed-bf16; see _load_bf16_embedding.
     embed_bf16_path: str | None = None
+    # Optional sidecar GGUF holding per_layer_token_embd.weight (e.g. Qwen4 PLE n-gram table).
+    # Set by convert.py --ngram-gguf.
+    ngram_gguf_path: str | None = None
 
     # Vision source check (see _check_vision_source_is_bf16).  The tower is shipped as bf16, so a
     # source that stores it as F16 or quantised is rounded to bf16 here and can differ from the
@@ -244,40 +247,80 @@ class __Q4NX_Converter(ABC):
                 return True 
         return False
 
-    # ---- Qwen3.5-family layer bookkeeping -----------------------------------
+    # ---- Qwen3.5 / Qwen4-family layer bookkeeping ---------------------------
     def _is_full_attention_layer(self, layer_id: int) -> bool:
-        """Full (gated softmax) attention block, as opposed to gated delta-net.
+        """Full (gated softmax / QSA) attention block, as opposed to gated delta-net.
 
         Only a full-attention block has `attn_q.weight`.  Asking the GGUF is
         right for every layout; "every Nth block" is not (d3:edge is a 0.8B-size
-        model with full attention at 2, 5, 8, 9, 10, 11).
+        model with full attention at 2, 5, 8, 9, 10, 11).  When tensors for
+        `layer_id` are not populated (e.g. metadata-only inspection), fall back
+        to `<arch>.full_attention_interval`.
         """
-        return f"blk.{layer_id}.attn_q.weight" in self.gguf_tensors
+        if f"blk.{layer_id}.attn_q.weight" in self.gguf_tensors:
+            return True
+        if (f"blk.{layer_id}.attn_qkv.weight" in self.gguf_tensors
+                or f"blk.{layer_id}.attn_qkv_gate.weight" in self.gguf_tensors
+                or f"blk.{layer_id}.ssm_out.weight" in self.gguf_tensors):
+            return False
+        for name, field in self.gguf_reader.fields.items():
+            if name.endswith(".full_attention_interval"):
+                interval = int(field.contents())
+                if interval > 0:
+                    return (layer_id + 1) % interval == 0
+        return False
 
     def _drop_mtp_tensors(self):
         """Remove the next-token-prediction (MTP) block from `gguf_tensors`.
 
         Newer llama.cpp exports append it as block `block_count - 1` and count it
         in `block_count` (`nextn_predict_layers` = 1).  It is a full-attention
-        block with extra `nextn.*` tensors, so left in it would be written as a
-        bogus extra decoder layer `model.layers.<block_count - 1>` (and, for the
-        modulo layer rule, converted as a delta-net layer).  Converters that use
-        the MTP head keep it themselves (see qwen38.py) and do not call this.
+        block with extra `nextn.*` tensors (e.g. `blk.{N}.nextn.eh_proj`,
+        `blk.{N}.nextn.hc_head_*` on `qwen4exp`, or top-level `nextn.*`), so left
+        in it would be written as a bogus extra decoder layer.  Converters that
+        use the MTP head keep it themselves (see qwen38.py) and do not call this.
         """
         n_mtp = 0
         for name, field in self.gguf_reader.fields.items():
             if name.endswith(".nextn_predict_layers"):
                 n_mtp = int(field.contents())
-        if n_mtp <= 0:
+
+        # Detect any explicit `nextn.*` or `blk.{N}.nextn.*` tensors even if
+        # `nextn_predict_layers` is absent or not folded into `block_count`.
+        mtp_bids = {
+            int(m.group(1))
+            for t in self.gguf_tensors.values()
+            if (m := re.match(r"^blk\.(\d+)\.nextn\.", t.name))
+        }
+        top_nextn = [k for k, t in self.gguf_tensors.items() if t.name.startswith("nextn.")]
+
+        first = None
+        if mtp_bids:
+            first = min(mtp_bids)
+        elif n_mtp > 0 and getattr(self, "num_layers", 0) > n_mtp:
+            first = self.num_layers - n_mtp
+
+        drop = list(top_nextn)
+        if first is not None:
+            drop.extend(
+                k for k, t in self.gguf_tensors.items()
+                if (m := re.match(r"^blk\.(\d+)\.", t.name)) and int(m.group(1)) >= first
+            )
+
+        if not drop:
             return
-        first = self.num_layers - n_mtp
-        drop = [k for k, t in self.gguf_tensors.items()
-                if (m := re.match(r"^blk\.(\d+)\.", t.name)) and int(m.group(1)) >= first]
+
+        seen = set()
         for k in drop:
-            del self.gguf_tensors[k]
-        print(f"[INFO] Dropped {len(drop)} tensors of the MTP block (blk.{first}..): "
-              f"this model has no use for them, {first} decoder layers remain")
-        self.num_layers = first
+            if k not in seen and k in self.gguf_tensors:
+                del self.gguf_tensors[k]
+                seen.add(k)
+
+        if first is not None and getattr(self, "num_layers", None) is not None:
+            self.num_layers = min(self.num_layers, first)
+        tag = f"blk.{first}.." if first is not None else "nextn.*"
+        print(f"[INFO] Dropped {len(seen)} tensors of the MTP block ({tag}): "
+              f"this model has no use for them, {getattr(self, 'num_layers', '?')} decoder layers remain")
 
     # ---- token_embd fidelity -------------------------------------------------
     # The embedding is the one big tensor q4nx stores as plain BF16, so whatever
@@ -1447,10 +1490,11 @@ def get_model_arch_from_gguf(reader: GGUFReader, override_model_arch:str="") -> 
 
 
     # Map the architecture string to ModelArch enum
-    for arch_enum, arch_names in ModelArchNames.items():
-        for arch_name in arch_names:
-            if arch_str.lower() == arch_name.lower():
-                return _refine_size_variant(reader, arch_enum)
+    if arch_str is not None:
+        for arch_enum, arch_names in ModelArchNames.items():
+            for arch_name in arch_names:
+                if arch_str.lower() == arch_name.lower():
+                    return _refine_size_variant(reader, arch_enum)
 
 
     is_qwen35_mmproj = (arch_str is not None and arch_str.lower() == "clip"

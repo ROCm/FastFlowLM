@@ -1033,6 +1033,156 @@
                 "footprint": 20.6
             }
         },
+        "qwen4-moe": {
+            "35b-a3b": {
+                "tools": true,
+                "supported_platforms": ["aie2p"],
+                "name": "Qwen4-35B-A3B-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/Qwen4-35B-A3B-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen4-35B-A3B-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/Qwen4-35B-A3B-NPU2",
+                "size": 36500000000,
+                "flm_min_version": "1.0.15",
+                "files": [
+                    "config.json",
+                    "generation_config.json",
+                    "model.q4nx",
+                    "mtp.q4nx",
+                    "ple_ngram.q4nx",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "chat_template.jinja"
+                ],
+                "vlm": false,
+                "asr": false,
+                "default_context_length": 32768,
+                "max_prefill_len": 4096,
+                "details": {
+                    "format": "NPU2",
+                    "family": "qwen4-moe",
+                    "think": true,
+                    "think_toggleable": true,
+                    "parameter_size": "35B-A3B",
+                    "quantization_level": "Q4_K"
+                },
+                "label": [
+                    "reasoning",
+                    "tool-calling"
+                ],
+                "footprint": 21.0
+            },
+            "35b-a3b-q3": {
+                "tools": true,
+                "supported_platforms": ["aie2p"],
+                "name": "Qwen4-35B-A3B-NPU2-Q3",
+                "url": "https://huggingface.co/FastFlowLM/Qwen4-35B-A3B-NPU2-Q3",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen4-35B-A3B-NPU2-Q3/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/Qwen4-35B-A3B-NPU2-Q3",
+                "size": 32800000000,
+                "flm_min_version": "1.0.15",
+                "files": [
+                    "config.json",
+                    "generation_config.json",
+                    "model.q4nx",
+                    "mtp.q4nx",
+                    "ple_ngram.q4nx",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "chat_template.jinja"
+                ],
+                "vlm": false,
+                "asr": false,
+                "default_context_length": 32768,
+                "max_prefill_len": 4096,
+                "details": {
+                    "format": "NPU2",
+                    "family": "qwen4-moe",
+                    "think": true,
+                    "think_toggleable": true,
+                    "parameter_size": "35B-A3B",
+                    "quantization_level": "Q3_A64"
+                },
+                "label": [
+                    "reasoning",
+                    "tool-calling"
+                ],
+                "footprint": 17.0
+            },
+            "35b-a3b-16gb": {
+                "tools": true,
+                "supported_platforms": ["aie2p"],
+                "name": "Qwen4-35B-A3B-NPU2-16GB",
+                "url": "https://huggingface.co/FastFlowLM/Qwen4-35B-A3B-NPU2-16GB",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen4-35B-A3B-NPU2-16GB/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/Qwen4-35B-A3B-NPU2-16GB",
+                "size": 29900000000,
+                "flm_min_version": "1.0.15",
+                "files": [
+                    "config.json",
+                    "generation_config.json",
+                    "model.q4nx",
+                    "mtp.q4nx",
+                    "ple_ngram.q4nx",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "chat_template.jinja"
+                ],
+                "vlm": false,
+                "asr": false,
+                "default_context_length": 32768,
+                "max_prefill_len": 4096,
+                "details": {
+                    "format": "NPU2",
+                    "family": "qwen4-moe",
+                    "think": true,
+                    "think_toggleable": true,
+                    "parameter_size": "35B-A3B",
+                    "quantization_level": "Q2_HQ"
+                },
+                "label": [
+                    "reasoning",
+                    "tool-calling"
+                ],
+                "footprint": 14.5
+            },
+            "35b-a3b-16gb-lite": {
+                "tools": true,
+                "supported_platforms": ["aie2p"],
+                "name": "Qwen4-35B-A3B-NPU2-16GB-Lite",
+                "url": "https://huggingface.co/FastFlowLM/Qwen4-35B-A3B-NPU2-16GB-Lite",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen4-35B-A3B-NPU2-16GB-Lite/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/Qwen4-35B-A3B-NPU2-16GB-Lite",
+                "size": 28800000000,
+                "flm_min_version": "1.0.15",
+                "files": [
+                    "config.json",
+                    "generation_config.json",
+                    "model.q4nx",
+                    "mtp.q4nx",
+                    "ple_ngram.q4nx",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "chat_template.jinja"
+                ],
+                "vlm": false,
+                "asr": false,
+                "default_context_length": 32768,
+                "max_prefill_len": 4096,
+                "details": {
+                    "format": "NPU2",
+                    "family": "qwen4-moe",
+                    "think": true,
+                    "think_toggleable": true,
+                    "parameter_size": "35B-A3B",
+                    "quantization_level": "Q2_A32"
+                },
+                "label": [
+                    "reasoning",
+                    "tool-calling"
+                ],
+                "footprint": 13.5
+            }
+        },
         "qwen3.8-mtp": {
             "27b": {
                 "tools": true,
