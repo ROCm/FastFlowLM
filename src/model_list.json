@@ -680,7 +680,8 @@
                         "size": 3131055436,
                         "details": {
                             "quantization_level": "BF16"
-                        }
+                        },
+                        "footprint": 4.4
                     }
                 },
                 "name": "MiniCPM-V-4.7-1B-NPU2",
