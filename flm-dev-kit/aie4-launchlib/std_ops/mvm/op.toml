@@ -37,6 +37,37 @@ program = "mvm mvm_glu"
 api = "norm_metadata"
 status = "general"
 
+[designs.bf16w]
+namespace = "mvm_bf16w"
+programs = ["mvm_bf16w", "mvm_bf16w_glu"]
+kernels = ["mvm_bf16w", "mvm_bf16w_glu"]
+seq = "host/mvm_bf16w_seq.hpp"
+config = "config.toml"
+tests = ["test_mvm_bf16w"]
+test_ops = ["rms_add"]
+[designs.bf16w.io]
+in = { x = "bf16", w = "mm_wb", h = "bf16", add = "bf16", gamma = "bf16" }
+out = { y = "bf16", xh = "bf16" }
+notes = "The calls of design bf16 (mvm_bf16w::metadata, norm_metadata, Segment) with bf16 W in mm's packed layout, empty head block (mm::pack_rows(K, dst, w, nullptr, 0, M), K % 128 == 0; GLU: mm::pack_glu_rows). K a multiple of 128, at most X_K (X_K may exceed 3 D)."
+[[designs.bf16w.combo]]
+name = "bf16w_default"
+types = { x = "bf16", w = "mm_wb", h = "-", add = "-", gamma = "-", y = "bf16", xh = "-" }
+mode = ""
+program = "mvm_bf16w mvm_bf16w_glu"
+api = "metadata"
+status = "general"
+[[designs.bf16w.combo]]
+name = "bf16w_norm"
+types = { x = "-", w = "mm_wb", h = "bf16", add = "bf16", gamma = "bf16", y = "bf16", xh = "bf16" }
+mode = ""
+program = "mvm_bf16w mvm_bf16w_glu"
+api = "norm_metadata"
+status = "general"
+
 [presets.mvm]
 design = "bf16"
+config = "config.toml"
+
+[presets.mvm_bf16w]
+design = "bf16w"
 config = "config.toml"

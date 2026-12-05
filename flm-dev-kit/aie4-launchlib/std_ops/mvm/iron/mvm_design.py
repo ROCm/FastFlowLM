@@ -1,5 +1,5 @@
 #
-# mvm/iron/mvm_design.py -- y = W x, W in Q4_K chunks, on the 12 cores of npu3.
+# mvm/iron/mvm_design.py -- y = W x, W in Q4_K chunks (design bf16) or bf16 (design bf16w), on the 12 cores of npu3.
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
@@ -17,6 +17,9 @@ kernel/q4k_kernel.hpp) and the host (host/mvm_seq.hpp) include
 Programs (PROGRAMS): mvm; mvm_glu (iron/mvm_glu_design.py), where each
 64-row panel of W is [32 gate | 32 up] rows and its y is the 32 values
 h = bf16(bf16(act(gate)) up) (the dense MLP's gate | up).
+Design bf16w: mvm_bf16w and mvm_bf16w_glu, the same dataflow with bf16 W in
+mm's packed layout ([M / 64 panels][K / 32 steps][64 n][32 k], knob W_BF16):
+a chunk is STEPS steps (CHUNK_K = 128 k, 16 KiB), one MMAC a step, no dequant.
 
 Activation: the RTP word has a 2-bit field ACT for the launch (the same for all
 segments). ACT_NONE (0): y as it is (mvm), or gate x up (mvm_glu). ACT_GELU (1):
@@ -127,7 +130,7 @@ I32 = np.dtype[np.int32]
 # The model numbers in the config: {key: (type, doc)}
 CONFIG = {
     "D": (int, "Hidden size: K of norm mode."),
-    "X_K": (int, "K of the x store: the largest K. K of a call is a multiple of CHUNK_K, at most X_K."),
+    "X_K": (int, "K of the x store: the largest K. K of a call is a multiple of CHUNK_K, at most X_K (any size: X_LEN = max(3 D, X_K))."),
     "EPS": (float, "Epsilon of the RMS norm in norm mode."),
 }
 
@@ -135,6 +138,7 @@ FIRST_ROW = 2  # array row of the first core
 # The kernel keeps X_K / CHUNK_K q4k::XChunk on the stack: 12 KiB holds X_K 6144 (aiecc measured X_K 9216 at
 # 14464 B, 2026-11-16); above 6144, 1 KiB more for each 1024 of X_K (stack_bytes()).
 STACK_BYTES = 12288
+STACK_BYTES_BF16W = 2048  # the bf16w kernel keeps nothing of X_K on the stack
 
 
 def stack_bytes(x_k):
@@ -161,31 +165,41 @@ MT_LOCK_Y_FREE, MT_LOCK_Y_FULL = 2, 10
 MT_LOCK_W_FREE, MT_LOCK_W_FULL = 18, 26
 
 
-# The knobs of each program: GLU
-PROGRAMS = {"mvm": 0, "mvm_glu": 1}
+# The knobs of each program: (GLU, W_BF16)
+PROGRAMS = {"mvm": (0, 0), "mvm_glu": (1, 0), "mvm_bf16w": (0, 1), "mvm_bf16w_glu": (1, 1)}
 
 
 def make_numbers(config, program):
     n = Numbers(program, f"mvm/iron/{program}_design.py")
     n.load_config(config, CONFIG, RENAMED)
     n.add("PROGRAM", program, "The name of this program in the package.")
-    n.add("GLU", PROGRAMS[program], "1: a panel is [PANEL_ROWS / 2 gate | PANEL_ROWS / 2 up] rows; y is h = act(g) u.")
+    glu, w_bf16 = PROGRAMS[program]
+    n.add("GLU", glu, "1: a panel is [PANEL_ROWS / 2 gate | PANEL_ROWS / 2 up] rows; y is h = act(g) u.")
+    n.add("W_BF16", w_bf16, "1: W is bf16 in mm's packed layout (design bf16w); 0: Q4_K chunks.")
     add_act_codes(n, "RTP act field", none_note=" (mvm: y; mvm_glu: h = g u)")
-    # The Q4_K chunk (q4nx/q4k_chunk.hpp)
     n.add("PANEL_ROWS", 64, "Rows of a panel and of a chunk (the MMAC lanes).")
-    n.add("TILE_K", 32, "k of a group (the MMAC depth).")
-    n.add("CHUNK_K", 256, "k of a chunk (one super-block).")
-    n.add("TILES", n.CHUNK_K // n.TILE_K, "Groups of a chunk.")
-    n.add("CHUNK_WORDS", 2368, "int32 of a chunk: s | m | S | M, then q.")
-    n.add("SM_WORDS", 320, "int32 of the s | m | S | M part of a chunk.")
-    n.add("Q_WORDS", n.CHUNK_WORDS - n.SM_WORDS, "int32 of the q part of a chunk (after s | m | S | M).")
-    n.add("S_OFF", 1024, "Byte offset of the bf16 S of the rows in a chunk (the s | m bytes come first).")
-    n.add("M_OFF", 1152, "Byte offset of the bf16 M of the rows in a chunk.")
-    n.add("STAGE_BYTES", 64, "Bytes of a staging insert (and of a q load).")
-    n.add("SM_INSERTS", n.S_OFF // n.STAGE_BYTES, "Staging inserts of the s | m bytes of a chunk.")
-    n.add("Q_GROUP_READS", n.PANEL_ROWS * n.TILE_K // 2 // n.STAGE_BYTES, "64-byte loads of the q of a group.")
-    n.add("PICK_LANES", 32, "Rows (and lanes) of the picker matrix (bf16).")
-    assert n.Q_WORDS * 4 == n.TILES * n.Q_GROUP_READS * n.STAGE_BYTES
+    if w_bf16:
+        # mm's packed layout: a panel is [K / TILE_K steps][PANEL_ROWS n][TILE_K k] bf16
+        n.add("TILE_K", 32, "k of a step (the MMAC depth): a step is [PANEL_ROWS n][TILE_K k] bf16, 4 KiB.")
+        n.add("CHUNK_K", 128, "k of a chunk (STEPS steps, 16 KiB): the K granule of a call.")
+        n.add("STEPS", n.CHUNK_K // n.TILE_K, "Steps (MMACs) of a chunk.")
+        n.add("STEP_LEN", n.PANEL_ROWS * n.TILE_K, "bf16 of a step.")
+        n.add("CHUNK_WORDS", n.PANEL_ROWS * n.CHUNK_K // 2, "int32 of a chunk.")
+    else:
+        # The Q4_K chunk (q4nx/q4k_chunk.hpp)
+        n.add("TILE_K", 32, "k of a group (the MMAC depth).")
+        n.add("CHUNK_K", 256, "k of a chunk (one super-block).")
+        n.add("TILES", n.CHUNK_K // n.TILE_K, "Groups of a chunk.")
+        n.add("CHUNK_WORDS", 2368, "int32 of a chunk: s | m | S | M, then q.")
+        n.add("SM_WORDS", 320, "int32 of the s | m | S | M part of a chunk.")
+        n.add("Q_WORDS", n.CHUNK_WORDS - n.SM_WORDS, "int32 of the q part of a chunk (after s | m | S | M).")
+        n.add("S_OFF", 1024, "Byte offset of the bf16 S of the rows in a chunk (the s | m bytes come first).")
+        n.add("M_OFF", 1152, "Byte offset of the bf16 M of the rows in a chunk.")
+        n.add("STAGE_BYTES", 64, "Bytes of a staging insert (and of a q load).")
+        n.add("SM_INSERTS", n.S_OFF // n.STAGE_BYTES, "Staging inserts of the s | m bytes of a chunk.")
+        n.add("Q_GROUP_READS", n.PANEL_ROWS * n.TILE_K // 2 // n.STAGE_BYTES, "64-byte loads of the q of a group.")
+        n.add("PICK_LANES", 32, "Rows (and lanes) of the picker matrix (bf16).")
+        assert n.Q_WORDS * 4 == n.TILES * n.Q_GROUP_READS * n.STAGE_BYTES
     # x and y
     n.add("X_LEN", max(3 * n.D, n.X_K),
           "bf16 of the x slot: [h | r | w] in norm mode (then padding when X_K > 3 D); else x, sent again to fill the slot.")
@@ -263,12 +277,12 @@ def chain(block, at, direction, channel, bds):
 
 def design(n, trace_size=0):
     chunk_bytes = 4 * n.CHUNK_WORDS
-    pick_len = n.PICK_LANES * n.PICK_LANES
+    q4k = not n.W_BF16
 
     w_ty = np.ndarray[(chunk_bytes,), U8]
     x_ty = np.ndarray[(n.X_LEN,), BF16]
     y_ty = np.ndarray[(n.Y_SLOT_LEN,), BF16]  # [pad | header | y]
-    pick_ty = np.ndarray[(pick_len,), BF16]
+    pick_ty = np.ndarray[(n.PICK_LANES * n.PICK_LANES,), BF16] if q4k else None
     rtp_ty = np.ndarray[(n.RTP_LEN,), I32]
     pp_ty = np.ndarray[(n.PP_LEN,), I32]
     mt_y_ty = np.ndarray[(n.ROWS * n.Y_LEN,), BF16]     # one y panel of each core
@@ -277,10 +291,11 @@ def design(n, trace_size=0):
     @device(AIEDevice.npu3)
     def _():
         obj = f"{n.PROGRAM}.o"
-        mvm = external_func("mvm_core", inputs=[w_ty, w_ty, x_ty, y_ty, rtp_ty, pick_ty, pp_ty] + [np.int32] * 6,
-                            link_with=obj)
+        mvm = external_func("mvm_core", inputs=[w_ty, w_ty, x_ty, y_ty, rtp_ty] + ([pick_ty] if q4k else []) +
+                            [pp_ty] + [np.int32] * 6, link_with=obj)
         zero_int32 = external_func("zero_int32", inputs=[pp_ty, np.int32], link_with=obj)
-        make_pick = external_func("make_pick", inputs=[pick_ty], link_with=obj)
+        if q4k:
+            make_pick = external_func("make_pick", inputs=[pick_ty], link_with=obj)
 
         shims = [tile(c, 0) for c in range(n.COLS)]
         mems = [tile(c, 1) for c in range(n.COLS)]
@@ -309,7 +324,7 @@ def design(n, trace_size=0):
                 w = [buffer(ct, w_ty, name=f"mv_w{i}_{tag}", mem_bank=1 + i) for i in range(2)]
                 xl = buffer(ct, x_ty, name=f"mv_x_{tag}", mem_bank=3)
                 y = buffer(ct, y_ty, name=f"mv_y_{tag}", mem_bank=3)
-                pick = buffer(ct, pick_ty, name=f"mv_pick_{tag}", mem_bank=3)
+                pick = [buffer(ct, pick_ty, name=f"mv_pick_{tag}", mem_bank=3)] if q4k else []
                 rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, r))
                 pp = buffer(ct, pp_ty, name=f"mv_pp_{tag}")
 
@@ -320,13 +335,14 @@ def design(n, trace_size=0):
                 y_prod = lock(ct, lock_id=LOCK_Y_PROD, init=1)
                 y_cons = lock(ct, lock_id=LOCK_Y_CONS, init=0)
 
-                @core(ct, stack_size=stack_bytes(n.X_K))
+                @core(ct, stack_size=stack_bytes(n.X_K) if q4k else STACK_BYTES_BF16W)
                 def _():
                     zero_int32(pp, n.PP_LEN)  # one time: the BD chains start at slot 0
-                    make_pick(pick)
+                    if q4k:
+                        make_pick(pick[0])
                     for _ in range_(sys.maxsize):  # one iteration a launch: x starts it (the RTP word is there)
                         use_lock(x_cons, LockAction.AcquireGreaterEqual, value=1)
-                        mvm(w[0], w[1], xl, y, rtp, pick, pp,
+                        mvm(w[0], w[1], xl, y, rtp, *pick, pp,
                             *[constant(CORE_LOCK_BASE + i) for i in
                               (LOCK_W_PROD, LOCK_W_CONS, LOCK_X_PROD, LOCK_Y_PROD, LOCK_Y_CONS)],
                             constant(n.PKT_Y[r]))

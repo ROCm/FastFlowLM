@@ -9,6 +9,8 @@
 // each panel: PANEL_ROWS rows bf16(act(y)), or with GLU, the PANEL_ROWS / 2 values
 // h = bf16(bf16(act(gate)) up) of a [gate | up] panel (act: ACT_NONE, ACT_GELU, ACT_SILU). Norm mode: the slot
 // is [h | r | w], and the kernel makes x = rmsnorm(h + r) w.
+// W format (W_BF16 of the params header; the .cc defines MVM_W_BF16 to match): Q4_K chunks (q4k_kernel.hpp), or
+// bf16 chunks of mm's packed layout, STEPS steps of [PANEL_ROWS n][TILE_K k], one MMAC a step (bf16w_chunk).
 //
 // Before you include this file, include the params header of the program and
 // set the alias: namespace params = <program>;  (mvm/iron/mvm_design.py has
@@ -18,12 +20,23 @@
 
 #pragma once
 
+#ifdef MVM_W_BF16
+#include <aie_api/aie.hpp>
+#include <stdint.h>
+#else
 #include "q4k_kernel.hpp"
+#endif
 
 namespace mvm_kernel {
 using namespace params;
-using q4k::acc32_t;
-using q4k::f32x32;
+#ifdef MVM_W_BF16
+static_assert(W_BF16 == 1, "MVM_W_BF16 and the params header disagree");
+#else
+static_assert(W_BF16 == 0, "MVM_W_BF16 and the params header disagree");
+#endif
+using acc_t = aie::accum<accfloat, PANEL_ROWS>;
+using acc32_t = aie::accum<accfloat, 32>;
+using f32x32 = aie::vector<float, 32>;
 using bf16x32 = aie::vector<bfloat16, 32>;
 inline constexpr int STEP = 64; // bf16 of a loop step (two vectors)
 inline constexpr int ACT_LANES = PANEL_ROWS / 2; // lanes of an activation vector: the gate lanes, then the up lanes
@@ -85,6 +98,49 @@ static inline __attribute__((always_inline)) void add_norm(bfloat16 *restrict o,
   }
 }
 
+#ifdef MVM_W_BF16
+/// y += the PANEL_ROWS rows of one bf16 chunk (STEPS steps of [PANEL_ROWS n][TILE_K k]) against x[CHUNK_K].
+/// The staging of step s + 1 is loaded while the MMAC of step s runs (dqmm's mm_chunk). zero: y starts at 0.
+static inline __attribute__((always_inline)) void bf16w_chunk(v64accfloat &y, const bfloat16 *restrict w,
+                                                              const bfloat16 *restrict x, int zero) {
+  load_staging((v64bfloat16 *)w);
+#pragma unroll
+  for (int s = 0; s < STEPS - 1; s++) {
+    staging_to_matrix_m32x64bfloat16();
+    load_staging((v64bfloat16 *)(w + (s + 1) * STEP_LEN));
+    y = mac_conf(*(const v32bfloat16 *)(x + s * TILE_K), y, zero);
+    zero = 0;
+  }
+  staging_to_matrix_m32x64bfloat16();
+  y = mac_conf(*(const v32bfloat16 *)(x + (STEPS - 1) * TILE_K), y, zero);
+}
+
+// act in fp32 (bf16w): act(g) = g sigmoid(z), z = g (silu) or 2 sqrt(2 / pi) (g + 0.044715 g^3) (GELU, tanh form:
+// 1 + tanh(t) = 2 sigmoid(2 t)). sigmoid: e = 2^(-|z| log2 e), r = 1 / (1 + e) by two Newton steps from a linear
+// guess (mm's and dqmm's GLU code); sigmoid = r (z >= 0) or e r. The NLF tanh of design bf16 is 1e-2 off.
+inline constexpr float NEG_LOG2E = -1.4426950408889634f;
+inline constexpr float RCP_C0 = 24.0f / 17.0f, RCP_C1 = 8.0f / 17.0f;
+static inline __attribute__((always_inline)) f32x32 act_f32(f32x32 g, int act) {
+  if (act == ACT_NONE)
+    return g;
+  f32x32 z = g;
+  if (act == ACT_GELU) {
+    const f32x32 g2 = aie::mul(g, g).to_vector<float>();
+    acc32_t c(aie::broadcast<float, 32>(2 * GELU_C));
+    z = aie::mul(g, aie::mac(c, g2, 2 * GELU_C * GELU_K).to_vector<float>()).to_vector<float>();
+  }
+  const f32x32 e = aie::exp2<float>(
+      aie::min(aie::mul(z, NEG_LOG2E).to_vector<float>(), aie::mul(z, -NEG_LOG2E).to_vector<float>()));
+  const f32x32 d = aie::add(e, 1.0f); // [1, 2]
+  f32x32 r = aie::msc(acc32_t(aie::broadcast<float, 32>(RCP_C0)), d, RCP_C1).to_vector<float>();
+#pragma unroll
+  for (int it = 0; it < 2; it++)
+    r = aie::mul(r, aie::msc(acc32_t(aie::broadcast<float, 32>(2.0f)), d, r).to_vector<float>()).to_vector<float>();
+  const f32x32 sig = aie::select(r, aie::mul(e, r).to_vector<float>(), aie::lt(z, 0.0f));
+  return aie::mul(g, sig).to_vector<float>();
+}
+#endif
+
 } // namespace mvm_kernel
 
 /// pp[0 .. n) = 0. The core calls it one time, before its loop.
@@ -93,8 +149,10 @@ extern "C" void zero_int32(int32_t *p, int32_t n) {
     p[i] = 0;
 }
 
+#ifndef MVM_W_BF16
 /// The picker matrix of q4k::chunk. The core calls it one time.
 extern "C" void make_pick(bfloat16 *pick) { q4k::make_pick(pick); }
+#endif
 
 namespace mvm_kernel {
 
@@ -105,7 +163,7 @@ namespace mvm_kernel {
 /// packet header in word Y_HDR_IDX and the data at Y_DATA_OFFSET; the MM2S BD sends both. The xh bit of the
 /// RTP word: at the end, send [x | h'] (XH_LEN bf16) through the y slot in pieces of Y_LEN, packet PKT_XH.
 inline void launch(uint8_t *restrict w0, uint8_t *restrict w1, bfloat16 *xl, bfloat16 *restrict y_out,
-                   const int32_t *restrict rtp, const bfloat16 *restrict pick, int32_t *restrict pp,
+                   const int32_t *restrict rtp, [[maybe_unused]] const bfloat16 *restrict pick, int32_t *restrict pp,
                    int32_t w_prod, int32_t w_cons, int32_t x_prod, int32_t y_prod, int32_t y_cons, int32_t y_pkt) {
   using namespace params;
   bfloat16 *restrict yd = y_out + Y_DATA_OFFSET;
@@ -122,13 +180,27 @@ inline void launch(uint8_t *restrict w0, uint8_t *restrict w1, bfloat16 *xl, bfl
     aie::set_rounding(rm);
   }
   if (panels > 0) {
+#ifndef MVM_W_BF16
     // The x part of a chunk is the same for each panel: make it one time (on the stack, bank 0).
     q4k::XChunk xc[X_K / CHUNK_K];
     for (int c = 0; c < chunks; ++c)
       xc[c] = q4k::x_chunk(xl + c * CHUNK_K);
+#endif
     uint8_t *const w[2] = {w0, w1};
 #pragma clang loop min_iteration_count(1)
     for (int p = 0; p < panels; ++p) {
+#ifdef MVM_W_BF16
+      v64accfloat ya = undef_v64accfloat();
+#pragma clang loop min_iteration_count(1)
+      for (int c = 0; c < chunks; ++c) {
+        const int si = pp[PP_IDX_W];
+        pp[PP_IDX_W] = si ^ 1;
+        acquire_greater_equal(w[si], w_cons, 1);
+        mvm_kernel::bf16w_chunk(ya, (const bfloat16 *)w[si], xl + c * CHUNK_K, c == 0);
+        release(w[si], w_prod, 1);
+      }
+      const mvm_kernel::acc_t y(ya);
+#else
       q4k::acc_t y = aie::zeros<accfloat, PANEL_ROWS>();
 #pragma clang loop min_iteration_count(1)
       for (int c = 0; c < chunks; ++c) {
@@ -138,8 +210,28 @@ inline void launch(uint8_t *restrict w0, uint8_t *restrict w1, bfloat16 *xl, bfl
         q4k::chunk(y, w[si], xl + c * CHUNK_K, xc[c], pick);
         release(w[si], w_prod, 1);
       }
+#endif
       acquire_greater_equal(y_out, y_prod, 1);
       *y_hdr = y_pkt;
+#ifdef MVM_W_BF16
+      {
+        // g, u fp32: GLU h = bf16(bf16(act(g)) u); else y = bf16(act(y))
+        using namespace mvm_kernel;
+        const aie::rounding_mode rm = aie::get_rounding();
+        aie::set_rounding(aie::rounding_mode::conv_even);
+        const aie::vector<float, PANEL_ROWS> yf = y.to_vector<float>();
+        const f32x32 a0 = act_f32(yf.extract<32>(0), act);
+        if constexpr (GLU) {
+          acc32_t s;
+          s.from_vector(acc32_t(a0).to_vector<bfloat16>());
+          aie::store_v(yd, aie::mul(s.to_vector<float>(), yf.extract<32>(1)).to_vector<bfloat16>());
+        } else {
+          aie::store_v(yd, acc32_t(a0).to_vector<bfloat16>());
+          aie::store_v(yd + 32, acc32_t(act_f32(yf.extract<32>(1), act)).to_vector<bfloat16>());
+        }
+        aie::set_rounding(rm);
+      }
+#else
       if constexpr (GLU) {
         // h = bf16(bf16(act(g)) u)
         using namespace mvm_kernel;
@@ -160,6 +252,7 @@ inline void launch(uint8_t *restrict w0, uint8_t *restrict w1, bfloat16 *xl, bfl
         aie::store_v(yd + ACT_LANES, activate<ACT_LANES>(yb.extract<ACT_LANES>(1), act));
         aie::set_rounding(rm);
       }
+#endif
       release(y_out, y_cons, 1);
     }
   }
@@ -180,11 +273,18 @@ inline void launch(uint8_t *restrict w0, uint8_t *restrict w1, bfloat16 *xl, bfl
 __attribute__((noinline)) static void trace_sync0() { event0(); }
 __attribute__((noinline)) static void trace_sync1() { event1(); }
 
-/// One launch of a core (arguments: mvm_kernel::launch).
+/// One launch of a core (arguments: mvm_kernel::launch; bf16w has no picker).
+#ifdef MVM_W_BF16
+extern "C" void mvm_core(uint8_t *restrict w0, uint8_t *restrict w1, bfloat16 *xl, bfloat16 *restrict y_out,
+                         const int32_t *restrict rtp, int32_t *restrict pp, int32_t w_prod, int32_t w_cons,
+                         int32_t x_prod, int32_t y_prod, int32_t y_cons, int32_t y_pkt) {
+  const bfloat16 *pick = nullptr;
+#else
 extern "C" void mvm_core(uint8_t *restrict w0, uint8_t *restrict w1, bfloat16 *xl, bfloat16 *restrict y_out,
                          const int32_t *restrict rtp, const bfloat16 *restrict pick, int32_t *restrict pp,
                          int32_t w_prod, int32_t w_cons, int32_t x_prod, int32_t y_prod, int32_t y_cons,
                          int32_t y_pkt) {
+#endif
   trace_sync0(); // trace sync points (make trace): the start and the end of the launch
   mvm_kernel::launch(w0, w1, xl, y_out, rtp, pick, pp, w_prod, w_cons, x_prod, y_prod, y_cons, y_pkt);
   trace_sync1();

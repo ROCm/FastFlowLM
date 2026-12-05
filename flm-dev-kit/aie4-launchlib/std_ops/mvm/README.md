@@ -1,4 +1,4 @@
-# mvm — Q4_K matrix-vector product on 12 cores
+# mvm — matrix-vector product on 12 cores (Q4_K W: design bf16; bf16 W: design bf16w)
 
 `iron/mvm_design.py` has the floorplan and the mem tile channel rules. It
 writes `gen/<program>_params.hpp`, which the kernel (`kernel/mvm_core.hpp`)
@@ -60,7 +60,7 @@ The rms_add app with L = 1 folded into the projection after it: h'
 = h + r, x = rmsnorm(h') norm_w, `xh_out` = `[x | h']` (2 x 2048 bf16, as rms
 writes it), then every segment against x. One call instead of two.
 
-- The x slot (core L1) is X_LEN = 3 D bf16 (X_K <= 3 D), and
+- The x slot (core L1) is X_LEN = max(3 D, X_K) bf16 (any X_K builds; bank 3), and
   the host fills it whole. Norm mode sends h, r, w (MM2S 0 BDs 0..2), then
   X_LEN - 3 D bf16 of padding (the first ones of h) if the slot is larger
   (BD 3). Plain mode sends x `reps` = X_LEN / K times (one BD), then
@@ -90,7 +90,7 @@ runlists of 16), 2026-10-29:
 
 ## Qwen3.5-4B config (2026-11-02, history: that engine is not in this tree)
 
-D = 2560, X_K = 9216, so X_LEN was 9216 bf16 (18 KiB in core bank 3; X_LEN is 3 D now). Norm mode sent h, r, w,
+D = 2560, X_K = 9216, so X_LEN was 9216 bf16 (18 KiB in core bank 3; X_LEN = max(3 D, X_K)). Norm mode sent h, r, w,
 then 1536 bf16 of h. us/call, best of 10 runlists of 16 (one run):
 
 | call | us |
@@ -104,3 +104,50 @@ then 1536 bf16 of h. us/call, best of 10 runlists of 16 (one run):
 
 M = 2560 gives only 10 rounds for 3 columns (4 / 3 / 3), so the K = 9216 call
 gets ~53 GB/s.
+
+## Design bf16w: bf16 W (2026-12-04, std issue 003, request minicpm_4_7 `mvm_bf16_decode`)
+
+Programs `mvm_bf16w`, `mvm_bf16w_glu` (preset package `mvm_bf16w`, namespace `mvm_bf16w::`, header
+`host/mvm_bf16w_seq.hpp`). The same floorplan, sequence, norm mode, Segment list and act codes as design bf16; only W
+and the activation arithmetic differ. Knob `W_BF16` in `PROGRAMS` (`iron/mvm_design.py`); the kernel is
+`kernel/mvm_core.hpp` with `MVM_W_BF16` defined (`kernel/mvm_bf16w.cc`, `mvm_bf16w_glu.cc`). The Q4_K images are
+byte-identical to the build before the change (48 of 48 `.img` equal at the default config).
+
+- W: mm's packed layout with an empty head block, `[M / 64][K / 32][64 n][32 k]` bf16 = `mm::pack_rows(K, dst, w,
+  nullptr, 0, M)` (K % 128 == 0, no bias); GLU `mm::pack_glu_rows`. The bytes prefill `mm` reads.
+- A chunk is 128 k (4 steps, 16 KiB; `CHUNK_K`, the K granule of a call). Core slots w0 / w1 16 KiB in banks 1 / 2;
+  mem tile 2 x 4 x 16 KiB. One shim BD a panel (K x 128 B, up to 1.9 MB at K 7680: shim length field 32 bits).
+- Kernel: per step `load_staging` (4 KiB) + one bf16 MMAC (`bf16w_chunk`, dqmm's `mm_chunk` pattern); ~250 cycles
+  a 16 KiB chunk (disassembly: 128 `vldb za` + 4 `mmac.f`), about 60 B a cycle a core; DDR needs 9.5. Not core bound.
+  PM 5088 B (`mvm_bf16w`), 4800 B (`_glu`); stack measured 512 B of 2048.
+- Activation in fp32 (unlike design bf16): g, u stay fp32 sums; act(g) = g sigmoid(z), z = g (silu) or
+  2 sqrt(2/pi)(g + 0.044715 g^3) (GELU tanh form), sigmoid by `aie::exp2` + two Newton steps (mm's GLU code).
+  GLU: h = bf16(bf16(act(g)) u). Design bf16 keeps its NLF tanh on bf16(g) and multiplies bf16(u): against fp64 it
+  is 1.1e-2 (GELU) / 1.6e-2 (silu) rel L2 at |g| ~ 0.6, and GLU act 0 3e-3 (u rounded first); bf16w: 1.7e-3 /
+  1.6e-3, GLU act 0 1.8e-8, silu 1.0e-3 to 1.2e-3 (HW 2026-12-04). Design bf16 is unchanged (its callers' bits).
+- X_K: any multiple of 256 (x slot X_LEN = max(3 D, X_K) in bank 3 with the y slot: X_LEN up to about 15 K).
+
+Test: `host/test_mvm_bf16w.cpp` (`make test DESIGN=bf16w` or `PKG=mvm_bf16w`): `--plain M[+M..]xK,..`, `--norm M[+M..],..`,
+`--glu M,..`, `--act N`, `--calls N`, `--big-calls N`. Random bf16 W and x against fp64 sums (rel L2 <= 2e-3); norm:
+`[x | h']` and y bit-identical to rms_add (L = 1) + a plain call; the cold check call equals the reruns bit for bit.
+Timing: 1 cold + N reruns into a poisoned y, median of 5 runlists, then a mixed runlist; CPU reference last.
+
+Measured (HW 2026-12-04, minicpm_4_7 config D 1024 X_K 3584, 5 `make test` runs, all PASS, y hashes equal in all;
+machine shared, load 2-3.6; the Q4_K design in the same session ran 20-30 % slower than its 11-14 benchmark):
+
+| call | us (median of the 5 runs) | GB/s of W | % of model (7 us + W / 137 GB/s) |
+|---|---:|---:|---:|
+| plain 6144 + 2048 x 1024 (qkv + z) | 155.9 | 107.6 | 83 |
+| plain 1024 x 2048 (out_proj / o_proj) | 54.5 | 77.0 | 69 |
+| plain 1024 x 3584 (down_proj) | 79.8 | 92.0 | 74 |
+| norm 5120 x 1024 (full-attn qkv) | 105.1 | 99.7 | 80 |
+| glu 7168 x 1024, silu (gate \| up) | 141.5 | 103.7 | 80 |
+| plain 248320 x 1024 (lm_head) | 4208.6 | 120.8 | 88 |
+| norm 248320 x 1024 (final norm + lm_head) | 4201.6 | 121.0 | 89 |
+
+What limits it (probes, same day): one round alone (256 x 2048, one column) 24.3 us; three rounds on three columns
+(768 x 2048) 41.4 us: the columns share DDR at ~115-120 GB/s today; 256 x 128 (no W) 13.8 us is the fixed cost
+(launch, x, y, `fill_idle`). Panel size does not matter (K 1024 / 1152 / 1280 / 1408 / 2048 / 3584 at ~25 MB: 110-113
+GB/s), so the 16 KiB-aligned panels do not collide in DDR. Small M has few rounds: 1024 rows = 4 rounds = 2 / 1 / 1
+on the columns. Next to try (not done): spread the panels of a small M over all 12 cores (a partial round needs a
+mem tile y chain that is not a fixed 4-core ring).

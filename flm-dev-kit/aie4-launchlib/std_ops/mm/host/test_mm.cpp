@@ -26,7 +26,8 @@
 // Lines: AB|shape|variant tag|L|N|K|bias|act|planned image|variant|kind|median us|min us|same
 //
 //   test_mm.exe --package DIR [--mode check|ab] [--shapes qkv,...] [--L 1,33,64,...] [--extras 1] [--static 0|1] [--calls 100]
-//               [--iters 5] [--rounds 3] [--prune 2.5] [--all-images 1] [--cases K:N:bias:act,...]
+//               [--iters 5] [--rounds 3] [--prune 2.5] [--all-images 1] [--cases K:N:bias:act[:glu[:s]],...]
+// A --cases entry with a 6th field s runs with row strides (x K + 64, y width + 128), as the engines' padded rows.
 // --all-images 1 (check): every image that holds K runs and is checked against the CPU, not only the planned one.
 // --only-image NAME (check): the cases run on this image only (all its y groups; a case it does not hold is skipped). With --wbufs both
 //   and --mixed-variant 99 the mixed runlist of the image changes the number of W buffers at each call.
@@ -250,10 +251,13 @@ int main(int argc, char **argv) {
   std::vector<std::string> want = split(shapes);
   std::vector<Shape> table = kShapes;
   std::vector<std::string> custom_names;
-  for (const std::string &c : split(cases_arg)) { // K:N:bias:act[:glu]
+  std::vector<std::string> strided_names; // --cases with a 6th field "s": x and y rows with a stride (K + 64, width + 128)
+  for (const std::string &c : split(cases_arg)) { // K:N:bias:act[:glu[:s]]
     const std::vector<std::string> f = split(c, ':');
     const bool g = f.size() > 4 && f[4] != "0";
-    custom_names.push_back(std::string(g ? "g" : "c") + f[0] + "x" + f[1]);
+    const bool st = f.size() > 5 && f[5] == "s";
+    custom_names.push_back(std::string(g ? "g" : "c") + (st ? "s" : "") + f[0] + "x" + f[1]);
+    if (st) strided_names.push_back(custom_names.back());
     table.push_back({nullptr, std::stoi(f[0]), std::stoi(f[1]), (Act)std::stoi(f[3]), f[2] != "0", g});
   }
   for (size_t i = 0; i < custom_names.size(); ++i) table[kShapes.size() + i].name = custom_names[i].c_str();
@@ -495,7 +499,8 @@ int main(int argc, char **argv) {
   for (const Shape &s : table) {
     if (!want.empty() && std::find(want.begin(), want.end(), s.name) == want.end()) continue;
     if (want.empty() && !custom_names.empty() && &s < table.data() + kShapes.size()) continue; // --cases only: just those
-    if (with_def) add_cases(s, Var{"def", s.act, s.bias, false, {}}, ints(lens));
+    const bool strided = std::find(strided_names.begin(), strided_names.end(), s.name) != strided_names.end();
+    if (with_def) add_cases(s, Var{"def", s.act, s.bias, strided, {}}, ints(lens));
     if (extras && !ab && custom_names.empty())
       for (const auto &[name, v] : kExtras)
         if (std::string(name) == s.name) add_cases(s, v, !extras_lens.empty() ? ints(extras_lens) : v.lens.empty() ? ints(lens) : v.lens);

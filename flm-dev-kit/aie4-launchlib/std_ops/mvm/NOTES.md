@@ -1,5 +1,9 @@
 # mvm: notes
 
+> 2026-12-04: second design `bf16w` (bf16 W in mm's packed layout; programs `mvm_bf16w`, `mvm_bf16w_glu`; preset
+> `mvm_bf16w`; std issue 003, request minicpm_4_7 `mvm_bf16_decode`). README "Design bf16w" has the design, the test and
+> the numbers. Design bf16 (Q4_K): images byte-identical to before, `make test` 5/5 PASS (default config).
+
 > STATE 2026-11-14 (step 9 check): 2 programs, `mvm` and `mvm_glu`. Key `X_K` (4096; it was `K_MAX`). Activation codes 0 none, 1 GELU, 2 silu (`common/act_codes.py`). `make test` 6 PASS, 0 timeouts.
 > Final speed: 256 x 2048 13.5 us (10.5 us with `fill_idle` OFF; "State today" below is the value of 2026-11-12), 8192 x 2048 83.7 us, lm_head 248320 x 2048 2161 us (136 GB/s, 100 % of model;
 > [../../BENCHMARK_2026-11-14.md](../../BENCHMARK_2026-11-14.md)). The norm-mode "slowdown" at 2048 rows was a test artefact (fixed: 29.2 us). Overview: [../../HANDOVER.md](../../HANDOVER.md).
@@ -52,6 +56,7 @@ The old notes give one date range (11-06 to 11-09) for the first four rows.
 | 11-18 | xs once a launch | kernel: x 2^k (bf16) of all chunks made one time in `launch()` (in place in plain mode, over gamma in norm mode); `chunk()` takes xs. Removes a serial 8 x 15-bundle loop from each chunk | interleaved A/B, 3 rounds, median [range]: 2048 x 2048 30.3 [30.1-30.5] -> 29.6 [29.5-30.0]; 512 x 2048 16.2 -> 15.8; 2048 x 4096 49.3 -> 48.8; 8192 x 2048 84.7 -> 83.7; glu act 2 mix 29.4 -> 28.6; norm: noise | bit-exact (all y and out hashes equal); about 110 cycles less a chunk for the 2nd and later panels of a launch. REVERTED (user, 2026-11-19): gain too small for a DDR-bound op; the kernel stays as before |
 | 11-19 | FIX: W and y as circuits | design: W of rows 1..3 and the y of 11 cores are circuit flows (were packet flows); the y BD of these cores sends data only. Host: the W BD has a packet only on row `SHIM_X`. Kernel: no change | norm 8192 + 4096: 122.5 -> 122.2 us (noise); y and out hashes equal for `mvm` and `mvm_glu` | not a speed change: it removes the arbiter deadlock (section 7) |
 | 2026-11-29 | single-uC `DES_SYNC` bundling + `rerun=true` | host (`mvm_seq.hpp`): `rerun = true` on `metadata` and `norm_metadata`; per-column prologue (`4` RTP words + `x`/`xh` BDs) as 1 `DES_SYNC` + queue pushes; each `(round, col)` (`4` W BDs + `1` y BD) as 1 `DES_SYNC` + queue pushes with token `MaskWrite32` once per column. Kernel and DMA order unchanged | same session (1 cold + 100 reruns; 20 reruns for `lm_head`): plain `256x2048` `14.0 -> 13.6`, `2048x2048` `31.2 -> 29.9`, `2048x4096` `50.2 -> 49.1` (98.7 GB/s); norm `8192+4096` `124.5 -> 122.2` (mix `127.5 -> 120.2`), `9216` `96.5 -> 95.3`, `2048` `32.6 -> 31.2`, `mvm_glu 2048` `33.1 -> 31.2`, `lm_head 248320` `2217.3 -> 2186.3 us` (-31.0 us; mix `2212.0 -> 2171.1`); all FNV hashes identical (`--act 0, 1, 2` PASS; verified 2026-11-29, HW run) | cuts 5 per-BD `spread` jobs per `(round, col)` to 1 `DES_SYNC` job and enables `rerun` by default |
+| 2026-12-04 | design `bf16w` | new design: bf16 W (16 KiB chunks of 4 MMAC steps), fp32 act / GLU, X_K above 3 D; design bf16 untouched (`MVM_W_BF16` blocks, byte-identical images) | minicpm config (D 1024, X_K 3584): qkv + z 16.8 MB 155.9 us (108 GB/s); lm_head 248320 x 1024 4208.6 us (121 GB/s); glu 7168 141.5 us; 5/5 + 15/15 PASS | DDR bound at today's ~115-120 GB/s; see README "Design bf16w" |
 
 - Other shapes of the 11-11 / 11-12 rows and the direct A/B of 11-11: [NOTES_ARCHIVE.md](NOTES_ARCHIVE.md) section 2. All are bit-exact (FNV hash of y equal).
 - The packed RTP word also removed the RTP lock. The x lock in the core body replaced a `wait_x()` in the kernel.
@@ -134,6 +139,10 @@ the quiet-machine numbers: [NOTES_ARCHIVE.md](NOTES_ARCHIVE.md) section 3. Floor
 5. Shorter x (send only K values). The core x BD has a fixed length, so a short send hangs. Gain below 0.2 us (model).
 6. Small M with large K (Qwen3.5-4B config, 2560 x 9216, 2026-11-02): 10 rounds for 3 columns, about 53 GB/s. No work done.
 7. Engine: the warm cost (6.4 us a call). One program for all Q4_K calls is not an option (user).
+8. (2026-12-04) Design bf16 act accuracy: its GELU / silu (NLF `aie::tanh<bfloat16>` on bf16 g) is 1.1e-2 / 1.6e-2 rel L2
+   against fp64 at |g| ~ 0.6 (bf16w test probe); its GLU multiplies bf16(u) (3e-3 at act 0). bf16w does both in fp32
+   (README). Changing bf16 would change the bits of Qwen3.5's `mvm_glu` calls: not done; needs an issue from its owner.
+9. (2026-12-04) Small M (1024 rows = 4 rounds: 2 / 1 / 1 on the columns): 69-74 % of model. Spread panels over 12 cores.
 
 ## 7. Known faults and limits
 
@@ -172,7 +181,10 @@ the quiet-machine numbers: [NOTES_ARCHIVE.md](NOTES_ARCHIVE.md) section 3. Floor
 - Test (HW, 2026-11-14, codes 0 none, 1 GELU, 2 silu): `make test ARGS="--act N"` 6 PASS for each N; `mvm_glu` 3 PASS each.
   rel L2: `mvm` plain 1.6e-3 to 1.8e-3; norm 1.29e-5 / 2.95e-5 (GELU) / 7.88e-5 (silu); `mvm_glu` norm 2.09e-5 / 3.14e-5 / 8.79e-5.
   Not tested: act 1 or 2 with other shapes than the test defaults.
-- Limit. M and K are multiples of 256. K <= `X_K`. At most 5 segments a call.
+- Limit. M and K are multiples of 256 (bf16w: K of 128). K <= `X_K`. At most 5 segments a call.
+- Test (HW 2026-12-04). One TIMEOUT seen when this test ran without `flock /tmp/npu_hw.lock` while another agent's NPU
+  test ran, and once in the next run; then 5 `make test` + 15 direct runs (under the lock) all PASS. Run tests directly
+  only under the lock that `make test` takes.
 - Test. `make test` also builds and runs rms_add (`TEST_OPS`). Do not build rms_add at the same time.
   `make -C gdn_decode/bf16 test` builds the package of this op too (its `test_gdn_then_mvm`, since 2026-11-12).
 - Trace. The Python trace sequence in `iron/mvm_design.py` is a copy of `host/mvm_seq.hpp`. Change both together.

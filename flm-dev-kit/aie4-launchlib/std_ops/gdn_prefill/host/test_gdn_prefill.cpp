@@ -25,6 +25,7 @@
 // the fp32 scaled model of the old kernel (printed only) is not run above 4096 tokens (it is slow).
 //
 //   test_gdn_prefill.exe --package DIR [--L 1,2,5,8,15,16,31,32,33,100,256,2048,2048s,4095,..,16384] [--calls N]
+//       [--ab-row R]   (bf16 a row of ab, default 2 V_HEADS; the engines pass 64, columns >= 2 V_HEADS are NaN)
 //
 //===----------------------------------------------------------------------===//
 
@@ -133,12 +134,15 @@ int main(int argc, char **argv) {
   std::string package, Ls = "1,2,5,8,15,16,17,31,32,33,37,100,256,2048,2048s,4095,4096,4097,8192,16384,"
                              "8v3,32v5,64v1,64v33,100v64,512v470,2048v1949,2048v31";
   int calls = 100;
+  int ab_row = 2 * gdn_prefill::V_HEADS; // bf16 a row of ab; columns >= 2 V_HEADS hold NaN (must not be read)
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string o = argv[i];
     if (o == "--package") package = argv[i + 1];
     else if (o == "--L") Ls = argv[i + 1];
     else if (o == "--calls") calls = std::atoi(argv[i + 1]);
+    else if (o == "--ab-row") ab_row = std::atoi(argv[i + 1]);
   }
+  std::printf("V_HEADS %d QK_HEADS %d D %d ab_row %d\n", H, QKH, gdn_prefill::D, ab_row);
   // the cases: "L" or "Ls" (slow gates)
   std::vector<std::string> list;
   {
@@ -180,7 +184,7 @@ int main(int argc, char **argv) {
         const int L = std::stoi(name);
         const bool slow = name.back() == 's';
         const int Lp = (L + gdn_prefill::T - 1) / gdn_prefill::T * gdn_prefill::T;
-        Case c{L, Lp, xrt::ext::bo{device, (size_t)Lp * QKV_ROW * 2}, xrt::ext::bo{device, (size_t)Lp * 2 * H * 2},
+        Case c{L, Lp, xrt::ext::bo{device, (size_t)Lp * QKV_ROW * 2}, xrt::ext::bo{device, (size_t)Lp * ab_row * 2},
                xrt::ext::bo{device, kStateFloats * 4}, xrt::ext::bo{device, (size_t)Lp * O_ROW * 2}, {}};
         if (const size_t at = name.find('v'); at != std::string::npos) {
           c.V = std::stoi(name.substr(at + 1));
@@ -192,18 +196,20 @@ int main(int argc, char **argv) {
           c.abw_v.sync(XCL_BO_SYNC_BO_TO_DEVICE);
         }
         for (size_t i = 0; i < (size_t)Lp * QKV_ROW; ++i) c.qkv.map<uint16_t *>()[i] = cpux::to_bf16(nd(gen));
-        for (int t = 0; t < Lp; ++t)
+        for (int t = 0; t < Lp; ++t) {
           for (int h = 0; h < H; ++h) {
             // slow: softplus(a + dt) ~ 1e-3 (decay ~ 0.999), beta ~ 0.98
-            c.ab.map<uint16_t *>()[t * 2 * H + h] = cpux::to_bf16(slow ? 0.5f * nd(gen) - 7.0f : nd(gen) - 2.0f);
-            c.ab.map<uint16_t *>()[t * 2 * H + H + h] = cpux::to_bf16(slow ? nd(gen) + 4.0f : 1.5f * nd(gen));
+            c.ab.map<uint16_t *>()[t * ab_row + h] = cpux::to_bf16(slow ? 0.5f * nd(gen) - 7.0f : nd(gen) - 2.0f);
+            c.ab.map<uint16_t *>()[t * ab_row + H + h] = cpux::to_bf16(slow ? nd(gen) + 4.0f : 1.5f * nd(gen));
           }
+          for (int i = 2 * H; i < ab_row; ++i) c.ab.map<uint16_t *>()[t * ab_row + i] = 0x7fc0;
+        }
         c.S0.resize(kStateFloats);
         for (size_t i = 0; i < kStateFloats; ++i) c.S0[i] = 0.05f * nd(gen);
         // The rows L (V) .. Lp - 1 are read but not part of the call: NaN (a kernel that uses them fails)
         const size_t used = c.V ? c.V : L;
         for (size_t i = used * QKV_ROW; i < (size_t)Lp * QKV_ROW; ++i) c.qkv.map<uint16_t *>()[i] = 0x7fc0;
-        for (size_t i = used * 2 * H; i < (size_t)Lp * 2 * H; ++i) c.ab.map<uint16_t *>()[i] = 0x7fc0;
+        for (size_t i = used * ab_row; i < (size_t)Lp * ab_row; ++i) c.ab.map<uint16_t *>()[i] = 0x7fc0;
         c.qkv.sync(XCL_BO_SYNC_BO_TO_DEVICE);
         c.ab.sync(XCL_BO_SYNC_BO_TO_DEVICE);
         cases.emplace(name, std::move(c));
@@ -211,7 +217,7 @@ int main(int argc, char **argv) {
       Case &c = cases.at(name);
       const std::string key = std::format("gdn_prefill_{}", name);
       auto add = [&](const std::string &app_key, int L, bool rerun) {
-        auto meta = std::make_unique<gdn_prefill::metadata>(L, 2 * H, Bind{0, 0}, Bind{1, 0}, Bind{2, 0}, Bind{3, 0},
+        auto meta = std::make_unique<gdn_prefill::metadata>(L, ab_row, Bind{0, 0}, Bind{1, 0}, Bind{2, 0}, Bind{3, 0},
                                                             Bind{4, 0});
         meta->rerun = rerun;
         apps.emplace(app_key, npu.create_app(std::move(meta)));
@@ -260,8 +266,8 @@ int main(int argc, char **argv) {
     std::vector<float> a(alpha.size()), b(alpha.size()), abf((size_t)n * H * 3);
     for (int t = 0; t < n; ++t)
       for (int h = 0; h < H; ++h) {
-        a[(size_t)t * H + h] = cpux::from_bf16(c.ab.map<uint16_t *>()[t * 2 * H + h]);
-        b[(size_t)t * H + h] = cpux::from_bf16(c.ab.map<uint16_t *>()[t * 2 * H + H + h]);
+        a[(size_t)t * H + h] = cpux::from_bf16(c.ab.map<uint16_t *>()[t * ab_row + h]);
+        b[(size_t)t * H + h] = cpux::from_bf16(c.ab.map<uint16_t *>()[t * ab_row + H + h]);
         alpha[(size_t)t * H + h] = a[(size_t)t * H + h];
         beta[(size_t)t * H + h] = b[(size_t)t * H + h];
       }
