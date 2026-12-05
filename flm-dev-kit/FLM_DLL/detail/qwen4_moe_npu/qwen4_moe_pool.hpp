@@ -1,0 +1,209 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
+
+/// \file qwen4_moe_pool.hpp
+/// \brief the threads of the host steps of a prefill pass, which sleep when idle (a copy of minicpm5_moe_npu's
+///        host_pool: inline code is not shared across engines)
+/// \note Not OpenMP: libgomp's default team keeps spinning for a while after each region, and in a prefill pass every
+///       region is followed by an NPU run: the spinning cores starve the threads that feed the NPU (the command writers,
+///       the driver) and slow the host steps around the runs too (2K prefill 5.43 s with the default policy, 3.86 s with
+///       OMP_WAIT_POLICY=passive). The policy is read at process start, before this library loads, so it cannot be set
+///       from here. A pass of one token keeps its few OpenMP threads (waking a whole pool costs more than its work).
+///       Results depend on the thread count at the rounding level (-ffast-math: vector and scalar tails of a part
+///       round differently), as with OpenMP's static schedule.
+#pragma once
+
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdlib>
+#include <exception>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <type_traits>
+#include <utility>
+#include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+namespace q4m {
+
+/// \brief threads of the pool: OpenMP's default (FLM_PREFILL_THREADS overrides)
+inline int pool_threads() {
+    static const int nt = [] {
+#ifdef _OPENMP
+        int n = omp_get_max_threads();
+#else
+        int n = (int)std::thread::hardware_concurrency();
+#endif
+        if (const char* env = std::getenv("FLM_PREFILL_THREADS")) {
+            const int v = std::atoi(env);
+            if (v > 0) n = v;
+        }
+        return n < 1 ? 1 : n;
+    }();
+    return nt;
+}
+
+class host_pool {
+public:
+    explicit host_pool(int threads) : T(std::max(1, threads)) {
+        for (int t = 1; t < T; t++) workers.emplace_back([this, t] { _work(t); });
+    }
+    ~host_pool() {
+        stop.store(true);
+        gen.fetch_add(1, std::memory_order_release);
+        gen.notify_all();
+        for (std::thread& w : workers) w.join();
+    }
+    host_pool(const host_pool&) = delete;
+    host_pool& operator=(const host_pool&) = delete;
+    int threads() const { return T; }
+
+    /// \brief f(begin, end, part) over [0, n) in threads() contiguous parts (part 0 on the caller), like an OpenMP
+    ///        static schedule; returns when all are done
+    /// \note One job at a time: callers on other threads wait; f must not call run().
+    template <typename F>
+    void run(int64_t n, F&& f) {
+        using Fn = std::remove_reference_t<F>;
+        if (n <= 0) return;
+        if (T == 1 || n == 1) {
+            f((int64_t)0, n, 0);
+            return;
+        }
+        std::lock_guard<std::mutex> lock(busy);
+        job_fn = [](void* ctx, int64_t b, int64_t e, int p) { (*static_cast<Fn*>(ctx))(b, e, p); };
+        job_ctx = (void*)std::addressof(f);
+        job_n = n;
+        pending.store(T - 1, std::memory_order_relaxed);
+        gen.fetch_add(1, std::memory_order_release);
+        gen.notify_all();
+        _part(0);
+        for (int left; (left = pending.load(std::memory_order_acquire)) != 0;) pending.wait(left, std::memory_order_acquire);
+    }
+
+private:
+    void _part(int p) const {
+        const int64_t b = job_n * p / T, e = job_n * (p + 1) / T;
+        if (b < e) job_fn(job_ctx, b, e, p);
+    }
+    void _work(int t) {
+        uint32_t seen = 0;
+        for (;;) {
+            gen.wait(seen, std::memory_order_acquire);
+            seen = gen.load(std::memory_order_acquire);
+            if (stop.load()) return;
+            _part(t);
+            if (pending.fetch_sub(1, std::memory_order_acq_rel) == 1) pending.notify_one();
+        }
+    }
+
+    const int T;
+    std::vector<std::thread> workers;
+    std::atomic<uint32_t> gen{0};
+    std::atomic<int> pending{0};
+    std::atomic<bool> stop{false};
+    std::mutex busy;
+    // the job of generation gen; every worker takes part, so none is read while written
+    void (*job_fn)(void*, int64_t, int64_t, int) = nullptr;
+    void* job_ctx = nullptr;
+    int64_t job_n = 0;
+};
+
+/// \brief one thread for a job that overlaps the caller's work (a decode pass's PLE products overlap layer 0); started on
+///        the first post(), joined by the destructor
+class side_thread {
+public:
+    side_thread() = default;
+    ~side_thread() {
+        if (!worker.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lock(m);
+            stop = true;
+        }
+        cv.notify_all();
+        worker.join();
+    }
+    side_thread(const side_thread&) = delete;
+    side_thread& operator=(const side_thread&) = delete;
+
+    /// \brief run f on the thread; the previous job must have been waited for
+    void post(std::function<void()> f) {
+        if (!worker.joinable()) worker = std::thread([this] { _work(); });
+        {
+            std::lock_guard<std::mutex> lock(m);
+            job = std::move(f);
+            busy = true;
+            error = nullptr;
+        }
+        cv.notify_all();
+    }
+    /// \brief wait for the posted job (none: returns at once); rethrows its exception
+    void wait() {
+        std::unique_lock<std::mutex> lock(m);
+        cv.wait(lock, [this] { return !busy; });
+        if (error) std::rethrow_exception(std::exchange(error, nullptr));
+    }
+
+private:
+    void _work() {
+        std::unique_lock<std::mutex> lock(m);
+        for (;;) {
+            cv.wait(lock, [this] { return stop || (busy && job); });
+            if (stop) return;
+            std::function<void()> f = std::move(job);
+            job = nullptr;
+            lock.unlock();
+            std::exception_ptr e;
+            try {
+                f();
+            } catch (...) {
+                e = std::current_exception();
+            }
+            lock.lock();
+            error = e;
+            busy = false;
+            cv.notify_all();
+        }
+    }
+
+    std::thread worker;
+    std::mutex m;
+    std::condition_variable cv;
+    std::function<void()> job;
+    std::exception_ptr error;
+    bool busy = false, stop = false;
+};
+
+/// \brief the pool, pool_threads() wide, made on first use (one pass runs at a time: the engine's compute thread)
+inline host_pool& pool() {
+    static host_pool p(pool_threads());
+    return p;
+}
+
+/// \brief f(i) for i in [0, n): static parts on the pool when wide, else on the caller
+template <typename F>
+void par_for(int64_t n, F&& f, bool wide = true) {
+    if (!wide) {
+        for (int64_t i = 0; i < n; i++) f(i);
+        return;
+    }
+    pool().run(n, [&](int64_t b, int64_t e, int) {
+        for (int64_t i = b; i < e; i++) f(i);
+    });
+}
+
+/// \brief f(i, part) for i in [0, n), handed out one at a time to the pool's threads (uneven items)
+template <typename F>
+void par_dynamic(int64_t n, F&& f) {
+    std::atomic<int64_t> next{0};
+    pool().run(std::min<int64_t>(n, pool().threads()), [&](int64_t, int64_t, int p) {
+        for (int64_t i = next.fetch_add(1); i < n; i = next.fetch_add(1)) f(i, p);
+    });
+}
+
+}  // namespace q4m

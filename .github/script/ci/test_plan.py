@@ -24,7 +24,7 @@ def real_catalog() -> dict[str, dict]:
 # every family needed one (a model's pull request cannot carry the line:
 # npu_test/ is in devkit_swap.py's SWAP_CI_PATHS). A new family needs no line
 # now; drop a family here once its entry is in src/model_list.json.
-PR_CHAT_AHEAD_OF_CATALOG = {"minicpm-v-4.7-bf16", "qwen3.5-dflash2"}
+PR_CHAT_AHEAD_OF_CATALOG = {"minicpm-v-4.7-bf16", "minicpm-v-4.7-q80", "qwen3.5-dflash2"}
 
 
 class Tables(unittest.TestCase):
@@ -58,6 +58,8 @@ def plan(tier="pr", families=(), **kw) -> Plan:
         Model(id="big:8b", family="big", size=8e9),
         Model(id="d3:lite", family="d3", size=0.8e9),
         Model(id="d3:huge", family="d3", size=60e9),
+        Model(id="nemotron3.5-bolt-dflash:e4b", family="gemma4e-dflash", size=9e9),
+        Model(id="nemotron3.5-bolt-dflash-flash:e4b", family="gemma4e-dflash-flash", size=9e9),
         Model(id="new-oga-hipep:70b", family="qwen3", size=70e9, backend="oga-hipep"),
         Model(id="qwen3.5-oga-hipep:9b", family="qwen3.5", size=7.5e9, backend="oga-hipep"),
     )}
@@ -65,6 +67,17 @@ def plan(tier="pr", families=(), **kw) -> Plan:
 
 
 class Required(unittest.TestCase):
+    def test_dflash_tags_join_the_api_suite_when_touched(self):
+        bolt = plan(families=["gemma4e-dflash"])
+        self.assertIn("nemotron3.5-bolt-dflash:e4b", bolt.suite("api"))
+
+        flash = plan(families=["gemma4e-dflash-flash"])
+        self.assertIn("nemotron3.5-bolt-dflash-flash:e4b", flash.suite("api"))
+
+        untouched = plan()
+        self.assertNotIn("nemotron3.5-bolt-dflash:e4b", untouched.suite("api"))
+        self.assertNotIn("nemotron3.5-bolt-dflash-flash:e4b", untouched.suite("api"))
+
     def test_a_new_model_runs_even_when_its_family_is_not_touched(self):
         p = plan(required=["big:120b", "d3:huge"])
         # "big" is in no PR_CHAT entry, so it gets its smallest model too.

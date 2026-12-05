@@ -344,6 +344,16 @@
         "prefill_overlay.xclbin": "xclbins-MiniCPM5_prefill_overlay"
       }
     },
+    "qwen4:35b-a3b": {
+      "folder": "Qwen4-35B-A3B-NPU2",
+      "kernels": {
+        "decode.xclbin": "xclbins-Qwen4_decode_layer",
+        "prefill_overlay.xclbin": "xclbins-Qwen4_prefill_overlay",
+        "vision_mm.xclbin": "xclbins-MM_host7_mt_variant_bias_QWEN3_6_35B-VISION-MM",
+        "vision_attn.xclbin": "xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_6_35B-VISION-ATTENTION"
+      },
+      "vlm": true
+    },
     "gemma3:1b": {
       "folder": "Gemma3-1B-NPU2",
       "kernels": {

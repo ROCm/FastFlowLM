@@ -859,6 +859,18 @@
         "xclbins-Qwen3_8_vision_mm"
       ]
     },
+    "Qwen4/decode_layer": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen4_decode_layer"
+      ]
+    },
+    "Qwen4/prefill_overlay": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen4_prefill_overlay"
+      ]
+    },
     "SMOLVLA/expert": {
       "model_types": [],
       "artifacts": [

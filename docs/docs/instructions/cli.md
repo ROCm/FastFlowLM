@@ -219,6 +219,19 @@ Then send requests naming the NPU or GPU model (for example `qwen3.5:4b` and `qw
 
 ---
 
+### 🧭 Automatic Model Routing (`--auto-model`, `--auto-models`) (Experimental)
+
+Opt into automatic per-request model routing on `POST /v1/chat/completions` (`model: "auto"`) and enable the side-effect-free `POST /v1/route` preview endpoint:
+
+```shell
+flm serve qwen3.5:4b --max-loaded-models 2 --decision d3:mini --auto-model
+flm serve qwen3.5:4b --max-loaded-models 2 --decision d3:mini --auto-model --auto-models "qwen3.5:4b,qwen3.5-oga-hipep:9b"
+```
+
+Both flags are serve-only, and `--auto-models` requires `--auto-model`. See [Automatic Model Routing](server/auto_model_routing.md) for capability filtering, `d3` classification, busy-device bypass, and response headers.
+
+---
+
 ### 🔌 Show Server Port 
 
 Show current FLM port (default) in PowerShell:  

@@ -613,6 +613,7 @@ ENGINES = {
     ("minicpm_v_4_7_q80", "minicpm_v_q80"):   ("minicpm-v-4.7-q80",),
     ("minicpm_ocr",):                        ("minicpm-ocr",),
     ("minicpm5_moe", "minicpm5"):            ("minicpm5",),
+    ("qwen4_moe", "qwen4"):                  ("qwen4",),
     ("qwen3_6_moe",):                        ("qwen3.6-moe",),
     # qwen3.8-dflash2 is the same engine with a draft package (Qwen3_8DFlash2 derives from Qwen3_8MTP).
     ("qwen3_8mtp", "qwen3_8_mtp"):           ("qwen3.8-mtp", "qwen3.8-dflash2"),
@@ -655,6 +656,13 @@ CORE_FAMILIES = {
     "qwen3": ("qwen3",),
     "qwen35": ("qwen3.5",),
     "qwen36": ("qwen3.6-moe",),
+}
+
+# Frontend sources that hold more than their engine's frontend:
+# modeling_gemma4e_dflash.cpp also implements Gemma4e_DFlash_Flash, and both
+# run its _speculative_loop.
+FRONTEND_FAMILIES = {
+    "gemma4e_dflash": ("gemma4e-dflash", "gemma4e-dflash-flash"),
 }
 
 # Subsystems outside the per-engine layout, each serving one family.
@@ -1303,6 +1311,8 @@ def engine_families(path: str, xclbin_families: dict[str, set]) -> Optional[tupl
         return f"{parts[3]} core backend", CORE_FAMILIES[parts[3]]
     if top in ("include", "common") and sub == "AutoModel" and len(parts) == 4:
         m = re.match(r"modeling_(\w+?)(_image|_audio)?\.(hpp|cpp)$", parts[3])
+        if m and m.group(1) in FRONTEND_FAMILIES:
+            return f"frontend modeling_{m.group(1)}", FRONTEND_FAMILIES[m.group(1)]
         if m and m.group(1) in ENGINE_FAMILIES:
             return f"frontend modeling_{m.group(1)}", ENGINE_FAMILIES[m.group(1)]
         return None

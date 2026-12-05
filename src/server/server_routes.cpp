@@ -26,7 +26,23 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
     server->set_max_requests_per_connection(static_cast<unsigned>(args.max_requests_per_connection));
     server->set_cors_origins(args.cors_origins);
     auto rest_handler = std::make_shared<RestHandler>(models, downloader, args, npu_device);
+    WebServer* host_ptr = server.get();
+    rest_handler->set_route_hooks({
+        [host_ptr] { return host_ptr->accelerator_busy_state(); },
+        [host_ptr] { return host_ptr->try_acquire_decision_turn(); },
+        [host_ptr] { host_ptr->release_decision_turn(); },
+        [host_ptr](std::function<void()> task) { return host_ptr->post_turn_work(std::move(task)); },
+    });
     server->set_chat_classifier([rest_handler](const json& body) { return rest_handler->warm_chat_target(body); });
+    if (args.auto_model) {
+        server->set_chat_prepare([rest_handler](WebServer::ChatRequestState& chat,
+                                                const std::shared_ptr<CancellationToken>& token,
+                                                std::function<void(std::optional<json>, bool)> done) {
+            return rest_handler->prepare_auto_chat_route(
+                chat.body, chat.auto_routed, chat.preflighted,
+                chat.routed_rule, chat.effort_param, token, std::move(done));
+        });
+    }
 
     // Register Ollama-compatible routes
     server->register_handler("POST", "/api/show",
@@ -223,6 +239,21 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
                 rest_handler->handle_systemone_models(send_response);
         });
 
+    if (args.auto_model) {
+        server->register_handler("POST", "/v1/route",
+            [rest_handler](const http::request<http::string_body>& req,
+                          std::function<void(const json&)> send_response,
+                          std::function<void(const json&, bool)> send_streaming_response,
+                          std::shared_ptr<HttpSession> session,
+                          std::shared_ptr<CancellationToken> cancellation_token) {
+                json request_json;
+                if (!req.body().empty()) {
+                    request_json = json::parse(req.body());
+                }
+                rest_handler->handle_openai_route(request_json, send_response, cancellation_token);
+            });
+    }
+
     server->register_handler("POST", "/v1/chat/completions",
         [rest_handler](const http::request<http::string_body>& req,
                       std::function<void(const json&)> send_response,
@@ -230,8 +261,14 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
                       std::shared_ptr<HttpSession> session,
                       std::shared_ptr<CancellationToken> cancellation_token) {
             auto& chat = session->chat_request;
+            std::function<void(const std::string&)> set_route_header;
+            if (chat.auto_routed && session) {
+                set_route_header = [session](const std::string& rule) { session->set_route_header(rule); };
+            }
             rest_handler->handle_openai_chat_completion(std::move(chat.body), send_response, send_streaming_response,
-                                                       cancellation_token, chat.target);
+                                                       cancellation_token, chat.target, chat.auto_routed,
+                                                       chat.preflighted, chat.effort_param, chat.routed_rule,
+                                                       std::move(set_route_header));
         });
 
     server->register_handler("POST", "/v1/messages",
