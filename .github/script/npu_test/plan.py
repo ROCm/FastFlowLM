@@ -65,6 +65,7 @@ PR_CHAT = {
     "minicpm-v-4.7-moe": None,  # 22 GB, the only model of its engine; runs when the change touches it
     "minicpm-v-4.7-bf16": None,  # 3 GB unquantized package, the only model of its engine; runs when the change touches it
     "minicpm-v-4.7-q80": None,  # 3 GB Q8_0 package, the only model of its engine; runs when the change touches it
+    "qwen4": None,            # 45 GB, the only model of its engine; runs when the change touches it
     "lfm2": "lfm2:1.2b",
     "lfm3": "lfm3:1.7b",
     "lfm2.5-tk": "lfm2.5-tk:1.2b",
