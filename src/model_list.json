@@ -677,7 +677,10 @@
                         "url": "https://huggingface.co/FastFlowLM/MiniCPM-V-4.7-1B-NPU2/resolve/aie_next",
                         "file_url": "https://huggingface.co/api/models/FastFlowLM/MiniCPM-V-4.7-1B-NPU2/tree/aie_next",
                         "ms_url": null,
-                        "size": 3131055436
+                        "size": 3131055436,
+                        "details": {
+                            "quantization_level": "BF16"
+                        }
                     }
                 },
                 "name": "MiniCPM-V-4.7-1B-NPU2",
