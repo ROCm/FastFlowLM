@@ -60,6 +60,11 @@ file(GLOB SOURCES
     "*.cpp"
     "../vision_common/norm.cpp"
 )
+set(MTP_DRAFT_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../gemma4e_dflash/mtp_draft.cpp")
+list(APPEND SOURCES "${MTP_DRAFT_SRC}")
+set_source_files_properties("${MTP_DRAFT_SRC}" PROPERTIES
+    COMPILE_OPTIONS "$<$<BOOL:${MSVC}>:/fp:precise>$<$<NOT:$<BOOL:${MSVC}>>:-fno-fast-math>"
+)
 file(GLOB HEADERS "../../include/*.hpp" "*.hpp")
 
 

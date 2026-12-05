@@ -455,6 +455,48 @@ prefill kernels, which is 9 NPU hardware contexts in total.
 | `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM` | Peano |
 | `vision_mm_high_precision.xclbin` | `xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM-HIGH` | Peano |
 
+#### `gemma4-mtp:e4b` → `Gemma4-E4B-MTP-NPU2`
+
+Gemma4-E4B with the Gemma4 MTP NPU assistant drafter (engine `gemma4e_dflash`, `base_model: gemma4-it:e4b`). The base package supplies the main weights, tokenizer and chat template; this package holds only `config.json` and `mtp_weight.q4nx`. Its xclbin folder pairs the base kernel set and fused 8-row verifier (`verify.xclbin`, `lm_head_8.xclbin`) with the three assistant kernels (`mtp_projection.xclbin`, `mtp_attention.xclbin`, `mtp_ops.xclbin`).
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `attn.xclbin` | `xclbins-Gemma4_attention_DH_512_prefill` | Peano |
+| `audio_conv1d.xclbin` | `xclbins-Gemma4_conv1d_prefill` | Peano |
+| `dequant.xclbin` | `xclbins-Dequant_Q4_1_w128x512` | Peano |
+| `dequant_mm_bfp.xclbin` | `xclbins-dequant_mm_Q4_1_bfp16_GEMMA4_E4B` | Peano |
+| `layer.xclbin` | `xclbins-Gemma4_decoding_GEMMA4_E4B` | Peano |
+| `lm_head.xclbin` | `xclbins-Gemma4_lm_head_npu_bin_GEMMA4_E4B` | Peano |
+| `lm_head_8.xclbin` | `xclbins-Gemma4_lm_head_8_GEMMA4_E4B` | Peano |
+| `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
+| `mtp_attention.xclbin` | `xclbins-Gemma4_mtp_assistant_attention` | Peano |
+| `mtp_ops.xclbin` | `xclbins-Gemma4_mtp_assistant_ops` | Peano |
+| `mtp_projection.xclbin` | `xclbins-Gemma4_mtp_assistant` | Peano |
+| `swa.xclbin` | `xclbins-Gemma4_attention_DH_256_prefill` | Peano |
+| `verify.xclbin` | `xclbins-Gemma4_verify_decoding_GEMMA4_E4B` | Peano |
+| `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_GEMMA4_E4B-VISION-ATTENTION` | Peano |
+| `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM` | Peano |
+| `vision_mm_high_precision.xclbin` | `xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM-HIGH` | Peano |
+
+#### `gemma4e-mtp-flash:e4b` → `Gemma4-E4B-MTP-NPU2`
+
+Single-turn flash serving (`gemma4e_dflash_flash`) with the Gemma4 MTP NPU assistant drafter. Shares the `Gemma4-E4B-MTP-NPU2` folder and `gemma4-it:e4b` base package with `gemma4-mtp:e4b`, replacing the standalone prefill overlays with `fused_prefill.xclbin`.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `audio_conv1d.xclbin` | `xclbins-Gemma4_conv1d_prefill` | Peano |
+| `fused_prefill.xclbin` | `xclbins-Gemma4_fused_prefill` | Peano |
+| `layer.xclbin` | `xclbins-Gemma4_decoding_GEMMA4_E4B` | Peano |
+| `lm_head.xclbin` | `xclbins-Gemma4_lm_head_npu_bin_GEMMA4_E4B` | Peano |
+| `lm_head_8.xclbin` | `xclbins-Gemma4_lm_head_8_GEMMA4_E4B` | Peano |
+| `mtp_attention.xclbin` | `xclbins-Gemma4_mtp_assistant_attention` | Peano |
+| `mtp_ops.xclbin` | `xclbins-Gemma4_mtp_assistant_ops` | Peano |
+| `mtp_projection.xclbin` | `xclbins-Gemma4_mtp_assistant` | Peano |
+| `verify.xclbin` | `xclbins-Gemma4_verify_decoding_GEMMA4_E4B` | Peano |
+| `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_GEMMA4_E4B-VISION-ATTENTION` | Peano |
+| `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM` | Peano |
+| `vision_mm_high_precision.xclbin` | `xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM-HIGH` | Peano |
+
 #### `gemma4e-flash:e2b` → `Gemma4-E2B-IT-NPU2`
 
 Same checkpoint as `gemma4-it:e2b`, run by the `gemma4e_flash` engine. Gemma4

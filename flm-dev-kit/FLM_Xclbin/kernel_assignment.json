@@ -441,6 +441,46 @@
       },
       "vlm": true
     },
+    "gemma4-mtp:e4b": {
+      "folder": "Gemma4-E4B-MTP-NPU2",
+      "kernels": {
+        "attn.xclbin": "xclbins-Gemma4_attention_DH_512_prefill",
+        "audio_conv1d.xclbin": "xclbins-Gemma4_conv1d_prefill",
+        "dequant.xclbin": "xclbins-Dequant_Q4_1_w128x512",
+        "dequant_mm_bfp.xclbin": "xclbins-dequant_mm_Q4_1_bfp16_GEMMA4_E4B",
+        "layer.xclbin": "xclbins-Gemma4_decoding_GEMMA4_E4B",
+        "lm_head.xclbin": "xclbins-Gemma4_lm_head_npu_bin_GEMMA4_E4B",
+        "lm_head_8.xclbin": "xclbins-Gemma4_lm_head_8_GEMMA4_E4B",
+        "mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GENERIC",
+        "mtp_attention.xclbin": "xclbins-Gemma4_mtp_assistant_attention",
+        "mtp_ops.xclbin": "xclbins-Gemma4_mtp_assistant_ops",
+        "mtp_projection.xclbin": "xclbins-Gemma4_mtp_assistant",
+        "swa.xclbin": "xclbins-Gemma4_attention_DH_256_prefill",
+        "verify.xclbin": "xclbins-Gemma4_verify_decoding_GEMMA4_E4B",
+        "vision_mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM",
+        "vision_mm_high_precision.xclbin": "xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM-HIGH",
+        "vision_attn.xclbin": "xclbins-VisionAttention_hostAttention_whoel_array_GEMMA4_E4B-VISION-ATTENTION"
+      },
+      "vlm": true
+    },
+    "gemma4e-mtp-flash:e4b": {
+      "folder": "Gemma4-E4B-MTP-NPU2",
+      "kernels": {
+        "audio_conv1d.xclbin": "xclbins-Gemma4_conv1d_prefill",
+        "fused_prefill.xclbin": "xclbins-Gemma4_fused_prefill",
+        "layer.xclbin": "xclbins-Gemma4_decoding_GEMMA4_E4B",
+        "lm_head.xclbin": "xclbins-Gemma4_lm_head_npu_bin_GEMMA4_E4B",
+        "lm_head_8.xclbin": "xclbins-Gemma4_lm_head_8_GEMMA4_E4B",
+        "mtp_attention.xclbin": "xclbins-Gemma4_mtp_assistant_attention",
+        "mtp_ops.xclbin": "xclbins-Gemma4_mtp_assistant_ops",
+        "mtp_projection.xclbin": "xclbins-Gemma4_mtp_assistant",
+        "verify.xclbin": "xclbins-Gemma4_verify_decoding_GEMMA4_E4B",
+        "vision_mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM",
+        "vision_mm_high_precision.xclbin": "xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM-HIGH",
+        "vision_attn.xclbin": "xclbins-VisionAttention_hostAttention_whoel_array_GEMMA4_E4B-VISION-ATTENTION"
+      },
+      "vlm": true
+    },
     "gemma4e-flash:e2b": {
       "folder": "Gemma4-E2B-IT-NPU2",
       "kernels": {

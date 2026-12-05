@@ -121,6 +121,10 @@ directories:
 	mkdir -p $(BIN_DIR)
 	mkdir -p $(LIB_DIR)
 
+# Ordered FP32 accumulation and RNE BF16 rounding in host MTP layers require -fno-fast-math.
+$(LIB_DIR)/mtp_draft.o: mtp_draft.cpp | directories
+	$(CXX) $(CXX_FLAGS) -fno-fast-math -c -o $@ $<
+
 $(LIB_DIR)/%.o: %.cpp | directories
 	$(CXX) $(CXX_FLAGS) -c -o $@ $<
 
