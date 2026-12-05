@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <immintrin.h>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
@@ -260,7 +261,7 @@ void fake_quant(float* x, int n, qfmt fmt) {
             const float is = -127.0f / mx;
             for (int j = 0; j < blk; j++) v[j] = std::min(127.0f, std::nearbyint(is * v[j])) / is;
         } else {
-            const float d = amax / 127.0f, d16 = (float)(_Float16)d;
+            const float d = amax / 127.0f, d16 = _mm512_cvtss_f32(_mm512_cvtph_ps(_mm512_cvtps_ph(_mm512_set1_ps(d), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)));  // fp16 round trip
             for (int j = 0; j < blk; j++) v[j] = std::round(v[j] / d) * d16;
         }
     }
