@@ -1,0 +1,118 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+
+# Issue #1264 repro (branch pressure/issue1264-qwen3 only, never merged): qwen3:1.7b greedy with think false loops
+# on the final "####" line. Runs .github/script/issue1264_repro.py on one NPU runner per OS against a CI-built
+# package (PKG_RUN, Build and Test of the commit below). One server per runner, no deliberate hangs.
+
+name: issue1264 repro (temporary)
+
+on:
+  push:
+    branches: [pressure/issue1264-qwen3]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: issue1264-repro
+  cancel-in-progress: false
+
+env:
+  PKG_SHA: ed558b7de7abc53770abb8243e7c57a49b304461
+  PKG_RUN: "47564164798"
+  N: "200"
+
+jobs:
+  repro-lin:
+    name: Repro Linux
+    runs-on: [self-hosted, linux, x64, npu, sweep]
+    timeout-minutes: 240
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Clean workspace
+        shell: bash
+        run: rm -rf pkg pkg-dl repro-out
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/script
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: portable
+          run-id: ${{ env.PKG_RUN }}
+          github-token: ${{ github.token }}
+          path: pkg-dl
+      - name: Repro
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p pkg repro-out && tar xzf pkg-dl/*_linux.tar.gz -C pkg
+          export FLM_MODEL_PATH="${FLM_MODEL_PATH:-/scratch}"
+          echo "runner $RUNNER_NAME, $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2-), kernel $(uname -r)"
+          pgrep -a -x 'flm|flm-real' && echo "WARNING: other flm processes" || true
+          ./pkg/flm pull qwen3:1.7b || exit 1
+          python3 .github/script/issue1264_repro.py --flm-bin pkg/flm --out repro-out --n "$N" 2>&1 | tee repro-out/repro.log
+          exit ${PIPESTATUS[0]}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: issue1264-lin
+          path: repro-out
+          if-no-files-found: ignore
+          retention-days: 14
+
+  repro-win:
+    name: Repro Windows
+    runs-on: [self-hosted, windows, x64, npu, sweep]
+    timeout-minutes: 240
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Clean workspace
+        shell: powershell
+        run: Remove-Item -Recurse -Force -ErrorAction SilentlyContinue pkg, repro-out
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/script
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fastflowlm-windows-${{ env.PKG_SHA }}
+          run-id: ${{ env.PKG_RUN }}
+          github-token: ${{ github.token }}
+          path: pkg
+      - name: Repro
+        shell: powershell
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          if (-not $env:FLM_MODEL_PATH) {
+            $env:FLM_MODEL_PATH = Join-Path $env:USERPROFILE ".flm"
+            New-Item -ItemType Directory -Force $env:FLM_MODEL_PATH | Out-Null
+          }
+          Write-Host "runner $env:RUNNER_NAME"
+          Get-Process -Name flm -ErrorAction SilentlyContinue | Format-Table Id, Path
+          New-Item -ItemType Directory -Force repro-out | Out-Null
+          & pkg\flm.exe pull qwen3:1.7b
+          if ($LASTEXITCODE -ne 0) { throw "pull failed" }
+          python .github\script\issue1264_repro.py --flm-bin pkg\flm.exe --out repro-out --n $env:N *>&1 | Tee-Object -FilePath repro-out\repro.log
+          if ($LASTEXITCODE -ne 0) { throw "repro failed ($LASTEXITCODE)" }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: issue1264-win
+          path: repro-out
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Clear stale flm
+        if: always()
+        shell: powershell
+        run: |
+          $work = Split-Path (Split-Path $env:GITHUB_WORKSPACE)
+          Get-Process -Name flm -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -and $_.Path.StartsWith($work, [StringComparison]::OrdinalIgnoreCase) } |
+            Stop-Process -Force -ErrorAction SilentlyContinue
