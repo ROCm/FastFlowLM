@@ -69,6 +69,9 @@ def run(ctx) -> None:
     try:
         with ctx.server(NAME, ["-q", str(QUEUE_LEN)]) as server:
             _cases(ctx, server, primary, secondary)
+        with ctx.server(f"{NAME}-warm-npu", [primary, "--max-loaded-models", "2"]) as server:
+            with ctx.case(NAME, "warm-named-npu", primary, server) as case:
+                _warm_named_npu(server.client, primary, case)
     except ServerError as exc:
         ctx.not_attempted(NAME, models, f"server did not start: {exc}")
         raise
@@ -189,6 +192,22 @@ def _cases(ctx, server, primary: str, secondary: str | None) -> None:
 
 
 # -- cases ----------------------------------------------------------------------
+
+
+def _warm_named_npu(client, model: str, case) -> None:
+    expected = [(model, "npu")]
+    before = client.get_json("/api/ps")["models"]
+    resident = [(entry["name"], entry["details"].get("device")) for entry in before]
+    expect(resident == expected, f"expected a warm NPU model before Chat, got {resident}")
+    reply = _ask(client, model, ANSWERS[0][0])
+    served = (reply.raw or {}).get("model")
+    case.data.update(model=served, finish_reason=reply.finish_reason,
+                     completion_tokens=reply.usage.get("completion_tokens"), resident=resident)
+    expect(served == model and reply.finish_reason in ("stop", "length") and reply.content.strip(),
+           f"invalid warm reply from {served}: {reply.finish_reason}, {reply.content[:120]!r}")
+    after = client.get_json("/api/ps")["models"]
+    expect([(entry["name"], entry["details"].get("device")) for entry in after] == expected,
+           "warm Chat changed the resident model or device")
 
 
 def _queue_full(ctx, client, model: str, case) -> None:

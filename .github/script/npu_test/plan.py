@@ -64,6 +64,7 @@ PR_CHAT = {
     "qwen3.5-dflash2": None,
     "minicpm-v-4.7-moe": None,  # 22 GB, the only model of its engine; runs when the change touches it
     "minicpm-v-4.7-bf16": None,  # 3 GB unquantized package, the only model of its engine; runs when the change touches it
+    "minicpm-v-4.7-q80": None,  # 3 GB Q8_0 package, the only model of its engine; runs when the change touches it
     "lfm2": "lfm2:1.2b",
     "lfm3": "lfm3:1.7b",
     "lfm2.5-tk": "lfm2.5-tk:1.2b",
@@ -368,6 +369,10 @@ class Plan:
             }.get(name, [])
         elif self.tier == "pr":
             extra = {
+                "api": self._touched(lambda m: m.family in {
+                    "gemma4e-dflash",
+                    "gemma4e-dflash-flash",
+                }),
                 "asr_chat": self._touched(lambda m: m.asr and m.family != "whisper-v3"),
                 "decision": self._touched(lambda m: m.family == "d3"),
                 "embedding": self._touched(lambda m: m.family == "embed-gemma"),
