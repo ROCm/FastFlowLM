@@ -630,12 +630,14 @@ Qwen4-35B-A3B (MoE, 40 layers: 3 gated delta net to 1 gated attention, four hype
 n-gram embedding table). One decode xclbin serves every layer and the Q8_0 lm_head: the Q8_0 matrices and
 the 256-expert top-8 Q4_K MoE with its shared expert run as GEMV rounds beside the stream-mixing glue.
 Batched prefill has its own overlay: a bfp16 dequant_mm for Q8_0 and Q4_K weights with a run-time row
-count and a fused GLU, reading the decode weight buffers.
+count and a fused GLU, reading the decode weight buffers. The vision tower is Qwen3.6's, with its kernels.
 
 | Kernels | Artifacts | Compiler |
 |---|---|---|
 | `decode.xclbin` | `xclbins-Qwen4_decode_layer` | Peano |
 | `prefill_overlay.xclbin` | `xclbins-Qwen4_prefill_overlay` | Peano |
+| `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_6_35B-VISION-ATTENTION` | Peano |
+| `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_QWEN3_6_35B-VISION-MM` | Peano |
 
 ### MiniCPM-V
 

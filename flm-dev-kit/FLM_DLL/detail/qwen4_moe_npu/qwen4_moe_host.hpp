@@ -242,6 +242,34 @@ public:
     virtual void moe(int il, const float* x, int T, const int* top, const float* topw, const float* sgate, float* out) = 0;
 };
 
+/// \brief a pass's inputs beside the token ids (model::run / forward)
+struct pass_inputs {
+    const int* pos = nullptr;    ///< [n][3] (t, h, w) positions; null: text positions from next_position()
+    const u16* rows = nullptr;   ///< [n IMAGE_ID tokens][D] bf16 input rows of the image tokens, in order
+    int next = -1;               ///< the next text position after the pass (an image moves it past its grid); -1: last t + 1
+};
+
+constexpr int N_ATTN = NL / 4;   // full-attention layers (il % 4 == 3), cache index il / 4
+
+/// \brief a saved sequence (model::save): the tokens and the recurrent state whole, the per-token rows (positions,
+///        K/V, indexer keys and pools) from kv_from on; every value as the model holds it (fp32 stays fp32)
+struct snapshot {
+    bool filled = false;
+    int length = 0;                            // tokens when saved
+    int kv_from = 0;                           // first token whose rows it holds
+    int next_pos = 0;
+    std::vector<int> tokens;                   // [length]
+    std::vector<int> pos;                      // [length - kv_from][3]
+    std::vector<u16> kc[N_ATTN], vc[N_ATTN];   // [length - kv_from][KVD]
+    std::vector<float> idx_raw[N_ATTN];        // [length - kv_from][IDX_DH]
+    std::vector<float> idx_pool[N_ATTN];       // complete pools kv_from / IDX_POOL .. length / IDX_POOL - 1
+    std::vector<float> conv[NL], ssm[NL];      // GDN layers
+    std::vector<float> ple_hist;
+
+    /// \brief host bytes of a snapshot of `length` tokens with rows from `from` on
+    static size_t bytes(int length, int from);
+};
+
 /// \brief the whole model on the host, one sequence
 class model {
 public:
@@ -265,16 +293,32 @@ public:
     /// \brief the sequence so far
     const std::vector<int>& tokens() const;
 
+    /// \brief the next text token's position (position() until an image: its tokens advance it by less)
+    int next_position() const;
+    /// \brief the M-RoPE (t, h, w) position of every token so far, [position()][3]
+    const int* positions() const;
+
+    /// \brief copy the sequence into out, rows from kv_from on (clamped to [0, position()]); returns position()
+    int save(snapshot& out, int kv_from) const;
+    /// \brief continue from a snapshot: its tokens, recurrent state and rows. The rows before its kv_from must already
+    ///        be this sequence's (a live common prefix, or load_rows of the snapshot that holds them).
+    /// \return its length; -1 if it is empty or longer than max_length()
+    int load(const snapshot& in);
+    /// \brief put back only the rows a snapshot holds (under another snapshot that keeps the rest); returns its length or -1
+    int load_rows(const snapshot& in);
+
+    using inputs = pass_inputs;
+
     /// \brief run n tokens, in passes of at most set_chunk() tokens (the result does not depend on the chunk)
     /// \param logits if not null, [VOCAB] logits of the last token
-    void run(const int* ids, int n, float* logits);
+    void run(const int* ids, int n, float* logits, const inputs& in = {});
     /// \brief run n tokens; each(i, logits) gets the [VOCAB] logits after token i, in order
     void run_all(const int* ids, int n, const std::function<void(int, const float*)>& each);
     /// \brief the most tokens one pass takes (default 512)
     void set_chunk(int n);
 
     /// \brief one pass of T tokens appended to the sequence: head[T][D] = the head mixer's output (lm_head's input)
-    void forward(const int* ids, int T, float* head);
+    void forward(const int* ids, int T, float* head, const inputs& in = {});
     /// \brief logits[T][VOCAB] = lm_head(head[T][D])
     void lm_head(const float* head, int T, float* logits) const;
 

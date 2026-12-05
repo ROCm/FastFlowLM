@@ -109,17 +109,24 @@ inline void store_bf16x16(u16* p, __m512 v) {
     _mm256_storeu_si256((__m256i*)p, _mm512_cvtepi32_epi16(_mm512_srli_epi32(u, 16)));
 }
 
-/// \brief NEOX rotation of the first ROPE_DIMS dims of one head: pairs (i, i + 32), angle pos ROPE_THETA^(-2 i / 64)
-///        (the interleaved M-RoPE of a text position: its three sections share the position)
-inline void rope(float* x, int pos) {
+/// \brief NEOX rotation of the first ROPE_DIMS dims of one head: pairs (i, i + 32), angle pos[sec(i)] ROPE_THETA^(-2 i / 64)
+///        with the interleaved M-RoPE sections: pair i takes h if i % 3 == 1 (i < 3 * 11), w if i % 3 == 2 (i < 3 * 10),
+///        else t. pos = (t, h, w); a text position has t = h = w.
+inline void rope(float* x, const int* pos) {
     constexpr int H = ROPE_DIMS / 2;
     static const std::vector<double> inv = [] {
         std::vector<double> v(H);
         for (int i = 0; i < H; i++) v[i] = std::pow((double)ROPE_THETA, -2.0 * i / ROPE_DIMS);
         return v;
     }();
+    static const std::array<int, H> sec = [] {
+        std::array<int, H> v{};
+        for (int i = 0; i < H; i++)
+            v[i] = i % 3 == 1 && i < 3 * MROPE_SECTION[1] ? 1 : i % 3 == 2 && i < 3 * MROPE_SECTION[2] ? 2 : 0;
+        return v;
+    }();
     for (int i = 0; i < H; i++) {
-        const double th = pos * inv[i];
+        const double th = pos[sec[i]] * inv[i];
         const float c = (float)std::cos(th), s = (float)std::sin(th);
         const float a = x[i], b = x[i + H];
         x[i] = a * c - b * s;
@@ -353,12 +360,12 @@ void dense_mm(float* y, const W* w, int N, int K, const float* x, int T) {
 // =============================================================================
 // the sequence state
 // =============================================================================
-constexpr int N_ATTN = NL / 4;   // full-attention layers (il % 4 == 3), cache index il / 4
-
 struct model::state {
     int max_len = 0;
     int chunk = 512;                       // run() takes at most this many tokens per pass
     std::vector<int> tokens;               // the sequence so far (the n-gram hash reads the two before each token)
+    std::vector<int> pos;                  // [max_len][3]: each token's M-RoPE (t, h, w) position
+    int next_pos = 0;                      // the next text token's position
     // full-attention layers
     std::vector<u16> kc[N_ATTN], vc[N_ATTN];   // bf16 [max_len][KVD]; keys normed + rotated
     std::vector<float> idx_raw[N_ATTN];        // [max_len][IDX_DH]: the indexer's raw keys
@@ -380,6 +387,7 @@ struct model::state {
 
     void clear() {
         tokens.clear();
+        next_pos = 0;
         for (int il = 0; il < NL; il++) {
             std::fill(conv[il].begin(), conv[il].end(), 0.0f);
             std::fill(ssm[il].begin(), ssm[il].end(), 0.0f);
@@ -394,6 +402,8 @@ model::~model() = default;
 int model::max_length() const { return s_->max_len; }
 int model::position() const { return (int)s_->tokens.size(); }
 const std::vector<int>& model::tokens() const { return s_->tokens; }
+int model::next_position() const { return s_->next_pos; }
+const int* model::positions() const { return s_->pos.data(); }
 
 void model::set_max_length(int max_len) {
     if (max_len <= 0) throw std::runtime_error("qwen4_moe: max length must be positive");
@@ -407,6 +417,7 @@ void model::set_max_length(int max_len) {
         s.ple_hist.assign((size_t)PLE_HIST * HCD, 0.0f);
     }
     if ((int)s.tokens.size() > max_len) s.clear();
+    s.pos.resize((size_t)max_len * 3);
     for (int a = 0; a < N_ATTN; a++) {
         s.kc[a].resize((size_t)max_len * KVD);
         s.vc[a].resize((size_t)max_len * KVD);
@@ -417,6 +428,87 @@ void model::set_max_length(int max_len) {
 }
 
 void model::reset() { s_->clear(); }
+
+// =============================================================================
+// snapshots: the rows a token wrote are never written again, so a snapshot holds rows [kv_from, length) and the
+// complete pools among them; the recurrent state (conv, ssm, ple_hist) is whole. Rows past the length are left as
+// they are: every reader stops at position().
+// =============================================================================
+size_t snapshot::bytes(int length, int from) {
+    const size_t rows = length > from ? (size_t)(length - from) : 0;
+    const size_t pools = length > from ? (size_t)(length / IDX_POOL - from / IDX_POOL) : 0;
+    size_t fixed = (size_t)PLE_HIST * HCD * sizeof(float);
+    for (int il = 0; il < NL; il++)
+        if (!is_attn(il)) fixed += ((size_t)(GCONV - 1) * GCONV_CH + (size_t)GV_H * GDH * GDH) * sizeof(float);
+    const size_t row = 3 * sizeof(int) + (size_t)N_ATTN * (2 * KVD * sizeof(u16) + IDX_DH * sizeof(float));
+    return fixed + (size_t)std::max(length, 0) * sizeof(int) + rows * row + pools * N_ATTN * IDX_DH * sizeof(float);
+}
+
+namespace {
+/// \brief dst = src[r0, r1) of rows of n values
+template <class T>
+void copy_rows(std::vector<T>& dst, const std::vector<T>& src, int r0, int r1, int n) {
+    dst.assign(src.begin() + (size_t)r0 * n, src.begin() + (size_t)r1 * n);
+}
+/// \brief rows [r0, r0 + rows) of dst = src (rows of n values)
+template <class T>
+void put_rows(std::vector<T>& dst, const std::vector<T>& src, int r0, int n) {
+    std::copy(src.begin(), src.end(), dst.begin() + (size_t)r0 * n);
+}
+}  // namespace
+
+int model::save(snapshot& out, int kv_from) const {
+    const state& s = *s_;
+    const int L = (int)s.tokens.size();
+    const int from = std::clamp(kv_from, 0, L);
+    out.length = L;
+    out.kv_from = from;
+    out.next_pos = s.next_pos;
+    out.tokens = s.tokens;
+    copy_rows(out.pos, s.pos, from, L, 3);
+    for (int a = 0; a < N_ATTN; a++) {
+        copy_rows(out.kc[a], s.kc[a], from, L, KVD);
+        copy_rows(out.vc[a], s.vc[a], from, L, KVD);
+        copy_rows(out.idx_raw[a], s.idx_raw[a], from, L, IDX_DH);
+        copy_rows(out.idx_pool[a], s.idx_pool[a], from / IDX_POOL, std::max(from / IDX_POOL, L / IDX_POOL), IDX_DH);
+    }
+    for (int il = 0; il < NL; il++) {
+        out.conv[il] = s.conv[il];
+        out.ssm[il] = s.ssm[il];
+    }
+    out.ple_hist = s.ple_hist;
+    out.filled = true;
+    return L;
+}
+
+int model::load_rows(const snapshot& in) {
+    state& s = *s_;
+    if (!in.filled || in.length > s.max_len) return -1;
+    put_rows(s.pos, in.pos, in.kv_from, 3);
+    for (int a = 0; a < N_ATTN; a++) {
+        put_rows(s.kc[a], in.kc[a], in.kv_from, KVD);
+        put_rows(s.vc[a], in.vc[a], in.kv_from, KVD);
+        put_rows(s.idx_raw[a], in.idx_raw[a], in.kv_from, IDX_DH);
+        put_rows(s.idx_pool[a], in.idx_pool[a], in.kv_from / IDX_POOL, IDX_DH);
+    }
+    return in.length;
+}
+
+int model::load(const snapshot& in) {
+    state& s = *s_;
+    bool fits = in.filled && (int)in.tokens.size() == in.length && in.ple_hist.size() == s.ple_hist.size();
+    for (int il = 0; il < NL && fits; il++)
+        fits = s.conv[il].size() == in.conv[il].size() && s.ssm[il].size() == in.ssm[il].size();
+    if (!fits || this->load_rows(in) < 0) return -1;
+    s.tokens = in.tokens;
+    s.next_pos = in.next_pos;
+    for (int il = 0; il < NL; il++) {
+        std::copy(in.conv[il].begin(), in.conv[il].end(), s.conv[il].begin());
+        std::copy(in.ssm[il].begin(), in.ssm[il].end(), s.ssm[il].begin());
+    }
+    std::copy(in.ple_hist.begin(), in.ple_hist.end(), s.ple_hist.begin());
+    return in.length;
+}
 
 void model::set_chunk(int n) {
     if (n <= 0) throw std::runtime_error("qwen4_moe: chunk must be positive");
@@ -874,12 +966,12 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
         for (int h = 0; h < NH; h++) {
             float* q = qf + (size_t)t * 2 * QD + h * DH;
             rms_norm(q, q, L.q_norm, DH);
-            rope(q, P);
+            rope(q, s.pos.data() + (size_t)P * 3);
         }
         for (int h = 0; h < NKV; h++) {
             float* k = kk + (size_t)t * KVD + h * DH;
             rms_norm(k, k, L.k_norm, DH);
-            rope(k, P);
+            rope(k, s.pos.data() + (size_t)P * 3);
         }
         u16* kc = s.kc[a].data() + (size_t)P * KVD;
         u16* vc = s.vc[a].data() + (size_t)P * KVD;
@@ -898,7 +990,7 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
             pk[i] = acc / IDX_POOL;
         }
         rms_norm(pk, pk, L.idx_k_norm, IDX_DH);
-        rope(pk, b * IDX_POOL);
+        rope(pk, s.pos.data() + (size_t)b * IDX_POOL * 3);
     }
     sp.lap("at_rope");
 
@@ -916,7 +1008,7 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
             float* q = iq.data() + (size_t)t * IDX_NH * IDX_DH;
             for (int h = 0; h < IDX_NH; h++) {
                 rms_norm(q + h * IDX_DH, q + h * IDX_DH, L.idx_q_norm, IDX_DH);
-                rope(q + h * IDX_DH, P);
+                rope(q + h * IDX_DH, s.pos.data() + (size_t)P * 3);
             }
             std::vector<float> score(nv);
             for (int b = 0; b < nv; b++) {
@@ -1302,7 +1394,7 @@ struct host_prof {
 
 }  // namespace
 
-void model::forward(const int* ids, int T, float* head) {
+void model::forward(const int* ids, int T, float* head, const inputs& in) {
     static host_prof hp1, hpn;
     host_prof& hp = T == 1 ? hp1 : hpn;
     const bool prof = host_prof::on();
@@ -1316,13 +1408,27 @@ void model::forward(const int* ids, int T, float* head) {
     for (int t = 0; t < T; t++)
         if (ids[t] < 0 || ids[t] >= VOCAB) throw std::runtime_error("qwen4_moe: token id out of range");
 
-    // every stream starts as the embedding
+    // the pass's positions (rope reads them from the state)
+    int* const pos = s.pos.data() + (size_t)P0 * 3;
+    for (int t = 0; t < T; t++)
+        for (int k = 0; k < 3; k++) pos[t * 3 + k] = in.pos ? in.pos[t * 3 + k] : s.next_pos + t;
+
+    // every stream starts as the input row: embed[id], or an image token's row
+    std::vector<int> img_row(T, -1);
+    if (in.rows)
+        for (int t = 0, n = 0; t < T; t++)
+            if (ids[t] == IMAGE_ID) img_row[t] = n++;
     float* const res = s.buf(state::SC_RES, (size_t)T * HCD);
     float* const x = s.buf(state::SC_X, (size_t)T * D);
     float* const out = s.buf(state::SC_OUT, (size_t)T * D);
     std::vector<float> inj((size_t)T * HC);
     par_for(T, [&](int t) {
-        embed_token(ids[t], res + (size_t)t * HCD);
+        if (img_row[t] >= 0) {
+            const u16* e = in.rows + (size_t)img_row[t] * D;
+            for (int i = 0; i < D; i += 16) _mm512_storeu_ps(res + (size_t)t * HCD + i, load_bf16x16(e + i));
+        } else {
+            embed_token(ids[t], res + (size_t)t * HCD);
+        }
         for (int st = 1; st < HC; st++) std::memcpy(res + (size_t)t * HCD + st * D, res + (size_t)t * HCD, D * sizeof(float));
     }, T > 1);
     auto tr = [&](const char* what, int il, const float* v, int n) { trace(what, il, v, n, T); };
@@ -1362,6 +1468,7 @@ void model::forward(const int* ids, int T, float* head) {
     if (prof) hp.pass(T);
     sub(T).print();
     s.tokens.insert(s.tokens.end(), ids, ids + T);
+    s.next_pos = in.next >= 0 ? in.next : pos[(T - 1) * 3] + 1;
 }
 
 void model::lm_head(const float* head, int T, float* logits) const {
@@ -1372,12 +1479,16 @@ void model::lm_head(const float* head, int T, float* logits) const {
     qmm1(w_->lm_head, head, T, logits);
 }
 
-void model::run(const int* ids, int n, float* logits) {
+void model::run(const int* ids, int n, float* logits, const inputs& in) {
     std::vector<float> head;
+    inputs pass = in;
     for (int i = 0; i < n; i += s_->chunk) {
         const int T = std::min(s_->chunk, n - i);
         head.resize((size_t)T * D);
-        forward(ids + i, T, head.data());
+        pass.next = i + T == n ? in.next : -1;
+        forward(ids + i, T, head.data(), pass);
+        if (pass.pos) pass.pos += (size_t)T * 3;
+        if (pass.rows) pass.rows += (size_t)std::count(ids + i, ids + i + T, IMAGE_ID) * D;
         if (logits && i + T == n) lm_head(head.data() + (size_t)(T - 1) * D, 1, logits);
     }
 }

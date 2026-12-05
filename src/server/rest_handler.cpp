@@ -2011,6 +2011,23 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
                 constraint_request.allow_reasoning = false;
             }
         }
+        // Qwen4's template variable is reasoning_effort itself: honor chat_template_kwargs.reasoning_effort when the
+        // request sets no top-level effort
+        if (dynamic_cast<Qwen4*>(auto_chat_engine.get()) != nullptr && !resolved_effort.has_value() &&
+            request.contains("chat_template_kwargs") && request["chat_template_kwargs"].is_object() &&
+            request["chat_template_kwargs"].contains("reasoning_effort")) {
+            const json& value = request["chat_template_kwargs"]["reasoning_effort"];
+            const std::string effort = value.is_string() ? value.get<std::string>() : std::string();
+            if (effort != "off" && effort != "low" && effort != "high" && effort != "xhigh") {
+                bad_request("chat_template_kwargs.reasoning_effort must be 'off', 'low', 'high' or 'xhigh'",
+                            "chat_template_kwargs.reasoning_effort");
+                return;
+            }
+            resolved_effort = effort == "off" ? std::string("none") : effort;
+            if (effort == "off") {
+                constraint_request.allow_reasoning = false;
+            }
+        }
 
         configure_chat_engine_parameters(*auto_chat_engine, request, /*signed_penalties=*/true, nested_think, resolved_effort);
         apply_sampling_request(*auto_chat_engine, request);

@@ -18,6 +18,25 @@
 #include "tensor_utils/q4_npu_eXpress.hpp"
 #include "utils/utils.hpp"
 #include "causal_lm.hpp"
+#include "flm_state_api.h"
+
+/// \brief one image: the frontend's load fills height/width/_data, preprocessing the rest (grid in patches)
+typedef struct {
+    int height;
+    int width;
+    int height_resized;
+    int width_resized;
+    int grid_h;
+    int grid_w;
+    bytes _data;
+} qwen4_moe_image_t;
+
+/// \brief the images of a prompt, in prompt order; _data__processed holds every image's patches back to back
+typedef struct {
+    std::vector<qwen4_moe_image_t> images;
+    std::vector<bf16> _data__processed;
+    unsigned int num_images;
+} qwen4_moe_image_payload_t;
 
 class qwen4_moe_npu : public causal_lm {
 public:
@@ -36,6 +55,8 @@ public:
     buffer<bf16> forward(int ids) override;
 
     /// \brief run the prompt into the caches
+    /// \param payload null, or a qwen4_moe_image_payload_t of the prompt's images: each image_token_id run in ids
+    ///        (grid_h * grid_w / 4 of them, in image order) takes the vision tower's rows
     /// \return the logits of the last prompt token
     buffer<bf16> prefill(std::vector<int>& ids, void* payload = nullptr) override;
 
@@ -65,10 +86,47 @@ public:
     int checkpoint() override;
     int restore() override;
 
+    // ---- saved states (see flm_state_api.h) --------------------------------
+    // The engine holds no copy of its own context: read_state() copies the live one into a caller's state,
+    // write_state() puts one back. checkpoint()/restore() keep one private copy, without K/V rows.
+    flm_state* new_state();
+    int read_state(flm_state* state, int kv_from);
+    int write_state(const flm_state* state);
+    int write_state_kv(const flm_state* state);
+
     /// \brief the placeholder token of an image position
     static constexpr int image_token_id = 248056;
+
+    // image preprocessing (config.json vision_config); the frontend and the vision tower read them
+    unsigned int QWEN4_MOE_PATCH_SIZE = 0;
+    unsigned int QWEN4_MOE_IMAGE_MERGE_SIZE = 0;
+    unsigned int QWEN4_MOE_SPATIAL_MERGE_SIZE = 0;
+    unsigned int QWEN4_MOE_SHORTEST_EDGE = 0;
+    unsigned int QWEN4_MOE_LONGEST_EDGE = 0;
+    float QWEN4_MOE_VISION_RESCALE_FACTOR = 0.0f;
+    float QWEN4_MOE_VISION_RESCALE_IMAGE_MEAN = 0.0f;
+    float QWEN4_MOE_VISION_RESCALE_IMAGE_STD = 0.0f;
+    unsigned int QWEN4_MOE_TEMPORAL_PATCH_SIZE = 0;
+    unsigned int QWEN4_MOE_MERGE_SIZE = 0;
+
+    inline void load_vision_preprocess_parameters(LM_Config& config) {
+        const nlohmann::json& vc = config.sub("vision_config");
+        QWEN4_MOE_PATCH_SIZE = vc.value("QWEN4_MOE_PATCH_SIZE", 0);
+        QWEN4_MOE_IMAGE_MERGE_SIZE = vc.value("QWEN4_MOE_IMAGE_MERGE_SIZE", 0);
+        QWEN4_MOE_SPATIAL_MERGE_SIZE = vc.value("QWEN4_MOE_SPATIAL_MERGE_SIZE", 0);
+        QWEN4_MOE_SHORTEST_EDGE = vc.value("QWEN4_MOE_SHORTEST_EDGE", 0);
+        QWEN4_MOE_LONGEST_EDGE = vc.value("QWEN4_MOE_LONGEST_EDGE", 0);
+        QWEN4_MOE_VISION_RESCALE_FACTOR = vc.value("QWEN4_MOE_VISION_RESCALE_FACTOR", 0.0f);
+        QWEN4_MOE_VISION_RESCALE_IMAGE_MEAN = vc.value("QWEN4_MOE_VISION_RESCALE_IMAGE_MEAN", 0.0f);
+        QWEN4_MOE_VISION_RESCALE_IMAGE_STD = vc.value("QWEN4_MOE_VISION_RESCALE_IMAGE_STD", 0.0f);
+        QWEN4_MOE_TEMPORAL_PATCH_SIZE = vc.value("QWEN4_MOE_TEMPORAL_PATCH_SIZE", 0);
+        QWEN4_MOE_MERGE_SIZE = QWEN4_MOE_IMAGE_MERGE_SIZE;
+    }
 
 private:
     struct Impl;
     Impl* _impl;
 };
+
+/// \brief the saved-state table of this engine (flm_state_api.h); nullptr if `engine` is not a qwen4_moe_npu
+extern "C" const flm_state_api* qwen4_moe_state_api(void* engine);

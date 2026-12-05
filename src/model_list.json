@@ -1116,7 +1116,7 @@
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen4-35B-A3B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Qwen4-35B-A3B-NPU2",
                 "modified_at": "2026-12-04T00:00:00Z",
-                "size": 43945183205,
+                "size": 44954042093,
                 "flm_min_version": "1.0.15",
                 "default_context_length": 131072,
                 "max_prefill_len": 4096,
@@ -1126,9 +1126,10 @@
                     "Qwen4-35B-A3B-engram-Q8_0.gguf_file",
                     "tokenizer.json",
                     "tokenizer_config.json",
+                    "vision_weight.q4nx",
                     "chat_template.jinja"
                 ],
-                "vlm": false,
+                "vlm": true,
                 "asr": false,
                 "details": {
                     "format": "NPU2",
@@ -1139,10 +1140,11 @@
                     "quantization_level": "Q4_K"
                 },
                 "label": [
+                    "vision",
                     "reasoning",
                     "tool-calling"
                 ],
-                "footprint": 24.0
+                "footprint": 25.0
             }
         },
         "lfm2": {
