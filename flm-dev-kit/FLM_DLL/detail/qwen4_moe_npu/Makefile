@@ -41,6 +41,7 @@ CXX_FLAGS += $(FLM_MARCH) -ffast-math
 CXX_FLAGS += -fmax-errors=1
 CXX_FLAGS += -I../../include
 CXX_FLAGS += -I../q4nx
+CXX_FLAGS += -I../../../aie2p-launchlib/launchlib/include
 ifeq ($(FLM_USE_HRX),1)
 include ../../hrx.mk
 CXX_FLAGS += $(HRX_INC)
@@ -101,10 +102,11 @@ $(LIB_DIR)/%.o: %.cpp
 $(TARGET): $(OBJS)
 	$(CXX) $(LIB_FLAGS) -o $@ $^ $(LDFLAGS)
 
-# tools/q4m_run.cpp drives the host model (no engine library); --npu <decode.xclbin> runs the decode products on the NPU
+# tools/q4m_run.cpp drives the host model (no engine library); --npu <decode.xclbin> runs the decode products on the NPU,
+# --prefill <overlay.xclbin> a pass's products
 harness: directories
 	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/q4m_run tools/q4m_run.cpp qwen4_moe_host.cpp qwen4_moe_forward.cpp \
-		qwen4_moe_decode.cpp $(LDFLAGS)
+		qwen4_moe_decode.cpp qwen4_moe_prefill.cpp $(LDFLAGS)
 
 clean:
 	rm -rf $(BUILD_DIR)

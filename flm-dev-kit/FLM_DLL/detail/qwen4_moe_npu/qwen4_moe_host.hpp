@@ -214,6 +214,23 @@ public:
 constexpr int IN_GDN = GCONV_CH + GVD + 2 * GV_H;   // 12352
 constexpr int IN_ATTN = 2 * QD + 2 * KVD;           // 9216
 
+/// \brief the matrix products of a pass of T > 1 tokens (prefill) on another device: the same products as mv_backend,
+///        rows of T tokens; the router, the combines and everything else stay with the caller
+class mm_backend {
+public:
+    virtual ~mm_backend() = default;
+    /// \brief a pass starts: the device may have run something else since the last one
+    virtual void begin() {}
+    /// \brief gate[T][HCD] = up . silu(down . xn[T][HCD] / HC) (mixer as in mv_backend::hc)
+    virtual void hc(int il, int mixer, const float* xn, int T, float* gate) = 0;
+    /// \brief y[T][IN_GDN or IN_ATTN] = in_proj . x[T][D]
+    virtual void in_proj(int il, const float* x, int T, float* y) = 0;
+    /// \brief out[T][D] = out_proj . o[T][GVD or QD]
+    virtual void out_proj(int il, const float* o, int T, float* out) = 0;
+    /// \brief out[T][D] = sum_k topw[t][k] experts top[t][k] (x[t]) + sgate[t] shared(x[t]); top, topw: [T][TOPK]
+    virtual void moe(int il, const float* x, int T, const int* top, const float* topw, const float* sgate, float* out) = 0;
+};
+
 /// \brief the whole model on the host, one sequence
 class model {
 public:
@@ -257,6 +274,8 @@ public:
     /// \brief single-token passes take their matrix products from be (null: the host). Q4M_NPU_CHECK=1 also runs
     ///        each on the host and prints the relative error to stderr (the backend's result goes on).
     void set_backend(mv_backend* be) { be_ = be; }
+    /// \brief passes of T > 1 tokens take their matrix products from be (null: the host); Q4M_NPU_CHECK as above
+    void set_prefill_backend(mm_backend* be) { mm_ = be; }
 
     struct state;   // caches + the sequence position
 private:
@@ -265,6 +284,7 @@ private:
     std::unique_ptr<ple_table> ple_;
     std::unique_ptr<state> s_;
     mv_backend* be_ = nullptr;
+    mm_backend* mm_ = nullptr;
     int located_ = 0;
 };
 

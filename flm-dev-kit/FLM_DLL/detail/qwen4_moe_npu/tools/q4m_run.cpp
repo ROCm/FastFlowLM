@@ -13,6 +13,8 @@
 ///       --max-len N  cache length (default 4096)
 ///       --npu X      run the decode products (passes of one token) on the NPU with decode.xclbin X (XRT builds);
 ///                    Q4M_NPU_PROF=1 prints the per-product profile after every prompt
+///       --prefill X  with --npu: run the products of passes of more than one token on the NPU with the prefill
+///                    overlay X (FLM_Xclbin/Qwen4/prefill_overlay)
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -28,6 +30,7 @@
 #include "../qwen4_moe_host.hpp"
 #ifndef FLM_USE_HRX
 #include "../qwen4_moe_decode.hpp"
+#include "../qwen4_moe_prefill.hpp"
 #include "npu_utils/npu_utils.hpp"
 #endif
 
@@ -65,7 +68,12 @@ size_t write_logits(model& m, const std::string& key, const std::vector<int>& id
     int first = 0;
     if (decode > 0) {
         first = std::max(0, (int)ids.size() - decode);
-        if (first > 0) m.run(ids.data(), first, nullptr);
+        if (first > 0) {
+            const auto tp = std::chrono::steady_clock::now();
+            m.run(ids.data(), first, nullptr);
+            std::fprintf(stderr, "%s prefill of %d tokens: %.1f ms\n", key.c_str(), first,
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp).count());
+        }
         m.set_chunk(1);
     }
     const auto t0 = std::chrono::steady_clock::now();
@@ -97,12 +105,13 @@ size_t write_logits(model& m, const std::string& key, const std::vector<int>& id
 int main(int argc, char** argv) {
     bool logits = false;
     int chunk = 512, max_len = 4096, decode = 0;
-    std::string npu;
+    std::string npu, prefill;
     std::vector<std::string> args;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--logits") logits = true;
         else if (a == "--npu" && i + 1 < argc) npu = argv[++i];
+        else if (a == "--prefill" && i + 1 < argc) prefill = argv[++i];
         else if (a == "--chunk" && i + 1 < argc) chunk = std::stoi(argv[++i]);
         else if (a == "--max-len" && i + 1 < argc) max_len = std::stoi(argv[++i]);
         else if (a == "--decode" && i + 1 < argc) decode = std::stoi(argv[++i]);
@@ -134,6 +143,8 @@ int main(int argc, char** argv) {
         std::unique_ptr<xrt::device> dev;
         std::unique_ptr<npu_xclbin_manager> mgr;
         std::unique_ptr<npu_decode> nd;
+        std::unique_ptr<npu_prefill> np;
+        if (!prefill.empty() && npu.empty()) throw std::runtime_error("--prefill needs --npu (the weights are the decode's)");
         if (!npu.empty()) {
             const auto tn = std::chrono::steady_clock::now();
             dev = std::make_unique<xrt::device>(0);
@@ -142,10 +153,15 @@ int main(int argc, char** argv) {
             m.set_backend(nd.get());
             std::printf("npu decode: %.2f GB of weights, setup %.1f s\n", nd->weight_bytes() / 1e9,
                         std::chrono::duration<double>(std::chrono::steady_clock::now() - tn).count());
+            if (!prefill.empty()) {
+                np = std::make_unique<npu_prefill>(*mgr, prefill, *nd);
+                m.set_prefill_backend(np.get());
+                std::printf("npu prefill: %s\n", prefill.c_str());
+            }
         }
         const bool prof = std::getenv("Q4M_NPU_PROF") != nullptr;
 #else
-        if (!npu.empty()) throw std::runtime_error("--npu needs an XRT build");
+        if (!npu.empty() || !prefill.empty()) throw std::runtime_error("--npu / --prefill need an XRT build");
 #endif
 
         std::ifstream pf(args[1]);
@@ -167,6 +183,10 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "%s %zu tokens %.1f s\n", key.c_str(), ids.size(),
                              std::chrono::duration<double>(std::chrono::steady_clock::now() - tk).count());
 #ifndef FLM_USE_HRX
+            if (np && prof) {
+                const int pre = decode > 0 ? std::max(0, (int)ids.size() - decode) : (int)ids.size();
+                if (pre > 1) np->print_profile((pre + chunk - 1) / chunk);
+            }
             if (nd && prof) nd->print_profile(decode > 0 ? std::min(decode, (int)ids.size()) : (int)ids.size());
 #endif
         }

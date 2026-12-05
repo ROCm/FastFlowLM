@@ -17,6 +17,8 @@
 #include "qwen4_moe_host.hpp"
 
 class npu_xclbin_manager;
+template <typename T>
+class buffer;
 
 namespace q4m {
 
@@ -39,6 +41,25 @@ public:
     size_t weight_bytes() const;
     /// \brief per product kind: calls, ms per token in the run alone and in total (host side included); then reset
     void print_profile(int tokens);
+
+    // ---- the weights in place, for the prefill overlay (qwen4_moe_prefill.cpp)
+    /// \brief the dense products of a layer
+    enum product { HCD_A, HCU_A, HCD_F, HCU_F, SH_GU, SH_D, OUT, IN_G, IN_A };
+    /// \brief where a dense product's Q8_0 half-block units sit in dense_buffer(): channel c of 16 at base + c w_ch,
+    ///        G groups of nb units over nc column blocks ([g][cb][b]), its K in S splits; U units of 16 stacked rows
+    struct dense_units {
+        size_t base = 0, w_ch = 0;
+        int U = 0, S = 1, nc = 0, nb = 0, G = 0;
+    };
+    dense_units units(product p) const;
+    /// \brief layer il's dense weights (il == NL: the head mixer's, at HCD_A and HCU_A)
+    buffer<uint8_t>& dense_buffer(int il);
+    /// \brief layer il's routed experts: expert e's gate | up units at e expert_gate_up_bytes(), [h 2][g 8][cb 8][gate,
+    ///        up]; its down units at e expert_down_bytes(), [h 2][g 16][cb 2][2 row blocks]
+    buffer<uint8_t>& experts_gate_up(int il);
+    buffer<uint8_t>& experts_down(int il);
+    static size_t expert_gate_up_bytes();
+    static size_t expert_down_bytes();
 
     struct Impl;
 private:

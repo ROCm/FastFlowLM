@@ -77,8 +77,9 @@ float bf2f(u16 v) {
     std::memcpy(&f, &u, 4);
     return f;
 }
-float silu(float v) { return v / (1.0f + std::exp(-v)); }
-float sigmoid(float v) { return 1.0f / (1.0f + std::exp(-v)); }
+// clamped like the host model's: exp(-v) overflows past 88, and -ffast-math makes v / inf a NaN
+float silu(float v) { return v / (1.0f + std::exp(-std::clamp(v, -80.0f, 80.0f))); }
+float sigmoid(float v) { return 1.0f / (1.0f + std::exp(-std::clamp(v, -80.0f, 80.0f))); }
 
 /// \brief rows 16 h .. 16 h + 15 of a q4nx Q8_0 block (d bf16 [g 8][row 32], q int8 [col 256][row 32]) as one unit
 ///        of the kernel: d bf16 [g 8][row 16] (times ds, a power of 2: exact), then q [hp 2][kt 32][r 8][k 8] (row
@@ -152,8 +153,8 @@ struct round_t {
 };
 
 /// \brief the round of the stacked matrices (rows N, all K columns) at byte w_off: nb and G minimize the streamed
-///        units plus one per group (a group's y and x pass), ties to the larger nb
-round_t plan(int N, int K, size_t w_off) {
+///        units plus one per group (a group's y and x pass), ties to the larger nb; force_nb > 0: that nb
+round_t plan(int N, int K, size_t w_off, int force_nb = 0) {
     if (N % 32 || K % 256) throw std::runtime_error("qwen4_moe npu: a dense product of " + std::to_string(N) + " x " + std::to_string(K));
     round_t r;
     r.K = K;
@@ -166,7 +167,7 @@ round_t plan(int N, int K, size_t w_off) {
     int best = 1 << 30;
     for (int nb = 1; nb <= 6; nb++) {
         const int G = (per + nb - 1) / nb, cost = G * (nb + 1);
-        if (cost <= best) { best = cost; r.nb = nb; r.G = G; }
+        if (force_nb ? nb == force_nb : cost <= best) { best = cost; r.nb = nb; r.G = G; }
     }
     r.xu = (X_OFF + r.nc * 512 + UNIT - 1) / UNIT;
     r.w_off = w_off;
@@ -454,7 +455,9 @@ npu_decode::npu_decode(npu_xclbin_manager& mgr, const std::string& xclbin, const
     P.out = next(D, std::max(GVD, QD));
     if (GVD != QD) throw std::runtime_error("qwen4_moe npu: ssm_out and o_proj differ in width");
     const size_t in_off = off;
-    P.in_g = plan(rows_of({Lg.qkv, Lg.z, Lg.alpha, Lg.beta}), D, in_off);
+    // nb 4: the prefill overlay streams 4 units of a group at a time, and nb 5 (the GEMV's best, 4% fewer bytes) puts
+    // some groups' units into two GEMV groups unevenly
+    P.in_g = plan(rows_of({Lg.qkv, Lg.z, Lg.alpha, Lg.beta}), D, in_off, 4);
     P.in_a = plan(rows_of({La.q, La.k, La.v}), D, in_off);
     if (P.in_g.rows() != IN_GDN || P.in_a.rows() != IN_ATTN) throw std::runtime_error("qwen4_moe npu: in_proj rows");
     P.lmr = plan(VOCAB, D, 0);
@@ -589,6 +592,27 @@ npu_decode::npu_decode(npu_xclbin_manager& mgr, const std::string& xclbin, const
 npu_decode::~npu_decode() = default;
 
 size_t npu_decode::weight_bytes() const { return p_->weight_bytes; }
+
+npu_decode::dense_units npu_decode::units(product p) const {
+    const Impl& P = *p_;
+    const round_t* const r[] = {&P.hcd_a, &P.hcu_a, &P.hcd_f, &P.hcu_f, &P.shgu, &P.shd, &P.out, &P.in_g, &P.in_a};
+    const round_t& q = *r[p];
+    dense_units u;
+    u.base = q.w_off;
+    u.w_ch = q.w_ch;
+    u.U = q.U;
+    u.S = q.S;
+    u.nc = q.nc;
+    u.nb = q.nb;
+    u.G = q.G;
+    return u;
+}
+
+buffer<u8>& npu_decode::dense_buffer(int il) { return il == NL ? *p_->head : *p_->lbo.at(il); }
+buffer<u8>& npu_decode::experts_gate_up(int il) { return *p_->gu.at(il); }
+buffer<u8>& npu_decode::experts_down(int il) { return *p_->dn.at(il); }
+size_t npu_decode::expert_gate_up_bytes() { return 2 * GU_HALF; }
+size_t npu_decode::expert_down_bytes() { return 2 * DN_HALF; }
 
 void npu_decode::hc(int il, int mixer, const float* xn, float* gate) {
     Impl& P = *p_;
