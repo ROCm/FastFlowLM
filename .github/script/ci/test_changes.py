@@ -1242,6 +1242,7 @@ class Prebuilts(unittest.TestCase):
             "src/lib/hrx/libhy_mem_npu.so": {"hy-memory"},
             "src/lib/xrt/inkling2_npu.dll": {"inkling-2", "inkling-2-dflash2"},
             "src/lib/hrx/libminicpm5_moe_npu.so": {"minicpm5"},
+            "src/lib/xrt/qwen4_moe_npu.dll": {"qwen4"},
         }
         for path, expected in cases.items():
             with self.subTest(path=path):
@@ -1764,11 +1765,11 @@ class DevKitNoStageGuards(unittest.TestCase):
     def test_only_known_units_reach_host_outside_host_mk(self):
         # make bitstream parses each unit's Makefile and its makefiles/*.mk.
         # These name host/ (or -Ihost) outside host.mk, and were checked: the
-        # Hy_* and MiniCPM5 prefill_overlay regs and run.exe targets (no
+        # Hy_*, MiniCPM5 and Qwen4 prefill_overlay regs and run.exe targets (no
         # bitstream prerequisite), and vision_overlay, which XCLBIN_NO_BITSTREAM
         # leaves out.
         known = {"Hy_MT2_1.8B/prefill_overlay", "Hy_mem_30BA3B/prefill_overlay", "MiniCPM5/prefill_overlay",
-                 "minicpm_ocr/vision_overlay"}
+                 "Qwen4/prefill_overlay", "minicpm_ocr/vision_overlay"}
         seen = set()
         for path in tracked(f"{XB}**/Makefile", f"{XB}**/*.mk"):
             unit = path[len(XB):].rsplit("/", 1)[0].removesuffix("/makefiles")

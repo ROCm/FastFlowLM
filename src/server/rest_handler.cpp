@@ -37,6 +37,7 @@
 #include "AutoModel/modeling_hy_memory.hpp"
 #include "AutoModel/modeling_inkling2.hpp"
 #include "AutoModel/modeling_minicpm5.hpp"
+#include "AutoModel/modeling_qwen4.hpp"
 #include "AutoModel/modeling_minicpm_v.hpp"
 #include "AutoModel/modeling_minicpm_v_bf16.hpp"
 #include "AutoModel/modeling_qwen3_asr.hpp"
@@ -1914,7 +1915,8 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             pre_is_gpt_oss = dynamic_cast<GPT_OSS*>(current) != nullptr;
             pre_is_hy_memory = dynamic_cast<HyMemory*>(current) != nullptr;
             pre_reads_template_think = dynamic_cast<Qwen3_5VL*>(current) != nullptr ||
-                                       dynamic_cast<MiniCPM5*>(current) != nullptr;
+                                       dynamic_cast<MiniCPM5*>(current) != nullptr ||
+                                       dynamic_cast<Qwen4*>(current) != nullptr;
         } else {
             const auto info = supported_models.get_model_info(supported_models.rectify_model_tag(model)).second;
             const std::string family = info.contains("details") && info["details"].is_object()
@@ -1922,7 +1924,8 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             pre_is_inkling = (family == "inkling-2" || family == "inkling-2-dflash2");
             pre_is_gpt_oss = (family == "gpt-oss");
             pre_is_hy_memory = (family == "hy-memory");
-            pre_reads_template_think = (family == "qwen3.5" || family == "qwen3.5-dflash2" || family == "minicpm5");
+            pre_reads_template_think = (family == "qwen3.5" || family == "qwen3.5-dflash2" || family == "minicpm5" ||
+                                        family == "qwen4");
             if (thinking_budget > 0) {
                 bool supported = false;
                 if (family == "qwen3") {
@@ -1997,11 +2000,12 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             return;
         }
 
-        // The Qwen spelling of think, honored by the Qwen3.5 and MiniCPM5 packages (both templates
+        // The Qwen spelling of think, honored by the Qwen3.5, MiniCPM5 and Qwen4 packages (their templates
         // read enable_thinking); any other model keeps ignoring it. Refused here, before anything streams.
         std::optional<bool> nested_think;
         if (dynamic_cast<Qwen3_5VL*>(auto_chat_engine.get()) != nullptr ||
-            dynamic_cast<MiniCPM5*>(auto_chat_engine.get()) != nullptr) {
+            dynamic_cast<MiniCPM5*>(auto_chat_engine.get()) != nullptr ||
+            dynamic_cast<Qwen4*>(auto_chat_engine.get()) != nullptr) {
             if (!read_template_think(nested_think)) return;
             if (nested_think.has_value() && !*nested_think) {
                 constraint_request.allow_reasoning = false;

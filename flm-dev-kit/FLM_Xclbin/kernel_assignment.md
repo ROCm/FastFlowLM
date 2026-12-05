@@ -67,6 +67,7 @@ the toolchain CI uses, or after `source setup.sh` with a local toolchain. The ke
 - [Qwen3.8 MTP](#qwen38-mtp)
 - [Hy-Memory](#hy-memory)
 - [MiniCPM5](#minicpm5)
+- [Qwen4](#qwen4)
 - [MiniCPM-V](#minicpm-v)
 - [GPT-OSS](#gpt-oss)
 - [LiquidAI/LFM](#liquidailfm)
@@ -620,6 +621,21 @@ reading the decode weight buffers.
 | `moe_layer.xclbin` | `xclbins-MiniCPM5_moe_decoding` | Peano |
 | `lm_head.xclbin` | `xclbins-MiniCPM5_lm_head_npu_bin` | Peano |
 | `prefill_overlay.xclbin` | `xclbins-MiniCPM5_prefill_overlay` | Peano |
+
+### Qwen4
+
+#### `qwen4:35b-a3b` → `Qwen4-35B-A3B-NPU2`
+
+Qwen4-35B-A3B (MoE, 40 layers: 3 gated delta net to 1 gated attention, four hyper-connection streams, an
+n-gram embedding table). One decode xclbin serves every layer and the Q8_0 lm_head: the Q8_0 matrices and
+the 256-expert top-8 Q4_K MoE with its shared expert run as GEMV rounds beside the stream-mixing glue.
+Batched prefill has its own overlay: a bfp16 dequant_mm for Q8_0 and Q4_K weights with a run-time row
+count and a fused GLU, reading the decode weight buffers.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `decode.xclbin` | `xclbins-Qwen4_decode_layer` | Peano |
+| `prefill_overlay.xclbin` | `xclbins-Qwen4_prefill_overlay` | Peano |
 
 ### MiniCPM-V
 

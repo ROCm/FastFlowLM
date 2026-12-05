@@ -14,6 +14,7 @@
 #include "AutoModel/modeling_lfm3.hpp"
 #include "AutoModel/modeling_llama3.hpp"
 #include "AutoModel/modeling_minicpm5.hpp"
+#include "AutoModel/modeling_qwen4.hpp"
 #include "AutoModel/modeling_minicpm_ocr.hpp"
 #include "AutoModel/modeling_minicpm_v.hpp"
 #include "AutoModel/modeling_minicpm_v_moe.hpp"
@@ -103,6 +104,7 @@ void register_builtin_frontends(FrontendRegistry& registry) {
     Register<LFM2_5_TK>(registry, "lfm2.5-tk");
     Register<LFM3>(registry, "lfm3");
     Register<MiniCPM5>(registry, "minicpm5");
+    Register<Qwen4>(registry, "qwen4");
     Register<Nanbeige>(registry, "nanbeige");
     Register<Hunyuan>(registry, "hunyuan");
     Register<HyMemory>(registry, "hy-memory");
