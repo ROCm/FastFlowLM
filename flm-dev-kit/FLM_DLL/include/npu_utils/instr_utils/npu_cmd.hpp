@@ -14,6 +14,7 @@
 #include <string>
 #include <fstream>
 #include <chrono>
+#include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <stdio.h>
@@ -123,6 +124,7 @@ struct npu_cmd{
 #include <string>
 #include <fstream>
 #include <chrono>
+#include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <stdio.h>

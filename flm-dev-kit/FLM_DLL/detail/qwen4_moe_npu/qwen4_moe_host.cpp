@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "qwen4_moe_loop.hpp"
 #include "qwen4_moe_q4nx_file.hpp"
 
 namespace q4m {
@@ -278,6 +279,7 @@ void model::load(const std::string& q4nx_path, const std::string& table_dir) {
     const std::string table = (std::filesystem::path(dir) / f.meta("ple.table_file")).string();
     t.open(table, (size_t)f.meta_int("ple.table_offset"), n_rows, (size_t)f.meta_int("ple.table_row_bytes"),
            (size_t)f.meta_int("ple.table_file_size"));
+    if (loop_) loop_->load(dir);
 }
 
 void model::embed_token(int id, float* out) const {
