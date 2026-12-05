@@ -10,6 +10,7 @@
 #include "utils/file_access.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -19,6 +20,8 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -39,11 +42,8 @@ std::string Text(const std::filesystem::path& path) {
 constexpr const char* kSessionOverlay =
     R"({"model":{"decoder":{"session_options":{"session.disable_cpu_ep_fallback":"1"}}}})";
 
-/// \brief gemma4_unified does not capture a graph.
-/// \note A captured graph is baked for one sequence length. past_present_share_buffer stays
-///       as the package states it (false): this export's KV grows by concatenation, so a
-///       present buffer preallocated to max_length fails the first prefill.
-constexpr const char* kGemmaProviderOverlay =
+/// \brief Preserve eager HIP execution for packages that need graph capture disabled.
+constexpr const char* kUncapturedHipProviderOverlay =
     R"({"model":{"decoder":{"session_options":{"provider_options":[{"AMDGPU":{"profile":"hip","enable_graph_capture":"0","hip_graph_enable":"0"}}]}}}})";
 
 nlohmann::json ReadJson(const std::filesystem::path& path) {
@@ -214,7 +214,8 @@ OgaSlotLimits SlotLimits(const flm::backend::BackendContext& context, std::uint6
 
 }  // namespace
 
-OgaApi::Owned<OgaModel> OpenModel(const OgaApi& api, const std::filesystem::path& root) {
+OgaApi::Owned<OgaModel> OpenModel(const OgaApi& api, const std::filesystem::path& root,
+                                  bool disable_graph_capture) {
     const auto& f = api.functions();
     const auto directory = root.u8string();
     OgaConfig* raw_config = nullptr;
@@ -224,9 +225,8 @@ OgaApi::Owned<OgaModel> OpenModel(const OgaApi& api, const std::filesystem::path
     api.Check(f.config_clear_providers(config.get()), "OgaConfigClearProviders");
     api.Check(f.config_append_provider(config.get(), kAmdGpuProviderName), "OgaConfigAppendProvider");
     api.Check(f.config_overlay(config.get(), kSessionOverlay), "OgaConfigOverlay");
-    if (IsGemma4Unified(root)) {
-        // ClearProviders drops the package's AMDGPU options. This export's KV
-        // grows by concatenation, which graph capture rejects, so capture stays off.
+    if (disable_graph_capture || IsGemma4Unified(root)) {
+        // ClearProviders drops the export's AMDGPU options, including the graph capture setting.
         for (const char* provider : {"AMDGPU", kAmdGpuProviderName}) {
             api.Check(f.config_set_provider_option(config.get(), provider, "profile", "hip"),
                       "OgaConfigSetProviderOption");
@@ -235,7 +235,7 @@ OgaApi::Owned<OgaModel> OpenModel(const OgaApi& api, const std::filesystem::path
             api.Check(f.config_set_provider_option(config.get(), provider, "hip_graph_enable", "0"),
                       "OgaConfigSetProviderOption");
         }
-        api.Check(f.config_overlay(config.get(), kGemmaProviderOverlay), "OgaConfigOverlay");
+        api.Check(f.config_overlay(config.get(), kUncapturedHipProviderOverlay), "OgaConfigOverlay");
     }
     OgaModel* raw_model = nullptr;
     api.Check(f.create_model_from_config(config.get(), &raw_model), "OgaCreateModelFromConfig");
@@ -252,10 +252,52 @@ OgaApi::Owned<OgaModel> OpenModel(const OgaApi& api, const std::filesystem::path
 
 namespace {
 
+std::optional<FileVersion> ReadHipEpMinimum(const std::filesystem::path& root,
+                                           const nlohmann::ordered_json& model_info) {
+    constexpr auto filename = "runtime_compatibility.json";
+    const auto path = root / filename;
+    const auto files = model_info.find("files");
+    const bool required = files != model_info.end() && files->is_array() &&
+        std::find(files->begin(), files->end(), filename) != files->end();
+    if (!required && !std::filesystem::exists(path)) return std::nullopt;
+
+    const auto compatibility = ReadJson(path);
+    const auto schema = compatibility.find("schema_version");
+    if (schema == compatibility.end() || !schema->is_number_integer() || *schema != 1)
+        throw std::invalid_argument(Text(path) + ": expected schema_version 1");
+    const auto runtimes = compatibility.find("runtimes");
+    if (runtimes == compatibility.end() || !runtimes->is_object())
+        throw std::invalid_argument(Text(path) + ": expected a runtimes object");
+    const auto hipep = runtimes->find("hip-ep");
+    if (hipep == runtimes->end()) return std::nullopt;
+
+    const auto field = hipep->find("min_version");
+    const std::string expected = Text(path) + ": hip-ep min_version must be a major.minor.patch string";
+    if (field == hipep->end() || !field->is_string()) throw std::invalid_argument(expected);
+    FileVersion version;
+    auto rest = std::string_view(field->get_ref<const std::string&>());
+    for (auto* component : {&version.major, &version.minor, &version.build}) {
+        const auto dot = rest.find('.');
+        const auto part = rest.substr(0, dot);
+        const bool last = component == &version.build;
+        if (part.empty() || last != (dot == std::string_view::npos))
+            throw std::invalid_argument(expected);
+        const auto [end, error] = std::from_chars(part.data(), part.data() + part.size(), *component);
+        if (error != std::errc{} || end != part.data() + part.size())
+            throw std::invalid_argument(expected);
+        if (!last) rest.remove_prefix(dot + 1);
+    }
+    return version;
+}
+
 class OgaHipepBackend final : public flm::backend::ModelBackend {
 public:
     explicit OgaHipepBackend(const flm::backend::BackendContext& context) {
         const std::filesystem::path root(context.model_path);
+        const auto hipep_minimum = ReadHipEpMinimum(root, context.model_info);
+        const auto graph_capture = context.model_info.find("oga_disable_graph_capture");
+        const bool disable_graph_capture =
+            graph_capture != context.model_info.end() && graph_capture->get<bool>();
         GenaiConfig genai = ReadGenaiConfig(root);
         const std::string name = "OGA " + genai.type;
         if (context.enable_preemption)
@@ -297,8 +339,8 @@ public:
             throw std::runtime_error(name + " package states no EOS token");
         bos_id_ = id_of("bos_token");
 
-        api_ = OgaApi::GetOrCreate();
-        auto model = OpenModel(*api_, root);
+        api_ = OgaApi::GetOrCreate(hipep_minimum);
+        auto model = OpenModel(*api_, root, disable_graph_capture);
         header_print("FLM", "OGA device: AMDGPU (" << Text(api_->package().bin) << ")");
         const std::uint64_t per_position = BytesPerPosition(genai, *context.config);
         const OgaSlotLimits limits = SlotLimits(context, per_position);

@@ -131,14 +131,10 @@ std::atomic<bool> hipep_loaded{false};
 /// \brief load the package that FindPackage picks, resolve its OGA entry points, and
 ///        register its EP library on the first load
 /// \note Runs under GetOrCreate's lock, which also guards `registered`.
-std::shared_ptr<const OgaApi> LoadHipEp() {
+std::shared_ptr<const OgaApi> LoadHipEp(std::optional<FileVersion> model_minimum) {
     // The DLLs stay loaded, and OGA keeps the registration, until the process exits.
-    static std::filesystem::path registered;
-    Package package = EnsureHipEpPackage(EnvironmentPath);
-    if (!registered.empty() && package.bin != registered) {
-        throw std::runtime_error("flm already loaded hip-ep from '" + Text(registered) +
-                                 "'; restart flm to use '" + Text(package.bin) + "'");
-    }
+    static std::optional<Package> registered;
+    Package package = registered ? *registered : EnsureHipEpPackage(EnvironmentPath, model_minimum);
     if (GetEnvironmentVariableW(L"HIPDNN_EP_STRICT", nullptr, 0) == 0)
         _putenv_s("HIPDNN_EP_STRICT", "1");
     hipep_loaded = true;
@@ -157,9 +153,9 @@ std::shared_ptr<const OgaApi> LoadHipEp() {
         return reinterpret_cast<void*>(GetProcAddress(genai, terminated.c_str()));
     };
     auto api = OgaApi::ResolveForTest(std::move(resolver), std::move(package));
-    if (registered.empty()) {
+    if (!registered) {
         RegisterAmdGpuProvider(*api);
-        registered = api->package().bin;
+        registered = api->package();
     }
     return api;
 }
@@ -240,7 +236,8 @@ PackageSearch SearchPackages(const PackageEnvironment& environment) {
     return search;
 }
 
-std::variant<Package, std::string> InspectPackage(const PackageCandidate& candidate) {
+std::variant<Package, std::string> InspectPackage(const PackageCandidate& candidate,
+                                                  std::optional<FileVersion> minimum_ep_version) {
     if (candidate.root.empty()) return std::string("not set");
     std::error_code error;
     if (!std::filesystem::is_directory(candidate.root, error))
@@ -262,23 +259,34 @@ std::variant<Package, std::string> InspectPackage(const PackageCandidate& candid
         return "'" + Text(oga) + "' is OGA " + VersionText(*version) + ", older than " +
                VersionText(kMinimumOgaVersion);
     }
-    return Package{candidate.source, bin, *version};
+    const auto provider = bin / kAmdGpuProviderLibrary;
+    const auto ep_version = ReadFileVersion(provider);
+    if (minimum_ep_version) {
+        if (!ep_version) return "'" + Text(provider) + "' has no file version";
+        if (!AtLeast(*ep_version, *minimum_ep_version)) {
+            return "'" + Text(provider) + "' is hip-ep " + VersionText(*ep_version) + ", older than " +
+                   VersionText(*minimum_ep_version);
+        }
+    }
+    return Package{candidate.source, bin, *version, ep_version};
 }
 
 Package FindPackage(const std::vector<PackageCandidate>& candidates,
-                    const std::vector<std::string>& notes) {
+                    const std::vector<std::string>& notes,
+                    std::optional<FileVersion> minimum_ep_version) {
     std::string reasons;
     for (const PackageCandidate& candidate : candidates) {
-        auto inspected = InspectPackage(candidate);
+        auto inspected = InspectPackage(candidate, minimum_ep_version);
         if (auto* package = std::get_if<Package>(&inspected)) return std::move(*package);
         reasons += "\n  " + candidate.source + ": " + std::get<std::string>(inspected);
     }
     for (const std::string& note : notes) reasons += "\n  " + note;
     throw std::runtime_error(
         "no usable hip-ep package for the oga-hipep backend:" + reasons +
-        "\nInstall hip-ep " + kMinimumHipEp + " or later (OGA " + VersionText(kMinimumOgaVersion) +
-        " or later). hip-ep's amdgpu-<version>.zip has no installer and holds its DLLs in an"
-        " amdgpu-<version> folder: unzip it into %LOCALAPPDATA%\\hip-ep or %ProgramFiles%\\hip-ep, where"
+        "\nInstall hip-ep " + (minimum_ep_version ? VersionText(*minimum_ep_version) : kMinimumHipEp) +
+        " or later (OGA " + VersionText(kMinimumOgaVersion) +
+        " or later). hip-ep's amdgpu-<version>.zip has no installer, so unzip it into"
+        " %LOCALAPPDATA%\\hip-ep or %ProgramFiles%\\hip-ep, where"
         " each folder that holds the DLLs (or a bin directory holding them) is a package. Or set"
         " HIPEP_PKG_ROOT to the package root: when it is set, no other folder is tried.");
 }
@@ -305,7 +313,16 @@ std::shared_ptr<const OgaApi> OgaApi::ResolveForTest(Resolver resolver, Package 
 
 bool HipEpLoaded() noexcept { return hipep_loaded.load(); }
 
-std::shared_ptr<const OgaApi> OgaApi::GetOrCreate() { return GetOrCreateWith(LoadHipEp); }
+std::shared_ptr<const OgaApi> OgaApi::GetOrCreate(std::optional<FileVersion> model_minimum) {
+    auto api = GetOrCreateWith([model_minimum] { return LoadHipEp(model_minimum); });
+    const auto& loaded = api->package();
+    if (model_minimum && (!loaded.ep_version || !AtLeast(*loaded.ep_version, *model_minimum))) {
+        throw std::runtime_error("this model requires hip-ep " + VersionText(*model_minimum) +
+                                 " or later; flm already loaded hip-ep from '" + Text(loaded.bin) +
+                                 "'. Restart flm with a compatible package");
+    }
+    return api;
+}
 
 std::shared_ptr<const OgaApi> OgaApi::GetOrCreateWith(
     const std::function<std::shared_ptr<const OgaApi>()>& load) {
