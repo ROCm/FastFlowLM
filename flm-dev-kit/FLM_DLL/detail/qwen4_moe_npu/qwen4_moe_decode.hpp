@@ -10,8 +10,8 @@
 ///       (reached by the hub at absolute addresses), bf16 rows for the router. The MoE run is the shared expert's
 ///       gate | up + router + top-8 + experts + the shared expert's down projection; an mHC mixer is one run (down,
 ///       then up); the host does the rest (norms, gates, attention, the delta rule, the combines).
-///       Q4M_DECODE_PERSIST=1: one resident run per token instead; each product is one to four phases the hub reads
-///       from a command block in DDR (kernel/hub.cc persist).
+///       By default one resident run per token instead (Q4M_DECODE_PERSIST=0: off); each product is one to four
+///       phases the hub reads from a command block in DDR (kernel/hub.cc persist).
 #pragma once
 #include <memory>
 #include <string>

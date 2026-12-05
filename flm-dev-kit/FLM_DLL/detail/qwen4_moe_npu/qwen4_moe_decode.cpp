@@ -783,7 +783,7 @@ npu_decode::npu_decode(npu_xclbin_manager& mgr, const std::string& xclbin, const
     P.hc_yu = units_of(P.hcd_a.y_bytes());
     P.sh_yu = units_of(P.shgu.y_bytes());
     // Q4M_DECODE_PERSIST: the command block, the sink's header and its y past the rest
-    P.pst = !uf && std::getenv("Q4M_DECODE_PERSIST") && std::atoi(std::getenv("Q4M_DECODE_PERSIST")) > 0;
+    P.pst = !uf && !(std::getenv("Q4M_DECODE_PERSIST") && std::atoi(std::getenv("Q4M_DECODE_PERSIST")) == 0);
     const size_t io_end = std::max(YD + (size_t)CH * gmax * Y_BYTES, P.yh + (size_t)std::max(P.hc_yu, P.sh_yu) * UNIT);
     P.P_CMD = (io_end + 4095) & ~(size_t)4095;
     P.P_SINK_HDR = P.P_CMD + UNIT;
