@@ -55,9 +55,6 @@ qwen4_moe_npu::Impl::~Impl() {
 }
 
 void qwen4_moe_npu::Impl::make_backends() {
-#if defined(FLM_USE_HRX)
-    header_print("qwen4_moe", "decode and prefill on the host (the NPU paths are XRT only)");
-#else
     const char* dec_on = std::getenv("Q4M_NPU_DECODE");
     if (dec_on && std::strcmp(dec_on, "0") == 0) return;
     const std::string dir = utils::path_join(this->config.exec_path, "xclbins", this->config.model_name);
@@ -72,11 +69,10 @@ void qwen4_moe_npu::Impl::make_backends() {
     } catch (const std::exception& e) {
         this->drop_backends(e.what());
     }
-#endif
 }
 
 void qwen4_moe_npu::Impl::drop_backends(const std::string& why) {
-    if (!why.empty() && this->dec) header_print_r("FLM", "qwen4_moe: decode and prefill on the host (" + why + ")");
+    if (!why.empty()) header_print_r("FLM", "qwen4_moe: decode and prefill on the host (" + why + ")");
     this->model.set_prefill_backend(nullptr);
     this->model.set_backend(nullptr);
     this->pre.reset();

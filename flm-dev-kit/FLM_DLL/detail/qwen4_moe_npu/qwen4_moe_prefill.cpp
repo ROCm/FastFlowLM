@@ -6,8 +6,7 @@
 /// \note The overlay's rules (its README): `configured` is the op the array is set up for, and any other xclbin's run
 ///       (the decode) loses it (begin()). A job of r rows computes dq_rows(r) rows: x rows past r are zeros here and
 ///       their y rows are dropped. A run that does not complete (the driver ended it and reset the array) runs once
-///       more from a full switch.
-#ifndef FLM_USE_HRX
+///       more from a full switch. HRX may load the overlay again between two runs: there every run switches in full.
 #include "qwen4_moe_prefill.hpp"
 
 #include <algorithm>
@@ -25,7 +24,9 @@
 #include <utility>
 #include <vector>
 
+#if !defined(FLM_USE_HRX)
 #include "launch/txn/elf.hpp"
+#endif
 #include "npu_utils/npu_utils.hpp"
 #include "qwen4_moe_decode.hpp"
 #include "qwen4_moe_overlay.hpp"
@@ -39,6 +40,13 @@ using clk = std::chrono::steady_clock;
 using product = npu_decode::product;
 
 constexpr int OP_NONE = -1;   // the array's configuration is unknown: the next run switches in full
+// the configuration a run leaves for the next: its op's, but unknown where the runtime may load the overlay again
+// between two runs (HRX)
+#if defined(FLM_USE_HRX)
+constexpr int after(int) { return OP_NONE; }
+#else
+constexpr int after(int op) { return op; }
+#endif
 
 double ms_since(clk::time_point t0) { return std::chrono::duration<double, std::milli>(clk::now() - t0).count(); }
 
@@ -114,8 +122,15 @@ void mark_suspect(const char* what, int st) {
         }
 }
 
-/// \brief the direct ELF writer, several times faster than aiebu (the experts' sequences are written every call)
-std::vector<char> elf_writer(const uint32_t* w, size_t n) { return launch::txn::to_elf(std::vector<uint32_t>(w, w + n)); }
+/// \brief the direct ELF writer, several times faster than aiebu (the experts' sequences are written every call); HRX
+///        builds its executables from the stream itself
+void use_elf_writer(npu_app& a) {
+#if !defined(FLM_USE_HRX)
+    a.set_elf_writer([](const uint32_t* w, size_t n) { return launch::txn::to_elf(std::vector<uint32_t>(w, w + n)); });
+#else
+    (void)a;
+#endif
+}
 
 }  // namespace
 
@@ -139,14 +154,14 @@ struct npu_prefill::Impl {
         const auto t0 = clk::now();
         to_bf16(b.data(), ld, src, n, T, rows);
         const auto t1 = clk::now();
-        b.sync_to_device((size_t)rows * ld);
+        b.sync_range_to_device_exact(0, (size_t)rows * ld * sizeof(u16));
         conv_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
         sync_ms += ms_since(t1);
     }
     /// \brief dst[T][n] = the first n columns of b[rows][ld], synced from the device
     void get(float* dst, int n, buffer<u16>& b, size_t ld, int T, int rows) {
         const auto t0 = clk::now();
-        b.sync_from_device((size_t)rows * ld);
+        b.sync_range_from_device_exact(0, (size_t)rows * ld * sizeof(u16));
         const auto t1 = clk::now();
         from_bf16(dst, n, b.data(), ld, T);
         sync_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -154,18 +169,18 @@ struct npu_prefill::Impl {
     }
     void sync_to(buffer<u16>& b, size_t elems) {
         const auto t0 = clk::now();
-        b.sync_to_device(elems);
+        b.sync_range_to_device_exact(0, elems * sizeof(u16));
         sync_ms += ms_since(t0);
     }
     void sync_from(buffer<u16>& b, size_t elems) {
         const auto t0 = clk::now();
-        b.sync_from_device(elems);
+        b.sync_range_from_device_exact(0, elems * sizeof(u16));
         sync_ms += ms_since(t0);
     }
 
     buffer<u16>& ensure(std::unique_ptr<buffer<u16>>& b, size_t elems) {
         // a new buffer only changes a run's argument, never the run
-        if (!b || b->size() < elems) b = std::make_unique<buffer<u16>>(*am->get_device(), elems + elems / 4);
+        if (!b || b->size() < elems) b = std::make_unique<buffer<u16>>(am->create_bo_buffer<u16>(elems + elems / 4));
         return *b;
     }
 
@@ -213,7 +228,7 @@ struct npu_prefill::Impl {
                 throw npu_error(message);
             }
         }
-        configured = ov::OP_DQ;
+        configured = after(ov::OP_DQ);
         prof& p = pf[cat];
         p.runs++;
         p.run_ms += ms_since(t0);
@@ -230,7 +245,7 @@ struct npu_prefill::Impl {
         if (dense_runs.size() >= 256) dense_runs.clear();
         const auto t0 = clk::now();
         auto a = std::make_unique<npu_app>(am->create_app());
-        a->set_elf_writer(elf_writer);
+        use_elf_writer(*a);
         ov::dq_job j;
         j.rows = (uint32_t)rows;
         j.y_pitch = y_pitch;
@@ -254,7 +269,7 @@ struct npu_prefill::Impl {
     static std::future<std::pair<double, double>> expert_cmds(npu_app& a, const std::vector<ov::dq_job>& jobs, uint32_t Din, int act) {
         return std::async(std::launch::async, [&a, &jobs, Din, act] {
             const auto t0 = clk::now();
-            int c = ov::OP_DQ;
+            int c = after(ov::OP_DQ);
             ov::gen_dq_seq(a.seq(), c, jobs, Din, ov::DQ_FMT_Q4K, act);
             const double gen = ms_since(t0);
             a.update_ctrl_seq();
@@ -271,7 +286,7 @@ struct npu_prefill::Impl {
             gen_ms += ms.first;
             seq_ms += ms.second;
         }
-        if (from != ov::OP_DQ) {
+        if (from != after(ov::OP_DQ)) {
             const auto t0 = clk::now();
             int c = from;
             ov::gen_dq_seq(a.seq(), c, jobs, Din, ov::DQ_FMT_Q4K, act);
@@ -289,7 +304,7 @@ npu_prefill::npu_prefill(npu_xclbin_manager& mgr, const std::string& xclbin, npu
     P.am = mgr.register_xclbin(xclbin);
     for (std::unique_ptr<npu_app>* a : {&P.exp_gu, &P.exp_dn}) {
         *a = std::make_unique<npu_app>(P.am->create_app());
-        (*a)->set_elf_writer(elf_writer);
+        use_elf_writer(**a);
     }
     // the shapes the overlay takes (its README); the decode's rounds are planned for them
     if (P.pitch(npu_decode::SH_GU, true) != SFF || P.pitch(npu_decode::SH_D, false) != D || P.pitch(npu_decode::OUT, false) != D
@@ -491,4 +506,3 @@ void npu_prefill::print_profile(int passes) {
 }
 
 }  // namespace q4m
-#endif

@@ -28,11 +28,10 @@
 #include <vector>
 
 #include "../qwen4_moe_host.hpp"
-#ifndef FLM_USE_HRX
 #include "../qwen4_moe_decode.hpp"
 #include "../qwen4_moe_prefill.hpp"
+#include "npu_utils/flm_runtime.hpp"
 #include "npu_utils/npu_utils.hpp"
-#endif
 
 using namespace q4m;
 
@@ -139,15 +138,14 @@ int main(int argc, char** argv) {
         std::printf("model.q4nx: %d tensors located (all), n-gram table %zu rows, load %.0f ms\n", m.tensors_located(),
                     m.ple().rows(), ms);
 
-#ifndef FLM_USE_HRX
-        std::unique_ptr<xrt::device> dev;
+        std::unique_ptr<flm_rt::device> dev;   // xrt::device, or hrx::device in an FLM_USE_HRX=1 build
         std::unique_ptr<npu_xclbin_manager> mgr;
         std::unique_ptr<npu_decode> nd;
         std::unique_ptr<npu_prefill> np;
         if (!prefill.empty() && npu.empty()) throw std::runtime_error("--prefill needs --npu (the weights are the decode's)");
         if (!npu.empty()) {
             const auto tn = std::chrono::steady_clock::now();
-            dev = std::make_unique<xrt::device>(0);
+            dev = std::make_unique<flm_rt::device>(0);
             mgr = std::make_unique<npu_xclbin_manager>(npu_device::device_npu2, dev.get(), false);
             nd = std::make_unique<npu_decode>(*mgr, npu, m.w());
             m.set_backend(nd.get());
@@ -160,9 +158,6 @@ int main(int argc, char** argv) {
             }
         }
         const bool prof = std::getenv("Q4M_NPU_PROF") != nullptr;
-#else
-        if (!npu.empty() || !prefill.empty()) throw std::runtime_error("--npu / --prefill need an XRT build");
-#endif
 
         std::ifstream pf(args[1]);
         if (!pf) throw std::runtime_error("cannot open " + args[1]);
@@ -182,13 +177,11 @@ int main(int argc, char** argv) {
             if (logits)
                 std::fprintf(stderr, "%s %zu tokens %.1f s\n", key.c_str(), ids.size(),
                              std::chrono::duration<double>(std::chrono::steady_clock::now() - tk).count());
-#ifndef FLM_USE_HRX
             if (np && prof) {
                 const int pre = decode > 0 ? std::max(0, (int)ids.size() - decode) : (int)ids.size();
                 if (pre > 1) np->print_profile((pre + chunk - 1) / chunk);
             }
             if (nd && prof) nd->print_profile(decode > 0 ? std::min(decode, (int)ids.size()) : (int)ids.size());
-#endif
         }
         const double gms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
         if (out != stdout) std::fclose(out);

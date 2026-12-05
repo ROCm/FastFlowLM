@@ -6,8 +6,9 @@
 // of every shim at the stream it chooses and pushes it.
 //
 // Probe call (args): [0] bytes per channel task, [1] channel stride in bytes, [2] extra offset in bytes, [3] debug: 1 push only, 2 read + push, [4] trace on, [5] channels, [6] rounds (timing), [7] absolute base in [8] lo, [9] hi.
-// MoE call (args[15] = 1): [11] [12] device address (lo, hi) of the layer's gate_up experts, [13] [14] of its down
-// experts. Waits for the router logits from core (0, 4) (tk), routes (softmax top 8, renormalized), gives the
+// MoE call (args[15] = 1): reads the layer's gate_up and down experts' device addresses from shim 0 BDs GU_BD and
+// DN_BD (the sequence's placeholders on its run arguments 2 and 3: no address API needed, so XRT and HRX alike).
+// Waits for the router logits from core (0, 4) (tk), routes (softmax top 8, renormalized), gives the
 // ids and weights back, then points shim BDs GU_BD + ch / DN_BD + ch of column e at expert e's half ch (its 8
 // gate_up groups, then its 16 down groups, see OP_EXPERT) and pushes them; the header unit before them is the
 // sequence's.
@@ -34,7 +35,13 @@ static void trace(volatile uint32_t* tr, const int32_t* args, uint32_t v) {
 static volatile uint32_t* g_tr;
 static void tp(uint32_t v) { _lock_acquire(TR_PROD); g_tr[0] = v; _lock_release(TR_CONS); }
 
-static void moe(uint32_t* out, const int32_t* args, float* tk) {
+static void moe(uint32_t* out, uint32_t* in, float* tk) {
+    // the experts' addresses: the sequence points shim 0 BD GU_BD at the gate_up experts, DN_BD at the down ones
+    // (read while the router runs, before the BDs are reprogrammed below)
+    const uint32_t gu_lo = hub_ctrl::shim_read(out, in, CTRL_ID[0], RESP_ID, hub_ctrl::bd_addr(GU_BD) + 4);
+    const uint32_t gu_hi = hub_ctrl::shim_read(out, in, CTRL_ID[0], RESP_ID, hub_ctrl::bd_addr(GU_BD) + 8);
+    const uint32_t dn_lo = hub_ctrl::shim_read(out, in, CTRL_ID[0], RESP_ID, hub_ctrl::bd_addr(DN_BD) + 4);
+    const uint32_t dn_hi = hub_ctrl::shim_read(out, in, CTRL_ID[0], RESP_ID, hub_ctrl::bd_addr(DN_BD) + 8);
     _lock_acquire(TK_CONS);
     __builtin_aie2p_sched_barrier();
     alignas(aie::vector_decl_align) int32_t idx[NE];   // partial_select_largest writes all NE
@@ -43,7 +50,6 @@ static void moe(uint32_t* out, const int32_t* args, float* tk) {
     for (int k = 0; k < 8; k++) { ((int32_t*)tk)[NE + k] = idx[k]; tk[NE + 8 + k] = w[k]; }
     __builtin_aie2p_sched_barrier();
     _lock_release(TK_DONE);
-    const uint32_t gu_lo = (uint32_t)args[11], gu_hi = (uint32_t)args[12], dn_lo = (uint32_t)args[13], dn_hi = (uint32_t)args[14];
     for (uint32_t c = 0; c < 16; c++) {
         const uint32_t e = c & 7, ch = c >> 3;
         hub_ctrl::shim_bd(out, CTRL_ID[e], GU_BD + ch, gu_lo, gu_hi, (uint32_t)idx[e] * (2 * GU_HALF) + ch * GU_HALF, GU_HALF / 4);
@@ -58,7 +64,7 @@ static void moe(uint32_t* out, const int32_t* args, float* tk) {
 
 extern "C" void hub(uint32_t* out, uint32_t* in, int32_t* args, uint32_t* tr, float* tk) {
     _lock_acquire(START);
-    if (args[15] == 1) { moe(out, args, tk); return; }
+    if (args[15] == 1) { moe(out, in, tk); return; }
     trace(tr, args, 1);
     static uint32_t base_lo, base_hi;
     static bool known = false;
