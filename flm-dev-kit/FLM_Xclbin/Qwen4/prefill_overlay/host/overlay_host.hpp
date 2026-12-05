@@ -214,6 +214,21 @@ struct w_dma {
     uint32_t size[4] = {1, 1, 1, 0}, stride[4] = {0, 0, 0, 1};
 };
 
+/// @brief a linear weight DMA d as `reps` repeats, each `step` bytes further (a linear BD has no iteration
+///        stride: its words go as rows of the largest length the BD wraps)
+inline void w_repeat(w_dma& d, uint32_t reps, uint32_t step) {
+    const uint32_t words = d.size[3] / 4;
+    uint32_t len = std::min<uint32_t>(1024, words / 2);   // at least 2 rows, or the BD is linear again
+    while (len > 1 && words % len) len--;
+    if (d.size[0] != 1 || d.size[1] != 1 || d.size[2] != 1 || d.size[3] % 4 || len < 1 || words / len > 1024)
+        throw std::runtime_error("overlay: a weight DMA that cannot repeat");
+    d.size[0] = reps;
+    d.size[2] = words / len;
+    d.size[3] = 4 * len;
+    d.stride[0] = step;
+    d.stride[2] = 4 * len;
+}
+
 /// @brief the weight DMAs (in stream order, at most 2) of group q
 inline int w_group(const dq_weights& w, uint32_t q, bool glu, w_dma out[2]) {
     if (w.fmt == DQ_FMT_Q4K) {
@@ -340,8 +355,11 @@ inline void gen_dq_seq(npu_sequence* seq, int& configured, const std::vector<dq_
             cur_m = m;
         }
         const uint32_t passes = (groups[k] + 7) / 8;
+        // Q4_K groups in whole passes: a block's passes are one task per channel, repeated (the weights a pass
+        // further, x again, y a pass's columns further; one token at its end)
+        const uint32_t reps = job.w.fmt == DQ_FMT_Q4K && groups[k] % 8 == 0 && passes < 64 ? passes : 1;
         for (uint32_t i = 0; i < geo[k].blocks; i++) {
-            for (uint32_t j = 0; j < passes; j++, round++) {
+            for (uint32_t j = 0; j < passes; j += reps, round++) {
                 const int bd_offset = (round % 2) * 8;
                 const uint32_t row = job.row + i * m * 4;
                 const size_t y_offset = job.y_off + (size_t)row * job.y_pitch + j * pass_cols;
@@ -355,6 +373,7 @@ inline void gen_dq_seq(npu_sequence* seq, int& configured, const std::vector<dq_
                         const uint32_t c = col + 4 * h, q = 8 * j + c;
                         w_dma d[2];
                         const int n = w_group(job.w, q < groups[k] ? q : 0, glu, d);
+                        if (reps > 1) w_repeat(d[0], reps, 8 * job.w.gunits * UNIT);
                         for (int t = 0; t < n; t++)
                             seq->npu_dma_memcpy_nd(sizeof(char), 2, MM2S, IT[c], w_bd[h][t], it_channel_1,
                                 {0, 0, 0, (uint32_t)d[t].off},
@@ -362,11 +381,11 @@ inline void gen_dq_seq(npu_sequence* seq, int& configured, const std::vector<dq_
                                 {d[t].stride[0], d[t].stride[1], d[t].stride[2], d[t].stride[3]}, -1, 0, false, aggressive_cache);
                         seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[c], y_bd[h], it_channel_0,
                             {0, 0, 0, (uint32_t)(y_offset + (size_t)col * m * job.y_pitch + h * half_cols)},
-                            {1, 1, m, half_cols}, {0, 0, job.y_pitch, 1}, -1, 0, true);
+                            {reps, 1, m, half_cols}, {pass_cols, 0, job.y_pitch, 1}, -1, 0, true);
                     }
                     seq->npu_dma_memcpy_nd(2, 1, MM2S, IT[2 * col], x_bd, it_channel_0,
                         {0, 0, 0, (uint32_t)(x_offset + (size_t)col * m * Din)},
-                        {1, (uint32_t)K_div_k, m, desired_k}, {0, desired_k, Din, 1}, -1, 0, false);
+                        {reps, (uint32_t)K_div_k, m, desired_k}, {0, desired_k, Din, 1}, -1, 0, false);
                 }
                 if (++outstanding == 2) wait_round();
             }

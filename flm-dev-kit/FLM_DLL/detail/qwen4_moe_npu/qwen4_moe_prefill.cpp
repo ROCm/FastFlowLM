@@ -132,7 +132,7 @@ struct npu_prefill::Impl {
     // the experts' two runs: their jobs change with every call, so the sequence is written each time
     std::unique_ptr<npu_app> exp_gu, exp_dn;
 
-    struct prof { long runs = 0; double run_ms = 0, total_ms = 0, ops = 0; } pf[P_N];
+    struct prof { long runs = 0; double run_ms = 0, prep_ms = 0, total_ms = 0, ops = 0; } pf[P_N];
     double seq_ms = 0, gen_ms = 0, moe_ms = 0, conv_ms = 0, sync_ms = 0;
 
     /// \brief b[rows][ld] = src[T][n] as bf16 (zero padded), synced to the device
@@ -189,8 +189,11 @@ struct npu_prefill::Impl {
     /// \brief run app(configured) on (y, x, w); once more from a full switch if it did not complete
     template <typename App>
     void run(prof_cat cat, double ops, App app, buffer<u16>& y, buffer<u16>& x, buffer<u8>& w) {
-        const auto t0 = clk::now();
-        ert_cmd_state st = app(configured).run_for_state(y, x, w);
+        auto t0 = clk::now();
+        npu_app& a = app(configured);
+        pf[cat].prep_ms += ms_since(t0);
+        t0 = clk::now();
+        ert_cmd_state st = a.run_for_state(y, x, w);
         const bool fake = fake_fail();
         if (fake) st = ERT_CMD_STATE_TIMEOUT;
         if (st != ERT_CMD_STATE_COMPLETED) {
@@ -247,29 +250,36 @@ struct npu_prefill::Impl {
         run(cat, ops, [&](int from) -> npu_app& { return dense_app(p, T, from, Din, glu, reps, y_pitch); }, y, x, w);
     }
 
-    /// \brief the experts' commands for the array coming from a dequant_mm run, written on a worker (its ms returned)
-    static std::future<double> expert_cmds(npu_app& a, const std::vector<ov::dq_job>& jobs, uint32_t Din, int act) {
+    /// \brief the experts' run for the array coming from a dequant_mm run (its commands and kernel), made on a worker;
+    ///        the ms of the commands and of the whole returned
+    static std::future<std::pair<double, double>> expert_cmds(npu_app& a, const std::vector<ov::dq_job>& jobs, uint32_t Din, int act) {
         return std::async(std::launch::async, [&a, &jobs, Din, act] {
             const auto t0 = clk::now();
             int c = ov::OP_DQ;
             ov::gen_dq_seq(a.seq(), c, jobs, Din, ov::DQ_FMT_Q4K, act);
-            return ms_since(t0);
+            const double gen = ms_since(t0);
+            a.update_ctrl_seq();
+            return std::make_pair(gen, ms_since(t0));
         });
     }
 
-    /// \brief the experts' run a for the array coming from op `from`: the worker's commands when they were written for
-    ///        it, else written again now
-    npu_app& expert_app(npu_app& a, std::future<double>& cmds, const std::vector<ov::dq_job>& jobs, uint32_t Din, int act, int from) {
-        const auto t0 = clk::now();
-        if (cmds.valid()) gen_ms += cmds.get();
+    /// \brief the experts' run a for the array coming from op `from`: the worker's when it was made for it, else made
+    ///        again now
+    npu_app& expert_app(npu_app& a, std::future<std::pair<double, double>>& cmds, const std::vector<ov::dq_job>& jobs, uint32_t Din,
+                        int act, int from) {
+        if (cmds.valid()) {
+            const std::pair<double, double> ms = cmds.get();
+            gen_ms += ms.first;
+            seq_ms += ms.second;
+        }
         if (from != ov::OP_DQ) {
-            const auto t1 = clk::now();
+            const auto t0 = clk::now();
             int c = from;
             ov::gen_dq_seq(a.seq(), c, jobs, Din, ov::DQ_FMT_Q4K, act);
-            gen_ms += ms_since(t1);
+            gen_ms += ms_since(t0);
+            a.update_ctrl_seq();
+            seq_ms += ms_since(t0);
         }
-        a.update_ctrl_seq();
-        seq_ms += ms_since(t0);
         return a;
     }
 };
@@ -415,8 +425,8 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
         j.w.gunits = 4;
         jdn.push_back(j);
     }
-    // their commands are written while the NPU runs the shared expert and the gate | up (both runs follow dequant_mm runs)
-    std::future<double> cgu = Impl::expert_cmds(*P.exp_gu, jgu, D, ov::DQ_ACT_GLU), cdn = Impl::expert_cmds(*P.exp_dn, jdn, FF, 0);
+    // their runs are made while the NPU runs the shared expert and the gate | up (both runs follow dequant_mm runs)
+    std::future<std::pair<double, double>> cgu = Impl::expert_cmds(*P.exp_gu, jgu, D, ov::DQ_ACT_GLU), cdn = Impl::expert_cmds(*P.exp_dn, jdn, FF, 0);
 
     // the shared expert: gate | up with the fused GLU, then down on its y
     buffer<u8>& w = P.dec->dense_buffer(il);
@@ -458,15 +468,15 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
 void npu_prefill::print_profile(int passes) {
     Impl& P = *p_;
     if (passes <= 0) passes = 1;
-    std::fprintf(stderr, "prefill npu profile, per pass over %d:\n  %-9s %6s %9s %7s %9s\n", passes, "product", "runs", "npu ms", "TOPS",
-                 "+host ms");
+    std::fprintf(stderr, "prefill npu profile, per pass over %d:\n  %-9s %6s %9s %7s %8s %9s\n", passes, "product", "runs", "npu ms", "TOPS",
+                 "prep ms", "+host ms");
     double run = 0, total = 0;
     for (int c = 0; c < P_N; c++) {
         const Impl::prof& p = P.pf[c];
         if (!p.runs) continue;
         const bool has_total = c == P_HC || c == P_IN || c == P_OUT;
-        std::fprintf(stderr, "  %-9s %6.0f %9.2f %7.2f", PROF_NAME[c], (double)p.runs / passes, p.run_ms / passes,
-                     p.run_ms > 0 ? p.ops / (p.run_ms * 1e9) : 0.0);
+        std::fprintf(stderr, "  %-9s %6.0f %9.2f %7.2f %8.2f", PROF_NAME[c], (double)p.runs / passes, p.run_ms / passes,
+                     p.run_ms > 0 ? p.ops / (p.run_ms * 1e9) : 0.0, p.prep_ms / passes);
         if (has_total) std::fprintf(stderr, " %9.2f", p.total_ms / passes);
         std::fprintf(stderr, "\n");
         run += p.run_ms;
