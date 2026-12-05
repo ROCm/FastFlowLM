@@ -656,6 +656,13 @@ CORE_FAMILIES = {
     "qwen36": ("qwen3.6-moe",),
 }
 
+# Frontend sources that hold more than their engine's frontend:
+# modeling_gemma4e_dflash.cpp also implements Gemma4e_DFlash_Flash, and both
+# run its _speculative_loop.
+FRONTEND_FAMILIES = {
+    "gemma4e_dflash": ("gemma4e-dflash", "gemma4e-dflash-flash"),
+}
+
 # Subsystems outside the per-engine layout, each serving one family.
 SUBSYSTEMS = (
     ("whisper engine", r"src/(common|include)/whisper/", ("whisper-v3",)),
@@ -1302,6 +1309,8 @@ def engine_families(path: str, xclbin_families: dict[str, set]) -> Optional[tupl
         return f"{parts[3]} core backend", CORE_FAMILIES[parts[3]]
     if top in ("include", "common") and sub == "AutoModel" and len(parts) == 4:
         m = re.match(r"modeling_(\w+?)(_image|_audio)?\.(hpp|cpp)$", parts[3])
+        if m and m.group(1) in FRONTEND_FAMILIES:
+            return f"frontend modeling_{m.group(1)}", FRONTEND_FAMILIES[m.group(1)]
         if m and m.group(1) in ENGINE_FAMILIES:
             return f"frontend modeling_{m.group(1)}", ENGINE_FAMILIES[m.group(1)]
         return None
