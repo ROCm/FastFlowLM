@@ -450,6 +450,7 @@ struct npu_decode::Impl {
     run_t pst_run;
     uint32_t pst_seq = 0;
     long pst_runs = 0, pst_restarts = 0;   // for the profile
+    double ph_ms[P_N][4] = {};   // ms per phase of a task, for the profile
     uint64_t d_io = 0, d_head = 0, d_lm = 0;   // device addresses (word 2 of a BD as captured above the low 32 bits)
     std::vector<uint64_t> d_lbo, d_gu, d_dn;
     struct layer_tasks { ptask hc_a, hc_f, out, in, moe; };
@@ -667,7 +668,9 @@ struct npu_decode::Impl {
     ///        before)
     bool exec_task(const ptask& t, prof_cat cat, double bytes) {
         const auto t0 = clk::now();
-        for (const pphase& p : t)
+        auto tp = t0;
+        for (size_t ip = 0; ip < t.size(); ip++) {
+            const pphase& p = t[ip];
             for (int attempt = 0;; attempt++) {
                 if (!pst_on) pst_start();
                 pst_issue(p);
@@ -684,6 +687,10 @@ struct npu_decode::Impl {
                 std::fprintf(stderr, "qwen4_moe npu: persistent decode off\n");
                 return false;
             }
+            const auto tn = clk::now();
+            if (ip < 4) ph_ms[cat][ip] += std::chrono::duration<double, std::milli>(tn - tp).count();
+            tp = tn;
+        }
         prof& p = pf[cat];
         p.calls++;
         p.run_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
@@ -1078,9 +1085,19 @@ void npu_decode::print_profile(int tokens) {
                      100.0 * p.total_ms / std::max(total, 1e-9), p.run_ms > 0 ? p.bytes / p.run_ms / 1e6 : 0.0);
     }
     std::fprintf(stderr, "  %-11s %6s %9.2f %9.2f\n", "sum", "", run / tokens, total / tokens);
-    if (P.pst_runs)
-        std::fprintf(stderr, "  persistent: %.2f runs per token, %ld after the watchdog\n", (double)P.pst_runs / tokens, P.pst_restarts);
+    if (P.pst_runs) {
+        std::fprintf(stderr, "  persistent: %.2f runs per token, %ld after the watchdog; us per call of each phase:\n", (double)P.pst_runs / tokens,
+                     P.pst_restarts);
+        for (int c = 0; c < P_N; c++) {
+            if (!P.pf[c].calls || !P.ph_ms[c][0]) continue;
+            std::fprintf(stderr, "    %-11s", PROF_NAME[c]);
+            for (int i = 0; i < 4 && P.ph_ms[c][i] > 0; i++) std::fprintf(stderr, " %8.1f", 1e3 * P.ph_ms[c][i] / P.pf[c].calls);
+            std::fprintf(stderr, "\n");
+        }
+    }
     for (auto& p : P.pf) p = Impl::prof{};
+    for (auto& r : P.ph_ms)
+        for (double& v : r) v = 0;
     P.pst_runs = P.pst_restarts = 0;
 }
 
