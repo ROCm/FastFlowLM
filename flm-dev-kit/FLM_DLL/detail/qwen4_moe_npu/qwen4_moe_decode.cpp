@@ -449,6 +449,7 @@ struct npu_decode::Impl {
     std::unique_ptr<buffer<u8>> dummy;
     run_t pst_run;
     uint32_t pst_seq = 0;
+    long pst_runs = 0, pst_restarts = 0;   // for the profile
     uint64_t d_io = 0, d_head = 0, d_lm = 0;   // device addresses (word 2 of a BD as captured above the low 32 bits)
     std::vector<uint64_t> d_lbo, d_gu, d_dn;
     struct layer_tasks { ptask hc_a, hc_f, out, in, moe; };
@@ -586,11 +587,13 @@ struct npu_decode::Impl {
         u8* b = io->data();
         std::fill_n(reinterpret_cast<uint32_t*>(b + P_SINK_Y), Y_UNIT, SENT);
         flush_lines(b + P_SINK_Y, Y_BYTES);
-        cmd()[CMD_SEQ] = cmd()[CMD_SEQ_END] = 0;
+        cmd()[CMD_SEQ] = 0;
+        cmd()[CMD_SEQ_END] = 0;
         flush_lines(b + P_CMD, UNIT);
         pst_seq = 0;
         pst_run.start();
         pst_on = true;
+        pst_runs++;
     }
 
     void pst_issue(const pphase& p, uint32_t kind = 0) {
@@ -643,7 +646,10 @@ struct npu_decode::Impl {
     void pst_reap() {
         const ert_cmd_state st = wait_run(pst_run, clk::now());
         pst_on = false;
-        if (st != ERT_CMD_STATE_COMPLETED) stalled("persist", (int)st);
+        if (st != ERT_CMD_STATE_COMPLETED) {
+            pst = false;  // no second hold in the destructor
+            stalled("persist", (int)st);
+        }
     }
 
     /// \brief end the resident run: K_END_SINK
@@ -652,7 +658,7 @@ struct npu_decode::Impl {
         pst_issue(pphase{}, K_END_SINK);
         const auto end = clk::now() + std::chrono::milliseconds(1000);
         while (!sink_in())
-            if (clk::now() > end) stalled("persist end", -1);
+            if (clk::now() > end) { pst_on = false; pst = false; stalled("persist end", -1); }
         pst_reap();
     }
 
@@ -667,7 +673,11 @@ struct npu_decode::Impl {
                 pst_issue(p);
                 const int r = pst_wait(p, 2000);
                 if (r == 0) break;
-                if (r == 1 && attempt == 0) { pst_reap(); continue; }
+                if (r == 1 && attempt == 0) {
+                    pst_reap();
+                    pst_restarts++;
+                    continue;
+                }
                 std::fprintf(stderr, "qwen4_moe npu: a %s phase did not end (%d); ending the persistent run\n", PROF_NAME[cat], r);
                 pst_end();
                 pst = false;
@@ -686,6 +696,17 @@ struct npu_decode::Impl {
         if (!(pst && t && !t->empty() && exec_task(*t, cat, bytes))) exec(run, cat, bytes);
     }
 
+    /// \brief io bytes the host wrote, for the NPU / the NPU's, for the host. A resident run gets no runtime syncs (HRX
+    ///        flushes and invalidates at a dispatch only), so persist writes back and evicts the lines itself.
+    void to_dev(size_t off, size_t n) {
+        if (pst) flush_lines(io->data() + off, n);
+        else io->sync_range_to_device_exact(off, n);
+    }
+    void from_dev(size_t off, size_t n) {
+        if (pst) flush_lines(io->data() + off, n);
+        else io->sync_range_from_device_exact(off, n);
+    }
+
     /// \brief the round's headers (x[K] as bf16, split s taking columns s nc 256 ..) at HDR
     void write_headers(const round_t& r, const float* x) {
         for (int s = 0; s < r.S; s++) {
@@ -702,9 +723,9 @@ struct npu_decode::Impl {
     void dense(const round_t& r, run_t& run, prof_cat cat, const float* x, float* y, const ptask* t = nullptr) {
         const auto t0 = clk::now();
         write_headers(r, x);
-        io->sync_range_to_device_exact(HDR, r.hdr_bytes());
+        to_dev(HDR, r.hdr_bytes());
         go(run, t, cat, (double)r.bytes());
-        io->sync_range_from_device_exact(YD, r.y_bytes());
+        from_dev(YD, r.y_bytes());
         gather(r, reinterpret_cast<const float*>(io->data() + YD), y);
         pf[cat].total_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
     }
@@ -713,9 +734,9 @@ struct npu_decode::Impl {
     void hc(const round_t& down, const round_t& up, run_t& run, const ptask& t, const float* xn, float* gate) {
         const auto t0 = clk::now();
         write_headers(down, xn);
-        io->sync_range_to_device_exact(HDR, down.hdr_bytes());
+        to_dev(HDR, down.hdr_bytes());
         go(run, &t, P_HC, (double)(down.bytes() + up.bytes()));
-        io->sync_range_from_device_exact(YD, up.y_bytes());
+        from_dev(YD, up.y_bytes());
         gather(up, reinterpret_cast<const float*>(io->data() + YD), gate);
         pf[P_HC].total_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
     }
@@ -1007,10 +1028,10 @@ void npu_decode::moe(int il, const float* x, float* out) {
     // fused: the run starts with the shared expert's gate | up round on x and makes the down round's x itself
     if (uf) P.write_headers(P.shd, h.data());
     else P.write_headers(P.shgu, x);
-    P.io->sync_range_to_device_exact(HDR, RY);
+    P.to_dev(HDR, RY);
     const double bytes = (double)(16 * 16 * UNIT) + (double)TOPK * 2 * (GU_HALF + DN_HALF) + (double)P.shd.bytes() + (uf ? 0.0 : (double)P.shgu.bytes());
     P.go(P.runs[il].moe, P.pst ? &P.tasks[il].moe : nullptr, P_MOE, bytes);
-    P.io->sync_range_from_device_exact(TY, YD - TY + P.shd.y_bytes());
+    P.from_dev(TY, YD - TY + P.shd.y_bytes());
 
     const int32_t* tid = reinterpret_cast<const int32_t*>(io + TY);
     const float* tw = reinterpret_cast<const float*>(io + TY) + 8;
@@ -1057,7 +1078,10 @@ void npu_decode::print_profile(int tokens) {
                      100.0 * p.total_ms / std::max(total, 1e-9), p.run_ms > 0 ? p.bytes / p.run_ms / 1e6 : 0.0);
     }
     std::fprintf(stderr, "  %-11s %6s %9.2f %9.2f\n", "sum", "", run / tokens, total / tokens);
+    if (P.pst_runs)
+        std::fprintf(stderr, "  persistent: %.2f runs per token, %ld after the watchdog\n", (double)P.pst_runs / tokens, P.pst_restarts);
     for (auto& p : P.pf) p = Impl::prof{};
+    P.pst_runs = P.pst_restarts = 0;
 }
 
 }  // namespace q4m
