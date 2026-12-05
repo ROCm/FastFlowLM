@@ -2701,6 +2701,54 @@
                 ]
             }
         },
+        "qwen4-oga-hipep": {
+            "35b-a3b": {
+                "tools": true,
+                "name": "Qwen4-35B-A3B-fp16-ve-fp16-int4-rtn-gs32",
+                "oga_disable_graph_capture": true,
+                "url": "https://huggingface.co/amd/Qwen4-35B-A3B-fp16-ve-fp16-int4-rtn-gs32/resolve/ddd740721c058a6cb261f39b37251c7f224fc874",
+                "file_url": "https://huggingface.co/api/models/amd/Qwen4-35B-A3B-fp16-ve-fp16-int4-rtn-gs32/tree/ddd740721c058a6cb261f39b37251c7f224fc874",
+                "size": 42049039787,
+                "default_context_length": 32768,
+                "max_prefill_len": 4096,
+                "details": {
+                    "family": "qwen3.5",
+                    "think": true,
+                    "parameter_size": "35B-A3B",
+                    "quantization_level": "INT4 RTN group-32, QMoE experts, FP8 engram, fp16 activations"
+                },
+                "flm_min_version": "1.0.15",
+                "vlm": true,
+                "files": [
+                    "chat_template.jinja",
+                    "config.json",
+                    "embedding.onnx",
+                    "embedding.onnx.data",
+                    "engram.onnx",
+                    "engram.onnx.data",
+                    "genai_config.json",
+                    "processor_config.json",
+                    "runtime_compatibility.json",
+                    "text.onnx",
+                    "text.onnx.data",
+                    "tokenizer_config.json",
+                    "tokenizer.json",
+                    "vision.onnx",
+                    "vision.onnx.data"
+                ],
+                "file_sources": {
+                    "config.json": {
+                        "url": "https://huggingface.co/Qwen/Qwen4-35B-A3B",
+                        "revision": "849378c8db0d4537b7c6731738147378729d8920"
+                    }
+                },
+                "label": [
+                    "vision",
+                    "reasoning",
+                    "tool-calling"
+                ]
+            }
+        },
         "qwen3.8-oga-hipep": {
             "27b": {
                 "tools": true,
