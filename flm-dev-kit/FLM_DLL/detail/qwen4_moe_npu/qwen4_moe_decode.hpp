@@ -62,6 +62,7 @@ public:
     ///        up]; its down units at e expert_down_bytes(), [h 2][g 16][cb 2][2 row blocks]
     buffer<uint8_t>& experts_gate_up(int il);
     buffer<uint8_t>& experts_down(int il);
+    const weights& host_weights() const;
     static size_t expert_gate_up_bytes();
     static size_t expert_down_bytes();
 

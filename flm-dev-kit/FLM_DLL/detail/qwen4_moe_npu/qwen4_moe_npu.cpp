@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <limits>
 #include <stdexcept>
 #include <thread>
@@ -57,7 +58,11 @@ qwen4_moe_npu::Impl::~Impl() {
 void qwen4_moe_npu::Impl::make_backends() {
     const char* dec_on = std::getenv("Q4M_NPU_DECODE");
     if (dec_on && std::strcmp(dec_on, "0") == 0) return;
-    const std::string dir = utils::path_join(this->config.exec_path, "xclbins", this->config.model_name);
+    std::string dir = utils::path_join(this->config.exec_path, "xclbins", this->config.model_name);
+    if (!std::filesystem::exists(utils::path_join(dir, "decode.xclbin")) &&
+        this->config.model_name.rfind("Qwen4-35B-A3B-NPU2", 0) == 0) {
+        dir = utils::path_join(this->config.exec_path, "xclbins", "Qwen4-35B-A3B-NPU2");
+    }
     try {
         this->dec = std::make_unique<npu_decode>(*this->npu, utils::path_join(dir, "decode.xclbin"), this->model.w());
         this->model.set_backend(this->dec.get());
@@ -92,8 +97,12 @@ void qwen4_moe_npu::Impl::run(const int* ids, int n, const int* pos, const std::
             for (int t = 0; t < n; t++)
                 if (ids[t] == IMAGE_ID) this->seq_rows.insert(this->seq_rows.end(), e, e + D);
         }
+        auto on_res = this->mtp.is_loaded()
+            ? std::function<void(const int*, const float*, int)>(
+                  [this](const int* c_ids, const float* c_res, int c_T) { this->mtp.record_trunk(c_ids, c_res, c_T); })
+            : std::function<void(const int*, const float*, int)>{};
         try {
-            this->model.run(ids, n, this->logits_f32.data(), {pos, this->seq_rows.data() + rows0, next});
+            this->model.run(ids, n, this->logits_f32.data(), {pos, this->seq_rows.data() + rows0, next}, on_res);
         } catch (const npu_error& e) {
             // the pass's caches are part-written: the host runs the context and these tokens again, at their positions
             std::vector<int> all(this->model.tokens().begin(), this->model.tokens().begin() + P0);
@@ -103,7 +112,8 @@ void qwen4_moe_npu::Impl::run(const int* ids, int n, const int* pos, const std::
                 for (int k = 0; k < 3; k++) all_pos.push_back(pos ? pos[t * 3 + k] : next0 + t);
             this->drop_backends(e.what());
             this->model.reset();
-            this->model.run(all.data(), (int)all.size(), this->logits_f32.data(), {all_pos.data(), this->seq_rows.data(), next});
+            this->mtp.reset();
+            this->model.run(all.data(), (int)all.size(), this->logits_f32.data(), {all_pos.data(), this->seq_rows.data(), next}, on_res);
         }
     });
 }
@@ -180,6 +190,7 @@ void qwen4_moe_npu::load_weights(Q4NX& q4nx) {
             d->model.load(utils::path_join(d->config.model_path, "model.q4nx"));
             d->model.set_max_length(d->MAX_L);
             d->model.set_chunk(PREFILL_CHUNK);
+            d->mtp.load(d->config.model_path, d->MAX_L);
         } catch (...) {
             err = std::current_exception();
         }
@@ -218,6 +229,7 @@ void qwen4_moe_npu::set_context_length(int L) {
     Impl* d = this->_impl;
     if (L == 0) {
         d->model.reset();
+        d->mtp.reset();
         d->seq_rows.clear();
         return;
     }
@@ -275,7 +287,81 @@ int qwen4_moe_npu::Impl::write_context(const saved_context& c, bool rows_only) {
     if (L < 0) return -1;
     this->seq_rows.resize(head);
     this->seq_rows.insert(this->seq_rows.end(), c.rows.begin(), c.rows.end());
+    if (!rows_only) this->mtp.reset();
     return L;
+}
+
+bool qwen4_moe_npu::supports_speculation() const {
+    return this->_impl && this->_impl->mtp.is_loaded();
+}
+
+std::vector<int> qwen4_moe_npu::speculate(int last_token, int max_draft) {
+    Impl* d = this->_impl;
+    if (!d || !d->mtp.is_loaded()) return {};
+    std::vector<int> out;
+    d->compute.call([d, last_token, max_draft, &out] {
+        const int P0 = d->model.position();
+        const size_t rows0 = d->seq_rows.size();
+        try {
+            const int n_out = d->mtp.speculate(d->model, last_token, max_draft, out, d->logits_f32.data());
+            if (n_out > 0) {
+                const u16* e = d->model.w().embed + (size_t)IMAGE_ID * D;
+                if (last_token == IMAGE_ID) d->seq_rows.insert(d->seq_rows.end(), e, e + D);
+                for (int i = 0; i + 1 < n_out; ++i) {
+                    if (out[i] == IMAGE_ID) d->seq_rows.insert(d->seq_rows.end(), e, e + D);
+                }
+            }
+        } catch (const npu_error& e) {
+            std::vector<int> all(d->model.tokens().begin(), d->model.tokens().begin() + P0);
+            std::vector<int> all_pos(d->model.positions(), d->model.positions() + (size_t)P0 * 3);
+            const int next0 = d->model.next_position();
+            d->seq_rows.resize(rows0);
+            d->drop_backends(e.what());
+            d->model.reset();
+            d->mtp.reset();
+            if (!all.empty()) {
+                auto on_res = [d](const int* c_ids, const float* c_res, int c_T) { d->mtp.record_trunk(c_ids, c_res, c_T); };
+                d->model.run(all.data(), (int)all.size(), nullptr, {all_pos.data(), d->seq_rows.data(), next0}, on_res);
+            }
+            out.clear();
+        }
+    });
+    return out;
+}
+
+uint64_t qwen4_moe_npu::last_speculation_prime_us() const {
+    return this->_impl ? this->_impl->mtp.last_prime_us() : 0;
+}
+
+void qwen4_moe_npu::set_speculation_stop_tokens(const std::vector<int>& stops) {
+    if (this->_impl) this->_impl->mtp.set_stop_tokens(stops);
+}
+
+void qwen4_moe_npu::set_speculation_chooser(std::function<int(int, const float*, int)> fn) {
+    if (this->_impl) this->_impl->mtp.set_chooser(std::move(fn));
+}
+
+void qwen4_moe_npu::set_speculation_sampling(float temperature, int top_k, float top_p, float min_p, uint64_t seed) {
+    if (!this->_impl) return;
+    mtp_sampling_params sp;
+    sp.temperature = temperature;
+    sp.top_k = top_k;
+    sp.top_p = top_p;
+    sp.min_p = min_p;
+    sp.seed = seed;
+    this->_impl->mtp.set_sampling(sp);
+}
+
+void qwen4_moe_npu::reset_speculation_stats() {
+    if (this->_impl) this->_impl->mtp.reset_stats();
+}
+
+uint64_t qwen4_moe_npu::speculation_cycles() const {
+    return this->_impl ? this->_impl->mtp.cycles() : 0;
+}
+
+std::string qwen4_moe_npu::speculation_stats() const {
+    return this->_impl ? this->_impl->mtp.stats() : std::string();
 }
 
 int qwen4_moe_npu::checkpoint() {

@@ -11,6 +11,7 @@
 ///       tokens. Q4_K routed experts, Q8_0 for every other matrix.
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 #include "lm_config.hpp"
@@ -85,6 +86,18 @@ public:
     int get_current_context_length() override;
     int checkpoint() override;
     int restore() override;
+
+    // ---- native MTP (blk.40) speculative decoding ---------------------------
+    bool supports_speculation() const override;
+    std::vector<int> speculate(int last_token, int max_draft) override;
+    uint64_t last_speculation_prime_us() const override;
+
+    void set_speculation_stop_tokens(const std::vector<int>& stops);
+    void set_speculation_chooser(std::function<int(int row_idx, const float* row_logits, int vocab_size)> fn);
+    void set_speculation_sampling(float temperature, int top_k, float top_p, float min_p, uint64_t seed);
+    void reset_speculation_stats();
+    uint64_t speculation_cycles() const;
+    std::string speculation_stats() const;
 
     // ---- saved states (see flm_state_api.h) --------------------------------
     // The engine holds no copy of its own context: read_state() copies the live one into a caller's state,

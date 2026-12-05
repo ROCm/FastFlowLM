@@ -412,6 +412,31 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
     buffer<u16>& sd = P.ensure(P.yb, (size_t)R * D);
     P.put(x, D, xin, D, T, R);
 
+    const layer_weights& L = P.dec->host_weights().layer[il];
+    if (L.host_moe.valid()) {
+        // Run Q8_0 shared expert on prefill_overlay and grouped AVX-512BW VNNI routed experts on
+        // the single persistent compute thread (avoids spawning a new OpenMP team per layer!).
+        buffer<u8>& w = P.dec->dense_buffer(il);
+        P.dense(P_SH, npu_decode::SH_GU, w, T, D, true, 1, x, sh, SFF, 2.0 * T * D * 2 * SFF);
+        P.dense(P_SH, npu_decode::SH_D, w, T, SFF, false, 1, sh, sd, D, 2.0 * T * SFF * D);
+        P.sync_from(sd, (size_t)R * D);
+
+        std::vector<float> routed((size_t)T * D);
+        vnni::eval_host_moe_batch(routed.data(), xin, top, topw, L.host_moe, T, D, FF, NE, TOPK);
+
+        const auto tg = clk::now();
+        par_for(T, [&](int t) {
+            float* o = out + (size_t)t * D;
+            const u16* s = sd.data() + (size_t)t * D;
+            const float* r = routed.data() + (size_t)t * D;
+            const float sg = sgate[t];
+            for (int d = 0; d < D; d++) o[d] = sg * bf2f(s[d]) + r[d];
+        });
+        P.conv_ms += ms_since(tg);
+        P.moe_ms += ms_since(t0);
+        return;
+    }
+
     // the routed experts: tokens grouped by expert, each expert's rows padded to the rows its job computes
     std::vector<int> cnt(NE, 0), row0(NE + 1, 0), slot((size_t)T * TOPK);
     for (int i = 0; i < T * TOPK; i++) cnt[top[i]]++;
