@@ -653,6 +653,117 @@ void ple_block(const layer_weights& L, const ple_table& tab, state& s, const int
     }
 }
 
+// dense attention of a prefill pass in blocks: AB_Q tokens x the AB_G query heads of one kv head (AB_R rows, token
+// major) against AB_K keys at a time, so a key block is widened once for all its rows (running max and sum per row)
+constexpr int AB_Q = 16, AB_G = NH / NKV, AB_R = AB_Q * AB_G, AB_K = 64;
+struct attn_scratch {
+    alignas(64) float q[AB_R * DH];    // the rows' queries, scaled
+    alignas(64) float kt[DH * AB_K];   // the key block, transposed: [d][j]
+    alignas(64) float v[AB_K * DH];
+    alignas(64) float p[AB_R * AB_K];  // scores, then their exponentials
+    alignas(64) float o[AB_R * DH];
+    float m[AB_R], l[AB_R];
+};
+
+/// \brief o[t][h DH ..] (t in [t0, t0 + nq), h of kv head kvh) = gate * softmax(q k^T) v over every key up to P0 + t
+void attn_dense(const float* qf, const u16* kc, const u16* vc, int P0, int t0, int nq, int kvh, float scale, float* o,
+                attn_scratch& w) {
+    const int R = nq * AB_G;
+    for (int r = 0; r < R; r++) {
+        const float* q = qf + (size_t)(t0 + r / AB_G) * 2 * QD + (kvh * AB_G + r % AB_G) * DH;
+        const __m512 sc = _mm512_set1_ps(scale);
+        for (int d = 0; d < DH; d += 16) {
+            _mm512_store_ps(w.q + r * DH + d, _mm512_mul_ps(_mm512_loadu_ps(q + d), sc));
+            _mm512_store_ps(w.o + r * DH + d, _mm512_setzero_ps());
+        }
+        w.m[r] = -1e30f;
+        w.l[r] = 0.0f;
+    }
+    const int last = P0 + t0 + nq - 1;
+    for (int kb = 0; kb <= last; kb += AB_K) {
+        const int nk = std::min(AB_K, last + 1 - kb);
+        for (int j = 0; j < AB_K; j++) {
+            if (j < nk) {
+                const u16* k = kc + (size_t)(kb + j) * KVD + kvh * DH;
+                const u16* v = vc + (size_t)(kb + j) * KVD + kvh * DH;
+                for (int d = 0; d < DH; d++) w.kt[d * AB_K + j] = bf2f(k[d]);
+                for (int d = 0; d < DH; d += 16) _mm512_store_ps(w.v + j * DH + d, load_bf16x16(v + d));
+            } else {
+                for (int d = 0; d < DH; d++) w.kt[d * AB_K + j] = 0.0f;
+            }
+        }
+        // scores: 4 rows x 64 keys per step
+        for (int r = 0; r < R; r += 4) {
+            __m512 acc[4][AB_K / 16];
+            for (int i = 0; i < 4; i++)
+                for (int c = 0; c < AB_K / 16; c++) acc[i][c] = _mm512_setzero_ps();
+            for (int d = 0; d < DH; d++) {
+                const float* kr = w.kt + d * AB_K;
+                const __m512 k0 = _mm512_load_ps(kr), k1 = _mm512_load_ps(kr + 16), k2 = _mm512_load_ps(kr + 32),
+                             k3 = _mm512_load_ps(kr + 48);
+                for (int i = 0; i < 4; i++) {
+                    const __m512 qv = _mm512_set1_ps(w.q[(r + i) * DH + d]);
+                    acc[i][0] = _mm512_fmadd_ps(qv, k0, acc[i][0]);
+                    acc[i][1] = _mm512_fmadd_ps(qv, k1, acc[i][1]);
+                    acc[i][2] = _mm512_fmadd_ps(qv, k2, acc[i][2]);
+                    acc[i][3] = _mm512_fmadd_ps(qv, k3, acc[i][3]);
+                }
+            }
+            for (int i = 0; i < 4; i++)
+                for (int c = 0; c < AB_K / 16; c++) _mm512_store_ps(w.p + (r + i) * AB_K + c * 16, acc[i][c]);
+        }
+        // causal mask, running max and sum; a row's earlier values rescaled when its max grows
+        for (int r = 0; r < R; r++) {
+            float* pr = w.p + r * AB_K;
+            const int nv = std::min(nk, P0 + t0 + r / AB_G - kb + 1);
+            if (nv <= 0) {
+                std::memset(pr, 0, AB_K * sizeof(float));
+                continue;
+            }
+            float mx = w.m[r];
+            for (int j = 0; j < nv; j++) mx = std::max(mx, pr[j]);
+            const float alpha = std::exp(w.m[r] - mx);
+            float sum = 0.0f;
+            for (int j = 0; j < nv; j++) sum += (pr[j] = std::exp(pr[j] - mx));
+            for (int j = nv; j < AB_K; j++) pr[j] = 0.0f;
+            w.l[r] = w.l[r] * alpha + sum;
+            w.m[r] = mx;
+            if (alpha != 1.0f) {
+                const __m512 av = _mm512_set1_ps(alpha);
+                for (int d = 0; d < DH; d += 16) _mm512_store_ps(w.o + r * DH + d, _mm512_mul_ps(_mm512_load_ps(w.o + r * DH + d), av));
+            }
+        }
+        // o += p v: 4 rows x 64 columns per step
+        for (int r = 0; r < R; r += 4)
+            for (int d0 = 0; d0 < DH; d0 += 64) {
+                __m512 acc[4][4];
+                for (int i = 0; i < 4; i++)
+                    for (int c = 0; c < 4; c++) acc[i][c] = _mm512_load_ps(w.o + (r + i) * DH + d0 + c * 16);
+                for (int j = 0; j < nk; j++) {
+                    const float* vr = w.v + j * DH + d0;
+                    const __m512 v0 = _mm512_load_ps(vr), v1 = _mm512_load_ps(vr + 16), v2 = _mm512_load_ps(vr + 32),
+                                 v3 = _mm512_load_ps(vr + 48);
+                    for (int i = 0; i < 4; i++) {
+                        const __m512 pv = _mm512_set1_ps(w.p[(r + i) * AB_K + j]);
+                        acc[i][0] = _mm512_fmadd_ps(pv, v0, acc[i][0]);
+                        acc[i][1] = _mm512_fmadd_ps(pv, v1, acc[i][1]);
+                        acc[i][2] = _mm512_fmadd_ps(pv, v2, acc[i][2]);
+                        acc[i][3] = _mm512_fmadd_ps(pv, v3, acc[i][3]);
+                    }
+                }
+                for (int i = 0; i < 4; i++)
+                    for (int c = 0; c < 4; c++) _mm512_store_ps(w.o + (r + i) * DH + d0 + c * 16, acc[i][c]);
+            }
+    }
+    for (int r = 0; r < R; r++) {
+        const int t = t0 + r / AB_G, h = kvh * AB_G + r % AB_G;
+        float* ot = o + (size_t)t * QD + h * DH;
+        const float* g = qf + (size_t)t * 2 * QD + QD + h * DH;
+        const float inv = 1.0f / w.l[r];
+        for (int d = 0; d < DH; d++) ot[d] = w.o[r * DH + d] * inv * sigmoid(g[d]);
+    }
+}
+
 /// \brief gated attention, dense up to IDX_DENSE tokens, the indexer's selection past it
 void attn_block(const layer_weights& L, int il, state& s, const float* x, int T, float* out, mv_backend* be, mm_backend* mm) {
     const int a = il / 4;
@@ -784,8 +895,21 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
         for (int d = 0; d < DH; d++) ot[d] *= sigmoid(g[d]);
     };
     if (T > 1) {
+        // the dense tokens (those before the first selection) in blocks, the latest (most keys) first; then the
+        // rest by (token, head)
+        int td = 0;
+        while (td < T && sel[td].empty()) td++;
+        const int nb = (td + AB_Q - 1) / AB_Q;
+        const int64_t blocks = (int64_t)nb * NKV;
+        static std::vector<std::unique_ptr<attn_scratch>> scratch(pool().threads());
         std::vector<std::vector<float>> scs(pool().threads());
-        par_dynamic((int64_t)T * NH, [&](int64_t i, int part) { head(i, scs[part]); });
+        par_dynamic(blocks + (int64_t)(T - td) * NH, [&](int64_t i, int part) {
+            if (i >= blocks) return head(td * NH + (i - blocks), scs[part]);
+            const int b = nb - 1 - (int)(i / NKV);
+            if (!scratch[part]) scratch[part] = std::make_unique<attn_scratch>();
+            attn_dense(qf, s.kc[a].data(), s.vc[a].data(), P0, b * AB_Q, std::min(AB_Q, td - b * AB_Q), (int)(i % NKV), scale, o,
+                       *scratch[part]);
+        });
     } else {
         #pragma omp parallel num_threads(DECODE_THREADS)
         {
@@ -795,6 +919,7 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
         }
     }
     sp.lap("at_core");
+    trace("attn_o", il, o, QD, T);
     if (be || mm)
         decode_mm("out_proj", il, [&](float* p) { be ? be->out_proj(il, o, p) : mm->out_proj(il, o, T, p); },
                   {{L.o, o, 0}}, out, D, T);
