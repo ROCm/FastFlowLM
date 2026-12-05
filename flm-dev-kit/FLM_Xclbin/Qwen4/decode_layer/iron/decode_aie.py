@@ -30,6 +30,7 @@ import os
 STREAM_ROWS = int(os.environ.get("DEC_ROWS", "2"))   # 1: debug build, shim S2MM 1 of column 0 takes the hub trace
 UNIT = 4736          # bytes: one Q4_K block of 32 x 256
 RING = 4             # units in flight per core
+W_BASE = 16384       # bytes: a stream core's ring units, then gu
 Y_UNIT = 96          # floats: one row group (3 row blocks)
 X_MAX = 4096         # bf16: the widest input (ssm_out, o proj)
 STACK = 8192         # bytes: decode_core frame is ~3.6 KB
@@ -41,7 +42,9 @@ TK = 1152            # words of the hub's top-k buffer (as gu: one type for ever
 
 
 def stream_core(ct, unit_ty, y_ty, x_ty, acc_ty, xn_ty, xs_ty, xr_ty, ss_ty, gu_ty, fn, hb, tk, row):
-    w = [aie.buffer(ct.tile, unit_ty, name=f"w{i}_{ct.row}_{ct.col}") for i in range(RING)]
+    # the ring units back to back and gu right after them: a packed Q8_0 half block runs in place across two units
+    # (from the last one: its head copied to gu)
+    w = [aie.buffer(ct.tile, unit_ty, name=f"w{i}_{ct.row}_{ct.col}", address=W_BASE + i * UNIT) for i in range(RING)]
     y = [aie.buffer(ct.tile, y_ty, name=f"y{i}_{ct.row}_{ct.col}") for i in range(2)]
     x = aie.buffer(ct.tile, x_ty, name=f"x_{ct.row}_{ct.col}")
     acc = aie.buffer(ct.tile, acc_ty, name=f"acc_{ct.row}_{ct.col}")
@@ -49,7 +52,7 @@ def stream_core(ct, unit_ty, y_ty, x_ty, acc_ty, xn_ty, xs_ty, xr_ty, ss_ty, gu_
     xs = aie.buffer(ct.tile, xs_ty, name=f"xs_{ct.row}_{ct.col}")
     xr = aie.buffer(ct.tile, xr_ty, name=f"xr_{ct.row}_{ct.col}")
     ss = aie.buffer(ct.tile, ss_ty, name=f"ss_{ct.row}_{ct.col}")
-    gu = aie.buffer(ct.tile, gu_ty, name=f"gu_{ct.row}_{ct.col}")
+    gu = aie.buffer(ct.tile, gu_ty, name=f"gu_{ct.row}_{ct.col}", address=W_BASE + RING * UNIT)
     rl = aie.buffer(ct.tile, np.ndarray[(4,), np.dtype[np.int32]], name=f"rl_{ct.row}_{ct.col}")
     aie.lock(ct.tile, lock_id=8, init=0)   # GL_GO
     aie.lock(ct.tile, lock_id=9, init=0)   # GL_DONE

@@ -48,6 +48,11 @@ constexpr int UNIT = 4736, X_OFF = 128, Y_UNIT = 96;
 constexpr size_t Y_BYTES = Y_UNIT * sizeof(float);
 constexpr int CH = 16;
 constexpr int OP_EXPERT = 3, OP_DOT = 4, OP_TOPK = 5, OP_GEMV_Q8 = 8, OP_YX = 9;
+// header word 0 | PACKED (OP_GEMV_Q8, OP_YX): the weight BD streams the Q8_0 half blocks without their padding, Q8_WORDS
+// of every UNIT / 4 words (d0 544, d1 2 x 544, d2 stride UNIT / 4), filled up to whole units; its reads pass the round's
+// last unit by up to PK_SLACK, which every weight buffer has
+constexpr int PACKED = 0x100, Q8_WORDS = 1088;
+constexpr size_t PK_SLACK = 2 * UNIT;
 constexpr int X_BYTES = 8192;   // a core's x buffer (OP_YX reads the first round's y into it)
 constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
 const npu_tiles HUB = get_tile(5, 0);
@@ -72,9 +77,10 @@ constexpr size_t YD = V_HDR + UNIT;            // a dense round's y: channel c's
 // persistent decode (hub args[15] = 4): the command block (an OP_TOPK poll unit) the hub reads through core (0, 4):
 //   [4] sequence number, [5] entries n, [6] kind, [8 ..] entries {ctl, words, addr lo, addr hi}, [1151] the number again
 // ctl: column [2:0], channel bit 3, E_S2MM, BD [8:5], E_EXPERT (plus the column's routed expert times 8 words),
-// E_ROUTE (route the top-k the earlier entries started). Column 0's BDs 6 / 7 / 10 are the poll, the end's sink header
-// and its y (with the run's token); BD 11 the top-k's y.
-constexpr uint32_t E_S2MM = 1u << 4, E_EXPERT = 1u << 10, E_ROUTE = 1u << 11, K_END_SINK = 2;
+// E_ROUTE (route the top-k the earlier entries started), E_PACK / E_LIN (the BD's dimensions to packed Q8_0 half blocks /
+// back to linear). Column 0's BDs 6 / 7 / 10 are the poll, the end's sink header and its y (with the run's token); BD 11
+// the top-k's y.
+constexpr uint32_t E_S2MM = 1u << 4, E_EXPERT = 1u << 10, E_ROUTE = 1u << 11, E_PACK = 1u << 12, E_LIN = 1u << 13, K_END_SINK = 2;
 constexpr int CMD_SEQ = 4, CMD_N = 5, CMD_KIND = 6, CMD_E = 8, CMD_SEQ_END = 1151, MAX_E = 160;
 constexpr uint32_t P_POLL_BD = 6, P_SINK_BD = 7, P_TOK_BD = 10, P_TOPK_BD = 11;
 constexpr uint32_t SENT = 0xFFFFFFFFu;   // the host's mark in a phase's last y words, which the y overwrites
@@ -169,12 +175,19 @@ struct round_t {
     int G = 0;       // groups per channel
     int xu = 0;      // header units per split
     size_t w_off = 0, w_ch = 0;   // bytes: channel c's weights at w_off + c w_ch
+    bool pk = true;               // the weights streamed packed (PACKED); else padded, the persistent run on BD 12 + channel
 
     int rows() const { return 16 * U; }
     int cps() const { return CH / S; }
     size_t bytes() const { return CH * w_ch; }
     size_t y_bytes() const { return (size_t)CH * G * Y_BYTES; }
     size_t hdr_bytes() const { return (size_t)S * xu * UNIT; }
+    /// \brief the packed weight BD's length (words): a channel's G nc nb half blocks, up to whole units
+    uint32_t pk_words() const {
+        const int64_t n = (int64_t)G * nc * nb * Q8_WORDS, u = UNIT / 4;
+        return (uint32_t)((n + u - 1) / u * u);
+    }
+    uint32_t w_words() const { return pk ? pk_words() : (uint32_t)(w_ch / 4); }
 };
 
 /// \brief the round of the stacked matrices (rows N, all K columns) at byte w_off: nb and G minimize the streamed
@@ -265,8 +278,18 @@ void seq_round(npu_sequence* seq, const round_t& r, size_t y_off = YD, int yx = 
             seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(2 * rr), chn(rr), {0, 0, 0, (uint32_t)(HDR + (size_t)s * r.xu * UNIT)},
                                    {1, 1, 1, (uint32_t)(r.xu * UNIT)}, {0, 0, 0, 1});
         }
-        seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(2 * rr + 1), chn(rr), {0, 0, 0, (uint32_t)(r.w_off + c * r.w_ch)},
-                               {1, 1, 1, (uint32_t)r.w_ch}, {0, 0, 0, 1});
+        // packed: the dimensions (d2's size a placeholder, the shim has none), then the length and the push by hand
+        const uint32_t bd = 2 * rr + 1;
+        if (!r.pk) {
+            seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(bd), chn(rr), {0, 0, 0, (uint32_t)(r.w_off + c * r.w_ch)},
+                                   {1, 1, 1, (uint32_t)r.w_ch}, {0, 0, 0, 1});
+            continue;
+        }
+        seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(bd), chn(rr), {0, 0, 0, (uint32_t)(r.w_off + c * r.w_ch)},
+                               {1, 2, 2, (uint32_t)(Q8_WORDS * 2)}, {0, (uint32_t)UNIT, (uint32_t)(Q8_WORDS * 2), 1}, -1, 0, false, normal_cache, 15,
+                               false);
+        seq->npu_maskwrite(IT[col], 0x1D000 + 0x20 * bd, r.pk_words(), 0xFFFFFFFF);
+        seq->npu_maskwrite(IT[col], (rr ? 0x1D21C : 0x1D214), bd, 0xFFFFFFFF);
     }
     for (int c = 0; c < CH; c++) seq->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
 }
@@ -289,7 +312,7 @@ void yx_header(u8* dst, const round_t& first, const round_t& second, int glu) {
     const int K = glu ? first.rows() / 2 : first.rows();
     if (second.K != K || second.S != 1 || K % 256 || (int)first.y_bytes() > X_BYTES || first.rows() > (glu ? 1024 : 512))
         throw std::runtime_error("qwen4_moe npu: rounds that do not chain (OP_YX)");
-    const int h[10] = {OP_YX, second.G, second.nc, second.nb, first.S, first.G, first.nb, (int)first.y_bytes(), first.rows(), glu};
+    const int h[10] = {OP_YX | (second.pk ? PACKED : 0), second.G, second.nc, second.nb, first.S, first.G, first.nb, (int)first.y_bytes(), first.rows(), glu};
     std::memcpy(dst, h, sizeof(h));
 }
 
@@ -454,6 +477,8 @@ struct npu_decode::Impl {
     std::unique_ptr<buffer<u8>> dummy;
     run_t pst_run;
     uint32_t pst_seq = 0;
+    uint16_t pst_pk[8] = {};   // per column: the shim BDs the hub left packed (E_PACK)
+    static constexpr uint16_t PST_PK = 1u << 1 | 1u << 3;   // the run starts with BDs 1 / 3 packed, the rest linear
     long pst_runs = 0, pst_restarts = 0;   // for the profile
     double ph_ms[P_N][4] = {};   // ms per phase of a task, for the profile
     uint64_t d_io = 0, d_head = 0, d_lm = 0;   // device addresses (word 2 of a BD as captured above the low 32 bits)
@@ -491,9 +516,12 @@ struct npu_decode::Impl {
         npu_sequence* seq = a->seq();
         seq->clear_cmds();
         for (int col = 0; col < 8; col++) {
-            for (int bd : {0, 1, 2, 3, 4, 5, 12, 13, 14, 15})
+            for (int bd : {0, 2, 4, 5, 12, 13, 14, 15})
                 seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(bd), chn(bd < 4 ? bd >= 2 : bd & 1), {0, 0, 0, 0}, {1, 1, 1, (uint32_t)UNIT},
                                        {0, 0, 0, 1}, -1, 0, false, normal_cache, 15, false);
+            for (int bd : {1, 3})   // packed (PST_PK)
+                seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(bd), chn(bd >= 2), {0, 0, 0, 0}, {1, 2, 2, (uint32_t)(Q8_WORDS * 2)},
+                                       {0, (uint32_t)UNIT, (uint32_t)(Q8_WORDS * 2), 1}, -1, 0, false, normal_cache, 15, false);
             for (int r = 0; r < 2; r++)
                 seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(8 + r), chn(r), {0, 0, 0, 0}, {1, 1, 1, (uint32_t)Y_UNIT}, {0, 0, 0, 1}, -1, 0,
                                        false, normal_cache, 15, false);
@@ -540,7 +568,7 @@ struct npu_decode::Impl {
             } else {
                 p.e.push_back({pctl(col, rr, 2 * rr), (uint32_t)(r.xu * UNIT / 4), d_io + HDR + (size_t)s * r.xu * UNIT});
             }
-            p.e.push_back({pctl(col, rr, 2 * rr + 1), (uint32_t)(r.w_ch / 4), wa + r.w_off + c * r.w_ch});
+            p.e.push_back({r.pk ? pctl(col, rr, 2 * rr + 1, E_PACK) : pctl(col, rr, 12 + rr), r.w_words(), wa + r.w_off + c * r.w_ch});
             p.sent.push_back(y_off + ((size_t)c * r.G + r.G - 1) * Y_BYTES + 95 * 4);
         }
         return p;
@@ -556,7 +584,8 @@ struct npu_decode::Impl {
     ///           shared expert's, on BDs 14 / 4 / 12 + channel (14 an MM2S placeholder the hub points the S2MM queue at)
     ///        2. the top-k; per channel the shared down round (its OP_YX unit and x in one BD) and the expert's header,
     ///           which the cores run while the hub routes; then the experts' weights. One S2MM BD per channel takes the
-    ///           shared down's y and the expert's (MY). Column 0's 16 BDs: 6, 7, 10, 11 the run's, 2 / 3 the top-k's
+    ///           shared down's y and the expert's (MY). BDs 1 / 3 only ever packed (the dense weights), so the hub
+    ///           never rewrites their dimensions. Column 0's 16 BDs: 6, 7, 10, 11 the run's, 2 / 5 the top-k's
     ///           header and logits, then channel 1's gate | up and down once the route has its logits
     ptask moe_task(int il) const {
         const uint64_t lb = d_lbo[il], g = d_gu[il], d = d_dn[il];
@@ -571,13 +600,13 @@ struct npu_decode::Impl {
         // the top-k on core (0, 4): column 0's channel 1
         ex.e.push_back({pctl(0, 1, P_TOPK_BD, E_S2MM), Y_UNIT, d_io + TY});
         ex.e.push_back({pctl(0, 1, 2), UNIT / 4, d_io + T_HDR});
-        ex.e.push_back({pctl(0, 1, 3), 2 * UNIT / 4, d_io + RY});
+        ex.e.push_back({pctl(0, 1, 5), 2 * UNIT / 4, d_io + RY});
         ex.sent.push_back(TY + 95 * 4);
         for (int c = 0; c < CH; c++) {
             const int col = c % 8, r = c / 8;
             ex.e.push_back({pctl(col, r, 8 + r, E_S2MM), (uint32_t)(MY_CU * Y_UNIT), d_io + MY + (size_t)c * MY_CU * Y_BYTES});
-            ex.e.push_back({pctl(col, r, r), (uint32_t)((1 + sh_yu) * UNIT / 4), d_io + VY});
-            ex.e.push_back({pctl(col, r, 4 + r), (uint32_t)(shd.w_ch / 4), lb + shd.w_off + c * shd.w_ch});
+            ex.e.push_back({pctl(col, r, r ? 4 : 0), (uint32_t)((1 + sh_yu) * UNIT / 4), d_io + VY});
+            ex.e.push_back({pctl(col, r, 2 * r + 1, E_PACK), shd.pk_words(), lb + shd.w_off + c * shd.w_ch});
             ex.e.push_back({pctl(col, r, 12 + r), UNIT / 4, d_io + E_HDR});
             ex.sent.push_back(MY + ((size_t)(c + 1) * MY_CU - 1) * Y_BYTES + 95 * 4);
         }
@@ -589,7 +618,7 @@ struct npu_decode::Impl {
         }
         for (int c = 0; c < CH; c++) {
             const int col = c % 8, r = c / 8;
-            ex.e.push_back({pctl(col, r, r ? 3 : 15, E_EXPERT), (uint32_t)(DN_HALF / 4), d + r * DN_HALF});
+            ex.e.push_back({pctl(col, r, r ? 5 : 15, E_EXPERT), (uint32_t)(DN_HALF / 4), d + r * DN_HALF});
         }
         return {rt, ex};
     }
@@ -609,6 +638,7 @@ struct npu_decode::Impl {
         cmd()[CMD_SEQ_END] = 0;
         flush_lines(b + P_CMD, UNIT);
         pst_seq = 0;
+        std::fill_n(pst_pk, 8, PST_PK);   // as the run's sequence sets the BDs the hub programs
         pst_run.start();
         pst_on = true;
         pst_runs++;
@@ -623,8 +653,16 @@ struct npu_decode::Impl {
         uint32_t* e = reinterpret_cast<uint32_t*>(b + P_CMD) + CMD_E;
         for (size_t i = 0; i < p.e.size(); i++) {
             const uint64_t a = p.e[i].addr;
+            // a BD left packed by an earlier entry goes back to linear for any other
+            uint32_t ctl = p.e[i].ctl;
+            if (!(ctl & E_ROUTE)) {
+                const uint16_t bit = (uint16_t)(1u << (ctl >> 5 & 15));
+                uint16_t& pk = pst_pk[ctl & 7];
+                if (ctl & E_PACK) pk |= bit;
+                else if (pk & bit) { ctl |= E_LIN; pk &= (uint16_t)~bit; }
+            }
             // word 2 of the BD: the captured bits above the address's 16
-            e[4 * i] = p.e[i].ctl;
+            e[4 * i] = ctl;
             e[4 * i + 1] = p.e[i].words;
             e[4 * i + 2] = (uint32_t)a;
             e[4 * i + 3] = ((uint32_t)(d_io >> 32) & 0xFFFF0000u) | ((uint32_t)(a >> 32) & 0xFFFFu);
@@ -737,7 +775,7 @@ struct npu_decode::Impl {
     void write_headers(const round_t& r, const float* x) {
         for (int s = 0; s < r.S; s++) {
             u8* h = io->data() + HDR + (size_t)s * r.xu * UNIT;
-            const int hv[4] = {OP_GEMV_Q8, r.G, r.nc, r.nb};
+            const int hv[4] = {OP_GEMV_Q8 | (r.pk ? PACKED : 0), r.G, r.nc, r.nb};
             std::memcpy(h, hv, sizeof(hv));
             u16* xb = reinterpret_cast<u16*>(h + X_OFF);
             const float* xs = x + (size_t)s * r.nc * 256;
@@ -787,6 +825,8 @@ npu_decode::npu_decode(npu_xclbin_manager& mgr, const std::string& xclbin, const
     P.hcu_a = next(HCD, HC_RANK);
     P.hcd_f = next(HC_RANK, HCD);
     P.hcu_f = next(HCD, HC_RANK);
+    // the mixers' rounds stream padded: packed, their phases took 15% longer (56.5 / 66.5 -> 58.3 / 76.6 us)
+    for (round_t* r : {&P.hcd_a, &P.hcu_a, &P.hcd_f, &P.hcu_f}) r->pk = false;
     P.shgu = next(2 * SFF, D);
     P.shd = next(D, SFF);
     P.router_off = off;
@@ -853,7 +893,7 @@ npu_decode::npu_decode(npu_xclbin_manager& mgr, const std::string& xclbin, const
     for (int il = 0; il < NL; il++) {
         const layer_weights& L = w.layer[il];
         const round_t& in = is_attn(il) ? P.in_a : P.in_g;
-        P.lbo.push_back(P.bo(in.w_off + in.bytes()));
+        P.lbo.push_back(P.bo(in.w_off + in.bytes() + PK_SLACK));
         u8* base = P.lbo.back()->data();
         pack(P.hcd_a, {L.hc_attn.down}, base, 1.0f / HC);
         pack(P.hcu_a, {L.hc_attn.up}, base);
@@ -919,11 +959,11 @@ npu_decode::npu_decode(npu_xclbin_manager& mgr, const std::string& xclbin, const
             std::fprintf(stderr, "qwen4_moe npu: %d layers packed, %.1f GB, %.1f s\n", il + 1, P.weight_bytes / 1e9,
                          std::chrono::duration<double>(clk::now() - t0).count());
     }
-    P.head = P.bo(P.hcu_a.w_off + P.hcu_a.bytes());
+    P.head = P.bo(P.hcu_a.w_off + P.hcu_a.bytes() + PK_SLACK);
     pack(P.hcd_a, {w.hc_head.down}, P.head->data(), 1.0f / HC);
     pack(P.hcu_a, {w.hc_head.up}, P.head->data());
     P.head->sync_to_device();
-    P.lm = P.bo(P.lmr.bytes());
+    P.lm = P.bo(P.lmr.bytes() + PK_SLACK);
     pack(P.lmr, {w.lm_head}, P.lm->data());
     P.lm->sync_to_device();
     P.weight_bytes += P.head->size() + P.lm->size();

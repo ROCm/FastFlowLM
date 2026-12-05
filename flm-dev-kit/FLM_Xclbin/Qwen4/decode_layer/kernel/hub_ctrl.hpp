@@ -74,17 +74,36 @@ inline uint32_t shim_read(uint32_t* out, volatile uint32_t* in, uint32_t id, uin
     return v;
 }
 
-// shim BD `bd`: words 0-2 = length (32-bit words), address base + offset (48 bits, carry into word 2)
-inline void shim_bd(uint32_t* out, uint32_t id, uint32_t bd, uint32_t base_lo, uint32_t base_hi, uint32_t offset, uint32_t words) {
+// shim BD dimensions (words 3-5). Packed: 1088 of every 1184 words (d0 544, d1 2 x 544, d2 stride 1184: the Q8_0
+// half blocks without their padding); else linear. Normal cache, as the sequence's BDs.
+constexpr uint32_t DIM_W3[2] = {0u, 544u << 20};
+constexpr uint32_t DIM_W4[2] = {0xC0000000u, 0xC0000000u | 2u << 20 | 543u};
+constexpr uint32_t DIM_W5[2] = {0x02000000u, 0x02000000u | 1183u};
+
+// shim BD `bd`: words 0-2 = length (32-bit words), address base + offset (48 bits, carry into word 2).
+// dims (0 none, 1 linear, 2 packed): also words 3-5, as a 4-word write from word 0 and a 2-word write from word 4
+// (a multi-word control write starts 16-byte aligned)
+__attribute__((noinline)) inline void shim_bd(uint32_t* out, uint32_t id, uint32_t bd, uint32_t base_lo, uint32_t base_hi, uint32_t offset, uint32_t words,
+                    uint32_t dims = 0) {
     const uint32_t lo = base_lo + offset;
     const uint32_t hi = (base_hi & 0xFFFF0000u) | (((base_hi & 0xFFFFu) + (lo < base_lo)) & 0xFFFFu);
-    send_len(5);
+    const uint32_t pk = dims == 2;
+    send_len(dims ? 6 : 5);
     _lock_acquire(OUT_PROD);
     out[0] = pkt_header(id);
-    out[1] = ctrl_word(0, 0, 2, bd_addr(bd));
+    out[1] = ctrl_word(0, 0, dims ? 3 : 2, bd_addr(bd));
     out[2] = words;
     out[3] = lo;
     out[4] = hi;
+    out[5] = DIM_W3[pk];
+    _lock_release(OUT_CONS);
+    if (!dims) return;
+    send_len(4);
+    _lock_acquire(OUT_PROD);
+    out[0] = pkt_header(id);
+    out[1] = ctrl_word(0, 0, 1, bd_addr(bd) + 16);
+    out[2] = DIM_W4[pk];
+    out[3] = DIM_W5[pk];
     _lock_release(OUT_CONS);
 }
 

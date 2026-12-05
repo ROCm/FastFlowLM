@@ -14,7 +14,9 @@
 //   OP_SINK      [1] n units follow; y = (n, the sum of their first bytes): stream tests
 //   OP_GEMV_Q4K  [1] groups, [2] col blocks nc, [3] row blocks per group nb (1-3), x = nc * 256 bf16: y = W x, the
 //                weights as [group][cb][nb blocks]; one y unit per group, row 32 b + i of the group at y[32 b + i]
-//   OP_GEMV_Q8   the same for Q8_0 half blocks, nb 1-6: row 16 b + i of the group at y[16 b + i]
+//   OP_GEMV_Q8   the same for Q8_0 half blocks, nb 1-6: row 16 b + i of the group at y[16 b + i]. Word 0 | PACKED
+//                (also OP_YX): the half blocks come without their padding (4352 bytes each, back to back across
+//                units), the last unit filled up to its end
 //   OP_YX        OP_GEMV_Q8 ([1]-[3] as there) whose x is made here from the y units of an earlier Q8 round of the
 //                same run, which follow the header unit: [4] its splits S, [5] its groups per channel Gd, [6] its nb,
 //                [7] its y bytes (16 Gd 96 floats, <= 8 KB), [8] its rows R (<= 1024, n x a multiple of 256), [9] glu;
@@ -39,6 +41,8 @@
 static constexpr int UNIT = 4736;
 static constexpr int RING = 4;
 static constexpr int X_OFF = 128;
+static constexpr int Q8_BYTES = 4352;   // a Q8_0 half block without its padding
+static constexpr int PACKED = 0x100;    // header word 0: the op's Q8_0 weights come packed
 static constexpr int OP_SINK = 1, OP_GEMV_Q4K = 2, OP_EXPERT = 3, OP_DOT = 4, OP_TOPK = 5, OP_GEMV_Q8 = 8, OP_YX = 9, OP_GLUE = 16;
 static constexpr int W_PROD = 0, W_CONS = 1, Y_PROD = 2, Y_CONS = 3;
 static constexpr int HB_H2 = 4, HB_H3 = 5, HB_C2 = 6, HB_C3 = 7;   // the h exchange, locks of the row 3 tile
@@ -203,17 +207,37 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
         }
     };
     // y = W x for groups of nb row units (nc column blocks); each group's rows as a y unit, or (to_gu) into gu as
-    // gate / up rows of the expert half (row block 2 j = gate j, 2 j + 1 = up j)
-    auto gemv = [&](int groups, int nc, int nb, bool q4, bool to_gu, const bf16* xv) __attribute__((noinline)) {
+    // gate / up rows of the expert half (row block 2 j = gate j, 2 j + 1 = up j). pk: Q8_0 half blocks back to back
+    // (no padding), the last unit filled up to its end
+    auto gemv = [&](int groups, int nc, int nb, bool q4, bool to_gu, const bf16* xv, bool pk) __attribute__((noinline)) {
         const int rows = q4 ? 32 : 16, slices = rows / 8;
+        if (pk) { cur = take(); off = 0; }
         for (int g = 0; g < groups; g++) {
             for (int i = 0; i < 12 * 64; i += 64) aie::store_v(acc + i, aie::zeros<float, 64>());
             for (int cb = 0; cb < nc; cb++) {
                 prep_x(xr, xnr, xs, xv + 256 * cb, q4);
                 for (int b = 0; b < nb; b++) {
-                    if (q4) gemv_q4k(acc + 256 * b, take(), xnr, xs, xr, ss);
-                    else gemv_q8(acc + 128 * b, take(), xr);
-                    give();
+                    // packed: the half block in place. Across two units it runs on into the next one, which follows
+                    // in memory (the ring's units are back to back); after the last unit comes gu, where the
+                    // first unit's head is copied
+                    const uint8* u;
+                    bool st = false;
+                    if (!pk) u = take();
+                    else {
+                        u = cur + off;
+                        off += Q8_BYTES;
+                        if (off > UNIT) {
+                            st = true;
+                            off -= UNIT;
+                            _lock_acquire(W_CONS);
+                            if (wi == RING - 1)
+                                for (int i = 0; i < off; i += 32) aie::store_v((uint8*)gu + i, aie::load_v<32>(W[0] + i));
+                        }
+                    }
+                    if (q4) gemv_q4k(acc + 256 * b, u, xnr, xs, xr, ss);
+                    else gemv_q8(acc + 128 * b, u, xr);
+                    if (!pk || st) give();
+                    if (st) cur = W[wi];
                 }
             }
             // slice s of block b: q4 rows 16 H + 2 r + par (s = 2 H + par), q8 rows 8 s + r
@@ -230,17 +254,19 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
             }
             if (!to_gu) y_put();
         }
+        if (pk) give();
     };
 
     for (;;) {
         cur = take();
         const volatile int* h = (const volatile int*)cur;
-        const int op = h[0], a1 = h[1], a2 = h[2], a3 = h[3];
+        const int h0 = h[0], op = h0 & 0xFF, a1 = h[1], a2 = h[2], a3 = h[3];
+        const bool pk = h0 & PACKED;
         off = X_OFF;
         if (op == OP_GEMV_Q4K || op == OP_GEMV_Q8) {
             read((uint8*)x, a2 * 512);
             give();
-            gemv(a1, a2, a3, op == OP_GEMV_Q4K, false, x);
+            gemv(a1, a2, a3, op == OP_GEMV_Q4K, false, x, pk);
         } else if (op == OP_YX) {
             const int S = h[4], Gd = h[5], nbd = h[6], ybytes = h[7], rows = h[8], glu = h[9];
             const int n = glu ? rows / 2 : rows;   // x
@@ -253,17 +279,17 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
             if (!glu)
                 for (int i = 0; i < n; i += 16) aie::store_v(v + n + i, aie::broadcast<float, 16>(1.0f));
             // channel c's y unit g: rows 16 u + i, u = ((c % (16 / S)) Gd + g) nbd + b, at 16 b + i
-            const int cps = 16 / S;
+            const int cm = (16 >> __builtin_ctz(S)) - 1;   // S divides 16 (no divide helpers on the core)
             for (int c = 0; c < 16; c++)
                 for (int g = 0; g < Gd; g++)
                     for (int b = 0; b < nbd; b++) {
-                        const int u = ((c % cps) * Gd + g) * nbd + b;
+                        const int u = ((c & cm) * Gd + g) * nbd + b;
                         if (16 * u >= rows) continue;
                         const float* src = yd + (c * Gd + g) * 96 + 16 * b;
                         aie::store_v(v + 16 * u, aie::add(aie::load_v<16>(v + 16 * u), aie::load_v<16>(src)));
                     }
             for (int i = 0; i < n; i += HF) silu_glu(x + i, v + i, v + n + i, acc, HF);
-            gemv(a1, a2, a3, false, false, x);
+            gemv(a1, a2, a3, false, false, x, pk);
         } else if (op == OP_SINK) {
             give();
             uint32_t s = 0;
@@ -278,7 +304,7 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
             // blocks (rows 1024 row ..) over the whole h: 16 y units of 64 rows
             read((uint8*)x, 2048 * 2);
             give();
-            gemv(8, 8, 2, true, true, x);
+            gemv(8, 8, 2, true, true, x, false);
             if (row == 0) {
                 _lock_acquire(HB_C3);
                 mem_barrier();
@@ -302,14 +328,14 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
                 mem_barrier();
                 _down_lock_release(HB_C3);
             }
-            gemv(16, 2, 2, true, false, x);
+            gemv(16, 2, 2, true, false, x, false);
         } else if (op == OP_DOT) {
             bf16* xlo = (bf16*)gu;
             read((uint8*)x, a2 * 2);
             if (a3) read((uint8*)xlo, a2 * 2);
             give();
             float* y = nullptr;
-            for (int i = 0; i < a1; i++) {
+            for (int i = 0, j = 0; i < a1; i++, j = j == 95 ? 0 : j + 1) {
                 const bf16* w = (const bf16*)take();
                 aie::accum<accfloat, 64> c0 = aie::zeros<accfloat, 64>(), c1 = c0;
                 for (int k = 0; k < a2; k += 64) {
@@ -318,9 +344,9 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
                     if (a3) c1 = aie::mac(c1, wv, aie::load_v<64>(xlo + k));
                 }
                 give();
-                if (i % 96 == 0) y = y_get();
-                y[i % 96] = aie::reduce_add(aie::add(c0.to_vector<float>(), c1.to_vector<float>()));
-                if (i % 96 == 95 || i == a1 - 1) y_put();
+                if (j == 0) y = y_get();
+                y[j] = aie::reduce_add(aie::add(c0.to_vector<float>(), c1.to_vector<float>()));
+                if (j == 95 || i == a1 - 1) y_put();
             }
         } else if (op == OP_TOPK && a1 == 0) {
             _up_lock_acquire(TK_PROD);

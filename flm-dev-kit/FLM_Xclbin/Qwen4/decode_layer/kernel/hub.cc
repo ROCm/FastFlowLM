@@ -113,7 +113,8 @@ static void capture(uint32_t* out, uint32_t* in, float* tk) {
 // A block whose two sequence numbers agree and differ from the last one's is a phase: its entries are copied, tk is
 // given back, then each entry {ctl, words, addr lo, addr hi} points BD ctl[8:5] of column ctl[2:0] at the address (48
 // bits; E_EXPERT: plus the column's routed expert times 8 words) and pushes it on channel ctl[3] (E_S2MM: the S2MM
-// queue, E_TOKEN: with the token that ends the sequence's wait). E_ROUTE: wait for the OP_TOPK the earlier entries
+// queue, E_TOKEN: with the token that ends the sequence's wait; E_PACK / E_LIN: set the BD's dimensions to packed
+// Q8_0 half blocks / back to linear, the host tracks which). E_ROUTE: wait for the OP_TOPK the earlier entries
 // started and route. kind K_END: the run ends after the entries (one carries the token); K_END_SINK: it ends now.
 // args[6] polls without a phase end it too (the host is gone): the sequence's sink header (shim 0 MM2S 0 BD
 // P_SINK_BD) makes core (0, 3) write a y unit, which BD P_TOK_BD receives with the token.
@@ -121,6 +122,7 @@ static void capture(uint32_t* out, uint32_t* in, float* tk) {
 static constexpr uint32_t P_POLL_BD = 6, P_SINK_BD = 7, P_TOK_BD = 10;
 static constexpr uint32_t CMD_SEQ = 4, CMD_N = 5, CMD_KIND = 6, CMD_E = 8, CMD_SEQ_END = 1151, MAX_E = 160;
 static constexpr uint32_t E_S2MM = 1u << 4, E_TOKEN = 1u << 9, E_EXPERT = 1u << 10, E_ROUTE = 1u << 11;
+static constexpr uint32_t E_PACK = 1u << 12, E_LIN = 1u << 13;   // the BD's dimensions: packed Q8_0 / linear again
 static constexpr uint32_t K_END = 1, K_END_SINK = 2;
 static uint32_t g_cmd[4 * MAX_E];
 
@@ -154,7 +156,8 @@ static void persist(uint32_t* out, const int32_t* args, float* tk) {
             const uint32_t ctl = g_cmd[4 * i], words = g_cmd[4 * i + 1];
             if (ctl & E_ROUTE) { route(tk, idx); continue; }
             const uint32_t col = ctl & 7, ch = ctl >> 3 & 1, bd = ctl >> 5 & 15;
-            hub_ctrl::shim_bd(out, CTRL_ID[col], bd, g_cmd[4 * i + 2], g_cmd[4 * i + 3], ctl & E_EXPERT ? (uint32_t)idx[col] * words * 8 : 0, words);
+            hub_ctrl::shim_bd(out, CTRL_ID[col], bd, g_cmd[4 * i + 2], g_cmd[4 * i + 3], ctl & E_EXPERT ? (uint32_t)idx[col] * words * 8 : 0, words,
+                              ctl & E_PACK ? 2 : ctl & E_LIN ? 1 : 0);
             if (ctl & E_S2MM) hub_ctrl::shim_push_s2mm(out, CTRL_ID[col], ch, bd | (ctl & E_TOKEN ? 15u << 8 | 1u << 31 : 0));
             else hub_ctrl::shim_push(out, CTRL_ID[col], ch, bd);
         }

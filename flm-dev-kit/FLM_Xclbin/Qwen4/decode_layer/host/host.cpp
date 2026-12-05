@@ -309,11 +309,16 @@ static int stream_test(const std::string& mode, int argc, char** argv) {
         x_units = 1; task_units = 1 + n; y_units = 1;
     }
     const size_t ch_bytes = (size_t)T * task_units * UNIT;
+    // PK (gemv8, T 1): the weights as packed Q8_0 half blocks (header word 0 | 0x100). PK=1: read from their padded
+    // units by a strided BD (the engine's way); PK=2: from a host-packed copy, linear
+    const int PK = q8 && T == 1 && getenv("PK") ? atoi(getenv("PK")) : 0;
+    const size_t nblk = (size_t)G * nc * nb;
+    const size_t pk_units = (nblk * 4352 + UNIT - 1) / UNIT, pk_ch = (pk_units + 2) * UNIT;
 
     xrt::device dev(0);
     npu_xclbin_manager* mgr;
     npu_app app = open_app(dev, mgr);
-    buffer<uint8_t> in = app.create_bo_buffer<uint8_t>(ch_bytes * C);
+    buffer<uint8_t> in = app.create_bo_buffer<uint8_t>(ch_bytes * C + (PK ? pk_ch * C : 0));
     buffer<float> out = app.create_bo_buffer<float>((size_t)C * T * y_units * Y_UNIT);
 
     std::vector<float> xf((size_t)C * T * std::max(nc * 256, n));   // the x the reference uses
@@ -330,6 +335,9 @@ static int stream_test(const std::string& mode, int argc, char** argv) {
                 for (int i = 0; i < nc * 256; i++) { x[i] = f2bf((float)nrand()); xr[i] = bf2f(x[i]); }
                 if (q4) fill_q4k(w, (size_t)G * nc * nb);
                 else fill_q8(w, (size_t)G * nc * nb);
+                if (PK) h[0] |= 0x100;
+                if (PK == 2)
+                    for (size_t i = 0; i < nblk; i++) memcpy(in.data() + ch_bytes * C + c * pk_ch + i * 4352, w + i * UNIT, 4352);
             } else if (dot) {
                 h[0] = 4; h[1] = nd; h[2] = n; h[3] = hilo;
                 uint16_t* x = (uint16_t*)(p + X_OFF);
@@ -360,7 +368,21 @@ static int stream_test(const std::string& mode, int argc, char** argv) {
         const npu_it_channel ch = r ? it_channel_1 : it_channel_0;
         seq->npu_dma_memcpy_nd(4, 1, S2MM, IT[col], npu_bd_id(2 + r), ch, {0, 0, 0, (uint32_t)((size_t)c * T * y_units * Y_UNIT)},
                                {1, 1, 1, (uint32_t)(T * y_units * Y_UNIT)}, {0, 0, 0, 1});
-        seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(r), ch, {0, 0, 0, (uint32_t)(c * ch_bytes)}, {1, 1, 1, (uint32_t)ch_bytes}, {0, 0, 0, 1});
+        if (!PK) {
+            seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(r), ch, {0, 0, 0, (uint32_t)(c * ch_bytes)}, {1, 1, 1, (uint32_t)ch_bytes}, {0, 0, 0, 1});
+            continue;
+        }
+        const uint32_t hx = (uint32_t)(x_units * UNIT), pk_words = (uint32_t)(pk_units * UNIT / 4), wbd = 4 + r;
+        seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(r), ch, {0, 0, 0, (uint32_t)(c * ch_bytes)}, {1, 1, 1, hx}, {0, 0, 0, 1});
+        if (PK == 2)
+            seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(wbd), ch, {0, 0, 0, (uint32_t)(ch_bytes * C + c * pk_ch)},
+                                   {1, 1, 1, pk_words * 4}, {0, 0, 0, 1});
+        else {
+            seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(wbd), ch, {0, 0, 0, (uint32_t)(c * ch_bytes) + hx}, {1, 2, 2, 2176},
+                                   {0, (uint32_t)UNIT, 2176, 1}, -1, 0, false, normal_cache, 15, false);
+            seq->npu_maskwrite(IT[col], 0x1D000 + 0x20 * wbd, pk_words, 0xFFFFFFFF);
+            seq->npu_maskwrite(IT[col], r ? 0x1D21C : 0x1D214, wbd, 0xFFFFFFFF);
+        }
     }
     for (int c = 0; c < C; c++) seq->npu_dma_wait(IT[c % 8], S2MM, c / 8 ? it_channel_1 : it_channel_0);
     seq->cmds2seq();
