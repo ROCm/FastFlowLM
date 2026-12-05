@@ -108,6 +108,16 @@ float bf2f(u16 v) {
     std::memcpy(&f, &u, 4);
     return f;
 }
+/// \brief y[i] = f2bf(x[i]) for i in [0, n), 16 at a time (the same rounding)
+void f2bf_n(const float* x, u16* y, int n) {
+    int i = 0;
+    for (const __m512i one = _mm512_set1_epi32(1), half = _mm512_set1_epi32(0x7FFF); i + 16 <= n; i += 16) {
+        const __m512i u = _mm512_loadu_si512(x + i);
+        const __m512i r = _mm512_add_epi32(u, _mm512_add_epi32(half, _mm512_and_si512(_mm512_srli_epi32(u, 16), one)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(y + i), _mm512_cvtepi32_epi16(_mm512_srli_epi32(r, 16)));
+    }
+    for (; i < n; i++) y[i] = f2bf(x[i]);
+}
 // clamped like the host model's: exp(-v) overflows past 88, and -ffast-math makes v / inf a NaN
 float silu(float v) { return v / (1.0f + std::exp(-std::clamp(v, -80.0f, 80.0f))); }
 float sigmoid(float v) { return 1.0f / (1.0f + std::exp(-std::clamp(v, -80.0f, 80.0f))); }
@@ -561,7 +571,6 @@ struct npu_decode::Impl {
         pphase p;
         for (int c = 0; c < CH; c++) {
             const int col = c % 8, rr = c / 8, s = c / r.cps();
-            p.e.push_back({pctl(col, rr, 8 + rr, E_S2MM), (uint32_t)(r.G * Y_UNIT), d_io + y_off + c * r.G * Y_BYTES});
             if (yx) {
                 p.e.push_back({pctl(col, rr, 2 * rr), UNIT / 4, d_io + yx_hdr});
                 p.e.push_back({pctl(col, rr, 4 + rr), (uint32_t)(yx * UNIT / 4), d_io + y_h});
@@ -570,6 +579,11 @@ struct npu_decode::Impl {
             }
             p.e.push_back({r.pk ? pctl(col, rr, 2 * rr + 1, E_PACK) : pctl(col, rr, 12 + rr), r.w_words(), wa + r.w_off + c * r.w_ch});
             p.sent.push_back(y_off + ((size_t)c * r.G + r.G - 1) * Y_BYTES + 95 * 4);
+        }
+        // the y BDs last: the hub programs the entries in order, and the last channel's weights start sooner
+        for (int c = 0; c < CH; c++) {
+            const int col = c % 8, rr = c / 8;
+            p.e.push_back({pctl(col, rr, 8 + rr, E_S2MM), (uint32_t)(r.G * Y_UNIT), d_io + y_off + c * r.G * Y_BYTES});
         }
         return p;
     }
@@ -658,8 +672,10 @@ struct npu_decode::Impl {
             if (!(ctl & E_ROUTE)) {
                 const uint16_t bit = (uint16_t)(1u << (ctl >> 5 & 15));
                 uint16_t& pk = pst_pk[ctl & 7];
-                if (ctl & E_PACK) pk |= bit;
-                else if (pk & bit) { ctl |= E_LIN; pk &= (uint16_t)~bit; }
+                if (ctl & E_PACK) {
+                    if (pk & bit) ctl &= ~E_PACK;   // packed already: the hub writes the length and address only
+                    pk |= bit;
+                } else if (pk & bit) { ctl |= E_LIN; pk &= (uint16_t)~bit; }
             }
             // word 2 of the BD: the captured bits above the address's 16
             e[4 * i] = ctl;
@@ -683,16 +699,19 @@ struct npu_decode::Impl {
         u8* b = io->data();
         const auto t0 = clk::now();
         const auto end = t0 + std::chrono::milliseconds(ms);
-        for (size_t s : p.sent) {
-            volatile uint32_t* w = (volatile uint32_t*)(b + s);
-            for (int n = 0;; n++) {
-                _mm_clflush((const void*)w);
-                _mm_mfence();
-                if (*w != SENT) break;
-                if ((n & 63) == 63) {
-                    if (sink_in()) return 1;
-                    if (clk::now() > end) return 2;
-                }
+        // all pending sentinels flushed, then read together: their misses overlap
+        const size_t ns = p.sent.size();
+        uint64_t pend = ns >= 64 ? ~0ull : (1ull << ns) - 1;
+        for (int n = 0; pend; n++) {
+            for (uint64_t m = pend; m; m &= m - 1) _mm_clflush(b + p.sent[__builtin_ctzll(m)]);
+            _mm_mfence();
+            for (uint64_t m = pend; m; m &= m - 1) {
+                const int i = __builtin_ctzll(m);
+                if (*(volatile uint32_t*)(b + p.sent[i]) != SENT) pend &= ~(1ull << i);
+            }
+            if (pend && (n & 63) == 63) {
+                if (sink_in()) return 1;
+                if (clk::now() > end) return 2;
             }
         }
         return 0;
@@ -779,7 +798,7 @@ struct npu_decode::Impl {
             std::memcpy(h, hv, sizeof(hv));
             u16* xb = reinterpret_cast<u16*>(h + X_OFF);
             const float* xs = x + (size_t)s * r.nc * 256;
-            for (int i = 0; i < r.nc * 256; i++) xb[i] = f2bf(xs[i]);
+            f2bf_n(xs, xb, r.nc * 256);
         }
     }
 
@@ -1089,11 +1108,13 @@ void npu_decode::moe(int il, const float* x, float* out) {
     u8* io = P.io->data();
     u16* rx = reinterpret_cast<u16*>(io + R_HDR + X_OFF);
     u16* ex = reinterpret_cast<u16*>(io + E_HDR + X_OFF);
-    for (int i = 0; i < D; i++) {
-        const u16 hi = f2bf(x[i]);
-        rx[i] = hi;
-        rx[D + i] = f2bf(x[i] - bf2f(hi));
-        ex[i] = hi;
+    // x as bf16 hi + lo (the router's x), hi for the experts
+    {
+        float lo[D];
+        f2bf_n(x, rx, D);
+        for (int i = 0; i < D; i++) lo[i] = x[i] - bf2f(rx[i]);
+        f2bf_n(lo, rx + D, D);
+        std::memcpy(ex, rx, D * sizeof(u16));
     }
     // fused: the run starts with the shared expert's gate | up round on x and makes the down round's x itself
     if (uf) P.write_headers(P.shd, h.data());

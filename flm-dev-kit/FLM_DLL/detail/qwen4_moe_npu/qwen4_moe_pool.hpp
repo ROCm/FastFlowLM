@@ -15,12 +15,16 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 #ifdef _OPENMP
 #include <omp.h>
@@ -108,6 +112,71 @@ private:
     void (*job_fn)(void*, int64_t, int64_t, int) = nullptr;
     void* job_ctx = nullptr;
     int64_t job_n = 0;
+};
+
+/// \brief one thread for a job that overlaps the caller's work (a decode pass's PLE products overlap layer 0); started on
+///        the first post(), joined by the destructor
+class side_thread {
+public:
+    side_thread() = default;
+    ~side_thread() {
+        if (!worker.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lock(m);
+            stop = true;
+        }
+        cv.notify_all();
+        worker.join();
+    }
+    side_thread(const side_thread&) = delete;
+    side_thread& operator=(const side_thread&) = delete;
+
+    /// \brief run f on the thread; the previous job must have been waited for
+    void post(std::function<void()> f) {
+        if (!worker.joinable()) worker = std::thread([this] { _work(); });
+        {
+            std::lock_guard<std::mutex> lock(m);
+            job = std::move(f);
+            busy = true;
+            error = nullptr;
+        }
+        cv.notify_all();
+    }
+    /// \brief wait for the posted job (none: returns at once); rethrows its exception
+    void wait() {
+        std::unique_lock<std::mutex> lock(m);
+        cv.wait(lock, [this] { return !busy; });
+        if (error) std::rethrow_exception(std::exchange(error, nullptr));
+    }
+
+private:
+    void _work() {
+        std::unique_lock<std::mutex> lock(m);
+        for (;;) {
+            cv.wait(lock, [this] { return stop || (busy && job); });
+            if (stop) return;
+            std::function<void()> f = std::move(job);
+            job = nullptr;
+            lock.unlock();
+            std::exception_ptr e;
+            try {
+                f();
+            } catch (...) {
+                e = std::current_exception();
+            }
+            lock.lock();
+            error = e;
+            busy = false;
+            cv.notify_all();
+        }
+    }
+
+    std::thread worker;
+    std::mutex m;
+    std::condition_variable cv;
+    std::function<void()> job;
+    std::exception_ptr error;
+    bool busy = false, stop = false;
 };
 
 /// \brief the pool, pool_threads() wide, made on first use (one pass runs at a time: the engine's compute thread)

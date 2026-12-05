@@ -380,6 +380,9 @@ struct model::state {
     // costs its page faults every time), never cleared; every user writes what it reads
     enum { SC_RES, SC_X, SC_OUT, SC_XN, SC_GATE, SC_Y, SC_A, SC_B, SC_C, SC_D, SC_O, SC_N };
     std::vector<float> scratch[SC_N];
+    // the PLE block's table rows and products of a pass (posted on side for a decode pass: they read the ids only)
+    std::vector<float> ple_emb, ple_key, ple_value;
+    side_thread side;
     float* buf(int k, size_t n) {
         if (scratch[k].size() < n) scratch[k].resize(n);
         return scratch[k].data();
@@ -550,11 +553,13 @@ bool npu_checking() {
 }
 
 /// \brief Q4M_HOST_PROF=1: wall time of the parts of the blocks of passes of more than one token, by name, printed and
-///        cleared after every such pass (sub(T).start() at a block's entry, sub(T).lap("part") after each part)
+///        cleared after every such pass (sub(T).start() at a block's entry, sub(T).lap("part") after each part);
+///        Q4M_HOST_PROF=2 also of passes of one token, per token over 64
 struct sub_prof {
     std::vector<std::pair<const char*, double>> ms;
     std::chrono::steady_clock::time_point t;
     bool on = false;
+    int every = 1, passes = 0;
     void start() {
         if (on) t = std::chrono::steady_clock::now();
     }
@@ -571,19 +576,22 @@ struct sub_prof {
         ms.push_back({k, v});
     }
     void print() {
-        if (ms.empty()) return;
-        std::fprintf(stderr, "host prof parts, ms:");
-        for (const auto& p : ms) std::fprintf(stderr, " %s %.1f", p.first, p.second);
+        if (ms.empty() || ++passes < every) return;
+        std::fprintf(stderr, every > 1 ? "host prof parts, ms per token:" : "host prof parts, ms:");
+        for (const auto& p : ms) std::fprintf(stderr, " %s %.*f", p.first, every > 1 ? 3 : 1, p.second / passes);
         std::fprintf(stderr, "\n");
         ms.clear();
+        passes = 0;
     }
 };
 
 sub_prof& sub(int T) {
-    static sub_prof p, off;
-    static const bool on = std::getenv("Q4M_HOST_PROF") != nullptr;
-    p.on = on;
-    return T > 1 ? p : off;
+    static sub_prof p, p1, off;
+    static const char* const e = std::getenv("Q4M_HOST_PROF");
+    p.on = e != nullptr;
+    p1.on = e && std::atoi(e) == 2;
+    p1.every = 64;
+    return T > 1 ? p : p1.on ? p1 : off;
 }
 
 /// \brief the relative rms error of a backend result y against the host's ref, to stderr
@@ -760,32 +768,45 @@ void hc_combine(float* res, const float* out, const float* inj, int T) {
     }, T > 1);
 }
 
-/// \brief layer PLE_LAYER's n-gram block: adds the gated table rows and their dilated conv to every stream
-void ple_block(const layer_weights& L, const ple_table& tab, state& s, const int* ids, int T, float* res) {
-    sub_prof& sp = sub(T);
-    sp.start();
+/// \brief the PLE block's table rows of a pass and their key and value products, into s.ple_*: they read the ids and
+///        the earlier tokens only, so a decode pass runs them on s.side while layer 0 runs
+void ple_products(const layer_weights& L, const ple_table& tab, state& s, const int* ids, int T) {
     const int P0 = (int)s.tokens.size();
-    std::vector<float> emb((size_t)T * PLE_DIM), key((size_t)T * HCD), value((size_t)T * D), nrm((size_t)T * HCD);
+    s.ple_emb.resize((size_t)T * PLE_DIM);
+    s.ple_key.resize((size_t)T * HCD);
+    s.ple_value.resize((size_t)T * D);
     par_for(T, [&](int t) {
         auto tok_at = [&](int p) { return p < 0 ? -1 : p < P0 ? s.tokens[p] : ids[p - P0]; };
         const int P = P0 + t;
         const int prev[PLE_NGRAM - 1] = {tok_at(P - 1), tok_at(P - 2)};
         int32_t rows[PLE_HEADS];
         tab.hash(ids[t], prev, rows);
-        tab.gather(rows, emb.data() + (size_t)t * PLE_DIM);
+        tab.gather(rows, s.ple_emb.data() + (size_t)t * PLE_DIM);
     }, T > 1);
-    sp.lap("ple_gather");
-    dense_mm(key.data(), L.ple_key, HCD, PLE_DIM, emb.data(), T);
-    dense_mm(value.data(), L.ple_value, D, PLE_DIM, emb.data(), T);
-    sp.lap("ple_mm");
+    dense_mm(s.ple_key.data(), L.ple_key, HCD, PLE_DIM, s.ple_emb.data(), T);
+    dense_mm(s.ple_value.data(), L.ple_value, D, PLE_DIM, s.ple_emb.data(), T);
+}
+
+/// \brief layer PLE_LAYER's n-gram block: adds the gated table rows and their dilated conv to every stream; posted: the
+///        products run on s.side (waited for here)
+void ple_block(const layer_weights& L, const ple_table& tab, state& s, const int* ids, int T, float* res, bool posted) {
+    sub_prof& sp = sub(T);
+    sp.start();
+    const int P0 = (int)s.tokens.size();
+    if (posted) s.side.wait();
+    else ple_products(L, tab, s, ids, T);
+    sp.lap(posted ? "ple_wait" : "ple_mm");
+    float* const key = s.ple_key.data();
+    const float* const value = s.ple_value.data();
+    std::vector<float> nrm((size_t)T * HCD);
 
     // every token's gated value (over its key, in place) and its normed copy, the conv's input
     const float inv_sqrt_d = 1.0f / std::sqrt((float)D);
     par_for(T, [&](int t) {
         float q[D];
-        float* kt = key.data() + (size_t)t * HCD;
+        float* kt = key + (size_t)t * HCD;
         const float* rt = res + (size_t)t * HCD;
-        const float* vt = value.data() + (size_t)t * D;
+        const float* vt = value + (size_t)t * D;
         float* nt = nrm.data() + (size_t)t * HCD;
         for (int st = 0; st < HC; st++) {
             rms_norm(kt + st * D, kt + st * D, L.ple_norm_key + st * D, D);
@@ -809,7 +830,7 @@ void ple_block(const layer_weights& L, const ple_table& tab, state& s, const int
         }
         const float* w = L.ple_conv;
         const float* n = nrm.data() + (size_t)t * HCD;
-        const float* gated = key.data() + (size_t)t * HCD;
+        const float* gated = key + (size_t)t * HCD;
         float* rt = res + (size_t)t * HCD;
         for (int c = 0; c < HCD; c++) {
             float acc = w[(size_t)(PLE_CONV - 1) * HCD + c] * n[c];
@@ -1047,6 +1068,92 @@ void attn_sparse(const float* qf, const u16* kc, const u16* vc, const sparse_key
     block_end(qf, t0, R, kvh, o, w);
 }
 
+/// \brief one token's attention (decode): items (kv head, key chunk) over DECODE_THREADS threads, each scoring its kv
+///        head's AB_G query heads per key read; the chunks merge per head by their max and sum. keys: n positions,
+///        0 .. n - 1 (sel empty) or sel. o[QD] gets the gated output. Per-head work items read each key AB_G times with a
+///        scalar exp per score: 139 us per layer at 1K keys
+void attn_decode(const float* qf, const u16* kc, const u16* vc, const std::vector<int>& sel, int n, float scale, float* o) {
+    const int NC = std::clamp(n / 128, 1, 4);   // chunks per kv head
+    const int items = NKV * NC;
+    static std::vector<float> part_o, part_m, part_l;   // [items][AB_G][DH], [items][AB_G]
+    part_o.resize((size_t)items * AB_G * DH);
+    part_m.resize((size_t)items * AB_G);
+    part_l.resize((size_t)items * AB_G);
+    #pragma omp parallel num_threads(DECODE_THREADS)
+    {
+        std::vector<float> sc;
+        #pragma omp for schedule(static)
+        for (int it = 0; it < items; it++) {
+            const int kvh = it / NC, c = it % NC;
+            const int j0 = (int)((int64_t)n * c / NC), j1 = (int)((int64_t)n * (c + 1) / NC), m = j1 - j0;
+            const int ld = (m + 15) & ~15;
+            sc.resize((size_t)AB_G * ld);
+            const float* q = qf + (size_t)kvh * AB_G * DH;   // the kv head's query heads, contiguous in q
+            auto pos = [&](int j) { return sel.empty() ? j : sel[j]; };
+            for (int j = 0; j < m; j++) {
+                const u16* k = kc + (size_t)pos(j0 + j) * KVD + kvh * DH;
+                __m512 kv[DH / 16];
+                for (int d = 0; d < DH / 16; d++) kv[d] = load_bf16x16(k + d * 16);
+                for (int g = 0; g < AB_G; g++) {
+                    const float* qg = q + g * DH;
+                    __m512 a0 = _mm512_mul_ps(kv[0], _mm512_loadu_ps(qg)), a1 = _mm512_mul_ps(kv[1], _mm512_loadu_ps(qg + 16));
+                    for (int d = 2; d < DH / 16; d += 2) {
+                        a0 = _mm512_fmadd_ps(kv[d], _mm512_loadu_ps(qg + d * 16), a0);
+                        a1 = _mm512_fmadd_ps(kv[d + 1], _mm512_loadu_ps(qg + d * 16 + 16), a1);
+                    }
+                    sc[(size_t)g * ld + j] = _mm512_reduce_add_ps(_mm512_add_ps(a0, a1)) * scale;
+                }
+            }
+            for (int g = 0; g < AB_G; g++) {
+                float* s = sc.data() + (size_t)g * ld;
+                float mx = -1e30f;
+                for (int j = 0; j < m; j++) mx = std::max(mx, s[j]);
+                for (int j = m; j < ld; j++) s[j] = mx - 100.0f;   // pad: exp underflows to 0 below
+                const __m512 mv = _mm512_set1_ps(mx), lo = _mm512_set1_ps(-87.0f);
+                __m512 sum = _mm512_setzero_ps();
+                for (int j = 0; j < ld; j += 16) {
+                    const __m512 e = exp16(_mm512_max_ps(_mm512_sub_ps(_mm512_loadu_ps(s + j), mv), lo));
+                    _mm512_storeu_ps(s + j, e);
+                    sum = _mm512_add_ps(sum, e);
+                }
+                __m512 acc[DH / 16];
+                for (int d = 0; d < DH / 16; d++) acc[d] = _mm512_setzero_ps();
+                for (int j = 0; j < m; j++) {
+                    const u16* v = vc + (size_t)pos(j0 + j) * KVD + kvh * DH;
+                    const __m512 p = _mm512_set1_ps(s[j]);
+                    for (int d = 0; d < DH / 16; d++) acc[d] = _mm512_fmadd_ps(p, load_bf16x16(v + d * 16), acc[d]);
+                }
+                const size_t r = (size_t)it * AB_G + g;
+                for (int d = 0; d < DH / 16; d++) _mm512_storeu_ps(part_o.data() + r * DH + d * 16, acc[d]);
+                part_m[r] = mx;
+                // the pad lanes hold exp(-87) or less: below a fp32 sum of at least 1
+                part_l[r] = _mm512_reduce_add_ps(sum);
+            }
+        }
+        #pragma omp for schedule(static)
+        for (int h = 0; h < NH; h++) {
+            const int kvh = h / AB_G, g = h % AB_G;
+            float mx = -1e30f;
+            for (int c = 0; c < NC; c++) mx = std::max(mx, part_m[(size_t)(kvh * NC + c) * AB_G + g]);
+            float l = 0.0f;
+            __m512 acc[DH / 16];
+            for (int d = 0; d < DH / 16; d++) acc[d] = _mm512_setzero_ps();
+            for (int c = 0; c < NC; c++) {
+                const size_t r = (size_t)(kvh * NC + c) * AB_G + g;
+                const float w = std::exp(part_m[r] - mx);
+                l += w * part_l[r];
+                const __m512 wv = _mm512_set1_ps(w);
+                for (int d = 0; d < DH / 16; d++) acc[d] = _mm512_fmadd_ps(wv, _mm512_loadu_ps(part_o.data() + r * DH + d * 16), acc[d]);
+            }
+            const __m512 inv = _mm512_set1_ps(1.0f / l);
+            const float* gate = qf + QD + h * DH;
+            float* ot = o + h * DH;
+            for (int d = 0; d < DH / 16; d++)
+                _mm512_storeu_ps(ot + d * 16, _mm512_mul_ps(_mm512_mul_ps(acc[d], inv), sigmoid16(_mm512_loadu_ps(gate + d * 16))));
+        }
+    }
+}
+
 /// \brief gated attention, dense up to IDX_DENSE tokens, the indexer's selection past it
 void attn_block(const layer_weights& L, int il, state& s, const float* x, int T, float* out, mv_backend* be, mm_backend* mm) {
     const int a = il / 4;
@@ -1177,10 +1284,12 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
         for (int d = 0; d < DH / 16; d++) _mm512_storeu_ps(ot + d * 16, acc[d]);
         for (int d = 0; d < DH; d++) ot[d] *= sigmoid(g[d]);
     };
-    if (T > 1) {
-        // the dense tokens (those before the first selection) in blocks, the latest (most keys) first; then the
-        // selecting ones in blocks over the union of their selections (Q4M_ATTN_HEADS=1: by (token, head))
-        static const bool per_head = std::getenv("Q4M_ATTN_HEADS") != nullptr;
+    // the dense tokens (those before the first selection) in blocks, the latest (most keys) first; then the selecting
+    // ones in blocks over the union of their selections; one token: attn_decode() (Q4M_ATTN_HEADS=1: by (token, head))
+    static const bool per_head = std::getenv("Q4M_ATTN_HEADS") != nullptr;
+    if (T == 1 && !per_head) {
+        attn_decode(qf, s.kc[a].data(), s.vc[a].data(), sel[0], sel[0].empty() ? P0 + 1 : (int)sel[0].size(), scale, o);
+    } else if (T > 1) {
         int td = 0;
         while (td < T && sel[td].empty()) td++;
         const int nb = (td + AB_Q - 1) / AB_Q;
@@ -1248,6 +1357,19 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
     float* const qkv = s.buf(state::SC_A, (size_t)T * GCONV_CH);
     float* const z = s.buf(state::SC_B, (size_t)T * GVD);
     std::vector<float> al((size_t)T * GV_H), be((size_t)T * GV_H);
+    // a decode step: s.side reads the layer's delta state (2 MB) into the caches while the NPU runs in_proj, and the
+    // delta rule below finds it there (p1k decode: 1.20 -> 0.97 ms per token for the delta rule; Q4M_SSM_TOUCH=0: off).
+    // After the PLE layer, whose products s.side runs before it
+    static const bool touch = !(std::getenv("Q4M_SSM_TOUCH") && std::atoi(std::getenv("Q4M_SSM_TOUCH")) == 0);
+    const bool touching = touch && bk && il > PLE_LAYER;
+    if (touching)
+        s.side.post([&s, il] {
+            const float* S = s.ssm[il].data();
+            __m512 a = _mm512_setzero_ps();
+            for (size_t i = 0; i < s.ssm[il].size(); i += 16) a = _mm512_add_ps(a, _mm512_loadu_ps(S + i));
+            volatile float sink = _mm512_reduce_add_ps(a);
+            (void)sink;
+        });
     if (in_proj_unpacked(mm, il, x, T,
                          {{qkv, 0, GCONV_CH}, {z, GCONV_CH, GVD}, {al.data(), GCONV_CH + GVD, GV_H}, {be.data(), GCONV_CH + GVD + GV_H, GV_H}})) {
         // q k v, z, alpha, beta written
@@ -1265,6 +1387,7 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
              {L.alpha, x, D, T, al.data(), GV_H},
              {L.beta, x, D, T, be.data(), GV_H}});
     }
+    if (touching) s.side.wait();
     sp.lap("gd_in");
 
     // short conv over the raw q, k, v (taps 0 .. 2 read positions P - 3 .. P - 1, tap 3 this one), then silu
@@ -1578,10 +1701,21 @@ void model::forward(const int* ids, int T, float* head, const inputs& in) {
     mm_backend* const mm = T > 1 ? mm_ : nullptr;
     if (be_ && T > 1) be_->idle();
     if (mm) mm->begin();
+    // a decode pass: the PLE products on the side thread during layer 0 (1K decode: 0.73 ms per token off the host
+    // path); a pass that throws waits for its side job (these or gdn_block's) before the ids go away
+    static const bool side_off = std::getenv("Q4M_PLE_SIDE") && std::atoi(std::getenv("Q4M_PLE_SIDE")) == 0;
+    const bool posted = be && PLE_LAYER > 0 && !side_off;
+    struct side_guard {
+        state* s;
+        ~side_guard() {
+            try { s->side.wait(); } catch (...) {}
+        }
+    } guard{&s};
+    if (posted) s.side.post([&] { ple_products(w.layer[PLE_LAYER], *ple_, s, ids, T); });
     for (int il = 0; il < NL; il++) {
         const layer_weights& L = w.layer[il];
         if (il == PLE_LAYER) {
-            ple_block(L, *ple_, s, ids, T, res);
+            ple_block(L, *ple_, s, ids, T, res, posted);
             tr("ple", il, res, HCD);
             lap(host_prof::PLE);
         }
