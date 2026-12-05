@@ -764,3 +764,76 @@ Expected: a correct function with a docstring, decoding noticeably faster than w
 - `FLM_DFLASH=0` in the environment loads the MTP head instead: the tag then behaves like `qwen3.8-mtp:27b`.
 - Image input, the 16k context and the image-resize options work as on `qwen3.8-mtp:27b` (`-r`).
 - `flm remove qwen3.8-dflash2:27b` removes only the draft package; `qwen3.8-mtp:27b` stays installed.
+
+---
+
+## 🧩 Model Card: [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+
+- **Type:** Image-Text-to-Text
+- **Think:** Reasoning effort `off` / `low` / `high` (default) / `xhigh`
+- **Tool Calling Support:** Yes  
+- **Prefix cache (server mode):** Yes, saved prompts are reused, images included (see [Prefix Cache (Prompt Reuse)](https://fastflowlm.com/docs/instructions/server/prefix_cache/))
+- **Base Model:** [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+- **Quantization:** Q4_K routed experts, Q8_0 for every other matrix (attention, Gated DeltaNet, hyper-connections, shared expert, lm_head)
+- **Max Context Length:** 128k tokens  
+- **Default Context Length:** 128k tokens ([change default](https://fastflowlm.com/docs/instructions/cli/#-change-default-context-length-max))  
+- **[Set Context Length at Launch](https://fastflowlm.com/docs/instructions/cli/#-set-context-length-at-launch)**
+- **Package:** [`Qwen4-35B-A3B-NPU2`](https://huggingface.co/FastFlowLM/Qwen4-35B-A3B-NPU2), 45 GB on disk, of which 22.2 GB is loaded; the 21.8 GB n-gram embedding table is read from disk, a few rows per token
+- **FastFlowLM:** 1.0.15 or later
+
+▶️ Run with FastFlowLM in PowerShell:  
+
+```powershell
+flm run qwen4:35b-a3b
+```
+
+▶️ Serve with FastFlowLM in PowerShell:  
+
+```powershell
+flm serve qwen4:35b-a3b
+```
+
+▶️ Reasoning effort
+
+The model thinks at effort `high` unless told otherwise. In the CLI:
+
+```shell
+flm run qwen4:35b-a3b
+/set r-eff low
+```
+
+`/set r-eff` takes `none` (no thinking), `low`, `medium` (= `high`), `high` and `xhigh`; `/think` switches thinking off and back on. In server mode, send `"reasoning_effort"` (`none`, `low`, `medium`, `high` or `xhigh`) or the template's own `"chat_template_kwargs": {"reasoning_effort": "off"}` (`off`, `low`, `high`, `xhigh`) with the request.
+
+▶️ Image Resize Options
+
+You can control image resizing when running or serving the model using the `--img-pre-resize` flag or simply `-r`:
+
+```shell
+flm run qwen4:35b-a3b -r 1
+```
+
+```shell
+flm serve qwen4:35b-a3b -r 1
+```
+
+The `-r` option determines the image's height:
+
+- 0: original size 
+- 1: height = 480 px 
+- 2: height = 720 px (default)
+- 3: height = 1080 px 
+- 4: height = 1440 px 
+- 5: height = 2160 px 
+- 6: height = 2880 px 
+- 7: height = 3240 px 
+- 8: height = 4320 px 
+                 
+> Don't worry—if your image is already smaller than the setup, it keeps its original resolution! ✨
+
+📝 **Note**
+
+- The sampling defaults follow the [Qwen4-35B-A3B model card](https://huggingface.co/Qwen/Qwen4-35B-A3B)'s thinking-mode setting: `temperature` 1.0, `top_p` 0.95, `top_k` 20. A request's own values replace them.
+- Prefill and the whole decode step's matrix work (experts, dense projections and lm_head) run on the NPU. The model needs about 25 GB of memory; a 64 GB or larger system is recommended.
+- The multi-token prediction head of the base model is not part of the package.
+- Image understanding adapts to image size. Use lower-resolution images (720p or below) unless high resolution is required (e.g. OCR on small text).
+- Video understanding is not supported yet.

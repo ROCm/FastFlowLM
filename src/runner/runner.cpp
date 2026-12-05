@@ -567,7 +567,7 @@ void Runner::cmd_set(std::vector<std::string>& input_list) {
         std::cout << "  /set sys-msg [value] - set the system message" << std::endl;
         std::cout << "  /set ctx-len [value] - set the max context length" << std::endl;
         std::cout << "  /set gen-lim [value] - Limit tokens generated per round" << std::endl;
-        std::cout << "  /set r-eff [low|medium|high] - set the reasoning effort level (GPT-OSS only, default = medium)" << std::endl;
+        std::cout << "  /set r-eff [low|medium|high] - set the reasoning effort level (GPT-OSS, default = medium; Qwen4 also takes none and xhigh, default = high)" << std::endl;
         return;
     }
     
@@ -631,10 +631,11 @@ void Runner::cmd_set(std::vector<std::string>& input_list) {
         
     }
     else if (set_context == "r-eff"){
-        if (this->auto_chat_engine->get_current_model() == "gpt-oss")
+        if (this->auto_chat_engine->get_current_model() == "gpt-oss" ||
+            this->auto_chat_engine->get_current_model() == "Qwen4")
             this->auto_chat_engine->configure_parameter("reasoning_effort", set_value);
         else
-            header_print("WARNING", "Reasoning effort only support for gpt-oss");
+            header_print("WARNING", "Reasoning effort only support for gpt-oss and Qwen4");
     }
     else{
         std::cout << "Invalid context: " << set_context << std::endl;
@@ -649,7 +650,7 @@ void Runner::cmd_set(std::vector<std::string>& input_list) {
         std::cout << "  /set pres-pen [value] - set the presence penalty" << std::endl;
         std::cout << "  /set sys-msg [value] - set the system message" << std::endl;
         std::cout << "  /set gen-lim [value] - Limit tokens generated per round" << std::endl;
-        std::cout << "  /set r-eff [low|medium|high] - set the reasoning effort level (GPT-OSS only, default = medium)" << std::endl;
+        std::cout << "  /set r-eff [low|medium|high] - set the reasoning effort level (GPT-OSS, default = medium; Qwen4 also takes none and xhigh, default = high)" << std::endl;
     }
 }
 
