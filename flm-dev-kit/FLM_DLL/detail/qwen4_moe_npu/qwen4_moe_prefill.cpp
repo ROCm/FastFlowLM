@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -115,6 +116,9 @@ void mark_suspect(const char* what, int st) {
     }
 }
 
+/// \brief the direct ELF writer, several times faster than aiebu (the experts' sequences are written every call)
+std::vector<char> elf_writer(const uint32_t* w, size_t n) { return launch::txn::to_elf(std::vector<uint32_t>(w, w + n)); }
+
 }  // namespace
 
 struct npu_prefill::Impl {
@@ -130,7 +134,7 @@ struct npu_prefill::Impl {
     std::unique_ptr<npu_app> exp_gu, exp_dn;
 
     struct prof { long runs = 0; double run_ms = 0, total_ms = 0, ops = 0; } pf[P_N];
-    double seq_ms = 0, moe_ms = 0;
+    double seq_ms = 0, gen_ms = 0, moe_ms = 0;
 
     buffer<u16>& ensure(std::unique_ptr<buffer<u16>>& b, size_t elems) {
         // a new buffer only changes a run's argument, never the run
@@ -186,20 +190,24 @@ struct npu_prefill::Impl {
         p.ops += ops;
     }
 
-    /// \brief the run of dense product p over `rows` rows, the array coming from op `from`
-    npu_app& dense_app(product p, int rows, int from, uint32_t Din, bool glu, uint32_t reps, uint32_t y_pitch) {
+    /// \brief the run of dense product p over dq_rows(T) rows, the array coming from op `from` (one run serves every T of
+    ///        a geometry: the sequence depends on the rows only through it)
+    npu_app& dense_app(product p, int T, int from, uint32_t Din, bool glu, uint32_t reps, uint32_t y_pitch) {
+        const int rows = (int)ov::dq_rows(T);
         const auto key = std::make_tuple((int)p, rows, from);
         auto it = dense_runs.find(key);
         if (it != dense_runs.end()) return *it->second;
         if (dense_runs.size() >= 256) dense_runs.clear();
         const auto t0 = clk::now();
         auto a = std::make_unique<npu_app>(am->create_app());
+        a->set_elf_writer(elf_writer);
         ov::dq_job j;
         j.rows = (uint32_t)rows;
         j.y_pitch = y_pitch;
         j.w = q8_weights(p, reps);
         int c = from;
         ov::gen_dq_seq(a->seq(), c, {j}, Din, ov::DQ_FMT_Q8, glu ? ov::DQ_ACT_GLU : 0);
+        gen_ms += ms_since(t0);
         a->update_ctrl_seq();
         seq_ms += ms_since(t0);
         return *dense_runs.emplace(key, std::move(a)).first->second;
@@ -211,11 +219,27 @@ struct npu_prefill::Impl {
         run(cat, ops, [&](int from) -> npu_app& { return dense_app(p, T, from, Din, glu, reps, y_pitch); }, y, x, w);
     }
 
-    /// \brief the experts' run a (sequence written now, for the array coming from op `from`)
-    npu_app& expert_app(npu_app& a, const std::vector<ov::dq_job>& jobs, uint32_t Din, int act, int from) {
+    /// \brief the experts' commands for the array coming from a dequant_mm run, written on a worker (its ms returned)
+    static std::future<double> expert_cmds(npu_app& a, const std::vector<ov::dq_job>& jobs, uint32_t Din, int act) {
+        return std::async(std::launch::async, [&a, &jobs, Din, act] {
+            const auto t0 = clk::now();
+            int c = ov::OP_DQ;
+            ov::gen_dq_seq(a.seq(), c, jobs, Din, ov::DQ_FMT_Q4K, act);
+            return ms_since(t0);
+        });
+    }
+
+    /// \brief the experts' run a for the array coming from op `from`: the worker's commands when they were written for
+    ///        it, else written again now
+    npu_app& expert_app(npu_app& a, std::future<double>& cmds, const std::vector<ov::dq_job>& jobs, uint32_t Din, int act, int from) {
         const auto t0 = clk::now();
-        int c = from;
-        ov::gen_dq_seq(a.seq(), c, jobs, Din, ov::DQ_FMT_Q4K, act);
+        if (cmds.valid()) gen_ms += cmds.get();
+        if (from != ov::OP_DQ) {
+            const auto t1 = clk::now();
+            int c = from;
+            ov::gen_dq_seq(a.seq(), c, jobs, Din, ov::DQ_FMT_Q4K, act);
+            gen_ms += ms_since(t1);
+        }
         a.update_ctrl_seq();
         seq_ms += ms_since(t0);
         return a;
@@ -228,8 +252,7 @@ npu_prefill::npu_prefill(npu_xclbin_manager& mgr, const std::string& xclbin, npu
     P.am = mgr.register_xclbin(xclbin);
     for (std::unique_ptr<npu_app>* a : {&P.exp_gu, &P.exp_dn}) {
         *a = std::make_unique<npu_app>(P.am->create_app());
-        // a sequence written every call: the direct ELF writer, several times faster than aiebu
-        (*a)->set_elf_writer([](const uint32_t* w, size_t n) { return launch::txn::to_elf(std::vector<uint32_t>(w, w + n)); });
+        (*a)->set_elf_writer(elf_writer);
     }
     // the shapes the overlay takes (its README); the decode's rounds are planned for them
     if (P.pitch(npu_decode::SH_GU, true) != SFF || P.pitch(npu_decode::SH_D, false) != D || P.pitch(npu_decode::OUT, false) != D
@@ -308,15 +331,11 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
     const auto t0 = clk::now();
     const int R = (int)ov::dq_rows(T);
 
-    // the shared expert: gate | up with the fused GLU, then down on its y
     buffer<u16>& x = P.ensure(P.xa, (size_t)R * D);
     buffer<u16>& sh = P.ensure(P.ya, (size_t)R * SFF);
     buffer<u16>& sd = P.ensure(P.yb, (size_t)R * D);
     to_bf16(x.data(), D, xin, D, T, R);
     x.sync_to_device((size_t)R * D);
-    buffer<u8>& w = P.dec->dense_buffer(il);
-    P.dense(P_SH, npu_decode::SH_GU, w, T, D, true, 1, x, sh, SFF, 2.0 * T * D * 2 * SFF);
-    P.dense(P_SH, npu_decode::SH_D, w, T, SFF, false, 1, sh, sd, D, 2.0 * T * SFF * D);
 
     // the routed experts: tokens grouped by expert, each expert's rows padded to the rows its job computes
     std::vector<int> cnt(NE, 0), row0(NE + 1, 0), slot((size_t)T * TOPK);
@@ -327,15 +346,9 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
         for (int i = 0; i < T * TOPK; i++) slot[i] = fill[top[i]]++;
     }
     const int RE = row0[NE];
-    buffer<u16>& xe = P.ensure(P.xe, (size_t)RE * D);
-    buffer<u16>& gu = P.ensure(P.ye_gu, (size_t)RE * FF);
-    buffer<u16>& dn = P.ensure(P.ye_dn, (size_t)RE * D);
-    #pragma omp parallel for schedule(static)
-    for (int i = 0; i < T * TOPK; i++) std::memcpy(xe.data() + (size_t)slot[i] * D, x.data() + (size_t)(i / TOPK) * D, D * sizeof(u16));
     std::vector<ov::dq_job> jgu, jdn;
     for (int e = 0; e < NE; e++) {
         if (!cnt[e]) continue;
-        std::memset(xe.data() + (size_t)(row0[e] + cnt[e]) * D, 0, (size_t)(row0[e + 1] - row0[e] - cnt[e]) * D * sizeof(u16));
         ov::dq_job j;
         j.row = (uint32_t)row0[e];
         j.rows = (uint32_t)cnt[e];
@@ -351,11 +364,27 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
         j.w.gunits = 4;
         jdn.push_back(j);
     }
+    // their commands are written while the NPU runs the shared expert and the gate | up (both runs follow dequant_mm runs)
+    std::future<double> cgu = Impl::expert_cmds(*P.exp_gu, jgu, D, ov::DQ_ACT_GLU), cdn = Impl::expert_cmds(*P.exp_dn, jdn, FF, 0);
+
+    // the shared expert: gate | up with the fused GLU, then down on its y
+    buffer<u8>& w = P.dec->dense_buffer(il);
+    P.dense(P_SH, npu_decode::SH_GU, w, T, D, true, 1, x, sh, SFF, 2.0 * T * D * 2 * SFF);
+    P.dense(P_SH, npu_decode::SH_D, w, T, SFF, false, 1, sh, sd, D, 2.0 * T * SFF * D);
+
+    buffer<u16>& xe = P.ensure(P.xe, (size_t)RE * D);
+    buffer<u16>& gu = P.ensure(P.ye_gu, (size_t)RE * FF);
+    buffer<u16>& dn = P.ensure(P.ye_dn, (size_t)RE * D);
+    #pragma omp parallel for schedule(static)
+    for (int i = 0; i < T * TOPK; i++) std::memcpy(xe.data() + (size_t)slot[i] * D, x.data() + (size_t)(i / TOPK) * D, D * sizeof(u16));
+    for (int e = 0; e < NE; e++)
+        if (cnt[e]) std::memset(xe.data() + (size_t)(row0[e] + cnt[e]) * D, 0, (size_t)(row0[e + 1] - row0[e] - cnt[e]) * D * sizeof(u16));
     xe.sync_to_device((size_t)RE * D);
     const double eops = 2.0 * T * TOPK * D * FF;
-    P.run(P_EGU, 2 * eops, [&](int from) -> npu_app& { return P.expert_app(*P.exp_gu, jgu, D, ov::DQ_ACT_GLU, from); }, gu, xe,
+    P.run(P_EGU, 2 * eops, [&](int from) -> npu_app& { return P.expert_app(*P.exp_gu, cgu, jgu, D, ov::DQ_ACT_GLU, from); }, gu, xe,
           P.dec->experts_gate_up(il));
-    P.run(P_EDN, eops, [&](int from) -> npu_app& { return P.expert_app(*P.exp_dn, jdn, FF, 0, from); }, dn, gu, P.dec->experts_down(il));
+    P.run(P_EDN, eops, [&](int from) -> npu_app& { return P.expert_app(*P.exp_dn, cdn, jdn, FF, 0, from); }, dn, gu,
+          P.dec->experts_down(il));
     sd.sync_from_device((size_t)R * D);
     dn.sync_from_device((size_t)RE * D);
 
@@ -391,10 +420,10 @@ void npu_prefill::print_profile(int passes) {
         if (has_total) total += p.total_ms;
     }
     total += P.moe_ms;
-    std::fprintf(stderr, "  moe (shexp + experts + host glue) %.2f ms; sequences written %.2f ms; npu %.2f ms; products %.2f ms\n",
-                 P.moe_ms / passes, P.seq_ms / passes, run / passes, total / passes);
+    std::fprintf(stderr, "  moe (shexp + experts + host glue) %.2f ms; sequences written %.2f ms (commands %.2f); npu %.2f ms; products %.2f ms\n",
+                 P.moe_ms / passes, P.seq_ms / passes, P.gen_ms / passes, run / passes, total / passes);
     for (Impl::prof& p : P.pf) p = Impl::prof();
-    P.seq_ms = P.moe_ms = 0;
+    P.seq_ms = P.gen_ms = P.moe_ms = 0;
 }
 
 }  // namespace q4m
