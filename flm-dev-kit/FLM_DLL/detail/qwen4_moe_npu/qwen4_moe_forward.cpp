@@ -80,6 +80,35 @@ inline float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-std::clamp(x, -8
 inline float silu(float x) { return x * sigmoid(x); }
 inline float softplus(float x) { return x > 20.0f ? x : std::log1p(std::exp(x)); }
 
+/// \brief exp of 16 lanes, |x| <= 87: x = n ln2 + r, a degree-6 polynomial of r (within about 1 ulp of std::exp)
+inline __m512 exp16(__m512 x) {
+    const __m512 n = _mm512_roundscale_ps(_mm512_mul_ps(x, _mm512_set1_ps(1.44269504f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m512 r = _mm512_fnmadd_ps(n, _mm512_set1_ps(0.693145751953125f), x);
+    r = _mm512_fnmadd_ps(n, _mm512_set1_ps(1.428606765330187e-6f), r);
+    __m512 p = _mm512_set1_ps(1.0f / 720);
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f / 120));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f / 24));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f / 6));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.5f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+    return _mm512_scalef_ps(p, n);
+}
+
+/// \brief sigmoid of 16 lanes, clamped as sigmoid()
+inline __m512 sigmoid16(__m512 x) {
+    x = _mm512_min_ps(_mm512_max_ps(x, _mm512_set1_ps(-80.0f)), _mm512_set1_ps(80.0f));
+    const __m512 one = _mm512_set1_ps(1.0f);
+    return _mm512_div_ps(one, _mm512_add_ps(one, exp16(_mm512_sub_ps(_mm512_setzero_ps(), x))));
+}
+
+/// \brief 16 fp32 -> bf16 as f2bf()
+inline void store_bf16x16(u16* p, __m512 v) {
+    __m512i u = _mm512_castps_si512(v);
+    u = _mm512_add_epi32(u, _mm512_add_epi32(_mm512_set1_epi32(0x7FFF), _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1))));
+    _mm256_storeu_si256((__m256i*)p, _mm512_cvtepi32_epi16(_mm512_srli_epi32(u, 16)));
+}
+
 /// \brief NEOX rotation of the first ROPE_DIMS dims of one head: pairs (i, i + 32), angle pos ROPE_THETA^(-2 i / 64)
 ///        (the interleaved M-RoPE of a text position: its three sections share the position)
 inline void rope(float* x, int pos) {
@@ -536,9 +565,6 @@ bool in_proj_unpacked(mm_backend* mm, int il, const float* x, int T, std::initia
     return true;
 }
 
-inline float gate_value(float v) { return v; }
-inline float gate_value(u16 v) { return bf2f(v); }
-
 /// \brief a hyper-connection mixer over T tokens: x[T][D] = the mixed stream, inj[T][HC] = the scatter logits
 ///        (none for the head mixer); be (single token only) or mm (a pass of T): the backend for its two products
 void hc_mix(state& st, const hc_mixer& m, const float* res, int T, float* x, float* inj, int il = -1, bool ffn = false,
@@ -548,11 +574,23 @@ void hc_mix(state& st, const hc_mixer& m, const float* res, int T, float* x, flo
     float* const xn = st.buf(state::SC_XN, (size_t)T * HCD);
     float* const gate = st.buf(state::SC_GATE, (size_t)T * HCD);
     u16* const xb = mm ? mm->hc_x(T) : nullptr;   // the backend's bf16 x: no fp32 copies of x or the gate
+    static const bool tracing = std::getenv("Q4M_TRACE") != nullptr;
+    // with the backend's bf16 x and gate, the mix reads res again (scaled by rinv) instead of an fp32 copy: a pass of
+    // 2K tokens is memory bound here
+    const bool lean = xb && !npu_checking() && !tracing;
+    std::vector<float> rinv(lean ? (size_t)T * HC : 0);
+    // rms_norm() per stream, and the backend's bf16 copy in the same sweep
     par_for((int64_t)T * HC, [&](int64_t i) {
-        const int s = (int)(i % HC);
-        rms_norm(xn + i * D, res + i * D, m.norm + (size_t)s * D, D);
-        if (xb)
-            for (int d = 0; d < D; d++) xb[i * D + d] = f2bf(xn[i * D + d]);
+        const float* xr = res + i * D;
+        const float* g = m.norm + (size_t)(i % HC) * D;
+        const float r = 1.0f / std::sqrt(dot(xr, xr, D) / D + EPS);
+        const __m512 inv = _mm512_set1_ps(r);
+        if (lean) rinv[i] = r;
+        for (int d = 0; d < D; d += 16) {
+            const __m512 v = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(xr + d), inv), _mm512_loadu_ps(g + d));
+            if (!lean) _mm512_storeu_ps(xn + i * D + d, v);
+            if (xb) store_bf16x16(xb + i * D + d, v);
+        }
     }, T > 1);
     sp.lap("hc_norm");
     const int bl = il < 0 ? NL : il, mx = il < 0 ? 2 : (int)ffn;
@@ -560,8 +598,7 @@ void hc_mix(state& st, const hc_mixer& m, const float* res, int T, float* x, flo
     if (be) be->hc(bl, mx, xn, gate);
     else if (xb) g16 = mm->hc_bf16(bl, mx, T);
     else if (mm) mm->hc(bl, mx, xn, T, gate);
-    static const bool tracing = std::getenv("Q4M_TRACE") != nullptr;
-    if (g16 && (npu_checking() || tracing)) {
+    if (g16 && !lean) {
         par_for((int64_t)T * HCD, [&](int64_t i) { gate[i] = bf2f(g16[i]); }, T > 1);
         g16 = nullptr;
     }
@@ -581,16 +618,41 @@ void hc_mix(state& st, const hc_mixer& m, const float* res, int T, float* x, flo
             const float* xt = xn + (size_t)t * HCD;
             const auto* gt = g + (size_t)t * HCD;
             float* o = x + (size_t)t * D;
-            for (int d = 0; d < D; d++) {
-                float acc = 0.0f;
-                for (int s = 0; s < HC; s++) acc += xt[s * D + d] * sigmoid(gate_value(gt[s * D + d]));
-                o[d] = acc / HC;
+            for (int d = 0; d < D; d += 16) {
+                __m512 acc = _mm512_setzero_ps();
+                for (int s = 0; s < HC; s++)
+                    acc = _mm512_fmadd_ps(_mm512_loadu_ps(xt + s * D + d), sigmoid16(load16(gt + s * D + d)), acc);
+                _mm512_storeu_ps(o + d, _mm512_mul_ps(acc, _mm512_set1_ps(1.0f / HC)));
             }
             if (inj)
                 for (int s = 0; s < HC; s++) inj[t * HC + s] = dot(m.inject + (size_t)s * HCD, xt, HCD) / HC;
         }, T > 1);
     };
-    if (g16) mix(g16);
+    if (lean) {
+        // the same operations as rms_norm() and mix(); stream by stream, so the inject dots sum in dot()'s order
+        par_for(T, [&](int t) {
+            const float* rt = res + (size_t)t * HCD;
+            const u16* gt = g16 + (size_t)t * HCD;
+            float* o = x + (size_t)t * D;
+            __m512 ia[HC];
+            for (int k = 0; k < HC; k++) ia[k] = _mm512_setzero_ps();
+            for (int s = 0; s < HC; s++) {
+                const __m512 inv = _mm512_set1_ps(rinv[(size_t)t * HC + s]);
+                const float* nw = m.norm + (size_t)s * D;
+                for (int d = 0; d < D; d += 16) {
+                    const __m512 xv = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(rt + s * D + d), inv), _mm512_loadu_ps(nw + d));
+                    const __m512 prev = s ? _mm512_loadu_ps(o + d) : _mm512_setzero_ps();
+                    _mm512_storeu_ps(o + d, _mm512_fmadd_ps(xv, sigmoid16(load_bf16x16(gt + s * D + d)), prev));
+                    if (inj)
+                        for (int k = 0; k < HC; k++)
+                            ia[k] = _mm512_fmadd_ps(_mm512_loadu_ps(m.inject + (size_t)k * HCD + s * D + d), xv, ia[k]);
+                }
+            }
+            for (int d = 0; d < D; d += 16) _mm512_storeu_ps(o + d, _mm512_mul_ps(_mm512_loadu_ps(o + d), _mm512_set1_ps(1.0f / HC)));
+            if (inj)
+                for (int k = 0; k < HC; k++) inj[t * HC + k] = _mm512_reduce_add_ps(ia[k]) / HC;
+        }, T > 1);
+    } else if (g16) mix(g16);
     else mix(static_cast<const float*>(gate));
     sp.lap("hc_mix");
 }
@@ -607,8 +669,10 @@ void hc_combine(float* res, const float* out, const float* inj, int T) {
 
 /// \brief layer PLE_LAYER's n-gram block: adds the gated table rows and their dilated conv to every stream
 void ple_block(const layer_weights& L, const ple_table& tab, state& s, const int* ids, int T, float* res) {
+    sub_prof& sp = sub(T);
+    sp.start();
     const int P0 = (int)s.tokens.size();
-    std::vector<float> emb((size_t)T * PLE_DIM), key((size_t)T * HCD), value((size_t)T * D);
+    std::vector<float> emb((size_t)T * PLE_DIM), key((size_t)T * HCD), value((size_t)T * D), nrm((size_t)T * HCD);
     par_for(T, [&](int t) {
         auto tok_at = [&](int p) { return p < 0 ? -1 : p < P0 ? s.tokens[p] : ids[p - P0]; };
         const int P = P0 + t;
@@ -617,40 +681,54 @@ void ple_block(const layer_weights& L, const ple_table& tab, state& s, const int
         tab.hash(ids[t], prev, rows);
         tab.gather(rows, emb.data() + (size_t)t * PLE_DIM);
     }, T > 1);
+    sp.lap("ple_gather");
     dense_mm(key.data(), L.ple_key, HCD, PLE_DIM, emb.data(), T);
     dense_mm(value.data(), L.ple_value, D, PLE_DIM, emb.data(), T);
+    sp.lap("ple_mm");
 
-    std::vector<float> gated(HCD), n(HCD), q(D);
+    // every token's gated value (over its key, in place) and its normed copy, the conv's input
     const float inv_sqrt_d = 1.0f / std::sqrt((float)D);
-    for (int t = 0; t < T; t++) {
-        const int P = P0 + t;
+    par_for(T, [&](int t) {
+        float q[D];
         float* kt = key.data() + (size_t)t * HCD;
-        float* rt = res + (size_t)t * HCD;
+        const float* rt = res + (size_t)t * HCD;
         const float* vt = value.data() + (size_t)t * D;
+        float* nt = nrm.data() + (size_t)t * HCD;
         for (int st = 0; st < HC; st++) {
             rms_norm(kt + st * D, kt + st * D, L.ple_norm_key + st * D, D);
-            rms_norm(q.data(), rt + st * D, L.ple_norm_query + st * D, D);
-            const float sc = dot(kt + st * D, q.data(), D) * inv_sqrt_d;
+            rms_norm(q, rt + st * D, L.ple_norm_query + st * D, D);
+            const float sc = dot(kt + st * D, q, D) * inv_sqrt_d;
             const float mag = std::sqrt(std::max(std::fabs(sc), 1e-6f));
             const float g = sigmoid(sc > 0 ? mag : sc < 0 ? -mag : 0.0f);
-            for (int d = 0; d < D; d++) gated[st * D + d] = vt[d] * g;
-            rms_norm(n.data() + st * D, gated.data() + st * D, L.ple_norm_conv + st * D, D);
+            for (int d = 0; d < D; d++) kt[st * D + d] = vt[d] * g;
+            rms_norm(nt + st * D, kt + st * D, L.ple_norm_conv + st * D, D);
         }
-        // out[c] = sum_k w[k][c] n[c] at P - (3 - k) 3; position P - 9 shares P's slot: read it before writing
+    }, T > 1);
+    // out[c] = sum_k w[k][c] n[c] at P - (3 - k) 3: this pass's positions from nrm, earlier ones from the history
+    par_for(T, [&](int t) {
+        const int P = P0 + t;
         const float* h[PLE_CONV - 1];
         for (int k = 0; k < PLE_CONV - 1; k++) {
             const int pp = P - (PLE_CONV - 1 - k) * PLE_NGRAM;
-            h[k] = pp >= 0 ? s.ple_hist.data() + (size_t)(pp % PLE_HIST) * HCD : nullptr;
+            h[k] = pp >= P0 ? nrm.data() + (size_t)(pp - P0) * HCD
+                 : pp >= 0  ? s.ple_hist.data() + (size_t)(pp % PLE_HIST) * HCD
+                            : nullptr;
         }
         const float* w = L.ple_conv;
+        const float* n = nrm.data() + (size_t)t * HCD;
+        const float* gated = key.data() + (size_t)t * HCD;
+        float* rt = res + (size_t)t * HCD;
         for (int c = 0; c < HCD; c++) {
             float acc = w[(size_t)(PLE_CONV - 1) * HCD + c] * n[c];
             for (int k = 0; k < PLE_CONV - 1; k++)
                 if (h[k]) acc += w[(size_t)k * HCD + c] * h[k][c];
             rt[c] += gated[c] + silu(acc);
         }
-        std::memcpy(s.ple_hist.data() + (size_t)(P % PLE_HIST) * HCD, n.data(), HCD * sizeof(float));
-    }
+    }, T > 1);
+    // the history: the normed rows of the last PLE_HIST positions (read above, so written after)
+    for (int t = std::max(0, T - PLE_HIST); t < T; t++)
+        std::memcpy(s.ple_hist.data() + (size_t)((P0 + t) % PLE_HIST) * HCD, nrm.data() + (size_t)t * HCD, HCD * sizeof(float));
+    sp.lap("ple_mix");
 }
 
 // dense attention of a prefill pass in blocks: AB_Q tokens x the AB_G query heads of one kv head (AB_R rows, token
