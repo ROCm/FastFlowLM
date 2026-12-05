@@ -584,8 +584,20 @@ void HttpSession::start_client_disconnect_monitor(std::shared_ptr<CancellationTo
             }
 
             if (!ec) {
+                // Never block on the strand: a readiness can be stale (the header read already took
+                // those bytes), and a blocking peek would hold this request's reply and deadline
+                // until the peer sends or closes. Wait for the next readiness instead. The peek
+                // stays outside the reactor: a reactor receive that sees EOF stops the next header
+                // read from trying the socket first, so the connection would wait for its deadline.
+                if (!self->socket_.non_blocking()) self->socket_.non_blocking(true, ec);
                 char byte;
-                const auto bytes = self->socket_.receive(net::buffer(&byte, 1), tcp::socket::message_peek, ec);
+                std::size_t bytes = 0;
+                if (!ec) bytes = self->socket_.receive(net::buffer(&byte, 1), tcp::socket::message_peek, ec);
+                if (ec == net::error::would_block || ec == net::error::try_again) {
+                    self->start_client_disconnect_monitor(token);
+                    return;
+                }
+                // Bytes waiting (a pipelined request) mean the peer is still there; none means EOF.
                 if (!ec && bytes == 0) ec = net::error::eof;
             }
             // An opted-in client may read its reply after FIN, then the connection closes.
