@@ -97,6 +97,7 @@ inline int par_threads() {
 ///   2: 1 + two streamed matmul dispatches queued on the device at once (dispatch_lane::submit_split)
 ///   3: 2 + design P and the attention in one xclbin, switched by register writes (vision_overlay.xclbin)
 ///   4: 3 + 48 query rows per core (384-row rounds) for views where that pads less than 512-row rounds
+///   5: 4 + host work kept off the device's critical path (BO syncs on helper threads, leaner host passes), same bits
 inline int vision_v2() {
     static const int v = [] {
         const char* e = std::getenv("FLM_MINICPM_V_VISION_V2");

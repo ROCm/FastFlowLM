@@ -45,6 +45,7 @@
 #include "image/npu/vision_attn_sequence.hpp"
 #include "image/npu/vision_bfp16.hpp"
 #include "image/npu/vision_bo.hpp"
+#include "image/npu/vision_lane.hpp"
 #include "image/npu/vision_overlay_ctl.hpp"
 #include "image/vision_ops.hpp"
 #include "image/vision_par.hpp"
@@ -175,6 +176,8 @@ public:
     /// direct_put fills are rewritten on every block; the padding rows are never written, so they stay zero).
     void direct_begin(const std::vector<int>& lengths) override {
         if (!direct_ok(lengths)) throw std::runtime_error("npu_vision_attn_op::direct_begin: views not direct");
+        _bg_drain(bg_put_, false);
+        _bg_drain(bg_out_, false);
         const int L = lengths[0], n = (int)lengths.size(), L_pad = _pad(L);
         _ensure_bos(L_pad * n);
         if (L != dir_L_ || n != dir_n_ || bo_rows_ != dir_bo_rows_) {
@@ -186,6 +189,12 @@ public:
                 std::memset(q_.data() + off, 0, tail * sizeof(bf16));
                 std::memset(k_.data() + off, 0, tail * sizeof(bf16));
                 std::memset(v_.data() + off, 0, tail * sizeof(bf16));
+                // level 5 flushes only the rows direct_put writes, so the zeroed tails are flushed here, once
+                if (bg_level()) {
+                    sync_to_device_range(q_, off, tail);
+                    sync_to_device_range(k_, off, tail);
+                    sync_to_device_range(v_, off, tail);
+                }
             }
             dir_L_ = L; dir_n_ = n; dir_bo_rows_ = bo_rows_;
         }
@@ -195,6 +204,23 @@ public:
     /// q / k / v buffers, flushed as _fill16's copy does.
     void direct_put(int row0, int rows, const uint16_t* qkv, size_t ld) override {
         const int L = dir_L_, L_pad = _pad(dir_L_);
+        if (bg_level()) {
+            uint16_t* const dst[3] = {reinterpret_cast<uint16_t*>(q_.data()), reinterpret_cast<uint16_t*>(k_.data()),
+                                      reinterpret_cast<uint16_t*>(v_.data())};
+            split_flush_qkv_rows(dst, D_, L, L_pad, row0, rows, qkv, ld);
+            for (int r = 0; r < rows;) {
+                const int g = row0 + r, t = g % L, cnt = std::min(rows - r, L - t);
+                const size_t off = ((size_t)(g / L) * L_pad + (size_t)t) * D_, len = (size_t)cnt * D_;
+                bg_put_.push_back(bg_.submit([this, off, len] {
+                    mcv_q80::vision::bg_sync_scope sc;
+                    sync_to_device_range(q_, off, len);
+                    sync_to_device_range(k_, off, len);
+                    sync_to_device_range(v_, off, len);
+                }));
+                r += cnt;
+            }
+            return;
+        }
         int r = 0;
         while (r < rows) {
             const int g = row0 + r, s = g / L, t = g % L, cnt = std::min(rows - r, L - t);
@@ -212,6 +238,24 @@ public:
             throw std::runtime_error("npu_vision_attn_op::direct_run: views differ from direct_begin's");
         const int L = dir_L_, n = dir_n_;
         const size_t used = (size_t)n * (size_t)_pad(L) * D_;
+        if (bg_level()) {
+            {
+                VPROF(attn_host_us);
+                _bg_drain(bg_out_, true);
+                _bg_drain(bg_put_, true);
+            }
+            _run_groups(lengths, [&](int Lg, int ng) { _launch16(Lg, ng, q_, k_, v_, o_); });
+            // one invalidate per view, in row order, so the first proj chunk waits only for its own views
+            const size_t L_pad = (size_t)_pad(L);
+            for (int s = 0; s < n; s++) {
+                const size_t off = (size_t)s * L_pad * D_, len = (size_t)L * D_;
+                bg_out_.push_back(bg_.submit([this, off, len] {
+                    mcv_q80::vision::bg_sync_scope sc;
+                    sync_from_device_range(o_, off, len);
+                }));
+            }
+            return;
+        }
         {
             VPROF(attn_host_us);
             sync_to_device_n(q_, used);
@@ -221,6 +265,14 @@ public:
         _run_groups(lengths, [&](int Lg, int ng) { _launch16(Lg, ng, q_, k_, v_, o_); });
         VPROF(attn_host_us);
         sync_from_device_n(o_, used);
+    }
+
+    void direct_out_wait(int r0, int rows) override {
+        if (!bg_level() || bg_out_.empty() || dir_L_ <= 0) return;
+        VPROF(attn_host_us);
+        const int s0 = r0 / dir_L_, s1 = std::min((int)bg_out_.size() - 1, (r0 + rows - 1) / dir_L_);
+        for (int s = s0; s <= s1; s++)
+            if (bg_out_[(size_t)s].valid()) bg_out_[(size_t)s].get();
     }
 
     const uint16_t* direct_out(int& L, int& L_pad) const override {
@@ -257,7 +309,10 @@ public:
             if (ov_) {
                 // a call enters the attention setup on its first group and leaves it after its last
                 const int from = i == 0 ? mcv_q80_overlay::OP_MM : _ov_op(lengths[i - 1]);
-                _ov_app(s, from, j == lengths.size(), _pad(L), L, n, nullptr).update_ctrl_seq();
+                bool made = true;
+                npu_app& app = _ov_app(s, from, j == lengths.size(), _pad(L), L, n, nullptr, &made);
+                // level 5: a cached sequence already has its ELF; rebuilding it is ~ms per group per shot
+                if (made || !bg_level()) app.update_ctrl_seq();
                 i = j;
                 continue;
             }
@@ -586,11 +641,12 @@ private:
     /// from = the setup the array is in before the run (mm when the call enters the attention, else the previous
     /// group's attention op): switch to the op first if it differs. leave = switch op -> mm after the attention's last
     /// output. In between the dispatcher words and the go lock.
-    npu_app& _ov_app(slot& s, int from, bool leave, int L_pad, int L, int n, const int* head_perm) {
+    npu_app& _ov_app(slot& s, int from, bool leave, int L_pad, int L, int n, const int* head_perm, bool* made = nullptr) {
         const int op = _ov_op(L);
         const int i = (from == mcv_q80_overlay::OP_MM ? 0 : from == mcv_q80_overlay::OP_ATTN ? 2 : 4) | (leave ? 1 : 0);
         const bool same = head_perm == nullptr ? s.ov_perm[i].empty()
                                                : (s.ov_perm[i].size() == (size_t)heads_ && std::equal(s.ov_perm[i].begin(), s.ov_perm[i].end(), head_perm));
+        if (made) *made = !(s.ov_have[i] && same);
         if (s.ov_have[i] && same) return s.ov_app[i];
         if (!s.ov_made[i]) { s.ov_app[i] = mgr_->create_app(); s.ov_made[i] = true; }
         gen_vision_attn_seq(s.ov_app[i].seq(), L_pad, L, dh_, heads_, rtp_, head_perm, n, _lq(L));
@@ -730,6 +786,20 @@ private:
         if (tail) std::memset(d + (size_t)L * D_, 0, tail * sizeof(bf16));
     }
 
+    /// FLM_MINICPM_V_VISION_V2 >= 5: the direct path's BO syncs run on bg_ (direct_put, direct_run, direct_out_wait)
+    static bool bg_level() { return mcv_q80::vision::vision_v2() >= 5; }
+
+    /// Wait for every queued sync; `rethrow`: the first failure is thrown after all are waited, else dropped.
+    static void _bg_drain(std::vector<std::future<void>>& fs, bool rethrow) {
+        std::exception_ptr err;
+        for (std::future<void>& f : fs) {
+            if (!f.valid()) continue;
+            try { f.get(); } catch (...) { if (!err) err = std::current_exception(); }
+        }
+        fs.clear();
+        if (err && rethrow) std::rethrow_exception(err);
+    }
+
     /// Grow-only. A reallocation does not touch any slot's sequence: the
     /// descriptors are offsets and the BOs are bound per run.
     void _ensure_bos(int L_pad) {
@@ -795,6 +865,8 @@ private:
     bool                                armed_   = false;   //!< the array is in vision_attn's configuration inside the home context
     slot*                               last_slot_ = nullptr;
 #endif
+    std::vector<std::future<void>>      bg_put_, bg_out_;   //!< level 5: queued q/k/v flushes, per-view o invalidates
+    dispatch_lane                       bg_;                //!< level 5: the sync thread; last, so it is joined before the BOs go
 };
 
 } // namespace mcv_q80_npu

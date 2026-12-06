@@ -473,7 +473,8 @@ public:
             throw std::runtime_error("npu_vision_mm_op::stream_submit(" + tag_ + "): rows " +
                                      std::to_string(rows) + " exceed the reserved chunk of " +
                                      std::to_string(stream_M_pad_));
-        _stream_flush_x(slot, rows);
+        if (mcv_q80::vision::vision_v2() >= 5) _stream_zero_tail(slot, rows);
+        else                                   _stream_flush_x(slot, rows);
         if (mcv_q80::vision::vision_v2() >= 2)
             return arena_->lane()->submit_split([this, slot, rows] { return _stream_issue(slot, rows); });
         return arena_->lane()->submit([this, slot, rows] { _stream_job(slot, rows); });
@@ -673,8 +674,19 @@ private:
         sync_to_device_n(ar->sx(slot), _x_words(M_pad));
     }
 
-    /// After the chunk's future is ready, on the calling thread: invalidate the y rows before a store reads them.
+    /// FLM_MINICPM_V_VISION_V2 >= 5: the calling thread only zeroes the padding rows; the lane thread flushes x right
+    /// before the dispatch starts (_stream_issue) and the waiter thread invalidates y right after it ends.
+    void _stream_zero_tail(int slot, int rows) {
+        if (packed_) return;
+        const size_t Kd   = (size_t)K_dev_;
+        const size_t tail = ((size_t)stream_M_pad_ - (size_t)rows) * Kd;
+        if (tail) std::memset(_sarena()->sx(slot).data() + (size_t)rows * Kd, 0, tail * sizeof(bf16));
+    }
+
+    /// After the chunk's future is ready, on the calling thread: invalidate the y rows before a store reads them
+    /// (FLM_MINICPM_V_VISION_V2 >= 5: already done by the waiter thread).
     void _stream_sync_y(int slot, int rows) {
+        if (mcv_q80::vision::vision_v2() >= 5) return;
         VPROF(mm_sync_us);
         sync_from_device_n(_sarena()->sy(slot), (size_t)rows * (size_t)N_);
     }
@@ -704,6 +716,11 @@ private:
         vision_mm_arena* ar = t.arena;
         const uint32_t M_pad = stream_M_pad_;
         _ensure_seq(t, M_pad, true);
+        const bool bg = mcv_q80::vision::vision_v2() >= 5;
+        if (bg) {
+            mcv_q80::vision::bg_sync_scope sc;
+            sync_to_device_n(ar->sx(slot), _x_words(M_pad));
+        }
         _ov_before(ar);
         VPROF_COUNT(mm_calls);
         auto run = std::make_shared<decltype(t.app.create_run(ar->sy(slot), ar->sx(slot), w_bo_))>(
@@ -711,7 +728,7 @@ private:
         const bool timed = mcv_q80::vision::prof_enabled() || mcv_q80::vision::prof::trace_path();
         const long long t_issue = timed ? mcv_q80::vision::prof::now_ns() : 0;
         run->start();
-        return [this, run, rows, M_pad, &t, timed, t_issue, slot] {
+        return [this, run, rows, M_pad, &t, timed, t_issue, slot, bg] {
             ert_cmd_state st = run->wait();
             vision_mm_arena* ar = t.arena;
             if (st != ERT_CMD_STATE_COMPLETED && ar->on_ov())
@@ -723,6 +740,10 @@ private:
                 last_done = t1;
                 if (mcv_q80::vision::prof_enabled()) mcv_q80::vision::prof::mm_dev_us += (double)(t1 - t0) / 1000.0;
                 if (mcv_q80::vision::prof::trace_path()) mcv_q80::vision::prof::add_span("mm_dev_us", t0, t1);
+            }
+            if (bg && st == ERT_CMD_STATE_COMPLETED) {
+                mcv_q80::vision::bg_sync_scope sc;
+                sync_from_device_n(ar->sy(slot), (size_t)rows * (size_t)N_);
             }
             if (st != ERT_CMD_STATE_COMPLETED) {
                 t.have = false;

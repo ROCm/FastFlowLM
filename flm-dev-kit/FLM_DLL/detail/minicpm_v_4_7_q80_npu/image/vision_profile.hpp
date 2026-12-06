@@ -36,6 +36,7 @@
 
 #include "utils/utils.hpp"
 #include "minicpm_v_q80_profile.hpp"
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -77,6 +78,8 @@ struct prof {
     static inline double attn_host_us= 0; ///< its own marshalling
 
     static inline double wait_us     = 0; ///< streamed path: host blocked on the device
+    /// FLM_MINICPM_V_VISION_V2 >= 5: BO syncs run on the lane / waiter / sync threads (several at once, so atomic, ns)
+    static inline std::atomic<long long> bg_sync_ns{0};
 
     static inline long   mm_calls    = 0;
     static inline long   attn_calls  = 0;
@@ -113,6 +116,7 @@ struct prof {
         norm_us = split_us = wattn_us = gather_us = resid_us = pos_us = 0;
         mm_x_us = mm_sync_us = mm_y_us = fused_us = y_gelu_us = y_qkv_us = 0;
         mm_dev_us = attn_dev_us = attn_host_us = wait_us = 0;
+        bg_sync_ns = 0;
         mm_calls = attn_calls = 0;
         std::lock_guard<std::mutex> g(trace_mu);
         trace.clear();
@@ -131,7 +135,8 @@ struct prof {
                                " host_y=" + ms(mm_y_us) + " host_norm=" + ms(norm_us) + " host_split=" + ms(split_us) +
                                " host_wattn=" + ms(wattn_us) + " host_gather=" + ms(gather_us) + " host_resid=" + ms(resid_us) +
                                " host_pos=" + ms(pos_us) + " host_attn_glue=" + ms(attn_host_us) + " wait=" + ms(wait_us) +
-                               " host_fused=" + ms(fused_us) + " host_y_gelu=" + ms(y_gelu_us) + " host_y_qkv=" + ms(y_qkv_us));
+                               " host_fused=" + ms(fused_us) + " host_y_gelu=" + ms(y_gelu_us) + " host_y_qkv=" + ms(y_qkv_us) +
+                               " bg_sync=" + ms((double)bg_sync_ns.load() / 1000.0));
         }
 #ifdef MINICPM_V_VISION_PROFILE
         const double dev  = mm_dev_us + attn_dev_us;
@@ -190,6 +195,18 @@ struct trace_scope {
     long long   t0;
     explicit trace_scope(const char* t) : tag(t), t0(prof::trace_path() ? prof::now_ns() : 0) {}
     ~trace_scope() { if (prof::trace_path()) prof::add_span(tag, t0, prof::now_ns()); }
+};
+/// FLM_MINICPM_V_VISION_V2 >= 5: a BO sync on a helper thread, charged to prof::bg_sync_ns and traced as "bg_sync".
+struct bg_sync_scope {
+    long long t0;
+    bool      on;
+    bg_sync_scope() : t0(0), on(prof_enabled() || prof::trace_path()) { if (on) t0 = prof::now_ns(); }
+    ~bg_sync_scope() {
+        if (!on) return;
+        const long long t1 = prof::now_ns();
+        if (prof_enabled()) prof::bg_sync_ns += t1 - t0;
+        prof::add_span("bg_sync", t0, t1);
+    }
 };
 #define VTRACE(tag) mcv_q80::vision::trace_scope VPROF_CAT(__vtrace_, __LINE__)(tag)
 #define VPROF_CAT2(a, b) a##b

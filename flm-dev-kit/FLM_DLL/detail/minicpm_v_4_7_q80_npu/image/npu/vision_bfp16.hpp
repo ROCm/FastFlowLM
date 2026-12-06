@@ -412,6 +412,33 @@ inline void copy_flush_bf16_rows(uint16_t* dst, size_t ld_dst, const uint16_t* s
     }
 }
 
+/// FLM_MINICPM_V_VISION_V2 >= 5: rows [row0, row0 + rows) of a fused [rows][ld] qkv output (q at column 0, k at D,
+/// v at 2D) into three [views][L_pad][D] buffers, view = row / L, denormals flushed: the three `copy_flush_bf16_rows`
+/// calls per view segment of `direct_put` in one threaded pass, same bytes.
+inline void split_flush_qkv_rows(uint16_t* const dst[3], size_t D, int L, int L_pad, int row0, int rows,
+                                 const uint16_t* src, size_t ld) {
+#pragma omp parallel for schedule(static) num_threads(mcv_q80::vision::par_threads())
+    for (int r = 0; r < rows; r++) {
+        const int g = row0 + r;
+        const size_t off = ((size_t)(g / L) * (size_t)L_pad + (size_t)(g % L)) * D;
+        for (int part = 0; part < 3; part++) {
+            uint16_t*       d = dst[part] + off;
+            const uint16_t* s = src + (size_t)r * ld + (size_t)part * D;
+            size_t i = 0;
+#ifdef MINICPM_V_CPU_SIMD
+            const __m512i expm = _mm512_set1_epi32(0x7F80), sgnm = _mm512_set1_epi32(0x8000);
+            for (; i + 16 <= D; i += 16) {
+                __m512i b = _mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(s + i)));
+                const __mmask16 flush = _mm512_testn_epi32_mask(b, expm);
+                b = _mm512_mask_and_epi32(b, flush, b, sgnm);
+                _mm256_storeu_si256((__m256i*)(d + i), _mm512_cvtepi32_epi16(b));
+            }
+#endif
+            for (; i < D; i++) d[i] = bf16_flush_denormal(s[i]);
+        }
+    }
+}
+
 /// `acc[i] += (float)y[i]` for a [rows][n] block (both contiguous): the widen of
 /// a dispatch's output and the residual add in one pass. Same two roundings as
 /// the widen followed by `add_inplace` -- the widen is exact.

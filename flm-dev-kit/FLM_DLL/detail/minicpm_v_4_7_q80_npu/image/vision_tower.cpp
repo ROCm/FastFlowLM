@@ -116,6 +116,7 @@ void vision_tower::_prepare(const std::vector<view_grid>& views, int L) {
     // ops are independent (one app each) and the per-op cost is CPU-side ELF
     // assembly plus a module/kernel build, so this is a plain parallel loop.
     // Cheap when nothing changed: prepare() is a compare per op.
+    VTRACE("h_prepare");
     struct job { vision::mm_op* op; int M; };
     std::vector<job> jobs;
     const int Lq = desc_.use_vit_merger() ? L / 4 : L;
@@ -441,6 +442,7 @@ void vision_tower::_tail_steps(int block, std::vector<stream_step>& out) {
         if (direct_) {
             int L = 0, L_pad = 0;
             const uint16_t* o = attn_->direct_out(L, L_pad);
+            attn_->direct_out_wait(r0, n);
             op.proj->stream_load_bf16_seg(slot, o, r0, n, L, L_pad);
             return;
         }

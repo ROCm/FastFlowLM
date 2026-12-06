@@ -274,6 +274,8 @@ public:
     virtual void direct_run(const std::vector<int>& lengths) { (void)lengths; }
     /// the output buffer of the last direct_run, its view length and padded view length
     virtual const uint16_t* direct_out(int& L, int& L_pad) const { L = L_pad = 0; return nullptr; }
+    /// FLM_MINICPM_V_VISION_V2 >= 5: block until output rows [r0, r0 + rows) of the last direct_run are readable
+    virtual void direct_out_wait(int r0, int rows) { (void)r0; (void)rows; }
 
     virtual const char* backend() const = 0;
 
