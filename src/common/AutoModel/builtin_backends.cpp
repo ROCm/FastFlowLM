@@ -95,6 +95,8 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<qwen3_6_moe_npu>(registry, "qwen3.6-moe-pruned", "qwen3_6_pruned_npu3_aie_next");
     // the same class with the MXINT8 ops, on the qwen3.6-moe dev04 weights (same folder)
     RegisterFlm<qwen3_6_moe_npu>(registry, "qwen3.6-moe-mxint8", "qwen3_6_moe_mxint8_npu_aie_next");
+    // the same class with the Q8_1 ops, on the qwen3.6-moe dev04 weights (same folder)
+    RegisterFlm<qwen3_6_moe_npu>(registry, "qwen3.6-moe-q8_1", "qwen3_6_moe_q8_1_npu_aie_next");
     RegisterFlm<qwen3_8mtp_npu>(registry, "qwen3.8-mtp");
     RegisterFlm<qwen3_8mtp_npu>(registry, "qwen3.8-dflash2");   // the same engine; the draft package turns the DFlash2 drafter on
     RegisterFlm<qwen3_asr_npu>(registry, "r2t2");
