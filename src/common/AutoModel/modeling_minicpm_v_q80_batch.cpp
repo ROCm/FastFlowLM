@@ -20,15 +20,16 @@ uint64_t ns_between(clock_type::time_point a, clock_type::time_point b) {
     return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count();
 }
 
-// The engine library's batch table, or null: today's engine is then driven as one slot.
-// S5b: when the engine library exports minicpm_v_4_7_q80_batch_api(void*), return it here for the real engine.
+// The engine library's batch table, or null: today's engine is then driven as one slot. The real engine has a table only when
+// FLM_MINICPM_V_BATCH >= 2 at load and its layer_batch.xclbin is installed.
 std::pair<const flm_batch_api*, void*> find_batch_api(causal_lm* engine) {
 #if defined(FLM_MINICPM_V_FAKE_ENGINE)
     if (auto* fake = dynamic_cast<minicpm_v_q80_fake_engine*>(engine)) {
         return { fake->batch_api(), static_cast<void*>(fake) };
     }
 #endif
-    return { nullptr, static_cast<void*>(engine) };
+    void* handle = static_cast<void*>(engine);
+    return { minicpm_v_4_7_q80_batch_api(handle), handle };
 }
 
 }  // namespace

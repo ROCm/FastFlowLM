@@ -25,6 +25,7 @@
 #include "utils/utils.hpp"
 #include "causal_lm.hpp"
 #include "flm_state_api.h"
+#include "flm_batch_api.h"
 #if USEAVX2
 #include <immintrin.h>  // For AVX intrinsics
 #endif
@@ -181,3 +182,6 @@ private:
 
 /// \brief the saved-state table of this engine (flm_state_api.h); nullptr if `engine` is not a minicpm_v_4_7_q80_npu
 extern "C" const flm_state_api* minicpm_v_4_7_q80_state_api(void* engine);
+
+/// \brief the batch table of this engine (flm_batch_api.h); nullptr if `engine` is not a minicpm_v_4_7_q80_npu or holds one context only
+extern "C" const flm_batch_api* minicpm_v_4_7_q80_batch_api(void* engine);
