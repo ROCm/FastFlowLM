@@ -75,9 +75,9 @@ private:
     };
     bool _can_stream() const;
     int  _chunk_rows(int rows) const;
-    void _stream_prepare(int rows, vision::mm_op* const* ops, int n_ops);
+    void _stream_prepare(int rows, vision::mm_op* const* ops, int n_ops, bool block);
     void _run_stream(const std::vector<stream_step>& steps, int rows,
-                     const std::function<void(int)>& done = {});
+                     const std::function<void(int)>& done = {}, bool block = false);
     std::function<void(int)> _attn_stager(const std::vector<view_grid>& views);
     std::function<void(int)> _per_view(const std::vector<view_grid>& views,
                                        std::function<void(const view_grid&, size_t)> fn);

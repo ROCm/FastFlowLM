@@ -129,7 +129,7 @@ void vision_tower::_prepare(const std::vector<view_grid>& views, int L) {
         vision::mm_op* ops[4] = {block_ops_[i].qkv.get(), block_ops_[i].proj.get(),
                                  block_ops_[i].fc1.get(), block_ops_[i].fc2.get()};
         if (streamed_) {
-            _stream_prepare(rows, ops, 4);
+            _stream_prepare(rows, ops, 4, true);
             for (vision::mm_op* o : ops) jobs.push_back({o, _chunk_rows(rows)});
         } else {
             for (vision::mm_op* o : ops) jobs.push_back({o, rows});
@@ -139,8 +139,9 @@ void vision_tower::_prepare(const std::vector<view_grid>& views, int L) {
         if (streamed_) {
             vision::mm_op* full_ops[2] = {vm_ops_.qkv.get(), vm_ops_.proj.get()};
             vision::mm_op* mlp_ops[2]  = {vm_ops_.fc1.get(), vm_ops_.fc2.get()};
-            _stream_prepare(L, full_ops, 2);
-            _stream_prepare(Lq, mlp_ops, 2);
+            _stream_prepare(L, full_ops, 1, true);       // the vit_merger's qkv rides the merge block's stretch
+            _stream_prepare(L, full_ops + 1, 1, false);
+            _stream_prepare(Lq, mlp_ops, 2, false);
             for (vision::mm_op* o : full_ops) jobs.push_back({o, _chunk_rows(L)});
             for (vision::mm_op* o : mlp_ops) jobs.push_back({o, _chunk_rows(Lq)});
         } else {
@@ -271,6 +272,11 @@ using vision::vision_v2;
 /// the host works on a finished one, few enough that the staging stays small.
 constexpr int kStreamSlots = 3;
 
+/// FLM_MINICPM_V_VISION_V2 >= 6: four in the blocks' stretches (the vit_merger's own stretches keep three)
+int stream_slots(bool block) {
+    return block && vision_v2() >= 6 ? 4 : kStreamSlots;
+}
+
 int stream_chunk_env() {
     static const int v = [] {
         if (const char* e = std::getenv("FLM_MINICPM_V_VISION_CHUNK")) return std::max(0, std::atoi(e));
@@ -323,20 +329,20 @@ int vision_tower::_chunk_rows(int rows) const {
     return (per + q - 1) / q * q;
 }
 
-void vision_tower::_stream_prepare(int rows, vision::mm_op* const* ops, int n_ops) {
+void vision_tower::_stream_prepare(int rows, vision::mm_op* const* ops, int n_ops, bool block) {
     const int chunk = _chunk_rows(rows);
     const int nch   = (rows + chunk - 1) / chunk;
-    const int slots = std::min(kStreamSlots, nch);
+    const int slots = std::min(stream_slots(block), nch);
     for (int i = 0; i < n_ops; i++) ops[i]->stream_reserve(chunk, slots);
 }
 
 void vision_tower::_run_stream(const std::vector<stream_step>& steps, int rows,
-                               const std::function<void(int)>& done) {
+                               const std::function<void(int)>& done, bool block) {
     VTRACE("h_stream");
     const int S     = (int)steps.size();
     const int chunk = _chunk_rows(rows);
     const int nch   = (rows + chunk - 1) / chunk;
-    const int fly   = std::min(kStreamSlots, nch);
+    const int fly   = std::min(stream_slots(block), nch);
 
     struct chunk_state {
         int r0 = 0, n = 0, step = 0, slot = 0;
@@ -617,7 +623,7 @@ void vision_tower::_encode_blocks_streamed(std::vector<view_grid>& views, int& L
           vision::add_inplace(x_.data() + (size_t)r0 * D, h_.data() + (size_t)r0 * D, (size_t)n * D); }
         inner(slot, r0, n);
     };
-    _run_stream({head0}, L, _attn_stager(views));
+    _run_stream({head0}, L, _attn_stager(views), true);
     for (int i = 0; i < (int)desc_.depth; i++) {
         std::vector<int> lengths;
         for (const view_grid& v : views) lengths.push_back(v.h * v.w);
@@ -637,7 +643,7 @@ void vision_tower::_encode_blocks_streamed(std::vector<view_grid>& views, int& L
         else if (!last) steps.push_back(_head_step(i + 1));
         if (!merge && !last && vision_v2() >= 1) _fuse_fc2_head(i, steps);
         _run_stream(steps, L, merge ? _vm_wattn_hook(views)
-                              : !last ? _attn_stager(views) : std::function<void(int)>());
+                              : !last ? _attn_stager(views) : std::function<void(int)>(), true);
 
         if (merge) {
             _vit_merger_streamed(views, L, last ? -1 : i + 1);
