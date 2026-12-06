@@ -314,7 +314,7 @@ On `/v1/chat/completions`, `reasoning_effort` accepts the seven OpenAI levels (`
 | `no_think` | **HTTP 400** | **HTTP 400** | `no_think` | **HTTP 400** |
 | anything else | **HTTP 400** | **HTTP 400** | **HTTP 400** | numeric string in `[0, 0.99]`, else **HTTP 400** |
 
-For the Qwen3.5 models, FLM also reads the switch from the shape Qwen's model card uses, so a client written for another Qwen server works unchanged:
+For the Qwen3 and Qwen3.5 models, FLM also reads the switch from the shape Qwen's model card uses, so a client written for another Qwen server works unchanged:
 
 ```python
 client.chat.completions.create(model="qwen3.5:9b", messages=msgs,
