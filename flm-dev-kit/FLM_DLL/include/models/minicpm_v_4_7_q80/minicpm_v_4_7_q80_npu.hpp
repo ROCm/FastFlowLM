@@ -27,6 +27,7 @@
 #include "utils/utils.hpp"
 #include "causal_lm.hpp"
 #include "utils/hybrid_state.hpp"
+#include "flm_batch_api.h"
 #if USEAVX2
 #include <immintrin.h>  // For AVX intrinsics
 #endif
@@ -121,6 +122,18 @@ public:
     int write_state(const hybrid_engine_state& state);
     int write_state_kv(const hybrid_engine_state& state);
 
+    // ---- several contexts (flm_batch_api.h) --------------------------------
+    // Only with FLM_MINICPM_V_BATCH >= 2 at load and layer_batch.xclbin in the model's xclbin folder; otherwise max_slots is 1 and
+    // minicpm_v_4_7_q80_batch_api() returns nullptr. Each call returns -1 on failure (batch_last_error() says why), never throws.
+    int batch_max_slots();
+    int batch_slot_capacity();
+    int batch_vocab_size();
+    int batch_select_slot(int slot);
+    int batch_decode_step(int n, const int* slots, const int* ids, const uint16_t** logits);
+    int batch_slot_length(int slot);
+    int batch_slot_clear(int slot);
+    const char* batch_last_error();
+
     // ----------------------------------------------------------------------
     // Vision preprocessing parameters.
     //
@@ -193,3 +206,6 @@ private:
 
 /// \brief the saved-state table of this engine (flm_state_api.h); nullptr if `engine` is not a minicpm_v_4_7_q80_npu
 extern "C" const flm_state_api* minicpm_v_4_7_q80_state_api(void* engine);
+
+/// \brief the batch table of this engine (flm_batch_api.h); nullptr if `engine` is not a minicpm_v_4_7_q80_npu or holds one context only
+extern "C" const flm_batch_api* minicpm_v_4_7_q80_batch_api(void* engine);

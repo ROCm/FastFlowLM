@@ -699,6 +699,7 @@ prefill projections, and the vision tower is unchanged.
 |---|---|---|
 | `attn_bfp16c.xclbin` | `xclbins-MiniCPM_V_BF16_gated_attention_prefill_chunked` | Peano |
 | `layer.xclbin` | `xclbins-MiniCPM_V_Q80_decoding_QWEN3_5_08B_Q80_SL` | Peano |
+| `layer_batch.xclbin` | `xclbins-MiniCPM_V_Q80_decoding_batch_QWEN3_5_08B_Q80_SL` | Peano |
 | `mm_bfp16.xclbin` | `xclbins-MiniCPM_V_BF16_bfp16_mm` | Peano |
 | `vision_attn.xclbin` | `xclbins-MiniCPM_V_BF16_vision_attn` | Peano |
 | `vision_attn_kv.xclbin` | `xclbins-MiniCPM_V_BF16_vision_attn_kv` | Peano |
@@ -706,6 +707,10 @@ prefill projections, and the vision tower is unchanged.
 | `vision_mm_b.xclbin` | `xclbins-MiniCPM_V_BF16_vision_mm` | Peano |
 | `vision_mm_p.xclbin` | `xclbins-MiniCPM_V_BF16_vision_mm_p` | Peano |
 | `vision_overlay.xclbin` | `xclbins-MiniCPM_V_Q80_vision_overlay` | Peano |
+
+`layer_batch.xclbin` (`FLM_Xclbin/MiniCPM_V_Q80/decoding_batch`, same RTP addresses as `layer.xclbin`) runs the lm_head for up
+to 8 sequences at once; the engine loads it instead of `layer.xclbin` only with `FLM_MINICPM_V_BATCH >= 2` (several requests
+decoded per step), for every decode then. One row gives the same bits as `layer.xclbin`.
 
 `vision_overlay.xclbin` (`FLM_Xclbin/MiniCPM_V_Q80/vision_overlay`) holds `vision_mm_p` and `vision_attn_kv` (64- and
 48-row q tiles) in one xclbin, switched by register writes; used only with `FLM_MINICPM_V_VISION_V2=3|4`. Its inputs

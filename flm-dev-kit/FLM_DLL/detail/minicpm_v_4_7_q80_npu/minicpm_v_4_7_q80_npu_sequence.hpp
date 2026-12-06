@@ -66,6 +66,10 @@ struct minicpm_v_4_7_q80_npu_sequence{
     /// carries state from one run to the next. Every layer run sends x in and receives the new x, and the attention run writes its context-length RTPs
     /// itself, so a firmware design reload between two runs (another process's command) cannot change the result. Implies lm_in_layer.
     bool stateless = false;
+    /// layer_batch.xclbin (FLM_Xclbin/MiniCPM_V_Q80/decoding_batch, QWEN3_5_08B_Q80_SL): every run also writes the rows it carries (word 1 of the
+    /// projection and rms mode RTPs) and the rms core's raw flag (word 2, always 0 here). Off for layer.xclbin, whose sequences stay as they were.
+    bool batch_rtp = false;
+    int run_rows = 1;
     // expert-MM RTP addresses; the CT kernel differs between even and odd rows.
     static constexpr uint32_t CT_rtp_address_even_row = 54784;
     static constexpr uint32_t act_rtp_address_even_row = 54848;
@@ -94,7 +98,7 @@ struct minicpm_v_4_7_q80_npu_sequence{
     static constexpr uint32_t mha_bfp16_window_size = 64320;
 
     void _gen_sequence(npu_sequence* seq, int L);
-    void _send_hidden_states(npu_sequence* seq);
+    void _send_hidden_states(npu_sequence* seq, int rows = 1);
     void _send_rms_weights(npu_sequence* seq);
     void _send_rope_rms_weights(npu_sequence* seq);
     void _receive_kv_cache(npu_sequence* seq, const int L);
@@ -110,7 +114,8 @@ struct minicpm_v_4_7_q80_npu_sequence{
     int mvm_set_ = 0;
     void _set_modes(npu_sequence* seq, int proj_mode, int rms_mode);
     /// @brief the lm_head as a run of the layer design: final RMS norm, then the Q8_0 head streamed through the projection cores (8 weight streams)
-    void gen_lm_head_in_layer_seq(npu_sequence* seq);
+    /// rows > 1 (layer_batch.xclbin only): x holds `rows` vectors one after another, and the logits come back as [round][row][512]
+    void gen_lm_head_in_layer_seq(npu_sequence* seq, int rows = 1);
 
     void _gen_linear_sequence(npu_sequence* seq, bool is_first = true);
     void _send_linear_conv_weights(npu_sequence* seq);

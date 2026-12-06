@@ -61,7 +61,27 @@ minicpm_v_4_7_q80_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_inst
 #if MINICPM_V_DECODE_ON_NPU
     this->sequence->lm_in_layer = true;
     this->sequence->stateless = true;
-    layer_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "layer.xclbin"));
+    {
+        // FLM_MINICPM_V_BATCH >= 2: several contexts (minicpm_v_q80_batch.hpp). Decode then runs on layer_batch.xclbin for every
+        // slot count, one context too; without it the engine stays today's (one context, layer.xclbin).
+        const int want = batch_requested_slots();
+        const std::string batch_xclbin = utils::path_join(config.exec_path, "xclbins", config.model_name, "layer_batch.xclbin");
+        if (want >= 2){
+            if (npu->is_preemption_enabled()){
+                header_print("FLM", "FLM_MINICPM_V_BATCH=" << want << ": not with preemption, one context");
+            }
+            else if (!std::filesystem::exists(batch_xclbin)){
+                header_print("FLM", "FLM_MINICPM_V_BATCH=" << want << ": no layer_batch.xclbin in the model's xclbin folder, one context");
+            }
+            else {
+                batch_slots = std::min(want, batch_rows_max);
+                this->sequence->batch_rtp = true;
+                header_print("FLM", "FLM_MINICPM_V_BATCH=" << want << ": " << batch_slots << " contexts on layer_batch.xclbin");
+            }
+        }
+        layer_app_manager = npu->register_xclbin(batch_slots > 1 ? batch_xclbin
+                                                                 : utils::path_join(config.exec_path, "xclbins", config.model_name, "layer.xclbin"));
+    }
 #ifdef FLM_MINICPM_FAULT_RELOAD
     if (std::getenv("FLM_MINICPM_FAULT_RELOAD")){
         auto dm = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "conv.xclbin"));
@@ -158,6 +178,10 @@ minicpm_v_4_7_q80_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_inst
 
     this->sequence->gen_layer_seq(this->linear_layer.seq(), 0, false, false);
     this->sequence->gen_layer_seq(this->first_linear_layer.seq(), 0, false, true);
+    if (batch_slots > 1){
+        this->batch_setup_apps();
+        this->batch_alloc_slots();
+    }
 #endif
 
     set_context_length(0, 0);
@@ -367,6 +391,7 @@ void minicpm_v_4_7_q80_npu::Impl::load_weights(Q4NX& q4nx){
     }
 #endif
     this->clear_context();
+    if (batch_slots > 1) this->batch_copy_rope_weights();
 }
 
 /// @brief the "did I forget a tensor" check (ADDING_A_NEW_MODEL.md S1.4), run after every load
@@ -588,6 +613,11 @@ void minicpm_v_4_7_q80_npu::Impl::fault_before_lm_head(){
 
 buffer<bf16> minicpm_v_4_7_q80_npu::Impl::forward(int ids){
 #if MINICPM_V_DECODE_ON_NPU
+    if (this->batch_members_stale){
+        // a batch step moved the selected slot on: its runlist was built for the length before
+        this->set_context_length(this->current_context_length, this->general_token_idx);
+        this->batch_members_stale = false;
+    }
 #if MINICPM_V_DECODE_PROFILE
     static double t_embed = 0, t_layers = 0, t_lmstart = 0, t_setctx = 0, t_lmwait = 0, t_sync = 0;
     static int n_tok = 0;
@@ -1308,6 +1338,10 @@ void minicpm_v_4_7_q80_npu::Impl::update_max_length(uint32_t MAX_L){
         header_print("FLM", "New length is shorter than the current length, no need to update!");
         return; // no need to update
 	}
+    if (batch_slots > 1){
+        this->batch_update_max_length(MAX_L);
+        return;
+    }
     this->MAX_L = MAX_L;
     size_t kv_cache_size = (size_t)MAX_L * (desc.DK + desc.DV);
     // sized from an attention layer: layer 0 is a linear layer, whose cache slot is a
@@ -1430,6 +1464,8 @@ int minicpm_v_4_7_q80_npu::write_state_kv(const hybrid_engine_state& state){
 extern "C" const flm_state_api* minicpm_v_4_7_q80_state_api(void* engine){
     return hybrid_state_api<minicpm_v_4_7_q80_npu>(engine);
 }
+
+#include "minicpm_v_q80_batch.hpp"
 
 minicpm_v_4_7_q80_npu::~minicpm_v_4_7_q80_npu(){
     delete this->_impl;

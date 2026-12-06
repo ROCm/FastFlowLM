@@ -250,6 +250,7 @@
       "kernels": {
         "attn_bfp16c.xclbin": "xclbins-MiniCPM_V_BF16_gated_attention_prefill_chunked",
         "layer.xclbin": "xclbins-MiniCPM_V_Q80_decoding_QWEN3_5_08B_Q80_SL",
+        "layer_batch.xclbin": "xclbins-MiniCPM_V_Q80_decoding_batch_QWEN3_5_08B_Q80_SL",
         "mm_bfp16.xclbin": "xclbins-MiniCPM_V_BF16_bfp16_mm",
         "vision_attn.xclbin": "xclbins-MiniCPM_V_BF16_vision_attn",
         "vision_attn_kv.xclbin": "xclbins-MiniCPM_V_BF16_vision_attn_kv",

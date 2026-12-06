@@ -173,4 +173,59 @@ struct minicpm_v_4_7_q80_npu::Impl{
     int write_state_kv(const hybrid_engine_state& state);
     size_t state_row_bytes();
     size_t state_fixed_bytes();
+
+    // ---- several contexts ("slots", flm_batch_api.h), only with FLM_MINICPM_V_BATCH >= 2 and layer_batch.xclbin ----
+    /// @brief what one context owns. The selected slot's lives in the members above (kv_caches, the attention layers' rope_rms_weights,
+    ///        the lengths, the checkpoint), so every causal_lm call works on it unchanged; the others are parked here.
+    struct batch_slot_t {
+        std::vector<buffer<bf16>> kv_caches;
+        std::vector<buffer<bf16>> rope_attn;   //!< indexed by layer; only the attention layers' entries hold a buffer
+        int current_context_length = 0;
+        int general_token_idx = 0;
+        int kv_hwm_rows = 0;
+        bool is_checkpoint_valid = false;
+        int checkpoint_context_length = 0;
+        int checkpoint_general_token_idx = 0;
+        std::vector<buffer<bf16>> cache_checkpoint;
+    };
+    /// @brief one decode runlist of the batch path and what it was built for (slot ids and their lengths)
+    struct batch_runlist_t {
+        flm_rt::runlist rl;
+        bool built = false;
+        std::vector<int> key;
+    };
+    static constexpr int batch_rows_max = 8;    //!< rows one lm_head run of layer_batch.xclbin takes
+    int batch_slots = 1;                        //!< contexts held; 1 = today's engine (no batch table)
+    int batch_selected = 0;
+    bool batch_parked = false;                  //!< inside batch_decode_step: every slot, the selected one too, is in batch_slot
+    bool batch_members_stale = false;           //!< a step moved the selected slot on: forward()'s runlist is rebuilt before it runs
+    std::vector<batch_slot_t> batch_slot;
+    std::vector<buffer<bf16>> batch_x;          //!< per slot: x of its layer runs
+    std::vector<std::unique_ptr<npu_app>> batch_attn_app;   //!< per slot: its attention layers (the sequence carries its length)
+    std::vector<std::unique_ptr<npu_app>> batch_lm_app;     //!< [r - 1]: the lm_head for r rows
+    std::vector<flm_rt::run> batch_lm_run;
+    buffer<bf16> batch_x_rows;                  //!< the lm_head's input, one row per slot of the step
+    buffer<bf16> batch_logits;                  //!< the lm_head's output, [round][row][512]
+    std::vector<bf16> batch_out;                //!< what decode_step hands out: one vocab_size row per slot of the step
+    batch_runlist_t batch_rl[2];
+    int batch_rl_next = 0;
+    minicpm_q80_wait::Waiter batch_wait_layers[batch_rows_max + 1], batch_wait_lm[batch_rows_max + 1];
+    std::string batch_error;
+
+    /// @brief FLM_MINICPM_V_BATCH asks for >= 2 slots and layer_batch.xclbin is there: then decode runs on it, for every slot count
+    static int batch_requested_slots();
+    void batch_setup_apps();                    //!< in the constructor, once layer_app_manager is layer_batch.xclbin's
+    void batch_alloc_slots();                   //!< in the constructor, after the members' buffers
+    void batch_copy_rope_weights();             //!< in load_weights: q/k norm weights into every parked slot's rope buffers
+    void batch_exchange(int slot);              //!< swap the members with batch_slot[slot]
+    void batch_park();
+    void batch_unpark();
+    int batch_select_slot(int slot);
+    int batch_slot_length(int slot);
+    int batch_slot_clear(int slot);
+    int batch_decode_step(int n, const int* slots, const int* ids, const uint16_t** logits);
+    void batch_update_max_length(uint32_t MAX_L);
+    void batch_build_runlist(batch_runlist_t& r, const std::vector<int>& slots);
+    void batch_write_rope(std::vector<buffer<bf16>>& rope, int idx);
+    void batch_recover();
 };
