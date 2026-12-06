@@ -84,6 +84,7 @@ private:
     std::function<void(int)> _vm_wattn_hook(const std::vector<view_grid>& views);
     stream_step _head_step(int block);
     void _tail_steps(int block, std::vector<stream_step>& out);
+    void _fuse_fc2_head(int block, std::vector<stream_step>& steps);
     stream_step _vm_qkv_step();
     void _vit_merger_streamed(std::vector<view_grid>& views, int L, int next);
     void _encode_blocks_streamed(std::vector<view_grid>& views, int& L);
@@ -117,6 +118,7 @@ private:
     std::vector<uint16_t> qkv16_;     ///< [L][3D] bf16, the streamed path's qkv
     std::vector<uint16_t> attn_o16_;  ///< [L][D] bf16, its attention output
     bool streamed_ = false;       ///< this encode takes the streamed path
+    bool direct_   = false;       ///< FLM_MINICPM_V_VISION_V2: qkv rows straight into the attention's buffers
 };
 
 }  // namespace mcv_q80

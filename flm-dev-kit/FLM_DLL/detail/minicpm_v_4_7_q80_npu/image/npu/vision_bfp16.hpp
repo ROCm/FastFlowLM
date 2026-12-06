@@ -61,6 +61,7 @@
 #pragma once
 
 #include "image/vision_common.hpp"
+#include "image/vision_glue.hpp"
 #include "image/vision_ops.hpp"
 #include "image/vision_par.hpp"
 #include "typedef.hpp"
@@ -70,6 +71,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 namespace mcv_q80_npu {
 
@@ -640,6 +642,54 @@ inline void pack_bfp16_from_bf16(uint8_t* dst, const uint16_t* src, int rows, in
     });
 }
 
+/// FLM_MINICPM_V_VISION_V2: `acc[r] += widen(y[r])`, then `layer_norm_row(acc[r])` packed as the next op's x, one
+/// group of 8 rows at a time while the rows are in cache. Per row the arithmetic of `add_widen_bf16`, `layer_norm` and
+/// `pack_bfp16_from_f32` (K >= D, columns past D zero), so the result is the same bits as those three passes.
+inline void add_ln_pack_bfp16(uint8_t* dst, float* acc, const bf16* y, int rows, int rows_pad, int D, int K, int R,
+                              const float* gain, const float* bias, float eps) {
+    const int groups = rows_pad / 8, K8 = K / 8;
+#pragma omp parallel num_threads(mcv_q80::vision::par_threads())
+    {
+        std::vector<float> h((size_t)8 * (size_t)K, 0.0f);
+#pragma omp for schedule(static)
+        for (int g = 0; g < groups; g++) {
+            const int r0 = g * 8;
+            if (r0 >= rows) {
+                for (int k8 = 0; k8 < K8; k8++)
+                    std::memset(dst + bfp_packed_offset((size_t)r0, (size_t)k8, (size_t)K, (size_t)R), 0, 72);
+                continue;
+            }
+            const int nr = std::min(8, rows - r0);
+            for (int i = 0; i < nr; i++) {
+                float* a = acc + (size_t)(r0 + i) * D;
+                const bf16* yy = y + (size_t)(r0 + i) * D;
+                int j = 0;
+                for (; j + 16 <= D; j += 16) {
+                    const __m512 v = mcv_q80::simd::_cvt_bf16_f32(_mm256_loadu_si256((const __m256i*)(yy + j)));
+                    _mm512_storeu_ps(a + j, _mm512_add_ps(_mm512_loadu_ps(a + j), v));
+                }
+                for (; j < D; j++) a[j] += (float)yy[j];
+                mcv_q80::vision::layer_norm_row(a, D, gain, bias, eps, h.data() + (size_t)i * K);
+            }
+            alignas(16) uint8_t buf[2][80];
+            for (int k = 0; k < K; k += 16) {
+                for (int i = 0; i < 8; i++) {
+                    int e0 = 0, e1 = 0;
+                    const __m128i q = i < nr ? _bfp_pack16(_bfp_bf16_bits(_mm512_loadu_ps(h.data() + (size_t)i * K + k)), e0, e1)
+                                             : _mm_setzero_si128();
+                    _mm_storeu_si128((__m128i*)(buf[0] + i * 9 + 1), q);
+                    _mm_storeu_si128((__m128i*)(buf[1] + i * 9 + 1), _mm_srli_si128(q, 8));
+                    buf[0][i * 9] = (uint8_t)e0;
+                    buf[1][i * 9] = (uint8_t)e1;
+                }
+                uint8_t* o = dst + bfp_packed_offset((size_t)r0, (size_t)(k / 8), (size_t)K, (size_t)R);
+                std::memcpy(o,       buf[0], 72);
+                std::memcpy(o + 144, buf[1], 72);
+            }
+        }
+    }
+}
+
 /// gelu_tanh of a bf16 [rows][K] dispatch output -> packed: the fc1 -> fc2
 /// hand-off, equal to `gelu_preround_to` then packing.
 inline void pack_bfp16_gelu(uint8_t* dst, const bf16* y, int rows, int rows_pad, int K, int R) {
@@ -648,6 +698,51 @@ inline void pack_bfp16_gelu(uint8_t* dst, const bf16* y, int rows, int rows_pad,
             _mm256_loadu_si256((const __m256i*)(y + (size_t)r * K + k)));
         return _bfp_bf16_bits(_gelu_tanh16(x));
     });
+}
+
+/// FLM_MINICPM_V_VISION_V2: `pack_bfp16_gelu` in two steps per group of 8 rows: the gelu'd bf16 bits of the 8 rows
+/// into a small buffer, then the pack from it. Same functions on the same values, so the same bytes; the one-step
+/// form interleaves the gelu with the pack's shuffles and runs ~1.5x slower.
+inline void pack_bfp16_gelu_rows(uint8_t* dst, const bf16* y, int rows, int rows_pad, int K, int R) {
+    const int groups = rows_pad / 8, K8 = K / 8;
+#pragma omp parallel num_threads(mcv_q80::vision::par_threads())
+    {
+        std::vector<uint16_t> h((size_t)8 * (size_t)K + 32, 0);
+#pragma omp for schedule(static)
+        for (int g = 0; g < groups; g++) {
+            const int r0 = g * 8;
+            if (r0 >= rows) {
+                for (int k8 = 0; k8 < K8; k8++)
+                    std::memset(dst + bfp_packed_offset((size_t)r0, (size_t)k8, (size_t)K, (size_t)R), 0, 72);
+                continue;
+            }
+            const int nr = std::min(8, rows - r0);
+            for (int i = 0; i < nr; i++) {
+                const bf16* yy = y + (size_t)(r0 + i) * K;
+                uint16_t* hh = h.data() + (size_t)i * K;
+                for (int k = 0; k < K; k += 16) {
+                    const __m512 x = mcv_q80::simd::_cvt_bf16_f32(_mm256_loadu_si256((const __m256i*)(yy + k)));
+                    _mm256_storeu_si256((__m256i*)(hh + k), _mm512_cvtepi32_epi16(_bfp_bf16_bits(_gelu_tanh16(x))));
+                }
+            }
+            alignas(16) uint8_t buf[2][80];
+            for (int k = 0; k < K; k += 16) {
+                for (int i = 0; i < 8; i++) {
+                    int e0 = 0, e1 = 0;
+                    const __m128i q = i < nr ? _bfp_pack16(_mm512_cvtepu16_epi32(_mm256_loadu_si256(
+                                                               (const __m256i*)(h.data() + (size_t)i * K + k))), e0, e1)
+                                             : _mm_setzero_si128();
+                    _mm_storeu_si128((__m128i*)(buf[0] + i * 9 + 1), q);
+                    _mm_storeu_si128((__m128i*)(buf[1] + i * 9 + 1), _mm_srli_si128(q, 8));
+                    buf[0][i * 9] = (uint8_t)e0;
+                    buf[1][i * 9] = (uint8_t)e1;
+                }
+                uint8_t* o = dst + bfp_packed_offset((size_t)r0, (size_t)(k / 8), (size_t)K, (size_t)R);
+                std::memcpy(o,       buf[0], 72);
+                std::memcpy(o + 144, buf[1], 72);
+            }
+        }
+    }
 }
 #endif  // MINICPM_V_CPU_SIMD
 

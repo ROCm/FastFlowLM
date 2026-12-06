@@ -26,6 +26,9 @@ namespace vision {
 void layer_norm(const float* x, int L, int D,
                 const float* gain, const float* bias, float eps, float* y);
 
+/// One row of layer_norm, the same arithmetic (its own translation unit, so every caller runs the same code).
+void layer_norm_row(const float* xr, int D, const float* gain, const float* bias, float eps, float* yr);
+
 /// \brief The learned position table, looked up the way
 ///        MiniCPMV4_7VisionEmbeddings does it -- NOT a bilinear resample.
 ///

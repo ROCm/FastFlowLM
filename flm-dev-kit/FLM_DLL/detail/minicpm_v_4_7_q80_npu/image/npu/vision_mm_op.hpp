@@ -82,6 +82,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -261,6 +263,8 @@ public:
             tgt_[0].app  = arena_->mgr()->create_app();
             tgt_[0].have = false;
             tgt_[1].have = false;
+            tgt_[0].spare.clear();
+            tgt_[1].spare.clear();
             bound_       = true;
             return;
         }
@@ -290,6 +294,8 @@ public:
         tgt_[0].have = false;
         // design C's app (a hw_context of vision_mm_c) is made on first use
         tgt_[1].have = false;
+        tgt_[0].spare.clear();
+        tgt_[1].spare.clear();
         bound_    = true;
     }
 
@@ -347,7 +353,7 @@ public:
         // op of the largest image (vision_bo.hpp).
         { VPROF(mm_sync_us); sync_to_device_n(ar->x(), _x_words(M_pad)); }
 
-        if (!t.have || M_pad != t.seq_M_pad) _gen_seq(t, M_pad);
+        _ensure_seq(t, M_pad, false);
 
         VPROF_COUNT(mm_calls);
         const ert_cmd_state st = VPROF_EXPR(mm_dev_us, t.app(ar->y(), ar->x(), w_bo_));
@@ -397,9 +403,7 @@ public:
         if (!bound_ || M <= 0) return;
         target& t = _target(_use_c(M));
         const uint32_t M_pad = _round_up((uint32_t)M, t.arena->dp().tile_M());
-        if (t.have && M_pad == t.seq_M_pad) return;
-        _gen_seq(t, M_pad);
-        t.app.update_ctrl_seq();
+        _ensure_seq(t, M_pad, true);
     }
 
     // ---- streaming interface (see mm_op) --------------------------------------
@@ -462,6 +466,8 @@ public:
                                      std::to_string(rows) + " exceed the reserved chunk of " +
                                      std::to_string(stream_M_pad_));
         _stream_flush_x(slot, rows);
+        if (mcv_q80::vision::vision_v2() >= 2)
+            return arena_->lane()->submit_split([this, slot, rows] { return _stream_issue(slot, rows); });
         return arena_->lane()->submit([this, slot, rows] { _stream_job(slot, rows); });
     }
 
@@ -495,15 +501,76 @@ public:
                                      "): the next op does not take this output as its x");
         _stream_sync_y(slot, rows);
         VPROF(mm_y_us);
+        mcv_q80::vision::prof_scope gelu_scope(&mcv_q80::vision::prof::y_gelu_us);
 #ifdef MINICPM_V_CPU_SIMD
         if (packed_) {
-            pack_bfp16_gelu(reinterpret_cast<uint8_t*>(_sarena()->sx(slot).data()), _sarena()->sy(slot).data(),
-                            rows, (int)stream_M_pad_, N_, (int)arena_->dp().m);
+            if (mcv_q80::vision::vision_v2() >= 1)
+                pack_bfp16_gelu_rows(reinterpret_cast<uint8_t*>(_sarena()->sx(slot).data()), _sarena()->sy(slot).data(),
+                                     rows, (int)stream_M_pad_, N_, (int)arena_->dp().m);
+            else
+                pack_bfp16_gelu(reinterpret_cast<uint8_t*>(_sarena()->sx(slot).data()), _sarena()->sy(slot).data(),
+                                rows, (int)stream_M_pad_, N_, (int)arena_->dp().m);
             return;
         }
 #endif
         gelu_preround_to(_sarena()->sx(slot).data(), _sarena()->sy(slot).data(),
                          (size_t)rows * (size_t)N_);
+    }
+
+    const uint16_t* stream_y_bf16(int slot, int rows) override {
+        _stream_sync_y(slot, rows);
+        return reinterpret_cast<const uint16_t*>(_sarena()->sy(slot).data());
+    }
+
+    void stream_load_bf16_seg(int slot, const uint16_t* base, int r0, int rows, int L, int L_pad) override {
+        VPROF(mm_x_us);
+#ifdef MINICPM_V_CPU_SIMD
+        if (packed_) {
+            const size_t K = (size_t)K_dev_;
+            pack_bfp16_rows(reinterpret_cast<uint8_t*>(_sarena()->sx(slot).data()), rows, (int)stream_M_pad_, K_dev_,
+                            (int)arena_->dp().m, [=](int r, int k) {
+                const int g = r0 + r;
+                const uint16_t* s = base + ((size_t)(g / L) * (size_t)L_pad + (size_t)(g % L)) * K + (size_t)k;
+                __m512i b = _mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)s));
+                const __mmask16 flush = _mm512_testn_epi32_mask(b, _mm512_set1_epi32(0x7F80));
+                return _mm512_mask_and_epi32(b, flush, b, _mm512_set1_epi32(0x8000));
+            });
+            return;
+        }
+#endif
+        uint16_t* xd = reinterpret_cast<uint16_t*>(_sarena()->sx(slot).data());
+        for (int r = 0; r < rows; r++) {
+            const int g = r0 + r;
+            preround_from_bf16(xd + (size_t)r * K_dev_, base + ((size_t)(g / L) * (size_t)L_pad + (size_t)(g % L)) * K_dev_,
+                               (size_t)K_dev_);
+        }
+    }
+
+    bool stream_can_fuse_ln(const mm_op& next) const override {
+#ifdef MINICPM_V_CPU_SIMD
+        auto* nx = dynamic_cast<const npu_vision_mm_op*>(&next);
+        return nx && packed_ && nx->packed_ && nx->_sarena() == _sarena() && stream_M_pad_ != 0 &&
+               nx->stream_M_pad_ == stream_M_pad_ && nx->K_ == N_ && nx->K_dev_ >= N_ && N_ % 16 == 0 &&
+               act_ == mcv_q80::vision::activation::none && !host_epilogue_;
+#else
+        (void)next;
+        return false;
+#endif
+    }
+
+    void stream_store_add_ln_to(int slot, float* acc, int rows, mm_op& next, const float* gain, const float* bias,
+                                float eps) override {
+        if (!stream_can_fuse_ln(next))
+            throw std::runtime_error("npu_vision_mm_op::stream_store_add_ln_to(" + tag_ + "): the next op cannot take it");
+#ifdef MINICPM_V_CPU_SIMD
+        auto* nx = dynamic_cast<npu_vision_mm_op*>(&next);
+        _stream_sync_y(slot, rows);
+        VPROF(fused_us);
+        add_ln_pack_bfp16(reinterpret_cast<uint8_t*>(nx->_sarena()->sx(slot).data()), acc, _sarena()->sy(slot).data(),
+                          rows, (int)nx->stream_M_pad_, N_, nx->K_dev_, (int)nx->arena_->dp().m, gain, bias, eps);
+#else
+        (void)slot; (void)acc; (void)rows; (void)gain; (void)bias; (void)eps;
+#endif
     }
 
     int K() const override { return K_; }
@@ -530,7 +597,36 @@ private:
         npu_app          app;
         bool             have = false;
         uint32_t         seq_M_pad = 0;
+        /// FLM_MINICPM_V_VISION_V2: apps of earlier M_pads, most recent last, so a shot of a size seen before does not
+        /// rebuild the sequence and its ELF (~100 ms a shot over the 115 ops when every op rebuilt)
+        std::vector<std::pair<uint32_t, npu_app>> spare;
     };
+    static constexpr size_t kSpareApps = 8;
+
+    /// Make t.app the sequence for M_pad: as before (regenerate in place), or under FLM_MINICPM_V_VISION_V2 from the
+    /// spare apps when this M_pad was built before. `update`: rebuild the ELF now (else at the next dispatch).
+    void _ensure_seq(target& t, uint32_t M_pad, bool update) {
+        if (t.have && t.seq_M_pad == M_pad) return;
+        if (mcv_q80::vision::vision_v2() >= 1) {
+            for (size_t i = 0; i < t.spare.size(); i++) {
+                if (t.spare[i].first != M_pad) continue;
+                npu_app hit = std::move(t.spare[i].second);
+                t.spare.erase(t.spare.begin() + (std::ptrdiff_t)i);
+                if (t.have) t.spare.emplace_back(t.seq_M_pad, std::move(t.app));
+                t.app = std::move(hit);
+                t.seq_M_pad = M_pad;
+                t.have = true;
+                return;
+            }
+            if (t.have) {
+                t.spare.emplace_back(t.seq_M_pad, std::move(t.app));
+                if (t.spare.size() > kSpareApps) t.spare.erase(t.spare.begin());
+                t.app = t.arena->mgr()->create_app();
+            }
+        }
+        _gen_seq(t, M_pad);
+        if (update) t.app.update_ctrl_seq();
+    }
 
     /// 0 = the op's A/B design, 1 = design C.
     target& _target(bool use_c) {
@@ -580,10 +676,7 @@ private:
         target& t = _target(stream_c_);
         vision_mm_arena* ar = t.arena;
         const uint32_t M_pad = stream_M_pad_;
-        if (!t.have || M_pad != t.seq_M_pad) {   // normally done by prepare()
-            _gen_seq(t, M_pad);
-            t.app.update_ctrl_seq();
-        }
+        _ensure_seq(t, M_pad, true);   // normally done by prepare()
         VPROF_COUNT(mm_calls);
         const ert_cmd_state st = VPROF_EXPR(mm_dev_us, t.app(ar->sy(slot), ar->sx(slot), w_bo_));
         if (st != ERT_CMD_STATE_COMPLETED) {
@@ -594,6 +687,40 @@ private:
                 std::to_string(M_pad) + ", K " + std::to_string(K_dev_) + ", N " +
                 std::to_string(N_) + ")");
         }
+    }
+
+    /// FLM_MINICPM_V_VISION_V2 >= 2: _stream_job split for dispatch_lane::submit_split. The device time is counted from
+    /// the later of this issue and the previous wait's end, so two dispatches queued together are not counted twice.
+    std::function<void()> _stream_issue(int slot, int rows) {
+        target& t = _target(stream_c_);
+        vision_mm_arena* ar = t.arena;
+        const uint32_t M_pad = stream_M_pad_;
+        _ensure_seq(t, M_pad, true);
+        VPROF_COUNT(mm_calls);
+        auto run = std::make_shared<decltype(t.app.create_run(ar->sy(slot), ar->sx(slot), w_bo_))>(
+            t.app.create_run(ar->sy(slot), ar->sx(slot), w_bo_));
+        const bool timed = mcv_q80::vision::prof_enabled() || mcv_q80::vision::prof::trace_path();
+        const long long t_issue = timed ? mcv_q80::vision::prof::now_ns() : 0;
+        run->start();
+        return [this, run, rows, M_pad, &t, timed, t_issue] {
+            const ert_cmd_state st = run->wait();
+            if (timed) {
+                static long long last_done = 0;
+                const long long t1 = mcv_q80::vision::prof::now_ns();
+                const long long t0 = std::max(t_issue, last_done);
+                last_done = t1;
+                if (mcv_q80::vision::prof_enabled()) mcv_q80::vision::prof::mm_dev_us += (double)(t1 - t0) / 1000.0;
+                if (mcv_q80::vision::prof::trace_path()) mcv_q80::vision::prof::add_span("mm_dev_us", t0, t1);
+            }
+            if (st != ERT_CMD_STATE_COMPLETED) {
+                t.have = false;
+                throw std::runtime_error(
+                    "npu_vision_mm_op::stream(" + tag_ + "): dispatch state " +
+                    std::to_string((int)st) + " at M " + std::to_string(rows) + " (padded " +
+                    std::to_string(M_pad) + ", K " + std::to_string(K_dev_) + ", N " +
+                    std::to_string(N_) + ")");
+            }
+        };
     }
 
     void _gen_seq(target& t, uint32_t M_pad) {

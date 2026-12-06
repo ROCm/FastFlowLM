@@ -264,21 +264,32 @@ void vision_tower::_vit_merger(std::vector<view_grid>& views, int L) {
 // ===========================================================================
 
 namespace {
+using vision::vision_v2;
+
 /// Chunks in flight at once: enough that the device always has a queued job while
 /// the host works on a finished one, few enough that the staging stays small.
 constexpr int kStreamSlots = 3;
 
-int stream_target_rows() {
+int stream_chunk_env() {
     static const int v = [] {
-        // A tuning knob, not a correctness one: chunking never changes a result.
-        if (const char* e = std::getenv("FLM_MINICPM_V_VISION_CHUNK")) {
-            const int n = std::atoi(e);
-            if (n > 0) return n;
-        }
-        // 120-frame tower: 1024 -> 8.50 s, 3072 / 4096 -> 7.99 s, 6144 -> 8.01 s.
-        return 4096;
+        if (const char* e = std::getenv("FLM_MINICPM_V_VISION_CHUNK")) return std::max(0, std::atoi(e));
+        return 0;
     }();
     return v;
+}
+
+int stream_target_rows() {
+    // A tuning knob, not a correctness one: chunking never changes a result.
+    if (stream_chunk_env() > 0) return stream_chunk_env();
+    // 120-frame tower: 1024 -> 8.50 s, 3072 / 4096 -> 7.99 s, 6144 -> 8.01 s.
+    return 4096;
+}
+
+/// FLM_MINICPM_V_VISION_V2 >= 1: about four chunks per stretch (512 to 4096 rows), so a shot of a few frames
+/// overlaps host and device too; a 4096-row chunk left a 5-frame shot's stretches in one chunk, all serial.
+int stream_target_rows_for(int rows) {
+    if (vision_v2() < 1 || stream_chunk_env() > 0) return stream_target_rows();
+    return std::min(4096, std::max(512, rows / 4));
 }
 }  // namespace
 
@@ -303,10 +314,12 @@ bool vision_tower::_can_stream() const {
 /// The last chunk is the short one: its tail rows are zeroed, like any padding.
 int vision_tower::_chunk_rows(int rows) const {
     const int tile = std::max(1, block_ops_[0].qkv->stream_tile_m_for(rows));
-    const int T    = stream_target_rows();
+    const int T    = stream_target_rows_for(rows);
     const int nch  = std::max(1, (rows + T / 2) / T);
     const int per  = (rows + nch - 1) / nch;
-    return (per + tile - 1) / tile * tile;
+    // V2: chunks in steps of 256 rows, so shots of nearby sizes share a chunk size and its cached sequences
+    const int q    = vision_v2() >= 1 && stream_chunk_env() == 0 ? (std::max(tile, 256) + tile - 1) / tile * tile : tile;
+    return (per + q - 1) / q * q;
 }
 
 void vision_tower::_stream_prepare(int rows, vision::mm_op* const* ops, int n_ops) {
@@ -376,6 +389,21 @@ void vision_tower::_run_stream(const std::vector<stream_step>& steps, int rows,
     }
 }
 
+/// FLM_MINICPM_V_VISION_V2 >= 1: block i's fc2 store (residual add) and block i + 1's head load (norm1 + qkv x pack)
+/// in one pass; steps = [proj, fc1, fc2, head(i + 1)] as _tail_steps + _head_step left them.
+void vision_tower::_fuse_fc2_head(int block, std::vector<stream_step>& steps) {
+    const int D = (int)desc_.D;
+    block_ops& op = block_ops_[(size_t)block];
+    block_ops& nx = block_ops_[(size_t)block + 1];
+    if (steps.size() != 4 || !op.fc2->stream_can_fuse_ln(*nx.qkv)) return;
+    const vision::block_weights& nbw = w_->block(block + 1);
+    steps[2].store = [this, &op, &nx, &nbw, D](int slot, int r0, int n) {
+        op.fc2->stream_store_add_ln_to(slot, x_.data() + (size_t)r0 * D, n, *nx.qkv, nbw.norm1_w.data(),
+                                       nbw.norm1_b.data(), desc_.ln_eps);
+    };
+    steps[3].load = [](int, int, int) {};
+}
+
 vision_tower::stream_step vision_tower::_head_step(int block) {
     const int D = (int)desc_.D;
     const vision::block_weights& bw = w_->block(block);
@@ -389,6 +417,14 @@ vision_tower::stream_step vision_tower::_head_step(int block) {
         op.qkv->stream_load_f32(slot, h_.data() + (size_t)r0 * D, n);
     };
     s.store = [this, &op, D](int slot, int r0, int n) {
+        if (direct_) {
+            const uint16_t* y = op.qkv->stream_y_bf16(slot, n);
+            VPROF(mm_y_us);
+            vision::prof_scope qkv_scope(&vision::prof::y_qkv_us);
+            attn_->direct_put(r0, n, y, (size_t)3 * D);
+            return;
+        }
+        vision::prof_scope qkv_scope(&vision::prof::y_qkv_us);
         op.qkv->stream_store_bf16(slot, qkv16_.data() + (size_t)r0 * 3 * D, (size_t)3 * D, n);
     };
     return s;
@@ -402,6 +438,12 @@ void vision_tower::_tail_steps(int block, std::vector<stream_step>& out) {
     stream_step proj;
     proj.op = op.proj.get();
     proj.load = [this, &op, D](int slot, int r0, int n) {
+        if (direct_) {
+            int L = 0, L_pad = 0;
+            const uint16_t* o = attn_->direct_out(L, L_pad);
+            op.proj->stream_load_bf16_seg(slot, o, r0, n, L, L_pad);
+            return;
+        }
         op.proj->stream_load_bf16(slot, attn_o16_.data() + (size_t)r0 * D, n);
     };
     proj.store = [this, &op, D](int slot, int r0, int n) {
@@ -416,6 +458,13 @@ void vision_tower::_tail_steps(int block, std::vector<stream_step>& out) {
                              desc_.ln_eps, h_.data() + (size_t)r0 * D); }
         op.fc1->stream_load_f32(slot, h_.data() + (size_t)r0 * D, n);
     };
+    if (vision_v2() >= 1 && op.proj->stream_can_fuse_ln(*op.fc1)) {
+        proj.store = [this, &bw, &op, D](int slot, int r0, int n) {
+            op.proj->stream_store_add_ln_to(slot, x_.data() + (size_t)r0 * D, n, *op.fc1, bw.norm2_w.data(),
+                                            bw.norm2_b.data(), desc_.ln_eps);
+        };
+        fc1.load = [](int, int, int) {};
+    }
     fc1.store = [&op](int slot, int, int n) { op.fc1->stream_store_gelu_to(slot, *op.fc2, n); };
     stream_step fc2;
     fc2.op = op.fc2.get();
@@ -432,6 +481,7 @@ void vision_tower::_tail_steps(int block, std::vector<stream_step>& out) {
 /// A _run_stream `done` hook that stages the next attention's first dispatch (attn_op::stage_bf16)
 /// once the qkv16_ rows it reads are final, so its copy overlaps the stretch's remaining chunks.
 std::function<void(int)> vision_tower::_attn_stager(const std::vector<view_grid>& views) {
+    if (direct_) return {};
     std::vector<int> lengths;
     for (const view_grid& v : views) lengths.push_back(v.h * v.w);
     const int need = attn_->stage_rows(lengths);
@@ -534,6 +584,11 @@ void vision_tower::_vit_merger_streamed(std::vector<view_grid>& views, int L, in
     };
     (void)Lq;
     for (view_grid& v : views) { v.h /= 2; v.w /= 2; }
+    if (direct_ && next > 0) {
+        std::vector<int> lengths;
+        for (const view_grid& v : views) lengths.push_back(v.h * v.w);
+        attn_->direct_begin(lengths);
+    }
     if (next > 0) steps.push_back(_head_step(next));
     _run_stream(steps, Lq, next > 0 ? _attn_stager(views) : std::function<void(int)>());
 }
@@ -544,6 +599,16 @@ void vision_tower::_encode_blocks_streamed(std::vector<view_grid>& views, int& L
     attn_o16_.resize((size_t)L * D);
 
     // embed = patch + pos, per chunk ahead of block 0's norm (encode left the pos rows in h_)
+    {
+        std::vector<int> full, quarter;
+        for (const view_grid& v : views) {
+            full.push_back(v.h * v.w);
+            quarter.push_back(v.h * v.w / 4);
+        }
+        direct_ = vision_v2() >= 1 && attn_->direct_ok(full) && (!desc_.use_vit_merger() || attn_->direct_ok(quarter)) &&
+                  block_ops_[0].proj->K() == D;
+        if (direct_) attn_->direct_begin(full);
+    }
     stream_step head0 = _head_step(0);
     head0.load = [this, D, inner = head0.load](int slot, int r0, int n) {
         { VPROF(resid_us);
@@ -554,7 +619,11 @@ void vision_tower::_encode_blocks_streamed(std::vector<view_grid>& views, int& L
     for (int i = 0; i < (int)desc_.depth; i++) {
         std::vector<int> lengths;
         for (const view_grid& v : views) lengths.push_back(v.h * v.w);
-        { VTRACE("h_attn"); attn_->run_views_bf16(qkv16_.data(), 3 * D, lengths, attn_o16_.data()); }
+        {
+            VTRACE("h_attn");
+            if (direct_) attn_->direct_run(lengths);
+            else         attn_->run_views_bf16(qkv16_.data(), 3 * D, lengths, attn_o16_.data());
+        }
 
         std::vector<stream_step> steps;
         _tail_steps(i, steps);
@@ -564,6 +633,7 @@ void vision_tower::_encode_blocks_streamed(std::vector<view_grid>& views, int& L
         // block's norm + qkv, or the vit_merger's.
         if (merge)      steps.push_back(_vm_qkv_step());
         else if (!last) steps.push_back(_head_step(i + 1));
+        if (!merge && !last && vision_v2() >= 1) _fuse_fc2_head(i, steps);
         _run_stream(steps, L, merge ? _vm_wattn_hook(views)
                               : !last ? _attn_stager(views) : std::function<void(int)>());
 
@@ -605,6 +675,7 @@ void vision_tower::encode(const float* pixel_values, const std::vector<view_grid
     }
 
     streamed_ = _can_stream();
+    direct_   = false;
     _prepare(views_in, L);
 
     // ---- patch embedding + position table -----------------------------------

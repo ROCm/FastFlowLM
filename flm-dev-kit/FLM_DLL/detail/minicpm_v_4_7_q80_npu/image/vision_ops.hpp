@@ -183,6 +183,20 @@ public:
     /// y -> gelu_tanh -> bf16 -> pre-round straight into `next`'s slot x. The
     /// fc1 -> fc2 hand-off, one pass; `next` must be K == this N.
     virtual void stream_store_gelu_to(int slot, mm_op& next, int rows) { (void)slot; (void)next; (void)rows; unsupported(); }
+    // FLM_MINICPM_V_VISION_V2: this op's y added into acc (stream_store_add), then the LayerNorm of acc's rows loaded as
+    // next's x (stream_load_f32 of layer_norm(acc)), in one pass. next must take a D = N() wide x in the same slot.
+    virtual bool stream_can_fuse_ln(const mm_op& next) const { (void)next; return false; }
+    // FLM_MINICPM_V_VISION_V2: the slot's y rows as bf16, synced for the host to read (row stride N()).
+    virtual const uint16_t* stream_y_bf16(int slot, int rows) { (void)slot; (void)rows; unsupported(); return nullptr; }
+    // FLM_MINICPM_V_VISION_V2: stream_load_bf16 of rows [r0, r0 + rows) of a segmented [n][L_pad][K] source, row r at
+    // base + ((r / L) * L_pad + r % L) * K (the attention output as the device left it).
+    virtual void stream_load_bf16_seg(int slot, const uint16_t* base, int r0, int rows, int L, int L_pad) {
+        (void)slot; (void)base; (void)r0; (void)rows; (void)L; (void)L_pad; unsupported();
+    }
+    virtual void stream_store_add_ln_to(int slot, float* acc, int rows, mm_op& next, const float* gain,
+                                        const float* bias, float eps) {
+        (void)slot; (void)acc; (void)rows; (void)next; (void)gain; (void)bias; (void)eps; unsupported();
+    }
 
 protected:
     [[noreturn]] void unsupported() const { throw std::runtime_error("mm_op: streaming interface not supported by this backend"); }
@@ -251,6 +265,15 @@ public:
         (void)qkv; (void)ld; (void)lengths; (void)o;
         throw std::runtime_error("attn_op: bf16 interface not supported by this backend");
     }
+    // FLM_MINICPM_V_VISION_V2: the qkv projection's rows go straight into the attention's own buffers (direct_put) and
+    // the output is read where the device left it (direct_out), with no copies in between. Only for views that one
+    // dispatch takes (direct_ok). direct_begin sets the layout for the next direct_put / direct_run.
+    virtual bool direct_ok(const std::vector<int>& lengths) const { (void)lengths; return false; }
+    virtual void direct_begin(const std::vector<int>& lengths) { (void)lengths; }
+    virtual void direct_put(int row0, int rows, const uint16_t* qkv, size_t ld) { (void)row0; (void)rows; (void)qkv; (void)ld; }
+    virtual void direct_run(const std::vector<int>& lengths) { (void)lengths; }
+    /// the output buffer of the last direct_run, its view length and padded view length
+    virtual const uint16_t* direct_out(int& L, int& L_pad) const { L = L_pad = 0; return nullptr; }
 
     virtual const char* backend() const = 0;
 

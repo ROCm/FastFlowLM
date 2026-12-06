@@ -158,6 +158,73 @@ public:
         });
     }
 
+    /// FLM_MINICPM_V_VISION_V2: one group of equal views that run_views_bf16 would send as one dispatch.
+    bool direct_ok(const std::vector<int>& lengths) const override {
+        if (heads_ == 0 || lengths.empty() || lengths[0] <= 0) return false;
+        for (int L : lengths)
+            if (L != lengths[0]) return false;
+        const int sub = _sub_views();
+        return sub <= 0 || (int)lengths.size() <= sub;
+    }
+
+    /// Sizes the buffers for these views and zeroes the padding rows of q, k and v when the layout changes (the rows
+    /// direct_put fills are rewritten on every block; the padding rows are never written, so they stay zero).
+    void direct_begin(const std::vector<int>& lengths) override {
+        if (!direct_ok(lengths)) throw std::runtime_error("npu_vision_attn_op::direct_begin: views not direct");
+        const int L = lengths[0], n = (int)lengths.size(), L_pad = _pad(L);
+        _ensure_bos(L_pad * n);
+        if (L != dir_L_ || n != dir_n_ || bo_rows_ != dir_bo_rows_) {
+            VPROF(attn_host_us);
+            const size_t tail = ((size_t)L_pad - (size_t)L) * D_;
+            for (int s = 0; s < n; s++) {
+                const size_t off = ((size_t)s * L_pad + (size_t)L) * D_;
+                if (!tail) break;
+                std::memset(q_.data() + off, 0, tail * sizeof(bf16));
+                std::memset(k_.data() + off, 0, tail * sizeof(bf16));
+                std::memset(v_.data() + off, 0, tail * sizeof(bf16));
+            }
+            dir_L_ = L; dir_n_ = n; dir_bo_rows_ = bo_rows_;
+        }
+    }
+
+    /// Rows [row0, row0 + rows) of the fused [rows][ld] qkv projection (q at column 0, k at D, v at 2D) into the
+    /// q / k / v buffers, flushed as _fill16's copy does.
+    void direct_put(int row0, int rows, const uint16_t* qkv, size_t ld) override {
+        const int L = dir_L_, L_pad = _pad(dir_L_);
+        int r = 0;
+        while (r < rows) {
+            const int g = row0 + r, s = g / L, t = g % L, cnt = std::min(rows - r, L - t);
+            const size_t dst = ((size_t)s * L_pad + (size_t)t) * D_;
+            const uint16_t* src = qkv + (size_t)r * ld;
+            copy_flush_bf16_rows(reinterpret_cast<uint16_t*>(q_.data()) + dst, D_, src,          ld, D_, cnt);
+            copy_flush_bf16_rows(reinterpret_cast<uint16_t*>(k_.data()) + dst, D_, src + D_,     ld, D_, cnt);
+            copy_flush_bf16_rows(reinterpret_cast<uint16_t*>(v_.data()) + dst, D_, src + 2 * D_, ld, D_, cnt);
+            r += cnt;
+        }
+    }
+
+    void direct_run(const std::vector<int>& lengths) override {
+        if (lengths.empty() || lengths[0] != dir_L_ || (int)lengths.size() != dir_n_)
+            throw std::runtime_error("npu_vision_attn_op::direct_run: views differ from direct_begin's");
+        const int L = dir_L_, n = dir_n_;
+        const size_t used = (size_t)n * (size_t)_pad(L) * D_;
+        {
+            VPROF(attn_host_us);
+            sync_to_device_n(q_, used);
+            sync_to_device_n(k_, used);
+            sync_to_device_n(v_, used);
+        }
+        _run_groups(lengths, [&](int Lg, int ng) { _launch16(Lg, ng, q_, k_, v_, o_); });
+        VPROF(attn_host_us);
+        sync_from_device_n(o_, used);
+    }
+
+    const uint16_t* direct_out(int& L, int& L_pad) const override {
+        L = dir_L_;
+        L_pad = _pad(dir_L_);
+        return reinterpret_cast<const uint16_t*>(o_.data());
+    }
+
     /// The first group's first sub-dispatch, when run_views_bf16 pipes it.
     int stage_rows(const std::vector<int>& lengths) const override {
         int L = 0, sub = 0;
@@ -209,6 +276,7 @@ private:
         const int L_pad = _pad(L);
         const size_t used = (size_t)n * (size_t)L_pad * D_;
         _ensure_bos(L_pad * n);
+        dir_L_ = 0;
         {
             VPROF(attn_host_us);
             for (int s = 0; s < n; s++) {
@@ -337,6 +405,7 @@ private:
     void _fill16(buffer<bf16>& qb, buffer<bf16>& kb, buffer<bf16>& vb,
                  const uint16_t* qkv, size_t S, int L, int n) {
         VPROF(attn_host_us);
+        dir_L_ = 0;
         const int L_pad = _pad(L);
         const size_t D = D_;
         for (int s = 0; s < n; s++) {
@@ -634,6 +703,7 @@ private:
     int                                 heads_   = 0;
     int                                 dh_      = 0;
     int                                 bo_rows_ = 0;
+    int                                 dir_L_ = 0, dir_n_ = 0, dir_bo_rows_ = 0;   //!< direct_begin's layout
 #if FLM_MINICPM_RECONFIG_SUPPORTED
     vision_attn_reconfig*               sc_      = nullptr;
     path_mode                           mode_    = path_mode::AUTO;

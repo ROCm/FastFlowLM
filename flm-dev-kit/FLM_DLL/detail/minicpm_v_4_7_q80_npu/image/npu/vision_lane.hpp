@@ -21,6 +21,7 @@
 #include <deque>
 #include <functional>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -39,6 +40,12 @@ public:
         }
         cv_.notify_all();
         if (th_.joinable()) th_.join();
+        {
+            std::lock_guard<std::mutex> lk(cmu_);
+            cstop_ = true;
+        }
+        ccv_.notify_all();
+        if (cth_.joinable()) cth_.join();
     }
 
     /// Queue `fn`; the future carries its exception, if any. The worker thread is
@@ -55,7 +62,74 @@ public:
         return f;
     }
 
+    /// Queue a job in two parts: `start` issues a dispatch on the worker thread and returns its wait, which a second
+    /// thread runs. The worker can then issue the next queued job while this one is still on the device (at most
+    /// kInFlight issued and not yet waited). Waits run in issue order; the future is ready when the wait returns.
+    std::future<void> submit_split(std::function<std::function<void()>()> start) {
+        auto pr = std::make_shared<std::promise<void>>();
+        std::future<void> f = pr->get_future();
+        submit([this, start = std::move(start), pr] { _issue(start, pr); });
+        return f;
+    }
+
 private:
+    static constexpr int kInFlight = 2;
+
+    struct issued {
+        std::function<void()>              wait;
+        std::shared_ptr<std::promise<void>> pr;
+    };
+
+    void _issue(const std::function<std::function<void()>()>& start, const std::shared_ptr<std::promise<void>>& pr) {
+        {
+            std::unique_lock<std::mutex> lk(cmu_);
+            if (!cth_.joinable()) cth_ = std::thread([this] { _wait_loop(); });
+            ccv_.wait(lk, [this] { return in_flight_ < kInFlight; });
+            in_flight_++;
+        }
+        std::function<void()> wait;
+        try {
+            wait = start();
+        } catch (...) {
+            pr->set_exception(std::current_exception());
+            {
+                std::lock_guard<std::mutex> lk(cmu_);
+                in_flight_--;
+            }
+            ccv_.notify_all();
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(cmu_);
+            cq_.push_back({std::move(wait), pr});
+        }
+        ccv_.notify_all();
+    }
+
+    void _wait_loop() {
+        for (;;) {
+            issued job;
+            {
+                std::unique_lock<std::mutex> lk(cmu_);
+                ccv_.wait(lk, [this] { return cstop_ || !cq_.empty(); });
+                if (cq_.empty()) return;
+                job = std::move(cq_.front());
+                cq_.pop_front();
+            }
+            try {
+                if (job.wait) job.wait();
+                job.pr->set_value();
+            } catch (...) {
+                job.pr->set_exception(std::current_exception());
+            }
+            {
+                std::lock_guard<std::mutex> lk(cmu_);
+                in_flight_--;
+            }
+            ccv_.notify_all();
+        }
+    }
+
     void _loop() {
         for (;;) {
             std::packaged_task<void()> task;
@@ -75,6 +149,13 @@ private:
     std::deque<std::packaged_task<void()>> q_;
     std::thread                          th_;
     bool                                 stop_ = false;
+
+    std::mutex                           cmu_;
+    std::condition_variable              ccv_;
+    std::deque<issued>                   cq_;
+    std::thread                          cth_;
+    int                                  in_flight_ = 0;
+    bool                                 cstop_ = false;
 };
 
 }  // namespace mcv_q80_npu

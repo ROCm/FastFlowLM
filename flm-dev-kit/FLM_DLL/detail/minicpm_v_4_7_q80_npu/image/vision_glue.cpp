@@ -40,6 +40,25 @@ void layer_norm(const float* x, int L, int D,
     }
 }
 
+void layer_norm_row(const float* xr, int D, const float* gain, const float* bias,
+                    float eps, float* yr) {
+    double mean = 0.0;
+    for (int i = 0; i < D; i++) mean += xr[i];
+    mean /= (double)D;
+
+    double var = 0.0;
+    for (int i = 0; i < D; i++) {
+        const double d = (double)xr[i] - mean;
+        var += d * d;
+    }
+    var /= (double)D;
+
+    const float m   = (float)mean;
+    const float inv = 1.0f / std::sqrt((float)var + eps);
+    for (int i = 0; i < D; i++)
+        yr[i] = (xr[i] - m) * inv * gain[i] + (bias ? bias[i] : 0.0f);
+}
+
 namespace {
 
 /// `torch.arange(start, end, step)` for float32, value for value.

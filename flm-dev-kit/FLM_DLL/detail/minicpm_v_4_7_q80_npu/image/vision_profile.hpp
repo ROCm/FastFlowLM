@@ -67,6 +67,9 @@ struct prof {
                                           ///  pre-round of x, one fused pass
     static inline double mm_sync_us= 0;   ///< sync_to_device + sync_from_device
     static inline double mm_y_us   = 0;   ///< bf16 -> fp32 widen (+ erf gelu)
+    static inline double fused_us  = 0;   ///< FLM_MINICPM_V_VISION_V2: residual add + LayerNorm + x pack, one pass
+    static inline double y_gelu_us = 0;   ///< part of mm_y_us: fc1 output -> gelu -> fc2 x
+    static inline double y_qkv_us  = 0;   ///< part of mm_y_us: qkv output -> attention input
 
     // ---- device -------------------------------------------------------------
     static inline double mm_dev_us   = 0; ///< vision_mm dispatches
@@ -108,7 +111,7 @@ struct prof {
 
     static void reset() {
         norm_us = split_us = wattn_us = gather_us = resid_us = pos_us = 0;
-        mm_x_us = mm_sync_us = mm_y_us = 0;
+        mm_x_us = mm_sync_us = mm_y_us = fused_us = y_gelu_us = y_qkv_us = 0;
         mm_dev_us = attn_dev_us = attn_host_us = wait_us = 0;
         mm_calls = attn_calls = 0;
         std::lock_guard<std::mutex> g(trace_mu);
@@ -127,7 +130,8 @@ struct prof {
                                " attn_calls=" + std::to_string(attn_calls) + " host_x=" + ms(mm_x_us) + " host_sync=" + ms(mm_sync_us) +
                                " host_y=" + ms(mm_y_us) + " host_norm=" + ms(norm_us) + " host_split=" + ms(split_us) +
                                " host_wattn=" + ms(wattn_us) + " host_gather=" + ms(gather_us) + " host_resid=" + ms(resid_us) +
-                               " host_pos=" + ms(pos_us) + " host_attn_glue=" + ms(attn_host_us) + " wait=" + ms(wait_us));
+                               " host_pos=" + ms(pos_us) + " host_attn_glue=" + ms(attn_host_us) + " wait=" + ms(wait_us) +
+                               " host_fused=" + ms(fused_us) + " host_y_gelu=" + ms(y_gelu_us) + " host_y_qkv=" + ms(y_qkv_us));
         }
 #ifdef MINICPM_V_VISION_PROFILE
         const double dev  = mm_dev_us + attn_dev_us;
