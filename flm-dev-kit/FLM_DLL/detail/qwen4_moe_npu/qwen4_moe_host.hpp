@@ -275,7 +275,7 @@ struct snapshot {
     std::vector<pass_state> extra_pass;        // optional per-pass states when Looped-Qwen4 sidecar is active
 
     /// \brief host bytes of a snapshot of `length` tokens with rows from `from` on
-    static size_t bytes(int length, int from);
+    static size_t bytes(int length, int from, int extra_passes = 0, int core_start = 0, int core_end = 0);
 };
 
 class loop_adapter;

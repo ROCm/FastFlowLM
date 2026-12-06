@@ -4,6 +4,7 @@
 /// \file qwen4_moe_npu.cpp
 /// \brief qwen4_moe_npu: the causal_lm interface over q4m::model
 #include "qwen4_moe_npu_detail.hpp"
+#include "qwen4_moe_loop.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -290,7 +291,15 @@ int qwen4_moe_npu::restore() {
     return d->legacy ? d->write_context(*d->legacy, false) : -1;
 }
 
-flm_state* qwen4_moe_npu::new_state() { return reinterpret_cast<flm_state*>(new saved_context()); }
+flm_state* qwen4_moe_npu::new_state() {
+    auto* c = new saved_context();
+    if (const auto* lp = this->_impl->model.loop(); lp && lp->active()) {
+        c->loop_extra_passes = lp->num_passes() - 1;
+        c->loop_core_start = lp->core_start();
+        c->loop_core_end = lp->core_end();
+    }
+    return reinterpret_cast<flm_state*>(c);
+}
 
 int qwen4_moe_npu::read_state(flm_state* state, int kv_from) {
     saved_context* c = as_context(state);
@@ -338,7 +347,12 @@ extern "C" const flm_state_api* qwen4_moe_state_api(void* engine) {
             return c ? c->snap.kv_from : 0;
         },
         // the image rows (4 KiB per image token from `from` on) are not counted: the estimate knows no tokens
-        [](const flm_state*, int length, int from) -> size_t { return snapshot::bytes(length, from); },
+        [](const flm_state* s, int length, int from) -> size_t {
+            const saved_context* c = as_context(s);
+            if (c && c->loop_extra_passes > 0)
+                return snapshot::bytes(length, from, c->loop_extra_passes, c->loop_core_start, c->loop_core_end);
+            return snapshot::bytes(length, from);
+        },
     };
     return engine && eng(engine) ? &api : nullptr;
 }

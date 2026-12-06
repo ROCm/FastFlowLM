@@ -4,10 +4,12 @@
 /// \file qwen4_moe_loop.cpp
 /// \brief Open-Channel v4 recurrent-depth sidecar loader & AVX-512 mixers for Qwen4-35B-A3B (`q4m`).
 #include "qwen4_moe_loop.hpp"
+#include "qwen4_moe_pool.hpp"
 #include "qwen4_moe_q4nx_file.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -65,26 +67,26 @@ inline float stream_rms(const float* x, int d, float eps) {
 /// Low-rank projection `delta[T][out_dim] = (x[T][in_dim] @ A_t[in_dim, rank]) @ B_t[rank, out_dim]`
 /// where `A_rows` is pre-transposed `[rank][in_dim]` BF16 and `B_rows` is `[rank][out_dim]` BF16.
 void lowrank_proj(const float* x, int T, int in_dim, int rank, int out_dim,
-                  const u16* A_rows, const u16* B_rows, float* delta) {
-    std::vector<float> lo((size_t)T * rank);
-    const int nt = (T == 1) ? 4 : 8;
-    #pragma omp parallel for schedule(static) num_threads(nt)
-    for (int tr = 0; tr < T * rank; ++tr) {
+                  const u16* A_rows, const u16* B_rows, float* delta, std::vector<float>& lo_buf) {
+    const size_t lo_n = (size_t)T * rank;
+    if (lo_buf.size() < lo_n) lo_buf.resize(lo_n);
+    float* const lo = lo_buf.data();
+
+    auto proj_a = [&](int tr) {
         const int t = tr / rank;
         const int r = tr % rank;
         lo[tr] = dot_f32_bf16_avx512(x + (size_t)t * in_dim, A_rows + (size_t)r * in_dim, in_dim);
-    }
+    };
     constexpr int CHUNK = 512;
     const int n_chunks = (out_dim + CHUNK - 1) / CHUNK;
-    #pragma omp parallel for schedule(static) num_threads(nt)
-    for (int tc = 0; tc < T * n_chunks; ++tc) {
+    auto proj_b = [&](int tc) {
         const int t = tc / n_chunks;
         const int c = tc % n_chunks;
         const int j0 = c * CHUNK;
         const int j1 = std::min(out_dim, j0 + CHUNK);
         float* dst = delta + (size_t)t * out_dim;
         std::fill(dst + j0, dst + j1, 0.0f);
-        const float* lt = lo.data() + (size_t)t * rank;
+        const float* lt = lo + (size_t)t * rank;
         for (int r = 0; r < rank; ++r) {
             const float coeff = lt[r];
             if (coeff == 0.0f) continue;
@@ -96,6 +98,17 @@ void lowrank_proj(const float* x, int T, int in_dim, int rank, int out_dim,
             }
             for (; j < j1; ++j) dst[j] += coeff * bf2f(br[j]);
         }
+    };
+
+    if (T > 1) {
+        // Prefill: use the engine's sleeping host_pool so OpenMP spinning never starves NPU driver threads.
+        par_for((int64_t)T * rank, [&](int64_t tr) { proj_a((int)tr); });
+        par_for((int64_t)T * n_chunks, [&](int64_t tc) { proj_b((int)tc); });
+    } else {
+        #pragma omp parallel for schedule(static) num_threads(4)
+        for (int r = 0; r < rank; ++r) proj_a(r);
+        #pragma omp parallel for schedule(static) num_threads(4)
+        for (int c = 0; c < n_chunks; ++c) proj_b(c);
     }
 }
 
@@ -156,6 +169,14 @@ struct loop_adapter::Impl {
         std::vector<pass_gates> gates;          // indexed by [pass_idx - 1]
     };
     std::array<mixer_layer, NL> mixers;
+
+    // Reusable work buffers (grown lazily only when active; avoids per-call page faults during prefill)
+    mutable std::vector<float> sc_cat;
+    mutable std::vector<float> sc_shat;
+    mutable std::vector<float> sc_rms;
+    mutable std::vector<float> sc_delta;
+    mutable std::vector<float> sc_lo;
+    mutable std::vector<float> sc_u;
 };
 
 loop_adapter::loop_adapter() : p_(std::make_unique<Impl>()) {}
@@ -163,8 +184,7 @@ loop_adapter::~loop_adapter() = default;
 
 bool loop_adapter::load(const std::string& model_dir) {
     Impl& P = *p_;
-    P.is_active = false;
-    P.num_passes = 1;
+    P = Impl{};
 
     int env_passes = -1;
     if (const char* ep = std::getenv("FLM_QWEN4_LOOP_PASSES"); ep && ep[0] != '\0') {
@@ -195,7 +215,9 @@ bool loop_adapter::load(const std::string& model_dir) {
             }
         }
         if (const char* eo = std::getenv("FLM_QWEN4_LOOP_CD_OMEGA"); eo && eo[0] != '\0') {
-            P.cd_omega = std::strtof(eo, nullptr);
+            char* end = nullptr;
+            const float v = std::strtof(eo, &end);
+            if (end != eo && std::isfinite(v)) P.cd_omega = v;
         }
 
         if (P.core_start < 0 || P.core_end > NL || P.core_start >= P.core_end) {
@@ -271,7 +293,10 @@ bool loop_adapter::load(const std::string& model_dir) {
         const int max_passes = avail_extra + 1;
         int want_passes = (env_passes > 0) ? env_passes : (manifest_passes > 1 ? manifest_passes : max_passes);
         P.num_passes = std::clamp(want_passes, 1, max_passes);
-        if (P.num_passes <= 1) return false;
+        if (P.num_passes <= 1) {
+            P = Impl{};
+            return false;
+        }
 
         // Load shared workspace entry weights
         P.norm_a_w = load_vec_hcd("workspace_entry.norm_a.weight");
@@ -319,8 +344,7 @@ bool loop_adapter::load(const std::string& model_dir) {
         return true;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "qwen4_moe: failed to load loop sidecar %s (%s); looping disabled\n", path.c_str(), e.what());
-        P.is_active = false;
-        P.num_passes = 1;
+        P = Impl{};
         return false;
     }
 }
@@ -335,20 +359,27 @@ bool loop_adapter::has_mixer(int layer_idx) const {
 float loop_adapter::cd_omega() const { return p_->cd_omega; }
 
 void loop_adapter::workspace_entry(int pass_idx, const float* anchor, const float* s_prev, float* out, int T) const {
+    if (T <= 0) return;
     const Impl& P = *p_;
     const auto& G = P.entry_gates.at(pass_idx - 1);
 
-    std::vector<float> cat((size_t)T * 2 * HCD);
-    std::vector<float> s_hat((size_t)T * HCD);
-    std::vector<float> rms_a_buf((size_t)T * HC);
+    const size_t n_hcd = (size_t)T * HCD;
+    if (P.sc_cat.size() < 2 * n_hcd) P.sc_cat.resize(2 * n_hcd);
+    if (P.sc_shat.size() < n_hcd) P.sc_shat.resize(n_hcd);
+    if (P.sc_rms.size() < (size_t)T * HC) P.sc_rms.resize((size_t)T * HC);
+    if (P.sc_delta.size() < n_hcd) P.sc_delta.resize(n_hcd);
+    float* const cat = P.sc_cat.data();
+    float* const s_hat = P.sc_shat.data();
+    float* const rms_a_buf = P.sc_rms.data();
+    float* const delta = P.sc_delta.data();
 
-    #pragma omp parallel for schedule(static) if (T >= 4)
-    for (int t = 0; t < T; ++t) {
+    par_for(T, [&](int64_t t64) {
+        const int t = (int)t64;
         const float* at = anchor + (size_t)t * HCD;
         const float* st = s_prev + (size_t)t * HCD;
-        float* ns = cat.data() + (size_t)t * 2 * HCD;
+        float* ns = cat + (size_t)t * 2 * HCD;
         float* na = ns + HCD;
-        float* sh = s_hat.data() + (size_t)t * HCD;
+        float* sh = s_hat + (size_t)t * HCD;
         for (int h = 0; h < HC; ++h) {
             const float ra = stream_rms(at + h * D, D, EPS);
             const float rs = stream_rms(st + h * D, D, EPS);
@@ -364,17 +395,16 @@ void loop_adapter::workspace_entry(int pass_idx, const float* anchor, const floa
                 sh[h * D + d] = nsv * ra;
             }
         }
-    }
+    }, T >= 4);
 
-    std::vector<float> delta((size_t)T * HCD);
-    lowrank_proj(cat.data(), T, 2 * HCD, P.entry_rank, HCD,
-                 P.entry_a_rows.data(), P.entry_b_rows.data(), delta.data());
+    lowrank_proj(cat, T, 2 * HCD, P.entry_rank, HCD,
+                 P.entry_a_rows.data(), P.entry_b_rows.data(), delta, P.sc_lo);
 
-    #pragma omp parallel for schedule(static) if (T >= 4)
-    for (int t = 0; t < T; ++t) {
+    par_for(T, [&](int64_t t64) {
+        const int t = (int)t64;
         const float* at = anchor + (size_t)t * HCD;
-        const float* sh = s_hat.data() + (size_t)t * HCD;
-        const float* dt = delta.data() + (size_t)t * HCD;
+        const float* sh = s_hat + (size_t)t * HCD;
+        const float* dt = delta + (size_t)t * HCD;
         float* ot = out + (size_t)t * HCD;
         for (int h = 0; h < HC; ++h) {
             const float scale = P.delta_rms_match
@@ -387,35 +417,41 @@ void loop_adapter::workspace_entry(int pass_idx, const float* anchor, const floa
                 ot[idx] = at[idx] + gs[d] * (sh[idx] - at[idx]) + gm[d] * (dt[idx] * scale);
             }
         }
-    }
+    }, T >= 4);
 }
 
 void loop_adapter::cross_pass_mix(int pass_idx, int layer_idx, float* x, const float* m_prev, int T) const {
+    if (T <= 0) return;
     const Impl& P = *p_;
+    if (layer_idx < 0 || layer_idx >= NL) return;
     const auto& M = P.mixers[layer_idx];
     if (!M.present) return;
     const auto& G = M.gates.at(pass_idx - 1);
 
-    std::vector<float> u((size_t)T * HCD);
-    #pragma omp parallel for schedule(static) if (T >= 4)
-    for (int t = 0; t < T; ++t) {
+    const size_t n_hcd = (size_t)T * HCD;
+    if (P.sc_u.size() < n_hcd) P.sc_u.resize(n_hcd);
+    if (P.sc_delta.size() < n_hcd) P.sc_delta.resize(n_hcd);
+    float* const u = P.sc_u.data();
+    float* const delta = P.sc_delta.data();
+
+    par_for(T, [&](int64_t t64) {
+        const int t = (int)t64;
         const float* mt = m_prev + (size_t)t * HCD;
-        float* ut = u.data() + (size_t)t * HCD;
+        float* ut = u + (size_t)t * HCD;
         for (int h = 0; h < HC; ++h) {
             const float inv_rm = 1.0f / stream_rms(mt + h * D, D, EPS);
             const float* nw = M.norm_w.data() + h * D;
             for (int d = 0; d < D; ++d) ut[h * D + d] = mt[h * D + d] * inv_rm * nw[d];
         }
-    }
+    }, T >= 4);
 
-    std::vector<float> delta((size_t)T * HCD);
-    lowrank_proj(u.data(), T, HCD, P.mixer_rank, HCD,
-                 M.mix_a_rows.data(), M.mix_b_rows.data(), delta.data());
+    lowrank_proj(u, T, HCD, P.mixer_rank, HCD,
+                 M.mix_a_rows.data(), M.mix_b_rows.data(), delta, P.sc_lo);
 
-    #pragma omp parallel for schedule(static) if (T >= 4)
-    for (int t = 0; t < T; ++t) {
+    par_for(T, [&](int64_t t64) {
+        const int t = (int)t64;
         float* xt = x + (size_t)t * HCD;
-        const float* dt = delta.data() + (size_t)t * HCD;
+        const float* dt = delta + (size_t)t * HCD;
         for (int h = 0; h < HC; ++h) {
             const float scale = P.delta_rms_match
                                     ? (stream_rms(xt + h * D, D, EPS) / stream_rms(dt + h * D, D, EPS))
@@ -427,14 +463,14 @@ void loop_adapter::cross_pass_mix(int pass_idx, int layer_idx, float* x, const f
                 xt[idx] = k[d] * xt[idx] + g[d] * (dt[idx] * scale);
             }
         }
-    }
+    }, T >= 4);
 }
 
 void loop_adapter::apply_loop_cd(float* m_prev, const float* m_ref, int T) const {
     const float w = p_->cd_omega;
-    if (w == 0.0f) return;
-    #pragma omp parallel for schedule(static) if (T >= 4)
-    for (int t = 0; t < T; ++t) {
+    if (T <= 0 || w == 0.0f) return;
+    par_for(T, [&](int64_t t64) {
+        const int t = (int)t64;
         float* mp = m_prev + (size_t)t * HCD;
         const float* mr = m_ref + (size_t)t * HCD;
         for (int h = 0; h < HC; ++h) {
@@ -446,7 +482,7 @@ void loop_adapter::apply_loop_cd(float* m_prev, const float* m_ref, int T) const
             const float sc = rms_before / rms_after;
             for (int d = 0; d < D; ++d) mph[d] *= sc;
         }
-    }
+    }, T >= 4);
 }
 
 }  // namespace q4m

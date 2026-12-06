@@ -388,7 +388,7 @@ struct model::state {
 
     // a pass's work buffers, not sequence state: grown to the largest pass and kept (a fresh 64 MB vector per block
     // costs its page faults every time), never cleared; every user writes what it reads
-    enum { SC_RES, SC_X, SC_OUT, SC_XN, SC_GATE, SC_Y, SC_A, SC_B, SC_C, SC_D, SC_O, SC_N };
+    enum { SC_RES, SC_X, SC_OUT, SC_XN, SC_GATE, SC_Y, SC_A, SC_B, SC_C, SC_D, SC_O, SC_LOOP_ANCHOR, SC_LOOP_M0, SC_LOOP_MPREV, SC_N };
     std::vector<float> scratch[SC_N];
     // the PLE block's table rows and products of a pass (posted on side for a decode pass: they read the ids only)
     std::vector<float> ple_emb, ple_key, ple_value;
@@ -453,16 +453,29 @@ void model::set_max_length(int max_len) {
         s.extra_pass.resize((size_t)n_extra);
         for (int ep_i = 0; ep_i < n_extra; ep_i++) {
             auto& ep = s.extra_pass[ep_i];
-            for (int il = cs; il < ce; il++) {
-                if (is_attn(il)) {
-                    const int a = il / 4;
-                    ep.kc[a].resize((size_t)max_len * KVD);
-                    ep.vc[a].resize((size_t)max_len * KVD);
-                    ep.idx_raw[a].resize((size_t)max_len * IDX_DH);
-                    ep.idx_pool[a].resize((size_t)(max_len / IDX_POOL + 1) * IDX_DH);
+            for (int il = 0; il < NL; il++) {
+                if (il >= cs && il < ce) {
+                    if (is_attn(il)) {
+                        const int a = il / 4;
+                        ep.kc[a].resize((size_t)max_len * KVD);
+                        ep.vc[a].resize((size_t)max_len * KVD);
+                        ep.idx_raw[a].resize((size_t)max_len * IDX_DH);
+                        ep.idx_pool[a].resize((size_t)(max_len / IDX_POOL + 1) * IDX_DH);
+                    } else {
+                        if (ep.conv[il].empty()) ep.conv[il].assign((size_t)(GCONV - 1) * GCONV_CH, 0.0f);
+                        if (ep.ssm[il].empty()) ep.ssm[il].assign((size_t)GV_H * GDH * GDH, 0.0f);
+                    }
                 } else {
-                    if (ep.conv[il].empty()) ep.conv[il].assign((size_t)(GCONV - 1) * GCONV_CH, 0.0f);
-                    if (ep.ssm[il].empty()) ep.ssm[il].assign((size_t)GV_H * GDH * GDH, 0.0f);
+                    if (is_attn(il)) {
+                        const int a = il / 4;
+                        ep.kc[a].clear();
+                        ep.vc[a].clear();
+                        ep.idx_raw[a].clear();
+                        ep.idx_pool[a].clear();
+                    } else {
+                        ep.conv[il].clear();
+                        ep.ssm[il].clear();
+                    }
                 }
             }
         }
@@ -479,14 +492,25 @@ void model::reset() { s_->clear(); }
 // complete pools among them; the recurrent state (conv, ssm, ple_hist) is whole. Rows past the length are left as
 // they are: every reader stops at position().
 // =============================================================================
-size_t snapshot::bytes(int length, int from) {
+size_t snapshot::bytes(int length, int from, int extra_passes, int core_start, int core_end) {
     const size_t rows = length > from ? (size_t)(length - from) : 0;
     const size_t pools = length > from ? (size_t)(length / IDX_POOL - from / IDX_POOL) : 0;
+    const size_t gdn_fixed = ((size_t)(GCONV - 1) * GCONV_CH + (size_t)GV_H * GDH * GDH) * sizeof(float);
+    const size_t attn_row = 2 * KVD * sizeof(u16) + IDX_DH * sizeof(float);
     size_t fixed = (size_t)PLE_HIST * HCD * sizeof(float);
     for (int il = 0; il < NL; il++)
-        if (!is_attn(il)) fixed += ((size_t)(GCONV - 1) * GCONV_CH + (size_t)GV_H * GDH * GDH) * sizeof(float);
-    const size_t row = 3 * sizeof(int) + (size_t)N_ATTN * (2 * KVD * sizeof(u16) + IDX_DH * sizeof(float));
-    return fixed + (size_t)std::max(length, 0) * sizeof(int) + rows * row + pools * N_ATTN * IDX_DH * sizeof(float);
+        if (!is_attn(il)) fixed += gdn_fixed;
+    size_t extra = 0;
+    if (extra_passes > 0 && core_start >= 0 && core_end <= NL && core_start < core_end) {
+        size_t core_attn = 0, core_gdn = 0;
+        for (int il = core_start; il < core_end; il++) {
+            if (is_attn(il)) core_attn++;
+            else core_gdn++;
+        }
+        extra = (size_t)extra_passes * (core_gdn * gdn_fixed + rows * core_attn * attn_row + pools * core_attn * IDX_DH * sizeof(float));
+    }
+    const size_t row = 3 * sizeof(int) + (size_t)N_ATTN * attn_row;
+    return fixed + (size_t)std::max(length, 0) * sizeof(int) + rows * row + pools * N_ATTN * IDX_DH * sizeof(float) + extra;
 }
 
 namespace {
@@ -526,6 +550,7 @@ int model::save(snapshot& out, int kv_from) const {
     for (size_t p = 0; p < s.extra_pass.size(); p++) {
         const auto& src = s.extra_pass[p];
         auto& dst = out.extra_pass[p];
+        dst = snapshot::pass_state{};
         for (int a = 0; a < N_ATTN; a++) {
             if (!src.kc[a].empty()) {
                 copy_rows(dst.kc[a], src.kc[a], from, L, KVD);
@@ -545,8 +570,23 @@ int model::save(snapshot& out, int kv_from) const {
 
 int model::load_rows(const snapshot& in) {
     state& s = *s_;
-    if (!in.filled || in.length > s.max_len) return -1;
+    if (!in.filled || in.length > s.max_len || in.kv_from < 0 || in.kv_from > in.length) return -1;
     if (in.extra_pass.size() != s.extra_pass.size()) return -1;
+    const size_t rows = (size_t)(in.length - in.kv_from);
+    const size_t pools = (size_t)(in.length / IDX_POOL - in.kv_from / IDX_POOL);
+    for (size_t p = 0; p < s.extra_pass.size(); p++) {
+        const auto& src = in.extra_pass[p];
+        const auto& dst = s.extra_pass[p];
+        for (int a = 0; a < N_ATTN; a++) {
+            if (!dst.kc[a].empty()) {
+                if (src.kc[a].size() != rows * KVD || src.vc[a].size() != rows * KVD ||
+                    src.idx_raw[a].size() != rows * IDX_DH || src.idx_pool[a].size() != pools * IDX_DH)
+                    return -1;
+            } else if (!src.kc[a].empty() || !src.vc[a].empty() || !src.idx_raw[a].empty() || !src.idx_pool[a].empty()) {
+                return -1;
+            }
+        }
+    }
     put_rows(s.pos, in.pos, in.kv_from, 3);
     for (int a = 0; a < N_ATTN; a++) {
         put_rows(s.kc[a], in.kc[a], in.kv_from, KVD);
@@ -1830,14 +1870,18 @@ void model::forward(const int* ids, int T, float* head, const inputs& in) {
         for (int il = 0; il < NL; il++) run_layer(il);
     } else {
         const int cs = loop_->core_start(), ce = loop_->core_end(), n_passes = loop_->num_passes();
+        const size_t res_n = (size_t)T * HCD;
+        float* const anchor = s.buf(state::SC_LOOP_ANCHOR, res_n);
+        float* const m_prev = s.buf(state::SC_LOOP_MPREV, res_n);
+        float* const m0 = loop_->cd_omega() != 0.0f ? s.buf(state::SC_LOOP_M0, res_n) : nullptr;
         // 1. Prelude [0, cs)
         for (int il = 0; il < cs; il++) run_layer(il);
-        std::vector<float> anchor(res, res + (size_t)T * HCD);
+        std::memcpy(anchor, res, res_n * sizeof(float));
 
         // 2. Core pass 0 [cs, ce)
         for (int il = cs; il < ce; il++) run_layer(il);
-        std::vector<float> m0(res, res + (size_t)T * HCD);
-        std::vector<float> m_prev = m0;
+        std::memcpy(m_prev, res, res_n * sizeof(float));
+        if (m0) std::memcpy(m0, res, res_n * sizeof(float));
 
         // 3. Recurrent core passes p = 1 .. n_passes - 1 with per-pass KV/GDN caches (O(1) RAII swap)
         struct pass_swap_guard {
@@ -1862,19 +1906,19 @@ void model::forward(const int* ids, int T, float* head, const inputs& in) {
             ~pass_swap_guard() { flip(); }
         };
         for (int p = 1; p < n_passes; p++) {
-            loop_->workspace_entry(p, anchor.data(), m_prev.data(), res, T);
+            loop_->workspace_entry(p, anchor, m_prev, res, T);
             {
                 pass_swap_guard swap_g(s, s.extra_pass[p - 1], cs, ce);
                 for (int il = cs; il < ce; il++) {
-                    if (loop_->has_mixer(il)) loop_->cross_pass_mix(p, il, res, m_prev.data(), T);
+                    if (loop_->has_mixer(il)) loop_->cross_pass_mix(p, il, res, m_prev, T);
                     run_layer(il);
                 }
             }
-            std::memcpy(m_prev.data(), res, (size_t)T * HCD * sizeof(float));
+            std::memcpy(m_prev, res, res_n * sizeof(float));
         }
 
         // 4. Optional LoopCD-Hidden extrapolation (omega == 0.0 is a no-op)
-        if (loop_->cd_omega() != 0.0f) loop_->apply_loop_cd(res, m0.data(), T);
+        if (m0) loop_->apply_loop_cd(res, m0, T);
 
         // 5. Coda [ce, NL)
         for (int il = ce; il < NL; il++) run_layer(il);

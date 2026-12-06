@@ -280,6 +280,7 @@ void model::load(const std::string& q4nx_path, const std::string& table_dir) {
     t.open(table, (size_t)f.meta_int("ple.table_offset"), n_rows, (size_t)f.meta_int("ple.table_row_bytes"),
            (size_t)f.meta_int("ple.table_file_size"));
     if (loop_) loop_->load(dir);
+    if (max_length() > 0) set_max_length(max_length());
 }
 
 void model::embed_token(int id, float* out) const {

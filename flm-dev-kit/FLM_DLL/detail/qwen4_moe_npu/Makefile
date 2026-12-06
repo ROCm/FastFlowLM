@@ -34,7 +34,9 @@ VERBOSE ?= 0
 
 TARGET = $(LIB_DIR)/libqwen4_moe_npu.so
 
-CXX ?= g++-13
+ifeq ($(origin CXX),default)
+CXX := g++-13
+endif
 include ../../flags.mk
 CXX_FLAGS := -std=c++20 -fPIC -Wall -O3 -fopenmp
 CXX_FLAGS += $(FLM_MARCH) -ffast-math
@@ -111,7 +113,7 @@ $(TARGET): $(OBJS)
 # --prefill <overlay.xclbin> a pass's products
 harness: directories
 	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/q4m_run tools/q4m_run.cpp qwen4_moe_host.cpp qwen4_moe_forward.cpp \
-		qwen4_moe_decode.cpp qwen4_moe_prefill.cpp $(LDFLAGS)
+		qwen4_moe_loop.cpp qwen4_moe_decode.cpp qwen4_moe_prefill.cpp $(LDFLAGS)
 
 clean:
 	rm -rf $(BUILD_DIR)
