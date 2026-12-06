@@ -112,6 +112,35 @@ program = "dqmm_mxwr dqmm_mxws"
 api = "linear_metadata"
 status = "general"
 
+[designs.q8_1]
+namespace = "dqmm_q8_1"
+programs = ["dqmm_q8", "dqmm_q8s"]
+kernels = ["dqmm_q8", "dqmm_q8s"]
+seq = "host/dqmm_q8_1_seq.hpp"
+config = "configs/q8_1.toml"
+tests = ["test_dqmm_q8_1"]
+[designs.q8_1.asms]
+dqmm_q8 = ["kernel/asm/glus_asm.s", "kernel/asm/dq_scales.s", "kernel/asm/dq_words.s", "kernel/asm/q8_cvt.s", "kernel/asm/q8_leaf.s", "kernel/asm/q8_leaf32.s"]
+dqmm_q8s = ["kernel/asm/glus_asm.s", "kernel/asm/dq_scales.s", "kernel/asm/dq_words.s", "kernel/asm/q8_cvt.s", "kernel/asm/q8_leafs.s"]
+[designs.q8_1.io]
+in = { x = "q8_1", w = "q4k" }
+out = { y = "q8_1|bf16" }
+notes = "Programs dqmm_q8, dqmm_q8s. linear_metadata(K, L, N, glu, x, w, y, resident, y_bf16) and jobs_metadata."
+[[designs.q8_1.combo]]
+name = "q8_1_default"
+types = { x = "q8_1", w = "q4k", y = "q8_1" }
+mode = "y_bf16=0"
+program = "dqmm_q8 dqmm_q8s"
+api = "linear_metadata"
+status = "general"
+[[designs.q8_1.combo]]
+name = "ybf"
+types = { x = "q8_1", w = "q4k", y = "bf16" }
+mode = "y_bf16=1"
+program = "dqmm_q8 dqmm_q8s"
+api = "linear_metadata"
+status = "general"
+
 [presets.dqmm]
 design = "bf16"
 config = "config.toml"
@@ -127,3 +156,7 @@ config = "configs/q8w.toml"
 [presets.dqmm_mxw]
 design = "mxw"
 config = "configs/mxw.toml"
+
+[presets.dqmm_q8_1]
+design = "q8_1"
+config = "configs/q8_1.toml"

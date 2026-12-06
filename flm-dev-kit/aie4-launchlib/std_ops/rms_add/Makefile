@@ -11,4 +11,7 @@ test_io:
 	$(MAKE) test PKG=mxint8_r_mx33 DESIGN=mxint8 CONFIG=${OP_DIR}/io_configs/r_mx33.toml OP_BLD=${OP_DIR}/build/mxint8_r_mx33 ARGS="${ARGS}"
 	$(MAKE) test PKG=mxint8_no_h DESIGN=mxint8 CONFIG=${OP_DIR}/io_configs/out_h_none.toml OP_BLD=${OP_DIR}/build/mxint8_no_h ARGS="${ARGS}"
 	$(MAKE) test PKG=mxint8_r_mx33_no_h DESIGN=mxint8 CONFIG=${OP_DIR}/io_configs/r_mx33_out_h_none.toml OP_BLD=${OP_DIR}/build/mxint8_r_mx33_no_h ARGS="${ARGS}"
+	$(MAKE) test PKG=q8_1_r_q8_1 DESIGN=q8_1 CONFIG=${OP_DIR}/io_configs/r_q8_1.toml OP_BLD=${OP_DIR}/build/q8_1_r_q8_1 ARGS="${ARGS}"
+	$(MAKE) test PKG=q8_1_no_h DESIGN=q8_1 CONFIG=${OP_DIR}/io_configs/out_h_none.toml OP_BLD=${OP_DIR}/build/q8_1_no_h ARGS="${ARGS}"
+	$(MAKE) test PKG=q8_1_r_q8_1_no_h DESIGN=q8_1 CONFIG=${OP_DIR}/io_configs/r_q8_1_out_h_none.toml OP_BLD=${OP_DIR}/build/q8_1_r_q8_1_no_h ARGS="${ARGS}"
 .PHONY: test_io

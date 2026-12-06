@@ -13,3 +13,5 @@ KERNEL_HDRS += ${OP_DIR}/kernel/asm_row/attn_asm.s ${OP_DIR}/kernel/asm_row/fin_
 ${OP_BLD}/kernel/attn_prefill_row.o: ${OP_DIR}/kernel/asm_row/attn_asm.s ${OP_DIR}/kernel/asm_row/fin_asm.s
 ${OP_BLD}/kernel/attn_prefill_mx.o: ${OP_DIR}/kernel/asm_mx/attn_asm.s ${OP_DIR}/kernel/asm_row/fin_asm.s
 ${OP_BLD}/kernel/attn_prefill_mx_s.o: ${OP_DIR}/kernel/asm_mx/attn_asm_s.s ${OP_DIR}/kernel/asm_row/fin_asm.s
+${OP_BLD}/kernel/attn_prefill_q8.o: ${OP_DIR}/kernel/asm_row/attn_asm.s ${OP_DIR}/kernel/asm_row/fin_asm.s
+${OP_BLD}/kernel/attn_prefill_q8.o: KERNEL_ARGS += -Oz

@@ -748,6 +748,19 @@ Request: the MX engine needs MX36 x / bf16 y at the attention qkv (N 9216), the 
   - Apples-to-apples vs §10.4: `K = 2048, L = 8192, N = 8192`: `6,039.5 -> 5,142.1 us` (**`53.46 TOPS`, `+17.5 %`**); `K = 8192, L = 1536, N = 8192`: **`3,995.2 us` (`51.61 TOPS`)**; `K = 8192, L = 8192, N = 8192`: `26,782.5 -> 25,674.0 us` (**`42.82 TOPS`**); `K = 16384, L = 4096, N = 8192`: `49,767.8 -> 35,270.3 us` (**`31.17 TOPS`, `1.41x` faster** than `dqmm_mx` `k_parts`).
 - **Verification**: `make -C dqmm PKG=dqmm_mxint8 test` (`34/34` + `102`-call mixed `0 differ`), `make -C dqmm test` (all 7 `bf16` test binaries, `--dyn 1` default on `test_dqmm`), and both DLL engines (`make copy && make all`): 0 FAIL. (verified 2026-12-02, HW run)
 
+### 10.6 `dqmm_q8_1` K2 (`INT8 mmac.i`, `INT8_GRP in {64, 128, 256}`) and 35B evaluation (2026-12-04)
+
+- **Hand-scheduled convert asm** (`kernel/asm/gen_q8_cvt_asm.py` -> `q8_cvt.s`, `kernel/dqmm_q8_cvt.hpp`):
+  - `q8_quant_w` (`0x5a0 B`): 3 ZOL loops (`ops_sb1 II=3` 4-way, `ops_inv II=20`, `ops_sb2 II=4` 4-way). HW-verified rules: `vmaxr.f -> max` >= `+4` cyc (`+2` reads stale reg -> NaN), `vmul.f -> vconv.i8` >= `+6` cyc, S-slot `vconv.bf16` spacing >= `6` cyc, `st` reads at E5 (`+4`).
+  - `q8_quant_sub32` (`0x3a0 B`, `II=39`).
+  - Tested and rejected hand-asm `q8_rescale_x`: slower than Peano C `rescale_q8_to_xpack` (`562 vs 550 us` on `dqmm_q8`).
+- **Host cost calibration** (`host/dqmm_q8_1_seq.hpp`): calibrated `fill_us = 1.0 + 3.1 * INT8_NG` in `dqmm_q8s::choose_mode()` (unlocks `lb=4, groups=2` on `ybf` L=1024/2048) and `q8_chunk` / `q8_tile` in `dqmm_q8_1::cost_q8_us()` (routes `L >= 256` to `dqmm_q8s`).
+- **`INT8_GRP` sweep (`test_dqmm_q8_1 --calls 20`, 0 failures on all three; 4-layer `synth` on identical `/tmp/qwen36_4l.q4nx`)**:
+  - `G = 64` (`II=6/20/7`, PM free `696 / 388 B`): `ybf` L2048 N8192 `11,545 us (5.95 T)`, `Q8_1` `17,629 us (3.90 T)`, `moe_jobs_64` `4,075 us`, `vs_bf16 cos 0.99992`, 4-layer `L1024/L2048 = 773.6 / 1,229 ms`, `h cos 0.9884`, `router top-8 0.8508`.
+  - `G = 128` (`II=6/20/7`, PM free `568 / 228 B`): `ybf` `7,466 us (9.20 T)`, `Q8_1` `12,633 us (5.44 T)`, `moe_jobs_64` `3,202 us`, `vs_bf16 cos 0.99985`, 4-layer `L1024/L2048 = 616.6 / 974.9 ms`, `h cos 0.9878`, `router top-8 0.8506`.
+  - `G = 256` (`II=3/20/4`, PM free `536 / 164 B`): **`ybf` `4,873 us (14.10 T)`**, **`Q8_1` N9216 `9,041 us (8.55 T)`**, `moe_jobs_64/32 = 2,177 / 1,813 us`, `vs_bf16 cos 0.99975`, **4-layer `L1024/L2048 = 423.5 / 685.7 ms`** (`NPU runlists 174.1 ms` vs K1 `252.2 ms` = `-31 %`; `MoE jobs 504.1 ms` vs K1 `268.7 ms`), `h cos 0.9873` (> MX33 `0.9869`), `router top-8 0.8440` (> MX33 `0.8386`).
+- **Full 35B `G = 256` eval (`eval_mxint8/results/compare_20261204_q8_1_k2.md`)**: prefill `1k/2k/4k = 188.7 / 282.4 / 283.8 tok/s` (decode `55.64 / 54.23 / 52.66`); all-row KL **`0.00747`** (`-20.2 %` vs MX33 `0.00936`, better than K1 `0.00751`), prefill KL **`0.02486`** (`-5.2 %` vs MX33, `-51.3 %` vs K1 `0.05108`, max `1.263`), router misses **`2.518`** (`-5.3 %` vs MX33 across all 40 layers); free-run MMMU/DocVQA/BFCL-v3 = **`84.2 / 98.4 / 85.0 %`**. Next speed lever: hybrid K2 `dqmm_q8s` + K1 `dqmm_q8` (MoE jobs). (verified 2026-12-04, HW run)
+
 ### 10.6 Pure `MX33` (`33 B / 32`, zero `MX36` / zero `dqmm_ab_n`) migration (2026-12-02)
 
 - **Format & removal of `MX36` / `dqmm_ab_n`** (`op.toml`, `configs/mxint8.toml`, `iron/dqmm_mx*_design.py`, `kernel/`, `host/`):
@@ -777,3 +790,12 @@ Request: the MX engine needs MX36 x / bf16 y at the attention qkv (N 9216), the 
   - 4-layer `synth` MX33 (`L512/1024/2048`): **`44.90 / 58.43 / 93.29 ms`** (vs `56.6 / 67.5 / 110.5 ms` baseline, `-13.4%..-20.7%`); `--cpu 1` matches README Step 4 (`1024` `h 0.9869 / moe_out 0.9435 / logits 0.9933`, `2048` `h 0.9866 / moe_out 0.9434`). BF16 `--cpu 1` matches README to 5 decimals (`8/128/512/1024`).
   - Real 35B MX33 (`eval_mxint8/results/bench_mx_optA.md`): prefill **`1479.8 / 2035.2 / 2121.5 tok/s`** at `1k/2k/4k` (**`+17.2% / +14.9% / +15.6%`** over `1263.1 / 1771.8 / 1834.7`); decode `55.54 / 55.40 / 54.12 tok/s`.
   - Real 35B BF16 (`eval_mxint8/results/bench_bf16_optA.md`): prefill **`1304.3 / 1703.3 / 1798.1 tok/s`** at `1k/2k/4k` (`-0.6% / +1.8% / +1.2%` vs `1311.8 / 1673.7 / 1776.7`); decode `55.50 / 54.95 / 53.97 tok/s`.
+
+### 10.8 `dqmm_q8_1` K1 (`Q8_1 -> BF16` `mmac.f`) baseline, 35B evaluation, and INT8 `mmac.i` direction (2026-12-04)
+
+- **K1 baseline (`dqmm_q8`, `dqmm_q8s`)**: `Q8_1` input (`288 B / 256 values`, 32B aligned: `int8 qs[256] | bf16 d[8] | bf16 s[8]`), `Q4_K` weights, `Q8_1 | bf16` output. Hand-scheduled leaves (`gen_leaf_q8_asm.py` -> `q8_leaf.s`, `q8_leaf32.s`, `q8_leafs.s`) unpack each Q8_1 row inline `int8 -> fp32 -> bf16` into `mmac.f`.
+- **Measured 35B speed & fidelity (`eval_mxint8/results/compare_20261204_q8_1.md`, verified 2026-12-04, HW)**:
+  - Fidelity vs BF16 beats MX33: all-row KL **0.00751** vs 0.00936 (**-19.8 %**), decode KL **0.00727** vs 0.00926 (**-21.5 %**, lower on 18/19 MMMU questions), top-1 **98.3 %** vs 98.1 %, router mean misses **2.503** vs 2.659 (**-5.9 %**, lower on all 40 layers).
+  - Prefill speed is `4.9x` slower than MX33 (`286.8 / 371.8 / 373.4 tok/s` at 1k/2k/4k vs MX33 `1263.1 / 1771.8 / 1834.7 tok/s`; 4-layer `synth` L2048 `530.0 ms` vs `108.0 ms`: NPU runlists `252.2` vs `38.4 ms`, MoE jobs `268.7` vs `60.5 ms`).
+  - Root cause: `q8_leaf.s` / `q8_leafs.s` takes `583 cyc` per `kb` step (`~4,920 cyc/chunk` vs `330`/`473 cyc/chunk` on MX33 `mx_leaf`/`mx_leafs` and `~560 cyc/chunk` on BF16 `mm_steps`), because single-buffered `YF`/`YS`/`XBF` regs serialize inline `int8 -> fp32 -> bf16` dequant on every `W` panel, plus `lb <= 2` staging in `dqmm_q8s`.
+- **Approved next direction (user, 2026-12-04)**: redesign `dqmm_q8_1` using INT8 `mmac.i` (small KL loss vs K1 accepted) with flexible dataflow to reach MX33/BF16-class prefill speed.

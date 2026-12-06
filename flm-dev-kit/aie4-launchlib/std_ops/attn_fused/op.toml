@@ -61,3 +61,28 @@ config = "config.toml"
 [presets.attn_fused_mxint8]
 design = "mxint8"
 config = "config.toml"
+
+[designs.q8_1]
+namespace = "attn_fused_q8"
+programs = ["attn_fused_q8"]
+kernels = ["attn_fused_q8"]
+seq = "host/attn_fused_q8_1_seq.hpp"
+config = "config.toml"
+tests = ["test_attn_fused_q8_1"]
+default_config_test_ops = ["qk_norm_rope_q8_1"]
+[designs.q8_1.io]
+in = { pos = "attn_pos", qkv = "bf16", norm = "bf16" }
+out = { out = "bf16" }
+inout = { k = "q8_1", v = "q8_1" }
+notes = "As bf16, but the k, v cache rows are Q8_1 [KV_HEADS][kv_rows][HEAD_DIM/256 x 288 B]."
+[[designs.q8_1.combo]]
+name = "q8_1_default"
+types = { pos = "attn_pos", qkv = "bf16", norm = "bf16", out = "bf16", k = "q8_1", v = "q8_1" }
+mode = ""
+program = "attn_fused_q8"
+api = "metadata"
+status = "general"
+
+[presets.attn_fused_q8_1]
+design = "q8_1"
+config = "config.toml"

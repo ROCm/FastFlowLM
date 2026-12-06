@@ -64,3 +64,30 @@ config = "config.toml"
 [presets.gdn_prefill_mxint8]
 design = "mxint8"
 config = "config.toml"
+
+[designs.q8_1]
+namespace = "gdn_prefill_q8"
+programs = ["gdn_prefill_q8"]
+kernels = ["gdn_prefill_q8"]
+seq = "host/gdn_prefill_q8_1_seq.hpp"
+config = "config.toml"
+tests = ["test_gdn_prefill_q8"]
+header_ops = ["gdn_decode"]
+[designs.q8_1.asms]
+gdn_prefill_q8 = ["kernel/asm/pieces_asm.s", "kernel/asm/coef_asm.s", "kernel/asm/yo_asm.s", "kernel/asm/sub_asm.s", "kernel/asm/transpose_asm.s", "kernel/asm/ingest_asm.s", "kernel/asm/mmac_rows_asm.s", "kernel/asm/upd1_asm.s"]
+[designs.q8_1.io]
+in = { qkv = "q8_1", ab = "bf16", ab_w = "gdn_abw" }
+out = { o = "q8_1" }
+inout = { S = "gdn_state" }
+notes = "o has Lc rows (Q8_1); rows from V..Lc-1 are zero."
+[[designs.q8_1.combo]]
+name = "q8_1_default"
+types = { qkv = "q8_1", ab = "bf16", ab_w = "gdn_abw", o = "q8_1", S = "gdn_state" }
+mode = ""
+program = "gdn_prefill_q8"
+api = "metadata"
+status = "general"
+
+[presets.gdn_prefill_q8_1]
+design = "q8_1"
+config = "config.toml"

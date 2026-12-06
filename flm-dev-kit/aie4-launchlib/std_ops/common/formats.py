@@ -23,6 +23,8 @@ FORMAT_SPEC = {
     "yh_mx33":     (20, 1,    4,    "4 x L x D B", "rms_add_mxint8 out: plane y = packed mx33 rows [L][D / 32 * 33 B], plane h = bf16 [L][D]"),
     "q8w":         (21, 16384, 17408, "17408 B / chunk", "Q8_0 chunk of 64 rows x 256 k: d fp16 [8 blocks][64 rows], q int8 [8][64][32] (mvm q8w, dqmm q8w)"),
     "vmm_wb":      (22, 1,    2,    "2 B", "bf16 weight pack of vmm: 4 head tiles, then 3 shim streams of W pieces [step][64 n][32 k], bias in step 0"),
+    "q8_1":        (23, 256,  288,  "288 B / 256 values", "Q8_1 256-group: [256 int8][8 bf16 d][8 bf16 s] (36 B / 32 values, 32B-aligned)"),
+    "yh_q8_1":     (24, 1,    4,    "4 x L x D B", "rms_add_q8_1 out: plane y = packed q8_1 rows [L][D / 256 * 288 B], plane h = bf16 [L][D]"),
 }
 
 FORMATS = {k: (v[3], v[4]) for k, v in FORMAT_SPEC.items() if k != "none"}

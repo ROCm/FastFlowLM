@@ -90,3 +90,54 @@ config = "config.toml"
 [presets.rms_add_mxint8]
 design = "mxint8"
 config = "config.toml"
+
+[designs.q8_1]
+namespace = "rms_add_q8_1"
+programs = ["rms_add_q8_1"]
+kernels = ["rms_add_q8_1"]
+seq = "host/rms_add_q8_1_seq.hpp"
+config = "config.toml"
+tests = ["test_rms_add_q8_1"]
+[designs.q8_1.io]
+in = { x = "bf16", r = "bf16|q8_1", w = "bf16" }
+out = { y = "q8_1", out_h = "bf16|none", yh = "none|yh_q8_1" }
+notes = "sequence(L, x, r, w, y, h) or 5-arg sequence(L, x, r, w, yh). r is bf16 or q8_1; out_h is bf16 or none; yh is yh_q8_1 for 5-arg packed [y | h]."
+[[designs.q8_1.combo]]
+name = "q8_1_default"
+types = { x = "bf16", r = "bf16", w = "bf16", y = "q8_1", out_h = "bf16", yh = "-" }
+mode = ""
+program = "rms_add_q8_1"
+api = "metadata"
+status = "general"
+[[designs.q8_1.combo]]
+name = "q8_1_yh"
+types = { x = "bf16", r = "bf16", w = "bf16", y = "-", out_h = "-", yh = "yh_q8_1" }
+mode = "5-arg"
+program = "rms_add_q8_1"
+api = "metadata"
+status = "general"
+[[designs.q8_1.combo]]
+name = "q8_1_r_q8_1"
+types = { x = "bf16", r = "q8_1", w = "bf16", y = "q8_1", out_h = "bf16", yh = "-" }
+mode = "r=q8_1"
+program = "rms_add_q8_1"
+api = "metadata"
+status = "general"
+[[designs.q8_1.combo]]
+name = "q8_1_no_h"
+types = { x = "bf16", r = "bf16", w = "bf16", y = "q8_1", out_h = "none", yh = "-" }
+mode = "out_h=none"
+program = "rms_add_q8_1"
+api = "metadata"
+status = "general"
+[[designs.q8_1.combo]]
+name = "q8_1_r_q8_1_no_h"
+types = { x = "bf16", r = "q8_1", w = "bf16", y = "q8_1", out_h = "none", yh = "-" }
+mode = "r=q8_1,out_h=none"
+program = "rms_add_q8_1"
+api = "metadata"
+status = "general"
+
+[presets.rms_add_q8_1]
+design = "q8_1"
+config = "config.toml"

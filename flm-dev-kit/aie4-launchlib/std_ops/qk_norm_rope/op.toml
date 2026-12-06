@@ -59,3 +59,27 @@ config = "config.toml"
 [presets.qk_norm_rope_mxint8]
 design = "mxint8"
 config = "config.toml"
+
+[designs.q8_1]
+namespace = "qk_norm_rope_q8"
+programs = ["qk_norm_rope_q8"]
+kernels = ["qk_norm_rope_q8"]
+seq = "host/qk_norm_rope_q8_1_seq.hpp"
+config = "config.toml"
+tests = ["test_qk_norm_rope_q8_1"]
+[designs.q8_1.io]
+in = { pos = "int32", qkv = "q8_1", norm = "bf16", rope = "bf16" }
+out = { q = "q8_1" }
+inout = { k = "q8_1", v = "q8_1" }
+notes = "qkv, q, k, v rows are Q8_1 (288 B / 256 values). V passes through bit-exact without requantization."
+[[designs.q8_1.combo]]
+name = "q8_1_default"
+types = { pos = "int32", qkv = "q8_1", norm = "bf16", rope = "bf16", q = "q8_1", k = "q8_1", v = "q8_1" }
+mode = ""
+program = "qk_norm_rope_q8"
+api = "metadata"
+status = "general"
+
+[presets.qk_norm_rope_q8_1]
+design = "q8_1"
+config = "config.toml"
