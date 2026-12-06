@@ -86,6 +86,7 @@ class proj_tile_main(AIE_CT_IP):
         self.rtp_buffer = ctx.buffer(f"RTP_proj_mode_{self.ct_row}_{self.ct_col}", self.located_tile, self.rtp_ty, use_write_rtp = True, use_address = rtp_address)
         self.y_cons_ping_lock = aie.lock(self.ct, lock_id = 7, init = 0)
         self.y_cons_pong_lock = aie.lock(self.ct, lock_id = 8, init = 0)
+        self.y_grant_lock = aie.lock(self.ct, lock_id = 9, init = 0)
         
         self.proj = ctx.func("proj_main", [self.m_pkt_ty, self.linear_w_ty, self.x_slice_ty, self.m_pkt_ty, self.linear_w_ty, self.x_slice_ty, np.int32, self.rtp_ty])
 

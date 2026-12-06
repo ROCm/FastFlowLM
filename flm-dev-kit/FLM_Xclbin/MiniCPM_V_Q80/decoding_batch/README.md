@@ -35,6 +35,35 @@ make host
 ./run.exe --stateless --xclbin build/QWEN3_5_08B_Q80_SL/xclbins/layer.xclbin --model-path <models>/MiniCPM-V-4.7-1B-Q80-NPU2 --lm-head-in-layer
 ```
 
+## Several sequences per run (`decoding_batch`, Q8_0 only)
+
+`decoding_batch` is a copy of `decoding` whose projection cores can read each weight block once for up to `BATCH_ROWS_MAX` (8)
+sequences. With 1 row every core runs the same code as `decoding`.
+
+- RTP words: `RTP_proj_mode[1]` and `RTP_rms_mode[1]` = rows in this run (0 or 1 = one sequence), `RTP_rms_mode[2]` = 1 skips the
+  final norm in lm_head mode (test only). The host writes them in `_set_modes` (`run_rows`, `run_raw`); every layer run writes 1.
+- Projection core: `mvm_rows()` takes `rows` x slices per 256-column chunk, then `_Q80_rows_any()` (`kernels/q8_core.h`) converts the
+  int8 block to bf16 once per 32-column group and runs each row's MAC chain on it, up to 5 rows per pass (more spill the
+  accumulators). Each row keeps `_Q80_x_bf16`'s operation order, so it is bit-identical to the row run alone. `phase()` is
+  `noinline` so `mvm()` is not copied into every call site (program memory: 7,360 bytes instead of 13,424).
+- rms core, lm_head mode with rows > 1: rows arrive one after another in x (D values each), are normed into two 4-row staging
+  buffers, and go out per 512-row round as `rows` packets per 256-column chunk (`send_rows_interleaved`). Logits come back as
+  `[round][row][512]`.
+- Peano does not keep plain stores in order with `_lock_release` / `_lock_acquire`: in the first version the packet header
+  store (the same value every packet) was moved out of the send loop, so after a layer run (header = "to IT") the
+  lm_head packets went to the wrong place and the run stalled. The packet fill is a noinline function now.
+- The neighbour core of a combo pair writes its half of each y packet into the main core's buffer. With several packets
+  in a row, one core could take both of a buffer's tokens and overwrite it before the DMA sent it, so `mvm_rows()` uses
+  `send_y_paired()`: the main core takes both tokens and grants the neighbour its half (lock 9, `y_grant_lock`).
+- Only lm_head mode runs rows > 1 for now; the layer modes need per-sequence x routing on the other cores.
+- `host/q80_rows_model.cpp`: x86 copy of the core math (one row, and many rows) for the tests below.
+
+```bash
+./run.exe --stateless --model-path <models>/MiniCPM-V-4.7-1B-Q80-NPU2 --model-check                     # x86: batched == one row
+./run.exe --stateless --xclbin <layer.xclbin> --model-path <models>/MiniCPM-V-4.7-1B-Q80-NPU2 --raw-check 8   # NPU lm_head vs x86
+./run.exe --stateless --xclbin <layer.xclbin> --model-path <models>/MiniCPM-V-4.7-1B-Q80-NPU2 --batch 4 --steps 64 --prompts a.txt,b.txt
+```
+
 ## bf16 weights (`MODEL_TYPE=QWEN3_5_08B_BF16`, `QWEN3_5_08B_BF16_SL`)
 
 - `models/qwen3.5-08b-bf16.h`: the 0.8B shape with `QUANT_TYPE` and `AB_QUANT_TYPE` = `__BF16__`. The projections, `ssm_alpha/beta`

@@ -44,6 +44,9 @@ build/$(HOST_C_TARGET): $(HOST_OBJECTS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXX_FLAGS) $^ -o $@ $(LDFLAGS)
 
+# the Q8_0 model must round exactly like the NPU: no fast-math, no contracted multiply-adds besides its own fmaf
+build/host_obj/q80_rows_model.o: CXX_FLAGS += -fno-fast-math -ffp-contract=off
+
 build/host_obj/%.o: %.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXX_FLAGS) -c $< -o $@

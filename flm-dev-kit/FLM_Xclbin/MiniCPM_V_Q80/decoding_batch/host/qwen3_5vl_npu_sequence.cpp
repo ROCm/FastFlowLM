@@ -24,9 +24,12 @@ void qwen3_5vl_npu_sequence::_set_modes(npu_sequence* seq, int proj_mode, int rm
     }
     for (npu_tiles tile : proj_tiles){
         seq->rtp_write(tile, proj_mode_addr, proj_mode);
+        seq->rtp_write(tile, proj_mode_addr + 4, run_rows);
         seq->rtp_write(tile, ct_lock_base + 16 * proj_rtp_lock_id, 1);
     }
     seq->rtp_write(rms_tile, rms_mode_addr, rms_mode);
+    seq->rtp_write(rms_tile, rms_mode_addr + 4, run_rows);
+    seq->rtp_write(rms_tile, rms_mode_addr + 8, run_raw);
     seq->rtp_write(rms_tile, ct_lock_base + 16 * proj_rtp_lock_id, 1);
     if (stateless && proj_mode != proj_mode_lm_head){   // the lm_head run does not use the gate core: it stays parked on its RTP lock
         seq->rtp_write(gate_tile, gate_mode_addr, proj_mode == proj_mode_attn ? gate_mode_attn : gate_mode_linear);
@@ -711,14 +714,19 @@ void qwen3_5vl_npu_sequence::gen_lm_head_seq(npu_sequence* seq, int VOCAB_SIZE, 
     seq->cmds2seq();
 }
 
-void qwen3_5vl_npu_sequence::gen_lm_head_in_layer_seq(npu_sequence* seq){
-    const uint32_t rows = desc->get_lm_head_in_layer_rows();
+void qwen3_5vl_npu_sequence::gen_lm_head_in_layer_seq(npu_sequence* seq, int batch_rows, bool raw){
+    // batch_rows sequences: x holds them one after another; the logits come back per 512-row round, one block per sequence
+    const uint32_t rows = desc->get_lm_head_in_layer_rows() * (uint32_t)batch_rows;
     const uint32_t stream_size = desc->get_lm_head_in_layer_w_size() / qwen3_5vl_desc::lm_head_streams / sizeof(bf16);
     const uint32_t columns = 4;
     seq->clear_cmds();
+    run_rows = batch_rows;
+    run_raw = raw ? 1 : 0;
     _set_modes(seq, proj_mode_lm_head, rms_mode_lm_head);
+    run_rows = 1;
+    run_raw = 0;
 
-    _send_hidden_states(seq);
+    _send_hidden_states(seq, batch_rows);
     seq->npu_dma_memcpy_nd(
         sizeof(bf16),
         w_rms_arg_idx,
@@ -825,8 +833,8 @@ void qwen3_5vl_npu_sequence::_gen_sequence(npu_sequence* seq, int L) {
     seq->cmds2seq();
 }
 
-void qwen3_5vl_npu_sequence::_send_hidden_states(npu_sequence* seq){
-    // send x
+void qwen3_5vl_npu_sequence::_send_hidden_states(npu_sequence* seq, int rows){
+    // send x (rows vectors one after another)
     seq->npu_dma_memcpy_nd(
         sizeof(bf16),
         xy_arg_idx,
@@ -835,7 +843,7 @@ void qwen3_5vl_npu_sequence::_send_hidden_states(npu_sequence* seq){
         bd_0,
         it_channel_0,
         {0, 0, 0, 0},
-        {1, 1, 1, (uint32_t)desc->D},
+        {1, 1, 1, (uint32_t)desc->D * (uint32_t)rows},
         {0, 0, 0, 1},
         0, 0, false, aggressive_cache
     );

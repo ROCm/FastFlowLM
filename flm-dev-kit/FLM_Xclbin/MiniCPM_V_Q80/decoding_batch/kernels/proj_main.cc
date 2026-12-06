@@ -18,6 +18,7 @@ constexpr int y_prod_pong_lock = 5;
 constexpr int rtp_available_lock = 6;
 constexpr int y_cons_ping_lock = 7;
 constexpr int y_cons_pong_lock = 8;
+constexpr int y_grant_lock = 9;
 // phase 1: qkv proj, D -> (D + D // 2) to RoPE
 // phase 2: o_proj, D -> D to rms_residual
 // phase 3: up/gate proj, D -> D * 8 to MT_GLU
@@ -244,6 +245,84 @@ void mvm(
     }
 }
 
+#if QUANT_TYPE == __Q8_0__
+/// @brief send_y for back-to-back packets (mvm_rows): the main core takes both of the buffer's tokens and grants the
+/// neighbour its half, so neither core can write a buffer again before the DMA has sent it.
+static inline void send_y_paired(
+    float* y_acc,
+    bf16 * y_ping,
+    bf16 * y_pong,
+    const int32_t send_x_output,
+    const uint32 pkt_id
+) {
+    constexpr int m = QXNX_ROW_BLOCK_SIZE;
+    is_y_ping = !is_y_ping;
+    bf16* y_using = is_y_ping ? y_ping : y_pong;
+    if (send_x_output != 0) {
+        if (is_y_ping) _lock_acquire(y_prod_ping_lock, 2); else _lock_acquire(y_prod_pong_lock, 2);
+        _lock_release(y_grant_lock);
+        *reinterpret_cast<uint32*>(y_using + 14) = pkt_id;
+        copy_float_to_bf16<m>(y_using + 16, y_acc);
+        if (is_y_ping) _lock_release(y_cons_ping_lock); else _lock_release(y_cons_pong_lock);
+    } else {
+        _down_lock_acquire(y_grant_lock);
+        copy_float_to_bf16<m>(y_using + 16 + m, y_acc);
+        if (is_y_ping) _down_lock_release(y_cons_ping_lock); else _down_lock_release(y_cons_pong_lock);
+    }
+}
+
+// The x slices and the running sums of a batched call (rows >= 2), one slot per row.
+alignas(aie::vector_decl_align) bf16 x_rows[BATCH_ROWS_MAX * QXNX_COL_BLOCK_SIZE];
+alignas(aie::vector_decl_align) float y_rows[BATCH_ROWS_MAX * QXNX_ROW_BLOCK_SIZE];
+
+/// @brief One projection phase for `rows` sequences at once (rows >= 2): each weight block is read once for all rows.
+///
+/// The x stream carries, for every 256-column block, one slice per row (row 0 first). Each slice is copied out of the
+/// x ping/pong right away, so the DMA keeps filling while the next slices arrive. The rows' y blocks leave one packet
+/// per row (row 0 first), each exactly what a one-row call would send for that row.
+__attribute__((noinline)) void mvm_rows(
+    int M, int K, int rows,
+    bf16 * x_ping,
+    bf16 * x_pong,
+    QUANT_BLOCK * w_ping,
+    QUANT_BLOCK * w_pong,
+    bf16 * y_ping,
+    bf16 * y_pong,
+    const int32_t send_x_output,
+    const uint32 pkt_id
+) {
+    constexpr int m = QXNX_ROW_BLOCK_SIZE;
+    constexpr int k = QXNX_COL_BLOCK_SIZE;
+    bf16* xs[BATCH_ROWS_MAX];
+    for (int r = 0; r < BATCH_ROWS_MAX; r++) {
+        xs[r] = x_rows + r * k;
+    }
+
+    for (int i = 0; i < M / m; i++) {
+        for (int r = 0; r < rows; r++) {
+            zero_vectorized<float, m>(y_rows + r * m);
+        }
+        for (int j = 0; j < K / k; j++) {
+            for (int r = 0; r < rows; r++) {
+                _lock_acquire(x_cons_lock);
+                is_x_ping = !is_x_ping;
+                bf16* x_using = is_x_ping ? x_ping : x_pong;
+                _memcpy<k * sizeof(bf16), 64>(reinterpret_cast<uint8*>(xs[r]), reinterpret_cast<uint8*>(x_using));
+                _lock_release(x_prod_lock);
+            }
+            _lock_acquire(w_cons_lock);
+            is_w_ping = !is_w_ping;
+            QUANT_BLOCK* w_using = is_w_ping ? w_ping : w_pong;
+            _Q80_rows_any(y_rows, xs, w_using, rows);
+            _lock_release(w_prod_lock);
+        }
+        for (int r = 0; r < rows; r++) {
+            send_y_paired(y_rows + r * m, y_ping, y_pong, send_x_output, pkt_id);
+        }
+    }
+}
+#endif
+
 #if QUANT_TYPE != __Q8_0__
 void mvm_q80_half(
     int M, int K,
@@ -296,6 +375,25 @@ void mvm_q80_half(
 #endif // QUANT_TYPE != __Q8_0__
 #endif // QUANT_TYPE == __BF16__
 
+/// @brief One phase: the one-row mvm() as before, or mvm_rows() when the run carries several sequences.
+__attribute__((noinline)) static void phase(
+    int rows, int M, int K,
+    bf16 * x_ping, bf16 * x_pong,
+    QUANT_BLOCK * w_ping, QUANT_BLOCK * w_pong,
+    bf16 * y_ping, bf16 * y_pong,
+    float * y_acc, bf16 * b_col_reduce_add,
+    const int32_t send_x_output, const uint32 pkt_id
+) {
+#if QUANT_TYPE == __Q8_0__
+    if (rows > 1) {
+        mvm_rows(M, K, rows, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, send_x_output, pkt_id);
+        return;
+    }
+#endif
+    (void)rows;
+    mvm(M, K, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, b_col_reduce_add, send_x_output, pkt_id);
+}
+
 extern "C" {
 
 
@@ -323,45 +421,50 @@ void proj_main(
 
     _lock_acquire(rtp_available_lock);
     const int mode = rtp[0];
+#if QUANT_TYPE == __Q8_0__
+    const int rows = batch_rows(rtp[1]);
+#else
+    const int rows = 1;
+#endif
     {
         if (mode == PROJ_MODE_LM_HEAD) {
 #if QUANT_TYPE == __BF16__ || QUANT_TYPE == __Q8_0__
-            mvm(LM_HEAD_ROWS / MVM_CORES, MODEL_DIM, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, b_col_reduce_add, send_x_output, pkt_id_to_out);
+            phase(rows, LM_HEAD_ROWS / MVM_CORES, MODEL_DIM, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, b_col_reduce_add, send_x_output, pkt_id_to_out);
 #else
             mvm_q80_half(LM_HEAD_ROWS / MVM_CORES, MODEL_DIM, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, send_x_output, pkt_id_to_out);
 #endif
         }
         else if (mode == PROJ_MODE_ATTN) {
             // phase 1: qkv proj, D -> (D + D / 2) to RoPE
-            mvm((DQ + DK + DV) / MVM_CORES, MODEL_DIM, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, b_col_reduce_add, send_x_output, pkt_id_to_rope);
+            phase(rows, (DQ + DK + DV) / MVM_CORES, MODEL_DIM, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, b_col_reduce_add, send_x_output, pkt_id_to_rope);
 
 
-            mvm(DQ / MVM_CORES, MODEL_DIM, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, b_col_reduce_add, send_x_output, pkt_id_to_aux);
+            phase(rows, DQ / MVM_CORES, MODEL_DIM, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, b_col_reduce_add, send_x_output, pkt_id_to_aux);
 
             // // phase 2: o proj, D -> D to  RMS
-            mvm(MODEL_DIM / MVM_CORES, DQ, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, b_col_reduce_add, send_x_output, pkt_id_to_aux);
+            phase(rows, MODEL_DIM / MVM_CORES, DQ, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, b_col_reduce_add, send_x_output, pkt_id_to_aux);
 
             // // phase 3: up/gate proj, D -> D * 8 to MT_GLU
-            mvm(2 * INTERMEDIATE_SIZE / MVM_CORES, MODEL_DIM, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, b_col_reduce_add, send_x_output, pkt_id_to_glu);
+            phase(rows, 2 * INTERMEDIATE_SIZE / MVM_CORES, MODEL_DIM, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, b_col_reduce_add, send_x_output, pkt_id_to_glu);
 
             // // phase 4.1 down-> 4D -> D, first D -> D
-            mvm(MODEL_DIM / MVM_CORES, INTERMEDIATE_SIZE, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, b_col_reduce_add, send_x_output, pkt_id_to_aux);
+            phase(rows, MODEL_DIM / MVM_CORES, INTERMEDIATE_SIZE, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, b_col_reduce_add, send_x_output, pkt_id_to_aux);
         }
         else{ // linear layer
             // phase 1: qkv proj, D -> (D + D / 2) to RoPE
-            mvm((Linear_DQ + Linear_DK + Linear_DV) / MVM_CORES, MODEL_DIM, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, b_col_reduce_add, send_x_output, pkt_id_to_conv);
+            phase(rows, (Linear_DQ + Linear_DK + Linear_DV) / MVM_CORES, MODEL_DIM, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, b_col_reduce_add, send_x_output, pkt_id_to_conv);
 
 
-            mvm(Linear_DV / MVM_CORES, MODEL_DIM, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, b_col_reduce_add, send_x_output, pkt_id_to_aux);
+            phase(rows, Linear_DV / MVM_CORES, MODEL_DIM, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, b_col_reduce_add, send_x_output, pkt_id_to_aux);
 
             // // phase 2: o proj, D -> D to  RMS
-            mvm(MODEL_DIM / MVM_CORES, Linear_DV, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, b_col_reduce_add, send_x_output, pkt_id_to_aux);
+            phase(rows, MODEL_DIM / MVM_CORES, Linear_DV, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, b_col_reduce_add, send_x_output, pkt_id_to_aux);
 
             // // phase 3: up/gate proj, D -> D * 8 to MT_GLU
-            mvm(2 * INTERMEDIATE_SIZE / MVM_CORES, MODEL_DIM, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, b_col_reduce_add, send_x_output, pkt_id_to_glu);
+            phase(rows, 2 * INTERMEDIATE_SIZE / MVM_CORES, MODEL_DIM, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, b_col_reduce_add, send_x_output, pkt_id_to_glu);
 
             // // phase 4.1 down-> 4D -> D, first D -> D
-            mvm(MODEL_DIM / MVM_CORES, INTERMEDIATE_SIZE, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, b_col_reduce_add, send_x_output, pkt_id_to_aux);
+            phase(rows, MODEL_DIM / MVM_CORES, INTERMEDIATE_SIZE, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, b_col_reduce_add, send_x_output, pkt_id_to_aux);
         }
     }
 }

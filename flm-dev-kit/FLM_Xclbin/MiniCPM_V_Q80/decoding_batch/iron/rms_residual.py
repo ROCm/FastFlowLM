@@ -48,7 +48,11 @@ class rms_residual_tile(AIE_CT_IP):
         self.ab_out_cons_lock = aie.lock(self.ct, lock_id = 8, init = 0)
         self.rtp_ty = np.ndarray[(8,), np.dtype[np.int32]]
         self.rtp_buffer = ctx.buffer(f"RTP_rms_mode_{self.ct_row}_{self.ct_col}", self.located_tile, self.rtp_ty, use_write_rtp = True, use_address = 36832)  # the allocator adds 32: the RTP lands at 36864, where the host writes the mode for every model size (D=2048 lands there by itself, D=1024 would land lower); the build checks the final address
-        self.core_func = ctx.func("rms_residual", [self.y_pkt_ty, self.x_ty, self.x_ty, self.w_ty, self.x_ty, self.x_ty, self.rtp_ty])
+        # batched lm_head: the rows' x, staged before they go out interleaved (rows 0-3 and 4-7; two 8 KB buffers fit the free gaps, one 16 KB buffer does not)
+        self.stage_ty = np.ndarray[(4 * model_config.D,), self.dtype]
+        self.stage_lo = ctx.buffer(tile = self.located_tile, dtype = self.stage_ty, name = f"rows_lo_{self.ct_row}_{self.ct_col}")
+        self.stage_hi = ctx.buffer(tile = self.located_tile, dtype = self.stage_ty, name = f"rows_hi_{self.ct_row}_{self.ct_col}")
+        self.core_func = ctx.func("rms_residual", [self.y_pkt_ty, self.x_ty, self.x_ty, self.w_ty, self.x_ty, self.x_ty, self.rtp_ty, self.stage_ty, self.stage_ty])
 
         # create mlir code
         self.__call__()
@@ -57,7 +61,7 @@ class rms_residual_tile(AIE_CT_IP):
         @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
-                self.core_func(self.y, self.x_ping, self.x_pong, self.w_buffer, self.y_out, self.x_buf, self.rtp_buffer)
+                self.core_func(self.y, self.x_ping, self.x_pong, self.w_buffer, self.y_out, self.x_buf, self.rtp_buffer, self.stage_lo, self.stage_hi)
         
         @aie.mem(self.ct)
         def mem_body(block):

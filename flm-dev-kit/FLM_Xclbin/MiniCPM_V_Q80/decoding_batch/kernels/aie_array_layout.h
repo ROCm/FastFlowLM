@@ -38,6 +38,16 @@ constexpr int pkt_id_to_conv     = 4;
 constexpr int pkt_id_to_aux      = 8;
 constexpr int pkt_id_to_glu      = 15;
 
+// Batched decode (decoding_batch): up to BATCH_ROWS_MAX sequences per run. The host writes the row count of a run into
+// word 1 of the projection RTP and of the rms RTP; 0 and 1 both mean one row (today's code path).
+#ifndef BATCH_ROWS_MAX
+#define BATCH_ROWS_MAX 8
+#endif
+static_assert(BATCH_ROWS_MAX >= 1 && BATCH_ROWS_MAX <= 8, "the rms core's row staging holds 8 rows");
+static inline int batch_rows(int rtp_value) {
+    return rtp_value < 1 ? 1 : (rtp_value > BATCH_ROWS_MAX ? BATCH_ROWS_MAX : rtp_value);
+}
+
 constexpr int pkt_id_rms_to_proj = 0;
 constexpr int pkt_id_rms_to_it   = 1;
 

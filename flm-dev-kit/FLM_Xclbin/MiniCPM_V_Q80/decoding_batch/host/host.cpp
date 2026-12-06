@@ -19,6 +19,8 @@
 #include "qwen3_5vl_model_def.hpp"
 #include "qwen3_5vl_npu_sequence.hpp"
 #include "cpu_ref.hpp"
+#include "q80_rows_model.hpp"
+#include <functional>
 
 namespace po = boost::program_options;
 using steady = std::chrono::steady_clock;
@@ -42,6 +44,13 @@ struct bench_args_t {
     bool no_proj_mode;
     bool stateless;
     uint32_t seed;
+    bool model_check;
+    int raw_check;
+    int batch;
+    int steps;
+    std::string prompts;
+    bool solo_only;
+    std::string hash_log;
 };
 
 struct layer_buffers_t {
@@ -74,6 +83,13 @@ static bool parse_args(int argc, char* argv[], bench_args_t& args) {
         ("lm-head-in-layer", po::bool_switch(&args.lm_head_in_layer), "lm_head as a 25th run in layer.xclbin: check logits vs CPU, then time it")
         ("no-proj-mode", po::bool_switch(&args.no_proj_mode), "Do not write the projection mode RTP (for xclbins built before it existed)")
         ("stateless", po::bool_switch(&args.stateless), "Drive an _SL xclbin (STATELESS_X): x in and out of every layer run, gate mode RTP")
+        ("model-check", po::bool_switch(&args.model_check), "CPU only: the x86 Q8_0 model, every layer projection, rows 1..8 at once vs one at a time")
+        ("raw-check", po::value<int>(&args.raw_check)->default_value(0), "lm_head without the final norm for 1..N rows: NPU vs the x86 model, batched vs one row, and timing")
+        ("batch", po::value<int>(&args.batch)->default_value(0), "Decode B prompts at once (layers per slot, one lm_head run for all), then each alone; compare")
+        ("steps", po::value<int>(&args.steps)->default_value(64), "Decode steps per prompt for --batch")
+        ("prompts", po::value<std::string>(&args.prompts)->default_value(""), "Comma-separated token-id files for --batch (slot b uses file b mod n, cut shorter for b >= n)")
+        ("solo-only", po::bool_switch(&args.solo_only), "With --batch: only the one-row decode (to compare two xclbins)")
+        ("hash-log", po::value<std::string>(&args.hash_log)->default_value(""), "With --batch: write one line per slot and step (token, logits hash)")
         ("gap-ms", po::value<int>(&args.gap_ms)->default_value(0), "Determinism test: pause between per-layer runs")
         ("seed,s", po::value<uint32_t>(&args.seed)->default_value(1234), "Random seed for cache, state and input");
     po::variables_map vm;
@@ -679,6 +695,457 @@ static bool output_is_sane(buffer<bf16>& x, int D) {
     return sum_abs > 0;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// decoding_batch tests: the x86 Q8_0 model (--model-check), the raw lm_head against it (--raw-check), batched decode (--batch)
+// ---------------------------------------------------------------------------------------------------------------------
+
+static uint16_t bf16_bits(const bf16& value) {
+    uint16_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+static std::vector<uint16_t> random_bf16_bits(size_t count, float range, std::mt19937& rng) {
+    std::uniform_real_distribution<float> dist(-range, range);
+    std::vector<uint16_t> out(count);
+    for (auto& v : out) {
+        v = q80_model::float_to_bf16_rne(dist(rng));
+    }
+    return out;
+}
+
+static uint64_t fnv_hash(const void* data, size_t bytes) {
+    uint64_t h = 1469598103934665603ull;
+    const unsigned char* b = static_cast<const unsigned char*>(data);
+    for (size_t i = 0; i < bytes; i++) {
+        h = (h ^ b[i]) * 1099511628211ull;
+    }
+    return h;
+}
+
+struct model_matrix_t {
+    std::string name;
+    int rows;
+    int cols;
+};
+
+static int run_model_check(qwen3_5vl_desc& desc, Q4NX& q4nx, uint32_t seed) {
+    const int D = desc.D;
+    std::vector<model_matrix_t> mats = {
+        {"model.layers.0.linear_attn.qkv_proj.weight", desc.Linear_DQ + desc.Linear_DK + desc.Linear_DV, D},
+        {"model.layers.0.self_attn.gate_proj.weight", desc.Linear_DV, D},
+        {"model.layers.0.linear_attn.ssm_out_proj.weight", D, desc.Linear_DV},
+        {"model.layers.0.mlp.up_proj.weight", desc.intermediate_size, D},
+        {"model.layers.0.mlp.gate_proj.weight", desc.intermediate_size, D},
+        {"model.layers.0.mlp.down_proj.weight", D, desc.intermediate_size},
+        {"model.layers.3.self_attn.q_proj.weight", 2 * desc.DQ, D},
+        {"model.layers.3.self_attn.k_proj.weight", desc.DK, D},
+        {"model.layers.3.self_attn.v_proj.weight", desc.DV, D},
+        {"model.layers.3.self_attn.o_proj.weight", D, desc.DQ},
+    };
+    std::mt19937 rng(seed);
+    int bad = 0;
+    std::cout << "\nx86 Q8_0 model: rows 1..8 at once (kernel's batched order) vs each row alone (kernel's one-row order)\n";
+    for (const auto& m : mats) {
+        buffer<u8> raw;
+        q4nx.load_weights(raw, m.name);
+        const int col_blocks = m.cols / q80_model::COL_BLOCK;
+        const int row_blocks = (int)(raw.size() / q80_model::CHUNK_BYTES / col_blocks);
+        const int out_rows = row_blocks * q80_model::ROW_BLOCK;
+        size_t diffs_all = 0;
+        uint64_t sample_hash = 0;
+        for (int rows = 1; rows <= 8; rows++) {
+            std::vector<std::vector<uint16_t>> x(rows), y_multi(rows, std::vector<uint16_t>(out_rows)), y_one(rows, std::vector<uint16_t>(out_rows));
+            std::vector<const uint16_t*> xs(rows);
+            std::vector<uint16_t*> ys(rows);
+            for (int r = 0; r < rows; r++) {
+                x[r] = random_bf16_bits(m.cols, 1.0f, rng);
+                xs[r] = x[r].data();
+                ys[r] = y_multi[r].data();
+            }
+            q80_model::matvec_rows(raw.data(), row_blocks, m.cols, xs.data(), ys.data(), rows);
+            for (int r = 0; r < rows; r++) {
+                q80_model::matvec_one_row(raw.data(), row_blocks, m.cols, x[r].data(), y_one[r].data());
+                for (int i = 0; i < out_rows; i++) {
+                    diffs_all += y_one[r][i] != y_multi[r][i];
+                }
+            }
+            if (rows == 8) {
+                sample_hash = fnv_hash(y_multi[7].data(), out_rows * sizeof(uint16_t));
+            }
+        }
+        bad += diffs_all != 0;
+        std::cout << "  " << std::left << std::setw(48) << m.name << std::right << std::setw(6) << out_rows << " x " << std::setw(4) << m.cols
+                  << "  differing values over rows 1..8: " << diffs_all << "  (row 7 hash " << std::hex << sample_hash << std::dec << ")\n";
+    }
+    std::cout << (bad ? "MODEL CHECK FAILED\n" : "model check: every row of every batched call equals its one-row call, bit for bit\n");
+    return bad;
+}
+
+static void deinterleave_logits(const bf16* npu, int rows, int lm_rows, std::vector<std::vector<uint16_t>>& out) {
+    constexpr int per_round = 512;
+    const int rounds = lm_rows / per_round;
+    out.assign(rows, std::vector<uint16_t>(lm_rows));
+    for (int round = 0; round < rounds; round++) {
+        for (int b = 0; b < rows; b++) {
+            const bf16* src = npu + ((size_t)round * rows + b) * per_round;
+            for (int k = 0; k < per_round; k++) {
+                out[b][(size_t)round * per_round + k] = bf16_bits(src[k]);
+            }
+        }
+    }
+}
+
+struct lm_head_rig_t {
+    buffer<u8> weights;
+    buffer<bf16> norm;
+    buffer<bf16> x_rows;
+    buffer<bf16> logits;
+    buffer<u8> raw;
+    int lm_rows = 0;
+};
+
+static lm_head_rig_t make_lm_head_rig(qwen3_5vl_desc& desc, npu_app& lm_app, Q4NX& q4nx, int max_rows) {
+    lm_head_rig_t rig;
+    rig.lm_rows = desc.get_lm_head_in_layer_rows();
+    rig.weights = lm_app.create_bo_buffer<u8>(desc.get_lm_head_in_layer_w_size());
+    rig.norm = lm_app.create_bo_buffer<bf16>(desc.D);
+    rig.x_rows = lm_app.create_bo_buffer<bf16>((size_t)desc.D * max_rows);
+    rig.logits = lm_app.create_bo_buffer<bf16>((size_t)rig.lm_rows * max_rows);
+    q4nx.load_weights(rig.raw, "lm_head.weight");
+    desc.reorder_cpy_lm_head_in_layer(rig.weights.data(), rig.raw);
+    rig.weights.sync_to_device();
+    buffer<bf16> norm_raw;
+    q4nx.load_weights(norm_raw, "model.norm.weight");
+    memcpy(rig.norm.data(), norm_raw.data(), desc.D * sizeof(bf16));
+    rig.norm.sync_to_device();
+    return rig;
+}
+
+static std::function<void()> g_before_lm_head;
+
+static double run_lm_head(qwen3_5vl_npu_sequence& sequence, npu_app& lm_app, lm_head_rig_t& rig, int rows, bool raw, int repeats = 1) {
+    if (g_before_lm_head) {
+        g_before_lm_head();
+    }
+    sequence.gen_lm_head_in_layer_seq(lm_app.seq(), rows, raw);
+    xrt::run run = lm_app.create_run(rig.x_rows, rig.weights, rig.norm, rig.norm, rig.logits);
+    double best = 1e30, sum = 0;
+    for (int i = 0; i < repeats; i++) {
+        auto t0 = steady::now();
+        run.start();
+        run.wait();
+        double ms = std::chrono::duration<double, std::milli>(steady::now() - t0).count();
+        best = std::min(best, ms);
+        sum += ms;
+    }
+    rig.logits.sync_from_device();
+    return sum / repeats;
+}
+
+static int run_raw_check(qwen3_5vl_desc& desc, qwen3_5vl_npu_sequence& sequence, npu_app& lm_app, Q4NX& q4nx, int max_rows, uint32_t seed) {
+    const int D = desc.D;
+    lm_head_rig_t rig = make_lm_head_rig(desc, lm_app, q4nx, max_rows);
+    const int stored_row_blocks = (int)(rig.raw.size() / q80_model::CHUNK_BYTES / (D / q80_model::COL_BLOCK));
+    const int stored_rows = stored_row_blocks * q80_model::ROW_BLOCK;
+    std::mt19937 rng(seed);
+    std::vector<std::vector<uint16_t>> x(max_rows);
+    for (int r = 0; r < max_rows; r++) {
+        x[r] = random_bf16_bits(D, 1.0f, rng);
+    }
+    auto load_x = [&](int first, int rows) {
+        for (int r = 0; r < rows; r++) {
+            memcpy(rig.x_rows.data() + (size_t)r * D, x[first + r].data(), D * sizeof(uint16_t));
+        }
+        rig.x_rows.sync_to_device();
+    };
+
+    // the x86 model of every row (the same for any batch size, as the model check shows)
+    std::vector<std::vector<uint16_t>> model(max_rows, std::vector<uint16_t>(stored_rows));
+    {
+        std::vector<const uint16_t*> xs(max_rows);
+        std::vector<uint16_t*> ys(max_rows);
+        for (int r = 0; r < max_rows; r++) {
+            xs[r] = x[r].data();
+            ys[r] = model[r].data();
+        }
+        auto t0 = steady::now();
+        q80_model::matvec_rows(rig.raw.data(), stored_row_blocks, D, xs.data(), ys.data(), max_rows);
+        header_print("info", "x86 model of the lm_head for " << max_rows << " rows: "
+                     << std::fixed << std::setprecision(1) << std::chrono::duration<double>(steady::now() - t0).count() << " s");
+    }
+
+    // each row alone (rows = 1, raw)
+    std::vector<std::vector<uint16_t>> alone(max_rows);
+    for (int r = 0; r < max_rows; r++) {
+        load_x(r, 1);
+        run_lm_head(sequence, lm_app, rig, 1, true);
+        std::vector<std::vector<uint16_t>> one;
+        deinterleave_logits(rig.logits.data(), 1, rig.lm_rows, one);
+        alone[r] = one[0];
+    }
+
+    int bad = 0;
+    size_t model_total = 0;
+    std::cout << "\nlm_head without the final norm (raw x), NPU vs x86 model and batched vs alone, " << stored_rows << " rows each:\n"
+              << " rows | values != model (all rows) | values != alone | rows past the table != 0 | ms raw | ms normed | GB/s normed\n";
+    for (int rows = 1; rows <= max_rows; rows++) {
+        load_x(0, rows);
+        double ms_raw = run_lm_head(sequence, lm_app, rig, rows, true, 1);
+        std::vector<std::vector<uint16_t>> got;
+        deinterleave_logits(rig.logits.data(), rows, rig.lm_rows, got);
+        size_t vs_model = 0, vs_alone = 0, tail = 0;
+        for (int b = 0; b < rows; b++) {
+            for (int i = 0; i < stored_rows; i++) {
+                vs_model += got[b][i] != model[b][i];
+                vs_alone += got[b][i] != alone[b][i];
+            }
+            for (int i = stored_rows; i < rig.lm_rows; i++) {
+                tail += got[b][i] != 0;
+            }
+        }
+        if (vs_alone != 0 || vs_model != 0) {
+            for (int b = 0; b < rows; b++) {
+                size_t n_model = 0, n_alone = 0;
+                std::vector<int> per_block(16, 0);
+                std::vector<int> first;
+                for (int i = 0; i < stored_rows; i++) {
+                    n_model += got[b][i] != model[b][i];
+                    if (got[b][i] != alone[b][i]) {
+                        n_alone++;
+                        per_block[(i % 512) / 32]++;
+                        if (first.size() < 6) first.push_back(i);
+                    }
+                }
+                std::cout << "      row " << b << ": != model " << n_model << ", != alone " << n_alone << ", per 32-row block of a round:";
+                for (int v : per_block) std::cout << " " << v;
+                std::cout << ", first at";
+                for (int v : first) std::cout << " " << v;
+                std::cout << "\n";
+                if (n_alone == 0 && n_model != 0) {
+                    int shown = 0;
+                    for (int i = 0; i < stored_rows && shown < 3; i++) {
+                        if (got[b][i] != model[b][i]) {
+                            std::cout << "        at " << i << ": npu " << std::hex << got[b][i] << " model " << model[b][i] << std::dec
+                                      << " (" << q80_model::bf16_bits_to_float(got[b][i]) << " vs " << q80_model::bf16_bits_to_float(model[b][i]) << ")\n";
+                            shown++;
+                        }
+                    }
+                }
+            }
+        }
+        ms_raw = run_lm_head(sequence, lm_app, rig, rows, true, 20);
+        double ms_norm = run_lm_head(sequence, lm_app, rig, rows, false, 20);
+        bad += (vs_alone + tail) != 0;
+        model_total += vs_model;
+        std::cout << std::setw(5) << rows << " | " << std::setw(26) << vs_model << " | " << std::setw(15) << vs_alone << " | "
+                  << std::setw(24) << tail << " | " << std::fixed << std::setprecision(3) << std::setw(6) << ms_raw << " | "
+                  << std::setw(9) << ms_norm << " | " << std::setprecision(1) << std::setw(11) << rig.weights.size() / ms_norm / 1e6
+                  << std::defaultfloat << "\n";
+    }
+    std::cout << (bad ? "RAW CHECK FAILED\n" : "raw check: batched == alone for every row, bit for bit\n");
+    std::cout << "x86 model vs NPU: " << model_total << " values differ in total (the model keeps the kernel's operation order, "
+              << "not every detail of the NPU's fp32 accumulate)\n";
+    return bad;
+}
+
+struct slot_t {
+    std::vector<layer_buffers_t> layers;
+    buffer<bf16> x;
+    std::vector<int> prompt;
+    int L = 0;
+    int token = 0;
+    std::vector<std::vector<bf16>> saved;
+};
+
+static std::vector<std::string> split_commas(const std::string& text) {
+    std::vector<std::string> out;
+    size_t start = 0;
+    while (start <= text.size()) {
+        size_t end = text.find(',', start);
+        if (end == std::string::npos) end = text.size();
+        if (end > start) out.push_back(text.substr(start, end - start));
+        start = end + 1;
+    }
+    return out;
+}
+
+static void run_slot_layers(qwen3_5vl_desc& desc, qwen3_5vl_npu_sequence& sequence, npu_app_manager* manager, npu_apps_t& apps,
+                            slot_t& slot, int position) {
+    sequence.gen_set_context(apps.set_layer_rtp.seq(), position + 1);
+    sequence.gen_layer_seq(apps.attn_layer.seq(), position + 1, true);
+    set_rope_position(slot.layers, desc, position);
+    xrt::runlist run = manager->create_runlist();
+    add_layer_runs(run, desc, apps, slot.layers, slot.x);
+    run.execute();
+    run.wait();
+}
+
+static int argmax_bits(const uint16_t* logits, int n) {
+    int best = 0;
+    float best_v = q80_model::bf16_bits_to_float(logits[0]);
+    for (int i = 1; i < n; i++) {
+        float v = q80_model::bf16_bits_to_float(logits[i]);
+        if (v > best_v) {
+            best_v = v;
+            best = i;
+        }
+    }
+    return best;
+}
+
+struct decode_trace_t {
+    std::vector<std::vector<int>> tokens;
+    std::vector<std::vector<uint64_t>> hashes;
+    double lm_ms = 0;
+    double layers_ms = 0;
+};
+
+static decode_trace_t decode_slots(qwen3_5vl_desc& desc, qwen3_5vl_npu_sequence& sequence, npu_app_manager* manager, npu_apps_t& apps,
+                                   npu_app& lm_app, lm_head_rig_t& rig, std::vector<slot_t>& slots, int steps, bool batched) {
+    const int D = desc.D;
+    const int B = (int)slots.size();
+    const int vocab = desc.vocab_size;
+    buffer<u8> lm_table;
+    decode_trace_t trace;
+    trace.tokens.assign(B, {});
+    trace.hashes.assign(B, {});
+    for (auto& slot : slots) {
+        for (size_t i = 0; i < slot.layers.size(); i++) {
+            memcpy(slot.layers[i].cache.data(), slot.saved[i].data(), slot.saved[i].size() * sizeof(bf16));
+            slot.layers[i].cache.sync_to_device();
+        }
+        slot.L = (int)slot.prompt.size() - 1;
+        slot.token = slot.prompt.back();
+    }
+    for (int step = 0; step < steps; step++) {
+        auto t0 = steady::now();
+        for (int b = 0; b < B; b++) {
+            set_x_to_token(slots[b].x, rig.raw, slots[b].token, D, desc.bf16_weights);
+            run_slot_layers(desc, sequence, manager, apps, slots[b], slots[b].L);
+            slots[b].x.sync_from_device();
+        }
+        trace.layers_ms += std::chrono::duration<double, std::milli>(steady::now() - t0).count();
+        std::vector<std::vector<uint16_t>> logits(B);
+        if (batched) {
+            for (int b = 0; b < B; b++) {
+                memcpy(rig.x_rows.data() + (size_t)b * D, slots[b].x.data(), D * sizeof(bf16));
+            }
+            rig.x_rows.sync_to_device();
+            trace.lm_ms += run_lm_head(sequence, lm_app, rig, B, false);
+            deinterleave_logits(rig.logits.data(), B, rig.lm_rows, logits);
+        } else {
+            for (int b = 0; b < B; b++) {
+                memcpy(rig.x_rows.data(), slots[b].x.data(), D * sizeof(bf16));
+                rig.x_rows.sync_to_device();
+                trace.lm_ms += run_lm_head(sequence, lm_app, rig, 1, false);
+                std::vector<std::vector<uint16_t>> one;
+                deinterleave_logits(rig.logits.data(), 1, rig.lm_rows, one);
+                logits[b] = std::move(one[0]);
+            }
+        }
+        for (int b = 0; b < B; b++) {
+            trace.hashes[b].push_back(fnv_hash(logits[b].data(), (size_t)vocab * sizeof(uint16_t)));
+            int next = argmax_bits(logits[b].data(), vocab);
+            trace.tokens[b].push_back(next);
+            slots[b].token = next;
+            slots[b].L++;
+        }
+    }
+    trace.lm_ms /= steps;
+    trace.layers_ms /= steps;
+    return trace;
+}
+
+static int run_batch_test(const bench_args_t& args, qwen3_5vl_desc& desc, qwen3_5vl_npu_sequence& sequence, npu_app_manager* manager,
+                          npu_app& attn_layer, npu_app& linear_layer, npu_app& first_linear_layer, npu_app& set_layer_rtp,
+                          npu_app& lm_app, std::vector<layer_buffers_t>& base, Q4NX& q4nx, int MAX_L) {
+    const int B = args.batch;
+    const int D = desc.D;
+    std::vector<std::string> files = split_commas(args.prompts);
+    if (files.empty()) {
+        header_print("ERROR", "--batch needs --prompts");
+        return 1;
+    }
+    lm_head_rig_t rig = make_lm_head_rig(desc, lm_app, q4nx, B);
+    npu_apps_t apps{attn_layer, linear_layer, first_linear_layer, set_layer_rtp};
+
+    std::vector<slot_t> slots(B);
+    for (int b = 0; b < B; b++) {
+        slot_t& slot = slots[b];
+        std::vector<int> ids = read_ids(files[b % files.size()]);
+        const int cut = (int)ids.size() - 17 * (b / (int)files.size());
+        slot.prompt.assign(ids.begin(), ids.begin() + std::max(cut, 8));
+        slot.x = attn_layer.create_bo_buffer<bf16>(D * 2);
+        std::fill(slot.x.data() + D, slot.x.data() + 2 * D, (bf16)1.0f);
+        slot.layers.resize(desc.num_hidden_layers);
+        for (int i = 0; i < desc.num_hidden_layers; i++) {
+            npu_app& owner = desc.is_attn_layer(i) ? attn_layer : linear_layer;
+            slot.layers[i].proj = base[i].proj;
+            slot.layers[i].rms = base[i].rms;
+            slot.layers[i].rope_rms = owner.create_bo_buffer<bf16>(base[i].rope_rms.size());
+            memcpy(slot.layers[i].rope_rms.data(), base[i].rope_rms.data(), base[i].rope_rms.size() * sizeof(bf16));
+            slot.layers[i].rope_rms.sync_to_device();
+            slot.layers[i].cache = owner.create_bo_buffer<bf16>(base[i].cache.size());
+            slot.layers[i].cache.memset((bf16)0);
+            slot.layers[i].cache.sync_to_device();
+        }
+        // prefill by decode: every prompt token but the last; the last one is the first decode input
+        auto t0 = steady::now();
+        for (int t = 0; t + 1 < (int)slot.prompt.size(); t++) {
+            set_x_to_token(slot.x, rig.raw, slot.prompt[t], D, desc.bf16_weights);
+            run_slot_layers(desc, sequence, manager, apps, slot, t);
+        }
+        for (auto& layer : slot.layers) {
+            layer.cache.sync_from_device();
+            slot.saved.emplace_back(layer.cache.data(), layer.cache.data() + layer.cache.size());
+        }
+        header_print("info", "slot " << b << ": " << files[b % files.size()] << ", " << slot.prompt.size() << " prompt tokens, prefill "
+                     << std::fixed << std::setprecision(2) << std::chrono::duration<double>(steady::now() - t0).count() << " s");
+    }
+    (void)MAX_L;
+
+    decode_trace_t solo = decode_slots(desc, sequence, manager, apps, lm_app, rig, slots, args.steps, false);
+    decode_trace_t batch;
+    if (!args.solo_only) {
+        batch = decode_slots(desc, sequence, manager, apps, lm_app, rig, slots, args.steps, true);
+    }
+
+    if (!args.hash_log.empty()) {
+        std::ofstream log(args.hash_log);
+        for (int b = 0; b < B; b++) {
+            for (int t = 0; t < args.steps; t++) {
+                log << "slot " << b << " step " << t << " token " << solo.tokens[b][t] << " hash " << std::hex << solo.hashes[b][t] << std::dec << "\n";
+            }
+        }
+    }
+    int bad = 0;
+    std::cout << "\n" << B << " prompts, " << args.steps << " greedy decode steps each\n";
+    for (int b = 0; b < B; b++) {
+        int same = 0;
+        if (!args.solo_only) {
+            for (int t = 0; t < args.steps; t++) {
+                same += batch.hashes[b][t] == solo.hashes[b][t] && batch.tokens[b][t] == solo.tokens[b][t];
+            }
+            bad += same != args.steps;
+        }
+        std::cout << "  slot " << b << ": L " << slots[b].prompt.size() - 1 << " -> " << slots[b].prompt.size() - 1 + args.steps
+                  << ", tokens";
+        for (int t = 0; t < std::min(args.steps, 12); t++) std::cout << " " << solo.tokens[b][t];
+        std::cout << " ...";
+        if (!args.solo_only) std::cout << "  batched == alone (logits bits + token): " << same << " / " << args.steps;
+        std::cout << "\n";
+    }
+    std::cout << std::fixed << std::setprecision(3)
+              << "  per step: layers of all slots " << solo.layers_ms << " ms (alone run) / " << batch.layers_ms << " ms (batched run)\n"
+              << "  per step: lm_head " << solo.lm_ms << " ms as " << B << " one-row runs, " << batch.lm_ms << " ms as one " << B << "-row run\n"
+              << std::defaultfloat;
+    if (!args.solo_only) {
+        std::cout << (bad ? "BATCH CHECK FAILED\n" : "batch check: every slot's logits identical batched and alone at every step\n");
+    }
+    return bad;
+}
+
 int main(int argc, char* argv[]) {
     bench_args_t args;
     if (!parse_args(argc, argv, args)) {
@@ -698,6 +1165,9 @@ int main(int argc, char* argv[]) {
     sequence.write_proj_mode = !args.no_proj_mode;
     sequence.stateless = args.stateless;
     size_t V_offset = sequence.get_V_offset();
+    if (args.model_check) {
+        return run_model_check(desc, q4nx, args.seed) == 0 ? 0 : 1;
+    }
 
     header_print("info", "Model:   " << args.model_path);
     header_print("info", "Xclbin:  " << std::filesystem::absolute(args.xclbin_path).string());
@@ -796,6 +1266,26 @@ int main(int argc, char* argv[]) {
         layers_run.add(app.create_run(x, layers[i].proj, layers[i].rms, layers[i].rope_rms, layers[i].cache));
     }
 
+    if (args.raw_check > 0 || args.batch > 0) {
+        npu_app lm_app = layer_app_manager->create_app();
+        if (args.raw_check > 0) {
+            // every lm_head run follows a layer run, as in decode (a layer run leaves other packet ids in the buffers)
+            {
+                g_before_lm_head = [&]() {
+                    npu_apps_t apps{attn_layer, linear_layer, first_linear_layer, set_layer_rtp};
+                    sequence.gen_set_context(set_layer_rtp.seq(), args.context_len + 1);
+                    sequence.gen_layer_seq(attn_layer.seq(), args.context_len + 1, true);
+                    xrt::runlist run = layer_app_manager->create_runlist();
+                    add_layer_runs(run, desc, apps, layers, x);
+                    run.execute();
+                    run.wait();
+                };
+            }
+            return run_raw_check(desc, sequence, lm_app, q4nx, args.raw_check, args.seed) == 0 ? 0 : 1;
+        }
+        return run_batch_test(args, desc, sequence, layer_app_manager, attn_layer, linear_layer, first_linear_layer, set_layer_rtp,
+                              lm_app, layers, q4nx, MAX_L) == 0 ? 0 : 1;
+    }
     if (args.lm_head_in_layer) {
         npu_app lm_app = layer_app_manager->create_app();
         npu_apps_t apps{attn_layer, linear_layer, first_linear_layer, set_layer_rtp};

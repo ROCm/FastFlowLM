@@ -32,6 +32,9 @@ endif
 # The Q8_0 type (QWEN3_5_08B_Q80[_SL]) takes the bf16 types' mask by default; KERNEL_RNE_MASK=1504 builds the Q4 types' mask.
 KERNEL_RNE_MASK ?= $(if $(or $(findstring 08B_BF16,$(MODEL_BASE)),$(findstring 08B_Q80,$(MODEL_BASE))),1512,$(if $(findstring 08B,$(MODEL_BASE)),1504,0))
 KERNEL_ARGS += -DKERNEL_RNE_MASK=${KERNEL_RNE_MASK}
+# decoding_batch: most sequences one run can carry (projection row passes, rms staging); the host writes the actual count per run
+BATCH_ROWS_MAX ?= 8
+KERNEL_ARGS += -DBATCH_ROWS_MAX=${BATCH_ROWS_MAX}
 # Every kernel of the 0.8B designs sets its rounding mode itself (floor unless its bit is set in the mask above): a core keeps the mode a previous
 # design left, so a kernel that relies on the default runs in another process's mode when that process ran on the core before.
 ifneq ($(findstring 08B,$(MODEL_BASE)),)

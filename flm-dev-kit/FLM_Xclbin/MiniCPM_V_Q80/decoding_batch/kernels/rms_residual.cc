@@ -117,7 +117,49 @@ void residual_add(
 }
 
 
-///@brief
+/// noinline: Peano moved the header store out of the send loop past the lock calls (see README.md).
+__attribute__((noinline)) static void fill_rows_packet(
+    bf16 * y,
+    bf16 * const * rows_at,
+    int rows,
+    int * block,
+    int * row
+){
+    constexpr int slice = QXNX_COL_BLOCK_SIZE;
+    constexpr int slices_per_packet = MODEL_DIM / slice;
+    for (int q = 0; q < slices_per_packet; q++) {
+        _memcpy<slice * sizeof(bf16), 64>(reinterpret_cast<uint8*>(y + 16 + q * slice),
+                                          reinterpret_cast<uint8*>(rows_at[*row] + *block * slice));
+        *row += 1;
+        if (*row == rows) {
+            *row = 0;
+            *block += 1;
+        }
+    }
+    *reinterpret_cast<uint32_t*>(y + 14) = pkt_id_rms_to_proj;
+}
+
+///@brief The rows of a batched lm_head run go out as one x stream: for every 256-column block, that block of row 0, row 1, ...
+///@brief Each packet carries MODEL_DIM values of that stream; the stream repeats once per 512-row round.
+///@param rows_at: where row r's normed (or raw) x is staged
+static void send_rows_interleaved(
+    bf16 * y,
+    bf16 * const * rows_at,
+    int rows
+){
+    constexpr int y_prod_lock = 2;
+    constexpr int y_cons_lock = 3;
+    constexpr int rounds = LM_HEAD_ROWS / M_PER_ROUND;
+    for (int round = 0; round < rounds; round++) {
+        int block = 0;
+        int row = 0;
+        for (int packet = 0; packet < rows; packet++) {
+            fill_rows_packet(y, rows_at, rows, &block, &row);
+            _lock_release(y_cons_lock, 1);
+            _lock_acquire(y_prod_lock, 1);
+        }
+    }
+}
 
 
 extern "C" {
@@ -138,7 +180,9 @@ void rms_residual(
     bf16 *restrict w,
     bf16 *restrict y_out,
     bf16 *restrict x_buf,
-    int32_t *restrict rtp
+    int32_t *restrict rtp,
+    bf16 * stage_lo,
+    bf16 * stage_hi
 ){
     FLM_SET_FLOOR_ROUNDING();
     KERNEL_RNE_SCOPE(8)
@@ -160,7 +204,30 @@ void rms_residual(
 
     _lock_acquire(rtp_available_lock);
     const int mode = rtp[0];
-    if (mode == RMS_MODE_LM_HEAD) {
+    // batched lm_head (word 1 = rows), or a raw run (word 2 != 0: x goes to the projection without the norm, a test hook)
+    const int lm_rows = batch_rows(rtp[1]);
+    const bool lm_raw = rtp[2] != 0;
+    if (mode == RMS_MODE_LM_HEAD && (lm_rows > 1 || lm_raw)) {
+        bf16* rows_at[8];
+        for (int r = 0; r < 8; r++) {
+            rows_at[r] = r < 4 ? stage_lo + r * MODEL_DIM : stage_hi + (r - 4) * MODEL_DIM;
+        }
+        _lock_acquire(w_cons_lock);
+        for (int r = 0; r < lm_rows; r++) {
+            _lock_acquire(x_cons_lock);
+            is_x_ping = !is_x_ping;
+            x = is_x_ping ? x_ping : x_pong;
+            if (lm_raw) {
+                _memcpy<MODEL_DIM * sizeof(bf16), 64>(reinterpret_cast<uint8*>(rows_at[r]), reinterpret_cast<uint8*>(x));
+            } else {
+                rms_norm(rows_at[r], x, w);
+            }
+            _lock_release(x_prod_lock);
+        }
+        _lock_release(w_prod_lock);
+        send_rows_interleaved(y, rows_at, lm_rows);
+    }
+    else if (mode == RMS_MODE_LM_HEAD) {
         // final norm with model.norm, no residual; the projection engine needs x once per 512-row round
         constexpr int rounds = LM_HEAD_ROWS / M_PER_ROUND;
         constexpr int batch = 32;

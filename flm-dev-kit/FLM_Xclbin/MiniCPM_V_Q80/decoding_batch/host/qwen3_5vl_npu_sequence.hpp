@@ -55,6 +55,10 @@ struct qwen3_5vl_npu_sequence{
     static constexpr int rms_mode_attn = 2;
     static constexpr int rms_mode_lm_head = 3;
     bool write_proj_mode = true;
+    // decoding_batch: sequences carried by the next generated run (word 1 of the projection and rms RTPs), and the
+    // rms core's raw flag (word 2: lm_head without the final norm, a test hook). Every run writes them.
+    int run_rows = 1;
+    int run_raw = 0;
     // _SL designs (built with STATELESS_X): every layer run sends x in and receives the new x, the attention run writes its
     // context-length RTPs itself, and the gate core reads the layer kind from an RTP. Same as FLM_DLL minicpm_v_4_7_bf16_npu's `stateless`.
     bool stateless = false;
@@ -86,14 +90,14 @@ struct qwen3_5vl_npu_sequence{
 
     void _gen_sequence(npu_sequence* seq, int L);
     void _set_modes(npu_sequence* seq, int proj_mode, int rms_mode);
-    void _send_hidden_states(npu_sequence* seq);
+    void _send_hidden_states(npu_sequence* seq, int rows = 1);
     void _send_rms_weights(npu_sequence* seq);
     void _send_rope_rms_weights(npu_sequence* seq);
     void _receive_kv_cache(npu_sequence* seq, const int L);
     void _move_kv_cache(npu_sequence* seq, const size_t L);
     void _move_weights(npu_sequence* seq, const size_t Dout, const size_t Din, const weight_desc_t& weight);
     void gen_lm_head_seq(npu_sequence* seq, int VOCAB_SIZE, int D);
-    void gen_lm_head_in_layer_seq(npu_sequence* seq);
+    void gen_lm_head_in_layer_seq(npu_sequence* seq, int rows = 1, bool raw = false);
 
     void _gen_linear_sequence(npu_sequence* seq, bool is_first = true);
     void _send_linear_conv_weights(npu_sequence* seq);
