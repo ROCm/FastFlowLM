@@ -762,6 +762,7 @@ void WebServer::stop() {
     // Keep processing socket completions until even the last waiting producer returns.
     workers_->join();
     turn_workers_.join();
+    if (batch_workers_) batch_workers_->join();
     io_work_.reset();
     
     // Wait for all I/O threads to finish
@@ -935,19 +936,24 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
     using Target = AcceleratorRequestCoordinator::Target;
     auto process_task = [this, it, route_proto, req_ptr, res_ptr, session, needs_npu, path, is_json, is_chat,
                          is_route_preview, cancellation_token, request_use,
-                         chat_parse_error](Target target, bool is_deferred) {
+                         chat_parse_error](Target target, bool is_deferred, bool shared) {
         auto& req_ref = *req_ptr;
         auto& res_ref = *res_ptr;
         flm_prof::point("srv.task_start");
-        AcceleratorRequestCompletionGuard completion([this, needs_npu, target] {
-            if (needs_npu) npu_request_coordinator_.complete(target);
+        AcceleratorRequestCompletionGuard completion([this, needs_npu, target, shared] {
+            if (!needs_npu) return;
+            if (shared) npu_request_coordinator_.complete_shared(target);
+            else npu_request_coordinator_.complete(target);
         });
         if (!running) return;
         if (cancellation_token->cancelled()) {
             session->close_connection();
             return;
         }
-        if (is_chat) session->chat_request.target = target;
+        if (is_chat) {
+            session->chat_request.target = target;
+            session->chat_request.batched = shared;
+        }
 
         // Parse JSON request body
         json request_json;
@@ -1098,10 +1104,10 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
 
     if (!needs_npu) {
         if (is_route_preview) {
-            process_task(Target::exclusive, true);
+            process_task(Target::exclusive, true, false);
             return true;
         }
-        process_task(Target::exclusive, false);
+        process_task(Target::exclusive, false, false);
         return false;
     }
 
@@ -1114,13 +1120,29 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
         }
         // Keep the turn executor alive across pending admissions and handoffs during stop().
         auto executor = net::prefer(turn_workers_.get_executor(), net::execution::outstanding_work.tracked);
-        const auto admission = npu_request_coordinator_.admit(cancellation_token.get(), [this, session, is_chat] {
-            return is_chat ? classify_chat_(session->chat_request.body) : Target::exclusive;
-        }, [executor, task = std::move(process_task), request_use](Target target, bool) mutable {
-            net::post(executor, [task = std::move(task), target, request_use = std::move(request_use)] {
-                task(target, true);
+        AcceleratorRequestCoordinator::Admission admission;
+        if (is_chat && batch_chat_) {
+            auto batch_executor = net::prefer(batch_workers_->get_executor(), net::execution::outstanding_work.tracked);
+            admission = npu_request_coordinator_.admit_shared(cancellation_token.get(), [this, session] {
+                return batch_chat_(session->chat_request.body);
+            }, [this, session] {
+                return classify_chat_(session->chat_request.body);
+            }, [executor, batch_executor, task = std::move(process_task), request_use](Target target, bool, bool shared) mutable {
+                auto run = [task = std::move(task), target, shared, request_use = std::move(request_use)] {
+                    task(target, true, shared);
+                };
+                if (shared) net::post(batch_executor, std::move(run));
+                else net::post(executor, std::move(run));
             });
-        });
+        } else {
+            admission = npu_request_coordinator_.admit(cancellation_token.get(), [this, session, is_chat] {
+                return is_chat ? classify_chat_(session->chat_request.body) : Target::exclusive;
+            }, [executor, task = std::move(process_task), request_use](Target target, bool) mutable {
+                net::post(executor, [task = std::move(task), target, request_use = std::move(request_use)] {
+                    task(target, true, false);
+                });
+            });
+        }
         if (admission == AcceleratorRequestCoordinator::Admission::run_now) {
             return true; // even an immediate grant now writes back from its worker
         }
