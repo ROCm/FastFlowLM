@@ -7,6 +7,7 @@
 
 
 #include "AutoModel/modeling_minicpm_v_q80.hpp"
+#include "AutoModel/minicpm_v_q80_batch.hpp"
 #include "models/minicpm_v_4_7_q80/flm/aie2p/minicpm_v_4_7_q80_npu.hpp"
 #include "utils/flm_profile.hpp"
 
@@ -33,6 +34,28 @@ static size_t held_back_think_tokens(bool continue_final_message, bool enable_th
     if (enable_think) return 2;
     return think_in_prefill() ? 0 : 4;
 }
+
+// FLM_MINICPM_V_DUMP=<dir>: the payload and the prompt exactly as the engine
+// gets them, for scoring the preprocessing against the HF processor
+// (pixels.bf16 raw, views.txt "h w" per view, tokens.txt one id per line).
+static void dump_prompt(const std::vector<int>& tokens, const minicpm_v_q80_image_payload_t& image_payload) {
+    if (const char* dump = std::getenv("FLM_MINICPM_V_DUMP"); dump && *dump) {
+        const std::string dir(dump);
+        std::ofstream(dir + "/pixels.bf16", std::ios::binary)
+            .write(reinterpret_cast<const char*>(image_payload._data__processed.data()),
+                   image_payload._data__processed.size() * sizeof(bf16));
+        std::ofstream vf(dir + "/views.txt");
+        for (const auto& v : image_payload.images) vf << v.grid_h << " " << v.grid_w << "\n";
+        std::ofstream tf(dir + "/tokens.txt");
+        for (int t : tokens) tf << t << "\n";
+        header_print("FLM", "dumped the image payload and prompt to " << dir);
+    }
+}
+
+// The engine prefills the pictures' span in one go, and the buffer it allocates for it is about 123.5 KB per token,
+// which no longer fits a 32-bit size at 2^31 / 123540 = 17382 tokens (measured: 17221 runs, 17.5k fails in
+// xrt::ext::bo, poisoning the request). Refuse it up front, before anything reaches the NPU.
+static constexpr int kMaxImagePrefillTokens = 17300;
 
 /************              MiniCPM_V_Q80 family            **************/
 MiniCPM_V_Q80::MiniCPM_V_Q80(flm_rt::device* npu_device_inst) : AutoModel(npu_device_inst, "MiniCPM_V_Q80") {}
@@ -91,8 +114,7 @@ void MiniCPM_V_Q80::fail_inference() {
         : "Inference failed; the current conversation was cleared");
 }
 
-bool MiniCPM_V_Q80::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::function<bool()> is_cancelled) {
-    this->_shared_guard_poisoned();
+bool MiniCPM_V_Q80::prepare_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& input, prepared_prompt& out) {
     constexpr int image_pad = 248056;
     // preprocess
     this->profiler_list[TKOEN_ENCODE_TIME].start();
@@ -113,9 +135,9 @@ bool MiniCPM_V_Q80::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& inpu
     const bool vlm = this->lm_config && this->lm_config->get<bool>("is_vlm", false);
 
     // One layout per picture, in prompt order; the payload holds their VIEWS.
-    minicpm_v_q80_image_payload_t image_payload;
+    minicpm_v_q80_image_payload_t& image_payload = out.image_payload;
     image_payload.num_images = 0;
-    std::vector<image_layout> layouts;
+    std::vector<image_layout>& layouts = out.layouts;
     auto add_chw = [&](image_data_t& chw, int max_slice_nums = 0) {
         flm_prof::scope prof_prep("app.frame_prep");
         layouts.push_back(this->preprocess_image(chw, image_payload, max_slice_nums));
@@ -243,7 +265,7 @@ bool MiniCPM_V_Q80::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& inpu
         return added;
     };
 
-    bool single_turn_request = false; // a REST request with no assistant (or tool) message: nothing earlier in it was answered
+    bool& single_turn_request = out.single_turn_request; // a REST request with no assistant (or tool) message: nothing earlier in it was answered
     if (!input.messages.empty()) { // already a formated messages, usually from REST API
         single_turn_request = !meta_info.continue_final_message;
         for (const auto& message : input.messages) {
@@ -307,13 +329,13 @@ bool MiniCPM_V_Q80::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& inpu
     std::vector<int> tokens_init = this->tokenizer->encode(templated_text);
     flm_prof::since("app.tokenize", prof_tokenize_start);
     const auto prof_expand_start = flm_prof::now();
-    std::vector<int> tokens;
+    std::vector<int>& tokens = out.tokens;
     // Each picture's whole placeholder, <image_id> through its last </slice> / </image>: the
     // prompt cache must not split it, and the first prefill chunk must hold it whole.
-    std::vector<prompt_media_t> media;
+    std::vector<prompt_media_t>& media = out.media;
     // Content of each VIEW of the pictures, over the full payload: the slot cache keys on these, and each
     // picture's media hash folds its views so a swapped image of the same geometry is not reused.
-    std::vector<uint64_t> image_hashes;
+    std::vector<uint64_t>& image_hashes = out.image_hashes;
     if (!layouts.empty()) {
         auto* eng = reinterpret_cast<minicpm_v_4_7_q80_npu*>(this->lm_engine);
         image_hashes = prefix_image_hashes(image_payload, eng->MINICPM_V_PATCH_SIZE, eng->MINICPM_V_TEMPORAL_PATCH_SIZE);
@@ -358,6 +380,21 @@ bool MiniCPM_V_Q80::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& inpu
 
     this->profiler_list[TKOEN_ENCODE_TIME].stop(tokens.size());
     flm_prof::since("app.expand", prof_expand_start, "tokens=" + std::to_string(tokens.size()));
+    return true;
+}
+
+bool MiniCPM_V_Q80::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::function<bool()> is_cancelled) {
+    this->_shared_guard_poisoned();
+    prepared_prompt prepared;
+    if (!this->prepare_prompt(meta_info, input, prepared)) {
+        return false;
+    }
+    std::vector<int>& tokens = prepared.tokens;
+    minicpm_v_q80_image_payload_t& image_payload = prepared.image_payload;
+    const std::vector<image_layout>& layouts = prepared.layouts;
+    const std::vector<prompt_media_t>& media = prepared.media;
+    const std::vector<uint64_t>& image_hashes = prepared.image_hashes;
+    const bool single_turn_request = prepared.single_turn_request;
 
     // ---- prefix slots: resume from the longest saved prefix of this prompt ----
     // The generation prompt ends in "<think>\n" (2 tokens) or, with thinking off, "<think>\n\n</think>\n\n" (4): decode() feeds them,
@@ -423,10 +460,6 @@ bool MiniCPM_V_Q80::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& inpu
     const int first_len_run = (int)plan.media_end;
     const bool has_images = !image_payload.images.empty();
 
-    // The engine prefills this whole span in one go, and the buffer it allocates for it is about 123.5 KB per token,
-    // which no longer fits a 32-bit size at 2^31 / 123540 = 17382 tokens (measured: 17221 runs, 17.5k fails in
-    // xrt::ext::bo, poisoning the request). Refuse it up front, before anything reaches the NPU.
-    constexpr int kMaxImagePrefillTokens = 17300;
     if (has_images && first_len_run > kMaxImagePrefillTokens) {
         this->_shared_after_inference_failure(false);
         throw ModelRequestError(400, true,
@@ -435,20 +468,7 @@ bool MiniCPM_V_Q80::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& inpu
             "invalid_request_error");
     }
 
-    // FLM_MINICPM_V_DUMP=<dir>: the payload and the prompt exactly as the engine
-    // gets them, for scoring the preprocessing against the HF processor
-    // (pixels.bf16 raw, views.txt "h w" per view, tokens.txt one id per line).
-    if (const char* dump = std::getenv("FLM_MINICPM_V_DUMP"); dump && *dump) {
-        const std::string dir(dump);
-        std::ofstream(dir + "/pixels.bf16", std::ios::binary)
-            .write(reinterpret_cast<const char*>(image_payload._data__processed.data()),
-                   image_payload._data__processed.size() * sizeof(bf16));
-        std::ofstream vf(dir + "/views.txt");
-        for (const auto& v : image_payload.images) vf << v.grid_h << " " << v.grid_w << "\n";
-        std::ofstream tf(dir + "/tokens.txt");
-        for (int t : tokens) tf << t << "\n";
-        header_print("FLM", "dumped the image payload and prompt to " << dir);
-    }
+    dump_prompt(tokens, image_payload);
 
     if (slot_mode) {
         // FLM_MINICPM_V_SKIP_IMAGE_SNAPSHOT=1: the end snapshot of a request with pictures and no earlier assistant turn could only serve a
@@ -626,4 +646,72 @@ std::string MiniCPM_V_Q80::generate_with_prompt(chat_meta_info_t& meta_info, lm_
     // Not _shared_generate: insert() held back the think prefix, which only
     // decode() knows to feed.
     return this->generate(meta_info, length_limit, os);
+}
+
+bool MiniCPM_V_Q80::batch_prepare(chat_meta_info_t& meta_info, lm_uniform_input_t& input, minicpm_v_q80_batch::job& job) {
+    this->_shared_guard_poisoned();
+    prepared_prompt prepared;
+    if (!this->prepare_prompt(meta_info, input, prepared)) {
+        return false;
+    }
+    std::vector<int>& tokens = prepared.tokens;
+    // insert()'s cut: decode feeds the held-back generation-prompt tail
+    const size_t think_trim = held_back_think_tokens(meta_info.continue_final_message, this->enable_think);
+    if (tokens.size() <= think_trim) {
+        meta_info.error_message = "The prompt is empty";
+        meta_info.error_code = 400;
+        return false;
+    }
+    tokens.resize(tokens.size() - think_trim);
+
+    // a slot starts empty: the plan reuses nothing and only says where the pictures end (insert()'s first_len_run)
+    const std::vector<prompt_media_t> no_history_media;
+    const prompt_reuse_t plan = plan_prompt_reuse({}, tokens, prepared.media, &no_history_media);
+    const int first_len_run = (int)plan.media_end;
+    const bool has_images = !prepared.image_payload.images.empty();
+    if (has_images && first_len_run > kMaxImagePrefillTokens) {
+        throw ModelRequestError(400, true,
+            "The pictures take " + std::to_string(first_len_run) + " prompt tokens; at most " +
+            std::to_string(kMaxImagePrefillTokens) + " can be prefilled with them. Send fewer or smaller images/frames.",
+            "invalid_request_error");
+    }
+    // _shared_insert's checks, in its order
+    this->_shared_validate_capacity(tokens.size(), input.requested_max_new_tokens);
+    this->_begin_turn(meta_info, tokens);
+    if (tokens.size() >= this->MAX_L) {
+        meta_info.error_message = "Prompt does not fit in the context window: " + std::to_string(tokens.size()) +
+                                  " new prompt tokens on top of the 0 already held exceed the context length of " +
+                                  std::to_string(this->MAX_L) + " tokens";
+        meta_info.error_code = 400;
+        return false;
+    }
+    meta_info.prompt_tokens = (int)tokens.size();
+    meta_info.cached_prompt_tokens = 0;
+    dump_prompt(tokens, prepared.image_payload);
+
+    // _chunked_insert's test hook, decided here: the tokenizer is only used under the host lock
+    static const std::string prefill_fault = [] {
+        const char* v = std::getenv("FLM_TEST_PREFILL_FAULT");
+        return std::string(v != nullptr ? v : "");
+    }();
+    if (!prefill_fault.empty() && this->tokenizer->decode(tokens).find("FLM_TEST_PREFILL_FAULT") != std::string::npos) {
+        job.fault = prefill_fault;
+    }
+
+    job.think_prefix = think_trim == 0
+        ? std::vector<int>{}
+        : this->enable_think
+        ? std::vector<int>{ think_start_id, 198 }                     // <think>\n
+        : std::vector<int>{ think_start_id, 271, think_end_id, 271 }; // <think>\n\n</think>\n\n
+    job.echo_think = this->enable_think && !job.think_prefix.empty();
+    job.tokens = std::move(tokens);
+    job.payload = std::move(prepared.image_payload);
+    job.has_payload = has_images;
+    job.first_len_run = has_images ? first_len_run : 0;
+    job.views = (int)job.payload.images.size();
+    job.max_prefill_len = meta_info.max_prefill_len;
+    // this request's sampling settings, with the empty penalty window a cold start gives (_clear_live_context)
+    job.sampler = *this->sampler;
+    job.sampler.reset_penalties();
+    return true;
 }
