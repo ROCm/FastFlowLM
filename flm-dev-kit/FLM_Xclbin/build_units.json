@@ -607,6 +607,24 @@
         "xclbins-MiniCPM_V_Q80_decoding_QWEN3_5_08B_Q80_SL"
       ]
     },
+    "MiniCPM_V_Q80/vision_attn_kv": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_Q80_vision_attn_kv"
+      ]
+    },
+    "MiniCPM_V_Q80/vision_mm_p": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_Q80_vision_mm_p"
+      ]
+    },
+    "MiniCPM_V_Q80/vision_overlay": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_Q80_vision_overlay"
+      ]
+    },
     "Nanbeige/prefill_attention": {
       "model_types": [],
       "artifacts": [

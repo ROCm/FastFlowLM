@@ -69,6 +69,7 @@
 #include "image/npu/vision_bo.hpp"
 #include "image/npu/vision_lane.hpp"
 #include "image/npu/vision_mm_sequence.hpp"
+#include "image/npu/vision_overlay_ctl.hpp"
 #include "image/vision_ops.hpp"
 #include "image/vision_par.hpp"
 #include "image/vision_profile.hpp"
@@ -125,6 +126,11 @@ public:
     buffer<bf16>& x() { return x_; }
     buffer<bf16>& y() { return y_; }
 
+    /// FLM_MINICPM_V_VISION_V2 >= 3: the overlay's state (every arena gets it); `on` = this design runs on the overlay
+    void set_overlay(vision_overlay_ctl* ov, bool on) { ov_ = ov; on_ov_ = on; }
+    vision_overlay_ctl* ov() const { return ov_; }
+    bool on_ov() const { return on_ov_; }
+
     /// The dispatch worker, or null when the tower is not allowed to stream.
     dispatch_lane* lane() const { return lane_; }
 
@@ -155,6 +161,8 @@ private:
     buffer<bf16>                   x_, y_;
     dispatch_lane*                 lane_ = nullptr;
     std::vector<buffer<bf16>>      sx_, sy_;
+    vision_overlay_ctl*            ov_ = nullptr;
+    bool                           on_ov_ = false;
 };
 
 /// The bfp16 pre-round of both operands (see vision_bfp16.hpp). On by default;
@@ -356,7 +364,7 @@ public:
         _ensure_seq(t, M_pad, false);
 
         VPROF_COUNT(mm_calls);
-        const ert_cmd_state st = VPROF_EXPR(mm_dev_us, t.app(ar->y(), ar->x(), w_bo_));
+        const ert_cmd_state st = VPROF_EXPR(mm_dev_us, _dispatch(t, ar->y(), ar->x()));
         if (st != ERT_CMD_STATE_COMPLETED) {
             t.have = false;
             throw std::runtime_error(
@@ -678,7 +686,7 @@ private:
         const uint32_t M_pad = stream_M_pad_;
         _ensure_seq(t, M_pad, true);   // normally done by prepare()
         VPROF_COUNT(mm_calls);
-        const ert_cmd_state st = VPROF_EXPR(mm_dev_us, t.app(ar->sy(slot), ar->sx(slot), w_bo_));
+        const ert_cmd_state st = VPROF_EXPR(mm_dev_us, _dispatch(t, ar->sy(slot), ar->sx(slot)));
         if (st != ERT_CMD_STATE_COMPLETED) {
             t.have = false;
             throw std::runtime_error(
@@ -696,14 +704,18 @@ private:
         vision_mm_arena* ar = t.arena;
         const uint32_t M_pad = stream_M_pad_;
         _ensure_seq(t, M_pad, true);
+        _ov_before(ar);
         VPROF_COUNT(mm_calls);
         auto run = std::make_shared<decltype(t.app.create_run(ar->sy(slot), ar->sx(slot), w_bo_))>(
             t.app.create_run(ar->sy(slot), ar->sx(slot), w_bo_));
         const bool timed = mcv_q80::vision::prof_enabled() || mcv_q80::vision::prof::trace_path();
         const long long t_issue = timed ? mcv_q80::vision::prof::now_ns() : 0;
         run->start();
-        return [this, run, rows, M_pad, &t, timed, t_issue] {
-            const ert_cmd_state st = run->wait();
+        return [this, run, rows, M_pad, &t, timed, t_issue, slot] {
+            ert_cmd_state st = run->wait();
+            vision_mm_arena* ar = t.arena;
+            if (st != ERT_CMD_STATE_COMPLETED && ar->on_ov())
+                st = ar->ov()->recover(tag_, st, [&] { return t.app.run_for_state(ar->sy(slot), ar->sx(slot), w_bo_); });
             if (timed) {
                 static long long last_done = 0;
                 const long long t1 = mcv_q80::vision::prof::now_ns();
@@ -725,13 +737,39 @@ private:
 
     void _gen_seq(target& t, uint32_t M_pad) {
         const vision_mm_arena* ar = t.arena;
-        if (ar->dp().packed)
+        if (ar->dp().packed) {
             gen_vision_mm_p_seq(t.app.seq(), M_pad, (uint32_t)K_dev_, (uint32_t)N_, ar->dp(), rtp_act_, ar->rtp());
+            if (ar->on_ov()) {
+                // one mm() call per core per 384-wide output strip
+                npu_sequence go(device_npu2);
+                go.clear_cmds();
+                mcv_q80_overlay::gen_go(go, mcv_q80_overlay::OP_MM, (uint32_t)N_ / ar->dp().tile_N());
+                mcv_q80_overlay::join(*t.app.seq(), &go, nullptr);
+            }
+        }
         else
             gen_vision_mm_seq(t.app.seq(), M_pad, (uint32_t)K_dev_, (uint32_t)N_, ar->dp(),
                               /*weight_offset=*/0, rtp_act_, ar->rtp());
         t.seq_M_pad = M_pad;
         t.have      = true;
+    }
+
+    /// FLM_MINICPM_V_VISION_V2 >= 3, before a dispatch is issued: on the overlay the array must be in the matmul setup;
+    /// any other design's run (B: merger.fc2) is another xclbin, after which the overlay's setup is gone.
+    static void _ov_before(vision_mm_arena* ar) {
+        if (!ar->ov()) return;
+        if (ar->on_ov()) ar->ov()->ensure_mm();
+        else             ar->ov()->invalidate();
+    }
+
+    /// One synchronous dispatch; on the overlay a failed run is redone from a full switch.
+    ert_cmd_state _dispatch(target& t, buffer<bf16>& y, buffer<bf16>& x) {
+        vision_mm_arena* ar = t.arena;
+        _ov_before(ar);
+        if (!ar->on_ov()) return t.app(y, x, w_bo_);
+        const ert_cmd_state st = t.app.run_for_state(y, x, w_bo_);
+        if (st == ERT_CMD_STATE_COMPLETED) return st;
+        return ar->ov()->recover(tag_, st, [&] { return t.app.run_for_state(y, x, w_bo_); });
     }
 
     /// A when N is a multiple of its 384 tile_N (every shape but the projector's

@@ -70,6 +70,8 @@ constexpr int v_arg_id = 3;   ///< [L_pad][heads*DH] bf16 in
 constexpr int LQ = 64;
 /// Query rows one round covers: 8 CTs of a CU, `lq * 8`.
 constexpr int ROWS_PER_ROUND = LQ * 8;              // 512
+/// The vision overlay's 48-row attention (FLM_MINICPM_V_VISION_V2 >= 4): 384-row rounds.
+constexpr int LQ48 = 48;
 /// Key rows one k/v descriptor block carries, `lk_mt` in kernel/common.h.
 /// Numerically equal to ROWS_PER_ROUND and independently so -- the k side is
 /// the memtile's double buffer, the q side is the CT count.
@@ -133,10 +135,13 @@ struct vision_attn_rtp_addresses {
 ///                 for every pass, which is why all segments of a dispatch
 ///                 must share L_pad AND L_valid. No RTP is rewritten
 ///                 mid-sequence.
+/// \param lq       query rows per CT: LQ, or LQ48 for the vision overlay's
+///                 48-row attention (op OP_ATTN48); a round is 8 * lq rows and
+///                 L_pad must be a multiple of it
 void gen_vision_attn_seq(npu_sequence* seq,
                          int L_pad, int L_valid, int DH, int Heads,
                          const vision_attn_rtp_addresses& rtp,
-                         const int* head_perm = nullptr, int n_seg = 1);
+                         const int* head_perm = nullptr, int n_seg = 1, int lq = vision_attn_tiles::LQ);
 
 } // namespace mcv_q80_npu
 

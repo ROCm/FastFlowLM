@@ -705,6 +705,11 @@ prefill projections, and the vision tower is unchanged.
 | `vision_mm_a.xclbin` | `xclbins-MiniCPM_V_BF16_vision_mm` | Peano |
 | `vision_mm_b.xclbin` | `xclbins-MiniCPM_V_BF16_vision_mm` | Peano |
 | `vision_mm_p.xclbin` | `xclbins-MiniCPM_V_BF16_vision_mm_p` | Peano |
+| `vision_overlay.xclbin` | `xclbins-MiniCPM_V_Q80_vision_overlay` | Peano |
+
+`vision_overlay.xclbin` (`FLM_Xclbin/MiniCPM_V_Q80/vision_overlay`) holds `vision_mm_p` and `vision_attn_kv` (64- and
+48-row q tiles) in one xclbin, switched by register writes; used only with `FLM_MINICPM_V_VISION_V2=3|4`. Its inputs
+`MiniCPM_V_Q80/vision_mm_p` and `MiniCPM_V_Q80/vision_attn_kv` are built but not shipped.
 
 #### `minicpm-v-4.7-moe:35b-a3b` → `MiniCPM-V-4.7-35B-A3B-NPU2`
 

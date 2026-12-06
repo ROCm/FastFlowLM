@@ -255,7 +255,8 @@
         "vision_attn_kv.xclbin": "xclbins-MiniCPM_V_BF16_vision_attn_kv",
         "vision_mm_a.xclbin": "xclbins-MiniCPM_V_BF16_vision_mm",
         "vision_mm_b.xclbin": "xclbins-MiniCPM_V_BF16_vision_mm",
-        "vision_mm_p.xclbin": "xclbins-MiniCPM_V_BF16_vision_mm_p"
+        "vision_mm_p.xclbin": "xclbins-MiniCPM_V_BF16_vision_mm_p",
+        "vision_overlay.xclbin": "xclbins-MiniCPM_V_Q80_vision_overlay"
       },
       "vlm": true
     },

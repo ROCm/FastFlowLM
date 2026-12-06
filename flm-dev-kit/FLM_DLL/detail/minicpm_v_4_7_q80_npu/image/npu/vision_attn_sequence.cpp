@@ -21,7 +21,7 @@ using namespace vision_attn_tiles;
 void gen_vision_attn_seq(npu_sequence* seq,
                          int L_pad, int L_valid, int DH, int Heads,
                          const vision_attn_rtp_addresses& rtp,
-                         const int* head_perm, int n_seg) {
+                         const int* head_perm, int n_seg, int lq) {
     if (DH != DH_BAKED)
         throw std::runtime_error(
             "gen_vision_attn_seq: head_dim " + std::to_string(DH) +
@@ -34,10 +34,13 @@ void gen_vision_attn_seq(npu_sequence* seq,
             " heads is not a positive multiple of " +
             std::to_string(HEADS_PER_PASS) + " -- one pass covers one head per "
             "CU and there are four CUs");
-    if (L_pad <= 0 || L_pad % ROWS_PER_ROUND != 0)
+    if (lq != LQ && lq != LQ48)
+        throw std::runtime_error("gen_vision_attn_seq: lq " + std::to_string(lq));
+    const int rows_per_round = lq * 8;
+    if (L_pad <= 0 || L_pad % rows_per_round != 0)
         throw std::runtime_error(
             "gen_vision_attn_seq: L_pad " + std::to_string(L_pad) +
-            " is not a positive multiple of " + std::to_string(ROWS_PER_ROUND) +
+            " is not a positive multiple of " + std::to_string(rows_per_round) +
             " -- the caller pads the image, the kernel cannot");
     if (n_seg <= 0)
         throw std::runtime_error("gen_vision_attn_seq: n_seg " + std::to_string(n_seg));
@@ -65,7 +68,7 @@ void gen_vision_attn_seq(npu_sequence* seq,
         }
     }
 
-    const int rounds = L_pad / ROWS_PER_ROUND;
+    const int rounds = L_pad / rows_per_round;
 
     // vision_attn_kv.xclbin: k/v in 128-row chunks, sent once per round and only as many as hold a valid key
     const uint32_t kv_rows   = rtp.kv_once ? 128u : (uint32_t)KV_CHUNK;
@@ -98,14 +101,14 @@ void gen_vision_attn_seq(npu_sequence* seq,
                 for (int col = 0; col < 2; col++) {
                     const uint32_t y_offset = seg_base +
                         (uint32_t)head * (uint32_t)DH +
-                        (uint32_t)round * (uint32_t)ROWS_PER_ROUND * D +
-                        (uint32_t)col * (uint32_t)(LQ * 4) * D;
+                        (uint32_t)round * (uint32_t)rows_per_round * D +
+                        (uint32_t)col * (uint32_t)(lq * 4) * D;
                     seq->npu_dma_memcpy_nd(
                         2, o_arg_id,
                         S2MM, compute_tiles[cu][col],
                         (npu_bd_id)(bd_offset + 0), it_channel_0,
                         {0, 0, 0, y_offset},
-                        {1, 1, (uint32_t)(4 * LQ), (uint32_t)DH},
+                        {1, 1, (uint32_t)(4 * lq), (uint32_t)DH},
                         {0, 0, D, 1},
                         -1, 0, true
                     );
@@ -119,13 +122,13 @@ void gen_vision_attn_seq(npu_sequence* seq,
                 // consumers, not two flows.
                 const uint32_t q_offset = seg_base +
                     (uint32_t)head * (uint32_t)DH +
-                    (uint32_t)round * (uint32_t)ROWS_PER_ROUND * D;
+                    (uint32_t)round * (uint32_t)rows_per_round * D;
                 seq->npu_dma_memcpy_nd(
                     2, q_arg_id,
                     MM2S, compute_tiles[cu][0],
                     (npu_bd_id)(bd_offset + 1), it_channel_0,
                     {0, 0, 0, q_offset},
-                    {1, 1, (uint32_t)(LQ * 4), (uint32_t)DH},
+                    {1, 1, (uint32_t)(lq * 4), (uint32_t)DH},
                     {0, 0, D, 1},
                     -1, 0, false
                 );
@@ -133,8 +136,8 @@ void gen_vision_attn_seq(npu_sequence* seq,
                     2, q_arg_id,
                     MM2S, compute_tiles[cu][0],
                     (npu_bd_id)(bd_offset + 2), it_channel_1,
-                    {0, 0, 0, q_offset + (uint32_t)(LQ * 4) * D},
-                    {1, 1, (uint32_t)(LQ * 4), (uint32_t)DH},
+                    {0, 0, 0, q_offset + (uint32_t)(lq * 4) * D},
+                    {1, 1, (uint32_t)(lq * 4), (uint32_t)DH},
                     {0, 0, D, 1},
                     -1, 0, false
                 );

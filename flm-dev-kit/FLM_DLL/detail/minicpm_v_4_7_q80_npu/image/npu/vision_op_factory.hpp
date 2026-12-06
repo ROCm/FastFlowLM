@@ -25,6 +25,7 @@
 #include "image/npu/vision_attn_op.hpp"
 #include "image/npu/vision_attn_reconfig.hpp"
 #include "image/npu/vision_mm_op.hpp"
+#include "image/npu/vision_overlay_ctl.hpp"
 #include "image/vision_ops.hpp"
 
 #include "npu_utils/npu_utils.hpp"
@@ -74,6 +75,24 @@ public:
             arena_p_ = std::make_unique<vision_mm_arena>(mm_p, vision_mm_tiles::P, mm_rtp.p, lane_.get());
     }
 
+    /// FLM_MINICPM_V_VISION_V2 >= 3: the factory was made with vision_overlay.xclbin as the attention manager and
+    /// enable_mm() got the same manager as design P. Both ops then run on the overlay (one hw_context, a register switch
+    /// instead of a reconfiguration); design B (merger.fc2) stays its own xclbin. Call after enable_mm().
+    /// lq48 (FLM_MINICPM_V_VISION_V2 >= 4): attention may use the overlay's 48-row op, chosen per view length.
+    void enable_overlay(bool lq48 = false) {
+        if (!arena_p_ || arena_p_->mgr() != attn_mgr_ || !_p_in_use())
+            throw std::runtime_error("vision_op_factory::enable_overlay: design P must be in use on the overlay's manager");
+        if (rtp_.l != mcv_q80_overlay_layout::ATTN_RTP_ADDR || arena_p_->rtp() != mcv_q80_overlay_layout::MM_RTP_ADDR || !rtp_.kv_once)
+            throw std::runtime_error("vision_op_factory::enable_overlay: the overlay keeps the standalone RTP addresses (kv_once attention)");
+        ov_ = std::make_unique<vision_overlay_ctl>(attn_mgr_);
+        ov_lq48_ = lq48;
+        arena_p_->set_overlay(ov_.get(), true);
+        arena_a_->set_overlay(ov_.get(), false);
+        arena_b_->set_overlay(ov_.get(), false);
+        if (arena_c_) arena_c_->set_overlay(ov_.get(), false);
+    }
+    bool on_overlay() const { return ov_ != nullptr; }
+
     bool mm_on_device() const { return arena_a_ && arena_b_; }
 
     std::unique_ptr<mcv_q80::vision::mm_op> make_mm(const char* tag) override {
@@ -83,7 +102,7 @@ public:
     }
 
     std::unique_ptr<mcv_q80::vision::attn_op> make_attn(const char*) override {
-        return std::make_unique<npu_vision_attn_op>(attn_mgr_, rtp_, sc_.get());
+        return std::make_unique<npu_vision_attn_op>(attn_mgr_, rtp_, sc_.get(), ov_.get(), ov_lq48_);
     }
 
 #if FLM_MINICPM_RECONFIG_SUPPORTED
@@ -104,7 +123,7 @@ public:
     }
 #endif
 
-    const char* name() const override { return mm_on_device() ? "npu" : "npu-attn"; }
+    const char* name() const override { return ov_ ? "npu-overlay" : mm_on_device() ? "npu" : "npu-attn"; }
 
 private:
     /// the same test npu_vision_mm_op uses to put an op on P (its N check aside: the self-test's N of 1152 passes it)
@@ -192,6 +211,8 @@ private:
     vision_attn_rtp_addresses        rtp_;
     // declared before the arenas: it must outlive everything that submits to it
     std::unique_ptr<dispatch_lane>   lane_ = std::make_unique<dispatch_lane>();
+    std::unique_ptr<vision_overlay_ctl> ov_;
+    bool ov_lq48_ = false;   // before the arenas and ops that point at it (ops are the tower's, destroyed first)
     std::unique_ptr<vision_mm_arena> arena_a_, arena_b_, arena_c_, arena_p_;
     // declared last: destroyed first (its chains hold apps of the home arena's manager)
     std::unique_ptr<vision_attn_reconfig> sc_;

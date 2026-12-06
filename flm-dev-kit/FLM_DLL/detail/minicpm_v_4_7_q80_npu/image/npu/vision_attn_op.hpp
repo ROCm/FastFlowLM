@@ -45,6 +45,7 @@
 #include "image/npu/vision_attn_sequence.hpp"
 #include "image/npu/vision_bfp16.hpp"
 #include "image/npu/vision_bo.hpp"
+#include "image/npu/vision_overlay_ctl.hpp"
 #include "image/vision_ops.hpp"
 #include "image/vision_par.hpp"
 #include "image/vision_profile.hpp"
@@ -74,10 +75,13 @@ public:
     /// \param mgr  the manager for vision_attn.xclbin; apps are made from it on
     ///             demand, one per view shape. Not owned.
     /// \param sc   optional (FLM_MINICPM_V_VISION_SINGLE_CTX): the in-stream reconfiguration the dispatches may run through
+    /// \param ov   FLM_MINICPM_V_VISION_V2 >= 3: mgr is vision_overlay.xclbin and this is its state
+    /// \param lq48 FLM_MINICPM_V_VISION_V2 >= 4 (overlay only): views whose length pads less to 384-row rounds than to
+    ///             512-row ones run on the overlay's 48-row attention op
     explicit npu_vision_attn_op(npu_app_manager* mgr,
                                 const vision_attn_rtp_addresses& r = vision_attn_rtp_addresses{},
-                                vision_attn_reconfig* sc = nullptr)
-        : mgr_(mgr), rtp_(r) {
+                                vision_attn_reconfig* sc = nullptr, vision_overlay_ctl* ov = nullptr, bool lq48 = false)
+        : mgr_(mgr), rtp_(r), ov_(ov), lq48_(lq48 && ov != nullptr) {
         if (!mgr_) throw std::runtime_error("npu_vision_attn_op: null vision_attn manager");
 #if FLM_MINICPM_RECONFIG_SUPPORTED
         sc_ = sc;
@@ -250,6 +254,13 @@ public:
             const int L = lengths[i], n = (int)(j - i);
             _ensure_bos(_pad(L) * n);
             slot& s = _slot(_pad(L), L, n);
+            if (ov_) {
+                // a call enters the attention setup on its first group and leaves it after its last
+                const int from = i == 0 ? mcv_q80_overlay::OP_MM : _ov_op(lengths[i - 1]);
+                _ov_app(s, from, j == lengths.size(), _pad(L), L, n, nullptr).update_ctrl_seq();
+                i = j;
+                continue;
+            }
             if (!s.have_seq || !s.perm.empty()) {
                 gen_vision_attn_seq(s.app.seq(), _pad(L), L, dh_, heads_, rtp_, nullptr, n);
                 s.perm.clear();
@@ -291,7 +302,7 @@ private:
         }
 
         slot& sl = _slot(L_pad, L, n);
-        if (!sl.have_seq || !_same_perm(sl, head_perm)) {
+        if (!ov_ && (!sl.have_seq || !_same_perm(sl, head_perm))) {
             gen_vision_attn_seq(sl.app.seq(), L_pad, L, dh_, heads_, rtp_, head_perm, n);
             _keep_perm(sl, head_perm);
             sl.have_seq = true;
@@ -342,9 +353,7 @@ private:
         auto cnt = [&](int j) { return std::min(sub, n - j * sub); };
         auto src = [&](int j) { return qkv + (size_t)j * sub * (size_t)L * S; };
         auto dst = [&](int j) { return o + (size_t)j * sub * (size_t)L * D_; };
-#if FLM_MINICPM_RECONFIG_SUPPORTED
         const bool last_of_call = grp_last_;
-#endif
         std::future<void> run;
         // stage_bf16 may have filled set 0 already
         const staged st0 = staged_;
@@ -354,9 +363,7 @@ private:
                 _fill16(*Q[0], *K[0], *V[0], src(0), S, L, cnt(0));
             for (int j = 0; j < nsub; j++) {
                 const int b = j & 1;
-#if FLM_MINICPM_RECONFIG_SUPPORTED
                 grp_last_ = last_of_call && j + 1 == nsub;
-#endif
                 run = std::async(std::launch::async, [&, j, b] {
                     _launch16(L, cnt(j), *Q[b], *K[b], *V[b], *O[b]);
                 });
@@ -367,14 +374,10 @@ private:
             _drain16(*O[(nsub - 1) & 1], L, cnt(nsub - 1), dst(nsub - 1));
         } catch (...) {
             if (run.valid()) { try { run.wait(); } catch (...) {} }
-#if FLM_MINICPM_RECONFIG_SUPPORTED
             grp_last_ = last_of_call;
-#endif
             throw;
         }
-#if FLM_MINICPM_RECONFIG_SUPPORTED
         grp_last_ = last_of_call;
-#endif
     }
 
     /// What stage_bf16 left in the set-0 BOs; consumed (cleared) by the next piped run.
@@ -438,7 +441,7 @@ private:
     void _launch16(int L, int n, buffer<bf16>& qb, buffer<bf16>& kb, buffer<bf16>& vb, buffer<bf16>& ob) {
         const int L_pad = _pad(L);
         slot& sl = _slot(L_pad, L, n);
-        if (!sl.have_seq || !_same_perm(sl, nullptr)) {
+        if (!ov_ && (!sl.have_seq || !_same_perm(sl, nullptr))) {
             gen_vision_attn_seq(sl.app.seq(), L_pad, L, dh_, heads_, rtp_, nullptr, n);
             _keep_perm(sl, nullptr);
             sl.have_seq = true;
@@ -477,6 +480,11 @@ private:
         npu_app          app;
         bool             have_seq = false;
         std::vector<int> perm;
+        /// FLM_MINICPM_V_VISION_V2 >= 3: the overlay's sequences, index (enters the attention setup ? 2 : 0) | (leaves it ? 1 : 0)
+        npu_app          ov_app[6];
+        bool             ov_made[6] = {};
+        bool             ov_have[6] = {};
+        std::vector<int> ov_perm[6];
 #if FLM_MINICPM_RECONFIG_SUPPORTED
         npu_app          app_sc;            //!< the same sequence for the home design's hw_context (single-context path)
         bool             sc_created = false;
@@ -550,7 +558,7 @@ private:
     /// An exception left a call (or the previous call ended) with the array still in the attention configuration of the home context:
     /// the firmware believes the home design is loaded, so the next matmul would run on the wrong array. Disable the path and run one
     /// dispatch in vision_attn's own context so that the firmware reloads the home design's PDI for the next matmul.
-    void _abort_armed() {
+    void _abort_armed_sc() {
         if (!armed_) return;
         armed_ = false;
         minicpm_q80_reconfig::disable("array left in the attention configuration between dispatches");
@@ -562,6 +570,74 @@ private:
     }
 #endif
 
+    /// A call that ended early (exception) may have left the array in an attention setup: forget the setup
+    /// (overlay) or reload the home design (single-context path).
+    void _abort_armed() {
+        if (ov_armed_) {
+            ov_armed_ = false;
+            ov_->invalidate();
+        }
+#if FLM_MINICPM_RECONFIG_SUPPORTED
+        _abort_armed_sc();
+#endif
+    }
+
+    /// FLM_MINICPM_V_VISION_V2 >= 3: the overlay app of one (shape, from, leave). The shape's attention op is _ov_op(L);
+    /// from = the setup the array is in before the run (mm when the call enters the attention, else the previous
+    /// group's attention op): switch to the op first if it differs. leave = switch op -> mm after the attention's last
+    /// output. In between the dispatcher words and the go lock.
+    npu_app& _ov_app(slot& s, int from, bool leave, int L_pad, int L, int n, const int* head_perm) {
+        const int op = _ov_op(L);
+        const int i = (from == mcv_q80_overlay::OP_MM ? 0 : from == mcv_q80_overlay::OP_ATTN ? 2 : 4) | (leave ? 1 : 0);
+        const bool same = head_perm == nullptr ? s.ov_perm[i].empty()
+                                               : (s.ov_perm[i].size() == (size_t)heads_ && std::equal(s.ov_perm[i].begin(), s.ov_perm[i].end(), head_perm));
+        if (s.ov_have[i] && same) return s.ov_app[i];
+        if (!s.ov_made[i]) { s.ov_app[i] = mgr_->create_app(); s.ov_made[i] = true; }
+        gen_vision_attn_seq(s.ov_app[i].seq(), L_pad, L, dh_, heads_, rtp_, head_perm, n, _lq(L));
+        npu_sequence pre(device_npu2), suf(device_npu2);
+        pre.clear_cmds();
+        suf.clear_cmds();
+        if (from != op) mcv_q80_overlay::gen_switch(pre, op, from);
+        // one attn() call per core per (segment, 4-head group)
+        mcv_q80_overlay::gen_go(pre, op, (uint32_t)(n * (heads_ / vision_attn_tiles::HEADS_PER_PASS)));
+        if (leave) mcv_q80_overlay::gen_switch(suf, mcv_q80_overlay::OP_MM, op);
+        mcv_q80_overlay::join(*s.ov_app[i].seq(), &pre, &suf);
+        if (head_perm) s.ov_perm[i].assign(head_perm, head_perm + heads_); else s.ov_perm[i].clear();
+        s.ov_have[i] = true;
+        return s.ov_app[i];
+    }
+
+    /// One overlay dispatch. The array is in the matmul setup unless an earlier dispatch of this call left it in the
+    /// attention setup (ov_armed_). A failed run is redone from a full switch (enter again).
+    ert_cmd_state _launch_ov(slot& sl, int L_pad, int L, int n, const int* head_perm,
+                             buffer<bf16>& q, buffer<bf16>& k, buffer<bf16>& v, buffer<bf16>& o) {
+        const bool leave = grp_last_;
+        const int op = _ov_op(L);
+        auto run = [&](int from) {
+            if (from == mcv_q80_overlay::OP_MM) ov_->ensure_mm();
+            return _ov_app(sl, from, leave, L_pad, L, n, head_perm).run_for_state(o, q, k, v);
+        };
+        int from = ov_armed_ ? ov_->current() : mcv_q80_overlay::OP_MM;
+        if (from != mcv_q80_overlay::OP_ATTN && from != mcv_q80_overlay::OP_ATTN48) from = mcv_q80_overlay::OP_MM;
+        ert_cmd_state st;
+        try {
+            st = run(from);
+        } catch (const std::exception& e) {
+            header_print_r("WARNING", "minicpm_v: vision overlay attention threw: " << e.what());
+            st = ERT_CMD_STATE_ERROR;
+        }
+        if (st != ERT_CMD_STATE_COMPLETED) {
+            ov_armed_ = false;
+            st = ov_->recover("attention L " + std::to_string(L) + " x " + std::to_string(n), st,
+                              [&] { return run(mcv_q80_overlay::OP_MM); });
+        }
+        if (st == ERT_CMD_STATE_COMPLETED) {
+            ov_->set(leave ? mcv_q80_overlay::OP_MM : op);
+            ov_armed_ = !leave;
+        }
+        return st;
+    }
+
     /// The groups of one run_views call: consecutive views of equal length, one dispatch each. `fn(L, n)` makes one dispatch.
     template <class Fn>
     void _run_groups(const std::vector<int>& lengths, Fn&& fn) {
@@ -572,30 +648,22 @@ private:
             groups++;
             i = j;
         }
-#if FLM_MINICPM_RECONFIG_SUPPORTED
         _abort_armed();   // a previous call must not have left the array armed
         try {
-#endif
             int g = 0;
             for (size_t i = 0; i < lengths.size();) {
                 size_t j = i + 1;
                 while (j < lengths.size() && lengths[j] == lengths[i]) j++;
-#if FLM_MINICPM_RECONFIG_SUPPORTED
                 grp_last_ = (++g == groups);
-#else
-                (void)g;
-#endif
                 fn(lengths[i], (int)(j - i));
                 i = j;
             }
-#if FLM_MINICPM_RECONFIG_SUPPORTED
         } catch (...) {
             grp_last_ = true;
             _abort_armed();
             throw;
         }
         grp_last_ = true;
-#endif
     }
 
     /// The attention dispatch of one (L_pad, L, n) shape on the BOs already filled.
@@ -606,6 +674,7 @@ private:
         buffer<bf16>& k = kb ? *kb : k_;
         buffer<bf16>& v = vb ? *vb : v_;
         buffer<bf16>& o = ob ? *ob : o_;
+        if (ov_) return _launch_ov(sl, L_pad, L, n, head_perm, q, k, v, o);
 #if FLM_MINICPM_RECONFIG_SUPPORTED
         last_slot_ = &sl;
         if (sc_ != nullptr && mode_ != path_mode::CONTEXT_ONLY) {
@@ -620,7 +689,19 @@ private:
         return sl.app(o, q, k, v);
     }
 
-    static int _pad(int L) { return (L + CHUNK - 1) / CHUNK * CHUNK; }
+    /// Query rows per core for a view of L rows: 48 (384-row rounds) when lq48_ and that pads to fewer rows than 512-row
+    /// rounds (1056 -> 1152 instead of 1536, 264 -> 384 instead of 512), else 64 (1008 keeps 1024).
+    int _lq(int L) const {
+        if (!lq48_) return vision_attn_tiles::LQ;
+        const int r48 = vision_attn_tiles::LQ48 * 8, r64 = vision_attn_tiles::ROWS_PER_ROUND;
+        const int pad48 = (L + r48 - 1) / r48 * r48, pad64 = (L + r64 - 1) / r64 * r64;
+        return pad48 < pad64 ? vision_attn_tiles::LQ48 : vision_attn_tiles::LQ;
+    }
+    int _ov_op(int L) const { return _lq(L) == vision_attn_tiles::LQ48 ? mcv_q80_overlay::OP_ATTN48 : mcv_q80_overlay::OP_ATTN; }
+    int _pad(int L) const {
+        const int rows = 8 * _lq(L);
+        return (L + rows - 1) / rows * rows;
+    }
 
     slot& _slot(int L_pad, int L, int n) {
         auto key = std::make_tuple(L_pad, L, n);
@@ -704,11 +785,14 @@ private:
     int                                 dh_      = 0;
     int                                 bo_rows_ = 0;
     int                                 dir_L_ = 0, dir_n_ = 0, dir_bo_rows_ = 0;   //!< direct_begin's layout
+    bool                                grp_last_ = true;   //!< the dispatch being made is the last of its call (leaves the configuration)
+    vision_overlay_ctl*                 ov_ = nullptr;
+    bool                                lq48_ = false;      //!< FLM_MINICPM_V_VISION_V2 >= 4: see _lq
+    bool                                ov_armed_ = false;  //!< the overlay is in the attention setup between two dispatches of a call
 #if FLM_MINICPM_RECONFIG_SUPPORTED
     vision_attn_reconfig*               sc_      = nullptr;
     path_mode                           mode_    = path_mode::AUTO;
     bool                                armed_   = false;   //!< the array is in vision_attn's configuration inside the home context
-    bool                                grp_last_ = true;   //!< the dispatch being made is the last of its call (leaves the configuration)
     slot*                               last_slot_ = nullptr;
 #endif
 };

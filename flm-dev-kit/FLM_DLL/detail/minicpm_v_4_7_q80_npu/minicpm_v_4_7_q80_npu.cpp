@@ -18,6 +18,7 @@
 #include "image/vision_tower.hpp"
 #include "image/vision_profile.hpp"
 #include "image/npu/vision_op_factory.hpp"
+#include "image/vision_par.hpp"
 #include "image/npu/vision_bo.hpp"
 #include <filesystem>
 minicpm_v_4_7_q80_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, minicpm_v_4_7_q80_npu* parent_ptr, int MAX_L )
@@ -236,6 +237,24 @@ void minicpm_v_4_7_q80_npu::Impl::_load_vision(){
                 header_print("WARNING", "vision_attn_kv.xclbin is present but did not load (" << e.what() << "), using vision_attn.xclbin");
             }
         }
+        // FLM_MINICPM_V_VISION_V2 >= 3: vision_overlay.xclbin (MiniCPM_V_Q80/vision_overlay) holds design P and the kv_once
+        // attention in one hw_context; the switch between them is a register rewrite instead of a reconfiguration (works on
+        // Windows too). Used when the folder has it; P and the pre-round must be on (the overlay's matmul is P).
+        const std::string ov = utils::path_join(dir, "vision_overlay.xclbin");
+        npu_app_manager* ov_mgr = nullptr;
+        if (mcv_q80::vision::vision_v2() >= 3 && std::filesystem::exists(ov) && !mcv_q80_npu::mm_p_disabled() &&
+            mcv_q80_npu::preround_enabled()){
+            try { ov_mgr = npu->register_xclbin(ov); }
+            catch (const std::exception& e){
+                header_print("WARNING", "vision_overlay.xclbin is present but did not load (" << e.what() << "), using separate xclbins");
+            }
+        }
+        if (ov_mgr){
+            attn_mgr = ov_mgr;
+            attn_rtp.l = mcv_q80_overlay_layout::ATTN_RTP_ADDR;
+            attn_rtp.kv_once = true;
+            attn_used = ov;
+        }
         if (!attn_mgr) attn_mgr = npu->register_xclbin(attn);
         auto factory = std::make_unique<mcv_q80_npu::vision_op_factory>(attn_mgr, attn_rtp);
         // optional design P (C on packed bfp16 operands, C's bits, 16-28% less device time): when the folder has it,
@@ -244,7 +263,10 @@ void minicpm_v_4_7_q80_npu::Impl::_load_vision(){
         // the fp32 tower 0.997066 (C/A mix 0.997066, A alone 0.995685), and a frame no longer depends on the batch.
         const std::string mm_p = utils::path_join(dir, "vision_mm_p.xclbin");
         npu_app_manager* mm_p_mgr = nullptr;
-        if (std::filesystem::exists(mm_p) && !mcv_q80_npu::mm_p_disabled() && mcv_q80_npu::preround_enabled()){
+        if (ov_mgr){
+            mm_p_mgr = ov_mgr;
+        }
+        else if (std::filesystem::exists(mm_p) && !mcv_q80_npu::mm_p_disabled() && mcv_q80_npu::preround_enabled()){
             try { mm_p_mgr = npu->register_xclbin(mm_p); }
             catch (const std::exception& e){
                 header_print("WARNING", "vision_mm_p.xclbin is present but did not load (" << e.what() << "), using design C / A / B");
@@ -261,10 +283,16 @@ void minicpm_v_4_7_q80_npu::Impl::_load_vision(){
             }
         }
         factory->enable_mm(npu->register_xclbin(mm_a), npu->register_xclbin(mm_b), mcv_q80_npu::vision_mm_rtp_addresses{}, mm_c_mgr, mm_p_mgr);
+        if (ov_mgr){
+            const bool lq48 = mcv_q80::vision::vision_v2() >= 4;
+            factory->enable_overlay(lq48);
+            header_print("INFO", "minicpm_v: vision tower on vision_overlay.xclbin (design P + attention, switched by register writes"
+                                     << (lq48 ? ", 48-row attention where it pads less" : "") << ")");
+        }
 #if FLM_MINICPM_RECONFIG_SUPPORTED
         // default on (FLM_MINICPM_V_VISION_SINGLE_CTX=0 switches it off): attention dispatches in the matmul design's context
-        // (vision_mm_p when P is in use, else vision_mm_a) between in-stream reconfigurations
-        factory->enable_single_context(npu->is_preemption_enabled(), dir, attn_used);
+        // (vision_mm_p when P is in use, else vision_mm_a) between in-stream reconfigurations; not needed on the overlay
+        if (!ov_mgr) factory->enable_single_context(npu->is_preemption_enabled(), dir, attn_used);
 #endif
         this->image_mod = std::make_unique<mcv_q80::vision_tower>(vision_desc, std::move(factory));
     }
