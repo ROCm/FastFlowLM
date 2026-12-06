@@ -1649,6 +1649,8 @@ class DevKitNoStage(unittest.TestCase):
         # Its bitstream recipe writes and compares these.
         o = self.out(f"{XB}minicpm_ocr/vision_overlay/host/op_configs.hpp")
         self.assertEqual((o["devkit_areas"], o["devkit_stage"]), ("xclbin", "true"))
+        o = self.out(f"{XB}MiniCPM_V_Q80/vision_overlay/host/op_configs.hpp")
+        self.assertEqual((o["devkit_areas"], o["devkit_stage"]), ("xclbin", "true"))
         # Not a C/C++ source: host.mk -includes host/*.d during make bitstream.
         self.assertEqual(self.out(f"{XB}Dequant_Q4_1_w128x512/host/host.d")["devkit_stage"], "true")
 
@@ -1772,7 +1774,7 @@ class DevKitNoStageGuards(unittest.TestCase):
         # bitstream prerequisite), and vision_overlay, which XCLBIN_NO_BITSTREAM
         # leaves out.
         known = {"Hy_MT2_1.8B/prefill_overlay", "Hy_mem_30BA3B/prefill_overlay", "MiniCPM5/prefill_overlay",
-                 "Qwen4/prefill_overlay", "minicpm_ocr/vision_overlay"}
+                 "Qwen4/prefill_overlay", "minicpm_ocr/vision_overlay", "MiniCPM_V_Q80/vision_overlay"}
         seen = set()
         for path in tracked(f"{XB}**/Makefile", f"{XB}**/*.mk"):
             unit = path[len(XB):].rsplit("/", 1)[0].removesuffix("/makefiles")
