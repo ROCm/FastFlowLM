@@ -120,8 +120,8 @@ harness: directories
 	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/q4m_run tools/q4m_run.cpp qwen4_moe_host.cpp qwen4_moe_forward.cpp \
 		qwen4_moe_decode.cpp qwen4_moe_prefill.cpp $(LDFLAGS)
 
-$(QUANT_BIN): tools/qwen4_q4nx_quantizer.cpp qwen4_moe_vnni.hpp directories
-	$(CXX) $(CXX_FLAGS) -I. -o $@ tools/qwen4_q4nx_quantizer.cpp -fopenmp
+$(QUANT_BIN): tools/qwen4_q4nx_quantizer.cpp qwen4_moe_vnni.hpp | directories
+	$(CXX) $(filter-out -MMD -MP -fPIC,$(CXX_FLAGS)) -I. -o $@ tools/qwen4_q4nx_quantizer.cpp -fopenmp
 
 quantizer: $(QUANT_BIN)
 

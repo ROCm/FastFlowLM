@@ -182,6 +182,9 @@ hc_mixer load_mixer(const q4nx_file& f, const std::string& p, bool inject) {
 }  // namespace
 
 void model::load(const std::string& q4nx_path, const std::string& table_dir) {
+    *w_ = weights{};
+    *ple_ = ple_table{};
+    located_ = 0;
     file_ = std::make_unique<q4nx_file>();
     q4nx_file& f = *file_;
     f.open(q4nx_path);
@@ -270,10 +273,15 @@ void model::load(const std::string& q4nx_path, const std::string& table_dir) {
                 throw std::runtime_error("qwen4_moe: layer " + std::to_string(il) +
                                          " has pre-quantized up/gate experts without down_exps_proj.q3_a32 or .q2_a32");
             }
+            vnni::validate_host_moe_dims(hm, D, FF);
             if (pre_u2 && pre_d2) n_host_q2++;
             else if (pre_u2 && pre_d3) n_host_q2hq++;
             else n_host_q3++;
         } else {
+            if (pre_d2 || pre_d3) {
+                throw std::runtime_error("qwen4_moe: layer " + std::to_string(il) +
+                                         " has pre-quantized down_exps_proj without matching up/gate experts");
+            }
             L.gate_exps = f.q(m + "gate_exps_proj.weight", qfmt::q4k, NE * FF, D);
             L.up_exps = f.q(m + "up_exps_proj.weight", qfmt::q4k, NE * FF, D);
             L.down_exps = f.q(m + "down_exps_proj.weight", qfmt::q4k, NE * D, FF);
@@ -293,8 +301,13 @@ void model::load(const std::string& q4nx_path, const std::string& table_dir) {
     }
 
     if (n_host_q3 + n_host_q2hq + n_host_q2 > 0) {
+        vnni::require_host_moe_cpu_support();
         std::fprintf(stderr, "qwen4_moe: host-VNNI mixed-precision MoE active (pre-quantized mmap: %d Q3_A32, %d Q2_HQ, %d Q2_A32 layers)\n",
                      n_host_q3, n_host_q2hq, n_host_q2);
+        if (imatrix_ && imatrix_->active) {
+            std::fprintf(stderr, "[QWEN4_IMATRIX] WARNING: disabling imatrix collection on pre-quantized Host-MoE model (use base Q4_K model for calibration)\n");
+            imatrix_->active = false;
+        }
     }
 
     // the n-gram table: constants in model.q4nx, rows in their own file

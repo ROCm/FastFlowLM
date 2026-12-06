@@ -19,12 +19,57 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 #ifdef _OPENMP
 #include <omp.h>
 #endif
 
+// Compiled with AVX-512BW + VNNI? Note: clang-cl defines both _MSC_VER and __clang__,
+// so require __AVX512VNNI__ under clang/gcc and allow plain MSVC with /arch:AVX512.
+#if defined(__AVX512F__) && defined(__AVX512BW__) && (defined(__AVX512VNNI__) || (defined(_MSC_VER) && !defined(__clang__)))
+#define Q4M_VNNI_AVX512 1
+#else
+#define Q4M_VNNI_AVX512 0
+#endif
+
 namespace q4m {
 namespace vnni {
+
+inline bool cpu_supports_avx512_vnni() {
+#if defined(_MSC_VER)
+    int info[4] = {0, 0, 0, 0};
+    __cpuid(info, 0);
+    if (info[0] < 7) return false;
+    __cpuid(info, 1);
+    const bool osxsave = (info[2] & (1 << 27)) != 0;
+    if (!osxsave) return false;
+    const unsigned long long xcr0 = _xgetbv(0);
+    // Require XMM (1), YMM (2), opmask (5), ZMM_Hi256 (6), Hi16_ZMM (7)
+    if ((xcr0 & 0xE6ull) != 0xE6ull) return false;
+    __cpuidex(info, 7, 0);
+    const bool avx512f = (info[1] & (1 << 16)) != 0;
+    const bool avx512bw = (info[1] & (1 << 30)) != 0;
+    const bool avx512vnni = (info[2] & (1 << 11)) != 0;
+    return avx512f && avx512bw && avx512vnni;
+#elif defined(__x86_64__) || defined(_M_X64)
+    return __builtin_cpu_supports("avx512f") &&
+           __builtin_cpu_supports("avx512bw") &&
+           __builtin_cpu_supports("avx512vnni");
+#else
+    return false;
+#endif
+}
+
+inline void require_host_moe_cpu_support() {
+#if Q4M_VNNI_AVX512
+    if (!cpu_supports_avx512_vnni()) {
+        throw std::runtime_error(
+            "qwen4_moe: this CPU does not support AVX-512BW + AVX-512 VNNI required by the Host-MoE build");
+    }
+#endif
+}
 
 static constexpr int MAX_BATCH = 8;
 static constexpr int MAX_INTER = 512;
@@ -68,7 +113,7 @@ inline int host_moe_threads() {
 }
 
 // ============================================================================
-// Quantized activation vector (per-64 int8 + split-32 sums for Q3_A64 & Q2_A32)
+// Quantized activation vector (per-64 int8 + split-32 sums for Q3_A32_256 & Q2_A32_256)
 // ============================================================================
 struct QuantXGroup64I8 {
     static constexpr int MAX_GROUPS = 64;  // supports dim <= 4096
@@ -473,7 +518,7 @@ inline void convert_flm_q4k_to_q2_a32(Q2A32SuperBlock* dst, const uint8_t* src, 
 template <int M_TOK>
 inline void eval_q3_a32_row_vnni(float* out_m, const Q3A32SuperBlock* w_row, const QuantXGroup64I8* const xq[M_TOK], int cols) {
     const int n_sb = cols / 256;
-#if defined(__AVX512F__) && defined(__AVX512BW__) && (defined(__AVX512VNNI__) || defined(_MSC_VER))
+#if Q4M_VNNI_AVX512
     const __m128i mask3 = _mm_set1_epi8(0x03);
     const __m512i v_four = _mm512_set1_epi8(4);
     const __mmask16 hi_half_mask = static_cast<__mmask16>(0xFF00);
@@ -547,7 +592,7 @@ inline void eval_q3_a32_row_vnni(float* out_m, const Q3A32SuperBlock* w_row, con
 template <int M_TOK>
 inline void eval_q2_a32_row_vnni(float* out_m, const Q2A32SuperBlock* w_row, const QuantXGroup64I8* const xq[M_TOK], int cols) {
     const int n_sb = cols / 256;
-#if defined(__AVX512F__) && defined(__AVX512BW__) && (defined(__AVX512VNNI__) || defined(_MSC_VER))
+#if Q4M_VNNI_AVX512
     const __m128i mask3 = _mm_set1_epi8(0x03);
     const __mmask16 hi_half_mask = static_cast<__mmask16>(0xFF00);
     __m512 acc_v[M_TOK];
@@ -632,13 +677,16 @@ struct LayerHostMoe {
     size_t dn_stride_per_exp = 0;
 
     bool valid() const {
+        if (up_stride_per_exp == 0 || dn_stride_per_exp == 0) return false;
         const bool ug_ok = up_is_q2 ? (up_q2 != nullptr && gate_q2 != nullptr) : (up_q3 != nullptr && gate_q3 != nullptr);
         const bool dn_ok = down_is_q2 ? (down_q2 != nullptr) : (down_q3 != nullptr);
         return ug_ok && dn_ok;
     }
 };
 
-inline void validate_host_moe_dims(const LayerHostMoe& /*exps*/, int D, int inter) {
+inline void validate_host_moe_dims(const LayerHostMoe& exps, int D, int inter) {
+    if (!exps.valid())
+        throw std::invalid_argument("qwen4_moe vnni: LayerHostMoe pointers/strides not initialized");
     if (D <= 0 || D > QuantXGroup64I8::MAX_GROUPS * 64 || (D % 256) != 0)
         throw std::invalid_argument("qwen4_moe vnni: invalid D=" + std::to_string(D));
     if (inter <= 0 || inter > MAX_INTER || (inter % 256) != 0)
@@ -655,7 +703,8 @@ inline void eval_q3_row_dispatch(float* out_m, const Q3A32SuperBlock* w_row, con
         case 5: eval_q3_a32_row_vnni<5>(out_m, w_row, xq_ptrs, cols); break;
         case 6: eval_q3_a32_row_vnni<6>(out_m, w_row, xq_ptrs, cols); break;
         case 7: eval_q3_a32_row_vnni<7>(out_m, w_row, xq_ptrs, cols); break;
-        default: eval_q3_a32_row_vnni<8>(out_m, w_row, xq_ptrs, cols); break;
+        case 8: eval_q3_a32_row_vnni<8>(out_m, w_row, xq_ptrs, cols); break;
+        default: break;
     }
 }
 
@@ -668,10 +717,12 @@ inline void eval_q2_row_dispatch(float* out_m, const Q2A32SuperBlock* w_row, con
         case 5: eval_q2_a32_row_vnni<5>(out_m, w_row, xq_ptrs, cols); break;
         case 6: eval_q2_a32_row_vnni<6>(out_m, w_row, xq_ptrs, cols); break;
         case 7: eval_q2_a32_row_vnni<7>(out_m, w_row, xq_ptrs, cols); break;
-        default: eval_q2_a32_row_vnni<8>(out_m, w_row, xq_ptrs, cols); break;
+        case 8: eval_q2_a32_row_vnni<8>(out_m, w_row, xq_ptrs, cols); break;
+        default: break;
     }
 }
 
+// Caller must validate dimensions via validate_host_moe_dims() outside any OpenMP region.
 template <int M_TOK>
 inline void eval_host_expert_m(
     const LayerHostMoe& exps,
@@ -683,7 +734,6 @@ inline void eval_host_expert_m(
     int D,
     int inter
 ) {
-    validate_host_moe_dims(exps, D, inter);
     alignas(64) float h_f32[M_TOK][MAX_INTER];
     if (exps.up_is_q2) {
         const int d_sbs = D / 256;
@@ -746,6 +796,7 @@ inline void eval_host_expert_tile(
     float* h_rn,
     QuantXGroup64I8* hq
 ) {
+    if (n <= 0) return;
     if (n <= MAX_BATCH) {
         switch (n) {
             case 1: eval_host_expert_m<1>(exps, eid, xq_ptrs, rws, tok_ids, out_acc_thread, D, inter); return;
@@ -755,7 +806,8 @@ inline void eval_host_expert_tile(
             case 5: eval_host_expert_m<5>(exps, eid, xq_ptrs, rws, tok_ids, out_acc_thread, D, inter); return;
             case 6: eval_host_expert_m<6>(exps, eid, xq_ptrs, rws, tok_ids, out_acc_thread, D, inter); return;
             case 7: eval_host_expert_m<7>(exps, eid, xq_ptrs, rws, tok_ids, out_acc_thread, D, inter); return;
-            default: eval_host_expert_m<8>(exps, eid, xq_ptrs, rws, tok_ids, out_acc_thread, D, inter); return;
+            case 8: eval_host_expert_m<8>(exps, eid, xq_ptrs, rws, tok_ids, out_acc_thread, D, inter); return;
+            default: return;
         }
     }
 
@@ -851,6 +903,7 @@ inline void eval_host_moe_batch(
 ) {
     std::memset(out, 0, static_cast<size_t>(T) * D * sizeof(float));
     if (T <= 0 || !exps.valid()) return;
+    require_host_moe_cpu_support();
     validate_host_moe_dims(exps, D, inter);
 
     const int n_threads = host_moe_threads();
@@ -945,6 +998,7 @@ inline void eval_host_moe_single_range(
     int end_k
 ) {
     if (begin_k >= end_k || !exps.valid()) return;
+    require_host_moe_cpu_support();
     validate_host_moe_dims(exps, D, inter);
     const int n_threads = host_moe_threads();
     std::vector<float> tls(static_cast<size_t>(n_threads) * D, 0.0f);

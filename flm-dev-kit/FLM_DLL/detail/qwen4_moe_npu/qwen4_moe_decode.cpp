@@ -1141,7 +1141,7 @@ void npu_decode::moe(int il, const float* x, float* out) {
     const layer_weights& L = P.w->layer[il];
     if (L.host_moe.valid()) {
         // ASYNC NPU x CPU OVERLAP: NPU runs Q8_0 shared expert (gate|up -> GLU -> down) while
-        // CPU computes router + top-8 + AVX512-VNNI Q3_A64 / Q2_A32_256 routed experts!
+        // CPU computes router + top-8 + AVX512-VNNI Q3_A32_256 / Q2_A32_256 routed experts!
         const auto t0 = clk::now();
         P.write_headers(P.shgu, x);
         P.to_dev(HDR, P.shgu.hdr_bytes());

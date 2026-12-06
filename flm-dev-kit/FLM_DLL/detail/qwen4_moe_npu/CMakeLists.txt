@@ -114,10 +114,11 @@ target_compile_definitions(qwen4_moe_npu PUBLIC
     _ENABLE_EXTENDED_ALIGNED_STORAGE
 )
 
-# Enhanced compiler options for AVX-512
+# Enhanced compiler options for AVX-512 (+ AVX-512 VNNI for Host-MoE)
 target_compile_options(qwen4_moe_npu PUBLIC
     $<$<BOOL:${MSVC}>:/arch:AVX512 /O2 /fp:fast>
-    $<$<NOT:$<BOOL:${MSVC}>>:-mavx512f -mavx512vl -mavx512bw -mavx512dq -mfma -O3>
+    $<$<AND:$<BOOL:${MSVC}>,$<CXX_COMPILER_ID:Clang>>:-mavx512vnni>
+    $<$<NOT:$<BOOL:${MSVC}>>:-mavx512f -mavx512vl -mavx512bw -mavx512dq -mavx512vnni -mfma -O3>
 )
 
 # Add OpenMP compiler flags if available

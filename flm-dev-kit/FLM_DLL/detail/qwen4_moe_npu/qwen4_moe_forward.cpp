@@ -403,9 +403,13 @@ struct model::state {
 
 model::model() : w_(std::make_unique<weights>()), ple_(std::make_unique<ple_table>()), s_(std::make_unique<state>()) {}
 model::~model() {
-    if (imatrix_ && imatrix_->active && imatrix_->tokens_seen > 0 && !imatrix_->out_path.empty()) {
-        std::ofstream ofs(imatrix_->out_path, std::ios::binary | std::ios::trunc);
-        if (ofs) {
+    try {
+        if (imatrix_ && imatrix_->active && imatrix_->tokens_seen > 0 && !imatrix_->out_path.empty()) {
+            std::ofstream ofs(imatrix_->out_path, std::ios::binary | std::ios::trunc);
+            if (!ofs) {
+                std::fprintf(stderr, "[QWEN4_IMATRIX] ERROR: cannot open %s for writing\n", imatrix_->out_path.c_str());
+                return;
+            }
             // Magic IMT2 (0x32544D49): per-layer up_gate [D] + per-expert down [NE * FF]
             const uint32_t hdr[6] = {
                 0x32544D49u, (uint32_t)NL, (uint32_t)D, (uint32_t)FF, (uint32_t)NE,
@@ -433,10 +437,16 @@ model::~model() {
                 ofs.write(reinterpret_cast<const char*>(norm_ug.data()), norm_ug.size() * sizeof(float));
                 ofs.write(reinterpret_cast<const char*>(norm_dn.data()), norm_dn.size() * sizeof(float));
             }
-            std::fprintf(stderr, "[QWEN4_IMATRIX] Saved IMT2 %s (%d layers, %d experts/layer, %llu tokens)\n",
-                         imatrix_->out_path.c_str(), NL, NE, (unsigned long long)imatrix_->tokens_seen);
+            ofs.flush();
+            if (ofs) {
+                std::fprintf(stderr, "[QWEN4_IMATRIX] Saved IMT2 %s (%d layers, %d experts/layer, %llu tokens)\n",
+                             imatrix_->out_path.c_str(), NL, NE, (unsigned long long)imatrix_->tokens_seen);
+            } else {
+                std::fprintf(stderr, "[QWEN4_IMATRIX] ERROR: failed writing %s (disk full or I/O error)\n",
+                             imatrix_->out_path.c_str());
+            }
         }
-    }
+    } catch (...) {}
 }
 
 int model::max_length() const { return s_->max_len; }
@@ -1586,7 +1596,10 @@ void route(const layer_weights& L, const float* x, int T, int* top, float* topw)
 ///        mm (a pass of T, the router and the shared expert's gate on the host): the backend
 void moe_block(const layer_weights& L, int il, const float* x, int T, float* out, mv_backend* be, mm_backend* mm,
                model::imatrix_collector* im = nullptr) {
-    if (im && im->active) {
+    // Collect imatrix strictly on prompt prefill passes (T > 1) and Q4_K (non-Host-MoE) layers,
+    // avoiding generated decode tokens and uncollected down_sq on pre-quantized Host-MoE layers.
+    const bool collect_im = (im && im->active && T > 1 && !L.host_moe.valid());
+    if (collect_im) {
         double* ug = im->up_gate_sq[il].data();
         for (int t = 0; t < T; ++t) {
             const float* xt = x + (size_t)t * D;
@@ -1668,7 +1681,7 @@ void moe_block(const layer_weights& L, int il, const float* x, int T, float* out
     jobs.push_back({L.sh_up, x, D, T, su.data(), SFF});
     qmm(jobs);
     for (size_t i = 0; i < g.size(); i++) g[i] = silu(g[i]) * u[i];
-    if (im && im->active) {
+    if (collect_im) {
         double* dn_sq = im->down_sq[il].data();
         uint64_t* dn_cnt = im->down_cnt[il].data();
         for (int e = 0; e < NE; ++e) {
