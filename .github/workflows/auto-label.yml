@@ -1,0 +1,123 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+
+name: Auto-label
+
+# Suggests labels for each new issue and pull request with Claude and adds
+# them: type, area/*, modality/*, os/*, runtime/*, model/* and the extras
+# performance, memory and security. Rules and the label table:
+# .github/script/ci/auto_label.py.
+#
+#   when    an issue or a pull request is opened (not by a bot), or by hand:
+#           one item, a backfill of every open item without such a label, or
+#           sync-labels to create the labels. By hand, dry run is the default
+#   rules   add only, one label per group, and a group a person already
+#           labelled is left alone
+#
+# The labels are ADVISORY: Claude reads the title and body, which anyone can
+# write. Nothing may use them to gate CI, releases or security decisions.
+#
+# Trust: pull_request_target and issues run this file and the script from
+# the default branch. The pull request's code is never checked out or run;
+# its title, body and changed paths are read through the API as data, and
+# the model can only answer with names from the script's table. The key is
+# read only in the environment auto-label, whose deployment branches MUST be
+# main alone, so no other branch's workflow can read it. Setup (once, by an
+# admin):
+#   - the environment auto-label, deployment branches: main only, with the
+#     secret ANTHROPIC_API_KEY
+#   - an Actions event policy that allows pull_request_target for this file
+#     alone (Settings > Actions > Policies): since 2026-12-02 GitHub blocks
+#     pull_request_target in public repositories unless a policy allows it,
+#     and without one pull requests are not labelled
+#   - the labels: run this workflow by hand, action sync-labels, dry run off
+#   - optional: the variable AUTO_LABEL_MODEL (default claude-haiku-5-5)
+
+on:  # zizmor: ignore[dangerous-triggers] no checkout of the pull request, its text is read as data
+  issues:
+    types: [opened]
+  pull_request_target:
+    types: [opened]
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "label = the items below; backfill = every open item with no label of ours; sync-labels = create/update the labels"
+        type: choice
+        options: [label, backfill, sync-labels]
+        default: label
+      items:
+        description: "label: issue / pull request numbers, separated by spaces"
+        required: false
+        type: string
+      include_closed:
+        description: "backfill: closed items too"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Print the decisions, change nothing"
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: auto-label-${{ github.event.issue.number || github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  label:
+    if: >-
+      github.repository == 'ROCm/FastFlowLM' &&
+      (github.event_name == 'workflow_dispatch' || github.event.sender.type != 'Bot')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: auto-label
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      # The default branch's copy, whatever the event: never the pull request's.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: .github/script/ci/auto_label.py
+          sparse-checkout-cone-mode: false
+
+      - name: Label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          AUTO_LABEL_MODEL: ${{ vars.AUTO_LABEL_MODEL }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+          ACTION: ${{ inputs.action }}
+          ITEMS: ${{ inputs.items }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          INCLUDE_CLOSED: ${{ inputs.include_closed }}
+        run: |
+          set -euo pipefail
+          script=.github/script/ci/auto_label.py
+          if [ "$EVENT" != workflow_dispatch ]; then
+            exec python3 "$script" label --repo "$REPO" "$NUMBER"
+          fi
+          dry=()
+          if [ "$DRY_RUN" = true ]; then dry=(--dry-run); fi
+          case "$ACTION" in
+            label)
+              # numbers only: the input is free text
+              read -r -a nums <<< "$ITEMS"
+              if [ "${#nums[@]}" -eq 0 ]; then echo "::error::items is empty"; exit 1; fi
+              for n in "${nums[@]}"; do
+                [[ "$n" =~ ^[0-9]+$ ]] || { echo "::error::not a number: $n"; exit 1; }
+              done
+              python3 "$script" label --repo "$REPO" "${dry[@]}" "${nums[@]}" ;;
+            backfill)
+              state=open
+              if [ "$INCLUDE_CLOSED" = true ]; then state=all; fi
+              python3 "$script" backfill --repo "$REPO" --state "$state" "${dry[@]}" ;;
+            sync-labels)
+              python3 "$script" sync-labels --repo "$REPO" "${dry[@]}" ;;
+          esac
