@@ -9,15 +9,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <stdexcept>
 #include <string>
-#ifdef _WIN32
-#include <windows.h>
-#elif defined(__linux__)
-#include <sys/mman.h>
-#include <unistd.h>
-#endif
 
 #include "qwen4_moe_q4nx_file.hpp"
 
@@ -186,92 +179,6 @@ hc_mixer load_mixer(const q4nx_file& f, const std::string& p, bool inject) {
     return m;
 }
 
-double detect_available_ram_gib() {
-#ifdef __linux__
-    std::ifstream mf("/proc/meminfo");
-    std::string line;
-    while (std::getline(mf, line)) {
-        if (line.rfind("MemAvailable:", 0) == 0) {
-            unsigned long long kb = 0;
-            if (std::sscanf(line.c_str(), "MemAvailable: %llu kB", &kb) == 1 && kb > 0)
-                return static_cast<double>(kb) / (1024.0 * 1024.0);
-        }
-    }
-#elif defined(_WIN32)
-    MEMORYSTATUSEX st;
-    st.dwLength = sizeof(st);
-    if (GlobalMemoryStatusEx(&st) && st.ullAvailPhys > 0)
-        return static_cast<double>(st.ullAvailPhys) / (1024.0 * 1024.0 * 1024.0);
-#endif
-    return -1.0;
-}
-
-enum class moe_quant_policy { NONE, Q3_MID, Q3_ALL, Q2_HQ, Q2_SWEET, Q2_ULTRA };
-
-moe_quant_policy resolve_moe_quant_policy(bool has_prequant) {
-    if (has_prequant) return moe_quant_policy::NONE;
-    if (std::getenv("FLM_QWEN4_DUMP_IMATRIX") != nullptr) return moe_quant_policy::NONE;
-    if (const char* env = std::getenv("FLM_QWEN4_MOE_QUANT"); env && env[0] != '\0') {
-        const std::string s(env);
-        if (s == "none" || s == "NONE" || s == "q4" || s == "Q4" || s == "q4k" || s == "Q4K") return moe_quant_policy::NONE;
-        if (s == "q3" || s == "Q3" || s == "q3_mid" || s == "Q3_MID") return moe_quant_policy::Q3_MID;
-        if (s == "q3_all" || s == "Q3_ALL") return moe_quant_policy::Q3_ALL;
-        if (s == "q2_hq" || s == "Q2_HQ" || s == "q2_balanced" || s == "Q2_BALANCED") return moe_quant_policy::Q2_HQ;
-        if (s == "q2" || s == "Q2" || s == "q2_sweet" || s == "Q2_SWEET") return moe_quant_policy::Q2_SWEET;
-        if (s == "q2_ultra" || s == "Q2_ULTRA") return moe_quant_policy::Q2_ULTRA;
-    }
-    // Auto-select mixed-precision host MoE when free RAM cannot hold 25 GB Q4_K without swap
-    const double avail = detect_available_ram_gib();
-    if (avail > 0.0 && avail < 16.5) {
-        std::fprintf(stderr, "qwen4_moe: auto-selected 16GB Q2_HQ MoE mode (available RAM=%.1f GiB)\n", avail);
-        return moe_quant_policy::Q2_HQ;
-    }
-    if (avail >= 16.5 && avail < 23.0) {
-        std::fprintf(stderr, "qwen4_moe: auto-selected 24GB Q3_A64 MoE mode (available RAM=%.1f GiB)\n", avail);
-        return moe_quant_policy::Q3_MID;
-    }
-    return moe_quant_policy::NONE;
-}
-
-void layer_quant_flags(moe_quant_policy pol, int il, bool& use_host, bool& up_q2, bool& dn_q2) {
-    use_host = false; up_q2 = false; dn_q2 = false;
-    switch (pol) {
-        case moe_quant_policy::NONE: break;
-        case moe_quant_policy::Q3_MID:
-            use_host = (il >= 4 && il < NL - 4);
-            break;
-        case moe_quant_policy::Q3_ALL:
-            use_host = true;
-            break;
-        case moe_quant_policy::Q2_HQ:
-            use_host = true;
-            up_q2 = (il >= 4 && il < NL - 4);
-            dn_q2 = false;
-            break;
-        case moe_quant_policy::Q2_SWEET:
-            use_host = true;
-            up_q2 = dn_q2 = (il >= 4 && il < NL - 4);
-            break;
-        case moe_quant_policy::Q2_ULTRA:
-            use_host = true;
-            up_q2 = dn_q2 = (il >= 1 && il < NL - 1);
-            break;
-    }
-}
-
-void evict_mmap_pages(const void* ptr, size_t bytes) {
-#ifdef __linux__
-    if (!ptr || bytes == 0) return;
-    const size_t ps = (size_t)sysconf(_SC_PAGESIZE);
-    const uintptr_t p0 = reinterpret_cast<uintptr_t>(ptr);
-    const uintptr_t aligned = (p0 + ps - 1) & ~(uintptr_t)(ps - 1);
-    const uintptr_t end = (p0 + bytes) & ~(uintptr_t)(ps - 1);
-    if (end > aligned) madvise(reinterpret_cast<void*>(aligned), end - aligned, MADV_DONTNEED);
-#else
-    (void)ptr; (void)bytes;
-#endif
-}
-
 }  // namespace
 
 void model::load(const std::string& q4nx_path, const std::string& table_dir) {
@@ -281,16 +188,6 @@ void model::load(const std::string& q4nx_path, const std::string& table_dir) {
     if (f.meta("architecture") != "qwen4exp")
         throw std::runtime_error("qwen4_moe: " + q4nx_path + " is a " + f.meta("architecture") + " model, not qwen4exp");
 
-    // Detect pre-quantized `.q3_a64` / `.q2_a32` expert tensors in model.q4nx (zero-copy mmap!)
-    bool has_prequant = false;
-    for (int il = 0; il < NL; ++il) {
-        const std::string mp = "model.layer." + std::to_string(il) + ".mlp.";
-        if (f.has(mp + "up_exps_proj.q3_a64") || f.has(mp + "up_exps_proj.q2_a32")) {
-            has_prequant = true;
-            break;
-        }
-    }
-    const moe_quant_policy quant_pol = resolve_moe_quant_policy(has_prequant);
     int n_host_q3 = 0, n_host_q2hq = 0, n_host_q2 = 0;
 
     // Optional offline imatrix collector (`FLM_QWEN4_DUMP_IMATRIX=/path/to/imatrix.bin`)
@@ -300,7 +197,8 @@ void model::load(const std::string& q4nx_path, const std::string& table_dir) {
         imatrix_->out_path = im_path;
         for (int il = 0; il < NL; ++il) {
             imatrix_->up_gate_sq[il].assign(D, 0.0);
-            imatrix_->down_sq[il].assign(FF, 0.0);
+            imatrix_->down_sq[il].assign((size_t)NE * FF, 0.0);
+            imatrix_->down_cnt[il].assign(NE, 0);
         }
     }
 
@@ -343,33 +241,34 @@ void model::load(const std::string& q4nx_path, const std::string& table_dir) {
         L.router = f.bf16(p + "moe_router.weight", {D, NE});
         L.shexp_gate = f.bf16(p + "shared_expert_gate.weight", {D});
         const bool pre_u2 = f.has(m + "up_exps_proj.q2_a32");
-        const bool pre_u3 = f.has(m + "up_exps_proj.q3_a64");
+        const bool pre_u3 = f.has(m + "up_exps_proj.q3_a32");
         const bool pre_d2 = f.has(m + "down_exps_proj.q2_a32");
-        const bool pre_d3 = f.has(m + "down_exps_proj.q3_a64");
+        const bool pre_d3 = f.has(m + "down_exps_proj.q3_a32");
         if (pre_u2 || pre_u3) {
             // Zero-copy mmap bind of pre-quantized experts! (0 ms conversion, 0 extra RAM copy!)
             auto& hm = L.host_moe;
             hm.up_is_q2 = pre_u2;
             hm.down_is_q2 = pre_d2;
+            hm.up_stride_per_exp = (size_t)FF * (D / 256);
+            hm.dn_stride_per_exp = (size_t)D * (FF / 256);
             if (pre_u2) {
-                hm.up_stride_per_exp = (size_t)FF * (D / 256);
                 const size_t bytes = (size_t)NE * hm.up_stride_per_exp * sizeof(vnni::Q2A32SuperBlock);
                 hm.up_q2 = reinterpret_cast<const vnni::Q2A32SuperBlock*>(f.raw_u8(m + "up_exps_proj.q2_a32", bytes));
                 hm.gate_q2 = reinterpret_cast<const vnni::Q2A32SuperBlock*>(f.raw_u8(m + "gate_exps_proj.q2_a32", bytes));
             } else {
-                hm.up_stride_per_exp = (size_t)FF * (D / 64);
-                const size_t bytes = (size_t)NE * hm.up_stride_per_exp * sizeof(vnni::Q3A64Group);
-                hm.up_q3 = reinterpret_cast<const vnni::Q3A64Group*>(f.raw_u8(m + "up_exps_proj.q3_a64", bytes));
-                hm.gate_q3 = reinterpret_cast<const vnni::Q3A64Group*>(f.raw_u8(m + "gate_exps_proj.q3_a64", bytes));
+                const size_t bytes = (size_t)NE * hm.up_stride_per_exp * sizeof(vnni::Q3A32SuperBlock);
+                hm.up_q3 = reinterpret_cast<const vnni::Q3A32SuperBlock*>(f.raw_u8(m + "up_exps_proj.q3_a32", bytes));
+                hm.gate_q3 = reinterpret_cast<const vnni::Q3A32SuperBlock*>(f.raw_u8(m + "gate_exps_proj.q3_a32", bytes));
             }
             if (pre_d2) {
-                hm.dn_stride_per_exp = (size_t)D * (FF / 256);
                 const size_t bytes = (size_t)NE * hm.dn_stride_per_exp * sizeof(vnni::Q2A32SuperBlock);
                 hm.down_q2 = reinterpret_cast<const vnni::Q2A32SuperBlock*>(f.raw_u8(m + "down_exps_proj.q2_a32", bytes));
             } else if (pre_d3) {
-                hm.dn_stride_per_exp = (size_t)D * (FF / 64);
-                const size_t bytes = (size_t)NE * hm.dn_stride_per_exp * sizeof(vnni::Q3A64Group);
-                hm.down_q3 = reinterpret_cast<const vnni::Q3A64Group*>(f.raw_u8(m + "down_exps_proj.q3_a64", bytes));
+                const size_t bytes = (size_t)NE * hm.dn_stride_per_exp * sizeof(vnni::Q3A32SuperBlock);
+                hm.down_q3 = reinterpret_cast<const vnni::Q3A32SuperBlock*>(f.raw_u8(m + "down_exps_proj.q3_a32", bytes));
+            } else {
+                throw std::runtime_error("qwen4_moe: layer " + std::to_string(il) +
+                                         " has pre-quantized up/gate experts without down_exps_proj.q3_a32 or .q2_a32");
             }
             if (pre_u2 && pre_d2) n_host_q2++;
             else if (pre_u2 && pre_d3) n_host_q2hq++;
@@ -378,60 +277,6 @@ void model::load(const std::string& q4nx_path, const std::string& table_dir) {
             L.gate_exps = f.q(m + "gate_exps_proj.weight", qfmt::q4k, NE * FF, D);
             L.up_exps = f.q(m + "up_exps_proj.weight", qfmt::q4k, NE * FF, D);
             L.down_exps = f.q(m + "down_exps_proj.weight", qfmt::q4k, NE * D, FF);
-            bool use_host = false, up_q2 = false, dn_q2 = false;
-            layer_quant_flags(quant_pol, il, use_host, up_q2, dn_q2);
-            if (use_host) {
-                auto& hm = L.host_moe;
-                hm.up_is_q2 = up_q2;
-                hm.down_is_q2 = dn_q2;
-                const size_t ug_exp_bytes = (size_t)(FF / QROWS) * (D / QCOLS) * Q4K_BYTES;
-                const size_t dn_exp_bytes = (size_t)(D / QROWS) * (FF / QCOLS) * Q4K_BYTES;
-                if (up_q2) {
-                    hm.up_stride_per_exp = (size_t)FF * (D / 256);
-                    hm.owned_up_q2.resize((size_t)NE * hm.up_stride_per_exp);
-                    hm.owned_gate_q2.resize((size_t)NE * hm.up_stride_per_exp);
-                } else {
-                    hm.up_stride_per_exp = (size_t)FF * (D / 64);
-                    hm.owned_up_q3.resize((size_t)NE * hm.up_stride_per_exp);
-                    hm.owned_gate_q3.resize((size_t)NE * hm.up_stride_per_exp);
-                }
-                if (dn_q2) {
-                    hm.dn_stride_per_exp = (size_t)D * (FF / 256);
-                    hm.owned_down_q2.resize((size_t)NE * hm.dn_stride_per_exp);
-                } else {
-                    hm.dn_stride_per_exp = (size_t)D * (FF / 64);
-                    hm.owned_down_q3.resize((size_t)NE * hm.dn_stride_per_exp);
-                }
-                #pragma omp parallel for schedule(static)
-                for (int e = 0; e < NE; ++e) {
-                    if (up_q2) {
-                        vnni::convert_flm_q4k_to_q2_a32(hm.owned_up_q2.data() + (size_t)e * hm.up_stride_per_exp,
-                                                        L.up_exps.data + (size_t)e * ug_exp_bytes, FF, D);
-                        vnni::convert_flm_q4k_to_q2_a32(hm.owned_gate_q2.data() + (size_t)e * hm.up_stride_per_exp,
-                                                        L.gate_exps.data + (size_t)e * ug_exp_bytes, FF, D);
-                    } else {
-                        vnni::convert_flm_q4k_to_q3_a64(hm.owned_up_q3.data() + (size_t)e * hm.up_stride_per_exp,
-                                                        L.up_exps.data + (size_t)e * ug_exp_bytes, FF, D);
-                        vnni::convert_flm_q4k_to_q3_a64(hm.owned_gate_q3.data() + (size_t)e * hm.up_stride_per_exp,
-                                                        L.gate_exps.data + (size_t)e * ug_exp_bytes, FF, D);
-                    }
-                    if (dn_q2) {
-                        vnni::convert_flm_q4k_to_q2_a32(hm.owned_down_q2.data() + (size_t)e * hm.dn_stride_per_exp,
-                                                        L.down_exps.data + (size_t)e * dn_exp_bytes, D, FF);
-                    } else {
-                        vnni::convert_flm_q4k_to_q3_a64(hm.owned_down_q3.data() + (size_t)e * hm.dn_stride_per_exp,
-                                                        L.down_exps.data + (size_t)e * dn_exp_bytes, D, FF);
-                    }
-                }
-                hm.bind_owned();
-                // Evict now-unused Q4_K mmap pages (~465 MiB/layer) so on-the-fly quantization does not double RSS!
-                evict_mmap_pages(L.up_exps.data, (size_t)NE * ug_exp_bytes);
-                evict_mmap_pages(L.gate_exps.data, (size_t)NE * ug_exp_bytes);
-                evict_mmap_pages(L.down_exps.data, (size_t)NE * dn_exp_bytes);
-                if (up_q2 && dn_q2) n_host_q2++;
-                else if (up_q2) n_host_q2hq++;
-                else n_host_q3++;
-            }
         }
         L.sh_gate = f.q(m + "share_gate_exps_proj.weight", qfmt::q80, SFF, D);
         L.sh_up = f.q(m + "share_up_exps_proj.weight", qfmt::q80, SFF, D);
@@ -448,8 +293,8 @@ void model::load(const std::string& q4nx_path, const std::string& table_dir) {
     }
 
     if (n_host_q3 + n_host_q2hq + n_host_q2 > 0) {
-        std::fprintf(stderr, "qwen4_moe: host-VNNI mixed-precision MoE active (%s: %d Q3_A64, %d Q2_HQ, %d Q2_A32 layers)\n",
-                     has_prequant ? "pre-quantized mmap" : "on-the-fly", n_host_q3, n_host_q2hq, n_host_q2);
+        std::fprintf(stderr, "qwen4_moe: host-VNNI mixed-precision MoE active (pre-quantized mmap: %d Q3_A32, %d Q2_HQ, %d Q2_A32 layers)\n",
+                     n_host_q3, n_host_q2hq, n_host_q2);
     }
 
     // the n-gram table: constants in model.q4nx, rows in their own file
@@ -495,19 +340,6 @@ void model::embed_token(int id, float* out) const {
     if (id < 0 || id >= VOCAB) throw std::runtime_error("qwen4_moe: token id out of range");
     const u16* e = w_->embed + (size_t)id * D;
     for (int i = 0; i < D; i += 16) _mm512_storeu_ps(out + i, load_bf16x16(e + i));
-}
-
-void evict_mmap_pages(const void* ptr, size_t bytes) {
-#ifdef __linux__
-    if (!ptr || bytes == 0) return;
-    const size_t ps = (size_t)sysconf(_SC_PAGESIZE);
-    const uintptr_t p0 = reinterpret_cast<uintptr_t>(ptr);
-    const uintptr_t aligned = (p0 + ps - 1) & ~(uintptr_t)(ps - 1);
-    const uintptr_t end = (p0 + bytes) & ~(uintptr_t)(ps - 1);
-    if (end > aligned) madvise(reinterpret_cast<void*>(aligned), end - aligned, MADV_DONTNEED);
-#else
-    (void)ptr; (void)bytes;
-#endif
 }
 
 }  // namespace q4m

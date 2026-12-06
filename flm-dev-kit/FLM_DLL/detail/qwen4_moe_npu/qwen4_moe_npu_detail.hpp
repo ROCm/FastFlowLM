@@ -16,7 +16,6 @@
 #include "qwen4_moe_decode.hpp"
 #include "qwen4_moe_host.hpp"
 #include "qwen4_moe_image.hpp"
-#include "qwen4_moe_mtp.hpp"
 #include "qwen4_moe_prefill.hpp"
 
 namespace q4m {
@@ -98,7 +97,6 @@ struct qwen4_moe_npu::Impl {
     int MAX_L = 0;
 
     q4m::model model;
-    q4m::mtp_engine mtp;   // optional native MTP (blk.40) speculative decoder (sibling mtp.q4nx)
     // the matrix products on the NPU (null: the host); prefill reads the decode's weight buffers, so it goes first
     std::unique_ptr<q4m::npu_decode> dec;
     std::unique_ptr<q4m::npu_prefill> pre;

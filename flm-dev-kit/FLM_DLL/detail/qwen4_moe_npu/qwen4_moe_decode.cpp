@@ -926,7 +926,7 @@ npu_decode::npu_decode(npu_xclbin_manager& mgr, const std::string& xclbin, const
     P.a_lm = P.dense_app(P.lmr);
     bool any_host_moe = false;
     for (int il = 0; il < NL; il++) if (w.layer[il].host_moe.valid()) any_host_moe = true;
-    if (any_host_moe && !P.pst) P.a_sh_only = P.sh_app();
+    if (any_host_moe) P.a_sh_only = P.sh_app();
 
     // weights
     P.runs.resize(NL);
@@ -1093,8 +1093,16 @@ npu_decode::dense_units npu_decode::units(product p) const {
 }
 
 buffer<u8>& npu_decode::dense_buffer(int il) { return il == NL ? *p_->head : *p_->lbo.at(il); }
-buffer<u8>& npu_decode::experts_gate_up(int il) { return *p_->gu.at(il); }
-buffer<u8>& npu_decode::experts_down(int il) { return *p_->dn.at(il); }
+buffer<u8>& npu_decode::experts_gate_up(int il) {
+    auto& p = p_->gu.at(il);
+    if (!p) throw std::runtime_error("qwen4_moe npu: layer " + std::to_string(il) + " routed gate/up experts run on host");
+    return *p;
+}
+buffer<u8>& npu_decode::experts_down(int il) {
+    auto& p = p_->dn.at(il);
+    if (!p) throw std::runtime_error("qwen4_moe npu: layer " + std::to_string(il) + " routed down experts run on host");
+    return *p;
+}
 const weights& npu_decode::host_weights() const { return *p_->w; }
 size_t npu_decode::expert_gate_up_bytes() { return 2 * GU_HALF; }
 size_t npu_decode::expert_down_bytes() { return 2 * DN_HALF; }

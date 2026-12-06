@@ -3,8 +3,8 @@
 /// \file tools/qwen4_q4nx_quantizer.cpp
 /// \brief Fast streaming AVX-512 offline pre-quantizer for official `qwen4exp` `.q4nx` checkpoints.
 ///
-/// Pre-quantizes routed MoE Q4_K expert tensors into Q3_A64 (3.50 bpw) and/or Q2_A32_256 (2.625 bpw,
-/// MSE-ALS group-32) with optional `imatrix.bin` activation importance, streaming all Q8_0 dense tensors
+/// Pre-quantizes routed MoE Q4_K expert tensors into Q3_A32_256 (3.625 bpw) and/or Q2_A32_256 (2.625 bpw,
+/// MSE-ALS group-32) with optional per-expert `imatrix.bin` activation importance, streaming all Q8_0 dense tensors
 /// and metadata byte-for-byte with < 400 MiB peak RAM.
 
 #include "qwen4_moe_vnni.hpp"
@@ -37,6 +37,7 @@ struct TensorEntry {
 
 struct ImatrixData {
     bool loaded = false;
+    bool per_expert_down = false;
     uint32_t num_layers = 0, D = 0, inter = 0, num_experts = 0, tokens_seen = 0;
     std::vector<std::vector<float>> up_gate_imp, down_imp;
 };
@@ -46,28 +47,28 @@ bool load_imatrix(const std::string& path, ImatrixData& im) {
     if (!ifs) return false;
     uint32_t hdr[6] = {};
     ifs.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
-    if (!ifs || hdr[0] != 0x58544D49u) return false;
+    if (!ifs || (hdr[0] != 0x58544D49u && hdr[0] != 0x32544D49u)) return false;
+    im.per_expert_down = (hdr[0] == 0x32544D49u);
     im.num_layers = hdr[1]; im.D = hdr[2]; im.inter = hdr[3]; im.num_experts = hdr[4]; im.tokens_seen = hdr[5];
     im.up_gate_imp.resize(im.num_layers);
     im.down_imp.resize(im.num_layers);
+    const size_t dn_elems = im.per_expert_down ? ((size_t)im.num_experts * im.inter) : (size_t)im.inter;
     for (uint32_t l = 0; l < im.num_layers; ++l) {
         im.up_gate_imp[l].resize(im.D);
-        im.down_imp[l].resize(im.inter);
+        im.down_imp[l].resize(dn_elems);
         ifs.read(reinterpret_cast<char*>(im.up_gate_imp[l].data()), im.D * sizeof(float));
-        ifs.read(reinterpret_cast<char*>(im.down_imp[l].data()), im.inter * sizeof(float));
+        ifs.read(reinterpret_cast<char*>(im.down_imp[l].data()), dn_elems * sizeof(float));
     }
     im.loaded = static_cast<bool>(ifs);
     return im.loaded;
 }
 
 int select_quant_kind(const std::string& profile, int lid, int proj, int num_layers) {
-    if (profile == "mtp_q3") return (lid == 40) ? 1 : 0;
     if (lid < 0 || lid >= num_layers) return 0;
     if (profile == "q3" || profile == "q3_mid") return (lid >= 4 && lid < num_layers - 4) ? 1 : 0;
     if (profile == "q3_all") return 1;
     if (profile == "q2_hq" || profile == "q2_balanced") return (lid < 4 || lid >= num_layers - 4 || proj == 2) ? 1 : 2;
     if (profile == "q2" || profile == "q2_sweet") return (lid < 4 || lid >= num_layers - 4) ? 1 : 2;
-    if (profile == "q2_ultra") return (lid == 0 || lid == num_layers - 1) ? 1 : 2;
     return 0;
 }
 
@@ -89,7 +90,7 @@ int main(int argc, char** argv) {
         else if (a == "--inter") inter = std::stoi(next());
     }
     if (in_path.empty() || out_path.empty() || profile.empty()) {
-        std::cerr << "Usage: qwen4_q4nx_quantizer --in <in.q4nx> --out <out.q4nx> --profile <q3|q3_all|q2_hq|q2|q2_ultra|mtp_q3> [--imatrix <imatrix.bin>]\n";
+        std::cerr << "Usage: qwen4_q4nx_quantizer --in <in.q4nx> --out <out.q4nx> --profile <q3|q3_all|q2_hq|q2> [--imatrix <imatrix.bin>]\n";
         return 2;
     }
 
@@ -111,7 +112,6 @@ int main(int argc, char** argv) {
     std::vector<TensorEntry> entries;
     nlohmann::json metadata = nlohmann::json::object();
     std::regex re_layer(R"(^model\.layer\.(\d+)\.mlp\.(up|gate|down)_exps_proj\.weight$)");
-    std::regex re_mtp(R"(^model\.mtp\.layer\.mlp\.(up|gate|down)_exps_proj\.weight$)");
 
     for (auto& [k, v] : in_hdr.items()) {
         if (k == "__metadata__") { metadata = v; continue; }
@@ -126,12 +126,9 @@ int main(int argc, char** argv) {
         if (std::regex_match(k, m, re_layer)) {
             te.lid = std::stoi(m[1].str());
             te.proj = (m[2].str() == "up") ? 0 : (m[2].str() == "gate" ? 1 : 2);
-        } else if (std::regex_match(k, m, re_mtp)) {
-            te.lid = 40;
-            te.proj = (m[1].str() == "up") ? 0 : (m[1].str() == "gate" ? 1 : 2);
         }
         te.quant_kind = select_quant_kind(profile, te.lid, te.proj, num_layers);
-        if (te.quant_kind == 1) te.out_name = te.in_name.substr(0, te.in_name.size() - 7) + ".q3_a64";
+        if (te.quant_kind == 1) te.out_name = te.in_name.substr(0, te.in_name.size() - 7) + ".q3_a32";
         else if (te.quant_kind == 2) te.out_name = te.in_name.substr(0, te.in_name.size() - 7) + ".q2_a32";
         entries.push_back(std::move(te));
     }
@@ -148,7 +145,7 @@ int main(int argc, char** argv) {
         uint64_t out_bytes = te.in_end - te.in_begin;
         if (te.quant_kind == 1) {
             const int rows = (te.proj == 2) ? D : inter, cols = (te.proj == 2) ? inter : D;
-            out_bytes = (uint64_t)num_experts * rows * (cols / 64) * sizeof(q4m::vnni::Q3A64Group);
+            out_bytes = (uint64_t)num_experts * rows * (cols / 256) * sizeof(q4m::vnni::Q3A32SuperBlock);
             te.dtype = "U8"; te.shape = {(int64_t)out_bytes}; n_q3++;
         } else if (te.quant_kind == 2) {
             const int rows = (te.proj == 2) ? D : inter, cols = (te.proj == 2) ? inter : D;
@@ -167,7 +164,7 @@ int main(int argc, char** argv) {
     ofs.write(reinterpret_cast<const char*>(&out_hdr_len), 8);
     ofs.write(out_hdr_str.data(), static_cast<std::streamsize>(out_hdr_len));
 
-    std::cout << "[PLAN] profile=" << profile << " copy=" << n_copy << " q3_a64=" << n_q3 << " q2_a32=" << n_q2
+    std::cout << "[PLAN] profile=" << profile << " copy=" << n_copy << " q3_a32=" << n_q3 << " q2_a32=" << n_q2
               << " out_size=" << ((8.0 + out_hdr_len + cur_off) / (1024.0 * 1024.0 * 1024.0)) << " GiB\n" << std::flush;
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -190,22 +187,26 @@ int main(int argc, char** argv) {
         ifs.read(reinterpret_cast<char*>(raw_in.data()), static_cast<std::streamsize>(in_bytes));
         const size_t sz_per_exp = in_bytes / static_cast<size_t>(num_experts);
         const int rows = (te.proj == 2) ? D : inter, cols = (te.proj == 2) ? inter : D;
-        const float* col_imp = (im.loaded && te.lid >= 0 && (uint32_t)te.lid < im.num_layers)
-                                   ? ((te.proj == 2) ? im.down_imp[te.lid].data() : im.up_gate_imp[te.lid].data())
-                                   : nullptr;
+        const bool has_im = (im.loaded && te.lid >= 0 && (uint32_t)te.lid < im.num_layers);
+        const auto get_imp = [&](int e) -> const float* {
+            if (!has_im) return nullptr;
+            if (te.proj != 2) return im.up_gate_imp[te.lid].data();
+            if (im.per_expert_down) return im.down_imp[te.lid].data() + (size_t)e * inter;
+            return im.down_imp[te.lid].data();
+        };
         if (te.quant_kind == 1) {
-            const size_t stride = (size_t)rows * (cols / 64);
-            std::vector<q4m::vnni::Q3A64Group> out_q3((size_t)num_experts * stride);
+            const size_t stride = (size_t)rows * (cols / 256);
+            std::vector<q4m::vnni::Q3A32SuperBlock> out_q3((size_t)num_experts * stride);
             #pragma omp parallel for schedule(static)
             for (int e = 0; e < num_experts; ++e)
-                q4m::vnni::convert_flm_q4k_to_q3_a64(out_q3.data() + (size_t)e * stride, raw_in.data() + (size_t)e * sz_per_exp, rows, cols, col_imp);
-            ofs.write(reinterpret_cast<const char*>(out_q3.data()), static_cast<std::streamsize>(out_q3.size() * sizeof(q4m::vnni::Q3A64Group)));
+                q4m::vnni::convert_flm_q4k_to_q3_a32(out_q3.data() + (size_t)e * stride, raw_in.data() + (size_t)e * sz_per_exp, rows, cols, get_imp(e));
+            ofs.write(reinterpret_cast<const char*>(out_q3.data()), static_cast<std::streamsize>(out_q3.size() * sizeof(q4m::vnni::Q3A32SuperBlock)));
         } else {
             const size_t stride = (size_t)rows * (cols / 256);
             std::vector<q4m::vnni::Q2A32SuperBlock> out_q2((size_t)num_experts * stride);
             #pragma omp parallel for schedule(static)
             for (int e = 0; e < num_experts; ++e)
-                q4m::vnni::convert_flm_q4k_to_q2_a32(out_q2.data() + (size_t)e * stride, raw_in.data() + (size_t)e * sz_per_exp, rows, cols, col_imp);
+                q4m::vnni::convert_flm_q4k_to_q2_a32(out_q2.data() + (size_t)e * stride, raw_in.data() + (size_t)e * sz_per_exp, rows, cols, get_imp(e));
             ofs.write(reinterpret_cast<const char*>(out_q2.data()), static_cast<std::streamsize>(out_q2.size() * sizeof(q4m::vnni::Q2A32SuperBlock)));
         }
         if (++done % 15 == 0 || done == total) {

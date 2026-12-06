@@ -35,7 +35,9 @@ VERBOSE ?= 0
 TARGET = $(LIB_DIR)/libqwen4_moe_npu.so
 QUANT_BIN = $(BIN_DIR)/qwen4_q4nx_quantizer
 
-CXX ?= g++-13
+ifeq ($(origin CXX),default)
+CXX := g++-13
+endif
 include ../../flags.mk
 CXX_FLAGS := -std=c++20 -fPIC -Wall -O3 -fopenmp
 CXX_FLAGS += $(FLM_MARCH) -ffast-math

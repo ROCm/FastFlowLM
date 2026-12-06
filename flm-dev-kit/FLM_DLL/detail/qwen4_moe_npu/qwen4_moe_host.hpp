@@ -139,7 +139,7 @@ struct layer_weights {
     const u16* shexp_gate = nullptr; // bf16 [D]
     qmat gate_exps, up_exps;         // Q4_K [NE FF] x D
     qmat down_exps;                  // Q4_K [NE D] x FF
-    vnni::LayerHostMoe host_moe;     // Optional Q3_A64 / Q2_A32_256 host-VNNI experts (mmap or on-the-fly)
+    vnni::LayerHostMoe host_moe;     // Optional pre-quantized Q3_A32_256 / Q2_A32_256 host-VNNI experts (zero-copy mmap)
     qmat sh_gate, sh_up;             // Q8_0 [SFF] x D
     qmat sh_down;                    // Q8_0 [D] x SFF
     // n-gram block (layer PLE_LAYER)
@@ -315,23 +315,14 @@ public:
 
     /// \brief run n tokens, in passes of at most set_chunk() tokens (the result does not depend on the chunk)
     /// \param logits if not null, [VOCAB] logits of the last token
-    /// \param on_res optional callback receiving `(ids_chunk, res_hc[T][HCD], T)` for the final <=128 tokens (for MTP)
-    void run(const int* ids, int n, float* logits, const inputs& in = {},
-             const std::function<void(const int*, const float*, int)>& on_res = {});
+    void run(const int* ids, int n, float* logits, const inputs& in = {});
     /// \brief run n tokens; each(i, logits) gets the [VOCAB] logits after token i, in order
     void run_all(const int* ids, int n, const std::function<void(int, const float*)>& each);
     /// \brief the most tokens one pass takes (default 512)
     void set_chunk(int n);
 
-    /// \brief fast O(1) rollback after speculative batch-K verify: restores recurrent state from `snap`
-    ///        and truncates sequence length / next_pos to `new_length` (KV rows `[0, new_length)` stay intact).
-    void rewind_speculate(int new_length, const snapshot& snap);
-
-    /// \brief one pass of T tokens appended to the sequence: head[T][D] = the head mixer's output (lm_head's input).
-    ///        If `res_out` is non-null, writes pre-head 4-stream hyper-states `[T][HCD]` for MTP speculative decoding.
-    ///        If `step_snaps` is non-null (size >= T - 1), saves recurrent snapshots after each step t=0..T-2.
-    void forward(const int* ids, int T, float* head, const inputs& in = {}, float* res_out = nullptr,
-                 snapshot* step_snaps = nullptr);
+    /// \brief one pass of T tokens appended to the sequence: head[T][D] = the head mixer's output (lm_head's input)
+    void forward(const int* ids, int T, float* head, const inputs& in = {});
     /// \brief logits[T][VOCAB] = lm_head(head[T][D])
     void lm_head(const float* head, int T, float* logits) const;
     /// \brief optional activation-importance (`imatrix`) calibration collector (`FLM_QWEN4_DUMP_IMATRIX`)
@@ -340,7 +331,8 @@ public:
         std::string out_path;
         uint64_t tokens_seen = 0;
         std::vector<double> up_gate_sq[NL];  // [D]
-        std::vector<double> down_sq[NL];     // [FF]
+        std::vector<double> down_sq[NL];     // [NE * FF] per-expert SwiGLU importance
+        std::vector<uint64_t> down_cnt[NL];  // [NE] token hits per expert
     };
     imatrix_collector* imatrix() const { return imatrix_.get(); }
 

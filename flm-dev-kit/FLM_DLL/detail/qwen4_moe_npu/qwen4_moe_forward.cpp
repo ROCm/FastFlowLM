@@ -406,25 +406,35 @@ model::~model() {
     if (imatrix_ && imatrix_->active && imatrix_->tokens_seen > 0 && !imatrix_->out_path.empty()) {
         std::ofstream ofs(imatrix_->out_path, std::ios::binary | std::ios::trunc);
         if (ofs) {
+            // Magic IMT2 (0x32544D49): per-layer up_gate [D] + per-expert down [NE * FF]
             const uint32_t hdr[6] = {
-                0x58544D49u, (uint32_t)NL, (uint32_t)D, (uint32_t)FF, (uint32_t)NE,
+                0x32544D49u, (uint32_t)NL, (uint32_t)D, (uint32_t)FF, (uint32_t)NE,
                 (uint32_t)std::min<uint64_t>(imatrix_->tokens_seen, 0xFFFFFFFFull)
             };
             ofs.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
-            std::vector<float> norm_ug(D), norm_dn(FF);
+            std::vector<float> norm_ug(D), norm_dn((size_t)NE * FF);
             for (int il = 0; il < NL; ++il) {
-                double m_ug = 0.0, m_dn = 0.0;
+                double m_ug = 0.0;
                 for (int d = 0; d < D; ++d) m_ug += imatrix_->up_gate_sq[il][d];
                 m_ug = (m_ug > 1e-12) ? (m_ug / D) : 1.0;
                 for (int d = 0; d < D; ++d) norm_ug[d] = (float)std::min(100.0, imatrix_->up_gate_sq[il][d] / m_ug);
-                for (int i = 0; i < FF; ++i) m_dn += imatrix_->down_sq[il][i];
-                m_dn = (m_dn > 1e-12) ? (m_dn / FF) : 1.0;
-                for (int i = 0; i < FF; ++i) norm_dn[i] = (float)std::min(100.0, imatrix_->down_sq[il][i] / m_dn);
+                for (int e = 0; e < NE; ++e) {
+                    const double* src = imatrix_->down_sq[il].data() + (size_t)e * FF;
+                    float* dst = norm_dn.data() + (size_t)e * FF;
+                    double m_dn = 0.0;
+                    for (int i = 0; i < FF; ++i) m_dn += src[i];
+                    if (imatrix_->down_cnt[il][e] > 0 && m_dn > 1e-12) {
+                        const double mean = m_dn / FF;
+                        for (int i = 0; i < FF; ++i) dst[i] = (float)std::min(100.0, src[i] / mean);
+                    } else {
+                        for (int i = 0; i < FF; ++i) dst[i] = 1.0f;
+                    }
+                }
                 ofs.write(reinterpret_cast<const char*>(norm_ug.data()), norm_ug.size() * sizeof(float));
                 ofs.write(reinterpret_cast<const char*>(norm_dn.data()), norm_dn.size() * sizeof(float));
             }
-            std::fprintf(stderr, "[QWEN4_IMATRIX] Saved %s (%d layers, %llu tokens)\n",
-                         imatrix_->out_path.c_str(), NL, (unsigned long long)imatrix_->tokens_seen);
+            std::fprintf(stderr, "[QWEN4_IMATRIX] Saved IMT2 %s (%d layers, %d experts/layer, %llu tokens)\n",
+                         imatrix_->out_path.c_str(), NL, NE, (unsigned long long)imatrix_->tokens_seen);
         }
     }
 }
@@ -816,8 +826,7 @@ void ple_products(const layer_weights& L, const ple_table& tab, state& s, const 
 
 /// \brief layer PLE_LAYER's n-gram block: adds the gated table rows and their dilated conv to every stream; posted: the
 ///        products run on s.side (waited for here)
-void ple_block(const layer_weights& L, const ple_table& tab, state& s, const int* ids, int T, float* res, bool posted,
-               snapshot* step_snaps = nullptr) {
+void ple_block(const layer_weights& L, const ple_table& tab, state& s, const int* ids, int T, float* res, bool posted) {
     sub_prof& sp = sub(T);
     sp.start();
     const int P0 = (int)s.tokens.size();
@@ -868,15 +877,8 @@ void ple_block(const layer_weights& L, const ple_table& tab, state& s, const int
         }
     }, T > 1);
     // the history: the normed rows of the last PLE_HIST positions (read above, so written after)
-    if (step_snaps && T > 1) {
-        for (int t = 0; t < T; t++) {
-            std::memcpy(s.ple_hist.data() + (size_t)((P0 + t) % PLE_HIST) * HCD, nrm.data() + (size_t)t * HCD, HCD * sizeof(float));
-            if (t + 1 < T) step_snaps[t].ple_hist = s.ple_hist;
-        }
-    } else {
-        for (int t = std::max(0, T - PLE_HIST); t < T; t++)
-            std::memcpy(s.ple_hist.data() + (size_t)((P0 + t) % PLE_HIST) * HCD, nrm.data() + (size_t)t * HCD, HCD * sizeof(float));
-    }
+    for (int t = std::max(0, T - PLE_HIST); t < T; t++)
+        std::memcpy(s.ple_hist.data() + (size_t)((P0 + t) % PLE_HIST) * HCD, nrm.data() + (size_t)t * HCD, HCD * sizeof(float));
     sp.lap("ple_mix");
 }
 
@@ -1385,8 +1387,7 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
 }
 
 /// \brief gated delta net
-void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, float* out, mv_backend* bk, mm_backend* mm,
-               snapshot* step_snaps = nullptr) {
+void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, float* out, mv_backend* bk, mm_backend* mm) {
     const int P0 = (int)s.tokens.size();
     sub_prof& sp = sub(T);
     sp.start();
@@ -1445,18 +1446,8 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
         }
     }, T > 1);
     // the ring: the raw q, k, v of the last GCONV - 1 positions (read above, so written after)
-    if (step_snaps && T > 1) {
-        for (int t = 0; t < T; t++) {
-            std::memcpy(ring + (size_t)((P0 + t) % (GCONV - 1)) * CH, qkv + (size_t)t * CH, CH * sizeof(float));
-            if (t + 1 < T) {
-                step_snaps[t].conv[il] = s.conv[il];
-                if (step_snaps[t].ssm[il].size() != s.ssm[il].size()) step_snaps[t].ssm[il].resize(s.ssm[il].size());
-            }
-        }
-    } else {
-        for (int t = std::max(0, T - (GCONV - 1)); t < T; t++)
-            std::memcpy(ring + (size_t)((P0 + t) % (GCONV - 1)) * CH, qkv + (size_t)t * CH, CH * sizeof(float));
-    }
+    for (int t = std::max(0, T - (GCONV - 1)); t < T; t++)
+        std::memcpy(ring + (size_t)((P0 + t) % (GCONV - 1)) * CH, qkv + (size_t)t * CH, CH * sizeof(float));
     trace("qkv", il, qkv, CH, T);
     trace("conv_raw", il, c, CH, T);
     sp.lap("gd_conv");
@@ -1512,15 +1503,12 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
             if (t + 1 < T) {
                 const float* kn = key(t + 1);
                 const __m512 dn = _mm512_set1_ps(decay(t + 1));
-                float* snap_S = step_snaps ? (step_snaps[t].ssm[il].data() + (size_t)j * GDH * GDH) : nullptr;
                 for (int e = 0; e < NV; e++) mem[e] = _mm512_setzero_ps();
                 for (int i = 0; i < GDH; i++) {
                     float* Si = S + (size_t)i * GDH;
-                    float* sSi = snap_S ? (snap_S + (size_t)i * GDH) : nullptr;
                     const __m512 ki = _mm512_set1_ps(k[i]), qi = _mm512_set1_ps(q[i] * qscale), kni = _mm512_set1_ps(kn[i]);
                     for (int e = 0; e < NV; e++) {
                         const __m512 sv = _mm512_fmadd_ps(ki, d[e], _mm512_loadu_ps(Si + e * 16));
-                        if (sSi) _mm512_storeu_ps(sSi + e * 16, sv);
                         acc[e] = _mm512_fmadd_ps(qi, sv, acc[e]);
                         const __m512 sn = _mm512_mul_ps(sv, dn);
                         _mm512_storeu_ps(Si + e * 16, sn);
@@ -1682,9 +1670,16 @@ void moe_block(const layer_weights& L, int il, const float* x, int T, float* out
     for (size_t i = 0; i < g.size(); i++) g[i] = silu(g[i]) * u[i];
     if (im && im->active) {
         double* dn_sq = im->down_sq[il].data();
-        for (int r = 0; r < R; ++r) {
-            const float* gr = g.data() + (size_t)r * FF;
-            for (int i = 0; i < FF; ++i) { const double v = gr[i]; dn_sq[i] += v * v; }
+        uint64_t* dn_cnt = im->down_cnt[il].data();
+        for (int e = 0; e < NE; ++e) {
+            const int r0 = first[e], r1 = first[e + 1];
+            if (r0 == r1) continue;
+            double* dst = dn_sq + (size_t)e * FF;
+            dn_cnt[e] += (uint64_t)(r1 - r0);
+            for (int r = r0; r < r1; ++r) {
+                const float* gr = g.data() + (size_t)r * FF;
+                for (int i = 0; i < FF; ++i) { const double v = gr[i]; dst[i] += v * v; }
+            }
         }
     }
     for (size_t i = 0; i < sg.size(); i++) sg[i] = silu(sg[i]) * su[i];
@@ -1745,23 +1740,7 @@ struct host_prof {
 
 }  // namespace
 
-void model::rewind_speculate(int new_length, const snapshot& snap) {
-    state& s = *s_;
-    if (new_length < 0 || new_length > (int)s.tokens.size()) return;
-    s.tokens.resize(new_length);
-    s.next_pos = snap.next_pos;
-    for (int il = 0; il < NL; ++il) {
-        if (!is_attn(il) && !snap.conv[il].empty() && !snap.ssm[il].empty()) {
-            std::copy(snap.conv[il].begin(), snap.conv[il].end(), s.conv[il].begin());
-            std::copy(snap.ssm[il].begin(), snap.ssm[il].end(), s.ssm[il].begin());
-        }
-    }
-    if (!snap.ple_hist.empty()) {
-        std::copy(snap.ple_hist.begin(), snap.ple_hist.end(), s.ple_hist.begin());
-    }
-}
-
-void model::forward(const int* ids, int T, float* head, const inputs& in, float* res_out, snapshot* step_snaps) {
+void model::forward(const int* ids, int T, float* head, const inputs& in) {
     static host_prof hp1, hpn;
     host_prof& hp = T == 1 ? hp1 : hpn;
     const bool prof = host_prof::on();
@@ -1806,7 +1785,7 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, float*
     // a decode pass: the PLE products on the side thread during layer 0 (1K decode: 0.73 ms per token off the host
     // path); a pass that throws waits for its side job (these or gdn_block's) before the ids go away
     static const bool side_off = std::getenv("Q4M_PLE_SIDE") && std::atoi(std::getenv("Q4M_PLE_SIDE")) == 0;
-    const bool posted = (be || T <= 8) && PLE_LAYER > 0 && !side_off;
+    const bool posted = be && PLE_LAYER > 0 && !side_off;
     struct side_guard {
         state* s;
         ~side_guard() {
@@ -1817,7 +1796,7 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, float*
     for (int il = 0; il < NL; il++) {
         const layer_weights& L = w.layer[il];
         if (il == PLE_LAYER) {
-            ple_block(L, *ple_, s, ids, T, res, posted, step_snaps);
+            ple_block(L, *ple_, s, ids, T, res, posted);
             tr("ple", il, res, HCD);
             lap(host_prof::PLE);
         }
@@ -1826,7 +1805,7 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, float*
         tr("inj_a", il, inj.data(), HC);
         lap(host_prof::MIX_A);
         if (is_attn(il)) attn_block(L, il, s, x, T, out, be, mm);
-        else gdn_block(L, il, s, x, T, out, be, mm, step_snaps);
+        else gdn_block(L, il, s, x, T, out, be, mm);
         tr(is_attn(il) ? "attn" : "gdn", il, out, D);
         lap(host_prof::MIXER);
         hc_combine(res, out, inj.data(), T);
@@ -1841,14 +1820,6 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, float*
         hc_combine(res, out, inj.data(), T);
         tr("res", il, res, HCD);
         lap(host_prof::COMB_F);
-    }
-    if (res_out) std::memcpy(res_out, res, (size_t)T * HCD * sizeof(float));
-    if (step_snaps && T > 1) {
-        for (int t = 0; t + 1 < T; ++t) {
-            step_snaps[t].next_pos = pos[t * 3] + 1;
-            step_snaps[t].length = P0 + t + 1;
-            step_snaps[t].filled = true;
-        }
     }
     hc_mix(s, w.hc_head, res, T, head, nullptr, -1, false, be, mm);
     lap(host_prof::HEAD);
@@ -1866,18 +1837,14 @@ void model::lm_head(const float* head, int T, float* logits) const {
     qmm1(w_->lm_head, head, T, logits);
 }
 
-void model::run(const int* ids, int n, float* logits, const inputs& in,
-                const std::function<void(const int*, const float*, int)>& on_res) {
-    std::vector<float> head, res_chunk;
+void model::run(const int* ids, int n, float* logits, const inputs& in) {
+    std::vector<float> head;
     inputs pass = in;
     for (int i = 0; i < n; i += s_->chunk) {
         const int T = std::min(s_->chunk, n - i);
         head.resize((size_t)T * D);
         pass.next = i + T == n ? in.next : -1;
-        const bool want_res = static_cast<bool>(on_res) && (i + T > n - 128);
-        if (want_res) res_chunk.resize((size_t)T * HCD);
-        forward(ids + i, T, head.data(), pass, want_res ? res_chunk.data() : nullptr);
-        if (want_res) on_res(ids + i, res_chunk.data(), T);
+        forward(ids + i, T, head.data(), pass);
         if (pass.pos) pass.pos += (size_t)T * 3;
         if (pass.rows) pass.rows += (size_t)std::count(ids + i, ids + i + T, IMAGE_ID) * D;
         if (logits && i + T == n) lm_head(head.data() + (size_t)(T - 1) * D, 1, logits);

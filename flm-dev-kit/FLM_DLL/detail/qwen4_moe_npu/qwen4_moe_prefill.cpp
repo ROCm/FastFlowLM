@@ -414,8 +414,7 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
 
     const layer_weights& L = P.dec->host_weights().layer[il];
     if (L.host_moe.valid()) {
-        // Run Q8_0 shared expert on prefill_overlay and grouped AVX-512BW VNNI routed experts on
-        // the single persistent compute thread (avoids spawning a new OpenMP team per layer!).
+        // Run Q8_0 shared expert on prefill_overlay and expert-grouped AVX-512BW VNNI routed experts on host.
         buffer<u8>& w = P.dec->dense_buffer(il);
         P.dense(P_SH, npu_decode::SH_GU, w, T, D, true, 1, x, sh, SFF, 2.0 * T * D * 2 * SFF);
         P.dense(P_SH, npu_decode::SH_D, w, T, SFF, false, 1, sh, sd, D, 2.0 * T * SFF * D);
