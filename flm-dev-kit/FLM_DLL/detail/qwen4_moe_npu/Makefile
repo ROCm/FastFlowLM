@@ -45,7 +45,9 @@ HAS_AVX512VNNI := $(shell $(CXX) -mavx512vnni -x c++ -E /dev/null >/dev/null 2>&
 ifeq ($(HAS_AVX512VNNI),1)
 CXX_FLAGS += -mavx512vnni
 endif
+ifneq ($(findstring clang,$(CXX)),clang)
 CXX_FLAGS += -fmax-errors=1
+endif
 CXX_FLAGS += -I../../include
 CXX_FLAGS += -I../q4nx
 CXX_FLAGS += -I../../../aie2p-launchlib/launchlib/include
@@ -121,7 +123,7 @@ harness: directories
 		qwen4_moe_decode.cpp qwen4_moe_prefill.cpp $(LDFLAGS)
 
 $(QUANT_BIN): tools/qwen4_q4nx_quantizer.cpp qwen4_moe_vnni.hpp | directories
-	$(CXX) $(filter-out -MMD -MP -fPIC,$(CXX_FLAGS)) -I. -o $@ tools/qwen4_q4nx_quantizer.cpp -fopenmp
+	$(CXX) $(filter-out -MMD -MP -fPIC -ffast-math,$(CXX_FLAGS)) -I. -o $@ tools/qwen4_q4nx_quantizer.cpp
 
 quantizer: $(QUANT_BIN)
 

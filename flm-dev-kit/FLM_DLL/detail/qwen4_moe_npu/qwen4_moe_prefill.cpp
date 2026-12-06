@@ -414,14 +414,22 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
 
     const layer_weights& L = P.dec->host_weights().layer[il];
     if (L.host_moe.valid()) {
-        // Run Q8_0 shared expert on prefill_overlay and expert-grouped AVX-512BW VNNI routed experts on host.
+        // Overlap NPU Q8_0 shared expert (SH_GU + SH_D + sync_from) with host AVX-512BW VNNI routed experts.
+        // The two paths touch disjoint buffers and state; guard ensures join on any unwind.
         buffer<u8>& w = P.dec->dense_buffer(il);
-        P.dense(P_SH, npu_decode::SH_GU, w, T, D, true, 1, x, sh, SFF, 2.0 * T * D * 2 * SFF);
-        P.dense(P_SH, npu_decode::SH_D, w, T, SFF, false, 1, sh, sd, D, 2.0 * T * SFF * D);
-        P.sync_from(sd, (size_t)R * D);
+        auto sh_fut = std::async(std::launch::async, [&] {
+            P.dense(P_SH, npu_decode::SH_GU, w, T, D, true, 1, x, sh, SFF, 2.0 * T * D * 2 * SFF);
+            P.dense(P_SH, npu_decode::SH_D, w, T, SFF, false, 1, sh, sd, D, 2.0 * T * SFF * D);
+            P.sync_from(sd, (size_t)R * D);
+        });
+        struct sh_guard {
+            std::future<void>& f;
+            ~sh_guard() { if (f.valid()) f.wait(); }
+        } guard{sh_fut};
 
         std::vector<float> routed((size_t)T * D);
         vnni::eval_host_moe_batch(routed.data(), xin, top, topw, L.host_moe, T, D, FF, NE, TOPK);
+        sh_fut.get();
 
         const auto tg = clk::now();
         par_for(T, [&](int t) {

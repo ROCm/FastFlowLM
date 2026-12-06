@@ -184,6 +184,7 @@ hc_mixer load_mixer(const q4nx_file& f, const std::string& p, bool inject) {
 void model::load(const std::string& q4nx_path, const std::string& table_dir) {
     *w_ = weights{};
     *ple_ = ple_table{};
+    imatrix_.reset();
     located_ = 0;
     file_ = std::make_unique<q4nx_file>();
     q4nx_file& f = *file_;
@@ -191,7 +192,7 @@ void model::load(const std::string& q4nx_path, const std::string& table_dir) {
     if (f.meta("architecture") != "qwen4exp")
         throw std::runtime_error("qwen4_moe: " + q4nx_path + " is a " + f.meta("architecture") + " model, not qwen4exp");
 
-    int n_host_q3 = 0, n_host_q2hq = 0, n_host_q2 = 0;
+    int n_host_q3 = 0, n_host_q2hq = 0, n_host_q2 = 0, n_host_mixed = 0;
 
     // Optional offline imatrix collector (`FLM_QWEN4_DUMP_IMATRIX=/path/to/imatrix.bin`)
     if (const char* im_path = std::getenv("FLM_QWEN4_DUMP_IMATRIX"); im_path && im_path[0] != '\0') {
@@ -276,6 +277,7 @@ void model::load(const std::string& q4nx_path, const std::string& table_dir) {
             vnni::validate_host_moe_dims(hm, D, FF);
             if (pre_u2 && pre_d2) n_host_q2++;
             else if (pre_u2 && pre_d3) n_host_q2hq++;
+            else if (!pre_u2 && pre_d2) n_host_mixed++;
             else n_host_q3++;
         } else {
             if (pre_d2 || pre_d3) {
@@ -300,10 +302,11 @@ void model::load(const std::string& q4nx_path, const std::string& table_dir) {
         }
     }
 
-    if (n_host_q3 + n_host_q2hq + n_host_q2 > 0) {
+    if (n_host_q3 + n_host_q2hq + n_host_q2 + n_host_mixed > 0) {
         vnni::require_host_moe_cpu_support();
-        std::fprintf(stderr, "qwen4_moe: host-VNNI mixed-precision MoE active (pre-quantized mmap: %d Q3_A32, %d Q2_HQ, %d Q2_A32 layers)\n",
-                     n_host_q3, n_host_q2hq, n_host_q2);
+        std::fprintf(stderr, "qwen4_moe: host-VNNI mixed-precision MoE active (pre-quantized mmap: %d Q3_A32, %d Q2_HQ, %d Q2_A32%s layers)\n",
+                     n_host_q3, n_host_q2hq, n_host_q2,
+                     n_host_mixed ? (" + " + std::to_string(n_host_mixed) + " Q3u/Q2d").c_str() : "");
         if (imatrix_ && imatrix_->active) {
             std::fprintf(stderr, "[QWEN4_IMATRIX] WARNING: disabling imatrix collection on pre-quantized Host-MoE model (use base Q4_K model for calibration)\n");
             imatrix_->active = false;

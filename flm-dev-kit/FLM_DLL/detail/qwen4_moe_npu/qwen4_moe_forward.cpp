@@ -1595,11 +1595,11 @@ void route(const layer_weights& L, const float* x, int T, int* top, float* topw)
 /// \brief routed experts (top 8 of 256, renormalized softmax weights) + the gated shared expert; be (single token) or
 ///        mm (a pass of T, the router and the shared expert's gate on the host): the backend
 void moe_block(const layer_weights& L, int il, const float* x, int T, float* out, mv_backend* be, mm_backend* mm,
-               model::imatrix_collector* im = nullptr) {
-    // Collect imatrix strictly on prompt prefill passes (T > 1) and Q4_K (non-Host-MoE) layers,
-    // avoiding generated decode tokens and uncollected down_sq on pre-quantized Host-MoE layers.
-    const bool collect_im = (im && im->active && T > 1 && !L.host_moe.valid());
-    if (collect_im) {
+               model::imatrix_collector* im = nullptr, bool collect_im = false) {
+    // Collect imatrix strictly when requested by a prompt-prefill caller and on Q4_K (non-Host-MoE) layers,
+    // avoiding generated decode tokens (including 1-token final chunks of multi-token prefills being dropped).
+    const bool do_im = (collect_im && im && im->active && !L.host_moe.valid());
+    if (do_im) {
         double* ug = im->up_gate_sq[il].data();
         for (int t = 0; t < T; ++t) {
             const float* xt = x + (size_t)t * D;
@@ -1681,7 +1681,7 @@ void moe_block(const layer_weights& L, int il, const float* x, int T, float* out
     jobs.push_back({L.sh_up, x, D, T, su.data(), SFF});
     qmm(jobs);
     for (size_t i = 0; i < g.size(); i++) g[i] = silu(g[i]) * u[i];
-    if (collect_im) {
+    if (do_im) {
         double* dn_sq = im->down_sq[il].data();
         uint64_t* dn_cnt = im->down_cnt[il].data();
         for (int e = 0; e < NE; ++e) {
@@ -1753,7 +1753,7 @@ struct host_prof {
 
 }  // namespace
 
-void model::forward(const int* ids, int T, float* head, const inputs& in) {
+void model::forward(const int* ids, int T, float* head, const inputs& in, bool collect_im) {
     static host_prof hp1, hpn;
     host_prof& hp = T == 1 ? hp1 : hpn;
     const bool prof = host_prof::on();
@@ -1827,7 +1827,7 @@ void model::forward(const int* ids, int T, float* head, const inputs& in) {
         hc_mix(s, L.hc_ffn, res, T, x, inj.data(), il, true, be, mm);
         tr("mix_f", il, x, D);
         lap(host_prof::MIX_F);
-        moe_block(L, il, x, T, out, be, mm, imatrix_.get());
+        moe_block(L, il, x, T, out, be, mm, imatrix_.get(), collect_im);
         tr("moe", il, out, D);
         lap(host_prof::MOE);
         hc_combine(res, out, inj.data(), T);
@@ -1853,11 +1853,12 @@ void model::lm_head(const float* head, int T, float* logits) const {
 void model::run(const int* ids, int n, float* logits, const inputs& in) {
     std::vector<float> head;
     inputs pass = in;
+    const bool collect_im = (n > 1);
     for (int i = 0; i < n; i += s_->chunk) {
         const int T = std::min(s_->chunk, n - i);
         head.resize((size_t)T * D);
         pass.next = i + T == n ? in.next : -1;
-        forward(ids + i, T, head.data(), pass);
+        forward(ids + i, T, head.data(), pass, collect_im);
         if (pass.pos) pass.pos += (size_t)T * 3;
         if (pass.rows) pass.rows += (size_t)std::count(ids + i, ids + i + T, IMAGE_ID) * D;
         if (logits && i + T == n) lm_head(head.data() + (size_t)(T - 1) * D, 1, logits);
@@ -1867,10 +1868,11 @@ void model::run(const int* ids, int n, float* logits, const inputs& in) {
 void model::run_all(const int* ids, int n, const std::function<void(int, const float*)>& each) {
     constexpr int LM_ROWS = 64;   // logits rows per lm_head pass (64 x VOCAB fp32 = 64 MB)
     std::vector<float> head, logits;
+    const bool collect_im = (n > 1 && s_->chunk > 1);
     for (int i = 0; i < n; i += s_->chunk) {
         const int T = std::min(s_->chunk, n - i);
         head.resize((size_t)T * D);
-        forward(ids + i, T, head.data());
+        forward(ids + i, T, head.data(), {}, collect_im);
         for (int r = 0; r < T; r += LM_ROWS) {
             const int m = std::min(LM_ROWS, T - r);
             logits.resize((size_t)m * VOCAB);

@@ -755,6 +755,27 @@ struct npu_decode::Impl {
         pst_reap();
     }
 
+    /// \brief wait for an already-issued persistent phase; on watchdog end (r == 1) restart and retry once.
+    ///        false: phase did not end, persistent run ended by K_END_SINK and persist turned off.
+    bool pst_wait_issued(const pphase& p, prof_cat cat) {
+        for (int attempt = 0;; attempt++) {
+            const int r = pst_wait(p, 2000);
+            if (r == 0) return true;
+            if (r == 1 && attempt == 0) {
+                pst_reap();
+                pst_restarts++;
+                pst_start();
+                pst_issue(p);
+                continue;
+            }
+            std::fprintf(stderr, "qwen4_moe npu: a %s phase did not end (%d); ending the persistent run\n", PROF_NAME[cat], r);
+            pst_end();
+            pst = false;
+            std::fprintf(stderr, "qwen4_moe npu: persistent decode off\n");
+            return false;
+        }
+    }
+
     /// \brief run a product's phases on the resident run (started on demand; once more on a run the watchdog ended).
     ///        false: a phase did not end, the run ended by K_END_SINK, persist off (the caller runs the product as
     ///        before)
@@ -763,22 +784,9 @@ struct npu_decode::Impl {
         auto tp = t0;
         for (size_t ip = 0; ip < t.size(); ip++) {
             const pphase& p = t[ip];
-            for (int attempt = 0;; attempt++) {
-                if (!pst_on) pst_start();
-                pst_issue(p);
-                const int r = pst_wait(p, 2000);
-                if (r == 0) break;
-                if (r == 1 && attempt == 0) {
-                    pst_reap();
-                    pst_restarts++;
-                    continue;
-                }
-                std::fprintf(stderr, "qwen4_moe npu: a %s phase did not end (%d); ending the persistent run\n", PROF_NAME[cat], r);
-                pst_end();
-                pst = false;
-                std::fprintf(stderr, "qwen4_moe npu: persistent decode off\n");
-                return false;
-            }
+            if (!pst_on) pst_start();
+            pst_issue(p);
+            if (!pst_wait_issued(p, cat)) return false;
             const auto tn = clk::now();
             if (ip < 4) ph_ms[cat][ip] += std::chrono::duration<double, std::milli>(tn - tp).count();
             tp = tn;
@@ -1140,13 +1148,23 @@ void npu_decode::moe(int il, const float* x, float* out) {
     Impl& P = *p_;
     const layer_weights& L = P.w->layer[il];
     if (L.host_moe.valid()) {
-        // ASYNC NPU x CPU OVERLAP: NPU runs Q8_0 shared expert (gate|up -> GLU -> down) while
-        // CPU computes router + top-8 + AVX512-VNNI Q3_A32_256 / Q2_A32_256 routed experts!
+        // ASYNC NPU x CPU OVERLAP: issue NPU Q8_0 shared expert (gate|up -> GLU -> down) BEFORE
+        // CPU router + top-8 + activation quantization + AVX512-VNNI routed experts so NPU and CPU
+        // execute completely in parallel.
         const auto t0 = clk::now();
         P.write_headers(P.shgu, x);
         P.to_dev(HDR, P.shgu.hdr_bytes());
 
-        // Compute router + top-8 + quantize activation while preparing NPU dispatch
+        const bool use_pst = (P.pst && P.tasks[il].sh_only.size() == 2);
+        if (use_pst) {
+            if (!P.pst_on) P.pst_start();
+            P.pst_issue(P.tasks[il].sh_only[0]);
+        } else {
+            if (P.pst_on) P.pst_end();
+            P.runs[il].sh_only.start();
+        }
+
+        // Compute router + top-8 + quantize activation while NPU is already running sh_gate|sh_up
         __m512 acc[NE / 16];
         for (int e = 0; e < NE / 16; e++) acc[e] = _mm512_setzero_ps();
         for (int d = 0; d < D; d++) {
@@ -1171,64 +1189,45 @@ void npu_decode::moe(int il, const float* x, float* out) {
         xq.quantize(x, D);
         std::fill(out, out + D, 0.0f);
 
+        const u16* sgw = L.shexp_gate;
+        float sg = 0.0f;
         bool sh_done = false;
-        if (P.pst && P.tasks[il].sh_only.size() == 2) {
+        if (use_pst) {
             const auto& sh_t = P.tasks[il].sh_only;
-            // Phase 0: NPU sh_gate|sh_up overlapped with first half of CPU routed experts!
-            if (!P.pst_on) P.pst_start();
-            P.pst_issue(sh_t[0]);
+            // Phase 0: NPU sh_gate|sh_up overlapped with router + first half of CPU routed experts
             vnni::eval_host_moe_single_range(out, xq, top_ids, top_w, L.host_moe, D, FF, 0, TOPK / 2);
-            int r0 = P.pst_wait(sh_t[0], 2000);
-            if (r0 == 1) {
-                P.pst_reap();
-                P.pst_restarts++;
-                P.pst_start();
-                P.pst_issue(sh_t[0]);
-                r0 = P.pst_wait(sh_t[0], 2000);
-            }
-            if (r0 == 0) {
-                // Phase 1: NPU GLU + sh_down overlapped with second half of CPU routed experts!
+            if (P.pst_wait_issued(sh_t[0], P_MOE)) {
+                // Phase 1: NPU GLU + sh_down overlapped with second half of CPU routed experts + shexp_gate
                 P.pst_issue(sh_t[1]);
                 vnni::eval_host_moe_single_range(out, xq, top_ids, top_w, L.host_moe, D, FF, TOPK / 2, TOPK);
-                int r1 = P.pst_wait(sh_t[1], 2000);
-                if (r1 == 1) {
-                    P.pst_reap();
-                    P.pst_restarts++;
-                    P.pst_start();
-                    P.pst_issue(sh_t[1]);
-                    r1 = P.pst_wait(sh_t[1], 2000);
-                }
-                if (r1 == 0) {
-                    sh_done = true;
-                } else {
-                    P.pst_end();
-                    P.pst = false;
-                }
+                for (int i = 0; i < D; i++) sg += bf2f(sgw[i]) * x[i];
+                sg = sigmoid(sg);
+                sh_done = P.pst_wait_issued(sh_t[1], P_MOE);
             } else {
-                P.pst_end();
-                P.pst = false;
                 vnni::eval_host_moe_single_range(out, xq, top_ids, top_w, L.host_moe, D, FF, TOPK / 2, TOPK);
+                for (int i = 0; i < D; i++) sg += bf2f(sgw[i]) * x[i];
+                sg = sigmoid(sg);
             }
         } else {
-            if (P.pst_on) P.pst_end();
-            P.runs[il].sh_only.start();
             vnni::eval_host_moe_single_range(out, xq, top_ids, top_w, L.host_moe, D, FF, 0, TOPK);
+            for (int i = 0; i < D; i++) sg += bf2f(sgw[i]) * x[i];
+            sg = sigmoid(sg);
             const ert_cmd_state st = P.wait_run(P.runs[il].sh_only, t0);
             if (st != ERT_CMD_STATE_COMPLETED) P.stalled("sh_only", (int)st);
             sh_done = true;
         }
+        const double sh_bytes = (double)(P.shgu.bytes() + P.shd.bytes());
         if (!sh_done) {
-            P.exec(P.runs[il].sh_only, P_SHGU, (double)(P.shgu.bytes() + P.shd.bytes()));
+            P.exec(P.runs[il].sh_only, P_MOE, sh_bytes);
+        } else {
+            P.pf[P_MOE].calls++;
+            P.pf[P_MOE].bytes += sh_bytes;
+            P.pf[P_MOE].run_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
         }
         P.from_dev(YD, P.shd.y_bytes());
         std::vector<float> sd(D);
         gather(P.shd, reinterpret_cast<const float*>(P.io->data() + YD), sd.data());
-        const u16* sgw = L.shexp_gate;
-        float sg = 0.0f;
-        for (int i = 0; i < D; i++) sg += bf2f(sgw[i]) * x[i];
-        sg = sigmoid(sg);
         for (int d = 0; d < D; d++) out[d] += sg * sd[d];
-        P.pf[P_MOE].calls++;
         P.pf[P_MOE].total_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
         return;
     }

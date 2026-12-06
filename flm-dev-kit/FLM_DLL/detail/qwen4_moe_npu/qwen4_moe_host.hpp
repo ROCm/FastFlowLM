@@ -322,7 +322,8 @@ public:
     void set_chunk(int n);
 
     /// \brief one pass of T tokens appended to the sequence: head[T][D] = the head mixer's output (lm_head's input)
-    void forward(const int* ids, int T, float* head, const inputs& in = {});
+    /// \param collect_im when true and `FLM_QWEN4_DUMP_IMATRIX` is active on a Q4_K model, record MoE activation importance
+    void forward(const int* ids, int T, float* head, const inputs& in = {}, bool collect_im = false);
     /// \brief logits[T][VOCAB] = lm_head(head[T][D])
     void lm_head(const float* head, int T, float* logits) const;
     /// \brief optional activation-importance (`imatrix`) calibration collector (`FLM_QWEN4_DUMP_IMATRIX`)

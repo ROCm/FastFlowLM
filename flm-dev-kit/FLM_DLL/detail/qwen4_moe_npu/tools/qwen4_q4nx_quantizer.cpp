@@ -25,6 +25,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <regex>
 #include <stdexcept>
@@ -40,8 +41,20 @@ namespace fs = std::filesystem;
 namespace {
 
 // ============================================================================
-// Scalar float decoding helpers (BF16 / F16 / F32)
+// Scalar float decoding & bit-level IEEE-754 helpers (safe under -ffast-math / /fp:fast)
 // ============================================================================
+inline bool is_finite_f32(float f) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, sizeof(bits));
+    return (bits & 0x7F800000u) != 0x7F800000u;
+}
+
+inline bool is_finite_f64(double d) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &d, sizeof(bits));
+    return (bits & 0x7FF0000000000000ull) != 0x7FF0000000000000ull;
+}
+
 inline float f16_to_f32(uint16_t h) {
     const uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
     const uint32_t exp  = (h >> 10) & 0x1Fu;
@@ -73,16 +86,64 @@ inline size_t dtype_elem_bytes(FloatDtype dt) {
     return (dt == FloatDtype::F32) ? 4u : 2u;
 }
 
-inline void decode_row_to_f32(float* dst, const uint8_t* src, int cols, FloatDtype dt) {
+inline void decode_row_to_f32(float* dst, const uint8_t* src, size_t count, FloatDtype dt) {
     if (dt == FloatDtype::BF16) {
-        const uint16_t* p = reinterpret_cast<const uint16_t*>(src);
-        for (int i = 0; i < cols; ++i) dst[i] = q4m::vnni::bf16_to_f32(p[i]);
+        for (size_t i = 0; i < count; ++i) {
+            uint16_t b = 0;
+            std::memcpy(&b, src + i * 2, sizeof(b));
+            dst[i] = q4m::vnni::bf16_to_f32(b);
+        }
     } else if (dt == FloatDtype::F16) {
-        const uint16_t* p = reinterpret_cast<const uint16_t*>(src);
-        for (int i = 0; i < cols; ++i) dst[i] = f16_to_f32(p[i]);
+        for (size_t i = 0; i < count; ++i) {
+            uint16_t h = 0;
+            std::memcpy(&h, src + i * 2, sizeof(h));
+            dst[i] = f16_to_f32(h);
+        }
     } else {
-        std::memcpy(dst, src, static_cast<size_t>(cols) * sizeof(float));
+        std::memcpy(dst, src, count * sizeof(float));
     }
+}
+
+inline bool read_exact(std::ifstream& ifs, void* dst, uint64_t nbytes) {
+    constexpr uint64_t CHUNK = 64ull << 20;
+    char* p = static_cast<char*>(dst);
+    uint64_t rem = nbytes;
+    while (rem > 0) {
+        const uint64_t n = std::min(rem, CHUNK);
+        ifs.read(p, static_cast<std::streamsize>(n));
+        if (!ifs) return false;
+        p += n;
+        rem -= n;
+    }
+    return true;
+}
+
+inline bool write_exact(std::ofstream& ofs, const void* src, uint64_t nbytes) {
+    constexpr uint64_t CHUNK = 64ull << 20;
+    const char* p = static_cast<const char*>(src);
+    uint64_t rem = nbytes;
+    while (rem > 0) {
+        const uint64_t n = std::min(rem, CHUNK);
+        ofs.write(p, static_cast<std::streamsize>(n));
+        if (!ofs) return false;
+        p += n;
+        rem -= n;
+    }
+    return true;
+}
+
+inline bool parse_u64_json(const nlohmann::json& j, uint64_t& out) {
+    if (j.is_number_unsigned()) {
+        out = j.get<uint64_t>();
+        return true;
+    }
+    if (j.is_number_integer()) {
+        const int64_t v = j.get<int64_t>();
+        if (v < 0) return false;
+        out = static_cast<uint64_t>(v);
+        return true;
+    }
+    return false;
 }
 
 // ============================================================================
@@ -93,16 +154,22 @@ constexpr uint32_t GGML_TYPE_F16  = 1;
 constexpr uint32_t GGML_TYPE_BF16 = 30;
 
 struct GgufTensor {
-    std::string file_path;
+    fs::path file_path;
     std::string name;
     std::vector<uint64_t> ne;  // GGUF order: ne[0] = fastest-varying (cols)
     uint32_t type = 0;
     uint64_t abs_offset = 0;   // absolute byte offset in file_path
+    uint64_t file_size = 0;
 
-    uint64_t numel() const {
+    bool checked_numel(uint64_t& out) const {
+        if (ne.empty()) return false;
         uint64_t n = 1;
-        for (uint64_t d : ne) n *= d;
-        return n;
+        for (uint64_t d : ne) {
+            if (d == 0 || n > (UINT64_MAX / d)) return false;
+            n *= d;
+        }
+        out = n;
+        return true;
     }
 };
 
@@ -112,17 +179,25 @@ bool read_pod(std::ifstream& ifs, T& out) {
     return static_cast<bool>(ifs);
 }
 
-bool read_gguf_string(std::ifstream& ifs, std::string& out) {
+bool read_gguf_string(std::ifstream& ifs, uint64_t file_size, std::string& out) {
     uint64_t len = 0;
     if (!read_pod(ifs, len) || len > (64ull << 20)) return false;
+    const std::streampos pos = ifs.tellg();
+    if (pos < 0 || static_cast<uint64_t>(pos) > file_size || len > file_size - static_cast<uint64_t>(pos)) return false;
     out.resize(static_cast<size_t>(len));
     if (len > 0) ifs.read(out.data(), static_cast<std::streamsize>(len));
     return static_cast<bool>(ifs);
 }
 
-bool skip_gguf_value(std::ifstream& ifs, uint32_t vtype) {
+bool skip_gguf_value(std::ifstream& ifs, uint64_t file_size, uint32_t vtype, int depth = 0) {
+    if (depth > 16) return false;
     auto skip_n = [&](uint64_t n) -> bool {
-        ifs.seekg(static_cast<std::streamoff>(n), std::ios::cur);
+        const std::streampos pos = ifs.tellg();
+        if (pos < 0) return false;
+        const uint64_t cur = static_cast<uint64_t>(pos);
+        if (cur > file_size || n > file_size - cur) return false;
+        if (cur + n > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max())) return false;
+        ifs.seekg(static_cast<std::streamoff>(cur + n), std::ios::beg);
         return static_cast<bool>(ifs);
     };
     switch (vtype) {
@@ -130,17 +205,22 @@ bool skip_gguf_value(std::ifstream& ifs, uint32_t vtype) {
         case 2: case 3:         return skip_n(2);   // UINT16, INT16
         case 4: case 5: case 6: return skip_n(4);   // UINT32, INT32, FLOAT32
         case 10: case 11: case 12: return skip_n(8); // UINT64, INT64, FLOAT64
-        case 8: { std::string s; return read_gguf_string(ifs, s); }
+        case 8: { std::string s; return read_gguf_string(ifs, file_size, s); }
         case 9: {  // ARRAY
             uint32_t et = 0;
             uint64_t cnt = 0;
             if (!read_pod(ifs, et) || !read_pod(ifs, cnt)) return false;
+            auto skip_mul = [&](uint64_t elem_sz) -> bool {
+                if (cnt > (UINT64_MAX / elem_sz)) return false;
+                return skip_n(cnt * elem_sz);
+            };
             if (et == 0 || et == 1 || et == 7) return skip_n(cnt);
-            if (et == 2 || et == 3) return skip_n(cnt * 2);
-            if (et == 4 || et == 5 || et == 6) return skip_n(cnt * 4);
-            if (et == 10 || et == 11 || et == 12) return skip_n(cnt * 8);
+            if (et == 2 || et == 3) return skip_mul(2);
+            if (et == 4 || et == 5 || et == 6) return skip_mul(4);
+            if (et == 10 || et == 11 || et == 12) return skip_mul(8);
+            if (cnt > (16ull << 20)) return false;  // sanity cap for nested/string arrays
             for (uint64_t i = 0; i < cnt; ++i) {
-                if (!skip_gguf_value(ifs, et)) return false;
+                if (!skip_gguf_value(ifs, file_size, et, depth + 1)) return false;
             }
             return true;
         }
@@ -148,41 +228,51 @@ bool skip_gguf_value(std::ifstream& ifs, uint32_t vtype) {
     }
 }
 
-bool parse_gguf_file(const std::string& path, std::unordered_map<std::string, GgufTensor>& out_tensors, std::string& err) {
+bool parse_gguf_file(const fs::path& path, std::unordered_map<std::string, GgufTensor>& out_tensors, std::string& err) {
+    std::error_code ec;
+    const uint64_t file_size = fs::file_size(path, ec);
+    if (ec) { err = "cannot stat GGUF: " + path.string(); return false; }
     std::ifstream ifs(path, std::ios::binary);
-    if (!ifs) { err = "cannot open GGUF: " + path; return false; }
+    if (!ifs) { err = "cannot open GGUF: " + path.string(); return false; }
     char magic[4] = {};
     ifs.read(magic, 4);
     if (!ifs || std::memcmp(magic, "GGUF", 4) != 0) {
-        err = "not a valid GGUF file: " + path;
+        err = "not a valid GGUF file: " + path.string();
         return false;
     }
     uint32_t version = 0;
     uint64_t n_tensors = 0, n_kv = 0;
     if (!read_pod(ifs, version) || (version != 2 && version != 3) ||
-        !read_pod(ifs, n_tensors) || !read_pod(ifs, n_kv)) {
-        err = "corrupt GGUF header in " + path;
+        !read_pod(ifs, n_tensors) || !read_pod(ifs, n_kv) ||
+        n_tensors > 1000000ull || n_kv > 1000000ull) {
+        err = "corrupt or oversized GGUF header in " + path.string();
         return false;
     }
     uint64_t alignment = 32;
     for (uint64_t i = 0; i < n_kv; ++i) {
         std::string key;
         uint32_t vtype = 0;
-        if (!read_gguf_string(ifs, key) || !read_pod(ifs, vtype)) {
-            err = "corrupt GGUF metadata in " + path;
+        if (!read_gguf_string(ifs, file_size, key) || !read_pod(ifs, vtype)) {
+            err = "corrupt GGUF metadata in " + path.string();
             return false;
         }
-        if (key == "general.alignment" && vtype == 4) {
-            uint32_t al = 32;
-            if (!read_pod(ifs, al) || al == 0) { err = "invalid general.alignment in " + path; return false; }
-            alignment = al;
-        } else if (key == "general.alignment" && vtype == 10) {
-            uint64_t al = 32;
-            if (!read_pod(ifs, al) || al == 0) { err = "invalid general.alignment in " + path; return false; }
+        if (key == "general.alignment" && (vtype == 4 || vtype == 10)) {
+            uint64_t al = 0;
+            if (vtype == 4) {
+                uint32_t al32 = 0;
+                if (!read_pod(ifs, al32)) { err = "invalid general.alignment in " + path.string(); return false; }
+                al = al32;
+            } else {
+                if (!read_pod(ifs, al)) { err = "invalid general.alignment in " + path.string(); return false; }
+            }
+            if (al == 0 || al > (64ull << 20) || (al & (al - 1)) != 0) {
+                err = "invalid general.alignment in " + path.string();
+                return false;
+            }
             alignment = al;
         } else {
-            if (!skip_gguf_value(ifs, vtype)) {
-                err = "failed skipping GGUF metadata key '" + key + "' in " + path;
+            if (!skip_gguf_value(ifs, file_size, vtype)) {
+                err = "failed skipping GGUF metadata key '" + key + "' in " + path.string();
                 return false;
             }
         }
@@ -193,18 +283,22 @@ bool parse_gguf_file(const std::string& path, std::unordered_map<std::string, Gg
     for (uint64_t i = 0; i < n_tensors; ++i) {
         GgufTensor gt;
         gt.file_path = path;
+        gt.file_size = file_size;
         uint32_t nd = 0;
         uint64_t rel_off = 0;
-        if (!read_gguf_string(ifs, gt.name) || !read_pod(ifs, nd) || nd == 0 || nd > 4) {
-            err = "corrupt GGUF tensor info in " + path;
+        if (!read_gguf_string(ifs, file_size, gt.name) || !read_pod(ifs, nd) || nd == 0 || nd > 4) {
+            err = "corrupt GGUF tensor info in " + path.string();
             return false;
         }
         gt.ne.resize(nd);
         for (uint32_t d = 0; d < nd; ++d) {
-            if (!read_pod(ifs, gt.ne[d])) { err = "corrupt GGUF tensor dims in " + path; return false; }
+            if (!read_pod(ifs, gt.ne[d]) || gt.ne[d] == 0) {
+                err = "corrupt GGUF tensor dims in " + path.string();
+                return false;
+            }
         }
         if (!read_pod(ifs, gt.type) || !read_pod(ifs, rel_off)) {
-            err = "corrupt GGUF tensor type/offset in " + path;
+            err = "corrupt GGUF tensor type/offset in " + path.string();
             return false;
         }
         gt.abs_offset = rel_off;
@@ -212,46 +306,65 @@ bool parse_gguf_file(const std::string& path, std::unordered_map<std::string, Gg
     }
 
     const std::streampos pos = ifs.tellg();
-    if (pos < 0) { err = "tellg failed in " + path; return false; }
+    if (pos < 0) { err = "tellg failed in " + path.string(); return false; }
     const uint64_t cur = static_cast<uint64_t>(pos);
-    const uint64_t data_base = ((cur + alignment - 1) / alignment) * alignment;
+    const uint64_t rem = cur % alignment;
+    const uint64_t pad = (rem == 0) ? 0ull : (alignment - rem);
+    if (cur > file_size || pad > file_size - cur) {
+        err = "GGUF data section lies past EOF in " + path.string();
+        return false;
+    }
+    const uint64_t data_base = cur + pad;
     for (auto& gt : local) {
+        if (gt.abs_offset > file_size - data_base) {
+            err = "GGUF tensor offset out of bounds for " + gt.name + " in " + path.string();
+            return false;
+        }
         gt.abs_offset += data_base;
         out_tensors[gt.name] = std::move(gt);
     }
     return true;
 }
 
-std::vector<std::string> expand_gguf_inputs(const std::vector<std::string>& raw_paths) {
-    std::vector<std::string> files;
+std::vector<fs::path> expand_gguf_inputs(const std::vector<fs::path>& raw_paths) {
+    std::vector<fs::path> files;
     std::regex re_shard(R"(^(.*)-(\d{5})-of-(\d{5})\.gguf$)");
     for (const auto& p : raw_paths) {
-        if (fs::is_directory(p)) {
-            std::vector<std::string> dir_files;
-            for (const auto& ent : fs::directory_iterator(p)) {
-                if (ent.is_regular_file() && ent.path().extension() == ".gguf")
-                    dir_files.push_back(ent.path().string());
+        std::error_code ec;
+        if (fs::is_directory(p, ec) && !ec) {
+            std::vector<fs::path> dir_files;
+            for (const auto& ent : fs::directory_iterator(p, ec)) {
+                if (ec) break;
+                if (ent.is_regular_file(ec) && !ec && ent.path().extension() == ".gguf")
+                    dir_files.push_back(ent.path());
             }
             std::sort(dir_files.begin(), dir_files.end());
             files.insert(files.end(), dir_files.begin(), dir_files.end());
             continue;
         }
+        const std::string fname = p.filename().string();
         std::smatch m;
-        if (raw_paths.size() == 1 && std::regex_match(p, m, re_shard)) {
+        if (raw_paths.size() == 1 && std::regex_match(fname, m, re_shard)) {
             const std::string stem = m[1].str();
             const int total = std::stoi(m[3].str());
-            bool all_exist = (total > 1);
-            std::vector<std::string> shards;
-            for (int k = 1; k <= total && all_exist; ++k) {
-                char buf[32];
-                std::snprintf(buf, sizeof(buf), "-%05d-of-%05d.gguf", k, total);
-                std::string sp = stem + buf;
-                if (!fs::exists(sp)) all_exist = false;
-                else shards.push_back(std::move(sp));
-            }
-            if (all_exist && !shards.empty()) {
-                files.insert(files.end(), shards.begin(), shards.end());
-                continue;
+            if (total > 1 && total <= 99999) {
+                std::vector<fs::path> shards;
+                int missing = 0;
+                for (int k = 1; k <= total; ++k) {
+                    char buf[32];
+                    std::snprintf(buf, sizeof(buf), "-%05d-of-%05d.gguf", k, total);
+                    fs::path sp = p.parent_path() / (stem + buf);
+                    if (fs::exists(sp, ec) && !ec) shards.push_back(std::move(sp));
+                    else missing++;
+                }
+                if (missing > 0 && !shards.empty()) {
+                    std::cerr << "[WARN] Found " << shards.size() << "/" << total
+                              << " GGUF shards (some optional shards may be absent); proceeding with available shards\n";
+                }
+                if (!shards.empty()) {
+                    files.insert(files.end(), shards.begin(), shards.end());
+                    continue;
+                }
             }
         }
         files.push_back(p);
@@ -263,37 +376,47 @@ std::vector<std::string> expand_gguf_inputs(const std::vector<std::string>& raw_
 // BF16 / F16 / F32 Safetensors index (single file or sharded directory)
 // ============================================================================
 struct StTensor {
-    std::string file_path;
+    fs::path file_path;
     FloatDtype dtype = FloatDtype::BF16;
     std::vector<int64_t> shape;
     uint64_t abs_begin = 0, abs_end = 0;
 };
 
-bool index_safetensors_path(const std::string& path, std::unordered_map<std::string, StTensor>& out_map, std::string& err) {
-    std::vector<std::string> files;
-    if (fs::is_directory(path)) {
-        for (const auto& ent : fs::directory_iterator(path)) {
-            if (ent.is_regular_file() && ent.path().extension() == ".safetensors")
-                files.push_back(ent.path().string());
+bool index_safetensors_path(const fs::path& path, std::unordered_map<std::string, StTensor>& out_map, std::string& err) {
+    std::vector<fs::path> files;
+    std::error_code ec;
+    if (fs::is_directory(path, ec) && !ec) {
+        for (const auto& ent : fs::directory_iterator(path, ec)) {
+            if (ec) { err = "cannot iterate directory: " + path.string(); return false; }
+            if (ent.is_regular_file(ec) && !ec && ent.path().extension() == ".safetensors")
+                files.push_back(ent.path());
         }
         std::sort(files.begin(), files.end());
     } else {
         files.push_back(path);
     }
-    if (files.empty()) { err = "no .safetensors files found at " + path; return false; }
+    if (files.empty()) { err = "no .safetensors files found at " + path.string(); return false; }
 
     for (const auto& fp : files) {
+        const uint64_t file_size = fs::file_size(fp, ec);
+        if (ec) { err = "cannot stat safetensors: " + fp.string(); return false; }
         std::ifstream ifs(fp, std::ios::binary);
-        if (!ifs) { err = "cannot open safetensors: " + fp; return false; }
+        if (!ifs) { err = "cannot open safetensors: " + fp.string(); return false; }
         uint64_t hlen = 0;
-        if (!read_pod(ifs, hlen) || hlen == 0 || hlen > (256ull << 20)) {
-            err = "invalid safetensors header length in " + fp;
+        if (!read_pod(ifs, hlen) || hlen == 0 || hlen > (256ull << 20) || 8ull + hlen > file_size) {
+            err = "invalid safetensors header length in " + fp.string();
             return false;
         }
         std::string hstr(static_cast<size_t>(hlen), '\0');
-        ifs.read(hstr.data(), static_cast<std::streamsize>(hlen));
-        if (!ifs) { err = "failed reading safetensors header in " + fp; return false; }
-        nlohmann::json hdr = nlohmann::json::parse(hstr);
+        if (!read_exact(ifs, hstr.data(), hlen)) { err = "failed reading safetensors header in " + fp.string(); return false; }
+        nlohmann::json hdr;
+        try {
+            hdr = nlohmann::json::parse(hstr);
+        } catch (const std::exception& e) {
+            err = "invalid safetensors JSON header in " + fp.string() + ": " + e.what();
+            return false;
+        }
+        if (!hdr.is_object()) { err = "safetensors header is not a JSON object in " + fp.string(); return false; }
         const uint64_t base = 8ull + hlen;
         for (auto& [k, v] : hdr.items()) {
             if (k == "__metadata__" || !v.is_object() || !v.contains("data_offsets")) continue;
@@ -303,13 +426,26 @@ bool index_safetensors_path(const std::string& path, std::unordered_map<std::str
             else if (dt == "F16") fdt = FloatDtype::F16;
             else if (dt == "F32") fdt = FloatDtype::F32;
             else continue;  // skip non-float metadata tensors
+            if (!v.contains("shape") || !v["shape"].is_array() ||
+                !v["data_offsets"].is_array() || v["data_offsets"].size() != 2) {
+                err = "malformed safetensors entry '" + k + "' in " + fp.string();
+                return false;
+            }
             StTensor st;
             st.file_path = fp;
             st.dtype = fdt;
-            st.shape = v["shape"].get<std::vector<int64_t>>();
-            const uint64_t b0 = v["data_offsets"][0].get<uint64_t>();
-            const uint64_t b1 = v["data_offsets"][1].get<uint64_t>();
-            if (b1 < b0) { err = "invalid data_offsets for " + k + " in " + fp; return false; }
+            try {
+                st.shape = v["shape"].get<std::vector<int64_t>>();
+            } catch (const std::exception&) {
+                err = "invalid shape for '" + k + "' in " + fp.string();
+                return false;
+            }
+            uint64_t b0 = 0, b1 = 0;
+            if (!parse_u64_json(v["data_offsets"][0], b0) || !parse_u64_json(v["data_offsets"][1], b1) ||
+                b1 < b0 || b1 > file_size - base) {
+                err = "invalid data_offsets for " + k + " in " + fp.string();
+                return false;
+            }
             st.abs_begin = base + b0;
             st.abs_end = base + b1;
             out_map[k] = std::move(st);
@@ -325,31 +461,33 @@ struct ImatrixData {
     bool loaded = false;
     std::string kind = "none";  // "gguf", "imt2", "imtx"
     uint32_t num_layers = 0, D = 0, inter = 0, num_experts = 0, tokens_seen = 0;
+    uint32_t loaded_layers = 0;
     bool per_expert_up = false;
     bool per_expert_gate = false;
     bool per_expert_down = false;
-    // Per layer: if per_expert_* is true -> [num_experts * cols], else -> [cols] (empty if missing)
+    // Per layer: either [num_experts * cols] (per-expert) or [cols] (layer-shared) or empty
     std::vector<std::vector<float>> up_imp, gate_imp, down_imp;
+
+    const float* slice(const std::vector<float>& vec, int eid, uint32_t cols) const {
+        if (vec.empty() || eid < 0 || static_cast<uint32_t>(eid) >= num_experts) return nullptr;
+        if (vec.size() == static_cast<size_t>(num_experts) * cols)
+            return vec.data() + static_cast<size_t>(eid) * cols;
+        if (vec.size() == static_cast<size_t>(cols))
+            return vec.data();
+        return nullptr;
+    }
 
     const float* get(int lid, int proj, int eid) const {
         if (!loaded || lid < 0 || static_cast<uint32_t>(lid) >= num_layers) return nullptr;
         if (proj == 0) {
-            if (!up_imp[lid].empty())
-                return up_imp[lid].data() + (per_expert_up ? static_cast<size_t>(eid) * D : 0u);
-            if (!gate_imp[lid].empty())
-                return gate_imp[lid].data() + (per_expert_gate ? static_cast<size_t>(eid) * D : 0u);
-            return nullptr;
+            if (const float* p = slice(up_imp[lid], eid, D)) return p;
+            return slice(gate_imp[lid], eid, D);
         }
         if (proj == 1) {
-            if (!gate_imp[lid].empty())
-                return gate_imp[lid].data() + (per_expert_gate ? static_cast<size_t>(eid) * D : 0u);
-            if (!up_imp[lid].empty())
-                return up_imp[lid].data() + (per_expert_up ? static_cast<size_t>(eid) * D : 0u);
-            return nullptr;
+            if (const float* p = slice(gate_imp[lid], eid, D)) return p;
+            return slice(up_imp[lid], eid, D);
         }
-        if (!down_imp[lid].empty())
-            return down_imp[lid].data() + (per_expert_down ? static_cast<size_t>(eid) * inter : 0u);
-        return nullptr;
+        return slice(down_imp[lid], eid, inter);
     }
 };
 
@@ -370,19 +508,30 @@ void normalize_imatrix_vector(std::vector<float>& dst, const std::vector<float>&
             double mean = 0.0;
             if (counts.size() == n) {
                 const float* ce = counts.data() + static_cast<size_t>(e) * cols;
-                for (int c = 0; c < cols; ++c) mean += (ce[c] > 0.0f) ? (static_cast<double>(s[c]) / ce[c]) : 0.0;
-            } else if (cnt > 0.0f) {
-                for (int c = 0; c < cols; ++c) mean += static_cast<double>(s[c]) / cnt;
+                for (int c = 0; c < cols; ++c) {
+                    const double v = (is_finite_f32(ce[c]) && ce[c] > 0.0f && is_finite_f32(s[c]) && s[c] > 0.0f)
+                                         ? (static_cast<double>(s[c]) / ce[c])
+                                         : 0.0;
+                    mean += v;
+                }
+            } else if (is_finite_f32(cnt) && cnt > 0.0f) {
+                for (int c = 0; c < cols; ++c) {
+                    const double v = (is_finite_f32(s[c]) && s[c] > 0.0f) ? (static_cast<double>(s[c]) / cnt) : 0.0;
+                    mean += v;
+                }
             }
-            if (mean > 1e-12) {
+            if (is_finite_f64(mean) && mean > 1e-12) {
                 mean /= cols;
                 float* d = dst.data() + static_cast<size_t>(e) * cols;
                 for (int c = 0; c < cols; ++c) {
-                    const double val = (counts.size() == n)
-                        ? ((counts[static_cast<size_t>(e) * cols + c] > 0.0f)
-                               ? (static_cast<double>(s[c]) / counts[static_cast<size_t>(e) * cols + c])
-                               : 0.0)
-                        : (static_cast<double>(s[c]) / cnt);
+                    double val = 0.0;
+                    if (counts.size() == n) {
+                        const float cc = counts[static_cast<size_t>(e) * cols + c];
+                        if (is_finite_f32(cc) && cc > 0.0f && is_finite_f32(s[c]) && s[c] > 0.0f)
+                            val = static_cast<double>(s[c]) / cc;
+                    } else if (is_finite_f32(s[c]) && s[c] > 0.0f) {
+                        val = static_cast<double>(s[c]) / cnt;
+                    }
                     const double norm = std::min(100.0, std::max(0.05, val / mean));
                     d[c] = static_cast<float>(norm);
                     layer_avg[c] += norm;
@@ -403,12 +552,30 @@ void normalize_imatrix_vector(std::vector<float>& dst, const std::vector<float>&
     } else if (n == static_cast<size_t>(cols)) {
         is_per_expert = false;
         dst.assign(cols, 1.0f);
+        float cnt = (counts.size() == 1) ? counts[0] : 1.0f;
         double mean = 0.0;
-        for (int c = 0; c < cols; ++c) mean += sum2[c];
-        if (mean > 1e-12) {
+        if (counts.size() == n) {
+            for (int c = 0; c < cols; ++c) {
+                if (is_finite_f32(counts[c]) && counts[c] > 0.0f && is_finite_f32(sum2[c]) && sum2[c] > 0.0f)
+                    mean += static_cast<double>(sum2[c]) / counts[c];
+            }
+        } else if (is_finite_f32(cnt) && cnt > 0.0f) {
+            for (int c = 0; c < cols; ++c) {
+                if (is_finite_f32(sum2[c]) && sum2[c] > 0.0f)
+                    mean += static_cast<double>(sum2[c]) / cnt;
+            }
+        }
+        if (is_finite_f64(mean) && mean > 1e-12) {
             mean /= cols;
             for (int c = 0; c < cols; ++c) {
-                dst[c] = static_cast<float>(std::min(100.0, std::max(0.05, static_cast<double>(sum2[c]) / mean)));
+                double val = 0.0;
+                if (counts.size() == n) {
+                    if (is_finite_f32(counts[c]) && counts[c] > 0.0f && is_finite_f32(sum2[c]) && sum2[c] > 0.0f)
+                        val = static_cast<double>(sum2[c]) / counts[c];
+                } else if (is_finite_f32(sum2[c]) && sum2[c] > 0.0f) {
+                    val = static_cast<double>(sum2[c]) / cnt;
+                }
+                dst[c] = static_cast<float>(std::min(100.0, std::max(0.05, val / mean)));
             }
         }
     }
@@ -419,17 +586,28 @@ bool read_gguf_f32_tensor(const GgufTensor& gt, std::vector<float>& out, std::st
         err = "expected F32 imatrix tensor for " + gt.name + ", got ggml_type=" + std::to_string(gt.type);
         return false;
     }
-    const uint64_t n = gt.numel();
+    uint64_t n = 0;
+    if (!gt.checked_numel(n) || n > (UINT64_MAX / sizeof(float))) {
+        err = "invalid element count for imatrix tensor " + gt.name;
+        return false;
+    }
+    const uint64_t nbytes = n * sizeof(float);
+    if (nbytes > gt.file_size - gt.abs_offset) {
+        err = "imatrix tensor " + gt.name + " extends past EOF";
+        return false;
+    }
     out.resize(static_cast<size_t>(n));
     std::ifstream ifs(gt.file_path, std::ios::binary);
-    if (!ifs) { err = "cannot reopen " + gt.file_path; return false; }
+    if (!ifs) { err = "cannot reopen " + gt.file_path.string(); return false; }
     ifs.seekg(static_cast<std::streamoff>(gt.abs_offset), std::ios::beg);
-    ifs.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(n * sizeof(float)));
-    if (!ifs) { err = "short read on imatrix tensor " + gt.name; return false; }
+    if (!ifs || !read_exact(ifs, out.data(), nbytes)) {
+        err = "short read on imatrix tensor " + gt.name;
+        return false;
+    }
     return true;
 }
 
-bool load_imatrix_gguf(const std::string& path, ImatrixData& im, int num_layers, int num_experts, int D, int inter, std::string& err) {
+bool load_imatrix_gguf(const fs::path& path, ImatrixData& im, int num_layers, int num_experts, int D, int inter, std::string& err) {
     std::unordered_map<std::string, GgufTensor> tensors;
     if (!parse_gguf_file(path, tensors, err)) return false;
 
@@ -448,8 +626,9 @@ bool load_imatrix_gguf(const std::string& path, ImatrixData& im, int num_layers,
             auto it = tensors.find(base + ".in_sum2");
             if (it == tensors.end()) continue;
             const GgufTensor& t_sum2 = it->second;
-            const uint64_t n = t_sum2.numel();
-            if (n != static_cast<uint64_t>(cols) && n != static_cast<uint64_t>(num_experts) * cols) {
+            uint64_t n = 0;
+            if (!t_sum2.checked_numel(n) ||
+                (n != static_cast<uint64_t>(cols) && n != static_cast<uint64_t>(num_experts) * cols)) {
                 err = "imatrix tensor '" + t_sum2.name + "' has " + std::to_string(n) +
                       " elements; expected " + std::to_string(cols) + " or " + std::to_string((uint64_t)num_experts * cols);
                 return false;
@@ -458,6 +637,13 @@ bool load_imatrix_gguf(const std::string& path, ImatrixData& im, int num_layers,
             if (!read_gguf_f32_tensor(t_sum2, sum2, err)) return false;
             auto it_c = tensors.find(base + ".counts");
             if (it_c != tensors.end()) {
+                uint64_t nc = 0;
+                const bool valid_nc = it_c->second.checked_numel(nc) &&
+                    (nc == 1 || nc == n || (n == static_cast<uint64_t>(num_experts) * cols && nc == static_cast<uint64_t>(num_experts)));
+                if (!valid_nc) {
+                    err = "imatrix counts tensor '" + it_c->second.name + "' has unexpected element count " + std::to_string(nc);
+                    return false;
+                }
                 if (!read_gguf_f32_tensor(it_c->second, counts, err)) return false;
             }
             bool pe = false;
@@ -469,6 +655,7 @@ bool load_imatrix_gguf(const std::string& path, ImatrixData& im, int num_layers,
     };
 
     int loaded_tensors = 0;
+    uint32_t covered_layers = 0;
     for (int l = 0; l < num_layers; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
         if (!try_load_entry({p + "ffn_up_exps.weight", p + "ffn_up_exps", p + "ffn_gate_up_exps.weight", p + "ffn_gate_up_exps"},
@@ -477,24 +664,31 @@ bool load_imatrix_gguf(const std::string& path, ImatrixData& im, int num_layers,
                             im.gate_imp[l], D, im.per_expert_gate)) return false;
         if (!try_load_entry({p + "ffn_down_exps.weight", p + "ffn_down_exps"},
                             im.down_imp[l], inter, im.per_expert_down)) return false;
+        const bool any_l = !im.up_imp[l].empty() || !im.gate_imp[l].empty() || !im.down_imp[l].empty();
+        if (any_l) covered_layers++;
         if (!im.up_imp[l].empty()) loaded_tensors++;
         if (!im.gate_imp[l].empty()) loaded_tensors++;
         if (!im.down_imp[l].empty()) loaded_tensors++;
     }
     if (loaded_tensors == 0) {
-        err = "GGUF imatrix contains no matching blk.<L>.ffn_{up,gate,down}_exps*.in_sum2 tensors: " + path;
+        err = "GGUF imatrix contains no matching blk.<L>.ffn_{up,gate,down}_exps*.in_sum2 tensors: " + path.string();
         return false;
     }
+    if (covered_layers < static_cast<uint32_t>(num_layers)) {
+        std::cerr << "[WARN] GGUF imatrix covers only " << covered_layers << "/" << num_layers
+                  << " layers; remaining layers will use uniform weights\n";
+    }
+    im.loaded_layers = covered_layers;
     im.loaded = true;
     return true;
 }
 
-bool load_imatrix(const std::string& path, ImatrixData& im, int num_layers, int num_experts, int D, int inter, std::string& err) {
+bool load_imatrix(const fs::path& path, ImatrixData& im, int num_layers, int num_experts, int D, int inter, std::string& err) {
     std::ifstream ifs(path, std::ios::binary);
-    if (!ifs) { err = "cannot open imatrix: " + path; return false; }
+    if (!ifs) { err = "cannot open imatrix: " + path.string(); return false; }
     char magic[4] = {};
     ifs.read(magic, 4);
-    if (!ifs) { err = "short read on imatrix header: " + path; return false; }
+    if (!ifs) { err = "short read on imatrix header: " + path.string(); return false; }
     if (std::memcmp(magic, "GGUF", 4) == 0) {
         ifs.close();
         return load_imatrix_gguf(path, im, num_layers, num_experts, D, inter, err);
@@ -504,21 +698,22 @@ bool load_imatrix(const std::string& path, ImatrixData& im, int num_layers, int 
     uint32_t hdr[6] = {};
     ifs.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
     if (!ifs || (hdr[0] != 0x58544D49u && hdr[0] != 0x32544D49u)) {
-        err = "unrecognized imatrix magic (expected GGUF, IMT2, or IMTX) in " + path;
+        err = "unrecognized imatrix magic (expected GGUF, IMT2, or IMTX) in " + path.string();
         return false;
     }
     const bool is_imt2 = (hdr[0] == 0x32544D49u);
     im.kind = is_imt2 ? "imt2" : "imtx";
     im.num_layers = hdr[1]; im.D = hdr[2]; im.inter = hdr[3]; im.num_experts = hdr[4]; im.tokens_seen = hdr[5];
-    if (static_cast<int>(im.D) != D || static_cast<int>(im.inter) != inter ||
-        (is_imt2 && static_cast<int>(im.num_experts) != num_experts) ||
-        im.num_layers == 0 || im.num_layers > 256) {
+    if (static_cast<int>(im.num_layers) != num_layers ||
+        static_cast<int>(im.D) != D || static_cast<int>(im.inter) != inter ||
+        (is_imt2 && static_cast<int>(im.num_experts) != num_experts)) {
         err = "imatrix dimensions mismatch: file(layers=" + std::to_string(im.num_layers) +
               ", D=" + std::to_string(im.D) + ", inter=" + std::to_string(im.inter) +
-              ", E=" + std::to_string(im.num_experts) + ") vs model(D=" + std::to_string(D) +
-              ", inter=" + std::to_string(inter) + ", E=" + std::to_string(num_experts) + ")";
+              ", E=" + std::to_string(im.num_experts) + ") vs model(layers=" + std::to_string(num_layers) +
+              ", D=" + std::to_string(D) + ", inter=" + std::to_string(inter) + ", E=" + std::to_string(num_experts) + ")";
         return false;
     }
+    im.num_experts = static_cast<uint32_t>(num_experts);
     im.per_expert_up = false;
     im.per_expert_gate = false;
     im.per_expert_down = is_imt2;
@@ -526,16 +721,24 @@ bool load_imatrix(const std::string& path, ImatrixData& im, int num_layers, int 
     im.gate_imp.resize(im.num_layers);
     im.down_imp.resize(im.num_layers);
     const size_t dn_elems = is_imt2 ? (static_cast<size_t>(im.num_experts) * im.inter) : static_cast<size_t>(im.inter);
+    auto sanitize_vec = [](std::vector<float>& v) {
+        for (float& x : v) {
+            if (!is_finite_f32(x) || x <= 0.0f) x = 1.0f;
+            else x = std::min(100.0f, std::max(0.05f, x));
+        }
+    };
     for (uint32_t l = 0; l < im.num_layers; ++l) {
         im.up_imp[l].resize(im.D);
         im.down_imp[l].resize(dn_elems);
-        ifs.read(reinterpret_cast<char*>(im.up_imp[l].data()), static_cast<std::streamsize>(im.D * sizeof(float)));
-        ifs.read(reinterpret_cast<char*>(im.down_imp[l].data()), static_cast<std::streamsize>(dn_elems * sizeof(float)));
-        if (!ifs) {
-            err = "truncated imatrix file at layer " + std::to_string(l) + ": " + path;
+        if (!read_exact(ifs, im.up_imp[l].data(), static_cast<uint64_t>(im.D) * sizeof(float)) ||
+            !read_exact(ifs, im.down_imp[l].data(), static_cast<uint64_t>(dn_elems) * sizeof(float))) {
+            err = "truncated imatrix file at layer " + std::to_string(l) + ": " + path.string();
             return false;
         }
+        sanitize_vec(im.up_imp[l]);
+        sanitize_vec(im.down_imp[l]);
     }
+    im.loaded_layers = im.num_layers;
     im.loaded = true;
     return true;
 }
@@ -585,12 +788,16 @@ struct Bf16Source {
             }
             const size_t eb = dtype_elem_bytes(fdt);
             const size_t exp_raw_bytes = static_cast<size_t>(want_r) * cols * eb;
-            std::vector<uint8_t> raw(static_cast<size_t>(num_experts) * exp_raw_bytes);
+            const uint64_t total_raw = static_cast<uint64_t>(num_experts) * exp_raw_bytes;
+            if (total_raw > gt.file_size - gt.abs_offset) {
+                err = "GGUF tensor " + gt.name + " extends past EOF";
+                return false;
+            }
+            std::vector<uint8_t> raw(static_cast<size_t>(total_raw));
             std::ifstream ifs(gt.file_path, std::ios::binary);
-            if (!ifs) { err = "cannot open GGUF: " + gt.file_path; return false; }
+            if (!ifs) { err = "cannot open GGUF: " + gt.file_path.string(); return false; }
             ifs.seekg(static_cast<std::streamoff>(gt.abs_offset), std::ios::beg);
-            ifs.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
-            if (!ifs) { err = "short read on GGUF tensor " + gt.name; return false; }
+            if (!ifs || !read_exact(ifs, raw.data(), total_raw)) { err = "short read on GGUF tensor " + gt.name; return false; }
 
             // Fused gate_up layout in llama.cpp: rows [0..rows-1] = gate (proj==1), [rows..2*rows-1] = up (proj==0)
             const size_t row_off = (fused && proj == 0) ? (static_cast<size_t>(rows) * cols * eb) : 0u;
@@ -598,7 +805,7 @@ struct Bf16Source {
             for (int e = 0; e < num_experts; ++e) {
                 const uint8_t* src = raw.data() + static_cast<size_t>(e) * exp_raw_bytes + row_off;
                 float* dst = out_f32.data() + static_cast<size_t>(e) * exp_elems;
-                decode_row_to_f32(dst, src, static_cast<int>(exp_elems), fdt);
+                decode_row_to_f32(dst, src, exp_elems, fdt);
             }
             return true;
         }
@@ -638,10 +845,9 @@ struct Bf16Source {
                     if (t.abs_end - t.abs_begin != need) { err = "byte size mismatch for " + name; return false; }
                     std::vector<uint8_t> raw(static_cast<size_t>(need));
                     std::ifstream ifs(t.file_path, std::ios::binary);
-                    if (!ifs) { err = "cannot open " + t.file_path; return false; }
+                    if (!ifs) { err = "cannot open " + t.file_path.string(); return false; }
                     ifs.seekg(static_cast<std::streamoff>(t.abs_begin), std::ios::beg);
-                    ifs.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(need));
-                    if (!ifs) { err = "short read on " + name; return false; }
+                    if (!ifs || !read_exact(ifs, raw.data(), need)) { err = "short read on " + name; return false; }
 
                     const size_t exp_raw = static_cast<size_t>(want_r) * cols * eb;
                     const int r_base = (fused && proj == 0) ? rows : 0;  // gate first, up second
@@ -650,10 +856,10 @@ struct Bf16Source {
                         const uint8_t* src = raw.data() + static_cast<size_t>(e) * exp_raw;
                         float* dst = out_f32.data() + static_cast<size_t>(e) * exp_elems;
                         if (!transposed) {
-                            decode_row_to_f32(dst, src + static_cast<size_t>(r_base) * cols * eb, static_cast<int>(exp_elems), t.dtype);
+                            decode_row_to_f32(dst, src + static_cast<size_t>(r_base) * cols * eb, exp_elems, t.dtype);
                         } else {
                             std::vector<float> tmp(static_cast<size_t>(cols) * want_r);
-                            decode_row_to_f32(tmp.data(), src, static_cast<int>(cols * want_r), t.dtype);
+                            decode_row_to_f32(tmp.data(), src, static_cast<size_t>(cols) * want_r, t.dtype);
                             for (int r = 0; r < rows; ++r)
                                 for (int c = 0; c < cols; ++c)
                                     dst[static_cast<size_t>(r) * cols + c] = tmp[static_cast<size_t>(c) * want_r + (r_base + r)];
@@ -665,7 +871,7 @@ struct Bf16Source {
             // Case B: separate per-expert 2D tensors `<pref><E>.<psuf>.weight` [rows, cols]
             for (const auto& pref : prefixes) {
                 if (st.find(pref + "0." + psuf + ".weight") == st.end()) continue;
-                std::map<std::string, std::vector<int>> by_file;
+                std::map<fs::path, std::vector<int>> by_file;
                 for (int e = 0; e < num_experts; ++e) {
                     const std::string nm = pref + std::to_string(e) + "." + psuf + ".weight";
                     auto it = st.find(nm);
@@ -678,7 +884,7 @@ struct Bf16Source {
                 }
                 for (const auto& [fp, eids] : by_file) {
                     std::ifstream ifs(fp, std::ios::binary);
-                    if (!ifs) { err = "cannot open " + fp; return false; }
+                    if (!ifs) { err = "cannot open " + fp.string(); return false; }
                     std::vector<uint8_t> raw;
                     for (int e : eids) {
                         const StTensor& t = st.at(pref + std::to_string(e) + "." + psuf + ".weight");
@@ -689,10 +895,12 @@ struct Bf16Source {
                         }
                         raw.resize(nbytes);
                         ifs.seekg(static_cast<std::streamoff>(t.abs_begin), std::ios::beg);
-                        ifs.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(nbytes));
-                        if (!ifs) { err = "short read on expert " + std::to_string(e) + " in " + fp; return false; }
+                        if (!ifs || !read_exact(ifs, raw.data(), nbytes)) {
+                            err = "short read on expert " + std::to_string(e) + " in " + fp.string();
+                            return false;
+                        }
                         decode_row_to_f32(out_f32.data() + static_cast<size_t>(e) * exp_elems, raw.data(),
-                                          static_cast<int>(exp_elems), t.dtype);
+                                          exp_elems, t.dtype);
                     }
                 }
                 return true;
@@ -730,8 +938,9 @@ int select_quant_kind(const std::string& profile, int lid, int proj, int num_lay
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string in_path, out_path, profile, imatrix_path, bf16_st_path;
-    std::vector<std::string> bf16_gguf_paths;
+    fs::path in_path, out_path, imatrix_path, bf16_st_path;
+    std::string profile;
+    std::vector<fs::path> bf16_gguf_paths;
     int num_layers = 40, num_experts = 256, D = 2048, inter = 512;
     try {
         for (int i = 1; i < argc; ++i) {
@@ -744,7 +953,7 @@ int main(int argc, char** argv) {
             else if (a == "--out") out_path = next();
             else if (a == "--profile") profile = next();
             else if (a == "--imatrix") imatrix_path = next();
-            else if (a == "--bf16-gguf") bf16_gguf_paths.push_back(next());
+            else if (a == "--bf16-gguf") bf16_gguf_paths.emplace_back(next());
             else if (a == "--bf16-safetensors") bf16_st_path = next();
             else if (a == "--num-layers") num_layers = std::stoi(next());
             else if (a == "--num-experts") num_experts = std::stoi(next());
@@ -779,8 +988,9 @@ int main(int argc, char** argv) {
         std::error_code ec;
         const fs::path pi = fs::weakly_canonical(in_path, ec);
         const fs::path po = fs::weakly_canonical(out_path, ec);
-        if ((fs::exists(out_path, ec) && fs::equivalent(in_path, out_path, ec)) || (!pi.empty() && pi == po)) {
-            std::cerr << "[ERROR] --in and --out refer to the same file (" << in_path << "); refusing to overwrite in place\n";
+        if ((fs::exists(out_path, ec) && !ec && fs::equivalent(in_path, out_path, ec) && !ec) ||
+            (!pi.empty() && pi == po)) {
+            std::cerr << "[ERROR] --in and --out refer to the same file (" << in_path.string() << "); refusing to overwrite in place\n";
             return 2;
         }
     }
@@ -798,7 +1008,7 @@ int main(int argc, char** argv) {
     } else if (!bf16_st_path.empty()) {
         if (!index_safetensors_path(bf16_st_path, bf16_src.st, err)) { std::cerr << "[ERROR] " << err << "\n"; return 1; }
         bf16_src.mode = Bf16Source::Mode::SAFETENSORS;
-        std::cout << "[BF16] Indexed safetensors at " << bf16_st_path << " (" << bf16_src.st.size() << " float tensors)\n";
+        std::cout << "[BF16] Indexed safetensors at " << bf16_st_path.string() << " (" << bf16_src.st.size() << " float tensors)\n";
     }
 
     ImatrixData im;
@@ -807,40 +1017,68 @@ int main(int argc, char** argv) {
             std::cerr << "[ERROR] Failed to load imatrix: " << err << "\n";
             return 1;
         }
-        std::cout << "[IMATRIX] Loaded " << imatrix_path << " (format=" << im.kind
-                  << ", layers=" << im.num_layers
+        std::cout << "[IMATRIX] Loaded " << imatrix_path.string() << " (format=" << im.kind
+                  << ", layers=" << im.loaded_layers << "/" << im.num_layers
                   << ", per_expert[up/gate/down]=" << (im.per_expert_up ? "1" : "0") << "/"
                   << (im.per_expert_gate ? "1" : "0") << "/" << (im.per_expert_down ? "1" : "0") << ")\n";
     }
 
+    std::error_code fs_ec;
+    const uint64_t in_file_size = fs::file_size(in_path, fs_ec);
+    if (fs_ec) { std::cerr << "[ERROR] Cannot stat " << in_path.string() << "\n"; return 1; }
     std::ifstream ifs(in_path, std::ios::binary);
-    if (!ifs) { std::cerr << "[ERROR] Cannot open " << in_path << "\n"; return 1; }
+    if (!ifs) { std::cerr << "[ERROR] Cannot open " << in_path.string() << "\n"; return 1; }
     uint64_t in_hdr_len = 0;
     ifs.read(reinterpret_cast<char*>(&in_hdr_len), 8);
-    if (!ifs || in_hdr_len == 0 || in_hdr_len > (256ull << 20)) {
-        std::cerr << "[ERROR] Corrupt or oversized safetensors header in " << in_path << " (len=" << in_hdr_len << ")\n";
+    if (!ifs || in_hdr_len == 0 || in_hdr_len > (256ull << 20) || 8ull + in_hdr_len > in_file_size) {
+        std::cerr << "[ERROR] Corrupt or oversized safetensors header in " << in_path.string() << " (len=" << in_hdr_len << ")\n";
         return 1;
     }
     std::string hdr_str(static_cast<size_t>(in_hdr_len), '\0');
-    ifs.read(hdr_str.data(), static_cast<std::streamsize>(in_hdr_len));
-    if (!ifs) { std::cerr << "[ERROR] Failed reading header of " << in_path << "\n"; return 1; }
+    if (!read_exact(ifs, hdr_str.data(), in_hdr_len)) {
+        std::cerr << "[ERROR] Failed reading header of " << in_path.string() << "\n";
+        return 1;
+    }
     const uint64_t in_data_base = 8ull + in_hdr_len;
-    nlohmann::json in_hdr = nlohmann::json::parse(hdr_str);
+    nlohmann::json in_hdr;
+    try {
+        in_hdr = nlohmann::json::parse(hdr_str);
+    } catch (const std::exception& e) {
+        std::cerr << "[ERROR] Invalid JSON header in " << in_path.string() << ": " << e.what() << "\n";
+        return 1;
+    }
+    if (!in_hdr.is_object()) {
+        std::cerr << "[ERROR] Input safetensors header is not a JSON object: " << in_path.string() << "\n";
+        return 1;
+    }
 
     std::vector<TensorEntry> entries;
     nlohmann::json metadata = nlohmann::json::object();
     std::regex re_layer(R"(^model\.layer\.(\d+)\.mlp\.(up|gate|down)_exps_proj\.weight$)");
 
     for (auto& [k, v] : in_hdr.items()) {
-        if (k == "__metadata__") { metadata = v; continue; }
+        if (k == "__metadata__") {
+            if (v.is_object()) metadata = v;
+            continue;
+        }
         if (!v.is_object() || !v.contains("data_offsets")) continue;
+        if (!v.contains("shape") || !v["shape"].is_array() ||
+            !v["data_offsets"].is_array() || v["data_offsets"].size() != 2) {
+            std::cerr << "[ERROR] Malformed tensor entry '" << k << "' in " << in_path.string() << "\n";
+            return 1;
+        }
         TensorEntry te;
         te.in_name = te.out_name = k;
         te.dtype = v.value("dtype", "U8");
-        te.shape = v["shape"].get<std::vector<int64_t>>();
-        te.in_begin = v["data_offsets"][0].get<uint64_t>();
-        te.in_end = v["data_offsets"][1].get<uint64_t>();
-        if (te.in_end < te.in_begin) {
+        try {
+            te.shape = v["shape"].get<std::vector<int64_t>>();
+        } catch (const std::exception&) {
+            std::cerr << "[ERROR] Invalid shape for tensor " << k << "\n";
+            return 1;
+        }
+        if (!parse_u64_json(v["data_offsets"][0], te.in_begin) ||
+            !parse_u64_json(v["data_offsets"][1], te.in_end) ||
+            te.in_end < te.in_begin || te.in_end > in_file_size - in_data_base) {
             std::cerr << "[ERROR] Invalid data_offsets for tensor " << k << "\n";
             return 1;
         }
@@ -853,10 +1091,16 @@ int main(int argc, char** argv) {
         if (te.quant_kind > 0) {
             if (bf16_src.mode == Bf16Source::Mode::NONE) {
                 const int rows = (te.proj == 2) ? D : inter, cols = (te.proj == 2) ? inter : D;
+                const std::vector<int64_t> expect_shape = {
+                    static_cast<int64_t>(num_experts) * (rows / 32),
+                    static_cast<int64_t>(cols / 256),
+                    static_cast<int64_t>(q4m::vnni::Q4K_BLK_BYTES)
+                };
                 const uint64_t expect_q4k = (uint64_t)num_experts * (rows / 32) * (cols / 256) * q4m::vnni::Q4K_BLK_BYTES;
-                if (te.dtype != "I8" || (te.in_end - te.in_begin) != expect_q4k) {
+                if (te.dtype != "I8" || te.shape != expect_shape || (te.in_end - te.in_begin) != expect_q4k) {
                     std::cerr << "[ERROR] Unexpected Q4_K input tensor " << k << ": dtype=" << te.dtype
-                              << " bytes=" << (te.in_end - te.in_begin) << " expected=" << expect_q4k << "\n";
+                              << " bytes=" << (te.in_end - te.in_begin) << " expected_bytes=" << expect_q4k
+                              << " expected_shape=[" << expect_shape[0] << "," << expect_shape[1] << "," << expect_shape[2] << "]\n";
                     return 1;
                 }
             }
@@ -891,15 +1135,36 @@ int main(int argc, char** argv) {
         te.out_begin = cur_off; te.out_end = cur_off + out_bytes; cur_off = te.out_end;
         out_hdr[te.out_name] = {{"dtype", te.dtype}, {"shape", te.shape}, {"data_offsets", {te.out_begin, te.out_end}}};
     }
+    if (n_q3 + n_q2 == 0) {
+        std::cerr << "[ERROR] No matching Q4_K expert tensors found in " << in_path.string()
+                  << " (already quantized or wrong model?)\n";
+        return 1;
+    }
+
+    // Write to temporary sibling file and atomically rename on success so failures never leave a corrupt checkpoint.
+    fs::path tmp_path = out_path;
+    tmp_path += ".tmp";
+    struct TmpCleanup {
+        fs::path p;
+        bool active = true;
+        ~TmpCleanup() {
+            if (active) {
+                std::error_code ec;
+                fs::remove(p, ec);
+            }
+        }
+    } tmp_guard{tmp_path, true};
 
     std::string out_hdr_str = out_hdr.dump();
     out_hdr_str.append((64 - ((8 + out_hdr_str.size()) % 64)) % 64, ' ');
     const uint64_t out_hdr_len = out_hdr_str.size();
-    std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
-    if (!ofs) { std::cerr << "[ERROR] Cannot open " << out_path << "\n"; return 1; }
+    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!ofs) { std::cerr << "[ERROR] Cannot open " << tmp_path.string() << "\n"; return 1; }
     ofs.write(reinterpret_cast<const char*>(&out_hdr_len), 8);
-    ofs.write(out_hdr_str.data(), static_cast<std::streamsize>(out_hdr_len));
-    if (!ofs) { std::cerr << "[ERROR] Failed writing header to " << out_path << "\n"; return 1; }
+    if (!ofs || !write_exact(ofs, out_hdr_str.data(), out_hdr_len)) {
+        std::cerr << "[ERROR] Failed writing header to " << tmp_path.string() << "\n";
+        return 1;
+    }
 
     std::cout << "[PLAN] profile=" << profile << " src=" << metadata["moe_quant_source"].get<std::string>()
               << " imatrix=" << im.kind << " copy=" << n_copy << " q3_a32=" << n_q3 << " q2_a32=" << n_q2
@@ -917,10 +1182,8 @@ int main(int argc, char** argv) {
             uint64_t rem = in_bytes;
             while (rem > 0) {
                 const size_t chunk = static_cast<size_t>(std::min<uint64_t>(rem, copy_buf.size()));
-                ifs.read(reinterpret_cast<char*>(copy_buf.data()), static_cast<std::streamsize>(chunk));
-                if (!ifs) { std::cerr << "[ERROR] Read error on " << te.in_name << "\n"; return 1; }
-                ofs.write(reinterpret_cast<const char*>(copy_buf.data()), static_cast<std::streamsize>(chunk));
-                if (!ofs) { std::cerr << "[ERROR] Write error on " << te.out_name << "\n"; return 1; }
+                if (!read_exact(ifs, copy_buf.data(), chunk)) { std::cerr << "[ERROR] Read error on " << te.in_name << "\n"; return 1; }
+                if (!write_exact(ofs, copy_buf.data(), chunk)) { std::cerr << "[ERROR] Write error on " << te.out_name << "\n"; return 1; }
                 rem -= chunk;
             }
             continue;
@@ -929,6 +1192,7 @@ int main(int argc, char** argv) {
         const int rows = (te.proj == 2) ? D : inter, cols = (te.proj == 2) ? inter : D;
         const size_t stride = static_cast<size_t>(rows) * (cols / 256);
         const bool from_bf16 = (bf16_src.mode != Bf16Source::Mode::NONE);
+        size_t sz_per_exp = 0;
         if (from_bf16) {
             if (!bf16_src.load_experts_f32(te.lid, te.proj, num_experts, rows, cols, bf16_f32, err)) {
                 std::cerr << "[ERROR] " << err << "\n";
@@ -938,10 +1202,9 @@ int main(int argc, char** argv) {
             ifs.seekg(static_cast<std::streamoff>(in_data_base + te.in_begin), std::ios::beg);
             if (!ifs) { std::cerr << "[ERROR] Seek error on " << te.in_name << "\n"; return 1; }
             raw_in.resize(static_cast<size_t>(in_bytes));
-            ifs.read(reinterpret_cast<char*>(raw_in.data()), static_cast<std::streamsize>(in_bytes));
-            if (!ifs) { std::cerr << "[ERROR] Read error on " << te.in_name << "\n"; return 1; }
+            if (!read_exact(ifs, raw_in.data(), in_bytes)) { std::cerr << "[ERROR] Read error on " << te.in_name << "\n"; return 1; }
+            sz_per_exp = static_cast<size_t>(in_bytes) / static_cast<size_t>(num_experts);
         }
-        const size_t sz_per_exp = static_cast<size_t>(in_bytes) / static_cast<size_t>(num_experts);
         const size_t f32_per_exp = static_cast<size_t>(rows) * cols;
 
         if (te.quant_kind == 1) {
@@ -960,8 +1223,10 @@ int main(int argc, char** argv) {
                                                          raw_in.data() + static_cast<size_t>(e) * sz_per_exp, rows, cols, imp);
                 }
             }
-            ofs.write(reinterpret_cast<const char*>(out_q3.data()),
-                      static_cast<std::streamsize>(out_q3.size() * sizeof(q4m::vnni::Q3A32SuperBlock)));
+            if (!write_exact(ofs, out_q3.data(), static_cast<uint64_t>(out_q3.size()) * sizeof(q4m::vnni::Q3A32SuperBlock))) {
+                std::cerr << "[ERROR] Write error on " << te.out_name << "\n";
+                return 1;
+            }
         } else {
             std::vector<q4m::vnni::Q2A32SuperBlock> out_q2(static_cast<size_t>(num_experts) * stride);
             #pragma omp parallel for schedule(static)
@@ -978,18 +1243,26 @@ int main(int argc, char** argv) {
                                                          raw_in.data() + static_cast<size_t>(e) * sz_per_exp, rows, cols, imp);
                 }
             }
-            ofs.write(reinterpret_cast<const char*>(out_q2.data()),
-                      static_cast<std::streamsize>(out_q2.size() * sizeof(q4m::vnni::Q2A32SuperBlock)));
+            if (!write_exact(ofs, out_q2.data(), static_cast<uint64_t>(out_q2.size()) * sizeof(q4m::vnni::Q2A32SuperBlock))) {
+                std::cerr << "[ERROR] Write error on " << te.out_name << "\n";
+                return 1;
+            }
         }
-        if (!ofs) { std::cerr << "[ERROR] Write error on " << te.out_name << "\n"; return 1; }
         if (++done % 15 == 0 || done == total) {
             std::cout << "  [" << done << "/" << total << "] " << te.out_name << " ("
                       << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() << "s)\n" << std::flush;
         }
     }
     ofs.flush();
-    if (!ofs) { std::cerr << "[ERROR] Flush error on " << out_path << "\n"; return 1; }
-    std::cout << "[DONE] Wrote " << out_path << " in "
+    ofs.close();
+    if (!ofs) { std::cerr << "[ERROR] Flush/close error on " << tmp_path.string() << "\n"; return 1; }
+    fs::rename(tmp_path, out_path, fs_ec);
+    if (fs_ec) {
+        std::cerr << "[ERROR] Failed renaming " << tmp_path.string() << " to " << out_path.string() << ": " << fs_ec.message() << "\n";
+        return 1;
+    }
+    tmp_guard.active = false;
+    std::cout << "[DONE] Wrote " << out_path.string() << " in "
               << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() << "s\n";
     return 0;
 }

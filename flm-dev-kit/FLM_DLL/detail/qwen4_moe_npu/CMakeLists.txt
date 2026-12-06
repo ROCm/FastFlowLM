@@ -117,7 +117,7 @@ target_compile_definitions(qwen4_moe_npu PUBLIC
 # Enhanced compiler options for AVX-512 (+ AVX-512 VNNI for Host-MoE)
 target_compile_options(qwen4_moe_npu PUBLIC
     $<$<BOOL:${MSVC}>:/arch:AVX512 /O2 /fp:fast>
-    $<$<AND:$<BOOL:${MSVC}>,$<CXX_COMPILER_ID:Clang>>:-mavx512vnni>
+    $<$<AND:$<BOOL:${MSVC}>,$<CXX_COMPILER_ID:Clang>>:/clang:-mavx512vnni>
     $<$<NOT:$<BOOL:${MSVC}>>:-mavx512f -mavx512vl -mavx512bw -mavx512dq -mavx512vnni -mfma -O3>
 )
 

@@ -115,18 +115,47 @@ inline int host_moe_threads() {
 // ============================================================================
 // Quantized activation vector (per-64 int8 + split-32 sums for Q3_A32_256 & Q2_A32_256)
 // ============================================================================
-struct QuantXGroup64I8 {
-    static constexpr int MAX_GROUPS = 64;  // supports dim <= 4096
+template <int MAX_G>
+struct QuantXGroup64I8T {
+    static constexpr int MAX_GROUPS = MAX_G;
     alignas(64) int8_t q[MAX_GROUPS * 64];
-    alignas(64) float sc[MAX_GROUPS];
-    alignas(64) float sum_f[MAX_GROUPS];
-    alignas(64) float sum_f0[MAX_GROUPS];  // elements [0..31]
-    alignas(64) float sum_f1[MAX_GROUPS];  // elements [32..63]
+    float sc[MAX_GROUPS];
+    float sum_f0[MAX_GROUPS];  // elements [0..31]
+    float sum_f1[MAX_GROUPS];  // elements [32..63]
 
     inline void quantize(const float* x, int dim) {
         const int n_grps = dim / 64;
         for (int g = 0; g < n_grps; ++g) {
             const float* xg = x + g * 64;
+#if defined(__AVX512F__)
+            const __m512 v0 = _mm512_loadu_ps(xg);
+            const __m512 v1 = _mm512_loadu_ps(xg + 16);
+            const __m512 v2 = _mm512_loadu_ps(xg + 32);
+            const __m512 v3 = _mm512_loadu_ps(xg + 48);
+            const __m512 a01 = _mm512_max_ps(_mm512_abs_ps(v0), _mm512_abs_ps(v1));
+            const __m512 a23 = _mm512_max_ps(_mm512_abs_ps(v2), _mm512_abs_ps(v3));
+            const float amax = _mm512_reduce_max_ps(_mm512_max_ps(a01, a23));
+            const float sf0 = _mm512_reduce_add_ps(_mm512_add_ps(v0, v1));
+            const float sf1 = _mm512_reduce_add_ps(_mm512_add_ps(v2, v3));
+            sum_f0[g] = sf0;
+            sum_f1[g] = sf1;
+            const float s = (amax > 1e-12f) ? (amax / 127.0f) : 0.0f;
+            const float inv = (s > 0.0f) ? (1.0f / s) : 0.0f;
+            sc[g] = s;
+            const __m512 v_inv = _mm512_set1_ps(inv);
+            const __m512 v_lo = _mm512_set1_ps(-127.0f);
+            const __m512 v_hi = _mm512_set1_ps(127.0f);
+            auto pack16 = [&](const __m512& v, int8_t* dst16) {
+                const __m512 r = _mm512_min_ps(v_hi, _mm512_max_ps(v_lo,
+                    _mm512_roundscale_ps(_mm512_mul_ps(v, v_inv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst16), _mm512_cvtsepi32_epi8(_mm512_cvtps_epi32(r)));
+            };
+            int8_t* dst = q + g * 64;
+            pack16(v0, dst);
+            pack16(v1, dst + 16);
+            pack16(v2, dst + 32);
+            pack16(v3, dst + 48);
+#else
             float amax = 0.0f;
             float sf0 = 0.0f, sf1 = 0.0f;
             for (int i = 0; i < 32; ++i) {
@@ -143,7 +172,6 @@ struct QuantXGroup64I8 {
             }
             sum_f0[g] = sf0;
             sum_f1[g] = sf1;
-            sum_f[g] = sf0 + sf1;
             const float s = (amax > 1e-12f) ? (amax / 127.0f) : 0.0f;
             const float inv = (s > 0.0f) ? (1.0f / s) : 0.0f;
             sc[g] = s;
@@ -152,9 +180,13 @@ struct QuantXGroup64I8 {
                 int qi = static_cast<int>(std::lrintf(xg[i] * inv));
                 dst[i] = static_cast<int8_t>(std::max(-127, std::min(127, qi)));
             }
+#endif
         }
     }
 };
+
+using QuantXGroup64I8 = QuantXGroup64I8T<64>;              // supports dim <= 4096 (hidden state)
+using QuantXInterI8 = QuantXGroup64I8T<MAX_INTER / 64>;    // supports inter <= 512 (640 B intermediate)
 
 // ============================================================================
 // Asymmetric 3-bit Group-32 Super-Block (`Q3_A32_256`, 116 B / 256 w = 3.625 bpw)
@@ -214,7 +246,7 @@ inline void quantize_row_q3_a32(Q3A32SuperBlock* dst, const float* row, int cols
                         dq2 += wi * dq * dq;
                         dqg += wi * dq * (g[i] - mg);
                     }
-                    if (dq2 > 1e-6f && dqg > 0.0f) {
+                    if (dq2 > 1e-6f && dqg > 1e-12f * dq2) {
                         s = dqg / dq2;
                         a = mg - s * mq;
                     } else {
@@ -339,7 +371,7 @@ inline void quantize_row_q2_a32(Q2A32SuperBlock* dst, const float* row, int cols
                     const __m512 dq1 = _mm512_sub_ps(q1, v_mq);
                     const float dq2 = _mm512_reduce_add_ps(_mm512_fmadd_ps(_mm512_mul_ps(wt0, dq0), dq0, _mm512_mul_ps(_mm512_mul_ps(wt1, dq1), dq1)));
                     const float dqg = _mm512_reduce_add_ps(_mm512_fmadd_ps(dq0, wd0, _mm512_mul_ps(dq1, wd1)));
-                    if (dq2 > 1e-6f && dqg > 0.0f) {
+                    if (dq2 > 1e-6f && dqg > 1e-12f * dq2) {
                         s = dqg / dq2;
                         a = mg - s * mq;
                     } else {
@@ -384,7 +416,7 @@ inline void quantize_row_q2_a32(Q2A32SuperBlock* dst, const float* row, int cols
                         dq2 += wi * dq * dq;
                         dqg += wi * dq * (g[i] - mg);
                     }
-                    if (dq2 > 1e-6f && dqg > 0.0f) {
+                    if (dq2 > 1e-6f && dqg > 1e-12f * dq2) {
                         s = dqg / dq2;
                         a = mg - s * mq;
                     } else {
@@ -515,8 +547,8 @@ inline void convert_flm_q4k_to_q2_a32(Q2A32SuperBlock* dst, const uint8_t* src, 
 // ============================================================================
 // AVX-512BW + VNNI Row Evaluators (`Q3_A32_256` & `Q2_A32_256`)
 // ============================================================================
-template <int M_TOK>
-inline void eval_q3_a32_row_vnni(float* out_m, const Q3A32SuperBlock* w_row, const QuantXGroup64I8* const xq[M_TOK], int cols) {
+template <int M_TOK, typename QuantX>
+inline void eval_q3_a32_row_vnni(float* out_m, const Q3A32SuperBlock* w_row, const QuantX* const xq[M_TOK], int cols) {
     const int n_sb = cols / 256;
 #if Q4M_VNNI_AVX512
     const __m128i mask3 = _mm_set1_epi8(0x03);
@@ -545,7 +577,7 @@ inline void eval_q3_a32_row_vnni(float* out_m, const Q3A32SuperBlock* w_row, con
             const float a0 = sup_a * static_cast<float>(sb.mn[2 * c]);
             const float a1 = sup_a * static_cast<float>(sb.mn[2 * c + 1]);
             for (int m = 0; m < M_TOK; ++m) {
-                const __m512i x_i8 = _mm512_load_si512(reinterpret_cast<const __m512i*>(xq[m]->q + g * 64));
+                const __m512i x_i8 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xq[m]->q + g * 64));
                 const __m512i d16 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w_u8, x_i8);
                 const float xsc = xq[m]->sc[g];
                 const __m512 vsc = _mm512_mask_mov_ps(_mm512_set1_ps(s0 * xsc), hi_half_mask, _mm512_set1_ps(s1 * xsc));
@@ -589,8 +621,84 @@ inline void eval_q3_a32_row_vnni(float* out_m, const Q3A32SuperBlock* w_row, con
 #endif
 }
 
-template <int M_TOK>
-inline void eval_q2_a32_row_vnni(float* out_m, const Q2A32SuperBlock* w_row, const QuantXGroup64I8* const xq[M_TOK], int cols) {
+/// Evaluate two Q3_A32_256 rows (e.g. up & gate) in one pass over xq[0..M_TOK-1], halving activation loads.
+template <int M_TOK, typename QuantX>
+inline void eval_q3_a32_dual_row_vnni(
+    float* out0_m, float* out1_m,
+    const Q3A32SuperBlock* w0_row, const Q3A32SuperBlock* w1_row,
+    const QuantX* const xq[M_TOK], int cols
+) {
+#if Q4M_VNNI_AVX512
+    const int n_sb = cols / 256;
+    const __m128i mask3 = _mm_set1_epi8(0x03);
+    const __m512i v_four = _mm512_set1_epi8(4);
+    const __mmask16 hi_half_mask = static_cast<__mmask16>(0xFF00);
+    __m512 acc0[M_TOK], acc1[M_TOK];
+    float min0[M_TOK], min1[M_TOK];
+    for (int m = 0; m < M_TOK; ++m) {
+        acc0[m] = _mm512_setzero_ps();
+        acc1[m] = _mm512_setzero_ps();
+        min0[m] = 0.0f;
+        min1[m] = 0.0f;
+    }
+    for (int b = 0; b < n_sb; ++b) {
+        const Q3A32SuperBlock& sb0 = w0_row[b];
+        const Q3A32SuperBlock& sb1 = w1_row[b];
+        const float sup_s0 = bf16_to_f32(sb0.super_s_bf16);
+        const float sup_a0 = bf16_to_f32(sb0.super_a_bf16);
+        const float sup_s1 = bf16_to_f32(sb1.super_s_bf16);
+        const float sup_a1 = bf16_to_f32(sb1.super_a_bf16);
+        for (int c = 0; c < 4; ++c) {
+            const int g = b * 4 + c;
+            auto unpack_q3 = [&](const Q3A32SuperBlock& sb) -> __m512i {
+                const __m128i v16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sb.qs + c * 16));
+                const __m128i c0 = _mm_and_si128(v16, mask3);
+                const __m128i c1 = _mm_and_si128(_mm_srli_epi16(v16, 2), mask3);
+                const __m128i c2 = _mm_and_si128(_mm_srli_epi16(v16, 4), mask3);
+                const __m128i c3 = _mm_and_si128(_mm_srli_epi16(v16, 6), mask3);
+                const __m256i lo32 = _mm256_inserti128_si256(_mm256_castsi128_si256(c0), c1, 1);
+                const __m256i hi32 = _mm256_inserti128_si256(_mm256_castsi128_si256(c2), c3, 1);
+                __m512i w_u8 = _mm512_inserti64x4(_mm512_castsi256_si512(lo32), hi32, 1);
+                return _mm512_mask_add_epi8(w_u8, static_cast<__mmask64>(sb.q_hi[c]), w_u8, v_four);
+            };
+            const __m512i w0_u8 = unpack_q3(sb0);
+            const __m512i w1_u8 = unpack_q3(sb1);
+            const float s0_0 = sup_s0 * static_cast<float>(sb0.sc[2 * c]);
+            const float s0_1 = sup_s0 * static_cast<float>(sb0.sc[2 * c + 1]);
+            const float a0_0 = sup_a0 * static_cast<float>(sb0.mn[2 * c]);
+            const float a0_1 = sup_a0 * static_cast<float>(sb0.mn[2 * c + 1]);
+            const float s1_0 = sup_s1 * static_cast<float>(sb1.sc[2 * c]);
+            const float s1_1 = sup_s1 * static_cast<float>(sb1.sc[2 * c + 1]);
+            const float a1_0 = sup_a1 * static_cast<float>(sb1.mn[2 * c]);
+            const float a1_1 = sup_a1 * static_cast<float>(sb1.mn[2 * c + 1]);
+            for (int m = 0; m < M_TOK; ++m) {
+                const __m512i x_i8 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xq[m]->q + g * 64));
+                const float xsc = xq[m]->sc[g];
+                const float sf0 = xq[m]->sum_f0[g];
+                const float sf1 = xq[m]->sum_f1[g];
+                const __m512i d0 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w0_u8, x_i8);
+                const __m512i d1 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w1_u8, x_i8);
+                const __m512 vsc0 = _mm512_mask_mov_ps(_mm512_set1_ps(s0_0 * xsc), hi_half_mask, _mm512_set1_ps(s0_1 * xsc));
+                const __m512 vsc1 = _mm512_mask_mov_ps(_mm512_set1_ps(s1_0 * xsc), hi_half_mask, _mm512_set1_ps(s1_1 * xsc));
+                acc0[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d0), vsc0, acc0[m]);
+                acc1[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d1), vsc1, acc1[m]);
+                min0[m] += a0_0 * sf0 + a0_1 * sf1;
+                min1[m] += a1_0 * sf0 + a1_1 * sf1;
+            }
+        }
+    }
+    for (int m = 0; m < M_TOK; ++m) {
+        out0_m[m] = _mm512_reduce_add_ps(acc0[m]) + min0[m];
+        out1_m[m] = _mm512_reduce_add_ps(acc1[m]) + min1[m];
+    }
+#else
+    eval_q3_a32_row_vnni<M_TOK>(out0_m, w0_row, xq, cols);
+    eval_q3_a32_row_vnni<M_TOK>(out1_m, w1_row, xq, cols);
+#endif
+}
+
+template <int M_TOK, typename QuantX>
+inline void eval_q2_a32_row_vnni(float* out_m, const Q2A32SuperBlock* w_row, const QuantX* const xq[M_TOK], int cols) {
     const int n_sb = cols / 256;
 #if Q4M_VNNI_AVX512
     const __m128i mask3 = _mm_set1_epi8(0x03);
@@ -617,7 +725,7 @@ inline void eval_q2_a32_row_vnni(float* out_m, const Q2A32SuperBlock* w_row, con
             const float a0 = sup_a * static_cast<float>(sb.mn[2 * c]);
             const float a1 = sup_a * static_cast<float>(sb.mn[2 * c + 1]);
             for (int m = 0; m < M_TOK; ++m) {
-                const __m512i x_i8 = _mm512_load_si512(reinterpret_cast<const __m512i*>(xq[m]->q + g * 64));
+                const __m512i x_i8 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xq[m]->q + g * 64));
                 const __m512i d16 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w_u8, x_i8);
                 const float xsc = xq[m]->sc[g];
                 const __m512 vsc = _mm512_mask_mov_ps(_mm512_set1_ps(s0 * xsc), hi_half_mask, _mm512_set1_ps(s1 * xsc));
@@ -660,6 +768,80 @@ inline void eval_q2_a32_row_vnni(float* out_m, const Q2A32SuperBlock* w_row, con
 #endif
 }
 
+/// Evaluate two Q2_A32_256 rows (e.g. up & gate) in one pass over xq[0..M_TOK-1], halving activation loads.
+template <int M_TOK, typename QuantX>
+inline void eval_q2_a32_dual_row_vnni(
+    float* out0_m, float* out1_m,
+    const Q2A32SuperBlock* w0_row, const Q2A32SuperBlock* w1_row,
+    const QuantX* const xq[M_TOK], int cols
+) {
+#if Q4M_VNNI_AVX512
+    const int n_sb = cols / 256;
+    const __m128i mask3 = _mm_set1_epi8(0x03);
+    const __mmask16 hi_half_mask = static_cast<__mmask16>(0xFF00);
+    __m512 acc0[M_TOK], acc1[M_TOK];
+    float min0[M_TOK], min1[M_TOK];
+    for (int m = 0; m < M_TOK; ++m) {
+        acc0[m] = _mm512_setzero_ps();
+        acc1[m] = _mm512_setzero_ps();
+        min0[m] = 0.0f;
+        min1[m] = 0.0f;
+    }
+    for (int b = 0; b < n_sb; ++b) {
+        const Q2A32SuperBlock& sb0 = w0_row[b];
+        const Q2A32SuperBlock& sb1 = w1_row[b];
+        const float sup_s0 = bf16_to_f32(sb0.super_s_bf16);
+        const float sup_a0 = bf16_to_f32(sb0.super_a_bf16);
+        const float sup_s1 = bf16_to_f32(sb1.super_s_bf16);
+        const float sup_a1 = bf16_to_f32(sb1.super_a_bf16);
+        for (int c = 0; c < 4; ++c) {
+            const int g = b * 4 + c;
+            auto unpack_q2 = [&](const Q2A32SuperBlock& sb) -> __m512i {
+                const __m128i v16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sb.qs + c * 16));
+                const __m128i c0 = _mm_and_si128(v16, mask3);
+                const __m128i c1 = _mm_and_si128(_mm_srli_epi16(v16, 2), mask3);
+                const __m128i c2 = _mm_and_si128(_mm_srli_epi16(v16, 4), mask3);
+                const __m128i c3 = _mm_and_si128(_mm_srli_epi16(v16, 6), mask3);
+                const __m256i lo32 = _mm256_inserti128_si256(_mm256_castsi128_si256(c0), c1, 1);
+                const __m256i hi32 = _mm256_inserti128_si256(_mm256_castsi128_si256(c2), c3, 1);
+                return _mm512_inserti64x4(_mm512_castsi256_si512(lo32), hi32, 1);
+            };
+            const __m512i w0_u8 = unpack_q2(sb0);
+            const __m512i w1_u8 = unpack_q2(sb1);
+            const float s0_0 = sup_s0 * static_cast<float>(sb0.sc[2 * c]);
+            const float s0_1 = sup_s0 * static_cast<float>(sb0.sc[2 * c + 1]);
+            const float a0_0 = sup_a0 * static_cast<float>(sb0.mn[2 * c]);
+            const float a0_1 = sup_a0 * static_cast<float>(sb0.mn[2 * c + 1]);
+            const float s1_0 = sup_s1 * static_cast<float>(sb1.sc[2 * c]);
+            const float s1_1 = sup_s1 * static_cast<float>(sb1.sc[2 * c + 1]);
+            const float a1_0 = sup_a1 * static_cast<float>(sb1.mn[2 * c]);
+            const float a1_1 = sup_a1 * static_cast<float>(sb1.mn[2 * c + 1]);
+            for (int m = 0; m < M_TOK; ++m) {
+                const __m512i x_i8 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xq[m]->q + g * 64));
+                const float xsc = xq[m]->sc[g];
+                const float sf0 = xq[m]->sum_f0[g];
+                const float sf1 = xq[m]->sum_f1[g];
+                const __m512i d0 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w0_u8, x_i8);
+                const __m512i d1 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w1_u8, x_i8);
+                const __m512 vsc0 = _mm512_mask_mov_ps(_mm512_set1_ps(s0_0 * xsc), hi_half_mask, _mm512_set1_ps(s0_1 * xsc));
+                const __m512 vsc1 = _mm512_mask_mov_ps(_mm512_set1_ps(s1_0 * xsc), hi_half_mask, _mm512_set1_ps(s1_1 * xsc));
+                acc0[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d0), vsc0, acc0[m]);
+                acc1[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d1), vsc1, acc1[m]);
+                min0[m] += a0_0 * sf0 + a0_1 * sf1;
+                min1[m] += a1_0 * sf0 + a1_1 * sf1;
+            }
+        }
+    }
+    for (int m = 0; m < M_TOK; ++m) {
+        out0_m[m] = _mm512_reduce_add_ps(acc0[m]) + min0[m];
+        out1_m[m] = _mm512_reduce_add_ps(acc1[m]) + min1[m];
+    }
+#else
+    eval_q2_a32_row_vnni<M_TOK>(out0_m, w0_row, xq, cols);
+    eval_q2_a32_row_vnni<M_TOK>(out1_m, w1_row, xq, cols);
+#endif
+}
+
 // ============================================================================
 // Unified Layer Host-MoE Container (zero-copy mmap view into model.q4nx)
 // ============================================================================
@@ -694,7 +876,8 @@ inline void validate_host_moe_dims(const LayerHostMoe& exps, int D, int inter) {
                                     " (max " + std::to_string(MAX_INTER) + ")");
 }
 
-inline void eval_q3_row_dispatch(float* out_m, const Q3A32SuperBlock* w_row, const QuantXGroup64I8* const* xq_ptrs, int m, int cols) {
+template <typename QuantX>
+inline void eval_q3_row_dispatch(float* out_m, const Q3A32SuperBlock* w_row, const QuantX* const* xq_ptrs, int m, int cols) {
     switch (m) {
         case 1: eval_q3_a32_row_vnni<1>(out_m, w_row, xq_ptrs, cols); break;
         case 2: eval_q3_a32_row_vnni<2>(out_m, w_row, xq_ptrs, cols); break;
@@ -708,7 +891,27 @@ inline void eval_q3_row_dispatch(float* out_m, const Q3A32SuperBlock* w_row, con
     }
 }
 
-inline void eval_q2_row_dispatch(float* out_m, const Q2A32SuperBlock* w_row, const QuantXGroup64I8* const* xq_ptrs, int m, int cols) {
+template <typename QuantX>
+inline void eval_q3_dual_row_dispatch(
+    float* out0_m, float* out1_m,
+    const Q3A32SuperBlock* w0_row, const Q3A32SuperBlock* w1_row,
+    const QuantX* const* xq_ptrs, int m, int cols
+) {
+    switch (m) {
+        case 1: eval_q3_a32_dual_row_vnni<1>(out0_m, out1_m, w0_row, w1_row, xq_ptrs, cols); break;
+        case 2: eval_q3_a32_dual_row_vnni<2>(out0_m, out1_m, w0_row, w1_row, xq_ptrs, cols); break;
+        case 3: eval_q3_a32_dual_row_vnni<3>(out0_m, out1_m, w0_row, w1_row, xq_ptrs, cols); break;
+        case 4: eval_q3_a32_dual_row_vnni<4>(out0_m, out1_m, w0_row, w1_row, xq_ptrs, cols); break;
+        case 5: eval_q3_a32_dual_row_vnni<5>(out0_m, out1_m, w0_row, w1_row, xq_ptrs, cols); break;
+        case 6: eval_q3_a32_dual_row_vnni<6>(out0_m, out1_m, w0_row, w1_row, xq_ptrs, cols); break;
+        case 7: eval_q3_a32_dual_row_vnni<7>(out0_m, out1_m, w0_row, w1_row, xq_ptrs, cols); break;
+        case 8: eval_q3_a32_dual_row_vnni<8>(out0_m, out1_m, w0_row, w1_row, xq_ptrs, cols); break;
+        default: break;
+    }
+}
+
+template <typename QuantX>
+inline void eval_q2_row_dispatch(float* out_m, const Q2A32SuperBlock* w_row, const QuantX* const* xq_ptrs, int m, int cols) {
     switch (m) {
         case 1: eval_q2_a32_row_vnni<1>(out_m, w_row, xq_ptrs, cols); break;
         case 2: eval_q2_a32_row_vnni<2>(out_m, w_row, xq_ptrs, cols); break;
@@ -722,15 +925,35 @@ inline void eval_q2_row_dispatch(float* out_m, const Q2A32SuperBlock* w_row, con
     }
 }
 
-// Caller must validate dimensions via validate_host_moe_dims() outside any OpenMP region.
+template <typename QuantX>
+inline void eval_q2_dual_row_dispatch(
+    float* out0_m, float* out1_m,
+    const Q2A32SuperBlock* w0_row, const Q2A32SuperBlock* w1_row,
+    const QuantX* const* xq_ptrs, int m, int cols
+) {
+    switch (m) {
+        case 1: eval_q2_a32_dual_row_vnni<1>(out0_m, out1_m, w0_row, w1_row, xq_ptrs, cols); break;
+        case 2: eval_q2_a32_dual_row_vnni<2>(out0_m, out1_m, w0_row, w1_row, xq_ptrs, cols); break;
+        case 3: eval_q2_a32_dual_row_vnni<3>(out0_m, out1_m, w0_row, w1_row, xq_ptrs, cols); break;
+        case 4: eval_q2_a32_dual_row_vnni<4>(out0_m, out1_m, w0_row, w1_row, xq_ptrs, cols); break;
+        case 5: eval_q2_a32_dual_row_vnni<5>(out0_m, out1_m, w0_row, w1_row, xq_ptrs, cols); break;
+        case 6: eval_q2_a32_dual_row_vnni<6>(out0_m, out1_m, w0_row, w1_row, xq_ptrs, cols); break;
+        case 7: eval_q2_a32_dual_row_vnni<7>(out0_m, out1_m, w0_row, w1_row, xq_ptrs, cols); break;
+        case 8: eval_q2_a32_dual_row_vnni<8>(out0_m, out1_m, w0_row, w1_row, xq_ptrs, cols); break;
+        default: break;
+    }
+}
+
+// Caller must validate CPU support + dimensions once at load time via require_host_moe_cpu_support()
+// and validate_host_moe_dims(). Writes unweighted expert outputs directly into disjoint per-(token, k)
+// slots in `slot_out` (zero memset, race-free when splitting hot experts across threads).
 template <int M_TOK>
-inline void eval_host_expert_m(
+inline void eval_host_expert_slots_m(
     const LayerHostMoe& exps,
     int eid,
     const QuantXGroup64I8* const xq_ptrs[M_TOK],
-    const float* rws,
-    const int* tok_ids,
-    float* out_acc_thread,
+    const int* slot_ids,
+    float* slot_out,
     int D,
     int inter
 ) {
@@ -741,8 +964,8 @@ inline void eval_host_expert_m(
         const Q2A32SuperBlock* g_base = exps.gate_q2 + static_cast<size_t>(eid) * exps.up_stride_per_exp;
         for (int r = 0; r < inter; ++r) {
             float u_m[M_TOK], g_m[M_TOK];
-            eval_q2_a32_row_vnni<M_TOK>(u_m, u_base + static_cast<size_t>(r) * d_sbs, xq_ptrs, D);
-            eval_q2_a32_row_vnni<M_TOK>(g_m, g_base + static_cast<size_t>(r) * d_sbs, xq_ptrs, D);
+            eval_q2_a32_dual_row_vnni<M_TOK>(u_m, g_m, u_base + static_cast<size_t>(r) * d_sbs,
+                                             g_base + static_cast<size_t>(r) * d_sbs, xq_ptrs, D);
             for (int m = 0; m < M_TOK; ++m) h_f32[m][r] = u_m[m] * silu_f32(g_m[m]);
         }
     } else {
@@ -751,13 +974,13 @@ inline void eval_host_expert_m(
         const Q3A32SuperBlock* g_base = exps.gate_q3 + static_cast<size_t>(eid) * exps.up_stride_per_exp;
         for (int r = 0; r < inter; ++r) {
             float u_m[M_TOK], g_m[M_TOK];
-            eval_q3_a32_row_vnni<M_TOK>(u_m, u_base + static_cast<size_t>(r) * d_sbs, xq_ptrs, D);
-            eval_q3_a32_row_vnni<M_TOK>(g_m, g_base + static_cast<size_t>(r) * d_sbs, xq_ptrs, D);
+            eval_q3_a32_dual_row_vnni<M_TOK>(u_m, g_m, u_base + static_cast<size_t>(r) * d_sbs,
+                                             g_base + static_cast<size_t>(r) * d_sbs, xq_ptrs, D);
             for (int m = 0; m < M_TOK; ++m) h_f32[m][r] = u_m[m] * silu_f32(g_m[m]);
         }
     }
-    QuantXGroup64I8 hq[M_TOK];
-    const QuantXGroup64I8* hq_ptrs[M_TOK];
+    alignas(64) QuantXInterI8 hq[M_TOK];
+    const QuantXInterI8* hq_ptrs[M_TOK];
     for (int m = 0; m < M_TOK; ++m) {
         hq[m].quantize(h_f32[m], inter);
         hq_ptrs[m] = &hq[m];
@@ -768,7 +991,7 @@ inline void eval_host_expert_m(
         for (int r = 0; r < D; ++r) {
             float d_m[M_TOK];
             eval_q2_a32_row_vnni<M_TOK>(d_m, d_base + static_cast<size_t>(r) * i_sbs, hq_ptrs, inter);
-            for (int m = 0; m < M_TOK; ++m) out_acc_thread[static_cast<size_t>(tok_ids[m]) * D + r] += rws[m] * d_m[m];
+            for (int m = 0; m < M_TOK; ++m) slot_out[static_cast<size_t>(slot_ids[m]) * D + r] = d_m[m];
         }
     } else {
         const int i_sbs = inter / 256;
@@ -776,37 +999,36 @@ inline void eval_host_expert_m(
         for (int r = 0; r < D; ++r) {
             float d_m[M_TOK];
             eval_q3_a32_row_vnni<M_TOK>(d_m, d_base + static_cast<size_t>(r) * i_sbs, hq_ptrs, inter);
-            for (int m = 0; m < M_TOK; ++m) out_acc_thread[static_cast<size_t>(tok_ids[m]) * D + r] += rws[m] * d_m[m];
+            for (int m = 0; m < M_TOK; ++m) slot_out[static_cast<size_t>(slot_ids[m]) * D + r] = d_m[m];
         }
     }
 }
 
 /// Evaluate one expert across up to `EXPERT_TILE` tokens while streaming each weight row ONCE
-/// across all tiles of `MAX_BATCH=8` tokens.
-inline void eval_host_expert_tile(
+/// across all tiles of `MAX_BATCH=8` tokens, writing directly to disjoint `slot_out[slot_ids[i] * D + r]`.
+inline void eval_host_expert_tile_slots(
     const LayerHostMoe& exps,
     int eid,
     const QuantXGroup64I8* const* xq_ptrs,
-    const float* rws,
-    const int* tok_ids,
+    const int* slot_ids,
     int n,
-    float* out_acc_thread,
+    float* slot_out,
     int D,
     int inter,
     float* h_rn,
-    QuantXGroup64I8* hq
+    QuantXInterI8* hq
 ) {
     if (n <= 0) return;
     if (n <= MAX_BATCH) {
         switch (n) {
-            case 1: eval_host_expert_m<1>(exps, eid, xq_ptrs, rws, tok_ids, out_acc_thread, D, inter); return;
-            case 2: eval_host_expert_m<2>(exps, eid, xq_ptrs, rws, tok_ids, out_acc_thread, D, inter); return;
-            case 3: eval_host_expert_m<3>(exps, eid, xq_ptrs, rws, tok_ids, out_acc_thread, D, inter); return;
-            case 4: eval_host_expert_m<4>(exps, eid, xq_ptrs, rws, tok_ids, out_acc_thread, D, inter); return;
-            case 5: eval_host_expert_m<5>(exps, eid, xq_ptrs, rws, tok_ids, out_acc_thread, D, inter); return;
-            case 6: eval_host_expert_m<6>(exps, eid, xq_ptrs, rws, tok_ids, out_acc_thread, D, inter); return;
-            case 7: eval_host_expert_m<7>(exps, eid, xq_ptrs, rws, tok_ids, out_acc_thread, D, inter); return;
-            case 8: eval_host_expert_m<8>(exps, eid, xq_ptrs, rws, tok_ids, out_acc_thread, D, inter); return;
+            case 1: eval_host_expert_slots_m<1>(exps, eid, xq_ptrs, slot_ids, slot_out, D, inter); return;
+            case 2: eval_host_expert_slots_m<2>(exps, eid, xq_ptrs, slot_ids, slot_out, D, inter); return;
+            case 3: eval_host_expert_slots_m<3>(exps, eid, xq_ptrs, slot_ids, slot_out, D, inter); return;
+            case 4: eval_host_expert_slots_m<4>(exps, eid, xq_ptrs, slot_ids, slot_out, D, inter); return;
+            case 5: eval_host_expert_slots_m<5>(exps, eid, xq_ptrs, slot_ids, slot_out, D, inter); return;
+            case 6: eval_host_expert_slots_m<6>(exps, eid, xq_ptrs, slot_ids, slot_out, D, inter); return;
+            case 7: eval_host_expert_slots_m<7>(exps, eid, xq_ptrs, slot_ids, slot_out, D, inter); return;
+            case 8: eval_host_expert_slots_m<8>(exps, eid, xq_ptrs, slot_ids, slot_out, D, inter); return;
             default: return;
         }
     }
@@ -822,8 +1044,7 @@ inline void eval_host_expert_tile(
             for (int off = 0; off < n; off += MAX_BATCH) {
                 const int m = std::min(MAX_BATCH, n - off);
                 float u_m[MAX_BATCH], g_m[MAX_BATCH];
-                eval_q2_row_dispatch(u_m, u_row, xq_ptrs + off, m, D);
-                eval_q2_row_dispatch(g_m, g_row, xq_ptrs + off, m, D);
+                eval_q2_dual_row_dispatch(u_m, g_m, u_row, g_row, xq_ptrs + off, m, D);
                 for (int j = 0; j < m; ++j) hr[off + j] = u_m[j] * silu_f32(g_m[j]);
             }
         }
@@ -838,14 +1059,13 @@ inline void eval_host_expert_tile(
             for (int off = 0; off < n; off += MAX_BATCH) {
                 const int m = std::min(MAX_BATCH, n - off);
                 float u_m[MAX_BATCH], g_m[MAX_BATCH];
-                eval_q3_row_dispatch(u_m, u_row, xq_ptrs + off, m, D);
-                eval_q3_row_dispatch(g_m, g_row, xq_ptrs + off, m, D);
+                eval_q3_dual_row_dispatch(u_m, g_m, u_row, g_row, xq_ptrs + off, m, D);
                 for (int j = 0; j < m; ++j) hr[off + j] = u_m[j] * silu_f32(g_m[j]);
             }
         }
     }
 
-    const QuantXGroup64I8* hq_ptrs[EXPERT_TILE];
+    const QuantXInterI8* hq_ptrs[EXPERT_TILE];
     alignas(64) float h_tok[MAX_INTER];
     for (int i = 0; i < n; ++i) {
         for (int r = 0; r < inter; ++r) h_tok[r] = h_rn[static_cast<size_t>(r) * n + i];
@@ -863,7 +1083,7 @@ inline void eval_host_expert_tile(
                 float d_m[MAX_BATCH];
                 eval_q2_row_dispatch(d_m, d_row, hq_ptrs + off, m, inter);
                 for (int j = 0; j < m; ++j) {
-                    out_acc_thread[static_cast<size_t>(tok_ids[off + j]) * D + r] += rws[off + j] * d_m[j];
+                    slot_out[static_cast<size_t>(slot_ids[off + j]) * D + r] = d_m[j];
                 }
             }
         }
@@ -877,7 +1097,7 @@ inline void eval_host_expert_tile(
                 float d_m[MAX_BATCH];
                 eval_q3_row_dispatch(d_m, d_row, hq_ptrs + off, m, inter);
                 for (int j = 0; j < m; ++j) {
-                    out_acc_thread[static_cast<size_t>(tok_ids[off + j]) * D + r] += rws[off + j] * d_m[j];
+                    slot_out[static_cast<size_t>(slot_ids[off + j]) * D + r] = d_m[j];
                 }
             }
         }
@@ -885,10 +1105,11 @@ inline void eval_host_expert_tile(
 }
 
 /// Evaluate routed experts for a full prefill/batch chunk of `T` tokens.
-/// Groups the entire chunk `[0, T)` by expert ID (heaviest experts first) and streams each active
-/// expert's weights across tiles of up to `EXPERT_TILE` tokens (in `MAX_BATCH=8` VNNI sub-tiles),
-/// avoiding repeated DRAM re-reads of the same expert weights across blocks of 8 tokens.
-/// `out` (`[T, D]`) is overwritten with the routed expert sum.
+/// Groups the entire chunk `[0, T)` by expert ID, splits hot experts into independent tiles
+/// (scheduled heaviest-first across threads), writes unweighted outputs directly into reusable
+/// per-`(token, k)` slots (zero `memset`, zero `tls_acc` scaling with thread count), and
+/// reduces in deterministic `k = 0..top_k-1` order into `out[T, D]`.
+/// Caller must validate CPU support and dimensions once at load time.
 inline void eval_host_moe_batch(
     float* out,
     const float* X,
@@ -901,91 +1122,130 @@ inline void eval_host_moe_batch(
     int num_experts,
     int top_k
 ) {
-    std::memset(out, 0, static_cast<size_t>(T) * D * sizeof(float));
-    if (T <= 0 || !exps.valid()) return;
-    require_host_moe_cpu_support();
-    validate_host_moe_dims(exps, D, inter);
+    if (T <= 0 || top_k <= 0 || !exps.valid()) {
+        if (T > 0) std::memset(out, 0, static_cast<size_t>(T) * D * sizeof(float));
+        return;
+    }
 
     const int n_threads = host_moe_threads();
 
-    // 1. Quantize all T token activations once
-    std::vector<QuantXGroup64I8> xq(static_cast<size_t>(T));
+    // 1. Quantize all T token activations once (reusable scratch avoids per-layer allocs).
+    // Always pass raw `.data()` pointers into OpenMP regions: referencing a `thread_local`
+    // container directly inside `#pragma omp parallel` accesses each worker's own empty TLS instance!
+    thread_local std::vector<QuantXGroup64I8> xq;
+    xq.resize(static_cast<size_t>(T));
+    QuantXGroup64I8* const xq_ptr = xq.data();
     #pragma omp parallel for schedule(static) num_threads(n_threads) if (T >= 8)
     for (int t = 0; t < T; ++t) {
-        xq[t].quantize(X + static_cast<size_t>(t) * D, D);
+        xq_ptr[t].quantize(X + static_cast<size_t>(t) * D, D);
     }
 
     // 2. Group all T * top_k assignments by expert ID (CSR layout)
-    std::vector<int> first(static_cast<size_t>(num_experts) + 1, 0);
     const int total_pairs = T * top_k;
+    thread_local std::vector<int> first, fill, exp_toks, exp_slots;
+    first.assign(static_cast<size_t>(num_experts) + 1, 0);
     for (int i = 0; i < total_pairs; ++i) first[static_cast<size_t>(topk_ids[i]) + 1]++;
     for (int e = 0; e < num_experts; ++e) first[static_cast<size_t>(e) + 1] += first[e];
 
-    std::vector<int> fill(first.begin(), first.end() - 1);
-    std::vector<int> exp_toks(static_cast<size_t>(total_pairs));
-    std::vector<float> exp_rws(static_cast<size_t>(total_pairs));
+    fill.assign(first.begin(), first.end() - 1);
+    exp_toks.resize(static_cast<size_t>(total_pairs));
+    exp_slots.resize(static_cast<size_t>(total_pairs));
     for (int t = 0; t < T; ++t) {
         for (int k = 0; k < top_k; ++k) {
-            const int idx = t * top_k + k;
-            const int eid = topk_ids[idx];
+            const int slot = t * top_k + k;
+            const int eid = topk_ids[slot];
             const int dst = fill[eid]++;
             exp_toks[dst] = t;
-            exp_rws[dst] = topk_weights[idx];
+            exp_slots[dst] = slot;
         }
     }
 
-    // Schedule heaviest experts first to minimize thread tail latency
-    std::vector<int> active_eids;
-    active_eids.reserve(static_cast<size_t>(num_experts));
+    // Build flat tile tasks so hot experts execute across multiple threads in parallel.
+    struct ExpertTask {
+        int eid;
+        int beg;
+        int n;
+    };
+    const int max_tile = std::max(MAX_BATCH, std::min(EXPERT_TILE, total_pairs / std::max(1, n_threads * 2)));
+    std::vector<ExpertTask> tasks;
+    tasks.reserve(static_cast<size_t>(num_experts) * 2);
     for (int e = 0; e < num_experts; ++e) {
-        if (first[e + 1] > first[e]) active_eids.push_back(e);
+        const int beg = first[e];
+        const int end = first[e + 1];
+        for (int off = beg; off < end; off += max_tile) {
+            tasks.push_back({e, off, std::min(max_tile, end - off)});
+        }
     }
-    std::sort(active_eids.begin(), active_eids.end(), [&](int a, int b) {
-        return (first[a + 1] - first[a]) > (first[b + 1] - first[b]);
+    std::sort(tasks.begin(), tasks.end(), [](const ExpertTask& a, const ExpertTask& b) {
+        return a.n != b.n ? a.n > b.n : a.eid < b.eid;
     });
 
-    // 3. Single parallel sweep over all active experts
-    std::vector<float> tls_acc(static_cast<size_t>(n_threads) * T * D, 0.0f);
-    const int n_active = static_cast<int>(active_eids.size());
+    // 3. Single parallel sweep into disjoint per-(token, k) slots (no zeroing needed)
+    thread_local std::vector<float> slot_out;
+    const size_t slot_elems = static_cast<size_t>(total_pairs) * D;
+    if (slot_out.size() < slot_elems) slot_out.resize(slot_elems);
+    float* const slot_ptr = slot_out.data();
+    const int* const exp_toks_ptr = exp_toks.data();
+    const int* const exp_slots_ptr = exp_slots.data();
+    const ExpertTask* const tasks_ptr = tasks.data();
+    const int n_tasks = static_cast<int>(tasks.size());
     #pragma omp parallel num_threads(n_threads)
     {
-#ifdef _OPENMP
-        const int tid = omp_get_thread_num();
-#else
-        const int tid = 0;
-#endif
-        float* my_acc = tls_acc.data() + static_cast<size_t>(tid) * T * D;
-        std::vector<float> h_rn(static_cast<size_t>(MAX_INTER) * EXPERT_TILE);
-        std::vector<QuantXGroup64I8> hq(EXPERT_TILE);
+        alignas(64) float h_rn[MAX_INTER * EXPERT_TILE];
+        alignas(64) QuantXInterI8 hq[EXPERT_TILE];
         const QuantXGroup64I8* xptrs[EXPERT_TILE];
 
         #pragma omp for schedule(dynamic, 1)
-        for (int ai = 0; ai < n_active; ++ai) {
-            const int eid = active_eids[ai];
-            const int beg = first[eid];
-            const int end = first[eid + 1];
-            for (int off = beg; off < end; off += EXPERT_TILE) {
-                const int n = std::min(EXPERT_TILE, end - off);
-                for (int i = 0; i < n; ++i) xptrs[i] = &xq[exp_toks[off + i]];
-                eval_host_expert_tile(exps, eid, xptrs, exp_rws.data() + off, exp_toks.data() + off,
-                                      n, my_acc, D, inter, h_rn.data(), hq.data());
-            }
+        for (int ti = 0; ti < n_tasks; ++ti) {
+            const ExpertTask& tk = tasks_ptr[ti];
+            for (int i = 0; i < tk.n; ++i) xptrs[i] = &xq_ptr[exp_toks_ptr[tk.beg + i]];
+            eval_host_expert_tile_slots(exps, tk.eid, xptrs, exp_slots_ptr + tk.beg,
+                                        tk.n, slot_ptr, D, inter, h_rn, hq);
         }
     }
 
-    // 4. Reduce thread-local accumulators into out[T, D]
+    // 4. Deterministic weighted reduction over k = 0..top_k-1 into out[T, D]
     #pragma omp parallel for schedule(static) num_threads(n_threads) if (T >= 8)
     for (int t = 0; t < T; ++t) {
         float* dst = out + static_cast<size_t>(t) * D;
-        for (int tid = 0; tid < n_threads; ++tid) {
-            const float* src = tls_acc.data() + (static_cast<size_t>(tid) * T + t) * D;
-            for (int d = 0; d < D; ++d) dst[d] += src[d];
+        const int base_slot = t * top_k;
+        const float w0 = topk_weights[base_slot];
+        const float* s0 = slot_ptr + static_cast<size_t>(base_slot) * D;
+#if defined(__AVX512F__)
+        const __m512 vw0 = _mm512_set1_ps(w0);
+        for (int d = 0; d < D; d += 16) {
+            _mm512_storeu_ps(dst + d, _mm512_mul_ps(vw0, _mm512_loadu_ps(s0 + d)));
         }
+        for (int k = 1; k < top_k; ++k) {
+            const __m512 wk = _mm512_set1_ps(topk_weights[base_slot + k]);
+            const float* sk = slot_ptr + static_cast<size_t>(base_slot + k) * D;
+            for (int d = 0; d < D; d += 16) {
+                _mm512_storeu_ps(dst + d, _mm512_fmadd_ps(wk, _mm512_loadu_ps(sk + d), _mm512_loadu_ps(dst + d)));
+            }
+        }
+#else
+        for (int d = 0; d < D; ++d) dst[d] = w0 * s0[d];
+        for (int k = 1; k < top_k; ++k) {
+            const float wk = topk_weights[base_slot + k];
+            const float* sk = slot_ptr + static_cast<size_t>(base_slot + k) * D;
+            for (int d = 0; d < D; ++d) dst[d] += wk * sk[d];
+        }
+#endif
+    }
+
+    // Keep thread-local scratch bounded for unusually large chunks (> PREFILL_CHUNK=2048)
+    if (T > 2048) {
+        std::vector<float>().swap(slot_out);
+        std::vector<QuantXGroup64I8>().swap(xq);
+        std::vector<int>().swap(exp_toks);
+        std::vector<int>().swap(exp_slots);
     }
 }
 
 /// Evaluate a range `[begin_k, end_k)` of top-K routed experts for ONE token (`T=1`) into `out[D]` (accumulated).
-/// Used to overlap CPU routed experts with persistent NPU shared-expert phases in `npu_decode::moe`!
+/// Single OpenMP parallel region with zero heap allocations: partitions rows across all threads so decode
+/// scales across 6-32+ cores even when `end_k - begin_k == 4` (overlapped with NPU shared-expert phases).
+/// Caller must validate CPU support and dimensions once at load time.
 inline void eval_host_moe_single_range(
     float* out,
     const QuantXGroup64I8& xq,
@@ -998,29 +1258,92 @@ inline void eval_host_moe_single_range(
     int end_k
 ) {
     if (begin_k >= end_k || !exps.valid()) return;
-    require_host_moe_cpu_support();
-    validate_host_moe_dims(exps, D, inter);
+    constexpr int MAX_RANGE = 8;
+    constexpr int INTER_BLK = 32;
+    constexpr int OUT_BLK = 32;
+
     const int n_threads = host_moe_threads();
-    std::vector<float> tls(static_cast<size_t>(n_threads) * D, 0.0f);
-    const QuantXGroup64I8* xptrs[1] = {&xq};
-    #pragma omp parallel num_threads(n_threads)
-    {
-#ifdef _OPENMP
-        const int tid = omp_get_thread_num();
-#else
-        const int tid = 0;
-#endif
-        float* my_acc = tls.data() + static_cast<size_t>(tid) * D;
-        #pragma omp for schedule(dynamic, 1)
-        for (int k = begin_k; k < end_k; ++k) {
-            const int tok0 = 0;
-            const float rw = topk_weights[k];
-            eval_host_expert_m<1>(exps, topk_ids[k], xptrs, &rw, &tok0, my_acc, D, inter);
+    (void)n_threads;
+    const QuantXGroup64I8* const xptrs[1] = {&xq};
+    const int d_sbs = D / 256;
+    const int i_sbs = inter / 256;
+    const int n_inter_blks = (inter + INTER_BLK - 1) / INTER_BLK;
+    const int n_out_blks = (D + OUT_BLK - 1) / OUT_BLK;
+
+    for (int k0 = begin_k; k0 < end_k; k0 += MAX_RANGE) {
+        const int n_exp = std::min(MAX_RANGE, end_k - k0);
+        alignas(64) float h_f32[MAX_RANGE][MAX_INTER];
+        alignas(64) QuantXInterI8 hq[MAX_RANGE];
+
+        #pragma omp parallel num_threads(n_threads)
+        {
+            // Phase 1: Up + Gate (dual-row VNNI reading xq once) + SwiGLU across all threads
+            #pragma omp for schedule(static)
+            for (int blk = 0; blk < n_exp * n_inter_blks; ++blk) {
+                const int ek = blk / n_inter_blks;
+                const int r0 = (blk % n_inter_blks) * INTER_BLK;
+                const int r1 = std::min(inter, r0 + INTER_BLK);
+                const int eid = topk_ids[k0 + ek];
+                float* dst_h = h_f32[ek];
+                if (exps.up_is_q2) {
+                    const Q2A32SuperBlock* u_base = exps.up_q2 + static_cast<size_t>(eid) * exps.up_stride_per_exp;
+                    const Q2A32SuperBlock* g_base = exps.gate_q2 + static_cast<size_t>(eid) * exps.up_stride_per_exp;
+                    for (int r = r0; r < r1; ++r) {
+                        float u_v, g_v;
+                        eval_q2_a32_dual_row_vnni<1>(&u_v, &g_v, u_base + static_cast<size_t>(r) * d_sbs,
+                                                     g_base + static_cast<size_t>(r) * d_sbs, xptrs, D);
+                        dst_h[r] = u_v * silu_f32(g_v);
+                    }
+                } else {
+                    const Q3A32SuperBlock* u_base = exps.up_q3 + static_cast<size_t>(eid) * exps.up_stride_per_exp;
+                    const Q3A32SuperBlock* g_base = exps.gate_q3 + static_cast<size_t>(eid) * exps.up_stride_per_exp;
+                    for (int r = r0; r < r1; ++r) {
+                        float u_v, g_v;
+                        eval_q3_a32_dual_row_vnni<1>(&u_v, &g_v, u_base + static_cast<size_t>(r) * d_sbs,
+                                                     g_base + static_cast<size_t>(r) * d_sbs, xptrs, D);
+                        dst_h[r] = u_v * silu_f32(g_v);
+                    }
+                }
+            }
+
+            // Phase 2: Quantize compact intermediate activations (inter <= 512)
+            #pragma omp for schedule(static)
+            for (int ek = 0; ek < n_exp; ++ek) {
+                hq[ek].quantize(h_f32[ek], inter);
+            }
+
+            // Phase 3: Down projection directly into disjoint OUT_BLK output slices (deterministic order)
+            #pragma omp for schedule(static)
+            for (int ob = 0; ob < n_out_blks; ++ob) {
+                const int r0 = ob * OUT_BLK;
+                const int r1 = std::min(D, r0 + OUT_BLK);
+                const int nr = r1 - r0;
+                alignas(64) float acc[OUT_BLK];
+                for (int i = 0; i < nr; ++i) acc[i] = out[r0 + i];
+
+                for (int ek = 0; ek < n_exp; ++ek) {
+                    const int eid = topk_ids[k0 + ek];
+                    const float rw = topk_weights[k0 + ek];
+                    const QuantXInterI8* const hq_ptr[1] = {&hq[ek]};
+                    if (exps.down_is_q2) {
+                        const Q2A32SuperBlock* d_base = exps.down_q2 + static_cast<size_t>(eid) * exps.dn_stride_per_exp;
+                        for (int i = 0; i < nr; ++i) {
+                            float dv;
+                            eval_q2_a32_row_vnni<1>(&dv, d_base + static_cast<size_t>(r0 + i) * i_sbs, hq_ptr, inter);
+                            acc[i] += rw * dv;
+                        }
+                    } else {
+                        const Q3A32SuperBlock* d_base = exps.down_q3 + static_cast<size_t>(eid) * exps.dn_stride_per_exp;
+                        for (int i = 0; i < nr; ++i) {
+                            float dv;
+                            eval_q3_a32_row_vnni<1>(&dv, d_base + static_cast<size_t>(r0 + i) * i_sbs, hq_ptr, inter);
+                            acc[i] += rw * dv;
+                        }
+                    }
+                }
+                for (int i = 0; i < nr; ++i) out[r0 + i] = acc[i];
+            }
         }
-    }
-    for (int tid = 0; tid < n_threads; ++tid) {
-        const float* src = tls.data() + static_cast<size_t>(tid) * D;
-        for (int d = 0; d < D; ++d) out[d] += src[d];
     }
 }
 
