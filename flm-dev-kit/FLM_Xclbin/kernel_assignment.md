@@ -688,6 +688,24 @@ As in `minicpm-v-4.7:1b`, the tower uses `vision_mm_p` and `vision_attn_kv`; `vi
 `MiniCPM_V_BF16/vision_mm_c` is built but not shipped: only `vision_mm_p`'s host test uses it, so
 `FLM_MINICPM_V_VISION_MM_P=0` falls back to A / B.
 
+#### `minicpm-v-4.7-q80:1b` → `MiniCPM-V-4.7-1B-Q80-NPU2`
+
+MiniCPM-V-4.7-1B with Q8_0 language weights. Only the decode layer is its own: `FLM_Xclbin/MiniCPM_V_Q80/decoding`
+(`QWEN3_5_08B_Q80_SL`, Q8_0 projections and lm_head, the lm_head is a run of `layer.xclbin`). Every other slot is the
+same artifact as `minicpm-v-4.7-bf16:1b`: the engine turns the Q8_0 weights back into bf16 at load for the bfp16
+prefill projections, and the vision tower is unchanged.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `attn_bfp16c.xclbin` | `xclbins-MiniCPM_V_BF16_gated_attention_prefill_chunked` | Peano |
+| `layer.xclbin` | `xclbins-MiniCPM_V_Q80_decoding_QWEN3_5_08B_Q80_SL` | Peano |
+| `mm_bfp16.xclbin` | `xclbins-MiniCPM_V_BF16_bfp16_mm` | Peano |
+| `vision_attn.xclbin` | `xclbins-MiniCPM_V_BF16_vision_attn` | Peano |
+| `vision_attn_kv.xclbin` | `xclbins-MiniCPM_V_BF16_vision_attn_kv` | Peano |
+| `vision_mm_a.xclbin` | `xclbins-MiniCPM_V_BF16_vision_mm` | Peano |
+| `vision_mm_b.xclbin` | `xclbins-MiniCPM_V_BF16_vision_mm` | Peano |
+| `vision_mm_p.xclbin` | `xclbins-MiniCPM_V_BF16_vision_mm_p` | Peano |
+
 #### `minicpm-v-4.7-moe:35b-a3b` → `MiniCPM-V-4.7-35B-A3B-NPU2`
 
 Text = the Qwen3.6-35B-A3B kernels, vision = the MiniCPM-V-4.7-1B / Qwen3.8 tower kernels; no kernel of its own.

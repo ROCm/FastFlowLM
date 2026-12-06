@@ -34,6 +34,11 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
         [host_ptr](std::function<void()> task) { return host_ptr->post_turn_work(std::move(task)); },
     });
     server->set_chat_classifier([rest_handler](const json& body) { return rest_handler->warm_chat_target(body); });
+    if (const int slots = RestHandler::minicpm_v_batch_slots(); slots >= 2) {
+        // a waiting request preps its prompt while the slots decode: room for two of them per slot, and two more
+        server->set_chat_batch([rest_handler](const json& body) { return rest_handler->batch_lease_target(body); },
+                               static_cast<unsigned>(2 * slots + 2));
+    }
     if (args.auto_model) {
         server->set_chat_prepare([rest_handler](WebServer::ChatRequestState& chat,
                                                 const std::shared_ptr<CancellationToken>& token,
@@ -268,7 +273,7 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
             rest_handler->handle_openai_chat_completion(std::move(chat.body), send_response, send_streaming_response,
                                                        cancellation_token, chat.target, chat.auto_routed,
                                                        chat.preflighted, chat.effort_param, chat.routed_rule,
-                                                       std::move(set_route_header));
+                                                       std::move(set_route_header), chat.batched);
         });
 
     server->register_handler("POST", "/v1/messages",

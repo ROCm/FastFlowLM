@@ -893,6 +893,28 @@ RTP_proj_mode_5_6 33280
 RTP_proj_mode_5_7 33280
 RTP_rms_mode_2_2 36864
 
+[xclbins-MiniCPM_V_Q80_decoding_QWEN3_5_08B_Q80_SL/rtp_addresses.txt]
+RTP_L_attn_kv_core_3_3 53536
+RTP_L_attn_qk_core_2_3 53248
+RTP_gate_mode_4_2 36864
+RTP_proj_mode_2_0 33280
+RTP_proj_mode_2_1 33280
+RTP_proj_mode_2_6 33280
+RTP_proj_mode_2_7 33280
+RTP_proj_mode_3_0 33280
+RTP_proj_mode_3_1 33280
+RTP_proj_mode_3_6 33280
+RTP_proj_mode_3_7 33280
+RTP_proj_mode_4_0 33280
+RTP_proj_mode_4_1 33280
+RTP_proj_mode_4_6 33280
+RTP_proj_mode_4_7 33280
+RTP_proj_mode_5_0 33280
+RTP_proj_mode_5_1 33280
+RTP_proj_mode_5_6 33280
+RTP_proj_mode_5_7 33280
+RTP_rms_mode_2_2 36864
+
 [xclbins-MiniCPM_V_decoding_QWEN3_5_08B_SL/rtp_addresses.txt]
 RTP_L_attn_kv_core_3_3 53536
 RTP_L_attn_qk_core_2_3 53248
