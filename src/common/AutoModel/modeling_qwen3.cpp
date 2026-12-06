@@ -179,30 +179,15 @@ std::string Qwen3::decode(chat_meta_info_t& meta_info, int length_limit, std::os
             meta_info.stop_reason = MAX_LENGTH_REACHED;
             return result;
         }
-        this->token_history.push_back(think_start_id);
-        // fed for the KV cache only, it never reaches the output
+        // fed for the KV cache only, it never reaches the output. One prefill, as insert() would have run it: decoded one
+        // at a time, the "\n\n" after </think> drew logits far from the prefill's (issue #1264), which
+        // started greedy replies with "####" and repeated it to the length limit.
+        std::vector<int> think_block = {think_start_id, 271, think_end_id, 271};
         this->_skip_insert_sample(meta_info);
-        this->lm_engine->forward(think_start_id);
-        token_str = this->tokenizer->run_time_decoder(think_start_id);
-
-        // \n\n
-        this->token_history.push_back(271);
+        this->token_history.insert(this->token_history.end(), think_block.begin(), think_block.end());
         this->profiler_list[DECODING_TIME].start();
-        this->lm_engine->forward(271);
-        this->profiler_list[DECODING_TIME].stop(1);
-        token_str = this->tokenizer->run_time_decoder(271);
-        
-        this->token_history.push_back(think_end_id);
-        this->profiler_list[DECODING_TIME].start();
-        this->lm_engine->forward(think_end_id);
-        this->profiler_list[DECODING_TIME].stop(1);
-        token_str = this->tokenizer->run_time_decoder(think_end_id);
-
-        this->token_history.push_back(271);
-        this->profiler_list[DECODING_TIME].start();
-        buffer<bf16> y = this->lm_engine->forward(271);
-        this->profiler_list[DECODING_TIME].stop(1);
-        token_str = this->tokenizer->run_time_decoder(271);
+        buffer<bf16> y = this->lm_engine->prefill(think_block);
+        this->profiler_list[DECODING_TIME].stop(3);   // as many steps as the timed forwards it replaces
         sampled_token = this->_sample(y, meta_info);
 
         // All four went through the engine, so all four occupy the context.

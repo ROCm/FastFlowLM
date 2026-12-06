@@ -219,16 +219,17 @@ def think_switch_is_per_request(api: Api) -> None:
 def reads_nested_switch(api: Api) -> bool:
     """Whether this model is declared to read chat_template_kwargs.enable_thinking.
 
-    FLM_TEST_NESTED_THINKING=on or off declares it; unset, the Qwen3.5 and MiniCPM5 packages are taken
-    to read it.
+    FLM_TEST_NESTED_THINKING=on or off declares it; unset, the Qwen3, Qwen3.5 and MiniCPM5 packages are
+    taken to read it.
     """
     declared = os.environ.get("FLM_TEST_NESTED_THINKING", "").lower()
     if declared in ("on", "off"):
         return declared == "on"
     family = loaded_family(api)
     if family is not None:
-        return family in ("qwen3.5", "minicpm5")
-    return "qwen3.5" in api.model.lower() or "minicpm5" in api.model.lower()
+        return family in ("qwen3", "qwen3.5", "minicpm5")
+    model = api.model.lower()
+    return model.startswith(("qwen3:", "qwen3-core:")) or "qwen3.5" in model or "minicpm5" in model
 
 
 _families: dict[str, str | None] = {}
@@ -288,7 +289,7 @@ def nested_body(api: Api, enable_thinking, **fields) -> dict:
 def nested_thinking_switch(api: Api) -> None:
     """chat_template_kwargs.enable_thinking is think: on gives reasoning_content, off gives none.
 
-    Only the Qwen3.5 and MiniCPM5 packages read it; on any other model the field is ignored and this skips.
+    Only the Qwen3, Qwen3.5 and MiniCPM5 packages read it; on any other model the field is ignored and this skips.
     """
     skip_always_thinking(api)
     on = api.ok(nested_body(api, True))["message"]
