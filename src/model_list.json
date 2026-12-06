@@ -364,7 +364,7 @@
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma4-E2B-IT-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Gemma4-E2B-IT-NPU2",
                 "size": 2000000000,
-                "flm_min_version": "0.9.43",
+                "flm_min_version": "1.0.15",
                 "files": [
                     "config.json",
                     "model.q4nx",
@@ -403,7 +403,7 @@
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma4-E4B-IT-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Gemma4-E4B-IT-NPU2",
                 "size": 4000000000,
-                "flm_min_version": "0.9.43",
+                "flm_min_version": "1.0.15",
                 "files": [
                     "config.json",
                     "model.q4nx",
@@ -595,7 +595,7 @@
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma4-E2B-IT-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Gemma4-E2B-IT-NPU2",
                 "size": 2000000000,
-                "flm_min_version": "0.9.43",
+                "flm_min_version": "1.0.15",
                 "files": [
                     "config.json",
                     "model.q4nx",
@@ -633,7 +633,7 @@
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma4-E4B-IT-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Gemma4-E4B-IT-NPU2",
                 "size": 4000000000,
-                "flm_min_version": "0.9.43",
+                "flm_min_version": "1.0.15",
                 "files": [
                     "config.json",
                     "model.q4nx",
