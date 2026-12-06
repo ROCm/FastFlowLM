@@ -360,3 +360,58 @@ make -C dqmm/mxint8 test   # test_dqmm_mxint8.exe --package DIR [--set mx|img|k]
 #   MoE rounds: --set none --moe 64,256,1024 [--jobs 32] [--iters 5]; model shapes: --shapes qkv,down --L 256
 make -C dqmm/mxint8 trace  # 6 GLU jobs (TRACE_K, TRACE_N, TRACE_GLU, TRACE_JOBS), summary in build/trace/dqmm_mx
 ```
+
+---
+
+# dqmm_q8w (design q8w, 2026-12-05)
+
+y[L x N] = x W^T with W in **packed Q8_0** (llama.cpp blocks of 32: fp16 d, 32 int8 q, w = d q), bf16 x and y. The same
+bytes as `mvm` design `q8w` (one device copy for decode and prefill). Std issue `workflow/std_ops/issues/005-kernel-to-dqmm.md`.
+Preset `dqmm_q8w` (`configs/q8w.toml`), namespace `dqmm_q8w::`, header `host/dqmm_q8w_seq.hpp`, test `host/test_dqmm_q8w.cpp`.
+
+| program | what | from |
+|---|---|---|
+| `dqmm_q8w/dqmm_q8w` | the use-once image `dqmm` (L1-fed; K, M tiles, GLU by the call) | `iron/dqmm_q8w_design.py` = `dqmm_design.py` `PROGRAMS["dqmm_q8w"]`; `kernel/dqmm_q8w.cc` |
+| `dqmm_q8w/dqmm_q8w_s` | the stream image `dqmm_s` (x group resident, each panel dequantized once) | `iron/dqmm_q8w_s_design.py` = `dqmm_s_design.py` with `q8w=1`; `kernel/dqmm_q8w_s.cc` |
+
+Only the W chunk differs from design bf16: 17408 B (64 rows x 256 k: d fp16 `[8 blocks][64 rows]`, then q int8
+`[8][64][32]`) in place of the 9472 B Q4_K chunk, and the chunk dequant (`kernel/dqmm_q8_dequant.hpp`, picked by
+`DQMM_DEQUANT_HDR`; `dqmm_panel.hpp` and `dqmm_stream.hpp` include `dqmm_dequant.hpp` when it is not defined, so the bf16
+and mxint8 programs are the same bytes: kernel objects, params headers and MLIR compared with HEAD, 2026-12-05).
+
+- Dequant: d of the 512 (block, row) pairs to fp32 once a chunk (L1 scratch, `SCALE_WORDS` 512), then 2 rows a trip:
+  `w = bf16(int32(q) x d)` (`mul_elem_32(v32int32, float)`, an exact product, one RNE rounding): II 3 for 64 weights,
+  about 900 cycles a chunk. The first version (fp16 bias trick, scalar loads by index, II 11) cost 2.3x more:
+  `dqmm_q8w` qkv L 64 195 -> 122 us, `dqmm_q8w_s` qkv L 256 335 -> 259 us. A middle version (two fp16 VMACs a row) was II 6.
+- fp16 subnormal d: correct (the test has a row with all d subnormal; rel L2 of that column 1.4e-5 .. 2.5e-3 against bf16(d q)).
+- Use-once image L1: ONE q slot (17408 B; q_prod init 1, the kernel gets the slot as both slots). Two slots do not fit
+  next to the 4 M tile sums (128 KB). The next chunk comes while the M tiles of this one run.
+- Shim W BD of the use-once image: a chunk is 4352 words, more than a 12-bit D0: halves of 2176 words, and one BD a round
+  (2 + R = 4 shim BDs an item, `SLOTS` 2: BD ids 0..7).
+- Stream image: K >= 1024 (with K 512 a chunk would be sent twice in one shim BD: D0 again). K 512 runs on the use-once image.
+- No `dqmm_k` (streamed K): K <= X_K. No MoE jobs.
+- GLU: as design bf16 (g, u are the bf16 sums, h = bf16(bf16(silu(g)) u)). Against fp64 W the GLU error is 4.1e-3 ..
+  4.6e-3 (the bf16 g, u flip by one ulp where the bf16 W moves them); against bf16(d q) W 6e-4 .. 8e-4.
+- `plan()` uses kCost of design bf16 as it is (not refitted): its picks agree with the q8w times at the shapes below
+  except GLU at L 65 .. 128 (picks the stream image, 391 us; the image would be about 360).
+
+Measured 2026-12-05 (MiniCPM-V-4.7 Q8_0 config X_K 3584 / STREAM_ROWS 256, 3 runs x median of 3, `--calls 20`, us/call,
+`s` = stream image; L 4096 one run). 3/3 PASS (42 + 36 + 36 cases):
+
+| shape K x N | L 1 | L 64 | L 65 | L 256 | L 1024 | L 2048 | L 4096 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| qkv 1024 x 6144 | 127.3 | 124.6 | 203.0 | 262.2 s | 849.8 s | 1562.4 s | 2962.0 s |
+| z 1024 x 2048 | 75.9 | 75.9 | 112.7 | 132.0 s | 294.3 s | 527.2 s | 981.5 s |
+| attn qkv 1024 x 5120 | 121.9 | 121.4 | 191.1 | 222.8 s | 614.1 s | 1080.8 s | 2079.8 s |
+| out 2048 x 1024 | 74.7 | 74.3 | 106.8 | 138.6 s | 390.3 s | 718.3 s | 1376.7 s |
+| GLU 1024 x 7168 | 181.1 | 186.7 | 390.7 s | 390.4 s | 1181.9 s | 2293.9 s | 4516.1 s |
+| down 3584 x 1024 | 108.7 | 108.9 | 184.7 | 199.5 s | 618.9 s | 1174.4 s | 2290.9 s |
+
+At X_K 4096 (`configs/q8w.toml`) K 2048 gets 512-row groups: out L 1024 332.2, L 2048 593.8 (X_K 3584 holds 256 rows
+of K 2048 at STREAM_ROWS 256). Against `mm` bf16 W (the base run): L 64 all faster (qkv 124.6 / 177.9, GLU 186.7 / 399);
+the linear-layer sum (qkv + z + out + GLU + down) at L 1024 is 3335 / 3183 us (+4.8 %; 3277 with X_K 4096), at L 2048
+6276 / 5798 (+8.2 %; 6152). The large-L limit is the `dqmm_s` dataflow (design bf16 on Q4_K, `dqmm_s`, measured by the kernel stage:
+q8w is -4 .. +7 % of it at these shapes, out at X_K 4096): a panel costs about 11 us at K 1024 and LB 2, of which the MMAC leaf is 3.4 us.
+
+Run: `make -C std_ops/dqmm test PKG=dqmm_q8w [CONFIG=... OP_BLD=...] ARGS="--shapes qkv,z,attn_qkv,out,glu,down --L 1,64,256 --calls 20 --repeat 3"`;
+`--K .. --N .. --glu 0|1|2` for any shape; `--path image|stream|all` forces a program.

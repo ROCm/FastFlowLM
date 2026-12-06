@@ -17,7 +17,11 @@
 
 #pragma once
 
-#include "dqmm_dequant.hpp"
+// The chunk dequant: Q4_K (dqmm_dequant.hpp) or, design q8w, Q8_0 (dqmm_q8_dequant.hpp; the .cc defines DQMM_DEQUANT_HDR).
+#ifndef DQMM_DEQUANT_HDR
+#define DQMM_DEQUANT_HDR "dqmm_dequant.hpp"
+#endif
+#include DQMM_DEQUANT_HDR
 
 namespace dqmm_kernel {
 using namespace params;

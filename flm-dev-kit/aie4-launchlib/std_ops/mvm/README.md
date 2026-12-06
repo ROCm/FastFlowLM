@@ -1,4 +1,4 @@
-# mvm — matrix-vector product on 12 cores (Q4_K W: design bf16; bf16 W: design bf16w)
+# mvm — matrix-vector product on 12 cores (Q4_K W: design bf16; bf16 W: design bf16w; Q8_0 W: design q8w)
 
 `iron/mvm_design.py` has the floorplan and the mem tile channel rules. It
 writes `gen/<program>_params.hpp`, which the kernel (`kernel/mvm_core.hpp`)
@@ -151,3 +151,46 @@ What limits it (probes, same day): one round alone (256 x 2048, one column) 24.3
 GB/s), so the 16 KiB-aligned panels do not collide in DDR. Small M has few rounds: 1024 rows = 4 rounds = 2 / 1 / 1
 on the columns. Next to try (not done): spread the panels of a small M over all 12 cores (a partial round needs a
 mem tile y chain that is not a fixed 4-core ring).
+
+## Design q8w: Q8_0 W (2026-12-05, std issue 004, request minicpm_4_7_q8 `mvm_q8_decode`)
+
+Programs `mvm_q8w`, `mvm_q8w_glu` (preset package `mvm_q8w`, namespace `mvm_q8w::`, header `host/mvm_q8w_seq.hpp`).
+The floorplan, sequence, norm mode, Segment list, act codes and the fp32 act / GLU code of design bf16w; only W
+differs. Knob `W_Q8` in `PROGRAMS` (only the q8w params headers have it); the kernel is `kernel/mvm_core.hpp` with
+`MVM_W_Q8` (`kernel/mvm_q8w.cc`, `mvm_q8w_glu.cc`) plus the asm leaf `kernel/asm/q8_blocks.s`. The bf16 and bf16w
+packages are byte-identical to the build before (programs and headers; HW 2026-12-05).
+
+- W (io format `q8w`, `common/formats.py`): `[M / 64 panels][K / 256 chunks]`, a chunk = 64 rows x 256 k = 17408 B:
+  d fp16 `[8 blocks][64 rows]` (1024 B), then q int8 `[8 blocks][64 rows][32 k]`. Total M K 34 / 32 B; a zero row is
+  d 0, q 0. Host packers `mvm_q8w::weight_bytes`, `pack_rows`, `pack_glu_rows` take llama.cpp `block_q8_0` rows. GLU:
+  panel p = gate rows 32 p .. 32 p + 31 over up rows 32 p ... prefill `dqmm` design q8w reads the same bytes.
+- Math: w = fp32(d) q, never rounded. u = q ^ 0x80 = q + 128 is staged as bf16 bits 0x00uu = u 2^-133 (exact; the
+  Q4_K staging trick), x as xs = x 2^k (exact); per block P' = xs . u 2^-133 (one bf16 MMAC), y += d P' + d cneg with
+  cneg = -2^-126 sum xs (fp32, once a launch); y 2^(133 - k) at the end. Only fp32 sums round: rel L2 1.6e-3 to 1.7e-3
+  vs fp64 (that is the bf16 rounding of y), GLU silu 1.0e-3.
+- Kernel: `q8_blocks` (hand asm, `kernel/asm/gen_q8_blocks_asm.py`, II 38 a block, 334 cycles a chunk): 32 `vlda`
+  + 32 `vbxor` + 32 `vunpack.2x za` + one MMAC + 4 `vmac.f` a block. 2176 B in 38 cycles is ~57 B a cycle a core;
+  DDR needs ~8. Not core bound. PM 5712 B (`mvm_q8w`), 5456 B (`_glu`); stack measured 9088 B of 10240 (xs of X_K).
+- K a multiple of 256, at most X_K (X_K a multiple of 256); M a multiple of 256.
+
+Test: `host/test_mvm_q8w.cpp` (`make test DESIGN=q8w` or `PKG=mvm_q8w`), flags as test_mvm_bf16w (`--dump N` prints
+rows). W random, quantized to Q8_0 per block (row 0 of each panel an all-zero block, row 1 a block with one value 40x
+the rest, row 2 subnormal fp16 d), packed by the header's packers; y against fp64 sums of fp32(d) q (rel L2 <= 3e-3;
+row 2 alone <= 1e-2); norm: [x | h'] and y bit-identical to rms_add (L = 1) + a plain call.
+
+Measured (HW 2026-12-05, minicpm_4_7_q8 config D 1024 X_K 3584, `--calls 20`, 3 runs all PASS, y hashes equal;
+median of the 3 run medians; bf16w the same day, one clean run of its test):
+
+| call | q8w us | GB/s of W | bf16w us |
+|---|---:|---:|---:|
+| plain 6144 + 2048 x 1024 (qkv + z, 8.9 MB) | 92.4 | 96.4 | 157.2 |
+| plain 1024 x 2048 (out_proj / o_proj, 2.2 MB) | 35.7 | 62.4 | 53.8 |
+| plain 1024 x 3584 (down_proj, 3.9 MB) | 49.6 | 78.7 | 80.6 |
+| norm 5120 x 1024 (full-attn qkv, 5.6 MB) | 66.0 | 84.4 | 105.3 |
+| glu 7168 x 1024, silu (gate \| up, 7.8 MB) | 85.6 | 91.0 | 141.5 (catalog) |
+| plain 248320 x 1024 (lm_head, 270.2 MB) | 2286.9 | 118.2 | 4208.6 (catalog) |
+| norm 248320 x 1024 (final norm + lm_head) | 2275.6 | 118.7 | 4211.1 |
+
+With 100 reruns (default test) lm_head is 2233 us (121 GB/s). Small calls carry the fixed cost (256 x 256: 18.9 us,
+bf16w 19.5 us the same session). The mid-size calls are below 120 GB/s because of that fixed cost and the few rounds
+of a small M (README "Design bf16w", "What limits it"); the per-byte rate (time minus ~14 us) is ~110 GB/s.

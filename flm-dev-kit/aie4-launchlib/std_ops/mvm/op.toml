@@ -64,10 +64,44 @@ program = "mvm_bf16w mvm_bf16w_glu"
 api = "norm_metadata"
 status = "general"
 
+[designs.q8w]
+namespace = "mvm_q8w"
+programs = ["mvm_q8w", "mvm_q8w_glu"]
+kernels = ["mvm_q8w", "mvm_q8w_glu"]
+seq = "host/mvm_q8w_seq.hpp"
+config = "config.toml"
+tests = ["test_mvm_q8w"]
+test_ops = ["rms_add"]
+[designs.q8w.asms]
+mvm_q8w = ["kernel/asm/q8_blocks.s"]
+mvm_q8w_glu = ["kernel/asm/q8_blocks.s"]
+[designs.q8w.io]
+in = { x = "bf16", w = "q8w", h = "bf16", add = "bf16", gamma = "bf16" }
+out = { y = "bf16", xh = "bf16" }
+notes = "The calls of design bf16 (mvm_q8w::metadata, norm_metadata, Segment) with Q8_0 W in the packed chunks of mvm_q8w::pack_rows / pack_glu_rows (64 rows x 256 k = 17408 B: d fp16 [8][64], q int8 [8][64][32]; the bytes dqmm q8w reads). K a multiple of 256, at most X_K; M a multiple of 256."
+[[designs.q8w.combo]]
+name = "q8w_default"
+types = { x = "bf16", w = "q8w", h = "-", add = "-", gamma = "-", y = "bf16", xh = "-" }
+mode = ""
+program = "mvm_q8w mvm_q8w_glu"
+api = "metadata"
+status = "general"
+[[designs.q8w.combo]]
+name = "q8w_norm"
+types = { x = "-", w = "q8w", h = "bf16", add = "bf16", gamma = "bf16", y = "bf16", xh = "bf16" }
+mode = ""
+program = "mvm_q8w mvm_q8w_glu"
+api = "norm_metadata"
+status = "general"
+
 [presets.mvm]
 design = "bf16"
 config = "config.toml"
 
 [presets.mvm_bf16w]
 design = "bf16w"
+config = "config.toml"
+
+[presets.mvm_q8w]
+design = "q8w"
 config = "config.toml"

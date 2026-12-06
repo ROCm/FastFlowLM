@@ -120,11 +120,11 @@ def arena_words(n_x_k, stream_rows, f_max, k_chunks_max, rows, lb_max, chunk_q, 
     return x_store, w_panel, q_all, y_all, x_store + w_panel + q_all + y_all
 
 
-def make_numbers(program, config):
-    n = Numbers(program, "dqmm/iron/dqmm_s_design.py")
+def make_numbers(program, config, q8w=0):
+    n = Numbers(program, f"dqmm/iron/{program}_design.py")
     read_config(n, config)
     n.add("PROGRAM", program, "The name of this program in the package.")
-    add_chunk_numbers(n)
+    add_chunk_numbers(n, q8w)
     n.add("COLS", 3, "Columns of the design.")
     n.add("ROWS", 4, "Cores in a column.")
     n.add("L_BLOCK", 64, "Rows of an L block: the 64 accumulators of a core.")
@@ -212,7 +212,7 @@ def design(n):
     y_ty = vector(n.Y_WORDS, np.int32)
     gu_ty = vector(n.GU_WORDS, np.int32)
     scale_ty = vector(n.SCALE_WORDS, np.int32)
-    pick_ty = vector(n.PICK_LANES * n.PICK_LANES // 2, np.int32)
+    pick_ty = vector(16 if getattr(n, "Q8W", 0) else n.PICK_LANES * n.PICK_LANES // 2, np.int32)  # Q8_0: no picker
     rtp_ty = vector(2, np.int32)
     arena_ty = vector(n.ARENA_WORDS, np.int32)
     rows = range(n.ROWS)
@@ -348,14 +348,14 @@ def design(n):
             pass
 
 
-def main():
+def main(program=PROGRAM, q8w=0):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", metavar="PATH",
                     default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "config.toml"),
                     help="the config (TOML); default dqmm/config.toml")
-    ap.add_argument("--header", metavar="PATH", help=f"write {PROGRAM}_params.hpp to PATH, not the design")
+    ap.add_argument("--header", metavar="PATH", help=f"write {program}_params.hpp to PATH, not the design")
     args = ap.parse_args()
-    numbers = make_numbers(PROGRAM, args.config)
+    numbers = make_numbers(program, args.config, q8w)
     if args.header:
         numbers.write_header(args.header)
     else:

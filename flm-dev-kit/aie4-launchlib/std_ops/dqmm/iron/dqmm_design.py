@@ -127,6 +127,9 @@ K_CHUNKS_MAX = 31  # the RTP word has 5 bits for the K chunks of a call
 # dqmm_m2_dyn = k="V_DIM" m_tiles=2 dyn=1.
 PROGRAMS = {
     "dqmm": dict(k="X_K", glu=0, bf16w=0, m_tiles=4, trace_l=128, trace_n=2048, dyn=1),
+    # design q8w (2026-12-05): the image dqmm on packed Q8_0 chunks (kernel/dqmm_q8_dequant.hpp). One q slot in L1: a 17408 B
+    # chunk twice does not fit next to the 4 M tile sums (the next chunk arrives while the M tiles run).
+    "dqmm_q8w": dict(k="X_K", glu=0, bf16w=0, m_tiles=4, trace_l=128, trace_n=2048, dyn=1, q8w=1),
 }
 
 FIRST_ROW = 2  # array row of the first core
@@ -151,13 +154,27 @@ LOCK_X_PROD, LOCK_X_CONS, LOCK_Q_PROD, LOCK_Q_CONS, LOCK_Y_PROD, LOCK_Y_CONS = r
 LOCK_GO = 6  # dyn programs: the host gives it once a launch, after the RTP words
 
 
-def add_chunk_numbers(n):
+def add_chunk_numbers(n, q8w=0):
     """Add the numbers of the MMAC tile and of the Q4_K chunk. The dequant
-    (kernel/dqmm_dequant.hpp) uses them. dqmm_s_design.py also calls this."""
+    (kernel/dqmm_dequant.hpp) uses them. dqmm_s_design.py also calls this.
+    q8w: the packed Q8_0 chunk of design q8w instead (kernel/dqmm_q8_dequant.hpp)."""
     n.add("N_TILE", 64, "Output features of a panel (W rows of a chunk).")
     n.add("K_INNER", 32, "k of an MMAC step.")
     n.add("K_CHUNK", 256, "k of a W chunk.")
     n.add("KB", n.K_CHUNK // n.K_INNER, "MMAC steps of a chunk.")
+    if q8w:
+        n.add("Q8W", 1, "1: W is packed Q8_0 (design q8w), not Q4_K.")
+        n.add("CHUNK_BYTES", 17408, "Bytes of a packed Q8_0 chunk: d fp16 [8 blocks][64 rows], then q int8 [8 blocks][64 rows][32 k].")
+        n.add("Q8_D_OFF", 0, "Byte offset of the fp16 d [block][row] in a Q8_0 chunk.")
+        n.add("Q8_QS_OFF", 1024, "Byte offset of the int8 q [block][row][32 k] in a Q8_0 chunk.")
+        n.add("Q4_GROUP", 32, "k of a Q8_0 block (the name is shared with the Q4_K programs).")
+        n.add("Q4_GROUPS", n.K_CHUNK // n.Q4_GROUP, "Blocks of a chunk.")
+        assert n.KB == n.Q4_GROUPS, "the dequant writes one MMAC step a block"
+        n.add("Q4_CHUNK_WORDS", n.CHUNK_BYTES // 4, "int32 of a packed W chunk (Q8_0 here; the name is shared with the Q4_K programs).")
+        n.add("WB_CHUNK_WORDS", n.N_TILE * n.K_CHUNK // 2,
+              "int32 of a bf16 W chunk in the MMAC order [KB][N_TILE][K_INNER].")
+        n.add("SCALE_WORDS", n.Q4_GROUPS * n.N_TILE, "int32 of the dequant scratch: fp32 -1152 d of each block and row.")
+        return
     n.add("CHUNK_BYTES", 9472, "Bytes of a Q4_K chunk.")
     n.add("CHUNK_S_OFF", 1024, "Byte offset of the bf16 S of the rows in a Q4_K chunk (the s | m bytes come first).")
     n.add("CHUNK_M_OFF", 1152, "Byte offset of the bf16 M of the rows in a Q4_K chunk.")
@@ -173,14 +190,14 @@ def add_chunk_numbers(n):
     n.add("PICK_LANES", 32, "Rows (and lanes) of the dequant's picker matrix (bf16).")
 
 
-def add_panel_numbers(n, k_total, glu, bf16w, m_tiles):
+def add_panel_numbers(n, k_total, glu, bf16w, m_tiles, q8w=0):
     """Add the numbers of the panel kernel (kernel/dqmm_panel.hpp). mm also
     calls this."""
     n.add("K_TOTAL", k_total, "K: bf16 in a row of x.")
     n.add("GLU", glu, "1: a panel is N_TILE / 2 gate rows over N_TILE / 2 up rows; y is h = silu(g) u.")
     n.add("BF16W", bf16w, "1: W is bf16 in the MMAC order [K chunk][KB][N_TILE][K_INNER]; no dequant.")
     n.add("M_TILES", m_tiles, "M tiles in an L block.")
-    add_chunk_numbers(n)
+    add_chunk_numbers(n, q8w)
     n.add("M", 32, "Rows of an M tile.")
     n.add("K_CHUNKS", n.K_TOTAL // n.K_CHUNK, "W chunks of a panel.")
     n.add("L_BLOCK", n.M * n.M_TILES, "Rows of an L block.")
@@ -246,7 +263,7 @@ def make_numbers(program, config):
     n.add("PROGRAM", program, "The name of this program in the package.")
     if knobs.get("dyn") and n.X_K % K_PAIR:
         sys.exit(f"{config}: X_K {n.X_K} must be a multiple of {K_PAIR}: a core loop does an even number of Q4_K chunks of 256 k")
-    add_panel_numbers(n, getattr(n, knobs["k"]), knobs["glu"], knobs["bf16w"], knobs["m_tiles"])
+    add_panel_numbers(n, getattr(n, knobs["k"]), knobs["glu"], knobs["bf16w"], knobs["m_tiles"], knobs.get("q8w", 0))
     n.add("DYN", knobs.get("dyn", 0), "1: K chunks, M tiles and GLU of the core loops are RTP words (step 1 study).")
     assert not n.DYN or n.K_TOTAL % n.K_PAD == 0, "K of a dyn program is a multiple of K_PAD (config)"
     n.add("RTP_BUF_NAME", "dq_rtp", "The RTP buffer of core (c, r) is <RTP_BUF_NAME>_<c>_<r> (dyn programs).")
@@ -283,7 +300,9 @@ def design(n, trace_size=0):
     w_ty = vector(small if n.BF16W else n.N_TILE * n.K_CHUNK // 2, np.int32)
     acc_ty = vector(max(2, n.M_TILES) * n.M * n.N_TILE, np.int32)  # the M tiles (a pipelined loop reads past)
     scale_ty = vector(small if n.BF16W else n.SCALE_WORDS, np.int32)
-    pick_ty = vector(small if n.BF16W else n.PICK_LANES * n.PICK_LANES // 2, np.int32)
+    q8w = getattr(n, "Q8W", 0)
+    pick_ty = vector(small if n.BF16W or q8w else n.PICK_LANES * n.PICK_LANES // 2, np.int32)  # Q8_0: no picker
+    q_slots = 1 if q8w else 2  # Q8_0: one q slot (L1 has no room for two 17408 B chunks); the kernel gets it as both slots
     pp_ty = vector(n.PP_LEN, np.int32)
     x_rows = n.X_ROWS if n.DYN else n.L_BLOCK  # rows of an x block in the mem tile (the image: the config's X_ROWS)
     x_l2_ty = vector(x_rows * n.K_TOTAL // 2, np.int32)
@@ -294,7 +313,7 @@ def design(n, trace_size=0):
         """Core r of column c: L1 buffers, locks, the core body and its DMA."""
         tag = f"{c}_{r}"
         x = [buffer(ct, x_ty, name=f"dq_x{i}_{tag}") for i in range(2)]
-        qw = [buffer(ct, qw_ty, name=f"dq_qw{i}_{tag}") for i in range(2)]
+        qw = [buffer(ct, qw_ty, name=f"dq_qw{i}_{tag}") for i in range(q_slots)]
         y = [buffer(ct, y_ty, name=f"dq_y{i}_{tag}") for i in range(n.Y_SLOTS)]
         w = buffer(ct, w_ty, name=f"dq_w_{tag}")
         acc = buffer(ct, acc_ty, name=f"dq_acc_{tag}")
@@ -308,7 +327,7 @@ def design(n, trace_size=0):
 
         x_prod = lock(ct, lock_id=LOCK_X_PROD, init=2)
         x_cons = lock(ct, lock_id=LOCK_X_CONS, init=0)
-        q_prod = lock(ct, lock_id=LOCK_Q_PROD, init=2)
+        q_prod = lock(ct, lock_id=LOCK_Q_PROD, init=q_slots)
         q_cons = lock(ct, lock_id=LOCK_Q_CONS, init=0)
         y_prod = lock(ct, lock_id=LOCK_Y_PROD, init=n.Y_SLOTS)
         y_cons = lock(ct, lock_id=LOCK_Y_CONS, init=0)
@@ -322,7 +341,7 @@ def design(n, trace_size=0):
                 lock_ids = [LOCK_X_PROD, LOCK_X_CONS, LOCK_Q_PROD, LOCK_Q_CONS, LOCK_Y_PROD, LOCK_Y_CONS]
                 if n.DYN:
                     lock_ids.append(LOCK_GO)
-                panel(*([rtp] if n.DYN else []), x[0], x[1], qw[0], qw[1], y[0], y[-1], w, acc, scale, pick, pp,
+                panel(*([rtp] if n.DYN else []), x[0], x[1], qw[0], qw[-1], y[0], y[-1], w, acc, scale, pick, pp,
                       *[constant(CORE_LOCK_BASE + i) for i in lock_ids])
 
         @mem(ct)

@@ -9,8 +9,10 @@
 // each panel: PANEL_ROWS rows bf16(act(y)), or with GLU, the PANEL_ROWS / 2 values
 // h = bf16(bf16(act(gate)) up) of a [gate | up] panel (act: ACT_NONE, ACT_GELU, ACT_SILU). Norm mode: the slot
 // is [h | r | w], and the kernel makes x = rmsnorm(h + r) w.
-// W format (W_BF16 of the params header; the .cc defines MVM_W_BF16 to match): Q4_K chunks (q4k_kernel.hpp), or
-// bf16 chunks of mm's packed layout, STEPS steps of [PANEL_ROWS n][TILE_K k], one MMAC a step (bf16w_chunk).
+// W format (W_BF16 / W_Q8 of the params header; the .cc defines MVM_W_BF16 / MVM_W_Q8 to match): Q4_K chunks
+// (q4k_kernel.hpp), bf16 chunks of mm's packed layout, STEPS steps of [PANEL_ROWS n][TILE_K k], one MMAC a step
+// (bf16w_chunk), or Q8_0 chunks, d fp16 [BLOCKS][PANEL_ROWS] then q int8 [BLOCKS][PANEL_ROWS][TILE_K], one MMAC a
+// block (q8_blocks, hand asm).
 //
 // Before you include this file, include the params header of the program and
 // set the alias: namespace params = <program>;  (mvm/iron/mvm_design.py has
@@ -20,7 +22,7 @@
 
 #pragma once
 
-#ifdef MVM_W_BF16
+#if defined(MVM_W_BF16) || defined(MVM_W_Q8)
 #include <aie_api/aie.hpp>
 #include <stdint.h>
 #else
@@ -31,6 +33,8 @@ namespace mvm_kernel {
 using namespace params;
 #ifdef MVM_W_BF16
 static_assert(W_BF16 == 1, "MVM_W_BF16 and the params header disagree");
+#elif defined(MVM_W_Q8)
+static_assert(W_Q8 == 1 && W_BF16 == 0, "MVM_W_Q8 and the params header disagree");
 #else
 static_assert(W_BF16 == 0, "MVM_W_BF16 and the params header disagree");
 #endif
@@ -114,6 +118,47 @@ static inline __attribute__((always_inline)) void bf16w_chunk(v64accfloat &y, co
   staging_to_matrix_m32x64bfloat16();
   y = mac_conf(*(const v32bfloat16 *)(x + (STEPS - 1) * TILE_K), y, zero);
 }
+#endif
+
+#ifdef MVM_W_Q8
+// Q8_0, w = fp32(d) q, no rounding of w. The MMAC takes u = q ^ 0x80 = q + 128 as the staged bf16 bits 0x00uu =
+// u 2^-133, exact (the staging trick of q4k_kernel.hpp). x is scaled to xs = x 2^k (exact) so that the products stay
+// normal fp32. A block: P' = xs_b . u 2^-133 (one MMAC), then y += d_b P' + d_b cneg_b with cneg_b = -2^-126 sum xs_b,
+// so y = sum_b d_b 2^(k - 133) (x_b . q); y 2^(133 - k) at the end of the panel. Only fp32 sums round. The blocks of a
+// chunk are a hand asm leaf (kernel/asm/gen_q8_blocks_asm.py): Peano scheduled the C form at ~310 cycles a block
+// (II 38 in asm) and once read a stale block scale.
+using f32x64 = aie::vector<float, PANEL_ROWS>;
+static inline __attribute__((always_inline)) float pow2f(int e) {
+  union { int i; float f; } u;
+  u.i = (e + 127) << 23;
+  return u.f;
+}
+
+/// xs = x 2^k (K values), cneg[b] = -2^-126 sum of xs over block b; k = X_EXP_TOP - exponent(max |x|), clamped.
+/// Gives f = 2^(133 - k).
+static inline float q8_prep(bfloat16 *restrict xs, float *restrict cneg, const bfloat16 *restrict x, int K) {
+  const int16_t *restrict xi = (const int16_t *)x;
+  const aie::vector<int16_t, 64> mask = aie::broadcast<int16_t, 64>(0x7fff);
+  aie::vector<int16_t, 64> m = aie::zeros<int16_t, 64>();
+  for (int i = 0; i < K; i += 64)
+    m = aie::max(m, aie::bit_and(aie::load_v<64>(xi + i), mask));
+  int k = X_EXP_TOP - (aie::reduce_max(m) >> 7);
+  k = k < X_SHIFT_MIN ? X_SHIFT_MIN : (k > X_SHIFT_MAX ? X_SHIFT_MAX : k);
+  union { uint16_t u; bfloat16 b; } tk;
+  tk.u = (uint16_t)((k + 127) << 7);
+  for (int i = 0; i < K; i += 32)
+    aie::store_v(xs + i, aie::mul(aie::load_v<32>(x + i), tk.b).to_vector<bfloat16>());
+  for (int b = 0; b < K / TILE_K; ++b)
+    cneg[b] = aie::reduce_add(acc32_t(aie::load_v<32>(xs + b * TILE_K)).to_vector<float>()) * -pow2f(-126);
+  return pow2f(133 - k);
+}
+
+// The BLOCKS blocks of one chunk: y[PANEL_ROWS] fp32 += sum_b d_b (P'_b + cneg_b) (kernel/asm/q8_blocks.s).
+extern "C" void q8_blocks(const uint8_t *q, const bfloat16 *xs, const uint8_t *d, const float *cneg, float *y);
+static_assert(BLOCKS == 8 && TILE_K == 32 && PANEL_ROWS == 64 && Q_OFF == 1024, "see gen_q8_blocks_asm.py");
+#endif
+
+#if defined(MVM_W_BF16) || defined(MVM_W_Q8)
 
 // act in fp32 (bf16w): act(g) = g sigmoid(z), z = g (silu) or 2 sqrt(2 / pi) (g + 0.044715 g^3) (GELU, tanh form:
 // 1 + tanh(t) = 2 sigmoid(2 t)). sigmoid: e = 2^(-|z| log2 e), r = 1 / (1 + e) by two Newton steps from a linear
@@ -149,7 +194,7 @@ extern "C" void zero_int32(int32_t *p, int32_t n) {
     p[i] = 0;
 }
 
-#ifndef MVM_W_BF16
+#if !defined(MVM_W_BF16) && !defined(MVM_W_Q8)
 /// The picker matrix of q4k::chunk. The core calls it one time.
 extern "C" void make_pick(bfloat16 *pick) { q4k::make_pick(pick); }
 #endif
@@ -180,7 +225,13 @@ inline void launch(uint8_t *restrict w0, uint8_t *restrict w1, bfloat16 *xl, bfl
     aie::set_rounding(rm);
   }
   if (panels > 0) {
-#ifndef MVM_W_BF16
+#ifdef MVM_W_Q8
+    // x 2^k and the block sums, one time a launch (on the stack, bank 0); ya: y of a panel in fp32
+    alignas(aie::vector_decl_align) bfloat16 xs[X_K];
+    alignas(aie::vector_decl_align) float cneg[X_K / TILE_K];
+    alignas(aie::vector_decl_align) float ya[PANEL_ROWS];
+    const float f = mvm_kernel::q8_prep(xs, cneg, xl, chunks * CHUNK_K);
+#elif !defined(MVM_W_BF16)
     // The x part of a chunk is the same for each panel: make it one time (on the stack, bank 0).
     q4k::XChunk xc[X_K / CHUNK_K];
     for (int c = 0; c < chunks; ++c)
@@ -200,6 +251,18 @@ inline void launch(uint8_t *restrict w0, uint8_t *restrict w1, bfloat16 *xl, bfl
         release(w[si], w_prod, 1);
       }
       const mvm_kernel::acc_t y(ya);
+#elif defined(MVM_W_Q8)
+      aie::store_v(ya, aie::zeros<float, 32>());
+      aie::store_v(ya + 32, aie::zeros<float, 32>());
+#pragma clang loop min_iteration_count(1)
+      for (int c = 0; c < chunks; ++c) {
+        const int si = pp[PP_IDX_W];
+        pp[PP_IDX_W] = si ^ 1;
+        acquire_greater_equal(w[si], w_cons, 1);
+        q8_blocks(w[si] + Q_OFF, xs + c * CHUNK_K, w[si], cneg + c * BLOCKS, ya);
+        release(w[si], w_prod, 1);
+      }
+      const mvm_kernel::acc_t y(aie::mul(aie::load_v<PANEL_ROWS>(ya), f));
 #else
       q4k::acc_t y = aie::zeros<accfloat, PANEL_ROWS>();
 #pragma clang loop min_iteration_count(1)
@@ -213,7 +276,7 @@ inline void launch(uint8_t *restrict w0, uint8_t *restrict w1, bfloat16 *xl, bfl
 #endif
       acquire_greater_equal(y_out, y_prod, 1);
       *y_hdr = y_pkt;
-#ifdef MVM_W_BF16
+#if defined(MVM_W_BF16) || defined(MVM_W_Q8)
       {
         // g, u fp32: GLU h = bf16(bf16(act(g)) u); else y = bf16(act(y))
         using namespace mvm_kernel;
@@ -273,8 +336,8 @@ inline void launch(uint8_t *restrict w0, uint8_t *restrict w1, bfloat16 *xl, bfl
 __attribute__((noinline)) static void trace_sync0() { event0(); }
 __attribute__((noinline)) static void trace_sync1() { event1(); }
 
-/// One launch of a core (arguments: mvm_kernel::launch; bf16w has no picker).
-#ifdef MVM_W_BF16
+/// One launch of a core (arguments: mvm_kernel::launch; bf16w and q8w have no picker).
+#if defined(MVM_W_BF16) || defined(MVM_W_Q8)
 extern "C" void mvm_core(uint8_t *restrict w0, uint8_t *restrict w1, bfloat16 *xl, bfloat16 *restrict y_out,
                          const int32_t *restrict rtp, int32_t *restrict pp, int32_t w_prod, int32_t w_cons,
                          int32_t x_prod, int32_t y_prod, int32_t y_cons, int32_t y_pkt) {

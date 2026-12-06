@@ -62,6 +62,27 @@ program = "dqmm_mx dqmm_mxs"
 api = "linear_metadata"
 status = "general"
 
+[designs.q8w]
+namespace = "dqmm_q8w"
+programs = ["dqmm_q8w", "dqmm_q8w_s"]
+kernels = ["dqmm_q8w", "dqmm_q8w_s"]
+seq = "host/dqmm_q8w_seq.hpp"
+config = "configs/q8w.toml"
+tests = ["test_dqmm_q8w"]
+[designs.q8w.asms]
+dqmm_q8w_s = ["kernel/asm/mm_steps.s"]
+[designs.q8w.io]
+in = { x = "bf16", w = "q8w" }
+out = { y = "bf16" }
+notes = "Packed Q8_0 W (the bytes of mvm q8w). linear_metadata(k, L, N, glu, x, w, y), programs dqmm_q8w, dqmm_q8w_s. GLU: gate | up rows by 32 in each panel."
+[[designs.q8w.combo]]
+name = "q8w_default"
+types = { x = "bf16", w = "q8w", y = "bf16" }
+mode = ""
+program = "dqmm_q8w dqmm_q8w_s"
+api = "linear_metadata"
+status = "general"
+
 [presets.dqmm]
 design = "bf16"
 config = "config.toml"
@@ -69,3 +90,7 @@ config = "config.toml"
 [presets.dqmm_mxint8]
 design = "mxint8"
 config = "configs/mxint8.toml"
+
+[presets.dqmm_q8w]
+design = "q8w"
+config = "configs/q8w.toml"
