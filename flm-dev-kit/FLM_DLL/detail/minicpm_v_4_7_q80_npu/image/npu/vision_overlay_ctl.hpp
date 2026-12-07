@@ -59,6 +59,11 @@ public:
         if (v2_) mcv_q80_overlay2::gen_go(seq, op, calls);
         else mcv_q80_overlay::gen_go(seq, op, calls);
     }
+    /// v2: runs of consecutive register writes in the prefix / suffix become blockwrites (same registers and values)
+    void join(npu_sequence& op_seq, npu_sequence* prefix, npu_sequence* suffix) const {
+        if (v2_) mcv_q80_overlay2::join(op_seq, prefix, suffix);
+        else mcv_q80_overlay::join(op_seq, prefix, suffix);
+    }
 
     /// The array must be in the matmul setup before a matmul run or an attention run that enters: switch now if it is not.
     void ensure_mm() {
@@ -71,6 +76,7 @@ public:
             app = mgr_->create_app();
             app.seq()->clear_cmds();
             gen_switch(*app.seq(), OP_MM, from == OP_ATTN ? OP_ATTN : mcv_q80_overlay::OP_NONE);
+            if (v2_) mcv_q80_overlay2::merge_sequence(*app.seq());
             built = true;
         }
         current_ = OP_NONE;

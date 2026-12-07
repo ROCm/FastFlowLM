@@ -120,6 +120,95 @@ inline void gen_switch(npu_sequence& seq, int to, int from) {
     }
 }
 
+constexpr uint32_t OPC_WRITE = 0, OPC_BLOCKWRITE = 1, OPC_MASKWRITE = 3;
+constexpr size_t WRITE_WORDS = 6, MASKWRITE_WORDS = 7;
+
+/// Registers a run of write32s may be merged over: stream switch (core / shim, memtile) and BDs (core, memtile).
+/// BDs are 0x20 apart; a merged run stays inside one BD, as aiecc writes them.
+inline bool mergeable(uint32_t offset, uint32_t& group) {
+    struct range { uint32_t lo, hi, group_bytes; };
+    static constexpr range ranges[] = {
+        {0x3F000, 0x3F300, 0x300}, {0xB0000, 0xB0300, 0x300}, {0x1D000, 0x1D200, 0x20}, {0xA0000, 0xA0600, 0x20}};
+    for (const range& r : ranges) {
+        if (offset >= r.lo && offset < r.hi) {
+            group = (offset - r.lo) / r.group_bytes + (r.lo << 4);
+            return true;
+        }
+    }
+    return false;
+}
+
+/// @brief instruction words `ops` (no header; write32 and maskwrite only, else returned unchanged) with every run of
+///        write32s to consecutive registers of one mergeable group turned into one blockwrite: the same registers,
+///        values and order, about a quarter of the instruction words.
+/// @param count in: the number of instructions; out: the number after merging
+inline std::vector<uint32_t> merge_writes(const uint32_t* ops, size_t n, uint32_t& count) {
+    std::vector<uint32_t> out;
+    out.reserve(n);
+    uint32_t out_count = 0;
+    size_t run_start = 0;   // index in `out` of the open blockwrite, valid when run_len > 0
+    uint32_t run_len = 0, run_addr = 0, run_group = 0;
+    auto close_run = [&] {
+        if (run_len == 0) return;
+        if (run_len == 1) {
+            const uint32_t value = out[run_start + 4];
+            out.resize(run_start);
+            out.insert(out.end(), {OPC_WRITE, 0, run_addr, 0, value, (uint32_t)(WRITE_WORDS * 4)});
+        } else {
+            out[run_start + 3] = (4 + run_len) * 4;
+        }
+        run_len = 0;
+    };
+    size_t i = 0;
+    while (i < n) {
+        if (ops[i] == OPC_WRITE && i + WRITE_WORDS <= n) {
+            const uint32_t addr = ops[i + 2], value = ops[i + 4];
+            uint32_t group = 0;
+            const bool can = mergeable(addr & 0xFFFFF, group);
+            if (run_len > 0 && can && group == run_group && addr == run_addr + 4 * run_len) {
+                out.push_back(value);
+                run_len++;
+            } else {
+                close_run();
+                if (can) {
+                    run_start = out.size();
+                    out.insert(out.end(), {OPC_BLOCKWRITE, 0, addr, 0, value});
+                    run_len = 1;
+                    run_addr = addr;
+                    run_group = group;
+                } else {
+                    out.insert(out.end(), ops + i, ops + i + WRITE_WORDS);
+                }
+                out_count++;
+            }
+            i += WRITE_WORDS;
+        } else if (ops[i] == OPC_MASKWRITE && i + MASKWRITE_WORDS <= n) {
+            close_run();
+            out.insert(out.end(), ops + i, ops + i + MASKWRITE_WORDS);
+            out_count++;
+            i += MASKWRITE_WORDS;
+        } else {
+            return std::vector<uint32_t>(ops, ops + n);
+        }
+    }
+    close_run();
+    count = out_count;
+    return out;
+}
+
+/// @brief `seq` (a switch and / or dispatcher words, built with gen_switch / gen_go) with merge_writes applied
+inline void merge_sequence(npu_sequence& seq) {
+    auto [w, n] = seq.dump();
+    if (n <= 4) return;
+    uint32_t count = w[2];
+    std::vector<uint32_t> merged(w, w + 4);
+    const std::vector<uint32_t> ops = merge_writes(w + 4, n - 4, count);
+    merged.insert(merged.end(), ops.begin(), ops.end());
+    merged[2] = count;
+    merged[3] = (uint32_t)(merged.size() << 2);
+    seq.from_vector(merged);
+}
+
 /// @brief dispatcher words + go lock: what every run of `op` needs, appended to `seq`
 /// @param calls how many times each core calls the op's kernel in this run
 ///              (mm: N / tile_N strips; attention: segments x heads / 4)
@@ -145,8 +234,10 @@ inline void join(npu_sequence& op_seq, npu_sequence* prefix, npu_sequence* suffi
     uint32_t count = op_words[2];
     auto add = [&](uint32_t* w, size_t n) {
         if (n <= 4) return;
-        count += w[2];
-        joined.insert(joined.end(), w + 4, w + n);
+        uint32_t c = w[2];
+        const std::vector<uint32_t> merged = merge_writes(w + 4, n - 4, c);
+        count += c;
+        joined.insert(joined.end(), merged.begin(), merged.end());
     };
     if (prefix) { auto [w, n] = prefix->dump(); add(w, n); }
     joined.insert(joined.end(), op_words + 4, op_words + op_len);

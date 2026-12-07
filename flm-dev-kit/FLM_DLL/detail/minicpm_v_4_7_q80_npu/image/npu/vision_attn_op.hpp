@@ -658,7 +658,7 @@ private:
         // one attn() call per core per (segment, 4-head group)
         ov_->gen_go(pre, op, (uint32_t)(n * (heads_ / vision_attn_tiles::HEADS_PER_PASS)));
         if (leave) ov_->gen_switch(suf, mcv_q80_overlay::OP_MM, op);
-        mcv_q80_overlay::join(*s.ov_app[i].seq(), &pre, &suf);
+        ov_->join(*s.ov_app[i].seq(), &pre, &suf);
         if (head_perm) s.ov_perm[i].assign(head_perm, head_perm + heads_); else s.ov_perm[i].clear();
         s.ov_have[i] = true;
         return s.ov_app[i];

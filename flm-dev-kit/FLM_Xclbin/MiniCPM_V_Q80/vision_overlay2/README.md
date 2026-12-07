@@ -15,6 +15,9 @@ What differs from `../vision_overlay`:
   chunks, so the core's w ping/pong selector is kept across calls; every switch to the matmul restarts the core DMA's
   w chain at its first buffer and writes the restart word, and the dispatcher then resets the selector
   (`mm_reset_w()`). Same rule as `../prefill_overlay`.
+* Switch words as blockwrites: in a switch, every run of write32s to consecutive stream-switch or BD registers (one BD at
+  a time, as aiecc writes them) becomes one blockwrite (`merge_writes`): the same registers, values and order, in under
+  half the instructions (mm <- attn: 3,986 -> 1,792). The command processor's time per instruction was most of a switch.
 * Host tables in `namespace mcv_q80_overlay2` / `mcv_q80_overlay2_layout`; `make engine` writes
   `vision_overlay2.hpp`, `vision_overlay2_configs.hpp` and `vision_overlay2_layout.hpp` into the engine.
 * Core memory: mm buffers 0x0C00-0xECC0 (RTP 0xEC80), dispatcher words 0xECC0, attention static data after the
