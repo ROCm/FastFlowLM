@@ -826,6 +826,36 @@ buffer<bf16> minicpm_v_4_7_q80_npu::Impl::prefill(std::vector<int>& ids, void* p
 ///        The tower's rows overwrite the image_token_id rows in order, bypassing the
 ///        embedding table (ADDING_A_NEW_MODEL.md S7). Positions are MiniCPM's canvas
 ///        m-rope (image/mrope.hpp) whenever images are present.
+/// FLM_MINICPM_V_PREFILL_HASH=1: one stderr line per prefill with 64-bit FNV-1a hashes (per 8-byte word) of what the
+/// prefill leaves behind: the first logits, the last layer's hidden rows, every linear layer's conv + recurrent state
+/// and every attention layer's K / V rows of this prompt (host copies, which every prefill path keeps current).
+/// For A/B identity checks only.
+void minicpm_v_4_7_q80_npu::Impl::_prefill_hash(int L, int L_begin, buffer<bf16>& hidden){
+    auto fnv = [](uint64_t h, const void* p, size_t bytes) {
+        const uint8_t* b = static_cast<const uint8_t*>(p);
+        size_t i = 0;
+        for (; i + 8 <= bytes; i += 8) { uint64_t w; std::memcpy(&w, b + i, 8); h = (h ^ w) * 1099511628211ull; }
+        for (; i < bytes; i++) h = (h ^ b[i]) * 1099511628211ull;
+        return h;
+    };
+    const uint64_t seed = 1469598103934665603ull;
+    const uint64_t h_logits = fnv(seed, this->logits_valid.data(), (size_t)desc.vocab_size * sizeof(bf16));
+    const uint64_t h_hidden = fnv(seed, hidden.data(), (size_t)L * desc.D * sizeof(bf16));
+    uint64_t h_state = seed, h_kv = seed;
+    for (int i = 0; i < (int)desc.num_hidden_layers; i++){
+        buffer<bf16>& c = this->kv_caches[i];
+        if (is_attn_layer(i)){
+            h_kv = fnv(h_kv, c.data() + (size_t)L_begin * desc.DK, (size_t)L * desc.DK * sizeof(bf16));
+            h_kv = fnv(h_kv, c.data() + c.size() / 2 + (size_t)L_begin * desc.DV, (size_t)L * desc.DV * sizeof(bf16));
+        }
+        else {
+            h_state = fnv(h_state, c.data(), desc.get_linear_cache_size());
+        }
+    }
+    std::fprintf(stderr, "[MCVHASH] L=%d L_begin=%d logits=%016llx hidden=%016llx state=%016llx kv=%016llx\n", L, L_begin,
+                 (unsigned long long)h_logits, (unsigned long long)h_hidden, (unsigned long long)h_state, (unsigned long long)h_kv);
+}
+
 buffer<bf16> minicpm_v_4_7_q80_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* payload){
     int L_in = ids.size();
     mcv_q80_nan::begin_prefill(L_in);
@@ -903,6 +933,8 @@ buffer<bf16> minicpm_v_4_7_q80_npu::Impl::_prefill_with_mm(std::vector<int>& ids
     int n_attn = 0, n_linear = 0;
     const bool prof = mcv_q80_prof::on();
     double prof_attn_ms = 0, prof_linear_ms = 0;
+    const int L_begin_in = this->current_context_length;
+    if (mcv_q80_prof::fine()) mcv_q80_prof::pf().clear();
     for (int layer_idx = 0; layer_idx < desc.num_hidden_layers; layer_idx++) {
         time_utils::time_point t0 = time_utils::now();
         pctx->forward(layer_idx, hidden_states, L_in, proj_weights[layer_idx], rms_weights[layer_idx], rope_rms_weights[layer_idx], kv_caches[layer_idx], input_idx, alpha_proj_cpu[layer_idx], beta_proj_cpu[layer_idx], this->current_context_length);
@@ -937,6 +969,11 @@ buffer<bf16> minicpm_v_4_7_q80_npu::Impl::_prefill_with_mm(std::vector<int>& ids
         mcv_q80_prof::emit("eng.layers", time_utils::duration_ns(start, t_layers).first / 1e6,
                            "L=" + std::to_string(L_in) + " attn=" + std::to_string(prof_attn_ms) + " linear=" + std::to_string(prof_linear_ms));
     }
+    if (mcv_q80_prof::fine()){
+        mcv_q80_prof::emit("eng.pf_stages", time_utils::duration_ns(start, t_layers).first / 1e6,
+                           "L=" + std::to_string(L_in) + " " + mcv_q80_prof::pf().dump());
+        mcv_q80_prof::pf().clear();
+    }
 
     if (const char* tf = std::getenv("FLM_TF_HIDDEN_FILE")){
         tf_append(tf, "TFH1", &ids, L_in, desc.D, hidden_states.data());
@@ -949,6 +986,9 @@ buffer<bf16> minicpm_v_4_7_q80_npu::Impl::_prefill_with_mm(std::vector<int>& ids
     prof_t = mcv_q80_prof::now();
     get_logits(predict);
     mcv_q80_prof::since("eng.lm_head", prof_t);
+    if (std::getenv("FLM_MINICPM_V_PREFILL_HASH")){
+        this->_prefill_hash(L_in, L_begin_in, hidden_states);
+    }
     // only the last row's logits exist; score against logits.npy[-1]
     MINICPM_V_DUMP("logits_last", logits_valid.data(), 1, desc.vocab_size);
     minicpm_v_q80_cpu::dumper().active = false;

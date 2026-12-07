@@ -120,6 +120,7 @@ struct minicpm_v_4_7_q80_npu::Impl{
     buffer<bf16> forward(int ids);
     buffer<bf16> prefill(std::vector<int>& ids, void* payload = nullptr);
     buffer<bf16> _prefill_with_mm(std::vector<int>& ids, void* payload = nullptr);
+    void _prefill_hash(int L, int L_begin, buffer<bf16>& hidden);
 
     void set_context_length(int L, int new_general_token_idx);
     void load_weights(Q4NX& q4nx);

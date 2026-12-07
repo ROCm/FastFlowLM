@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "minicpm_v_q80_nan_trace.hpp"
+#include "minicpm_v_q80_profile.hpp"
 #include <immintrin.h>
 #include <omp.h>
 #include "npu_utils/npu_utils.hpp"
@@ -441,7 +442,16 @@ struct minicpm_v_q80_mm_bfp16 {
             }
         }
         const size_t row_bytes = mcv_q80_mm::x_bytes(16, K) / 16;
+        const auto t_sync = mcv_q80_prof::fine() ? mcv_q80_prof::clock::now() : mcv_q80_prof::clock::time_point{};
         mcv_q80_npu::sync_to_device_range(xb[s], (size_t)r0 * row_bytes, (size_t)(end - r0) * row_bytes);
+        if (mcv_q80_prof::fine()) mcv_q80_prof::pf_add("sub:xsync", mcv_q80_prof::ms_between(t_sync, mcv_q80_prof::clock::now()));
+    }
+
+    /// FLM_MCV_PF_DEVTIME=1 (with FLM_MINICPM_V_PROFILE=2, diagnostic only): start() waits for its runs at once and adds
+    /// start -> done under dev:<projection>, so the array time of each projection is seen alone (no overlap with the host)
+    static bool devtime() {
+        static const bool v = [] { const char* e = std::getenv("FLM_MCV_PF_DEVTIME"); return e != nullptr && std::atoi(e) == 1; }();
+        return v && mcv_q80_prof::fine();
     }
 
     npu_app& app_for(int p, uint32_t R, uint32_t round0, size_t y_base, uint32_t ldy) {
@@ -470,11 +480,16 @@ struct minicpm_v_q80_mm_bfp16 {
         pending_t pend;
         pend.p = p; pend.r0 = r0; pend.n = n; pend.y = &y; pend.w = &w; pend.y_base = y_base; pend.ldy = ldy;
         uint32_t done = 0;
+        const auto t_dev = devtime() ? mcv_q80_prof::clock::now() : mcv_q80_prof::clock::time_point{};
         for (uint32_t c = 0; c < calls; c++) {
             const uint32_t R = (total - done + (calls - c) - 1) / (calls - c);
             pend.runs.emplace_back(app_for(p, R, first + done, y_base, ldy).create_run(y, xb[pi.slot], w));
             pend.runs.back().start();
             done += R;
+        }
+        if (devtime()) {
+            for (auto& r : pend.runs) flm::npu::wait_for_completion(r, "minicpm-v bfp16 mm devtime");
+            mcv_q80_prof::pf_add((std::string("dev:") + pi.name).c_str(), mcv_q80_prof::ms_between(t_dev, mcv_q80_prof::clock::now()));
         }
         return pend;
     }

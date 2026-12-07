@@ -215,6 +215,24 @@ namespace minicpm_v_q80_cpu {
     ///       decode on that loaded box).
     inline int prefill_threads() { return mcv_q80_host_team_threads(); }
 
+    /// \brief FLM_MINICPM_V_PREFILL_V2=<level> (default 0 = the original prefill). Every level is exact (same bytes out) and
+    ///        includes the levels below it: 1 = threaded attention gate passes, dynamic conv rows; 2 = grow-only prefill
+    ///        scratch of at least 1024 rows; 3 = whole-head delta-rule units; 4 = the pipelined linear layer with 256-row
+    ///        groups (also for 256 < L <= 512).
+    inline int pf_v2() {
+        static const int v = [] { const char* e = std::getenv("FLM_MINICPM_V_PREFILL_V2"); return e ? std::max(0, std::atoi(e)) : 0; }();
+        return v;
+    }
+
+    /// \brief level >= 2: a prefill scratch sized for `have` rows is kept for a prompt that needs `need` rows if it is big
+    ///        enough and at most max(2 * need, 2048) rows (bounded memory); below level 2 it is reallocated as before
+    inline bool scratch_keep(size_t have, size_t need) {
+        return pf_v2() >= 2 && have >= need && have <= std::max<size_t>(2 * need, 2048);
+    }
+
+    /// \brief rows to allocate for a prompt of `need` (L_padded) rows: at least 1024 at level >= 2
+    inline int scratch_rows(int need) { return pf_v2() >= 2 ? std::max(need, 1024) : need; }
+
     // ---------------------------------------------------------------------------------
     // The on-device block format. This is the executable specification of it.
     //
@@ -650,8 +668,8 @@ namespace minicpm_v_q80_cpu {
         assert(dh % 16 == 0 && C % dh == 0 && dh <= 256);
         const __m512 one = _mm512_set1_ps(1.0f);
         const int heads = C / dh;
-        #pragma omp parallel for num_threads(prefill_threads()) schedule(static)
-        for (int l = 0; l < L; l++) {
+        // one row of the output; rows are independent, so how they are dealt to threads does not change any byte
+        auto row = [&](int l) {
             for (int h = 0; h < heads; h++) {
                 __m512 v[16];   // dh / 16 <= 16
                 __m512 sq = _mm512_setzero_ps();
@@ -680,6 +698,14 @@ namespace minicpm_v_q80_cpu {
                     }
                 }
             }
+        };
+        if (pf_v2() >= 1) {
+            // level 1: small dynamic chunks; the team's fast and slow cores then finish together
+            #pragma omp parallel for num_threads(prefill_threads()) schedule(dynamic, 4)
+            for (int l = 0; l < L; l++) row(l);
+        } else {
+            #pragma omp parallel for num_threads(prefill_threads()) schedule(static)
+            for (int l = 0; l < L; l++) row(l);
         }
     }
 
@@ -747,10 +773,11 @@ namespace minicpm_v_q80_cpu {
     /// \param beta  [L, Hv] fp32, sigmoid(b)
     /// \note Parallel over (head, 16-wide value slab): a slab of S is DK x 16 floats, stays
     ///       in L1 across tokens, and the update is independent per value column.
-    inline void gated_delta_net(bf16* out, float* S, const bf16* qkv, int ld,
-                                int q_off, int k_off, int v_off,
-                                const float* alpha, const float* beta,
-                                int L, int Hqk, int Hv, int DK, int DV) {
+    template <int SG>
+    inline void gated_delta_net_sg(bf16* out, float* S, const bf16* qkv, int ld,
+                                   int q_off, int k_off, int v_off,
+                                   const float* alpha, const float* beta,
+                                   int L, int Hqk, int Hv, int DK, int DV) {
         assert(Hv % Hqk == 0 && DV % 16 == 0);
         const int   groups = Hv / Hqk;
         const int   slabs  = DV / 16;
@@ -763,7 +790,6 @@ namespace minicpm_v_q80_cpu {
         // Token t's rank-1 update and token t+1's decay share one sweep over S (one load and
         // one store per row instead of two of each); the state is stored after the update, and
         // the last token's "next decay" is 1.0f, which is exact.
-        constexpr int SG = GDN_SLABS;
         assert(slabs % SG == 0 && DK % 16 == 0);
         const int units = Hv * (slabs / SG);
 
@@ -843,6 +869,19 @@ namespace minicpm_v_q80_cpu {
                     }
                 }
             }
+        }
+    }
+
+    /// \brief the delta rule with GDN_SLABS slabs per work unit; level >= 3 of FLM_MINICPM_V_PREFILL_V2: one unit per
+    ///        whole value head (same bytes, see gated_delta_net_sg)
+    inline void gated_delta_net(bf16* out, float* S, const bf16* qkv, int ld,
+                                int q_off, int k_off, int v_off,
+                                const float* alpha, const float* beta,
+                                int L, int Hqk, int Hv, int DK, int DV) {
+        if (pf_v2() >= 3 && DV == 128) {
+            gated_delta_net_sg<8>(out, S, qkv, ld, q_off, k_off, v_off, alpha, beta, L, Hqk, Hv, DK, DV);
+        } else {
+            gated_delta_net_sg<GDN_SLABS>(out, S, qkv, ld, q_off, k_off, v_off, alpha, beta, L, Hqk, Hv, DK, DV);
         }
     }
 
