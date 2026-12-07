@@ -147,20 +147,42 @@ void mask_tail(bf16*__restrict pS, int k_base, int L_valid) {
     }
 }
 
+// Writes one 16x16 block (held as 8 vectors of two rows) back in the order PV wants: per 8-row half,
+// [key group][row % 8][key % 8].
+static inline void store_reordered(bf16*__restrict p, const aie::vector<bf16, 32> (&L)[8]) {
+    _Pragma("clang loop unroll(full)")
+    for (int h = 0; h < 2; h++){
+        const aie::vector<bf16, 64> S0 = aie::concat(L[4 * h], L[4 * h + 1]);
+        const aie::vector<bf16, 64> S1 = aie::concat(L[4 * h + 2], L[4 * h + 3]);
+        aie::store_v(p + 128 * h, aie::filter_even(S0, 8));
+        aie::store_v(p + 128 * h + 32, aie::filter_even(S1, 8));
+        aie::store_v(p + 128 * h + 64, aie::filter_odd(S0, 8));
+        aie::store_v(p + 128 * h + 96, aie::filter_odd(S1, 8));
+    }
+}
+
 // Row max over N 16x16 score blocks: an element-wise max across the blocks (two rows per 32-lane vector), then the
 // 16 row reductions together by four fold steps (max of the even and odd chunks of 8, 4, 2, 1 lanes), all in
 // registers, and one max with m. Max is exact, so only the sign of a zero max could depend on the reduction order.
+// Each block is also written back reordered for PV (the old reorder_s pass); attn_softmax works in that order.
 void rowmax_blocks(bf16*__restrict pS, bf16* m, int N) {
     aie::vector<bf16, 32> P[8];
+    aie::vector<bf16, 32> L[8];
     _Pragma("clang loop unroll(full)")
-    for (int k = 0; k < 8; k++)
-        P[k] = aie::load_v<32>(pS + 32 * k);
-    const bf16 *p = pS;
+    for (int k = 0; k < 8; k++){
+        L[k] = aie::load_v<32>(pS + 32 * k);
+        P[k] = L[k];
+    }
+    store_reordered(pS, L);
+    bf16 *p = pS;
     for (int b = 1; b < N; b++){
         p += 256;
         _Pragma("clang loop unroll(full)")
-        for (int k = 0; k < 8; k++)
-            P[k] = aie::max(P[k], aie::load_v<32>(p + 32 * k));
+        for (int k = 0; k < 8; k++){
+            L[k] = aie::load_v<32>(p + 32 * k);
+            P[k] = aie::max(P[k], L[k]);
+        }
+        store_reordered(p, L);
     }
     aie::vector<bf16, 16> A[8];
     _Pragma("clang loop unroll(full)")
@@ -199,28 +221,6 @@ void calculate_c(float* c, bf16* prev_m_local, bf16* new_m_local) {
 // (-mllvm --aie-force-postpipeliner) slows the QK / FV mac loops here.
 extern "C" void attn_softmax(bf16*__restrict pS, const bf16* new_m_local, int N);
 inline void softmax(bf16* pS, bf16* new_m_local, int N) { attn_softmax(pS, new_m_local, N); }
-
-void reorder_s(bf16*__restrict pS, int N) {
-
-    for (int i = 0; i < N; i++){
-        bf16 *pS1 = pS + i * 256;
-        for (int t = 0; t < 2; t++){
-            aie::vector<bf16, 64> S0 = aie::load_v<64>(pS1);
-            aie::vector<bf16, 32> S00 = aie::filter_even(S0, 8);
-            aie::vector<bf16, 32> S01 = aie::filter_odd(S0, 8);
-            aie::vector<bf16, 64> S1 = aie::load_v<64>(pS1 + 64);
-            aie::vector<bf16, 32> S10 = aie::filter_even(S1, 8);
-            aie::vector<bf16, 32> S11 = aie::filter_odd(S1, 8);
-
-            S0 = aie::concat(S00, S10);
-            S1 = aie::concat(S01, S11);
-            aie::store_v(pS1, S0);
-            pS1 += 64;
-            aie::store_v(pS1, S1);
-            pS1 += 64;
-        }
-    }
-}
 
 void calculate_l_and_y(float* y, float* l, float* c, bf16*__restrict pS, int N, bool y_zero) {
     // calculate l

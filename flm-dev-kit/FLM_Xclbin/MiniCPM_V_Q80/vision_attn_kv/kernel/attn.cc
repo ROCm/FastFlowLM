@@ -159,9 +159,6 @@ extern "C" {
 #ifndef EXP_NO_C
                     calculate_c(c_local + q_index, prev_m_local + q_index, new_m_local + q_index);
 #endif
-#ifndef EXP_NO_REORDER
-                    reorder_s(st, nb);
-#endif
 #ifndef EXP_NO_LY
                     calculate_l_and_y(y + q_index * dh, l_local + q_index, c_local + q_index, st, nb, j == 0);
 #endif
