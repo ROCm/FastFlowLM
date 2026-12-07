@@ -703,6 +703,7 @@ prefill projections, and the vision tower is unchanged.
 | `layer_rows5.xclbin` | `xclbins-MiniCPM_V_Q80_decoding_batch_QWEN3_5_08B_Q80_SL_B5` | Peano |
 | `layer_rows8.xclbin` | `xclbins-MiniCPM_V_Q80_decoding_batch_QWEN3_5_08B_Q80_SL_B8` | Peano |
 | `mm_bfp16.xclbin` | `xclbins-MiniCPM_V_BF16_bfp16_mm` | Peano |
+| `prefill_overlay.xclbin` | `xclbins-MiniCPM_V_Q80_prefill_overlay` | Peano |
 | `vision_attn.xclbin` | `xclbins-MiniCPM_V_BF16_vision_attn` | Peano |
 | `vision_attn_kv.xclbin` | `xclbins-MiniCPM_V_BF16_vision_attn_kv` | Peano |
 | `vision_mm_a.xclbin` | `xclbins-MiniCPM_V_BF16_vision_mm` | Peano |
@@ -723,6 +724,11 @@ slots (5 or fewer: `layer_rows5`, 6 to 8: `layer_rows8`).
 `vision_overlay.xclbin` (`FLM_Xclbin/MiniCPM_V_Q80/vision_overlay`) holds `vision_mm_p` and `vision_attn_kv` (64- and
 48-row q tiles) in one xclbin, switched by register writes; used only with `FLM_MINICPM_V_VISION_V2=3|4`. Its inputs
 `MiniCPM_V_Q80/vision_mm_p` and `MiniCPM_V_Q80/vision_attn_kv` are built but not shipped.
+
+`prefill_overlay.xclbin` (`FLM_Xclbin/MiniCPM_V_Q80/prefill_overlay`) holds the prefill matmul (`bfp16_mm`, built with a
+3 KB stack) and the prefill attention (`gated_attention_prefill_chunked`) in one xclbin, switched by register writes; used
+only with `FLM_MINICPM_V_PREFILL_V2=6` (else `mm_bfp16.xclbin` + `attn_bfp16c.xclbin`). Its inputs
+`MiniCPM_V_Q80/bfp16_mm` and `MiniCPM_V_Q80/gated_attention_prefill_chunked` are built but not shipped.
 
 #### `minicpm-v-4.7-moe:35b-a3b` → `MiniCPM-V-4.7-35B-A3B-NPU2`
 
