@@ -8,9 +8,10 @@
 //     ids-file: whitespace separated token ids (one prompt)
 //     logits-out: float32 little endian, vocab values
 //   prints: load_ms, prefill_ms, decode tok/s, and the greedy token ids on one line ("greedy: ...")
-//   --spec --draft DIR enables DSpark with sequential target verification. LFM3_SPEC=host selects the CPU drafter.
+//   --spec --draft DIR enables DSpark. LFM3_SPEC=host selects the CPU drafter.
 //   With no --draft, read the draft weights and configuration from --pkg.
 //   --lm8-input FILE compares the NPU and CPU heads using consecutive BF16 blocks of eight 2048-wide hidden rows.
+//   FLM_DSPARK_VERIFY=8 forces the 8-row overlay (auto-loaded when verify.xclbin is present; =1 disables it). With --teacher, write a blockwise trace or run --hammer8 N layer trials.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -81,9 +82,12 @@ static int check_lm8(lfm3_npu& engine, const std::string& path) {
 int main(int argc, char** argv) {
     std::string pkg, ids_file, logits_out, draft_pkg, lm8_input;
     int greedy = 0, max_length = 4096;
+    int hammer8 = 0;
     int eos_token_id = 124900;   // <|im_end|>
     const char* spec_mode = std::getenv("LFM3_SPEC");
-    bool use_spec = spec_mode && (std::strcmp(spec_mode, "host") == 0 || std::strcmp(spec_mode, "npu") == 0);
+    const char* verify_mode = std::getenv("FLM_DSPARK_VERIFY");
+    const bool verify8 = verify_mode && std::strcmp(verify_mode, "8") == 0;
+    bool use_spec = verify8 || (spec_mode && (std::strcmp(spec_mode, "host") == 0 || std::strcmp(spec_mode, "npu") == 0));
     bool split_prefill = false, use_npu = false;
     std::string xroot, teacher_file, trace_out;
     int grow_to = 0;
@@ -99,6 +103,7 @@ int main(int argc, char** argv) {
         else if (a == "--spec") use_spec = true;
         else if (a == "--draft") draft_pkg = next();
         else if (a == "--lm8-input") lm8_input = next();
+        else if (a == "--hammer8") hammer8 = std::stoi(next());
         else if (a == "--eos-token") eos_token_id = std::stoi(next());
         else if (a == "--state-test") state_test = true;              // saved-state API: read, decode, write back, decode again; split restore after clear_context
         else if (a == "--ckpt-test") ckpt_test = true;                // checkpoint after the prefill, decode N, restore, decode N again: must match
@@ -188,13 +193,32 @@ int main(int argc, char** argv) {
         // teacher forcing: the logits after each forced token, for comparing two engines step by step without greedy divergence
         std::vector<int> forced;
         { std::ifstream f(teacher_file); int v; while (f >> v) forced.push_back(v); }
+        if (forced.empty()) {
+            std::fprintf(stderr, "no teacher ids in %s\n", teacher_file.c_str());
+            return 2;
+        }
+        constexpr int width = 8;
+        if (hammer8 > 0) {
+            if (forced.size() < width) {
+                std::fprintf(stderr, "--hammer8 requires at least eight teacher tokens\n");
+                return 2;
+            }
+            engine.verify8_hammer(forced.data(), hammer8);
+            return 0;
+        }
         std::ofstream fo(trace_out, std::ios::binary);
+        if (!fo) {
+            std::fprintf(stderr, "cannot open logits trace %s\n", trace_out.c_str());
+            return 2;
+        }
         t = std::chrono::steady_clock::now();
-        for (int tk : forced) {
-            buffer<bf16> l = engine.forward(tk);
-            std::vector<float> f(V);
-            for (size_t i = 0; i < V; i++) f[i] = (float)l[i];
-            fo.write(reinterpret_cast<const char*>(f.data()), V * sizeof(float));
+        const size_t stride = verify8 ? width : 1;
+        std::vector<float> f(V * stride);
+        for (size_t i = 0; i < forced.size(); i += stride) {
+            const size_t rows = std::min(stride, forced.size() - i);
+            const auto l = verify8 ? engine.verify8_forward(forced.data() + i, static_cast<int>(rows)) : engine.forward(forced[i]);
+            for (size_t j = 0; j < V * rows; ++j) f[j] = static_cast<float>(l[j]);
+            fo.write(reinterpret_cast<const char*>(f.data()), V * rows * sizeof(float));
         }
         std::fprintf(stderr, "teacher_ms,%.0f,tokens,%zu\n", ms_since(t), forced.size());
         return 0;

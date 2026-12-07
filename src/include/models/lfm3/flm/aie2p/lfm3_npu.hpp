@@ -69,6 +69,10 @@ public:
     void load_dspark(const std::string& package_dir);
     /// \brief Run the target's final norm and projection on 8 hidden rows.
     buffer<bf16> run_lm_head_8(const buffer<bf16>& hidden, bool on_npu);
+    /// \brief Force and commit up to eight input tokens for verify-layer diagnostics.
+    buffer<bf16> verify8_forward(const int* ids, int rows);
+    /// \brief Repeat representative verify layers from the same cache state.
+    void verify8_hammer(const int* ids, int count);
     /// \brief Generate up to max_tokens after the pending anchor. The final output remains pending.
     std::vector<int> speculate_greedy(int anchor, int max_tokens, int eos_token_id);
 private:

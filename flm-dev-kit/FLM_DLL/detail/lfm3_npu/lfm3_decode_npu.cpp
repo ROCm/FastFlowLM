@@ -234,6 +234,7 @@ buffer<bf16> lfm3_npu::Impl::decode_token(int id) {
     }
 
     const bool capture_taps = begin_dspark_taps(1);
+    const auto* dump_dir = decode_dump_dir();
     for (uint32_t li = 0; li < desc.num_hidden_layers; li++) {
         const auto t0 = clk::now();
         const lfm3_layer_weights& w = layers[li];
@@ -351,6 +352,10 @@ buffer<bf16> lfm3_npu::Impl::decode_token(int id) {
                 need_host();
                 record_dspark_tap(slot, x.data(), 1);
             }
+        }
+        if (dump_dir) {
+            need_host();
+            dump_decode_layer(dump_dir, li, x.data(), 1);
         }
     }
 
