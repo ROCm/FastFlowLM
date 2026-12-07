@@ -34,6 +34,8 @@
 #define Q4M_VNNI_AVX512 0
 #endif
 
+#include "qwen4_moe_iq_vnni.hpp"
+
 namespace q4m {
 namespace vnni {
 
@@ -844,25 +846,44 @@ inline void eval_q2_a32_dual_row_vnni(
 
 // ============================================================================
 // Unified Layer Host-MoE Container (zero-copy mmap view into model.q4nx)
+// Supports Q3_A32_256, Q2_A32_256, and all 7 ggml IQ* codebook formats.
 // ============================================================================
 struct LayerHostMoe {
-    bool up_is_q2 = false;
-    bool down_is_q2 = false;
+    MoeWeightFmt up_fmt   = MoeWeightFmt::NONE;
+    MoeWeightFmt gate_fmt = MoeWeightFmt::NONE;
+    MoeWeightFmt down_fmt = MoeWeightFmt::NONE;
     // Non-owning view pointers into mmap'd model.q4nx
-    const Q3A32SuperBlock* up_q3 = nullptr;
-    const Q3A32SuperBlock* gate_q3 = nullptr;
-    const Q3A32SuperBlock* down_q3 = nullptr;
-    const Q2A32SuperBlock* up_q2 = nullptr;
-    const Q2A32SuperBlock* gate_q2 = nullptr;
-    const Q2A32SuperBlock* down_q2 = nullptr;
-    size_t up_stride_per_exp = 0;
-    size_t dn_stride_per_exp = 0;
+    const uint8_t* up_raw   = nullptr;
+    const uint8_t* gate_raw = nullptr;
+    const uint8_t* down_raw = nullptr;
+    size_t up_row_bytes   = 0;
+    size_t gate_row_bytes = 0;
+    size_t dn_row_bytes   = 0;
+    size_t up_exp_bytes   = 0;
+    size_t gate_exp_bytes = 0;
+    size_t dn_exp_bytes   = 0;
 
     bool valid() const {
-        if (up_stride_per_exp == 0 || dn_stride_per_exp == 0) return false;
-        const bool ug_ok = up_is_q2 ? (up_q2 != nullptr && gate_q2 != nullptr) : (up_q3 != nullptr && gate_q3 != nullptr);
-        const bool dn_ok = down_is_q2 ? (down_q2 != nullptr) : (down_q3 != nullptr);
-        return ug_ok && dn_ok;
+        return up_fmt != MoeWeightFmt::NONE && gate_fmt != MoeWeightFmt::NONE && down_fmt != MoeWeightFmt::NONE &&
+               up_raw != nullptr && gate_raw != nullptr && down_raw != nullptr &&
+               up_row_bytes > 0 && gate_row_bytes > 0 && dn_row_bytes > 0 &&
+               up_exp_bytes > 0 && gate_exp_bytes > 0 && dn_exp_bytes > 0;
+    }
+
+    bool up_uses_q8k()   const { return is_iq_fmt(up_fmt); }
+    bool gate_uses_q8k() const { return is_iq_fmt(gate_fmt); }
+    bool down_uses_q8k() const { return is_iq_fmt(down_fmt); }
+    bool needs_q8k_in()  const { return up_uses_q8k() || gate_uses_q8k(); }
+    bool needs_q64_in()  const { return !up_uses_q8k() || !gate_uses_q8k(); }
+};
+
+struct HostMoeQuantIn {
+    QuantXGroup64I8 q64;
+    QuantXQ8K       q8k;
+
+    inline void quantize_for(const float* x, int dim, const LayerHostMoe& exps) {
+        if (exps.needs_q64_in()) q64.quantize(x, dim);
+        if (exps.needs_q8k_in()) q8k.quantize(x, dim);
     }
 };
 
@@ -944,6 +965,71 @@ inline void eval_q2_dual_row_dispatch(
     }
 }
 
+// Unified single-row & dual-row evaluators across Q3_A32, Q2_A32, and all 7 ggml IQ* formats.
+template <int M_TOK>
+inline void eval_any_row_m(
+    MoeWeightFmt fmt, float* out_m, const uint8_t* w_row,
+    const QuantXGroup64I8* const x64[M_TOK], const QuantXQ8K* const x8k[M_TOK], int cols
+) {
+    if (fmt == MoeWeightFmt::Q3_A32) {
+        eval_q3_a32_row_vnni<M_TOK>(out_m, reinterpret_cast<const Q3A32SuperBlock*>(w_row), x64, cols);
+    } else if (fmt == MoeWeightFmt::Q2_A32) {
+        eval_q2_a32_row_vnni<M_TOK>(out_m, reinterpret_cast<const Q2A32SuperBlock*>(w_row), x64, cols);
+    } else {
+        eval_iq_row_m<M_TOK>(fmt, out_m, w_row, x8k, cols);
+    }
+}
+
+template <int M_TOK>
+inline void eval_any_dual_row_m(
+    MoeWeightFmt fmt, float* out0_m, float* out1_m,
+    const uint8_t* w0_row, const uint8_t* w1_row,
+    const QuantXGroup64I8* const x64[M_TOK], const QuantXQ8K* const x8k[M_TOK], int cols
+) {
+    if (fmt == MoeWeightFmt::Q3_A32) {
+        eval_q3_a32_dual_row_vnni<M_TOK>(out0_m, out1_m,
+            reinterpret_cast<const Q3A32SuperBlock*>(w0_row),
+            reinterpret_cast<const Q3A32SuperBlock*>(w1_row), x64, cols);
+    } else if (fmt == MoeWeightFmt::Q2_A32) {
+        eval_q2_a32_dual_row_vnni<M_TOK>(out0_m, out1_m,
+            reinterpret_cast<const Q2A32SuperBlock*>(w0_row),
+            reinterpret_cast<const Q2A32SuperBlock*>(w1_row), x64, cols);
+    } else {
+        eval_iq_dual_row_m<M_TOK>(fmt, out0_m, out1_m, w0_row, w1_row, x8k, cols);
+    }
+}
+
+inline void eval_any_row_dispatch(
+    MoeWeightFmt fmt, float* out_m, const uint8_t* w_row,
+    const QuantXGroup64I8* const* x64, const QuantXQ8K* const* x8k, int m, int cols
+) {
+    if (fmt == MoeWeightFmt::Q3_A32) {
+        eval_q3_row_dispatch(out_m, reinterpret_cast<const Q3A32SuperBlock*>(w_row), x64, m, cols);
+    } else if (fmt == MoeWeightFmt::Q2_A32) {
+        eval_q2_row_dispatch(out_m, reinterpret_cast<const Q2A32SuperBlock*>(w_row), x64, m, cols);
+    } else {
+        eval_iq_row_dispatch(fmt, out_m, w_row, x8k, m, cols);
+    }
+}
+
+inline void eval_any_dual_row_dispatch(
+    MoeWeightFmt fmt, float* out0_m, float* out1_m,
+    const uint8_t* w0_row, const uint8_t* w1_row,
+    const QuantXGroup64I8* const* x64, const QuantXQ8K* const* x8k, int m, int cols
+) {
+    if (fmt == MoeWeightFmt::Q3_A32) {
+        eval_q3_dual_row_dispatch(out0_m, out1_m,
+            reinterpret_cast<const Q3A32SuperBlock*>(w0_row),
+            reinterpret_cast<const Q3A32SuperBlock*>(w1_row), x64, m, cols);
+    } else if (fmt == MoeWeightFmt::Q2_A32) {
+        eval_q2_dual_row_dispatch(out0_m, out1_m,
+            reinterpret_cast<const Q2A32SuperBlock*>(w0_row),
+            reinterpret_cast<const Q2A32SuperBlock*>(w1_row), x64, m, cols);
+    } else {
+        eval_iq_dual_row_dispatch(fmt, out0_m, out1_m, w0_row, w1_row, x8k, m, cols);
+    }
+}
+
 // Caller must validate CPU support + dimensions once at load time via require_host_moe_cpu_support()
 // and validate_host_moe_dims(). Writes unweighted expert outputs directly into disjoint per-(token, k)
 // slots in `slot_out` (zero memset, race-free when splitting hot experts across threads).
@@ -951,55 +1037,83 @@ template <int M_TOK>
 inline void eval_host_expert_slots_m(
     const LayerHostMoe& exps,
     int eid,
-    const QuantXGroup64I8* const xq_ptrs[M_TOK],
+    const QuantXGroup64I8* const x64_ptrs[M_TOK],
+    const QuantXQ8K* const x8k_ptrs[M_TOK],
     const int* slot_ids,
     float* slot_out,
     int D,
     int inter
 ) {
     alignas(64) float h_f32[M_TOK][MAX_INTER];
-    if (exps.up_is_q2) {
-        const int d_sbs = D / 256;
-        const Q2A32SuperBlock* u_base = exps.up_q2 + static_cast<size_t>(eid) * exps.up_stride_per_exp;
-        const Q2A32SuperBlock* g_base = exps.gate_q2 + static_cast<size_t>(eid) * exps.up_stride_per_exp;
+    const uint8_t* u_base = exps.up_raw + static_cast<size_t>(eid) * exps.up_exp_bytes;
+    const uint8_t* g_base = exps.gate_raw + static_cast<size_t>(eid) * exps.gate_exp_bytes;
+    if (exps.up_fmt == exps.gate_fmt) {
         for (int r = 0; r < inter; ++r) {
             float u_m[M_TOK], g_m[M_TOK];
-            eval_q2_a32_dual_row_vnni<M_TOK>(u_m, g_m, u_base + static_cast<size_t>(r) * d_sbs,
-                                             g_base + static_cast<size_t>(r) * d_sbs, xq_ptrs, D);
+            eval_any_dual_row_m<M_TOK>(exps.up_fmt, u_m, g_m,
+                u_base + static_cast<size_t>(r) * exps.up_row_bytes,
+                g_base + static_cast<size_t>(r) * exps.gate_row_bytes,
+                x64_ptrs, x8k_ptrs, D);
             for (int m = 0; m < M_TOK; ++m) h_f32[m][r] = u_m[m] * silu_f32(g_m[m]);
         }
     } else {
-        const int d_sbs = D / 256;
-        const Q3A32SuperBlock* u_base = exps.up_q3 + static_cast<size_t>(eid) * exps.up_stride_per_exp;
-        const Q3A32SuperBlock* g_base = exps.gate_q3 + static_cast<size_t>(eid) * exps.up_stride_per_exp;
         for (int r = 0; r < inter; ++r) {
             float u_m[M_TOK], g_m[M_TOK];
-            eval_q3_a32_dual_row_vnni<M_TOK>(u_m, g_m, u_base + static_cast<size_t>(r) * d_sbs,
-                                             g_base + static_cast<size_t>(r) * d_sbs, xq_ptrs, D);
+            eval_any_row_m<M_TOK>(exps.up_fmt, u_m, u_base + static_cast<size_t>(r) * exps.up_row_bytes, x64_ptrs, x8k_ptrs, D);
+            eval_any_row_m<M_TOK>(exps.gate_fmt, g_m, g_base + static_cast<size_t>(r) * exps.gate_row_bytes, x64_ptrs, x8k_ptrs, D);
             for (int m = 0; m < M_TOK; ++m) h_f32[m][r] = u_m[m] * silu_f32(g_m[m]);
         }
     }
-    alignas(64) QuantXInterI8 hq[M_TOK];
-    const QuantXInterI8* hq_ptrs[M_TOK];
-    for (int m = 0; m < M_TOK; ++m) {
-        hq[m].quantize(h_f32[m], inter);
-        hq_ptrs[m] = &hq[m];
-    }
-    if (exps.down_is_q2) {
-        const int i_sbs = inter / 256;
-        const Q2A32SuperBlock* d_base = exps.down_q2 + static_cast<size_t>(eid) * exps.dn_stride_per_exp;
-        for (int r = 0; r < D; ++r) {
+
+    const uint8_t* d_base = exps.down_raw + static_cast<size_t>(eid) * exps.dn_exp_bytes;
+    if (exps.down_uses_q8k()) {
+        alignas(64) QuantXQ8KInter hq[M_TOK];
+        const QuantXQ8KInter* hq_ptrs[M_TOK];
+        for (int m = 0; m < M_TOK; ++m) {
+            hq[m].quantize(h_f32[m], inter);
+            hq_ptrs[m] = &hq[m];
+        }
+        int r = 0;
+        for (; r + 1 < D; r += 2) {
+            float d0_m[M_TOK], d1_m[M_TOK];
+            eval_iq_dual_row_m<M_TOK>(exps.down_fmt, d0_m, d1_m,
+                d_base + static_cast<size_t>(r) * exps.dn_row_bytes,
+                d_base + static_cast<size_t>(r + 1) * exps.dn_row_bytes,
+                hq_ptrs, inter);
+            for (int m = 0; m < M_TOK; ++m) {
+                float* dst = slot_out + static_cast<size_t>(slot_ids[m]) * D;
+                dst[r]     = d0_m[m];
+                dst[r + 1] = d1_m[m];
+            }
+        }
+        if (r < D) {
             float d_m[M_TOK];
-            eval_q2_a32_row_vnni<M_TOK>(d_m, d_base + static_cast<size_t>(r) * i_sbs, hq_ptrs, inter);
+            eval_iq_row_m<M_TOK>(exps.down_fmt, d_m, d_base + static_cast<size_t>(r) * exps.dn_row_bytes, hq_ptrs, inter);
             for (int m = 0; m < M_TOK; ++m) slot_out[static_cast<size_t>(slot_ids[m]) * D + r] = d_m[m];
         }
     } else {
-        const int i_sbs = inter / 256;
-        const Q3A32SuperBlock* d_base = exps.down_q3 + static_cast<size_t>(eid) * exps.dn_stride_per_exp;
-        for (int r = 0; r < D; ++r) {
-            float d_m[M_TOK];
-            eval_q3_a32_row_vnni<M_TOK>(d_m, d_base + static_cast<size_t>(r) * i_sbs, hq_ptrs, inter);
-            for (int m = 0; m < M_TOK; ++m) slot_out[static_cast<size_t>(slot_ids[m]) * D + r] = d_m[m];
+        alignas(64) QuantXInterI8 hq[M_TOK];
+        const QuantXInterI8* hq_ptrs[M_TOK];
+        for (int m = 0; m < M_TOK; ++m) {
+            hq[m].quantize(h_f32[m], inter);
+            hq_ptrs[m] = &hq[m];
+        }
+        if (exps.down_fmt == MoeWeightFmt::Q2_A32) {
+            const auto* db = reinterpret_cast<const Q2A32SuperBlock*>(d_base);
+            const size_t i_sbs = static_cast<size_t>(inter / 256);
+            for (int r = 0; r < D; ++r) {
+                float d_m[M_TOK];
+                eval_q2_a32_row_vnni<M_TOK>(d_m, db + static_cast<size_t>(r) * i_sbs, hq_ptrs, inter);
+                for (int m = 0; m < M_TOK; ++m) slot_out[static_cast<size_t>(slot_ids[m]) * D + r] = d_m[m];
+            }
+        } else {
+            const auto* db = reinterpret_cast<const Q3A32SuperBlock*>(d_base);
+            const size_t i_sbs = static_cast<size_t>(inter / 256);
+            for (int r = 0; r < D; ++r) {
+                float d_m[M_TOK];
+                eval_q3_a32_row_vnni<M_TOK>(d_m, db + static_cast<size_t>(r) * i_sbs, hq_ptrs, inter);
+                for (int m = 0; m < M_TOK; ++m) slot_out[static_cast<size_t>(slot_ids[m]) * D + r] = d_m[m];
+            }
         }
     }
 }
@@ -1009,95 +1123,127 @@ inline void eval_host_expert_slots_m(
 inline void eval_host_expert_tile_slots(
     const LayerHostMoe& exps,
     int eid,
-    const QuantXGroup64I8* const* xq_ptrs,
+    const QuantXGroup64I8* const* x64_ptrs,
+    const QuantXQ8K* const* x8k_ptrs,
     const int* slot_ids,
     int n,
     float* slot_out,
     int D,
     int inter,
     float* h_rn,
-    QuantXInterI8* hq
+    QuantXInterI8* hq64,
+    QuantXQ8KInter* hq8k
 ) {
     if (n <= 0) return;
     if (n <= MAX_BATCH) {
         switch (n) {
-            case 1: eval_host_expert_slots_m<1>(exps, eid, xq_ptrs, slot_ids, slot_out, D, inter); return;
-            case 2: eval_host_expert_slots_m<2>(exps, eid, xq_ptrs, slot_ids, slot_out, D, inter); return;
-            case 3: eval_host_expert_slots_m<3>(exps, eid, xq_ptrs, slot_ids, slot_out, D, inter); return;
-            case 4: eval_host_expert_slots_m<4>(exps, eid, xq_ptrs, slot_ids, slot_out, D, inter); return;
-            case 5: eval_host_expert_slots_m<5>(exps, eid, xq_ptrs, slot_ids, slot_out, D, inter); return;
-            case 6: eval_host_expert_slots_m<6>(exps, eid, xq_ptrs, slot_ids, slot_out, D, inter); return;
-            case 7: eval_host_expert_slots_m<7>(exps, eid, xq_ptrs, slot_ids, slot_out, D, inter); return;
-            case 8: eval_host_expert_slots_m<8>(exps, eid, xq_ptrs, slot_ids, slot_out, D, inter); return;
+            case 1: eval_host_expert_slots_m<1>(exps, eid, x64_ptrs, x8k_ptrs, slot_ids, slot_out, D, inter); return;
+            case 2: eval_host_expert_slots_m<2>(exps, eid, x64_ptrs, x8k_ptrs, slot_ids, slot_out, D, inter); return;
+            case 3: eval_host_expert_slots_m<3>(exps, eid, x64_ptrs, x8k_ptrs, slot_ids, slot_out, D, inter); return;
+            case 4: eval_host_expert_slots_m<4>(exps, eid, x64_ptrs, x8k_ptrs, slot_ids, slot_out, D, inter); return;
+            case 5: eval_host_expert_slots_m<5>(exps, eid, x64_ptrs, x8k_ptrs, slot_ids, slot_out, D, inter); return;
+            case 6: eval_host_expert_slots_m<6>(exps, eid, x64_ptrs, x8k_ptrs, slot_ids, slot_out, D, inter); return;
+            case 7: eval_host_expert_slots_m<7>(exps, eid, x64_ptrs, x8k_ptrs, slot_ids, slot_out, D, inter); return;
+            case 8: eval_host_expert_slots_m<8>(exps, eid, x64_ptrs, x8k_ptrs, slot_ids, slot_out, D, inter); return;
             default: return;
         }
     }
 
-    if (exps.up_is_q2) {
-        const int d_sbs = D / 256;
-        const Q2A32SuperBlock* u_base = exps.up_q2 + static_cast<size_t>(eid) * exps.up_stride_per_exp;
-        const Q2A32SuperBlock* g_base = exps.gate_q2 + static_cast<size_t>(eid) * exps.up_stride_per_exp;
+    const uint8_t* u_base = exps.up_raw + static_cast<size_t>(eid) * exps.up_exp_bytes;
+    const uint8_t* g_base = exps.gate_raw + static_cast<size_t>(eid) * exps.gate_exp_bytes;
+    if (exps.up_fmt == exps.gate_fmt) {
         for (int r = 0; r < inter; ++r) {
-            const Q2A32SuperBlock* u_row = u_base + static_cast<size_t>(r) * d_sbs;
-            const Q2A32SuperBlock* g_row = g_base + static_cast<size_t>(r) * d_sbs;
+            const uint8_t* u_row = u_base + static_cast<size_t>(r) * exps.up_row_bytes;
+            const uint8_t* g_row = g_base + static_cast<size_t>(r) * exps.gate_row_bytes;
             float* hr = h_rn + static_cast<size_t>(r) * n;
             for (int off = 0; off < n; off += MAX_BATCH) {
                 const int m = std::min(MAX_BATCH, n - off);
                 float u_m[MAX_BATCH], g_m[MAX_BATCH];
-                eval_q2_dual_row_dispatch(u_m, g_m, u_row, g_row, xq_ptrs + off, m, D);
+                eval_any_dual_row_dispatch(exps.up_fmt, u_m, g_m, u_row, g_row,
+                    x64_ptrs ? (x64_ptrs + off) : nullptr,
+                    x8k_ptrs ? (x8k_ptrs + off) : nullptr, m, D);
                 for (int j = 0; j < m; ++j) hr[off + j] = u_m[j] * silu_f32(g_m[j]);
             }
         }
     } else {
-        const int d_sbs = D / 256;
-        const Q3A32SuperBlock* u_base = exps.up_q3 + static_cast<size_t>(eid) * exps.up_stride_per_exp;
-        const Q3A32SuperBlock* g_base = exps.gate_q3 + static_cast<size_t>(eid) * exps.up_stride_per_exp;
         for (int r = 0; r < inter; ++r) {
-            const Q3A32SuperBlock* u_row = u_base + static_cast<size_t>(r) * d_sbs;
-            const Q3A32SuperBlock* g_row = g_base + static_cast<size_t>(r) * d_sbs;
+            const uint8_t* u_row = u_base + static_cast<size_t>(r) * exps.up_row_bytes;
+            const uint8_t* g_row = g_base + static_cast<size_t>(r) * exps.gate_row_bytes;
             float* hr = h_rn + static_cast<size_t>(r) * n;
             for (int off = 0; off < n; off += MAX_BATCH) {
                 const int m = std::min(MAX_BATCH, n - off);
                 float u_m[MAX_BATCH], g_m[MAX_BATCH];
-                eval_q3_dual_row_dispatch(u_m, g_m, u_row, g_row, xq_ptrs + off, m, D);
+                eval_any_row_dispatch(exps.up_fmt, u_m, u_row,
+                    x64_ptrs ? (x64_ptrs + off) : nullptr, x8k_ptrs ? (x8k_ptrs + off) : nullptr, m, D);
+                eval_any_row_dispatch(exps.gate_fmt, g_m, g_row,
+                    x64_ptrs ? (x64_ptrs + off) : nullptr, x8k_ptrs ? (x8k_ptrs + off) : nullptr, m, D);
                 for (int j = 0; j < m; ++j) hr[off + j] = u_m[j] * silu_f32(g_m[j]);
             }
         }
     }
 
-    const QuantXInterI8* hq_ptrs[EXPERT_TILE];
     alignas(64) float h_tok[MAX_INTER];
-    for (int i = 0; i < n; ++i) {
-        for (int r = 0; r < inter; ++r) h_tok[r] = h_rn[static_cast<size_t>(r) * n + i];
-        hq[i].quantize(h_tok, inter);
-        hq_ptrs[i] = &hq[i];
-    }
-
-    if (exps.down_is_q2) {
-        const int i_sbs = inter / 256;
-        const Q2A32SuperBlock* d_base = exps.down_q2 + static_cast<size_t>(eid) * exps.dn_stride_per_exp;
-        for (int r = 0; r < D; ++r) {
-            const Q2A32SuperBlock* d_row = d_base + static_cast<size_t>(r) * i_sbs;
+    const uint8_t* d_base = exps.down_raw + static_cast<size_t>(eid) * exps.dn_exp_bytes;
+    if (exps.down_uses_q8k()) {
+        const QuantXQ8KInter* hq_ptrs[EXPERT_TILE];
+        for (int i = 0; i < n; ++i) {
+            for (int r = 0; r < inter; ++r) h_tok[r] = h_rn[static_cast<size_t>(r) * n + i];
+            hq8k[i].quantize(h_tok, inter);
+            hq_ptrs[i] = &hq8k[i];
+        }
+        int r = 0;
+        for (; r + 1 < D; r += 2) {
+            const uint8_t* d0_row = d_base + static_cast<size_t>(r) * exps.dn_row_bytes;
+            const uint8_t* d1_row = d_base + static_cast<size_t>(r + 1) * exps.dn_row_bytes;
             for (int off = 0; off < n; off += MAX_BATCH) {
                 const int m = std::min(MAX_BATCH, n - off);
-                float d_m[MAX_BATCH];
-                eval_q2_row_dispatch(d_m, d_row, hq_ptrs + off, m, inter);
+                float d0_m[MAX_BATCH], d1_m[MAX_BATCH];
+                eval_iq_dual_row_dispatch(exps.down_fmt, d0_m, d1_m, d0_row, d1_row, hq_ptrs + off, m, inter);
                 for (int j = 0; j < m; ++j) {
-                    slot_out[static_cast<size_t>(slot_ids[off + j]) * D + r] = d_m[j];
+                    float* dst = slot_out + static_cast<size_t>(slot_ids[off + j]) * D;
+                    dst[r]     = d0_m[j];
+                    dst[r + 1] = d1_m[j];
                 }
             }
         }
-    } else {
-        const int i_sbs = inter / 256;
-        const Q3A32SuperBlock* d_base = exps.down_q3 + static_cast<size_t>(eid) * exps.dn_stride_per_exp;
-        for (int r = 0; r < D; ++r) {
-            const Q3A32SuperBlock* d_row = d_base + static_cast<size_t>(r) * i_sbs;
+        if (r < D) {
+            const uint8_t* d_row = d_base + static_cast<size_t>(r) * exps.dn_row_bytes;
             for (int off = 0; off < n; off += MAX_BATCH) {
                 const int m = std::min(MAX_BATCH, n - off);
                 float d_m[MAX_BATCH];
-                eval_q3_row_dispatch(d_m, d_row, hq_ptrs + off, m, inter);
-                for (int j = 0; j < m; ++j) {
-                    slot_out[static_cast<size_t>(slot_ids[off + j]) * D + r] = d_m[j];
+                eval_iq_row_dispatch(exps.down_fmt, d_m, d_row, hq_ptrs + off, m, inter);
+                for (int j = 0; j < m; ++j) slot_out[static_cast<size_t>(slot_ids[off + j]) * D + r] = d_m[j];
+            }
+        }
+    } else {
+        const QuantXInterI8* hq_ptrs[EXPERT_TILE];
+        for (int i = 0; i < n; ++i) {
+            for (int r = 0; r < inter; ++r) h_tok[r] = h_rn[static_cast<size_t>(r) * n + i];
+            hq64[i].quantize(h_tok, inter);
+            hq_ptrs[i] = &hq64[i];
+        }
+        if (exps.down_fmt == MoeWeightFmt::Q2_A32) {
+            const auto* db = reinterpret_cast<const Q2A32SuperBlock*>(d_base);
+            const size_t i_sbs = static_cast<size_t>(inter / 256);
+            for (int r = 0; r < D; ++r) {
+                const Q2A32SuperBlock* d_row = db + static_cast<size_t>(r) * i_sbs;
+                for (int off = 0; off < n; off += MAX_BATCH) {
+                    const int m = std::min(MAX_BATCH, n - off);
+                    float d_m[MAX_BATCH];
+                    eval_q2_row_dispatch(d_m, d_row, hq_ptrs + off, m, inter);
+                    for (int j = 0; j < m; ++j) slot_out[static_cast<size_t>(slot_ids[off + j]) * D + r] = d_m[j];
+                }
+            }
+        } else {
+            const auto* db = reinterpret_cast<const Q3A32SuperBlock*>(d_base);
+            const size_t i_sbs = static_cast<size_t>(inter / 256);
+            for (int r = 0; r < D; ++r) {
+                const Q3A32SuperBlock* d_row = db + static_cast<size_t>(r) * i_sbs;
+                for (int off = 0; off < n; off += MAX_BATCH) {
+                    const int m = std::min(MAX_BATCH, n - off);
+                    float d_m[MAX_BATCH];
+                    eval_q3_row_dispatch(d_m, d_row, hq_ptrs + off, m, inter);
+                    for (int j = 0; j < m; ++j) slot_out[static_cast<size_t>(slot_ids[off + j]) * D + r] = d_m[j];
                 }
             }
         }
@@ -1106,11 +1252,13 @@ inline void eval_host_expert_tile_slots(
 
 struct HostMoeBatchScratch {
     std::vector<QuantXGroup64I8> xq;
+    std::vector<QuantXQ8K> xq_iq;
     std::vector<int> first, fill, exp_toks, exp_slots;
     std::vector<float> slot_out;
 
     void release() {
         std::vector<QuantXGroup64I8>().swap(xq);
+        std::vector<QuantXQ8K>().swap(xq_iq);
         std::vector<int>().swap(first);
         std::vector<int>().swap(fill);
         std::vector<int>().swap(exp_toks);
@@ -1160,11 +1308,23 @@ inline void eval_host_moe_batch(
     // 1. Quantize all T token activations once (reusable scratch avoids per-layer allocs).
     // Always pass raw `.data()` pointers into OpenMP regions: referencing a `thread_local`
     // container directly inside `#pragma omp parallel` accesses each worker's own empty TLS instance!
-    sc.xq.resize(static_cast<size_t>(T));
-    QuantXGroup64I8* const xq_ptr = sc.xq.data();
+    const bool need_q64 = exps.needs_q64_in();
+    const bool need_q8k = exps.needs_q8k_in();
+    QuantXGroup64I8* xq64_ptr = nullptr;
+    QuantXQ8K* xq8k_ptr = nullptr;
+    if (need_q64) {
+        sc.xq.resize(static_cast<size_t>(T));
+        xq64_ptr = sc.xq.data();
+    }
+    if (need_q8k) {
+        sc.xq_iq.resize(static_cast<size_t>(T));
+        xq8k_ptr = sc.xq_iq.data();
+    }
     #pragma omp parallel for schedule(static) num_threads(n_threads) if (T >= 8)
     for (int t = 0; t < T; ++t) {
-        xq_ptr[t].quantize(X + static_cast<size_t>(t) * D, D);
+        const float* xt = X + static_cast<size_t>(t) * D;
+        if (xq64_ptr) xq64_ptr[t].quantize(xt, D);
+        if (xq8k_ptr) xq8k_ptr[t].quantize(xt, D);
     }
 
     // 2. Group all T * top_k assignments by expert ID (CSR layout)
@@ -1217,15 +1377,23 @@ inline void eval_host_moe_batch(
     #pragma omp parallel num_threads(n_threads)
     {
         alignas(64) float h_rn[MAX_INTER * EXPERT_TILE];
-        alignas(64) QuantXInterI8 hq[EXPERT_TILE];
-        const QuantXGroup64I8* xptrs[EXPERT_TILE];
+        alignas(64) QuantXInterI8 hq64[EXPERT_TILE];
+        alignas(64) QuantXQ8KInter hq8k[EXPERT_TILE];
+        const QuantXGroup64I8* x64_ptrs[EXPERT_TILE];
+        const QuantXQ8K* x8k_ptrs[EXPERT_TILE];
 
         #pragma omp for schedule(dynamic, 1)
         for (int ti = 0; ti < n_tasks; ++ti) {
             const ExpertTask& tk = tasks_ptr[ti];
-            for (int i = 0; i < tk.n; ++i) xptrs[i] = &xq_ptr[exp_toks_ptr[tk.beg + i]];
-            eval_host_expert_tile_slots(exps, tk.eid, xptrs, exp_slots_ptr + tk.beg,
-                                        tk.n, slot_ptr, D, inter, h_rn, hq);
+            if (xq64_ptr) {
+                for (int i = 0; i < tk.n; ++i) x64_ptrs[i] = &xq64_ptr[exp_toks_ptr[tk.beg + i]];
+            }
+            if (xq8k_ptr) {
+                for (int i = 0; i < tk.n; ++i) x8k_ptrs[i] = &xq8k_ptr[exp_toks_ptr[tk.beg + i]];
+            }
+            eval_host_expert_tile_slots(exps, tk.eid,
+                xq64_ptr ? x64_ptrs : nullptr, xq8k_ptr ? x8k_ptrs : nullptr,
+                exp_slots_ptr + tk.beg, tk.n, slot_ptr, D, inter, h_rn, hq64, hq8k);
         }
     }
 
@@ -1270,7 +1438,7 @@ inline void eval_host_moe_batch(
 /// Caller must validate CPU support and dimensions once at load time.
 inline void eval_host_moe_single_range(
     float* out,
-    const QuantXGroup64I8& xq,
+    const HostMoeQuantIn& xq,
     const int* topk_ids,
     const float* topk_weights,
     const LayerHostMoe& exps,
@@ -1286,20 +1454,21 @@ inline void eval_host_moe_single_range(
 
     const int n_threads = host_moe_threads();
     (void)n_threads;
-    const QuantXGroup64I8* const xptrs[1] = {&xq};
-    const int d_sbs = D / 256;
-    const int i_sbs = inter / 256;
+    const QuantXGroup64I8* const x64_ptrs[1] = {&xq.q64};
+    const QuantXQ8K* const x8k_ptrs[1] = {&xq.q8k};
     const int n_inter_blks = (inter + INTER_BLK - 1) / INTER_BLK;
     const int n_out_blks = (D + OUT_BLK - 1) / OUT_BLK;
+    const bool dn_iq = exps.down_uses_q8k();
 
     for (int k0 = begin_k; k0 < end_k; k0 += MAX_RANGE) {
         const int n_exp = std::min(MAX_RANGE, end_k - k0);
         alignas(64) float h_f32[MAX_RANGE][MAX_INTER];
-        alignas(64) QuantXInterI8 hq[MAX_RANGE];
+        alignas(64) QuantXInterI8 hq64[MAX_RANGE];
+        alignas(64) QuantXQ8KInter hq8k[MAX_RANGE];
 
         #pragma omp parallel num_threads(n_threads)
         {
-            // Phase 1: Up + Gate (dual-row VNNI reading xq once) + SwiGLU across all threads
+            // Phase 1: Up + Gate (dual-row VNNI when formats match) + SwiGLU across all threads
             #pragma omp for schedule(static)
             for (int blk = 0; blk < n_exp * n_inter_blks; ++blk) {
                 const int ek = blk / n_inter_blks;
@@ -1307,22 +1476,22 @@ inline void eval_host_moe_single_range(
                 const int r1 = std::min(inter, r0 + INTER_BLK);
                 const int eid = topk_ids[k0 + ek];
                 float* dst_h = h_f32[ek];
-                if (exps.up_is_q2) {
-                    const Q2A32SuperBlock* u_base = exps.up_q2 + static_cast<size_t>(eid) * exps.up_stride_per_exp;
-                    const Q2A32SuperBlock* g_base = exps.gate_q2 + static_cast<size_t>(eid) * exps.up_stride_per_exp;
+                const uint8_t* u_base = exps.up_raw + static_cast<size_t>(eid) * exps.up_exp_bytes;
+                const uint8_t* g_base = exps.gate_raw + static_cast<size_t>(eid) * exps.gate_exp_bytes;
+                if (exps.up_fmt == exps.gate_fmt) {
                     for (int r = r0; r < r1; ++r) {
                         float u_v, g_v;
-                        eval_q2_a32_dual_row_vnni<1>(&u_v, &g_v, u_base + static_cast<size_t>(r) * d_sbs,
-                                                     g_base + static_cast<size_t>(r) * d_sbs, xptrs, D);
+                        eval_any_dual_row_m<1>(exps.up_fmt, &u_v, &g_v,
+                            u_base + static_cast<size_t>(r) * exps.up_row_bytes,
+                            g_base + static_cast<size_t>(r) * exps.gate_row_bytes,
+                            x64_ptrs, x8k_ptrs, D);
                         dst_h[r] = u_v * silu_f32(g_v);
                     }
                 } else {
-                    const Q3A32SuperBlock* u_base = exps.up_q3 + static_cast<size_t>(eid) * exps.up_stride_per_exp;
-                    const Q3A32SuperBlock* g_base = exps.gate_q3 + static_cast<size_t>(eid) * exps.up_stride_per_exp;
                     for (int r = r0; r < r1; ++r) {
                         float u_v, g_v;
-                        eval_q3_a32_dual_row_vnni<1>(&u_v, &g_v, u_base + static_cast<size_t>(r) * d_sbs,
-                                                     g_base + static_cast<size_t>(r) * d_sbs, xptrs, D);
+                        eval_any_row_m<1>(exps.up_fmt, &u_v, u_base + static_cast<size_t>(r) * exps.up_row_bytes, x64_ptrs, x8k_ptrs, D);
+                        eval_any_row_m<1>(exps.gate_fmt, &g_v, g_base + static_cast<size_t>(r) * exps.gate_row_bytes, x64_ptrs, x8k_ptrs, D);
                         dst_h[r] = u_v * silu_f32(g_v);
                     }
                 }
@@ -1331,7 +1500,8 @@ inline void eval_host_moe_single_range(
             // Phase 2: Quantize compact intermediate activations (inter <= 512)
             #pragma omp for schedule(static)
             for (int ek = 0; ek < n_exp; ++ek) {
-                hq[ek].quantize(h_f32[ek], inter);
+                if (dn_iq) hq8k[ek].quantize(h_f32[ek], inter);
+                else hq64[ek].quantize(h_f32[ek], inter);
             }
 
             // Phase 3: Down projection directly into disjoint OUT_BLK output slices (deterministic order)
@@ -1346,19 +1516,41 @@ inline void eval_host_moe_single_range(
                 for (int ek = 0; ek < n_exp; ++ek) {
                     const int eid = topk_ids[k0 + ek];
                     const float rw = topk_weights[k0 + ek];
-                    const QuantXInterI8* const hq_ptr[1] = {&hq[ek]};
-                    if (exps.down_is_q2) {
-                        const Q2A32SuperBlock* d_base = exps.down_q2 + static_cast<size_t>(eid) * exps.dn_stride_per_exp;
+                    const uint8_t* d_base = exps.down_raw + static_cast<size_t>(eid) * exps.dn_exp_bytes;
+                    if (dn_iq) {
+                        const QuantXQ8KInter* const hq_ptr[1] = {&hq8k[ek]};
+                        int i = 0;
+                        for (; i + 1 < nr; i += 2) {
+                            float dv0, dv1;
+                            eval_iq_dual_row_m<1>(exps.down_fmt, &dv0, &dv1,
+                                d_base + static_cast<size_t>(r0 + i) * exps.dn_row_bytes,
+                                d_base + static_cast<size_t>(r0 + i + 1) * exps.dn_row_bytes,
+                                hq_ptr, inter);
+                            acc[i]     += rw * dv0;
+                            acc[i + 1] += rw * dv1;
+                        }
+                        if (i < nr) {
+                            float dv;
+                            eval_iq_row_m<1>(exps.down_fmt, &dv,
+                                d_base + static_cast<size_t>(r0 + i) * exps.dn_row_bytes, hq_ptr, inter);
+                            acc[i] += rw * dv;
+                        }
+                    } else if (exps.down_fmt == MoeWeightFmt::Q2_A32) {
+                        const QuantXInterI8* const hq_ptr[1] = {&hq64[ek]};
+                        const auto* db = reinterpret_cast<const Q2A32SuperBlock*>(d_base);
+                        const size_t i_sbs = static_cast<size_t>(inter / 256);
                         for (int i = 0; i < nr; ++i) {
                             float dv;
-                            eval_q2_a32_row_vnni<1>(&dv, d_base + static_cast<size_t>(r0 + i) * i_sbs, hq_ptr, inter);
+                            eval_q2_a32_row_vnni<1>(&dv, db + static_cast<size_t>(r0 + i) * i_sbs, hq_ptr, inter);
                             acc[i] += rw * dv;
                         }
                     } else {
-                        const Q3A32SuperBlock* d_base = exps.down_q3 + static_cast<size_t>(eid) * exps.dn_stride_per_exp;
+                        const QuantXInterI8* const hq_ptr[1] = {&hq64[ek]};
+                        const auto* db = reinterpret_cast<const Q3A32SuperBlock*>(d_base);
+                        const size_t i_sbs = static_cast<size_t>(inter / 256);
                         for (int i = 0; i < nr; ++i) {
                             float dv;
-                            eval_q3_a32_row_vnni<1>(&dv, d_base + static_cast<size_t>(r0 + i) * i_sbs, hq_ptr, inter);
+                            eval_q3_a32_row_vnni<1>(&dv, db + static_cast<size_t>(r0 + i) * i_sbs, hq_ptr, inter);
                             acc[i] += rw * dv;
                         }
                     }

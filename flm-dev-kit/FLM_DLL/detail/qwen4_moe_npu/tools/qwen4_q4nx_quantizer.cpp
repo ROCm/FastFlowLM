@@ -9,6 +9,7 @@
 /// `model.q4nx` byte-for-byte.
 ///
 /// Expert weights can be sourced directly from:
+///   - `--iq-gguf <file_or_dir>`          (pre-quantized IQ1_S/IQ1_M/IQ2_*/IQ3_* GGUF, e.g. GSQ-RCO — lossless raw copy)
 ///   - `--bf16-gguf <file_or_dir>`        (BF16/F16/F32 GGUF, single or sharded — avoids Q4_K double-quant)
 ///   - `--bf16-safetensors <file_or_dir>` (BF16/F16/F32 HF safetensors, single or sharded)
 ///   - default: Q4_K experts inside `--in <model.q4nx>`
@@ -1042,18 +1043,37 @@ struct TensorEntry {
     std::string in_name, out_name, dtype;
     std::vector<int64_t> shape;
     uint64_t in_begin = 0, in_end = 0, out_begin = 0, out_end = 0;
-    int quant_kind = 0;  // 0 = copy, 1 = Q3_A32_256, 2 = Q2_A32_256
+    int quant_kind = 0;  // 0 = copy from base, 1 = Q3_A32_256, 2 = Q2_A32_256, 3 = lossless IQ* copy from --iq-gguf
+    q4m::vnni::MoeWeightFmt iq_fmt = q4m::vnni::MoeWeightFmt::NONE;
+    fs::path iq_file;
+    uint64_t iq_abs_offset = 0;
+    uint64_t iq_bytes = 0;
     int lid = -1;
     int proj = -1;       // 0 = up, 1 = gate, 2 = down
 };
 
+q4m::vnni::MoeWeightFmt ggml_type_to_iq_fmt(uint32_t ggml_type) {
+    switch (ggml_type) {
+        case 16: return q4m::vnni::MoeWeightFmt::IQ2_XXS;
+        case 17: return q4m::vnni::MoeWeightFmt::IQ2_XS;
+        case 18: return q4m::vnni::MoeWeightFmt::IQ3_XXS;
+        case 19: return q4m::vnni::MoeWeightFmt::IQ1_S;
+        case 21: return q4m::vnni::MoeWeightFmt::IQ3_S;
+        case 22: return q4m::vnni::MoeWeightFmt::IQ2_S;
+        case 29: return q4m::vnni::MoeWeightFmt::IQ1_M;
+        default: return q4m::vnni::MoeWeightFmt::NONE;
+    }
+}
+
 bool is_valid_profile(const std::string& p) {
     return p == "q3" || p == "q3_mid" || p == "q3_all" ||
-           p == "q2_hq" || p == "q2_balanced" || p == "q2" || p == "q2_sweet";
+           p == "q2_hq" || p == "q2_balanced" || p == "q2" || p == "q2_sweet" ||
+           p == "iq_direct";
 }
 
 int select_quant_kind(const std::string& profile, int lid, int proj, int num_layers) {
     if (lid < 0 || lid >= num_layers) return 0;
+    if (profile == "iq_direct") return 3;
     if (profile == "q3" || profile == "q3_mid") return (lid >= 4 && lid < num_layers - 4) ? 1 : 0;
     if (profile == "q3_all") return 1;
     if (profile == "q2_hq" || profile == "q2_balanced") return (lid < 4 || lid >= num_layers - 4 || proj == 2) ? 1 : 2;
@@ -1066,7 +1086,7 @@ int select_quant_kind(const std::string& profile, int lid, int proj, int num_lay
 int main(int argc, char** argv) {
     fs::path in_path, out_path, imatrix_path, bf16_st_path;
     std::string profile;
-    std::vector<fs::path> bf16_gguf_paths;
+    std::vector<fs::path> bf16_gguf_paths, iq_gguf_paths;
     int num_layers = 40, num_experts = 256, D = 2048, inter = 512;
     try {
         for (int i = 1; i < argc; ++i) {
@@ -1079,6 +1099,7 @@ int main(int argc, char** argv) {
             else if (a == "--out") out_path = next();
             else if (a == "--profile") profile = next();
             else if (a == "--imatrix") imatrix_path = next();
+            else if (a == "--iq-gguf") iq_gguf_paths.emplace_back(next());
             else if (a == "--bf16-gguf") bf16_gguf_paths.emplace_back(next());
             else if (a == "--bf16-safetensors") bf16_st_path = next();
             else if (a == "--num-layers") num_layers = std::stoi(next());
@@ -1091,18 +1112,28 @@ int main(int argc, char** argv) {
         std::cerr << "[ERROR] " << e.what() << "\n";
         return 2;
     }
+    if (profile.empty() && !iq_gguf_paths.empty()) profile = "iq_direct";
     if (in_path.empty() || out_path.empty() || profile.empty()) {
-        std::cerr << "Usage: qwen4_q4nx_quantizer --in <in.q4nx> --out <out.q4nx> --profile <q3|q3_all|q2_hq|q2>\n"
-                  << "       [--bf16-gguf <file_or_dir>...] [--bf16-safetensors <file_or_dir>]\n"
+        std::cerr << "Usage: qwen4_q4nx_quantizer --in <in.q4nx> --out <out.q4nx> --profile <q3|q3_all|q2_hq|q2|iq_direct>\n"
+                  << "       [--iq-gguf <file_or_dir>...] [--bf16-gguf <file_or_dir>...] [--bf16-safetensors <file_or_dir>]\n"
                   << "       [--imatrix <imatrix.gguf|imatrix.bin>] [--num-layers 40] [--num-experts 256] [--d-model 2048] [--inter 512]\n";
         return 2;
     }
     if (!is_valid_profile(profile)) {
-        std::cerr << "[ERROR] Unknown --profile '" << profile << "' (valid: q3, q3_all, q2_hq, q2)\n";
+        std::cerr << "[ERROR] Unknown --profile '" << profile << "' (valid: q3, q3_all, q2_hq, q2, iq_direct)\n";
         return 2;
     }
-    if (!bf16_gguf_paths.empty() && !bf16_st_path.empty()) {
-        std::cerr << "[ERROR] Specify at most one of --bf16-gguf or --bf16-safetensors\n";
+    const int n_ext_src = (!iq_gguf_paths.empty() ? 1 : 0) + (!bf16_gguf_paths.empty() ? 1 : 0) + (!bf16_st_path.empty() ? 1 : 0);
+    if (n_ext_src > 1) {
+        std::cerr << "[ERROR] Specify at most one of --iq-gguf, --bf16-gguf, or --bf16-safetensors\n";
+        return 2;
+    }
+    if ((profile == "iq_direct") != (!iq_gguf_paths.empty())) {
+        std::cerr << "[ERROR] --profile iq_direct and --iq-gguf must be used together\n";
+        return 2;
+    }
+    if (!iq_gguf_paths.empty() && !imatrix_path.empty()) {
+        std::cerr << "[ERROR] --imatrix is not used with lossless --iq-gguf import\n";
         return 2;
     }
     if (num_layers <= 0 || num_experts <= 0 || D <= 0 || (D % 256) != 0 || inter <= 0 || (inter % 256) != 0) {
@@ -1123,9 +1154,17 @@ int main(int argc, char** argv) {
 
     std::string err;
     Bf16Source bf16_src;
+    std::unordered_map<std::string, GgufTensor> iq_gguf_map;
     std::vector<fs::path> source_files;
     std::string source_gguf_name;
-    if (!bf16_gguf_paths.empty()) {
+    if (!iq_gguf_paths.empty()) {
+        source_files = expand_gguf_inputs(iq_gguf_paths);
+        if (source_files.empty()) { std::cerr << "[ERROR] No IQ GGUF files found\n"; return 1; }
+        for (const auto& f : source_files) {
+            if (!parse_gguf_file(f, iq_gguf_map, err, &source_gguf_name)) { std::cerr << "[ERROR] " << err << "\n"; return 1; }
+        }
+        std::cout << "[IQ-GGUF] Indexed " << source_files.size() << " GGUF shard(s), " << iq_gguf_map.size() << " tensors\n";
+    } else if (!bf16_gguf_paths.empty()) {
         source_files = expand_gguf_inputs(bf16_gguf_paths);
         if (source_files.empty()) { std::cerr << "[ERROR] No GGUF files found\n"; return 1; }
         for (const auto& f : source_files) {
@@ -1231,7 +1270,40 @@ int main(int argc, char** argv) {
             te.proj = (m[2].str() == "up") ? 0 : (m[2].str() == "gate" ? 1 : 2);
         }
         te.quant_kind = select_quant_kind(profile, te.lid, te.proj, num_layers);
-        if (te.quant_kind > 0) {
+        if (te.quant_kind == 3) {
+            const int rows = (te.proj == 2) ? D : inter, cols = (te.proj == 2) ? inter : D;
+            const char* pnames[3] = {"up", "gate", "down"};
+            const std::string gname = "blk." + std::to_string(te.lid) + ".ffn_" + pnames[te.proj] + "_exps.weight";
+            auto it = iq_gguf_map.find(gname);
+            if (it == iq_gguf_map.end()) {
+                std::cerr << "[ERROR] Missing IQ GGUF tensor " << gname << "\n";
+                return 1;
+            }
+            const GgufTensor& gt = it->second;
+            const q4m::vnni::MoeWeightFmt fmt = ggml_type_to_iq_fmt(gt.type);
+            if (fmt == q4m::vnni::MoeWeightFmt::NONE) {
+                std::cerr << "[ERROR] Unsupported ggml type " << gt.type << " for " << gname
+                          << " (expected IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S)\n";
+                return 1;
+            }
+            if (gt.ne.size() != 3 || gt.ne[0] != static_cast<uint64_t>(cols) ||
+                gt.ne[1] != static_cast<uint64_t>(rows) || gt.ne[2] != static_cast<uint64_t>(num_experts)) {
+                std::cerr << "[ERROR] Shape mismatch for " << gname << ": expected [" << cols << "," << rows << "," << num_experts << "]\n";
+                return 1;
+            }
+            const uint64_t need_bytes = static_cast<uint64_t>(num_experts) * rows * (cols / 256) * q4m::vnni::moe_fmt_block_bytes(fmt);
+            std::error_code sec;
+            const uint64_t fsz = fs::file_size(gt.file_path, sec);
+            if (sec || gt.abs_offset > fsz || need_bytes > fsz - gt.abs_offset) {
+                std::cerr << "[ERROR] Tensor " << gname << " extends past EOF in " << gt.file_path.string() << "\n";
+                return 1;
+            }
+            te.iq_fmt = fmt;
+            te.iq_file = gt.file_path;
+            te.iq_abs_offset = gt.abs_offset;
+            te.iq_bytes = need_bytes;
+            te.out_name = te.in_name.substr(0, te.in_name.size() - 7) + q4m::vnni::moe_fmt_suffix(fmt);
+        } else if (te.quant_kind > 0) {
             if (bf16_src.mode == Bf16Source::Mode::NONE) {
                 const int rows = (te.proj == 2) ? D : inter, cols = (te.proj == 2) ? inter : D;
                 const std::vector<int64_t> expect_shape = {
@@ -1259,7 +1331,8 @@ int main(int argc, char** argv) {
     metadata.erase("moe_quant_imatrix_file");
     metadata.erase("moe_quant_imatrix_sha256");
     metadata["moe_quant_profile"] = profile;
-    metadata["moe_quant_source"] = (bf16_src.mode == Bf16Source::Mode::GGUF) ? "bf16_gguf"
+    metadata["moe_quant_source"] = (!iq_gguf_paths.empty()) ? "gguf_iq_direct"
+                                 : (bf16_src.mode == Bf16Source::Mode::GGUF) ? "bf16_gguf"
                                  : (bf16_src.mode == Bf16Source::Mode::SAFETENSORS) ? "bf16_safetensors"
                                  : "q4k";
     metadata["moe_quant_source_files"] = join_basenames(source_files);
@@ -1273,7 +1346,7 @@ int main(int argc, char** argv) {
     out_hdr["__metadata__"] = metadata;
 
     uint64_t cur_off = 0;
-    int n_q3 = 0, n_q2 = 0, n_copy = 0;
+    int n_q3 = 0, n_q2 = 0, n_iq = 0, n_copy = 0;
     for (auto& te : entries) {
         uint64_t out_bytes = te.in_end - te.in_begin;
         if (te.quant_kind == 1) {
@@ -1284,11 +1357,14 @@ int main(int argc, char** argv) {
             const int rows = (te.proj == 2) ? D : inter, cols = (te.proj == 2) ? inter : D;
             out_bytes = (uint64_t)num_experts * rows * (cols / 256) * sizeof(q4m::vnni::Q2A32SuperBlock);
             te.dtype = "U8"; te.shape = {(int64_t)out_bytes}; n_q2++;
+        } else if (te.quant_kind == 3) {
+            out_bytes = te.iq_bytes;
+            te.dtype = "U8"; te.shape = {(int64_t)out_bytes}; n_iq++;
         } else { n_copy++; }
         te.out_begin = cur_off; te.out_end = cur_off + out_bytes; cur_off = te.out_end;
         out_hdr[te.out_name] = {{"dtype", te.dtype}, {"shape", te.shape}, {"data_offsets", {te.out_begin, te.out_end}}};
     }
-    if (n_q3 + n_q2 == 0) {
+    if (n_q3 + n_q2 + n_iq == 0) {
         std::cerr << "[ERROR] No matching Q4_K expert tensors found in " << in_path.string()
                   << " (already quantized or wrong model?)\n";
         return 1;
@@ -1320,13 +1396,15 @@ int main(int argc, char** argv) {
     }
 
     std::cout << "[PLAN] profile=" << profile << " src=" << metadata["moe_quant_source"].get<std::string>()
-              << " imatrix=" << im.kind << " copy=" << n_copy << " q3_a32=" << n_q3 << " q2_a32=" << n_q2
+              << " imatrix=" << im.kind << " copy=" << n_copy << " q3_a32=" << n_q3 << " q2_a32=" << n_q2 << " iq_direct=" << n_iq
               << " out_size=" << ((8.0 + out_hdr_len + cur_off) / (1024.0 * 1024.0 * 1024.0)) << " GiB\n" << std::flush;
 
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<uint8_t> copy_buf(64ull * 1024ull * 1024ull), raw_in;
     std::vector<float> bf16_f32;
-    int done = 0, total = n_q3 + n_q2;
+    fs::path open_iq_path;
+    std::ifstream iq_ifs;
+    int done = 0, total = n_q3 + n_q2 + n_iq;
     for (const auto& te : entries) {
         const uint64_t in_bytes = te.in_end - te.in_begin;
         if (te.quant_kind == 0) {
@@ -1338,6 +1416,28 @@ int main(int argc, char** argv) {
                 if (!read_exact(ifs, copy_buf.data(), chunk)) { std::cerr << "[ERROR] Read error on " << te.in_name << "\n"; return 1; }
                 if (!write_exact(ofs, copy_buf.data(), chunk)) { std::cerr << "[ERROR] Write error on " << te.out_name << "\n"; return 1; }
                 rem -= chunk;
+            }
+            continue;
+        }
+        if (te.quant_kind == 3) {
+            if (open_iq_path != te.iq_file) {
+                iq_ifs.close();
+                iq_ifs.open(te.iq_file, std::ios::binary);
+                if (!iq_ifs) { std::cerr << "[ERROR] Cannot open IQ GGUF " << te.iq_file.string() << "\n"; return 1; }
+                open_iq_path = te.iq_file;
+            }
+            iq_ifs.seekg(static_cast<std::streamoff>(te.iq_abs_offset), std::ios::beg);
+            if (!iq_ifs) { std::cerr << "[ERROR] Seek error on IQ GGUF tensor " << te.out_name << "\n"; return 1; }
+            uint64_t rem = te.iq_bytes;
+            while (rem > 0) {
+                const size_t chunk = static_cast<size_t>(std::min<uint64_t>(rem, copy_buf.size()));
+                if (!read_exact(iq_ifs, copy_buf.data(), chunk)) { std::cerr << "[ERROR] Read error on IQ GGUF tensor " << te.out_name << "\n"; return 1; }
+                if (!write_exact(ofs, copy_buf.data(), chunk)) { std::cerr << "[ERROR] Write error on " << te.out_name << "\n"; return 1; }
+                rem -= chunk;
+            }
+            if (++done % 15 == 0 || done == total) {
+                std::cout << "  [" << done << "/" << total << "] " << te.out_name << " ("
+                          << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() << "s)\n" << std::flush;
             }
             continue;
         }

@@ -1185,8 +1185,8 @@ void npu_decode::moe(int il, const float* x, float* out) {
         for (int k = 0; k < TOPK; k++) ws += p[idx[k]];
         for (int k = 0; k < TOPK; k++) { top_ids[k] = idx[k]; top_w[k] = p[idx[k]] / ws; }
 
-        vnni::QuantXGroup64I8 xq;
-        xq.quantize(x, D);
+        vnni::HostMoeQuantIn xq;
+        xq.quantize_for(x, D, L.host_moe);
         std::fill(out, out + D, 0.0f);
 
         const u16* sgw = L.shexp_gate;
