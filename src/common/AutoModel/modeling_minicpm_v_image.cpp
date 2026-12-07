@@ -25,6 +25,13 @@
 #include "models/minicpm_v_4_7/flm/aie2p/minicpm_v_4_7_npu.hpp"
 #include "utils/file_access.hpp"
 
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#ifdef _MSC_VER
+#include <windows.h>
+#endif
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
@@ -154,14 +161,73 @@ inline uint8_t pil_clip8(int32_t v) {
     return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
 }
 
+struct ResizeAxis {
+    int input = 0, output = 0, stride = 0;
+    std::vector<int> bounds;
+    std::vector<int32_t> weights;
+
+    void prepare(int from, int to) {
+        if (input == from && output == to) return;
+        stride = pil_coeffs(from, to, bounds, weights);
+        input = from;
+        output = to;
+    }
+};
+
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+bool resize_has_avx2() {
+#ifdef _MSC_VER
+    static const bool supported = IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE) != 0;
+#else
+    static const bool supported = __builtin_cpu_supports("avx2");
+#endif
+    return supported;
+}
+
+// Process complete groups of eight columns. The caller handles the scalar tail.
+#ifdef _MSC_VER
+__declspec(noinline)
+#else
+__attribute__((target("avx2"), noinline))
+#endif
+int vertical_avx2(const uint8_t* row, int width, int taps, const int32_t* weights, uint8_t* out) {
+    int x = 0;
+    for (; x <= width - 8; x += 8) {
+        __m256i sum = _mm256_set1_epi32(1 << (PIL_PRECISION_BITS - 1));
+        for (int j = 0; j < taps; ++j) {
+            const uint8_t* pixels = row + (size_t)j * width + x;
+            const __m128i bytes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(pixels));
+            sum = _mm256_add_epi32(sum, _mm256_mullo_epi32(_mm256_cvtepu8_epi32(bytes),
+                                                            _mm256_set1_epi32(weights[j])));
+        }
+        const __m256i shifted = _mm256_srai_epi32(sum, PIL_PRECISION_BITS);
+        const __m128i words = _mm_packs_epi32(_mm256_castsi256_si128(shifted),
+                                              _mm256_extracti128_si256(shifted, 1));
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(out + x), _mm_packus_epi16(words, words));
+    }
+    return x;
+}
+#endif
+
 /// Planar uint8 [3][h][w] -> [3][oh][ow], identical to PIL's Image.resize(BICUBIC)
 /// of the Pillow whose pass order `passes` names.
 std::vector<uint8_t> pil_resize_bicubic(const uint8_t* src, int w, int h, int ow, int oh,
-                                        pil_passes passes = pil_passes::horizontal_first) {
-    std::vector<int> bh, bv;
-    std::vector<int32_t> kh, kv;
-    const int ksh = pil_coeffs(w, ow, bh, kh);
-    const int ksv = pil_coeffs(h, oh, bv, kv);
+                                        pil_passes passes, bool oga_resize) {
+    // Video frames often share geometry. Keep only the last axis pair per caller thread.
+    struct Axes { ResizeAxis x, y; };
+    static thread_local Axes last;
+    Axes temporary;
+    Axes& axes = oga_resize ? last : temporary;
+    axes.x.prepare(w, ow);
+    axes.y.prepare(h, oh);
+    const auto& bh = axes.x.bounds;
+    const auto& bv = axes.y.bounds;
+    const auto& kh = axes.x.weights;
+    const auto& kv = axes.y.weights;
+    const int ksh = axes.x.stride, ksv = axes.y.stride;
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+    const bool use_avx2 = oga_resize && resize_has_avx2();
+#endif
     const bool need_h = ow != w, need_v = oh != h;
     const bool vertical_first = passes == pil_passes::pillow_13 && h - oh > 0 && h - oh > (w - ow) * 2;
 
@@ -189,7 +255,12 @@ std::vector<uint8_t> pil_resize_bicubic(const uint8_t* src, int w, int h, int ow
         for (int yy = 0; yy < oh; yy++) {
             const int ymin = bv[(size_t)yy * 2] - shift, ymax = bv[(size_t)yy * 2 + 1];
             const int32_t* k = &kv[(size_t)yy * ksv];
-            for (int xx = 0; xx < in_w; xx++) {
+            int xx = 0;
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+            if (use_avx2)
+                xx = vertical_avx2(in + (size_t)ymin * in_w, in_w, ymax, k, to + (size_t)yy * in_w);
+#endif
+            for (; xx < in_w; xx++) {
                 int32_t ss = 1 << (PIL_PRECISION_BITS - 1);
                 for (int y = 0; y < ymax; y++) ss += (int32_t)in[(size_t)(y + ymin) * in_w + xx] * k[y];
                 to[(size_t)yy * in_w + xx] = pil_clip8(ss);
@@ -406,7 +477,7 @@ MiniCPM_V::image_layout MiniCPM_V::preprocess_image(const image_data_t& chw,
     // the pass order it was checked with.
     const pil_passes passes = oga_views ? pil_passes::pillow_13 : pil_passes::horizontal_first;
     auto resized = [&](int h, int w) {
-        bytes = pil_resize_bicubic(src, W, H, w, h, passes);
+        bytes = pil_resize_bicubic(src, W, H, w, h, passes, oga_views != nullptr);
         if (oga_views) return;
         norm.resize((size_t)3 * h * w);
         imgproc::avx512::rescale_and_normalize_avx512(bytes.data(), norm.data(), w, h, 3, true, rescale,
