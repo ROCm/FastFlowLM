@@ -701,6 +701,7 @@ prefill projections, and the vision tower is unchanged.
 | `layer.xclbin` | `xclbins-MiniCPM_V_Q80_decoding_QWEN3_5_08B_Q80_SL` | Peano |
 | `layer_batch.xclbin` | `xclbins-MiniCPM_V_Q80_decoding_batch_QWEN3_5_08B_Q80_SL` | Peano |
 | `layer_rows5.xclbin` | `xclbins-MiniCPM_V_Q80_decoding_batch_QWEN3_5_08B_Q80_SL_B5` | Peano |
+| `layer_rows8.xclbin` | `xclbins-MiniCPM_V_Q80_decoding_batch_QWEN3_5_08B_Q80_SL_B8` | Peano |
 | `mm_bfp16.xclbin` | `xclbins-MiniCPM_V_BF16_bfp16_mm` | Peano |
 | `vision_attn.xclbin` | `xclbins-MiniCPM_V_BF16_vision_attn` | Peano |
 | `vision_attn_kv.xclbin` | `xclbins-MiniCPM_V_BF16_vision_attn_kv` | Peano |
@@ -715,7 +716,9 @@ decoded per step), for every decode then. One row gives the same bits as `layer.
 
 `layer_rows5.xclbin` (the same unit built with `BATCH_B=5`, same RTP addresses) runs every decoder layer for 5 sequences
 at once. With `FLM_MINICPM_V_BATCH >= 2` the engine runs decode steps of two or more requests on it (idle rows run as
-dummies); one request keeps `layer_batch.xclbin`. Each request gives the same bits as alone.
+dummies); one request keeps `layer_batch.xclbin`. Each request gives the same bits as alone. `layer_rows8.xclbin` (`BATCH_B=8`,
+same RTP addresses) does the same for 8 sequences; the engine loads the smallest of the two that holds `FLM_MINICPM_V_BATCH`
+slots (5 or fewer: `layer_rows5`, 6 to 8: `layer_rows8`).
 
 `vision_overlay.xclbin` (`FLM_Xclbin/MiniCPM_V_Q80/vision_overlay`) holds `vision_mm_p` and `vision_attn_kv` (64- and
 48-row q tiles) in one xclbin, switched by register writes; used only with `FLM_MINICPM_V_VISION_V2=3|4`. Its inputs

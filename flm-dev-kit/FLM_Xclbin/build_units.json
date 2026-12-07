@@ -610,11 +610,13 @@
     "MiniCPM_V_Q80/decoding_batch": {
       "model_types": [
         "QWEN3_5_08B_Q80_SL",
-        "QWEN3_5_08B_Q80_SL_B5"
+        "QWEN3_5_08B_Q80_SL_B5",
+        "QWEN3_5_08B_Q80_SL_B8"
       ],
       "artifacts": [
         "xclbins-MiniCPM_V_Q80_decoding_batch_QWEN3_5_08B_Q80_SL",
-        "xclbins-MiniCPM_V_Q80_decoding_batch_QWEN3_5_08B_Q80_SL_B5"
+        "xclbins-MiniCPM_V_Q80_decoding_batch_QWEN3_5_08B_Q80_SL_B5",
+        "xclbins-MiniCPM_V_Q80_decoding_batch_QWEN3_5_08B_Q80_SL_B8"
       ]
     },
     "MiniCPM_V_Q80/vision_attn_kv": {

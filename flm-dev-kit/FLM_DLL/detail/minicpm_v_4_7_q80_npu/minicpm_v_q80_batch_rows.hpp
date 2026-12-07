@@ -13,6 +13,8 @@
 #include <filesystem>
 
 static constexpr size_t L_CHUNK_ROWS = minicpm_v_4_7_q80_npu_sequence::L_CHUNK;
+// most rows a layer_rows<B>.xclbin carries (decoding_batch BATCH_B; 16 shim BDs on the attention tile)
+static constexpr int kB2MaxRows = 8;
 
 std::string minicpm_v_4_7_q80_npu::Impl::b2_pick_xclbin(const std::string& dir, int slots, int& rows){
     rows = 0;
@@ -21,10 +23,10 @@ std::string minicpm_v_4_7_q80_npu::Impl::b2_pick_xclbin(const std::string& dir, 
     if (want == 0) return "";
     auto path = [&](int b) { return utils::path_join(dir, "layer_rows" + std::to_string(b) + ".xclbin"); };
     if (want > 0){
-        if (want >= 2 && want <= 5 && std::filesystem::exists(path(want))) rows = want;
+        if (want >= 2 && want <= kB2MaxRows && std::filesystem::exists(path(want))) rows = want;
         return rows ? path(rows) : "";
     }
-    for (int b = 2; b <= 5; b++){
+    for (int b = 2; b <= kB2MaxRows; b++){
         if (std::filesystem::exists(path(b))){
             rows = b;
             if (b >= slots) break;
