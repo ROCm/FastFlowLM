@@ -71,6 +71,7 @@ lfm3_npu::Impl::Impl(LM_Config config, npu_xclbin_manager* npu_instance, int MAX
 lfm3_npu::Impl::~Impl() = default;
 
 void lfm3_npu::Impl::load_weights(Q4NX& q4nx) {
+    spec.reset(); // The verify overlay binds its runs directly to the base projection BOs.
     const int D = desc.D, I = desc.intermediate_size, DQ = desc.DQ, DK = desc.DK;
     this->embedding.init_weights(&q4nx, "model.token_embd");
     lfm3_load_bf16(q4nx, final_norm, "model.embedding_norm.weight", D);
@@ -552,6 +553,19 @@ void lfm3_npu::Impl::dump_layer(int li, const uint16_t* rows, int n) {
     std::FILE* f = std::fopen((std::string(dump_dir) + "/layer" + std::to_string(li) + ".bf16").c_str(), "wb");
     if (f) { std::fwrite(rows, sizeof(uint16_t), (size_t)n * desc.D, f); std::fclose(f); }
     if (li + 1 == (int)desc.num_hidden_layers) dump_done = true;
+}
+
+const char* lfm3_npu::Impl::decode_dump_dir() {
+    static const char* dir = std::getenv("LFM3_DECODE_DUMP_DIR");
+    return (dir && *dir) ? dir : nullptr;
+}
+
+void lfm3_npu::Impl::dump_decode_layer(const char* dir, int li, const uint16_t* rows, int n) {
+    const std::string path = std::string(dir) + "/layer" + std::to_string(li) + ".bf16";
+    if (std::FILE* f = std::fopen(path.c_str(), "ab")) {
+        std::fwrite(rows, sizeof(uint16_t), static_cast<size_t>(n) * desc.D, f);
+        std::fclose(f);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
