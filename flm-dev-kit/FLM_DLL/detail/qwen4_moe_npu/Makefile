@@ -111,7 +111,8 @@ $(TARGET): $(OBJS)
 # --prefill <overlay.xclbin> a pass's products
 harness: directories
 	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/q4m_run tools/q4m_run.cpp qwen4_moe_host.cpp qwen4_moe_forward.cpp \
-		qwen4_moe_decode.cpp qwen4_moe_prefill.cpp $(LDFLAGS)
+		qwen4_moe_decode.cpp qwen4_moe_prefill.cpp \
+		speculate/dflash2_draft.cpp $(LDFLAGS)
 
 clean:
 	rm -rf $(BUILD_DIR)

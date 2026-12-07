@@ -336,8 +336,16 @@ public:
     /// \brief passes of T > 1 tokens take their matrix products from be (null: the host); Q4M_NPU_CHECK as above
     void set_prefill_backend(mm_backend* be) { mm_ = be; }
 
+    /// \brief DFlash2 taps: while a sink is set, forward() writes, for every token t of the pass and k < N_TAP, the mean over
+    ///        the 4 residual streams of the output of layer TAP_LAYERS[k] to sink[(t * N_TAP + k) * D .. +D); the caller sizes it
+    ///        for the pass (nullptr: off)
+    void set_tap_sink(float* sink) { tap_ = sink; }
+    static constexpr int N_TAP = 5;
+    static constexpr int TAP_LAYERS[N_TAP] = {19, 23, 27, 31, 35};
+
     struct state;   // caches + the sequence position
 private:
+    float* tap_ = nullptr;
     std::unique_ptr<q4nx_file> file_;
     std::unique_ptr<weights> w_;
     std::unique_ptr<ple_table> ple_;
