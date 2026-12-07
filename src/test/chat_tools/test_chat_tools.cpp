@@ -2063,6 +2063,25 @@ void test_gemma4_template_messages() {
         }
         CHECK(threw);
     }
+    // a call the template cannot render: no function object, or no name (it raises, or writes call:None{})
+    auto with_call = [](json tool_call) {
+        return json::array({{{"role", "assistant"}, {"content", ""}, {"tool_calls", json::array({tool_call})}}});
+    };
+    for (const json bad : {json("f"), json{{"type", "function"}}, json{{"type", "function"}, {"function", "f"}},
+                           json{{"type", "function"}, {"function", {{"arguments", "{}"}}}},
+                           json{{"type", "function"}, {"function", {{"name", ""}, {"arguments", "{}"}}}},
+                           json{{"type", "function"}, {"function", {{"name", 3}, {"arguments", "{}"}}}}}) {
+        bool threw = false;
+        try {
+            gemma4_template_messages(with_call(bad));
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+    // a call without arguments is fine: the template renders it as call:f{}
+    const json no_arguments = with_call(json{{"type", "function"}, {"function", {{"name", "f"}}}});
+    CHECK(gemma4_template_messages(no_arguments) == no_arguments);
 }
 
 } // namespace

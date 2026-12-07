@@ -13,6 +13,7 @@ nlohmann::ordered_json gemma4_template_tools(nlohmann::ordered_json tools);
 
 /// \brief The messages with every tool call's arguments as the JSON object the template renders
 /// \note OpenAI-style clients send arguments serialized; an empty string is no arguments ({}).
-///       The template refuses any arguments that are not an object or null, so those throw
-///       std::invalid_argument, naming the call, instead of failing in the template.
+///       The template refuses any arguments that are not an object or null, and cannot render a
+///       call without a function object and name (it raises, or writes call:None{}), so those
+///       throw std::invalid_argument, naming the problem, instead of failing in the template.
 nlohmann::ordered_json gemma4_template_messages(nlohmann::ordered_json messages);
