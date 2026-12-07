@@ -124,6 +124,16 @@ flm_rt::device* require_npu_device(flm_rt::device* shared_device,
     (void)power_mode;
 #endif
     auto* device = shared_device ? shared_device : open_npu_device();
+#ifdef FLM_USE_HRX
+    {
+        // The device object outlives hrx::Runtime::shutdown(), so it does not open HRX again. Open it here,
+        // before any engine does: the app's ensure() then owns the new initialization, and a later shutdown()
+        // can close it. An engine's own ensure() would open it without taking ownership.
+        static std::mutex reopen;
+        std::lock_guard<std::mutex> lock(reopen);
+        flm_rt::rt();
+    }
+#endif
 #ifdef _WIN32
     static std::once_flag power_configured;
     std::call_once(power_configured, [&] {

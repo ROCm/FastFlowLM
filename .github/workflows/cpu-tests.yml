@@ -182,6 +182,16 @@ jobs:
             -I src/include -I "$inc" \
             src/tests/hrx_exe_key_test.cpp -o /tmp/hrx_exe_key_test
           /tmp/hrx_exe_key_test
+          # hrx::Runtime::shutdown() (#792) against a fake HRX: once with Runtime::get()'s static exported, as
+          # in flm, and once without, where shutdown() must refuse.
+          g++ -std=c++17 -O2 -Wall -Wextra -rdynamic \
+            -I src/include -I "$inc" \
+            src/tests/hrx_runtime_shutdown_test.cpp -o /tmp/hrx_runtime_shutdown_test
+          /tmp/hrx_runtime_shutdown_test
+          g++ -std=c++17 -O2 -Wall -Wextra -DEXPECT_UNSUPPORTED \
+            -I src/include -I "$inc" \
+            src/tests/hrx_runtime_shutdown_test.cpp -o /tmp/hrx_runtime_shutdown_test_unexported
+          /tmp/hrx_runtime_shutdown_test_unexported
 
   # Tool calling (src/common/chat): the output parser on what models write, and the decoding grammar
   # against the calls the chat templates render. CPU only, no NPU.
