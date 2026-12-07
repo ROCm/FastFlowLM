@@ -90,6 +90,8 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<qwen3vl_flash>(registry, "qwen3vl-flash");
     RegisterFlm<qwen3_5vl_npu>(registry, "qwen3.5", "qwen3_5vl_npu_aie_next");
     RegisterFlm<minicpm_v_4_7_npu>(registry, "minicpm-v-4.7", "minicpm_v_4_7_npu_aie_next");
+    // the same class with Q8_0 weights (its own dev04 folder)
+    RegisterFlm<minicpm_v_4_7_npu>(registry, "minicpm-v-4.7-q8", "minicpm_v_4_7_q8_npu_aie_next");
     RegisterFlm<minicpm_ocr_npu>(registry, "minicpm-ocr");
     RegisterFlm<minicpm_v_4_7_moe_npu>(registry, "minicpm-v-4.7-moe");
     RegisterFlm<qwen3_6_moe_npu>(registry, "qwen3.6-moe", "qwen3_6_moe_npu_aie_next");
