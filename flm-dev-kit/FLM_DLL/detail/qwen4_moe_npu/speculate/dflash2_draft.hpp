@@ -7,7 +7,7 @@
 /// \note Host only. Reads dflash_weight.q4nx (Q4_K or bfp16 matrices, bf16 norms / convolutions / selector) in place. One sequence.
 ///       Per cycle: draft() = 8 rows (the anchor token + 7 mask tokens, the target's token embeddings), 5 sliding-window
 ///       (2048) layers with two-tap grouped dynamic convolutions around attention and MLP, attending to the context's K/V
-///       (computed from the target's 5 taps by extend()) and to the block (non-causal), then the low-rank candidate
+///       (computed from the target's 5 taps by extend()) and to the block (causal), then the low-rank candidate
 ///       selector over the top 16 raw target logits (the tied embedding) of each drafted row.
 ///       The shapes are the 35B-A3B draft's (head dim 128, 2 kv heads, FFN 6144, rope theta 1e7).
 #pragma once

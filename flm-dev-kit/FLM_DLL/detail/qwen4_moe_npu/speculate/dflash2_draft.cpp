@@ -320,14 +320,15 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
             const int qpos = a + t;
             const int first = std::max(s.base, qpos - WIN + 1);   // visible ctx keys: [first, a)
             const int nctx = std::max(0, a - first);
+            const int nblk = t + 1;   // causal within the block (the draft's is_causal)
 #pragma omp parallel for num_threads(OMP_T) schedule(static) firstprivate(sc)
             for (int hh = 0; hh < H; hh++) {
                 const int kv = hh / (H / KVH);
-                sc.assign((size_t)nctx + T, 0.0f);
+                sc.assign((size_t)nctx + T, -1e30f);
                 const float* qh = &q[(size_t)t * QD + hh * HD];
                 for (int i = 0; i < nctx; i++)
                     sc[i] = ATTN_SCALE * dot(qh, &s.K[l][(size_t)((first + i) % CAP) * KVD + kv * HD], HD);
-                for (int j = 0; j < T; j++) sc[nctx + j] = ATTN_SCALE * dot(qh, &kn[(size_t)j * KVD + kv * HD], HD);
+                for (int j = 0; j < nblk; j++) sc[nctx + j] = ATTN_SCALE * dot(qh, &kn[(size_t)j * KVD + kv * HD], HD);
                 float mx = -1e30f;
                 for (float v : sc) mx = std::max(mx, v);
                 float sum = 0;

@@ -1727,6 +1727,13 @@ void model::forward(const int* ids, int T, float* head, const inputs& in) {
             lap(host_prof::PLE);
         }
         hc_mix(s, L.hc_attn, res, T, x, inj.data(), il, false, be, mm);
+        // DFlash2 taps: the hidden state of layer TAP_LAYERS[k] is the next layer's learned attention mix of the 4 streams
+        // (the mean of the streams loses about 30% of the acceptance length)
+        if (tap_)
+            for (int k = 0; k < N_TAP; k++)
+                if (TAP_LAYERS[k] + 1 == il)
+                    for (int t = 0; t < T; t++)
+                        std::memcpy(tap_ + ((size_t)t * N_TAP + k) * D, x + (size_t)t * D, D * sizeof(float));
         tr("mix_a", il, x, D);
         tr("inj_a", il, inj.data(), HC);
         lap(host_prof::MIX_A);
@@ -1745,16 +1752,6 @@ void model::forward(const int* ids, int T, float* head, const inputs& in) {
         lap(host_prof::MOE);
         hc_combine(res, out, inj.data(), T);
         tr("res", il, res, HCD);
-        // DFlash2 taps: the mean of the 4 streams after layer TAP_LAYERS[k] (acceptance: better than the layer before it
-        // or one stream alone)
-        if (tap_)
-            for (int k = 0; k < N_TAP; k++)
-                if (TAP_LAYERS[k] == il)
-                    par_for(T, [&](int t) {
-                        const float* r = res + (size_t)t * HCD;
-                        float* d = tap_ + ((size_t)t * N_TAP + k) * D;
-                        for (int i = 0; i < D; i++) d[i] = 0.25f * (r[i] + r[D + i] + r[2 * D + i] + r[3 * D + i]);
-                    }, T > 1);
         lap(host_prof::COMB_F);
     }
     hc_mix(s, w.hc_head, res, T, head, nullptr, -1, false, be, mm);

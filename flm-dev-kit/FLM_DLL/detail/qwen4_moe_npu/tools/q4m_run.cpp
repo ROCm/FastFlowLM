@@ -209,6 +209,8 @@ void run_spec(model& m, q4m_dflash2::drafter& dr, const std::string& key, const 
         accepted += n + 1;
         ++hist[n];
         ++cycles;
+        // the end of the turn (<|im_end|>, <|endoftext|>) among this cycle's tokens ends the generation
+        if (std::any_of(gen.end() - (n + 1), gen.end(), [](int v) { return v == 248046 || v == 248044; })) break;
     }
     m.set_tap_sink(nullptr);
     std::printf("%s spec after %zu tokens: %d cycles, %ld tokens, acceptance length %.2f (draft %.1f ms, verify+rollback %.1f ms per cycle)\n",
