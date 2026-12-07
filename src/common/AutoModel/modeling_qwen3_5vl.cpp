@@ -51,6 +51,7 @@ Qwen3_5VL::Qwen3_5VL(flm_rt::device* npu_device_inst) : AutoModel(npu_device_ins
 
 void Qwen3_5VL::load_model(std::string model_path, json model_info, int default_context_length, bool enable_preemption, const std::string& backend) {
     this->_shared_load_backend(model_path, model_info, default_context_length, enable_preemption, backend);
+    this->qwen4_template_ = this->lm_config->get<std::string>("model_type", "") == "qwen4_moe";
     this->_load_vision_geometry();
     this->setup_tokenizer(model_path);
     // The engine cuts a speculative block after its first stop token, so it needs the list is_eos() tests: a token
@@ -90,6 +91,9 @@ std::string Qwen3_5VL::apply_chat_template(nlohmann::ordered_json& messages, nlo
     inputs.messages = messages;
     inputs.extra_context = this->extra_context;
     inputs.extra_context["enable_thinking"] = this->enable_think;
+    if (this->qwen4_template_) {
+        inputs.extra_context["reasoning_effort"] = this->enable_think ? this->qwen4_reasoning_effort_ : "off";
+    }
     if (!tools.empty() && this->enable_tool)
         inputs.tools = tools;
     return this->_render_chat_template(inputs, continue_final_message);
@@ -448,9 +452,10 @@ bool Qwen3_5VL::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, s
     }
 
     // ---- prefix slots: resume from the longest saved prefix of this prompt ----
-    // generate() feeds the generation prompt's think tokens itself, so they are left out of the prefill. A continued
-    // message keeps all its tokens: they are the client's text, not the generation prompt.
-    const size_t trim_tokens = meta_info.continue_final_message ? 0 : (this->enable_think ? 2 : 4);
+    // Qwen3.5's generate() appends its own thinking preamble. Qwen4 and continued
+    // messages prefill the entire rendered prompt.
+    const size_t trim_tokens = meta_info.continue_final_message || this->qwen4_template_
+        ? 0 : (this->enable_think ? 2 : 4);
     qwen3_5vl_npu* slot_eng = dynamic_cast<qwen3_5vl_npu*>(this->lm_engine);
     const bool slot_mode = this->prefix_cache_.enabled() && slot_eng != nullptr && meta_info.restore_allowed && tokens.size() > trim_tokens;
     size_t match_len = 0;
@@ -602,9 +607,8 @@ bool Qwen3_5VL::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, s
 }
 
 std::string Qwen3_5VL::generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled) {
-    // the think preamble below completes the generation prompt insert() left out; a continued
-    // message was prefilled whole, so its output starts from the sample insert() made
-    if (meta_info.continue_final_message) {
+    // Qwen4 and continued messages start from the sample taken after prefilling the full prompt.
+    if (meta_info.continue_final_message || this->qwen4_template_) {
         return this->_shared_generate(meta_info, length_limit, os, std::move(is_cancelled));
     }
     qwen3_5vl_npu* engine = this->_speculation_engine();
