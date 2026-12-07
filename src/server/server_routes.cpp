@@ -10,6 +10,27 @@
 #include "device_load.hpp"
 #include "rest_handler.hpp"
 
+#include <cstdlib>
+#include <string_view>
+#include <utility>
+
+namespace {
+/// \brief serving minicpm-v-4.7-q80: parallel shots (8 slots) and the one-parse chat body are on unless the caller set
+///        FLM_MINICPM_V_BATCH / FLM_MINICPM_V_PARSE_ONCE; any other model keeps today's defaults (both off)
+void minicpm_v_q80_serve_defaults(const std::string& model_tag) {
+    if (std::string_view(model_tag).rfind("minicpm-v-4.7-q80", 0) != 0) return;
+    const std::pair<const char*, const char*> defaults[] = {{"FLM_MINICPM_V_BATCH", "8"}, {"FLM_MINICPM_V_PARSE_ONCE", "1"}};
+    for (const auto& [name, value] : defaults) {
+        if (std::getenv(name) != nullptr) continue;
+#ifdef _WIN32
+        _putenv_s(name, value);
+#else
+        setenv(name, value, 0);
+#endif
+    }
+}
+}  // namespace
+
 ///@brief create lm server
 ///@param models the model list
 ///@param downloader the downloader
@@ -18,6 +39,7 @@
 ///@return the server
 std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader& downloader, program_args_t& args,
                                             flm_rt::device* npu_device) {
+    minicpm_v_q80_serve_defaults(args.model_tag);
     auto server = std::make_unique<WebServer>(args.host, args.port, args.cors);
     server->set_allow_request_half_close(args.allow_request_half_close);
     server->set_idle_timeout(std::chrono::seconds(args.idle_timeout));

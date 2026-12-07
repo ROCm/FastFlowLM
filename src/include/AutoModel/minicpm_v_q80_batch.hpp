@@ -1,5 +1,5 @@
 /// \file minicpm_v_q80_batch.hpp
-/// \brief Parallel shots for MiniCPM_V_Q80 (FLM_MINICPM_V_BATCH=B, default 1 = off): several requests decode together,
+/// \brief Parallel shots for MiniCPM_V_Q80 (FLM_MINICPM_V_BATCH=B, default 1 = off; `flm serve minicpm-v-4.7-q80` sets 8): several requests decode together,
 ///        one engine slot each, driven by one NPU thread
 /// \note The request thread prepares its prompt (MiniCPM_V_Q80::batch_prepare) and hands a job to the batcher. The
 ///       batcher's one thread runs "admit first": while a slot is free and a job waits, it runs that job's vision +
