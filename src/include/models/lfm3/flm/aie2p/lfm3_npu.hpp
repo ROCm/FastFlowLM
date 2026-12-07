@@ -5,6 +5,8 @@
 /// \note LFM3 (conv + sliding-window + full attention, sandwich norm, per-head attention gate).
 ///       Stages run on the host unless an NPU stage is enabled (see detail/lfm3_npu/README.md).
 #pragma once
+#include <functional>
+#include <span>
 #include "lm_config.hpp"
 #include "npu_utils/npu_utils.hpp"
 #include "tensor_utils/q4_npu_eXpress.hpp"
@@ -67,6 +69,13 @@ public:
 
     /// \brief Load DSpark weights before prefill.
     void load_dspark(const std::string& package_dir);
+    bool supports_speculation() const override;
+    uint64_t last_speculation_prime_us() const override;
+    using causal_lm::speculate;
+    /// \brief Verify a draft block and commit the samples chosen from its target logits.
+    /// \note An empty chooser selects argmax. The final returned token is still pending.
+    std::vector<int> speculate(int anchor, int max_tokens, std::span<const int> stop_tokens,
+                               const std::function<int(int, buffer<bf16>&)>& choose = {});
     /// \brief Run the target's final norm and projection on 8 hidden rows.
     buffer<bf16> run_lm_head_8(const buffer<bf16>& hidden, bool on_npu);
     /// \brief Force and commit up to eight input tokens for verify-layer diagnostics.

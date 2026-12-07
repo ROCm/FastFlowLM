@@ -6698,6 +6698,20 @@
             "path": "tokenizer_config.json"
         }
     ],
+    "lfm3-dspark:1.7b": [
+        {
+            "type": "file",
+            "path": "config.json",
+            "size": 1964,
+            "sha256": "528f560143cc94c13fd905a5ddb7c44f4c4990e3528a85d94e6a3f9b62cf4571"
+        },
+        {
+            "type": "file",
+            "path": "dspark_weight.q4nx",
+            "size": 241230946,
+            "sha256": "67997475b0d31bee0ca6e57a4a1ef3ffc6ba0cb93d88f0acecd04ba3ec1d9631"
+        }
+    ],
     "llama3.2-core:1b": [
         {
             "type": "file",

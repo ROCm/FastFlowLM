@@ -31,14 +31,17 @@ private:
 class output_head {
 public:
     output_head(npu_xclbin_manager& npu, const std::string& xclbin, const uint8_t* weights, const bf16* norm);
-    buffer<bf16> run(const bf16* hidden);
+    buffer<bf16> run(const bf16* hidden, int rows = kBlockSize);
+    /// \brief Run lm_head_8 and unpack `rows` rows into an internal reusable buffer.
+    bf16* run_unpacked(const bf16* hidden, int rows);
     void argmax(const bf16* hidden, int rows, std::array<int, kBlockSize>& out);
 
 private:
     void run_raw(const bf16* hidden);
+    void unpack_rows(bf16* dst, int rows) const;
 
     npu_app app_;
-    buffer<bf16> x_, y_;
+    buffer<bf16> x_, y_, unpacked_;
     buffer<uint8_t> weights_;
     flm_rt::run run_;
 };
@@ -62,6 +65,12 @@ struct speculation {
     int tap_length = 0;
     int max_draft = kMaxDraft;
     float min_confidence = 0;
+    int single_remaining = 0;      ///< Cooldown steps on plain decode after sustained low acceptance.
+    int low_cycles = 0;            ///< Consecutive cycles below single-token throughput.
+    double plain_ms = 0;           ///< Latest single-token latency measured at cooldown end.
+    double cycle_ms = 0;           ///< EMA of draft+verify latency (excluding prompt tap extend).
+    double accepted_rows = 0;      ///< EMA of committed tokens per cycle.
+    uint64_t last_prime_us = 0;    ///< Prompt-phase tap projection duration of the last speculate().
 };
 
 }  // namespace lfm3_dspark

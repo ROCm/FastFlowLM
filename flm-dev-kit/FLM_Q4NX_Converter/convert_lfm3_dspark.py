@@ -3,7 +3,7 @@
 
 """Convert an LFM3 DSpark HF directory to dspark_weight.q4nx and config.json."""
 import argparse
-import shutil
+import json
 from pathlib import Path
 
 from q4nx.models.lfm3_dspark import LFM3DSpark
@@ -21,7 +21,9 @@ def main():
     a = ap.parse_args()
 
     LFM3DSpark(a.hf_dir, matmul_format=a.matmul_format).convert(a.out_dir)
-    shutil.copy2(a.hf_dir / "config.json", a.out_dir / "config.json")
+    config = json.loads((a.hf_dir / "config.json").read_text(encoding="utf-8"))
+    config["flm_version"] = "1.0.15"
+    (a.out_dir / "config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

@@ -37,7 +37,8 @@ struct lfm3_npu::Impl {
     void finish_verify_target(int keep);
     buffer<bf16> verify8_forward(const int* ids, int rows);
     void verify8_hammer(const int* ids, int count);
-    std::vector<int> speculate_greedy(int anchor, int max_tokens, int eos_token_id);
+    std::vector<int> speculate(int anchor, int max_tokens, std::span<const int> stop_tokens,
+                               const std::function<int(int, buffer<bf16>&)>& choose);
     bool begin_dspark_taps(int rows);
     static int dspark_tap_slot(int layer);
     void record_dspark_tap(int slot, const uint16_t* values, int rows);
