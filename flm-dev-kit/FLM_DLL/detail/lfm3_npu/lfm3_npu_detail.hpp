@@ -7,7 +7,7 @@
 #include "lfm3_model_def.hpp"
 #include "lfm3_prefill.hpp"
 #include "lfm3_npu_sequence.hpp"
-#include "lfm3_speculate.hpp"
+#include "verify/lfm3_verify.hpp"
 #include "utils/kv_rows_state.hpp"
 
 struct lfm3_npu::Impl {
@@ -28,6 +28,7 @@ struct lfm3_npu::Impl {
 
     std::unique_ptr<lfm3_dspark::speculation> spec;
     void load_dspark(const std::string& package_dir);
+    buffer<bf16> run_lm_head_8(const buffer<bf16>& hidden, bool on_npu);
     std::vector<int> speculate_greedy(int anchor, int max_tokens, int eos_token_id);
     bool begin_dspark_taps(int rows);
     static int dspark_tap_slot(int layer);
