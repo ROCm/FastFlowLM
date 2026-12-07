@@ -151,4 +151,16 @@ struct minicpm_v_4_7_q80_npu_sequence{
     size_t get_V_offset() { return this->kv_cache_size / 2; }
 
     void set_max_length(const uint32_t MAX_L);
+
+    /// b2 (layer_rows<B>.xclbin = FLM_Xclbin/MiniCPM_V_Q80/decoding_batch built with BATCH_B = B): one layer run carries B rows. Row b has
+    /// context length row_L[b] (>= 1); in the layer's cache BO its K rows start at row_k[b], its V rows at row_v[b] and its linear cache
+    /// (conv window, then S) at row_lin[b], all in bf16 elements. x holds the rows one after another (in and out), the rope BO one rope
+    /// block per row.
+    int rows_B = 1;
+    std::vector<uint32_t> row_L, row_k, row_v, row_lin;
+    static constexpr int dma_queue_depth = 4;
+    uint32_t rope_block_size() const { return (uint32_t)(desc->RoPE_DIM + desc->DH * 2); }
+    void gen_layer_rows_seq(npu_sequence* seq, bool is_attn_layer, bool is_first);
+    void _gen_rows_attn_sequence(npu_sequence* seq);
+    void _gen_rows_linear_sequence(npu_sequence* seq, bool is_first);
 };

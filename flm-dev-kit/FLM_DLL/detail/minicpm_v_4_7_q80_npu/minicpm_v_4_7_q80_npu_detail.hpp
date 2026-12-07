@@ -228,4 +228,35 @@ struct minicpm_v_4_7_q80_npu::Impl{
     void batch_build_runlist(batch_runlist_t& r, const std::vector<int>& slots);
     void batch_write_rope(std::vector<buffer<bf16>>& rope, int idx);
     void batch_recover();
+
+    // ---- b2 (minicpm_v_q80_batch_rows.hpp): layer_rows<B>.xclbin runs every layer once for B rows ----
+    int b2_rows = 0;                            //!< B of the loaded layer_rows xclbin; 0 = off (steps run on layer_batch.xclbin, one row per run)
+    /// @brief the apps and runlists of one group of rows (more active slots than rows run as several groups, one after another)
+    struct b2_group_t {
+        std::unique_ptr<npu_app> attn, linear, first_linear;
+        batch_runlist_t rl[2];
+        int rl_next = 0;
+        std::vector<int> lin_key;               //!< the slots the linear sequences were made for
+    };
+    std::vector<b2_group_t> b2_group;
+#if !defined(FLM_USE_HRX)
+    npu_app_manager* b2_app_manager = nullptr;
+    std::vector<std::unique_ptr<npu_app>> b2_lm_app;     //!< [r - 1]: the lm_head for r rows, on layer_rows<B>.xclbin
+    std::vector<flm_rt::run> b2_lm_run;
+    std::vector<buffer<bf16>> b2_cache;         //!< per layer: slot s's cache at s * stride, then the dummy rows' areas
+    std::vector<std::vector<std::unique_ptr<xrt::bo>>> b2_sub;   //!< [layer][slot]: the slot's part of b2_cache (its kv_caches entry wraps it)
+    size_t b2_stride_attn = 0;
+    size_t b2_stride_linear = 0;
+    std::vector<buffer<bf16>> b2_rope;          //!< per attention layer: one rope block per row
+    buffer<bf16> b2_x;                          //!< the rows' x, one after another (in and out of every layer run, then the lm_head's input)
+    buffer<bf16> b2_logits;
+    std::vector<bf16> b2_x_dummy;               //!< x of an idle row: the embedding of token 0
+#endif
+    static std::string b2_pick_xclbin(const std::string& dir, int slots, int& rows);
+    void b2_setup();
+    void b2_alloc_caches();
+    void b2_update_max_length(uint32_t MAX_L);
+    void b2_rows_of(const std::vector<int>& sl);
+    void b2_build_runlist(b2_group_t& g, batch_runlist_t& r, const std::vector<int>& sl);
+    int b2_decode_group(int g, int n, const int* slots, const int* ids, bf16* out);
 };

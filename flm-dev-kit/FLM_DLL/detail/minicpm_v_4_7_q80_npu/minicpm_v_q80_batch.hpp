@@ -57,9 +57,11 @@ void minicpm_v_4_7_q80_npu::Impl::batch_alloc_slots(){
         batch_slot_t& p = batch_slot[s];
         p.kv_caches.resize(desc.num_hidden_layers);
         for (uint32_t i = 0; i < desc.num_hidden_layers; i++){
-            p.kv_caches[i] = npu->create_bo_buffer<bf16>(this->kv_caches[i].size());
-            p.kv_caches[i].memset((bf16)0);
-            p.kv_caches[i].sync_to_device();
+            if (b2_rows < 2){    // with b2 the caches are parts of one BO per layer (b2_alloc_caches)
+                p.kv_caches[i] = npu->create_bo_buffer<bf16>(this->kv_caches[i].size());
+                p.kv_caches[i].memset((bf16)0);
+                p.kv_caches[i].sync_to_device();
+            }
             if (is_attn_layer(i)){
                 p.rope_attn[i] = npu->create_bo_buffer<bf16>(this->rope_rms_weights[i].size());
                 p.rope_attn[i].memset((bf16)0);
@@ -256,6 +258,18 @@ int minicpm_v_4_7_q80_npu::Impl::batch_decode_step(int n, const int* slots, cons
         ~unpark_guard() { m->batch_unpark(); }
     } guard{this};
 
+    if (b2_rows > 1 && n >= 2){
+        // b2: the slots in groups of at most b2_rows rows, sizes as even as they go (the same groups every step for the same slots)
+        const int groups = (n + b2_rows - 1) / b2_rows;
+        int at = 0;
+        for (int g = 0; g < groups; g++){
+            const int take = (n - at) / (groups - g);
+            b2_decode_group(g, take, slots + at, ids + at, batch_out.data() + (size_t)at * desc.vocab_size);
+            at += take;
+        }
+        *logits = reinterpret_cast<const uint16_t*>(batch_out.data());
+        return 0;
+    }
     const uint32_t D = desc.D;
     for (int i = 0; i < n; i++){
         this->embed_forward(ids[i], batch_x[sl[i]]);
@@ -340,6 +354,10 @@ int minicpm_v_4_7_q80_npu::Impl::batch_decode_step(int n, const int* slots, cons
 
 /// @note update_max_length() for every slot: the attention caches grow, rows kept (K half, V half), the rest zero
 void minicpm_v_4_7_q80_npu::Impl::batch_update_max_length(uint32_t MAX_L){
+    if (b2_rows > 1){
+        b2_update_max_length(MAX_L);
+        return;
+    }
     this->MAX_L = MAX_L;
     const size_t kv_cache_size = (size_t)MAX_L * (desc.DK + desc.DV);
     const size_t original_V_offset = this->V_offset;
@@ -393,6 +411,23 @@ void minicpm_v_4_7_q80_npu::Impl::batch_recover(){
             parked.push_back(std::move(batch_lm_run[r]));
             batch_lm_run[r] = batch_lm_app[r]->create_run(batch_x_rows, lm_head_weights, lm_head_norm, lm_head_norm, batch_logits);
         }
+#if !defined(FLM_USE_HRX)
+        for (auto& g : b2_group){
+            for (auto& r : g.rl){
+                try { r.rl.reset(); } catch (const std::exception&){}
+                r.built = false;
+                r.key.clear();
+            }
+        }
+        for (size_t r = 0; r < b2_lm_run.size(); r++){
+            try{
+                const ert_cmd_state st = b2_lm_run[r].state();
+                if (st == ERT_CMD_STATE_QUEUED || st == ERT_CMD_STATE_RUNNING || st == ERT_CMD_STATE_SUBMITTED) flm::npu::wait_for_completion(b2_lm_run[r], "b2 lm_head");
+            } catch (const std::exception&){}
+            parked.push_back(std::move(b2_lm_run[r]));
+            b2_lm_run[r] = b2_lm_app[r]->create_run(b2_x, lm_head_weights, lm_head_norm, lm_head_norm, b2_logits);
+        }
+#endif
         header_print_r("WARNING", "minicpm_v: a batch decode step failed; its runlists and lm_head runs were recreated");
     } catch (const std::exception& e){
         header_print_r("WARNING", "minicpm_v: recovery after a failed batch decode step failed: " << e.what());

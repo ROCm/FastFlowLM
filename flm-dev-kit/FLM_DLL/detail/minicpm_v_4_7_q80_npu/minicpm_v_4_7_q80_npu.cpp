@@ -81,6 +81,16 @@ minicpm_v_4_7_q80_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_inst
         }
         layer_app_manager = npu->register_xclbin(batch_slots > 1 ? batch_xclbin
                                                                  : utils::path_join(config.exec_path, "xclbins", config.model_name, "layer.xclbin"));
+#if !defined(FLM_USE_HRX)
+        // b2: with layer_rows<B>.xclbin next to it, a step of two or more slots runs every layer once for B rows (minicpm_v_q80_batch_rows.hpp)
+        if (batch_slots > 1){
+            const std::string rows_xclbin = b2_pick_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name), batch_slots, b2_rows);
+            if (b2_rows > 1){
+                b2_app_manager = npu->register_xclbin(rows_xclbin);
+                header_print("FLM", "FLM_MINICPM_V_BATCH: steps of 2+ slots on layer_rows" << b2_rows << ".xclbin (" << b2_rows << " rows per layer run)");
+            }
+        }
+#endif
     }
 #ifdef FLM_MINICPM_FAULT_RELOAD
     if (std::getenv("FLM_MINICPM_FAULT_RELOAD")){
@@ -181,6 +191,10 @@ minicpm_v_4_7_q80_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_inst
     if (batch_slots > 1){
         this->batch_setup_apps();
         this->batch_alloc_slots();
+        if (b2_rows > 1){
+            this->b2_setup();
+            this->b2_alloc_caches();
+        }
     }
 #endif
 
@@ -1466,6 +1480,7 @@ extern "C" const flm_state_api* minicpm_v_4_7_q80_state_api(void* engine){
 }
 
 #include "minicpm_v_q80_batch.hpp"
+#include "minicpm_v_q80_batch_rows.hpp"
 
 minicpm_v_4_7_q80_npu::~minicpm_v_4_7_q80_npu(){
     delete this->_impl;
