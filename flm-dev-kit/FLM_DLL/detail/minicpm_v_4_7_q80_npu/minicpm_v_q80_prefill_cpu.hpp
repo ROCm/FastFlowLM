@@ -217,9 +217,8 @@ namespace minicpm_v_q80_cpu {
 
     /// \brief FLM_MINICPM_V_PREFILL_V2=<level> (default 0 = the original prefill). Every level is exact (same bytes out) and
     ///        includes the levels below it: 1 = threaded attention gate passes, dynamic conv rows; 2 = grow-only prefill
-    ///        scratch of at least 1024 rows; 3 = whole-head delta-rule units; 4 = the pipelined linear layer with 256-row
-    ///        groups (also for 256 < L <= 512); 5 = (Linux XRT) the full-attention layers' attention in the mm hw_context
-    ///        between two in-stream reconfigurations, after a load-time self-test (minicpm_v_q80_attn_reconfig).
+    ///        scratch of at least 1024 rows; 3 and 4 = as 2; 5 = (Linux XRT) the full-attention layers' attention in the
+    ///        mm hw_context between two in-stream reconfigurations, after a load-time self-test (minicpm_v_q80_attn_reconfig).
     inline int pf_v2() {
         static const int v = [] { const char* e = std::getenv("FLM_MINICPM_V_PREFILL_V2"); return e ? std::max(0, std::atoi(e)) : 0; }();
         return v;
@@ -774,11 +773,10 @@ namespace minicpm_v_q80_cpu {
     /// \param beta  [L, Hv] fp32, sigmoid(b)
     /// \note Parallel over (head, 16-wide value slab): a slab of S is DK x 16 floats, stays
     ///       in L1 across tokens, and the update is independent per value column.
-    template <int SG>
-    inline void gated_delta_net_sg(bf16* out, float* S, const bf16* qkv, int ld,
-                                   int q_off, int k_off, int v_off,
-                                   const float* alpha, const float* beta,
-                                   int L, int Hqk, int Hv, int DK, int DV) {
+    inline void gated_delta_net(bf16* out, float* S, const bf16* qkv, int ld,
+                                int q_off, int k_off, int v_off,
+                                const float* alpha, const float* beta,
+                                int L, int Hqk, int Hv, int DK, int DV) {
         assert(Hv % Hqk == 0 && DV % 16 == 0);
         const int   groups = Hv / Hqk;
         const int   slabs  = DV / 16;
@@ -791,6 +789,7 @@ namespace minicpm_v_q80_cpu {
         // Token t's rank-1 update and token t+1's decay share one sweep over S (one load and
         // one store per row instead of two of each); the state is stored after the update, and
         // the last token's "next decay" is 1.0f, which is exact.
+        constexpr int SG = GDN_SLABS;
         assert(slabs % SG == 0 && DK % 16 == 0);
         const int units = Hv * (slabs / SG);
 
@@ -870,19 +869,6 @@ namespace minicpm_v_q80_cpu {
                     }
                 }
             }
-        }
-    }
-
-    /// \brief the delta rule with GDN_SLABS slabs per work unit; level >= 3 of FLM_MINICPM_V_PREFILL_V2: one unit per
-    ///        whole value head (same bytes, see gated_delta_net_sg)
-    inline void gated_delta_net(bf16* out, float* S, const bf16* qkv, int ld,
-                                int q_off, int k_off, int v_off,
-                                const float* alpha, const float* beta,
-                                int L, int Hqk, int Hv, int DK, int DV) {
-        if (pf_v2() >= 3 && DV == 128) {
-            gated_delta_net_sg<8>(out, S, qkv, ld, q_off, k_off, v_off, alpha, beta, L, Hqk, Hv, DK, DV);
-        } else {
-            gated_delta_net_sg<GDN_SLABS>(out, S, qkv, ld, q_off, k_off, v_off, alpha, beta, L, Hqk, Hv, DK, DV);
         }
     }
 

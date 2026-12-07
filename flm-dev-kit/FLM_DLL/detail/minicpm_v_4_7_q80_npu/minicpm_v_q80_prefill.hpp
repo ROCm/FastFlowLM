@@ -1832,8 +1832,8 @@ struct minicpm_v_q80_prefill_context{
         return pipe_group_blocks > 0 && L > pipe_block_rows();
     }
 
-    /// rows of one pipeline block: 512, or 256 at FLM_MINICPM_V_PREFILL_V2 >= 4 (the mm packs and runs whole 256-row rounds)
-    static int pipe_block_rows() { return minicpm_v_q80_cpu::pf_v2() >= 4 ? 256 : 512; }
+    /// rows of one pipeline block
+    static int pipe_block_rows() { return 512; }
 
     /// The stage list for G groups. Default (variant 'a'): all input norms first, then per group the
     /// delta rule in csub pieces; the previous group's residual/norm/up-gate step goes into the gap before the
