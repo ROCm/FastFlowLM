@@ -988,7 +988,9 @@ buffer<bf16> minicpm_v_4_7_q80_npu::Impl::_prefill_with_mm(std::vector<int>& ids
     // flush all 271 MB again before every get_logits (~2.4 ms per request)
     time_utils::time_point t_lmsync = time_utils::now();
     prof_t = mcv_q80_prof::now();
-    get_logits(predict);
+    if (!this->b2_prefill_logits(predict)){
+        get_logits(predict);
+    }
     mcv_q80_prof::since("eng.lm_head", prof_t);
     if (std::getenv("FLM_MINICPM_V_PREFILL_HASH")){
         this->_prefill_hash(L_in, L_begin_in, hidden_states);

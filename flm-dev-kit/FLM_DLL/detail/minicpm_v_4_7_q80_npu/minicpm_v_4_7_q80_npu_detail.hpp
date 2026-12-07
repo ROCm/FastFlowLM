@@ -260,4 +260,5 @@ struct minicpm_v_4_7_q80_npu::Impl{
     void b2_rows_of(const std::vector<int>& sl);
     void b2_build_runlist(b2_group_t& g, batch_runlist_t& r, const std::vector<int>& sl);
     int b2_decode_group(int g, int n, const int* slots, const int* ids, bf16* out);
+    bool b2_prefill_logits(buffer<bf16>& predict);
 };

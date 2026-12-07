@@ -324,8 +324,30 @@ int minicpm_v_4_7_q80_npu::Impl::b2_decode_group(int gi, int n, const int* slots
     return 0;
 }
 
+/// @note FLM_MINICPM_V_PREFILL_LM_B2=1: the prefill's last row goes through layer_rows<B>'s lm_head (row 0, one row) instead of
+///       the decode xclbin's, so the context the next decode step needs is the one the prefill ends in. Each lm_head row is
+///       the one-row result bit for bit. false: not used (flag off, or b2 not loaded); the caller then runs get_logits().
+bool minicpm_v_4_7_q80_npu::Impl::b2_prefill_logits(buffer<bf16>& predict){
+    static const bool on = [] {
+        const char* e = std::getenv("FLM_MINICPM_V_PREFILL_LM_B2");
+        return e != nullptr && std::atoi(e) == 1;
+    }();
+    if (!on || b2_rows < 2 || b2_lm_run.empty()) return false;
+    const size_t D = desc.D;
+    memcpy(b2_x.data(), predict.data(), D * sizeof(bf16));
+    mcv_q80_npu::sync_to_device_n(b2_x, D);
+    flm_rt::run& lm = b2_lm_run[0];
+    lm.start();
+    flm::npu::wait_for_completion(lm, "b2 prefill lm_head");
+    const size_t lm_rows = (size_t)desc.get_lm_head_in_layer_rows();
+    mcv_q80_npu::sync_from_device_n(b2_logits, lm_rows);
+    memcpy(this->logits_valid.data(), b2_logits.data(), (size_t)desc.vocab_size * sizeof(bf16));
+    return true;
+}
+
 #else
 
+bool minicpm_v_4_7_q80_npu::Impl::b2_prefill_logits(buffer<bf16>&){ return false; }
 void minicpm_v_4_7_q80_npu::Impl::b2_setup(){}
 void minicpm_v_4_7_q80_npu::Impl::b2_alloc_caches(){}
 void minicpm_v_4_7_q80_npu::Impl::b2_update_max_length(uint32_t){}
