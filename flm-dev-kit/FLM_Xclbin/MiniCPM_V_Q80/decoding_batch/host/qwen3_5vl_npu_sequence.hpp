@@ -137,4 +137,17 @@ struct qwen3_5vl_npu_sequence{
     size_t get_V_offset() { return this->kv_cache_size / 2; }
 
     void set_max_length(const uint32_t MAX_L);
+
+    // b2 (BATCH_B > 1 designs): every layer run carries layer_rows sequences. Sequence b's part of a layer's cache BO
+    // starts at b * slot_stride_attn / slot_stride_linear (bf16 elements); slot_L[b] is its context length (>= 1).
+    // x holds the sequences one after another (in and out), the rope BO one rope block per sequence.
+    int layer_rows = 1;
+    std::vector<uint32_t> slot_L;
+    size_t slot_stride_attn = 0;
+    size_t slot_stride_linear = 0;
+    static constexpr int dma_queue_depth = 4;
+    uint32_t rope_block_size() const { return (uint32_t)(desc->RoPE_DIM + desc->DH * 2); }
+    void gen_layer_rows_seq(npu_sequence* seq, bool is_attn_layer, bool is_first = true);
+    void _gen_rows_attn_sequence(npu_sequence* seq);
+    void _gen_rows_linear_sequence(npu_sequence* seq, bool is_first);
 };

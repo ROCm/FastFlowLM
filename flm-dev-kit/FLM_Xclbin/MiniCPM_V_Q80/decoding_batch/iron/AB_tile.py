@@ -30,7 +30,7 @@ class AB_tile(AIE_CT_IP):
         self.w_block_ty = np.ndarray[(self.w_block_size,), self.dtype]
         self.alpha_beta_w_ty = np.ndarray[(self.alpha_beta_size * 2,), self.dtype]
         self.y_ty = np.ndarray[(self.alpha_beta_size * 2,), self.dtype]
-        self.x_ty = np.ndarray[(self.D,), self.dtype]
+        self.x_ty = np.ndarray[(model_config.B * self.D,), self.dtype]  # b2: every sequence's normed row
         
         self.w_buffer_0 = aie.buffer(tile = self.ct, datatype = self.w_block_ty, name = f"ab_proj_w_buffer_0_{self.ct_row}_{self.ct_col}")
         self.w_buffer_1 = aie.buffer(tile = self.ct, datatype = self.w_block_ty, name = f"ab_proj_w_buffer_1_{self.ct_row}_{self.ct_col}")

@@ -51,6 +51,10 @@ struct bench_args_t {
     std::string prompts;
     bool solo_only;
     std::string hash_log;
+    int rows;
+    std::string ref_xclbin;
+    std::string layer_check;
+    int switch_check;
 };
 
 struct layer_buffers_t {
@@ -91,6 +95,10 @@ static bool parse_args(int argc, char* argv[], bench_args_t& args) {
         ("solo-only", po::bool_switch(&args.solo_only), "With --batch: only the one-row decode (to compare two xclbins)")
         ("hash-log", po::value<std::string>(&args.hash_log)->default_value(""), "With --batch: write one line per slot and step (token, logits hash)")
         ("gap-ms", po::value<int>(&args.gap_ms)->default_value(0), "Determinism test: pause between per-layer runs")
+        ("rows", po::value<int>(&args.rows)->default_value(1), "Sequences every layer run of --xclbin carries (its BATCH_B)")
+        ("ref-xclbin", po::value<std::string>(&args.ref_xclbin)->default_value(""), "One-row _SL layer xclbin to compare a --rows > 1 xclbin with")
+        ("layer-check", po::value<std::string>(&args.layer_check)->default_value(""), "attn or linear: one layer run with --rows sequences vs each sequence alone on --ref-xclbin")
+        ("switch-check", po::value<int>(&args.switch_check)->default_value(0), "With --batch and --rows: also time N steps that alternate a --ref-xclbin one-row step and a --rows step")
         ("seed,s", po::value<uint32_t>(&args.seed)->default_value(1234), "Random seed for cache, state and input");
     po::variables_map vm;
     po::store(po::parse_command_line(argc, argv, desc), vm);
@@ -1146,6 +1154,409 @@ static int run_batch_test(const bench_args_t& args, qwen3_5vl_desc& desc, qwen3_
     return bad;
 }
 
+// b2: one layer run of a --rows B xclbin (B sequences, each with its own context and state) against each sequence run
+// alone on a one-row xclbin; x out and the whole cache region of every sequence must match bit for bit.
+struct one_layer_t {
+    buffer<u8> proj;
+    buffer<bf16> rms;
+    buffer<bf16> rope_rms;
+    buffer<bf16> cache;
+    buffer<bf16> x;
+};
+
+static one_layer_t make_one_layer(npu_app& owner, qwen3_5vl_desc& desc, bool attn, int rows, size_t slot_elems, int rope_block) {
+    one_layer_t l;
+    if (attn) {
+        l.proj = owner.create_bo_buffer<u8>(desc.attn_total_proj_weights_byte_size);
+        l.rms = owner.create_bo_buffer<bf16>(desc.attn_rms_weights_byte_size / sizeof(bf16));
+        l.rope_rms = owner.create_bo_buffer<bf16>((size_t)rope_block * rows);
+    } else {
+        l.proj = owner.create_bo_buffer<u8>(desc.linear_total_proj_weights_byte_size);
+        l.rms = owner.create_bo_buffer<bf16>(desc.linear_rms_weights_byte_size / sizeof(bf16));
+        l.rope_rms = owner.create_bo_buffer<bf16>(desc.linear_ssm_weights_byte_size / sizeof(bf16));
+    }
+    l.cache = owner.create_bo_buffer<bf16>(slot_elems * rows);
+    l.x = owner.create_bo_buffer<bf16>((size_t)desc.D * rows);
+    return l;
+}
+
+static void write_rope(bf16* block, qwen3_5vl_desc& desc, int position) {
+    int half = desc.RoPE_DIM / 2;
+    for (int j = 0; j < half; j++) {
+        block[j] = (bf16)std::cos(desc.inv_freq[j] * position);
+        block[half + j] = (bf16)std::sin(desc.inv_freq[j] * position);
+    }
+}
+
+static int run_layer_check(const bench_args_t& args, qwen3_5vl_desc& desc, qwen3_5vl_npu_sequence& sequence,
+                           npu_xclbin_manager& npu, npu_app_manager* rows_manager, Q4NX& q4nx, int MAX_L) {
+    const bool attn = args.layer_check == "attn";
+    const int B = args.rows;
+    const int li = attn ? 3 : 1;
+    const int rope_block = desc.RoPE_DIM + desc.DH * 2;
+    const size_t slot_elems = attn ? desc.get_kv_cache_size(MAX_L) : desc.get_linear_cache_size() / sizeof(bf16);
+    npu_app_manager* ref_manager = npu.register_xclbin(args.ref_xclbin);
+    npu_app rows_app = rows_manager->create_app();
+    npu_app ref_app = ref_manager->create_app();
+    one_layer_t big = make_one_layer(rows_app, desc, attn, B, slot_elems, rope_block);
+    one_layer_t one = make_one_layer(ref_app, desc, attn, 1, slot_elems, rope_block);
+    if (attn) {
+        desc.load_attn_weights(li, q4nx, one.proj, one.rms, one.rope_rms);
+    } else {
+        buffer<bf16> alpha_cpu((size_t)desc.D * desc.linear_num_v_heads);
+        buffer<bf16> beta_cpu((size_t)desc.D * desc.linear_num_v_heads);
+        desc.load_linear_weights(li, q4nx, one.proj, one.rms, one.rope_rms, alpha_cpu, beta_cpu);
+    }
+    memcpy(big.proj.data(), one.proj.data(), one.proj.size() * sizeof(u8));
+    memcpy(big.rms.data(), one.rms.data(), one.rms.size() * sizeof(bf16));
+    if (attn) {
+        for (int b = 0; b < B; b++) {
+            memcpy(big.rope_rms.data() + (size_t)b * rope_block, one.rope_rms.data(), rope_block * sizeof(bf16));
+        }
+    } else {
+        memcpy(big.rope_rms.data(), one.rope_rms.data(), one.rope_rms.size() * sizeof(bf16));
+    }
+    big.proj.sync_to_device();
+    big.rms.sync_to_device();
+
+    const int lens[8] = {37, 100, 513, 16, 260, 1, 77, 999};
+    std::mt19937 rng(args.seed);
+    std::vector<uint32_t> L(B);
+    big.cache.memset((bf16)0);
+    for (int b = 0; b < B; b++) {
+        L[b] = (uint32_t)std::min(lens[b % 8] + b / 8, MAX_L - 1);
+        bf16* region = big.cache.data() + (size_t)b * slot_elems;
+        if (attn) {
+            fill_random_bf16(region, (size_t)(L[b] - 1) * desc.DK, args.kv_scale, rng);
+            fill_random_bf16(region + slot_elems / 2, (size_t)(L[b] - 1) * desc.DV, 1.0f, rng);
+            write_rope(big.rope_rms.data() + (size_t)b * rope_block, desc, (int)L[b] - 1);
+        } else {
+            size_t conv_count = desc.get_s_offset();
+            size_t state_count = (size_t)desc.linear_num_v_heads * desc.linear_v_head_dim * desc.linear_qk_head_dim;
+            fill_random_bf16(region, conv_count, 0.5f, rng);
+            fill_random_f32(reinterpret_cast<float*>(region + conv_count), state_count, 0.05f, rng);
+        }
+        fill_random_bf16(big.x.data() + (size_t)b * desc.D, desc.D, 1.0f, rng);
+    }
+    if (std::getenv("B2_SAME")) {
+        // diagnosis: every sequence a copy of sequence 0
+        for (int b = 1; b < B; b++) {
+            L[b] = L[0];
+            memcpy(big.cache.data() + (size_t)b * slot_elems, big.cache.data(), slot_elems * sizeof(bf16));
+            memcpy(big.x.data() + (size_t)b * desc.D, big.x.data(), desc.D * sizeof(bf16));
+            if (attn) {
+                memcpy(big.rope_rms.data() + (size_t)b * rope_block, big.rope_rms.data(), rope_block * sizeof(bf16));
+            }
+        }
+    }
+    std::vector<bf16> cache_in(big.cache.data(), big.cache.data() + slot_elems * B);
+    std::vector<bf16> x_in(big.x.data(), big.x.data() + (size_t)desc.D * B);
+    big.rope_rms.sync_to_device();
+    big.cache.sync_to_device();
+    big.x.sync_to_device();
+
+    sequence.layer_rows = B;
+    sequence.slot_L = L;
+    sequence.slot_stride_attn = desc.get_kv_cache_size(MAX_L);
+    sequence.slot_stride_linear = desc.get_linear_cache_size() / sizeof(bf16);
+    sequence.gen_layer_rows_seq(rows_app.seq(), attn, false);
+    auto t0 = steady::now();
+    xrt::run run = rows_app.create_run(big.x, big.proj, big.rms, big.rope_rms, big.cache);
+    run.start();
+    run.wait();
+    double rows_us = std::chrono::duration<double, std::micro>(steady::now() - t0).count();
+    big.x.sync_from_device();
+    big.cache.sync_from_device();
+    sequence.layer_rows = 1;
+
+    one.proj.sync_to_device();
+    one.rms.sync_to_device();
+    int bad = 0;
+    double one_us = 0;
+    for (int b = 0; b < B; b++) {
+        memcpy(one.cache.data(), cache_in.data() + (size_t)b * slot_elems, slot_elems * sizeof(bf16));
+        memcpy(one.x.data(), x_in.data() + (size_t)b * desc.D, desc.D * sizeof(bf16));
+        if (attn) {
+            memcpy(one.rope_rms.data(), big.rope_rms.data() + (size_t)b * rope_block, rope_block * sizeof(bf16));
+        }
+        one.rope_rms.sync_to_device();
+        one.cache.sync_to_device();
+        one.x.sync_to_device();
+        sequence.gen_layer_seq(ref_app.seq(), L[b], attn, false);
+        auto t1 = steady::now();
+        xrt::run r = ref_app.create_run(one.x, one.proj, one.rms, one.rope_rms, one.cache);
+        r.start();
+        r.wait();
+        one_us += std::chrono::duration<double, std::micro>(steady::now() - t1).count();
+        one.x.sync_from_device();
+        one.cache.sync_from_device();
+        if (const char* dump = std::getenv("B2_DUMP")) {
+            auto put = [&](const std::string& name, const bf16* p, size_t n) {
+                std::ofstream f(std::string(dump) + "/" + name + "_s" + std::to_string(b) + ".bin", std::ios::binary);
+                f.write(reinterpret_cast<const char*>(p), n * sizeof(bf16));
+            };
+            put("ref_x", one.x.data(), desc.D);
+            put("big_x", big.x.data() + (size_t)b * desc.D, desc.D);
+            put("ref_cache", one.cache.data(), slot_elems);
+            put("big_cache", big.cache.data() + (size_t)b * slot_elems, slot_elems);
+            put("in_x", x_in.data() + (size_t)b * desc.D, desc.D);
+        }
+        size_t dx = count_diff(one.x.data(), big.x.data() + (size_t)b * desc.D, desc.D);
+        size_t dc = count_diff(one.cache.data(), big.cache.data() + (size_t)b * slot_elems, slot_elems);
+        size_t moved = count_diff(one.cache.data(), cache_in.data() + (size_t)b * slot_elems, slot_elems);
+        std::cout << "slot " << b << " L " << L[b] << ": x diff " << dx << " / " << desc.D << ", cache diff " << dc
+                  << " (the one-row run changed " << moved << " cache values)" << std::endl;
+        bad += (dx != 0 || dc != 0 || moved == 0);
+    }
+    std::cout << std::fixed << std::setprecision(1) << (attn ? "attention" : "linear") << " layer " << li << ": one " << B
+              << "-row run " << rows_us << " us, " << B << " one-row runs " << one_us << " us\n"
+              << (bad ? "LAYER CHECK FAILED" : "layer check: every sequence bit-identical") << std::endl;
+    return bad;
+}
+
+// b2 decode: --batch A prompts (A <= --rows B). Each prompt is prefilled and decoded alone on the one-row --ref-xclbin
+// (the reference), then all are decoded in lockstep on the B-row xclbin: one run per layer for all B sequences and one
+// B-row lm_head run per step. Sequences A..B-1 are dummies (token 0 at position 0, their own cache region); they must not
+// change any real sequence's bits. Every step's logits bits and token must equal the reference's.
+struct b2_layer_t {
+    buffer<u8> proj;
+    buffer<bf16> rms;
+    buffer<bf16> rope_rms;
+    buffer<bf16> cache;
+};
+
+static int run_b2_decode(const bench_args_t& args, qwen3_5vl_desc& desc, qwen3_5vl_npu_sequence& sequence, npu_xclbin_manager& npu,
+                         npu_app_manager* rows_manager, Q4NX& q4nx, int MAX_L) {
+    const int B = args.rows;
+    const int A = args.batch;
+    const int D = desc.D;
+    const int NL = desc.num_hidden_layers;
+    const int rope_block = desc.RoPE_DIM + desc.DH * 2;
+    if (A < 1 || A > B || args.ref_xclbin.empty()) {
+        header_print("ERROR", "b2 decode needs 1 <= --batch <= --rows and --ref-xclbin");
+        return 1;
+    }
+    std::vector<std::string> files = split_commas(args.prompts);
+    if (files.empty()) {
+        header_print("ERROR", "--batch needs --prompts");
+        return 1;
+    }
+
+    // reference: the one-row xclbin, as --batch --solo-only
+    npu_app_manager* ref_manager = npu.register_xclbin(args.ref_xclbin);
+    npu_app ref_attn = ref_manager->create_app();
+    npu_app ref_linear = ref_manager->create_app();
+    npu_app ref_first_linear = ref_manager->create_app();
+    npu_app ref_set_rtp = ref_manager->create_app();
+    npu_app ref_lm = ref_manager->create_app();
+    std::vector<layer_buffers_t> base(NL);
+    for (int i = 0; i < NL; i++) {
+        npu_app& owner = desc.is_attn_layer(i) ? ref_attn : ref_linear;
+        if (desc.is_attn_layer(i)) {
+            base[i].proj = owner.create_bo_buffer<u8>(desc.attn_total_proj_weights_byte_size);
+            base[i].rms = owner.create_bo_buffer<bf16>(desc.attn_rms_weights_byte_size / sizeof(bf16));
+            base[i].rope_rms = owner.create_bo_buffer<bf16>(rope_block);
+            base[i].cache = owner.create_bo_buffer<bf16>(desc.get_kv_cache_size(MAX_L));
+            desc.load_attn_weights(i, q4nx, base[i].proj, base[i].rms, base[i].rope_rms);
+        } else {
+            base[i].proj = owner.create_bo_buffer<u8>(desc.linear_total_proj_weights_byte_size);
+            base[i].rms = owner.create_bo_buffer<bf16>(desc.linear_rms_weights_byte_size / sizeof(bf16));
+            base[i].rope_rms = owner.create_bo_buffer<bf16>(desc.linear_ssm_weights_byte_size / sizeof(bf16));
+            base[i].cache = owner.create_bo_buffer<bf16>(desc.get_linear_cache_size() / sizeof(bf16));
+            buffer<bf16> alpha_cpu((size_t)D * desc.linear_num_v_heads);
+            buffer<bf16> beta_cpu((size_t)D * desc.linear_num_v_heads);
+            desc.load_linear_weights(i, q4nx, base[i].proj, base[i].rms, base[i].rope_rms, alpha_cpu, beta_cpu);
+        }
+    }
+    sequence.gen_layer_seq(ref_linear.seq(), 0, false, false);
+    sequence.gen_layer_seq(ref_first_linear.seq(), 0, false, true);
+    lm_head_rig_t ref_rig = make_lm_head_rig(desc, ref_lm, q4nx, 1);
+    npu_apps_t ref_apps{ref_attn, ref_linear, ref_first_linear, ref_set_rtp};
+
+    std::vector<slot_t> slots(A);
+    for (int b = 0; b < A; b++) {
+        slot_t& slot = slots[b];
+        std::vector<int> ids = read_ids(files[b % files.size()]);
+        const int cut = (int)ids.size() - 17 * (b / (int)files.size());
+        slot.prompt.assign(ids.begin(), ids.begin() + std::max(cut, 8));
+        slot.x = ref_attn.create_bo_buffer<bf16>(D * 2);
+        std::fill(slot.x.data() + D, slot.x.data() + 2 * D, (bf16)1.0f);
+        slot.layers.resize(NL);
+        for (int i = 0; i < NL; i++) {
+            npu_app& owner = desc.is_attn_layer(i) ? ref_attn : ref_linear;
+            slot.layers[i].proj = base[i].proj;
+            slot.layers[i].rms = base[i].rms;
+            slot.layers[i].rope_rms = owner.create_bo_buffer<bf16>(base[i].rope_rms.size());
+            memcpy(slot.layers[i].rope_rms.data(), base[i].rope_rms.data(), base[i].rope_rms.size() * sizeof(bf16));
+            slot.layers[i].rope_rms.sync_to_device();
+            slot.layers[i].cache = owner.create_bo_buffer<bf16>(base[i].cache.size());
+            slot.layers[i].cache.memset((bf16)0);
+            slot.layers[i].cache.sync_to_device();
+        }
+        auto t0 = steady::now();
+        for (int t = 0; t + 1 < (int)slot.prompt.size(); t++) {
+            set_x_to_token(slot.x, ref_rig.raw, slot.prompt[t], D, desc.bf16_weights);
+            run_slot_layers(desc, sequence, ref_manager, ref_apps, slot, t);
+        }
+        for (auto& layer : slot.layers) {
+            layer.cache.sync_from_device();
+            slot.saved.emplace_back(layer.cache.data(), layer.cache.data() + layer.cache.size());
+        }
+        header_print("info", "slot " << b << ": " << files[b % files.size()] << ", " << slot.prompt.size() << " prompt tokens, prefill "
+                     << std::fixed << std::setprecision(2) << std::chrono::duration<double>(steady::now() - t0).count() << " s");
+    }
+    decode_trace_t solo = decode_slots(desc, sequence, ref_manager, ref_apps, ref_lm, ref_rig, slots, args.steps, false);
+
+    // B-row xclbin: one buffer set per layer, sequence b's cache region at b * slot size
+    npu_app rows_attn = rows_manager->create_app();
+    npu_app rows_linear = rows_manager->create_app();
+    npu_app rows_first_linear = rows_manager->create_app();
+    npu_app rows_lm = rows_manager->create_app();
+    lm_head_rig_t rig = make_lm_head_rig(desc, rows_lm, q4nx, B);
+    const size_t attn_slot = desc.get_kv_cache_size(MAX_L);
+    const size_t linear_slot = desc.get_linear_cache_size() / sizeof(bf16);
+    std::vector<b2_layer_t> big(NL);
+    for (int i = 0; i < NL; i++) {
+        const bool attn = desc.is_attn_layer(i);
+        npu_app& owner = attn ? rows_attn : rows_linear;
+        const size_t slot_elems = attn ? attn_slot : linear_slot;
+        big[i].proj = owner.create_bo_buffer<u8>(base[i].proj.size());
+        memcpy(big[i].proj.data(), base[i].proj.data(), base[i].proj.size());
+        big[i].proj.sync_to_device();
+        big[i].rms = owner.create_bo_buffer<bf16>(base[i].rms.size());
+        memcpy(big[i].rms.data(), base[i].rms.data(), base[i].rms.size() * sizeof(bf16));
+        big[i].rms.sync_to_device();
+        const size_t rope_count = attn ? (size_t)rope_block * B : base[i].rope_rms.size();
+        big[i].rope_rms = owner.create_bo_buffer<bf16>(rope_count);
+        const int copies = attn ? B : 1;    // attention: one rope block per sequence; linear: the conv / norm weights once
+        for (int b = 0; b < copies; b++) {
+            memcpy(big[i].rope_rms.data() + (size_t)b * base[i].rope_rms.size(), base[i].rope_rms.data(),
+                   base[i].rope_rms.size() * sizeof(bf16));
+        }
+        big[i].rope_rms.sync_to_device();
+        big[i].cache = owner.create_bo_buffer<bf16>(slot_elems * B);
+        big[i].cache.memset((bf16)0);
+        for (int b = 0; b < A; b++) {
+            memcpy(big[i].cache.data() + (size_t)b * slot_elems, slots[b].saved[i].data(), slot_elems * sizeof(bf16));
+        }
+        big[i].cache.sync_to_device();
+    }
+    buffer<bf16> x = rows_attn.create_bo_buffer<bf16>((size_t)D * B);
+    buffer<bf16> one_x(D);
+    sequence.slot_stride_attn = attn_slot;
+    sequence.slot_stride_linear = linear_slot;
+    sequence.slot_L.assign(B, 1);
+    std::vector<int> L(B, 0), token(B, 0);
+    for (int b = 0; b < A; b++) {
+        L[b] = (int)slots[b].prompt.size() - 1;
+        token[b] = slots[b].prompt.back();
+    }
+    auto embed = [&](int b, int tok) {
+        std::vector<float> row = cpu_ref::embed_token(rig.raw, tok, D, desc.bf16_weights);
+        for (int i = 0; i < D; i++) x[(size_t)b * D + i] = (bf16)row[i];
+    };
+    auto rows_step = [&]() {
+        for (int b = 0; b < B; b++) {
+            embed(b, token[b]);
+            sequence.slot_L[b] = (uint32_t)(L[b] + 1);
+        }
+        x.sync_to_device();
+        for (int i = 0; i < NL; i++) {
+            if (!desc.is_attn_layer(i)) continue;
+            for (int b = 0; b < B; b++) write_rope(big[i].rope_rms.data() + (size_t)b * rope_block, desc, L[b]);
+            big[i].rope_rms.sync_to_device();
+        }
+        sequence.layer_rows = B;
+        sequence.gen_layer_rows_seq(rows_attn.seq(), true, false);
+        sequence.gen_layer_rows_seq(rows_linear.seq(), false, false);
+        sequence.gen_layer_rows_seq(rows_first_linear.seq(), false, true);
+        sequence.layer_rows = 1;
+        xrt::runlist run = rows_manager->create_runlist();
+        for (int i = 0; i < NL; i++) {
+            npu_app& app = desc.is_attn_layer(i) ? rows_attn : (is_first_linear_layer(desc, i) ? rows_first_linear : rows_linear);
+            run.add(app.create_run(x, big[i].proj, big[i].rms, big[i].rope_rms, big[i].cache));
+        }
+        run.execute();
+        run.wait();
+        x.sync_from_device();
+    };
+
+    decode_trace_t rows;
+    rows.tokens.assign(A, {});
+    rows.hashes.assign(A, {});
+    for (int step = 0; step < args.steps; step++) {
+        auto t0 = steady::now();
+        rows_step();
+        rows.layers_ms += std::chrono::duration<double, std::milli>(steady::now() - t0).count();
+        memcpy(rig.x_rows.data(), x.data(), (size_t)D * B * sizeof(bf16));
+        rig.x_rows.sync_to_device();
+        rows.lm_ms += run_lm_head(sequence, rows_lm, rig, B, false);
+        std::vector<std::vector<uint16_t>> logits(B);
+        deinterleave_logits(rig.logits.data(), B, rig.lm_rows, logits);
+        for (int b = 0; b < A; b++) {
+            rows.hashes[b].push_back(fnv_hash(logits[b].data(), (size_t)desc.vocab_size * sizeof(uint16_t)));
+            int next = argmax_bits(logits[b].data(), desc.vocab_size);
+            rows.tokens[b].push_back(next);
+            token[b] = next;
+            L[b]++;
+        }
+    }
+    rows.layers_ms /= args.steps;
+    rows.lm_ms /= args.steps;
+
+    double switch_ms = 0, rows_only_ms = 0;
+    if (args.switch_check > 0) {
+        // the cost of changing xclbins between steps: N steps alternating a one-row step (ref) and a B-row step,
+        // against N B-row steps (positions keep moving; the bits are not checked here)
+        auto one_row_step = [&]() {
+            set_x_to_token(slots[0].x, ref_rig.raw, token[0], D, desc.bf16_weights);
+            run_slot_layers(desc, sequence, ref_manager, ref_apps, slots[0], slots[0].L);
+        };
+        auto t0 = steady::now();
+        for (int n = 0; n < args.switch_check; n++) rows_step();
+        rows_only_ms = std::chrono::duration<double, std::milli>(steady::now() - t0).count() / args.switch_check;
+        auto t1 = steady::now();
+        for (int n = 0; n < args.switch_check; n++) one_row_step();
+        const double one_ms = std::chrono::duration<double, std::milli>(steady::now() - t1).count() / args.switch_check;
+        auto t2 = steady::now();
+        for (int n = 0; n < args.switch_check; n++) {
+            one_row_step();
+            rows_step();
+        }
+        switch_ms = (std::chrono::duration<double, std::milli>(steady::now() - t2).count() / args.switch_check - one_ms - rows_only_ms) / 2;
+        std::cout << std::fixed << std::setprecision(3) << "switch check: B-row step " << rows_only_ms << " ms, one-row step " << one_ms
+                  << " ms, alternating adds " << switch_ms << " ms per xclbin change\n" << std::defaultfloat;
+    }
+
+    if (!args.hash_log.empty()) {
+        std::ofstream log(args.hash_log);
+        for (int b = 0; b < A; b++) {
+            for (int t = 0; t < args.steps; t++) {
+                log << "slot " << b << " step " << t << " token " << rows.tokens[b][t] << " hash " << std::hex << rows.hashes[b][t] << std::dec << "\n";
+            }
+        }
+    }
+    int bad = 0;
+    std::cout << "\n" << A << " prompts (+" << B - A << " dummies) on a " << B << "-row xclbin, " << args.steps << " greedy decode steps each\n";
+    for (int b = 0; b < A; b++) {
+        int same = 0;
+        for (int t = 0; t < args.steps; t++) {
+            same += rows.hashes[b][t] == solo.hashes[b][t] && rows.tokens[b][t] == solo.tokens[b][t];
+        }
+        bad += same != args.steps;
+        std::cout << "  slot " << b << ": L " << slots[b].prompt.size() - 1 << " -> " << slots[b].prompt.size() - 1 + args.steps << ", tokens";
+        for (int t = 0; t < std::min(args.steps, 12); t++) std::cout << " " << rows.tokens[b][t];
+        std::cout << " ...  B-row == alone (logits bits + token): " << same << " / " << args.steps << "\n";
+    }
+    std::cout << std::fixed << std::setprecision(3)
+              << "  per step: layers " << solo.layers_ms << " ms as " << A << " one-row passes, " << rows.layers_ms << " ms as one " << B
+              << "-row pass\n"
+              << "  per step: lm_head " << solo.lm_ms << " ms as " << A << " one-row runs, " << rows.lm_ms << " ms as one " << B << "-row run\n"
+              << std::defaultfloat
+              << (bad ? "B2 DECODE CHECK FAILED\n" : "b2 decode check: every sequence's logits bits and tokens equal the one-row run at every step\n");
+    return bad;
+}
+
 int main(int argc, char* argv[]) {
     bench_args_t args;
     if (!parse_args(argc, argv, args)) {
@@ -1185,6 +1596,13 @@ int main(int argc, char* argv[]) {
     npu_app linear_layer = layer_app_manager->create_app();
     npu_app first_linear_layer = layer_app_manager->create_app();
     npu_app set_layer_rtp = layer_app_manager->create_app();
+
+    if (!args.layer_check.empty()) {
+        return run_layer_check(args, desc, sequence, npu, layer_app_manager, q4nx, MAX_L) == 0 ? 0 : 1;
+    }
+    if (args.rows > 1 && args.batch > 0) {
+        return run_b2_decode(args, desc, sequence, npu, layer_app_manager, q4nx, MAX_L) == 0 ? 0 : 1;
+    }
 
     std::vector<layer_buffers_t> layers(desc.num_hidden_layers);
     for (int i = 0; i < desc.num_hidden_layers; i++) {

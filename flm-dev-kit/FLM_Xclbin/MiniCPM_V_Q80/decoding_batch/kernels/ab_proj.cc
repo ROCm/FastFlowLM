@@ -324,6 +324,21 @@ void ab_proj(
 )
 {
     FLM_SET_FLOOR_ROUNDING();
+#if BATCH_B > 1
+    // b2: x holds every sequence's normed row; the weights stream in once per sequence; one alpha/beta set per sequence
+    _lock_acquire(x_cons_lock);
+    _lock_acquire(abw_cons_lock);
+    for (int b = 0; b < BATCH_B; b++) {
+        _down_lock_acquire(ab_prod_lock);
+        small_proj<L_V_HEADS_PADDED * 2, MODEL_DIM>(alpha_beta, w_ping, w_pong, x + b * MODEL_DIM);
+        activate_a(alpha_beta, A_BIAS);
+        activate_b(alpha_beta + L_V_HEADS_PADDED);
+        _down_lock_release(ab_cons_lock);
+    }
+    _lock_release(abw_prod_lock);
+    _lock_release(x_prod_lock);
+    return;
+#endif
     _down_lock_acquire(ab_prod_lock);
     _lock_acquire(x_cons_lock);
     _lock_acquire(abw_cons_lock);

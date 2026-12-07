@@ -7,9 +7,9 @@
 
 
 template<int L>
-void pseduo_glu(bf16 * y, const bf16 * x) {
-    bf16* gate_ptr = const_cast<bf16*>(x) + (L / 2);
-    bf16* hid_ptr = const_cast<bf16*>(x);
+void glu_halves(bf16 * y, const bf16 * hid, const bf16 * gate) {
+    bf16* gate_ptr = const_cast<bf16*>(gate);
+    bf16* hid_ptr = const_cast<bf16*>(hid);
     bf16* y_ptr = y;
     for (int i = 0; i < L / 2; i += 16) {
         aie::vector<bf16, 16> gate_vec = aie::load_v<16>(gate_ptr + i);
@@ -19,6 +19,11 @@ void pseduo_glu(bf16 * y, const bf16 * x) {
         aie::vector<bf16, 16> y_vec = aie::mul(gate_vec, hid_vec);
         aie::store_v(y_ptr + i, y_vec);
     }
+}
+
+template<int L>
+void pseduo_glu(bf16 * y, const bf16 * x) {
+    glu_halves<L>(y, x, x + L / 2);
 }
 
 constexpr int x_prod_lock = 0;
@@ -46,6 +51,21 @@ void glu(
 
     bf16* y_it = y;
 
+#if BATCH_B > 1
+    // b2: a slice is [up round: sequence 0..B-1][gate round: sequence 0..B-1], GLU_SLICE / 2 values each
+    static_assert(GLU_SLICE / 2 == QXNX_ROW_BLOCK_SIZE * MVM_CORES, "a GLU slice must be one up round and one gate round");
+    constexpr int half = GLU_SLICE / 2;
+    for (int i = 0; i < chunks; i++) {
+        is_x_ping = !is_x_ping;
+        const bf16* x_using = is_x_ping ? x_ping : x_pong;
+        _lock_acquire(x_cons_lock);
+        for (int b = 0; b < BATCH_B; b++) {
+            glu_halves<GLU_SLICE>(y + b * INTERMEDIATE_SIZE + i * half, x_using + b * half, x_using + (BATCH_B + b) * half);
+        }
+        _lock_release(x_prod_lock);
+    }
+    (void)y_it;
+#else
     for (int i = 0; i < chunks; i++) {
         is_x_ping = !is_x_ping;
         const bf16* x_using = is_x_ping ? x_ping : x_pong;
@@ -54,6 +74,7 @@ void glu(
         y_it += GLU_SLICE / 2;
         _lock_release(x_prod_lock);
     }
+#endif
     
     _lock_release(y_cons_lock, O_DOWN_REPEATS);
 }

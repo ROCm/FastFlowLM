@@ -435,6 +435,7 @@ void proj_main(
 #endif
         }
         else if (mode == PROJ_MODE_ATTN) {
+            constexpr int rows = BATCH_B;
             // phase 1: qkv proj, D -> (D + D / 2) to RoPE
             phase(rows, (DQ + DK + DV) / MVM_CORES, MODEL_DIM, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, b_col_reduce_add, send_x_output, pkt_id_to_rope);
 
@@ -451,6 +452,7 @@ void proj_main(
             phase(rows, MODEL_DIM / MVM_CORES, INTERMEDIATE_SIZE, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, b_col_reduce_add, send_x_output, pkt_id_to_aux);
         }
         else{ // linear layer
+            constexpr int rows = BATCH_B;
             // phase 1: qkv proj, D -> (D + D / 2) to RoPE
             phase(rows, (Linear_DQ + Linear_DK + Linear_DV) / MVM_CORES, MODEL_DIM, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, b_col_reduce_add, send_x_output, pkt_id_to_conv);
 

@@ -121,6 +121,18 @@ void apply_rope(
         it_x_p2 += vector_size;
     }
 }
+/// Value idx of one sequence's q (or k/v) input. With BATCH_B sequences the projection output arrives per 512-value
+/// round, every sequence's block in turn, and lands in that order (see README.md), so a sequence's next block is
+/// BATCH_B blocks further on. base = the sequence's first block.
+static inline bf16* row_at(bf16* base, int idx) {
+#if BATCH_B > 1
+    static_assert(M_PER_ROUND % DH == 0 && M_PER_ROUND % 32 == 0 && DK % M_PER_ROUND == 0, "b2 rope layout");
+    return base + (idx / M_PER_ROUND) * (BATCH_B * M_PER_ROUND) + idx % M_PER_ROUND;
+#else
+    return base + idx;
+#endif
+}
+
 ///@brief pseduo RoPE: q = q, k = k + 1, v = v - 1
 ///@param y: output
 ///@param x: input
@@ -146,20 +158,19 @@ void pseduo_rope_kv(
     bf16* sin_val = it_rope + ROPE_DIM / 2;
 
     for (int h = 0; h < NUM_KV_HEADS; h++){
+        it_qkv = row_at(qkv, h * DH);
         #ifdef HAS_QK_NORM
         qk_norm(it_qkv, k_norm_weight);
         #endif
         apply_rope(it_k, it_qkv, cos_val, sin_val);
         it_k += DH;
-        it_qkv += DH;
     }
 
     // move v from qkv to v, N
     for (int i = 0; i < DV / 32; i++) {
-        aie::vector<bf16, 32> v_vec = aie::load_v<32>(it_qkv);
+        aie::vector<bf16, 32> v_vec = aie::load_v<32>(row_at(qkv, DK + i * 32));
         aie::store_v(it_v, v_vec);
         it_v += 32;
-        it_qkv += 32;
     }
 }
 
@@ -187,12 +198,12 @@ void pseduo_rope_q(
 
     for (int h = 0; h < NUM_KV_HEADS; h++){
         for (int g = 0; g < Q_HEADS_PER_GROUP; g++){
+            it_qkv = row_at(qkv, (h * Q_HEADS_PER_GROUP + g) * DH);
             #ifdef HAS_QK_NORM
             qk_norm(it_qkv, q_norm_weight);
             #endif
             apply_rope(it_q, it_qkv, cos_val, sin_val);
             it_q += DH;
-            it_qkv += DH;
         }
         #if ATTN_GROUPS_PADDING > 0
         aie::vector<bf16, DH_2> zero = aie::zeros<bf16, DH_2>();
@@ -229,6 +240,37 @@ void rope(
     constexpr int v_cons_lock = 7;
     constexpr int rope_prod_lock = 8;
     constexpr int rope_cons_lock = 9;
+#if BATCH_B > 1
+    // b2: K/V of every sequence first (they go to DDR), then Q of every sequence (attention runs one sequence at a time)
+#ifdef HAS_ATTN_BIAS
+#error "b2 rope assumes no attention bias"
+#endif
+    constexpr int rope_w_size = ROPE_DIM
+#ifdef HAS_QK_NORM
+        + 2 * DH
+#endif
+        ;
+    _lock_acquire(qkv_cons_lock);
+    _lock_acquire(rope_cons_lock);
+    for (int b = 0; b < BATCH_B; b++) {
+        _lock_acquire(k_prod_lock, 1);
+        _lock_acquire(v_prod_lock, 1);
+        pseduo_rope_kv(k, v, kv_in + b * M_PER_ROUND, rope_w + b * rope_w_size);
+        _lock_release(v_cons_lock, 1);
+        _lock_release(k_cons_lock, 1);
+    }
+    _lock_release(qkv_prod_lock);
+
+    _lock_acquire(qkv_cons_lock);
+    for (int b = 0; b < BATCH_B; b++) {
+        _lock_acquire(q_prod_lock);
+        pseduo_rope_q(q, q_in + b * M_PER_ROUND, rope_w + b * rope_w_size);
+        _lock_release(q_cons_lock);
+    }
+    _lock_release(qkv_prod_lock);
+    _lock_release(rope_prod_lock);
+    return;
+#endif
     _lock_acquire(qkv_cons_lock);
     _lock_acquire(rope_cons_lock);
     _lock_acquire(k_prod_lock, 1);

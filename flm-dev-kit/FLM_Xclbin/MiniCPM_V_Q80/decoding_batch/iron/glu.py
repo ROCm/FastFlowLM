@@ -30,8 +30,11 @@ class glu_tile(AIE_CT_IP):
         
         self.intermediate_size = model_config.intermediate_size
         self.glu_slice = model_config.glu_slice
-        self.up_gate_ty = np.ndarray[(self.glu_slice,), self.dtype]
-        self.hid_ty = np.ndarray[(self.intermediate_size,), self.dtype]
+        # b2: a slice holds two rounds (up, gate) of every sequence; one hidden row per sequence, sent chunk-interleaved
+        self.B = model_config.B
+        self.x_slice = model_config.x_slice_size
+        self.up_gate_ty = np.ndarray[(self.B * self.glu_slice,), self.dtype]
+        self.hid_ty = np.ndarray[(self.B * self.intermediate_size,), self.dtype]
         self.D = model_config.D
 
         self.repeats = self.D // (model_config.q4nx_row_block_size * 16) # 16 is a constant of 16 CTs in projection engine
@@ -78,7 +81,11 @@ class glu_tile(AIE_CT_IP):
             with block[4]: # x, to mt
                 lock_acquire(self.hid_cons_lock, 1)
                 aie.dma_bd_packet(0, aux_to_proj_x_in_pkt_id.to_down_proj)
-                aie.dma_bd(self.hid_buffer)
+                if self.B > 1:
+                    aie.dma_bd(self.hid_buffer, offset = 0, len = self.B * self.intermediate_size,
+                               dimensions = [(self.intermediate_size // self.x_slice, self.x_slice), (self.B, self.intermediate_size), (self.x_slice, 1)])
+                else:
+                    aie.dma_bd(self.hid_buffer)
                 lock_release(self.hid_prod_lock, 1)
                 aie.next_bd(block[4])
 

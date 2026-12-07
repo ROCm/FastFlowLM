@@ -99,8 +99,18 @@ void delta_net_norm(
     FLM_SET_FLOOR_ROUNDING();
     bf16* it_y = y;
     bf16* it_v = v;
+#if BATCH_B > 1
+    // b2: one call per sequence; the weight comes once per run, so it is taken on the first call and freed on the last
+    AIE_PERSIST_ZERO static int call = 0;
+    const bool first = call == 0;
+    const bool last = call == BATCH_B - 1;
+    call = last ? 0 : call + 1;
+#else
+    const bool first = true;
+    const bool last = true;
+#endif
     _lock_acquire(v_cons_lock, 1);
-    _lock_acquire(w_cons_lock, 1);
+    if (first) _lock_acquire(w_cons_lock, 1);
     _lock_acquire(y_prod_lock, 1);
 
     for (int i = 0; i < Linear_DV / L_V_HEAD_DIM; i++){
@@ -110,7 +120,7 @@ void delta_net_norm(
     }
 
     _lock_release(v_prod_lock, 1);
-    _lock_release(w_prod_lock, 1);
+    if (last) _lock_release(w_prod_lock, 1);
     _lock_release(y_cons_lock, 1);
 }
 }

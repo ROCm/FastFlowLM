@@ -29,8 +29,11 @@ class RoPE(AIE_CT_IP):
         self.num_attn_cus = model_config.num_attn_cus
         q_heads_per_group = model_config.num_heads // model_config.num_kv_heads
         self.DQ_PADDED = (q_heads_per_group + model_config.q_heads_padding - 1) // model_config.q_heads_padding * model_config.q_heads_padding * model_config.num_kv_heads * model_config.head_dim
-        self.q_in_ty = np.ndarray[(self.DQ,), self.dtype]
-        self.kv_in_ty = np.ndarray[(self.DK + self.DV,), self.dtype]
+        # b2: B sequences per run; the projection engine sends [round][sequence][512], the input BDs sort it into one row per sequence
+        self.B = model_config.B
+        self.R = model_config.q4nx_row_block_size * 16
+        self.q_in_ty = np.ndarray[(self.B * self.DQ,), self.dtype]
+        self.kv_in_ty = np.ndarray[(self.B * (self.DK + self.DV),), self.dtype]
         comment_print(f"DQ: {self.DQ}, DK: {self.DK}, DV: {self.DV}, DQ_PADDED: {self.DQ_PADDED}")
         self.q_ty = np.ndarray[(self.DQ_PADDED,), self.dtype]
         self.k_ty = np.ndarray[(self.DK,), self.dtype]
@@ -42,7 +45,8 @@ class RoPE(AIE_CT_IP):
         if model_config.has_attn_bias:
             rope_size += (model_config.DQ + model_config.DK + model_config.DV)
 
-        self.rope_ty = np.ndarray[(rope_size,), self.dtype]
+        self.rope_size = rope_size
+        self.rope_ty = np.ndarray[(self.B * rope_size,), self.dtype]
 
         comment_print(f"\tRoPE DQ: {self.DQ}, DK: {self.DK}, DV: {self.DV}, DQ_PADDED: {self.DQ_PADDED}, rope_size: {rope_size}")
 
@@ -80,6 +84,8 @@ class RoPE(AIE_CT_IP):
 
             with block[1]:
                 lock_acquire(self.qkv_prod_lock, 1)
+                # B > 1: the rounds land as they come ([round][sequence][512]); the kernel picks each sequence's blocks
+                # (a 3D S2MM BD on a core tile was not applied on the NPU, see README.md)
                 aie.dma_bd(self.kv_in_buffer)
                 lock_release(self.qkv_cons_lock, 1)
                 aie.next_bd(block[100])

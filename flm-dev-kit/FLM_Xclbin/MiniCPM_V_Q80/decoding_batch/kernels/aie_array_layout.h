@@ -44,6 +44,14 @@ constexpr int pkt_id_to_glu      = 15;
 #define BATCH_ROWS_MAX 8
 #endif
 static_assert(BATCH_ROWS_MAX >= 1 && BATCH_ROWS_MAX <= 8, "the rms core's row staging holds 8 rows");
+// b2: sequences every layer run carries (Makefile BATCH_B); lm_head runs keep the runtime row count above
+#ifndef BATCH_B
+#define BATCH_B 1
+#endif
+static_assert(BATCH_B >= 1 && BATCH_B <= 5, "the GLU core holds BATCH_B hidden vectors (7 KB each)");
+#if BATCH_B > 1 && !defined(STATELESS_X)
+#error "BATCH_B > 1 needs the _SL (STATELESS_X) design"
+#endif
 static inline int batch_rows(int rtp_value) {
     return rtp_value < 1 ? 1 : (rtp_value > BATCH_ROWS_MAX ? BATCH_ROWS_MAX : rtp_value);
 }

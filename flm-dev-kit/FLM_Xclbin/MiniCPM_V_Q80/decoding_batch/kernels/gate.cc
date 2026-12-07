@@ -85,6 +85,21 @@ void gate(
     KERNEL_RNE_SCOPE(6)
     const int repeats = MODEL_DIM / QXNX_ROW_BLOCK_SIZE / MVM_CORES;
     _lock_acquire(rtp_available_lock);
+#if BATCH_B > 1
+    // b2: one sequence at a time (gate values and attention output arrive per sequence); y holds every sequence's row
+    const bool attn = rtp[0] == GATE_MODE_ATTN;
+    _lock_acquire(gated_attn_out_prod_lock, repeats);
+    for (int b = 0; b < BATCH_B; b++) {
+        _lock_acquire(gate_cons_lock);
+        if (attn) activate_gate<DQ>(gate); else activate_gate_sliu<Linear_DV>(gate);
+        _lock_acquire(attn_out_cons_lock);
+        if (attn) apply_gate<DQ>(y + b * DQ, gate, attn_out); else apply_gate<Linear_DV>(y + b * Linear_DV, gate, attn_out);
+        _lock_release(gate_prod_lock);
+        _lock_release(attn_out_prod_lock);
+    }
+    _lock_release(gated_attn_out_cons_lock, repeats);
+    return;
+#endif
     if (rtp[0] == GATE_MODE_ATTN){
         _lock_acquire(gate_cons_lock);
         activate_gate<DQ>(gate);

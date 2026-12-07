@@ -50,15 +50,19 @@ void attn_qk(
     for (int _i = 0; _i < 16; _i++) idx[_i] = _i + 1;
 #endif
 
+    // b2: one call per sequence; the host writes sequence b's context length into RTP word b
+    AIE_PERSIST_ZERO static int next_slot = 0;
+    const int slot = next_slot;
+    next_slot = (slot + 1 == BATCH_B) ? 0 : slot + 1;
     _lock_acquire(q_cons_lock);
     is_ql_ping = !is_ql_ping;
     // bf16 *l = is_ql_ping ? l_ping : l_pong;
     bf16 *q = is_ql_ping ? q_ping : q_pong;
     // aie::store_v(l_local, zero);
     aie::store_v(m, neg_inf);
-    int rounds = (L[0] + 15) / 16;
+    int rounds = (L[slot] + 15) / 16;
     _lock_release(l_cons_lock);
-    AIE_LOCK_LOOP_CTR i = L[0];
+    AIE_LOCK_LOOP_CTR i = L[slot];
     do {
         _lock_acquire(k_cons_lock);
         _lock_acquire(s_prod_lock);
@@ -66,7 +70,7 @@ void attn_qk(
         bf16 *k = is_ksc_ping ? k_ping : k_pong;
         bf16 *s = is_ksc_ping ? s_ping : s_pong;
         float *c = (float *)(s + Q_HEADS_PADDED_PER_CU * 16);
-        bool is_first = (i == L[0]);
+        bool is_first = (i == L[slot]);
         aie::mask<16> mask = aie::le(idx, (i < 16) ? i : 16);
 #ifndef PROBE_QK_SKIP
         _attn_qk<DH / 8, GQA_R, GQA_S, GQA_T>(q, k, s, m, c_local, mask, is_first);

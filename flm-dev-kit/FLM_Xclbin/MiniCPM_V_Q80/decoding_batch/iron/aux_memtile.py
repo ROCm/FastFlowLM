@@ -42,16 +42,25 @@ class aux_memtile(AIE_MT_IP):
         self.intermediate_size = model_config.intermediate_size
         self.gate_ty = np.ndarray[(self.DQ // 4,), self.dtype]
         self.out_down_proj_ty = np.ndarray[(self.D // 4,), self.dtype]
-        self.glu_slice_ty = np.ndarray[(2 * self.intermediate_size // 4,), self.dtype]
+        self.B = model_config.B
+        self.glu_slice_ty = np.ndarray[(self.B * 2 * self.intermediate_size // 4,), self.dtype]
+        if self.B > 1:
+            # b2: each phase lands whole (B rows, in arrival order [round][row][512]) and goes out one sequence at a time
+            self.gate_ty = np.ndarray[(self.B * self.DQ,), self.dtype]
+            self.out_down_proj_ty = np.ndarray[(self.B * self.D,), self.dtype]
 
-        self.gate_prod_lock = aie.lock(self.mt, lock_id = 0, init = 2)
+        one_buffer = 1 if self.B > 1 else 2
+        self.gate_prod_lock = aie.lock(self.mt, lock_id = 0, init = one_buffer)
         self.gate_cons_lock = aie.lock(self.mt, lock_id = 1, init = 0)
-        self.out_prod_lock  = aie.lock(self.mt, lock_id = 2, init = 2)
+        self.out_prod_lock  = aie.lock(self.mt, lock_id = 2, init = one_buffer)
         self.out_cons_lock  = aie.lock(self.mt, lock_id = 3, init = 0)
         self.glu_slice_prod_lock  = aie.lock(self.mt, lock_id = 4, init = 2)
         self.glu_slice_cons_lock  = aie.lock(self.mt, lock_id = 5, init = 0)
-        self.down_prod_lock  = aie.lock(self.mt, lock_id = 6, init = 2)
+        self.down_prod_lock  = aie.lock(self.mt, lock_id = 6, init = one_buffer)
         self.down_cons_lock  = aie.lock(self.mt, lock_id = 7, init = 0)
+        if self.B > 1:
+            # passes the buffer from one per-sequence BD to the next (every BD needs an acquire and a release)
+            self.row_relay_lock = aie.lock(self.mt, lock_id = 8, init = 0)
 
         self.gate_buffer_0 = aie.buffer(tile = self.mt, datatype = self.gate_ty, name = f"gate_buffer_0_{self.mt_row}_{self.mt_col}")
         self.gate_buffer_1 = aie.buffer(tile = self.mt, datatype = self.gate_ty, name = f"gate_buffer_1_{self.mt_row}_{self.mt_col}")
@@ -65,6 +74,9 @@ class aux_memtile(AIE_MT_IP):
         self.__call__()
 
     def __call__(self):
+        if self.B > 1:
+            self._call_rows()
+            return
         @aie.memtile_dma(self.mt)
         def memtile_dma_body(block):
             with block[0]:
@@ -285,6 +297,79 @@ class aux_memtile(AIE_MT_IP):
                 lock_release(self.glu_slice_prod_lock, 1)
                 aie.next_bd(block[301])
 
+            with block[400]:
+                aie.EndOp()
+
+    def _call_rows(self):
+        B = self.B
+        R = self.model_config.q4nx_row_block_size * 16
+        gate_rounds = self.DQ // R
+        d_rounds = self.D // R
+
+        def per_row(rounds):
+            return [(B, R), (rounds, B * R), (R, 1)]
+
+        @aie.memtile_dma(self.mt)
+        def memtile_dma_body(block):
+            with block[0]:
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest = block[1], chain = block[50])
+            with block[1]:
+                lock_acquire(self.gate_prod_lock, 1)
+                aie.dma_bd(self.gate_buffer_0)
+                lock_release(self.gate_cons_lock, 1)
+                aie.next_bd(block[2])
+            with block[2]:
+                lock_acquire(self.out_prod_lock, 1)
+                aie.dma_bd(self.out_down_buffer_0)
+                lock_release(self.out_cons_lock, 1)
+                aie.next_bd(block[3])
+            with block[3]:
+                lock_acquire(self.down_prod_lock, 1)
+                aie.dma_bd(self.down_buffer_0)
+                lock_release(self.down_cons_lock, 1)
+                aie.next_bd(block[1])
+
+            with block[50]:
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[51], chain=block[100])
+            for i in range(4):
+                with block[51 + i]:
+                    lock_acquire(self.glu_slice_prod_lock, 1)
+                    aie.dma_bd(self.glu_slice_buffer_0 if i % 2 == 0 else self.glu_slice_buffer_1)
+                    lock_release(self.glu_slice_cons_lock, 1)
+                    aie.next_bd(block[51 + (i + 1) % 4])
+
+            with block[100]:
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest = block[101], chain = block[200])
+            with block[101]:
+                lock_acquire(self.gate_cons_lock, 1)
+                aie.dma_bd(self.gate_buffer_0, offset = 0, len = B * self.DQ, dimensions = per_row(gate_rounds))
+                lock_release(self.gate_prod_lock, 1)
+                aie.next_bd(block[101])
+
+            # o_proj rows, then down rows, one packet per sequence
+            with block[200]:
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 1, dest = block[201], chain = block[300])
+            bds = []
+            for buf, cons, prod in ((self.out_down_buffer_0, self.out_cons_lock, self.out_prod_lock),
+                                    (self.down_buffer_0, self.down_cons_lock, self.down_prod_lock)):
+                for b in range(B):
+                    bds.append((buf, cons if b == 0 else self.row_relay_lock, prod if b == B - 1 else self.row_relay_lock, b))
+            for i, (buf, acq, rel, b) in enumerate(bds):
+                with block[201 + i]:
+                    lock_acquire(acq, 1)
+                    aie.dma_bd_packet(0, it1_pkt_id.to_rms)
+                    aie.dma_bd(buf, offset = b * R, len = self.D, dimensions = [(d_rounds, B * R), (R, 1)])
+                    lock_release(rel, 1)
+                    aie.next_bd(block[201 + (i + 1) % len(bds)])
+
+            with block[300]:
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 2, dest = block[301], chain = block[400])
+            for i in range(4):
+                with block[301 + i]:
+                    lock_acquire(self.glu_slice_cons_lock, 1)
+                    aie.dma_bd(self.glu_slice_buffer_0 if i % 2 == 0 else self.glu_slice_buffer_1)
+                    lock_release(self.glu_slice_prod_lock, 1)
+                    aie.next_bd(block[301 + (i + 1) % 4])
             with block[400]:
                 aie.EndOp()
 

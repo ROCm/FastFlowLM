@@ -15,9 +15,16 @@ HOME_DIR := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
 # DDR and returns it to DDR, so the xclbin stays correct when another process's command makes the firmware
 # reload the design between two runs, and no core counts the layers of a period. The host sequence must then send x with, and receive x from,
 # every run, and write the gate core's mode RTP.
-MODEL_BASE := $(patsubst %_SL,%,$(MODEL_TYPE))
+# MODEL_TYPE=<type>_B<n> (n = 2..5): the b2 design with BATCH_B = n (the engine's layer_rows<n>.xclbin)
+ifneq ($(filter %_B2 %_B3 %_B4 %_B5,$(MODEL_TYPE)),)
+BATCH_B := $(subst B,,$(lastword $(subst _, ,$(MODEL_TYPE))))
+MODEL_CORE := $(patsubst %_B$(BATCH_B),%,$(MODEL_TYPE))
+else
+MODEL_CORE := $(MODEL_TYPE)
+endif
+MODEL_BASE := $(patsubst %_SL,%,$(MODEL_CORE))
 KERNEL_ARGS := -DMODEL_TYPE=${MODEL_BASE}
-ifneq ($(MODEL_BASE),$(MODEL_TYPE))
+ifneq ($(MODEL_BASE),$(MODEL_CORE))
 KERNEL_ARGS += -DSTATELESS_X
 # read by iron/gate.py (the gate core gets a mode RTP)
 export STATELESS_X := 1
@@ -35,6 +42,10 @@ KERNEL_ARGS += -DKERNEL_RNE_MASK=${KERNEL_RNE_MASK}
 # decoding_batch: most sequences one run can carry (projection row passes, rms staging); the host writes the actual count per run
 BATCH_ROWS_MAX ?= 8
 KERNEL_ARGS += -DBATCH_ROWS_MAX=${BATCH_ROWS_MAX}
+# decoding_batch b2: sequences every layer run carries (fixed by the design: the mem tile BD chains count them); 1 = today's one-row layer
+BATCH_B ?= 1
+KERNEL_ARGS += -DBATCH_B=${BATCH_B}
+export BATCH_B
 # Every kernel of the 0.8B designs sets its rounding mode itself (floor unless its bit is set in the mask above): a core keeps the mode a previous
 # design left, so a kernel that relies on the default runs in another process's mode when that process ran on the core before.
 ifneq ($(findstring 08B,$(MODEL_BASE)),)

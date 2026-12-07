@@ -1,5 +1,6 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 
+import os
 from typing import Dict
 from .constants import ModelArch, ModelArchNames, QuantType
 from abc import ABCMeta
@@ -169,6 +170,8 @@ class ModelConfig(metaclass=ABCMeta):
         self.num_attn_cus = num_attn_cus
 
         self.D = hidden_size
+        # b2 (Makefile BATCH_B): sequences every layer run carries; sizes every per-sequence buffer and BD
+        self.B = int(os.environ.get("BATCH_B", "1"))
         self.NH = num_heads
         self.DH = head_dim
 

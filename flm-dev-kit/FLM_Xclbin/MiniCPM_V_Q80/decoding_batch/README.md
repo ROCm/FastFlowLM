@@ -55,13 +55,38 @@ sequences. With 1 row every core runs the same code as `decoding`.
 - The neighbour core of a combo pair writes its half of each y packet into the main core's buffer. With several packets
   in a row, one core could take both of a buffer's tokens and overwrite it before the DMA sent it, so `mvm_rows()` uses
   `send_y_paired()`: the main core takes both tokens and grants the neighbour its half (lock 9, `y_grant_lock`).
-- Only lm_head mode runs rows > 1 for now; the layer modes need per-sequence x routing on the other cores.
 - `host/q80_rows_model.cpp`: x86 copy of the core math (one row, and many rows) for the tests below.
 
 ```bash
 ./run.exe --stateless --model-path <models>/MiniCPM-V-4.7-1B-Q80-NPU2 --model-check                     # x86: batched == one row
 ./run.exe --stateless --xclbin <layer.xclbin> --model-path <models>/MiniCPM-V-4.7-1B-Q80-NPU2 --raw-check 8   # NPU lm_head vs x86
 ./run.exe --stateless --xclbin <layer.xclbin> --model-path <models>/MiniCPM-V-4.7-1B-Q80-NPU2 --batch 4 --steps 64 --prompts a.txt,b.txt
+```
+
+### b2: every layer run for B sequences (`BATCH_B`, `MODEL_TYPE=QWEN3_5_08B_Q80_SL_B<n>`)
+
+`make bitstream MODEL_TYPE=QWEN3_5_08B_Q80_SL BATCH_B=n` (or `MODEL_TYPE=QWEN3_5_08B_Q80_SL_B<n>`, n = 2..5) builds the layer modes
+for n sequences per run (the engine's `layer_rows<n>.xclbin`); `BATCH_B=1` (default) is the one-row design above. n is fixed by the
+design: the mem tile BD chains count the data per sequence.
+
+- x in and out: n rows one after another. The projection output of a 32-row round is n packets, row 0 first (`[round][row][512]`).
+- rms, gate, glu, rope, ab_proj, delta_net_norm, conv and GDN loop over the sequences; attention runs per sequence with its own
+  length (`RTP_L_attn_*[b]`). The rope BO holds one rope block per sequence.
+- Caches: one cache BO per layer; the host gives each sequence's K, V and linear cache offsets (`slot_L`, `slot_stride_*` in
+  `host/`, `row_*` in the engine). MT5 keeps one conv window per sequence below the conv weights (`_call_rows` in
+  `iron/linear_aux_tile.py`).
+- 64 B alignment: the RTPs of the rms and gate cores are 16 words (pinned at 36800, they land at 36864) and the rms packet buffer
+  is D + 32 values, so every data buffer after them stays 64 B aligned (512-bit loads and stores drop the low address bits;
+  check `input_with_addresses.mlir` after a change).
+- A core-tile S2MM BD with an inner size of 256 words or more is not applied (the D0 wrap field is too narrow, and nothing
+  reports it). The rope core takes the qkv stream as it lands and picks each sequence's blocks in the kernel (`row_at`).
+- Do not use `--raw-check` on an n > 1 build: it runs a one-row layer before the lm_head.
+
+```bash
+make bitstream MODEL_TYPE=QWEN3_5_08B_Q80_SL BATCH_B=4 && make host
+./run.exe --stateless --xclbin <b2 layer.xclbin> --ref-xclbin <BATCH_B=1 layer.xclbin> --model-path <models> --rows 4 --layer-check attn
+./run.exe --stateless --xclbin <b2 layer.xclbin> --ref-xclbin <BATCH_B=1 layer.xclbin> --model-path <models> --rows 4 --batch 3 \
+    --steps 64 --prompts a.txt,b.txt,c.txt [--switch-check 20]   # 3 sequences + 1 dummy vs each alone, bit for bit
 ```
 
 ## bf16 weights (`MODEL_TYPE=QWEN3_5_08B_BF16`, `QWEN3_5_08B_BF16_SL`)

@@ -81,10 +81,13 @@ void attn_kv(
 
     AIE_PERSIST_ZERO static bool is_svc_ping = false;
     AIE_PERSIST_ZERO static bool is_lo_ping = false;
+    AIE_PERSIST_ZERO static int next_slot = 0;
+    const int slot = next_slot;
+    next_slot = (slot + 1 == BATCH_B) ? 0 : slot + 1;
     zero_vectorized<y_acc_dtype, 8*DH>(y);
     aie::store_v(l, zero);
     _down_lock_acquire(l_cons_lock);
-    AIE_LOCK_LOOP_CTR i = L[0];
+    AIE_LOCK_LOOP_CTR i = L[slot];
     do {
         _down_lock_acquire(s_cons_lock);
         _lock_acquire(v_cons_lock);

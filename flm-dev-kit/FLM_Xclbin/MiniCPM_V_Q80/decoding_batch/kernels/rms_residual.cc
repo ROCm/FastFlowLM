@@ -128,7 +128,7 @@ __attribute__((noinline)) static void fill_rows_packet(
     constexpr int slice = QXNX_COL_BLOCK_SIZE;
     constexpr int slices_per_packet = MODEL_DIM / slice;
     for (int q = 0; q < slices_per_packet; q++) {
-        _memcpy<slice * sizeof(bf16), 64>(reinterpret_cast<uint8*>(y + 16 + q * slice),
+        _memcpy<slice * sizeof(bf16)>(reinterpret_cast<uint8*>(y + 16 + q * slice),
                                           reinterpret_cast<uint8*>(rows_at[*row] + *block * slice));
         *row += 1;
         if (*row == rows) {
@@ -145,11 +145,11 @@ __attribute__((noinline)) static void fill_rows_packet(
 static void send_rows_interleaved(
     bf16 * y,
     bf16 * const * rows_at,
-    int rows
+    int rows,
+    int rounds = LM_HEAD_ROWS / M_PER_ROUND
 ){
     constexpr int y_prod_lock = 2;
     constexpr int y_cons_lock = 3;
-    constexpr int rounds = LM_HEAD_ROWS / M_PER_ROUND;
     for (int round = 0; round < rounds; round++) {
         int block = 0;
         int row = 0;
@@ -161,6 +161,90 @@ static void send_rows_interleaved(
     }
 }
 
+
+#if BATCH_B > 1
+/// noinline for the same reason as fill_rows_packet: the header store must stay between the lock calls.
+__attribute__((noinline)) static void fill_out_packet(
+    bf16 * y,
+    bf16 * x_buf_row,
+    bf16 * x
+){
+    residual_add(y + 16, x_buf_row, x);
+    *reinterpret_cast<uint32_t*>(y + 14) = pkt_id_rms_to_it;
+}
+
+/// One layer run for BATCH_B sequences (STATELESS_X only). x of every sequence comes in from DDR one after another
+/// and goes back the same way; o_proj and down outputs come in one sequence at a time; the projection engine gets
+/// the normed rows chunk-interleaved, once per round. Each sequence goes through exactly the one-row math.
+static void rms_layer_rows(
+    bool linear,
+    bf16 * y,
+    bf16 * x_ping,
+    bf16 * x_pong,
+    bf16 * w,
+    bf16 * y_out,
+    bf16 * x_buf,
+    bf16 * stage,
+    bool * is_x_ping
+){
+    constexpr int w_prod_lock = 0;
+    constexpr int w_cons_lock = 1;
+    constexpr int y_prod_lock = 2;
+    constexpr int y_cons_lock = 3;
+    constexpr int x_prod_lock = 4;
+    constexpr int x_cons_lock = 5;
+    constexpr int ab_out_prod_lock = 7;
+    constexpr int ab_out_cons_lock = 8;
+    bf16* normed_at[BATCH_B];
+    bf16* ffn_at[BATCH_B];
+    for (int b = 0; b < BATCH_B; b++) {
+        normed_at[b] = y_out + b * MODEL_DIM;
+        ffn_at[b] = stage + b * MODEL_DIM;
+    }
+
+    for (int b = 0; b < BATCH_B; b++) {
+        _lock_acquire(x_cons_lock);
+        *is_x_ping = !*is_x_ping;
+        bf16* x = *is_x_ping ? x_ping : x_pong;
+        _memcpy<MODEL_DIM * sizeof(bf16)>((uint8*)(x_buf + b * MODEL_DIM), (uint8*)x);
+        _lock_release(x_prod_lock);
+    }
+    _lock_acquire(w_cons_lock);
+    if (linear) {
+        _lock_acquire(ab_out_prod_lock);
+    }
+    for (int b = 0; b < BATCH_B; b++) {
+        rms_norm(normed_at[b], x_buf + b * MODEL_DIM, w);
+    }
+    _lock_release(w_prod_lock);
+    if (linear) {
+        _lock_release(ab_out_cons_lock);
+    }
+    send_rows_interleaved(y, normed_at, BATCH_B, linear ? L_QKV_REPEATS : QKV_REPEATS);
+
+    _lock_acquire(w_cons_lock);
+    for (int b = 0; b < BATCH_B; b++) {
+        _lock_acquire(x_cons_lock);
+        *is_x_ping = !*is_x_ping;
+        bf16* x = *is_x_ping ? x_ping : x_pong;
+        residual_add(x_buf + b * MODEL_DIM, x_buf + b * MODEL_DIM, x);
+        _lock_release(x_prod_lock);
+        rms_norm(ffn_at[b], x_buf + b * MODEL_DIM, w);
+    }
+    _lock_release(w_prod_lock);
+    send_rows_interleaved(y, ffn_at, BATCH_B, UP_GATE_REPEATS);
+
+    for (int b = 0; b < BATCH_B; b++) {
+        _lock_acquire(x_cons_lock);
+        *is_x_ping = !*is_x_ping;
+        bf16* x = *is_x_ping ? x_ping : x_pong;
+        fill_out_packet(y, x_buf + b * MODEL_DIM, x);
+        _lock_release(x_prod_lock);
+        _lock_release(y_cons_lock, 1);
+        _lock_acquire(y_prod_lock, 1);
+    }
+}
+#endif
 
 extern "C" {
 // #define FORCE_SYNC_X
@@ -207,6 +291,12 @@ void rms_residual(
     // batched lm_head (word 1 = rows), or a raw run (word 2 != 0: x goes to the projection without the norm, a test hook)
     const int lm_rows = batch_rows(rtp[1]);
     const bool lm_raw = rtp[2] != 0;
+#if BATCH_B > 1
+    if (mode != RMS_MODE_LM_HEAD) {
+        rms_layer_rows(mode != RMS_MODE_ATTN, y, x_ping, x_pong, w, y_out, x_buf, stage_lo, &is_x_ping);
+        return;
+    }
+#endif
     if (mode == RMS_MODE_LM_HEAD && (lm_rows > 1 || lm_raw)) {
         bf16* rows_at[8];
         for (int r = 0; r < 8; r++) {
@@ -218,7 +308,7 @@ void rms_residual(
             is_x_ping = !is_x_ping;
             x = is_x_ping ? x_ping : x_pong;
             if (lm_raw) {
-                _memcpy<MODEL_DIM * sizeof(bf16), 64>(reinterpret_cast<uint8*>(rows_at[r]), reinterpret_cast<uint8*>(x));
+                _memcpy<MODEL_DIM * sizeof(bf16)>(reinterpret_cast<uint8*>(rows_at[r]), reinterpret_cast<uint8*>(x));
             } else {
                 rms_norm(rows_at[r], x, w);
             }

@@ -26,16 +26,18 @@ class rms_residual_tile(AIE_CT_IP):
         self.model_config = model_config
         self.x_ty = np.ndarray[(model_config.D,), self.dtype]
         self.w_ty = np.ndarray[(model_config.D,), self.dtype]
-        self.y_pkt_ty = np.ndarray[(model_config.D + 16,), self.dtype]
+        self.y_pkt_ty = np.ndarray[(model_config.D + 32,), self.dtype]  # 16 unused at the end: 64 B multiple, so the next buffer stays 64 B aligned
 
         self.D = model_config.D
         comment_print(f"rms_residual_tile D: {self.D}")
 
         self.x_ping = ctx.buffer(tile = self.located_tile, dtype = self.x_ty, name = f"x_ping_{self.ct_row}_{self.ct_col}")
         self.x_pong = ctx.buffer(tile = self.located_tile, dtype = self.x_ty, name = f"x_pong_{self.ct_row}_{self.ct_col}")
-        self.x_buf = ctx.buffer(tile = self.located_tile, dtype = self.x_ty, name = f"x_buf_{self.ct_row}_{self.ct_col}")
+        # b2: one residual row and one normed row per sequence
+        self.rows_ty = np.ndarray[(model_config.B * model_config.D,), self.dtype]
+        self.x_buf = ctx.buffer(tile = self.located_tile, dtype = self.rows_ty, name = f"x_buf_{self.ct_row}_{self.ct_col}")
         self.w_buffer = ctx.buffer(tile = self.located_tile, dtype = self.w_ty, name = f"w_buffer_{self.ct_row}_{self.ct_col}")
-        self.y_out = ctx.buffer(tile = self.located_tile, dtype = self.x_ty, name = f"y_out_{self.ct_row}_{self.ct_col}")
+        self.y_out = ctx.buffer(tile = self.located_tile, dtype = self.rows_ty, name = f"y_out_{self.ct_row}_{self.ct_col}")
         self.y = ctx.buffer(tile = self.located_tile, dtype = self.y_pkt_ty, name = f"y_{self.ct_row}_{self.ct_col}")
         self.w_prod_lock = aie.lock(self.ct, lock_id = 0, init = 1)
         self.w_cons_lock = aie.lock(self.ct, lock_id = 1, init = 0)
@@ -46,13 +48,14 @@ class rms_residual_tile(AIE_CT_IP):
         self.rtp_available_lock = aie.lock(self.ct, lock_id = 6, init = 0)
         self.ab_out_prod_lock = aie.lock(self.ct, lock_id = 7, init = 1)
         self.ab_out_cons_lock = aie.lock(self.ct, lock_id = 8, init = 0)
-        self.rtp_ty = np.ndarray[(8,), np.dtype[np.int32]]
-        self.rtp_buffer = ctx.buffer(f"RTP_rms_mode_{self.ct_row}_{self.ct_col}", self.located_tile, self.rtp_ty, use_write_rtp = True, use_address = 36832)  # the allocator adds 32: the RTP lands at 36864, where the host writes the mode for every model size (D=2048 lands there by itself, D=1024 would land lower); the build checks the final address
+        self.rtp_ty = np.ndarray[(16,), np.dtype[np.int32]]  # 64 B, so the buffers after it stay 64 B aligned
+        self.rtp_buffer = ctx.buffer(f"RTP_rms_mode_{self.ct_row}_{self.ct_col}", self.located_tile, self.rtp_ty, use_write_rtp = True, use_address = 36800)  # the allocator adds the RTP size (64 B): the RTP lands at 36864, where the host writes the mode for every model size (D=2048 lands there by itself, D=1024 would land lower); the build checks the final address
         # batched lm_head: the rows' x, staged before they go out interleaved (rows 0-3 and 4-7; two 8 KB buffers fit the free gaps, one 16 KB buffer does not)
         self.stage_ty = np.ndarray[(4 * model_config.D,), self.dtype]
-        self.stage_lo = ctx.buffer(tile = self.located_tile, dtype = self.stage_ty, name = f"rows_lo_{self.ct_row}_{self.ct_col}")
+        self.stage_lo_ty = np.ndarray[(max(4, model_config.B) * model_config.D,), self.dtype]
+        self.stage_lo = ctx.buffer(tile = self.located_tile, dtype = self.stage_lo_ty, name = f"rows_lo_{self.ct_row}_{self.ct_col}")
         self.stage_hi = ctx.buffer(tile = self.located_tile, dtype = self.stage_ty, name = f"rows_hi_{self.ct_row}_{self.ct_col}")
-        self.core_func = ctx.func("rms_residual", [self.y_pkt_ty, self.x_ty, self.x_ty, self.w_ty, self.x_ty, self.x_ty, self.rtp_ty, self.stage_ty, self.stage_ty])
+        self.core_func = ctx.func("rms_residual", [self.y_pkt_ty, self.x_ty, self.x_ty, self.w_ty, self.rows_ty, self.rows_ty, self.rtp_ty, self.stage_lo_ty, self.stage_ty])
 
         # create mlir code
         self.__call__()

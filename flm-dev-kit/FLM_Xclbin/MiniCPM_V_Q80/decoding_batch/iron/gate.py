@@ -39,7 +39,11 @@ class gate_tile(AIE_CT_IP):
 
         self.gate_buffer = aie.buffer(tile = self.ct, datatype = self.gate_ty, name = f"gate_{self.ct_row}_{self.ct_col}")
         self.attn_out_buffer = aie.buffer(tile = self.ct, datatype = self.gate_ty, name = f"attn_out_{self.ct_row}_{self.ct_col}")
-        self.gated_attn_out_buffer = aie.buffer(tile = self.ct, datatype = self.gate_ty, name = f"gated_attn_out_{self.ct_row}_{self.ct_col}")
+        # b2: one gated row per sequence, sent chunk-interleaved ([256-column chunk][sequence][256]) as the projection engine reads x
+        self.B = model_config.B
+        self.x_slice = model_config.x_slice_size
+        self.gated_ty = np.ndarray[(self.B * self.DQ,), self.dtype]
+        self.gated_attn_out_buffer = aie.buffer(tile = self.ct, datatype = self.gated_ty, name = f"gated_attn_out_{self.ct_row}_{self.ct_col}")
 
         self.gate_prod_lock = aie.lock(self.ct, lock_id = 0, init = 1)  
         self.gate_cons_lock = aie.lock(self.ct, lock_id = 1, init = 0)
@@ -53,12 +57,12 @@ class gate_tile(AIE_CT_IP):
         # STATELESS_X (Makefile: MODEL_TYPE=<model>_SL): the host writes the kind of layer into an RTP at the start of every run (kernels/gate.cc)
         self.stateless = os.environ.get("STATELESS_X") == "1"
         if self.stateless:
-            self.rtp_ty = np.ndarray[(8,), np.dtype[np.int32]]
-            # the allocator adds 32: the RTP lands at 36864, where FLM_DLL's sequence writes it (the build checks the address)
-            self.rtp_buffer = ctx.buffer(f"RTP_gate_mode_{self.ct_row}_{self.ct_col}", self.located_tile, self.rtp_ty, use_write_rtp = True, use_address = 36832)
-            self.gate = aie.external_func("gate", [self.gate_ty, self.gate_ty, self.gate_ty, self.rtp_ty])
+            self.rtp_ty = np.ndarray[(16,), np.dtype[np.int32]]  # 64 B, so the buffers after it stay 64 B aligned
+            # the allocator adds the RTP size (64 B): the RTP lands at 36864, where FLM_DLL's sequence writes it (the build checks the address)
+            self.rtp_buffer = ctx.buffer(f"RTP_gate_mode_{self.ct_row}_{self.ct_col}", self.located_tile, self.rtp_ty, use_write_rtp = True, use_address = 36800)
+            self.gate = aie.external_func("gate", [self.gated_ty, self.gate_ty, self.gate_ty, self.rtp_ty])
         else:
-            self.gate = aie.external_func("gate", [self.gate_ty, self.gate_ty, self.gate_ty])
+            self.gate = aie.external_func("gate", [self.gated_ty, self.gate_ty, self.gate_ty])
 
         self.__call__()
 
@@ -96,7 +100,11 @@ class gate_tile(AIE_CT_IP):
             with block[5]: # x, to mt
                 lock_acquire(self.gated_attn_out_cons_lock, 1)
                 aie.dma_bd_packet(0, aux_to_proj_x_in_pkt_id.to_out_proj)
-                aie.dma_bd(self.gated_attn_out_buffer)
+                if self.B > 1:
+                    aie.dma_bd(self.gated_attn_out_buffer, offset = 0, len = self.B * self.DQ,
+                               dimensions = [(self.DQ // self.x_slice, self.x_slice), (self.B, self.DQ), (self.x_slice, 1)])
+                else:
+                    aie.dma_bd(self.gated_attn_out_buffer)
                 if (self.enable_tb):
                     lock_release(self.tb_lock, 1)
                 else:
