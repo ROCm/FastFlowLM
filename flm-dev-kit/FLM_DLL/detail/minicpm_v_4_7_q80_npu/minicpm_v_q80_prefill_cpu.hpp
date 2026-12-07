@@ -220,10 +220,20 @@ namespace minicpm_v_q80_cpu {
     ///        scratch of at least 1024 rows; 3 and 4 = as 2; 5 = (Linux XRT) the full-attention layers' attention in the
     ///        mm hw_context between two in-stream reconfigurations, after a load-time self-test (minicpm_v_q80_attn_reconfig);
     ///        6 = the projections and the attention on prefill_overlay.xclbin, switched by register writes (any runtime),
-    ///        when the model folder has it, else level 5.
+    ///        when the model folder has it, else level 5; 7 = fused host passes: conv + delta rule in one pass per value head,
+    ///        and the norms, the gated norm and the GLU pack the next projection's X themselves (minicpm_v_q80_fused).
     inline int pf_v2() {
         static const int v = [] { const char* e = std::getenv("FLM_MINICPM_V_PREFILL_V2"); return e ? std::max(0, std::atoi(e)) : 0; }();
         return v;
+    }
+
+    /// \brief level >= 7: the host conv and delta rule run as one pass (conv_gated_delta_net); host build, no debug dumps
+    inline bool fused_conv_gdn() {
+#if !MINICPM_V_GDN_ON_NPU && !MINICPM_V_CONV_ON_NPU && DEBUG_LEVEL < 1
+        return pf_v2() >= 7;
+#else
+        return false;
+#endif
     }
 
     /// \brief level >= 2: a prefill scratch sized for `have` rows is kept for a prompt that needs `need` rows if it is big
@@ -464,15 +474,25 @@ namespace minicpm_v_q80_cpu {
         }
     }
 
+    /// silu of 16 values, rounded to bf16 as silu_inplace stores them
+    inline __m256i silu16(const bf16* p) {
+        const __m512 one = _mm512_set1_ps(1.0f);
+        const __m512 v = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)p));
+        const __m512 d = _mm512_add_ps(one, _mm512_exp_ps_corrected(_mm512_sub_ps(_mm512_setzero_ps(), v)));
+        return mcv_q80_cpu_func::f32_bf16_rne_512(_mm512_div_ps(v, d));
+    }
+
+    /// silu_inplace of one row into dst, no thread team (n % 16 == 0)
+    inline void silu_row(bf16* dst, const bf16* src, int n) {
+        for (int i = 0; i < n; i += 16) _mm256_storeu_si256((__m256i*)(dst + i), silu16(src + i));
+    }
+
     /// \brief silu in place, fp32 math, bf16 storage
     inline void silu_inplace(bf16* p, size_t n) {
-        const __m512 one = _mm512_set1_ps(1.0f);
         const long long nn = (long long)n;
         #pragma omp parallel for num_threads(prefill_threads()) schedule(static)
         for (long long i = 0; i < nn - nn % 16; i += 16) {
-            const __m512 v = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(p + i)));
-            const __m512 d = _mm512_add_ps(one, _mm512_exp_ps_corrected(_mm512_sub_ps(_mm512_setzero_ps(), v)));
-            _mm256_storeu_si256((__m256i*)(p + i), mcv_q80_cpu_func::f32_bf16_rne_512(_mm512_div_ps(v, d)));
+            _mm256_storeu_si256((__m256i*)(p + i), silu16(p + i));
         }
         for (long long i = nn - nn % 16; i < nn; i++) {
             const float v = static_cast<float>(p[i]);
@@ -869,6 +889,121 @@ namespace minicpm_v_q80_cpu {
                         // next token: its q and k, k is already in kf2
                         load_qk(l + 1, qf, kf);
                     }
+                }
+            }
+        }
+    }
+
+    /// \brief one head's conv1d + SiLU (+ L2 norm) for output row l, with conv1d_silu_l2norm's arithmetic, rounded to bf16
+    ///        as it stores them, returned as fp32 times `mul`
+    /// \param x [rows + KS - 1, C] raw qkv (the KS - 1 carried rows first); \param c0 first channel of the head
+    inline void conv_head_row(float* dst, const bf16* x, const bf16* w, int l, int C, int KS, int c0, int dh, bool l2, float mul,
+                              float eps = 1e-6f) {
+        const __m512 one = _mm512_set1_ps(1.0f);
+        __m512 v[16];
+        __m512 sq = _mm512_setzero_ps();
+        for (int j = 0; j < dh / 16; j++) {
+            const int c = c0 + 16 * j;
+            __m512 acc = _mm512_setzero_ps();
+            for (int t = 0; t < KS; t++) {
+                const __m512 xv = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(x + (size_t)(l + t) * C + c)));
+                const __m512 wv = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(w + (size_t)t * C + c)));
+                acc = _mm512_fmadd_ps(xv, wv, acc);
+            }
+            const __m512 d = _mm512_add_ps(one, _mm512_exp_ps_corrected(_mm512_sub_ps(_mm512_setzero_ps(), acc)));
+            v[j] = bf16o_fp32_512(mcv_q80_cpu_func::f32_bf16_rne_512(_mm512_div_ps(acc, d)));
+            if (l2) sq = _mm512_fmadd_ps(v[j], v[j], sq);
+        }
+        const __m512 m = _mm512_set1_ps(mul);
+        if (l2) {
+            const __m512 inv = _mm512_set1_ps(1.0f / sqrtf(_mm512_reduce_add_ps(sq) + eps));
+            for (int j = 0; j < dh / 16; j++) {
+                v[j] = bf16o_fp32_512(mcv_q80_cpu_func::f32_bf16_rne_512(_mm512_mul_ps(v[j], inv)));
+            }
+        }
+        for (int j = 0; j < dh / 16; j++) _mm512_storeu_ps(dst + 16 * j, _mm512_mul_ps(v[j], m));
+    }
+
+    /// \brief level 7 of FLM_MINICPM_V_PREFILL_V2: conv1d_silu_l2norm and gated_delta_net in one pass. A unit is one whole
+    ///        value head; it computes its own q, k (L2-normalised) and v rows token by token from the raw qkv rows, so the
+    ///        conv output is never written or read again. Bitwise the two kernels run back to back.
+    /// \param x [L + KS - 1, ld] raw qkv rows (the conv state first); \param w [KS, ld] conv weights
+    inline void conv_gated_delta_net(bf16* out, float* S, const bf16* x, const bf16* w, int KS, int ld,
+                                     int q_off, int k_off, int v_off,
+                                     const float* alpha, const float* beta,
+                                     int L, int Hqk, int Hv, int DK, int DV) {
+        assert(Hv % Hqk == 0 && DV % 16 == 0 && DV <= 256 && DK <= 256 && DK % 16 == 0);
+        const int   groups = Hv / Hqk;
+        const float scale  = 1.0f / sqrtf((float)DK);
+        constexpr int SG = 8;
+        const int slabs = DV / 16;
+        assert(slabs % SG == 0);
+        const int units = Hv * (slabs / SG);
+
+        #pragma omp parallel num_threads(prefill_threads())
+        {
+            std::vector<float> buf((size_t)DK * 4 + (size_t)DV + 16);
+            float* qf  = (float*)(((uintptr_t)buf.data() + 63) & ~(uintptr_t)63);
+            float* kf  = qf + DK;
+            float* qf2 = kf + DK;    //!< next token's q
+            float* kf2 = qf2 + DK;   //!< next token's k
+            float* vf  = kf2 + DK;   //!< this token's v slabs
+            #pragma omp for schedule(dynamic, 1)
+            for (int u = 0; u < units; u++) {
+                const int hv = u / (slabs / SG);
+                const int vs0 = (u % (slabs / SG)) * SG;
+                const int hq = hv / groups;
+                float* Sh = S + (size_t)hv * DK * DV + (size_t)vs0 * 16;
+                conv_head_row(qf, x, w, 0, ld, KS, q_off + hq * DK, DK, true, scale);
+                conv_head_row(kf, x, w, 0, ld, KS, k_off + hq * DK, DK, true, 1.0f);
+                __m512 mem[SG];
+                {
+                    const __m512 a = _mm512_set1_ps(alpha[hv]);
+                    for (int j = 0; j < SG; j++) mem[j] = _mm512_setzero_ps();
+                    for (int i = 0; i < DK; i++) {
+                        const __m512 kk = _mm512_set1_ps(kf[i]);
+                        float* sp = Sh + (size_t)i * DV;
+                        for (int j = 0; j < SG; j++) {
+                            const __m512 s = _mm512_mul_ps(_mm512_loadu_ps(sp + 16 * j), a);
+                            _mm512_storeu_ps(sp + 16 * j, s);
+                            mem[j] = _mm512_fmadd_ps(s, kk, mem[j]);
+                        }
+                    }
+                }
+                for (int l = 0; l < L; l++) {
+                    const bool more = l + 1 < L;
+                    const __m512 b = _mm512_set1_ps(beta[(size_t)l * Hv + hv]);
+                    const __m512 a_next = _mm512_set1_ps(more ? alpha[(size_t)(l + 1) * Hv + hv] : 1.0f);
+                    conv_head_row(vf, x, w, l, ld, KS, v_off + hv * DV + vs0 * 16, SG * 16, false, 1.0f);
+                    __m512 delta[SG];
+                    for (int j = 0; j < SG; j++) delta[j] = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(vf + 16 * j), mem[j]), b);
+                    if (more) {
+                        conv_head_row(qf2, x, w, l + 1, ld, KS, q_off + hq * DK, DK, true, scale);
+                        conv_head_row(kf2, x, w, l + 1, ld, KS, k_off + hq * DK, DK, true, 1.0f);
+                    } else {
+                        for (int i = 0; i < DK; i++) kf2[i] = 0.0f;
+                    }
+                    __m512 o[SG];
+                    for (int j = 0; j < SG; j++) { o[j] = _mm512_setzero_ps(); mem[j] = _mm512_setzero_ps(); }
+                    for (int i = 0; i < DK; i++) {
+                        const __m512 kk = _mm512_set1_ps(kf[i]);
+                        const __m512 qq = _mm512_set1_ps(qf[i]);
+                        const __m512 kn = _mm512_set1_ps(kf2[i]);
+                        float* sp = Sh + (size_t)i * DV;
+                        for (int j = 0; j < SG; j++) {
+                            const __m512 s = _mm512_fmadd_ps(kk, delta[j], _mm512_loadu_ps(sp + 16 * j));
+                            o[j] = _mm512_fmadd_ps(s, qq, o[j]);
+                            const __m512 sn = _mm512_mul_ps(s, a_next);
+                            _mm512_storeu_ps(sp + 16 * j, sn);
+                            mem[j] = _mm512_fmadd_ps(sn, kn, mem[j]);
+                        }
+                    }
+                    for (int j = 0; j < SG; j++) {
+                        _mm256_storeu_si256((__m256i*)(out + (size_t)l * Hv * DV + (size_t)hv * DV + (size_t)(vs0 + j) * 16),
+                                            mcv_q80_cpu_func::f32_bf16_rne_512(o[j]));
+                    }
+                    std::swap(qf, qf2);
+                    std::swap(kf, kf2);
                 }
             }
         }

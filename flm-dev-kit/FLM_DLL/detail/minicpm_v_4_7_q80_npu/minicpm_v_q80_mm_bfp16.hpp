@@ -426,30 +426,54 @@ struct minicpm_v_q80_mm_bfp16 {
 
     /// rows [r0, r0 + n) of src (bf16, row pitch ld) into slot s, rows up to the next 256 boundary zero. r0 % 256 == 0.
     void pack_x(xslot_t s, const bf16* src, int ld, int r0, int n, uint32_t K) {
-        assert(r0 % 256 == 0);
-        const uint32_t KC = K / 128;
-        const int end = (int)rounds_of(r0 + n) * 256;
-        _grow_x(s, end, K, r0);
-        uint8_t* dst = xb[s].data();
+        uint8_t* dst = x_open(s, r0, n, K);
+        const int end = x_end(r0, n);
         const int blocks = (end - r0) / 16;
         #pragma omp parallel for num_threads(mcv_q80_host_team_threads()) schedule(static)
         for (int b = 0; b < blocks; b++) {
             const int rb0 = r0 + 16 * b;
             for (int i = 0; i < 16; i++) {
                 const int r = rb0 + i;
-                if (r < r0 + n) {
-                    const uint16_t* row = reinterpret_cast<const uint16_t*>(src) + (size_t)r * ld;
-                    for (uint32_t k8 = 0; k8 < K / 8; k8 += 2)
-                        mcv_q80_mm::encode2(dst + mcv_q80_mm::x_block_offset(r, k8, KC), dst + mcv_q80_mm::x_block_offset(r, k8 + 1, KC), row + 8 * k8);
-                } else {
-                    for (uint32_t k8 = 0; k8 < K / 8; k8++) std::memset(dst + mcv_q80_mm::x_block_offset(r, k8, KC), 0, 9);
-                }
+                if (r < r0 + n) x_row(dst, r, K, src + (size_t)r * ld);
+                else x_zero(dst, r, K);
             }
         }
+        x_close(s, r0, n, K);
+    }
+
+    /// The pieces of pack_x for a host pass that makes its rows itself: x_open, then x_row for every row of [r0, r0 + n)
+    /// and x_zero for every row of [r0 + n, x_end), then x_close. Same bytes as pack_x of the same rows.
+    static int x_end(int r0, int n) { return (int)rounds_of(r0 + n) * 256; }
+    uint8_t* x_open(xslot_t s, int r0, int n, uint32_t K) {
+        assert(r0 % 256 == 0);
+        _grow_x(s, x_end(r0, n), K, r0);
+        return xb[s].data();
+    }
+    static void x_row(uint8_t* dst, int r, uint32_t K, const bf16* src) {
+        const uint32_t KC = K / 128;
+        const uint16_t* row = reinterpret_cast<const uint16_t*>(src);
+        for (uint32_t k8 = 0; k8 < K / 8; k8 += 2)
+            mcv_q80_mm::encode2(dst + mcv_q80_mm::x_block_offset(r, k8, KC), dst + mcv_q80_mm::x_block_offset(r, k8 + 1, KC), row + 8 * k8);
+    }
+    static void x_zero(uint8_t* dst, int r, uint32_t K) {
+        const uint32_t KC = K / 128;
+        for (uint32_t k8 = 0; k8 < K / 8; k8++) std::memset(dst + mcv_q80_mm::x_block_offset(r, k8, KC), 0, 9);
+    }
+    void x_close(xslot_t s, int r0, int n, uint32_t K) {
+        const int end = x_end(r0, n);
         const size_t row_bytes = mcv_q80_mm::x_bytes(16, K) / 16;
         const auto t_sync = mcv_q80_prof::fine() ? mcv_q80_prof::clock::now() : mcv_q80_prof::clock::time_point{};
         mcv_q80_npu::sync_to_device_range(xb[s], (size_t)r0 * row_bytes, (size_t)(end - r0) * row_bytes);
         if (mcv_q80_prof::fine()) mcv_q80_prof::pf_add("sub:xsync", mcv_q80_prof::ms_between(t_sync, mcv_q80_prof::clock::now()));
+    }
+
+    /// A pass that packed rows [0, L) of slot s for a later stage marks them here; that stage's take_packed() then skips its own pack_x
+    int x_packed[XSLOT_COUNT] = {-1, -1, -1, -1};
+    void mark_packed(xslot_t s, int L) { x_packed[s] = L; }
+    bool take_packed(xslot_t s, int L) {
+        const bool hit = x_packed[s] == L;
+        x_packed[s] = -1;
+        return hit;
     }
 
     /// FLM_MCV_PF_DEVTIME=1 (with FLM_MINICPM_V_PROFILE=2, diagnostic only): start() waits for its runs at once and adds

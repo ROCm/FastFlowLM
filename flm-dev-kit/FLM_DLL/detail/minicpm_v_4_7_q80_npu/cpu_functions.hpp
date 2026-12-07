@@ -78,44 +78,57 @@ namespace mcv_q80_cpu_func {
         _residual_add(dest.data(), src.data(), residual.data(), length);
     }
 
+    /// _residual_add of one row, no thread team (n % 16 == 0)
+    static inline void _residual_add_row(bf16* dest, const bf16* src, const bf16* res, int n) {
+        for (int i = 0; i < n; i += 16) {
+            __m256i bf16_src = _mm256_loadu_si256((const __m256i*)(src + i));
+            __m256i bf16_res = _mm256_loadu_si256((const __m256i*)(res + i));
+            __m512 result    = _mm512_add_ps(bf16o_fp32_512(bf16_src), bf16o_fp32_512(bf16_res));
+            _mm256_storeu_si256((__m256i*)(dest + i), f32_bf16_rne_512(result));
+        }
+    }
+
+    /// one row of _rms_norm: y = w * x / rms(x)
+    static inline void _rms_norm_row(bf16* y_row, const bf16* x_row, const bf16* w_ptr, int D) {
+        const int simd_width = 16;
+
+        // Step 1: sum of squares over D elements
+        __m512 sum_xx_vec = _mm512_setzero_ps();
+        int i = 0;
+        for (; i + simd_width <= D; i += simd_width) {
+            __m256i bf16_vals = _mm256_loadu_si256((const __m256i*)(x_row + i));
+            __m512 fp32_vals  = bf16o_fp32_512(bf16_vals);
+            sum_xx_vec = _mm512_fmadd_ps(fp32_vals, fp32_vals, sum_xx_vec);
+        }
+        f32 sum_xx = _mm512_reduce_add_ps(sum_xx_vec);
+        for (; i < D; i++) { f32 v = static_cast<f32>(x_row[i]); sum_xx += v * v; }
+
+        f32 inv_rms_x = 1.0f / sqrtf(sum_xx / (f32)D + 1e-6f);
+
+        // Step 2: y[d] = w[d] * x[d] * inv_rms_x
+        __m512 inv_rms_vec = _mm512_set1_ps(inv_rms_x);
+        i = 0;
+        for (; i + simd_width <= D; i += simd_width) {
+            __m256i bf16_x = _mm256_loadu_si256((const __m256i*)(x_row + i));
+            __m256i bf16_w = _mm256_loadu_si256((const __m256i*)(w_ptr + i));
+            __m512 fp32_x  = bf16o_fp32_512(bf16_x);
+            __m512 fp32_w  = bf16o_fp32_512(bf16_w);
+            __m512 y_vec   = _mm512_mul_ps(_mm512_mul_ps(fp32_w, fp32_x), inv_rms_vec);
+            _mm256_storeu_si256((__m256i*)(y_row + i), f32_bf16_rne_512(y_vec));
+        }
+        for (; i < D; i++) {
+            y_row[i] = static_cast<bf16>(static_cast<f32>(w_ptr[i]) * static_cast<f32>(x_row[i]) * inv_rms_x);
+        }
+    }
+
     void _rms_norm(bf16* y, bf16*  x, const bf16*w_ptr, int D, int L, int L_offset_dest, int L_offset_input){
 
         const bf16* x_base = x         + (size_t)L_offset_input * D;
         bf16*       y_base = y         + (size_t)L_offset_dest  * D;
-        const int simd_width = 16;
 
         #pragma omp parallel for num_threads(mcv_q80_host_team_threads()) schedule(static)
         for (int l = 0; l < L; l++) {
-            const bf16* x_row = x_base + (size_t)l * D;
-            bf16*       y_row = y_base + (size_t)l * D;
-
-            // Step 1: sum of squares over D elements
-            __m512 sum_xx_vec = _mm512_setzero_ps();
-            int i = 0;
-            for (; i + simd_width <= D; i += simd_width) {
-                __m256i bf16_vals = _mm256_loadu_si256((const __m256i*)(x_row + i));
-                __m512 fp32_vals  = bf16o_fp32_512(bf16_vals);
-                sum_xx_vec = _mm512_fmadd_ps(fp32_vals, fp32_vals, sum_xx_vec);
-            }
-            f32 sum_xx = _mm512_reduce_add_ps(sum_xx_vec);
-            for (; i < D; i++) { f32 v = static_cast<f32>(x_row[i]); sum_xx += v * v; }
-
-            f32 inv_rms_x = 1.0f / sqrtf(sum_xx / (f32)D + 1e-6f);
-
-            // Step 2: y[d] = w[d] * x[d] * inv_rms_x
-            __m512 inv_rms_vec = _mm512_set1_ps(inv_rms_x);
-            i = 0;
-            for (; i + simd_width <= D; i += simd_width) {
-                __m256i bf16_x = _mm256_loadu_si256((const __m256i*)(x_row + i));
-                __m256i bf16_w = _mm256_loadu_si256((const __m256i*)(w_ptr + i));
-                __m512 fp32_x  = bf16o_fp32_512(bf16_x);
-                __m512 fp32_w  = bf16o_fp32_512(bf16_w);
-                __m512 y_vec   = _mm512_mul_ps(_mm512_mul_ps(fp32_w, fp32_x), inv_rms_vec);
-                _mm256_storeu_si256((__m256i*)(y_row + i), f32_bf16_rne_512(y_vec));
-            }
-            for (; i < D; i++) {
-                y_row[i] = static_cast<bf16>(static_cast<f32>(w_ptr[i]) * static_cast<f32>(x_row[i]) * inv_rms_x);
-            }
+            _rms_norm_row(y_base + (size_t)l * D, x_base + (size_t)l * D, w_ptr, D);
         }
     }
     void _rms_norm(buffer<bf16>& y, buffer<bf16>& x, const bf16*w_ptr, int D, int L, int L_offset_dest, int L_offset_input){
@@ -374,47 +387,49 @@ namespace mcv_q80_cpu_func {
         }
     }
 
-    // Fused SwiGLU where up and gate are interleaved along an inner axis.
-    // up_gate layout: (L, intermediate_size / slice_size, 2, slice_size), the
-    // "2" axis is 0 = up, 1 = gate. dst layout: (L, intermediate_size).
-    // dst = up * silu(gate) = up * gate * sigmoid(gate).
-    void _exp_glu(bf16* dst, bf16* up_gate, int L, int intermediate_size, int slice_size, int nthreads = mcv_q80_host_team_threads()) {
+    /// one row of _exp_glu
+    static inline void _exp_glu_row(bf16* dst_row, const bf16* ug_row, int intermediate_size, int slice_size) {
         const int simd_width = 16;
         const int num_slices = intermediate_size / slice_size;
         const int slice_stride = 2 * slice_size; // one (up, gate) pair per slice
 
         const __m512 v_one = _mm512_set1_ps(1.0f);
 
+        for (int s = 0; s < num_slices; s++) {
+            const bf16* up_slice   = ug_row + (size_t)s * slice_stride;
+            const bf16* gate_slice = up_slice + slice_size;
+            bf16*       out_slice  = dst_row + (size_t)s * slice_size;
+
+            int i = 0;
+            for (; i + simd_width <= slice_size; i += simd_width) {
+                __m512 up_v   = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(up_slice   + i)));
+                __m512 gate_v = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(gate_slice + i)));
+
+                // silu(gate) = gate / (1 + exp(-gate))
+                __m512 neg_gate = _mm512_sub_ps(_mm512_setzero_ps(), gate_v);
+                __m512 denom    = _mm512_add_ps(v_one, _mm512_exp_ps_corrected(neg_gate));
+                __m512 silu     = _mm512_div_ps(gate_v, denom);
+
+                __m512 result = _mm512_mul_ps(up_v, silu);
+                _mm256_storeu_si256((__m256i*)(out_slice + i), f32_bf16_rne_512(result));
+            }
+            for (; i < slice_size; i++) {
+                float up_val   = static_cast<float>(up_slice[i]);
+                float gate_val = static_cast<float>(gate_slice[i]);
+                float silu     = gate_val / (1.0f + expf(-gate_val));
+                out_slice[i]   = static_cast<bf16>(up_val * silu);
+            }
+        }
+    }
+
+    // Fused SwiGLU where up and gate are interleaved along an inner axis.
+    // up_gate layout: (L, intermediate_size / slice_size, 2, slice_size), the
+    // "2" axis is 0 = up, 1 = gate. dst layout: (L, intermediate_size).
+    // dst = up * silu(gate) = up * gate * sigmoid(gate).
+    void _exp_glu(bf16* dst, bf16* up_gate, int L, int intermediate_size, int slice_size, int nthreads = mcv_q80_host_team_threads()) {
         #pragma omp parallel for num_threads(nthreads) schedule(static)
         for (int l = 0; l < L; l++) {
-            const bf16* ug_row = up_gate + (size_t)l * intermediate_size * 2;
-            bf16*       dst_row = dst    + (size_t)l * intermediate_size;
-
-            for (int s = 0; s < num_slices; s++) {
-                const bf16* up_slice   = ug_row + (size_t)s * slice_stride;
-                const bf16* gate_slice = up_slice + slice_size;
-                bf16*       out_slice  = dst_row + (size_t)s * slice_size;
-
-                int i = 0;
-                for (; i + simd_width <= slice_size; i += simd_width) {
-                    __m512 up_v   = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(up_slice   + i)));
-                    __m512 gate_v = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(gate_slice + i)));
-
-                    // silu(gate) = gate / (1 + exp(-gate))
-                    __m512 neg_gate = _mm512_sub_ps(_mm512_setzero_ps(), gate_v);
-                    __m512 denom    = _mm512_add_ps(v_one, _mm512_exp_ps_corrected(neg_gate));
-                    __m512 silu     = _mm512_div_ps(gate_v, denom);
-
-                    __m512 result = _mm512_mul_ps(up_v, silu);
-                    _mm256_storeu_si256((__m256i*)(out_slice + i), f32_bf16_rne_512(result));
-                }
-                for (; i < slice_size; i++) {
-                    float up_val   = static_cast<float>(up_slice[i]);
-                    float gate_val = static_cast<float>(gate_slice[i]);
-                    float silu     = gate_val / (1.0f + expf(-gate_val));
-                    out_slice[i]   = static_cast<bf16>(up_val * silu);
-                }
-            }
+            _exp_glu_row(dst + (size_t)l * intermediate_size, up_gate + (size_t)l * intermediate_size * 2, intermediate_size, slice_size);
         }
     }
 

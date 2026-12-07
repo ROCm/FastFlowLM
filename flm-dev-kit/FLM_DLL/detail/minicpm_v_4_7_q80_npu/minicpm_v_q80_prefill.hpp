@@ -131,6 +131,77 @@ struct minicpm_v_q80_common_buffers{
 #define LINEAR_PIPELINE 0
 #endif
 
+/// FLM_MINICPM_V_PREFILL_V2 >= 7: the host passes that feed a projection make its packed X rows themselves, row by row,
+/// while the row is in cache (no separate pack pass, no write-back that only the pack would read). Same bytes as the
+/// separate passes: each row goes through the same row functions, and the pack is integer only.
+namespace minicpm_v_q80_fused {
+using mmb = minicpm_v_q80_mm_bfp16;
+
+/// on in the stock build at level 7; off under the NaN trace, whose dumps read the buffers the fused passes skip
+inline bool on() {
+#if LINEAR_PIPELINE
+    return minicpm_v_q80_cpu::pf_v2() >= 7 && !mcv_q80_nan::level();
+#else
+    return false;
+#endif
+}
+
+/// rows [r0, r0 + n) of slot s with K columns, row(r, tmp) returns the bf16 row to pack (tmp: K bf16 of this thread).
+/// The real rows are dealt in small dynamic chunks over the whole team, the zero padding rows after them.
+template <typename RowFn>
+inline void pack_rows(mmb& mm, mmb::xslot_t s, int r0, int n, uint32_t K, RowFn row) {
+    uint8_t* dst = mm.x_open(s, r0, n, K);
+    const int end = mmb::x_end(r0, n);
+    #pragma omp parallel num_threads(minicpm_v_q80_cpu::prefill_threads())
+    {
+        std::vector<bf16> tmp(K);
+        #pragma omp for schedule(dynamic, 8) nowait
+        for (int r = r0; r < r0 + n; r++) mmb::x_row(dst, r, K, row(r, tmp.data()));
+        #pragma omp for schedule(static)
+        for (int r = r0 + n; r < end; r++) mmb::x_zero(dst, r, K);
+    }
+    mm.x_close(s, r0, n, K);
+}
+
+/// stage G: silu(z) (kept in tmp, z is not written), the gated norm of each head in place in mix, then X_MIX
+inline void gnorm_pack(mmb& mm, bf16* mix, const bf16* z, const bf16* w, int r0, int n, int DV, int Hv) {
+    const int DH = DV / Hv;
+    pack_rows(mm, mmb::X_MIX, r0, n, DV, [&](int r, bf16* g) {
+        bf16* row = mix + (size_t)r * DV;
+        minicpm_v_q80_cpu::silu_row(g, z + (size_t)r * DV, DV);
+        for (int h = 0; h < Hv; h++) mcv_q80_cpu_func::_gated_norm(row + h * DH, g + h * DH, w, DH, 1);
+        return (const bf16*)row;
+    });
+}
+
+/// stage U: the GLU of each row into tmp, then X_HID (hid is not written)
+inline void glu_pack(mmb& mm, const bf16* upgate, int r0, int n, int IS) {
+    pack_rows(mm, mmb::X_HID, r0, n, IS, [&](int r, bf16* h) {
+        mcv_q80_cpu_func::_exp_glu_row(h, upgate + (size_t)r * IS * 2, IS, 512);
+        return (const bf16*)h;
+    });
+}
+
+/// stage P: res += y, the RMS norm of res into tmp, then X_MLP (x is not written)
+inline void res_norm_pack(mmb& mm, bf16* res, const bf16* y, const bf16* w, int r0, int n, int D) {
+    pack_rows(mm, mmb::X_MLP, r0, n, D, [&](int r, bf16* t) {
+        bf16* rr = res + (size_t)r * D;
+        mcv_q80_cpu_func::_residual_add_row(rr, y + (size_t)r * D, rr, D);
+        mcv_q80_cpu_func::_rms_norm_row(t, rr, w, D);
+        return (const bf16*)t;
+    });
+}
+
+/// stage R: the RMS norm of res into x (alpha/beta read it), then X_IN
+inline void norm_pack(mmb& mm, bf16* x, const bf16* res, const bf16* w, int r0, int n, int D) {
+    pack_rows(mm, mmb::X_IN, r0, n, D, [&](int r, bf16*) {
+        bf16* xr = x + (size_t)r * D;
+        mcv_q80_cpu_func::_rms_norm_row(xr, res + (size_t)r * D, w, D);
+        return (const bf16*)xr;
+    });
+}
+}  // namespace minicpm_v_q80_fused
+
 struct minicpm_v_q80_linear_block_prefill_context{
     int L_padded_old = -1;
     int seq_padded_old = -1;   //!< L_padded the conv sequence was generated for
@@ -321,12 +392,19 @@ struct minicpm_v_q80_linear_block_prefill_context{
 #endif
     }
 
-    void _gdn_host(int L, buffer<bf16>& cache) {
+    /// @param conv_w non-null (level 7): qkv still holds the raw rows and the conv runs inside the delta rule
+    void _gdn_host(int L, buffer<bf16>& cache, const bf16* conv_w = nullptr) {
         PREFILL_PROF_INIT();
         float* S = reinterpret_cast<float*>(cache.data() + desc->get_s_offset());
         float* alpha_ptr = alpha_beta.data();
         float* beta_ptr  = alpha_ptr + alpha_beta.size() / 2;
-        minicpm_v_q80_cpu::gated_delta_net(
+        if (conv_w != nullptr) {
+            minicpm_v_q80_cpu::conv_gated_delta_net(
+                common_bufs->after_mix.data(), S, qkv.data(), conv_w, desc->conv_kernel_size, desc->Linear_DQKV,
+                0, desc->Linear_DQ, desc->Linear_DQ + desc->Linear_DK, alpha_ptr, beta_ptr, L,
+                desc->linear_num_qk_heads, desc->linear_num_v_heads, desc->linear_qk_head_dim, desc->linear_v_head_dim);
+        }
+        else minicpm_v_q80_cpu::gated_delta_net(
             common_bufs->after_mix.data(), S, conv_qkv.data(), desc->Linear_DQKV,
             0, desc->Linear_DQ, desc->Linear_DQ + desc->Linear_DK,
             alpha_ptr, beta_ptr, L,
@@ -344,7 +422,9 @@ struct minicpm_v_q80_linear_block_prefill_context{
 #if MINICPM_V_MM_ON_NPU
         (void)proj_weights;
         PREFILL_PROF_INIT();
-        mm->pack_x(minicpm_v_q80_mm_bfp16::X_MIX, common_bufs->after_mix.data(), desc->Linear_DV, 0, L, desc->Linear_DV);
+        if (!mm->take_packed(minicpm_v_q80_mm_bfp16::X_MIX, L)) {
+            mm->pack_x(minicpm_v_q80_mm_bfp16::X_MIX, common_bufs->after_mix.data(), desc->Linear_DV, 0, L, desc->Linear_DV);
+        }
         PREFILL_PROF_TICK("lin:pack_o");
         mm->run(minicpm_v_q80_mm_bfp16::LIN_O, *mmw, common_bufs->x, 0, desc->D, 0, L, "linear_o");
         PREFILL_PROF_TICK("lin:run_o");
@@ -558,7 +638,9 @@ struct minicpm_v_q80_linear_block_prefill_context{
         // The three host-only inputs are independent of the array's work: alpha/beta need only x,
         // so they run while the qkv projection does, and the z projection (consumed by the gated
         // norm at the very end) runs while the host does the conv and the delta rule.
-        mm->pack_x(minicpm_v_q80_mm_bfp16::X_IN, common_bufs->x.data(), desc->D, 0, L, desc->D);
+        if (!mm->take_packed(minicpm_v_q80_mm_bfp16::X_IN, L)) {
+            mm->pack_x(minicpm_v_q80_mm_bfp16::X_IN, common_bufs->x.data(), desc->D, 0, L, desc->D);
+        }
         PREFILL_PROF_TICK("lin:pack_x");
         auto qkv_run = mm->start(minicpm_v_q80_mm_bfp16::LIN_QKV, *mmw, qkv, (size_t)pad * DQKV, DQKV, 0, L);
         PREFILL_PROF_TICK("lin:start_qkv");
@@ -594,7 +676,8 @@ struct minicpm_v_q80_linear_block_prefill_context{
 #endif
         PREFILL_PROF_TICK("lin:carry");
 
-        if (!_conv_npu(L, ssm_weights)) {
+        const bool fused = minicpm_v_q80_cpu::fused_conv_gdn();
+        if (!fused && !_conv_npu(L, ssm_weights)) {
             _conv_host(L, ssm_weights);
         }
 #ifdef ENABLE_DEBUG
@@ -620,7 +703,10 @@ struct minicpm_v_q80_linear_block_prefill_context{
 #endif
 #endif
 
-        if (!_gdn_npu(L, cache)) {
+        if (fused) {
+            _gdn_host(L, cache, ssm_weights.data() + weights().ssm_conv1d.offset / sizeof(bf16));
+        }
+        else if (!_gdn_npu(L, cache)) {
             _gdn_host(L, cache);
         }
 #ifdef ENABLE_DEBUG
@@ -632,10 +718,12 @@ struct minicpm_v_q80_linear_block_prefill_context{
         PREFILL_PROF_TICK("lin:W_z");
         minicpm_v_q80_cpu::scratch_pull_rows(common_bufs->gate, 0, L, desc->Linear_DV);
         PREFILL_PROF_TICK("lin:pull_z");
-        minicpm_v_q80_cpu::silu_inplace(common_bufs->gate.data(), (size_t)L * desc->Linear_DV);
-        PREFILL_PROF_TICK("lin:silu_z");
-        minicpm_v_q80_cpu::scratch_push_rows(common_bufs->gate, 0, L, desc->Linear_DV);
-        PREFILL_PROF_TICK("lin:push_z");
+        if (!minicpm_v_q80_fused::on()) {
+            minicpm_v_q80_cpu::silu_inplace(common_bufs->gate.data(), (size_t)L * desc->Linear_DV);
+            PREFILL_PROF_TICK("lin:silu_z");
+            minicpm_v_q80_cpu::scratch_push_rows(common_bufs->gate, 0, L, desc->Linear_DV);
+            PREFILL_PROF_TICK("lin:push_z");
+        }
 #endif
         MINICPM_V_DUMP("linear_core", common_bufs->after_mix.data(), L, desc->Linear_DV);
         MINICPM_V_DUMP3("linear_state", reinterpret_cast<const float*>(cache.data() + desc->get_s_offset()),
@@ -644,18 +732,29 @@ struct minicpm_v_q80_linear_block_prefill_context{
 
         bf16* gate_rms_norm_weight_ptr = ssm_weights.data() + desc->get_linear_ssm_norm_offset() / sizeof(bf16);
 
-        // host-only stage with nothing running beside it: the full team (the division per element is the cost)
-        #pragma omp parallel for num_threads(minicpm_v_q80_cpu::prefill_threads()) schedule(static)
-        for(int ll = 0; ll< L; ll++){
-            for(int head_idx = 0; head_idx < (int)desc->linear_num_v_heads; head_idx++){
-                uint32_t offset = (ll*desc->Linear_DV) + head_idx * (desc->Linear_DV/desc->linear_num_v_heads);
+        bool fused_g = false;
+#if LINEAR_PIPELINE
+        if (minicpm_v_q80_fused::on()) {
+            minicpm_v_q80_fused::gnorm_pack(*mm, common_bufs->after_mix.data(), common_bufs->gate.data(), gate_rms_norm_weight_ptr, 0, L,
+                                            desc->Linear_DV, desc->linear_num_v_heads);
+            mm->mark_packed(minicpm_v_q80_mm_bfp16::X_MIX, L);
+            fused_g = true;
+        }
+#endif
+        if (!fused_g) {
+            // host-only stage with nothing running beside it: the full team (the division per element is the cost)
+            #pragma omp parallel for num_threads(minicpm_v_q80_cpu::prefill_threads()) schedule(static)
+            for(int ll = 0; ll< L; ll++){
+                for(int head_idx = 0; head_idx < (int)desc->linear_num_v_heads; head_idx++){
+                    uint32_t offset = (ll*desc->Linear_DV) + head_idx * (desc->Linear_DV/desc->linear_num_v_heads);
 
-                mcv_q80_cpu_func::_gated_norm(
-                    common_bufs->after_mix.data() + offset,
-                    common_bufs->gate.data() + offset,
-                    gate_rms_norm_weight_ptr,
-                    desc->linear_v_head_dim, 1
-                );
+                    mcv_q80_cpu_func::_gated_norm(
+                        common_bufs->after_mix.data() + offset,
+                        common_bufs->gate.data() + offset,
+                        gate_rms_norm_weight_ptr,
+                        desc->linear_v_head_dim, 1
+                    );
+                }
             }
         }
         MINICPM_V_DUMP("linear_norm", common_bufs->after_mix.data(), L, desc->Linear_DV);
@@ -915,7 +1014,9 @@ struct minicpm_v_q80_attn_block_prefill_context{
 #if MINICPM_V_MM_ON_NPU
         using mmb = minicpm_v_q80_mm_bfp16;
         PREFILL_PROF_INIT();
-        mm->pack_x(mmb::X_IN, common_bufs->x.data(), desc->D, 0, L, desc->D);
+        if (!mm->take_packed(mmb::X_IN, L)) {
+            mm->pack_x(mmb::X_IN, common_bufs->x.data(), desc->D, 0, L, desc->D);
+        }
         PREFILL_PROF_TICK("att:pack_x");
         mm->run(mmb::ATT_Q, *mmw, q, 0, desc->DQ, 0, L, "attn_q");
         PREFILL_PROF_TICK("att:run_q");
@@ -1583,7 +1684,9 @@ struct minicpm_v_q80_mlp_prefill_context{
         (void)proj_weights;
         const int IS = desc->intermediate_size;
         PREFILL_PROF_INIT();
-        mm->pack_x(minicpm_v_q80_mm_bfp16::X_MLP, common_bufs->x.data(), desc->D, 0, L, desc->D);
+        if (!mm->take_packed(minicpm_v_q80_mm_bfp16::X_MLP, L)) {
+            mm->pack_x(minicpm_v_q80_mm_bfp16::X_MLP, common_bufs->x.data(), desc->D, 0, L, desc->D);
+        }
         PREFILL_PROF_TICK("mlp:pack_up");
         mm->run(minicpm_v_q80_mm_bfp16::UPGATE, *mmw, upgate, 0, 2 * IS, 0, L, "upgate");
         PREFILL_PROF_TICK("mlp:run_up");
@@ -1592,7 +1695,13 @@ struct minicpm_v_q80_mlp_prefill_context{
 
         // the up/gate weights are packed in 512-row slabs [up | gate | up | ...]; the array reads hid packed as bfp16 (no push)
         // nothing overlaps this stage, so it gets the host kernels' full team
-        mcv_q80_cpu_func::_exp_glu(hid.data(), upgate.data(), L, IS, 512, minicpm_v_q80_cpu::prefill_threads());
+        if (minicpm_v_q80_fused::on()) {
+            minicpm_v_q80_fused::glu_pack(*mm, upgate.data(), 0, L, IS);
+            mm->mark_packed(minicpm_v_q80_mm_bfp16::X_HID, L);
+        }
+        else {
+            mcv_q80_cpu_func::_exp_glu(hid.data(), upgate.data(), L, IS, 512, minicpm_v_q80_cpu::prefill_threads());
+        }
         PREFILL_PROF_TICK("mlp:glu");
         return true;
 #else
@@ -1617,7 +1726,9 @@ struct minicpm_v_q80_mlp_prefill_context{
 #if MINICPM_V_MM_ON_NPU
         (void)proj_weights;
         PREFILL_PROF_INIT();
-        mm->pack_x(minicpm_v_q80_mm_bfp16::X_HID, hid.data(), desc->intermediate_size, 0, L, desc->intermediate_size);
+        if (!mm->take_packed(minicpm_v_q80_mm_bfp16::X_HID, L)) {
+            mm->pack_x(minicpm_v_q80_mm_bfp16::X_HID, hid.data(), desc->intermediate_size, 0, L, desc->intermediate_size);
+        }
         PREFILL_PROF_TICK("mlp:pack_dn");
         mm->run(minicpm_v_q80_mm_bfp16::DOWN, *mmw, common_bufs->x, 0, desc->D, 0, L, "down");
         PREFILL_PROF_TICK("mlp:run_dn");
@@ -2046,9 +2157,14 @@ struct minicpm_v_q80_prefill_context{
             const int r0 = gr.r0, n = gr.n;
             switch (st) {
             case 'R':
-                mcv_q80_cpu_func::_rms_norm(x, res, rms_w.data(), D, n, r0, r0);
+                if (minicpm_v_q80_fused::on()) {
+                    minicpm_v_q80_fused::norm_pack(mm, x, res, rms_w.data(), r0, n, D);
+                }
+                else {
+                    mcv_q80_cpu_func::_rms_norm(x, res, rms_w.data(), D, n, r0, r0);
+                    mm.pack_x(mmb::X_IN, x, D, r0, n, D);
+                }
                 minicpm_v_q80_cpu::scratch_push_rows(common_bufs.x, r0, n, D);   // the array writes x later: no dirty host lines may stay
-                mm.pack_x(mmb::X_IN, x, D, r0, n, D);
                 submit(rq[g], mmb::LIN_QKV, g, lb.qkv, (size_t)pad * DQKV, DQKV);
                 submit(rz[g], mmb::LIN_Z, g, common_bufs.gate, 0, DV);
                 break;
@@ -2066,14 +2182,22 @@ struct minicpm_v_q80_prefill_context{
                 const int per = (n + pipe_csub - 1) / pipe_csub;
                 const int p0 = r0 + cdone[g], pn = std::min(per, n - cdone[g]);
                 cdone[g] += pn;
-                minicpm_v_q80_cpu::conv1d_silu_l2norm(lb.conv_qkv.data() + (size_t)p0 * DQKV, lb.qkv.data() + (size_t)p0 * DQKV, conv_w, pn, DQKV,
-                                                  desc->conv_kernel_size, (desc->Linear_DQ + desc->Linear_DK) / desc->linear_qk_head_dim,
-                                                  desc->linear_qk_head_dim);
-                minicpm_v_q80_cpu::gated_delta_net(
-                    common_bufs.after_mix.data() + (size_t)p0 * DV, S, lb.conv_qkv.data() + (size_t)p0 * DQKV, DQKV,
-                    0, desc->Linear_DQ, desc->Linear_DQ + desc->Linear_DK,
-                    alpha_ptr + (size_t)p0 * Hv, beta_ptr + (size_t)p0 * Hv, pn,
-                    desc->linear_num_qk_heads, desc->linear_num_v_heads, desc->linear_qk_head_dim, desc->linear_v_head_dim);
+                if (minicpm_v_q80_cpu::fused_conv_gdn()) {
+                    minicpm_v_q80_cpu::conv_gated_delta_net(
+                        common_bufs.after_mix.data() + (size_t)p0 * DV, S, lb.qkv.data() + (size_t)p0 * DQKV, conv_w, desc->conv_kernel_size,
+                        DQKV, 0, desc->Linear_DQ, desc->Linear_DQ + desc->Linear_DK, alpha_ptr + (size_t)p0 * Hv, beta_ptr + (size_t)p0 * Hv,
+                        pn, desc->linear_num_qk_heads, desc->linear_num_v_heads, desc->linear_qk_head_dim, desc->linear_v_head_dim);
+                }
+                else {
+                    minicpm_v_q80_cpu::conv1d_silu_l2norm(lb.conv_qkv.data() + (size_t)p0 * DQKV, lb.qkv.data() + (size_t)p0 * DQKV, conv_w, pn, DQKV,
+                                                      desc->conv_kernel_size, (desc->Linear_DQ + desc->Linear_DK) / desc->linear_qk_head_dim,
+                                                      desc->linear_qk_head_dim);
+                    minicpm_v_q80_cpu::gated_delta_net(
+                        common_bufs.after_mix.data() + (size_t)p0 * DV, S, lb.conv_qkv.data() + (size_t)p0 * DQKV, DQKV,
+                        0, desc->Linear_DQ, desc->Linear_DQ + desc->Linear_DK,
+                        alpha_ptr + (size_t)p0 * Hv, beta_ptr + (size_t)p0 * Hv, pn,
+                        desc->linear_num_qk_heads, desc->linear_num_v_heads, desc->linear_qk_head_dim, desc->linear_v_head_dim);
+                }
                 if (cdone[g] == n && g == G - 1) {   // the conv state leaves with the last rows; the state goes back to the device for decode
                     memcpy(cache.data(), lb.qkv.data() + (size_t)L * DQKV, (size_t)pad * DQKV * sizeof(bf16));
                     cache.sync_to_device();
@@ -2084,6 +2208,13 @@ struct minicpm_v_q80_prefill_context{
                 assert(cdone[g] == n);
                 finish(rz[g], "z");
                 minicpm_v_q80_cpu::scratch_pull_rows(common_bufs.gate, r0, n, DV);
+                if (minicpm_v_q80_fused::on()) {
+                    PREFILL_PROF_TICK("pipe:WG");
+                    minicpm_v_q80_fused::gnorm_pack(mm, common_bufs.after_mix.data(), common_bufs.gate.data(), gate_norm_w, r0, n, DV, Hv);
+                    minicpm_v_q80_cpu::scratch_push_rows(common_bufs.after_mix, r0, n, DV);
+                    submit(ro[g], mmb::LIN_O, g, common_bufs.x, 0, D);
+                    break;
+                }
                 minicpm_v_q80_cpu::silu_inplace(common_bufs.gate.data() + (size_t)r0 * DV, (size_t)n * DV);
                 minicpm_v_q80_cpu::scratch_push_rows(common_bufs.gate, r0, n, DV);
                 PREFILL_PROF_TICK("pipe:WG");
@@ -2102,18 +2233,28 @@ struct minicpm_v_q80_prefill_context{
                 finish(ro[g], "o");
                 minicpm_v_q80_cpu::scratch_pull_rows(common_bufs.x, r0, n, D);
                 PREFILL_PROF_TICK("pipe:WP");
-                mcv_q80_cpu_func::_residual_add(res + (size_t)r0 * D, x + (size_t)r0 * D, res + (size_t)r0 * D, (size_t)n * D);
-                mcv_q80_cpu_func::_rms_norm(x, res, rms_w.data() + D, D, n, r0, r0);
-                minicpm_v_q80_cpu::scratch_push_rows(common_bufs.x, r0, n, D);
-                mm.pack_x(mmb::X_MLP, x, D, r0, n, D);
+                if (minicpm_v_q80_fused::on()) {
+                    minicpm_v_q80_fused::res_norm_pack(mm, res, x, rms_w.data() + D, r0, n, D);
+                }
+                else {
+                    mcv_q80_cpu_func::_residual_add(res + (size_t)r0 * D, x + (size_t)r0 * D, res + (size_t)r0 * D, (size_t)n * D);
+                    mcv_q80_cpu_func::_rms_norm(x, res, rms_w.data() + D, D, n, r0, r0);
+                    minicpm_v_q80_cpu::scratch_push_rows(common_bufs.x, r0, n, D);
+                    mm.pack_x(mmb::X_MLP, x, D, r0, n, D);
+                }
                 submit(rup[g], mmb::UPGATE, g, ml.upgate, 0, 2 * IS);
                 break;
             case 'U':
                 finish(rup[g], "up");
                 minicpm_v_q80_cpu::scratch_pull_rows(ml.upgate, r0, n, (size_t)IS * 2);
                 PREFILL_PROF_TICK("pipe:WU");
-                mcv_q80_cpu_func::_exp_glu(ml.hid.data() + (size_t)r0 * IS, ml.upgate.data() + (size_t)r0 * IS * 2, n, IS, 512, minicpm_v_q80_cpu::prefill_threads());
-                mm.pack_x(mmb::X_HID, ml.hid.data(), IS, r0, n, IS);
+                if (minicpm_v_q80_fused::on()) {
+                    minicpm_v_q80_fused::glu_pack(mm, ml.upgate.data(), r0, n, IS);
+                }
+                else {
+                    mcv_q80_cpu_func::_exp_glu(ml.hid.data() + (size_t)r0 * IS, ml.upgate.data() + (size_t)r0 * IS * 2, n, IS, 512, minicpm_v_q80_cpu::prefill_threads());
+                    mm.pack_x(mmb::X_HID, ml.hid.data(), IS, r0, n, IS);
+                }
                 submit(rdn[g], mmb::DOWN, g, common_bufs.x, 0, D);
                 break;
             case 'F':
@@ -2174,7 +2315,14 @@ struct minicpm_v_q80_prefill_context{
 #endif
         // for all layers , first step is store a residual and do input layer norm
         // this step do the rms norm and store it to x, the residual is kept
-        mcv_q80_cpu_func::_rms_norm(common_bufs.x, residual, rms_weights.data(), desc->D, L, 0, 0);
+        const bool fused = minicpm_v_q80_fused::on();
+        if (fused) {
+            minicpm_v_q80_fused::norm_pack(mm, common_bufs.x.data(), residual.data(), rms_weights.data(), 0, L, desc->D);
+            mm.mark_packed(minicpm_v_q80_mm_bfp16::X_IN, L);
+        }
+        else {
+            mcv_q80_cpu_func::_rms_norm(common_bufs.x, residual, rms_weights.data(), desc->D, L, 0, 0);
+        }
         PREFILL_PROF_TICK("lay:rms1");
         minicpm_v_q80_cpu::scratch_push_rows(common_bufs.x, 0, L, desc->D);
         MINICPM_V_DUMP("input_layernorm", common_bufs.x.data(), L, desc->D);
@@ -2187,18 +2335,27 @@ struct minicpm_v_q80_prefill_context{
             block_output = this->linear_block->forward(L, all_proj_weights, rope_weights, kv_cache, alpha_proj_cpu, beta_proj_cpu);
         }
         PREFILL_PROF_TICK("T:block");
+        if (fused) mm.take_packed(minicpm_v_q80_mm_bfp16::X_IN, L);   // a block path that packed its own X leaves no mark behind
 
-        mcv_q80_cpu_func::_residual_add(residual, block_output, residual, residual.size());
-        PREFILL_PROF_TICK("lay:res1");
+        if (fused && residual.size() == (size_t)L * desc->D) {
+            minicpm_v_q80_fused::res_norm_pack(mm, residual.data(), block_output.data(), rms_weights.data() + desc->D, 0, L, desc->D);
+            mm.mark_packed(minicpm_v_q80_mm_bfp16::X_MLP, L);
+            PREFILL_PROF_TICK("lay:rms2");
+        }
+        else {
+            mcv_q80_cpu_func::_residual_add(residual, block_output, residual, residual.size());
+            PREFILL_PROF_TICK("lay:res1");
 
-        mcv_q80_cpu_func::_rms_norm(common_bufs.x, residual, rms_weights.data() + desc->D, desc->D, L, 0, 0);
-        MINICPM_V_DUMP("post_attention_layernorm", common_bufs.x.data(), L, desc->D);
-        PREFILL_PROF_TICK("lay:rms2");
+            mcv_q80_cpu_func::_rms_norm(common_bufs.x, residual, rms_weights.data() + desc->D, desc->D, L, 0, 0);
+            MINICPM_V_DUMP("post_attention_layernorm", common_bufs.x.data(), L, desc->D);
+            PREFILL_PROF_TICK("lay:rms2");
 
-        minicpm_v_q80_cpu::scratch_push_rows(common_bufs.x, 0, L, desc->D);
-        PREFILL_PROF_TICK("lay:push_x2");
+            minicpm_v_q80_cpu::scratch_push_rows(common_bufs.x, 0, L, desc->D);
+            PREFILL_PROF_TICK("lay:push_x2");
+        }
 
         auto mlp_out = mlp->forward(L, all_proj_weights, rms_weights);
+        if (fused) mm.take_packed(minicpm_v_q80_mm_bfp16::X_MLP, L);
         PREFILL_PROF_TICK("T:mlp");
 
         mcv_q80_cpu_func::_residual_add(residual, mlp_out, residual, residual.size());
