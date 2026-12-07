@@ -43,9 +43,9 @@ const HipEpRuntimeRelease& BuiltInRelease() {
         "0.5.4",
         "amdgpu-0.5.4.zip",
         "https://github.com/ROCm/hip-ep/releases/download/v0.5.4/amdgpu-0.5.4.zip",
-        157559963ULL,
-        368581502ULL,
-        "9d6f78515406803e9ca756e059e56eb783813a79f4e77fbf24b24c0a6b718dd4",
+        155192475ULL,
+        369345326ULL,
+        "eb9096d8fa88a34902544dbc2949791a6e067e10a3b065b532885079d4e1fa7d",
         FileVersion{0, 5, 4, 0},
     };
     return release;
