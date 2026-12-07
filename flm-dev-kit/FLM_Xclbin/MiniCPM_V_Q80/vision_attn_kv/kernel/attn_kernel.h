@@ -170,23 +170,16 @@ void rowmax_blocks(bf16*__restrict pS, bf16* m, int N) {
     }
 }
 
+// c = exp(prev_m - new_m) for the 16 rows of a tile, as one 16-lane vector: per lane the same ops as the old
+// row-by-row version (bf16 sub, clamp to [-87, 88], * log2 e, exp2), which broadcast each row and kept lane 0.
 void calculate_c(float* c, bf16* prev_m_local, bf16* new_m_local) {
-    for (int i = 0; i < 16; i++){
-        // correct = exp(m_left - max)
-        bf16 correct = aie::sub(*(prev_m_local + i), *(new_m_local + i));
-        aie::vector<bf16, 16> correct_vec = aie::broadcast<bf16, 16>(correct);
-        // clamp
-        constexpr bf16 min_clamp = -87.0f;
-        constexpr bf16 max_clamp = 88.0f;
-        aie::vector<bf16, 16> min_value = aie::broadcast<bf16, 16>(min_clamp);
-        aie::vector<bf16, 16> max_value = aie::broadcast<bf16, 16>(max_clamp); // max of float
-        correct_vec = aie::clamp(correct_vec, min_value, max_value);
-        aie::accum<accfloat, 16> correct_acc = aie::mul(correct_vec, exp_scale);
-        correct_vec = aie::exp2<bf16>(correct_acc.template to_vector<float>());
-        // aie::accum<accfloat, 16> correct_acc = getExpBf16(correct_vec);
-        // aie::vector<float, 16> correct_float = correct_acc.template to_vector<float>();
-        *(c + i) = (float)(correct_vec.get(0));
-    }
+    constexpr bf16 min_clamp = -87.0f;
+    constexpr bf16 max_clamp = 88.0f;
+    aie::vector<bf16, 16> correct_vec = aie::sub(aie::load_v<16>(prev_m_local), aie::load_v<16>(new_m_local));
+    correct_vec = aie::clamp(correct_vec, aie::broadcast<bf16, 16>(min_clamp), aie::broadcast<bf16, 16>(max_clamp));
+    aie::accum<accfloat, 16> correct_acc = aie::mul(correct_vec, exp_scale);
+    correct_vec = aie::exp2<bf16>(correct_acc.template to_vector<float>());
+    aie::store_v(c, aie::accum<accfloat, 16>(correct_vec).template to_vector<float>());
 }
 
 // exp(s - m) in place over N 16x16 blocks: kernel/softmax.cc, its own object because the flag that pipelines it
