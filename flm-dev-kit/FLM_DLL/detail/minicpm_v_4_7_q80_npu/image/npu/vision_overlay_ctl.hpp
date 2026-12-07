@@ -9,6 +9,7 @@
 #define __MINICPM_V_4_7_Q80_NPU_VISION_OVERLAY_CTL_HPP__
 
 #include "image/npu/vision_overlay.hpp"
+#include "image/npu/vision_overlay2.hpp"
 
 #include "npu_utils/npu_utils.hpp"
 #include "utils/debug_utils.hpp"
@@ -31,7 +32,12 @@ public:
     static constexpr int OP_MM = mcv_q80_overlay::OP_MM;
     static constexpr int OP_ATTN = mcv_q80_overlay::OP_ATTN;
 
-    explicit vision_overlay_ctl(npu_app_manager* mgr) : mgr_(mgr) {
+    static_assert(mcv_q80_overlay::OP_MM == mcv_q80_overlay2::OP_MM && mcv_q80_overlay::OP_ATTN == mcv_q80_overlay2::OP_ATTN &&
+                      mcv_q80_overlay::OP_ATTN48 == mcv_q80_overlay2::OP_ATTN48,
+                  "both overlays number their ops alike");
+
+    /// v2 (FLM_MINICPM_V_VISION_V2 >= 9): mgr is vision_overlay2.xclbin (design P2, k_slice 128) and its tables are used
+    explicit vision_overlay_ctl(npu_app_manager* mgr, bool v2 = false) : mgr_(mgr), v2_(v2) {
         if (!mgr_) throw std::runtime_error("vision_overlay_ctl: null overlay app manager");
         dummy_ = mgr_->create_bo_buffer<bf16>(64);
     }
@@ -42,6 +48,17 @@ public:
     }
 
     npu_app_manager* mgr() const { return mgr_; }
+    bool v2() const { return v2_; }
+
+    /// the switch and go words of this overlay's tables
+    void gen_switch(npu_sequence& seq, int to, int from) const {
+        if (v2_) mcv_q80_overlay2::gen_switch(seq, to, from);
+        else mcv_q80_overlay::gen_switch(seq, to, from);
+    }
+    void gen_go(npu_sequence& seq, int op, uint32_t calls) const {
+        if (v2_) mcv_q80_overlay2::gen_go(seq, op, calls);
+        else mcv_q80_overlay::gen_go(seq, op, calls);
+    }
 
     /// The array must be in the matmul setup before a matmul run or an attention run that enters: switch now if it is not.
     void ensure_mm() {
@@ -53,7 +70,7 @@ public:
         if (!built) {
             app = mgr_->create_app();
             app.seq()->clear_cmds();
-            mcv_q80_overlay::gen_switch(*app.seq(), OP_MM, from == OP_ATTN ? OP_ATTN : mcv_q80_overlay::OP_NONE);
+            gen_switch(*app.seq(), OP_MM, from == OP_ATTN ? OP_ATTN : mcv_q80_overlay::OP_NONE);
             built = true;
         }
         current_ = OP_NONE;
@@ -104,6 +121,7 @@ public:
 
 private:
     npu_app_manager*  mgr_ = nullptr;
+    bool              v2_ = false;
     std::mutex        mu_;
     int               current_ = OP_NONE;
     npu_app           to_mm_full_, to_mm_from_attn_;

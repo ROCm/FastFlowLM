@@ -837,7 +837,7 @@ private:
                 // one mm() call per core per 384-wide output strip
                 npu_sequence go(device_npu2);
                 go.clear_cmds();
-                mcv_q80_overlay::gen_go(go, mcv_q80_overlay::OP_MM, (uint32_t)N_ / ar->dp().tile_N());
+                ar->ov()->gen_go(go, mcv_q80_overlay::OP_MM, (uint32_t)N_ / ar->dp().tile_N());
                 mcv_q80_overlay::join(*t.app.seq(), &go, nullptr);
             }
         }

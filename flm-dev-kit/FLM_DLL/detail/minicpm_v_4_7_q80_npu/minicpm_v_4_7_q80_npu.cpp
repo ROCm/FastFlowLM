@@ -327,18 +327,25 @@ void minicpm_v_4_7_q80_npu::Impl::_load_vision(){
         // FLM_MINICPM_V_VISION_V2 >= 3: vision_overlay.xclbin (MiniCPM_V_Q80/vision_overlay) holds design P and the kv_once
         // attention in one hw_context; the switch between them is a register rewrite instead of a reconfiguration (works on
         // Windows too). Used when the folder has it; P and the pre-round must be on (the overlay's matmul is P).
-        const std::string ov = utils::path_join(dir, "vision_overlay.xclbin");
+        // FLM_MINICPM_V_VISION_V2 >= 9: vision_overlay2.xclbin (MiniCPM_V_Q80/vision_overlay2: design P2, the same matmul
+        // bits with 128-deep k chunks and a vector bias set-up) when the folder has it, else vision_overlay.xclbin.
+        const std::string ov2 = utils::path_join(dir, "vision_overlay2.xclbin");
+        const bool want_ov2 = mcv_q80::vision::vision_v2() >= 9 && std::filesystem::exists(ov2);
+        const std::string ov = want_ov2 ? ov2 : utils::path_join(dir, "vision_overlay.xclbin");
         npu_app_manager* ov_mgr = nullptr;
         if (mcv_q80::vision::vision_v2() >= 3 && std::filesystem::exists(ov) && !mcv_q80_npu::mm_p_disabled() &&
             mcv_q80_npu::preround_enabled()){
             try { ov_mgr = npu->register_xclbin(ov); }
             catch (const std::exception& e){
-                header_print("WARNING", "vision_overlay.xclbin is present but did not load (" << e.what() << "), using separate xclbins");
+                header_print("WARNING", ov << " is present but did not load (" << e.what() << "), using separate xclbins");
             }
         }
+        const bool ov_v2 = ov_mgr && want_ov2;
+        mcv_q80_npu::vision_mm_rtp_addresses mm_rtp{};
+        if (ov_v2) mm_rtp.p = mcv_q80_overlay2_layout::MM_RTP_ADDR;
         if (ov_mgr){
             attn_mgr = ov_mgr;
-            attn_rtp.l = mcv_q80_overlay_layout::ATTN_RTP_ADDR;
+            attn_rtp.l = ov_v2 ? mcv_q80_overlay2_layout::ATTN_RTP_ADDR : mcv_q80_overlay_layout::ATTN_RTP_ADDR;
             attn_rtp.kv_once = true;
             attn_used = ov;
         }
@@ -369,11 +376,12 @@ void minicpm_v_4_7_q80_npu::Impl::_load_vision(){
                 header_print("WARNING", "vision_mm_c.xclbin is present but did not load (" << e.what() << "), using designs A / B");
             }
         }
-        factory->enable_mm(npu->register_xclbin(mm_a), npu->register_xclbin(mm_b), mcv_q80_npu::vision_mm_rtp_addresses{}, mm_c_mgr, mm_p_mgr);
+        factory->enable_mm(npu->register_xclbin(mm_a), npu->register_xclbin(mm_b), mm_rtp, mm_c_mgr, mm_p_mgr);
         if (ov_mgr){
             const bool lq48 = mcv_q80::vision::vision_v2() >= 4;
-            factory->enable_overlay(lq48);
-            header_print("INFO", "minicpm_v: vision tower on vision_overlay.xclbin (design P + attention, switched by register writes"
+            factory->enable_overlay(lq48, ov_v2);
+            header_print("INFO", "minicpm_v: vision tower on " << (ov_v2 ? "vision_overlay2.xclbin (design P2" : "vision_overlay.xclbin (design P")
+                                     << " + attention, switched by register writes"
                                      << (lq48 ? ", 48-row attention where it pads less" : "") << ")");
         }
 #if FLM_MINICPM_RECONFIG_SUPPORTED

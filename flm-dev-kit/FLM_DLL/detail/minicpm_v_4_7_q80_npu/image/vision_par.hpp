@@ -103,6 +103,8 @@ inline int par_threads() {
 ///      work handed to the threads dynamically), same bits
 ///   8: 7 + a stretch's short last chunk runs at its own size (rounded up to the 512-row tile) on its own sequence,
 ///      not at the full chunk size, same bits
+///   9: 8 on vision_overlay2.xclbin when the folder has it: design P2 (the same matmul bits, 128-deep k chunks and a
+///      vector bias set-up on the core), same bits
 inline int vision_v2() {
     static const int v = [] {
         const char* e = std::getenv("FLM_MINICPM_V_VISION_V2");

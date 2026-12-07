@@ -79,12 +79,15 @@ public:
     /// enable_mm() got the same manager as design P. Both ops then run on the overlay (one hw_context, a register switch
     /// instead of a reconfiguration); design B (merger.fc2) stays its own xclbin. Call after enable_mm().
     /// lq48 (FLM_MINICPM_V_VISION_V2 >= 4): attention may use the overlay's 48-row op, chosen per view length.
-    void enable_overlay(bool lq48 = false) {
+    /// v2 (FLM_MINICPM_V_VISION_V2 >= 9): the manager is vision_overlay2.xclbin (design P2) and its tables are used.
+    void enable_overlay(bool lq48 = false, bool v2 = false) {
         if (!arena_p_ || arena_p_->mgr() != attn_mgr_ || !_p_in_use())
             throw std::runtime_error("vision_op_factory::enable_overlay: design P must be in use on the overlay's manager");
-        if (rtp_.l != mcv_q80_overlay_layout::ATTN_RTP_ADDR || arena_p_->rtp() != mcv_q80_overlay_layout::MM_RTP_ADDR || !rtp_.kv_once)
+        const uint32_t attn_rtp = v2 ? mcv_q80_overlay2_layout::ATTN_RTP_ADDR : mcv_q80_overlay_layout::ATTN_RTP_ADDR;
+        const uint32_t mm_rtp = v2 ? mcv_q80_overlay2_layout::MM_RTP_ADDR : mcv_q80_overlay_layout::MM_RTP_ADDR;
+        if (rtp_.l != attn_rtp || arena_p_->rtp() != mm_rtp || !rtp_.kv_once)
             throw std::runtime_error("vision_op_factory::enable_overlay: the overlay keeps the standalone RTP addresses (kv_once attention)");
-        ov_ = std::make_unique<vision_overlay_ctl>(attn_mgr_);
+        ov_ = std::make_unique<vision_overlay_ctl>(attn_mgr_, v2);
         ov_lq48_ = lq48;
         arena_p_->set_overlay(ov_.get(), true);
         arena_a_->set_overlay(ov_.get(), false);

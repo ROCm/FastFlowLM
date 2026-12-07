@@ -654,10 +654,10 @@ private:
         npu_sequence pre(device_npu2), suf(device_npu2);
         pre.clear_cmds();
         suf.clear_cmds();
-        if (from != op) mcv_q80_overlay::gen_switch(pre, op, from);
+        if (from != op) ov_->gen_switch(pre, op, from);
         // one attn() call per core per (segment, 4-head group)
-        mcv_q80_overlay::gen_go(pre, op, (uint32_t)(n * (heads_ / vision_attn_tiles::HEADS_PER_PASS)));
-        if (leave) mcv_q80_overlay::gen_switch(suf, mcv_q80_overlay::OP_MM, op);
+        ov_->gen_go(pre, op, (uint32_t)(n * (heads_ / vision_attn_tiles::HEADS_PER_PASS)));
+        if (leave) ov_->gen_switch(suf, mcv_q80_overlay::OP_MM, op);
         mcv_q80_overlay::join(*s.ov_app[i].seq(), &pre, &suf);
         if (head_perm) s.ov_perm[i].assign(head_perm, head_perm + heads_); else s.ov_perm[i].clear();
         s.ov_have[i] = true;
