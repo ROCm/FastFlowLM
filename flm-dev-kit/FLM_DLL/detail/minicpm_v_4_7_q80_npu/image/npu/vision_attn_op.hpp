@@ -207,7 +207,8 @@ public:
         if (bg_level()) {
             uint16_t* const dst[3] = {reinterpret_cast<uint16_t*>(q_.data()), reinterpret_cast<uint16_t*>(k_.data()),
                                       reinterpret_cast<uint16_t*>(v_.data())};
-            split_flush_qkv_rows(dst, D_, L, L_pad, row0, rows, qkv, ld);
+            if (mcv_q80::vision::vision_v2() >= 7) split_flush_qkv_rows<true>(dst, D_, L, L_pad, row0, rows, qkv, ld);
+            else                                   split_flush_qkv_rows(dst, D_, L, L_pad, row0, rows, qkv, ld);
             for (int r = 0; r < rows;) {
                 const int g = row0 + r, t = g % L, cnt = std::min(rows - r, L - t);
                 const size_t off = ((size_t)(g / L) * L_pad + (size_t)t) * D_, len = (size_t)cnt * D_;

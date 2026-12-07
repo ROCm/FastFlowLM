@@ -99,6 +99,8 @@ inline int par_threads() {
 ///   4: 3 + 48 query rows per core (384-row rounds) for views where that pads less than 512-row rounds
 ///   5: 4 + host work kept off the device's critical path (BO syncs on helper threads, leaner host passes), same bits
 ///   6: 5 + four staging slots (chunks in flight) instead of three for the blocks' streamed stretches
+///   7: 6 + leaner host passes (fc1's gelu from a table, its proven-zero pad columns skipped, a leaner bfp16 pack,
+///      work handed to the threads dynamically), same bits
 inline int vision_v2() {
     static const int v = [] {
         const char* e = std::getenv("FLM_MINICPM_V_VISION_V2");

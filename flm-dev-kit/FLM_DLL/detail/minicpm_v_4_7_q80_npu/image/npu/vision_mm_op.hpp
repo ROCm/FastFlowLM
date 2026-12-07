@@ -268,6 +268,13 @@ public:
             else      std::memset(d, 0,    (size_t)N * sizeof(uint16_t));
             pack_bfp16_from_bf16_raw(d + (size_t)N * 2, w, N, N, K, K_dev_, (int)arena_->dp().n);
             w_bo_.sync_to_device();
+            gelu_live_N_ = N;
+            if (host_epilogue_ && act == mcv_q80::vision::activation::gelu && mcv_q80::vision::vision_v2() >= 7) {
+                gelu_live_N_ = _zero_tail_start(w, bias, K, N);
+                gelu_bits_table();
+                if (mcv_q80::vision::prof_enabled())
+                    std::fprintf(stderr, "[vision] %s: gelu pass on %d of %d columns\n", tag_.c_str(), gelu_live_N_, N);
+            }
             tgt_[0].app  = arena_->mgr()->create_app();
             tgt_[0].have = false;
             tgt_[1].have = false;
@@ -447,8 +454,12 @@ public:
         bf16* xd = _sarena()->sx(slot).data();
 #ifdef MINICPM_V_CPU_SIMD
         if (packed_) {
-            pack_bfp16_from_f32(reinterpret_cast<uint8_t*>(xd), x, rows, (int)stream_M_pad_, K_, K_dev_,
-                                (int)arena_->dp().m);
+            if (mcv_q80::vision::vision_v2() >= 7)
+                pack_bfp16_from_f32<true>(reinterpret_cast<uint8_t*>(xd), x, rows, (int)stream_M_pad_, K_, K_dev_,
+                                          (int)arena_->dp().m);
+            else
+                pack_bfp16_from_f32(reinterpret_cast<uint8_t*>(xd), x, rows, (int)stream_M_pad_, K_, K_dev_,
+                                    (int)arena_->dp().m);
             return;
         }
 #endif
@@ -459,8 +470,12 @@ public:
         VPROF(mm_x_us);
 #ifdef MINICPM_V_CPU_SIMD
         if (packed_) {
-            pack_bfp16_from_bf16(reinterpret_cast<uint8_t*>(_sarena()->sx(slot).data()), x, rows,
-                                 (int)stream_M_pad_, K_dev_, (int)arena_->dp().m);
+            if (mcv_q80::vision::vision_v2() >= 7)
+                pack_bfp16_from_bf16<true>(reinterpret_cast<uint8_t*>(_sarena()->sx(slot).data()), x, rows,
+                                           (int)stream_M_pad_, K_dev_, (int)arena_->dp().m);
+            else
+                pack_bfp16_from_bf16(reinterpret_cast<uint8_t*>(_sarena()->sx(slot).data()), x, rows,
+                                     (int)stream_M_pad_, K_dev_, (int)arena_->dp().m);
             return;
         }
 #endif
@@ -513,7 +528,11 @@ public:
         mcv_q80::vision::prof_scope gelu_scope(&mcv_q80::vision::prof::y_gelu_us);
 #ifdef MINICPM_V_CPU_SIMD
         if (packed_) {
-            if (mcv_q80::vision::vision_v2() >= 1)
+            if (mcv_q80::vision::vision_v2() >= 7)
+                pack_bfp16_gelu_rows_tab(reinterpret_cast<uint8_t*>(_sarena()->sx(slot).data()),
+                                         _sarena()->sy(slot).data(), rows, (int)stream_M_pad_, N_,
+                                         (int)arena_->dp().m, gelu_live_N_);
+            else if (mcv_q80::vision::vision_v2() >= 1)
                 pack_bfp16_gelu_rows(reinterpret_cast<uint8_t*>(_sarena()->sx(slot).data()), _sarena()->sy(slot).data(),
                                      rows, (int)stream_M_pad_, N_, (int)arena_->dp().m);
             else
@@ -536,14 +555,18 @@ public:
 #ifdef MINICPM_V_CPU_SIMD
         if (packed_) {
             const size_t K = (size_t)K_dev_;
-            pack_bfp16_rows(reinterpret_cast<uint8_t*>(_sarena()->sx(slot).data()), rows, (int)stream_M_pad_, K_dev_,
-                            (int)arena_->dp().m, [=](int r, int k) {
+            const auto load = [=](int r, int k) {
                 const int g = r0 + r;
                 const uint16_t* s = base + ((size_t)(g / L) * (size_t)L_pad + (size_t)(g % L)) * K + (size_t)k;
                 __m512i b = _mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)s));
                 const __mmask16 flush = _mm512_testn_epi32_mask(b, _mm512_set1_epi32(0x7F80));
                 return _mm512_mask_and_epi32(b, flush, b, _mm512_set1_epi32(0x8000));
-            });
+            };
+            uint8_t* xd = reinterpret_cast<uint8_t*>(_sarena()->sx(slot).data());
+            if (mcv_q80::vision::vision_v2() >= 7)
+                pack_bfp16_rows<true>(xd, rows, (int)stream_M_pad_, K_dev_, (int)arena_->dp().m, load);
+            else
+                pack_bfp16_rows(xd, rows, (int)stream_M_pad_, K_dev_, (int)arena_->dp().m, load);
             return;
         }
 #endif
@@ -575,8 +598,13 @@ public:
         auto* nx = dynamic_cast<npu_vision_mm_op*>(&next);
         _stream_sync_y(slot, rows);
         VPROF(fused_us);
-        add_ln_pack_bfp16(reinterpret_cast<uint8_t*>(nx->_sarena()->sx(slot).data()), acc, _sarena()->sy(slot).data(),
-                          rows, (int)nx->stream_M_pad_, N_, nx->K_dev_, (int)nx->arena_->dp().m, gain, bias, eps);
+        if (mcv_q80::vision::vision_v2() >= 7)
+            add_ln_pack_bfp16<true>(reinterpret_cast<uint8_t*>(nx->_sarena()->sx(slot).data()), acc,
+                                    _sarena()->sy(slot).data(), rows, (int)nx->stream_M_pad_, N_, nx->K_dev_,
+                                    (int)nx->arena_->dp().m, gain, bias, eps);
+        else
+            add_ln_pack_bfp16(reinterpret_cast<uint8_t*>(nx->_sarena()->sx(slot).data()), acc, _sarena()->sy(slot).data(),
+                              rows, (int)nx->stream_M_pad_, N_, nx->K_dev_, (int)nx->arena_->dp().m, gain, bias, eps);
 #else
         (void)slot; (void)acc; (void)rows; (void)gain; (void)bias; (void)eps;
 #endif
@@ -593,6 +621,20 @@ public:
 
 private:
     static uint32_t _round_up(uint32_t v, uint32_t q) { return (v + q - 1) / q * q; }
+
+    /// FLM_MINICPM_V_VISION_V2 >= 7: the first of the output columns [n0, N) whose weight rows and bias are all +0
+    /// bits, rounded up to 16. The device's y there is then +-0 for any x, and the gelu pass packs +-0 as zero blocks.
+    static int _zero_tail_start(const uint16_t* w, const uint16_t* bias, int K, int N) {
+        int n0 = N;
+        while (n0 > 0) {
+            const uint16_t* row = w + (size_t)(n0 - 1) * (size_t)K;
+            bool zero = !bias || bias[n0 - 1] == 0;
+            for (int k = 0; zero && k < K; k++) zero = row[k] == 0;
+            if (!zero) break;
+            n0--;
+        }
+        return std::min(N, (n0 + 15) / 16 * 16);
+    }
 
     /// x staging words (bf16-sized) for M_pad rows: packed bytes / 2 on P.
     size_t _x_words(uint32_t M_pad) const {
@@ -821,6 +863,7 @@ private:
     uint32_t                  stream_M_pad_  = 0;
     bool                      stream_c_      = false;
     bool                      packed_        = false;   // on design P (arena_ == arena_p_)
+    int                       gelu_live_N_   = 0;       // FLM_MINICPM_V_VISION_V2 >= 7: see _zero_tail_start
 };
 
 } // namespace mcv_q80_npu
