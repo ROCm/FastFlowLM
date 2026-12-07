@@ -1104,12 +1104,39 @@ inline void eval_host_expert_tile_slots(
     }
 }
 
+struct HostMoeBatchScratch {
+    std::vector<QuantXGroup64I8> xq;
+    std::vector<int> first, fill, exp_toks, exp_slots;
+    std::vector<float> slot_out;
+
+    void release() {
+        std::vector<QuantXGroup64I8>().swap(xq);
+        std::vector<int>().swap(first);
+        std::vector<int>().swap(fill);
+        std::vector<int>().swap(exp_toks);
+        std::vector<int>().swap(exp_slots);
+        std::vector<float>().swap(slot_out);
+    }
+};
+
+inline HostMoeBatchScratch& host_moe_batch_scratch() {
+    thread_local HostMoeBatchScratch scratch;
+    return scratch;
+}
+
+/// Release reusable thread-local prefill buffers (e.g. `slot_out`, up to 128 MiB at T=2048)
+/// once a prefill pass completes so low-RAM hosts do not keep scratch resident during decode/idle.
+inline void release_host_moe_batch_scratch() {
+    host_moe_batch_scratch().release();
+}
+
 /// Evaluate routed experts for a full prefill/batch chunk of `T` tokens.
 /// Groups the entire chunk `[0, T)` by expert ID, splits hot experts into independent tiles
 /// (scheduled heaviest-first across threads), writes unweighted outputs directly into reusable
 /// per-`(token, k)` slots (zero `memset`, zero `tls_acc` scaling with thread count), and
 /// reduces in deterministic `k = 0..top_k-1` order into `out[T, D]`.
-/// Caller must validate CPU support and dimensions once at load time.
+/// Caller must validate CPU support and dimensions once at load time, and should call
+/// `release_host_moe_batch_scratch()` at the end of a prefill pass to return scratch memory.
 inline void eval_host_moe_batch(
     float* out,
     const float* X,
@@ -1128,13 +1155,13 @@ inline void eval_host_moe_batch(
     }
 
     const int n_threads = host_moe_threads();
+    HostMoeBatchScratch& sc = host_moe_batch_scratch();
 
     // 1. Quantize all T token activations once (reusable scratch avoids per-layer allocs).
     // Always pass raw `.data()` pointers into OpenMP regions: referencing a `thread_local`
     // container directly inside `#pragma omp parallel` accesses each worker's own empty TLS instance!
-    thread_local std::vector<QuantXGroup64I8> xq;
-    xq.resize(static_cast<size_t>(T));
-    QuantXGroup64I8* const xq_ptr = xq.data();
+    sc.xq.resize(static_cast<size_t>(T));
+    QuantXGroup64I8* const xq_ptr = sc.xq.data();
     #pragma omp parallel for schedule(static) num_threads(n_threads) if (T >= 8)
     for (int t = 0; t < T; ++t) {
         xq_ptr[t].quantize(X + static_cast<size_t>(t) * D, D);
@@ -1142,21 +1169,20 @@ inline void eval_host_moe_batch(
 
     // 2. Group all T * top_k assignments by expert ID (CSR layout)
     const int total_pairs = T * top_k;
-    thread_local std::vector<int> first, fill, exp_toks, exp_slots;
-    first.assign(static_cast<size_t>(num_experts) + 1, 0);
-    for (int i = 0; i < total_pairs; ++i) first[static_cast<size_t>(topk_ids[i]) + 1]++;
-    for (int e = 0; e < num_experts; ++e) first[static_cast<size_t>(e) + 1] += first[e];
+    sc.first.assign(static_cast<size_t>(num_experts) + 1, 0);
+    for (int i = 0; i < total_pairs; ++i) sc.first[static_cast<size_t>(topk_ids[i]) + 1]++;
+    for (int e = 0; e < num_experts; ++e) sc.first[static_cast<size_t>(e) + 1] += sc.first[e];
 
-    fill.assign(first.begin(), first.end() - 1);
-    exp_toks.resize(static_cast<size_t>(total_pairs));
-    exp_slots.resize(static_cast<size_t>(total_pairs));
+    sc.fill.assign(sc.first.begin(), sc.first.end() - 1);
+    sc.exp_toks.resize(static_cast<size_t>(total_pairs));
+    sc.exp_slots.resize(static_cast<size_t>(total_pairs));
     for (int t = 0; t < T; ++t) {
         for (int k = 0; k < top_k; ++k) {
             const int slot = t * top_k + k;
             const int eid = topk_ids[slot];
-            const int dst = fill[eid]++;
-            exp_toks[dst] = t;
-            exp_slots[dst] = slot;
+            const int dst = sc.fill[eid]++;
+            sc.exp_toks[dst] = t;
+            sc.exp_slots[dst] = slot;
         }
     }
 
@@ -1170,8 +1196,8 @@ inline void eval_host_moe_batch(
     std::vector<ExpertTask> tasks;
     tasks.reserve(static_cast<size_t>(num_experts) * 2);
     for (int e = 0; e < num_experts; ++e) {
-        const int beg = first[e];
-        const int end = first[e + 1];
+        const int beg = sc.first[e];
+        const int end = sc.first[e + 1];
         for (int off = beg; off < end; off += max_tile) {
             tasks.push_back({e, off, std::min(max_tile, end - off)});
         }
@@ -1181,12 +1207,11 @@ inline void eval_host_moe_batch(
     });
 
     // 3. Single parallel sweep into disjoint per-(token, k) slots (no zeroing needed)
-    thread_local std::vector<float> slot_out;
     const size_t slot_elems = static_cast<size_t>(total_pairs) * D;
-    if (slot_out.size() < slot_elems) slot_out.resize(slot_elems);
-    float* const slot_ptr = slot_out.data();
-    const int* const exp_toks_ptr = exp_toks.data();
-    const int* const exp_slots_ptr = exp_slots.data();
+    if (sc.slot_out.size() < slot_elems) sc.slot_out.resize(slot_elems);
+    float* const slot_ptr = sc.slot_out.data();
+    const int* const exp_toks_ptr = sc.exp_toks.data();
+    const int* const exp_slots_ptr = sc.exp_slots.data();
     const ExpertTask* const tasks_ptr = tasks.data();
     const int n_tasks = static_cast<int>(tasks.size());
     #pragma omp parallel num_threads(n_threads)
@@ -1233,12 +1258,9 @@ inline void eval_host_moe_batch(
 #endif
     }
 
-    // Keep thread-local scratch bounded for unusually large chunks (> PREFILL_CHUNK=2048)
+    // Keep thread-local scratch bounded if called standalone with chunks larger than PREFILL_CHUNK=2048
     if (T > 2048) {
-        std::vector<float>().swap(slot_out);
-        std::vector<QuantXGroup64I8>().swap(xq);
-        std::vector<int>().swap(exp_toks);
-        std::vector<int>().swap(exp_slots);
+        sc.release();
     }
 }
 

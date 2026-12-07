@@ -1805,6 +1805,20 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, bool c
             try { s->side.wait(); } catch (...) {}
         }
     } guard{&s};
+    // Release reusable Host-MoE prefill scratch (up to 128 MiB at T=2048) when a prefill pass ends
+    // so low-RAM hosts do not keep it resident across decode/idle.
+    bool any_host_moe = false;
+    if (T > 1) {
+        for (int il = 0; il < NL; ++il) {
+            if (w.layer[il].host_moe.valid()) { any_host_moe = true; break; }
+        }
+    }
+    struct moe_scratch_guard {
+        bool active;
+        ~moe_scratch_guard() {
+            if (active) vnni::release_host_moe_batch_scratch();
+        }
+    } scratch_guard{any_host_moe};
     if (posted) s.side.post([&] { ple_products(w.layer[PLE_LAYER], *ple_, s, ids, T); });
     for (int il = 0; il < NL; il++) {
         const layer_weights& L = w.layer[il];

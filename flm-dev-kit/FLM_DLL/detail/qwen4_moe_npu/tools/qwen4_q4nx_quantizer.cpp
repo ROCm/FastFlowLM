@@ -147,6 +147,122 @@ inline bool parse_u64_json(const nlohmann::json& j, uint64_t& out) {
 }
 
 // ============================================================================
+// Self-contained FIPS 180-4 SHA-256 (for imatrix traceability metadata)
+// ============================================================================
+struct Sha256 {
+    uint32_t state[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    uint64_t total_bits = 0;
+    uint8_t buf[64] = {};
+    size_t buf_len = 0;
+
+    static inline uint32_t rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); }
+
+    void compress(const uint8_t block[64]) {
+        static constexpr uint32_t K[64] = {
+            0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+            0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+            0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+            0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+            0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+            0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+            0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+            0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+        };
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (static_cast<uint32_t>(block[i * 4]) << 24) |
+                   (static_cast<uint32_t>(block[i * 4 + 1]) << 16) |
+                   (static_cast<uint32_t>(block[i * 4 + 2]) << 8) |
+                   static_cast<uint32_t>(block[i * 4 + 3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+        uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+        for (int i = 0; i < 64; ++i) {
+            const uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            const uint32_t ch = (e & f) ^ ((~e) & g);
+            const uint32_t t1 = h + S1 + ch + K[i] + w[i];
+            const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t t2 = S0 + maj;
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+        state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+    }
+
+    void update(const uint8_t* data, size_t len) {
+        total_bits += static_cast<uint64_t>(len) * 8ull;
+        size_t off = 0;
+        if (buf_len > 0) {
+            const size_t take = std::min(len, 64u - buf_len);
+            std::memcpy(buf + buf_len, data, take);
+            buf_len += take;
+            off += take;
+            if (buf_len == 64) { compress(buf); buf_len = 0; }
+        }
+        while (off + 64 <= len) {
+            compress(data + off);
+            off += 64;
+        }
+        if (off < len) {
+            buf_len = len - off;
+            std::memcpy(buf, data + off, buf_len);
+        }
+    }
+
+    std::string final_hex() {
+        buf[buf_len++] = 0x80u;
+        if (buf_len > 56) {
+            std::memset(buf + buf_len, 0, 64 - buf_len);
+            compress(buf);
+            buf_len = 0;
+        }
+        std::memset(buf + buf_len, 0, 56 - buf_len);
+        for (int i = 0; i < 8; ++i) buf[56 + i] = static_cast<uint8_t>(total_bits >> (56 - i * 8));
+        compress(buf);
+        static constexpr char HEX[] = "0123456789abcdef";
+        std::string out(64, '0');
+        for (int i = 0; i < 8; ++i) {
+            for (int j = 0; j < 8; ++j) out[i * 8 + j] = HEX[(state[i] >> (28 - j * 4)) & 0xFu];
+        }
+        return out;
+    }
+};
+
+bool sha256_file(const fs::path& path, std::string& hex_out, std::string& err) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) { err = "cannot open file for sha256: " + path.string(); return false; }
+    std::vector<uint8_t> buf(4ull << 20);
+    Sha256 h;
+    while (ifs) {
+        ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        const std::streamsize got = ifs.gcount();
+        if (got > 0) h.update(buf.data(), static_cast<size_t>(got));
+    }
+    if (ifs.bad()) { err = "read error while hashing: " + path.string(); return false; }
+    hex_out = h.final_hex();
+    return true;
+}
+
+std::string join_basenames(const std::vector<fs::path>& paths) {
+    std::string out;
+    for (size_t i = 0; i < paths.size(); ++i) {
+        if (i > 0) out += ",";
+        out += paths[i].filename().string();
+    }
+    return out;
+}
+
+// ============================================================================
 // Minimal GGUF v2/v3 parser (supports both BF16 weights and llama.cpp imatrix)
 // ============================================================================
 constexpr uint32_t GGML_TYPE_F32  = 0;
@@ -228,7 +344,8 @@ bool skip_gguf_value(std::ifstream& ifs, uint64_t file_size, uint32_t vtype, int
     }
 }
 
-bool parse_gguf_file(const fs::path& path, std::unordered_map<std::string, GgufTensor>& out_tensors, std::string& err) {
+bool parse_gguf_file(const fs::path& path, std::unordered_map<std::string, GgufTensor>& out_tensors, std::string& err,
+                     std::string* out_gguf_name = nullptr) {
     std::error_code ec;
     const uint64_t file_size = fs::file_size(path, ec);
     if (ec) { err = "cannot stat GGUF: " + path.string(); return false; }
@@ -270,6 +387,13 @@ bool parse_gguf_file(const fs::path& path, std::unordered_map<std::string, GgufT
                 return false;
             }
             alignment = al;
+        } else if (key == "general.name" && vtype == 8 && out_gguf_name != nullptr) {
+            std::string gname;
+            if (!read_gguf_string(ifs, file_size, gname)) {
+                err = "failed reading general.name in " + path.string();
+                return false;
+            }
+            if (out_gguf_name->empty()) *out_gguf_name = std::move(gname);
         } else {
             if (!skip_gguf_value(ifs, file_size, vtype)) {
                 err = "failed skipping GGUF metadata key '" + key + "' in " + path.string();
@@ -382,7 +506,8 @@ struct StTensor {
     uint64_t abs_begin = 0, abs_end = 0;
 };
 
-bool index_safetensors_path(const fs::path& path, std::unordered_map<std::string, StTensor>& out_map, std::string& err) {
+bool index_safetensors_path(const fs::path& path, std::unordered_map<std::string, StTensor>& out_map, std::string& err,
+                            std::vector<fs::path>* out_files = nullptr) {
     std::vector<fs::path> files;
     std::error_code ec;
     if (fs::is_directory(path, ec) && !ec) {
@@ -396,6 +521,7 @@ bool index_safetensors_path(const fs::path& path, std::unordered_map<std::string
         files.push_back(path);
     }
     if (files.empty()) { err = "no .safetensors files found at " + path.string(); return false; }
+    if (out_files) *out_files = files;
 
     for (const auto& fp : files) {
         const uint64_t file_size = fs::file_size(fp, ec);
@@ -997,30 +1123,47 @@ int main(int argc, char** argv) {
 
     std::string err;
     Bf16Source bf16_src;
+    std::vector<fs::path> source_files;
+    std::string source_gguf_name;
     if (!bf16_gguf_paths.empty()) {
-        const auto files = expand_gguf_inputs(bf16_gguf_paths);
-        if (files.empty()) { std::cerr << "[ERROR] No GGUF files found\n"; return 1; }
-        for (const auto& f : files) {
-            if (!parse_gguf_file(f, bf16_src.gguf, err)) { std::cerr << "[ERROR] " << err << "\n"; return 1; }
+        source_files = expand_gguf_inputs(bf16_gguf_paths);
+        if (source_files.empty()) { std::cerr << "[ERROR] No GGUF files found\n"; return 1; }
+        for (const auto& f : source_files) {
+            if (!parse_gguf_file(f, bf16_src.gguf, err, &source_gguf_name)) { std::cerr << "[ERROR] " << err << "\n"; return 1; }
         }
         bf16_src.mode = Bf16Source::Mode::GGUF;
-        std::cout << "[BF16] Indexed " << files.size() << " GGUF shard(s), " << bf16_src.gguf.size() << " tensors\n";
+        std::cout << "[BF16] Indexed " << source_files.size() << " GGUF shard(s), " << bf16_src.gguf.size() << " tensors\n";
     } else if (!bf16_st_path.empty()) {
-        if (!index_safetensors_path(bf16_st_path, bf16_src.st, err)) { std::cerr << "[ERROR] " << err << "\n"; return 1; }
+        if (!index_safetensors_path(bf16_st_path, bf16_src.st, err, &source_files)) { std::cerr << "[ERROR] " << err << "\n"; return 1; }
         bf16_src.mode = Bf16Source::Mode::SAFETENSORS;
         std::cout << "[BF16] Indexed safetensors at " << bf16_st_path.string() << " (" << bf16_src.st.size() << " float tensors)\n";
+    } else {
+        source_files.push_back(in_path);
+    }
+
+    uint64_t source_total_bytes = 0;
+    for (const auto& sf : source_files) {
+        std::error_code sec;
+        const uint64_t sz = fs::file_size(sf, sec);
+        if (!sec) source_total_bytes += sz;
     }
 
     ImatrixData im;
+    std::string imatrix_sha256;
     if (!imatrix_path.empty()) {
         if (!load_imatrix(imatrix_path, im, num_layers, num_experts, D, inter, err)) {
             std::cerr << "[ERROR] Failed to load imatrix: " << err << "\n";
             return 1;
         }
+        if (!sha256_file(imatrix_path, imatrix_sha256, err)) {
+            std::cerr << "[ERROR] Failed hashing imatrix: " << err << "\n";
+            return 1;
+        }
         std::cout << "[IMATRIX] Loaded " << imatrix_path.string() << " (format=" << im.kind
                   << ", layers=" << im.loaded_layers << "/" << im.num_layers
                   << ", per_expert[up/gate/down]=" << (im.per_expert_up ? "1" : "0") << "/"
-                  << (im.per_expert_gate ? "1" : "0") << "/" << (im.per_expert_down ? "1" : "0") << ")\n";
+                  << (im.per_expert_gate ? "1" : "0") << "/" << (im.per_expert_down ? "1" : "0")
+                  << ", sha256=" << imatrix_sha256.substr(0, 16) << "...)\n";
     }
 
     std::error_code fs_ec;
@@ -1112,11 +1255,21 @@ int main(int argc, char** argv) {
     std::sort(entries.begin(), entries.end(), [](const TensorEntry& a, const TensorEntry& b) { return a.in_begin < b.in_begin; });
 
     nlohmann::json out_hdr = nlohmann::json::object();
+    metadata.erase("moe_quant_source_name");
+    metadata.erase("moe_quant_imatrix_file");
+    metadata.erase("moe_quant_imatrix_sha256");
     metadata["moe_quant_profile"] = profile;
     metadata["moe_quant_source"] = (bf16_src.mode == Bf16Source::Mode::GGUF) ? "bf16_gguf"
                                  : (bf16_src.mode == Bf16Source::Mode::SAFETENSORS) ? "bf16_safetensors"
                                  : "q4k";
+    metadata["moe_quant_source_files"] = join_basenames(source_files);
+    metadata["moe_quant_source_bytes"] = std::to_string(source_total_bytes);
+    if (!source_gguf_name.empty()) metadata["moe_quant_source_name"] = source_gguf_name;
     metadata["moe_quant_imatrix"] = im.kind;
+    if (!imatrix_path.empty()) {
+        metadata["moe_quant_imatrix_file"] = imatrix_path.filename().string();
+        metadata["moe_quant_imatrix_sha256"] = imatrix_sha256;
+    }
     out_hdr["__metadata__"] = metadata;
 
     uint64_t cur_off = 0;
