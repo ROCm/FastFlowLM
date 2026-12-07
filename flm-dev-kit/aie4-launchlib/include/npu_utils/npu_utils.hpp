@@ -52,6 +52,7 @@
 #include "npu_utils/npu_sequence.hpp"
 #include "npu_utils/submit_log.hpp"
 
+#include "launch/fuse.hpp"
 #include "launch/launch.hpp"
 
 #include <xrt/experimental/xrt_elf.h>
@@ -115,7 +116,17 @@ public:
     wait();
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
   }
+  /// Fuse up to `max_calls` consecutive calls (using at most `max_buffers` distinct
+  /// BOs) into one CERT kernel launch via `launch::FuseGroup`. Default 1: disabled.
+  void set_chain_group(size_t max_calls, size_t max_buffers = 64) {
+    if (max_calls == 0)
+      throw std::invalid_argument("npu_utils: chain group size must be >= 1");
+    chain_group_ = max_calls;
+    chain_max_buffers_ = max_buffers;
+  }
+
   size_t size() const { return calls_.size(); }
+  size_t run_count() const { return runs_.size(); }
   const std::string &name() const { return name_; }
 
 private:
@@ -123,13 +134,19 @@ private:
   struct call {
     size_t app;
     std::vector<xrt::bo> buffers;
-    size_t kernel = 0; // in the manager's kernel list
+  };
+  struct grouped_run {
+    size_t kernel = 0;
+    std::vector<xrt::bo> buffers;
   };
   npu_runlist(npu_app_manager &manager, std::string name) : manager_(manager), name_(std::move(name)) {}
 
   npu_app_manager &manager_;
   std::string name_;
+  size_t chain_group_ = 1;
+  size_t chain_max_buffers_ = 64;
   std::vector<call> calls_;
+  std::vector<grouped_run> grouped_runs_;
   std::deque<xrt::run> runs_; // an xrt::runlist keeps references: never reallocate
   std::vector<xrt::runlist> lists_;
 };
@@ -244,100 +261,25 @@ public:
     if (built_)
       throw std::logic_error("npu_utils: build twice");
     const auto start = std::chrono::steady_clock::now();
-    launch::ConfigList list{.package_dir = package_dir_,
-                            .transport = launch::Transport::packets,
-                            .configs = {},
-                            .packet_arg = detail::kPacketArg,
-                            .fill_idle_ucs = fill_idle_ucs_};
-    std::map<std::string, size_t> kernel_of; // a kernel's description -> its index in the list
-    for (auto &runlist : runlists_) {
-      std::vector<npu_runlist::call> &calls = runlist->calls_;
-      std::string resident[2]; // the program in each PM bank, along the runlist
-      for (size_t index = 0; index < calls.size(); ++index) {
-        const std::string &program = apps_[calls[index].app].meta->program;
-        const std::string prev = index ? apps_[calls[index - 1].app].meta->program : "";
-        // the next different program: a repeat of this one writes no PM, so this call preloads it
-        size_t ahead = index + 1;
-        while (ahead < calls.size() && apps_[calls[ahead].app].meta->program == program)
-          ++ahead;
-        const std::string upcoming = ahead < calls.size() ? apps_[calls[ahead].app].meta->program : "";
-        launch::Config config;
-        // a call that opens an xrt::runlist (every max_runs_-th: a separate submit) or a driver
-        // run 8 of an XRT 24-run chain starts the chain again: a warm call there hangs
-        if (index % max_runs_ == 0 || index % xrt_chain_runs == chain_hang_run) {
-          config = upcoming.empty() ? launch::cold(program) : launch::chain_start({program, 0}, {upcoming, 1});
-          resident[0] = program;
-          resident[1] = upcoming;
-        } else if (program == prev && apps_[calls[index].app].meta->rerun && apps_[calls[index - 1].app].meta->rerun) {
-          // the program is still running from the call before: only its runtime sequence
-          config = launch::rerun(program);
-        } else {
-          // the call before (or the first of its program) preloaded it
-          const int bank = resident[0] == program ? 0 : 1;
-          if (resident[bank] != program)
-            throw std::logic_error("npu_utils: runlist '" + runlist->name() + "': '" + program + "' not in a bank");
-          // a repeat: reset and reload the state on its bank; the first call of the program preloaded the next.
-          // Else preload the next one unless it is already in the other bank.
-          std::optional<launch::AppBank> next;
-          if (program != prev && !upcoming.empty() && resident[1 - bank] != upcoming) {
-            next = launch::AppBank{upcoming, 1 - bank};
-            resident[1 - bank] = upcoming;
-          }
-          config = launch::warm(prev, {program, bank}, next);
-        }
-        config.sequence = apps_[calls[index].app].name;
-        const std::optional<launch::AppBank> next = config.next();
-        const std::string description =
-            std::format("{}|{}|{}|{}|{}|{}|{}", (int)config.kind(), prev, program, config.run().bank,
-                        next ? next->app : "", next ? next->bank : -1, config.sequence);
-        auto found = kernel_of.find(description);
-        if (found == kernel_of.end()) {
-          // launch's name says the kind, programs and banks (cold_<p>, <prev>_then_<p>_b<bank>_prep_<next>,
-          // rerun_<p>); no '/' of "<op>/<program>" in kernel names
-          config.name = std::format("k{}_{}", list.configs.size(), config.name);
-          std::replace(config.name.begin(), config.name.end(), '/', '_');
-          found = kernel_of.emplace(description, list.configs.size()).first;
-          list.configs.push_back(config);
-        }
-        calls[index].kernel = found->second;
-      }
-    }
-    for (size_t index = 0; index < apps_.size(); ++index)
-      if (apps_[index].dynamic) {
-        launch::Config config = launch::cold(apps_[index].meta->program, "cold_" + apps_[index].name);
-        config.sequence = apps_[index].name;
-        apps_[index].dynamic_kernel = list.configs.size();
-        list.configs.push_back(config);
-      }
-    launch::SequenceMap sequences;
-    for (const app_entry &entry : apps_)
-      sequences.emplace(entry.name, [meta = entry.meta.get()](launch::Rt &rt) {
-        npu_sequence seq(rt);
-        meta->seq_gen(seq, meta);
-      });
-    result_ = launch::build(list, sequences);
-    elf_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    const auto elapsed_ms = [&] {
+      return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    };
 
-    std::istringstream elf(std::string(result_.elf.begin(), result_.elf.end()));
-    context_ = xrt::hw_context(device_, xrt::elf(elf));
-    packets_ = xrt::ext::bo{device_, std::max<size_t>(result_.packets.size(), 4096)};
-    std::memcpy(packets_.map<char *>(), result_.packets.data(), result_.packets.size());
-    packets_.sync(XCL_BO_SYNC_BO_TO_DEVICE);
-    for (const std::string &name : result_.kernel_names)
-      kernels_.emplace_back(xrt::ext::kernel(context_, name));
-    for (auto &runlist : runlists_) {
-      for (const npu_runlist::call &call : runlist->calls_)
-        set_buffers(runlist->runs_.emplace_back(kernels_[call.kernel]), call.buffers);
-      for (size_t first = 0; first < runlist->runs_.size(); first += max_runs_) {
-        xrt::runlist &part = runlist->lists_.emplace_back(context_);
-        for (size_t index = first; index < std::min(runlist->runs_.size(), first + max_runs_); ++index)
-          part.add(runlist->runs_[index]);
-      }
-    }
-    dynamic_list_.used_.assign(apps_.size(), 0);
-    dynamic_list_.runs_.resize(apps_.size());
+    plan_state plan(package_dir_, fill_idle_ucs_, any_fused());
+    for (auto &rl : runlists_)
+      plan_runlist(*rl, plan);
+    plan_dynamic_apps(plan);
+
+    const launch::SequenceMap sequences = make_sequences();
+    result_ = plan.fused
+                  ? launch::finish(launch::fuse(launch::build_programs(plan.list, sequences), plan.groups),
+                                   fill_idle_ucs_)
+                  : launch::build(plan.list, sequences);
+    elf_ms_ = elapsed_ms();
+
+    load_elf_and_bind_runs();
     built_ = true;
-    build_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    build_ms_ = elapsed_ms();
   }
 
   bool built() const { return built_; }
@@ -385,6 +327,199 @@ private:
       run.set_arg((int)(detail::kFirstBufferArg + index), buffers[index]);
   }
 
+  struct plan_state {
+    launch::ConfigList list;
+    bool fused = false;
+    std::vector<launch::FuseGroup> groups;
+    std::map<std::string, size_t> config_of;
+    std::map<std::string, size_t> group_of;
+
+    plan_state(const std::string &dir, bool fill_idle, bool any_fused)
+        : list{.package_dir = dir,
+               .transport = launch::Transport::packets,
+               .configs = {},
+               .packet_arg = detail::kPacketArg,
+               .fill_idle_ucs = fill_idle},
+          fused(any_fused) {}
+
+    size_t intern_config(launch::Config config, const std::string &prev) {
+      const std::optional<launch::AppBank> next = config.next();
+      const std::string key =
+          std::format("{}|{}|{}|{}|{}|{}|{}", (int)config.kind(), prev, config.run().app, config.run().bank,
+                      next ? next->app : "", next ? next->bank : -1, config.sequence);
+      auto found = config_of.find(key);
+      if (found == config_of.end()) {
+        // launch's name says the kind, programs and banks; no '/' of "<op>/<program>" in kernel names
+        config.name = std::format("k{}_{}", list.configs.size(), config.name);
+        std::replace(config.name.begin(), config.name.end(), '/', '_');
+        found = config_of.emplace(key, list.configs.size()).first;
+        list.configs.push_back(std::move(config));
+      }
+      return found->second;
+    }
+
+    size_t intern_group(std::vector<launch::FuseStep> steps, std::string name_hint = "") {
+      std::string key;
+      for (const launch::FuseStep &st : steps) {
+        key += std::to_string(st.program) + "@";
+        for (unsigned a : st.arg_map)
+          key += std::to_string(a) + ",";
+        key += ";";
+      }
+      auto found = group_of.find(key);
+      if (found == group_of.end()) {
+        const size_t idx = groups.size();
+        const std::string name =
+            name_hint.empty() ? std::format("g{}_chain_{}", idx, steps.size()) : std::move(name_hint);
+        found = group_of.emplace(std::move(key), idx).first;
+        groups.push_back({name, std::move(steps)});
+      }
+      return found->second;
+    }
+  };
+
+  struct packed_group {
+    size_t end = 0;
+    std::vector<xrt::bo> buffers;
+    std::vector<std::vector<unsigned>> arg_maps;
+  };
+
+  bool any_fused() const {
+    return std::any_of(runlists_.begin(), runlists_.end(), [](const auto &rl) { return rl->chain_group_ > 1; });
+  }
+
+  /// Pack up to `max_calls` consecutive calls into one group, deduplicating shared BOs.
+  static packed_group pack_group(const std::vector<npu_runlist::call> &calls, size_t start, size_t max_calls,
+                                 size_t max_bufs) {
+    packed_group out{.end = start};
+    if (max_calls == 1) {
+      out.end = start + 1;
+      out.buffers = calls[start].buffers;
+      return out;
+    }
+    while (out.end < calls.size() && (out.end - start) < max_calls) {
+      std::vector<xrt::bo> next_bufs = out.buffers;
+      std::vector<unsigned> am(detail::kFirstBufferArg + calls[out.end].buffers.size(), 0);
+      am[detail::kPacketArg] = detail::kPacketArg;
+      for (size_t b = 0; b < calls[out.end].buffers.size(); ++b) {
+        const xrt::bo &bo = calls[out.end].buffers[b];
+        size_t pos = 0;
+        while (pos < next_bufs.size() && !(next_bufs[pos] == bo))
+          ++pos;
+        if (pos == next_bufs.size())
+          next_bufs.push_back(bo);
+        am[detail::kFirstBufferArg + b] = static_cast<unsigned>(detail::kFirstBufferArg + pos);
+      }
+      if (out.end > start && next_bufs.size() > max_bufs)
+        break;
+      out.buffers = std::move(next_bufs);
+      out.arg_maps.push_back(std::move(am));
+      ++out.end;
+    }
+    return out;
+  }
+
+  /// Pick the single-op launch::Config for `calls[index]` given the two resident PM banks.
+  size_t plan_step(const npu_runlist &rl, size_t index, bool force_restart, std::string (&resident)[2],
+                   plan_state &plan) const {
+    const auto &calls = rl.calls_;
+    const std::string &program = apps_[calls[index].app].meta->program;
+    const std::string prev = index ? apps_[calls[index - 1].app].meta->program : "";
+    size_t ahead = index + 1;
+    while (ahead < calls.size() && apps_[calls[ahead].app].meta->program == program)
+      ++ahead;
+    const std::string upcoming = ahead < calls.size() ? apps_[calls[ahead].app].meta->program : "";
+
+    launch::Config config;
+    if (force_restart) {
+      config = upcoming.empty() ? launch::cold(program) : launch::chain_start({program, 0}, {upcoming, 1});
+      resident[0] = program;
+      resident[1] = upcoming;
+    } else if (program == prev && apps_[calls[index].app].meta->rerun && apps_[calls[index - 1].app].meta->rerun) {
+      config = launch::rerun(program);
+    } else {
+      const int bank = resident[0] == program ? 0 : 1;
+      if (resident[bank] != program)
+        throw std::logic_error("npu_utils: runlist '" + rl.name() + "': '" + program + "' not in a bank");
+      std::optional<launch::AppBank> next;
+      if (program != prev && !upcoming.empty() && resident[1 - bank] != upcoming) {
+        next = launch::AppBank{upcoming, 1 - bank};
+        resident[1 - bank] = upcoming;
+      }
+      config = launch::warm(prev, {program, bank}, next);
+    }
+    config.sequence = apps_[calls[index].app].name;
+    return plan.intern_config(std::move(config), prev);
+  }
+
+  void plan_runlist(npu_runlist &rl, plan_state &plan) const {
+    rl.grouped_runs_.clear();
+    std::string resident[2];
+    for (size_t g_start = 0, run_index = 0; g_start < rl.calls_.size(); ++run_index) {
+      // A run that opens an xrt::runlist or hits driver run 8 of a 24-run XRT chain restarts cold.
+      const bool restart = (run_index % max_runs_ == 0 || run_index % xrt_chain_runs == chain_hang_run);
+      packed_group grp = pack_group(rl.calls_, g_start, rl.chain_group_, rl.chain_max_buffers_);
+      size_t kernel_idx = 0;
+      if (!plan.fused) {
+        kernel_idx = plan_step(rl, g_start, restart, resident, plan);
+      } else if (grp.end - g_start == 1) {
+        const size_t cfg_idx = plan_step(rl, g_start, restart, resident, plan);
+        kernel_idx = plan.intern_group({{cfg_idx, {}}}, plan.list.configs[cfg_idx].name);
+      } else {
+        std::vector<launch::FuseStep> steps;
+        steps.reserve(grp.end - g_start);
+        for (size_t i = g_start; i < grp.end; ++i)
+          steps.push_back({plan_step(rl, i, i == g_start && restart, resident, plan), std::move(grp.arg_maps[i - g_start])});
+        kernel_idx = plan.intern_group(std::move(steps));
+      }
+      rl.grouped_runs_.push_back({kernel_idx, std::move(grp.buffers)});
+      g_start = grp.end;
+    }
+  }
+
+  void plan_dynamic_apps(plan_state &plan) {
+    for (app_entry &entry : apps_) {
+      if (!entry.dynamic)
+        continue;
+      launch::Config config = launch::cold(entry.meta->program, "cold_" + entry.name);
+      config.sequence = entry.name;
+      const size_t cfg_idx = plan.list.configs.size();
+      plan.list.configs.push_back(std::move(config));
+      entry.dynamic_kernel = plan.fused ? plan.intern_group({{cfg_idx, {}}}, plan.list.configs[cfg_idx].name) : cfg_idx;
+    }
+  }
+
+  launch::SequenceMap make_sequences() const {
+    launch::SequenceMap sequences;
+    for (const app_entry &entry : apps_)
+      sequences.emplace(entry.name, [meta = entry.meta.get()](launch::Rt &rt) {
+        npu_sequence seq(rt);
+        meta->seq_gen(seq, meta);
+      });
+    return sequences;
+  }
+
+  void load_elf_and_bind_runs() {
+    std::istringstream elf(std::string(result_.elf.begin(), result_.elf.end()));
+    context_ = xrt::hw_context(device_, xrt::elf(elf));
+    packets_ = xrt::ext::bo{device_, std::max<size_t>(result_.packets.size(), 4096)};
+    std::memcpy(packets_.map<char *>(), result_.packets.data(), result_.packets.size());
+    packets_.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    for (const std::string &name : result_.kernel_names)
+      kernels_.emplace_back(xrt::ext::kernel(context_, name));
+    for (auto &rl : runlists_) {
+      for (const npu_runlist::grouped_run &gr : rl->grouped_runs_)
+        set_buffers(rl->runs_.emplace_back(kernels_[gr.kernel]), gr.buffers);
+      for (size_t first = 0; first < rl->runs_.size(); first += max_runs_) {
+        xrt::runlist &part = rl->lists_.emplace_back(context_);
+        for (size_t index = first; index < std::min(rl->runs_.size(), first + max_runs_); ++index)
+          part.add(rl->runs_[index]);
+      }
+    }
+    dynamic_list_.used_.assign(apps_.size(), 0);
+    dynamic_list_.runs_.resize(apps_.size());
+  }
+
   xrt::device &device_;
   std::string package_dir_;
   size_t max_runs_;
@@ -412,7 +547,7 @@ inline void npu_runlist::add(const npu_app &app, std::vector<xrt::bo> buffers) {
   const size_t index = manager_.index_of(app);
   if (manager_.apps_[index].dynamic)
     throw std::invalid_argument("npu_utils: dynamic app '" + app.name() + "' in runlist '" + name_ + "'");
-  calls_.push_back({index, std::move(buffers), 0});
+  calls_.push_back({index, std::move(buffers)});
 }
 
 inline void npu_runlist::execute() {
