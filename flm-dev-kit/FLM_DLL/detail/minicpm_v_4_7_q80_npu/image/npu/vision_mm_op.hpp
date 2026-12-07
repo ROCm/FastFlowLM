@@ -280,6 +280,7 @@ public:
             tgt_[1].have = false;
             tgt_[0].spare.clear();
             tgt_[1].spare.clear();
+            tail_ = target{};
             bound_       = true;
             return;
         }
@@ -311,6 +312,7 @@ public:
         tgt_[1].have = false;
         tgt_[0].spare.clear();
         tgt_[1].spare.clear();
+        tail_ = target{};
         bound_    = true;
     }
 
@@ -447,6 +449,12 @@ public:
         vision_mm_arena* ar = stream_c_ ? arena_c_ : arena_;
         stream_M_pad_ = _round_up((uint32_t)chunk_rows, ar->dp().tile_M());
         ar->ensure_slots(slots, _x_words(stream_M_pad_), (size_t)stream_M_pad_ * (size_t)N_);
+    }
+
+    void stream_prepare_tail(int rows) override {
+        if (!bound_ || stream_M_pad_ == 0 || mcv_q80::vision::vision_v2() < 8) return;
+        const uint32_t M_pad = _chunk_M_pad(rows);
+        if (M_pad < stream_M_pad_) _ensure_seq(_tail_target(), M_pad, true);
     }
 
     void stream_load_f32(int slot, const float* x, int rows) override {
@@ -690,6 +698,29 @@ private:
     }
     vision_mm_arena* _sarena() const { return stream_c_ ? arena_c_ : arena_; }
 
+    /// The rows the device runs for a chunk of `rows`: the stretch's chunk size, or under FLM_MINICPM_V_VISION_V2 >= 8
+    /// a short (last) chunk rounded up to the tile only.
+    uint32_t _chunk_M_pad(int rows) const {
+        if (mcv_q80::vision::vision_v2() < 8) return stream_M_pad_;
+        return std::min(stream_M_pad_, _round_up((uint32_t)rows, _sarena()->dp().tile_M()));
+    }
+
+    /// The full-size chunks' target, or tail_ for a short chunk. Only a stretch's last chunk is short and chunks
+    /// are issued in order, so tail_ has at most one run in flight and its app is never swapped under a run.
+    target& _stream_target(uint32_t M_pad) {
+        return M_pad < stream_M_pad_ ? _tail_target() : _target(stream_c_);
+    }
+
+    target& _tail_target() {
+        vision_mm_arena* ar = _sarena();
+        if (tail_.arena != ar) {
+            tail_       = target{};
+            tail_.arena = ar;
+            tail_.app   = ar->mgr()->create_app();
+        }
+        return tail_;
+    }
+
     /// Design C is on when its xclbin is loaded, FLM_MINICPM_V_VISION_MM_C is not 0, this op's N fits its 384
     /// tile and it is on A (never B), and the 512-row quantum wastes at most a third more rows than A's
     /// 256 would (M = 256 would pay for 512: measured 20% slower there; from 384 rows up it is equal or better).
@@ -735,9 +766,9 @@ private:
 
     /// The dispatch alone, on the lane's thread (x already flushed by stream_submit, y invalidated by the store).
     void _stream_job(int slot, int rows) {
-        target& t = _target(stream_c_);
+        const uint32_t M_pad = _chunk_M_pad(rows);
+        target& t = _stream_target(M_pad);
         vision_mm_arena* ar = t.arena;
-        const uint32_t M_pad = stream_M_pad_;
         _ensure_seq(t, M_pad, true);   // normally done by prepare()
         VPROF_COUNT(mm_calls);
         const ert_cmd_state st = VPROF_EXPR(mm_dev_us, _dispatch(t, ar->sy(slot), ar->sx(slot)));
@@ -754,9 +785,9 @@ private:
     /// FLM_MINICPM_V_VISION_V2 >= 2: _stream_job split for dispatch_lane::submit_split. The device time is counted from
     /// the later of this issue and the previous wait's end, so two dispatches queued together are not counted twice.
     std::function<void()> _stream_issue(int slot, int rows) {
-        target& t = _target(stream_c_);
+        const uint32_t M_pad = _chunk_M_pad(rows);
+        target& t = _stream_target(M_pad);
         vision_mm_arena* ar = t.arena;
-        const uint32_t M_pad = stream_M_pad_;
         _ensure_seq(t, M_pad, true);
         const bool bg = mcv_q80::vision::vision_v2() >= 5;
         if (bg) {
@@ -854,6 +885,7 @@ private:
     vision_mm_arena*          arena_   = nullptr;   // the primary design of this op (A or B)
     std::string               tag_;
     target                    tgt_[2];
+    target                    tail_;                    // FLM_MINICPM_V_VISION_V2 >= 8: short last chunks
     buffer<bf16>              w_bo_;
     int                       K_ = 0, K_dev_ = 0, N_ = 0;
     mcv_q80::vision::activation   act_ = mcv_q80::vision::activation::none;

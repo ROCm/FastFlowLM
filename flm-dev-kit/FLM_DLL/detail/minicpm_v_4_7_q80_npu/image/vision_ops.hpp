@@ -166,6 +166,9 @@ public:
     /// Reserve `slots` staging slots for chunks of up to `chunk_rows` rows.
     /// Allocates, so serial; grow-only and idempotent.
     virtual void stream_reserve(int chunk_rows, int slots) { (void)chunk_rows; (void)slots; }
+    /// FLM_MINICPM_V_VISION_V2 >= 8: build ahead the sequence of a stretch's short last chunk of `rows` rows (after
+    /// stream_reserve). Like prepare(): optional, safe to call concurrently on DIFFERENT ops.
+    virtual void stream_prepare_tail(int rows) { (void)rows; }
     /// Fp32 x rows -> slot x: bf16 narrow + bfp16 pre-round, what run() does.
     virtual void stream_load_f32(int slot, const float* x, int rows) { (void)slot; (void)x; (void)rows; unsupported(); }
     /// Rows that are already bf16 -> slot x, pre-rounded (the narrow is a no-op,

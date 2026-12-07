@@ -101,6 +101,8 @@ inline int par_threads() {
 ///   6: 5 + four staging slots (chunks in flight) instead of three for the blocks' streamed stretches
 ///   7: 6 + leaner host passes (fc1's gelu from a table, its proven-zero pad columns skipped, a leaner bfp16 pack,
 ///      work handed to the threads dynamically), same bits
+///   8: 7 + a stretch's short last chunk runs at its own size (rounded up to the 512-row tile) on its own sequence,
+///      not at the full chunk size, same bits
 inline int vision_v2() {
     static const int v = [] {
         const char* e = std::getenv("FLM_MINICPM_V_VISION_V2");

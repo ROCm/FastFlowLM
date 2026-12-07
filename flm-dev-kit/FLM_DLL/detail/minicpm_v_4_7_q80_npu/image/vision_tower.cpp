@@ -117,8 +117,15 @@ void vision_tower::_prepare(const std::vector<view_grid>& views, int L) {
     // assembly plus a module/kernel build, so this is a plain parallel loop.
     // Cheap when nothing changed: prepare() is a compare per op.
     VTRACE("h_prepare");
-    struct job { vision::mm_op* op; int M; };
+    struct job { vision::mm_op* op; int M; bool tail = false; };
     std::vector<job> jobs;
+    // FLM_MINICPM_V_VISION_V2 >= 8: each stretch's short last chunk has its own sequence, built here too
+    const bool tails = streamed_ && vision::vision_v2() >= 8;
+    auto add_tail = [&](vision::mm_op* o, int rows) {
+        const int chunk = _chunk_rows(rows);
+        const int last  = rows - (rows - 1) / chunk * chunk;
+        if (tails && last < chunk) jobs.push_back({o, last, true});
+    };
     const int Lq = desc_.use_vit_merger() ? L / 4 : L;
     jobs.push_back({patch_mm_.get(), L});
     // The streamed path runs the four block ops in chunks, so their sequences are
@@ -131,6 +138,7 @@ void vision_tower::_prepare(const std::vector<view_grid>& views, int L) {
         if (streamed_) {
             _stream_prepare(rows, ops, 4, true);
             for (vision::mm_op* o : ops) jobs.push_back({o, _chunk_rows(rows)});
+            for (vision::mm_op* o : ops) add_tail(o, rows);
         } else {
             for (vision::mm_op* o : ops) jobs.push_back({o, rows});
         }
@@ -144,6 +152,8 @@ void vision_tower::_prepare(const std::vector<view_grid>& views, int L) {
             _stream_prepare(Lq, mlp_ops, 2, false);
             for (vision::mm_op* o : full_ops) jobs.push_back({o, _chunk_rows(L)});
             for (vision::mm_op* o : mlp_ops) jobs.push_back({o, _chunk_rows(Lq)});
+            for (vision::mm_op* o : full_ops) add_tail(o, L);
+            for (vision::mm_op* o : mlp_ops) add_tail(o, Lq);
         } else {
             jobs.push_back({vm_ops_.qkv.get(), L});
             jobs.push_back({vm_ops_.proj.get(), L});
@@ -163,7 +173,21 @@ void vision_tower::_prepare(const std::vector<view_grid>& views, int L) {
     if (desc_.use_vit_merger()) attn_->prepare(quarter);
 
 #pragma omp parallel for schedule(dynamic, 1) num_threads(vision::par_threads())
-    for (int j = 0; j < (int)jobs.size(); j++) jobs[(size_t)j].op->prepare(jobs[(size_t)j].M);
+    for (int j = 0; j < (int)jobs.size(); j++) {
+        if (jobs[(size_t)j].tail) jobs[(size_t)j].op->stream_prepare_tail(jobs[(size_t)j].M);
+        else                      jobs[(size_t)j].op->prepare(jobs[(size_t)j].M);
+    }
+    if (tails && vision::prof_enabled()) {
+        // the stretches' row layout, so a run log shows which tail sizes ran
+        std::string s;
+        for (int rows : {L, Lq}) {
+            const int chunk = _chunk_rows(rows), n = (rows + chunk - 1) / chunk, last = rows - (n - 1) * chunk;
+            s += " " + std::to_string(rows) + ":" + std::to_string(n) + "x" + std::to_string(chunk) + ",last " +
+                 std::to_string(last);
+            if (rows == Lq) break;
+        }
+        std::fprintf(stderr, "[vision] stretches rows:chunks x chunk,last rows%s\n", s.c_str());
+    }
 }
 
 void vision_tower::_block(int idx, const std::vector<view_grid>& views, int L) {
