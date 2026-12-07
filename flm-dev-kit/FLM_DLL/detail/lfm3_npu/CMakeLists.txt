@@ -51,6 +51,16 @@ endif()
 file(GLOB SOURCES
     "*.cpp"
 )
+set(SPEC_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/lfm3_speculate.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/speculate/dspark_draft.cpp
+)
+list(APPEND SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/speculate/dspark_draft.cpp)
+if(MSVC)
+    set_source_files_properties(${SPEC_SOURCES} PROPERTIES COMPILE_OPTIONS /fp:precise)
+else()
+    set_source_files_properties(${SPEC_SOURCES} PROPERTIES COMPILE_OPTIONS -fno-fast-math)
+endif()
 
 # Only include the specific headers needed for lfm3_npu
 set(HEADERS

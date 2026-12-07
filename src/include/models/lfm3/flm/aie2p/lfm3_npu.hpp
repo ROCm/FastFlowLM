@@ -64,6 +64,11 @@ public:
     int get_current_context_length() override;
     int checkpoint() override;
     int restore() override;
+
+    /// \brief Load DSpark weights before prefill.
+    void load_dspark(const std::string& package_dir);
+    /// \brief Generate up to max_tokens after the pending anchor. The final output remains pending.
+    std::vector<int> speculate_greedy(int anchor, int max_tokens, int eos_token_id);
 private:
     struct Impl;
     Impl* _impl;

@@ -86,12 +86,14 @@ else
 LDFLAGS += -lxrt_coreutil ../../../../src/lib/xrt/libaiebu.a
 endif
 
-SOURCES = $(wildcard *.cpp)
+SPEC_SOURCES := lfm3_speculate.cpp speculate/dspark_draft.cpp
+SPEC_OBJECTS := $(addprefix $(BUILD_DIR)/,$(SPEC_SOURCES:.cpp=.o))
+SOURCES = $(filter-out $(SPEC_SOURCES),$(wildcard *.cpp))
 
 HEADERS = $(wildcard *.hpp)
 HEADERS += $(wildcard ../include/*.hpp)
 
-DEPS := $(SOURCES:.cpp=.d)
+DEPS := $(SOURCES:.cpp=.d) $(SPEC_OBJECTS:.o=.d)
 
 all: directories $(TARGET)
 	cp $(TARGET) $(FINAL_LIB_DIR)
@@ -100,9 +102,13 @@ directories:
 	mkdir -p $(FINAL_LIB_DIR)
 	mkdir -p $(BIN_DIR)
 	mkdir -p $(LIB_DIR)
+	mkdir -p $(BUILD_DIR)/speculate
 
-$(TARGET): $(SOURCES)
+$(TARGET): $(SOURCES) $(SPEC_OBJECTS) | directories
 	$(CXX) $(LIB_FLAGS) -o $@ $^ $(LDFLAGS)
+
+$(SPEC_OBJECTS): $(BUILD_DIR)/%.o: %.cpp | directories
+	$(CXX) $(CXX_FLAGS) -fno-fast-math -c -o $@ $<
 
 
 clean:

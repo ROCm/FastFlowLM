@@ -7,6 +7,7 @@
 #include "lfm3_model_def.hpp"
 #include "lfm3_prefill.hpp"
 #include "lfm3_npu_sequence.hpp"
+#include "lfm3_speculate.hpp"
 #include "utils/kv_rows_state.hpp"
 
 struct lfm3_npu::Impl {
@@ -24,6 +25,16 @@ struct lfm3_npu::Impl {
     int get_current_context_length() { return this->ctx; }
     int checkpoint();
     int restore();
+
+    std::unique_ptr<lfm3_dspark::speculation> spec;
+    void load_dspark(const std::string& package_dir);
+    std::vector<int> speculate_greedy(int anchor, int max_tokens, int eos_token_id);
+    bool begin_dspark_taps(int rows);
+    static int dspark_tap_slot(int layer);
+    void record_dspark_tap(int slot, const uint16_t* values, int rows);
+    void rewind_dspark_taps(int length);
+    void save_dspark_taps(hybrid_engine_state& state) const;
+    void restore_dspark_taps(const hybrid_engine_state& state);
 
     kv_row_layout kv_layout() const;
     std::unique_ptr<hybrid_engine_state> new_state();
