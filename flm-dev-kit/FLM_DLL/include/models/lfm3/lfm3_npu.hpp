@@ -68,6 +68,11 @@ public:
     int checkpoint() override;
     int restore() override;
 
+    /// \brief Load DSpark weights before prefill.
+    void load_dspark(const std::string& package_dir);
+    /// \brief Generate up to max_tokens after the pending anchor. The final output remains pending.
+    std::vector<int> speculate_greedy(int anchor, int max_tokens, int eos_token_id);
+
     // ---- saved states (see flm_state_api.h) --------------------------------
     // A state holds the K-1 conv history rows of every convolution layer (not rewindable: valid at exactly the length it
     // was read at) and the K/V rows of the attention layers (sliding-window layers keep all rows too: the cache is linear).

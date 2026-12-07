@@ -233,6 +233,7 @@ buffer<bf16> lfm3_npu::Impl::decode_token(int id) {
         prof_seqgen += ms(tg0, clk::now());
     }
 
+    const bool capture_taps = begin_dspark_taps(1);
     for (uint32_t li = 0; li < desc.num_hidden_layers; li++) {
         const auto t0 = clk::now();
         const lfm3_layer_weights& w = layers[li];
@@ -344,6 +345,13 @@ buffer<bf16> lfm3_npu::Impl::decode_token(int id) {
             dev_valid = false;
             decode_stats_ms_host += ms(t0, clk::now());
         }
+        if (capture_taps) {
+            const int slot = dspark_tap_slot(li);
+            if (slot >= 0) {
+                need_host();
+                record_dspark_tap(slot, x.data(), 1);
+            }
+        }
     }
 
     // lm_head on the NPU; while it runs, build the sequences of the next token (they only depend on the context length)
@@ -352,6 +360,7 @@ buffer<bf16> lfm3_npu::Impl::decode_token(int id) {
     static const bool no_overlap = std::getenv("LFM3_NO_OVERLAP") != nullptr;       // bisect: generate the next sequences after the lm_head
     lm_run.start();
     ctx += 1;
+    if (capture_taps) spec->tap_length = ctx;
     note_context();
     decode_stats_tokens++;
     if (no_overlap) flm::npu::wait_for_completion(lm_run, "lfm3 lm_head");
