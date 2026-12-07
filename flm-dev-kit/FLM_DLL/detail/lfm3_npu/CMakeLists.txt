@@ -52,10 +52,11 @@ file(GLOB SOURCES
     "*.cpp"
 )
 set(SPEC_SOURCES
-    ${CMAKE_CURRENT_SOURCE_DIR}/lfm3_speculate.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/verify/lfm3_verify.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/speculate/dspark_draft.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/speculate/dspark_matmul.cpp
 )
-list(APPEND SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/speculate/dspark_draft.cpp)
+list(APPEND SOURCES ${SPEC_SOURCES})
 if(MSVC)
     set_source_files_properties(${SPEC_SOURCES} PROPERTIES COMPILE_OPTIONS /fp:precise)
 else()
@@ -103,7 +104,7 @@ target_compile_definitions(lfm3_npu PUBLIC
 
 # Enhanced compiler options for AVX2
 target_compile_options(lfm3_npu PUBLIC
-    $<$<BOOL:${MSVC}>:/arch:AVX512 /O2 /fp:fast>
+    $<$<BOOL:${MSVC}>:/arch:AVX512 /O2 /fp:fast /openmp>
     $<$<NOT:$<BOOL:${MSVC}>>:-mavx512f -mavx512vl -mavx512bw -mavx512dq -mfma -O2>
 )
 

@@ -9,6 +9,8 @@
 #include <memory>
 #include <string>
 
+class npu_xclbin_manager;
+
 namespace lfm3_dspark {
 
 inline constexpr int kHidden = 2048, kVocab = 128000;
@@ -21,6 +23,7 @@ class drafter {
 public:
     explicit drafter(const std::string& package_dir);
     ~drafter();
+    void load_npu(npu_xclbin_manager& manager, const std::string& xclbin);
 
     void reset();
     int context_length() const;

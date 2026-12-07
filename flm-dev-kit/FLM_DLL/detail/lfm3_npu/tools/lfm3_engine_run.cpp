@@ -8,8 +8,10 @@
 //     ids-file: whitespace separated token ids (one prompt)
 //     logits-out: float32 little endian, vocab values
 //   prints: load_ms, prefill_ms, decode tok/s, and the greedy token ids on one line ("greedy: ...")
-//   --spec --draft DIR (or LFM3_SPEC=host with --draft DIR) enables DSpark with sequential target verification.
+//   --spec --draft DIR enables DSpark with sequential target verification. LFM3_SPEC=host selects the CPU drafter.
 //   With no --draft, read the draft weights and configuration from --pkg.
+//   --lm8-input FILE compares the NPU and CPU heads using consecutive BF16 blocks of eight 2048-wide hidden rows.
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -27,12 +29,61 @@ static double ms_since(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
 }
 
+static int check_lm8(lfm3_npu& engine, const std::string& path) {
+    constexpr int tokens = 8, hidden = 2048, vocab = 128000;
+    std::ifstream in(path, std::ios::binary);
+    buffer<bf16> x(tokens * hidden);
+    const auto bytes = static_cast<std::streamsize>(x.size() * sizeof(bf16));
+    double total_ms = 0.0, min_cosine = 1.0;
+    int batches = 0, matches = 0, non_tie = 0, non_tie_matches = 0;
+    while (in.read(reinterpret_cast<char*>(x.data()), bytes)) {
+        const auto cpu = engine.run_lm_head_8(x, false);
+        if (!batches) engine.run_lm_head_8(x, true);
+        const auto start = std::chrono::steady_clock::now();
+        const auto npu = engine.run_lm_head_8(x, true);
+        total_ms += ms_since(start);
+        ++batches;
+        for (int row = 0; row < tokens; ++row) {
+            const auto* a = cpu.data() + static_cast<size_t>(row) * vocab;
+            const auto* b = npu.data() + static_cast<size_t>(row) * vocab;
+            double xy = 0, xx = 0, yy = 0;
+            int ia = 0, ib = 0;
+            float a1 = -INFINITY, a2 = -INFINITY, b1 = -INFINITY;
+            for (int i = 0; i < vocab; ++i) {
+                const float av = static_cast<float>(a[i]), bv = static_cast<float>(b[i]);
+                xy += static_cast<double>(av) * bv;
+                xx += static_cast<double>(av) * av;
+                yy += static_cast<double>(bv) * bv;
+                if (av > a1) { a2 = a1; a1 = av; ia = i; }
+                else if (av > a2) { a2 = av; }
+                if (bv > b1) { b1 = bv; ib = i; }
+            }
+            const double cosine = xx > 0.0 && yy > 0.0 ? xy / std::sqrt(xx * yy) : (xx == yy ? 1.0 : 0.0);
+            min_cosine = std::min(min_cosine, cosine);
+            matches += ia == ib;
+            if (a1 - a2 >= 0.05f) {
+                ++non_tie;
+                non_tie_matches += ia == ib;
+            }
+        }
+    }
+    if (!batches || !in.eof() || in.gcount()) {
+        std::fprintf(stderr, "invalid lm_head_8 input: %s\n", path.c_str());
+        return 2;
+    }
+    const int rows = batches * tokens;
+    const double mean_ms = total_ms / batches;
+    std::printf("lm_head_8: %.3f ms, min cosine %.7f, argmax %d/%d (non-tie %d/%d)\n",
+                mean_ms, min_cosine, matches, rows, non_tie_matches, non_tie);
+    return mean_ms > 5.2 || min_cosine < 0.9999 || non_tie_matches < non_tie * 0.995;
+}
+
 int main(int argc, char** argv) {
-    std::string pkg, ids_file, logits_out, draft_pkg;
+    std::string pkg, ids_file, logits_out, draft_pkg, lm8_input;
     int greedy = 0, max_length = 4096;
     int eos_token_id = 124900;   // <|im_end|>
     const char* spec_mode = std::getenv("LFM3_SPEC");
-    bool use_spec = spec_mode && std::strcmp(spec_mode, "host") == 0;
+    bool use_spec = spec_mode && (std::strcmp(spec_mode, "host") == 0 || std::strcmp(spec_mode, "npu") == 0);
     bool split_prefill = false, use_npu = false;
     std::string xroot, teacher_file, trace_out;
     int grow_to = 0;
@@ -47,6 +98,7 @@ int main(int argc, char** argv) {
         else if (a == "--max-length") max_length = std::stoi(next());
         else if (a == "--spec") use_spec = true;
         else if (a == "--draft") draft_pkg = next();
+        else if (a == "--lm8-input") lm8_input = next();
         else if (a == "--eos-token") eos_token_id = std::stoi(next());
         else if (a == "--state-test") state_test = true;              // saved-state API: read, decode, write back, decode again; split restore after clear_context
         else if (a == "--ckpt-test") ckpt_test = true;                // checkpoint after the prefill, decode N, restore, decode N again: must match
@@ -84,6 +136,7 @@ int main(int argc, char** argv) {
     engine.load_weights(q4nx);
     if (use_spec) engine.load_dspark(draft_pkg.empty() ? pkg : draft_pkg);
     std::fprintf(stderr, "load_ms,%.0f\n", ms_since(t));
+    if (!lm8_input.empty()) return check_lm8(engine, lm8_input);
 
     t = std::chrono::steady_clock::now();
     buffer<bf16> logits;

@@ -70,6 +70,8 @@ public:
 
     /// \brief Load DSpark weights before prefill.
     void load_dspark(const std::string& package_dir);
+    /// \brief Run the target's final norm and projection on 8 hidden rows.
+    buffer<bf16> run_lm_head_8(const buffer<bf16>& hidden, bool on_npu);
     /// \brief Generate up to max_tokens after the pending anchor. The final output remains pending.
     std::vector<int> speculate_greedy(int anchor, int max_tokens, int eos_token_id);
 

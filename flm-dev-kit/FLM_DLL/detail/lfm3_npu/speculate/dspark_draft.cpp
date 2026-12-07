@@ -3,6 +3,7 @@
 /// \file dspark_draft.cpp
 /// \brief Load DSpark weights and run context projection, block attention and the Markov head.
 #include "dspark_draft.hpp"
+#include "dspark_matmul.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -11,6 +12,9 @@
 #include <filesystem>
 #include <fstream>
 #include <immintrin.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <stdexcept>
 #include <vector>
 
@@ -23,8 +27,17 @@ namespace {
 constexpr int kHeads = 16, kKVHeads = 4, kHeadDim = 128, kKVWidth = kKVHeads * kHeadDim;
 constexpr int kLayers = 4, kFFN = 6144, kWindow = 256, kDraftVocab = 32000, kMarkovRank = 256;
 constexpr int kQ4Rows = 32, kQ4Cols = 256, kQ4Bytes = 4736;
-constexpr int kBFPGroup = 8, kBFPBytes = 9, kExtendRows = 32;
+constexpr int kBFPGroup = 8, kBFPBytes = 9, kExtendRows = 32, kMaxDraftThreads = 8;
 using shape = std::vector<size_t>;
+
+// Hybrid CPUs (e.g. Zen 5 + Zen 5c) stall on short OpenMP barriers when spawning >8 threads.
+int draft_threads() {
+#ifdef _OPENMP
+    return std::max(1, std::min(omp_get_max_threads(), kMaxDraftThreads));
+#else
+    return 1;
+#endif
+}
 
 float bf2f(uint16_t v) { return std::bit_cast<float>(static_cast<uint32_t>(v) << 16); }
 
@@ -43,6 +56,27 @@ float dot_bf16(const uint16_t* a, const float* b, int n) {
         sum = _mm512_fmadd_ps(x, _mm512_loadu_ps(b + i), sum);
     }
     return _mm512_reduce_add_ps(sum);
+}
+
+float dot_i8(const int8_t* a, const float* b) {
+    __m512 lo = _mm512_setzero_ps(), hi = _mm512_setzero_ps();
+    for (int i = 0; i < kMarkovRank; i += 32) {
+        const auto w = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i));
+        const auto w0 = _mm512_cvtepi8_epi32(_mm256_castsi256_si128(w));
+        const auto w1 = _mm512_cvtepi8_epi32(_mm256_extracti128_si256(w, 1));
+        lo = _mm512_fmadd_ps(_mm512_cvtepi32_ps(w0), _mm512_loadu_ps(b + i), lo);
+        hi = _mm512_fmadd_ps(_mm512_cvtepi32_ps(w1), _mm512_loadu_ps(b + i + 16), hi);
+    }
+    return _mm512_reduce_add_ps(_mm512_add_ps(lo, hi));
+}
+
+struct choice {
+    float score = -INFINITY;
+    int id = 0;
+};
+
+choice better(choice a, choice b) {
+    return b.score > a.score || (b.score == a.score && b.id < a.id) ? b : a;
 }
 
 void rms(float* out, const float* x, const uint16_t* weight, int n, float eps) {
@@ -86,7 +120,7 @@ struct matrix {
 
 std::vector<float> linear(const matrix& w, const std::vector<float>& x, int rows) {
     std::vector<float> out(static_cast<size_t>(rows) * w.rows);
-#pragma omp parallel
+#pragma omp parallel num_threads(draft_threads())
     {
         std::vector<float> weight(w.cols);
 #pragma omp for schedule(static)
@@ -99,10 +133,21 @@ std::vector<float> linear(const matrix& w, const std::vector<float>& x, int rows
     return out;
 }
 
+void project_into(dspark_matmul& backend, int id, const float* in, int rows, float* out) {
+    backend.run(id, in, rows, out);
+}
+
+std::vector<float> project(dspark_matmul& backend, int id, const std::vector<float>& in, int rows, int width) {
+    std::vector<float> out(static_cast<size_t>(rows) * width);
+    backend.run(id, in.data(), rows, out.data());
+    return out;
+}
+
 struct layer {
     matrix q, k, v, o, gate, up, down;
     const uint16_t *input_norm, *post_norm, *q_norm, *k_norm;
     bool sliding;
+    int qkv_id = -1, out_id = -1, gate_up_id = -1, down_id = -1;
     std::vector<float> keys, values;
 };
 
@@ -117,11 +162,16 @@ struct drafter::Impl {
     std::vector<float> rope;
     float eps;
     int mask_token, length = 0;
+    std::unique_ptr<dspark_matmul> backend;
+    int fc_id = -1, kv_id = -1, head_id = -1;
+    std::vector<int8_t> markov_i8;
+    std::vector<float> markov_scale;
+    // Reusable draft scratch buffers to avoid per-cycle heap allocation.
+    mutable std::vector<float> s_x, s_h, s_qkv, s_q, s_k, s_v, s_attn, s_mix, s_gu, s_gate, s_down, s_logits;
 
     explicit Impl(const std::string& package_dir);
     void norm_rope(float* x, const uint16_t* norm, int heads, int pos) const;
-    std::vector<float> attention(const layer& l, const std::vector<float>& q, const std::vector<float>& k,
-                                 const std::vector<float>& v) const;
+    void attention(const layer& l, const float* q, const float* k, const float* v, float* out) const;
 };
 
 drafter::Impl::Impl(const std::string& package_dir) {
@@ -247,11 +297,10 @@ void drafter::Impl::norm_rope(float* x, const uint16_t* norm, int heads, int pos
     }
 }
 
-std::vector<float> drafter::Impl::attention(const layer& l, const std::vector<float>& q, const std::vector<float>& k,
-                                          const std::vector<float>& v) const {
+void drafter::Impl::attention(const layer& l, const float* q, const float* k, const float* v, float* out) const {
     constexpr float scale = 0.08838834764831845f; // 1 / sqrt(128)
-    std::vector<float> out(static_cast<size_t>(kBlockSize) * kHidden);
-#pragma omp parallel for schedule(static)
+    std::fill_n(out, static_cast<size_t>(kBlockSize) * kHidden, 0.0f);
+#pragma omp parallel for schedule(static) num_threads(draft_threads())
     for (int i = 0; i < kBlockSize * kHeads; ++i) {
         const int row = i / kHeads, anchor = length;
         const int head_offset = (i % kHeads) / (kHeads / kKVHeads) * kHeadDim;
@@ -260,33 +309,78 @@ std::vector<float> drafter::Impl::attention(const layer& l, const std::vector<fl
         const int last = anchor + (l.sliding ? row + 1 : kBlockSize);
         const auto key = [&](int p) {
             return (p < anchor ? l.keys.data() + static_cast<size_t>(l.sliding ? p % kWindow : p) * kKVWidth
-                               : k.data() + static_cast<size_t>(p - anchor) * kKVWidth) + head_offset;
+                               : k + static_cast<size_t>(p - anchor) * kKVWidth) + head_offset;
         };
         const auto value = [&](int p) {
             return (p < anchor ? l.values.data() + static_cast<size_t>(l.sliding ? p % kWindow : p) * kKVWidth
-                               : v.data() + static_cast<size_t>(p - anchor) * kKVWidth) + head_offset;
+                               : v + static_cast<size_t>(p - anchor) * kKVWidth) + head_offset;
         };
-        std::vector<float> scores(last - first);
-        for (int p = first; p < last; ++p)
-            scores[p - first] = scale * dot(q.data() + static_cast<size_t>(i) * kHeadDim, key(p), kHeadDim);
-        const float max_score = *std::max_element(scores.begin(), scores.end());
-        float sum = 0;
-        for (float& score : scores) {
-            score = std::exp(score - max_score);
-            sum += score;
-        }
-        float* dst = out.data() + static_cast<size_t>(i) * kHeadDim;
+        const int span = last - first;
+        std::array<float, kWindow + kBlockSize> stack_scores;
+        std::vector<float> heap_scores;
+        float* scores = span <= static_cast<int>(stack_scores.size())
+            ? stack_scores.data()
+            : (heap_scores.resize(static_cast<size_t>(span)), heap_scores.data());
+        float max_score = -INFINITY;
         for (int p = first; p < last; ++p) {
-            const float prob = scores[p - first] / sum;
+            const float s = scale * dot(q + static_cast<size_t>(i) * kHeadDim, key(p), kHeadDim);
+            scores[p - first] = s;
+            if (s > max_score) max_score = s;
+        }
+        float sum = 0;
+        for (int idx = 0; idx < span; ++idx) {
+            scores[idx] = std::exp(scores[idx] - max_score);
+            sum += scores[idx];
+        }
+        const float inv_sum = 1.0f / sum;
+        float* dst = out + static_cast<size_t>(i) * kHeadDim;
+        for (int p = first; p < last; ++p) {
+            const float prob = scores[p - first] * inv_sum;
             const float* src = value(p);
             for (int j = 0; j < kHeadDim; ++j) dst[j] += prob * src[j];
         }
     }
-    return out;
 }
 
 drafter::drafter(const std::string& package_dir) : impl_(std::make_unique<Impl>(package_dir)) {}
 drafter::~drafter() = default;
+
+void drafter::load_npu(npu_xclbin_manager& manager, const std::string& xclbin) {
+    auto& s = *impl_;
+    auto backend = std::make_unique<dspark_matmul>(manager, xclbin);
+    auto add = [&](std::initializer_list<const matrix*> weights) {
+        std::vector<dspark_matmul::part> parts;
+        for (const auto* w : weights) parts.push_back({w->data, w->rows});
+        return backend->add(parts, (*weights.begin())->cols, s.fc.q4k);
+    };
+    s.fc_id = add({&s.fc});
+    s.kv_id = add({&s.layers[0].k, &s.layers[0].v, &s.layers[1].k, &s.layers[1].v,
+                   &s.layers[2].k, &s.layers[2].v, &s.layers[3].k, &s.layers[3].v});
+    for (auto& l : s.layers) {
+        l.qkv_id = add({&l.q, &l.k, &l.v});
+        l.out_id = add({&l.o});
+        l.gate_up_id = add({&l.gate, &l.up});
+        l.down_id = add({&l.down});
+    }
+    s.head_id = add({&s.lm_head});
+    backend->upload();
+
+    // One symmetric scale per output row keeps the dense Markov projection in the host L3 cache.
+    s.markov_i8.resize(static_cast<size_t>(kDraftVocab) * kMarkovRank);
+    s.markov_scale.resize(kDraftVocab);
+#pragma omp parallel for schedule(static) num_threads(draft_threads())
+    for (int j = 0; j < kDraftVocab; ++j) {
+        const size_t offset = static_cast<size_t>(j) * kMarkovRank;
+        const auto* src = s.markov_w2 + offset;
+        float magnitude = 0.0f;
+        for (int i = 0; i < kMarkovRank; ++i) magnitude = std::max(magnitude, std::abs(bf2f(src[i])));
+        s.markov_scale[j] = magnitude / 127.0f;
+        const float inv = magnitude > 0.0f ? 127.0f / magnitude : 0.0f;
+        for (int i = 0; i < kMarkovRank; ++i)
+            s.markov_i8[offset + i] = static_cast<int8_t>(std::nearbyint(bf2f(src[i]) * inv));
+    }
+    s.backend = std::move(backend);
+}
 void drafter::reset() { impl_->length = 0; }
 int drafter::context_length() const { return impl_->length; }
 
@@ -297,25 +391,31 @@ void drafter::extend(const uint16_t* taps, int rows) {
         const uint16_t* src = taps + static_cast<size_t>(begin) * kTapWidth;
         std::vector<float> x(static_cast<size_t>(n) * kTapWidth);
         std::transform(src, src + x.size(), x.begin(), bf2f);
-        auto h = linear(s.fc, x, n);
+        // Long prefill chunks reuse each CPU weight row across all their input rows.
+        auto* backend = n <= kBlockSize ? s.backend.get() : nullptr;
+        auto h = backend ? project(*backend, s.fc_id, x, n, kHidden) : linear(s.fc, x, n);
         for (int i = 0; i < n; ++i) {
             float* row = h.data() + static_cast<size_t>(i) * kHidden;
             rms(row, row, s.hidden_norm, kHidden, s.eps);
         }
-        for (auto& l : s.layers) {
-            const auto v = linear(l.v, h, n);
-            auto k = linear(l.k, h, n);
+        constexpr int kv_stride = kLayers * 2 * kKVWidth;
+        auto kv = backend ? project(*backend, s.kv_id, h, n, kv_stride) : std::vector<float>{};
+        for (int li = 0; li < kLayers; ++li) {
+            auto& l = s.layers[li];
+            const auto v = backend ? std::vector<float>{} : linear(l.v, h, n);
+            auto k = backend ? std::vector<float>{} : linear(l.k, h, n);
             if (!l.sliding) {
                 l.keys.resize(static_cast<size_t>(s.length + n) * kKVWidth);
                 l.values.resize(static_cast<size_t>(s.length + n) * kKVWidth);
             }
             for (int i = 0; i < n; ++i) {
                 const int pos = s.length + i, slot = l.sliding ? pos % kWindow : pos;
-                float* krow = k.data() + static_cast<size_t>(i) * kKVWidth;
+                float* krow = backend ? kv.data() + static_cast<size_t>(i) * kv_stride + static_cast<size_t>(li) * 2 * kKVWidth
+                                      : k.data() + static_cast<size_t>(i) * kKVWidth;
+                const float* vrow = backend ? krow + kKVWidth : v.data() + static_cast<size_t>(i) * kKVWidth;
                 s.norm_rope(krow, l.k_norm, kKVHeads, pos);
                 std::copy_n(krow, kKVWidth, l.keys.data() + static_cast<size_t>(slot) * kKVWidth);
-                std::copy_n(v.data() + static_cast<size_t>(i) * kKVWidth, kKVWidth,
-                            l.values.data() + static_cast<size_t>(slot) * kKVWidth);
+                std::copy_n(vrow, kKVWidth, l.values.data() + static_cast<size_t>(slot) * kKVWidth);
             }
         }
         s.length += n;
@@ -324,7 +424,26 @@ void drafter::extend(const uint16_t* taps, int rows) {
 
 int drafter::draft(int anchor, const uint16_t* embeddings, int count, float min_confidence, int* out) const {
     const auto& s = *impl_;
-    std::vector<float> x(static_cast<size_t>(kBlockSize) * kHidden), h(x.size());
+    constexpr size_t kBlockHidden = static_cast<size_t>(kBlockSize) * kHidden;
+    constexpr size_t kBlockKV = static_cast<size_t>(kBlockSize) * kKVWidth;
+    constexpr size_t kBlockFFN = static_cast<size_t>(kBlockSize) * kFFN;
+    constexpr int kQKVStride = kHidden + 2 * kKVWidth;
+    if (s.s_x.empty()) {
+        s.s_x.resize(kBlockHidden);
+        s.s_h.resize(kBlockHidden);
+        s.s_qkv.resize(static_cast<size_t>(kBlockSize) * kQKVStride);
+        s.s_q.resize(kBlockHidden);
+        s.s_k.resize(kBlockKV);
+        s.s_v.resize(kBlockKV);
+        s.s_attn.resize(kBlockHidden);
+        s.s_mix.resize(kBlockHidden);
+        s.s_gu.resize(kBlockFFN * 2);
+        s.s_gate.resize(kBlockFFN);
+        s.s_down.resize(kBlockHidden);
+        s.s_logits.resize(static_cast<size_t>(kMaxDraft) * kDraftVocab);
+    }
+    auto& x = s.s_x;
+    auto& h = s.s_h;
     for (int i = 0; i < kBlockSize; ++i) {
         const uint16_t* emb = embeddings + static_cast<size_t>(i == 0 ? anchor : s.mask_token) * kHidden;
         std::transform(emb, emb + kHidden, x.data() + static_cast<size_t>(i) * kHidden, bf2f);
@@ -333,23 +452,45 @@ int drafter::draft(int anchor, const uint16_t* embeddings, int count, float min_
         for (int i = 0; i < kBlockSize; ++i)
             rms(h.data() + static_cast<size_t>(i) * kHidden, x.data() + static_cast<size_t>(i) * kHidden, l.input_norm,
                 kHidden, s.eps);
-        auto q = linear(l.q, h, kBlockSize);
-        auto k = linear(l.k, h, kBlockSize);
-        const auto v = linear(l.v, h, kBlockSize);
-        for (int i = 0; i < kBlockSize; ++i) {
-            s.norm_rope(q.data() + static_cast<size_t>(i) * kHidden, l.q_norm, kHeads, s.length + i);
-            s.norm_rope(k.data() + static_cast<size_t>(i) * kKVWidth, l.k_norm, kKVHeads, s.length + i);
+        if (s.backend) {
+            project_into(*s.backend, l.qkv_id, h.data(), kBlockSize, s.s_qkv.data());
+            for (int i = 0; i < kBlockSize; ++i) {
+                const auto* row = s.s_qkv.data() + static_cast<size_t>(i) * kQKVStride;
+                std::copy_n(row, kHidden, s.s_q.data() + static_cast<size_t>(i) * kHidden);
+                std::copy_n(row + kHidden, kKVWidth, s.s_k.data() + static_cast<size_t>(i) * kKVWidth);
+                std::copy_n(row + kHidden + kKVWidth, kKVWidth, s.s_v.data() + static_cast<size_t>(i) * kKVWidth);
+            }
+        } else {
+            s.s_q = linear(l.q, h, kBlockSize);
+            s.s_k = linear(l.k, h, kBlockSize);
+            s.s_v = linear(l.v, h, kBlockSize);
         }
-        const auto mix = linear(l.o, s.attention(l, q, k, v), kBlockSize);
-        for (size_t i = 0; i < x.size(); ++i) x[i] += mix[i];
+        for (int i = 0; i < kBlockSize; ++i) {
+            s.norm_rope(s.s_q.data() + static_cast<size_t>(i) * kHidden, l.q_norm, kHeads, s.length + i);
+            s.norm_rope(s.s_k.data() + static_cast<size_t>(i) * kKVWidth, l.k_norm, kKVHeads, s.length + i);
+        }
+        s.attention(l, s.s_q.data(), s.s_k.data(), s.s_v.data(), s.s_attn.data());
+        if (s.backend) project_into(*s.backend, l.out_id, s.s_attn.data(), kBlockSize, s.s_mix.data());
+        else s.s_mix = linear(l.o, s.s_attn, kBlockSize);
+        for (size_t i = 0; i < kBlockHidden; ++i) x[i] += s.s_mix[i];
         for (int i = 0; i < kBlockSize; ++i)
             rms(h.data() + static_cast<size_t>(i) * kHidden, x.data() + static_cast<size_t>(i) * kHidden, l.post_norm,
                 kHidden, s.eps);
-        auto gate = linear(l.gate, h, kBlockSize);
-        const auto up = linear(l.up, h, kBlockSize);
-        for (size_t i = 0; i < gate.size(); ++i) gate[i] = gate[i] / (1.0f + std::exp(-gate[i])) * up[i];
-        const auto down = linear(l.down, gate, kBlockSize);
-        for (size_t i = 0; i < x.size(); ++i) x[i] += down[i];
+        if (s.backend) {
+            project_into(*s.backend, l.gate_up_id, h.data(), kBlockSize, s.s_gu.data());
+            for (int i = 0; i < kBlockSize; ++i) {
+                const auto* g = s.s_gu.data() + static_cast<size_t>(i) * 2 * kFFN;
+                float* dst = s.s_gate.data() + static_cast<size_t>(i) * kFFN;
+                for (int j = 0; j < kFFN; ++j) dst[j] = g[j] / (1.0f + std::exp(-g[j])) * g[kFFN + j];
+            }
+            project_into(*s.backend, l.down_id, s.s_gate.data(), kBlockSize, s.s_down.data());
+        } else {
+            s.s_gate = linear(l.gate, h, kBlockSize);
+            const auto up = linear(l.up, h, kBlockSize);
+            for (size_t i = 0; i < kBlockFFN; ++i) s.s_gate[i] = s.s_gate[i] / (1.0f + std::exp(-s.s_gate[i])) * up[i];
+            s.s_down = linear(l.down, s.s_gate, kBlockSize);
+        }
+        for (size_t i = 0; i < kBlockHidden; ++i) x[i] += s.s_down[i];
     }
     for (int i = 0; i < count; ++i)
         rms(h.data() + static_cast<size_t>(i) * kHidden, x.data() + static_cast<size_t>(i) * kHidden, s.final_norm,
@@ -367,17 +508,36 @@ int drafter::draft(int anchor, const uint16_t* embeddings, int count, float min_
     };
     embed_markov(anchor);
     if (!confident(0)) return 0;
-    auto logits = linear(s.lm_head, h, count);
+    if (s.backend) project_into(*s.backend, s.head_id, h.data(), count, s.s_logits.data());
+    else s.s_logits = linear(s.lm_head, h, count);
+    const int nthreads = draft_threads();
     for (int i = 0; i < count; ++i) {
         if (i > 0) {
             embed_markov(out[i - 1]);
             if (!confident(i)) return i;
         }
-        float* row = logits.data() + static_cast<size_t>(i) * kDraftVocab;
-#pragma omp parallel for schedule(static)
-        for (int j = 0; j < kDraftVocab; ++j)
-            row[j] += dot_bf16(s.markov_w2 + static_cast<size_t>(j) * kMarkovRank, markov.data(), kMarkovRank);
-        out[i] = s.token_ids[std::max_element(row, row + kDraftVocab) - row];
+        const float* row = s.s_logits.data() + static_cast<size_t>(i) * kDraftVocab;
+        std::array<choice, kMaxDraftThreads> partial{};
+#pragma omp parallel num_threads(nthreads)
+        {
+#ifdef _OPENMP
+            const int tid = omp_get_thread_num();
+#else
+            const int tid = 0;
+#endif
+            choice local;
+#pragma omp for schedule(static) nowait
+            for (int j = 0; j < kDraftVocab; ++j) {
+                const size_t offset = static_cast<size_t>(j) * kMarkovRank;
+                const float bias = s.backend ? s.markov_scale[j] * dot_i8(s.markov_i8.data() + offset, markov.data())
+                                             : dot_bf16(s.markov_w2 + offset, markov.data(), kMarkovRank);
+                local = better(local, {row[j] + bias, j});
+            }
+            partial[tid] = local;
+        }
+        choice best;
+        for (int t = 0; t < nthreads; ++t) best = better(best, partial[t]);
+        out[i] = s.token_ids[best.id];
     }
     return count;
 }
