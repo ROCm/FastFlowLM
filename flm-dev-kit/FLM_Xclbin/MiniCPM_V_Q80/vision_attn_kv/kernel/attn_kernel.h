@@ -388,28 +388,28 @@ void _attn_fv(T_out *__restrict pY, T_in *__restrict pS, T_in *__restrict pV) {
     }
 }
 
+// 1 / l per row. aie::inv is a scalar instruction per element; a short rolled loop keeps the code small.
 void calculate_l(float *l) {
-    for (int i = 0; i < lq / 32; i++){
-        aie::vector<float, 32> l_vec = aie::load_v<32>(l);
+    _Pragma("clang loop unroll(disable)")
+    for (int i = 0; i < lq / 8; i++){
+        aie::vector<float, 8> l_vec = aie::load_v<8>(l);
         l_vec = aie::inv(l_vec);
         aie::store_v(l, l_vec);
-        l += 32;
+        l += 8;
     }
 }
 
+// o (8 rows x 8 columns, bf16) = y * (1 / l): each row's 1 / l repeated over its 8 columns, built by three
+// self-interleaves of the 8 values instead of eight broadcasts and inserts.
 void scale_div_aie(bf16* o, float *l, float *y) {
     constexpr int vec_factor = 64;
-
-    aie::vector<float, 8> L0 = aie::broadcast<float, 8>(l[0]);
-    aie::vector<float, 8> L1 = aie::broadcast<float, 8>(l[1]);
-    aie::vector<float, 8> L2 = aie::broadcast<float, 8>(l[2]);
-    aie::vector<float, 8> L3 = aie::broadcast<float, 8>(l[3]);
-    aie::vector<float, 8> L4 = aie::broadcast<float, 8>(l[4]);
-    aie::vector<float, 8> L5 = aie::broadcast<float, 8>(l[5]);
-    aie::vector<float, 8> L6 = aie::broadcast<float, 8>(l[6]);
-    aie::vector<float, 8> L7 = aie::broadcast<float, 8>(l[7]);
-
-    auto LL00 = aie::concat(L0, L1, L2, L3, L4, L5, L6, L7);
+    const aie::vector<float, 8> L8 = aie::load_v<8>(l);
+    const auto L16 = aie::interleave_zip(L8, L8, 1);
+    const aie::vector<float, 16> L16v = aie::concat(L16.first, L16.second);
+    const auto L32 = aie::interleave_zip(L16v, L16v, 2);
+    const aie::vector<float, 32> L32v = aie::concat(L32.first, L32.second);
+    const auto L64 = aie::interleave_zip(L32v, L32v, 4);
+    const aie::vector<float, vec_factor> LL00 = aie::concat(L64.first, L64.second);
 
     aie::vector<float, vec_factor> Y00 = aie::load_v<vec_factor>(y);
     aie::accum<accfloat, vec_factor> Y00_acc;
