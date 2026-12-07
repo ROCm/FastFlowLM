@@ -9,7 +9,8 @@
 
 .github/workflows/auto-label.yml runs this from the default branch. label
 reads each item (title, body, and for a pull request its changed paths)
-through the API, asks Claude (ANTHROPIC_API_KEY) to pick at most one label per
+through the API, asks a model (Claude, or a local OpenAI-compatible server such
+as flm serve: AUTO_LABEL_BACKEND below) to pick at most one label per
 group from LABELS below, and adds them. backfill does the same for every item
 that has no label from any group here. sync-labels creates or updates the
 labels themselves (name, colour, description) so the repository matches
@@ -44,7 +45,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-MODEL = os.environ.get("AUTO_LABEL_MODEL") or "claude-haiku-5-5"
+# Backend: "anthropic" (Claude, ANTHROPIC_API_KEY) or "openai", any OpenAI-compatible
+# server such as `flm serve` on a self-hosted runner (AUTO_LABEL_BASE_URL, for
+# example http://127.0.0.1:52625/v1, and AUTO_LABEL_MODEL, for example qwen3.5:9b).
+BACKEND = os.environ.get("AUTO_LABEL_BACKEND") or "anthropic"
+BASE_URL = (os.environ.get("AUTO_LABEL_BASE_URL") or "http://127.0.0.1:52625/v1").rstrip("/")
+MODEL = os.environ.get("AUTO_LABEL_MODEL") or ("claude-haiku-5-5" if BACKEND == "anthropic" else "qwen3.5:9b")
 ANTHROPIC_ENDPOINT = "https://api.anthropic.com/v1/messages"
 ANTHROPIC_VERSION = "2023-06-01"
 BODY_LIMIT = 8000
@@ -195,8 +201,51 @@ def user_message(item: dict) -> str:
     return "\n\n".join(parts)
 
 
-def call_claude(item: dict, api_key: str, retries: int = 4) -> dict:
-    payload = json.dumps({
+def post_json(url: str, payload: dict, headers: dict, timeout: int, retries: int = 4) -> dict:
+    body = json.dumps(payload).encode()
+    for attempt in range(retries):
+        req = urllib.request.Request(url, method="POST", data=body,
+                                     headers={"content-type": "application/json", **headers})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            if exc.code in (429, 500, 502, 503, 529) and attempt + 1 < retries:
+                time.sleep(2 ** attempt * 5)
+                continue
+            raise RuntimeError(f"{url}: HTTP {exc.code}: {exc.read().decode(errors='replace')[:500]}")
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException):
+            if attempt + 1 < retries:
+                time.sleep(2 ** attempt * 5)
+                continue
+            raise
+    raise AssertionError("unreachable")
+
+
+def classify(item: dict, api_key: str) -> dict:
+    return call_claude(item, api_key) if BACKEND == "anthropic" else call_openai(item, api_key)
+
+
+def call_openai(item: dict, api_key: str) -> dict:
+    """An OpenAI-compatible server (flm serve): the schema becomes a decoding constraint."""
+    data = post_json(f"{BASE_URL}/chat/completions", {
+        "model": MODEL,
+        "messages": [{"role": "system", "content": system_prompt()},
+                     {"role": "user", "content": user_message(item)}],
+        "response_format": {"type": "json_schema",
+                            "json_schema": {"name": "labels", "strict": True, "schema": response_schema()}},
+        "temperature": 0,
+        "max_tokens": 1024,
+        "think": False,  # flm serve: no reasoning channel for a short classification
+    }, {"authorization": f"Bearer {api_key}"} if api_key else {}, timeout=600)
+    choice = data["choices"][0]
+    if choice.get("finish_reason") == "length":
+        raise RuntimeError("the answer hit max_tokens")
+    return json.loads(choice["message"]["content"])
+
+
+def call_claude(item: dict, api_key: str) -> dict:
+    data = post_json(ANTHROPIC_ENDPOINT, {
         "model": MODEL,
         "max_tokens": 1024,
         # a short classification: thinking would only eat into max_tokens
@@ -204,27 +253,7 @@ def call_claude(item: dict, api_key: str, retries: int = 4) -> dict:
         "system": system_prompt(),
         "messages": [{"role": "user", "content": user_message(item)}],
         "output_config": {"format": {"type": "json_schema", "schema": response_schema()}},
-    }).encode()
-    for attempt in range(retries):
-        req = urllib.request.Request(ANTHROPIC_ENDPOINT, method="POST", data=payload, headers={
-            "x-api-key": api_key,
-            "anthropic-version": ANTHROPIC_VERSION,
-            "content-type": "application/json",
-        })
-        try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                data = json.loads(resp.read())
-            break
-        except urllib.error.HTTPError as exc:
-            if exc.code in (429, 500, 502, 503, 529) and attempt + 1 < retries:
-                time.sleep(2 ** attempt * 5)
-                continue
-            raise RuntimeError(f"Anthropic API error {exc.code}: {exc.read().decode(errors='replace')[:500]}")
-        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException):
-            if attempt + 1 < retries:
-                time.sleep(2 ** attempt * 5)
-                continue
-            raise
+    }, {"x-api-key": api_key, "anthropic-version": ANTHROPIC_VERSION}, timeout=60)
     if data.get("stop_reason") == "refusal":
         return {}
     if data.get("stop_reason") == "max_tokens":
@@ -296,8 +325,8 @@ def repo_labels(repo: str) -> dict[str, dict]:
 
 
 def label_items(repo: str, numbers: list[int], dry_run: bool) -> int:
-    api_key = os.environ.get("ANTHROPIC_API_KEY")
-    if not api_key:
+    api_key = os.environ.get("ANTHROPIC_API_KEY" if BACKEND == "anthropic" else "AUTO_LABEL_API_KEY", "")
+    if BACKEND == "anthropic" and not api_key:
         print("ANTHROPIC_API_KEY is not set", file=sys.stderr)
         return 2
     present = set(repo_labels(repo))
@@ -308,7 +337,7 @@ def label_items(repo: str, numbers: list[int], dry_run: bool) -> int:
             if item["bot"]:
                 print(f"#{number}: opened by a bot, skipped")
                 continue
-            answer = call_claude(item, api_key)
+            answer = classify(item, api_key)
             # read the labels again: a person, or another run, may have labelled it meanwhile
             now = [lbl["name"] for lbl in gh_api(f"repos/{repo}/issues/{number}").get("labels", [])]
             add = decide(answer, now)

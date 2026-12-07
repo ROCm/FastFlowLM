@@ -106,6 +106,30 @@ class UserMessage(unittest.TestCase):
         self.assertIn("(empty)", al.user_message(self.item(body=None)))
 
 
+class OpenAiBackend(unittest.TestCase):
+    def test_request_and_answer(self):
+        sent = {}
+
+        def fake_post(url, payload, headers, timeout, retries=4):
+            sent.update(url=url, payload=payload, headers=headers)
+            return {"choices": [{"finish_reason": "stop",
+                                 "message": {"content": '{"type": "bug"}'}}]}
+        item = {"number": 1, "title": "t", "body": "b", "is_pr": False, "files": [], "files_total": 0}
+        with mock.patch.object(al, "post_json", fake_post), mock.patch.object(al, "BASE_URL", "http://h:1/v1"):
+            self.assertEqual(al.call_openai(item, ""), {"type": "bug"})
+        self.assertEqual(sent["url"], "http://h:1/v1/chat/completions")
+        self.assertEqual(sent["payload"]["response_format"]["json_schema"]["schema"], al.response_schema())
+        self.assertIs(sent["payload"]["think"], False)
+        self.assertEqual(sent["headers"], {})
+
+    def test_truncated_answer_is_an_error(self):
+        out = {"choices": [{"finish_reason": "length", "message": {"content": '{"ty'}}]}
+        item = {"number": 1, "title": "t", "body": "b", "is_pr": False, "files": [], "files_total": 0}
+        with mock.patch.object(al, "post_json", lambda *a, **k: out):
+            with self.assertRaises(RuntimeError):
+                al.call_openai(item, "")
+
+
 class FakeGitHub:
     def __init__(self, issues, labels):
         self.issues = issues        # number -> issues API object
@@ -151,7 +175,7 @@ class LabelItems(unittest.TestCase):
         def fake_claude(item, key):
             calls.append(item)
             return answers[item["number"]]
-        with mock.patch.object(al, "gh_api", gh), mock.patch.object(al, "call_claude", fake_claude), \
+        with mock.patch.object(al, "gh_api", gh), mock.patch.object(al, "classify", fake_claude), \
                 mock.patch.dict("os.environ", {"ANTHROPIC_API_KEY": "k"}), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             rc = al.label_items("o/r", numbers, dry_run)
@@ -170,7 +194,7 @@ class LabelItems(unittest.TestCase):
         def claude(item, key):
             gh.issues[1] = issue(1, labels=["enhancement"])
             return answer(type="bug", area="area/cli")
-        with mock.patch.object(al, "gh_api", gh), mock.patch.object(al, "call_claude", claude), \
+        with mock.patch.object(al, "gh_api", gh), mock.patch.object(al, "classify", claude), \
                 mock.patch.dict("os.environ", {"ANTHROPIC_API_KEY": "k"}), \
                 contextlib.redirect_stdout(io.StringIO()):
             al.label_items("o/r", [1], False)
@@ -199,7 +223,7 @@ class LabelItems(unittest.TestCase):
             if item["number"] == 1:
                 raise RuntimeError("api down")
             return answer(type="bug")
-        with mock.patch.object(al, "gh_api", gh), mock.patch.object(al, "call_claude", boom), \
+        with mock.patch.object(al, "gh_api", gh), mock.patch.object(al, "classify", boom), \
                 mock.patch.dict("os.environ", {"ANTHROPIC_API_KEY": "k"}), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             rc = al.label_items("o/r", [1, 2], False)
