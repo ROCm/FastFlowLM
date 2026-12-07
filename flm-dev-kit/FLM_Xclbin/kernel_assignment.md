@@ -710,6 +710,7 @@ prefill projections, and the vision tower is unchanged.
 | `vision_mm_b.xclbin` | `xclbins-MiniCPM_V_BF16_vision_mm` | Peano |
 | `vision_mm_p.xclbin` | `xclbins-MiniCPM_V_BF16_vision_mm_p` | Peano |
 | `vision_overlay.xclbin` | `xclbins-MiniCPM_V_Q80_vision_overlay` | Peano |
+| `vision_overlay2.xclbin` | `xclbins-MiniCPM_V_Q80_vision_overlay2` | Peano |
 
 `layer_batch.xclbin` (`FLM_Xclbin/MiniCPM_V_Q80/decoding_batch`, same RTP addresses as `layer.xclbin`) runs the lm_head for up
 to 8 sequences at once; the engine loads it instead of `layer.xclbin` only with `FLM_MINICPM_V_BATCH >= 2` (several requests
@@ -724,6 +725,10 @@ slots (5 or fewer: `layer_rows5`, 6 to 8: `layer_rows8`).
 `vision_overlay.xclbin` (`FLM_Xclbin/MiniCPM_V_Q80/vision_overlay`) holds `vision_mm_p` and `vision_attn_kv` (64- and
 48-row q tiles) in one xclbin, switched by register writes; used only with `FLM_MINICPM_V_VISION_V2=3|4`. Its inputs
 `MiniCPM_V_Q80/vision_mm_p` and `MiniCPM_V_Q80/vision_attn_kv` are built but not shipped.
+
+`vision_overlay2.xclbin` (`FLM_Xclbin/MiniCPM_V_Q80/vision_overlay2`) is the same overlay on `vision_mm_p2` (design P
+with 128-deep k chunks and a vector bias set-up; the same bits as `vision_mm_p`); used only with
+`FLM_MINICPM_V_VISION_V2=9`. Its input `MiniCPM_V_Q80/vision_mm_p2` is built but not shipped.
 
 `prefill_overlay.xclbin` (`FLM_Xclbin/MiniCPM_V_Q80/prefill_overlay`) holds the prefill matmul (`bfp16_mm`, built with a
 3 KB stack) and the prefill attention (`gated_attention_prefill_chunked`) in one xclbin, switched by register writes; used

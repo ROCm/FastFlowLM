@@ -649,10 +649,22 @@
         "xclbins-MiniCPM_V_Q80_vision_mm_p"
       ]
     },
+    "MiniCPM_V_Q80/vision_mm_p2": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_Q80_vision_mm_p2"
+      ]
+    },
     "MiniCPM_V_Q80/vision_overlay": {
       "model_types": [],
       "artifacts": [
         "xclbins-MiniCPM_V_Q80_vision_overlay"
+      ]
+    },
+    "MiniCPM_V_Q80/vision_overlay2": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_Q80_vision_overlay2"
       ]
     },
     "Nanbeige/prefill_attention": {
