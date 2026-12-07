@@ -19,6 +19,7 @@ FastFlowLM runs LLMs with **Vision**, **Audio**, **Embedding**, and **MoE** supp
 - 🪶 **Tiny and quick to install.** A 17 MB runtime that installs in about 20 seconds.
 - 💻 **Familiar to use.** One command to run a model, built for NPUs from the first line of code.
 - 📦 **Dedicated to Ryzen™ AI.** The only out-of-box runtime built exclusively for Ryzen™ AI, with both NPU and iGPU support.
+- 🔓 **Open NPU backend.** The FLM NPU backend design is now fully open source: engines, NPU kernels and the weight converter are in [`flm-dev-kit/`](./flm-dev-kit/README.md).
 
 Your Ryzen™ AI silicon is ready to work. FastFlowLM puts all of it to use.
 
@@ -84,6 +85,8 @@ flm serve llama3.2:1b
 ---
 
 ## 📰 In the News
+
+- 12/04/2026 🎉 The **FLM NPU backend design is now fully open source.** The engine libraries, NPU kernels (`.xclbin`) and weight converter are all in **[`flm-dev-kit/`](./flm-dev-kit/README.md)**, with build instructions for each part.
 
 - 11/23/2026 🎉 Starting from **v1.0.13**, FLM has a **HIP EP backend** that enables **GPU (iGPU)** execution, alongside the NPU, for full SoC support on Ryzen™ AI.
 

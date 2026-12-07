@@ -60,19 +60,19 @@ std::array<char, 33> new_http_request_id() {
 } // namespace
 
 
-// Global NPU access control
-std::mutex g_npu_access_mutex;
-std::atomic<bool> g_npu_in_use{false};
-
-std::atomic<int> g_npu_active_requests{0};
-
 ///@brief get current time string, format: hh:mm:ss mm:dd:yyyy
 ///@return the current time string
 std::string get_current_time_string() {
     auto now = std::chrono::system_clock::now();
     auto in_time_t = std::chrono::system_clock::to_time_t(now);
+    std::tm local_tm{};
+#ifdef _WIN32
+    localtime_s(&local_tm, &in_time_t);
+#else
+    localtime_r(&in_time_t, &local_tm);
+#endif
     std::stringstream ss;
-    ss << std::put_time(std::localtime(&in_time_t), "%H:%M:%S %m:%d:%Y");
+    ss << std::put_time(&local_tm, "%H:%M:%S %m:%d:%Y");
     return ss.str();
 }
 
@@ -171,33 +171,6 @@ void brief_print_message_request(nlohmann::json request) {
     std::cout << brief_body << std::endl;
 }
 
-// NPU Access Manager implementation
-bool AcceleratorAccessManager::try_acquire_npu_access() {
-    std::lock_guard<std::mutex> lock(g_npu_access_mutex);
-    if (g_npu_in_use.load()) {
-        return false; // NPU is already in use
-    }
-    g_npu_in_use.store(true);
-    g_npu_active_requests.fetch_add(1);
-    return true;
-}
-
-void AcceleratorAccessManager::release_npu_access() {
-
-    header_print("🔵 ", "Accelerator lock released");
-    std::lock_guard<std::mutex> lock(g_npu_access_mutex);
-    g_npu_in_use.store(false);
-    g_npu_active_requests.fetch_sub(1);
-}
-
-bool AcceleratorAccessManager::is_npu_available() {
-    return !g_npu_in_use.load();
-}
-
-int AcceleratorAccessManager::get_active_npu_requests() {
-    return g_npu_active_requests.load();
-}
-
 ///@brief HttpSession class implementation
 ///@param socket the socket
 ///@param server the server
@@ -212,10 +185,6 @@ HttpSession::HttpSession(tcp::socket socket, WebServer& server, bool admitted)
     socket_.set_option(tcp::socket::keep_alive(false), ec);
     // Avoid abortive close that can lead to client-side broken pipe on large uploads
     socket_.set_option(tcp::socket::linger(false, 0), ec);
-    
-    // Debug: Log TCP connection formation
-    const auto remote = socket_.remote_endpoint(ec);
-    if (!ec) header_print("🔗 ", "TCP connection established - Remote: " << remote);
 }
 
 ///@brief destructor: a session never outlives its slot in the connection limit
@@ -223,10 +192,14 @@ HttpSession::~HttpSession() {
     release_connection();
 }
 
-///@brief release this connection's slot (idempotent; every close path may call it)
+///@brief close this connection and release its slot exactly once
 void HttpSession::release_connection() {
     if (!connection_released_.exchange(true)) {
+        // A peer that reconnects after EOF must see the released slot at admission.
         std::lock_guard lock(server_.sessions_mutex_);
+        beast::error_code ec;
+        socket_.shutdown(tcp::socket::shutdown_both, ec);
+        socket_.close(ec);
         server_.sessions_.erase(this);
         release_slot();
     }
@@ -240,8 +213,8 @@ void HttpSession::release_slot() {
 }
 
 ///@brief start
-void HttpSession::start(bool cors) {
-    net::dispatch(strand_, [self = shared_from_this(), cors] {
+void HttpSession::start() {
+    net::dispatch(strand_, [self = shared_from_this()] {
         if (self->connection_released_.load()) return;
         if (!self->owns_slot_) {
             apply_error_response(self->res_, flm::error_model::Protocol::OpenAI, {503, "service_unavailable_error",
@@ -250,18 +223,61 @@ void HttpSession::start(bool cors) {
             self->write_response();
             return;
         }
-        self->parser_.body_limit(self->server_.get_max_body_size_bytes());
-        self->arm_deadline(self->server_.idle_timeout_);
-        http::async_read_header(self->socket_, self->buffer_, self->parser_,
-            net::bind_executor(self->strand_, [self, cors](beast::error_code ec, size_t) {
-                self->clear_deadline();
-                if (ec || self->parser_.is_done()) self->on_read(ec, cors);
-                else self->read_body(cors);
-            }));
+        self->read_request();
     });
 }
 
+// On the strand, after the final write and all workers using the last request have returned.
+// Retire that request's disconnect watcher (the only pending socket operation)
+// and start the next request's absolute header deadline.
+void HttpSession::read_request() {
+    beast::error_code ignored;
+    socket_.cancel(ignored);
+    // Retire the finished request's token: a watcher wakeup already queued must not cancel it.
+    if (cancellation_token_) cancellation_token_->complete();
+    cancellation_token_.reset();
+    is_streaming_.store(false);
+    stream_finished_.store(false);
+    response_started_.store(false);
+    keep_alive_.store(true);
+    req_ = {};
+    res_ = {};
+    chat_request = {};
+    route_header_.clear();
+    parser_.emplace();
+    parser_->body_limit(server_.get_max_body_size_bytes());
+    arm_deadline(server_.idle_timeout_, requests_ > 0);
+    http::async_read_header(socket_, buffer_, *parser_,
+        net::bind_executor(strand_, [self = shared_from_this()](beast::error_code ec, size_t) {
+            if (self->possibly_idle_expiry_) {
+                if (self->buffer_.size() || self->parser_->got_some())
+                    header_print("TCP", "Connection operation timed out");
+                return;
+            }
+            self->clear_deadline();
+            if (ec || self->parser_->is_done()) self->on_read(ec, self->server_.cors);
+            else self->read_body(self->server_.cors);
+        }));
+}
+
+void HttpSession::request_part_done() {
+    if (connection_released_.load() || --pending_ > 0) return;
+    if (keep_alive_.load() && server_.running && !(cancellation_token_ && cancellation_token_->cancelled())) {
+        read_request();
+    } else {
+        finish(false);
+    }
+}
+
+// A reply may leave the connection open for the next request: a complete HTTP/1.1 request that
+// did not ask to close (status < 400 implies it was read whole), below the per-connection cap.
+bool HttpSession::reusable(unsigned status) const {
+    return status < 400 && req_.version() == 11 && req_.keep_alive() &&
+           requests_ < server_.max_requests_per_connection_;
+}
+
 void HttpSession::abort_open_stream(flm::error_model::Protocol proto, const flm::error_model::ErrorValue& err) {
+    close_after_reply();  // even when the stream already ended: the handler failed after its reply
     if (stream_finished_.load()) {
         return;
     }
@@ -278,14 +294,29 @@ void HttpSession::close_connection() {
     net::dispatch(strand_, [self = shared_from_this()] { self->finish(true); });
 }
 
-void HttpSession::arm_deadline(std::chrono::milliseconds timeout) {
+void HttpSession::arm_deadline(std::chrono::milliseconds timeout, bool between_requests) {
     deadline_.expires_after(timeout);
-    deadline_.async_wait([self = shared_from_this(), operation = ++operation_](beast::error_code ec) {
+    deadline_.async_wait([self = shared_from_this(), operation = ++operation_, between_requests](beast::error_code ec) {
         if (!ec && operation == self->operation_) {
+            if (between_requests && self->next_request_unstarted()) {
+                // A read may already hold bytes Beast has not committed yet (IOCP fills the buffer
+                // before its completion runs). Close and retire the socket now; let the header
+                // completion decide whether the timeout needs a log.
+                self->possibly_idle_expiry_ = true;
+                self->finish(true);
+                return;
+            }
             header_print("TCP", "Connection operation timed out");
             self->finish(true);
         }
     });
+}
+
+// Beast keeps an incomplete header in buffer_ until it parses whole.
+bool HttpSession::next_request_unstarted() {
+    beast::error_code ec;
+    const auto waiting = socket_.available(ec);
+    return !ec && waiting == 0 && buffer_.size() == 0 && !parser_->got_some();
 }
 
 void HttpSession::clear_deadline() {
@@ -297,23 +328,23 @@ void HttpSession::finish(bool failed) {
     if (connection_released_.load()) return;
     clear_deadline();
     stream_finished_.store(true);
-    if (failed && cancellation_token_) cancellation_token_->cancel();
+    if (failed && cancellation_token_) {
+        cancellation_token_->cancel();
+        server_.npu_request_coordinator_.cancel(cancellation_token_.get());
+    }
     if (!failed && cancellation_token_ && is_streaming_) cancellation_token_->complete();
-    beast::error_code ec;
-    socket_.shutdown(tcp::socket::shutdown_both, ec);
-    socket_.close(ec);
     release_connection();
 }
 
 void HttpSession::read_body(bool cors) {
     if (connection_released_.load()) return;
-    parser_.eager(true);
+    parser_->eager(true);
     beast::error_code ec;
     if (buffer_.size()) {
-        buffer_.consume(parser_.put(buffer_.data(), ec));
+        buffer_.consume(parser_->put(buffer_.data(), ec));
         if (ec == http::error::need_more) ec.clear();
     }
-    if (ec || parser_.is_done()) { on_read(ec, cors); return; }
+    if (ec || parser_->is_done()) { on_read(ec, cors); return; }
     arm_deadline(server_.read_timeout_);
     socket_.async_read_some(buffer_.prepare(8192), net::bind_executor(strand_,
         [self = shared_from_this(), cors](beast::error_code error, size_t bytes) {
@@ -327,7 +358,7 @@ void HttpSession::on_read(beast::error_code ec, bool cors) {
     clear_deadline();
     if (connection_released_.load()) return;
     if (ec && ec != http::error::body_limit) { finish(true); return; }
-    req_ = parser_.release();
+    req_ = parser_->release();
     if (ec == http::error::body_limit) {
         std::string().swap(req_.body()); // do not retain a partial upload while draining the socket
         res_.version(11);
@@ -338,12 +369,20 @@ void HttpSession::on_read(beast::error_code ec, bool cors) {
         return;
     }
     std::lock_guard lock(server_.sessions_mutex_);
-    if (server_.running) net::post(*server_.workers_, [self = shared_from_this(), cors] { self->handle_request(cors); });
+    if (!server_.running) return;
+    ++requests_;
+    pending_ = 2;  // the final write and the last worker using this request
+    net::post(*server_.workers_, [self = shared_from_this(), cors] {
+        auto request_use = std::make_shared<AcceleratorRequestCompletionGuard>([self] {
+            net::post(self->strand_, [self] { self->request_part_done(); });
+        });
+        self->handle_request(cors, request_use);
+    });
 }
 
 ///@brief handle request
 
-void HttpSession::handle_request(bool cors) {
+void HttpSession::handle_request(bool cors, const std::shared_ptr<AcceleratorRequestCompletionGuard>& request_use) {
     // --- Origin and Host checks, before anything else (preflight included) ---
     // A web page may send "simple" requests here without a preflight, and they have effects
     // (/api/pull, /api/cancel, model switches) even when the page cannot read the reply. A page
@@ -397,7 +436,7 @@ void HttpSession::handle_request(bool cors) {
     const auto proto = flm::error_model::protocol_for_path(
         std::string_view(req_.target().data(), req_.target().size()));
     try {
-        deferred = server_.handle_request(req_, res_, shared_from_this());
+        deferred = server_.handle_request(req_, res_, shared_from_this(), request_use);
     } catch (const std::exception& e) {
         header_print("LOG", "Unhandled exception in request: " + std::string(e.what()));
         deferred = false;
@@ -444,9 +483,14 @@ void HttpSession::prepare_response_headers(http::response_header<>& headers, boo
 
     const auto id = new_http_request_id();
     headers.set("x-request-id", id.data());
+    const bool has_route = !preflight && !route_header_.empty() && headers.result_int() == 200;
+    if (has_route) {
+        headers.set("x-flm-route", route_header_);
+    }
     if (!preflight && !origin.empty() && headers.count(http::field::access_control_allow_origin)) {
         // Expose-Headers is a list: add an entry without replacing any already exposed fields.
-        headers.insert(http::field::access_control_expose_headers, "x-request-id");
+        headers.insert(http::field::access_control_expose_headers,
+                       has_route ? "x-request-id, x-flm-route" : "x-request-id");
     }
 
     const std::string method = req_.method() == http::verb::unknown ? "UNKNOWN" : std::string(http::to_string(req_.method()));
@@ -481,11 +525,18 @@ void HttpSession::write_response(bool preflight) {
             // Over the socket limit we have not read the Origin.
             self->res_.set(http::field::access_control_allow_origin, "*");
         }
-        self->res_.keep_alive(false);
+        // A reply without Content-Length would end at EOF.
+        if (!self->res_.has_content_length() || !self->reusable(self->res_.result_int())) self->close_after_reply();
+        self->res_.keep_alive(self->keep_alive_.load());
         self->arm_deadline(self->server_.write_timeout_);
         http::async_write(self->socket_, self->res_, net::bind_executor(self->strand_,
             [self](beast::error_code ec, size_t) {
-                if (ec || self->connection_released_.load() || self->parser_.is_done()) {
+                if (!ec && !self->connection_released_.load() && self->keep_alive_.load()) {
+                    self->clear_deadline();
+                    self->request_part_done();
+                    return;
+                }
+                if (ec || self->connection_released_.load() || self->parser_->is_done()) {
                     self->finish(!!ec);
                     return;
                 }
@@ -508,16 +559,18 @@ void HttpSession::drain_unread_request() {
         }));
 }
 
-///@brief write response from callback (for queued requests)
+///@brief write a non-streaming reply from its inference worker
 void HttpSession::write_response_from_callback() {
-    // This function is called by the send_response lambda
-    // when a queued request is finally processed.
     write_response();
 }
 
 void HttpSession::set_cancellation_token(std::shared_ptr<CancellationToken> token) {
     net::dispatch(strand_, [self = shared_from_this(), token] {
-        if (self->connection_released_.load()) { token->cancel(); return; }
+        if (self->connection_released_.load()) {
+            token->cancel();
+            self->server_.npu_request_coordinator_.cancel(token.get());
+            return;
+        }
         self->cancellation_token_ = token;
         self->start_client_disconnect_monitor(token);
     });
@@ -531,29 +584,38 @@ void HttpSession::start_client_disconnect_monitor(std::shared_ptr<CancellationTo
     auto self = shared_from_this();
     socket_.async_wait(tcp::socket::wait_read,
         net::bind_executor(strand_, [self, token](beast::error_code ec) {
-            if (!token || token->cancelled() || token->completed()) {
+            // A watcher of an earlier request on this connection has nothing left to cancel.
+            if (!token || token != self->cancellation_token_ || token->cancelled() || token->completed()) {
                 return;
             }
 
-            if (ec) {
-                if (ec != net::error::operation_aborted && !token->completed()) {
-                    token->cancel();
-                    header_print("🔴 ", "Client socket wait failed; cancelling active request: " + ec.message());
+            if (!ec) {
+                // Never block on the strand: a readiness can be stale (the header read already took
+                // those bytes), and a blocking peek would hold this request's reply and deadline
+                // until the peer sends or closes. Wait for the next readiness instead. The peek
+                // stays outside the reactor: a reactor receive that sees EOF stops the next header
+                // read from trying the socket first, so the connection would wait for its deadline.
+                if (!self->socket_.non_blocking()) self->socket_.non_blocking(true, ec);
+                char byte;
+                std::size_t bytes = 0;
+                if (!ec) bytes = self->socket_.receive(net::buffer(&byte, 1), tcp::socket::message_peek, ec);
+                if (ec == net::error::would_block || ec == net::error::try_again) {
+                    self->start_client_disconnect_monitor(token);
+                    return;
                 }
+                // Bytes waiting (a pipelined request) mean the peer is still there; none means EOF.
+                if (!ec && bytes == 0) ec = net::error::eof;
+            }
+            // An opted-in client may read its reply after FIN, then the connection closes.
+            if (ec == net::error::eof && self->server_.allow_request_half_close_) {
+                self->close_after_reply();
                 return;
             }
-
-            char peek_buffer = 0;
-            boost::system::error_code peek_ec;
-            std::size_t bytes_read = self->socket_.receive(
-                net::buffer(&peek_buffer, 1),
-                boost::asio::socket_base::message_peek,
-                peek_ec);
-
-            if ((peek_ec || bytes_read == 0) && !token->completed()) {
-                token->cancel();
-                header_print("🔴 ", "Client disconnected; cancelling active request");
-                return;
+            if ((ec == net::error::eof || ec == net::error::connection_reset || ec == net::error::connection_aborted ||
+                 ec == net::error::network_reset || ec == net::error::broken_pipe ||
+                 ec == net::error::timed_out) && !token->completed()) {
+                header_print("🔴 ", "Client connection lost; cancelling request: " + ec.message());
+                self->finish(true);
             }
         }));
 }
@@ -574,7 +636,8 @@ void HttpSession::write_streaming_response(const json& data, bool is_final) {
         http::response<http::empty_body> head{http::status::ok, 11};
         head.set(http::field::content_type, "text/event-stream");
         head.set(http::field::cache_control, "no-cache");
-        head.set(http::field::connection, "close");
+        if (!reusable(200)) close_after_reply();
+        head.keep_alive(keep_alive_.load());
         head.chunked(true);
         prepare_response_headers(head);
         std::ostringstream head_bytes;
@@ -608,8 +671,15 @@ bool HttpSession::write_stream_bytes(std::string bytes, bool last) {
         net::async_write(self->socket_, net::buffer(bytes), net::bind_executor(self->strand_,
             [self, result = std::move(result), last](beast::error_code ec, size_t) mutable {
                 bool ok = !ec && !self->connection_released_.load();
-                if (!ok || last) self->finish(!ok);
-                else self->clear_deadline();
+                if (ok && last && self->keep_alive_.load()) {
+                    self->stream_finished_.store(true);  // before the producer may write again
+                    self->clear_deadline();
+                    self->request_part_done();
+                } else if (!ok || last) {
+                    self->finish(!ok);
+                } else {
+                    self->clear_deadline();
+                }
                 result.set_value(ok);
             }));
     });
@@ -618,7 +688,13 @@ bool HttpSession::write_stream_bytes(std::string bytes, bool last) {
 
 ///@brief WebServer implementation
 ///@param port the port
-WebServer::WebServer(std::string host, int port, bool cors) : acceptor(accept_strand_, {net::ip::make_address(host), static_cast<unsigned short>(port)}), running(false), port(acceptor.local_endpoint().port()), cors(cors) {
+WebServer::WebServer(std::string host, int port, bool cors)
+    : acceptor(accept_strand_, {net::ip::make_address(host), static_cast<unsigned short>(port)}),
+      running(false), port(acceptor.local_endpoint().port()), cors(cors),
+      npu_request_coordinator_([](auto grant) {
+          // The queue has already reserved the device. Post the turn without a cooldown.
+          grant();
+      }) {
     origin_policy_.cors = cors;
     // On a loopback bind a request must also name a local Host (DNS rebinding); a server bound
     // to 0.0.0.0 or a LAN address is reached by names this process cannot know.
@@ -680,6 +756,7 @@ void WebServer::stop() {
     });
     // Keep processing socket completions until even the last waiting producer returns.
     workers_->join();
+    turn_workers_.join();
     io_work_.reset();
     
     // Wait for all I/O threads to finish
@@ -701,9 +778,10 @@ void WebServer::register_active_request(const std::string& request_id, std::shar
 
 ///@brief unregister active request
 ///@param request_id the request ID
-void WebServer::unregister_active_request(const std::string& request_id) {
+void WebServer::unregister_active_request(const std::string& request_id, const std::shared_ptr<CancellationToken>& token) {
     std::lock_guard<std::mutex> lock(active_requests_mutex_);
-    active_requests_.erase(request_id);
+    const auto it = active_requests_.find(request_id);
+    if (it != active_requests_.end() && it->second == token) active_requests_.erase(it);
 }
 
 ///@brief cancel request
@@ -734,14 +812,17 @@ void WebServer::do_accept() {
     acceptor.async_accept(ioc,
         [this](beast::error_code ec, tcp::socket socket) {
             if (!ec && running) {
-                const bool admitted = active_connections_.load() < max_connections_;
-                auto session = std::make_shared<HttpSession>(std::move(socket), *this, admitted);
-                if (admitted) active_connections_.fetch_add(1);
+                const auto remote = socket.remote_endpoint(ec);
+                if (!ec) header_print("🔗 ", "TCP connection established - Remote: " << remote);
+                std::shared_ptr<HttpSession> session;
                 {
                     std::lock_guard lock(sessions_mutex_);
+                    const bool admitted = active_connections_.load() < max_connections_;
+                    session = std::make_shared<HttpSession>(std::move(socket), *this, admitted);
+                    if (admitted) active_connections_.fetch_add(1);
                     sessions_.emplace(session.get(), session);
                 }
-                session->start(cors);
+                session->start();
             }
             if (running) {
                 do_accept();
@@ -749,27 +830,15 @@ void WebServer::do_accept() {
         });
 }
 
-///@brief process_next_npu_request Handles one queued NPU task at a time
-void WebServer::process_next_npu_request() {
-    npu_request_coordinator_.complete_current(
-        [this](AcceleratorRequestCoordinator::Task task) {
-            const auto remaining = npu_request_coordinator_.size();
-            header_print("🟡 ", "Dequeuing accelerator request (" +
-                std::to_string(remaining) + " remaining)...");
-            net::post(*workers_, std::move(task));
-        },
-        [] { AcceleratorAccessManager::release_npu_access(); },
-        std::chrono::milliseconds(333));
-}
-
 ///@brief handle request
 ///@param req the request
 ///@param res the response
 ///@param session the session
-///@return true if the response is deferred (queued), false otherwise
+///@return true if another worker owns the reply, false if the caller should write it
 bool WebServer::handle_request(http::request<http::string_body>& req,
     http::response<http::string_body>& res,
-    std::shared_ptr<HttpSession> session) {
+    std::shared_ptr<HttpSession> session,
+    const std::shared_ptr<AcceleratorRequestCompletionGuard>& request_use) {
     // Log request details
     std::cout << "================================================" << std::endl;
     header_print("⬇️ ", "Incoming Request: " << req.method_string());
@@ -779,7 +848,6 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
     header_print("LOG", "Target: " << json_log::target(std::string_view(req.target().data(), req.target().size()), log_content));
     header_print("LOG", "Version: " << req.version());
     header_print("LOG", "Keep-Alive: " << req.keep_alive());
-    json request_json_log;
     bool is_json = false;
     try {
         if (!req.body().empty()) {
@@ -821,35 +889,52 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
     }
 
     const auto route_proto = flm::error_model::protocol_for_path(path);
-    // Decide if this handler needs exclusive NPU access.
-    bool needs_npu = requires_npu_access(std::string(req.method_string()), path);
+    const bool needs_npu = requires_npu_access(std::string(req.method_string()), path);
+    const bool is_chat = key == "POST /v1/chat/completions" && classify_chat_;
+    const bool is_route_preview = key == "POST /v1/route";
+    std::exception_ptr chat_parse_error;
+    if (is_chat && !req.body().empty()) {
+        try {
+            session->chat_request.body = json::parse(req.body());
+        } catch (...) {
+            // A full queue takes precedence over a malformed request, as on other routes.
+            chat_parse_error = std::current_exception();
+        }
+    }
+    auto cancellation_token = std::make_shared<CancellationToken>(session);
+    session->set_cancellation_token(cancellation_token);
 
     // Store stable pointers for deferred execution to avoid reference lifetime issues.
     auto* req_ptr = &req;
     auto* res_ptr = &res;
 
     // Define a task lambda with is_deferred flag
-    auto process_task = [this, it, route_proto, req_ptr, res_ptr, session, needs_npu, key, path, is_json](bool is_deferred) {
+    using Target = AcceleratorRequestCoordinator::Target;
+    auto process_task = [this, it, route_proto, req_ptr, res_ptr, session, needs_npu, path, is_json, is_chat,
+                         is_route_preview, cancellation_token, request_use,
+                         chat_parse_error](Target target, bool is_deferred) {
         auto& req_ref = *req_ptr;
         auto& res_ref = *res_ptr;
-        AcceleratorRequestCompletionGuard completion([this, needs_npu] {
-            if (needs_npu) process_next_npu_request();
+        AcceleratorRequestCompletionGuard completion([this, needs_npu, target] {
+            if (needs_npu) npu_request_coordinator_.complete(target);
         });
         if (!running) return;
+        if (cancellation_token->cancelled()) {
+            session->close_connection();
+            return;
+        }
+        if (is_chat) session->chat_request.target = target;
 
         // Parse JSON request body
         json request_json;
         try {
-            if (!req_ref.body().empty()) {
-                if(is_json && !reads_raw_body(std::string(req_ref.method_string()), path))
-                    request_json = json::parse(req_ref.body());
-                //else 
-                    //do some parse to the MultiPart request?
-                    //std::map<std::string, MultipartPart> parts = parse_multipart(req_ref);
-            }
+            if (is_json && chat_parse_error) std::rethrow_exception(chat_parse_error);
+            if (is_json && !is_chat && !reads_raw_body(std::string(req_ref.method_string()), path))
+                request_json = json::parse(req_ref.body());
         }
         catch (const std::exception& e) {
             header_print("LOG", "Invalid JSON request body: " + json_log::what(e, flm::log_privacy::content_enabled()));
+            cancellation_token->complete();
             apply_error_response(res_ref, route_proto,
                                  flm::error_model::ErrorValue{400, "invalid_request_error", "Invalid JSON: " + json_log::what(e)});
 
@@ -858,13 +943,10 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
             return;
         }
 
-        auto cancellation_token = std::make_shared<CancellationToken>(session);
-        session->set_cancellation_token(cancellation_token);
-
         std::string request_id;
-        if (request_json.is_object() && request_json.contains("request_id") &&
-            request_json["request_id"].is_string()) {
-            request_id = request_json["request_id"].get<std::string>();
+        const auto& tracking = is_chat && is_json ? session->chat_request.body : request_json;
+        if (tracking.is_object() && tracking.contains("request_id") && tracking["request_id"].is_string()) {
+            request_id = tracking["request_id"].get<std::string>();
         }
         else {
             static std::atomic<int> counter{ 0 };
@@ -872,15 +954,25 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
         }
 
         register_active_request(request_id, cancellation_token);
+        auto unregister = std::make_shared<AcceleratorRequestCompletionGuard>([this, request_id, cancellation_token] {
+            cancellation_token->complete();
+            unregister_active_request(request_id, cancellation_token);
+        });
+        // For synchronous handlers, unregister runs on scope exit; for POST /v1/route,
+        // send_response also holds a reference so an async d3 turn stays cancellable until reply.
+        AcceleratorRequestCompletionGuard sync_unregister([unregister, is_route_preview] {
+            if (!is_route_preview) unregister->complete();
+        });
 
         // catch is_deferred
-        auto send_response = [res_ptr, session, route_proto, is_deferred, cancellation_token](const json& response_data) {
+        auto send_response = [res_ptr, session, route_proto, is_deferred, cancellation_token,
+                              unregister, request_use](const json& response_data) {
             if (session && session->is_streaming()) {
-                if (!session->stream_finished()) {
-                    const auto err = flm::error_model::extract_error(response_data)
-                        .value_or(flm::error_model::ErrorValue{500, "server_error", "Internal server error"});
-                    session->abort_open_stream(route_proto, err);
-                }
+                // An error reported after the stream ended still ends the connection.
+                const auto err = flm::error_model::extract_error(response_data)
+                    .value_or(flm::error_model::ErrorValue{500, "server_error", "Internal server error"});
+                session->abort_open_stream(route_proto, err);
+                unregister->complete();
                 return;
             }
             // Prepare the payload before claiming the session response slot so a throw here
@@ -912,11 +1004,11 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
                 staged.prepare_payload();
             }
             if (session && !session->try_begin_response()) {
-                cancellation_token->complete();
+                unregister->complete();
                 return;
             }
             *res_ptr = std::move(staged);
-            cancellation_token->complete();
+            unregister->complete();
 
             if (is_deferred && session) {
                 session->write_response_from_callback();
@@ -932,9 +1024,10 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
         auto finish_with_error = [&](const flm::error_model::ErrorValue& err) {
             if (session && session->is_streaming()) {
                 session->abort_open_stream(route_proto, err);
+                unregister->complete();
                 return;
             }
-            cancellation_token->complete();
+            unregister->complete();
             if (session && !session->try_begin_response()) {
                 return;
             }
@@ -945,6 +1038,7 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
         };
 
         try {
+            if (chat_parse_error) std::rethrow_exception(chat_parse_error);
             it->second(req_ref, send_response, send_streaming_response, session, cancellation_token);
         }
         catch (const json::parse_error& e) {
@@ -972,40 +1066,89 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
         catch (...) {
             finish_with_error(flm::error_model::ErrorValue{500, "server_error", "Unknown handler exception"});
         }
-        // Cancellation may make a streaming producer return without a final callback.
-        unregister_active_request(request_id);
     }; // --- End of process_task lambda ---
 
 
     // --- Logic to run or queue the task ---
 
     if (!needs_npu) {
-        process_task(false); //  return false
+        if (is_route_preview) {
+            process_task(Target::exclusive, true);
+            return true;
+        }
+        process_task(Target::exclusive, false);
         return false;
     }
 
-    const auto admission = npu_request_coordinator_.admit([this, process_task]() { process_task(true); },
-                                                          [] { return AcceleratorAccessManager::try_acquire_npu_access(); });
-    if (admission == AcceleratorRequestCoordinator::Admission::run_now) {
-        header_print("🟢 ", "Accelerator locked");
-        process_task(false); //  return false
-        return false;
-    }
-
-    if (admission == AcceleratorRequestCoordinator::Admission::queue_full) {
-        apply_error_response(res, route_proto, flm::error_model::ErrorValue{
-            503,
-            "service_unavailable_error",
-            "NPU is in use and request queue is full (limit: " +
-                std::to_string(npu_request_coordinator_.capacity()) +
-                "). Please try again later."
+    auto admit_task = [this, process_task = std::move(process_task), route_proto, res_ptr, session,
+                       is_chat, cancellation_token, key, request_use](bool async_resume) mutable -> bool {
+        if (!running || cancellation_token->cancelled()) {
+            cancellation_token->complete();
+            session->close_connection();
+            return true;
+        }
+        // Keep the turn executor alive across pending admissions and handoffs during stop().
+        auto executor = net::prefer(turn_workers_.get_executor(), net::execution::outstanding_work.tracked);
+        const auto admission = npu_request_coordinator_.admit(cancellation_token.get(), [this, session, is_chat] {
+            return is_chat ? classify_chat_(session->chat_request.body) : Target::exclusive;
+        }, [executor, task = std::move(process_task), request_use](Target target, bool) mutable {
+            net::post(executor, [task = std::move(task), target, request_use = std::move(request_use)] {
+                task(target, true);
+            });
         });
-        header_print("🚫 ", "Accelerator busy and queue full, request denied: " + key);
-        return false;
+        if (admission == AcceleratorRequestCoordinator::Admission::run_now) {
+            return true; // even an immediate grant now writes back from its worker
+        }
+
+        if (admission == AcceleratorRequestCoordinator::Admission::queue_full) {
+            cancellation_token->complete();
+            apply_error_response(*res_ptr, route_proto, flm::error_model::ErrorValue{
+                503,
+                "service_unavailable_error",
+                "NPU is in use and request queue is full (limit: " +
+                    std::to_string(npu_request_coordinator_.capacity()) +
+                    "). Please try again later."
+            });
+            header_print("🚫 ", "Accelerator busy and queue full, request denied: " + key);
+            if (async_resume && session) session->write_response_from_callback();
+            return async_resume;
+        }
+
+        // If the socket closed just before enqueue, its monitor could not yet remove it.
+        if (cancellation_token->cancelled()) npu_request_coordinator_.cancel(cancellation_token.get());
+        header_print("🕒 ", "Accelerator busy, request queued (" +
+            std::to_string(npu_request_coordinator_.status().queued) + "/" +
+            std::to_string(npu_request_coordinator_.capacity()) + "): " + key);
+        return true;
+    };
+
+    if (is_chat && prepare_chat_ && !chat_parse_error) {
+        auto admit_shared = std::make_shared<decltype(admit_task)>(std::move(admit_task));
+        bool sync_deferred = true;
+        const bool async_pending = prepare_chat_(
+            session->chat_request, cancellation_token,
+            [admit_shared, res_ptr, route_proto, session, cancellation_token,
+             sync_ptr = &sync_deferred](std::optional<json> early_error, bool is_async) {
+                if (early_error) {
+                    cancellation_token->complete();
+                    const auto err = flm::error_model::extract_error(*early_error)
+                        .value_or(flm::error_model::ErrorValue{400, "invalid_request_error", "Invalid chat routing request"});
+                    apply_error_response(*res_ptr, route_proto, err);
+                    if (is_async && session) session->write_response_from_callback();
+                    if (!is_async) *sync_ptr = false;
+                    return;
+                }
+                if (cancellation_token->cancelled()) {
+                    cancellation_token->complete();
+                    session->close_connection();
+                    if (!is_async) *sync_ptr = true;
+                    return;
+                }
+                const bool deferred = (*admit_shared)(is_async);
+                if (!is_async) *sync_ptr = deferred;
+            });
+        return async_pending ? true : sync_deferred;
     }
 
-    header_print("🕒 ", "Accelerator busy, request queued (" +
-        std::to_string(npu_request_coordinator_.size()) + "/" +
-        std::to_string(npu_request_coordinator_.capacity()) + "): " + key);
-    return true;
+    return admit_task(false);
 }

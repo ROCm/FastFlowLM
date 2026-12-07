@@ -85,6 +85,8 @@ docs_nav:
         url: "/docs/instructions/server/basics/"
       - label: API / Client Usage
         url: "/docs/instructions/server/openapi/"
+      - label: Automatic Model Routing (Experimental)
+        url: "/docs/instructions/server/auto_model_routing/"
       - label: Stateless Responses
         url: "/docs/instructions/server/responses/"
       - label: Open WebUI
@@ -179,6 +181,8 @@ docs_nav:
         url: "/docs/benchmarks/qwen3.6_results/"
       - label: Qwen3.8
         url: "/docs/benchmarks/qwen3.8_results/"
+      - label: Qwen4
+        url: "/docs/benchmarks/qwen4_results/"
       - label: gpt-oss
         url: "/docs/benchmarks/gpt-oss_results/"
       - label: Decision 3.0 (d3)
@@ -201,6 +205,8 @@ docs_nav:
         url: "/docs/benchmarks/hy-memory_results/"
       - label: MiniCPM-V 4.7
         url: "/docs/benchmarks/minicpm-v-4.7_results/"
+      - label: MiniCPM5
+        url: "/docs/benchmarks/minicpm5_results/"
       - label: Nemotron Bolt
         url: "/docs/benchmarks/nemotron3.5-bolt_results/"
       - label: Nemotron Bolt DFlash

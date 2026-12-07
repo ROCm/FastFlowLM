@@ -432,10 +432,18 @@ protected:
 	void _begin_turn(chat_meta_info_t& meta_info, const std::vector<int>& prompt_tokens);
 
 	/// \brief Sample the next token under the request's constraint
-	/// \param logits the logits of the token about to be sampled, masked in place
+	/// \param logits the logits of the token about to be sampled
 	/// \param meta_info the request, carrying the constraint
+	/// \param ahead earlier sampled tokens in this batch not yet counted in generated_tokens
 	/// \return the sampled token, already reported to the constraint
-	int _sample(buffer<bf16>& logits, chat_meta_info_t& meta_info);
+	int _sample(buffer<bf16>& logits, chat_meta_info_t& meta_info, int ahead = 0);
+
+	/// \brief Whether EOS must be masked before this verify-row or plain-sample token
+	bool _eos_masked(const chat_meta_info_t& meta_info, int ahead) const;
+
+	/// \brief Sample verify rows until a draft differs, a stop token, or the bonus row
+	std::vector<int> _sample_draft(const bf16* rows, int vocab, const int* drafts, int n_drafts,
+	                               chat_meta_info_t& meta_info);
 
 	/// \brief _sample() for one verify row of a speculative batch
 	/// \param row the row's vocab fp32 logits

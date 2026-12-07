@@ -9,6 +9,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(FLM_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/../..")
 
 add_executable(test_http_guard test_http_guard.cpp)
+find_package(Threads REQUIRED)
+target_link_libraries(test_http_guard PRIVATE Threads::Threads)
 target_include_directories(test_http_guard PRIVATE "${FLM_SOURCE_DIR}/include" "${FLM_SOURCE_DIR}/server")
 # Read the model route table: every engine route must take the NPU queue.
 target_compile_definitions(test_http_guard PRIVATE FLM_SERVER_CPP="${FLM_SOURCE_DIR}/server/server_routes.cpp")

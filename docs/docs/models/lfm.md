@@ -128,3 +128,27 @@ flm run lfm3:1.7b
 ```
 
 ℹ️ Released under the [LFM Open License v1.0](https://huggingface.co/LiquidAI/LFM3-1.7B/blob/main/LICENSE) (commercial use is limited by company revenue: check it before deploying).
+
+---
+
+## 🧪 Model Card: [LiquidAI/LFM2.5-2.6B](https://huggingface.co/LiquidAI/LFM2.5-2.6B) on the core backend (developer preview)
+
+- **Tag:** `lfm2.5-core:2.6b` — on an AIE4 (`dev04`) NPU, through ryzenai-corelib's `lfm2` model
+- **Type:** Text-to-Text
+- **Think:** Yes (always on: the chat template opens every reply with `<think>`)
+- **Tool Calling Support:** No
+- **Prefix cache (server mode):** No
+- **Base Model:** [LiquidAI/LFM2.5-2.6B](https://huggingface.co/LiquidAI/LFM2.5-2.6B)
+- **Quantization:** AMD `Q4_G32` GGUF ([amd/LFM2.5-2.6B-Q4_G32-GGUF](https://huggingface.co/amd/LFM2.5-2.6B-Q4_G32-GGUF), a private repository: `flm pull` needs a Hugging Face token that can read it)
+- **Max Context Length:** 128k tokens (131072)
+- **Default Context Length:** 32k tokens ([change default](https://fastflowlm.com/docs/instructions/cli/#-change-default-context-length-max))
+- **Sampling defaults:** LiquidAI's for this model: `temperature` 0.1, `top_k` 50, `repetition_penalty` 1.1, no `top_p` or `min_p` cut; a request's own fields override them
+- **Availability:** developer build against corelib 0.134.0 — see [Phi-4 on the core backend](phi.md)
+
+▶️ Run with FastFlowLM in PowerShell:
+
+```powershell
+flm run lfm2.5-core:2.6b
+```
+
+ℹ️ Released under the [LFM Open License v1.0](https://huggingface.co/LiquidAI/LFM2.5-2.6B/blob/main/LICENSE) (commercial use is limited by company revenue: check it before deploying).

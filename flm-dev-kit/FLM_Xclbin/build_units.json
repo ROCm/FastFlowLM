@@ -131,16 +131,46 @@
         "xclbins-GPTOSS_gpt_prefill_mm_GPTOSS-SHORT-SEQ"
       ]
     },
-    "Gemma3/gemma_lm_head_npu_bin": {
-      "model_types": [],
+    "Gemma3/dequant_mm_bfp16": {
+      "model_types": [
+        "GEMMA3_4B",
+        "GEMMA3_4B_M64",
+        "GEMMA3_4B_M32"
+      ],
       "artifacts": [
-        "xclbins-Gemma3_gemma_lm_head_npu_bin"
+        "xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B",
+        "xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B_M64",
+        "xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B_M32"
       ]
     },
-    "Gemma3/gemma_npu_bin": {
+    "Gemma3/dequant_mm_bfp16_glu": {
+      "model_types": [
+        "GEMMA3_4B_M64",
+        "GEMMA3_4B_M32"
+      ],
+      "artifacts": [
+        "xclbins-Gemma3_dequant_mm_bfp16_glu_GEMMA3_4B_M64",
+        "xclbins-Gemma3_dequant_mm_bfp16_glu_GEMMA3_4B_M32"
+      ]
+    },
+    "Gemma3/gemma_npu_lm_bin": {
       "model_types": [],
       "artifacts": [
-        "xclbins-Gemma3_gemma_npu_bin"
+        "xclbins-Gemma3_gemma_npu_lm_bin"
+      ]
+    },
+    "Gemma3/prefill_attention_DH256": {
+      "model_types": [
+        "GEMMA3_4B",
+        "GEMMA3_4B_RNE",
+        "GEMMA3_4B_BFP_RNE",
+        "GEMMA3_4B_BFP"
+      ],
+      "artifacts": [
+        "xclbins-Gemma3_prefill_attention_DH256_GEMMA3_4B",
+        "xclbins-Gemma3_prefill_attention_DH256_GEMMA3_4B_RNE",
+        "xclbins-Gemma3_prefill_attention_DH256_GEMMA3_4B_BFP_RNE",
+        "xclbins-Gemma3_prefill_attention_DH256_GEMMA3_4B_BFP"
       ]
     },
     "Gemma3_small/gemma_text_dequant_npu_bin": {
@@ -475,6 +505,24 @@
         "xclbins-MM_host7_mt_variant_bias_QWEN3_5-OMNI-VISION-MM-HIGH"
       ]
     },
+    "MiniCPM5/lm_head_npu_bin": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM5_lm_head_npu_bin"
+      ]
+    },
+    "MiniCPM5/moe_decoding": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM5_moe_decoding"
+      ]
+    },
+    "MiniCPM5/prefill_overlay": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM5_prefill_overlay"
+      ]
+    },
     "MiniCPM_V/decoding": {
       "model_types": [
         "QWEN3_5_08B_SL"
@@ -499,6 +547,56 @@
       "model_types": [],
       "artifacts": [
         "xclbins-MiniCPM_V_vision_mm_p"
+      ]
+    },
+    "MiniCPM_V_BF16/bfp16_mm": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_BF16_bfp16_mm"
+      ]
+    },
+    "MiniCPM_V_BF16/decoding": {
+      "model_types": [
+        "QWEN3_5_08B_BF16_SL"
+      ],
+      "artifacts": [
+        "xclbins-MiniCPM_V_BF16_decoding_QWEN3_5_08B_BF16_SL"
+      ]
+    },
+    "MiniCPM_V_BF16/gated_attention_prefill_chunked": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_BF16_gated_attention_prefill_chunked"
+      ]
+    },
+    "MiniCPM_V_BF16/vision_attn": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_BF16_vision_attn"
+      ]
+    },
+    "MiniCPM_V_BF16/vision_attn_kv": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_BF16_vision_attn_kv"
+      ]
+    },
+    "MiniCPM_V_BF16/vision_mm": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_BF16_vision_mm"
+      ]
+    },
+    "MiniCPM_V_BF16/vision_mm_c": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_BF16_vision_mm_c"
+      ]
+    },
+    "MiniCPM_V_BF16/vision_mm_p": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_BF16_vision_mm_p"
       ]
     },
     "Nanbeige/prefill_attention": {
@@ -547,6 +645,12 @@
         "xclbins-Qwen3_5_conv1d_prefill"
       ]
     },
+    "Qwen3_5/dflash2_layer": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen3_5_dflash2_layer"
+      ]
+    },
     "Qwen3_5/gate_delta_net_prefill/hostDeltaNetPrefill": {
       "model_types": [],
       "artifacts": [
@@ -563,6 +667,12 @@
       "model_types": [],
       "artifacts": [
         "xclbins-Qwen3_5_gated_attention_prefill_chunked"
+      ]
+    },
+    "Qwen3_5/lm_head8": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen3_5_lm_head8"
       ]
     },
     "Qwen3_5/lm_head_npu_bin": {
@@ -591,6 +701,12 @@
       "model_types": [],
       "artifacts": [
         "xclbins-Qwen3_5_decode_switches"
+      ]
+    },
+    "Qwen3_5/verify_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen3_5_verify_switches"
       ]
     },
     "Qwen3_5/vision_switches": {
@@ -733,6 +849,18 @@
       "model_types": [],
       "artifacts": [
         "xclbins-Qwen3_8_vision_mm"
+      ]
+    },
+    "Qwen4/decode_layer": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen4_decode_layer"
+      ]
+    },
+    "Qwen4/prefill_overlay": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen4_prefill_overlay"
       ]
     },
     "SMOLVLA/expert": {

@@ -28,16 +28,17 @@ void MiniCPM_V::load_model(std::string model_path, json model_info, int default_
     // The shipped template renders tools in the same XML format as Qwen3.5.
     this->enable_tool = true;
 
-    // MiniCPM-V ships no sampling defaults of its own; its text tower is
-    // Qwen3.5-0.8B's, so start from the Qwen3.5 non-thinking recommendation.
+    // The model card's recommended instruct-mode sampling (openbmb/MiniCPM-V-4.7-1B README;
+    // generation_config.json sets none), as the MoE loader. Callers that send no sampling
+    // fields get the authors' settings.
     sampler_config config;
-    config.top_k = 20;
-    config.top_p = 0.8;
+    config.top_k = 100;
+    config.top_p = 0.95;
     config.min_p = 0.0;
     config.temperature = 0.7;
-    config.rep_penalty = 1.0;
+    config.rep_penalty = 1.03;
     config.freq_penalty = 0.0f;
-    config.pre_penalty = 1.5f;  // measured on minicpm-v-4.7:1b: at 0 a list reply loops; OCR, code unchanged (0 = neutral)
+    config.pre_penalty = 0.0f;
 
     this->set_sampler(config);
     for (size_t i = 0; i < PROFILER_TYPE_NUM; i++) {

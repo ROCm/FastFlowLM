@@ -916,53 +916,44 @@ void TestQueueCompletionIsExactlyOnceAndIncludesCompletionsEndpoint() {
     }
 }
 
-void TestQueueCompletionReleasesImmediatelyOrDelaysQueuedHandoff() {
-    constexpr auto cooldown = std::chrono::milliseconds(100);
-
-    AcceleratorRequestCoordinator empty;
-    bool released = false;
-    const auto empty_start = std::chrono::steady_clock::now();
-    empty.complete_current([](auto) { TEST_REQUIRE(false); },
-                           [&] { released = true; }, cooldown);
-    const auto empty_elapsed = std::chrono::steady_clock::now() - empty_start;
-    TEST_REQUIRE(released);
-    TEST_REQUIRE(empty_elapsed < std::chrono::milliseconds(50));
-
-    AcceleratorRequestCoordinator queued;
-    bool handed_off = false;
-    bool released_while_queued = false;
-    TEST_REQUIRE(queued.try_enqueue([] {}));
-    const auto queued_start = std::chrono::steady_clock::now();
-    queued.complete_current(
-        [&](auto task) {
-            handed_off = true;
-            task();
-        },
-        [&] { released_while_queued = true; }, cooldown);
-    const auto queued_elapsed = std::chrono::steady_clock::now() - queued_start;
-    TEST_REQUIRE(handed_off);
-    TEST_REQUIRE(!released_while_queued);
-    TEST_REQUIRE(queued_elapsed >= std::chrono::milliseconds(75));
-}
-
 void TestCancellationAndCapacityErrorsLeaveTheServerQueueUsable() {
     TempPackage package;
     FactoryScope scope;
     auto model = ReadyCore(package);
-    AcceleratorRequestCoordinator coordinator(3);
+    using Queue = AcceleratorRequestCoordinator;
+    const auto exclusive = [] { return Queue::Target::exclusive; };
+    Queue::Task next;
+    Queue coordinator([&](Queue::Task task) { next = std::move(task); }, 3);
+    CancellationToken cancelled_client(nullptr), peer_client(nullptr);
     bool cancelled = false;
     bool capacity_failed = false;
     bool queued_request_ran = false;
     int completion_callbacks = 0;
     int accelerator_releases = 0;
 
-    TEST_REQUIRE(coordinator.try_enqueue([&] {
+    const auto complete = [&] {
+        ++completion_callbacks;
+        coordinator.complete(exclusive());
+        if (!coordinator.status().active) ++accelerator_releases;
+    };
+    int ids[5];
+    const auto enqueue = [&](int id, Queue::Task task) {
+        return coordinator.admit(&ids[id], exclusive, [&, task = std::move(task)](auto, bool) {
+            AcceleratorRequestCompletionGuard completion(complete);
+            task();
+            completion.complete();
+            completion.complete();
+        }) == Queue::Admission::queued;
+    };
+    TEST_REQUIRE(coordinator.admit(&ids[0], exclusive, [](auto, bool) {}) == Queue::Admission::run_now);
+    TEST_REQUIRE(enqueue(1, [&] {
         auto meta = Meta();
         auto input = Input(1);
         g_encoded_tokens = {1};
-        cancelled = !model->insert(meta, input, [] { return true; });
+        cancelled_client.cancel();
+        cancelled = !model->insert(meta, input, [&] { return cancelled_client.cancelled(); });
     }));
-    TEST_REQUIRE(coordinator.try_enqueue([&] {
+    TEST_REQUIRE(enqueue(2, [&] {
         auto meta = Meta();
         auto input = Input(1);
         g_encoded_tokens.assign(4095, 1);
@@ -971,36 +962,27 @@ void TestCancellationAndCapacityErrorsLeaveTheServerQueueUsable() {
             capacity_failed = error.http_code() == 400;
         }
     }));
-    TEST_REQUIRE(coordinator.try_enqueue([&] {
+    TEST_REQUIRE(enqueue(3, [&] {
         auto meta = Meta();
         auto input = Input(1);
         g_encoded_tokens = {1};
-        queued_request_ran = model->insert(meta, input);
+        queued_request_ran = model->insert(meta, input, [&] { return peer_client.cancelled(); });
     }));
-    TEST_REQUIRE(!coordinator.try_enqueue([] {}));
-
-    std::function<void(std::function<void()>)> execute;
-    const auto complete = [&] {
-        ++completion_callbacks;
-        coordinator.complete_current(execute, [&] { ++accelerator_releases; },
-                                     std::chrono::milliseconds(0));
-    };
-    execute = [&](std::function<void()> task) {
-        AcceleratorRequestCompletionGuard completion(complete);
-        task();
-        completion.complete();
-        completion.complete();
-    };
+    TEST_REQUIRE(!enqueue(4, [] {}));
     {
         AcceleratorRequestCompletionGuard active_request_completion(complete);
         active_request_completion.complete();
         active_request_completion.complete();
     }
+    while (next) {
+        auto run = std::exchange(next, {});
+        run();
+    }
 
     TEST_REQUIRE(cancelled);
     TEST_REQUIRE(capacity_failed);
     TEST_REQUIRE(queued_request_ran);
-    TEST_REQUIRE(coordinator.empty());
+    TEST_REQUIRE(coordinator.status().queued == 0);
     TEST_REQUIRE(completion_callbacks == 4);
     TEST_REQUIRE(accelerator_releases == 1);
 }
@@ -1039,7 +1021,6 @@ int main() {
     RunTest(TestCoreDecodeTimeAndSpeedAreMeasured, "TestCoreDecodeTimeAndSpeedAreMeasured");
     RunTest(TestCliAndAllFourGenerationEndpointsPassTheSameBudgetSemantics, "TestCliAndAllFourGenerationEndpointsPassTheSameBudgetSemantics");
     RunTest(TestQueueCompletionIsExactlyOnceAndIncludesCompletionsEndpoint, "TestQueueCompletionIsExactlyOnceAndIncludesCompletionsEndpoint");
-    RunTest(TestQueueCompletionReleasesImmediatelyOrDelaysQueuedHandoff, "TestQueueCompletionReleasesImmediatelyOrDelaysQueuedHandoff");
     RunTest(TestCancellationAndCapacityErrorsLeaveTheServerQueueUsable, "TestCancellationAndCapacityErrorsLeaveTheServerQueueUsable");
     RunTest(TestPrefillChunksEndOnMultiplesFromPositionZeroWhenTheBackendAsks, "TestPrefillChunksEndOnMultiplesFromPositionZeroWhenTheBackendAsks");
 #else

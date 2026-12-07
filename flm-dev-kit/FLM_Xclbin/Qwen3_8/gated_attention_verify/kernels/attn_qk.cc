@@ -20,6 +20,22 @@ constexpr int s_cons_lock = 5;
 // constexpr int l_prod_lock = 6;
 constexpr int l_cons_lock = 7;
 
+// Query rows scored per streamed KV chunk (top-level Makefile). The score
+// buffer holds the group's rows back to back; one row is the padded heads' 16
+// scores each plus the 8-float softmax correction. 192 keeps every row 384 B
+// aligned. ATTN_G = 1 keeps the original packed layout. Same in attn_kv.cc and
+// iron/attn.py's attn_cu.
+#ifndef ATTN_G
+#define ATTN_G 1
+#endif
+static_assert(L_TOKENS % ATTN_G == 0, "ATTN_G must divide L_TOKENS");
+#if ATTN_G == 1
+constexpr int S_TOKEN_STRIDE = Q_HEADS_PADDED_PER_CU * 16 + 16;
+#else
+constexpr int S_TOKEN_STRIDE = 192;
+static_assert(Q_HEADS_PADDED_PER_CU * 16 + 16 <= S_TOKEN_STRIDE);
+#endif
+
 extern "C"{
 
 ///@brief q . k^T for one kv head, one query row per invocation.
@@ -50,8 +66,8 @@ void attn_qk(
 
     // Peano's CDO loader does not zero .bss; keep ping/pong selectors in .data.
     AIE_PERSIST_ZERO static bool is_ksc_ping = false;
-    alignas(aie::vector_decl_align) static  bf16 m[16] = {};
-    alignas(aie::vector_decl_align) static float c_local[8] = {};
+    alignas(aie::vector_decl_align) static  bf16 m[16 * ATTN_G] = {};
+    alignas(aie::vector_decl_align) static float c_local[8 * ATTN_G] = {};
 #if defined(__chess__)
     static const aie::vector<bf16, 16> neg_inf = aie::broadcast<bf16, 16>(-0x1.FEp127f);
     static const aie::vector<int, 16> idx = aie::vector<int, 16>(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
@@ -68,11 +84,16 @@ void attn_qk(
     // it is the causal mask: token t attends to ctx + t + 1 keys. The counter
     // walks the tokens in the order they arrive and wraps, so the next pass
     // starts from token 0 again.
+    // With ATTN_G > 1 it is the group's first row, and the invocation scores
+    // rows token .. token + ATTN_G - 1 against each chunk as it lands.
     AIE_PERSIST_ZERO static int token = 0;
 
-    _lock_acquire(q_cons_lock);
-    bf16 *q = q_bufs[token];
-    aie::store_v(m, neg_inf);
+    bf16 *qg[ATTN_G];
+    for (int g = 0; g < ATTN_G; g++) {
+        _lock_acquire(q_cons_lock);
+        qg[g] = q_bufs[token + g];
+        aie::store_v(m + 16 * g, neg_inf);
+    }
     // **Every token of a pass gets the same number of chunks, so every token
     // has to consume the same number.** The host streams the context as one BD
     // whose iteration dimension carries the token repeat, so the arriving count
@@ -91,7 +112,7 @@ void attn_qk(
     const int l_max = L[0];
     const int keys = l_max - (L_TOKENS - 1) + token;
     const int n_chunks = (l_max + 15) >> 4;
-    token = (token + 1 == L_TOKENS) ? 0 : token + 1;
+    token = (token + ATTN_G == L_TOKENS) ? 0 : token + ATTN_G;
     _lock_release(l_cons_lock);
     int i = keys;
     for (AIE_LOCK_LOOP_CTR j = 0; j < n_chunks; j++)
@@ -100,24 +121,34 @@ void attn_qk(
         _lock_acquire(s_prod_lock);
         is_ksc_ping = !is_ksc_ping;
         bf16 *k = is_ksc_ping ? k_ping : k_pong;
-        bf16 *s = is_ksc_ping ? s_ping : s_pong;
-        float *c = (float *)(s + Q_HEADS_PADDED_PER_CU * 16);
+        bf16 *s_base = is_ksc_ping ? s_ping : s_pong;
         bool is_first = (j == 0);
-        // 0 for a chunk entirely past this token's keys: aie::le against idx
-        // 1..16 turns every lane off, and update() is then a no-op -- the
-        // running max survives max(-inf, *m), the exponentials are zeroed by
-        // the same mask, and correct = *m - vmax = 0 rescales y by exp(0) = 1.
-        // Chunk 0 is never fully masked; keys >= 1 always.
-        const int valid = (i > 16) ? 16 : ((i > 0) ? i : 0);
-        aie::mask<16> mask = aie::le(idx, valid);
-        _attn_qk<DH / 8, GQA_R, GQA_S, GQA_T>(q, k, s, m, c_local, mask, is_first);
-        aie::vector<float, 8> c_vec = aie::load_v<8>(c_local);
-        aie::store_v(c, c_vec);
+        for (int g = 0; g < ATTN_G; g++) {
+            bf16 *s = s_base + g * S_TOKEN_STRIDE;
+            float *c = (float *)(s + Q_HEADS_PADDED_PER_CU * 16);
+            // 0 for a chunk entirely past this token's keys: aie::le against idx
+            // 1..16 turns every lane off, and update() is then a no-op -- the
+            // running max survives max(-inf, *m), the exponentials are zeroed by
+            // the same mask, and correct = *m - vmax = 0 rescales y by exp(0) = 1.
+            // Chunk 0 is never fully masked; keys >= 1 always. Row g of the
+            // group has one key more than row g - 1.
+            const int ig = i + g;
+            const int valid = (ig > 16) ? 16 : ((ig > 0) ? ig : 0);
+            aie::mask<16> mask = aie::le(idx, valid);
+#if !defined(SKIP_ATTN)  // timing experiment: locks only
+            _attn_qk<DH / 8, GQA_R, GQA_S, GQA_T>(qg[g], k, s, m + 16 * g, c_local + 8 * g, mask, is_first);
+#else
+            (void)mask; (void)is_first;
+#endif
+            aie::vector<float, 8> c_vec = aie::load_v<8>(c_local + 8 * g);
+            aie::store_v(c, c_vec);
+        }
 		_lock_release(k_prod_lock);
 		_lock_release(s_cons_lock);
         i -= 16;
     }
-	_lock_release(q_prod_lock);
+    for (int g = 0; g < ATTN_G; g++)
+	    _lock_release(q_prod_lock);
 }
 
 }
