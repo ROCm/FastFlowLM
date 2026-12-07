@@ -817,12 +817,18 @@ conv1d runs on the host.
 
 #### `lfm3:1.7b` → `LFM3-1.7B-NPU2`
 
+`lfm3-dspark:1.7b` uses the same folder. Its drafter runs on `dspark.xclbin`
+and the target's eight-row path uses `verify.xclbin` and `lm_head_8.xclbin`.
+
 | Kernels | Artifacts | Compiler |
 |---|---|---|
 | `attn.xclbin` | `xclbins-generic_prefill_attention_attention_DH_128_GQA_1_4` | Peano |
 | `dequant.xclbin` | `xclbins-Dequant_Q4_0_w128x512` | Peano |
+| `dspark.xclbin` | `xclbins-Inkling2_dflash2_layer` | Peano |
 | `layer.xclbin` | `xclbins-LiquidAI_lfm3_npu_bin_LFM3_1_7B` | Peano |
+| `lm_head_8.xclbin` | `xclbins-LiquidAI_lfm3_lm_head_8_LFM3_1_7B` | Peano |
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
+| `verify.xclbin` | `xclbins-LiquidAI_lfm3_verify_decoding_LFM3_1_7B` | Peano |
 
 #### `phi4-mini-it:4b` → `Phi4-mini-Instruct-NPU2`
 

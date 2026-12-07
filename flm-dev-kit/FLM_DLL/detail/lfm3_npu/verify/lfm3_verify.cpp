@@ -474,21 +474,32 @@ void output_head::run_raw(const bf16* hidden) {
     y_.sync_from_device();
 }
 
-buffer<bf16> output_head::run(const bf16* hidden) {
-    run_raw(hidden);
-    buffer<bf16> logits(static_cast<size_t>(kVocab) * kBlockSize);
+void output_head::unpack_rows(bf16* dst, int rows) const {
     for (int col = 0; col < kColumns; ++col) {
         for (int round = 0; round < kRounds; ++round) {
             const int rb = (round * kColumns + col) * kTilesPerColumn;
             const int src = (col * kRounds + round) * kTilesPerColumn;
             for (int r = 0; r < kTilesPerColumn; ++r)
-                for (int t = 0; t < kBlockSize; ++t) {
+                for (int t = 0; t < rows; ++t) {
                     const __m512i v = _mm512_loadu_si512(y_.data() + (static_cast<size_t>(src + r) * kBlockSize + t) * kVocabBlock);
-                    _mm512_storeu_si512(logits.data() + static_cast<size_t>(t) * kVocab + static_cast<size_t>(rb + r) * kVocabBlock, v);
+                    _mm512_storeu_si512(dst + static_cast<size_t>(t) * kVocab + static_cast<size_t>(rb + r) * kVocabBlock, v);
                 }
         }
     }
+}
+
+buffer<bf16> output_head::run(const bf16* hidden, int rows) {
+    run_raw(hidden);
+    buffer<bf16> logits(static_cast<size_t>(kVocab) * rows);
+    unpack_rows(logits.data(), rows);
     return logits;
+}
+
+bf16* output_head::run_unpacked(const bf16* hidden, int rows) {
+    run_raw(hidden);
+    if (unpacked_.size() == 0) unpacked_ = buffer<bf16>(static_cast<size_t>(kVocab) * kBlockSize);
+    unpack_rows(unpacked_.data(), rows);
+    return unpacked_.data();
 }
 
 void output_head::argmax(const bf16* hidden, int rows, std::array<int, kBlockSize>& out) {
@@ -793,7 +804,16 @@ void lfm3_npu::Impl::record_dspark_tap(int slot, const uint16_t* values, int row
 }
 
 void lfm3_npu::Impl::rewind_dspark_taps(int length) {
-    if (!spec || length >= spec->tap_length) return;
+    if (!spec) return;
+    if (length <= 0 || length < spec->tap_length) {
+        spec->single_remaining = 0;
+        spec->low_cycles = 0;
+        spec->cycle_ms = 0;
+        spec->accepted_rows = 0;
+        spec->last_prime_us = 0;
+        if (length <= 0) spec->plain_ms = 0;
+    }
+    if (length >= spec->tap_length) return;
     spec->tap_length = std::max(length, 0);
     // Projected SWA rows may have been overwritten by the ring. The saved taps can rebuild them.
     if (spec->draft.context_length() > spec->tap_length) spec->draft.reset();
@@ -812,6 +832,11 @@ void lfm3_npu::Impl::save_dspark_taps(hybrid_engine_state& state) const {
 void lfm3_npu::Impl::restore_dspark_taps(const hybrid_engine_state& state) {
     if (!spec) return;
     rewind_dspark_taps(state.kv_from);
+    spec->single_remaining = 0;
+    spec->low_cycles = 0;
+    spec->cycle_ms = 0;
+    spec->accepted_rows = 0;
+    spec->last_prime_us = 0;
     const auto* saved = dynamic_cast<const saved_state*>(&state);
     if (!saved || spec->tap_length != state.kv_from || state.context_length > kMaxContext) return;
     const size_t rows = static_cast<size_t>(state.context_length - state.kv_from);
@@ -821,8 +846,13 @@ void lfm3_npu::Impl::restore_dspark_taps(const hybrid_engine_state& state) {
     spec->tap_length = state.context_length;
 }
 
-std::vector<int> lfm3_npu::Impl::speculate_greedy(int anchor, int max_tokens, int eos_token_id) {
-    if (max_tokens <= 0 || anchor == eos_token_id || static_cast<uint32_t>(ctx) >= MAX_L) return {};
+std::vector<int> lfm3_npu::Impl::speculate(int anchor, int max_tokens, std::span<const int> stop_tokens,
+                                          const std::function<int(int, buffer<bf16>&)>& choose) {
+    if (spec) spec->last_prime_us = 0;
+    auto is_stop = [&](int token) {
+        return std::find(stop_tokens.begin(), stop_tokens.end(), token) != stop_tokens.end();
+    };
+    if (max_tokens <= 0 || is_stop(anchor) || static_cast<uint32_t>(ctx) >= MAX_L) return {};
     if (anchor < 0 || static_cast<uint32_t>(anchor) >= desc.vocab_size)
         throw std::runtime_error("lfm3_npu: token id out of range");
 
@@ -835,7 +865,15 @@ std::vector<int> lfm3_npu::Impl::speculate_greedy(int anchor, int max_tokens, in
     auto extended = start;
     if (spec && weights_loaded && ctx == spec->tap_length && ctx < kMaxContext && limit > 1) {
         const int first = spec->draft.context_length();
-        if (first < ctx) spec->draft.extend(spec->taps.data() + static_cast<size_t>(first) * kTapWidth, ctx - first);
+        const int missing = ctx - first;
+        if (missing > 0) {
+            const auto t_ext = (missing > kBlockSize) ? clock::now() : clock::time_point{};
+            spec->draft.extend(spec->taps.data() + static_cast<size_t>(first) * kTapWidth, missing);
+            if (missing > kBlockSize) {
+                spec->last_prime_us = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - t_ext).count());
+            }
+        }
         if (measure) extended = clock::now();
         count = spec->draft.draft(anchor, lfm3_cpu::u16p(embedding.w.data()), std::min(spec->max_draft, limit - 1),
                                  spec->min_confidence, proposed.data());
@@ -848,31 +886,40 @@ std::vector<int> lfm3_npu::Impl::speculate_greedy(int anchor, int max_tokens, in
         return static_cast<int>(std::max_element(logits, logits + desc.vocab_size,
             [](bf16 lhs, bf16 rhs) { return static_cast<float>(lhs) < static_cast<float>(rhs); }) - logits);
     };
+    auto accept = [&](int row, int token) {
+        out.push_back(token);
+        return row != count && token == proposed[row] && !is_stop(token);
+    };
     // Stay on the verify overlay even when count == 0 (e.g. confidence skip) to avoid a full KV host<->device sync.
     if (can_verify_block()) {
-        std::array<int, kBlockSize> inputs, greedy_ids;
+        std::array<int, kBlockSize> inputs;
         inputs[0] = anchor;
         std::copy_n(proposed.begin(), count, inputs.begin() + 1);
         alignas(64) std::array<bf16, static_cast<size_t>(kBlockSize) * kHidden> hidden;
         try {
             verify_target_hidden(inputs.data(), count + 1, lfm3_cpu::u16p(hidden.data()));
-            spec->lm8->argmax(hidden.data(), count + 1, greedy_ids);
+            if (choose) {
+                bf16* logits = spec->lm8->run_unpacked(hidden.data(), count + 1);
+                for (int i = 0; i <= count; ++i) {
+                    buffer<bf16> row(logits + static_cast<size_t>(i) * desc.vocab_size, desc.vocab_size);
+                    if (!accept(i, choose(i, row))) break;
+                }
+            } else {
+                std::array<int, kBlockSize> greedy_ids;
+                spec->lm8->argmax(hidden.data(), count + 1, greedy_ids);
+                for (int i = 0; i <= count; ++i)
+                    if (!accept(i, greedy_ids[i])) break;
+            }
         } catch (...) {
             finish_verify_target(0);
             throw;
         }
-        for (int i = 0; i <= count; ++i) {
-            anchor = greedy_ids[i];
-            out.push_back(anchor);
-            if (i == count || anchor != proposed[i] || anchor == eos_token_id) break;
-        }
         finish_verify_target(static_cast<int>(out.size()));
     } else {
         for (int i = 0; i <= count; ++i) {
-            const auto logits = forward(anchor);
-            anchor = greedy(logits.data());
-            out.push_back(anchor);
-            if (i == count || anchor != proposed[i] || anchor == eos_token_id) break;
+            auto logits = forward(anchor);
+            anchor = choose ? choose(i, logits) : greedy(logits.data());
+            if (!accept(i, anchor)) break;
         }
     }
     if (measure) {
@@ -884,9 +931,45 @@ std::vector<int> lfm3_npu::Impl::speculate_greedy(int anchor, int max_tokens, in
 }
 
 void lfm3_npu::load_dspark(const std::string& package_dir) { _impl->load_dspark(package_dir); }
+bool lfm3_npu::supports_speculation() const { return _impl->spec && _impl->spec->verify; }
+uint64_t lfm3_npu::last_speculation_prime_us() const { return _impl->spec ? _impl->spec->last_prime_us : 0; }
+std::vector<int> lfm3_npu::speculate(int anchor, int max_tokens, std::span<const int> stop_tokens,
+                                     const std::function<int(int, buffer<bf16>&)>& choose) {
+    if (!_impl->can_verify_block() || max_tokens <= 1) return {};
+    auto& spec = *_impl->spec;
+    if (_impl->ctx != spec.tap_length || spec.single_remaining != 0) return {};
+    // A cold draft prefix requires projecting every missing tap row. Bound that
+    // work by the remaining reply budget before starting a verification cycle.
+    const int missing_taps = _impl->ctx - spec.draft.context_length();
+    if (missing_taps > static_cast<int64_t>(max_tokens) * kBlockSize) return {};
+
+    const auto start = std::chrono::steady_clock::now();
+    auto tokens = _impl->speculate(anchor, max_tokens, stop_tokens, choose);
+    if (max_tokens >= kBlockSize && !tokens.empty()) {
+        const double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        const double ms = std::max(0.0, total_ms - static_cast<double>(spec.last_prime_us) * 1e-3);
+        constexpr double alpha = 0.2;
+        const double weight = spec.cycle_ms == 0 ? 1.0 : alpha;
+        spec.cycle_ms += weight * (ms - spec.cycle_ms);
+        spec.accepted_rows += weight * (static_cast<double>(tokens.size()) - spec.accepted_rows);
+        // Back off only after sustained low acceptance so isolated rejections do not thrash KV sync.
+        const bool below_plain = spec.plain_ms > 0
+            ? (spec.accepted_rows * spec.plain_ms < 0.95 * spec.cycle_ms)
+            : (spec.accepted_rows < 1.8);
+        if (below_plain && ++spec.low_cycles >= 3) {
+            spec.single_remaining = 48;
+            spec.cycle_ms = 0;
+            spec.accepted_rows = 0;
+            spec.low_cycles = 0;
+        } else if (!below_plain) {
+            spec.low_cycles = 0;
+        }
+    }
+    return tokens;
+}
 buffer<bf16> lfm3_npu::run_lm_head_8(const buffer<bf16>& hidden, bool on_npu) { return _impl->run_lm_head_8(hidden, on_npu); }
 buffer<bf16> lfm3_npu::verify8_forward(const int* ids, int rows) { return _impl->verify8_forward(ids, rows); }
 void lfm3_npu::verify8_hammer(const int* ids, int count) { _impl->verify8_hammer(ids, count); }
 std::vector<int> lfm3_npu::speculate_greedy(int anchor, int max_tokens, int eos_token_id) {
-    return _impl->speculate_greedy(anchor, max_tokens, eos_token_id);
+    return _impl->speculate(anchor, max_tokens, std::span<const int>(&eos_token_id, 1), {});
 }

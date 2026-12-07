@@ -131,6 +131,15 @@ void lfm3_npu::Impl::load_weights(Q4NX& q4nx) {
     this->weights_loaded = true;
     if (decode_npu) build_decode_weights();
     this->clear_context();
+
+    const auto draft = config.get<std::string>("draft_model_path", {});
+    if (!draft.empty()) {
+        load_dspark(draft);
+    } else {
+        const auto package = std::filesystem::path(config.model_path);
+        std::error_code ec;
+        if (std::filesystem::exists(package / "dspark_weight.q4nx", ec)) load_dspark(package.string());
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -441,8 +450,14 @@ buffer<bf16> lfm3_npu::Impl::run(const int* ids, int n, bool want_logits) {
 }
 
 buffer<bf16> lfm3_npu::Impl::forward(int id) {
-    if (decode_npu) return decode_token(id);
-    return run(&id, 1, true);
+    if (!decode_npu) return run(&id, 1, true);
+    if (!spec || spec->single_remaining == 0 || !spec->verify) return decode_token(id);
+
+    const auto start = std::chrono::steady_clock::now();
+    auto logits = decode_token(id);
+    if (--spec->single_remaining == 0)
+        spec->plain_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    return logits;
 }
 
 buffer<bf16> lfm3_npu::Impl::prefill(std::vector<int>& ids, void* payload) {

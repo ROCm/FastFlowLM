@@ -1099,6 +1099,12 @@ std::shared_ptr<decode_constraint> AutoModel::make_constraint(const chat_constra
 }
 
 std::string AutoModel::_shared_generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled) {
+    return this->_shared_generate(meta_info, length_limit, os, std::move(is_cancelled), {});
+}
+
+std::string AutoModel::_shared_generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os,
+                                       std::function<bool()> is_cancelled,
+                                       const std::function<std::vector<int>(int, int)>& decode_batch) {
     std::vector<int> sampled_tokens;
     std::string result;
     if (length_limit > 0){
@@ -1130,6 +1136,8 @@ std::string AutoModel::_shared_generate(chat_meta_info_t& meta_info, int length_
     this->profiler_list[TKOEN_DECODE_TIME].reset();
     // Some backends refuse to decode past a limit of their own, below MAX_L.
     const uint32_t decode_cap = this->decode_cap();
+    std::vector<int> batch;
+    size_t next = 0;
     if (this->total_tokens >= decode_cap){
         header_print("WARNING", "Max length reached, stopping generation...");
         reason = MAX_LENGTH_REACHED;
@@ -1146,17 +1154,44 @@ std::string AutoModel::_shared_generate(chat_meta_info_t& meta_info, int length_
             reason = MAX_LENGTH_REACHED;
             break;
         }
-        if (is_cancelled()) {
+        // Drain the samples whose inputs the engine already committed before honoring cancellation.
+        if (next == batch.size() && is_cancelled()) {
             reason = CANCEL_DETECTED;
             break;
         }
-        this->profiler_list[DECODING_TIME].start();
-        buffer<bf16> y = this->lm_engine->forward(last_sampled_token);
-        this->profiler_list[DECODING_TIME].stop(1);
+        if (decode_batch && next == batch.size()) {
+            int budget = static_cast<int>(decode_cap - this->total_tokens);
+            if (length_limit > 0) budget = std::min(budget, length_limit - meta_info.generated_tokens);
+            const auto sampling_before = this->profiler_list[SAMPLING_TIME].get_total_time();
+            this->profiler_list[DECODING_TIME].start();
+            batch = decode_batch(last_sampled_token, budget);
+            if (!batch.empty()) {
+                this->profiler_list[DECODING_TIME].stop(batch.size());
+                const auto sampling_after = this->profiler_list[SAMPLING_TIME].get_total_time();
+                const double sampling_delta_us =
+                    time_utils::cast_to_us(sampling_after).first - time_utils::cast_to_us(sampling_before).first;
+                if (sampling_delta_us > 0.0) {
+                    this->profiler_list[DECODING_TIME].add_time(-static_cast<int64_t>(sampling_delta_us));
+                }
+                if (const uint64_t prime_us = this->lm_engine->last_speculation_prime_us()) {
+                    this->profiler_list[DECODING_TIME].add_time(-static_cast<int64_t>(prime_us));
+                    this->profiler_list[PREFILL_TIME].add_time(static_cast<int64_t>(prime_us));
+                }
+            }
+            next = 0;
+        }
+        int sampled_token;
+        if (next < batch.size()) {
+            sampled_token = batch[next++];
+        } else {
+            this->profiler_list[DECODING_TIME].start();
+            buffer<bf16> y = this->lm_engine->forward(last_sampled_token);
+            this->profiler_list[DECODING_TIME].stop(1);
 
-        this->profiler_list[SAMPLING_TIME].start();
-        int sampled_token = this->_sample(y, meta_info);
-        this->profiler_list[SAMPLING_TIME].stop(1);
+            this->profiler_list[SAMPLING_TIME].start();
+            sampled_token = this->_sample(y, meta_info);
+            this->profiler_list[SAMPLING_TIME].stop(1);
+        }
         this->total_tokens++;
         last_sampled_token = sampled_token;
 
@@ -1194,7 +1229,7 @@ std::string AutoModel::_shared_generate(chat_meta_info_t& meta_info, int length_
             reason = MAX_LENGTH_REACHED;
             break;
         }
-        if (this->_stop_generation(meta_info)){
+        if (next == batch.size() && this->_stop_generation(meta_info)){
             reason = MAX_LENGTH_REACHED;
             break;
         }
