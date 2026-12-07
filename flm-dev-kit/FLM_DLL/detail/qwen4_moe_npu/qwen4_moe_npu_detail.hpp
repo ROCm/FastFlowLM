@@ -86,6 +86,9 @@ struct saved_context {
     uint32_t magic = MAGIC;
     snapshot snap;
     std::vector<u16> rows;   // [image tokens among tokens[kv_from, length)][D] bf16
+    int loop_extra_passes = 0;
+    int loop_core_start = 0;
+    int loop_core_end = 0;
 };
 
 }  // namespace q4m

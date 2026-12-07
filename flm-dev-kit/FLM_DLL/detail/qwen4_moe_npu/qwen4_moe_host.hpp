@@ -256,6 +256,11 @@ constexpr int N_ATTN = NL / 4;   // full-attention layers (il % 4 == 3), cache i
 /// \brief a saved sequence (model::save): the tokens and the recurrent state whole, the per-token rows (positions,
 ///        K/V, indexer keys and pools) from kv_from on; every value as the model holds it (fp32 stays fp32)
 struct snapshot {
+    struct pass_state {
+        std::vector<u16> kc[N_ATTN], vc[N_ATTN];
+        std::vector<float> idx_raw[N_ATTN], idx_pool[N_ATTN];
+        std::vector<float> conv[NL], ssm[NL];
+    };
     bool filled = false;
     int length = 0;                            // tokens when saved
     int kv_from = 0;                           // first token whose rows it holds
@@ -267,10 +272,13 @@ struct snapshot {
     std::vector<float> idx_pool[N_ATTN];       // complete pools kv_from / IDX_POOL .. length / IDX_POOL - 1
     std::vector<float> conv[NL], ssm[NL];      // GDN layers
     std::vector<float> ple_hist;
+    std::vector<pass_state> extra_pass;        // optional per-pass states when Looped-Qwen4 sidecar is active
 
     /// \brief host bytes of a snapshot of `length` tokens with rows from `from` on
-    static size_t bytes(int length, int from);
+    static size_t bytes(int length, int from, int extra_passes = 0, int core_start = 0, int core_end = 0);
 };
+
+class loop_adapter;
 
 /// \brief the whole model on the host, one sequence
 class model {
@@ -329,6 +337,7 @@ public:
 
     const weights& w() const;
     const ple_table& ple() const;
+    const loop_adapter* loop() const { return loop_.get(); }
 
     /// \brief single-token passes take their matrix products from be (null: the host). Q4M_NPU_CHECK=1 also runs
     ///        each on the host and prints the relative error to stderr (the backend's result goes on).
@@ -342,6 +351,7 @@ private:
     std::unique_ptr<weights> w_;
     std::unique_ptr<ple_table> ple_;
     std::unique_ptr<state> s_;
+    std::unique_ptr<loop_adapter> loop_;
     mv_backend* be_ = nullptr;
     mm_backend* mm_ = nullptr;
     int located_ = 0;
