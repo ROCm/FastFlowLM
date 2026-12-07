@@ -1,0 +1,8 @@
+D = 2048
+EPS = 1e-06
+
+[io]
+r = "q8_1"
+
+[instance]
+namespace = "rms_post_q8_1"

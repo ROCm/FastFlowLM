@@ -1,0 +1,5 @@
+D = 2048
+EPS = 1e-06
+
+[io]
+out_h = "none"

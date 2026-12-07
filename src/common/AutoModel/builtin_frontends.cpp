@@ -87,6 +87,7 @@ void register_builtin_frontends(FrontendRegistry& registry) {
     Register<Qwen3_6_MOE>(registry, "qwen3.6-moe");
     Register<Qwen3_6_MOE>(registry, "qwen3.6-moe-pruned");
     Register<Qwen3_6_MOE>(registry, "qwen3.6-moe-mxint8");
+    Register<Qwen3_6_MOE>(registry, "qwen3.6-moe-q8_1");
     Register<Qwen3_8MTP>(registry, "qwen3.8-mtp");
     Register<Qwen3_8DFlash2>(registry, "qwen3.8-dflash2");
     Register<Qwen3_ASR>(registry, "r2t2");
