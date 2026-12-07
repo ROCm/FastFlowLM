@@ -14,8 +14,9 @@ constexpr int in_cons_lock = 3;
 constexpr int o_prod_lock = 4;
 constexpr int o_cons_lock = 5;
 constexpr float lazy_tau = 8.0f;
-// The current K or V block as bfp16 (pack_k / pack_v), shared by the four q tiles.
-alignas(aie::vector_decl_align) static uint8_t kv_bfp[d_blocks * (lk / 8) * bfp_bytes];
+// The current K block, or the current pair of V blocks, as bfp16 (pack_k / pack_v), shared by the q tiles.
+constexpr int kv_block_bytes = d_blocks * (lk / 8) * bfp_bytes;
+alignas(aie::vector_decl_align) static uint8_t kv_bfp[2 * kv_block_bytes];
 extern "C" {
     // lq_rt: query rows per core in this call, lq or 48 (set by the memtile tiling); buffers are sized for lq.
     void attn(
@@ -171,14 +172,20 @@ extern "C" {
                     _lock_acquire(in_cons_lock);
                     is_in_ping = !is_in_ping;
                     bf16 *v_in = is_in_ping ? in_ping : in_pong;
+                    // V blocks go into y in pairs (fv2_bfp); an odd last block of the chunk goes alone.
+                    if (v_idx < nb)
+                        pack_v(kv_bfp + (v_idx & 1) * kv_block_bytes, v_in);
+                    _lock_release(in_prod_lock);
 #ifndef EXP_NO_FV
-                    if (v_idx < nb){
-                        pack_v(kv_bfp, v_in);
+                    if (v_idx < nb && (v_idx & 1)){
+                        for (int t = 0; t < n_tiles; t++)
+                            fv2_bfp(y + t * 16 * dh, s + t * s_tile + (v_idx - 1) * 16 * lk, kv_bfp, kv_bfp + kv_block_bytes);
+                    }
+                    else if (v_idx + 1 == nb){
                         for (int t = 0; t < n_tiles; t++)
                             fv_bfp(y + t * 16 * dh, s + t * s_tile + v_idx * 16 * lk, kv_bfp);
                     }
 #endif
-                    _lock_release(in_prod_lock);
                 }
             } // chunk
             calculate_l(l_local);
