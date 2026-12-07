@@ -91,6 +91,34 @@ private:
     buffer<bf16> serial_logits_;
 };
 
+/// \brief FLM_MINICPM_V_BATCH_SAMPLE_THREADS: threads that sample a decode step's rows (default: one per slot, at most 8;
+///        1 = all rows on the NPU thread, as before). Each row has its own job and Sampler, so the tokens do not depend on it.
+int sample_threads(int slots);
+
+/// \brief runs fn(0..n-1) on the calling thread and up to `helpers` waiting threads; returns when every call is done
+class row_pool {
+public:
+    explicit row_pool(int helpers);
+    ~row_pool();
+    row_pool(const row_pool&) = delete;
+    row_pool& operator=(const row_pool&) = delete;
+    void run(int n, const std::function<void(int)>& fn);
+
+private:
+    void work();
+    void take_rows();
+    std::vector<std::thread> threads_;
+    std::mutex mutex_;
+    std::condition_variable start_cv_, done_cv_;
+    const std::function<void(int)>* fn_ = nullptr;
+    int n_ = 0;
+    std::atomic<int> next_{0};
+    int busy_ = 0;
+    unsigned generation_ = 0;
+    unsigned csr_ = 0;
+    bool stop_ = false;
+};
+
 /// \brief one per loaded MiniCPM_V_Q80 with FLM_MINICPM_V_BATCH >= 2; owns the NPU thread
 class batcher {
 public:
@@ -158,6 +186,7 @@ private:
     std::deque<std::shared_ptr<job>> queue_;
     bool stop_ = false;
     stats_t stats_, session_stats_;
+    std::unique_ptr<row_pool> sample_pool_;
     std::thread thread_;
 };
 

@@ -6,9 +6,13 @@
 #include "AutoModel/minicpm_v_q80_fake_engine.hpp"
 #endif
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <stdexcept>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
 
 namespace minicpm_v_q80_batch {
 
@@ -41,6 +45,91 @@ int requested_slots() {
         return v < 1 ? 1 : v;
     }();
     return slots;
+}
+
+int sample_threads(int slots) {
+    static const int asked = [] {
+        const char* e = std::getenv("FLM_MINICPM_V_BATCH_SAMPLE_THREADS");
+        return (e != nullptr && *e) ? std::atoi(e) : 0;
+    }();
+    const int want = asked > 0 ? asked : slots;
+    return std::max(1, std::min({want, slots, 8}));
+}
+
+// ---------------------------------------------------------------- row_pool
+
+namespace {
+unsigned read_csr() {
+#if defined(__x86_64__) || defined(_M_X64)
+    return _mm_getcsr();
+#else
+    return 0;
+#endif
+}
+void write_csr(unsigned v) {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_setcsr(v);
+#else
+    (void)v;
+#endif
+}
+}  // namespace
+
+row_pool::row_pool(int helpers) {
+    csr_ = read_csr();
+    for (int i = 0; i < helpers; i++) this->threads_.emplace_back([this] { this->work(); });
+}
+
+row_pool::~row_pool() {
+    {
+        std::lock_guard<std::mutex> lock(this->mutex_);
+        this->stop_ = true;
+    }
+    this->start_cv_.notify_all();
+    for (auto& t : this->threads_) t.join();
+}
+
+void row_pool::take_rows() {
+    for (int i = this->next_.fetch_add(1); i < this->n_; i = this->next_.fetch_add(1)) (*this->fn_)(i);
+}
+
+void row_pool::work() {
+    write_csr(this->csr_);
+    unsigned seen = 0;
+    while (true) {
+        {
+            std::unique_lock<std::mutex> lock(this->mutex_);
+            this->start_cv_.wait(lock, [&] { return this->stop_ || this->generation_ != seen; });
+            if (this->stop_) return;
+            seen = this->generation_;
+        }
+        this->take_rows();
+        {
+            std::lock_guard<std::mutex> lock(this->mutex_);
+            this->busy_--;
+        }
+        this->done_cv_.notify_one();
+    }
+}
+
+void row_pool::run(int n, const std::function<void(int)>& fn) {
+    if (n <= 1 || this->threads_.empty()) {
+        for (int i = 0; i < n; i++) fn(i);
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(this->mutex_);
+        this->fn_ = &fn;
+        this->n_ = n;
+        this->next_.store(0);
+        this->busy_ = (int)this->threads_.size();
+        this->generation_++;
+    }
+    this->start_cv_.notify_all();
+    this->take_rows();
+    std::unique_lock<std::mutex> lock(this->mutex_);
+    this->done_cv_.wait(lock, [this] { return this->busy_ == 0; });
+    this->fn_ = nullptr;
 }
 
 bool job::wait_admitted() {
@@ -135,9 +224,16 @@ batcher::batcher(MiniCPM_V_Q80& model, int slots, std::function<void()> on_open)
             }
         }
     }
+    const int samplers = sample_threads(this->slots_);
     header_print("FLM", "FLM_MINICPM_V_BATCH: " << this->slots_ << " slot(s)"
-                        << (this->engine_.serial() ? " (the engine has no batch table: one slot, today's calls)" : ""));
-    this->thread_ = std::thread([this] { this->loop(); });
+                        << (this->engine_.serial() ? " (the engine has no batch table: one slot, today's calls)" : "")
+                        << ", " << samplers << " sampling thread(s)");
+    this->thread_ = std::thread([this, samplers] {
+        // made on the NPU thread, so the helpers start with its floating-point control word
+        if (samplers > 1) this->sample_pool_ = std::make_unique<row_pool>(samplers - 1);
+        this->loop();
+        this->sample_pool_.reset();
+    });
 }
 
 batcher::~batcher() {
@@ -435,6 +531,30 @@ void batcher::step(std::vector<std::shared_ptr<job>>& finished) {
     this->session_stats_.steps++;
     this->session_stats_.slot_steps += (long long)slots.size();
     const size_t vocab = (size_t)this->engine_.vocab();
+    // which rows sample this step (a slot still feeding its think prefix does not); each row uses its own job's Sampler
+    std::vector<int> to_sample;
+    for (size_t r = 0; r < slots.size(); r++) {
+        const slot_t& s = this->slot_[(size_t)slots[r]];
+        if (!s.thinking || s.think_fed + 1 >= s.j->think_prefix.size()) to_sample.push_back((int)r);
+    }
+    std::vector<int> token(slots.size(), -1);
+    std::vector<std::string> error(slots.size());
+    const std::function<void(int)> sample_row = [&](int k) {
+        const size_t r = (size_t)to_sample[(size_t)k];
+        try {
+            token[r] = this->sample(*this->slot_[(size_t)slots[r]].j, rows + r * vocab);
+        } catch (const std::exception& e) {
+            error[r] = e.what();
+            if (error[r].empty()) error[r] = "unknown error";
+        } catch (...) {
+            error[r] = "unknown error";
+        }
+    };
+    if (this->sample_pool_) {
+        this->sample_pool_->run((int)to_sample.size(), sample_row);
+    } else {
+        for (int k = 0; k < (int)to_sample.size(); k++) sample_row(k);
+    }
     for (size_t r = 0; r < slots.size(); r++) {
         slot_t& s = this->slot_[(size_t)slots[r]];
         s.total++;
@@ -447,15 +567,12 @@ void batcher::step(std::vector<std::shared_ptr<job>>& finished) {
             }
             s.thinking = false;
         }
-        int token = -1;
-        try {
-            token = this->sample(j, rows + r * vocab);
-        } catch (const std::exception& e) {
-            header_print("ERROR", "batch sample failed: " << e.what());
+        if (!error[r].empty()) {
+            header_print("ERROR", "batch sample failed: " << error[r]);
             this->fail(s, finished);
             continue;
         }
-        this->take_token(s, token, finished);
+        this->take_token(s, token[r], finished);
     }
 }
 
