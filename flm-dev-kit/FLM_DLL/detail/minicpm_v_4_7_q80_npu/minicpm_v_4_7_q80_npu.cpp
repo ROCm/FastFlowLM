@@ -9,6 +9,8 @@
 #include <sys/ioctl.h>
 #include "npu_utils/amdxdna_accel.h"
 #endif
+#include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <chrono>
 #include "minicpm_v_4_7_q80_npu_detail.hpp"
@@ -204,7 +206,54 @@ minicpm_v_4_7_q80_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_inst
     // tower uploads its 1.1 GB of weights into BOs here, at load, not per image.
     if (is_vlm){
         this->_load_vision();
+        this->_vision_warm_up();
     }
+}
+
+/// @brief FLM_MINICPM_V_VISION_WARMUP=<h>x<w>:<from>-<to>[,...] (patches per view; view counts): at load, build what the
+///        vision tower builds the first time it meets each listed layout (n equal views), so the first shot of a new view
+///        count does not pay for it inside the request. Host work only; no device run. Unset: nothing happens.
+void minicpm_v_4_7_q80_npu::Impl::_vision_warm_up(){
+    const char* e = std::getenv("FLM_MINICPM_V_VISION_WARMUP");
+    if (e == nullptr || *e == 0 || !image_mod) return;
+    auto* tower = dynamic_cast<mcv_q80::vision_tower*>(image_mod.get());
+    if (tower == nullptr) return;
+    constexpr int max_layouts = 64;
+    std::vector<std::vector<mcv_q80::view_grid>> layouts;
+    std::string spec(e);
+    size_t at = 0;
+    while (at < spec.size()){
+        const size_t end = std::min(spec.find(',', at), spec.size());
+        const std::string item = spec.substr(at, end - at);
+        at = end + 1;
+        int h = 0, w = 0, from = 0, to = 0;
+        const int got = std::sscanf(item.c_str(), "%dx%d:%d-%d", &h, &w, &from, &to);
+        if (got == 3) to = from;
+        if (got < 3 || h <= 0 || w <= 0 || from < 1 || to < from){
+            header_print("WARNING", "FLM_MINICPM_V_VISION_WARMUP: cannot read \"" << item << "\" (want <h>x<w>:<from>-<to>), skipped");
+            continue;
+        }
+        for (int n = from; n <= to && (int)layouts.size() < max_layouts; n++){
+            layouts.push_back(std::vector<mcv_q80::view_grid>((size_t)n, mcv_q80::view_grid{h, w}));
+        }
+    }
+    if (layouts.empty()) return;
+    // the largest layout first: the scratch and the attention size grow once
+    std::sort(layouts.begin(), layouts.end(), [](const auto& a, const auto& b){ return a.size() > b.size(); });
+    const auto t0 = std::chrono::steady_clock::now();
+    int done = 0;
+    for (const auto& views : layouts){
+        try {
+            tower->warm_up(views);
+            done++;
+        }
+        catch (const std::exception& ex){
+            header_print("WARNING", "FLM_MINICPM_V_VISION_WARMUP: " << views.size() << " view(s) " << views[0].h << "x" << views[0].w
+                                    << " skipped: " << ex.what());
+        }
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    header_print("FLM", "vision warm-up: " << done << " layout(s) in " << (int)ms << " ms");
 }
 
 /// @brief The vision tower, on the array.

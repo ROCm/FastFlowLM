@@ -154,6 +154,7 @@ struct minicpm_v_4_7_q80_npu::Impl{
 
     /// @brief build the vision tower on the array, or leave the engine text-only
     void _load_vision();
+    void _vision_warm_up();
     /// @brief encode the payload's views into [rows][D] bf16 rows for the prompt's
     ///        image_token_id positions; fills `views` with the payload's grids
     std::vector<bf16> _encode_images(const minicpm_v_q80_image_payload_t* p, int n_image_tokens,

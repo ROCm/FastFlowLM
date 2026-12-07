@@ -681,6 +681,27 @@ void vision_tower::_encode_blocks_streamed(std::vector<view_grid>& views, int& L
     }
 }
 
+void vision_tower::warm_up(const std::vector<view_grid>& views) {
+    const int gm = desc_.grid_multiple();
+    int L = 0, max_view = 0;
+    for (const view_grid& v : views) {
+        if (v.h <= 0 || v.w <= 0 || v.h % gm || v.w % gm)
+            throw std::runtime_error("vision_tower::warm_up: view " + std::to_string(v.h) + "x" + std::to_string(v.w) +
+                                     " is not a positive multiple of " + std::to_string(gm) + " patches");
+        L += v.h * v.w;
+        max_view = std::max(max_view, v.h * v.w);
+    }
+    if (L == 0) return;
+    _ensure_scratch(L);
+    if (max_view > attn_configured_L_) {
+        attn_->configure(max_view, (int)desc_.num_heads, (int)desc_.DH, desc_.attn_scale);
+        attn_configured_L_ = max_view;
+    }
+    streamed_ = _can_stream();
+    direct_   = false;
+    _prepare(views, L);
+}
+
 void vision_tower::encode(const float* pixel_values, const std::vector<view_grid>& views_in,
                           float* out) {
     const int D  = (int)desc_.D;

@@ -45,6 +45,10 @@ public:
     void encode(const float* pixel_values, const std::vector<view_grid>& views,
                 float* out) override;
 
+    /// Everything encode() builds the first time it meets this layout (scratch rows, attention size, the
+    /// sequences and ELFs of every op), without running the device. Later encodes of the layout find them made.
+    void warm_up(const std::vector<view_grid>& views);
+
     void set_tap(tap_fn fn) override { tap_ = std::move(fn); }
     const char* backend() const override { return backend_.c_str(); }
     const minicpm_v_q80_vision_desc& desc() const { return desc_; }
