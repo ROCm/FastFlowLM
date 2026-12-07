@@ -147,27 +147,40 @@ void mask_tail(bf16*__restrict pS, int k_base, int L_valid) {
     }
 }
 
-// Row max over N 16x16 score blocks: an element-wise max across the blocks, then one reduce per row. Equal to
-// get_max per block (max is exact), with N times fewer reductions and scalar round trips.
+// Row max over N 16x16 score blocks: an element-wise max across the blocks (two rows per 32-lane vector), then the
+// 16 row reductions together by four fold steps (max of the even and odd chunks of 8, 4, 2, 1 lanes), all in
+// registers, and one max with m. Max is exact, so only the sign of a zero max could depend on the reduction order.
 void rowmax_blocks(bf16*__restrict pS, bf16* m, int N) {
-    for (int t = 0; t < 16; t += 4){
-        const bf16 *p = pS + t * 16;
-        aie::vector<bf16, 16> V0 = aie::load_v<16>(p);
-        aie::vector<bf16, 16> V1 = aie::load_v<16>(p + 16);
-        aie::vector<bf16, 16> V2 = aie::load_v<16>(p + 32);
-        aie::vector<bf16, 16> V3 = aie::load_v<16>(p + 48);
-        for (int b = 1; b < N; b++){
-            p += 256;
-            V0 = aie::max(V0, aie::load_v<16>(p));
-            V1 = aie::max(V1, aie::load_v<16>(p + 16));
-            V2 = aie::max(V2, aie::load_v<16>(p + 32));
-            V3 = aie::max(V3, aie::load_v<16>(p + 48));
-        }
-        m[t + 0] = aie::max(aie::reduce_max(V0), m[t + 0]);
-        m[t + 1] = aie::max(aie::reduce_max(V1), m[t + 1]);
-        m[t + 2] = aie::max(aie::reduce_max(V2), m[t + 2]);
-        m[t + 3] = aie::max(aie::reduce_max(V3), m[t + 3]);
+    aie::vector<bf16, 32> P[8];
+    _Pragma("clang loop unroll(full)")
+    for (int k = 0; k < 8; k++)
+        P[k] = aie::load_v<32>(pS + 32 * k);
+    const bf16 *p = pS;
+    for (int b = 1; b < N; b++){
+        p += 256;
+        _Pragma("clang loop unroll(full)")
+        for (int k = 0; k < 8; k++)
+            P[k] = aie::max(P[k], aie::load_v<32>(p + 32 * k));
     }
+    aie::vector<bf16, 16> A[8];
+    _Pragma("clang loop unroll(full)")
+    for (int k = 0; k < 8; k++)
+        A[k] = aie::max(aie::filter_even(P[k], 8), aie::filter_odd(P[k], 8));
+    aie::vector<bf16, 16> C[4];
+    _Pragma("clang loop unroll(full)")
+    for (int j = 0; j < 4; j++){
+        const aie::vector<bf16, 32> B = aie::concat(A[2 * j], A[2 * j + 1]);
+        C[j] = aie::max(aie::filter_even(B, 4), aie::filter_odd(B, 4));
+    }
+    aie::vector<bf16, 16> E[2];
+    _Pragma("clang loop unroll(full)")
+    for (int h = 0; h < 2; h++){
+        const aie::vector<bf16, 32> D = aie::concat(C[2 * h], C[2 * h + 1]);
+        E[h] = aie::max(aie::filter_even(D, 2), aie::filter_odd(D, 2));
+    }
+    const aie::vector<bf16, 32> F = aie::concat(E[0], E[1]);
+    const aie::vector<bf16, 16> M = aie::max(aie::filter_even(F, 1), aie::filter_odd(F, 1));
+    aie::store_v(m, aie::max(M, aie::load_v<16>(m)));
 }
 
 // c = exp(prev_m - new_m) for the 16 rows of a tile, as one 16-lane vector: per lane the same ops as the old
