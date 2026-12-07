@@ -56,9 +56,10 @@ inline constexpr int QWORDS = N_TILE / QWORD_ROWS; // words of a group
 /// calls it one time, before its loop.
 // Called one time: not optimized (a short loop; the optimized one is 896 B of the 16128 B of program memory).
 __attribute__((optnone, noinline)) inline void fill_pick(bf16 *restrict pick) {
+  for (int t = 0; t < PICK_LANES * PICK_LANES; t++)
+    pick[t] = bf16(0.0f);
   for (int t = 0; t < PICK_LANES; t++)
-    for (int i = 0; i < PICK_LANES; i++)
-      pick[PICK_LANES * t + i] = i == t ? bf16(PICK_SCALE) : bf16(0.0f);
+    pick[PICK_LANES * t + 16 * (t >> 4) + 8 * (t & 1) + 2 * ((t >> 2) & 3) + ((t >> 1) & 1)] = bf16(PICK_SCALE);
 }
 
 /// An MMAC of the staged s | m bytes against pick row t: value t (of the
@@ -113,10 +114,11 @@ inline __attribute__((always_inline)) void chunk_scales(const uint8 *restrict qw
 /// The word loop: all words of the chunk (both nibble halves) -> W, w = (128 + q) a + (c - 128 a) (the same
 /// bf16 bits as the old two-pass C loop). Hand asm, kernel/asm/dq_words.s (made by gen_dq_asm.py): II 13 for
 /// 2 words.
+extern "C" void dq_scales(const uint8 *qw, bf16 *a_s_p256, float *c_s, const bf16 *pick, uint8 *spill);
 extern "C" void dq_words(bf16 *W, const uint8 *qs, const bf16 *a_s, const float *c_s);
 
 namespace dqmm_kernel {
-// dq_words.s has these sizes in its addresses and its trip count.
+// dq_words.s and dq_scales.s have these sizes in their addresses and trip counts.
 static_assert(N_TILE == 64 && K_INNER == 32 && Q4_GROUPS == 8, "dq_words.s: regenerate for other sizes");
 
 /// The chunk in qw -> W[g][n][k]. scale_l1: SCALE_WORDS int32.
@@ -124,7 +126,7 @@ __attribute__((noinline)) void dequant_chunk(bf16 *restrict W, const uint8 *rest
                                              const bf16 *restrict pick) {
   bf16 *a_s = (bf16 *)scale_l1;
   float *c_s = (float *)(scale_l1 + Q4_GROUPS * N_TILE * sizeof(bf16));
-  chunk_scales(qw, a_s, c_s, pick);
+  dq_scales(qw, a_s + 256, c_s, pick, (uint8 *)W);
   dq_words(W, qw + CHUNK_QS_OFF, a_s, c_s);
 }
 

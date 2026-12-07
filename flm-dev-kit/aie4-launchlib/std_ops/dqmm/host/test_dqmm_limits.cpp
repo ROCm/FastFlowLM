@@ -97,12 +97,14 @@ int main(int argc, char **argv) {
   // M tiles, GLU, jobs
   expect("img_shape 3 M tiles", [&] { dqmm::img_shape(2048, 3, false); }, "1, 2 or 4");
   expect("img_shape 0 M tiles", [&] { dqmm::img_shape(2048, 0, false); }, "1, 2 or 4");
-  expect("img_shape GLU with 4 M tiles", [&] { dqmm::img_shape(2048, 4, true); }, "GLU");
-  expect("job_shape 48 rows", [&] { dqmm::job_shape(2048, false, 48); }, "64 or 32");
-  expect("job_shape 128 rows", [&] { dqmm::job_shape(2048, false, 128); }, "64 or 32");
-  expect("job_shape 0 rows", [&] { dqmm::job_shape(2048, false, 0); }, "64 or 32");
-  expect("job_shape 16 rows", [&] { dqmm::job_shape(2048, false, 16); }, "64 or 32");
-  expect("jobs_metadata 48 rows", [&] { dqmm::jobs_metadata(2048, false, 48, 4, 2048, b0, b1, b2); }, "64 or 32");
+  expect("img_shape GLU with 4 M tiles", [&] { dqmm::img_shape(2048, 4, true); });
+  expect("job_shape 128 rows", [&] { dqmm::job_shape(2048, false, 128); });
+  expect("job_shape 128 rows GLU", [&] { dqmm::job_shape(2048, true, 128); });
+  expect("job_shape 48 rows", [&] { dqmm::job_shape(2048, false, 48); }, "128, 64 or 32");
+  expect("job_shape 256 rows", [&] { dqmm::job_shape(2048, false, 256); }, "128, 64 or 32");
+  expect("job_shape 0 rows", [&] { dqmm::job_shape(2048, false, 0); }, "128, 64 or 32");
+  expect("job_shape 16 rows", [&] { dqmm::job_shape(2048, false, 16); }, "128, 64 or 32");
+  expect("jobs_metadata 48 rows", [&] { dqmm::jobs_metadata(2048, false, 48, 4, 2048, b0, b1, b2); }, "128, 64 or 32");
 
   // the sequences refuse in npu.build()
   if (!package.empty()) {

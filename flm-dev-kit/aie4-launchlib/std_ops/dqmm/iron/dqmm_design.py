@@ -273,7 +273,7 @@ def make_numbers(program, config):
     n.add("MT_S2MM_X", MT_S2MM_X, "Mem tile S2MM channel of x (its 2 BDs: the x fills).")
     n.add("MT_MM2S_X", MT_MM2S_X, "Mem tile MM2S channel of x (its 2 X_REPLAYS BDs: the sends to the cores).")
     n.add("MT_MM2S_Y", MT_MM2S_Y, "Mem tile MM2S channel of y (its ring of 2 ROWS M_TILES BDs: core by core, tile by tile).")
-    n.add("X_REPLAYS", 1 if n.BF16W else 2, "Rounds of an item: the mem tile sends an x fill this many times.")
+    n.add("X_REPLAYS", 1 if n.BF16W else 4, "Max rounds of an item: the mem tile sends an x fill up to this many times.")
     assert 0 < 2 * n.X_REPLAYS <= 0x3F, "the x free lock counts 2 X_REPLAYS"
     # Array
     n.add("COLS", 3, "Columns of the design.")

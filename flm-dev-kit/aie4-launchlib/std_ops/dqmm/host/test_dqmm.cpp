@@ -211,27 +211,30 @@ int main(int argc, char **argv) {
       }
       // an expert's pairs are 64-row jobs; what is left a 32-row job (the j1 programs) when it fits.
       // The pool: setup 1's (64-row) calls, then setup 0's (32-row), whole calls of jobs_per_call
-      std::vector<std::pair<int, int>> jobs[2]; // per setup: (expert, first pair)
+      constexpr int kJobRows[3] = {32, 64, 128};
+      std::vector<std::pair<int, int>> jobs[3]; // per setup: (expert, first pair)
       for (int e = 0; e < EXPERTS; ++e)
-        for (int i = 0; i < (int)by_expert[e].size(); i += 64) {
+        for (int i = 0; i < (int)by_expert[e].size(); ) {
           const int left = (int)by_expert[e].size() - i;
-          jobs[left <= 32 ? 0 : 1].push_back({e, i});
+          const int st = left > 96 ? 2 : left > 32 ? 1 : 0;
+          jobs[st].push_back({e, i});
+          i += kJobRows[st];
         }
-      size_t calls_rows[2], first_row[2] = {};
-      for (int st = 1; st >= 0; --st) {
-        const int l = st ? 64 : 32, n = (int)jobs[st].size();
+      size_t calls_rows[3] = {}, first_row[3] = {}, rows = 0;
+      for (int st = 2; st >= 0; --st) {
+        const int l = kJobRows[st], n = (int)jobs[st].size();
+        first_row[st] = rows;
         calls_rows[st] = (size_t)((n + jobs_per_call - 1) / jobs_per_call) * jobs_per_call * l;
-        if (st == 0) first_row[0] = calls_rows[1];
+        rows += calls_rows[st];
         for (int j = 0; j < n; ++j) {
           rd.job_expert.push_back(jobs[st][j].first);
           rd.job_rows.push_back(l);
         }
       }
-      const size_t rows = calls_rows[0] + calls_rows[1];
       rd.pairs.assign(rows, {-1, -1});
       rd.pair_expert.assign(rows, -1);
-      for (int st = 0; st < 2; ++st) {
-        const int l = st ? 64 : 32;
+      for (int st = 0; st < 3; ++st) {
+        const int l = kJobRows[st];
         for (size_t j = 0; j < jobs[st].size(); ++j) {
           const auto [e, i0] = jobs[st][j];
           for (int i = i0; i < std::min(i0 + l, (int)by_expert[e].size()); ++i) {
@@ -254,12 +257,12 @@ int main(int argc, char **argv) {
       // calls of jobs_per_call (the last of the jobs left); gate|up first, then down
       npu_utils::npu_runlist &rl = npu.runlist(rd.name);
       for (int stage = 0; stage < 2; ++stage)
-        for (int st = 1; st >= 0; --st)
+        for (int st = 2; st >= 0; --st)
           for (int j0 = 0; j0 < (int)jobs[st].size(); j0 += jobs_per_call) {
-            const int n = std::min(jobs_per_call, (int)jobs[st].size() - j0), l = st ? 64 : 32;
+            const int n = std::min(jobs_per_call, (int)jobs[st].size() - j0), l = kJobRows[st];
             const std::string key = std::format("moe_{}{}_{}", stage ? "dn" : "gu", l, n);
             if (!apps.count(key)) {
-              const dqmm::Shape s = dqmm::job_shape(stage ? MOE_I : D, !stage, st ? 64 : 32);
+              const dqmm::Shape s = dqmm::job_shape(stage ? MOE_I : D, !stage, l);
               const int N = stage ? D : 2 * MOE_I;
               const Bind bw{2, stage ? EXPERT_DOWN_AT : 0};
               auto meta = std::make_unique<dqmm::jobs_metadata>(s, n, N, bx, bw, by);

@@ -91,9 +91,11 @@ extern "C" __attribute__((minsize)) void dqmm_mxs_panel(int32_t *rtp, int8_t *q0
   bf16 *o_bf = (bf16 *)o;
   const int sub_panels = ybf ? 1 : (glu ? 4 : 2);
   bf16 *const h_base = (k_subs == 1) ? acc_bf : acc_bf + 2 * TILE_BF16;
+  bf16 *const p0_base = (k_subs == 1) ? acc_bf : acc_bf + 4 * TILE_BF16;
 
 #pragma clang loop unroll(disable)
   for (int sp = 0; sp < sub_panels; ++sp) {
+    const bool last_sp = (sp + 1 == sub_panels);
 #pragma clang loop unroll(disable)
     for (int sub = 0; sub < k_subs; ++sub) {
       emit_w_sub(o, qs, pq, scale, pick, fill, q_prod, q_cons);
@@ -103,43 +105,29 @@ extern "C" __attribute__((minsize)) void dqmm_mxs_panel(int32_t *rtp, int8_t *q0
       for (int s = 0; s < lb; ++s) {
         if (!last) {
           mx_leafs(nullptr, acc + s * ACC_ELEMS, x0, x1, kc_sub, flags, x_prod, x_cons);
+        } else if (last_sp) {
+          const int tlast = (left == 0 && s == lb - 1);
+          mx_leafs(o_bf, acc + s * ACC_ELEMS, x0, x1, kc_sub, flags, x_prod, x_cons);
+          if (ybf) {
+            if (!glu) {
+              put_n64_ms(o_bf, L_BLOCK * 2, tlast);
+            } else {
+              mx_glus_bf16(o_bf, GLU_TBL.v, o_bf + TILE_BF16, L_BLOCK);
+              put_n64_ms(o_bf + TILE_BF16, L_BLOCK, tlast);
+            }
+          } else if (!glu) {
+            mx_pair_bf16_ms(p0_base + s * TILE_BF16, o_bf, L_BLOCK, tlast);
+          } else {
+            mx_glus_bf16(o_bf, GLU_TBL.v, o_bf + TILE_BF16, L_BLOCK);
+            mx_quad_bf16_ms(h_base + s * HALF_BF16, o_bf + TILE_BF16, lb * HALF_BF16 * 2, L_BLOCK, tlast);
+          }
         } else if (glu) {
-          bf16 *gu_tmp = (sp < 3) ? o_bf : o_bf + 2 * HALF_BF16;
-          bf16 *h_dst = (sp < 3) ? h_base + (sp * lb + s) * HALF_BF16 : o_bf + s * HALF_BF16;
-          mx_leafs(gu_tmp, acc + s * ACC_ELEMS, x0, x1, kc_sub, flags, x_prod, x_cons);
-          mx_glus_bf16(gu_tmp, GLU_TBL.v, h_dst, L_BLOCK);
-        } else if (ybf) {
-          bf16 *dst = (k_subs == 1) ? (s < 6 ? acc_bf + s * TILE_BF16 : o_bf + (s - 6) * TILE_BF16)
-                                    : (s < 2 ? o_bf + s * TILE_BF16 : acc_bf);
-          mx_leafs(dst, acc + s * ACC_ELEMS, x0, x1, kc_sub, flags, x_prod, x_cons);
+          mx_leafs(o_bf, acc + s * ACC_ELEMS, x0, x1, kc_sub, flags, x_prod, x_cons);
+          mx_glus_bf16(o_bf, GLU_TBL.v, h_base + (sp * lb + s) * HALF_BF16, L_BLOCK);
         } else {
-          bf16 *dst = (sp == 0) ? ((k_subs == 1 ? acc_bf : acc_bf + 4 * TILE_BF16) + s * TILE_BF16)
-                                : ((k_subs == 1 && s < 2) ? acc_bf + (4 + s) * TILE_BF16
-                                                          : o_bf + (k_subs == 1 ? s - 2 : s) * TILE_BF16);
-          mx_leafs(dst, acc + s * ACC_ELEMS, x0, x1, kc_sub, flags, x_prod, x_cons);
+          mx_leafs(p0_base + s * TILE_BF16, acc + s * ACC_ELEMS, x0, x1, kc_sub, flags, x_prod, x_cons);
         }
       }
-    }
-  }
-
-#pragma clang loop unroll(disable)
-  for (int s = 0; s < lb; ++s) {
-    const int tlast = (left == 0 && s == lb - 1);
-    if (ybf) {
-      if (!glu) {
-        const bf16 *src = (k_subs == 1) ? (s < 6 ? acc_bf + s * TILE_BF16 : o_bf + (s - 6) * TILE_BF16)
-                                        : (s < 2 ? o_bf + s * TILE_BF16 : acc_bf);
-        put_n64_ms(src, L_BLOCK * 2, tlast);
-      } else {
-        put_n64_ms(h_base + s * HALF_BF16, L_BLOCK, tlast);
-      }
-    } else if (!glu) {
-      const bf16 *p0_base = (k_subs == 1) ? acc_bf : acc_bf + 4 * TILE_BF16;
-      const bf16 *p1_s = (k_subs == 1 && s < 2) ? acc_bf + (4 + s) * TILE_BF16
-                                                : o_bf + (k_subs == 1 ? s - 2 : s) * TILE_BF16;
-      mx_pair_bf16_ms(p0_base + s * TILE_BF16, p1_s, L_BLOCK, tlast);
-    } else {
-      mx_quad_bf16_ms(h_base + s * HALF_BF16, o_bf + s * HALF_BF16, lb * HALF_BF16 * 2, L_BLOCK, tlast);
     }
   }
 

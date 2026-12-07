@@ -760,3 +760,20 @@ Request: the MX engine needs MX36 x / bf16 y at the attention qkv (N 9216), the 
   - `--set mx` (`24/24` + `72`-call mixed `0 differ`), `--set img` (`17/17`), `--set k` (`7/7`), `--set ybf` (`24/24`).
   - `--shapes qkv,qkv_attn,z,router,out,shared_gu,down --L 64,512,1024,2048` (`28/28` + `84`-call mixed `0 differ`): `qkv L2048` `1,895.2 us` (`36.2 TFLOP/s`), `qkv_attn L2048` `2,031.4 us` (`38.0 TFLOP/s`; `ybf` `1,814.0 us` = `42.5 TFLOP/s`), `z L2048` `1,019.3 us` (`33.7 TFLOP/s`; `ybf` `956.5 us` = `35.9 TFLOP/s`), `shared_gu L2048` `587.9 us`.
   - `--moe 8,64,256`: runlist `1.93 / 7.76 / 8.59 ms` (`0 differ`); `--dyn 1` (cold kernels) `1.98 / 7.90 / 8.83 ms` (`0 differ`, `cos >= 0.99993` vs fp32 ref). (verified 2026-12-02, HW run)
+
+### 10.7 Prefill MoE & `dqmm` / `dqmm_mxint8` overhaul (2026-12-06)
+
+- **MX33 `dqmm_mx` & `dqmm_mxs`** (`iron/dqmm_mx_design.py`, `iron/dqmm_mxs_design.py`, `kernel/dqmm_mx.cc`, `kernel/dqmm_mxs.cc`, `host/dqmm_mxint8_seq.hpp`):
+  - `dqmm_mx`: 4-bank 32 KiB Core L1 layout (`X0/QW0` Bank 0, `W/STAGE[lo]` Bank 1, `STAGE[hi]/X1/SCALE/PICK` Bank 2, `ACC` Bank 3), single `QW` slot, Dual-AXI `W` (`SHIM_W0=1` Intf 0 + `SHIM_W1=2` Intf 1), coalesced 4-core MemTile `y_l2[2]` (`MT_MM2S_Y=9, SHIM_Y=1`) with unified `dyn_writes` X/Y reset, MemTile `+192 B` bank skew, and 128-row GLU (`STAGE_WORDS=6144`, 4th half staged in `W`). PM `15,856 B` (`272 B` free).
+  - `dqmm_mxs`: 4-bank 32 KiB Core L1 layout and on-the-fly `MS0` output streaming on `sp == sub_panels - 1` (`last_sp`), raising `max_lb_for_k` (GLU `2->4`, plain `4->6`, `ybf` `k_subs>1` `2->3`). PM `12,816 B` (`3,312 B` free).
+  - Op tests (`make -C dqmm PKG=dqmm_mxint8 test` + `--moe 512,1024,2048 --jobs 64 --dyn 1`): 24/24 PASS (`0 FAIL`), MoE `6.48 / 7.08 / 9.40 ms` (was `8.37 / 8.92 / 13.72 ms`).
+- **BF16 `dqmm`, `dqmm_s`, `dqmm_k`** (`op.toml`, `kernel/dqmm_dequant.hpp`, `iron/dqmm_s_design.py`, `iron/dqmm_design.py`, `host/dqmm_seq.hpp`):
+  - Linked `dq_scales.s` into all three BF16 programs and removed unused `glus_asm.s` from `dqmm_s`.
+  - `dqmm_s`: 4-bank 32 KiB Core L1 (`STACK_BYTES=3072`, PM `10,132 B`; `test_dqmm_s` 139/139 PASS, `qkv L1024 = 1,044 us / 32.8 TFLOP/s`, `qkv_attn L1024 = 1,174 us / 32.9 TFLOP/s`).
+  - `dqmm`: kept non-coalesced `y_l2` and auto-placed 4096-B stack (coalesced `y_l2` triggered `Event 169` and ran slower on BF16), enabled 128-row GLU/plain MoE jobs and dynamic `R` up to `4` (PM `15,372 B`). All 7 BF16 test suites PASS (`0 FAIL`, `cos=1.0000000`); `moe L512/1024/2048 = 6.73 / 7.88 / 12.51 ms`.
+- **Engine 128-row MoE jobs** (`qwen3_6_moe_common/engine/qwen3_6_moe_prefill.hpp`):
+  - Added 3rd job setup (`128` rows alongside `32` and `64`; `kJob128Min = 65` for MX33, `97` for BF16 from measured job cost curves; `kCallBlockSlots = 9`). Kept immediate `[gather_0, first gate|up]` `start_part()` (adding all round-0 jobs before `start_part()` stalled the NPU behind `shared`).
+- **Engine `synth` & real 35B `bench.py` (`Power Mode : performance`, `--prefix-slots 0`, median of 3 runs, verified 2026-12-06, HW run)**:
+  - 4-layer `synth` MX33 (`L512/1024/2048`): **`44.90 / 58.43 / 93.29 ms`** (vs `56.6 / 67.5 / 110.5 ms` baseline, `-13.4%..-20.7%`); `--cpu 1` matches README Step 4 (`1024` `h 0.9869 / moe_out 0.9435 / logits 0.9933`, `2048` `h 0.9866 / moe_out 0.9434`). BF16 `--cpu 1` matches README to 5 decimals (`8/128/512/1024`).
+  - Real 35B MX33 (`eval_mxint8/results/bench_mx_optA.md`): prefill **`1479.8 / 2035.2 / 2121.5 tok/s`** at `1k/2k/4k` (**`+17.2% / +14.9% / +15.6%`** over `1263.1 / 1771.8 / 1834.7`); decode `55.54 / 55.40 / 54.12 tok/s`.
+  - Real 35B BF16 (`eval_mxint8/results/bench_bf16_optA.md`): prefill **`1304.3 / 1703.3 / 1798.1 tok/s`** at `1k/2k/4k` (`-0.6% / +1.8% / +1.2%` vs `1311.8 / 1673.7 / 1776.7`); decode `55.50 / 54.95 / 53.97 tok/s`.

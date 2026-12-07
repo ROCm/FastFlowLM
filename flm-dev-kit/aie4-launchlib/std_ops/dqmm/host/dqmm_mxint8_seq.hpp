@@ -75,7 +75,7 @@ inline Shape shape(int k, int L, bool glu, bool k_parts = false) {
     throw std::invalid_argument(std::format("dqmm_mxint8: K {}: a multiple of {} (or the streamed-K path)", k, (int)K_PAD));
   if (L <= 0) throw std::invalid_argument(std::format("dqmm_mxint8: L {} > 0", L));
   const int kc = k / K_CHUNK;
-  const int mt = (!glu && L > M && M_TILES >= 2) ? 2 : 1;
+  const int mt = (L > M && M_TILES >= 2) ? 2 : 1;
   return {k, mt, glu, k_parts ? part_chunks(kc) : kc};
 }
 
@@ -131,6 +131,7 @@ inline uint32_t pick_replays(const Shape &s, int blocks, int rounds) {
 }
 
 inline constexpr int kMemRow = 1;
+inline constexpr uint32_t kLocalBase = 0x800000;
 constexpr uint32_t mt_s2mm_bd(int ch, int i) { return (ch < 4 ? 0x8000u + 0x300u * ch : 0x48000u + 0x300u * (ch - 4)) + 0x30u * i; }
 constexpr uint32_t mt_mm2s_bd(int ch, int i) { return (ch < 5 ? 0x8C00u + 0x300u * ch : 0x48C00u + 0x300u * (ch - 5)) + 0x30u * i; }
 constexpr uint32_t mt_s2mm_ctrl(int ch) { return ch < 4 ? 0x9E00u + 8u * ch : 0x49E00u + 8u * (ch - 4); }
@@ -141,7 +142,9 @@ constexpr uint32_t bd_w1(uint32_t acquire, uint32_t words) { return ((uint32_t)(
 inline void dyn_writes(npu_utils::npu_sequence &seq, int c, const Shape &s, uint32_t R_mt) {
   const uint32_t x_row = (uint32_t)s.part_chunks * CHUNK_X_WORDS;
   const uint32_t lb_rows = s.job_rows == 32 ? 32u : (uint32_t)s.l_block();
-  const uint32_t ctrl[3] = {mt_s2mm_ctrl(MT_S2MM_X), mt_mm2s_ctrl(MT_MM2S_X), mt_mm2s_ctrl(MT_MM2S_Y)};
+  const uint32_t ctrl[3 + ROWS] = {mt_s2mm_ctrl(MT_S2MM_X), mt_mm2s_ctrl(MT_MM2S_X), mt_mm2s_ctrl(MT_MM2S_Y),
+                                   mt_s2mm_ctrl(MT_S2MM_Y0), mt_s2mm_ctrl(MT_S2MM_Y0 + 1),
+                                   mt_s2mm_ctrl(MT_S2MM_Y0 + 2), mt_s2mm_ctrl(MT_S2MM_Y0 + 3)};
   std::vector<npu_utils::uc_write32> set, bds, starts;
   auto bw = [&](uint32_t off, uint32_t v) { bds.push_back({seq.tile_addr(c, kMemRow, off), v}); };
   for (uint32_t r : ctrl) {
@@ -162,22 +165,29 @@ inline void dyn_writes(npu_utils::npu_sequence &seq, int c, const Shape &s, uint
       bw(at + 40, next << 27 | 1u << 26 | (uint32_t)s.m_tiles << 14);
     }
   }
-  constexpr uint32_t kNext1[8] = {2, 3, 4, 5, 6, 7, 1, 0};
+  const uint32_t y_tile_rows = (uint32_t)(s.job_rows == 32 ? 32 : M);
   const uint32_t y_out_row = unit_out_words(s.glu, s.ybf);
-  const uint32_t y_tile_words = (uint32_t)(s.job_rows == 32 ? 32 : M) * y_out_row;
-  for (uint32_t j = 0; j < 2 * ROWS; ++j) {
-    bw(mt_mm2s_bd(MT_MM2S_Y, (int)j) + 4, bd_w1(1, y_tile_words));
-    bw(mt_mm2s_bd(MT_MM2S_Y, (int)j) + 40, (s.m_tiles == 2 ? (j + 1) % (2 * ROWS) : kNext1[j]) << 27 | 1u << 26);
-  }
+  const uint32_t y_tile_words = y_tile_rows * y_out_row;
+  for (int i = 0; i < 2; ++i)
+    bw(mt_mm2s_bd(MT_MM2S_Y, i) + 4, bd_w1(ROWS, ROWS * y_tile_words));
   for (int r = 0; r < ROWS; ++r)
-    for (int i = 0; i < 2; ++i)
-      bw(mt_s2mm_bd(MT_S2MM_Y0 + r, i) + 4, bd_w1(1, y_tile_words));
+    for (int i = 0; i < 2; ++i) {
+      const uint32_t at = mt_s2mm_bd(MT_S2MM_Y0 + r, i);
+      bw(at, kLocalBase + Y_MT_WORDS + (uint32_t)i * Y_MT_SLOT_STRIDE + (uint32_t)r * y_out_row);
+      bw(at + 4, bd_w1(1, y_tile_words));
+      bw(at + 12, ROWS * y_out_row);
+      bw(at + 36, (y_tile_rows << 19) | (y_out_row << 5));
+    }
   seq.npu_write32_chain(set);
   seq.npu_write32_chain(bds);
   for (int i = 0; i < 2; ++i)
     seq.npu_maskwrite32(c, kMemRow, mt_s2mm_bd(MT_S2MM_X, i) + 8, R_mt << 11, 0x3F800u);
   seq.set_lock_value(std::format("{}_{}", MT_XFREE_NAME, c), 2 * R_mt);
   seq.set_lock_value(std::format("{}_{}", MT_XREADY_NAME, c), 0);
+  for (int i = 0; i < 2; ++i) {
+    seq.set_lock_value(std::format("{}_{}_{}", MT_YFREE_NAME, c, i), ROWS);
+    seq.set_lock_value(std::format("{}_{}_{}", MT_YREADY_NAME, c, i), 0);
+  }
   seq.npu_write32_chain(starts);
 }
 
@@ -188,7 +198,7 @@ inline void sequence(npu_utils::npu_sequence &seq, int K, int L, int N, bool glu
     throw std::invalid_argument("dqmm_mxint8: a bf16 y has no GLU and no jobs");
   if (job_rows == 32 && K % 512)
     throw std::invalid_argument("dqmm_mxint8: 32-row jobs require K % 512 == 0");
-  Shape s = shape(K, job_rows ? M : L, glu, k_parts);
+  Shape s = shape(K, job_rows ? (job_rows == 32 ? M : job_rows) : L, glu, k_parts);
   s.job_rows = job_rows;
   s.ybf = y_bf16;
   check_n(N, glu, y_bf16);
@@ -228,20 +238,6 @@ inline void sequence(npu_utils::npu_sequence &seq, int K, int L, int N, bool glu
   const uint32_t R_mt = parts > 1 ? 1u : R_x;
   for (int c = 0; c < COLS; ++c) {
     if (units[c]) dyn_writes(seq, c, s, R_mt);
-    if (units[c]) {
-      std::vector<npu_utils::uc_write32> y_rst, y_go;
-      for (int r = 0; r < ROWS; ++r) {
-        y_rst.push_back({seq.tile_addr(c, kMemRow, mt_s2mm_ctrl(MT_S2MM_Y0 + r)), 2});
-        y_rst.push_back({seq.tile_addr(c, kMemRow, mt_s2mm_ctrl(MT_S2MM_Y0 + r)), 0});
-        y_go.push_back({seq.tile_addr(c, kMemRow, mt_s2mm_ctrl(MT_S2MM_Y0 + r) + 4), 0});
-      }
-      seq.npu_write32_chain(y_rst);
-      for (int r = 0; r < ROWS; ++r) {
-        seq.set_lock_value(std::format("{}_{}_{}", MT_YFREE_NAME, c, r), 2);
-        seq.set_lock_value(std::format("{}_{}_{}", MT_YREADY_NAME, c, r), 0);
-      }
-      seq.npu_write32_chain(y_go);
-    }
     std::vector<npu_utils::uc_write32> rtp;
     for (int r = 0; r < ROWS; ++r)
       rtp.push_back({seq.buffer_addr(std::format("{}_{}_{}", RTP_BUF_NAME, c, r), 0),
@@ -261,17 +257,24 @@ inline void sequence(npu_utils::npu_sequence &seq, int K, int L, int N, bool glu
     for (size_t i = i0; i < i1; ++i) {
       const int c = (int)(i % COLS);
       const Item &it = work[i];
-      const uint32_t bd = (uint32_t)(issued[c]++ % SLOTS) * 3, row0 = (uint32_t)it.lb * y_rows;
+      const uint32_t bd = (uint32_t)(issued[c]++ % SLOTS) * 2, row0 = (uint32_t)it.lb * y_rows;
       const Bind wi = job_rows ? Bind{w.arg + (unsigned)it.lb, w.byte_offset} : w;
       if (parts == 1 && xs == x_row)
         batch.linear({c, dma_dir::mm2s, SHIM_X}, bd, Dtype::word, x, row0 * xs, job_rows == 32 ? 32 * x_row : x_block);
       else
         batch.copy({c, dma_dir::mm2s, SHIM_X}, bd, Dtype::word, x, row0 * xs,
                    {parts > 1 ? R_x : 1u, parts, job_rows == 32 ? 32u : lb_rows, xp_row}, {0, xp_row, xs, 1});
-      batch.copy({c, dma_dir::mm2s, SHIM_W}, (SHIM_W >= 2 ? 16u : 0u) + bd + 1, Dtype::word, wi,
-                 (uint32_t)it.round * round_w, {R_u, (uint32_t)sub_p * kc, ROWS, cw}, {round_w, cw, unit_w, 1});
-      batch.copy({c, dma_dir::s2mm, SHIM_Y}, (SHIM_Y ? 16u : 0u) + bd + 2, Dtype::word, y,
-                 row0 * ys + (uint32_t)it.round * ROWS * out_words, {1, R_u * ROWS, y_rows, out_words}, {0, out_words, ys, 1}, true);
+      const uint32_t w_off = (uint32_t)it.round * round_w;
+      batch.copy({c, dma_dir::mm2s, SHIM_W0}, bd + 1, Dtype::word, wi,
+                 w_off, {R_u, (uint32_t)sub_p * kc, 2u, cw}, {round_w, cw, unit_w, 1});
+      batch.copy({c, dma_dir::mm2s, SHIM_W1}, 16u + bd, Dtype::word, wi,
+                 w_off + 2u * unit_w, {R_u, (uint32_t)sub_p * kc, 2u, cw}, {round_w, cw, unit_w, 1});
+      const uint32_t y_off = row0 * ys + (uint32_t)it.round * ROWS * out_words;
+      if (R_u == 1 && ROWS * out_words == ys)
+        batch.linear({c, dma_dir::s2mm, SHIM_Y}, 16u + bd + 1, Dtype::word, y, y_off, y_rows * ys, true);
+      else
+        batch.copy({c, dma_dir::s2mm, SHIM_Y}, 16u + bd + 1, Dtype::word, y,
+                   y_off, {1, R_u, y_rows, ROWS * out_words}, {0, ROWS * out_words, ys, 1}, true);
     }
     batch.emit();
   }
@@ -406,8 +409,8 @@ inline Arena layout(int k, int lb, int G, uint32_t half_out, uint32_t u_slots = 
 inline int max_lb_for_k(int k, bool glu = false, bool ybf = true) {
   const SubSplit sp = sub_split(k);
   if (sp.k_subs <= 0) return 0;
-  if (sp.k_subs == 1) return ybf ? (int)LB_MAX : (glu ? 2 : 4);
-  return (ybf || !glu) ? 2 : 1;
+  if (sp.k_subs == 1) return ybf ? (int)LB_MAX : (glu ? 4 : 6);
+  return ybf ? 3 : (!glu ? 2 : 1);
 }
 
 inline int wy_slots(int g, int sub_p, int k_subs) {
@@ -924,17 +927,20 @@ private:
 };
 
 inline X::Shape job_shape(int k, bool glu, int job_rows) {
-  if (job_rows != 64 && job_rows != 32)
-    throw std::invalid_argument(std::format("dqmm_mxint8: jobs of 64 or 32 rows, not {}", job_rows));
+  if (job_rows != 128 && job_rows != 64 && job_rows != 32)
+    throw std::invalid_argument(std::format("dqmm_mxint8: jobs of 128, 64 or 32 rows, not {}", job_rows));
+  if (job_rows > X::X_ROWS)
+    throw std::invalid_argument(std::format("dqmm_mxint8: jobs of {} rows exceed X_ROWS {}", job_rows, (int)X::X_ROWS));
   if (k > X::X_K) throw std::invalid_argument(std::format("dqmm_mxint8: jobs: K {} above X_K {}", k, (int)X::X_K));
-  X::Shape s = X::shape(k, X::M, glu);
+  X::Shape s = X::shape(k, job_rows == 32 ? X::M : job_rows, glu);
   s.job_rows = job_rows;
   return s;
 }
 
 inline void jobs(npu_utils::npu_sequence &seq, const X::Shape &s, int n_jobs, int N, Bind x, Bind w, Bind y) {
   if (n_jobs <= 0) throw std::invalid_argument(std::format("dqmm_mxint8::jobs: n_jobs {}: at least one job", n_jobs));
-  if (s.job_rows != 64 && s.job_rows != 32) throw std::invalid_argument("dqmm_mxint8::jobs: jobs of 64 or 32 rows (job_shape)");
+  if (s.job_rows != 128 && s.job_rows != 64 && s.job_rows != 32)
+    throw std::invalid_argument("dqmm_mxint8::jobs: jobs of 128, 64 or 32 rows (job_shape)");
   X::sequence(seq, s.k, n_jobs * s.job_rows, N, s.glu, x, w, y, false, s.job_rows);
 }
 
@@ -942,7 +948,8 @@ struct jobs_metadata : npu_utils::npu_metadata {
   jobs_metadata(const X::Shape &s, int n_jobs, int N, Bind x, Bind w, Bind y)
       : npu_metadata(std::string("dqmm_mxint8/") + X::PROGRAM, seq_gen), s(s), n_jobs(n_jobs), N(N), x(x), w(w), y(y) {
     if (n_jobs <= 0) throw std::invalid_argument(std::format("dqmm_mxint8::jobs: n_jobs {}: at least one job", n_jobs));
-    if (s.job_rows != 64 && s.job_rows != 32) throw std::invalid_argument("dqmm_mxint8::jobs: jobs of 64 or 32 rows (job_shape)");
+    if (s.job_rows != 128 && s.job_rows != 64 && s.job_rows != 32)
+      throw std::invalid_argument("dqmm_mxint8::jobs: jobs of 128, 64 or 32 rows (job_shape)");
     X::check_n(N, s.glu, false);
     rerun = true;
   }
