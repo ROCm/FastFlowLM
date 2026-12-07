@@ -212,10 +212,11 @@ minicpm_v_4_7_q80_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_inst
 
 /// @brief FLM_MINICPM_V_VISION_WARMUP=<h>x<w>:<from>-<to>[,...] (patches per view; view counts): at load, build what the
 ///        vision tower builds the first time it meets each listed layout (n equal views), so the first shot of a new view
-///        count does not pay for it inside the request. Host work only; no device run. Unset: nothing happens.
+///        count does not pay for it inside the request. Host work only; no device run. Unset: 24x44:1-16; "" or 0: nothing.
 void minicpm_v_4_7_q80_npu::Impl::_vision_warm_up(){
     const char* e = std::getenv("FLM_MINICPM_V_VISION_WARMUP");
-    if (e == nullptr || *e == 0 || !image_mod) return;
+    if (e == nullptr) e = "24x44:1-16";
+    if (*e == 0 || std::strcmp(e, "0") == 0 || !image_mod) return;
     auto* tower = dynamic_cast<mcv_q80::vision_tower*>(image_mod.get());
     if (tower == nullptr) return;
     constexpr int max_layouts = 64;

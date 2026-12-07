@@ -283,9 +283,9 @@ inline bool get_info(GetInfo& gi) {
     const unsigned long req = (3UL << 30) | ((unsigned long)sizeof gi << 16) | ((unsigned long)'d' << 8) | (0x40 + 7);
     return ::ioctl(fd, req, &gi) == 0;
 }
-/// FLM_MINICPM_V_HWCTX_FIX=1: npu_exclusive() and foreign_sig() read the context list through read_hwctx() (default off: the old count)
+/// FLM_MINICPM_V_HWCTX_FIX (default 1): npu_exclusive() and foreign_sig() read the context list through read_hwctx() (0: the old count)
 inline bool hwctx_fix() {
-    static const bool on = [] { const char* e = std::getenv("FLM_MINICPM_V_HWCTX_FIX"); return e && std::atoi(e) != 0; }();
+    static const bool on = [] { const char* e = std::getenv("FLM_MINICPM_V_HWCTX_FIX"); return e == nullptr || std::atoi(e) != 0; }();
     return on;
 }
 struct HwCtx { uint32_t id, start_col, num_col, pad; int64_t pid; uint64_t submissions, completions, migrations, preemptions, errors; };   // struct amdxdna_drm_query_hwctx

@@ -326,13 +326,13 @@ int minicpm_v_4_7_q80_npu::Impl::b2_decode_group(int gi, int n, const int* slots
     return 0;
 }
 
-/// @note FLM_MINICPM_V_PREFILL_LM_B2=1: the prefill's last row goes through layer_rows<B>'s lm_head (row 0, one row) instead of
+/// @note FLM_MINICPM_V_PREFILL_LM_B2 (default 1; 0 = off): the prefill's last row goes through layer_rows<B>'s lm_head (row 0, one row) instead of
 ///       the decode xclbin's, so the context the next decode step needs is the one the prefill ends in. Each lm_head row is
 ///       the one-row result bit for bit. false: not used (flag off, or b2 not loaded); the caller then runs get_logits().
 bool minicpm_v_4_7_q80_npu::Impl::b2_prefill_logits(buffer<bf16>& predict){
     static const bool on = [] {
         const char* e = std::getenv("FLM_MINICPM_V_PREFILL_LM_B2");
-        return e != nullptr && std::atoi(e) == 1;
+        return e == nullptr || std::atoi(e) == 1;
     }();
     if (!on || b2_rows < 2 || b2_lm_run.empty()) return false;
     const size_t D = desc.D;

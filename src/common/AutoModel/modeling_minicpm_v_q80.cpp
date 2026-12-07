@@ -175,9 +175,9 @@ bool MiniCPM_V_Q80::prepare_prompt(chat_meta_info_t& meta_info, lm_uniform_input
         flm_prof::since("app.frame_rgb", prof_rgb_start);
         return add_chw(chw, b.max_slice_nums);
     };
-    // FLM_MINICPM_V_PARALLEL_FRAME_PREP=1: the pictures of one message are prepared at the same time, one per thread, each into its own
+    // FLM_MINICPM_V_PARALLEL_FRAME_PREP (default 1): the pictures of one message are prepared at the same time, one per thread, each into its own
     // payload, then appended in message order: the same layouts and bytes as add_raw / add_image one after the other.
-    static const bool parallel_frame_prep = [] { const char* e = std::getenv("FLM_MINICPM_V_PARALLEL_FRAME_PREP"); return e && std::atoi(e) != 0; }();
+    static const bool parallel_frame_prep = [] { const char* e = std::getenv("FLM_MINICPM_V_PARALLEL_FRAME_PREP"); return e == nullptr || std::atoi(e) != 0; }();
     auto prep_parallel = [&](const nlohmann::ordered_json& images) {
         flm_prof::scope prof_all("app.frame_prep_par");
         struct job_t {
@@ -471,9 +471,9 @@ bool MiniCPM_V_Q80::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& inpu
     dump_prompt(tokens, image_payload);
 
     if (slot_mode) {
-        // FLM_MINICPM_V_SKIP_IMAGE_SNAPSHOT=1: the end snapshot of a request with pictures and no earlier assistant turn could only serve a
+        // FLM_MINICPM_V_SKIP_IMAGE_SNAPSHOT (default 1): the end snapshot of a request with pictures and no earlier assistant turn could only serve a
         // later prompt that continues this exact one (an identical prompt is prefilled again anyway): skip it. The flag is read once.
-        static const bool skip_image_snapshot = [] { const char* e = std::getenv("FLM_MINICPM_V_SKIP_IMAGE_SNAPSHOT"); return e && std::atoi(e) != 0; }();
+        static const bool skip_image_snapshot = [] { const char* e = std::getenv("FLM_MINICPM_V_SKIP_IMAGE_SNAPSHOT"); return e == nullptr || std::atoi(e) != 0; }();
         this->prefix_cache_.skip_end_once = skip_image_snapshot && single_turn_request && !layouts.empty();
         try {
             flm_prof::scope prof_prefix_insert("app.prefix_insert");

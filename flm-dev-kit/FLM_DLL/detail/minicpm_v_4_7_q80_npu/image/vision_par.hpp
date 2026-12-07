@@ -91,7 +91,7 @@ inline int par_threads() {
     return v;
 }
 
-/// FLM_MINICPM_V_VISION_V2=<level>: the S3 vision rebuild, level by level, default 0 (off).
+/// FLM_MINICPM_V_VISION_V2=<level>: the S3 vision rebuild, level by level, default 9 (0 = off).
 ///   1: exact host-side changes (smaller chunks for small shots; residual add + LayerNorm + next x pack in one pass;
 ///      q / k / v written straight into the attention's buffers; the fc1 -> fc2 gelu pack row-buffered)
 ///   2: 1 + two streamed matmul dispatches queued on the device at once (dispatch_lane::submit_split)
@@ -108,7 +108,7 @@ inline int par_threads() {
 inline int vision_v2() {
     static const int v = [] {
         const char* e = std::getenv("FLM_MINICPM_V_VISION_V2");
-        return e ? std::max(0, std::atoi(e)) : 0;
+        return e ? std::max(0, std::atoi(e)) : 9;
     }();
     return v;
 }
