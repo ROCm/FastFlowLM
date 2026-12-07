@@ -218,7 +218,9 @@ namespace minicpm_v_q80_cpu {
     /// \brief FLM_MINICPM_V_PREFILL_V2=<level> (default 0 = the original prefill). Every level is exact (same bytes out) and
     ///        includes the levels below it: 1 = threaded attention gate passes, dynamic conv rows; 2 = grow-only prefill
     ///        scratch of at least 1024 rows; 3 and 4 = as 2; 5 = (Linux XRT) the full-attention layers' attention in the
-    ///        mm hw_context between two in-stream reconfigurations, after a load-time self-test (minicpm_v_q80_attn_reconfig).
+    ///        mm hw_context between two in-stream reconfigurations, after a load-time self-test (minicpm_v_q80_attn_reconfig);
+    ///        6 = the projections and the attention on prefill_overlay.xclbin, switched by register writes (any runtime),
+    ///        when the model folder has it, else level 5.
     inline int pf_v2() {
         static const int v = [] { const char* e = std::getenv("FLM_MINICPM_V_PREFILL_V2"); return e ? std::max(0, std::atoi(e)) : 0; }();
         return v;

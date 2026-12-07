@@ -32,6 +32,7 @@
 #include "minicpm_v_q80_model_def.hpp"
 #include "cpu_functions.hpp"
 #include "image/npu/vision_bo.hpp"
+#include "minicpm_v_q80_pf_overlay_ctl.hpp"
 
 namespace mcv_q80_mm {
 
@@ -79,6 +80,7 @@ struct call_t {
     cache_flag_t x_cache = normal_cache;
     bool stream = false;
     bool hybrid = true;
+    uint32_t rtp_addr = CT_RTP_ADDR;   //!< prefill_overlay.xclbin: mcv_q80_pf_overlay::MM_RTP_ADDR
 };
 
 inline bool streams(const call_t& c) { return c.stream || c.kc > KC_SINGLE; }
@@ -106,9 +108,9 @@ inline void gen_gemm(npu_sequence* seq, const call_t& c) {
     for (int row = 2; row < 6; row++)
         for (uint32_t col = 0; col < COLUMNS; col++) {
             const npu_tiles t = get_tile(row, col);
-            seq->rtp_write(t, CT_RTP_ADDR, KC);
-            seq->rtp_write(t, CT_RTP_ADDR + 4, R * c.nb);
-            seq->rtp_write(t, CT_RTP_ADDR + 8, c.act);
+            seq->rtp_write(t, c.rtp_addr, KC);
+            seq->rtp_write(t, c.rtp_addr + 4, R * c.nb);
+            seq->rtp_write(t, c.rtp_addr + 8, c.act);
         }
 
     auto bd_word = [](uint32_t bd, uint32_t w) { return MT_BD_BASE + MT_BD_STRIDE * bd + 4 * w; };
@@ -299,11 +301,14 @@ struct minicpm_v_q80_mm_bfp16 {
     bool x_reserved = false;              //!< reserve_x() has run, so pack_x should never have to grow a slot
     std::map<std::tuple<int, uint32_t, uint32_t, size_t, uint32_t>, std::unique_ptr<npu_app>> apps;
     int layer = -1;   //!< for the debug lines
+    /// FLM_MINICPM_V_PREFILL_V2 >= 6: mgr is prefill_overlay.xclbin's; every call sequence starts with the dispatcher words
+    mcv_q80_npu::prefill_overlay_ctl* ovl = nullptr;
 
     using run_t = decltype(std::declval<npu_app&>().create_run(std::declval<buffer<bf16>&>(), std::declval<buffer<u8>&>(), std::declval<buffer<u8>&>()));
     /// the calls of one projection over rows [r0, r0 + n), started and not yet waited for
     struct pending_t {
         std::vector<run_t> runs;
+        std::vector<npu_app*> apps;   //!< the app of each run (an overlay run that failed is run again)
         int p = -1, r0 = 0, n = 0;
         buffer<bf16>* y = nullptr;
         buffer<u8>* w = nullptr;
@@ -464,8 +469,16 @@ struct minicpm_v_q80_mm_bfp16 {
         c.x_words = (size_t)round0 * 256 / 16 * KC * mcv_q80_mm::X_BLOCK_WORDS;
         c.w_words = pi.w_off / 4;
         c.y_elems = y_base + (size_t)round0 * 256 * ldy;
+        if (ovl) c.rtp_addr = mcv_q80_pf_overlay::MM_RTP_ADDR;
         auto app = std::make_unique<npu_app>(mgr->create_app());
         mcv_q80_mm::gen_gemm(app->seq(), c);
+        if (ovl) {
+            // one gemm call per core per call sequence
+            npu_sequence go(device_npu2);
+            go.clear_cmds();
+            mcv_q80_pf_overlay::gen_go(go, mcv_q80_pf_overlay::OP_MM, 1);
+            mcv_q80_pf_overlay::join(*app->seq(), &go, nullptr);
+        }
         return *apps.emplace(key, std::move(app)).first->second;
     }
 
@@ -480,26 +493,63 @@ struct minicpm_v_q80_mm_bfp16 {
         pending_t pend;
         pend.p = p; pend.r0 = r0; pend.n = n; pend.y = &y; pend.w = &w; pend.y_base = y_base; pend.ldy = ldy;
         uint32_t done = 0;
+        if (ovl) ovl->ensure_mm();
         const auto t_dev = devtime() ? mcv_q80_prof::clock::now() : mcv_q80_prof::clock::time_point{};
         for (uint32_t c = 0; c < calls; c++) {
             const uint32_t R = (total - done + (calls - c) - 1) / (calls - c);
-            pend.runs.emplace_back(app_for(p, R, first + done, y_base, ldy).create_run(y, xb[pi.slot], w));
+            npu_app& app = app_for(p, R, first + done, y_base, ldy);
+            pend.apps.push_back(&app);
+            pend.runs.emplace_back(app.create_run(y, xb[pi.slot], w));
             pend.runs.back().start();
             done += R;
         }
         if (devtime()) {
-            for (auto& r : pend.runs) flm::npu::wait_for_completion(r, "minicpm-v bfp16 mm devtime");
+            if (ovl) {
+                _wait_ovl(pend, "devtime");
+            } else {
+                for (auto& r : pend.runs) flm::npu::wait_for_completion(r, "minicpm-v bfp16 mm devtime");
+            }
             mcv_q80_prof::pf_add((std::string("dev:") + pi.name).c_str(), mcv_q80_prof::ms_between(t_dev, mcv_q80_prof::clock::now()));
         }
         return pend;
     }
 
     void wait(pending_t& pend, const char* where) {
-        for (auto& r : pend.runs) flm::npu::wait_for_completion(r, std::string("minicpm-v bfp16 mm ") + proj[pend.p].name + " " + where);
+        if (ovl) {
+            _wait_ovl(pend, where);
+        } else {
+            for (auto& r : pend.runs) flm::npu::wait_for_completion(r, std::string("minicpm-v bfp16 mm ") + proj[pend.p].name + " " + where);
+        }
         pend.runs.clear();
+        pend.apps.clear();
 #ifdef ENABLE_DEBUG
         check_exact(pend);
 #endif
+    }
+
+    /// overlay: wait for every run; from the first one that did not complete on, run them again (in order, each its own
+    /// submission) after a full switch. Afterwards every run in `pend` has completed, or this throws.
+    void _wait_ovl(pending_t& pend, const char* where) {
+        size_t bad = pend.runs.size();
+        ert_cmd_state st = ERT_CMD_STATE_COMPLETED;
+        for (size_t i = 0; i < pend.runs.size(); i++) {
+            const ert_cmd_state si = pend.runs[i].wait();
+            if (si != ERT_CMD_STATE_COMPLETED && bad == pend.runs.size()) { bad = i; st = si; }
+        }
+        if (bad == pend.runs.size()) return;
+        const proj_info& pi = proj[pend.p];
+        auto again = [&] {
+            for (size_t i = bad; i < pend.runs.size(); i++) {
+                pend.runs[i] = pend.apps[i]->create_run(*pend.y, xb[pi.slot], *pend.w);
+                pend.runs[i].start();
+                const ert_cmd_state si = pend.runs[i].wait();
+                if (si != ERT_CMD_STATE_COMPLETED) return si;
+            }
+            return ERT_CMD_STATE_COMPLETED;
+        };
+        st = ovl->recover(std::string("mm ") + pi.name + " " + where, st, again);
+        if (st != ERT_CMD_STATE_COMPLETED)
+            throw std::runtime_error(std::string("minicpm-v bfp16 mm ") + pi.name + " " + where + " on the prefill overlay ended with state " + std::to_string((int)st));
     }
 
     void run(proj_t p, buffer<u8>& w, buffer<bf16>& y, size_t y_base, uint32_t ldy, int r0, int n, const char* where) {

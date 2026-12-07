@@ -23,6 +23,15 @@
 #include "minicpm_v_q80_mm_bfp16.hpp"
 #include "minicpm_v_q80_profile.hpp"
 #include "minicpm_v_q80_reconfig.hpp"
+#include "minicpm_v_q80_pf_overlay_ctl.hpp"
+
+// FLM_MINICPM_V_PREFILL_V2 >= 6: the projections and the attention on prefill_overlay.xclbin. Needs every array stage of a
+// prefill on those two ops (the conv / delta-rule xclbins would drop the overlay's setup between layers).
+#if MINICPM_V_ATTN_ON_NPU && MINICPM_V_MM_ON_NPU && MINICPM_V_ATTN_BFP16 && !MINICPM_V_CONV_ON_NPU && !MINICPM_V_GDN_ON_NPU
+#define MINICPM_V_Q80_PREFILL_OVL 1
+#else
+#define MINICPM_V_Q80_PREFILL_OVL 0
+#endif
 
 // ---------------------------------------------------------------------------
 // Prefill profiling.
@@ -815,6 +824,10 @@ struct minicpm_v_q80_attn_block_prefill_context{
         if (reconf != nullptr && reconf->built && gemm_mgr != nullptr) { mha_sc = gemm_mgr->create_app(); mha_sc_valid = true; }
     }
 #endif
+#if MINICPM_V_Q80_PREFILL_OVL
+    /// FLM_MINICPM_V_PREFILL_V2 >= 6: `mha` is an app of prefill_overlay.xclbin; its sequence enters and leaves the attention setup
+    mcv_q80_npu::prefill_overlay_ctl* ovl = nullptr;
+#endif
 #if MINICPM_V_ATTN_BFP16
     /// \brief true when `mha` runs attn_bfp16.xclbin (q and the KV cache go to the array as bfp16 tiles)
     bool mha_bfp16 = false;
@@ -1140,6 +1153,9 @@ struct minicpm_v_q80_attn_block_prefill_context{
     void gen_mha_seq_bfp16(int L_begin, int L_padded) {
         if (mha_seq_L_begin != L_begin || mha_seq_L_padded != L_padded || mha_kv_rows_old != kv_bfp16_rows) {
             seq_gen->gen_mha_engine_seq_bfp16(mha.seq(), L_begin, L_padded, kv_bfp16_rows);
+#if MINICPM_V_Q80_PREFILL_OVL
+            if (ovl) _ovl_wrap_mha_seq();
+#endif
             mha_seq_L_begin = L_begin;
             mha_seq_L_padded = L_padded;
             mha_kv_rows_old = kv_bfp16_rows;
@@ -1304,12 +1320,59 @@ struct minicpm_v_q80_attn_block_prefill_context{
     }
 #endif
 
+#if MINICPM_V_Q80_PREFILL_OVL
+    /// the attention sequence becomes one overlay run: switch mm -> attention, dispatcher words + go lock (one attn call per
+    /// core per 4-head group), the attention, switch attention -> mm
+    void _ovl_wrap_mha_seq() {
+        npu_sequence pre(device_npu2), suf(device_npu2);
+        pre.clear_cmds();
+        suf.clear_cmds();
+        mcv_q80_pf_overlay::gen_switch(pre, mcv_q80_pf_overlay::OP_ATTN, mcv_q80_pf_overlay::OP_MM);
+        mcv_q80_pf_overlay::gen_go(pre, mcv_q80_pf_overlay::OP_ATTN, (uint32_t)(desc->num_heads / 4));
+        mcv_q80_pf_overlay::gen_switch(suf, mcv_q80_pf_overlay::OP_MM, mcv_q80_pf_overlay::OP_ATTN);
+        mcv_q80_pf_overlay::join(*mha.seq(), &pre, &suf);
+    }
+
+    /// one attention on the overlay, from the matmul setup back to it; a run that does not complete is run again from a
+    /// full switch (prefill_overlay_ctl::recover)
+    void _attend_ovl(buffer<u8>& tiles) {
+        ovl->ensure_mm();
+        ovl->set(mcv_q80_pf_overlay::OP_NONE);
+        ert_cmd_state st;
+        try {
+            st = mha.run_for_state(common_bufs->after_mix, qb, tiles);
+        } catch (const std::exception& e) {
+            header_print_r("WARNING", "minicpm_v: prefill overlay attention threw: " << e.what());
+            st = ERT_CMD_STATE_ERROR;
+        }
+        if (st != ERT_CMD_STATE_COMPLETED) {
+            st = ovl->recover("attention", st, [&] {
+                ovl->set(mcv_q80_pf_overlay::OP_NONE);
+                return mha.run_for_state(common_bufs->after_mix, qb, tiles);
+            });
+        }
+        if (st != ERT_CMD_STATE_COMPLETED)
+            throw std::runtime_error("minicpm-v prefill attention on the prefill overlay ended with state " + std::to_string((int)st));
+        ovl->set(mcv_q80_pf_overlay::OP_MM);
+        ovl->count_attention();
+    }
+#endif
+
     /// @brief causal attention of q against cache rows [0, L_begin + L) into common after_mix
     bool _attend_npu(int L, buffer<bf16>& cache, int layer_idx = 0) {
 #if MINICPM_V_ATTN_ON_NPU
 #if MINICPM_V_ATTN_BFP16
         if (mha_bfp16) {
             PREFILL_PROF_INIT();
+#if MINICPM_V_Q80_PREFILL_OVL
+            if (ovl) {
+                _attend_ovl(kv_bfp16[layer_idx].tiles);
+                PREFILL_PROF_TICK("att:mha_run");
+                minicpm_v_q80_cpu::scratch_pull_rows(common_bufs->after_mix, 0, L, desc->DQ);
+                PREFILL_PROF_TICK("att:pull_mha");
+                return true;
+            }
+#endif
 #if MINICPM_V_Q80_PREFILL_SC
             if (!(mha_sc_valid && reconf->usable() && _attend_single_ctx_bfp16(layer_idx)))
 #endif
@@ -1678,6 +1741,9 @@ struct minicpm_v_q80_prefill_context{
     npu_app_manager * conv1d_app_manager = nullptr;
     npu_app_manager * gate_delta_net_manager = nullptr;
     std::string mm_xclbin_path;   //!< mm_bfp16.xclbin
+#if MINICPM_V_Q80_PREFILL_OVL
+    std::unique_ptr<mcv_q80_npu::prefill_overlay_ctl> overlay;   //!< FLM_MINICPM_V_PREFILL_V2 >= 6 and prefill_overlay.xclbin present
+#endif
 #if MINICPM_V_Q80_PREFILL_SC
     std::unique_ptr<minicpm_v_q80_attn_reconfig> attn_reconfig;   //!< FLM_MINICPM_V_PREFILL_V2 >= 5
 #endif
@@ -1704,10 +1770,15 @@ struct minicpm_v_q80_prefill_context{
         minicpm_v_4_7_q80_npu_sequence* seq_gen,
         LM_Config& config
     ) : desc(model_desc), seq_gen(seq_gen), npu(npu) {
+        npu_app_manager* ovl_mgr = _load_overlay(config);
 #if MINICPM_V_MM_ON_NPU
         // FLM_Xclbin/MiniCPM_V_BF16/bfp16_mm: Y = X W^T on bfp16 operands; the weights are packed at load (minicpm_v_q80_mm_bfp16)
-        this->mm_xclbin_path = utils::path_join(config.exec_path, "xclbins", config.model_name, "mm_bfp16.xclbin");
-        this->gemm_app_manager = npu->register_xclbin(this->mm_xclbin_path);
+        if (ovl_mgr != nullptr) {
+            this->gemm_app_manager = ovl_mgr;
+        } else {
+            this->mm_xclbin_path = utils::path_join(config.exec_path, "xclbins", config.model_name, "mm_bfp16.xclbin");
+            this->gemm_app_manager = npu->register_xclbin(this->mm_xclbin_path);
+        }
         this->mm.init(npu, this->gemm_app_manager, *desc);
 #endif
 #if MINICPM_V_CONV_ON_NPU
@@ -1717,7 +1788,11 @@ struct minicpm_v_q80_prefill_context{
         this->gate_delta_net_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "GateDeltaNet_prefill.xclbin"));
 #endif
 #if MINICPM_V_ATTN_ON_NPU
-        {
+        if (ovl_mgr != nullptr) {
+            this->attn_chunked = true;
+            this->attn_bfp16 = true;
+            this->mha_app_manager = ovl_mgr;
+        } else {
             // the bfp16 attention kernel (attn_bfp16.xclbin) when the folder has it; FLM_MINICPM_ATTN_BFP16=0 keeps the
             // original attn.xclbin (q and the KV cache as bf16)
             const std::string dir = utils::path_join(config.exec_path, "xclbins", config.model_name);
@@ -1756,8 +1831,14 @@ struct minicpm_v_q80_prefill_context{
             attn_bfp16,
             attn_chunked
         );
+#if MINICPM_V_Q80_PREFILL_OVL
+        if (this->overlay) {
+            this->mm.ovl = this->overlay.get();
+            this->attn_block->ovl = this->overlay.get();
+        }
+#endif
 #if MINICPM_V_Q80_PREFILL_SC
-        if (attn_bfp16 && minicpm_v_q80_attn_reconfig::requested()) {
+        if (ovl_mgr == nullptr && attn_bfp16 && minicpm_v_q80_attn_reconfig::requested()) {
             this->attn_reconfig = std::make_unique<minicpm_v_q80_attn_reconfig>();
             this->attn_reconfig->init(npu, gemm_app_manager, mm_xclbin_path, mha_xclbin_path);
             this->attn_block->set_reconfig(this->attn_reconfig.get(), gemm_app_manager);
@@ -1783,6 +1864,37 @@ struct minicpm_v_q80_prefill_context{
 #endif
     }
 
+
+    /// FLM_MINICPM_V_PREFILL_V2 >= 6: prefill_overlay.xclbin's app manager when the level asks for it and the model folder has
+    /// it (else null: mm_bfp16.xclbin + attn_bfp16c.xclbin, with level 5's reconfiguration where the runtime has it)
+    npu_app_manager* _load_overlay(LM_Config& config) {
+#if MINICPM_V_Q80_PREFILL_OVL
+        if (minicpm_v_q80_cpu::pf_v2() < 6) return nullptr;
+        const std::string dir = utils::path_join(config.exec_path, "xclbins", config.model_name);
+        const std::string path = utils::path_join(dir, "prefill_overlay.xclbin");
+        const char* env = std::getenv("FLM_MINICPM_ATTN_BFP16");
+        if (env != nullptr && std::atoi(env) == 0) return nullptr;
+        if (!std::filesystem::exists(path)) {
+            header_print_r("WARNING", "minicpm_v: FLM_MINICPM_V_PREFILL_V2=6 but " << path << " is missing, using mm_bfp16.xclbin + attn_bfp16c.xclbin");
+            return nullptr;
+        }
+        try {
+            npu_app_manager* mgr = npu->register_xclbin(path);
+            this->overlay = std::make_unique<mcv_q80_npu::prefill_overlay_ctl>(mgr);
+            this->mm_xclbin_path = path;
+            this->mha_xclbin_path = path;
+            header_print_r("INFO", "minicpm_v: prefill projections and attention on prefill_overlay.xclbin (switched by register writes)");
+            return mgr;
+        } catch (const std::exception& e) {
+            header_print_r("WARNING", "minicpm_v: prefill_overlay.xclbin did not load (" << e.what() << "), using mm_bfp16.xclbin + attn_bfp16c.xclbin");
+            this->overlay.reset();
+            return nullptr;
+        }
+#else
+        (void)config;
+        return nullptr;
+#endif
+    }
 
 #if MINICPM_V_Q80_PREFILL_SC
     /// FLM_MINICPM_V_PREFILL_V2 >= 5: the load-time self-test of the single-context prefill attention (see the attn block's). `kv_rows` is
@@ -2025,6 +2137,10 @@ struct minicpm_v_q80_prefill_context{
         this->linear_block->layer_idx = layer_idx;
         this->attn_block->layer_idx   = layer_idx;
         this->mlp->layer_idx          = layer_idx;
+#endif
+#if MINICPM_V_Q80_PREFILL_OVL
+        // decode, the vision tower and idle gaps run between prefills: the overlay's setup is unknown at each start
+        if (layer_idx == 0 && this->overlay) this->overlay->invalidate();
 #endif
 #if MINICPM_V_MM_ON_NPU
         if (layer_idx == 0) this->mm.reserve_x(L);
