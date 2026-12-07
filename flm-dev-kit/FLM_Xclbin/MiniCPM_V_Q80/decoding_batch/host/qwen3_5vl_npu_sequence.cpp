@@ -1209,7 +1209,7 @@ void qwen3_5vl_npu_sequence::_gen_rows_attn_sequence(npu_sequence* seq){
     const uint32_t D = (uint32_t)desc->D;
     const uint32_t kv_row = (uint32_t)(desc->num_kv_heads * desc->DH);
     const uint32_t v_offset = this->kv_cache_size / 2;
-    assert(B <= 7);    // two shim BDs per sequence on the attention tile
+    assert(B <= 8);    // two shim BDs per sequence on the attention tile (16 BDs)
     seq->clear_cmds();
     _set_modes(seq, proj_mode_attn, rms_mode_attn);
     for (int i = 0; i < 2; i++) {
@@ -1286,7 +1286,7 @@ void qwen3_5vl_npu_sequence::_gen_rows_linear_sequence(npu_sequence* seq, bool i
     const uint32_t window = (uint32_t)s_offset;    // the conv cache: (conv_kernel_size - 1) rows of qkv
     const uint32_t s_len = (uint32_t)(desc->linear_num_v_heads * desc->linear_v_head_dim * desc->linear_qk_head_dim * 2);
     auto slot = [&](int b) { return (uint32_t)(b * slot_stride_linear); };
-    assert(B <= 5);    // shim BD ids below
+    assert(B <= 8);    // shim BD ids below: reused in turn (window 7, alpha/beta 6, GDN state 7 pairs), each >= Q
     seq->clear_cmds();
     _set_modes(seq, proj_mode_linear, is_first ? rms_mode_first_linear : rms_mode_linear);
 
@@ -1299,7 +1299,7 @@ void qwen3_5vl_npu_sequence::_gen_rows_linear_sequence(npu_sequence* seq, bool i
     // old conv windows, one task per sequence; the mem tile takes them all in one BD
     for (int b = 0; b < B; b++) {
         if (b >= Q) seq->npu_dma_wait(IT5, MM2S, it_channel_1);
-        seq->npu_dma_memcpy_nd(sizeof(bf16), kv_cache_arg_idx, MM2S, IT5, npu_bd_id(bd_3 + b), it_channel_1,
+        seq->npu_dma_memcpy_nd(sizeof(bf16), kv_cache_arg_idx, MM2S, IT5, npu_bd_id(bd_3 + b % 7), it_channel_1,
                                {0, 0, 0, slot(b)}, {1, 1, 1, window}, {0, 0, 0, 1}, -1, 0, true, no_cache);
     }
     for (int b = (B > Q ? B - Q : 0); b < B; b++) seq->npu_dma_wait(IT5, MM2S, it_channel_1);
@@ -1312,34 +1312,39 @@ void qwen3_5vl_npu_sequence::_gen_rows_linear_sequence(npu_sequence* seq, bool i
     const uint32_t ab_len = ab_block * (uint32_t)((desc->linear_num_v_heads_padded * 2 / m) * (desc->D / k));
     const uint32_t ab_off = (uint32_t)(_weight_desc.ssm_alpha.offset / sizeof(bf16));
     auto send_ab = [&](int b) {
-        seq->npu_dma_memcpy_nd(sizeof(bf16), w_rope_rms_arg_idx, MM2S, IT5, npu_bd_id(bd_10 + b), it_channel_0,
+        seq->npu_dma_memcpy_nd(sizeof(bf16), w_rope_rms_arg_idx, MM2S, IT5, npu_bd_id(bd_10 + b % 6), it_channel_0,
                                {0, 0, 0, ab_off}, {1, 1, 1, ab_len}, {0, 0, 0, 1}, -1, 0, true, aggressive_cache);
     };
     for (int b = 0; b < B && b < Q; b++) {
         send_ab(b);
     }
     _move_weights(seq, desc->Linear_DQ + desc->Linear_DK + desc->Linear_DV, desc->D, _weight_desc.linear_attn_qkv);
-    for (int b = Q; b < B; b++) {
+    // 6+ sequences: the waits past the queue depth need sequences to get through the gate core, so they go in after the gate weights
+    const int early = B > 5 ? Q : B;
+    for (int b = Q; b < early; b++) {
         seq->npu_dma_wait(IT5, MM2S, it_channel_0);
         send_ab(b);
     }
 
     // GDN state of every sequence (read and written back per sequence), before the new conv windows are waited on:
     // the mem tile sends the windows back only after the conv core has run every sequence, which needs the GDN cores
-    for (int b = 0; b < B; b++) {
+    auto gdn_state = [&](int b) {
         if (b >= Q) {
             seq->npu_dma_wait(IT4, MM2S, it_channel_0);
             seq->npu_dma_wait(IT4, S2MM, it_channel_0);
         }
-        seq->npu_dma_memcpy_nd(sizeof(bf16), kv_cache_arg_idx, MM2S, IT4, npu_bd_id(bd_2 + 2 * b), it_channel_0,
+        seq->npu_dma_memcpy_nd(sizeof(bf16), kv_cache_arg_idx, MM2S, IT4, npu_bd_id(bd_2 + 2 * (b % 7)), it_channel_0,
                                {0, 0, 0, slot(b) + window}, {1, 1, 1, s_len}, {0, 0, 0, 1}, -1, 0, b + Q < B, aggressive_cache);
-        seq->npu_dma_memcpy_nd(sizeof(bf16), kv_cache_arg_idx, S2MM, IT4, npu_bd_id(bd_3 + 2 * b), it_channel_0,
+        seq->npu_dma_memcpy_nd(sizeof(bf16), kv_cache_arg_idx, S2MM, IT4, npu_bd_id(bd_3 + 2 * (b % 7)), it_channel_0,
                                {0, 0, 0, slot(b) + window}, {1, 1, 1, s_len}, {0, 0, 0, 1}, -1, 0, true, no_cache);
+    };
+    for (int b = 0; b < early; b++) {
+        gdn_state(b);
     }
     // new conv windows back, one task per sequence; past the queue depth only after every weight matrix is queued: the mem tile
     // sends the windows after the last sequence's conv, which waits for the GDN cores, which wait for the gate core (gate weights)
     auto receive_window = [&](int b) {
-        seq->npu_dma_memcpy_nd(sizeof(bf16), kv_cache_arg_idx, S2MM, IT5, npu_bd_id(bd_3 + b), it_channel_1,
+        seq->npu_dma_memcpy_nd(sizeof(bf16), kv_cache_arg_idx, S2MM, IT5, npu_bd_id(bd_3 + b % 7), it_channel_1,
                                {0, 0, 0, slot(b)}, {1, 1, 1, window}, {0, 0, 0, 1}, -1, 0, true, no_cache);
     };
     for (int b = 0; b < B && b < Q; b++) {
@@ -1347,6 +1352,13 @@ void qwen3_5vl_npu_sequence::_gen_rows_linear_sequence(npu_sequence* seq, bool i
     }
 
     _move_weights(seq, desc->Linear_DV, desc->D, _weight_desc.attn_gate);
+    for (int b = early; b < B; b++) {
+        seq->npu_dma_wait(IT5, MM2S, it_channel_0);
+        send_ab(b);
+    }
+    for (int b = early; b < B; b++) {
+        gdn_state(b);
+    }
     _move_weights(seq, desc->D, desc->Linear_DV, _weight_desc.ssm_out);
     _move_weights(seq, 2 * desc->intermediate_size, desc->D, _weight_desc.ffn_up);
     _move_weights(seq, desc->D, desc->intermediate_size, _weight_desc.ffn_down);

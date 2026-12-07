@@ -54,7 +54,12 @@ class rms_residual_tile(AIE_CT_IP):
         self.stage_ty = np.ndarray[(4 * model_config.D,), self.dtype]
         self.stage_lo_ty = np.ndarray[(max(4, model_config.B) * model_config.D,), self.dtype]
         self.stage_lo = ctx.buffer(tile = self.located_tile, dtype = self.stage_lo_ty, name = f"rows_lo_{self.ct_row}_{self.ct_col}")
-        self.stage_hi = ctx.buffer(tile = self.located_tile, dtype = self.stage_ty, name = f"rows_hi_{self.ct_row}_{self.ct_col}")
+        if model_config.B > 5:
+            # 6+ sequences: lm_head rows B..7 go to y_out (idle in lm_head runs); no rows_hi, or the core runs out of memory
+            self.stage_ty = self.rows_ty
+            self.stage_hi = self.y_out
+        else:
+            self.stage_hi = ctx.buffer(tile = self.located_tile, dtype = self.stage_ty, name = f"rows_hi_{self.ct_row}_{self.ct_col}")
         self.core_func = ctx.func("rms_residual", [self.y_pkt_ty, self.x_ty, self.x_ty, self.w_ty, self.rows_ty, self.rows_ty, self.rtp_ty, self.stage_lo_ty, self.stage_ty])
 
         # create mlir code

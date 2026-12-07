@@ -48,7 +48,7 @@ static_assert(BATCH_ROWS_MAX >= 1 && BATCH_ROWS_MAX <= 8, "the rms core's row st
 #ifndef BATCH_B
 #define BATCH_B 1
 #endif
-static_assert(BATCH_B >= 1 && BATCH_B <= 5, "the GLU core holds BATCH_B hidden vectors (7 KB each)");
+static_assert(BATCH_B >= 1 && BATCH_B <= 8, "the GLU core holds BATCH_B hidden vectors (7 KB each), the attention shim tile 2 BDs per sequence");
 #if BATCH_B > 1 && !defined(STATELESS_X)
 #error "BATCH_B > 1 needs the _SL (STATELESS_X) design"
 #endif

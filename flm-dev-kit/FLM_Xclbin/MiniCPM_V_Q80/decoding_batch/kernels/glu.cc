@@ -51,7 +51,33 @@ void glu(
 
     bf16* y_it = y;
 
-#if BATCH_B > 1
+#if BATCH_B > 5
+    // b2 with 6+ sequences: the input comes one sequence's round (GLU_SLICE / 2 values) per buffer, so the core keeps
+    // B hidden rows and only two small buffers; the up round is copied into y, the gate round then makes y in place
+    static_assert(GLU_SLICE / 2 == QXNX_ROW_BLOCK_SIZE * MVM_CORES, "a GLU slice must be one up round and one gate round");
+    constexpr int half = GLU_SLICE / 2;
+    for (int i = 0; i < chunks; i++) {
+        for (int b = 0; b < BATCH_B; b++) {
+            is_x_ping = !is_x_ping;
+            const bf16* up = is_x_ping ? x_ping : x_pong;
+            bf16* hid = y + b * INTERMEDIATE_SIZE + i * half;
+            _lock_acquire(x_cons_lock);
+            for (int k = 0; k < half; k += 32) {
+                aie::store_v(hid + k, aie::load_v<32>(up + k));
+            }
+            _lock_release(x_prod_lock);
+        }
+        for (int b = 0; b < BATCH_B; b++) {
+            is_x_ping = !is_x_ping;
+            const bf16* gate = is_x_ping ? x_ping : x_pong;
+            bf16* hid = y + b * INTERMEDIATE_SIZE + i * half;
+            _lock_acquire(x_cons_lock);
+            glu_halves<GLU_SLICE>(hid, hid, gate);
+            _lock_release(x_prod_lock);
+        }
+    }
+    (void)y_it;
+#elif BATCH_B > 1
     // b2: a slice is [up round: sequence 0..B-1][gate round: sequence 0..B-1], GLU_SLICE / 2 values each
     static_assert(GLU_SLICE / 2 == QXNX_ROW_BLOCK_SIZE * MVM_CORES, "a GLU slice must be one up round and one gate round");
     constexpr int half = GLU_SLICE / 2;

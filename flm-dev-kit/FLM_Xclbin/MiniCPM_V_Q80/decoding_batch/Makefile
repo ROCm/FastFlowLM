@@ -15,8 +15,8 @@ HOME_DIR := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
 # DDR and returns it to DDR, so the xclbin stays correct when another process's command makes the firmware
 # reload the design between two runs, and no core counts the layers of a period. The host sequence must then send x with, and receive x from,
 # every run, and write the gate core's mode RTP.
-# MODEL_TYPE=<type>_B<n> (n = 2..5): the b2 design with BATCH_B = n (the engine's layer_rows<n>.xclbin)
-ifneq ($(filter %_B2 %_B3 %_B4 %_B5,$(MODEL_TYPE)),)
+# MODEL_TYPE=<type>_B<n> (n = 2..8): the b2 design with BATCH_B = n (the engine's layer_rows<n>.xclbin)
+ifneq ($(filter %_B2 %_B3 %_B4 %_B5 %_B6 %_B7 %_B8,$(MODEL_TYPE)),)
 BATCH_B := $(subst B,,$(lastword $(subst _, ,$(MODEL_TYPE))))
 MODEL_CORE := $(patsubst %_B$(BATCH_B),%,$(MODEL_TYPE))
 else

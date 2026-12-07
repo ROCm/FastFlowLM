@@ -257,6 +257,12 @@ extern "C" {
 #ifdef STATELESS_X
 #define FORCE_SYNC_X
 #endif
+// lm_head rows staged in stage_lo; the rest go to stage_hi (with 6+ sequences stage_hi is y_out, see iron/rms_residual.py)
+#if BATCH_B > 5
+#define LM_STAGE_LO_ROWS BATCH_B
+#else
+#define LM_STAGE_LO_ROWS 4
+#endif
 void rms_residual(
     bf16 *restrict y,
     bf16 *restrict x_ping,
@@ -300,7 +306,7 @@ void rms_residual(
     if (mode == RMS_MODE_LM_HEAD && (lm_rows > 1 || lm_raw)) {
         bf16* rows_at[8];
         for (int r = 0; r < 8; r++) {
-            rows_at[r] = r < 4 ? stage_lo + r * MODEL_DIM : stage_hi + (r - 4) * MODEL_DIM;
+            rows_at[r] = r < LM_STAGE_LO_ROWS ? stage_lo + r * MODEL_DIM : stage_hi + (r - LM_STAGE_LO_ROWS) * MODEL_DIM;
         }
         _lock_acquire(w_cons_lock);
         for (int r = 0; r < lm_rows; r++) {

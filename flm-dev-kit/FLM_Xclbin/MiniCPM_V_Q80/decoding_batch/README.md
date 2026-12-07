@@ -65,7 +65,7 @@ sequences. With 1 row every core runs the same code as `decoding`.
 
 ### b2: every layer run for B sequences (`BATCH_B`, `MODEL_TYPE=QWEN3_5_08B_Q80_SL_B<n>`)
 
-`make bitstream MODEL_TYPE=QWEN3_5_08B_Q80_SL BATCH_B=n` (or `MODEL_TYPE=QWEN3_5_08B_Q80_SL_B<n>`, n = 2..5) builds the layer modes
+`make bitstream MODEL_TYPE=QWEN3_5_08B_Q80_SL BATCH_B=n` (or `MODEL_TYPE=QWEN3_5_08B_Q80_SL_B<n>`, n = 2..8) builds the layer modes
 for n sequences per run (the engine's `layer_rows<n>.xclbin`); `BATCH_B=1` (default) is the one-row design above. n is fixed by the
 design: the mem tile BD chains count the data per sequence.
 
@@ -81,6 +81,10 @@ design: the mem tile BD chains count the data per sequence.
 - A core-tile S2MM BD with an inner size of 256 words or more is not applied (the D0 wrap field is too narrow, and nothing
   reports it). The rope core takes the qkv stream as it lands and picks each sequence's blocks in the kernel (`row_at`).
 - Do not use `--raw-check` on an n > 1 build: it runs a one-row layer before the lm_head.
+- n = 6..8 (data memory, 64 KB per core): the GLU core takes its input one sequence's 512-value round per buffer (up round copied
+  into the hidden row, gate round applied in place); the rms core stages lm_head rows n..7 in `y_out` (no `rows_hi`); at n = 8 the
+  rope core's stack is 1 KB (its frames are < 1 KB). Shim BD ids of the linear layer are reused in turn once their task was
+  waited on (at most 4 tasks per channel are queued); the attention tile uses 2 BDs per sequence (16 at n = 8).
 
 ```bash
 make bitstream MODEL_TYPE=QWEN3_5_08B_Q80_SL BATCH_B=4 && make host

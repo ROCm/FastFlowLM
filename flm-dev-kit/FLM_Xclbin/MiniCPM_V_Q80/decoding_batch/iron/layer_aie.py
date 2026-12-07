@@ -55,7 +55,8 @@ def flow_arch(model_type: str = "QWEN3_5_4B"):
             
             # Instantiate IPs with single CT/MT
             rms_core = rms_residual_tile(CT[0][2], ctx, model_config, stack_size = 1024 * 4, link_with = model_config.rms_residual_link_with)
-            rope_core = RoPE(CT[1][2], ctx, model_config, stack_size = 1024 * 4, link_with = model_config.rope_link_with) # phi4 is special
+            # 8 sequences: the rope buffers need all but 1 KB of the core (its call frames are < 1 KB)
+            rope_core = RoPE(CT[1][2], ctx, model_config, stack_size = 1024 * (1 if model_config.B > 7 else 4), link_with = model_config.rope_link_with) # phi4 is special
             ab_core = AB_tile(CT[1][5], ctx, model_config, stack_size = 1024 * 4, link_with = "ab_proj.o") # phi4 is special
             conv_core = Conv(CT[0][5], ctx, ab_core.y_buffer, model_config, stack_size = 1024 * 8, link_with = "conv.o") # phi4 is special
             delta_net_norm_core = DeltaNet_Norm(CT[3][2], ctx, model_config, stack_size = 1024 * 4, link_with = "delta_net_norm.o") # phi4 is special

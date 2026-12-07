@@ -33,7 +33,8 @@ class glu_tile(AIE_CT_IP):
         # b2: a slice holds two rounds (up, gate) of every sequence; one hidden row per sequence, sent chunk-interleaved
         self.B = model_config.B
         self.x_slice = model_config.x_slice_size
-        self.up_gate_ty = np.ndarray[(self.B * self.glu_slice,), self.dtype]
+        # 6+ sequences: one buffer = one sequence's up or gate round (glu_slice / 2), see kernels/glu.cc
+        self.up_gate_ty = np.ndarray[(self.glu_slice // 2 if self.B > 5 else self.B * self.glu_slice,), self.dtype]
         self.hid_ty = np.ndarray[(self.B * self.intermediate_size,), self.dtype]
         self.D = model_config.D
 
