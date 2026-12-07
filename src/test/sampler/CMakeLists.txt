@@ -3,8 +3,7 @@
 # so this builds and runs on Linux CI as well as on Windows.
 #   cmake -S src/test/sampler -B build-sampler && cmake --build build-sampler && ctest --test-dir build-sampler
 #
-# The sampler has two code paths for the greedy scan: scalar, and AVX2 (-DUSEAVX2=1, which the NPU test builds use
-# and the release build does not). Both are built and both must pass.
+# Build and test both the scalar and compiler-targeted AVX2 greedy scans.
 cmake_minimum_required(VERSION 3.22)
 project(sampler_tests LANGUAGES CXX)
 
@@ -16,6 +15,7 @@ set(FLM_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/../..")
 # Keep in step with the table in main() of test_sampler.cpp; each case runs in its own process.
 set(SAMPLER_TEST_CASES
     TestGreedyTieTakesTheSmallestId
+    TestMaskedGreedyTieAfterPenalties
     TestTopKOfZeroOrBelowIsOffAndLeavesNoStaleCandidates
     TestSamplerBuiltWithAnOutOfRangeTopKDoesNotCrash
     TestTinyTemperatureIsGreedy

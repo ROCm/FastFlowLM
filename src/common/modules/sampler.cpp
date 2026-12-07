@@ -16,6 +16,73 @@
 #include <cstring>    // for std::memcpy
 #include <limits>
 
+namespace {
+
+#if defined(__AVX2__)
+__m256 load_logits(const bf16* row) {
+    return bf16o_fp32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(row)));
+}
+
+__m256 load_logits(const float* row) {
+    return _mm256_loadu_ps(row);
+}
+#endif
+
+void copy_logits(const bf16* row, float* out, int count) {
+    int i = 0;
+#if defined(__AVX2__)
+    for (; i <= count - 8; i += 8) {
+        _mm256_storeu_ps(out + i, load_logits(row + i));
+    }
+#endif
+    for (; i < count; ++i) {
+        out[i] = row[i];
+    }
+}
+
+template<typename Logit>
+logits_t greedy_peak(const Logit* row, int count) {
+    float best = -std::numeric_limits<float>::infinity();
+    int best_id = 0;
+    int i = 0;
+#if defined(__AVX2__)
+    constexpr int width = 8;
+    __m256 lane_best = _mm256_set1_ps(best);
+    __m256i lane_id = _mm256_setzero_si256();
+    __m256i indices = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    const __m256i step = _mm256_set1_epi32(width);
+    for (; i <= count - width; i += width) {
+        const __m256 values = load_logits(row + i);
+        const __m256 greater = _mm256_cmp_ps(values, lane_best, _CMP_GT_OQ);
+        // MAXPS keeps its second operand when values tie or the first operand is NaN.
+        lane_best = _mm256_max_ps(values, lane_best);
+        lane_id = _mm256_blendv_epi8(lane_id, indices, _mm256_castps_si256(greater));
+        indices = _mm256_add_epi32(indices, step);
+    }
+    alignas(32) float maxima[width];
+    alignas(32) int ids[width];
+    _mm256_store_ps(maxima, lane_best);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(ids), lane_id);
+    // Lanes are interleaved. Reduce ties by token ID before walking the scalar tail.
+    for (int lane = 0; lane < width; ++lane) {
+        if (maxima[lane] > best || (maxima[lane] == best && ids[lane] < best_id)) {
+            best = maxima[lane];
+            best_id = ids[lane];
+        }
+    }
+#endif
+    for (; i < count; ++i) {
+        const float value = row[i];
+        if (value > best) {
+            best = value;
+            best_id = i;
+        }
+    }
+    return {best, best_id, 1.0f};
+}
+
+}  // namespace
+
 /// \brief Constructor
 /// \param in_features the input features
 /// \param config the configuration
@@ -461,86 +528,16 @@ int Sampler::sample_greedy(buffer<bf16>& x, const std::vector<uint32_t>* allowed
         !this->penalties_paused && (this->repeat_last_n != 0) &&
         (this->rep_penalty != 1.0f || this->freq_penalty != 0.0f || this->pre_penalty != 0.0f);
 
-    float best = -std::numeric_limits<float>::infinity();
-    int best_id = 0;
-
     if (penalties_active || allowed != nullptr || logprobs != nullptr) {
-        // penalties reorder the logits, so they have to land before the argmax.
-        // that needs the fp32 copy, but nothing past it does. A mask needs the
-        // copy too: x is the engine's buffer and is never written. So do
-        // logprobs, which read the whole vocabulary a second time.
-        #if USEAVX2
-        const int simd_width = 8;
-        int i = 0;
-        for (; i <= in_features - simd_width; i += simd_width) {
-            __m128i bf16_vals_x = _mm_loadu_si128((__m128i*)&x[i]);
-            __m256 fp32_vals_x = bf16o_fp32(bf16_vals_x);
-            _mm256_storeu_ps(&this->logits[i], fp32_vals_x);
-        }
-        for (; i < in_features; i++) {
-            this->logits[i] = x[i];
-        }
-        #else
-        for (int i = 0; i < in_features; i++) {
-            this->logits[i] = x[i];
-        }
-        #endif
+        copy_logits(x.data(), this->logits.data(), in_features);
         return sample_greedy_loaded(allowed, logprobs);
     }
-    else {
-        // Nothing rewrites the logits, so scan them where they lie: no
-        // vocab-sized fp32 buffer is written at all. The logits come back in
-        // device-mapped memory where element-at-a-time reads are punishing, so
-        // the scan pulls 8 at a time and keeps the running argmax in lanes.
-        #if USEAVX2
-        const int simd_width = 8;
-        int i = 0;
-        __m256 vmax = _mm256_set1_ps(-std::numeric_limits<float>::infinity());
-        __m256i vidx = _mm256_set1_epi32(0);
-        __m256i vcur = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
-        const __m256i vstep = _mm256_set1_epi32(simd_width);
-        for (; i <= in_features - simd_width; i += simd_width) {
-            __m256 v = bf16o_fp32(_mm_loadu_si128((__m128i*)&x[i]));
-            __m256 gt = _mm256_cmp_ps(v, vmax, _CMP_GT_OQ);
-            vmax = _mm256_blendv_ps(vmax, v, gt);
-            vidx = _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(vidx),
-                                                        _mm256_castsi256_ps(vcur), gt));
-            vcur = _mm256_add_epi32(vcur, vstep);
-        }
-        alignas(32) float lane_max[simd_width];
-        alignas(32) int lane_idx[simd_width];
-        _mm256_store_ps(lane_max, vmax);
-        _mm256_store_si256((__m256i*)lane_idx, vidx);
-        for (int j = 0; j < simd_width; j++) {
-            // Lane j holds ids j, j+8, ...: a tie between lanes goes to the lower id. The tail loop below only
-            // sees higher ids, so its strict > keeps the lowest id.
-            if (lane_max[j] > best || (lane_max[j] == best && lane_idx[j] < best_id)) {
-                best = lane_max[j];
-                best_id = lane_idx[j];
-            }
-        }
-        for (; i < in_features; i++) {
-            float v = x[i];
-            if (v > best) {
-                best = v;
-                best_id = i;
-            }
-        }
-        #else
-        for (int i = 0; i < in_features; i++) {
-            float v = x[i];
-            if (v > best) {
-                best = v;
-                best_id = i;
-            }
-        }
-        #endif
-    }
 
-    // callers that inspect the surviving candidates still get a consistent view
-    this->top_k_logits.assign(1, logits_t{ best, best_id, 1.0f });
-    ring_buffer_update_sparse(best_id);
-    return best_id;
+    // A plain greedy draw can read the backend's BF16 buffer directly.
+    const auto peak = greedy_peak(x.data(), in_features);
+    this->top_k_logits.assign(1, peak);
+    ring_buffer_update_sparse(peak.token_id);
+    return peak.token_id;
 }
 
 int Sampler::argmax(const float* x, int n, const std::vector<uint32_t>* allowed) {
@@ -570,17 +567,10 @@ int Sampler::sample_greedy_loaded(const std::vector<uint32_t>* allowed, sample_l
     }
     sampler_penalty_apply_sparse();
     sampler_allowed_apply(allowed);
-    float best = -std::numeric_limits<float>::infinity();
-    int best_id = 0;
-    for (int i = 0; i < in_features; i++) {
-        if (this->logits[i] > best) {
-            best = this->logits[i];
-            best_id = i;
-        }
-    }
-    this->top_k_logits.assign(1, logits_t{ best, best_id, 1.0f });
-    ring_buffer_update_sparse(best_id);
-    return best_id;
+    const auto peak = greedy_peak(this->logits.data(), in_features);
+    this->top_k_logits.assign(1, peak);
+    ring_buffer_update_sparse(peak.token_id);
+    return peak.token_id;
 }
 
 void Sampler::sampler_allowed_apply(const std::vector<uint32_t>* allowed) {
@@ -654,25 +644,7 @@ int Sampler::sample(buffer<bf16>& x, const std::vector<uint32_t>* allowed, sampl
         return sample_greedy(x, allowed, logprobs);
     }
 
-    // COPY FROM `x` → `this->logits[]`
-    #if USEAVX2
-    const int simd_width = 8;
-    int i = 0;
-    for (; i <= in_features - simd_width; i += simd_width) {
-        __m128i bf16_vals_x = _mm_loadu_si128(
-            (__m128i*)&x[i]
-        );
-        __m256 fp32_vals_x = bf16o_fp32(bf16_vals_x);
-        _mm256_storeu_ps(&this->logits[i], fp32_vals_x);
-    }
-    for (; i < in_features; i++) {
-        this->logits[i] = x[i];
-    }
-    #else
-    for (int i = 0; i < in_features; i++) {
-        this->logits[i] = x[i];
-    }
-    #endif
+    copy_logits(x.data(), this->logits.data(), in_features);
     return sample_loaded(allowed, logprobs);
 }
 
