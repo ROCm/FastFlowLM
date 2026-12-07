@@ -13,6 +13,8 @@
 ///       --max-len N  cache length (default 4096)
 ///       --npu X      run the decode products (passes of one token) on the NPU with decode.xclbin X (XRT builds);
 ///                    Q4M_NPU_PROF=1 prints the per-product profile after every prompt
+///       --verify8 N  after each prompt's prefill, time N rounds of one 8-token pass (forward + lm_head of 8 rows + the
+///                    rollback to the prompt) beside 8 single-token decode passes (DFlash 2 verify cost)
 ///       --prefill X  with --npu: run the products of passes of more than one token on the NPU with the prefill
 ///                    overlay X (FLM_Xclbin/Qwen4/prefill_overlay)
 #include <algorithm>
@@ -99,11 +101,52 @@ size_t write_logits(model& m, const std::string& key, const std::vector<int>& id
     return ids.size();
 }
 
+/// \brief the cost of verifying 8 tokens: prefill the prompt, then N rounds of forward(8) + lm_head(8) + rollback
+void time_verify8(model& m, const std::string& key, const std::vector<int>& ids, int rounds, int chunk) {
+    using clk = std::chrono::steady_clock;
+    const auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    m.reset();
+    m.run(ids.data(), (int)ids.size(), nullptr);
+    snapshot snap;
+    const auto ts = clk::now();
+    m.save(snap, m.position());
+    const double save_ms = ms(ts, clk::now());
+    std::vector<float> head(8 * (size_t)D), logits(8 * (size_t)VOCAB), one(VOCAB);
+    std::vector<int> blk(8);
+    for (int i = 0; i < 8; ++i) blk[i] = ids[ids.size() - 1 - i];
+    double fwd = 0, lmh = 0, rb = 0, dec = 0;
+    for (int r = 0; r < rounds + 1; ++r) {
+        const auto t0 = clk::now();
+        m.forward(blk.data(), 8, head.data());
+        const auto t1 = clk::now();
+        m.lm_head(head.data(), 8, logits.data());
+        const auto t2 = clk::now();
+        m.load(snap);
+        const auto t3 = clk::now();
+        if (r == 0) continue;   // warm-up
+        fwd += ms(t0, t1); lmh += ms(t1, t2); rb += ms(t2, t3);
+    }
+    m.set_chunk(1);
+    for (int r = 0; r < rounds + 1; ++r) {
+        const auto t0 = clk::now();
+        for (int i = 0; i < 8; ++i) m.run(blk.data() + i, 1, one.data());
+        const auto t1 = clk::now();
+        m.load(snap);
+        if (r > 0) dec += ms(t0, t1);
+    }
+    m.set_chunk(chunk);
+    std::printf("%s verify8 after %zu tokens, %d rounds: forward(8) %.1f ms, lm_head(8) %.1f ms, rollback %.1f ms (save %.1f ms) => cycle %.1f ms;"
+                " 8 decode passes %.1f ms (%.1f ms/token)\n",
+                key.c_str(), ids.size(), rounds, fwd / rounds, lmh / rounds, rb / rounds, save_ms, (fwd + lmh + rb) / rounds, dec / rounds,
+                dec / rounds / 8);
+    std::fflush(stdout);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     bool logits = false;
-    int chunk = 512, max_len = 4096, decode = 0;
+    int chunk = 512, max_len = 4096, decode = 0, verify8 = 0;
     std::string npu, prefill;
     std::vector<std::string> args;
     for (int i = 1; i < argc; ++i) {
@@ -113,6 +156,7 @@ int main(int argc, char** argv) {
         else if (a == "--prefill" && i + 1 < argc) prefill = argv[++i];
         else if (a == "--chunk" && i + 1 < argc) chunk = std::stoi(argv[++i]);
         else if (a == "--max-len" && i + 1 < argc) max_len = std::stoi(argv[++i]);
+        else if (a == "--verify8" && i + 1 < argc) verify8 = std::stoi(argv[++i]);
         else if (a == "--decode" && i + 1 < argc) decode = std::stoi(argv[++i]);
         else args.push_back(a);
     }
@@ -172,6 +216,11 @@ int main(int argc, char** argv) {
         const auto t1 = std::chrono::steady_clock::now();
         for (const auto& key : keys) {
             const std::vector<int> ids = prompts[key]["ids"].get<std::vector<int>>();
+            if (verify8 > 0) {
+                time_verify8(m, key, ids, verify8, chunk);
+                if (np && prof) np->print_profile(verify8 + 1);
+                continue;
+            }
             const auto tk = std::chrono::steady_clock::now();
             positions += logits ? write_logits(m, key, ids, out, decode, chunk) : write_rows(m, key, ids, out);
             if (logits)
