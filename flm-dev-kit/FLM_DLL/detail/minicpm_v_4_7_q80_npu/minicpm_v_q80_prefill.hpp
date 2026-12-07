@@ -22,6 +22,7 @@
 #include "image/npu/vision_bo.hpp"
 #include "minicpm_v_q80_mm_bfp16.hpp"
 #include "minicpm_v_q80_profile.hpp"
+#include "minicpm_v_q80_reconfig.hpp"
 
 // ---------------------------------------------------------------------------
 // Prefill profiling.
@@ -668,6 +669,52 @@ struct minicpm_v_q80_linear_block_prefill_context{
     }
 };
 
+#if MINICPM_V_ATTN_ON_NPU && MINICPM_V_MM_ON_NPU && MINICPM_V_ATTN_BFP16 && FLM_MINICPM_RECONFIG_SUPPORTED
+#define MINICPM_V_Q80_PREFILL_SC 1
+/// FLM_MINICPM_V_PREFILL_V2 >= 5 (Linux XRT only): the full-attention layers' attention runs in mm_bfp16.xclbin's hw_context between two
+/// in-stream reconfigurations (mm -> attn -> mm, one submission), instead of switching hw_contexts twice per layer. Same mechanism and
+/// gates as the vision tower's (minicpm_v_q80_reconfig.hpp), each with the two-context path as the fallback:
+///   built      the NPU runs without preemption and both CDOs parse
+///   validated  a known-answer test at load (attention through the round trip = attention in its own context, bit for bit; the mm
+///              projections after each round trip = before), on an NPU this process has to itself
+///   usable()   per call: validated, not disabled by an earlier failure (one kill switch with the vision path), the NPU is ours alone
+struct minicpm_v_q80_attn_reconfig {
+    using chain_t = minicpm_q80_reconfig::Chain<npu_app, xrt::run>;
+    chain_t to_attn, to_mm;
+    bool built = false;
+    bool validated = false;
+    std::atomic<long> trips{0};
+    std::atomic<long> skipped{0};
+    static bool requested() { return minicpm_v_q80_cpu::pf_v2() >= 5 && minicpm_q80_reconfig::single_context(); }
+    ~minicpm_v_q80_attn_reconfig() {
+        if (built) header_print_r("INFO", "minicpm_v: prefill single-context attention: " << trips.load() << " layers by round trip, " << skipped.load() << " skipped (NPU shared)");
+    }
+    void init(npu_xclbin_manager* npu, npu_app_manager* gemm_mgr, const std::string& mm_xclbin, const std::string& attn_xclbin) {
+        if (!requested()) return;
+        if (npu->is_preemption_enabled()) {
+            header_print_r("WARNING", "minicpm_v: prefill single-context reconfiguration needs the NPU without preemption, using two contexts");
+            return;
+        }
+        try {
+            auto mk = [&] { return gemm_mgr->create_app(); };
+            to_attn.build(attn_xclbin, mm_xclbin, mk);
+            to_mm.build(mm_xclbin, attn_xclbin, mk);
+            built = true;
+        } catch (const std::exception& e) {
+            header_print_r("WARNING", "minicpm_v: prefill single-context reconfiguration unavailable (" << e.what() << "), using two contexts");
+        }
+    }
+    bool usable() {
+        if (!built || !validated || minicpm_q80_reconfig::disabled()) return false;
+        if (minicpm_q80_reconfig::npu_exclusive()) return true;
+        skipped++;
+        return false;
+    }
+};
+#else
+#define MINICPM_V_Q80_PREFILL_SC 0
+#endif
+
 struct minicpm_v_q80_attn_block_prefill_context{
     minicpm_v_q80_desc* desc;
     minicpm_v_4_7_q80_npu_sequence* seq_gen;
@@ -754,6 +801,19 @@ struct minicpm_v_q80_attn_block_prefill_context{
 #endif
 #if MINICPM_V_ATTN_ON_NPU
     npu_app mha;
+#endif
+#if MINICPM_V_Q80_PREFILL_SC
+    /// the same attention sequence in mm_bfp16.xclbin's hw_context, run between the two reconfigurations of `reconf`
+    minicpm_v_q80_attn_reconfig* reconf = nullptr;
+    npu_app_manager* gemm_mgr = nullptr;
+    npu_app mha_sc;
+    bool mha_sc_valid = false;
+    int sc_L_begin = -1, sc_L_padded = -1, sc_kv_rows = -1;
+    void set_reconfig(minicpm_v_q80_attn_reconfig* r, npu_app_manager* gm) {
+        reconf = r;
+        gemm_mgr = gm;
+        if (reconf != nullptr && reconf->built && gemm_mgr != nullptr) { mha_sc = gemm_mgr->create_app(); mha_sc_valid = true; }
+    }
 #endif
 #if MINICPM_V_ATTN_BFP16
     /// \brief true when `mha` runs attn_bfp16.xclbin (q and the KV cache go to the array as bfp16 tiles)
@@ -1087,13 +1147,173 @@ struct minicpm_v_q80_attn_block_prefill_context{
     }
 #endif
 
+#if MINICPM_V_Q80_PREFILL_SC
+    /// one submission: reconfigure the array to attn, attention, reconfigure back to mm. Returns false when it failed: the path is then off
+    /// for the process and the caller runs this layer's attention in attn_bfp16c.xclbin's own hw_context, which is also the recovery (the
+    /// firmware loads the attention PDI, so the next mm run reloads the mm PDI instead of trusting a half-reconfigured array).
+    template <class MakeRun>
+    bool _submit_single_ctx(MakeRun&& make_attn_run) {
+        try {
+            xrt::runlist rl = gemm_mgr->create_runlist();
+            reconf->to_attn.add_to(rl);
+            xrt::run attn_run = make_attn_run();
+            rl.add(attn_run);
+            reconf->to_mm.add_to(rl);
+            rl.execute();
+            if (rl.wait(std::chrono::milliseconds(30000)) == std::cv_status::timeout) throw std::runtime_error("round trip did not complete in 30 s");
+            reconf->to_attn.release();
+            reconf->to_mm.release();
+            if (reconf->trips.fetch_add(1) == 0) header_print_r("INFO", "minicpm_v: prefill attention runs through single-context reconfiguration (first round trip done)");
+            return true;
+        } catch (const std::exception& e) {
+            reconf->to_attn.release();
+            reconf->to_mm.release();
+            minicpm_q80_reconfig::disable(std::string("prefill attention round trip failed: ") + e.what());
+            return false;
+        }
+    }
+
+    bool _attend_single_ctx_bfp16(int layer_idx) {
+        if (sc_L_begin != L_begin_old || sc_L_padded != L_padded_old || sc_kv_rows != kv_bfp16_rows) {
+            seq_gen->gen_mha_engine_seq_bfp16(mha_sc.seq(), L_begin_old, L_padded_old, kv_bfp16_rows);
+            sc_L_begin = L_begin_old;
+            sc_L_padded = L_padded_old;
+            sc_kv_rows = kv_bfp16_rows;
+        }
+        return _submit_single_ctx([&] { return mha_sc.create_run(common_bufs->after_mix, qb, kv_bfp16[layer_idx].tiles); });
+    }
+
+    void _forget_test_state() {
+        kv_cache_changed(0);
+        mha_seq_L_begin = mha_seq_L_padded = mha_kv_rows_old = -1;
+        mha_seq_begin = mha_seq_padded = -1;
+        sc_L_begin = sc_L_padded = sc_kv_rows = -1;
+    }
+
+    /// Known-answer test at load, on an NPU this process has to itself. 512 deterministic rows:
+    ///   references: attention in attn_bfp16c.xclbin's own context; the kv (K = D) and o (K = DQ) projections of an attention layer
+    ///   then 5 round trips (one pair back to back), each step followed by both projections again, and a last attention in its own context
+    /// Every output must equal its reference bit for bit. Any exception, timeout or mismatch disables the path for the process. The K/V
+    /// cache rows the test wrote (the first 512) are reported in `kv_rows`, so the caller's clear_context() zeroes them again.
+    bool single_ctx_self_test(buffer<u8>& mm_w, buffer<bf16>& cache, int& kv_rows) {
+        if (reconf == nullptr || !reconf->built || !mha_sc_valid || !mha_bfp16 || minicpm_q80_reconfig::disabled()) return false;
+        const std::string ver = minicpm_q80_reconfig::versions();
+        if (!minicpm_q80_reconfig::npu_exclusive()) {
+            minicpm_q80_reconfig::disable("prefill self-test: another process has hw contexts on the NPU (" + ver + ")");
+            return false;
+        }
+        using mmb = minicpm_v_q80_mm_bfp16;
+        constexpr int LT = 512;
+        const int D = desc->D, DQ = desc->DQ, DK = desc->DK, DV = desc->DV, DKV = DK + DV;
+        auto rnd = [](uint64_t& st) { st = st * 6364136223846793005ULL + 1442695040888963407ULL; return (float)((int)(st >> 40) & 0xFFFF) / 32768.0f - 1.0f; };
+        try {
+            uint64_t st = 0x9E3779B97F4A7C15ULL;
+            buffer<bf16> tx = buffer<bf16>((size_t)LT * D);
+            buffer<bf16> tg = buffer<bf16>((size_t)LT * DQ);
+            buffer<bf16> o_ref = minicpm_v_q80_cpu::scratch_alloc<bf16>(npu, (size_t)LT * DQ);
+            buffer<bf16> o_sc = minicpm_v_q80_cpu::scratch_alloc<bf16>(npu, (size_t)LT * DQ);
+            buffer<bf16> kv_t = minicpm_v_q80_cpu::scratch_alloc<bf16>(npu, (size_t)LT * DKV);
+            buffer<bf16> y_t = minicpm_v_q80_cpu::scratch_alloc<bf16>(npu, (size_t)LT * D);
+            for (size_t i = 0; i < tx.size(); i++) tx.data()[i] = (bf16)(0.5f * rnd(st));
+            for (size_t i = 0; i < tg.size(); i++) tg.data()[i] = (bf16)(0.5f * rnd(st));
+            reserve(LT, 0, LT);
+            for (size_t i = 0; i < (size_t)LT * DQ; i++) q.data()[i] = (bf16)rnd(st);
+            minicpm_v_q80_cpu::scratch_push(q);
+            for (int r = 0; r < LT; r++) {
+                bf16* kp = cache.data() + (size_t)r * DK;
+                bf16* vp = cache.data() + cache.size() / 2 + (size_t)r * DV;
+                for (int j = 0; j < DK; j++) kp[j] = (bf16)rnd(st);
+                for (int j = 0; j < DV; j++) vp[j] = (bf16)rnd(st);
+            }
+            mcv_q80_npu::sync_to_device_range(cache, 0, (size_t)LT * DK);
+            mcv_q80_npu::sync_to_device_range(cache, cache.size() / 2, (size_t)LT * DV);
+            kv_rows = std::max(kv_rows, LT);
+            convert_q(LT, LT);
+            update_kv_bfp16(0, cache, 0, LT, LT);
+            seq_gen->gen_mha_engine_seq_bfp16(mha.seq(), 0, LT, kv_bfp16_rows);
+            seq_gen->gen_mha_engine_seq_bfp16(mha_sc.seq(), 0, LT, kv_bfp16_rows);
+
+            auto grab = [&](buffer<bf16>& b, int rows, int ld) {
+                minicpm_v_q80_cpu::scratch_pull_rows(b, 0, rows, ld);
+                return std::vector<bf16>(b.data(), b.data() + (size_t)rows * ld);
+            };
+            auto same = [](const std::vector<bf16>& a, const std::vector<bf16>& b) { return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(bf16)) == 0; };
+            auto poison = [](buffer<bf16>& b) { std::memset((void*)b.data(), 0xFF, b.size() * sizeof(bf16)); minicpm_v_q80_cpu::scratch_push(b); };
+            auto run_kv = [&] {
+                poison(kv_t);
+                mm->pack_x(mmb::X_IN, tx.data(), D, 0, LT, D);
+                mm->run(mmb::ATT_KV, mm_w, kv_t, 0, DKV, 0, LT, "self-test kv");
+                return grab(kv_t, LT, DKV);
+            };
+            auto run_o = [&] {
+                poison(y_t);
+                mm->pack_x(mmb::X_MIX, tg.data(), DQ, 0, LT, DQ);
+                mm->run(mmb::ATT_O, mm_w, y_t, 0, D, 0, LT, "self-test o");
+                return grab(y_t, LT, D);
+            };
+            auto attn_own = [&] { poison(o_ref); mha(o_ref, qb, kv_bfp16[0].tiles); return grab(o_ref, LT, DQ); };
+
+            const std::vector<bf16> want_kv = run_kv();
+            const std::vector<bf16> want_y = run_o();
+            const std::vector<bf16> want_o = attn_own();
+
+            auto round_trip = [&] {
+                poison(o_sc);
+                xrt::runlist rl = gemm_mgr->create_runlist();
+                reconf->to_attn.add_to(rl);
+                xrt::run r = mha_sc.create_run(o_sc, qb, kv_bfp16[0].tiles);
+                rl.add(r);
+                reconf->to_mm.add_to(rl);
+                rl.execute();
+                if (rl.wait(std::chrono::milliseconds(30000)) == std::cv_status::timeout) throw std::runtime_error("self-test round trip did not complete in 30 s");
+                reconf->to_attn.release();
+                reconf->to_mm.release();
+                return grab(o_sc, LT, DQ);
+            };
+            const int trips[4] = {1, 2, 1, 1};
+            const auto t0 = std::chrono::steady_clock::now();
+            int n_trips = 0;
+            for (int it = 0; it < 4; it++) {
+                for (int j = 0; j < trips[it]; j++) {
+                    n_trips++;
+                    if (!same(round_trip(), want_o)) throw std::runtime_error("attention after round trip " + std::to_string(n_trips) + " differs from the two-context result");
+                }
+                if (!same(run_kv(), want_kv)) throw std::runtime_error("kv projection after round trip " + std::to_string(n_trips) + " differs (array state not restored)");
+                if (!same(run_o(), want_y)) throw std::runtime_error("o projection after round trip " + std::to_string(n_trips) + " differs (array state not restored)");
+            }
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (!same(attn_own(), want_o)) throw std::runtime_error("attention in its own context after the round trips differs from the reference");
+            _forget_test_state();
+            reconf->validated = true;
+            header_print_r("INFO", "minicpm_v: prefill single-context reconfiguration self-test passed (" << n_trips << " round trips + mm checks in " << ms << " ms; " << ver << ")");
+            return true;
+        } catch (const std::exception& e) {
+            minicpm_q80_reconfig::disable(std::string("prefill self-test failed: ") + e.what() + " (" + ver + ")");
+            try {
+                if (!kv_bfp16.empty() && kv_bfp16[0].rows > 0 && qb_rows == LT) {
+                    buffer<bf16> to = minicpm_v_q80_cpu::scratch_alloc<bf16>(npu, (size_t)LT * DQ);
+                    seq_gen->gen_mha_engine_seq_bfp16(mha.seq(), 0, LT, kv_bfp16_rows);
+                    mha(to, qb, kv_bfp16[0].tiles);
+                }
+            } catch (const std::exception& e2) {
+                header_print_r("WARNING", "minicpm_v: recovery dispatch after the failed prefill self-test failed too: " << e2.what());
+            }
+            _forget_test_state();
+            return false;
+        }
+    }
+#endif
+
     /// @brief causal attention of q against cache rows [0, L_begin + L) into common after_mix
     bool _attend_npu(int L, buffer<bf16>& cache, int layer_idx = 0) {
 #if MINICPM_V_ATTN_ON_NPU
 #if MINICPM_V_ATTN_BFP16
         if (mha_bfp16) {
             PREFILL_PROF_INIT();
-            mha(common_bufs->after_mix, qb, kv_bfp16[layer_idx].tiles);
+#if MINICPM_V_Q80_PREFILL_SC
+            if (!(mha_sc_valid && reconf->usable() && _attend_single_ctx_bfp16(layer_idx)))
+#endif
+                mha(common_bufs->after_mix, qb, kv_bfp16[layer_idx].tiles);
             PREFILL_PROF_TICK("att:mha_run");
             minicpm_v_q80_cpu::scratch_pull_rows(common_bufs->after_mix, 0, L, desc->DQ);
             PREFILL_PROF_TICK("att:pull_mha");
@@ -1457,6 +1677,10 @@ struct minicpm_v_q80_prefill_context{
     bool attn_chunked = false; //!< ... the latter (chunk-major V^T tiles)
     npu_app_manager * conv1d_app_manager = nullptr;
     npu_app_manager * gate_delta_net_manager = nullptr;
+    std::string mm_xclbin_path;   //!< mm_bfp16.xclbin
+#if MINICPM_V_Q80_PREFILL_SC
+    std::unique_ptr<minicpm_v_q80_attn_reconfig> attn_reconfig;   //!< FLM_MINICPM_V_PREFILL_V2 >= 5
+#endif
 #ifdef ENABLE_DEBUG
     //!< the cpu/npu cross reference. Constructed in every debug build; whether it scores
     //!< anything is FLM_XREF_LAYERS / DEBUG_LEVEL. See minicpm_v_q80_prefill_xref.hpp.
@@ -1482,7 +1706,8 @@ struct minicpm_v_q80_prefill_context{
     ) : desc(model_desc), seq_gen(seq_gen), npu(npu) {
 #if MINICPM_V_MM_ON_NPU
         // FLM_Xclbin/MiniCPM_V_BF16/bfp16_mm: Y = X W^T on bfp16 operands; the weights are packed at load (minicpm_v_q80_mm_bfp16)
-        this->gemm_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "mm_bfp16.xclbin"));
+        this->mm_xclbin_path = utils::path_join(config.exec_path, "xclbins", config.model_name, "mm_bfp16.xclbin");
+        this->gemm_app_manager = npu->register_xclbin(this->mm_xclbin_path);
         this->mm.init(npu, this->gemm_app_manager, *desc);
 #endif
 #if MINICPM_V_CONV_ON_NPU
@@ -1531,6 +1756,13 @@ struct minicpm_v_q80_prefill_context{
             attn_bfp16,
             attn_chunked
         );
+#if MINICPM_V_Q80_PREFILL_SC
+        if (attn_bfp16 && minicpm_v_q80_attn_reconfig::requested()) {
+            this->attn_reconfig = std::make_unique<minicpm_v_q80_attn_reconfig>();
+            this->attn_reconfig->init(npu, gemm_app_manager, mm_xclbin_path, mha_xclbin_path);
+            this->attn_block->set_reconfig(this->attn_reconfig.get(), gemm_app_manager);
+        }
+#endif
 
         this->mlp = std::make_unique<minicpm_v_q80_mlp_prefill_context>(
             desc,
@@ -1551,6 +1783,14 @@ struct minicpm_v_q80_prefill_context{
 #endif
     }
 
+
+#if MINICPM_V_Q80_PREFILL_SC
+    /// FLM_MINICPM_V_PREFILL_V2 >= 5: the load-time self-test of the single-context prefill attention (see the attn block's). `kv_rows` is
+    /// raised to the K/V cache rows the test dirtied, so the caller's clear_context() zeroes them.
+    void validate_single_context(buffer<u8>& attn_mm_weights, buffer<bf16>& attn_kv_cache, int& kv_rows) {
+        if (attn_reconfig && attn_reconfig->built && !attn_reconfig->validated) attn_block->single_ctx_self_test(attn_mm_weights, attn_kv_cache, kv_rows);
+    }
+#endif
 
 #if LINEAR_PIPELINE
     // -----------------------------------------------------------------------------------------

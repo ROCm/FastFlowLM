@@ -404,6 +404,10 @@ void minicpm_v_4_7_q80_npu::Impl::load_weights(Q4NX& q4nx){
         }
     }
 #endif
+#if MINICPM_V_Q80_PREFILL_SC
+    // FLM_MINICPM_V_PREFILL_V2 >= 5: known-answer test of the single-context prefill attention (rows it dirties are zeroed below)
+    pctx->validate_single_context(this->mm_weights[desc.attn_idx], this->kv_caches[desc.attn_idx], this->kv_hwm_rows);
+#endif
     this->clear_context();
     if (batch_slots > 1) this->batch_copy_rope_weights();
 }
