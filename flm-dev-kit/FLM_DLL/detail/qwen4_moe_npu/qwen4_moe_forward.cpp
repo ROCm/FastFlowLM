@@ -1564,6 +1564,12 @@ void moe_block(const layer_weights& L, int il, const float* x, int T, float* out
     std::vector<float> topw((size_t)T * TOPK);
     route(L, x, T, top.data(), topw.data());
     sp.lap("moe_route");
+    if (T == 8 && std::getenv("Q4M_ROUTE_STATS")) {  // distinct experts of an 8-token pass, per layer
+        bool seen[NE] = {};
+        int u = 0;
+        for (int i = 0; i < T * TOPK; i++) u += !seen[top[i]] && (seen[top[i]] = true);
+        std::fprintf(stderr, "route8 layer %d unique %d\n", il, u);
+    }
     if (mm) {
         std::vector<float> sgate(T);
         par_for(T, [&](int t) { sgate[t] = sigmoid(dot_bf16(L.shexp_gate, x + (size_t)t * D, D)); });
