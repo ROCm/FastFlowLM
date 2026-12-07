@@ -20,17 +20,22 @@ inline bfp_vec to_bfp(aie::vector<bf16, 64> v) {
 
 // K block [d8 i][key group j][8 keys x 8 d] -> bfp blocks in the same order (B of mac_8x8_8x8T is K as stored: the
 // QK kernel's transpose and the emulation's cancel).
+// The source is walked with a pointer (not indexed from the loop counter) so the loop pipelines.
 inline void pack_k(uint8_t *__restrict dst, const bf16 *__restrict k_in) {
     aie::block_vector_output_buffer_stream<bfp16ebs8, 64> out((bfp16ebs8 *)dst);
-    for (int b = 0; b < d_blocks * (lk / 8); b++)
-        out << to_bfp(aie::load_v<64>(k_in + b * 64));
+    for (int b = 0; b < d_blocks * (lk / 8); b++){
+        out << to_bfp(aie::load_v<64>(k_in));
+        k_in += 64;
+    }
 }
 
 // V block [d8 j][key group i][8 keys x 8 d] -> transposed (8 d x 8 keys) bfp blocks, same order.
 inline void pack_v(uint8_t *__restrict dst, const bf16 *__restrict v_in) {
     aie::block_vector_output_buffer_stream<bfp16ebs8, 64> out((bfp16ebs8 *)dst);
-    for (int b = 0; b < d_blocks * (lk / 8); b++)
-        out << to_bfp(aie::transpose(aie::load_v<64>(v_in + b * 64), 8, 8));
+    for (int b = 0; b < d_blocks * (lk / 8); b++){
+        out << to_bfp(aie::transpose(aie::load_v<64>(v_in), 8, 8));
+        v_in += 64;
+    }
 }
 
 // S[16 rows][16 keys] = scale * Q_tile . K_block^T. qb: the tile's two row blocks packed interleaved per d block
