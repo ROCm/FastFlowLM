@@ -3,6 +3,7 @@
 
 #include <aie_api/aie.hpp>
 #include "common.h"
+#include "bfp_ops.h"
 #include <math.h>
 
 inline aie::vector<bf16, 16> update(bf16* new_m_local, aie::vector<bf16, 16>& out){
@@ -223,29 +224,20 @@ extern "C" void attn_softmax(bf16*__restrict pS, const bf16* new_m_local, int N)
 inline void softmax(bf16* pS, bf16* new_m_local, int N) { attn_softmax(pS, new_m_local, N); }
 
 void calculate_l_and_y(float* y, float* l, float* c, bf16*__restrict pS, int N, bool y_zero) {
-    // calculate l
-    using MMUL = aie::mmul<8, 8, 8, bf16, bf16, accauto>;
+    // calculate l: row sums of S as S . ones on bfp16 operands, as the emulated bf16 8x8x8 mmul did, but with the
+    // ones block converted once instead of on every mac.
+    const bfp_vec ones = to_bfp(aie::broadcast<bf16, 64>(1.0f));
+    aie::accum<accfloat, 64> C0 = aie::zeros<accfloat, 64>();
+    aie::accum<accfloat, 64> C1 = aie::zeros<accfloat, 64>();
 
-    aie::vector<bf16, 64> Ones = aie::broadcast<bf16, 64>(1.0f);
-    aie::vector<bf16, MMUL::size_C> acc_C0 = aie::zeros<bf16, MMUL::size_C>(); 
-    aie::vector<bf16, MMUL::size_C> acc_C1 = aie::zeros<bf16, MMUL::size_C>(); 
-    MMUL C0(acc_C0);
-    MMUL C1(acc_C1);
-
+    const bf16 *__restrict pS1 = pS;
     for (int b = 0; b < N; b++){
-        bf16 *pS0 = pS + b * 256;
-        bf16 *pS1 = pS0;
-        bf16 *pS2 = pS0 + 8 * lk;
         for (int i = 0; i < lk / 8; i++){
-            aie::vector<bf16, 64> S0 = aie::load_v<64>(pS1);
-            aie::vector<bf16, 64> S1 = aie::load_v<64>(pS2);
-
-            C0.mac(S0, Ones);
-            C1.mac(S1, Ones);
-
+            C0 = mac_8x8_8x8T(to_bfp(aie::load_v<64>(pS1)), ones, C0);
+            C1 = mac_8x8_8x8T(to_bfp(aie::load_v<64>(pS1 + 8 * lk)), ones, C1);
             pS1 += 64;
-            pS2 += 64;
         }
+        pS1 += 8 * lk;
     }
 
     auto sum0 = aie::filter_even(C0.template to_vector<float>(), 4);
@@ -280,10 +272,10 @@ void calculate_l_and_y(float* y, float* l, float* c, bf16*__restrict pS, int N, 
 
         float* pY = y + i * 8 * dh;
         for (unsigned j = 0; j < dh / 8; j += 1){
-            aie::vector<float, MMUL::size_C> Y = aie::load_v<MMUL::size_C>(pY);
-            aie::accum<accfloat, MMUL::size_C> ACC_Y = aie::mul(CORRECT, Y);
+            aie::vector<float, 64> Y = aie::load_v<64>(pY);
+            aie::accum<accfloat, 64> ACC_Y = aie::mul(CORRECT, Y);
             aie::store_v(pY, ACC_Y.template to_vector<float>());
-            pY += MMUL::size_C;
+            pY += 64;
         }
     }
 }
