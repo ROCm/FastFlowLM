@@ -77,37 +77,30 @@ extern "C" {
             aie::store_v(new_m_local, neg_inf);
             aie::store_v(c_local, one);
 
-            const int q_blocks = lq_rt * dh / 64;
-            // q kept as bfp16 blocks (72 B each, same block order) for qk_bfp.
+            // Each core of a column pair receives both halves of the pair's q and keeps half `col`. The kept q is
+            // packed as bfp16 with each 16-row tile's two 8-row blocks interleaved per d block (a0_0, a1_0, a0_1, ...),
+            // so qk_bfp reads Q from one stream. An even row group waits in qstage (bf16) for its odd partner.
             aie::block_vector_output_buffer_stream<bfp16ebs8, 64> qs((bfp16ebs8 *)q);
-            if (col == 0){
-                for (int q_block = 0; q_block < q_blocks; q_block++){
-                    _lock_acquire(q_cons_lock);
-                    is_q_ping = !is_q_ping;
-                    bf16 *q_in = is_q_ping ? q_ping : q_pong;
-                    qs << to_bfp(aie::load_v<64>(q_in));
-                    _lock_release(q_prod_lock);
-                }
-                for (int q_block = 0; q_block < q_blocks; q_block++){
-                    _lock_acquire(q_cons_lock);
-                    is_q_ping = !is_q_ping;
-                    bf16 *q_in = is_q_ping ? q_ping : q_pong;
-                    _lock_release(q_prod_lock);
-                }
-            }
-            else{
-                for (int q_block = 0; q_block < q_blocks; q_block++){
-                    _lock_acquire(q_cons_lock);
-                    is_q_ping = !is_q_ping;
-                    bf16 *q_in = is_q_ping ? q_ping : q_pong;
-                    _lock_release(q_prod_lock);
-                }
-                for (int q_block = 0; q_block < q_blocks; q_block++){
-                    _lock_acquire(q_cons_lock);
-                    is_q_ping = !is_q_ping;
-                    bf16 *q_in = is_q_ping ? q_ping : q_pong;
-                    qs << to_bfp(aie::load_v<64>(q_in));
-                    _lock_release(q_prod_lock);
+            bf16 *qstage = q + lq * dh * bfp_bytes / 128;
+            const int q_groups = lq_rt / 8;
+            for (int half = 0; half < 2; half++){
+                const bool keep = half == col;
+                for (int g = 0; g < q_groups; g++){
+                    for (int d = 0; d < d_blocks; d++){
+                        _lock_acquire(q_cons_lock);
+                        is_q_ping = !is_q_ping;
+                        bf16 *q_in = is_q_ping ? q_ping : q_pong;
+                        if (keep){
+                            if ((g & 1) == 0){
+                                aie::store_v(qstage + d * 64, aie::load_v<64>(q_in));
+                            }
+                            else{
+                                qs << to_bfp(aie::load_v<64>(qstage + d * 64));
+                                qs << to_bfp(aie::load_v<64>(q_in));
+                            }
+                        }
+                        _lock_release(q_prod_lock);
+                    }
                 }
             }
 

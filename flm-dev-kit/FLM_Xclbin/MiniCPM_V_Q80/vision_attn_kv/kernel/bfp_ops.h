@@ -33,16 +33,17 @@ inline void pack_v(uint8_t *__restrict dst, const bf16 *__restrict v_in) {
         out << to_bfp(aie::transpose(aie::load_v<64>(v_in + b * 64), 8, 8));
 }
 
-// S[16 rows][16 keys] = scale * Q_tile . K_block^T. qb: the tile's 2 row blocks x d_blocks packed Q blocks; kb: pack_k.
+// S[16 rows][16 keys] = scale * Q_tile . K_block^T. qb: the tile's two row blocks packed interleaved per d block
+// (a0_0, a1_0, a0_1, a1_1, ...), so Q is one stream: with three streams the stream state did not fit the two load-fill
+// registers and was spilled every step. kb: pack_k.
 inline void qk_bfp(bf16 *__restrict pS, const uint8_t *__restrict qb, const uint8_t *__restrict kb) {
-    aie::block_vector_input_buffer_stream<bfp16ebs8, 64> q0((const bfp16ebs8 *)qb);
-    aie::block_vector_input_buffer_stream<bfp16ebs8, 64> q1((const bfp16ebs8 *)(qb + d_blocks * bfp_bytes));
+    aie::block_vector_input_buffer_stream<bfp16ebs8, 64> qs((const bfp16ebs8 *)qb);
     aie::block_vector_input_buffer_stream<bfp16ebs8, 64> ks((const bfp16ebs8 *)kb);
     aie::accum<accfloat, 64> c00 = aie::zeros<accfloat, 64>(), c01 = aie::zeros<accfloat, 64>();
     aie::accum<accfloat, 64> c10 = aie::zeros<accfloat, 64>(), c11 = aie::zeros<accfloat, 64>();
     for (int i = 0; i < d_blocks; i++) {
-        auto a0 = q0.pop();
-        auto a1 = q1.pop();
+        auto a0 = qs.pop();
+        auto a1 = qs.pop();
         auto b0 = ks.pop();
         auto b1 = ks.pop();
         c00 = mac_8x8_8x8T(a0, b0, c00);
