@@ -119,7 +119,7 @@ target_compile_definitions(inkling2_npu PUBLIC
 # the loop controller uses AVX-512 BF16 intrinsics (see the Makefile). MSVC needs no flag for them.
 target_compile_options(inkling2_npu PUBLIC
     $<$<BOOL:${MSVC}>:/arch:AVX512 /O2 /fp:fast>
-    $<$<NOT:$<BOOL:${MSVC}>>:-mavx512f -mavx512vl -mavx512bw -mavx512dq -mfma -mavx512bf16 -mavx512vnni -mf16c -O3>
+    $<$<NOT:$<BOOL:${MSVC}>>:-mavx512f -mavx512vl -mavx512bw -mavx512dq -mfma -mavx512bf16 -mavx512vnni -mavx512vbmi2 -mf16c -O3>
 )
 
 # Add OpenMP compiler flags if available
