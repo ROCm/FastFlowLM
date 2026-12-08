@@ -953,6 +953,43 @@ void test_gemma4_string_length() {
     CHECK(!grammar.takes(note_request(), note("ab", "tags:[<|\"|>wxyz<|\"|>],")));
 }
 
+
+void test_gemma4_nested_objects() {
+    std::printf("gemma4 grammar holds nested objects to their declared properties\n");
+    grammar_fixture grammar(chat_format_make(chat_format_kind::GEMMA4, true));
+    const json caption = {{"type", "string"}, {"minLength", 1}, {"maxLength", 512}, {"pattern", "\\S"}};
+    const json point = {{"type", "object"}, {"required", {"x"}}, {"additionalProperties", false},
+                        {"properties", {{"x", {{"type", "number"}}}, {"label", {{"type", "string"}}}}}};
+    // test_tool_calls.py function_nested_long_bounded_pattern, plus a list of objects and an open object
+    static const json tools = json::array({tool(
+        "draw_chart", object_schema({{"spec", {{"type", "object"}, {"required", {"caption"}}, {"additionalProperties", false},
+                                               {"properties", {{"caption", caption},
+                                                               {"points", {{"type", "array"}, {"items", point}}}}}}},
+                                     {"extra", {{"type", "object"}}}},
+                                    {"spec"}))});
+    chat_constraint_request request;
+    request.tools = &tools;
+    request.tool_choice = chat_tool_choice::FUNCTION;
+    request.function_name = "draw_chart";
+    request.allow_reasoning = false;
+    const std::string Q = "<|\"|>";
+    auto call = [](const std::string& args) { return "<|tool_call>call:draw_chart{" + args + "}<tool_call|>"; };
+    CHECK(grammar.takes(request, call("spec:{caption:" + Q + "Monthly sales" + Q + "}")));
+    // a key the nested object does not declare, before or after the declared one
+    CHECK(!grammar.takes(request, call("spec:{caption:" + Q + "x" + Q + ",data:" + Q + "y" + Q + "}")));
+    CHECK(!grammar.takes(request, call("spec:{data:" + Q + "y" + Q + ",caption:" + Q + "x" + Q + "}")));
+    // a required nested property, and its minLength, which stays when maxLength is past the repeat limit
+    CHECK(!grammar.takes(request, call("spec:{}")));
+    CHECK(!grammar.takes(request, call("spec:{caption:" + Q + Q + "}")));
+    // objects in a list keep their properties too, in the template's sorted key order
+    CHECK(grammar.takes(request, call("spec:{caption:" + Q + "c" + Q + ",points:[{label:" + Q + "a" + Q + ",x:1},{x:2.5}]}")));
+    CHECK(!grammar.takes(request, call("spec:{caption:" + Q + "c" + Q + ",points:[{x:1,y:2}]}")));
+    CHECK(!grammar.takes(request, call("spec:{caption:" + Q + "c" + Q + ",points:[{label:" + Q + "a" + Q + "}]}")));
+    CHECK(!grammar.takes(request, call("spec:{caption:" + Q + "c" + Q + ",points:[{x:1,label:" + Q + "a" + Q + "}]}")));
+    // an object that does not close its properties takes any keys
+    CHECK(grammar.takes(request, call("extra:{anything:1,more:" + Q + "x" + Q + "},spec:{caption:" + Q + "c" + Q + "}")));
+}
+
 void test_lfm2_string_length() {
     std::printf("lfm2 grammar holds a string to its minLength/maxLength\n");
     grammar_fixture grammar(chat_format_make(chat_format_kind::LFM2_PYTHONIC, true));
@@ -2104,6 +2141,7 @@ int main() {
     test_thinking_switch_in_chat_template_kwargs();
     test_gemma4_nullable_types();
     test_gemma4_string_length();
+    test_gemma4_nested_objects();
     test_lfm2_string_length();
     test_string_pattern();
     test_string_pattern_inline_flag();
