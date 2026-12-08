@@ -46,19 +46,21 @@ class Op:
         self.t = self.slot = None
 
 
-def program():
+def program(plain=False):
     ops, cls = [], {}
     Op.prio = 0
 
     def op(text, slots, land, dsts=(), srcs=()):
         ops.append(Op(text, slots, land, list(dsts), list(srcs)))
 
-    for v, r, txt, sl in [("c_mm", "r8", "mova r8, #1", "a"), ("c_mul", "r10", "movx r10, #794", "x"),
-                          ("c_msc", "r12", "mova r12, #874", "a"), ("k8192", "r0", "movxm r0, #0x46000000", "xm"),
-                          ("k128", "r1", "movxm r1, #17152", "xm"), ("m52", "r2", "mova r2, #82", "a"),
-                          ("m53", "r3", "movx r3, #83", "x"), ("m22", "r4", "mova r4, #34", "a"),
-                          ("m23", "r5", "movx r5, #35", "x"), ("cr1", "crunpacksize", "movx crunpacksize, #1", "x"),
-                          ("cr2", "crintmmode", "movx crintmmode, #2", "x")]:
+    consts = [("c_mm", "r8", "mova r8, #1", "a"), ("c_mul", "r10", "movx r10, #794", "x"),
+              ("c_msc", "r12", "mova r12, #874", "a"), ("k8192", "r0", "movxm r0, #0x46000000", "xm"),
+              ("k128", "r1", "movxm r1, #17152", "xm"), ("cr1", "crunpacksize", "movx crunpacksize, #1", "x"),
+              ("cr2", "crintmmode", "movx crintmmode, #2", "x")]
+    if not plain:
+        consts += [("m52", "r2", "mova r2, #82", "a"), ("m53", "r3", "movx r3, #83", "x"),
+                   ("m22", "r4", "mova r4, #34", "a"), ("m23", "r5", "movx r5, #35", "x")]
+    for v, r, txt, sl in consts:
         cls[v] = r
         op(txt, (sl,), "alu", [(v, None)])
     for i in range(8):
@@ -125,23 +127,32 @@ def program():
                             ("c_msc", None, "alu")])
                     j += 1
             Op.prio = PRIO0 + (4 * h + s) * II + ZIPD
-            za = f"zA{h}{s}"
-            cls[za] = "Y"
-            a0, a1 = f"ab{h}{s}0", f"ab{h}{s}1"
-            for part, mode, mv in (("lo", "r2", "m52"), ("hi", "r3", "m53")):
-                op(f"vshuffle {{{za}.{part}}}, {{{a0}}}, {{{a1}}}, {mode}", ("m",), "M", [(za, part)],
-                   [(a0, None, "M"), (a1, None, "M"), (mv, None, "alu")])
-            op(f"vst {{{za}}}, [p1, #{128 * b}]", ("s",), None, [], [(za, None, "st")])
-            c0, c1 = f"c{h}{s}0", f"c{h}{s}1"
-            for q in range(2):
-                zc, src = f"zc{q}{h}{s}", ("lo" if q == 0 else "hi")
-                cls[zc] = "Y"
-                for part, mode, mv in (("lo", "r4", "m22"), ("hi", "r5", "m23")):
-                    op(f"vshuffle {{{zc}.{part}}}, {{{c0}.{src}}}, {{{c1}.{src}}}, {mode}", ("m",), "M", [(zc, part)],
-                       [(c0, src, "M"), (c1, src, "M"), (mv, None, "alu")])
-                ptr, off = ("p2", 256 * b + 128 * q) if b < 4 else ("p5", 256 * b + 128 * q - 1024)
-                op(f"vst {{{zc}}}, [{ptr}, #{off}]", ("s",), None, [],
-                   [(zc, None, "st")] + ([("p5_1", None, "alu")] if b >= 4 else []))
+            if plain:
+                for g in range(2):
+                    g_idx = 2 * s + g
+                    av, cv = f"ab{h}{s}{g}", f"c{h}{s}{g}"
+                    op(f"vst {{{av}}}, [p1, #{(8 * h + g_idx - 8) * 64}]", ("s",), None, [], [(av, None, "st")])
+                    ptr, off = ("p2", g_idx * 128) if h == 0 else ("p5", g_idx * 128)
+                    op(f"vst {{{cv}}}, [{ptr}, #{off}]", ("s",), None, [],
+                       [(cv, None, "st")] + ([("p5_1", None, "alu")] if h == 1 else []))
+            else:
+                za = f"zA{h}{s}"
+                cls[za] = "Y"
+                a0, a1 = f"ab{h}{s}0", f"ab{h}{s}1"
+                for part, mode, mv in (("lo", "r2", "m52"), ("hi", "r3", "m53")):
+                    op(f"vshuffle {{{za}.{part}}}, {{{a0}}}, {{{a1}}}, {mode}", ("m",), "M", [(za, part)],
+                       [(a0, None, "M"), (a1, None, "M"), (mv, None, "alu")])
+                op(f"vst {{{za}}}, [p1, #{128 * b}]", ("s",), None, [], [(za, None, "st")])
+                c0, c1 = f"c{h}{s}0", f"c{h}{s}1"
+                for q in range(2):
+                    zc, src = f"zc{q}{h}{s}", ("lo" if q == 0 else "hi")
+                    cls[zc] = "Y"
+                    for part, mode, mv in (("lo", "r4", "m22"), ("hi", "r5", "m23")):
+                        op(f"vshuffle {{{zc}.{part}}}, {{{c0}.{src}}}, {{{c1}.{src}}}, {mode}", ("m",), "M", [(zc, part)],
+                           [(c0, src, "M"), (c1, src, "M"), (mv, None, "alu")])
+                    ptr, off = ("p2", 256 * b + 128 * q) if b < 4 else ("p5", 256 * b + 128 * q - 1024)
+                    op(f"vst {{{zc}}}, [{ptr}, #{off}]", ("s",), None, [],
+                       [(zc, None, "st")] + ([("p5_1", None, "alu")] if b >= 4 else []))
     Op.prio = 10 ** 6
     for k, d in enumerate(DM):  # load dmb28..31 back after the last read of each
         for hh, nm in enumerate(("h", "l")):
@@ -257,15 +268,18 @@ def render(o, reg_of):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("-o", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "mx_scales.s"))
+    ap.add_argument("--plain", action="store_true", help="emit dq_scales (linear a_s[h][g][32], c_s[h][g][32] for dq_words.s)")
     ap.add_argument("--search", action="store_true", help="search the list order knobs (slow) instead of the best known")
     args = ap.parse_args()
-    global II, ZIPD, SMD, LD_DIST, LD_LAG
+    global NAME, II, ZIPD, SMD, LD_DIST, LD_LAG
+    if args.plain:
+        NAME = "dq_scales"
     best = None
     import itertools
     space = itertools.product(range(4, 17), range(8, 40, 4), (0, 10), (1, 2, 3, 4), (-4, -2, 0)) if args.search else [BEST]
     for II, ZIPD, SMD, LD_DIST, LD_LAG in space:
             if True:
-                ops, cls = program()
+                ops, cls = program(plain=args.plain)
                 try:
                     schedule(ops, cls, t0=0)
                 except SystemExit:
@@ -275,19 +289,22 @@ def main():
                     best = (T, II, ZIPD, SMD, LD_DIST, LD_LAG)
     T, II, ZIPD, SMD, LD_DIST, LD_LAG = best
     print(f"best order: II {II} ZIPD {ZIPD} SMD {SMD} LD {LD_DIST} {LD_LAG}: {T} cycles", file=sys.stderr)
-    ops, cls = program()
+    ops, cls = program(plain=args.plain)
     reg_of = schedule(ops, cls, t0=0)
     T = max(o.t for o in ops) + 1
     bundles = [[] for _ in range(T)]
     for o in ops:
         bundles[o.t].append(render(o, reg_of))
     # entry: save the callee-saved config registers before the constants overwrite them (r8, r10, r12)
+    align_dir = "\t.p2align\t5" if args.plain else "\t.p2align\t4"
+    end_align = ["\t.p2align\t5"] if args.plain else []
     out = [f"// Generated by gen_scales_asm.py. Do not edit.", "\t.text", f"\t.section\t.text.{NAME},\"ax\",@progbits",
-           f"\t.globl\t{NAME}", "\t.p2align\t4", f"\t.type\t{NAME},@function", f"{NAME}:",
+           f"\t.globl\t{NAME}", align_dir, f"\t.type\t{NAME},@function", f"{NAME}:",
            "\tmov\tr27, r8", "\tmov\tr28, r10", "\tmov\tr29, r12"]
     out += ["\t" + (" ; ".join(b) if b else "nop") for b in bundles]
-    out += ["\tret\tlr", "\tnop", "\tnop", "\tmov\tr8, r27", "\tmov\tr10, r28", "\tmov\tr12, r29",
-            f".L{NAME}_end:", f"\t.size\t{NAME}, .L{NAME}_end-{NAME}", ""]
+    out += ["\tret\tlr", "\tnop", "\tnop", "\tmov\tr8, r27", "\tmov\tr10, r28", "\tmov\tr12, r29"] + end_align + [
+            f".L{NAME}_end:", f"\t.size\t{NAME}, .L{NAME}_end-{NAME}",
+            f"\t.section\t.stack_sizes,\"o\",@progbits,.text.{NAME}", f"\t.long\t{NAME}", "\t.byte\t0", ""]
     open(args.o, "w").write("\n".join(out))
     cnt = {}
     for o in ops:
