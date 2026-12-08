@@ -1,0 +1,600 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
+
+/// \file qwen4_moe_verify.cpp
+/// \brief npu_verify8: the products of a pass of up to 8 tokens on the overlay of FLM_Xclbin/Qwen4/verify_layer
+/// \note The overlay (kernel/decode_core.cc, kernel/hub.cc, iron/verify_aie.py): channel c = shim MM2S/S2MM channel
+///         c / 8 of column c % 8, feeding one stream core. A task is a header unit (op, args, then the 8 tokens' x
+///         as bf16 [64-column chunk][token 8][64] from byte X_OFF on, over as many units as it takes) and its weight
+///         units; the core writes 96-float y units back.
+///         OP_PROJ8: a decode round's task (G groups of nb Q8_0 half blocks over nc column blocks) for 8 tokens: y
+///         unit 8 g + m = token m's rows 16 b + i of group g.
+///         OP_EXPERT8: x = 8 tokens x D; channels j and j + 8 run halves 0 and 1 of one expert (Q4_K, the decode's
+///         expert units): 96 y units of raw accumulators per channel, unpermuted here.
+///       Every product is a phase of the resident run (hub persist, as the decode's): the host writes the headers,
+///       issues the phase's BD entries through the command block, waits for the sentinels in every channel's last y
+///       word. The routed experts go in waves of up to 8 distinct experts, one per column.
+#include "qwen4_moe_verify.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <immintrin.h>
+#include <stdexcept>
+#include <thread>
+#include <vector>
+
+#include "npu_utils/npu_utils.hpp"
+#include "qwen4_moe_decode.hpp"
+
+namespace q4m {
+namespace {
+
+using clk = std::chrono::steady_clock;
+#ifdef FLM_USE_HRX
+using run_t = hrx::run;
+#else
+using run_t = xrt::run;
+#endif
+
+constexpr int UNIT = 4736, X_OFF = 128, Y_UNIT = 96, TOK = npu_verify8::MAX_T;
+constexpr size_t Y_BYTES = Y_UNIT * sizeof(float);
+constexpr int CH = 16;
+constexpr int OP_SINK = 1, OP_TOPK = 5, OP_PROJ8 = 8, OP_EXPERT8 = 10;
+constexpr int PACKED = 0x100, Q8_WORDS = 1088;
+constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
+const npu_tiles HUB = get_tile(5, 0);
+constexpr uint32_t HUB_ARGS = 0xF200, HUB_START_LOCK = 0x1F000 + 16 * 10;
+constexpr size_t GU_HALF = (size_t)8 * 8 * 2 * UNIT;   // an expert half's gate_up units
+constexpr size_t DN_HALF = (size_t)16 * 2 * 2 * UNIT;  // its down units
+constexpr int E_YU = 16 * 6;                           // an expert half's y units
+constexpr int X_UNITS_D = (X_OFF + D * 2 * TOK + UNIT - 1) / UNIT;   // a header of 8 tokens x D
+
+// the persist protocol (kernel/hub.cc; see qwen4_moe_decode.cpp)
+constexpr uint32_t E_S2MM = 1u << 4, E_PACK = 1u << 12, E_LIN = 1u << 13, K_END_SINK = 2;
+constexpr int CMD_SEQ = 4, CMD_N = 5, CMD_KIND = 6, CMD_E = 8, CMD_SEQ_END = 1151, MAX_E = 160;
+constexpr uint32_t P_POLL_BD = 6, P_SINK_BD = 7, P_TOK_BD = 10, P_TOPK_BD = 11;
+constexpr uint32_t SENT = 0xFFFFFFFFu;
+
+npu_it_channel chn(int r) { return r ? it_channel_1 : it_channel_0; }
+uint32_t pctl(int col, int ch, uint32_t bd, uint32_t flags = 0) { return (uint32_t)col | (uint32_t)ch << 3 | bd << 5 | flags; }
+
+void flush_lines(const void* p, size_t n) {
+    for (size_t i = 0; i < n; i += 64) _mm_clflush((const char*)p + i);
+    _mm_clflush((const char*)p + n - 1);
+    _mm_mfence();
+}
+
+u16 f2bf(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    u += 0x7FFF + ((u >> 16) & 1);
+    return (u16)(u >> 16);
+}
+void f2bf_n(const float* x, u16* y, int n) {
+    int i = 0;
+    for (const __m512i one = _mm512_set1_epi32(1), half = _mm512_set1_epi32(0x7FFF); i + 16 <= n; i += 16) {
+        const __m512i u = _mm512_loadu_si512(x + i);
+        const __m512i r = _mm512_add_epi32(u, _mm512_add_epi32(half, _mm512_and_si512(_mm512_srli_epi32(u, 16), one)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(y + i), _mm512_cvtepi32_epi16(_mm512_srli_epi32(r, 16)));
+    }
+    for (; i < n; i++) y[i] = f2bf(x[i]);
+}
+float silu(float v) { return v / (1.0f + std::exp(-std::clamp(v, -80.0f, 80.0f))); }
+
+/// \brief a decode round (npu_decode::units) as the verify runs it
+struct round_t {
+    int U = 0, S = 1, nc = 0, nb = 0, G = 0, xu = 0;
+    size_t base = 0, w_ch = 0;
+    bool pk = true;
+
+    int rows() const { return 16 * U; }
+    int K() const { return S * nc * 256; }
+    int cps() const { return CH / S; }
+    int yu() const { return TOK * G; }   // y units per channel
+    uint32_t pk_words() const {
+        const int64_t n = (int64_t)G * nc * nb * Q8_WORDS, u = UNIT / 4;
+        return (uint32_t)((n + u - 1) / u * u);
+    }
+    uint32_t w_words() const { return pk ? pk_words() : (uint32_t)(w_ch / 4); }
+};
+
+round_t round_of(const npu_decode& dec, npu_decode::product p, bool pk) {
+    const npu_decode::dense_units u = dec.units(p);
+    round_t r;
+    r.U = u.U; r.S = u.S; r.nc = u.nc; r.nb = u.nb; r.G = u.G;
+    r.base = u.base; r.w_ch = u.w_ch; r.pk = pk;
+    r.xu = (X_OFF + r.nc * 256 * 2 * TOK + UNIT - 1) / UNIT;
+    if (r.nc > 16 || r.nb < 1 || r.nb > 6 || CH % r.S) throw std::runtime_error("qwen4_moe verify: a round the overlay does not take");
+    return r;
+}
+
+/// \brief x[t][col0 .. col0 + ncols) of T tokens (row pitch ld) as the cores' bf16 [chunk][token 8][64]; tokens T .. 7 zero
+void put_x8(u8* dst, const float* x, int T, size_t ld, int col0, int ncols) {
+    u16* o = reinterpret_cast<u16*>(dst);
+    for (int ch = 0; ch < ncols / 64; ch++)
+        for (int m = 0; m < TOK; m++) {
+            u16* d = o + ((size_t)ch * TOK + m) * 64;
+            if (m < T) f2bf_n(x + (size_t)m * ld + col0 + 64 * ch, d, 64);
+            else std::memset(d, 0, 64 * sizeof(u16));
+        }
+}
+
+enum prof_cat { P_HC, P_IN, P_OUT, P_SH, P_EXP, P_N };
+const char* const PROF_NAME[P_N] = {"hc", "in_proj", "out_proj", "shared", "experts"};
+
+}  // namespace
+
+struct npu_verify8::Impl {
+    npu_decode* dec = nullptr;
+    const weights* w = nullptr;
+    npu_app_manager* am = nullptr;
+    std::vector<std::unique_ptr<npu_app>> apps;
+    std::unique_ptr<buffer<u8>> io, dummy;
+    std::unique_ptr<buffer<u8>> bo(size_t n) { return std::make_unique<buffer<u8>>(am->create_bo_buffer<u8>(n)); }
+    npu_app* new_app() {
+        apps.push_back(std::make_unique<npu_app>(am->create_app()));
+        return apps.back().get();
+    }
+
+    round_t hcd_a, hcu_a, hcd_f, hcu_f, shgu, shd, out, in_g, in_a;
+    // io: proj headers (S xu units) at H_P, the experts' header at H_E, y at YD (channel c at c YCH units), then the
+    // command block, the sink's header and y, the capture's header
+    size_t H_P = 0, H_E = 0, YD = 0, P_CMD = 0, P_SINK_HDR = 0, P_SINK_Y = 0, C_HDR = 0;
+    int YCH = 0;
+
+    struct pentry { uint32_t ctl, words; uint64_t addr; };
+    struct pphase { std::vector<pentry> e; std::vector<size_t> sent; };
+    uint64_t d_io = 0, d_head = 0;
+    std::vector<uint64_t> d_lbo, d_gu, d_dn;
+    npu_app *a_cap = nullptr, *a_pst = nullptr;
+    run_t pst_run;
+    bool pst_on = false;
+    uint32_t pst_seq = 0;
+    uint16_t pst_pk[8] = {};
+    static constexpr uint16_t PST_PK = 1u << 1 | 1u << 3;
+    long pst_runs = 0, pst_restarts = 0, phases = 0;
+
+    struct prof { long calls = 0; double run_ms = 0, total_ms = 0, bytes = 0; } pf[P_N];
+
+    ert_cmd_state wait_run(run_t& run) {
+        ert_cmd_state st = ERT_CMD_STATE_TIMEOUT;
+        try {
+#ifdef FLM_USE_HRX
+            st = run.wait();
+#else
+            st = run.wait(std::chrono::milliseconds(5000));
+#endif
+        } catch (const std::exception& e) { std::fprintf(stderr, "qwen4_moe verify wait: %s\n", e.what()); }
+        return st;
+    }
+
+    [[noreturn]] void stalled(const char* what, int st) {
+        if (const char* sf = std::getenv("Q4M_SUSPECT_FILE"))
+            if (FILE* f = std::fopen(sf, "w")) {
+                std::fprintf(f, "qwen4_moe verify %s run state %d\n", what, st);
+                std::fclose(f);
+            }
+        std::fprintf(stderr, "qwen4_moe verify: %s did not complete (state %d); holding the context 90 s\n", what, st);
+        std::this_thread::sleep_for(std::chrono::seconds(90));
+        throw npu_error(std::string("qwen4_moe verify: ") + what + " did not complete");
+    }
+
+    /// \brief the capture: column 0's BDs 12-15 on run arguments 0-3; the OP_TOPK of [1] 1 carries their address words
+    npu_app* cap_app() {
+        npu_app* a = new_app();
+        npu_sequence* seq = a->seq();
+        seq->clear_cmds();
+        for (int k = 0; k < 4; k++)
+            seq->npu_dma_memcpy_nd(1, k, MM2S, IT[0], npu_bd_id(12 + k), chn(k & 1), {0, 0, 0, 0}, {1, 1, 1, (uint32_t)UNIT}, {0, 0, 0, 1}, -1, 0, false,
+                                   normal_cache, 15, false);
+        seq->npu_maskwrite(HUB, 0x32038, 1, 1);
+        seq->rtp_write(HUB, HUB_ARGS + 4 * 4, 0);
+        seq->rtp_write(HUB, HUB_ARGS + 4 * 15, 3);
+        seq->rtp_write(HUB, HUB_START_LOCK, 1);
+        seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[0], npu_bd_id(P_TOPK_BD), it_channel_1, {0, 0, 0, (uint32_t)(P_SINK_Y / 4)}, {1, 1, 1, (uint32_t)Y_UNIT},
+                               {0, 0, 0, 1});
+        seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[0], npu_bd_id(2), it_channel_1, {0, 0, 0, (uint32_t)C_HDR}, {1, 1, 1, (uint32_t)UNIT}, {0, 0, 0, 1});
+        seq->npu_dma_wait(IT[0], S2MM, it_channel_1);
+        seq->cmds2seq();
+        return a;
+    }
+
+    /// \brief the resident run (as npu_decode's): placeholders for every BD the hub programs, column 0's poll / sink
+    npu_app* pst_app(int idle) {
+        npu_app* a = new_app();
+        npu_sequence* seq = a->seq();
+        seq->clear_cmds();
+        for (int col = 0; col < 8; col++) {
+            for (int bd : {0, 2, 4, 5, 12, 13, 14, 15})
+                seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(bd), chn(bd < 4 ? bd >= 2 : bd & 1), {0, 0, 0, 0}, {1, 1, 1, (uint32_t)UNIT},
+                                       {0, 0, 0, 1}, -1, 0, false, normal_cache, 15, false);
+            for (int bd : {1, 3})   // packed (PST_PK)
+                seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(bd), chn(bd >= 2), {0, 0, 0, 0}, {1, 2, 2, (uint32_t)(Q8_WORDS * 2)},
+                                       {0, (uint32_t)UNIT, (uint32_t)(Q8_WORDS * 2), 1}, -1, 0, false, normal_cache, 15, false);
+            for (int r = 0; r < 2; r++)
+                seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(8 + r), chn(r), {0, 0, 0, 0}, {1, 1, 1, (uint32_t)Y_UNIT}, {0, 0, 0, 1}, -1, 0,
+                                       false, normal_cache, 15, false);
+        }
+        seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[0], npu_bd_id(P_POLL_BD), it_channel_1, {0, 0, 0, (uint32_t)P_CMD}, {1, 1, 1, (uint32_t)UNIT}, {0, 0, 0, 1},
+                               -1, 0, false, normal_cache, 15, false);
+        seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[0], npu_bd_id(P_SINK_BD), it_channel_0, {0, 0, 0, (uint32_t)P_SINK_HDR}, {1, 1, 1, (uint32_t)UNIT},
+                               {0, 0, 0, 1}, -1, 0, false, normal_cache, 15, false);
+        seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[0], npu_bd_id(P_TOK_BD), it_channel_0, {0, 0, 0, (uint32_t)(P_SINK_Y / 4)}, {1, 1, 1, (uint32_t)Y_UNIT},
+                               {0, 0, 0, 1}, -1, 0, false, normal_cache, 15, false);
+        seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[0], npu_bd_id(P_TOPK_BD), it_channel_1, {0, 0, 0, 0}, {1, 1, 1, (uint32_t)Y_UNIT}, {0, 0, 0, 1}, -1, 0,
+                               false, normal_cache, 15, false);
+        seq->npu_maskwrite(HUB, 0x32038, 1, 1);
+        seq->rtp_write(HUB, HUB_ARGS + 4 * 4, 0);
+        seq->rtp_write(HUB, HUB_ARGS + 4 * 6, (uint32_t)idle);
+        seq->rtp_write(HUB, HUB_ARGS + 4 * 15, 4);
+        seq->rtp_write(HUB, HUB_START_LOCK, 1);
+        seq->npu_dma_wait(IT[0], S2MM, it_channel_0);
+        seq->cmds2seq();
+        return a;
+    }
+
+    void capture(buffer<u8>& x, buffer<u8>& y, buffer<u8>& z, uint64_t* a) {
+        run_t run = a_cap->create_run(*io, x, y, z);
+        run.start();
+        const ert_cmd_state st = wait_run(run);
+        if (st != ERT_CMD_STATE_COMPLETED) stalled("capture", (int)st);
+        io->sync_range_from_device_exact(P_SINK_Y, Y_BYTES);
+        const uint32_t* wd = reinterpret_cast<const uint32_t*>(io->data() + P_SINK_Y);
+        for (int k = 0; k < 4; k++) a[k] = (uint64_t)wd[2 * k + 1] << 32 | wd[2 * k];
+    }
+
+    // ---- phases
+    size_t ych(int c) const { return YD + (size_t)c * YCH * Y_BYTES; }
+
+    /// \brief a dense round on the weights at device address wa (its headers at H_P)
+    pphase proj_phase(const round_t& r, uint64_t wa) const {
+        pphase p;
+        for (int c = 0; c < CH; c++) {
+            const int col = c % 8, rr = c / 8, s = c / r.cps();
+            p.e.push_back({pctl(col, rr, 2 * rr), (uint32_t)(r.xu * UNIT / 4), d_io + H_P + (size_t)s * r.xu * UNIT});
+            p.e.push_back({r.pk ? pctl(col, rr, 2 * rr + 1, E_PACK) : pctl(col, rr, 12 + rr), r.w_words(), wa + r.base + c * r.w_ch});
+            p.sent.push_back(ych(c) + (size_t)(r.yu() - 1) * Y_BYTES + 95 * 4);
+        }
+        for (int c = 0; c < CH; c++)
+            p.e.push_back({pctl(c % 8, c / 8, 8 + c / 8, E_S2MM), (uint32_t)(r.yu() * Y_UNIT), d_io + ych(c)});
+        return p;
+    }
+
+    /// \brief experts ids[0 .. n) of layer il on columns 0 .. n - 1 (header at H_E)
+    pphase expert_phase(int il, const int* ids, int n) const {
+        pphase p;
+        for (int j = 0; j < n; j++)
+            for (int r = 0; r < 2; r++) {
+                const int c = j + 8 * r;
+                p.e.push_back({pctl(j, r, 2 * r), (uint32_t)(X_UNITS_D * UNIT / 4), d_io + H_E});
+                p.e.push_back({pctl(j, r, 12 + r), (uint32_t)(GU_HALF / 4), d_gu[il] + (size_t)ids[j] * 2 * GU_HALF + r * GU_HALF});
+                p.e.push_back({pctl(j, r, 14 + r), (uint32_t)(DN_HALF / 4), d_dn[il] + (size_t)ids[j] * 2 * DN_HALF + r * DN_HALF});
+                p.sent.push_back(ych(c) + (size_t)(E_YU - 1) * Y_BYTES + 95 * 4);
+            }
+        for (int j = 0; j < n; j++)
+            for (int r = 0; r < 2; r++) p.e.push_back({pctl(j, r, 8 + r, E_S2MM), (uint32_t)(E_YU * Y_UNIT), d_io + ych(j + 8 * r)});
+        return p;
+    }
+
+    volatile uint32_t* cmd() { return reinterpret_cast<volatile uint32_t*>(io->data() + P_CMD); }
+    bool sink_in() {
+        const u8* s = io->data() + P_SINK_Y;
+        flush_lines(s, Y_BYTES);
+        return *(const volatile uint32_t*)s != SENT || *(const volatile uint32_t*)(s + Y_BYTES - 4) != SENT;
+    }
+
+    void pst_start() {
+        u8* b = io->data();
+        std::fill_n(reinterpret_cast<uint32_t*>(b + P_SINK_Y), Y_UNIT, SENT);
+        flush_lines(b + P_SINK_Y, Y_BYTES);
+        cmd()[CMD_SEQ] = 0;
+        cmd()[CMD_SEQ_END] = 0;
+        flush_lines(b + P_CMD, UNIT);
+        pst_seq = 0;
+        std::fill_n(pst_pk, 8, PST_PK);
+        pst_run.start();
+        pst_on = true;
+        pst_runs++;
+    }
+
+    void pst_issue(const pphase& p, uint32_t kind = 0) {
+        u8* b = io->data();
+        for (size_t s : p.sent) {
+            *(volatile uint32_t*)(b + s) = SENT;
+            _mm_clflush(b + s);
+        }
+        uint32_t* e = reinterpret_cast<uint32_t*>(b + P_CMD) + CMD_E;
+        for (size_t i = 0; i < p.e.size(); i++) {
+            const uint64_t a = p.e[i].addr;
+            uint32_t ctl = p.e[i].ctl;
+            const uint16_t bit = (uint16_t)(1u << (ctl >> 5 & 15));
+            uint16_t& pk = pst_pk[ctl & 7];
+            if (ctl & E_PACK) {
+                if (pk & bit) ctl &= ~E_PACK;
+                pk |= bit;
+            } else if (pk & bit) { ctl |= E_LIN; pk &= (uint16_t)~bit; }
+            e[4 * i] = ctl;
+            e[4 * i + 1] = p.e[i].words;
+            e[4 * i + 2] = (uint32_t)a;
+            e[4 * i + 3] = ((uint32_t)(d_io >> 32) & 0xFFFF0000u) | ((uint32_t)(a >> 32) & 0xFFFFu);
+        }
+        cmd()[CMD_N] = (uint32_t)p.e.size();
+        cmd()[CMD_KIND] = kind;
+        flush_lines(b + P_CMD, 4 * (CMD_E + 4 * p.e.size()));
+        ++pst_seq;
+        cmd()[CMD_SEQ] = pst_seq;
+        cmd()[CMD_SEQ_END] = pst_seq;
+        _mm_clflush(b + P_CMD + 4 * CMD_SEQ);
+        _mm_clflush(b + P_CMD + 4 * CMD_SEQ_END);
+        _mm_mfence();
+    }
+
+    /// \brief 0: the phase's y is in; 1: the run had ended (the watchdog); 2: neither in time
+    int pst_wait(const pphase& p, int ms) {
+        u8* b = io->data();
+        const auto end = clk::now() + std::chrono::milliseconds(ms);
+        const size_t ns = p.sent.size();
+        uint64_t pend = ns >= 64 ? ~0ull : (1ull << ns) - 1;
+        for (int n = 0; pend; n++) {
+            for (uint64_t m = pend; m; m &= m - 1) _mm_clflush(b + p.sent[std::countr_zero(m)]);
+            _mm_mfence();
+            for (uint64_t m = pend; m; m &= m - 1) {
+                const int i = std::countr_zero(m);
+                if (*(volatile uint32_t*)(b + p.sent[i]) != SENT) pend &= ~(1ull << i);
+            }
+            if (pend && (n & 63) == 63) {
+                if (sink_in()) return 1;
+                if (clk::now() > end) return 2;
+            }
+        }
+        return 0;
+    }
+
+    void pst_reap() {
+        const ert_cmd_state st = wait_run(pst_run);
+        pst_on = false;
+        if (st != ERT_CMD_STATE_COMPLETED) stalled("the resident run", (int)st);
+    }
+
+    void pst_end() {
+        if (!pst_on) return;
+        pst_issue(pphase{}, K_END_SINK);
+        const auto end = clk::now() + std::chrono::milliseconds(1000);
+        while (!sink_in())
+            if (clk::now() > end) { pst_on = false; stalled("the resident run's end", -1); }
+        pst_reap();
+    }
+
+    /// \brief run a phase on the resident run (started on demand; once more on a run the watchdog ended)
+    void exec(const pphase& p, prof_cat cat, double bytes) {
+        if (p.e.size() > (size_t)MAX_E) throw std::runtime_error("qwen4_moe verify: a phase of too many entries");
+        const auto t0 = clk::now();
+        for (int attempt = 0;; attempt++) {
+            if (!pst_on) pst_start();
+            pst_issue(p);
+            const int r = pst_wait(p, 2000);
+            if (r == 0) break;
+            if (r == 1 && attempt == 0) {
+                pst_reap();
+                pst_restarts++;
+                continue;
+            }
+            std::fprintf(stderr, "qwen4_moe verify: a %s phase did not end (%d)\n", PROF_NAME[cat], r);
+            pst_end();
+            stalled(PROF_NAME[cat], r);
+        }
+        phases++;
+        prof& f = pf[cat];
+        f.calls++;
+        f.run_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+        f.bytes += bytes;
+    }
+
+    /// \brief y[T][ldy] (rows 0 .. min(rows, ldy)) = the round's product of x[T][ldx] on the weights at device address wa
+    void dense(const round_t& r, uint64_t wa, prof_cat cat, const float* x, size_t ldx, int T, float* y, size_t ldy) {
+        u8* b = io->data();
+        for (int s = 0; s < r.S; s++) {
+            u8* h = b + H_P + (size_t)s * r.xu * UNIT;
+            const int hv[4] = {OP_PROJ8 | (r.pk ? PACKED : 0), r.G, r.nc, r.nb};
+            std::memcpy(h, hv, sizeof(hv));
+            put_x8(h + X_OFF, x, T, ldx, s * r.nc * 256, r.nc * 256);
+        }
+        flush_lines(b + H_P, (size_t)r.S * r.xu * UNIT);
+        exec(proj_phase(r, wa), cat, (double)CH * r.w_ch);
+        for (int c = 0; c < CH; c++) flush_lines(b + ych(c), (size_t)r.yu() * Y_BYTES);
+        const int n = std::min<int>(r.rows(), (int)ldy);
+        if (r.S > 1)
+            for (int t = 0; t < T; t++) std::fill_n(y + (size_t)t * ldy, n, 0.0f);
+        for (int c = 0; c < CH; c++) {
+            const float* Y = reinterpret_cast<const float*>(b + ych(c));
+            for (int g = 0; g < r.G; g++)
+                for (int bb = 0; bb < r.nb; bb++) {
+                    const int u = ((c % r.cps()) * r.G + g) * r.nb + bb;
+                    if (16 * u >= n) continue;
+                    for (int t = 0; t < T; t++) {
+                        const float* src = Y + (size_t)(TOK * g + t) * Y_UNIT + 16 * bb;
+                        float* dst = y + (size_t)t * ldy + 16 * u;
+                        if (r.S > 1) for (int i = 0; i < 16; i++) dst[i] += src[i];
+                        else std::memcpy(dst, src, 16 * sizeof(float));
+                    }
+                }
+        }
+    }
+};
+
+npu_verify8::npu_verify8(npu_xclbin_manager& mgr, const std::string& xclbin, npu_decode& dec, const weights& w) : p_(std::make_unique<Impl>()) {
+    Impl& P = *p_;
+    const auto t0 = clk::now();
+    P.dec = &dec;
+    P.w = &w;
+    P.am = mgr.register_xclbin(xclbin);
+    // the decode's rounds; the mixers' weights stream padded as the decode's do (packed: no faster at 8 tokens either)
+    P.hcd_a = round_of(dec, npu_decode::HCD_A, false);
+    P.hcu_a = round_of(dec, npu_decode::HCU_A, false);
+    P.hcd_f = round_of(dec, npu_decode::HCD_F, false);
+    P.hcu_f = round_of(dec, npu_decode::HCU_F, false);
+    P.shgu = round_of(dec, npu_decode::SH_GU, true);
+    P.shd = round_of(dec, npu_decode::SH_D, true);
+    P.out = round_of(dec, npu_decode::O_PROJ, true);
+    P.in_g = round_of(dec, npu_decode::IN_G, true);
+    P.in_a = round_of(dec, npu_decode::IN_A, true);
+    if (P.hcd_a.K() != HCD || P.hcu_a.K() != HC_RANK || P.shgu.K() != D || P.shd.K() != SFF || P.out.K() != std::max(GVD, QD) || P.in_g.K() != D
+        || P.in_a.K() != D || P.in_g.rows() < IN_GDN || P.in_a.rows() < IN_ATTN)
+        throw std::runtime_error("qwen4_moe verify: the decode's rounds have other shapes");
+
+    int xu = X_UNITS_D, yu = E_YU;
+    for (const round_t* r : {&P.hcd_a, &P.hcu_a, &P.hcd_f, &P.hcu_f, &P.shgu, &P.shd, &P.out, &P.in_g, &P.in_a}) {
+        xu = std::max(xu, r->S * r->xu);
+        yu = std::max(yu, r->yu());
+    }
+    P.H_P = 0;
+    P.H_E = (size_t)xu * UNIT;
+    P.YD = P.H_E + (size_t)X_UNITS_D * UNIT;
+    P.YCH = yu;
+    P.P_CMD = (P.YD + (size_t)CH * yu * Y_BYTES + 4095) & ~(size_t)4095;
+    P.P_SINK_HDR = P.P_CMD + UNIT;
+    P.P_SINK_Y = P.P_SINK_HDR + UNIT;
+    P.C_HDR = P.P_SINK_Y + 4096;
+    P.io = P.bo(P.C_HDR + UNIT);
+    std::memset(P.io->data(), 0, P.io->size());
+    {
+        u8* b = P.io->data();
+        reinterpret_cast<int*>(b + P.P_CMD)[0] = OP_TOPK;       // [1] 0: the poll
+        reinterpret_cast<int*>(b + P.P_SINK_HDR)[0] = OP_SINK;  // of 0 units
+        int* ch = reinterpret_cast<int*>(b + P.C_HDR);
+        ch[0] = OP_TOPK; ch[1] = 1;                             // the address capture
+        reinterpret_cast<int*>(b + P.H_E)[0] = OP_EXPERT8;
+    }
+    P.io->sync_to_device();
+
+    static const int idle = std::getenv("Q4M_PERSIST_IDLE") ? std::atoi(std::getenv("Q4M_PERSIST_IDLE")) : 60000;
+    P.a_cap = P.cap_app();
+    P.a_pst = P.pst_app(idle);
+    P.dummy = P.bo(4096);
+    uint64_t a[4];
+    P.capture(dec.dense_buffer(NL), *P.dummy, *P.dummy, a);
+    P.d_io = a[0];
+    P.d_head = a[1];
+    for (int il = 0; il < NL; il++) {
+        P.capture(dec.dense_buffer(il), dec.experts_gate_up(il), dec.experts_down(il), a);
+        if (a[0] != P.d_io) throw std::runtime_error("qwen4_moe verify: the io buffer's captured address differs");
+        P.d_lbo.push_back(a[1]);
+        P.d_gu.push_back(a[2]);
+        P.d_dn.push_back(a[3]);
+    }
+    P.pst_run = P.a_pst->create_run(*P.io, *P.dummy);
+    std::fprintf(stderr, "qwen4_moe verify: io %llx, %d header units, y %d units per channel, setup %.1f s\n", (unsigned long long)P.d_io, xu, yu,
+                 std::chrono::duration<double>(clk::now() - t0).count());
+}
+
+npu_verify8::~npu_verify8() {
+    try {
+        p_->pst_end();
+    } catch (const std::exception& e) { std::fprintf(stderr, "qwen4_moe verify: %s\n", e.what()); }
+}
+
+void npu_verify8::idle() { p_->pst_end(); }
+
+void npu_verify8::hc(int il, int mixer, const float* xn, int T, float* gate) {
+    Impl& P = *p_;
+    if (T > MAX_T) throw std::runtime_error("qwen4_moe verify: a pass of more than 8 tokens");
+    const auto t0 = clk::now();
+    const bool f = mixer == 1;
+    const round_t &down = f ? P.hcd_f : P.hcd_a, &up = f ? P.hcu_f : P.hcu_a;
+    const uint64_t wa = mixer == 2 ? P.d_head : P.d_lbo[il];
+    float lo[TOK * HC_RANK];
+    P.dense(down, wa, P_HC, xn, HCD, T, lo, HC_RANK);
+    for (int i = 0; i < T * HC_RANK; i++) lo[i] = silu(lo[i]);
+    P.dense(up, wa, P_HC, lo, HC_RANK, T, gate, HCD);
+    P.pf[P_HC].total_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+}
+
+void npu_verify8::in_proj(int il, const float* x, int T, float* y) {
+    Impl& P = *p_;
+    if (T > MAX_T) throw std::runtime_error("qwen4_moe verify: a pass of more than 8 tokens");
+    const auto t0 = clk::now();
+    const bool at = is_attn(il);
+    P.dense(at ? P.in_a : P.in_g, P.d_lbo[il], P_IN, x, D, T, y, at ? IN_ATTN : IN_GDN);
+    P.pf[P_IN].total_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+}
+
+void npu_verify8::out_proj(int il, const float* o, int T, float* out) {
+    Impl& P = *p_;
+    if (T > MAX_T) throw std::runtime_error("qwen4_moe verify: a pass of more than 8 tokens");
+    const auto t0 = clk::now();
+    P.dense(P.out, P.d_lbo[il], P_OUT, o, P.out.K(), T, out, D);
+    P.pf[P_OUT].total_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+}
+
+void npu_verify8::moe(int il, const float* x, int T, const int* top, const float* topw, const float* sgate, float* out) {
+    Impl& P = *p_;
+    if (T > MAX_T) throw std::runtime_error("qwen4_moe verify: a pass of more than 8 tokens");
+    const auto t0 = clk::now();
+    // the shared expert: gate | up, h = silu(gate) up, down; out = sgate down
+    {
+        std::vector<float> gu((size_t)T * 2 * SFF), h((size_t)T * SFF);
+        P.dense(P.shgu, P.d_lbo[il], P_SH, x, D, T, gu.data(), 2 * SFF);
+        for (int t = 0; t < T; t++)
+            for (int i = 0; i < SFF; i++) h[(size_t)t * SFF + i] = silu(gu[(size_t)t * 2 * SFF + i]) * gu[(size_t)t * 2 * SFF + SFF + i];
+        P.dense(P.shd, P.d_lbo[il], P_SH, h.data(), SFF, T, out, D);
+        for (int t = 0; t < T; t++)
+            for (int d = 0; d < D; d++) out[(size_t)t * D + d] *= sgate[t];
+    }
+    // the routed experts: the distinct ones in waves of 8, one per column
+    u8* b = P.io->data();
+    put_x8(b + P.H_E + X_OFF, x, T, D, 0, D);
+    flush_lines(b + P.H_E, (size_t)X_UNITS_D * UNIT);
+    std::vector<int> ids;
+    for (int i = 0; i < T * TOPK; i++)
+        if (std::find(ids.begin(), ids.end(), top[i]) == ids.end()) ids.push_back(top[i]);
+    for (size_t w0 = 0; w0 < ids.size(); w0 += 8) {
+        const int n = (int)std::min<size_t>(8, ids.size() - w0);
+        P.exec(P.expert_phase(il, ids.data() + w0, n), P_EXP, (double)n * 2 * (GU_HALF + DN_HALF));
+        for (int j = 0; j < n; j++)
+            for (int r = 0; r < 2; r++) flush_lines(b + P.ych(j + 8 * r), (size_t)E_YU * Y_BYTES);
+        for (int t = 0; t < T; t++)
+            for (int k = 0; k < TOPK; k++) {
+                const int e = top[t * TOPK + k];
+                const int j = (int)(std::find(ids.begin() + w0, ids.begin() + w0 + n, e) - (ids.begin() + w0));
+                if (j >= n) continue;
+                const float wk = topw[t * TOPK + k];
+                for (int r = 0; r < 2; r++) {
+                    const float* y = reinterpret_cast<const float*>(b + P.ych(j + 8 * r));
+                    float* o = out + (size_t)t * D + 1024 * r;
+                    // row 64 g + i of the half: y[g 6 96 + 64 s + 8 ((i >> 1) & 7) + t], s = 4 (i >> 5) + 2 ((i >> 4) & 1) + (i & 1)
+                    for (int g = 0; g < 16; g++)
+                        for (int i = 0; i < 64; i++) {
+                            const int s = 4 * (i >> 5) + 2 * ((i >> 4) & 1) + (i & 1);
+                            o[64 * g + i] += wk * y[g * 6 * Y_UNIT + 64 * s + 8 * ((i >> 1) & 7) + t];
+                        }
+                }
+            }
+    }
+    P.pf[P_EXP].total_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+}
+
+void npu_verify8::print_profile(int passes) {
+    Impl& P = *p_;
+    if (passes <= 0) return;
+    double run = 0, total = 0;
+    for (const auto& p : P.pf) { run += p.run_ms; total += p.total_ms; }
+    std::fprintf(stderr, "npu verify profile, per pass (%d passes; experts' total includes the shared):\n  %-9s %7s %9s %9s %8s\n", passes, "product",
+                 "phases", "run ms", "total ms", "GB/s");
+    for (int c = 0; c < P_N; c++) {
+        const auto& p = P.pf[c];
+        if (!p.calls) continue;
+        std::fprintf(stderr, "  %-9s %7.1f %9.2f %9.2f %8.1f\n", PROF_NAME[c], (double)p.calls / passes, p.run_ms / passes, p.total_ms / passes,
+                     p.run_ms > 0 ? p.bytes / p.run_ms / 1e6 : 0.0);
+    }
+    std::fprintf(stderr, "  %-9s %7.1f %9.2f %9.2f; %.2f resident runs per pass, %ld after the watchdog\n", "sum", (double)P.phases / passes, run / passes,
+                 total / passes, (double)P.pst_runs / passes, P.pst_restarts);
+    for (auto& p : P.pf) p = Impl::prof{};
+    P.phases = P.pst_runs = P.pst_restarts = 0;
+}
+
+}  // namespace q4m

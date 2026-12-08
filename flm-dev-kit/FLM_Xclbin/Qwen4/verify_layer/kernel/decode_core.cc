@@ -23,7 +23,8 @@
 //                (rows 1024 row ..) over the whole h: 6 y units per group, its acc [s 8][r 8][token 8] fp32 (row
 //                32 b + 16 H + 2 r + par, s = 4 b + 2 H + par) back to back
 //   OP_TOPK      (core (0, 4) only) [1] 0: a command poll of the hub's persistent protocol: the header unit's first
-//                4608 bytes go to tk as they are, no y
+//                4608 bytes go to tk as they are, no y; [1] 1: the hub's address capture (args[15] = 3), its 8 words
+//                come back as one y unit
 
 #include "aie_kernel_utils.h"
 #include "common.hpp"
@@ -408,11 +409,19 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
         } else if (op == OP_TOPK) {
             _up_lock_acquire(TK_PROD);
             mem_barrier();
-            for (int i = 0; i < 4608; i += 64) aie::store_v((uint8*)tk + i, aie::load_v<64>(cur + i));
+            if (a1 == 0)
+                for (int i = 0; i < 4608; i += 64) aie::store_v((uint8*)tk + i, aie::load_v<64>(cur + i));
             mem_barrier();
             give();
             _up_lock_release(TK_CONS);
             _up_lock_acquire(TK_DONE);
+            if (a1) {   // the hub's address capture: its words at tk[256 ..] as one y unit
+                mem_barrier();
+                float* y = y_get();
+                aie::store_v(y, aie::load_v<16>((const float*)tk + 256));
+                y_put();
+                mem_barrier();
+            }
             _up_lock_release(TK_PROD);
 #endif
         } else {

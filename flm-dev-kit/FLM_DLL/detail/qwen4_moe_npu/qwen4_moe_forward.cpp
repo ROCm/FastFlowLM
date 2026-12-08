@@ -1705,8 +1705,9 @@ void model::forward(const int* ids, int T, float* head, const inputs& in) {
     }, T > 1);
     auto tr = [&](const char* what, int il, const float* v, int n) { trace(what, il, v, n, T); };
     mv_backend* const be = T == 1 ? be_ : nullptr;
-    mm_backend* const mm = T > 1 ? mm_ : nullptr;
+    mm_backend* const mm = T > 1 ? (T <= 8 && vb_ ? vb_ : mm_) : nullptr;
     if (be_ && T > 1) be_->idle();
+    if (vb_ && mm != vb_) vb_->idle();
     if (mm) mm->begin();
     // a decode pass: the PLE products on the side thread during layer 0 (1K decode: 0.73 ms per token off the host
     // path); a pass that throws waits for its side job (these or gdn_block's) before the ids go away

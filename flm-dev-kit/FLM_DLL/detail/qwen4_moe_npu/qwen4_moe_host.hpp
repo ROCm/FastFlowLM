@@ -228,6 +228,8 @@ public:
     virtual ~mm_backend() = default;
     /// \brief a pass starts: the device may have run something else since the last one
     virtual void begin() {}
+    /// \brief a pass on another backend follows: end anything resident on the device
+    virtual void idle() {}
     /// \brief gate[T][HCD] = up . silu(down . xn[T][HCD] / HC) (mixer as in mv_backend::hc)
     virtual void hc(int il, int mixer, const float* xn, int T, float* gate) = 0;
     /// \brief hc without the fp32 copies: the caller writes xn as bf16 to hc_x(T)[T][HCD] (nullptr: no such path; the
@@ -335,6 +337,8 @@ public:
     void set_backend(mv_backend* be) { be_ = be; }
     /// \brief passes of T > 1 tokens take their matrix products from be (null: the host); Q4M_NPU_CHECK as above
     void set_prefill_backend(mm_backend* be) { mm_ = be; }
+    /// \brief the backend of the passes of 2 .. 8 tokens (a speculative block's verify); null: the prefill backend's
+    void set_verify_backend(mm_backend* be) { vb_ = be; }
 
     /// \brief DFlash2 taps: while a sink is set, forward() writes, for every token t of the pass and k < N_TAP, the hidden
     ///        state of layer TAP_LAYERS[k] (layer TAP_LAYERS[k] + 1's attention mix of the 4 residual streams, as the draft was
@@ -352,6 +356,7 @@ private:
     std::unique_ptr<state> s_;
     mv_backend* be_ = nullptr;
     mm_backend* mm_ = nullptr;
+    mm_backend* vb_ = nullptr;
     int located_ = 0;
 };
 

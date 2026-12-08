@@ -17,6 +17,8 @@
 ///                    rollback to the prompt) beside 8 single-token decode passes (DFlash 2 verify cost)
 ///       --prefill X  with --npu: run the products of passes of more than one token on the NPU with the prefill
 ///                    overlay X (FLM_Xclbin/Qwen4/prefill_overlay)
+///       --verify X   with --npu: run the products of passes of 2 .. 8 tokens on the NPU with verify.xclbin X
+///                    (FLM_Xclbin/Qwen4/verify_layer); --verify8 then writes its first pass's 8 rows of top-100 to out
 #include <algorithm>
 #include <chrono>
 #include <functional>
@@ -33,6 +35,7 @@
 #include "../qwen4_moe_host.hpp"
 #include "../qwen4_moe_decode.hpp"
 #include "../qwen4_moe_prefill.hpp"
+#include "../qwen4_moe_verify.hpp"
 #include "../speculate/dflash2_draft.hpp"
 #include "npu_utils/flm_runtime.hpp"
 #include "npu_utils/npu_utils.hpp"
@@ -105,7 +108,7 @@ size_t write_logits(model& m, const std::string& key, const std::vector<int>& id
 
 /// \brief the cost of verifying 8 tokens: prefill the prompt, then N rounds of forward(8) + lm_head(8) + rollback
 void time_verify8(model& m, const std::string& key, const std::vector<int>& ids, int rounds, int chunk,
-                  const std::function<void()>& clear_profile) {
+                  const std::function<void()>& clear_profile, FILE* out) {
     using clk = std::chrono::steady_clock;
     const auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     m.reset();
@@ -119,6 +122,22 @@ void time_verify8(model& m, const std::string& key, const std::vector<int>& ids,
     std::vector<int> blk(8);
     for (int i = 0; i < 8; ++i) blk[i] = ids[ids.size() - 1 - i];
     double fwd = 0, lmh = 0, rb = 0, dec = 0;
+    const auto put_rows = [&](const std::string& k, const float* lgs) {   // as write_logits writes them
+        std::vector<int> idx(VOCAB);
+        for (int j = 0; j < 8; ++j) {
+            const float* lg = lgs + (size_t)j * VOCAB;
+            const float mx = *std::max_element(lg, lg + VOCAB);
+            double s = 0;
+            for (int i = 0; i < VOCAB; ++i) s += std::exp((double)lg[i] - mx);
+            const float lse = mx + (float)std::log(s);
+            std::iota(idx.begin(), idx.end(), 0);
+            std::partial_sort(idx.begin(), idx.begin() + 100, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
+            std::fprintf(out, "%s %zu", k.c_str(), ids.size() + j);
+            for (int q = 0; q < 100; ++q) std::fprintf(out, " %d:%.6f", idx[q], lg[idx[q]] - lse);
+            std::fprintf(out, "\n");
+        }
+        std::fflush(out);
+    };
     for (int r = 0; r < rounds + 1; ++r) {
         const auto t0 = clk::now();
         m.forward(blk.data(), 8, head.data());
@@ -127,14 +146,19 @@ void time_verify8(model& m, const std::string& key, const std::vector<int>& ids,
         const auto t2 = clk::now();
         m.load(snap);
         const auto t3 = clk::now();
+        if (r == 0 && out) put_rows(key, logits.data());   // the pass's rows (positions after the prompt)
         if (r == 0) continue;   // warm-up
         fwd += ms(t0, t1); lmh += ms(t1, t2); rb += ms(t2, t3);
     }
     m.set_chunk(1);
     for (int r = 0; r < rounds + 1; ++r) {
         const auto t0 = clk::now();
-        for (int i = 0; i < 8; ++i) m.run(blk.data() + i, 1, one.data());
+        for (int i = 0; i < 8; ++i) {
+            m.run(blk.data() + i, 1, one.data());
+            if (r == 0 && out) std::copy(one.begin(), one.end(), logits.begin() + (size_t)i * VOCAB);
+        }
         const auto t1 = clk::now();
+        if (r == 0 && out) put_rows(key + "_dec", logits.data());   // the same rows one token per pass
         m.load(snap);
         if (r > 0) dec += ms(t0, t1);
     }
@@ -228,13 +252,14 @@ void run_spec(model& m, q4m_dflash2::drafter& dr, const std::string& key, const 
 int main(int argc, char** argv) {
     bool logits = false;
     int chunk = 512, max_len = 4096, decode = 0, verify8 = 0, spec = 0;
-    std::string npu, prefill, draft_path;
+    std::string npu, prefill, verify, draft_path;
     std::vector<std::string> args;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--logits") logits = true;
         else if (a == "--npu" && i + 1 < argc) npu = argv[++i];
         else if (a == "--prefill" && i + 1 < argc) prefill = argv[++i];
+        else if (a == "--verify" && i + 1 < argc) verify = argv[++i];
         else if (a == "--chunk" && i + 1 < argc) chunk = std::stoi(argv[++i]);
         else if (a == "--max-len" && i + 1 < argc) max_len = std::stoi(argv[++i]);
         else if (a == "--verify8" && i + 1 < argc) verify8 = std::stoi(argv[++i]);
@@ -269,7 +294,8 @@ int main(int argc, char** argv) {
         std::unique_ptr<npu_xclbin_manager> mgr;
         std::unique_ptr<npu_decode> nd;
         std::unique_ptr<npu_prefill> np;
-        if (!prefill.empty() && npu.empty()) throw std::runtime_error("--prefill needs --npu (the weights are the decode's)");
+        std::unique_ptr<npu_verify8> nv;   // after nd: ends its resident run before nd's buffers go
+        if ((!prefill.empty() || !verify.empty()) && npu.empty()) throw std::runtime_error("--prefill needs --npu (the weights are the decode's)");
         if (!npu.empty()) {
             const auto tn = std::chrono::steady_clock::now();
             dev = std::make_unique<flm_rt::device>(0);
@@ -282,6 +308,11 @@ int main(int argc, char** argv) {
                 np = std::make_unique<npu_prefill>(*mgr, prefill, *nd);
                 m.set_prefill_backend(np.get());
                 std::printf("npu prefill: %s\n", prefill.c_str());
+            }
+            if (!verify.empty()) {
+                nv = std::make_unique<npu_verify8>(*mgr, verify, *nd, m.w());
+                m.set_verify_backend(nv.get());
+                std::printf("npu verify: %s\n", verify.c_str());
             }
         }
         std::unique_ptr<q4m_dflash2::drafter> dr;
@@ -307,11 +338,16 @@ int main(int argc, char** argv) {
             const std::vector<int> ids = prompts[key]["ids"].get<std::vector<int>>();
             if (spec > 0) {
                 run_spec(m, *dr, key, ids, spec, chunk, 248077);
+                if (nv && prof) nv->print_profile(1);
                 continue;
             }
             if (verify8 > 0) {
-                time_verify8(m, key, ids, verify8, chunk, [&] { if (np && prof) np->print_profile(1); });
+                time_verify8(m, key, ids, verify8, chunk, [&] {
+                    if (np && prof) np->print_profile(1);
+                    if (nv && prof) nv->print_profile(1);
+                }, args.size() > 2 ? out : nullptr);
                 if (np && prof) np->print_profile(verify8 + 1);
+                if (nv && prof) nv->print_profile(verify8 + 1);
                 continue;
             }
             const auto tk = std::chrono::steady_clock::now();
