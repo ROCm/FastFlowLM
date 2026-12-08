@@ -306,7 +306,8 @@ def openai_once(item: dict, api_key: str, temperature: float) -> dict:
     choice = data["choices"][0]
     if choice.get("finish_reason") == "length":
         raise RuntimeError("the answer hit max_tokens")
-    return json.loads(choice["message"]["content"])
+    # strict=False: a local model may put a raw newline inside the summary string
+    return json.loads(choice["message"]["content"], strict=False)
 
 
 def call_claude(item: dict, api_key: str) -> dict:
@@ -324,7 +325,7 @@ def call_claude(item: dict, api_key: str) -> dict:
     if data.get("stop_reason") == "max_tokens":
         raise RuntimeError("the answer hit max_tokens")
     text = "".join(b["text"] for b in data.get("content", []) if b.get("type") == "text")
-    return json.loads(text)
+    return json.loads(text, strict=False)
 
 
 # A narrowing label needs its word somewhere in the item: a small model otherwise picks
