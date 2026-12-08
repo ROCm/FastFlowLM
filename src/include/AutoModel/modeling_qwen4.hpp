@@ -36,6 +36,10 @@ private:
     /// \brief load and preprocess one image into the payload (file path or base64); false if it failed
     bool add_image(const std::string& img, bool base64, qwen4_moe_image_payload_t& payload);
 
+    /// \brief decode with the DFlash2 drafter (qwen4-dflash2): 8-token blocks verified in one pass
+    std::string _speculative_generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os,
+                                      std::function<bool()> is_cancelled);
+
 public:
     Qwen4(flm_rt::device* npu_device_inst);
 
@@ -50,6 +54,8 @@ public:
     bool supports_continue_final_message() const override {
         return true;
     }
+    std::string show_profile() override;
+    void clear_context() override;
 
     /// \brief enable_think / toggle_think / reasoning_effort and everything the base class handles
     /// \note reasoning_effort: "none" is off, "minimal" and "low" are low, "medium" and "high" are high,

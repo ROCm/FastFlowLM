@@ -2771,7 +2771,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             pre_is_gpt_oss = (family == "gpt-oss");
             pre_is_hy_memory = (family == "hy-memory");
             pre_reads_template_think = (family == "qwen3" || family == "qwen3.5" || family == "qwen3.5-dflash2" ||
-                                        family == "minicpm5" || family == "qwen4");
+                                        family == "minicpm5" || family == "qwen4" || family == "qwen4-dflash2");
             if (thinking_budget > 0) {
                 bool supported = false;
                 if (family == "qwen3") {

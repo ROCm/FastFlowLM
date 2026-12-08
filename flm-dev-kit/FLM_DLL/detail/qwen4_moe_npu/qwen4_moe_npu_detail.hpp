@@ -17,6 +17,8 @@
 #include "qwen4_moe_host.hpp"
 #include "qwen4_moe_image.hpp"
 #include "qwen4_moe_prefill.hpp"
+#include "qwen4_moe_verify.hpp"
+#include "speculate/dflash2_draft.hpp"
 
 namespace q4m {
 
@@ -100,6 +102,8 @@ struct qwen4_moe_npu::Impl {
     // the matrix products on the NPU (null: the host); prefill reads the decode's weight buffers, so it goes first
     std::unique_ptr<q4m::npu_decode> dec;
     std::unique_ptr<q4m::npu_prefill> pre;
+    // the verify of a speculative block (8 rows) on verify.xclbin: built with the drafter, on the decode's buffers
+    std::unique_ptr<q4m::npu_verify8> ver;
     // the vision tower (null: a text-only package); the image rows of the whole sequence, for a host replay
     std::unique_ptr<Qwen4_MOEVLImageEncoder> vision;
     std::vector<q4m::u16> seq_rows;   // [image tokens so far][D] bf16
@@ -107,6 +111,30 @@ struct qwen4_moe_npu::Impl {
     buffer<bf16> logits;   // vocab_size; forward() / prefill() return a view of it
 
     std::unique_ptr<q4m::saved_context> legacy;   // checkpoint()'s copy
+
+    // ---- speculation (DFlash2) ----
+    static constexpr int BLOCK = q4m_dflash2::BLOCK;
+    static constexpr int TAP_ROW = q4m::model::N_TAP * q4m::D;   // floats of one position's taps
+    static constexpr int TAP_WINDOW = 2048;                       // the drafter's sliding window
+    std::unique_ptr<q4m_dflash2::drafter> df;   // null: no draft package (or it failed to load)
+    bool df_broken = false;          // a drafter or verify run failed: decode one token at a time from then on
+    bool df_reset_pending = false;   // the sequence changed under the drafter (a restore): it starts over
+    // the taps of positions [taps_lo, taps_hi) not in the drafter yet ([TAP_WINDOW][N_TAP][D]): the prompt's last
+    // TAP_WINDOW positions and the tokens forward() ran; a verify's rows go to the drafter in the same cycle
+    std::vector<float> taps;
+    int taps_lo = 0, taps_hi = 0;
+    std::vector<float> df_anchor_emb, df_mask_emb, spec_head, spec_logits;
+    int spec_logit_rows = 0;
+    bool spec_prime_pending = false;   // a prefill ran since the last cycle: its taps' extend is prompt work
+    uint64_t spec_last_prime_us = 0;
+    std::vector<int> stop_tokens;
+    std::function<int(int, const float*, int)> spec_chooser;
+    struct spec_counters {
+        uint64_t cycles = 0, drafted = 0, accepted = 0, tokens = 0, declines = 0, restarts = 0;
+        uint64_t prime_cycles = 0, prime_rows = 0, prime_us = 0, extend_rows = 0;
+        uint64_t extend_us = 0, draft_us = 0, verify_us = 0, commit_us = 0, cycle_us = 0;
+        uint64_t hist[BLOCK] = {};
+    } sc;
     q4m::compute_thread compute;   // runs model.run(); see compute_thread
 
     Impl(LM_Config config, npu_xclbin_manager* npu, qwen4_moe_npu* parent, int MAX_L);
@@ -127,6 +155,18 @@ struct qwen4_moe_npu::Impl {
     ///        grid; the text after it continues at t + max(grid_h, grid_w) / 2, which `next` gets after the last id.
     void image_inputs(const std::vector<int>& ids, const qwen4_moe_image_payload_t* payload, std::vector<int>& pos,
                       std::vector<q4m::u16>& rows, int& next);
+
+    /// \brief after the load: the drafter of config draft_model_path (FLM_DFLASH_PATH overrides, FLM_DFLASH=0 skips it)
+    ///        and the verify backend; a warning and plain decoding when either is missing
+    void load_drafter();
+    /// \brief the taps of the run of n tokens at the current position go to `taps` (nullptr: the run leaves none)
+    float* tap_sink_for(int n);
+    /// \brief the sequence is now L tokens the drafter did not see run: it starts over from there
+    void forget_drafter_context(int L);
+    /// \brief one speculate() on the compute thread
+    void speculate_cycle(int last_token, int max_draft, std::vector<int>& out);
+    std::string spec_stats_line() const;
+    std::string spec_timing_block() const;
 
     /// \brief logits_f32 -> logits
     buffer<bf16>& publish_logits();

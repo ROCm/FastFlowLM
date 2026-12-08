@@ -1,7 +1,7 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # Portions of this file consist of AI-generated content.
 #
-# Qwen4-35B-A3B decode overlay. make kernel | bitstream | host
+# Qwen4-35B-A3B verify overlay (blocks of 8 tokens). make kernel | bitstream | host
 
 include makefiles/common.mk
 HOME_DIR := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))

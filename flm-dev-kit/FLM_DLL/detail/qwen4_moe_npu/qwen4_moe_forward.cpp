@@ -381,8 +381,8 @@ struct model::state {
     // its rows here, and the delta states it ends with (spec_commit keeps all T tokens: swapped in)
     struct spec_pass {
         bool armed = false, on = false;
-        int P0 = 0, T = 0;
-        std::vector<float> qkv[NL];            // [T][GCONV_CH]: the raw q, k, v (the conv ring's rows)
+        int P0 = 0, T = 0, next0 = 0;          // next0: next_pos before the pass
+        std::vector<float> qkv[NL];           // [T][GCONV_CH]: the raw q, k, v (the conv ring's rows)
         std::vector<float> c[NL];              // [T][GCONV_CH]: the conv'd q, k, v (the delta rule's input)
         std::vector<float> al[NL], be[NL];     // [T][GV_H]
         std::vector<float> ssm[NL];            // the delta states after all T tokens
@@ -1742,6 +1742,16 @@ void model::spec_commit(int keep) {
     s.next_pos = s.pos[(size_t)(P0 + keep - 1) * 3] + 1;
 }
 
+void model::spec_cancel() {
+    state& s = *s_;
+    s.spec.armed = false;
+    if (!s.spec.on) return;
+    // the recurrent state is the one the pass found; its rows are past the length again
+    s.spec.on = false;
+    s.tokens.resize((size_t)s.spec.P0);
+    s.next_pos = s.spec.next0;
+}
+
 void model::forward(const int* ids, int T, float* head, const inputs& in) {
     static host_prof hp1, hpn;
     host_prof& hp = T == 1 ? hp1 : hpn;
@@ -1761,6 +1771,7 @@ void model::forward(const int* ids, int T, float* head, const inputs& in) {
     s.spec.armed = false;
     s.spec.P0 = P0;
     s.spec.T = T;
+    s.spec.next0 = s.next_pos;
     // the pass's positions (rope reads them from the state)
     int* const pos = s.pos.data() + (size_t)P0 * 3;
     for (int t = 0; t < T; t++)

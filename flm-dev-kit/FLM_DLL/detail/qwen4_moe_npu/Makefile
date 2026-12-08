@@ -86,8 +86,10 @@ endif
 # files are emitted next to the objects and -include picks up header changes.
 LOCAL_SOURCES = $(wildcard *.cpp)
 VISION_SOURCES = $(wildcard ../vision_common/*.cpp)
+SPEC_SOURCES = $(wildcard speculate/*.cpp)
 OBJS = $(patsubst %.cpp,$(LIB_DIR)/%.o,$(LOCAL_SOURCES))
 OBJS += $(patsubst %.cpp,$(LIB_DIR)/vision_%.o,$(notdir $(VISION_SOURCES)))
+OBJS += $(patsubst %.cpp,$(LIB_DIR)/spec_%.o,$(notdir $(SPEC_SOURCES)))
 DEPS := $(OBJS:.o=.d)
 
 all: directories $(TARGET)
@@ -102,6 +104,9 @@ $(LIB_DIR)/%.o: %.cpp
 	$(CXX) $(CXX_FLAGS) -c -o $@ $<
 
 $(LIB_DIR)/vision_%.o: ../vision_common/%.cpp
+	$(CXX) $(CXX_FLAGS) -c -o $@ $<
+
+$(LIB_DIR)/spec_%.o: speculate/%.cpp
 	$(CXX) $(CXX_FLAGS) -c -o $@ $<
 
 $(TARGET): $(OBJS)

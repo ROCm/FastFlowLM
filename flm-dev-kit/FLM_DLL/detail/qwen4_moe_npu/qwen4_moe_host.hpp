@@ -318,6 +318,9 @@ public:
     ///        keep tokens (1 .. T), as if only they had run. Instead of save() + load() + forward() of the kept tokens.
     void spec_begin();
     void spec_commit(int keep);
+    /// \brief drop the speculative block (or an armed one) whole: the sequence is the one before it (a pass that
+    ///        failed, or a chooser that threw)
+    void spec_cancel();
 
     using inputs = pass_inputs;
 
