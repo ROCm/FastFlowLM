@@ -135,7 +135,16 @@ struct qwen4_moe_npu::Impl {
         uint64_t prime_cycles = 0, prime_rows = 0, prime_us = 0, extend_rows = 0;
         uint64_t extend_us = 0, draft_us = 0, verify_us = 0, commit_us = 0, cycle_us = 0;
         uint64_t hist[BLOCK] = {};
+        uint64_t guarded = 0;   // speculate() calls the guard turned down: the caller decoded one token instead
     } sc;
+    // Adaptive guard (see guard_allows): a cycle is only worth it while it commits more tokens than plain decoding would
+    // in its time. FLM_DFLASH_GUARD=0 always speculates.
+    static constexpr double GUARD_START = 3.0, GUARD_BREAK_EVEN = 2.6;
+    struct spec_guard_t {
+        bool off = false;
+        double ema_tokens = GUARD_START;   // running mean of the tokens a full block commits, optimistic per prompt
+        int plain_since = 0;               // forward() calls since the last cycle (probe trigger)
+    } guard;
     q4m::compute_thread compute;   // runs model.run(); see compute_thread
 
     Impl(LM_Config config, npu_xclbin_manager* npu, qwen4_moe_npu* parent, int MAX_L);
@@ -166,6 +175,8 @@ struct qwen4_moe_npu::Impl {
     void forget_drafter_context(int L);
     /// \brief the drafter's context up to pos: the kept taps go in (or it starts over at pos); returns the rows extended
     int sync_drafter(int pos);
+    /// \brief whether the next cycle can beat plain decoding, by the running mean of the tokens per cycle
+    bool guard_allows() const;
     /// \brief one speculate() on the compute thread
     void speculate_cycle(int last_token, int max_draft, std::vector<int>& out);
     std::string spec_stats_line() const;

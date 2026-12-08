@@ -193,6 +193,9 @@ void apply_tls(CURL* curl, const TlsSettings& tls) {
     }
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, tls.verify_peer);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, tls.verify_host);
+    // a CA bundle path compiled into libcurl that this system does not have (#1288)
+    static const std::string ca_bundle = curl_ca_bundle(curl_version_info(CURLVERSION_NOW), CURLVERSION_SEVENTH);
+    if (!ca_bundle.empty()) curl_easy_setopt(curl, CURLOPT_CAINFO, ca_bundle.c_str());
     long options = 0;
     if (tls.native_ca) options |= CURLSSLOPT_NATIVE_CA;
     if (tls.revoke_best_effort) options |= CURLSSLOPT_REVOKE_BEST_EFFORT;
