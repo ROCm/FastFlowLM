@@ -230,6 +230,7 @@ void qwen4_moe_npu::load_weights(Q4NX& q4nx) {
 buffer<bf16> qwen4_moe_npu::forward(int ids) {
     Impl* d = this->_impl;
     d->run(&ids, 1);
+    d->guard.plain_since++;
     return d->publish_logits();
 }
 
@@ -242,6 +243,9 @@ buffer<bf16> qwen4_moe_npu::prefill(std::vector<int>& ids, void* payload) {
     d->compute.call([&] { d->image_inputs(ids, (const qwen4_moe_image_payload_t*)payload, pos, rows, next); });
     d->run(ids.data(), (int)ids.size(), pos.empty() ? nullptr : pos.data(), rows, next);
     d->spec_prime_pending = true;
+    // a new prompt: the guard starts optimistic again (acceptance depends on the prompt far more than on the session)
+    d->guard.ema_tokens = Impl::GUARD_START;
+    d->guard.plain_since = 0;
     return d->publish_logits();
 }
 
@@ -282,6 +286,7 @@ void qwen4_moe_npu::Impl::load_drafter() {
         header_print("FLM", "FLM_DFLASH=0 -- not loading the DFlash2 drafter");
         return;
     }
+    if (const char* g = std::getenv("FLM_DFLASH_GUARD"); g && std::strcmp(g, "0") == 0) this->guard.off = true;
     auto warn = [](const std::string& why) {
         header_print_r("WARNING", "qwen4_moe: the DFlash2 drafter is not loaded (" + why + "): decoding one token at a time");
     };
@@ -364,6 +369,18 @@ int qwen4_moe_npu::Impl::sync_drafter(int pos) {
     return ext_rows;
 }
 
+bool qwen4_moe_npu::Impl::guard_allows() const {
+    const spec_guard_t& g = this->guard;
+    if (g.off) return true;
+    // A cycle that commits n tokens pays off when n * t_plain > t_cycle: a plain step is about 67 ms and a cycle about
+    // 176 ms (draft 18, verify 155, commit 3), so the break-even is GUARD_BREAK_EVEN tokens per cycle. The costs are fixed,
+    // not measured, so the guard's choices (and with them greedy text: the verify rows round differently from a plain
+    // step) depend on the tokens alone, never on timing. The running mean of the tokens per cycle (reset per prompt,
+    // optimistic start) decides, 5% below break-even tolerated since a cycle's count is very noisy (1..8). Every 48
+    // plain steps one cycle is let through to measure again.
+    return g.ema_tokens >= 0.95 * GUARD_BREAK_EVEN || g.plain_since >= 48;
+}
+
 void qwen4_moe_npu::Impl::speculate_cycle(int last_token, int max_draft, std::vector<int>& out) {
     using clk = std::chrono::steady_clock;
     auto us = [](clk::time_point a, clk::time_point b) {
@@ -375,6 +392,10 @@ void qwen4_moe_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
     if (!this->df || this->df_broken || !this->ver || !this->dec || k <= 0 || pos <= 0 || pos + BLOCK > this->MAX_L ||
         last_token < 0 || last_token >= VOCAB) {
         this->sc.declines++;
+        return;
+    }
+    if (!this->guard_allows()) {
+        this->sc.guarded++;
         return;
     }
     const auto t0 = clk::now();
@@ -480,6 +501,13 @@ void qwen4_moe_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
         this->sc.extend_rows += ext_rows;
         this->sc.cycle_us += us(t0, t4);
     }
+    // the guard: how the drafter does (stop tokens and the short blocks near the length limit aside)
+    spec_guard_t& g = this->guard;
+    if (k == BLOCK - 1) {
+        const double alpha = g.plain_since >= 48 ? 0.3 : 0.1;   // a probe after a plain stretch counts more
+        g.ema_tokens = (1.0 - alpha) * g.ema_tokens + alpha * (acc_stat + 1);
+    }
+    g.plain_since = 0;
     this->spec_prime_pending = false;
 }
 
@@ -490,6 +518,8 @@ std::string qwen4_moe_npu::Impl::spec_stats_line() const {
                   100.0 * this->sc.accepted / std::max<uint64_t>(1, this->sc.drafted));
     std::string s(buf);
     if (this->sc.declines) s += ", " + std::to_string((unsigned long long)this->sc.declines) + " declined";
+    if (this->sc.guarded)
+        s += ", " + std::to_string((unsigned long long)this->sc.guarded) + " tokens decoded plainly (acceptance too low to pay off)";
     return s;
 }
 
@@ -635,6 +665,9 @@ int qwen4_moe_npu::Impl::write_context(const saved_context& c, bool rows_only) {
     }
     this->seq_rows.resize(head);
     this->seq_rows.insert(this->seq_rows.end(), c.rows.begin(), c.rows.end());
+    // another sequence: the guard starts optimistic again, as after a prefill
+    this->guard.ema_tokens = GUARD_START;
+    this->guard.plain_since = 0;
     return L;
 }
 
