@@ -15,11 +15,14 @@
 #include <utility>
 
 namespace {
-/// \brief serving minicpm-v-4.7-q80: parallel shots (8 slots) and the one-parse chat body are on unless the caller set
-///        FLM_MINICPM_V_BATCH / FLM_MINICPM_V_PARSE_ONCE; any other model keeps today's defaults (both off)
+/// \brief serving minicpm-v-4.7-q80: parallel shots (8 slots), the one-parse chat body and vision groups of 8 are on
+///        unless the caller set FLM_MINICPM_V_BATCH / FLM_MINICPM_V_PARSE_ONCE / FLM_MINICPM_V_VISION_AHEAD; any other
+///        model keeps today's defaults (all off)
 void minicpm_v_q80_serve_defaults(const std::string& model_tag) {
     if (std::string_view(model_tag).rfind("minicpm-v-4.7-q80", 0) != 0) return;
-    const std::pair<const char*, const char*> defaults[] = {{"FLM_MINICPM_V_BATCH", "8"}, {"FLM_MINICPM_V_PARSE_ONCE", "1"}};
+    const std::pair<const char*, const char*> defaults[] = {{"FLM_MINICPM_V_BATCH", "8"},
+                                                              {"FLM_MINICPM_V_PARSE_ONCE", "1"},
+                                                              {"FLM_MINICPM_V_VISION_AHEAD", "8"}};
     for (const auto& [name, value] : defaults) {
         if (std::getenv(name) != nullptr) continue;
 #ifdef _WIN32
@@ -40,6 +43,14 @@ void minicpm_v_q80_serve_defaults(const std::string& model_tag) {
 std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader& downloader, program_args_t& args,
                                             flm_rt::device* npu_device) {
     minicpm_v_q80_serve_defaults(args.model_tag);
+    if (const int slots = RestHandler::minicpm_v_batch_slots(); slots >= 2 && !args.socket_given) {
+        // one connection for every request the server may hold: the batch's shared leases plus the waiting queue
+        const size_t wanted = static_cast<size_t>(2 * slots + 2) + args.max_npu_queue;
+        if (args.max_socket_connections < wanted) {
+            args.max_socket_connections = wanted;
+            header_print("FLM", "FLM_MINICPM_V_BATCH: up to " << wanted << " socket connections (--socket to change)");
+        }
+    }
     auto server = std::make_unique<WebServer>(args.host, args.port, args.cors);
     server->set_allow_request_half_close(args.allow_request_half_close);
     server->set_idle_timeout(std::chrono::seconds(args.idle_timeout));
