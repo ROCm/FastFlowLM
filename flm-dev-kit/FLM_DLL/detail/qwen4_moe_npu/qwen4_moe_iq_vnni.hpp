@@ -633,15 +633,10 @@ inline void eval_iq23_row_vnni(float* out_m, const uint8_t* w_row_bytes, const Q
     const int n_sb = cols / 256;
 #if Q4M_VNNI_AVX512
     const __m512i v_zero = _mm512_setzero_si512();
-    // Keep 512-bit vector accumulators when M_TOK <= 4 (zero per-superblock hsum);
-    // switch to scalar float accumulators for larger M_TOK to avoid ZMM register spilling.
-    constexpr bool VEC_ACC = (M_TOK <= 4);
+    // Always accumulate in 512-bit vector floats regardless of M_TOK so rounding is
+    // strictly batch/chunk-size invariant (prefix cache ON vs OFF stays bit-exact).
     __m512 acc_v[M_TOK];
-    float acc_s[M_TOK];
-    for (int m = 0; m < M_TOK; ++m) {
-        if constexpr (VEC_ACC) acc_v[m] = _mm512_setzero_ps();
-        else acc_s[m] = 0.0f;
-    }
+    for (int m = 0; m < M_TOK; ++m) acc_v[m] = _mm512_setzero_ps();
     for (int b = 0; b < n_sb; ++b) {
         const Block& sb = w_row[b];
         const float d_sb = iq_f16_to_f32(sb.d) * Traits::SCALE_MUL;
@@ -660,17 +655,10 @@ inline void eval_iq23_row_vnni(float* out_m, const uint8_t* w_row_bytes, const Q
             }
         }
         for (int m = 0; m < M_TOK; ++m) {
-            if constexpr (VEC_ACC) {
-                acc_v[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sb_acc[m]), _mm512_set1_ps(d_sb * xq[m]->d[b]), acc_v[m]);
-            } else {
-                acc_s[m] += static_cast<float>(_mm512_reduce_add_epi32(sb_acc[m])) * (d_sb * xq[m]->d[b]);
-            }
+            acc_v[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sb_acc[m]), _mm512_set1_ps(d_sb * xq[m]->d[b]), acc_v[m]);
         }
     }
-    for (int m = 0; m < M_TOK; ++m) {
-        if constexpr (VEC_ACC) out_m[m] = _mm512_reduce_add_ps(acc_v[m]);
-        else out_m[m] = acc_s[m];
-    }
+    for (int m = 0; m < M_TOK; ++m) out_m[m] = _mm512_reduce_add_ps(acc_v[m]);
 #else
     for (int m = 0; m < M_TOK; ++m) out_m[m] = 0.0f;
     float w256[256];
@@ -699,12 +687,10 @@ inline void eval_iq23_dual_row_vnni(
     const auto* w1_row = reinterpret_cast<const Block*>(w1_bytes);
     const int n_sb = cols / 256;
     const __m512i v_zero = _mm512_setzero_si512();
-    constexpr bool VEC_ACC = (M_TOK <= 2);
     __m512 acc0_v[M_TOK], acc1_v[M_TOK];
-    float acc0_s[M_TOK], acc1_s[M_TOK];
     for (int m = 0; m < M_TOK; ++m) {
-        if constexpr (VEC_ACC) { acc0_v[m] = _mm512_setzero_ps(); acc1_v[m] = _mm512_setzero_ps(); }
-        else { acc0_s[m] = 0.0f; acc1_s[m] = 0.0f; }
+        acc0_v[m] = _mm512_setzero_ps();
+        acc1_v[m] = _mm512_setzero_ps();
     }
     for (int b = 0; b < n_sb; ++b) {
         const Block& sb0 = w0_row[b];
@@ -731,23 +717,13 @@ inline void eval_iq23_dual_row_vnni(
         }
         for (int m = 0; m < M_TOK; ++m) {
             const float dx = xq[m]->d[b];
-            if constexpr (VEC_ACC) {
-                acc0_v[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sba0[m]), _mm512_set1_ps(d0_sb * dx), acc0_v[m]);
-                acc1_v[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sba1[m]), _mm512_set1_ps(d1_sb * dx), acc1_v[m]);
-            } else {
-                acc0_s[m] += static_cast<float>(_mm512_reduce_add_epi32(sba0[m])) * (d0_sb * dx);
-                acc1_s[m] += static_cast<float>(_mm512_reduce_add_epi32(sba1[m])) * (d1_sb * dx);
-            }
+            acc0_v[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sba0[m]), _mm512_set1_ps(d0_sb * dx), acc0_v[m]);
+            acc1_v[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sba1[m]), _mm512_set1_ps(d1_sb * dx), acc1_v[m]);
         }
     }
     for (int m = 0; m < M_TOK; ++m) {
-        if constexpr (VEC_ACC) {
-            out0_m[m] = _mm512_reduce_add_ps(acc0_v[m]);
-            out1_m[m] = _mm512_reduce_add_ps(acc1_v[m]);
-        } else {
-            out0_m[m] = acc0_s[m];
-            out1_m[m] = acc1_s[m];
-        }
+        out0_m[m] = _mm512_reduce_add_ps(acc0_v[m]);
+        out1_m[m] = _mm512_reduce_add_ps(acc1_v[m]);
     }
 #else
     eval_iq23_row_vnni<FMT, M_TOK>(out0_m, w0_bytes, xq, cols);
@@ -764,11 +740,10 @@ inline void eval_iq1_s_row_vnni(float* out_m, const uint8_t* w_row_bytes, const 
     const int n_sb = cols / 256;
 #if Q4M_VNNI_AVX512
     const __m512i v_zero = _mm512_setzero_si512();
-    constexpr bool VEC_ACC = (M_TOK <= 4);
     __m512 acc_v[M_TOK];
     float acc_s[M_TOK];
     for (int m = 0; m < M_TOK; ++m) {
-        if constexpr (VEC_ACC) acc_v[m] = _mm512_setzero_ps();
+        acc_v[m] = _mm512_setzero_ps();
         acc_s[m] = 0.0f;
     }
     for (int b = 0; b < n_sb; ++b) {
@@ -797,18 +772,11 @@ inline void eval_iq1_s_row_vnni(float* out_m, const uint8_t* w_row_bytes, const 
         }
         for (int m = 0; m < M_TOK; ++m) {
             const float ddx = d_sb * xq[m]->d[b];
-            if constexpr (VEC_ACC) {
-                acc_v[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sb_acc[m]), _mm512_set1_ps(ddx), acc_v[m]);
-                acc_s[m] += (0.125f * static_cast<float>(bias_i32[m])) * ddx;
-            } else {
-                acc_s[m] += (static_cast<float>(_mm512_reduce_add_epi32(sb_acc[m])) + 0.125f * static_cast<float>(bias_i32[m])) * ddx;
-            }
+            acc_v[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sb_acc[m]), _mm512_set1_ps(ddx), acc_v[m]);
+            acc_s[m] = std::fma(0.125f * static_cast<float>(bias_i32[m]), ddx, acc_s[m]);
         }
     }
-    for (int m = 0; m < M_TOK; ++m) {
-        if constexpr (VEC_ACC) out_m[m] = _mm512_reduce_add_ps(acc_v[m]) + acc_s[m];
-        else out_m[m] = acc_s[m];
-    }
+    for (int m = 0; m < M_TOK; ++m) out_m[m] = _mm512_reduce_add_ps(acc_v[m]) + acc_s[m];
 #else
     for (int m = 0; m < M_TOK; ++m) out_m[m] = 0.0f;
     float w256[256];
@@ -835,12 +803,13 @@ inline void eval_iq1_s_dual_row_vnni(
     const auto* w1_row = reinterpret_cast<const BlockIQ1S*>(w1_bytes);
     const int n_sb = cols / 256;
     const __m512i v_zero = _mm512_setzero_si512();
-    constexpr bool VEC_ACC = (M_TOK <= 2);
     __m512 acc0_v[M_TOK], acc1_v[M_TOK];
     float acc0_s[M_TOK], acc1_s[M_TOK];
     for (int m = 0; m < M_TOK; ++m) {
-        if constexpr (VEC_ACC) { acc0_v[m] = _mm512_setzero_ps(); acc1_v[m] = _mm512_setzero_ps(); }
-        acc0_s[m] = 0.0f; acc1_s[m] = 0.0f;
+        acc0_v[m] = _mm512_setzero_ps();
+        acc1_v[m] = _mm512_setzero_ps();
+        acc0_s[m] = 0.0f;
+        acc1_s[m] = 0.0f;
     }
     for (int b = 0; b < n_sb; ++b) {
         const BlockIQ1S& sb0 = w0_row[b];
@@ -876,25 +845,15 @@ inline void eval_iq1_s_dual_row_vnni(
         for (int m = 0; m < M_TOK; ++m) {
             const float dx = xq[m]->d[b];
             const float d0 = d0_sb * dx, d1 = d1_sb * dx;
-            if constexpr (VEC_ACC) {
-                acc0_v[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sba0[m]), _mm512_set1_ps(d0), acc0_v[m]);
-                acc1_v[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sba1[m]), _mm512_set1_ps(d1), acc1_v[m]);
-                acc0_s[m] += (0.125f * static_cast<float>(bi0[m])) * d0;
-                acc1_s[m] += (0.125f * static_cast<float>(bi1[m])) * d1;
-            } else {
-                acc0_s[m] += (static_cast<float>(_mm512_reduce_add_epi32(sba0[m])) + 0.125f * static_cast<float>(bi0[m])) * d0;
-                acc1_s[m] += (static_cast<float>(_mm512_reduce_add_epi32(sba1[m])) + 0.125f * static_cast<float>(bi1[m])) * d1;
-            }
+            acc0_v[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sba0[m]), _mm512_set1_ps(d0), acc0_v[m]);
+            acc1_v[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sba1[m]), _mm512_set1_ps(d1), acc1_v[m]);
+            acc0_s[m] = std::fma(0.125f * static_cast<float>(bi0[m]), d0, acc0_s[m]);
+            acc1_s[m] = std::fma(0.125f * static_cast<float>(bi1[m]), d1, acc1_s[m]);
         }
     }
     for (int m = 0; m < M_TOK; ++m) {
-        if constexpr (VEC_ACC) {
-            out0_m[m] = _mm512_reduce_add_ps(acc0_v[m]) + acc0_s[m];
-            out1_m[m] = _mm512_reduce_add_ps(acc1_v[m]) + acc1_s[m];
-        } else {
-            out0_m[m] = acc0_s[m];
-            out1_m[m] = acc1_s[m];
-        }
+        out0_m[m] = _mm512_reduce_add_ps(acc0_v[m]) + acc0_s[m];
+        out1_m[m] = _mm512_reduce_add_ps(acc1_v[m]) + acc1_s[m];
     }
 #else
     eval_iq1_s_row_vnni<M_TOK>(out0_m, w0_bytes, xq, cols);
@@ -908,11 +867,10 @@ inline void eval_iq1_m_row_vnni(float* out_m, const uint8_t* w_row_bytes, const 
     const int n_sb = cols / 256;
 #if Q4M_VNNI_AVX512
     const __m512i v_zero = _mm512_setzero_si512();
-    constexpr bool VEC_ACC = (M_TOK <= 4);
     __m512 acc_v[M_TOK];
     float acc_s[M_TOK];
     for (int m = 0; m < M_TOK; ++m) {
-        if constexpr (VEC_ACC) acc_v[m] = _mm512_setzero_ps();
+        acc_v[m] = _mm512_setzero_ps();
         acc_s[m] = 0.0f;
     }
     for (int b = 0; b < n_sb; ++b) {
@@ -942,18 +900,11 @@ inline void eval_iq1_m_row_vnni(float* out_m, const uint8_t* w_row_bytes, const 
         for (int m = 0; m < M_TOK; ++m) {
             const float ddx = d_sb * xq[m]->d[b];
             const float bias_term = 0.125f * static_cast<float>(iq_hsum_i32x4(bi[m]));
-            if constexpr (VEC_ACC) {
-                acc_v[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sb_acc[m]), _mm512_set1_ps(ddx), acc_v[m]);
-                acc_s[m] += bias_term * ddx;
-            } else {
-                acc_s[m] += (static_cast<float>(_mm512_reduce_add_epi32(sb_acc[m])) + bias_term) * ddx;
-            }
+            acc_v[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sb_acc[m]), _mm512_set1_ps(ddx), acc_v[m]);
+            acc_s[m] = std::fma(bias_term, ddx, acc_s[m]);
         }
     }
-    for (int m = 0; m < M_TOK; ++m) {
-        if constexpr (VEC_ACC) out_m[m] = _mm512_reduce_add_ps(acc_v[m]) + acc_s[m];
-        else out_m[m] = acc_s[m];
-    }
+    for (int m = 0; m < M_TOK; ++m) out_m[m] = _mm512_reduce_add_ps(acc_v[m]) + acc_s[m];
 #else
     for (int m = 0; m < M_TOK; ++m) out_m[m] = 0.0f;
     float w256[256];
@@ -980,12 +931,13 @@ inline void eval_iq1_m_dual_row_vnni(
     const auto* w1_row = reinterpret_cast<const BlockIQ1M*>(w1_bytes);
     const int n_sb = cols / 256;
     const __m512i v_zero = _mm512_setzero_si512();
-    constexpr bool VEC_ACC = (M_TOK <= 2);
     __m512 acc0_v[M_TOK], acc1_v[M_TOK];
     float acc0_s[M_TOK], acc1_s[M_TOK];
     for (int m = 0; m < M_TOK; ++m) {
-        if constexpr (VEC_ACC) { acc0_v[m] = _mm512_setzero_ps(); acc1_v[m] = _mm512_setzero_ps(); }
-        acc0_s[m] = 0.0f; acc1_s[m] = 0.0f;
+        acc0_v[m] = _mm512_setzero_ps();
+        acc1_v[m] = _mm512_setzero_ps();
+        acc0_s[m] = 0.0f;
+        acc1_s[m] = 0.0f;
     }
     for (int b = 0; b < n_sb; ++b) {
         uint16_t sc0[4], sc1[4];
@@ -1024,25 +976,15 @@ inline void eval_iq1_m_dual_row_vnni(
             const float d0 = d0_sb * dx, d1 = d1_sb * dx;
             const float b0 = 0.125f * static_cast<float>(iq_hsum_i32x4(bi0[m]));
             const float b1 = 0.125f * static_cast<float>(iq_hsum_i32x4(bi1[m]));
-            if constexpr (VEC_ACC) {
-                acc0_v[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sba0[m]), _mm512_set1_ps(d0), acc0_v[m]);
-                acc1_v[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sba1[m]), _mm512_set1_ps(d1), acc1_v[m]);
-                acc0_s[m] += b0 * d0;
-                acc1_s[m] += b1 * d1;
-            } else {
-                acc0_s[m] += (static_cast<float>(_mm512_reduce_add_epi32(sba0[m])) + b0) * d0;
-                acc1_s[m] += (static_cast<float>(_mm512_reduce_add_epi32(sba1[m])) + b1) * d1;
-            }
+            acc0_v[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sba0[m]), _mm512_set1_ps(d0), acc0_v[m]);
+            acc1_v[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sba1[m]), _mm512_set1_ps(d1), acc1_v[m]);
+            acc0_s[m] = std::fma(b0, d0, acc0_s[m]);
+            acc1_s[m] = std::fma(b1, d1, acc1_s[m]);
         }
     }
     for (int m = 0; m < M_TOK; ++m) {
-        if constexpr (VEC_ACC) {
-            out0_m[m] = _mm512_reduce_add_ps(acc0_v[m]) + acc0_s[m];
-            out1_m[m] = _mm512_reduce_add_ps(acc1_v[m]) + acc1_s[m];
-        } else {
-            out0_m[m] = acc0_s[m];
-            out1_m[m] = acc1_s[m];
-        }
+        out0_m[m] = _mm512_reduce_add_ps(acc0_v[m]) + acc0_s[m];
+        out1_m[m] = _mm512_reduce_add_ps(acc1_v[m]) + acc1_s[m];
     }
 #else
     eval_iq1_m_row_vnni<M_TOK>(out0_m, w0_bytes, xq, cols);

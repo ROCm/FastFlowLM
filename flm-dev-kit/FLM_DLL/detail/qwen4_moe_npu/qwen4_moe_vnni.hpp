@@ -92,6 +92,13 @@ inline uint16_t f32_to_bf16_rne(float f) {
     return static_cast<uint16_t>(u >> 16);
 }
 
+// noinline: with -ffast-math, GCC vectorizes std::exp (libmvec) only in wider tile loops,
+// rounding differently from scalar expf and making results depend on batch/chunk size.
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
 inline float silu_f32(float x) {
     const float c = std::max(-80.0f, std::min(80.0f, x));
     return x / (1.0f + std::exp(-c));
@@ -574,17 +581,20 @@ inline void eval_q3_a32_row_vnni(float* out_m, const Q3A32SuperBlock* w_row, con
             const __m256i hi32 = _mm256_inserti128_si256(_mm256_castsi128_si256(c2), c3, 1);
             __m512i w_u8 = _mm512_inserti64x4(_mm512_castsi256_si512(lo32), hi32, 1);
             w_u8 = _mm512_mask_add_epi8(w_u8, static_cast<__mmask64>(sb.q_hi[c]), w_u8, v_four);
-            const float s0 = sup_s * static_cast<float>(sb.sc[2 * c]);
-            const float s1 = sup_s * static_cast<float>(sb.sc[2 * c + 1]);
-            const float a0 = sup_a * static_cast<float>(sb.mn[2 * c]);
-            const float a1 = sup_a * static_cast<float>(sb.mn[2 * c + 1]);
+            const __m512i vsc_i32 = _mm512_mask_mov_epi32(
+                _mm512_set1_epi32(static_cast<int32_t>(sb.sc[2 * c])),
+                hi_half_mask,
+                _mm512_set1_epi32(static_cast<int32_t>(sb.sc[2 * c + 1])));
+            const float m0 = static_cast<float>(sb.mn[2 * c]);
+            const float m1 = static_cast<float>(sb.mn[2 * c + 1]);
             for (int m = 0; m < M_TOK; ++m) {
                 const __m512i x_i8 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xq[m]->q + g * 64));
                 const __m512i d16 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w_u8, x_i8);
-                const float xsc = xq[m]->sc[g];
-                const __m512 vsc = _mm512_mask_mov_ps(_mm512_set1_ps(s0 * xsc), hi_half_mask, _mm512_set1_ps(s1 * xsc));
-                acc_v[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d16), vsc, acc_v[m]);
-                min_acc[m] += a0 * xq[m]->sum_f0[g] + a1 * xq[m]->sum_f1[g];
+                const __m512i scaled = _mm512_mullo_epi32(d16, vsc_i32);
+                const float ds = sup_s * xq[m]->sc[g];
+                acc_v[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(scaled), _mm512_set1_ps(ds), acc_v[m]);
+                const float mn_c = std::fma(m0, xq[m]->sum_f0[g], m1 * xq[m]->sum_f1[g]);
+                min_acc[m] = std::fma(sup_a, mn_c, min_acc[m]);
             }
         }
     }
@@ -665,27 +675,29 @@ inline void eval_q3_a32_dual_row_vnni(
             };
             const __m512i w0_u8 = unpack_q3(sb0);
             const __m512i w1_u8 = unpack_q3(sb1);
-            const float s0_0 = sup_s0 * static_cast<float>(sb0.sc[2 * c]);
-            const float s0_1 = sup_s0 * static_cast<float>(sb0.sc[2 * c + 1]);
-            const float a0_0 = sup_a0 * static_cast<float>(sb0.mn[2 * c]);
-            const float a0_1 = sup_a0 * static_cast<float>(sb0.mn[2 * c + 1]);
-            const float s1_0 = sup_s1 * static_cast<float>(sb1.sc[2 * c]);
-            const float s1_1 = sup_s1 * static_cast<float>(sb1.sc[2 * c + 1]);
-            const float a1_0 = sup_a1 * static_cast<float>(sb1.mn[2 * c]);
-            const float a1_1 = sup_a1 * static_cast<float>(sb1.mn[2 * c + 1]);
+            const __m512i vsc0_i32 = _mm512_mask_mov_epi32(
+                _mm512_set1_epi32(static_cast<int32_t>(sb0.sc[2 * c])),
+                hi_half_mask,
+                _mm512_set1_epi32(static_cast<int32_t>(sb0.sc[2 * c + 1])));
+            const __m512i vsc1_i32 = _mm512_mask_mov_epi32(
+                _mm512_set1_epi32(static_cast<int32_t>(sb1.sc[2 * c])),
+                hi_half_mask,
+                _mm512_set1_epi32(static_cast<int32_t>(sb1.sc[2 * c + 1])));
+            const float m0_0 = static_cast<float>(sb0.mn[2 * c]);
+            const float m0_1 = static_cast<float>(sb0.mn[2 * c + 1]);
+            const float m1_0 = static_cast<float>(sb1.mn[2 * c]);
+            const float m1_1 = static_cast<float>(sb1.mn[2 * c + 1]);
             for (int m = 0; m < M_TOK; ++m) {
                 const __m512i x_i8 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xq[m]->q + g * 64));
                 const float xsc = xq[m]->sc[g];
                 const float sf0 = xq[m]->sum_f0[g];
                 const float sf1 = xq[m]->sum_f1[g];
-                const __m512i d0 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w0_u8, x_i8);
-                const __m512i d1 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w1_u8, x_i8);
-                const __m512 vsc0 = _mm512_mask_mov_ps(_mm512_set1_ps(s0_0 * xsc), hi_half_mask, _mm512_set1_ps(s0_1 * xsc));
-                const __m512 vsc1 = _mm512_mask_mov_ps(_mm512_set1_ps(s1_0 * xsc), hi_half_mask, _mm512_set1_ps(s1_1 * xsc));
-                acc0[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d0), vsc0, acc0[m]);
-                acc1[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d1), vsc1, acc1[m]);
-                min0[m] += a0_0 * sf0 + a0_1 * sf1;
-                min1[m] += a1_0 * sf0 + a1_1 * sf1;
+                const __m512i d0 = _mm512_mullo_epi32(_mm512_dpbusd_epi32(_mm512_setzero_si512(), w0_u8, x_i8), vsc0_i32);
+                const __m512i d1 = _mm512_mullo_epi32(_mm512_dpbusd_epi32(_mm512_setzero_si512(), w1_u8, x_i8), vsc1_i32);
+                acc0[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d0), _mm512_set1_ps(sup_s0 * xsc), acc0[m]);
+                acc1[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d1), _mm512_set1_ps(sup_s1 * xsc), acc1[m]);
+                min0[m] = std::fma(sup_a0, std::fma(m0_0, sf0, m0_1 * sf1), min0[m]);
+                min1[m] = std::fma(sup_a1, std::fma(m1_0, sf0, m1_1 * sf1), min1[m]);
             }
         }
     }
@@ -722,17 +734,20 @@ inline void eval_q2_a32_row_vnni(float* out_m, const Q2A32SuperBlock* w_row, con
             const __m256i lo32 = _mm256_inserti128_si256(_mm256_castsi128_si256(c0), c1, 1);
             const __m256i hi32 = _mm256_inserti128_si256(_mm256_castsi128_si256(c2), c3, 1);
             const __m512i w_u8 = _mm512_inserti64x4(_mm512_castsi256_si512(lo32), hi32, 1);
-            const float s0 = sup_s * static_cast<float>(sb.sc[2 * c]);
-            const float s1 = sup_s * static_cast<float>(sb.sc[2 * c + 1]);
-            const float a0 = sup_a * static_cast<float>(sb.mn[2 * c]);
-            const float a1 = sup_a * static_cast<float>(sb.mn[2 * c + 1]);
+            const __m512i vsc_i32 = _mm512_mask_mov_epi32(
+                _mm512_set1_epi32(static_cast<int32_t>(sb.sc[2 * c])),
+                hi_half_mask,
+                _mm512_set1_epi32(static_cast<int32_t>(sb.sc[2 * c + 1])));
+            const float m0 = static_cast<float>(sb.mn[2 * c]);
+            const float m1 = static_cast<float>(sb.mn[2 * c + 1]);
             for (int m = 0; m < M_TOK; ++m) {
                 const __m512i x_i8 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xq[m]->q + g * 64));
                 const __m512i d16 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w_u8, x_i8);
-                const float xsc = xq[m]->sc[g];
-                const __m512 vsc = _mm512_mask_mov_ps(_mm512_set1_ps(s0 * xsc), hi_half_mask, _mm512_set1_ps(s1 * xsc));
-                acc_v[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d16), vsc, acc_v[m]);
-                min_acc[m] += a0 * xq[m]->sum_f0[g] + a1 * xq[m]->sum_f1[g];
+                const __m512i scaled = _mm512_mullo_epi32(d16, vsc_i32);
+                const float ds = sup_s * xq[m]->sc[g];
+                acc_v[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(scaled), _mm512_set1_ps(ds), acc_v[m]);
+                const float mn_c = std::fma(m0, xq[m]->sum_f0[g], m1 * xq[m]->sum_f1[g]);
+                min_acc[m] = std::fma(sup_a, mn_c, min_acc[m]);
             }
         }
     }
@@ -810,27 +825,29 @@ inline void eval_q2_a32_dual_row_vnni(
             };
             const __m512i w0_u8 = unpack_q2(sb0);
             const __m512i w1_u8 = unpack_q2(sb1);
-            const float s0_0 = sup_s0 * static_cast<float>(sb0.sc[2 * c]);
-            const float s0_1 = sup_s0 * static_cast<float>(sb0.sc[2 * c + 1]);
-            const float a0_0 = sup_a0 * static_cast<float>(sb0.mn[2 * c]);
-            const float a0_1 = sup_a0 * static_cast<float>(sb0.mn[2 * c + 1]);
-            const float s1_0 = sup_s1 * static_cast<float>(sb1.sc[2 * c]);
-            const float s1_1 = sup_s1 * static_cast<float>(sb1.sc[2 * c + 1]);
-            const float a1_0 = sup_a1 * static_cast<float>(sb1.mn[2 * c]);
-            const float a1_1 = sup_a1 * static_cast<float>(sb1.mn[2 * c + 1]);
+            const __m512i vsc0_i32 = _mm512_mask_mov_epi32(
+                _mm512_set1_epi32(static_cast<int32_t>(sb0.sc[2 * c])),
+                hi_half_mask,
+                _mm512_set1_epi32(static_cast<int32_t>(sb0.sc[2 * c + 1])));
+            const __m512i vsc1_i32 = _mm512_mask_mov_epi32(
+                _mm512_set1_epi32(static_cast<int32_t>(sb1.sc[2 * c])),
+                hi_half_mask,
+                _mm512_set1_epi32(static_cast<int32_t>(sb1.sc[2 * c + 1])));
+            const float m0_0 = static_cast<float>(sb0.mn[2 * c]);
+            const float m0_1 = static_cast<float>(sb0.mn[2 * c + 1]);
+            const float m1_0 = static_cast<float>(sb1.mn[2 * c]);
+            const float m1_1 = static_cast<float>(sb1.mn[2 * c + 1]);
             for (int m = 0; m < M_TOK; ++m) {
                 const __m512i x_i8 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xq[m]->q + g * 64));
                 const float xsc = xq[m]->sc[g];
                 const float sf0 = xq[m]->sum_f0[g];
                 const float sf1 = xq[m]->sum_f1[g];
-                const __m512i d0 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w0_u8, x_i8);
-                const __m512i d1 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w1_u8, x_i8);
-                const __m512 vsc0 = _mm512_mask_mov_ps(_mm512_set1_ps(s0_0 * xsc), hi_half_mask, _mm512_set1_ps(s0_1 * xsc));
-                const __m512 vsc1 = _mm512_mask_mov_ps(_mm512_set1_ps(s1_0 * xsc), hi_half_mask, _mm512_set1_ps(s1_1 * xsc));
-                acc0[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d0), vsc0, acc0[m]);
-                acc1[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d1), vsc1, acc1[m]);
-                min0[m] += a0_0 * sf0 + a0_1 * sf1;
-                min1[m] += a1_0 * sf0 + a1_1 * sf1;
+                const __m512i d0 = _mm512_mullo_epi32(_mm512_dpbusd_epi32(_mm512_setzero_si512(), w0_u8, x_i8), vsc0_i32);
+                const __m512i d1 = _mm512_mullo_epi32(_mm512_dpbusd_epi32(_mm512_setzero_si512(), w1_u8, x_i8), vsc1_i32);
+                acc0[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d0), _mm512_set1_ps(sup_s0 * xsc), acc0[m]);
+                acc1[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d1), _mm512_set1_ps(sup_s1 * xsc), acc1[m]);
+                min0[m] = std::fma(sup_a0, std::fma(m0_0, sf0, m0_1 * sf1), min0[m]);
+                min1[m] = std::fma(sup_a1, std::fma(m1_0, sf0, m1_1 * sf1), min1[m]);
             }
         }
     }
