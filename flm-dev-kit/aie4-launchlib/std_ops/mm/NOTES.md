@@ -218,3 +218,29 @@ make -C mm/bf16 package | test | dataflow     # test: test_mm (+ test_vision, TE
   - Raised `P_MAX` `2 -> 3` (`S_MAX = 180`, `C <= 5760`) so `K` up to **`17,280`** (including `K = 16,384`) keeps all `3` `K`-parts of `X` (`768` rows) resident across the 3 MemTiles (`MT c` holds Part `(p + c) % 3` of sub-seg `c`, so every column reads local/East/West collision-free across `p = 0..2`) instead of falling back to `P > P_MAX` per-panel `X` DDR re-streaming.
   - Warm throughput at `K = 16,384`: `L = 2048, N = 4096`: `43,808.1 -> 9,255.5 us` (**`29.70 TFLOP/s`, `4.73x` speedup**); `L = 1536, N = 4096`: `6,896.5 us` (`29.87 TFLOP/s`; up to **`8.98x` speedup** at `N = 8192`).
 - Verification: `make -C mm test` (`test_mm` + mixed suites + `test_mm_k` `12/12` + `test_mm_limits` `53/53` + `test_vision`), 28/28 `run_all_tests.sh`, and all 4 DLL engines (`make copy && make all`): 0 FAIL, 0 Event 169 errors. (verified 2026-12-03, HW run)
+
+## 14. Double x block in the mem tile: `x_bufs` 2 (2026-12-08)
+
+Why: a call of several row waves loaded each wave's x only after the wave before had drained. The cores waited for x every
+wave. Test (an env flag that loaded x 2 times a wave, since removed): each extra x load cost about +233 us (s:g2) to +275 us
+(m:g2) at K 1152, L 9216. So the x load, not W or compute, was the fixed cost of a wave.
+
+What: a host-only mode (no change to the images, `iron/`, or `kernel/`; packages stay byte-identical: checked 2026-12-08,
+minicpm q8 rebuild equals the old minicpm, qwen3.6 and qwen3.5 `pkg/mm` outside `include/`).
+- `plan(..., want_xbufs = 2)` / `metadata(..., x_bufs = 2)`: takes only variants that hold two x blocks (2 W buffers, pool 1 or 2,
+  no `w_bcast`); if none fits, the plan of one x block (`Plan::x_bufs` says which). Default 1: same plan and writes as before
+  (checked: `plan()` and `mem_tile_writes()` equal for 7056 default cases; sequence dump of a call identical).
+- Arena `[y | x block 0 | x block 1 | W]`. x S2MM BDs 0, 1 (block 0) and 2, 3 (block 1) chain into each other, so x loads
+  alternate blocks. BDs of block 1 are not in the design: the host writes all their words.
+- x replay channels: two chains of T turns (BDs 0.. for block 0, T.. for block 1), no ring and no task at setup. The host
+  pushes one task a wave (`x_tasks`, repeat = groups x group x parts / 2).
+- Host order a wave: W A of the wave, then wait all y groups of the wave before except one in flight, push next wave's x and
+  its replay task. No drain between waves, so the shim slots (y, W A, W B BDs) run on across waves (`wv * col_gc + i`).
+  Bug found on the way: reusing slot `i` each wave broke pool 2 (last group of col 1 not written).
+- Not used with M-parallel waves or one wave (`dbl` false: same as before).
+
+Results (`test_mm --xbufs both`, bit-exact vs 1 block, 276/276 PASS): K 1152 is 8 to 25 % faster from L 3456 up
+(1152x1152 L 9216: 1347 -> 1131 us s:g6; 1152x3456 L 8064: 2879 -> 2415 us m:g6; 1152x4304 gelu L 8064: 5396 -> 4846 us m:g4).
+At L <= 2304 it is about equal or slower. K 4304 (fc2) does not hold two x blocks except in `mm_h6`, which is slower: stays 1.
+MiniCPM-V vision uses it for K 1152 from 3456 rows (`kDoubleXRows`): vision q8 median of 3, p13 710 -> 649 ms, p38 1936 -> 1856 ms,
+logits bit-identical. Only the layers before the merge gain (after it rows are L / 4).

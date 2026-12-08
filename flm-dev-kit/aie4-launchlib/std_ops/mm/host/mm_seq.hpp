@@ -190,16 +190,19 @@ struct Wr {
 };
 inline constexpr uint32_t kLockFree = 0xF0000001u, kLockReady = 0xF0000002u, kLockYFree = 0xF0000003u, kLockYFull = 0xF0000004u;
 
-/// The mem tile of a call: [y group buffers | x block (+ core bank-skew pad) | W buffers] (int32 offsets in the buffer).
+/// The mem tile of a call: [y group buffers | x block (+ core bank-skew pad) x x_bufs | W buffers] (int32 offsets in the buffer).
+/// x_bufs 2: two x blocks, so the x of the next wave loads while the cores work on this one.
 struct Arena {
-  uint32_t steps_a, steps_b, steps_c, half_steps, ha, hb, hc, pitch, seg, skew, y_words, x_at, x_words, w_words, w_end;
+  uint32_t steps_a, steps_b, steps_c, half_steps, ha, hb, hc, pitch, seg, skew, y_words, x_at, x_words, x_bufs, w_words, w_end;
   int w_mode; // 0: standard mm; 1: w_bcast whole-panel ring; 2: w_bcast 2-panel ping-pong; 6: w_bcast 6-piece 1-panel ping-pong; 3: w_bcast 3-piece 1-panel
   uint32_t w_off[6];
-  uint32_t w_at(int j) const { return w_mode ? w_off[j] : x_at + x_words + (uint32_t)j * w_words; }
+  uint32_t w_at(int j) const { return w_mode ? w_off[j] : x_at + x_bufs * x_words + (uint32_t)j * w_words; }
   bool fits(int w_bufs) const { return (w_mode ? w_end : w_at(w_bufs)) <= MT_WORDS; }
 };
-inline Arena arena(const Image &q, const Split &s, const Layout &lay, int group, int y_bufs, int pool = 1, bool allow_skew = true) {
+inline Arena arena(const Image &q, const Split &s, const Layout &lay, int group, int y_bufs, int pool = 1, bool allow_skew = true,
+                   int x_bufs = 1) {
   Arena a{};
+  a.x_bufs = (uint32_t)x_bufs;
   const uint32_t steps = (uint32_t)lay.steps;
   if (s.parts == 1) {
     a.steps_a = a.steps_b = a.steps_c = steps;
@@ -257,12 +260,16 @@ inline Arena arena(const Image &q, const Split &s, const Layout &lay, int group,
 
 /// The ops of a call on the mem tile of column `col`, in order: the channel resets (assert, then release), the lock values, the BD
 /// words that depend on the call, the task pushes. `pool` (1..3): mem tiles sharing one W stream; `wave_y`: TLAST-suppressed wave y runs.
+/// x_bufs 2 (2 W buffers, pool 1 or 2): the x S2MM BDs go through both x blocks in turn (BDs 0, 1 and 2, 3), each x replay channel has
+/// two chains of turns (BDs 0.. for x block 0, T.. for x block 1, T = the turns) and no task: the host pushes one each wave.
 inline std::vector<Wr> mem_tile_writes(const Image &q, const Split &s, const Layout &lay, int group, int rows_in, int rows_out, int w_bufs, int y_bufs,
-                                       int col = 0, int pool = 1, bool load_x = true, bool wave_y = false) {
+                                       int col = 0, int pool = 1, bool load_x = true, bool wave_y = false, int x_bufs = 1) {
   const bool use_skew = rows_in == 0 && (!std::getenv("MM_SKEW") || std::atoi(std::getenv("MM_SKEW")) != 0);
-  const Arena a = arena(q, s, lay, group, y_bufs, pool, use_skew);
+  const Arena a = arena(q, s, lay, group, y_bufs, pool, use_skew, x_bufs);
   if (w_bufs < (q.w_bcast ? W_BUFS_MAX : W_BUFS_MIN) || w_bufs > W_BUFS_MAX || y_bufs < 1 || y_bufs > Y_BUFS_MAX || pool < 1 || pool > POOL_MAX || !a.fits(w_bufs))
     throw std::invalid_argument(std::format("mm: {} W buffers and {} y buffers (pool {}) do not fit", w_bufs, y_bufs, pool));
+  if (x_bufs == 2 && (q.w_bcast || w_bufs != W_BUFS_MIN || pool > 2))
+    throw std::invalid_argument(std::format("mm: 2 x blocks need 2 W buffers and pool 1 or 2 ({} W buffers, pool {})", w_bufs, pool));
   const uint32_t hw = (uint32_t)lay.head_words(), kw = (uint32_t)lay.x_words(), P = (uint32_t)s.passes, R = (uint32_t)q.rows;
   const uint32_t T = (uint32_t)q.y_tile_words, G = (uint32_t)group, half = (uint32_t)q.n_out / 2, pitch = a.pitch, skew = a.skew;
   const uint32_t seg = rows_in ? (uint32_t)rows_in : a.seg, lb = kLocalBase;
@@ -324,25 +331,29 @@ inline std::vector<Wr> mem_tile_writes(const Image &q, const Split &s, const Lay
   const int w_lks = q.w_bcast ? W_LOCKS_BCAST : W_BUFS_MAX;
   for (int j = 0; j < w_lks; ++j) w.push_back({(uint32_t)j, (uint32_t)q.tokens, kLockFree}), w.push_back({(uint32_t)j, 0, kLockReady});
   for (int j = 0; j < Y_BUFS_MAX; ++j) w.push_back({(uint32_t)j, R, kLockYFree}), w.push_back({(uint32_t)j, 0, kLockYFull});
-  if (load_x) {
-    const uint32_t xp = (uint32_t)lay.xp, pw = (uint32_t)lay.pw;
+  for (uint32_t b = 0; load_x && b < (uint32_t)x_bufs; ++b) {
+    // x block b: BD 2 b the head columns, BD 2 b + 1 the rows; the rows BD goes on to the head BD of the other block (or itself)
+    const uint32_t xp = (uint32_t)lay.xp, pw = (uint32_t)lay.pw, x_base = lb + a.x_at + b * a.x_words, other = (b + 1) % (uint32_t)x_bufs;
     if (hw) {
-      const uint32_t h_bd = mt_s2mm_bd(MT_S2MM_X, 0);
-      w.push_back({h_bd, lb + a.x_at, 0});
+      const uint32_t h_bd = mt_s2mm_bd(MT_S2MM_X, (int)(2 * b));
+      w.push_back({h_bd, x_base, 0});
       w.push_back({h_bd + 4, bd_w1(0, seg * hw), 0});
       w.push_back({h_bd + 12, pitch, 0});
       if (skew) {
         w.push_back({h_bd + 16, 64u * pitch + skew, 0});
         w.push_back({h_bd + 36, 64u << 19 | hw << 5, 0});
-        w.push_back({h_bd + 40, 1u << 27 | 1u << 26 | R << 14, 0});
+        w.push_back({h_bd + 40, (2 * b + 1) << 27 | 1u << 26 | R << 14, 0});
       } else {
         w.push_back({h_bd + 16, 1, 0});
         w.push_back({h_bd + 36, seg << 19 | hw << 5, 0});
-        w.push_back({h_bd + 40, 1u << 27 | 1u << 26, 0});
+        w.push_back({h_bd + 40, (2 * b + 1) << 27 | 1u << 26, 0});
       }
+      // block 1's BDs are not in the design: their other words too
+      for (uint32_t word : {8u, 20u, 24u, 28u, 32u})
+        if (b) w.push_back({h_bd + word, 0, 0});
     }
-    const uint32_t x_bd = mt_s2mm_bd(MT_S2MM_X, 1), x_next = hw ? 0u : 1u;
-    w.push_back({x_bd, lb + a.x_at + hw, 0});
+    const uint32_t x_bd = mt_s2mm_bd(MT_S2MM_X, (int)(2 * b + 1)), x_next = hw ? 2 * other : 2 * other + 1;
+    w.push_back({x_bd, x_base + hw, 0});
     w.push_back({x_bd + 4, bd_w1(0, seg * kw), 0});
     if (skew) {
       w.push_back({x_bd + 12, pitch, 0});
@@ -360,6 +371,8 @@ inline std::vector<Wr> mem_tile_writes(const Image &q, const Split &s, const Lay
       w.push_back({x_bd + 36, xp << 19 | pw << 5, 0});
       w.push_back({x_bd + 40, x_next << 27 | 1u << 26 | seg << 14, 0});
     }
+    for (uint32_t word : {8u, 20u, 24u, 28u, 32u})
+      if (b) w.push_back({x_bd + word, 0, 0});
   }
   if (q.w_bcast) {
     const uint32_t st_p[3] = {a.w_mode == 6 ? a.ha : a.steps_a, a.w_mode == 6 ? a.hb : a.steps_b, a.w_mode == 6 ? a.hc : a.steps_c};
@@ -407,15 +420,20 @@ inline std::vector<Wr> mem_tile_writes(const Image &q, const Split &s, const Lay
     w.push_back({wo + 16, P_bd > 1 ? 0u : 1u, 0});
     w.push_back({wo + 36, st << 19 | (uint32_t)STEP_WORDS << 5, 0});
     w.push_back({wo + 40, next, 0});
-    const uint32_t xb_base = mt_base(col, mt_col(col, tr.u, pool));
-    for (uint32_t r = 0; r < R; ++r) {
-      const uint32_t at = mt_mm2s_bd(MT_MM2S_X[r], (int)t);
-      w.push_back({at, xb_base + a.x_at + pass_off + r * (64u * pitch + skew) + (uint32_t)tr.first * (K_INNER / 2), 0});
-      w.push_back({at + 4, bd_w1(tr.acq ? 1u : 0u, P_bd * st * 64u * (K_INNER / 2)), 0});
-      w.push_back({at + 8, w_lk, 0});
-      w.push_back({at + 12, pitch, 0});
-      w.push_back({at + 20, P_bd > 1 ? R * 64u * pitch : 0u, 0});
-      w.push_back({at + 40, next | st << 14, 0});
+    const uint32_t xb_base = mt_base(col, mt_col(col, tr.u, pool)), T_turns = (uint32_t)turns.size();
+    for (uint32_t b = 0; b < (uint32_t)x_bufs; ++b) {
+      // one x block: the ring of the turns; two: chain b (BDs b T ..), it ends at its last turn
+      const uint32_t bd = b * T_turns + (uint32_t)t;
+      const uint32_t x_next = x_bufs == 1 ? next : t + 1 < turns.size() ? (bd + 1) << 27 | 1u << 26 : 0u;
+      for (uint32_t r = 0; r < R; ++r) {
+        const uint32_t at = mt_mm2s_bd(MT_MM2S_X[r], (int)bd);
+        w.push_back({at, xb_base + a.x_at + b * a.x_words + pass_off + r * (64u * pitch + skew) + (uint32_t)tr.first * (K_INNER / 2), 0});
+        w.push_back({at + 4, bd_w1(tr.acq ? 1u : 0u, P_bd * st * 64u * (K_INNER / 2)), 0});
+        w.push_back({at + 8, w_lk, 0});
+        w.push_back({at + 12, pitch, 0});
+        w.push_back({at + 20, P_bd > 1 ? R * 64u * pitch : 0u, 0});
+        w.push_back({at + 40, x_next | st << 14, 0});
+      }
     }
   }
   const uint32_t U = (uint32_t)pool;
@@ -468,6 +486,9 @@ inline std::vector<Wr> mem_tile_writes(const Image &q, const Split &s, const Lay
   }
   for (uint32_t c : ctrl) {
     if (q.w_bcast && wave_y && c == mt_mm2s_ctrl(MT_MM2S_Y)) continue;
+    bool x_replay = false;
+    for (int r = 0; r < q.rows; ++r) x_replay |= c == mt_mm2s_ctrl(MT_MM2S_X[r]);
+    if (x_bufs == 2 && x_replay) continue; // the host pushes a task each wave (x_task)
     w.push_back({c + 4, c == mt_s2mm_ctrl(MT_S2MM_X) && !hw ? 1u : 0u, 0});
   }
   return w;
@@ -979,6 +1000,7 @@ struct Plan {
   int group = 0;                // the y group of the call (panels): even, 4 .. split->group_max
   int w_bufs = 0, y_bufs = 0;   // W buffers (3 when they fit, else 2), y buffers (2 when they fit, else 1)
   int pool = 1;                 // mem tiles sharing one W stream via cyclic inter-MEM reads (1 .. POOL_MAX)
+  int x_bufs = 1;               // x blocks in the mem tile: 2 loads the x of the next wave during this one (2 W buffers, pool <= 2)
   int seg_rows = 0;             // rows of the x block: 64 x ROWS x passes
   Layout lay{};
   int L = 0, N = 0; // N: rounded up to N_PAD (GLU: the gate and up rows together; y has N / 2 columns)
@@ -1053,8 +1075,9 @@ inline double cost_us(const Image &q, const Split &s, int g, int L, int panels, 
          1e-3 * eff_p * (seg_w * eff_segs + rn * rows / 64.0 - save_ns + yb1_pen);
 }
 
+/// want_xbufs 2: take only the variants that hold 2 x blocks (2 W buffers, pool <= 2, no w_bcast); none: the plan of 1 x block.
 inline Plan plan(int k, int L, int N, Act act = Act::none, bool bias = false, int force = -1, int force_group = 0, int force_wbufs = 0, bool glu = false,
-                 int force_split = -1, int force_ybufs = 0) {
+                 int force_split = -1, int force_ybufs = 0, int want_xbufs = 1) {
   if (L <= 0 || N <= 0) throw std::invalid_argument(std::format("mm: L {} and N {} must be positive", L, N));
   if (act == Act::silu && !glu) throw std::invalid_argument("mm: act silu only in the GLU op (h = silu(gate) up): use glu");
   if (force_wbufs && (force_wbufs < W_BUFS_MIN || force_wbufs > W_BUFS_MAX)) throw std::invalid_argument(std::format("mm: {} W buffers", force_wbufs));
@@ -1071,10 +1094,11 @@ inline Plan plan(int k, int L, int N, Act act = Act::none, bool bias = false, in
   const int forced_pool = std::getenv("MM_POOL") ? std::atoi(std::getenv("MM_POOL")) : 0;
   const bool allow_wbcast = std::getenv("MM_WBCAST") && std::atoi(std::getenv("MM_WBCAST")) != 0;
   double best = 0;
+  for (int xb = want_xbufs; xb >= 1 && !p.img; --xb)
   for (int i = 0; i < (int)std::size(kImages); ++i) {
     const Image &q = kImages[i];
     if ((force >= 0 && force != i) || (bool)q.glu != glu || p.lay.k_pad > q.k_cap) continue;
-    if (q.w_bcast && force < 0 && !allow_wbcast) continue;
+    if (q.w_bcast && (xb == 2 || (force < 0 && !allow_wbcast))) continue;
     if (q.w_bcast && force_wbufs == W_BUFS_MIN) continue;
     for (int si = 0; si < q.split_count; ++si) {
       const Split &s = q.splits[si];
@@ -1099,22 +1123,23 @@ inline Plan plan(int k, int L, int N, Act act = Act::none, bool bias = false, in
       for (int g : gs) {
         if (force_group && force_group != g) continue;
         const int grps = (p.panels + g - 1) / g;
-        const int max_u = (!q.w_bcast && allow_pool) ? std::min({POOL_MAX, COLS, grps, std::max(1, full_segs)}) : 1;
+        const int max_u = (!q.w_bcast && allow_pool) ? std::min({xb == 2 ? 2 : POOL_MAX, COLS, grps, std::max(1, full_segs)}) : 1;
         for (int u = 1; u <= max_u; ++u) {
           if (!q.w_bcast && forced_pool > 0 && u != forced_pool && max_u >= forced_pool) continue;
+          if (xb == 2 && force_wbufs > W_BUFS_MIN) continue;
           const int req_w = q.w_bcast ? W_BUFS_MAX : (force_wbufs ? force_wbufs : W_BUFS_MIN);
           const int req_y = force_ybufs ? force_ybufs : 1;
-          if ((s.parts == 2 && u > 1 && req_w > 2) || !arena(q, s, p.lay, g, req_y, u).fits(req_w)) {
-            if (u == 1 && !arena(q, s, p.lay, g, 1, 1).fits(q.w_bcast ? W_BUFS_MAX : W_BUFS_MIN)) break;
+          if ((s.parts == 2 && u > 1 && req_w > 2) || !arena(q, s, p.lay, g, req_y, u, true, xb).fits(req_w)) {
+            if (u == 1 && !arena(q, s, p.lay, g, 1, 1, true, xb).fits(q.w_bcast ? W_BUFS_MAX : W_BUFS_MIN)) break;
             continue;
           }
-          const int max_w_u = (s.parts == 2 && u > 1) ? W_BUFS_MIN : W_BUFS_MAX;
-          const int wb_u = q.w_bcast ? W_BUFS_MAX : (force_wbufs ? force_wbufs : arena(q, s, p.lay, g, 1, u).fits(max_w_u) ? max_w_u : W_BUFS_MIN);
-          const int yb_u = force_ybufs ? force_ybufs : arena(q, s, p.lay, g, Y_BUFS_MAX, u).fits(wb_u) ? Y_BUFS_MAX : 1;
+          const int max_w_u = (s.parts == 2 && u > 1) || xb == 2 ? W_BUFS_MIN : W_BUFS_MAX;
+          const int wb_u = q.w_bcast ? W_BUFS_MAX : (force_wbufs ? force_wbufs : arena(q, s, p.lay, g, 1, u, true, xb).fits(max_w_u) ? max_w_u : W_BUFS_MIN);
+          const int yb_u = force_ybufs ? force_ybufs : arena(q, s, p.lay, g, Y_BUFS_MAX, u, true, xb).fits(wb_u) ? Y_BUFS_MAX : 1;
           if (!q.w_bcast && !forced_pool && u > 1 && s.passes > 1 && (yb_u < 2 || u > 2)) continue;
           const double c = cost_us(q, s, g, L, p.panels, p.lay.k_pad, u, act, yb_u);
           if (!p.img || c < best || (c == best && g > p.group && p.split == &s && p.pool == u))
-            p.img = &q, p.split = &s, p.group = g, p.pool = u, p.w_bufs = wb_u, p.y_bufs = yb_u, best = c;
+            p.img = &q, p.split = &s, p.group = g, p.pool = u, p.w_bufs = wb_u, p.y_bufs = yb_u, p.x_bufs = xb, best = c;
         }
       }
     }
@@ -1152,7 +1177,7 @@ inline Plan plan(int k, int L, int N, Act act = Act::none, bool bias = false, in
   }
   const Image &q = *p.img;
   const Split &s = *p.split;
-  if ((s.parts == 2 && p.pool > 1 && p.w_bufs > 2) || !arena(q, s, p.lay, p.group, p.y_bufs, p.pool).fits(p.w_bufs))
+  if ((s.parts == 2 && p.pool > 1 && p.w_bufs > 2) || !arena(q, s, p.lay, p.group, p.y_bufs, p.pool, true, p.x_bufs).fits(p.w_bufs))
     throw std::invalid_argument(std::format("mm: {} split {} group {}: {} W buffers and {} y buffers do not fit for K {}", q.name, s.name, p.group,
                                             p.w_bufs, p.y_bufs, k));
   p.seg_rows = 64 * q.rows * s.passes;
@@ -1242,6 +1267,32 @@ inline void pack_glu_rows(int k, uint8_t *dst, const uint16_t *gate, const uint1
          return r < half ? gate[(size_t)(p * half + r) * k + kk] : up[(size_t)(p * half + r - half) * k + kk];
        },
        bias_gate ? bias_pan.data() : nullptr, 2 * n_half);
+}
+
+/// The x block of wave `wv` of a phase (from segment seg_start) on the x channel of each column that has the wave: the head
+/// columns (from wb), then the rows (seg_eff rows; a short L repeats its rows). xs: words between the rows of x.
+inline void push_x_wave(npu_utils::npu_sequence &seq, const Plan &p, Bind x, Bind wb, uint32_t xs, uint32_t seg_eff, int seg_start, int wv,
+                        const int *col_waves, bool m_par, int U) {
+  const Layout &lay = p.lay;
+  const uint32_t x_row = (uint32_t)lay.x_words(), xp = (uint32_t)lay.xp, pw = (uint32_t)lay.pw;
+  const int seg0 = seg_start + wv * (m_par ? COLS : U);
+  std_ops::BdBatch bx(seq);
+  for (int c = 0; c < COLS; ++c) {
+    if (wv >= col_waves[c]) continue;
+    const uint32_t s_idx = (uint32_t)(m_par ? seg0 + c : seg0 + load_seg_off(c, U));
+    const uint32_t row0 = s_idx * (uint32_t)p.seg_rows, rows = std::min<uint32_t>(seg_eff, p.L - row0);
+    const uint32_t again = seg_eff / rows, rest = seg_eff % rows;
+    const npu_utils::shim_channel ch{c, dma_dir::mm2s, SHIM_MM2S_X};
+    if (lay.head_words() > 0) bx.linear(ch, SHIM_BD_HEAD, Dtype::i32, wb, 0, seg_eff * (uint32_t)lay.head_words());
+    if (xp == 1) {
+      bx.copy(ch, SHIM_BD_X, Dtype::i32, x, row0 * xs, {1, again, rows, x_row}, {0, 0, xs, 1}, rest == 0);
+      if (rest) bx.copy(ch, SHIM_BD_X + 1, Dtype::i32, x, row0 * xs, {1, 1, rest, x_row}, {0, 0, xs, 1}, true);
+    } else {
+      bx.copy(ch, SHIM_BD_X, Dtype::i32, x, row0 * xs, {again, rows, xp, pw}, {0, xs, pw, 1}, rest == 0);
+      if (rest) bx.copy(ch, SHIM_BD_X + 1, Dtype::i32, x, row0 * xs, {1, rest, xp, pw}, {0, xs, pw, 1}, true);
+    }
+  }
+  bx.emit();
 }
 
 inline void emit(npu_utils::npu_sequence &seq, const Plan &p, Bind x, Bind wb, Bind y, int x_stride = 0, int y_stride = 0) {
@@ -1447,11 +1498,14 @@ inline void emit(npu_utils::npu_sequence &seq, const Plan &p, Bind x, Bind wb, B
       }
       most_c = std::max(most_c, col_gc[c]);
     }
+    // 2 x blocks: the x of wave w + 1 loads during wave w (into the other block); the waves do not drain in between
+    const bool dbl = p.x_bufs == 2 && !m_par && n_waves >= 2;
     std::vector<std::vector<Wr>> col_ws(COLS);
     std::vector<npu_utils::uc_write32> set, bds, starts;
     for (int c = 0; c < COLS; ++c) {
       if (col_waves[c] == 0) continue;
-      col_ws[c] = mem_tile_writes(q, *p.split, lay, p.group, trim ? (int)seg_eff : 0, trim_y ? (int)seg_y : 0, p.w_bufs, p.y_bufs, c, U, true);
+      col_ws[c] = mem_tile_writes(q, *p.split, lay, p.group, trim ? (int)seg_eff : 0, trim_y ? (int)seg_y : 0, p.w_bufs, p.y_bufs, c, U, true, false,
+                                  dbl ? 2 : 1);
       std::set<uint32_t> resets;
       for (const Wr &w : col_ws[c])
         if (w.mask == 2) resets.insert(w.offset);
@@ -1483,27 +1537,20 @@ inline void emit(npu_utils::npu_sequence &seq, const Plan &p, Bind x, Bind wb, B
       if (col_waves[c] > 0)
         for (int r = 0; r < q.rows; ++r) seq.lock_release(std::format("{}_{}_{}", q.go_name, c, r), 1);
 
+    // dbl: the x replay task of a column's core for wave w: the chain of x block w % 2 (T = 2 U turns), once for each 2 W pieces
+    std::vector<npu_utils::uc_write32> x_tasks[2];
+    for (int b = 0; dbl && b < 2; ++b)
+      for (int c = 0; c < COLS; ++c) {
+        if (col_waves[c] == 0) continue;
+        const uint32_t repeats = (uint32_t)(col_gc[c] * p.group * p.split->parts / 2), start = (uint32_t)(b * 2 * U);
+        for (int r = 0; r < q.rows; ++r)
+          x_tasks[b].push_back({seq.tile_addr(c, MEM_ROW, mt_mm2s_ctrl(MT_MM2S_X[r]) + 4), (repeats - 1) << 16 | start});
+      }
+    std::vector<int> flights(COLS, 0);
     for (int wv = 0; wv < n_waves; ++wv) {
       const int seg0 = seg_start + wv * (m_par ? COLS : U);
-      {
-        std_ops::BdBatch bx(seq);
-        auto x_copy_b = [&](const npu_utils::shim_channel &ch, uint32_t bd, uint32_t at, uint32_t ag, uint32_t rw, bool tok) {
-          if (xp == 1) bx.copy(ch, bd, Dtype::i32, x, at, {1, ag, rw, x_row}, {0, 0, xs, 1}, tok);
-          else bx.copy(ch, bd, Dtype::i32, x, at, {ag, rw, xp, pw}, {0, xs, pw, 1}, tok);
-        };
-        for (int c = 0; c < COLS; ++c) {
-          if (wv >= col_waves[c]) continue;
-          const uint32_t s_idx = (uint32_t)(m_par ? seg0 + c : seg0 + load_seg_off(c, U));
-          const uint32_t row0 = s_idx * (uint32_t)p.seg_rows, rows = std::min<uint32_t>(seg_eff, p.L - row0);
-          const uint32_t again = seg_eff / rows, rest = seg_eff % rows;
-          const npu_utils::shim_channel ch{c, dma_dir::mm2s, SHIM_MM2S_X};
-          if (head) bx.linear(ch, SHIM_BD_HEAD, Dtype::i32, wb, 0, seg_eff * (uint32_t)lay.head_words());
-          x_copy_b(ch, SHIM_BD_X, row0 * xs, again, rows, rest == 0);
-          if (rest) x_copy_b(ch, SHIM_BD_X + 1, row0 * xs, 1, rest, true);
-        }
-        bx.emit();
-      }
-      std::vector<int> flights(COLS, 0);
+      if (!dbl || wv == 0) push_x_wave(seq, p, x, wb, xs, seg_eff, seg_start, wv, col_waves, m_par, U);
+      if (dbl && wv == 0) seq.npu_write32_chain(x_tasks[0]);
       for (int i = 0; i < most_c; ++i) {
         for (int c = 0; c < COLS; ++c) {
           if (wv < col_waves[c] && i < col_gc[c] && flights[c] == SLOTS)
@@ -1515,7 +1562,8 @@ inline void emit(npu_utils::npu_sequence &seq, const Plan &p, Bind x, Bind wb, B
           const int g = col_g0[c] + i;
           ++flights[c];
           const npu_utils::shim_channel out{c, dma_dir::s2mm, SHIM_S2MM_OUT};
-          const uint32_t slot = (uint32_t)i % SLOTS, pg = (uint32_t)p.group_panel(g), bd = SHIM_BD_OUT + 3 * slot;
+          // dbl: the waves do not drain, so the slots (shim BDs of y and W) go on from the wave before
+          const uint32_t slot = (uint32_t)((dbl ? wv * col_gc[c] : 0) + i) % SLOTS, pg = (uint32_t)p.group_panel(g), bd = SHIM_BD_OUT + 3 * slot;
           if (U == 1) {
             const uint32_t s_cur = (uint32_t)(m_par ? seg0 + c : seg0);
             const uint32_t row0 = s_cur * (uint32_t)p.seg_rows, rows = std::min<uint32_t>(seg_eff, p.L - row0);
@@ -1555,15 +1603,25 @@ inline void emit(npu_utils::npu_sequence &seq, const Plan &p, Bind x, Bind wb, B
           for (int c = 0; c < COLS; ++c) {
             if (wv >= col_waves[c] || col_gc[c] == 0) continue;
             const uint32_t pg = (uint32_t)p.group_panel(col_g0[c]);
-            bwa.copy({c, dma_dir::mm2s, SHIM_MM2S_WA}, SHIM_BD_WA, Dtype::i32, wb, head + pg * panel,
+            const uint32_t slot = (uint32_t)(dbl ? wv * col_gc[c] : 0) % SLOTS;
+            bwa.copy({c, dma_dir::mm2s, SHIM_MM2S_WA}, SHIM_BD_WA + slot, Dtype::i32, wb, head + pg * panel,
                      {1, w_pieces, steps_a, STEP_WORDS}, {0, piece_stride, STEP_WORDS, 1});
           }
           bwa.emit();
+          if (dbl && wv + 1 < n_waves) {
+            // wave w - 1 read the other x block: its last y group out means its x replays are done (all columns: pool reads)
+            for (int c = 0; c < COLS; ++c)
+              if (flights[c] > 1) seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_S2MM_OUT}), --flights[c];
+            push_x_wave(seq, p, x, wb, xs, seg_eff, seg_start, wv + 1, col_waves, m_par, U);
+            seq.npu_write32_chain(x_tasks[(wv + 1) % 2]);
+          }
         }
       }
-      for (int c = 0; c < COLS; ++c)
+      for (int c = 0; !dbl && c < COLS; ++c)
         for (; flights[c] > 0; --flights[c]) seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_S2MM_OUT});
     }
+    for (int c = 0; c < COLS; ++c)
+      for (; flights[c] > 0; --flights[c]) seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_S2MM_OUT});
   };
 
   if (p.pool <= 1) {
@@ -1592,9 +1650,10 @@ inline void emit(npu_utils::npu_sequence &seq, const Plan &p, Bind x, Bind wb, B
 /// mm_glu): N is the gate and up rows together, y is [L][N / 2]; act none, gelu or silu. `glu_metadata` below is the short form.
 struct metadata : npu_utils::npu_metadata {
   metadata(int k, int L, int N, Act act, Bind x, Bind wb, Bind y, int x_stride = 0, int y_stride = 0, bool bias = false, int force = -1,
-           int force_group = 0, int force_wbufs = 0, bool glu = false, int force_split = -1, int force_ybufs = 0)
-      : npu_metadata(std::string("mm/") + plan(k, L, N, act, bias, force, force_group, force_wbufs, glu, force_split, force_ybufs).name(), seq_gen), k(k), L(L), N(N), act(act), x(x),
-        wb(wb), y(y), x_stride(x_stride), y_stride(y_stride), bias(bias), force(force), force_group(force_group), force_wbufs(force_wbufs), glu(glu), force_split(force_split), force_ybufs(force_ybufs) { rerun = true; }
+           int force_group = 0, int force_wbufs = 0, bool glu = false, int force_split = -1, int force_ybufs = 0, int x_bufs = 1)
+      : npu_metadata(std::string("mm/") + plan(k, L, N, act, bias, force, force_group, force_wbufs, glu, force_split, force_ybufs, x_bufs).name(), seq_gen), k(k), L(L), N(N), act(act), x(x),
+        wb(wb), y(y), x_stride(x_stride), y_stride(y_stride), bias(bias), force(force), force_group(force_group), force_wbufs(force_wbufs), glu(glu), force_split(force_split), force_ybufs(force_ybufs),
+        x_bufs(x_bufs) { rerun = true; }
   int k, L, N;
   Act act;
   Bind x, wb, y;
@@ -1602,10 +1661,10 @@ struct metadata : npu_utils::npu_metadata {
   bool bias;
   int force, force_group, force_wbufs;
   bool glu;
-  int force_split, force_ybufs;
+  int force_split, force_ybufs, x_bufs;
   static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
     const metadata &op = npu_utils::metadata_cast<metadata>(meta);
-    emit(seq, plan(op.k, op.L, op.N, op.act, op.bias, op.force, op.force_group, op.force_wbufs, op.glu, op.force_split, op.force_ybufs), op.x, op.wb, op.y, op.x_stride, op.y_stride);
+    emit(seq, plan(op.k, op.L, op.N, op.act, op.bias, op.force, op.force_group, op.force_wbufs, op.glu, op.force_split, op.force_ybufs, op.x_bufs), op.x, op.wb, op.y, op.x_stride, op.y_stride);
   }
 };
 

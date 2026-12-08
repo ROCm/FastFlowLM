@@ -191,6 +191,7 @@ int main(int argc, char **argv) {
   bool with_mixed = true, with_def = true;
   std::string extras_lens, dump_image = "mm_t8", ybufs_arg = "auto";
   int dump_split = -1, dump_ybufs = 0;
+  std::string xbufs_arg = "1"; // --xbufs 1 | 2 | both: the variants with 1 x block, 2 x blocks (where they fit), or both
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string o = argv[i];
     if (o == "--package") package = argv[i + 1];
@@ -199,6 +200,7 @@ int main(int argc, char **argv) {
     else if (o == "--L") lens = argv[i + 1];
     else if (o == "--cases") cases_arg = argv[i + 1];
     else if (o == "--calls") calls = std::atoi(argv[i + 1]);
+    else if (o == "--xbufs") xbufs_arg = argv[i + 1];
     else if (o == "--iters") iters = std::atoi(argv[i + 1]);
     else if (o == "--rounds") rounds = std::atoi(argv[i + 1]);
     else if (o == "--extras") extras = std::atoi(argv[i + 1]);
@@ -459,12 +461,17 @@ int main(int argc, char **argv) {
       }
       for (const Cand &cd : cand) {
         if (ab && !is_planned(cd) && cd.cost > prune * least) continue; // check: all feasible images with --all-images 1
-        Variant var;
-        var.tag = std::format("{}.{}:g{}", mm::kImages[cd.image].name, mm::kImages[cd.image].splits[cd.split].name, cd.group) +
-                  (cd.wbufs ? std::format(":w{}", cd.wbufs) : "") + (cd.ybufs ? std::format(":y{}", cd.ybufs) : "");
-        var.image = cd.image, var.program = mm::kImages[cd.image].name;
-        add_variant(var, std::make_unique<mm::metadata>(K, L, N, v.act, b0, b1, b2, xa, ya, bias, cd.image, cd.group, cd.wbufs, s.glu, cd.split, cd.ybufs),
-                    ws->wp);
+        for (int xb = 1; xb <= 2; ++xb) {
+          if ((xb == 1 && xbufs_arg == "2") || (xb == 2 && xbufs_arg == "1")) continue;
+          if (xb == 2 && mm::plan(K, L, N, v.act, bias, cd.image, cd.group, cd.wbufs, s.glu, cd.split, cd.ybufs, 2).x_bufs != 2) continue;
+          Variant var;
+          var.tag = std::format("{}.{}:g{}", mm::kImages[cd.image].name, mm::kImages[cd.image].splits[cd.split].name, cd.group) +
+                    (cd.wbufs ? std::format(":w{}", cd.wbufs) : "") + (cd.ybufs ? std::format(":y{}", cd.ybufs) : "") + (xb == 2 ? ":x2" : "");
+          var.image = cd.image, var.program = mm::kImages[cd.image].name;
+          add_variant(var, std::make_unique<mm::metadata>(K, L, N, v.act, b0, b1, b2, xa, ya, bias, cd.image, cd.group, cd.wbufs, s.glu, cd.split,
+                                                          cd.ybufs, xb),
+                      ws->wp);
+        }
       }
       if (s.glu && !ab) { // the bf16 gate | up of the same x and W (the plain op, no activation): the reference of the activation of the kernel
         c->y_plain = xrt::ext::bo{device, (size_t)(L + kGuardRows) * N_pad * 2};
