@@ -103,7 +103,10 @@ CONFIG = {
 }
 
 FIRST_ROW = 2  # array row of the first core
-STACK_BYTES = 4096
+# Core stack. GROUP 8 uses the asm leaves (4096 B is enough). The C path of other
+# GROUP values keeps GROUP accumulators of the MMAC per loop: 4480 B measured at GROUP 4.
+STACK_BYTES_ASM = 4096
+STACK_BYTES_C = 5120
 
 # Core DMA channels
 CT_S2MM_KV = 1   # the header, then the K / V blocks
@@ -296,7 +299,7 @@ def design(n, trace_size=0):
         rtp_lock = lock(ct, lock_id=LOCK_RTP, init=0, sym_name=core_name(n.RTP_LOCK_NAME, c, r))
         lock(ct, lock_id=LOCK_BDW, init=0, sym_name=core_name(n.BDW_LOCK_NAME, c, r))
 
-        @core(ct, stack_size=STACK_BYTES)
+        @core(ct, stack_size=STACK_BYTES_ASM if n.GROUP == 8 else STACK_BYTES_C)
         def _():
             zero_int32(pp, n.PP_LEN)  # one time: the BD chain starts at buffer 0
             make_eye(eye)

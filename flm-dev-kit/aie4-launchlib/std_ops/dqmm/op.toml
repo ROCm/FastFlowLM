@@ -83,6 +83,35 @@ program = "dqmm_q8w dqmm_q8w_s"
 api = "linear_metadata"
 status = "general"
 
+[designs.mxw]
+namespace = "dqmm_mxw"
+programs = ["dqmm_mxwr", "dqmm_mxws"]
+kernels = ["dqmm_mxw", "dqmm_mxws"]
+seq = "host/dqmm_mxw_seq.hpp"
+config = "configs/mxw.toml"
+tests = ["test_dqmm_mxw"]
+[designs.mxw.asms]
+dqmm_mxw = ["kernel/asm/glu_asm.s", "kernel/asm/mx_expand.s", "kernel/asm/mx_leaf.s"]
+dqmm_mxws = ["kernel/asm/glus_asm.s", "kernel/asm/mx_expand.s", "kernel/asm/mx_leafs.s"]
+[designs.mxw.io]
+in = { x = "mx33", w = "mx33" }
+out = { y = "mx33|bf16" }
+notes = "Packed MX33 W ([M/64][K/256][kp 2][n 64][132 B], README 'Design mxw'). Programs dqmm_mxwr, dqmm_mxws. linear_metadata(K, L, N, glu, x, w, y, resident, y_bf16) as dqmm_mxint8; pack_rows / pack_glu_rows."
+[[designs.mxw.combo]]
+name = "mxw_default"
+types = { x = "mx33", w = "mx33", y = "mx33" }
+mode = "y_bf16=0"
+program = "dqmm_mxwr dqmm_mxws"
+api = "linear_metadata"
+status = "general"
+[[designs.mxw.combo]]
+name = "mxw_ybf"
+types = { x = "mx33", w = "mx33", y = "bf16" }
+mode = "y_bf16=1"
+program = "dqmm_mxwr dqmm_mxws"
+api = "linear_metadata"
+status = "general"
+
 [presets.dqmm]
 design = "bf16"
 config = "config.toml"
@@ -94,3 +123,7 @@ config = "configs/mxint8.toml"
 [presets.dqmm_q8w]
 design = "q8w"
 config = "configs/q8w.toml"
+
+[presets.dqmm_mxw]
+design = "mxw"
+config = "configs/mxw.toml"

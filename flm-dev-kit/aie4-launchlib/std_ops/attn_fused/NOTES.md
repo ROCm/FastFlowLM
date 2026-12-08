@@ -304,3 +304,15 @@ the v row is exact, and attn_fused_mx after it gives the same out bits as attn_f
 - Results (100 % bit-exact output hashes; `make test` and `make test_flags` PASS on `mxint8` and `bf16`, verified 2026-11-30, HW run):
   - `mxint8`: PM `15,532 -> 14,888 B` (`1,240 B` free); warm median (`--chain 0`, 5 x 100 calls): pos 0 `25.1 -> 23.4 us`, pos 64 `26.8 -> 25.2 us`, pos 512 `31.2 -> 29.7 us`, pos 1024 `34.7 -> 32.9 us`, pos 4096 `62.9 -> 59.7 us` (default `--chain 1`: pos 63 `26.9 -> 23.4 us`, pos 319 `28.3 -> 24.4 us`).
   - `bf16`: PM `14,176 B` (`1,952 B` free); warm median: pos 0 `23.8 -> 21.7 us`, pos 64 `24.7 -> 24.0 us`, pos 2048 `54.9 -> 52.6 us`, pos 4096 `87.5 -> 84.0 us`, pos 8192 `152.4 -> 144.9 us`.
+
+## 2026-12-07: mxint8 core stack by GROUP (issue 008, MiniCPM-V 4.7 Q 8 / KV 2)
+
+- `attn_fused_mx` at GROUP 4 (Q_HEADS 8 / KV_HEADS 2, and `config_4kv.toml`) did not build: aiecc measured a 4480 B
+  stack, above `STACK_BYTES` 4096. GROUP 4 takes the C path of `attn_qk` / `attn_fv`, which keeps GROUP MMAC
+  accumulators live; 4096 B was set for the GROUP 8 asm leaves only.
+- Fix: the design sets the stack from GROUP: 4096 B at GROUP 8 (asm leaves), 5120 B otherwise. The MLIR of the
+  default config and the 4 flag configs is byte-identical to before; only GROUP 4 configs change.
+- HW 2026-12-07 (`--calls 20 --reps 3`, warm median):
+  - Q 8 / KV 2 (10 cores, PM 15072 B): 3/3 PASS at pos 0, 1, 100, 2047, 4095: 34.1, 32.1, 34.4, 57.5, 82.8 us.
+  - default (Qwen3.6, Q 16 / KV 2): 3/3 ALL PASS (21 cases with the chain), out hashes equal over runs.
+  - `config_4kv.toml` (8 cores, PM 15008 B): 1/1 PASS at pos 0, 1, 1000, 4223: 37.3, 37.0, 65.0, 164.9 us.

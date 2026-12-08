@@ -1,0 +1,13 @@
+# dqmm/configs/mxw.toml -- the default numbers of design mxw (packed MX33 W). The call gives K, L and N.
+
+# Padding granule of K: a multiple of 512.
+K_PAD = 512
+
+# The largest K of a call of the use-once image dqmm_mxwr (a multiple of K_PAD); dqmm_mxws serves K up to 16384.
+X_K = 4096
+
+# Rows of x in one mem tile block of dqmm_mxwr: 64 or 128.
+X_ROWS = 128
+
+# Rows of x that the stream image dqmm_mxws holds in the mem tile at K = X_K: a multiple of 256.
+STREAM_ROWS = 512

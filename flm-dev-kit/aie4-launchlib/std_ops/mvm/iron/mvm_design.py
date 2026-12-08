@@ -1,6 +1,6 @@
 #
-# mvm/iron/mvm_design.py -- y = W x, W in Q4_K chunks (design bf16), bf16 (design bf16w) or Q8_0 (design q8w), on
-# the 12 cores of npu3.
+# mvm/iron/mvm_design.py -- y = W x, W in Q4_K chunks (design bf16), bf16 (design bf16w), Q8_0 (design q8w) or
+# MX33 (design mxw), on the 12 cores of npu3.
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
@@ -24,6 +24,9 @@ a chunk is STEPS steps (CHUNK_K = 128 k, 16 KiB), one MMAC a step, no dequant.
 Design q8w: mvm_q8w and mvm_q8w_glu, the same dataflow with Q8_0 W (knob W_Q8): a chunk is 64 rows x 256 k,
 d fp16 [BLOCKS][64 rows] then q int8 [BLOCKS][64 rows][32 k] (17408 B); one MMAC a block (kernel/mvm_core.hpp, asm
 leaf kernel/asm/q8_blocks.s).
+Design mxw: mvm_mxw and mvm_mxw_glu, the same dataflow with MX33 W (knob W_MX): a chunk (tile) is 64 rows x
+256 k, [kp 2][n 64][132 B] (16896 B; the bytes dqmm mxw reads); x is made MX33 on the cores and the MX MMAC runs
+MX x MX (kernel/mvm_core.hpp).
 
 Activation: the RTP word has a 2-bit field ACT for the launch (the same for all
 segments). ACT_NONE (0): y as it is (mvm), or gate x up (mvm_glu). ACT_GELU (1):
@@ -151,6 +154,11 @@ def stack_bytes_q8(x_k):
     return -(-(2048 + 2 * x_k + 4 * (x_k // 32) + 256) // 1024) * 1024
 
 
+def stack_bytes_mx(x_k):
+    """mxw: x_mx (X_K / 64 units of XMX_UNIT_BYTES, + 128 B of store-FIFO tail) on the stack, + 3 KiB, in whole KiB."""
+    return -(-(3072 + 72 * (x_k // 64) + 128) // 1024) * 1024
+
+
 def stack_bytes(x_k):
     return STACK_BYTES + 1024 * max(0, -(-(x_k - 6144) // 1024))
 # A key of an old config and its new name: the config reader says "K_MAX is now X_K".
@@ -175,9 +183,9 @@ MT_LOCK_Y_FREE, MT_LOCK_Y_FULL = 2, 10
 MT_LOCK_W_FREE, MT_LOCK_W_FULL = 18, 26
 
 
-# The knobs of each program: (GLU, W format: 0 Q4_K, 1 bf16 (W_BF16), 2 Q8_0 (W_Q8))
+# The knobs of each program: (GLU, W format: 0 Q4_K, 1 bf16 (W_BF16), 2 Q8_0 (W_Q8), 3 MX33 (W_MX))
 PROGRAMS = {"mvm": (0, 0), "mvm_glu": (1, 0), "mvm_bf16w": (0, 1), "mvm_bf16w_glu": (1, 1),
-            "mvm_q8w": (0, 2), "mvm_q8w_glu": (1, 2)}
+            "mvm_q8w": (0, 2), "mvm_q8w_glu": (1, 2), "mvm_mxw": (0, 3), "mvm_mxw_glu": (1, 3)}
 
 
 def make_numbers(config, program):
@@ -185,14 +193,24 @@ def make_numbers(config, program):
     n.load_config(config, CONFIG, RENAMED)
     n.add("PROGRAM", program, "The name of this program in the package.")
     glu, w_fmt = PROGRAMS[program]
-    w_bf16, w_q8 = int(w_fmt == 1), int(w_fmt == 2)
+    w_bf16, w_q8, w_mx = int(w_fmt == 1), int(w_fmt == 2), int(w_fmt == 3)
     n.add("GLU", glu, "1: a panel is [PANEL_ROWS / 2 gate | PANEL_ROWS / 2 up] rows; y is h = act(g) u.")
     n.add("W_BF16", w_bf16, "1: W is bf16 in mm's packed layout (design bf16w); 0: Q4_K chunks.")
     if w_q8:  # only in the q8w headers: the bf16 and bf16w headers stay as they were
         n.add("W_Q8", 1, "1: W is Q8_0 in the packed chunks of design q8w (W_BF16 is 0).")
+    if w_mx:  # only in the mxw headers
+        n.add("W_MX", 1, "1: W is MX33 in the packed tiles of design mxw (W_BF16 is 0).")
     add_act_codes(n, "RTP act field", none_note=" (mvm: y; mvm_glu: h = g u)")
     n.add("PANEL_ROWS", 64, "Rows of a panel and of a chunk (the MMAC lanes).")
-    if w_q8:
+    if w_mx:
+        # The packed MX33 tile (also read by dqmm mxw): [kp 2][PANEL_ROWS n][UNIT_BYTES]
+        n.add("TILE_K", 32, "k of an MX33 block (one E).")
+        n.add("CHUNK_K", 256, "k of a chunk (tile): the K granule of a call.")
+        n.add("UNIT_BYTES", 132, "Bytes of a unit: 4 MX33 blocks = 128 k of one row (one staging row of the MX MMAC).")
+        n.add("CHUNK_WORDS", 2 * n.PANEL_ROWS * n.UNIT_BYTES // 4, "int32 of a chunk (16896 B).")
+        n.add("XMX_UNIT_BYTES", 72, "Bytes of 64 values of x_mx as the core's MX store writes them (read back as "
+              "the MMAC A operand).")
+    elif w_q8:
         # The packed Q8_0 chunk (also read by dqmm q8w): d fp16 [BLOCKS][PANEL_ROWS], q int8 [BLOCKS][PANEL_ROWS][TILE_K]
         n.add("TILE_K", 32, "k of a Q8_0 block (one d) and of an MMAC.")
         n.add("CHUNK_K", 256, "k of a chunk: the K granule of a call.")
@@ -304,7 +322,8 @@ def chain(block, at, direction, channel, bds):
 def design(n, trace_size=0):
     chunk_bytes = 4 * n.CHUNK_WORDS
     q8 = getattr(n, "W_Q8", 0)
-    q4k = not n.W_BF16 and not q8
+    mx = getattr(n, "W_MX", 0)
+    q4k = not n.W_BF16 and not q8 and not mx
 
     w_ty = np.ndarray[(chunk_bytes,), U8]
     x_ty = np.ndarray[(n.X_LEN,), BF16]
@@ -362,7 +381,8 @@ def design(n, trace_size=0):
                 y_prod = lock(ct, lock_id=LOCK_Y_PROD, init=1)
                 y_cons = lock(ct, lock_id=LOCK_Y_CONS, init=0)
 
-                @core(ct, stack_size=stack_bytes(n.X_K) if q4k else (stack_bytes_q8(n.X_K) if q8 else STACK_BYTES_BF16W))
+                @core(ct, stack_size=stack_bytes(n.X_K) if q4k else (stack_bytes_q8(n.X_K) if q8 else
+                                                                    (stack_bytes_mx(n.X_K) if mx else STACK_BYTES_BF16W)))
                 def _():
                     zero_int32(pp, n.PP_LEN)  # one time: the BD chains start at slot 0
                     if q4k:

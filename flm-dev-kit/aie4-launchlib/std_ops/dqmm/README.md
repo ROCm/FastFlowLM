@@ -415,3 +415,70 @@ q8w is -4 .. +7 % of it at these shapes, out at X_K 4096): a panel costs about 1
 
 Run: `make -C std_ops/dqmm test PKG=dqmm_q8w [CONFIG=... OP_BLD=...] ARGS="--shapes qkv,z,attn_qkv,out,glu,down --L 1,64,256 --calls 20 --repeat 3"`;
 `--K .. --N .. --glu 0|1|2` for any shape; `--path image|stream|all` forces a program.
+
+# dqmm_mxw (design mxw, 2026-12-07)
+
+y[L x N] = x W^T with MX33 x, **packed MX33 W** and MX33 (or bf16) y: design mxint8 without the Q4_K convert. The same W
+bytes as `mvm` design `mxw` (one device copy for decode and prefill). Std issue `workflow/std_ops/issues/006-kernel-to-dqmm.md`.
+Preset `dqmm_mxw` (`configs/mxw.toml`: K_PAD 512, X_K 4096, X_ROWS 128, STREAM_ROWS 512), namespace `dqmm_mxw::`, header
+`host/dqmm_mxw_seq.hpp`, test `host/test_dqmm_mxw.cpp`.
+
+| program | what | from |
+|---|---|---|
+| `dqmm_mxw/dqmm_mxwr` | the use-once / replay image (`dqmm_mx` with MX33 W); K above X_K: x in K parts | `iron/dqmm_mxwr_design.py` (from `dqmm_mx_design.py`); `kernel/dqmm_mxw.cc` |
+| `dqmm_mxw/dqmm_mxws` | the stream image (`dqmm_mxs` with MX33 W; 1024 <= K <= 16384) | `iron/dqmm_mxws_design.py` (from `dqmm_mxs_design.py`); `kernel/dqmm_mxws.cc` |
+
+- W layout (fixed; converters write it): `[N / 64 panels][K / 256 chunks][kp 2][n 64][132 B]`, a 132 B unit = the 4
+  MX33 blocks of values k = 128 kp .. 128 kp + 127 of panel row n; N K 33 / 32 B, no padding. GLU panel = 32 gate rows
+  over 32 up rows. `weight_bytes`, `pack_rows`, `pack_glu_rows` in the header (byte-equal to the kernel stage's
+  `mx33_pack.py`, checked with `test_dqmm_mxw.exe --pack-out DIR`).
+- The leaves (`mx_leaf`, `mx_leafs`) are the mxint8 ones: they pop W from the ebs8 staging `[step 4][n 64][2][36 B]`.
+  A tile arrives as two pieces `[n 64][132 B]` (8448 B, 2112 words: a 16896 B tile is more than a 12-bit shim D0 of
+  4095 words). The hand asm leaf `mx_expand` (`kernel/asm/gen_expand_asm.py`) turns a piece into the staging of its 128 k
+  (9216 B) in about 200 cycles: each unit is popped once a pass as ebs32 (`vlda.pop mxi_y`, 132 B -> 128 values) and its
+  64-k half is pushed as 576 bits (`vst.push.576 mxi_x`, 72 B ebs8). Two passes (h 0, 1) so that one store FIFO writes in
+  order. Removing the expand (a probe build) changed qkv L 64 / 1024 / 2048 by under 6 %: it is not the bound.
+- Use-once image: L1 as `dqmm_mx` (W staging at 4096, q slots of one piece each, ping-pong). Stream image: the core q
+  slots hold one piece each; the mem tile packet carries the whole tile (4224 words) and the core S2MM chain splits it.
+- y: as design mxint8. **MX33 y passes through bf16 first** where the kernel stages a 64-col panel (`dqmm_mxwr`: the first
+  panel of each 128-col unit; `dqmm_mxws`: both panels): y = quantize(bf16(sum)) there, quantize(sum) elsewhere. The test
+  models exactly this and is bit-exact. bf16 y: RNE of the fp32 sum. GLU: h = bf16(bf16(silu(g)) u) with the HW silu,
+  then MX33 (checked by tolerance, as design mxint8).
+- Limits: K % 512 == 0; N % 512 (MX33 y), % 1024 (GLU), % 256 (bf16 y). K > X_K: use-once image with x in K parts
+  (tested K 5120, 16384). K 512: use-once image only. No MoE jobs.
+- PM: `dqmm_mxwr` 10784 B (5344 free), `dqmm_mxws` 11712 B (4416 free).
+- `plan()`: `cost_mx_us` and `S::choose_mode` of design mxint8, with two measured factors (`kMxsScale` 2.1: the stream
+  image takes about 2.1x the Q4_K-fit model; `kMxGluScale` 0.75 on the use-once GLU cost). Its picks match the faster
+  image at every shape below except out 2048 x 1024 at L 1024 (picks `dqmm_mxwr` 317 us; `dqmm_mxws` 305).
+
+Measured 2026-12-07 (config above, 3 runs x median of 3, `--calls 20`, us/call, `s` = stream image). 3/3 PASS (42 cases,
+mixed runlist 0 of 42 differ); model check against fp64 x W_bf16: cos >= 0.99976, rel L2 <= 2.2e-2.
+
+| shape K x N | L 1 | L 32 | L 64 | L 129 | L 257 | L 1024 | L 2048 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| qkv 1024 x 6144 | 131.7 | 129.7 | 133.3 | 269.7 | 360.7 | 621.7 s | 1093.4 s |
+| z 1024 x 2048 | 64.0 | 64.1 | 64.4 | 121.4 | 161.5 | 335.7 s | 527.0 s |
+| 1024 x 5120 | 112.0 | 113.4 | 113.8 | 222.0 | 304.9 | 565.1 s | 980.7 s |
+| out 2048 x 1024 | 60.4 | 60.5 | 60.4 | 133.2 | 147.9 | 317.3 | 492.0 s |
+| GLU 1024 x 7168 | 148.0 | 146.7 | 146.7 | 286.1 | 444.7 | 891.5 s | 1662.5 s |
+| down 3584 x 1024, bf16 y | 82.5 | 82.2 | 82.3 | 166.7 | 214.2 | 456.9 s | 769.6 s |
+
+Against design q8w (its 2026-12-05 numbers, L 64 / 1024 / 2048): out, GLU, down and qkv L 1024 / 2048 are faster (GLU
+L 2048 1662.5 vs 2293.9). qkv L 64 133.3 vs 124.6 (q8w measured 137.9 in the same session today) and z L 1024 335.7 vs
+294.3 (q8w 296.3 today) are slower. Bound: the stream image is core bound, not W bound: W moves at 6-18 GB/s (qkv L 2048
+13 MB in 1093 us; 23.6 TFLOP/s, 40 % of the MMAC peak). For z L 1024 the plan has 8 work units (16 units of 128 cols,
+G 2) for 12 cores, so 4 cores idle. Next to try: a stream unit split for small N (G 1 or 64-col units at N 2048), and the
+cost of the epilogue (the bf16 staging) per unit. Design mxint8's stream image is slower than mxw today (z L 1024 353.3,
+qkv L 2048 1201.2 us).
+
+Run: `make -C std_ops/dqmm test PKG=dqmm_mxw [CONFIG=... OP_BLD=...] ARGS="--shapes 1024x6144,1024x7168g,3584x1024b --L 64,1024 --calls 20 --iters 3"`;
+`--cases K:L:N:glu:ybf` for any case; `--prog r|s` forces an image.
+
+## Hardware facts found here (design mxw)
+
+- `vlda.pop mxi_yN` pops 132 B as ebs32 (128 values) and fills `mxi_x{2N}`, `mxi_x{2N+1}` (64 values + 8 ebs8 exponents
+  each); only `mxi_y0` and `mxi_y1` exist as pop targets. `vst.push.576 mxi_xN` writes 72 B in the ebs8 form that
+  `vldb.pop.ebs8 mxi_za` reads back. There is no ebs32 pop into `mxi_za`: a plain 132 B staging pop is 2 columns x 64 k,
+  so packed W cannot go into the matrix register as it is.
+- Load FIFO (as `gen_leaf_mx33_asm.py`): a 128 B `vlda.fill` covers 32 pops of 132 B; a pop lands at +6; rewinding the
+  source by `padda [p1], m5` between passes works. Store FIFO `[p2, sf, r26]` needs `vst.flush` at the end.

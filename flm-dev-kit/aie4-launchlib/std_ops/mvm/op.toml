@@ -94,6 +94,34 @@ program = "mvm_q8w mvm_q8w_glu"
 api = "norm_metadata"
 status = "general"
 
+
+[designs.mxw]
+namespace = "mvm_mxw"
+programs = ["mvm_mxw", "mvm_mxw_glu"]
+kernels = ["mvm_mxw", "mvm_mxw_glu"]
+seq = "host/mvm_mxw_seq.hpp"
+config = "config.toml"
+tests = ["test_mvm_mxw"]
+test_ops = ["rms_add", "rms_add_mxint8"]
+[designs.mxw.io]
+in = { x = "bf16", w = "mx33", h = "bf16", add = "bf16", gamma = "bf16" }
+out = { y = "bf16", xh = "bf16" }
+notes = "The calls of design q8w (mvm_mxw::metadata, norm_metadata, Segment) with MX33 W in the packed tiles of mvm_mxw::pack_rows / pack_glu_rows ([M / 64][K / 256][kp 2][n 64][132 B], 16896 B a tile; the bytes dqmm mxw reads). x is made MX33 on the cores (norm mode: rms_add mxint8's y at L = 1). K a multiple of 256, at most X_K; M a multiple of 256."
+[[designs.mxw.combo]]
+name = "mxw_default"
+types = { x = "bf16", w = "mx33", h = "-", add = "-", gamma = "-", y = "bf16", xh = "-" }
+mode = ""
+program = "mvm_mxw mvm_mxw_glu"
+api = "metadata"
+status = "general"
+[[designs.mxw.combo]]
+name = "mxw_norm"
+types = { x = "-", w = "mx33", h = "bf16", add = "bf16", gamma = "bf16", y = "bf16", xh = "bf16" }
+mode = ""
+program = "mvm_mxw mvm_mxw_glu"
+api = "norm_metadata"
+status = "general"
+
 [presets.mvm]
 design = "bf16"
 config = "config.toml"
@@ -104,4 +132,8 @@ config = "config.toml"
 
 [presets.mvm_q8w]
 design = "q8w"
+config = "config.toml"
+
+[presets.mvm_mxw]
+design = "mxw"
 config = "config.toml"

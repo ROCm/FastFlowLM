@@ -1,5 +1,9 @@
 # mvm: notes
 
+> 2026-12-07: fourth design `mxw` (MX33 W in the packed tiles of dqmm mxw, x made MX33 on the cores, MX x MX MMAC;
+> programs `mvm_mxw`, `mvm_mxw_glu`; preset `mvm_mxw`; std issue 007, request minicpm_4_7_mx `mvm_mx_decode`). README
+> "Design mxw". Designs bf16, bf16w, q8w: packages byte-identical to before.
+
 > 2026-12-04: second design `bf16w` (bf16 W in mm's packed layout; programs `mvm_bf16w`, `mvm_bf16w_glu`; preset
 > `mvm_bf16w`; std issue 003, request minicpm_4_7 `mvm_bf16_decode`). README "Design bf16w" has the design, the test and
 > the numbers. Design bf16 (Q4_K): images byte-identical to before, `make test` 5/5 PASS (default config).
@@ -58,6 +62,7 @@ The old notes give one date range (11-06 to 11-09) for the first four rows.
 | 2026-11-29 | single-uC `DES_SYNC` bundling + `rerun=true` | host (`mvm_seq.hpp`): `rerun = true` on `metadata` and `norm_metadata`; per-column prologue (`4` RTP words + `x`/`xh` BDs) as 1 `DES_SYNC` + queue pushes; each `(round, col)` (`4` W BDs + `1` y BD) as 1 `DES_SYNC` + queue pushes with token `MaskWrite32` once per column. Kernel and DMA order unchanged | same session (1 cold + 100 reruns; 20 reruns for `lm_head`): plain `256x2048` `14.0 -> 13.6`, `2048x2048` `31.2 -> 29.9`, `2048x4096` `50.2 -> 49.1` (98.7 GB/s); norm `8192+4096` `124.5 -> 122.2` (mix `127.5 -> 120.2`), `9216` `96.5 -> 95.3`, `2048` `32.6 -> 31.2`, `mvm_glu 2048` `33.1 -> 31.2`, `lm_head 248320` `2217.3 -> 2186.3 us` (-31.0 us; mix `2212.0 -> 2171.1`); all FNV hashes identical (`--act 0, 1, 2` PASS; verified 2026-11-29, HW run) | cuts 5 per-BD `spread` jobs per `(round, col)` to 1 `DES_SYNC` job and enables `rerun` by default |
 | 2026-12-04 | design `bf16w` | new design: bf16 W (16 KiB chunks of 4 MMAC steps), fp32 act / GLU, X_K above 3 D; design bf16 untouched (`MVM_W_BF16` blocks, byte-identical images) | minicpm config (D 1024, X_K 3584): qkv + z 16.8 MB 155.9 us (108 GB/s); lm_head 248320 x 1024 4208.6 us (121 GB/s); glu 7168 141.5 us; 5/5 + 15/15 PASS | DDR bound at today's ~115-120 GB/s; see README "Design bf16w" |
 | 2026-12-05 | design `q8w` | new design: Q8_0 W (17408 B chunks of 8 blocks), the q staged as bf16 0x00uu = (q + 128) 2^-133 plus a per-block fp32 correction, asm leaf `q8_blocks` (II 38 a block); bf16 and bf16w packages byte-identical | minicpm_4_7_q8 config: qkv + z 8.9 MB 92.4 us (bf16w 157.2); lm_head 270.2 MB 2286.9 us (bf16w 4208.6); C kernel first: 312 cycles a block, 1024 x 2048 52.8 us -> asm 35.7 us; 3/3 PASS | DDR bound after the asm leaf; see README "Design q8w" |
+| 2026-12-07 | design `mxw` | new design: MX33 W tiles (16896 B), x_mx made on the core (store layout, 72 B / 64), MX MMAC with E / O accumulators (attn_fused's QK scheme); C only; bf16, bf16w, q8w packages byte-identical | minicpm_4_7_mx config, balanced power mode: qkv + z 8.65 MB 90.1 us (q8w same day 93.9); lm_head 262.2 MB 2161 us (121 GB/s; q8w same day 2225.9); y bit-exact to the CPU MMAC model on every act-0 row; 3/3 PASS | DDR bound at the first try; see README "Design mxw" |
 
 - Other shapes of the 11-11 / 11-12 rows and the direct A/B of 11-11: [NOTES_ARCHIVE.md](NOTES_ARCHIVE.md) section 2. All are bit-exact (FNV hash of y equal).
 - The packed RTP word also removed the RTP lock. The x lock in the core body replaced a `wait_x()` in the kernel.

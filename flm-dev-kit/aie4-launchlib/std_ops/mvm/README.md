@@ -1,4 +1,4 @@
-# mvm — matrix-vector product on 12 cores (Q4_K W: design bf16; bf16 W: design bf16w; Q8_0 W: design q8w)
+# mvm — matrix-vector product on 12 cores (Q4_K W: design bf16; bf16 W: design bf16w; Q8_0 W: design q8w; MX33 W: design mxw)
 
 `iron/mvm_design.py` has the floorplan and the mem tile channel rules. It
 writes `gen/<program>_params.hpp`, which the kernel (`kernel/mvm_core.hpp`)
@@ -194,3 +194,63 @@ median of the 3 run medians; bf16w the same day, one clean run of its test):
 With 100 reruns (default test) lm_head is 2233 us (121 GB/s). Small calls carry the fixed cost (256 x 256: 18.9 us,
 bf16w 19.5 us the same session). The mid-size calls are below 120 GB/s because of that fixed cost and the few rounds
 of a small M (README "Design bf16w", "What limits it"); the per-byte rate (time minus ~14 us) is ~110 GB/s.
+
+## Design mxw: MX33 W, MX33 x (2026-12-07, std issue 007, request minicpm_4_7_mx `mvm_mx_decode`)
+
+Programs `mvm_mxw`, `mvm_mxw_glu` (preset package `mvm_mxw`, namespace `mvm_mxw::`, header `host/mvm_mxw_seq.hpp`).
+The floorplan, sequence, norm mode, Segment list, act codes and fp32 act / GLU code of design q8w; W and the x of the
+MMAC differ. Knob `W_MX` in `PROGRAMS` (only the mxw params headers have it); the kernel is `kernel/mvm_core.hpp`
+with `MVM_W_MX` (`kernel/mvm_mxw.cc`, `mvm_mxw_glu.cc`), C only (no asm). The two x quantize helpers are
+`noinline`: inlined, Peano ran out of registers on `mvm_mxw_glu` at D 2048. The bf16, bf16w and q8w packages are
+byte-identical to the build before (default config and D 1024 X_K 3584).
+
+- W (io format `mx33`): `[M / 64 panels][K / 256 chunks][kp 2][n 64][132 B]`, a tile = 64 rows x 256 k = 16896 B; a
+  132 B unit = the 4 MX33 blocks of 128 k of one row. M K 33 / 32 B. GLU panel = 32 gate rows over 32 up rows.
+  The bytes prefill `dqmm` design mxw reads (one device copy). Host packers `mvm_mxw::weight_bytes`, `pack_rows`,
+  `pack_glu_rows` take plain MX33 rows; byte-equal to the model run's `mx33_pack.py`.
+- x_mx: made once a launch on each core with the hardware conversion (`fifo_st_push_conv_v64mxint8_ebs32`, the
+  `mxint8_ref quantize` rule) into the store layout (72 B per 64 values; the MMAC reads it back as an ebs8 A
+  operand, attn_fused's QK pattern). Plain mode: of the bf16 x. Norm mode: of the fp32 r = h' gamma s with
+  rms_add mxint8's arithmetic (its sum order, shuffle reduction and Newton invsqrt), so x_mx = rms_add_mxint8's y at
+  L = 1; `[x | h']` keeps rms_add bf16's x (`add_norm`, `aie::invsqrt`).
+- MMAC: a staging is 32 units (32 rows x 128 k; one fill before each staging pop). The MMAC sees unit j as matrix
+  columns 2 j (k 0..63) and 2 j + 1 (k 64..127), so A = x k 0..63 gives row j in lane 2 j of acc E and A = x k
+  64..127 in lane 2 j + 1 of acc O. 4 accumulators (E, O of row groups 0..31, 32..63) live over the K loop; a tile is
+  4 stagings + 8 MMACs. Row sum = E[2 j] + O[2 j + 1] in fp32, once a panel. y is bit-exact to `mxint8_ref`'s MMAC
+  step rule run as these two sums (test: every act-0 row of every shape).
+- Core memory: x_mx on the stack (X_K / 64 x 72 B + 128; stack 8 KiB at X_K 3584, measured 4992 B); w0 / w1
+  16896 B in banks 1 / 2. PM 6688 B (`mvm_mxw`), 6496 B (`_glu`). The staging loop is ~70 cycles a 32-unit staging
+  (one `vldb.fill` + one `vldb.pop` a unit): ~300 cycles a 16896 B tile, ~55 B a cycle a core; DDR needs ~8. Not core
+  bound.
+- K a multiple of 256, at most X_K (X_K a multiple of 512); M a multiple of 256.
+
+Test: `host/test_mvm_mxw.cpp` (`make test PKG=mvm_mxw`; test_ops `rms_add` and `rms_add_mxint8`: a CONFIG folder
+needs `rms_add.toml` and `rms_add_mxint8.toml`), flags as test_mvm_q8w. W random, quantized by
+`mxint8_ref::quantize` (row 0 of each panel an all-zero block, row 1 a block with one value 40x the rest), packed by
+the header's packers and checked against the layout's offset formula. Checks: bit-exact rows vs the CPU MMAC model
+(printed), rel L2 <= 2e-3 vs fp64 on the same x_mx and W, model level (bf16 x, unquantized W) cos >= 0.999 and rel L2
+<= 3e-2; norm: `[x | h']` == rms_add (L = 1), x_mx taken from rms_add_mxint8's y.
+
+Measured (HW 2026-12-07, NPU in **balanced** power mode, minicpm_4_7_mx config D 1024 X_K 3584, `--calls 20`, 3 runs
+all PASS, y hashes equal; median of the 3 run medians; q8w: one run of its test in the same session):
+
+| call | mxw us | GB/s of W | q8w us (same day) | bit-exact rows |
+|---|---:|---:|---:|---:|
+| plain 6144 + 2048 x 1024 (qkv + z, 8.65 MB) | 90.1 | 96.0 | 93.9 | 8192 / 8192 |
+| plain 1024 x 2048 (out_proj / o_proj, 2.16 MB) | 36.1 | 59.9 | 38.2 | 1024 / 1024 |
+| plain 1024 x 3584 (down_proj, 3.78 MB) | 49.6 | 76.3 | 51.8 | 1024 / 1024 |
+| norm 5120 x 1024 (full-attn qkv, 5.41 MB) | 64.9 | 83.3 | 65.0 | 5120 / 5120 |
+| glu 7168 x 1024, silu (gate \| up, 7.57 MB) | 83.6 | 90.6 | 85.3 | 3415 / 3584 (silu) |
+| plain 248320 x 1024 (lm_head, 262.2 MB) | 2161.1 | 121.3 | 2225.9 | 248320 / 248320 |
+| norm 248320 x 1024 (final norm + lm_head) | 2162.2 | 121.3 | 2225.1 | 248320 / 248320 |
+
+Default config (D 2048, X_K 4096, one run, balanced mode): all PASS, bit-exact; qkv + z 8192 x 2048 161.0 us
+(108 GB/s), lm_head 248320 x 2048 4325.5 us (121 GB/s), norm 5120 109.6, glu 7168 144.7.
+256 x 256: 19.2 us (one run, 5 reruns). The mid-size calls have the fixed cost and few rounds of design q8w (README
+"Design bf16w", "What limits it"). No tuning was needed: lm_head is at the 120 GB/s goal.
+
+Hardware facts found here (design mxw, HW 2026-12-07; filed to ref as model run minicpm_4_7_mx issue 003):
+- Packed MX33 rows go into the MMAC matrix as they are for a matrix-vector product: unit j = columns 2 j / 2 j + 1,
+  so two accumulators (E with A = x k 0..63, O with A = x k 64..127) and one fp32 add a row at the end.
+- `fifo_st_push_conv_v64mxint8_ebs32` into L1 quantizes bit for bit like `put_ms_v32mxint8_ebs32` (rms_add_mxint8).
+- With A in that store (ebs8) form, the MMAC follows `common/mxint8_ref` `mx_matmul`'s step rule exactly.
