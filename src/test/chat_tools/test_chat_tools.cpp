@@ -901,23 +901,41 @@ void test_gemma4_nullable_types() {
         "f", object_schema({
                  {"note", {{"type", {"string", "null"}}}},
                  {"tags", {{"type", "array"}, {"items", {{"type", {"null", "integer"}}}}}},
+                 {"one", {{"type", {"string"}}}},
                  {"either", {{"type", {"string", "number"}}}},
                  {"either_or_null", {{"type", {"string", "number", "null"}}}},
+                 {"only_null", {{"type", {"null"}}}},
                  {"shape", {{"type", "object"}, {"enum", {{{"type", {"string", "null"}}}}}}},
                  {"labels", {{"type", "object"}, {"additionalProperties", {{"type", {"string", "null"}}}}}},
+                 {"mixed_items", {{"type", "array"}, {"items", {{"type", {"string", "integer"}}}}}},
+                 {"one_item", {{"type", "array"}, {"items", {{"type", {"integer"}}}}}},
+                 // anyOf is left as it is: the template renders it as an empty type, and does not fail
+                 {"maybe", {{"anyOf", {{{"type", "string"}}, {{"type", "null"}}}}}},
              }))});
     const json out = gemma4_template_tools(tools)[0]["function"]["parameters"]["properties"];
     CHECK(out["note"] == (json{{"type", "string"}, {"nullable", true}}));
     CHECK(out["tags"]["items"] == (json{{"type", "integer"}, {"nullable", true}}));
-    CHECK(out["either"] == (json{{"type", {"string", "number"}}}));
-    CHECK(out["either_or_null"] == (json{{"type", {"string", "number", "null"}}}));
+    CHECK(out["one"] == (json{{"type", "string"}}));
+    CHECK(out["either"] == (json{{"type", "string"}}));
+    CHECK(out["either_or_null"] == (json{{"type", "string"}, {"nullable", true}}));
+    CHECK(out["only_null"] == (json{{"type", "null"}}));
     // a literal value is not a schema, even when it looks like one
     CHECK(out["shape"]["enum"][0] == (json{{"type", {"string", "null"}}}));
     CHECK(out["labels"]["additionalProperties"] == (json{{"type", "string"}, {"nullable", true}}));
+    // an items union stays a list, which the template writes type by type; one type is unwrapped
+    CHECK(out["mixed_items"]["items"] == (json{{"type", {"string", "integer"}}}));
+    CHECK(out["one_item"]["items"] == (json{{"type", "integer"}}));
+    CHECK(out["maybe"] == (json{{"anyOf", {{{"type", "string"}}, {{"type", "null"}}}}}));
     // what the template does with a parameter's type, which minja cannot do to a list
     auto tmpl = minja::Parser::parse("{{ value['type'] | upper }}{% if value['nullable'] %} nullable{% endif %}",
                                      {true, true, false});
-    CHECK_EQ(tmpl->render(minja::Context::make(minja::Value(json{{"value", out["note"]}}))), "STRING nullable");
+    auto render = [&](const char* name) {
+        return tmpl->render(minja::Context::make(minja::Value(json{{"value", out[name]}})));
+    };
+    CHECK_EQ(render("note"), "STRING nullable");
+    CHECK_EQ(render("one"), "STRING");
+    CHECK_EQ(render("either"), "STRING");
+    CHECK_EQ(render("either_or_null"), "STRING nullable");
 }
 
 /// \brief One tool whose string parameter has length bounds, as test_tool_calls.py sends it
