@@ -122,6 +122,13 @@ class OpenAiBackend(unittest.TestCase):
         self.assertIs(sent["payload"]["think"], False)
         self.assertEqual(sent["headers"], {})
 
+    def test_raw_newline_in_a_string_is_accepted(self):
+        out = {"choices": [{"finish_reason": "stop",
+                            "message": {"content": '{"summary": "two\nlines", "type": "bug"}'}}]}
+        item = {"number": 1, "title": "t", "body": "b", "is_pr": False, "files": [], "files_total": 0}
+        with mock.patch.object(al, "post_json", lambda *a, **k: out):
+            self.assertEqual(al.call_openai(item, "")["type"], "bug")
+
     def test_truncated_answer_is_an_error(self):
         out = {"choices": [{"finish_reason": "length", "message": {"content": '{"ty'}}]}
         item = {"number": 1, "title": "t", "body": "b", "is_pr": False, "files": [], "files_total": 0}
