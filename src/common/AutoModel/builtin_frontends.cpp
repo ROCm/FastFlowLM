@@ -70,6 +70,7 @@ void register_builtin_frontends(FrontendRegistry& registry) {
     Register<Qwen3_5VL>(registry, "qwen3.5");
     Register<MiniCPM_V>(registry, "minicpm-v-4.7");
     Register<MiniCPM_V>(registry, "minicpm-v-4.7-q8");
+    Register<MiniCPM_V>(registry, "minicpm-v-4.7-mxint8");
     Register<MiniCPM_V_MOE>(registry, "minicpm-v-4.7-moe");
     Register<MiniCPM_OCR>(registry, "minicpm-ocr");
     Register<Qwen3_5_Omni>(registry, "qwen3.5-omni");

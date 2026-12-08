@@ -350,6 +350,7 @@ bool builtin_frontend_requires_builtin_engine(std::string_view family) {
     return family == "qwen3.6-moe" || family == "qwen3.6-moe-pruned" ||
            family == "qwen3.6-moe-mxint8" ||
            family == "minicpm-v-4.7" || family == "minicpm-v-4.7-q8" ||
+           family == "minicpm-v-4.7-mxint8" ||
            family == "minicpm-v-4.7-moe" || family == "gemma4-12b";
 }
 

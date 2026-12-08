@@ -1175,6 +1175,59 @@
             "path": "vision_weight.q4nx"
         }
     ],
+    "minicpm-v-4.7-mxint8:1b-dev04": [
+        {
+            "type": "file",
+            "oid": "0948ab105fab2a52f84bdc85c3a784221f8452d4",
+            "size": 7250,
+            "path": "chat_template.jinja"
+        },
+        {
+            "type": "file",
+            "oid": "b89b994fc1f5c0873a1a5a4f710946346d40403a",
+            "size": 3347,
+            "path": "config.json"
+        },
+        {
+            "type": "file",
+            "oid": "e4142e5c3127c61e57c67f733fbea6130a1369ca",
+            "size": 2280155904,
+            "lfs": {
+                "oid": "6fea045d89a5f267167beba420923efd0c9f3f946c7cfec381e2c10e42811ebb",
+                "size": 2280155904,
+                "pointerSize": 135
+            },
+            "path": "model.q4nx"
+        },
+        {
+            "type": "file",
+            "oid": "20e07d534707e3e879933e9f39dfb631ff1cbd9a",
+            "size": 19992481,
+            "lfs": {
+                "oid": "33861e37bb955af1e3f3061182b820f347eba2b9c2c1011c82794bf0d6e77b54",
+                "size": 19992481,
+                "pointerSize": 133
+            },
+            "path": "tokenizer.json"
+        },
+        {
+            "type": "file",
+            "oid": "69b00ca37cac940a120858edc1d62edba0d86cb4",
+            "size": 1510,
+            "path": "tokenizer_config.json"
+        },
+        {
+            "type": "file",
+            "oid": "6cd3134097d19d1a1add67f6423eacef2c511797",
+            "size": 1097581408,
+            "lfs": {
+                "oid": "ee2554ed48db31a808c96d152e93ba51e3f49e4f8839167712b103334b921d95",
+                "size": 1097581408,
+                "pointerSize": 135
+            },
+            "path": "vision_weight.q4nx"
+        }
+    ],
     "minicpm-ocr:1.0": [
         {
             "type": "file",
