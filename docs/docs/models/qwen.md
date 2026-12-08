@@ -19,7 +19,7 @@ parent: Models
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen3:0.6b
 ```
 
@@ -44,7 +44,7 @@ flm run qwen3:0.6b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen3:1.7b
 ```
 
@@ -69,7 +69,7 @@ flm run qwen3:1.7b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen3:4b
 ```
 
@@ -94,7 +94,7 @@ flm run qwen3:4b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen3:8b
 ```
 
@@ -111,7 +111,7 @@ flm run qwen3:8b
 - **Backend:** `core` — one engine for all four sizes. The GGUF's own metadata selects the size and is cross-checked against it.
 - **Source format:** GGUF, read directly by corelib. With a Hugging Face token that can read AMD's private repositories (`HF_TOKEN`, or `hf auth login`), `flm pull` fetches AMD's 4-bit file, which packs exactly as it is; without one, a tag below on an AMD file cannot be pulled, as corelib's own runner has no public fallback either. Only Qwen3-0.6B and Llama, which AMD ships no 4-bit file of, pull a public `Q8_0`, requantized to 4-bit groups on every load, which is lossy; corelib refuses `Q8_0` for Qwen3.5, Qwen3.6, Gemma 4 and Phi-4-mini.
 - **Context:** each tag's limit is the most corelib runs that model at; the default is lower where corelib or our own runs found answers going wrong past it. Over-capacity requests are rejected with HTTP 400 before any work reaches the device.
-- **Availability:** developer build against corelib 0.103.0 — see [Phi-4 on the core backend](phi.md).
+- **Availability:** developer build against corelib 0.134.0 — see [Phi-4 on the core backend](phi.md).
 
 The same corelib path runs every `-core` tag:
 
@@ -120,19 +120,19 @@ The same corelib path runs every `-core` tag:
 | `qwen3-core:0.6b` | unsloth `Q8_0`, refit to group 64 (lm_head 32) | 32768 | 32768 |
 | `qwen3-core:1.7b` / `4b` / `8b` | AMD `Q4_G128` | 32768 | 32768 |
 | `qwen3.5-core:4b` / `9b` | AMD `Q4_G128` | 262144 | 32768 |
-| `qwen3.6-moe-core:35b-a3b` | AMD `Q4_G32` | 262144 | 32768 |
+| `qwen3.6-moe-core:35b-a3b` | AMD `Q4_G32` | 262144 | 262144 |
 | `qwen3.8-core:27b` | AMD `Q4_G128`, on the NPU | 262144 | 32768 |
 | `gemma4-it-core:e2b` / `e4b` | AMD `Q4_G32` | 131072 | 65536 |
 | `phi4-mini-it-core:4b` | AMD `Q4_G128` | 131072 | 131072 |
 | `llama3.2-core:1b` / `3b`, `llama3.1-core:8b` | `Q8_0`, refit to group 64 | 131072 | 131072 |
+| `lfm2.5-core:2.6b` | AMD `Q4_G32` | 131072 | 32768 |
 
 Every model's attention is paged: corelib keeps the KV cache in 4096-token pages and grows it a page at a time, so a large context costs memory only as a conversation fills it. Raise the context with `--ctx-len` (`-c`), up to the limit.
 
-FastFlowLM sends a long prompt in chunks of `max_prefill_len` (4096) tokens that end on multiples of 4096 counted from the start of the conversation, not from the start of the turn, so every chunk after a turn's first starts on a page boundary, where corelib runs a whole page as one pass. Llama, Qwen3, Phi-4-mini and Gemma 4 run a later turn together with the earlier tokens of the page it starts in. Qwen3.5, Qwen3.6 and Qwen3.8 carry recurrent state and continue from where they are; going back to the last checkpoint restores a snapshot, which copies the filled KV pages into host memory, and going back anywhere else replays the conversation.
+FastFlowLM sends a long prompt in chunks of `max_prefill_len` (4096) tokens that end on multiples of 4096 counted from the start of the conversation, not from the start of the turn, so every chunk after a turn's first starts on a page boundary, where corelib runs a whole page as one pass. Llama, Qwen3, Phi-4-mini and Gemma 4 run a later turn together with the earlier tokens of the page it starts in. Qwen3.5, Qwen3.6, Qwen3.8 and LFM2.5 carry recurrent state and continue from where they are; going back to the last checkpoint restores a snapshot, which copies the filled KV pages into host memory, and going back anywhere else replays the conversation.
 
 Known limits, each corelib's (its `docs/known-problems.md` names them):
 
-- **Qwen3.6 past 32768.** Paged attention can return garbage: a passkey asked for after about 48k tokens came back as `!` repeated (on an AIE4 test machine). A context past 32768 still loads, and says so.
 - **Qwen3.8 on long prompts.** A long prompt can come back as `!` repeated, run to run and from corelib's own runner too: on an AIE4 test machine a passkey was answered at 6k and 14k tokens and garbled at 10k and 28k. Prefill passes shorter than a page past position 0 run their attention on the CPU (`PAGED_PREFILL_SHORT_CHUNK`).
 - **Qwen3.5 and Qwen3.8 decode** drift from the reference the more pages it reads (`PAGED_DECODE_PAGE_DRIFT`).
 - **Gemma 4 past position 65535** (`PAGED_ATTENTION_POSITION_WRAP`).
@@ -161,7 +161,7 @@ flm run  qwen3-core:4b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen3-tk:4b
 ```
 
@@ -181,7 +181,7 @@ flm run qwen3-tk:4b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen3-it:4b
 ```
 
@@ -201,7 +201,7 @@ flm run qwen3-it:4b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen3vl-it:4b
 ```
 
@@ -250,7 +250,7 @@ The `-r` option determines the image's height:
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen3vl-flash:4b
 ```
 
@@ -271,7 +271,7 @@ flm run qwen3vl-flash:4b
 
 - **Type:** Text-to-Text
 - **Think:** No
-- **Tool Calling Support:** No  
+- **Tool Calling Support:** Yes  
 - **Prefix cache (server mode):** Yes, saved prompts are reused (see [Prefix Cache (Prompt Reuse)](https://fastflowlm.com/docs/instructions/server/prefix_cache/))
 - **Base Model:** [Qwen/Qwen2.5-3B-Instruct](https://huggingface.co/Qwen/Qwen2.5-3B-Instruct)
 - **Quantization:** Q4_1
@@ -281,7 +281,7 @@ flm run qwen3vl-flash:4b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen2.5-it:3b
 ```
 
@@ -301,7 +301,7 @@ flm run qwen2.5-it:3b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen2.5vl-it:3b
 ```
 
@@ -351,7 +351,7 @@ The `-r` option determines the image's height:
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen3.5:0.8b
 ```
 
@@ -404,7 +404,7 @@ The `-r` option determines the image's height:
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen3.5:2b
 ```
 
@@ -456,7 +456,7 @@ The `-r` option determines the image's height:
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen3.5:4b
 ```
 
@@ -509,7 +509,7 @@ The `-r` option determines the image's height:
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen3.5:9b
 ```
 
@@ -561,7 +561,7 @@ The `-r` option determines the image's height:
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen3.6-moe:35b-a3b
 ```
 
@@ -616,13 +616,13 @@ The `-r` option determines the image's height:
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run qwen3.8-mtp:27b
 ```
 
 ▶️ Serve with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm serve qwen3.8-mtp:27b
 ```
 
@@ -690,13 +690,13 @@ What that means in practice:
 
 ▶️ Run with FastFlowLM in PowerShell:
 
-```shell
+```powershell
 flm run qwen3.8-dflash2:27b
 ```
 
 ▶️ Serve with FastFlowLM in PowerShell:
 
-```shell
+```powershell
 flm serve qwen3.8-dflash2:27b
 ```
 

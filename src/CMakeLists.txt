@@ -328,6 +328,9 @@ endif()
 
 
 add_executable(flm ${SOURCES} ${HEADERS})
+if(WIN32)
+    target_link_libraries(flm PRIVATE pdh)
+endif()
 
 # An aie_next flm links other engines, so it must not land on the stock one in
 # build/: the stock tree would then take it for up to date.
@@ -694,6 +697,7 @@ list(APPEND FLM_ENGINE_LINK_LIBS
     nanbeige_npu
     hunyuan_npu
     hy_mem_npu
+    inkling2_npu
 )
 
 # The d3 decision engine (--decision d3:lite). Linked where its library is vendored; elsewhere
@@ -753,6 +757,16 @@ foreach(_next_lib ${FLM_NEXT_ENGINE_LIBS})
     string(REGEX REPLACE "_aie_next$" "" _engine_name "${_next_name}")
     list(TRANSFORM FLM_ENGINE_LINK_LIBS REPLACE "^${_engine_name}$" "${_next_name}")
 endforeach()
+
+if(FLM_ENABLE_OGA_HIPEP)
+    # Prebuilt engines export STL data that cannot be delay-loaded. Resolve it
+    # from the MSVC runtime before searching those import libraries.
+    target_link_libraries(flm PRIVATE "$<IF:$<CONFIG:Debug>,msvcprtd,msvcprt>" delayimp)
+    target_link_options(flm PRIVATE "/DELAYLOAD:xrt_coreutil.dll")
+    foreach(engine IN LISTS FLM_ENGINE_LINK_LIBS)
+        target_link_options(flm PRIVATE "/DELAYLOAD:${engine}.dll")
+    endforeach()
+endif()
 
 target_link_libraries(flm PUBLIC
     ${FLM_ENGINE_LINK_LIBS}
@@ -881,7 +895,7 @@ target_link_libraries(flm PRIVATE flm_image_codecs flm_audio_codecs)
 if(WIN32)
     target_link_libraries(flm PRIVATE
         ntdll wsock32 ws2_32 Bcrypt
-        iphlpapi userenv psapi
+        iphlpapi userenv psapi synchronization
         crypt32 secur32 advapi32 normaliz wldap32
     )
 else()

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -25,7 +26,12 @@ DESCRIPTION = "OpenAI API and usage contract tests from src/test, per model"
 
 # A run_all.py pass is about a minute on qwen3:0.6b; the budget is for large
 # models on the full tier, whose answers come after up to 1024 reasoning tokens.
+# A model with a larger plan.REASONING_BUDGETS entry gets the longer one: Step
+# 3.5 Flash at 4096 tokens takes 34 minutes on one STX Halo and about 80 on the
+# CI's, which decodes it at 10 tokens/s rather than 23 (hipep_machines.py gives
+# a job that tests such a model the time for it).
 RUN_ALL_TIMEOUT = 30 * 60
+LONG_REASONING_RUN_ALL_TIMEOUT = 120 * 60
 USAGE_TIMEOUT = 10 * 60
 
 # flm_api.run_cases(): "PASS  name (1.2s)", "FAIL  name (1.2s): why",
@@ -40,6 +46,12 @@ USAGE_TESTS = {"1": "usage.non_stream", "2": "usage.stream"}
 USAGE_START = re.compile(r"^Test (\d+): ")
 USAGE_PASSED = re.compile(r"^Test (\d+) PASSED$")
 USAGE_FAIL = re.compile(r"^FAIL: (.*)$")
+
+
+# Content logging mode pinned on this suite's server and declared to run_all.py
+# so test_request_id.py and test_log_privacy.py match the server even if the
+# runner environment sets FLM_LOG_CONTENT or FLM_LOG_RAW_OUTPUT.
+LOG_CONTENT = "0"
 
 
 def run(ctx) -> None:
@@ -60,7 +72,11 @@ def run(ctx) -> None:
 
     # The hook fails only prompts that contain FLM_TEST_PREFILL_FAULT, which only
     # test_errors.py's prefill_fault case sends; it skips without the hook.
-    with ctx.server(NAME, env={"FLM_TEST_PREFILL_FAULT": "throw"}) as server:
+    with ctx.server(NAME, env={
+        "FLM_TEST_PREFILL_FAULT": "throw",
+        "FLM_LOG_CONTENT": LOG_CONTENT,
+        "FLM_LOG_RAW_OUTPUT": LOG_CONTENT,
+    }) as server:
         for i, model in enumerate(models):
             try:
                 test_model(ctx, server, model, run_all, usage)
@@ -79,11 +95,15 @@ def test_model(ctx, server, model: str, run_all: Path, usage: Path) -> None:
         return
 
     common = [model, "--endpoint", server.base_url, "--timeout", str(ctx.request_timeout)]
-    always_thinks = ["--always-thinks"] if ctx.plan.model(model).always_thinks else []
+    info = ctx.plan.model(model)
+    always_thinks = ["--always-thinks"] if info.always_thinks else []
+    if info.reasoning_budget:
+        always_thinks += ["--reasoning-budget", str(info.reasoning_budget)]
     with ctx.case(NAME, "openai_api_test", model, server) as case:
         parser = RunAllParser(ctx, model, server)
-        out = run_script(ctx, run_all, common + always_thinks, model, RUN_ALL_TIMEOUT,
-                         on_line=parser.feed)
+        timeout = LONG_REASONING_RUN_ALL_TIMEOUT if info.reasoning_budget else RUN_ALL_TIMEOUT
+        out = run_script(ctx, run_all, common + always_thinks, model, timeout,
+                         on_line=parser.feed, server_log=server.log_path)
         case.data.update(out.data())
         parser.flush()
         # Before the output checks: after a crash, they would only blame run_all.py.
@@ -127,7 +147,7 @@ class ScriptOutput:
 
 
 def run_script(ctx, script: Path, args: list[str], model: str, timeout: float,
-               on_line=None) -> ScriptOutput:
+               on_line=None, *, server_log: Path | None = None) -> ScriptOutput:
     """Runs one test script to completion or timeout, keeping its output.
 
     on_line sees each line as it comes and may return a reason to stop the
@@ -138,6 +158,18 @@ def run_script(ctx, script: Path, args: list[str], model: str, timeout: float,
     out = ScriptOutput(script, ctx.out_dir / f"api-{script.stem}-{safe}.log")
     env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8",
                PYTHONDONTWRITEBYTECODE="1")
+    if server_log is not None:
+        resolved_log = str(server_log.resolve())
+        env["FLM_TEST_MESSAGES_SERVER_LOG"] = resolved_log
+        env["FLM_TEST_SERVER_LOG"] = resolved_log
+        env["FLM_TEST_LOG_CONTENT"] = LOG_CONTENT
+    # The catalog the package under test ships (beside flm in the Linux portable tarball
+    # and the Windows zip): the test jobs check out only src/test, not src/model_list.json.
+    # Absolute: the script runs in its own directory.
+    flm = shutil.which(ctx.flm_bin) or ctx.flm_bin
+    catalog = Path(flm).absolute().parent / "model_list.json"
+    if catalog.is_file():
+        env.setdefault("FLM_MODEL_LIST", str(catalog))
     cmd = [sys.executable, "-u", str(script)] + args
     print(f"  [{NAME}] {model}: {script.name} (log: {out.log.name})", flush=True)
     started = time.monotonic()

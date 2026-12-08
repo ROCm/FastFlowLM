@@ -9,7 +9,7 @@ Written against the working install on this machine. Paths use `$P` for the
 dependency prefix (here `/home/alfxu/ddprefix`); substitute your own.
 
 > **Status:** the core backend has been run on hardware on Windows only. The
-> steps below are updated for corelib 0.103.0, but they have not been run end
+> steps below are updated for corelib 0.134.0, but they have not been run end
 > to end on Linux at this revision. The [Known issues](#known-issues) are from
 > an earlier Linux bring-up.
 
@@ -51,15 +51,20 @@ kernels. corelib loads a model library only from the directory it was itself
 loaded from, so those libraries must sit beside it; nothing else is needed at
 run time, no kernel store and no environment variable.
 
+This build has no NPU direct: corelib compiles NPU direct's core images with
+CHESS in WSL, so only a Windows `build.py --npu-direct` carries them. The
+Windows core build links such a corelib by default; here `flm` warns once that
+NPU direct is off and every core model runs on DD's kernels.
+
 **Version must match exactly.** `src/include/core/corelib_api.hpp` has a
-`#error` for anything other than corelib **0.103.0**:
+`#error` for anything other than corelib **0.134.0**:
 
 ```bash
 grep -E 'CORELIB_VERSION_(MAJOR|MINOR|PATCH)' \
   $P/install-corelib/include/ryzenai/corelib/base.h
 ```
 
-Must print `0`, `103`, `0`. (`BUILD-NOTES.md` still says 0.4.0 in its opening
+Must print `0`, `134`, `0`. (`BUILD-NOTES.md` still says 0.4.0 in its opening
 line — that text is stale.)
 
 ### Verify corelib before going further
@@ -188,7 +193,7 @@ source /scratch/$USER/flm_exe_core/flm_env.sh
 ```
 
 `flm_env.sh` sets `FLM_CONFIG_PATH`, `FLM_XCLBIN_PATH`, `FLM_MODEL_PATH`
-(`/scratch/alfxu`) and pins `XILINX_XRT`. It does **not** set `ulimit` — step 4
+(the value it had when `home_install.sh` ran; left unset otherwise) and pins `XILINX_XRT`. It does **not** set `ulimit` — step 4
 is on you.
 
 Models live under `$FLM_MODEL_PATH/models/<name>`. The shipped

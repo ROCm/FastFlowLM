@@ -39,13 +39,18 @@ void GPT_OSS::load_model(std::string model_path, json model_info, int default_co
     config.min_p = 0.1;
     config.temperature = 0.6;
     config.rep_penalty = 1.05;
-    config.freq_penalty = 1.05;
+    config.freq_penalty = 0.0f;
 
     this->set_sampler(config);
     for (size_t i = 0; i < PROFILER_TYPE_NUM; i++) {
         this->profiler_list[i].reset();
     }
-    _prefix_attach(lm_engine, gpt_oss_npu_state_api(lm_engine));
+    // The OGA engine has no NPU prefix-slot table. Not calling the export also keeps
+    // the NPU engine DLL unloaded, so a host without the NPU driver can run OGA.
+    const flm_state_api* state = this->backend_id() == flm::backend::kOgaHipepBackendId
+                                     ? nullptr
+                                     : gpt_oss_npu_state_api(lm_engine);
+    _prefix_attach(lm_engine, state);
 }
 
 void GPT_OSS::setup_tokenizer(std::string model_path){
@@ -146,6 +151,19 @@ bool GPT_OSS::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std
     if (input.messages.empty() && input.prompt.empty()) {
         header_print("WARNING", "No messages or prompt provided");
         return false;
+    }
+    // On OGA a request with images is refused, not answered without them. A
+    // ModelRequestError: the handlers turn only that into an HTTP 400.
+    if (this->backend_id() == flm::backend::kOgaHipepBackendId) {
+        bool images = !input.images.empty();
+        for (const auto& message : input.messages) {
+            images = images || (message.contains("images") && !message["images"].empty());
+        }
+        if (images) {
+            throw ModelRequestError(400, false,
+                "the loaded backend '" + this->backend_id() + "' does not accept image input",
+                "invalid_request_error");
+        }
     }
     if (!input.messages.empty()) { // already a formated messages, usually from REST API
         templated_text = this->apply_chat_template(input.messages);

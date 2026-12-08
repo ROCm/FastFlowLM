@@ -12,7 +12,7 @@ has_children: true
 
 Open PowerShell and enter:
 
-```bash
+```powershell
 flm serve llama3.2:1b
 ```
 
@@ -77,7 +77,7 @@ The default context length for each model can be found [here](https://fastflowlm
 
 To change it at launch, in PowerShell, run:
 
-```bash
+```powershell
 flm serve llama3.2:1b --ctx-len 8192
 ```
 
@@ -88,7 +88,7 @@ flm serve llama3.2:1b --ctx-len 8192
 
 Show current FLM port (default) in PowerShell:  
   
-  ```shell
+  ```powershell
   flm port
   ```
 
@@ -104,6 +104,44 @@ Set a custom port at launch:
 > ⚠️ `--port` (`-p`) only affects the **current run**; it won’t change the default port.
 
 
+## Read GPU and NPU load
+
+`GET /v1/flm/devices` is an FLM-specific, read-only snapshot. For example:
+
+```powershell
+Invoke-RestMethod http://localhost:52625/v1/flm/devices | ConvertTo-Json -Depth 5
+```
+
+```bash
+curl http://localhost:52625/v1/flm/devices
+```
+
+> In PowerShell, `curl` is an alias for `Invoke-WebRequest`, which does not take curl's `-H`, `-d` or `-F` options. Use `Invoke-RestMethod`, or call `curl.exe` explicitly (`curl.exe http://localhost:52625/v1/flm/devices`).
+
+`devices` contains a `gpu` and an `npu` entry. Each has `device`, `name` (the adapter's driver description as
+Windows reports it), `utilization_percent`
+(the busiest physical engine across **all** processes), `own_utilization_percent` (the busiest engine
+for this FLM process), and `memory_shared_bytes` and `memory_dedicated_bytes` in use across the adapter.
+For example, GPU utilization of 70% with own utilization of 0% means another application is using the GPU.
+The busiest engines can differ: subtracting the two percentages does not measure other applications' load.
+`system_memory_available_bytes` is available physical RAM, not free VRAM or a guarantee that a model fits.
+
+The first query starts sampling in the background. Poll every 1–5 seconds for live updates; sampling
+pauses after six seconds without a query. After a long idle period, query again a second or two later.
+`sampled_at` is the UTC hardware sample time. A query returns immediately;
+unavailable or expired (>3 s) readings are `null`. Rates need two samples; memory may already be available
+while rates are `null`. Hardware readings require Windows and a supported driver. If the target adapter
+cannot be identified unambiguously, FLM leaves its counters `null` and the server log says why, once. If an engine row is invalid, the
+whole-device maximum is unknown; a valid maximum for this process can still be reported independently.
+
+`server.accelerator_busy` and `server.queued_requests` describe this server **at query time**, including on
+other operating systems. The waiting count excludes the active request. FLM has one shared admission queue;
+polling does not take a place in it.
+
+> 🔒 Like every FLM route, this endpoint has no authentication: anyone who can reach the server can see whether
+> it is busy, how many requests are waiting, and the adapter names and load. The Origin and Host checks below
+> apply. Keep the server on `127.0.0.1` (the default) or restrict access at your proxy if that matters to you.
+
 ## Set Request Queue in Server Mode
 
 Since v0.9.10, FLM adds a request queue in server mode to prevent overload under high traffic.  
@@ -114,7 +152,7 @@ This keeps processing stable and orderly when multiple requests arrive.
 
 To change it at launch, in PowerShell, run:
   
-```shell
+```powershell
 flm serve llama3.2:1b --q-len 20
 ```
 
@@ -128,9 +166,20 @@ Set the maximum number of concurrent socket connections to control network resou
 
 To change it at launch, in PowerShell, run:
 
-```shell
+```powershell
 flm serve llama3.2:1b --socket 20
 ```
+
+## Connection Timeouts and Lifecycle
+
+`flm serve` bounds each network phase with three serve-only options (positive whole seconds): `--idle-timeout` (default `5` s), `--read-timeout` (default `30` s), and `--write-timeout` (default `30` s).
+
+- **`--idle-timeout`** is a **header deadline**: the full request headers must arrive within it, counted from TCP accept and, on a reused connection, from the end of the previous reply. Partial header bytes do not extend it, and handling a request does not count against it.
+- **`--read-timeout`** bounds stalls while reading a request body (reset as bytes arrive).
+- **`--write-timeout`** bounds each response or streaming chunk write. If a client stops reading a stream (slow consumer or paused UI) for 30 s, FLM cancels the active generation and closes the connection so the accelerator and connection slot are released.
+- **Connection reuse:** an HTTP/1.1 connection carries further requests after a successful reply, a CORS `OPTIONS` preflight reply, or a stream that ended normally; requests on one connection are answered in order. FLM sends `Connection: close` and closes the socket on a client `Connection: close`, on HTTP/1.0, on error replies (status 400 and above), and on the last request allowed by `--max-requests-per-connection` (default `100`; `1` closes after every reply). A stream that is cancelled or fails after its headers were sent still ends with its final event, then the connection closes. An idle connection holds its `--socket` slot until its header deadline expires.
+
+See [Connection Timeouts (Server Mode)](https://fastflowlm.com/docs/instructions/cli/#-connection-timeouts-server-mode) for the CLI flags and defaults.
 
 ### Cross-Origin Resource Sharing (CORS)
 

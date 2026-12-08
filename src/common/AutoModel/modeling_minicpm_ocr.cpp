@@ -31,8 +31,8 @@ void MiniCPM_OCR::load_model(std::string model_path, json model_info, int defaul
     config.min_p = 0.0;
     config.temperature = 0.7;
     config.rep_penalty = 1.0;
-    config.freq_penalty = 1.0;
-    config.pre_penalty = 1.5f;
+    config.freq_penalty = 0.0f;
+    config.pre_penalty = 1.5f;  // as minicpm-v-4.7:1b (at 0 its list reply loops); OCR set passes at 1.5 and 0 (0 = neutral)
 
     this->set_sampler(config);
     for (size_t i = 0; i < PROFILER_TYPE_NUM; i++) {

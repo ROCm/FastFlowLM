@@ -7,6 +7,8 @@
  *  \version 0.9.24
  */
 #pragma once
+#include <array>
+#include <atomic>
 #include <optional>
 #include <mutex>
 
@@ -33,7 +35,7 @@ using json = nlohmann::ordered_json;
 
 // Forward declaration
 struct CancellationToken;
-class chat_logprobs_aligner;
+class chat_sink;
 
 ///@brief Stream callback type for sending streaming responses
 using StreamResponseCallback = std::function<void(const json&, bool)>; // data, is_final
@@ -61,7 +63,7 @@ public:
 
     void handle_embeddings(const json& request,
                           std::function<void(const json&)> send_response,
-                          StreamResponseCallback send_streaming_response,
+                          EmbeddingPolicy policy,
                           std::function<bool()> cancelled = [] { return false; });
     
 
@@ -69,9 +71,9 @@ public:
                       std::function<void(const json&)> send_response,
                       StreamResponseCallback send_streaming_response);
     
-    void handle_models_openai(const json& request,
-                            std::function<void(const json&)> send_response,
-                            StreamResponseCallback send_streaming_response);
+    json model_inventory(std::string_view target);
+    json health();
+    json prompt_diagnostic(std::string_view path, const json& request);
 
     void handle_ps(const json& request,
                     std::function<void(const json&)> send_response,
@@ -102,10 +104,16 @@ public:
                       std::function<void(const json&)> send_response,
                       StreamResponseCallback send_streaming_response);
 
-    void handle_openai_chat_completion(const json& request,
+    void handle_openai_chat_completion(json request,
                                       std::function<void(const json&)> send_response,
                                       StreamResponseCallback send_streaming_response,
                                       std::shared_ptr<CancellationToken> cancellation_token = nullptr);
+    void handle_anthropic_messages(const json& request, std::function<void(const json&)> send_response,
+                                   StreamResponseCallback send_streaming_response,
+                                   std::shared_ptr<CancellationToken> cancellation_token);
+    void handle_openai_responses(const json& request, std::function<void(const json&)> send_response,
+                                StreamResponseCallback send_streaming_response,
+                                std::shared_ptr<CancellationToken> cancellation_token);
     void handle_openai_audio_transcriptions(const json& request,
                                       std::function<void(const json&)> send_response,
                                       StreamResponseCallback send_streaming_response,
@@ -124,23 +132,48 @@ public:
         std::shared_ptr<CancellationToken> cancellation_token = nullptr);
 
 private:
-    bool ensure_model_loaded(const std::string& model_tag,
-                             const std::string& request_backend = "");
-    bool is_known_model(const std::string& model_tag);
+    struct DiagnosticFrontend {
+        std::mutex mutex; // the private tokenizer and template have mutable working storage
+        std::unique_ptr<AutoModel> renderer;
+        std::unique_ptr<Tokenizer> tokenizer;
+        bool default_think;
+    };
+    struct ChatModel {
+        flm::frontend::FrontendPtr engine;
+        flm::backend::BackendSelection selection;
+        std::string tag;
+        json ps_entry;
+        int prefill_chunk = -1;
+        bool positional_tool_results = false;
+        bool active_tool_reasoning = false;
+        bool calibrated = false;
+        PromptCache prompt_cache;
+        /// \brief this slot's prompt renderer and tokenizer for /tokenize, /detokenize and /apply-template; null when unsupported
+        std::shared_ptr<DiagnosticFrontend> diagnostic;
+    };
+    ChatModel* ensure_model_loaded(const std::string& model_tag,
+                             const std::string& request_backend = "", std::string* refusal = nullptr);
+    std::string current_chat_tag() const;
+    void evict_chat(std::size_t index);
+    std::optional<json> generation_model_error(const std::string& model_tag);
     void ensure_asr_model_loaded(const std::string& model_tag);
     void ensure_embed_model_loaded(const std::string& model_tag);
     void ensure_decision_model_loaded(const std::string& model_tag);
-    void configure_chat_engine_parameters(const json& options, const json& request);
-    json build_nstream_response(const std::string& response_text, chat_meta_info_t& meta_info,
-                                const chat_parse_options& parse_options,
-                                chat_logprobs_aligner* logprobs = nullptr);
+    void configure_chat_engine_parameters(AutoModel& engine, const json& request, bool signed_penalties,
+                                          std::optional<bool> nested_think = std::nullopt,
+                                          const std::optional<std::string>& reasoning_effort = std::nullopt);
+    /// \brief Run one chat turn, whatever protocol asked for it, and report it to the sink
+    void run_chat_turn(const json& request, chat_sink& sink,
+                       std::shared_ptr<CancellationToken> cancellation_token, bool discard_failed_stream_tail,
+                       const std::string& effort_param = "reasoning_effort", int thinking_budget = 0,
+                       bool use_source_paths = false);
 
 
-    // Declared before engines so the borrowed native handle stays valid
-    // through provider destruction (members are destroyed in reverse).
-    std::optional<flm_rt::device> owned_device;
     flm_rt::device* npu_device_inst;
-    flm::frontend::FrontendPtr auto_chat_engine;
+    std::string power_mode;
+    std::array<std::unique_ptr<ChatModel>, 2> chat_models;
+    std::size_t last_chat = 0;
+    int max_loaded_models = 1;
     std::unique_ptr<AutoDecisionModel> decision_engine;
 #ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
     std::unique_ptr<Whisper> whisper_engine;
@@ -148,17 +181,18 @@ private:
     /// \brief the --asr model when it is an r2t2 (Qwen3-ASR) one: a second engine beside the chat model, used only for transcription
     flm::frontend::FrontendPtr asr_sidecar_engine;
     std::string asr_sidecar_tag;
+    int asr_sidecar_prefill_chunk = -1;
     std::unique_ptr<AutoEmbeddingModel> auto_embedding_engine;
     std::string current_embedding_tag;
     std::mutex embedding_mutex;
+    bool embeddings_enabled = false;
     model_list& supported_models;
     ModelDownloader& downloader;
-    std::string current_model_tag;
+    std::mutex model_info_mutex;
+    std::atomic<bool> model_loading_{false};
     std::string default_model_tag;
     bool modelscope;
     bool asr;
-    /// \brief the prefill chunk length of the loaded model
-    int prefill_chunk_len;
     /// \brief the --prefill-chunk-len value, -1 when each model's own is used
     int prefill_chunk_len_arg;
     /// \brief what one request may carry in raw RGB8 frames (--max-raw-frames, --max-raw-mb)
@@ -175,7 +209,4 @@ private:
     bool preemption;
     /// \brief the --backend value, empty when the flag was not given
     std::string backend;
-    /// \brief the backend the currently loaded model was asked for
-    std::string current_backend;
-    PromptCache prompt_cache;
 };

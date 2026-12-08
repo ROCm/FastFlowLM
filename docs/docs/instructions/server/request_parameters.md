@@ -20,6 +20,7 @@ This page says what FLM does with the fields of a `/v1/chat/completions` or `/v1
 - [The Penalty Window](#-the-penalty-window)
 - [`seed` and Repeatable Output](#-seed-and-repeatable-output)
 - [Reasoning in `reasoning_content`](#-reasoning-in-reasoning_content)
+- [Completion response shape](#completion-response-shape)
 - [Continuing an Assistant Message (`continue_final_message`)](#-continuing-an-assistant-message-continue_final_message)
 - [Fields FLM Doesn't Know](#-fields-flm-doesnt-know)
 - [Long Prompts: Prefill Chunking](#-long-prompts-prefill-chunking)
@@ -30,18 +31,19 @@ This page says what FLM does with the fields of a `/v1/chat/completions` or `/v1
 
 | Field | Values FLM accepts | What it does |
 |---|---|---|
-| `temperature` | ≥ 0 | Sharpens (below 1) or flattens (above 1) the distribution. `0` always picks the most likely token. |
-| `top_p` | 0 – 1 | Keeps the smallest set of most likely tokens whose probabilities add up to `top_p`. |
-| `top_k` | any integer | FLM extension. Samples among the `top_k` most likely tokens. `1` is greedy decoding. `0` or `-1` turns top-k off (every token stays a candidate), as in vLLM; a value above the vocabulary size means the same. |
-| `presence_penalty` | ≥ 0 | See [Penalties](#-presence-frequency-and-repetition-penalties). |
-| `frequency_penalty` | ≥ 0 | See [Penalties](#-presence-frequency-and-repetition-penalties). |
+| `temperature` | 0 – 2 | Sharpens (below 1) or flattens (above 1) the distribution. `0` always picks the most likely token. |
+| `min_p` | 0 – 1 | FLM extension. Discards tokens below this fraction of the highest token probability. |
+| `top_p` | 0 – 1 | At `0`, keeps only the most likely token. Otherwise keeps the smallest set of most likely tokens whose probabilities add up to `top_p`. |
+| `top_k` | integer ≥ −1 (32-bit) | FLM extension. Samples among the `top_k` most likely tokens. `1` is greedy decoding. `0` or `-1` turns top-k off (every token stays a candidate), as in vLLM; a value above the vocabulary size means the same. |
+| `presence_penalty` | −2 to 2 | See [Penalties](#-presence-frequency-and-repetition-penalties). |
+| `frequency_penalty` | −2 to 2 | See [Penalties](#-presence-frequency-and-repetition-penalties). |
 | `repetition_penalty` | > 0 | FLM extension. See [Penalties](#-presence-frequency-and-repetition-penalties). |
 | `repeat_last_n` | integer ≥ −1 | FLM extension. How many generated tokens the penalties look at. See [The Penalty Window](#-the-penalty-window). |
 | `seed` | any integer | Makes sampling repeatable. See [`seed`](#-seed-and-repeatable-output). |
-| `min_tokens` | integer ≥ 0 | vLLM-style extension. End-of-sequence tokens are not sampled until at least `min_tokens` tokens have been generated; the reply can run one or two tokens over (more with speculative decoding). `max_tokens` still ends the reply. |
+| `min_tokens` | 32-bit integer ≥ 0 | vLLM-style extension. End-of-sequence tokens are not sampled until at least `min_tokens` tokens have been generated; the reply can run one or two tokens over (more with speculative decoding). `max_tokens` still ends the reply. |
 | `ignore_eos` | `true` / `false` | vLLM-style extension. End-of-sequence tokens are never sampled, so the reply runs to `max_tokens` (or the context limit). Meant for fixed-length benchmarking. |
 
-> `min_tokens` and `ignore_eos` mask the end-of-sequence ids before sampling, so they work on every sampling path. `qwen3.8-mtp` and `qwen3.8-dflash2` keep speculating for a sampled request, with the mask applied at every position. A greedy request (`temperature` 0 or `top_k` 1) on them decodes one token at a time while either is in force, because its drafts are checked against the model's top token inside the engine; expect a much lower speed there. With `ignore_eos`, `tool_choice` and `response_format` constrain the reply only until the grammar would end it; after that the rest of the reply is unconstrained, so tool calls and JSON output are not guaranteed to be valid.
+> `min_tokens` and `ignore_eos` mask the end-of-sequence ids before sampling, so they work on every sampling path. `qwen3.8-mtp`, `qwen3.8-dflash2` and `inkling-2-dflash2` keep speculating for a sampled request (on `inkling-2-dflash2` also for a greedy request with penalties, `tool_choice` or `response_format`), with the mask applied at every position. Any other greedy request (`temperature` 0 or `top_k` 1) on them decodes one token at a time while either is in force, because its drafts are checked against the model's top token inside the engine; expect a much lower speed there. With `ignore_eos`, `tool_choice` and `response_format` constrain the reply only until the grammar would end it; after that the rest of the reply is unconstrained, so tool calls and JSON output are not guaranteed to be valid.
 
 Each token is chosen in this order: penalties → the `tool_choice` / `response_format` grammar, if any → `top_k` → `top_p` and the model's min-p cut-off → `temperature` → sample.
 
@@ -63,9 +65,11 @@ response = client.chat.completions.create(
 print(response.choices[0].message.content)
 ```
 
-> ℹ️ **Every request starts from the model's defaults.** A sampling field applies only to the request that sends it. A request that leaves a field out gets the model's default, not what an earlier request set. `think`, `reasoning_effort` (GPT-OSS's and Hy-Memory's levels too), `conversational_mode` and `image-max-tokens` [work the same way](https://fastflowlm.com/docs/instructions/server/reasoning_and_tools/#-turning-thinking-on-and-off).
+> ℹ️ **Every request starts from the model's defaults.** A sampling field applies only to the request that sends it. A request that leaves a field out gets the model's default, not what an earlier request set. `think`, `reasoning_effort` (GPT-OSS's, Hy-Memory's and Inkling-2's levels too), `conversational_mode` and `image-max-tokens` [work the same way](https://fastflowlm.com/docs/instructions/server/reasoning_and_tools/#-turning-thinking-on-and-off).
 
-> ⚠️ **Out-of-range values are ignored, not rejected.** A negative `temperature` or `presence_penalty`, or a `top_p` above 1, gets HTTP 200: the server logs a warning and keeps the value it had. OpenAI accepts penalties from −2 to 2, but FLM ignores negative ones, so a penalty can't be used to *encourage* repetition. `repeat_last_n` and `seed` are stricter: a value that isn't an integer, or a `repeat_last_n` below −1, is rejected with HTTP 400.
+Both endpoints return one choice. Omit `n` or send the integer `1`; any other value gets HTTP 400. Use `max_tokens` or `max_completion_tokens` for the output budget. Send a positive 32-bit JSON integer (for example, `4`, not `4.0` or `"4"`) for either field. If both are set, `max_tokens` takes precedence. Zero does not mean unlimited generation or prefill without output.
+
+An invalid sampling value gets HTTP 400 with a JSON error before generation starts, even with `stream: true`. For example, `{"top_p": 1.1}` sets `error.type` to `invalid_request_error` and `error.param` to `top_p`; the server does not silently fall back to a default. Optional fields sent as `null` count as omitted. Negative presence and frequency penalties encourage repetition.
 
 ### Model defaults
 
@@ -73,8 +77,7 @@ A request that sends no sampling fields uses the model's own defaults, which dif
 
 | Models | `presence_penalty` at load |
 |---|---|
-| `qwen3.5:*`, `qwen3.5-core:*`, `qwen3.6-moe:35b-a3b`, `qwen3.6-moe-core:35b-a3b`, `qwen3.8-mtp:27b`, `qwen3.8-dflash2:27b`, `minicpm-v-4.7:1b` | 1.5 |
-| `gemma4-it:*`, `gemma4-it-core:*`, `gemma4e-flash:*`, `nemotron3.5-bolt:e4b`, `nemotron3.5-bolt-dflash:e4b`, `nemotron3.5-bolt-dflash-flash:e4b` | 1.0 |
+| `qwen3.5:*`, `qwen3.5-core:*`, `qwen3.5-oga-hipep:*`, `qwen3.6-oga-hipep:*`, `qwen3.6-moe:35b-a3b`, `qwen3.6-moe-core:35b-a3b`, `qwen3.8-mtp:27b`, `qwen3.8-core:27b`, `qwen3.8-dflash2:27b`, `qwen3.8-oga-hipep:27b`, `qwen3.8-flash-next-oga-hipep:125b-a6b`, `minicpm-v-4.7:1b`, `minicpm-ocr:1.0` | 1.5 |
 | every other model | 0 |
 
 Sending `presence_penalty=0` turns the default off for that request.
@@ -83,7 +86,7 @@ Sending `presence_penalty=0` turns the default off for that request.
 
 ## 🔂 Presence, Frequency and Repetition Penalties
 
-All three push the model away from tokens it has just generated. They change the logit of each token found in the [penalty window](#-the-penalty-window), where `count` is how many times that token appears in the window:
+These penalties can discourage or encourage repetition. They change the logit of each token found in the [penalty window](#-the-penalty-window), where `count` is how many times that token appears in the window:
 
 | Field | Change to the token's logit | Off when |
 |---|---|---|
@@ -97,11 +100,13 @@ All three push the model away from tokens it has just generated. They change the
 - **`frequency_penalty`** grows with each repeat, so it acts on loops: the same phrase over and over.
 - **`repetition_penalty`** below 1 *rewards* repeats, and the server warns that it can make the model loop.
 
-Penalties also act on reasoning tokens, and on tokens that a `tool_choice` or `response_format` grammar requires. They can make a required token less likely, but they never let the model leave the grammar.
+Penalties also act on reasoning tokens. They are paused inside a tool call and inside a `response_format` body, where the grammar dictates the text and repeated keys, indentation or names are expected. The paused tokens still enter the [penalty window](#-the-penalty-window), so text after a call is penalised as before. A call the model only quotes in its reasoning is penalised like the rest of the reasoning.
 
 The [log probabilities](https://fastflowlm.com/docs/instructions/server/openapi/#-example-token-log-probabilities) a response reports are taken **before** any penalty is applied.
 
 > **`qwen3.8-mtp:27b` and `qwen3.8-dflash2:27b`:** a sampled request (`temperature` above 0 and `top_k` not 1) samples every position, drafted or not, with the penalties, `temperature`, `top_k` and `top_p`, and every token enters the penalty window. A greedy request compares drafted tokens with the model's own most likely token: tokens from a speculative batch (drafted, or the model's own correction) skip the penalties and don't enter the penalty window.
+
+> **`inkling-2-dflash2:mini`:** when a request sets any penalty, `tool_choice`/`response_format` grammar or sampling (`temperature` above 0 and `top_k` not 1), every position, drafted or not, is chosen with all of them exactly as in plain decoding, and every token enters the penalty window. A greedy request with none of these compares drafted tokens with the model's most likely token.
 
 ---
 
@@ -109,7 +114,7 @@ The [log probabilities](https://fastflowlm.com/docs/instructions/server/openapi/
 
 Penalties only look at the **last 64 tokens the model generated**, unless you set `repeat_last_n`:
 
-- **The prompt doesn't count.** That includes the system prompt, the user's messages and earlier assistant turns you send back in `messages`. A word that appears only in the prompt is not penalised. One exception: when the server continues a conversation it still holds in its KV cache, the end of its previous reply can still be in the window. A request that sends [`seed`](#-seed-and-repeatable-output) always starts with an empty window.
+- **The prompt doesn't count.** That includes the system prompt, the user's messages and earlier assistant turns you send back in `messages`. A word that appears only in the prompt is not penalised. Every request starts with an empty window, including one that continues a conversation the server still holds in its KV cache.
 - **The window slides.** Once a token falls more than `repeat_last_n` generated tokens back, `presence_penalty` and `frequency_penalty` stop applying to it. With the default of 64, the penalties in a long reply keep the model from repeating itself within a stretch of about 64 tokens, not across the whole reply.
 
 ### Changing the window size
@@ -182,6 +187,14 @@ Reasoning tokens count toward `max_tokens` and `completion_tokens`, and they ent
 
 Turning thinking on and off, streaming examples and the full message format: [Reasoning, Tool Calls & Streaming](https://fastflowlm.com/docs/instructions/server/reasoning_and_tools/).
 
+## Completion response shape
+
+- Chat Completions use `chatcmpl-` IDs. Text Completions use `cmpl-` IDs. Each response gets its own ID, and all chunks in a stream share that ID.
+- For Chat Completions, only the first chunk carries `delta.role: "assistant"`. If generation produces no delta, the server sends an empty assistant opener before the finish chunk.
+- For Text Completions, the finish choice has `text: ""`, `index: 0`, and `logprobs: null`.
+- A cancelled generation that sends a finish reason uses `stop`. A generation failure sends a JSON error before streaming starts, or an SSE error followed by `[DONE]` if a chunk has already been sent.
+- Chat Completions `usage` does not include `completion_tokens_details`. FLM reports total completion tokens but does not count reasoning tokens separately.
+
 ---
 
 ## ⏩ Continuing an Assistant Message (`continue_final_message`)
@@ -240,17 +253,16 @@ Rejected with HTTP 400 (`invalid_request_error`), for streaming requests too:
 |---|---|
 | A field FLM doesn't know | Ignored. |
 | A field sent as `null` | Treated as not sent. Some clients send `null` for every option they leave unset. |
-| `stop`, `n`, `logit_bias`, `user` | Ignored, as above. `stop` sequences are not applied, and there is always exactly one choice. |
+| `stop`, `logit_bias`, `user` | Ignored, as above. `stop` sequences are not applied. |
 | An `options` object (Ollama style) on a `/v1` endpoint | Ignored. Put sampling fields at the top level of the request. |
-| A sampling field outside its range | Ignored with a warning in the server log. The model's default is used ([see above](#️-sampling-fields)). |
-| A sampling field of the wrong JSON type, such as `"temperature": "0.7"` | The request fails with an error. Send numbers as JSON numbers. |
-| A malformed `messages`, `tool_choice`, `parallel_tool_calls`, `response_format`, `logprobs`, `top_logprobs`, `seed`, `repeat_last_n` or `continue_final_message` | Rejected with HTTP 400 and `"type": "invalid_request_error"` before anything is generated, for streaming requests too. |
+| A sampling field outside its range or of the wrong JSON type, such as `"temperature": "0.7"` | HTTP 400 naming the field in `error.param`. On Chat Completions, `top_logprobs` must be an integer from 0 through 20 and requires `logprobs: true`. |
+| A malformed `messages`, `reasoning_effort`, `tool_choice`, `parallel_tool_calls`, `response_format`, `logprobs`, `top_logprobs`, `seed`, `repeat_last_n` or `continue_final_message` | Rejected with HTTP 400 and `"type": "invalid_request_error"` before anything is generated, for streaming requests too. |
 
 FLM's own extensions to the OpenAI request, all top-level fields (`extra_body` in the OpenAI SDK):
 
 | Field | See |
 |---|---|
-| `think` | [Turning Thinking On and Off](https://fastflowlm.com/docs/instructions/server/reasoning_and_tools/#-turning-thinking-on-and-off) |
+| `think`, `reasoning_effort` | [Turning Thinking On and Off](https://fastflowlm.com/docs/instructions/server/reasoning_and_tools/#-turning-thinking-on-and-off) |
 | `top_k`, `repetition_penalty` | [Sampling Fields](#️-sampling-fields) |
 | `repeat_last_n` | [The Penalty Window](#-the-penalty-window) |
 | `backend` | [Choose an Execution Backend](https://fastflowlm.com/docs/instructions/cli/#-choose-an-execution-backend) |
@@ -264,8 +276,8 @@ Before generating, FLM reads the prompt into the model's KV cache. This is the *
 
 | Models | `max_prefill_len` |
 |---|---|
-| Flash models (`gemma4e-flash:*`, `nemotron3.5-bolt-dflash-flash:e4b`, `qwen3vl-flash:4b`, `hy-mt2-flash:1.8b`) | 1024 |
-| Every other chat model | 4096 |
+| Flash models (`gemma4e-flash:*`, `nemotron3.5-bolt-dflash-flash:e4b`, `qwen3vl-flash:4b`) | 1024 |
+| `hy-mt2-flash:1.8b`, `hy-mt3-flash:1.8b`, every other chat model | 4096 |
 
 **`max_prefill_len` is not a limit on the prompt.** A longer prompt just takes more chunks. A 32,000-token prompt on a model with 4096-token chunks is read in eight passes, seven of 4096 tokens and one of 3,328, and the server log shows each one:
 
@@ -280,7 +292,7 @@ Before generating, FLM reads the prompt into the model's KV cache. This is the *
 
 The prompt has to fit in the **context length**, with room left over to generate:
 
-- A prompt of as many tokens as the context length, or more, is **rejected whole** with HTTP 400. On most models the message is `"Max length reached!"` (`"type": "model_error"`). Models on the `core` backend check before reading anything, and they also reject a request whose `max_tokens` doesn't fit in what is left. FLM never truncates a prompt.
+- A prompt of as many tokens as the context length, or more, is **rejected whole** with HTTP 400. On most models the message is `"Max length reached!"` (`"type": "invalid_request_error"`). Models on the `core` backend check before reading anything, and they also reject a request whose `max_tokens` doesn't fit in what is left. FLM never truncates a prompt.
 - A prompt that fits starts generating, and generation stops when the context is full, with `finish_reason: "length"`.
 
 So for a 32k-token prompt, start the server with a context comfortably above 32k. The model must support that length (see its [model card](https://fastflowlm.com/docs/models/)):

@@ -7,7 +7,9 @@
 *  \version 0.9.21
 */
 #include "runner.hpp"
+#include "model_loader.hpp"
 #include "harmony_filter.hpp"
+#include "inkling_filter.hpp"
 #ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
 #include "AutoEmbeddingModel/all_embedding_model.hpp"
 #endif
@@ -40,15 +42,10 @@ std::map<std::string, runner_cmd_t> cmd_map = {
 /// \param tag - the tag of the model to load
 Runner::Runner(model_list& supported_models, ModelDownloader& downloader, program_args_t& args,
                flm_rt::device* npu_device)
-    : supported_models(supported_models), downloader(downloader), tag(args.model_tag), modelscope(args.modelscope), asr(args.asr), asr_tag(args.asr_tag), embed(args.embed), img_pre_resize(args.img_pre_resize), preemption(args.preemption), backend(args.backend) {
-
-    // RAI receives the device from corelib; non-RAI creates its own here.
-    if (npu_device != nullptr) {
-        npu_device_inst = npu_device;
-    } else {
-        owned_device = flm_rt::device(0);
-        npu_device_inst = &(*owned_device);
-    }
+    : tag(args.model_tag), modelscope(args.modelscope), asr(args.asr), asr_tag(args.asr_tag),
+      embed(args.embed), supported_models(supported_models), downloader(downloader),
+      npu_device_inst(npu_device), power_mode(args.power_mode), preemption(args.preemption),
+      backend(args.backend), img_pre_resize(args.img_pre_resize) {
 
     if (args.ctx_length != -1) {
         this->ctx_length = args.ctx_length >= 512 ? args.ctx_length : 512;
@@ -60,21 +57,15 @@ Runner::Runner(model_list& supported_models, ModelDownloader& downloader, progra
     if (this->auto_chat_engine != nullptr) {
         this->auto_chat_engine.reset();
     }
-    auto auto_model = get_auto_model(
-        this->tag, this->supported_models, this->npu_device_inst);
-    this->auto_chat_engine = std::move(auto_model.second);
-    
-    this->tag = auto_model.first;
-
-    switch (this->downloader.is_model_downloaded(this->tag, false, /*fast_check=*/true)) {
-        case ModelDownloader::ModelStatus::Ready:
-            break;
-        case ModelDownloader::ModelStatus::Outdated:
-        case ModelDownloader::ModelStatus::Missing:
-            this->downloader.pull_model(this->tag, this->modelscope);
-            break;
-        case ModelDownloader::ModelStatus::Incompatible:
-            exit(EXIT_FAILURE);
+    try {
+        auto auto_model = get_auto_model(this->tag, this->supported_models,
+            this->npu_device_inst, this->downloader, this->modelscope, this->backend, this->power_mode);
+        this->tag = auto_model.first;
+        this->auto_chat_engine = std::move(auto_model.second);
+    }
+    catch (const std::exception& e) {
+        header_print("ERROR", "Failed to load model: " + std::string(e.what()));
+        exit(EXIT_FAILURE);
     }
     auto [new_tag, model_info] = this->supported_models.get_model_info(this->tag);
     this->asr_supported = model_info.contains("asr") && model_info["asr"];
@@ -129,7 +120,8 @@ Runner::Runner(model_list& supported_models, ModelDownloader& downloader, progra
                     header_print("ERROR", "Whisper is incompatible with this version of FastFlowLM, skipping... ");
                     return;
             }
-            this->whisper_engine = std::make_unique<Whisper>(this->npu_device_inst);
+            auto* device = utils::require_npu_device(npu_device_inst, power_mode);
+            this->whisper_engine = std::make_unique<Whisper>(device);
             auto [new_whisper_tag, whisper_model_info] = this->supported_models.get_model_info(whisper_tag);
             std::string whisper_model_path = this->supported_models.get_model_path(new_whisper_tag);
             try {
@@ -400,6 +392,16 @@ void Runner::run() {
                     this->auto_chat_engine->clear_context();
                     continue;
                 }
+            } else if (this->auto_chat_engine->get_current_model() == "Inkling2") {
+                cli_inkling_filter inkling_filter_ostream(base_ostream);
+                try {
+                    this->auto_chat_engine->generate(meta_info, this->generate_limit, inkling_filter_ostream);
+                }
+                catch (const std::exception& e) {
+                    header_print("ERROR", "Generation error: " + std::string(e.what()));
+                    this->auto_chat_engine->clear_context();
+                    continue;
+                }
             } else {
                 try {
                     this->auto_chat_engine->generate(meta_info, this->generate_limit, base_ostream);
@@ -435,34 +437,29 @@ void Runner::cmd_status(std::vector<std::string>& input_list) {
 /// \brief Load a model
 /// \param input_list, std::vector<std::string>
 void Runner::cmd_load(std::vector<std::string>& input_list) {
-    std::string model_name = input_list[1];
-
-    auto auto_model = get_auto_model(
-        model_name, this->supported_models, this->npu_device_inst);
-    model_name = auto_model.first;
+    std::string model_name;
+    try {
+        auto plan = resolve_model_load(input_list[1], supported_models, backend);
+        plan.prepare_device(npu_device_inst, power_mode);
+        model_name = std::move(plan.tag);
+    }
+    catch (const std::exception& e) {
+        header_print("ERROR", e.what());
+        return;
+    }
 
     if (model_name != this->tag) {
         this->tag = model_name;
 
-        switch (this->downloader.is_model_downloaded(this->tag, false, /*fast_check=*/true)) {
-            case ModelDownloader::ModelStatus::Ready:
-                break;
-            case ModelDownloader::ModelStatus::Outdated:
-            case ModelDownloader::ModelStatus::Missing:
-                this->downloader.pull_model(this->tag, this->modelscope);
-                break;
-            case ModelDownloader::ModelStatus::Incompatible:
-                header_print("ERROR", "Model is incompatible with this version of FastFlowLM: " + this->tag);
-                exit(EXIT_FAILURE);
-        }
         auto_chat_engine.reset();
         if(model_name=="gpt-oss:20b")
             std::this_thread::sleep_for(std::chrono::milliseconds(2800));
-        this->auto_chat_engine = std::move(auto_model.second);
-
-        auto [new_tag, model_info] = this->supported_models.get_model_info(this->tag);
-        this->auto_chat_engine->configure_parameter("img_pre_resize", this->img_pre_resize);
         try {
+            auto auto_model = get_auto_model(this->tag, this->supported_models,
+                this->npu_device_inst, this->downloader, this->modelscope, this->backend, this->power_mode);
+            this->auto_chat_engine = std::move(auto_model.second);
+            auto [new_tag, model_info] = this->supported_models.get_model_info(this->tag);
+            this->auto_chat_engine->configure_parameter("img_pre_resize", this->img_pre_resize);
             const auto load_started = std::chrono::steady_clock::now();
             this->auto_chat_engine->load_model(this->supported_models.get_load_path(new_tag), model_info, this->ctx_length, this->preemption, this->backend);
             report_load_time(load_started);
@@ -512,7 +509,12 @@ void Runner::cmd_save(std::vector<std::string>& input_list) {
     // save file to history_hh_mm_mm_dd_yyyy.txt
     // 1) get current date
     std::time_t t = std::time(nullptr);
-    std::tm tm = *std::localtime(&t);
+    std::tm tm{};
+#ifdef _WIN32
+    localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
 
     std::ostringstream date_ss;
     date_ss << std::setw(2) << std::setfill('0') << tm.tm_hour

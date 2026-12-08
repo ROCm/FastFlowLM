@@ -17,6 +17,8 @@ enum class chat_format_kind {
     LFM2_PYTHONIC,  // <|tool_call_start|>[f(a=1, b="x")]<|tool_call_end|>               (LFM2)
     GEMMA4,         // <|tool_call>call:f{a:<|"|>x<|"|>}<tool_call|>                     (Gemma4)
     HARMONY,        // <|channel|>analysis / commentary to=functions.f / final           (gpt-oss)
+    GLM_XML,        // <tool_call>f<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>  (Laguna, GLM-4.5)
+    INKLING,        // <|message_model|>f<|content_invoke_tool_json|>{"name":"f","args":{..}}<|end_message|> (Inkling 2)
 };
 
 /// \brief Everything the parser needs to know about one model's output syntax
@@ -24,7 +26,8 @@ struct chat_format_spec {
     chat_format_kind kind = chat_format_kind::CONTENT_ONLY;
     std::string reasoning_start; // empty when the model has no reasoning block
     std::string reasoning_end;
-    std::string tool_start;      // opens one tool call block, empty for CONTENT_ONLY and HARMONY
+    std::string tool_start;      // opens one tool call block, empty for CONTENT_ONLY and HARMONY;
+                                 // INKLING: the call's content marker, its header comes before it
     std::string tool_end;
     std::string stop_marker;     // text after it is never part of the turn, e.g. Gemma4's <|tool_response>
     bool reasoning_forced = false; // the model always opens its turn by reasoning, tag or not (DeepSeek-R1)
@@ -71,8 +74,8 @@ enum class chat_call_head {
 /// \param spec the model's format
 /// \param text the text
 /// \param pos the index just past a tool_start marker
-/// \note Only formats whose call opens with a fixed token are told apart; a block
-///       of any other format is always a call.
+/// \note Only formats whose call opens with a fixed token, or with a name and then
+///       one (GLM XML), are told apart; a block of any other format is always a call.
 chat_call_head chat_format_call_head(const chat_format_spec& spec, const std::string& text, size_t pos);
 
 /// \brief Find the tool_end that closes the tool block whose body starts at from

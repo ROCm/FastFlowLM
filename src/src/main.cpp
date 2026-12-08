@@ -12,11 +12,14 @@
 #include "model_list.hpp"
 #include "AutoModel/model_backend.hpp"
 #include "AutoModel/model_frontend.hpp"
+#include "AutoModel/local_model_entry.hpp"
 #include "model_downloader.hpp"
 #include "update.hpp"
+#include "AutoModel/local_model_oga.hpp"
 #include "utils/utils.hpp"
 #include "utils/npu_platform.hpp"
 #include "program_args.hpp"
+#include "AutoModel/local_model_npu.hpp"
 #include "minja/chat-template.hpp"
 #include <cstring>
 #include <iostream>
@@ -43,6 +46,7 @@
 #if defined(FLM_USE_HRX)
 #error "FLM_ENABLE_CORE requires the XRT backend (FLM_USE_HRX=OFF): corelib opens the NPU through XRT"
 #endif
+#include "core/corelib_model_backend.hpp"
 #include "core/corelib_runtime.hpp"
 #endif
 #if defined(FLM_ENABLE_OGA_HIPEP)
@@ -572,29 +576,6 @@ struct CoreProcessGuard {
 };
 #endif
 
-///@brief open the NPU device that every engine in this process shares
-///@param why if non-null, receives why the device could not be opened
-///@return the shared device, or nullptr when no NPU could be opened
-///@note Function-local static, so the lifetime is tied to the process exactly as
-///      the per-Runner devices used to be. A machine with no NPU must still be
-///      able to run `flm list`/`pull`/`version`, so failure is a null pointer,
-///      not an error.
-static flm_rt::device* open_npu_device(std::string* why) {
-    try {
-        static flm_rt::device npu_device = flm_rt::device(0);
-        return &npu_device;
-    } catch (const std::exception& e) {
-        if (why) *why = e.what();
-        DO_VERBOSE(1, {
-            header_print("FLM", "No NPU device available: " << e.what());
-        });
-        return nullptr;
-    } catch (...) {
-        if (why) *why = "unknown error";
-        return nullptr;
-    }
-}
-
 #if defined(_WIN32) && defined(FLM_ENABLE_OGA_HIPEP)
 ///@brief end a process that loaded hip-ep at Ctrl+C, Ctrl+Break or closing its console
 ///@note The default handler, which runs when this one returns FALSE, ends the process
@@ -606,6 +587,48 @@ static BOOL WINAPI end_hipep_process_on_console_event(DWORD event) {
     return FALSE;
 }
 #endif
+
+///@brief make the folder named by --model-dir a catalog model for this process
+///@param args the parsed arguments; model_tag is set to the new model's tag
+///@param models the catalog the entry is added to
+///@param platform the NPU platform id of this machine, which a package built for one generation is bound to
+///@return false after printing why the folder cannot be run
+///@note The folder's files say which package format it holds and so which backend
+///      runs it (see AutoModel/local_model_*.hpp). The families listed in the
+///      error are those this build can run on that backend: a frontend exists
+///      and the backend is registered for it.
+static bool register_local_model(program_args_t& args, model_list& models, const std::string& platform) {
+    auto& frontends = flm::frontend::FrontendRegistry::instance();
+    auto& backends = flm::backend::BackendRegistry::instance();
+    try {
+        // --think / --tools: unset leaves the chat template in charge
+        auto local = flm::catalog::build_local_model_entry(args.model_dir, args.family, platform,
+                                                           args.think_override, args.tools_override);
+        const std::string backend = local.backend;
+        if (!frontends.has(args.family) || !backends.has(args.family, backend)) {
+            std::string runnable;
+            for (const auto& family : frontends.available()) {
+                if (!backends.has(family, backend)) continue;
+                if (!runnable.empty()) runnable += ", ";
+                runnable += family;
+            }
+            header_print("ERROR", "--family " << args.family << " cannot run this model folder in this build ("
+                                              << backend << ")"
+                                              << (runnable.empty() ? std::string()
+                                                                   : "; families that can: " + runnable));
+            return false;
+        }
+        const std::string folder = local.entry.at("name").get<std::string>();
+        models.add_local_model(local.model_type, local.size, std::move(local.entry));
+        args.model_tag = local.tag;
+        header_print("FLM", "Model folder " << folder << " runs as " << local.tag
+                                             << " (family " << args.family << ", " << backend << ")");
+        return true;
+    } catch (const std::exception& error) {
+        header_print("ERROR", "--model-dir: " << error.what());
+        return false;
+    }
+}
 
 ///@brief run the command line; main ends the process with its result
 ///@param argc the number of arguments
@@ -702,6 +725,10 @@ static int run_flm(int argc, char* argv[]) {
     // Declared before the extension guard so extension objects are destroyed
     // before their underlying runtime is shut down.
     CoreProcessGuard core_guard;
+    flm::core::SetRequestedKvCacheBits(parsed_args.kv_cache_bits);
+#else
+    if (parsed_args.kv_cache_bits != 0)
+        header_print("WARNING", "--kv-cache-bits is ignored: this flm build has no core backend");
 #endif
     auto& frontend_registry = flm::frontend::FrontendRegistry::instance();
     struct ExtensionUnloadGuard {
@@ -727,56 +754,10 @@ static int run_flm(int argc, char* argv[]) {
     // Get the models directory from environment variable or default
     std::string models_dir = utils::get_models_directory();
 
-    // One NPU runtime for the whole process, brought up before the catalog so
-    // the catalog can be filtered to what this NPU generation can actually run.
-#ifdef FLM_ENABLE_CORE
-    // Before this process takes the device, as in the build without corelib:
-    // validate probes /dev/accel/* itself, and amdxdna refuses a second open.
+    // validate opens its own probe device; do not open a model device first.
     if (parsed_args.command == "validate") {
         return sanity_check_npu_stack(false, parsed_args.json_output) ? 0 : 1;
     }
-    // Declared out here so the early exits below still see a device, and so a
-    // corelib that fails to come up leaves it null rather than undefined.
-    flm_rt::device* npu_device = nullptr;
-    // Kept so the reason survives into a release build. VERBOSE is a
-    // compile-time macro, so every DO_VERBOSE below is compiled out and a user
-    // is left with "NPU device instance is nullptr" -- raised much later, by
-    // whichever model reaches for the device first -- and nothing to act on.
-    std::string npu_open_error;
-    // Set when corelib failed: the core backend is gone, the rest of the build
-    // is not.
-    std::string corelib_note;
-
-    try {
-        // corelib serves the core models alone and keeps its device to itself,
-        // opening a hardware context per stream on it, so the engines here get
-        // the device opened below. A core model shares no buffer with them.
-        (void)flm::corelib::CorelibRuntime::GetOrCreate(std::filesystem::path(exe_dir));
-    } catch (const std::exception& e) {
-        corelib_note = std::string("corelib unavailable: ") + e.what();
-    }
-    // A box with no NPU must still run `flm list`/`pull`/`version`, so this
-    // stays a null device rather than an error, as in the non-core path.
-    std::string raw_error;
-    npu_device = open_npu_device(&raw_error);
-    if (npu_device == nullptr) {
-        npu_open_error = corelib_note.empty() ? raw_error : corelib_note + "; " + raw_error;
-        corelib_note.clear();
-    }
-#else
-    // validate probes /dev/accel/* itself, and amdxdna refuses a second open of
-    // the same device from one process: run it before this process takes the
-    // device, or every probe gets EBUSY and the check reports "No NPU device found".
-    if (parsed_args.command == "validate") {
-        return sanity_check_npu_stack(false, parsed_args.json_output) ? 0 : 1;
-    }
-
-    // Non-RAI builds open the device lazily (in the Runner constructor),
-    // letting constructor errors propagate to main()'s try-catch.
-    std::string npu_open_error;
-    std::string corelib_note;
-    flm_rt::device* npu_device = nullptr;
-#endif
 
     // Two things decide what this binary can run, and they are independent.
     // The generation is the machine's, answered by the device itself, and says
@@ -790,43 +771,33 @@ static int run_flm(int argc, char* argv[]) {
         backend_registry.backend_ids(), frontend_registry.catalog_overlays(),
         frontend_registry.available(), backend_registry.provider_inventory());
 
-    const bool print_status = !parsed_args.json_output && !parsed_args.sub_process_mode;
-    const bool needs_npu =
-        parsed_args.command == "run" || parsed_args.command == "serve" ||
-        parsed_args.command == "bench" || parsed_args.command == "validate";
-
-    // Say once, here, why there is no device. The commands below cannot run
-    // without one, and the message they eventually produce names the symptom
-    // rather than the cause: it is raised from whichever model first reaches
-    // for the device, long after the runtime that failed to come up. Only on
-    // dev04: elsewhere corelib has nothing to run and its absence is expected.
-    if (print_status && needs_npu && !corelib_note.empty() &&
-        platform == utils::npu_platform::dev04) {
-        header_print("FLM", "core backend unavailable (" << corelib_note << ")");
+    // --model-dir: the folder is the model, so it becomes a catalog entry here and
+    // everything below sees an ordinary tag.
+    if (!parsed_args.model_dir.empty() &&
+        !register_local_model(parsed_args, availble_models, std::string(utils::platform_id(platform)))) {
+        return 1;
     }
-    // Only print early error for RAI builds where the device is opened eagerly.
-#ifdef FLM_ENABLE_RAI
-    if (needs_npu && npu_device == nullptr
-            && !npu_open_error.empty()) {
-        header_print("ERROR", "No NPU device available"
-                                  << ": " + npu_open_error);
-    }
-#endif
 
-    // Extract parsed values
-    bool got_power_mode = (parsed_args.power_mode != "performance"); // Check if user explicitly set power mode
-    bool stable_stack = false;
+    const bool starts_model = parsed_args.command == "run" || parsed_args.command == "serve" ||
+                              parsed_args.command == "bench";
+
+    // An NPU folder runs on the kernels filed under xclbins/<model name>; pick that folder.
+    if (!parsed_args.model_dir.empty()) {
+        try {
+            const std::string note = flm::catalog::select_npu_kernels(
+                availble_models, parsed_args.model_tag, parsed_args.family, parsed_args.xclbin_folder,
+                std::filesystem::path(utils::find_xclbin_path()) / "xclbins");
+            if (!note.empty()) header_print("FLM", note);
+        } catch (const std::exception& error) {
+            header_print("ERROR", "--model-dir: " << error.what());
+            return 1;
+        }
+    }
 
     // Set process priority to high for better performance
 #ifdef _WIN32
     SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
 #endif
-
-    // Check if the commands and args valid
-    if (parsed_args.command == "validate") {
-        stable_stack = sanity_check_npu_stack(parsed_args.command != "validate", parsed_args.command == "validate" && parsed_args.json_output);
-        return stable_stack ? 0 : 1;
-    }
 
     if (parsed_args.command == "run" || parsed_args.command == "serve" || parsed_args.command == "pull" || parsed_args.command == "remove" || parsed_args.command == "check" || parsed_args.command == "bench") {
         parsed_args.model_tag = availble_models.rectify_model_tag(parsed_args.model_tag);
@@ -866,21 +837,10 @@ static int run_flm(int argc, char* argv[]) {
         }
     }
 
-    if (parsed_args.command == "serve" || parsed_args.command == "run" || parsed_args.command == "bench"){
-        // Configure AMD XRT for the specified power mode
-        if (parsed_args.power_mode == "default" || parsed_args.power_mode == "powersaver" || parsed_args.power_mode == "balanced" || 
-            parsed_args.power_mode == "performance" || parsed_args.power_mode == "turbo") {
-#ifdef _WIN32
-            std::string xrt_cmd = "cd \"C:\\Windows\\System32\\AMD\" && .\\xrt-smi.exe configure --pmode " + parsed_args.power_mode + " > NUL 2>&1";
-            header_print("FLM", "Configuring NPU Power Mode to " + parsed_args.power_mode + (got_power_mode ? "" : " (flm default)"));
-            (void)system(xrt_cmd.c_str());
-#endif
-        }
-        else{
-            std::cout << "Invalid power mode: " << parsed_args.power_mode << std::endl;
-            std::cout << "Valid power modes: default, powersaver, balanced, performance, turbo" << std::endl;
-            return 1;
-        }
+    if (starts_model && !utils::valid_npu_power_mode(parsed_args.power_mode)) {
+        std::cout << "Invalid power mode: " << parsed_args.power_mode << std::endl;
+        std::cout << "Valid power modes: default, powersaver, balanced, performance, turbo" << std::endl;
+        return 1;
     }
 
     // Handle special case for serve command - use default tag if none provided
@@ -955,6 +915,10 @@ static int run_flm(int argc, char* argv[]) {
 
         // Load the model list with the models directory as the base
         ModelDownloader downloader(availble_models);
+        if (parsed_args.dry_run) {
+            std::cout << downloader.preview_pull(parsed_args.model_tag, parsed_args.modelscope, parsed_args.force_redownload);
+            return 0;
+        }
 
         // Ensure models directory exists
         if (!std::filesystem::exists(models_dir)) {
@@ -974,6 +938,15 @@ static int run_flm(int argc, char* argv[]) {
             header_print("ERROR", parsed_args.model_tag << " is an embedding model: use `flm serve "
                                   << parsed_args.model_tag << "` and POST /v1/embeddings");
             return 1;
+        }
+        flm_rt::device* npu_device = nullptr;
+        if ((parsed_args.command == "serve" || parsed_args.command == "bench") &&
+            parsed_args.model_tag != "model-faker") {
+            const auto info = availble_models.get_model_info(parsed_args.model_tag).second;
+            if (!is_embedding_model(info)) {
+                npu_device = resolve_model_load(parsed_args.model_tag, availble_models, parsed_args.backend)
+                                 .prepare_device(nullptr, parsed_args.power_mode);
+            }
         }
         if (parsed_args.command == "bench") {
             // Like run and serve: fetch the model (from HF, or ModelScope with --modelscope) if it is not on disk yet.
@@ -1013,7 +986,6 @@ static int run_flm(int argc, char* argv[]) {
             server->set_max_connections(parsed_args.max_socket_connections);           // Allow up to 10 concurrent connections
             server->set_io_threads(10);          // Allow up to 5 io threads
             server->set_npu_queue_length(parsed_args.max_npu_queue);           // Allow up to 10 concurrent queue
-            server->set_request_timeout(std::chrono::seconds(600)); // 10 minute timeout for long requests
             // Start the server
             header_print("FLM", "Starting server on port " << port << "...");
             server->start();

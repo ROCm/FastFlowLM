@@ -220,9 +220,13 @@ def _queue_full(ctx, client, model: str, case) -> None:
     expect(not unexpected, f"expected only 200 or 503, got {unexpected[:1]}")
     for status, body, _ in results:
         if status == 503:
-            message = body.get("error") if isinstance(body, dict) else None
-            expect(isinstance(message, str) and "queue is full" in message,
-                   f"503 without the queue-full error: {str(body)[:200]}")
+            err = body.get("error") if isinstance(body, dict) else None
+            expect(isinstance(err, dict)
+                   and "queue is full" in str(err.get("message") or "")
+                   and err.get("type") == "service_unavailable_error"
+                   and err.get("code") == 503
+                   and "param" in err and err["param"] is None,
+                   f"503 without the OpenAI queue-full error: {str(body)[:200]}")
         else:
             expect(_content(body).strip(), "a queued request answered 200 with no content")
     expect(holder.error is None, f"the long request failed: {holder.error}")
@@ -306,8 +310,8 @@ def _api_cancel(ctx, client, model: str, case) -> None:
     expect(reply.get("cancelled") is True, f"/api/cancel answered {reply}")
     expect(not stream.is_alive(), f"the stream was still open {STREAM_DEADLINE:.0f}s after the cancel")
     expect(stream.error is None, f"the stream failed: {stream.error}")
-    expect(stream.finish_reason == "cancel",
-           f"finish_reason {stream.finish_reason!r} after the cancel, expected 'cancel'")
+    expect(stream.finish_reason == "stop",
+           f"finish_reason {stream.finish_reason!r} after the cancel, expected 'stop'")
     expect(end_seconds <= RELEASE_TIMEOUT,
            f"the stream took {end_seconds}s to end after the cancel")
     expect(_wait_idle(client, RELEASE_TIMEOUT), "NPU still busy after the cancelled stream ended")

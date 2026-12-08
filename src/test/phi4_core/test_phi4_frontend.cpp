@@ -314,6 +314,19 @@ int Sampler::sample(buffer<bf16>& logits, const std::vector<uint32_t>*, sample_l
     if (g_sample_index < g_samples.size()) return g_samples[g_sample_index++];
     return 7;
 }
+// Speculative verify rows (AutoModel::_sample_row) sample the same scripted way.
+int Sampler::sample(const float*, const std::vector<uint32_t>*, sample_logprobs_t*) {
+    if (g_sample_index < g_samples.size()) return g_samples[g_sample_index++];
+    return 7;
+}
+int Sampler::argmax(const float* x, int n, const std::vector<uint32_t>* allowed) {
+    int best = -1;
+    for (int i = 0; i < n; i++) {
+        if (allowed && !((*allowed)[i / 32] >> (i % 32) & 1u)) continue;
+        if (best < 0 || x[i] > x[best]) best = i;
+    }
+    return best;
+}
 
 // No engine library is linked; a null table leaves the prefix cache off.
 extern "C" const flm_state_api* phi4_npu_state_api(void*) { return nullptr; }
@@ -892,10 +905,10 @@ void TestQueueCompletionIsExactlyOnceAndIncludesCompletionsEndpoint() {
     for (int path = 0; path < 5; ++path) {
         int releases = 0;
         {
-            NPURequestCompletionGuard guard([&] { ++releases; });
+            AcceleratorRequestCompletionGuard guard([&] { ++releases; });
             if (path == 0) guard.complete();
             else if (path == 1) { guard.complete(); guard.complete(); }
-            else if (path == 2) { NPURequestCompletionGuard moved(std::move(guard)); }
+            else if (path == 2) { AcceleratorRequestCompletionGuard moved(std::move(guard)); }
             else if (path == 3) { try { throw std::runtime_error("model"); } catch (...) {} }
             else { try { throw 1; } catch (...) {} }
         }
@@ -903,40 +916,11 @@ void TestQueueCompletionIsExactlyOnceAndIncludesCompletionsEndpoint() {
     }
 }
 
-void TestQueueCompletionReleasesImmediatelyOrDelaysQueuedHandoff() {
-    constexpr auto cooldown = std::chrono::milliseconds(100);
-
-    NPURequestCoordinator empty;
-    bool released = false;
-    const auto empty_start = std::chrono::steady_clock::now();
-    empty.complete_current([](auto) { TEST_REQUIRE(false); },
-                           [&] { released = true; }, cooldown);
-    const auto empty_elapsed = std::chrono::steady_clock::now() - empty_start;
-    TEST_REQUIRE(released);
-    TEST_REQUIRE(empty_elapsed < std::chrono::milliseconds(50));
-
-    NPURequestCoordinator queued;
-    bool handed_off = false;
-    bool released_while_queued = false;
-    TEST_REQUIRE(queued.try_enqueue([] {}));
-    const auto queued_start = std::chrono::steady_clock::now();
-    queued.complete_current(
-        [&](auto task) {
-            handed_off = true;
-            task();
-        },
-        [&] { released_while_queued = true; }, cooldown);
-    const auto queued_elapsed = std::chrono::steady_clock::now() - queued_start;
-    TEST_REQUIRE(handed_off);
-    TEST_REQUIRE(!released_while_queued);
-    TEST_REQUIRE(queued_elapsed >= std::chrono::milliseconds(75));
-}
-
 void TestCancellationAndCapacityErrorsLeaveTheServerQueueUsable() {
     TempPackage package;
     FactoryScope scope;
     auto model = ReadyCore(package);
-    NPURequestCoordinator coordinator(3);
+    AcceleratorRequestCoordinator coordinator(3);
     bool cancelled = false;
     bool capacity_failed = false;
     bool queued_request_ran = false;
@@ -969,17 +953,16 @@ void TestCancellationAndCapacityErrorsLeaveTheServerQueueUsable() {
     std::function<void(std::function<void()>)> execute;
     const auto complete = [&] {
         ++completion_callbacks;
-        coordinator.complete_current(execute, [&] { ++accelerator_releases; },
-                                     std::chrono::milliseconds(0));
+        coordinator.complete_current(execute, [&] { ++accelerator_releases; });
     };
     execute = [&](std::function<void()> task) {
-        NPURequestCompletionGuard completion(complete);
+        AcceleratorRequestCompletionGuard completion(complete);
         task();
         completion.complete();
         completion.complete();
     };
     {
-        NPURequestCompletionGuard active_request_completion(complete);
+        AcceleratorRequestCompletionGuard active_request_completion(complete);
         active_request_completion.complete();
         active_request_completion.complete();
     }
@@ -1026,7 +1009,6 @@ int main() {
     RunTest(TestCoreDecodeTimeAndSpeedAreMeasured, "TestCoreDecodeTimeAndSpeedAreMeasured");
     RunTest(TestCliAndAllFourGenerationEndpointsPassTheSameBudgetSemantics, "TestCliAndAllFourGenerationEndpointsPassTheSameBudgetSemantics");
     RunTest(TestQueueCompletionIsExactlyOnceAndIncludesCompletionsEndpoint, "TestQueueCompletionIsExactlyOnceAndIncludesCompletionsEndpoint");
-    RunTest(TestQueueCompletionReleasesImmediatelyOrDelaysQueuedHandoff, "TestQueueCompletionReleasesImmediatelyOrDelaysQueuedHandoff");
     RunTest(TestCancellationAndCapacityErrorsLeaveTheServerQueueUsable, "TestCancellationAndCapacityErrorsLeaveTheServerQueueUsable");
     RunTest(TestPrefillChunksEndOnMultiplesFromPositionZeroWhenTheBackendAsks, "TestPrefillChunksEndOnMultiplesFromPositionZeroWhenTheBackendAsks");
 #else

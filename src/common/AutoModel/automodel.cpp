@@ -6,6 +6,8 @@
 /// \note This is a source file for the auto_model class
 
 #include "AutoModel/automodel.hpp"
+#include "AutoModel/context_length.hpp"
+#include "tokenizer/special_token_ids.hpp"
 #include "modules/top_k.hpp"
 #include "chat/chat_continue.hpp"
 #include "npu_utils/npu_utils.hpp"
@@ -30,29 +32,16 @@ int resolve_context_length(const nlohmann::ordered_json& model_info,
     if (default_context_length == -1) {
         return model_info["default_context_length"].get<int>();
     }
-    const bool single_turn =
-        model_info.contains("label") &&
-        std::find(model_info["label"].begin(), model_info["label"].end(),
-                  "single-turn") != model_info["label"].end();
-    if (single_turn) {
+    if (flm::is_single_turn(model_info)) {
         const int fixed_length = model_info["default_context_length"].get<int>();
         header_print("FLM", "Single-turn model, context length fixed at " + std::to_string(fixed_length) + " tokens");
         return fixed_length;
     }
-    return default_context_length;
+    // the same rule GET /v1/models reports the context by
+    return static_cast<int>(flm::context_length_for(model_info, default_context_length));
 }
 
 }  // namespace
-
-
-ModelRequestError::ModelRequestError(
-    int http_code, bool session_cleared, std::string message, std::string type)
-    : std::runtime_error(std::move(message)),
-      http_code_(http_code), session_cleared_(session_cleared), type_(std::move(type)) {}
-
-int ModelRequestError::http_code() const noexcept { return http_code_; }
-bool ModelRequestError::session_cleared() const noexcept { return session_cleared_; }
-const std::string& ModelRequestError::type() const noexcept { return type_; }
 
 AutoModel::AutoModel(flm_rt::device* npu_device_inst, std::string current_model) {
     this->npu_device_inst = npu_device_inst;
@@ -163,7 +152,7 @@ nlohmann::json AutoModel::_shared_setup_tokenizer(std::string model_path) {
             exit(1);
         }
         else {
-            this->bos_token_id = tokenizer_config["bos_token_id"].get<int>();
+            this->bos_token_id = this->_checked_bos_token_id(tokenizer_config);
         }
     }
     else {
@@ -192,6 +181,19 @@ nlohmann::json AutoModel::_shared_setup_tokenizer(std::string model_path) {
     this->extra_context["user_system_prompt"] = this->user_system_prompt;
     this->_detect_chat_format(tokenizer_config["chat_template"].get<std::string>());
     return tokenizer_config;
+}
+
+int AutoModel::_checked_bos_token_id(const nlohmann::json& tokenizer_config) {
+    const int configured = tokenizer_config["bos_token_id"].get<int>();
+    if (!this->tokenizer) return configured;
+    std::string warning;
+    const int id = special_token_ids::checked_bos_id(
+        tokenizer_config["bos_token"], configured,
+        [this](const std::string& text) { return this->tokenizer->token_to_id(text); }, &warning);
+    if (!warning.empty()) {
+        header_print("WARNING", warning);
+    }
+    return id;
 }
 
 void AutoModel::_detect_chat_format(const std::string& template_src) {
@@ -293,19 +295,7 @@ void AutoModel::_shared_load_backend(std::string model_path, json model_info,
     const std::string family = model_info["details"]["family"].get<std::string>();
 
     auto& registry = flm::backend::BackendRegistry::instance();
-    std::string source;
-    // The entry carries the kernel flow its artifacts were built for -- the
-    // weights differ between flows, so this belongs to the model rather than
-    // to the build. model_list wrote it there from the tag the entry was
-    // found under. --backend and FLM_BACKEND remain explicit demands, but a
-    // different contract is rejected until the package declares it compatible.
-    const std::string catalog_backend = model_info.value(
-        flm::backend::kBackendKey, std::string(flm::backend::kFlmBackendId));
-    const std::string catalog_provider = model_info.value(
-        flm::backend::kBackendProviderKey,
-        std::string(flm::backend::kBuiltinProviderId));
-    const auto selection = flm::backend::resolve_backend_selection(
-        family, catalog_backend, catalog_provider, requested_backend, &source);
+    const auto selection = flm::backend::resolve_model_backend(model_info, requested_backend);
     const std::string& id = selection.backend;
     const std::string& provider = selection.provider;
 
@@ -398,8 +388,9 @@ void AutoModel::_shared_load_backend(std::string model_path, json model_info,
         this->is_model_loaded = false;
         throw;
     }
-    // Hide the log now.
-    // header_print("FLM", "Backend: " << id << " (from " << source << ")");
+    if (id == flm::backend::kOgaHipepBackendId) {
+        header_print("FLM", "Backend: " << id << " (GPU)");
+    }
 }
 
 void AutoModel::_shared_after_inference_failure(bool poisoned) {
@@ -760,6 +751,9 @@ buffer<bf16> AutoModel::_chunked_insert(chat_meta_info_t& meta_info, std::vector
                 meta_info.stop_reason = CANCEL_DETECTED;
                 break;
             }
+            if (i + 1 < chunks && this->backend_) {
+                this->backend_->skip_next_logits();
+            }
             buffer<bf16> chunk_y = this->lm_engine->prefill(chunk_tokens, (i == 0)? payload : nullptr);
             if (i == chunks - 1) {
                 // Moved, not copied: buffer's copy is shallow and does not take
@@ -772,11 +766,39 @@ buffer<bf16> AutoModel::_chunked_insert(chat_meta_info_t& meta_info, std::vector
     return y;
 }
 
+const flm::chat::message_role_support& AutoModel::message_roles() {
+    static const std::string no_template;
+    const std::string& source = this->chat_tmpl ? this->chat_tmpl->source() : no_template;
+    if (!this->message_roles_probed_ || source != this->message_roles_source_) {
+        // through the model's own apply_chat_template: the same extra context and render options as a request
+        this->message_roles_ = flm::chat::probe_message_roles([this](const nlohmann::ordered_json& messages) {
+            nlohmann::ordered_json copy = messages;
+            return this->apply_chat_template(copy);
+        });
+        this->message_roles_source_ = source;
+        this->message_roles_probed_ = true;
+        if (this->is_server_mode) {
+            header_print("FLM", std::string("Chat template roles: developer ") +
+                                (this->message_roles_.renders_developer ? "rendered" : "sent as system") +
+                                ", later system " +
+                                (this->message_roles_.accepts_later_system ? "rendered in place" : "sent as a <system-reminder> user turn"));
+        }
+    }
+    return this->message_roles_;
+}
+
 std::string AutoModel::_render_chat_template(minja::chat_template_inputs& inputs, bool continue_final_message,
                                              const minja::chat_template_options& options) {
+    const auto template_label = [&]() -> std::string {
+        return this->current_model.empty() ? "chat template" : this->current_model + " chat template";
+    };
     if (!continue_final_message) {
         inputs.add_generation_prompt = true;
-        return this->chat_tmpl->apply(inputs, options);
+        try {
+            return this->chat_tmpl->apply(inputs, options);
+        } catch (const minja::TemplateException& e) {
+            throw ModelRequestError(400, false, template_label() + ": " + e.what(), "invalid_request_error");
+        }
     }
     if (inputs.messages.empty() || inputs.messages.back().value("role", "") != "assistant") {
         throw ModelRequestError(400, false, "continue_final_message requires the last message to have role \"assistant\"",
@@ -793,6 +815,8 @@ std::string AutoModel::_render_chat_template(minja::chat_template_inputs& inputs
         // the output parser looks for an open reasoning block in this turn only, not in what the user wrote earlier
         this->continued_turn_ = std::move(continued.turn);
         return continued.prompt;
+    } catch (const minja::TemplateException& e) {
+        throw ModelRequestError(400, false, template_label() + ": " + e.what(), "invalid_request_error");
     } catch (const std::invalid_argument& e) {
         throw ModelRequestError(400, false, e.what(), "invalid_request_error");
     }
@@ -885,7 +909,11 @@ int AutoModel::_sample_masked(std::size_t n, At at, Draw draw, chat_meta_info_t&
     }
     // The mask goes to the sampler, which applies it to its own copy: the logits
     // live in the engine's device-mapped buffer and are never written here.
+    // Inside a tool call or a response_format body the grammar dictates the text,
+    // so the repetition penalties stay off there.
+    this->sampler->penalties_paused = constraint != nullptr && constraint->penalty_free();
     int token = draw(masked ? &this->constraint_mask_ : nullptr, raw);
+    this->sampler->penalties_paused = false;
     auto allowed = [this](size_t i) {
         return i / 32 < this->constraint_mask_.size() && ((this->constraint_mask_[i / 32] >> (i % 32)) & 1u);
     };
@@ -1427,6 +1455,14 @@ void AutoModel::set_frequency_penalty(float frequency_penalty) {
         return;
     }
     this->sampler->freq_penalty = frequency_penalty;
+}
+
+void AutoModel::set_additive_penalties(std::optional<float> presence, std::optional<float> frequency) {
+    const auto valid = [](std::optional<float> p) { return !p || (-2.0f <= *p && *p <= 2.0f); };
+    if (!valid(presence) || !valid(frequency))
+        throw std::invalid_argument("Additive penalties must be finite numbers between -2 and 2");
+    if (presence) this->sampler->pre_penalty = *presence;
+    if (frequency) this->sampler->freq_penalty = *frequency;
 }
 
 /// \brief Set the penalty window

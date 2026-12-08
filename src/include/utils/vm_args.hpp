@@ -46,6 +46,7 @@ inline void print_help(po::options_description& general) {
     std::cout << "\tflm check llama3.2:1b" << std::endl;
     std::cout << "\tflm serve llama3.2:1b --ctx-len 8192" << std::endl;
     std::cout << "\tflm run phi4-mini-it:4b --backend flm_npu" << std::endl;
+    std::cout << "\tflm serve qwen3.6-moe-core:35b-a3b --kv-cache-bits 8" << std::endl;
     std::cout << "\tflm serve llama3.2:1b --prefill-chunk-len 8192" << std::endl;
     std::cout << "\tflm serve qwen3.5:2b --prefix-slots 16 --prefix-cache-mb 4096" << std::endl;
     std::cout << "\tflm serve qwen3.5:2b --prefix-min-gain 256" << std::endl;
@@ -55,7 +56,9 @@ inline void print_help(po::options_description& general) {
     std::cout << "\tflm serve llama3.2:1b --cors 0" << std::endl;
     std::cout << "\tflm serve llama3.2:1b --cors-origins \"http://nas:3000\"" << std::endl;
     std::cout << "\tflm serve llama3.2:1b --asr whisper-v3:turbo" << std::endl;
+    std::cout << "\tflm serve --model-dir C:\\models\\Qwen3.8-27B --family qwen3.5 --ctx-len 32768" << std::endl;
     std::cout << "\tflm serve llama3.2:1b --embed embed-gemma:300m" << std::endl;
+    std::cout << "\tflm serve --model-dir C:\\models\\Qwen3-VL-4B-NPU2 --family qwen3vl" << std::endl;
     std::cout << "\tflm serve -a whisper-v3:turbo" << std::endl;
     std::cout << "\tflm serve -e embed-gemma:300m" << std::endl;
     std::cout << "\tflm serve llama3.2:1b --modelscope 1" << std::endl;
@@ -75,6 +78,7 @@ inline void print_help(po::options_description& general) {
 /// \return true if parsing was successful, false otherwise
 bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
     std::string asr_arg, embed_arg;
+    std::string think_arg, tools_arg; // --think / --tools raw values, parsed below
     try {
         // Define the command line options
         po::options_description general("Allowed options");
@@ -93,6 +97,8 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
              "Set the server address (for serve command)")
             ("port,p", po::value<int>(&parsed_args.port)->default_value(-1), 
              "Set the server port number (for serve command)")
+            ("dry-run", po::bool_switch(&parsed_args.dry_run),
+             "Preview pull offline; bytes exclude retries, protocol overhead and peak disk usage")
             ("force", po::bool_switch(&parsed_args.force_redownload),
              "Force re-download even if model exists (for pull command)")
             ("modelscope", po::value<bool>(&parsed_args.modelscope)->default_value(false)->implicit_value(true),
@@ -107,12 +113,26 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
              "Set context length")
             ("backend", po::value<std::string>(&parsed_args.backend)->default_value(""),
              "Execution backend to run the model on (default: the model's own). Overrides FLM_BACKEND")
+            ("kv-cache-bits", po::value<int>(&parsed_args.kv_cache_bits)->default_value(0),
+             "Core backend KV cache: 8 (8-bit, AIE4 with NPU direct) or 16 (BF16); 0: FLM_KV_CACHE_BITS, else 16")
             ("model-extension",
              po::value<std::vector<std::string>>(
                  &parsed_args.model_extensions)->composing(),
              "Load a model-extension manifest (repeatable)")
+            ("model-dir", po::value<std::string>(&parsed_args.model_dir)->default_value(""),
+             "Run the model package in this folder instead of a catalog model; needs --family and no model tag "
+             "(for run and serve). The folder is read in place: nothing is downloaded, verified or deleted")
+            ("family", po::value<std::string>(&parsed_args.family)->default_value(""),
+             "With --model-dir: the model family that runs the package, e.g. qwen3.5")
+            ("think", po::value<std::string>(&think_arg)->default_value(""),
+             "With --model-dir: on or off (also true/false, 1/0) for the model's thinking flag; default reads the chat template")
+            ("tools", po::value<std::string>(&tools_arg)->default_value(""),
+             "With --model-dir: on or off (also true/false, 1/0) for the model's tools flag; default reads the chat template")
             ("prefill-chunk-len,pcl", po::value<int>(&parsed_args.prefill_chunk_len)->default_value(-1),
              "Set prefill chunk length")
+            ("xclbin-folder", po::value<std::string>(&parsed_args.xclbin_folder)->default_value(""),
+             "With an NPU --model-dir: the folder under xclbins (a shipped model's name, e.g. Qwen3-VL-4B-Instruct-NPU2) "
+             "whose kernels the package runs on; needed when the folder is not named like that model")
             ("prefix-cache-mb", po::value<int>(&parsed_args.prefix_cache_mb)->default_value(-1),
              "Host memory in MiB for saved prompt snapshots (prefix cache), -1: default 4096 (Qwen3.5 and Qwen3.6-MoE). "
              "-oga-hipep models: memory for the conversations kept beyond the first, -1: default 4096")
@@ -132,6 +152,16 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
              "Pre-resize the image, 0: original size, 1: height = 480, 2: height = 720, 3: height = 1080, 4: height = 1440, 5: height = 2160, 6: height = 2880, 7: height = 3240, 8: height = 4320")
             ("socket,s", po::value<size_t>(&parsed_args.max_socket_connections)->default_value(10),
             "Set the maximum number of socket connections allowed (for serve command)")
+            ("max-loaded-models", po::value<int>(&parsed_args.max_loaded_models)->default_value(1),
+             "Serve: keep one chat model (1), or one per NPU/GPU when memory permits (2)")
+            ("idle-timeout", po::value<int>(&parsed_args.idle_timeout)->default_value(5),
+             "Seconds to receive a complete request header (serve)")
+            ("read-timeout", po::value<int>(&parsed_args.read_timeout)->default_value(30),
+             "Seconds without progress while reading a request body (serve)")
+            ("write-timeout", po::value<int>(&parsed_args.write_timeout)->default_value(30),
+             "Seconds to complete one response write (serve)")
+            ("max-requests-per-connection", po::value<int>(&parsed_args.max_requests_per_connection)->default_value(100),
+             "Requests one HTTP/1.1 connection may carry before the server closes it; 1: close after every reply (serve)")
             ("q-len,q", po::value<size_t>(&parsed_args.max_npu_queue)->default_value(10),
             "Set number of max npu queue length (for serve command)")
             ("cors", po::value<bool>(&parsed_args.cors)->default_value(1),
@@ -187,11 +217,40 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
         resolve_model_arg(asr_arg, parsed_args.asr, parsed_args.asr_tag);
         resolve_model_arg(embed_arg, parsed_args.embed, parsed_args.embed_tag);
 
+        if (parsed_args.kv_cache_bits != 0 && parsed_args.kv_cache_bits != 8 &&
+            parsed_args.kv_cache_bits != 16) {
+            std::cerr << "Error: --kv-cache-bits is " << parsed_args.kv_cache_bits
+                      << "; the KV cache bits are 8 or 16" << std::endl;
+            return false;
+        }
+
         // Help has highest priority
         if (vm.count("help")) {
             print_help(general);
             parsed_args.command = "help";
             return true;
+        }
+
+        if (!vm["max-loaded-models"].defaulted() &&
+            (parsed_args.command != "serve" || vm.count("version") ||
+             (parsed_args.max_loaded_models != 1 && parsed_args.max_loaded_models != 2))) {
+            std::cerr << "Error: --max-loaded-models requires serve and a value of 1 or 2\n";
+            return false;
+        }
+
+        if (parsed_args.dry_run && (parsed_args.command != "pull" || vm.count("version"))) {
+            std::cerr << "Error: --dry-run is only supported with pull" << std::endl;
+            return false;
+        }
+
+        for (const auto& [name, unit] : std::initializer_list<std::pair<const char*, const char*>>{
+                 {"idle-timeout", "seconds"}, {"read-timeout", "seconds"}, {"write-timeout", "seconds"},
+                 {"max-requests-per-connection", "requests"}}) {
+            if (vm[name].defaulted()) continue;
+            if (parsed_args.command != "serve" || vm.count("version") || vm[name].as<int>() <= 0) {
+                std::cerr << "Error: --" << name << " requires serve and a positive number of " << unit << "\n";
+                return false;
+            }
         }
 
         if (vm.count("version")) {
@@ -263,10 +322,51 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
             parsed_args.model_tag = vm["model_tag"].as<std::string>();
         }
 
+        // --model-dir names the model, so it replaces the tag instead of adding to it
+        if (!parsed_args.model_dir.empty() || !parsed_args.family.empty()) {
+            if (parsed_args.command != "serve" && parsed_args.command != "run") {
+                std::cerr << "Error: --model-dir and --family are only supported with the run and serve commands!" << std::endl;
+                return false;
+            }
+            if (parsed_args.model_dir.empty() || parsed_args.family.empty()) {
+                std::cerr << "Error: --model-dir and --family go together: "
+                             "flm " << parsed_args.command << " --model-dir <folder> --family <family>" << std::endl;
+                return false;
+            }
+            if (vm.count("model_tag")) {
+                std::cerr << "Error: --model-dir replaces the model tag; give one or the other, not both" << std::endl;
+                return false;
+            }
+        }
+
+        // --think and --tools override what the chat template says, for a --model-dir folder only
+        const auto parse_switch = [&](const char* name, const std::string& value, std::optional<bool>& out) {
+            if (value.empty()) return true;
+            if (parsed_args.model_dir.empty()) {
+                std::cerr << "Error: --" << name << " is only supported with --model-dir" << std::endl;
+                return false;
+            }
+            if (!parse_on_off(value, out)) {
+                std::cerr << "Error: --" << name << " takes on or off (also true/false, 1/0), not '" << value << "'" << std::endl;
+                return false;
+            }
+            return true;
+        };
+        if (!parse_switch("think", think_arg, parsed_args.think_override) ||
+            !parse_switch("tools", tools_arg, parsed_args.tools_override)) {
+            return false;
+        }
+
 
         // if (vm.count("modelscope")) {
         //     parsed_args.modelscope = vm["modelscope"].as<bool>();
         // }
+
+        if (!parsed_args.xclbin_folder.empty() && parsed_args.model_dir.empty()) {
+            std::cerr << "Error: --xclbin-folder is for an NPU model folder: flm " << parsed_args.command
+                      << " --model-dir <folder> --family <family> --xclbin-folder <name>" << std::endl;
+            return false;
+        }
 
         // Note: serve command allows empty model_tag (will use default)
 
@@ -284,7 +384,7 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
 
         // Validate command-specific requirements
         if (parsed_args.command == "run" || parsed_args.command == "pull" || parsed_args.command == "remove" || parsed_args.command == "check") {
-            if (parsed_args.model_tag.empty()) {
+            if (parsed_args.model_tag.empty() || (parsed_args.dry_run && !vm.count("model_tag"))) {
                 std::cerr << "Error: Model tag is required for command '" << parsed_args.command << "'" << std::endl;
                 return false;
             }

@@ -14,6 +14,7 @@
 #include <vector>
 #include <iostream>
 #include <string>
+#include <stdexcept>
 #include <type_traits>
 #include <any>
 #include "typedef.hpp"
@@ -30,6 +31,13 @@
 
 using json = nlohmann::ordered_json;
 
+
+class EmbeddingCancelled : public std::runtime_error {
+public:
+    EmbeddingCancelled() : std::runtime_error("Embedding request cancelled") {}
+};
+
+enum class EmbeddingPolicy { OpenAI, Legacy };
 
 struct EmbeddingResult {
     std::vector<float> values;
@@ -74,5 +82,6 @@ public:
 	
 	virtual void load_model(std::string model_path, json model_info, bool enable_preemption) {}
     virtual EmbeddingResult embed(const json& request,
-                                  std::function<bool()> cancelled = [] { return false; }) = 0;
+                                  std::function<bool()> cancelled = [] { return false; },
+                                  EmbeddingPolicy policy = EmbeddingPolicy::Legacy) = 0;
 };

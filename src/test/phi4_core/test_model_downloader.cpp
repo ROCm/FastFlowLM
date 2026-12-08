@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <set>
 #include <sstream>
 #include <string>
@@ -260,6 +261,19 @@ void TestCatalogFileRecordsDoNotNeedGlobalMetadata() {
     auto catalog = ReadJson(fixture.catalog_path);
     catalog["models"]["test-model"]["1b"]["file_records"] =
         ReadJson(fixture.info_path).at("test-model:1b");
+    auto& records = catalog["models"]["test-model"]["1b"]["file_records"];
+    records[1]["lfs"] = {{"oid", records[1]["sha256"]}};
+    records[1].erase("sha256");
+    records[2]["oid"] = download_utils::calculate_git_blob_oid((fixture.model_path() / "b.bin").string());
+    records[2].erase("sha256");
+    for (auto& record : records) {
+        auto& hash = record.contains("sha256") ? record["sha256"] :
+                     record.contains("lfs") ? record["lfs"]["oid"] : record["oid"];
+        auto value = hash.get<std::string>();
+        std::transform(value.begin(), value.end(), value.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        hash = value;
+    }
     Write(fixture.catalog_path, catalog.dump());
     fs::remove(fixture.info_path);
     fixture.models = model_list(fixture.catalog_string, fixture.root_string);
@@ -486,7 +500,7 @@ void TestShippedCoreEntriesPullWhatCorelibDefaultsTo() {
     TEST_REQUIRE(amd == std::set<std::string>({
         "phi4-mini-it-core:4b", "qwen3-core:1.7b", "qwen3-core:4b", "qwen3-core:8b",
         "qwen3.5-core:4b", "qwen3.5-core:9b", "qwen3.6-moe-core:35b-a3b", "qwen3.8-core:27b",
-        "gemma4-it-core:e2b", "gemma4-it-core:e4b"}));
+        "gemma4-it-core:e2b", "gemma4-it-core:e4b", "lfm2.5-core:2.6b"}));
 }
 
 const std::vector<std::string> kBaseFiles = {"config.json", "base.gguf"};
@@ -516,6 +530,8 @@ void TestPreferredSourceResolvesByWhatIsOnDisk() {
 
     fixture.models.choose_source(kPreferredTag, false);
     TEST_REQUIRE(fixture.resolved_files() == kBaseFiles);
+    // An independent inventory reader must still describe the files on disk.
+    TEST_REQUIRE(std::async(std::launch::async, [&] { return fixture.resolved_files(); }).get() == kPreferredFiles);
     fixture.models.choose_source("pref-model", std::nullopt);
     TEST_REQUIRE(fixture.resolved_files() == kPreferredFiles);
 }
@@ -647,6 +663,20 @@ struct BaseModelFixture {
     }
 };
 
+void TestInvalidPackageVersionIsNotInstalled() {
+    BaseModelFixture fixture("invalid-package-version");
+    ModelDownloader downloader(fixture.models);
+    for (const char* version : {"", "1.2", "not-a-version"}) {
+        fixture.InstallBase(version);
+        TEST_REQUIRE(downloader.is_model_downloaded(kBaseTag, true, true) ==
+                     ModelDownloader::ModelStatus::Outdated);
+    }
+    TEST_REQUIRE(downloader.pull_model(kBaseTag));
+    TEST_REQUIRE(downloader.is_model_downloaded(kBaseTag, true, true) == ModelDownloader::ModelStatus::Ready);
+    fixture.InstallBase("99999999999999.0.0");
+    TEST_REQUIRE(downloader.is_model_downloaded(kBaseTag, true, true) == ModelDownloader::ModelStatus::Incompatible);
+}
+
 /// \brief run f with std::cout captured
 template <typename F>
 std::string Captured(F&& f) {
@@ -655,6 +685,110 @@ std::string Captured(F&& f) {
     try { f(); } catch (...) { std::cout.rdbuf(previous); throw; }
     std::cout.rdbuf(previous);
     return output.str();
+}
+
+void TestPullPreviewCountsEachPackageWithoutWriting() {
+    BaseModelFixture fixture("dry-run");
+    ModelDownloader downloader(fixture.models);
+    const auto preview = [&](bool force = false) {
+        return downloader.preview_pull(kDependantTag, false, force);
+    };
+    RequireContains(RequireThrows([&] { downloader.preview_pull("model-faker"); }), "Model not found");
+    const auto base_bytes = fs::file_size(fixture.root / "hf/base/resolve/config.json") + 12;
+    const auto own_bytes = fs::file_size(fixture.root / "hf/dep/resolve/config.json") + 13;
+    const auto empty = preview();
+    RequireContains(empty, "Total download: " + std::to_string(base_bytes + own_bytes) + " B");
+    TEST_REQUIRE(CountOccurrences(empty, "download config.json") == 2);
+    TEST_REQUIRE(empty.find(kBaseTag) < empty.find(kDependantTag));
+    TEST_REQUIRE(!fs::exists(fixture.root / "models"));
+    fixture.InstallBase();
+    Write(fixture.dep_path() / "draft.bin.part", "draft");
+    RequireContains(preview(), "Total download: " + std::to_string(own_bytes) + " B");
+    RequireContains(preview(), ".part");
+    TEST_REQUIRE(Read(fixture.dep_path() / "draft.bin.part") == "draft");
+    fixture.InstallDependant();
+    RequireContains(preview(), "Total download: 0 B");
+    RequireContains(preview(true), "Total download: " + std::to_string(own_bytes) + " B");
+    fs::remove(fixture.dep_path() / "draft.bin");
+    auto info = ReadJson(fixture.root / "model_info.json");
+    info[kDependantTag][1]["size"] = 4294967297ULL;
+    Write(fixture.root / "model_info.json", info.dump());
+    RequireContains(preview(), "Total download: 4294967297 B");
+    info[kDependantTag][1]["size"] = -1;
+    Write(fixture.root / "model_info.json", info.dump());
+    RequireContains(RequireThrows(preview), "invalid download size for draft.bin");
+}
+
+void TestPreviewInspectsPinnedFinalsWithoutRepair() {
+    DownloaderFixture fixture;
+    fixture.WriteValidFiles();
+    ModelDownloader downloader(fixture.models);
+    Write(fixture.model_path() / "a.bin", "wrong");  // same size as the valid file
+    const auto plan = downloader.preview_pull("test-model:1b");
+    RequireContains(plan, "download a.bin (5 B)");
+    RequireContains(plan, "Total download: 5 B");
+    TEST_REQUIRE(Read(fixture.model_path() / "a.bin") == "wrong");
+}
+
+void TestPreviewOnlyUsesLocallyDeterminedPreferredSource() {
+    PreferredSourceFixture fixture("preferred-preview");
+    ModelDownloader downloader(fixture.models);
+    const auto preview = [&](bool force = false) {
+        return downloader.preview_pull(kPreferredTag, false, force);
+    };
+    RequireContains(RequireThrows(preview), "offline");
+    TEST_REQUIRE(fixture.resolved_files() == kBaseFiles);
+    Write(fixture.model_path() / "amd.gguf", "q4");
+    RequireContains(preview(), "reuse amd.gguf");
+    RequireContains(RequireThrows([&] { preview(true); }), "offline");
+}
+
+void TestForcedPreviewKeepsPartFiles() {
+    BaseModelFixture fixture("dry-run-force-part");
+    fixture.InstallBase();
+    fixture.InstallDependant();
+    Write(fixture.dep_path() / "draft.bin.part", "draft");
+    ModelDownloader downloader(fixture.models);
+    RequireContains(downloader.preview_pull(kDependantTag, false, true), "download draft.bin (13 B) [.part");
+    TEST_REQUIRE(Read(fixture.dep_path() / "draft.bin.part") == "draft");
+    TEST_REQUIRE(Read(fixture.dep_path() / "draft.bin") == "draft-weights");
+}
+
+void TestPreviewMatchesPullOnIncompatibleAndOutdatedPackages() {
+    BaseModelFixture fixture("dry-run-status");
+    ModelDownloader downloader(fixture.models);
+    const auto own_bytes = fs::file_size(fixture.root / "hf/dep/resolve/config.json") + 13;
+    // A pull skips a base made for a newer FastFlowLM and still pulls the tag.
+    fixture.InstallBase("9.9.9");
+    const auto plan = downloader.preview_pull(kDependantTag);
+    RequireContains(plan, "keep installed files");
+    RequireContains(plan, "Total download: " + std::to_string(own_bytes) + " B");
+    bool pulled = false;
+    Captured([&] { pulled = downloader.pull_model(kDependantTag); });
+    TEST_REQUIRE(pulled);
+    TEST_REQUIRE(Read(fixture.base_path() / "config.json") == ConfigWithVersion("qwen3", "9.9.9"));
+    TEST_REQUIRE(Read(fixture.dep_path() / "draft.bin") == "draft-weights");
+    // An outdated base under --modelscope: the stale config is fetched again, the weights are kept.
+    fixture.InstallBase("1.0.2");
+    const auto outdated = downloader.preview_pull(kBaseTag, true);
+    RequireContains(outdated, "download config.json");
+    RequireContains(outdated, "reuse main.bin");
+    Captured([&] { pulled = downloader.pull_model(kBaseTag, true); });
+    TEST_REQUIRE(pulled);
+    RequireContains(downloader.preview_pull(kBaseTag, true), "Total download: 0 B");
+}
+
+void TestPreviewToleratesDuplicateEntriesLikePull() {
+    BaseModelFixture fixture("dry-run-duplicates", true,
+                             {{"files", {"config.json", "draft.bin", "draft.bin"}}});
+    auto info = ReadJson(fixture.root / "model_info.json");
+    info[kDependantTag].push_back(info[kDependantTag][1]);
+    info[kDependantTag].push_back({{"path", "unused.bin"}, {"size", 1}});
+    info[kDependantTag].push_back({{"path", "unused.bin"}, {"size", 1}});
+    Write(fixture.root / "model_info.json", info.dump());
+    fixture.InstallBase();
+    ModelDownloader downloader(fixture.models);
+    TEST_REQUIRE(CountOccurrences(downloader.preview_pull(kDependantTag), "download draft.bin") == 2);
 }
 
 void TestBaseModelCatalogRelations() {
@@ -901,6 +1035,22 @@ void TestShippedCatalogDeclaresTheDflashDependant() {
     TEST_REQUIRE(q38_info.at("files").get<std::vector<std::string>>() ==
                  (std::vector<std::string>{"config.json", "dflash_weight.q4nx"}));
     TEST_REQUIRE(models.get_model_info("qwen3.8-mtp:27b").second.at("name") == "Qwen3.8-27B-NPU2");
+
+    // Inkling-2-Mini with the DFlash2 drafter: the same engine and kernel folder as the base; the draft package holds
+    // the drafter and the token ids of its pruned head
+    const char* ink = "inkling-2-dflash2:mini";
+    TEST_REQUIRE(models.is_model_supported(ink));
+    TEST_REQUIRE(models.get_base_model(ink) == std::string("inkling-2:mini"));
+    const auto ink_info = models.get_model_info(ink).second;
+    TEST_REQUIRE(ink_info.at("name") == "Inkling-2-Mini-DFlash2-NPU2");
+    TEST_REQUIRE(ink_info.at("details").at("family") == "inkling-2-dflash2");
+    TEST_REQUIRE(ink_info.at("xclbin_folder") == "Inkling-2-Mini-NPU2");
+    TEST_REQUIRE(ink_info.at("files").get<std::vector<std::string>>() ==
+                 (std::vector<std::string>{"config.json", "dflash_weight.q4nx", "draft_vocab.txt"}));
+    const auto ink_base = models.get_model_info("inkling-2:mini").second;
+    TEST_REQUIRE(ink_base.at("name") == "Inkling-2-Mini-NPU2");
+    TEST_REQUIRE(!ink_base.contains("base_model") && !ink_base.contains("draft_model_path"));
+    TEST_REQUIRE(!dev04.is_model_supported(ink));
 }
 
 download_utils::DownloadRequest Request(const fs::path& source, const fs::path& destination,
@@ -957,6 +1107,12 @@ void TestSuccessfulForceDownloadAtomicallyReplacesFinalFile() {
 }  // namespace
 
 int main() {
+    RunTest(TestPullPreviewCountsEachPackageWithoutWriting, "read-only pull preview");
+    RunTest(TestPreviewInspectsPinnedFinalsWithoutRepair, "preview pinned integrity");
+    RunTest(TestPreviewOnlyUsesLocallyDeterminedPreferredSource, "preview offline source selection");
+    RunTest(TestForcedPreviewKeepsPartFiles, "forced preview keeps .part files");
+    RunTest(TestPreviewMatchesPullOnIncompatibleAndOutdatedPackages, "preview incompatible and outdated packages");
+    RunTest(TestPreviewToleratesDuplicateEntriesLikePull, "preview duplicate entries");
     RunTest(TestCatalogFileRecordsDoNotNeedGlobalMetadata, "extension file records");
     RunTest(TestCoreCatalogHasExactlyFourFilesAndExpectedDirectoryName, "core catalog");
     RunTest(TestGgufUrlContainsAmdRevisionAndFilename, "GGUF URL");
@@ -983,6 +1139,7 @@ int main() {
     RunTest(TestPullAbortsWhenBaseCannotBePulled, "pull aborts without base");
     RunTest(TestStatusNeedsBothPackages, "status needs both packages");
     RunTest(TestCheckReportsAnIncompleteBase, "check reports incomplete base");
+    RunTest(TestInvalidPackageVersionIsNotInstalled, "invalid package version is not installed");
     RunTest(TestRemovingBaseWarnsAndRemovingDependantKeepsBase, "rm semantics");
     RunTest(TestRemovingAModelRemovesTheFoldersOfItsFiles, "rm removes the folders of its files");
     RunTest(TestOnlyFoldersInsideTheModelDirectoryAreRemoved, "rm stays inside the model directory");

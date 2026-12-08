@@ -19,7 +19,7 @@ parent: Models
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run deepseek-r1:8b
 ```
 
@@ -39,6 +39,6 @@ flm run deepseek-r1:8b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run deepseek-r1-0528:8b
 ```

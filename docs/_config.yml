@@ -1,5 +1,5 @@
 title: "FastFlowLM"
-description: "The leading LLM inference runtime for parallel NPU architectures"
+description: "The LLM inference runtime dedicated to AMD Ryzen AI, with NPU and iGPU support"
 url: "https://fastflowlm.com"
 baseurl: ""
 
@@ -85,6 +85,8 @@ docs_nav:
         url: "/docs/instructions/server/basics/"
       - label: API / Client Usage
         url: "/docs/instructions/server/openapi/"
+      - label: Stateless Responses
+        url: "/docs/instructions/server/responses/"
       - label: Open WebUI
         url: "/docs/instructions/server/webui/"
       - label: Tool Calling
@@ -95,6 +97,8 @@ docs_nav:
         url: "/docs/instructions/server/structured_output/"
       - label: Request Parameters & Long Prompts
         url: "/docs/instructions/server/request_parameters/"
+      - label: Model Capabilities & BYOK Clients
+        url: "/docs/instructions/server/model_capabilities/"
       - label: Output Parsing Internals
         url: "/docs/instructions/server/chat_output_internals/"
       - label: LangChain RAG
@@ -139,6 +143,8 @@ docs_nav:
         url: "/docs/models/smolvla/"
       - label: Hy-MT2
         url: "/docs/models/hy-mt2/"
+      - label: Hy-MT3
+        url: "/docs/models/hy-mt3/"
       - label: Hy-Memory
         url: "/docs/models/hy-memory/"
       - label: MiniCPM
@@ -151,6 +157,8 @@ docs_nav:
         url: "/docs/models/flash/"
       - label: Confucius4-R2T2
         url: "/docs/models/r2t2/"
+      - label: Inkling
+        url: "/docs/models/inkling/"
   - label: Benchmarks
     children:
       - label: Overview
@@ -187,6 +195,8 @@ docs_nav:
         url: "/docs/benchmarks/smolvla_results/"
       - label: Hy-MT2
         url: "/docs/benchmarks/hy-mt2_results/"
+      - label: Hy-MT3
+        url: "/docs/benchmarks/hy-mt3_results/"
       - label: Hy-Memory
         url: "/docs/benchmarks/hy-memory_results/"
       - label: MiniCPM-V 4.7
@@ -201,3 +211,5 @@ docs_nav:
         url: "/docs/benchmarks/whisper_results/"
       - label: Confucius4-R2T2
         url: "/docs/benchmarks/r2t2_results/"
+      - label: Inkling
+        url: "/docs/benchmarks/inkling_results/"

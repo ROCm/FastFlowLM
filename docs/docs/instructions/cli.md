@@ -67,6 +67,18 @@ Download a model from HuggingFace without launching it:
 flm pull llama3.2:3b
 ```
 
+To see what a pull would fetch without downloading anything or changing the model store:
+
+```bash
+flm pull qwen3.8-dflash2:27b --dry-run
+```
+
+The preview makes no network requests: it reads the model catalog and the local model store. A build with the ryzenai-corelib backend still asks the NPU driver which NPU generation this machine has, because that decides which catalog entries apply, as for a real pull; without an NPU it previews the AIE2P entries.
+
+The preview lists files to download or reuse under each tag, starting with the required base model. The total is the full manifest size of files to download, in bytes and GiB. A `.part` file may let a real pull resume and transfer less. The estimate excludes retries, protocol overhead, and peak disk usage.
+
+Add `--force` to count the requested tag again without forcing its base. The preview checks pinned or outdated files locally, which can take time for large weights. A package installed for a newer FastFlowLM is listed as kept, since a pull leaves it unchanged. The preview exits without a total if records are missing or source selection requires an online check (including a forced pull that must reselect its preferred source).
+
 This code forces a re-download of the model, overwriting the current version.
 
 ```shell
@@ -195,11 +207,23 @@ flm serve llama3.2:1b
 
 ---
 
+### 🧠 Keep Two Chat Models Loaded (`--max-loaded-models`)
+
+By default (`--max-loaded-models 1`), the server keeps one chat model loaded at a time. To retain at most one NPU chat model and one GPU chat model between serial requests, pass `--max-loaded-models 2` (only `1` and `2` are accepted):
+
+```shell
+flm serve qwen3.5:4b --max-loaded-models 2
+```
+
+Then send requests naming the NPU or GPU model (for example `qwen3.5:4b` and `qwen3.5-oga-hipep:9b`). A request that omits `model` routes to the most recently used resident model. See [server residency](server/basics.md#keeping-two-chat-models-loaded) for memory limits and fallback rules.
+
+---
+
 ### 🔌 Show Server Port 
 
 Show current FLM port (default) in PowerShell:  
   
-```shell
+```powershell
 flm port
 ```
 
@@ -230,12 +254,12 @@ Set the context length with `--ctx-len` (or `-c`).
 In PowerShell, run:
 
 For **CLI mode**:
-```shell
+```powershell
 flm run llama3.2:1b --ctx-len 8192
 ```
 
 For **Server mode**:
-```shell
+```powershell
 flm serve llama3.2:1b --ctx-len 8192
 ```
 
@@ -253,9 +277,9 @@ flm serve llama3.2:1b --ctx-len 8192
 |---|---|---|
 | `flm` | FastFlowLM's own NPU kernels | Strix / Krackan Point |
 | `core` | AMD's ryzenai-corelib | the next NPU generation |
-| `oga-hipep` | onnxruntime-genai with a hip-ep runtime installed on demand | the GPU, on a host that also has an NPU (see below) |
+| `oga-hipep` | onnxruntime-genai with a hip-ep runtime installed on demand | a compatible AMD GPU on Windows |
 
-You normally never set this. The model tag already names the flow — a family ending in `-core` wants corelib's kernels, one ending in `-oga-hipep` wants the GPU through hip-ep, everything else FastFlowLM's — and `flm list` only ever offers you tags this build and this machine can actually run. `flm run` separately prints the silicon as `NPU platform: dev04`. A model family has at most one engine per backend, so there is nothing to choose between.
+You normally never set this. The model tag already names the flow — a family ending in `-core` wants corelib's kernels, one ending in `-oga-hipep` wants the GPU through hip-ep, everything else FastFlowLM's — and `flm list` filters by the available backends and the NPU generation. OGA checks the GPU and runtime when the model loads. `flm run` separately prints the silicon as `NPU platform: dev04`. A model family has at most one engine per backend, so there is nothing to choose between.
 
 The flag exists for overriding what the tag says, and for the targets that will join this list later:
 
@@ -280,6 +304,18 @@ Asking for a backend this build does not ship fails at load with a message listi
 
 > A build carries the engines for one generation only, so there is no flag that moves it to the other catalog entry — that is a different build of FLM.
 
+#### core: an 8-bit KV cache
+
+A core model keeps its KV cache in BF16 unless you ask for corelib's 8-bit layout, about 60 % of the bytes, which leaves room for a longer context:
+
+```shell
+flm serve qwen3.6-moe-core:35b-a3b --kv-cache-bits 8
+```
+
+`--kv-cache-bits` takes 8 or 16 and wins over `FLM_KV_CACHE_BITS`; with neither the cache is BF16. It applies to every core model the process loads. corelib expects to lose a little accuracy against BF16; in its own measurements Qwen3.6 at 2048 tokens agrees on 96.9 % of greedy tokens with BF16, against 97.9 % for DD's BF16 attention, and Phi-4-mini loses the most, 93.8 % against 99.0 % at 8192. Qwen3.6 decodes level or faster from about 2048 tokens; for head-64 and head-128 models (Qwen3, Llama, Phi-4-mini) a short prompt prefills slower, every 8-bit pass running on NPU direct.
+
+An 8-bit cache needs NPU direct (see the core model card): `flm` refuses it at load when corelib runs without NPU direct, rather than run the attention off the NPU, and says so when corelib keeps no 8-bit cache for a model. `Backend detail:` ends in `8-bit KV cache)` when it is on.
+
 #### oga-hipep: OGA models on the GPU
 
 Models whose family ends in `-oga-hipep` run on the GPU through a hip-ep package. FLM reuses an existing package when it finds one, and on the standard Windows XRT build it can install the pinned runtime into the current user's profile the first time `run` or `serve` needs it.
@@ -294,11 +330,35 @@ flm run  qwen3.5-oga-hipep:9b
 - **Profile paths.** Non-ASCII profile paths work when Windows provides a usable short-path alias, which both the shared downloader and the provider registration need. If short names are disabled, FLM reports the limitation; use `HIPEP_PKG_ROOT` with a package extracted under an ASCII path.
 - **Manual and offline use.** You can still unzip a package yourself into a folder under `%LOCALAPPDATA%\hip-ep` or `%ProgramFiles%\hip-ep`. The folder must hold `onnxruntime-genai.dll` (0.19 or later), `onnxruntime.dll` and `hipgpu.dll`, at its root or in a `bin` directory. `amdgpu-0.5.3.zip` already holds them in an `amdgpu-0.5.3` folder, so extract it to `%LOCALAPPDATA%\hip-ep` itself: Windows' Extract All suggests a destination named after the zip, which nests that folder one level too deep. The version may sit anywhere in the folder name, such as `amdgpu-0.5.3` or `hip-ep-0.5.3`; a folder without one, such as `amdgpu`, is tried after the versioned ones. Or set `HIPEP_PKG_ROOT` to the package root. When `HIPEP_PKG_ROOT` is set it is the only location used, and a package it points to that is rejected is an error, not a fallback to the default locations or to an automatic download.
 - **Uninstall.** `flm uninstall hipep` removes what the automatic install added: `%LOCALAPPDATA%\hip-ep\flm-<version>` and the installer's files, including the cached zip, under `%LOCALAPPDATA%\hip-ep-install`. A package you unzipped yourself, any package under `%ProgramFiles%`, the package `HIPEP_PKG_ROOT` names, and every model stay; `flm remove <model_tag>` removes a model. While a running `flm` has the runtime loaded for an oga-hipep model, the command removes nothing and says so: stop that process first. The next `run` or `serve` of an oga-hipep model installs hip-ep again when it finds no other package.
-- **Models.** `qwen3.5-oga-hipep` (`9b`, `35b-a3b`, `122b-a10b`), `qwen3.6-oga-hipep` (`27b`, `35b-a3b`), `qwen3.8-oga-hipep:27b` and `qwen3.8-flash-next-oga-hipep:125b-a6b` take images as well as text. `qwen2.5-it-oga-hipep:14b`, `qwen2.5-coder-it-oga-hipep:14b`, `gemma3-oga-hipep:4b`, `gemma4-it-oga-hipep` (`12b`, `26b-a4b`) and `gpt-oss-oga-hipep:120b` take text only: the Gemma packages ship a vision model, and `gemma4-it-oga-hipep:12b` an audio model too, but FLM does not run them, so a request with an image or audio gets HTTP 400. The packages are 4 to 124 GB each.
-- **Images.** Each image is resized on its own, as on the NPU: to at most the height `--img-pre-resize` sets (720 by default), within the package's pixel limit. Another image in the prompt does not make it smaller, so an image keeps its size and its tokens for the rest of the conversation: a 1280x720 screenshot is 882 tokens. The time of the images adds up. On a Radeon 8060S with `qwen3.5-oga-hipep:9b`, the first token of a prompt with 1280x720 screenshots comes after about 5 s for 3 of them, 8 s for 4, 10 s for 6 and 14 s for 8, and a conversation pays that again each time it gets a new image (see "Conversation state"). One large image costs more than the same pixels in several small ones: a 2880x2880 image at `--img-pre-resize 0` (original size) takes about 40 s, and a 4096x4096 image, or a 23300x720 panorama at the default setting, about 2 minutes. Images count toward the context length as text does, so the default 32768 tokens hold at most 37 such screenshots, and a prompt past the context length gets HTTP 400.
-- **The host must have an NPU.** FLM still opens the NPU for this backend, so a host without an NPU is not supported yet.
-- **Conversation state.** FLM keeps up to four conversations on the GPU, one OGA generator each, so that two chats, or an agent and its sub-agent, that take turns do not replay each other's history. A request goes to the generator holding the longest part of its prompt; with none, a new generator replays the whole prompt, in place of the least recently used one once all are in use. Exact token prefixes continue a generator, so a request does not run its tokens twice. For Qwen3.5, Qwen3.6, Qwen3.8 and gpt-oss, FLM also keeps a checkpoint at the end of each prompt, as on the NPU: a follow-up turn whose prompt starts with the previous prompt rewinds the generator to that checkpoint and runs only the rest, even when the chat template leaves the reasoning of earlier replies out, and the same prompt sent again (a retry, "regenerate") runs no prompt token at all. onnxruntime-genai 0.19 cannot rewind the Gemma 4 packages, so with thinking on a Gemma 4 follow-up replays the conversation; FLM warns at the first refused rewind and does not try again. Any other history, an edited earlier message, and every new or changed image replay the whole conversation (OGA takes images only when it starts a generator); `usage.prompt_tokens_details.cached_tokens` counts the tokens that were not run again.
+- **Models.** `qwen3.5-oga-hipep` (`9b`, `35b-a3b`, `122b-a10b`), `qwen3.6-oga-hipep` (`27b`, `35b-a3b`), `qwen3.8-oga-hipep:27b`, `qwen3.8-flash-next-oga-hipep:125b-a6b`, `gemma3-oga-hipep:4b` and `gemma4-it-oga-hipep` (`12b`, `26b-a4b`) take images as well as text. `gemma3-oga-hipep:4b` sizes its images with the package's own processor: each image becomes 896x896 and 256 image tokens, whatever `--img-pre-resize` says. `qwen2.5-it-oga-hipep:14b`, `qwen2.5-coder-it-oga-hipep:14b`, `gpt-oss-oga-hipep:120b`, `laguna2.1-oga-hipep` (`33b-a3b`, `118b-a8b`), `nemotron3.5-lightning-oga-hipep:30b-a3b` and `step3.5-flash-oga-hipep:196b-a11b` take text only, so a request with an image gets HTTP 400. `step3.5-flash-oga-hipep:196b-a11b` always reasons before it answers; its chat template has no switch to turn that off. `qwen2.5-coder-it-oga-hipep:14b` is not shown a request's tools, so a forced tool call (`tool_choice` `required` or a named function) gets HTTP 400; `auto` and `none` work. The `gemma4-it-oga-hipep:12b` package ships an audio model, but FLM does not run it: audio sent to Gemma 4 gets HTTP 400. The packages are 4 to 124 GB each.
+- **Images.** Each image is resized on its own, as on the NPU: to at most the height `--img-pre-resize` sets (720 by default), within the package's pixel limit (`gemma3-oga-hipep:4b` and Gemma 4 are the exceptions: the package's own processor sizes their images; Gemma 3 makes every image 896x896 and 256 tokens, Gemma 4 at most 280 tokens). Another image in the prompt does not make it smaller, so an image keeps its size and its tokens for the rest of the conversation: a 1280x720 screenshot is 882 tokens. The time of the images adds up. On a Radeon 8060S with `qwen3.5-oga-hipep:9b`, the first token of a prompt with 1280x720 screenshots comes after about 5 s for 3 of them, 8 s for 4, 10 s for 6 and 14 s for 8, and a conversation pays that again each time it gets a new image (see "Conversation state"). One large image costs more than the same pixels in several small ones: a 2880x2880 image at `--img-pre-resize 0` (original size) takes about 40 s, and a 4096x4096 image, or a 23300x720 panorama at the default setting, about 2 minutes. Images count toward the context length as text does, so the default 32768 tokens hold at most 37 such screenshots, and a prompt past the context length gets HTTP 400.
+- **No NPU required for OGA models.** Use a Windows build with `oga-hipep` enabled and a compatible AMD GPU. `flm list` shows the GPU packages without loading hip-ep. Starting an OGA model alone does not open the NPU or set its power mode. NPU sidecars still require an NPU. The server runs one generation request at a time. `/api/ps` identifies the loaded OGA chat model with `details.backend: "oga-hipep"` and `details.device: "gpu"`. `/v1/models` describes catalog defaults, not the running engine. It includes `backend` when the catalog identifies one, and `device` when its class is known. An embedding extension without a declared backend keeps its `owned_by` field but has neither label. Requesting an unavailable NPU model leaves the loaded GPU model and its conversation cache in place.
+- **Conversation state.** FLM keeps up to four conversations on the GPU, one OGA generator each, so that two chats, or an agent and its sub-agent, that take turns do not replay each other's history. A request goes to the generator holding the longest part of its prompt; with none, a new generator replays the whole prompt, in place of the least recently used one once all are in use. Exact token prefixes continue a generator, so a request does not run its tokens twice. For Qwen3.5, Qwen3.6, Qwen3.8 and gpt-oss, FLM also keeps a checkpoint at the end of each prompt, as on the NPU: a follow-up turn whose prompt starts with the previous prompt rewinds the generator to that checkpoint and runs only the rest, even when the chat template leaves the reasoning of earlier replies out, and the same prompt sent again (a retry, "regenerate") runs no prompt token at all. Step 3.5 Flash keeps its checkpoint at the reply header instead: its template opens `<think>` there, and a later turn renders that reply without it, so a follow-up rewinds to the header and a retry runs only that `<think>` opening. onnxruntime-genai 0.19 cannot rewind the Gemma 4 packages, so with thinking on a Gemma 4 follow-up replays the conversation; FLM warns at the first refused rewind and does not try again. Any other history, an edited earlier message, and every new or changed image replay the whole conversation (OGA takes images only when it starts a generator), as does every Gemma 4 request that carries an image, changed or not; `usage.prompt_tokens_details.cached_tokens` counts the tokens that were not run again.
 - **How many conversations.** `--prefix-slots N` sets how many generators to keep (default `4`, at most `32`; `0` keeps one, as before). Each holds the KV cache of the full context length: for `qwen3.5-oga-hipep:9b`, about 1.1 GiB at the default 32768 tokens and 4.1 GiB at 131072. The generators beyond the first must fit in `--prefix-cache-mb` (default `4096` MiB), so at a long `--ctx-len` FLM keeps fewer; the load log says how many (`OGA generators: up to N conversation(s) kept`). A new generator is made for each prompt that no kept one holds, and it stays until a later one replaces it, so after a few chats, edited messages or Gemma 4 thinking turns all of them hold their memory. On a machine with 32 GB or less, `--prefix-slots 2` or `--prefix-cache-mb 2048` leaves more for other programs.
+
+---
+
+### 📁 Run an OGA Model Folder Without a Catalog Entry (GPU)
+
+Run an OGA model package that is already on disk, and is not in `model_list.json`, with `--model-dir` and `--family`:
+
+```shell
+flm serve --model-dir C:\models\Qwen3.8-27B --family qwen3.5 --ctx-len 32768
+flm run   --model-dir C:\models\Qwen3.8-27B --family qwen3.5
+```
+
+- **The files say what it is.** `genai_config.json` marks an OGA package (backend `oga-hipep`, GPU). A folder without it is refused.
+- **`--family`** names the model family FLM runs the package with (`qwen3.5`, `qwen3.6` and `qwen3.8` OGA packages use `qwen3.5`). It is required with `--model-dir`, and the other way round. If the family cannot run a folder in this build, FLM lists the families that can.
+- **What FLM checks.** `genai_config.json`, `config.json`, `tokenizer.json`, and every model file `genai_config.json` names (`.onnx` and `.onnx.data`); `tokenizer_config.json`, `chat_template.jinja` and `processor_config.json` are used when present. FLM lists every missing file at once and starts nothing.
+- **How it runs.** FLM builds a catalog entry in memory from the folder. The tag is `<folder name>-oga-hipep:local` (lower case, other characters become `-`). Vision comes from `genai_config.json`; thinking and tools come from the chat template (`chat_template.jinja`, or `chat_template` in `tokenizer_config.json`), unless overridden by `--think` / `--tools`. `/v1/models` and `/api/tags` list that tag; send it as `model`. `--ctx-len` and `--port` keep their usual defaults (the context length is the package's own limit, at most 32768).
+- **Nothing is downloaded or changed.** FLM never pulls, verifies, repairs or deletes files in a `--model-dir` folder, and `model_list.json` is not modified. `--model-dir` works with `run` and `serve` only, and not together with a model tag.
+- **`--think` and `--tools` override the template.** The chat template is only a guess: a template that mentions `tools` in a comment would turn tools on, and FLM cannot tell. Pass `--think on|off` or `--tools on|off` to set the flag yourself (`true`/`false` and `1`/`0` work too, in any letter case); leave it out and FLM reads the template as above. Both only work with `--model-dir`.
+  - **What they do.** They only pass the value through: it becomes the model's thinking or tools flag. What the model does with it is decided by that model's frontend, as it already is for catalog models.
+
+```shell
+flm serve --model-dir C:\models\Qwen3.8-27B --family qwen3.5 --tools off
+flm run   --model-dir C:\models\Qwen3.8-27B --family qwen3.5 --think on --tools on
+```
 
 ---
 
@@ -315,6 +375,31 @@ Set a custom port at launch:
 
 ---
 
+### 📁 Run an NPU Model Folder Without a Catalog Entry
+
+Run an NPU model package that is already on disk, and is not in `model_list.json`, with `--model-dir` and `--family`:
+
+```shell
+flm serve --model-dir C:\models\Qwen3-VL-4B-Instruct-NPU2 --family qwen3vl
+flm run   --model-dir C:\models\Qwen3-VL-4B-Instruct-NPU2 --family qwen3vl
+```
+
+- **The files say what it is.** `model.q4nx` marks an NPU package (backend `flm`, NPU). A folder without it is refused.
+- **`--family`** names the model family FLM runs the package with (`Qwen3-VL-4B-Instruct-NPU2` uses `qwen3vl`). It is required with `--model-dir`, and the other way round. If the family cannot run a folder in this build, FLM lists the families that can.
+- **What FLM checks.** `config.json`, `model.q4nx`, `tokenizer.json`; `tokenizer_config.json`, `chat_template.jinja` and `vision_weight.q4nx` (a vision-language model) are used when present. Other files in the folder, such as `.xclbin` files and the README, are not read. FLM lists every missing file at once and starts nothing.
+- **How it runs.** FLM builds a catalog entry in memory from the folder. The tag is `<folder name>:local` (lower case, other characters become `-`). Vision comes from `vision_weight.q4nx`; thinking and tools come from the chat template (`chat_template.jinja`, or `chat_template` in `tokenizer_config.json`), unless overridden by `--think` / `--tools`. `/v1/models` and `/api/tags` list that tag; send it as `model`. `--ctx-len` and `--port` keep their usual defaults (the context length is the package's own limit, at most 32768).
+- **NPU kernels.** The `.xclbin` kernels are not read from the model folder: FLM runs its own, filed under `xclbins/<model name>`, one folder per shipped model. A folder named like a shipped model (for example `Qwen3-VL-4B-Instruct-NPU2`) uses that model's kernels. Under another name, FLM **refuses to start** and lists the kernel folders of the `--family` you can choose from. It never picks another model's kernels for you, not even when the family has only one. Running on them is your explicit choice, made with `--xclbin-folder` (`qwen3.5` has four sizes, for example):
+
+  ```shell
+  flm serve --model-dir C:\models\my-qwen35-npu --family qwen3.5 --xclbin-folder Qwen3.5-9B-NPU2
+  ```
+
+  FLM says which kernels the package runs on when you name them. Nothing checks that a package matches the kernels it is given; a mismatch gives wrong output or an NPU hang, not an error, and on Linux a hung run can wedge the `amdxdna` driver until a reboot. Name only the shipped model that your package was built from (same hidden size, layers, heads and vocabulary). An NPU package is built for one NPU generation, and FLM takes it to be this machine's.
+- **Nothing is downloaded or changed.** FLM never pulls, verifies, repairs or deletes files in a `--model-dir` folder, and `model_list.json` is not modified. `--model-dir` works with `run` and `serve` only, and not together with a model tag.
+- **Known limits.** A few engines recognise their model by the catalog entry's `size` (Qwen3 0.6B turns thinking off when it is exactly `600000000`), which a folder does not have; such a model keeps the engine's general behaviour. `flm_version` in an NPU package's `config.json` is not compared with this build's.
+
+---
+
 ### 🛠️ Set Host at Launch
 
 Specify a custom host address when starting the server:
@@ -324,6 +409,26 @@ flm serve llama3.2:1b --host 127.0.0.1
 ```
 
 ⚠️ Note: --host applies only to the current session. It does not modify the default host configuration (default: `127.0.0.1`).
+
+---
+
+### ⏳ Connection Timeouts (Server Mode)
+
+`flm serve` enforces per-phase network timeouts (positive whole seconds; serve-only) so stalled clients cannot hold connection slots or the accelerator indefinitely:
+
+```shell
+flm serve llama3.2:1b --idle-timeout 5 --read-timeout 30 --write-timeout 30
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--idle-timeout N` | `5` | **Header deadline**: seconds to receive a complete request header, counted from TCP accept and, on a reused connection, from the end of the previous reply. Sending partial header bytes does not extend it; time spent handling a request or writing its reply does not count. |
+| `--read-timeout N` | `30` | Maximum seconds without progress while reading a request body. Progressing uploads continue normally. |
+| `--write-timeout N` | `30` | Maximum seconds for a single response or stream-chunk write to complete. If a client stops reading a stream (for example, a slow consumer or paused UI) for 30 s, generation is cancelled and the connection is closed. |
+| `--max-requests-per-connection N` | `100` | Requests one HTTP/1.1 connection may carry. The reply to the last one sends `Connection: close`. `1` closes the connection after every reply. |
+
+- **Connection reuse:** An HTTP/1.1 connection stays open after a successful reply, including CORS `OPTIONS` preflight replies and streams that end normally, so pooled clients skip a new TCP handshake. The server sends `Connection: close` and closes the connection when the client asks for it, for HTTP/1.0 requests, for error replies (status 400 and above), after the last request allowed by `--max-requests-per-connection`, and after a stream that was cancelled or failed after it started. An idle connection keeps its `--socket` slot until its header deadline expires.
+- See [Connection Timeouts and Lifecycle](https://fastflowlm.com/docs/instructions/server/#connection-timeouts-and-lifecycle) for server-side details.
 
 ---
 

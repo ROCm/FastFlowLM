@@ -13,8 +13,17 @@
 class Qwen2 : public AutoModel {
 private:
     std::string current_model = "Qwen2";
+    /// \brief Whether the request's tools are rendered into the prompt
+    /// \note Only for a package whose catalog entry says its template renders them
+    ///       (`tools`); every other Qwen2 package keeps a prompt without them and,
+    ///       through tools_enabled(), gets no tool grammar and refuses a forced call.
+    bool enable_tool = false;
 
     void setup_tokenizer(std::string model_path);
+
+protected:
+    /// \brief Take from the catalog entry whether this package is shown the request's tools
+    void configure_tools(const json& model_info);
 
 public:
     Qwen2(flm_rt::device* npu_device_inst);
@@ -26,6 +35,8 @@ public:
     std::string generate_with_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& input, int length_limit, std::ostream& os = std::cout) override;
     std::string apply_chat_template(nlohmann::ordered_json& messages, nlohmann::ordered_json tools = nlohmann::ordered_json::object(), bool continue_final_message = false) override;
     bool supports_continue_final_message() const override { return true; }
+    /// \brief A package offers tool calls only when its prompt shows the model the tools
+    bool tools_enabled() const override { return enable_tool; }
     bool check_using_checkpint() {
 		return false;
 	}
