@@ -674,8 +674,8 @@
                     "dev04": {
                         "name": "MiniCPM-V-4.7-1B-dev04",
                         "model_info_key": "minicpm-v-4.7:1b-dev04",
-                        "url": "https://huggingface.co/FastFlowLM/MiniCPM-V-4.7-1B-NPU2/resolve/aie_next",
-                        "file_url": "https://huggingface.co/api/models/FastFlowLM/MiniCPM-V-4.7-1B-NPU2/tree/aie_next",
+                        "url": "https://huggingface.co/FastFlowLM/MiniCPM-V-4.7-1B/resolve/main/bf16",
+                        "file_url": "https://huggingface.co/api/models/FastFlowLM/MiniCPM-V-4.7-1B/tree/main/bf16",
                         "ms_url": null,
                         "size": 3131055436,
                         "details": {
@@ -725,15 +725,15 @@
                     "dev04": {
                         "name": "MiniCPM-V-4.7-1B-Q8-dev04",
                         "model_info_key": "minicpm-v-4.7-q8:1b-dev04",
-                        "url": "https://huggingface.co/FastFlowLM/MiniCPM-V-4.7-1B-Q8-NPU2/resolve/aie_next",
-                        "file_url": "https://huggingface.co/api/models/FastFlowLM/MiniCPM-V-4.7-1B-Q8-NPU2/tree/aie_next",
+                        "url": "https://huggingface.co/FastFlowLM/MiniCPM-V-4.7-1B/resolve/main/q8_0",
+                        "file_url": "https://huggingface.co/api/models/FastFlowLM/MiniCPM-V-4.7-1B/tree/main/q8_0",
                         "ms_url": null,
                         "size": 2426924236
                     }
                 },
                 "name": "MiniCPM-V-4.7-1B-Q8-dev04",
-                "url": "https://huggingface.co/FastFlowLM/MiniCPM-V-4.7-1B-Q8-NPU2/resolve/aie_next",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/MiniCPM-V-4.7-1B-Q8-NPU2/tree/aie_next",
+                "url": "https://huggingface.co/FastFlowLM/MiniCPM-V-4.7-1B/resolve/main/q8_0",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/MiniCPM-V-4.7-1B/tree/main/q8_0",
                 "ms_url": null,
                 "size": 2426924236,
                 "flm_min_version": "1.0.13",
