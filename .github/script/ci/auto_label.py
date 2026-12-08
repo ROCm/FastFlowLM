@@ -38,7 +38,7 @@ import argparse
 import http.client
 import json
 import os
-import subprocess
+import re
 import sys
 import time
 import urllib.error
@@ -47,13 +47,17 @@ import urllib.request
 
 # Backend: "anthropic" (Claude, ANTHROPIC_API_KEY) or "openai", any OpenAI-compatible
 # server such as `flm serve` on a self-hosted runner (AUTO_LABEL_BASE_URL, for
-# example http://127.0.0.1:52625/v1, and AUTO_LABEL_MODEL, for example qwen3.5:9b).
+# example http://127.0.0.1:52625/v1, and AUTO_LABEL_MODEL, for example qwen4:35b-a3b).
 BACKEND = os.environ.get("AUTO_LABEL_BACKEND") or "anthropic"
 BASE_URL = (os.environ.get("AUTO_LABEL_BASE_URL") or "http://127.0.0.1:52625/v1").rstrip("/")
-MODEL = os.environ.get("AUTO_LABEL_MODEL") or ("claude-haiku-5-5" if BACKEND == "anthropic" else "qwen3.5:9b")
+MODEL = os.environ.get("AUTO_LABEL_MODEL") or ("claude-haiku-5-5" if BACKEND == "anthropic" else "qwen4:35b-a3b")
+GITHUB_API = os.environ.get("GITHUB_API_URL") or "https://api.github.com"
 ANTHROPIC_ENDPOINT = "https://api.anthropic.com/v1/messages"
 ANTHROPIC_VERSION = "2023-06-01"
 BODY_LIMIT = 8000
+CODE_LINES = 20
+THINK = (os.environ.get("AUTO_LABEL_THINK") or "").lower() in ("1", "true", "yes")
+VOTES = max(1, int(os.environ.get("AUTO_LABEL_VOTES") or 1))
 FILES_LIMIT = 100
 
 # group -> (instruction for the model, {label: (colour, description, hint for the model)})
@@ -171,6 +175,32 @@ def system_prompt() -> str:
     lines.extend(f"  - {name}: {hint}" for name, (_, _, hint) in EXTRAS.items())
     lines += [
         "",
+        "How to decide:",
+        "1. First write summary: one sentence on what the item is fundamentally about (the defect, the request,"
+        " or what the change does). Decide every label from that summary, not from details in the logs.",
+        "2. type: a pull request that fixes something is bug, one that adds something is enhancement, one that"
+        " only changes docs is documentation, one that only changes CI or does chores is none.",
+        "3. area: the component where the defect or change lives. For a pull request, the changed paths decide.",
+        "4. os, runtime, modality, model: these narrow the item down. Pick one only when the item could not"
+        " happen, or would not matter, without it. Bug reports list their environment (OS, XRT or HRX version,"
+        " driver, model used to reproduce): that alone is never a reason to pick os, runtime or model.",
+        "5. extras: only when the item is mainly about speed (performance), memory use (memory) or a"
+        " vulnerability or hardening (security).",
+        "",
+        "Examples (summary, then labels):",
+        "- Issue \"flm serve returns 500 on the second request\", environment: Windows 11, XRT 2.19, qwen3:8b. =>"
+        " server crashes on a repeated request; type bug, area/server, os none, runtime none, model none.",
+        "- Issue \"Works on XRT, but HRX fails to load any model with ert state 8\" =>"
+        " model loading fails only on HRX; type bug, area/npu, runtime/hrx.",
+        "- Issue \"Please support Gemma 5 4B\" => asks for a new model; type model request, area/models,"
+        " model/gemma.",
+        "- Issue \"Is Linux support planned?\" => asks about plans; type question, os/linux.",
+        "- Issue \"Host RAM grows by 1 GB per request in flm serve\" => a leak in the server; type bug,"
+        " area/server, memory.",
+        "- Pull request changing only .github/workflows/*.yml => CI change; type none, area/ci.",
+        "- Pull request \"fix: whisper drops the last segment\" changing src/common/whisper/*.cpp => a fix in"
+        " the Whisper implementation; type bug, area/models, modality/asr.",
+        "",
         "Rules:",
         "- Label what the item is FUNDAMENTALLY about, not what it incidentally mentions.",
         "- Be conservative: when unsure, answer none. Under-labeling is much better than mislabeling.",
@@ -180,11 +210,27 @@ def system_prompt() -> str:
 
 
 def response_schema() -> dict:
-    props: dict = {
-        group: {"type": "string", "enum": [*labels, NONE]} for group, (_, labels) in LABELS.items()
-    }
+    # summary first: the model states what the item is about before it picks labels
+    props: dict = {"summary": {"type": "string"}}
+    props.update({group: {"type": "string", "enum": [*labels, NONE]} for group, (_, labels) in LABELS.items()})
     props["extras"] = {"type": "array", "items": {"type": "string", "enum": list(EXTRAS)}}
     return {"type": "object", "properties": props, "required": list(props), "additionalProperties": False}
+
+
+def clean_body(body: str) -> str:
+    """Drops what only distracts a small model: HTML comments, empty template answers,
+    and the middle of long code blocks and logs."""
+    body = re.sub(r"<!--.*?-->", "", body, flags=re.S)
+    body = re.sub(r"(?m)^\s*_No response_\s*$", "", body)
+
+    def squeeze(m: re.Match) -> str:
+        lines = m.group(0).split("\n")
+        if len(lines) <= CODE_LINES:
+            return m.group(0)
+        keep = CODE_LINES // 2
+        return "\n".join(lines[:keep] + [f"[... {len(lines) - keep - 5} lines ...]"] + lines[-5:])
+    body = re.sub(r"```.*?```", squeeze, body, flags=re.S)
+    return re.sub(r"\n{3,}", "\n\n", body).strip()
 
 
 def user_message(item: dict) -> str:
@@ -194,7 +240,7 @@ def user_message(item: dict) -> str:
         files = item["files"]
         more = f"\n(and {item['files_total'] - len(files)} more)" if item["files_total"] > len(files) else ""
         parts.append("Changed paths:\n" + ("\n".join(files) or "(none)") + more)
-    body = (item["body"] or "").strip() or "(empty)"
+    body = clean_body(item["body"] or "") or "(empty)"
     if len(body) > BODY_LIMIT:
         body = body[:BODY_LIMIT] + "\n[... truncated]"
     parts.append("Body:\n" + body)
@@ -227,16 +273,35 @@ def classify(item: dict, api_key: str) -> dict:
 
 
 def call_openai(item: dict, api_key: str) -> dict:
-    """An OpenAI-compatible server (flm serve): the schema becomes a decoding constraint."""
+    """An OpenAI-compatible server (flm serve): the schema becomes a decoding constraint.
+    With AUTO_LABEL_VOTES > 1 it samples that many answers and keeps the majority."""
+    if VOTES == 1:
+        return openai_once(item, api_key, 0)
+    return majority([openai_once(item, api_key, 0.7) for _ in range(VOTES)])
+
+
+def majority(answers: list[dict]) -> dict:
+    """Per group, the label most answers gave if that is more than half of them, else none."""
+    out: dict = {}
+    for group in LABELS:
+        picks = [a.get(group, NONE) for a in answers]
+        best = max(set(picks), key=picks.count)
+        out[group] = best if picks.count(best) * 2 > len(answers) else NONE
+    extras = [e for a in answers for e in set(a.get("extras") or [])]
+    out["extras"] = sorted(e for e in set(extras) if extras.count(e) * 2 > len(answers))
+    return out
+
+
+def openai_once(item: dict, api_key: str, temperature: float) -> dict:
     data = post_json(f"{BASE_URL}/chat/completions", {
         "model": MODEL,
         "messages": [{"role": "system", "content": system_prompt()},
                      {"role": "user", "content": user_message(item)}],
         "response_format": {"type": "json_schema",
                             "json_schema": {"name": "labels", "strict": True, "schema": response_schema()}},
-        "temperature": 0,
-        "max_tokens": 1024,
-        "think": False,  # flm serve: no reasoning channel for a short classification
+        "temperature": temperature,
+        "max_tokens": 4096 if THINK else 1024,
+        "think": THINK,  # flm serve: thinking off unless AUTO_LABEL_THINK
     }, {"authorization": f"Bearer {api_key}"} if api_key else {}, timeout=600)
     choice = data["choices"][0]
     if choice.get("finish_reason") == "length":
@@ -262,6 +327,44 @@ def call_claude(item: dict, api_key: str) -> dict:
     return json.loads(text)
 
 
+# A narrowing label needs its word somewhere in the item: a small model otherwise picks
+# runtime/xrt or os/windows from nothing, or from a generic description.
+EVIDENCE = {
+    "runtime/hrx": r"\bhrx\b",
+    "runtime/xrt": r"\bxrt\b",
+    "os/windows": r"windows|\bwin(10|11|32|64)?\b|\.exe\b|\.dll\b|\.ps1\b|\bmsi\b|powershell|\bwix\b|\binno\b"
+                  r"|onedrive|appdata|entry point",
+    "os/linux": r"linux|ubuntu|fedora|debian|\barch\b|\.deb\b|\brpm\b|\.sh\b|\bapt\b|\bppa\b|systemd|memlock",
+    "model/qwen": r"qwen",
+    "model/gemma": r"gemma",
+    "model/gpt-oss": r"gpt[- ]?oss",
+    "model/inkling": r"inkling",
+    "modality/asr": r"whisper|\basr\b|audio|transcri|speech",
+    "modality/embeddings": r"embed|rerank|vector",
+    "modality/vision": r"vision|\bvl\b|vlm|image|video|\w+vl\b|-v\b|docling|\bocr\b",
+    "modality/tts": r"\btts\b|text.to.speech|speech synth|voice",
+}
+DOC_PATH = re.compile(r"(\.md|\.txt|\.rst)$|(^|/)docs?/", re.I)
+
+
+def apply_guards(answer: dict, item: dict) -> dict:
+    """Drops a narrowing label whose word the item never uses, and lets a pull request's
+    paths decide the obvious cases (CI only, docs only)."""
+    text = " ".join([item["title"], item["body"] or "", *item.get("files", [])])
+    out = dict(answer)
+    for group in LABELS:
+        pick = out.get(group)
+        if pick in EVIDENCE and not re.search(EVIDENCE[pick], text, re.I):
+            out[group] = NONE
+    files = item.get("files") or []
+    if item["is_pr"] and files and item["files_total"] == len(files):
+        if all(f.startswith(".github/") for f in files):
+            out["area"] = "area/ci"
+        elif all(DOC_PATH.search(f) for f in files):
+            out["type"] = "documentation"
+    return out
+
+
 def decide(answer: dict, existing: list[str]) -> list[str]:
     """Labels to add: one per group the item has no label of yet, plus new extras.
     Anything outside LABELS is dropped, whatever the model said."""
@@ -283,22 +386,36 @@ def managed(existing: list[str]) -> bool:
     return any(name in names for name in existing)
 
 
-# --- GitHub (gh CLI; GH_TOKEN in CI) ---
+# --- GitHub (REST API; GH_TOKEN in CI) ---
 
 def gh_api(path: str, *, method: str = "GET", body: dict | None = None, paginate: bool = False):
-    cmd = ["gh", "api", "-X", method, path]
-    if paginate:
-        cmd += ["--paginate", "--slurp"]
-    if body is not None:
-        cmd += ["--input", "-"]
-    out = subprocess.run(cmd, input=json.dumps(body) if body is not None else None,
-                         capture_output=True, text=True, check=False)
-    if out.returncode != 0:
-        raise RuntimeError(f"gh api {method} {path}: {out.stderr.strip()}")
-    data = json.loads(out.stdout) if out.stdout.strip() else None
-    if paginate:
-        return [x for page in data for x in page]
-    return data
+    """The GitHub REST API with GH_TOKEN (urllib, so a self-hosted runner needs no gh CLI)."""
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if not token:
+        raise RuntimeError("GH_TOKEN is not set")
+    url = f"{GITHUB_API}/{path.lstrip('/')}"
+    pages = []
+    while url:
+        req = urllib.request.Request(url, method=method,
+                                     data=json.dumps(body).encode() if body is not None else None, headers={
+            "authorization": f"Bearer {token}",
+            "accept": "application/vnd.github+json",
+            "x-github-api-version": "2022-11-28",
+            "content-type": "application/json",
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                raw = resp.read()
+                link = resp.headers.get("link") or ""
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(f"GitHub API {method} {path}: HTTP {exc.code}: "
+                               f"{exc.read().decode(errors='replace')[:300]}")
+        data = json.loads(raw) if raw.strip() else None
+        if not paginate:
+            return data
+        pages.extend(data)
+        url = next((part.split(";")[0].strip(" <>") for part in link.split(",") if 'rel="next"' in part), None)
+    return pages
 
 
 def fetch_item(repo: str, number: int) -> dict:
@@ -337,7 +454,7 @@ def label_items(repo: str, numbers: list[int], dry_run: bool) -> int:
             if item["bot"]:
                 print(f"#{number}: opened by a bot, skipped")
                 continue
-            answer = classify(item, api_key)
+            answer = apply_guards(classify(item, api_key), item)
             # read the labels again: a person, or another run, may have labelled it meanwhile
             now = [lbl["name"] for lbl in gh_api(f"repos/{repo}/issues/{number}").get("labels", [])]
             add = decide(answer, now)

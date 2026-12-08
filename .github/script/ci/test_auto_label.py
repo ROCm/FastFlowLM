@@ -130,6 +130,53 @@ class OpenAiBackend(unittest.TestCase):
                 al.call_openai(item, "")
 
 
+class Quality(unittest.TestCase):
+    def item(self, title="t", body="", files=(), pr=False):
+        return {"number": 1, "title": title, "body": body, "is_pr": pr,
+                "files": list(files), "files_total": len(files)}
+
+    def test_clean_body(self):
+        log = "```\n" + "\n".join(f"line {i}" for i in range(100)) + "\n```"
+        out = al.clean_body("<!-- template hint -->\nreal text\n\n\n\n_No response_\n" + log)
+        self.assertNotIn("template hint", out)
+        self.assertNotIn("_No response_", out)
+        self.assertIn("real text", out)
+        self.assertIn("lines ...]", out)
+        self.assertIn("line 0", out)
+        self.assertIn("line 99", out)
+        self.assertNotIn("line 50", out)
+        self.assertNotIn("\n\n\n", out)
+
+    def test_guard_drops_label_without_its_word(self):
+        ans = answer(type="bug", os="os/windows", runtime="runtime/xrt", model="model/qwen")
+        out = al.apply_guards(ans, self.item("serve crashes", "on a qwen model"))
+        self.assertEqual((out["os"], out["runtime"], out["model"], out["type"]),
+                         (al.NONE, al.NONE, "model/qwen", "bug"))
+
+    def test_guard_keeps_label_with_its_word(self):
+        ans = answer(os="os/windows", runtime="runtime/hrx")
+        out = al.apply_guards(ans, self.item("HRX fails", "flm.exe on Windows 11"))
+        self.assertEqual((out["os"], out["runtime"]), ("os/windows", "runtime/hrx"))
+
+    def test_paths_decide_ci_and_docs_prs(self):
+        ci = al.apply_guards(answer(area="area/server"), self.item(files=[".github/workflows/a.yml"], pr=True))
+        self.assertEqual(ci["area"], "area/ci")
+        docs = al.apply_guards(answer(type="enhancement"), self.item(files=["README.md", "docs/x.txt"], pr=True))
+        self.assertEqual(docs["type"], "documentation")
+        mixed = al.apply_guards(answer(type="bug"), self.item(files=["README.md", "src/a.cpp"], pr=True))
+        self.assertEqual(mixed["type"], "bug")
+
+    def test_majority(self):
+        votes = [answer(type="bug", area="area/npu", extras=["memory"]),
+                 answer(type="bug", area="area/server", extras=["memory"]),
+                 answer(type="question", area="area/cli")]
+        out = al.majority(votes)
+        self.assertEqual((out["type"], out["area"], out["extras"]), ("bug", al.NONE, ["memory"]))
+
+    def test_summary_comes_first_in_schema(self):
+        self.assertEqual(next(iter(al.response_schema()["properties"])), "summary")
+
+
 class FakeGitHub:
     def __init__(self, issues, labels):
         self.issues = issues        # number -> issues API object

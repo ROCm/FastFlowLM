@@ -3,8 +3,8 @@
 
 name: Auto-label
 
-# Suggests labels for each new issue and pull request with Claude and adds
-# them: type, area/*, modality/*, os/*, runtime/*, model/* and the extras
+# Suggests labels for each new issue and pull request with a model that FLM
+# itself serves, and adds them: type, area/*, modality/*, os/*, runtime/*, model/* and the extras
 # performance, memory and security. Rules and the label table:
 # .github/script/ci/auto_label.py.
 #
@@ -14,24 +14,27 @@ name: Auto-label
 #   rules   add only, one label per group, and a group a person already
 #           labelled is left alone
 #
-# The labels are ADVISORY: Claude reads the title and body, which anyone can
-# write. Nothing may use them to gate CI, releases or security decisions.
+# The model: flm serve on the self-hosted runner labelled auto-label (that
+# label alone, so no NPU test lands there), listening on 127.0.0.1:52625
+# only. The job calls it on localhost; nothing is exposed to the network.
+#
+# The labels are ADVISORY: the model reads the title and body, which anyone
+# can write. Nothing may use them to gate CI, releases or security decisions.
 #
 # Trust: pull_request_target and issues run this file and the script from
-# the default branch. The pull request's code is never checked out or run;
-# its title, body and changed paths are read through the API as data, and
-# the model can only answer with names from the script's table. The key is
-# read only in the environment auto-label, whose deployment branches MUST be
-# main alone, so no other branch's workflow can read it. Setup (once, by an
-# admin):
-#   - the environment auto-label, deployment branches: main only, with the
-#     secret ANTHROPIC_API_KEY
+# the default branch. The pull request's code is never checked out or run on
+# the runner; its title, body and changed paths are read through the API as
+# data, and the model can only answer with names from the script's table.
+# Setup (once, by an admin):
+#   - the runner: a self-hosted runner with the label auto-label, running
+#     flm serve <model> on 127.0.0.1:52625 as a service
 #   - an Actions event policy that allows pull_request_target for this file
 #     alone (Settings > Actions > Policies): since 2026-12-02 GitHub blocks
 #     pull_request_target in public repositories unless a policy allows it,
 #     and without one pull requests are not labelled
 #   - the labels: run this workflow by hand, action sync-labels, dry run off
-#   - optional: the variable AUTO_LABEL_MODEL (default claude-haiku-5-5)
+#   - optional: the variable AUTO_LABEL_MODEL (default qwen4:35b-a3b), the
+#     model the runner's flm serve has
 
 on:  # zizmor: ignore[dangerous-triggers] no checkout of the pull request, its text is read as data
   issues:
@@ -69,9 +72,9 @@ jobs:
     if: >-
       github.repository == 'ROCm/FastFlowLM' &&
       (github.event_name == 'workflow_dispatch' || github.event.sender.type != 'Bot')
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    environment: auto-label
+    runs-on: [self-hosted, auto-label]
+    # a backfill runs one item at a time, about 6 s each
+    timeout-minutes: 180
     permissions:
       contents: read
       issues: write
@@ -88,8 +91,9 @@ jobs:
       - name: Label
         env:
           GH_TOKEN: ${{ github.token }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          AUTO_LABEL_MODEL: ${{ vars.AUTO_LABEL_MODEL }}
+          AUTO_LABEL_BACKEND: openai
+          AUTO_LABEL_BASE_URL: http://127.0.0.1:52625/v1
+          AUTO_LABEL_MODEL: ${{ vars.AUTO_LABEL_MODEL || 'qwen4:35b-a3b' }}
           REPO: ${{ github.repository }}
           EVENT: ${{ github.event_name }}
           NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
