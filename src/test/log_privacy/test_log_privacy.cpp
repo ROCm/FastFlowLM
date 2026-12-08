@@ -9,6 +9,8 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <string>
 
 namespace {
@@ -196,6 +198,47 @@ void TestTlsFailureMessage() {
     CHECK(has(download_utils::tls_failure_hint(), "root certificate"));
     CHECK(has(download_utils::tls_failure_hint(), "Hugging Face token"));
 }
+void TestCaBundleFallback() {
+#ifndef _WIN32
+    // #1288: a libcurl whose compiled-in bundle is missing here still verifies, against a bundle that exists
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "flm_ca_bundle_test";
+    fs::create_directories(dir);
+    const std::string bundle = (dir / "bundle.pem").string();
+    std::ofstream(bundle) << "x";
+    const std::string missing = (dir / "missing.pem").string();
+    set_env("SSL_CERT_FILE", nullptr);
+    set_env("CURL_CA_BUNDLE", nullptr);
+
+    // libcurl's own default exists: left alone, whatever the environment says
+    CHECK(download_utils::ca_bundle_override(bundle.c_str()).empty());
+    set_env("SSL_CERT_FILE", missing.c_str());
+    CHECK(download_utils::ca_bundle_override(bundle.c_str()).empty());
+
+    // default missing: the environment first, if it names a file
+    set_env("SSL_CERT_FILE", bundle.c_str());
+    CHECK(download_utils::ca_bundle_override(missing.c_str()) == bundle);
+    set_env("SSL_CERT_FILE", missing.c_str());
+    set_env("CURL_CA_BUNDLE", bundle.c_str());
+    CHECK(download_utils::ca_bundle_override(missing.c_str()) == bundle);
+
+    // then the first well-known bundle on this system (none on a bare container: keep the default)
+    set_env("SSL_CERT_FILE", nullptr);
+    set_env("CURL_CA_BUNDLE", nullptr);
+    std::string known;
+    for (const char* path : download_utils::kKnownCaBundles) {
+        if (fs::is_regular_file(path)) { known = path; break; }
+    }
+    CHECK(download_utils::ca_bundle_override(missing.c_str()) == known);
+    CHECK(download_utils::ca_bundle_override(nullptr) == known);
+    CHECK(download_utils::ca_bundle_override("/etc/pki/tls/certs/no-such-bundle.crt") == known);
+
+    // the override changes where certificates come from, never whether they are checked
+    CHECK(download_utils::tls_settings().verify_peer == 1);
+    CHECK(download_utils::tls_settings().verify_host == 2);
+    fs::remove_all(dir);
+#endif
+}
 }  // namespace
 
 int main() {
@@ -204,6 +247,7 @@ int main() {
     TestTlsDefaults();
     TestTlsDowngrade();
     TestTlsFailureMessage();
+    TestCaBundleFallback();
     if (failures) { std::printf("%d FAILED\n", failures); return 1; }
     std::printf("all passed\n");
     return 0;

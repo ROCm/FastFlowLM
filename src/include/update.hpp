@@ -23,6 +23,9 @@
 #include <cstdlib>
 
 #include "utils/utils.hpp"
+#ifndef _WIN32
+#include "../pull/download_tls.hpp"
+#endif
 
 
 static std::string strip_v_prefix(std::string s) {
@@ -255,6 +258,10 @@ static std::optional<std::string> http_get_latest_tag_from_github(bool& timed_ou
         curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 800L);
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 800L);
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+        // the same CA bundle fallback as model downloads (#1288)
+        static const std::string ca_bundle =
+            download_utils::curl_ca_bundle(curl_version_info(CURLVERSION_NOW), CURLVERSION_SEVENTH);
+        if (!ca_bundle.empty()) curl_easy_setopt(curl, CURLOPT_CAINFO, ca_bundle.c_str());
         CURLcode res = curl_easy_perform(curl);
         if (res == CURLE_OPERATION_TIMEDOUT) {
             timed_out = true;
