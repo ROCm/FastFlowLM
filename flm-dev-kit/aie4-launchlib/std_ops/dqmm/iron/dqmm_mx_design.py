@@ -48,20 +48,24 @@ K_CHUNKS_MAX = (1 << RTP_KC_BITS) - 1
 FIRST_ROW = 2
 STACK_BYTES = 2560
 CT_S2MM_X, CT_S2MM_W = 0, 1
-MT_S2MM_X, MT_S2MM_W, MT_S2MM_Y0 = 0, 7, 2
+MT_S2MM_X, MT_S2MM_W0, MT_S2MM_W1, MT_S2MM_Y0 = 0, 1, 7, 2
 MT_MM2S_X, MT_MM2S_W, MT_MM2S_Y = 0, (1, 2, 3, 5), 9
+MT_SKEW_BYTES = 48 * 4  # +3 512-bit banks skew between MemTile buffers
 LOCK_X_PROD, LOCK_X_CONS, LOCK_Q_PROD, LOCK_Q_CONS, LOCK_GO = range(5)
 
-# Explicit 128-B aligned Core L1 addresses (128 KiB total; 0..4096 holds stack + GLU_TBL/pp/rtp):
-W_ADDR = 4096
-SCALE_ADDR = 22528
-PICK_ADDR = 25600
-QW0_ADDR = 27648
-X0_ADDR = 37120
-QW1_ADDR = 54016
-X1_ADDR = 63488
-STAGE_ADDR = 81920
-ACC_ADDR = 98304
+# Explicit 128-B aligned Core L1 addresses across all four 32 KiB AIE4 programmer banks (Spec §4.4.1):
+#   Bank 0 (0x00000..0x07FFF): stack/globals, X0, QW0
+#   Bank 1 (0x08000..0x0FFFF): W, STAGE[lo] (idle during mx_cvt & mx_leaf)
+#   Bank 2 (0x10000..0x17FFF): STAGE[hi], X1, SCALE, PICK
+#   Bank 3 (0x18000..0x1FFFF): ACC
+X0_ADDR = 4096       # 16896 B -> 20992 (Bank 0)
+QW0_ADDR = 20992     #  9472 B -> 30464 (Bank 0)
+W_ADDR = 32768       # 18432 B -> 51200 (Bank 1)
+STAGE_ADDR = 51200   # 24576 B -> 75776 (Bank 1+2, idle during compute)
+X1_ADDR = 75776      # 16896 B -> 92672 (Bank 2)
+SCALE_ADDR = 92672   #  3072 B -> 95744 (Bank 2)
+PICK_ADDR = 95744    #  2048 B -> 97792 (Bank 2)
+ACC_ADDR = 98304     # 32768 B -> 131072 (Bank 3)
 
 
 def make_numbers(config):
@@ -91,7 +95,7 @@ def make_numbers(config):
     n.add("X_K_CHUNKS", n.X_K // n.K_CHUNK, "K chunks of X_K.")
     n.add("CHUNK_X_WORDS", 2 * n.PAIR_WORDS, "int32 of one row of MX33 x in a 256-k chunk (8 blocks = 66 words).")
     n.add("X_SLOT_WORDS", n.M * n.CHUNK_X_WORDS, "int32 of a core x slot: [kp 2][row M][33 words] (4224 words = 16896 B).")
-    n.add("STAGE_WORDS", 4096, "int32 of the core bf16 staging buffer (16384 B).")
+    n.add("STAGE_WORDS", 6144, "int32 of the core bf16 staging buffer (24576 B: 3 x 128 x 32 bf16).")
     n.add("Y_MX_ROW_WORDS", n.PAIR_WORDS, "int32 per row of one MX33 core output unit (128 out cols = 33 words).")
     n.add("Y_BF16_ROW_WORDS", n.N_TILE // 2, "int32 per row of one bf16 core output unit (64 out cols = 32 words).")
     n.add("Y_MAX_ROW_WORDS", max(n.Y_MX_ROW_WORDS, n.Y_BF16_ROW_WORDS), "Max int32 per row of a core output unit (33 words).")
@@ -110,16 +114,18 @@ def make_numbers(config):
     n.add("MT_YFREE_NAME", "dqmx_mt_yfree", "The mem tile lock `y free` of column c, core r (_c_r).")
     n.add("MT_YREADY_NAME", "dqmx_mt_yready", "The mem tile lock `y ready` of column c, core r (_c_r).")
     n.add("MT_S2MM_X", MT_S2MM_X, "Mem tile S2MM channel of x.")
-    n.add("MT_S2MM_W", MT_S2MM_W, "Mem tile S2MM channel of W.")
+    n.add("MT_S2MM_W0", MT_S2MM_W0, "Mem tile S2MM channel of W for cores 0, 1.")
+    n.add("MT_S2MM_W1", MT_S2MM_W1, "Mem tile S2MM channel of W for cores 2, 3.")
     n.add("MT_S2MM_Y0", MT_S2MM_Y0, "Mem tile S2MM channel of y of core 0 (core r: + r).")
     n.add("MT_MM2S_X", MT_MM2S_X, "Mem tile MM2S channel of x.")
     n.add("MT_MM2S_Y", MT_MM2S_Y, "Mem tile MM2S channel of y.")
     n.add("X_REPLAYS", 8, "Max mem tile replays of one x fill (1..8).")
     n.add("COLS", 3, "Columns of the design.")
     n.add("ROWS", 4, "Cores in a column.")
-    n.add("SLOTS", 2, "Items in flight in a column (3 shim BDs each: x, W, y).")
-    n.add("SHIM_X", 0, "Shim MM2S channel of x (AXI-MM interface 0).")
-    n.add("SHIM_W", 2, "Shim MM2S channel of W (AXI-MM interface 1, BDs 16..31).")
+    n.add("SLOTS", 2, "Items in flight in a column (2 BDs/intf each: x+W0 on intf 0, W1+y on intf 1).")
+    n.add("SHIM_X", 0, "Shim MM2S channel of x (AXI-MM interface 0, BDs 0..15).")
+    n.add("SHIM_W0", 1, "Shim MM2S channel of W cores 0..1 (AXI-MM interface 0, BDs 0..15).")
+    n.add("SHIM_W1", 2, "Shim MM2S channel of W cores 2..3 (AXI-MM interface 1, BDs 16..31).")
     n.add("SHIM_Y", 1, "Shim S2MM channel of y (AXI-MM interface 1, BDs 16..31).")
     # make trace (host/trace_dqmm_mxint8.cpp): one jobs call (dqmm_mxint8::jobs) of TRACE_JOBS jobs of 64 rows
     n.add("TRACE_K", int(os.environ.get("TRACE_K", 2048)), "K of the traced jobs call (env TRACE_K; default: gate|up).")
@@ -128,9 +134,21 @@ def make_numbers(config):
     n.add("TRACE_JOBS", int(os.environ.get("TRACE_JOBS", 6)), "Jobs of 64 rows of the traced call (env TRACE_JOBS).")
     n.add("K_CHUNKS_MAX", K_CHUNKS_MAX, "The most K chunks of a call (the RTP word).")
     x_row = n.X_K_CHUNKS * n.CHUNK_X_WORDS
-    need = 2 * n.X_ROWS * x_row * 4 + 2 * n.ROWS * n.CHUNK_BYTES + 2 * n.ROWS * n.M * n.Y_MAX_ROW_WORDS * 4
+    x_blk_b = n.X_ROWS * x_row * 4
+    x_stride_b = (x_blk_b + MT_SKEW_BYTES + 63) // 64 * 64
+    w_at_b = 2 * x_stride_b
+    w_stride_b = (n.CHUNK_BYTES + MT_SKEW_BYTES + 63) // 64 * 64
+    y_at_b = w_at_b + 2 * n.ROWS * w_stride_b
+    y_slot_w = n.M * n.ROWS * n.Y_MAX_ROW_WORDS
+    y_stride_b = (y_slot_w * 4 + MT_SKEW_BYTES + 63) // 64 * 64
+    need = y_at_b + 2 * y_stride_b
     if need > MT_BYTES:
         sys.exit(f"{config}: the mem tile cannot hold X_ROWS {n.X_ROWS} x X_K {n.X_K} of x ({need} B of {MT_BYTES}). Lower X_K or X_ROWS.")
+    n.add("X_MT_STRIDE_B", x_stride_b, "Byte stride between x_l2[0] and x_l2[1] in MemTile.")
+    n.add("W_MT_AT_B", w_at_b, "Byte offset of w_l2[0][0] in MemTile.")
+    n.add("W_MT_STRIDE_B", w_stride_b, "Byte stride between w_l2 slots in MemTile.")
+    n.add("Y_MT_WORDS", y_at_b // 4, "Word offset of coalesced y_l2[0] in MemTile.")
+    n.add("Y_MT_SLOT_STRIDE", y_stride_b // 4, "Word stride between coalesced y_l2[0] and y_l2[1] in MemTile.")
     return n
 
 
@@ -156,8 +174,7 @@ def design(n, trace_size=0):
         w = buffer(ct, w_ty, name=f"dqmx_w_{tag}", address=W_ADDR)
         scale = buffer(ct, scale_ty, name=f"dqmx_scale_{tag}", address=SCALE_ADDR)
         pick = buffer(ct, pick_ty, name=f"dqmx_pick_{tag}", address=PICK_ADDR)
-        qw = [buffer(ct, qw_ty, name=f"dqmx_qw0_{tag}", address=QW0_ADDR),
-              buffer(ct, qw_ty, name=f"dqmx_qw1_{tag}", address=QW1_ADDR)]
+        qw = [buffer(ct, qw_ty, name=f"dqmx_qw0_{tag}", address=QW0_ADDR)]
         x = [buffer(ct, x_ty, name=f"dqmx_x0_{tag}", address=X0_ADDR),
              buffer(ct, x_ty, name=f"dqmx_x1_{tag}", address=X1_ADDR)]
         stage = buffer(ct, stage_ty, name=f"dqmx_stage_{tag}", address=STAGE_ADDR)
@@ -167,7 +184,7 @@ def design(n, trace_size=0):
         go = lock(ct, lock_id=LOCK_GO, init=0, sym_name=f"{n.GO_LOCK_NAME}_{tag}")
         x_prod = lock(ct, lock_id=LOCK_X_PROD, init=2)
         x_cons = lock(ct, lock_id=LOCK_X_CONS, init=0)
-        q_prod = lock(ct, lock_id=LOCK_Q_PROD, init=2)
+        q_prod = lock(ct, lock_id=LOCK_Q_PROD, init=1)
         q_cons = lock(ct, lock_id=LOCK_Q_CONS, init=0)
 
         @core(ct, stack_size=STACK_BYTES)
@@ -176,7 +193,7 @@ def design(n, trace_size=0):
             make_pick(pick)
             for _ in range_(sys.maxsize):
                 ids = [LOCK_X_PROD, LOCK_X_CONS, LOCK_Q_PROD, LOCK_Q_CONS, LOCK_GO]
-                panel(rtp, x[0], x[1], qw[0], qw[1], stage, w, acc, scale, pick, pp,
+                panel(rtp, x[0], x[1], qw[0], qw[0], stage, w, acc, scale, pick, pp,
                       *[constant(CORE_LOCK_BASE + i) for i in ids])
 
         # x arrives as [row 64][kp 2][33 words] (or [chunk 2][row 32][kp 2][33 words]); L1 holds [kp 2][row 64][33 words]
@@ -193,22 +210,22 @@ def design(n, trace_size=0):
 
     tr_xr = n.TRACE_K // n.K_CHUNK * n.CHUNK_X_WORDS if trace_size else x_row
     mt_mm2s_y = 4 if trace_size else MT_MM2S_Y
-    mt_s2mm_w = 1 if trace_size else MT_S2MM_W
-    shim_w = 1 if trace_size else n.SHIM_W
     shim_y = 0 if trace_size else n.SHIM_Y
 
     def mem_tile(mt, c):
         rows = range(n.ROWS)
-        x_l2 = [buffer(mt, x_l2_ty, name=f"dqmx_mt_x{i}_{c}") for i in range(2)]
-        w_l2 = [[buffer(mt, qw_ty, name=f"dqmx_mt_w{r}_{i}_{c}") for i in range(2)] for r in rows]
-        yw = n.M * n.Y_MAX_ROW_WORDS
-        y_l2 = [buffer(mt, vector(2 * yw, np.int32), name=f"dqmx_mt_y{r}_{c}") for r in rows]
+        x_l2 = [buffer(mt, x_l2_ty, name=f"dqmx_mt_x{i}_{c}", address=i * n.X_MT_STRIDE_B) for i in range(2)]
+        w_l2 = [[buffer(mt, qw_ty, name=f"dqmx_mt_w{r}_{i}_{c}",
+                        address=n.W_MT_AT_B + (2 * r + i) * n.W_MT_STRIDE_B) for i in range(2)] for r in rows]
+        y_slot_w = n.M * n.ROWS * n.Y_MAX_ROW_WORDS
+        y_l2 = [buffer(mt, vector(y_slot_w, np.int32), name=f"dqmx_mt_y{i}_{c}",
+                       address=n.Y_MT_WORDS * 4 + i * n.Y_MT_SLOT_STRIDE * 4) for i in range(2)]
         x_free = lock(mt, init=2 * R, sym_name=f"{n.MT_XFREE_NAME}_{c}")
         x_ready = lock(mt, init=0, sym_name=f"{n.MT_XREADY_NAME}_{c}")
         w_free = [lock(mt, init=2) for _ in rows]
         w_ready = [lock(mt, init=0) for _ in rows]
-        y_free = [lock(mt, init=2, sym_name=f"{n.MT_YFREE_NAME}_{c}_{r}") for r in rows]
-        y_ready = [lock(mt, init=0, sym_name=f"{n.MT_YREADY_NAME}_{c}_{r}") for r in rows]
+        y_free = [lock(mt, init=n.ROWS, sym_name=f"{n.MT_YFREE_NAME}_{c}_{i}") for i in range(2)]
+        y_ready = [lock(mt, init=0, sym_name=f"{n.MT_YREADY_NAME}_{c}_{i}") for i in range(2)]
         mt_, xr = (1, tr_xr) if trace_size else (MT, x_row)
         kc_send = (n.TRACE_K // n.K_CHUNK) if trace_size else n.X_K_CHUNKS
         send = dict(length=mt_ * n.M * xr, sizes=(kc_send, mt_, n.M, n.CHUNK_X_WORDS),
@@ -217,19 +234,20 @@ def design(n, trace_size=0):
         chains = [
             Chain(DMAChannelDir.S2MM, MT_S2MM_X,
                   [Bd(x_l2[i], x_free, x_ready, release_count=R, acquire_count=R, **fill) for i in range(2)]),
-            Chain(DMAChannelDir.S2MM, mt_s2mm_w, [Bd(w_l2[r][i], w_free[r], w_ready[r]) for i in range(2) for r in rows]),
+            Chain(DMAChannelDir.S2MM, MT_S2MM_W0, [Bd(w_l2[r][i], w_free[r], w_ready[r]) for i in range(2) for r in (0, 1)]),
+            Chain(DMAChannelDir.S2MM, MT_S2MM_W1, [Bd(w_l2[r][i], w_free[r], w_ready[r]) for i in range(2) for r in (2, 3)]),
         ]
+        y_w = n.Y_MAX_ROW_WORDS
         chains += [Chain(DMAChannelDir.S2MM, MT_S2MM_Y0 + r,
-                         [Bd(y_l2[r], y_free[r], y_ready[r], offset=i * yw, length=yw) for i in range(2)])
+                         [Bd(y_l2[i], y_free[i], y_ready[i], offset=r * y_w, length=n.M * y_w,
+                             sizes=(1, 1, n.M, y_w), strides=(1, 1, n.ROWS * y_w, 1)) for i in range(2)])
                    for r in rows]
         chains.append(Chain(DMAChannelDir.MM2S, MT_MM2S_X, [Bd(x_l2[j // R], x_ready, x_free, **send) for j in range(2 * R)]))
         chains += [Chain(DMAChannelDir.MM2S, MT_MM2S_W[r], [Bd(w_l2[r][i], w_ready[r], w_free[r]) for i in range(2)])
                    for r in rows]
-        y_bds = []
-        for j in ([0, 2, 4, 6, 1, 3, 5, 7] if trace_size else range(2 * n.ROWS)):
-            r, t = divmod(j, 2)
-            y_bds.append(Bd(y_l2[r], y_ready[r], y_free[r], offset=t * yw, length=yw))
-        chains.append(Chain(DMAChannelDir.MM2S, mt_mm2s_y, y_bds))
+        chains.append(Chain(DMAChannelDir.MM2S, mt_mm2s_y,
+                            [Bd(y_l2[i], y_ready[i], y_free[i], acquire_count=n.ROWS, release_count=n.ROWS,
+                                length=y_slot_w) for i in range(2)]))
 
         @memtile_dma(mt)
         def _(block):
@@ -265,7 +283,8 @@ def design(n, trace_size=0):
                 dma_flow(mems[c], MT_MM2S_X, cores[c][r], CT_S2MM_X)
         for c in range(n.COLS):
             dma_flow(shims[c], n.SHIM_X, mems[c], MT_S2MM_X)
-            dma_flow(shims[c], shim_w, mems[c], mt_s2mm_w)
+            dma_flow(shims[c], n.SHIM_W0, mems[c], MT_S2MM_W0)
+            dma_flow(shims[c], n.SHIM_W1, mems[c], MT_S2MM_W1)
             for r in range(n.ROWS):
                 dma_flow(mems[c], MT_MM2S_W[r], cores[c][r], CT_S2MM_W)
                 flow(cores[c][r], WireBundle.Core, 0, mems[c], WireBundle.DMA, MT_S2MM_Y0 + r)

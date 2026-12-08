@@ -329,15 +329,25 @@ int main(int argc, char **argv) {
         std::partial_sort(idx, idx + TOPK, idx + EXPERTS, [&](int a, int b) { return l[a] > l[b]; });
         for (int k = 0; k < TOPK; ++k) by_expert[idx[k]].push_back({t, k});
       }
-      std::vector<std::pair<int, int>> jobs[2]; // per setup (0: 32 rows, 1: 64 rows): (expert, first pair)
+      constexpr int kJobRows[3] = {32, 64, 128};
+      std::vector<std::pair<int, int>> jobs[3]; // per setup (0: 32, 1: 64, 2: 128 rows): (expert, first pair)
       for (int e = 0; e < EXPERTS; ++e)
-        for (int i = 0; i < (int)by_expert[e].size(); i += 64) jobs[(int)by_expert[e].size() - i <= 32 ? 0 : 1].push_back({e, i});
-      const size_t rows = jobs[1].size() * 64 + jobs[0].size() * 32, first_row[2] = {jobs[1].size() * 64, 0};
-      rd.n64 = (int)jobs[1].size(), rd.n_jobs = (int)(jobs[0].size() + jobs[1].size());
+        for (int i = 0; i < (int)by_expert[e].size(); ) {
+          const int left = (int)by_expert[e].size() - i;
+          const int st = left > 64 ? 2 : left > 32 ? 1 : 0;
+          jobs[st].push_back({e, i});
+          i += kJobRows[st];
+        }
+      size_t first_row[3] = {}, rows = 0;
+      for (int st = 2; st >= 0; --st) {
+        first_row[st] = rows;
+        rows += jobs[st].size() * kJobRows[st];
+      }
+      rd.n64 = (int)(jobs[2].size() + jobs[1].size()), rd.n_jobs = (int)(jobs[0].size() + jobs[1].size() + jobs[2].size());
       rd.pairs.assign(rows, {-1, -1});
       rd.pair_expert.assign(rows, -1);
-      for (int st = 0; st < 2; ++st) {
-        const int l = st ? 64 : 32;
+      for (int st = 0; st < 3; ++st) {
+        const int l = kJobRows[st];
         for (size_t j = 0; j < jobs[st].size(); ++j) {
           const auto [e, i0] = jobs[st][j];
           for (int i = i0; i < std::min(i0 + l, (int)by_expert[e].size()); ++i) {
@@ -389,9 +399,9 @@ int main(int argc, char **argv) {
       }
       // calls of up to jobs_per_call jobs: gate|up (64-row jobs, then 32-row), then down
       for (int stage = 0; stage < 2; ++stage)
-        for (int st = 1; st >= 0; --st)
+        for (int st = 2; st >= 0; --st)
           for (int j0 = 0; j0 < (int)jobs[st].size(); j0 += jobs_per_call) {
-            const int n = std::min(jobs_per_call, (int)jobs[st].size() - j0), l = st ? 64 : 32;
+            const int n = std::min(jobs_per_call, (int)jobs[st].size() - j0), l = kJobRows[st];
             const std::string key = std::format("moe_{}{}_{}", stage ? "dn" : "gu", l, n);
             if (!job_apps.count(key)) {
               auto meta = std::make_unique<dqmm_mxint8::jobs_metadata>(stage ? MOE_I : D, !stage, l, n, stage ? D : 2 * MOE_I, jx,

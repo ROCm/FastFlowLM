@@ -15,9 +15,9 @@ trace_program = "dqmm"
 trace_host = "trace_dqmm"
 trace_toml = "trace.toml"
 [designs.bf16.asms]
-dqmm = ["kernel/asm/dq_words.s", "kernel/asm/mm_steps.s"]
-dqmm_k = ["kernel/asm/dq_words.s", "kernel/asm/mm_steps.s"]
-dqmm_s = ["kernel/asm/dq_words.s", "kernel/asm/mm_steps.s"]
+dqmm = ["kernel/asm/dq_scales.s", "kernel/asm/dq_words.s", "kernel/asm/mm_steps.s"]
+dqmm_k = ["kernel/asm/dq_scales.s", "kernel/asm/dq_words.s", "kernel/asm/mm_steps.s"]
+dqmm_s = ["kernel/asm/dq_scales.s", "kernel/asm/dq_words.s", "kernel/asm/mm_steps.s"]
 [designs.bf16.io]
 in = { x = "bf16", w = "q4k" }
 out = { y = "bf16" }

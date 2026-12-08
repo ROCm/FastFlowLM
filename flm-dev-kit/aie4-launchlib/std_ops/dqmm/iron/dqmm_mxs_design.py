@@ -77,15 +77,21 @@ RTP_KC_SHIFT = 9     # 5 bits: kc_sub (2..16)
 RTP_KSUBS_SHIFT = 14 # 4 bits: k_subs (1..4)
 RTP_YBF_SHIFT = 18   # 1 bit
 
-# Explicit 128-B aligned Core L1 byte addresses (128 KiB total; 0..4096 holds stack + GLU_TBL/pp/rtp):
-O_ADDR = 4096        # 18432 B: Phase-1 converted W chunk + Phase-2 18 KiB scratch
-SCALE_ADDR = 22528   # 3072 B
-PICK_ADDR = 25600    # 2048 B
-Q0_ADDR = 27648      # 9472 B
-X0_ADDR = 37120      # 16896 B (MX33 64 rows x 256 k)
-Q1_ADDR = 54016      # 9472 B
-X1_ADDR = 63488      # 16896 B (MX33 64 rows x 256 k)
-ACC_ADDR = 81920     # 49152 B (48 KiB: acc + y/h multi-panel staging)
+# Explicit 128-B aligned 4-bank 32 KiB Core L1 layout (AIE4 Spec §4.4.1):
+#   Bank 0 (0x00000..0x07FFF): stack+globals (0..4096), X0 (4096..20992), Q0 (20992..30464), PICK (30464..32512)
+#   Bank 1 (0x08000..0x0FFFF): X1 (32768..49664), Q1 (49664..59136), SCALE (59136..62208), O[0..2K] (63488..65536)
+#   Bank 2 (0x10000..0x17FFF): O[2K..18K] (65536..81920), ACC[lo] (81920..98304)
+#   Bank 3 (0x18000..0x1FFFF): ACC[hi] (98304..131072)
+# Phase-2 mx_leafs: X0 (Bank 0), X1 (Bank 1), ACC (Bank 2/3) -> ZERO bank conflicts!
+# Phase-1 convert_chunk: Q0 (Bank 0), Q1/SCALE (Bank 1), O (89% Bank 2) -> near-zero bank conflicts!
+X0_ADDR = 4096       # 16896 B (Bank 0: 4096..20992)
+Q0_ADDR = 20992      # 9472 B  (Bank 0: 20992..30464)
+PICK_ADDR = 30464    # 2048 B  (Bank 0: 30464..32512)
+X1_ADDR = 32768      # 16896 B (Bank 1: 32768..49664)
+Q1_ADDR = 49664      # 9472 B  (Bank 1: 49664..59136)
+SCALE_ADDR = 59136   # 3072 B  (Bank 1: 59136..62208)
+O_ADDR = 63488       # 18432 B (Bank 1/2: 63488..81920; 89% in Bank 2)
+ACC_ADDR = 81920     # 49152 B (Bank 2/3: 81920..131072)
 
 # Static MT_MM2S_Q 16-BD owner table: BDs 0..11 = 3x[0,1,2,3], BDs 12..13 = [1,3] odd tail, BDs 14..15 = [0,2] 4th round
 Q_BD_OWNERS = (0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 1, 3, 0, 2)

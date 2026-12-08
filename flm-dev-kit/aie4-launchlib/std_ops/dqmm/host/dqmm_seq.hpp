@@ -86,7 +86,6 @@ inline Shape img_shape(int k, int m_tiles, bool glu) {
   if (m_tiles > kImgTiles)
     throw std::invalid_argument(std::format("dqmm: {} M tiles are {} rows of x: X_ROWS {} of the config is less", m_tiles,
                                             m_tiles * M, (int)dqmm::X_ROWS));
-  if (glu && m_tiles == 4) throw std::invalid_argument("dqmm: GLU on the image: 1 or 2 M tiles (the stream image takes L > 64)");
   Shape s{k, glu, false, m_tiles, dqmm::PROGRAM};
   s.rt_k = true;
   return s;
@@ -110,9 +109,19 @@ inline void check(const Shape &s, int L, int N) {
                                             kRoundCols * s.replays()));
 }
 
+/// Choose R (rounds per x fill) in 1..X_REPLAYS for dynamic image calls.
+inline int pick_replays(const Shape &s, int blocks, int rounds) {
+  if (!is_img(s)) return s.replays();
+  const int max_r = std::min(rounds, (int)X_REPLAYS);
+  if (rounds <= 1 || max_r <= 1) return 1;
+  if (max_r >= 4 && rounds % 4 == 0 && blocks * (rounds / 4) >= COLS) return 4;
+  if (max_r >= 2 && (rounds % 2 == 0 || rounds >= 4)) return 2;
+  return 1;
+}
+
 /// The items of every L block of [L_pad x N] (or of every job), in hand-out order.
-inline std::vector<Item> items(const Shape &s, int rows, int N, Bind w, bool job_args) {
-  const int rounds = N / kRoundCols, R = s.replays(), lb_rows = s.l_block();
+inline std::vector<Item> items(const Shape &s, int rows, int N, Bind w, bool job_args, int R) {
+  const int rounds = N / kRoundCols, lb_rows = s.l_block();
   const int blocks = (rows + lb_rows - 1) / lb_rows;
   std::vector<Item> v;
   for (int lb = 0; lb < blocks; ++lb) {
@@ -141,10 +150,11 @@ constexpr uint32_t mt_mm2s_ctrl(int ch) { return ch < 5 ? 0x9E60u + 8u * ch : 0x
 /// Word 1 of a BD: the lock acquire "greater or equal n" (7 bits of -n) and the length in words (23 bits).
 constexpr uint32_t bd_w1(uint32_t acquire, uint32_t words) { return ((uint32_t)(-(int)acquire) & 0x7fu) << 25 | words; }
 
-inline void dyn_k_collect(npu_utils::npu_sequence &seq, int c, const Shape &s, std::vector<npu_utils::uc_write32> &set,
-                          std::vector<npu_utils::uc_write32> &bds, std::vector<npu_utils::uc_write32> &starts) {
+inline void dyn_k_collect(npu_utils::npu_sequence &seq, int c, const Shape &s, uint32_t R,
+                          std::vector<npu_utils::uc_write32> &set, std::vector<npu_utils::uc_write32> &bds,
+                          std::vector<npu_utils::uc_write32> &starts) {
   namespace P2 = dqmm; // the image's numbers
-  const uint32_t R = (uint32_t)s.replays(), x_row = (uint32_t)s.k / 2, lb_rows = (uint32_t)s.l_block();
+  const uint32_t x_row = (uint32_t)s.k / 2, lb_rows = (uint32_t)s.l_block();
   std::vector<uint32_t> ctrl = {mt_s2mm_ctrl(P2::MT_S2MM_X), mt_mm2s_ctrl(P2::MT_MM2S_X)};
   if (is_img(s)) ctrl.push_back(mt_mm2s_ctrl(P2::MT_MM2S_Y)); // the y chain restarts at BD 0 with its new order
   auto bw = [&](uint32_t off, uint32_t v) { bds.push_back({seq.tile_addr(c, kMemRow, off), v}); };
@@ -154,15 +164,18 @@ inline void dyn_k_collect(npu_utils::npu_sequence &seq, int c, const Shape &s, s
     starts.push_back({seq.tile_addr(c, kMemRow, r + 4), 0}); // start at BD 0
   }
   for (int i = 0; i < 2; ++i) bw(mt_s2mm_bd(P2::MT_S2MM_X, i) + 4, bd_w1(R, lb_rows * x_row));
-  for (uint32_t j = 0; j < 2 * R; ++j) {
-    const uint32_t at = mt_mm2s_bd(P2::MT_MM2S_X, (int)j);
-    bw(at + 4, bd_w1(1, lb_rows * x_row));
-    bw(at + 12, x_row);              // D1 step: a row
-    bw(at + 16, (uint32_t)M * x_row); // D2 step: an M tile
+  for (int half = 0; half < 2; ++half) {
+    for (uint32_t i = 0; i < R; ++i) {
+      const uint32_t j = (uint32_t)half * P2::X_REPLAYS + i;
+      const uint32_t next = i + 1 < R ? j + 1 : (half ? 0u : (uint32_t)P2::X_REPLAYS);
+      const uint32_t at = mt_mm2s_bd(P2::MT_MM2S_X, (int)j);
+      bw(at + 4, bd_w1(1, lb_rows * x_row));
+      bw(at + 12, x_row);               // D1 step: a row
+      bw(at + 16, (uint32_t)M * x_row); // D2 step: an M tile
+      if (is_img(s)) bw(at + 40, next << 27 | 1u << 26 | (uint32_t)s.m_tiles << 14);
+    }
   }
   if (is_img(s)) {
-    for (uint32_t j = 0; j < 2 * R; ++j)
-      bw(mt_mm2s_bd(P2::MT_MM2S_X, (int)j) + 40, ((j + 1) % (2 * R)) << 27 | 1u << 26 | (uint32_t)s.m_tiles << 14);
     constexpr uint32_t kEnds[8] = {0, 1, 4, 5, 8, 9, 12, 13};
     constexpr uint32_t kNext[3][8] = {{4, 5, 8, 9, 12, 13, 1, 0},
                                       {1, 4, 5, 8, 9, 12, 13, 0},
@@ -174,21 +187,13 @@ inline void dyn_k_collect(npu_utils::npu_sequence &seq, int c, const Shape &s, s
 }
 
 /// The writes of column c for a call with K: 4 channel resets, 2 lock values, 2 + 3 X_REPLAYS * 2 BD words, 2 task starts.
-inline void dyn_k_writes(npu_utils::npu_sequence &seq, int c, const Shape &s) {
-  std::vector<npu_utils::uc_write32> set, bds, starts;
-  dyn_k_collect(seq, c, s, set, bds, starts);
-  seq.npu_write32_chain(set);
-  seq.npu_write32_chain(bds);
-  seq.set_lock_value(std::format("{}_{}", dqmm::MT_XFREE_NAME, c), 2 * (uint32_t)s.replays());
-  seq.set_lock_value(std::format("{}_{}", dqmm::MT_XREADY_NAME, c), 0);
-  seq.npu_write32_chain(starts);
-}
+
 
 /// The transfers and waits of `work`. `one_panel`: every core of every
 /// round takes the weights' first panel (bf16w's alpha | beta).
 inline void send_items(npu_utils::npu_sequence &seq, const Shape &s, const std::vector<Item> &work, int N, Bind x, Bind y,
-                       bool one_panel) {
-  const uint32_t cw = s.chunk_words(), kc = s.k_chunks(), R = s.replays();
+                       bool one_panel, int R_int) {
+  const uint32_t cw = s.chunk_words(), kc = s.k_chunks(), R = (uint32_t)R_int;
   const uint32_t lb_rows = s.l_block(), x_block = lb_rows * s.k / 2, y_row = (uint32_t)(N / N_TILE * s.n_out() / 2);
   const uint32_t round_w = ROWS * kc * cw, half_out = (uint32_t)s.n_out() / 2;
   std::vector<int> issued(COLS, 0);
@@ -200,7 +205,7 @@ inline void send_items(npu_utils::npu_sequence &seq, const Shape &s, const std::
     for (size_t i = 0; i < work.size(); ++i) panels[i % COLS] += R;
     std::vector<npu_utils::uc_write32> set, bds, starts;
     for (int c = 0; c < COLS; ++c) {
-      if (panels[c]) dyn_k_collect(seq, c, s, set, bds, starts);
+      if (panels[c]) dyn_k_collect(seq, c, s, R, set, bds, starts);
       for (int r = 0; r < ROWS; ++r)
         bds.push_back({seq.buffer_addr(std::format("{}_{}_{}", dqmm::RTP_BUF_NAME, c, r), 0),
                        kc | (uint32_t)s.m_tiles << 5 | (uint32_t)s.glu << 8 | panels[c] << 9});
@@ -209,6 +214,8 @@ inline void send_items(npu_utils::npu_sequence &seq, const Shape &s, const std::
     seq.npu_write32_chain(bds);
     for (int c = 0; c < COLS; ++c)
       if (panels[c]) {
+        for (int i = 0; i < 2; ++i)
+          seq.npu_maskwrite32(c, kMemRow, mt_s2mm_bd(dqmm::MT_S2MM_X, i) + 8, R << 11, 0x3F800u);
         seq.set_lock_value(std::format("{}_{}", dqmm::MT_XFREE_NAME, c), 2 * R);
         seq.set_lock_value(std::format("{}_{}", dqmm::MT_XREADY_NAME, c), 0);
       }
@@ -264,7 +271,9 @@ inline void sequence(npu_utils::npu_sequence &seq, const Shape &s, int L, int N,
     throw std::invalid_argument("dqmm::sequence: 64 or 128-row L blocks only");
   if (s.bf16w)
     throw std::invalid_argument("dqmm::sequence: bf16w is shared_panel");
-  send_items(seq, s, items(s, padded_rows(L), N, w, false), N, x, y, false);
+  const int rows = padded_rows(L), blocks = (rows + s.l_block() - 1) / s.l_block();
+  const int R = pick_replays(s, blocks, N / kRoundCols);
+  send_items(seq, s, items(s, rows, N, w, false, R), N, x, y, false, R);
 }
 
 /// The MoE's grouped work: job j is rows [l j, l j + l) of x and y (l = s.l_block(), 64 or 32) against
@@ -274,9 +283,10 @@ inline void sequence(npu_utils::npu_sequence &seq, const Shape &s, int L, int N,
 inline void jobs(npu_utils::npu_sequence &seq, const Shape &s, int n_jobs, int N, Bind x, Bind w, Bind y) {
   check(s, s.l_block(), N);
   if (n_jobs <= 0) throw std::invalid_argument(std::format("dqmm::jobs: n_jobs {}: at least one job", n_jobs));
-  if (s.l_block() > 64)
-    throw std::invalid_argument("dqmm::jobs: jobs of 64 or 32 rows");
-  send_items(seq, s, items(s, n_jobs * s.l_block(), N, w, true), N, x, y, false);
+  if (s.l_block() > 128)
+    throw std::invalid_argument("dqmm::jobs: jobs of 128, 64 or 32 rows");
+  const int R = pick_replays(s, n_jobs, N / kRoundCols);
+  send_items(seq, s, items(s, n_jobs * s.l_block(), N, w, true, R), N, x, y, false, R);
 }
 
 /// sequence as an app's op (program dqmm/app_name(s)).
@@ -296,12 +306,12 @@ struct metadata : npu_utils::npu_metadata {
 
 /// The shape of an expert job: K, GLU and the rows of a job (64: 2 M tiles, 32: 1 M tile). Any K that the image holds.
 inline Shape job_shape(int k, bool glu, int job_rows) {
-  if (job_rows != 64 && job_rows != 32)
-    throw std::invalid_argument(std::format("dqmm: jobs of 64 or 32 rows, not {}", job_rows));
+  if (job_rows != 128 && job_rows != 64 && job_rows != 32)
+    throw std::invalid_argument(std::format("dqmm: jobs of 128, 64 or 32 rows, not {}", job_rows));
   if (job_rows > dqmm::X_ROWS)
     throw std::invalid_argument(std::format("dqmm: jobs of {} rows need X_ROWS of the config to be at least {}, not {}", job_rows, job_rows,
                                             (int)dqmm::X_ROWS));
-  return img_shape(k, job_rows == 64 ? img_tiles(2) : 1, glu);
+  return img_shape(k, job_rows / M, glu);
 }
 
 /// jobs as an app's op (program dqmm/app_name(s)): a dynamic app of the batched MoE.

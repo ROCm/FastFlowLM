@@ -52,3 +52,4 @@
 #include "launch/cert/ops.hpp"
 #include "launch/cert/program.hpp"
 #include "launch/cert/writer.hpp"
+#include "launch/cert/concat.hpp"

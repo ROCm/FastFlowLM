@@ -130,10 +130,18 @@ inline KernelStats count_ops(const std::string &name, const cert::ProgramSet &s)
 
 } // namespace detail
 
-/// Build the ELF of a list, with the runtime sequences of `seqs`. Throws
-/// std::invalid_argument for a wrong list and std::runtime_error for a wrong
-/// package or sequence. The error names the entry or the file.
-inline Result build(const ConfigList &list, const SequenceMap &seqs) {
+/// Intermediate result of `build_programs()`, before `fill_idle` and ELF emission.
+/// Passes (such as `launch::fuse` in fuse.hpp) can transform this before `finish()`.
+struct BuiltPrograms {
+  std::vector<cert::NamedProgram> instances;
+  std::vector<std::set<unsigned>> args; ///< runtime kernel arguments of each instance
+  std::vector<char> packets;            ///< packet buffer (packets transport; empty for ucdma)
+  std::optional<unsigned> packet_arg;   ///< reserved kernel argument for packets (packets transport)
+  double build_ms = 0;
+};
+
+/// Stage 1: load packages and build each kernel's CERT ProgramSet.
+inline BuiltPrograms build_programs(const ConfigList &list, const SequenceMap &seqs) {
   using namespace detail;
   const auto t0 = std::chrono::steady_clock::now();
   validate(list);
@@ -157,33 +165,56 @@ inline Result build(const ConfigList &list, const SequenceMap &seqs) {
   const std::unique_ptr<TransportStrategy> transport = make_transport(list.transport, list.packet_arg);
   const KernelPipeline pipeline(apps, *transport, seqs);
 
-  Result res;
-  std::vector<cert::NamedProgram> instances;
+  BuiltPrograms out;
   const std::optional<unsigned> reserved = transport->reserved_arg();
+  out.instances.reserve(list.configs.size());
+  out.args.reserve(list.configs.size());
   for (const Config &c : list.configs) {
     KernelBuild b = pipeline.build_kernel(c);
     if (reserved && b.args.count(*reserved))
       throw std::invalid_argument("configuration '" + c.name + "': its runtime sequence uses kernel argument " +
                                   std::to_string(*reserved) + ", the packet buffer (packet_arg)");
-    if (!b.args.empty())
-      res.arg_count = std::max(res.arg_count, *b.args.rbegin() + 1); // largest + 1: gaps are arguments too
-    instances.push_back({c.name, std::move(b.program)});
-    res.kernel_names.push_back("main:" + c.name);
+    out.instances.push_back({c.name, std::move(b.program)});
+    out.args.push_back(std::move(b.args));
   }
-  // Before the stats: they count the uCs that fill_idle adds.
-  if (list.fill_idle_ucs)
-    cert::fill_idle(instances);
-  for (const cert::NamedProgram &np : instances)
-    res.stats.push_back(count_ops(np.name, np.prog));
-  if (reserved)
-    res.arg_count = std::max(res.arg_count, *reserved + 1);
   if (auto pb = transport->packet_buffer()) {
-    res.packets = std::move(*pb);
-    res.packet_arg = reserved;
+    out.packets = std::move(*pb);
+    out.packet_arg = reserved;
   }
-  res.elf = cert::write_elf(instances, res.arg_count);
-  res.build_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  out.build_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  return out;
+}
+
+/// Stage 2: run `fill_idle`, compute stats, and write the ELF.
+inline Result finish(BuiltPrograms built, bool fill_idle_ucs = true) {
+  using namespace detail;
+  const auto t0 = std::chrono::steady_clock::now();
+  Result res;
+  for (const cert::NamedProgram &np : built.instances)
+    res.kernel_names.push_back("main:" + np.name);
+  for (const std::set<unsigned> &a : built.args)
+    if (!a.empty())
+      res.arg_count = std::max(res.arg_count, *a.rbegin() + 1); // largest + 1: gaps are arguments too
+  // Before the stats: they count the uCs that fill_idle adds.
+  if (fill_idle_ucs)
+    cert::fill_idle(built.instances);
+  for (const cert::NamedProgram &np : built.instances)
+    res.stats.push_back(count_ops(np.name, np.prog));
+  if (built.packet_arg)
+    res.arg_count = std::max(res.arg_count, *built.packet_arg + 1);
+  res.packets = std::move(built.packets);
+  res.packet_arg = built.packet_arg;
+  res.elf = cert::write_elf(built.instances, res.arg_count);
+  res.build_ms = built.build_ms +
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   return res;
+}
+
+/// Build the ELF of a list, with the runtime sequences of `seqs`. Throws
+/// std::invalid_argument for a wrong list and std::runtime_error for a wrong
+/// package or sequence. The error names the entry or the file.
+inline Result build(const ConfigList &list, const SequenceMap &seqs) {
+  return finish(build_programs(list, seqs), list.fill_idle_ucs);
 }
 
 } // namespace launch

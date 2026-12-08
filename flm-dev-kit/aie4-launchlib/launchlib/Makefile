@@ -23,7 +23,7 @@ CXX  ?= g++
 xrt  := $(XILINX_XRT)
 CXXFLAGS := -std=c++20 -O1 -g -Wall -Wextra -I$(here)/include
 hdrs := $(shell find $(here)/include/launch -name '*.hpp') $(here)/tests/check.hpp
-tests := cert elf img rt tile packets config
+tests := cert elf img rt tile packets config concat
 # The reference of elf.hpp: the aiebu library of XRT. Run only when it is there.
 ref := $(if $(and $(xrt),$(wildcard $(xrt)/lib/libaiebu.a)),elf_ref)
 
@@ -54,6 +54,7 @@ test: $(tests:%=$(b)/test_%) $(ref:%=$(b)/test_%)
 	$(b)/test_packets
 	CXX=$(CXX) python3 $(here)/tests/test_no_compile.py
 	$(b)/test_config
+	$(b)/test_concat
 
 clean:
 	rm -rf $(b)

@@ -37,18 +37,16 @@ constexpr int HALF_X_BYTES = HALF_ROWS * PAIR_WORDS * 4; // 4224 B: kp=0 offset 
 //   m_tiles == 0: 32-row MoE job -> writes store_mode (1: fp32[32][64], 2: bf16[32][64]) at dst.
 //   m_tiles == 1: 64-row M-tile  -> writes store_mode (1: fp32[64][64], 2: bf16[64][64]) at dst.
 //   m_tiles == 2: 128-row block  -> accumulates in acc[2][4096]; on last chunk writes store_mode into acc[mt].
-__attribute__((noinline, minsize)) void run_one_panel(int8_t *const x[2], uint8 *const qw[2], void *dst,
+__attribute__((noinline, minsize)) void run_one_panel(int8_t *const x[2], uint8 *q, void *dst,
                                                       uint8 *restrict W, float *restrict acc, uint8 *restrict scale,
                                                       const bf16 *restrict pick, int32_t *restrict pp,
                                                       const Locks &lk, int k_chunks, int m_tiles, int store_mode) {
-  int pq = pp[PP_IDX_Q], px = pp[PP_IDX_X];
+  int px = pp[PP_IDX_X];
   const bool half = (m_tiles == 0);
   const int tiles = half ? 1 : m_tiles;
 #pragma clang loop unroll(disable)
   for (int kc = 0; kc < k_chunks; ++kc) {
     const bool first = (kc == 0), last = (kc == k_chunks - 1);
-    uint8 *q = qw[pq];
-    pq ^= 1;
     acquire_greater_equal(q, lk.q_cons, 1);
     convert_chunk(W, q, scale, pick);
     release(q, lk.q_prod, 1);
@@ -72,7 +70,6 @@ __attribute__((noinline, minsize)) void run_one_panel(int8_t *const x[2], uint8 
       }
     }
   }
-  pp[PP_IDX_Q] = pq;
   pp[PP_IDX_X] = px;
 }
 
@@ -109,8 +106,8 @@ extern "C" __attribute__((minsize)) void dqmm_mx_panel(int32_t *rtp, int8_t *x0,
   const int glu = (word >> RTP_GLU_SHIFT) & 1, ybf = (word >> RTP_YBF_SHIFT) & 1;
   const int is_last = (--left == 0);
   aie::set_rounding(aie::rounding_mode::conv_even);
+  (void)q1;
   int8_t *const x[2] = {x0, x1};
-  uint8 *const qw[2] = {q0, q1};
   const Locks lk{(unsigned)x_prod, (unsigned)x_cons, (unsigned)q_prod, (unsigned)q_cons};
   const bool half = (m_tiles == 0);
   const int tiles = half ? 1 : m_tiles;
@@ -120,12 +117,12 @@ extern "C" __attribute__((minsize)) void dqmm_mx_panel(int32_t *rtp, int8_t *x0,
   trace_sync0();
   if (ybf) {
     if (!glu) {
-      run_one_panel(x, qw, dst1, W, acc, scale, pick, pp, lk, k_chunks, m_tiles, 2);
+      run_one_panel(x, q0, dst1, W, acc, scale, pick, pp, lk, k_chunks, m_tiles, 2);
 #pragma clang loop unroll(disable)
       for (int mt = 0; mt < tiles; ++mt)
         put_n64_ms((const float *)dst1 + mt * M * N_TILE, rows * 2, mt == last_mt);
     } else {
-      run_one_panel(x, qw, acc, W, acc, scale, pick, pp, lk, k_chunks, m_tiles, 1);
+      run_one_panel(x, q0, acc, W, acc, scale, pick, pp, lk, k_chunks, m_tiles, 1);
 #pragma clang loop unroll(disable)
       for (int mt = 0; mt < tiles; ++mt) {
         mx_glu_bf16(acc + mt * M * N_TILE, GLU_TBL.v, stage, rows);
@@ -133,24 +130,25 @@ extern "C" __attribute__((minsize)) void dqmm_mx_panel(int32_t *rtp, int8_t *x0,
       }
     }
   } else if (!glu) {
-    run_one_panel(x, qw, dst1, W, acc, scale, pick, pp, lk, k_chunks, m_tiles, 2);
+    run_one_panel(x, q0, dst1, W, acc, scale, pick, pp, lk, k_chunks, m_tiles, 2);
     if (tiles == 2) {
 #pragma clang loop unroll(disable)
       for (int mt = 0; mt < 2; ++mt)
         copy_n64(acc + mt * M * N_TILE, stage + mt * M * N_TILE, M * 2);
     }
-    run_one_panel(x, qw, acc, W, acc, scale, pick, pp, lk, k_chunks, m_tiles, 1);
+    run_one_panel(x, q0, acc, W, acc, scale, pick, pp, lk, k_chunks, m_tiles, 1);
 #pragma clang loop unroll(disable)
     for (int mt = 0; mt < tiles; ++mt)
       mx_pair_bf16_fp32_ms(stage + mt * M * N_TILE, acc + mt * M * N_TILE, rows, mt == last_mt);
   } else {
-    const int h_elems = rows * (N_TILE / 2);
+    const int total_rows = tiles * rows;
+    const int h_elems = total_rows * (N_TILE / 2);
 #pragma clang loop unroll(disable)
     for (int sp = 0; sp < 4; ++sp) {
-      run_one_panel(x, qw, acc, W, acc, scale, pick, pp, lk, k_chunks, m_tiles, 1);
-      mx_glu_bf16(acc, GLU_TBL.v, stage + sp * h_elems, rows);
+      run_one_panel(x, q0, acc, W, acc, scale, pick, pp, lk, k_chunks, m_tiles, 1);
+      mx_glu_bf16(acc, GLU_TBL.v, sp < 3 ? stage + sp * h_elems : (bf16 *)W, total_rows);
     }
-    mx_quad_bf16_ms(stage, stage + 3 * h_elems, h_elems * 2, rows, is_last);
+    mx_quad_bf16_ms(stage, (const bf16 *)W, h_elems * 2, total_rows, is_last);
   }
   trace_sync1();
 }

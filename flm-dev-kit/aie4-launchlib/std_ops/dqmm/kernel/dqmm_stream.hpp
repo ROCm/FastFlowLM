@@ -80,13 +80,12 @@ __attribute__((noinline)) void glu_rows(const bf16 *restrict gu, bf16 *restrict 
       gf[i] = ga.to_vector<float>();
       u[i] = row.extract<GLU_HALF>(1);
     }
-    // e = 2^(-|g| log2 e) = 2^min(-g log2 e, g log2 e) (bit-exact; aie::abs of an fp32 vector is a loop over the lanes)
 #pragma unroll
     for (int i = 0; i < GLU_ROWS; i++)
       e[i] = aie::exp2<float>(aie::min(aie::mul(gf[i], k_neg).to_vector<float>(), aie::mul(gf[i], k_pos).to_vector<float>()));
 #pragma unroll
     for (int i = 0; i < GLU_ROWS; i++) {
-      d[i] = aie::add(e[i], 1.0f); // [1, 2]
+      d[i] = aie::add(e[i], 1.0f);
       aie::accum<accfloat, GLU_HALF> ra(c0);
       rv[i] = aie::msc(ra, d[i], RCP_C1).to_vector<float>();
     }
@@ -108,7 +107,6 @@ __attribute__((noinline)) void glu_rows(const bf16 *restrict gu, bf16 *restrict 
     }
   }
 }
-
 } // namespace dqmm_kernel
 
 // Peano moves a bare event0() past a call. A call to a noinline function keeps the order.

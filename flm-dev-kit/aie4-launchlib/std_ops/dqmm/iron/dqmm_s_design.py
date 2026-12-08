@@ -87,7 +87,7 @@ from dqmm_design import add_chunk_numbers, read_config
 PROGRAM = "dqmm_s"
 
 FIRST_ROW = 2  # array row of the first core
-STACK_BYTES = 4096
+STACK_BYTES = 3072
 MT_BYTES = 3 * 1024 * 1024  # data memory of a mem tile
 CORE_BDS = 16  # BDs of a core DMA channel
 
@@ -229,13 +229,18 @@ def design(n):
     def core_tile(ct, c, r, dq_init, dq_panel):
         """Core r of column c: L1 buffers, locks, the core body and its DMA. Q4_K and x come on stream port 1, the panel W on port 0."""
         tag = f"{c}_{r}"
-        q = buffer(ct, q_ty, name=f"dqs_q_{tag}")
-        w = [buffer(ct, w_ty, name=f"dqs_w{i}_{tag}") for i in range(2)]
-        y = [buffer(ct, y_ty, name=f"dqs_y{i}_{tag}") for i in range(2)]
-        gu = buffer(ct, gu_ty, name=f"dqs_gu_{tag}")  # the tile of the leaf (GLU); only the kernel uses it
-        scale = buffer(ct, scale_ty, name=f"dqs_scale_{tag}")
-        pick = buffer(ct, pick_ty, name=f"dqs_pick_{tag}")
-        rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, r))
+        # Explicit 4-bank 32 KiB Core L1 layout (AIE4 Arch Spec §4.4.1):
+        # Bank 0: stack/GLU_TBL (0..4096), q (4096..13568), y0 (13568..21760), y1 (21760..29952), pick (29952..32000)
+        # Bank 1: w0 (32768..65536)
+        # Bank 2: w1 (65536..98304)
+        # Bank 3: scale (98304..101376), gu (101376..109568), rtp (109568..109576)
+        q = buffer(ct, q_ty, name=f"dqs_q_{tag}", address=4096)
+        w = [buffer(ct, w_ty, name=f"dqs_w{i}_{tag}", address=32768 + i * 32768) for i in range(2)]
+        y = [buffer(ct, y_ty, name=f"dqs_y{i}_{tag}", address=13568 + i * 8192) for i in range(2)]
+        gu = buffer(ct, gu_ty, name=f"dqs_gu_{tag}", address=101376)  # the tile of the leaf (GLU); only the kernel uses it
+        scale = buffer(ct, scale_ty, name=f"dqs_scale_{tag}", address=98304)
+        pick = buffer(ct, pick_ty, name=f"dqs_pick_{tag}", address=29952)
+        rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, r), address=109568)
         w_prod = lock(ct, lock_id=LOCK_W_PROD, init=2)
         w_cons = lock(ct, lock_id=LOCK_W_CONS, init=0)
         y_prod = lock(ct, lock_id=LOCK_Y_PROD, init=2)
