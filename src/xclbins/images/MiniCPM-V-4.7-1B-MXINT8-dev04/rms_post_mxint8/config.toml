@@ -1,0 +1,10 @@
+D = 1024
+EPS = 1e-6
+
+[instance]
+pkg = "rms_post_mxint8"
+design = "mxint8"
+namespace = "rms_post_mxint8"
+
+[io]
+r = "mx33"
