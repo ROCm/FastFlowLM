@@ -81,6 +81,15 @@ void TestNoInsecureCurlOptions() {
     // every transfer in download_model.cpp sets its TLS options through apply_tls
     const std::string dl = read(kSrc / "pull" / "download_model.cpp");
     CHECK(count(dl, "curl_easy_init()") == count(dl, "apply_tls(curl, tls_settings());"));
+    // apply_tls also points libcurl at a CA bundle that exists when its compiled-in one does not (#1288),
+    // and so does the update check, which opens its own handle
+    const std::string call = "curl_ca_bundle(curl_version_info(CURLVERSION_NOW), CURLVERSION_SEVENTH)";
+    CHECK(count(dl, call) == 1);
+    CHECK(count(dl, "CURLOPT_CAINFO, ca_bundle.c_str()") == 1);
+    const std::string update = read(kSrc / "include" / "update.hpp");
+    CHECK(count(update, "curl_easy_init()") == 1);
+    CHECK(count(update, call) == 1);
+    CHECK(count(update, "CURLOPT_CAINFO, ca_bundle.c_str()") == 1);
 }
 }  // namespace
 
