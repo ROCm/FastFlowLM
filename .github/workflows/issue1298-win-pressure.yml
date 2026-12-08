@@ -1,0 +1,119 @@
+name: FLM#1298 Windows HRX pressure (temporary)
+
+# Branch-only, not for main: .github/script/issue1298_pressure.py (chat + Whisper + embeddings in one
+# server, chat rotating over four engines) on a Windows NPU runner, first against the Windows HRX package
+# that PR #1301's Build and Test built, then against main's (control, informational).
+# Push to pressure/issue1298-win to run it.
+
+on:
+  push:
+    branches: [pressure/issue1298-win]
+
+concurrency:
+  group: issue1298-win-pressure
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  pressure:
+    name: FLM#1298 pressure (Windows HRX)
+    if: github.ref == 'refs/heads/pressure/issue1298-win'
+    runs-on: [self-hosted, windows, x64, npu, sweep]
+    timeout-minutes: 120
+    env:
+      FIX_RUN: "48141977096"
+      FIX_PKG: HRX-fastflowlm-windows-65814f79df03b911b9a6f24cdb9596d13394ade4
+      MAIN_RUN: "48126926212"
+      MAIN_PKG: HRX-fastflowlm-windows-c273fb4ba7a2f2d43a21c58a00c9aa1a9528a6c8
+      PYTHONUTF8: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions
+            .github/script
+      - name: Download PR package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ env.FIX_PKG }}
+          run-id: ${{ env.FIX_RUN }}
+          github-token: ${{ github.token }}
+          path: pkg-fix
+      - name: Download main package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ env.MAIN_PKG }}
+          run-id: ${{ env.MAIN_RUN }}
+          github-token: ${{ github.token }}
+          path: pkg-main
+      - name: Prepare PR package
+        id: fix
+        uses: ./.github/actions/install-package
+        with:
+          kind: portable
+          path: pkg-fix
+      - name: Prepare main package
+        id: main
+        uses: ./.github/actions/install-package
+        with:
+          kind: portable
+          path: pkg-main
+      - name: Machine
+        shell: powershell
+        run: |
+          Write-Host "runner $env:RUNNER_NAME"
+          Get-CimInstance Win32_Processor | Select-Object -First 1 Name | Format-List
+          Get-Process -Name flm -ErrorAction SilentlyContinue | Format-Table Id, Path
+      - name: Pull models
+        shell: powershell
+        env:
+          FLM_BIN: ${{ steps.fix.outputs.flm-bin }}
+        run: |
+          if (-not $env:FLM_MODEL_PATH) {
+            $env:FLM_MODEL_PATH = Join-Path $env:USERPROFILE ".flm"
+            New-Item -ItemType Directory -Force $env:FLM_MODEL_PATH | Out-Null
+          }
+          foreach ($m in "qwen3:0.6b", "llama3.2:1b", "gemma4-it:e2b", "qwen3.5:0.8b", "whisper-v3:turbo", "embed-gemma:300m") {
+            & $env:FLM_BIN pull $m
+            if ($LASTEXITCODE -ne 0) { throw "flm pull $m failed ($LASTEXITCODE)" }
+          }
+      - name: Pressure, PR package
+        shell: powershell
+        working-directory: .github/script
+        env:
+          FLM_BIN: ${{ steps.fix.outputs.flm-bin }}
+        run: |
+          if (-not $env:FLM_MODEL_PATH) { $env:FLM_MODEL_PATH = Join-Path $env:USERPROFILE ".flm" }
+          python issue1298_pressure.py --flm-bin $env:FLM_BIN --out "$env:GITHUB_WORKSPACE\out-fix" --seconds 900 --threads 3
+          if ($LASTEXITCODE -ne 0) { throw "pressure failed ($LASTEXITCODE)" }
+      - name: Pressure, main package (control, informational)
+        continue-on-error: true
+        shell: powershell
+        working-directory: .github/script
+        env:
+          FLM_BIN: ${{ steps.main.outputs.flm-bin }}
+        run: |
+          if (-not $env:FLM_MODEL_PATH) { $env:FLM_MODEL_PATH = Join-Path $env:USERPROFILE ".flm" }
+          python issue1298_pressure.py --flm-bin $env:FLM_BIN --out "$env:GITHUB_WORKSPACE\out-main" --seconds 300 --threads 3
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: issue1298-win-pressure-logs
+          path: |
+            out-fix
+            out-main
+          if-no-files-found: ignore
+      - name: Clear stale flm
+        if: always()
+        shell: powershell
+        run: |
+          $work = Split-Path (Split-Path $env:GITHUB_WORKSPACE)
+          Get-Process -Name flm -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -and $_.Path.StartsWith($work, [StringComparison]::OrdinalIgnoreCase) } |
+            Stop-Process -Force -ErrorAction SilentlyContinue
