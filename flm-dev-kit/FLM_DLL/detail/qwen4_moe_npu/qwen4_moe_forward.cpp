@@ -377,6 +377,18 @@ struct model::state {
     // layer PLE_LAYER: its conv's input of position p at p % PLE_HIST
     std::vector<float> ple_hist;               // [PLE_HIST][HCD]
 
+    // a speculative pass (model::spec_begin): the recurrent state above stays as the pass found it; the pass records
+    // its rows here, and the delta states it ends with (spec_commit keeps all T tokens: swapped in)
+    struct spec_pass {
+        bool armed = false, on = false;
+        int P0 = 0, T = 0;
+        std::vector<float> qkv[NL];            // [T][GCONV_CH]: the raw q, k, v (the conv ring's rows)
+        std::vector<float> c[NL];              // [T][GCONV_CH]: the conv'd q, k, v (the delta rule's input)
+        std::vector<float> al[NL], be[NL];     // [T][GV_H]
+        std::vector<float> ssm[NL];            // the delta states after all T tokens
+        std::vector<float> ple_nrm;            // [T][HCD]: the PLE history's rows
+    } spec;
+
     // a pass's work buffers, not sequence state: grown to the largest pass and kept (a fresh 64 MB vector per block
     // costs its page faults every time), never cleared; every user writes what it reads
     enum { SC_RES, SC_X, SC_OUT, SC_XN, SC_GATE, SC_Y, SC_A, SC_B, SC_C, SC_D, SC_O, SC_N };
@@ -392,6 +404,7 @@ struct model::state {
     void clear() {
         tokens.clear();
         next_pos = 0;
+        spec.armed = spec.on = false;
         for (int il = 0; il < NL; il++) {
             std::fill(conv[il].begin(), conv[il].end(), 0.0f);
             std::fill(ssm[il].begin(), ssm[il].end(), 0.0f);
@@ -504,6 +517,7 @@ int model::load(const snapshot& in) {
     for (int il = 0; il < NL && fits; il++)
         fits = s.conv[il].size() == in.conv[il].size() && s.ssm[il].size() == in.ssm[il].size();
     if (!fits || this->load_rows(in) < 0) return -1;
+    s.spec.armed = s.spec.on = false;
     s.tokens = in.tokens;
     s.next_pos = in.next_pos;
     for (int il = 0; il < NL; il++) {
@@ -840,8 +854,10 @@ void ple_block(const layer_weights& L, const ple_table& tab, state& s, const int
             rt[c] += gated[c] + silu(acc);
         }
     }, T > 1);
-    // the history: the normed rows of the last PLE_HIST positions (read above, so written after)
-    for (int t = std::max(0, T - PLE_HIST); t < T; t++)
+    // the history: the normed rows of the last PLE_HIST positions (read above, so written after; a speculative pass's
+    // by spec_commit)
+    if (s.spec.on) s.spec.ple_nrm.assign(nrm.begin(), nrm.end());
+    else for (int t = std::max(0, T - PLE_HIST); t < T; t++)
         std::memcpy(s.ple_hist.data() + (size_t)((P0 + t) % PLE_HIST) * HCD, nrm.data() + (size_t)t * HCD, HCD * sizeof(float));
     sp.lap("ple_mix");
 }
@@ -1351,6 +1367,74 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
 }
 
 /// \brief gated delta net
+/// \brief the delta rule of v head j over T tokens on its state S (in place): S *= exp(g); d = (v - S^T k) beta;
+///        S += k d^T; o = S^T q / sqrt(128). One sweep of S per token: token t's update and read-out, then token t + 1's
+///        decay and S^T k (the same operations on every element, in the same order, as a sweep for each; spec_commit
+///        replays a block's first tokens with it). c: [T][GCONV_CH] conv'd q, k, v; al, be: [T][GV_H]; o (if not null):
+///        [T][GVD]
+void delta_head(const layer_weights& L, int j, float* S, const float* c, const float* al, const float* be, int T, float* o) {
+    const float qscale = 1.0f / std::sqrt((float)GDH);
+    constexpr int NV = GDH / 16;
+    auto key = [&](int t) { return c + (size_t)t * GCONV_CH + GQKD + (j / 2) * GDH; };
+    auto decay = [&](int t) { return std::exp(softplus(al[(size_t)t * GV_H + j] + L.dt_bias[j]) * L.ssm_a[j]); };
+    __m512 mem[NV];
+    for (int e = 0; e < NV; e++) mem[e] = _mm512_setzero_ps();
+    {
+        const float* k = key(0);
+        const __m512 dv = _mm512_set1_ps(decay(0));
+        for (int i = 0; i < GDH; i++) {
+            float* Si = S + (size_t)i * GDH;
+            const __m512 ki = _mm512_set1_ps(k[i]);
+            for (int e = 0; e < NV; e++) {
+                const __m512 sv = _mm512_mul_ps(_mm512_loadu_ps(Si + e * 16), dv);
+                _mm512_storeu_ps(Si + e * 16, sv);
+                mem[e] = _mm512_fmadd_ps(ki, sv, mem[e]);
+            }
+        }
+    }
+    for (int t = 0; t < T; t++) {
+        const float* ct = c + (size_t)t * GCONV_CH;
+        const float* q = ct + (j / 2) * GDH;
+        const float* k = ct + GQKD + (j / 2) * GDH;
+        const float* v = ct + 2 * GQKD + j * GDH;
+        const __m512 bv = _mm512_set1_ps(sigmoid(be[(size_t)t * GV_H + j]));
+        __m512 d[NV], acc[NV];
+        for (int e = 0; e < NV; e++) {
+            d[e] = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(v + e * 16), mem[e]), bv);
+            acc[e] = _mm512_setzero_ps();
+        }
+        if (t + 1 < T) {
+            const float* kn = key(t + 1);
+            const __m512 dn = _mm512_set1_ps(decay(t + 1));
+            for (int e = 0; e < NV; e++) mem[e] = _mm512_setzero_ps();
+            for (int i = 0; i < GDH; i++) {
+                float* Si = S + (size_t)i * GDH;
+                const __m512 ki = _mm512_set1_ps(k[i]), qi = _mm512_set1_ps(q[i] * qscale), kni = _mm512_set1_ps(kn[i]);
+                for (int e = 0; e < NV; e++) {
+                    const __m512 sv = _mm512_fmadd_ps(ki, d[e], _mm512_loadu_ps(Si + e * 16));
+                    acc[e] = _mm512_fmadd_ps(qi, sv, acc[e]);
+                    const __m512 sn = _mm512_mul_ps(sv, dn);
+                    _mm512_storeu_ps(Si + e * 16, sn);
+                    mem[e] = _mm512_fmadd_ps(kni, sn, mem[e]);
+                }
+            }
+        } else {
+            for (int i = 0; i < GDH; i++) {
+                float* Si = S + (size_t)i * GDH;
+                const __m512 ki = _mm512_set1_ps(k[i]), qi = _mm512_set1_ps(q[i] * qscale);
+                for (int e = 0; e < NV; e++) {
+                    const __m512 sv = _mm512_fmadd_ps(ki, d[e], _mm512_loadu_ps(Si + e * 16));
+                    _mm512_storeu_ps(Si + e * 16, sv);
+                    acc[e] = _mm512_fmadd_ps(qi, sv, acc[e]);
+                }
+            }
+        }
+        if (!o) continue;
+        float* ot = o + (size_t)t * GVD + j * GDH;
+        for (int e = 0; e < NV; e++) _mm512_storeu_ps(ot + e * 16, acc[e]);
+    }
+}
+
 void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, float* out, mv_backend* bk, mm_backend* mm) {
     const int P0 = (int)s.tokens.size();
     sub_prof& sp = sub(T);
@@ -1409,8 +1493,10 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
             for (int ch = 0; ch < CH; ch++) ct[ch] += bf2f(wj[ch]) * xj[ch];
         }
     }, T > 1);
-    // the ring: the raw q, k, v of the last GCONV - 1 positions (read above, so written after)
-    for (int t = std::max(0, T - (GCONV - 1)); t < T; t++)
+    // the ring: the raw q, k, v of the last GCONV - 1 positions (read above, so written after; a speculative pass's
+    // by spec_commit)
+    if (s.spec.on) s.spec.qkv[il].assign(qkv, qkv + (size_t)T * CH);
+    else for (int t = std::max(0, T - (GCONV - 1)); t < T; t++)
         std::memcpy(ring + (size_t)((P0 + t) % (GCONV - 1)) * CH, qkv + (size_t)t * CH, CH * sizeof(float));
     trace("qkv", il, qkv, CH, T);
     trace("conv_raw", il, c, CH, T);
@@ -1426,73 +1512,25 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
         }
     }, T > 1);
     trace("conv", il, c, CH, T);
+    if (s.spec.on) {
+        s.spec.c[il].assign(c, c + (size_t)T * CH);
+        s.spec.al[il] = al;
+        s.spec.be[il] = be;
+        s.spec.ssm[il].resize(s.ssm[il].size());
+    }
     sp.lap("gd_silu_l2");
 
-    // the delta rule, one v head per work item: S *= exp(g); d = (v - S^T k) beta; S += k d^T; o = S^T q / sqrt(128).
-    // One sweep of S per token: token t's update and read-out, then token t + 1's decay and S^T k (the same operations
-    // on every element, in the same order, as a sweep for each)
+    // the delta rule, one v head per work item
     float* const o = s.buf(state::SC_O, (size_t)T * GVD);
-    const float qscale = 1.0f / std::sqrt((float)GDH);
     auto vhead = [&](int j) {
-        float* S = s.ssm[il].data() + (size_t)j * GDH * GDH;
-        constexpr int NV = GDH / 16;
-        auto key = [&](int t) { return c + (size_t)t * GCONV_CH + GQKD + (j / 2) * GDH; };
-        auto decay = [&](int t) { return std::exp(softplus(al[(size_t)t * GV_H + j] + L.dt_bias[j]) * L.ssm_a[j]); };
-        __m512 mem[NV];
-        for (int e = 0; e < NV; e++) mem[e] = _mm512_setzero_ps();
-        {
-            const float* k = key(0);
-            const __m512 dv = _mm512_set1_ps(decay(0));
-            for (int i = 0; i < GDH; i++) {
-                float* Si = S + (size_t)i * GDH;
-                const __m512 ki = _mm512_set1_ps(k[i]);
-                for (int e = 0; e < NV; e++) {
-                    const __m512 sv = _mm512_mul_ps(_mm512_loadu_ps(Si + e * 16), dv);
-                    _mm512_storeu_ps(Si + e * 16, sv);
-                    mem[e] = _mm512_fmadd_ps(ki, sv, mem[e]);
-                }
-            }
+        const size_t h = (size_t)j * GDH * GDH;
+        float* S = s.ssm[il].data() + h;
+        if (s.spec.on) {   // the state stays: the head works on the pass's copy
+            float* Sp = s.spec.ssm[il].data() + h;
+            std::memcpy(Sp, S, (size_t)GDH * GDH * sizeof(float));
+            S = Sp;
         }
-        for (int t = 0; t < T; t++) {
-            const float* ct = c + (size_t)t * GCONV_CH;
-            const float* q = ct + (j / 2) * GDH;
-            const float* k = ct + GQKD + (j / 2) * GDH;
-            const float* v = ct + 2 * GQKD + j * GDH;
-            const __m512 bv = _mm512_set1_ps(sigmoid(be[(size_t)t * GV_H + j]));
-            __m512 d[NV], acc[NV];
-            for (int e = 0; e < NV; e++) {
-                d[e] = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(v + e * 16), mem[e]), bv);
-                acc[e] = _mm512_setzero_ps();
-            }
-            if (t + 1 < T) {
-                const float* kn = key(t + 1);
-                const __m512 dn = _mm512_set1_ps(decay(t + 1));
-                for (int e = 0; e < NV; e++) mem[e] = _mm512_setzero_ps();
-                for (int i = 0; i < GDH; i++) {
-                    float* Si = S + (size_t)i * GDH;
-                    const __m512 ki = _mm512_set1_ps(k[i]), qi = _mm512_set1_ps(q[i] * qscale), kni = _mm512_set1_ps(kn[i]);
-                    for (int e = 0; e < NV; e++) {
-                        const __m512 sv = _mm512_fmadd_ps(ki, d[e], _mm512_loadu_ps(Si + e * 16));
-                        acc[e] = _mm512_fmadd_ps(qi, sv, acc[e]);
-                        const __m512 sn = _mm512_mul_ps(sv, dn);
-                        _mm512_storeu_ps(Si + e * 16, sn);
-                        mem[e] = _mm512_fmadd_ps(kni, sn, mem[e]);
-                    }
-                }
-            } else {
-                for (int i = 0; i < GDH; i++) {
-                    float* Si = S + (size_t)i * GDH;
-                    const __m512 ki = _mm512_set1_ps(k[i]), qi = _mm512_set1_ps(q[i] * qscale);
-                    for (int e = 0; e < NV; e++) {
-                        const __m512 sv = _mm512_fmadd_ps(ki, d[e], _mm512_loadu_ps(Si + e * 16));
-                        _mm512_storeu_ps(Si + e * 16, sv);
-                        acc[e] = _mm512_fmadd_ps(qi, sv, acc[e]);
-                    }
-                }
-            }
-            float* ot = o + (size_t)t * GVD + j * GDH;
-            for (int e = 0; e < NV; e++) _mm512_storeu_ps(ot + e * 16, acc[e]);
-        }
+        delta_head(L, j, S, c, al.data(), be.data(), T, o);
     };
     if (T > 1) par_for(GV_H, vhead);
     else {
@@ -1666,6 +1704,44 @@ struct host_prof {
 
 }  // namespace
 
+void qmm_host(const qmat& w, const float* x, int T, float* y, int ldy) { qmm({{w, x, w.K, T, y, ldy}}); }
+
+void model::spec_begin() { s_->spec.armed = true; }
+
+void model::spec_commit(int keep) {
+    state& s = *s_;
+    state::spec_pass& sp = s.spec;
+    if (!sp.on) throw std::runtime_error("qwen4_moe: spec_commit without a speculative pass");
+    if (keep < 1 || keep > sp.T) throw std::runtime_error("qwen4_moe: spec_commit keeps " + std::to_string(keep) + " of " + std::to_string(sp.T));
+    sp.on = false;
+    const int P0 = sp.P0;
+    // the delta states: the pass's when it keeps every token, else its first keep tokens replayed on the state it found
+    // (the pass's operations, in its order: the same values)
+    if (keep == sp.T) {
+        for (int il = 0; il < NL; il++)
+            if (!is_attn(il)) std::swap(s.ssm[il], sp.ssm[il]);
+    } else {
+        par_for((int64_t)NL * GV_H, [&](int64_t i) {
+            const int il = (int)(i / GV_H), j = (int)(i % GV_H);
+            if (is_attn(il)) return;
+            delta_head(w_->layer[il], j, s.ssm[il].data() + (size_t)j * GDH * GDH, sp.c[il].data(), sp.al[il].data(), sp.be[il].data(),
+                       keep, nullptr);
+        });
+    }
+    // the conv rings and the PLE history: the rows of the last kept positions
+    for (int il = 0; il < NL; il++)
+        if (!is_attn(il))
+            for (int t = std::max(0, keep - (GCONV - 1)); t < keep; t++)
+                std::memcpy(s.conv[il].data() + (size_t)((P0 + t) % (GCONV - 1)) * GCONV_CH, sp.qkv[il].data() + (size_t)t * GCONV_CH,
+                            GCONV_CH * sizeof(float));
+    for (int t = std::max(0, keep - PLE_HIST); t < keep; t++)
+        std::memcpy(s.ple_hist.data() + (size_t)((P0 + t) % PLE_HIST) * HCD, sp.ple_nrm.data() + (size_t)t * HCD, HCD * sizeof(float));
+    // the rest is rows past the kept length (keys, values, indexer keys, positions), which every reader ignores, and the
+    // pools they completed, which the pass that completes them again rewrites
+    s.tokens.resize((size_t)P0 + keep);
+    s.next_pos = s.pos[(size_t)(P0 + keep - 1) * 3] + 1;
+}
+
 void model::forward(const int* ids, int T, float* head, const inputs& in) {
     static host_prof hp1, hpn;
     host_prof& hp = T == 1 ? hp1 : hpn;
@@ -1674,12 +1750,17 @@ void model::forward(const int* ids, int T, float* head, const inputs& in) {
     auto lap = [&](int k) { if (prof) hp.lap(k); };
     state& s = *s_;
     const weights& w = *w_;
+    if (s.spec.on) spec_commit(s.spec.T);   // a speculative pass not committed: keep it whole
     const int P0 = (int)s.tokens.size();
     if (P0 + T > s.max_len)
         throw std::runtime_error("qwen4_moe: " + std::to_string(P0 + T) + " tokens exceed the max length " + std::to_string(s.max_len));
     for (int t = 0; t < T; t++)
         if (ids[t] < 0 || ids[t] >= VOCAB) throw std::runtime_error("qwen4_moe: token id out of range");
 
+    s.spec.on = s.spec.armed;
+    s.spec.armed = false;
+    s.spec.P0 = P0;
+    s.spec.T = T;
     // the pass's positions (rope reads them from the state)
     int* const pos = s.pos.data() + (size_t)P0 * 3;
     for (int t = 0; t < T; t++)

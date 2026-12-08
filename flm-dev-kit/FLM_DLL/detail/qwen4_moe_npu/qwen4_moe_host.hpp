@@ -101,6 +101,9 @@ struct qmat {
     qmat rows(int rb0, int n) const { return {fmt, n, K, block(rb0, 0)}; }
 };
 
+/// \brief y[T][ldy] (w.N columns) = x[T][w.K] W^T on the host pool (the drafter's matrices share the format)
+void qmm_host(const qmat& w, const float* x, int T, float* y, int ldy);
+
 // ---- weights (pointers into the mapped file)
 /// \brief one hyper-connection mixer (hc_attn, hc_ffn, hc_head)
 struct hc_mixer {
@@ -310,6 +313,11 @@ public:
     int load(const snapshot& in);
     /// \brief put back only the rows a snapshot holds (under another snapshot that keeps the rest); returns its length or -1
     int load_rows(const snapshot& in);
+    /// \brief a speculative block: the next forward() keeps the recurrent state it starts from (the delta states, the
+    ///        conv ring, the PLE history) and records what its tokens add; spec_commit(keep) then keeps the block's first
+    ///        keep tokens (1 .. T), as if only they had run. Instead of save() + load() + forward() of the kept tokens.
+    void spec_begin();
+    void spec_commit(int keep);
 
     using inputs = pass_inputs;
 

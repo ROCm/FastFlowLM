@@ -196,10 +196,23 @@ void run_spec(model& m, q4m_dflash2::drafter& dr, const std::string& key, const 
     std::vector<float> aemb(D), memb(D);
     m.embed_token(mask_id, memb.data());
     snapshot snap;
+    // Q4M_SPEC_SNAPSHOT=1: the old rollback (save, then load + the kept rows again)
+    static const bool snap_rb = std::getenv("Q4M_SPEC_SNAPSHOT") && std::atoi(std::getenv("Q4M_SPEC_SNAPSHOT")) != 0;
+    // Q4M_SPEC_CHECK=1: after every commit, the recurrent state against the old rollback's (max |a - b| / max |b|)
+    static const bool check = std::getenv("Q4M_SPEC_CHECK") && std::atoi(std::getenv("Q4M_SPEC_CHECK")) != 0;
+    snapshot kept, ref;
+    double worst[3] = {};
+    const auto rel = [](const std::vector<float>& a, const std::vector<float>& b) {
+        double d = 0, mx = 0;
+        for (size_t i = 0; i < b.size(); ++i) d = std::max(d, (double)std::fabs(a[i] - b[i])), mx = std::max(mx, (double)std::fabs(b[i]));
+        return mx > 0 ? d / mx : d;
+    };
     std::vector<int> gen{anchor};
     int cycles = 0, hist[8] = {};
     long accepted = 0;
-    double t_draft = 0, t_ver = 0;
+    double t_draft = 0, t_ver = 0, t_rb = 0, t_ext = 0, t_fwd = 0;
+    q4m_dflash2::drafter::phases dp;
+    const auto tw = clk::now();
     while ((int)gen.size() < n_new) {
         const int pos = m.position();
         int d[q4m_dflash2::NDRAFT];
@@ -207,12 +220,18 @@ void run_spec(model& m, q4m_dflash2::drafter& dr, const std::string& key, const 
         const auto t0 = clk::now();
         dr.draft(pos, anchor, aemb.data(), memb.data(), [&](const float* hn, int T, float* lg) { m.lm_head(hn, T, lg); }, d);
         const auto t1 = clk::now();
+        {
+            const auto& f = dr.last_phases();
+            dp.dyn += f.dyn; dp.attn += f.attn; dp.mm += f.mm; dp.elem += f.elem; dp.lm += f.lm; dp.sel += f.sel;
+        }
         int blk[8];
         blk[0] = anchor;
         for (int j = 0; j < 7; ++j) blk[j + 1] = d[j];
-        m.save(snap, pos);
+        if (snap_rb || check) m.save(snap, pos);
+        if (!snap_rb) m.spec_begin();
         m.set_tap_sink(taps.data());
         m.forward(blk, 8, head.data());
+        t_fwd += ms(t1, clk::now());
         m.lm_head(head.data(), 8, logits.data());
         int g[8];
         for (int j = 0; j < 8; ++j) g[j] = argmax(&logits[(size_t)j * VOCAB]);
@@ -221,12 +240,39 @@ void run_spec(model& m, q4m_dflash2::drafter& dr, const std::string& key, const 
         const auto t2 = clk::now();
         t_draft += ms(t0, t1);
         t_ver += ms(t1, t2);
-        if (n < 7) {   // rows n + 1 .. 7 are wrong: back to the block's start, keep rows 0 .. n (their taps are already in the sink)
+        // rows n + 1 .. 7 are wrong: keep rows 0 .. n (their taps are already in the sink)
+        if (!snap_rb) m.spec_commit(n + 1);
+        else if (n < 7) {   // back to the block's start, then the kept rows again
             m.set_tap_sink(nullptr);
             m.load(snap);
             m.forward(blk, n + 1, head.data());
         }
+        t_rb += ms(t2, clk::now());
+        if (check && !snap_rb) {
+            m.save(kept, pos);
+            m.load(snap);
+            m.set_tap_sink(nullptr);
+            m.forward(blk, n + 1, head.data());
+            m.save(ref, pos);
+            if (kept.length != ref.length || kept.tokens != ref.tokens || kept.next_pos != ref.next_pos)
+                std::printf("spec check: length / tokens / next position differ\n");
+            double cw[2] = {};
+            for (size_t il = 0; il < std::size(ref.ssm); ++il) {
+                if (ref.ssm[il].empty()) continue;
+                const double a = rel(kept.ssm[il], ref.ssm[il]), b = rel(kept.conv[il], ref.conv[il]);
+                if (il == 0) std::printf("spec check: keep %d layer 0 ssm %.2e conv %.2e", n + 1, a, b);
+                cw[0] = std::max(cw[0], a);
+                cw[1] = std::max(cw[1], b);
+            }
+            std::printf(", all layers ssm %.2e conv %.2e\n", cw[0], cw[1]);
+            worst[0] = std::max(worst[0], cw[0]);
+            worst[1] = std::max(worst[1], cw[1]);
+            worst[2] = std::max(worst[2], rel(kept.ple_hist, ref.ple_hist));
+            m.load(kept);
+        }
+        const auto t3 = clk::now();
         dr.extend(pos, n + 1, taps.data());
+        t_ext += ms(t3, clk::now());
         for (int j = 0; j < n; ++j) gen.push_back(d[j]);
         gen.push_back(g[n]);
         anchor = g[n];
@@ -237,6 +283,14 @@ void run_spec(model& m, q4m_dflash2::drafter& dr, const std::string& key, const 
         if (std::any_of(gen.end() - (n + 1), gen.end(), [](int v) { return v == 248046 || v == 248044; })) break;
     }
     m.set_tap_sink(nullptr);
+    const double wall = ms(tw, clk::now());
+    if (check) std::printf("spec check: max rel ssm %.2e conv %.2e ple_hist %.2e\n", worst[0], worst[1], worst[2]);
+    std::printf("%s spec wall: %.1f ms per cycle (rollback %.1f ms) => %.2f tok/s\n", key.c_str(), wall / cycles, t_rb / cycles,
+                accepted * 1000.0 / wall);
+    const double c = 1000.0 / cycles;
+    std::printf("  per cycle ms: draft %.1f (mm %.1f dyn %.1f attn %.1f elem %.1f lm %.1f sel %.1f) extend %.1f forward(8) %.1f lm_head+check %.1f\n",
+                t_draft / cycles, dp.mm * c, dp.dyn * c, dp.attn * c, dp.elem * c, dp.lm * c, dp.sel * c, t_ext / cycles, t_fwd / cycles,
+                (t_ver - t_fwd) / cycles);
     std::printf("%s spec after %zu tokens: %d cycles, %ld tokens, acceptance length %.2f (draft %.1f ms, verify+rollback %.1f ms per cycle)\n",
                 key.c_str(), ids.size(), cycles, accepted, (double)accepted / cycles, t_draft / cycles, t_ver / cycles);
     std::printf("  accepted drafts per cycle (0..7):");

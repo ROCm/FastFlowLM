@@ -16,6 +16,8 @@
 #include <chrono>
 
 #include "dflash2_q4nx_file.hpp"
+#include "../qwen4_moe_host.hpp"
+#include "../qwen4_moe_pool.hpp"
 
 namespace q4m_dflash2 {
 namespace {
@@ -32,6 +34,8 @@ constexpr int CAP = 4096;   // context ring (positions): window + room for the b
 // that follows NPU work spends 30-200 ms in these small loops; 8 threads keep it at ~1 ms, bit-identical.
 // The per-element steps on the 8 rows (norms, conv, rope, the attention merge, silu) run on the calling thread:
 // a team woken after an NPU run costs more than the work (~0.5 ms per draft in the speculative cycle).
+// The Q4_K matrices and the dynamic conv kernels run on the target's host pool instead (q4m::qmm_host, par_for): 8
+// rows of the drafter's Q4_K, 28 -> 8 ms per draft.
 constexpr int OMP_T = 8;
 
 inline float bf2f(u16 v) {
@@ -100,8 +104,9 @@ struct bmat {
     }
 };
 
-/// \brief Y[T][ldy] (N columns) = X[T][K] W^T
+/// \brief Y[T][ldy] (N columns) = X[T][K] W^T; Q4_K on the target's host matmul (its block format, its pool)
 void mm(const bmat& w, const float* X, int T, float* Y, int ldy) {
+    if (w.q4k) return q4m::qmm_host({q4m::qfmt::q4k, w.N, w.K, w.data}, X, T, Y, ldy);
 #pragma omp parallel num_threads(OMP_T)
     {
         std::vector<float> row(w.K);
@@ -295,8 +300,7 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
         // ---- attention
         for (int t = 0; t < T; t++) rms(&x[(size_t)t * D], &h[(size_t)t * D], L.in_norm.data(), D);
         auto t0 = now();
-            for (int t = 0; t < T; t++)
-                for (int j = 0; j < KP; j++) dyn[(size_t)t * KP + j] = dot(&x[(size_t)t * D], &L.a_kp[(size_t)j * D], D);
+        q4m::par_for((int64_t)T * KP, [&](int64_t i) { dyn[i] = dot(&x[(size_t)(i / KP) * D], &L.a_kp[(size_t)(i % KP) * D], D); });
         add(s.ph.dyn, t0);
         // dyn row: [s 2][o 2][NG]; s = 0: input conv, 1: output conv. conv() wants [T][2 o][NG] per s
         for (int t = 0; t < T; t++) {
@@ -354,8 +358,7 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
         // ---- MLP
         for (int t = 0; t < T; t++) rms(&x[(size_t)t * D], &h[(size_t)t * D], L.post_norm.data(), D);
         t0 = now();
-            for (int t = 0; t < T; t++)
-                for (int j = 0; j < KP; j++) dyn[(size_t)t * KP + j] = dot(&x[(size_t)t * D], &L.m_kp[(size_t)j * D], D);
+        q4m::par_for((int64_t)T * KP, [&](int64_t i) { dyn[i] = dot(&x[(size_t)(i / KP) * D], &L.m_kp[(size_t)(i % KP) * D], D); });
         add(s.ph.dyn, t0);
         for (int t = 0; t < T; t++) {
             std::memcpy(&d0[(size_t)t * 2 * NG], &dyn[(size_t)t * KP], 2 * NG * sizeof(float));
