@@ -112,6 +112,7 @@ add_library(gemma4_open_model_extension SHARED
   model_extension.cpp
   gemma4_open_frontend.cpp
   "${FLM_SOURCE_DIR}/common/chat/chat_continue.cpp"
+  "${FLM_SOURCE_DIR}/common/chat/chat_gemma4_tools.cpp"
   "${FLM_SOURCE_DIR}/common/image/image_reader.cpp"
   "${FLM_SOURCE_DIR}/common/image_process_utils/imageproc.cpp"
   "${FLM_SOURCE_DIR}/common/image_process_utils/imageprocAVX512.cpp"
