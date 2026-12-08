@@ -347,7 +347,7 @@ Only touch these if the model needs them.
 | Concern                          | File / location                                                                 |
 | -------------------------------- | ------------------------------------------------------------------------------- |
 | Audio / vision CLI plumbing      | `runner/runner.cpp` (`asr_supported` at :72, plus :107, :296) and `runner/runner.hpp:54` |
-| Template-specific tool-response rewriting | `server/rest_handler.cpp` — see `convert_tool_responses_gemma4()` at :210 and the family dispatch at :1140 |
+| Template-specific tool-response rewriting | `common/chat/chat_gemma4_tools.cpp` — see `gemma4_tool_responses()`, called from the `gemma4-it` dispatch in `server/rest_handler.cpp` |
 | REST prompt-cache validation     | `server/rest_handler.cpp:1124` uses `get_chat_template_type()` — return the right `chat_template_type_t` in Step 1 |
 | Windows installer (Inno)         | `inno/flm.iss` — add `Source: "<model>_npu.dll"; DestDir: "{app}"; Flags: ignoreversion` |
 | Windows installer (WiX)          | `wix/flm.wxs` — add a `<Component>` / `<File>` pair for `<model>_npu.dll`        |
