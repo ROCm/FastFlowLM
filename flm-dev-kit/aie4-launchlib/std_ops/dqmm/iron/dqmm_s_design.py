@@ -88,6 +88,7 @@ PROGRAM = "dqmm_s"
 
 FIRST_ROW = 2  # array row of the first core
 STACK_BYTES = 3072
+Q8W_STACK_BYTES = 4096  # design q8w keeps its stack (its layout is the one before the 4-bank map)
 MT_BYTES = 3 * 1024 * 1024  # data memory of a mem tile
 CORE_BDS = 16  # BDs of a core DMA channel
 
@@ -207,6 +208,7 @@ def make_numbers(program, config, q8w=0):
 
 
 def design(n):
+    q8w = getattr(n, "Q8W", 0)
     q_ty = vector(n.Q4_CHUNK_WORDS, np.int32)
     w_ty = vector(n.WB_CHUNK_WORDS, np.int32)
     y_ty = vector(n.Y_WORDS, np.int32)
@@ -229,25 +231,36 @@ def design(n):
     def core_tile(ct, c, r, dq_init, dq_panel):
         """Core r of column c: L1 buffers, locks, the core body and its DMA. Q4_K and x come on stream port 1, the panel W on port 0."""
         tag = f"{c}_{r}"
-        # Explicit 4-bank 32 KiB Core L1 layout (AIE4 Arch Spec §4.4.1):
-        # Bank 0: stack/GLU_TBL (0..4096), q (4096..13568), y0 (13568..21760), y1 (21760..29952), pick (29952..32000)
-        # Bank 1: w0 (32768..65536)
-        # Bank 2: w1 (65536..98304)
-        # Bank 3: scale (98304..101376), gu (101376..109568), rtp (109568..109576)
-        q = buffer(ct, q_ty, name=f"dqs_q_{tag}", address=4096)
-        w = [buffer(ct, w_ty, name=f"dqs_w{i}_{tag}", address=32768 + i * 32768) for i in range(2)]
-        y = [buffer(ct, y_ty, name=f"dqs_y{i}_{tag}", address=13568 + i * 8192) for i in range(2)]
-        gu = buffer(ct, gu_ty, name=f"dqs_gu_{tag}", address=101376)  # the tile of the leaf (GLU); only the kernel uses it
-        scale = buffer(ct, scale_ty, name=f"dqs_scale_{tag}", address=98304)
-        pick = buffer(ct, pick_ty, name=f"dqs_pick_{tag}", address=29952)
-        rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, r), address=109568)
+        if q8w:
+            # design q8w: its 17408 B q slot does not fit the Q4_K bank map below; the compiler places the buffers
+            # (the layout before the 4-bank map, so its images stay as they were)
+            q = buffer(ct, q_ty, name=f"dqs_q_{tag}")
+            w = [buffer(ct, w_ty, name=f"dqs_w{i}_{tag}") for i in range(2)]
+            y = [buffer(ct, y_ty, name=f"dqs_y{i}_{tag}") for i in range(2)]
+            gu = buffer(ct, gu_ty, name=f"dqs_gu_{tag}")
+            scale = buffer(ct, scale_ty, name=f"dqs_scale_{tag}")
+            pick = buffer(ct, pick_ty, name=f"dqs_pick_{tag}")
+            rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, r))
+        else:
+            # Explicit 4-bank 32 KiB Core L1 layout (AIE4 Arch Spec §4.4.1):
+            # Bank 0: stack/GLU_TBL (0..4096), q (4096..13568), y0 (13568..21760), y1 (21760..29952), pick (29952..32000)
+            # Bank 1: w0 (32768..65536)
+            # Bank 2: w1 (65536..98304)
+            # Bank 3: scale (98304..101376), gu (101376..109568), rtp (109568..109576)
+            q = buffer(ct, q_ty, name=f"dqs_q_{tag}", address=4096)
+            w = [buffer(ct, w_ty, name=f"dqs_w{i}_{tag}", address=32768 + i * 32768) for i in range(2)]
+            y = [buffer(ct, y_ty, name=f"dqs_y{i}_{tag}", address=13568 + i * 8192) for i in range(2)]
+            gu = buffer(ct, gu_ty, name=f"dqs_gu_{tag}", address=101376)  # the tile of the leaf (GLU); only the kernel uses it
+            scale = buffer(ct, scale_ty, name=f"dqs_scale_{tag}", address=98304)
+            pick = buffer(ct, pick_ty, name=f"dqs_pick_{tag}", address=29952)
+            rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, r), address=109568)
         w_prod = lock(ct, lock_id=LOCK_W_PROD, init=2)
         w_cons = lock(ct, lock_id=LOCK_W_CONS, init=0)
         y_prod = lock(ct, lock_id=LOCK_Y_PROD, init=2)
         y_cons = lock(ct, lock_id=LOCK_Y_CONS, init=0)
         lock(ct, lock_id=LOCK_GO, init=0, sym_name=core_name(n.GO_LOCK_NAME, c, r))
 
-        @core(ct, stack_size=STACK_BYTES)
+        @core(ct, stack_size=Q8W_STACK_BYTES if q8w else STACK_BYTES)
         def _():
             dq_init(pick)  # one time: the rounding mode and the picker matrix of the dequant
             for _ in range_(sys.maxsize):  # one iteration a panel: the kernel waits for `go` at the start of a call
