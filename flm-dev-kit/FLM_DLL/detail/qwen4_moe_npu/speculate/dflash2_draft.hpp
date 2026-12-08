@@ -45,6 +45,18 @@ public:
     ///        pos0 <= context_length(): rows from it on are recomputed (a rollback); a pos0 beyond it drops the older
     ///        context (the taps kept by the target are a window)
     void extend(int pos0, int n, const float* taps);
+
+    /// \brief a copy of the context: the K/V of positions [base, filled), the last window's at most ([NL][K, V][n][KVD] fp32)
+    struct context {
+        int base = 0, filled = -1;   // filled < 0: none
+        std::vector<float> kv;
+    };
+    void save_context(context& c) const;
+    /// \brief c becomes the context (draft() then attends to what it would have at c.filled)
+    void load_context(const context& c);
+    /// \brief bytes of a saved context of a sequence of `length` positions
+    static size_t context_bytes(int length);
+
     /// \brief draft the 7 tokens after `anchor` (token id; the first token of the block, at position `pos`, which is
     ///        context_length()). anchor_emb / mask_emb: the block's input rows (the target's token embeddings), [D] each.
     ///        Greedy: out[j] is the selector's pick for the token after block position j (j = 0 .. 6)

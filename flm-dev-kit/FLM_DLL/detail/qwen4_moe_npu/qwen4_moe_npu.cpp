@@ -337,6 +337,33 @@ void qwen4_moe_npu::Impl::forget_drafter_context(int L) {
     this->df_reset_pending = true;
 }
 
+int qwen4_moe_npu::Impl::sync_drafter(int pos) {
+    // the drafter's context up to the anchor: the taps of the positions run since its last extend
+    if (this->df_reset_pending) {
+        this->df->reset();
+        this->df_reset_pending = false;
+    }
+    int ext_rows = 0;
+    const int have = std::min(this->df->context_length(), pos);
+    if (have < pos) {
+        if (this->taps_hi == pos && this->taps_lo < pos) {
+            // context older than the kept taps is dropped (the drafter attends to a window of TAP_WINDOW)
+            const int from = std::max(have, this->taps_lo);
+            if (from > have) this->df->restart(from);
+            ext_rows = pos - from;
+            this->df->extend(from, ext_rows, this->taps.data() + (size_t)(from - this->taps_lo) * TAP_ROW);
+        } else {
+            // tokens ran without taps: the drafter starts over at the anchor
+            this->df->restart(pos);
+            this->sc.restarts++;
+        }
+    } else if (this->df->context_length() != pos) {
+        this->df->extend(pos, 0, nullptr);   // past the sequence (it was cut back): forget the rows beyond it
+    }
+    this->taps_lo = this->taps_hi = pos;
+    return ext_rows;
+}
+
 void qwen4_moe_npu::Impl::speculate_cycle(int last_token, int max_draft, std::vector<int>& out) {
     using clk = std::chrono::steady_clock;
     auto us = [](clk::time_point a, clk::time_point b) {
@@ -355,28 +382,7 @@ void qwen4_moe_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
     int ext_rows = 0;
     clk::time_point t1, t2;
     try {
-        // the drafter's context up to the anchor: the taps of the positions run since its last extend
-        if (this->df_reset_pending) {
-            this->df->reset();
-            this->df_reset_pending = false;
-        }
-        const int have = std::min(this->df->context_length(), pos);
-        if (have < pos) {
-            if (this->taps_hi == pos && this->taps_lo < pos) {
-                // context older than the kept taps is dropped (the drafter attends to a window of TAP_WINDOW)
-                const int from = std::max(have, this->taps_lo);
-                if (from > have) this->df->restart(from);
-                ext_rows = pos - from;
-                this->df->extend(from, ext_rows, this->taps.data() + (size_t)(from - this->taps_lo) * TAP_ROW);
-            } else {
-                // tokens ran without taps: the drafter starts over at the anchor
-                this->df->restart(pos);
-                this->sc.restarts++;
-            }
-        } else if (this->df->context_length() != pos) {
-            this->df->extend(pos, 0, nullptr);   // past the sequence (it was cut back): forget the rows beyond it
-        }
-        this->taps_lo = this->taps_hi = pos;
+        ext_rows = this->sync_drafter(pos);
         t1 = clk::now();
         this->model.embed_token(last_token, this->df_anchor_emb.data());
         blk[0] = last_token;
@@ -591,6 +597,21 @@ int qwen4_moe_npu::Impl::read_context(saved_context& c, int kv_from) {
     const int L = this->model.save(c.snap, kv_from);
     const size_t head = image_tokens(c.snap.tokens, c.snap.kv_from) * D;
     c.rows.assign(this->seq_rows.begin() + std::min(head, this->seq_rows.size()), this->seq_rows.end());
+    // the drafter's context goes with it, so a restore drafts what this sequence would (its taps go in now, as the
+    // next cycle would put them)
+    c.df = {};
+    if (this->df && !this->df_broken && L == this->model.position()) {
+        try {
+            this->compute.call([this, L, &c] {
+                this->sync_drafter(L);
+                this->df->save_context(c.df);
+            });
+        } catch (const std::exception& e) {
+            header_print_r("WARNING", std::string("qwen4_moe: the DFlash2 drafter failed (") + e.what() + "): decoding one token at a time");
+            this->df_broken = true;
+            c.df = {};
+        }
+    }
     return L;
 }
 
@@ -600,7 +621,18 @@ int qwen4_moe_npu::Impl::write_context(const saved_context& c, bool rows_only) {
     if (this->seq_rows.size() < head) return -1;   // the rows before kv_from are not live
     const int L = rows_only ? this->model.load_rows(c.snap) : this->model.load(c.snap);
     if (L < 0) return -1;
-    this->forget_drafter_context(this->model.position());
+    if (this->df && !this->df_broken && c.df.filled == this->model.position()) {
+        // the drafter's context of the saved sequence: it drafts what that sequence would
+        try {
+            this->df->load_context(c.df);
+            this->taps_lo = this->taps_hi = c.df.filled;
+            this->df_reset_pending = false;
+        } catch (const std::exception&) {
+            this->forget_drafter_context(this->model.position());
+        }
+    } else {
+        this->forget_drafter_context(this->model.position());
+    }
     this->seq_rows.resize(head);
     this->seq_rows.insert(this->seq_rows.end(), c.rows.begin(), c.rows.end());
     return L;
@@ -666,7 +698,9 @@ extern "C" const flm_state_api* qwen4_moe_state_api(void* engine) {
             return c ? c->snap.kv_from : 0;
         },
         // the image rows (4 KiB per image token from `from` on) are not counted: the estimate knows no tokens
-        [](const flm_state*, int length, int from) -> size_t { return snapshot::bytes(length, from); },
+        [](const flm_state*, int length, int from) -> size_t {
+            return snapshot::bytes(length, from) + q4m_dflash2::drafter::context_bytes(length);
+        },
     };
     return engine && eng(engine) ? &api : nullptr;
 }

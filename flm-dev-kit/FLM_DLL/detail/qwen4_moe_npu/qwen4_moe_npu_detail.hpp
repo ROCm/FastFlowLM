@@ -88,6 +88,7 @@ struct saved_context {
     uint32_t magic = MAGIC;
     snapshot snap;
     std::vector<u16> rows;   // [image tokens among tokens[kv_from, length)][D] bf16
+    q4m_dflash2::drafter::context df;   // the drafter's context at `length` (none: the drafter starts over after it)
 };
 
 }  // namespace q4m
@@ -163,6 +164,8 @@ struct qwen4_moe_npu::Impl {
     float* tap_sink_for(int n);
     /// \brief the sequence is now L tokens the drafter did not see run: it starts over from there
     void forget_drafter_context(int L);
+    /// \brief the drafter's context up to pos: the kept taps go in (or it starts over at pos); returns the rows extended
+    int sync_drafter(int pos);
     /// \brief one speculate() on the compute thread
     void speculate_cycle(int last_token, int max_draft, std::vector<int>& out);
     std::string spec_stats_line() const;

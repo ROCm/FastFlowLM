@@ -1848,6 +1848,9 @@ void model::forward(const int* ids, int T, float* head, const inputs& in) {
         lap(host_prof::COMB_F);
     }
     hc_mix(s, w.hc_head, res, T, head, nullptr, -1, false, be, mm);
+    // the verify's last product: end its resident run, as a decode token does (a run left polling through the host's
+    // draft and the server's work between cycles outlived the driver's wait on Windows)
+    if (vb_ && mm == vb_) vb_->idle();
     lap(host_prof::HEAD);
     if (prof) hp.pass(T);
     sub(T).print();

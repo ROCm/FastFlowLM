@@ -244,6 +244,33 @@ void drafter::restart(int pos) {
     p_->filled = p_->base = std::max(0, pos);
 }
 int drafter::context_length() const { return p_->filled; }
+
+// a draft at position >= filled attends to keys from max(base, pos - WIN + 1) on: the last WIN positions are all of it
+void drafter::save_context(context& c) const {
+    const impl& s = *p_;
+    c.filled = s.filled;
+    c.base = std::max(s.base, s.filled - WIN);
+    const size_t n = (size_t)(c.filled - c.base);
+    c.kv.resize((size_t)NL * 2 * n * KVD);
+    float* o = c.kv.data();
+    for (int l = 0; l < NL; l++)
+        for (const std::vector<float>* src : {&s.K[l], &s.V[l]})
+            for (int p = c.base; p < c.filled; p++, o += KVD) std::memcpy(o, src->data() + (size_t)(p % CAP) * KVD, KVD * sizeof(float));
+}
+
+void drafter::load_context(const context& c) {
+    impl& s = *p_;
+    const size_t n = c.filled >= c.base && c.base >= 0 ? (size_t)(c.filled - c.base) : 0;
+    if (n > (size_t)WIN || c.kv.size() != (size_t)NL * 2 * n * KVD) throw std::runtime_error("dflash2: misshapen saved context");
+    const float* in = c.kv.data();
+    for (int l = 0; l < NL; l++)
+        for (std::vector<float>* dst : {&s.K[l], &s.V[l]})
+            for (int p = c.base; p < c.filled; p++, in += KVD) std::memcpy(dst->data() + (size_t)(p % CAP) * KVD, in, KVD * sizeof(float));
+    s.base = c.base;
+    s.filled = c.filled;
+}
+
+size_t drafter::context_bytes(int length) { return (size_t)std::clamp(length, 0, WIN) * NL * 2 * KVD * sizeof(float); }
 const drafter::phases& drafter::last_phases() const { return p_->ph; }
 const float* drafter::last_hidden() const { return p_->hn.data(); }
 
