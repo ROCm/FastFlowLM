@@ -943,8 +943,19 @@ buffer<bf16> minicpm_v_4_7_q80_npu::Impl::_prefill_with_mm(std::vector<int>& ids
     std::vector<bf16> image_rows;
     if (has_images){
         prof_t = mcv_q80_prof::now();
-        image_rows = this->_encode_images(p, n_image_tokens, views);
-        mcv_q80_prof::since("eng.vision", prof_t, "views=" + std::to_string(views.size()) + " rows=" + std::to_string(n_image_tokens));
+        const bool cached = this->vision_ahead_take(p, image_rows, views);
+        if (cached){
+            const int rows = (int)(image_rows.size() / desc.D);
+            if (rows != n_image_tokens){
+                throw std::runtime_error("the prompt has " + std::to_string(n_image_tokens) + " image tokens but its " +
+                                         std::to_string(views.size()) + " views produce " + std::to_string(rows));
+            }
+        }
+        else {
+            image_rows = this->_encode_images(p, n_image_tokens, views);
+        }
+        mcv_q80_prof::since("eng.vision", prof_t, "views=" + std::to_string(views.size()) + " rows=" + std::to_string(n_image_tokens) +
+                                                  (cached ? " cached=1" : ""));
     }
     else if (n_image_tokens > 0){
         throw std::runtime_error("the prompt carries " + std::to_string(n_image_tokens) +
@@ -1088,7 +1099,7 @@ std::vector<bf16> minicpm_v_4_7_q80_npu::Impl::_encode_images(const minicpm_v_q8
         patches += (size_t)im.grid_h * im.grid_w;
         rows += image_mod->tokens_for(views.back());
     }
-    if (rows != n_image_tokens){
+    if (n_image_tokens >= 0 && rows != n_image_tokens){
         throw std::runtime_error("the prompt has " + std::to_string(n_image_tokens) + " image tokens but its " +
                                  std::to_string(views.size()) + " views produce " + std::to_string(rows));
     }
@@ -1136,6 +1147,65 @@ std::vector<bf16> minicpm_v_4_7_q80_npu::Impl::_encode_images(const minicpm_v_q8
     return image_rows;
 }
 
+int minicpm_v_4_7_q80_npu::Impl::vision_ahead_run(const void* payload, int keep){
+    const auto* p = static_cast<const minicpm_v_q80_image_payload_t*>(payload);
+    if (p == nullptr || p->images.empty()){
+        batch_error = "vision_ahead: the payload holds no images";
+        return -1;
+    }
+    this->vision_ahead_drop(payload);
+    if ((int)this->vision_ahead.size() >= keep){
+        batch_error = "vision_ahead: " + std::to_string(this->vision_ahead.size()) + " payloads are kept already";
+        return -1;
+    }
+    const auto prof_t = mcv_q80_prof::now();
+    vision_ahead_t e;
+    e.rows = this->_encode_images(p, -1, e.views);
+    e.payload = payload;
+    e.pixels = p->_data__processed.data();
+    e.n_pixels = p->_data__processed.size();
+    e.n_views = p->images.size();
+    const size_t rows = e.rows.size() / desc.D;
+    this->vision_ahead.push_back(std::move(e));
+    mcv_q80_prof::since("eng.vision_ahead", prof_t, "views=" + std::to_string(p->images.size()) + " rows=" + std::to_string(rows) +
+                                                    " kept=" + std::to_string(this->vision_ahead.size()));
+    return 0;
+}
+
+void minicpm_v_4_7_q80_npu::Impl::vision_ahead_drop(const void* payload){
+    if (payload == nullptr){
+        if (!this->vision_ahead.empty()){
+            mcv_q80_prof::emit("eng.vision_ahead_drop", 0.0, "all=1 dropped=" + std::to_string(this->vision_ahead.size()));
+        }
+        this->vision_ahead.clear();
+        return;
+    }
+    for (size_t i = 0; i < this->vision_ahead.size(); i++){
+        if (this->vision_ahead[i].payload == payload){
+            this->vision_ahead.erase(this->vision_ahead.begin() + (std::ptrdiff_t)i);
+            mcv_q80_prof::emit("eng.vision_ahead_drop", 0.0, "all=0 dropped=1 kept=" + std::to_string(this->vision_ahead.size()));
+            return;
+        }
+    }
+}
+
+bool minicpm_v_4_7_q80_npu::Impl::vision_ahead_take(const minicpm_v_q80_image_payload_t* p, std::vector<bf16>& rows,
+                                                    std::vector<mcv_q80::view_grid>& views){
+    for (size_t i = 0; i < this->vision_ahead.size(); i++){
+        vision_ahead_t& e = this->vision_ahead[i];
+        if (e.payload != static_cast<const void*>(p)) continue;
+        const bool same = e.pixels == p->_data__processed.data() && e.n_pixels == p->_data__processed.size() &&
+                          e.n_views == p->images.size();
+        if (same){
+            rows = std::move(e.rows);
+            views = std::move(e.views);
+        }
+        this->vision_ahead.erase(this->vision_ahead.begin() + (std::ptrdiff_t)i);
+        return same;
+    }
+    return false;
+}
+
 buffer<bf16> minicpm_v_4_7_q80_npu::Impl::get_k_cache(int layer_idx, int idx){
     this->kv_caches[layer_idx].sync_from_device();
     buffer<bf16> k_cache(desc.DK);
@@ -1167,6 +1237,7 @@ void minicpm_v_4_7_q80_npu::Impl::make_lm_head_run(){
 #endif
 
 void minicpm_v_4_7_q80_npu::Impl::npu_recover(const char* where){
+    this->vision_ahead_drop(nullptr);
 #if MINICPM_V_DECODE_ON_NPU
     static const bool off = [] { const char* e = std::getenv("FLM_MINICPM_RECOVER"); return e && std::atoi(e) == 0; }();
     if (off) return;
@@ -1540,6 +1611,7 @@ void minicpm_v_4_7_q80_npu::update_max_length(uint32_t MAX_L){
 }
 
 void minicpm_v_4_7_q80_npu::clear_context(){
+    this->_impl->vision_ahead_drop(nullptr);
     this->_impl->clear_context();
 }
 

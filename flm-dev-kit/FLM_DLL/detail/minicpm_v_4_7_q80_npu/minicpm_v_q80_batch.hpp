@@ -394,6 +394,7 @@ void minicpm_v_4_7_q80_npu::Impl::batch_update_max_length(uint32_t MAX_L){
 
 /// @brief after a failed step: no runlist is reused, and the lm_head runs are made again (as npu_recover() does for forward()'s)
 void minicpm_v_4_7_q80_npu::Impl::batch_recover(){
+    this->vision_ahead_drop(nullptr);
     try{
         for (auto& r : batch_rl){
             try { r.rl.reset(); } catch (const std::exception&){}
@@ -488,6 +489,24 @@ const char* minicpm_v_4_7_q80_npu::batch_last_error(){
     return this->_impl->batch_error.c_str();
 }
 
+int minicpm_v_4_7_q80_npu::batch_vision_ahead(const void* payload, int keep){
+    try {
+        int rc = 0;
+        mcv_q80::HostExecutor::instance().run([&] { rc = this->_impl->vision_ahead_run(payload, keep); });
+        return rc;
+    } catch (const std::exception& e){
+        this->_impl->batch_error = std::string("vision_ahead: ") + e.what();
+        header_print("FLM", e.what());
+        this->_impl->npu_recover("vision ahead");
+        return -1;
+    }
+}
+
+int minicpm_v_4_7_q80_npu::batch_vision_drop(const void* payload){
+    this->_impl->vision_ahead_drop(payload);
+    return 0;
+}
+
 static minicpm_v_4_7_q80_npu* minicpm_v_q80_batch_engine(void* e){
     return dynamic_cast<minicpm_v_4_7_q80_npu*>(static_cast<causal_lm*>(e));
 }
@@ -506,6 +525,11 @@ extern "C" const flm_batch_api* minicpm_v_4_7_q80_batch_api(void* engine){
         [](void* e, int slot) -> int { auto* m = minicpm_v_q80_batch_engine(e); return m ? m->batch_slot_length(slot) : -1; },
         [](void* e, int slot) -> int { auto* m = minicpm_v_q80_batch_engine(e); return m ? m->batch_slot_clear(slot) : -1; },
         [](void* e) -> const char* { auto* m = minicpm_v_q80_batch_engine(e); return m ? m->batch_last_error() : "not a minicpm_v_4_7_q80_npu engine"; },
+        [](void* e, const void* payload, int keep) -> int {
+            auto* m = minicpm_v_q80_batch_engine(e);
+            return m ? m->batch_vision_ahead(payload, keep) : -1;
+        },
+        [](void* e, const void* payload) -> int { auto* m = minicpm_v_q80_batch_engine(e); return m ? m->batch_vision_drop(payload) : -1; },
     };
     auto* m = minicpm_v_q80_batch_engine(engine);
     return (m != nullptr && m->batch_max_slots() >= 2) ? &api : nullptr;

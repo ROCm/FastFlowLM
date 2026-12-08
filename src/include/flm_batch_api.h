@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FLM_BATCH_API_VERSION 1
+#define FLM_BATCH_API_VERSION 2
 
 typedef struct flm_batch_api {
     uint32_t version;     ///< FLM_BATCH_API_VERSION the library was built with
@@ -50,6 +50,15 @@ typedef struct flm_batch_api {
 
     /// why the last call that returned -1 failed; never NULL
     const char* (*last_error)(void* engine);
+
+    // ---- version 2 ----
+    /// run the vision part of a later prefill() now: the engine encodes `payload` (the pointer prefill() will get) and
+    /// keeps the result, for at most `keep` payloads. A prefill() with that payload uses it instead of encoding again
+    /// (the same bits) and forgets it. The payload must stay alive and unchanged until then or until vision_drop().
+    /// returns 0; -1 on failure: nothing is kept for `payload` (last_error says why). May be NULL (not supported).
+    int (*vision_ahead)(void* engine, const void* payload, int keep);
+    /// forget what vision_ahead() kept for `payload`, or everything for NULL. returns 0. May be NULL (not supported).
+    int (*vision_drop)(void* engine, const void* payload);
 } flm_batch_api;
 
 #ifdef __cplusplus

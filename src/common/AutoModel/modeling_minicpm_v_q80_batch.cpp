@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <stdexcept>
 #if defined(__x86_64__) || defined(_M_X64)
@@ -45,6 +46,15 @@ int requested_slots() {
         return v < 1 ? 1 : v;
     }();
     return slots;
+}
+
+int vision_ahead_depth() {
+    static const int depth = [] {
+        const char* e = std::getenv("FLM_MINICPM_V_VISION_AHEAD");
+        const int v = (e != nullptr && *e) ? std::atoi(e) : 0;
+        return v <= 1 ? 0 : v;
+    }();
+    return depth;
 }
 
 int sample_threads(int slots) {
@@ -153,7 +163,7 @@ engine_view::engine_view(causal_lm* engine, int serial_vocab) : engine_(engine),
     api_ = found.first;
     handle_ = found.second;
     if (api_ != nullptr) {
-        if (api_->struct_size < sizeof(flm_batch_api) || api_->version < 1) {
+        if (api_->struct_size < offsetof(flm_batch_api, vision_ahead) || api_->version < 1) {
             header_print("WARNING", "the engine's batch table is too old, driving it as one slot");
             api_ = nullptr;
         } else {
@@ -191,6 +201,21 @@ int engine_view::length(int slot) {
     return api_->slot_length(handle_, slot);
 }
 
+bool engine_view::has_vision_ahead() const {
+    return api_ != nullptr && api_->version >= 2 && api_->struct_size >= sizeof(flm_batch_api) &&
+           api_->vision_ahead != nullptr && api_->vision_drop != nullptr;
+}
+
+bool engine_view::vision_ahead(const void* payload, int keep) {
+    if (api_->vision_ahead(handle_, payload, keep) == 0) return true;
+    header_print("WARNING", "vision ahead failed (the request encodes its pictures in its own prefill): " << api_->last_error(handle_));
+    return false;
+}
+
+void engine_view::vision_drop(const void* payload) {
+    api_->vision_drop(handle_, payload);
+}
+
 void engine_view::clear(int slot) {
     if (api_ == nullptr) {
         this->engine_->clear_context();
@@ -222,6 +247,14 @@ batcher::batcher(MiniCPM_V_Q80& model, int slots, std::function<void()> on_open)
                 this->has_text_[(size_t)id] = true;
             } catch (const std::exception&) {
             }
+        }
+    }
+    if (vision_ahead_depth() > 1) {
+        if (this->engine_.has_vision_ahead()) {
+            this->ahead_ = vision_ahead_depth();
+            header_print("FLM", "FLM_MINICPM_V_VISION_AHEAD: " << this->ahead_ << " jobs' pictures per vision group");
+        } else {
+            header_print("WARNING", "FLM_MINICPM_V_VISION_AHEAD: the engine cannot encode pictures ahead; off");
         }
     }
     const int samplers = sample_threads(this->slots_);
@@ -316,6 +349,7 @@ void batcher::loop() {
         if (s.j) left.push_back(s.j);
         s = slot_t{};
     }
+    if (this->ahead_ > 0) this->engine_.vision_drop(nullptr);
     for (auto& j : left) {
         this->fail_job(*j, 503, false, "The model was unloaded");
         {
@@ -340,6 +374,7 @@ void batcher::open() {
 }
 
 void batcher::close() {
+    if (this->ahead_ > 0) this->engine_.vision_drop(nullptr);
     if (!this->poisoned()) {
         try {
             for (int s = 0; s < this->slots_; s++) this->engine_.clear(s);
@@ -351,6 +386,11 @@ void batcher::close() {
     const stats_t& s = this->session_stats_;
     header_print("FLM", "batch session: " << s.shots << " shot(s), " << s.steps << " decode step(s), mean active slots "
                         << s.mean_active());
+    if (this->ahead_ > 0) {
+        header_print("FLM", "batch session: vision ahead " << this->ahead_done_ << " job(s), " << this->ahead_failed_ << " failed");
+        this->ahead_done_ = 0;
+        this->ahead_failed_ = 0;
+    }
     {
         std::lock_guard<std::mutex> lock(this->queue_mutex_);
         this->stats_.shots += s.shots;
@@ -414,7 +454,35 @@ int batcher::sample(job& j, const bf16* row) {
     return j.sampler.sample(logits, nullptr, nullptr);
 }
 
+void batcher::encode_ahead() {
+    std::vector<std::shared_ptr<job>> picks;
+    {
+        std::lock_guard<std::mutex> lock(this->queue_mutex_);
+        for (const auto& q : this->queue_) {
+            if ((int)picks.size() >= this->ahead_ - 1) break;
+            if (q->has_payload && !q->vision_ahead) picks.push_back(q);
+        }
+    }
+    for (auto& q : picks) {
+        if (q->abandoned.load() || q->is_cancelled()) continue;
+        if (!this->engine_.vision_ahead(&q->payload, this->ahead_)) {
+            this->ahead_failed_++;
+            return;
+        }
+        this->ahead_done_++;
+        std::lock_guard<std::mutex> lock(this->queue_mutex_);
+        q->vision_ahead = true;
+    }
+}
+
 void batcher::admit(std::shared_ptr<job> j, std::vector<std::shared_ptr<job>>& finished) {
+    struct ahead_guard {
+        batcher& b;
+        job& j;
+        ~ahead_guard() {
+            if (j.vision_ahead) b.engine_.vision_drop(&j.payload);
+        }
+    } drop_ahead{*this, *j};
     if (this->poisoned()) {
         this->fail_job(*j, 500, true, "Inference failed; unload/reload is required because the model is poisoned");
         finished.push_back(j);
@@ -455,6 +523,7 @@ void batcher::admit(std::shared_ptr<job> j, std::vector<std::shared_ptr<job>>& f
             this->release(s, finished);
             return;
         }
+        if (this->ahead_ > 1 && j->has_payload && !j->vision_ahead) this->encode_ahead();
         buffer<bf16> y = this->prefill(*j);
         if (y.size() == 0 || j->is_cancelled()) {
             {

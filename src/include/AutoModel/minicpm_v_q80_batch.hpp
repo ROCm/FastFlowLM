@@ -28,6 +28,10 @@ namespace minicpm_v_q80_batch {
 /// \brief FLM_MINICPM_V_BATCH: slots asked for; 1 (the default) or less keeps today's one-request-at-a-time path
 int requested_slots();
 
+/// \brief FLM_MINICPM_V_VISION_AHEAD=k: a prefill whose pictures were not encoded yet first encodes the pictures of up to k - 1
+///        waiting jobs too, so the NPU stays on the vision design for the whole group. 0 or 1 (the default): off.
+int vision_ahead_depth();
+
 /// \brief One request in the batch
 struct job {
     // ---- written by the request thread before submit(), read-only afterwards ----
@@ -63,6 +67,9 @@ struct job {
     int slot = -1;
     std::chrono::steady_clock::time_point t_submit, t_admit, t_first, t_done;
 
+    // ---- NPU thread only (set under the batcher's queue lock) ----
+    bool vision_ahead = false;      ///< the engine may hold this job's vision rows (vision_drop forgets them)
+
     /// \brief request thread: wait until prefill is done; false if the job ended first
     bool wait_admitted();
     /// \brief request thread: move the new output tokens to `into`; false once the job is done and all are taken
@@ -82,6 +89,12 @@ public:
     int length(int slot);
     void clear(int slot);
     bool serial() const { return api_ == nullptr; }
+    /// \brief the engine's table has vision_ahead / vision_drop
+    bool has_vision_ahead() const;
+    /// \brief false if the engine kept nothing (the job's prefill then encodes its pictures itself)
+    bool vision_ahead(const void* payload, int keep);
+    /// \brief payload nullptr: forget everything
+    void vision_drop(const void* payload);
 
 private:
     causal_lm* engine_;
@@ -156,6 +169,8 @@ private:
     void open();
     void close();
     void admit(std::shared_ptr<job> j, std::vector<std::shared_ptr<job>>& finished);
+    /// \brief encode the pictures of up to ahead_ - 1 waiting jobs (in queue order) whose vision is not done yet
+    void encode_ahead();
     void step(std::vector<std::shared_ptr<job>>& finished);
     buffer<bf16> prefill(job& j);
     int sample(job& j, const bf16* row);
@@ -179,6 +194,8 @@ private:
     std::vector<slot_t> slot_;
     int active_ = 0;
     bool open_ = false;
+    int ahead_ = 0;             ///< FLM_MINICPM_V_VISION_AHEAD, 0 when off or the engine cannot
+    long long ahead_done_ = 0, ahead_failed_ = 0;
 
     std::mutex host_mutex_;
     mutable std::mutex queue_mutex_;

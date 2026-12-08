@@ -157,6 +157,7 @@ struct minicpm_v_4_7_q80_npu::Impl{
     void _vision_warm_up();
     /// @brief encode the payload's views into [rows][D] bf16 rows for the prompt's
     ///        image_token_id positions; fills `views` with the payload's grids
+    ///        (n_image_tokens < 0: no check against the prompt)
     std::vector<bf16> _encode_images(const minicpm_v_q80_image_payload_t* p, int n_image_tokens,
                                      std::vector<mcv_q80::view_grid>& views);
     void _set_rope_rms_weights(int idx);
@@ -230,6 +231,22 @@ struct minicpm_v_4_7_q80_npu::Impl{
     void batch_build_runlist(batch_runlist_t& r, const std::vector<int>& slots);
     void batch_write_rope(std::vector<buffer<bf16>>& rope, int idx);
     void batch_recover();
+
+    // ---- vision ahead (flm_batch_api.h version 2, FLM_MINICPM_V_VISION_AHEAD in the app) ----
+    /// @brief the vision rows of a payload whose prefill has not run yet
+    struct vision_ahead_t {
+        const void* payload = nullptr;
+        const bf16* pixels = nullptr;           //!< the payload's pixel buffer and sizes when it was encoded: a reused address does not match
+        size_t n_pixels = 0;
+        size_t n_views = 0;
+        std::vector<bf16> rows;
+        std::vector<mcv_q80::view_grid> views;
+    };
+    std::vector<vision_ahead_t> vision_ahead;
+    int vision_ahead_run(const void* payload, int keep);
+    void vision_ahead_drop(const void* payload);
+    /// @brief moves the kept rows of `p` out (and forgets them); false if none are kept for it
+    bool vision_ahead_take(const minicpm_v_q80_image_payload_t* p, std::vector<bf16>& rows, std::vector<mcv_q80::view_grid>& views);
 
     // ---- b2 (minicpm_v_q80_batch_rows.hpp): layer_rows<B>.xclbin runs every layer once for B rows ----
     int b2_rows = 0;                            //!< B of the loaded layer_rows xclbin; 0 = off (steps run on layer_batch.xclbin, one row per run)

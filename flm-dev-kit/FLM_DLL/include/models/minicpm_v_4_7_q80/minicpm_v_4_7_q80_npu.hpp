@@ -133,6 +133,8 @@ public:
     int batch_slot_length(int slot);
     int batch_slot_clear(int slot);
     const char* batch_last_error();
+    int batch_vision_ahead(const void* payload, int keep);
+    int batch_vision_drop(const void* payload);
 
     // ----------------------------------------------------------------------
     // Vision preprocessing parameters.
