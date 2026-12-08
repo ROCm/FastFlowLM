@@ -67,6 +67,7 @@ The quickstart guide below will help you install these requirements.
 - Ubuntu 25.10
 - Ubuntu 26.04
 - Arch Linux
+- ALT Linux (Sisyphus)
 - Other (Generic Linux)
 
 ---
@@ -161,6 +162,38 @@ xrt-smi examine
 If `flm validate` passes but `flm run` fails with `No such device with index '0'`, XRT does not see a device. Make sure `xrt-plugin-amdxdna` is installed and `xrt-smi examine` lists the NPU.
 
 > **Arch firmware note:** Some `linux-firmware-other` versions ship both 1.0 and 1.1 NPU firmware for `17f0_10`. On stock Linux 6.19, forcing `npu.sbin.zst` to 1.1 firmware can make the NPU disappear because the in-tree driver expects the older firmware protocol. Use `amdxdna-dkms` or a newer kernel that supports the protocol-7 firmware path, then verify `flm validate` reports firmware `1.1.x`.
+
+---
+
+### ALT Linux (Sisyphus)
+
+FastFlowLM is packaged in the ALT Linux **Sisyphus** repository, together with the XRT userspace stack (`xdna-driver`). No third-party repositories are needed.
+
+#### 1. Check the requirements
+
+- Kernel **7.0+** with the in-tree `amdxdna` driver (Sisyphus `kernel-image-7.x`).
+- NPU firmware **1.1.0.0 or later**, provided by the `firmware-linux` package.
+
+#### 2. Install FastFlowLM and the XRT stack
+
+```sh
+sudo apt-get update
+sudo apt-get install fastflowlm
+```
+
+This installs `flm` into `/usr/bin`, the engine libraries into `/usr/lib64/fastflowlm`, and the model metadata into `/usr/share/flm`. The `xrt-plugin-amdxdna` package connects XRT to the in-kernel `amdxdna` driver and also installs `/etc/security/limits.d/99-amdxdna.conf`, which raises the memlock limit for the `render` group.
+
+#### 3. Reboot
+
+Reboot to load the new driver and firmware, and to apply the memlock limits (re-login is enough for the limits change).
+
+#### 4. Verify
+
+```sh
+xrt-smi examine
+flm validate
+flm run llama3.2:1b
+```
 
 ---
 
