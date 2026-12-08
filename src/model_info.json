@@ -7367,5 +7367,25 @@
             "xetHash": "97b28bf035857e1d2c9ada24810a7a02c9044d586e7174a322c4861a87f9ae61",
             "path": "vision_weight.q4nx"
         }
+    ],
+    "qwen4-dflash2:35b-a3b": [
+        {
+            "type": "file",
+            "oid": "c8f39fc924b774e60c842c875cde46ed541d241f",
+            "size": 2099,
+            "path": "config.json"
+        },
+        {
+            "type": "file",
+            "oid": "1c7f1dbfe07cedd39c73f70716ae3150ca3ba8d8",
+            "size": 425045472,
+            "lfs": {
+                "oid": "4c4e0674bea725586f3d4c08288bd9c16420427f2d2a7881bf80eaf563d85c21",
+                "size": 425045472,
+                "pointerSize": 134
+            },
+            "xetHash": "051cc3299ad70873d75b3c89c127dd44d5a57abe159589dfb1bbe4b09d12fdb7",
+            "path": "dflash_weight.q4nx"
+        }
     ]
 }

@@ -863,6 +863,12 @@
         "xclbins-Qwen4_prefill_overlay"
       ]
     },
+    "Qwen4/verify_layer": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen4_verify_layer"
+      ]
+    },
     "SMOLVLA/expert": {
       "model_types": [],
       "artifacts": [
