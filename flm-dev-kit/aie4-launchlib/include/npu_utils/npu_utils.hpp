@@ -61,10 +61,15 @@
 #include <xrt/xrt_bo.h>
 #include <xrt/xrt_device.h>
 #include <xrt/xrt_hw_context.h>
+#ifdef _WIN32
+#include <xrt/experimental/xrt_ini.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <format>
@@ -165,6 +170,28 @@ inline constexpr size_t default_max_runs = 1u << 20;
 /// qwen3.5-2B in p128's call 32 after the vision tower (1 in ~580 tower + p128 loops).
 inline constexpr size_t xrt_chain_runs = 24, chain_hang_run = 8;
 
+namespace detail {
+/// Windows: XRT's MCDM residency controller evicts the BOs of every command not run since the last OS
+/// trim. After ~8 s of NPU idle (two trims with no submit) that is every BO of the engine (qwen3.6: 126
+/// BOs, 20.2 GB), and the next large submit (a decode runlist) IOMMU-faults on the NPU: uC 0 in wait_tcts
+/// on a shim's answer, ERT_CMD_STATE_TIMEOUT (2026-12-05, internal notes finding F).
+/// flm.exe (FastFlowLM #1221) and corelib turn it off; this does it for every program that loads an
+/// engine. Set at load, before the process opens a device: XRT reads the key once, after that set()
+/// throws. It also throws when flm.exe set the key already, so the result is only reported (FLM_NPU_LOG).
+#ifdef _WIN32
+inline const bool residency_controller_off = [] {
+  try {
+    xrt::ini::set("Runtime.disable_residency_controller", "true");
+    return true;
+  } catch (...) {
+    return false; // the key was read already: set by flm.exe, or the process opened a device first
+  }
+}();
+#else
+inline const bool residency_controller_off = true; // Linux has no residency controller
+#endif
+} // namespace detail
+
 /// Calls made at run time, each on an app of create_dynamic_app (run as one
 /// xrt::runlist, or a few in order, like npu_runlist).
 class npu_dynamic_list {
@@ -235,7 +262,13 @@ public:
   /// uCs). Keep it true: a uC with no work in a call of a runlist can end in ERT_CMD_STATE_TIMEOUT (STEP 7e).
   npu_app_manager(xrt::device &device, std::string package_dir, size_t max_runs = default_max_runs,
                   bool fill_idle_ucs = true)
-      : device_(device), package_dir_(std::move(package_dir)), max_runs_(max_runs), fill_idle_ucs_(fill_idle_ucs) {}
+      : device_(device), package_dir_(std::move(package_dir)), max_runs_(max_runs), fill_idle_ucs_(fill_idle_ucs) {
+    // odr-use keeps the load-time initializer in every engine library
+    if (std::getenv("FLM_NPU_LOG"))
+      std::fprintf(stderr, "[npu_utils] XRT residency controller: %s\n",
+                   detail::residency_controller_off ? "disabled at load"
+                                                    : "key read before load (set by the host, e.g. flm.exe)");
+  }
   npu_app_manager(const npu_app_manager &) = delete;
   npu_app_manager &operator=(const npu_app_manager &) = delete;
 
