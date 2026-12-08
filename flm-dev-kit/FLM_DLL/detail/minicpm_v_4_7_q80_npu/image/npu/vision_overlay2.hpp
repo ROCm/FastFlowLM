@@ -122,6 +122,8 @@ inline void gen_switch(npu_sequence& seq, int to, int from) {
 
 constexpr uint32_t OPC_WRITE = 0, OPC_BLOCKWRITE = 1, OPC_MASKWRITE = 3;
 constexpr size_t WRITE_WORDS = 6, MASKWRITE_WORDS = 7;
+/// HRX rejects a blockwrite of fewer than 3 data words ("BLOCKWRITE operation is truncated"); shorter runs stay write32s
+constexpr uint32_t MIN_BLOCKWRITE_WORDS = 3;
 
 /// Registers a run of write32s may be merged over: stream switch (core / shim, memtile) and BDs (core, memtile).
 /// BDs are 0x20 apart; a merged run stays inside one BD, as aiecc writes them.
@@ -150,10 +152,14 @@ inline std::vector<uint32_t> merge_writes(const uint32_t* ops, size_t n, uint32_
     uint32_t run_len = 0, run_addr = 0, run_group = 0;
     auto close_run = [&] {
         if (run_len == 0) return;
-        if (run_len == 1) {
-            const uint32_t value = out[run_start + 4];
+        if (run_len < MIN_BLOCKWRITE_WORDS) {
+            const std::vector<uint32_t> values(out.begin() + run_start + 4, out.end());
             out.resize(run_start);
-            out.insert(out.end(), {OPC_WRITE, 0, run_addr, 0, value, (uint32_t)(WRITE_WORDS * 4)});
+            for (uint32_t k = 0; k < run_len; k++) {
+                const uint32_t addr = run_addr + 4 * k;
+                out.insert(out.end(), {OPC_WRITE, 0, addr, 0, values[k], (uint32_t)(WRITE_WORDS * 4)});
+            }
+            out_count += run_len - 1;
         } else {
             out[run_start + 3] = (4 + run_len) * 4;
         }
