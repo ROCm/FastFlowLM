@@ -815,11 +815,6 @@ else()
     target_compile_options(flm PUBLIC /arch:AVX2)
 endif()
 
-# The sampler copies the whole vocabulary's logits from bf16 to fp32 for every token it does not pick greedily.
-# Without this it takes the one-element-at-a-time loop: 0.75 ms per token for MiniCPM-V 4.7's 248k vocabulary on a
-# Ryzen AI MAX+ 395, 6% of a decode step on oga-hipep, against 0.016 ms eight at a time.
-target_compile_definitions(flm PUBLIC USEAVX2=1)
-
 # ———————————————————————————————————————————————
 # Link tokenizers-cpp libraries
 # ———————————————————————————————————————————————
