@@ -38,7 +38,7 @@ TARGET = $(LIB_DIR)/liblfm3_npu.so
 CXX := g++-13
 include ../../flags.mk
 CXX_FLAGS := -std=c++20 -fPIC -Wall -O3 -fopenmp
-CXX_FLAGS += $(FLM_MARCH) -ffast-math
+CXX_FLAGS += $(FLM_MARCH) -mavx512bf16 -mclflushopt -ffast-math
 CXX_FLAGS += -fmax-errors=1
 CXX_FLAGS += -I../../include
 ifeq ($(FLM_USE_HRX),1)
@@ -74,7 +74,11 @@ LDFLAGS += -L$(XRT_ROOT)/lib
 endif
 LDFLAGS += -Wl,-rpath,'$$ORIGIN:$$ORIGIN/../lib'
 LDFLAGS += -fopenmp
+ifeq ($(FLM_USE_HRX),1)
+LDFLAGS += -L../../../../src/lib/hrx -Wl,-rpath,'$$ORIGIN/../../../../../src/lib/hrx'
+else
 LDFLAGS += -L../../../../src/lib/xrt
+endif
 LDFLAGS += -L../../build/lib
 ifeq ($(FLM_USE_HRX),1)
 LDFLAGS += $(HRX_LIBS)

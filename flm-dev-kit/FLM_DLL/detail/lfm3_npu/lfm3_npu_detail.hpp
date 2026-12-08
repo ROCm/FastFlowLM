@@ -60,11 +60,11 @@ struct lfm3_npu::Impl {
     bool stage_attn_swa = false;             ///< sliding-window layers on attn.xclbin
     int npu_prefill_min = 128;               ///< shorter prompts stay on the host (the fixed per-layer dequant cost dominates)
 
-    /// proj buffers are device BOs when an NPU stage is on (prefill dequant or decode layer), so the kernels can read them
-    bool proj_on_device() const { return pctx != nullptr || decode_npu; }
+    /// proj buffers are device BOs when an NPU stage reads them (prefill dequant or decode layer)
+    bool proj_on_device() const { return pctx != nullptr || layer_mgr != nullptr; }
     buffer<u8> alloc_proj(size_t bytes) {
         if (pctx) return pctx->dq_mgr->create_bo_buffer<u8>(bytes);
-        if (decode_npu) return layer_mgr->create_bo_buffer<u8>(bytes);
+        if (layer_mgr) return layer_mgr->create_bo_buffer<u8>(bytes);
         return buffer<u8>(bytes);
     }
     void sync_proj(buffer<u8>& proj) { if (proj_on_device()) proj.sync_to_device(); }
@@ -78,12 +78,16 @@ struct lfm3_npu::Impl {
     bool decode_verify = false;
     npu_app_manager* layer_mgr = nullptr;
     npu_app conv_app, attn_full_app, attn_swa_app, lm_app;
+    std::vector<npu_app> conv_apps;          ///< pre-built conv sequences for all R = K-1 cyclic ring positions (0..R-1)
+    std::vector<std::vector<flm_rt::run>> conv_runs; ///< [layer][ring_pos] pre-created runs (zero per-token run/ELF overhead)
     std::unique_ptr<lfm3_npu_sequence> dseq;
     std::vector<buffer<bf16>> d_rms;         ///< per layer: operator | post_operator | ffn | post_ffn norms (4 x D)
     std::vector<buffer<bf16>> d_taps;        ///< per conv layer: conv taps [K][D]
     std::vector<buffer<bf16>> d_ring;        ///< per conv layer: history ring [K-1][D], slot = position % (K-1)
     std::vector<float> d_gate_h;             ///< scratch: the normed layer input as fp32 (multiple of 16 long)
     std::vector<std::vector<float>> d_gate_w; ///< per attention layer: the gate projection [heads][D] as fp32 (exact bf16 values)
+    std::vector<uint16_t> d_x_host, d_rope_tab; ///< pre-allocated per-token scratch (zero heap allocs in decode_token)
+    std::vector<float> d_cs, d_sn;
     std::vector<buffer<bf16>> d_rope;        ///< per attention layer: cos[DH/2] sin[DH/2] q_norm[DH] k_norm[DH] (cos/sin rewritten per token)
     /// where the KV caches are authoritative: the host mapping or the device (after NPU decode steps wrote rows)
     /// per attention layer: who holds the current K/V rows, the host mapping or the device (0 host, 1 device)

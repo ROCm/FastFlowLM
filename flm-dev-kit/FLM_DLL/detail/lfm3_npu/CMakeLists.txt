@@ -48,13 +48,16 @@ endif()
 # ———————————————————————————————————————————————
 # Gather your sources
 # ———————————————————————————————————————————————
-file(GLOB SOURCES
+file(GLOB SOURCES CONFIGURE_DEPENDS
     "*.cpp"
 )
 
 # Only include the specific headers needed for lfm3_npu
 set(HEADERS
     "lfm3_npu_detail.hpp"
+    "lfm3_cpu.hpp"
+    "lfm3_model_def.hpp"
+    "lfm3_prefill.hpp"
 )
 
 
@@ -91,11 +94,15 @@ target_compile_definitions(lfm3_npu PUBLIC
     __WINDOWS__
 )
 
-# Enhanced compiler options for AVX2
+# Enhanced compiler options for AVX-512 + OpenMP
+find_package(OpenMP)
 target_compile_options(lfm3_npu PUBLIC
-    $<$<BOOL:${MSVC}>:/arch:AVX512 /O2 /fp:fast>
+    $<$<BOOL:${MSVC}>:/arch:AVX512 /O2 /fp:fast /openmp>
     $<$<NOT:$<BOOL:${MSVC}>>:-mavx512f -mavx512vl -mavx512bw -mavx512dq -mfma -O2>
 )
+if(OpenMP_CXX_FOUND AND NOT MSVC)
+    target_link_libraries(lfm3_npu PUBLIC OpenMP::OpenMP_CXX)
+endif()
 
 # HRX uses the dynamic CRT, the same one as flm and hrx. std::codecvt::id
 # then stays in msvcp140.dll, so WINDOWS_EXPORT_ALL_SYMBOLS does not publish it.
