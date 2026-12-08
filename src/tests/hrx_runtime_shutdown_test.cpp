@@ -10,6 +10,7 @@
 ///       process exit does not call hrx_gpu_shutdown() a second time.
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 #include "hrx_cpp/hrx_cpp.hpp"
 
@@ -19,6 +20,8 @@ int init_calls = 0, shutdown_calls = 0, stream_creates = 0, stream_releases = 0,
 bool init_already_exists = false;  // hrx_gpu_initialize() as when another module opened HRX first
 bool shutdown_fails = false;
 bool open = false;                 // initialized and not shut down
+int syncs = 0;
+int syncs_at_exe_release = -1;     // syncs seen when the last executable was released
 char status_storage[2];            // non-null statuses: [0] already exists, [1] internal error
 hrx_status_t make(int which) { return reinterpret_cast<hrx_status_t>(&status_storage[which]); }
 }  // namespace fake
@@ -47,8 +50,14 @@ hrx_status_t hrx_stream_create(hrx_device_t, uint32_t, hrx_stream_t* stream) {
     return nullptr;
 }
 void hrx_stream_release(hrx_stream_t) { fake::stream_releases++; }
-hrx_status_t hrx_stream_synchronize(hrx_stream_t) { return nullptr; }
-void hrx_executable_release(hrx_executable_t) { fake::exe_releases++; }
+hrx_status_t hrx_stream_synchronize(hrx_stream_t) {
+    fake::syncs++;
+    return nullptr;
+}
+void hrx_executable_release(hrx_executable_t) {
+    fake::exe_releases++;
+    fake::syncs_at_exe_release = fake::syncs;
+}
 hrx_status_code_t hrx_status_code(hrx_status_t s) {
     return s == fake::make(0) ? HRX_STATUS_ALREADY_EXISTS : HRX_STATUS_INTERNAL;
 }
@@ -93,6 +102,7 @@ int main() {
 
     CHECK(r.shutdown() == shutdown_status::not_open);
     CHECK(fake::shutdown_calls == 0);
+    CHECK(std::strcmp(hrx::shutdown_status_name(shutdown_status::not_owner), "not_owner") == 0);
 
 #ifdef EXPECT_UNSUPPORTED
     hrx::rt();
@@ -124,9 +134,13 @@ int main() {
     }
     CHECK(r.shutdown() == shutdown_status::busy);
     CHECK(fake::open && r.ok && fake::shutdown_calls == 2);
-    hrx::exe_cache()["busy"].refs = 0;
+    {
+        std::lock_guard<std::mutex> lk(hrx::exe_cache_mu());
+        hrx::exe_cache()["busy"].refs = 0;
+    }
     CHECK(r.shutdown() == shutdown_status::released);
     CHECK(fake::exe_releases == 1 && hrx::exe_cache().empty() && fake::shutdown_calls == 3);
+    CHECK(fake::syncs_at_exe_release == fake::syncs && fake::syncs > 0);  // synchronized before the release
 
     // hrx_gpu_shutdown() failing still resets the Runtime, so the next rt() opens it again.
     hrx::rt();

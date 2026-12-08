@@ -71,12 +71,14 @@ enum class shutdown_status {
     released,     ///< stream released and hrx_gpu_shutdown() called: the device memory and the accel fd are back
     not_open,     ///< nothing was open
     not_owner,    ///< another module's hrx_gpu_initialize() opened the device, so only that module may close it
-    busy,         ///< executables in exe_cache() are still referenced
+    busy,         ///< executables in exe_cache() are still referenced. Only executables built through this header
+                  ///< count: engines build their own and are not visible here, so in flm this never fires.
     unsupported,  ///< this Runtime is not the only one in the process (Windows, or a copy that is not GNU-unique)
-    failed,       ///< hrx_gpu_shutdown() reported an error; the stream is released and the Runtime reset anyway
+    failed,       ///< hrx_gpu_shutdown() reported an error; the stream is released and the Runtime reset anyway.
+                  ///< Ownership is given up too, so if HRX stayed open, later calls return not_owner until exit.
 };
 
-inline const char* to_string(shutdown_status s) {
+inline const char* shutdown_status_name(shutdown_status s) {
     switch (s) {
     case shutdown_status::released: return "released";
     case shutdown_status::not_open: return "not_open";
@@ -135,7 +137,9 @@ public:
     /// \note Call it only once every FLM model, engine, buffer and run has been destroyed, from one thread, with
     ///       nothing loading. HRX cannot report live objects, and the engines' buffer registry has a different
     ///       layout from this header's, so this cannot check for them; a model still alive would lose its device.
-    ///       The next rt() opens the device again. Linux only: on Windows every engine DLL holds its own Runtime
+    ///       The next rt() opens the device again, and must come from this module (flm: require_npu_device())
+    ///       before any engine runs: an engine's own ensure() re-opens it unowned, and later calls then return
+    ///       shutdown_status::not_owner. Linux only: on Windows every engine DLL holds its own Runtime
     ///       and stream, which this module cannot release, so it returns shutdown_status::unsupported.
     /// \return what was done; only shutdown_status::released means the fd is closed
     shutdown_status shutdown();
@@ -551,6 +555,8 @@ inline shutdown_status Runtime::shutdown() {
     // No check of buf_coh() here: the engines are built from the dev kit's copy of this header, whose BufCoh
     // differs, and on Linux buf_coh()'s static is GNU-unique. Using it from this module would bind every
     // engine to a map of this module's BufCoh. Only exe_cache() is checked, which no engine has.
+    // Nothing may be in flight once the executables go.
+    if (stream) hrx_report(hrx_stream_synchronize(stream), "Runtime::shutdown hrx_stream_synchronize");
     std::vector<hrx_executable_t> unowned;
     {
         std::lock_guard<std::mutex> lk(exe_cache_mu());
@@ -564,7 +570,6 @@ inline shutdown_status Runtime::shutdown() {
         exe_cache().clear();
     }
     for (hrx_executable_t exe : unowned) hrx_executable_release(exe);
-    if (stream) hrx_report(hrx_stream_synchronize(stream), "Runtime::shutdown hrx_stream_synchronize");
     return release() ? shutdown_status::released : shutdown_status::failed;
 }
 
