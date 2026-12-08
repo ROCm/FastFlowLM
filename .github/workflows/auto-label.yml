@@ -33,6 +33,8 @@ name: Auto-label
 #     pull_request_target in public repositories unless a policy allows it,
 #     and without one pull requests are not labelled
 #   - the labels: run this workflow by hand, action sync-labels, dry run off
+#   - try it by hand (action label, dry run on) on a few items, then set the
+#     repository variable AUTO_LABEL_LIVE to true to label new items
 #   - optional: the variable AUTO_LABEL_MODEL (default qwen4:35b-a3b), the
 #     model the runner's flm serve has
 
@@ -69,9 +71,12 @@ concurrency:
 
 jobs:
   label:
+    # New issues and pull requests are labelled only once the repository
+    # variable AUTO_LABEL_LIVE is true; by hand it always runs (dry run by default).
     if: >-
       github.repository == 'ROCm/FastFlowLM' &&
-      (github.event_name == 'workflow_dispatch' || github.event.sender.type != 'Bot')
+      (github.event_name == 'workflow_dispatch' ||
+       (vars.AUTO_LABEL_LIVE == 'true' && github.event.sender.type != 'Bot'))
     runs-on: [self-hosted, auto-label]
     # a backfill runs one item at a time, about 6 s each
     timeout-minutes: 180
