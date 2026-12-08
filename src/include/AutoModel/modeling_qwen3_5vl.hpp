@@ -104,6 +104,8 @@ private:
 
 protected:
     qwen3_5vl_vision_geometry_t vision_geometry;
+    bool qwen4_template_ = false;
+    std::string qwen4_reasoning_effort_ = "high";
 
 public:
     Qwen3_5VL(flm_rt::device* npu_device_inst);
@@ -147,6 +149,7 @@ public:
         if (parameter_name == "enable_think") {
             try {
                 this->enable_think = std::any_cast<bool>(value);
+                if (this->qwen4_template_) this->qwen4_reasoning_effort_ = "high";
                 return true;
             } catch (const std::bad_any_cast&) {
                 return false;
@@ -156,6 +159,19 @@ public:
             std::string reasoning_effort;
             try {
                 reasoning_effort = std::any_cast<std::string>(value);
+                if (this->qwen4_template_) {
+                    if (reasoning_effort == "none" || reasoning_effort == "off") {
+                        this->enable_think = false;
+                        return true;
+                    }
+                    if (reasoning_effort == "minimal") reasoning_effort = "low";
+                    if (reasoning_effort == "medium") reasoning_effort = "high";
+                    if (reasoning_effort != "low" && reasoning_effort != "high" && reasoning_effort != "xhigh")
+                        return false;
+                    this->enable_think = true;
+                    this->qwen4_reasoning_effort_ = reasoning_effort;
+                    return true;
+                }
                 if (reasoning_effort == "high" || reasoning_effort == "medium" || reasoning_effort == "low") 
                     this->enable_think = true;
                 else if (reasoning_effort == "none") 

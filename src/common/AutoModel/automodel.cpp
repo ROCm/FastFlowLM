@@ -136,8 +136,29 @@ nlohmann::json AutoModel::_shared_setup_tokenizer(std::string model_path) {
         header_print("ERROR", "eos_token is null in tokenizer_config.json");
         exit(1);
     }
+    auto& template_source = tokenizer_config["chat_template"].get_ref<std::string&>();
+    if (this->lm_config && this->lm_config->get<std::string>("model_type", "") == "qwen4_moe") {
+        // Minja lacks Jinja's attribute sort. Positions already index the call IDs,
+        // so visit them in order and preserve the arrival order of tied results.
+        constexpr std::string_view sort_tool_results =
+            "{%- set order.pending = order.pending | sort(attribute='position') -%}";
+        const auto sort_start = template_source.find(sort_tool_results);
+        if (sort_start != std::string::npos) {
+            template_source.replace(sort_start, sort_tool_results.size(),
+                R"jinja({%- set sorted = namespace(items=[]) -%}
+{%- for position in range(order.call_ids | length) -%}
+    {%- for item in order.pending -%}
+        {%- if item.position == position -%}
+            {%- set sorted.items = sorted.items + [item] -%}
+        {%- endif -%}
+    {%- endfor -%}
+{%- endfor -%}
+{%- set order.pending = sorted.items -%})jinja");
+        }
+    }
+
     this->chat_tmpl = std::make_unique<minja::chat_template>(
-        tokenizer_config["chat_template"],
+        template_source,
         this->has_bos_token ? tokenizer_config["bos_token"] : "",
         tokenizer_config["eos_token"]
     );
@@ -181,7 +202,7 @@ nlohmann::json AutoModel::_shared_setup_tokenizer(std::string model_path) {
     }
     this->user_system_prompt = "";
     this->extra_context["user_system_prompt"] = this->user_system_prompt;
-    this->_detect_chat_format(tokenizer_config["chat_template"].get<std::string>());
+    this->_detect_chat_format(template_source);
     return tokenizer_config;
 }
 

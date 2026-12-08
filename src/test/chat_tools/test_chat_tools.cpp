@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -2035,6 +2036,151 @@ void test_penalty_free_spans() {
     CHECK(!token_ban_constraint(64, {7}).penalty_free());
 }
 
+// Tool call arguments for the Gemma4 templates, which render only an object (or null)
+void test_gemma4_template_messages() {
+    std::printf("gemma4 template gets tool call arguments as an object, or a reason it cannot\n");
+    auto call = [](json arguments) {
+        return json::array({{{"role", "user"}, {"content", "hi"}},
+                            {{"role", "assistant"}, {"content", ""},
+                             {"tool_calls", json::array({{{"type", "function"},
+                                                          {"function", {{"name", "f"}, {"arguments", arguments}}}}})}}});
+    };
+    auto arguments = [](const json& messages) { return messages[1]["tool_calls"][0]["function"]["arguments"]; };
+    CHECK(arguments(gemma4_template_messages(call("{\"a\":null,\"b\":{\"c\":1}}"))) ==
+          (json{{"a", nullptr}, {"b", {{"c", 1}}}}));
+    CHECK(arguments(gemma4_template_messages(call(""))) == json::object());
+    CHECK(arguments(gemma4_template_messages(call(json{{"a", 1}}))) == (json{{"a", 1}}));
+    CHECK(arguments(gemma4_template_messages(call(nullptr))).is_null());
+    // messages without calls are left as they are
+    const json plain = json::array({{{"role", "user"}, {"content", "hi"}}});
+    CHECK(gemma4_template_messages(plain) == plain);
+    for (const json bad : {json("oops"), json("[1]"), json("5"), json("{\"a\":1} trailing"), json::array({1}), json(5)}) {
+        bool threw = false;
+        try {
+            gemma4_template_messages(call(bad));
+        } catch (const std::invalid_argument& e) {
+            threw = std::string(e.what()).find("\"f\"") != std::string::npos;
+        }
+        CHECK(threw);
+    }
+    // a call the template cannot render: no function object, or no name (it raises, or writes call:None{})
+    auto with_call = [](json tool_call) {
+        return json::array({{{"role", "assistant"}, {"content", ""}, {"tool_calls", json::array({tool_call})}}});
+    };
+    for (const json bad : {json("f"), json{{"type", "function"}}, json{{"type", "function"}, {"function", "f"}},
+                           json{{"type", "function"}, {"function", {{"arguments", "{}"}}}},
+                           json{{"type", "function"}, {"function", {{"name", ""}, {"arguments", "{}"}}}},
+                           json{{"type", "function"}, {"function", {{"name", 3}, {"arguments", "{}"}}}}}) {
+        bool threw = false;
+        try {
+            gemma4_template_messages(with_call(bad));
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+    // a call without arguments is fine: the template renders it as call:f{}
+    const json no_arguments = with_call(json{{"type", "function"}, {"function", {{"name", "f"}}}});
+    CHECK(gemma4_template_messages(no_arguments) == no_arguments);
+}
+
+// How the Gemma4 templates render tool_responses, verbatim from gemma4-it:12b's chat_template.jinja
+const char* GEMMA4_TOOL_RESPONSES = R"JINJA(
+{%- macro format_argument(argument, escape_keys=True) -%}
+    {%- if argument is none -%}
+        {{- 'null' -}}
+    {%- elif argument is string -%}
+        {{- '<|"|>' + argument + '<|"|>' -}}
+    {%- elif argument is boolean -%}
+        {{- 'true' if argument else 'false' -}}
+    {%- elif argument is mapping -%}
+        {{- '{' -}}
+        {%- set ns = namespace(found_first=false) -%}
+        {%- for key, value in argument | dictsort -%}
+            {%- if ns.found_first %},{% endif -%}
+            {%- set ns.found_first = true -%}
+            {%- if escape_keys -%}
+                {{- '<|"|>' + key + '<|"|>' -}}
+            {%- else -%}
+                {{- key -}}
+            {%- endif -%}
+            :{{- format_argument(value, escape_keys=escape_keys) -}}
+        {%- endfor -%}
+        {{- '}' -}}
+    {%- elif argument is sequence -%}
+        {{- '[' -}}
+        {%- for item in argument -%}
+            {{- format_argument(item, escape_keys=escape_keys) -}}
+            {%- if not loop.last %},{% endif -%}
+        {%- endfor -%}
+        {{- ']' -}}
+    {%- else -%}
+        {{- argument -}}
+    {%- endif -%}
+{%- endmacro -%}
+{%- macro format_tool_response_block(tool_name, response) -%}
+    {{- '<|tool_response>' -}}
+    {%- if response is mapping -%}
+        {{- 'response:' + tool_name + '{' -}}
+        {%- for key, value in response | dictsort -%}
+            {{- key -}}:{{- format_argument(value, escape_keys=False) -}}
+            {%- if not loop.last %},{% endif -%}
+        {%- endfor -%}
+        {{- '}' -}}
+    {%- else -%}
+        {{- 'response:' + tool_name + '{value:' + format_argument(response, escape_keys=False) + '}' -}}
+    {%- endif -%}
+    {{- '<tool_response|>' -}}
+{%- endmacro -%}
+{%- for message in messages -%}
+    {%- for tool_response in message.get('tool_responses') or [] -%}
+        {{- format_tool_response_block(tool_response['name'] | default('unknown', true), tool_response['response']) -}}
+    {%- endfor -%}
+{%- endfor -%}
+)JINJA";
+
+// gemma4-it merges each call's tool messages into tool_responses on the assistant turn
+void test_gemma4_tool_responses() {
+    std::printf("gemma4 tool responses reach the model as the text the tool returned\n");
+    auto turn = [](json arguments, json content) {
+        return json::array({{{"role", "user"}, {"content", "hi"}},
+                            {{"role", "assistant"}, {"content", ""},
+                             {"tool_calls", json::array({{{"id", "c1"}, {"type", "function"},
+                                                          {"function", {{"name", "f"}, {"arguments", arguments}}}}})}},
+                            {{"role", "tool"}, {"tool_call_id", "c1"}, {"content", content}}});
+    };
+    auto render = [](const json& messages) {
+        auto tmpl = minja::Parser::parse(GEMMA4_TOOL_RESPONSES, {true, true, false});
+        return tmpl->render(minja::Context::make(minja::Value(json{{"messages", messages}})));
+    };
+    auto response = [&](json content) { return render(gemma4_tool_responses(turn("{}", content))); };
+    // text that only looks like a JSON scalar stays the text the tool returned
+    CHECK_EQ(response("1.10"), "<|tool_response>response:f{value:<|\"|>1.10<|\"|>}<tool_response|>");
+    CHECK_EQ(response("null"), "<|tool_response>response:f{value:<|\"|>null<|\"|>}<tool_response|>");
+    CHECK_EQ(response("true"), "<|tool_response>response:f{value:<|\"|>true<|\"|>}<tool_response|>");
+    CHECK_EQ(response("\"quoted\""), "<|tool_response>response:f{value:<|\"|>\"quoted\"<|\"|>}<tool_response|>");
+    CHECK_EQ(response("18 C"), "<|tool_response>response:f{value:<|\"|>18 C<|\"|>}<tool_response|>");
+    // a JSON object or array is still rendered as fields
+    CHECK_EQ(response("{\"temp\": 18, \"unit\": \"C\"}"), "<|tool_response>response:f{temp:18,unit:<|\"|>C<|\"|>}<tool_response|>");
+    CHECK_EQ(response("[1, \"a\"]"), "<|tool_response>response:f{value:[1,<|\"|>a<|\"|>]}<tool_response|>");
+    // content that is not text is passed as it is
+    CHECK_EQ(response(json{{"temp", 18}}), "<|tool_response>response:f{temp:18}<tool_response|>");
+
+    // the call keeps its arguments as sent: gemma4_template_messages decodes them, once
+    const json merged = gemma4_tool_responses(turn("{\"a\":1}", "ok"));
+    CHECK(merged.size() == 2);
+    CHECK(merged[1]["tool_calls"][0]["function"]["arguments"] == "{\"a\":1}");
+    CHECK(merged[1]["tool_responses"][0]["name"] == "f");
+    // arguments that are a JSON string, even one holding an object, are not an object
+    bool threw = false;
+    try {
+        gemma4_template_messages(gemma4_tool_responses(turn("\"{}\"", "ok")));
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    CHECK(threw);
+}
+
 } // namespace
 
 int main() {
@@ -2073,6 +2219,8 @@ int main() {
     test_minicpm_template();
     test_inkling();
     test_penalty_free_spans();
+    test_gemma4_template_messages();
+    test_gemma4_tool_responses();
     if (failures) {
         std::printf("%d check(s) failed\n", failures);
         return 1;

@@ -28,6 +28,7 @@
 #include "base64.hpp"
 #include "chat/message_roles.hpp"
 #include "chat/active_tool_reasoning.hpp"
+#include "chat/chat_gemma4_tools.hpp"
 #include "chat/positional_tool_results.hpp"
 #include "utils/log_privacy.hpp"
 #include "utils/flm_profile.hpp"
@@ -488,16 +489,6 @@ static json normalize_template(json messages, std::vector<std::shared_ptr<const 
 }
 
 
-///@brief Try to parse a JSON value from a string, returning the original string on failure.
-static json try_parse_json_value(const std::string& s) {
-    try {
-        return json::parse(s);
-    }
-    catch (...) {
-        return json(s);
-    }
-}
-
 ///@brief Whether a streaming OpenAI request asked for usage through stream_options.include_usage.
 /// Following OpenAI, a stream reports no usage unless asked; a malformed option counts as not asked.
 static bool stream_include_usage(const json& request) {
@@ -583,115 +574,6 @@ static void apply_sampling_request(AutoModel& engine, const json& request) {
             ? -1 : n.get<int>());
     }
     if (has_value(request, "seed")) engine.set_seed(request.at("seed").get<uint64_t>());
-}
-
-///@brief Convert OpenAI-style assistant tool_calls + following tool messages into the
-/// Gemma4 chat-template format, which expects a single assistant message containing
-/// both `tool_calls` and `tool_responses` (with `{name, response}` entries).
-static json convert_tool_responses_gemma4(json messages) {
-    json converted_messages = json::array();
-
-    size_t i = 0;
-    while (i < messages.size()) {
-        const auto& msg = messages[i];
-
-        if (msg.value("role", "") != "assistant" || !msg.contains("tool_calls") ||
-            !msg.at("tool_calls").is_array() || msg.at("tool_calls").empty()) {
-            converted_messages.push_back(msg);
-            i++;
-            continue;
-        }
-
-        // Normalize tool_calls: ensure function.arguments is a JSON object (not a string).
-        json normalized_tool_calls = json::array();
-        // Map tool_call_id -> function name, for matching tool responses below.
-        std::unordered_map<std::string, std::string> id_to_name;
-        // Preserve call order so unmatched tool responses can fall back positionally.
-        std::vector<std::string> call_names_in_order;
-
-        for (const auto& tc : msg.at("tool_calls")) {
-            json new_tc = tc;
-            std::string name;
-            if (new_tc.contains("function") && new_tc["function"].is_object()) {
-                auto& fn = new_tc["function"];
-                if (fn.contains("name") && fn["name"].is_string()) {
-                    name = fn["name"].get<std::string>();
-                }
-                if (fn.contains("arguments") && fn["arguments"].is_string()) {
-                    fn["arguments"] = try_parse_json_value(fn["arguments"].get<std::string>());
-                }
-            }
-            if (new_tc.contains("id") && new_tc["id"].is_string()) {
-                id_to_name[new_tc["id"].get<std::string>()] = name;
-            }
-            call_names_in_order.push_back(name);
-            normalized_tool_calls.push_back(new_tc);
-        }
-
-        // Collect consecutive following "tool" role messages as tool_responses.
-        json tool_responses = json::array();
-        size_t j = i + 1;
-        size_t response_index = 0;
-        while (j < messages.size() && messages[j].value("role", "") == "tool") {
-            const auto& tool_msg = messages[j];
-
-            // Resolve the function name: prefer matching by tool_call_id, then by
-            // an explicit name field, then by positional order of the tool_calls.
-            std::string name;
-            if (tool_msg.contains("tool_call_id") && tool_msg["tool_call_id"].is_string()) {
-                auto it = id_to_name.find(tool_msg["tool_call_id"].get<std::string>());
-                if (it != id_to_name.end()) name = it->second;
-            }
-            if (name.empty() && tool_msg.contains("name") && tool_msg["name"].is_string()) {
-                name = tool_msg["name"].get<std::string>();
-            }
-            if (name.empty() && response_index < call_names_in_order.size()) {
-                name = call_names_in_order[response_index];
-            }
-
-            // Parse content into a JSON value if possible.
-            json response_value;
-            if (tool_msg.contains("content")) {
-                const auto& content = tool_msg.at("content");
-                if (content.is_string()) {
-                    response_value = try_parse_json_value(content.get<std::string>());
-                }
-                else {
-                    response_value = content;
-                }
-            }
-            else {
-                response_value = nullptr;
-            }
-
-            tool_responses.push_back({
-                {"name", name},
-                {"response", response_value},
-            });
-
-            response_index++;
-            j++;
-        }
-
-        json merged = {
-            {"role", "assistant"},
-            {"tool_calls", normalized_tool_calls},
-        };
-        if (!tool_responses.empty()) {
-            merged["tool_responses"] = tool_responses;
-        }
-        if (msg.contains("content") && !msg.at("content").is_null()) {
-            merged["content"] = msg.at("content");
-        }
-        if (msg.contains("reasoning_content") && !msg.at("reasoning_content").is_null()) {
-            merged["reasoning_content"] = msg.at("reasoning_content");
-        }
-
-        converted_messages.push_back(merged);
-        i = j;
-    }
-
-    return converted_messages;
 }
 
 ///@brief RestHandler constructor
@@ -2808,7 +2690,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             pre_is_gpt_oss = (family == "gpt-oss");
             pre_is_hy_memory = (family == "hy-memory");
             pre_reads_template_think = (family == "qwen3" || family == "qwen3.5" || family == "qwen3.5-dflash2" ||
-                                        family == "minicpm5" || family == "qwen4");
+                                        family == "minicpm5" || family == "qwen4" || family == "qwen4-dflash2");
             if (thinking_budget > 0) {
                 bool supported = false;
                 if (family == "qwen3") {
@@ -3110,7 +2992,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
         }
 
         if (model.starts_with("gemma4-it")) {
-            current_messages = convert_tool_responses_gemma4(current_messages);
+            current_messages = gemma4_tool_responses(current_messages);
         }
 
         // std::cout << "FLM current_messages: \n" << current_messages.dump(4) << std::endl;

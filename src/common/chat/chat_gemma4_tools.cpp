@@ -1,6 +1,10 @@
 /// \file chat_gemma4_tools.cpp
 /// \brief Prepare a request's tools for the Gemma4 chat template
 #include "chat/chat_gemma4_tools.hpp"
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace {
 /// \brief Rewrite the nullable types in a JSON schema and in the schemas it holds
@@ -39,4 +43,132 @@ nlohmann::ordered_json gemma4_template_tools(nlohmann::ordered_json tools) {
         }
     }
     return tools;
+}
+
+nlohmann::ordered_json gemma4_template_messages(nlohmann::ordered_json messages) {
+    for (auto& message : messages) {
+        if (!message.is_object() || !message.contains("tool_calls") || !message["tool_calls"].is_array()) continue;
+        for (auto& tool_call : message["tool_calls"]) {
+            // the template reads tool_call['function']['name']: without them it raises, or writes call:None{}
+            if (!tool_call.is_object() || !tool_call.contains("function") || !tool_call["function"].is_object()) {
+                throw std::invalid_argument("tool_calls[].function must be an object with the call's name and arguments");
+            }
+            auto& function = tool_call["function"];
+            if (!function.contains("name") || !function["name"].is_string() || function["name"].get<std::string>().empty()) {
+                throw std::invalid_argument("tool_calls[].function.name must be a non-empty string");
+            }
+            if (!function.contains("arguments")) continue;
+            auto& arguments = function["arguments"];
+            if (arguments.is_string()) {
+                const auto raw = arguments.get<std::string>();
+                arguments = raw.empty() ? nlohmann::ordered_json::object()
+                                        : nlohmann::ordered_json::parse(raw, nullptr, /* allow_exceptions= */ false);
+            }
+            if (!arguments.is_object() && !arguments.is_null()) {
+                throw std::invalid_argument("tool_calls[].function.arguments of the call to \"" +
+                                            function["name"].get<std::string>() + "\" must be a JSON object");
+            }
+        }
+    }
+    return messages;
+}
+
+nlohmann::ordered_json gemma4_tool_responses(nlohmann::ordered_json messages) {
+    using json = nlohmann::ordered_json;
+    json converted_messages = json::array();
+
+    size_t i = 0;
+    while (i < messages.size()) {
+        const auto& msg = messages[i];
+
+        if (msg.value("role", "") != "assistant" || !msg.contains("tool_calls") ||
+            !msg.at("tool_calls").is_array() || msg.at("tool_calls").empty()) {
+            converted_messages.push_back(msg);
+            i++;
+            continue;
+        }
+
+        // Map tool_call_id -> function name, for matching tool responses below.
+        std::unordered_map<std::string, std::string> id_to_name;
+        // Preserve call order so unmatched tool responses can fall back positionally.
+        std::vector<std::string> call_names_in_order;
+
+        // the arguments stay as sent: gemma4_template_messages decodes them, and decoding twice
+        // would turn a JSON string holding an object into an object
+        for (const auto& tc : msg.at("tool_calls")) {
+            std::string name;
+            if (tc.contains("function") && tc["function"].is_object()) {
+                const auto& fn = tc["function"];
+                if (fn.contains("name") && fn["name"].is_string()) {
+                    name = fn["name"].get<std::string>();
+                }
+            }
+            if (tc.contains("id") && tc["id"].is_string()) {
+                id_to_name[tc["id"].get<std::string>()] = name;
+            }
+            call_names_in_order.push_back(name);
+        }
+
+        // Collect consecutive following "tool" role messages as tool_responses.
+        json tool_responses = json::array();
+        size_t j = i + 1;
+        size_t response_index = 0;
+        while (j < messages.size() && messages[j].value("role", "") == "tool") {
+            const auto& tool_msg = messages[j];
+
+            // Resolve the function name: prefer matching by tool_call_id, then by
+            // an explicit name field, then by positional order of the tool_calls.
+            std::string name;
+            if (tool_msg.contains("tool_call_id") && tool_msg["tool_call_id"].is_string()) {
+                auto it = id_to_name.find(tool_msg["tool_call_id"].get<std::string>());
+                if (it != id_to_name.end()) name = it->second;
+            }
+            if (name.empty() && tool_msg.contains("name") && tool_msg["name"].is_string()) {
+                name = tool_msg["name"].get<std::string>();
+            }
+            if (name.empty() && response_index < call_names_in_order.size()) {
+                name = call_names_in_order[response_index];
+            }
+
+            // The template renders an object as its fields and an array as a list. Any other text
+            // stays the text the tool returned: parsed, "1.10" would reach the model as 1.1.
+            json response_value;
+            if (tool_msg.contains("content")) {
+                response_value = tool_msg.at("content");
+                if (response_value.is_string()) {
+                    json parsed = json::parse(response_value.get<std::string>(), nullptr, /* allow_exceptions= */ false);
+                    if (parsed.is_object() || parsed.is_array()) {
+                        response_value = std::move(parsed);
+                    }
+                }
+            }
+
+            tool_responses.push_back({
+                {"name", name},
+                {"response", response_value},
+            });
+
+            response_index++;
+            j++;
+        }
+
+        json merged = {
+            {"role", "assistant"},
+            {"tool_calls", msg.at("tool_calls")},
+        };
+        if (!tool_responses.empty()) {
+            merged["tool_responses"] = tool_responses;
+        }
+        if (msg.contains("content") && !msg.at("content").is_null()) {
+            merged["content"] = msg.at("content");
+        }
+        if (msg.contains("reasoning_content") && !msg.at("reasoning_content").is_null()) {
+            merged["reasoning_content"] = msg.at("reasoning_content");
+        }
+
+        converted_messages.push_back(merged);
+        i = j;
+    }
+
+    return converted_messages;
 }
