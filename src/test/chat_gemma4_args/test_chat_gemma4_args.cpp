@@ -2,6 +2,7 @@
 /// \brief Gemma4 tool call arguments (also Nemotron-3.5-Bolt, same template): a string is raw text between <|"|>
 ///        markers, so code with quotes in it (np.genfromtxt("a.csv", delimiter=",")) must come through whole
 ///        (FastFlowLM#900). Also the plain-quote closers the reader still accepts, and streaming. No NPU needed.
+#include "chat/chat_args.hpp"
 #include "chat/chat_parser.hpp"
 
 #include <cstdio>
@@ -91,17 +92,33 @@ void test_plain_quote_closers() {
     CHECK(one_call_args(call("l:[" + Q + "a\"," + Q + "b" + Q + "]")) == (json{{"l", {"a", "b"}}}));
     // an opener the model left out
     CHECK(one_call_args(call("content:hello" + Q + ",n:3")) == (json{{"content", "hello"}, {"n", 3}}));
+    // plain-quote closers on more than one argument (FastFlowLM#1284)
+    CHECK(one_call_args("<|tool_call>call:f{a:" + Q + "x\",b:" + Q + "y\"}<tool_call|>") ==
+          (json{{"a", "x"}, {"b", "y"}}));
+    CHECK(one_call_args("<|tool_call>call:f{a:" + Q + "x\",b:" + Q + "y\",c:" + Q + "z" + Q + "}<tool_call|>") ==
+          (json{{"a", "x"}, {"b", "y"}, {"c", "z"}}));
+    CHECK(one_call_args("<|tool_call>call:f{a:" + Q + "x`,b:" + Q + "y`}<tool_call|>") ==
+          (json{{"a", "x"}, {"b", "y"}}));
+    CHECK(one_call_args("<|tool_call>call:f{a:" + Q + "x\",b:5}<tool_call|>") == (json{{"a", "x"}, {"b", 5}}));
+    CHECK(one_call_args(call("content:" + Q + "f(\"p\", q: 1)\", path:" + Q + "a.py\"")) ==
+          (json{{"content", "f(\"p\", q: 1)"}, {"path", "a.py"}}));
+    CHECK(one_call_args(call("o:{s:" + Q + "x\"},l:[" + Q + "a\"," + Q + "b`]")) ==
+          (json{{"o", {{"s", "x"}}}, {"l", {"a", "b"}}}));
     // a call cut off inside a string still gives valid JSON
     chat_msg cut = parse("<|tool_call>call:f{a:" + Q + "x\"y", false);
     CHECK(cut.tool_calls.size() == 1 && !json::parse(cut.tool_calls[0].arguments, nullptr, false).is_discarded());
 }
 
-void test_streaming() {
-    std::printf("streaming\n");
-    const std::string text = call("content:" + Q + "f(\"a\",\"b\"), c: \"d\"" + Q + ",path:" + Q + "a.py" + Q);
+/// \brief Stream text one character at a time, checking each partial parse is a prefix of the full one
+/// \return the arguments of the only call as parsed from the first held_at characters
+std::string stream(const std::string& text, size_t held_at = std::string::npos) {
     chat_msg full = parse(text);
     CHECK(full.tool_calls.size() == 1);
+    if (full.tool_calls.empty()) {
+        return "";
+    }
     std::string prev;
+    std::string at;
     for (size_t cut = 0; cut <= text.size(); cut++) {
         chat_msg p = parse(text.substr(0, cut), cut < text.size());
         if (p.tool_calls.empty()) {
@@ -113,7 +130,33 @@ void test_streaming() {
               full.tool_calls[0].arguments.compare(0, a.size(), a) == 0);
         CHECK(a.size() >= prev.size() && a.compare(0, prev.size(), prev) == 0);
         prev = a;
+        if (cut == held_at) {
+            at = a;
+        }
     }
+    return at;
+}
+
+void test_streaming() {
+    std::printf("streaming\n");
+    stream(call("content:" + Q + "f(\"a\",\"b\"), c: \"d\"" + Q + ",path:" + Q + "a.py" + Q));
+    // code with "x", key: in it is not held back until the call ends (FastFlowLM#1284)
+    const char* const codes[] = {"const o = {name: \"x\", age: 3};\nconsole.log(o);",
+                                 "p := Person{Name: \"Al\", Age: 3}\nfmt.Println(p)",
+                                 "d = {\"a\": \"b\", c: 1}\nprint(d)"};
+    for (const char* code : codes) {
+        const std::string text = call("content:" + Q + code + Q + ",path:" + Q + "a" + Q);
+        // cut right before the value's own <|"|>: all of the code is out already
+        std::string want = "{\"content\":\"";
+        chat_json_escape_append(want, code);
+        CHECK(stream(text, text.find(Q + ",path:")) == want);
+    }
+    // plain-quote closers on several arguments stream as separate arguments
+    const std::string plain = "<|tool_call>call:f{a:" + Q + "x\",b:" + Q + "y\",c:" + Q + "z" + Q + "}<tool_call|>";
+    CHECK(stream(plain, plain.find("y\",c:") + 1) == "{\"a\":\"x\",\"b\":\"y");
+    CHECK(stream(plain, plain.find("z" + Q) + 1) == "{\"a\":\"x\",\"b\":\"y\",\"c\":\"z");
+    const std::string ticks = "<|tool_call>call:f{a:" + Q + "x`,b:" + Q + "y`}<tool_call|>";
+    CHECK(stream(ticks, ticks.find("y`") + 1) == "{\"a\":\"x\",\"b\":\"y");
 }
 
 // ———————————————————————————————————————————————
