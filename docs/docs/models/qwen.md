@@ -886,5 +886,4 @@ Ryzen AI MAX+ PRO 395, Linux, `flm bench`. Pick `qwen4:35b-a3b` if it fits: it i
 - The routed experts run on the CPU (all cores) from memory-mapped files; everything else runs on the NPU. Heavy work in other programs slows decoding down.
 - After a 2K-token prompt the process holds about 8.3 GB that the OS cannot drop, plus the experts it has touched as file cache. It keeps its speed with 16 GB available to it and still runs, more slowly, with 10–12 GB (the OS re-reads expert pages from disk).
 - The first answer after a cold start decodes more slowly (about 11 tokens/s) while the experts are read from disk.
-- On Windows, decode is currently slower than on Linux on the same kind of machine; a fix is in progress.
 - Sampling defaults, image input and the multi-token prediction head (not included) are as on `qwen4:35b-a3b`.
