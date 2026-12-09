@@ -139,7 +139,7 @@ struct lfm3_desc {
 
         if (D % lfm3_cpu::QB_COLS || intermediate_size % lfm3_cpu::QB_COLS || DQ % lfm3_cpu::QB_ROWS)
             throw std::runtime_error("lfm3: dimensions are not multiples of the q4nx block");
-        if (DH % 2) throw std::runtime_error("lfm3: head_dim must be even");
+        if (DH % 32) throw std::runtime_error("lfm3: head_dim must be a multiple of 32");
 
         DEBUG_BLOCK(1,
             std::cout << "================== lfm3_desc =================" << std::endl;

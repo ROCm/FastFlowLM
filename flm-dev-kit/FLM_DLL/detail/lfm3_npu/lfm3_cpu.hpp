@@ -55,7 +55,8 @@ inline __m512 bf16_to_f32_16(const uint16_t* p) {
     return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(v), 16));
 }
 
-/// Round-to-nearest-even 16 fp32 values to bf16 (matches f2bf bit-for-bit, preserving NaNs).
+/// Round-to-nearest-even 16 fp32 values to bf16, preserving NaN payloads (matches f2bf on normals/infs/NaNs;
+/// VCVTNEPS2BF16 flushes denormals to zero).
 inline void f32_to_bf16_16(uint16_t* p, __m512 v) {
 #ifdef __AVX512BF16__
     __m256bh bh = _mm512_cvtneps_pbh(v);
@@ -66,7 +67,8 @@ inline void f32_to_bf16_16(uint16_t* p, __m512 v) {
     __m512i bias = _mm512_add_epi32(_mm512_set1_epi32(0x7FFF), lsb);
     __m512i rounded = _mm512_srli_epi32(_mm512_add_epi32(u, bias), 16);
     __mmask16 nan_m = _mm512_cmp_ps_mask(v, v, _CMP_UNORD_Q);
-    rounded = _mm512_mask_mov_epi32(rounded, nan_m, _mm512_set1_epi32(0x7FC0));
+    __m512i nan_v = _mm512_or_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(0x40));
+    rounded = _mm512_mask_mov_epi32(rounded, nan_m, nan_v);
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(p), _mm512_cvtepi32_epi16(rounded));
 #endif
 }
@@ -83,7 +85,8 @@ inline __m512 round_bf16_f32_16(__m512 v) {
     __m512i rounded = _mm512_and_si512(_mm512_add_epi32(u, _mm512_add_epi32(_mm512_set1_epi32(0x7FFF), lsb)),
                                        _mm512_set1_epi32(0xFFFF0000u));
     __mmask16 nan_m = _mm512_cmp_ps_mask(v, v, _CMP_UNORD_Q);
-    rounded = _mm512_mask_mov_epi32(rounded, nan_m, _mm512_set1_epi32(0x7FC00000));
+    __m512i nan_v = _mm512_or_si512(_mm512_and_si512(u, _mm512_set1_epi32(0xFFFF0000u)), _mm512_set1_epi32(0x00400000u));
+    rounded = _mm512_mask_mov_epi32(rounded, nan_m, nan_v);
     return _mm512_castsi512_ps(rounded);
 #endif
 }

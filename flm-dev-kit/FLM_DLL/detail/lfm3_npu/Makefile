@@ -74,11 +74,7 @@ LDFLAGS += -L$(XRT_ROOT)/lib
 endif
 LDFLAGS += -Wl,-rpath,'$$ORIGIN:$$ORIGIN/../lib'
 LDFLAGS += -fopenmp
-ifeq ($(FLM_USE_HRX),1)
-LDFLAGS += -L../../../../src/lib/hrx -Wl,-rpath,'$$ORIGIN/../../../../../src/lib/hrx'
-else
 LDFLAGS += -L../../../../src/lib/xrt
-endif
 LDFLAGS += -L../../build/lib
 ifeq ($(FLM_USE_HRX),1)
 LDFLAGS += $(HRX_LIBS)

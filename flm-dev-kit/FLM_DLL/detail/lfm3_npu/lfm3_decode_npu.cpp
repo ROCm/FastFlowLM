@@ -95,7 +95,7 @@ void lfm3_npu::Impl::build_decode_weights() {
     d_ring.assign(L, buffer<bf16>());
     d_rope.assign(L, buffer<bf16>());
     d_gate_w.assign(L, std::vector<float>());
-    if (D % 16) throw std::runtime_error("lfm3_npu: hidden size must be a multiple of 16");
+    if (D % 32) throw std::runtime_error("lfm3_npu: hidden size must be a multiple of 32");
     d_gate_h.assign(D, 0.0f);
     for (uint32_t li = 0; li < L; li++) {
         const lfm3_layer_weights& w = layers[li];
@@ -243,7 +243,7 @@ buffer<bf16> lfm3_npu::Impl::decode_token(int id) {
     const int D = desc.D;
     std::vector<uint16_t>& x = d_x_host;
     std::vector<uint16_t> h, mix, ref;
-    if (decode_verify || !decode_conv || !decode_attn) { h.resize(D); mix.resize(D); ref.resize(D); }
+    if (decode_verify || !decode_conv || !decode_attn || !attn_npu_full || !attn_npu_swa) { h.resize(D); mix.resize(D); ref.resize(D); }
     std::memcpy(x.data(), u16p(embedding.w.data()) + (size_t)id * D, (size_t)D * sizeof(uint16_t));
     uint16_t* rope_tab[2] = {d_rope_tab.data(), d_rope_tab.data() + desc.DH};               // cos|sin of this position per attention kind (full, sliding), filled on first use
     bool rope_valid[2] = {false, false};
