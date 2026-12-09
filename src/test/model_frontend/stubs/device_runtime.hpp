@@ -34,6 +34,7 @@ public:
 
     std::size_t size() const noexcept { return size_; }
     void sync(int) noexcept {}
+    void sync(int, std::size_t, std::size_t) noexcept {}
     void flush() noexcept {}
     void invalidate() noexcept {}
 
