@@ -417,9 +417,10 @@ void cohere_asr_decoder::Impl::step_rows(const cohere_asr_decoder_config& c, con
                     }
                 }
             }
-#pragma omp for collapse(2) schedule(dynamic)
-            for (int r = 0; r < M; r++)
-                for (int i = 0; i < H; i++) {
+            // one flat loop over (row, head): MSVC's OpenMP ignores collapse()
+#pragma omp for schedule(dynamic)
+            for (int ri = 0; ri < M * H; ri++) {
+                    const int r = ri / H, i = ri % H;
                     thread_local std::vector<float> sc;
                     const row& s = *R[r];
                     const size_t o = ((size_t)l * KVH + i / rep) * s.cap * hd;
@@ -434,9 +435,9 @@ void cohere_asr_decoder::Impl::step_rows(const cohere_asr_decoder_config& c, con
         norm(L.cross_norm);
         mm(L.cq, h, M, qkv);   // [M][D]
         t0 = clk::now();
-#pragma omp parallel for collapse(2) schedule(dynamic) num_threads(nt)
-        for (int r = 0; r < M; r++)
-            for (int i = 0; i < H; i++) {
+#pragma omp parallel for schedule(dynamic) num_threads(nt)
+        for (int ri = 0; ri < M * H; ri++) {
+                const int r = ri / H, i = ri % H;
                 thread_local std::vector<float> sc;
                 const row& s = *R[r];
                 float* q = qkv + (size_t)r * D + i * hd;
