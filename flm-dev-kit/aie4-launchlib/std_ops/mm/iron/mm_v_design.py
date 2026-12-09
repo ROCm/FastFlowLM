@@ -244,25 +244,29 @@ def design(n):
 
         # A channel: (direction, channel, [chain, ..]); a chain is a list of BDs that ends. Each chain gets its own start, and
         # the first chain of every channel is the parking BD. The BD ids of a channel follow the order here.
-        park = [Bd(arena, never, None, offset=0, length=LINE_WORDS)]
+        # One parking BD a channel, each at its own line: identical BDs merge into one, and one BD cannot be in two
+        # channel BD pools. The parking BD never moves data (lock `never`), so its offset does not matter.
+        park_at = iter(range(MT_BDS * 2 * 8))
+        def park():
+            return [Bd(arena, never, None, offset=next(park_at) * LINE_WORDS, length=LINE_WORDS)]
         channels = []
         # x in: [head tiles -> rows]
-        channels.append((DMAChannelDir.S2MM, MT_S2MM_X, [park, [
+        channels.append((DMAChannelDir.S2MM, MT_S2MM_X, [park(), [
             Bd(arena, None, None, offset=n.HEAD_AT, length=CORES * HEAD_WORDS, sizes=(CORES, HEAD_WORDS), strides=(n.HEAD_PITCH, 1)),
             Bd(arena, None, None, offset=n.X_AT, length=CORES * passes * L_TILE * n.ROW_WORDS,
                sizes=(CORES * passes, L_TILE, n.X_STEPS, K_INNER // 2), strides=(n.BLOCK_WORDS, K_INNER // 2, HEAD_WORDS, 1))]]))
         # W in from shim s: piece buffer s
         for s, ch in enumerate(MT_S2MM_W):
-            channels.append((DMAChannelDir.S2MM, ch, [park, [
+            channels.append((DMAChannelDir.S2MM, ch, [park(), [
                 Bd(arena, w_free[s], w_ready[s], offset=n.W_AT[s], length=n.PIECE_STEPS[s] * STEP_WORDS)]]))
         # W replay: the ring of 3, buffer 0 alone, buffers 0 and 1
         w_out = [Bd(arena, w_ready[j], w_free[j], offset=n.W_AT[j], length=n.PIECE_STEPS[j] * STEP_WORDS) for j in range(PIECES)]
-        channels.append((DMAChannelDir.MM2S, MT_MM2S_W, [park, w_out, [w_out[0]], w_out[:2]]))
+        channels.append((DMAChannelDir.MM2S, MT_MM2S_W, [park(), w_out, [w_out[0]], w_out[:2]]))
         # x replay to core r: for P passes the chain [head, tile r, head, tile r + 4, ..]; the chain of P starts at BD 1 + P (P - 1)
         for r in range(CORES):
             head = Bd(arena, None, None, offset=n.HEAD_AT + r * n.HEAD_PITCH, length=HEAD_WORDS)
             tiles = [Bd(arena, None, None, offset=n.X_AT + (r + CORES * p) * n.BLOCK_WORDS, length=n.X_STEPS * HEAD_WORDS) for p in range(passes)]
-            chains = [park]
+            chains = [park()]
             for p_count in range(1, passes + 1):
                 chains.append([bd for p in range(p_count) for bd in (head, tiles[p])])
             channels.append((DMAChannelDir.MM2S, MT_MM2S_X[r], chains))
@@ -276,14 +280,14 @@ def design(n):
             # the last group: the host writes its length (the static one differs, so no tool takes it for a copy of `single`)
             y_in_last = [Bd(arena, y_free[j], y_full[j], offset=n.Y_AT[j] + r * tile_y, length=(GROUP - 1) * p_ref * tile_y,
                             sizes=(GROUP - 1, p_ref, tile_y), strides=(CORES * tile_y, group_words, 1)) for j in range(Y_BUFS)]
-            channels.append((DMAChannelDir.S2MM, MT_S2MM_Y0 + r, [park, y_in, [y_in[0]], [y_in_last[0]], [y_in_last[1]]]))
+            channels.append((DMAChannelDir.S2MM, MT_S2MM_Y0 + r, [park(), y_in, [y_in[0]], [y_in_last[0]], [y_in_last[1]]]))
         # y out: row major, [pass][256 rows][panel][32 words]. The host writes the length; for the last group the panel wrap too.
         pass_rows = CORES * L_TILE
         y_out = [Bd(arena, y_full[j], y_free[j], acquire_count=CORES, release_count=CORES, offset=n.Y_AT[j], length=n.ROWS_MAX * GROUP * N_TILE // 2,
                     sizes=(passes, pass_rows, GROUP, N_TILE // 2), strides=(group_words, N_TILE // 2, CORES * tile_y, 1)) for j in range(Y_BUFS)]
         y_last = [Bd(arena, y_full[j], y_free[j], acquire_count=CORES, release_count=CORES, offset=n.Y_AT[j], length=n.ROWS_MAX * (GROUP - 1) * N_TILE // 2,
                      sizes=(passes, pass_rows, GROUP - 1, N_TILE // 2), strides=(group_words, N_TILE // 2, CORES * tile_y, 1)) for j in range(Y_BUFS)]
-        channels.append((DMAChannelDir.MM2S, MT_MM2S_Y, [park, y_out, [y_out[0]], [y_last[0]], [y_last[1]]]))
+        channels.append((DMAChannelDir.MM2S, MT_MM2S_Y, [park(), y_out, [y_out[0]], [y_last[0]], [y_last[1]]]))
 
         @memtile_dma(mt)
         def _(block):
