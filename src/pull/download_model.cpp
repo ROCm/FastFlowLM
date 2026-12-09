@@ -193,6 +193,9 @@ void apply_tls(CURL* curl, const TlsSettings& tls) {
     }
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, tls.verify_peer);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, tls.verify_host);
+    // a CA bundle path compiled into libcurl that this system does not have (#1288)
+    static const std::string ca_bundle = curl_ca_bundle(curl_version_info(CURLVERSION_NOW), CURLVERSION_SEVENTH);
+    if (!ca_bundle.empty()) curl_easy_setopt(curl, CURLOPT_CAINFO, ca_bundle.c_str());
     long options = 0;
     if (tls.native_ca) options |= CURLSSLOPT_NATIVE_CA;
     if (tls.revoke_best_effort) options |= CURLSSLOPT_REVOKE_BEST_EFFORT;
@@ -276,6 +279,19 @@ bool url_accessible(const std::string& url, bool use_hf_token) {
     return result == CURLE_OK && (status == 0 || (status >= 200 && status < 400));
 }
 
+// A model file can be tens of GB, which a slow link takes hours to fetch: a
+// transfer fails when it stalls (below kStallBytesPerSecond for kStallSeconds),
+// never for taking long. A total CURLOPT_TIMEOUT cut a steady 2.5 MB/s
+// download of a 20 GB file off every hour, three times, and the pull failed.
+static constexpr long kStallBytesPerSecond = 1024;
+static constexpr long kStallSeconds = 120;
+
+static void apply_transfer_timeouts(CURL* curl) {
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 30L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, kStallBytesPerSecond);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, kStallSeconds);
+}
+
 bool download_file_atomic(const DownloadRequest& request,
                           std::function<void(double)> progress_cb) {
     if (request.expected_hash.empty()) {
@@ -327,7 +343,7 @@ bool download_file_atomic(const DownloadRequest& request,
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
         apply_tls(curl, tls_settings());
         curl_easy_setopt(curl, CURLOPT_USERAGENT, "FastFlowLM/1.0");
-        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 3600L);
+        apply_transfer_timeouts(curl);
         curl_slist* headers = request.use_hf_token
             ? apply_huggingface_auth(curl, request.url) : nullptr;
         if (offset != 0) {
@@ -405,7 +421,7 @@ bool download_file(const std::string& url, const std::string& local_path, bool i
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     apply_tls(curl, tls_settings());
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "FastFlowLM/1.0");
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 3600L); // 1 hour timeout
+    apply_transfer_timeouts(curl);
 
     // Set progress callback if provided
     if (progress_cb) {
@@ -464,18 +480,38 @@ static bool download_with_retry(const std::string& url, const std::string& local
     return false;
 }
 
+static std::uint64_t part_size(const DownloadRequest& request) {
+    std::error_code error;
+    const auto size = std::filesystem::file_size(request.destination.string() + ".part", error);
+    return error ? 0 : size;
+}
+
+/// \brief Download with resume. An attempt that fails after growing the .part
+/// file resumes from there and does not count against max_retries, so a slow
+/// but working link finishes; only attempts that make no progress do, and
+/// kMaxAttempts bounds the total.
 static bool download_with_retry(const DownloadRequest& request,
                                 std::function<void(double)> progress_cb,
                                 int max_retries = 3) {
-    for (int attempt = 0; attempt < max_retries; ++attempt) {
+    constexpr int kMaxAttempts = 100;
+    int stalled = 0;
+    for (int attempt = 1; attempt <= kMaxAttempts; ++attempt) {
+        const std::uint64_t before = part_size(request);
         if (download_file_atomic(request, progress_cb)) {
             return true;
         }
-        header_print("FLM", "Download failed (attempt " << (attempt + 1) << "/" << max_retries << ")");
-        if (attempt + 1 < max_retries) {
-            header_print("FLM", "Retrying...");
-            std::this_thread::sleep_for(std::chrono::seconds(1));
+        const bool progressed = part_size(request) > before;
+        if (!progressed) {
+            ++stalled;
         }
+        header_print("FLM", "Download failed (attempt " << attempt << ", "
+                     << (progressed ? "resuming from the partial file" : "no progress") << "; "
+                     << stalled << "/" << max_retries << " attempts without progress)");
+        if (stalled >= max_retries) {
+            return false;
+        }
+        header_print("FLM", "Retrying...");
+        std::this_thread::sleep_for(std::chrono::seconds(progressed ? 1 : 5));
     }
     return false;
 }

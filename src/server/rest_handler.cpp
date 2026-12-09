@@ -28,6 +28,7 @@
 #include "base64.hpp"
 #include "chat/message_roles.hpp"
 #include "chat/active_tool_reasoning.hpp"
+#include "chat/chat_gemma4_tools.hpp"
 #include "chat/positional_tool_results.hpp"
 #include "utils/log_privacy.hpp"
 #include <algorithm>
@@ -40,6 +41,7 @@
 #include "AutoModel/modeling_inkling2.hpp"
 #include "AutoModel/modeling_minicpm5.hpp"
 #include "AutoModel/modeling_qwen4.hpp"
+#include "AutoModel/modeling_qwen3.hpp"
 #include "AutoModel/modeling_minicpm_v.hpp"
 #include "AutoModel/modeling_minicpm_v_bf16.hpp"
 #include "AutoModel/modeling_qwen3_asr.hpp"
@@ -484,16 +486,6 @@ static json normalize_template(json messages, std::vector<std::shared_ptr<const 
 }
 
 
-///@brief Try to parse a JSON value from a string, returning the original string on failure.
-static json try_parse_json_value(const std::string& s) {
-    try {
-        return json::parse(s);
-    }
-    catch (...) {
-        return json(s);
-    }
-}
-
 ///@brief Whether a streaming OpenAI request asked for usage through stream_options.include_usage.
 /// Following OpenAI, a stream reports no usage unless asked; a malformed option counts as not asked.
 static bool stream_include_usage(const json& request) {
@@ -579,115 +571,6 @@ static void apply_sampling_request(AutoModel& engine, const json& request) {
             ? -1 : n.get<int>());
     }
     if (has_value(request, "seed")) engine.set_seed(request.at("seed").get<uint64_t>());
-}
-
-///@brief Convert OpenAI-style assistant tool_calls + following tool messages into the
-/// Gemma4 chat-template format, which expects a single assistant message containing
-/// both `tool_calls` and `tool_responses` (with `{name, response}` entries).
-static json convert_tool_responses_gemma4(json messages) {
-    json converted_messages = json::array();
-
-    size_t i = 0;
-    while (i < messages.size()) {
-        const auto& msg = messages[i];
-
-        if (msg.value("role", "") != "assistant" || !msg.contains("tool_calls") ||
-            !msg.at("tool_calls").is_array() || msg.at("tool_calls").empty()) {
-            converted_messages.push_back(msg);
-            i++;
-            continue;
-        }
-
-        // Normalize tool_calls: ensure function.arguments is a JSON object (not a string).
-        json normalized_tool_calls = json::array();
-        // Map tool_call_id -> function name, for matching tool responses below.
-        std::unordered_map<std::string, std::string> id_to_name;
-        // Preserve call order so unmatched tool responses can fall back positionally.
-        std::vector<std::string> call_names_in_order;
-
-        for (const auto& tc : msg.at("tool_calls")) {
-            json new_tc = tc;
-            std::string name;
-            if (new_tc.contains("function") && new_tc["function"].is_object()) {
-                auto& fn = new_tc["function"];
-                if (fn.contains("name") && fn["name"].is_string()) {
-                    name = fn["name"].get<std::string>();
-                }
-                if (fn.contains("arguments") && fn["arguments"].is_string()) {
-                    fn["arguments"] = try_parse_json_value(fn["arguments"].get<std::string>());
-                }
-            }
-            if (new_tc.contains("id") && new_tc["id"].is_string()) {
-                id_to_name[new_tc["id"].get<std::string>()] = name;
-            }
-            call_names_in_order.push_back(name);
-            normalized_tool_calls.push_back(new_tc);
-        }
-
-        // Collect consecutive following "tool" role messages as tool_responses.
-        json tool_responses = json::array();
-        size_t j = i + 1;
-        size_t response_index = 0;
-        while (j < messages.size() && messages[j].value("role", "") == "tool") {
-            const auto& tool_msg = messages[j];
-
-            // Resolve the function name: prefer matching by tool_call_id, then by
-            // an explicit name field, then by positional order of the tool_calls.
-            std::string name;
-            if (tool_msg.contains("tool_call_id") && tool_msg["tool_call_id"].is_string()) {
-                auto it = id_to_name.find(tool_msg["tool_call_id"].get<std::string>());
-                if (it != id_to_name.end()) name = it->second;
-            }
-            if (name.empty() && tool_msg.contains("name") && tool_msg["name"].is_string()) {
-                name = tool_msg["name"].get<std::string>();
-            }
-            if (name.empty() && response_index < call_names_in_order.size()) {
-                name = call_names_in_order[response_index];
-            }
-
-            // Parse content into a JSON value if possible.
-            json response_value;
-            if (tool_msg.contains("content")) {
-                const auto& content = tool_msg.at("content");
-                if (content.is_string()) {
-                    response_value = try_parse_json_value(content.get<std::string>());
-                }
-                else {
-                    response_value = content;
-                }
-            }
-            else {
-                response_value = nullptr;
-            }
-
-            tool_responses.push_back({
-                {"name", name},
-                {"response", response_value},
-            });
-
-            response_index++;
-            j++;
-        }
-
-        json merged = {
-            {"role", "assistant"},
-            {"tool_calls", normalized_tool_calls},
-        };
-        if (!tool_responses.empty()) {
-            merged["tool_responses"] = tool_responses;
-        }
-        if (msg.contains("content") && !msg.at("content").is_null()) {
-            merged["content"] = msg.at("content");
-        }
-        if (msg.contains("reasoning_content") && !msg.at("reasoning_content").is_null()) {
-            merged["reasoning_content"] = msg.at("reasoning_content");
-        }
-
-        converted_messages.push_back(merged);
-        i = j;
-    }
-
-    return converted_messages;
 }
 
 ///@brief RestHandler constructor
@@ -1946,7 +1829,7 @@ RestHandler::Target RestHandler::warm_chat_target(const json& request) {
 
 static bool resolve_chat_reasoning_effort(const json& request, bool is_inkling, bool is_gpt_oss,
                                           bool is_hy_memory, std::optional<std::string>& resolved_effort,
-                                          std::string& error, const std::string& effort_param);
+                                          std::string& error);
 
 namespace {
 struct ChatPreflight {
@@ -2001,7 +1884,7 @@ bool catalog_family_checks(const json& request, const nlohmann::json& info, cons
     const bool is_hy_memory = (family == "hy-memory");
     std::optional<std::string> resolved_effort;
     if (!resolve_chat_reasoning_effort(request, is_inkling, is_gpt_oss, is_hy_memory, resolved_effort,
-                                       error_message, effort_param)) {
+                                       error_message)) {
         error_param = effort_param;
         return false;
     }
@@ -2084,7 +1967,7 @@ bool RestHandler::evaluate_auto_route(
             std::optional<std::string> eff;
             std::string err_msg;
             const auto& raw_eff = request.at("reasoning_effort").get_ref<const std::string&>();
-            if (!resolve_chat_reasoning_effort(request, false, false, true, eff, err_msg, effort_param) &&
+            if (!resolve_chat_reasoning_effort(request, false, false, true, eff, err_msg) &&
                 !Inkling2::valid_effort(raw_eff)) {
                 out.error_json = openai_error_json({400, "invalid_request_error", err_msg, effort_param, std::nullopt});
                 on_complete(std::move(out), false);
@@ -2523,11 +2406,12 @@ void RestHandler::handle_openai_chat_completion(json request,
 
 /// \brief Validate and resolve `reasoning_effort` for a Chat Completions request.
 /// \note Inkling-2 accepts all seven OpenAI levels verbatim plus numeric strings in [0, 0.99];
-///       gpt-oss rejects "none"; Hy-Memory also takes its own "no_think"; every other model
-///       receives the four canonical FLM levels.
+///       gpt-oss cannot turn reasoning off, so "none" gets its lowest level, "low";
+///       Hy-Memory also takes its own "no_think"; every other model receives the four
+///       canonical FLM levels.
 static bool resolve_chat_reasoning_effort(const json& request, bool is_inkling, bool is_gpt_oss,
                                           bool is_hy_memory, std::optional<std::string>& resolved_effort,
-                                          std::string& error, const std::string& effort_param) {
+                                          std::string& error) {
     resolved_effort.reset();
     std::optional<std::string> canonical;
     if (!chat_reasoning_effort_from_openai(request, canonical, error, is_hy_memory)) {
@@ -2545,10 +2429,10 @@ static bool resolve_chat_reasoning_effort(const json& request, bool is_inkling, 
         resolved_effort = request.at("reasoning_effort").get<std::string>();
         return true;
     }
+    // gpt-oss always reasons: "none" (also reasoning.enabled false, Anthropic thinking disabled) gets the
+    // least reasoning it has, as "minimal" does, rather than refusing a valid request.
     if (is_gpt_oss && *canonical == "none") {
-        error = effort_param + (effort_param == "reasoning.enabled" ? " false" : " \"none\"") +
-                " is not supported by gpt-oss (use \"low\", \"medium\", or \"high\")";
-        return false;
+        canonical = "low";
     }
     resolved_effort = std::move(canonical);
     return true;
@@ -2635,7 +2519,7 @@ json RestHandler::prompt_diagnostic(std::string_view path, const json& request) 
     if (!continue_request_from_openai(request, *msgs, constraint, continued, error))
         return make_error(400, error, "continue_final_message");
     std::optional<std::string> effort;
-    if (!resolve_chat_reasoning_effort(request, false, false, false, effort, error, "reasoning_effort"))
+    if (!resolve_chat_reasoning_effort(request, false, false, false, effort, error))
         return make_error(400, error, "reasoning_effort");
     if (has_value(request, "think") && !request.at("think").is_boolean())
         return make_error(400, "Expected a boolean", "think");
@@ -2758,7 +2642,8 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             pre_is_inkling = dynamic_cast<Inkling2*>(current) != nullptr;
             pre_is_gpt_oss = dynamic_cast<GPT_OSS*>(current) != nullptr;
             pre_is_hy_memory = dynamic_cast<HyMemory*>(current) != nullptr;
-            pre_reads_template_think = dynamic_cast<Qwen3_5VL*>(current) != nullptr ||
+            pre_reads_template_think = dynamic_cast<Qwen3*>(current) != nullptr ||
+                                       dynamic_cast<Qwen3_5VL*>(current) != nullptr ||
                                        dynamic_cast<MiniCPM5*>(current) != nullptr ||
                                        dynamic_cast<Qwen4*>(current) != nullptr;
         } else {
@@ -2768,8 +2653,8 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             pre_is_inkling = (family == "inkling-2" || family == "inkling-2-dflash2");
             pre_is_gpt_oss = (family == "gpt-oss");
             pre_is_hy_memory = (family == "hy-memory");
-            pre_reads_template_think = (family == "qwen3.5" || family == "qwen3.5-dflash2" || family == "minicpm5" ||
-                                        family == "qwen4");
+            pre_reads_template_think = (family == "qwen3" || family == "qwen3.5" || family == "qwen3.5-dflash2" ||
+                                        family == "minicpm5" || family == "qwen4" || family == "qwen4-dflash2");
             if (thinking_budget > 0) {
                 bool supported = false;
                 if (family == "qwen3") {
@@ -2786,7 +2671,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
         std::optional<std::string> resolved_effort;
         std::string effort_error;
         if (!resolve_chat_reasoning_effort(request, pre_is_inkling, pre_is_gpt_oss, pre_is_hy_memory, resolved_effort,
-                                           effort_error, effort_param)) {
+                                           effort_error)) {
             bad_request(effort_error, effort_param);
             return;
         }
@@ -2888,15 +2773,16 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
         const bool is_gpt_oss = dynamic_cast<GPT_OSS*>(auto_chat_engine.get()) != nullptr;
         const bool is_hy_memory = dynamic_cast<HyMemory*>(auto_chat_engine.get()) != nullptr;
         if (!resolve_chat_reasoning_effort(request, is_inkling, is_gpt_oss, is_hy_memory, resolved_effort,
-                                           effort_error, effort_param)) {
+                                           effort_error)) {
             bad_request(effort_error, effort_param);
             return;
         }
 
-        // The Qwen spelling of think, honored by the Qwen3.5, MiniCPM5 and Qwen4 packages (their templates
+        // The Qwen spelling of think, honored by the Qwen3, Qwen3.5, MiniCPM5 and Qwen4 packages (their templates
         // read enable_thinking); any other model keeps ignoring it. Refused here, before anything streams.
         std::optional<bool> nested_think;
-        if (dynamic_cast<Qwen3_5VL*>(auto_chat_engine.get()) != nullptr ||
+        if (dynamic_cast<Qwen3*>(auto_chat_engine.get()) != nullptr ||
+            dynamic_cast<Qwen3_5VL*>(auto_chat_engine.get()) != nullptr ||
             dynamic_cast<MiniCPM5*>(auto_chat_engine.get()) != nullptr ||
             dynamic_cast<Qwen4*>(auto_chat_engine.get()) != nullptr) {
             if (!read_template_think(nested_think)) return;
@@ -3023,7 +2909,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
         }
 
         if (model.starts_with("gemma4-it")) {
-            current_messages = convert_tool_responses_gemma4(current_messages);
+            current_messages = gemma4_tool_responses(current_messages);
         }
 
         // std::cout << "FLM current_messages: \n" << current_messages.dump(4) << std::endl;

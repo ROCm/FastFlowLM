@@ -4,7 +4,7 @@
 
 AppName=flm
 
-AppVersion=1.0.15
+AppVersion=1.0.16
 
 AppPublisher=FastFlowLM
 

@@ -335,6 +335,7 @@
       "kernels": {
         "decode.xclbin": "xclbins-Qwen4_decode_layer",
         "prefill_overlay.xclbin": "xclbins-Qwen4_prefill_overlay",
+        "verify.xclbin": "xclbins-Qwen4_verify_layer",
         "vision_mm.xclbin": "xclbins-MM_host7_mt_variant_bias_QWEN3_6_35B-VISION-MM",
         "vision_attn.xclbin": "xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_6_35B-VISION-ATTENTION"
       },

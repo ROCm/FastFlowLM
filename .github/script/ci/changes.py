@@ -350,9 +350,10 @@ BENCH_CI = re.compile(
 # pr-security-scan.yml reads the scan configs, smolvla-package.yml tests
 # itself. The rest run on a schedule or dispatch (build-container.yml, which
 # builds the root Dockerfile into the image the Linux builds pull; the weekly
-# scan; release.yml, which calls Build and Test, never the other way;
-# signing-test.yml, which signs the latest release's files), or by
-# hand (the engine test harnesses under src/test, the developer scripts).
+# scan; auto-label.yml, on new issues and pull requests; release.yml, which
+# calls Build and Test, never the other way; signing-test.yml, which signs
+# the latest release's files), or by hand (the engine test harnesses under
+# src/test, the developer scripts).
 # src/test is all of it but NPU_TEST_INPUTS, which a Build and Test job reads.
 # Workflows, actions and script/ci files are also outside when they are not
 # in build_and_test_closure, so a new standalone workflow and its script need
@@ -364,7 +365,7 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
     r"^(Dockerfile$"
     r"|\.github/(dependabot\.yml|actionlint\.yaml)$"
     r"|\.github/scan_tools_configs/"
-    r"|\.github/workflows/(smolvla-package|cpu-tests|pr-security-scan|weekly-security-scan"
+    r"|\.github/workflows/(smolvla-package|cpu-tests|pr-security-scan|weekly-security-scan|auto-label"
     r"|build-container|release|signing-test)\.yml$"
     r"|\.github/script/ci/(test_[^/]*\.py|check_internal_refs\.py|merge_reports\.py|oga_hipep_tests\.ps1)$"
     r"|\.github/script/npu_test/tools/(build_asr_eval|make_vision_assets)\.py$"
@@ -612,7 +613,8 @@ ENGINES = {
     ("minicpm_v_4_7_bf16", "minicpm_v_bf16"): ("minicpm-v-4.7-bf16",),
     ("minicpm_ocr",):                        ("minicpm-ocr",),
     ("minicpm5_moe", "minicpm5"):            ("minicpm5",),
-    ("qwen4_moe", "qwen4"):                  ("qwen4",),
+    # qwen4-dflash2 is the same engine and frontend with a draft package.
+    ("qwen4_moe", "qwen4"):                  ("qwen4", "qwen4-dflash2"),
     ("qwen3_6_moe",):                        ("qwen3.6-moe",),
     # qwen3.8-dflash2 is the same engine with a draft package (Qwen3_8DFlash2 derives from Qwen3_8MTP).
     ("qwen3_8mtp", "qwen3_8_mtp"):           ("qwen3.8-mtp", "qwen3.8-dflash2"),

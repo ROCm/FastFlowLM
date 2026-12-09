@@ -58,6 +58,7 @@ endif()
 # ———————————————————————————————————————————————
 file(GLOB SOURCES
     "*.cpp"
+    "speculate/*.cpp"
     "../vision_common/*.cpp"
 )
 file(GLOB HEADERS "../../include/*.hpp" "*.hpp")

@@ -40,12 +40,13 @@ constexpr std::uint64_t kInstallSafetyMargin = 64ULL * 1024ULL * 1024ULL;
 
 const HipEpRuntimeRelease& BuiltInRelease() {
     static const HipEpRuntimeRelease release{
-        "0.5.3",
-        "amdgpu-0.5.3.zip",
-        "https://github.com/ROCm/hip-ep/releases/download/v0.5.3/amdgpu-0.5.3.zip",
-        143284770ULL,
-        345463058ULL,
-        "96c7c765e944b07c3f7f95283a0a868b5515196ab36f5eedfdb0174bf3681d31",
+        "0.5.4",
+        "amdgpu-0.5.4.zip",
+        "https://github.com/ROCm/hip-ep/releases/download/v0.5.4/amdgpu-0.5.4.zip",
+        155192475ULL,
+        369345326ULL,
+        "eb9096d8fa88a34902544dbc2949791a6e067e10a3b065b532885079d4e1fa7d",
+        FileVersion{0, 5, 4, 0},
     };
     return release;
 }
@@ -301,9 +302,10 @@ UniqueHandle AcquireLock(const ManagedPaths& paths, const Hooks& hooks) {
     }
 }
 
-std::optional<Package> FirstUsablePackage(const PackageSearch& search) {
+std::optional<Package> FirstUsablePackage(const PackageSearch& search,
+                                          std::optional<FileVersion> minimum_ep_version) {
     for (const PackageCandidate& candidate : search.candidates) {
-        auto inspected = InspectPackage(candidate);
+        auto inspected = InspectPackage(candidate, minimum_ep_version);
         if (auto* package = std::get_if<Package>(&inspected)) return *package;
     }
     return std::nullopt;
@@ -340,11 +342,11 @@ void EnsureSpaceBudget(const ManagedPaths& paths, const Hooks& hooks) {
     }
 }
 
-void EnsureArchiveCached(const ManagedPaths& paths, const Hooks& hooks) {
+bool EnsureArchiveCached(const ManagedPaths& paths, const Hooks& hooks) {
     EnsureDirectories(paths.cache_root, "installer cache");
     if (ArchiveMatches(paths, hooks)) {
         hooks.log("Reusing cached hip-ep archive " + Text(paths.archive_path));
-        return;
+        return true;
     }
     std::error_code error;
     std::filesystem::remove(paths.archive_path, error);
@@ -357,13 +359,12 @@ void EnsureArchiveCached(const ManagedPaths& paths, const Hooks& hooks) {
     };
     hooks.log("Downloading hip-ep " + hooks.release.version + " (" + BytesText(hooks.release.archive_size) +
               ") to " + Text(paths.final_dir));
-    if (!hooks.download(request, [](double) {})) {
-        throw std::runtime_error("failed to download hip-ep from " + hooks.release.url);
-    }
+    if (!hooks.download(request, [](double) {})) return false;
     if (!ArchiveMatches(paths, hooks)) {
         throw std::runtime_error("cached hip-ep archive '" + Text(paths.archive_path) +
                                  "' did not match the pinned SHA-256 after download");
     }
+    return true;
 }
 
 /// \brief the folder of a package's DLLs, as InspectPackage picks it: its bin directory, or its
@@ -373,9 +374,8 @@ std::filesystem::path DllFolder(const std::filesystem::path& root) {
     return std::filesystem::is_directory(root / "bin", error) ? root / "bin" : root;
 }
 
-/// \brief the root of the package an archive extracted into `staging`: the one folder there, as
-///        amdgpu-0.5.3.zip keeps its package in amdgpu-0.5.3, unless that is the package's bin
-///        directory; `staging` itself otherwise
+/// \brief use the archive's single wrapper directory when it contains the package
+/// \note When the single directory is bin, or files are at the top level, use staging instead.
 std::filesystem::path ExtractedRoot(const std::filesystem::path& staging) {
     std::vector<std::filesystem::path> entries;
     std::error_code error;
@@ -401,8 +401,9 @@ void ValidateArchiveLayout(const std::filesystem::path& root) {
     }
 }
 
-Package InspectOrThrow(std::string source, const std::filesystem::path& root) {
-    auto inspected = InspectPackage({std::move(source), root});
+Package InspectOrThrow(std::string source, const std::filesystem::path& root,
+                       std::optional<FileVersion> minimum_ep_version) {
+    auto inspected = InspectPackage({std::move(source), root}, minimum_ep_version);
     if (auto* package = std::get_if<Package>(&inspected)) return *package;
     throw std::runtime_error(std::get<std::string>(inspected));
 }
@@ -433,7 +434,8 @@ void PrepareExistingTarget(const ManagedPaths& paths, const Hooks& hooks) {
     hooks.log("Quarantined broken managed hip-ep runtime to " + Text(quarantine));
 }
 
-Package InstallManagedPackage(const PackageEnvironment& environment, const Hooks& hooks) {
+Package InstallManagedPackage(const PackageEnvironment& environment, const Hooks& hooks,
+                              FileVersion fallback_minimum) {
     const ManagedPaths paths = BuildPaths(environment, hooks.release);
     EnsureDirectories(paths.installer_root, "installer root");
     EnsureNotReparseIfExists(paths.package_root, "managed hip-ep root");
@@ -447,11 +449,18 @@ Package InstallManagedPackage(const PackageEnvironment& environment, const Hooks
     EnsureNotReparseIfExists(std::filesystem::path(paths.archive_path.native() + L".part"), "installer archive part");
     UniqueHandle lock = AcquireLock(paths, hooks);
 
-    if (auto package = FirstUsablePackage(SearchPackages(environment))) return *package;
+    if (auto package = FirstUsablePackage(SearchPackages(environment), hooks.release.minimum_ep_version)) return *package;
 
     PrepareExistingTarget(paths, hooks);
     EnsureSpaceBudget(paths, hooks);
-    EnsureArchiveCached(paths, hooks);
+    if (!EnsureArchiveCached(paths, hooks)) {
+        if (auto installed = FirstUsablePackage(SearchPackages(environment), fallback_minimum)) {
+            hooks.log("hip-ep " + hooks.release.version + " download failed; using installed hip-ep " +
+                      VersionText(*installed->ep_version) + " from '" + Text(installed->bin) + "'");
+            return std::move(*installed);
+        }
+        throw std::runtime_error("failed to download hip-ep from " + hooks.release.url);
+    }
 
     EnsureDirectories(paths.staging_root, "installer staging root");
     const std::filesystem::path staging = UniqueChild(paths.staging_root, "runtime");
@@ -463,7 +472,7 @@ Package InstallManagedPackage(const PackageEnvironment& environment, const Hooks
     ValidateArchiveLayout(root);
     WriteMarker(root, hooks.release);
     Package staged = InspectOrThrow("%LOCALAPPDATA%\\hip-ep\\" + std::string(kManagedPrefix) + hooks.release.version,
-                                    root);
+                                    root, hooks.release.minimum_ep_version);
     std::error_code error;
     std::filesystem::rename(root, paths.final_dir, error);
     if (error) {
@@ -471,7 +480,7 @@ Package InstallManagedPackage(const PackageEnvironment& environment, const Hooks
     }
     if (root == staging) cleanup.release();
     hooks.log("Installed hip-ep " + hooks.release.version + " to " + Text(paths.final_dir));
-    return InspectOrThrow(std::move(staged.source), paths.final_dir);
+    return InspectOrThrow(std::move(staged.source), paths.final_dir, hooks.release.minimum_ep_version);
 }
 
 std::wstring QuoteForCreateProcess(std::wstring_view value) {
@@ -624,8 +633,11 @@ void testing::ExtractHipEpArchiveWithTar(const std::filesystem::path& archive,
     }
 }
 
-Package EnsureHipEpPackageForTest(const PackageEnvironment& environment, const HipEpInstallHooks& raw_hooks) {
-    const Hooks hooks = ResolveHooks(raw_hooks);
+Package EnsureHipEpPackageForTest(const PackageEnvironment& environment, const HipEpInstallHooks& raw_hooks,
+                                  std::optional<FileVersion> model_minimum) {
+    Hooks hooks = ResolveHooks(raw_hooks);
+    auto& preferred = hooks.release.minimum_ep_version;
+    if (model_minimum && (!preferred || !AtLeast(*preferred, *model_minimum))) preferred = model_minimum;
     const PackageSearch search = SearchPackages(environment);
     // HIPEP_PKG_ROOT replaced AMDRT_PKG_ROOT, which is no longer read.
     if (const std::filesystem::path old_root = environment(L"AMDRT_PKG_ROOT");
@@ -634,15 +646,17 @@ Package EnsureHipEpPackageForTest(const PackageEnvironment& environment, const H
                    "to use that hip-ep package. Looking in the default locations instead.");
     }
     if (!search.candidates.empty() && search.candidates.front().source == "HIPEP_PKG_ROOT") {
-        return FindPackage(search.candidates, search.notes);
+        return FindPackage(search.candidates, search.notes, model_minimum);
     }
-    if (auto package = FirstUsablePackage(search)) return *package;
+    if (auto package = FirstUsablePackage(search, hooks.release.minimum_ep_version)) return *package;
     try {
-        return InstallManagedPackage(environment, hooks);
+        const FileVersion fallback_minimum = model_minimum && AtLeast(*model_minimum, kLegacyHipEpVersion)
+            ? *model_minimum : kLegacyHipEpVersion;
+        return InstallManagedPackage(environment, hooks, fallback_minimum);
     } catch (const std::exception& install_error) {
         std::string message = install_error.what();
         try {
-            FindPackage(search.candidates, search.notes);
+            FindPackage(search.candidates, search.notes, hooks.release.minimum_ep_version);
         } catch (const std::exception& discovery_error) {
             message += "\nDiscovery before auto-install failed with:\n";
             message += discovery_error.what();
@@ -651,14 +665,14 @@ Package EnsureHipEpPackageForTest(const PackageEnvironment& environment, const H
     }
 }
 
-Package EnsureHipEpPackage(const PackageEnvironment& environment) {
-    // Each model load searches again; warn once per process.
+Package EnsureHipEpPackage(const PackageEnvironment& environment, std::optional<FileVersion> model_minimum) {
+    // Warn once per process about the obsolete environment variable.
     static std::atomic<bool> warned{false};
     HipEpInstallHooks hooks;
     hooks.warn = [](std::string_view text) {
         if (!warned.exchange(true)) header_print("WARNING", text);
     };
-    Package package = EnsureHipEpPackageForTest(environment, hooks);
+    Package package = EnsureHipEpPackageForTest(environment, hooks, model_minimum);
     // RegisterAmdGpuProvider passes OGA the library path as narrow text; a short path keeps it ASCII.
     package.bin = ShortPath(package.bin).value_or(package.bin);
     return package;
