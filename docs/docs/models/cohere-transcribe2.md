@@ -33,5 +33,6 @@ curl http://localhost:52625/v1/audio/transcriptions \
 > In PowerShell, call `curl.exe` explicitly (`curl` is an alias for `Invoke-WebRequest`).
 
 `v1/audio/transcriptions` accepts `response_format` = `json`, `text`, `verbose_json` (segments and word times), `srt` or
-`vtt`, `stream` (one server-sent event per segment) and `language` (ISO 639-1 code of one of the 14 languages; empty =
+`vtt`, `stream` (OpenAI `transcript.text.delta` events, one per segment with its `start`, `end` and `words`, then
+`transcript.text.done` and `[DONE]`) and `language` (ISO 639-1 code of one of the 14 languages; empty =
 automatic detection; anything else is answered 400 with the list). Audio that cannot be decoded is answered with HTTP 415.

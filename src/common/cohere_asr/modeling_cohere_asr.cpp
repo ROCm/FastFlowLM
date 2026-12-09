@@ -170,9 +170,10 @@ CohereASR::result CohereASR::transcribe(const std::vector<uint8_t>& audio, const
             r.words.insert(r.words.end(), ws.begin(), ws.end());
             segs = group_words(ws, c.no_space);
         } else if (!text.empty()) {
-            segs.push_back({c.start, c.end, text, {}});
+            segs.push_back({c.start, c.end, text, {}, c.no_space});
         }
         for (segment& s : segs) {
+            s.no_space = c.no_space;
             if (on_segment) on_segment(s);
             r.segments.push_back(std::move(s));
         }

@@ -30,6 +30,7 @@ public:
         double start = 0, end = 0;
         std::string text;
         std::vector<word> words;
+        bool no_space = false;   ///< Chinese or Japanese: joined to the previous segment with no space
     };
     struct result {
         std::string text;       ///< the chunks' texts joined (a space between them, none for Chinese and Japanese)

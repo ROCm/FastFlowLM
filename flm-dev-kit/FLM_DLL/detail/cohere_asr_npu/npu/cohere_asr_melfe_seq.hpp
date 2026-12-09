@@ -31,6 +31,8 @@
 
 namespace cohere_asr_melfe {
 
+constexpr double COHERE_PI = 3.14159265358979323846;   // M_PI is not standard (MSVC lacks it)
+
 constexpr uint32_t MELS = 128, BINS = 257, HOP = 160, N_FFT = 512, WIN = 400;
 constexpr uint32_t L = 1024;                  ///< PRE: samples per block
 constexpr uint32_t BLK_WORDS = 1024;
@@ -94,7 +96,7 @@ inline std::vector<float> stft_weights(const float* window, Q quantize) {
         const uint32_t bin = r < 256 ? r : (r == 256 ? 256 : r - 256);
         for (uint32_t j = 0; j < WIN; j++) {
             const uint32_t k = STFT_OFF + j;
-            const double ang = 2.0 * M_PI * (double)((bin * k) % N_FFT) / N_FFT;
+            const double ang = 2.0 * COHERE_PI * (double)((bin * k) % N_FFT) / N_FFT;
             const float v = (float)((double)window[k] * (im ? -std::sin(ang) : std::cos(ang)));
             W[(size_t)r * K + 2 * j] = W[(size_t)r * K + 2 * j + 1] = v;
         }

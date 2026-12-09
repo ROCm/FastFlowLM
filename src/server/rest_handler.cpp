@@ -873,7 +873,7 @@ std::optional<json> RestHandler::chat_model_error(const std::string& model_tag) 
         std::string message;
         if (family == "d3") {
             message = "Model '" + tag + "' is a decision model, not a chat model; use POST /v1/systemone.";
-        } else if (family == "whisper-v3") {
+        } else if (family == "whisper-v3" || family == "cohere-transcribe2") {
             message = "Model '" + tag + "' is a transcription model, not a chat model; use POST /v1/audio/transcriptions.";
         } else {
             message = "Model '" + tag + "' does not support chat completions.";
@@ -3188,10 +3188,11 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
     }
 }
 
+#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
 ///@brief /v1/audio/transcriptions on Cohere Transcribe (-a cohere-transcribe2:...), with the Whisper path's formats:
 ///       json {model, text}; text; verbose_json {task, language, duration, text, segments, words, model}; srt; vtt. With
-///       stream, one SSE event per segment {id, start, end, text, words, model} as each chunk (<= 35 s) is done, then
-///       `data: [DONE]`. Segments are cut from the word times at pauses (CohereASR::group_words), or are the chunks when
+///       stream, the OpenAI transcription events: one transcript.text.delta per segment as each chunk (<= 35 s) is done
+///       (with the segment's start, end and words beside the delta), then transcript.text.done and `data: [DONE]`. Segments are cut from the word times at pauses (CohereASR::group_words), or are the chunks when
 ///       the request needs no times (json, text).
 void RestHandler::handle_cohere_transcription(const json& request, const std::string& response_format, bool stream,
                                               std::function<void(const json&)> send_response,
@@ -3222,7 +3223,9 @@ void RestHandler::handle_cohere_transcription(const json& request, const std::st
         r = this->cohere_asr_engine->transcribe(audio, language, timed, [&](const CohereASR::segment& s) {
             if (log_transcript) std::cout << "[" << s.start << " - " << s.end << "] " << s.text << std::endl;
             if (!stream) return;
-            json event = {{"id", seg_id++}, {"start", s.start}, {"end", s.end}, {"text", s.text}, {"model", answer_model}};
+            // the delta carries the separator the full text puts between segments (none for Chinese and Japanese)
+            json event = {{"type", "transcript.text.delta"}, {"delta", (seg_id++ == 0 || s.no_space ? "" : " ") + s.text},
+                          {"start", s.start}, {"end", s.end}, {"model", answer_model}};
             if (!s.words.empty()) event["words"] = words_json(s.words);
             send_streaming_response(json("data: " + event.dump() + "\n\n"), false);
         }, cancelled);
@@ -3235,6 +3238,8 @@ void RestHandler::handle_cohere_transcription(const json& request, const std::st
         return;
     }
     if (stream) {
+        const json done = {{"type", "transcript.text.done"}, {"text", r.text}, {"model", answer_model}};
+        send_streaming_response(json("data: " + done.dump() + "\n\n"), false);
         send_streaming_response(json(std::string("data: [DONE]\n\n")), true);
         return;
     }
@@ -3266,6 +3271,7 @@ void RestHandler::handle_cohere_transcription(const json& request, const std::st
     }
     send_response(response);
 }
+#endif
 
 ///@brief Handle the openai audio transcriptions request
 ///@param request the request
@@ -3301,11 +3307,13 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
         }
         // Segments need the timestamps; json and text are the same transcript without them.
         const bool timed = response_format == "verbose_json" || response_format == "srt" || response_format == "vtt";
+#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
         if (this->cohere_asr_engine) {
             // -a cohere-transcribe2:...: it answers every transcription, whatever the model name
             handle_cohere_transcription(request, response_format, stream, send_response, send_streaming_response, cancellation_token);
             return;
         }
+#endif
         // A model that transcribes by itself (r2t2) answers when it is the one asked for; any other model name is served by
         // the Whisper sidecar (--asr 1), as before.
         Qwen3_ASR* self_asr = nullptr;

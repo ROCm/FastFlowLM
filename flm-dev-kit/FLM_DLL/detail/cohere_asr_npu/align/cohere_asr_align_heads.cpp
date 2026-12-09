@@ -203,11 +203,11 @@ void cohere_asr_align_heads::boundary_from_input(const float* x0, int F, std::ve
         // GroupNorm(1 group) over the valid frames, as torch.masked's bf16 mean and biased variance
         double s = 0;
 #pragma omp parallel for reduction(+ : s) num_threads(threads())
-        for (size_t i = 0; i < count; i++) s += x[i];
+        for (int64_t i = 0; i < (int64_t)count; i++) s += x[i];   // signed: MSVC's OpenMP
         const float mean = rbf(rbf((float)s) / (float)count);
         double q = 0;
 #pragma omp parallel for reduction(+ : q) num_threads(threads())
-        for (size_t i = 0; i < count; i++) {
+        for (int64_t i = 0; i < (int64_t)count; i++) {
             const float d = rbf(x[i] - mean);
             q += rbf(d * d);
         }
@@ -223,7 +223,7 @@ void cohere_asr_align_heads::boundary_from_input(const float* x0, int F, std::ve
         run(I.gemm, B.conv, [&](int t, float* tmp) { return conv_row(xn.data(), F, H, dil, t, tmp); }, F, y.data(), true);
         run(I.gemm, B.pw, [&](int t, float*) { return y.data() + (size_t)t * H; }, F, xn.data(), false);
 #pragma omp parallel for num_threads(threads())
-        for (size_t i = 0; i < count; i++) x[i] = rbf(x[i] + xn[i]);
+        for (int64_t i = 0; i < (int64_t)count; i++) x[i] = rbf(x[i] + xn[i]);
     }
     // classifier: Conv1d(H, 2, 1)
 #pragma omp parallel for num_threads(threads())

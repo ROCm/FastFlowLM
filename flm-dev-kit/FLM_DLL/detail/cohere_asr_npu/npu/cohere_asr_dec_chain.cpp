@@ -49,7 +49,8 @@ void pack_w(uint8_t* dst, uint32_t N, uint32_t K, const std::function<const uint
     const size_t half_bytes = gemm4_bf16::W_HALF_WORDS * 4;
     std::memset(dst, 0, gemm4_bf16::w_bytes(N, K));
 #pragma omp parallel for num_threads(threads())
-    for (uint32_t n = 0; n < N; n++) {
+    for (int64_t ni = 0; ni < (int64_t)N; ni++) {   // signed: MSVC's OpenMP
+        const uint32_t n = (uint32_t)ni;
         const uint16_t* w = row(n);
         const uint32_t nb = n / 1024, col = (n / 128) % 8, h = (n / 64) % 2, jp = (n / 16) % 4, j = (n / 8) % 2, c8 = n % 8;
         for (uint32_t kc = 0; kc < KC; kc++) {
@@ -494,7 +495,7 @@ void cohere_asr_dec_chain::set_audio(int slot, const float* enc, int n) {
             for (int h = 0; h < H; h++) rms_row(&k[(size_t)j * D + h * HD], HD, I.L[l].ck_norm.data(), EPS, &k[(size_t)j * D + h * HD]);
             for (int i = 0; i < D; i++) dst[(size_t)j * 2 * D + i] = f2bf(k[(size_t)j * D + i]), dst[(size_t)j * 2 * D + D + i] = f2bf(v[(size_t)j * D + i]);
         }
-        I.cross[l].sync_range_to_device((size_t)slot * CROSS_SLOT_ELEMS * 2, CROSS_SLOT_ELEMS * 2);
+        I.cross[l].sync_range_to_device_exact((size_t)slot * CROSS_SLOT_ELEMS * 2, CROSS_SLOT_ELEMS * 2);
     }
     I.t.audio += since(t0);
     set_cross_rows(slot, n);
@@ -542,8 +543,8 @@ void cohere_asr_dec_chain::step(const int* tokens, int* ids) {
         info_self[2 * r] = on ? (int)(ts - ws) - pos : 0, info_self[2 * r + 1] = on ? pos + 1 : 1;
         info_cross[2 * r] = 0, info_cross[2 * r + 1] = on ? I.S[r].n : 2;
     }
-    I.act.sync_range_to_device((size_t)I.A_RES * 2, (size_t)B * RES_PITCH * 2);
-    I.act.sync_range_to_device((size_t)I.A_STEP * 2, (size_t)STEP_ELEMS * 2);
+    I.act.sync_range_to_device_exact((size_t)I.A_RES * 2, (size_t)B * RES_PITCH * 2);
+    I.act.sync_range_to_device_exact((size_t)I.A_STEP * 2, (size_t)STEP_ELEMS * 2);
     if (I.cross_dirty || busy != I.cross_mask) I.make_cross(busy);
     Impl::variant& va = I.self_for(lw, busy);
     for (int l = 0; l < LAYERS; l++) {   // the step's block and its window of the self caches
@@ -575,7 +576,7 @@ void cohere_asr_dec_chain::step(const int* tokens, int* ids) {
     I.t.device += since(t0);
 
     t0 = clk::now();
-    I.act.sync_range_from_device((size_t)I.A_IDS * 2, (size_t)B * D * 2);
+    I.act.sync_range_from_device_exact((size_t)I.A_IDS * 2, (size_t)B * D * 2);
     for (int sl = 0; sl < B; sl++) {
         if (tokens[sl] < 0) continue;
         const int r = I.row_of(sl);

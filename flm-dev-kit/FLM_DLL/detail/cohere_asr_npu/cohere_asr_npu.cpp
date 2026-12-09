@@ -602,6 +602,10 @@ cohere_asr_npu::cohere_asr_npu(npu_xclbin_manager* npu, const std::string& model
         if (mode == "gemm") I->why_not_chain = "COHERE_ASR_ENCODER=gemm";
         else if (!fs::exists(enc_xclbin) || !fs::exists(enc_switches)) I->why_not_chain = "no cohere_enc.xclbin / .switches in " + dir.string();
         else if (npu->is_preemption_enabled()) I->why_not_chain = "preemption is on (a chain is a runlist)";
+#ifdef FLM_USE_HRX
+        // the chain is XRT only: do not open (and hold) cohere_enc's context for it
+        if (I->why_not_chain.empty()) I->why_not_chain = "the chain is XRT only";
+#endif
         if (I->why_not_chain.empty()) {
             try {
                 npu_app_manager* m = npu->register_xclbin(enc_xclbin.string());

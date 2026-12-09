@@ -326,7 +326,7 @@ class model_list {
                 record.embedding = true;
                 return record;
             }
-            if (family == "whisper-v3" || family == "r2t2") {   // transcription only
+            if (family == "whisper-v3" || family == "r2t2" || family == "cohere-transcribe2") {   // transcription only
                 record.audio = true;
                 return record;
             }

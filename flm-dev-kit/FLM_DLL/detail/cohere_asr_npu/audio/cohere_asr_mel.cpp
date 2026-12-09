@@ -18,6 +18,8 @@
 
 namespace {
 
+constexpr double COHERE_PI = 3.14159265358979323846;   // M_PI is not standard (MSVC lacks it)
+
 double hz_to_mel(double f) {   // slaney
     const double logstep = 27.0 / std::log(6.4);
     return f < 1000.0 ? 3.0 * f / 200.0 : 15.0 + std::log(f / 1000.0) * logstep;
@@ -55,7 +57,7 @@ std::vector<float> torch_randn(size_t n, uint64_t seed) {
     auto fill16 = [](float* x) {
         for (int j = 0; j < 8; j++) {
             const float u1 = 1.f - x[j], u2 = x[j + 8];
-            const float r = std::sqrt(-2.f * std::log(u1)), th = 2.0f * (float)M_PI * u2;
+            const float r = std::sqrt(-2.f * std::log(u1)), th = 2.0f * (float)COHERE_PI * u2;
             x[j] = r * std::cos(th);
             x[j + 8] = r * std::sin(th);
         }
@@ -81,7 +83,7 @@ cohere_asr_mel::cohere_asr_mel(const cohere_asr_mel_config& cfg) : cfg_(cfg) {
     window_.assign(nf, 0.f);
     const int off = (nf - cfg_.win) / 2;
     for (int i = 0; i < cfg_.win; i++)
-        window_[off + i] = (float)(0.5 - 0.5 * std::cos(2.0 * M_PI * i / (cfg_.win - 1)));
+        window_[off + i] = (float)(0.5 - 0.5 * std::cos(2.0 * COHERE_PI * i / (cfg_.win - 1)));
     // transformers mel_filter_bank(norm="slaney", mel_scale="slaney", dtype=float32): triangles in float64, cast, then the norm
     std::vector<double> ff(M + 2), fft_f(bins);
     const double mmin = hz_to_mel(0.0), mmax = hz_to_mel(cfg_.sample_rate / 2.0);
@@ -113,7 +115,7 @@ std::vector<float> cohere_asr_mel::features(const float* x, size_t n) const {
     y[0] = xd[0];
     for (size_t i = 1; i < n; i++) y[i] = xd[i] - cfg_.preemphasis * xd[i - 1];
     std::vector<std::complex<double>> tw(nf / 2);
-    for (int k = 0; k < nf / 2; k++) tw[k] = std::polar(1.0, -2.0 * M_PI * k / nf);
+    for (int k = 0; k < nf / 2; k++) tw[k] = std::polar(1.0, -2.0 * COHERE_PI * k / nf);
     const float guard = std::ldexp(1.0f, -24);
 #pragma omp parallel num_threads(cohere_asr_cpu::threads())
     {

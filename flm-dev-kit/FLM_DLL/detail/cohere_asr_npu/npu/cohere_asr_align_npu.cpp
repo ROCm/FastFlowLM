@@ -207,7 +207,7 @@ bool cohere_asr_align_npu::align(const std::vector<cohere_asr_align::word_labels
                 throw std::runtime_error("cohere_asr_align_npu: an alignment did not complete in 5 s");
         }
         I.device = std::chrono::duration<double>(clk::now() - t0).count();
-        I.scratch.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, (size_t)EW * c.n_out * 4, (size_t)RES_OFFSET * 4);
+        I.scratch.sync_range_from_device_exact((size_t)RES_OFFSET * 4, (size_t)EW * c.n_out * 4);
         std::memcpy(o.data(), I.scratch.data() + RES_OFFSET, o.size() * 4);
     }
     const int32_t* res = o.data() + (last_row ? EW : 0);
@@ -261,8 +261,8 @@ bool cohere_asr_align_npu::align(const std::vector<cohere_asr_align::word_labels
         for (int k = 0; k < classes; k++) y[k] = bf16(x[k]);
     }
     for (size_t i = 0; i < nb; i++) I.host_bnd.data()[i] = bf16(boundary_logits[i]);
-    I.host_ctc.bo().sync(XCL_BO_SYNC_BO_TO_DEVICE, nc * 2, 0);
-    I.host_bnd.bo().sync(XCL_BO_SYNC_BO_TO_DEVICE, nb * 2, 0);
+    I.host_ctc.sync_range_to_device_exact(0, nc * 2);
+    I.host_bnd.sync_range_to_device_exact(0, nb * 2);
     logits in;
     in.ctc = &I.host_ctc;
     in.pitch = pitch;

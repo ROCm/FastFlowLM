@@ -881,8 +881,8 @@ void cohere_asr_chain::ring_logits_host(int slot, int tokens, int frames, std::v
     Impl& I = *impl_;
     const cohere_asr_align_npu::logits g = ring_logits(slot, tokens, frames);
     const int groups = I.ctc_n / 128;
-    I.ring_ctc.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, (size_t)groups * g.ctc_group_stride * 2, g.ctc_offset * 2);
-    I.ring_bnd.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, (size_t)frames * 128 * 2, g.boundary_offset * 2);
+    I.ring_ctc.sync_range_from_device_exact(g.ctc_offset * 2, (size_t)groups * g.ctc_group_stride * 2);
+    I.ring_bnd.sync_range_from_device_exact(g.boundary_offset * 2, (size_t)frames * 128 * 2);
     const uint16_t* y = I.ring_ctc.data() + g.ctc_offset;
     ctc.resize((size_t)tokens * I.ctc_n);
     for (int t = 0; t < tokens; t++)
@@ -959,13 +959,13 @@ void cohere_asr_chain::run(float* x, int n, int first, int last, const std::vect
     for (auto [b, pitch] : {std::pair<buffer<u16>*, uint32_t>{&I.big, BIG_PITCH}, {&I.hbuf, H_PITCH}, {&I.qk, QK_PITCH}, {&I.obuf, O_PITCH}}) {
         const size_t off = (size_t)n * pitch * 2, bytes = (size_t)(MAX_ROWS - n) * pitch * 2;
         std::memset((char*)b->data() + off, 0, bytes);
-        b->bo().sync(XCL_BO_SYNC_BO_TO_DEVICE, bytes, off);
+        b->sync_range_to_device_exact(off, bytes);
     }
     I.t.host += since(t0);
 
     auto read = [&](std::vector<float>& out) {   // res's x columns of the n rows
         const auto t1 = clk::now();
-        I.res.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, (size_t)n * RES_PITCH * 2, 0);
+        I.res.sync_range_from_device_exact(0, (size_t)n * RES_PITCH * 2);
         out.resize((size_t)n * D);
 #pragma omp parallel for num_threads(threads())
         for (int i = 0; i < n; i++)
@@ -1038,11 +1038,11 @@ void cohere_asr_chain::encode_any(const float* mel, const float* pcm, size_t sam
     if (pcm) {   // the samples after their zero block (PRE masks what follows them); NORM writes the feature rows (whole 16s)
         const uint32_t B = mf::pre_blocks((uint32_t)samples);
         std::memcpy(I.pcm_x.data() + mf::L, pcm, sizeof(float) * samples);
-        I.pcm_x.bo().sync(XCL_BO_SYNC_BO_TO_DEVICE, sizeof(float) * (size_t)B * mf::L, sizeof(float) * mf::L);
+        I.pcm_x.sync_range_to_device_exact(sizeof(float) * mf::L, sizeof(float) * (size_t)B * mf::L);
         const size_t from = MEL_PAD + (size_t)mf::units(F) * mf::UNIT;
         if (mel_rows > from) {
             std::memset(m + from * MELS, 0, (mel_rows - from) * MELS * 2);
-            I.mel.bo().sync(XCL_BO_SYNC_BO_TO_DEVICE, (mel_rows - from) * MELS * 2, from * MELS * 2);
+            I.mel.sync_range_to_device_exact(from * MELS * 2, (mel_rows - from) * MELS * 2);
         }
     } else {
 #pragma omp parallel for num_threads(threads())
@@ -1053,13 +1053,13 @@ void cohere_asr_chain::encode_any(const float* mel, const float* pcm, size_t sam
             else
                 std::memset(row, 0, MELS * 2);
         }
-        I.mel.bo().sync(XCL_BO_SYNC_BO_TO_DEVICE, mel_rows * MELS * 2, 0);
+        I.mel.sync_range_to_device_exact(0, mel_rows * MELS * 2);
     }
     // what the calls read past their rows, zeroed: a pass depends on its own input only
     auto zero = [](buffer<u16>& b, size_t from, size_t to) {
         if (to <= from) return;
         std::memset(b.data() + from, 0, (to - from) * 2);
-        b.bo().sync(XCL_BO_SYNC_BO_TO_DEVICE, (to - from) * 2, from * 2);
+        b.sync_range_to_device_exact(from * 2, (to - from) * 2);
     };
     zero(I.res, (size_t)n * RES_PITCH, (size_t)MAX_ROWS * RES_PITCH);
     zero(I.big, (size_t)n * BIG_PITCH, (size_t)MAX_ROWS * BIG_PITCH);
@@ -1120,9 +1120,9 @@ void cohere_asr_chain::encode_any(const float* mel, const float* pcm, size_t sam
     out.frames = frames;
     out.tokens = (int)n;
     if (ring) return;   // all on the device
-    auto from_device = [](buffer<u16>& b, size_t elems) { b.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, elems * 2, 0); };
+    auto from_device = [](buffer<u16>& b, size_t elems) { b.sync_range_from_device_exact(0, elems * 2); };
     if (what & FEAT) {
-        I.mel.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, (size_t)F * MELS * 2, (size_t)MEL_PAD * MELS * 2);
+        I.mel.sync_range_from_device_exact((size_t)MEL_PAD * MELS * 2, (size_t)F * MELS * 2);
         out.mel.resize((size_t)F * MELS);
         for (size_t i = 0; i < out.mel.size(); i++) out.mel[i] = bf2f(m[MEL_PAD * MELS + i]);
     }
