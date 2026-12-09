@@ -275,8 +275,8 @@ def make_numbers(config, program):
     n.add("SHIM_X", 0, "Shim MM2S channel of the x broadcast (W of row 0 follows on it).")
     n.add("SHIM_Y", 0, "Shim S2MM channel of y.")
     n.add("SHIM_XH", 1, "Shim S2MM channel of [x | h'] (column 0).")
-    n.add("PKT_X", 0, "Packet id of the x broadcast (shim MM2S SHIM_X to all cores of the column).")
-    n.add("PKT_W", (1, 2, 3, 4), "Packet id of the W of row r. Only row SHIM_X sends it (W follows x on that "
+    n.add("PKT_X", 3, "Packet id of the x broadcast (shim MM2S SHIM_X to all cores of the column).")
+    n.add("PKT_W", (4, 5, 7, 15), "Packet id of the W of row r. Only row SHIM_X sends it (W follows x on that "
           "channel); each other row is a circuit.")
     n.add("PKT_XH", 6, "Packet id of [x | h'] (core 0_0 MM2S CT_MM2S_Y to shim 0 S2MM SHIM_XH).")
     n.add("PKT_Y", (8, 9, 10, 11), "Packet id that the kernel of row r writes in its y header. Only core 0_0 "

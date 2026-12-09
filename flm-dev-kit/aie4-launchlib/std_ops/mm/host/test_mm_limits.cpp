@@ -73,7 +73,7 @@ int main(int argc, char **argv) {
   expect("metadata K 4610 (mm_k)", [&] { mm::metadata(4610, 1, 576, Act::none, b0, b1, b2); });
   expect("glu_metadata K 4610 (mm_glu_k)", [&] { mm::glu_metadata(4610, 1, 1024, b0, b1, b2); });
 
-  // the calls that must stop (a forced resident image above X_K, odd K, L 0, N 0, silu without GLU, bad forces)
+  // the calls that must stop (a forced resident image above X_K, odd K, L 0, N 0, bad forces); standalone silu works
   expect("plan K 4610 forced on mm", [&] { mm::plan(4610, 1, 576, Act::none, false, 2); }, "no image for K");
   expect("plan K 4736 N 192 (mm_k skinny N)", [&] { mm::plan(4736, 1, 192); });
   expect("plan K 4736 N 64 (mm_k skinny N)", [&] { mm::plan(4736, 1, 64); });
@@ -93,13 +93,13 @@ int main(int argc, char **argv) {
   expect("plan N 100 (skinny 2-panel)", [&] { mm::plan(2048, 1, 100); });
   expect("plan N 255 (4 panels after the round up: ok)", [&] { mm::plan(2048, 1, 255); });
   expect("plan N 192 (skinny 3-panel, 3 cols)", [&] { mm::plan(2048, 1, 192); });
-  expect("plan silu without GLU", [&] { mm::plan(2048, 1, 576, Act::silu); }, "silu only in the GLU op");
+  expect("plan silu without GLU (standalone act, works)", [&] { mm::plan(2048, 1, 576, Act::silu); });
   expect("plan force_wbufs 4", [&] { mm::plan(2048, 1, 576, Act::none, false, -1, 0, 4); }, "W buffers");
   expect("plan 3 W buffers at K 4608 on mm (split b: 2 fit)", [&] { mm::plan(4608, 1, 576, Act::none, false, 2, 0, 3); }, "do not fit");
   expect("metadata L 0", [&] { mm::metadata(2048, 0, 576, Act::none, b0, b1, b2); }, "must be positive");
   expect("metadata odd K", [&] { mm::metadata(2047, 1, 576, Act::none, b0, b1, b2); }, "must be even");
   expect("metadata N 64 (skinny 1-panel)", [&] { mm::metadata(2048, 1, 64, Act::none, b0, b1, b2); });
-  expect("glu_metadata silu on plain metadata", [&] { mm::metadata(2048, 1, 1024, Act::silu, b0, b1, b2); }, "silu only");
+  expect("metadata silu on plain metadata (standalone act, works)", [&] { mm::metadata(2048, 1, 1024, Act::silu, b0, b1, b2); });
 
   // the strides are checked in emit (the sequence of a call), which npu.build() runs: the host only, nothing is launched
   if (!package.empty()) {

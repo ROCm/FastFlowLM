@@ -106,6 +106,7 @@ ${OP_BLD}/$(1)/$(1).elf: ${OP_BLD}/$(1)/$(1).mlir ${KERNEL_OBJS} | $(2)
 	python3 ${HOME_DIR}/tools/check_route32.py $$< $$(@D)/routed.mlir
 	cp ${KERNEL_OBJS} $$(@D)/
 	cd $$(@D) && aiecc $${AIECC_VERBOSE} --tmpdir=project $${AIECC_FLAGS} --full-elf-name=$$(@F) $$(<F)
+	cd $$(@D) && test -f project/cdo_main/main_aie_cdo_init.bin || (mkdir -p project/cdo_main && aie-translate --aie-generate-cdo --work-dir-path=project/cdo_main project/physical_with_elfs.mlir)
 
 ${OP_PKG}/$(1)/manifest.txt: ${OP_BLD}/$(1)/$(1).elf ${LAUNCHLIB}/tools/make_package.py
 	rm -rf ${OP_PKG}/$(1)

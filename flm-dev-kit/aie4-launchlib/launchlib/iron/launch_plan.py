@@ -98,9 +98,9 @@ TILE_ROUTES = [
 
 # One line for each column that has tile routes. (The first plan used 1 + 2 * COLUMN.)
 ANSWER_ROUTES = [
-    AnswerRoute(column=0, answer_id=1),
-    AnswerRoute(column=1, answer_id=1),
-    AnswerRoute(column=2, answer_id=1),
+    AnswerRoute(column=0, answer_id=25),
+    AnswerRoute(column=1, answer_id=25),
+    AnswerRoute(column=2, answer_id=25),
 ]
 
 

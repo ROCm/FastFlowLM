@@ -277,6 +277,11 @@ inline Package assemble_package(const std::string &app, std::vector<CdoWrite> wr
     case Cls::core_ctrl:
     case Cls::core_pc:
       break; // the launch writes its own (reset and start steps)
+    case Cls::dma_ctrl:
+      if (w.op == CdoWrite::mask_write && w.data[0] == 0)
+        break; // clear_dma already writes 0 to every array dma_ctrl register
+      throw std::runtime_error(
+          std::format("{}: non-zero dma_ctrl write at {:#x} not expected in an init CDO", app, w.addr));
     default:
       throw std::runtime_error(
           std::format("{}: write at {:#x} is of class {}, not expected in an init CDO", app, w.addr, cls_name(*c)));

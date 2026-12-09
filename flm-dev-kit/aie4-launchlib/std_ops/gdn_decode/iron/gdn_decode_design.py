@@ -483,6 +483,12 @@ def design(n, trace_size=0):
                 shim_dma_allocation(name[c, S2MM, ch], shims[c], S2MM, ch)
 
         # The XRT kernel "main:sequence"; argument i of the host is the tensor i here.
+        if not trace_size:
+            @runtime_sequence(np.ndarray[(1,), np.dtype[np.int32]])
+            def sequence(_unused):
+                pass
+            return
+
         @runtime_sequence(
             np.ndarray[(n.Z_OFFSET + n.V_HEADS * n.DV,), np.dtype[bfloat16]],  # qkvz: qkv row, z at Z_OFFSET
             np.ndarray[(n.TAPS * ROW_LEN,), np.dtype[bfloat16]],         # conv_w
@@ -547,10 +553,12 @@ def design(n, trace_size=0):
                     copy(c, S2MM, ch, o + 3, conv_state, 2 * QK_LEN + h * n.DV, [nh, 2, SR, n.DV],
                          [HS * n.DV, n.DV, ROW_LEN, 1], token=True)
 
-            # Wait for the outputs: the cores have used all inputs then, and the BD ids are free.
+            # Wait for the outputs: S2MM dma_memcpy_nd issues a token per push on AIE4.
+            n_s2mm = 4 + (1 if n.QK_REP == 1 else 0)
             for c in range(n.COLS):
                 for ch in n.SHIM_S2MM_OUT:
-                    npu_dma_wait(name[c, S2MM, ch])
+                    for _ in range(n_s2mm):
+                        npu_dma_wait(name[c, S2MM, ch])
 
 
 if __name__ == "__main__":

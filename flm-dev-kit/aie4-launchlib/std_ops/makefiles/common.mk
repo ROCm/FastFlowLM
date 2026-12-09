@@ -26,7 +26,7 @@ NPU_LOCK ?= flock /tmp/npu_hw.lock
 ifneq ($(OS),Windows_NT)
 PEANO       ?= ${AIETOOLS_ROOT}/lnx64.o/tools/peano
 PEANO_FLAGS := --target=aie4-none-unknown-elf -O2 -std=c++20 -fstack-size-section \
-               -Wno-unknown-attributes -Wno-explicit-specialization-storage-class \
+               -Wno-unknown-attributes -Wno-explicit-specialization-storage-class -D__AIE_API_AIE_ADF_HPP__ \
                -I ${AIETOOLS_ROOT}/include -I ${HOME_DIR}/common/kernel
 endif
 WARNING_FLAGS := -Wno-parentheses -Wno-attributes -Wno-macro-redefined

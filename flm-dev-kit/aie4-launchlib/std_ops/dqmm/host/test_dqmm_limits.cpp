@@ -70,9 +70,10 @@ int main(int argc, char **argv) {
   // K
   expect("plan K above X_K, not a multiple of 256", [&] { dqmm::plan(xk + 100, 1, 2048); }, "a multiple of");
   expect("plan K above X_K, N 192 (dqmm_k: N at least 256)", [&] { dqmm::plan(xk + 512, 1, 192); }, "at least");
-  expect("k_check K 256 (dqmm_k: at least 512)", [&] { dqmm::k_check(256, 1, 2048); }, "at least");
-  expect("plan K 1000 (not a multiple of 512)", [&] { dqmm::plan(1000, 1, 2048); }, "a multiple of");
-  expect("plan K 256 (not a multiple of 512)", [&] { dqmm::plan(256, 1, 2048); }, "a multiple of");
+  expect("k_check K 256 (dqmm_k: one K chunk, works)", [&] { dqmm::k_check(256, 1, 2048); });
+  expect("k_check K 128 (dqmm_k: at least 256)", [&] { dqmm::k_check(128, 1, 2048); }, "a multiple of");
+  expect("plan K 1000 (not a multiple of 256)", [&] { dqmm::plan(1000, 1, 2048); }, "a multiple of");
+  expect("plan K 256 (dqmm_k, works)", [&] { dqmm::plan(256, 1, 2048); });
   expect("plan K 0", [&] { dqmm::plan(0, 1, 2048); }, "a multiple of");
   expect("plan K -512", [&] { dqmm::plan(-512, 1, 2048); }, "a multiple of");
   expect("img_shape K above X_K", [&] { dqmm::img_shape(xk + 512, 2, false); }, "at most");
