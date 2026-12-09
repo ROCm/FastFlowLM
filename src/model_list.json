@@ -266,7 +266,7 @@
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Cohere-Transcribe-2.0-Nano-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Cohere-Transcribe-2.0-Nano-NPU2",
                 "modified_at": "2026-12-09T00:00:00Z",
-                "size": 915605651,
+                "size": 915605677,
                 "flm_min_version": "1.0.16",
                 "files": [
                     "config.json",
