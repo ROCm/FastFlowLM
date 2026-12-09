@@ -3,21 +3,39 @@
 #include "chat/chat_gemma4_tools.hpp"
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace {
-/// \brief Rewrite the nullable types in a JSON schema and in the schemas it holds
+/// \brief Rewrite the list and nullable types in a JSON schema and in the schemas it holds, as the
+///        template upper-cases a type and minja cannot do that to a list
+/// \param items the schema is an array's items, whose type the template may write as a list
 /// \note Only the schemas whose type the template upper-cases are followed, so literal values
 ///       such as an enum's are left alone
-void write_nullable_types(nlohmann::ordered_json& schema) {
+void write_nullable_types(nlohmann::ordered_json& schema, bool items = false) {
     if (!schema.is_object()) {
         return;
     }
-    // [T, "null"] -> T, nullable: true
+    // [T] -> T, [T, "null"] -> T, nullable: true; of a union only the first type is written,
+    // the grammar still takes any of them. An items type may stay a union: the template writes
+    // a list there type by type.
     auto type = schema.find("type");
-    if (type != schema.end() && type->is_array() && type->size() == 2 &&
-        ((*type)[0] == "null") != ((*type)[1] == "null")) {
-        *type = (*type)[0] == "null" ? (*type)[1] : (*type)[0];
-        schema["nullable"] = true;
+    if (type != schema.end() && type->is_array()) {
+        nlohmann::ordered_json first = "null";
+        size_t types = 0;
+        bool nullable = false;
+        for (const auto& name : *type) {
+            if (name == "null") {
+                nullable = true;
+            } else if (name.is_string()) {
+                types++;
+                if (first == "null") first = name;
+            }
+        }
+        if (!items || types <= 1) {
+            *type = first;
+            if (nullable && first != "null") schema["nullable"] = true;
+        }
     }
     if (schema.contains("properties") && schema["properties"].is_object()) {
         for (auto& property : schema["properties"]) {
@@ -27,7 +45,7 @@ void write_nullable_types(nlohmann::ordered_json& schema) {
     // an object without properties has its other keys rendered as parameters, additionalProperties among them
     for (const char* key : {"items", "additionalProperties"}) {
         if (schema.contains(key)) {
-            write_nullable_types(schema[key]);
+            write_nullable_types(schema[key], std::string(key) == "items");
         }
     }
 }
@@ -69,4 +87,104 @@ nlohmann::ordered_json gemma4_template_messages(nlohmann::ordered_json messages)
         }
     }
     return messages;
+}
+
+nlohmann::ordered_json gemma4_tool_responses(nlohmann::ordered_json messages) {
+    using json = nlohmann::ordered_json;
+    json converted_messages = json::array();
+
+    size_t i = 0;
+    while (i < messages.size()) {
+        const auto& msg = messages[i];
+
+        if (msg.value("role", "") != "assistant" || !msg.contains("tool_calls") ||
+            !msg.at("tool_calls").is_array() || msg.at("tool_calls").empty()) {
+            converted_messages.push_back(msg);
+            i++;
+            continue;
+        }
+
+        // Map tool_call_id -> function name, for matching tool responses below.
+        std::unordered_map<std::string, std::string> id_to_name;
+        // Preserve call order so unmatched tool responses can fall back positionally.
+        std::vector<std::string> call_names_in_order;
+
+        // the arguments stay as sent: gemma4_template_messages decodes them, and decoding twice
+        // would turn a JSON string holding an object into an object
+        for (const auto& tc : msg.at("tool_calls")) {
+            std::string name;
+            if (tc.contains("function") && tc["function"].is_object()) {
+                const auto& fn = tc["function"];
+                if (fn.contains("name") && fn["name"].is_string()) {
+                    name = fn["name"].get<std::string>();
+                }
+            }
+            if (tc.contains("id") && tc["id"].is_string()) {
+                id_to_name[tc["id"].get<std::string>()] = name;
+            }
+            call_names_in_order.push_back(name);
+        }
+
+        // Collect consecutive following "tool" role messages as tool_responses.
+        json tool_responses = json::array();
+        size_t j = i + 1;
+        size_t response_index = 0;
+        while (j < messages.size() && messages[j].value("role", "") == "tool") {
+            const auto& tool_msg = messages[j];
+
+            // Resolve the function name: prefer matching by tool_call_id, then by
+            // an explicit name field, then by positional order of the tool_calls.
+            std::string name;
+            if (tool_msg.contains("tool_call_id") && tool_msg["tool_call_id"].is_string()) {
+                auto it = id_to_name.find(tool_msg["tool_call_id"].get<std::string>());
+                if (it != id_to_name.end()) name = it->second;
+            }
+            if (name.empty() && tool_msg.contains("name") && tool_msg["name"].is_string()) {
+                name = tool_msg["name"].get<std::string>();
+            }
+            if (name.empty() && response_index < call_names_in_order.size()) {
+                name = call_names_in_order[response_index];
+            }
+
+            // The template renders an object as its fields and an array as a list. Any other text
+            // stays the text the tool returned: parsed, "1.10" would reach the model as 1.1.
+            json response_value;
+            if (tool_msg.contains("content")) {
+                response_value = tool_msg.at("content");
+                if (response_value.is_string()) {
+                    json parsed = json::parse(response_value.get<std::string>(), nullptr, /* allow_exceptions= */ false);
+                    if (parsed.is_object() || parsed.is_array()) {
+                        response_value = std::move(parsed);
+                    }
+                }
+            }
+
+            tool_responses.push_back({
+                {"name", name},
+                {"response", response_value},
+            });
+
+            response_index++;
+            j++;
+        }
+
+        json merged = {
+            {"role", "assistant"},
+            {"tool_calls", msg.at("tool_calls")},
+        };
+        if (!tool_responses.empty()) {
+            merged["tool_responses"] = tool_responses;
+        }
+        if (msg.contains("content") && !msg.at("content").is_null()) {
+            merged["content"] = msg.at("content");
+        }
+        if (msg.contains("reasoning_content") && !msg.at("reasoning_content").is_null()) {
+            merged["reasoning_content"] = msg.at("reasoning_content");
+        }
+
+        converted_messages.push_back(merged);
+        i = j;
+    }
+
+    return converted_messages;
 }

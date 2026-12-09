@@ -1245,7 +1245,7 @@ class Prebuilts(unittest.TestCase):
             "src/lib/hrx/libhy_mem_npu.so": {"hy-memory"},
             "src/lib/xrt/inkling2_npu.dll": {"inkling-2", "inkling-2-dflash2"},
             "src/lib/hrx/libminicpm5_moe_npu.so": {"minicpm5"},
-            "src/lib/xrt/qwen4_moe_npu.dll": {"qwen4"},
+            "src/lib/xrt/qwen4_moe_npu.dll": {"qwen4", "qwen4-dflash2"},
         }
         for path, expected in cases.items():
             with self.subTest(path=path):

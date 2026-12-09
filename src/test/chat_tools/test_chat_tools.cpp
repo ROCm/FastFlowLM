@@ -901,23 +901,41 @@ void test_gemma4_nullable_types() {
         "f", object_schema({
                  {"note", {{"type", {"string", "null"}}}},
                  {"tags", {{"type", "array"}, {"items", {{"type", {"null", "integer"}}}}}},
+                 {"one", {{"type", {"string"}}}},
                  {"either", {{"type", {"string", "number"}}}},
                  {"either_or_null", {{"type", {"string", "number", "null"}}}},
+                 {"only_null", {{"type", {"null"}}}},
                  {"shape", {{"type", "object"}, {"enum", {{{"type", {"string", "null"}}}}}}},
                  {"labels", {{"type", "object"}, {"additionalProperties", {{"type", {"string", "null"}}}}}},
+                 {"mixed_items", {{"type", "array"}, {"items", {{"type", {"string", "integer"}}}}}},
+                 {"one_item", {{"type", "array"}, {"items", {{"type", {"integer"}}}}}},
+                 // anyOf is left as it is: the template renders it as an empty type, and does not fail
+                 {"maybe", {{"anyOf", {{{"type", "string"}}, {{"type", "null"}}}}}},
              }))});
     const json out = gemma4_template_tools(tools)[0]["function"]["parameters"]["properties"];
     CHECK(out["note"] == (json{{"type", "string"}, {"nullable", true}}));
     CHECK(out["tags"]["items"] == (json{{"type", "integer"}, {"nullable", true}}));
-    CHECK(out["either"] == (json{{"type", {"string", "number"}}}));
-    CHECK(out["either_or_null"] == (json{{"type", {"string", "number", "null"}}}));
+    CHECK(out["one"] == (json{{"type", "string"}}));
+    CHECK(out["either"] == (json{{"type", "string"}}));
+    CHECK(out["either_or_null"] == (json{{"type", "string"}, {"nullable", true}}));
+    CHECK(out["only_null"] == (json{{"type", "null"}}));
     // a literal value is not a schema, even when it looks like one
     CHECK(out["shape"]["enum"][0] == (json{{"type", {"string", "null"}}}));
     CHECK(out["labels"]["additionalProperties"] == (json{{"type", "string"}, {"nullable", true}}));
+    // an items union stays a list, which the template writes type by type; one type is unwrapped
+    CHECK(out["mixed_items"]["items"] == (json{{"type", {"string", "integer"}}}));
+    CHECK(out["one_item"]["items"] == (json{{"type", "integer"}}));
+    CHECK(out["maybe"] == (json{{"anyOf", {{{"type", "string"}}, {{"type", "null"}}}}}));
     // what the template does with a parameter's type, which minja cannot do to a list
     auto tmpl = minja::Parser::parse("{{ value['type'] | upper }}{% if value['nullable'] %} nullable{% endif %}",
                                      {true, true, false});
-    CHECK_EQ(tmpl->render(minja::Context::make(minja::Value(json{{"value", out["note"]}}))), "STRING nullable");
+    auto render = [&](const char* name) {
+        return tmpl->render(minja::Context::make(minja::Value(json{{"value", out[name]}})));
+    };
+    CHECK_EQ(render("note"), "STRING nullable");
+    CHECK_EQ(render("one"), "STRING");
+    CHECK_EQ(render("either"), "STRING");
+    CHECK_EQ(render("either_or_null"), "STRING nullable");
 }
 
 /// \brief One tool whose string parameter has length bounds, as test_tool_calls.py sends it
@@ -951,6 +969,43 @@ void test_gemma4_string_length() {
     // array items keep their bounds too
     CHECK(grammar.takes(note_request(), note("ab", "tags:[<|\"|>x<|\"|>,<|\"|>xyz<|\"|>],")));
     CHECK(!grammar.takes(note_request(), note("ab", "tags:[<|\"|>wxyz<|\"|>],")));
+}
+
+
+void test_gemma4_nested_objects() {
+    std::printf("gemma4 grammar holds nested objects to their declared properties\n");
+    grammar_fixture grammar(chat_format_make(chat_format_kind::GEMMA4, true));
+    const json caption = {{"type", "string"}, {"minLength", 1}, {"maxLength", 512}, {"pattern", "\\S"}};
+    const json point = {{"type", "object"}, {"required", {"x"}}, {"additionalProperties", false},
+                        {"properties", {{"x", {{"type", "number"}}}, {"label", {{"type", "string"}}}}}};
+    // test_tool_calls.py function_nested_long_bounded_pattern, plus a list of objects and an open object
+    static const json tools = json::array({tool(
+        "draw_chart", object_schema({{"spec", {{"type", "object"}, {"required", {"caption"}}, {"additionalProperties", false},
+                                               {"properties", {{"caption", caption},
+                                                               {"points", {{"type", "array"}, {"items", point}}}}}}},
+                                     {"extra", {{"type", "object"}}}},
+                                    {"spec"}))});
+    chat_constraint_request request;
+    request.tools = &tools;
+    request.tool_choice = chat_tool_choice::FUNCTION;
+    request.function_name = "draw_chart";
+    request.allow_reasoning = false;
+    const std::string Q = "<|\"|>";
+    auto call = [](const std::string& args) { return "<|tool_call>call:draw_chart{" + args + "}<tool_call|>"; };
+    CHECK(grammar.takes(request, call("spec:{caption:" + Q + "Monthly sales" + Q + "}")));
+    // a key the nested object does not declare, before or after the declared one
+    CHECK(!grammar.takes(request, call("spec:{caption:" + Q + "x" + Q + ",data:" + Q + "y" + Q + "}")));
+    CHECK(!grammar.takes(request, call("spec:{data:" + Q + "y" + Q + ",caption:" + Q + "x" + Q + "}")));
+    // a required nested property, and its minLength, which stays when maxLength is past the repeat limit
+    CHECK(!grammar.takes(request, call("spec:{}")));
+    CHECK(!grammar.takes(request, call("spec:{caption:" + Q + Q + "}")));
+    // objects in a list keep their properties too, in the template's sorted key order
+    CHECK(grammar.takes(request, call("spec:{caption:" + Q + "c" + Q + ",points:[{label:" + Q + "a" + Q + ",x:1},{x:2.5}]}")));
+    CHECK(!grammar.takes(request, call("spec:{caption:" + Q + "c" + Q + ",points:[{x:1,y:2}]}")));
+    CHECK(!grammar.takes(request, call("spec:{caption:" + Q + "c" + Q + ",points:[{label:" + Q + "a" + Q + "}]}")));
+    CHECK(!grammar.takes(request, call("spec:{caption:" + Q + "c" + Q + ",points:[{x:1,label:" + Q + "a" + Q + "}]}")));
+    // an object that does not close its properties takes any keys
+    CHECK(grammar.takes(request, call("extra:{anything:1,more:" + Q + "x" + Q + "},spec:{caption:" + Q + "c" + Q + "}")));
 }
 
 void test_lfm2_string_length() {
@@ -2084,6 +2139,103 @@ void test_gemma4_template_messages() {
     CHECK(gemma4_template_messages(no_arguments) == no_arguments);
 }
 
+// How the Gemma4 templates render tool_responses, verbatim from gemma4-it:12b's chat_template.jinja
+const char* GEMMA4_TOOL_RESPONSES = R"JINJA(
+{%- macro format_argument(argument, escape_keys=True) -%}
+    {%- if argument is none -%}
+        {{- 'null' -}}
+    {%- elif argument is string -%}
+        {{- '<|"|>' + argument + '<|"|>' -}}
+    {%- elif argument is boolean -%}
+        {{- 'true' if argument else 'false' -}}
+    {%- elif argument is mapping -%}
+        {{- '{' -}}
+        {%- set ns = namespace(found_first=false) -%}
+        {%- for key, value in argument | dictsort -%}
+            {%- if ns.found_first %},{% endif -%}
+            {%- set ns.found_first = true -%}
+            {%- if escape_keys -%}
+                {{- '<|"|>' + key + '<|"|>' -}}
+            {%- else -%}
+                {{- key -}}
+            {%- endif -%}
+            :{{- format_argument(value, escape_keys=escape_keys) -}}
+        {%- endfor -%}
+        {{- '}' -}}
+    {%- elif argument is sequence -%}
+        {{- '[' -}}
+        {%- for item in argument -%}
+            {{- format_argument(item, escape_keys=escape_keys) -}}
+            {%- if not loop.last %},{% endif -%}
+        {%- endfor -%}
+        {{- ']' -}}
+    {%- else -%}
+        {{- argument -}}
+    {%- endif -%}
+{%- endmacro -%}
+{%- macro format_tool_response_block(tool_name, response) -%}
+    {{- '<|tool_response>' -}}
+    {%- if response is mapping -%}
+        {{- 'response:' + tool_name + '{' -}}
+        {%- for key, value in response | dictsort -%}
+            {{- key -}}:{{- format_argument(value, escape_keys=False) -}}
+            {%- if not loop.last %},{% endif -%}
+        {%- endfor -%}
+        {{- '}' -}}
+    {%- else -%}
+        {{- 'response:' + tool_name + '{value:' + format_argument(response, escape_keys=False) + '}' -}}
+    {%- endif -%}
+    {{- '<tool_response|>' -}}
+{%- endmacro -%}
+{%- for message in messages -%}
+    {%- for tool_response in message.get('tool_responses') or [] -%}
+        {{- format_tool_response_block(tool_response['name'] | default('unknown', true), tool_response['response']) -}}
+    {%- endfor -%}
+{%- endfor -%}
+)JINJA";
+
+// gemma4-it merges each call's tool messages into tool_responses on the assistant turn
+void test_gemma4_tool_responses() {
+    std::printf("gemma4 tool responses reach the model as the text the tool returned\n");
+    auto turn = [](json arguments, json content) {
+        return json::array({{{"role", "user"}, {"content", "hi"}},
+                            {{"role", "assistant"}, {"content", ""},
+                             {"tool_calls", json::array({{{"id", "c1"}, {"type", "function"},
+                                                          {"function", {{"name", "f"}, {"arguments", arguments}}}}})}},
+                            {{"role", "tool"}, {"tool_call_id", "c1"}, {"content", content}}});
+    };
+    auto render = [](const json& messages) {
+        auto tmpl = minja::Parser::parse(GEMMA4_TOOL_RESPONSES, {true, true, false});
+        return tmpl->render(minja::Context::make(minja::Value(json{{"messages", messages}})));
+    };
+    auto response = [&](json content) { return render(gemma4_tool_responses(turn("{}", content))); };
+    // text that only looks like a JSON scalar stays the text the tool returned
+    CHECK_EQ(response("1.10"), "<|tool_response>response:f{value:<|\"|>1.10<|\"|>}<tool_response|>");
+    CHECK_EQ(response("null"), "<|tool_response>response:f{value:<|\"|>null<|\"|>}<tool_response|>");
+    CHECK_EQ(response("true"), "<|tool_response>response:f{value:<|\"|>true<|\"|>}<tool_response|>");
+    CHECK_EQ(response("\"quoted\""), "<|tool_response>response:f{value:<|\"|>\"quoted\"<|\"|>}<tool_response|>");
+    CHECK_EQ(response("18 C"), "<|tool_response>response:f{value:<|\"|>18 C<|\"|>}<tool_response|>");
+    // a JSON object or array is still rendered as fields
+    CHECK_EQ(response("{\"temp\": 18, \"unit\": \"C\"}"), "<|tool_response>response:f{temp:18,unit:<|\"|>C<|\"|>}<tool_response|>");
+    CHECK_EQ(response("[1, \"a\"]"), "<|tool_response>response:f{value:[1,<|\"|>a<|\"|>]}<tool_response|>");
+    // content that is not text is passed as it is
+    CHECK_EQ(response(json{{"temp", 18}}), "<|tool_response>response:f{temp:18}<tool_response|>");
+
+    // the call keeps its arguments as sent: gemma4_template_messages decodes them, once
+    const json merged = gemma4_tool_responses(turn("{\"a\":1}", "ok"));
+    CHECK(merged.size() == 2);
+    CHECK(merged[1]["tool_calls"][0]["function"]["arguments"] == "{\"a\":1}");
+    CHECK(merged[1]["tool_responses"][0]["name"] == "f");
+    // arguments that are a JSON string, even one holding an object, are not an object
+    bool threw = false;
+    try {
+        gemma4_template_messages(gemma4_tool_responses(turn("\"{}\"", "ok")));
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    CHECK(threw);
+}
+
 } // namespace
 
 int main() {
@@ -2104,6 +2256,7 @@ int main() {
     test_thinking_switch_in_chat_template_kwargs();
     test_gemma4_nullable_types();
     test_gemma4_string_length();
+    test_gemma4_nested_objects();
     test_lfm2_string_length();
     test_string_pattern();
     test_string_pattern_inline_flag();
@@ -2123,6 +2276,7 @@ int main() {
     test_inkling();
     test_penalty_free_spans();
     test_gemma4_template_messages();
+    test_gemma4_tool_responses();
     if (failures) {
         std::printf("%d check(s) failed\n", failures);
         return 1;
