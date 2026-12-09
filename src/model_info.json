@@ -7293,5 +7293,91 @@
             "xetHash": "051cc3299ad70873d75b3c89c127dd44d5a57abe159589dfb1bbe4b09d12fdb7",
             "path": "dflash_weight.q4nx"
         }
+    ],
+    "qwen4-lowmem:35b-a3b": [
+        {
+            "type": "file",
+            "oid": "e6f94f43d9e590711937280209eb6ff367f04d6e",
+            "size": 1744,
+            "path": ".gitattributes"
+        },
+        {
+            "type": "file",
+            "oid": "f938136e3adacfd92be087f6e113b5d6d97f678f",
+            "size": 11544,
+            "path": "LICENSE"
+        },
+        {
+            "type": "file",
+            "oid": "51523d599700eeb30f4325cc452afe96e4e2aa63",
+            "size": 21760487616,
+            "lfs": {
+                "oid": "0d6fdae2bf06db3dc0275cc307f147b2b4f74d0c1406f22713a6ee45ce4e31ec",
+                "size": 21760487616,
+                "pointerSize": 136
+            },
+            "xetHash": "5fb08630e8aaa664419b817896036d57005457d2422e7bd892e2b5a4bb63940c",
+            "path": "Qwen4-35B-A3B-engram-Q8_0.gguf_file"
+        },
+        {
+            "type": "file",
+            "oid": "2e598f0bcdc315fb0082c10a156a1f7068842825",
+            "size": 6211,
+            "path": "README.md"
+        },
+        {
+            "type": "file",
+            "oid": "79a3b060797fbf21c2043cf362a7e72fe16a7f29",
+            "size": 6982,
+            "path": "chat_template.jinja"
+        },
+        {
+            "type": "file",
+            "oid": "4cd774e2fb6c758b2bf65934914d1fa79b1741f0",
+            "size": 4844,
+            "path": "config.json"
+        },
+        {
+            "type": "file",
+            "oid": "1ede786f02716346cf589d6db714a12b5baf1bb6",
+            "size": 15658113752,
+            "lfs": {
+                "oid": "6a83f2f01102b43ab0bf4183f2c05f6bf967be275030e6ac3819af47212d8460",
+                "size": 15658113752,
+                "pointerSize": 136
+            },
+            "xetHash": "c0edd8876673c019d0aafa93af4dc2271d2bda02090e82de850b2467b1f635f0",
+            "path": "model.q4nx"
+        },
+        {
+            "type": "file",
+            "oid": "a0570183a4af1bc52f5e4563eb622a003fbb03b4",
+            "size": 12809300,
+            "lfs": {
+                "oid": "da8dc65da70383682ac73ce989ec3ee098bce2dc7116e95a52a45f3204e44f15",
+                "size": 12809300,
+                "pointerSize": 133
+            },
+            "xetHash": "841152d1d42f4c713ef33aa17ed5b3ad5a9c2baafd53e5392cbb715c0ddfd1a1",
+            "path": "tokenizer.json"
+        },
+        {
+            "type": "file",
+            "oid": "3070e772aaf934e5a4a842a6619f757d2c19a882",
+            "size": 7236,
+            "path": "tokenizer_config.json"
+        },
+        {
+            "type": "file",
+            "oid": "0c232556c06d0ca406b5fd6eac031a597c061d33",
+            "size": 1008858888,
+            "lfs": {
+                "oid": "2f6bc2bd730e09e0f4c7cb4088c009752fa9cf77608e89edb574715e91f2652c",
+                "size": 1008858888,
+                "pointerSize": 135
+            },
+            "xetHash": "97b28bf035857e1d2c9ada24810a7a02c9044d586e7174a322c4861a87f9ae61",
+            "path": "vision_weight.q4nx"
+        }
     ]
 }

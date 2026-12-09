@@ -652,7 +652,7 @@ The `-r` option determines the image's height:
 - **Type:** Image-Text-to-Text
 - **Think:** Yes
 - **Tool Calling Support:** Yes  
-- **Prefix cache (server mode):** Partly: the shared system prompt of text conversations is saved; a conversation that keeps going uses the older single-checkpoint reuse (see [Prefix Cache (Prompt Reuse)](https://fastflowlm.com/docs/instructions/server/prefix_cache/))
+- **Prefix cache (server mode):** Partly: the shared start of text conversations (the system prompt, and the history before the last user turn) is saved; a conversation that keeps going uses the older single-checkpoint reuse (see [Prefix Cache (Prompt Reuse)](https://fastflowlm.com/docs/instructions/server/prefix_cache/))
 - **Speculative Decoding:** Yes — built-in MTP draft head (see note below)
 - **Base Model:** [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)
 - **Quantization:** Q4_K
@@ -837,3 +837,53 @@ The `-r` option determines the image's height:
 - The multi-token prediction head of the base model is not part of the package.
 - Image understanding adapts to image size. Use lower-resolution images (720p or below) unless high resolution is required (e.g. OCR on small text).
 - Video understanding is not supported yet.
+
+---
+
+## 🧩 Model Card: [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), low-memory package
+
+- **Type:** Image-Text-to-Text
+- **Think:** Reasoning effort `off` / `low` / `high` (default) / `xhigh`
+- **Tool Calling Support:** Yes  
+- **Prefix cache (server mode):** Yes, saved prompts are reused, images included (see [Prefix Cache (Prompt Reuse)](https://fastflowlm.com/docs/instructions/server/prefix_cache/))
+- **Base Model:** [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+- **Quantization:** routed experts taken unchanged from the GSQ-RCO IQ3_XXS GGUF of [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) (a per-tensor mix of IQ1_M to IQ3_S, 3.25 bits per weight on average), run on the CPU; every other tensor as in `qwen4:35b-a3b`
+- **Max Context Length:** 128k tokens  
+- **Default Context Length:** 128k tokens ([change default](https://fastflowlm.com/docs/instructions/cli/#-change-default-context-length-max))  
+- **[Set Context Length at Launch](https://fastflowlm.com/docs/instructions/cli/#-set-context-length-at-launch)**
+- **Package:** [`Qwen4-35B-A3B-lowmem-NPU2`](https://huggingface.co/FastFlowLM/Qwen4-35B-A3B-lowmem-NPU2), 38.4 GB on disk, of which 4.0 GB is pinned for the NPU; the 15.7 GB of experts and the 21.8 GB n-gram embedding table are read from disk through the file cache
+- **FastFlowLM:** 1.0.16 or later
+- **CPU:** AVX-512 VNNI (every Ryzen AI 300 series and Ryzen AI MAX processor)
+
+▶️ Run with FastFlowLM in PowerShell:  
+
+```powershell
+flm run qwen4-lowmem:35b-a3b
+```
+
+▶️ Serve with FastFlowLM in PowerShell:  
+
+```powershell
+flm serve qwen4-lowmem:35b-a3b
+```
+
+Reasoning effort and the image-resize options (`-r`) work as on `qwen4:35b-a3b`.
+
+▶️ Which one to pick
+
+| | `qwen4:35b-a3b` | `qwen4-lowmem:35b-a3b` |
+| :--- | ---: | ---: |
+| Memory the NPU pins | 22.2 GB | 4.0 GB |
+| Routed experts | Q4_K on the NPU | 2–3-bit (IQ) on the CPU, paged from disk |
+| Download | 45.0 GB | 38.4 GB |
+| Prefill, 2K prompt (tokens/s) | 735 | 353 |
+| Decode (tokens/s) | 15.0 | 14.6 |
+
+Ryzen AI MAX+ PRO 395, Linux, `flm bench`. Pick `qwen4:35b-a3b` if it fits: it is faster on long prompts and closer to the BF16 model. Pick the low-memory package when the 22 GB that the full package pins is more than your machine can spare.
+
+📝 **Note**
+
+- The routed experts run on the CPU (all cores) from memory-mapped files; everything else runs on the NPU. Heavy work in other programs slows decoding down.
+- After a 2K-token prompt the process holds about 8.3 GB that the OS cannot drop, plus the experts it has touched as file cache. It keeps its speed with 16 GB available to it and still runs, more slowly, with 10–12 GB (the OS re-reads expert pages from disk).
+- The first answer after a cold start decodes more slowly (about 11 tokens/s) while the experts are read from disk.
+- Sampling defaults, image input and the multi-token prediction head (not included) are as on `qwen4:35b-a3b`.
