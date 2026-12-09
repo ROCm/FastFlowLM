@@ -822,7 +822,9 @@ void convolve(float* x, int T, int C, const float* w, const float* dyn, float* s
     }
     const __m512 inv = _mm512_set1_ps(1.0f / std::sqrt((float)((dyn ? 2 : 1) * NCONV + 1)));
     // in place, 16 channels per task in token order: the 3 inputs before t ride along in registers
-    const ptrdiff_t snap_off = (tl_conv_snap_base && tl_conv_origin) ? (state - tl_conv_origin) : -1;
+    float* const snap_base = tl_conv_snap_base;
+    const size_t snap_stride = tl_conv_snap_stride;
+    const ptrdiff_t snap_off = (snap_base && tl_conv_origin) ? (state - tl_conv_origin) : -1;
     #pragma omp parallel for schedule(static)
     for (int c = 0; c < C; c += 16) {
         __m512 wk[NCONV];
@@ -849,7 +851,7 @@ void convolve(float* x, int T, int C, const float* w, const float* dyn, float* s
             p1 = p2;
             p2 = p3;
             if (snap_off >= 0) {
-                float* dst = tl_conv_snap_base + (size_t)(t + 1) * tl_conv_snap_stride + snap_off;
+                float* dst = snap_base + (size_t)(t + 1) * snap_stride + snap_off;
                 _mm512_storeu_ps(dst + c, p0);
                 _mm512_storeu_ps(dst + CONV_CH + c, p1);
                 _mm512_storeu_ps(dst + 2 * CONV_CH + c, p2);
