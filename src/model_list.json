@@ -262,9 +262,10 @@
             "nano": {
                 "supported_platforms": ["aie2p"],
                 "name": "Cohere-Transcribe-2.0-Nano-NPU2",
-                "url": "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/resolve/5c711e69110b7a9759876fe2e1ad4d831ab7bdc8",
-                "file_url": "https://huggingface.co/api/models/CohereLabs/cohere-transcribe-2.0-nano/tree/5c711e69110b7a9759876fe2e1ad4d831ab7bdc8",
-                "modified_at": "2026-12-07T00:00:00Z",
+                "url": "https://huggingface.co/FastFlowLM/Cohere-Transcribe-2.0-Nano-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Cohere-Transcribe-2.0-Nano-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/Cohere-Transcribe-2.0-Nano-NPU2",
+                "modified_at": "2026-12-09T00:00:00Z",
                 "size": 915605651,
                 "flm_min_version": "1.0.16",
                 "files": [
@@ -273,24 +274,6 @@
                     "tokenizer.json",
                     "alignment_tokenizer/tokenizer.json"
                 ],
-                "file_sources": {
-                    "config.json": {
-                        "url": "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano",
-                        "revision": "5c711e69110b7a9759876fe2e1ad4d831ab7bdc8"
-                    },
-                    "model.safetensors": {
-                        "url": "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano",
-                        "revision": "5c711e69110b7a9759876fe2e1ad4d831ab7bdc8"
-                    },
-                    "tokenizer.json": {
-                        "url": "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano",
-                        "revision": "5c711e69110b7a9759876fe2e1ad4d831ab7bdc8"
-                    },
-                    "alignment_tokenizer/tokenizer.json": {
-                        "url": "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano",
-                        "revision": "5c711e69110b7a9759876fe2e1ad4d831ab7bdc8"
-                    }
-                },
                 "vlm": false,
                 "asr": true,
                 "details": {
