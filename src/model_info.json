@@ -6701,15 +6701,21 @@
     "lfm3-dspark:1.7b": [
         {
             "type": "file",
-            "path": "config.json",
+            "oid": "6da441238e6c6d07c057a906ee36a697b714d501",
             "size": 1964,
-            "sha256": "afb3675bacf305264e7a9cfbda60b12d9cef105f951f9083a44e072b67f6a7ec"
+            "path": "config.json"
         },
         {
             "type": "file",
-            "path": "dspark_weight.q4nx",
+            "oid": "c9761e36776497dde7c7df354012db63f9627a81",
             "size": 241230946,
-            "sha256": "67997475b0d31bee0ca6e57a4a1ef3ffc6ba0cb93d88f0acecd04ba3ec1d9631"
+            "lfs": {
+                "oid": "90387cefa7621c0e77e9d1018c1883115fe70f20ea2275401aa281e1681e8c64",
+                "size": 241230946,
+                "pointerSize": 134
+            },
+            "xetHash": "7ecf6e08ed49111ccc5e02a6268ecd53bb5d24745b8ed915489094456c44a866",
+            "path": "dspark_weight.q4nx"
         }
     ],
     "llama3.2-core:1b": [
