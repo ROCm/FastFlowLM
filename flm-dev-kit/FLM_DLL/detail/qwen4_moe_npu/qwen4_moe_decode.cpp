@@ -347,10 +347,10 @@ struct npu_decode::Impl {
     size_t yh = 0;   // a chained run's first round's y, read back as hc_yu (mHC down) / sh_yu (shared gate | up) units
     int hc_yu = 0, sh_yu = 0;
     npu_app *a_hcd_a = nullptr, *a_hcu_a = nullptr, *a_hcd_f = nullptr, *a_hcu_f = nullptr, *a_shgu = nullptr, *a_out = nullptr,
-            *a_in_g = nullptr, *a_in_a = nullptr, *a_lm = nullptr, *a_hc_a = nullptr, *a_hc_f = nullptr;
+            *a_in_g = nullptr, *a_in_a = nullptr, *a_lm = nullptr, *a_hc_a = nullptr, *a_hc_f = nullptr, *a_sh_only = nullptr;
     std::vector<npu_app*> a_moe;
 
-    struct layer_runs { run_t hcd_a, hcu_a, hcd_f, hcu_f, hc_a, hc_f, shgu, out, in, moe; };
+    struct layer_runs { run_t hcd_a, hcu_a, hcd_f, hcu_f, hc_a, hc_f, shgu, sh_only, out, in, moe; };
     std::vector<layer_runs> runs;
     run_t head_hcd, head_hcu, head_hc, lm_run;
 
@@ -377,6 +377,17 @@ struct npu_decode::Impl {
         seq->clear_cmds();
         seq_round(seq, down, yh);
         seq_round(seq, up, YD, hc_yu, U_HDR, yh);
+        seq->cmds2seq();
+        return a;
+    }
+
+    /// \brief shared expert only (gate | up -> GLU OP_YX at V_HDR -> down): used when routed experts run on host AVX512-VNNI
+    npu_app* sh_app() {
+        npu_app* a = new_app();
+        npu_sequence* seq = a->seq();
+        seq->clear_cmds();
+        seq_round(seq, shgu, yh);
+        seq_round(seq, shd, YD, sh_yu, V_HDR, yh);
         seq->cmds2seq();
         return a;
     }
@@ -494,7 +505,7 @@ struct npu_decode::Impl {
     double ph_ms[P_N][4] = {};   // ms per phase of a task, for the profile
     uint64_t d_io = 0, d_head = 0, d_lm = 0;   // device addresses (word 2 of a BD as captured above the low 32 bits)
     std::vector<uint64_t> d_lbo, d_gu, d_dn;
-    struct layer_tasks { ptask hc_a, hc_f, out, in, moe; };
+    struct layer_tasks { ptask hc_a, hc_f, out, in, moe, sh_only; };
     std::vector<layer_tasks> tasks;
     ptask head_hc_t, lm_t;
 
@@ -592,6 +603,12 @@ struct npu_decode::Impl {
     /// \brief an mHC mixer: down (y at yh), then up (OP_YX)
     ptask hc_task(const round_t& down, const round_t& up, uint64_t wa) const {
         return {round_phase(down, wa, yh), round_phase(up, wa, YD, hc_yu, U_HDR, yh)};
+    }
+
+    /// \brief shared expert only: gate | up (y at yh), then GLU OP_YX + down (y at YD)
+    ptask sh_task(int il) const {
+        const uint64_t lb = d_lbo[il];
+        return {round_phase(shgu, lb, yh), round_phase(shd, lb, YD, sh_yu, V_HDR, yh)};
     }
 
     /// \brief the MoE of layer il as moe_app(true), in two phases:
@@ -738,6 +755,27 @@ struct npu_decode::Impl {
         pst_reap();
     }
 
+    /// \brief wait for an already-issued persistent phase; on watchdog end (r == 1) restart and retry once.
+    ///        false: phase did not end, persistent run ended by K_END_SINK and persist turned off.
+    bool pst_wait_issued(const pphase& p, prof_cat cat) {
+        for (int attempt = 0;; attempt++) {
+            const int r = pst_wait(p, 2000);
+            if (r == 0) return true;
+            if (r == 1 && attempt == 0) {
+                pst_reap();
+                pst_restarts++;
+                pst_start();
+                pst_issue(p);
+                continue;
+            }
+            std::fprintf(stderr, "qwen4_moe npu: a %s phase did not end (%d); ending the persistent run\n", PROF_NAME[cat], r);
+            pst_end();
+            pst = false;
+            std::fprintf(stderr, "qwen4_moe npu: persistent decode off\n");
+            return false;
+        }
+    }
+
     /// \brief run a product's phases on the resident run (started on demand; once more on a run the watchdog ended).
     ///        false: a phase did not end, the run ended by K_END_SINK, persist off (the caller runs the product as
     ///        before)
@@ -746,22 +784,9 @@ struct npu_decode::Impl {
         auto tp = t0;
         for (size_t ip = 0; ip < t.size(); ip++) {
             const pphase& p = t[ip];
-            for (int attempt = 0;; attempt++) {
-                if (!pst_on) pst_start();
-                pst_issue(p);
-                const int r = pst_wait(p, 2000);
-                if (r == 0) break;
-                if (r == 1 && attempt == 0) {
-                    pst_reap();
-                    pst_restarts++;
-                    continue;
-                }
-                std::fprintf(stderr, "qwen4_moe npu: a %s phase did not end (%d); ending the persistent run\n", PROF_NAME[cat], r);
-                pst_end();
-                pst = false;
-                std::fprintf(stderr, "qwen4_moe npu: persistent decode off\n");
-                return false;
-            }
+            if (!pst_on) pst_start();
+            pst_issue(p);
+            if (!pst_wait_issued(p, cat)) return false;
             const auto tn = clk::now();
             if (ip < 4) ph_ms[cat][ip] += std::chrono::duration<double, std::milli>(tn - tp).count();
             tp = tn;
@@ -907,6 +932,9 @@ npu_decode::npu_decode(npu_xclbin_manager& mgr, const std::string& xclbin, const
     P.a_in_g = P.dense_app(P.in_g);
     P.a_in_a = P.dense_app(P.in_a);
     P.a_lm = P.dense_app(P.lmr);
+    bool any_host_moe = false;
+    for (int il = 0; il < NL; il++) if (w.layer[il].host_moe.valid()) any_host_moe = true;
+    if (any_host_moe) P.a_sh_only = P.sh_app();
 
     // weights
     P.runs.resize(NL);
@@ -934,32 +962,38 @@ npu_decode::npu_decode(npu_xclbin_manager& mgr, const std::string& xclbin, const
         }
         P.lbo.back()->sync_to_device();
 
-        // experts
-        for (const qmat* q : {&L.gate_exps, &L.up_exps, &L.down_exps})
-            if (q->fmt != qfmt::q4k || !q->data) throw std::runtime_error("qwen4_moe npu: routed experts are not Q4_K");
-        if (L.gate_exps.N != NE * FF || L.gate_exps.K != D || L.down_exps.N != NE * D || L.down_exps.K != FF)
-            throw std::runtime_error("qwen4_moe npu: expert shapes");
-        P.gu.push_back(P.bo((size_t)NE * 2 * GU_HALF));
-        P.dn.push_back(P.bo((size_t)NE * 2 * DN_HALF));
-        u8* gub = P.gu.back()->data();
-        u8* dnb = P.dn.back()->data();
-        // gate_up: unit ((id 2 + h) 64 + g 8 + cb) 2 + b = gate (b 0) / up (b 1) row block id 16 + 8 h + g, column block cb
-        #pragma omp parallel for schedule(static)
-        for (int64_t i = 0; i < (int64_t)(NE * 2 * GU_HALF / UNIT); i++) {
-            const int b = (int)(i % 2), cb = (int)(i / 2 % 8), g = (int)(i / 16 % 8), h = (int)(i / 128 % 2), id = (int)(i / 256);
-            q4k_to_npu(gub + i * UNIT, (b ? L.up_exps : L.gate_exps).block(id * 16 + 8 * h + g, cb));
+        // experts: skip allocating ~450 MiB pinned NPU BOs when this layer uses host-VNNI mixed-precision MoE!
+        if (L.host_moe.valid()) {
+            P.gu.push_back(nullptr);
+            P.dn.push_back(nullptr);
+            P.weight_bytes += P.lbo.back()->size();
+        } else {
+            for (const qmat* q : {&L.gate_exps, &L.up_exps, &L.down_exps})
+                if (q->fmt != qfmt::q4k || !q->data) throw std::runtime_error("qwen4_moe npu: routed experts are not Q4_K");
+            if (L.gate_exps.N != NE * FF || L.gate_exps.K != D || L.down_exps.N != NE * D || L.down_exps.K != FF)
+                throw std::runtime_error("qwen4_moe npu: expert shapes");
+            P.gu.push_back(P.bo((size_t)NE * 2 * GU_HALF));
+            P.dn.push_back(P.bo((size_t)NE * 2 * DN_HALF));
+            u8* gub = P.gu.back()->data();
+            u8* dnb = P.dn.back()->data();
+            // gate_up: unit ((id 2 + h) 64 + g 8 + cb) 2 + b = gate (b 0) / up (b 1) row block id 16 + 8 h + g, column block cb
+            #pragma omp parallel for schedule(static)
+            for (int64_t i = 0; i < (int64_t)(NE * 2 * GU_HALF / UNIT); i++) {
+                const int b = (int)(i % 2), cb = (int)(i / 2 % 8), g = (int)(i / 16 % 8), h = (int)(i / 128 % 2), id = (int)(i / 256);
+                q4k_to_npu(gub + i * UNIT, (b ? L.up_exps : L.gate_exps).block(id * 16 + 8 * h + g, cb));
+            }
+            // down: unit ((id 2 + h) 16 + g) 2 + cb) 2 + b = row block id 64 + 32 h + 2 g + b, column block cb
+            #pragma omp parallel for schedule(static)
+            for (int64_t i = 0; i < (int64_t)(NE * 2 * DN_HALF / UNIT); i++) {
+                const int b = (int)(i % 2), cb = (int)(i / 2 % 2), g = (int)(i / 4 % 16), h = (int)(i / 64 % 2), id = (int)(i / 128);
+                q4k_to_npu(dnb + i * UNIT, L.down_exps.block(id * 64 + 32 * h + 2 * g + b, cb));
+            }
+            P.gu.back()->sync_to_device();
+            P.dn.back()->sync_to_device();
+            P.weight_bytes += P.lbo.back()->size() + P.gu.back()->size() + P.dn.back()->size();
         }
-        // down: unit ((id 2 + h) 16 + g) 2 + cb) 2 + b = row block id 64 + 32 h + 2 g + b, column block cb
-        #pragma omp parallel for schedule(static)
-        for (int64_t i = 0; i < (int64_t)(NE * 2 * DN_HALF / UNIT); i++) {
-            const int b = (int)(i % 2), cb = (int)(i / 2 % 2), g = (int)(i / 4 % 16), h = (int)(i / 64 % 2), id = (int)(i / 128);
-            q4k_to_npu(dnb + i * UNIT, L.down_exps.block(id * 64 + 32 * h + 2 * g + b, cb));
-        }
-        P.gu.back()->sync_to_device();
-        P.dn.back()->sync_to_device();
-        P.weight_bytes += P.lbo.back()->size() + P.gu.back()->size() + P.dn.back()->size();
 
-        P.a_moe.push_back(P.moe_app(!uf));
+        P.a_moe.push_back(L.host_moe.valid() ? nullptr : P.moe_app(!uf));
         Impl::layer_runs& R = P.runs[il];
         buffer<u8>& lb = *P.lbo.back();
         if (uf) {
@@ -974,7 +1008,11 @@ npu_decode::npu_decode(npu_xclbin_manager& mgr, const std::string& xclbin, const
         }
         R.out = P.a_out->create_run(*P.io, lb);
         R.in = (is_attn(il) ? P.a_in_a : P.a_in_g)->create_run(*P.io, lb);
-        R.moe = P.a_moe.back()->create_run(*P.io, lb, *P.gu.back(), *P.dn.back());
+        if (L.host_moe.valid()) {
+            if (P.a_sh_only) R.sh_only = P.a_sh_only->create_run(*P.io, lb);
+        } else {
+            R.moe = P.a_moe.back()->create_run(*P.io, lb, *P.gu.back(), *P.dn.back());
+        }
         if (il % 10 == 9)
             std::fprintf(stderr, "qwen4_moe npu: %d layers packed, %.1f GB, %.1f s\n", il + 1, P.weight_bytes / 1e9,
                          std::chrono::duration<double>(clk::now() - t0).count());
@@ -998,18 +1036,18 @@ npu_decode::npu_decode(npu_xclbin_manager& mgr, const std::string& xclbin, const
         static const int idle = std::getenv("Q4M_PERSIST_IDLE") ? std::atoi(std::getenv("Q4M_PERSIST_IDLE")) : 60000;
         P.a_cap = P.cap_app();
         P.a_pst = P.pst_app(idle);
-        P.dummy = P.bo(4096);
+        P.dummy = P.bo(8192);
         uint64_t a[4], b[4];
         P.capture(*P.head, *P.lm, *P.lm, b);
         P.d_io = b[0];
         P.d_head = b[1];
         P.d_lm = b[2];
         for (int il = 0; il < NL; il++) {
-            P.capture(*P.lbo[il], *P.gu[il], *P.dn[il], a);
+            P.capture(*P.lbo[il], P.gu[il] ? *P.gu[il] : *P.dummy, P.dn[il] ? *P.dn[il] : *P.dummy, a);
             if (a[0] != P.d_io) throw std::runtime_error("qwen4_moe npu: the io buffer's captured address differs");
             P.d_lbo.push_back(a[1]);
-            P.d_gu.push_back(a[2]);
-            P.d_dn.push_back(a[3]);
+            P.d_gu.push_back(P.gu[il] ? a[2] : 0);
+            P.d_dn.push_back(P.dn[il] ? a[3] : 0);
         }
         P.tasks.resize(NL);
         for (int il = 0; il < NL; il++) {
@@ -1018,8 +1056,12 @@ npu_decode::npu_decode(npu_xclbin_manager& mgr, const std::string& xclbin, const
             T.hc_f = P.hc_task(P.hcd_f, P.hcu_f, P.d_lbo[il]);
             T.out = {P.round_phase(P.out, P.d_lbo[il])};
             T.in = {P.round_phase(is_attn(il) ? P.in_a : P.in_g, P.d_lbo[il])};
-            T.moe = P.moe_task(il);
-            for (const Impl::ptask* t : {&T.hc_a, &T.hc_f, &T.out, &T.in, &T.moe})
+            if (w.layer[il].host_moe.valid()) {
+                T.sh_only = P.sh_task(il);
+            } else {
+                T.moe = P.moe_task(il);
+            }
+            for (const Impl::ptask* t : {&T.hc_a, &T.hc_f, &T.out, &T.in, &T.moe, &T.sh_only})
                 for (const Impl::pphase& ph : *t)
                     if (ph.e.size() > (size_t)MAX_E) throw std::runtime_error("qwen4_moe npu: a persist phase of too many entries");
         }
@@ -1059,8 +1101,17 @@ npu_decode::dense_units npu_decode::units(product p) const {
 }
 
 buffer<u8>& npu_decode::dense_buffer(int il) { return il == NL ? *p_->head : *p_->lbo.at(il); }
-buffer<u8>& npu_decode::experts_gate_up(int il) { return *p_->gu.at(il); }
-buffer<u8>& npu_decode::experts_down(int il) { return *p_->dn.at(il); }
+buffer<u8>& npu_decode::experts_gate_up(int il) {
+    auto& p = p_->gu.at(il);
+    if (!p) throw std::runtime_error("qwen4_moe npu: layer " + std::to_string(il) + " routed gate/up experts run on host");
+    return *p;
+}
+buffer<u8>& npu_decode::experts_down(int il) {
+    auto& p = p_->dn.at(il);
+    if (!p) throw std::runtime_error("qwen4_moe npu: layer " + std::to_string(il) + " routed down experts run on host");
+    return *p;
+}
+const weights& npu_decode::host_weights() const { return *p_->w; }
 size_t npu_decode::expert_gate_up_bytes() { return 2 * GU_HALF; }
 size_t npu_decode::expert_down_bytes() { return 2 * DN_HALF; }
 
@@ -1095,6 +1146,92 @@ void npu_decode::out_proj(int il, const float* o, float* out) {
 
 void npu_decode::moe(int il, const float* x, float* out) {
     Impl& P = *p_;
+    const layer_weights& L = P.w->layer[il];
+    if (L.host_moe.valid()) {
+        // ASYNC NPU x CPU OVERLAP: issue NPU Q8_0 shared expert (gate|up -> GLU -> down) BEFORE
+        // CPU router + top-8 + activation quantization + AVX512-VNNI routed experts so NPU and CPU
+        // execute completely in parallel.
+        const auto t0 = clk::now();
+        P.write_headers(P.shgu, x);
+        P.to_dev(HDR, P.shgu.hdr_bytes());
+
+        const bool use_pst = (P.pst && P.tasks[il].sh_only.size() == 2);
+        if (use_pst) {
+            if (!P.pst_on) P.pst_start();
+            P.pst_issue(P.tasks[il].sh_only[0]);
+        } else {
+            if (P.pst_on) P.pst_end();
+            P.runs[il].sh_only.start();
+        }
+
+        // Compute router + top-8 + quantize activation while NPU is already running sh_gate|sh_up
+        __m512 acc[NE / 16];
+        for (int e = 0; e < NE / 16; e++) acc[e] = _mm512_setzero_ps();
+        for (int d = 0; d < D; d++) {
+            const __m512 xv = _mm512_set1_ps(x[d]);
+            const u16* r = L.router + (size_t)d * NE;
+            for (int e = 0; e < NE / 16; e++) acc[e] = _mm512_fmadd_ps(xv, load_bf16x16(r + e * 16), acc[e]);
+        }
+        float lg[NE], p[NE];
+        for (int e = 0; e < NE / 16; e++) _mm512_storeu_ps(lg + e * 16, acc[e]);
+        float mx = lg[0];
+        for (int e = 1; e < NE; e++) mx = std::max(mx, lg[e]);
+        for (int e = 0; e < NE; e++) p[e] = std::exp(lg[e] - mx);
+        int idx[NE];
+        for (int e = 0; e < NE; e++) idx[e] = e;
+        std::partial_sort(idx, idx + TOPK, idx + NE, [&](int u, int v) { return p[u] != p[v] ? p[u] > p[v] : u < v; });
+        int top_ids[TOPK];
+        float top_w[TOPK], ws = 0.0f;
+        for (int k = 0; k < TOPK; k++) ws += p[idx[k]];
+        for (int k = 0; k < TOPK; k++) { top_ids[k] = idx[k]; top_w[k] = p[idx[k]] / ws; }
+
+        vnni::HostMoeQuantIn xq;
+        xq.quantize_for(x, D, L.host_moe);
+        std::fill(out, out + D, 0.0f);
+
+        const u16* sgw = L.shexp_gate;
+        float sg = 0.0f;
+        bool sh_done = false;
+        if (use_pst) {
+            const auto& sh_t = P.tasks[il].sh_only;
+            // Phase 0: NPU sh_gate|sh_up overlapped with router + first half of CPU routed experts
+            vnni::eval_host_moe_single_range(out, xq, top_ids, top_w, L.host_moe, D, FF, 0, TOPK / 2);
+            if (P.pst_wait_issued(sh_t[0], P_MOE)) {
+                // Phase 1: NPU GLU + sh_down overlapped with second half of CPU routed experts + shexp_gate
+                P.pst_issue(sh_t[1]);
+                vnni::eval_host_moe_single_range(out, xq, top_ids, top_w, L.host_moe, D, FF, TOPK / 2, TOPK);
+                for (int i = 0; i < D; i++) sg += bf2f(sgw[i]) * x[i];
+                sg = sigmoid(sg);
+                sh_done = P.pst_wait_issued(sh_t[1], P_MOE);
+            } else {
+                vnni::eval_host_moe_single_range(out, xq, top_ids, top_w, L.host_moe, D, FF, TOPK / 2, TOPK);
+                for (int i = 0; i < D; i++) sg += bf2f(sgw[i]) * x[i];
+                sg = sigmoid(sg);
+            }
+        } else {
+            vnni::eval_host_moe_single_range(out, xq, top_ids, top_w, L.host_moe, D, FF, 0, TOPK);
+            for (int i = 0; i < D; i++) sg += bf2f(sgw[i]) * x[i];
+            sg = sigmoid(sg);
+            const ert_cmd_state st = P.wait_run(P.runs[il].sh_only, t0);
+            if (st != ERT_CMD_STATE_COMPLETED) P.stalled("sh_only", (int)st);
+            sh_done = true;
+        }
+        const double sh_bytes = (double)(P.shgu.bytes() + P.shd.bytes());
+        if (!sh_done) {
+            P.exec(P.runs[il].sh_only, P_MOE, sh_bytes);
+        } else {
+            P.pf[P_MOE].calls++;
+            P.pf[P_MOE].bytes += sh_bytes;
+            P.pf[P_MOE].run_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+        }
+        P.from_dev(YD, P.shd.y_bytes());
+        std::vector<float> sd(D);
+        gather(P.shd, reinterpret_cast<const float*>(P.io->data() + YD), sd.data());
+        for (int d = 0; d < D; d++) out[d] += sg * sd[d];
+        P.pf[P_MOE].total_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+        return;
+    }
+
     const bool uf = unfused();
     std::vector<float> h;
     if (uf) {
