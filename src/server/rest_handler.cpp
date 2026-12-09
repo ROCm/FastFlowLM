@@ -1829,7 +1829,7 @@ RestHandler::Target RestHandler::warm_chat_target(const json& request) {
 
 static bool resolve_chat_reasoning_effort(const json& request, bool is_inkling, bool is_gpt_oss,
                                           bool is_hy_memory, std::optional<std::string>& resolved_effort,
-                                          std::string& error, const std::string& effort_param);
+                                          std::string& error);
 
 namespace {
 struct ChatPreflight {
@@ -1884,7 +1884,7 @@ bool catalog_family_checks(const json& request, const nlohmann::json& info, cons
     const bool is_hy_memory = (family == "hy-memory");
     std::optional<std::string> resolved_effort;
     if (!resolve_chat_reasoning_effort(request, is_inkling, is_gpt_oss, is_hy_memory, resolved_effort,
-                                       error_message, effort_param)) {
+                                       error_message)) {
         error_param = effort_param;
         return false;
     }
@@ -1967,7 +1967,7 @@ bool RestHandler::evaluate_auto_route(
             std::optional<std::string> eff;
             std::string err_msg;
             const auto& raw_eff = request.at("reasoning_effort").get_ref<const std::string&>();
-            if (!resolve_chat_reasoning_effort(request, false, false, true, eff, err_msg, effort_param) &&
+            if (!resolve_chat_reasoning_effort(request, false, false, true, eff, err_msg) &&
                 !Inkling2::valid_effort(raw_eff)) {
                 out.error_json = openai_error_json({400, "invalid_request_error", err_msg, effort_param, std::nullopt});
                 on_complete(std::move(out), false);
@@ -2406,11 +2406,12 @@ void RestHandler::handle_openai_chat_completion(json request,
 
 /// \brief Validate and resolve `reasoning_effort` for a Chat Completions request.
 /// \note Inkling-2 accepts all seven OpenAI levels verbatim plus numeric strings in [0, 0.99];
-///       gpt-oss rejects "none"; Hy-Memory also takes its own "no_think"; every other model
-///       receives the four canonical FLM levels.
+///       gpt-oss cannot turn reasoning off, so "none" gets its lowest level, "low";
+///       Hy-Memory also takes its own "no_think"; every other model receives the four
+///       canonical FLM levels.
 static bool resolve_chat_reasoning_effort(const json& request, bool is_inkling, bool is_gpt_oss,
                                           bool is_hy_memory, std::optional<std::string>& resolved_effort,
-                                          std::string& error, const std::string& effort_param) {
+                                          std::string& error) {
     resolved_effort.reset();
     std::optional<std::string> canonical;
     if (!chat_reasoning_effort_from_openai(request, canonical, error, is_hy_memory)) {
@@ -2428,10 +2429,10 @@ static bool resolve_chat_reasoning_effort(const json& request, bool is_inkling, 
         resolved_effort = request.at("reasoning_effort").get<std::string>();
         return true;
     }
+    // gpt-oss always reasons: "none" (also reasoning.enabled false, Anthropic thinking disabled) gets the
+    // least reasoning it has, as "minimal" does, rather than refusing a valid request.
     if (is_gpt_oss && *canonical == "none") {
-        error = effort_param + (effort_param == "reasoning.enabled" ? " false" : " \"none\"") +
-                " is not supported by gpt-oss (use \"low\", \"medium\", or \"high\")";
-        return false;
+        canonical = "low";
     }
     resolved_effort = std::move(canonical);
     return true;
@@ -2518,7 +2519,7 @@ json RestHandler::prompt_diagnostic(std::string_view path, const json& request) 
     if (!continue_request_from_openai(request, *msgs, constraint, continued, error))
         return make_error(400, error, "continue_final_message");
     std::optional<std::string> effort;
-    if (!resolve_chat_reasoning_effort(request, false, false, false, effort, error, "reasoning_effort"))
+    if (!resolve_chat_reasoning_effort(request, false, false, false, effort, error))
         return make_error(400, error, "reasoning_effort");
     if (has_value(request, "think") && !request.at("think").is_boolean())
         return make_error(400, "Expected a boolean", "think");
@@ -2670,7 +2671,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
         std::optional<std::string> resolved_effort;
         std::string effort_error;
         if (!resolve_chat_reasoning_effort(request, pre_is_inkling, pre_is_gpt_oss, pre_is_hy_memory, resolved_effort,
-                                           effort_error, effort_param)) {
+                                           effort_error)) {
             bad_request(effort_error, effort_param);
             return;
         }
@@ -2772,7 +2773,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
         const bool is_gpt_oss = dynamic_cast<GPT_OSS*>(auto_chat_engine.get()) != nullptr;
         const bool is_hy_memory = dynamic_cast<HyMemory*>(auto_chat_engine.get()) != nullptr;
         if (!resolve_chat_reasoning_effort(request, is_inkling, is_gpt_oss, is_hy_memory, resolved_effort,
-                                           effort_error, effort_param)) {
+                                           effort_error)) {
             bad_request(effort_error, effort_param);
             return;
         }
