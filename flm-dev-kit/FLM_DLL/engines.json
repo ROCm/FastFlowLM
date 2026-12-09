@@ -205,7 +205,8 @@
       ],
       "models": [
         "qwen4:35b-a3b",
-        "qwen4-dflash2:35b-a3b"
+        "qwen4-dflash2:35b-a3b",
+        "qwen4-lowmem:35b-a3b"
       ],
       "uses": []
     },

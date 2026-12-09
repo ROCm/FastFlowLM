@@ -1186,6 +1186,47 @@
                 "footprint": 25.0
             }
         },
+        "qwen4-lowmem": {
+            "35b-a3b": {
+                "supported_platforms": ["aie2p"],
+                "tools": true,
+                "name": "Qwen4-35B-A3B-lowmem-NPU2",
+                "xclbin_folder": "Qwen4-35B-A3B-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/Qwen4-35B-A3B-lowmem-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen4-35B-A3B-lowmem-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/Qwen4-35B-A3B-lowmem-NPU2",
+                "modified_at": "2026-12-08T00:00:00Z",
+                "size": 38440288618,
+                "flm_min_version": "1.0.16",
+                "default_context_length": 131072,
+                "max_prefill_len": 4096,
+                "files": [
+                    "config.json",
+                    "model.q4nx",
+                    "Qwen4-35B-A3B-engram-Q8_0.gguf_file",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "vision_weight.q4nx",
+                    "chat_template.jinja"
+                ],
+                "vlm": true,
+                "asr": false,
+                "details": {
+                    "format": "NPU2",
+                    "family": "qwen4",
+                    "think": true,
+                    "think_toggleable": true,
+                    "parameter_size": "35B-A3B",
+                    "quantization_level": "IQ3_XXS"
+                },
+                "label": [
+                    "vision",
+                    "reasoning",
+                    "tool-calling"
+                ],
+                "footprint": 16.0
+            }
+        },
         "qwen4-dflash2": {
             "35b-a3b": {
                 "supported_platforms": ["aie2p"],

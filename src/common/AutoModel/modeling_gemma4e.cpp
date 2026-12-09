@@ -332,7 +332,9 @@ std::string Gemma4e::apply_chat_template(nlohmann::ordered_json& messages, nlohm
     inputs.extra_context["conversational_mode"] = this->conversational_mode;
     if (!tools.empty())
         inputs.tools = gemma4_template_tools(tools);
-    return this->_render_chat_template(inputs, continue_final_message, opt);
+    std::string prompt = this->_render_chat_template(inputs, continue_final_message, opt);
+    // a continued message is the client's own text; anything else may end on a tool turn closed too early
+    return continue_final_message ? prompt : gemma4_continue_tool_turn(std::move(prompt));
 }
 
 bool Gemma4e::_continue_verbatim(std::vector<int>& tokens, std::optional<int> requested_max_new_tokens,
