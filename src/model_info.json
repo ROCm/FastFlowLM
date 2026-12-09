@@ -6938,6 +6938,32 @@
             "path": "tokenizer_config.json"
         }
     ],
+    "cohere-transcribe2:nano": [
+        {
+            "type": "file",
+            "path": "config.json",
+            "size": 1936,
+            "sha256": "257e3681520efc671c34dc065cb04efdb93cb0688ace7654ea2662e5ee506d95"
+        },
+        {
+            "type": "file",
+            "path": "model.safetensors",
+            "size": 912147414,
+            "sha256": "4b59b6cec716eb988ac7e2e519293d42c5ddd6c615f58914849508f6d2bedc14"
+        },
+        {
+            "type": "file",
+            "path": "tokenizer.json",
+            "size": 1816684,
+            "sha256": "e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5"
+        },
+        {
+            "type": "file",
+            "path": "alignment_tokenizer/tokenizer.json",
+            "size": 1639617,
+            "sha256": "f8cc0473d6eddf38289a2084c3a12bbf211911ff95819fe5f3ee43c113bb1587"
+        }
+    ],
     "inkling-2:mini": [
         {
             "type": "file",

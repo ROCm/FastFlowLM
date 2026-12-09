@@ -939,8 +939,9 @@ std::vector<std::string> validate_auto_model_config(const model_list& models, co
 void RestHandler::ensure_asr_model_loaded(const std::string& model_tag) {
 #ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
     std::string ensure_tag = model_tag;
-    const bool sidecar_r2t2 = this->supported_models.get_model_info(ensure_tag).second
-        .value("details", json::object()).value("family", std::string()) == "r2t2";
+    const std::string asr_family = this->supported_models.get_model_info(ensure_tag).second
+        .value("details", json::object()).value("family", std::string());
+    const bool sidecar_r2t2 = asr_family == "r2t2";
     switch (downloader.is_model_downloaded(ensure_tag, false, /*fast_check=*/true)) {
         case ModelDownloader::ModelStatus::Ready:
             break;
@@ -952,6 +953,24 @@ void RestHandler::ensure_asr_model_loaded(const std::string& model_tag) {
             header_print("ERROR", "Whisper is incompatible with this version of FastFlowLM, skipping... ");
             this->asr = false;
             return;
+    }
+    if (asr_family == "cohere-transcribe2") {
+        // Cohere Transcribe: the checkpoint as Cohere publishes it, an engine of its own beside the chat model; its
+        // kernels are in the model's xclbin folder
+        try {
+            auto [tag, info] = this->supported_models.get_model_info(ensure_tag);
+            auto* device = utils::require_npu_device(npu_device_inst, power_mode);
+            const std::string folder = info.value("xclbin_folder", info.at("name").get<std::string>());
+            this->cohere_asr_engine = std::make_unique<CohereASR>(device, this->preemption);
+            this->cohere_asr_engine->load_model(this->supported_models.get_model_path(tag),
+                                                utils::path_join(utils::find_xclbin_path(), "xclbins", folder));
+            this->cohere_asr_tag = tag;
+        }
+        catch (const std::exception& e) {
+            header_print("ERROR", "Failed to load ASR model: " + std::string(e.what()));
+            exit(EXIT_FAILURE);
+        }
+        return;
     }
     if (sidecar_r2t2) {
         // r2t2 transcribes by itself: load it as a second engine beside the chat model
@@ -3169,6 +3188,85 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
     }
 }
 
+///@brief /v1/audio/transcriptions on Cohere Transcribe (-a cohere-transcribe2:...), with the Whisper path's formats:
+///       json {model, text}; text; verbose_json {task, language, duration, text, segments, words, model}; srt; vtt. With
+///       stream, one SSE event per segment {id, start, end, text, words, model} as each chunk (<= 35 s) is done, then
+///       `data: [DONE]`. Segments are cut from the word times at pauses (CohereASR::group_words), or are the chunks when
+///       the request needs no times (json, text).
+void RestHandler::handle_cohere_transcription(const json& request, const std::string& response_format, bool stream,
+                                              std::function<void(const json&)> send_response,
+                                              StreamResponseCallback send_streaming_response,
+                                              std::shared_ptr<CancellationToken> cancellation_token) {
+    const std::string language = request.value("language", "");
+    const std::string answer_model = this->cohere_asr_tag;  // the model that ran, not the name the request asked for
+    if (!language.empty() && !this->cohere_asr_engine->has_language(language)) {
+        send_response({{"error", {{"message", this->cohere_asr_tag + " has no language '" + language +
+                                              "' (ar de el en es fr it ja ko nl pl pt vi zh; none to detect it)"},
+                                  {"type", "invalid_request_error"}, {"code", 400}}}});
+        return;
+    }
+    const std::string file_content = request["file"].get<std::string>();
+    const std::vector<uint8_t> audio(file_content.begin(), file_content.end());
+    const bool timed = stream || response_format == "verbose_json" || response_format == "srt" || response_format == "vtt";
+    auto cancelled = [&cancellation_token] { return cancellation_token && cancellation_token->cancelled(); };
+    auto words_json = [](const std::vector<CohereASR::word>& words) {
+        json a = json::array();
+        for (const auto& w : words) a.push_back({{"word", w.text}, {"start", w.start}, {"end", w.end}});
+        return a;
+    };
+    const bool log_transcript = flm::log_privacy::raw_output_enabled();
+    header_print("FLM", "Transforming audio to text (" << this->cohere_asr_tag << (stream ? ", streaming" : "") << ")...");
+    CohereASR::result r;
+    int seg_id = 0;
+    try {
+        r = this->cohere_asr_engine->transcribe(audio, language, timed, [&](const CohereASR::segment& s) {
+            if (log_transcript) std::cout << "[" << s.start << " - " << s.end << "] " << s.text << std::endl;
+            if (!stream) return;
+            json event = {{"id", seg_id++}, {"start", s.start}, {"end", s.end}, {"text", s.text}, {"model", answer_model}};
+            if (!s.words.empty()) event["words"] = words_json(s.words);
+            send_streaming_response(json("data: " + event.dump() + "\n\n"), false);
+        }, cancelled);
+    } catch (const CohereASR::undecodable_audio& e) {
+        // nothing was streamed yet: the audio and the language are checked before the first chunk
+        send_response({{"error", {{"message", e.what()}, {"type", "invalid_request_error"}, {"code", 415}}}});
+        return;
+    } catch (const std::invalid_argument& e) {
+        send_response({{"error", {{"message", e.what()}, {"type", "invalid_request_error"}, {"code", 400}}}});
+        return;
+    }
+    if (stream) {
+        send_streaming_response(json(std::string("data: [DONE]\n\n")), true);
+        return;
+    }
+    json response;
+    if (response_format == "json") {
+        response = {{"model", answer_model}, {"text", r.text}};
+    } else if (response_format == "text") {
+        response = r.text;
+    } else {
+        std::vector<transcript::Segment> segments;
+        for (const auto& s : r.segments) segments.push_back({s.start, s.end, s.text});
+        if (response_format == "srt") {
+            response = transcript::to_srt(segments);
+        } else if (response_format == "vtt") {
+            response = transcript::to_vtt(segments);
+        } else {
+            json segments_json = json::array();
+            for (const auto& s : r.segments) {
+                json seg = {{"id", (int)segments_json.size()}, {"seek", 0}, {"start", s.start}, {"end", s.end}, {"text", s.text},
+                            {"tokens", json::array()}, {"temperature", 0.0}, {"avg_logprob", 0.0}, {"compression_ratio", 0.0},
+                            {"no_speech_prob", 0.0}};
+                if (!s.words.empty()) seg["words"] = words_json(s.words);
+                segments_json.push_back(seg);
+            }
+            response = {{"task", "transcribe"}, {"language", r.language}, {"duration", r.duration}, {"text", r.text},
+                        {"segments", segments_json}, {"model", answer_model}};
+            if (!r.words.empty()) response["words"] = words_json(r.words);
+        }
+    }
+    send_response(response);
+}
+
 ///@brief Handle the openai audio transcriptions request
 ///@param request the request
 ///@param send_response the send response
@@ -3203,6 +3301,11 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
         }
         // Segments need the timestamps; json and text are the same transcript without them.
         const bool timed = response_format == "verbose_json" || response_format == "srt" || response_format == "vtt";
+        if (this->cohere_asr_engine) {
+            // -a cohere-transcribe2:...: it answers every transcription, whatever the model name
+            handle_cohere_transcription(request, response_format, stream, send_response, send_streaming_response, cancellation_token);
+            return;
+        }
         // A model that transcribes by itself (r2t2) answers when it is the one asked for; any other model name is served by
         // the Whisper sidecar (--asr 1), as before.
         Qwen3_ASR* self_asr = nullptr;
