@@ -60,6 +60,28 @@ def check_preview(exe, root):
             server.shutdown()
 
 
+def check_json_output(exe, root):
+    """`--json` output stays one JSON document when FLM_CONFIG_PATH is set and stderr is merged into stdout."""
+    catalog = root / "model_list.json"
+    catalog.write_bytes((Path(__file__).resolve().parents[2] / "model_list.json").read_bytes())
+    env = {**os.environ, "FLM_CONFIG_PATH": str(catalog), "FLM_MODEL_PATH": str(root / "store")}
+
+    def without_loader_noise(text):
+        # A host whose libcurl lacks symbol versions makes ld.so warn before main(); that is not FLM output.
+        return "".join(l for l in text.splitlines(True) if "no version information available" not in l)
+
+    listed = subprocess.run([str(exe), "list", "--json"], env=env, cwd=root, capture_output=True, text=True, timeout=30)
+    assert listed.returncode == 0 and without_loader_noise(listed.stderr) == "", listed.stderr
+    json.loads(listed.stdout)
+    for command in (["list", "--json"], ["validate", "--json"]):
+        merged = subprocess.run([str(exe), *command], env=env, cwd=root, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, timeout=60)
+        json.loads(without_loader_noise(merged.stdout))
+
+
 if __name__ == "__main__":
+    exe = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as tmp:
-        check_preview(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_preview(exe, Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        check_json_output(exe, Path(tmp))
