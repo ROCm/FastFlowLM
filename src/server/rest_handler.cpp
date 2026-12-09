@@ -117,7 +117,7 @@ chat_error model_load_failed_error(const std::string& model, const std::string& 
     if (model == "model-faker") {
         return {400, "invalid_request_error", "No model is loaded; name one in 'model'.", "model", std::nullopt};
     }
-    return {500, "server_error", refusal.empty() ? "Failed to load " + model + " model!" : refusal,
+    return {500, "server_error", refusal.empty() ? flm::error_model::load_failed_message(model, "") : refusal,
             std::string(), std::nullopt};
 }
 
@@ -839,6 +839,8 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
         if (refusal) *refusal = flm::backend::kNoNpuDevice;
         header_print("ERROR", "Failed to load model: " + std::string(e.what()));
     } catch (const std::exception& e) {
+        // The reason reaches the client too: embedders often do not show this console.
+        if (refusal) *refusal = flm::error_model::load_failed_message(model_tag, e.what());
         header_print("ERROR", "Failed to load model: " + std::string(e.what()));
     }
     return nullptr;
@@ -3214,8 +3216,9 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
         } else if (!model.empty() && supported_models.is_model_supported(supported_models.rectify_model_tag(model))) {
             auto [asr_tag, asr_info] = this->supported_models.get_model_info(model);
             if (asr_info.contains("details") && asr_info["details"].value("family", "") == "r2t2") {
-                auto* chat = ensure_model_loaded(model);
-                if (!chat) throw std::runtime_error("failed to load " + model);
+                std::string refusal;
+                auto* chat = ensure_model_loaded(model, "", &refusal);
+                if (!chat) throw std::runtime_error(refusal.empty() ? "failed to load " + model : refusal);
                 self_asr = dynamic_cast<Qwen3_ASR*>(chat->engine.get());
                 asr_chunk = chat->prefill_chunk;
             }
