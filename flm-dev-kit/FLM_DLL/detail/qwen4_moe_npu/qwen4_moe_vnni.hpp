@@ -35,6 +35,7 @@
 #endif
 
 #include "qwen4_moe_iq_vnni.hpp"
+#include "qwen4_moe_pool.hpp"
 
 namespace q4m {
 namespace vnni {
@@ -94,7 +95,7 @@ inline uint16_t f32_to_bf16_rne(float f) {
 
 // noinline: with -ffast-math, GCC vectorizes std::exp (libmvec) only in wider tile loops,
 // rounding differently from scalar expf and making results depend on batch/chunk size.
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) && !defined(__clang__)
 __declspec(noinline)
 #else
 __attribute__((noinline))
@@ -1449,9 +1450,20 @@ inline void eval_host_moe_batch(
     }
 }
 
+/// Persistent worker pool for decode Host-MoE (`eval_host_moe_single_range`).
+/// Keeping decode experts off OpenMP avoids resizing the OpenMP team between `DECODE_THREADS` (4)
+/// and `host_moe_threads()` on every layer (which tears down and recreates pool threads and faults
+/// their stacks/TLS on Windows and Linux), while preserving full physical-core scaling and letting
+/// idle workers sleep via `atomic::wait` instead of spinning against the NPU submission thread.
+inline q4m::host_pool& host_moe_decode_pool() {
+    static q4m::host_pool p(host_moe_threads());
+    return p;
+}
+
 /// Evaluate a range `[begin_k, end_k)` of top-K routed experts for ONE token (`T=1`) into `out[D]` (accumulated).
-/// Single OpenMP parallel region with zero heap allocations: partitions rows across all threads so decode
-/// scales across 6-32+ cores even when `end_k - begin_k == 4` (overlapped with NPU shared-expert phases).
+/// Runs on the persistent `host_moe_decode_pool()` with zero heap allocations: partitions rows across all
+/// pool threads so decode scales across 6-32+ cores even when `end_k - begin_k == 4` (overlapped with NPU
+/// shared-expert phases) without resizing the OpenMP `DECODE_THREADS` team.
 /// Caller must validate CPU support and dimensions once at load time.
 inline void eval_host_moe_single_range(
     float* out,
@@ -1469,8 +1481,7 @@ inline void eval_host_moe_single_range(
     constexpr int INTER_BLK = 32;
     constexpr int OUT_BLK = 32;
 
-    const int n_threads = host_moe_threads();
-    (void)n_threads;
+    q4m::host_pool& decode_pool = host_moe_decode_pool();
     const QuantXGroup64I8* const x64_ptrs[1] = {&xq.q64};
     const QuantXQ8K* const x8k_ptrs[1] = {&xq.q8k};
     const int n_inter_blks = (inter + INTER_BLK - 1) / INTER_BLK;
@@ -1483,13 +1494,12 @@ inline void eval_host_moe_single_range(
         alignas(64) QuantXInterI8 hq64[MAX_RANGE];
         alignas(64) QuantXQ8KInter hq8k[MAX_RANGE];
 
-        #pragma omp parallel num_threads(n_threads)
-        {
-            // Phase 1: Up + Gate (dual-row VNNI when formats match) + SwiGLU across all threads
-            #pragma omp for schedule(static)
-            for (int blk = 0; blk < n_exp * n_inter_blks; ++blk) {
-                const int ek = blk / n_inter_blks;
-                const int r0 = (blk % n_inter_blks) * INTER_BLK;
+        // Phase 1: Up + Gate (dual-row VNNI when formats match) + SwiGLU across persistent pool threads
+        decode_pool.run(static_cast<int64_t>(n_exp) * n_inter_blks, [&](int64_t b, int64_t e, int) {
+            for (int64_t blk = b; blk < e; ++blk) {
+                const int blki = static_cast<int>(blk);
+                const int ek = blki / n_inter_blks;
+                const int r0 = (blki % n_inter_blks) * INTER_BLK;
                 const int r1 = std::min(inter, r0 + INTER_BLK);
                 const int eid = topk_ids[k0 + ek];
                 float* dst_h = h_f32[ek];
@@ -1513,18 +1523,18 @@ inline void eval_host_moe_single_range(
                     }
                 }
             }
+        });
 
-            // Phase 2: Quantize compact intermediate activations (inter <= 512)
-            #pragma omp for schedule(static)
-            for (int ek = 0; ek < n_exp; ++ek) {
-                if (dn_iq) hq8k[ek].quantize(h_f32[ek], inter);
-                else hq64[ek].quantize(h_f32[ek], inter);
-            }
+        // Phase 2: Quantize compact intermediate activations on caller (n_exp <= 8, inter <= 512: avoids an extra wakeup)
+        for (int ek = 0; ek < n_exp; ++ek) {
+            if (dn_iq) hq8k[ek].quantize(h_f32[ek], inter);
+            else hq64[ek].quantize(h_f32[ek], inter);
+        }
 
-            // Phase 3: Down projection directly into disjoint OUT_BLK output slices (deterministic order)
-            #pragma omp for schedule(static)
-            for (int ob = 0; ob < n_out_blks; ++ob) {
-                const int r0 = ob * OUT_BLK;
+        // Phase 3: Down projection directly into disjoint OUT_BLK output slices (deterministic order)
+        decode_pool.run(static_cast<int64_t>(n_out_blks), [&](int64_t b, int64_t e, int) {
+            for (int64_t ob = b; ob < e; ++ob) {
+                const int r0 = static_cast<int>(ob) * OUT_BLK;
                 const int r1 = std::min(D, r0 + OUT_BLK);
                 const int nr = r1 - r0;
                 alignas(64) float acc[OUT_BLK];
@@ -1574,7 +1584,7 @@ inline void eval_host_moe_single_range(
                 }
                 for (int i = 0; i < nr; ++i) out[r0 + i] = acc[i];
             }
-        }
+        });
     }
 }
 
