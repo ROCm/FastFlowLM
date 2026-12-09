@@ -577,6 +577,34 @@
             "path": "vision_weight.q4nx"
         }
     ],
+    "gemma4-mtp:e4b": [
+        {
+            "type": "file",
+            "path": "config.json",
+            "size": 2342,
+            "sha256": "f761c155f66cbf034642daf0d8b2dc7eb7c64776155a7b5ec6a7cfb90bb5fe97"
+        },
+        {
+            "type": "file",
+            "path": "mtp_weight.q4nx",
+            "size": 159138408,
+            "sha256": "25fbeb31afab72b8be0749749773e19b5724cc426c2f143110484bab7ed84c7e"
+        }
+    ],
+    "gemma4e-mtp-flash:e4b": [
+        {
+            "type": "file",
+            "path": "config.json",
+            "size": 2342,
+            "sha256": "f761c155f66cbf034642daf0d8b2dc7eb7c64776155a7b5ec6a7cfb90bb5fe97"
+        },
+        {
+            "type": "file",
+            "path": "mtp_weight.q4nx",
+            "size": 159138408,
+            "sha256": "25fbeb31afab72b8be0749749773e19b5724cc426c2f143110484bab7ed84c7e"
+        }
+    ],
     "gemma4-it:12b": [
         {
             "type": "file",

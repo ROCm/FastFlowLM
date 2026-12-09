@@ -596,8 +596,8 @@
                 "url": "https://huggingface.co/FastFlowLM/Gemma4-E4B-MTP-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma4-E4B-MTP-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Gemma4-E4B-MTP-NPU2",
-                "size": 159140846,
-                "flm_min_version": "1.0.15",
+                "size": 159140750,
+                "flm_min_version": "1.0.16",
                 "files": [
                     "config.json",
                     "mtp_weight.q4nx"
@@ -633,8 +633,8 @@
                 "url": "https://huggingface.co/FastFlowLM/Gemma4-E4B-MTP-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma4-E4B-MTP-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Gemma4-E4B-MTP-NPU2",
-                "size": 159140846,
-                "flm_min_version": "1.0.15",
+                "size": 159140750,
+                "flm_min_version": "1.0.16",
                 "files": [
                     "config.json",
                     "mtp_weight.q4nx"
