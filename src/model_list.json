@@ -1344,7 +1344,7 @@
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/LFM3-1.7B-DSpark-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/LFM3-1.7B-DSpark-NPU2",
                 "size": 241232910,
-                "flm_min_version": "1.0.15",
+                "flm_min_version": "1.0.16",
                 "files": [
                     "config.json",
                     "dspark_weight.q4nx"
