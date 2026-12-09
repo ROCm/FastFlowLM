@@ -88,16 +88,18 @@ flm serve llama3.2:1b
 
 - 12/04/2026 🎉 The **FLM NPU backend design is now fully open source.** The engine libraries, NPU kernels (`.xclbin`) and weight converter are all in **[`flm-dev-kit/`](./flm-dev-kit/README.md)**, with build instructions for each part.
 
+- 11/30/2026 🎉 The **Tencent Hy Translate** browser extension now runs **fully offline on the Ryzen™ AI NPU**, powered by FLM — webpage, selection and text translation with **Hy-MT2-1.8B** (4-bit), and **[Hy-MT3-1.8B](https://fastflowlm.com/docs/models/hy-mt3/)** is also supported. Install it for **[Chrome](https://chromewebstore.google.com/detail/tencent-hy-translate-a-pe/plkeongecagdacbbldjkoaijdogfkhof)** or **[Edge](https://microsoftedge.microsoft.com/addons/detail/npohaablejgdcokflkffadojdconaacm)**.
+
 - 11/23/2026 🎉 Starting from **v1.0.13**, FLM has a **HIP EP backend** that enables **GPU (iGPU)** execution, alongside the NPU, for full SoC support on Ryzen™ AI.
 
 - 10/19/2026 🎉 FLM now powers **live-stream danmaku (bullet comment) translation** in **[Bilibili](https://www.bilibili.com/)**'s official streaming app — the translation runs locally on the Ryzen™ AI NPU. Become a streamer and try it on your AI PC: **[download the Bilibili Live app](https://link.bilibili.com/p/eden/download#/web)**.
 
 - 08/11/2026 🎉 FLM is now part of **[ROCm](https://github.com/ROCm/FastFlowLM)** (v1.0.0) — the repo has moved to AMD's open-source ROCm organization.
 
-- 08/11/2026 🎉 FLM releases its first **SmolVLA** model (v1.0.0) — a Vision-Language-Action robotics policy running on the NPU. See the **[model card](https://fastflowlm.com/docs/models/smolvla/)** and **[benchmarks](https://fastflowlm.com/docs/benchmarks/smolvla_results/)**.
-
 <details>
 <summary><b>See more</b></summary>
+
+- 08/11/2026 🎉 FLM releases its first **SmolVLA** model (v1.0.0) — a Vision-Language-Action robotics policy running on the NPU. See the **[model card](https://fastflowlm.com/docs/models/smolvla/)** and **[benchmarks](https://fastflowlm.com/docs/benchmarks/smolvla_results/)**.
 
 - 07/17/2026 🎉 FLM is now part of AMD **[news](https://www.amd.com/en/blogs/2026/fastflowlm-joins-amd-to-advance-ai-inference.html)**. Read **[our story](./flm_story.md)** — from a 2025 university project to AMD.
 
