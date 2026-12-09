@@ -188,3 +188,25 @@ nlohmann::ordered_json gemma4_tool_responses(nlohmann::ordered_json messages) {
 
     return converted_messages;
 }
+
+std::string gemma4_continue_tool_turn(std::string prompt) {
+    static const std::string turn_end = "<turn|>\n";
+    static const std::string response_end = "<tool_response|>";
+    if (prompt.size() < turn_end.size() ||
+        prompt.compare(prompt.size() - turn_end.size(), turn_end.size(), turn_end) != 0) {
+        return prompt;
+    }
+    const size_t response = prompt.rfind(response_end);
+    if (response == std::string::npos) {
+        return prompt;
+    }
+    const size_t text_begin = response + response_end.size();
+    const size_t text_end = prompt.size() - turn_end.size();
+    // only the assistant's own text after its tool responses, in the same turn
+    if (text_end <= text_begin || prompt.find("<|turn>", text_begin) != std::string::npos ||
+        prompt.find("<turn|>", text_begin) != text_end) {
+        return prompt;
+    }
+    prompt.resize(text_end);
+    return prompt;
+}

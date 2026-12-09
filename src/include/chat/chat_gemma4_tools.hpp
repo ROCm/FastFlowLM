@@ -3,6 +3,7 @@
 #pragma once
 
 #include <nlohmann/json.hpp>
+#include <string>
 
 /// \brief The tools with every nullable type, such as ["string", "null"], written as the
 ///        template's own form: the remaining type and nullable: true
@@ -25,3 +26,12 @@ nlohmann::ordered_json gemma4_template_messages(nlohmann::ordered_json messages)
 ///       object or array becomes a value, which the template renders as fields or a list.
 ///       Tool call arguments are left for gemma4_template_messages.
 nlohmann::ordered_json gemma4_tool_responses(nlohmann::ordered_json messages);
+
+/// \brief The prompt with a tool turn left open for the model to continue
+/// \note An assistant message with text and tool calls renders as its calls, the tool responses,
+///       then its text and "<turn|>\n". When the tool responses end the conversation, the template
+///       opens no new model turn after that, so the model is asked to write past a closed turn:
+///       E2B/E4B stop at once and 12B with thinking on writes "thought" as text. The next request
+///       renders the same turn going on after the text ("<tool_response|>TEXT<|tool_call>..."),
+///       so the turn end is dropped and generation continues there.
+std::string gemma4_continue_tool_turn(std::string prompt);
