@@ -6,8 +6,10 @@ name: Release
 # gets the tag's version in its .deb metadata and tarball names.
 #
 # Assets: the XRT and HRX builds for both platforms (Windows zip and MSI, the
-# .debs for every distro, the Linux tarball). The models-from-source builds
-# are not released. Each backend is published only when all of its packages
+# .debs for every distro, the Linux tarball), plus the tag's model catalog as
+# model_list.json, so it can be fetched at a fixed URL per release
+# (releases/download/<tag>/model_list.json) without installing FLM. The
+# models-from-source builds are not released. Each backend is published only when all of its packages
 # passed their NPU tests.
 #
 # Signing: the Windows files are signed before they are published (the sign-*
@@ -234,6 +236,15 @@ jobs:
       contents: write
 
     steps:
+      # Only the model catalog: everything else comes from the artifacts.
+      - name: Checkout model catalog
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: src/model_list.json
+          sparse-checkout-cone-mode: false
+          path: source
+
       # sign-windows signed it; sign-msi needs it, so it succeeded.
       - name: Download signed Windows portable artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -285,6 +296,7 @@ jobs:
           cp msi-dist/flm-setup.msi assets/
           cp linux-dist/fastflowlm_*_linux.tar.gz assets/
           cp debs/*/*.deb assets/
+          cp source/src/model_list.json assets/
           ls -lah assets
 
       - name: Upload assets to GitHub Release
