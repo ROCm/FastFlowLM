@@ -1,0 +1,151 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+
+# lfm3-dspark:1.7b, Linux and Windows pressure before the pull request is ready (branch pressure/lfm3-dspark only,
+# never merged). Runs the XRT packages that the pull request's own Build and Test run built (PR_RUN: the Linux portable
+# tarball and the Windows zip, both with that run's dev-kit libraries and kernels staged), so it tests what the swap
+# commit will ship. Each NPU runner pulls lfm3:1.7b and lfm3-dspark:1.7b with the package's flm, then
+# .github/script/lfm3_dspark_pressure.py three times: --speed (decode tok/s, plain vs speculative, reported), prefix
+# cache off (--prefix-slots 0, 300 s), prefix cache on (600 s). No deliberate hangs; client hang-ups only.
+
+name: lfm3-dspark pressure (temporary)
+
+on:
+  push:
+    branches: [pressure/lfm3-dspark]
+
+permissions:
+  contents: read
+  actions: read  # the pull request run's artifacts
+
+env:
+  # Build and Test on pull request #1311 (head 0f5bef77)
+  PR_RUN: "48389476073"
+
+concurrency:
+  group: lfm3-dspark-pressure-${{ github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  pressure-win:
+    name: Pressure Windows
+    if: ${{ !contains(github.event.head_commit.message, '[lin-only]') }}
+    runs-on: [self-hosted, windows, x64, npu, sweep]
+    timeout-minutes: 120
+    steps:
+      - name: Clean workspace
+        shell: powershell
+        run: Remove-Item -Recurse -Force -ErrorAction SilentlyContinue pkg, pressure-out
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/script
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: fastflowlm-windows-*
+          path: pkg
+          run-id: ${{ env.PR_RUN }}
+          github-token: ${{ github.token }}
+      - name: Pressure
+        shell: powershell
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          # native stderr through *>&1 must not stop the step; every exit code is checked below
+          $ErrorActionPreference = 'Continue'
+          $new = Get-ChildItem pkg -Directory | Where-Object { $_.Name -notlike '*-msi-*' } | Select-Object -First 1
+          if (-not $new) { throw "no Windows XRT package in run $env:PR_RUN" }
+          Write-Host "package $($new.Name)"
+          $root = $env:FLM_MODEL_PATH
+          if (-not $root) { $root = Join-Path $env:USERPROFILE ".flm" }
+          $models = Join-Path $root "pressure-lfm3"
+          New-Item -ItemType Directory -Force $models | Out-Null
+          $env:FLM_MODEL_PATH = $models
+          Write-Host "runner $env:RUNNER_NAME, weights in $models"
+          Get-CimInstance Win32_Processor | Select-Object -First 1 Name | Format-List
+          Get-CimInstance Win32_ComputerSystem | Format-List TotalPhysicalMemory
+          Get-Process -Name flm -ErrorAction SilentlyContinue | Format-Table Id, Path
+          Get-ChildItem $new.FullName -Recurse -Include *lfm3*, verify.xclbin, lm_head_8.xclbin, dspark.xclbin |
+            Get-FileHash | Format-Table Hash, Path
+          New-Item -ItemType Directory -Force pressure-out | Out-Null
+          $flm = Join-Path $new.FullName "flm.exe"
+          foreach ($tag in @('lfm3:1.7b', 'lfm3-dspark:1.7b')) {
+            & $flm pull $tag *>&1 | Tee-Object -Append -FilePath pressure-out\pull.log
+            if ($LASTEXITCODE -ne 0) { throw "flm pull $tag failed ($LASTEXITCODE)" }
+          }
+          python .github\script\lfm3_dspark_pressure.py --flm-bin $flm --out pressure-out --tag speed --speed `
+            --seconds 0 *>&1 | Tee-Object -FilePath pressure-out\speed.log
+          if ($LASTEXITCODE -ne 0) { throw "speed pass failed ($LASTEXITCODE)" }
+          python .github\script\lfm3_dspark_pressure.py --flm-bin $flm --out pressure-out --tag cache-off `
+            --serve-args="--prefix-slots 0" --seconds 300 *>&1 | Tee-Object -FilePath pressure-out\cache-off.log
+          if ($LASTEXITCODE -ne 0) { throw "pressure, prefix cache off, failed ($LASTEXITCODE)" }
+          python .github\script\lfm3_dspark_pressure.py --flm-bin $flm --out pressure-out --tag cache-on `
+            --seconds 600 *>&1 | Tee-Object -FilePath pressure-out\cache-on.log
+          if ($LASTEXITCODE -ne 0) { throw "pressure, prefix cache on, failed ($LASTEXITCODE)" }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: lfm3-dspark-pressure-win
+          path: pressure-out
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Clear stale flm
+        if: always()
+        shell: powershell
+        run: |
+          $work = Split-Path (Split-Path $env:GITHUB_WORKSPACE)
+          Get-Process -Name flm -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -and $_.Path.StartsWith($work, [StringComparison]::OrdinalIgnoreCase) } |
+            Stop-Process -Force -ErrorAction SilentlyContinue
+
+  pressure-lin:
+    name: Pressure Linux
+    if: ${{ !contains(github.event.head_commit.message, '[win-only]') }}
+    runs-on: [self-hosted, linux, x64, npu, sweep]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/script
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: portable
+          path: package
+          run-id: ${{ env.PR_RUN }}
+          github-token: ${{ github.token }}
+      - name: Pressure
+        run: |
+          set -uo pipefail
+          models="${FLM_MODEL_PATH:-/scratch}/pressure-lfm3"
+          mkdir -p "${models}"
+          export FLM_MODEL_PATH="${models}"
+          rm -rf new pressure-out && mkdir -p new pressure-out
+          tar xzf "$(ls package/*_linux.tar.gz | head -1)" -C new
+          echo "runner ${RUNNER_NAME}, weights in ${models}"; grep -m1 "model name" /proc/cpuinfo; grep MemTotal /proc/meminfo
+          find new \( -name "*lfm3*" -o -name verify.xclbin -o -name lm_head_8.xclbin -o -name dspark.xclbin \) -type f \
+            | xargs -r sha256sum
+          flm="$(realpath "$(find new -name flm -type f | head -1)")"
+          for tag in lfm3:1.7b lfm3-dspark:1.7b; do
+            "${flm}" pull "${tag}" 2>&1 | tee -a pressure-out/pull.log
+            [ "${PIPESTATUS[0]}" -eq 0 ] || exit 1
+          done
+          python3 .github/script/lfm3_dspark_pressure.py --flm-bin "${flm}" --out pressure-out --tag speed --speed \
+            --seconds 0 2>&1 | tee pressure-out/speed.log
+          [ "${PIPESTATUS[0]}" -eq 0 ] || exit 1
+          python3 .github/script/lfm3_dspark_pressure.py --flm-bin "${flm}" --out pressure-out --tag cache-off \
+            --serve-args="--prefix-slots 0" --seconds 300 2>&1 | tee pressure-out/cache-off.log
+          [ "${PIPESTATUS[0]}" -eq 0 ] || exit 1
+          python3 .github/script/lfm3_dspark_pressure.py --flm-bin "${flm}" --out pressure-out --tag cache-on \
+            --seconds 600 2>&1 | tee pressure-out/cache-on.log
+          exit "${PIPESTATUS[0]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: lfm3-dspark-pressure-lin
+          path: pressure-out
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Clear stale flm
+        if: always()
+        run: pkill -f "${GITHUB_WORKSPACE}/new/" || true
