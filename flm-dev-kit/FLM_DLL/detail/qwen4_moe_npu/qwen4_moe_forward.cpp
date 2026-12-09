@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <immintrin.h>
 #include <stdexcept>
 #include <type_traits>
@@ -414,7 +415,52 @@ struct model::state {
 };
 
 model::model() : w_(std::make_unique<weights>()), ple_(std::make_unique<ple_table>()), s_(std::make_unique<state>()) {}
-model::~model() = default;
+model::~model() {
+    try {
+        if (imatrix_ && imatrix_->active && imatrix_->tokens_seen > 0 && !imatrix_->out_path.empty()) {
+            std::ofstream ofs(imatrix_->out_path, std::ios::binary | std::ios::trunc);
+            if (!ofs) {
+                std::fprintf(stderr, "[QWEN4_IMATRIX] ERROR: cannot open %s for writing\n", imatrix_->out_path.c_str());
+                return;
+            }
+            // Magic IMT2 (0x32544D49): per-layer up_gate [D] + per-expert down [NE * FF]
+            const uint32_t hdr[6] = {
+                0x32544D49u, (uint32_t)NL, (uint32_t)D, (uint32_t)FF, (uint32_t)NE,
+                (uint32_t)std::min<uint64_t>(imatrix_->tokens_seen, 0xFFFFFFFFull)
+            };
+            ofs.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+            std::vector<float> norm_ug(D), norm_dn((size_t)NE * FF);
+            for (int il = 0; il < NL; ++il) {
+                double m_ug = 0.0;
+                for (int d = 0; d < D; ++d) m_ug += imatrix_->up_gate_sq[il][d];
+                m_ug = (m_ug > 1e-12) ? (m_ug / D) : 1.0;
+                for (int d = 0; d < D; ++d) norm_ug[d] = (float)std::min(100.0, imatrix_->up_gate_sq[il][d] / m_ug);
+                for (int e = 0; e < NE; ++e) {
+                    const double* src = imatrix_->down_sq[il].data() + (size_t)e * FF;
+                    float* dst = norm_dn.data() + (size_t)e * FF;
+                    double m_dn = 0.0;
+                    for (int i = 0; i < FF; ++i) m_dn += src[i];
+                    if (imatrix_->down_cnt[il][e] > 0 && m_dn > 1e-12) {
+                        const double mean = m_dn / FF;
+                        for (int i = 0; i < FF; ++i) dst[i] = (float)std::min(100.0, src[i] / mean);
+                    } else {
+                        for (int i = 0; i < FF; ++i) dst[i] = 1.0f;
+                    }
+                }
+                ofs.write(reinterpret_cast<const char*>(norm_ug.data()), norm_ug.size() * sizeof(float));
+                ofs.write(reinterpret_cast<const char*>(norm_dn.data()), norm_dn.size() * sizeof(float));
+            }
+            ofs.flush();
+            if (ofs) {
+                std::fprintf(stderr, "[QWEN4_IMATRIX] Saved IMT2 %s (%d layers, %d experts/layer, %llu tokens)\n",
+                             imatrix_->out_path.c_str(), NL, NE, (unsigned long long)imatrix_->tokens_seen);
+            } else {
+                std::fprintf(stderr, "[QWEN4_IMATRIX] ERROR: failed writing %s (disk full or I/O error)\n",
+                             imatrix_->out_path.c_str());
+            }
+        }
+    } catch (...) {}
+}
 
 int model::max_length() const { return s_->max_len; }
 int model::position() const { return (int)s_->tokens.size(); }
@@ -1586,7 +1632,22 @@ void route(const layer_weights& L, const float* x, int T, int* top, float* topw)
 
 /// \brief routed experts (top 8 of 256, renormalized softmax weights) + the gated shared expert; be (single token) or
 ///        mm (a pass of T, the router and the shared expert's gate on the host): the backend
-void moe_block(const layer_weights& L, int il, const float* x, int T, float* out, mv_backend* be, mm_backend* mm) {
+void moe_block(const layer_weights& L, int il, const float* x, int T, float* out, mv_backend* be, mm_backend* mm,
+               model::imatrix_collector* im = nullptr, bool collect_im = false) {
+    // Collect imatrix strictly when requested by a prompt-prefill caller and on Q4_K (non-Host-MoE) layers,
+    // avoiding generated decode tokens (including 1-token final chunks of multi-token prefills being dropped).
+    const bool do_im = (collect_im && im && im->active && !L.host_moe.valid());
+    if (do_im) {
+        double* ug = im->up_gate_sq[il].data();
+        for (int t = 0; t < T; ++t) {
+            const float* xt = x + (size_t)t * D;
+            for (int d = 0; d < D; ++d) { const double v = xt[d]; ug[d] += v * v; }
+        }
+        if (il == 0) im->tokens_seen += (uint64_t)T;
+        // Collect exact down_proj SwiGLU input variances on host path when imatrix is active
+        be = nullptr;
+        mm = nullptr;
+    }
     if (be) {
         be->moe(il, x, out);
         if (npu_checking()) {
@@ -1620,6 +1681,24 @@ void moe_block(const layer_weights& L, int il, const float* x, int T, float* out
         }
         return;
     }
+    if (L.host_moe.valid()) {
+        std::vector<float> routed((size_t)T * D);
+        vnni::eval_host_moe_batch(routed.data(), x, top.data(), topw.data(), L.host_moe, T, D, FF, NE, TOPK);
+        std::vector<float> sg((size_t)T * SFF), su((size_t)T * SFF), sd((size_t)T * D);
+        std::vector<mm_job> jobs = {{L.sh_gate, x, D, T, sg.data(), SFF}, {L.sh_up, x, D, T, su.data(), SFF}};
+        qmm(jobs);
+        for (size_t i = 0; i < sg.size(); i++) sg[i] = silu(sg[i]) * su[i];
+        jobs = {{L.sh_down, sg.data(), SFF, T, sd.data(), D}};
+        qmm(jobs);
+        par_for(T, [&](int t) {
+            float* o = out + (size_t)t * D;
+            const float* st = sd.data() + (size_t)t * D;
+            const float* rt = routed.data() + (size_t)t * D;
+            const float sgate = sigmoid(dot_bf16(L.shexp_gate, x + (size_t)t * D, D));
+            for (int d = 0; d < D; d++) o[d] = sgate * st[d] + rt[d];
+        });
+        return;
+    }
 
     // tokens grouped by expert: rows [first[e], first[e + 1]) of xe, slot[t][k] = the row of (t, k)
     std::vector<int> first(NE + 1, 0), slot((size_t)T * TOPK);
@@ -1646,6 +1725,20 @@ void moe_block(const layer_weights& L, int il, const float* x, int T, float* out
     jobs.push_back({L.sh_up, x, D, T, su.data(), SFF});
     qmm(jobs);
     for (size_t i = 0; i < g.size(); i++) g[i] = silu(g[i]) * u[i];
+    if (do_im) {
+        double* dn_sq = im->down_sq[il].data();
+        uint64_t* dn_cnt = im->down_cnt[il].data();
+        for (int e = 0; e < NE; ++e) {
+            const int r0 = first[e], r1 = first[e + 1];
+            if (r0 == r1) continue;
+            double* dst = dn_sq + (size_t)e * FF;
+            dn_cnt[e] += (uint64_t)(r1 - r0);
+            for (int r = r0; r < r1; ++r) {
+                const float* gr = g.data() + (size_t)r * FF;
+                for (int i = 0; i < FF; ++i) { const double v = gr[i]; dst[i] += v * v; }
+            }
+        }
+    }
     for (size_t i = 0; i < sg.size(); i++) sg[i] = silu(sg[i]) * su[i];
 
     jobs.clear();
@@ -1752,7 +1845,7 @@ void model::spec_cancel() {
     s.next_pos = s.spec.next0;
 }
 
-void model::forward(const int* ids, int T, float* head, const inputs& in) {
+void model::forward(const int* ids, int T, float* head, const inputs& in, bool collect_im) {
     static host_prof hp1, hpn;
     host_prof& hp = T == 1 ? hp1 : hpn;
     const bool prof = host_prof::on();
@@ -1811,6 +1904,20 @@ void model::forward(const int* ids, int T, float* head, const inputs& in) {
             try { s->side.wait(); } catch (...) {}
         }
     } guard{&s};
+    // Release reusable Host-MoE prefill scratch (up to 128 MiB at T=2048) when a prefill pass ends
+    // so low-RAM hosts do not keep it resident across decode/idle.
+    bool any_host_moe = false;
+    if (T > 1) {
+        for (int il = 0; il < NL; ++il) {
+            if (w.layer[il].host_moe.valid()) { any_host_moe = true; break; }
+        }
+    }
+    struct moe_scratch_guard {
+        bool active;
+        ~moe_scratch_guard() {
+            if (active) vnni::release_host_moe_batch_scratch();
+        }
+    } scratch_guard{any_host_moe};
     if (posted) s.side.post([&] { ple_products(w.layer[PLE_LAYER], *ple_, s, ids, T); });
     for (int il = 0; il < NL; il++) {
         const layer_weights& L = w.layer[il];
@@ -1840,7 +1947,7 @@ void model::forward(const int* ids, int T, float* head, const inputs& in) {
         hc_mix(s, L.hc_ffn, res, T, x, inj.data(), il, true, be, mm);
         tr("mix_f", il, x, D);
         lap(host_prof::MIX_F);
-        moe_block(L, il, x, T, out, be, mm);
+        moe_block(L, il, x, T, out, be, mm, imatrix_.get(), collect_im);
         tr("moe", il, out, D);
         lap(host_prof::MOE);
         hc_combine(res, out, inj.data(), T);
@@ -1869,11 +1976,12 @@ void model::lm_head(const float* head, int T, float* logits) const {
 void model::run(const int* ids, int n, float* logits, const inputs& in) {
     std::vector<float> head;
     inputs pass = in;
+    const bool collect_im = (n > 1);
     for (int i = 0; i < n; i += s_->chunk) {
         const int T = std::min(s_->chunk, n - i);
         head.resize((size_t)T * D);
         pass.next = i + T == n ? in.next : -1;
-        forward(ids + i, T, head.data(), pass);
+        forward(ids + i, T, head.data(), pass, collect_im);
         if (pass.pos) pass.pos += (size_t)T * 3;
         if (pass.rows) pass.rows += (size_t)std::count(ids + i, ids + i + T, IMAGE_ID) * D;
         if (logits && i + T == n) lm_head(head.data() + (size_t)(T - 1) * D, 1, logits);
@@ -1883,10 +1991,11 @@ void model::run(const int* ids, int n, float* logits, const inputs& in) {
 void model::run_all(const int* ids, int n, const std::function<void(int, const float*)>& each) {
     constexpr int LM_ROWS = 64;   // logits rows per lm_head pass (64 x VOCAB fp32 = 64 MB)
     std::vector<float> head, logits;
+    const bool collect_im = (n > 1 && s_->chunk > 1);
     for (int i = 0; i < n; i += s_->chunk) {
         const int T = std::min(s_->chunk, n - i);
         head.resize((size_t)T * D);
-        forward(ids + i, T, head.data());
+        forward(ids + i, T, head.data(), {}, collect_im);
         for (int r = 0; r < T; r += LM_ROWS) {
             const int m = std::min(LM_ROWS, T - r);
             logits.resize((size_t)m * VOCAB);

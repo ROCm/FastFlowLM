@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "nlohmann/json.hpp"
+#include "qwen4_moe_vnni.hpp"
 #include "tensor_utils/mapped_file.hpp"
 
 namespace q4m {
@@ -141,6 +142,7 @@ struct layer_weights {
     const u16* shexp_gate = nullptr; // bf16 [D]
     qmat gate_exps, up_exps;         // Q4_K [NE FF] x D
     qmat down_exps;                  // Q4_K [NE D] x FF
+    vnni::LayerHostMoe host_moe;     // Optional pre-quantized Q3_A32_256 / Q2_A32_256 host-VNNI experts (zero-copy mmap)
     qmat sh_gate, sh_up;             // Q8_0 [SFF] x D
     qmat sh_down;                    // Q8_0 [D] x SFF
     // n-gram block (layer PLE_LAYER)
@@ -333,9 +335,20 @@ public:
     void set_chunk(int n);
 
     /// \brief one pass of T tokens appended to the sequence: head[T][D] = the head mixer's output (lm_head's input)
-    void forward(const int* ids, int T, float* head, const inputs& in = {});
+    /// \param collect_im when true and `FLM_QWEN4_DUMP_IMATRIX` is active on a Q4_K model, record MoE activation importance
+    void forward(const int* ids, int T, float* head, const inputs& in = {}, bool collect_im = false);
     /// \brief logits[T][VOCAB] = lm_head(head[T][D])
     void lm_head(const float* head, int T, float* logits) const;
+    /// \brief optional activation-importance (`imatrix`) calibration collector (`FLM_QWEN4_DUMP_IMATRIX`)
+    struct imatrix_collector {
+        bool active = false;
+        std::string out_path;
+        uint64_t tokens_seen = 0;
+        std::vector<double> up_gate_sq[NL];  // [D]
+        std::vector<double> down_sq[NL];     // [NE * FF] per-expert SwiGLU importance
+        std::vector<uint64_t> down_cnt[NL];  // [NE] token hits per expert
+    };
+    imatrix_collector* imatrix() const { return imatrix_.get(); }
 
     /// \brief the input row of a token: embed[id] (every stream starts as it)
     void embed_token(int id, float* out) const;
@@ -365,6 +378,7 @@ private:
     std::unique_ptr<weights> w_;
     std::unique_ptr<ple_table> ple_;
     std::unique_ptr<state> s_;
+    std::unique_ptr<imatrix_collector> imatrix_;
     mv_backend* be_ = nullptr;
     mm_backend* mm_ = nullptr;
     mm_backend* vb_ = nullptr;
