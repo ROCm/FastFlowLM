@@ -453,10 +453,19 @@ buffer<bf16> lfm3_npu::Impl::forward(int id) {
     if (!decode_npu) return run(&id, 1, true);
     if (!spec || spec->single_remaining == 0 || !spec->verify) return decode_token(id);
 
-    const auto start = std::chrono::steady_clock::now();
+    const bool sample = spec->single_remaining <= lfm3_dspark::speculation::kPlainSampleTokens;
+    const auto start = sample ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto logits = decode_token(id);
-    if (--spec->single_remaining == 0)
-        spec->plain_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    if (sample) {
+        spec->plain_sum_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count();
+        ++spec->plain_samples;
+    }
+    if (--spec->single_remaining == 0 && spec->plain_samples > 0) {
+        spec->plain_ms = spec->plain_sum_ms / static_cast<double>(spec->plain_samples);
+        spec->plain_sum_ms = 0;
+        spec->plain_samples = 0;
+    }
     return logits;
 }
 

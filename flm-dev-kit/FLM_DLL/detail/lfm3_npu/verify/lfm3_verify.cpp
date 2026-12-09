@@ -179,10 +179,11 @@ inline float dot_bf16_128(const uint16_t* a, const uint16_t* b) {
 void attention_l8_avx(const lfm3_desc& desc, uint16_t* cache, uint32_t max_l,
                       const uint16_t* qkv, const uint16_t* x_normed, const uint16_t* gate_w,
                       const uint16_t* q_norm, const uint16_t* k_norm, const float* cos_tab, const float* sin_tab,
-                      int pos, int window, uint16_t* output) {
+                      int pos, int window, uint16_t* output, std::vector<float>& score_scratch) {
     constexpr int qkv_width = kHidden + 2 * kKVWidth;
     constexpr int half = kHeadDim / 2;
     constexpr float scale = 0.08838834764831845f; // 1 / sqrt(128)
+    constexpr int kStackScores = 256 + kBlockSize;
 
     alignas(64) uint16_t q_buf[kBlockSize * kHidden];
     float gates[kBlockSize * kKVHeads * kGroupHeads];
@@ -213,48 +214,61 @@ void attention_l8_avx(const lfm3_desc& desc, uint16_t* cache, uint32_t max_l,
     }
 
     const int nthreads = verify_threads();
-#pragma omp parallel for schedule(static) num_threads(nthreads)
-    for (int idx = 0; idx < kBlockSize * kKVHeads * kGroupHeads; ++idx) {
-        const int t = idx / (kKVHeads * kGroupHeads);
-        const int h = idx % (kKVHeads * kGroupHeads);
-        const int kh = h / kGroupHeads;
-        const int end = pos + t + 1;
-        const int first = window ? std::max(0, end - window) : 0;
-        const int span = end - first;
-        const uint16_t* q = q_buf + static_cast<size_t>(t) * kHidden + static_cast<size_t>(h) * kHeadDim;
-        const uint16_t* k_base = cache + desc.kv_index(false, kh, first, 0, max_l);
-        const uint16_t* v_base = cache + desc.kv_index(true, kh, first, 0, max_l);
-        const size_t kv_stride = static_cast<size_t>(kKVWidth / 2);
+    const int max_span = window ? std::min(pos + kBlockSize, window) : (pos + kBlockSize);
+    // Align per-thread slices to 64 bytes to avoid false sharing across threads.
+    const size_t score_stride = (static_cast<size_t>(max_span) + 15u) & ~size_t(15u);
+    if (max_span > kStackScores && score_scratch.size() < static_cast<size_t>(nthreads) * score_stride)
+        score_scratch.resize(static_cast<size_t>(nthreads) * score_stride);
 
-        std::array<float, 256 + kBlockSize> stack_scores;
-        std::vector<float> heap_scores;
-        float* scores = span <= static_cast<int>(stack_scores.size())
+#pragma omp parallel num_threads(nthreads)
+    {
+        alignas(64) std::array<float, kStackScores> stack_scores;
+#ifdef _OPENMP
+        const int tid = omp_get_thread_num();
+#else
+        const int tid = 0;
+#endif
+        float* scores = max_span <= kStackScores
             ? stack_scores.data()
-            : (heap_scores.resize(static_cast<size_t>(span)), heap_scores.data());
+            : score_scratch.data() + static_cast<size_t>(tid) * score_stride;
 
-        float max_s = -INFINITY;
-        for (int j = 0; j < span; ++j) {
-            const float s = scale * dot_bf16_128(q, k_base + static_cast<size_t>(j) * kv_stride);
-            scores[j] = s;
-            if (s > max_s) max_s = s;
+#pragma omp for schedule(static)
+        for (int idx = 0; idx < kBlockSize * kKVHeads * kGroupHeads; ++idx) {
+            const int t = idx / (kKVHeads * kGroupHeads);
+            const int h = idx % (kKVHeads * kGroupHeads);
+            const int kh = h / kGroupHeads;
+            const int end = pos + t + 1;
+            const int first = window ? std::max(0, end - window) : 0;
+            const int span = end - first;
+            const uint16_t* q = q_buf + static_cast<size_t>(t) * kHidden + static_cast<size_t>(h) * kHeadDim;
+            const uint16_t* k_base = cache + desc.kv_index(false, kh, first, 0, max_l);
+            const uint16_t* v_base = cache + desc.kv_index(true, kh, first, 0, max_l);
+            const size_t kv_stride = static_cast<size_t>(kKVWidth / 2);
+
+            float max_s = -INFINITY;
+            for (int j = 0; j < span; ++j) {
+                const float s = scale * dot_bf16_128(q, k_base + static_cast<size_t>(j) * kv_stride);
+                scores[j] = s;
+                if (s > max_s) max_s = s;
+            }
+            float sum = 0.0f;
+            for (int j = 0; j < span; ++j) {
+                const float e = std::exp(scores[j] - max_s);
+                scores[j] = e;
+                sum += e;
+            }
+            const float inv_g = gates[idx] / sum;
+            __m512 o[8];
+            for (int k = 0; k < 8; ++k) o[k] = _mm512_setzero_ps();
+            for (int j = 0; j < span; ++j) {
+                const __m512 w = _mm512_set1_ps(scores[j]);
+                const uint16_t* vj = v_base + static_cast<size_t>(j) * kv_stride;
+                for (int k = 0; k < 8; ++k) o[k] = _mm512_fmadd_ps(w, load_bf16_16(vj + k * 16), o[k]);
+            }
+            const __m512 g = _mm512_set1_ps(inv_g);
+            uint16_t* dst = output + static_cast<size_t>(t) * kHidden + static_cast<size_t>(h) * kHeadDim;
+            for (int k = 0; k < 8; ++k) store_bf16_16(dst + k * 16, _mm512_mul_ps(o[k], g));
         }
-        float sum = 0.0f;
-        for (int j = 0; j < span; ++j) {
-            const float e = std::exp(scores[j] - max_s);
-            scores[j] = e;
-            sum += e;
-        }
-        const float inv_g = gates[idx] / sum;
-        __m512 o[8];
-        for (int k = 0; k < 8; ++k) o[k] = _mm512_setzero_ps();
-        for (int j = 0; j < span; ++j) {
-            const __m512 w = _mm512_set1_ps(scores[j]);
-            const uint16_t* vj = v_base + static_cast<size_t>(j) * kv_stride;
-            for (int k = 0; k < 8; ++k) o[k] = _mm512_fmadd_ps(w, load_bf16_16(vj + k * 16), o[k]);
-        }
-        const __m512 g = _mm512_set1_ps(inv_g);
-        uint16_t* dst = output + static_cast<size_t>(t) * kHidden + static_cast<size_t>(h) * kHeadDim;
-        for (int k = 0; k < 8; ++k) store_bf16_16(dst + k * 16, _mm512_mul_ps(o[k], g));
     }
 }
 
@@ -623,6 +637,7 @@ struct lfm3_dspark::verify_workspace {
     alignas(64) std::array<uint16_t, static_cast<size_t>(3) * n * kHidden> band;
     std::array<std::array<float, static_cast<size_t>(n) * half>, 2> cos_tab, sin_tab;
     std::array<bool, 2> rope_ready{};
+    std::vector<float> attn_scores; ///< Reused per-thread attention score scratch when span > 264.
 };
 
 void lfm3_npu::Impl::verify_embeddings(const int* ids, int rows, uint16_t* x) const {
@@ -657,7 +672,7 @@ void lfm3_npu::Impl::verify_target_layer(uint32_t li, uint16_t* x, verify_worksp
         attention_l8_avx(desc, u16p(kv_cache[li].data()), MAX_L, work.band.data(), work.normed.data(),
             u16p(w.gate_proj.data()), u16p(w.q_norm.data()), u16p(w.k_norm.data()),
             work.cos_tab[kind_idx].data(), work.sin_tab[kind_idx].data(), ctx,
-            kind_idx ? static_cast<int>(desc.sliding_window) : 0, work.mixed.data());
+            kind_idx ? static_cast<int>(desc.sliding_window) : 0, work.mixed.data(), work.attn_scores);
     } else {
         overlay.run(w.proj, desc.slot0_off(), kHidden, 3 * kHidden, work.normed.data(), work.band.data());
         const size_t ci = static_cast<size_t>(conv_index[li]);
@@ -808,6 +823,8 @@ void lfm3_npu::Impl::rewind_dspark_taps(int length) {
     if (length <= 0 || length < spec->tap_length) {
         spec->single_remaining = 0;
         spec->low_cycles = 0;
+        spec->plain_sum_ms = 0;
+        spec->plain_samples = 0;
         spec->cycle_ms = 0;
         spec->accepted_rows = 0;
         spec->last_prime_us = 0;
@@ -834,13 +851,28 @@ void lfm3_npu::Impl::restore_dspark_taps(const hybrid_engine_state& state) {
     rewind_dspark_taps(state.kv_from);
     spec->single_remaining = 0;
     spec->low_cycles = 0;
+    spec->plain_sum_ms = 0;
+    spec->plain_samples = 0;
     spec->cycle_ms = 0;
     spec->accepted_rows = 0;
     spec->last_prime_us = 0;
+    auto note_tap_gap = [&]() {
+        if (state.context_length > 0 && state.context_length <= kMaxContext &&
+            spec->tap_length < state.context_length && !spec->tap_gap_logged) {
+            spec->tap_gap_logged = true;
+            header_print("FLM", "lfm3 DSpark: restored state is missing draft taps; using single-token decode until context rewinds");
+        }
+    };
     const auto* saved = dynamic_cast<const saved_state*>(&state);
-    if (!saved || spec->tap_length != state.kv_from || state.context_length > kMaxContext) return;
+    if (!saved || spec->tap_length != state.kv_from || state.context_length > kMaxContext) {
+        note_tap_gap();
+        return;
+    }
     const size_t rows = static_cast<size_t>(state.context_length - state.kv_from);
-    if (saved->taps.size() != rows * kTapWidth) return;
+    if (saved->taps.size() != rows * kTapWidth) {
+        note_tap_gap();
+        return;
+    }
     spec->taps.resize(static_cast<size_t>(state.context_length) * kTapWidth);
     std::copy(saved->taps.begin(), saved->taps.end(), spec->taps.begin() + static_cast<size_t>(state.kv_from) * kTapWidth);
     spec->tap_length = state.context_length;
@@ -958,6 +990,8 @@ std::vector<int> lfm3_npu::speculate(int anchor, int max_tokens, std::span<const
             : (spec.accepted_rows < 1.8);
         if (below_plain && ++spec.low_cycles >= 3) {
             spec.single_remaining = 48;
+            spec.plain_sum_ms = 0;
+            spec.plain_samples = 0;
             spec.cycle_ms = 0;
             spec.accepted_rows = 0;
             spec.low_cycles = 0;

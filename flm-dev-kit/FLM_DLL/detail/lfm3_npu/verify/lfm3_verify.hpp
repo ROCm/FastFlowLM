@@ -65,12 +65,17 @@ struct speculation {
     int tap_length = 0;
     int max_draft = kMaxDraft;
     float min_confidence = 0;
+    static constexpr int kPlainSampleTokens = 8;
+
     int single_remaining = 0;      ///< Cooldown steps on plain decode after sustained low acceptance.
     int low_cycles = 0;            ///< Consecutive cycles below single-token throughput.
-    double plain_ms = 0;           ///< Latest single-token latency measured at cooldown end.
+    double plain_ms = 0;           ///< Mean single-token latency over the last kPlainSampleTokens cooldown steps.
+    double plain_sum_ms = 0;       ///< Latency accumulator for the active cooldown window.
+    int plain_samples = 0;         ///< Samples accumulated in plain_sum_ms.
     double cycle_ms = 0;           ///< EMA of draft+verify latency (excluding prompt tap extend).
     double accepted_rows = 0;      ///< EMA of committed tokens per cycle.
     uint64_t last_prime_us = 0;    ///< Prompt-phase tap projection duration of the last speculate().
+    bool tap_gap_logged = false;   ///< One-time notice logged when a restored state lacks draft taps.
 };
 
 }  // namespace lfm3_dspark

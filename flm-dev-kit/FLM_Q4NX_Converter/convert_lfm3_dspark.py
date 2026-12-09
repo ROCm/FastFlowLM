@@ -22,7 +22,7 @@ def main():
 
     LFM3DSpark(a.hf_dir, matmul_format=a.matmul_format).convert(a.out_dir)
     config = json.loads((a.hf_dir / "config.json").read_text(encoding="utf-8"))
-    config["flm_version"] = "1.0.15"
+    config["flm_version"] = "1.0.16"
     (a.out_dir / "config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
 
 

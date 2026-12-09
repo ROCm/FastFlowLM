@@ -105,7 +105,10 @@ target_compile_definitions(lfm3_npu PUBLIC
 # Enhanced compiler options for AVX2
 target_compile_options(lfm3_npu PUBLIC
     $<$<BOOL:${MSVC}>:/arch:AVX512 /O2 /fp:fast /openmp>
-    $<$<NOT:$<BOOL:${MSVC}>>:-mavx512f -mavx512vl -mavx512bw -mavx512dq -mfma -O2>
+    $<$<NOT:$<BOOL:${MSVC}>>:-mavx512f -mavx512vl -mavx512bw -mavx512dq -mfma -O2 -fopenmp>
+)
+target_link_options(lfm3_npu PUBLIC
+    $<$<NOT:$<BOOL:${MSVC}>>:-fopenmp>
 )
 
 # HRX uses the dynamic CRT, the same one as flm and hrx. std::codecvt::id

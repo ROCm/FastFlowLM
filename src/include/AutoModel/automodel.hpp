@@ -404,6 +404,9 @@ protected:
 	                            const std::function<std::vector<int>(int, int)>& decode_batch);
 
 	/// \brief asked by _shared_generate after every decoded token; true ends the reply as a length stop
+	/// \note When _shared_generate runs with a decode_batch callback, this hook is only consulted at
+	///       batch boundaries after the committed batch drains; models requiring per-token stop checks
+	///       must not combine _stop_generation() with decode_batch.
 	virtual bool _stop_generation(const chat_meta_info_t& meta_info) const { (void)meta_info; return false; }
 
 	/// \brief Render the chat template for a request
