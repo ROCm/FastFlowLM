@@ -30,6 +30,9 @@ private:
     ///        Set only when thinking is off and the turn is not a continuation.
     ///        insert() trims those tokens from the prompt only when it already ends with them.
     bool feed_empty_thought_ = false;
+    /// \brief `<turn|>\n` tokens insert() cut from a tool-result prompt (0 or 2), which generate() feeds again first.
+    ///        The next prompt leaves them out after a reply with text and tool calls, so they stay out of the checkpoint.
+    std::size_t turn_end_trim_ = 0;
 
     /// \brief Keep what the engine ran when the prompt goes on from its last reply
     /// \note As in Gemma4e: the template renders a past reply without the thought
@@ -59,6 +62,7 @@ private:
     static constexpr int eoc_token_id = 101; // end of channel token id
     static constexpr int thought_token_id = 45518; // 'thought'
     static constexpr int new_line_token_id = 107; // '\n'
+    static constexpr int turn_end_token_id = 106; // '<turn|>'
 
 
     static constexpr int boi_token_id = 255999; // begin of image token id
