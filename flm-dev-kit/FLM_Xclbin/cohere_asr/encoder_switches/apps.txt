@@ -1,0 +1,18 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+#
+# The apps of the Cohere ASR package (cohere_enc): one per line, `name unit iron-script [extra aiecc flags] [objs=u,v]
+# [bds=c-d]`, built by build.sh in this order (objs: the units whose kernel objects the app links, default its own; bds:
+# the columns whose memtiles leave gemm_bf16's weight path to the host, for a design holding gemm_bf16 on some columns). The encoder's: gemm_bf16 (shared with the decoder), rowops, attention, subsample, bnorm, align,
+# melfe. The decoder's: dec, dec_one (../dec_one: gemm_bf16 on the columns 0-3 and dec_rows on 4-7, a step without
+# switches; RTP lines dec.rtp and dec.rtp_dec_rows), or dec_rows alone (`dec dec_rows dec_rows_aie.py`: the step
+# switches between gemm and dec). Swap a decoder app by editing its line (its name is what cold_<name> and the RTP file
+# call it; the engine looks the decoder's apps up by these names).
+gemm gemm_bf16 gemm_bf16_aie.py --alloc-scheme=basic-sequential
+rowops rowops rowops_aie.py
+attn attention attn_aie.py
+sub subsample subsample_aie.py
+bnorm bnorm bnorm_aie.py
+align align align_aie.py
+melfe melfe melfe_aie.py
+dec dec_one dec_one_aie.py --alloc-scheme=basic-sequential objs=gemm_bf16,dec_rows bds=0-3
