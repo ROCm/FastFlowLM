@@ -338,8 +338,9 @@ std::string Qwen4::_speculative_generate(chat_meta_info_t& meta_info, int length
                              << "; speculation is off for the rest of this reply");
                 spec_enabled = false;
             }
-            // charged to the tokens out of it, so tok/s stays comparable with plain decoding
-            this->profiler_list[DECODING_TIME].stop(accepted.empty() ? 1 : static_cast<int>(accepted.size()));
+            // charged to the tokens out of it, so tok/s stays comparable with plain decoding; a declined step's token is
+            // the forward() below, which counts it
+            this->profiler_list[DECODING_TIME].stop(accepted.size());
             // The first cycle after a prompt brings the prompt's taps into the drafter: prompt work, moved to prefill.
             if (const uint64_t prime_us = engine->last_speculation_prime_us()) {
                 this->profiler_list[DECODING_TIME].add_time(-static_cast<int64_t>(prime_us));
@@ -378,7 +379,8 @@ std::string Qwen4::_speculative_generate(chat_meta_info_t& meta_info, int length
                 }
                 continue;
             }
-            // Empty: the engine declined this step (no room for 8 more rows under the context length); decode plainly.
+            // Empty: the engine declined this step (no room for 8 more rows under the context length, or its guard found
+            // the drafts accepted too rarely to beat plain decoding); decode plainly.
         }
 
         this->profiler_list[DECODING_TIME].start();

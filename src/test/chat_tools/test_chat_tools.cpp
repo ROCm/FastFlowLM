@@ -901,23 +901,41 @@ void test_gemma4_nullable_types() {
         "f", object_schema({
                  {"note", {{"type", {"string", "null"}}}},
                  {"tags", {{"type", "array"}, {"items", {{"type", {"null", "integer"}}}}}},
+                 {"one", {{"type", {"string"}}}},
                  {"either", {{"type", {"string", "number"}}}},
                  {"either_or_null", {{"type", {"string", "number", "null"}}}},
+                 {"only_null", {{"type", {"null"}}}},
                  {"shape", {{"type", "object"}, {"enum", {{{"type", {"string", "null"}}}}}}},
                  {"labels", {{"type", "object"}, {"additionalProperties", {{"type", {"string", "null"}}}}}},
+                 {"mixed_items", {{"type", "array"}, {"items", {{"type", {"string", "integer"}}}}}},
+                 {"one_item", {{"type", "array"}, {"items", {{"type", {"integer"}}}}}},
+                 // anyOf is left as it is: the template renders it as an empty type, and does not fail
+                 {"maybe", {{"anyOf", {{{"type", "string"}}, {{"type", "null"}}}}}},
              }))});
     const json out = gemma4_template_tools(tools)[0]["function"]["parameters"]["properties"];
     CHECK(out["note"] == (json{{"type", "string"}, {"nullable", true}}));
     CHECK(out["tags"]["items"] == (json{{"type", "integer"}, {"nullable", true}}));
-    CHECK(out["either"] == (json{{"type", {"string", "number"}}}));
-    CHECK(out["either_or_null"] == (json{{"type", {"string", "number", "null"}}}));
+    CHECK(out["one"] == (json{{"type", "string"}}));
+    CHECK(out["either"] == (json{{"type", "string"}}));
+    CHECK(out["either_or_null"] == (json{{"type", "string"}, {"nullable", true}}));
+    CHECK(out["only_null"] == (json{{"type", "null"}}));
     // a literal value is not a schema, even when it looks like one
     CHECK(out["shape"]["enum"][0] == (json{{"type", {"string", "null"}}}));
     CHECK(out["labels"]["additionalProperties"] == (json{{"type", "string"}, {"nullable", true}}));
+    // an items union stays a list, which the template writes type by type; one type is unwrapped
+    CHECK(out["mixed_items"]["items"] == (json{{"type", {"string", "integer"}}}));
+    CHECK(out["one_item"]["items"] == (json{{"type", "integer"}}));
+    CHECK(out["maybe"] == (json{{"anyOf", {{{"type", "string"}}, {{"type", "null"}}}}}));
     // what the template does with a parameter's type, which minja cannot do to a list
     auto tmpl = minja::Parser::parse("{{ value['type'] | upper }}{% if value['nullable'] %} nullable{% endif %}",
                                      {true, true, false});
-    CHECK_EQ(tmpl->render(minja::Context::make(minja::Value(json{{"value", out["note"]}}))), "STRING nullable");
+    auto render = [&](const char* name) {
+        return tmpl->render(minja::Context::make(minja::Value(json{{"value", out[name]}})));
+    };
+    CHECK_EQ(render("note"), "STRING nullable");
+    CHECK_EQ(render("one"), "STRING");
+    CHECK_EQ(render("either"), "STRING");
+    CHECK_EQ(render("either_or_null"), "STRING nullable");
 }
 
 /// \brief One tool whose string parameter has length bounds, as test_tool_calls.py sends it
@@ -951,6 +969,43 @@ void test_gemma4_string_length() {
     // array items keep their bounds too
     CHECK(grammar.takes(note_request(), note("ab", "tags:[<|\"|>x<|\"|>,<|\"|>xyz<|\"|>],")));
     CHECK(!grammar.takes(note_request(), note("ab", "tags:[<|\"|>wxyz<|\"|>],")));
+}
+
+
+void test_gemma4_nested_objects() {
+    std::printf("gemma4 grammar holds nested objects to their declared properties\n");
+    grammar_fixture grammar(chat_format_make(chat_format_kind::GEMMA4, true));
+    const json caption = {{"type", "string"}, {"minLength", 1}, {"maxLength", 512}, {"pattern", "\\S"}};
+    const json point = {{"type", "object"}, {"required", {"x"}}, {"additionalProperties", false},
+                        {"properties", {{"x", {{"type", "number"}}}, {"label", {{"type", "string"}}}}}};
+    // test_tool_calls.py function_nested_long_bounded_pattern, plus a list of objects and an open object
+    static const json tools = json::array({tool(
+        "draw_chart", object_schema({{"spec", {{"type", "object"}, {"required", {"caption"}}, {"additionalProperties", false},
+                                               {"properties", {{"caption", caption},
+                                                               {"points", {{"type", "array"}, {"items", point}}}}}}},
+                                     {"extra", {{"type", "object"}}}},
+                                    {"spec"}))});
+    chat_constraint_request request;
+    request.tools = &tools;
+    request.tool_choice = chat_tool_choice::FUNCTION;
+    request.function_name = "draw_chart";
+    request.allow_reasoning = false;
+    const std::string Q = "<|\"|>";
+    auto call = [](const std::string& args) { return "<|tool_call>call:draw_chart{" + args + "}<tool_call|>"; };
+    CHECK(grammar.takes(request, call("spec:{caption:" + Q + "Monthly sales" + Q + "}")));
+    // a key the nested object does not declare, before or after the declared one
+    CHECK(!grammar.takes(request, call("spec:{caption:" + Q + "x" + Q + ",data:" + Q + "y" + Q + "}")));
+    CHECK(!grammar.takes(request, call("spec:{data:" + Q + "y" + Q + ",caption:" + Q + "x" + Q + "}")));
+    // a required nested property, and its minLength, which stays when maxLength is past the repeat limit
+    CHECK(!grammar.takes(request, call("spec:{}")));
+    CHECK(!grammar.takes(request, call("spec:{caption:" + Q + Q + "}")));
+    // objects in a list keep their properties too, in the template's sorted key order
+    CHECK(grammar.takes(request, call("spec:{caption:" + Q + "c" + Q + ",points:[{label:" + Q + "a" + Q + ",x:1},{x:2.5}]}")));
+    CHECK(!grammar.takes(request, call("spec:{caption:" + Q + "c" + Q + ",points:[{x:1,y:2}]}")));
+    CHECK(!grammar.takes(request, call("spec:{caption:" + Q + "c" + Q + ",points:[{label:" + Q + "a" + Q + "}]}")));
+    CHECK(!grammar.takes(request, call("spec:{caption:" + Q + "c" + Q + ",points:[{x:1,label:" + Q + "a" + Q + "}]}")));
+    // an object that does not close its properties takes any keys
+    CHECK(grammar.takes(request, call("extra:{anything:1,more:" + Q + "x" + Q + "},spec:{caption:" + Q + "c" + Q + "}")));
 }
 
 void test_lfm2_string_length() {
@@ -2201,6 +2256,7 @@ int main() {
     test_thinking_switch_in_chat_template_kwargs();
     test_gemma4_nullable_types();
     test_gemma4_string_length();
+    test_gemma4_nested_objects();
     test_lfm2_string_length();
     test_string_pattern();
     test_string_pattern_inline_flag();
