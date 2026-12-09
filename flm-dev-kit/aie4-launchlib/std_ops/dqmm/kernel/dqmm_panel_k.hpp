@@ -14,6 +14,7 @@
 #pragma once
 
 #include "dqmm_panel.hpp"
+#include "dqmm_act.hpp"
 
 namespace dqmm_kernel {
 
@@ -25,12 +26,11 @@ __attribute__((noinline)) void plain_tile(const v64accfloat *restrict acc, bf16 
 }
 
 /// One panel. The x slot of an M tile is its index & 1 (m_tiles is even); the q slot is pp[PP_IDX_Q].
-template <int m_tiles>
 __attribute__((noinline)) void panel_k(bf16 *const x[2], uint8 *const qw[2], bf16 *const y[2], bf16 *restrict W,
                                        float *restrict acc_l1, uint8 *restrict scale_l1, const bf16 *restrict pick,
-                                       int32_t *restrict pp, const Locks &lk, int k_chunks, bool glu) {
+                                       int32_t *restrict pp, const Locks &lk, int k_chunks, int m_tiles, bool glu, int act) {
   int qs = pp[PP_IDX_Q];
-#pragma clang loop min_iteration_count(2)
+#pragma clang loop min_iteration_count(1)
   for (int kc = 0; kc < k_chunks; kc++) {
     uint8 *q = qw[qs];
     qs ^= 1;
@@ -56,10 +56,12 @@ __attribute__((noinline)) void panel_k(bf16 *const x[2], uint8 *const qw[2], bf1
       if (kc != k_chunks - 1) continue;
       bf16 *ys = y[pp[PP_IDX_Y]];
       acquire_greater_equal(ys, lk.y_prod, 1);
-      if (glu)
+      if (glu) {
         glu_tile(pacc, ys, N_TILE / 2); // h in the second half of the 64-wide row; the shim writes both halves to one place (host)
-      else
+      } else {
         plain_tile(pacc, ys);
+        if (act) dqmm_act::apply_bf16(ys, M * 2, act);
+      }
       release(ys, lk.y_cons, 1);
       pp[PP_IDX_Y] ^= 1;
     }
@@ -73,13 +75,14 @@ __attribute__((noinline)) void panel_k(bf16 *const x[2], uint8 *const qw[2], bf1
 extern "C" void dequant_mm_panel_k(int32_t *rtp, bf16 *x0, bf16 *x1, uint8 *q0, uint8 *q1, bf16 *y0, bf16 *y1, bf16 *W,
                                    float *acc_l1, uint8 *scale_l1, bf16 *pick, int32_t *pp, int32_t x_prod, int32_t x_cons,
                                    int32_t q_prod, int32_t q_cons, int32_t y_prod, int32_t y_cons, int32_t go) {
-  static int left, k_chunks, m_tiles, glu; // the counts of the call (the core keeps them between panels)
-  while (left == 0) {                      // a call with no panel for this core waits here for the next one
+  static int left, k_chunks, m_tiles, glu, act; // the counts of the call (the core keeps them between panels)
+  while (left == 0) {                           // a call with no panel for this core waits here for the next one
     acquire_greater_equal(rtp, go, 1);
-    const int word = ((volatile int32_t *)rtp)[params::RTP_IDX_SHAPE];
+    const uint32_t word = (uint32_t)((volatile int32_t *)rtp)[params::RTP_IDX_SHAPE];
     k_chunks = ((volatile int32_t *)rtp)[params::RTP_IDX_K_CHUNKS];
     m_tiles = word & 7, glu = (word >> 3) & 1;
-    left = word >> 4;
+    act = (word >> params::RTP_ACT_SHIFT) & 3;
+    left = (word >> 4) & ((1u << (params::RTP_ACT_SHIFT - 4)) - 1);
   }
   left--;
   aie::set_rounding(aie::rounding_mode::conv_even);
@@ -89,9 +92,6 @@ extern "C" void dequant_mm_panel_k(int32_t *rtp, bf16 *x0, bf16 *x1, uint8 *q0, 
   const dqmm_kernel::Locks lk{(unsigned)x_prod, (unsigned)x_cons, (unsigned)q_prod,
                               (unsigned)q_cons, (unsigned)y_prod, (unsigned)y_cons};
   trace_sync0();
-  if (m_tiles == 4)
-    dqmm_kernel::panel_k<4>(x, qw, y, W, acc_l1, scale_l1, pick, pp, lk, k_chunks, glu != 0);
-  else
-    dqmm_kernel::panel_k<2>(x, qw, y, W, acc_l1, scale_l1, pick, pp, lk, k_chunks, glu != 0);
+  dqmm_kernel::panel_k(x, qw, y, W, acc_l1, scale_l1, pick, pp, lk, k_chunks, m_tiles, glu != 0, act);
   trace_sync1();
 }

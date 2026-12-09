@@ -36,6 +36,7 @@ from aie.helpers.dialects.scf import _for as range_
 from aie.ir import AttrBuilder
 
 from launch_routes import launch_routes
+from act_codes import add_act_codes
 from placed import Bd, Chain, Numbers, core_name, dma_chains, dma_flow, vector
 from aie4_hw import CORE_LOCK_BASE
 
@@ -190,6 +191,8 @@ def make_numbers(config):
     n.add("RTP_KC_SHIFT", RTP_KC_SHIFT, "RTP word 0: shift of kc_sub (5 bits: 2..16).")
     n.add("RTP_KSUBS_SHIFT", RTP_KSUBS_SHIFT, "RTP word 0: shift of k_subs (4 bits: 1..4).")
     n.add("RTP_YBF_SHIFT", RTP_YBF_SHIFT, "RTP word 0: shift of the bf16-y bit.")
+    n.add("RTP_ACT_SHIFT", 19, "RTP word 0: shift of 2-bit output act (0=none, 1=GELU, 2=SiLU, 3=sigmoid).")
+    add_act_codes(n, "RTP_ACT_SHIFT", sigmoid=True)
     n.add("RTP_IDX_PARAMS", 0, "Index in the RTP buffer: packed params word.")
     n.add("RTP_IDX_UNITS", 1, "Index in the RTP buffer: output units the core runs in this call.")
     n.add("PP_IDX_Q", 0, "Index in the ping-pong buffer: next Q4_K slot.")

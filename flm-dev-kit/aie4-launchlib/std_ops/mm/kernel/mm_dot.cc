@@ -3,8 +3,9 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
-// The vec_dot_proj kernel: for each row x [K] bf16 and output n < N, d = dot(x, W[n]) in fp32,
-// then 16-lane vector fp32 activation emits bf16 words (bf16 bits << 16) on the output stream.
+// The vec_dot_proj kernel: for each row x [K] bf16 (streamed in K_PARTS chunks of K_TILE)
+// and local output n < N_LOCAL, d = dot(x, W[n]) in fp32, then 16-lane vector fp32 activation
+// emits bf16 words (bf16 bits << 16) on the output stream (TLAST on last word of each row).
 //
 //===----------------------------------------------------------------------===//
 
@@ -18,6 +19,7 @@ namespace vec_dot_proj {
 using bf16 = bfloat16;
 using v16f = aie::vector<float, 16>;
 using v16i = aie::vector<int32, 16>;
+using v32bf = aie::vector<bf16, 32>;
 using accf32 = aie::accum<accfloat, 32>;
 
 static inline __attribute__((always_inline)) v16f mulf(v16f a, v16f b) { return aie::mul(a, b).to_vector<float>(); }
@@ -49,7 +51,7 @@ static __attribute__((noinline)) v16f sigmoid_vec16(v16f d) {
   return aie::select(r, er, aie::lt(d, aie::zeros<float, 16>()));
 }
 
-static __attribute__((noinline)) void emit_act_batch(const float *restrict dbuf, int count, int32_t act) {
+static __attribute__((noinline)) void emit_act_batch(const float *restrict dbuf, int rows_b, int32_t act) {
   const v16f t = aie::load_v<16>(dbuf);
   v16f s = t;
   if (act == ACT_SIGMOID) {
@@ -65,20 +67,39 @@ static __attribute__((noinline)) void emit_act_batch(const float *restrict dbuf,
   sa.from_vector(s);
   alignas(64) uint16_t bbuf[32];
   aie::store_v((bf16 *)bbuf, aie::concat(sa.to_vector<bf16>(), aie::zeros<bf16, 16>()));
-  for (int i = 0; i < count; ++i)
-    put_ms((int32_t)((uint32_t)bbuf[i] << 16), true);
+  int idx = 0;
+  for (int r = 0; r < rows_b; ++r)
+    for (int n = 0; n < N_LOCAL; ++n, ++idx)
+      put_ms((int32_t)((uint32_t)bbuf[idx] << 16), n == N_LOCAL - 1);
 }
 
-static inline __attribute__((always_inline)) float dot_bf16(const bf16 *restrict px, const bf16 *restrict pw) {
-  accf32 d0 = aie::zeros<accfloat, 32>(), d1 = aie::zeros<accfloat, 32>();
-#pragma clang loop min_iteration_count(K / 64)
-  for (int i = 0; i < K / 64; ++i) {
+static inline __attribute__((always_inline)) void dot_bf16_chunk(accf32 &d0, accf32 &d1, const bf16 *restrict px,
+                                                                 const bf16 *restrict pw) {
+#pragma clang loop min_iteration_count(K_TILE / 64)
+  for (int i = 0; i < K_TILE / 64; ++i) {
     d0 = aie::mac(d0, aie::load_v<32>(px), aie::load_v<32>(pw));
     d1 = aie::mac(d1, aie::load_v<32>(px + 32), aie::load_v<32>(pw + 32));
     px += 64;
     pw += 64;
   }
-  return aie4_common::lane_sum32(d0, d1);
+}
+
+/// Fused 2-row dot: loads x once per 64 bf16 and accumulates against both w0 and w1.
+static inline __attribute__((always_inline)) void dot_bf16_chunk2(accf32 &a0, accf32 &a1, accf32 &b0, accf32 &b1,
+                                                                  const bf16 *restrict px, const bf16 *restrict pw0,
+                                                                  const bf16 *restrict pw1) {
+#pragma clang loop min_iteration_count(K_TILE / 64)
+  for (int i = 0; i < K_TILE / 64; ++i) {
+    const v32bf xv0 = aie::load_v<32>(px);
+    const v32bf xv1 = aie::load_v<32>(px + 32);
+    a0 = aie::mac(a0, xv0, aie::load_v<32>(pw0));
+    a1 = aie::mac(a1, xv1, aie::load_v<32>(pw0 + 32));
+    b0 = aie::mac(b0, xv0, aie::load_v<32>(pw1));
+    b1 = aie::mac(b1, xv1, aie::load_v<32>(pw1 + 32));
+    px += 64;
+    pw0 += 64;
+    pw1 += 64;
+  }
 }
 
 } // namespace vec_dot_proj
@@ -97,29 +118,73 @@ extern "C" void vec_dot_proj_rows(bf16 *x0, bf16 *x1, bf16 *w, int32_t *rtp, int
   const int32_t act = rtp[RTP_IDX_ACT];
   int32_t slot = pp[PP_IDX_X];
   aie::set_rounding(aie::rounding_mode::conv_even);
-  if constexpr (N == 1) {
+  if constexpr (N_LOCAL <= 16) {
+    constexpr int BATCH_ROWS = 16 / N_LOCAL;
     alignas(64) float dbuf[16];
     for (int i = 0; i < 16; ++i)
       dbuf[i] = 0.0f;
-    for (int32_t r = 0; r < rows; r += 16) {
-      const int batch = rows - r < 16 ? rows - r : 16;
+    for (int32_t r = 0; r < rows; r += BATCH_ROWS) {
+      const int batch = rows - r < BATCH_ROWS ? rows - r : BATCH_ROWS;
       for (int m = 0; m < batch; ++m) {
-        acquire_greater_equal(x0, x_cons, 1);
-        const bf16 *restrict px = slot ? x1 : x0;
-        slot ^= 1;
-        dbuf[m] = dot_bf16(px, w);
-        release(x0, x_prod, 1);
+        if constexpr (N_LOCAL == 1) {
+          accf32 d0 = aie::zeros<accfloat, 32>(), d1 = aie::zeros<accfloat, 32>();
+          for (int p = 0; p < K_PARTS; ++p) {
+            acquire_greater_equal(x0, x_cons, 1);
+            const bf16 *restrict px = slot ? x1 : x0;
+            slot ^= 1;
+            dot_bf16_chunk(d0, d1, px, w + p * K_TILE);
+            release(x0, x_prod, 1);
+          }
+          dbuf[m] = aie4_common::lane_sum32(d0, d1);
+        } else if constexpr (N_LOCAL == 2) {
+          accf32 a0 = aie::zeros<accfloat, 32>(), a1 = aie::zeros<accfloat, 32>();
+          accf32 b0 = aie::zeros<accfloat, 32>(), b1 = aie::zeros<accfloat, 32>();
+          for (int p = 0; p < K_PARTS; ++p) {
+            acquire_greater_equal(x0, x_cons, 1);
+            const bf16 *restrict px = slot ? x1 : x0;
+            slot ^= 1;
+            dot_bf16_chunk2(a0, a1, b0, b1, px, w + p * K_TILE, w + K + p * K_TILE);
+            release(x0, x_prod, 1);
+          }
+          dbuf[2 * m] = aie4_common::lane_sum32(a0, a1);
+          dbuf[2 * m + 1] = aie4_common::lane_sum32(b0, b1);
+        } else {
+          accf32 d0[N_LOCAL], d1[N_LOCAL];
+          for (int n = 0; n < N_LOCAL; ++n) {
+            d0[n] = aie::zeros<accfloat, 32>();
+            d1[n] = aie::zeros<accfloat, 32>();
+          }
+          for (int p = 0; p < K_PARTS; ++p) {
+            acquire_greater_equal(x0, x_cons, 1);
+            const bf16 *restrict px = slot ? x1 : x0;
+            slot ^= 1;
+            for (int n = 0; n < N_LOCAL; ++n)
+              dot_bf16_chunk(d0[n], d1[n], px, w + n * K + p * K_TILE);
+            release(x0, x_prod, 1);
+          }
+          for (int n = 0; n < N_LOCAL; ++n)
+            dbuf[m * N_LOCAL + n] = aie4_common::lane_sum32(d0[n], d1[n]);
+        }
       }
       emit_act_batch(dbuf, batch, act);
     }
   } else {
     for (int32_t r = 0; r < rows; ++r) {
-      acquire_greater_equal(x0, x_cons, 1);
-      const bf16 *restrict px = slot ? x1 : x0;
-      slot ^= 1;
-      for (int n = 0; n < N; ++n)
-        put_ms(aie4_common::act_bf16_word_scalar(dot_bf16(px, w + n * K), act), n == N - 1);
-      release(x0, x_prod, 1);
+      accf32 d0[N_LOCAL], d1[N_LOCAL];
+      for (int n = 0; n < N_LOCAL; ++n) {
+        d0[n] = aie::zeros<accfloat, 32>();
+        d1[n] = aie::zeros<accfloat, 32>();
+      }
+      for (int p = 0; p < K_PARTS; ++p) {
+        acquire_greater_equal(x0, x_cons, 1);
+        const bf16 *restrict px = slot ? x1 : x0;
+        slot ^= 1;
+        for (int n = 0; n < N_LOCAL; ++n)
+          dot_bf16_chunk(d0[n], d1[n], px, w + n * K + p * K_TILE);
+        release(x0, x_prod, 1);
+      }
+      for (int n = 0; n < N_LOCAL; ++n)
+        put_ms(aie4_common::act_bf16_word_scalar(aie4_common::lane_sum32(d0[n], d1[n]), act), n == N_LOCAL - 1);
     }
   }
   pp[PP_IDX_X] = slot;

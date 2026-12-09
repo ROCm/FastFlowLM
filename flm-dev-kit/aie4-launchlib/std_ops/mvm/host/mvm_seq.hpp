@@ -32,7 +32,7 @@ namespace mvm
 {
 
 	// mvm and mvm_glu write the same codes (both designs take them from common/act_codes.py)
-	static_assert(ACT_NONE == mvm_glu::ACT_NONE && ACT_GELU == mvm_glu::ACT_GELU && ACT_SILU == mvm_glu::ACT_SILU);
+	static_assert(ACT_NONE == mvm_glu::ACT_NONE && ACT_GELU == mvm_glu::ACT_GELU && ACT_SILU == mvm_glu::ACT_SILU && ACT_SIGMOID == mvm_glu::ACT_SIGMOID);
 
 	using npu_utils::dma_dir;
 
@@ -69,9 +69,9 @@ namespace mvm
 	{
 		if (norm && K != D)
 			throw std::invalid_argument(std::format("mvm: norm mode takes K = {}", D));
-		if (act != ACT_NONE && act != ACT_GELU && act != ACT_SILU)
-			throw std::invalid_argument(std::format("mvm: act {} must be {} (none), {} (gelu) or {} (silu)", act, ACT_NONE,
-													ACT_GELU, ACT_SILU));
+		if (act != ACT_NONE && act != ACT_GELU && act != ACT_SILU && act != ACT_SIGMOID)
+			throw std::invalid_argument(std::format("mvm: act {} must be {} (none), {} (gelu), {} (silu) or {} (sigmoid)", act, ACT_NONE,
+													ACT_GELU, ACT_SILU, ACT_SIGMOID));
 		int total_rounds = 0;
 		for (const Segment &s : segs)
 		{

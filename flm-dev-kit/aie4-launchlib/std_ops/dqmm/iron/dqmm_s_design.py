@@ -79,6 +79,7 @@ from aie.ir import AttrBuilder
 
 # The IRON side of the launch library (aie4-launchlib/launchlib/iron)
 from launch_routes import launch_routes
+from act_codes import add_act_codes
 from placed import Bd, Chain, Numbers, core_name, dma_chains, dma_flow, vector
 from aie4_hw import CORE_LOCK_BASE
 
@@ -200,6 +201,8 @@ def make_numbers(program, config, q8w=0):
     n.add("RTP_LB_SHIFT", RTP_LB_SHIFT, "RTP word 0: shift of lb (y blocks of a panel: 1 or 2).")
     n.add("RTP_GLU_SHIFT", RTP_GLU_SHIFT, "RTP word 0: shift of the GLU bit.")
     n.add("RTP_STEPS_SHIFT", RTP_STEPS_SHIFT, "RTP word 0: shift of the MMAC steps of a panel (K / K_INNER).")
+    n.add("RTP_ACT_SHIFT", 29, "RTP word 0: shift of 2-bit output act (0=none, 1=GELU, 2=SiLU, 3=sigmoid).")
+    add_act_codes(n, "RTP_ACT_SHIFT", sigmoid=True)
     n.add("RTP_IDX_PARAMS", 0, "Index in the RTP buffer: the word fill | lb | glu | steps.")
     n.add("RTP_IDX_PANELS", 1, "Index in the RTP buffer: the panels the core runs in this call.")
     n.add("CT_BD_W0", 0, "Core DMA BD id of the first W BD of the ring (BD p: the W slot p mod 2).")

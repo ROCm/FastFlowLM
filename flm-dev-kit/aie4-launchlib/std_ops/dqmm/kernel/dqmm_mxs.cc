@@ -15,6 +15,7 @@
 #include <stdint.h>
 
 #include "dqmm_mxs_params.hpp"
+#include "dqmm_act.hpp"
 
 typedef bfloat16 bf16;
 using namespace dqmm_mxs;
@@ -69,7 +70,7 @@ extern "C" __attribute__((minsize)) void dqmm_mxs_panel(int32_t *rtp, int8_t *q0
                                                         uint8 *o, float *acc, uint8 *scale, bf16 *pick, int32_t *pp,
                                                         int32_t q_prod, int32_t q_cons, int32_t x_prod, int32_t x_cons,
                                                         int32_t go) {
-  static int left, fill, lb, glu, kc_sub, k_subs, ybf;
+  static int left, fill, lb, glu, kc_sub, k_subs, ybf, act;
   while (left == 0) {
     acquire_greater_equal(rtp, go, 1);
     const int32_t word = ((volatile int32_t *)rtp)[RTP_IDX_PARAMS];
@@ -80,6 +81,7 @@ extern "C" __attribute__((minsize)) void dqmm_mxs_panel(int32_t *rtp, int8_t *q0
     kc_sub = (word >> RTP_KC_SHIFT) & 31;
     k_subs = (word >> RTP_KSUBS_SHIFT) & 15;
     ybf = (word >> RTP_YBF_SHIFT) & 1;
+    act = (word >> RTP_ACT_SHIFT) & 3;
     left = units;
   }
   left--;
@@ -110,12 +112,14 @@ extern "C" __attribute__((minsize)) void dqmm_mxs_panel(int32_t *rtp, int8_t *q0
           mx_leafs(o_bf, acc + s * ACC_ELEMS, x0, x1, kc_sub, flags, x_prod, x_cons);
           if (ybf) {
             if (!glu) {
+              if (act) dqmm_act::apply_bf16(o_bf, L_BLOCK * 2, act);
               put_n64_ms(o_bf, L_BLOCK * 2, tlast);
             } else {
               mx_glus_bf16(o_bf, GLU_TBL.v, o_bf + TILE_BF16, L_BLOCK);
               put_n64_ms(o_bf + TILE_BF16, L_BLOCK, tlast);
             }
           } else if (!glu) {
+            if (act) dqmm_act::apply_bf16(o_bf, L_BLOCK * 2, act);
             mx_pair_bf16_ms(p0_base + s * TILE_BF16, o_bf, L_BLOCK, tlast);
           } else {
             mx_glus_bf16(o_bf, GLU_TBL.v, o_bf + TILE_BF16, L_BLOCK);
@@ -126,6 +130,7 @@ extern "C" __attribute__((minsize)) void dqmm_mxs_panel(int32_t *rtp, int8_t *q0
           mx_glus_bf16(o_bf, GLU_TBL.v, h_base + (sp * lb + s) * HALF_BF16, L_BLOCK);
         } else {
           mx_leafs(p0_base + s * TILE_BF16, acc + s * ACC_ELEMS, x0, x1, kc_sub, flags, x_prod, x_cons);
+          if (act) dqmm_act::apply_bf16(p0_base + s * TILE_BF16, L_BLOCK * 2, act);
         }
       }
     }

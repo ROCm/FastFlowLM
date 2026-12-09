@@ -200,7 +200,7 @@ def make_numbers(config, program):
         n.add("W_Q8", 1, "1: W is Q8_0 in the packed chunks of design q8w (W_BF16 is 0).")
     if w_mx:  # only in the mxw headers
         n.add("W_MX", 1, "1: W is MX33 in the packed tiles of design mxw (W_BF16 is 0).")
-    add_act_codes(n, "RTP act field", none_note=" (mvm: y; mvm_glu: h = g u)")
+    add_act_codes(n, "RTP act field", none_note=" (mvm: y; mvm_glu: h = g u)", sigmoid=True)
     n.add("PANEL_ROWS", 64, "Rows of a panel and of a chunk (the MMAC lanes).")
     if w_mx:
         # The packed MX33 tile (also read by dqmm mxw): [kp 2][PANEL_ROWS n][UNIT_BYTES]
@@ -258,7 +258,7 @@ def make_numbers(config, program):
     # One packed word: one register write a core a launch. The host writes it before it sends x.
     n.add("RTP_IDX_PARAMS", 0, "Index in the RTP buffer: the packed parameters of the launch.")
     n.add("RTP_PANELS_OFFSET", 8, "Bit offset in the RTP word: the panels of this core. Below it: the chunks of a panel (K / CHUNK_K).")
-    n.add("RTP_ACT_OFFSET", 26, "Bit offset in the RTP word: the activation (ACT_NONE, ACT_GELU, ACT_SILU), ACT_BITS = 2 bits.")
+    n.add("RTP_ACT_OFFSET", 26, "Bit offset in the RTP word: the activation (ACT_NONE, ACT_GELU, ACT_SILU, ACT_SIGMOID), ACT_BITS = 2 bits.")
     n.add("RTP_NORM_OFFSET", 28, "Bit offset in the RTP word: 1 in norm mode, else 0.")
     n.add("RTP_XH_OFFSET", 29, "Bit offset in the RTP word: 1 on core 0_0 in norm mode: it sends [x | h'].")
     n.add("RTP_LEN", 1, "int32 in the RTP buffer of a core.")

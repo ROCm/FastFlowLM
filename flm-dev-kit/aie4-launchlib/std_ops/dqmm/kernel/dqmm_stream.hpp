@@ -26,6 +26,7 @@
 #define DQMM_DEQUANT_HDR "dqmm_dequant.hpp"
 #endif
 #include DQMM_DEQUANT_HDR
+#include "dqmm_act.hpp"
 
 extern "C" void mm_steps(bfloat16 *y, int steps); // kernel/asm/mm_steps.s
 
@@ -123,7 +124,7 @@ extern "C" void dq_init(bf16 *pick) {
 /// One panel of the call (the core calls it forever; the call is the RTP words and the lock `go`). The int32 arguments are the lock values.
 extern "C" void dq_panel_dyn(int32_t *rtp, uint8 *q, bf16 *w0, bf16 *w1, bf16 *y0, bf16 *y1, bf16 *gu, uint8 *scale_l1, bf16 *pick,
                              int32_t w_prod, int32_t w_cons, int32_t y_prod, int32_t y_cons, int32_t go) {
-  static int left, fill, lb, glu, steps; // the counts of the call (the core keeps them between panels)
+  static int left, fill, lb, glu, steps, act; // the counts of the call (the core keeps them between panels)
   static bool hold_w, hold_y;            // the call keeps one unit of the semaphore of the W or the y slots
   while (left == 0) {                    // a call with no panel for this core waits here for the next one
     acquire_greater_equal(rtp, go, 1);
@@ -131,7 +132,8 @@ extern "C" void dq_panel_dyn(int32_t *rtp, uint8 *q, bf16 *w0, bf16 *w1, bf16 *y
     fill = word & ((1 << params::RTP_FILL_BITS) - 1);
     lb = (word >> params::RTP_LB_SHIFT) & 3;
     glu = (word >> params::RTP_GLU_SHIFT) & 1;
-    steps = (unsigned)word >> params::RTP_STEPS_SHIFT;
+    act = ((unsigned)word >> params::RTP_ACT_SHIFT) & 3;
+    steps = ((unsigned)word >> params::RTP_STEPS_SHIFT) & ((1u << (params::RTP_ACT_SHIFT - params::RTP_STEPS_SHIFT)) - 1);
     left = panels;
     hold_w = (fill & 1) != 0;
     hold_y = lb == 1;
@@ -156,6 +158,7 @@ extern "C" void dq_panel_dyn(int32_t *rtp, uint8 *q, bf16 *w0, bf16 *w1, bf16 *y
       dqmm_kernel::glu_rows(gu, ys);
     } else {
       mm_steps(ys, steps);
+      if (act) dqmm_act::apply_bf16(ys, params::L_BLOCK * 2, act);
     }
     release(ys, y_cons, 1);
   }

@@ -12,6 +12,7 @@
 
 #include "npu_utils/npu_utils.hpp"
 #include "rms_add_seq.hpp"
+#include "rms_add_grouped_test.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -92,6 +93,11 @@ static Error compare_yh(const uint16_t *y_got, const uint16_t *h_got, const std:
 }
 
 int main(int argc, char **argv) {
+  if constexpr (rms_add::GROUPS > 1 || rms_add::HAS_R == 0 || rms_add::HAS_SCALE != 0) {
+    return rms_add_grouped_test::run<false, rms_add::D, rms_add::GROUPS, rms_add::HAS_R, rms_add::HAS_SCALE,
+                                     rms_add::WRITE_H, 0, 2 * rms_add::D, rms_add::Y_ROW_BYTES, rms_add::metadata>(
+        argc, argv, rms_add::EPS, "rms_add (bf16)");
+  }
   std::string package,
       Ls = "1,2,3,5,6,7,8,12,13,16,32,36,37,64,100,256,2048,4095,4096,4097,8192,16384,65536", save, cmp;
   int calls = 100, iters = 5;

@@ -1,0 +1,7 @@
+D = 2048
+EPS = 1e-6
+GROUPS = 4
+
+[io]
+scale = "bf16_word"
+out_h = "none"

@@ -65,6 +65,7 @@ from aie.helpers.dialects.scf import _for as range_
 from aie.ir import AttrBuilder
 
 from launch_routes import launch_routes
+from act_codes import add_act_codes
 from placed import Bd, Chain, Numbers, dma_chains, dma_flow, vector
 from aie4_hw import CORE_LOCK_BASE
 
@@ -88,7 +89,7 @@ def make_numbers(config):
     n.add("X_BUFS", X_BUFS, "x part buffers of the ring in a mem tile.")
     n.add("K_TOTAL", n.X_PART_CHUNKS * n.K_CHUNK, "k of the largest x part (the mem tile x buffers).")
     n.add("K_CHUNKS", n.X_PART_CHUNKS, "K chunks of the largest x part.")
-    n.add("K_MIN", 2 * n.K_CHUNK, "The smallest K of a call (the kernel loop does at least 2 chunks).")
+    n.add("K_MIN", n.K_CHUNK, "The smallest K of a call (1 Q4_K chunk = 256).")
     n.add("GLU", 0, "The kernel is built with the 64-wide y slot; GLU is a word of the call.")
     n.add("BF16W", 0, "Q4_K only.")
     n.add("N_OUT", n.N_TILE, "y columns of a panel in the y slot (GLU: h in the second half).")
@@ -101,6 +102,8 @@ def make_numbers(config):
     n.add("RTP_LEN", 2, "int32 in the RTP buffer of a core.")
     n.add("RTP_IDX_SHAPE", 0, "RTP word: M tiles | GLU << 3 | panels << 4.")
     n.add("RTP_IDX_K_CHUNKS", 1, "RTP word: the K chunks of the call.")
+    n.add("RTP_ACT_SHIFT", 29, "RTP_IDX_SHAPE: shift of 2-bit output act (0=none, 1=GELU, 2=SiLU, 3=sigmoid).")
+    add_act_codes(n, "RTP_ACT_SHIFT", sigmoid=True)
     n.add("RTP_BUF_NAME", "dk_rtp", "The RTP buffer of core (c, r) is <RTP_BUF_NAME>_<c>_<r>.")
     n.add("GO_LOCK_NAME", "dk_go", "The lock `go` of core (c, r) is <GO_LOCK_NAME>_<c>_<r>.")
     n.add("MT_XFREE_NAME", "dk_mt_xfree", "The mem tile lock `x free` of column c is <MT_XFREE_NAME>_<c>.")

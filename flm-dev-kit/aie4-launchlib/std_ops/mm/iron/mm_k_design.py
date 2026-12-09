@@ -170,7 +170,7 @@ def make_numbers(program, config):
     n.add("WREADY_NAME", "mmk_wready", "Mem tile lock: W buffer j ready, <name>_<c>_<j>.")
     n.add("YFREE_NAME", "mmk_yfree", "Mem tile lock: y buffer j free, <name>_<c>_<j> (start 4).")
     n.add("YFULL_NAME", "mmk_yfull", "Mem tile lock: y buffer j full, <name>_<c>_<j> (start 0).")
-    add_act_codes(n, "RTP activation", none_note=" (GLU: h = gate up)", silu_note=". Only the GLU image computes it")
+    add_act_codes(n, "RTP activation", none_note=" (GLU: h = gate up)", silu_note=" (plain or GLU)", sigmoid=True)
     return n
 
 

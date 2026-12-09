@@ -323,3 +323,9 @@ Core ELF `.text` 2400 B (limit 16128). No asm. L1 y buffer 2304 B at D 2048.
   replaced the `v4int32` tail loop (`@llvm.aie4.put.ms.v4` is not selectable on AIE4) and missing `TLAST` with
   `if constexpr (nw == 0)` (`v16int32` beats ending with `TLAST = 1`) and `nw > 0` (`int32_t` words ending with
   `put_ms(qy[nw - 1], 1)` so `MT_S2MM_Y` flushes partial 64 B beats at `D % 512 != 0`).
+
+## 2026-12-09: Grouped RMSNorm, scaled residual, and bf16 ssq assembly (verified 2026-12-09, HW run)
+
+- Added optional `GROUPS`, `[io] r = "none|bf16|mx33"`, `[io] scale = "none|bf16_word"` (multiplexed onto `CT_S2MM_R` via `SHIM_MM2S_S=3 -> MT_S2MM_S=5`), and unified `put_ms` stream-out with 2D MemTile `MM2S_OUT_Y/H`.
+- Added `kernel/asm/gen_ra_bf16_asm.py` -> `ra_bf16.s` (`ra_ssq_bf16`, `II=2` cyc / 64 elems).
+- HW results (`L=1024`, 10/10 variants PASS): default bf16 314.5 us (106.7 GB/s), default mxint8 273.3 us (107.9 GB/s), Qwen4 MHC `D=2048 GROUPS=4`: `r=none` 602.9 us (111.3 GB/s) bf16 / 450.9 us (112.8 GB/s) mxint8; `scale` 1006.2 us (108.4 GB/s) bf16 / 847.9 us (109.5 GB/s) mxint8; `scale, r=mx33` 826.8 us (107.4 GB/s).

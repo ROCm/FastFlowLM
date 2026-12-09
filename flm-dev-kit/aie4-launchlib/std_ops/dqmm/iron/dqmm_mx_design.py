@@ -33,6 +33,7 @@ from aie.helpers.dialects.scf import _for as range_
 from aie.ir import AttrBuilder
 
 from launch_routes import launch_routes
+from act_codes import add_act_codes
 from placed import Bd, Chain, Numbers, dma_chains, dma_flow, vector
 from aie4_hw import CORE_LOCK_BASE
 
@@ -104,6 +105,8 @@ def make_numbers(config):
     n.add("RTP_GLU_SHIFT", RTP_GLU_SHIFT, "RTP word: shift of the GLU bit.")
     n.add("RTP_YBF_SHIFT", RTP_YBF_SHIFT, "RTP word: shift of the bf16-y bit (0: MX33 y).")
     n.add("RTP_UNITS_SHIFT", RTP_UNITS_SHIFT, "RTP word: shift of the output units of the call.")
+    n.add("RTP_ACT_SHIFT", 30, "RTP word: shift of 2-bit output act (0=none, 1=GELU, 2=SiLU, 3=sigmoid).")
+    add_act_codes(n, "RTP_ACT_SHIFT", sigmoid=True)
     n.add("PP_IDX_Q", 0, "Index in the ping-pong buffer: the Q4_K slot of the next chunk.")
     n.add("PP_IDX_X", 1, "Index in the ping-pong buffer: the x slot of the next transfer.")
     n.add("PP_LEN", 2, "int32 in the ping-pong buffer of a core.")

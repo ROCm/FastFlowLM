@@ -71,7 +71,8 @@ static inline __attribute__((always_inline)) aie::vector<bfloat16, N> activate(a
   }
   aie::accum<accfloat, N> t;
   t.from_vector(aie::tanh<bfloat16>(u));
-  return aie::mac(aie::accum<accfloat, N>(h), h, t.template to_vector<float>()).template to_vector<bfloat16>();
+  const vf s = (act == ACT_SIGMOID) ? aie::broadcast<float, N>(0.5f) : h;
+  return aie::mac(aie::accum<accfloat, N>(s), s, t.template to_vector<float>()).template to_vector<bfloat16>();
 }
 
 /// slot = [h | r | w] -> [bf16(h' w s) | h'], h' = bf16(h + r), s = 1 / rms(h'):

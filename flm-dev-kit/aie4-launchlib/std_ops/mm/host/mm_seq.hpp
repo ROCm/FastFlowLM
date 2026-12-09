@@ -63,8 +63,8 @@ using npu_utils::dma_dir;
 /// The activation of a call (the RTP word of the cores). silu: only the GLU image computes it (h = silu(gate) up); plan() refuses it without `glu`.
 /// With `glu`: none is h = gate up.
 /// The codes come from the params header (iron/mm_design.py takes them from common/act_codes.py, as mvm does).
-enum class Act : int { none = mm_img::ACT_NONE, gelu = mm_img::ACT_GELU, silu = mm_img::ACT_SILU };
-#define MM_SAME_ACT(P) static_assert(P::ACT_NONE == mm_img::ACT_NONE && P::ACT_GELU == mm_img::ACT_GELU && P::ACT_SILU == mm_img::ACT_SILU)
+enum class Act : int { none = mm_img::ACT_NONE, gelu = mm_img::ACT_GELU, silu = mm_img::ACT_SILU, sigmoid = mm_img::ACT_SIGMOID };
+#define MM_SAME_ACT(P) static_assert(P::ACT_NONE == mm_img::ACT_NONE && P::ACT_GELU == mm_img::ACT_GELU && P::ACT_SILU == mm_img::ACT_SILU && P::ACT_SIGMOID == mm_img::ACT_SIGMOID)
 MM_SAME_ACT(mm_t8); MM_SAME_ACT(mm_h6); MM_SAME_ACT(mm_glu); MM_SAME_ACT(mm_w); MM_SAME_ACT(mm_glu_w);
 #undef MM_SAME_ACT
 // every resident image holds the same largest K, so k_streamed() is the same for the plain and the GLU op
@@ -526,7 +526,7 @@ MMK_SAME(XREADY_ID0); MMK_SAME(SHIM_BD_X); MMK_SAME(SHIM_BD_HEAD); MMK_SAME(SHIM
 MMK_SAME(SHIM_MM2S_X); MMK_SAME(SHIM_MM2S_WA); MMK_SAME(SHIM_MM2S_WB); MMK_SAME(SHIM_S2MM_OUT); MMK_SAME(RTP_ACT_BITS);
 MMK_SAME(RTP_TILES_BITS); MMK_SAME(MIN_STEPS);
 #undef MMK_SAME
-static_assert(P0::ACT_GELU == (int)Act::gelu && P0::ACT_SILU == (int)Act::silu);
+static_assert(P0::ACT_GELU == (int)Act::gelu && P0::ACT_SILU == (int)Act::silu && P0::ACT_SIGMOID == (int)Act::sigmoid);
 
 inline constexpr int ROWS = P0::ROWS, COLS = P0::COLS, GROUP = P0::GROUP, SEG_ROWS = P0::SEG_ROWS, MEM_ROW = 1;
 inline constexpr int MT_MM2S_X[4] = {P0::MT_MM2S_X[0], P0::MT_MM2S_X[1], P0::MT_MM2S_X[2], P0::MT_MM2S_X[3]};
@@ -622,7 +622,7 @@ struct Plan {
 inline Plan plan(int k, int L, int N, Act act, bool bias, bool glu) {
   Plan p;
   p.img = &kImages[glu ? 1 : 0];
-  if (act == Act::silu && !glu) throw std::invalid_argument("mm_k: silu needs glu");
+  if (act == Act::sigmoid && glu) throw std::invalid_argument("mm_k: GLU does not support sigmoid");
   if (L < 1 || N < 1) throw std::invalid_argument("mm_k: L, N >= 1");
   p.pt = parts(k, bias);
   p.k = k, p.L = L, p.act = act, p.bias = bias;
@@ -1025,7 +1025,7 @@ inline double cost_us(const Image &q, const Split &s, int g, int L, int panels, 
     const Layout lay_est = layout(k_pad, false);
     const Arena ar_est = arena(q, s, lay_est, g, y_bufs, 1);
     const bool w_ovlp = (ar_est.w_mode == 1 || ar_est.w_mode == 2 || ar_est.w_mode == 6);
-    const double tile_ns = 1.70 * k_pad + (act == Act::gelu ? 1950.0 : q.glu ? 1450.0 : 0.0);
+    const double tile_ns = 1.70 * k_pad + (!q.glu && act != Act::none ? (act == Act::gelu ? 1950.0 : 1550.0) : q.glu ? 1450.0 : 0.0);
     auto wave_cost = [&](double r_col, int yb_w, int g_w, bool ovlp) {
       const double x_us = 48.0 + (3.0 * r_col * k_pad * 2.0) / 115e3;
       const double comp_us = 1e-3 * (r_col / 256.0) * eff_panels * tile_ns;
@@ -1067,7 +1067,7 @@ inline double cost_us(const Image &q, const Split &s, int g, int L, int panels, 
   const long w_reads = pool <= 1 ? eff_segs : waves + (rem_full > 0) + (tail_rows > 0);
   const long saved_reads = eff_segs - w_reads;
   const int phases = pool <= 1 ? 1 : (waves > 0) + (rem_full > 0) + (tail_rows > 0);
-  const double alpha = act == Act::gelu ? 0.36 : q.glu ? 0.42 : (s.passes > 1 ? 0.28 : s.parts > 1 ? 0.18 : 0.54);
+  const double alpha = (!q.glu && act != Act::none) ? 0.36 : q.glu ? 0.42 : (s.passes > 1 ? 0.28 : s.parts > 1 ? 0.18 : 0.54);
   const double save_ns = (double)saved_reads * alpha * seg_w;
   const double y_w = (double)pool * (double)seg_rows * (double)g * (double)(q.n_out / 2);
   const double yb1_pen = y_bufs == 1 ? 1100.0 * (double)w_reads * std::max(0.0, (y_w - 65536.0) / 32768.0) : 0.0;
@@ -1079,7 +1079,7 @@ inline double cost_us(const Image &q, const Split &s, int g, int L, int panels, 
 inline Plan plan(int k, int L, int N, Act act = Act::none, bool bias = false, int force = -1, int force_group = 0, int force_wbufs = 0, bool glu = false,
                  int force_split = -1, int force_ybufs = 0, int want_xbufs = 1) {
   if (L <= 0 || N <= 0) throw std::invalid_argument(std::format("mm: L {} and N {} must be positive", L, N));
-  if (act == Act::silu && !glu) throw std::invalid_argument("mm: act silu only in the GLU op (h = silu(gate) up): use glu");
+  if (act == Act::sigmoid && glu) throw std::invalid_argument("mm: GLU does not support sigmoid");
   if (force_wbufs && (force_wbufs < W_BUFS_MIN || force_wbufs > W_BUFS_MAX)) throw std::invalid_argument(std::format("mm: {} W buffers", force_wbufs));
   if (force_ybufs && (force_ybufs < 1 || force_ybufs > Y_BUFS_MAX)) throw std::invalid_argument(std::format("mm: {} y buffers", force_ybufs));
   Plan p;

@@ -14,6 +14,7 @@
 #include "npu_utils/npu_utils.hpp"
 #include "mxint8_ref.hpp"
 #include "rms_add_mxint8_seq.hpp"
+#include "rms_add_grouped_test.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -102,6 +103,14 @@ struct Error {
 };
 
 int main(int argc, char **argv) {
+  if constexpr (rms_add_mxint8::GROUPS > 1 || rms_add_mxint8::HAS_R == 0 || rms_add_mxint8::HAS_SCALE != 0) {
+    return rms_add_grouped_test::run<true, rms_add_mxint8::D, rms_add_mxint8::GROUPS, rms_add_mxint8::HAS_R,
+                                     rms_add_mxint8::HAS_SCALE, rms_add_mxint8::WRITE_H,
+                                     rms_add_mxint8::FMT_R == rms_add_mxint8::FMT_MX33 ? 1 : 0,
+                                     rms_add_mxint8::R_ROW_BYTES, rms_add_mxint8::Y_ROW_BYTES,
+                                     rms_add_mxint8::metadata>(
+        argc, argv, rms_add_mxint8::EPS, "rms_add_mxint8");
+  }
   std::string package, Ls = "1,2,3,5,6,7,8,12,13,16,32,36,37,64,100,256,2048,4095,4096,4097,8192,16384,65536", save, cmp;
   int calls = 100, iters = 5;
   bool rerun = true;

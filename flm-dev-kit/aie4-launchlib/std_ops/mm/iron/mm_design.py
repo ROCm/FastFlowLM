@@ -314,7 +314,8 @@ def make_numbers(program, config):
         n,
         "RTP activation",
         none_note=" (y = x W^T + b; the GLU image: h = gate up)",
-        silu_note=". Only the GLU image computes it (h = silu(gate) up); the plain images do not (the host refuses it)",
+        silu_note=" (plain: y = silu(x W^T + b); GLU: h = silu(gate) up)",
+        sigmoid=True,
     )
     return n
 

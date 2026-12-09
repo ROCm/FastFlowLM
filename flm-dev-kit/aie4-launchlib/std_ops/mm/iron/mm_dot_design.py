@@ -1,5 +1,5 @@
 #
-# vec_dot_proj/iron/vec_dot_proj_design.py -- y = act(x W) for a small N, over L rows on the 12 cores of npu3.
+# vec_dot_proj/iron/vec_dot_proj_design.py -- y = act(x W) for small N, over L rows on the 12 cores of npu3.
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
@@ -8,6 +8,11 @@
 
   python3 vec_dot_proj_design.py [--config PATH]                 print the design (MLIR)
   python3 vec_dot_proj_design.py [--config PATH] --header PATH   write vec_dot_proj_params.hpp
+
+Supports N_SPLIT in {1, 2, 4} cores per row with K_TILE chunking:
+  N_SPLIT = 1 (ROWS_PER_COL = 4): 4 independent rows/col, all N rows of W in each core.
+  N_SPLIT = 2 (ROWS_PER_COL = 2): 2 pairs/col ({0,1}, {2,3}), x broadcast per pair, W split 2 ways and broadcast.
+  N_SPLIT = 4 (ROWS_PER_COL = 1): 1 quad/col ({0..3}), x broadcast to all 4 cores, W split 4 ways.
 """
 
 import argparse
@@ -36,6 +41,7 @@ CONFIG = {
 }
 
 L1_BYTES = 56 * 1024
+W_MAX_BYTES = 32 * 1024
 MT_BYTES = 448 * 1024
 FIRST_ROW = 2
 SLOTS = 2
@@ -47,54 +53,98 @@ MT_S2MM_OUT = (2, 3, 6, 7)
 MT_MM2S_X, MT_MM2S_W, MT_MM2S_OUT = 0, 4, 8
 
 
+def choose_split(K, N, step, row_bytes_fn, overhead):
+    """Pick smallest N_SPLIT in (1, 2, 4) and largest K_TILE dividing K that fit L1 and MemTile."""
+    for ns in (1, 2, 4):
+        if N < ns or N % ns != 0:
+            continue
+        nl = N // ns
+        w_bytes = 2 * nl * K
+        if w_bytes > W_MAX_BYTES:
+            continue
+        x_bank_cap = 32 * 1024 if w_bytes <= 16 * 1024 else 16 * 1024
+        for parts in (1, 2, 4, 8, 16, 32):
+            if K % parts != 0:
+                continue
+            kt = K // parts
+            if kt < step or kt % step != 0:
+                continue
+            xb = row_bytes_fn(kt)
+            if SLOTS * xb > x_bank_cap:
+                continue
+            if SLOTS * xb + w_bytes + overhead > L1_BYTES:
+                continue
+            rows_per_col = 4 // ns
+            w_mt = (4 * w_bytes) if ns == 1 else (2 * N * K)
+            mt = SLOTS * (rows_per_col * xb + 4 * 4 * nl) + w_mt
+            if mt <= MT_BYTES:
+                return ns, nl, kt, parts
+    return None
+
+
 def make_numbers(config):
     n = Numbers("vec_dot_proj", "vec_dot_proj/iron/vec_dot_proj_design.py")
     n.load_config(config, CONFIG)
     if n.K % 64 or n.K < 64:
         sys.exit(f"vec_dot_proj: K {n.K} is not supported: K must be a multiple of 64 (the kernel does 64 a step)")
+    if n.N < 1:
+        sys.exit(f"vec_dot_proj: N {n.N} must be >= 1")
+    plan = choose_split(n.K, n.N, 64, lambda kt: 2 * kt, 64)
+    if plan is None:
+        sys.exit(f"vec_dot_proj: N {n.N} at K {n.K} does not fit core L1 ({L1_BYTES} B) even with N_SPLIT=4")
+    ns, nl, kt, parts = plan
     n.add("X_ROW_BYTES", 2 * n.K, "Bytes of x in a row (bf16).")
+    n.add("N_SPLIT", ns, "Cores sharing one row (1, 2, or 4); each holds N / N_SPLIT rows of W.")
+    n.add("N_LOCAL", nl, "Outputs (rows of W) computed by one core.")
+    n.add("K_TILE", kt, "bf16 of x in one core DMA chunk.")
+    n.add("K_PARTS", parts, "x chunks per row (K / K_TILE).")
     n.add("COLS", 3, "Columns of the design.")
     n.add("CORES", 4, "Cores in a column.")
-    n.add("HALVES", 2, "Half-columns per column (one per shim AXI interface).")
-    n.add("HALF_CORES", 2, "Cores per half-column.")
-    l1 = SLOTS * n.X_ROW_BYTES + 2 * n.N * n.K + 64
-    mt = SLOTS * n.CORES * (n.X_ROW_BYTES + 4 * n.N) + n.CORES * 2 * n.N * n.K
-    if n.N < 1 or l1 > L1_BYTES or mt > MT_BYTES:
-        sys.exit(f"vec_dot_proj: N {n.N} at K {n.K} is not supported: W must fit the L1 of a core "
-                 f"({l1} of {L1_BYTES} B) and the mem tile ({mt} of {MT_BYTES} B). A larger N needs passes (open item)")
+    n.add("ROWS_PER_COL", 4 // ns, "Rows processed in parallel by one column (CORES / N_SPLIT).")
+    n.add("HALVES", 2 if ns <= 2 else 1, "Shim AXI x channels per column (2 for N_SPLIT 1/2, 1 for N_SPLIT 4).")
+    n.add("HALF_CORES", 2 if ns == 1 else 1, "Row slots per shim AXI x channel.")
     add_act_codes(n, "RTP field act", sigmoid=True)
-    n.add("PP_IDX_X", 0, "Index in the ping-pong buffer: the slot of the next x.")
+    n.add("PP_IDX_X", 0, "Index in the ping-pong buffer: the slot of the next x chunk.")
     n.add("PP_LEN", 1, "int32 in the ping-pong buffer of a core.")
     n.add("RTP_IDX_ROW_COUNT", 0, "Index in the RTP buffer: the rows of the core in this launch (pad rows too).")
     n.add("RTP_IDX_ACT", 1, "Index in the RTP buffer: the activation code.")
     n.add("RTP_LEN", 2, "int32 in the RTP buffer of a core.")
     n.add("RTP_BUF_NAME", "vd_rtp", "The RTP buffer of core (c, k) is <RTP_BUF_NAME>_<c>_<k>.")
-    n.add("SHIM_MM2S_X0", 0, "Shim MM2S channel of cores 0,1 x rows (AXI 0).")
+    n.add("SHIM_MM2S_X0", 0, "Shim MM2S channel of first x half (AXI 0).")
     n.add("SHIM_MM2S_W", 1, "Shim MM2S channel of W.")
-    n.add("SHIM_MM2S_X1", 2, "Shim MM2S channel of cores 2,3 x rows (AXI 1).")
+    n.add("SHIM_MM2S_X1", 2, "Shim MM2S channel of second x half (AXI 1).")
     n.add("SHIM_S2MM_OUT", 0, "Shim S2MM channel of the y rows.")
-    n.add("SHIM_BD_X0_PAD", 0, "Shim BD of cores 0,1 pad rows (bank 0).")
-    n.add("SHIM_BD_X0_Q", 1, "Shim BD of cores 0,1 full-wrap x chunks (bank 0).")
-    n.add("SHIM_BD_X0", 2, "Shim BD of cores 0,1 x rows (bank 0).")
-    n.add("SHIM_BD_W", 3, "Shim BD of W, CORES times (bank 0).")
+    n.add("SHIM_BD_X0_PAD", 0, "Shim BD of x0 pad rows (bank 0).")
+    n.add("SHIM_BD_X0_Q", 1, "Shim BD of x0 full-wrap chunks (bank 0).")
+    n.add("SHIM_BD_X0", 2, "Shim BD of x0 rows (bank 0).")
+    n.add("SHIM_BD_W", 3, "Shim BD of W (bank 0).")
     n.add("SHIM_BD_OUT_PAD", 4, "Shim BD of pad y rows (bank 0).")
     n.add("SHIM_BD_OUT", 5, "Shim BD of y rows (bank 0).")
-    n.add("SHIM_BD_X1_PAD", 16, "Shim BD of cores 2,3 pad rows (bank 1).")
-    n.add("SHIM_BD_X1_Q", 17, "Shim BD of cores 2,3 full-wrap x chunks (bank 1).")
-    n.add("SHIM_BD_X1", 18, "Shim BD of cores 2,3 x rows (bank 1).")
+    n.add("SHIM_BD_X1_PAD", 16, "Shim BD of x1 pad rows (bank 1).")
+    n.add("SHIM_BD_X1_Q", 17, "Shim BD of x1 full-wrap chunks (bank 1).")
+    n.add("SHIM_BD_X1", 18, "Shim BD of x1 rows (bank 1).")
     return n
 
 
 def design(n):
-    x_ty = vector(n.K, bfloat16)
-    w_ty = vector(n.N * n.K, bfloat16)
+    x_ty = vector(n.K_TILE, bfloat16)
+    w_ty = vector(n.N_LOCAL * n.K, bfloat16)
     pp_ty = vector(n.PP_LEN, np.int32)
     rtp_ty = vector(n.RTP_LEN, np.int32)
+    w_bytes = 2 * n.N_LOCAL * n.K
+    x_tile_bytes = 2 * n.K_TILE
+    large_w = w_bytes > 16 * 1024
 
     def core_tile(ct, c, k, row_fn, zero_int32):
         tag = f"{c}_{k}"
-        x = [buffer(ct, x_ty, name=f"vd_x{i}_{tag}", mem_bank=1 + i) for i in range(2)]
-        w = buffer(ct, w_ty, name=f"vd_w_{tag}", mem_bank=3)
+        if large_w:
+            # Explicit addresses: bank 1 holds both x ping-pong slots; banks 2+3 hold w (<= 32 KiB).
+            x_align = (x_tile_bytes + 127) & ~127
+            x = [buffer(ct, x_ty, name=f"vd_x{i}_{tag}", address=0x4000 + i * x_align) for i in range(2)]
+            w = buffer(ct, w_ty, name=f"vd_w_{tag}", address=0x8000)
+        else:
+            x = [buffer(ct, x_ty, name=f"vd_x{i}_{tag}", mem_bank=1 + i) for i in range(2)]
+            w = buffer(ct, w_ty, name=f"vd_w_{tag}", mem_bank=3)
         pp = buffer(ct, pp_ty, name=f"vd_pp_{tag}", mem_bank=0)
         rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, k), mem_bank=0)
         x_prod, x_cons = lock(ct, lock_id=0, init=2), lock(ct, lock_id=1, init=0)
@@ -117,39 +167,71 @@ def design(n):
 
     def mem_tile(mt, c):
         cores = range(n.CORES)
-        x = [[buffer(mt, vector(n.HALF_CORES * n.K, bfloat16), name=f"vd_mt_x{h}_{i}_{c}",
-                     address=(2 * h + i) * 131072 + (2 * h + i) * 192)
-              for i in range(SLOTS)] for h in range(n.HALVES)]
-        x_free, x_full = [lock(mt, init=SLOTS) for _ in cores], [lock(mt, init=0) for _ in cores]
-        w = buffer(mt, vector(n.CORES * n.N * n.K, bfloat16), name=f"vd_mt_w_{c}", address=4 * 131072 + 4 * 192)
-        w_free, w_full = [lock(mt, init=1) for _ in cores], [lock(mt, init=0) for _ in cores]
-        out = [buffer(mt, vector(n.CORES * n.N, np.int32), name=f"vd_mt_out{i}_{c}",
+        out = [buffer(mt, vector(n.CORES * n.N_LOCAL, np.int32), name=f"vd_mt_out{i}_{c}",
                       address=(6 + i) * 131072 + (5 + i) * 192) for i in range(SLOTS)]
         out_free, out_full = [lock(mt, init=SLOTS) for _ in cores], [lock(mt, init=0) for _ in cores]
 
-        def x_part(b, k, acq, rel):
-            return Bd(b, acq[k], rel[k], offset=(k % n.HALF_CORES) * n.K, length=n.K)
-
-        def w_part(k, acq, rel):
-            return Bd(w, acq[k], rel[k], offset=k * n.N * n.K, length=n.N * n.K)
-
         def out_part(b, k, acq, rel):
-            return Bd(b, acq[k], rel[k], offset=k * n.N, length=n.N)
+            return Bd(b, acq[k], rel[k], offset=k * n.N_LOCAL, length=n.N_LOCAL)
 
         chains = [
-            Chain(DMAChannelDir.S2MM, MT_S2MM_W, [w_part(k, w_free, w_full) for k in cores]),
             Chain(DMAChannelDir.MM2S, MT_MM2S_OUT, [out_part(b, k, out_full, out_free) for b in out for k in cores]),
         ]
-        for h in range(n.HALVES):
-            hc = range(h * n.HALF_CORES, (h + 1) * n.HALF_CORES)
-            chains.append(Chain(DMAChannelDir.S2MM, MT_S2MM_X[h], [x_part(b, k, x_free, x_full) for b in x[h] for k in hc]))
         for k in cores:
-            h = k // n.HALF_CORES
-            chains += [
-                Chain(DMAChannelDir.MM2S, MT_MM2S_X + k, [x_part(b, k, x_full, x_free) for b in x[h]]),
-                Chain(DMAChannelDir.MM2S, MT_MM2S_W + k, [w_part(k, w_full, w_free)]),
-                Chain(DMAChannelDir.S2MM, MT_S2MM_OUT[k], [out_part(b, k, out_free, out_full) for b in out]),
-            ]
+            chains.append(Chain(DMAChannelDir.S2MM, MT_S2MM_OUT[k], [out_part(b, k, out_free, out_full) for b in out]))
+
+        if n.N_SPLIT == 1:
+            x = [[buffer(mt, vector(n.HALF_CORES * n.K_TILE, bfloat16), name=f"vd_mt_x{h}_{i}_{c}",
+                         address=(2 * h + i) * 131072 + (2 * h + i) * 192)
+                  for i in range(SLOTS)] for h in range(n.HALVES)]
+            x_free, x_full = [lock(mt, init=SLOTS) for _ in cores], [lock(mt, init=0) for _ in cores]
+            w = buffer(mt, vector(n.CORES * n.N_LOCAL * n.K, bfloat16), name=f"vd_mt_w_{c}",
+                       address=4 * 131072 + 4 * 192)
+            w_free, w_full = [lock(mt, init=1) for _ in cores], [lock(mt, init=0) for _ in cores]
+
+            def x_part(b, k, acq, rel):
+                return Bd(b, acq[k], rel[k], offset=(k % n.HALF_CORES) * n.K_TILE, length=n.K_TILE)
+
+            def w_part(k, acq, rel):
+                return Bd(w, acq[k], rel[k], offset=k * n.N_LOCAL * n.K, length=n.N_LOCAL * n.K)
+
+            chains.append(Chain(DMAChannelDir.S2MM, MT_S2MM_W, [w_part(k, w_free, w_full) for k in cores]))
+            for h in range(n.HALVES):
+                hc = range(h * n.HALF_CORES, (h + 1) * n.HALF_CORES)
+                if n.K_PARTS == 1:
+                    s2mm_bds = [x_part(b, k, x_free, x_full) for b in x[h] for k in hc]
+                else:
+                    s2mm_bds = [x_part(x[h][p % SLOTS], k, x_free, x_full) for k in hc for p in range(n.K_PARTS)]
+                chains.append(Chain(DMAChannelDir.S2MM, MT_S2MM_X[h], s2mm_bds))
+            for k in cores:
+                h = k // n.HALF_CORES
+                chains += [
+                    Chain(DMAChannelDir.MM2S, MT_MM2S_X + k, [x_part(b, k, x_full, x_free) for b in x[h]]),
+                    Chain(DMAChannelDir.MM2S, MT_MM2S_W + k, [w_part(k, w_full, w_free)]),
+                ]
+        else:
+            # N_SPLIT == 2 (2 pairs/col) or N_SPLIT == 4 (1 quad/col):
+            # W is loaded ONCE per column ([N_SPLIT][N_LOCAL * K]) and each slice broadcasts to its CORES/N_SPLIT cores.
+            # Each row group p in 0..ROWS_PER_COL-1 gets its own ping-pong K_TILE buffer broadcast to N_SPLIT cores.
+            rp = range(n.ROWS_PER_COL)
+            x = [[buffer(mt, vector(n.K_TILE, bfloat16), name=f"vd_mt_x{p}_{i}_{c}",
+                         address=(2 * p + i) * 131072 + (2 * p + i) * 192)
+                  for i in range(SLOTS)] for p in rp]
+            x_free, x_full = [lock(mt, init=SLOTS) for _ in rp], [lock(mt, init=0) for _ in rp]
+            w = buffer(mt, vector(n.N * n.K, bfloat16), name=f"vd_mt_w_{c}", address=4 * 131072 + 4 * 192)
+            w_free, w_full = [lock(mt, init=1) for _ in range(n.N_SPLIT)], [lock(mt, init=0) for _ in range(n.N_SPLIT)]
+
+            def w_slice(s, acq, rel):
+                return Bd(w, acq[s], rel[s], offset=s * n.N_LOCAL * n.K, length=n.N_LOCAL * n.K)
+
+            chains.append(Chain(DMAChannelDir.S2MM, MT_S2MM_W, [w_slice(s, w_free, w_full) for s in range(n.N_SPLIT)]))
+            for s in range(n.N_SPLIT):
+                chains.append(Chain(DMAChannelDir.MM2S, MT_MM2S_W + s, [w_slice(s, w_full, w_free)]))
+            for p in rp:
+                chains += [
+                    Chain(DMAChannelDir.S2MM, MT_S2MM_X[p], [Bd(b, x_free[p], x_full[p]) for b in x[p]]),
+                    Chain(DMAChannelDir.MM2S, MT_MM2S_X + p, [Bd(b, x_full[p], x_free[p]) for b in x[p]]),
+                ]
 
         @memtile_dma(mt)
         def _(block):
@@ -178,11 +260,18 @@ def design(n):
                 core_tile(cores[c][k], c, k, row_fn, zero_int32)
             mem_tile(mems[c], c)
             dma_flow(shims[c], n.SHIM_MM2S_X0, mems[c], MT_S2MM_X[0])
-            dma_flow(shims[c], n.SHIM_MM2S_X1, mems[c], MT_S2MM_X[1])
+            if n.HALVES == 2:
+                dma_flow(shims[c], n.SHIM_MM2S_X1, mems[c], MT_S2MM_X[1])
             dma_flow(shims[c], n.SHIM_MM2S_W, mems[c], MT_S2MM_W)
             for k in range(n.CORES):
-                dma_flow(mems[c], MT_MM2S_X + k, cores[c][k], CT_S2MM_X)
-                dma_flow(mems[c], MT_MM2S_W + k, cores[c][k], CT_S2MM_W)
+                if n.N_SPLIT == 1:
+                    dma_flow(mems[c], MT_MM2S_X + k, cores[c][k], CT_S2MM_X)
+                    dma_flow(mems[c], MT_MM2S_W + k, cores[c][k], CT_S2MM_W)
+                else:
+                    p = k // n.N_SPLIT
+                    s = k % n.N_SPLIT
+                    dma_flow(mems[c], MT_MM2S_X + p, cores[c][k], CT_S2MM_X)
+                    dma_flow(mems[c], MT_MM2S_W + s, cores[c][k], CT_S2MM_W)
                 flow(cores[c][k], WireBundle.Core, 0, mems[c], WireBundle.DMA, MT_S2MM_OUT[k])
             dma_flow(mems[c], MT_MM2S_OUT, shims[c], n.SHIM_S2MM_OUT)
 

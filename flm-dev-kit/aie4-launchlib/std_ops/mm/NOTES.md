@@ -244,3 +244,9 @@ Results (`test_mm --xbufs both`, bit-exact vs 1 block, 276/276 PASS): K 1152 is 
 At L <= 2304 it is about equal or slower. K 4304 (fc2) does not hold two x blocks except in `mm_h6`, which is slower: stays 1.
 MiniCPM-V vision uses it for K 1152 from 3456 rows (`kDoubleXRows`): vision q8 median of 3, p13 710 -> 649 ms, p38 1936 -> 1856 ms,
 logits bit-identical. Only the layers before the merge gain (after it rows are L / 4).
+
+## 2026-12-09: Standalone Act::silu and Act::sigmoid with hand-scheduled mm_xr_silu.s (verified 2026-12-09, HW run)
+
+- Added `Act::sigmoid = 3` and enabled standalone `Act::silu` and `Act::sigmoid` across all plain `mm` images (`mm_t8`, `mm_h6`, `mm`, `mm_w`, `mm_k`).
+- Added `kernel/asm/gen_mm_xr_silu_asm.py` -> `mm_xr_silu.s` (500 B, `II=68` / 3 vecs, 32B-aligned ZOL `le`; PM 14528 B, 1600 B free).
+- HW results: zero regressions (`test_mm_k` 12/12, `test_mm` PASS); `test_mm_act` 13/13 PASS (`K=8192 N=256 silu` 120.2 us L=64 / 275.1 us L=512; `K=256 N=8192 sigmoid` 193.9 us L=64 / 228.2 us L=256 / 406.5 us L=512, 2.7-2.8x faster than Peano C).

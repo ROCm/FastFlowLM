@@ -28,12 +28,14 @@ typedef bfloat16 bf16;
 extern "C" void mm_xr_tiles(bf16 *y_now, bf16 *y_next, int steps, int tiles, int lock_prod, int lock_cons);
 extern "C" void mm_xr_tile_f32(float *sums, int steps);
 extern "C" void mm_xr_gelu(const float *sums, bf16 *y, const float *consts, float *scratch, int batches);
+extern "C" void mm_xr_silu(const float *sums, bf16 *y, int batches, int is_sig);
 
 // Peano moves a bare event0() past a call. A call to a noinline function keeps the order.
 __attribute__((noinline)) static void trace_sync0() { event0(); }
 __attribute__((noinline)) static void trace_sync1() { event1(); }
 
-inline constexpr int RTP_ACT_BITS = mm_img::RTP_ACT_BITS, RTP_TILES_BITS = mm_img::RTP_TILES_BITS, ACT_GELU = mm_img::ACT_GELU; // iron/mm_design.py
+inline constexpr int RTP_ACT_BITS = mm_img::RTP_ACT_BITS, RTP_TILES_BITS = mm_img::RTP_TILES_BITS, ACT_NONE = mm_img::ACT_NONE,
+                     ACT_GELU = mm_img::ACT_GELU, ACT_SILU = mm_img::ACT_SILU, ACT_SIGMOID = mm_img::ACT_SIGMOID; // iron/mm_design.py
 inline constexpr float GELU_CLAMP = 4.0f;
 inline constexpr int GELU_DEGREE = 7;
 inline constexpr float GELU_Q[GELU_DEGREE + 1] = {3.988631964e-01f,  -6.645286828e-02f, 9.848847985e-03f,
@@ -104,18 +106,22 @@ __attribute__((noinline)) static void epilogue_gelu(const float *restrict sums, 
 }
 #endif
 
-/// act 1: `tiles` tiles of `steps` MMAC steps; `yp` tracks the active L1 y slot across odd-tile groups and reruns.
-static void group_gelu(bf16 *y0, bf16 *y1, float *sums, int steps, int tiles, int lock_prod, int lock_cons, int &yp) {
+/// act != 0: `tiles` tiles of `steps` MMAC steps; `yp` tracks the active L1 y slot across odd-tile groups and reruns.
+static void group_act(bf16 *y0, bf16 *y1, float *sums, int steps, int tiles, int lock_prod, int lock_cons, int &yp, int act) {
   bf16 *const y[2] = {y0, y1};
   for (int t = 0; t < tiles; t++) {
     mm_xr_tile_f32(sums, steps);
     bf16 *ys = y[(yp + t) & 1];
     acquire_greater_equal(ys, lock_prod, 1);
+    if (act == ACT_GELU) {
 #if MM_XR_GELU_C
-    epilogue_gelu(sums, ys);
+      epilogue_gelu(sums, ys);
 #else
-    mm_xr_gelu(sums, ys, gelu_consts + GELU_CONSTS / 2 * LANES, gelu_scratch, GELU_BATCHES); // the 6th constant: the offsets are +-
+      mm_xr_gelu(sums, ys, gelu_consts + GELU_CONSTS / 2 * LANES, gelu_scratch, GELU_BATCHES); // the 6th constant: the offsets are +-
 #endif
+    } else {
+      mm_xr_silu(sums, ys, GELU_BATCHES, act == ACT_SIGMOID ? 1 : 0);
+    }
     release(ys, lock_cons, 1);
   }
   yp ^= (tiles & 1);
@@ -131,8 +137,8 @@ extern "C" void mm_call(int *rtp, bf16 *y0, bf16 *y1, float *sums, int lock_prod
             groups = word >> (RTP_ACT_BITS + RTP_TILES_BITS);
   for (int g = 0; g < groups; g++) {
     trace_sync0();
-    if (act == ACT_GELU) {
-      group_gelu(y0, y1, sums, steps, tiles, lock_prod, lock_cons, yp);
+    if (act != ACT_NONE) {
+      group_act(y0, y1, sums, steps, tiles, lock_prod, lock_cons, yp, act);
     } else {
       mm_xr_tiles(yp ? y1 : y0, yp ? y0 : y1, steps, tiles, lock_prod, lock_cons);
       yp ^= (tiles & 1);

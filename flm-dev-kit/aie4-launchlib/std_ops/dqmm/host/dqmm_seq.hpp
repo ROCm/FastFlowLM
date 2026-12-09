@@ -192,7 +192,7 @@ inline void dyn_k_collect(npu_utils::npu_sequence &seq, int c, const Shape &s, u
 /// The transfers and waits of `work`. `one_panel`: every core of every
 /// round takes the weights' first panel (bf16w's alpha | beta).
 inline void send_items(npu_utils::npu_sequence &seq, const Shape &s, const std::vector<Item> &work, int N, Bind x, Bind y,
-                       bool one_panel, int R_int) {
+                       bool one_panel, int R_int, int act = ACT_NONE) {
   const uint32_t cw = s.chunk_words(), kc = s.k_chunks(), R = (uint32_t)R_int;
   const uint32_t lb_rows = s.l_block(), x_block = lb_rows * s.k / 2, y_row = (uint32_t)(N / N_TILE * s.n_out() / 2);
   const uint32_t round_w = ROWS * kc * cw, half_out = (uint32_t)s.n_out() / 2;
@@ -208,7 +208,7 @@ inline void send_items(npu_utils::npu_sequence &seq, const Shape &s, const std::
       if (panels[c]) dyn_k_collect(seq, c, s, R, set, bds, starts);
       for (int r = 0; r < ROWS; ++r)
         bds.push_back({seq.buffer_addr(std::format("{}_{}_{}", dqmm::RTP_BUF_NAME, c, r), 0),
-                       kc | (uint32_t)s.m_tiles << 5 | (uint32_t)s.glu << 8 | panels[c] << 9});
+                       kc | (uint32_t)s.m_tiles << 5 | (uint32_t)s.glu << 8 | panels[c] << 9 | ((uint32_t)(s.glu ? 0 : act) << RTP_ACT_SHIFT)});
     }
     seq.npu_write32_chain(set);
     seq.npu_write32_chain(bds);
@@ -265,7 +265,9 @@ inline void send_items(npu_utils::npu_sequence &seq, const Shape &s, const std::
 }
 
 /// y = x W^T: the projections (qkv, z, out, router, the shared expert).
-inline void sequence(npu_utils::npu_sequence &seq, const Shape &s, int L, int N, Bind x, Bind w, Bind y) {
+inline void sequence(npu_utils::npu_sequence &seq, const Shape &s, int L, int N, Bind x, Bind w, Bind y, int act = ACT_NONE) {
+  if (act < 0 || act > ACT_SIGMOID) throw std::invalid_argument(std::format("dqmm: act {} out of range", act));
+  if (s.glu && act != ACT_NONE && act != ACT_SILU) throw std::invalid_argument("dqmm: GLU supports act none/silu only");
   check(s, L, N);
   if (s.m_tiles == 1)
     throw std::invalid_argument("dqmm::sequence: 64 or 128-row L blocks only");
@@ -273,34 +275,34 @@ inline void sequence(npu_utils::npu_sequence &seq, const Shape &s, int L, int N,
     throw std::invalid_argument("dqmm::sequence: bf16w is shared_panel");
   const int rows = padded_rows(L), blocks = (rows + s.l_block() - 1) / s.l_block();
   const int R = pick_replays(s, blocks, N / kRoundCols);
-  send_items(seq, s, items(s, rows, N, w, false, R), N, x, y, false, R);
+  send_items(seq, s, items(s, rows, N, w, false, R), N, x, y, false, R, act);
 }
 
 /// The MoE's grouped work: job j is rows [l j, l j + l) of x and y (l = s.l_block(), 64 or 32) against
 /// its own weights, buffer w.arg + j of the call from byte w.byte_offset (an
 /// expert: gate|up at 0, down at EXPERT_DOWN_AT). The engine passes each job's
 /// expert as that buffer (npu_dynamic_list::add).
-inline void jobs(npu_utils::npu_sequence &seq, const Shape &s, int n_jobs, int N, Bind x, Bind w, Bind y) {
+inline void jobs(npu_utils::npu_sequence &seq, const Shape &s, int n_jobs, int N, Bind x, Bind w, Bind y, int act = ACT_NONE) {
   check(s, s.l_block(), N);
   if (n_jobs <= 0) throw std::invalid_argument(std::format("dqmm::jobs: n_jobs {}: at least one job", n_jobs));
   if (s.l_block() > 128)
     throw std::invalid_argument("dqmm::jobs: jobs of 128, 64 or 32 rows");
   const int R = pick_replays(s, n_jobs, N / kRoundCols);
-  send_items(seq, s, items(s, n_jobs * s.l_block(), N, w, true, R), N, x, y, false, R);
+  send_items(seq, s, items(s, n_jobs * s.l_block(), N, w, true, R), N, x, y, false, R, act);
 }
 
 /// sequence as an app's op (program dqmm/app_name(s)).
 struct metadata : npu_utils::npu_metadata {
-  metadata(const Shape &s0, int L, int N, Bind x, Bind w, Bind y)
-      : npu_metadata(std::string("dqmm/") + app_name(s0), seq_gen), s(s0), L(L), N(N), x(x), w(w), y(y) {
+  metadata(const Shape &s0, int L, int N, Bind x, Bind w, Bind y, int act = ACT_NONE)
+      : npu_metadata(std::string("dqmm/") + app_name(s0), seq_gen), s(s0), L(L), N(N), act(act), x(x), w(w), y(y) {
     rerun = true;
   }
   Shape s;
-  int L, N;
+  int L, N, act;
   Bind x, w, y;
   static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
     const metadata &op = npu_utils::metadata_cast<metadata>(meta);
-    sequence(seq, op.s, op.L, op.N, op.x, op.w, op.y);
+    sequence(seq, op.s, op.L, op.N, op.x, op.w, op.y, op.act);
   }
 };
 
@@ -551,14 +553,16 @@ inline std::vector<Wr> stream_core_writes(int k, int group_rows, int r) {
 }
 
 /// The RTP word 0 of core r: its fill, the y blocks a panel, GLU and the MMAC steps of a panel.
-inline uint32_t stream_rtp_word(int k, int group_rows, bool glu, int r) {
+inline uint32_t stream_rtp_word(int k, int group_rows, bool glu, int r, int act = ACT_NONE) {
   const int kc = k / S::K_CHUNK;
   return (uint32_t)stream_fills(kc)[r].count | (uint32_t)(group_rows / S::GROUP_ROWS_MIN) << S::RTP_LB_SHIFT | (uint32_t)glu << S::RTP_GLU_SHIFT |
-         (uint32_t)(k / S::K_INNER) << S::RTP_STEPS_SHIFT;
+         (uint32_t)(k / S::K_INNER) << S::RTP_STEPS_SHIFT | ((uint32_t)(glu ? 0 : act) << S::RTP_ACT_SHIFT);
 }
 
 /// y = x W^T with the image dqmm_s: N a multiple of 64. glu: h = silu(gate) up, y is N / 2 wide. All on uC 0.
-inline void stream_sequence(npu_utils::npu_sequence &seq, int k, int L, int N, Bind x, Bind w, Bind y, bool glu = false) {
+inline void stream_sequence(npu_utils::npu_sequence &seq, int k, int L, int N, Bind x, Bind w, Bind y, bool glu = false, int act = ACT_NONE) {
+  if (act < 0 || act > ACT_SIGMOID) throw std::invalid_argument(std::format("dqmm_s: act {} out of range", act));
+  if (glu && act != ACT_NONE && act != ACT_SILU) throw std::invalid_argument("dqmm_s: GLU supports act none/silu only");
   stream_check(k, L, N, glu);
   const int g_rows = stream_group_rows(k, L, N, glu), panels = N / S::N_TILE, groups = stream_padded_rows(k, L, N, glu) / g_rows, kc = k / S::K_CHUNK;
   const uint32_t x_row = (uint32_t)k / 2, half_out = (uint32_t)(glu ? S::N_TILE / 2 : S::N_TILE) / 2;
@@ -596,7 +600,7 @@ inline void stream_sequence(npu_utils::npu_sequence &seq, int k, int L, int N, B
         else if (!op.mask) starts.push_back(uw);
       }
       const std::string rtp = std::format("{}_{}_{}", S::RTP_BUF_NAME, c, r);
-      bds.push_back({seq.buffer_addr(rtp, S::RTP_IDX_PARAMS), stream_rtp_word(k, g_rows, glu, r)});
+      bds.push_back({seq.buffer_addr(rtp, S::RTP_IDX_PARAMS), stream_rtp_word(k, g_rows, glu, r, act)});
       bds.push_back({seq.buffer_addr(rtp, S::RTP_IDX_PANELS), n_panels * (uint32_t)groups});
     }
   }
@@ -650,16 +654,16 @@ inline void stream_sequence(npu_utils::npu_sequence &seq, int k, int L, int N, B
 
 /// stream_sequence as an app's op (program dqmm/dqmm_s). `rerun` is set (the image resets its channels in each call; a rerun call writes no state).
 struct stream_metadata : npu_utils::npu_metadata {
-  stream_metadata(int k, int L, int N, Bind x, Bind w, Bind y, bool glu = false)
-      : npu_metadata(std::string("dqmm/") + S::PROGRAM, seq_gen), k(k), L(L), N(N), x(x), w(w), y(y), glu(glu) {
+  stream_metadata(int k, int L, int N, Bind x, Bind w, Bind y, bool glu = false, int act = ACT_NONE)
+      : npu_metadata(std::string("dqmm/") + S::PROGRAM, seq_gen), k(k), L(L), N(N), act(act), x(x), w(w), y(y), glu(glu) {
     rerun = true;
   }
-  int k, L, N;
+  int k, L, N, act;
   Bind x, w, y;
   bool glu;
   static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
     const stream_metadata &op = npu_utils::metadata_cast<stream_metadata>(meta);
-    stream_sequence(seq, op.k, op.L, op.N, op.x, op.w, op.y, op.glu);
+    stream_sequence(seq, op.k, op.L, op.N, op.x, op.w, op.y, op.glu, op.act);
   }
 };
 
@@ -735,7 +739,9 @@ inline void k_mem_writes(npu_utils::npu_sequence &seq, int c, int tiles, int pc)
 }
 
 /// y = x W^T with the image dqmm_k (any K, a multiple of 256 from 512). glu: y is N / 2 wide.
-inline void k_sequence(npu_utils::npu_sequence &seq, int k, int L, int N, Bind x, Bind w, Bind y, bool glu = false) {
+inline void k_sequence(npu_utils::npu_sequence &seq, int k, int L, int N, Bind x, Bind w, Bind y, bool glu = false, int act = ACT_NONE) {
+  if (act < 0 || act > ACT_SIGMOID) throw std::invalid_argument(std::format("dqmm_k: act {} out of range", act));
+  if (glu && act != ACT_NONE && act != ACT_SILU) throw std::invalid_argument("dqmm_k: GLU supports act none/silu only");
   k_check(k, L, N);
   const int tiles = k_tiles(L), rows = KK::M * tiles, kc = k / KK::K_CHUNK, pc = k_part_chunks(kc), P = N / KK::N_TILE;
   const uint32_t x_row = (uint32_t)k / 2, xp_row = (uint32_t)(pc * KK::K_CHUNK / 2), cw = KK::CHUNK_WORDS;
@@ -754,7 +760,7 @@ inline void k_sequence(npu_utils::npu_sequence &seq, int k, int L, int N, Bind x
     if (panels[c]) k_mem_collect(seq, c, tiles, pc, set, bds, starts);
     for (int r = 0; r < KK::ROWS; ++r) {
       const std::string rtp = std::format("{}_{}_{}", KK::RTP_BUF_NAME, c, r);
-      bds.push_back({seq.buffer_addr(rtp, KK::RTP_IDX_SHAPE), (uint32_t)tiles | (uint32_t)glu << 3 | panels[c] << 4});
+      bds.push_back({seq.buffer_addr(rtp, KK::RTP_IDX_SHAPE), (uint32_t)tiles | (uint32_t)glu << 3 | panels[c] << 4 | ((uint32_t)(glu ? 0 : act) << KK::RTP_ACT_SHIFT)});
       bds.push_back({seq.buffer_addr(rtp, KK::RTP_IDX_K_CHUNKS), (uint32_t)kc});
     }
   }
@@ -805,16 +811,16 @@ inline double cost_k_us(int k, int L, int N, bool glu) {
 
 /// k_sequence as an app's op (program dqmm/dqmm_k). `rerun` is set (a call resets the channels it changes; the core rings stay in step).
 struct k_metadata : npu_utils::npu_metadata {
-  k_metadata(int k, int L, int N, Bind x, Bind w, Bind y, bool glu = false)
-      : npu_metadata(std::string("dqmm/") + KK::PROGRAM, seq_gen), k(k), L(L), N(N), x(x), w(w), y(y), glu(glu) {
+  k_metadata(int k, int L, int N, Bind x, Bind w, Bind y, bool glu = false, int act = ACT_NONE)
+      : npu_metadata(std::string("dqmm/") + KK::PROGRAM, seq_gen), k(k), L(L), N(N), act(act), x(x), w(w), y(y), glu(glu) {
     rerun = true;
   }
-  int k, L, N;
+  int k, L, N, act;
   Bind x, w, y;
   bool glu;
   static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
     const k_metadata &op = npu_utils::metadata_cast<k_metadata>(meta);
-    k_sequence(seq, op.k, op.L, op.N, op.x, op.w, op.y, op.glu);
+    k_sequence(seq, op.k, op.L, op.N, op.x, op.w, op.y, op.glu, op.act);
   }
 };
 
@@ -852,7 +858,7 @@ inline constexpr int kKSmallRows = 128;
 /// resident: only the images that keep x in the mem tile (dqmm, dqmm_s); an A/B uses it.
 inline Plan plan(int k, int L, int N, bool glu = false, bool resident = false) {
   if (L <= 0 || N <= 0) throw std::invalid_argument(std::format("dqmm::plan: L {} and N {} must be positive", L, N));
-  if (k > kRtMax) { // K above the x store of the resident images: x goes through the mem tile in K parts
+  if (k > kRtMax || (k % K_PAD != 0)) { // K above X_K or odd K_CHUNK (e.g. K=256): routed to streamed-K dqmm_k
     k_check(k, L, N);
     return {false, Shape{k, glu, false, k_tiles(L), KK::PROGRAM}, KK::PROGRAM, cost_k_us(k, L, N, glu), true};
   }
@@ -880,27 +886,28 @@ inline int linear_rows(int k, int L, int N, bool glu = false) {
 /// linear() as an app's op (program dqmm/<plan(K, L, N, GLU).app>). `rerun` is set for the stream image (see stream_metadata).
 struct linear_metadata : npu_utils::npu_metadata {
   linear_metadata(int k, int L, int N, bool glu, Bind x, Bind w, Bind y)
-      : linear_metadata(plan(k, L, N, glu), k, L, N, glu, x, w, y) {}
-  /// resident: plan() among dqmm and dqmm_s only (an A/B against dqmm_k).
-  linear_metadata(int k, int L, int N, bool glu, Bind x, Bind w, Bind y, bool resident)
-      : linear_metadata(plan(k, L, N, glu, resident), k, L, N, glu, x, w, y) {}
+      : linear_metadata(plan(k, L, N, glu), k, L, N, glu, x, w, y, ACT_NONE) {}
+  /// resident: plan() among dqmm and dqmm_s only (an A/B against dqmm_k). act: 0 none, 1 GELU, 2 SiLU, 3 sigmoid.
+  linear_metadata(int k, int L, int N, bool glu, Bind x, Bind w, Bind y, bool resident, int act = ACT_NONE)
+      : linear_metadata(plan(k, L, N, glu, resident), k, L, N, glu, x, w, y, act) {}
   Plan p;
   int k, L, N;
   bool glu;
+  int act;
   Bind x, w, y;
   static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
     const linear_metadata &op = npu_utils::metadata_cast<linear_metadata>(meta);
     if (op.p.k_img)
-      k_sequence(seq, op.k, op.L, op.N, op.x, op.w, op.y, op.glu);
+      k_sequence(seq, op.k, op.L, op.N, op.x, op.w, op.y, op.glu, op.act);
     else if (op.p.stream)
-      stream_sequence(seq, op.k, op.L, op.N, op.x, op.w, op.y, op.glu);
+      stream_sequence(seq, op.k, op.L, op.N, op.x, op.w, op.y, op.glu, op.act);
     else
-      sequence(seq, op.p.shape, op.L, op.N, op.x, op.w, op.y);
+      sequence(seq, op.p.shape, op.L, op.N, op.x, op.w, op.y, op.act);
   }
 
 private:
-  linear_metadata(const Plan &p, int k, int L, int N, bool glu, Bind x, Bind w, Bind y)
-      : npu_metadata(std::string("dqmm/") + p.app, seq_gen), p(p), k(k), L(L), N(N), glu(glu), x(x), w(w), y(y) {
+  linear_metadata(const Plan &p, int k, int L, int N, bool glu, Bind x, Bind w, Bind y, int act)
+      : npu_metadata(std::string("dqmm/") + p.app, seq_gen), p(p), k(k), L(L), N(N), glu(glu), act(act), x(x), w(w), y(y) {
     rerun = true;
   }
 };

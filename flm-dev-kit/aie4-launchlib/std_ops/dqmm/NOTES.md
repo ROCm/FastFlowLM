@@ -799,3 +799,9 @@ Request: the MX engine needs MX36 x / bf16 y at the attention qkv (N 9216), the 
   - Prefill speed is `4.9x` slower than MX33 (`286.8 / 371.8 / 373.4 tok/s` at 1k/2k/4k vs MX33 `1263.1 / 1771.8 / 1834.7 tok/s`; 4-layer `synth` L2048 `530.0 ms` vs `108.0 ms`: NPU runlists `252.2` vs `38.4 ms`, MoE jobs `268.7` vs `60.5 ms`).
   - Root cause: `q8_leaf.s` / `q8_leafs.s` takes `583 cyc` per `kb` step (`~4,920 cyc/chunk` vs `330`/`473 cyc/chunk` on MX33 `mx_leaf`/`mx_leafs` and `~560 cyc/chunk` on BF16 `mm_steps`), because single-buffered `YF`/`YS`/`XBF` regs serialize inline `int8 -> fp32 -> bf16` dequant on every `W` panel, plus `lb <= 2` staging in `dqmm_q8s`.
 - **Approved next direction (user, 2026-12-04)**: redesign `dqmm_q8_1` using INT8 `mmac.i` (small KL loss vs K1 accepted) with flexible dataflow to reach MX33/BF16-class prefill speed.
+
+## 2026-12-09: Standalone output activations (GELU/SiLU/sigmoid) and 1-chunk K=256 (verified 2026-12-09, HW run)
+
+- Added `kernel/dqmm_act.hpp` (single compact `vexp2.fp32` + 2-NR function) across all 5 bf16/mxint8 programs (`dqmm` 9440 B, `dqmm_s` 10784 B, `dqmm_k` 9120 B, `dqmm_mx` 16064 B, `dqmm_mxs` 13600 B).
+- Lowered `dqmm_k` `K_MIN` to `K_CHUNK = 256` and routed odd `K_CHUNK` calls in `dqmm::plan()` to `dqmm_k`.
+- HW results: zero regressions (`test_dqmm_img`, `test_dqmm_k`, `test_dqmm_s` 139/139, `test_dqmm_mxint8` 24/24); `test_dqmm_act` 15/15 PASS (`K=8192 N=256 silu` 126.2 us L=64 / 164.2 us L=256; `K=256 N=8192 sigmoid` 153.1 us L=64 / 337.2 us L=128); `test_dqmm_mxint8_act` 16/16 PASS (`K=8192 N=256 silu` 168.5 us; `K=256 N=8192 sigmoid y=bf16` 187.6 us L=64 / 611.6 us L=256).

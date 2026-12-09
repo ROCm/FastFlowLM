@@ -193,7 +193,7 @@ inline void dyn_writes(npu_utils::npu_sequence &seq, int c, const Shape &s, uint
 
 /// y = x W^T. L: any value > 0; x and y have linear_rows(K, L, glu, k_parts) rows. Optional x_stride / y_stride in 32-bit words.
 inline void sequence(npu_utils::npu_sequence &seq, int K, int L, int N, bool glu, Bind x, Bind w, Bind y, bool k_parts = false,
-                     int job_rows = 0, bool y_bf16 = false, int x_stride = 0, int y_stride = 0) {
+                     int job_rows = 0, bool y_bf16 = false, int x_stride = 0, int y_stride = 0, int act = ACT_NONE) {
   if (y_bf16 && (glu || job_rows))
     throw std::invalid_argument("dqmm_mxint8: a bf16 y has no GLU and no jobs");
   if (job_rows == 32 && K % 512)
@@ -242,7 +242,7 @@ inline void sequence(npu_utils::npu_sequence &seq, int K, int L, int N, bool glu
     for (int r = 0; r < ROWS; ++r)
       rtp.push_back({seq.buffer_addr(std::format("{}_{}_{}", RTP_BUF_NAME, c, r), 0),
                      kc | (job_rows == 32 ? 0u : (uint32_t)s.m_tiles) << RTP_MT_SHIFT | (uint32_t)glu << RTP_GLU_SHIFT |
-                         (uint32_t)y_bf16 << RTP_YBF_SHIFT | units[c] << RTP_UNITS_SHIFT});
+                         (uint32_t)y_bf16 << RTP_YBF_SHIFT | units[c] << RTP_UNITS_SHIFT | ((uint32_t)(glu ? 0 : act) << RTP_ACT_SHIFT)});
     seq.npu_write32_chain(rtp);
     for (int r = 0; r < ROWS; ++r) seq.lock_release(std::format("{}_{}_{}", GO_LOCK_NAME, c, r), 1);
   }
@@ -283,20 +283,20 @@ inline void sequence(npu_utils::npu_sequence &seq, int K, int L, int N, bool glu
 }
 
 struct linear_metadata : npu_utils::npu_metadata {
-  linear_metadata(int K, int L, int N, bool glu, Bind x, Bind w, Bind y, bool k_parts = false, bool y_bf16 = false)
-      : npu_metadata(std::string("dqmm_mxint8/") + PROGRAM, seq_gen), K(K), L(L), N(N), glu(glu), k_parts(k_parts || K > X_K),
+  linear_metadata(int K, int L, int N, bool glu, Bind x, Bind w, Bind y, bool k_parts = false, bool y_bf16 = false, int act = ACT_NONE)
+      : npu_metadata(std::string("dqmm_mxint8/") + PROGRAM, seq_gen), K(K), L(L), N(N), act(act), glu(glu), k_parts(k_parts || K > X_K),
         y_bf16(y_bf16), x(x), w(w), y(y) {
     if (y_bf16 && glu) throw std::invalid_argument("dqmm_mxint8: a bf16 y has no GLU");
     shape(K, L, glu, this->k_parts);
     check_n(N, glu, y_bf16);
     rerun = true;
   }
-  int K, L, N;
+  int K, L, N, act;
   bool glu, k_parts, y_bf16;
   Bind x, w, y;
   static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
     const linear_metadata &op = npu_utils::metadata_cast<linear_metadata>(meta);
-    sequence(seq, op.K, op.L, op.N, op.glu, op.x, op.w, op.y, op.k_parts, 0, op.y_bf16);
+    sequence(seq, op.K, op.L, op.N, op.glu, op.x, op.w, op.y, op.k_parts, 0, op.y_bf16, 0, 0, op.act);
   }
 };
 
@@ -699,14 +699,17 @@ inline std::vector<Wr> mem_rest_writes(int c, int k, int lb, int G, bool glu, bo
   return out;
 }
 
-inline uint32_t rtp_word(int k, int lb, bool glu, int r, bool ybf = false) {
+inline uint32_t rtp_word(int k, int lb, bool glu, int r, bool ybf = false, int act = ACT_NONE) {
   const SubSplit sp = sub_split(k);
   return (uint32_t)fills(sp.kc_sub)[r].count | (uint32_t)lb << RTP_LB_SHIFT | (uint32_t)glu << RTP_GLU_SHIFT |
-         (uint32_t)sp.kc_sub << RTP_KC_SHIFT | (uint32_t)sp.k_subs << RTP_KSUBS_SHIFT | (uint32_t)ybf << RTP_YBF_SHIFT;
+         (uint32_t)sp.kc_sub << RTP_KC_SHIFT | (uint32_t)sp.k_subs << RTP_KSUBS_SHIFT | (uint32_t)ybf << RTP_YBF_SHIFT |
+         ((uint32_t)(glu ? 0 : act) << RTP_ACT_SHIFT);
 }
 
 inline void sequence(npu_utils::npu_sequence &seq, int k, int L, int N, bool glu, Bind x, Bind w, Bind y, bool y_bf16 = false,
-                     int x_stride = 0, int y_stride = 0) {
+                     int x_stride = 0, int y_stride = 0, int act = ACT_NONE) {
+  if (act < 0 || act > ACT_SIGMOID) throw std::invalid_argument(std::format("dqmm_mxs: act {} out of range", act));
+  if (glu && act != ACT_NONE && act != ACT_SILU) throw std::invalid_argument("dqmm_mxs: GLU supports act none/silu only");
   if (y_bf16 && glu) throw std::invalid_argument("dqmm_mxs: a bf16 y has no GLU");
   check(k, L, N, glu, y_bf16);
   const SubSplit sp = sub_split(k);
@@ -749,7 +752,7 @@ inline void sequence(npu_utils::npu_sequence &seq, int k, int L, int N, bool glu
     std::vector<npu_utils::uc_write32> rtp;
     for (int r = 0; r < ROWS; ++r) {
       const std::string buf = std::format("{}_{}_{}", RTP_BUF_NAME, c, r);
-      rtp.push_back({seq.buffer_addr(buf, RTP_IDX_PARAMS), rtp_word(k, lb, glu, r, y_bf16)});
+      rtp.push_back({seq.buffer_addr(buf, RTP_IDX_PARAMS), rtp_word(k, lb, glu, r, y_bf16, act)});
       rtp.push_back({seq.buffer_addr(buf, RTP_IDX_UNITS), n_units * (uint32_t)groups});
     }
     seq.npu_write32_chain(rtp);
@@ -830,18 +833,18 @@ inline void sequence(npu_utils::npu_sequence &seq, int k, int L, int N, bool glu
 }
 
 struct linear_metadata : npu_utils::npu_metadata {
-  linear_metadata(int K, int L, int N, bool glu, Bind x, Bind w, Bind y, bool y_bf16 = false)
-      : npu_metadata(std::string("dqmm_mxint8/") + PROGRAM, seq_gen), K(K), L(L), N(N), glu(glu), y_bf16(y_bf16), x(x), w(w), y(y) {
+  linear_metadata(int K, int L, int N, bool glu, Bind x, Bind w, Bind y, bool y_bf16 = false, int act = ACT_NONE)
+      : npu_metadata(std::string("dqmm_mxint8/") + PROGRAM, seq_gen), K(K), L(L), N(N), act(act), glu(glu), y_bf16(y_bf16), x(x), w(w), y(y) {
     if (y_bf16 && glu) throw std::invalid_argument("dqmm_mxs: a bf16 y has no GLU");
     check(K, L, N, glu, y_bf16);
     rerun = true;
   }
-  int K, L, N;
+  int K, L, N, act;
   bool glu, y_bf16;
   Bind x, w, y;
   static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
     const linear_metadata &op = npu_utils::metadata_cast<linear_metadata>(meta);
-    sequence(seq, op.K, op.L, op.N, op.glu, op.x, op.w, op.y, op.y_bf16);
+    sequence(seq, op.K, op.L, op.N, op.glu, op.x, op.w, op.y, op.y_bf16, 0, 0, op.act);
   }
 };
 
@@ -905,22 +908,22 @@ inline int linear_rows(int k, int L, int N, bool glu, bool y_bf16 = false) {
 
 struct linear_metadata : npu_utils::npu_metadata {
   linear_metadata(int K, int L, int N, bool glu, Bind x, Bind w, Bind y, bool resident = false, bool y_bf16 = false,
-                  int x_stride = 0, int y_stride = 0)
-      : linear_metadata(plan(K, L, N, glu, resident, y_bf16), K, L, N, glu, x, w, y, y_bf16, x_stride, y_stride) {}
+                  int x_stride = 0, int y_stride = 0, int act = X::ACT_NONE)
+      : linear_metadata(plan(K, L, N, glu, resident, y_bf16), K, L, N, glu, x, w, y, y_bf16, x_stride, y_stride, act) {}
   int K, L, N;
   bool glu, stream, k_parts, y_bf16;
-  int x_stride, y_stride;
+  int x_stride, y_stride, act;
   Bind x, w, y;
   static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
     const linear_metadata &op = npu_utils::metadata_cast<linear_metadata>(meta);
-    if (op.stream) S::sequence(seq, op.K, op.L, op.N, op.glu, op.x, op.w, op.y, op.y_bf16, op.x_stride, op.y_stride);
-    else X::sequence(seq, op.K, op.L, op.N, op.glu, op.x, op.w, op.y, op.k_parts, 0, op.y_bf16, op.x_stride, op.y_stride);
+    if (op.stream) S::sequence(seq, op.K, op.L, op.N, op.glu, op.x, op.w, op.y, op.y_bf16, op.x_stride, op.y_stride, op.act);
+    else X::sequence(seq, op.K, op.L, op.N, op.glu, op.x, op.w, op.y, op.k_parts, 0, op.y_bf16, op.x_stride, op.y_stride, op.act);
   }
 
 private:
-  linear_metadata(const Plan &p, int K, int L, int N, bool glu, Bind x, Bind w, Bind y, bool y_bf16, int x_stride, int y_stride)
+  linear_metadata(const Plan &p, int K, int L, int N, bool glu, Bind x, Bind w, Bind y, bool y_bf16, int x_stride, int y_stride, int act)
       : npu_metadata(std::string("dqmm_mxint8/") + p.app, seq_gen), K(K), L(L), N(N), glu(glu), stream(p.stream), k_parts(p.k_parts),
-        y_bf16(y_bf16), x_stride(x_stride), y_stride(y_stride), x(x), w(w), y(y) {
+        y_bf16(y_bf16), x_stride(x_stride), y_stride(y_stride), act(act), x(x), w(w), y(y) {
     if (y_bf16 && glu) throw std::invalid_argument("dqmm_mxint8: a bf16 y has no GLU");
     rerun = true;
   }

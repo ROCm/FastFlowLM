@@ -34,6 +34,7 @@
 
 /// The CPU activation: 0 none, 1 GELU (tanh form), 2 silu (mvm::ACT_*).
 static double act_ref(double g, int act) {
+  if (act == mvm::ACT_SIGMOID) return 1.0 / (1.0 + std::exp(-g));
   if (act == mvm::ACT_SILU) return g / (1 + std::exp(-g));
   if (act == mvm::ACT_GELU) return 0.5 * g * (1 + std::tanh(0.7978845608028654 * (g + 0.044715 * g * g * g)));
   return g;

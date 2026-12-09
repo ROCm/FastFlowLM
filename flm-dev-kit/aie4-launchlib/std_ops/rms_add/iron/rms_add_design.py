@@ -4,18 +4,22 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 #
-"""The rms_add design. It is the only place of the numbers.
+"""The rms_add (bf16) design. It is the only place of the numbers.
 
   python3 rms_add_design.py [--config PATH]                 print the design (MLIR)
   python3 rms_add_design.py [--config PATH] --header PATH   write rms_add_params.hpp
-  python3 rms_add_design.py [--config PATH] --trace-size N  the `make trace` build: no launch routes, the trace
-                                                            units of column 0, and a runtime sequence of one
-                                                            call of TRACE_L rows (a copy of host/rms_add_seq.hpp)
+  python3 rms_add_design.py [--config PATH] --trace-size N  the `make trace` build
 
-The config (default rms_add/config.toml) has D, EPS, and optional [io] out_h = "bf16" | "none".
-For each row: h = x + r, y = rmsnorm(h) w.
-When WRITE_H = 1 (out_h = "bf16"), each core writes [y | h] (2 * D bf16) and the mem tile sends y and h on two shim
-S2MM channels. When WRITE_H = 0 (out_h = "none"), each core keeps h in L1 scratch and only sends y (D bf16).
+Config keys: D, EPS, optional GROUPS (default 1).
+Optional [io]:
+  r     = "bf16" (default) | "none" (pure grouped RMSNorm, skips r DMA & add)
+  scale = "none" (default) | "bf16_word" (broadcast r[L, D] * (scale_mult * scale[L, GROUPS]))
+  out_h = "bf16" (default when r != none) | "none" (skips writing h to DDR)
+
+For each token t and group g in 0..GROUPS-1:
+  - r == "none"        : y[t, g] = rmsnorm(x[t, g]) * w[g]
+  - scale == "none"    : h[t, g] = bf16(x[t, g] + r[t, g]), y[t, g] = rmsnorm(h[t, g]) * w[g]
+  - scale == "bf16_word": h[t, g] = bf16(x[t, g] + (scale_mult * scale[t, g]) * r[t]), y[t, g] = rmsnorm(h[t, g]) * w[g]
 """
 
 import argparse
@@ -33,6 +37,7 @@ from aie.dialects.aie import (
     core,
     device,
     external_func,
+    flow,
     lock,
     mem,
     memtile_dma,
@@ -50,8 +55,11 @@ from launch_routes import launch_routes
 from placed import Bd, Chain, Numbers, acquire, core_name, dma_chains, dma_flow, release, vector
 
 CONFIG = {
-    "D": (int, "Hidden size: bf16 in a row of x, r, w, y and h."),
+    "D": (int, "Hidden size: bf16 in a group row of x, r, w, y and h."),
     "EPS": (float, "Epsilon of the norm."),
+}
+OPTIONAL_CONFIG = {
+    "GROUPS": (int, 1, "Independent RMSNorm groups per token (default 1; e.g. 4 for MHC)."),
 }
 
 MAX_D = 4096
@@ -59,147 +67,226 @@ FIRST_ROW = 2
 SLOTS = 2
 
 CT_S2MM_X, CT_S2MM_R = 0, 1
-CT_MM2S_OUT = 0
 
 
 def make_numbers(config):
     n = Numbers("rms_add", "rms_add/iron/rms_add_design.py")
     if not hasattr(n, "PKG_NAME"):
         n.add("PKG_NAME", "rms_add", "Package instance name under the images/ root.")
-    n.load_config(config, CONFIG)
+    n.load_config(config, CONFIG, optional=OPTIONAL_CONFIG)
     n.add("FMT_NONE", FORMAT_SPEC["none"][0], "Format code for disabled port (none).")
     n.add("FMT_BF16", FORMAT_SPEC["bf16"][0], "Format code for bfloat16.")
-    n.load_io(config, {"x": "bf16", "r": "bf16", "w": "bf16", "y": "bf16", "out_h": "bf16"})
-    if any(n.io[p] != "bf16" for p in ("x", "r", "w", "y")) or n.io["out_h"] not in ("bf16", "none"):
-        sys.exit(f"rms_add: unsupported [io] {n.io} (expected bf16 x/r/w/y and out_h in bf16|none)")
+    n.add("FMT_BF16_WORD", FORMAT_SPEC["bf16_word"][0], "Format code for bf16_word (bf16 << 16 in int32).")
+    n.load_io(config, {"x": "bf16", "r": "bf16", "scale": "none", "w": "bf16", "y": "bf16", "out_h": "bf16"})
+    if (n.io["x"] != "bf16" or n.io["w"] != "bf16" or n.io["y"] != "bf16"
+            or n.io["r"] not in ("bf16", "none")
+            or n.io["scale"] not in ("none", "bf16_word")
+            or n.io["out_h"] not in ("bf16", "none")):
+        sys.exit(f"rms_add: unsupported [io] {n.io}")
+    if n.io["r"] == "none" and (n.io["scale"] != "none" or n.io["out_h"] != "none"):
+        sys.exit(f"rms_add: r = none requires scale = none and out_h = none (got {n.io})")
     if n.D % 64 or not 64 <= n.D <= MAX_D:
-        sys.exit(f"rms_add: D {n.D} is not supported: D must be a multiple of 64 (the kernel does 64 bf16 a step) "
-                 f"and at most {MAX_D} (L1)")
+        sys.exit(f"rms_add: D {n.D} must be a multiple of 64 and at most {MAX_D}")
+    if n.GROUPS < 1 or n.GROUPS * 2 * n.D > 16384:
+        sys.exit(f"rms_add: GROUPS={n.GROUPS} * 2*D={2*n.D} must fit in one 16 KiB L1 bank")
+
+    has_r = int(n.io["r"] != "none")
+    has_scale = int(n.io["scale"] != "none")
     write_h = int(n.io["out_h"] != "none")
+    n.add("HAS_R", has_r, "1 when residual input r is present, 0 for pure RMSNorm (r = none).")
+    n.add("HAS_SCALE", has_scale, "1 when broadcast r is scaled by scale[L][GROUPS] bf16_word.")
     n.add("WRITE_H", write_h, "1 when out_h writes bf16 h to DDR, 0 when out_h is none.")
-    n.add("OUT_LEN", (2 if write_h else 1) * n.D, "bf16 in the out buffer of a row: y, then h (when WRITE_H).")
-    n.add("OUT_H_OFFSET", n.D if write_h else 0, "Offset of h in the out buffer of a row (bf16).")
+    n.add("H_ROW_BYTES", 2 * n.D, "Bytes of one group slice of h (bf16).")
+    n.add("Y_ROW_BYTES", 2 * n.D, "Bytes of one group slice of y (bf16).")
+    n.add("OUT_ROW_BYTES", (2 if write_h else 1) * 2 * n.D,
+          "Bytes streamed per group on core MS0: [h | y] when WRITE_H, [y] when !WRITE_H.")
+    n.add("OUT_LEN", (2 if write_h else 1) * n.D, "bf16 per group in the memtile out buffer.")
+    n.add("OUT_H_OFFSET", 0, "Offset of h in the [h | y] stream (bf16).")
     n.add("PP_IDX_X", 0, "Index in the ping-pong buffer: the slot of the next x.")
-    n.add("PP_IDX_R", 1, "Index in the ping-pong buffer: the slot of the next r.")
-    n.add("PP_IDX_OUT", 2, "Index in the ping-pong buffer: the slot of the next out.")
-    n.add("PP_LEN", 3, "int32 in the ping-pong buffer of a core.")
-    n.add("RTP_IDX_ROW_COUNT", 0, "Index in the RTP buffer: the rows of the core in this launch (pad rows too).")
-    n.add("RTP_LEN", 1, "int32 in the RTP buffer of a core.")
+    n.add("PP_IDX_R", 1, "Index in the ping-pong buffer: the slot of the next r (and scale).")
+    n.add("PP_LEN", 2, "int32 in the ping-pong buffer of a core.")
+    n.add("RTP_IDX_ROW_COUNT", 0, "Index in the RTP buffer: tokens of the core in this launch (pad tokens too).")
+    n.add("RTP_IDX_SCALE_MULT", 1, "Index in the RTP buffer: fp32 bits of scale_mult (used when HAS_SCALE).")
+    n.add("RTP_LEN", 2 if has_scale else 1, "int32 in the RTP buffer of a core.")
     n.add("RTP_BUF_NAME", "ra_rtp", "The RTP buffer of core (c, k) is <RTP_BUF_NAME>_<c>_<k>.")
     n.add("COLS", 3, "Columns of the design.")
     n.add("CORES", 4, "Cores in a column.")
-    # When WRITE_H == 0: AXI 0 reads (x on MM2S 0, r on MM2S 1) while AXI 1 writes (y on S2MM 1).
-    # When WRITE_H == 1: AXI 0 does x read + y write (MM2S 0, S2MM 0) while AXI 1 does r read + h write (MM2S 2, S2MM 1).
     n.add("SHIM_MM2S_X", 0, "Shim MM2S channel of w and x (AXI 0).")
     n.add("SHIM_MM2S_R", 2 if write_h else 1, "Shim MM2S channel of r.")
-    n.add("SHIM_S2MM_OUT_Y", 0 if write_h else 1, "Shim S2MM channel of the y rows.")
-    n.add("SHIM_S2MM_OUT_H", 1, "Shim S2MM channel of the h rows (AXI 1).")
-    n.add("SHIM_BD_W", 0, "Shim BD of w, CORES + PAD times (on SHIM_MM2S_X).")
-    n.add("SHIM_BD_X", 1, "Shim BD of the x rows (on SHIM_MM2S_X).")
-    n.add("SHIM_BD_R", 18 if write_h else 2, "Shim BD of the r rows (on SHIM_MM2S_R).")
-    n.add("SHIM_BD_OUT_Y", 3 if write_h else 16, "Shim BD of the y rows (on SHIM_S2MM_OUT_Y).")
-    n.add("SHIM_BD_R_PAD", 19 if write_h else 4, "Shim BD of the r pad rows (on SHIM_MM2S_R).")
-    n.add("SHIM_BD_OUT_Y_PAD", 5 if write_h else 17, "Shim BD of the y of the pad rows (on SHIM_S2MM_OUT_Y).")
-    n.add("SHIM_BD_OUT_H", 16, "Shim BD of the h rows (on SHIM_S2MM_OUT_H, bank 1).")
-    n.add("SHIM_BD_OUT_H_PAD", 17, "Shim BD of the h of the pad rows (on SHIM_S2MM_OUT_H, bank 1).")
+    n.add("SHIM_MM2S_S", 3, "Shim MM2S channel of scale (when HAS_SCALE, AXI 1).")
+    n.add("SHIM_S2MM_OUT_Y", 0 if write_h else 1, "Shim S2MM channel of y.")
+    n.add("SHIM_S2MM_OUT_H", 1, "Shim S2MM channel of h (AXI 1).")
+    n.add("SHIM_BD_W", 0, "Shim BD of w (CORES + pad copies on SHIM_MM2S_X).")
+    n.add("SHIM_BD_X", 1, "Shim BD of x (on SHIM_MM2S_X).")
+    n.add("SHIM_BD_R", 18 if write_h else 2, "Shim BD of r (on SHIM_MM2S_R).")
+    n.add("SHIM_BD_OUT_Y", 3 if write_h else 16, "Shim BD of y (on SHIM_S2MM_OUT_Y).")
+    n.add("SHIM_BD_R_PAD", 19 if write_h else 4, "Shim BD of r pad rows (on SHIM_MM2S_R).")
+    n.add("SHIM_BD_OUT_Y_PAD", 5 if write_h else 17, "Shim BD of y pad rows (on SHIM_S2MM_OUT_Y).")
+    n.add("SHIM_BD_OUT_H", 16, "Shim BD of h (on SHIM_S2MM_OUT_H, bank 1).")
+    n.add("SHIM_BD_OUT_H_PAD", 17, "Shim BD of h pad rows (on SHIM_S2MM_OUT_H, bank 1).")
+    n.add("SHIM_BD_S", 20, "Shim BD of scale (on SHIM_MM2S_S, bank 1).")
+    n.add("SHIM_BD_S_PAD", 21, "Shim BD of scale pad rows (on SHIM_MM2S_S, bank 1).")
     n.add("TRACE_L", 96, "L of the traced call (host/trace_rms_add.cpp).")
     return n
 
 
 def design(n, trace_size=0):
     row_ty = vector(n.D, bfloat16)
-    out_ty = vector(n.OUT_LEN, bfloat16)
+    w_ty = vector(n.GROUPS * n.D, bfloat16)
+    s_ty = vector(n.GROUPS, np.int32)
     pp_ty = vector(n.PP_LEN, np.int32)
     rtp_ty = vector(n.RTP_LEN, np.int32)
 
     MT_S2MM_X = 0
     MT_S2MM_R = 4 if n.WRITE_H else 1
+    MT_S2MM_S = 5
     MT_S2MM_OUT = (2, 3, 6, 7)
     MT_MM2S_X, MT_MM2S_R, MT_MM2S_OUT = 0, n.CORES, 2 * n.CORES
     MT_MM2S_OUT_Y, MT_MM2S_OUT_H = (MT_MM2S_OUT, MT_MM2S_OUT + 1) if n.WRITE_H else (MT_MM2S_OUT + 1, MT_MM2S_OUT)
 
-    def core_tile(ct, c, k, row_fn, rms_add_take_w, zero_int32):
+    def core_tile(ct, c, k, row_fn, take_w, zero_int32):
         tag = f"{c}_{k}"
         x = [buffer(ct, row_ty, name=f"ra_x{i}_{tag}", mem_bank=1) for i in range(2)]
-        r = [buffer(ct, row_ty, name=f"ra_r{i}_{tag}", mem_bank=2) for i in range(2)]
-        out = [buffer(ct, out_ty, name=f"ra_out{i}_{tag}", mem_bank=3 if n.WRITE_H else 0) for i in range(2)]
-        h = None if n.WRITE_H else buffer(ct, row_ty, name=f"ra_h_{tag}", mem_bank=3)
-        w = buffer(ct, row_ty, name=f"ra_w_{tag}", mem_bank=1)
-        pp = buffer(ct, pp_ty, name=f"ra_pp_{tag}")
-        rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, k))
+        r = [buffer(ct, row_ty, name=f"ra_r{i}_{tag}", mem_bank=2) for i in range(2)] if n.HAS_R else None
+        s = [buffer(ct, s_ty, name=f"ra_s{i}_{tag}", mem_bank=0) for i in range(2)] if n.HAS_SCALE else None
+        h = buffer(ct, row_ty, name=f"ra_h_{tag}", mem_bank=0) if n.HAS_R else None
+        w = buffer(ct, w_ty, name=f"ra_w_{tag}", mem_bank=3)
+        pp = buffer(ct, pp_ty, name=f"ra_pp_{tag}", mem_bank=0)
+        rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, k), mem_bank=0)
 
         x_prod, x_cons = lock(ct, init=2), lock(ct, init=0)
-        r_prod, r_cons = lock(ct, init=2), lock(ct, init=0)
-        out_prod, out_cons = lock(ct, init=2), lock(ct, init=0)
+        r_prod, r_cons = (lock(ct, init=2), lock(ct, init=0)) if n.HAS_R else (None, None)
+        r_mid = lock(ct, init=0) if n.HAS_SCALE else None
 
         @core(ct, stack_size=2048)
         def _():
             zero_int32(pp, n.PP_LEN)
             for _ in range_(sys.maxsize):
-                acquire(x_cons)
-                rms_add_take_w(x[0], x[1], w, pp)
-                release(x_prod)
-                for _ in range_(rtp[n.RTP_IDX_ROW_COUNT]):
+                for g in range_(n.GROUPS):
                     acquire(x_cons)
-                    acquire(r_cons)
-                    acquire(out_prod)
-                    if n.WRITE_H:
-                        row_fn(x[0], x[1], r[0], r[1], out[0], out[1], w, pp)
-                    else:
-                        row_fn(x[0], x[1], r[0], r[1], out[0], out[1], h, w, pp)
-                    release(r_prod)
+                    take_w(x[0], x[1], w, g, pp)
                     release(x_prod)
-                    release(out_cons)
+                for _ in range_(rtp[n.RTP_IDX_ROW_COUNT]):
+                    if n.HAS_SCALE:
+                        acquire(r_cons)
+                        for g in range_(n.GROUPS):
+                            acquire(x_cons)
+                            row_fn(x[0], x[1], r[0], r[1], s[0], s[1], h, w, g, pp, rtp)
+                            release(x_prod)
+                        release(r_prod)
+                    elif n.HAS_R:
+                        for g in range_(n.GROUPS):
+                            acquire(x_cons)
+                            acquire(r_cons)
+                            row_fn(x[0], x[1], r[0], r[1], h, w, g, pp)
+                            release(r_prod)
+                            release(x_prod)
+                    else:
+                        for g in range_(n.GROUPS):
+                            acquire(x_cons)
+                            row_fn(x[0], x[1], w, g, pp)
+                            release(x_prod)
 
         @mem(ct)
         def _(block):
-            dma_chains(block, [
-                Chain(DMAChannelDir.S2MM, CT_S2MM_X, [Bd(b, x_prod, x_cons) for b in x]),
-                Chain(DMAChannelDir.S2MM, CT_S2MM_R, [Bd(b, r_prod, r_cons) for b in r]),
-                Chain(DMAChannelDir.MM2S, CT_MM2S_OUT, [Bd(b, out_cons, out_prod) for b in out]),
-            ])
+            chains = [Chain(DMAChannelDir.S2MM, CT_S2MM_X, [Bd(b, x_prod, x_cons) for b in x])]
+            if n.HAS_SCALE:
+                chains.append(Chain(DMAChannelDir.S2MM, CT_S2MM_R, [
+                    Bd(r[0], r_prod, r_mid), Bd(s[0], r_mid, r_cons),
+                    Bd(r[1], r_prod, r_mid), Bd(s[1], r_mid, r_cons),
+                ]))
+            elif n.HAS_R:
+                chains.append(Chain(DMAChannelDir.S2MM, CT_S2MM_R, [Bd(b, r_prod, r_cons) for b in r]))
+            dma_chains(block, chains)
 
     def mem_tile(mt, c):
         cores = range(n.CORES)
-        x = [buffer(mt, vector(n.CORES * n.D, bfloat16), name=f"ra_mt_x{i}_{c}",
-                    address=i * 131072 + i * 192) for i in range(SLOTS)]
+        addr = 0
+        chains = []
+
+        tok_x = n.GROUPS * n.D
+        slot_x = max(65536, ((n.CORES * tok_x * 2 + 65535) // 65536) * 65536)
+        x = [buffer(mt, vector(n.CORES * tok_x, bfloat16), name=f"ra_mt_x{i}_{c}",
+                    address=addr + i * (slot_x + 192)) for i in range(SLOTS)]
+        addr += SLOTS * (slot_x + 192)
         x_free, x_full = [lock(mt, init=SLOTS) for _ in cores], [lock(mt, init=0) for _ in cores]
-        r = [buffer(mt, vector(n.CORES * n.D, bfloat16), name=f"ra_mt_r{i}_{c}",
-                    address=(2 + i) * 131072 + (2 + i) * 192) for i in range(SLOTS)]
-        r_free, r_full = [lock(mt, init=SLOTS) for _ in cores], [lock(mt, init=0) for _ in cores]
-        out = [buffer(mt, vector(n.CORES * n.OUT_LEN, bfloat16), name=f"ra_mt_out{i}_{c}",
-                      address=(4 + i) * 131072 + (4 + i) * 192) for i in range(SLOTS)]
+        chains.append(Chain(DMAChannelDir.S2MM, MT_S2MM_X,
+                            [Bd(b, x_free[k], x_full[k], offset=k * tok_x, length=tok_x)
+                             for b in x for k in cores]))
+        for k in cores:
+            chains.append(Chain(DMAChannelDir.MM2S, MT_MM2S_X + k,
+                                [Bd(b, x_full[k], x_free[k], offset=k * tok_x, length=tok_x) for b in x]))
+
+        if n.HAS_R:
+            tok_r = n.D if n.HAS_SCALE else n.GROUPS * n.D
+            slot_r = max(65536, ((n.CORES * tok_r * 2 + 65535) // 65536) * 65536)
+            r = [buffer(mt, vector(n.CORES * tok_r, bfloat16), name=f"ra_mt_r{i}_{c}",
+                        address=addr + i * (slot_r + 192)) for i in range(SLOTS)]
+            addr += SLOTS * (slot_r + 192)
+            r_free, r_full = [lock(mt, init=SLOTS) for _ in cores], [lock(mt, init=0) for _ in cores]
+            chains.append(Chain(DMAChannelDir.S2MM, MT_S2MM_R,
+                                [Bd(b, r_free[k], r_full[k], offset=k * tok_r, length=tok_r)
+                                 for b in r for k in cores]))
+            if n.HAS_SCALE:
+                slot_s = 4096
+                s = [buffer(mt, vector(n.CORES * n.GROUPS, np.int32), name=f"ra_mt_s{i}_{c}",
+                            address=addr + i * (slot_s + 192)) for i in range(SLOTS)]
+                addr += SLOTS * (slot_s + 192)
+                s_free, s_full = [lock(mt, init=SLOTS) for _ in cores], [lock(mt, init=0) for _ in cores]
+                chains.append(Chain(DMAChannelDir.S2MM, MT_S2MM_S,
+                                    [Bd(b, s_free[k], s_full[k], offset=k * n.GROUPS, length=n.GROUPS)
+                                     for b in s for k in cores]))
+                for k in cores:
+                    chains.append(Chain(DMAChannelDir.MM2S, MT_MM2S_R + k, [
+                        bd for i in range(SLOTS) for bd in (
+                            Bd(r[i], r_full[k], r_free[k], offset=k * tok_r, length=tok_r),
+                            Bd(s[i], s_full[k], s_free[k], offset=k * n.GROUPS, length=n.GROUPS),
+                        )
+                    ]))
+            else:
+                for k in cores:
+                    chains.append(Chain(DMAChannelDir.MM2S, MT_MM2S_R + k,
+                                        [Bd(b, r_full[k], r_free[k], offset=k * tok_r, length=tok_r) for b in r]))
+
+        # Core MS0 streams [h_0 | y_0 | h_1 | y_1 | ...] when WRITE_H, else [y_0 | y_1 | ...].
+        out_words = n.OUT_ROW_BYTES // 4
+        y_words = n.Y_ROW_BYTES // 4
+        h_words = n.H_ROW_BYTES // 4
+        tok_out = n.GROUPS * out_words
+        slot_out = max(65536, ((n.CORES * tok_out * 4 + 65535) // 65536) * 65536)
+        out = [buffer(mt, vector(n.CORES * tok_out, np.int32), name=f"ra_mt_out{i}_{c}",
+                      address=addr + i * (slot_out + 192)) for i in range(SLOTS)]
         out_free, out_full = [lock(mt, init=SLOTS) for _ in cores], [lock(mt, init=0) for _ in cores]
         out_mid = [lock(mt, init=0) for _ in cores] if n.WRITE_H else None
 
-        def d_part(b, k, acq, rel):
-            return Bd(b, acq[k], rel[k], offset=k * n.D, length=n.D)
-
-        def out_part(b, k, acq, rel):
-            return Bd(b, acq[k], rel[k], offset=k * n.OUT_LEN, length=n.OUT_LEN)
-
-        def out_half(b, k, acq, rel, h):
-            return Bd(b, acq[k], rel[k], offset=k * n.OUT_LEN + h * n.OUT_H_OFFSET, length=n.D)
-
-        chains = [
-            Chain(DMAChannelDir.S2MM, MT_S2MM_X, [d_part(b, k, x_free, x_full) for b in x for k in cores]),
-            Chain(DMAChannelDir.S2MM, MT_S2MM_R, [d_part(b, k, r_free, r_full) for b in r for k in cores]),
-        ]
         if n.WRITE_H:
-            chains += [
-                Chain(DMAChannelDir.MM2S, MT_MM2S_OUT_Y, [out_half(b, k, out_full, out_mid, 0) for b in out for k in cores]),
-                Chain(DMAChannelDir.MM2S, MT_MM2S_OUT_H, [out_half(b, k, out_mid, out_free, 1) for b in out for k in cores]),
-            ]
+            if n.GROUPS == 1:
+                chains += [
+                    Chain(DMAChannelDir.MM2S, MT_MM2S_OUT_Y,
+                          [Bd(b, out_full[k], out_mid[k], offset=k * tok_out + h_words, length=y_words)
+                           for b in out for k in cores]),
+                    Chain(DMAChannelDir.MM2S, MT_MM2S_OUT_H,
+                          [Bd(b, out_mid[k], out_free[k], offset=k * tok_out, length=h_words)
+                           for b in out for k in cores]),
+                ]
+            else:
+                chains += [
+                    Chain(DMAChannelDir.MM2S, MT_MM2S_OUT_Y,
+                          [Bd(b, out_full[k], out_mid[k], offset=k * tok_out + h_words,
+                              length=n.GROUPS * y_words, sizes=(n.GROUPS, y_words), strides=(out_words, 1))
+                           for b in out for k in cores]),
+                    Chain(DMAChannelDir.MM2S, MT_MM2S_OUT_H,
+                          [Bd(b, out_mid[k], out_free[k], offset=k * tok_out,
+                              length=n.GROUPS * h_words, sizes=(n.GROUPS, h_words), strides=(out_words, 1))
+                           for b in out for k in cores]),
+                ]
         else:
-            chains += [
-                Chain(DMAChannelDir.MM2S, MT_MM2S_OUT_Y, [out_part(b, k, out_full, out_free) for b in out for k in cores]),
-            ]
+            chains.append(Chain(DMAChannelDir.MM2S, MT_MM2S_OUT_Y,
+                                [Bd(b, out_full[k], out_free[k], offset=k * tok_out, length=tok_out)
+                                 for b in out for k in cores]))
         for k in cores:
-            chains += [
-                Chain(DMAChannelDir.MM2S, MT_MM2S_X + k, [d_part(b, k, x_full, x_free) for b in x]),
-                Chain(DMAChannelDir.MM2S, MT_MM2S_R + k, [d_part(b, k, r_full, r_free) for b in r]),
-                Chain(DMAChannelDir.S2MM, MT_S2MM_OUT[k], [out_part(b, k, out_free, out_full) for b in out]),
-            ]
+            chains.append(Chain(DMAChannelDir.S2MM, MT_S2MM_OUT[k],
+                                [Bd(b, out_free[k], out_full[k], offset=k * tok_out, length=tok_out) for b in out]))
 
         @memtile_dma(mt)
         def _(block):
@@ -207,15 +294,19 @@ def design(n, trace_size=0):
 
     @device(AIEDevice.npu3)
     def _():
-        if n.WRITE_H:
+        if n.HAS_SCALE:
+            row_fn = external_func("rms_add_scaled_row",
+                                   inputs=[row_ty, row_ty, row_ty, row_ty, s_ty, s_ty, row_ty, w_ty, np.int32, pp_ty, rtp_ty],
+                                   link_with="rms_add.o")
+        elif n.HAS_R:
             row_fn = external_func("rms_add_row",
-                                   inputs=[row_ty, row_ty, row_ty, row_ty, out_ty, out_ty, row_ty, pp_ty],
+                                   inputs=[row_ty, row_ty, row_ty, row_ty, row_ty, w_ty, np.int32, pp_ty],
                                    link_with="rms_add.o")
         else:
-            row_fn = external_func("rms_add_noh_row",
-                                   inputs=[row_ty, row_ty, row_ty, row_ty, out_ty, out_ty, row_ty, row_ty, pp_ty],
+            row_fn = external_func("rms_add_norm_only_row",
+                                   inputs=[row_ty, row_ty, w_ty, np.int32, pp_ty],
                                    link_with="rms_add.o")
-        rms_add_take_w = external_func("rms_add_take_w", inputs=[row_ty, row_ty, row_ty, pp_ty], link_with="rms_add.o")
+        take_w = external_func("rms_add_take_w", inputs=[row_ty, row_ty, w_ty, np.int32, pp_ty], link_with="rms_add.o")
         zero_int32 = external_func("zero_int32", inputs=[pp_ty, np.int32], link_with="rms_add.o")
 
         shims = [tile(c, 0) for c in range(n.COLS)]
@@ -225,25 +316,28 @@ def design(n, trace_size=0):
         for c, shim in enumerate(shims):
             shim.attributes["controller_id"] = AttrBuilder.get("PacketInfoAttr")([0, c])
         for c, shim in enumerate(shims):
-            dest = shims[0]
             for channel in (0, 1):
                 packetflow(c, shim, WireBundle.Control32, channel,
-                           [{"dest": dest, "port": WireBundle.Controller32, "channel": 0}])
+                           [{"dest": shims[0], "port": WireBundle.Controller32, "channel": 0}])
         if not trace_size:
             for c in range(n.COLS):
                 launch_routes(shims[c], mems[c], cores[c], c)
 
         for c in range(n.COLS):
             for k in range(n.CORES):
-                core_tile(cores[c][k], c, k, row_fn, rms_add_take_w, zero_int32)
+                core_tile(cores[c][k], c, k, row_fn, take_w, zero_int32)
             mem_tile(mems[c], c)
 
             dma_flow(shims[c], n.SHIM_MM2S_X, mems[c], MT_S2MM_X)
-            dma_flow(shims[c], n.SHIM_MM2S_R, mems[c], MT_S2MM_R)
+            if n.HAS_R:
+                dma_flow(shims[c], n.SHIM_MM2S_R, mems[c], MT_S2MM_R)
+            if n.HAS_SCALE:
+                dma_flow(shims[c], n.SHIM_MM2S_S, mems[c], MT_S2MM_S)
             for k in range(n.CORES):
                 dma_flow(mems[c], MT_MM2S_X + k, cores[c][k], CT_S2MM_X)
-                dma_flow(mems[c], MT_MM2S_R + k, cores[c][k], CT_S2MM_R)
-                dma_flow(cores[c][k], CT_MM2S_OUT, mems[c], MT_S2MM_OUT[k])
+                if n.HAS_R:
+                    dma_flow(mems[c], MT_MM2S_R + k, cores[c][k], CT_S2MM_R)
+                flow(cores[c][k], WireBundle.Core, 0, mems[c], WireBundle.DMA, MT_S2MM_OUT[k])
             dma_flow(mems[c], MT_MM2S_OUT_Y, shims[c], n.SHIM_S2MM_OUT_Y)
             if n.WRITE_H:
                 dma_flow(mems[c], MT_MM2S_OUT_H, shims[c], n.SHIM_S2MM_OUT_H)
@@ -261,7 +355,8 @@ def design(n, trace_size=0):
         groups = (L + n.CORES - 1) // n.CORES
         for c in range(n.COLS):
             shim_dma_allocation(f"ra_shim_x_{c}", shims[c], DMAChannelDir.MM2S, n.SHIM_MM2S_X)
-            shim_dma_allocation(f"ra_shim_r_{c}", shims[c], DMAChannelDir.MM2S, n.SHIM_MM2S_R)
+            if n.HAS_R:
+                shim_dma_allocation(f"ra_shim_r_{c}", shims[c], DMAChannelDir.MM2S, n.SHIM_MM2S_R)
             shim_dma_allocation(f"ra_shim_out_y_{c}", shims[c], DMAChannelDir.S2MM, n.SHIM_S2MM_OUT_Y)
             if n.WRITE_H:
                 shim_dma_allocation(f"ra_shim_out_h_{c}", shims[c], DMAChannelDir.S2MM, n.SHIM_S2MM_OUT_H)
@@ -286,8 +381,9 @@ def design(n, trace_size=0):
                 npu_dma_memcpy_nd(metadata=f"ra_shim_x_{c}", bd_id=n.SHIM_BD_W, mem=w,
                                   sizes=[1, 1, n.CORES + pad, n.D], strides=[0, 0, 0, 1])
                 if pad:
-                    npu_dma_memcpy_nd(metadata=f"ra_shim_r_{c}", bd_id=n.SHIM_BD_R_PAD, mem=r, offsets=[0, 0, 0, at],
-                                      sizes=[1, 1, pad, n.D], strides=[0, 0, 0, 1])
+                    if n.HAS_R:
+                        npu_dma_memcpy_nd(metadata=f"ra_shim_r_{c}", bd_id=n.SHIM_BD_R_PAD, mem=r, offsets=[0, 0, 0, at],
+                                          sizes=[1, 1, pad, n.D], strides=[0, 0, 0, 1])
                     npu_dma_memcpy_nd(metadata=f"ra_shim_out_y_{c}", bd_id=n.SHIM_BD_OUT_Y_PAD, mem=out,
                                       offsets=[0, 0, 0, at], sizes=[1, 1, pad, n.D], strides=[0, 0, 0, 1])
                     if n.WRITE_H:
@@ -295,8 +391,9 @@ def design(n, trace_size=0):
                                           offsets=[0, 0, 0, L * n.D + at], sizes=[1, 1, pad, n.D], strides=[0, 0, 0, 1])
                 npu_dma_memcpy_nd(metadata=f"ra_shim_x_{c}", bd_id=n.SHIM_BD_X, mem=x, offsets=[0, 0, 0, at],
                                   sizes=[1, count, 1, n.D], strides=[0, n.D, 0, 1])
-                npu_dma_memcpy_nd(metadata=f"ra_shim_r_{c}", bd_id=n.SHIM_BD_R, mem=r, offsets=[0, 0, 0, at],
-                                  sizes=[1, count, 1, n.D], strides=[0, n.D, 0, 1])
+                if n.HAS_R:
+                    npu_dma_memcpy_nd(metadata=f"ra_shim_r_{c}", bd_id=n.SHIM_BD_R, mem=r, offsets=[0, 0, 0, at],
+                                      sizes=[1, count, 1, n.D], strides=[0, n.D, 0, 1])
                 npu_dma_memcpy_nd(metadata=f"ra_shim_out_y_{c}", bd_id=n.SHIM_BD_OUT_Y, mem=out, offsets=[0, 0, 0, at],
                                   sizes=[1, 1, count, n.D], strides=[0, 0, n.D, 1], issue_token=True)
                 if n.WRITE_H:
