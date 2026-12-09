@@ -15,11 +15,13 @@
 #include <utility>
 
 namespace {
-/// \brief serving minicpm-v-4.7-q80: parallel shots (8 slots), the one-parse chat body and vision groups of 8 are on
-///        unless the caller set FLM_MINICPM_V_BATCH / FLM_MINICPM_V_PARSE_ONCE / FLM_MINICPM_V_VISION_AHEAD; any other
-///        model keeps today's defaults (all off)
-void minicpm_v_q80_serve_defaults(const std::string& model_tag) {
-    if (std::string_view(model_tag).rfind("minicpm-v-4.7-q80", 0) != 0) return;
+/// \brief serving a minicpm-v-4.7-q80 family model (under any tag): parallel shots (8 slots), the one-parse chat body
+///        and vision groups of 8 are on unless the caller set FLM_MINICPM_V_BATCH / FLM_MINICPM_V_PARSE_ONCE /
+///        FLM_MINICPM_V_VISION_AHEAD; any other model keeps today's defaults (all off)
+void minicpm_v_q80_serve_defaults(const model_list& models, const std::string& model_tag) {
+    const nlohmann::json info = models.get_model_info(model_tag).second;
+    const std::string family = info.value("details", nlohmann::json::object()).value("family", std::string());
+    if (family != "minicpm-v-4.7-q80") return;
     const std::pair<const char*, const char*> defaults[] = {{"FLM_MINICPM_V_BATCH", "8"},
                                                               {"FLM_MINICPM_V_PARSE_ONCE", "1"},
                                                               {"FLM_MINICPM_V_VISION_AHEAD", "8"}};
@@ -42,7 +44,7 @@ void minicpm_v_q80_serve_defaults(const std::string& model_tag) {
 ///@return the server
 std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader& downloader, program_args_t& args,
                                             flm_rt::device* npu_device) {
-    minicpm_v_q80_serve_defaults(args.model_tag);
+    minicpm_v_q80_serve_defaults(models, args.model_tag);
     if (const int slots = RestHandler::minicpm_v_batch_slots(); slots >= 2 && !args.socket_given) {
         // one connection for every request the server may hold: the batch's shared leases plus the waiting queue
         const size_t wanted = static_cast<size_t>(2 * slots + 2) + args.max_npu_queue;
