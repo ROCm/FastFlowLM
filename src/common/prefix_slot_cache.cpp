@@ -122,7 +122,7 @@ PrefixSlotCache::heads_t PrefixSlotCache::plan_heads(const std::vector<int>& ful
     // prompts with the same few-shot examples do. A chat turn only continues the turn before, and would pay for the
     // pass every turn. It also has to add enough over the boundary slot and over the slot this prompt resumed from to
     // be worth a slot.
-    heads.save_history = split && heads.history > 0 && heads.history < full_tokens.size() && heads.history >= heads.boundary + min_end_gain &&
+    heads.save_history = split && heads.history > match_len && heads.history < full_tokens.size() && heads.history >= heads.boundary + min_end_gain &&
                          heads.history >= match_len + min_end_gain && forked(full_tokens, heads.history) && fits(heads.history);
     return heads;
 }

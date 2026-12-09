@@ -268,6 +268,25 @@ void test_chat_saves_no_history() {
     CHECK(resume(cache, cat(history2, seq(10000, 30))) == history2.size());
 }
 
+void test_end_slot_after_longest_head() {
+    std::printf("an end slot keeps only the rows after the longest head a slot holds: the history when one holds it, else the boundary\n");
+    fake_engine e;
+    PrefixSlotCache cache = make(e, 100000, 8);
+    const auto history = seq(1, 2000);                         // system + tools up to 600, then few-shot examples
+    const auto p1 = cat(history, seq(5000, 100));
+    cache.begin_report();
+    prefill(cache, e, p1, 600, history.size());                // no prompt before it: B, E1 from row 600
+    auto rep = cache.report();
+    CHECK(rep.saved.size() == 2 && rep.saved[1].kv_from == 600);
+    const auto p2 = cat(history, seq(6000, 100));
+    CHECK(resume(cache, p2) == 600);
+    cache.begin_report();
+    prefill(cache, e, p2, 600, history.size(), 600);           // forked from p1: H, E2 from row 2000
+    rep = cache.report();
+    CHECK(rep.saved.size() == 2 && rep.saved[0].boundary && rep.saved[0].tokens == static_cast<int>(history.size()));
+    CHECK(rep.saved[1].kv_from == static_cast<int>(history.size()));
+}
+
 void test_find_user_turns() {
     std::printf("user turns are found by all of their marker tokens: the first and the last one, none at position 0\n");
     const std::vector<int> marker = {50000, 50001};
@@ -333,6 +352,14 @@ void test_plan_heads() {
     cache.set_last_prompt(seq(1, 1500));
     h = cache.plan_heads(prompt, turns, 0, true);
     CHECK(h.save_boundary && !h.save_history);
+    // --prefix-min-gain 0: resumed at the history, the prompt has nothing to read before it, so it is not saved again
+    fake_engine e0;
+    PrefixSlotCache gain0 = make(e0, 100000, 8, 0);
+    gain0.set_last_prompt(cat(seq(1, 2000), seq(6000, 100)));
+    h = gain0.plan_heads(prompt, turns, 2000, true);
+    CHECK(!h.save_boundary && !h.save_history);
+    h = gain0.plan_heads(prompt, turns, 600, true);
+    CHECK(!h.save_boundary && h.save_history);
 }
 
 void test_head_not_kept_not_split() {
@@ -609,6 +636,7 @@ int main() {
     test_boundary_kept_for_dependents();
     test_shared_history();
     test_chat_saves_no_history();
+    test_end_slot_after_longest_head();
     test_find_user_turns();
     test_forked();
     test_plan_heads();
