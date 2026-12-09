@@ -78,7 +78,7 @@ Err compare(const uint16_t *y, const uint16_t *ref, const std::vector<double> &r
 /// The bf16 CPU reference at the package's D: y = bf16(act(sum_k w[k] xs[t + k])) in fp32, act silu (ACT_SILU, the
 /// arithmetic of cpux::conv1d_silu, which has the Qwen3.6 D only) or none; state updated in place.
 void conv1d_ref(const uint16_t *x, const uint16_t *w, int L, uint16_t *state, uint16_t *y) {
-  constexpr int C = conv1d::D, TAPS = conv1d::TAPS, STATE = conv1d::STATE_ROWS;
+  constexpr int C = conv1d::D, TAPS = conv1d::TAPS, DILATION = conv1d::DILATION, STATE = conv1d::STATE_ROWS;
   std::vector<uint16_t> xs((size_t)(L + STATE) * C);
   std::memcpy(xs.data(), state, (size_t)STATE * C * 2);
   std::memcpy(xs.data() + (size_t)STATE * C, x, (size_t)L * C * 2);
@@ -87,7 +87,7 @@ void conv1d_ref(const uint16_t *x, const uint16_t *w, int L, uint16_t *state, ui
     for (int ch = 0; ch < C; ++ch) {
       float sum = 0.0f;
       for (int k = 0; k < TAPS; ++k)
-        sum += cpux::from_bf16(w[(size_t)k * C + ch]) * cpux::from_bf16(xs[(size_t)(t + k) * C + ch]);
+        sum += cpux::from_bf16(w[(size_t)k * C + ch]) * cpux::from_bf16(xs[(size_t)(t + k * DILATION) * C + ch]);
       if constexpr (conv1d::ACT == conv1d::ACT_SILU)
         sum = sum / (1.0f + std::exp(-sum));
       y[(size_t)t * C + ch] = cpux::to_bf16(sum);
@@ -136,8 +136,8 @@ int main(int argc, char **argv) {
   npu_utils::npu_app_manager npu(device, package);
   std::mt19937 gen(5);
   std::normal_distribution<float> nd(0, 1);
-  constexpr int C = conv1d::D, TAPS = conv1d::TAPS, STATE = conv1d::STATE_ROWS;
-  std::printf("conv1d: D %d, TAPS %d, ACTIVATION %s\n", C, TAPS, conv1d::ACTIVATION);
+  constexpr int C = conv1d::D, TAPS = conv1d::TAPS, DILATION = conv1d::DILATION, STATE = conv1d::STATE_ROWS;
+  std::printf("conv1d: D %d, TAPS %d, DILATION %d, ACTIVATION %s\n", C, TAPS, DILATION, conv1d::ACTIVATION);
   struct Case {
     int L;
     bool outliers;
@@ -200,7 +200,7 @@ int main(int argc, char **argv) {
         for (int ch = 0; ch < C; ++ch) {
           double s = 0;
           for (int k = 0; k < TAPS; ++k) {
-            const int row = t + k; // row 0..STATE-1 is the state
+            const int row = t + k * DILATION; // row 0..STATE-1 is the state
             const double v = row < STATE ? cpux::from_bf16(c.state0[(size_t)row * C + ch])
                                          : cpux::from_bf16(x[(size_t)(row - STATE) * C + ch]);
             s += (double)cpux::from_bf16(w[(size_t)k * C + ch]) * v;
@@ -334,7 +334,7 @@ int main(int argc, char **argv) {
         for (int ch = 0; ch < C; ++ch) {
           double s = 0;
           for (int k = 0; k < TAPS; ++k) {
-            const int row = t + k;
+            const int row = t + k * DILATION;
             const double v = row < STATE ? cpux::from_bf16(vc.state0[(size_t)row * C + ch])
                                          : cpux::from_bf16(xp[(size_t)(row - STATE) * C + ch]);
             s += (double)cpux::from_bf16(wp[(size_t)k * C + ch]) * v;

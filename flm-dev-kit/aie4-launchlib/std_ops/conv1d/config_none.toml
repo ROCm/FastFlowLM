@@ -1,16 +1,8 @@
-# conv1d/bf16/config_none.toml -- the same numbers as config.toml, with no activation (y = the conv sum).
+# conv1d/config_none.toml -- same numbers as config.toml, with no activation (y = conv sum).
 #
-# Test of the "none" version: make test CONFIG=$PWD/config_none.toml OP_BLD=$PWD/build/none
-# The file must have each key below and no other key.
+# Test: make -C conv1d test CONFIG=$PWD/config_none.toml OP_BLD=$PWD/build/none
 
-# Channels of the conv (q | k | v). A multiple of 32 * 4 (vector * cores in a
-# column).
 D = 8192
-
-# Taps of the conv. The state has TAPS - 1 rows.
 TAPS = 4
-
-# Function after the conv: "silu" (y = silu(sum), the linear attention of
-# Qwen3.6) or "none" (y = sum, a plain depthwise conv). Fixed at build time:
-# one kernel a build. conv1d/bf16/config_none.toml builds the "none" version.
+DILATION = 1
 ACTIVATION = "none"

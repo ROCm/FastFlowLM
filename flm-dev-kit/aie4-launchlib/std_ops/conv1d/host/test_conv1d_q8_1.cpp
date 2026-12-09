@@ -28,7 +28,7 @@ using q8_1_ref::u2f;
 
 namespace {
 
-constexpr int C = cm::D, TAPS = cm::TAPS, STATE = cm::STATE_ROWS;
+constexpr int C = cm::D, TAPS = cm::TAPS, DILATION = cm::DILATION, STATE = cm::STATE_ROWS;
 constexpr size_t YB = cm::Y_ROW_BYTES;
 
 float fmul(float a, float b) { volatile float r = ftz(a) * ftz(b); return ftz(r); }
@@ -65,7 +65,7 @@ void conv_ref(const uint16_t *x, const uint16_t *w, int L, uint16_t *state, floa
     for (int ch = 0; ch < C; ++ch) {
       float s = fmul(from_bf16(w[ch]), from_bf16(xs[(size_t)t * C + ch]));
       for (int k = 1; k < TAPS; ++k)
-        s = ffma(from_bf16(w[(size_t)k * C + ch]), from_bf16(xs[(size_t)(t + k) * C + ch]), s);
+        s = ffma(from_bf16(w[(size_t)k * C + ch]), from_bf16(xs[(size_t)(t + k * DILATION) * C + ch]), s);
       y[(size_t)t * C + ch] = act_core(s);
     }
   std::memcpy(state, xs.data() + (size_t)L * C, (size_t)STATE * C * 2);
@@ -128,7 +128,7 @@ int main(int argc, char **argv) {
   npu_utils::npu_app_manager npu(device, package);
   std::mt19937 gen(5);
   std::normal_distribution<float> nd(0, 1);
-  std::printf("conv1d_q8_1: D %d, TAPS %d, ACTIVATION %s, y row %zu B, core widths %d %d %d\n", C, TAPS,
+  std::printf("conv1d_q8_1: D %d, TAPS %d, DILATION %d, ACTIVATION %s, y row %zu B, core widths %d %d %d\n", C, TAPS, DILATION,
               cm::ACTIVATION, YB, cm::COL_WIDTH[0], cm::COL_WIDTH[1], cm::COL_WIDTH[2]);
 
   struct Case {
@@ -199,7 +199,7 @@ int main(int argc, char **argv) {
         for (int ch = 0; ch < C; ++ch) {
           double s = 0;
           for (int k = 0; k < TAPS; ++k) {
-            const int row = t + k;
+            const int row = t + k * DILATION;
             const double v = row < STATE ? from_bf16(c.state0[(size_t)row * C + ch])
                                          : from_bf16(x[(size_t)(row - STATE) * C + ch]);
             s += (double)from_bf16(w[(size_t)k * C + ch]) * v;

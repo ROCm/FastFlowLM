@@ -1,9 +1,9 @@
 # conv1d — causal depthwise conv1d + SiLU (gated DeltaNet's short conv), 12 cores
 
-`y[t][c] = act(sum_k w[k][c] xs[t+k][c])`, `act` = `ACTIVATION` in `config.toml`: `"silu"` (default) or `"none"`
-(y = the sum; build with `config_none.toml`). `xs = [state (3 rows); x (L rows)]`,
-8192 channels (q | k | v), kernel 4, `w[3]` on the newest row; the last 3 rows
-of `xs` go back into the conv cache. One app for decode (L = 1) and prefill
+`y[t][c] = act(sum_{k=0..TAPS-1} w[k][c] xs[t + k * DILATION][c])`, `act` = `ACTIVATION` in `config.toml`: `"silu"` (default) or `"none"`
+(y = the sum; build with `config_none.toml`). `DILATION` defaults to `1` (`config_d3.toml` sets `DILATION = 3` for Qwen4 PLE).
+`STATE_ROWS = (TAPS - 1) * DILATION`, `xs = [state (STATE_ROWS rows); x (L rows)]`,
+`w[TAPS - 1]` on the newest row; the last `STATE_ROWS` rows of `xs` go back into the conv cache. One app for decode (L = 1) and prefill
 (any L: the x and y BDs count the rows in the D3 dimension, which has no size field; tested to L 65536). Kernel: `kernel/conv1d.cc` + `kernel/asm/cv_conv2.s`: two rows at a time, as four short loops
 over the 2 rows (conv in hand asm, 1 + exp2, seed of 1 / d, Newton step and y), the fp32 rows in L1
 between the loops: Peano does not software-pipeline one long fp32 chain (it had 41 cycles a
@@ -56,9 +56,9 @@ A core reads its RTP word when its w rows are there, so the host writes the RTP 
 
 | | sizes | state |
 |---|---|---|
-| tuned | D 8192, TAPS 4 (this model) | measured below |
-| general | D = a multiple of 128 (whole 32-lane steps on the 4 cores of a column), 4608 <= D <= 24576 (a core has 12 or more steps; ring + work rows fit L1: 60 B a channel of a core), TAPS 4 | built from the config (widths `COL_WIDTH`, bases `COL_BASE`); not run on hardware in this pass; the test needs the CPU reference of the model (`static_assert` on D) |
-| not supported | TAPS other than 4 (the asm conv and the w layout are 4 taps), D not a multiple of 128 | `conv1d_design.py` stops with a message |
+| tuned | D 8192, TAPS 4, DILATION 1 (`cv_conv2` / `cv_conv4`) or DILATION > 1 (`cv_conv2_d`, e.g. `config_d3.toml` DILATION 3) | verified on HW (`bf16`, `mxint8`, `q8_1`; see `NOTES.md` §12) |
+| general | D = a multiple of 128 (`bf16`/`mxint8`) or 256 (`q8_1`), `TAPS >= 2`, `DILATION >= 1` while ring + state + work fit 32 KiB/bank L1 (`pass_conv1_gen` fallback when `TAPS != 4`) | `TAPS=3, DILATION=2` verified on HW (`bf16`, `mxint8`) |
+| not supported | `(TAPS, DILATION, D)` exceeding 32 KiB per core L1 bank, or `D` unaligned | design script stops with a clear message |
 
 ## Measured (HW, 2026-11-11, `make test`: 1 cold + 100 reruns, median of 5; A/B interleaved with the build of 2026-11-10)
 

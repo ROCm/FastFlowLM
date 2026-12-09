@@ -30,12 +30,20 @@ struct ConvArgs {
   const bf16 *w, *x0, *x1, *x2, *x3, *x4;
 };
 
+struct Conv2DArgs {
+  float *s0, *s1;
+  const bf16 *w;
+  const bf16 *a0, *a1, *a2, *a3;
+  const bf16 *b0, *b1, *b2, *b3;
+};
+
 extern "C" void cv_conv2(const ConvArgs *a, int32_t n);
 extern "C" void cv_conv4(const ConvArgs *a0, const ConvArgs *a1, int32_t n);
+extern "C" void cv_conv2_d(const Conv2DArgs *a, int32_t n);
 static_assert(W_MIN / VEC >= 12, "cv_conv2 requires n >= 12");
 static_assert(STEP_ROWS == 4, "step4 uses 4 rows per step");
 static_assert(W_MIN >= 512 && W_MIN % 256 == 0, "W_MIN must be a multiple of 256");
-static_assert(XB % 4 == 0 && (STATE_ROWS + 1) % 4 == 0, "xb rows never wrap within a 4-row step");
+static_assert(XB % 4 == 0 && (STATE_ROWS + XB_OFF) % 4 == 0, "xb rows never wrap within a 4-row step");
 
 __attribute__((noinline)) void pass_conv1(float *restrict s, const bf16 *restrict x0, const bf16 *restrict x1,
                                           const bf16 *restrict x2, const bf16 *restrict x3,
@@ -50,6 +58,19 @@ __attribute__((noinline)) void pass_conv1(float *restrict s, const bf16 *restric
     x0 += VEC; x1 += VEC; x2 += VEC; x3 += VEC;
     w += 4 * VEC;
     s += VEC;
+  }
+}
+
+__attribute__((noinline)) static void pass_conv1_gen(float *restrict s, const bf16 *const *xp,
+                                                     const bf16 *restrict w, int n) {
+#pragma clang loop min_iteration_count(W_MIN / VEC)
+  for (int i = 0; i < n; i++) {
+    accf acc = aie::mul(aie::load_v<VEC>(xp[0] + i * VEC), aie::load_v<VEC>(w));
+#pragma clang loop unroll(full)
+    for (int k = 1; k < TAPS; k++)
+      acc = aie::mac(acc, aie::load_v<VEC>(xp[k] + i * VEC), aie::load_v<VEC>(w + k * VEC));
+    aie::store_v(s + i * VEC, acc.to_vector<float>());
+    w += TAPS * VEC;
   }
 }
 
@@ -141,7 +162,7 @@ struct Rows {
   int W;
   int xs;
 
-  bf16 *x(int i) const { return xb + (unsigned)(i + 1) % XB * W; }
+  bf16 *x(int i) const { return xb + (unsigned)(i + XB_OFF) % XB * W; }
   const uint8_t *slot(int t) const { return ring + (unsigned)(pp[PP_IDX_RING] + t) % RING * xs; }
 };
 
@@ -158,22 +179,45 @@ static inline void take_rows(const Rows &rows, int t0, int k) {
 
 struct Step {
   ConvArgs a[2];
+  Conv2DArgs ad[2];
   const uint8_t *xs;
   bf16 *xd;
   int n1;
+  int t0;
 };
-static_assert(RING == XB, "one step table of XB / 4 steps covers the ring and xb");
+static_assert(XB % RING == 0, "one step table of XB / 4 steps covers the ring and xb");
 
 __attribute__((always_inline)) inline void step4(const Rows &rows, const Step &st, const bf16 *w, int m, int k) {
   const int n = rows.W / VEC, ng = rows.W / 256;
-  if (m == 4)
-    cv_conv4(&st.a[0], &st.a[1], n);
-  else {
-    if (m >= 2)
-      cv_conv2(&st.a[0], n);
-    if (m & 1) {
-      const ConvArgs &a = st.a[m / 2];
-      pass_conv1(a.s0, a.x0, a.x1, a.x2, a.x3, w, n);
+  if constexpr (TAPS == 4 && DILATION == 1) {
+    if (m == 4)
+      cv_conv4(&st.a[0], &st.a[1], n);
+    else {
+      if (m >= 2)
+        cv_conv2(&st.a[0], n);
+      if (m & 1) {
+        const ConvArgs &a = st.a[m / 2];
+        pass_conv1(a.s0, a.x0, a.x1, a.x2, a.x3, w, n);
+      }
+    }
+  } else if constexpr (TAPS == 4) {
+    if (m == 4) {
+      cv_conv2_d(&st.ad[0], n);
+      cv_conv2_d(&st.ad[1], n);
+    } else {
+      if (m >= 2)
+        cv_conv2_d(&st.ad[0], n);
+      if (m & 1) {
+        const Conv2DArgs &a = st.ad[m / 2];
+        pass_conv1(a.s0, a.a0, a.a1, a.a2, a.a3, w, n);
+      }
+    }
+  } else {
+    for (int r = 0; r < m; r++) {
+      const bf16 *xp[TAPS];
+      for (int tap = 0; tap < TAPS; tap++)
+        xp[tap] = rows.x(st.t0 + r + tap * DILATION);
+      pass_conv1_gen(rows.s + r * rows.W, xp, w, n);
     }
   }
   if constexpr (ACT == ACT_SILU)
@@ -203,10 +247,26 @@ void conv_launch(const Rows &rows, const bf16 *restrict w, bf16 *restrict st, co
   Step steps[XB / 4];
   for (int j = 0; j < XB / 4; j++) {
     const int t = 4 * j, r = (unsigned)(rows.pp[PP_IDX_RING] + t + 4) % RING;
-    steps[j] = {{{rows.s, rows.s + rows.W, w, rows.x(t), rows.x(t + 1), rows.x(t + 2), rows.x(t + 3), rows.x(t + 4)},
-                 {rows.s + 2 * rows.W, rows.s + 3 * rows.W, w, rows.x(t + 2), rows.x(t + 3), rows.x(t + 4),
-                  rows.x(t + 5), rows.x(t + 6)}},
-                rows.slot(t + 4), rows.x(t + 4 + STATE_ROWS), RING - r < 4 ? RING - r : 4};
+    steps[j].xs = rows.slot(t + 4);
+    steps[j].xd = rows.x(t + 4 + STATE_ROWS);
+    steps[j].n1 = RING - r < 4 ? RING - r : 4;
+    steps[j].t0 = t;
+    if constexpr (TAPS == 4 && DILATION == 1) {
+      steps[j].a[0] = {rows.s, rows.s + rows.W, w, rows.x(t), rows.x(t + 1), rows.x(t + 2), rows.x(t + 3),
+                       rows.x(t + 4)};
+      steps[j].a[1] = {rows.s + 2 * rows.W, rows.s + 3 * rows.W, w, rows.x(t + 2), rows.x(t + 3), rows.x(t + 4),
+                       rows.x(t + 5), rows.x(t + 6)};
+    } else if constexpr (TAPS == 4) {
+      steps[j].ad[0] = {rows.s, rows.s + rows.W, w,
+                        rows.x(t), rows.x(t + DILATION), rows.x(t + 2 * DILATION), rows.x(t + 3 * DILATION),
+                        rows.x(t + 1), rows.x(t + 1 + DILATION), rows.x(t + 1 + 2 * DILATION),
+                        rows.x(t + 1 + 3 * DILATION)};
+      steps[j].ad[1] = {rows.s + 2 * rows.W, rows.s + 3 * rows.W, w,
+                        rows.x(t + 2), rows.x(t + 2 + DILATION), rows.x(t + 2 + 2 * DILATION),
+                        rows.x(t + 2 + 3 * DILATION),
+                        rows.x(t + 3), rows.x(t + 3 + DILATION), rows.x(t + 3 + 2 * DILATION),
+                        rows.x(t + 3 + 3 * DILATION)};
+    }
   }
   acquire_greater_equal(lk.h_cons, 2);
   const int L = rtp[RTP_IDX_ROW_COUNT], V = rtp[RTP_IDX_VALID];

@@ -378,3 +378,41 @@ Measured on HW (2026-11-28, `D = 8192, TAPS = 4`, PM `12,168 B` silu / `8,804 B`
 | `mxint8` silu after (`1c+20r`, `LAUNCHES=20`, med of 7) | 81.4 us (55.6 GB/s) | 306.3 us (59.1 GB/s) | **575.3 us (62.9 GB/s)** (was 630.5) | **1112.5 us (65.0 GB/s)** | **2162.6 us (66.9 GB/s)** | **17179.3 us (67.4 GB/s)** |
 | `mxint8` `ACTIVATION=none` (`1c+20r`, med of 5) | 62.8 us (72.0 GB/s) (was 78.4) | - | **385.2 us (93.9 GB/s)** (was 539.1) | - | - | - |
 | `bf16` `conv1d` silu (`1c+100r` / `>2k: 20r`, med of 5) | 93.8 us (89.4 GB/s) | 331.1 us (101.2 GB/s) | **631.3 us (106.3 GB/s)** | 1273.8 us (105.4 GB/s) | 2511.2 us (106.9 GB/s) | 19807.7 us (108.4 GB/s) |
+
+## 12. 2026-12-09: Native `DILATION >= 1` and general `TAPS >= 2` (`bf16`, `mxint8`, `q8_1`)
+
+Motivation: Qwen4-35B-A3B PLE (`Qwen4MoeTextPLELayer._short_conv`) uses a dilated causal depthwise conv1d
+(`D = 8192`, `TAPS = 4`, `DILATION = 3`, `ACTIVATION = "silu"`, `STATE_ROWS = (TAPS - 1) * DILATION = 9`).
+Added optional `DILATION` (default `1`) and relaxed `TAPS >= 2` across `bf16`, `mxint8`, and `q8_1`, with
+`config_d3.toml` for the Qwen4 PLE shape (`STATE_ROWS = 9`).
+
+Key changes:
+1. **Hand-scheduled `cv_conv2_d` (`kernel/asm/gen_conv_asm.py`, `kernel/asm/cv_conv2.s`)**:
+   - 2-row 4-tap dilated conv1d (`II = 8` cycles = 4.00 cyc/vec, 100 % V-slot bound, `lc = n - 2`, zero stack frame).
+   - Uses `p2, p4, p6, p7` for Row A taps and `p3, p5`, plus modifier toggle pairs `(m2, m3)` on `p6` and `(m4, m5)` on `p7`
+     to step between Row A and Row B for taps 2 and 3 (8 independent row pointers). Saves `p6, p7, m5, r8` in `r28, r29, r27, r26`.
+   - **HW rule found (verified 2026-12-09, AIE4 HW bisect)**: pairing `lda p3, [p0, #0]` with `mov m1, r1` in the same bundle
+     failed to write `p3` (leaving `p3` at its entry value from `rows2`), replacing Row B tap 0 with `b3`. Loading `p3` at
+     `[p0, #28]` in an unpaired bundle before `padda` fixed it cleanly.
+2. **Design & L1 ring generalization**:
+   - `bf16` (`iron/conv1d_design.py`): `RING` = next power of 2 `>= max(8, TAPS, STATE_ROWS + 2 * STEP_ROWS)` (`8` for d=1, `16` for d=3).
+     When `RING + Y_SLOTS > 16`, uses 1 core-tile BD with `iteration=(RING, W_MAX, 0)` (avoids the 16-BD core-tile limit).
+     Shrunk `r0`/`c_` work buffers to `1 * W_MAX` (they only hold one row at a time) so Bank 0..3 stay `<= 32 KiB` each.
+   - `mxint8` & `q8_1` (`iron/conv1d_mxint8_design.py`, `iron/conv1d_q8_1_design.py`): keep `RING = 8` for DMA BDs;
+     `XB` = smallest multiple of `RING` `>= STATE_ROWS + STEP_ROWS` (`8` for d=1, `16` for d=3), with `XB_OFF = (4 - STATE_ROWS % 4) & 3`
+     so `x[0]` lands at a multiple of 4 (`XB_OFF = 1` for `STATE_ROWS = 3`, `3` for `STATE_ROWS = 9`).
+   - All three designs enforce per-bank 32 KiB L1 checks at build time.
+   - All three kernels dispatch: `TAPS == 4 && DILATION == 1` -> `cv_conv2`/`cv_conv4`, `TAPS == 4 && DILATION > 1` -> `cv_conv2_d`,
+     `TAPS != 4` -> `pass_conv1_gen` + `transpose_w_gen`.
+
+Verified on AIE4 HW (2026-12-09, `make test`, 1 cold + 100/20 reruns, median of 5; all `L = 1..65536`, `mixed`, `valid < L`, `state exact`, `guard ok`):
+
+| design | config (`TAPS, DILATION`) | PM (free) | L = 1 | L = 256 | L = 2048 | L = 65536 | accuracy |
+|---|---|---|---:|---:|---:|---:|---|
+| `bf16` | `4, 3` (`config_d3.toml`) | 8,160 B (7,968 B) | 14.0 us | 97.2 us (86.3 GB/s) | 678.6 us (98.9 GB/s) | **21149 us (101.5 GB/s)** | `cos 0.99999860`, `off 0` |
+| `mxint8` | `4, 3` (`config_d3.toml`) | 14,976 B (1,152 B) | 15.9 us | 88.2 us (49.0 GB/s) | 589.2 us (58.7 GB/s) | **18326 us (60.4 GB/s)** | `blocks off 0`, `cos 0.999928` |
+| `q8_1` | `4, 3` (`config_d3.toml`) | 12,800 B (3,328 B) | 19.7 us | 1033.6 us (4.6 GB/s) | 8145.3 us (4.6 GB/s) | - (tested to 4097) | `cos 0.9999668` |
+| `bf16` | `4, 1` (`config.toml` reg.) | 6,816 B (9,312 B) | 11.8 us | 91.6 us (91.5 GB/s) | 645.5 us (104.0 GB/s) | **20253 us (106.0 GB/s)** | `cos 0.99999860`, `off 0` |
+| `mxint8` | `4, 1` (`config.toml` reg.) | 12,288 B (3,840 B) | 12.7 us | 80.5 us (53.7 GB/s) | 551.1 us (62.8 GB/s) | **17215 us (64.3 GB/s)** | `blocks off 0`, GDN chain PASS |
+| `bf16` | `3, 2` (general fallback) | fits 16 KB | PASS | PASS | PASS | 37139 us (57.8 GB/s) | `cos 0.99999859`, `off 0` |
+| `mxint8` | `3, 2` (general fallback) | 11,392 B (4,736 B) | 13.3 us | 157.5 us (27.5 GB/s) | 1164.7 us (29.7 GB/s) | 36703 us (30.2 GB/s) | `blocks off 0` |

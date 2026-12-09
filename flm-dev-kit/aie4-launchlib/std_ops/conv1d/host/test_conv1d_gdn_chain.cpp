@@ -42,7 +42,7 @@ namespace cm = conv1d_mxint8;
 namespace mx = gdn_prefill_mxint8;
 constexpr int H = mx::V_HEADS, QKH = mx::QK_HEADS, KD = mx::DK, VD = mx::DV, KVD = KD * VD;
 constexpr int CV = 2 * QKH * KD + H * VD, OV = H * VD;
-constexpr int C = cm::D, TAPS = cm::TAPS, STATE = cm::STATE_ROWS;
+constexpr int C = cm::D, TAPS = cm::TAPS, DILATION = cm::DILATION, STATE = cm::STATE_ROWS;
 constexpr size_t YB = cm::Y_ROW_BYTES, XRB = cm::X_ROW_BYTES, OB = (size_t)mx::O_ROW_WORDS * 4;
 constexpr size_t NS = (size_t)H * KVD;
 static_assert(C == CV, "the conv1d_mxint8 channel count D must match gdn qkv channels");
@@ -230,7 +230,7 @@ int main(int argc, char **argv) {
         for (int ch = 0; ch < C; ++ch) {
           double s = 0;
           for (int k = 0; k < TAPS; ++k) {
-            const int row = t + k;
+            const int row = t + k * DILATION;
             const double v = row < STATE ? fb(c.st0[(size_t)row * C + ch]) : fb(c.xbf[(size_t)(row - STATE) * C + ch]);
             s += (double)fb(w[(size_t)k * C + ch]) * v;
           }

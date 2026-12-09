@@ -51,6 +51,9 @@ CONFIG = {
     "TAPS": (int, "Taps of the conv: rows of w."),
     "ACTIVATION": (str, "Function after the conv: \"silu\" or \"none\" (y = the sum)."),
 }
+OPTIONAL_CONFIG = {
+    "DILATION": (int, 1, "Tap spacing (dilation) of the conv in tokens (1 = contiguous)."),
+}
 
 ACTIVATIONS = ("none", "silu")
 
@@ -69,19 +72,23 @@ def make_numbers(config):
     n = Numbers("conv1d_q8_1", "conv1d/iron/conv1d_q8_1_design.py")
     if not hasattr(n, "PKG_NAME"):
         n.add("PKG_NAME", "conv1d_q8_1", "Package instance name under the images/ root.")
-    n.load_config(config, CONFIG)
-    assert n.TAPS == 4, "the kernel does 4 taps"
+    n.load_config(config, CONFIG, optional=OPTIONAL_CONFIG)
+    assert n.TAPS >= 2, f"TAPS {n.TAPS} must be >= 2"
+    assert n.DILATION >= 1, f"DILATION {n.DILATION} must be >= 1"
     assert n.ACTIVATION in ACTIVATIONS, f"ACTIVATION {n.ACTIVATION!r} is not one of {ACTIVATIONS}"
     n.add("ACT_NONE", ACTIVATIONS.index("none"), "ACT: y is the conv sum, quantized to Q8_1.")
     n.add("ACT_SILU", ACTIVATIONS.index("silu"), "ACT: y = silu(the conv sum), quantized to Q8_1.")
     n.add("ACT", ACTIVATIONS.index(n.ACTIVATION), "The function after the conv (ACT_NONE or ACT_SILU), from ACTIVATION.")
-    n.add("STATE_ROWS", n.TAPS - 1, "Rows of the state.")
+    n.add("STATE_ROWS", (n.TAPS - 1) * n.DILATION, "Rows of the state: (TAPS - 1) * DILATION.")
     n.add("VEC", 32, "bf16 in a kernel step.")
     n.add("RING", 8, "x row slots (Q8_1) of the input ring of a core.")
-    n.add("XB", 8, "bf16 rows of the kernel's own ring: STATE_ROWS + STEP_ROWS in a step, the rest free.")
     n.add("STEP_ROWS", 4, "Rows of a kernel step: rows of the fp32 work buffers.")
+    xb_need = n.STATE_ROWS + n.STEP_ROWS
+    xb_rows = ((xb_need + n.RING - 1) // n.RING) * n.RING
+    n.add("XB", xb_rows, "bf16 rows of the kernel's own ring (multiple of RING, >= STATE_ROWS + STEP_ROWS).")
+    n.add("XB_OFF", (4 - n.STATE_ROWS % 4) & 3, "Slot offset in xb so x(STATE_ROWS + 4j) starts on a 4-row boundary.")
     assert n.XB >= n.STATE_ROWS + n.STEP_ROWS
-    assert n.RING == n.XB and n.RING >= n.STEP_ROWS
+    assert n.XB % n.RING == 0 and n.RING >= n.STEP_ROWS
     assert 2 + n.RING <= 16
     n.add("COLS", 3, "Columns of the design.")
     n.add("CORES", 4, "Cores in a column.")
@@ -101,6 +108,15 @@ def make_numbers(config):
     xs_max = max(width) // Q8_GRP * Q8_GRP_BYTES
     n.add("XS_MAX", xs_max, "Bytes of the largest x slot (an x band of a core, 32 B aligned).")
     n.add("RING_BYTES", ((n.RING * xs_max + 63) // 64) * 64, "Bytes of the L1 x ring buffer.")
+    banks = (
+        ("Bank 0 (s + st + rtp + pp)", n.STEP_ROWS * n.W_MAX * 4 + n.STATE_ROWS * n.W_MAX * 2 + 64, 32768),
+        ("Bank 1 (xb)", n.XB * n.W_MAX * 2, 32768),
+        ("Bank 2 (ring + w)", n.RING_BYTES + n.TAPS * n.W_MAX * 2, 32768),
+        ("Bank 3 (d + stack)", n.STEP_ROWS * n.W_MAX * 4 + 2048, 32768),
+    )
+    for bname, used, cap in banks:
+        if used > cap:
+            sys.exit(f"conv1d_q8_1: {bname} needs {used} B > {cap} B (D={n.D}, TAPS={n.TAPS}, DILATION={n.DILATION}, XB={n.XB})")
     col_y_words = tuple(w // Q8_GRP * Q8_GRP_BYTES // 4 for w in width)
     n.add("COL_Y_WORDS", col_y_words,
           "32-bit words of an x/y band of a core of column c (72 * W / 256), or one state piece.")

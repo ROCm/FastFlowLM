@@ -57,10 +57,18 @@ struct ConvArgs {
   const bf16 *w, *x0, *x1, *x2, *x3, *x4;
 };
 
+struct Conv2DArgs {
+  float *s0, *s1;
+  const bf16 *w;
+  const bf16 *a0, *a1, *a2, *a3;
+  const bf16 *b0, *b1, *b2, *b3;
+};
+
 /// s0, s1 = the conv of 2 rows (rows x0..x3 and x1..x4), fp32, n >= 12 trips of 32 channels. w is [n][TAPS][VEC].
 /// cv_conv4 computes 4 rows (a0->s0..a1->s1) in one 16-cycle ZOL pass (A-slot w loads, B-slot x loads, zero stack).
 extern "C" void cv_conv2(const ConvArgs *a, int32_t n);
 extern "C" void cv_conv4(const ConvArgs *a0, const ConvArgs *a1, int32_t n);
+extern "C" void cv_conv2_d(const Conv2DArgs *a, int32_t n);
 static_assert(W_MIN / VEC >= 12, "cv_conv2 has a prologue and an epilogue of about 3 trips");
 static_assert(STEP_ROWS == 4, "step4 and the rows of s, d: 4 rows a step");
 
@@ -78,6 +86,19 @@ __attribute__((noinline)) void pass_conv1(float *restrict s, const bf16 *restric
     x0 += VEC; x1 += VEC; x2 += VEC; x3 += VEC;
     w += 4 * VEC;
     s += VEC;
+  }
+}
+
+__attribute__((noinline)) static void pass_conv1_gen(float *restrict s, const bf16 *const *xp,
+                                                     const bf16 *restrict w, int n) {
+#pragma clang loop min_iteration_count(W_MIN / VEC)
+  for (int i = 0; i < n; i++) {
+    accf acc = aie::mul(aie::load_v<VEC>(xp[0] + i * VEC), aie::load_v<VEC>(w));
+#pragma clang loop unroll(full)
+    for (int k = 1; k < TAPS; k++)
+      acc = aie::mac(acc, aie::load_v<VEC>(xp[k] + i * VEC), aie::load_v<VEC>(w + k * VEC));
+    aie::store_v(s + i * VEC, acc.to_vector<float>());
+    w += TAPS * VEC;
   }
 }
 
@@ -107,7 +128,7 @@ extern "C" void rcy_deq_put(const float *s, const float *d, int32_t nq, const in
 extern "C" void cvt_deq_put(const float *s, const float *d, int32_t nq, const int8_t *xs, bf16 *xd);
 constexpr auto put_deq = ACT == ACT_SILU ? rcy_deq_put : cvt_deq_put;
 static_assert(W_MIN >= 512 && W_MIN % 128 == 0, "deq_mx33_row / rcy_put / rcy_deq_put / cvt_deq_put: nq >= 4");
-static_assert(XB % 4 == 0 && (STATE_ROWS + 1) % 4 == 0, "step4: the xb rows of x rows t + 4 .. t + 7 never wrap");
+static_assert(XB % 4 == 0 && (STATE_ROWS + XB_OFF) % 4 == 0, "step4: the xb rows of x rows t + 4 .. t + 7 never wrap");
 
 /// y = MX33(s), n vectors, on the output stream (ACT_NONE).
 __attribute__((noinline)) static void pass_cvt_mx(const float *restrict s, int n) {
@@ -154,7 +175,7 @@ struct Rows {
   int xs; // bytes of a contiguous x ring slot (W / 32 * 33 = 132 * W / 128)
 
   /// Input row i of this launch (0 is the first state row) in xb. Rows back to back; + 1: the 4 deq rows of step4 never wrap.
-  bf16 *x(int i) const { return xb + (unsigned)(i + 1) % XB * W; }
+  bf16 *x(int i) const { return xb + (unsigned)(i + XB_OFF) % XB * W; }
 
   /// The x ring slot of x row t of this launch.
   const int8_t *slot(int t) const { return ring + (unsigned)(pp[PP_IDX_RING] + t) % RING * xs; }
@@ -176,23 +197,46 @@ static inline void take_rows(const Rows &rows, int t0, int k) {
 /// the ring slot and xb row of x row t + 4, and n1 = the x rows from t + 4 before the ring wraps to slot 0.
 struct Step {
   ConvArgs a[2];
+  Conv2DArgs ad[2];
   const int8_t *xs;
   bf16 *xd;
   int n1;
+  int t0;
 };
-static_assert(RING == XB, "one step table of XB / 4 steps covers the ring and xb");
+static_assert(XB % RING == 0, "one step table of XB / 4 steps covers the ring and xb");
 
 /// The m rows from t (their x rows are in xb); the k x rows t + 4 .. t + 3 + k go into xb in the output loop (k <= m).
 __attribute__((always_inline)) inline void step4(const Rows &rows, const Step &st, const bf16 *w, int m, int k) {
   const int n = rows.W / VEC, W = rows.W;
-  if (m == 4)
-    cv_conv4(&st.a[0], &st.a[1], n);
-  else {
-    if (m >= 2)
-      cv_conv2(&st.a[0], n);
-    if (m & 1) {
-      const ConvArgs &a = st.a[m / 2];
-      pass_conv1(a.s0, a.x0, a.x1, a.x2, a.x3, w, n);
+  if constexpr (TAPS == 4 && DILATION == 1) {
+    if (m == 4)
+      cv_conv4(&st.a[0], &st.a[1], n);
+    else {
+      if (m >= 2)
+        cv_conv2(&st.a[0], n);
+      if (m & 1) {
+        const ConvArgs &a = st.a[m / 2];
+        pass_conv1(a.s0, a.x0, a.x1, a.x2, a.x3, w, n);
+      }
+    }
+  } else if constexpr (TAPS == 4) {
+    if (m == 4) {
+      cv_conv2_d(&st.ad[0], n);
+      cv_conv2_d(&st.ad[1], n);
+    } else {
+      if (m >= 2)
+        cv_conv2_d(&st.ad[0], n);
+      if (m & 1) {
+        const Conv2DArgs &a = st.ad[m / 2];
+        pass_conv1(a.s0, a.a0, a.a1, a.a2, a.a3, w, n);
+      }
+    }
+  } else {
+    for (int r = 0; r < m; r++) {
+      const bf16 *xp[TAPS];
+      for (int tap = 0; tap < TAPS; tap++)
+        xp[tap] = rows.x(st.t0 + r + tap * DILATION);
+      pass_conv1_gen(rows.s + r * W, xp, w, n);
     }
   }
   if constexpr (ACT == ACT_SILU)
@@ -231,10 +275,26 @@ void conv_launch(const Rows &rows, const bf16 *restrict w, bf16 *restrict st, in
   Step steps[XB / 4];
   for (int j = 0; j < XB / 4; j++) {
     const int t = 4 * j, r = (unsigned)(rows.pp[PP_IDX_RING] + t + 4) % RING;
-    steps[j] = {{{rows.s, rows.s + rows.W, w, rows.x(t), rows.x(t + 1), rows.x(t + 2), rows.x(t + 3), rows.x(t + 4)},
-                 {rows.s + 2 * rows.W, rows.s + 3 * rows.W, w, rows.x(t + 2), rows.x(t + 3), rows.x(t + 4),
-                  rows.x(t + 5), rows.x(t + 6)}},
-                rows.slot(t + 4), rows.x(t + 4 + STATE_ROWS), RING - r < 4 ? RING - r : 4};
+    steps[j].xs = rows.slot(t + 4);
+    steps[j].xd = rows.x(t + 4 + STATE_ROWS);
+    steps[j].n1 = RING - r < 4 ? RING - r : 4;
+    steps[j].t0 = t;
+    if constexpr (TAPS == 4 && DILATION == 1) {
+      steps[j].a[0] = {rows.s, rows.s + rows.W, w, rows.x(t), rows.x(t + 1), rows.x(t + 2), rows.x(t + 3),
+                       rows.x(t + 4)};
+      steps[j].a[1] = {rows.s + 2 * rows.W, rows.s + 3 * rows.W, w, rows.x(t + 2), rows.x(t + 3), rows.x(t + 4),
+                       rows.x(t + 5), rows.x(t + 6)};
+    } else if constexpr (TAPS == 4) {
+      steps[j].ad[0] = {rows.s, rows.s + rows.W, w,
+                        rows.x(t), rows.x(t + DILATION), rows.x(t + 2 * DILATION), rows.x(t + 3 * DILATION),
+                        rows.x(t + 1), rows.x(t + 1 + DILATION), rows.x(t + 1 + 2 * DILATION),
+                        rows.x(t + 1 + 3 * DILATION)};
+      steps[j].ad[1] = {rows.s + 2 * rows.W, rows.s + 3 * rows.W, w,
+                        rows.x(t + 2), rows.x(t + 2 + DILATION), rows.x(t + 2 + 2 * DILATION),
+                        rows.x(t + 2 + 3 * DILATION),
+                        rows.x(t + 3), rows.x(t + 3 + DILATION), rows.x(t + 3 + 2 * DILATION),
+                        rows.x(t + 3 + 3 * DILATION)};
+    }
   }
   if (rows.pp[PP_IDX_ID] == 0) {
     aie4_common::mx_make_identity(ident, 127);

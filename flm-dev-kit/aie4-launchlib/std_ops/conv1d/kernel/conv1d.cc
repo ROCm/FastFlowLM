@@ -62,11 +62,19 @@ struct ConvArgs {
   const bf16 *w, *x0, *x1, *x2, *x3, *x4;
 };
 
+/// The arguments of cv_conv2_d: 2 rows with arbitrary 4-tap pointers (used for TAPS == 4, DILATION > 1).
+struct Conv2DArgs {
+  float *s0, *s1;
+  const bf16 *w;
+  const bf16 *a0, *a1, *a2, *a3;
+  const bf16 *b0, *b1, *b2, *b3;
+};
+
 /// s0, s1 = the conv of 2 rows (rows x0..x3 and x1..x4), fp32, n >= 12 trips of 32 channels. w is [n][TAPS][VEC].
-/// Hand-scheduled, 8 cycles a trip (the V slot is full). The same operations in the same order as the C loop it
-/// replaced (mul, then 3 macs a row; the C is in the docstring of kernel/asm/gen_conv_asm.py): bit for bit the
-/// same result (same y hash on HW). Peano's loop was 13 cycles a trip.
+/// Hand-scheduled, 8 cycles a trip (the V slot is full).
 extern "C" void cv_conv2(const ConvArgs *a, int32_t n);
+/// s0, s1 = the conv of 2 rows with independent 4-tap pointers a0..a3 and b0..b3, II = 8 (4.00 cyc/vec).
+extern "C" void cv_conv2_d(const Conv2DArgs *a, int32_t n);
 static_assert(W_MIN / VEC >= 12, "cv_conv2 has a prologue and an epilogue of about 3 trips");
 static_assert(STEP_ROWS == 2, "rows2 and the y slots: 2 rows a step");
 
@@ -84,6 +92,20 @@ __attribute__((noinline)) void pass_conv1(float *restrict s, const bf16 *restric
     x0 += VEC; x1 += VEC; x2 += VEC; x3 += VEC;
     w += 4 * VEC;
     s += VEC;
+  }
+}
+
+/// s = the conv of 1 row for general TAPS != 4, fp32.
+__attribute__((noinline)) static void pass_conv1_gen(float *restrict s, const bf16 *const *xp,
+                                                     const bf16 *restrict w, int n) {
+#pragma clang loop min_iteration_count(W_MIN / VEC)
+  for (int i = 0; i < n; i++) {
+    accf acc = aie::mul(aie::load_v<VEC>(xp[0] + i * VEC), aie::load_v<VEC>(w));
+#pragma clang loop unroll(full)
+    for (int k = 1; k < TAPS; k++)
+      acc = aie::mac(acc, aie::load_v<VEC>(xp[k] + i * VEC), aie::load_v<VEC>(w + k * VEC));
+    aie::store_v(s + i * VEC, acc.to_vector<float>());
+    w += TAPS * VEC;
   }
 }
 
@@ -206,6 +228,17 @@ __attribute__((noinline)) static void transpose_w(bf16 *restrict w, const bf16 *
   }
 }
 
+/// Transpose TAPS linear tap rows ([TAPS][W]) into w ([W / VEC][TAPS][VEC]) for general TAPS != 4.
+__attribute__((noinline)) static void transpose_w_gen(bf16 *restrict w, const bf16 *const *wp, int n) {
+#pragma clang loop min_iteration_count(W_MIN / VEC)
+  for (int i = 0; i < n; i++) {
+#pragma clang loop unroll(full)
+    for (int k = 0; k < TAPS; k++)
+      aie::store_v(w + k * VEC, aie::load_v<VEC>(wp[k] + i * VEC));
+    w += TAPS * VEC;
+  }
+}
+
 /// The locks of the kernel (lock values for the lock intrinsics).
 struct Locks {
   unsigned x_prod, x_cons, y_prod, y_cons;
@@ -246,9 +279,29 @@ void rows2(const Rows &rows, const bf16 *restrict w, int t) {
   const int n = rows.W / VEC;
   const unsigned k = rows.pp[PP_IDX_RING] + t; // the ring slot of the row t
   acquire_greater_equal(rows.ring, rows.lk.x_cons, 2);
-  const ConvArgs args{rows.s, rows.s + rows.W, w, rows.slot(k), rows.slot(k + 1), rows.slot(k + 2), rows.slot(k + 3),
-                      rows.slot(k + 4)};
-  cv_conv2(&args, n);
+  if constexpr (TAPS == 4 && DILATION == 1) {
+    const ConvArgs args{rows.s, rows.s + rows.W, w, rows.slot(k), rows.slot(k + 1), rows.slot(k + 2), rows.slot(k + 3),
+                        rows.slot(k + 4)};
+    cv_conv2(&args, n);
+  } else if constexpr (TAPS == 4) {
+    const Conv2DArgs args{rows.s, rows.s + rows.W, w,
+                          rows.slot(k), rows.slot(k + DILATION), rows.slot(k + 2 * DILATION), rows.slot(k + 3 * DILATION),
+                          rows.slot(k + 1), rows.slot(k + 1 + DILATION), rows.slot(k + 1 + 2 * DILATION),
+                          rows.slot(k + 1 + 3 * DILATION)};
+    cv_conv2_d(&args, n);
+  } else {
+    const bf16 *xa[TAPS], *xb[TAPS];
+    for (int tap = 0; tap < TAPS; tap++) {
+      xa[tap] = rows.slot(k + tap * DILATION);
+      xb[tap] = rows.slot(k + 1 + tap * DILATION);
+    }
+    pass_conv1_gen(rows.s, xa, w, n);
+    pass_conv1_gen(rows.s + rows.W, xb, w, n);
+  }
+  if (rows.v_save == t + 1 || rows.v_save == t + 2)
+    for (int j = 0; j < STATE_ROWS; j++)
+      copy_row(rows.st + j * rows.W, rows.x(rows.v_save + j), n);
+  release(rows.ring, rows.lk.x_prod, 2); // rows t, t + 1 are in no later window
   if constexpr (ACT == ACT_SILU) {
     pass_d(rows.d, rows.s, 2 * n);
     rcy_bf16(rows.s, rows.d, rows.y_get(2), n);
@@ -256,17 +309,24 @@ void rows2(const Rows &rows, const bf16 *restrict w, int t) {
     pass_cvt(rows.y_get(2), rows.s, 2 * n);
   }
   rows.y_put(2);
-  if (rows.v_save == t + 1 || rows.v_save == t + 2)
-    for (int j = 0; j < STATE_ROWS; j++)
-      copy_row(rows.st + j * rows.W, rows.x(rows.v_save + j), n);
-  release(rows.ring, rows.lk.x_prod, 2); // rows t, t + 1 are in no later window
 }
 
 /// The row t.
 void rows1(const Rows &rows, const bf16 *restrict w, int t) {
   const int n = rows.W / VEC;
   acquire_greater_equal(rows.ring, rows.lk.x_cons, 1);
-  pass_conv1(rows.s, rows.x(t), rows.x(t + 1), rows.x(t + 2), rows.x(t + 3), w, n);
+  if constexpr (TAPS == 4) {
+    pass_conv1(rows.s, rows.x(t), rows.x(t + DILATION), rows.x(t + 2 * DILATION), rows.x(t + 3 * DILATION), w, n);
+  } else {
+    const bf16 *xp[TAPS];
+    for (int tap = 0; tap < TAPS; tap++)
+      xp[tap] = rows.x(t + tap * DILATION);
+    pass_conv1_gen(rows.s, xp, w, n);
+  }
+  if (rows.v_save == t + 1)
+    for (int j = 0; j < STATE_ROWS; j++)
+      copy_row(rows.st + j * rows.W, rows.x(rows.v_save + j), n);
+  release(rows.ring, rows.lk.x_prod, 1);
   if constexpr (ACT == ACT_SILU) {
     pass_d(rows.d, rows.s, n);
     pass_rc(rows.r0, rows.c, rows.d, n);
@@ -275,10 +335,6 @@ void rows1(const Rows &rows, const bf16 *restrict w, int t) {
     pass_cvt(rows.y_get(1), rows.s, n);
   }
   rows.y_put(1);
-  if (rows.v_save == t + 1)
-    for (int j = 0; j < STATE_ROWS; j++)
-      copy_row(rows.st + j * rows.W, rows.x(rows.v_save + j), n);
-  release(rows.ring, rows.lk.x_prod, 1);
 }
 
 /// One launch.
@@ -286,7 +342,14 @@ void conv_launch(Rows &rows, bf16 *restrict w, const int32_t *rtp) {
   const Locks &lk = rows.lk;
   // w: the first TAPS rows of the ring arrive linearly ([TAPS][W]) and transpose into [W / VEC][TAPS][VEC].
   acquire_greater_equal(rows.ring, lk.x_cons, TAPS);
-  transpose_w(w, rows.x(0), rows.x(1), rows.x(2), rows.x(3), rows.W / VEC);
+  if constexpr (TAPS == 4) {
+    transpose_w(w, rows.x(0), rows.x(1), rows.x(2), rows.x(3), rows.W / VEC);
+  } else {
+    const bf16 *wp[TAPS];
+    for (int tap = 0; tap < TAPS; tap++)
+      wp[tap] = rows.x(tap);
+    transpose_w_gen(w, wp, rows.W / VEC);
+  }
   release(rows.ring, lk.x_prod, TAPS);
   rows.pp[PP_IDX_RING] = (unsigned)(rows.pp[PP_IDX_RING] + TAPS) % RING;
   const int L = rtp[RTP_IDX_ROW_COUNT], V = rtp[RTP_IDX_VALID];

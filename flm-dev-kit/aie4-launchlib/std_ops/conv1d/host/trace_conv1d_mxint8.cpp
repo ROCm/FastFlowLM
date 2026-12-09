@@ -36,6 +36,7 @@
 namespace cm = conv1d_mxint8;
 using cm::D;
 using cm::STATE_ROWS;
+using cm::DILATION;
 using cm::TAPS;
 
 static float f32(uint16_t b) { return mxint8_ref::u2f((uint32_t)b << 16); }
@@ -96,7 +97,7 @@ int main(int argc, char **argv) {
   for (int t = 0; t < L; ++t)
     for (int c = 0; c < D; ++c) {
       double s = 0;
-      for (int k = 0; k < TAPS; ++k) s += (double)f32(w[(size_t)k * D + c]) * xs(t + k, c);
+      for (int k = 0; k < TAPS; ++k) s += (double)f32(w[(size_t)k * D + c]) * xs(t + k * DILATION, c);
       ref[(size_t)t * D + c] = (float)(cm::ACT == cm::ACT_SILU ? s / (1.0 + std::exp(-s)) : s);
     }
   size_t st_bad = 0;

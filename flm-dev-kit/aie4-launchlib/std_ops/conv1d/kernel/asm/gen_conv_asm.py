@@ -57,6 +57,25 @@ XREG4 = ["x4", "x5", "x6", "x7", "x4", "x5", "x6"]
 WREG4 = ["x0", "x1", "x2", "x3"]
 YACC4 = ["y4", "y5", "y6", "y7"]
 
+NAME2D = "cv_conv2_d"
+# 2-row general-pointer 4-tap schedule (II = 8, 4.00 cyc/vec, V-slot full):
+# all w loads in A-slot (Bank 2), all 8 x loads in B-slot (Bank 1), zero bank conflicts.
+# Struct Conv2DArgs: s0(0), s1(4), w(8), a0..a3(12..24), b0..b3(28..40).
+LOADS2D = [
+    (-4, "a", "x0", "p1", "#64", "w", 0),
+    (-3, "a", "x1", "p1", "#64", "w", 1),
+    (-1, "a", "x2", "p1", "#64", "w", 2),
+    ( 2, "a", "x3", "p1", "#64", "w", 3),
+    (-4, "b", "x4", "p2", "#64", "a", 0),
+    (-1, "b", "x5", "p4", "#64", "a", 1),
+    ( 0, "b", "x4", "p3", "#64", "b", 0),
+    ( 2, "b", "x6", "p6", "m2",  "a", 2),
+    ( 3, "b", "x5", "p5", "#64", "b", 1),
+    ( 5, "b", "x7", "p7", "m4",  "a", 3),
+    ( 6, "b", "x6", "p6", "m3",  "b", 2),
+    ( 9, "b", "x7", "p7", "m5",  "b", 3),
+]
+
 
 def gen2():
     k = Kernel(NAME)
@@ -252,6 +271,103 @@ def emit_rt4(k, L, fill):
     return out, s, n, K
 
 
+def gen2d():
+    k = Kernel(NAME2D)
+    tcfg = save_cfg(k, CFG, t=-8)
+    k.op(-41, "xm", "mov\tr28, p6")
+    k.op(-40, "xm", "mov\tr29, p7")
+    k.op(-39, "xm", "mov\tr27, m5")
+    k.op(-38, "xm", "movx\tr1, #28");    tr1_28 = k.swrite(-38, "r1", 1)
+    k.op(-37, "xm", "mov\tm0, r1");     k.sread(-37, "r1", tr1_28, "28"); tm0_28 = k.swrite(-37, "m0", 6)
+    k.restore.extend(["mov\tp6, r28", "mov\tp7, r29", "mov\tm5, r27"])
+
+    # Offsets 0..24 fit lda imm [-32, 31]: s0(0), s1(4), w(8), a0..a3(12..24).
+    k.op(-40, "a", "lda\tr4, [p0, #0]");  tr4 = k.swrite(-40, "r4", 6)
+    k.op(-39, "a", "lda\tr5, [p0, #4]");  tr5 = k.swrite(-39, "r5", 6)
+    k.op(-38, "a", "lda\tr2, [p0, #20]"); tr2 = k.swrite(-38, "r2", 6)
+    k.op(-37, "a", "lda\tr6, [p0, #24]"); tr6 = k.swrite(-37, "r6", 6)
+
+    tp = {}
+    for idx, (reg, off) in enumerate([
+        ("p1", 8), ("p2", 12), ("p4", 16), ("p6", 20), ("p7", 24), ("p3", 28)
+    ]):
+        t = -36 + idx
+        k.op(t, "a", f"lda\t{reg}, [p0, #{off}]")
+        tp[reg] = k.swrite(t, reg)
+
+    # Advance p0 by #28 to read b1(4), b2(8), b3(12); wait 5 cycles after padda.
+    k.op(-30, "a", "padda\t[p0], m0");    k.sread(-30, "m0", tm0_28, "p0+=28")
+    k.op(-25, "a", "lda\tp5, [p0, #4]");  tp["p5"] = k.swrite(-25, "p5")
+    k.op(-24, "a", "lda\tr3, [p0, #8]");  tr3 = k.swrite(-24, "r3", 6)
+    k.op(-23, "a", "lda\tr7, [p0, #12]"); tr7 = k.swrite(-23, "r7", 6)
+
+    # m0 = s1 - s0, m1 = 128 - m0 (overlap with padda wait; overwrite p0 only after -23)
+    k.op(-30, "xm", "sub\tr5, r5, r4");   k.sread(-30, "r4", tr4, "s0"); k.sread(-30, "r5", tr5, "s1")
+    tr5d = k.swrite(-30, "r5", 1)
+    k.op(-29, "xm", "mov\tm0, r5");       k.sread(-29, "r5", tr5d, "m0"); tm0 = k.swrite(-29, "m0", 6)
+    k.op(-28, "xm", "movx\tr1, #128");    tr1a = k.swrite(-28, "r1", 1)
+    k.op(-27, "xm", "sub\tr1, r1, r5");   k.sread(-27, "r1", tr1a, "128"); k.sread(-27, "r5", tr5d, "ds")
+    tr1b = k.swrite(-27, "r1", 1)
+    k.op(-26, "xm", "mov\tm1, r1");       k.sread(-26, "r1", tr1b, "m1"); tm1 = k.swrite(-26, "m1", 6)
+    k.op(-22, "xm", "mov\tp0, r4");       k.sread(-22, "r4", tr4, "p0=s0"); tp["p0"] = k.swrite(-22, "p0", 6)
+
+    # m2 = b2 - a2, m3 = 64 - m2
+    k.op(-18, "xm", "sub\tr3, r3, r2");   k.sread(-18, "r2", tr2, "a2"); k.sread(-18, "r3", tr3, "b2")
+    tr3d = k.swrite(-18, "r3", 1)
+    k.op(-17, "xm", "mov\tm2, r3");       k.sread(-17, "r3", tr3d, "m2"); tm2 = k.swrite(-17, "m2", 6)
+    k.op(-16, "xm", "movx\tr1, #64");     tr1c = k.swrite(-16, "r1", 1)
+    k.op(-15, "xm", "sub\tr1, r1, r3");   k.sread(-15, "r1", tr1c, "64"); k.sread(-15, "r3", tr3d, "d2")
+    tr1d = k.swrite(-15, "r1", 1)
+    k.op(-14, "xm", "mov\tm3, r1");       k.sread(-14, "r1", tr1d, "m3"); tm3 = k.swrite(-14, "m3", 6)
+
+    # m4 = b3 - a3, m5 = 64 - m4
+    k.op(-13, "xm", "sub\tr7, r7, r6");   k.sread(-13, "r6", tr6, "a3"); k.sread(-13, "r7", tr7, "b3")
+    tr7d = k.swrite(-13, "r7", 1)
+    k.op(-12, "xm", "mov\tm4, r7");       k.sread(-12, "r7", tr7d, "m4"); tm4 = k.swrite(-12, "m4", 6)
+    k.op(-11, "xm", "movx\tr1, #64");     tr1e = k.swrite(-11, "r1", 1)
+    k.op(-10, "xm", "sub\tr1, r1, r7");   k.sread(-10, "r1", tr1e, "64"); k.sread(-10, "r7", tr7d, "d3")
+    tr1f = k.swrite(-10, "r1", 1)
+    k.op(-9, "xm", "mov\tm5, r1");        k.sread(-9, "r1", tr1f, "m5"); tm5 = k.swrite(-9, "m5", 6)
+    mtags = {"m0": tm0, "m1": tm1, "m2": tm2, "m3": tm3, "m4": tm4, "m5": tm5}
+
+    for i in range(N_SIM):
+        B = II * i
+        tags = {"w": {}, "a": {}, "b": {}}
+        for tau, slot, reg, ptr, mod, kind, idx in LOADS2D:
+            t = B + tau
+            k.op(t, slot, f"vld{slot}\t{reg}, [{ptr}], {mod}")
+            tags[kind][idx] = k.vwrite(t, reg)
+            if i == 0:
+                k.sread(t, ptr, tp[ptr], f"ptr {ptr}")
+                if mod in mtags:
+                    k.sread(t, mod, mtags[mod], f"mod {mod}")
+        for ch, kind, t0, acc, st_t, smod in (
+            ("A", "a", 0, YA, 14, "m0"),
+            ("B", "b", 4, YB, 18, "m1"),
+        ):
+            prev = None
+            for tap in range(4):
+                t = B + t0 + 3 * tap
+                xs, ws = XR[tap], WR[tap]
+                if tap == 0:
+                    k.op(t, "v", f"vmul.f\t{acc}, {xs}, {ws}, r8")
+                else:
+                    k.op(t, "v", f"vmac.f\t{acc}, {acc}, {xs}, {ws}, r8")
+                    k.vread(t, acc, "acc", prev, f"mac {ch}{tap} trip {i}")
+                k.vread(t, xs, "src", tags[kind][tap], f"{kind}{tap} for {ch} trip {i}")
+                k.vread(t, ws, "src", tags["w"][tap], f"w{tap} for {ch} trip {i}")
+                k.sread(t, "r8", tcfg, "cfg")
+                prev = k.vwrite(t, acc)
+            tst = B + st_t
+            k.op(tst, "s", f"vst\t{acc}, [p0], {smod}")
+            k.vread(tst, acc, "vst", prev, f"store {ch} trip {i}")
+            if i == 0:
+                k.sread(tst, "p0", tp["p0"], "p0")
+                k.sread(tst, smod, mtags[smod], smod)
+    k.check()
+    return k, II
+
+
 def align_fn(gen_fn, emit_fn, name, probe):
     fill = 0
     for _ in range(3):
@@ -269,9 +385,10 @@ def align_fn(gen_fn, emit_fn, name, probe):
 def build(out_s, probe="/tmp/cv_asm_probe.o"):
     lines2, s2, n2, K2 = align_fn(gen2, emit_rt2, NAME, probe)
     lines4, s4, n4, K4 = align_fn(gen4, emit_rt4, NAME4, probe)
+    lines2d, s2d, n2d, K2d = align_fn(gen2d, emit_rt2, NAME2D, probe)
     with open(out_s, "w") as f:
-        f.write("// Generated by gen_conv_asm.py. Do not edit.\n\t.text\n" + "\n".join(lines2 + lines4) + "\n")
-    print(f"{NAME}: loop at {s2} (II={II}, lc=n-{K2}); {NAME4}: loop at {s4} (II={II4}, lc=n-{K4})")
+        f.write("// Generated by gen_conv_asm.py. Do not edit.\n\t.text\n" + "\n".join(lines2 + lines4 + lines2d) + "\n")
+    print(f"{NAME}: loop at {s2} (II={II}, lc=n-{K2}); {NAME4}: loop at {s4} (II={II4}, lc=n-{K4}); {NAME2D}: loop at {s2d} (II={II}, lc=n-{K2d})")
 
 
 if __name__ == "__main__":

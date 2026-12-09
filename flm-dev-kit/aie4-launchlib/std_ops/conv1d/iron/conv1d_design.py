@@ -101,6 +101,9 @@ CONFIG = {
     "TAPS": (int, "Taps of the conv: rows of w."),
     "ACTIVATION": (str, "Function after the conv: \"silu\" or \"none\" (y = the sum)."),
 }
+OPTIONAL_CONFIG = {
+    "DILATION": (int, 1, "Tap spacing (dilation) of the conv in tokens (1 = contiguous)."),
+}
 
 ACTIVATIONS = ("none", "silu")  # the value of ACT is the index
 
@@ -119,20 +122,23 @@ def make_numbers(config):
     n = Numbers("conv1d", "conv1d/iron/conv1d_design.py")
     if not hasattr(n, "PKG_NAME"):
         n.add("PKG_NAME", "conv1d", "Package instance name under the images/ root.")
-    n.load_config(config, CONFIG)
-    assert n.TAPS == 4, "the kernel does 4 taps"
+    n.load_config(config, CONFIG, optional=OPTIONAL_CONFIG)
+    assert n.TAPS >= 2, f"TAPS {n.TAPS} must be >= 2"
+    assert n.DILATION >= 1, f"DILATION {n.DILATION} must be >= 1"
     assert n.ACTIVATION in ACTIVATIONS, f"ACTIVATION {n.ACTIVATION!r} is not one of {ACTIVATIONS}"
     n.add("ACT_NONE", ACTIVATIONS.index("none"), "ACT: y is the conv sum, rounded to bf16.")
     n.add("ACT_SILU", ACTIVATIONS.index("silu"), "ACT: y = silu(the conv sum).")
     n.add("ACT", ACTIVATIONS.index(n.ACTIVATION), "The function after the conv (ACT_NONE or ACT_SILU), from ACTIVATION.")
-    n.add("STATE_ROWS", n.TAPS - 1, "Rows of the state.")
+    n.add("STATE_ROWS", (n.TAPS - 1) * n.DILATION, "Rows of the state: (TAPS - 1) * DILATION.")
     n.add("VEC", 32, "bf16 in a kernel step.")
-    n.add("RING", 8, "Row slots of the input ring of a core (TAPS in the window, the rest prefetch).")
     n.add("STEP_ROWS", 2, "Rows of a kernel step: rows of the fp32 work buffers (4 was slower: NOTES.md).")
+    ring_need = max(8, n.TAPS, n.STATE_ROWS + 2 * n.STEP_ROWS)
+    ring_slots = 1 << (ring_need - 1).bit_length()
+    n.add("RING", ring_slots, "Row slots of the input ring of a core (power of 2, holds window + prefetch).")
     n.add("Y_SLOTS", 4, "Row slots of the L1 y buffer (2 x STEP_ROWS ping-pong).")
     assert n.RING >= n.STATE_ROWS + n.STEP_ROWS + 1, "a step holds STATE_ROWS + STEP_ROWS rows of the ring"
     assert n.RING >= n.TAPS, "the TAPS rows of w are in the ring at one time"
-    assert n.RING + n.Y_SLOTS <= 16, "a core tile has 16 BDs: the ring slots, the y slots"
+    assert n.RING <= 63, f"RING {n.RING} exceeds 6-bit AIE4 semaphore lock limit (63)"
     # Array
     n.add("COLS", 3, "Columns of the design.")
     n.add("CORES", 4, "Cores in a column.")
@@ -146,6 +152,16 @@ def make_numbers(config):
     n.add("COL_BASE", base, "First channel of column c.")
     n.add("W_MIN", min(width), "Fewest channels of a core.")
     n.add("W_MAX", max(width), "Most channels of a core: the row stride of the ring.")
+    # Verify per-bank L1 budget (AIE4 core tile: 4 banks x 32 KiB, Bank 3 holds 2 KiB stack).
+    banks = (
+        ("Bank 0 (st + s + rtp + pp)", n.STATE_ROWS * n.W_MAX * 2 + n.STEP_ROWS * n.W_MAX * 4 + 64, 32768),
+        ("Bank 1 (ring + c)", n.RING * n.W_MAX * 2 + n.W_MAX * 4, 32768),
+        ("Bank 2 (w + r0)", n.TAPS * n.W_MAX * 2 + n.W_MAX * 4, 32768),
+        ("Bank 3 (y + d + stack)", n.Y_SLOTS * n.W_MAX * 2 + n.STEP_ROWS * n.W_MAX * 4 + 2048, 32768),
+    )
+    for bname, used, cap in banks:
+        if used > cap:
+            sys.exit(f"conv1d: {bname} needs {used} B > {cap} B (D={n.D}, TAPS={n.TAPS}, DILATION={n.DILATION}, RING={n.RING})")
     # RTP buffer of a core (int32): the host writes it for each launch
     n.add("RTP_IDX_ROW_COUNT", 0, "Index in the RTP buffer: the x rows processed in this launch.")
     n.add("RTP_IDX_VALID", 1, "Index in the RTP buffer: valid token count (state_out captured at row valid).")
@@ -175,6 +191,7 @@ def design(n, trace_size=0):
     st_ty = vector(n.STATE_ROWS * n.W_MAX, bfloat16)
     y_ty = vector(n.Y_SLOTS * n.W_MAX, bfloat16)
     work_ty = vector(n.STEP_ROWS * n.W_MAX, np.float32)
+    work1_ty = vector(n.W_MAX, np.float32)
     rtp_ty = vector(n.RTP_LEN, np.int32)
     pp_ty = vector(n.PP_LEN, np.int32)
 
@@ -199,8 +216,8 @@ def design(n, trace_size=0):
         # banks: s 0, d 3, r0 2, c 1 (the last pass reads s, r0, c and writes y).
         s = buffer(ct, work_ty, name=f"cv_s_{tag}", mem_bank=0)
         d = buffer(ct, work_ty, name=f"cv_d_{tag}", mem_bank=3)
-        r0 = buffer(ct, work_ty, name=f"cv_r0_{tag}", mem_bank=2)
-        c_ = buffer(ct, work_ty, name=f"cv_c_{tag}", mem_bank=1)
+        r0 = buffer(ct, work1_ty, name=f"cv_r0_{tag}", mem_bank=2)
+        c_ = buffer(ct, work1_ty, name=f"cv_c_{tag}", mem_bank=1)
         rtp = buffer(ct, rtp_ty, name=core_name(n.RTP_BUF_NAME, c, k))
         pp = buffer(ct, pp_ty, name=f"cv_pp_{tag}")
 
@@ -219,9 +236,13 @@ def design(n, trace_size=0):
 
         @mem(ct)
         def _(block):
+            ring_bds = (
+                [Bd(ring, x_prod, x_cons, offset=i * n.W_MAX, length=width) for i in range(n.RING)]
+                if n.RING + n.Y_SLOTS <= 16 else
+                [Bd(ring, x_prod, x_cons, offset=0, length=width, iteration=(n.RING, n.W_MAX, 0))]
+            )
             dma_chains(block, [
-                Chain(DMAChannelDir.S2MM, CT_S2MM_IN,
-                      [Bd(ring, x_prod, x_cons, offset=i * n.W_MAX, length=width) for i in range(n.RING)]),
+                Chain(DMAChannelDir.S2MM, CT_S2MM_IN, ring_bds),
                 Chain(DMAChannelDir.MM2S, CT_MM2S_Y,
                       [Bd(y, y_cons, y_prod, offset=i * width, length=width) for i in range(n.Y_SLOTS)]),
             ])
@@ -262,7 +283,7 @@ def design(n, trace_size=0):
     def _():
         conv1d_core = external_func(
             "conv1d_core",
-            inputs=[ring_ty, w_ty, st_ty, y_ty, work_ty, work_ty, work_ty, work_ty, rtp_ty, pp_ty] + [np.int32] * 5,
+            inputs=[ring_ty, w_ty, st_ty, y_ty, work_ty, work_ty, work1_ty, work1_ty, rtp_ty, pp_ty] + [np.int32] * 5,
             link_with="conv1d.o")
         zero_int32 = external_func("zero_int32", inputs=[pp_ty, np.int32], link_with="conv1d.o")
 

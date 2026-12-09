@@ -30,6 +30,7 @@
 
 using conv1d::D;
 using conv1d::STATE_ROWS;
+using conv1d::DILATION;
 using conv1d::TAPS;
 
 static uint16_t bf16(float f) {
@@ -97,7 +98,7 @@ int main(int argc, char **argv) {
     for (int c = 0; c < D; ++c) {
       double s = 0;
       for (int k = 0; k < TAPS; ++k) {
-        const int row = t + k;
+        const int row = t + k * DILATION;
         s += (double)f32(w[(size_t)k * D + c]) *
              f32(row < STATE_ROWS ? st[(size_t)row * D + c] : x[(size_t)(row - STATE_ROWS) * D + c]);
       }

@@ -153,3 +153,94 @@ cv_conv4_lend:
 	.long	cv_conv4
 	.byte	0
 
+	.section	.text.cv_conv2_d,"ax",@progbits
+	.globl	cv_conv2_d
+	.p2align	5
+	.type	cv_conv2_d,@function
+cv_conv2_d:
+	nopxm ; nopv
+	mov	r28, p6
+	mov	r29, p7 ;	lda	r4, [p0, #0]
+	mov	r27, m5 ;	lda	r5, [p0, #4]
+	movx	r1, #28 ;	lda	r2, [p0, #20]
+	mov	m0, r1 ;	lda	r6, [p0, #24]
+	lda	p1, [p0, #8]
+	lda	p2, [p0, #12]
+	lda	p4, [p0, #16]
+	lda	p6, [p0, #20]
+	lda	p7, [p0, #24]
+	lda	p3, [p0, #28]
+	padda	[p0], m0 ;	sub	r5, r5, r4
+	mov	m0, r5
+	movx	r1, #128
+	sub	r1, r1, r5
+	mov	m1, r1
+	lda	p5, [p0, #4]
+	lda	r3, [p0, #8]
+	lda	r7, [p0, #12]
+	mov	p0, r4
+	nop
+	nop
+	nop
+	sub	r3, r3, r2
+	mov	m2, r3
+	movx	r1, #64
+	sub	r1, r1, r3
+	mov	m3, r1
+	sub	r7, r7, r6
+	mov	m4, r7
+	movx	r1, #64
+	sub	r1, r1, r7
+	mov	m5, r1
+	mov	r26, r8
+	nop
+	mova	r8, #874
+	movxm	ls, #cv_conv2_d_loop
+	vlda	x0, [p1], #64 ;	vldb	x4, [p2], #64 ;	movxm	le, #cv_conv2_d_lend
+	vlda	x1, [p1], #64
+	nop
+	vlda	x2, [p1], #64 ;	vldb	x5, [p4], #64
+	vldb	x4, [p3], #64 ;	vmul.f	y6, x4, x0, r8
+	nop
+	vlda	x3, [p1], #64 ;	vldb	x6, [p6], m2
+	vldb	x5, [p5], #64 ;	vmac.f	y6, y6, x5, x1, r8
+	vmul.f	y7, x4, x0, r8 ;	vlda	x0, [p1], #64 ;	vldb	x4, [p2], #64
+	vldb	x7, [p7], m4 ;	vlda	x1, [p1], #64
+	vldb	x6, [p6], m3 ;	vmac.f	y6, y6, x6, x2, r8
+	vmac.f	y7, y7, x5, x1, r8 ;	vlda	x2, [p1], #64 ;	vldb	x5, [p4], #64
+	vldb	x4, [p3], #64 ;	vmul.f	y6, x4, x0, r8
+	vldb	x7, [p7], m5 ;	vmac.f	y6, y6, x7, x3, r8
+	vmac.f	y7, y7, x6, x2, r8 ;	vlda	x3, [p1], #64 ;	vldb	x6, [p6], m2 ;	add.nc	lc, r0, #-2
+cv_conv2_d_loop:
+	nop ;	nopa ;	vldb	x5, [p5], #64 ;	nops ;	nopxm ;	vmac.f	y6, y6, x5, x1, r8 ;	nopv2
+	nop ;	vlda	x0, [p1], #64 ;	vldb	x4, [p2], #64 ;	nops ;	nopxm ;	vmul.f	y7, x4, x0, r8 ;	nopv2
+	nop ;	vlda	x1, [p1], #64 ;	vldb	x7, [p7], m4 ;	nops ;	nopxm ;	vmac.f	y7, y7, x7, x3, r8 ;	nopv2
+	nop ;	nopa ;	vldb	x6, [p6], m3 ;	vst	y6, [p0], m0 ;	nopxm ;	vmac.f	y6, y6, x6, x2, r8 ;	nopv2
+	nop ;	vlda	x2, [p1], #64 ;	vldb	x5, [p4], #64 ;	nops ;	nopxm ;	vmac.f	y7, y7, x5, x1, r8 ;	nopv2
+	nop ;	nopa ;	vldb	x4, [p3], #64 ;	nops ;	nopxm ;	vmul.f	y6, x4, x0, r8 ;	nopv2
+	nop ;	nopa ;	vldb	x7, [p7], m5 ;	nops ;	nopxm ;	vmac.f	y6, y6, x7, x3, r8 ;	nopv2
+cv_conv2_d_lend:
+	nop ;	vlda	x3, [p1], #64 ;	vldb	x6, [p6], m2 ;	vst	y7, [p0], m1 ;	nopxm ;	vmac.f	y7, y7, x6, x2, r8 ;	nopv2
+	vldb	x5, [p5], #64 ;	vmac.f	y6, y6, x5, x1, r8
+	vmul.f	y7, x4, x0, r8
+	vmac.f	y7, y7, x7, x3, r8 ;	vldb	x7, [p7], m4
+	vst	y6, [p0], m0 ;	vldb	x6, [p6], m3 ;	vmac.f	y6, y6, x6, x2, r8
+	vmac.f	y7, y7, x5, x1, r8
+	nop
+	vldb	x7, [p7], m5 ;	vmac.f	y6, y6, x7, x3, r8
+	vst	y7, [p0], m1 ;	vmac.f	y7, y7, x6, x2, r8
+	nop
+	nop
+	vmac.f	y7, y7, x7, x3, r8 ;	ret	lr
+	vst	y6, [p0], m0
+	mov	m5, r27
+	mov	p7, r29
+	mov	p6, r28
+	vst	y7, [p0], m1 ;	mov	r8, r26
+	.p2align	5
+.Lcv_conv2_d_end:
+	.size	cv_conv2_d, .Lcv_conv2_d_end-cv_conv2_d
+	.section	.stack_sizes,"o",@progbits,.text.cv_conv2_d
+	.long	cv_conv2_d
+	.byte	0
+
