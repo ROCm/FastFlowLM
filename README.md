@@ -6,6 +6,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/NPU-Optimized-red" />
+  <a href="https://rocm.github.io/hip-ep/docs/benchmarks/"><img src="https://img.shields.io/badge/Models%20%26%20Perf-hip--ep%20benchmarks-blue" alt="Models and performance on hip-ep" /></a>
 </p>
 
 ## ⚡ FastFlowLM (FLM) — Unlock Ryzen™ AI
@@ -20,6 +21,7 @@ FastFlowLM runs LLMs with **Vision**, **Audio**, **Embedding**, and **MoE** supp
 - 💻 **Familiar to use.** One command to run a model, built for NPUs from the first line of code.
 - 📦 **Dedicated to Ryzen™ AI.** The only out-of-box runtime built exclusively for Ryzen™ AI, with both NPU and iGPU support.
 - 🔓 **Open NPU backend.** The FLM NPU backend design is now fully open source: engines, NPU kernels and the weight converter are in [`flm-dev-kit/`](./flm-dev-kit/README.md).
+- 📊 **Check models and performance.** FLM users can browse supported models and measured speeds on the [hip-ep benchmarks](https://rocm.github.io/hip-ep/docs/benchmarks/) page ([ROCm/hip-ep](https://github.com/ROCm/hip-ep)).
 
 Your Ryzen™ AI silicon is ready to work. FastFlowLM puts all of it to use.
 
@@ -29,7 +31,7 @@ Your Ryzen™ AI silicon is ready to work. FastFlowLM puts all of it to use.
 
 ## 🔗 Quick Links
 
-  🔽 **[Download](https://github.com/ROCm/FastFlowLM/releases/latest/download/flm-setup.msi)** | 📊 **[Benchmarks](https://fastflowlm.com/docs/benchmarks/)** | 📦 **[Model List](https://fastflowlm.com/docs/models/)**  
+  🔽 **[Download](https://github.com/ROCm/FastFlowLM/releases/latest/download/flm-setup.msi)** | 📊 **[Benchmarks](https://fastflowlm.com/docs/benchmarks/)** | 📦 **[Model List](https://fastflowlm.com/docs/models/)** | 🌟 **[Models & Perf (hip-ep)](https://rocm.github.io/hip-ep/docs/benchmarks/)**  
 
   🐧 **[Linux Getting Started Guide](./docs/linux-getting-started.md)**
 
