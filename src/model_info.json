@@ -580,29 +580,101 @@
     "gemma4-mtp:e4b": [
         {
             "type": "file",
-            "path": "config.json",
-            "size": 2342,
-            "sha256": "f761c155f66cbf034642daf0d8b2dc7eb7c64776155a7b5ec6a7cfb90bb5fe97"
+            "oid": "3d30916123ba3ecd70f6735419dc47edb19d54c9",
+            "size": 1626,
+            "path": ".gitattributes"
         },
         {
             "type": "file",
-            "path": "mtp_weight.q4nx",
+            "oid": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+            "size": 11358,
+            "path": "LICENSE"
+        },
+        {
+            "type": "file",
+            "oid": "a0fcd2e3b31471cf709bf5ff5e61c73d24450afc",
+            "size": 310,
+            "path": "MANIFEST.sha256"
+        },
+        {
+            "type": "file",
+            "oid": "219b6d36f44e010ba4020a5b130729835e29dd96",
+            "size": 3809,
+            "path": "README.md"
+        },
+        {
+            "type": "file",
+            "oid": "f49e1623ae21f0b72aa3d9e6ea043c1e5d1e90f0",
+            "size": 2342,
+            "path": "config.json"
+        },
+        {
+            "type": "file",
+            "oid": "19f27431df94a86e3d39d293878ab58970bc8876",
+            "size": 50,
+            "path": "configuration.json"
+        },
+        {
+            "type": "file",
+            "oid": "a3598078f0f71e6e462307047a0d945def565d7c",
             "size": 159138408,
-            "sha256": "25fbeb31afab72b8be0749749773e19b5724cc426c2f143110484bab7ed84c7e"
+            "lfs": {
+                "oid": "e67e54d4ec623eac93e867f715e49c2a543c0a3949185d3dfa150f48edf5abd9",
+                "size": 159138408,
+                "pointerSize": 134
+            },
+            "xetHash": "7a083f91bdfcf286ba20632b92af8a6728565b85578ac700eba2fa7067e201e1",
+            "path": "mtp_weight.q4nx"
         }
     ],
     "gemma4e-mtp-flash:e4b": [
         {
             "type": "file",
-            "path": "config.json",
-            "size": 2342,
-            "sha256": "f761c155f66cbf034642daf0d8b2dc7eb7c64776155a7b5ec6a7cfb90bb5fe97"
+            "oid": "3d30916123ba3ecd70f6735419dc47edb19d54c9",
+            "size": 1626,
+            "path": ".gitattributes"
         },
         {
             "type": "file",
-            "path": "mtp_weight.q4nx",
+            "oid": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+            "size": 11358,
+            "path": "LICENSE"
+        },
+        {
+            "type": "file",
+            "oid": "a0fcd2e3b31471cf709bf5ff5e61c73d24450afc",
+            "size": 310,
+            "path": "MANIFEST.sha256"
+        },
+        {
+            "type": "file",
+            "oid": "219b6d36f44e010ba4020a5b130729835e29dd96",
+            "size": 3809,
+            "path": "README.md"
+        },
+        {
+            "type": "file",
+            "oid": "f49e1623ae21f0b72aa3d9e6ea043c1e5d1e90f0",
+            "size": 2342,
+            "path": "config.json"
+        },
+        {
+            "type": "file",
+            "oid": "19f27431df94a86e3d39d293878ab58970bc8876",
+            "size": 50,
+            "path": "configuration.json"
+        },
+        {
+            "type": "file",
+            "oid": "a3598078f0f71e6e462307047a0d945def565d7c",
             "size": 159138408,
-            "sha256": "25fbeb31afab72b8be0749749773e19b5724cc426c2f143110484bab7ed84c7e"
+            "lfs": {
+                "oid": "e67e54d4ec623eac93e867f715e49c2a543c0a3949185d3dfa150f48edf5abd9",
+                "size": 159138408,
+                "pointerSize": 134
+            },
+            "xetHash": "7a083f91bdfcf286ba20632b92af8a6728565b85578ac700eba2fa7067e201e1",
+            "path": "mtp_weight.q4nx"
         }
     ],
     "gemma4-it:12b": [
