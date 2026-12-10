@@ -545,30 +545,30 @@ void cohere_asr_dec_chain::step(const int* tokens, int* ids) {
     }
     I.act.sync_range_to_device_exact((size_t)I.A_RES * 2, (size_t)B * RES_PITCH * 2);
     I.act.sync_range_to_device_exact((size_t)I.A_STEP * 2, (size_t)STEP_ELEMS * 2);
-    if (I.cross_dirty || busy != I.cross_mask) I.make_cross(busy);
-    Impl::variant& va = I.self_for(lw, busy);
-    for (int l = 0; l < LAYERS; l++) {   // the step's block and its window of the self caches
-        const xrt::bo now = I.block(l, ts), window = I.block(l, ws);
-        (l == 0 ? I.run_first : I.run_tail[l - 1]).set_arg(5, now);
-        va.runs[l].set_arg(4, window);
-        va.runs[l].set_arg(5, now);
-    }
-
-    flm_rt::runlist rl = I.mgr->create_runlist();
-    if (I.cold_first) rl.add(I.cold);
-    rl.add(I.run_first);
-    for (int l = 0; l < LAYERS; l++) {
-        rl.add(va.runs[l]);
-        rl.add(I.run_mid[l]);
-        rl.add(I.cross_var.runs[l]);
-        rl.add(I.run_tail[l]);
-    }
-    I.t.host += since(t0);
-
-    t0 = clk::now();
-    {
+    {   // runs made and freed with no other runlist of the process running (the encoder's pass shares the context)
         std::lock_guard<std::mutex> lock(I.mu);
         cohere_asr_launch::array_lock array;
+        if (I.cross_dirty || busy != I.cross_mask) I.make_cross(busy);
+        Impl::variant& va = I.self_for(lw, busy);
+        for (int l = 0; l < LAYERS; l++) {   // the step's block and its window of the self caches
+            const xrt::bo now = I.block(l, ts), window = I.block(l, ws);
+            (l == 0 ? I.run_first : I.run_tail[l - 1]).set_arg(5, now);
+            va.runs[l].set_arg(4, window);
+            va.runs[l].set_arg(5, now);
+        }
+
+        flm_rt::runlist rl = I.mgr->create_runlist();
+        if (I.cold_first) rl.add(I.cold);
+        rl.add(I.run_first);
+        for (int l = 0; l < LAYERS; l++) {
+            rl.add(va.runs[l]);
+            rl.add(I.run_mid[l]);
+            rl.add(I.cross_var.runs[l]);
+            rl.add(I.run_tail[l]);
+        }
+        I.t.host += since(t0);
+
+        t0 = clk::now();
         rl.execute();
         if (rl.wait(std::chrono::milliseconds(20000)) == std::cv_status::timeout)
             throw std::runtime_error("cohere_asr_dec_chain: a decoding step did not complete in 20 s");

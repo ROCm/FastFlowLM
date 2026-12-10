@@ -49,7 +49,7 @@ constexpr uint32_t H_PITCH = 2304, QK_PITCH = 2048, O_PITCH = 1024;
 constexpr uint32_t XN = 1024;
 // one plan at a time, the idle one freed before the next is made (~30 ms): a plan's ~1800 runs each hold an instruction
 // buffer, and on Linux a context's share its 64 MB device heap. PLAN_AHEAD: prepare() makes the next chunk's plan on a
-// thread while this one runs (off: get() makes it, no runs created beside a running pass)
+// thread while this one runs (off: get() makes it under the array lock, no runs made or freed beside a running pass)
 constexpr size_t MAX_PLANS = 1;
 constexpr bool PLAN_AHEAD = false;
 constexpr uint32_t ROUND = 256;   // a product's rows per round
@@ -541,11 +541,16 @@ cohere_asr_chain::Impl::plan_ptr cohere_asr_chain::Impl::get(const key_t& k) {
     if (pending.valid()) {
         p = pending.get();   // the worker keeps it
     } else {
-        {   // room first: an evicted plan nobody runs frees its runs before the new one takes the heap
+        std::vector<plan_ptr> evicted;   // room first: an evicted plan frees its runs before the new one takes the heap
+        {
             std::lock_guard<std::mutex> lk(plan_mu);
-            while (!plans.empty() && plans.size() >= MAX_PLANS) plans.pop_back();
+            while (!plans.empty() && plans.size() >= MAX_PLANS) evicted.push_back(std::move(plans.back().second)), plans.pop_back();
         }
-        p = make(k);
+        {   // with no runlist of the process running: freeing runs beside the decoder's steps breaks the context on Windows
+            cohere_asr_launch::array_lock array;
+            evicted.clear();
+            p = make(k);
+        }
         std::lock_guard<std::mutex> lk(plan_mu);
         keep_plan(k, p);
     }
@@ -1086,6 +1091,7 @@ void cohere_asr_chain::encode_any(const float* mel, const float* pcm, size_t sam
         t0 = clk::now();
         SL = &P.slots[slot];
         if (!SL->made) {
+            cohere_asr_launch::array_lock array;   // its runs made with no runlist running, as get() makes a plan's
             if (what & TIMED) {
                 SL->ctc = I.mgr->create_runlist();
                 if (P.cut_app != "gemm") SL->ctc.add(I.sw.make_run(P.cut_app + "_then_gemm"));
