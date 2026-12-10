@@ -6958,6 +6958,49 @@
             "path": "tokenizer_config.json"
         }
     ],
+    "cohere-transcribe2:nano": [
+        {
+            "type": "file",
+            "oid": "a6344aac8c09253b3b630fb776ae94478aa0275b",
+            "size": 1519,
+            "path": ".gitattributes"
+        },
+        {
+            "type": "file",
+            "oid": "210b43448f424a8233a8b44360767abfe6e25ec7",
+            "size": 1064,
+            "path": "README.md"
+        },
+        {
+            "type": "file",
+            "oid": "6945f556ff731cf5188098aaefa083aac70f6ad3",
+            "size": 1639617,
+            "path": "alignment_tokenizer/tokenizer.json"
+        },
+        {
+            "type": "file",
+            "oid": "828d165bfacaa348976686aa8fe84ed7f3093cbb",
+            "size": 1962,
+            "path": "config.json"
+        },
+        {
+            "type": "file",
+            "oid": "f60c7569b430fa2245638709536113f39520ff8e",
+            "size": 912147414,
+            "lfs": {
+                "oid": "4b59b6cec716eb988ac7e2e519293d42c5ddd6c615f58914849508f6d2bedc14",
+                "size": 912147414,
+                "pointerSize": 134
+            },
+            "path": "model.safetensors"
+        },
+        {
+            "type": "file",
+            "oid": "16371a71ddd4380f565fff11ee3faed9a746fc43",
+            "size": 1816684,
+            "path": "tokenizer.json"
+        }
+    ],
     "inkling-2:mini": [
         {
             "type": "file",

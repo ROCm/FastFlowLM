@@ -28,7 +28,7 @@ void test_speech_to_text_models_are_left_out() {
     for (const auto& [model_type, sizes] : catalog.at("models").items()) {
         for (const auto& [size, entry] : sizes.items()) {
             const std::string family = entry.at("details").at("family").get<std::string>();
-            if (!model_list::is_transcription_family(family)) continue;
+            if (!flm::is_transcription_only_family(family)) continue;
             const std::string tag = model_type + ":" + size;
             TEST_REQUIRE(!models.is_model_supported(tag));
             TEST_REQUIRE(models.is_audio_model_left_out(tag));

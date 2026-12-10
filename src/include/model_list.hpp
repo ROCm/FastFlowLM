@@ -328,7 +328,7 @@ class model_list {
                 record.embedding = true;
                 return record;
             }
-            if (flm::is_whisper_family(family) || family == "r2t2") {   // transcription only
+            if (flm::is_transcription_only_family(family)) {
                 record.audio = true;
                 return record;
             }
@@ -509,11 +509,6 @@ class model_list {
             return all_tags.find(tag) != all_tags.end();
         }
 
-        /// \brief whether a family only turns speech into text: Whisper and r2t2 (Qwen3-ASR)
-        static bool is_transcription_family(const std::string& family) {
-            return flm::is_whisper_family(family) || family == "r2t2";
-        }
-
         /// \brief whether the tag (or bare family) names a speech-to-text model a text-only
         ///        build (FLM_ENABLE_AUDIO=OFF) took out of the catalog
         bool is_audio_model_left_out(const std::string& tag) const {
@@ -542,7 +537,7 @@ class model_list {
             }
             const std::string family = entry.at("details").at("family").get<std::string>();
             if constexpr (!flm::kBuildHasAudio) {
-                if (is_transcription_family(family)) throw std::runtime_error(flm::kNoAudioMessage);
+                if (flm::is_transcription_only_family(family)) throw std::runtime_error(flm::kNoAudioMessage);
                 if (entry.contains("asr")) entry["asr"] = false;
             }
             const std::string backend = entry.value(
@@ -832,7 +827,7 @@ class model_list {
             const auto details = model_info.find("details");
             const bool has_family = details != model_info.end() && details->is_object() &&
                                     details->contains("family") && details->at("family").is_string();
-            if (has_family && is_transcription_family(details->at("family").get<std::string>())) {
+            if (has_family && flm::is_transcription_only_family(details->at("family").get<std::string>())) {
                 this->audio_models_left_out_.insert(tag);
                 this->audio_models_left_out_.insert(model_type);
                 return true;

@@ -888,6 +888,28 @@ build (packages without that file).
 `r2t2.switches` is not a kernel: it packs the aie2p-launchlib control-packet switches between `prefill.xclbin`'s GEMM and
 the attention; see `r2t2_switches/README.md`.
 
+### Cohere Transcribe 2
+
+#### `cohere-transcribe2:nano` → `Cohere-Transcribe-2.0-Nano-NPU2`
+
+The whole request runs in one hardware context on `cohere_enc.xclbin`, switching between eight aie2p-launchlib apps
+through `cohere_enc.switches`: the features (`melfe`, from the samples), the subsampler (`sub`), the 24 encoder blocks
+(`gemm`, `rowops`, `attn`), the boundary head's norm (`bnorm`), the decoder's steps (`dec`: `gemm_bf16` and `dec_rows`
+side by side) and the word alignment (`align`); the host keeps the audio decoding, the chunk cuts and the control loop.
+Without the package, or with preemption on (a chain is a runlist), the encoder's products run on `audio_gemm.xclbin` and
+the rest on the host. `COHERE_ASR_NPU=off` keeps the decoder and the aligner on the host; see
+`FLM_DLL/detail/cohere_asr_npu/README.md`. The weights are the bf16 safetensors checkpoint as published.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `audio_gemm.xclbin` | `xclbins-bfp16_gemm` | Peano |
+| `cohere_enc.switches` | `xclbins-cohere_asr_encoder_switches` | Peano |
+| `cohere_enc.xclbin` | `xclbins-cohere_asr_encoder_switches` | Peano |
+
+`cohere_enc.xclbin` is the `gemm` app's xclbin, the context the switches run in; `cohere_enc.switches` packs a cold start
+of every app and a warm switch for every ordered pair (`cohere_asr/encoder_switches/README.md`). The engine has the
+package's RTP addresses built in (the lock's `xclbins-cohere_asr_encoder_switches` stanza).
+
 ### Whisper
 
 #### `whisper-v3:turbo` → `Whisper-V3-Turbo-NPU2`

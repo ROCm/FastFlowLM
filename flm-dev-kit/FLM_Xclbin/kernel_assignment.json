@@ -661,6 +661,14 @@
         "r2t2.switches": "xclbins-r2t2_switches"
       }
     },
+    "cohere-transcribe2:nano": {
+      "folder": "Cohere-Transcribe-2.0-Nano-NPU2",
+      "kernels": {
+        "audio_gemm.xclbin": "xclbins-bfp16_gemm",
+        "cohere_enc.switches": "xclbins-cohere_asr_encoder_switches",
+        "cohere_enc.xclbin": "xclbins-cohere_asr_encoder_switches"
+      }
+    },
     "whisper-v3:turbo": {
       "folder": "Whisper-V3-Turbo-NPU2",
       "kernels": {

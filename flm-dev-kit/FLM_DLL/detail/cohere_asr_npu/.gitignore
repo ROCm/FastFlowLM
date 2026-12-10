@@ -1,0 +1,11 @@
+goldens/
+test/encoder_test
+test/encoder_test_npu
+test/*.o
+out/
+test/transcribe
+test/transcribe_npu
+test/align_test
+test/align_test_npu
+test/align_npu_test
+test/pass_test
