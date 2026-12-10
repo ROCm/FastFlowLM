@@ -164,10 +164,17 @@ struct npu_prefill::Impl {
     // the experts' two runs: their jobs change with every call, so the sequence is written each time
     std::unique_ptr<npu_app> exp_gu, exp_dn;
 
-    struct prof { long runs = 0; double run_ms = 0, prep_ms = 0, total_ms = 0, ops = 0; } pf[P_N];
+    // step_ms: the stepwise runs (written by run_worker only; part of the product's total)
+    struct prof { long runs = 0; double run_ms = 0, prep_ms = 0, total_ms = 0, step_ms = 0, ops = 0; } pf[P_N];
     double seq_ms = 0, gen_ms = 0, moe_ms = 0, conv_ms = 0, sync_ms = 0;
+    // slot 1 of the stepwise in_proj / out_proj (slot 0: xa, ya)
+    std::unique_ptr<buffer<u16>> xc, yc;
+    std::unique_ptr<buffer<u16>>& slot_x(int s) { return s ? xc : xa; }
+    std::unique_ptr<buffer<u16>>& slot_y(int s) { return s ? yc : ya; }
     // persistent worker overlapping NPU shared expert with host VNNI routed experts (declared last so it joins before any other member is destroyed)
     side_thread sh_worker;
+    // the stepwise products' runs (start / wait): only the run itself, no pool work, so the caller's par_for goes on
+    side_thread run_worker;
 
     /// \brief b[rows][ld] = src[T][n] as bf16 (zero padded), synced to the device
     void put(buffer<u16>& b, size_t ld, const float* src, int n, int T, int rows) {
@@ -436,6 +443,66 @@ void npu_prefill::out_proj(int il, const float* o, int T, float* out) {
     P.pf[P_OUT].total_ms += ms_since(t0);
 }
 
+void npu_prefill::in_put(int s, int il, const float* xin, int T) {
+    Impl& P = *p_;
+    const auto t0 = clk::now();
+    const int R = (int)ov::dq_rows(T);
+    buffer<u16>& x = P.ensure(P.slot_x(s), (size_t)R * D);
+    P.ensure(P.slot_y(s), (size_t)R * P.pitch(is_attn(il) ? npu_decode::IN_A : npu_decode::IN_G, false));
+    P.put(x, D, xin, D, T, R);
+    P.pf[P_IN].total_ms += ms_since(t0);
+}
+
+void npu_prefill::out_put(int s, int il, const float* o, int T) {
+    Impl& P = *p_;
+    const auto t0 = clk::now();
+    const int K = is_attn(il) ? QD : GVD;
+    const int R = (int)ov::dq_rows(T);
+    buffer<u16>& x = P.ensure(P.slot_x(s), (size_t)R * K);
+    P.ensure(P.slot_y(s), (size_t)R * D);
+    P.put(x, K, o, K, T, R);
+    P.pf[P_OUT].total_ms += ms_since(t0);
+}
+
+void npu_prefill::start(int s, bool out, int il, int T) {
+    Impl& P = *p_;
+    P.run_worker.post([&P, s, out, il, T] {
+        const auto t0 = clk::now();
+        buffer<u16>& x = *P.slot_x(s);
+        buffer<u16>& y = *P.slot_y(s);
+        if (out) {
+            const int K = is_attn(il) ? QD : GVD;
+            P.dense(P_OUT, npu_decode::O_PROJ, P.dec->dense_buffer(il), T, K, false, 1, x, y, D, 2.0 * T * K * D);
+        } else {
+            const product p = is_attn(il) ? npu_decode::IN_A : npu_decode::IN_G;
+            const int N = is_attn(il) ? IN_ATTN : IN_GDN;
+            P.dense(P_IN, p, P.dec->dense_buffer(il), T, D, false, 1, x, y, P.pitch(p, false), 2.0 * T * D * N);
+        }
+        P.pf[out ? P_OUT : P_IN].step_ms += ms_since(t0);
+    });
+}
+
+void npu_prefill::wait() { p_->run_worker.wait(); }
+
+const u16* npu_prefill::in_take(int s, int il, int T, size_t& ld) {
+    Impl& P = *p_;
+    const auto t0 = clk::now();
+    const uint32_t pitch = P.pitch(is_attn(il) ? npu_decode::IN_A : npu_decode::IN_G, false);
+    buffer<u16>& y = *P.slot_y(s);
+    P.sync_from(y, (size_t)T * pitch);
+    P.pf[P_IN].total_ms += ms_since(t0);
+    ld = pitch;
+    return y.data();
+}
+
+void npu_prefill::out_take(int s, int il, int T, float* out) {
+    Impl& P = *p_;
+    (void)il;
+    const auto t0 = clk::now();
+    P.get(out, D, *P.slot_y(s), D, T, (int)ov::dq_rows(T));
+    P.pf[P_OUT].total_ms += ms_since(t0);
+}
+
 void npu_prefill::moe(int il, const float* xin, int T, const int* top, const float* topw, const float* sgate, float* out) {
     Impl& P = *p_;
     const auto t0 = clk::now();
@@ -588,10 +655,10 @@ void npu_prefill::print_profile(int passes) {
         const bool has_total = c == P_HC || c == P_IN || c == P_OUT;
         std::fprintf(stderr, "  %-9s %6.0f %9.2f %7.2f %8.2f", PROF_NAME[c], (double)p.runs / passes, p.run_ms / passes,
                      p.run_ms > 0 ? p.ops / (p.run_ms * 1e9) : 0.0, p.prep_ms / passes);
-        if (has_total) std::fprintf(stderr, " %9.2f", p.total_ms / passes);
+        if (has_total) std::fprintf(stderr, " %9.2f", (p.total_ms + p.step_ms) / passes);
         std::fprintf(stderr, "\n");
         run += p.run_ms;
-        if (has_total) total += p.total_ms;
+        if (has_total) total += p.total_ms + p.step_ms;
     }
     total += P.moe_ms;
     std::fprintf(stderr, "  moe (shexp + experts + host glue) %.2f ms; sequences written %.2f ms (commands %.2f); npu %.2f ms; products %.2f ms\n",

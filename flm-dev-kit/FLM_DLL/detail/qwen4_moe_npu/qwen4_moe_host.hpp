@@ -247,6 +247,16 @@ public:
     virtual void in_proj(int il, const float* x, int T, float* y) = 0;
     /// \brief out[T][D] = out_proj . o[T][GVD or QD]
     virtual void out_proj(int il, const float* o, int T, float* out) = 0;
+    /// \brief in_proj / out_proj in steps, so that the caller's host work on one part of a pass overlaps the device's run
+    ///        of another: put x (T rows) into slot s (0 or 1), start its run (on the backend's own thread, one at a time),
+    ///        wait, take y (in: bf16 rows of pitch ld, valid until slot s is put again; out: out[T][D]). false: no such path
+    virtual bool steps() const { return false; }
+    virtual void in_put(int s, int il, const float* x, int T) { (void)s; (void)il; (void)x; (void)T; }
+    virtual void out_put(int s, int il, const float* o, int T) { (void)s; (void)il; (void)o; (void)T; }
+    virtual void start(int s, bool out, int il, int T) { (void)s; (void)out; (void)il; (void)T; }
+    virtual void wait() {}
+    virtual const u16* in_take(int s, int il, int T, size_t& ld) { (void)s; (void)il; (void)T; (void)ld; return nullptr; }
+    virtual void out_take(int s, int il, int T, float* out) { (void)s; (void)il; (void)T; (void)out; }
     /// \brief out[T][D] = sum_k topw[t][k] experts top[t][k] (x[t]) + sgate[t] shared(x[t]); top, topw: [T][TOPK]
     virtual void moe(int il, const float* x, int T, const int* top, const float* topw, const float* sgate, float* out) = 0;
 };

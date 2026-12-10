@@ -37,6 +37,13 @@ public:
     void in_proj(int il, const float* x, int T, float* y) override;
     const u16* in_proj_bf16(int il, const float* x, int T, size_t& ld) override;
     void out_proj(int il, const float* o, int T, float* out) override;
+    bool steps() const override { return true; }
+    void in_put(int s, int il, const float* x, int T) override;
+    void out_put(int s, int il, const float* o, int T) override;
+    void start(int s, bool out, int il, int T) override;
+    void wait() override;
+    const u16* in_take(int s, int il, int T, size_t& ld) override;
+    void out_take(int s, int il, int T, float* out) override;
     void moe(int il, const float* x, int T, const int* top, const float* topw, const float* sgate, float* out) override;
 
     /// \brief per product kind: runs, NPU ms and TOPS, ms with the host side; per pass of `passes`; then reset

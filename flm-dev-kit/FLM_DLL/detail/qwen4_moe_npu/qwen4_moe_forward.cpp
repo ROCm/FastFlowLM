@@ -1501,6 +1501,133 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
             volatile float sink = _mm512_reduce_add_ps(a);
             (void)sink;
         });
+    // short conv over the raw q, k, v (taps 0 .. 2 read positions P - 3 .. P - 1, tap 3 this one), then silu
+    constexpr int CH = GCONV_CH;
+    float* const c = s.buf(state::SC_C, (size_t)T * CH);
+    float* const ring = s.conv[il].data();
+    float* const o = s.buf(state::SC_O, (size_t)T * GVD);
+    // the host steps of tokens [a, a + n) of the pass, each token's alone but the delta rule's (whose state carries
+    // from one range to the next, the same operations as one range)
+    auto conv = [&](int a, int n) {
+        par_for(n, [&](int i) {
+            const int t = a + i, P = P0 + t;
+            float* ct = c + (size_t)t * CH;
+            const float* xt = qkv + (size_t)t * CH;
+            const u16* w3 = L.conv + (size_t)(GCONV - 1) * CH;
+            for (int ch = 0; ch < CH; ch++) ct[ch] = bf2f(w3[ch]) * xt[ch];
+            for (int j = 1; j < GCONV; j++) {
+                const int pj = P - j;
+                if (pj < 0) break;
+                const float* xj = pj >= P0 ? qkv + (size_t)(pj - P0) * CH : ring + (size_t)(pj % (GCONV - 1)) * CH;
+                const u16* wj = L.conv + (size_t)(GCONV - 1 - j) * CH;
+                for (int ch = 0; ch < CH; ch++) ct[ch] += bf2f(wj[ch]) * xj[ch];
+            }
+        }, n > 1);
+    };
+    // silu, then the L2 norm of every q and k head: x / sqrt(sum x^2 + eps)
+    auto silu_l2 = [&](int a, int n) {
+        par_for(n, [&](int i) {
+            float* ct = c + (size_t)(a + i) * CH;
+            for (int ch = 0; ch < CH; ch++) ct[ch] = silu(ct[ch]);
+            for (int h = 0; h < 2 * GK_H; h++) {
+                float* v = ct + h * GDH;
+                const float inv = 1.0f / std::sqrt(dot(v, v, GDH) + EPS);
+                for (int d = 0; d < GDH; d++) v[d] *= inv;
+            }
+        }, n > 1);
+    };
+    // the delta rule, one v head per work item
+    auto delta = [&](int a, int n) {
+        auto vhead = [&](int j) {
+            const size_t h = (size_t)j * GDH * GDH;
+            float* S = s.ssm[il].data() + h;
+            if (s.spec.on) {   // the state stays: the head works on the pass's copy
+                float* Sp = s.spec.ssm[il].data() + h;
+                std::memcpy(Sp, S, (size_t)GDH * GDH * sizeof(float));
+                S = Sp;
+            }
+            delta_head(L, j, S, c + (size_t)a * CH, al.data() + (size_t)a * GV_H, be.data() + (size_t)a * GV_H, n, o + (size_t)a * GVD);
+        };
+        if (T > 1) par_for(GV_H, vhead);
+        else {
+            #pragma omp parallel for schedule(static) num_threads(DECODE_THREADS)
+            for (int j = 0; j < GV_H; j++) vhead(j);
+        }
+    };
+    // rms(o) * ssm_norm * sigmoid(z)
+    auto gate = [&](int a, int n) {
+        par_for((int64_t)n * GV_H, [&](int64_t k) {
+            const int64_t i = (int64_t)a * GV_H + k;
+            float* ot = o + i * GDH;
+            const float* zt = z + i * GDH;
+            rms_norm(ot, ot, L.ssm_norm, GDH);
+            for (int d = 0; d < GDH; d++) ot[d] *= sigmoid(zt[d]);
+        }, n > 1);
+    };
+    auto unpack = [&](const u16* y, size_t ld, int a, int n) {
+        par_for(n, [&](int i) {
+            const int t = a + i;
+            const u16* yt = y + (size_t)i * ld;
+            for (int k = 0; k < CH; k++) qkv[(size_t)t * CH + k] = bf2f(yt[k]);
+            for (int k = 0; k < GVD; k++) z[(size_t)t * GVD + k] = bf2f(yt[CH + k]);
+            for (int k = 0; k < GV_H; k++) al[(size_t)t * GV_H + k] = bf2f(yt[CH + GVD + k]);
+            for (int k = 0; k < GV_H; k++) be[(size_t)t * GV_H + k] = bf2f(yt[CH + GVD + GV_H + k]);
+        }, n > 1);
+    };
+    // a prefill pass in two halves: the NPU's in_proj / out_proj of one half overlaps the host steps of the other
+    // (Q4M_GDN_SPLIT=0: one range; the same operations either way, so the same results)
+    static const bool split_off = std::getenv("Q4M_GDN_SPLIT") && std::atoi(std::getenv("Q4M_GDN_SPLIT")) == 0;
+    if (!split_off && mm && mm->steps() && T >= 256 && !s.spec.on && !npu_checking() && std::getenv("Q4M_TRACE") == nullptr) {
+        if (touching) s.side.wait();   // s.side takes one job at a time
+        const int TA = T / 2 / 64 * 64, TB = T - TA;
+        struct waiter {
+            mm_backend* m;
+            ~waiter() {
+                try { m->wait(); } catch (...) {}
+            }
+        } guard{mm};
+        size_t ld = 0;
+        mm->in_put(0, il, x, TA);
+        mm->in_put(1, il, x + (size_t)TA * D, TB);
+        mm->start(0, false, il, TA);
+        mm->wait();
+        mm->start(1, false, il, TB);
+        const u16* ya = mm->in_take(0, il, TA, ld);   // (ld is set by the call: not an argument beside it)
+        unpack(ya, ld, 0, TA);
+        sp.lap("gd_in");
+        conv(0, TA);
+        sp.lap("gd_conv");
+        silu_l2(0, TA);
+        sp.lap("gd_silu_l2");
+        delta(0, TA);
+        sp.lap("gd_delta");
+        gate(0, TA);
+        sp.lap("gd_gate");
+        mm->out_put(0, il, o, TA);
+        mm->wait();
+        const u16* yb = mm->in_take(1, il, TB, ld);
+        unpack(yb, ld, TA, TB);
+        sp.lap("gd_in");
+        mm->start(0, true, il, TA);
+        conv(TA, TB);
+        sp.lap("gd_conv");
+        silu_l2(TA, TB);
+        sp.lap("gd_silu_l2");
+        delta(TA, TB);
+        sp.lap("gd_delta");
+        gate(TA, TB);
+        sp.lap("gd_gate");
+        mm->out_put(1, il, o + (size_t)TA * GVD, TB);
+        mm->wait();
+        mm->out_take(0, il, TA, out);
+        mm->start(1, true, il, TB);
+        mm->wait();
+        mm->out_take(1, il, TB, out + (size_t)TA * D);
+        for (int t = std::max(0, T - (GCONV - 1)); t < T; t++)
+            std::memcpy(ring + (size_t)((P0 + t) % (GCONV - 1)) * CH, qkv + (size_t)t * CH, CH * sizeof(float));
+        sp.lap("gd_out");
+        return;
+    }
     if (in_proj_unpacked(mm, il, x, T,
                          {{qkv, 0, GCONV_CH}, {z, GCONV_CH, GVD}, {al.data(), GCONV_CH + GVD, GV_H}, {be.data(), GCONV_CH + GVD + GV_H, GV_H}})) {
         // q k v, z, alpha, beta written
@@ -1521,24 +1648,7 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
     if (touching) s.side.wait();
     sp.lap("gd_in");
 
-    // short conv over the raw q, k, v (taps 0 .. 2 read positions P - 3 .. P - 1, tap 3 this one), then silu
-    constexpr int CH = GCONV_CH;
-    float* const c = s.buf(state::SC_C, (size_t)T * CH);
-    float* const ring = s.conv[il].data();
-    par_for(T, [&](int t) {
-        const int P = P0 + t;
-        float* ct = c + (size_t)t * CH;
-        const float* xt = qkv + (size_t)t * CH;
-        const u16* w3 = L.conv + (size_t)(GCONV - 1) * CH;
-        for (int ch = 0; ch < CH; ch++) ct[ch] = bf2f(w3[ch]) * xt[ch];
-        for (int j = 1; j < GCONV; j++) {
-            const int pj = P - j;
-            if (pj < 0) break;
-            const float* xj = pj >= P0 ? qkv + (size_t)(pj - P0) * CH : ring + (size_t)(pj % (GCONV - 1)) * CH;
-            const u16* wj = L.conv + (size_t)(GCONV - 1 - j) * CH;
-            for (int ch = 0; ch < CH; ch++) ct[ch] += bf2f(wj[ch]) * xj[ch];
-        }
-    }, T > 1);
+    conv(0, T);
     // the ring: the raw q, k, v of the last GCONV - 1 positions (read above, so written after; a speculative pass's
     // by spec_commit)
     if (s.spec.on) s.spec.qkv[il].assign(qkv, qkv + (size_t)T * CH);
@@ -1547,16 +1657,7 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
     trace("qkv", il, qkv, CH, T);
     trace("conv_raw", il, c, CH, T);
     sp.lap("gd_conv");
-    // silu, then the L2 norm of every q and k head: x / sqrt(sum x^2 + eps)
-    par_for(T, [&](int t) {
-        float* ct = c + (size_t)t * CH;
-        for (int ch = 0; ch < CH; ch++) ct[ch] = silu(ct[ch]);
-        for (int h = 0; h < 2 * GK_H; h++) {
-            float* v = ct + h * GDH;
-            const float inv = 1.0f / std::sqrt(dot(v, v, GDH) + EPS);
-            for (int d = 0; d < GDH; d++) v[d] *= inv;
-        }
-    }, T > 1);
+    silu_l2(0, T);
     trace("conv", il, c, CH, T);
     if (s.spec.on) {
         s.spec.c[il].assign(c, c + (size_t)T * CH);
@@ -1565,33 +1666,10 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
         s.spec.ssm[il].resize(s.ssm[il].size());
     }
     sp.lap("gd_silu_l2");
-
-    // the delta rule, one v head per work item
-    float* const o = s.buf(state::SC_O, (size_t)T * GVD);
-    auto vhead = [&](int j) {
-        const size_t h = (size_t)j * GDH * GDH;
-        float* S = s.ssm[il].data() + h;
-        if (s.spec.on) {   // the state stays: the head works on the pass's copy
-            float* Sp = s.spec.ssm[il].data() + h;
-            std::memcpy(Sp, S, (size_t)GDH * GDH * sizeof(float));
-            S = Sp;
-        }
-        delta_head(L, j, S, c, al.data(), be.data(), T, o);
-    };
-    if (T > 1) par_for(GV_H, vhead);
-    else {
-        #pragma omp parallel for schedule(static) num_threads(DECODE_THREADS)
-        for (int j = 0; j < GV_H; j++) vhead(j);
-    }
+    delta(0, T);
     trace("delta", il, o, GVD, T);
     sp.lap("gd_delta");
-    // rms(o) * ssm_norm * sigmoid(z), then the output projection
-    par_for((int64_t)T * GV_H, [&](int64_t i) {
-        float* ot = o + i * GDH;
-        const float* zt = z + i * GDH;
-        rms_norm(ot, ot, L.ssm_norm, GDH);
-        for (int d = 0; d < GDH; d++) ot[d] *= sigmoid(zt[d]);
-    }, T > 1);
+    gate(0, T);
     sp.lap("gd_gate");
     if (bk || mm)
         decode_mm("out_proj", il, [&](float* p) { bk ? bk->out_proj(il, o, p) : mm->out_proj(il, o, T, p); },
