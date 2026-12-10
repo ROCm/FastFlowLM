@@ -3261,7 +3261,9 @@ void RestHandler::handle_cohere_transcription(const json& request, const std::st
         } else {
             json segments_json = json::array();
             for (const auto& s : r.segments) {
-                json seg = {{"id", (int)segments_json.size()}, {"seek", 0}, {"start", s.start}, {"end", s.end}, {"text", s.text},
+                // with the separator the text puts before it, as the stream's deltas: the segments join into the text
+                const std::string text = (segments_json.empty() || s.no_space ? "" : " ") + s.text;
+                json seg = {{"id", (int)segments_json.size()}, {"seek", 0}, {"start", s.start}, {"end", s.end}, {"text", text},
                             {"tokens", json::array()}, {"temperature", 0.0}, {"avg_logprob", 0.0}, {"compression_ratio", 0.0},
                             {"no_speech_prob", 0.0}};
                 if (!s.words.empty()) seg["words"] = words_json(s.words);

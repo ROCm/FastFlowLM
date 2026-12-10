@@ -117,7 +117,7 @@ inline void gen_seq(npu_sequence* seq, const call_t& c, bool first = true, bool 
             seq->npu_dma_memcpy_nd(2, c.arg_in, MM2S, IT[c.first_column + col], (npu_bd_id)2, it_channel_0, {0, 0, 0, c.a_offset + t0 * c.in_pitch},
                                    {1, L, 2, (uint32_t)D}, {0, c.in_pitch, part, 1}, -1, 0, false);
             n_out = c.mode == QKNORM ? (c.q_only ? 1 : 2) : (c.emit_x ? 2 : 1);
-            out_inner_stride = c.y2_offset - c.y_offset;
+            if (n_out > 1) out_inner_stride = c.y2_offset - c.y_offset;   // one output: no second row (y2 may lie before y)
         } else if (c.mode == ATTN) {
             param(1, c.arg_p0, c.p0_offset + t0 * c.q_pitch, 2, c.q_pitch);
             param(6, c.arg_p1, c.p1_offset + t0 * 4, 1, D);

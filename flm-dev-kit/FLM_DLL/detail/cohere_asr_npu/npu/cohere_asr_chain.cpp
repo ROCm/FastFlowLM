@@ -47,7 +47,11 @@ constexpr uint32_t RES_PITCH = 2048;   // res: [x 768 | pad | xn or t at XN]: th
 constexpr uint32_t BIG_PITCH = 5120;   // big: a product's wide output (gate | up, q | k | v, the conv module's a | b)
 constexpr uint32_t H_PITCH = 2304, QK_PITCH = 2048, O_PITCH = 1024;
 constexpr uint32_t XN = 1024;
-constexpr size_t MAX_PLANS = 6;
+// one plan at a time, the idle one freed before the next is made (~30 ms): a plan's ~1800 runs each hold an instruction
+// buffer, and on Linux a context's share its 64 MB device heap. PLAN_AHEAD: prepare() makes the next chunk's plan on a
+// thread while this one runs (off: get() makes it, no runs created beside a running pass)
+constexpr size_t MAX_PLANS = 1;
+constexpr bool PLAN_AHEAD = false;
 constexpr uint32_t ROUND = 256;   // a product's rows per round
 // encode(): the subsampler (C channels), the alignment heads, the decoder's cross-attention
 constexpr uint32_t C = 256, MELS = 128, FQ = MELS / 8;   // [T][FQ][C] before the subsampler's Linear
@@ -537,6 +541,10 @@ cohere_asr_chain::Impl::plan_ptr cohere_asr_chain::Impl::get(const key_t& k) {
     if (pending.valid()) {
         p = pending.get();   // the worker keeps it
     } else {
+        {   // room first: an evicted plan nobody runs frees its runs before the new one takes the heap
+            std::lock_guard<std::mutex> lk(plan_mu);
+            while (!plans.empty() && plans.size() >= MAX_PLANS) plans.pop_back();
+        }
         p = make(k);
         std::lock_guard<std::mutex> lk(plan_mu);
         keep_plan(k, p);
@@ -547,6 +555,7 @@ cohere_asr_chain::Impl::plan_ptr cohere_asr_chain::Impl::get(const key_t& k) {
 
 /// k's plan made on a thread of its own, unless kept or being made: the next chunk's while this one runs on the NPU
 void cohere_asr_chain::Impl::prepare(const key_t& k) {
+    if (!PLAN_AHEAD) return;   // get() makes it
     std::lock_guard<std::mutex> lk(plan_mu);
     for (auto it = workers.begin(); it != workers.end();)   // the finished workers
         if (it->done->load()) {
