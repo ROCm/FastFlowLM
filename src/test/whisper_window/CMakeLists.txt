@@ -1,5 +1,6 @@
 # Whisper window fallback rules (whisper/window_record.hpp, header only): compression ratio, the sparse-segment
-# trigger, openai-whisper's fallback and no-speech decisions, and how verbose_json finds a segment's window.
+# trigger, openai-whisper's fallback and no-speech decisions, when a full window skips the rest of its audio, and
+# how verbose_json finds a segment's window.
 cmake_minimum_required(VERSION 3.22)
 project(whisper_window_tests LANGUAGES CXX)
 

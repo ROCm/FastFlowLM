@@ -316,6 +316,12 @@ std::pair<std::string, std::string> Whisper::generate(whisper_task_type_t task, 
                 end_time = 30;
             }
             l_this_round = end_time * FS;
+            if (l_this_round < WINDOW_SAMPLES) {
+                const float* rest = this->audio_buffer.data() + current_idx + l_this_round;
+                if (whisper_window::skip_rest_of_window(rest, WINDOW_SAMPLES - l_this_round, FS)) {
+                    l_this_round = WINDOW_SAMPLES;
+                }
+            }
         }
         this->windows.push_back(std::move(record));
 

@@ -102,6 +102,28 @@ inline bool is_silent(float avg_logprob, float no_speech_prob) {
     return no_speech_prob > kNoSpeechLimit && avg_logprob <= kLogprobLimit;
 }
 
+/// \brief Peak level under which audio counts as near-digital silence: 2^-12, about -72 dBFS
+constexpr float kQuietPeak = 1.0f / 4096.0f;
+/// \brief Shortest quiet rest of a window that is skipped (pauses and clip joins are shorter)
+constexpr double kQuietRestMinSeconds = 5.0;
+
+/// \brief No sample reaches kQuietPeak
+inline bool is_quiet(const float* samples, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        if (std::fabs(samples[i]) >= kQuietPeak) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// \brief A full window goes on at its end, not at its resume point, when the rest after that point is at least
+///        kQuietRestMinSeconds long and nothing in it is audible
+/// \param rest the samples from the resume point to the window's end
+inline bool skip_rest_of_window(const float* rest, size_t count, int sample_rate) {
+    return count >= kQuietRestMinSeconds * sample_rate && is_quiet(rest, count);
+}
+
 /// \brief The window a segment starting at this time came from: the last decoded window starting at or before it
 inline const Record* window_at(const std::vector<Record>& windows, double start) {
     const Record* found = nullptr;

@@ -82,6 +82,33 @@ void test_a_segment_takes_its_window_numbers_and_tokens() {
     TEST_REQUIRE(whisper_window::window_at({}, 3.0) == nullptr);
 }
 
+void test_quiet_audio_is_below_minus_72_dbfs() {
+    const std::vector<float> zeros(480000, 0.0f);
+    TEST_REQUIRE(whisper_window::is_quiet(zeros.data(), zeros.size()));
+    TEST_REQUIRE(whisper_window::is_quiet(zeros.data(), 0));
+    std::vector<float> dither(1000, 3.0f / 32768.0f);
+    dither[500] = -7.0f / 32768.0f;
+    TEST_REQUIRE(whisper_window::is_quiet(dither.data(), dither.size()));
+    std::vector<float> click = zeros;
+    click[479999] = -8.0f / 32768.0f;
+    TEST_REQUIRE(!whisper_window::is_quiet(click.data(), click.size()));
+    const std::vector<float> quiet_speech(1000, 0.001f);
+    TEST_REQUIRE(!whisper_window::is_quiet(quiet_speech.data(), quiet_speech.size()));
+}
+
+void test_rest_of_window_is_skipped_only_when_long_and_quiet() {
+    const int rate = 16000;
+    const std::vector<float> zeros(480000, 0.0f);
+    TEST_REQUIRE(whisper_window::skip_rest_of_window(zeros.data(), 472000, rate));
+    TEST_REQUIRE(whisper_window::skip_rest_of_window(zeros.data(), 5 * rate, rate));
+    TEST_REQUIRE(!whisper_window::skip_rest_of_window(zeros.data(), 5 * rate - 1, rate));
+    TEST_REQUIRE(!whisper_window::skip_rest_of_window(zeros.data(), rate, rate));
+    TEST_REQUIRE(!whisper_window::skip_rest_of_window(zeros.data(), 0, rate));
+    std::vector<float> word_at_the_end = zeros;
+    word_at_the_end[471000] = 0.05f;
+    TEST_REQUIRE(!whisper_window::skip_rest_of_window(word_at_the_end.data(), 472000, rate));
+}
+
 }  // namespace
 
 int main() {
@@ -92,6 +119,8 @@ int main() {
     RunTest(test_fallback_follows_openai_whisper, "fallback follows openai-whisper's limits");
     RunTest(test_silence_needs_both_numbers, "silence needs a high no-speech prob and a low logprob");
     RunTest(test_a_segment_takes_its_window_numbers_and_tokens, "a segment takes its window's numbers and tokens");
+    RunTest(test_quiet_audio_is_below_minus_72_dbfs, "quiet audio: every sample below 2^-12 (about -72 dBFS)");
+    RunTest(test_rest_of_window_is_skipped_only_when_long_and_quiet, "the rest of a window is skipped only when >= 5 s and quiet");
     if (FailureCount() > 0) return 1;
     std::cout << "PASS all whisper window tests\n";
     return 0;
