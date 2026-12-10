@@ -550,14 +550,15 @@ See [Raw RGB Images](https://fastflowlm.com/docs/instructions/server/raw_rgb_ima
 
 ### 🎙️ ASR (Automatic Speech Recognition)
 
-**Requirement:** The ASR model (e.g., `whisper-large-v3-turbo`) must run **with an LLM loaded concurrently**. Enabling `--asr <model tag>` (or `--asr 1` for the default) starts Whisper in the background **while** your chosen LLM loads.
+**Requirement:** The ASR model (`whisper-v3:turbo`, the default, or `whisper:medium`) must run **with an LLM loaded concurrently**. Enabling `--asr <model tag>` (or `--asr 1` for the default) starts Whisper in the background **while** your chosen LLM loads.
 
 #### CLI mode
 ```shell
 flm run gemma3:4b --asr whisper-v3:turbo  # Load Whisper (whisper-large-v3-turbo) in the background and load the LLM (gemma3:4b) concurrently.
+flm run gemma3:4b --asr whisper:medium    # The same with whisper-medium (smaller, slower per token).
 ```
 
-Then `/input clip.mp3 <follow-up prompt>` (`.wav`, `.mp3`, `.ogg`, `.m4a`) prints the transcript after `Audio content:` and sends it to the LLM with your prompt.
+Then `/input clip.mp3 <follow-up prompt>` (`.wav`, `.mp3`, `.ogg` with Vorbis or Opus; AAC in `.m4a` is not decoded) prints the transcript after `Audio content:` and sends it to the LLM with your prompt.
 
 Add `--timestamps` to print the transcript as timed segments instead, like the openai-whisper CLI (`MM:SS.mmm`, with hours from one hour on):
 ```shell

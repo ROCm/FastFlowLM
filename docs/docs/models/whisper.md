@@ -26,7 +26,8 @@ token by token. Measured on Ryzen AI MAX+ 395 (Strix Halo):
 | short clip (6 s), wall time | ~2.5 s | **~1.2 s** |
 
 Accuracy is unchanged (FLEURS, 7 languages, 84 files: pooled error 7.50 % before, 7.53 % now; the per-language
-differences are single words).
+differences are single words). FLM v1.0.16 decodes long audio like openai-whisper (window starts and the
+temperature fallback below): pooled 6.67 %, and the 5-minute recording no longer loses sentences.
 
 The encoder keeps its dequantised weights in memory: a Whisper-only server uses about **2.3 GB** instead of
 ~1.0 GB. To trade that memory for speed (~0.8 s per 30 s window instead of ~0.6 s), set
@@ -44,6 +45,32 @@ $env:WHISPER_CACHE_DEQUANT = "0"; flm serve --asr whisper-v3:turbo
 `WHISPER_PROFILE=1` prints one line per encoder window with the time spent in each stage (stderr).
 
 Full speed, accuracy and memory tables: [Whisper benchmarks](/docs/benchmarks/whisper_results/).
+
+## 🧩 Model Card: [whisper-medium](https://huggingface.co/openai/whisper-medium)
+
+- **Tag:** `whisper:medium` (`whisper-v3:turbo` stays the default for `--asr 1`)
+- **Type:** Speech-to-Text (ASR: Automatic Speech Recognition)
+- **Think:** No
+- **Tool Calling Support:** No
+- **Base Model:** [openai/whisper-medium](https://huggingface.co/openai/whisper-medium) (769M parameters, 24 encoder and
+  24 decoder layers, 80 mel bins), weights in Q4_1 like `whisper-v3:turbo`
+- **Max Context Length:** NA
+- **Default Context Length:** NA
+
+Measured on Ryzen AI 9 HX 370 (Strix Point), same FLEURS set as `whisper-v3:turbo` (84 files, 7 languages):
+
+| | `whisper:medium` | `whisper-v3:turbo` |
+|---|---:|---:|
+| encoder, per 30 s window | 431 ms | 600 ms |
+| decoder, per token | 63.3 ms | 20.4 ms |
+| real-time factor (all 84 files) | 0.26 | 0.11 |
+| pooled error (WER, CER for Japanese and Chinese) | 9.44 % | 6.67 % |
+| Whisper-only server, after transcribing | ~1.95 GB | ~2.4 GB |
+
+`whisper:medium` has 24 decoder layers (turbo has 4), so each token takes about three times as long and a whole
+file about 2.3 times as long as with turbo. Its accuracy matches the original model in full precision (pooled
+10.00 % on the same files). Use it with
+`--asr whisper:medium` / `-a whisper:medium` in every command below.
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
@@ -64,6 +91,11 @@ flm run gemma3:4b -a whisper-v3:turbo
 ```
 
 `--asr 1` / `-a 1` is the same thing: `1` selects the default ASR model (whisper-v3:turbo).
+
+For whisper-medium:
+```shell
+flm run gemma3:4b --asr whisper:medium
+```
 
 Then, type (replace `filename.mp3` with your audio file path):
 ```shell
@@ -92,9 +124,17 @@ or
 flm serve -a whisper-v3:turbo
 ```
 
+- The same with whisper-medium:
+```shell
+flm serve gemma3:4b --asr whisper:medium
+flm serve --asr whisper:medium
+```
+
 `--asr` / `-a` take an ASR model tag (see `flm list`); `1` selects the default (whisper-v3:turbo) and `0` turns it off. An unknown tag, or the tag of a different kind of model, stops flm with an error.
 
-Send audio to `POST /v1/audio/transcriptions` via any OpenAI Client or Open WebUI.
+Send audio to `POST /v1/audio/transcriptions` via any OpenAI Client or Open WebUI. The Whisper model loaded with
+`--asr` answers every request, whatever `model` name the request gives (only `r2t2:1.7b` is different, see the
+[R2T2 page](/docs/models/r2t2/)).
 
 > see more API details here → [/v1/audio/](https://platform.openai.com/docs/api-reference/audio)
 
