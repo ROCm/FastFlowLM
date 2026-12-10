@@ -807,8 +807,8 @@ bool in_proj_unpacked(mm_backend* mm, int il, const float* x, int T, std::initia
 
 /// \brief a hyper-connection mixer over T tokens: x[T][D] = the mixed stream, inj[T][HC] = the scatter logits
 ///        (none for the head mixer); be (single token only) or mm (a pass of T): the backend for its two products
-void hc_mix(state& st, const hc_mixer& m, const float* res, int T, float* x, float* inj, int il = -1, bool ffn = false,
-            mv_backend* be = nullptr, mm_backend* mm = nullptr) {
+void hc_mix(state& st, const hc_mixer& m, float* res, int T, float* x, float* inj, int il = -1, bool ffn = false,
+            mv_backend* be = nullptr, mm_backend* mm = nullptr, const float* cout = nullptr, const float* cinj = nullptr) {
     sub_prof& sp = sub(T);
     sp.start();
     float* const xn = st.buf(state::SC_XN, (size_t)T * HCD);
@@ -820,7 +820,14 @@ void hc_mix(state& st, const hc_mixer& m, const float* res, int T, float* x, flo
     const bool lean = xb && !npu_checking() && !tracing;
     std::vector<float> rinv(lean ? (size_t)T * HC : 0);
     // rms_norm() per stream, and the backend's bf16 copy in the same sweep
+    // cout, cinj: hc_combine(res, cout, cinj) first, row by row in the same sweep
     par_for((int64_t)T * HC, [&](int64_t i) {
+        if (cout) {
+            const float w = 2.0f * sigmoid(cinj[i]);
+            float* r = res + i * D;
+            const float* o = cout + (i / HC) * D;
+            for (int d = 0; d < D; d++) r[d] += w * o[d];
+        }
         const float* xr = res + i * D;
         const float* g = m.norm + (size_t)(i % HC) * D;
         const float r = 1.0f / std::sqrt(dot(xr, xr, D) / D + EPS);
@@ -868,7 +875,34 @@ void hc_mix(state& st, const hc_mixer& m, const float* res, int T, float* x, flo
                 for (int s = 0; s < HC; s++) inj[t * HC + s] = dot(m.inject + (size_t)s * HCD, xt, HCD) / HC;
         }, T > 1);
     };
-    if (lean) {
+    // a short pass (Q4M_MIX_SPLIT=0: off): a part per token and inject row k, which sums inj[t][k] over every (s, d) in
+    // the order below and writes quarter k of x[t]
+    static const bool msplit = !(std::getenv("Q4M_MIX_SPLIT") && std::atoi(std::getenv("Q4M_MIX_SPLIT")) == 0);
+    if (lean && msplit && T > 1 && T < 64) {
+        static_assert(D % (16 * HC) == 0, "quarters of 16-float vectors");
+        par_for((int64_t)T * HC, [&](int64_t p) {
+            const int t = (int)(p / HC), k = (int)(p % HC), q0 = k * (D / HC), q1 = q0 + D / HC;
+            const float* rt = res + (size_t)t * HCD;
+            const u16* gt = g16 + (size_t)t * HCD;
+            float* o = x + (size_t)t * D;
+            __m512 ia = _mm512_setzero_ps();
+            for (int s = 0; s < HC; s++) {
+                const __m512 inv = _mm512_set1_ps(rinv[(size_t)t * HC + s]);
+                const float* nw = m.norm + (size_t)s * D;
+                const int d0 = inj ? 0 : q0, d1 = inj ? D : q1;
+                for (int d = d0; d < d1; d += 16) {
+                    const __m512 xv = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(rt + s * D + d), inv), _mm512_loadu_ps(nw + d));
+                    if (d >= q0 && d < q1) {
+                        const __m512 prev = s ? _mm512_loadu_ps(o + d) : _mm512_setzero_ps();
+                        _mm512_storeu_ps(o + d, _mm512_fmadd_ps(xv, sigmoid16(load_bf16x16(gt + s * D + d)), prev));
+                    }
+                    if (inj) ia = _mm512_fmadd_ps(_mm512_loadu_ps(m.inject + (size_t)k * HCD + s * D + d), xv, ia);
+                }
+            }
+            for (int d = q0; d < q1; d += 16) _mm512_storeu_ps(o + d, _mm512_mul_ps(_mm512_loadu_ps(o + d), _mm512_set1_ps(1.0f / HC)));
+            if (inj) inj[t * HC + k] = _mm512_reduce_add_ps(ia) / HC;
+        });
+    } else if (lean) {
         // the same operations as rms_norm() and mix(); stream by stream, so the inject dots sum in dot()'s order
         par_for(T, [&](int t) {
             const float* rt = res + (size_t)t * HCD;
@@ -1614,8 +1648,15 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
             }
         }, n > 1);
     };
+    // rms(o) * ssm_norm * sigmoid(z)
+    auto gate_one = [&](int64_t i) {
+        float* ot = o + i * GDH;
+        const float* zt = z + i * GDH;
+        rms_norm(ot, ot, L.ssm_norm, GDH);
+        for (int d = 0; d < GDH; d++) ot[d] *= sigmoid(zt[d]);
+    };
     // the delta rule, one v head per work item
-    auto delta = [&](int a, int n) {
+    auto delta = [&](int a, int n, bool gated = false) {
         auto vhead = [&](int j) {
             const size_t h = (size_t)j * GDH * GDH;
             float* S = s.ssm[il].data() + h;
@@ -1625,6 +1666,8 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
                 S = Sp;
             }
             delta_head(L, j, S, c + (size_t)a * CH, al.data() + (size_t)a * GV_H, be.data() + (size_t)a * GV_H, n, o + (size_t)a * GVD);
+            if (gated)
+                for (int t = a; t < a + n; t++) gate_one((int64_t)t * GV_H + j);
         };
         if (T > 1) par_for(GV_H, vhead);
         else {
@@ -1632,15 +1675,33 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
             for (int j = 0; j < GV_H; j++) vhead(j);
         }
     };
-    // rms(o) * ssm_norm * sigmoid(z)
-    auto gate = [&](int a, int n) {
-        par_for((int64_t)n * GV_H, [&](int64_t k) {
-            const int64_t i = (int64_t)a * GV_H + k;
-            float* ot = o + i * GDH;
-            const float* zt = z + i * GDH;
-            rms_norm(ot, ot, L.ssm_norm, GDH);
-            for (int d = 0; d < GDH; d++) ot[d] *= sigmoid(zt[d]);
-        }, n > 1);
+    auto gate = [&](int a, int n) { par_for((int64_t)n * GV_H, [&](int64_t k) { gate_one((int64_t)a * GV_H + k); }, n > 1); };
+    // a short pass (Q4M_GDN_FUSE=0: off): conv, silu and the L2 norms in one round of token x 128-channel blocks (a block
+    // is a q or k head, or a quarter v head), the gate inside each v head's delta rule; the same operations per element
+    static const bool fuse = !(std::getenv("Q4M_GDN_FUSE") && std::atoi(std::getenv("Q4M_GDN_FUSE")) == 0);
+    auto conv_silu_l2 = [&](int n) {
+        constexpr int NB = CH / GDH;
+        static_assert(CH % GDH == 0, "128-channel blocks");
+        par_for((int64_t)n * NB, [&](int64_t k) {
+            const int t = (int)(k / NB), b = (int)(k % NB), P = P0 + t, c0 = b * GDH;
+            float* ct = c + (size_t)t * CH;
+            const float* xt = qkv + (size_t)t * CH;
+            const u16* w3 = L.conv + (size_t)(GCONV - 1) * CH;
+            for (int ch = c0; ch < c0 + GDH; ch++) ct[ch] = bf2f(w3[ch]) * xt[ch];
+            for (int j = 1; j < GCONV; j++) {
+                const int pj = P - j;
+                if (pj < 0) break;
+                const float* xj = pj >= P0 ? qkv + (size_t)(pj - P0) * CH : ring + (size_t)(pj % (GCONV - 1)) * CH;
+                const u16* wj = L.conv + (size_t)(GCONV - 1 - j) * CH;
+                for (int ch = c0; ch < c0 + GDH; ch++) ct[ch] += bf2f(wj[ch]) * xj[ch];
+            }
+            for (int ch = c0; ch < c0 + GDH; ch++) ct[ch] = silu(ct[ch]);
+            if (b < 2 * GK_H) {
+                float* v = ct + c0;
+                const float inv = 1.0f / std::sqrt(dot(v, v, GDH) + EPS);
+                for (int d = 0; d < GDH; d++) v[d] *= inv;
+            }
+        });
     };
     auto unpack = [&](const u16* y, size_t ld, int a, int n) {
         par_for(n, [&](int i) {
@@ -1726,7 +1787,9 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
     if (touching) s.side.wait();
     sp.lap("gd_in");
 
-    conv(0, T);
+    const bool fused = fuse && T > 1 && std::getenv("Q4M_TRACE") == nullptr;
+    if (fused) conv_silu_l2(T);
+    else conv(0, T);
     // the ring: the raw q, k, v of the last GCONV - 1 positions (read above, so written after; a speculative pass's
     // by spec_commit)
     if (s.spec.on) s.spec.qkv[il].assign(qkv, qkv + (size_t)T * CH);
@@ -1735,7 +1798,7 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
     trace("qkv", il, qkv, CH, T);
     trace("conv_raw", il, c, CH, T);
     sp.lap("gd_conv");
-    silu_l2(0, T);
+    if (!fused) silu_l2(0, T);
     trace("conv", il, c, CH, T);
     if (s.spec.on) {
         s.spec.c[il].assign(c, c + (size_t)T * CH);
@@ -1744,10 +1807,10 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
         s.spec.ssm[il].resize(s.ssm[il].size());
     }
     sp.lap("gd_silu_l2");
-    delta(0, T);
+    delta(0, T, fused);
     trace("delta", il, o, GVD, T);
     sp.lap("gd_delta");
-    gate(0, T);
+    if (!fused) gate(0, T);
     sp.lap("gd_gate");
     if (bk || mm)
         decode_mm("out_proj", il, [&](float* p) { bk ? bk->out_proj(il, o, p) : mm->out_proj(il, o, T, p); },
@@ -2109,14 +2172,28 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, bool c
         }
     } scratch_guard{any_host_moe};
     if (posted) s.side.post([&] { ple_products(w.layer[PLE_LAYER], *ple_, s, ids, T); });
+    // a pass of several tokens (Q4M_COMB_FUSE=0: off): each hc_combine runs inside the next mixer's norm sweep (pend:
+    // the output it adds, with inj's weights)
+    static const bool comb_fuse = !(std::getenv("Q4M_COMB_FUSE") && std::atoi(std::getenv("Q4M_COMB_FUSE")) == 0);
+    const bool cf = comb_fuse && T > 1 && std::getenv("Q4M_TRACE") == nullptr;
+    const float* pend = nullptr;
+    auto combine = [&] {
+        if (cf) pend = out;
+        else hc_combine(res, out, inj.data(), T);
+    };
+    auto take = [&] { return std::exchange(pend, nullptr); };
     for (int il = 0; il < NL; il++) {
         const layer_weights& L = w.layer[il];
         if (il == PLE_LAYER) {
+            if (const float* p = take()) hc_combine(res, p, inj.data(), T);
             ple_block(L, *ple_, s, ids, T, res, posted);
             tr("ple", il, res, HCD);
             lap(host_prof::PLE);
         }
-        hc_mix(s, L.hc_attn, res, T, x, inj.data(), il, false, be, mm);
+        {
+            const float* p = take();
+            hc_mix(s, L.hc_attn, res, T, x, inj.data(), il, false, be, mm, p, p ? inj.data() : nullptr);
+        }
         // DFlash2 taps: the hidden state of layer TAP_LAYERS[k] is the next layer's learned attention mix of the 4 streams
         // (the mean of the streams loses about 30% of the acceptance length)
         if (tap_)
@@ -2131,20 +2208,26 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, bool c
         else gdn_block(L, il, s, x, T, out, be, mm);
         tr(is_attn(il) ? "attn" : "gdn", il, out, D);
         lap(host_prof::MIXER);
-        hc_combine(res, out, inj.data(), T);
+        combine();
         tr("res_a", il, res, HCD);
         lap(host_prof::COMB_A);
-        hc_mix(s, L.hc_ffn, res, T, x, inj.data(), il, true, be, mm);
+        {
+            const float* p = take();
+            hc_mix(s, L.hc_ffn, res, T, x, inj.data(), il, true, be, mm, p, p ? inj.data() : nullptr);
+        }
         tr("mix_f", il, x, D);
         lap(host_prof::MIX_F);
         moe_block(L, il, x, T, out, be, mm, imatrix_.get(), collect_im);
         tr("moe", il, out, D);
         lap(host_prof::MOE);
-        hc_combine(res, out, inj.data(), T);
+        combine();
         tr("res", il, res, HCD);
         lap(host_prof::COMB_F);
     }
-    hc_mix(s, w.hc_head, res, T, head, nullptr, -1, false, be, mm);
+    {
+        const float* p = take();
+        hc_mix(s, w.hc_head, res, T, head, nullptr, -1, false, be, mm, p, p ? inj.data() : nullptr);
+    }
     // the verify's last product: end its resident run, as a decode token does (a run left polling through the host's
     // draft and the server's work between cycles outlived the driver's wait on Windows)
     if (vb_ && mm == vb_) vb_->idle();
