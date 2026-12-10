@@ -759,19 +759,29 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
         const auto index = slot(), peer = 1 - index;
         auto& registry = flm::frontend::FrontendRegistry::instance();
         const auto provider = registry.generation_provider(plan.family, plan.info.value("frontend_provider", std::string()));
+        const long long effective_ctx = flm::context_length_for(plan.info, ctx_length);
+        const long long default_ctx = plan.info.value("default_context_length", 0LL);
+        const flm::residency::SettingsEligibility elig{
+            .max_loaded_models = max_loaded_models,
+            .builtin_frontend = provider == flm::backend::kBuiltinProviderId,
+            .builtin_backend = plan.selection.provider == flm::backend::kBuiltinProviderId,
+            .has_device = !flm::backend::device_for_backend(plan.selection.backend).empty(),
+            .effective_ctx = effective_ctx,
+            .default_ctx = default_ctx,
+            .prefix_slots = prefix_slots,
+            .prefix_cache_mb = prefix_cache_mb,
+            .prefix_min_gain = prefix_min_gain,
+            .prefill_chunk_len_arg = prefill_chunk_len_arg,
+        };
         std::uint64_t peak = 0;
-        if (max_loaded_models == 2) {
-            if (provider == flm::backend::kBuiltinProviderId && plan.selection.provider == flm::backend::kBuiltinProviderId &&
-                !flm::backend::device_for_backend(plan.selection.backend).empty() &&
-                ctx_length <= plan.info.value("default_context_length", 0) && prefix_slots == -1 &&
-                prefix_cache_mb == -1 && prefix_min_gain == -1 && prefill_chunk_len_arg == -1) {
-                const auto estimates = plan.info.find("residency_peak_mib");
-                if (estimates != plan.info.end() && estimates->is_object()) {
-                    const auto it = estimates->find(plan.selection.backend);
-                    if (it != estimates->end() && it->is_number_unsigned()) peak = it->get<std::uint64_t>();
-                }
+        if (flm::residency::settings_calibrated(elig)) {
+            const auto estimates = plan.info.find("residency_peak_mib");
+            if (estimates != plan.info.end() && estimates->is_object()) {
+                const auto it = estimates->find(plan.selection.backend);
+                if (it != estimates->end() && it->is_number_unsigned()) peak = it->get<std::uint64_t>();
             }
         }
+        const std::string incoming_group = plan.info.value("residency_group", std::string());
         // Parse catalog fields before any eviction. Publish nothing until the engine is ready.
         auto record = std::make_unique<ChatModel>();
         record->tag = plan.tag;
@@ -786,7 +796,9 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
         evict_chat(index);
         if (chat_models[peer]) {
             const auto available = available_host_mib();
-            if (const auto* reason = flm::residency::fallback_reason(available, peak, chat_models[peer]->calibrated)) {
+            const bool peer_ok = chat_models[peer]->calibrated &&
+                                 flm::residency::peers_compatible(incoming_group, chat_models[peer]->residency_group);
+            if (const auto* reason = flm::residency::fallback_reason(available, peak, peer_ok)) {
                 header_print("INFO", "Unloading idle " << chat_models[peer]->tag << ": " << reason);
                 evict_chat(peer);
             }
@@ -808,6 +820,7 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
         record->engine->save_request_settings();
         const auto id = record->engine->backend_id();
         record->calibrated = peak && id == plan.selection.backend;
+        record->residency_group = incoming_group;
         record->positional_tool_results = record->positional_tool_results && id == flm::backend::kOgaHipepBackendId;
         record->active_tool_reasoning = record->active_tool_reasoning && id == flm::backend::kOgaHipepBackendId && dynamic_cast<Qwen3_5VL*>(record->engine.get());
         auto& details = record->ps_entry["details"];

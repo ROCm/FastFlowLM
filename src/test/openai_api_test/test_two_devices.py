@@ -12,6 +12,7 @@ For producer evidence, start FLM with FLM_TEST_TRACE_DECODE=1, capture its stder
 with stdout and pass --server-log PATH. Without it, overlap is checked on the wire only.
 """
 import argparse
+import base64
 import json
 from pathlib import Path
 import re
@@ -27,6 +28,24 @@ def request(endpoint, path, body=None):
     data = None if body is None else json.dumps(body).encode()
     return urllib.request.urlopen(urllib.request.Request(endpoint + path, data,
                                   {"Content-Type": "application/json"}), timeout=180)
+
+
+def image_data_uri(path):
+    mime = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+            ".webp": "image/webp"}.get(path.suffix.lower())
+    if not mime:
+        raise ValueError(f"Unsupported image extension for --image: {path.suffix!r}")
+    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{encoded}"
+
+
+def user_content(prompt, image_uri=None):
+    if not image_uri:
+        return prompt
+    return [
+        {"type": "text", "text": prompt},
+        {"type": "image_url", "image_url": {"url": image_uri}},
+    ]
 
 
 def inventory(ep):
@@ -60,8 +79,9 @@ def read_stream(response, model, on_delta=None):
     raise AssertionError(f"{model}: stream ended without [DONE]")
 
 
-def chat(ep, model, stream=False, prompt="What is two plus two? Answer in one word."):
-    body = {"messages": [{"role": "user", "content": prompt}], "max_tokens": 12,
+def chat(ep, model, stream=False, prompt="What is two plus two? Answer in one word.", image_uri=None):
+    body = {"messages": [{"role": "user", "content": user_content(prompt, image_uri)}],
+            "max_tokens": 24 if image_uri else 12,
             "temperature": 0, "top_k": 1, "think": False, "stream": stream}
     if stream:
         body["stream_options"] = {"include_usage": True}
@@ -77,9 +97,10 @@ def chat(ep, model, stream=False, prompt="What is two plus two? Answer in one wo
         return model, text, times[0] - begin
 
 
-def counted_turn(ep, model, budget, on_delta=None):
-    body = {"model": model, "messages": [{"role": "user", "content":
-            "Describe the stages of a four-stroke petrol engine in detail."}],
+def counted_turn(ep, model, budget, on_delta=None, image_uri=None):
+    prompt = ("Describe this image and then explain the stages of a four-stroke petrol engine in detail."
+              if image_uri else "Describe the stages of a four-stroke petrol engine in detail.")
+    body = {"model": model, "messages": [{"role": "user", "content": user_content(prompt, image_uri)}],
             "stream": True, "stream_options": {"include_usage": True}, "think": False,
             "temperature": 0, "top_k": 1, "min_tokens": budget, "max_tokens": budget}
     with request(ep, "/v1/chat/completions", body) as response:
@@ -105,18 +126,18 @@ def producer_turns(path, offset):
     return completed
 
 
-def check_turn_admission(ep, order, devices, limit, server_log=None):
+def check_turn_admission(ep, order, devices, limit, server_log=None, image_uri=None):
     long, short = order
     offset = server_log.stat().st_size if server_log else 0
     first_long, first_short = threading.Event(), threading.Event()
     epoch = time.monotonic()
     with ThreadPoolExecutor(max_workers=3) as pool:
-        a = pool.submit(counted_turn, ep, long, 200, first_long.set)
+        a = pool.submit(counted_turn, ep, long, 200, first_long.set, image_uri)
         assert first_long.wait(120), f"no content from {long}"
-        b = pool.submit(counted_turn, ep, short, 36, first_short.set)
+        b = pool.submit(counted_turn, ep, short, 36, first_short.set, image_uri)
         assert first_short.wait(120), f"no content from {short}"
         # A third request to the busy first device must not share its engine.
-        third = pool.submit(counted_turn, ep, long, 8) if limit == 2 else None
+        third = pool.submit(counted_turn, ep, long, 8, None, image_uri) if limit == 2 else None
         x, y = a.result(), b.result()
         z = third.result() if third else []
     print(f"{long} long={x[0]-epoch:.3f}..{x[-1]-epoch:.3f}s; "
@@ -188,6 +209,8 @@ def main():
     p.add_argument("--bad-frontend", help="installed fixture with a nonexistent frontend_provider")
     p.add_argument("--pressure", action="store_true", help="third GPU package deliberately exceeds coexistence budget")
     p.add_argument("--repeat", type=int, default=5)
+    p.add_argument("--image", type=Path, help="optional JPEG/PNG image for multimodal residency and concurrent turn checks")
+    p.add_argument("--expected-color", help="expected color substring (case-insensitive) in first-image replies")
     a = p.parse_args()
     ep = a.endpoint.rstrip("/")
     devices = {a.npu: "npu", a.gpu: "gpu"}
@@ -230,20 +253,44 @@ def main():
         if a.limit == 2:
             assert max(values) < 3, values
     check_turn_admission(ep, order, devices, a.limit, a.server_log)
+    if a.image:
+        image_uri = image_data_uri(a.image)
+        image_prompt = ("What is the main color in this image? Answer in one short phrase."
+                        if a.expected_color else "Describe this image briefly.")
+        for m in order:
+            served, text, _ = chat(ep, m, prompt=image_prompt, image_uri=image_uri)
+            assert served == m and text.strip(), (m, served, text)
+            if a.expected_color:
+                assert a.expected_color.lower() in text.lower(), (m, a.expected_color, text)
+            print(f"{m} image reply={text!r}", flush=True)
+        expected_image_ps = devices if a.limit == 2 else {order[-1]: devices[order[-1]]}
+        got = inventory(ep)
+        assert got == expected_image_ps, f"after first-image turns: expected {expected_image_ps}, got {got}"
+        check_turn_admission(ep, order, devices, a.limit, a.server_log, image_uri=image_uri)
     if a.limit == 2:
         check_disconnect(ep, *order, devices, a.server_log)
         # Plain completions invalidates its own conversation. It must not reset the
         # other model, including on the cancelled stream's cleanup path.
-        cached_body = {"model": a.gpu, "messages": [{"role": "user", "content":
-                       "GPU cache isolation check. Write a sentence explaining why two plus four is six."}],
+        cached_messages = [{"role": "user", "content":
+                           "GPU cache isolation check. Write a sentence explaining why two plus four is six."}]
+        cached_body = {"model": a.gpu, "messages": cached_messages,
                        "think": False, "temperature": 0, "max_tokens": 24}
         with request(ep, "/v1/chat/completions", cached_body) as r:
-            primed = json.load(r)["usage"]["prompt_tokens"]
+            first = json.load(r)
+            primed = first["usage"]["prompt_tokens"]
+            reply_content = first["choices"][0]["message"].get("content") or ""
         with request(ep, "/v1/completions", {"model": a.npu, "prompt": "Count:", "max_tokens": 4}) as r:
             assert json.load(r)["choices"]
-        with request(ep, "/v1/chat/completions", cached_body) as r:
+        followup_body = {
+            **cached_body,
+            "messages": cached_messages + [
+                {"role": "assistant", "content": reply_content},
+                {"role": "user", "content": "Repeat the sum."},
+            ],
+        }
+        with request(ep, "/v1/chat/completions", followup_body) as r:
             usage = json.load(r)["usage"]
-            assert usage["prompt_tokens_details"]["cached_tokens"] == primed == usage["prompt_tokens"] > 0, usage
+            assert usage["prompt_tokens_details"]["cached_tokens"] >= primed > 0, usage
         with request(ep, "/v1/chat/completions",
                      {"model": a.gpu, "stream": True, "max_tokens": 180,
                       "messages": [{"role": "user", "content": "List the integers from 1 to 100."}]}) as r:
