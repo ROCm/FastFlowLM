@@ -136,9 +136,15 @@ jobs:
       - name: Check for audio code
         run: .github/script/ci/check_text_only.sh text-only-install
 
+      # Some prebuilt engine libraries run AVX-512 code when they load (every Ryzen AI
+      # NPU machine has AVX-512); a hosted runner without it stops flm with SIGILL.
       - name: Check flm version
         run: |
           set -euo pipefail
+          if ! grep -qw avx512f /proc/cpuinfo; then
+            echo "::notice::this runner has no AVX-512, so flm cannot start here; flm version not checked"
+            exit 0
+          fi
           version=$(text-only-install/bin/flm version --json)
           echo "${version}"
           grep -q '"audio": false' <<< "${version}"
