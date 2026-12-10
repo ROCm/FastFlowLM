@@ -923,6 +923,7 @@ static int run_flm(int argc, char* argv[]) {
             return 1;
         }
         if ((parsed_args.command == "run" || parsed_args.command == "serve" || parsed_args.command == "bench") &&
+            parsed_args.model_tag != "model-faker" &&
             availble_models.get_model_info(parsed_args.model_tag).second.value("details", nlohmann::json::object())
                     .value("family", std::string()) == "cohere-transcribe2") {
             header_print("ERROR", parsed_args.model_tag << " is a transcription model: use `flm serve -a "

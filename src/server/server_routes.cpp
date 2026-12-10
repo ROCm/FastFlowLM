@@ -19,6 +19,7 @@ namespace {
 ///        and vision groups of 8 are on unless the caller set FLM_MINICPM_V_BATCH / FLM_MINICPM_V_PARSE_ONCE /
 ///        FLM_MINICPM_V_VISION_AHEAD; any other model keeps today's defaults (all off)
 void minicpm_v_q80_serve_defaults(const model_list& models, const std::string& model_tag) {
+    if (model_tag == "model-faker") return;
     const nlohmann::json info = models.get_model_info(model_tag).second;
     const std::string family = info.value("details", nlohmann::json::object()).value("family", std::string());
     if (family != "minicpm-v-4.7-q80") return;
