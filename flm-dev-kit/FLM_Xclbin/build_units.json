@@ -1055,6 +1055,60 @@
         "xclbins-bfp16_gemm"
       ]
     },
+    "cohere_asr/align": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-cohere_asr_align"
+      ]
+    },
+    "cohere_asr/attention": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-cohere_asr_attention"
+      ]
+    },
+    "cohere_asr/bnorm": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-cohere_asr_bnorm"
+      ]
+    },
+    "cohere_asr/dec_rows": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-cohere_asr_dec_rows"
+      ]
+    },
+    "cohere_asr/encoder_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-cohere_asr_encoder_switches"
+      ]
+    },
+    "cohere_asr/gemm_bf16": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-cohere_asr_gemm_bf16"
+      ]
+    },
+    "cohere_asr/melfe": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-cohere_asr_melfe"
+      ]
+    },
+    "cohere_asr/rowops": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-cohere_asr_rowops"
+      ]
+    },
+    "cohere_asr/subsample": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-cohere_asr_subsample"
+      ]
+    },
     "conv1d": {
       "model_types": [],
       "artifacts": [

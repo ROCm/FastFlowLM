@@ -15,6 +15,7 @@
 #include "AutoModel/all_models.hpp"
 #ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
 #include "whisper/modeling_whisper.hpp"
+#include "cohere_asr/modeling_cohere_asr.hpp"
 #endif
 #include "AutoEmbeddingModel/all_embedding_model.hpp"
 #include "AutoDecisionModel/auto_decision_model.hpp"
@@ -149,6 +150,13 @@ public:
                                       std::function<void(const json&)> send_response,
                                       StreamResponseCallback send_streaming_response,
                                       std::shared_ptr<CancellationToken> cancellation_token = nullptr);
+#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
+    /// \brief /v1/audio/transcriptions on Cohere Transcribe (-a cohere-transcribe2:...): the same formats as Whisper's
+    void handle_cohere_transcription(const json& request, const std::string& response_format, bool stream,
+                                     std::function<void(const json&)> send_response,
+                                     StreamResponseCallback send_streaming_response,
+                                     std::shared_ptr<CancellationToken> cancellation_token);
+#endif
     /// GET /v1/systemone/models: the served decision model, in vLLM Semantic Router's
     /// System One list format ({"object": "list", "data": [{"id", "object", "api"}]})
     void handle_systemone_models(std::function<void(const json&)> send_response);
@@ -241,6 +249,11 @@ private:
     flm::frontend::FrontendPtr asr_sidecar_engine;
     std::string asr_sidecar_tag;
     int asr_sidecar_prefill_chunk = -1;
+#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
+    /// \brief the --asr model when it is Cohere Transcribe (cohere-transcribe2:...): answers every transcription
+    std::unique_ptr<CohereASR> cohere_asr_engine;
+    std::string cohere_asr_tag;
+#endif
     std::unique_ptr<AutoEmbeddingModel> auto_embedding_engine;
     std::string current_embedding_tag;
     std::mutex embedding_mutex;
