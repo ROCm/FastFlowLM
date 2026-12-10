@@ -643,6 +643,115 @@ def pinned_named_promotion_vs_routed_deferred(api: Api) -> None:
            f"eligible named pinned chat did not restore parent promotion to {gpu_tag}: got {health_model(api)}")
 
 
+@case
+def candidate_context_fit_tool_history(api: Api) -> None:
+    """WP-57: per-candidate exact context check for Qwen3.5 text/tool histories without mutating residency."""
+    if auto_mode() != "on" or os.getenv("FLM_TEST_NO_ENGINE") == "1" or os.getenv("FLM_TEST_AUTO_EMPTY") == "1":
+        raise Skip("requires FLM_TEST_AUTO_MODEL=on with live engine")
+    residents = ps_models(api)
+    if not any(tag.startswith("qwen3.5") for tag in residents):
+        raise Skip(f"requires a warm qwen3.5 resident, got {residents}")
+
+    def archive_payload(count: int, model: str = "auto", max_tokens: int = 8) -> dict:
+        tool = {
+            "type": "function",
+            "function": {
+                "name": "archive",
+                "description": "Store IDs.",
+                "parameters": {"type": "object", "properties": {"ids": {"type": "array", "items": {"type": "integer"}}}},
+            },
+        }
+        args = json.dumps({"ids": list(range(count))}, separators=(",", ":"))
+        return {
+            "model": model,
+            "tools": [tool],
+            "max_tokens": max_tokens,
+            "think": False,
+            "chat_template_kwargs": {"enable_thinking": False},
+            "messages": [
+                {"role": "user", "content": "Store the following sample IDs."},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "archive", "arguments": args}}],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "Stored."},
+                {"role": "user", "content": "Acknowledge with just OK."},
+            ],
+        }
+
+    ps_before = ps_models(api)
+    health_before = health_model(api)
+
+    st4, _, prev4 = call(api, "POST", ROUTE, archive_payload(4))
+    expect(st4 == 200, f"4-ID preview failed: {st4} {prev4}")
+    cands4 = {c["id"]: c for c in prev4.get("candidates") or []}
+    for tag in residents:
+        if tag.startswith("qwen3.5") and tag in cands4:
+            row = cands4[tag]
+            expect(row.get("context_check") == "exact", f"{tag} should report exact context_check: {row}")
+            expect(isinstance(row.get("prompt_tokens"), int) and row["prompt_tokens"] >= 300, str(row))
+            expect(isinstance(row.get("max_output_tokens"), int) and row["max_output_tokens"] >= 8, str(row))
+
+    # Media inputs must not advertise exact counts.
+    tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII="
+    st_img, _, prev_img = call(api, "POST", ROUTE, {
+        "model": "auto",
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "describe"},
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{tiny_png_b64}"}},
+        ]}],
+    })
+    if st_img == 200:
+        for row in prev_img.get("candidates") or []:
+            expect(row.get("context_check") != "exact", f"media preview advertised exact count: {row}")
+
+    # When every candidate is warm with exact context check at ctx <= 2048, the 640-ID history (~3415 tokens)
+    # must refuse 404. If a peer is cold, warm qwen3.5 residents are still excluded while the cold peer stays
+    # estimated (never substituting a warm resident's exact count).
+    if cands4 and all((c.get("context_length") or 0) <= 2048 for c in cands4.values()):
+        st640, _, prev640 = call(api, "POST", ROUTE, archive_payload(640))
+        if all(c.get("context_check") == "exact" for c in cands4.values()):
+            expect(st640 == 404, f"640-ID preview should refuse 404 when all exact at ctx<=2048, got {st640} {prev640}")
+            st640_chat, _, chat640 = call(api, "POST", CHAT, archive_payload(640))
+            expect(st640_chat == 404, f"640-ID auto chat should refuse 404 when all exact at ctx<=2048, got {st640_chat} {chat640}")
+        else:
+            expect(st640 == 200, f"640-ID preview with cold peer failed: {st640} {prev640}")
+            cands640 = {c["id"]: c for c in prev640.get("candidates") or []}
+            for tag in residents:
+                if tag.startswith("qwen3.5") and tag in cands640:
+                    expect(not cands640[tag].get("eligible") and cands640[tag].get("context_check") == "exact",
+                           f"warm over-window resident {tag} was not excluded: {cands640[tag]}")
+            for tag, row in cands640.items():
+                if not row.get("warm"):
+                    expect(row.get("context_check") != "exact", f"cold peer {tag} copied exact count: {row}")
+
+    # Check preview state isolation BEFORE issuing any Chat turns (Chat may update default_model/caches).
+    expect(ps_models(api) == ps_before and health_model(api) == health_before,
+           f"context-fit previews mutated resident state: {ps_before}/{health_before} -> {ps_models(api)}/{health_model(api)}")
+
+    # Reconcile 4-ID preview exact counts with real named and auto Chat execution (SOL-06 / HYDROGEN-3).
+    st4_auto, _, chat4_auto = call(api, "POST", CHAT, archive_payload(4, model="auto"))
+    expect(st4_auto == 200 and chat4_auto.get("model") in cands4, f"4-ID auto chat failed: {st4_auto} {chat4_auto}")
+    for tag in sorted(t for t in residents if t.startswith("qwen3.5") and t in cands4):
+        st_n, _, chat_n = call(api, "POST", CHAT, archive_payload(4, model=tag))
+        expect(st_n == 200 and chat_n.get("model") == tag, f"4-ID named chat failed on {tag}: {st_n} {chat_n}")
+        pt = (chat_n.get("usage") or {}).get("prompt_tokens")
+        expect(isinstance(pt, int) and cands4[tag]["prompt_tokens"] - 4 == pt,
+               f"4-ID count mismatch on {tag}: preview={cands4[tag]['prompt_tokens']} vs usage={pt}")
+
+    # Mixed-fit boundary check when both calibrated Qwen3.5 backends are warm at ctx==2048.
+    if {"qwen3.5:4b", "qwen3.5-oga-hipep:9b"} <= set(residents) and all((c.get("context_length") or 0) == 2048 for c in cands4.values()):
+        st_mf_p, _, mf_prev = call(api, "POST", ROUTE, archive_payload(365, model="auto", max_tokens=8))
+        expect(st_mf_p == 200 and mf_prev.get("model") == "qwen3.5:4b", f"mixed-fit preview wrong: {st_mf_p} {mf_prev}")
+        mf_cands = {c["id"]: c for c in mf_prev.get("candidates") or []}
+        expect(mf_cands["qwen3.5:4b"].get("eligible") and not mf_cands["qwen3.5-oga-hipep:9b"].get("eligible"), str(mf_cands))
+        st_mf_gpu, _, _ = call(api, "POST", CHAT, archive_payload(365, model="qwen3.5-oga-hipep:9b", max_tokens=8))
+        expect(st_mf_gpu == 400, f"expected named GPU 400 on 365-ID fixture, got {st_mf_gpu}")
+        st_mf_chat, _, mf_chat = call(api, "POST", CHAT, archive_payload(365, model="auto", max_tokens=8))
+        expect(st_mf_chat == 200 and mf_chat.get("model") == "qwen3.5:4b", f"mixed-fit auto chat failed: {st_mf_chat} {mf_chat}")
+
+
 CASES = flm_api.collect(globals())
 
 if __name__ == "__main__":

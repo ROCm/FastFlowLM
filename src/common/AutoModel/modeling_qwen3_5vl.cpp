@@ -49,6 +49,26 @@ void release_idle_heap() {
 /************              Qwen3_5VL family            **************/
 Qwen3_5VL::Qwen3_5VL(flm_rt::device* npu_device_inst) : AutoModel(npu_device_inst, "Qwen3_5VL") {}
 
+std::unique_ptr<AutoModel> Qwen3_5VL::make_prompt_renderer() const {
+    if (!chat_tmpl) return {};
+    auto host = std::make_unique<Qwen3_5VL>(nullptr);
+    host->current_model = current_model;
+    host->chat_tmpl = std::make_unique<minja::chat_template>(
+        chat_tmpl->source(), chat_tmpl->bos_token(), chat_tmpl->eos_token());
+    host->extra_context = extra_context;
+    host->user_system_prompt = user_system_prompt;
+    host->enable_think = enable_think;
+    host->enable_tool = enable_tool;
+    host->qwen4_template_ = qwen4_template_;
+    host->qwen4_reasoning_effort_ = qwen4_reasoning_effort_;
+    return host;
+}
+
+bool Qwen3_5VL::validate_text_prompt_tokens(const std::vector<int>& tokens) const {
+    constexpr int image_soft_token_id = 248056;
+    return std::find(tokens.begin(), tokens.end(), image_soft_token_id) == tokens.end();
+}
+
 void Qwen3_5VL::load_model(std::string model_path, json model_info, int default_context_length, bool enable_preemption, const std::string& backend) {
     this->_shared_load_backend(model_path, model_info, default_context_length, enable_preemption, backend);
     this->qwen4_template_ = this->lm_config->get<std::string>("model_type", "") == "qwen4_moe";
@@ -404,6 +424,10 @@ bool Qwen3_5VL::_build_tokens(chat_meta_info_t& meta_info, lm_uniform_input_t& i
         templated_text = this->apply_chat_template(messages);
     }
     std::vector<int> tokens_init = this->tokenizer->encode(templated_text);
+    if (image_payload.images.empty() && !this->validate_text_prompt_tokens(tokens_init)) {
+        throw ModelRequestError(400, false, "the prompt has more image placeholders than images",
+                                "invalid_request_error");
+    }
 
     // update the tokens to include the image tokens
     tokens.clear();
@@ -454,8 +478,7 @@ bool Qwen3_5VL::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, s
     // ---- prefix slots: resume from the longest saved prefix of this prompt ----
     // Qwen3.5's generate() appends its own thinking preamble. Qwen4 and continued
     // messages prefill the entire rendered prompt.
-    const size_t trim_tokens = meta_info.continue_final_message || this->qwen4_template_
-        ? 0 : (this->enable_think ? 2 : 4);
+    const size_t trim_tokens = this->prompt_trim_tokens(meta_info.continue_final_message);
     qwen3_5vl_npu* slot_eng = dynamic_cast<qwen3_5vl_npu*>(this->lm_engine);
     const bool slot_mode = this->prefix_cache_.enabled() && slot_eng != nullptr && meta_info.restore_allowed && tokens.size() > trim_tokens;
     size_t match_len = 0;
@@ -640,8 +663,8 @@ std::string Qwen3_5VL::generate(chat_meta_info_t& meta_info, int length_limit, s
     // on row total_tokens + 3, and the extra forward after an EOS one further.
     // Keep that much room under MAX_L, or those forwards write past the end of
     // the engine's KV window and corrupt it for every later request.
-    constexpr uint32_t kEngineLead = 4;
-    if (this->total_tokens + kEngineLead >= this->MAX_L){
+    const uint32_t engine_lead = static_cast<uint32_t>(this->generate_engine_lead(meta_info.continue_final_message));
+    if (this->total_tokens + engine_lead >= this->MAX_L){
         header_print("WARNING", "Max length reached, stopping generation...");
         meta_info.stop_reason = MAX_LENGTH_REACHED;
         return result;
@@ -722,7 +745,7 @@ std::string Qwen3_5VL::generate(chat_meta_info_t& meta_info, int length_limit, s
     if (this->is_eos(last_sampled_token)){
         this->lm_engine->forward(last_sampled_token);
     }
-    else if (this->total_tokens + kEngineLead >= this->MAX_L){
+    else if (this->total_tokens + engine_lead >= this->MAX_L){
         header_print("WARNING", "Max length reached, stopping generation...");
         reason = MAX_LENGTH_REACHED;
     }
@@ -732,7 +755,7 @@ std::string Qwen3_5VL::generate(chat_meta_info_t& meta_info, int length_limit, s
     else while (true){
         // Running out of window is a truncation; testing here rather than in
         // the loop condition records it.
-        if (this->total_tokens + kEngineLead >= this->MAX_L){
+        if (this->total_tokens + engine_lead >= this->MAX_L){
             header_print("WARNING", "Max length reached, stopping generation...");
             reason = MAX_LENGTH_REACHED;
             break;
@@ -802,8 +825,8 @@ std::string Qwen3_5VL::_speculative_generate(chat_meta_info_t& meta_info, int le
     stop_reason_t reason = EOT_DETECTED;
 
     // generate()'s room under MAX_L for the tokens the engine runs ahead of total_tokens
-    constexpr uint32_t kEngineLead = 4;
-    if (this->total_tokens + kEngineLead >= this->MAX_L) {
+    const uint32_t engine_lead = static_cast<uint32_t>(this->generate_engine_lead(meta_info.continue_final_message));
+    if (this->total_tokens + engine_lead >= this->MAX_L) {
         header_print("WARNING", "Max length reached, stopping generation...");
         meta_info.stop_reason = MAX_LENGTH_REACHED;
         return result;
@@ -908,7 +931,7 @@ std::string Qwen3_5VL::_speculative_generate(chat_meta_info_t& meta_info, int le
     if (this->is_eos(last_sampled_token)) {
         this->lm_engine->forward(last_sampled_token);
     }
-    else if (this->total_tokens + kEngineLead >= this->MAX_L) {
+    else if (this->total_tokens + engine_lead >= this->MAX_L) {
         header_print("WARNING", "Max length reached, stopping generation...");
         reason = MAX_LENGTH_REACHED;
     }
@@ -916,7 +939,7 @@ std::string Qwen3_5VL::_speculative_generate(chat_meta_info_t& meta_info, int le
         reason = MAX_LENGTH_REACHED;
     }
     else while (true) {
-        if (this->total_tokens + kEngineLead >= this->MAX_L) {
+        if (this->total_tokens + engine_lead >= this->MAX_L) {
             header_print("WARNING", "Max length reached, stopping generation...");
             reason = MAX_LENGTH_REACHED;
             break;
@@ -929,7 +952,7 @@ std::string Qwen3_5VL::_speculative_generate(chat_meta_info_t& meta_info, int le
         // the window: size it to the tokens left, and decode the last one plainly.
         const int tokens_left = std::min<int>(
             (length_limit > 0) ? length_limit - meta_info.generated_tokens : SPEC_MAX_DRAFT + 1,
-            static_cast<int>(this->MAX_L - kEngineLead - this->total_tokens));
+            static_cast<int>(this->MAX_L - engine_lead - this->total_tokens));
         // Without a chooser the rows are the engine's raw argmax, past _sample()'s EOS mask: while ignore_eos /
         // min_tokens forbids an EOS, such a request decodes one token at a time.
         const bool eos_suppressed = meta_info.ignore_eos || meta_info.generated_tokens < meta_info.min_tokens;
