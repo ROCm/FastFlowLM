@@ -30,6 +30,7 @@
 
 #include "npu_utils/npu_utils.hpp"
 #include "qwen4_moe_decode.hpp"
+#include "qwen4_moe_pool.hpp"
 
 namespace q4m {
 namespace {
@@ -652,11 +653,16 @@ void npu_verify8::moe(int il, const float* x, int T, const int* top, const float
     std::vector<int> ids;
     for (int i = 0; i < T * TOPK; i++)
         if (std::find(ids.begin(), ids.end(), top[i]) == ids.end()) ids.push_back(top[i]);
-    const int nw = (int)(ids.size() + 7) / 8;
-    auto wave_n = [&](int w) { return std::min<int>(8, (int)ids.size() - 8 * w); };
+    const int ne = (int)ids.size(), nw = (ne + 7) / 8;
+    // Q4M_WAVE_BAL=0: waves of 8 and the rest; else nw waves of near-equal size (a wave's time is convex in its experts:
+    // 8 298 us, 7 268, 6 246, 1 209), and the routed sum keeps the order of the waves of 8 (rows gathered, summed at the end)
+    static const bool bal = !std::getenv("Q4M_WAVE_BAL") || std::atoi(std::getenv("Q4M_WAVE_BAL")) != 0;
+    int wb[MAX_T * TOPK / 8 + 2];
+    for (int w = 0; w <= nw; w++) wb[w] = bal ? ne * w / nw : std::min(ne, 8 * w);
+    auto wave_n = [&](int w) { return wb[w + 1] - wb[w]; };
     auto wave_issue = [&](int w, Impl::pphase& p, clk::time_point& tw) {
         tw = clk::now();
-        p = P.expert_phase(il, ids.data() + 8 * w, wave_n(w), pipe ? w & 1 : 0);
+        p = P.expert_phase(il, ids.data() + wb[w], wave_n(w), pipe ? w & 1 : 0);
         P.issue(p);
         P.pf[P_EXP].iss_ms += Impl::ms_since(tw);
     };
@@ -688,8 +694,23 @@ void npu_verify8::moe(int il, const float* x, int T, const int* top, const float
     }
     // the routed experts: the distinct ones in waves of 8, one per column
     if (!pipe) put_xe();
+    std::vector<float> rows(bal ? (size_t)T * TOPK * D : 0);
+    // bal: the routed sum of the waves of 8 ow in [a, b) (in order, by the expert's first place in ids / 8, then k)
+    int pos[MAX_T * TOPK], summed = 0;
+    if (bal)
+        for (int i = 0; i < T * TOPK; i++) pos[i] = (int)(std::find(ids.begin(), ids.end(), top[i]) - ids.begin()) / 8;
+    auto sum_tok = [&](int t, int a, int b) {
+        float* o = out + (size_t)t * D;
+        for (int ow = a; ow < b; ow++)
+            for (int k = 0; k < TOPK; k++) {
+                if (pos[t * TOPK + k] != ow) continue;
+                const float wk = topw[t * TOPK + k];
+                const float* row = rows.data() + (size_t)(t * TOPK + k) * D;
+                for (int d = 0; d < D; d++) o[d] += wk * row[d];
+            }
+    };
     for (int w = 0; w < nw; w++) {
-        const size_t w0 = 8 * (size_t)w;
+        const size_t w0 = wb[w];
         const int n = wave_n(w), ya = pipe ? w & 1 : 0;
         if (!pipe) wave_issue(w, pw, tw);
         P.finish(pw, P_EXP, (double)n * 2 * (GU_HALF + DN_HALF), tw);
@@ -698,7 +719,12 @@ void npu_verify8::moe(int il, const float* x, int T, const int* top, const float
         if (pipe && w + 1 < nw) wave_issue(w + 1, pw, tw);
         for (int j = 0; j < n; j++)
             for (int r = 0; r < 2; r++) flush_lines(b + P.yex(ya, j + 8 * r), (size_t)E_YU * Y_BYTES);
-        for (int t = 0; t < T; t++)
+        // the waves of 8 whose experts have all landed (bal; waves are contiguous in ids)
+        int done = summed;
+        if (bal)
+            while (done < nw && std::min(8 * (done + 1), ne) <= wb[w + 1]) done++;
+        // token t's rows of the wave (each token's own out and rows: any thread)
+        par_for(T, [&](int t) {
             for (int k = 0; k < TOPK; k++) {
                 const int e = top[t * TOPK + k];
                 const int j = (int)(std::find(ids.begin() + w0, ids.begin() + w0 + n, e) - (ids.begin() + w0));
@@ -706,8 +732,17 @@ void npu_verify8::moe(int il, const float* x, int T, const int* top, const float
                 const float wk = topw[t * TOPK + k];
                 for (int r = 0; r < 2; r++) {
                     const float* y = reinterpret_cast<const float*>(b + P.yex(ya, j + 8 * r));
-                    float* o = out + (size_t)t * D + 1024 * r;
                     // row 64 g + i of the half: y[g 6 96 + 64 s + 8 ((i >> 1) & 7) + t], s = 4 (i >> 5) + 2 ((i >> 4) & 1) + (i & 1)
+                    if (bal) {
+                        float* o = rows.data() + (size_t)(t * TOPK + k) * D + 1024 * r;
+                        for (int g = 0; g < 16; g++)
+                            for (int i = 0; i < 64; i++) {
+                                const int s = 4 * (i >> 5) + 2 * ((i >> 4) & 1) + (i & 1);
+                                o[64 * g + i] = y[g * 6 * Y_UNIT + 64 * s + 8 * ((i >> 1) & 7) + t];
+                            }
+                        continue;
+                    }
+                    float* o = out + (size_t)t * D + 1024 * r;
                     for (int g = 0; g < 16; g++)
                         for (int i = 0; i < 64; i++) {
                             const int s = 4 * (i >> 5) + 2 * ((i >> 4) & 1) + (i & 1);
@@ -715,6 +750,9 @@ void npu_verify8::moe(int il, const float* x, int T, const int* top, const float
                         }
                 }
             }
+            if (bal) sum_tok(t, summed, done);
+        }, T > 1);
+        summed = done;
     }
     P.pf[P_EXP].total_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
 }
