@@ -13,7 +13,7 @@
 #include <mutex>
 
 #include "AutoModel/all_models.hpp"
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
+#ifndef FLM_NO_AUDIO
 #include "whisper/modeling_whisper.hpp"
 #endif
 #include "AutoEmbeddingModel/all_embedding_model.hpp"
@@ -234,7 +234,7 @@ private:
     std::size_t last_chat = 0;
     int max_loaded_models = 1;
     std::unique_ptr<AutoDecisionModel> decision_engine;
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
+#ifndef FLM_NO_AUDIO
     std::unique_ptr<Whisper> whisper_engine;
 #endif
     /// \brief the --asr model when it is an r2t2 (Qwen3-ASR) one: a second engine beside the chat model, used only for transcription

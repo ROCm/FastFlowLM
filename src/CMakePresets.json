@@ -53,6 +53,16 @@
       }
     },
     {
+      "name": "linux-text-only",
+      "displayName": "Linux Text-only",
+      "description": "Linux build without audio: no audio decoders, FFT, Whisper or Qwen3-ASR, no run-time FFmpeg loading (FLM_ENABLE_AUDIO=OFF)",
+      "inherits": "linux-default",
+      "binaryDir": "${sourceDir}/build_text_only",
+      "cacheVariables": {
+        "FLM_ENABLE_AUDIO": "OFF"
+      }
+    },
+    {
       "name": "linux-snap",
       "displayName": "Linux Snap Build",
       "description": "Configuration for building inside a snapcraft part",
@@ -109,6 +119,16 @@
         "CMAKE_C_COMPILER": "cl",
         "CMAKE_CXX_COMPILER": "cl"
       }
+    },
+    {
+      "name": "windows-text-only",
+      "displayName": "Windows Text-only",
+      "description": "windows-ninja without audio: no audio decoders, FFT, Whisper or Qwen3-ASR, no run-time FFmpeg loading (FLM_ENABLE_AUDIO=OFF)",
+      "inherits": "windows-ninja",
+      "binaryDir": "${sourceDir}/build_text_only",
+      "cacheVariables": {
+        "FLM_ENABLE_AUDIO": "OFF"
+      }
     }
   ],
   "buildPresets": [
@@ -123,6 +143,12 @@
       "displayName": "Linux Portable Build",
       "description": "Build portable distribution with bundled libraries",
       "configurePreset": "linux-portable"
+    },
+    {
+      "name": "linux-text-only",
+      "displayName": "Linux Text-only Build",
+      "description": "Build the text-only (no audio) preset in Release",
+      "configurePreset": "linux-text-only"
     },
     {
       "name": "windows-default",
@@ -155,6 +181,13 @@
       "configurePreset": "windows-core",
       "configuration": "Release",
       "jobs": 4
+    },
+    {
+      "name": "windows-text-only",
+      "displayName": "Windows Text-only Build",
+      "description": "Build the text-only (no audio) preset in Release",
+      "configurePreset": "windows-text-only",
+      "configuration": "Release"
     }
   ]
 }

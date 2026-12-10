@@ -22,7 +22,10 @@
 #include "protocol_responses.hpp"
 #include "anthropic_request.hpp"
 #include "protocol_anthropic.hpp"
+#ifndef FLM_NO_AUDIO
 #include "audio/audio_decoder.hpp"
+#endif
+#include "build_features.hpp"
 #include "image/image_reader.hpp"
 #include "image/raw_rgb8.hpp"
 #include "base64.hpp"
@@ -44,9 +47,13 @@
 #include "AutoModel/modeling_qwen3.hpp"
 #include "AutoModel/modeling_minicpm_v.hpp"
 #include "AutoModel/modeling_minicpm_v_bf16.hpp"
+#ifndef FLM_NO_AUDIO
 #include "AutoModel/modeling_qwen3_asr.hpp"
+#endif
 #include "AutoModel/modeling_qwen3_5vl.hpp"
+#ifndef FLM_NO_AUDIO
 #include "whisper/transcript_format.hpp"
+#endif
 #include <sstream>
 #include <iostream>
 #include <thread>
@@ -299,6 +306,11 @@ static bool validate_inline_image(std::string& url, ImageReader& reader, std::st
 /// @note Runs during pre-load validation, so each inline clip in the conversation history is base64-decoded
 ///       and probed on every turn before the model is loaded.
 static bool validate_inline_audio(const std::string& data, std::string& why) {
+#ifdef FLM_NO_AUDIO
+    (void)data;
+    why = flm::kNoAudioMessage;
+    return false;
+#else
     if (data.empty()) {
         why = "the audio data is empty";
         return false;
@@ -316,6 +328,7 @@ static bool validate_inline_audio(const std::string& data, std::string& why) {
         return false;
     }
     return audio::probe_audio_file(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), why);
+#endif
 }
 
 /// @brief Check inline Chat media before loading/configuring a model or merging adjacent turns.
@@ -619,13 +632,13 @@ RestHandler::RestHandler(model_list& models, ModelDownloader& downloader, progra
     embeddings_enabled = args.embed || embedding_only;
     if (embedding_only) ensure_embed_model_loaded(default_model_tag);
     // Initialize chat bot with default model
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
+#ifndef FLM_NO_AUDIO
     if (this->asr) {
         ensure_asr_model_loaded(args.asr_tag);
     }
 #else
     if (this->asr) {
-        header_print("Error", "ASR models are not supported in this build");
+        header_print("Error", flm::kNoAudioMessage);
     }
 #endif
     if (args.embed && !embedding_only) {
@@ -939,7 +952,7 @@ std::vector<std::string> validate_auto_model_config(const model_list& models, co
 ///@brief Ensure the asr model is loaded
 ///@param model_tag the model tag
 void RestHandler::ensure_asr_model_loaded(const std::string& model_tag) {
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
+#ifndef FLM_NO_AUDIO
     std::string ensure_tag = model_tag;
     const bool sidecar_r2t2 = this->supported_models.get_model_info(ensure_tag).second
         .value("details", json::object()).value("family", std::string()) == "r2t2";
@@ -986,7 +999,8 @@ void RestHandler::ensure_asr_model_loaded(const std::string& model_tag) {
         exit(EXIT_FAILURE);
     }
 #else
-    throw std::runtime_error("ASR models are not supported in this build");
+    (void)model_tag;
+    throw std::runtime_error(flm::kNoAudioMessage);
 #endif
 }
 
@@ -3179,6 +3193,12 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
                                         std::function<void(const json&)> send_response,
                                         StreamResponseCallback send_streaming_response,
                                         std::shared_ptr<CancellationToken> cancellation_token) {
+#ifdef FLM_NO_AUDIO
+    (void)request;
+    (void)send_streaming_response;
+    (void)cancellation_token;
+    send_response(flm::error_model::make_error(400, flm::kNoAudioMessage));
+#else
     try {
         if (!request.contains("file") || !request["file"].is_string()) {
             send_response({{"error", {{"message", "the request has no audio file (multipart field \"file\")"}, {"type", "invalid_request_error"}, {"code", 400}}}});
@@ -3261,7 +3281,6 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
                                                      language_name, duration, [&] { return cancellation_token->cancelled(); });
                 transcript_log << std::endl;
             } else {
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
             this->whisper_engine->load_audio(audio_raw);
             header_print("FLM", "Transforming audio to text...");
             transcript_log << "Audio content: " << std::flush;
@@ -3270,9 +3289,6 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
             language_name = audio_result.second;
             duration = this->whisper_engine->audio_duration();
             transcript_log << std::endl;
-#else
-            throw std::runtime_error("ASR models are not supported in this build");
-#endif
             }
 
             if (response_format == "json") {
@@ -3336,6 +3352,7 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
     catch (const std::exception& e) {
         send_response(ExceptionResponse(e));
     }
+#endif
 }
 
 ///@brief Handle the openai completion request

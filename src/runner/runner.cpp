@@ -10,9 +10,8 @@
 #include "model_loader.hpp"
 #include "harmony_filter.hpp"
 #include "inkling_filter.hpp"
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
 #include "AutoEmbeddingModel/all_embedding_model.hpp"
-#endif
+#include "build_features.hpp"
 #include <iostream>
 #include <sstream>
 #include <filesystem>
@@ -102,7 +101,7 @@ Runner::Runner(model_list& supported_models, ModelDownloader& downloader, progra
 
     header_print("FLM", "Loading model: " << this->tag);
 
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
+#ifndef FLM_NO_AUDIO
     if (this->asr) {
         // check if multi-modal model with ASR support is loaded, if not, load the default whisper model for ASR
         if (!asr_supported) 
@@ -138,7 +137,7 @@ Runner::Runner(model_list& supported_models, ModelDownloader& downloader, progra
     }
 #else
     if (this->asr) {
-        header_print("Error", "ASR models are not supported in this build");
+        header_print("Error", flm::kNoAudioMessage);
     }
 #endif
 }
@@ -294,7 +293,7 @@ void Runner::run() {
                     uniformed_input.image_payload_types.push_back(FILE_NAME);
                 }
                 else if (filename.find(".wav") != std::string::npos || filename.find(".mp3") != std::string::npos || filename.find(".ogg") != std::string::npos || filename.find(".m4a") != std::string::npos) {
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
+#ifndef FLM_NO_AUDIO
                     if (this->asr_supported) {
                         // gemma4 process
                         uniformed_input.audios.push_back(filename);
@@ -319,7 +318,7 @@ void Runner::run() {
                         continue;
                     }
 #else
-                    header_print("Warning", "ASR models are not supported in this build");
+                    header_print("Warning", flm::kNoAudioMessage);
                     continue;
 #endif
 
