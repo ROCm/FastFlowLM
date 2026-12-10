@@ -166,6 +166,7 @@ struct npu_verify8::Impl {
     int sh_il = -1;
     pphase sh_p;
     clk::time_point sh_t0;
+    clk::time_point hc_t0;   // hc_begin()
     uint32_t pst_seq = 0;
     uint16_t pst_pk[8] = {};
     static constexpr uint16_t PST_PK = 1u << 1 | 1u << 3;
@@ -624,6 +625,109 @@ void npu_verify8::hc(int il, int mixer, const float* xn, int T, float* gate) {
     for (int i = 0; i < T * HC_RANK; i++) lo[i] = silu(lo[i]);
     P.dense(up, wa, P_HCU, lo, HC_RANK, T, gate, HCD);
     P.pf[P_HC].total_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+}
+
+// Q4M_VHC_FUSE=0: off (hc() with the fp32 copies). On: the caller writes the split down product's x headers itself, the
+// down product's y goes to the up product's header (summed, silu, bf16) per token, and the caller reads the gate from the
+// up product's y units; the same roundings and sums in the same order as hc()
+bool npu_verify8::hc_begin(int il, int mixer, int T, hc_xmap& xm) {
+    (void)il; (void)mixer;
+    static const bool on = !std::getenv("Q4M_VHC_FUSE") || std::atoi(std::getenv("Q4M_VHC_FUSE")) != 0;
+    Impl& P = *p_;
+    if (!on || !P.hc_split || T > MAX_T || P.hcu_a.S != 1 || P.hcu_f.S != 1) return false;
+    P.hc_t0 = clk::now();
+    const round_t& r = P.hcs;
+    u8* b = P.io->data();
+    const int hv[4] = {OP_PROJ8, r.G, r.nc, r.nb};
+    for (int s = 0; s < r.S; s++) {
+        u8* h = b + P.H_P + (size_t)s * r.xu * UNIT;
+        std::memcpy(h, hv, sizeof(hv));
+        _mm_clflush(h);
+        for (int ch = 0; ch < r.nc * 4; ch++)
+            for (int m = T; m < TOK; m++) {
+                u8* d = h + X_OFF + ((size_t)ch * TOK + m) * 64 * sizeof(u16);
+                std::memset(d, 0, 64 * sizeof(u16));
+                _mm_clflush(d);
+                _mm_clflush(d + 64);
+            }
+    }
+    _mm_mfence();
+    xm.base = b + P.H_P;
+    xm.split_bytes = (size_t)r.xu * UNIT;
+    xm.split_cols = r.nc * 256;
+    xm.x_off = X_OFF;
+    xm.tok = TOK;
+    return true;
+}
+
+void npu_verify8::hc_run(int il, int mixer, int T, hc_ymap& ym) {
+    Impl& P = *p_;
+    const auto t0 = clk::now();
+    const bool f = mixer == 1;
+    const round_t &down = P.hcs, &up = f ? P.hcu_f : P.hcu_a;
+    const uint64_t wa = mixer == 2 ? P.d_head : P.d_lbo[il];
+    u8* b = P.io->data();
+    const Impl::pphase pd = P.proj_phase(down, P.d_hcs + (size_t)(mixer == 2 ? 2 * NL : 2 * il + f) * P.hcs_bytes);
+    P.issue(pd);
+    P.pf[P_HC].iss_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+    P.finish(pd, P_HC, (double)CH * down.w_ch, t0);
+    // token t's down rows (dense_read's sum), silu, as the up product's x (put_x8's)
+    const auto t1 = clk::now();
+    u8* h = b + P.H_P;
+    const int n = std::min(down.rows(), HC_RANK);
+    par_for(T, [&](int t) {
+        for (int c = 0; c < CH; c++)
+            for (int g = 0; g < down.G; g++) flush_lines(b + P.ych(c) + (size_t)(TOK * g + t) * Y_BYTES, Y_BYTES);
+        float lo[HC_RANK];
+        std::fill_n(lo, n, 0.0f);
+        for (int c = 0; c < CH; c++) {
+            const float* Y = reinterpret_cast<const float*>(b + P.ych(c));
+            for (int g = 0; g < down.G; g++)
+                for (int bb = 0; bb < down.nb; bb++) {
+                    const int u = ((c % down.cps()) * down.G + g) * down.nb + bb;
+                    if (16 * u >= n) continue;
+                    const float* src = Y + (size_t)(TOK * g + t) * Y_UNIT + 16 * bb;
+                    float* dst = lo + 16 * u;
+                    for (int i = 0; i < 16; i++) dst[i] += src[i];
+                }
+        }
+        for (int i = 0; i < HC_RANK; i++) lo[i] = silu(lo[i]);
+        for (int ch = 0; ch < HC_RANK / 64; ch++) {
+            u16* d = reinterpret_cast<u16*>(h + X_OFF) + ((size_t)ch * TOK + t) * 64;
+            f2bf_n(lo + 64 * ch, d, 64);
+            _mm_clflush(d);
+            _mm_clflush(reinterpret_cast<u8*>(d) + 64);
+        }
+        _mm_mfence();
+    }, T > 1);
+    {
+        const int hv[4] = {OP_PROJ8 | (up.pk ? PACKED : 0), up.G, up.nc, up.nb};
+        std::memcpy(h, hv, sizeof(hv));
+        _mm_clflush(h);
+        for (int ch = 0; ch < HC_RANK / 64; ch++)
+            for (int m = T; m < TOK; m++) {
+                u8* d = h + X_OFF + ((size_t)ch * TOK + m) * 64 * sizeof(u16);
+                std::memset(d, 0, 64 * sizeof(u16));
+                _mm_clflush(d);
+                _mm_clflush(d + 64);
+            }
+        _mm_mfence();
+    }
+    P.pf[P_HC].rd_ms += std::chrono::duration<double, std::milli>(clk::now() - t1).count();
+    const auto t2 = clk::now();
+    const Impl::pphase pu = P.proj_phase(up, wa);
+    P.issue(pu);
+    P.pf[P_HCU].iss_ms += std::chrono::duration<double, std::milli>(clk::now() - t2).count();
+    P.finish(pu, P_HCU, (double)CH * up.w_ch, t2);
+    ym.base = b + P.ych(0);
+    ym.ch_bytes = (size_t)P.YCH * Y_BYTES;
+    ym.ch = CH;
+    ym.G = up.G;
+    ym.nb = up.nb;
+    ym.tok = TOK;
+    ym.y_unit = Y_UNIT;
+    // the caller's gate read is in the next product's or the caller's time: hc()'s total from hc_begin() to here
+    P.pf[P_HC].total_ms += std::chrono::duration<double, std::milli>(clk::now() - P.hc_t0).count();
 }
 
 void npu_verify8::in_proj(int il, const float* x, int T, float* y) {

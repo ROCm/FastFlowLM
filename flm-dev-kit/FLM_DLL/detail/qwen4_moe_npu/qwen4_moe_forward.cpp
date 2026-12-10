@@ -819,6 +819,11 @@ void hc_mix(state& st, const hc_mixer& m, float* res, int T, float* x, float* in
     // 2K tokens is memory bound here
     const bool lean = xb && !npu_checking() && !tracing;
     std::vector<float> rinv(lean ? (size_t)T * HC : 0);
+    const int bl = il < 0 ? NL : il, mx = il < 0 ? 2 : (int)ffn;
+    // the backend's products in place (mm_backend::hc_begin): x as bf16 straight into its headers, the gate read from its y
+    mm_backend::hc_xmap xm;
+    mm_backend::hc_ymap ym;
+    const bool fused = mm && !xb && !npu_checking() && !tracing && mm->hc_begin(bl, mx, T, xm);
     // rms_norm() per stream, and the backend's bf16 copy in the same sweep
     // cout, cinj: hc_combine(res, cout, cinj) first, row by row in the same sweep
     par_for((int64_t)T * HC, [&](int64_t i) {
@@ -837,12 +842,24 @@ void hc_mix(state& st, const hc_mixer& m, float* res, int T, float* x, float* in
             const __m512 v = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(xr + d), inv), _mm512_loadu_ps(g + d));
             if (!lean) _mm512_storeu_ps(xn + i * D + d, v);
             if (xb) store_bf16x16(xb + i * D + d, v);
+            if (fused) {
+                // column col of token t: split col / split_cols, its 64-column chunk row of 128 bytes (this part's alone)
+                const int t = (int)(i / HC), col = (int)(i % HC) * D + d, cs = col % xm.split_cols;
+                u8* p = xm.base + (size_t)(col / xm.split_cols) * xm.split_bytes + xm.x_off
+                        + (((size_t)(cs / 64) * xm.tok + t) * 64 + cs % 64) * sizeof(u16);
+                store_bf16x16(reinterpret_cast<u16*>(p), v);
+                if (cs % 64 == 48) {
+                    _mm_clflush(p - 96);
+                    _mm_clflush(p - 32);
+                }
+            }
         }
+        if (fused) _mm_mfence();
     }, T > 1);
     sp.lap("hc_norm");
-    const int bl = il < 0 ? NL : il, mx = il < 0 ? 2 : (int)ffn;
     const u16* g16 = nullptr;
-    if (be) be->hc(bl, mx, xn, gate);
+    if (fused) mm->hc_run(bl, mx, T, ym);
+    else if (be) be->hc(bl, mx, xn, gate);
     else if (xb) g16 = mm->hc_bf16(bl, mx, T);
     else if (mm) mm->hc(bl, mx, xn, T, gate);
     if (g16 && !lean) {
@@ -878,7 +895,33 @@ void hc_mix(state& st, const hc_mixer& m, float* res, int T, float* x, float* in
     // a short pass (Q4M_MIX_SPLIT=0: off): a part per token and inject row k, which sums inj[t][k] over every (s, d) in
     // the order below and writes quarter k of x[t]
     static const bool msplit = !(std::getenv("Q4M_MIX_SPLIT") && std::atoi(std::getenv("Q4M_MIX_SPLIT")) == 0);
-    if (lean && msplit && T > 1 && T < 64) {
+    if (fused) {
+        // mix() with gate[t][r .. r + 16) from y unit u = r / 16: channel u / (G nb), group, block
+        const int upc = ym.G * ym.nb;
+        const size_t yrow = (size_t)ym.y_unit * sizeof(float);
+        par_for(T, [&](int t) {
+            for (int c = 0; c < ym.ch; c++)
+                for (int g = 0; g < ym.G; g++) {
+                    const u8* r = ym.base + c * ym.ch_bytes + (size_t)(ym.tok * g + t) * yrow;
+                    for (size_t k = 0; k < yrow; k += 64) _mm_clflush(r + k);
+                }
+            _mm_mfence();
+            auto gp = [&](int r) {
+                const int u = r / 16, c = u / upc, g = u % upc / ym.nb, bb = u % ym.nb;
+                return reinterpret_cast<const float*>(ym.base + c * ym.ch_bytes + (size_t)(ym.tok * g + t) * yrow) + 16 * bb;
+            };
+            const float* xt = xn + (size_t)t * HCD;
+            float* o = x + (size_t)t * D;
+            for (int d = 0; d < D; d += 16) {
+                __m512 acc = _mm512_setzero_ps();
+                for (int s = 0; s < HC; s++)
+                    acc = _mm512_fmadd_ps(_mm512_loadu_ps(xt + s * D + d), sigmoid16(_mm512_loadu_ps(gp(s * D + d))), acc);
+                _mm512_storeu_ps(o + d, _mm512_mul_ps(acc, _mm512_set1_ps(1.0f / HC)));
+            }
+            if (inj)
+                for (int s = 0; s < HC; s++) inj[t * HC + s] = dot(m.inject + (size_t)s * HCD, xt, HCD) / HC;
+        }, T > 1);
+    } else if (lean && msplit && T > 1 && T < 64) {
         static_assert(D % (16 * HC) == 0, "quarters of 16-float vectors");
         par_for((int64_t)T * HC, [&](int64_t p) {
             const int t = (int)(p / HC), k = (int)(p % HC), q0 = k * (D / HC), q1 = q0 + D / HC;

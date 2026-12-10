@@ -31,6 +31,8 @@ public:
     npu_verify8& operator=(const npu_verify8&) = delete;
 
     void hc(int il, int mixer, const float* xn, int T, float* gate) override;
+    bool hc_begin(int il, int mixer, int T, hc_xmap& xm) override;
+    void hc_run(int il, int mixer, int T, hc_ymap& ym) override;
     void in_proj(int il, const float* x, int T, float* y) override;
     void out_proj(int il, const float* o, int T, float* out) override;
     void moe(int il, const float* x, int T, const int* top, const float* topw, const float* sgate, float* out) override;

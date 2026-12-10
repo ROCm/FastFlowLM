@@ -241,6 +241,14 @@ public:
     ///        padding rows are the backend's), then hc_bf16 returns the gate as bf16 [T][HCD], valid until the next product
     virtual u16* hc_x(int T) { (void)T; return nullptr; }
     virtual const u16* hc_bf16(int il, int mixer, int T) { (void)il; (void)mixer; (void)T; return nullptr; }
+    /// \brief hc in place on the device's own x and y (the same products and roundings as hc()): hc_begin() readies the
+    ///        down product's headers (false: no such path) and tells where the caller writes x[t][col] as bf16 and
+    ///        flushes it; hc_run() then runs both products and tells where gate[t][row] is in the y units (fp32, rows of
+    ///        16), valid until the next product; the caller flushes a token's y lines before reading them
+    struct hc_xmap { u8* base = nullptr; size_t split_bytes = 0; int split_cols = 0, x_off = 0, tok = 0; };
+    struct hc_ymap { const u8* base = nullptr; size_t ch_bytes = 0; int ch = 0, G = 0, nb = 0, tok = 0, y_unit = 0; };
+    virtual bool hc_begin(int il, int mixer, int T, hc_xmap& xm) { (void)il; (void)mixer; (void)T; (void)xm; return false; }
+    virtual void hc_run(int il, int mixer, int T, hc_ymap& ym) { (void)il; (void)mixer; (void)T; (void)ym; }
     /// \brief in_proj's y as bf16 rows of pitch ld, valid until the next product (nullptr: no such path)
     virtual const u16* in_proj_bf16(int il, const float* x, int T, size_t& ld) { (void)il; (void)x; (void)T; (void)ld; return nullptr; }
     /// \brief y[T][IN_GDN or IN_ATTN] = in_proj . x[T][D]
