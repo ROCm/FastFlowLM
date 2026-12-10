@@ -125,6 +125,24 @@ with open("audio.mp3", "rb") as f:
 print(resp.text)
 ```
 
+**Response formats**: `json` (default), `text`, `verbose_json`, `srt` and `vtt`. `verbose_json` adds the language,
+the duration and timed segments. As in openai-whisper, every segment carries the numbers of the 30 s window it was
+decoded in: `seek` (the window start, in 10 ms steps), `temperature`, `avg_logprob`, `compression_ratio` and
+`no_speech_prob`, plus its own `tokens` (the timestamp tokens around the text included).
+
+```python
+with open("audio.mp3", "rb") as f:
+    resp = client.audio.transcriptions.create(model="whisper-v3", file=f, response_format="verbose_json")
+for segment in resp.segments:
+    print(f"{segment.start:7.2f} {segment.end:7.2f} T={segment.temperature} {segment.text}")
+```
+
+**How a window is decoded**: greedy first. A window whose text repeats itself (compression ratio above 2.4), whose
+average log probability is below -1.0, or that has a segment of 8 s or more with almost no text (fewer than 4 bytes
+per second) is decoded again at temperature 0.2, 0.4, ... 1.0 until it passes; the last try is kept. A window that
+looks silent (`no_speech_prob` above 0.6 and average log probability at or below -1.0) gives no text. The random
+draws are seeded by the window's position in the audio, so the same file gives the same text every time.
+
 **Example 2**: Open WebUI
 
 - Follow Open WebUI setup [guide](https://fastflowlm.com/docs/instructions/server/webui/).

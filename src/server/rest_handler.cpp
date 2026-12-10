@@ -3307,6 +3307,15 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
             language_name = audio_result.second;
             duration = this->whisper_engine->audio_duration();
             transcript_log << std::endl;
+            int redone = 0, silent = 0, steps = 0, first_steps = 0;
+            for (const whisper_window::Record& window : this->whisper_engine->last_windows()) {
+                redone += window.attempts > 1;
+                silent += window.skipped;
+                steps += window.decoder_steps;
+                first_steps += window.first_attempt_steps;
+            }
+            header_print("FLM", "Whisper windows: " << this->whisper_engine->last_windows().size() << ", redone: " << redone
+                         << ", silent: " << silent << ", decoder steps: " << steps << " (first attempts: " << first_steps << ")");
             }
 
             if (response_format == "json") {
@@ -3327,23 +3336,24 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
                     response = transcript::to_vtt(segments);
                 }
                 else {
-                    // Whisper's decoder keeps no per-segment statistics: tokens,
-                    // avg_logprob, compression_ratio and no_speech_prob are
-                    // placeholders that no client filter drops a segment on.
+                    // As openai-whisper, a segment carries the numbers of the window it was decoded in.
+                    // r2t2 keeps no such numbers: zeros there, which no client filter drops a segment on.
                     json segments_json = json::array();
                     std::string text;
                     for (const transcript::Segment& segment : segments) {
+                        const whisper_window::Record* window =
+                            self_asr ? nullptr : whisper_window::window_at(this->whisper_engine->last_windows(), segment.start);
                         segments_json.push_back({
                             {"id", (int)segments_json.size()},
-                            {"seek", 0},
+                            {"seek", window ? (int)std::lround(window->start * 100) : 0},
                             {"start", segment.start},
                             {"end", segment.end},
                             {"text", segment.text},
-                            {"tokens", json::array()},
-                            {"temperature", 0.0},
-                            {"avg_logprob", 0.0},
-                            {"compression_ratio", 0.0},
-                            {"no_speech_prob", 0.0}
+                            {"tokens", window ? whisper_window::segment_tokens(*window, segment.start) : std::vector<int>()},
+                            {"temperature", window ? std::round(window->temperature * 10.0) / 10.0 : 0.0},
+                            {"avg_logprob", window ? (double)window->avg_logprob : 0.0},
+                            {"compression_ratio", window ? (double)window->compression_ratio : 0.0},
+                            {"no_speech_prob", window ? (double)window->no_speech_prob : 0.0}
                         });
                         text += segment.text;
                     }
