@@ -186,7 +186,8 @@ inline BuiltPrograms build_programs(const ConfigList &list, const SequenceMap &s
 }
 
 /// Stage 2: run `fill_idle`, compute stats, and write the ELF.
-inline Result finish(BuiltPrograms built, bool fill_idle_ucs = true) {
+/// `load_segments = false`: an ELF that XRT parses much faster (see elf.hpp).
+inline Result finish(BuiltPrograms built, bool fill_idle_ucs = true, bool load_segments = true) {
   using namespace detail;
   const auto t0 = std::chrono::steady_clock::now();
   Result res;
@@ -204,7 +205,7 @@ inline Result finish(BuiltPrograms built, bool fill_idle_ucs = true) {
     res.arg_count = std::max(res.arg_count, *built.packet_arg + 1);
   res.packets = std::move(built.packets);
   res.packet_arg = built.packet_arg;
-  res.elf = cert::write_elf(built.instances, res.arg_count);
+  res.elf = cert::write_elf(built.instances, res.arg_count, "main", load_segments);
   res.build_ms = built.build_ms +
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   return res;

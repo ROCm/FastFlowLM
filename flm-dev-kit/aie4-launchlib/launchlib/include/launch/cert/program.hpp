@@ -94,14 +94,20 @@ struct Bundle {
 };
 
 /// The bundles of one job (one page), without START_JOB and END_JOB.
+/// bytes() keeps the sum of the bundles it has counted, and adds only the new
+/// ones: append() asks after every bundle, and a page holds hundreds. So a
+/// bundle that is in a job must not change (nothing does that); after a bundle
+/// is taken out, the sum starts again.
 struct Job {
   std::vector<Bundle> bundles;
+  mutable size_t counted = 0, counted_bytes = 0; ///< bundles 0 .. counted - 1 are counted_bytes long
 
   size_t bytes() const {
-    size_t n = 0;
-    for (const Bundle &b : bundles)
-      n += b.bytes();
-    return n;
+    if (counted > bundles.size())
+      counted = 0, counted_bytes = 0;
+    for (; counted < bundles.size(); ++counted)
+      counted_bytes += bundles[counted].bytes();
+    return counted_bytes;
   }
 };
 

@@ -118,7 +118,7 @@ public:
     const bool next_pm = r.next_pm && k.has_next_pm();
     KernelBuild out;
 
-    reset_part(k, r.reset);
+    reset_part(k, r.reset, reset_cache_);
     if (r.load)
       transport_.load(k);
     if (next_pm)
@@ -159,6 +159,7 @@ private:
   const Apps &apps_;
   TransportStrategy &transport_;
   const SequenceMap &seqs_;
+  mutable ResetCache reset_cache_; ///< reset.hpp: the reset blocks of the kernels built so far
 };
 
 } // namespace launch::detail

@@ -94,12 +94,14 @@
 #include "launch/hw/regs.hpp"
 #include "launch/hw/tile.hpp"
 
+#include <array>
 #include <cstdint>
 #include <format>
 #include <initializer_list>
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 #include <vector>
 
 namespace launch::detail {
@@ -298,16 +300,25 @@ inline std::vector<RegWrites> reset_groups(const KernelContext &k, const ResetTa
 /// UcSplit::uc_<g>). ResetScope::none writes nothing.
 inline constexpr cert::UcSplit kResetSplit =
     cert::kMajorUcsOnly ? cert::UcSplit::per_column : cert::UcSplit::all;
-inline void reset_part(KernelContext &k, ResetScope scope, cert::UcSplit s = kResetSplit) {
+/// The blocks of G1, G2, G3 of the kernels built so far. They depend only on
+/// the scope, `prev`, `run` and its bank, so a build with many kernels makes
+/// each case once (it was 1.4 ms a kernel).
+using ResetCache = std::map<std::tuple<ResetScope, const Package *, const Package *, int>, std::array<Stage, 3>>;
+inline void reset_part(KernelContext &k, ResetScope scope, ResetCache &cache, cert::UcSplit s = kResetSplit) {
   if (scope == ResetScope::none)
     return;
-  const ResetTargets t = reset_targets(scope, k);
-  const std::vector<RegWrites> g = reset_groups(k, t);
-  k.w.spread(s, contiguous_runs(g[0])); // G1
-  k.w.barrier(cert::Barrier::rb0, s);   // B1
-  k.w.spread(s, contiguous_runs(g[1])); // G2
-  k.w.spread(s, contiguous_runs(g[2])); // G3
-  k.w.barrier(cert::Barrier::rb1, s);   // B2
+  const auto key = std::make_tuple(scope, k.prev, &k.run, k.run_bank);
+  auto found = cache.find(key);
+  if (found == cache.end()) {
+    const std::vector<RegWrites> g = reset_groups(k, reset_targets(scope, k));
+    found = cache.emplace(key, std::array<Stage, 3>{contiguous_runs(g[0]), contiguous_runs(g[1]), contiguous_runs(g[2])}).first;
+  }
+  const std::array<Stage, 3> &blocks = found->second;
+  k.w.spread(s, blocks[0]);           // G1
+  k.w.barrier(cert::Barrier::rb0, s); // B1
+  k.w.spread(s, blocks[1]);           // G2
+  k.w.spread(s, blocks[2]);           // G3
+  k.w.barrier(cert::Barrier::rb1, s); // B2
 }
 
 } // namespace launch::detail

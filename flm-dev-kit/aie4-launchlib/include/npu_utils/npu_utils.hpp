@@ -385,10 +385,11 @@ public:
     plan_dynamic_apps(plan);
 
     const launch::SequenceMap sequences = make_sequences();
-    result_ = plan.fused
-                  ? launch::finish(launch::fuse(launch::build_programs(plan.list, sequences), plan.groups),
-                                   fill_idle_ucs_)
-                  : launch::build(plan.list, sequences);
+    launch::BuiltPrograms programs = launch::build_programs(plan.list, sequences);
+    if (plan.fused)
+      programs = launch::fuse(programs, plan.groups);
+    // no PT_LOAD headers: XRT reads the ELF about 9x faster (launch/cert/elf.hpp)
+    result_ = launch::finish(std::move(programs), fill_idle_ucs_, false);
     elf_ms_ = elapsed_ms();
 
     load_elf_and_bind_runs();

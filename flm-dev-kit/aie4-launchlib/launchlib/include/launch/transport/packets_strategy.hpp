@@ -43,6 +43,8 @@
 //   free_bd_    one kernel   (column, channel) -> the next free control BD id;
 //                            the next PM takes the ids that the app left
 //   next_cols_  one kernel   the columns that write_next_pm sent to
+//   app_cache_, next_cache_  one build   the streams made so far (a kernel that
+//                            loads the same app and bank takes them again)
 // `load` resets the state of one kernel.
 //
 //===----------------------------------------------------------------------===//
@@ -57,6 +59,7 @@
 #include <format>
 #include <map>
 #include <optional>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -71,7 +74,12 @@ public:
     free_bd_.clear();
     next_cols_.clear();
     check_shims(k);
-    const std::vector<pkt::PacketStream> app = app_streams(k);
+    // the streams of (app, bank, with PM) are the same in every kernel: make them once
+    const auto app_key = std::make_tuple(&k.run, (int)k.run_bank, k.load_pm);
+    auto app_found = app_cache_.find(app_key);
+    if (app_found == app_cache_.end())
+      app_found = app_cache_.emplace(app_key, app_streams(k)).first;
+    const std::vector<pkt::PacketStream> &app = app_found->second;
     send(k, app, kAppAnswerBd, cert::Barrier::rb2);
     const std::vector<int> cols = answer_columns(app);
     wait_answers(k, cols); // every tile is started
@@ -87,7 +95,12 @@ public:
   /// The PM of the next app goes now, before the runtime sequence, so it runs
   /// at the same time as the data.
   void write_next_pm(KernelContext &k) override {
-    const std::vector<pkt::PacketStream> next = next_pm_streams(k);
+    // the same for (app that runs: its routes, next app, bank)
+    const auto next_key = std::make_tuple(&k.run, k.next, (int)k.next_bank);
+    auto next_found = next_cache_.find(next_key);
+    if (next_found == next_cache_.end())
+      next_found = next_cache_.emplace(next_key, next_pm_streams(k)).first;
+    const std::vector<pkt::PacketStream> &next = next_found->second;
     send(k, next, kNextPmAnswerBd, cert::Barrier::rb3);
     next_cols_ = answer_columns(next);
   }
@@ -285,6 +298,8 @@ private:
 
   pkt::PacketBuf pbuf_{kAnswerWords};
   std::map<std::pair<int, int>, unsigned> free_bd_;
+  std::map<std::tuple<const Package *, int, bool>, std::vector<pkt::PacketStream>> app_cache_;
+  std::map<std::tuple<const Package *, const Package *, int>, std::vector<pkt::PacketStream>> next_cache_;
   std::vector<int> next_cols_;
 };
 
