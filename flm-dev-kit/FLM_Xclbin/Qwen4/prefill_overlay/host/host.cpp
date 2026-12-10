@@ -443,6 +443,20 @@ int main(int argc, char** argv) {
             }
         if (!pass) { std::cout << "[dqx] FAILED" << std::endl; return 1; }
     }
+    // DQ_SWTIME=1: what a switch costs: a 64-row out run with no switch, from the other op, from an unknown state
+    if (getenv("DQ_SWTIME")) {
+        const dq_case& c = cases[6];
+        for (int xb : {0, 1}) {
+            auto same = make(xb ? overlay::OP_DQX : overlay::OP_DQ, c, {c.job(0, 64)}, xb);
+            auto other = make(xb ? overlay::OP_DQ : overlay::OP_DQX, c, {c.job(0, 64)}, xb);
+            auto full = make(-1, c, {c.job(0, 64)}, xb);
+            auto go1 = [&](npu_app& a) { if (xb) a(y, *c.xbb, *c.wbo); else a(y, *c.xbo, *c.wbo); };
+            go1(*full);   // the array in this op first: `same` does not switch
+            const double t0 = time_us([&] { go1(*same); }, 50), t1 = time_us([&] { go1(*other); }, 50), t2 = time_us([&] { go1(*full); }, 50);
+            std::cout << "[swtime] " << (xb ? "dqx" : "dq ") << " no switch " << t0 << " us, from the other op " << t1 << " us, full " << t2
+                      << " us" << std::endl;
+        }
+    }
 
     // ---- 1. cases x row counts ---------------------------------------------------------
     std::vector<std::vector<std::unique_ptr<npu_app>>> apps(cases.size());
