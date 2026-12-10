@@ -10,6 +10,7 @@
 #include <vector>
 #include <algorithm>
 #include "nlohmann/json.hpp"
+#include "chat/tool_images.hpp"
 #include "AutoModel/automodel.hpp"
 
 using json = nlohmann::ordered_json;
@@ -37,6 +38,8 @@ private:
         // Hash only the content-bearing fields so messages produced by
         // different backends (e.g. local vs cloud) compare equal as long
         // as their semantic payload matches.
+        if (message.contains("role") && message["role"] == "tool" && message.contains("images"))
+            return flm::chat::tool_image_checksum(message);
         uint64_t sum = 0;
         auto mix = [&](const char* key) {
             if (message.contains(key)) {

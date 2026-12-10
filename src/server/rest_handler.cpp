@@ -248,7 +248,7 @@ static bool starts_with_ci(const std::string& s, const char* prefix) {
 
 /// @brief Validate an inline image and leave the bare base64 spelling the model expects.
 /// @note The declared MIME type is advisory; the decoder selects the format from the bytes.
-static bool validate_inline_image(std::string& url, ImageReader& reader, std::string& why) {
+static bool validate_inline_image(std::string& url, ImageReader& reader, std::string& why, bool tool_result = false) {
     if (url.empty()) {
         why = "the image data is empty";
         return false;
@@ -271,6 +271,10 @@ static bool validate_inline_image(std::string& url, ImageReader& reader, std::st
         const std::string media_type = header.substr(0, header.find(';'));
         if (media_type.rfind("image/", 0) != 0) {
             why = "data URL media type is not an image";
+            return false;
+        }
+        if (tool_result && media_type != "image/png" && media_type != "image/jpeg" && media_type != "image/webp") {
+            why = "tool images must use image/png, image/jpeg or image/webp";
             return false;
         }
         if (header.size() < 7 || header.compare(header.size() - 7, 7, ";base64") != 0) {
@@ -336,13 +340,18 @@ static std::optional<chat_error> validate_chat_media(json& messages, bool use_so
         const std::string message_param = "messages[" + std::to_string(m) + "]";
         const bool is_user = message.contains("role") && message.at("role") == "user";
         const bool accepts_image_parts = is_user || (message.contains("role") && message.at("role") == "tool");
+        const bool tool_images = flm::chat::tool_image_result(message);
         auto content = message.find("content");
         if (content != message.end() && content->is_array()) {
             for (size_t c = 0; c < content->size(); ++c) {
                 auto& part = (*content)[c];
                 const auto type = part.find("type");
-                if (type == part.end()) continue;
                 const std::string path = message_param + ".content[" + std::to_string(c) + "]";
+                if (tool_images && (type == part.end() || (*type != "image_url" && *type != "text")))
+                    return invalid(path + ".type", "expected text or image in a tool image result");
+                if (type == part.end()) continue;
+                if (*type == "image_raw" && message.contains("role") && message["role"] == "tool")
+                    return invalid(path+".image_raw", "tool images must use an inline image_url part");
                 std::string why;
                 if (*type == "text") {
                     if (!part.contains("text") || !part.at("text").is_string())
@@ -362,7 +371,7 @@ static std::optional<chat_error> validate_chat_media(json& messages, bool use_so
                     auto url = image->find("url");
                     if (url == image->end() || !url->is_string())
                         return invalid(image_param(path + ".image_url.url"), "'image_url.url' is missing or not a string");
-                    if (!validate_inline_image(url->get_ref<std::string&>(), image_reader, why))
+                    if (!validate_inline_image(url->get_ref<std::string&>(), image_reader, why, tool_images))
                         return invalid(image_param(path + ".image_url.url"), why);
                 } else if (*type == "input_audio") {
                     const auto input = part.find("input_audio");
@@ -400,6 +409,24 @@ static std::optional<chat_error> validate_chat_media(json& messages, bool use_so
         }
     }
     return std::nullopt;
+}
+
+static flm::chat::ToolImageLayout tool_image_layout(const nlohmann::json& info, const flm::backend::BackendSelection& selected) {
+    using flm::chat::ToolImageLayout;
+    if (selected.backend != flm::backend::kFlmBackendId || selected.provider != flm::backend::kBuiltinProviderId)
+        return ToolImageLayout::none;
+    const auto layout = info.value("tool_image_layout", std::string());
+    if (layout == "ordered") return ToolImageLayout::ordered;
+    if (layout == "text_first") return ToolImageLayout::text_first;
+    return ToolImageLayout::none;
+}
+
+static std::optional<chat_error> tool_image_error(const flm::chat::ToolImageRequest& req,
+                                                  flm::chat::ToolImageLayout layout) {
+    if (req.layout() <= layout) return std::nullopt;
+    if (layout == flm::chat::ToolImageLayout::none)
+        return chat_error{400, "invalid_request_error", "this model/backend does not support tool images", req.image, std::nullopt};
+    return chat_error{400, "invalid_request_error", "this model requires all tool result text before its images", req.trailing_text, std::nullopt};
 }
 
 ///@brief Flatten prechecked typed parts, keeping the backend-specific `image_raw` checks here.
@@ -472,7 +499,15 @@ static json normalize_template(json messages, std::vector<std::shared_ptr<const 
         }
 
         //new_message["role"] = message["role"];
-        new_message["content"] = merged_text;
+        if (message["role"] == "tool" && !merged_images.empty()) {
+            // Cache the ordered skeleton alongside the pixels, without duplicating base64 or hashing adapter paths.
+            json ordered = json::array();
+            for (const auto& part : message["content"]) {
+                if (part.at("type") == "image_url") ordered.push_back({{"type", "image"}});
+                else ordered.push_back({{"type", "text"}, {"text", part.at("text")}});
+            }
+            new_message["content"] = std::move(ordered);
+        } else new_message["content"] = merged_text;
         if (!merged_images.empty()) {
             new_message["images"] = merged_images;
         }
@@ -1598,6 +1633,7 @@ void RestHandler::collect_route_snapshot(const std::string& request_backend,
         c.completion = caps.completion;
         c.tools = caps.tools;
         c.vision = caps.vision;
+        c.tool_images = tool_image_layout(info, sel);
         c.supports_raw_image = flm::route::model_family_supports_raw_image(family);
         c.audio = caps.audio;
         c.thinking = caps.thinking;
@@ -1863,7 +1899,7 @@ struct ChatPreflight {
 };
 
 // Shared OpenAI Chat Completions structural validation (used by Chat, auto prepare, and /v1/route).
-std::optional<chat_error> preflight_openai_chat(json& request, ChatPreflight& out) {
+std::optional<chat_error> preflight_openai_chat(json& request, ChatPreflight& out, bool routing = false) {
     if (!request.is_object()) {
         return chat_error{400, "invalid_request_error", "The request body must be a JSON object.", "", std::nullopt};
     }
@@ -1881,6 +1917,17 @@ std::optional<chat_error> preflight_openai_chat(json& request, ChatPreflight& ou
     if (!has_value(request, "messages") || !request.at("messages").is_array() || request.at("messages").empty()) {
         return chat_error{400, "invalid_request_error", "'messages' is required and must be a non-empty array",
                           "messages", std::nullopt};
+    }
+    const auto& rows = request.at("messages");
+    if (routing && std::any_of(rows.begin(), rows.end(), [](const json& m) {
+        return m.is_object() && m.contains("role") && m["role"] == "tool" &&
+               (m.contains("images") || (m.contains("content") && m["content"].is_array()));
+    })) {
+        // Preview and auto selection must not mask bad history with a no-candidate error.
+        auto messages = request.at("messages");
+        if (auto e = validate_chat_media(messages)) return e;
+        if (auto e = flm::chat::order_parallel_tool_results(messages, {}, true))
+            return chat_error{400, "invalid_request_error", e->message, e->param, std::nullopt};
     }
     if (has_value(request, "tools") && !request.at("tools").is_array()) {
         return chat_error{400, "invalid_request_error", "'tools' must be an array", "tools", std::nullopt};
@@ -2140,7 +2187,7 @@ bool RestHandler::prepare_auto_chat_route(
     }
 
     ChatPreflight preflight;
-    if (auto err = preflight_openai_chat(body, preflight)) {
+    if (auto err = preflight_openai_chat(body, preflight, true)) {
         done(openai_error_json(*err), false);
         return false;
     }
@@ -2169,7 +2216,7 @@ void RestHandler::handle_openai_route(const json& raw_request,
     try {
         json request = raw_request;
         ChatPreflight preflight;
-        if (auto err = preflight_openai_chat(request, preflight)) {
+        if (auto err = preflight_openai_chat(request, preflight, true)) {
             send_response(openai_error_json(*err));
             return;
         }
@@ -2227,6 +2274,10 @@ void RestHandler::handle_openai_route(const json& raw_request,
                 send_response(openai_error_json({400, "invalid_request_error", e.what(), "backend", std::nullopt}));
                 return;
             }
+            if (auto err = tool_image_error(flm::chat::tool_image_request(request.at("messages")), tool_image_layout(info, sel))) {
+                send_response(openai_error_json(*err));
+                return;
+            }
             bool ready = false;
             try {
                 ready = downloader.is_model_downloaded(canon, /*sub_process_mode=*/true, /*fast_check=*/true) ==
@@ -2271,6 +2322,7 @@ void RestHandler::handle_openai_route(const json& raw_request,
             cand.completion = flm::route::allows_direct_chat_model(caps.completion, family);
             cand.tools = caps.tools;
             cand.vision = caps.vision;
+            cand.tool_images = tool_image_layout(info, sel);
             cand.supports_raw_image = flm::route::model_family_supports_raw_image(family);
             cand.audio = caps.audio;
             cand.thinking = caps.thinking;
@@ -2569,7 +2621,9 @@ void RestHandler::handle_anthropic_messages(const json& request, std::function<v
         if (!converted.first_image.empty()) {
             std::string tag = converted.chat.at("model");
             tag = tag == "model-faker" ? current_chat_tag() : supported_models.rectify_model_tag(tag);
-            if (supported_models.is_model_supported(tag) &&
+            // Tool-image validation below names the source data rather than the enclosing block.
+            if (flm::chat::tool_image_request(converted.chat.at("messages")).image.empty() &&
+                supported_models.is_model_supported(tag) &&
                 !model_list::capabilities_of(supported_models.get_model_info(tag).second).vision) {
                 throw flm::anthropic::request_error(converted.first_image, "this model does not accept images");
             }
@@ -2719,20 +2773,24 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             sink.on_error(*error);
             return;
         }
-        std::optional<std::string> tool_image_param;
-        for (size_t m = 0; m < current_messages.size() && !tool_image_param; ++m) {
-            const auto& message = current_messages[m];
-            if (!message.is_object() || !message.contains("role") || message.at("role") != "tool" ||
-                !message.contains("content") || !message.at("content").is_array()) continue;
-            const auto& content = message.at("content");
-            for (size_t c = 0; c < content.size(); ++c) {
-                if (content[c].is_object() && content[c].contains("type") && content[c].at("type") == "image_url") {
-                    tool_image_param = use_source_paths && content[c].contains("_source_path") &&
-                        content[c].at("_source_path").is_string() ?
-                        content[c].at("_source_path").get<std::string>() :
-                        "messages[" + std::to_string(m) + "].content[" + std::to_string(c) + "].image_url";
-                    break;
+        const auto tool_images = flm::chat::tool_image_request(current_messages, use_source_paths);
+        if (!tool_images.image.empty()) {
+            if (auto err = flm::chat::order_parallel_tool_results(current_messages, {}, true)) {
+                bad_request(err->message, err->param);
+                return;
+            }
+            const auto tag = model == "model-faker" ? current_chat_tag() : supported_models.rectify_model_tag(model);
+            const auto info = supported_models.get_model_info(tag).second;
+            try {
+                const auto selected = model == "model-faker" ? chat_models[last_chat]->selection :
+                    flm::backend::resolve_model_backend(info, request_backend.empty() ? backend : request_backend);
+                if (auto err = tool_image_error(tool_images, tool_image_layout(info, selected))) {
+                    sink.on_error(*err);
+                    return;
                 }
+            } catch (const std::runtime_error& e) {
+                bad_request(e.what(), "backend");
+                return;
             }
         }
 
@@ -2793,9 +2851,12 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             return;
         }
         auto& auto_chat_engine = chat->engine;
-        if (tool_image_param && !auto_chat_engine->supports_tool_images()) {
-            bad_request("the loaded model/backend does not support tool images", *tool_image_param);
-            return;
+        if (!tool_images.image.empty()) {
+            const auto info = supported_models.get_model_info(chat->tag).second;
+            if (auto err = tool_image_error(tool_images, tool_image_layout(info, chat->selection))) {
+                sink.on_error(*err);
+                return;
+            }
         }
         auto load_end_time = time_utils::now();
         if (logprobs_top_n >= 0 && !auto_chat_engine->supports_logprobs()) {
@@ -2900,9 +2961,6 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
         meta_info.thinking_budget = thinking_budget;
         bool can_use_prompt_cache = false;
         if (auto_chat_engine->single_turn) {
-            // Most single-turn engines cannot replay conversation history.
-            // Qwen3VL Flash resets its KV state and prefills the full request,
-            // so an explicit history is valid while cross-request KV reuse is not.
             bool has_assistant_msg = false;
             for (const auto& msg : current_messages) {
                 if (msg.value("role", "") == "assistant") {
@@ -2910,7 +2968,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
                     break;
                 }
             }
-            if (has_assistant_msg && !auto_chat_engine->supports_replayed_history()) {
+            if (has_assistant_msg) {
                 header_print("Warning", "Single-turn model received multi-turn request (assistant messages detected). Rejecting.");
                 bad_request("This model only supports single-turn requests. Multi-turn conversation history (assistant messages) is not allowed.");
                 return;
@@ -2951,7 +3009,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             }
         }
 
-        if (model.starts_with("gemma4-it")) {
+        if (chat->tag.starts_with("gemma4-it")) {
             current_messages = gemma4_tool_responses(current_messages);
         }
 

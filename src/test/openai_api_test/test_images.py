@@ -5,11 +5,10 @@ An ``image_url`` part the server could not use used to be dropped without a
 word: the request got a 200 and the model answered about an image it never saw.
 Malformed parts (no ``url``, ``image_url`` given as a string, non-base64 data,
 an http URL) got a 500 instead. Now every image is checked before generation
-starts, and one that is not a PNG, JPEG, WebP or GIF image the server can decode,
+starts, and one that is not a PNG, JPEG or WebP image the server can decode,
 within the pixel limit, refuses the whole request with an OpenAI style 400
-naming the problem. Typed tool images are supported on catalog-verified vision
-models after a matched tool call. System and assistant images, and legacy tool ``images``
-arrays, are refused.
+naming the problem. Typed images are accepted in user messages and in bound tool results on
+the two supported packages; a legacy top-level tool image remains invalid.
 
 The refusals happen before the model sees anything, so those cases run on any
 model. The cases that check an image reaches the model need a vision model:
@@ -27,7 +26,7 @@ Usage::
 from __future__ import annotations
 
 import base64
-import os
+import json
 import re
 import struct
 import zlib
@@ -56,13 +55,18 @@ def png(width: int, height: int, rgb: tuple[int, int, int] = (255, 0, 0), *, pix
 RED_PNG = png(64, 64)
 BLUE_PNG = png(64, 64, (0, 0, 255))
 # 64 x 64 solid red / blue, lossless WebP (ffmpeg -c:v libwebp -lossless 1)
+# Solid red 64x64 JPEG, generated once so the suite needs no image library.
+RED_JPEG = base64.b64decode(
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYn"
+    "KSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo"
+    "KCgoKCgoKCj/wAARCABAAEADASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAf/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QA"
+    "FgEBAQEAAAAAAAAAAAAAAAAAAAYI/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AnQCOaRAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAf//Z"
+)
 RED_WEBP = base64.b64decode("UklGRiIAAABXRUJQVlA4TBUAAAAvP8APAAcQ9Y/+B4CE8P+9FtH/1A8A")
 BLUE_WEBP = base64.b64decode("UklGRiIAAABXRUJQVlA4TBUAAAAvP8APAAcQ0f/+B4CE8P+9FtH/1A8A")
 GIF = (b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\x00\x00\x00\x00\x00!\xf9\x04\x01\x00\x00\x00\x00"
        b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;")
-RED_GIF = base64.b64decode("R0lGODdhQABAAIEAAP8AAAAAAAAAAAAAACwAAAAAQABAAEAIaQABCBxIsKDBgwgTKlzIsKHDhxAjSpxIsaLFixgzatzIsaPHjyBDihxJsqTJkyhTqlzJsqXLlzBjypxJs6bNmzhz6tzJs6fPn0CDCh1KtKjRo0iTKl3KtKnTp1CjSp1KtarVq1izagUQEAA7")
-BLUE_GIF = base64.b64decode("R0lGODdhQABAAIEAAAAA/wAAAAAAAAAAACwAAAAAQABAAEAIaQABCBxIsKDBgwgTKlzIsKHDhxAjSpxIsaLFixgzatzIsaPHjyBDihxJsqTJkyhTqlzJsqXLlzBjypxJs6bNmzhz6tzJs6fPn0CDCh1KtKjRo0iTKl3KtKnTp1CjSp1KtarVq1izagUQEAA7")
-RED_BLUE_GIF = base64.b64decode("R0lGODlhQABAAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQACgAAACwAAAAAQABAAAAIaQABCBxIsKDBgwgTKlzIsKHDhxAjSpxIsaLFixgzatzIsaPHjyBDihxJsqTJkyhTqlzJsqXLlzBjypxJs6bNmzhz6tzJs6fPn0CDCh1KtKjRo0iTKl3KtKnTp1CjSp1KtarVq1izagUQEAAh+QQBCgABACwAAAAAQABAAIEAAP8AAAAAAAAAAAAIaQABCBxIsKDBgwgTKlzIsKHDhxAjSpxIsaLFixgzatzIsaPHjyBDihxJsqTJkyhTqlzJsqXLlzBjypxJs6bNmzhz6tzJs6fPn0CDCh1KtKjRo0iTKl3KtKnTp1CjSp1KtarVq1izagUQEAA7")
 BMP = (b"BM" + struct.pack("<IHHI", 58, 0, 0, 54) + struct.pack("<IiiHHIIiiII", 40, 1, 1, 1, 24, 0, 4, 0, 0, 0, 0)
        + b"\x00\x00\xff\x00")
 TIFF = b"II*\x00\x08\x00\x00\x00" + b"\x00" * 16
@@ -111,6 +115,9 @@ def answer(api: Api, messages: list[dict[str, Any]]) -> str:
     return str(api.ok(api.body(messages, max_tokens=16))["message"].get("content") or "")
 
 
+TOOL_IMAGE_MODELS = {"qwen3vl-it:4b", "gemma4-it:e2b"}
+
+
 def color_word(text: str, color: str) -> bool:
     return re.search(rf"\b{color}\b", text.lower()) is not None
 
@@ -124,7 +131,7 @@ def names_colours(api: Api, red_url: str, blue_url: str) -> tuple[bool, str]:
     """Whether the model names both colours right, and what it said."""
     red = answer(api, ask(image_part(red_url)))
     blue = answer(api, ask(image_part(blue_url)))
-    ok = red_blue(red, blue)
+    ok = "red" in red.lower() and "blue" not in red.lower() and "blue" in blue.lower() and "red" not in blue.lower()
     return ok, f"red image -> {red!r}, blue image -> {blue!r}"
 
 
@@ -151,13 +158,6 @@ def webp_data_url(api: Api) -> None:
 
 
 @case
-def gif_first_frame(api: Api) -> None:
-    """Static GIF color and an animation's first frame reach vision inference."""
-    expect_seen(api, data_url(RED_GIF, "image/gif"), data_url(BLUE_GIF, "image/gif"))
-    expect_seen(api, data_url(RED_BLUE_GIF, "image/gif"), data_url(BLUE_GIF, "image/gif"))
-
-
-@case
 def media_type_any_case(api: Api) -> None:
     """Media types are case-insensitive: data:image/PNG reaches the model."""
     expect_seen(api, data_url(RED_PNG, "image/PNG"), data_url(BLUE_PNG, "IMAGE/png"))
@@ -174,16 +174,9 @@ def bare_base64(api: Api) -> None:
 
 @case
 def unsupported_formats(api: Api) -> None:
-    """BMP and TIFF are refused by name."""
-    for data, media_type, name in ((BMP, "image/bmp", "BMP"), (TIFF, "image/tiff", "TIFF")):
+    """GIF, BMP and TIFF are refused by name."""
+    for data, media_type, name in ((GIF, "image/gif", "GIF"), (BMP, "image/bmp", "BMP"), (TIFF, "image/tiff", "TIFF")):
         expect_400(api, ask(image_part(data_url(data, media_type))), f"unsupported image format {name}")
-
-
-@case
-def gif_oversized_header(api: Api) -> None:
-    """Reject GIF dimensions before allocating a pixel buffer."""
-    oversized = b"GIF89a" + struct.pack("<HH", 65535, 65535) + b"\x00\x00\x00"
-    expect_400(api, ask(image_part(data_url(oversized, "image/gif"))), "over the limit")
 
 
 @case
@@ -196,7 +189,7 @@ def truncated_png(api: Api) -> None:
 def not_an_image(api: Api) -> None:
     """Bytes that are no image at all."""
     junk = bytes((i * 151 + 7) % 256 for i in range(2048))
-    expect_400(api, ask(image_part(data_url(junk))), "not a PNG, JPEG, WebP or GIF image")
+    expect_400(api, ask(image_part(data_url(junk))), "not a PNG, JPEG or WebP image")
 
 
 @case
@@ -248,19 +241,18 @@ def image_outside_user_message(api: Api) -> None:
 @case
 def tool_image_content_parts(api: Api) -> None:
     """A tool image must affect vision after a matched assistant tool call."""
-    if os.environ.get("FLM_TEST_TOOL_IMAGES") == "0":
+    if api.model not in TOOL_IMAGE_MODELS:
         raise flm_api.Skip("this model does not support tool-result images")
-    require_vision(api)
     tool = {"type": "function", "function": {"name": "read_image", "parameters": {
         "type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}
 
-    def tool_answer(image: bytes) -> str:
+    def tool_answer(image: bytes, mime: str = "image/png") -> str:
         messages = [
             {"role": "user", "content": QUESTION},
             {"role": "assistant", "content": None, "tool_calls": [{"id": "call_image_1", "type": "function",
                 "function": {"name": "read_image", "arguments": '{"path":"test.png"}'}}]},
             {"role": "tool", "tool_call_id": "call_image_1", "content": [
-                {"type": "text", "text": "Image returned: "}, image_part(data_url(image))]},
+                {"type": "text", "text": "Image returned: "}, image_part(data_url(image, mime))]},
         ]
         return str(api.ok(api.body(messages, max_tokens=64, tools=[tool], tool_choice="none"))
                    ["message"].get("content") or "")
@@ -269,12 +261,88 @@ def tool_image_content_parts(api: Api) -> None:
     expect(red_blue(red, blue),
            f"tool images did not affect vision: red -> {red!r}, blue -> {blue!r}")
 
+    expect(red_blue(tool_answer(RED_JPEG, "image/jpeg"), blue), "JPEG tool pixels did not reach the model")
+
+
+@case
+def tool_image_wrong_call_id(api: Api) -> None:
+    messages = [{"role": "assistant", "content": None, "tool_calls": [{"id": "A", "type": "function",
+                 "function": {"name": "camera", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "B", "content": [image_part(data_url(RED_PNG))]}]
+    expect_400(api, messages, "preceding assistant turn", param="messages[1].tool_call_id")
+
+
+@case
+def tool_image_layout(api: Api) -> None:
+    """Gemma names the trailing text field; Qwen can render text between images."""
+    if api.model not in TOOL_IMAGE_MODELS:
+        raise flm_api.Skip("requires a tool-image model package")
+    parts = [image_part(data_url(RED_PNG)), {"type": "text", "text": "first"}, image_part(data_url(BLUE_PNG))]
+    messages = [{"role": "user", "content": "Name the two image colors in the order shown, without explanation."},
+                {"role": "assistant", "content": None, "tool_calls": [{"type": "function", "id": "a",
+                 "function": {"name": "camera", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "a", "content": parts}]
+    if api.model == "gemma4-it:e2b":
+        expect_400(api, messages, "before its images", param="messages[2].content[1].text")
+    else:
+        words = re.findall(r"\b(?:red|blue)\b", answer(api, messages).lower())
+        expect(words == ["red", "blue"], f"wrong interleaved image order: {words}")
+
+
+def bound_camera_turn(api: Api, swap: bool, reverse: bool) -> None:
+    """May also run as the first request of a freshly started server for a cold control."""
+    question = "Read the two camera results. Return just the dominant colors in LEFT, RIGHT order."
+    calls = [{"id": side, "type": "function", "function": {"name": "camera", "arguments": json.dumps({"side": side})}}
+             for side in ("left", "right")]
+    prefix = [{"role": "user", "content": question}, {"role": "assistant", "content": None, "tool_calls": calls}]
+
+    def check_turn(history: list, colors: list[str]) -> dict:
+        msg = api.ok(api.body(history, max_tokens=96))["message"]
+        answer_colors = re.findall(r"\b(?:red|blue)\b", (msg.get("content") or "").lower())
+        expect(answer_colors == colors, f"expected left/right {colors}; got {msg.get('content')!r}")
+        return msg
+
+    images = (BLUE_PNG, RED_PNG) if swap else (RED_PNG, BLUE_PNG)
+    rows = [{"role": "tool", "tool_call_id": call["id"], "content": [image_part(data_url(image))]}
+            for call, image in zip(calls, images)]
+    history = prefix + (rows[::-1] if reverse else rows)
+    colors = ["blue", "red"] if swap else ["red", "blue"]
+    msg = check_turn(history, colors)
+    check_turn(history + [msg, {"role": "user", "content": "Repeat only the LEFT and RIGHT colors in that order."}], colors)
+
+
+@case
+def tool_image_binding_and_replay(api: Api) -> None:
+    """Two invocations of the same function: change arrival order, then change only pixels."""
+    if api.model not in TOOL_IMAGE_MODELS:
+        raise flm_api.Skip("requires a tool-image model package")
+    for swap, reverse in [(False, False), (False, True), (True, True)]:
+        bound_camera_turn(api, swap, reverse)
+
+
+@case
+def tool_image_generated_call(api: Api) -> None:
+    if api.model not in TOOL_IMAGE_MODELS:
+        raise flm_api.Skip("requires a tool-image model package")
+    tool = {"type": "function", "function": {"name": "camera", "description": "Read the camera picture",
+            "parameters": {"type": "object", "properties": {}}}}
+    history = [{"role": "user", "content": "Use camera now. When you receive the image, say only its dominant color."}]
+    first = api.ok(api.body(history, max_tokens=128, tools=[tool], tool_choice="required"))["message"]
+    calls = first.get("tool_calls") or []
+    expect(len(calls) == 1 and calls[0].get("id") and calls[0]["function"]["name"] == "camera", f"no camera call: {first}")
+    history += [first, {"role": "tool", "tool_call_id": calls[0]["id"], "content": [image_part(data_url(BLUE_WEBP, "image/webp"))]}]
+    second = api.ok(api.body(history, max_tokens=64, tools=[tool], tool_choice="none"))["message"]
+    for msg in [second, api.ok(api.body(history + [second, {"role": "user", "content": "Repeat that color only."}],
+                                         max_tokens=64))["message"]]:
+        text = (msg.get("content") or "").lower()
+        expect(color_word(text, "blue") and not color_word(text, "red"), f"incorrect generated-call replay: {text}")
+
 
 @case
 def tool_image_unverified_refused(api: Api) -> None:
     """An unverified VLM rejects a valid tool image before inference."""
-    if os.environ.get("FLM_TEST_TOOL_IMAGES") != "0":
-        raise flm_api.Skip("run with FLM_TEST_TOOL_IMAGES=0 on an unverified vision model")
+    if api.model in TOOL_IMAGE_MODELS:
+        raise flm_api.Skip("run on a model without tool-result images")
     require_vision(api)
     messages = [
         {"role": "user", "content": QUESTION},
@@ -295,8 +363,13 @@ def tool_bad_image_refused(api: Api) -> None:
             "function": {"name": "read_image", "arguments": "{}"}}]},
         {"role": "tool", "tool_call_id": "call_image_1", "content": [image_part("https://example.com/image.png")]},
     ]
-    expect_400(api, messages, "remote image URLs are not supported",
-               param="messages[2].content[0].image_url.url")
+    field = "messages[2].content[0].image_url.url"
+    expect_400(api, messages, "remote image URLs are not supported", param=field)
+    messages[2]["content"] = [image_part(data_url(RED_PNG, "image/gif"))]
+    expect_400(api, messages, "tool images must use", param=field)
+    messages[2]["content"] = "Camera result"
+    messages[2]["images"] = [b64(RED_PNG)]
+    expect_400(api, messages, "only supported in user messages", param="messages[2].images")
 
 
 @case
@@ -309,15 +382,17 @@ def responses_bad_tool_image_refused(api: Api) -> None:
         {"type": "function_call_output", "call_id": "call_image_1", "output": [
             {"type": "input_image", "image_url": "https://example.com/image.png"}]},
     ]
+    second_call = dict(history[1], call_id="other")
+    history[2:2] = [second_call, {"type":"function_call_output", "call_id":"other", "output":"text sibling"}]
     body = {"model": api.model, "input": history}
     reply = api.post(body, url=endpoint)
     error = reply.body.get("error", {})
-    expect(reply.status == 400 and error.get("param") == "input[2].output[0].image_url"
+    expect(reply.status == 400 and error.get("param") == "input[4].output[0].image_url"
            and "remote image URLs are not supported" in str(error.get("message")),
            f"Responses tool image error path: HTTP {reply.status} {reply.body}")
     streamed = api.stream(body, url=endpoint)
     streamed_error = (streamed.error or {}).get("error", {})
-    expect(streamed.status == 400 and streamed_error.get("param") == "input[2].output[0].image_url"
+    expect(streamed.status == 400 and streamed_error.get("param") == "input[4].output[0].image_url"
            and not streamed.chunks and not streamed.done,
            f"Responses SSE tool image error path: HTTP {streamed.status} {streamed.error}")
 
@@ -325,9 +400,8 @@ def responses_bad_tool_image_refused(api: Api) -> None:
 @case
 def responses_function_output_image(api: Api) -> None:
     """Responses input_image in function_call_output must change the answer."""
-    if os.environ.get("FLM_TEST_TOOL_IMAGES") == "0":
+    if api.model not in TOOL_IMAGE_MODELS:
         raise flm_api.Skip("this model does not support tool-result images")
-    require_vision(api)
     endpoint = api.url.removesuffix("/chat/completions") + "/responses"
 
     def response_answer(image: bytes) -> str:
@@ -351,33 +425,10 @@ def responses_function_output_image(api: Api) -> None:
 
 
 @case
-def responses_user_input_image(api: Api) -> None:
-    """Responses user input_image reaches the same vision path."""
-    require_vision(api)
-    endpoint = api.url.removesuffix("/chat/completions") + "/responses"
-
-    def response_answer(image: bytes) -> str:
-        history = [{"role": "user", "content": [
-            {"type": "input_text", "text": QUESTION},
-            {"type": "input_image", "image_url": data_url(image)},
-        ]}]
-        reply = api.post({"model": api.model, "input": history, "max_output_tokens": 16}, url=endpoint)
-        expect(reply.status == 200, f"Responses HTTP {reply.status}: {reply.body}")
-        return " ".join(str(part.get("text", "")) for item in reply.body.get("output", [])
-                        if isinstance(item, dict) for part in item.get("content", [])
-                        if isinstance(part, dict) and part.get("type") == "output_text")
-
-    red, blue = response_answer(RED_PNG).lower(), response_answer(BLUE_PNG).lower()
-    expect(red_blue(red, blue),
-           f"Responses user images did not affect vision: red -> {red!r}, blue -> {blue!r}")
-
-
-@case
 def anthropic_tool_result_image(api: Api) -> None:
     """Anthropic tool_result image blocks must survive conversion into tool vision input."""
-    if os.environ.get("FLM_TEST_TOOL_IMAGES") == "0":
+    if api.model not in TOOL_IMAGE_MODELS:
         raise flm_api.Skip("this model does not support tool-result images")
-    require_vision(api)
     endpoint = api.url.removesuffix("/chat/completions") + "/messages"
 
     def body(image: bytes, media_type: str = "image/png") -> dict[str, Any]:
@@ -404,19 +455,16 @@ def anthropic_tool_result_image(api: Api) -> None:
     expect(red_blue(answers[0], answers[1]),
            f"Anthropic tool images did not affect vision: {answers}")
 
-    gif_reply = api.post(body(RED_BLUE_GIF, "image/gif"), url=endpoint)
-    expect(gif_reply.status == 200, f"Anthropic GIF tool image HTTP {gif_reply.status}: {gif_reply.body}")
-    gif_answer = " ".join(str(part.get("text", "")) for part in gif_reply.body.get("content", [])
-                          if isinstance(part, dict)).lower()
-    expect(color_word(gif_answer, "red") and not color_word(gif_answer, "blue"),
-           f"Anthropic GIF tool image did not use the first frame: {gif_answer!r}")
-
     malformed = body(RED_PNG)
     malformed["messages"][2]["content"][0]["content"][1]["source"]["data"] = "not-base64"
     reply = api.post(malformed, url=endpoint)
     expect(reply.status == 400 and "messages[2].content[0].content[1].source.data" in
            str(reply.body.get("error", {}).get("message")),
            f"Anthropic invalid image path: HTTP {reply.status} {reply.body}")
+    streamed = api.stream(malformed, url=endpoint)
+    expect(streamed.status == 400 and not streamed.chunks and not streamed.done and
+           "messages[2].content[0].content[1].source.data" in str(streamed.error),
+           f"Anthropic emitted SSE or lost the source field: {streamed}")
     unsupported = body(RED_PNG)
     unsupported["messages"][2]["content"][0]["content"][1]["source"]["media_type"] = "image/bmp"
     reply = api.post(unsupported, url=endpoint)
@@ -428,7 +476,7 @@ def anthropic_tool_result_image(api: Api) -> None:
 @case
 def one_bad_image_refuses_the_request(api: Api) -> None:
     """A good image next to a bad one: the whole request is refused, naming the bad part."""
-    expect_400(api, ask(image_part(data_url(RED_PNG)), image_part(data_url(GIF[:20], "image/gif"))), "content[2]")
+    expect_400(api, ask(image_part(data_url(RED_PNG)), image_part(data_url(GIF, "image/gif"))), "content[2]")
 
 
 @case
@@ -500,11 +548,10 @@ def legacy_inline_image_precedence(api: Api) -> None:
     """Legacy inline images still reach the model, but a typed image wins over a legacy image."""
     require_vision(api)
     legacy = {"role": "user", "content": QUESTION, "images": [b64(RED_PNG)]}
-    expect(color_word(answer(api, [legacy]), "red"), "the legacy image did not reach the model")
+    expect("red" in answer(api, [legacy]).lower(), "the legacy image did not reach the model")
     both = dict(ask(image_part(data_url(BLUE_PNG)))[0], images=legacy["images"])
     result = answer(api, [both]).lower()
-    expect(color_word(result, "blue") and not color_word(result, "red"),
-           f"the typed image did not take precedence: {result!r}")
+    expect("blue" in result and "red" not in result, f"the typed image did not take precedence: {result!r}")
 
 
 @case

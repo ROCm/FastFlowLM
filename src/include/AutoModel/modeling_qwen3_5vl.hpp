@@ -117,7 +117,6 @@ public:
     std::string generate_with_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& input, int length_limit, std::ostream& os = std::cout) override;
     std::string apply_chat_template(nlohmann::ordered_json& messages, nlohmann::ordered_json tools = nlohmann::ordered_json::object(), bool continue_final_message = false) override;
     bool supports_continue_final_message() const override { return true; }
-    bool supports_tool_images() const override { return vision_geometry.valid(); }
     /// \brief the shared profile, plus the speculation phase breakdown when the drafter ran
     std::string show_profile() override;
     /// \brief the session boundary: also zeroes the engine's speculation counters

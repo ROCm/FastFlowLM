@@ -91,14 +91,6 @@ nlohmann::ordered_json gemma4_template_messages(nlohmann::ordered_json messages)
 
 nlohmann::ordered_json gemma4_tool_responses(nlohmann::ordered_json messages) {
     using json = nlohmann::ordered_json;
-    // The Gemma4 vision templates read images from role:tool turns. Folding an
-    // image-bearing result into tool_responses would lose its image tokens.
-    for (const auto& message : messages) {
-        if (message.value("role", "") == "tool" && message.contains("images") &&
-            message.at("images").is_array() && !message.at("images").empty()) {
-            return messages;
-        }
-    }
     json converted_messages = json::array();
 
     size_t i = 0;
@@ -109,6 +101,19 @@ nlohmann::ordered_json gemma4_tool_responses(nlohmann::ordered_json messages) {
             !msg.at("tool_calls").is_array() || msg.at("tool_calls").empty()) {
             converted_messages.push_back(msg);
             i++;
+            continue;
+        }
+
+        // An image-bearing batch must stay native so the package emits its image tokens.
+        // Other batches still fold structured text exactly as they did before this turn.
+        size_t end = i + 1;
+        bool has_image = false;
+        for (; end < messages.size() && messages[end].value("role", "") == "tool"; ++end) {
+            const auto images = messages[end].find("images");
+            has_image |= images != messages[end].end() && images->is_array() && !images->empty();
+        }
+        if (has_image) {
+            while (i < end) converted_messages.push_back(std::move(messages[i++]));
             continue;
         }
 
@@ -137,7 +142,7 @@ nlohmann::ordered_json gemma4_tool_responses(nlohmann::ordered_json messages) {
         json tool_responses = json::array();
         size_t j = i + 1;
         size_t response_index = 0;
-        while (j < messages.size() && messages[j].value("role", "") == "tool") {
+        while (j < end) {
             const auto& tool_msg = messages[j];
 
             // Resolve the function name: prefer matching by tool_call_id, then by
@@ -195,6 +200,37 @@ nlohmann::ordered_json gemma4_tool_responses(nlohmann::ordered_json messages) {
     }
 
     return converted_messages;
+}
+
+void gemma4_image_turn_boundaries(nlohmann::ordered_json& messages) {
+    using json = nlohmann::ordered_json;
+    json prepared = json::array();
+    bool batch_has_image = false;
+    for (size_t i = 0; i < messages.size(); ++i) {
+        const auto& msg = messages[i];
+        if (msg.value("role", "") == "tool") {
+            const auto parts = msg.find("content");
+            if (parts != msg.end() && parts->is_array()) {
+                for (const auto& part : *parts)
+                    if (part.is_object() && part.value("type", "") == "image") batch_has_image = true;
+            }
+        } else {
+            batch_has_image = false;
+        }
+        if (!prepared.empty()) prepared.push_back(std::move(messages[i]));
+        if (!batch_has_image || (i + 1 < messages.size() && messages[i + 1].value("role", "") == "tool")) continue;
+        const bool terminal = i + 1 == messages.size();
+        if (!terminal && messages[i + 1].value("role", "") != "assistant") continue;
+        // The package coalesces consecutive assistant turns across tools. Both spellings
+        // print the model role, but only literal "assistant" suppresses the NEXT header.
+        // An empty assistant closes the tool turn for the generation footer; on replay
+        // an empty model closes the same turn and lets the real answer emit that header.
+        // Insert *after the entire batch* so the native tool scan still sees every ID.
+        if (prepared.empty()) for (size_t j = 0; j <= i; ++j) prepared.push_back(std::move(messages[j]));
+        prepared.push_back({{"role", terminal ? "assistant" : "model"}, {"content", ""}});
+        batch_has_image = false;
+    }
+    if (!prepared.empty()) messages = std::move(prepared);
 }
 
 std::string gemma4_continue_tool_turn(std::string prompt) {

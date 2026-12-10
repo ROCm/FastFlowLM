@@ -649,6 +649,28 @@ void test_single_turn_filtering() {
 }  // namespace
 
 int main() {
+    {
+        using Layout = flm::chat::ToolImageLayout;
+        ojson req = ojson::parse(R"({"messages":[{"role":"tool","content":[{"type":"image_url"},{"type":"text","text":"label"}]}]})");
+        auto sig = extract_request_signals(req, false);
+        CHECK(sig.tool_images == Layout::ordered && !sig.has_tools);
+        auto q = make_candidate("q", "npu", "4B", true);
+        auto g = q, unverified = q;
+        q.tool_images = Layout::ordered;
+        g.tool_images = Layout::text_first;
+        std::vector<Candidate> eligible;
+        std::vector<CandidateEvaluation> eval;
+        std::string why;
+        CHECK(filter_candidates(sig, {g, unverified, q}, eligible, eval, why));
+        CHECK(eligible.size() == 1 && eligible.front().tool_images == Layout::ordered);
+        CHECK(!filter_candidates(sig, {g}, eligible, eval, why));
+        CHECK(why.find("ordered tool images") != std::string::npos);
+        req["messages"][0]["content"].erase(1);
+        sig = extract_request_signals(req, false);
+        CHECK(filter_candidates(sig, {g, unverified, q}, eligible, eval, why) && eligible.size() == 2);
+        req["messages"][0]["role"] = "user";
+        CHECK(extract_request_signals(req, true).tool_images == Layout::none);
+    }
     test_parameter_size_parsing();
     test_auto_models_list_parsing();
     test_signal_extraction();

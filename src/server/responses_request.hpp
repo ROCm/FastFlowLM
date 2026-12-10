@@ -57,7 +57,7 @@ inline json text_or_image_parts(const json& parts, const std::string& field) {
         if (type == "input_text") {
             const auto& value = member(parts[i], "text", path, json::value_t::string);
             text += value.get_ref<const std::string&>();
-            content.push_back({{"type", "text"}, {"text", value}});
+            content.push_back({{"type", "text"}, {"text", value}, {"_source_path", path + "text"}});
         } else if (type == "input_image") {
             const auto& url = member(parts[i], "image_url", path, json::value_t::string);
             content.push_back({{"type", "image_url"}, {"_source_path", path + "image_url"},
@@ -177,13 +177,12 @@ inline json to_chat_request(const json& req) {
                     throw request_error(p + "role", "expected outstanding function results first");
                 if (!item.contains("content")) throw request_error(p + "content", "missing message content");
                 const auto& c = item["content"];
-                const json content = c.is_string() ? json(c.get<std::string>()) :
-                    role == "user" ? text_or_image_parts(c, p + "content") :
-                    json(text_parts(c, p + "content", role == "assistant" ? "output_text" : "input_text", role == "assistant"));
-                if (waiting_for_results) assistant()["content"].get_ref<std::string&>() += content.get<std::string>();
+                const auto text = c.is_string() ? c.get<std::string>() :
+                    text_parts(c, p + "content", role == "assistant" ? "output_text" : "input_text", role == "assistant");
+                if (waiting_for_results) assistant()["content"].get_ref<std::string&>() += text;
                 else if (role == "assistant" && !messages.empty() && messages.back().contains("reasoning_content") &&
-                    messages.back()["content"] == "") messages.back()["content"] = content;
-                else messages.push_back({{"role",role},{"content",content}});
+                    messages.back()["content"] == "") messages.back()["content"] = text;
+                else messages.push_back({{"role",role},{"content",text}});
             } else if (type == "reasoning") {
                 if (receiving_results) throw request_error(p + "type", "expected outstanding function results first");
                 if (provided(item, "encrypted_content"))

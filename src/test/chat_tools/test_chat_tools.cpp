@@ -12,6 +12,7 @@
 #include "minja/minja.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -2229,6 +2230,12 @@ void test_gemma4_tool_responses() {
     json image_turn = turn("{}", "Image returned");
     image_turn[2]["images"] = json::array({"image-base64"});
     CHECK(gemma4_tool_responses(image_turn) == image_turn);
+    json prior = turn("{}", R"({"count":7})");
+    json history = prior;
+    for (const auto& row : image_turn) history.push_back(row);
+    auto folded = gemma4_tool_responses(history);
+    CHECK(folded[1] == gemma4_tool_responses(prior)[1]);
+    CHECK(folded.back() == image_turn.back());
     // arguments that are a JSON string, even one holding an object, are not an object
     bool threw = false;
     try {
@@ -2241,6 +2248,48 @@ void test_gemma4_tool_responses() {
 
 
 // A tool turn whose text the template closes with no new model turn stays open for the model
+void test_gemma4_image_turn_boundaries() {
+    const json user = {{"role", "user"}, {"content", "Read the camera"}};
+    const json call = json::parse(R"({"role":"assistant","content":"checking","tool_calls":[{"id":"A","function":{"name":"camera","arguments":{}}}]})");
+    const json image = json::parse(R"({"role":"tool","tool_call_id":"A","content":[{"type":"image"}]})");
+    const json reply = {{"role", "assistant"}, {"content", "BLUE"}};
+    auto prepared = [](json ms) { gemma4_image_turn_boundaries(ms); return ms; };
+    const json history = json::array({user,call,image});
+    auto tail = prepared(history);
+    CHECK(tail.size() == 4 && tail[2] == image && tail[3]["role"] == "assistant");
+    json replay = history; replay.push_back(reply); replay.push_back(user);
+    auto past = prepared(replay);
+    CHECK(past.size() == 6 && past[2] == image && past[3]["role"] == "model" && past[4] == reply);
+    json chain = history; chain.push_back(call); chain.push_back(image);
+    auto twice = prepared(chain);
+    CHECK(twice.size() == 7 && twice[3]["role"] == "model" && twice[4] == call && twice[6]["role"] == "assistant");
+    const json plain = json::array({user,call,{{"role","tool"},{"content","{\"count\":7}"}}});
+    CHECK(prepared(plain) == plain);
+    // Run this contract against the actual installed package, without copying its template into the tree.
+    if (const char* path = std::getenv("FLM_TEST_GEMMA4_E2B_TEMPLATE")) {
+        std::ifstream f(path, std::ios::binary);
+        CHECK(f.good());
+        minja::chat_template tmpl({std::istreambuf_iterator<char>(f),{}},"<bos>","<eos>");
+        minja::chat_template_options opt;
+        opt.polyfill_tools = opt.polyfill_tool_calls = opt.polyfill_tool_responses = opt.polyfill_object_arguments = false;
+        auto render = [&](const json& ms) { minja::chat_template_inputs in; in.messages=prepared(ms); return tmpl.apply(in,opt); };
+        auto old_turn = gemma4_tool_responses(plain);
+        old_turn.push_back(reply);
+        old_turn.push_back(user);
+        const auto old_prompt = render(old_turn);
+        CHECK(old_prompt.find("response:camera{count:7}") != std::string::npos);
+        old_turn.push_back(call);
+        old_turn.push_back(image);
+        CHECK(render(old_turn).starts_with(old_prompt));
+        const auto prefix = render(history);
+        CHECK(prefix.ends_with("<|image|>checking<turn|>\n<|turn>model\n"));
+        CHECK(render(replay).starts_with(prefix + "BLUE"));
+        CHECK(render(chain).starts_with(prefix + "<|tool_call>"));
+        chain.push_back(reply);
+        CHECK(render(chain).find("<|turn>model\nBLUE") != std::string::npos);
+    }
+}
+
 void test_gemma4_continue_tool_turn() {
     std::printf("gemma4 prompt keeps a tool turn open after the assistant's text\n");
     const std::string head = "<|turn>user\nList the files.<turn|>\n<|turn>model\n<|tool_call>call:ls{p:<|\"|>.<|\"|>}<tool_call|>"
@@ -2297,6 +2346,7 @@ int main() {
     test_inkling();
     test_penalty_free_spans();
     test_gemma4_template_messages();
+    test_gemma4_image_turn_boundaries();
     test_gemma4_continue_tool_turn();
     test_gemma4_tool_responses();
     if (failures) {

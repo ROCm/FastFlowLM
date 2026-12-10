@@ -8,6 +8,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "chat/tool_images.hpp"
 #include <algorithm>
 #include <cctype>
 #include <optional>
@@ -38,6 +39,7 @@ inline constexpr const char* kBackgroundInstructions =
 // Data types
 
 struct RequestSignals {
+    flm::chat::ToolImageLayout tool_images = flm::chat::ToolImageLayout::none;
     bool has_image = false;
     bool has_raw_image = false;
     bool has_audio = false;
@@ -68,6 +70,7 @@ struct DecisionAnswer {
 };
 
 struct Candidate {
+    flm::chat::ToolImageLayout tool_images = flm::chat::ToolImageLayout::none;
     std::string tag;                 ///< canonical "family:size"
     std::string backend;             ///< resolved effective backend id
     std::string provider;            ///< resolved effective provider id

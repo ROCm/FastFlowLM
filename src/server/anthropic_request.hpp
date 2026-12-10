@@ -59,7 +59,7 @@ inline std::string text_blocks(const json& content, const std::string& p) {
     return result;
 }
 
-inline json image_block(const json& b, const std::string& p, std::string& first_image) {
+inline json image_block(const json& b, const std::string& p, std::string& first_image, bool tool = false) {
     if (first_image.empty()) first_image = p;
     keys(b,p,{"type","source","cache_control"});
     const auto& src = member(b,"source",p,json::value_t::object);
@@ -67,7 +67,7 @@ inline json image_block(const json& b, const std::string& p, std::string& first_
     if (text(src,"type",sp) != "base64") throw request_error(sp+".type","send an inline base64 image");
     keys(src,sp,{"type","media_type","data"});
     const auto mime = text(src,"media_type",sp);
-    if (mime!="image/png" && mime!="image/jpeg" && mime!="image/webp" && mime!="image/gif")
+    if (mime!="image/png" && mime!="image/jpeg" && mime!="image/webp" && (tool || mime!="image/gif"))
         throw request_error(sp+".media_type","unsupported image media type");
     return {{"type","image_url"},{"_source_path",sp+".data"},
             {"image_url",{{"url","data:"+mime+";base64,"+text(src,"data",sp)}}}};
@@ -79,6 +79,7 @@ inline json tool_result_content(const json& content, const std::string& p, std::
     json parts = json::array();
     std::string joined_text;
     bool has_image = false;
+    bool last_text = false;
     for (size_t i = 0; i < content.size(); ++i) {
         const auto at = at_index(p,i);
         const auto& b = content[i];
@@ -88,9 +89,11 @@ inline json tool_result_content(const json& content, const std::string& p, std::
             if (i) joined_text += "\n";
             const auto value = text(b,"text",at);
             joined_text += value;
-            parts.push_back({{"type","text"},{"text",value}});
+            parts.push_back({{"type","text"},{"text",(last_text && (!has_image || !value.empty()) ? "\n" : "") + value},{"_source_path",at+".text"}});
+            last_text = true;
         } else if (type == "image") {
-            parts.push_back(image_block(b,at,first_image));
+            parts.push_back(image_block(b,at,first_image,true));
+            last_text = false;
             has_image = true;
         } else throw request_error(at+".type","only text or image supported here");
     }

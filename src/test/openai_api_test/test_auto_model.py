@@ -643,6 +643,43 @@ def pinned_named_promotion_vs_routed_deferred(api: Api) -> None:
            f"eligible named pinned chat did not restore parent promotion to {gpu_tag}: got {health_model(api)}")
 
 
+@case
+def tool_image_history_routing(api: Api) -> None:
+    """Set FLM_TEST_TOOL_IMAGE_POOL=both|e2b to match the server's installed auto allowlist."""
+    pool = os.getenv("FLM_TEST_TOOL_IMAGE_POOL")
+    if pool not in ("both", "e2b"):
+        raise Skip("requires an explicit tool-image routing pool")
+    from test_images import RED_PNG, data_url, image_part
+    qwen, gemma = "qwen3vl-it:4b", "gemma4-it:e2b"
+    payload = api.body([{"role":"user", "content":"Name just the dominant color."},
+                        {"role":"assistant", "content":None, "tool_calls":[{"id":"A", "type":"function",
+                         "function":{"name":"camera", "arguments":"{}"}}]},
+                        {"role":"tool", "tool_call_id":"A", "content":[image_part(data_url(RED_PNG)),
+                         {"type":"text", "text":"Camera image."}]}], max_tokens=24, model="auto")
+    def state():
+        status, _, installed = call(api, "GET", "/v1/models?installed=true")
+        expect(status == 200, str(installed))
+        return ps_models(api), health_model(api), sorted(m["id"] for m in installed["data"])
+    before = state()
+    for path in (ROUTE, CHAT):
+        for tag, param in [(gemma,"messages[2].content[1].text"),
+                           ("qwen3vl-flash:4b","messages[2].content[0].image_url")]:
+            status, _, body = call(api, "POST", path, dict(payload, model=tag, stream=True))
+            expect(status == 400 and body["error"]["param"] == param, f"{path} {tag}: {status} {body}")
+    expect(state() == before, "named refusal downloaded or changed a resident model")
+    for choice in ({}, {"tool_choice":"none"}):
+        for path in (ROUTE, CHAT):
+            status, _, body = call(api, "POST", path, dict(payload, **choice), timeout=120)
+            if pool == "both":
+                expect(status == 200 and body.get("model") == qwen, f"{path}: {status} {body}")
+                if path == CHAT:
+                    expect("red" in body["choices"][0]["message"]["content"].lower(), str(body))
+            else:
+                expect(status == 404 and "ordered tool images" in body["error"]["message"], f"{path}: {status} {body}")
+    if pool == "e2b":
+        expect(state() == before, "auto refusal changed resident or installed models")
+
+
 CASES = flm_api.collect(globals())
 
 if __name__ == "__main__":

@@ -29,7 +29,6 @@ private:
 
     bool enable_think = false;
     bool enable_tool = false;
-    bool tool_images_verified = false;
     static constexpr int think_start_id = 248068;
     static constexpr int think_end_id = 248069;
 
@@ -74,7 +73,6 @@ public:
     bool supports_continue_final_message() const override {
         return true;
     }
-    bool supports_tool_images() const override { return tool_images_verified; }
     bool tools_enabled() const override {
         return this->enable_tool;
     }

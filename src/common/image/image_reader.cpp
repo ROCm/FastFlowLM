@@ -23,19 +23,9 @@
 #include <jpeglib.h>
 #include "lodepng/lodepng.h"
 #include <webp/decode.h>
-// stb_image 2.34, GIF decoder only; vendored at nothings/stb@6b5799bae8a1fe3792691ef4b72ae26434c3e799.
-#define STB_IMAGE_IMPLEMENTATION
-#define STBI_ONLY_GIF
-#define STBI_NO_STDIO
-#include "stb/stb_image.h"
-#include <climits>
 
 namespace {
-enum class ImageCodec { None, Jpeg, Png, Webp, Gif };
-
-static uint16_t read_le16(const uint8_t* ptr) {
-    return static_cast<uint16_t>(ptr[0] | (static_cast<uint16_t>(ptr[1]) << 8));
-}
+enum class ImageCodec { None, Jpeg, Png, Webp };
 
 static uint32_t read_be32(const uint8_t* ptr) {
     return (static_cast<uint32_t>(ptr[0]) << 24) |
@@ -171,7 +161,6 @@ static bool has_basic_image_integrity(const uint8_t* data, size_t size, ImageCod
     if (codec == ImageCodec::Webp) {
         return WebPGetInfo(data, size, nullptr, nullptr) != 0;   // libwebp validates the RIFF container
     }
-    if (codec == ImageCodec::Gif) return size >= 10;
     return false;
 }
 
@@ -187,9 +176,6 @@ static ImageCodec detect_codec(const uint8_t* data, size_t size) {
     }
     if (size >= 12 && std::memcmp(data, "RIFF", 4) == 0 && std::memcmp(data + 8, "WEBP", 4) == 0) {
         return ImageCodec::Webp;
-    }
-    if (std::memcmp(data, "GIF87a", 6) == 0 || std::memcmp(data, "GIF89a", 6) == 0) {
-        return ImageCodec::Gif;
     }
     return ImageCodec::None;
 }
@@ -639,20 +625,6 @@ bool ImageReader::decode_webp(const uint8_t* data, size_t size, image_data_t& ou
     return true;
 }
 
-bool ImageReader::decode_gif(const uint8_t* data, size_t size, image_data_t& out_image) {
-    if (size < 10 || size > INT_MAX) return false;
-    const size_t width = read_le16(data + 6), height = read_le16(data + 8);
-    if (!width || !height || width * height > kMaxImagePixels) return false;
-    int decoded_width = 0, decoded_height = 0, components = 0;
-    stbi_uc* pixels = stbi_load_from_memory(data, static_cast<int>(size),
-                                           &decoded_width, &decoded_height, &components, 3);
-    if (!pixels) return false;
-    const bool valid = decoded_width == static_cast<int>(width) && decoded_height == static_cast<int>(height);
-    const bool copied = valid && from_rgb8(pixels, decoded_height, decoded_width, out_image);
-    stbi_image_free(pixels);
-    return copied;
-}
-
 bool ImageReader::validate_image_bytes(const std::string& encoded, std::string& why) {
     const auto* data = reinterpret_cast<const uint8_t*>(encoded.data());
     const size_t size = encoded.size();
@@ -664,15 +636,15 @@ bool ImageReader::validate_image_bytes(const std::string& encoded, std::string& 
     const ImageCodec codec = detect_codec(data, size);
     if (codec == ImageCodec::None) {
         const char* name = nullptr;
-        if (size >= 2 && data[0] == 'B' && data[1] == 'M') name = "BMP";
+        if (size >= 4 && std::memcmp(data, "GIF8", 4) == 0) name = "GIF";
+        else if (size >= 2 && data[0] == 'B' && data[1] == 'M') name = "BMP";
         else if (size >= 4 && (std::memcmp(data, "II*\0", 4) == 0 || std::memcmp(data, "MM\0*", 4) == 0)) name = "TIFF";
         else if (size >= 12 && std::memcmp(data + 4, "ftyp", 4) == 0) name = "HEIF/AVIF";
-        why = name ? std::string("unsupported image format ") + name + " (supported: PNG, JPEG, WebP, GIF)"
-                   : std::string("the data is not a PNG, JPEG, WebP or GIF image");
+        why = name ? std::string("unsupported image format ") + name + " (supported: PNG, JPEG, WebP)"
+                   : std::string("the data is not a PNG, JPEG or WebP image");
         return false;
     }
-    const char* codec_name = codec == ImageCodec::Png ? "PNG" : codec == ImageCodec::Jpeg ? "JPEG" :
-                             codec == ImageCodec::Webp ? "WebP" : "GIF";
+    const char* codec_name = codec == ImageCodec::Png ? "PNG" : codec == ImageCodec::Jpeg ? "JPEG" : "WebP";
 
     if (!has_basic_image_integrity(data, size, codec)) {
         why = std::string("the ") + codec_name + " image is truncated or corrupt";
@@ -691,11 +663,9 @@ bool ImageReader::validate_image_bytes(const std::string& encoded, std::string& 
             width = static_cast<size_t>(decoder.width());
             height = static_cast<size_t>(decoder.height());
         }
-    } else if (codec == ImageCodec::Webp) {
+    } else {
         int w = 0, h = 0;
         if (WebPGetInfo(data, size, &w, &h) && w > 0 && h > 0) { width = w; height = h; }
-    } else {
-        if (size >= 10) { width = read_le16(data + 6); height = read_le16(data + 8); }
     }
     if (width == 0 || height == 0) {
         why = std::string("the ") + codec_name + " image header is corrupt";
@@ -721,7 +691,7 @@ bool ImageReader::validate_image_bytes(const std::string& encoded, std::string& 
 bool ImageReader::decode_bytes(const uint8_t* data, size_t size, image_data_t& out_image) {
     const ImageCodec codec = detect_codec(data, size);
     if (codec == ImageCodec::None) {
-        std::cerr << "Error: Unsupported image format (only JPEG/JPG, PNG, WebP and GIF supported)" << std::endl;
+        std::cerr << "Error: Unsupported image format (only JPEG/JPG, PNG and WebP supported)" << std::endl;
         return false;
     }
 
@@ -731,7 +701,6 @@ bool ImageReader::decode_bytes(const uint8_t* data, size_t size, image_data_t& o
     }
 
     if (codec == ImageCodec::Webp) return decode_webp(data, size, out_image);
-    if (codec == ImageCodec::Gif) return decode_gif(data, size, out_image);
     return codec == ImageCodec::Jpeg ? decode_jpeg(data, size, out_image)
                                      : decode_png(data, size, out_image);
 }

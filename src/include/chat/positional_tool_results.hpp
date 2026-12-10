@@ -3,6 +3,7 @@
 #pragma once
 
 #include <nlohmann/json.hpp>
+#include "chat/tool_images.hpp"
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -18,7 +19,8 @@ struct tool_history_error {
 
 /// \brief Order each multi-call assistant turn's contiguous results. Discard the request copy on error.
 inline std::optional<tool_history_error> order_parallel_tool_results(
-    nlohmann::ordered_json& messages, const std::vector<std::size_t>& original_indices = {}) {
+    nlohmann::ordered_json& messages, const std::vector<std::size_t>& original_indices = {},
+    bool image_batches_only = false) {
     using json = nlohmann::ordered_json;
     auto has_role = [](const json& msg, const char* role) {
         const auto it = msg.find("role");
@@ -30,9 +32,20 @@ inline std::optional<tool_history_error> order_parallel_tool_results(
     };
     for (std::size_t i = 0; i < messages.size(); ++i) {
         const auto& assistant = messages[i];
-        if (!has_role(assistant, "assistant")) continue;
+        if (!has_role(assistant, "assistant")) {
+            if (image_batches_only && tool_image_result(assistant))
+                return tool_history_error{"messages[" + std::to_string(i) + "].tool_call_id",
+                    "Tool image requires a matching call in the preceding assistant turn"};
+            continue;
+        }
         const auto calls = assistant.find("tool_calls");
-        if (calls == assistant.end() || !calls->is_array() || calls->size() < 2) continue;
+        if (calls == assistant.end() || !calls->is_array() || calls->empty()) continue;
+        if (image_batches_only) {
+            bool has_image = false;
+            for (size_t j = i + 1; j < messages.size() && has_role(messages[j], "tool"); ++j)
+                has_image |= tool_image_result(messages[j]);
+            if (!has_image) continue;
+        } else if (calls->size() < 2) continue;
 
         auto path = [&](std::size_t m) {
             return "messages[" + std::to_string(original_indices.empty() ? m : original_indices[m]) + "]";
@@ -44,7 +57,7 @@ inline std::optional<tool_history_error> order_parallel_tool_results(
         for (std::size_t j = 0; j < calls->size(); ++j) {
             const auto* id = id_field((*calls)[j], "id");
             if (!id || id->empty())
-                return tool_history_error{call_path(j), "Parallel tool calls require a non-empty string ID"};
+                return tool_history_error{call_path(j), "Tool calls require a non-empty string ID"};
             if (!positions.emplace(*id, j).second)
                 return tool_history_error{call_path(j), "Duplicate tool call ID in this assistant turn"};
         }

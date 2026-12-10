@@ -12,7 +12,7 @@ not store a response for later retrieval, even when the request says `store: tru
 
 | Field | What FLM does |
 |---|---|
-| `model`, `input` | Supply a local chat model and either a string or a nonempty array of ordered messages, reasoning items, function calls and results. Qwen3.5 vision models accept inline `input_image` parts in user messages and `function_call_output.output` arrays on OGA/HIP or NPU. Audio, file and item-ID references are not supported. |
+| `model`, `input` | Supply a local chat model and either a string or a nonempty array of ordered text messages, reasoning items, function calls and results. Function outputs can contain inline images on supported models. No images in ordinary input messages, audio, files or item-ID references. |
 | `instructions` | Prepend a system message for this request. Resend it on the next turn if it should still apply. |
 | `tools` | Accept only flat `{"type":"function","name":...}` declarations. Any other type, even in a mixed list, rejects the whole request with HTTP 400 and `error.param` such as `tools[1].type`. A client function may have any supported function name, including `web_search`. |
 | `tool_choice`, `parallel_tool_calls` | Use the same constraints as [Chat Completions](../structured_output/). A named choice has the form `{"type":"function","name":"read"}`. |
@@ -63,17 +63,11 @@ answer = client.responses.create(model="qwen3:4b", input=history)
 print(answer.output_text)
 ```
 
-On Qwen3.5 vision models, a function may return an inline image. Keep the matching `call_id` in the history and put the image in the output array:
-
-```json
-{"model":"qwen3.5-oga-hipep:9b","input":[{"role":"user","content":"What color is the image?"},{"type":"function_call","call_id":"call_image_1","name":"read_image","arguments":"{}"},{"type":"function_call_output","call_id":"call_image_1","output":[{"type":"input_image","image_url":"data:image/png;base64,..."}]}]}
-```
-
-The same model accepts `input_image` in a user message's content array. Images must be inline PNG, JPEG, WebP or GIF data URLs or bare base64; animated GIFs use only the first frame. Remote URLs are rejected. Invalid output images return HTTP 400 with `error.param` pointing to the original `input[n].output[m].image_url` field. Tool images on model implementations without verified tool image support are rejected. FLM does not yet preserve arbitrary interleaved image/text order within one message; Qwen3.5 renders the images before text.
-
 Set a Responses client's base URL to the server's `/v1`. For Pi, select the
 `openai-responses` provider API. For Codex, use a Responses provider and turn
 off web search and multi-agent namespaces if the client version offers them
 (`web_search="disabled"` and `features.multi_agent=false`). The request itself
 must declare only functions; asking the model not to search does not remove a
 tool declaration. FLM does not run hosted tools, remote MCP services, or background jobs.
+
+A `function_call_output` can carry an `output` array with `input_text` and inline `input_image` (`image_url`) parts. Keep the original `call_id`. The [tool-image packages, formats and ordering rules](../openapi/#returning-an-image-from-a-tool) apply to tool results, not arbitrary user input.

@@ -523,25 +523,29 @@ gc.collect()
 
 Inline images and audio on `/v1/chat/completions` (`image_url`, `input_audio`, and legacy `images` / `audios` fields) are validated **before the model is loaded or streaming begins**. Any malformed media rejects the whole request with HTTP 400 (`"type": "invalid_request_error"`) and names the failing field in `error.param` (for example, `messages[0].content[1].image_url.url`, `messages[0].content[1].input_audio.data`, or `messages[0].images[0]`), using the original request message indices:
 
-- **Images (`image_url` / `images`):** Typed `content[].image_url` parts are accepted in `user` messages and, on verified vision models, `tool` messages after a matching assistant tool call. The catalog marks verified model packages with `tool_images`; OGA/HIP Gemma4 12B also uses backend-specific verification. This candidate has passed red/blue tool-image probes on Qwen3.5, Qwen3-VL 4B (regular and Flash), MiniCPM-V 4.7 1B, and Gemma4 E2B NPU, and on installed OGA/HIP Qwen3.5-derived and Gemma4 packages. Gemma3 and Qwen2.5-VL tool images are gated off because their tested processors required converting the tool result to a model-facing user turn. Their user-message image support is unchanged. Images in `system` or `assistant` messages return HTTP 400. The legacy top-level `images` array remains user-only. Send inline base64 — either a `data:image/...;base64,...` data URL or bare base64 — containing a decodable PNG, JPEG, WebP or GIF image within the pixel limit. Animated GIFs use only their first frame. Remote `http://`/`https://` URLs, non-image or non-base64 data URLs, empty or invalid base64, unsupported formats (such as BMP or TIFF), truncated or corrupt bytes, and malformed `image_url` objects return HTTP 400. Tool images on unverified model implementations return HTTP 400 rather than being silently dropped.
+- **Images (`image_url` / `images`):** Typed images are allowed in `user` messages and in matched tool results as described below. The legacy `images` field remains user-only. Send inline base64 — either a `data:image/...;base64,...` data URL or bare base64 — containing a decodable PNG, JPEG, or WebP image within the pixel limit. Remote `http://`/`https://` URLs, non-image or non-base64 data URLs, empty or invalid base64, unsupported formats (such as GIF, BMP, or TIFF), truncated or corrupt bytes, and malformed `image_url` objects return HTTP 400.
 - **Audio (`input_audio` / `audios`):** Send raw base64 audio bytes in `input_audio.data` — **not** a `data:` URL. Malformed `input_audio` objects, missing/non-string/empty `input_audio.data`, `data:` URLs, invalid base64, unrecognized audio containers, and clips containing no audio samples return HTTP 400.
 - **Legacy `images` / `audios` arrays:** Non-array values or non-string entries return HTTP 400. An explicit `null` or empty array (`[]`) is treated as unset.
 
-For a tool that returns a picture, include the assistant's `tool_calls` and send the matching `tool_call_id` with a typed image part. This Chat Completions tool image shape is an FLM compatibility extension, also used by llama.cpp; it is not part of OpenAI's text-only Chat Completions tool-message definition. Some verified model frontends render a message's images before its text, so clients that depend on arbitrary image/text interleaving should use separate turns until ordered content is supported.
+---
 
-Gemma3 and Qwen2.5-VL retain the API `tool` role and call ID, but their package templates render an image-bearing tool result to the model as a user turn prefixed with `Tool result:`. This makes the image available to visual inference; it does not give the model a native tool-role representation.
+### Returning an image from a tool
+
+Use a typed `image_url` part instead of `tool.images`. Include the original assistant call and its ID:
 
 ```json
-{"model":"qwen3.5-oga-hipep:9b","messages":[{"role":"user","content":"What color is the image?"},{"role":"assistant","content":null,"tool_calls":[{"id":"call_image_1","type":"function","function":{"name":"read_image","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_image_1","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}]}],"tools":[{"type":"function","function":{"name":"read_image","parameters":{"type":"object"}}}],"tool_choice":"none"}
+{"role":"tool","tool_call_id":"call_camera","content":[{"type":"text","text":"Left camera:"},{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}]}
 ```
 
----
+This Chat shape is an FLM extension. `qwen3vl-it:4b` (regular NPU) preserves the order of text and images. `gemma4-it:e2b` (NPU) accepts images alone or text followed by images; nonempty text after an image returns HTTP 400. Both accept inline PNG, JPEG and WebP. Other packages/backends reject tool images rather than dropping the image or changing its role. For a parallel call, return one result per ID; the results may arrive in any order.
+
+Chat `auto` and `/v1/route` filter on tool images anywhere in the submitted history and on their layout even without a new `tools` list. If no installed package fits, `auto` returns 404. To keep a tool workflow on the same model, name that model from its first turn.
 
 ## ⚡ Example: Flash Models (Single-Turn, Pinned System Prompt)
 
 **Flash** models — `gemma4e-flash:e2b`, `gemma4e-flash:e4b`, `nemotron3.5-bolt-dflash-flash:e4b`, `qwen3vl-flash:4b`, `hy-mt2-flash:1.8b`, and `hy-mt3-flash:1.8b` (from FLM v1.0.14) — trade context length for a much faster time-to-first-token. They are built for high-throughput, short, independent requests: classification, captioning, extraction, routing, translation.
 
-They are **single-turn** in their KV-cache lifecycle: every request starts from a clean KV state. The system prompt is the one exception — it is prefilled once and cached. `qwen3vl-flash:4b` can also accept explicit assistant and tool history in a request; it prefills that history again, within its fixed 1k-token context. Other Flash models still reject assistant history.
+They are **single-turn**: every request starts from a clean KV state, so earlier turns are not carried over. The system prompt is the one exception — it is prefilled once and cached, so keep it fixed and vary only the user message (and, for vision models, the image).
 
 Below, the same system prompt is pinned across requests that each caption a **different** image. The system-prompt KV is prefilled once on the first request; every request after that reuses it, so only the new image and text need to be prefilled — expect noticeably lower latency from the second request onward.
 
@@ -598,10 +602,10 @@ import gc
 gc.collect()
 ```
 
-> ⚠️ For Flash models other than `qwen3vl-flash:4b`, do **not** append the reply to `messages` and send it back: they reject assistant history. Qwen3-VL Flash accepts it by rebuilding the whole prompt, but the history consumes its fixed 1k-token budget and is not cached across requests.
+> ⚠️ Do **not** append the reply to `messages` and send it back, as in the [multi-turn example](#-example-multi-turn-chat-conversation-history) — the history is discarded, and it only wastes your 1k budget.  
 > 🧠 Changing the system prompt discards the pinned prefix and re-prefills it. Alternating between two different system prompts defeats the optimization entirely.  
 > 📏 Context is **fixed at 1k tokens** for every flash model; context-length overrides are ignored.  
-> 🔧 `qwen3vl-flash:4b` supports tool calls and typed tool-result images; the model can call a tool and then use its image result. Other Flash models still have their own tool limits.
+> 🔧 **Tool calling is not supported** — any `tools` you pass are dropped.  
 > 🌐 `hy-mt2-flash` and `hy-mt3-flash` are text-only and have no default system prompt — pin your own translation instruction as the system prompt, or put it in the user message.  
 > 🖼️ `gemma4e-flash` and `nemotron3.5-bolt-dflash-flash` default to the smallest visual token budget (70) and keeps only the **first 30 seconds** of an audio clip. `qwen3vl-flash` always downscales images to a **256 px longer side**.  
 

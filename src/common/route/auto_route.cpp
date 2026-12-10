@@ -168,6 +168,7 @@ RequestSignals extract_request_signals(const ojson& request, bool tools_effectiv
     size_t audio_count = 0;
 
     if (const auto msgs = request.find("messages"); msgs != request.end() && msgs->is_array()) {
+        sig.tool_images = flm::chat::tool_image_request(*msgs).layout();
         message_count = msgs->size();
         for (const auto& msg : *msgs) {
             if (!msg.is_object()) continue;
@@ -459,6 +460,8 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
         considered_tags.push_back(c.tag);
 
         std::vector<std::string> deficits;
+        if (signals.tool_images > c.tool_images)
+            deficits.push_back(signals.tool_images == flm::chat::ToolImageLayout::ordered ? "ordered_tool_images" : "tool_images");
         if (signals.has_image && !c.vision) {
             deficits.push_back("vision");
             missing_vision = true;
@@ -508,6 +511,8 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
     std::ostringstream os;
     os << "No installed eligible chat model can serve this 'auto' request";
     std::vector<std::string> reqs;
+    if (signals.tool_images != flm::chat::ToolImageLayout::none)
+        reqs.push_back(signals.tool_images == flm::chat::ToolImageLayout::ordered ? "ordered tool images" : "tool images");
     if (signals.has_image && missing_vision) reqs.push_back("vision/image");
     if (signals.has_raw_image && missing_raw_image) reqs.push_back("raw_rgb8_image");
     if (signals.has_audio && missing_audio) reqs.push_back("audio");

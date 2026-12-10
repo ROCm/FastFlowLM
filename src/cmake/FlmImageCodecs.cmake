@@ -1,4 +1,4 @@
-# JPEG/PNG/WebP/GIF codecs for ImageReader (src/common/image/image_reader.cpp).
+# JPEG/PNG/WebP codecs for ImageReader (src/common/image/image_reader.cpp).
 #
 #   - libjpeg-turbo (IJG + BSD-3-Clause + zlib licenses), built as a static
 #     library. Upstream refuses add_subdirectory(), so it goes through
@@ -9,9 +9,6 @@
 #   - libwebp (BSD-3-Clause), decoder only (libwebpdecoder), built as a static
 #     library through ExternalProject: the version Pillow 12 ships, so WebP
 #     pixels match the reference's.
-#   - stb_image (MIT or public domain), vendored in include/stb at commit
-#     6b5799bae8a1fe3792691ef4b72ae26434c3e799; only its first-frame GIF
-#     decoder is compiled. No additional library is linked.
 #
 # Defines the INTERFACE target flm_image_codecs. Link it from anything that
 # compiles image_reader.cpp.

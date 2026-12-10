@@ -33,6 +33,12 @@ int test_anthropic() {
           tool_image["content"][1]["image_url"]["url"]=="data:image/png;base64,AQ==" &&
           tool_image["content"][1]["_source_path"]=="messages[2].content[1].content[1].source.data" &&
           image_converted.first_image=="messages[0].content[0]", "tool_result image and source path");
+    auto separated = image_result;
+    auto& blocks = separated["messages"][2]["content"][1]["content"];
+    blocks.insert(blocks.begin()+1,json{{"type","text"},{"text",""}});
+    blocks.insert(blocks.begin()+2,json{{"type","text"},{"text","caption"}});
+    const auto separated_parts = convert(separated).chat["messages"][3]["content"];
+    check(separated_parts[1]["text"]=="\n" && separated_parts[2]["text"]=="\ncaption", "image keeps adjacent text block newlines");
     image_result["messages"][0]["content"]="What color is the returned image?";
     check(convert(image_result).first_image=="messages[2].content[1].content[1]", "tool-only image capability path");
     check(r.chat["tool_choice"]=="required" && r.chat["parallel_tool_calls"]==false,"tool choice");
@@ -45,8 +51,7 @@ int test_anthropic() {
     bad=image_result; bad["messages"][2]["content"][1]["content"][1]["source"]["media_type"]="text/plain";
     rejected(bad,"messages[2].content[1].content[1].source.media_type");
     bad=image_result; bad["messages"][2]["content"][1]["content"][1]["source"]["media_type"]="image/gif";
-    check(convert(bad).chat["messages"][3]["content"][1]["image_url"]["url"] ==
-          "data:image/gif;base64,AQ==", "tool_result GIF media type");
+    rejected(bad,"messages[2].content[1].content[1].source.media_type");
     bad=image_result; bad["messages"][2]["content"][1]["content"][1]["type"]="document";
     rejected(bad,"messages[2].content[1].content[1].type");
     bad=input; bad["messages"][1]["content"][0]["signature"]="foreign"; rejected(bad,"messages[1].content[0]");

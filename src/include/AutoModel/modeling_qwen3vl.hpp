@@ -7,6 +7,7 @@
 
 #pragma once
 #include "AutoModel/automodel.hpp"
+#include "chat/tool_images.hpp"
 #include "metrices.hpp"
 #include "models/qwen3vl/flm/aie2p/qwen3vl_npu.hpp"
 
@@ -24,7 +25,6 @@
 /************              Qwen3VL_4b            **************/
 class Qwen3VL : public AutoModel {
 private:
-    bool tool_images_verified = false;
 
     void setup_tokenizer(std::string model_path);
 
@@ -57,13 +57,13 @@ protected:
     /// \param continue_final_message render `messages` so that the prompt ends
     ///        inside their final assistant message (the CLI prompt never does)
     /// \return false if there was nothing to prefill
-    /// \note  Images that fail to decode or preprocess are dropped without
+    /// \note  Invalid tool images fail the request. Invalid user images are dropped without
     ///        leaving a placeholder behind, so `image_payload` always stays
     ///        aligned with the image soft tokens in `tokens`.
     bool _build_vl_tokens(lm_uniform_input_t& input,
                           qwen3vl_image_payload_t& image_payload,
                           std::vector<int>& tokens,
-                          bool continue_final_message = false);
+                          bool continue_final_message = false, flm::chat::ToolImageCacheKeys* tool_keys = nullptr);
 
     /// \note The Qwen3-VL checkpoint is served by two engines that share this
     ///       whole wrapper -- the tokenizer, chat template, sampler and image
@@ -88,7 +88,6 @@ public:
     std::string generate_with_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& input, int length_limit, std::ostream& os = std::cout) override;
     std::string apply_chat_template(nlohmann::ordered_json& messages, nlohmann::ordered_json tools = nlohmann::ordered_json::object(), bool continue_final_message = false) override;
     bool supports_continue_final_message() const override { return true; }
-    bool supports_tool_images() const override { return tool_images_verified; }
     bool check_using_checkpint() {
 		return false;
 	}
@@ -193,8 +192,6 @@ protected:
 public:
     Qwen3VL_Flash(flm_rt::device* npu_device_inst) : Qwen3VL(npu_device_inst) { single_turn = true; }
 
-    bool supports_replayed_history() const override { return true; }
-
     bool insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::function<bool()> is_cancelled = [] { return false; }) override;
     std::string generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled = [] { return false; }) override;
     std::string generate_with_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& input, int length_limit, std::ostream& os = std::cout) override;
@@ -204,9 +201,11 @@ public:
     ///        kept past this would restore zeroed rows on the next request.
     void clear_context() override;
 
-    /// \brief Reuse Qwen3VL's chat template for tools as well as images.
+    /// \brief Apply the chat template without tools — qwen3vl_flash does not
+    ///        support tool calling, so the tools argument is always dropped.
     std::string apply_chat_template(nlohmann::ordered_json& messages, nlohmann::ordered_json tools = nlohmann::ordered_json::object(), bool continue_final_message = false) override {
-        return Qwen3VL::apply_chat_template(messages, tools, continue_final_message);
+        nlohmann::ordered_json no_tools = nlohmann::ordered_json::object();
+        return Qwen3VL::apply_chat_template(messages, no_tools, continue_final_message);
     }
 
     /// \brief Single-turn: insert() rebuilds the prompt and never continues a message

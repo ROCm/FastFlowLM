@@ -8,6 +8,7 @@
 
 #include "AutoModel/modeling_gemma4e.hpp"
 #include "chat/chat_gemma4_tools.hpp"
+#include "chat/tool_images.hpp"
 #include "metrices.hpp"
 #include "models/gemma4e/flm/aie2p/gemma4e_npu.hpp"
 #include "models/gemma4e_flash/flm/aie2p/gemma4e_flash.hpp"
@@ -277,8 +278,10 @@ void Gemma4e::load_model(std::string model_path, json model_info, int default_co
     this->sampler.reset();
 
     this->enable_tool = (model_info["size"] > 800000000)? true : false;
+    this->native_tool_images = model_info.value("tool_image_layout", std::string()) == "text_first" &&
+                               this->backend_id() == flm::backend::kFlmBackendId &&
+                               this->backend_provider_ == flm::backend::kBuiltinProviderId;
     this->accepts_images = model_info.value("vlm", false);
-    this->tool_images_verified = model_info.value("tool_images", false);
     this->accepts_audio = model_info.value("asr", false);
 
     sampler_config config;
@@ -333,7 +336,8 @@ std::string Gemma4e::apply_chat_template(nlohmann::ordered_json& messages, nlohm
     inputs.extra_context["conversational_mode"] = this->conversational_mode;
     if (!tools.empty())
         inputs.tools = gemma4_template_tools(tools);
-    std::string prompt = this->_render_chat_template(inputs, continue_final_message, opt);
+    std::string prompt = this->_render_chat_template(inputs, continue_final_message, opt,
+        this->native_tool_images ? gemma4_image_turn_boundaries : nullptr);
     // a continued message is the client's own text; anything else may end on a tool turn closed too early
     return continue_final_message ? prompt : gemma4_continue_tool_turn(std::move(prompt));
 }
@@ -473,6 +477,7 @@ bool Gemma4e::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std
     int total_audio_clips = 0;
     std::vector<audio_data_t> audio_data_list;
 
+    flm::chat::ToolImageCacheKeys tool_keys;
     nlohmann::ordered_json gemma4_message = nlohmann::ordered_json::array();
     if (!input.messages.empty()) { // Server Processing
         // Build gemma4_message (used for the template) in the same pass that
@@ -488,6 +493,12 @@ bool Gemma4e::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std
             }
 
             nlohmann::ordered_json newContent = nlohmann::ordered_json::array();
+            const bool tool_result = message.value("role", "") == "tool";
+            const size_t first_image = image_payload.num_images;
+            if (tool_result && message.at("content").is_array()) {
+                for (const auto& part : message.at("content"))
+                    if (part.at("type") == "text") newContent.push_back(part);
+            }
             // Process Images
             if (message.contains("images")) {
                 for (auto& img : message["images"]) {
@@ -503,6 +514,7 @@ bool Gemma4e::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std
 
                     gemma4e_image_t image = this->load_image_base64(img_str);
                     if (image.width <= 0 || image.height <= 0) {
+                        if (tool_result) throw ModelRequestError(400, false, "cannot decode tool image", "invalid_request_error");
                         header_print("ERROR", "Skipping invalid base64 image; prefilling language only for this item");
                         continue;
                     }
@@ -515,6 +527,8 @@ bool Gemma4e::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std
 
                     preprocess_image(image, patch_element_per_patch, valid_patch_size, pixel_values, image_grid_pairs, num_soft_tokens);
 
+                    if (tool_result && (!num_soft_tokens || pixel_values.empty()))
+                        throw ModelRequestError(400, false, "cannot preprocess tool image", "invalid_request_error");
                     image_payload.image_patch__element_per_patch.push_back(patch_element_per_patch);
                     image_payload.valid_patch_size_per_image.push_back(valid_patch_size);
                     image_payload.pixel_values.push_back(pixel_values);
@@ -526,8 +540,10 @@ bool Gemma4e::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std
                     newContent.push_back({{"type", "image"}, {"image", img}});
                 }
             }
-            // Gemma 4 does best with images before the text and audio after it (model card)
-            newContent.push_back({{"type", "text"}, {"text", message.value("content", "")}});
+            if (tool_result) tool_keys.record(message, first_image, image_payload.num_images);
+            // User images precede the text; native tool results follow their package layout.
+            if (!tool_result || !message.at("content").is_array())
+                newContent.push_back({{"type", "text"}, {"text", message.value("content", "")}});
             // Process Audios
             if (message.contains("audios")) {
                 const gemma4e_engine_config_t gemma4e_engine = this->engine_config();
@@ -558,7 +574,8 @@ bool Gemma4e::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std
                 {"role", message.value("role", "user")},
                 {"content", newContent}
             };
-            gemma4_message.push_back(newItem);
+            if (tool_result && message.contains("tool_call_id")) newItem["tool_call_id"] = message["tool_call_id"];
+            gemma4_message.push_back(std::move(newItem));
         }
         header_print("FLM", "Total images: " << total_images);
     }
@@ -659,12 +676,6 @@ bool Gemma4e::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std
         // gemma4_message was already built above, in the same pass that
         // decoded images/audio.
         templated_text = this->apply_chat_template(gemma4_message, input.tools, meta_info.continue_final_message);
-        // The NPU package template leaves a completed tool response inside the
-        // previous model turn. Resume a model turn before decoding its answer.
-        if (this->backend_id() != flm::backend::kOgaHipepBackendId && tool_images_verified &&
-            !gemma4_message.empty() && gemma4_message.back().value("role", "") == "tool") {
-            templated_text += "<|turn>model\n";
-        }
     }
     else if (!input.prompt.empty()) { // a pure text, usually from the cli
         nlohmann::ordered_json messages;
@@ -737,6 +748,8 @@ bool Gemma4e::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std
 
     tokens.reserve(tokens_init.size() + total_image_tokens + total_audio_tokens);
     
+    if (std::count(tokens_init.begin(), tokens_init.end(), image_token_id) != image_payload.num_images)
+        throw ModelRequestError(400, false, "image placeholder count does not match the supplied images", "invalid_request_error");
     int image_counter = 0;
     int audio_counter = 0;
     // soft tokens of each placeholder as expanded, in prompt order: the prompt-cache plan locates the items by them
@@ -822,6 +835,7 @@ bool Gemma4e::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std
             h = prefix_hash_bytes(shape, sizeof(shape), 0xcbf29ce484222325ull);
             h = prefix_hash_bytes(pixels.data(), pixels.size() * sizeof(pixels[0]), h);
             h = prefix_hash_bytes(grid.data(), grid.size() * sizeof(grid[0]), h);
+            h = tool_keys.bind(i, h);
         } else if (m.kind == prompt_media_t::kAudio && next_audio < audio_payload.num_audios) {
             const size_t i = next_audio++;
             const uint64_t shape[3] = { static_cast<uint64_t>(static_cast<uint32_t>(audio_payload.mel_spectrogram_frames_per_audio[i])),

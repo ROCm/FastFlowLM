@@ -28,6 +28,10 @@ nlohmann::ordered_json gemma4_template_messages(nlohmann::ordered_json messages)
 ///       tool turns stay separate so the vision template can render image tokens.
 nlohmann::ordered_json gemma4_tool_responses(nlohmann::ordered_json messages);
 
+/// Prepare *render inputs only* for the E2B package: start a new model turn after native
+/// image results, whether requesting that turn or replaying its answer. Never modify API history.
+void gemma4_image_turn_boundaries(nlohmann::ordered_json& messages);
+
 /// \brief The prompt with a tool turn left open for the model to continue
 /// \note An assistant message with text and tool calls renders as its calls, the tool responses,
 ///       then its text and "<turn|>\n". When the tool responses end the conversation, the template

@@ -808,12 +808,14 @@ const flm::chat::message_role_support& AutoModel::message_roles() {
 }
 
 std::string AutoModel::_render_chat_template(minja::chat_template_inputs& inputs, bool continue_final_message,
-                                             const minja::chat_template_options& options) {
+                                             const minja::chat_template_options& options,
+                                             void (*prepare_messages)(nlohmann::ordered_json&)) {
     const auto template_label = [&]() -> std::string {
         return this->current_model.empty() ? "chat template" : this->current_model + " chat template";
     };
     if (!continue_final_message) {
         inputs.add_generation_prompt = true;
+        if (prepare_messages) prepare_messages(inputs.messages);
         try {
             return this->chat_tmpl->apply(inputs, options);
         } catch (const minja::TemplateException& e) {
@@ -827,6 +829,7 @@ std::string AutoModel::_render_chat_template(minja::chat_template_inputs& inputs
     const auto render = [&](const nlohmann::ordered_json& messages, bool add_generation_prompt) {
         minja::chat_template_inputs chat = inputs;
         chat.messages = messages;
+        if (prepare_messages) prepare_messages(chat.messages);
         chat.add_generation_prompt = add_generation_prompt;
         return this->chat_tmpl->apply(chat, options);
     };
