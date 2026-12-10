@@ -1,0 +1,222 @@
+name: TMP NPU memory-cap probe (DO NOT MERGE)
+
+# TEMPORARY (lemonade-sdk/lemonade#839). Measures how much memory the NPU can
+# map on a self-hosted Windows NPU runner, to check the claim that Windows
+# limits NPU-mappable memory to about half of RAM, and records the relevant
+# registry values and driver versions. Delete this file and
+# .github/script/ci/tmp_npu_mem_probe/ once the results are collected; the
+# pull request that adds them is closed, never merged.
+#
+# STRICTLY READ-ONLY on the runner: it reads system information and the
+# registry (Get-ItemProperty only), and the probe allocates buffer objects in
+# its own process and frees them. It never writes the registry, installs or
+# changes drivers, changes device configuration or reboots. It does not even
+# check out the repository there: the probe is built on a GitHub-hosted
+# runner and only its .exe is downloaded.
+#
+# The probe allocates up to 85% of RAM at most and keeps at least 1.5 GB of
+# physical memory free; if one of those limits stops it, the result is a lower
+# bound and is labelled so.
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/tmp-npu-memory-probe.yml
+      - .github/script/ci/tmp_npu_mem_probe/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tmp-npu-memory-probe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-probe:
+    name: Build probe
+    # Only this repository's branches; the NPU job below is self-hosted.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # XRT headers and the xrt_coreutil import library, laid out under C:\dev
+      # exactly as the Windows product build gets them (.github/actions/win-build).
+      - name: Restore build dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: C:\dev
+          key: windows-deps-${{ hashFiles('.github/script/ci/setup_windows_deps.ps1', '.github/windows-deps/**') }}
+
+      - name: Set up build dependencies
+        shell: powershell
+        run: .github\script\ci\setup_windows_deps.ps1
+
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+
+      # /MT: no VC runtime needed on the runner. xrt_coreutil.dll comes with
+      # the NPU driver there, as it does for flm.exe.
+      - name: Compile
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force out | Out-Null
+          cl /nologo /std:c++17 /EHsc /O2 /MT /W3 `
+            /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DDISABLE_ABI_CHECK=1 `
+            /I C:\dev\XRT\src\runtime_src\core\include `
+            .github\script\ci\tmp_npu_mem_probe\npu_mem_probe.cpp `
+            /Fo:out\ /Fe:out\npu_mem_probe.exe `
+            /link C:\dev\xrtNPUfromDLL\xrt_coreutil.lib dxcore.lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload probe
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npu-mem-probe-${{ github.sha }}
+          path: out/npu_mem_probe.exe
+          retention-days: 7
+
+  probe:
+    name: Probe NPU memory cap (Windows NPU runner)
+    needs: build-probe
+    # Self-hosted: only a same-repository branch, opened and run by someone
+    # on Build and Test's NPU_TRUSTED list (see its npu-gate).
+    if: >-
+      ${{ github.event.pull_request.head.repo.full_name == github.repository
+      && contains(fromJSON('["zaneni6", "michyu-amd", "tawei-amd", "alfxu-amd", "shdu-amd"]'), github.event.pull_request.user.login)
+      && contains(fromJSON('["zaneni6", "michyu-amd", "tawei-amd", "alfxu-amd", "shdu-amd"]'), github.triggering_actor) }}
+    # The same labels as Build and Test's Windows NPU test jobs.
+    runs-on: [self-hosted, windows, x64, npu, sweep]
+    timeout-minutes: 15
+    steps:
+      - name: Download probe
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npu-mem-probe-${{ github.sha }}
+          path: probe
+
+      - name: System information (read-only)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Continue"
+          Write-Host "== Runner: $env:RUNNER_NAME ($env:COMPUTERNAME)"
+
+          Write-Host "`n== Windows build"
+          Write-Host "OSVersion: $([Environment]::OSVersion.VersionString)"
+          Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" |
+            Select-Object ProductName, DisplayVersion, CurrentBuild, UBR, EditionID | Format-List
+          Get-ComputerInfo -Property OsName, OsVersion, OsBuildNumber, WindowsVersion, OsHardwareAbstractionLayer |
+            Format-List
+
+          Write-Host "== CPU / RAM"
+          Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, NumberOfLogicalProcessors | Format-List
+          $cs = Get-CimInstance Win32_ComputerSystem
+          $installed = (Get-CimInstance Win32_PhysicalMemory | Measure-Object -Property Capacity -Sum).Sum
+          $os = Get-CimInstance Win32_OperatingSystem
+          "TotalPhysicalMemory (visible to Windows): {0:N2} GiB" -f ($cs.TotalPhysicalMemory / 1GB)
+          "Installed DIMM capacity:                  {0:N2} GiB" -f ($installed / 1GB)
+          "FreePhysicalMemory now:                   {0:N2} GiB" -f ($os.FreePhysicalMemory * 1KB / 1GB)
+
+          Write-Host "`n== HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\MemoryManager"
+          $mm = "HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\MemoryManager"
+          if (Test-Path $mm) {
+            $p = Get-ItemProperty $mm
+            $vals = $p.PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' }
+            if ($vals) { $vals | ForEach-Object { "{0} = {1}" -f $_.Name, $_.Value } }
+            else { "(key exists, no values)" }
+            Get-ChildItem $mm -ErrorAction SilentlyContinue | ForEach-Object { "subkey: $($_.PSChildName)" }
+          } else {
+            "(key not present: defaults apply)"
+          }
+
+          Write-Host "`n== HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers (values only)"
+          $gd = Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers" -ErrorAction SilentlyContinue
+          if ($gd) {
+            $gd.PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' } |
+              ForEach-Object { "{0} = {1}" -f $_.Name, $_.Value }
+          }
+
+          Write-Host "`n== NPU devices and drivers"
+          Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
+            Where-Object { $_.Class -eq 'ComputeAccelerator' -or $_.FriendlyName -match 'NPU|IPU|XDNA|Neural' } |
+            Format-Table -AutoSize Status, Class, FriendlyName, InstanceId
+          Get-CimInstance Win32_PnPSignedDriver |
+            Where-Object { $_.DeviceClass -eq 'COMPUTEACCELERATOR' -or $_.DeviceName -match 'NPU|IPU|XDNA|Neural' } |
+            Format-List DeviceName, DeviceClass, DriverVersion, DriverDate, Manufacturer, InfName, DeviceID
+
+          $smi = Get-Command xrt-smi -ErrorAction SilentlyContinue
+          if (-not $smi) { $smi = Get-Item "$env:SystemRoot\System32\AMD\xrt-smi.exe" -ErrorAction SilentlyContinue }
+          if ($smi) {
+            Write-Host "`n== xrt-smi examine"
+            & $smi.Source examine 2>&1 | Out-String | Write-Host
+          }
+          exit 0
+
+      # Reported, not measured: what DXCore says about each compute/ML
+      # adapter (dedicated/shared memory, per-process budget).
+      - name: Driver-reported adapter memory (DXCore)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Continue"
+          .\probe\npu_mem_probe.exe --report-only
+          exit 0
+
+      # Measured: the most the NPU driver lets one process allocate, first as
+      # FLM allocates its weights (xrt::ext::bo), then as host-only xrt::bo.
+      - name: Measure NPU-allocatable memory
+        id: measure
+        shell: powershell
+        run: |
+          # Continue: Windows PowerShell turns native stderr lines into error
+          # records, which would stop the step under the default Stop.
+          $ErrorActionPreference = "Continue"
+          $log = "probe-results.txt"
+          if (Test-Path $log) { Remove-Item $log }
+          foreach ($mode in @('ext', 'host_only')) {
+            Write-Host "`n===== mode=$mode ====="
+            .\probe\npu_mem_probe.exe --mode $mode --chunk-mb 256 --min-chunk-mb 16 --time-limit-s 240 2>&1 |
+              Tee-Object -FilePath $log -Append
+            Write-Host "exit code: $LASTEXITCODE"
+          }
+          exit 0
+
+      - name: Summary
+        if: always()
+        shell: powershell
+        run: |
+          $cs = Get-CimInstance Win32_ComputerSystem
+          $cv = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+          $drv = Get-CimInstance Win32_PnPSignedDriver |
+            Where-Object { $_.DeviceClass -eq 'COMPUTEACCELERATOR' -or $_.DeviceName -match 'NPU|IPU|XDNA|Neural' } |
+            Select-Object -First 1
+          $mm = "HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\MemoryManager"
+          $mmText = if (Test-Path $mm) {
+            ((Get-ItemProperty $mm).PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' } |
+              ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ', '
+          } else { 'key not present' }
+          if (-not $mmText) { $mmText = 'key present, no values' }
+          $lines = @(
+            "## NPU memory-cap probe (lemonade#839) - $env:RUNNER_NAME",
+            "",
+            "| | |",
+            "|---|---|",
+            "| Windows | $($cv.ProductName) $($cv.DisplayVersion) build $($cv.CurrentBuild).$($cv.UBR) |",
+            ("| RAM (visible) | {0:N2} GiB |" -f ($cs.TotalPhysicalMemory / 1GB)),
+            "| NPU driver | $($drv.DeviceName) $($drv.DriverVersion) |",
+            "| MemoryManager key | $mmText |",
+            "",
+            '```'
+          )
+          if (Test-Path probe-results.txt) {
+            $lines += Get-Content probe-results.txt | Where-Object { $_ -match '^(RESULT|NOTE)|budget\[|REPORTED' }
+          } else {
+            $lines += "(no probe output)"
+          }
+          $lines += '```'
+          $lines -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          $lines -join "`n" | Write-Host
