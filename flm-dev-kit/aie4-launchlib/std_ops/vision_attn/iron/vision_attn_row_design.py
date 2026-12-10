@@ -191,7 +191,7 @@ def make_numbers(config, cols=3, rows=4):
     n.add("Q_IDX_VALID", (n.QK_STEPS - 1) * n.QROWS * 32 + 30,
           "bf16 index in a q item: 1 if the unit has a row < S, else 0 (the core only drains the stream).")
     n.add("BLOCK_K_WORDS", n.QK_STEPS * n.IMG_WORDS, "int32 of the K images of a key block.")
-    n.add("BLOCK_V_WORDS", n.TILES * 2 * n.IMG_WORDS, "int32 of the V^T images of a key block.")
+    n.add("BLOCK_V_WORDS", ((n.TILES - 1) * 2 + 1) * n.IMG_WORDS, "int32 of the V^T images of a key block (last tile: half-0 only).")
     n.add("BLOCK_WORDS", n.BLOCK_K_WORDS + n.BLOCK_V_WORDS, "int32 of the K and V^T images of a key block.")
     n.add("O_WORDS", n.QROWS * D // 2, "int32 of the out of a unit (on the wire).")
     n.add("O_L1_WORDS", n.QROWS * n.O_LD // 2, "int32 of the out of a unit in L1.")
@@ -438,6 +438,10 @@ def main():
         plain = (numbers.TRACE_R, numbers.TRACE_R)
     if args.header:
         numbers.write_header(args.header)
+        os.chmod(args.header, 0o644)
+        with open(args.header, "a") as f:
+            f.write(f"\n#define VISION_ATTN_FAST_3_2 {1 if numbers.QK_STEPS == 3 and numbers.TILES == 2 else 0}\n")
+        os.chmod(args.header, 0o444)
     else:
         with mlir_mod_ctx() as ctx:
             design(numbers, args.trace_size, plain)

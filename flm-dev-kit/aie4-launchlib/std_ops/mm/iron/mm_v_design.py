@@ -1,5 +1,5 @@
 #
-# vmm/iron/vmm_design.py -- y = act(x W^T + b) for many rows of a fixed K: the rows split over the 3 columns, W read once.
+# mm/iron/mm_v_design.py -- y = act(x W^T + b) for many rows of a fixed K: the rows split over the 3 columns, W read once.
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
@@ -74,15 +74,12 @@ from placed import Bd, Chain, Numbers, core_name, dma_chains, dma_flow, vector
 from aie4_hw import CORE_LOCK_BASE
 from act_codes import add_act_codes
 
-CONFIG = {
-    "K_PANEL": (int, "K of the image vmm_p (whole W panels in the mem tile, up to 3 passes). A multiple of 32."),
-    "K_THIRD": (int, "K of the image vmm_t (thirds of a W panel in the mem tile, 1 pass). A multiple of 32."),
-}
+CONFIG = {"X_K": (int, "Max K of resident images."), "X_ROWS": (int, "X rows."), "K_PAD": (int, "K pad."), "M_PAD": (int, "M pad."), "N_PAD": (int, "N pad.")}
 
 # The images: the config key of K, the W pieces of a panel, the most passes.
 PROGRAMS = {
-    "vmm_p": dict(k_key="K_PANEL", parts=1, passes=3),
-    "vmm_t": dict(k_key="K_THIRD", parts=3, passes=1),
+    "mm_vp": dict(k_key="K_PANEL", parts=1, passes=3),
+    "mm_vt": dict(k_key="K_THIRD", parts=3, passes=1),
 }
 
 FIRST_ROW = 2
@@ -123,6 +120,8 @@ def make_numbers(program, config):
     knobs = PROGRAMS[program]
     n = Numbers(program, f"vmm/iron/{program}_design.py")
     n.load_config(config, CONFIG)
+    n.add("K_PANEL", 1152, "K of mm_vp.")
+    n.add("K_THIRD", 4352, "K of mm_vt.")
     k, parts, passes = getattr(n, knobs["k_key"]), knobs["parts"], knobs["passes"]
     if k <= 0 or k % K_INNER:
         sys.exit(f"{config}: {knobs['k_key']} {k} must be a positive multiple of {K_INNER}")
@@ -322,7 +321,7 @@ def design(n):
 
     @device(AIEDevice.npu3)
     def _():
-        obj = "vmm.o"
+        obj = "mm_v.o"
         call = (external_func("vmm_call", inputs=[rtp_ty, y_ty, y_ty, sums_ty] + [np.int32] * 3, link_with=obj),
                 external_func("vmm_init", inputs=[], link_with=obj))
         shims = [tile(c, 0) for c in range(COLS)]

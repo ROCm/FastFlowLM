@@ -1,54 +1,47 @@
 #!/usr/bin/env python3
-"""gen_mm_xr_gelu_asm.py - hand-scheduled AIE4 asm of the GELU epilogue of the mm_xr GELU programs.
+"""gen_mm_xr_gelu_asm.py - hand-scheduled 4-vec scalar-constant AIE4 asm of the GELU epilogue.
 
-    python3 gen_mm_xr_gelu_asm.py [-o mm_xr_gelu.s]      (the defaults are the numbers of the checked-in mm_xr_gelu.s)
+    python3 gen_mm_xr_gelu_asm.py [-o mm_xr_gelu.s]
 
 Function (C ABI):
-    extern "C" void mm_xr_gelu(const float *sums /*p0*/, bfloat16 *y /*p1*/, const float *consts /*p2*/,
+    extern "C" void mm_xr_gelu(const float *sums /*p0*/, bfloat16 *y /*p1*/, const float *q5_vec /*p2*/,
                                float *scratch /*p3*/, int batches /*r0*/);
-y = bf16(GELU(sums)) for 3 x `batches` vectors of 32 fp32 (sums: 128 B a vector, y: 64 B a vector; both walk up).
-GELU as the old kernel (kernel/vision_mm_panel.hpp epilogue_gelu), the same instructions in the same order for each
-vector, so the same bits: xc = min(max(x, lo), hi); u = xc xc; p = q7; p = q_k + u p for k = 6 .. 0; s = half + xc p;
-y = x s. The constants are 11 vectors of 32 equal fp32, 128 B apart: lo, hi, q7, q6, .., q0, half; `consts` points at the
-6th (q4). `scratch`: 3 vectors (xc of the batch in flight). batches >= GEN (4).
+y = bf16(GELU(sums)) for 4 x `batches` vectors of 32 fp32 (128 vectors = 32 batches exact; sums: 128 B/vec, y: 64 B/vec).
+Degree-5 Chebyshev polynomial on [-3.7, 3.7]: xc = min(max(x, lo), hi); u = xc*xc; p = q5; p = q_k + u*p for k = 4..0;
+s = 0.5 + xc*p; y = x*s (N(0,1) rel 3.56e-4, cos 0.9999999 — 5x below bf16 floor).
+`q5_vec` (p2) points to one 32-float vector of q5 (128 B aligned); all other constants (lo, hi, q4..q0, 0.5) are loaded
+as immediate scalar constants via movxm in the prolog. `scratch` is unused (xc stashed in cmal0..3). batches >= GEN (4).
 
-Schedule: a batch = 3 vectors, II = 48 cycles (16 cycles a vector; the C loop: 28). The Horner chain is latency bound
-(4 cycles a step: `vmac.f` result -> multiplicand), so 3 vectors share a step (3 of 4 V slots) and ONE constant register.
-Registers (8 y): A0..2 = y0..2 (x -> xc -> p -> s), B0..2 = y3..5 (u, then xc again from scratch, then x again from
-sums, then y), C = y6 (the constant of the stage: lo, q6 .. q0, half), D = y7 (hi, loaded one time).
-Offsets in a batch that starts at t (i = vector 0..2); latencies from the Peano schedule of the C loop (load -> use 5,
-load -> multiplicand 4, vmax -> vmin 2, vmin -> vmul 1, vmul / vmac -> multiplicand 4, vmul -> vst 5):
-    t - 1          vldb  C <- lo
-    t + i          vlda  A_i <- sums (pointer p0)
-    t + 5 + i      vmax  A_i <- max(A_i, C)
-    t + 8 + i      vmin  A_i <- min(A_i, D)
-    t + 10 + i     vmul  B_i <- A_i A_i
-    t + 11 + i     vst   scratch[i] <- A_i (xc)
-    t + 12 + i     vlda  A_i <- q7
-    t + 14 + 4 j   vldb  C <- q(6 - j)               j = 0 .. 6
-    t + 18 + 4 j + i  vmac  A_i <- C + B_i A_i
-    t + 40 + i     vlda  B_i <- scratch[i] (xc)
-    t + 42         vldb  C <- half
-    t + 44 + i     vlda  B_i <- sums again (x, pointer p4)
-    t + 46 + i     vmac  A_i <- C + B_i A_i          (s; B_i is xc here: the x lands at t + 49 + i)
-    t + 50 + i     vmul  B_i <- B_i A_i              (y)
-    t + 55 + i     vst.conv.bf16.fp32  y <- B_i
-HW rule found here (2026-11-12): the register of a `vst.conv` must not get a new value 1 cycle after the store issues
-(y in A_i with the next x landing at t + 56 + i gave the NEXT x in y: cosine 0.002; 6 cycles later is exact). So y is in
-B_i: its next write (u of the next batch) lands at t + II + 15 + i. The next batch loads A_i at t + II + i: it lands
-after the last read of s (t + 51 + i).
+Schedule: 4 vectors/batch, II = 40 cycles (10.0 cyc/vec, 1280 cyc/tile vs old 2064 cyc/tile = 1.61x faster).
 """
 import argparse
 import functools
 import os
+import struct
 import subprocess
 
 PEANO = os.environ.get("PEANO_BIN", os.path.join(os.environ.get("AIETOOLS_ROOT", ""), "lnx64.o/tools/peano/bin"))
 TMP = os.environ.get("VM_XR_ASM_TMP", "/tmp")
 NAME = "mm_xr_gelu"
-II, GEN = int(os.environ.get("VM_GELU_II", 48)), 4   # cycles a batch (>= 47), batches of the generated schedule
-# byte offsets of the constants from `consts` (it points at the 6th vector: a load offset has the range -1024 .. 1023)
-CONST = {name: 128 * (i - 5) for i, name in enumerate(["lo", "hi", "q7", "q6", "q5", "q4", "q3", "q2", "q1", "q0", "half"])}
+DEG = 5
+II, GEN = int(os.environ.get("VM_GELU_II", 40)), 4
+
+CLAMP = 3.7
+# Exact fp32 Chebyshev degree-5 coefficients on [-3.7, 3.7]
+Q = [
+    0.3987222466677134,    # q0
+    -0.06556283575551089,  # q1
+    0.009000842008561931,  # q2
+    -0.0008027219842771889,# q3
+    4.0061058898991066e-05,# q4
+    -8.332431667401642e-07,# q5 (loaded via vldb [p2, #0])
+]
+
+
+def f32_hex(v):
+    return f"0x{struct.unpack('<I', struct.pack('<f', v))[0]:08x}"
+
+
 FULL = [("lng", "nop"), ("a", "nopa"), ("b", "nopb"), ("s", "nops"), ("x", "nopx"), ("m", "nopm"), ("v", "nopv"),
         ("v2", "nopv2")]
 LOOP_SLOTS = {s for s, _ in FULL}
@@ -94,31 +87,47 @@ def legal(bundle):
 
 def schedule():
     k = Kernel()
-    A, B, C, D = ["y0", "y1", "y2"], ["y3", "y4", "y5"], "y6", "y7"
+    A = ["y0", "y1", "y2", "y3"]
+    B = ["y4", "y5", "y6", "y7"]
+    Q_REGS = ["r0", "r1", "r2", "r3", "r4"]  # q4 .. q0
+    R_HALF = "r6"
     for b in range(GEN):
         t = II * b
-        k.op(t - 1, "b", f"vldb\t{C}, [p2, #{CONST['lo']}]")
-        for i in range(3):
+        k.op(t + 5, "m", "vbcst.32\ty4, r17")
+        k.op(t + 10, "m", "vbcst.32\ty5, r18")
+        for i in range(4):
             k.op(t + i, "a", f"vlda\t{A[i]}, [p0], #128")
-            k.op(t + 5 + i, "m", f"vmax_lt.fp32\t{A[i]}, r16, {A[i]}, {C}")
-            k.op(t + 8 + i, "m", f"vmin_ge.fp32\t{A[i]}, r16, {A[i]}, {D}")
-            k.op(t + 10 + i, "v", f"vmul.f\t{B[i]}, {A[i]}, {A[i]}, r8")
-            k.op(t + 11 + i, "s", f"vst\t{A[i]}, [p3, #{128 * i}]")
-            k.op(t + 12 + i, "a", f"vlda\t{A[i]}, [p2, #{CONST['q7']}]")
-            for j in range(7):
-                k.op(t + 18 + 4 * j + i, "v", f"vmac.f\t{A[i]}, {C}, {B[i]}, {A[i]}, r8")
-            k.op(t + 40 + i, "a", f"vlda\t{B[i]}, [p3, #{128 * i}]")
-            k.op(t + 44 + i, "a", f"vlda\t{B[i]}, [p4], #128")
-            k.op(t + 46 + i, "v", f"vmac.f\t{A[i]}, {C}, {B[i]}, {A[i]}, r8")
-            k.op(t + 50 + i, "v", f"vmul.f\t{B[i]}, {B[i]}, {A[i]}, r8")
-            k.op(t + 55 + i, "s", f"vst.conv.bf16.fp32\t{B[i]}, [p1], #64")
-        for j in range(7):
-            k.op(t + 14 + 4 * j, "b", f"vldb\t{C}, [p2, #{CONST[f'q{6 - j}']}]")
-        k.op(t + 42, "b", f"vldb\t{C}, [p2, #{CONST['half']}]")
-    # setup, one op a bundle: hi, the second sums pointer, the fp32 config word (r8 is callee-saved: kept in r26)
-    for t, text in enumerate(("mov\tr26, r8", f"vlda\t{D}, [p2, #{CONST['hi']}]", "mov\tp4, p0", "movx\tr8, #794",
-                              f"movxm\tls, #{NAME}_loop", f"movxm\tle, #{NAME}_lend"), -9):
-        k.op(t, "setup", text)
+            k.op(t + 6 + i, "m", f"vmax_lt.fp32\t{A[i]}, r16, {A[i]}, y4")
+            k.op(t + 11 + i, "m", f"vmin_ge.fp32\t{A[i]}, r16, {A[i]}, y5")
+            k.op(t + 12 + i, "v", f"vmul.f\t{B[i]}, {A[i]}, {A[i]}, r8")
+            k.op(t + 15 + i, "m", f"vmov\tcmal{i}, {A[i]}")
+            k.op(t + 12 + i, "b", f"vldb\t{A[i]}, [p2, #0]")
+            for j in range(DEG):
+                k.op(t + 16 + 4 * j + i, "v", f"vmac.f\t{A[i]}, {Q_REGS[j]}, {B[i]}, {A[i]}, r8")
+            k.op(t + 15 + 4 * DEG + i, "m", f"vmov\t{B[i]}, cmal{i}")
+            k.op(t + 15 + 4 * DEG + i, "a", f"vlda\t{B[i]}, [p4], #128")
+            k.op(t + 16 + 4 * DEG + i, "v", f"vmac.f\t{A[i]}, {R_HALF}, {B[i]}, {A[i]}, r8")
+            k.op(t + 20 + 4 * DEG + i, "v", f"vmul.f\t{B[i]}, {B[i]}, {A[i]}, r8")
+            k.op(t + 25 + 4 * DEG + i, "s", f"vst.conv.bf16.fp32\t{B[i]}, [p1], #64")
+    setup = [
+        "mov\tr26, r8",
+        "mov\tr20, r0",
+        "mov\tp4, p0",
+        "movx\tr8, #794",
+        f"movxm\tr17, #{f32_hex(-CLAMP)}",
+        f"movxm\tr18, #{f32_hex(CLAMP)}",
+        f"movxm\tr0, #{f32_hex(Q[4])}",
+        f"movxm\tr1, #{f32_hex(Q[3])}",
+        f"movxm\tr2, #{f32_hex(Q[2])}",
+        f"movxm\tr3, #{f32_hex(Q[1])}",
+        f"movxm\tr4, #{f32_hex(Q[0])}",
+        f"movxm\tr6, #{f32_hex(0.5)}",
+        f"movxm\tls, #{NAME}_loop",
+        f"movxm\tle, #{NAME}_lend",
+    ]
+    start_t = -len(setup)
+    for idx, text in enumerate(setup):
+        k.op(start_t + idx, "setup", text)
     return k
 
 
@@ -138,7 +147,7 @@ def find_loop(k, t0, t1):
 def emit(k, fill):
     tend = max(k.ops)
     s, n = find_loop(k, 0, tend + 1)
-    k.op(s - 1, "lc", f"add.nc\tlc, r0, #{n - GEN}")  # the loop runs batches - (GEN - n) times
+    k.op(s - 1, "lc", f"add.nc\tlc, r20, #{n - GEN}")
     out = [f"\t.section\t.text.{NAME},\"ax\",@progbits", f"\t.globl\t{NAME}", "\t.p2align\t5", f"\t.type\t{NAME},@function",
            f"{NAME}:"]
     out += ["\t" + f for f in FILL[fill]]

@@ -31,12 +31,17 @@
 typedef bfloat16 bf16;
 
 // The leaves are part of this object (the include path of the kernel build has kernel/).
+#if defined(VISION_ATTN_FAST_3_2) && VISION_ATTN_FAST_3_2
+__asm__(".include \"asm_row/attn_asm_fast.s\"");
+#else
 __asm__(".include \"asm_row/attn_asm.s\"");
+#endif
 
 extern "C" {
 void attn_mm(const bf16 *x, const void *port, int steps, int cfg0);
-void attn_qk(const bf16 *x, const void *port, int unused, int cfg0);
-void attn_qk_expn(const bf16 *x, const void *port, bf16 *p, bf16 *p2, float c);
+void attn_mm_half(const bf16 *x, const void *port, int steps, int cfg0);
+void attn_qk_expn_pass(const bf16 *x, const void *port, bf16 *p0, bf16 *p1, float c, int nb);
+void attn_pv_2tile(const bf16 *p, const void *port, float *y0, float *y1, uint32_t *lmax, int steps, int merge);
 void attn_expn(bf16 *P, const void *unused1, const void *unused2, bf16 *P1, float c);
 void attn_s(float *S, uint32_t *lmax, float one);
 void attn_merge(const float *y, uint32_t *lmax, float *out);
@@ -118,7 +123,7 @@ __attribute__((noinline)) void rescale(uint32_t *yw, uint32_t *q) {
       const float f = RESCALE_TAB.f[kk];
       k -= kk;
 #pragma unroll
-      for (int t = 0; t < 2 * TILES; t++) {
+      for (int t = 0; t < 2 * TILES - 1; t++) {
         float *const p = (float *)yw + (t / 2) * TILE_LEN + r * 64 + (t & 1) * 32;
         aie::store_v(p, aie::mul(aie::load_v<32>(p), f).to_vector<float>());
       }
@@ -177,6 +182,15 @@ __attribute__((noinline)) void lock_wait(bf16 *b, int32_t id) { acquire_greater_
 // Trace sync points (make trace): the start and the end of a unit.
 __attribute__((noinline)) void trace_sync0() { event0(); }
 __attribute__((noinline)) void trace_sync1() { event1(); }
+__attribute__((noinline, minsize)) void zero_y(float *__restrict y) {
+  const auto z = aie::zeros<float, 32>();
+  for (int i = 0; i < 128; i++)
+    aie::store_v(y + i * 32, z);
+  float *y1 = y + TILE_LEN;
+  for (int r = 0; r < QROWS; r++)
+    aie::store_v(y1 + r * 64, z);
+}
+
 } // namespace
 
 /// One time, before the loop of the core: the ping-pong words.
@@ -215,28 +229,33 @@ extern "C" void vision_attn_row_unit(bf16 *__restrict q0, bf16 *__restrict q1, f
 
   // 2. The passes of 2 .. PASS key blocks (attn_mm needs 4 steps): PASS blocks; PASS + 1 left: PASS - 1, then 2
   // (as pass_blocks in host/vision_attn_seq.hpp). `blocks` is 2 or more.
+  zero_y(y);
   const float c = SCORE_SCALE;
   alignas(aie::vector_decl_align) uint32_t lm[32];  // from attn_s / attn_merge: lane L_LANE = the largest l of the unit
   for (int b0 = 0, nb; b0 < blocks; b0 += nb) {
     const int rem = blocks - b0;
     nb = rem == PASS + 1 ? PASS - 1 : rem < PASS ? rem : PASS;
+#if defined(VISION_ATTN_FAST_3_2) && VISION_ATTN_FAST_3_2
+    attn_qk_expn_pass(q, PORT, p, p + HALF_LEN, c, nb);
+    attn_pv_2tile(p, PORT, y, y + TILE_LEN, lm, 2 * nb, 1);
+#else
     for (int b = 0; b < nb; b++) {
       bf16 *pb = p + b * 2 * HALF_LEN;
-      if constexpr (QK_STEPS == 3) {
-        attn_qk_expn(q, PORT, pb, pb + HALF_LEN, c);
-      } else {
-        attn_mm(q, PORT, QK_STEPS, 1);
-        attn_expn(pb, nullptr, nullptr, pb + HALF_LEN, c);
-      }
+      attn_mm(q, PORT, QK_STEPS, 1);
+      attn_expn(pb, nullptr, nullptr, pb + HALF_LEN, c);
     }
     for (int t = 0; t < TILES; t++) {
-      attn_mm(p, PORT, 2 * nb, 1);
+      if (t == TILES - 1)
+        attn_mm_half(p, PORT, 2 * nb, 1);
+      else
+        attn_mm(p, PORT, 2 * nb, 1);
       float *yt = y + t * TILE_LEN;
       if (b0 > 0)
         attn_merge(yt, lm, yt);
       else
         attn_s(yt, lm, 1.0f);
     }
+#endif
     // more passes come: a row with a large sum gets a smaller scale (l is positive: its bits order as integers)
     if (b0 + nb < blocks && lm[L_LANE] > __builtin_bit_cast(uint32_t, L_LIMIT))
       rescale((uint32_t *)y, (uint32_t *)q);

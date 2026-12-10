@@ -42,6 +42,8 @@
 #include "mm_glu_w_params.hpp"
 #include "mm_k_params.hpp"
 #include "mm_glu_k_params.hpp"
+#include "mm_vp_params.hpp"
+#include "mm_vt_params.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1676,3 +1678,340 @@ struct glu_metadata : metadata {
 };
 
 } // namespace mm
+namespace mm_v {
+
+using npu_utils::dma_dir;
+
+enum class Act : int { none = mm_vp::ACT_NONE, gelu = mm_vp::ACT_GELU };
+
+/// An image: the numbers of its params header as one record.
+struct Image {
+  const char *name;
+  int k, parts, passes_max, steps, x_steps, piece_steps[3], rows_max, row_words, x_at, block_words;
+};
+#define VMM_IMAGE(P)                                                                                                       \
+  Image {                                                                                                                  \
+    P::PROGRAM, P::K, P::PARTS, P::PASSES_MAX, P::STEPS, P::X_STEPS, {P::PIECE_STEPS[0], P::PIECE_STEPS[1], P::PIECE_STEPS[2]}, \
+        P::ROWS_MAX, P::ROW_WORDS, P::X_AT, P::BLOCK_WORDS                                                                  \
+  }
+inline const Image kImages[] = {VMM_IMAGE(mm_vp), VMM_IMAGE(mm_vt)};
+#undef VMM_IMAGE
+
+// The numbers that both images have the same
+inline constexpr int COLS = mm_vp::COLS, CORES = mm_vp::CORES, STEP_WORDS = mm_vp::STEP_WORDS, HEAD_WORDS = mm_vp::HEAD_WORDS,
+                     N_TILE = mm_vp::N_TILE, L_TILE = mm_vp::L_TILE, K_INNER = mm_vp::K_INNER, Y_TILE_WORDS = mm_vp::Y_TILE_WORDS,
+                     MT_WORDS = mm_vp::MT_WORDS, MEM_ROW = 1;
+inline constexpr int kGroupMax = 31, kGroupGood = 8; // the most panels of a y group; a group of this many panels writes y well
+inline constexpr uint32_t kHeadBlockWords = (uint32_t)CORES * HEAD_WORDS; // the head tiles at the start of wb
+inline constexpr double kWaveFixedUs = 30.0, kCyclesPerUs = 1200.0;       // the cost model of plan()
+static_assert(mm_vt::BD_Y_LAST == mm_vp::BD_Y_LAST && mm_vt::BD_WOUT_RING == mm_vp::BD_WOUT_RING && mm_vt::MT_MM2S_W == mm_vp::MT_MM2S_W);
+
+// Mem tile register map (as mm/host/mm_seq.hpp): BD i of a channel, the control register (reset = bit 1; + 4: the task queue).
+constexpr uint32_t mt_s2mm_bd(int ch, int i) { return (ch < 4 ? 0x8000u + 0x300u * ch : 0x48000u + 0x300u * (ch - 4)) + 0x30u * i; }
+constexpr uint32_t mt_mm2s_bd(int ch, int i) { return (ch < 5 ? 0x8C00u + 0x300u * ch : 0x48C00u + 0x300u * (ch - 5)) + 0x30u * i; }
+constexpr uint32_t mt_s2mm_ctrl(int ch) { return ch < 4 ? 0x9E00u + 8u * ch : 0x49E00u + 8u * (ch - 4); }
+constexpr uint32_t mt_mm2s_ctrl(int ch) { return ch < 5 ? 0x9E60u + 8u * ch : 0x49E60u + 8u * (ch - 5); }
+/// Word 1 of a BD: acquire "greater or equal n" (7 bits, -n) and the length (words).
+constexpr uint32_t bd_length(uint32_t acquire, uint32_t words) { return ((uint32_t)(-(int)acquire) & 0x7fu) << 25 | words; }
+/// A task: BD `bd`, `times` times.
+constexpr uint32_t task(int bd, int times) { return (uint32_t)(times - 1) << 16 | (uint32_t)bd; }
+inline constexpr uint32_t kUseNext = 1u << 26, kNoTlast = 1u << 31;
+
+/// The image of K, or nullptr.
+inline const Image *image_of(int k) {
+  for (const Image &image : kImages)
+    if (image.k == k) return &image;
+  return nullptr;
+}
+inline bool holds(int k) { return image_of(k) != nullptr; }
+
+/// A wave: the first row and the rows of each column, the tiles a core does for each W panel, the panels of a y group.
+struct Wave {
+  int row0[COLS], rows[COLS], passes, group;
+};
+/// The largest y group (panels) of a wave of `passes`: two group buffers after the x blocks of the passes.
+/// A group is a multiple of `unit` panels (y in column blocks: a group holds whole blocks); 0: no group fits.
+inline int group_of(const Image &image, int passes, int panels, int unit = 1) {
+  const int free_words = MT_WORDS - image.x_at - CORES * passes * image.block_words;
+  const int group = std::min({panels, kGroupMax, free_words / (2 * passes * CORES * Y_TILE_WORDS)});
+  return group - group % unit;
+}
+struct Plan {
+  const Image *image = nullptr;
+  int L = 0, N = 0, panels = 0;
+  Act act = Act::none;
+  std::vector<Wave> waves;
+  const char *name() const { return image->name; }
+};
+
+/// The waves of a call. `full` waves of `passes` tiles a core, then one wave with the rest: the least model time.
+/// `y_block` > 0: y goes out in column blocks of `y_block` bf16 (emit), so a y group is whole blocks.
+inline Plan plan(int k, int L, int N, Act act = Act::none, int y_block = 0) {
+  Plan p;
+  p.image = image_of(k);
+  if (!p.image) throw std::invalid_argument(std::format("vmm: no image for K {}", k));
+  if (N <= 0 || N % N_TILE || L < 1) throw std::invalid_argument(std::format("vmm: N {} must be a positive multiple of {}, L {} at least 1", N, N_TILE, L));
+  p.L = L, p.N = N, p.panels = N / N_TILE, p.act = act;
+  const int unit = y_block ? std::lcm(N_TILE, y_block) / N_TILE : 1;
+  if (y_block < 0 || y_block % 2 || p.panels % unit || !group_of(*p.image, 1, p.panels, unit))
+    throw std::invalid_argument(std::format("vmm: y_block {}: even, and N {} whole groups of {} panels that fit the mem tile", y_block, N, unit));
+  const int tiles = (L + L_TILE - 1) / L_TILE, column_tiles = COLS * CORES;
+  const double tile_us = (double)p.image->steps * 64 / kCyclesPerUs * (act == Act::gelu ? 1.9 : 1.0);
+  int best_passes = 1;
+  double best_us = 1e30;
+  for (int passes = 1; passes <= p.image->passes_max; ++passes) {
+    // more passes leave less room for y: a small y group writes short pieces of each row, and that DDR write is slow
+    if (passes > 1 && group_of(*p.image, passes, p.panels, unit) < std::min(p.panels, kGroupGood)) break;
+    const int full = tiles / (column_tiles * passes), rest = tiles - full * column_tiles * passes;
+    const int rest_passes = (rest + column_tiles - 1) / column_tiles;
+    const double us = full * (kWaveFixedUs + p.panels * passes * tile_us) + (rest ? kWaveFixedUs + p.panels * rest_passes * tile_us : 0.0);
+    if (us < best_us) best_us = us, best_passes = passes;
+  }
+  for (int tile0 = 0; tile0 < tiles;) {
+    const int wave_tiles = std::min(tiles - tile0, column_tiles * best_passes);
+    Wave wave{};
+    wave.passes = (wave_tiles + column_tiles - 1) / column_tiles;
+    int row = tile0 * L_TILE;
+    const int wave_end = std::min(L, row + wave_tiles * L_TILE);
+    for (int c = 0; c < COLS; ++c) {
+      const int want = L_TILE * (wave_tiles / COLS + (c < wave_tiles % COLS));
+      wave.row0[c] = row, wave.rows[c] = std::min(want, wave_end - row);
+      row += wave.rows[c];
+      // a column with no rows does the rows of column 0 again (every column must move data: the W broadcast)
+      if (wave.rows[c] == 0) wave.row0[c] = wave.row0[0], wave.rows[c] = wave.rows[0];
+    }
+    wave.group = group_of(*p.image, wave.passes, p.panels, unit);
+    p.waves.push_back(wave);
+    tile0 += wave_tiles;
+  }
+  return p;
+}
+
+/// The int32 offset in wb of shim stream `s` (after the head tiles), and its W pieces.
+inline int stream_pieces(const Image &image, int panels, int s) { return image.parts == 1 ? (panels - s + 2) / 3 : panels; }
+inline uint32_t stream_at(const Image &image, int panels, int s) {
+  uint32_t at = kHeadBlockWords;
+  for (int t = 0; t < s; ++t) at += (uint32_t)stream_pieces(image, panels, t) * image.piece_steps[t] * STEP_WORDS;
+  return at;
+}
+inline size_t weight_bytes(int k, int N) {
+  const Image *image = image_of(k);
+  if (!image || N % N_TILE) throw std::invalid_argument(std::format("vmm: no image for K {} or N {} not a multiple of {}", k, N, N_TILE));
+  return (size_t)stream_at(*image, N / N_TILE, 3) * 4;
+}
+
+/// The pack of wb: get(n, kk) is the bf16 (bits) of W[n][kk]; bias[n_bias] (zeros past it; nullptr: zeros).
+/// The head tiles: 64 rows of (1, 0 x 31), one tile a core. Then stream 0, 1, 2. A piece is [step][64 n][32 k];
+/// step 0 of a panel is the bias step (the bias in k 0), step s the k 32 (s - 1) .. of W.
+template <class Get>
+inline void pack(int k, uint8_t *dst, int N, Get get, const uint16_t *bias, int n_bias) {
+  const Image &image = *image_of(k);
+  const int panels = N / N_TILE;
+  uint16_t *out = (uint16_t *)dst;
+  std::memset(out, 0, (size_t)kHeadBlockWords * 4);
+  for (int row = 0; row < CORES * L_TILE; ++row) out[(size_t)row * K_INNER] = 0x3f80; // 1.0
+  uint32_t at[3];
+  for (int s = 0; s < 3; ++s) at[s] = stream_at(image, panels, s);
+#pragma omp parallel for num_threads(8) schedule(static)
+  for (int panel = 0; panel < panels; ++panel)
+    for (int step = 0; step < image.steps; ++step) {
+      // the stream of this step and the step index in the stream
+      int s = panel % 3, local = (panel / 3) * image.steps + step;
+      if (image.parts == 3) {
+        s = step < image.piece_steps[0] ? 0 : step < image.piece_steps[0] + image.piece_steps[1] ? 1 : 2;
+        const int first = s == 0 ? 0 : s == 1 ? image.piece_steps[0] : image.piece_steps[0] + image.piece_steps[1];
+        local = panel * image.piece_steps[s] + step - first;
+      }
+      uint16_t *tile = out + 2 * ((size_t)at[s] + (size_t)local * STEP_WORDS);
+      for (int r = 0; r < N_TILE; ++r) {
+        uint16_t *row = tile + r * K_INNER;
+        const int n = panel * N_TILE + r;
+        if (step == 0) {
+          std::memset(row, 0, K_INNER * 2);
+          row[0] = bias && n < n_bias ? bias[n] : 0;
+          continue;
+        }
+        for (int j = 0; j < K_INNER; ++j) row[j] = get(n, (step - 1) * K_INNER + j);
+      }
+    }
+}
+/// W as rows [N][k] bf16.
+inline void pack_rows(int k, uint8_t *dst, const uint16_t *w, const uint16_t *bias, int n_bias, int N) {
+  pack(k, dst, N, [&](int n, int kk) { return w[(size_t)n * k + kk]; }, bias, n_bias);
+}
+
+/// The sequence of a call.
+/// `y_block` > 0 (the plan's): y in column blocks. Column n of row r is at y[(n / y_block) y_block_pitch + r y_block + n % y_block]:
+/// each block of columns is a contiguous [rows][y_block] array (the reader of one block reads long runs). y_stride is not used then.
+inline void emit(npu_utils::npu_sequence &seq, const Plan &p, Bind x, Bind wb, Bind y, int x_stride = 0, int y_stride = 0, int y_block = 0,
+                 int y_block_pitch = 0) {
+  const Image &q = *p.image;
+  const uint32_t row_words = (uint32_t)q.row_words, xs = x_stride ? (uint32_t)x_stride / 2 : row_words;
+  const uint32_t y_width = (uint32_t)p.panels * (N_TILE / 2), ys = y_stride ? (uint32_t)y_stride / 2 : y_width;
+  if ((x_stride | y_stride) % 2 || xs < row_words || ys < y_width || xs >= (1u << 22) || ys >= (1u << 22))
+    throw std::invalid_argument(std::format("vmm: x_stride {} / y_stride {}: even, at least K {} / N {}", x_stride, y_stride, q.k, p.N));
+  const uint32_t block_words = (uint32_t)y_block / 2, pitch_words = (uint32_t)y_block_pitch / 2;
+  if (y_block && (y_block_pitch % 2 || y_block_pitch < p.L * y_block))
+    throw std::invalid_argument(std::format("vmm: y_block_pitch {}: even, at least L {} x y_block {}", y_block_pitch, p.L, y_block));
+  // the waves with the passes of the first wave are the full waves; plan() makes at most one more wave after them
+  int full_waves = 0;
+  for (const Wave &wave : p.waves) full_waves += wave.passes == p.waves[0].passes;
+
+  int passes_now = 1; // the passes that the W replay BDs have (the design: 1)
+  for (size_t w = 0; w < p.waves.size(); ++w) {
+    const Wave &wave = p.waves[w];
+    const uint32_t passes = (uint32_t)wave.passes, group = (uint32_t)wave.group;
+    // the y groups of the wave: `full` whole groups, then the last group of `last_panels` panels in buffer full % 2
+    const int last_panels = p.panels % wave.group ? p.panels % wave.group : wave.group, full = (p.panels - last_panels) / wave.group;
+    const int pairs = full / 2, last_buf = full % 2;
+    const uint32_t group_words = group * passes * CORES * Y_TILE_WORDS, row_group_words = group * (N_TILE / 2);
+    const uint32_t y_base = 0x800000u + (uint32_t)q.x_at + (uint32_t)CORES * passes * (uint32_t)q.block_words;
+    std::vector<npu_utils::uc_write32> resets, words;
+    for (int c = 0; c < COLS; ++c) {
+      auto reg = [&](uint32_t offset, uint32_t value) { words.push_back({seq.tile_addr(c, MEM_ROW, offset), value}); };
+      const uint32_t rows = (uint32_t)wave.rows[c];
+      if (w == 0) {
+        // every channel sits on its parking BD: reset, then release
+        std::vector<uint32_t> controls = {mt_s2mm_ctrl(mm_vp::MT_S2MM_X), mt_mm2s_ctrl(mm_vp::MT_MM2S_W), mt_mm2s_ctrl(mm_vp::MT_MM2S_Y)};
+        for (int s = 0; s < 3; ++s) controls.push_back(mt_s2mm_ctrl(mm_vp::MT_S2MM_W[s]));
+        for (int r = 0; r < CORES; ++r) controls.push_back(mt_mm2s_ctrl(mm_vp::MT_MM2S_X[r])), controls.push_back(mt_s2mm_ctrl(mm_vp::MT_S2MM_Y0 + r));
+        for (uint32_t control : controls) resets.push_back({seq.tile_addr(c, MEM_ROW, control), 2}), reg(control, 0);
+        for (int r = 0; r < CORES; ++r) {
+          const std::string rtp = std::format("{}_{}_{}", mm_vp::RTP_BUF_NAME, c, r);
+          words.push_back({seq.buffer_addr(rtp, mm_vp::RTP_IDX_ACT), (uint32_t)p.act});
+          words.push_back({seq.buffer_addr(rtp, mm_vp::RTP_IDX_STEPS), (uint32_t)q.steps});
+          words.push_back({seq.buffer_addr(rtp, mm_vp::RTP_IDX_TILES), (uint32_t)(p.panels * p.waves[0].passes)});
+          words.push_back({seq.buffer_addr(rtp, mm_vp::RTP_IDX_WAVES), (uint32_t)full_waves});
+          words.push_back({seq.buffer_addr(rtp, mm_vp::RTP_IDX_REST), (uint32_t)(full_waves < (int)p.waves.size() ? p.panels * p.waves.back().passes : 0)});
+        }
+      }
+      // x in: the length of the rows BD
+      reg(mt_s2mm_bd(mm_vp::MT_S2MM_X, mm_vp::BD_XIN_ROWS) + 4, bd_length(0, rows * row_words));
+      // W replay: a panel `passes` times (a dimension of step 0). BDs 1 .. 6: ring 1 -> 2 -> 3, one 4, two 5 -> 6.
+      if (wave.passes != passes_now) {
+        for (int bd = mm_vp::BD_WOUT_RING; bd <= mm_vp::BD_WOUT_TWO + 1; ++bd) {
+          const uint32_t at = mt_mm2s_bd(mm_vp::MT_MM2S_W, bd), steps = (uint32_t)q.steps;
+          const bool has_next = bd == 1 || bd == 2 || bd == 5;
+          reg(at + 4, bd_length(1, passes * steps * STEP_WORDS));
+          reg(at + 12, STEP_WORDS);
+          reg(at + 16, 0);
+          reg(at + 36, steps << 19 | (uint32_t)STEP_WORDS << 5);
+          reg(at + 40, has_next ? (uint32_t)(bd + 1) << 27 | kUseNext : 0u);
+        }
+      }
+      // The group buffer is row major: [pass][core][64 rows][group x 32 words], so the rows of a column are in order.
+      // y in: the tile of (panel g, pass, core r) is a [64 rows][32 words] stream; each row piece goes to its row.
+      // y out: the rows as they are (row major y), or block by block, all rows of a block in one run (y in column blocks).
+      // Every word of these BDs that depends on the call.
+      struct YBd {
+        int bd, buf, panels, next;
+        bool used;
+      };
+      const YBd y_bds[] = {{mm_vp::BD_Y_PAIR, 0, wave.group, mm_vp::BD_Y_PAIR + 1, pairs > 0}, {mm_vp::BD_Y_PAIR + 1, 1, wave.group, 0, pairs > 0},
+                           {mm_vp::BD_Y_SINGLE, 0, wave.group, 0, full % 2 == 1}, {mm_vp::BD_Y_LAST + last_buf, last_buf, last_panels, 0, true}};
+      for (const YBd &b : y_bds) {
+        if (!b.used) continue;
+        const uint32_t base = y_base + (uint32_t)b.buf * group_words, next = b.next ? (uint32_t)b.next << 27 | kUseNext : 0u;
+        const uint32_t piece = (uint32_t)b.panels * (N_TILE / 2); // int32 of a row of this group
+        for (int r = 0; r < CORES; ++r) {
+          const uint32_t at = mt_s2mm_bd(mm_vp::MT_S2MM_Y0 + r, b.bd);
+          reg(at, base + (uint32_t)r * L_TILE * piece);
+          reg(at + 4, bd_length(1, (uint32_t)b.panels * passes * Y_TILE_WORDS));
+          reg(at + 12, piece);                                      // a row
+          reg(at + 16, (uint32_t)(CORES * L_TILE) * piece);         // a pass
+          reg(at + 20, N_TILE / 2);                                 // a panel
+          reg(at + 36, (uint32_t)L_TILE << 19 | (uint32_t)(N_TILE / 2) << 5);
+          reg(at + 40, next | passes << 14);
+        }
+        const uint32_t at = mt_mm2s_bd(mm_vp::MT_MM2S_Y, b.bd);
+        const bool last = b.bd >= mm_vp::BD_Y_LAST;
+        reg(at, base);
+        reg(at + 4, bd_length(CORES, rows * piece));
+        reg(at + 12, piece);                                        // a row
+        reg(at + 16, block_words);                                  // a block
+        reg(at + 24, last ? 0u : kNoTlast);
+        reg(at + 36, y_block ? rows << 19 | block_words << 5 : 0u); // row major: one run
+        reg(at + 40, next);
+      }
+      const uint32_t y_last = (uint32_t)(mm_vp::BD_Y_LAST + last_buf);
+      const int y_out = mm_vp::MT_MM2S_Y;
+
+      // the tasks: x in, W in, W replay, y in, y out (the x replay waits for x: below)
+      reg(mt_s2mm_ctrl(mm_vp::MT_S2MM_X) + 4, task(w == 0 ? mm_vp::BD_XIN_HEAD : mm_vp::BD_XIN_ROWS, 1));
+      for (int s = 0; s < 3; ++s)
+        if (stream_pieces(q, p.panels, s)) reg(mt_s2mm_ctrl(mm_vp::MT_S2MM_W[s]) + 4, task(mm_vp::BD_WIN, stream_pieces(q, p.panels, s)));
+      const int rings = q.parts == 1 ? p.panels / 3 : p.panels, ring_rest = q.parts == 1 ? p.panels % 3 : 0;
+      if (rings) reg(mt_mm2s_ctrl(mm_vp::MT_MM2S_W) + 4, task(mm_vp::BD_WOUT_RING, rings));
+      if (ring_rest) reg(mt_mm2s_ctrl(mm_vp::MT_MM2S_W) + 4, task(ring_rest == 1 ? mm_vp::BD_WOUT_ONE : mm_vp::BD_WOUT_TWO, 1));
+      std::vector<uint32_t> y_queues = {mt_mm2s_ctrl(y_out) + 4};
+      for (int r = 0; r < CORES; ++r) y_queues.push_back(mt_s2mm_ctrl(mm_vp::MT_S2MM_Y0 + r) + 4);
+      for (uint32_t queue : y_queues) {
+        if (pairs) reg(queue, task(mm_vp::BD_Y_PAIR, pairs));
+        if (full % 2) reg(queue, task(mm_vp::BD_Y_SINGLE, 1));
+        reg(queue, task((int)y_last, 1));
+      }
+    }
+    passes_now = wave.passes;
+    if (!resets.empty()) seq.npu_write32_chain(resets);
+    seq.npu_write32_chain(words);
+    if (w == 0)
+      for (int c = 0; c < COLS; ++c)
+        for (int r = 0; r < CORES; ++r) seq.lock_release(std::format("{}_{}_{}", mm_vp::GO_LOCK_NAME, c, r), 1);
+
+    // the shim BDs of the wave: head tiles (first wave) and x, the W stream, y
+    std_ops::BdBatch batch(seq);
+    for (int c = 0; c < COLS; ++c) {
+      const uint32_t rows = (uint32_t)wave.rows[c], row0 = (uint32_t)wave.row0[c];
+      const npu_utils::shim_channel x_channel{c, dma_dir::mm2s, mm_vp::SHIM_MM2S_X}, out{c, dma_dir::s2mm, mm_vp::SHIM_S2MM_OUT};
+      if (w == 0) batch.copy(x_channel, mm_vp::SHIM_BD_HEAD, Dtype::i32, wb, 0, {1, 1, (uint32_t)CORES, (uint32_t)HEAD_WORDS}, {0, 0, (uint32_t)HEAD_WORDS, 1});
+      batch.copy(x_channel, mm_vp::SHIM_BD_X, Dtype::i32, x, row0 * xs, {1, 1, rows, row_words}, {0, 0, xs, 1}, true);
+      const uint32_t pieces = (uint32_t)stream_pieces(q, p.panels, c), piece_words = (uint32_t)q.piece_steps[c] * STEP_WORDS;
+      if (pieces)
+        batch.copy({c, dma_dir::mm2s, mm_vp::SHIM_MM2S_W}, mm_vp::SHIM_BD_W, Dtype::i32, wb, stream_at(q, p.panels, c),
+                   {1, pieces, (uint32_t)q.piece_steps[c], (uint32_t)STEP_WORDS}, {0, piece_words, (uint32_t)STEP_WORDS, 1});
+      if (y_block) {
+        // a group comes block by block, a block as all its rows: one run into each block array
+        const uint32_t group_blocks = row_group_words / block_words, last_blocks = (uint32_t)last_panels * (N_TILE / 2) / block_words;
+        if (full)
+          batch.copy(out, mm_vp::SHIM_BD_OUT, Dtype::i32, y, row0 * block_words, {1, (uint32_t)full * group_blocks, rows, block_words},
+                     {0, pitch_words, block_words, 1});
+        batch.copy(out, mm_vp::SHIM_BD_OUT + 1, Dtype::i32, y, (uint32_t)full * group_blocks * pitch_words + row0 * block_words,
+                   {1, last_blocks, rows, block_words}, {0, pitch_words, block_words, 1}, true);
+        continue;
+      }
+      if (full)
+        batch.copy(out, mm_vp::SHIM_BD_OUT, Dtype::i32, y, row0 * ys, {1, (uint32_t)full, rows, row_group_words}, {0, row_group_words, ys, 1});
+      batch.copy(out, mm_vp::SHIM_BD_OUT + 1, Dtype::i32, y, row0 * ys + (uint32_t)full * row_group_words,
+                 {1, 1, rows, (uint32_t)last_panels * (N_TILE / 2)}, {0, 0, ys, 1}, true);
+    }
+    batch.emit();
+
+    // x is in the mem tiles: the x replay of each core, `panels` times the chain of `passes` [head tile, x tile]
+    for (int c = 0; c < COLS; ++c) seq.npu_dma_wait({c, dma_dir::mm2s, mm_vp::SHIM_MM2S_X});
+    std::vector<npu_utils::uc_write32> replays;
+    for (int c = 0; c < COLS; ++c)
+      for (int r = 0; r < CORES; ++r)
+        replays.push_back({seq.tile_addr(c, MEM_ROW, mt_mm2s_ctrl(mm_vp::MT_MM2S_X[r]) + 4), task(1 + wave.passes * (wave.passes - 1), p.panels)});
+    seq.npu_write32_chain(replays);
+    for (int c = 0; c < COLS; ++c) seq.npu_dma_wait({c, dma_dir::s2mm, mm_vp::SHIM_S2MM_OUT});
+  }
+}
+
+/// emit as an app's op (image vmm/<the image of K>).
+struct metadata : npu_utils::npu_metadata {
+  metadata(int k, int L, int N, Act act, Bind x, Bind wb, Bind y, int x_stride = 0, int y_stride = 0, int y_block = 0, int y_block_pitch = 0)
+      : npu_metadata(std::string("mm/") + plan(k, L, N, act, y_block).name(), seq_gen), k(k), L(L), N(N), act(act), x(x), wb(wb), y(y),
+        x_stride(x_stride), y_stride(y_stride), y_block(y_block), y_block_pitch(y_block_pitch) { rerun = true; }
+  int k, L, N;
+  Act act;
+  Bind x, wb, y;
+  int x_stride, y_stride, y_block, y_block_pitch;
+  static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
+    const metadata &op = npu_utils::metadata_cast<metadata>(meta);
+    emit(seq, plan(op.k, op.L, op.N, op.act, op.y_block), op.x, op.wb, op.y, op.x_stride, op.y_stride, op.y_block, op.y_block_pitch);
+  }
+};
+
+} // namespace mm_v
+
+
