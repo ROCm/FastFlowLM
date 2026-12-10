@@ -1032,8 +1032,9 @@ void RestHandler::handle_systemone_models(std::function<void(const json&)> send_
         // what upstream d3_server's /v1/models states: the input limit, the modalities and the image budget
         json entry = {{"id", this->decision_engine->model_tag()}, {"object", "model"}, {"api", "systemone"},
                       {"max_input_tokens", this->decision_engine->max_input_tokens()},
-                      {"modalities", this->decision_engine->modalities()},
-                      {"image_max_pixels", flm::d3::IMAGE_MAX_PIXELS}};
+                      {"modalities", this->decision_engine->modalities()}};
+        if (this->decision_engine->reads_d3_requests()) entry["image_max_pixels"] = flm::d3::IMAGE_MAX_PIXELS;
+        else entry["question_types"] = this->decision_engine->question_types();   // d1: its own schema
         if (const auto video = this->decision_engine->video_limits(); !video.is_null()) entry["video"] = video;
         if (this->decision_engine->composed_requests()) {
             // d3:turbo: what its runtime declares (decision_config.json systemone) and this build answers
@@ -1054,7 +1055,7 @@ void RestHandler::handle_systemone(const std::string& raw_body,
     json reply;
     if (!this->decision_engine) {
         reply["__http_status"] = 404;
-        reply["__http_body"] = {{"detail", "no decision model is loaded; start the server with --decision d3:edge, d3:lite, d3:nano, d3:mini, d3:flash, d3:turbo or d3:ultra"}};
+        reply["__http_body"] = {{"detail", "no decision model is loaded; start the server with --decision d3:edge, d3:lite, d3:nano, d3:mini, d3:flash, d3:turbo, d3:ultra or d1-omni:2b"}};
         send_response(reply);
         return;
     }
@@ -2009,6 +2010,11 @@ bool RestHandler::evaluate_auto_route(
     }
     if (!this->decision_engine) {
         out.decision_fallback_reason = "no_decision_model";
+        return finish_sync(std::move(out));
+    }
+    if (!this->decision_engine->reads_d3_requests()) {
+        // the route asks d3 questions; a d1 checkpoint reads another schema
+        out.decision_fallback_reason = "decision_model_not_d3";
         return finish_sync(std::move(out));
     }
     if (cancellation_token && cancellation_token->cancelled()) {

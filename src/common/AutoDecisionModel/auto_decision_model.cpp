@@ -10,6 +10,7 @@
 #include <fstream>
 #include <sstream>
 
+#include "AutoDecisionModel/d1_decision_model.hpp"
 #include "AutoDecisionModel/d3_engine_adapter.hpp"
 #include "image_process_utils/imageproc.hpp"
 #include "minja/chat-template.hpp"
@@ -19,7 +20,11 @@
 #include "video/video_input.hpp"
 #endif
 
-std::unordered_set<std::string> decisionModelTags = {"d3:edge", "d3:lite", "d3:nano", "d3:mini", "d3:flash", "d3:turbo", "d3:ultra"};
+std::unordered_set<std::string> decisionModelTags = {"d3:edge", "d3:lite", "d3:nano", "d3:mini", "d3:flash", "d3:turbo", "d3:ultra",
+                                                      "d1-omni:2b"};
+
+/// d1 checkpoints (D1DecisionModel): the d1 request schema, not d3's.
+static bool is_d1_tag(const std::string& tag) { return tag.rfind("d1-", 0) == 0 || tag.rfind("d1:", 0) == 0; }
 
 /// Decision models whose warmup passes are skipped: one 2,048-row pass of a 27B backbone is minutes of
 /// NPU time, far more than the first-request latency it would hide. D3_WARMUP=1 / 0 overrides per run.
@@ -198,6 +203,12 @@ std::vector<int> AutoDecisionModel::encode(const std::string& text) {
 void AutoDecisionModel::load_model(const std::string& model_path, const nlohmann::json& model_info,
                                    bool enable_preemption) {
     (void)model_info;
+    if (is_d1_tag(tag_)) {
+        d1_ = std::make_unique<D1DecisionModel>(npu_device_inst_, tag_);
+        d1_->load_model(model_path, enable_preemption);
+        name_ = std::filesystem::path(model_path).filename().string();
+        return;
+    }
     namespace fs = std::filesystem;
     const fs::path root(model_path);
     header_print("FLM", "Loading decision model: " << model_path);
@@ -473,6 +484,7 @@ std::map<std::string, std::vector<double>> AutoDecisionModel::run_state_once(con
 }
 
 DecisionReply AutoDecisionModel::system_one(const std::string& raw_body) {
+    if (d1_) return d1_->system_one(raw_body);
     DecisionReply reply;
     flm::d3::PyValue body;
     try {
@@ -588,11 +600,13 @@ DecisionReply AutoDecisionModel::system_one(const std::string& raw_body) {
 }
 
 nlohmann::json AutoDecisionModel::modalities() const {
+    if (d1_) return d1_->modalities();
     // what this build reads: text and images; video in the state when the build has the decoder (FLM_VIDEO_FFMPEG)
     return video_ ? nlohmann::json::array({"text", "image", "video"}) : nlohmann::json::array({"text", "image"});
 }
 
 std::vector<std::string> AutoDecisionModel::question_types() const {
+    if (d1_) return d1_->question_types();
     std::vector<std::string> out;
     if (!composed_) return out;
     for (const auto& t : composed_config_.question_types) out.push_back(t);
@@ -702,6 +716,7 @@ DecisionReply AutoDecisionModel::system_one_composed(const flm::d3::PyValue& bod
 }
 
 void AutoDecisionModel::warmup() {
+    if (d1_) return d1_->warmup();
     // One pass per GEMM row bucket typical requests land in: 2,048 rows (several questions packed),
     // 1,024 and 512 (one question). The engine keeps each bucket's instruction sequences for its
     // lifetime and the scratch of buckets that fit one 4,096-row pass together (these three do), so

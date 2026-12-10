@@ -1,5 +1,6 @@
 /// \file auto_decision_model.hpp
-/// \brief AutoDecisionModel: System One decisions (`POST /v1/systemone`) from a d3 decision model.
+/// \brief AutoDecisionModel: System One decisions (`POST /v1/systemone`) from a d3 decision model
+///        (a d1 checkpoint is served by D1DecisionModel, d1_decision_model.hpp).
 /// \note  The engine (d3_npu, flm-dev-kit/FLM_DLL) returns one final-norm hidden row per question; everything else
 ///        -- request checks, the prompt, tokenization, the 255-way readout and the answer objects --
 ///        is the d3 contract in src/common/decision, which reproduces the upstream package
@@ -28,6 +29,7 @@
 #include "video/video_input.hpp"
 
 struct d3_image_payload;   // models/d3/flm/aie2p/d3_npu.hpp
+class D1DecisionModel;     // AutoDecisionModel/d1_decision_model.hpp
 
 extern std::unordered_set<std::string> decisionModelTags;
 
@@ -65,6 +67,8 @@ public:
     const std::string& model_name() const { return name_; }
     const std::string& model_tag() const { return tag_; }
     int max_input_tokens() const { return MAX_INPUT_TOKENS; }
+    /// d3 checkpoints read the d3 request schema (the auto-route payload); d1 checkpoints (d1-omni:2b) read d1's own.
+    bool reads_d3_requests() const { return d1_ == nullptr; }
 
     /// What `GET /v1/systemone/models` reports for this checkpoint (what this build runs, not a fixed list).
     nlohmann::json modalities() const;
@@ -100,6 +104,7 @@ private:
     std::function<std::shared_ptr<const flm::d3::video::VideoClip>(size_t, const flm::d3::PyValue&)> video_loader_;
     flm::d3::video::VideoLoadOptions video_options_;   //!< the decoder, limits and image reader of `videos`
     int dump_count_ = 0;           //!< D3_DUMP_PIXELS: requests dumped so far
+    std::unique_ptr<D1DecisionModel> d1_;   //!< a d1 checkpoint: every call goes to it
 
     std::vector<int> encode(const std::string& text);
     DecisionReply system_one_composed(const flm::d3::PyValue& body);
