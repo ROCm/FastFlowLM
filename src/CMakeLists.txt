@@ -614,6 +614,7 @@ list(APPEND FLM_ENGINE_LINK_LIBS
     minicpm_ocr_npu
     minicpm_v_4_7_moe_npu
     minicpm_v_4_7_bf16_npu
+    minicpm_v_4_7_q80_npu
     qwen3_5_omni_npu
     qwen3_6_moe_npu
     qwen3_8mtp_npu

@@ -93,6 +93,32 @@ inline std::string summary(const std::string& body) {
 	return line.dump();
 }
 
+/// summary(body) of a body that is already parsed (json or ordered_json): the same line, without parsing the body a second time
+template <class Json>
+inline std::string summary_of(const Json& parsed) {
+	using json = nlohmann::json;
+	const auto brief = [](const Json& value) -> json {
+		if (value.is_array()) return "<" + std::to_string(value.size()) + " items>";
+		if (value.is_object()) return "<" + std::to_string(value.size()) + " keys>";
+		if (value.is_string()) return hidden(value.template get_ref<const std::string&>());
+		return json(value);
+	};
+	if (!parsed.is_object()) return brief(parsed).dump();
+	json line = json::object();
+	size_t unnamed = 0;
+	for (const auto& [key, value] : parsed.items()) {
+		if (!is_name(key, 40)) {
+			++unnamed;
+		} else if (value.is_string() && key == "model" && is_name(value.template get_ref<const std::string&>(), 64)) {
+			line[key] = value.template get_ref<const std::string&>();
+		} else {
+			line[key] = brief(value);
+		}
+	}
+	if (unnamed) line["<other parameters>"] = unnamed;
+	return line.dump();
+}
+
 /// a request target for the log: without `keep_content` its query ("?" and what follows) is left out, as a
 /// client can put text there
 inline std::string target(std::string_view request_target, bool keep_content) {
