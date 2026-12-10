@@ -16,7 +16,6 @@ Qwen3::Qwen3(flm_rt::device* npu_device_inst) : AutoModel(npu_device_inst, "Qwen
 std::unique_ptr<AutoModel> Qwen3::make_prompt_renderer() const {
     if (!chat_tmpl) return {};
     auto host = std::make_unique<Qwen3>(nullptr);
-    host->current_model = current_model;
     host->chat_tmpl = std::make_unique<minja::chat_template>(
         chat_tmpl->source(), chat_tmpl->bos_token(), chat_tmpl->eos_token());
     host->extra_context = extra_context;
@@ -94,7 +93,7 @@ bool Qwen3::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::
     // Prefix slots. With thinking off the template's empty think block is left out of the prefill (decode() feeds it),
     // because the next turn does not render it; with thinking on the generation prompt is how the next turn renders the reply.
     // A continued message keeps all its tokens: they are the client's text, not the generation prompt.
-    const size_t trim_tokens = this->prompt_trim_tokens(meta_info.continue_final_message);
+    const size_t trim_tokens = (this->enable_think || meta_info.continue_final_message) ? 0 : 4;
     if (this->_prefix_slot_mode(meta_info, tokens.size(), trim_tokens)) {
         try {
             return this->_prefix_text_insert(meta_info, tokens, trim_tokens, "<|im_start|>user", is_cancelled, input.requested_max_new_tokens);
@@ -175,7 +174,7 @@ std::string Qwen3::decode(chat_meta_info_t& meta_info, int length_limit, std::os
     if(!enable_think && !meta_info.continue_final_message) {
         // The empty think block insert() trimmed is decoded here, four steps
         // the context has to have room for.
-        if (this->total_tokens + this->generate_engine_lead(meta_info.continue_final_message) >= decode_cap) {
+        if (this->total_tokens + 4 >= decode_cap) {
             header_print("WARNING", "Max length reached, stopping generation...");
             meta_info.stop_reason = MAX_LENGTH_REACHED;
             return result;

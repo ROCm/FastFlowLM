@@ -64,6 +64,11 @@ std::unique_ptr<AutoModel> Qwen3_5VL::make_prompt_renderer() const {
     return host;
 }
 
+bool Qwen3_5VL::validate_text_prompt_tokens(const std::vector<int>& tokens) const {
+    constexpr int image_soft_token_id = 248056;
+    return std::find(tokens.begin(), tokens.end(), image_soft_token_id) == tokens.end();
+}
+
 void Qwen3_5VL::load_model(std::string model_path, json model_info, int default_context_length, bool enable_preemption, const std::string& backend) {
     this->_shared_load_backend(model_path, model_info, default_context_length, enable_preemption, backend);
     this->qwen4_template_ = this->lm_config->get<std::string>("model_type", "") == "qwen4_moe";
@@ -419,6 +424,10 @@ bool Qwen3_5VL::_build_tokens(chat_meta_info_t& meta_info, lm_uniform_input_t& i
         templated_text = this->apply_chat_template(messages);
     }
     std::vector<int> tokens_init = this->tokenizer->encode(templated_text);
+    if (image_payload.images.empty() && !this->validate_text_prompt_tokens(tokens_init)) {
+        throw ModelRequestError(400, false, "the prompt has more image placeholders than images",
+                                "invalid_request_error");
+    }
 
     // update the tokens to include the image tokens
     tokens.clear();

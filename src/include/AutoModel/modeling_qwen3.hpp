@@ -45,12 +45,6 @@ public:
     bool tools_enabled() const override {
         return this->enable_tool;
     }
-    size_t prompt_trim_tokens(bool continue_final_message) const override {
-        return (this->enable_think || continue_final_message) ? 0 : 4;
-    }
-    size_t generate_engine_lead(bool continue_final_message) const override {
-        return (this->enable_think || continue_final_message) ? 0 : 4;
-    }
 
     /// \brief Override configure_parameter to handle Qwen3-specific parameters
     bool configure_parameter(std::string parameter_name, const std::any& value) override {

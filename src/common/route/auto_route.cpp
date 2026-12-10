@@ -505,24 +505,20 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
         if (c.context_fit.has_value()) {
             const auto& fit = *c.context_fit;
             ctx_source = fit.source;
-            if (fit.source == ContextCheckSource::Exact) {
+            if (!fit.rejection_deficit.empty()) {
+                deficits.push_back(fit.rejection_deficit);
+            } else if (fit.source == ContextCheckSource::Exact) {
                 eval_prompt_tokens = fit.prompt_tokens;
                 eval_max_output_tokens = fit.max_output_tokens;
-                if (fit.fits.has_value()) {
-                    ctx_ok = *fit.fits;
-                } else if (fit.max_output_tokens.has_value()) {
+                if (fit.max_output_tokens.has_value()) {
                     ctx_ok = *fit.max_output_tokens >= exact_req_out;
                 } else if (c.context_length > 0 && fit.prompt_tokens.has_value()) {
                     ctx_ok = (*fit.prompt_tokens + exact_req_out) <= c.context_length;
                 }
                 if (!ctx_ok) any_exact_context_miss = true;
-            } else {
+            } else if (c.context_length > 0) {
                 const long long est_prompt = fit.prompt_tokens.value_or(signals.estimated_prompt_tokens);
-                if (fit.fits.has_value()) {
-                    ctx_ok = *fit.fits;
-                } else if (c.context_length > 0) {
-                    ctx_ok = (est_prompt + req_out) <= c.context_length;
-                }
+                ctx_ok = (est_prompt + req_out) <= c.context_length;
                 if (!ctx_ok) any_estimated_context_miss = true;
             }
         } else if (c.context_length > 0) {

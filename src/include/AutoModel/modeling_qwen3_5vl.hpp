@@ -147,6 +147,7 @@ public:
     size_t generate_engine_lead(bool continue_final_message) const override {
         return (continue_final_message || this->qwen4_template_) ? 0 : 4;
     }
+    bool validate_text_prompt_tokens(const std::vector<int>& tokens) const override;
 
     /// \brief Configure a parameter with type-erased value
 	/// \param parameter_name the name of the parameter
