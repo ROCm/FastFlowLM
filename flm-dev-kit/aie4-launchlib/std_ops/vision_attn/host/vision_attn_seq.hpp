@@ -251,7 +251,7 @@ inline void sequence(npu_utils::npu_sequence &seq, int S, int R, Bind q, Bind kv
         continue;
       const auto [h, g, n] = pieces[c][p];
       check_base("out", S, R, out, ((uint64_t)g * GROUP_ROWS * o_row + (uint64_t)h * HEAD_DIM) * 2);
-      shim_copy(seq, {c, dma_dir::s2mm, SHIM_O}, BD_O + p, Dtype::bf16, out, g * GROUP_ROWS * o_row + h * HEAD_DIM,
+      batch.copy({c, dma_dir::s2mm, SHIM_O}, BD_O + p, Dtype::bf16, out, g * GROUP_ROWS * o_row + h * HEAD_DIM,
                  {1, n, GROUP_ROWS, HEAD_DIM}, {0, (uint32_t)GROUP_ROWS * o_row, (uint32_t)o_row, 1}, false, false);
     }
   std::vector<npu_utils::uc_op> kv_pushes;

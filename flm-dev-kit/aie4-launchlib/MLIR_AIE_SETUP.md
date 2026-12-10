@@ -209,7 +209,9 @@ Other notes:
 ## 7. Status (2026-12-10)
 
 mlir-aie `d3a1786` + Peano `1ebbbcbd`, std_ops at `21e0ae273`: all 51 packages
-build. NPU test of all 51: running (see the commit that updates this line).
+build. NPU test: all 51 pass. 49 passed in the full run; `vision_attn` and `mm`
+(its `test_vision` chain) hung on the first `vision_attn_row` call until the
+host fix in `vision_attn_seq.hpp` (an S2MM BD was pushed twice), then passed.
 shdu's run of `8e7b4d691` with mlir-aie `44b0d81d8c3` + Peano `1ebbbcbd`: all 41
 packages of that time passed.
 
