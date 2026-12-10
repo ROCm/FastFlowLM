@@ -873,7 +873,7 @@ std::optional<json> RestHandler::chat_model_error(const std::string& model_tag) 
         std::string message;
         if (family == "d3") {
             message = "Model '" + tag + "' is a decision model, not a chat model; use POST /v1/systemone.";
-        } else if (family == "whisper-v3") {
+        } else if (flm::is_whisper_family(family)) {
             message = "Model '" + tag + "' is a transcription model, not a chat model; use POST /v1/audio/transcriptions.";
         } else {
             message = "Model '" + tag + "' does not support chat completions.";

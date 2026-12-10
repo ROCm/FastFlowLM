@@ -10,6 +10,7 @@
 #include "AutoModel/backend_contract.hpp"
 #include "AutoModel/context_length.hpp"
 #include "AutoModel/model_catalog_overlay.hpp"
+#include "whisper/whisper_family.hpp"
 #include "nlohmann/json.hpp"
 #include <algorithm>
 #include <iostream>
@@ -250,7 +251,7 @@ class model_list {
             };
 
             for (const auto& [model_type, model_subset] : this->config["models"].items()) {
-                if (model_type == "whisper-v3") continue;
+                if (flm::is_whisper_family(model_type)) continue;
                 else if (model_type == "embed-gemma") continue;
                 else if (model_type == "d3") continue;   // decision models answer /v1/systemone only
                 for (const auto& [size, model_info] : model_subset.items()) {
@@ -326,7 +327,7 @@ class model_list {
                 record.embedding = true;
                 return record;
             }
-            if (family == "whisper-v3" || family == "r2t2") {   // transcription only
+            if (flm::is_whisper_family(family) || family == "r2t2") {   // transcription only
                 record.audio = true;
                 return record;
             }
@@ -382,7 +383,7 @@ class model_list {
             std::time_t now = std::time(nullptr);
 
             for (const auto& [model_type, model_subset] : this->config["models"].items()) {
-                if (model_type == "whisper-v3") continue;
+                if (flm::is_whisper_family(model_type)) continue;
                 else if (model_type == "embed-gemma") continue;
                 else if (model_type == "d3") continue;   // decision models answer /v1/systemone only
                 for (const auto& [size, catalog_entry] : model_subset.items()) {

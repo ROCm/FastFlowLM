@@ -61,6 +61,7 @@ inline void print_help(po::options_description& general) {
     std::cout << "\tflm serve llama3.2:1b --embed embed-gemma:300m" << std::endl;
     std::cout << "\tflm serve --model-dir C:\\models\\Qwen3-VL-4B-NPU2 --family qwen3vl" << std::endl;
     std::cout << "\tflm serve -a whisper-v3:turbo" << std::endl;
+    std::cout << "\tflm serve -a whisper:medium" << std::endl;
     std::cout << "\tflm serve -e embed-gemma:300m" << std::endl;
     std::cout << "\tflm serve llama3.2:1b --modelscope 1" << std::endl;
     std::cout << "\tflm serve qwen3vl-it:4b --img-pre-resize 1" << std::endl;
@@ -89,7 +90,7 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
             ("pmode", po::value<std::string>(&parsed_args.power_mode)->default_value("performance"),
              "Set power mode: powersaver, balanced, performance, turbo")
             ("asr,a", po::value<std::string>(&asr_arg)->default_value("0"),
-             "ASR model to load: a model tag (e.g. whisper-v3:turbo), 1 = the default ASR model, 0 = none")
+             "ASR model to load: a model tag (e.g. whisper-v3:turbo, whisper:medium), 1 = the default ASR model (whisper-v3:turbo), 0 = none")
             ("embed,e", po::value<std::string>(&embed_arg)->default_value("0"),
             "Embedding model to load: a model tag (e.g. embed-gemma:300m), 1 = the default embedding model, 0 = none")
             ("decision,d", po::value<std::string>(&parsed_args.decision)->default_value(""),

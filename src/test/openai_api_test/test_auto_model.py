@@ -146,6 +146,8 @@ def q3_wrong_kind_chat_refusals(api: Api) -> None:
         ("d3", "/v1/systemone"),
         ("whisper-v3:turbo", "/v1/audio/transcriptions"),
         ("whisper-v3", "/v1/audio/transcriptions"),
+        ("whisper:medium", "/v1/audio/transcriptions"),
+        ("whisper", "/v1/audio/transcriptions"),
         ("embed-gemma:300m", "embedding model"),
     ]
     cases = [(tag, hint if is_aie2p else None) for tag, hint in known_non_chat]
