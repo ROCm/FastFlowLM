@@ -11,6 +11,7 @@
 #include "utils/debug_utils.hpp"
 #include "utils/json_log.hpp"
 #include "utils/log_privacy.hpp"
+#include "utils/flm_profile.hpp"
 #include <sstream>
 #include <thread>
 #include <iostream>
@@ -255,6 +256,7 @@ void HttpSession::read_request() {
                 return;
             }
             self->clear_deadline();
+            flm_prof::point("srv.header_read");
             if (ec || self->parser_->is_done()) self->on_read(ec, self->server_.cors);
             else self->read_body(self->server_.cors);
         }));
@@ -359,6 +361,7 @@ void HttpSession::on_read(beast::error_code ec, bool cors) {
     if (connection_released_.load()) return;
     if (ec && ec != http::error::body_limit) { finish(true); return; }
     req_ = parser_->release();
+    flm_prof::point("srv.body_read", "bytes=" + std::to_string(req_.body().size()));
     if (ec == http::error::body_limit) {
         std::string().swap(req_.body()); // do not retain a partial upload while draining the socket
         res_.version(11);
@@ -383,6 +386,7 @@ void HttpSession::on_read(beast::error_code ec, bool cors) {
 ///@brief handle request
 
 void HttpSession::handle_request(bool cors, const std::shared_ptr<AcceleratorRequestCompletionGuard>& request_use) {
+    flm_prof::point("srv.worker_start");
     // --- Origin and Host checks, before anything else (preflight included) ---
     // A web page may send "simple" requests here without a preflight, and they have effects
     // (/api/pull, /api/cancel, model switches) even when the page cannot read the reply. A page
@@ -531,6 +535,7 @@ void HttpSession::write_response(bool preflight) {
         self->arm_deadline(self->server_.write_timeout_);
         http::async_write(self->socket_, self->res_, net::bind_executor(self->strand_,
             [self](beast::error_code ec, size_t) {
+                flm_prof::point("srv.response_written", "bytes=" + std::to_string(self->res_.body().size()));
                 if (!ec && !self->connection_released_.load() && self->keep_alive_.load()) {
                     self->clear_deadline();
                     self->request_part_done();
@@ -757,6 +762,7 @@ void WebServer::stop() {
     // Keep processing socket completions until even the last waiting producer returns.
     workers_->join();
     turn_workers_.join();
+    if (batch_workers_) batch_workers_->join();
     io_work_.reset();
     
     // Wait for all I/O threads to finish
@@ -849,6 +855,13 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
     header_print("LOG", "Version: " << req.version());
     header_print("LOG", "Keep-Alive: " << req.keep_alive());
     bool is_json = false;
+    // FLM_MINICPM_V_PARSE_ONCE=1: a JSON chat body is parsed once, here, and its log line is made from that parse (same text)
+    static const bool parse_once = [] { const char* e = std::getenv("FLM_MINICPM_V_PARSE_ONCE"); return e && std::atoi(e) != 0; }();
+    const bool chat_route = parse_once && classify_chat_ && std::string(req.method_string()) == "POST" &&
+        flm::http_guard::route_path(std::string_view(req.target().data(), req.target().size())) == "/v1/chat/completions";
+    bool chat_parsed = false;
+    std::exception_ptr chat_parse_error;
+    const auto prof_log_start = flm_prof::now();
     try {
         if (!req.body().empty()) {
             std::string content_type = std::string(req[http::field::content_type]);
@@ -860,6 +873,16 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
                 if (log_content) {
                     // cut long strings (image / audio data) as they are read: never logged, nor copied, whole
                     brief_print_message_request(json_log::parse(req.body()));
+                } else if (chat_route) {
+                    chat_parsed = true;
+                    try {
+                        session->chat_request.body = json::parse(req.body());
+                    } catch (...) {
+                        chat_parse_error = std::current_exception();
+                        throw;
+                    }
+                    header_print("LOG", "Body (" << req.body().size() << " bytes; FLM_LOG_CONTENT=1 shows the text): "
+                                            << json_log::summary_of(session->chat_request.body));
                 } else {
                     header_print("LOG", "Body (" << req.body().size() << " bytes; FLM_LOG_CONTENT=1 shows the text): "
                                             << json_log::summary(req.body()));
@@ -874,6 +897,7 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
         header_print("LOG", "Error parsing request body: " + json_log::what(e, log_content));
     }
 
+    flm_prof::since("srv.log_body", prof_log_start);
     // Route lookup
     // Routes match on the path alone: "/v1/models?x=1" and "/v1/models/" are "/v1/models".
     const std::string path = flm::http_guard::route_path(std::string_view(req.target().data(), req.target().size()));
@@ -892,8 +916,8 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
     const bool needs_npu = requires_npu_access(std::string(req.method_string()), path);
     const bool is_chat = key == "POST /v1/chat/completions" && classify_chat_;
     const bool is_route_preview = key == "POST /v1/route";
-    std::exception_ptr chat_parse_error;
-    if (is_chat && !req.body().empty()) {
+    if (is_chat && !req.body().empty() && !chat_parsed) {
+        flm_prof::scope prof_parse("srv.json_parse");
         try {
             session->chat_request.body = json::parse(req.body());
         } catch (...) {
@@ -912,18 +936,24 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
     using Target = AcceleratorRequestCoordinator::Target;
     auto process_task = [this, it, route_proto, req_ptr, res_ptr, session, needs_npu, path, is_json, is_chat,
                          is_route_preview, cancellation_token, request_use,
-                         chat_parse_error](Target target, bool is_deferred) {
+                         chat_parse_error](Target target, bool is_deferred, bool shared) {
         auto& req_ref = *req_ptr;
         auto& res_ref = *res_ptr;
-        AcceleratorRequestCompletionGuard completion([this, needs_npu, target] {
-            if (needs_npu) npu_request_coordinator_.complete(target);
+        flm_prof::point("srv.task_start");
+        AcceleratorRequestCompletionGuard completion([this, needs_npu, target, shared] {
+            if (!needs_npu) return;
+            if (shared) npu_request_coordinator_.complete_shared(target);
+            else npu_request_coordinator_.complete(target);
         });
         if (!running) return;
         if (cancellation_token->cancelled()) {
             session->close_connection();
             return;
         }
-        if (is_chat) session->chat_request.target = target;
+        if (is_chat) {
+            session->chat_request.target = target;
+            session->chat_request.batched = shared;
+        }
 
         // Parse JSON request body
         json request_json;
@@ -977,6 +1007,7 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
             }
             // Prepare the payload before claiming the session response slot so a throw here
             // cannot lock out a subsequent error reply.
+            flm_prof::scope prof_dump("srv.response_dump");
             http::response<http::string_body> staged;
             staged.version(res_ptr->version());
             // A handler that owns its status (System One: 422 {"detail": ...}) wraps its reply as
@@ -1073,10 +1104,10 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
 
     if (!needs_npu) {
         if (is_route_preview) {
-            process_task(Target::exclusive, true);
+            process_task(Target::exclusive, true, false);
             return true;
         }
-        process_task(Target::exclusive, false);
+        process_task(Target::exclusive, false, false);
         return false;
     }
 
@@ -1089,13 +1120,29 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
         }
         // Keep the turn executor alive across pending admissions and handoffs during stop().
         auto executor = net::prefer(turn_workers_.get_executor(), net::execution::outstanding_work.tracked);
-        const auto admission = npu_request_coordinator_.admit(cancellation_token.get(), [this, session, is_chat] {
-            return is_chat ? classify_chat_(session->chat_request.body) : Target::exclusive;
-        }, [executor, task = std::move(process_task), request_use](Target target, bool) mutable {
-            net::post(executor, [task = std::move(task), target, request_use = std::move(request_use)] {
-                task(target, true);
+        AcceleratorRequestCoordinator::Admission admission;
+        if (is_chat && batch_chat_) {
+            auto batch_executor = net::prefer(batch_workers_->get_executor(), net::execution::outstanding_work.tracked);
+            admission = npu_request_coordinator_.admit_shared(cancellation_token.get(), [this, session] {
+                return batch_chat_(session->chat_request.body);
+            }, [this, session] {
+                return classify_chat_(session->chat_request.body);
+            }, [executor, batch_executor, task = std::move(process_task), request_use](Target target, bool, bool shared) mutable {
+                auto run = [task = std::move(task), target, shared, request_use = std::move(request_use)] {
+                    task(target, true, shared);
+                };
+                if (shared) net::post(batch_executor, std::move(run));
+                else net::post(executor, std::move(run));
             });
-        });
+        } else {
+            admission = npu_request_coordinator_.admit(cancellation_token.get(), [this, session, is_chat] {
+                return is_chat ? classify_chat_(session->chat_request.body) : Target::exclusive;
+            }, [executor, task = std::move(process_task), request_use](Target target, bool) mutable {
+                net::post(executor, [task = std::move(task), target, request_use = std::move(request_use)] {
+                    task(target, true, false);
+                });
+            });
+        }
         if (admission == AcceleratorRequestCoordinator::Admission::run_now) {
             return true; // even an immediate grant now writes back from its worker
         }

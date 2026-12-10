@@ -41,6 +41,7 @@ class ModelArch(IntEnum):
     INKLING2_DFLASH2 = auto()
     MINICPM5_MOE = auto()
     MINICPM_V_1B_BF16 = auto()
+    MINICPM_V_1B_Q80 = auto()
     QWEN4_A3B = auto()
     LFM3_DSPARK = auto()
 
@@ -87,6 +88,8 @@ ModelArchNames: dict[ModelArch, list[str]] = {
     ModelArch.MINICPM_V_35B_A3B: ["minicpm-v-4.7-35b-a3b", "minicpm-v-35b-a3b"],
     # Same GGUF as the 1B (BF16, not quantized): only reached with -f minicpm-v-4.7-1b-bf16, and must precede the 1B entry.
     ModelArch.MINICPM_V_1B_BF16: ["minicpm-v-4.7-1b-bf16", "minicpm-v-1b-bf16"],
+    # Same BF16 GGUF, Q8_0 language weights: only reached with -f minicpm-v-4.7-1b-q80, and must precede the 1B entry.
+    ModelArch.MINICPM_V_1B_Q80: ["minicpm-v-4.7-1b-q80", "minicpm-v-1b-q80"],
     ModelArch.MINICPM_V_1B: ["minicpm-v-4.7-1b", "minicpm-v-1b", "minicpm-v"],
     # DFlash speculative-decoding draft (general.architecture = "dflash" in the llama.cpp GGUF).
     ModelArch.DFLASH: ["dflash"],
@@ -129,6 +132,7 @@ ModelArchConfigs: dict[ModelArch, str] = {
     ModelArch.HUNYUAN_DENSE: "hunyuan_dense.json",
     ModelArch.MINICPM_V_1B: "minicpm_v_1b.json",
     ModelArch.MINICPM_V_1B_BF16: "minicpm_v_1b_bf16.json",
+    ModelArch.MINICPM_V_1B_Q80: "minicpm_v_1b_q80.json",
     ModelArch.MINICPM_OCR_1B: "minicpm_ocr_1b.json",
     ModelArch.HY_MEMORY_30B_A3B: "hy_mem_30b_a3b.json",
     ModelArch.MINICPM_V_35B_A3B: "minicpm_v_35b_a3b.json",

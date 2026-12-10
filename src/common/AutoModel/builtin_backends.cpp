@@ -27,6 +27,7 @@
 #include "models/minicpm_v_4_7/flm/aie2p/minicpm_v_4_7_npu.hpp"
 #include "models/minicpm_v_4_7_moe/flm/aie2p/minicpm_v_4_7_moe_npu.hpp"
 #include "models/minicpm_v_4_7_bf16/flm/aie2p/minicpm_v_4_7_bf16_npu.hpp"
+#include "models/minicpm_v_4_7_q80/flm/aie2p/minicpm_v_4_7_q80_npu.hpp"
 #include "models/nanbeige/flm/aie2p/nanbeige_npu.hpp"
 #include "models/phi4/flm/aie2p/phi4_npu.hpp"
 #include "models/qwen2/flm/aie2p/qwen2_npu.hpp"
@@ -40,6 +41,9 @@
 #include "models/qwen3vl_flash/flm/aie2p/qwen3vl_flash.hpp"
 #include "models/qwen4_moe/flm/aie2p/qwen4_moe_npu.hpp"
 
+#if defined(FLM_MINICPM_V_FAKE_ENGINE)
+#include "AutoModel/minicpm_v_q80_fake_engine.hpp"
+#endif
 #if defined(FLM_ENABLE_CORE)
 #include "models/gemma4/core/dev04/gemma4_core_backend.hpp"
 #include "models/lfm2/core/dev04/lfm2_core_backend.hpp"
@@ -49,6 +53,7 @@
 #include "models/qwen35/core/dev04/qwen35_core_backend.hpp"
 #include "models/qwen36/core/dev04/qwen36_core_backend.hpp"
 #include "models/qwen38/core/dev04/qwen38_core_backend.hpp"
+#include "models/qwen4/core/dev04/qwen4_core_backend.hpp"
 #endif
 #if defined(FLM_ENABLE_OGA_HIPEP)
 #include "oga/oga_hipep_backend.hpp"
@@ -86,6 +91,13 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<minicpm_ocr_npu>(registry, "minicpm-ocr");
     RegisterFlm<minicpm_v_4_7_moe_npu>(registry, "minicpm-v-4.7-moe");
     RegisterFlm<minicpm_v_4_7_bf16_npu>(registry, "minicpm-v-4.7-bf16");
+    RegisterFlm<minicpm_v_4_7_q80_npu>(registry, "minicpm-v-4.7-q80");
+#if defined(FLM_MINICPM_V_FAKE_ENGINE)
+    // test builds: FLM_MINICPM_V_FAKE=1 swaps the q80 engine for a CPU stand-in that never opens the NPU
+    if (minicpm_v_q80_fake_engine::enabled()) {
+        registry.replace_backend("minicpm-v-4.7-q80", kFlmBackendId, minicpm_v_q80_fake_factory(), minicpm_v_q80_fake_traits());
+    }
+#endif
     RegisterFlm<qwen3_6_moe_npu>(registry, "qwen3.6-moe");
     RegisterFlm<qwen3_8mtp_npu>(registry, "qwen3.8-mtp");
     RegisterFlm<qwen3_8mtp_npu>(registry, "qwen3.8-dflash2");   // the same engine; the draft package turns the DFlash2 drafter on
@@ -131,6 +143,9 @@ void register_builtin_backends(BackendRegistry& registry) {
     registry.register_backend("qwen3.8-mtp", flm::backend::kCoreBackendId,
                               flm::qwen38::core_factory(),
                               flm::qwen38::core_traits());
+    registry.register_backend("qwen4", flm::backend::kCoreBackendId,
+                              flm::qwen4::core_factory(),
+                              flm::qwen4::core_traits());
     registry.register_backend("llama3", flm::backend::kCoreBackendId,
                               flm::llama::core_factory(),
                               flm::llama::core_traits());
@@ -159,6 +174,14 @@ void register_builtin_backends(BackendRegistry& registry) {
     registry.register_backend("gpt-oss", flm::backend::kOgaHipepBackendId,
                               flm::oga::hipep_factory(),
                               flm::oga::hipep_traits());
+    // OGA has no MiniCPM-V image processor: the frontend preprocesses the pictures.
+    // The one package whose conversations were run as a batch on hip-ep, so the one
+    // registration that names the feature; every other family, and every NPU backend,
+    // states none and answers `batch_messages` with HTTP 400 before anything is loaded.
+    // The factory reads it from these traits (BackendContext::traits).
+    registry.register_backend("minicpm-v-4.7", flm::backend::kOgaHipepBackendId,
+                              flm::oga::hipep_factory(),
+                              flm::oga::hipep_traits(flm::backend::BackendFeature::kChatBatch));
     // Text models with no NPU engine: their packages run only here.
     registry.register_backend("laguna", flm::backend::kOgaHipepBackendId,
                               flm::oga::hipep_factory(),

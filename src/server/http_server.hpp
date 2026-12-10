@@ -135,9 +135,18 @@ public:
     void set_chat_classifier(std::function<AcceleratorRequestCoordinator::Target(const json&)> classify) {
         classify_chat_ = std::move(classify);
     }
+    /// \brief FLM_MINICPM_V_BATCH: chats that may share the NPU with each other (a batch) get a shared lease and run
+    ///        on their own pool of `threads`, which holds `slots` requests at once; the rest keep exclusive turns
+    void set_chat_batch(std::function<std::optional<AcceleratorRequestCoordinator::Target>(const json&)> classify,
+                        unsigned threads) {
+        batch_chat_ = std::move(classify);
+        batch_workers_ = std::make_unique<net::thread_pool>(threads);
+        npu_request_coordinator_.set_shared_limit(threads);
+    }
     struct ChatRequestState {
         json body;
         AcceleratorRequestCoordinator::Target target = AcceleratorRequestCoordinator::Target::exclusive;
+        bool batched = false;  ///< holds a shared lease (set_chat_batch)
         bool auto_routed = false;
         bool preflighted = false;
         std::string routed_rule;
@@ -200,6 +209,7 @@ private:
     std::unique_ptr<net::thread_pool> workers_;
     // Synchronous inference must not occupy the workers that admit or reject new requests.
     net::thread_pool turn_workers_{2};
+    std::unique_ptr<net::thread_pool> batch_workers_;
     ///@brief acceptor
     tcp::acceptor acceptor;
     ///@brief routes
@@ -231,6 +241,7 @@ private:
     std::vector<std::thread> io_threads_;
     AcceleratorRequestCoordinator npu_request_coordinator_;
     std::function<AcceleratorRequestCoordinator::Target(const json&)> classify_chat_;
+    std::function<std::optional<AcceleratorRequestCoordinator::Target>(const json&)> batch_chat_;
     ChatPrepare prepare_chat_;
     // Friend declaration for HttpSession to access private members
     friend class HttpSession;
