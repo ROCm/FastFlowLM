@@ -41,6 +41,7 @@ void Whisper::load_model(std::string model_path, nlohmann::ordered_json model_in
     q4nx.reset();
     this->whisper_engine->clear_context();
     this->setup_tokenizer(model_path);
+    this->vocab_size = this->lm_config->get("vocab_size_unpadded", this->lm_config->get("vocab_size"));
     
     this->sampler.reset();
 
@@ -93,7 +94,29 @@ void Whisper::setup_tokenizer(std::string model_path) {
     }
  
     this->tokenizer = std::make_unique<Tokenizer>(this->model_path);
+    this->_read_special_tokens();
     this->_build_time_map();
+}
+
+int Whisper::_special_token(const std::string& token) {
+    const int id = this->tokenizer->token_to_id(token);
+    if (id < 0) {
+        throw std::runtime_error("Whisper tokenizer has no " + token);
+    }
+    return id;
+}
+
+void Whisper::_read_special_tokens() {
+    this->eot_token = this->_special_token("<|endoftext|>");
+    this->start_of_transcript = this->_special_token("<|startoftranscript|>");
+    this->first_language_token = this->_special_token("<|en|>");
+    this->translate_token = this->_special_token("<|translate|>");
+    this->transcribe_token = this->_special_token("<|transcribe|>");
+    this->last_language_token = this->translate_token - 1;
+    this->start_of_prev_token = this->_special_token("<|startofprev|>");
+    this->no_time_stamp_token = this->_special_token("<|notimestamps|>");
+    const int no_speech = this->tokenizer->token_to_id("<|nospeech|>");
+    this->no_speech_token = no_speech >= 0 ? no_speech : this->_special_token("<|nocaptions|>");
 }
 
 bool Whisper::load_audio(std::string& audio_path) {    
@@ -128,7 +151,7 @@ std::pair<std::string, std::string> Whisper::generate(whisper_task_type_t task, 
     if (!prompt.empty()) {
         // As openai-whisper: leading space, and at most half the context.
         prompt_tokens = this->tokenizer->encode(" " + prompt);
-        std::erase_if(prompt_tokens, [](int token) { return token >= 50257; });  // text only
+        std::erase_if(prompt_tokens, [this](int token) { return token >= this->eot_token; });  // text only
         const size_t max_prompt_tokens = MAX_L / 2 - 1;
         if (prompt_tokens.size() > max_prompt_tokens) {
             prompt_tokens.erase(prompt_tokens.begin(), prompt_tokens.end() - max_prompt_tokens);
@@ -197,7 +220,7 @@ std::pair<std::string, std::string> Whisper::generate(whisper_task_type_t task, 
         }
         else{
             buffer<bf16> logits = this->whisper_engine->decode_audio(no_time_stamp_token);
-            last_idx = this->sampler->sample(logits);
+            last_idx = this->_sample(logits);
             std::string token_str = this->tokenizer->run_time_decoder(last_idx);
             result += token_str;
             os << token_str << std::flush;
@@ -218,7 +241,7 @@ std::pair<std::string, std::string> Whisper::generate(whisper_task_type_t task, 
                 this->_apply_time_stamp_rules(logits, prev_idx, last_idx, window_time_stamp);
             }
             prev_idx = last_idx;
-            last_idx = this->sampler->sample(logits);
+            last_idx = this->_sample(logits);
             std::string token_str = this->tokenizer->run_time_decoder(last_idx);
             
             if (_is_normal_token(last_idx)){
@@ -244,7 +267,7 @@ std::pair<std::string, std::string> Whisper::generate(whisper_task_type_t task, 
                 window_time_stamp = last_idx;
             }
          
-            if (last_idx == 50257){
+            if (last_idx == eot_token){
                 break;
             }
         }
@@ -287,16 +310,15 @@ void Whisper::_build_time_map(){
     this->total_time_stamps = this->token_time_map.size();
 }
 
-int Whisper::_sample_in_language(buffer<bf16>& logits){
-    
-    for (int i = 0; i < 50259; i++){
-        logits[i] = -0x1.FEp127f;
-    }
-    for (int i = 50359; i < logits.size(); i++){
-        logits[i] = -0x1.FEp127f;
-    }
+int Whisper::_sample(buffer<bf16>& logits){
+    this->_mask(logits, this->vocab_size, logits.size());
     return this->sampler->sample(logits);
+}
 
+int Whisper::_sample_in_language(buffer<bf16>& logits){
+    this->_mask(logits, 0, this->first_language_token);
+    this->_mask(logits, this->last_language_token + 1, logits.size());
+    return this->_sample(logits);
 }
 
 int Whisper::_language_token(const std::string& language){
@@ -311,7 +333,7 @@ int Whisper::_sample_in_time_stamp(buffer<bf16>& logits){
     // The first timestamp of a window, no later than <|1.00|>.
     this->_mask(logits, 0, this->token_time_map_offset);
     this->_mask(logits, this->token_time_map_offset + max_initial_time_stamp + 1, logits.size());
-    return this->sampler->sample(logits);
+    return this->_sample(logits);
 }
 
 // openai-whisper's ApplyTimestampRules: timestamps come in pairs around

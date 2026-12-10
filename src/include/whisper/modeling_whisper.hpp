@@ -71,14 +71,16 @@ private:
     static constexpr int WINDOW_LENGTH = 30; // seconds
     static constexpr int WINDOW_SAMPLES = FS * WINDOW_LENGTH;
     static constexpr int MAX_L = 448;
-    static constexpr int start_of_transcript = 50258;
-    static constexpr int first_language_token = 50259;
-    static constexpr int last_language_token = 50358;
-    static constexpr int start_of_prev_token = 50362;
-    static constexpr int no_time_stamp_token = 50364;
-    static constexpr int translate_token = 50359;
-    static constexpr int transcribe_token = 50360;
-    static constexpr int eot_token = 50257;
+    int start_of_transcript = -1;
+    int first_language_token = -1;
+    int last_language_token = -1;
+    int start_of_prev_token = -1;
+    int no_time_stamp_token = -1;
+    int no_speech_token = -1;
+    int translate_token = -1;
+    int transcribe_token = -1;
+    int eot_token = -1;
+    int vocab_size = 0;
     static constexpr int max_initial_time_stamp = 50;  // <|1.00|>, as openai-whisper
     typedef enum {
         PREFILL_TIME,
@@ -144,8 +146,12 @@ private:
     }
 
     inline bool _is_normal_token(int& token){
-        return token < 50257;
+        return token < eot_token;
     }
+
+    void _read_special_tokens();
+    int _special_token(const std::string& token);
+    int _sample(buffer<bf16>& logits);
 
     int _sample_in_language(buffer<bf16>& logits);
     int _language_token(const std::string& language);
