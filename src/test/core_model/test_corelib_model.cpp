@@ -5,6 +5,7 @@
 #include "../phi4_core/fake_corelib.hpp"
 #include "../phi4_core/test_support.hpp"
 
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <numeric>
@@ -35,7 +36,8 @@ struct Harness {
         fake_corelib::GetState().model_vocab = kVocab;
         runtime = CorelibRuntime::CreateForTest(CorelibApi::ResolveForTest(fake_corelib::Resolver()));
         try {
-            engine = std::make_unique<CorelibModel>(spec, "C:/fake/model.gguf", runtime, maximum);
+            engine = std::make_unique<CorelibModel>(
+                spec, std::vector<std::filesystem::path>{"C:/fake/model.gguf"}, runtime, maximum);
         } catch (...) {
             Shutdown();
             throw;
@@ -65,7 +67,8 @@ int Resets() { return S().call_counts["ryzenai_corelib_model_reset"]; }
 void TestTheModelIsCorelibsOwnByNameWithOneSession() {
     Harness h(kFromStart, 4096);
     TEST_REQUIRE((S().model_names == std::vector<std::string>{"qwen3"}));
-    TEST_REQUIRE(S().model_path == "C:/fake/model.gguf");
+    TEST_REQUIRE((S().model_paths == std::vector<std::string>{"C:/fake/model.gguf"}));
+    TEST_REQUIRE(!S().model_options_given);
     TEST_REQUIRE(S().session_creates == 1);
 }
 

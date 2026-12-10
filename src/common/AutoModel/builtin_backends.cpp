@@ -55,6 +55,7 @@
 #include "models/qwen35/core/dev04/qwen35_core_backend.hpp"
 #include "models/qwen36/core/dev04/qwen36_core_backend.hpp"
 #include "models/qwen38/core/dev04/qwen38_core_backend.hpp"
+#include "models/qwen4/core/dev04/qwen4_core_backend.hpp"
 #endif
 #if defined(FLM_ENABLE_OGA_HIPEP)
 #include "oga/oga_hipep_backend.hpp"
@@ -146,6 +147,9 @@ void register_builtin_backends(BackendRegistry& registry) {
     registry.register_backend("qwen3.8-mtp", flm::backend::kCoreBackendId,
                               flm::qwen38::core_factory(),
                               flm::qwen38::core_traits());
+    registry.register_backend("qwen4", flm::backend::kCoreBackendId,
+                              flm::qwen4::core_factory(),
+                              flm::qwen4::core_traits());
     registry.register_backend("llama3", flm::backend::kCoreBackendId,
                               flm::llama::core_factory(),
                               flm::llama::core_traits());
@@ -174,6 +178,14 @@ void register_builtin_backends(BackendRegistry& registry) {
     registry.register_backend("gpt-oss", flm::backend::kOgaHipepBackendId,
                               flm::oga::hipep_factory(),
                               flm::oga::hipep_traits());
+    // OGA has no MiniCPM-V image processor: the frontend preprocesses the pictures.
+    // The one package whose conversations were run as a batch on hip-ep, so the one
+    // registration that names the feature; every other family, and every NPU backend,
+    // states none and answers `batch_messages` with HTTP 400 before anything is loaded.
+    // The factory reads it from these traits (BackendContext::traits).
+    registry.register_backend("minicpm-v-4.7", flm::backend::kOgaHipepBackendId,
+                              flm::oga::hipep_factory(),
+                              flm::oga::hipep_traits(flm::backend::BackendFeature::kChatBatch));
     // Text models with no NPU engine: their packages run only here.
     registry.register_backend("laguna", flm::backend::kOgaHipepBackendId,
                               flm::oga::hipep_factory(),
