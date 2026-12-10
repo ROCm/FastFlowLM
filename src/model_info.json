@@ -3784,6 +3784,38 @@
             "sha256": "d0883072e01861ed0b2d47be3c16c36a8e81c224c7ffaa310c6558fb3f932b05"
         }
     ],
+    "qwen4-core:35b-a3b": [
+        {
+            "type": "file",
+            "path": "Qwen4-35B-A3B-int4-gs32.gguf",
+            "size": 40946126656,
+            "sha256": "7c308eefda5f8cd44947f36b09c24c0cc7c62a1f7b97b65f3cf433cdd13db88c"
+        },
+        {
+            "type": "file",
+            "path": "tokenizer.json",
+            "size": 19989333,
+            "sha256": "95bbd27bbff91cec7d83027eaaa25b4c79ecbd7eb71a59a8866daca8923cc6e9"
+        },
+        {
+            "type": "file",
+            "path": "tokenizer_config.json",
+            "size": 2642,
+            "sha256": "c26597c374e282db572639e0030585b700a95743c05c61890b531fa52f2912cd"
+        },
+        {
+            "type": "file",
+            "path": "config.json",
+            "size": 3831,
+            "sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba"
+        },
+        {
+            "type": "file",
+            "path": "chat_template.jinja",
+            "size": 11670,
+            "sha256": "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f"
+        }
+    ],
     "qwen3.6-moe-core:35b-a3b": [
         {
             "type": "file",

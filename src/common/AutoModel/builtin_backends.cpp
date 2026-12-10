@@ -53,6 +53,7 @@
 #include "models/qwen35/core/dev04/qwen35_core_backend.hpp"
 #include "models/qwen36/core/dev04/qwen36_core_backend.hpp"
 #include "models/qwen38/core/dev04/qwen38_core_backend.hpp"
+#include "models/qwen4/core/dev04/qwen4_core_backend.hpp"
 #endif
 #if defined(FLM_ENABLE_OGA_HIPEP)
 #include "oga/oga_hipep_backend.hpp"
@@ -142,6 +143,9 @@ void register_builtin_backends(BackendRegistry& registry) {
     registry.register_backend("qwen3.8-mtp", flm::backend::kCoreBackendId,
                               flm::qwen38::core_factory(),
                               flm::qwen38::core_traits());
+    registry.register_backend("qwen4", flm::backend::kCoreBackendId,
+                              flm::qwen4::core_factory(),
+                              flm::qwen4::core_traits());
     registry.register_backend("llama3", flm::backend::kCoreBackendId,
                               flm::llama::core_factory(),
                               flm::llama::core_traits());
