@@ -13,6 +13,7 @@
 #include "lfm3_model_def.hpp"
 #include "d1_acc16.hpp"
 #include "d1_attn_seq.hpp"
+#include "d1_audio.hpp"
 #include "d1_launch.hpp"
 #include <algorithm>
 #include <array>
@@ -124,7 +125,8 @@ std::vector<float> to_f32(const buffer<bf16>& b) {
 } // namespace
 
 enum d1_mm_kind { MM_QKV, MM_CONV_IN, MM_O, MM_GLU, MM_DOWN,
-                  V_PATCH, V_QKV, V_CONV_IN, V_O, V_GLU, V_DOWN, V_P1, V_P2 };   // V_: the vision tower
+                  V_PATCH, V_QKV, V_CONV_IN, V_O, V_GLU, V_DOWN, V_P1, V_P2,         // V_: the vision tower
+                  A_LINOUT, A_CONV_IN, A_QKV, A_O, A_GLU, A_DOWN, A_P1, A_P2 };   // A_: the audio encoder
 
 struct d1_npu::Impl {
     LM_Config config;
@@ -310,6 +312,15 @@ struct d1_npu::Impl {
             case V_DOWN:     d1_acc16::gen_mm(a.seq(), rows, 2560, 1024, 0, 0, 0, 0, 0, true); break;
             case V_P1:       d1_acc16::gen_mm(a.seq(), rows, 4096, 4096, 0, 0, 0); break;
             case V_P2:       d1_acc16::gen_mm(a.seq(), rows, 4096, 2048, 0, 0, 0); break;
+            // audio: output columns padded to whole 1024 rounds (zero weight rows)
+            case A_LINOUT:   d1_acc16::gen_mm(a.seq(), rows, d1_audio::FEAT, 1024, 0, 0, 0); break;
+            case A_CONV_IN:  d1_acc16::gen_mm(a.seq(), rows, AD, 3072, 0, 0, 0); break;
+            case A_QKV:      d1_acc16::gen_mm(a.seq(), rows, AD, 2048, 0, 0, 0); break;
+            case A_O:        d1_acc16::gen_mm(a.seq(), rows, AD, 1024, 0, 0, 0); break;
+            case A_GLU:      d1_acc16::gen_mm(a.seq(), rows, AD, 2 * AIP, 0, 0, 5); break;
+            case A_DOWN:     d1_acc16::gen_mm(a.seq(), rows, AIP, 1024, 0, 0, 0, 0, 0, true); break;
+            case A_P1:       d1_acc16::gen_mm(a.seq(), rows, AD, 2048, 0, 0, 0); break;
+            case A_P2:       d1_acc16::gen_mm(a.seq(), rows, 2048, 2048, 0, 0, 0); break;
         }
         return a;
     }
@@ -1247,6 +1258,503 @@ struct d1_npu::Impl {
         T.print((int)patches, (int)patches / 4);
         return out;
     }
+
+    // ---- the audio encoder (LFM2 over the downsampled log-mel) and its projector ----
+    // The tokens of one call's clips sit back to back, padded to 512 rows. The front end (log-mel, the downsampler's
+    // convolutions) runs on the host (d1_audio.hpp), lin_out and every linear of the 17 layers and the projector on
+    // the NPU, output columns padded to whole rounds; the host keeps the fp32 residual and does the norms, the causal
+    // conv (3 taps), q / k norm + RoPE and the attention (causal, a window of 32 tokens per clip, 8 heads x 96 over
+    // 4 KV heads), LayerNorm, GELU and the biases.
+    struct aud_layer {
+        bool attn = false;
+        buffer<uint8_t> w_in, w_o, w_glu, w_down;
+        std::vector<float> op_norm, ffn_norm, q_norm, k_norm;
+        std::vector<float> taps;                                // conv: [3][AD]
+    };
+    static constexpr uint32_t AD = 768, ANH = 8, ANKV = 4, AHD = 96, AI = 1792, AIP = 2048, AWIN = 32;
+    static constexpr float AEPS = 1e-5f;
+    static constexpr uint32_t AUD_KEEP = 8192;   // rows kept allocated between calls
+    std::vector<aud_layer> aud;
+    d1_audio::weights a_ds;
+    buffer<uint8_t> aw_linout, aw_p1, aw_p2;
+    std::vector<float> a_lo_b, a_emb_norm, a_ln_w, a_ln_b, a_b1, a_b2, a_inv;
+    size_t a_cap = 0, a_xcap = 0;
+    buffer<uint8_t> axp;                     // bfp16 x of the current matmul
+    std::vector<float> AX, AB, AQ, AK, AV;   // residual, conv B * x / encoder output [rows][AD]; q [rows][AD], k / v [rows][384]
+    std::vector<uint16_t> AH, AC, AS;        // bf16: matmul x [rows][<= 2048], conv C [rows][AD]; lin_out x [CHUNK][4096]
+
+    void load_audio(const std::string& path) {
+        if (!std::filesystem::exists(path)) throw std::runtime_error("d1_npu: no audio weights at " + path);
+        if (D != 2048 || I < AIP) throw std::runtime_error("d1_npu: the audio projector does not fit this backbone");
+        SafeTensors st(path);
+        auto f32 = [&](const std::string& name, size_t n) {
+            buffer<bf16> b;
+            load_bf16(st, b, name, n);
+            return to_f32(b);
+        };
+        auto bf = [&](const std::string& name, size_t n) {
+            buffer<bf16> b;
+            load_bf16(st, b, name, n);
+            return b;
+        };
+        static const std::vector<uint16_t> zero(16, 0);
+        auto pack = [&](buffer<uint8_t>& dst, uint32_t Din, uint32_t Dout, auto&& w) {
+            dst = bo_maker.create_bo_buffer<uint8_t>(d1_acc16::w16_bytes(Din, Dout));
+            d1_acc16::pack_w16(dst.data(), w, Din, Dout);
+            dst.sync_to_device();
+        };
+        // a [rows][Din] weight into Dout >= rows output columns (zero after)
+        auto pack_pad = [&](buffer<uint8_t>& dst, uint32_t Din, uint32_t Dout, const buffer<bf16>& w, uint32_t rows) {
+            pack(dst, Din, Dout, [&](uint32_t r, uint32_t k) -> const uint16_t* { return r < rows ? u16p(w.data()) + (size_t)r * Din + k : zero.data(); });
+        };
+        using namespace d1_audio;
+        const std::string ds = "model.audio_encoder.downsample.";
+        auto taps9 = [&](const std::string& name) {
+            const std::vector<float> c = f32(name, (size_t)CH * 9);
+            std::vector<float> t((size_t)9 * CH);
+            for (int ch = 0; ch < CH; ch++)
+                for (int k = 0; k < 9; k++) t[(size_t)k * CH + ch] = c[(size_t)ch * 9 + k];
+            return t;
+        };
+        auto transposed = [&](const std::string& name) {
+            const std::vector<float> w = f32(name, (size_t)CH * CH);   // [out][in]
+            std::vector<float> t((size_t)CH * CH);
+            for (int o = 0; o < CH; o++)
+                for (int i = 0; i < CH; i++) t[(size_t)i * CH + o] = w[(size_t)o * CH + i];
+            return t;
+        };
+        d1_audio::weights W;
+        W.in_taps = taps9(ds + "conv_in.weight");
+        W.in_b = f32(ds + "conv_in.bias", CH);
+        W.mid_taps = taps9(ds + "conv_mid.weight");
+        W.mid_b = f32(ds + "conv_mid.bias", CH);
+        W.mid_wt = transposed(ds + "lin_mid.weight");
+        W.mid_lb = f32(ds + "lin_mid.bias", CH);
+        W.end_taps = taps9(ds + "conv_end.weight");
+        W.end_b = f32(ds + "conv_end.bias", CH);
+        W.end_wt = transposed(ds + "lin_end.weight");
+        W.end_lb = f32(ds + "lin_end.bias", CH);
+        {   // lin_out reads feature c * 16 + h; the host lays its x out as h * 256 + c
+            buffer<bf16> w = bf(ds + "lin_out.weight", (size_t)AD * FEAT);
+            std::vector<uint16_t> r((size_t)AD * FEAT);
+            const uint16_t* s = u16p(w.data());
+            for (uint32_t o = 0; o < AD; o++)
+                for (int h = 0; h < H3; h++)
+                    for (int c = 0; c < CH; c++) r[(size_t)o * FEAT + h * CH + c] = s[(size_t)o * FEAT + c * H3 + h];
+            pack(aw_linout, FEAT, 1024, [&](uint32_t row, uint32_t k) -> const uint16_t* { return row < AD ? r.data() + (size_t)row * FEAT + k : zero.data(); });
+            a_lo_b = f32(ds + "lin_out.bias", AD);
+        }
+        const std::string t = "model.audio_encoder.lfm.";
+        std::vector<aud_layer> L;
+        for (int l = 0; st.has_tensor(t + "layers." + std::to_string(l) + ".operator_norm.weight"); l++) {
+            const std::string p = t + "layers." + std::to_string(l) + ".";
+            aud_layer a;
+            a.op_norm = f32(p + "operator_norm.weight", AD);
+            a.ffn_norm = f32(p + "ffn_norm.weight", AD);
+            a.attn = st.has_tensor(p + "self_attn.q_proj.weight");
+            if (a.attn) {
+                const size_t DQ = (size_t)ANH * AHD, DK = (size_t)ANKV * AHD;
+                buffer<bf16> wq = bf(p + "self_attn.q_proj.weight", DQ * AD);
+                buffer<bf16> wk = bf(p + "self_attn.k_proj.weight", DK * AD);
+                buffer<bf16> wv = bf(p + "self_attn.v_proj.weight", DK * AD);
+                pack(a.w_in, AD, 2048, [&](uint32_t r, uint32_t k) -> const uint16_t* {
+                    if (r >= DQ + 2 * DK) return zero.data();
+                    const uint16_t* m = r < DQ ? u16p(wq.data()) : r < DQ + DK ? u16p(wk.data()) : u16p(wv.data());
+                    const size_t rr = r < DQ ? r : r < DQ + DK ? r - DQ : r - DQ - DK;
+                    return m + rr * AD + k;
+                });
+                pack_pad(a.w_o, AD, 1024, bf(p + "self_attn.out_proj.weight", (size_t)AD * DQ), AD);
+                a.q_norm = f32(p + "self_attn.q_layernorm.weight", AHD);
+                a.k_norm = f32(p + "self_attn.k_layernorm.weight", AHD);
+            } else {
+                pack_pad(a.w_in, AD, 3072, bf(p + "conv.in_proj.weight", (size_t)3 * AD * AD), 3 * AD);
+                pack_pad(a.w_o, AD, 1024, bf(p + "conv.out_proj.weight", (size_t)AD * AD), AD);
+                const std::vector<float> c = f32(p + "conv.conv.weight", (size_t)AD * 3);
+                a.taps.resize((size_t)3 * AD);
+                for (uint32_t d = 0; d < AD; d++)
+                    for (int k = 0; k < 3; k++) a.taps[(size_t)k * AD + d] = c[(size_t)d * 3 + k];
+            }
+            // the FFN's 1792 hidden channels padded to 2048 (zero gate and up rows give zero channels)
+            buffer<bf16> w1 = bf(p + "feed_forward.w1.weight", (size_t)AI * AD);
+            buffer<bf16> w3 = bf(p + "feed_forward.w3.weight", (size_t)AI * AD);
+            pack(a.w_glu, AD, 2 * AIP, [&](uint32_t r, uint32_t k) -> const uint16_t* {
+                const auto [is_gate, ch] = d1_acc16::glu_row(r);
+                if (ch >= AI) return zero.data();
+                return u16p(is_gate ? w1.data() : w3.data()) + (size_t)ch * AD + k;
+            });
+            buffer<bf16> w2 = bf(p + "feed_forward.w2.weight", (size_t)AD * AI);
+            pack(a.w_down, AIP, 1024, [&](uint32_t r, uint32_t k) -> const uint16_t* {
+                return r < AD && k < AI ? u16p(w2.data()) + (size_t)r * AI + k : zero.data();
+            });
+            L.push_back(std::move(a));
+        }
+        if (L.empty()) throw std::runtime_error("d1_npu: no audio encoder layers in " + path);
+        a_emb_norm = f32(t + "embedding_norm.weight", AD);
+        const std::string m = "model.audio_projector.";
+        a_ln_w = f32(m + "layer_norm.weight", AD);
+        a_ln_b = f32(m + "layer_norm.bias", AD);
+        pack_pad(aw_p1, AD, 2048, bf(m + "linear_1.weight", (size_t)2048 * AD), 2048);
+        a_b1 = f32(m + "linear_1.bias", 2048);
+        pack_pad(aw_p2, 2048, D, bf(m + "linear_2.weight", (size_t)D * 2048), D);
+        a_b2 = f32(m + "linear_2.bias", D);
+        a_inv.resize(AHD / 2);
+        for (uint32_t i = 0; i < AHD / 2; i++) a_inv[i] = (float)(1.0 / std::pow(1e6, (double)(2 * i) / AHD));
+        a_ds = std::move(W);
+        aud = std::move(L);
+    }
+
+    void aud_grow(size_t rows) {
+        if (rows > a_cap) {
+            a_cap = rows;
+            AX.assign(rows * AD, 0.0f);
+            AB.assign(rows * AD, 0.0f);
+            AQ.assign(rows * AD, 0.0f);
+            AK.assign(rows * ANKV * AHD, 0.0f);
+            AV.assign(rows * ANKV * AHD, 0.0f);
+            AH.assign(rows * 2048, 0);
+            AC.assign(rows * AD, 0);
+        }
+        const size_t xb = std::max(d1_acc16::x_bytes(rows, 2048), d1_acc16::x_bytes(CHUNK, d1_audio::FEAT));
+        if (xb > a_xcap) {
+            a_xcap = xb;
+            axp = bo_maker.create_bo_buffer<uint8_t>(xb);
+        }
+        if (AS.empty()) AS.assign((size_t)CHUNK * d1_audio::FEAT, 0);
+    }
+
+    void aud_release() {
+        if (a_cap <= AUD_KEEP) return;
+        a_cap = a_xcap = 0;
+        for (auto* v : {&AX, &AB, &AQ, &AK, &AV}) std::vector<float>().swap(*v);
+        for (auto* v : {&AH, &AC}) std::vector<uint16_t>().swap(*v);
+        axp = buffer<uint8_t>();
+    }
+
+    /// rows [c0, c0 + rows) of axp (Din columns) through w into y_in, or for A_GLU into hid
+    void amm(int kind, buffer<uint8_t>& w, uint32_t Din, uint32_t c0, uint32_t rows) {
+        npu_app& a = mm_app(kind, rows);
+        if (kind == A_DOWN) {
+            a(y_in, hid, w);
+            return;
+        }
+        const size_t off = d1_acc16::x_bytes(c0, Din);
+        axp.sync_range_to_device_exact(off, d1_acc16::x_bytes(rows, Din));
+        if (kind == A_GLU) a(hid, bound_arg{&axp, off}, w);
+        else a(y_in, bound_arg{&axp, off}, w);
+    }
+
+    /// rows [0, Rp) of AH (Din columns) packed into axp
+    void aud_pack(uint32_t Din, uint32_t Rp) {
+        #pragma omp parallel for num_threads(host_threads()) schedule(static)
+        for (int g = 0; g < (int)Rp / 8; g++)
+            d1_acc16::pack_group(axp.data() + d1_acc16::x_bytes(8 * g, Din), &AH[(size_t)8 * g * Din], Din, Din);
+    }
+
+    /// AH = bf16(rmsnorm(AX)) of rows [0, R), zero after; packed
+    void aud_norm_pack(uint32_t R, uint32_t Rp, const std::vector<float>& w) {
+        #pragma omp parallel for num_threads(host_threads()) schedule(static)
+        for (int r = 0; r < (int)Rp; r++) {
+            uint16_t* h = &AH[(size_t)r * AD];
+            if ((uint32_t)r < R) norm_f32_to_bf(h, &AX[(size_t)r * AD], w.data(), AD, AEPS);
+            else std::fill(h, h + AD, (uint16_t)0);
+        }
+        aud_pack(AD, Rp);
+    }
+
+    /// AX[r] += the chunk's y_in rows (pitch 1024, r < R)
+    void aud_residual(uint32_t c0, uint32_t rows, uint32_t R) {
+        y_in.sync_range_from_device_exact(0, (size_t)rows * 1024 * 2);
+        const uint16_t* y = u16p(y_in.data());
+        #pragma omp parallel for num_threads(host_threads()) schedule(static)
+        for (int i = 0; i < (int)rows; i++) {
+            if (c0 + i >= R) continue;
+            float* x = &AX[(size_t)(c0 + i) * AD];
+            const uint16_t* yr = y + (size_t)i * 1024;
+            for (uint32_t d = 0; d < AD; d += 16) _mm512_storeu_ps(x + d, _mm512_add_ps(_mm512_loadu_ps(x + d), ld_bf(yr + d)));
+        }
+    }
+
+    struct aud_clip { uint32_t r0, n; int frames; std::vector<float> mel; };
+
+    /// one encoder + projector call over clips (back to back): each clip's tokens, and its encoder output
+    void aud_group(const std::vector<d1_audio_clip>& clips, const std::vector<size_t>& idx, std::vector<buffer<bf16>>& out,
+                   std::vector<std::vector<float>>* encoder) {
+        const int nt = host_threads();
+        std::vector<aud_clip> C;
+        uint32_t R = 0;
+        for (size_t j : idx) {
+            aud_clip c;
+            c.r0 = R;
+            c.n = (uint32_t)d1_audio::tokens(clips[j].samples);
+            c.mel = d1_audio::log_mel(clips[j].wave, clips[j].samples, nt);
+            c.frames = d1_audio::frames(clips[j].samples);
+            R += c.n;
+            C.push_back(std::move(c));
+        }
+        const uint32_t Rp = (R + 511) / 512 * 512;
+        aud_grow(Rp);
+        std::vector<int> row_clip(Rp, -1), row_pos(Rp, 0);
+        uint32_t maxn = 0;
+        for (size_t b = 0; b < C.size(); b++) {
+            for (uint32_t p = 0; p < C[b].n; p++) { row_clip[C[b].r0 + p] = (int)b; row_pos[C[b].r0 + p] = (int)p; }
+            maxn = std::max(maxn, C[b].n);
+        }
+        std::vector<float> rc((size_t)maxn * AHD / 2), rs((size_t)maxn * AHD / 2);
+        #pragma omp parallel for num_threads(nt) schedule(static)
+        for (int p = 0; p < (int)maxn; p++)
+            for (uint32_t i = 0; i < AHD / 2; i++) {
+                const float a = (float)p * a_inv[i];
+                rc[(size_t)p * AHD / 2 + i] = std::cos(a);
+                rs[(size_t)p * AHD / 2 + i] = std::sin(a);
+            }
+        T.tick("a_mel");
+
+        // downsampler (host, tiles of 8 tokens) + lin_out (NPU), a chunk of rows at a time
+        for (uint32_t c0 = 0; c0 < Rp; c0 += CHUNK) {
+            const uint32_t rows = std::min(CHUNK, Rp - c0);
+            struct job { uint32_t b, a, e; };
+            std::vector<job> jobs;
+            for (uint32_t b = 0; b < C.size(); b++) {
+                const uint32_t lo = std::max(C[b].r0, c0), hi = std::min(C[b].r0 + C[b].n, c0 + rows);
+                for (uint32_t r = lo; r < hi; r += 8) jobs.push_back({b, r - C[b].r0, std::min(r + 8, hi) - C[b].r0});
+            }
+            if (R < c0 + rows) std::fill(AS.begin() + (size_t)(std::max(R, c0) - c0) * d1_audio::FEAT,
+                                         AS.begin() + (size_t)rows * d1_audio::FEAT, (uint16_t)0);
+            #pragma omp parallel num_threads(nt)
+            {
+                d1_audio::tile_scratch s;
+                #pragma omp for schedule(dynamic)
+                for (int j = 0; j < (int)jobs.size(); j++) {
+                    const aud_clip& c = C[jobs[j].b];
+                    d1_audio::downsample(a_ds, c.mel.data(), c.frames, (int)jobs[j].a, (int)jobs[j].e,
+                                         &AS[(size_t)(c.r0 + jobs[j].a - c0) * d1_audio::FEAT], s, [](float v) { return f2bf(v); });
+                }
+            }
+            #pragma omp parallel for num_threads(nt) schedule(static)
+            for (int g = 0; g < (int)rows / 8; g++)
+                d1_acc16::pack_group(axp.data() + d1_acc16::x_bytes(8 * g, d1_audio::FEAT), &AS[(size_t)8 * g * d1_audio::FEAT],
+                                     d1_audio::FEAT, d1_audio::FEAT);
+            T.tick("a_down");
+            amm(A_LINOUT, aw_linout, d1_audio::FEAT, 0, rows);
+            y_in.sync_range_from_device_exact(0, (size_t)rows * 1024 * 2);
+            const uint16_t* y = u16p(y_in.data());
+            #pragma omp parallel for num_threads(nt) schedule(static)
+            for (int i = 0; i < (int)rows; i++) {
+                float* x = &AX[(size_t)(c0 + i) * AD];
+                if (c0 + i >= R) { std::fill(x, x + AD, 0.0f); continue; }
+                for (uint32_t d = 0; d < AD; d++) x[d] = bf2f(y[(size_t)i * 1024 + d]) + a_lo_b[d];
+            }
+            T.tick("a_linout");
+        }
+
+        for (aud_layer& L : aud) {
+            aud_norm_pack(R, Rp, L.op_norm);
+            T.tick("a_norm");
+            if (!L.attn) aud_conv(L, R, Rp, row_pos);
+            else aud_attention(L, R, Rp, row_pos, rc, rs);
+            for (uint32_t c0 = 0; c0 < Rp; c0 += CHUNK) {
+                const uint32_t rows = std::min(CHUNK, Rp - c0);
+                amm(A_O, L.w_o, AD, c0, rows);
+                aud_residual(c0, rows, R);
+            }
+            T.tick("a_mm_o");
+            aud_norm_pack(R, Rp, L.ffn_norm);
+            for (uint32_t c0 = 0; c0 < Rp; c0 += CHUNK) {
+                const uint32_t rows = std::min(CHUNK, Rp - c0);
+                amm(A_GLU, L.w_glu, AD, c0, rows);
+                amm(A_DOWN, L.w_down, AIP, c0, rows);
+                aud_residual(c0, rows, R);
+            }
+            T.tick("a_ffn");
+        }
+
+        // the encoder's final norm (fp32, into AB), then the projector: LayerNorm, linear_1 + GELU, linear_2
+        #pragma omp parallel for num_threads(nt) schedule(static)
+        for (int r = 0; r < (int)Rp; r++) {
+            uint16_t* o = &AH[(size_t)r * AD];
+            if ((uint32_t)r >= R) { std::fill(o, o + AD, (uint16_t)0); continue; }
+            const float* x = &AX[(size_t)r * AD];
+            float* e = &AB[(size_t)r * AD];
+            const float rr = 1.0f / std::sqrt(sum_sq_f32(x, AD) / (float)AD + AEPS);
+            float mean = 0, var = 0;
+            for (uint32_t d = 0; d < AD; d++) { e[d] = x[d] * rr * a_emb_norm[d]; mean += e[d]; }
+            mean /= AD;
+            for (uint32_t d = 0; d < AD; d++) var += (e[d] - mean) * (e[d] - mean);
+            const float inv = 1.0f / std::sqrt(var / AD + AEPS);
+            for (uint32_t d = 0; d < AD; d++) o[d] = f2bf((e[d] - mean) * inv * a_ln_w[d] + a_ln_b[d]);
+        }
+        if (encoder)
+            for (size_t b = 0; b < C.size(); b++)
+                (*encoder)[idx[b]].assign(AB.begin() + (size_t)C[b].r0 * AD, AB.begin() + (size_t)(C[b].r0 + C[b].n) * AD);
+        aud_pack(AD, Rp);
+        T.tick("a_ln");
+        // linear_1 over every chunk first: its GELU output (2048 columns) is packed over the 768-column x
+        std::vector<uint16_t> G1((size_t)Rp * 2048);
+        for (uint32_t c0 = 0; c0 < Rp; c0 += CHUNK) {
+            const uint32_t rows = std::min(CHUNK, Rp - c0);
+            amm(A_P1, aw_p1, AD, c0, rows);
+            y_in.sync_range_from_device_exact(0, (size_t)rows * 2048 * 2);
+            const uint16_t* y = u16p(y_in.data());
+            #pragma omp parallel for num_threads(nt) schedule(static)
+            for (int i = 0; i < (int)rows; i++) {
+                uint16_t* o = &G1[(size_t)(c0 + i) * 2048];
+                for (uint32_t d = 0; d < 2048; d++) {
+                    const float v = c0 + i < R ? bf2f(y[(size_t)i * 2048 + d]) + a_b1[d] : 0.0f;
+                    o[d] = f2bf(0.5f * v * (1.0f + std::erf(v * 0.70710678118654752f)));
+                }
+            }
+        }
+        std::memcpy(AH.data(), G1.data(), G1.size() * 2);
+        aud_pack(2048, Rp);
+        T.tick("a_p1");
+        for (size_t b = 0; b < C.size(); b++) out[idx[b]] = buffer<bf16>((size_t)C[b].n * D);
+        for (uint32_t c0 = 0; c0 < Rp; c0 += CHUNK) {
+            const uint32_t rows = std::min(CHUNK, Rp - c0);
+            amm(A_P2, aw_p2, 2048, c0, rows);
+            y_in.sync_range_from_device_exact(0, (size_t)rows * D * 2);
+            const uint16_t* y = u16p(y_in.data());
+            for (size_t b = 0; b < C.size(); b++) {
+                const uint32_t lo = std::max(C[b].r0, c0), hi = std::min(C[b].r0 + C[b].n, c0 + rows);
+                uint16_t* ob = u16p(out[idx[b]].data());
+                #pragma omp parallel for num_threads(nt) schedule(static)
+                for (int r = (int)lo; r < (int)hi; r++) {
+                    const uint16_t* yr = y + (size_t)(r - c0) * D;
+                    uint16_t* orow = ob + (size_t)(r - C[b].r0) * D;
+                    for (uint32_t d = 0; d < D; d += 16) st_bf(orow + d, _mm512_add_ps(ld_bf(yr + d), _mm512_loadu_ps(&a_b2[d])));
+                }
+            }
+        }
+        T.tick("a_p2");
+    }
+
+    /// conv layer: in_proj -> B, C, x; C * causalconv3(B * x) into AH, packed
+    void aud_conv(aud_layer& L, uint32_t R, uint32_t Rp, const std::vector<int>& row_pos) {
+        const int nt = host_threads();
+        for (uint32_t c0 = 0; c0 < Rp; c0 += CHUNK) {
+            const uint32_t rows = std::min(CHUNK, Rp - c0);
+            amm(A_CONV_IN, L.w_in, AD, c0, rows);
+            y_in.sync_range_from_device_exact(0, (size_t)rows * 3072 * 2);
+            T.tick("a_mm_in");
+            const uint16_t* y = u16p(y_in.data());
+            #pragma omp parallel for num_threads(nt) schedule(static)
+            for (int i = 0; i < (int)rows; i++) {
+                if (c0 + i >= R) continue;
+                const uint16_t* row = y + (size_t)i * 3072;
+                float* bx = &AB[(size_t)(c0 + i) * AD];
+                for (uint32_t d = 0; d < AD; d += 16)
+                    _mm512_storeu_ps(bx + d, _mm512_mul_ps(ld_bf(row + d), ld_bf(row + 2 * AD + d)));
+                std::memcpy(&AC[(size_t)(c0 + i) * AD], row + AD, AD * 2);
+            }
+        }
+        // out[t] = w0 bx[t - 2] + w1 bx[t - 1] + w2 bx[t], zero before the clip's first token
+        #pragma omp parallel for num_threads(nt) schedule(static)
+        for (int r = 0; r < (int)Rp; r++) {
+            uint16_t* h = &AH[(size_t)r * AD];
+            if ((uint32_t)r >= R) { std::fill(h, h + AD, (uint16_t)0); continue; }
+            const int p = row_pos[r];
+            const uint16_t* c = &AC[(size_t)r * AD];
+            for (uint32_t d = 0; d < AD; d += 16) {
+                __m512 acc = _mm512_mul_ps(_mm512_loadu_ps(&L.taps[2 * AD + d]), _mm512_loadu_ps(&AB[(size_t)r * AD + d]));
+                if (p >= 1) acc = _mm512_fmadd_ps(_mm512_loadu_ps(&L.taps[AD + d]), _mm512_loadu_ps(&AB[(size_t)(r - 1) * AD + d]), acc);
+                if (p >= 2) acc = _mm512_fmadd_ps(_mm512_loadu_ps(&L.taps[d]), _mm512_loadu_ps(&AB[(size_t)(r - 2) * AD + d]), acc);
+                st_bf(h + d, _mm512_mul_ps(acc, ld_bf(c + d)));
+            }
+        }
+        aud_pack(AD, Rp);
+        T.tick("a_conv");
+    }
+
+    /// attention layer: qkv, q / k rmsnorm + RoPE (pairs i, i + 48), causal attention over the last 32 tokens of
+    /// the clip (fp32), into AH, packed
+    void aud_attention(aud_layer& L, uint32_t R, uint32_t Rp, const std::vector<int>& row_pos,
+                       const std::vector<float>& rc, const std::vector<float>& rs) {
+        const int nt = host_threads();
+        const uint32_t DQ = ANH * AHD, DK = ANKV * AHD, H2 = AHD / 2;
+        auto norm_rope = [&](float* y, const uint16_t* x, const float* w, const float* cs, const float* sn) {
+            float a[AHD];
+            float ss = 0;
+            for (uint32_t i = 0; i < AHD; i++) { a[i] = bf2f(x[i]); ss += a[i] * a[i]; }
+            const float r = 1.0f / std::sqrt(ss / (float)AHD + AEPS);
+            for (uint32_t i = 0; i < AHD; i++) a[i] *= r * w[i];
+            for (uint32_t i = 0; i < H2; i++) {
+                y[i] = a[i] * cs[i] - a[i + H2] * sn[i];
+                y[i + H2] = a[i + H2] * cs[i] + a[i] * sn[i];
+            }
+        };
+        for (uint32_t c0 = 0; c0 < Rp; c0 += CHUNK) {
+            const uint32_t rows = std::min(CHUNK, Rp - c0);
+            amm(A_QKV, L.w_in, AD, c0, rows);
+            y_in.sync_range_from_device_exact(0, (size_t)rows * 2048 * 2);
+            T.tick("a_mm_qkv");
+            const uint16_t* y = u16p(y_in.data());
+            #pragma omp parallel for num_threads(nt) schedule(static)
+            for (int i = 0; i < (int)rows; i++) {
+                const uint32_t r = c0 + i;
+                if (r >= R) continue;
+                const uint16_t* row = y + (size_t)i * 2048;
+                const float* cs = &rc[(size_t)row_pos[r] * H2];
+                const float* sn = &rs[(size_t)row_pos[r] * H2];
+                for (uint32_t h = 0; h < ANH; h++) norm_rope(&AQ[(size_t)r * DQ + h * AHD], row + h * AHD, L.q_norm.data(), cs, sn);
+                for (uint32_t h = 0; h < ANKV; h++) norm_rope(&AK[(size_t)r * DK + h * AHD], row + DQ + h * AHD, L.k_norm.data(), cs, sn);
+                for (uint32_t d = 0; d < DK; d++) AV[(size_t)r * DK + d] = bf2f(row[DQ + DK + d]);
+            }
+        }
+        const float scale = 1.0f / std::sqrt((float)AHD);
+        #pragma omp parallel for num_threads(nt) schedule(static)
+        for (int r = 0; r < (int)Rp; r++) {
+            uint16_t* h = &AH[(size_t)r * AD];
+            if ((uint32_t)r >= R) { std::fill(h, h + AD, (uint16_t)0); continue; }
+            const int n = std::min(row_pos[r] + 1, (int)AWIN);   // keys r - n + 1 .. r
+            for (uint32_t hq = 0; hq < ANH; hq++) {
+                const float* q = &AQ[(size_t)r * DQ + hq * AHD];
+                const uint32_t g = hq / (ANH / ANKV);
+                float s[AWIN], mx = -INFINITY;
+                for (int j = 0; j < n; j++) {
+                    const float* k = &AK[(size_t)(r - j) * DK + g * AHD];
+                    __m512 acc = _mm512_setzero_ps();
+                    for (uint32_t d = 0; d < AHD; d += 16) acc = _mm512_fmadd_ps(_mm512_loadu_ps(q + d), _mm512_loadu_ps(k + d), acc);
+                    s[j] = _mm512_reduce_add_ps(acc) * scale;
+                    mx = std::max(mx, s[j]);
+                }
+                float sum = 0;
+                for (int j = 0; j < n; j++) { s[j] = std::exp(s[j] - mx); sum += s[j]; }
+                __m512 o[AHD / 16];
+                for (uint32_t d = 0; d < AHD / 16; d++) o[d] = _mm512_setzero_ps();
+                for (int j = 0; j < n; j++) {
+                    const __m512 p = _mm512_set1_ps(s[j] / sum);
+                    const float* v = &AV[(size_t)(r - j) * DK + g * AHD];
+                    for (uint32_t d = 0; d < AHD / 16; d++) o[d] = _mm512_fmadd_ps(p, _mm512_loadu_ps(v + 16 * d), o[d]);
+                }
+                for (uint32_t d = 0; d < AHD / 16; d++) st_bf(h + hq * AHD + 16 * d, o[d]);
+            }
+        }
+        aud_pack(AD, Rp);
+        T.tick("a_attn");
+    }
+
+    std::vector<buffer<bf16>> encode_audio(const std::vector<d1_audio_clip>& clips, std::vector<std::vector<float>>* encoder) {
+        if (aud.empty()) throw std::runtime_error("d1_npu: the audio encoder is not loaded");
+        for (const d1_audio_clip& c : clips)
+            if (c.samples < 0 || (c.samples > 0 && !c.wave) || d1_audio::tokens(c.samples) > max_len)
+                throw std::invalid_argument("d1_npu: bad audio clip");
+        std::vector<buffer<bf16>> out(clips.size());
+        if (encoder) encoder->assign(clips.size(), {});
+        d1_array_lock array(ll.ready);
+        T.start();
+        size_t tokens = 0, n = 0;
+        std::vector<size_t> group;
+        for (size_t j = 0; j < clips.size(); j++) {
+            const size_t nt = (size_t)d1_audio::tokens(clips[j].samples);
+            if (!group.empty() && n + nt > (size_t)max_len) { aud_group(clips, group, out, encoder); group.clear(); n = 0; }
+            group.push_back(j);
+            n += nt;
+            tokens += nt;
+        }
+        if (!group.empty()) aud_group(clips, group, out, encoder);
+        aud_release();
+        T.print((int)tokens, (int)tokens);
+        return out;
+    }
 };
 
 d1_npu::d1_npu(LM_Config config, npu_xclbin_manager* npu_instance, int max_length)
@@ -1273,4 +1781,14 @@ void d1_npu::load_vision(const std::string& path) { _impl->load_vision(path); }
 bool d1_npu::has_vision() const { return !_impl->vis.empty(); }
 std::vector<buffer<bf16>> d1_npu::encode_images(const std::vector<d1_image>& images, std::vector<std::vector<float>>* tower) {
     return _impl->encode_images(images, tower);
+}
+void d1_npu::load_audio(const std::string& path) { _impl->load_audio(path); }
+bool d1_npu::has_audio() const { return !_impl->aud.empty(); }
+int d1_npu::audio_tokens(int samples) { return d1_audio::tokens(samples); }
+std::vector<float> d1_npu::audio_mel(const float* wave, int samples, int* frames) {
+    if (frames) *frames = d1_audio::frames(samples);
+    return d1_audio::log_mel(wave, samples, host_threads());
+}
+std::vector<buffer<bf16>> d1_npu::encode_audio(const std::vector<d1_audio_clip>& clips, std::vector<std::vector<float>>* encoder) {
+    return _impl->encode_audio(clips, encoder);
 }

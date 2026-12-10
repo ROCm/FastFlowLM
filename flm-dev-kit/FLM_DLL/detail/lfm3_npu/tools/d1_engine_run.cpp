@@ -15,6 +15,10 @@
 //     the vision tower + projector (pkg/vision_weight.q4nx) on images: int32 count; per image int32 gh, gw, bf16
 //     patches [gh gw][1536] (merge-block order), float32 reference tower [gh gw][1024] and tokens [gh gw / 4][2048].
 //     Prints the min / mean row cosines and the call time (all images in one call)
+//   d1_engine_run --pkg <dir> --xclbin-root <dir> --audio <file.bin> [--iters N] [--max-length L]
+//     the audio front end, encoder + projector (pkg/audio_weight.q4nx) on clips: int32 count; per clip int32 samples,
+//     float32 wave (mono 16 kHz), reference log-mel [128][frames], encoder [tokens][768] and tokens [tokens][2048].
+//     Prints the mel / encoder / token cosines and the call time (all clips in one call)
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -120,6 +124,84 @@ static int vision_run(const std::string& pkg, const std::string& xroot, const st
     return worst >= 0.999 ? 0 : 1;
 }
 
+static int audio_run(const std::string& pkg, const std::string& xroot, const std::string& file, int iters, int max_length) {
+    std::ifstream in(file, std::ios::binary);
+    auto rd = [&](void* p, size_t n) { in.read(reinterpret_cast<char*>(p), (std::streamsize)n); };
+    int count = 0;
+    rd(&count, 4);
+    std::vector<std::vector<float>> wave(count), ref_mel(count), ref_enc(count), ref_tok(count);
+    std::vector<d1_audio_clip> clips(count);
+    for (int j = 0; j < count; j++) {
+        int n = 0;
+        rd(&n, 4);
+        wave[j].resize(n);
+        rd(wave[j].data(), (size_t)n * 4);
+        int frames = 0;
+        const size_t tok = (size_t)d1_npu::audio_tokens(n);
+        clips[j] = d1_audio_clip{n, wave[j].data()};
+        // the reference mel's frame count follows from the clip length
+        const std::vector<float> mel = d1_npu::audio_mel(wave[j].data(), n, &frames);
+        ref_mel[j].resize((size_t)128 * frames);
+        rd(ref_mel[j].data(), ref_mel[j].size() * 4);
+        ref_enc[j].resize(tok * 768);
+        rd(ref_enc[j].data(), ref_enc[j].size() * 4);
+        ref_tok[j].resize(tok * 2048);
+        rd(ref_tok[j].data(), ref_tok[j].size() * 4);
+        std::printf("clip %d samples %d frames %d tokens %zu  mel cos %.6f\n", j, n, frames, tok,
+                    row_cos(ref_mel[j].data(), mel.data(), (int)mel.size()));
+    }
+    if (!in) { std::fprintf(stderr, "short audio file %s\n", file.c_str()); return 2; }
+    LM_Config cfg;
+    cfg.model_path = pkg;
+    cfg.model_name = std::filesystem::path(pkg).filename().string();
+    cfg.exec_path = xroot;
+    { std::ifstream cf(std::filesystem::path(pkg) / "config.json"); cfg._json_config = nlohmann::json::parse(cf); }
+    auto t = std::chrono::steady_clock::now();
+    Q4NX q4nx(pkg);
+    auto device = std::make_unique<flm_rt::device>(0);
+    auto npu = std::make_unique<npu_xclbin_manager>(npu_device::device_npu2, device.get(), false);
+    d1_npu engine(cfg, npu.get(), max_length);
+    engine.load_weights(q4nx);
+    engine.load_audio((std::filesystem::path(pkg) / "audio_weight.q4nx").string());
+    std::fprintf(stderr, "load_ms,%.0f\n", ms_since(t));
+    std::vector<std::vector<float>> enc;
+    t = std::chrono::steady_clock::now();
+    const auto out = engine.encode_audio(clips, &enc);
+    const double first_ms = ms_since(t);
+    double worst = 1;
+    size_t ntok = 0;
+    for (int j = 0; j < count; j++) {
+        const size_t n = (size_t)d1_npu::audio_tokens(clips[j].samples);
+        ntok += n;
+        double emin = 1, esum = 0, fmin = 1, fsum = 0;
+        for (size_t r = 0; r < n; r++) {
+            const double c = row_cos(&ref_enc[j][r * 768], &enc[j][r * 768], 768);
+            emin = std::min(emin, c);
+            esum += c;
+        }
+        std::vector<float> y(2048);
+        for (size_t r = 0; r < n; r++) {
+            for (int i = 0; i < 2048; i++) y[i] = (float)out[j][r * 2048 + i];
+            const double c = row_cos(&ref_tok[j][r * 2048], y.data(), 2048);
+            fmin = std::min(fmin, c);
+            fsum += c;
+        }
+        worst = std::min(worst, fmin);
+        std::printf("clip %d tokens %zu  encoder cos min %.6f mean %.6f  tokens cos min %.6f mean %.6f\n", j, n, emin,
+                    esum / n, fmin, fsum / n);
+    }
+    std::printf("first call %.1f ms\n", first_ms);
+    double tot = 0;
+    for (int i = 0; i < iters; i++) {
+        t = std::chrono::steady_clock::now();
+        engine.encode_audio(clips);
+        tot += ms_since(t);
+    }
+    if (iters) std::printf("audio %.1f ms (%zu tokens, %d clips, mean of %d)\n", tot / iters, ntok, count, iters);
+    // the projector's bfp16 activations and weights alone cost ~1.3e-3 of the worst row's cosine on 30 s of speech
+    return worst >= 0.997 ? 0 : 1;
+}
+
 static int serve_loop(const std::string& pkg, const std::string& xroot, int max_length) {
     constexpr int D = 2048;
     LM_Config cfg;
@@ -185,7 +267,7 @@ static int serve_loop(const std::string& pkg, const std::string& xroot, int max_
 }
 
 int main(int argc, char** argv) {
-    std::string pkg, xroot, req, vision;
+    std::string pkg, xroot, req, vision, audio;
     int iters = 3, max_length = 32768;
     bool serve = false;
     for (int i = 1; i < argc; i++) {
@@ -198,9 +280,11 @@ int main(int argc, char** argv) {
         else if (a == "--max-length") max_length = std::stoi(next());
         else if (a == "--serve") serve = true;
         else if (a == "--vision") vision = next();
+        else if (a == "--audio") audio = next();
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
     if (!pkg.empty() && !vision.empty()) return vision_run(pkg, xroot, vision, iters);
+    if (!pkg.empty() && !audio.empty()) return audio_run(pkg, xroot, audio, iters, max_length);
     if (pkg.empty() || (req.empty() && !serve)) { std::fprintf(stderr, "usage: %s --pkg DIR --xclbin-root DIR --req F\n", argv[0]); return 2; }
 
     constexpr int D = 2048;

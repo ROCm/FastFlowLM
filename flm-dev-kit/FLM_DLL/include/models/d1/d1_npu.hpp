@@ -42,6 +42,12 @@ struct d1_image {
     const bf16* patches = nullptr;
 };
 
+/// One audio clip for the audio encoder: mono, 16 kHz, float in [-1, 1]
+struct d1_audio_clip {
+    int samples = 0;
+    const float* wave = nullptr;
+};
+
 class d1_npu : public decision_model {
 public:
     /// \param config the package's config.json
@@ -73,6 +79,18 @@ public:
     /// receives each image's tower output, float32 [patches][1024]
     std::vector<buffer<bf16>> encode_images(const std::vector<d1_image>& images,
                                             std::vector<std::vector<float>>* tower = nullptr);
+
+    /// load the audio encoder and projector (the package's audio_weight.q4nx); throws on a missing file or tensor
+    void load_audio(const std::string& path);
+    bool has_audio() const;
+    /// audio tokens of a 16 kHz clip of `samples` samples
+    static int audio_tokens(int samples);
+    /// the feature extractor's log-mel of a 16 kHz clip, float [128][frames] (checks)
+    static std::vector<float> audio_mel(const float* wave, int samples, int* frames = nullptr);
+    /// per clip its audio_tokens() rows, bf16 [tokens][hidden_size()]; `encoder` (optional, checks) receives each
+    /// clip's encoder output, float32 [tokens][768]
+    std::vector<buffer<bf16>> encode_audio(const std::vector<d1_audio_clip>& clips,
+                                           std::vector<std::vector<float>>* encoder = nullptr);
 
     struct Impl;
 private:

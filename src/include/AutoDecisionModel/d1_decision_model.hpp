@@ -9,6 +9,9 @@
 ///        embedding, reads by the parameter-free pointer (q.k / sqrt(D) over the state rows).
 ///        Pictures (vision_weight.q4nx) are decoded and cut into patches on the host as the package's processor does,
 ///        encoded by the engine's vision tower, and their rows replace the `<|image|>` tokens of their markup.
+///        Audio clips and spoken questions (audio_weight.q4nx) are decoded, averaged to mono and resampled to 16 kHz on
+///        the host as the package's media code does, encoded by the engine's audio tower (log-mel and downsampler on
+///        the host), and their rows replace the `<|audio|>` tokens of their markup.
 #pragma once
 
 #include <cstdint>
@@ -39,6 +42,10 @@ public:
     /// A picture's file or decoded data, and its pixels before any resize (this server's limits).
     static constexpr long long MAX_IMAGE_BYTES = 32000000;
     static constexpr long long MAX_IMAGE_SOURCE_PIXELS = 16000000;
+    /// An audio clip's file or decoded data (this server's limit; its tokens are bounded by MAX_INPUT_TOKENS too).
+    static constexpr long long MAX_AUDIO_BYTES = 256000000;
+    /// The audio tower's sampling rate (the package's feature extractor, checked at load).
+    static constexpr int AUDIO_RATE = 16000;
 
     /// A media item's rows in the sequences that hold it: `rows` rows of hidden_size() bf16 at `data`, in place of
     /// the run of `token` its markup holds.
@@ -54,7 +61,8 @@ public:
     ~D1DecisionModel();
 
     /// A package directory: config.json (d1_* keys), tokenizer.json, tokenizer_config.json, calibration.json,
-    /// model.q4nx and the xclbins of its folder; with vision_weight.q4nx and processor_config.json, pictures too.
+    /// model.q4nx and the xclbins of its folder; with vision_weight.q4nx and processor_config.json, pictures too;
+    /// with audio_weight.q4nx and processor_config.json, audio clips and spoken questions too.
     void load_model(const std::string& model_path, bool enable_preemption);
     /// One `POST /v1/systemone` body -> 200 {"answers", "usage"}, or 422 {"detail": message} for what the package
     /// refuses with its own message.
@@ -93,4 +101,11 @@ private:
     ImageReader image_reader_;
     /// A picture item's bytes (a file path, or base64 data), decoded, capped and cut into patches.
     Picture picture(const flm::d1::Media& m);
+
+    // audio
+    bool audio_ = false;
+    int audio_token_ = -1;
+    /// An audio item (a clip or a spoken question): a file path, base64 data, or a waveform with its sampling_rate,
+    /// decoded, averaged to mono and resampled to 16 kHz.
+    std::vector<float> clip(const flm::d1::Media& m);
 };
