@@ -193,6 +193,7 @@ private:
         bool positional_tool_results = false;
         bool active_tool_reasoning = false;
         bool calibrated = false;
+        std::string residency_group;
         PromptCache prompt_cache;
         /// \brief this slot's prompt renderer and tokenizer for /tokenize, /detokenize and /apply-template; null when unsupported
         std::shared_ptr<DiagnosticFrontend> diagnostic;

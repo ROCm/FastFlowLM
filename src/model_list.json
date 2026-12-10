@@ -1911,6 +1911,8 @@
             "4b": {
                 "supported_platforms": ["aie2p"],
                 "name": "Gemma3-4B-NPU2",
+                "residency_peak_mib": {"flm": 11264},
+                "residency_group": "gemma3",
                 "url": "https://huggingface.co/FastFlowLM/Gemma3-4B-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma3-4B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Gemma3-4B-NPU2",
@@ -3084,6 +3086,8 @@
         "gemma3-oga-hipep": {
             "4b": {
                 "name": "Gemma3-4B-it_gpuep_1.0_gpu_128",
+                "residency_peak_mib": {"oga-hipep": 14336},
+                "residency_group": "gemma3",
                 "url": "https://huggingface.co/amd/Gemma3-4B-it_gpuep_1.0_gpu_128/resolve/2c900e07cf2b9e2f20dcebfda02202885e26843f",
                 "file_url": "https://huggingface.co/api/models/amd/Gemma3-4B-it_gpuep_1.0_gpu_128/tree/2c900e07cf2b9e2f20dcebfda02202885e26843f",
                 "size": 4354661282,
