@@ -104,7 +104,9 @@ private:
     std::function<std::shared_ptr<const flm::d3::video::VideoClip>(size_t, const flm::d3::PyValue&)> video_loader_;
     flm::d3::video::VideoLoadOptions video_options_;   //!< the decoder, limits and image reader of `videos`
     int dump_count_ = 0;           //!< D3_DUMP_PIXELS: requests dumped so far
-    std::unique_ptr<D1DecisionModel> d1_;   //!< a d1 checkpoint: every call goes to it
+    // shared_ptr: its deleter is bound where it is made, so a translation unit that defines ~AutoDecisionModel()
+    // without d1_decision_model.hpp (the model-frontend tests) still compiles
+    std::shared_ptr<D1DecisionModel> d1_;   //!< a d1 checkpoint: every call goes to it
 
     std::vector<int> encode(const std::string& text);
     DecisionReply system_one_composed(const flm::d3::PyValue& body);

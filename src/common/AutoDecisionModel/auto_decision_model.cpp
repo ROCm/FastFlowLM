@@ -85,7 +85,7 @@ void AutoDecisionModel::load_model(const std::string& model_path, const nlohmann
                                    bool enable_preemption) {
     (void)model_info;
     if (is_d1_tag(tag_)) {
-        d1_ = std::make_unique<D1DecisionModel>(npu_device_inst_, tag_);
+        d1_ = std::make_shared<D1DecisionModel>(npu_device_inst_, tag_);
         d1_->load_model(model_path, enable_preemption);
         name_ = std::filesystem::path(model_path).filename().string();
         return;
