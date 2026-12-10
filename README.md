@@ -25,11 +25,15 @@ Your Ryzen™ AI silicon is ready to work. FastFlowLM puts all of it to use.
 
 > FastFlowLM (FLM) supports all Ryzen™ AI Series chips with XDNA2 NPUs (Strix, Strix Halo, Kraken, and Gorgon Point).
 
+> [!IMPORTANT]
+> ### 🌟 **FLM users: check models and performance at [ROCm/hip-ep](https://github.com/ROCm/hip-ep)**
+> See which models are available and how they perform on Ryzen™ AI in the **[hip-ep repository](https://github.com/ROCm/hip-ep)**.
+
 ---
 
 ## 🔗 Quick Links
 
-  🔽 **[Download](https://github.com/ROCm/FastFlowLM/releases/latest/download/flm-setup.msi)** | 📊 **[Benchmarks](https://fastflowlm.com/docs/benchmarks/)** | 📦 **[Model List](https://fastflowlm.com/docs/models/)**  
+  🔽 **[Download](https://github.com/ROCm/FastFlowLM/releases/latest/download/flm-setup.msi)** | 📊 **[Benchmarks](https://fastflowlm.com/docs/benchmarks/)** | 📦 **[Model List](https://fastflowlm.com/docs/models/)** | 🌟 **[Models & Perf (hip-ep)](https://github.com/ROCm/hip-ep)**  
 
   🐧 **[Linux Getting Started Guide](./docs/linux-getting-started.md)**
 
