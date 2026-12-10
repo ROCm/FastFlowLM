@@ -51,7 +51,7 @@ PR_CAP = 4
 # took ~1050 runner-minutes over 49 models per runtime. 16 a night, on
 # two runtimes four at a time, is about four hours.
 NIGHTLY_CAP = 16
-NOT_BENCHED = {"embed-gemma", "whisper-v3", "r2t2", "d3"}
+NOT_BENCHED = {"embed-gemma", "whisper-v3", "whisper", "r2t2", "d3"}
 MODEL_ID = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 
 
