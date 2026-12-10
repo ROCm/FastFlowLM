@@ -70,7 +70,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force out | Out-Null
-          cl /nologo /std:c++17 /EHsc /O2 /MT /W3 `
+          cl /nologo /std:c++17 /Zc:__cplusplus /EHsc /O2 /MT /W3 `
             /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DDISABLE_ABI_CHECK=1 `
             /I C:\dev\XRT\src\runtime_src\core\include `
             src\tests\tmp_npu_mem_probe\npu_mem_probe.cpp `
