@@ -11,6 +11,7 @@
 
 #include "AutoModel/modeling_qwen4.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
@@ -65,7 +66,8 @@ bool Qwen4::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::
         header_print("WARNING", "No messages or prompt provided");
         return false;
     }
-    if (this->backend_id() == flm::backend::kCoreBackendId) {
+    const bool core = this->backend_id() == flm::backend::kCoreBackendId;
+    if (core) {
         bool has_image = !input.images.empty();
         for (const auto& item : input.messages) {
             if (item.contains("images") && !item["images"].empty()) has_image = true;
@@ -190,10 +192,33 @@ bool Qwen4::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::
         return this->_prefix_insert(this->prefix_cache_, meta_info, tokens, full_tokens, image_hashes, match_len, "<|im_start|>user",
                                     has_images ? static_cast<void*>(&image_payload) : nullptr, last_image_token_index, is_cancelled);
     }
+    if (!has_images && core) {
+        return this->_core_insert(meta_info, tokens, is_cancelled);
+    }
     if (!has_images) {
         return this->_shared_insert(meta_info, tokens, is_cancelled);
     }
     return this->_shared_insert(meta_info, tokens, is_cancelled, &image_payload, last_image_token_index);
+}
+
+bool Qwen4::_core_insert(chat_meta_info_t& meta_info, std::vector<int>& tokens, std::function<bool()> is_cancelled) {
+    const auto is_prefix = [&tokens](const std::vector<int>& held) {
+        return !held.empty() && held.size() < tokens.size() && std::equal(held.begin(), held.end(), tokens.begin());
+    };
+    // the live history wins when it still matches: it holds the reply as well
+    if (meta_info.restore_allowed && !is_prefix(this->token_history) && is_prefix(this->checkpoint_his)) {
+        const int restored = this->lm_engine->restore();
+        if (restored == static_cast<int>(this->checkpoint_his.size())) {
+            this->total_tokens = restored;
+            this->_restore_history();
+        }
+    }
+    const bool success = this->_shared_insert(meta_info, tokens, is_cancelled);
+    if (success) {
+        this->_checkpoint_history();
+        this->lm_engine->checkpoint();
+    }
+    return success;
 }
 
 std::string Qwen4::generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled) {
