@@ -1,0 +1,249 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+
+name: Text-only Build
+
+# Builds the text-only presets (FLM_ENABLE_AUDIO=OFF) on Linux and Windows and
+# checks that no audio code, library or kernel is in the result
+# (.github/script/ci/check_text_only.sh). No package, no NPU. The catalog test
+# of this build (test_model_list_text_only) runs in cpu-tests.yml.
+#
+# The caches are only restored, never saved: the third-party code compiles
+# with the same flags in the same paths as the XRT-portable (Linux) and XRT
+# (Windows) builds, so the caches main saves for those serve this build too.
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'src/**'
+      - 'third_party/**'
+      - '.gitmodules'
+      - '.github/workflows/text-only-build.yml'
+      - '.github/script/ci/check_text_only.sh'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: linux (text-only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read  # pull the build-environment image
+    defaults:
+      run:
+        shell: bash
+    container:
+      # The image lin-build.yml builds the portable packages in.
+      image: ghcr.io/rocm/fastflowlm/build-environment:debian13
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: --user root
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configure git safe directory
+        run: git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+
+      - name: Checkout submodules
+        run: |
+          for attempt in 1 2 3; do
+            git submodule update --init --recursive --depth 1 --jobs 4 && exit 0
+            echo "Submodule fetch failed (attempt ${attempt}), retrying..."
+            sleep 15
+          done
+          exit 1
+
+      # See lin-build: the image may lag main's Dockerfile.
+      - name: Install missing build tools
+        id: tools
+        run: |
+          set -euo pipefail
+          need=()
+          for tool in ccache curl nasm; do
+            command -v "${tool}" >/dev/null || need+=("${tool}")
+          done
+          for pkg in ca-certificates libedit-dev uuid-dev; do
+            dpkg -s "${pkg}" >/dev/null 2>&1 || need+=("${pkg}")
+          done
+          if [ "${#need[@]}" -gt 0 ]; then
+            echo "Installing: ${need[*]}"
+            apt-get update
+            apt-get install -y --no-install-recommends "${need[@]}"
+          fi
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+              sh -s -- -y --profile minimal --default-toolchain stable
+          fi
+          echo "cargo-home=${CARGO_HOME:-$HOME/.cargo}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore compiler cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-cache/ccache
+          key: ccache-XRT-portable-debian13-${{ github.sha }}
+          restore-keys: ccache-XRT-portable-debian13-
+
+      - name: Restore Cargo registry
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.tools.outputs.cargo-home }}/registry/index
+            ${{ steps.tools.outputs.cargo-home }}/registry/cache
+            ${{ steps.tools.outputs.cargo-home }}/git/db
+          key: cargo-registry-debian13-${{ hashFiles('third_party/tokenizers-cpp/rust/Cargo.lock') }}
+          restore-keys: cargo-registry-debian13-
+
+      - name: Restore Rust build output
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: src/build/tokenizers-cpp/release
+          key: rust-target-XRT-portable-debian13-${{ hashFiles('third_party/tokenizers-cpp/rust/**') }}
+          restore-keys: rust-target-XRT-portable-debian13-
+
+      # Into src/build, the XRT-portable build's tree, so the cached objects match.
+      - name: Build
+        working-directory: src
+        run: |
+          set -euo pipefail
+          export PATH="${HOME}/.cargo/bin:${PATH}"
+          export CCACHE_DIR="${GITHUB_WORKSPACE}/.ci-cache/ccache"
+          export CCACHE_BASEDIR="${GITHUB_WORKSPACE}"
+          export CCACHE_NOHASHDIR=true
+          export CCACHE_COMPILERCHECK=content
+          export CCACHE_MAXSIZE=1G
+          ccache --zero-stats >/dev/null
+          cmake --preset linux-text-only -B build \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build -j"$(nproc)"
+          ccache --show-stats
+
+      - name: Install
+        run: cmake --install src/build --prefix "${GITHUB_WORKSPACE}/text-only-install"
+
+      - name: Check for audio code
+        run: .github/script/ci/check_text_only.sh text-only-install
+
+      - name: Check flm version
+        run: |
+          set -euo pipefail
+          version=$(text-only-install/bin/flm version --json)
+          echo "${version}"
+          grep -q '"audio": false' <<< "${version}"
+
+  windows:
+    name: windows (text-only)
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout submodules
+        shell: powershell
+        run: |
+          for ($i = 1; $i -le 3; $i++) {
+            git submodule update --init --recursive --depth 1 --jobs 4
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            Write-Host "Submodule fetch failed (attempt $i), retrying..."
+            Start-Sleep -Seconds 15
+          }
+          exit 1
+
+      - name: Restore build dependencies
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: C:\dev
+          key: windows-deps-${{ hashFiles('.github/script/ci/setup_windows_deps.ps1', '.github/windows-deps/**') }}
+
+      - name: Set up build dependencies
+        shell: powershell
+        run: .github\script\ci\setup_windows_deps.ps1
+
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+
+      - name: Install sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+
+      - name: Restore compiler cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-cache/sccache
+          key: sccache-windows-XRT-${{ github.sha }}
+          restore-keys: sccache-windows-XRT-
+
+      - name: Restore Cargo registry
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-windows-${{ hashFiles('third_party/tokenizers-cpp/rust/Cargo.lock') }}
+          restore-keys: cargo-registry-windows-
+
+      - name: Restore Rust build output
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: src/build/tokenizers-cpp/x86_64-pc-windows-msvc/release
+          key: rust-target-windows-XRT-${{ hashFiles('third_party/tokenizers-cpp/rust/**') }}
+          restore-keys: rust-target-windows-XRT-
+
+      # Into src/build, the XRT build's tree, so the cached objects match.
+      - name: Build
+        shell: powershell
+        working-directory: src
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:SCCACHE_DIR = "$env:GITHUB_WORKSPACE\.ci-cache\sccache"
+          $env:SCCACHE_CACHE_SIZE = "2G"
+          sccache --zero-stats | Out-Null
+          cmake --preset windows-text-only -B build `
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          sccache --show-stats
+
+      - name: Check flm.exe imports
+        shell: powershell
+        working-directory: src
+        run: |
+          $ErrorActionPreference = "Stop"
+          $imports = dumpbin /dependents build\flm.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $imports
+          $audio = $imports | Select-String -Pattern '(whisper_npu|qwen3_asr_npu|av(format|codec|util)|sw(scale|resample)|opus|ogg|vorbis|fftw)\S*\.dll'
+          if ($audio) {
+            Write-Host "::error::flm.exe imports audio libraries: $audio"
+            exit 1
+          }
+
+      # Git may check the script out with CRLF line ends, which bash rejects.
+      - name: Check for audio code
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p text-only-check/bin
+          cp src/build/flm.exe text-only-check/bin/
+          tr -d '\r' < .github/script/ci/check_text_only.sh > "${RUNNER_TEMP}/check_text_only.sh"
+          bash "${RUNNER_TEMP}/check_text_only.sh" text-only-check
