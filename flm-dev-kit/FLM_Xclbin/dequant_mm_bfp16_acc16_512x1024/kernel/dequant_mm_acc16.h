@@ -285,7 +285,9 @@ constexpr int w_prod_lock = 2;
 constexpr int w_cons_lock = 3;
 static constexpr int W_BYTES = 4 * HALF_REGION;
 
-// x arrives in bf16, one chunk = one m8 row group x 256 k as [kt 32][r 8][k 8] (the memtile reorders the rows);
+// TEXT_W16 build (ACC16_XBFP): the same weights, but x arrives in bfp16 as in the text build (no conversion), so
+// act 5 / x_hid chains work.
+// VISION: x arrives in bf16, one chunk = one m8 row group x 256 k as [kt 32][r 8][k 8] (the memtile reorders the rows);
 // converted in place to the [kt 32] bfp16 A tiles (72 B) mac14u reads. Tile t is stored to 72 t .. 72 t + 71, below
 // the bf16 tiles not read yet (128 t' for t' > t), so loading each tile before storing it is enough.
 static __attribute__((noinline)) void x_to_bfp16(uint8 *xc) {
@@ -341,7 +343,9 @@ mm_acc16_w16(bf16 *y_acc, uint8 *x_ping, uint8 *x_pong, bf16 *btab, uint8 *w_e, 
             _lock_acquire(x_cons_lock, 1);
             is_x_ping = !is_x_ping;
             uint8 *xc = is_x_ping ? x_ping : x_pong;
+#if !ACC16_XBFP
             x_to_bfp16(xc);
+#endif
             pair_barrier<EVEN>();
             mac14u(y_acc + g * Y_ROW_GROUP, xc + x_first, xc + x_second, wh);
             _lock_release(x_prod_lock, 1);
@@ -352,9 +356,10 @@ mm_acc16_w16(bf16 *y_acc, uint8 *x_ping, uint8 *x_pong, bf16 *btab, uint8 *w_e, 
         k += 1;
     } while (k < k_slices);
 
+    // btab (2 KB) is free once the first k slice has written the biases: the act 5 scratch
     const int act = rtp_act[0];
     for (int c = 0; c < M8_GROUPS / 4; c++) {
-        act_inplace(y_acc + c * Y_CHUNK, act, nullptr);
+        act_inplace(y_acc + c * Y_CHUNK, act, (uint8 *)btab);
         _lock_release(y_cons_lock, 1);
     }
     aie::set_rounding(kernel_rnd);

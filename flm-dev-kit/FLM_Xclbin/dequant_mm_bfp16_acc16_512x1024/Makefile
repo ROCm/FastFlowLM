@@ -15,6 +15,10 @@ IRON_ARGS := ${MODEL_TYPE}
 ifeq ($(MODEL_TYPE),VISION)
 KERNEL_ARGS += -DACC16_WBFP=1
 endif
+# TEXT_W16: the VISION weights with the TEXT bfp16 x (act 5 GLU and x_hid chains)
+ifeq ($(MODEL_TYPE),TEXT_W16)
+KERNEL_ARGS += -DACC16_WBFP=1 -DACC16_XBFP=1
+endif
 
 ITERATION ?= 1
 

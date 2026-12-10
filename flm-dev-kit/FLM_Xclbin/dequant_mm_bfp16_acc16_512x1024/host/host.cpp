@@ -3,9 +3,11 @@
 
 // dequant_mm.xclbin against a CPU reference on random Q4_K weights and bf16 activations, then timing.
 //   run.exe [xclbin=build/xclbins/dequant_mm.xclbin] [L=512] [Din=2560] [Dout=1024] [act=0] [iters=10] [w16=0]
-// w16 1: the VISION build (bf16 weights + bias, act 0 / 2 / 4)
+// w16 1: the VISION build (bf16 weights + bias, act 0 / 2 / 4); 2: the TEXT_W16 build (bf16 weights + bias, x in
+// bfp16 as TEXT, act 0 / 1 / 2 / 3 / 5)
 // act 0 none, 1 silu, 2 gelu, 3 GLU (Dout weight rows in slabs [up 512 | gate 512] -> Dout / 2 channels)
-// act 5: chain_test, a GLU mm into bfp16 hid and a down mm to [Dn=2560] (argument 8) reading it
+// act 5: chain_test, a GLU mm into bfp16 hid and a down mm to [Dn=2560] (argument 8) reading it; argument 9 = 2:
+// the TEXT_W16 build
 // The reference multiplies the bfp16-rounded x (exactly what the cores see) by the dequantised weights in fp32,
 // so the reported error is the kernel's own: bfp16 weights and the bf16 partial sums between 256 k slices.
 #include <bits/stdc++.h>
@@ -67,9 +69,9 @@ static double time_min_us(npu_app& app, buffer<bf16>* y, buffer<uint8_t>* y8, bu
 // act 5 chain: x (L x Din) -> GLU mm (Dout weight rows, act 5) -> hid (Dout / 2 channels, bfp16 regions) -> down mm
 // (Dout / 2 -> Dn) reading hid as x_hid. hid is checked against the fp32 GLU, y against the down mm of the decoded
 // NPU hid (the down kernel's own error) and of the fp32 GLU (end to end).
-static int chain_test(const std::string& xclbin, uint32_t L, uint32_t Din, uint32_t Dout, uint32_t Dn, int iters) {
+static int chain_test(const std::string& xclbin, uint32_t L, uint32_t Din, uint32_t Dout, uint32_t Dn, int iters, bool w16) {
     const uint32_t H = Dout / 2;
-    printf("dequant_mm acc16 act 5 chain: L %u Din %u -> GLU %u -> hid %u -> %u\n", L, Din, Dout, H, Dn);
+    printf("dequant_mm acc16%s act 5 chain: L %u Din %u -> GLU %u -> hid %u -> %u\n", w16 ? " w16" : "", L, Din, Dout, H, Dn);
     std::mt19937 rng(1);
     std::normal_distribution<float> wdist(0.f, 0.02f), xdist(0.f, 1.f);
     std::vector<bf16> w((size_t)Dout * Din), wd((size_t)Dout * Din), w2((size_t)Dn * H), w2d((size_t)Dn * H), x((size_t)L * Din);
@@ -77,23 +79,46 @@ static int chain_test(const std::string& xclbin, uint32_t L, uint32_t Din, uint3
     for (auto& v : w2) v = bf16(wdist(rng));
     for (auto& v : x) v = bf16(xdist(rng));
     for (uint32_t k = 0; k < Din; k += 97) for (uint32_t l = 0; l < L; l++) x[(size_t)l * Din + k] = bf16(20.f * xdist(rng));
-    std::vector<uint8_t> wq(q4_k_block::BYTES * (size_t)Dout / 32 * Din / 256), w2q(q4_k_block::BYTES * (size_t)Dn / 32 * H / 256);
-    q4_k_quantize_pack(wq.data(), wd.data(), w.data(), Dout, Din);
-    q4_k_quantize_pack(w2q.data(), w2d.data(), w2.data(), Dn, H);
+    std::vector<uint8_t> wq, w2q;
+    if (w16) {
+        // the reference weights are the bfp16 values the cores multiply
+        wq.resize(acc16::w16_bytes(Din, Dout));
+        w2q.resize(acc16::w16_bytes(H, Dn));
+        acc16::acc16_pack_w16_glu(wq.data(), w.data(), Din, Dout);
+        acc16::acc16_pack_w16(w2q.data(), w2.data(), (const bf16*)nullptr, H, Dn);
+        std::vector<uint8_t> wp(acc16::w16_bytes(Din, Dout));
+        acc16::acc16_pack_w16(wp.data(), w.data(), (const bf16*)nullptr, Din, Dout);
+#pragma omp parallel for
+        for (uint32_t n = 0; n < Dout; n++)
+            for (uint32_t k = 0; k < Din; k++) wd[(size_t)n * Din + k] = bf16(acc16::w16_value(wp.data(), Din, n, k));
+#pragma omp parallel for
+        for (uint32_t n = 0; n < Dn; n++)
+            for (uint32_t k = 0; k < H; k++) w2d[(size_t)n * H + k] = bf16(acc16::w16_value(w2q.data(), H, n, k));
+    } else {
+        wq.resize(q4_k_block::BYTES * (size_t)Dout / 32 * Din / 256);
+        w2q.resize(q4_k_block::BYTES * (size_t)Dn / 32 * H / 256);
+        q4_k_quantize_pack(wq.data(), wd.data(), w.data(), Dout, Din);
+        q4_k_quantize_pack(w2q.data(), w2d.data(), w2.data(), Dn, H);
+    }
 
     xrt::device dev(0);
     npu_xclbin_manager mgr(npu_device::device_npu2, &dev, false);
     npu_app_manager* mm = mgr.register_xclbin(xclbin);
     npu_app up = mm->create_app(), down = mm->create_app();
-    acc16::gen_dequant_mm_acc16(up.seq(), L, Din, Dout, 0, 0, 5);
-    acc16::gen_dequant_mm_acc16(down.seq(), L, H, Dn, 0, 0, 0, 0, 0, true);
+    acc16::gen_dequant_mm_acc16(up.seq(), L, Din, Dout, 0, 0, 5, 0, 0, false, w16);
+    acc16::gen_dequant_mm_acc16(down.seq(), L, H, Dn, 0, 0, 0, 0, 0, true, w16);
     buffer<uint8_t> hb = up.create_bo_buffer<uint8_t>(acc16::hid_bytes(L, H));
     buffer<uint8_t> xb = up.create_bo_buffer<uint8_t>(acc16::x_bytes(L, Din));
     buffer<uint8_t> wb = up.create_bo_buffer<uint8_t>(wq.size());
     buffer<uint8_t> w2b = down.create_bo_buffer<uint8_t>(w2q.size());
     buffer<bf16> yb = down.create_bo_buffer<bf16>((size_t)L * Dn);
-    device_layout(wb.data(), wq.data(), Dout, Din);
-    device_layout(w2b.data(), w2q.data(), Dn, H);
+    if (w16) {
+        memcpy(wb.data(), wq.data(), wq.size());
+        memcpy(w2b.data(), w2q.data(), w2q.size());
+    } else {
+        device_layout(wb.data(), wq.data(), Dout, Din);
+        device_layout(w2b.data(), w2q.data(), Dn, H);
+    }
     std::vector<uint8_t> xq(acc16::x_bytes(L, Din));
     acc16::acc16_pack_x(xq.data(), x.data(), L, Din);
     memcpy(xb.data(), xq.data(), xq.size());
@@ -163,9 +188,10 @@ int main(int argc, char** argv) {
     const uint32_t Dout = argc > 4 ? atoi(argv[4]) : 1024;
     const int act = argc > 5 ? atoi(argv[5]) : 0;
     const int iters = argc > 6 ? atoi(argv[6]) : 10;
-    const bool w16 = argc > 7 && atoi(argv[7]) != 0;
-    if (act == 5) return chain_test(xclbin, L, Din, Dout, argc > 8 ? atoi(argv[8]) : 2560, iters);
-    printf("dequant_mm acc16%s: L %u Din %u Dout %u act %d\n", w16 ? " w16" : "", L, Din, Dout, act);
+    const int wmode = argc > 7 ? atoi(argv[7]) : 0;
+    const bool w16 = wmode != 0, xbf16 = wmode == 1;   // xbf16: the VISION build's bf16 x
+    if (act == 5) return chain_test(xclbin, L, Din, Dout, argc > 8 ? atoi(argv[8]) : 2560, iters, argc > 9 && atoi(argv[9]) == 2);
+    printf("dequant_mm acc16%s: L %u Din %u Dout %u act %d\n", wmode == 1 ? " w16" : wmode == 2 ? " text_w16" : "", L, Din, Dout, act);
 
     std::mt19937 rng(1);
     std::normal_distribution<float> wdist(0.f, 0.02f), xdist(0.f, 1.f);
@@ -177,7 +203,15 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> wq;
     std::vector<bf16> bias(Dout);
     for (auto& v : bias) v = bf16(0.5f * xdist(rng));
-    if (w16) {
+    // reference weights for TEXT_W16 GLU (rows reordered on the device): the plain packing's values
+    std::vector<uint8_t> wref;
+    if (wmode == 2 && act == 3) {
+        wq.resize(acc16::w16_bytes(Din, Dout));
+        acc16::acc16_pack_w16_glu(wq.data(), w.data(), Din, Dout);
+        wref.resize(wq.size());
+        acc16::acc16_pack_w16(wref.data(), w.data(), (const bf16*)nullptr, Din, Dout);
+        for (auto& v : bias) v = bf16(0.0f);
+    } else if (w16) {
         wq.resize(acc16::w16_bytes(Din, Dout));
         acc16::acc16_pack_w16(wq.data(), w.data(), bias.data(), Din, Dout);
     } else {
@@ -189,17 +223,17 @@ int main(int argc, char** argv) {
     npu_xclbin_manager mgr(npu_device::device_npu2, &dev, false);
     npu_app_manager* mm = mgr.register_xclbin(xclbin);
     npu_app app = mm->create_app();
-    if (w16) acc16::gen_mm_acc16_w16(app.seq(), L, Din, Dout, 0, 0, act);
-    else acc16::gen_dequant_mm_acc16(app.seq(), L, Din, Dout, 0, 0, act);
+    if (xbf16) acc16::gen_mm_acc16_w16(app.seq(), L, Din, Dout, 0, 0, act);
+    else acc16::gen_dequant_mm_acc16(app.seq(), L, Din, Dout, 0, 0, act, 0, 0, false, w16);
     buffer<bf16> yb = app.create_bo_buffer<bf16>((size_t)L * Dout);
-    buffer<uint8_t> xb = app.create_bo_buffer<uint8_t>(w16 ? (size_t)L * Din * 2 : acc16::x_bytes(L, Din));
+    buffer<uint8_t> xb = app.create_bo_buffer<uint8_t>(xbf16 ? (size_t)L * Din * 2 : acc16::x_bytes(L, Din));
     buffer<uint8_t> wb = app.create_bo_buffer<uint8_t>(wq.size());
     if (w16) memcpy(wb.data(), wq.data(), wq.size());
     else device_layout(wb.data(), wq.data(), Dout, Din);
     // the bfp16 x the cores multiply (w16: what their conversion of the bf16 x should give)
     std::vector<uint8_t> xq(acc16::x_bytes(L, Din));
     acc16::acc16_pack_x(xq.data(), x.data(), L, Din);
-    if (w16) memcpy(xb.data(), x.data(), (size_t)L * Din * 2);
+    if (xbf16) memcpy(xb.data(), x.data(), (size_t)L * Din * 2);
     else memcpy(xb.data(), xq.data(), xq.size());
     yb.memset(bf16(-777.f));
     wb.sync_to_device(); xb.sync_to_device(); yb.sync_to_device();
@@ -216,9 +250,10 @@ int main(int argc, char** argv) {
             xf[(size_t)l * Din + k] = acc16::unpack_value(blk, k % 8);
         }
     if (w16) {
+        const uint8_t* wv = wref.empty() ? wq.data() : wref.data();
 #pragma omp parallel for
         for (uint32_t n = 0; n < Dout; n++)
-            for (uint32_t k = 0; k < Din; k++) wf[(size_t)n * Din + k] = acc16::w16_value(wq.data(), Din, n, k);
+            for (uint32_t k = 0; k < Din; k++) wf[(size_t)n * Din + k] = acc16::w16_value(wv, Din, n, k);
     } else {
         for (size_t i = 0; i < wf.size(); i++) wf[i] = (float)wd[i];
     }
@@ -234,7 +269,7 @@ int main(int argc, char** argv) {
         return s;
     };
     auto ref = [&](size_t l, uint32_t n) {
-        if (w16) return act_ref(dotw(l, n) + (float)bias[n], act);
+        if (w16 && act != 3) return act_ref(dotw(l, n) + (float)bias[n], act);
         if (act != 3) return act_ref(dotw(l, n), act);
         const uint32_t up = 1024 * (n / 512) + n % 512;
         return act_ref(dotw(l, up + 512), 1) * dotw(l, up);
