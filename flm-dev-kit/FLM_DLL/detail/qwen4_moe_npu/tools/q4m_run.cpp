@@ -30,6 +30,7 @@
 #include <memory>
 #include <numeric>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "../qwen4_moe_host.hpp"
@@ -200,6 +201,7 @@ void run_spec(model& m, q4m_dflash2::drafter& dr, const std::string& key, const 
     static const bool snap_rb = std::getenv("Q4M_SPEC_SNAPSHOT") && std::atoi(std::getenv("Q4M_SPEC_SNAPSHOT")) != 0;
     // Q4M_SPEC_CHECK=1: after every commit, the recurrent state against the old rollback's (max |a - b| / max |b|)
     static const bool check = std::getenv("Q4M_SPEC_CHECK") && std::atoi(std::getenv("Q4M_SPEC_CHECK")) != 0;
+    static const bool hash_logits = std::getenv("Q4M_SPEC_HASH") && std::atoi(std::getenv("Q4M_SPEC_HASH")) != 0;
     snapshot kept, ref;
     double worst[3] = {};
     const auto rel = [](const std::vector<float>& a, const std::vector<float>& b) {
@@ -235,6 +237,12 @@ void run_spec(model& m, q4m_dflash2::drafter& dr, const std::string& key, const 
         m.lm_head(head.data(), 8, logits.data());
         int g[8];
         for (int j = 0; j < 8; ++j) g[j] = argmax(&logits[(size_t)j * VOCAB]);
+        if (hash_logits) {   // Q4M_SPEC_HASH=1: FNV-1a of the cycle's 8 rows of logits (bit-exactness across builds)
+            uint64_t hv = 1469598103934665603ull;
+            for (const unsigned char c : std::string_view(reinterpret_cast<const char*>(logits.data()), logits.size() * sizeof(float)))
+                hv = (hv ^ c) * 1099511628211ull;
+            std::printf("  cycle %d logits %016llx\n", cycles, (unsigned long long)hv);
+        }
         int n = 0;
         while (n < 7 && d[n] == g[n]) ++n;
         const auto t2 = clk::now();
