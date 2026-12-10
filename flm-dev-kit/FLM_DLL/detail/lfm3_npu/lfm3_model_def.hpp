@@ -41,8 +41,10 @@ struct lfm3_layer_weights {
     lfm3_cpu::qmat q_proj, k_proj, v_proj, o_proj;
     // small tensors kept as plain bf16
     buffer<bf16> conv_taps;                 ///< [D][K], tap k multiplies the input k - (K - 1) steps back
+    std::vector<uint16_t> conv_taps_kd;     ///< [K][D] contiguous-in-D layout for AVX-512 host conv
     buffer<bf16> q_norm, k_norm;            ///< [DH]
     buffer<bf16> gate_proj;                 ///< [num_heads][D], BF16 (16 rows is below one Q4 block)
+    std::vector<float> gate_proj_f32;       ///< [num_heads][D], fp32 for fast AVX-512 decode/prefill gate
 };
 
 struct lfm3_desc {
@@ -137,7 +139,7 @@ struct lfm3_desc {
 
         if (D % lfm3_cpu::QB_COLS || intermediate_size % lfm3_cpu::QB_COLS || DQ % lfm3_cpu::QB_ROWS)
             throw std::runtime_error("lfm3: dimensions are not multiples of the q4nx block");
-        if (DH % 2) throw std::runtime_error("lfm3: head_dim must be even");
+        if (DH % 32) throw std::runtime_error("lfm3: head_dim must be a multiple of 32");
 
         DEBUG_BLOCK(1,
             std::cout << "================== lfm3_desc =================" << std::endl;
