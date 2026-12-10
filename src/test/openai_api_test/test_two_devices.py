@@ -271,16 +271,26 @@ def main():
         check_disconnect(ep, *order, devices, a.server_log)
         # Plain completions invalidates its own conversation. It must not reset the
         # other model, including on the cancelled stream's cleanup path.
-        cached_body = {"model": a.gpu, "messages": [{"role": "user", "content":
-                       "GPU cache isolation check. Write a sentence explaining why two plus four is six."}],
+        cached_messages = [{"role": "user", "content":
+                           "GPU cache isolation check. Write a sentence explaining why two plus four is six."}]
+        cached_body = {"model": a.gpu, "messages": cached_messages,
                        "think": False, "temperature": 0, "max_tokens": 24}
         with request(ep, "/v1/chat/completions", cached_body) as r:
-            primed = json.load(r)["usage"]["prompt_tokens"]
+            first = json.load(r)
+            primed = first["usage"]["prompt_tokens"]
+            reply_content = first["choices"][0]["message"].get("content") or ""
         with request(ep, "/v1/completions", {"model": a.npu, "prompt": "Count:", "max_tokens": 4}) as r:
             assert json.load(r)["choices"]
-        with request(ep, "/v1/chat/completions", cached_body) as r:
+        followup_body = {
+            **cached_body,
+            "messages": cached_messages + [
+                {"role": "assistant", "content": reply_content},
+                {"role": "user", "content": "Repeat the sum."},
+            ],
+        }
+        with request(ep, "/v1/chat/completions", followup_body) as r:
             usage = json.load(r)["usage"]
-            assert usage["prompt_tokens_details"]["cached_tokens"] == primed == usage["prompt_tokens"] > 0, usage
+            assert usage["prompt_tokens_details"]["cached_tokens"] >= primed > 0, usage
         with request(ep, "/v1/chat/completions",
                      {"model": a.gpu, "stream": True, "max_tokens": 180,
                       "messages": [{"role": "user", "content": "List the integers from 1 to 100."}]}) as r:
