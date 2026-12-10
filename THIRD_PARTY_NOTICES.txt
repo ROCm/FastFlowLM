@@ -68,6 +68,11 @@ Components
   44. GNU libstdc++ (GCC runtime)
   45. OpenAI Whisper architecture figure
   46. GSM8K test questions (subset)
+  47. libwebp
+  48. PicoSHA2
+  49. Pillow (PIL fork)
+  50. Hugging Face Transformers (audio_utils.py)
+  51. FLEURS speech test clips
 
 ==============================================================================
 1. libcurl
@@ -600,7 +605,9 @@ Used in:  Statically linked into flm as dependencies of Hugging Face
 
 License:  BSD 3-Clause License
 Homepage: https://github.com/mreineck/pocketfft
-Used in:  Compiled into flm (audio feature extraction).
+Used in:  Compiled into flm (audio feature extraction), vendored in
+          src/include/pocketfft from the cpp branch, commit 84384cdf
+          (2026-06-30).
 
 Copyright (C) 2010-2024 Max-Planck-Society
 Copyright (C) 2019-2020 Peter Bell
@@ -1683,6 +1690,178 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+==============================================================================
+47. libwebp
+==============================================================================
+
+License:  BSD 3-Clause License, with the WebM Project Additional IP Rights
+          Grant (Patents)
+Homepage: https://chromium.googlesource.com/webm/libwebp
+Used in:  Compiled into flm (WebP image decoding), libwebp 1.6.0 built as a
+          static library with only the decoder (libwebpdecoder).
+
+Copyright (c) 2010, Google Inc. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+  * Redistributions of source code must retain the above copyright
+    notice, this list of conditions and the following disclaimer.
+
+  * Redistributions in binary form must reproduce the above copyright
+    notice, this list of conditions and the following disclaimer in
+    the documentation and/or other materials provided with the
+    distribution.
+
+  * Neither the name of Google nor the names of its contributors may
+    be used to endorse or promote products derived from this software
+    without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Additional IP Rights Grant (Patents)
+------------------------------------
+
+"These implementations" means the copyrightable works that implement the WebM
+codecs distributed by Google as part of the WebM Project.
+
+Google hereby grants to you a perpetual, worldwide, non-exclusive, no-charge,
+royalty-free, irrevocable (except as stated in this section) patent license to
+make, have made, use, offer to sell, sell, import, transfer, and otherwise
+run, modify and propagate the contents of these implementations of WebM, where
+such license applies only to those patent claims, both currently owned by
+Google and acquired in the future, licensable by Google that are necessarily
+infringed by these implementations of WebM. This grant does not include claims
+that would be infringed only as a consequence of further modification of these
+implementations. If you or your agent or exclusive licensee institute or order
+or agree to the institution of patent litigation or any other patent
+enforcement activity against any entity (including a cross-claim or
+counterclaim in a lawsuit) alleging that any of these implementations of WebM
+or any code incorporated within any of these implementations of WebM
+constitute direct or contributory patent infringement, or inducement of
+patent infringement, then any patent rights granted to you under this License
+for these implementations of WebM shall terminate as of the date such
+litigation is filed.
+
+==============================================================================
+48. PicoSHA2
+==============================================================================
+
+License:  MIT License
+Homepage: https://github.com/okdshin/PicoSHA2
+Used in:  Compiled into flm (SHA-256 checks of downloaded model files),
+          vendored header-only library src/pull/picosha2.h.
+
+MIT License
+
+Copyright (c) 2017 okdshin
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+==============================================================================
+49. Pillow (PIL fork)
+==============================================================================
+
+License:  MIT-CMU License
+Homepage: https://python-pillow.github.io
+Used in:  Compiled into flm: the bicubic resampling (ported from
+          libImaging/Resample.c) and the CMYK to RGB conversion (ported from
+          libImaging/Convert.c) in src/common/image/image_reader.cpp.
+          Modified by Advanced Micro Devices, Inc.
+
+The Python Imaging Library (PIL) is
+
+    Copyright © 1997-2011 by Secret Labs AB
+    Copyright © 1995-2011 by Fredrik Lundh and contributors
+
+Pillow is the friendly PIL fork. It is
+
+    Copyright © 2010 by Jeffrey 'Alex' Clark and contributors
+
+Like PIL, Pillow is licensed under the open source MIT-CMU License:
+
+By obtaining, using, and/or copying this software and/or its associated
+documentation, you agree that you have read, understood, and will comply
+with the following terms and conditions:
+
+Permission to use, copy, modify and distribute this software and its
+documentation for any purpose and without fee is hereby granted,
+provided that the above copyright notice appears in all copies, and that
+both that copyright notice and this permission notice appear in supporting
+documentation, and that the name of Secret Labs AB or the author not be
+used in advertising or publicity pertaining to distribution of the software
+without specific, written prior permission.
+
+SECRET LABS AB AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS
+SOFTWARE, INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS.
+IN NO EVENT SHALL SECRET LABS AB OR THE AUTHOR BE LIABLE FOR ANY SPECIAL,
+INDIRECT OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE
+OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THIS SOFTWARE.
+
+==============================================================================
+50. Hugging Face Transformers (audio_utils.py)
+==============================================================================
+
+License:  Apache License 2.0
+Homepage: https://github.com/huggingface/transformers
+Used in:  src/common/AutoModel/audio_utils.py, a copy of transformers'
+          audio_utils.py kept in the source tree as a reference for the
+          audio feature extraction. Not compiled and not part of any
+          FastFlowLM package.
+
+Copyright 2023 The HuggingFace Inc. team and the librosa & torchaudio authors.
+
+Licensed under the Apache License, Version 2.0. The license text is
+reproduced at the end of this file.
+
+==============================================================================
+51. FLEURS speech test clips
+==============================================================================
+
+License:  Creative Commons Attribution 4.0 International (CC BY 4.0)
+Homepage: https://huggingface.co/datasets/google/fleurs
+Used in:  .github/script/npu_test/assets/asr_eval/: audio clips and reference
+          transcripts from the FLEURS test split, re-encoded to 16 kHz mono
+          MP3 (some English clips joined with 0.6 s of silence; transcripts
+          unchanged). Read by the ASR test in CI; not part of any FastFlowLM
+          package. Details in that folder's README.md.
+
+FLEURS: Few-shot Learning Evaluation of Universal Representations of Speech.
+Conneau, A., Ma, M., Khanuja, S., Zhang, Y., Axelrod, V., Dalmia, S.,
+Riesa, J., Rivera, C., and Bapna, A. IEEE SLT 2022.
+https://arxiv.org/abs/2205.12446
+
+Licensed under CC BY 4.0: https://creativecommons.org/licenses/by/4.0/
 
 ==============================================================================
 Full license texts
