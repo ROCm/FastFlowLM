@@ -47,6 +47,49 @@ struct RequestSignals {
     bool has_system = false;
     long long estimated_prompt_tokens = 0;
     bool prompt_tokens_exact = false;
+    std::optional<long long> requested_output_tokens;
+};
+
+enum class ContextCheckSource { Estimated, Exact, Unknown };
+
+inline const char* context_check_source_to_string(ContextCheckSource s) {
+    switch (s) {
+        case ContextCheckSource::Estimated: return "estimated";
+        case ContextCheckSource::Exact: return "exact";
+        case ContextCheckSource::Unknown: return "unknown";
+    }
+    return "unknown";
+}
+
+struct ContextCapacityInput {
+    long long rendered_tokens = 0;
+    long long trim_tokens = 0;
+    long long engine_lead = 0;
+    long long max_length = 0;
+    long long decode_cap = 0;
+    bool cap_uses_rendered_tokens = false;
+};
+
+/// \brief Exact output tokens offered by a backend before hitting its context cap or truncation guard.
+inline long long offered_output_tokens(const ContextCapacityInput& in) {
+    if (in.max_length <= 0 || in.rendered_tokens < 0) return 0;
+    const long long cap = (in.decode_cap > 0 && in.decode_cap < in.max_length) ? in.decode_cap : in.max_length;
+    const long long prefill = in.rendered_tokens > in.trim_tokens ? (in.rendered_tokens - in.trim_tokens) : 0;
+    if (prefill >= in.max_length) return 0;
+    if (in.engine_lead > 0 && prefill + in.engine_lead >= in.max_length) return 0;
+    if (in.cap_uses_rendered_tokens) {
+        return in.rendered_tokens < cap ? (cap - in.rendered_tokens) : 0;
+    }
+    const long long effective_used = prefill + in.engine_lead;
+    return effective_used < cap ? (cap - effective_used) : 0;
+}
+
+struct CandidateContextFit {
+    ContextCheckSource source = ContextCheckSource::Estimated;
+    std::optional<long long> prompt_tokens;
+    std::optional<long long> max_output_tokens;
+    std::optional<bool> fits;
+    std::string detail;
 };
 
 enum class Difficulty { Easy, Medium, Hard };
@@ -85,6 +128,7 @@ struct Candidate {
     bool installed = false;          ///< locally Ready on disk
     bool warm = false;               ///< resident on its device with matching backend/provider
     bool is_default = false;         ///< most recently used resident (last_chat)
+    std::optional<CandidateContextFit> context_fit;
 };
 
 struct DeviceState {
@@ -112,6 +156,9 @@ struct CandidateEvaluation {
     bool warm = false;
     bool eligible = false;
     std::string rejected_reason;
+    ContextCheckSource context_source = ContextCheckSource::Estimated;
+    std::optional<long long> prompt_tokens;
+    std::optional<long long> max_output_tokens;
 };
 
 struct RouteResult {

@@ -234,6 +234,20 @@ RequestSignals extract_request_signals(const ojson& request, bool tools_effectiv
     const long long media_tokens = static_cast<long long>(image_count * 256 + audio_count * 128);
     sig.estimated_prompt_tokens = text_tokens + framing_tokens + media_tokens;
     sig.prompt_tokens_exact = false;
+
+    auto read_positive_int = [&](const char* key) -> std::optional<long long> {
+        const auto it = request.find(key);
+        if (it != request.end() && it->is_number_integer()) {
+            const long long v = it->get<long long>();
+            if (v > 0) return v;
+        }
+        return std::nullopt;
+    };
+    if (auto budget = read_positive_int("max_tokens")) {
+        sig.requested_output_tokens = budget;
+    } else if (auto comp_budget = read_positive_int("max_completion_tokens")) {
+        sig.requested_output_tokens = comp_budget;
+    }
     return sig;
 }
 
@@ -453,6 +467,10 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
     bool missing_tools = false;
     bool missing_multi_turn = false;
     bool missing_context = false;
+    bool any_exact_context_miss = false;
+    bool any_estimated_context_miss = false;
+    const long long req_out = signals.requested_output_tokens.value_or(0);
+    const long long exact_req_out = req_out > 0 ? req_out : 1;
 
     for (const auto& c : all_candidates) {
         if (!c.completion || !c.installed) continue;
@@ -479,7 +497,39 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
             deficits.push_back("multi_turn");
             missing_multi_turn = true;
         }
-        if (c.context_length > 0 && signals.estimated_prompt_tokens > c.context_length) {
+
+        ContextCheckSource ctx_source = ContextCheckSource::Estimated;
+        std::optional<long long> eval_prompt_tokens;
+        std::optional<long long> eval_max_output_tokens;
+        bool ctx_ok = true;
+        if (c.context_fit.has_value()) {
+            const auto& fit = *c.context_fit;
+            ctx_source = fit.source;
+            if (fit.source == ContextCheckSource::Exact) {
+                eval_prompt_tokens = fit.prompt_tokens;
+                eval_max_output_tokens = fit.max_output_tokens;
+                if (fit.fits.has_value()) {
+                    ctx_ok = *fit.fits;
+                } else if (fit.max_output_tokens.has_value()) {
+                    ctx_ok = *fit.max_output_tokens >= exact_req_out;
+                } else if (c.context_length > 0 && fit.prompt_tokens.has_value()) {
+                    ctx_ok = (*fit.prompt_tokens + exact_req_out) <= c.context_length;
+                }
+                if (!ctx_ok) any_exact_context_miss = true;
+            } else {
+                const long long est_prompt = fit.prompt_tokens.value_or(signals.estimated_prompt_tokens);
+                if (fit.fits.has_value()) {
+                    ctx_ok = *fit.fits;
+                } else if (c.context_length > 0) {
+                    ctx_ok = (est_prompt + req_out) <= c.context_length;
+                }
+                if (!ctx_ok) any_estimated_context_miss = true;
+            }
+        } else if (c.context_length > 0) {
+            ctx_ok = (signals.estimated_prompt_tokens + req_out) <= c.context_length;
+            if (!ctx_ok) any_estimated_context_miss = true;
+        }
+        if (!ctx_ok) {
             deficits.push_back("context_length");
             missing_context = true;
         }
@@ -492,6 +542,9 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
         ev.context_length = c.context_length;
         ev.warm = c.warm;
         ev.eligible = deficits.empty();
+        ev.context_source = ctx_source;
+        ev.prompt_tokens = eval_prompt_tokens;
+        ev.max_output_tokens = eval_max_output_tokens;
         if (!deficits.empty()) {
             ev.rejected_reason = "missing:" + join_strings(deficits, ",");
         }
@@ -514,7 +567,11 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
     if (signals.has_tools && missing_tools) reqs.push_back("tools");
     if (missing_multi_turn) reqs.push_back("multi-turn chat (assistant history or continue_final_message)");
     if (missing_context) {
-        reqs.push_back("context >= " + std::to_string(signals.estimated_prompt_tokens) + " estimated tokens");
+        if (any_exact_context_miss && !any_estimated_context_miss) {
+            reqs.push_back("context capacity for rendered prompt and requested output");
+        } else {
+            reqs.push_back("context >= " + std::to_string(signals.estimated_prompt_tokens + req_out) + " estimated tokens");
+        }
     }
     if (!reqs.empty()) {
         os << " (required on a single model: " << join_strings(reqs, ", ") << ")";
