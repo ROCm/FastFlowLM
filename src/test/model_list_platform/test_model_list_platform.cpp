@@ -1043,7 +1043,7 @@ void test_every_shipped_entry_has_a_capability_record() {
                 TEST_REQUIRE(words == std::vector<std::string>{"embedding"});
                 continue;
             }
-            if (kind == "whisper-v3" || kind == "r2t2") {
+            if (kind == "whisper-v3" || kind == "r2t2" || kind == "cohere-transcribe2") {
                 TEST_REQUIRE(record.audio && !record.completion && !record.tools);
                 continue;
             }
