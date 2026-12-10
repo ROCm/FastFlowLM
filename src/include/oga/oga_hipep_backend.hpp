@@ -18,11 +18,14 @@ namespace flm::oga {
 OgaApi::Owned<OgaModel> OpenModel(const OgaApi& api, const std::filesystem::path& root,
                                   bool disable_graph_capture = false);
 
-inline flm::backend::BackendTraits hipep_traits() {
+/// \param features what the family's package was validated to run on hip-ep beyond one
+///        conversation at a time; none unless the registration names them
+inline flm::backend::BackendTraits hipep_traits(flm::backend::BackendFeatures features = {}) {
     flm::backend::BackendTraits traits;
     traits.needs_npu_xclbin = false;
     traits.supports_preemption = false;
     traits.needs_npu_device = false;
+    traits.features = features;
     return traits;
 }
 
@@ -30,6 +33,11 @@ inline flm::backend::BackendTraits hipep_traits() {
 /// \note Everything the package states is read from genai_config.json, so one
 ///       factory serves every family it is registered for. Preemption, the
 ///       context and the package's token ids are checked before hip-ep is loaded.
+/// \note A feature is the family's, not hip-ep's, and the factory reads it from the
+///       traits of the registration (BackendContext::traits, which the registry fills
+///       in): with BackendFeature::kChatBatch the backend built is one that also
+///       implements flm::backend::BatchBackend, and without it the backend has no
+///       batch interface at all.
 flm::backend::BackendFactory hipep_factory();
 
 /// \brief `flm uninstall hipep`: remove the hip-ep runtime flm installed for this user, and the

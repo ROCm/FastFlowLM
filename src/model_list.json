@@ -3253,6 +3253,52 @@
                 ]
             }
         },
+        "minicpm-v-4.7-oga-hipep": {
+            "1b": {
+                "tools": true,
+                "name": "MiniCPM-V-4.7-1B-fp16",
+                "url": "https://huggingface.co/amd/MiniCPM-V-4.7-1B-fp16/resolve/28f7d88eb7b67b19f200f70e2d0543e44dba8276",
+                "file_url": "https://huggingface.co/api/models/amd/MiniCPM-V-4.7-1B-fp16/tree/28f7d88eb7b67b19f200f70e2d0543e44dba8276",
+                "size": 3170706467,
+                "default_context_length": 32768,
+                "max_prefill_len": 4096,
+                "details": {
+                    "family": "minicpm-v-4.7",
+                    "think": true,
+                    "think_toggleable": true,
+                    "parameter_size": "1B",
+                    "quantization_level": "FP16"
+                },
+                "flm_min_version": "1.0.16",
+                "vlm": true,
+                "files": [
+                    "chat_template.jinja",
+                    "config.json",
+                    "decoder/model.onnx",
+                    "decoder/model.onnx.data",
+                    "embedding/model.onnx",
+                    "embedding/model.onnx.data",
+                    "genai_config.json",
+                    "preprocessor_config.json",
+                    "runtime_compatibility.json",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "vision_encoder/model.onnx",
+                    "vision_encoder/model.onnx.data"
+                ],
+                "file_sources": {
+                    "config.json": {
+                        "url": "https://huggingface.co/openbmb/MiniCPM-V-4.7-1B",
+                        "revision": "ad9bf379feb71204c888b22923d63322452407f9"
+                    }
+                },
+                "label": [
+                    "vision",
+                    "reasoning",
+                    "tool-calling"
+                ]
+            }
+        },
         "gpt-oss-oga-hipep": {
             "120b": {
                 "name": "GPT-OSS-120B_gpuep_1.0_gpu_128",

@@ -358,8 +358,8 @@ class Cli(unittest.TestCase):
             # The oga-hipep backend, which no NPU model runs.
             "src/common/oga/oga_runtime_install.cpp": set(),
             "src/include/oga/oga_api.hpp": set(),
-            # ...but for the header the qwen3.5 frontend includes in every package.
-            "src/include/oga/oga_vision.hpp": {"qwen3.5"},
+            # ...but for the header the qwen3.5 and minicpm-v-4.7 frontends include in every package.
+            "src/include/oga/oga_vision.hpp": {"qwen3.5", "minicpm-v-4.7"},
             # Engine test harnesses no CI job builds: nothing (see test_files_build_and_test_does_not_use).
             "src/test/gemma4_core/t.cpp": set(),
             "src/test/phi4_core/test_phi4_frontend.cpp": set(),

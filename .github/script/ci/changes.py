@@ -681,8 +681,9 @@ SUBSYSTEMS = (
     # src/detail builds the gemma4e engine from source; gemma4e_flash
     # includes it.
     ("gemma4e engine source", r"src/detail/", ("gemma4e", "gemma4e-flash")),
-    # An oga-hipep header that the qwen3.5 frontend includes in every package.
-    ("header the qwen3.5 frontend includes", r"src/include/oga/oga_vision\.hpp$", ("qwen3.5",)),
+    # An oga-hipep header that the qwen3.5 and minicpm-v-4.7 frontends include in every package.
+    ("header the qwen3.5 and minicpm-v-4.7 frontends include", r"src/include/oga/oga_vision\.hpp$",
+     ("qwen3.5", "minicpm-v-4.7")),
 )
 
 # The oga-hipep backend, in the Windows XRT package only, runs on the GPU the

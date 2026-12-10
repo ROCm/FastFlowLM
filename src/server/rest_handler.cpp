@@ -37,6 +37,7 @@
 #include <cstdio>
 #include <cstring>
 #include "AutoModel/context_length.hpp"
+#include "AutoModel/chat_batch.hpp"
 #include "AutoModel/modeling_gpt_oss.hpp"
 #include "AutoModel/modeling_hy_memory.hpp"
 #include "AutoModel/modeling_inkling2.hpp"
@@ -1834,6 +1835,8 @@ RestHandler::Target RestHandler::warm_chat_target(const json& request) {
     if (max_loaded_models != 2 || model == request.end() || !model->is_string() || *model == "model-faker" ||
         (requested_backend != request.end() && !requested_backend->is_null() && !requested_backend->is_string()))
         return Target::exclusive;
+    // run_chat_batch takes its model through ensure_model_loaded, which is for an exclusive turn
+    if (has_value(request, "batch_messages")) return Target::exclusive;
     const auto tag = supported_models.rectify_model_tag(model->get_ref<const std::string&>());
     // The coordinator excludes publication/eviction while classifying. Inspect only
     // immutable record fields, so health/inventory need not wait for catalog resolution.
@@ -2429,7 +2432,20 @@ void RestHandler::handle_openai_chat_completion(json request,
                                                bool batched) {
     openai_chat_sink sink(send_response, send_streaming_response, stream_include_usage(request));
     std::string effort_param = preflight_effort_param.empty() ? std::string("reasoning_effort") : preflight_effort_param;
-    if (!preflighted) {
+    const bool batch = has_value(request, "batch_messages");
+    if (batch && !preflighted) {
+        // Its conversations are in `batch_messages`, so the preflight, which wants `messages`, is not for it:
+        // the checks of the preflight that apply to a batch are these two, run_chat_batch does the rest.
+        std::string error;
+        if (!normalize_chat_reasoning(request, effort_param, error)) {
+            sink.on_error({400, "invalid_request_error", error, effort_param, std::nullopt});
+            return;
+        }
+        if (auto invalid = flm::openai::validate_generation_params(request, /*chat=*/true)) {
+            send_response(*invalid);
+            return;
+        }
+    } else if (!preflighted) {
         ChatPreflight preflight;
         if (auto err = preflight_openai_chat(request, preflight)) {
             sink.on_error(*err);
@@ -2457,6 +2473,10 @@ void RestHandler::handle_openai_chat_completion(json request,
     std::function<void()> on_before_begin;
     if (auto_routed && !routed_rule.empty() && set_route_header) {
         on_before_begin = [cb = std::move(set_route_header), rule = routed_rule] { cb(rule); };
+    }
+    if (batch) {
+        run_chat_batch(request, send_response, cancellation_token, effort_param);
+        return;
     }
     flm_prof::point("rest.chat_begin");
     run_chat_turn(request, sink, cancellation_token, /*discard_failed_stream_tail=*/true, effort_param, 0, false,
@@ -3425,6 +3445,260 @@ void RestHandler::handle_cohere_transcription(const json& request, const std::st
     send_response(response);
 }
 #endif
+
+std::optional<std::string> RestHandler::backend_lacking(const std::string& model_tag, const std::string& request_backend,
+                                                        flm::backend::BackendFeature feature) {
+    if (model_tag == "model-faker") return std::nullopt; // the model that is loaded: nothing to resolve
+    try {
+        // as ensure_model_loaded resolves it
+        const auto plan = resolve_model_load(supported_models.rectify_model_tag(model_tag), supported_models,
+                                             request_backend.empty() ? backend : request_backend);
+        const auto traits = flm::backend::BackendRegistry::instance().traits(plan.family, plan.selection.backend,
+                                                                             plan.selection.provider);
+        if (!traits.features.has(feature)) return plan.selection.backend;
+    } catch (const std::exception&) {
+        // a tag or a backend that does not resolve is ensure_model_loaded's to report
+    }
+    return std::nullopt;
+}
+
+///@brief Run the conversations of a request's `batch_messages` together
+///@note An FLM extension of Chat Completions. `batch_messages` is an array of `messages` arrays, each a
+///      conversation of its own: none sees another, nor the conversation the server holds, which a batch
+///      leaves as it is. The request's other fields apply to every conversation. The reply is one
+///      chat.completion whose choice i answers conversation i and carries that conversation's `usage`.
+///      Which conversations run as one batch is the model's to decide (BatchChatModel::generate_batch).
+///@note A backend feature (BackendFeature::kChatBatch): a model whose backend was registered without it
+///      is refused with HTTP 400 before it is loaded, so such a request loads and unloads nothing.
+///      Not streamed, and without tools, response_format, logprobs, continue_final_message, ignore_eos
+///      or min_tokens: the request is refused when it asks for one.
+///@param request the request, in the Chat Completions shape but for `batch_messages`
+///@param send_response sends the one body of the response
+///@param cancellation_token set when the client goes away
+void RestHandler::run_chat_batch(const json& request, std::function<void(const json&)> send_response,
+                                 std::shared_ptr<CancellationToken> cancellation_token,
+                                 const std::string& effort_param) {
+    auto fail = [&send_response](const chat_error& error) { send_response(openai_error_json(error)); };
+    auto bad_request = [&fail](const std::string& message, const std::string& param = std::string()) {
+        fail({400, "invalid_request_error", message, param, std::nullopt});
+    };
+    try {
+        const json& batch = request.at("batch_messages");
+        if (!batch.is_array() || batch.empty()) {
+            bad_request("'batch_messages' must be a non-empty array of 'messages' arrays", "batch_messages");
+            return;
+        }
+        // where conversation i is in the request, for an error about it
+        auto at = [](size_t i) { return "batch_messages[" + std::to_string(i) + "]"; };
+        for (size_t i = 0; i < batch.size(); i++) {
+            if (!batch[i].is_array() || batch[i].empty()) {
+                bad_request("'" + at(i) + "' must be a non-empty array of messages", "batch_messages");
+                return;
+            }
+        }
+        // a field counts as asked for unless it is false, 0 or an empty array, which ask for nothing
+        auto asked = [&request](const char* key) {
+            if (!has_value(request, key)) return false;
+            const json& v = request.at(key);
+            return !(v.is_boolean() && !v.get<bool>()) && !(v.is_number() && v.get<double>() == 0) &&
+                   !(v.is_array() && v.empty());
+        };
+        for (const char* key : {"messages", "stream", "tools", "tool_choice", "response_format", "logprobs",
+                                "continue_final_message", "ignore_eos", "min_tokens"}) {
+            if (asked(key)) {
+                bad_request(std::string("'") + key + "' cannot be combined with 'batch_messages'", key);
+                return;
+            }
+        }
+        std::string model = value_or(request, "model", current_chat_tag());
+        const std::string request_backend = value_or(request, "backend", std::string());
+        const auto budget = output_budget(request);
+        const int length_limit = budget.value_or(4096);
+        if (auto error = generation_model_error(model)) {
+            const auto& body = error->at("error");
+            fail({body.at("code").get<int>(), body.at("type").get<std::string>(),
+                  body.at("message").get<std::string>(), body.value("param", std::string()), std::nullopt});
+            return;
+        }
+        if (model == "model-faker" && !chat_models[last_chat]) {
+            fail(model_load_failed_error(model, {}));
+            return;
+        }
+        auto unsupported = [&](const std::string& backend_id) {
+            bad_request("'batch_messages' is not supported by " + model + " on backend '" + backend_id + "'", "batch_messages");
+        };
+        // Before the model is loaded: a backend without batches is not touched by a request for one.
+        if (const auto lacking = backend_lacking(model, request_backend, flm::backend::BackendFeature::kChatBatch)) {
+            unsupported(*lacking);
+            return;
+        }
+        std::vector<json> conversations(batch.begin(), batch.end());
+        for (size_t i = 0; i < conversations.size(); i++) {
+            if (auto error = validate_chat_media(conversations[i])) {
+                // the check names a part from `messages` on: put it in its conversation
+                error->message = at(i) + ": " + error->message;
+                if (error->param.starts_with("messages")) error->param = at(i) + error->param.substr(8);
+                fail(*error);
+                return;
+            }
+        }
+
+        auto load_start_time = time_utils::now();
+        std::string refusal;
+        auto* chat = ensure_model_loaded(model, request_backend, &refusal);
+        if (!chat) {
+            fail(model_load_failed_error(model, refusal));
+            return;
+        }
+        auto& auto_chat_engine = chat->engine;
+        auto load_end_time = time_utils::now();
+        // Before the request's settings reach the model: a model that runs no batch is left as it was. The backend
+        // states the feature, but what is installed may still lack it (an OGA without the calls a batch needs).
+        auto* const batch_engine = dynamic_cast<BatchChatModel*>(auto_chat_engine.get());
+        if (!batch_engine || batch_engine->batch_rows() == 0) {
+            unsupported(auto_chat_engine->backend_id());
+            return;
+        }
+        std::optional<std::string> resolved_effort;
+        std::string effort_error;
+        if (!resolve_chat_reasoning_effort(request, false, false, false, resolved_effort, effort_error)) {
+            bad_request(effort_error, effort_param);
+            return;
+        }
+        configure_chat_engine_parameters(*auto_chat_engine, request, /*signed_penalties=*/true, std::nullopt, resolved_effort);
+        apply_sampling_request(*auto_chat_engine, request);
+
+        // raw RGB8 frames only go to MiniCPM-V; any other model gets a clear 400 rather than a dropped image
+        const bool takes_raw = dynamic_cast<MiniCPM_V*>(auto_chat_engine.get()) != nullptr;
+        std::vector<chat_batch_turn_t> turns(conversations.size());
+        // --max-raw-frames and --max-raw-mb are what one request may carry: here, all its conversations
+        size_t raw_frames = 0;
+        size_t raw_bytes = 0;
+        for (size_t i = 0; i < conversations.size(); i++) {
+            json messages;
+            try {
+                messages = flm::chat::normalize_messages(conversations[i], auto_chat_engine->message_roles(), nullptr);
+            } catch (const flm::chat::message_error& e) {
+                bad_request(at(i) + ": " + e.what());
+                return;
+            }
+            std::vector<std::shared_ptr<const raw_rgb8_batch_t>> raw_rgb8;
+            std::string raw_error;
+            messages = normalize_template(messages, takes_raw ? &raw_rgb8 : nullptr, &raw_error, this->raw_rgb8_limits);
+            if (!raw_error.empty()) {
+                bad_request(at(i) + ": " + raw_error);
+                return;
+            }
+            if (messages.empty()) {
+                bad_request("'" + at(i) + "' must contain at least one non-empty message", "batch_messages");
+                return;
+            }
+            for (const auto& frames : raw_rgb8) {
+                raw_frames += (size_t)frames->frames;
+                raw_bytes += frames->data.size();
+            }
+            if (raw_frames > this->raw_rgb8_limits.max_frames || raw_bytes > this->raw_rgb8_limits.max_bytes) {
+                bad_request(at(i) + ": the conversations up to this one carry more than " +
+                            std::to_string(this->raw_rgb8_limits.max_frames) + " frames or " +
+                            std::to_string(this->raw_rgb8_limits.max_bytes) + " bytes of raw frames in one request",
+                            "batch_messages");
+                return;
+            }
+            turns[i].input.messages = std::move(messages);
+            turns[i].input.raw_rgb8 = std::move(raw_rgb8);
+            turns[i].input.requested_max_new_tokens = budget;
+            turns[i].meta_info.load_duration = (uint64_t)time_utils::duration_ns(load_start_time, load_end_time).first;
+            turns[i].meta_info.max_prefill_len = chat->prefill_chunk;
+        }
+        conversations.clear();
+
+        header_print("FLM", "Start a batch of " << turns.size() << " conversation(s)...");
+        const auto batch_start_time = time_utils::now();
+        try {
+            batch_engine->generate_batch(turns, length_limit, [&] { return cancellation_token->cancelled(); });
+        } catch (const ModelRequestError& error) {
+            fail(model_error(error));
+            if (error.session_cleared()) {
+                auto_chat_engine->clear_context();
+                chat->prompt_cache.reset();
+            }
+            return;
+        } catch (const std::exception& e) {
+            fail(engine_exception_error(e));
+            auto_chat_engine->clear_context();
+            chat->prompt_cache.reset();
+            return;
+        }
+        const double batch_s = static_cast<double>(time_utils::duration_ns(batch_start_time, time_utils::now()).first) / 1e9;
+
+        const chat_format_spec& spec = auto_chat_engine->get_chat_format();
+        const json no_tools = json::array();
+        chat_parse_options parse_options;
+        parse_options.tools = &no_tools;
+        parse_options.parse_tool_calls = false;
+        json choices = json::array();
+        long long prompt_tokens = 0;
+        long long generated_tokens = 0;
+        for (size_t i = 0; i < turns.size(); i++) {
+            const chat_meta_info_t& meta = turns[i].meta_info;
+            if (meta.stop_reason == CANCEL_DETECTED) {
+                // the client went away: nobody is left to read a body
+                header_print("❌ ", "Batch Cancelled!");
+                send_response(json());
+                return;
+            }
+            // A character the generation stopped partway through can never be finished
+            const chat_msg parsed = chat_parse(spec, chat_format_prefill(spec, meta.prompt_tail, false, false) +
+                                                         sanitize_utf8(turns[i].text), false, parse_options);
+            json message;
+            message["role"] = "assistant";
+            if (!parsed.reasoning.empty()) {
+                message["reasoning_content"] = parsed.reasoning;
+            }
+            message["content"] = parsed.content;
+            choices.push_back({
+                {"index", i},
+                {"message", message},
+                {"logprobs", nullptr},
+                {"finish_reason", openai_finish_reason(chat_finish_from(meta.stop_reason))},
+                {"usage", {
+                    {"prompt_tokens", meta.prompt_tokens},
+                    {"completion_tokens", meta.generated_tokens},
+                    {"total_tokens", meta.prompt_tokens + meta.generated_tokens},
+                    // of the batch the conversation ran in: its prompts are prefilled together
+                    {"prefill_duration_ttft", static_cast<double>(meta.prefill_duration) / 1'000'000'000},
+                    // from there to this conversation's last token
+                    {"decoding_duration", static_cast<double>(meta.decoding_duration) / 1'000'000'000},
+                }}
+            });
+            prompt_tokens += meta.prompt_tokens;
+            generated_tokens += meta.generated_tokens;
+        }
+        std::ostringstream summary;
+        summary << std::fixed << std::setprecision(3) << "Batch done: " << turns.size() << " conversation(s), prompt "
+                << prompt_tokens << " tokens, generated " << generated_tokens << " tokens in " << batch_s << " s";
+        header_print("FLM", summary.str());
+        send_response(json{
+            {"id", flm::openai::random_id("chatcmpl-", 24)},
+            {"object", "chat.completion"},
+            {"created", static_cast<long long>(std::time(nullptr))},
+            {"model", model},
+            {"choices", choices},
+            {"usage", {
+                {"prompt_tokens", prompt_tokens},
+                {"prompt_tokens_details", {{"cached_tokens", 0}}},
+                {"completion_tokens", generated_tokens},
+                {"total_tokens", prompt_tokens + generated_tokens},
+                {"load_duration", static_cast<double>(turns.front().meta_info.load_duration) / 1'000'000'000},
+                // rendering the prompts, the vision model and every batch the conversations ran in
+                {"batch_duration", batch_s},
+            }},
+            {"service_tier", "default"}
+        });
+    } catch (const std::exception& e) {
+        fail(exception_error(e));
+    }
+}
 
 ///@brief Handle the openai audio transcriptions request
 ///@param request the request
