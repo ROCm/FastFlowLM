@@ -57,7 +57,7 @@ UNKNOWN_MODEL = "npu-test-no-such-model:1b"
 
 # Families /v1/models leaves out (get_all_models_openai in model_list.hpp):
 # they are served by their own endpoints, not chat.
-NOT_LISTED = {"whisper-v3", "embed-gemma", "d3"}
+NOT_LISTED = {"whisper-v3", "whisper", "embed-gemma", "d3"}
 
 
 def run(ctx) -> None:
