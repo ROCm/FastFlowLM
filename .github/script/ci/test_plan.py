@@ -103,6 +103,28 @@ class Required(unittest.TestCase):
         self.assertNotIn("nemotron3.5-bolt-dflash:e4b", untouched.suite("api"))
         self.assertNotIn("nemotron3.5-bolt-dflash-flash:e4b", untouched.suite("api"))
 
+    def test_the_pr_tier_api_suite_runs_one_model_per_os(self):
+        """Each OS runs the api suite with one of the two models; the full
+        tier, a run that names no OS and one that names its models keep both."""
+        cat = {m.id: m for m in (
+            Model(id="qwen3:0.6b", family="qwen3", size=0.6e9),
+            Model(id="gemma4-it:e2b", family="gemma4e", size=3e9),
+            Model(id="nemotron3.5-bolt-dflash:e4b", family="gemma4e-dflash", size=9e9),
+        )}
+        self.assertEqual(Plan(cat, "pr", [], host_os="linux").suite("api"), ["gemma4-it:e2b"])
+        self.assertEqual(Plan(cat, "pr", [], host_os="windows").suite("api"), ["qwen3:0.6b"])
+        # A run that names its models keeps the full pr list to pick from.
+        self.assertEqual(Plan(cat, "pr", [], host_os="linux", only_models=["qwen3:0.6b"]).suite("api"),
+                         ["qwen3:0.6b"])
+        self.assertEqual(Plan(cat, "pr", []).suite("api"), ["qwen3:0.6b", "gemma4-it:e2b"])
+        self.assertEqual(Plan(cat, "full", [], host_os="linux").suite("api"),
+                         ["qwen3:0.6b", "gemma4-it:e2b"])
+        # A touched dflash family still joins on both OSes.
+        for host in ("linux", "windows"):
+            with self.subTest(host=host):
+                self.assertIn("nemotron3.5-bolt-dflash:e4b",
+                              Plan(cat, "pr", ["gemma4e-dflash"], host_os=host).suite("api"))
+
     def test_a_new_model_runs_even_when_its_family_is_not_touched(self):
         p = plan(required=["big:120b", "d3:huge"])
         # "big" is in no PR_CHAT entry, so it gets its smallest model too.

@@ -38,6 +38,10 @@ from fixtures import user
 # Short to think about, so a small budget still reaches the answer.
 PROMPT = "Is 7 a prime number? Answer with yes or no."
 THINK_BUDGET = 1536
+# reasoning_effort_levels only checks that each level reasons at all: once the
+# probe has shown the model reasons within THINK_BUDGET, each level needs only
+# its first reasoning tokens (about 6 x 1536 tokens less per model).
+EFFORT_LEVEL_TOKENS = 128
 
 
 def require_reasoning(msg: dict) -> None:
@@ -161,7 +165,8 @@ def reasoning_effort_levels(api: Api) -> None:
     probe = flm_api.check_message_contract(api.ok(api.body(user(PROMPT), think=True, max_tokens=THINK_BUDGET)))
     require_reasoning(probe)
     for level in ("minimal", "low", "medium", "high", "xhigh", "max"):
-        msg = flm_api.check_message_contract(api.ok(effort_body(api, level)))
+        msg = flm_api.check_message_contract(api.ok(effort_body(api, level,
+                                                               max_tokens=EFFORT_LEVEL_TOKENS)))
         expect(bool(msg.get("reasoning_content")),
                f"reasoning_effort={level!r} returned no reasoning_content (think=true did)")
 
