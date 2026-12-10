@@ -1374,6 +1374,41 @@
                 "footprint": 1.5
             }
         },
+        "lfm3-dspark": {
+            "1.7b": {
+                "tools": true,
+                "supported_platforms": ["aie2p"],
+                "name": "LFM3-1.7B-DSpark-NPU2",
+                "base_model": "lfm3:1.7b",
+                "xclbin_folder": "LFM3-1.7B-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/LFM3-1.7B-DSpark-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/LFM3-1.7B-DSpark-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/LFM3-1.7B-DSpark-NPU2",
+                "size": 241232910,
+                "flm_min_version": "1.0.16",
+                "files": [
+                    "config.json",
+                    "dspark_weight.q4nx"
+                ],
+                "vlm": false,
+                "default_context_length": 32768,
+                "max_prefill_len": 4096,
+                "details": {
+                    "format": "NPU2",
+                    "family": "lfm3-dspark",
+                    "think": true,
+                    "think_toggleable": true,
+                    "parameter_size": "1.7B+0.3B",
+                    "quantization_level": "Q4_0"
+                },
+                "label": [
+                    "reasoning",
+                    "tool-calling",
+                    "speculative"
+                ],
+                "footprint": 2.0
+            }
+        },
         "lfm2.5-tk": {
             "1.2b": {
                 "supported_platforms": ["aie2p"],

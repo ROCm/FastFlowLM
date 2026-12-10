@@ -632,7 +632,7 @@ ENGINES = {
     ("inkling2",):                           ("inkling-2", "inkling-2-dflash2"),
     ("gpt_oss",):                            ("gpt-oss",),
     ("lfm2",):                               ("lfm2", "lfm2.5-tk"),
-    ("lfm3",):                               ("lfm3",),
+    ("lfm3",):                               ("lfm3", "lfm3-dspark"),
     ("nanbeige",):                           ("nanbeige",),
     ("phi4",):                               ("phi4",),
     ("gemma_embedding",):                    ("embed-gemma",),

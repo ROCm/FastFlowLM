@@ -437,12 +437,28 @@
         "xclbins-LiquidAI_conv1d"
       ]
     },
+    "LiquidAI/lfm3_lm_head_8": {
+      "model_types": [
+        "LFM3_1_7B"
+      ],
+      "artifacts": [
+        "xclbins-LiquidAI_lfm3_lm_head_8_LFM3_1_7B"
+      ]
+    },
     "LiquidAI/lfm3_npu_bin": {
       "model_types": [
         "LFM3_1_7B"
       ],
       "artifacts": [
         "xclbins-LiquidAI_lfm3_npu_bin_LFM3_1_7B"
+      ]
+    },
+    "LiquidAI/lfm3_verify_decoding": {
+      "model_types": [
+        "LFM3_1_7B"
+      ],
+      "artifacts": [
+        "xclbins-LiquidAI_lfm3_verify_decoding_LFM3_1_7B"
       ]
     },
     "LiquidAI/lfm_attn_npu_bin": {

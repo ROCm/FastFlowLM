@@ -71,6 +71,7 @@ lfm3_npu::Impl::Impl(LM_Config config, npu_xclbin_manager* npu_instance, int MAX
 lfm3_npu::Impl::~Impl() = default;
 
 void lfm3_npu::Impl::load_weights(Q4NX& q4nx) {
+    spec.reset(); // The verify overlay binds its runs directly to the base projection BOs.
     const int D = desc.D, I = desc.intermediate_size, DQ = desc.DQ, DK = desc.DK;
     this->embedding.init_weights(&q4nx, "model.token_embd");
     lfm3_load_bf16(q4nx, final_norm, "model.embedding_norm.weight", D);
@@ -130,6 +131,15 @@ void lfm3_npu::Impl::load_weights(Q4NX& q4nx) {
     this->weights_loaded = true;
     if (decode_npu) build_decode_weights();
     this->clear_context();
+
+    const auto draft = config.get<std::string>("draft_model_path", {});
+    if (!draft.empty()) {
+        load_dspark(draft);
+    } else {
+        const auto package = std::filesystem::path(config.model_path);
+        std::error_code ec;
+        if (std::filesystem::exists(package / "dspark_weight.q4nx", ec)) load_dspark(package.string());
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -416,13 +426,19 @@ buffer<bf16> lfm3_npu::Impl::run(const int* ids, int n, bool want_logits) {
         std::FILE* f = std::fopen((std::string(dump_dir) + "/" + name + ".bf16").c_str(), "wb");
         if (f) { std::fwrite(x.data(), sizeof(uint16_t), x.size(), f); std::fclose(f); }
     };
+    const bool capture_taps = begin_dspark_taps(n);
     dump("embed");
     for (uint32_t li = 0; li < desc.num_hidden_layers; li++) {
         host_layer(li, x.data(), h.data(), mix.data(), n, ctx);
+        if (capture_taps) {
+            const int slot = dspark_tap_slot(li);
+            if (slot >= 0) record_dspark_tap(slot, x.data(), n);
+        }
         dump("layer" + std::to_string(li));
     }
     if (dump_dir) dump_done = true;
     this->ctx += n;
+    if (capture_taps) spec->tap_length = ctx;
     note_context();
     if (!want_logits) return buffer<bf16>();
 
@@ -434,8 +450,23 @@ buffer<bf16> lfm3_npu::Impl::run(const int* ids, int n, bool want_logits) {
 }
 
 buffer<bf16> lfm3_npu::Impl::forward(int id) {
-    if (decode_npu) return decode_token(id);
-    return run(&id, 1, true);
+    if (!decode_npu) return run(&id, 1, true);
+    if (!spec || spec->single_remaining == 0 || !spec->verify) return decode_token(id);
+
+    const bool sample = spec->single_remaining <= lfm3_dspark::speculation::kPlainSampleTokens;
+    const auto start = sample ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    auto logits = decode_token(id);
+    if (sample) {
+        spec->plain_sum_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count();
+        ++spec->plain_samples;
+    }
+    if (--spec->single_remaining == 0 && spec->plain_samples > 0) {
+        spec->plain_ms = spec->plain_sum_ms / static_cast<double>(spec->plain_samples);
+        spec->plain_sum_ms = 0;
+        spec->plain_samples = 0;
+    }
+    return logits;
 }
 
 buffer<bf16> lfm3_npu::Impl::prefill(std::vector<int>& ids, void* payload) {
@@ -455,11 +486,13 @@ buffer<bf16> lfm3_npu::Impl::prefill(std::vector<int>& ids, void* payload) {
 }
 
 void lfm3_npu::Impl::set_context_length(int L) {
+    rewind_dspark_taps(L);
     this->ctx = L;
     note_context();
 }
 
 void lfm3_npu::Impl::clear_context() {
+    rewind_dspark_taps(0);
     conv_state = conv_where::host;
     for (auto& h : conv_hist) h.memset((bf16)0.0f);
     // a cleared context must look like a fresh engine: zero the K/V rows what earlier requests left behind
@@ -511,6 +544,7 @@ int lfm3_npu::Impl::restore() {
     for (size_t i = 0; i < conv_hist.size(); i++)
         std::memcpy(conv_hist[i].data(), conv_ckpt[i].data(), conv_hist[i].size() * sizeof(bf16));
     conv_state = conv_where::host;
+    rewind_dspark_taps(ckpt_ctx);
     ctx = ckpt_ctx;
     note_context();
     return ckpt_ctx;
@@ -545,6 +579,19 @@ void lfm3_npu::Impl::dump_layer(int li, const uint16_t* rows, int n) {
     if (li + 1 == (int)desc.num_hidden_layers) dump_done = true;
 }
 
+const char* lfm3_npu::Impl::decode_dump_dir() {
+    static const char* dir = std::getenv("LFM3_DECODE_DUMP_DIR");
+    return (dir && *dir) ? dir : nullptr;
+}
+
+void lfm3_npu::Impl::dump_decode_layer(const char* dir, int li, const uint16_t* rows, int n) {
+    const std::string path = std::string(dir) + "/layer" + std::to_string(li) + ".bf16";
+    if (std::FILE* f = std::fopen(path.c_str(), "ab")) {
+        std::fwrite(rows, sizeof(uint16_t), static_cast<size_t>(n) * desc.D, f);
+        std::fclose(f);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // saved states for the multi-slot prefix cache (flm_state_api.h)
 // ---------------------------------------------------------------------------------------------------------------
@@ -561,7 +608,10 @@ kv_row_layout lfm3_npu::Impl::kv_layout() const {
 std::unique_ptr<hybrid_engine_state> lfm3_npu::Impl::new_state() {
     if (!kv_on_device()) return nullptr;       // the shared row helpers sync device buffers
     const size_t conv_layers = desc.num_conv_layers();
-    return kv_rows_new_state(desc.num_attn_layers(), kv_layout(), conv_layers * (size_t)(desc.conv_kernel - 1) * desc.D * sizeof(bf16));
+    const size_t conv_bytes = conv_layers * (size_t)(desc.conv_kernel - 1) * desc.D * sizeof(bf16);
+    if (!spec) return kv_rows_new_state(desc.num_attn_layers(), kv_layout(), conv_bytes);
+    const size_t kv_row_bytes = desc.num_attn_layers() * (desc.DK + desc.DV) * sizeof(bf16);
+    return std::make_unique<lfm3_dspark::saved_state>(conv_bytes, kv_row_bytes + lfm3_dspark::kTapWidth * sizeof(uint16_t));
 }
 
 int lfm3_npu::Impl::read_state(hybrid_engine_state& state, int kv_from) {
@@ -577,13 +627,16 @@ int lfm3_npu::Impl::read_state(hybrid_engine_state& state, int kv_from) {
         state.state[i] = buffer<bf16>(hist.size());
         std::memcpy(state.state[i].data(), hist.data(), hist.size() * sizeof(bf16));
     }
+    if (spec) save_dspark_taps(state);
     return length;
 }
 
 int lfm3_npu::Impl::write_state_kv(const hybrid_engine_state& state) {
     if (!kv_on_device()) return -1;
     kv_to_dev();
-    return kv_rows_write(state, kv_cache, kv_layout(), MAX_L, &attn_mask);
+    const int length = kv_rows_write(state, kv_cache, kv_layout(), MAX_L, &attn_mask);
+    if (length >= 0) restore_dspark_taps(state);
+    return length;
 }
 
 int lfm3_npu::Impl::write_state(const hybrid_engine_state& state) {
@@ -610,6 +663,7 @@ int lfm3_npu::Impl::write_state(const hybrid_engine_state& state) {
     kv_rows_zero(kv_cache, kv_layout(), static_cast<size_t>(length), dirty_rows, &attn_mask);
     dirty_rows = static_cast<size_t>(length);
     set_context_length(length);
+    restore_dspark_taps(state);
     return length;
 }
 
