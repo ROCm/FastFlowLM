@@ -963,7 +963,7 @@
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/MiniCPM-V-4.7-1B-Q80-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/MiniCPM-V-4.7-1B-Q80-NPU2",
                 "size": 1000000000,
-                "flm_min_version": "1.0.15",
+                "flm_min_version": "1.0.16",
                 "modified_at": "2026-12-04T00:00:00Z",
                 "files": [
                     "config.json",
