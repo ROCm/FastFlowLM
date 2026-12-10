@@ -31,6 +31,7 @@
 #include "qwen4_moe_host.hpp"
 #include "qwen4_moe_pool.hpp"
 #include "qwen4_moe_q4nx_file.hpp"
+#include "qwen4_moe_xbfp.hpp"
 
 namespace q4m {
 
@@ -837,17 +838,20 @@ void hc_mix(state& st, const hc_mixer& m, float* res, int T, float* x, float* in
     sp.start();
     float* const xn = st.buf(state::SC_XN, (size_t)T * HCD);
     float* const gate = st.buf(state::SC_GATE, (size_t)T * HCD);
-    u16* const xb = mm ? mm->hc_x(T) : nullptr;   // the backend's bf16 x: no fp32 copies of x or the gate
+    // the backend's x as bfp16 A tiles (xq, nb 16-row blocks per k tile), else as bf16 (xb): no fp32 copies of x or the gate
+    uint32_t nb = 0;
+    u8* const xq = mm ? mm->hc_xq(T, nb) : nullptr;
+    u16* const xb = mm && !xq ? mm->hc_x(T) : nullptr;
     static const bool tracing = std::getenv("Q4M_TRACE") != nullptr;
     // with the backend's bf16 x and gate, the mix reads res again (scaled by rinv) instead of an fp32 copy: a pass of
     // 2K tokens is memory bound here
-    const bool lean = xb && !npu_checking() && !tracing;
+    const bool lean = (xb || xq) && !npu_checking() && !tracing;
     std::vector<float> rinv(lean ? (size_t)T * HC : 0);
     const int bl = il < 0 ? NL : il, mx = il < 0 ? 2 : (int)ffn;
     // the backend's products in place (mm_backend::hc_begin): x as bf16 straight into its headers, the gate read from its y
     mm_backend::hc_xmap xm;
     mm_backend::hc_ymap ym;
-    const bool fused = mm && !xb && !npu_checking() && !tracing && mm->hc_begin(bl, mx, T, xm);
+    const bool fused = mm && !xb && !xq && !npu_checking() && !tracing && mm->hc_begin(bl, mx, T, xm);
     // rms_norm() per stream, and the backend's bf16 copy in the same sweep
     // cout, cinj: hc_combine(res, cout, cinj) first, row by row in the same sweep
     par_for((int64_t)T * HC, [&](int64_t i) {
@@ -862,10 +866,12 @@ void hc_mix(state& st, const hc_mixer& m, float* res, int T, float* x, float* in
         const float r = 1.0f / std::sqrt(dot(xr, xr, D) / D + EPS);
         const __m512 inv = _mm512_set1_ps(r);
         if (lean) rinv[i] = r;
+        const uint32_t qt = (uint32_t)(i / HC), qc = (uint32_t)(i % HC) * D;   // xq: token, first column
         for (int d = 0; d < D; d += 16) {
             const __m512 v = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(xr + d), inv), _mm512_loadu_ps(g + d));
             if (!lean) _mm512_storeu_ps(xn + i * D + d, v);
             if (xb) store_bf16x16(xb + i * D + d, v);
+            if (xq) q4m_xbfp::put16_f32(v, xq + q4m_xbfp::off(nb, qt, qc + d), xq + q4m_xbfp::off(nb, qt, qc + d + 8));
             if (fused) {
                 // column col of token t: split col / split_cols, its 64-column chunk row of 128 bytes (this part's alone)
                 const int t = (int)(i / HC), col = (int)(i % HC) * D + d, cs = col % xm.split_cols;
@@ -884,7 +890,7 @@ void hc_mix(state& st, const hc_mixer& m, float* res, int T, float* x, float* in
     const u16* g16 = nullptr;
     if (fused) mm->hc_run(bl, mx, T, ym);
     else if (be) be->hc(bl, mx, xn, gate);
-    else if (xb) g16 = mm->hc_bf16(bl, mx, T);
+    else if (xb || xq) g16 = mm->hc_bf16(bl, mx, T);
     else if (mm) mm->hc(bl, mx, xn, T, gate);
     if (g16 && !lean) {
         par_for((int64_t)T * HCD, [&](int64_t i) { gate[i] = bf2f(g16[i]); }, T > 1);
