@@ -1,9 +1,9 @@
-//===- vec_dot_proj_q8_1.cc ------------------------------------*- C++ -*-===//
+//===- mm_dot_q8_1.cc ------------------------------------*- C++ -*-===//
 //
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
-// The vec_dot_proj_q8_1 kernel: Q8_1 x rows (288 B per 256 values) are dequantized
+// The mm_dot_q8_1 kernel: Q8_1 x rows (288 B per 256 values) are dequantized
 // in registers (int8 -> exact fp32 * bf16 scale d[b]) and accumulated into fp32 dot
 // accumulators against W[n], followed by 16-lane vector fp32 activation.
 //
@@ -12,9 +12,12 @@
 #include <aie_api/aie.hpp>
 
 #include "aie4_math.hpp"
-#include "vec_dot_proj_q8_1_params.hpp"
+#undef FMT_OUT
+#undef OUT_BLOCK_VALS
+#undef OUT_BLOCK_BYTES
+#include "mm_dot_q8_1_params.hpp"
 
-namespace vec_dot_proj_q8_1 {
+namespace mm_dot_q8_1 {
 
 using bf16 = bfloat16;
 using v16f = aie::vector<float, 16>;
@@ -93,15 +96,15 @@ static inline __attribute__((always_inline)) float dot_q8_1(const uint8_t *restr
   return aie4_common::lane_sum32(d0, d1);
 }
 
-} // namespace vec_dot_proj_q8_1
+} // namespace mm_dot_q8_1
 
-using namespace vec_dot_proj_q8_1;
+using namespace mm_dot_q8_1;
 
-extern "C" void vec_dot_proj_q8_1_init(int32_t *pp) {
+extern "C" void mm_dot_q8_1_init(int32_t *pp) {
   aie4_common::zero_int32(pp, PP_LEN);
 }
 
-extern "C" void vec_dot_proj_q8_1_rows(int32_t *x0, int32_t *x1, bf16 *w, int32_t *rtp, int32_t *pp,
+extern "C" void mm_dot_q8_1_rows(int32_t *x0, int32_t *x1, bf16 *w, int32_t *rtp, int32_t *pp,
                                        int32_t x_prod, int32_t x_cons) {
   int32_t rows = rtp[RTP_IDX_ROW_COUNT];
   if (rows <= 0)
@@ -129,8 +132,16 @@ extern "C" void vec_dot_proj_q8_1_rows(int32_t *x0, int32_t *x1, bf16 *w, int32_
       acquire_greater_equal(x0, x_cons, 1);
       const uint8_t *restrict xq = (const uint8_t *)(slot ? x1 : x0);
       slot ^= 1;
-      for (int n = 0; n < N; ++n)
-        put_ms(aie4_common::act_bf16_word_scalar(dot_q8_1(xq, w + n * K), act), n == N - 1);
+      if constexpr (OUT_BF16) {
+        for (int n = 0; n < N; n += 2) {
+          const uint32_t w0 = (uint32_t)aie4_common::act_bf16_word_scalar(dot_q8_1(xq, w + n * K), act) >> 16;
+          const uint32_t w1 = (uint32_t)aie4_common::act_bf16_word_scalar(dot_q8_1(xq, w + (n + 1) * K), act) & 0xffff0000u;
+          put_ms((int32_t)(w0 | w1), n + 2 == N);
+        }
+      } else {
+        for (int n = 0; n < N; ++n)
+          put_ms(aie4_common::act_bf16_word_scalar(dot_q8_1(xq, w + n * K), act), n == N - 1);
+      }
       release(x0, x_prod, 1);
     }
   }

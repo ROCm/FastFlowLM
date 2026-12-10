@@ -7,7 +7,7 @@ FORMAT_SPEC = {
     "bf16":        (1,  1,    2,    "2 B", "bfloat16 values (row layout in the op README)"),
     "fp32":        (2,  1,    4,    "4 B", "IEEE float32 values"),
     "int32":       (3,  1,    4,    "4 B", "int32 words (parameters, headers, index tables)"),
-    "bf16_word":   (4,  1,    4,    "4 B", "a bf16 value in an int32 word: bf16 bits << 16, low half 0 (vec_dot_proj out, moe_combine sw)"),
+    "bf16_word":   (4,  1,    4,    "4 B", "a bf16 value in an int32 word: bf16 bits << 16, low half 0 (mm_dot/mvm_dot out, moe_combine sw)"),
     "mx33":        (6,  32,   33,   "33 B / 32 values", "OCP MXINT8 block [E8M0][32 int8] (common/mxint8_ref.py pack33)"),
     "q4k":         (7,  16384, 9472, "9472 B / chunk", "FLM Q4_K chunk of 64 rows x 256 k: s|m u8, S bf16, M bf16, q nibbles (frozen)"),
     "q4k_shared":  (8,  16384, 9472, "9472 B / chunk", "moe shared expert: chunk 0 = bf16 gate vector [D] + pad, then q4k chunks"),

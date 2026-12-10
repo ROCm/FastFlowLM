@@ -1,4 +1,4 @@
-# mvm — matrix-vector product on 12 cores (Q4_K W: design bf16; bf16 W: design bf16w; Q8_0 W: design q8w; MX33 W: design mxw)
+# mvm — matrix-vector product (Q4_K W: bf16; packed bf16 W: bf16w; row-major bf16 W dot: dot_bf16/dot_mxint8/dot_q8_1; Q8_0 W: q8w; MX33 W: mxw)
 
 `iron/mvm_design.py` has the floorplan and the mem tile channel rules. It
 writes `gen/<program>_params.hpp`, which the kernel (`kernel/mvm_core.hpp`)

@@ -219,3 +219,9 @@ overload `mvm::sequence(seq, M, K, x, w, y)` is gone (2026-11-12 evening; `mvm::
 - Prototypes: `aie4-prototypes/Q4_K_bf16_MVM_single_tile` (asm tile loop, 422 cycles a chunk; packed prologue) and
   `aie4-prototypes/Q4_K_bf16_MVM_single_column`. A prototype number is a hypothesis until it is measured here.
   In production: the asm q groups. Not in production: the packed prologue, q on the core stream (344 cycles a chunk).
+
+## 10. 2026-12-10: Dissolved vec_dot_proj (L = 1) into mvm (`dot_bf16`, `dot_mxint8`, `dot_q8_1`) (user; verified 2026-12-10, HW run)
+
+- Added dedicated `L = 1` row-major BF16-`W [N][K]` designs `dot_bf16` (`mvm_dot`), `dot_mxint8` (`mvm_dot_mxint8`), and `dot_q8_1` (`mvm_dot_q8_1`) with `[io] out = "bf16_word|bf16"` and RTP `act` in `{0..3}`.
+- `iron/mvm_dot_common.py` (`choose_mvm_plan`): uses 1-core Direct-Shim (`0` MemTile hops, 704-word PM = 2816 B) when `RUN_CORES == 1` (`K=2048, N=1`), and MemTile `x`-broadcast + 2-slot ping-pong `W` streaming across up to 3 columns x 4 cores (`N=4` or `N=64`) otherwise.
+- HW verification (AIE4): `mvm_dot` (`K=2048, N=1`: 8.6 us perf / 12.2 us balanced), `mvm_dot_mxint8` (`8.7 / 12.1 us`), `mvm_dot_q8_1` (`8.9 / 12.7 us`), `K=8192, N=4` (`10.4 us` bf16, `11.9 us` mxint8), and `K=2048, N=64, out=bf16` (`12.6 us`, 12 cores) all PASS (`0` off kernel model). All 4 Qwen3.6 DLLs updated.

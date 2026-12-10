@@ -35,7 +35,7 @@ became one image, `dqmm_s` (K, group, GLU, N and L are numbers of the call).)
 | gdn_prefill | `gdn_prefill` | one program | passes of 4064 tokens; tested to 16384 |
 | rms_add | `rms_add` | one program | no cap on L |
 | rms_gated | `rms_gated` | one program | no cap on L |
-| vec_dot_proj | `vec_dot_proj` (bf16, mxint8; 2026-11-27) | one program; act an RTP code | y[t] = act(dot(x[t], w)); the shared-expert gate of both MoE engines |
+| mm_dot / mvm_dot | `mm` (`dot_bf16`, `dot_mxint8`, `dot_q8_1`) and `mvm` (`dot_bf16`, `dot_mxint8`, `dot_q8_1`); dissolved `vec_dot_proj` 2026-12-10 | `L > 1 -> mm_dot*`, `L = 1 -> mvm_dot*`; act an RTP code; `out = bf16_word\|bf16` | y[t] = act(dot(x[t], w)); shared-expert gate (`K=2048, N=1`) and small row-major BF16 projections |
 | moe_route | `moe_route` | one program | passes for long L |
 | vision_attn | `vision_attn_row` | one program | rows up to about 1 M; a unit outside the softmax range is NaN |
 | gdn_decode | `gdn_decode` | one program | decode, L = 1; 12 to 48 v heads; z inside the qkv Bind (it was `gdn_decode_qk_1`) |

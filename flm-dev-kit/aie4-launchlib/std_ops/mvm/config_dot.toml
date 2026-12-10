@@ -1,0 +1,3 @@
+# mvm/config_dot.toml -- default model numbers of mvm_dot (L=1 shared expert gate).
+K = 2048
+N = 1

@@ -250,3 +250,9 @@ logits bit-identical. Only the layers before the merge gain (after it rows are L
 - Added `Act::sigmoid = 3` and enabled standalone `Act::silu` and `Act::sigmoid` across all plain `mm` images (`mm_t8`, `mm_h6`, `mm`, `mm_w`, `mm_k`).
 - Added `kernel/asm/gen_mm_xr_silu_asm.py` -> `mm_xr_silu.s` (500 B, `II=68` / 3 vecs, 32B-aligned ZOL `le`; PM 14528 B, 1600 B free).
 - HW results: zero regressions (`test_mm_k` 12/12, `test_mm` PASS); `test_mm_act` 13/13 PASS (`K=8192 N=256 silu` 120.2 us L=64 / 275.1 us L=512; `K=256 N=8192 sigmoid` 193.9 us L=64 / 228.2 us L=256 / 406.5 us L=512, 2.7-2.8x faster than Peano C).
+
+## 2026-12-10: Dissolved vec_dot_proj (L > 1) into mm (`dot_bf16`, `dot_mxint8`, `dot_q8_1`) (user; verified 2026-12-10, HW run)
+
+- Moved small-(K, N) L1-resident-W projection designs (`L >= 1`, row-major BF16 `W [N][K]`, RTP `act` in `{0..3}`) into `std_ops/mm` as config-selected designs `dot_bf16` (`mm_dot`), `dot_mxint8` (`mm_dot_mxint8`, `vd_dot_mx33.s` `II=9`), and `dot_q8_1` (`mm_dot_q8_1`).
+- Added `[io] out = "bf16_word|bf16"` (`bf16_word` = `bf16 << 16` in `i32` for `moe_combine` `sw` or `rms_add` `scale`; `bf16` = packed `bf16` for small projections). `stack_size = 4096`.
+- HW verification (AIE4): `mm_dot`, `mm_dot_mxint8`, `mm_dot_q8_1` (`K=2048, N=1`), `config_dot_k8192_n4.toml` (`K=8192, N=4`), and `io_configs/dot_out_bf16.toml` (`K=2048, N=4, out=bf16`) all PASS (`0` off kernel model, `0` mixed-runlist fails). All 4 Qwen3.6 DLLs updated.

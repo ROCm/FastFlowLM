@@ -1,4 +1,4 @@
-//===- test_vec_dot_proj.cpp - the vec_dot_proj app against the CPU -*- C++ -*-===//
+//===- test_mm_dot.cpp - the mm_dot app against the CPU -*- C++ -*-===//
 //
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
@@ -11,12 +11,12 @@
 // Each case: a cold call alone (checked), then the runlist of 1 cold call + `--calls` reruns, `--iters` timed runs
 // into a poisoned out; the output of the last timed run is checked (no CPU work between timed runs).
 //
-//   test_vec_dot_proj.exe --package DIR [--L L,L..] [--acts A,A..] [--calls N] [--iters N] [--rerun 0|1]
+//   test_mm_dot.exe --package DIR [--L L,L..] [--acts A,A..] [--calls N] [--iters N] [--rerun 0|1]
 //
 //===----------------------------------------------------------------------===//
 
 #include "npu_utils/npu_utils.hpp"
-#include "vec_dot_proj_seq.hpp"
+#include "mm_dot_seq.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -26,8 +26,8 @@
 #include <random>
 #include <sstream>
 
-using vec_dot_proj::K;
-using vec_dot_proj::N;
+using mm_dot::K;
+using mm_dot::N;
 
 static uint32_t f2u(float f) {
   uint32_t u;
@@ -76,7 +76,7 @@ static float model_sigmoid(float d) {
   return (f2u(d) >> 31) ? er : r;
 }
 
-/// The out word of one dot with the fp32 operations of the kernel (vec_dot_proj_row, act_word), in its order.
+/// The out word of one dot with the fp32 operations of the kernel (mm_dot_row, act_word), in its order.
 static uint32_t model_word(const uint16_t *x, const uint16_t *w, int act) {
   float d0[32] = {}, d1[32] = {}, t[32], u[16];
   for (int i = 0; i < K / 64; ++i)
@@ -90,11 +90,11 @@ static uint32_t model_word(const uint16_t *x, const uint16_t *w, int act) {
     for (int j = 0; j < k; ++j) u[j] = u[j] + u[j + k];
   const float d = u[0];
   volatile float s = d;
-  if (act == vec_dot_proj::ACT_SIGMOID) {
+  if (act == mm_dot::ACT_SIGMOID) {
     s = model_sigmoid(d);
-  } else if (act == vec_dot_proj::ACT_SILU) {
+  } else if (act == mm_dot::ACT_SILU) {
     s = d * model_sigmoid(d);
-  } else if (act == vec_dot_proj::ACT_GELU) {
+  } else if (act == mm_dot::ACT_GELU) {
     volatile float d2 = d * d;
     volatile float d3 = d2 * d;
     volatile float c = d3 * 0.044715f;
@@ -107,9 +107,9 @@ static uint32_t model_word(const uint16_t *x, const uint16_t *w, int act) {
 
 static double act_ref(double d, int act) {
   const double sig = 1 / (1 + std::exp(-d));
-  if (act == vec_dot_proj::ACT_SIGMOID) return sig;
-  if (act == vec_dot_proj::ACT_SILU) return d * sig;
-  if (act == vec_dot_proj::ACT_GELU) return 0.5 * d * (1 + std::tanh(0.7978845608028654 * (d + 0.044715 * d * d * d)));
+  if (act == mm_dot::ACT_SIGMOID) return sig;
+  if (act == mm_dot::ACT_SILU) return d * sig;
+  if (act == mm_dot::ACT_GELU) return 0.5 * d * (1 + std::tanh(0.7978845608028654 * (d + 0.044715 * d * d * d)));
   return d;
 }
 
@@ -144,7 +144,7 @@ int main(int argc, char **argv) {
   {
     std::stringstream ss(Ls);
     for (std::string s; std::getline(ss, s, ',');)
-      if (!s.empty()) cases.push_back({std::stoi(s), vec_dot_proj::ACT_SIGMOID});
+      if (!s.empty()) cases.push_back({std::stoi(s), mm_dot::ACT_SIGMOID});
     std::stringstream sa(acts);
     for (std::string s; std::getline(sa, s, ',');)
       if (!s.empty()) cases.push_back({64, std::stoi(s)});
@@ -160,7 +160,7 @@ int main(int argc, char **argv) {
     c.x_at = 64;
     c.w_at = c.x_at + 2 * n;
     c.out_at = c.w_at + 2 * (size_t)N * K + 4;
-    c.end = c.out_at + 4 * (size_t)c.L * N;
+    c.end = c.out_at + 4 * (size_t)c.L * mm_dot::OUT_WORDS_ROW;
     c.arena = xrt::ext::bo{device, c.end};
     uint16_t *a = c.arena.map<uint16_t *>();
     uint16_t *x = a + c.x_at / 2, *w = a + c.w_at / 2;
@@ -179,8 +179,8 @@ int main(int argc, char **argv) {
         c.mag.push_back(m);
         c.model.push_back(model_word(x + (size_t)t * K, w + (size_t)o * K, c.act));
       }
-    c.key = std::format("vec_dot_proj_{}_{}", c.L, c.act);
-    auto meta = std::make_unique<vec_dot_proj::metadata>(c.L, c.act, Bind{0, c.x_at}, Bind{0, c.w_at},
+    c.key = std::format("mm_dot_{}_{}", c.L, c.act);
+    auto meta = std::make_unique<mm_dot::metadata>(c.L, c.act, Bind{0, c.x_at}, Bind{0, c.w_at},
                                                          Bind{0, c.out_at});
     meta->rerun = rerun;
     apps[c.key] = npu.create_app(std::move(meta));
@@ -188,7 +188,7 @@ int main(int argc, char **argv) {
     npu.runlist("mixed").add(apps.at(c.key), {c.arena});
     for (int i = 0; i <= calls; ++i) npu.runlist("many_" + c.key).add(apps.at(c.key), {c.arena});
   }
-  apps["empty"] = npu.create_app(std::make_unique<npu_utils::empty_metadata>("vec_dot_proj/vec_dot_proj"));
+  apps["empty"] = npu.create_app(std::make_unique<npu_utils::empty_metadata>(std::string(mm_dot::PKG_NAME) + "/mm_dot"));
   for (int i = 0; i < calls; ++i) npu.runlist("many_empty").add(apps.at("empty"), {});
   npu.build();
   std::printf("K %d N %d; %s; ELF: %zu kernels, %zu B; packets %zu B; build %.0f ms\n", K, N,
@@ -205,12 +205,15 @@ int main(int argc, char **argv) {
   }
   auto check = [](Case &c) {
     c.arena.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-    const uint32_t *got = (const uint32_t *)(c.arena.map<uint8_t *>() + c.out_at);
+    const uint8_t *out_ptr = c.arena.map<uint8_t *>() + c.out_at;
+    const uint32_t *got = (const uint32_t *)out_ptr;
+    const uint16_t *got_bf = (const uint16_t *)out_ptr;
     Error e;
     for (size_t i = 0; i < c.ref.size(); ++i) {
-      e.low += (got[i] & 0xffff) != 0;
-      e.model_off += got[i] != c.model[i];
-      const double y = u2f(got[i] & 0xffff0000u), r = c.ref[i];
+      const uint32_t w32 = mm_dot::OUT_BF16 ? ((uint32_t)got_bf[i] << 16) : got[i];
+      if constexpr (!mm_dot::OUT_BF16) e.low += (got[i] & 0xffff) != 0;
+      e.model_off += w32 != c.model[i];
+      const double y = u2f(w32 & 0xffff0000u), r = c.ref[i];
       int ex;
       std::frexp(r, &ex);
       const double ulp = r == 0 ? 0 : std::ldexp(1.0, ex - 8), err = std::fabs(y - r);
@@ -239,7 +242,7 @@ int main(int argc, char **argv) {
     const double us = t[t.size() / 2];
     const bool ok = cold.ok && warm.ok;
     fails += !ok;
-    const double bytes = (size_t)c.L * (2.0 * K + 4.0 * N);
+    const double bytes = 2.0 * N * K + (size_t)c.L * (2.0 * K + 4.0 * mm_dot::OUT_WORDS_ROW);
     std::printf("L %5d act %d  %s  off %zu, low half %zu, worst %.2f ulp, off the kernel model %zu (cold %zu, %zu)\n",
                 c.L, c.act, ok ? "PASS" : "FAIL", warm.bad, warm.low, warm.worst_ulp, warm.model_off, cold.bad,
                 cold.low);

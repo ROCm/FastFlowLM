@@ -1,10 +1,10 @@
-//===- vec_dot_proj_mxint8.cc ----------------------------------*- C++ -*-===//
+//===- mm_dot_mxint8.cc ----------------------------------*- C++ -*-===//
 //
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
-// The vec_dot_proj_mxint8 kernel: MX33 x chunks (K_TILE values, K_PARTS per row) are dequantized
-// directly in registers via the identity MX MMAC (staged once in vec_dot_proj_mxint8_init) and
+// The mm_dot_mxint8 kernel: MX33 x chunks (K_TILE values, K_PARTS per row) are dequantized
+// directly in registers via the identity MX MMAC (staged once in mm_dot_mxint8_init) and
 // accumulated into fp32 dot accumulators against W[n] with zero L1 xb round-trip, followed by
 // 16-lane vector fp32 activation.
 //
@@ -14,7 +14,10 @@
 
 #include "aie4_math.hpp"
 #include "aie4_mx.hpp"
-#include "vec_dot_proj_mxint8_params.hpp"
+#undef FMT_OUT
+#undef OUT_BLOCK_VALS
+#undef OUT_BLOCK_BYTES
+#include "mm_dot_mxint8_params.hpp"
 
 extern "C" {
 void vd_dot_mx33_chunk2_32(float *acc4, const int8_t *xq, const bfloat16 *pw0, const bfloat16 *pw1);
@@ -22,7 +25,7 @@ void vd_dot_mx33_chunk2_16(float *acc4, const int8_t *xq, const bfloat16 *pw0, c
 void vd_dot_mx33_chunk2_8(float *acc4, const int8_t *xq, const bfloat16 *pw0, const bfloat16 *pw1);
 }
 
-namespace vec_dot_proj_mxint8 {
+namespace mm_dot_mxint8 {
 
 using bf16 = bfloat16;
 using v16f = aie::vector<float, 16>;
@@ -75,9 +78,15 @@ static __attribute__((noinline)) void emit_act_batch(const float *restrict dbuf,
   alignas(64) uint16_t bbuf[32];
   aie::store_v((bf16 *)bbuf, aie::concat(sa.to_vector<bf16>(), aie::zeros<bf16, 16>()));
   int idx = 0;
-  for (int r = 0; r < rows_b; ++r)
-    for (int n = 0; n < N_LOCAL; ++n, ++idx)
-      put_ms((int32_t)((uint32_t)bbuf[idx] << 16), n == N_LOCAL - 1);
+  if constexpr (OUT_BF16) {
+    for (int r = 0; r < rows_b; ++r)
+      for (int n = 0; n < N_LOCAL; n += 2, idx += 2)
+        put_ms((int32_t)((uint32_t)bbuf[idx] | ((uint32_t)bbuf[idx + 1] << 16)), n + 2 == N_LOCAL);
+  } else {
+    for (int r = 0; r < rows_b; ++r)
+      for (int n = 0; n < N_LOCAL; ++n, ++idx)
+        put_ms((int32_t)((uint32_t)bbuf[idx] << 16), n == N_LOCAL - 1);
+  }
 }
 
 static inline __attribute__((always_inline)) void dot_mx33_chunk(accf32 &d0, accf32 &d1, const int8_t *restrict xq,
@@ -143,16 +152,16 @@ static inline __attribute__((always_inline)) void dot_mx33_chunk2(accf32 &a0, ac
   }
 }
 
-} // namespace vec_dot_proj_mxint8
+} // namespace mm_dot_mxint8
 
-using namespace vec_dot_proj_mxint8;
+using namespace mm_dot_mxint8;
 
-extern "C" void vec_dot_proj_mxint8_init(int32_t *pp, int8_t *id) {
+extern "C" void mm_dot_mxint8_init(int32_t *pp, int8_t *id) {
   aie4_common::zero_int32(pp, PP_LEN);
   aie4_common::mx_load_identity(id);
 }
 
-extern "C" void vec_dot_proj_mxint8_rows(int8_t *x0, int8_t *x1, bf16 *w, int32_t *rtp, int32_t *pp,
+extern "C" void mm_dot_mxint8_rows(int8_t *x0, int8_t *x1, bf16 *w, int32_t *rtp, int32_t *pp,
                                          int32_t x_prod, int32_t x_cons) {
   int32_t rows = rtp[RTP_IDX_ROW_COUNT];
   if (rows <= 0)
@@ -251,8 +260,16 @@ extern "C" void vec_dot_proj_mxint8_rows(int8_t *x0, int8_t *x1, bf16 *w, int32_
           dot_mx33_chunk(d0[n], d1[n], xq, w + n * K + p * K_TILE);
         release(x0, x_prod, 1);
       }
-      for (int n = 0; n < N_LOCAL; ++n)
-        put_ms(aie4_common::act_bf16_word_scalar(aie4_common::lane_sum32(d0[n], d1[n]), act), n == N_LOCAL - 1);
+      if constexpr (OUT_BF16) {
+        for (int n = 0; n < N_LOCAL; n += 2) {
+          const uint32_t w0 = (uint32_t)aie4_common::act_bf16_word_scalar(aie4_common::lane_sum32(d0[n], d1[n]), act) >> 16;
+          const uint32_t w1 = (uint32_t)aie4_common::act_bf16_word_scalar(aie4_common::lane_sum32(d0[n + 1], d1[n + 1]), act) & 0xffff0000u;
+          put_ms((int32_t)(w0 | w1), n + 2 == N_LOCAL);
+        }
+      } else {
+        for (int n = 0; n < N_LOCAL; ++n)
+          put_ms(aie4_common::act_bf16_word_scalar(aie4_common::lane_sum32(d0[n], d1[n]), act), n == N_LOCAL - 1);
+      }
     }
   }
   pp[PP_IDX_X] = slot;

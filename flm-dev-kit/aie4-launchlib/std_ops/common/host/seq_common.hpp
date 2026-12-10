@@ -35,6 +35,7 @@ public:
   explicit BdBatch(npu_utils::npu_sequence &seq) : seq_(seq) {}
 
   void write(uint32_t addr, uint32_t value) { words_.push_back(cert::DmaSyncCopy{addr, {value}}); }
+  void memcpy(launch::Memcpy m) { bds_.push_back(m); }
 
   void copy(npu_utils::shim_channel ch, uint32_t bd, Dtype type, const Bind &b, uint32_t offset,
             std::array<uint32_t, 4> sizes, std::array<uint32_t, 4> strides, bool token = false, bool push = true,
@@ -65,6 +66,7 @@ public:
           keep = i;
       launch::Memcpy m = bds_[keep];
       m.push = m.issue_token = false;
+      m.repeat_count = 0;
       seq_.npu_dma_memcpy_nd(m);
       for (size_t i = 0; i < bds_.size(); ++i) {
         if (i == keep)

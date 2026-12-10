@@ -1,13 +1,13 @@
 #
-# vec_dot_proj/iron/vec_dot_proj_design.py -- y = act(x W) for small N, over L rows on the 12 cores of npu3.
+# mm/iron/mm_dot_design.py -- y = act(x W) for small N, over L rows on the 12 cores of npu3.
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 #
-"""The vec_dot_proj design. It is the only place of the numbers.
+"""The mm_dot design. It is the only place of the numbers.
 
-  python3 vec_dot_proj_design.py [--config PATH]                 print the design (MLIR)
-  python3 vec_dot_proj_design.py [--config PATH] --header PATH   write vec_dot_proj_params.hpp
+  python3 mm_dot_design.py [--config PATH]                 print the design (MLIR)
+  python3 mm_dot_design.py [--config PATH] --header PATH   write mm_dot_params.hpp
 
 Supports N_SPLIT in {1, 2, 4} cores per row with K_TILE chunking:
   N_SPLIT = 1 (ROWS_PER_COL = 4): 4 independent rows/col, all N rows of W in each core.
@@ -83,16 +83,25 @@ def choose_split(K, N, step, row_bytes_fn, overhead):
 
 
 def make_numbers(config):
-    n = Numbers("vec_dot_proj", "vec_dot_proj/iron/vec_dot_proj_design.py")
+    n = Numbers("mm_dot", "mm/iron/mm_dot_design.py")
     n.load_config(config, CONFIG)
     if n.K % 64 or n.K < 64:
-        sys.exit(f"vec_dot_proj: K {n.K} is not supported: K must be a multiple of 64 (the kernel does 64 a step)")
+        sys.exit(f"mm_dot: K {n.K} is not supported: K must be a multiple of 64 (the kernel does 64 a step)")
     if n.N < 1:
-        sys.exit(f"vec_dot_proj: N {n.N} must be >= 1")
+        sys.exit(f"mm_dot: N {n.N} must be >= 1")
     plan = choose_split(n.K, n.N, 64, lambda kt: 2 * kt, 64)
     if plan is None:
-        sys.exit(f"vec_dot_proj: N {n.N} at K {n.K} does not fit core L1 ({L1_BYTES} B) even with N_SPLIT=4")
+        sys.exit(f"mm_dot: N {n.N} at K {n.K} does not fit core L1 ({L1_BYTES} B) even with N_SPLIT=4")
     ns, nl, kt, parts = plan
+    io = n.load_io(config, {"out": "bf16_word"})
+    out_bf16 = io["out"] == "bf16"
+    if out_bf16 and nl % 2 != 0:
+        sys.exit(f"mm_dot: [io].out = 'bf16' requires N_LOCAL ({nl}) to be even")
+    out_wl = nl // 2 if out_bf16 else nl
+    out_wr = n.N // 2 if out_bf16 else n.N
+    n.add("OUT_BF16", out_bf16, "True when out is packed bf16 [L][N], false when bf16_word [L][N] int32.")
+    n.add("OUT_WORDS_LOCAL", out_wl, "int32 words emitted per core per row.")
+    n.add("OUT_WORDS_ROW", out_wr, "int32 words emitted per row.")
     n.add("X_ROW_BYTES", 2 * n.K, "Bytes of x in a row (bf16).")
     n.add("N_SPLIT", ns, "Cores sharing one row (1, 2, or 4); each holds N / N_SPLIT rows of W.")
     n.add("N_LOCAL", nl, "Outputs (rows of W) computed by one core.")
@@ -150,7 +159,7 @@ def design(n):
         x_prod, x_cons = lock(ct, lock_id=0, init=2), lock(ct, lock_id=1, init=0)
         w_prod, w_cons = lock(ct, lock_id=2, init=1), lock(ct, lock_id=3, init=0)
 
-        @core(ct, stack_size=2048)
+        @core(ct, stack_size=4096)
         def _():
             zero_int32(pp, n.PP_LEN)
             for _ in range_(sys.maxsize):
@@ -167,12 +176,12 @@ def design(n):
 
     def mem_tile(mt, c):
         cores = range(n.CORES)
-        out = [buffer(mt, vector(n.CORES * n.N_LOCAL, np.int32), name=f"vd_mt_out{i}_{c}",
+        out = [buffer(mt, vector(n.CORES * n.OUT_WORDS_LOCAL, np.int32), name=f"vd_mt_out{i}_{c}",
                       address=(6 + i) * 131072 + (5 + i) * 192) for i in range(SLOTS)]
         out_free, out_full = [lock(mt, init=SLOTS) for _ in cores], [lock(mt, init=0) for _ in cores]
 
         def out_part(b, k, acq, rel):
-            return Bd(b, acq[k], rel[k], offset=k * n.N_LOCAL, length=n.N_LOCAL)
+            return Bd(b, acq[k], rel[k], offset=k * n.OUT_WORDS_LOCAL, length=n.OUT_WORDS_LOCAL)
 
         chains = [
             Chain(DMAChannelDir.MM2S, MT_MM2S_OUT, [out_part(b, k, out_full, out_free) for b in out for k in cores]),
@@ -239,9 +248,9 @@ def design(n):
 
     @device(AIEDevice.npu3)
     def _():
-        row_fn = external_func("vec_dot_proj_rows", inputs=[x_ty, x_ty, w_ty, rtp_ty, pp_ty, np.int32, np.int32],
-                               link_with="vec_dot_proj.o")
-        zero_int32 = external_func("zero_int32", inputs=[pp_ty, np.int32], link_with="vec_dot_proj.o")
+        row_fn = external_func("mm_dot_rows", inputs=[x_ty, x_ty, w_ty, rtp_ty, pp_ty, np.int32, np.int32],
+                               link_with="mm_dot.o")
+        zero_int32 = external_func("zero_int32", inputs=[pp_ty, np.int32], link_with="mm_dot.o")
 
         shims = [tile(c, 0) for c in range(n.COLS)]
         mems = [tile(c, 1) for c in range(n.COLS)]
@@ -283,8 +292,8 @@ def design(n):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", metavar="PATH",
-                    default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "config.toml"))
-    ap.add_argument("--header", metavar="PATH", help="write vec_dot_proj_params.hpp to PATH, not the design")
+                    default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "config_dot.toml"))
+    ap.add_argument("--header", metavar="PATH", help="write mm_dot_params.hpp to PATH, not the design")
     args = ap.parse_args()
     numbers = make_numbers(args.config)
     if args.header:

@@ -137,3 +137,95 @@ config = "config.toml"
 [presets.mvm_mxw]
 design = "mxw"
 config = "config.toml"
+
+[designs.dot_bf16]
+namespace = "mvm_dot"
+programs = ["mvm_dot"]
+kernels = ["mvm_dot"]
+seq = "host/mvm_dot_seq.hpp"
+config = "config_dot.toml"
+tests = ["test_mvm_dot"]
+[designs.dot_bf16.io]
+in = { x = "bf16", w = "bf16" }
+out = { out = "bf16_word|bf16" }
+notes = "Dedicated L=1 small/general-(K, N) BF16-W projection: out [N] bf16_word or packed bf16."
+[[designs.dot_bf16.combo]]
+name = "default"
+types = { x = "bf16", w = "bf16", out = "bf16_word" }
+mode = ""
+program = "mvm_dot"
+api = "metadata"
+status = "general"
+[[designs.dot_bf16.combo]]
+name = "out_bf16"
+types = { x = "bf16", w = "bf16", out = "bf16" }
+mode = "out=bf16"
+program = "mvm_dot"
+api = "metadata"
+status = "general"
+
+[designs.dot_mxint8]
+namespace = "mvm_dot_mxint8"
+programs = ["mvm_dot_mxint8"]
+kernels = ["mvm_dot_mxint8"]
+seq = "host/mvm_dot_mxint8_seq.hpp"
+config = "config_dot.toml"
+tests = ["test_mvm_dot_mxint8"]
+[designs.dot_mxint8.asms]
+mvm_dot_mxint8 = ["kernel/asm/vd_dot_mx33.s"]
+[designs.dot_mxint8.io]
+in = { x = "mx33", w = "bf16" }
+out = { out = "bf16_word|bf16" }
+notes = "Dedicated L=1 small/general-(K, N) MX33-x BF16-W projection: out [N] bf16_word or packed bf16."
+[[designs.dot_mxint8.combo]]
+name = "default"
+types = { x = "mx33", w = "bf16", out = "bf16_word" }
+mode = ""
+program = "mvm_dot_mxint8"
+api = "metadata"
+status = "general"
+[[designs.dot_mxint8.combo]]
+name = "out_bf16"
+types = { x = "mx33", w = "bf16", out = "bf16" }
+mode = "out=bf16"
+program = "mvm_dot_mxint8"
+api = "metadata"
+status = "general"
+
+[designs.dot_q8_1]
+namespace = "mvm_dot_q8_1"
+programs = ["mvm_dot_q8_1"]
+kernels = ["mvm_dot_q8_1"]
+seq = "host/mvm_dot_q8_1_seq.hpp"
+config = "config_dot.toml"
+tests = ["test_mvm_dot_q8_1"]
+[designs.dot_q8_1.io]
+in = { x = "q8_1", w = "bf16" }
+out = { out = "bf16_word|bf16" }
+notes = "Dedicated L=1 small/general-(K, N) Q8_1-x BF16-W projection: out [N] bf16_word or packed bf16."
+[[designs.dot_q8_1.combo]]
+name = "default"
+types = { x = "q8_1", w = "bf16", out = "bf16_word" }
+mode = ""
+program = "mvm_dot_q8_1"
+api = "metadata"
+status = "general"
+[[designs.dot_q8_1.combo]]
+name = "out_bf16"
+types = { x = "q8_1", w = "bf16", out = "bf16" }
+mode = "out=bf16"
+program = "mvm_dot_q8_1"
+api = "metadata"
+status = "general"
+
+[presets.mvm_dot]
+design = "dot_bf16"
+config = "config_dot.toml"
+
+[presets.mvm_dot_mxint8]
+design = "dot_mxint8"
+config = "config_dot.toml"
+
+[presets.mvm_dot_q8_1]
+design = "dot_q8_1"
+config = "config_dot.toml"

@@ -1,13 +1,13 @@
 #
-# vec_dot_proj/iron/vec_dot_proj_q8_1_design.py -- y = act(x W), x Q8_1, small N, over L rows on the 12 cores of npu3.
+# mm/iron/mm_dot_q8_1_design.py -- y = act(x W), x Q8_1, small N, over L rows on the 12 cores of npu3.
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 #
-"""The vec_dot_proj_q8_1 design. It is the only place of the numbers.
+"""The mm_dot_q8_1 design. It is the only place of the numbers.
 
-  python3 vec_dot_proj_q8_1_design.py [--config PATH]                 print the design (MLIR)
-  python3 vec_dot_proj_q8_1_design.py [--config PATH] --header PATH   write vec_dot_proj_q8_1_params.hpp
+  python3 mm_dot_q8_1_design.py [--config PATH]                 print the design (MLIR)
+  python3 mm_dot_q8_1_design.py [--config PATH] --header PATH   write mm_dot_q8_1_params.hpp
 """
 
 import argparse
@@ -48,10 +48,18 @@ MT_MM2S_X, MT_MM2S_W, MT_MM2S_OUT = 0, 4, 8
 
 
 def make_numbers(config):
-    n = Numbers("vec_dot_proj_q8_1", "vec_dot_proj/iron/vec_dot_proj_q8_1_design.py")
+    n = Numbers("mm_dot_q8_1", "mm/iron/mm_dot_q8_1_design.py")
     n.load_config(config, CONFIG)
+    io = n.load_io(config, {"out": "bf16_word"})
+    out_bf16 = io["out"] == "bf16"
+    if out_bf16 and n.N % 2 != 0:
+        sys.exit(f"mm_dot_q8_1: [io].out = 'bf16' requires N ({n.N}) to be even")
+    out_wl = n.N // 2 if out_bf16 else n.N
+    n.add("OUT_BF16", out_bf16, "True when out is packed bf16 [L][N], false when bf16_word [L][N] int32.")
+    n.add("OUT_WORDS_LOCAL", out_wl, "int32 words emitted per core per row.")
+    n.add("OUT_WORDS_ROW", out_wl, "int32 words emitted per row.")
     if n.K % 256 or n.K < 256:
-        sys.exit(f"vec_dot_proj_q8_1: K {n.K} is not supported: K must be a multiple of 256 (a 288 B Q8_1 group)")
+        sys.exit(f"mm_dot_q8_1: K {n.K} is not supported: K must be a multiple of 256 (a 288 B Q8_1 group)")
     n.add("X_ROW_BYTES", n.K // 256 * 288, "Bytes of x in a row (Q8_1).")
     n.add("X_ROW_WORDS", n.K // 256 * 72, "32-bit words of x in a row.")
     n.add("COLS", 3, "Columns of the design.")
@@ -59,9 +67,9 @@ def make_numbers(config):
     n.add("HALVES", 2, "Half-columns per column (one per shim AXI interface).")
     n.add("HALF_CORES", 2, "Cores per half-column.")
     l1 = SLOTS * n.X_ROW_BYTES + 2 * n.N * n.K + 64
-    mt = SLOTS * n.CORES * (n.X_ROW_BYTES + 4 * n.N) + n.CORES * 2 * n.N * n.K
+    mt = SLOTS * n.CORES * (n.X_ROW_BYTES + 4 * n.OUT_WORDS_LOCAL) + n.CORES * 2 * n.N * n.K
     if n.N < 1 or l1 > L1_BYTES or mt > MT_BYTES:
-        sys.exit(f"vec_dot_proj_q8_1: N {n.N} at K {n.K} is not supported: W must fit the L1 of a core "
+        sys.exit(f"mm_dot_q8_1: N {n.N} at K {n.K} is not supported: W must fit the L1 of a core "
                  f"({l1} of {L1_BYTES} B) and the mem tile ({mt} of {MT_BYTES} B).")
     add_act_codes(n, "RTP field act", sigmoid=True)
     n.add("PP_IDX_X", 0, "Index in the ping-pong buffer: the slot of the next x.")
@@ -101,7 +109,7 @@ def design(n):
         x_prod, x_cons = lock(ct, lock_id=0, init=2), lock(ct, lock_id=1, init=0)
         w_prod, w_cons = lock(ct, lock_id=2, init=1), lock(ct, lock_id=3, init=0)
 
-        @core(ct, stack_size=2048)
+        @core(ct, stack_size=4096)
         def _():
             init_fn(pp)
             for _ in range_(sys.maxsize):
@@ -124,7 +132,7 @@ def design(n):
         x_free, x_full = [lock(mt, init=SLOTS) for _ in cores], [lock(mt, init=0) for _ in cores]
         w = buffer(mt, vector(n.CORES * n.N * n.K, bfloat16), name=f"vdq8_mt_w_{c}", address=4 * 131072 + 4 * 192)
         w_free, w_full = [lock(mt, init=1) for _ in cores], [lock(mt, init=0) for _ in cores]
-        out = [buffer(mt, vector(n.CORES * n.N, np.int32), name=f"vdq8_mt_out{i}_{c}",
+        out = [buffer(mt, vector(n.CORES * n.OUT_WORDS_LOCAL, np.int32), name=f"vdq8_mt_out{i}_{c}",
                       address=(6 + i) * 131072 + (5 + i) * 192) for i in range(SLOTS)]
         out_free, out_full = [lock(mt, init=SLOTS) for _ in cores], [lock(mt, init=0) for _ in cores]
 
@@ -135,7 +143,7 @@ def design(n):
             return Bd(w, acq[k], rel[k], offset=k * n.N * n.K, length=n.N * n.K)
 
         def out_part(b, k, acq, rel):
-            return Bd(b, acq[k], rel[k], offset=k * n.N, length=n.N)
+            return Bd(b, acq[k], rel[k], offset=k * n.OUT_WORDS_LOCAL, length=n.OUT_WORDS_LOCAL)
 
         chains = [
             Chain(DMAChannelDir.S2MM, MT_S2MM_W, [w_part(k, w_free, w_full) for k in cores]),
@@ -158,9 +166,9 @@ def design(n):
 
     @device(AIEDevice.npu3)
     def _():
-        row_fn = external_func("vec_dot_proj_q8_1_rows", inputs=[x_ty, x_ty, w_ty, rtp_ty, pp_ty, np.int32, np.int32],
-                               link_with="vec_dot_proj_q8_1.o")
-        init_fn = external_func("vec_dot_proj_q8_1_init", inputs=[pp_ty], link_with="vec_dot_proj_q8_1.o")
+        row_fn = external_func("mm_dot_q8_1_rows", inputs=[x_ty, x_ty, w_ty, rtp_ty, pp_ty, np.int32, np.int32],
+                               link_with="mm_dot_q8_1.o")
+        init_fn = external_func("mm_dot_q8_1_init", inputs=[pp_ty], link_with="mm_dot_q8_1.o")
 
         shims = [tile(c, 0) for c in range(n.COLS)]
         mems = [tile(c, 1) for c in range(n.COLS)]
@@ -195,8 +203,8 @@ def design(n):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", metavar="PATH",
-                    default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "config.toml"))
-    ap.add_argument("--header", metavar="PATH", help="write vec_dot_proj_q8_1_params.hpp to PATH, not the design")
+                    default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "config_dot.toml"))
+    ap.add_argument("--header", metavar="PATH", help="write mm_dot_q8_1_params.hpp to PATH, not the design")
     args = ap.parse_args()
     numbers = make_numbers(args.config)
     if args.header:

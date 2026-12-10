@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check generated ACT_* codes across mvm, mm, dqmm, and vec_dot_proj."""
+"""Check generated ACT_* codes across mvm, mm, and dqmm."""
 
 import glob
 import os
@@ -15,18 +15,18 @@ WITH_SIG = {**BASE, "ACT_SIGMOID": act_codes.ACT_SIGMOID}
 
 bad = 0
 files = []
-for op in ("mvm", "mm", "dqmm", "vec_dot_proj"):
+for op in ("mvm", "mm", "dqmm"):
     for pat in (f"{QUEUE}/{op}/build/*/gen/*_params.hpp",
                 f"{QUEUE}/{op}/build/gen/*_params.hpp",
                 f"{QUEUE}/{op}/*/build/gen/*_params.hpp"):
         files += sorted(glob.glob(pat))
 files = sorted(set(files))
 if not files:
-    sys.exit("check_act_codes: no header (run make gen in mvm, mm, vec_dot_proj)")
+    sys.exit("check_act_codes: no header (run make gen in mvm, mm, dqmm)")
 for f in files:
     text = open(f).read()
     got = {k: int(v) for k, v in re.findall(r"inline constexpr int (ACT_\w+) = (\d+);", text)}
-    if not got and "q8" in f:
+    if not got and ("q8" in f or "mxw" in f):
         continue
     want = WITH_SIG
     ok = got == want

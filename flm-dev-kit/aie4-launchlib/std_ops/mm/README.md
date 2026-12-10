@@ -81,3 +81,7 @@ mixed runlist for each image. Options are at the top of `host/test_mm.cpp` (`--s
 | `host/mm_seq.hpp` | `plan`, `metadata`, the packs, `mem_tile_writes`, `emit` (the sequence of a call) |
 | `host/test_mm.cpp`, `host/test_vision.cpp` | the tests |
 | `NOTES.md` | what the op does, the images, run-time numbers, open items (the mixed-runlist hang) |
+
+## Small-(K, N) dot designs (`dot_bf16`, `dot_mxint8`, `dot_q8_1`)
+
+Config-selected L1-resident-`W` designs (`mm_dot`, `mm_dot_mxint8`, `mm_dot_q8_1`; `config_dot.toml`, `config_dot_k8192_n4.toml`) compute `out[t, n] = act(dot(x[t], w[n]))` over `L` rows (`act`: 0 none, 1 GELU, 2 silu, 3 sigmoid; `[io] out = "bf16_word|bf16"`).

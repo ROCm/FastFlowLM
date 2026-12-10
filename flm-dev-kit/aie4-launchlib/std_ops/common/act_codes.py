@@ -1,18 +1,18 @@
 #
-# common/act_codes.py -- the activation codes of the ops mvm, mm and vec_dot_proj.
+# common/act_codes.py -- the activation codes of the ops mvm, mm and dqmm.
 #
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 #
 """The one place of the activation codes (the RTP field `act` of mvm, mvm_glu,
-mm, mm_glu and vec_dot_proj). The designs import this file and write the codes into their
+mm, mm_glu, mm_dot, mvm_dot). The designs import this file and write the codes into their
 params headers (ACT_NONE, ACT_GELU, ACT_SILU, ACT_SIGMOID). The kernels and the hosts read
 the header. Do not write a code number again in C++ or in a test.
 
   0 ACT_NONE   no activation: y as it is (the GLU programs: h = gate x up)
   1 ACT_GELU   GELU, tanh form
   2 ACT_SILU   silu (the GLU programs: h = silu(gate) x up)
-  3 ACT_SIGMOID sigmoid (only vec_dot_proj: add_act_codes(..., sigmoid=True))
+  3 ACT_SIGMOID sigmoid (add_act_codes(..., sigmoid=True))
 
 GLU is not a code. It is the program (mvm_glu, mm_glu) and, in the host, a flag.
 The ops conv1d (a config key ACTIVATION) and dqmm (GLU is silu only) do not use
