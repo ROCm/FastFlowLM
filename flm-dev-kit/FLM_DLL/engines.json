@@ -373,10 +373,12 @@
     },
     "whisper_npu": {
       "families": [
-        "whisper-v3"
+        "whisper-v3",
+        "whisper"
       ],
       "models": [
-        "whisper-v3:turbo"
+        "whisper-v3:turbo",
+        "whisper:medium"
       ],
       "uses": []
     }
