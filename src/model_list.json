@@ -353,6 +353,7 @@
                 },
                 "label": [
                     "vision",
+                    "tool-calling",
                     "single-turn"
                 ],
                 "footprint": 3.9

@@ -992,13 +992,13 @@ bool lists(const nlohmann::json& array, const char* word) {
 /// \brief the families whose frontend decides in code whether a request's
 ///        tools reach the chat template: the size an entry must exceed
 ///        (Qwen3::load_model, Qwen3_5VL::load_model), or -1 where the class
-///        drops the tools (the flash classes' apply_chat_template)
+///        drops the tools (the Gemma4 flash classes' apply_chat_template)
 /// \note Keep in step with those classes. The other families either pass the
 ///       tools always or never, and the field says which.
 const std::map<std::string, long long> kToolGates = {
     {"qwen3", 1700000000LL},
     {"qwen3.5", 800000000LL},
-    {"qwen3vl-flash", -1},
+    {"qwen3vl-flash", 0},  // reuses Qwen3VL's tool-rendering template
     {"gemma4e-flash", -1},
     {"gemma4e-dflash-flash", -1},
 };
