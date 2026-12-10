@@ -3787,39 +3787,9 @@
     "qwen4-core:35b-a3b": [
         {
             "type": "file",
-            "path": "text.onnx",
-            "size": 1169877,
-            "sha256": "798986f5f4dc3df1bf46238f04b19b3060529dbacc2bacf6d633e051590fb949"
-        },
-        {
-            "type": "file",
-            "path": "text.onnx.data",
-            "size": 19632291840,
-            "sha256": "ea14a21cba3b018d5f70052a23a302ae42f35f7491924d700ad9068a8489a8bd"
-        },
-        {
-            "type": "file",
-            "path": "embedding.onnx",
-            "size": 1959,
-            "sha256": "a82dd2aeb113dfc0d3b674ab7497145dcaca8755dc37f0f2564896b727b82082"
-        },
-        {
-            "type": "file",
-            "path": "embedding.onnx.data",
-            "size": 1017184256,
-            "sha256": "0a1a8a929a51bf7a482e885cc1b48617b5c2ccb3a18509966328191784651a4d"
-        },
-        {
-            "type": "file",
-            "path": "engram.onnx",
-            "size": 2644,
-            "sha256": "d4e471a511c3143126501d468909394c75ea1de6c8d05a3dbe02cf0daba15248"
-        },
-        {
-            "type": "file",
-            "path": "engram.onnx.data",
-            "size": 20480524288,
-            "sha256": "251e8b96542e84c17201038a222ce0533cebb319dba856fe5a50a705dad9449d"
+            "path": "Qwen4-35B-A3B-int4-gs32.gguf",
+            "size": 40946126656,
+            "sha256": "7c308eefda5f8cd44947f36b09c24c0cc7c62a1f7b97b65f3cf433cdd13db88c"
         },
         {
             "type": "file",

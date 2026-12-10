@@ -79,24 +79,6 @@ std::filesystem::path RequireGguf(const nlohmann::ordered_json& model_info,
                              " of them; it must hold exactly one");
 }
 
-/// \brief the files corelib packs the weights from: the spec's, each in the
-///        package, else the package's one GGUF
-std::vector<std::filesystem::path> RequireWeights(const BackendSpec& spec,
-                                                  const nlohmann::ordered_json& model_info,
-                                                  const std::filesystem::path& root) {
-    const auto& name = spec.model.display_name;
-    if (spec.weight_files.empty()) return {RequireGguf(model_info, root, name)};
-    std::vector<std::filesystem::path> paths;
-    for (const auto& file : spec.weight_files) {
-        auto path = root / file;
-        if (!std::filesystem::exists(path))
-            throw std::runtime_error(name + " core reads " + file + " but " + path.string() +
-                                     " does not exist");
-        paths.push_back(std::move(path));
-    }
-    return paths;
-}
-
 /// \brief a special token's text, whether stated bare or as {"content": ...}
 std::optional<std::string> TokenText(const nlohmann::json& config, const char* key) {
     const auto it = config.find(key);
@@ -194,7 +176,7 @@ public:
         auto tokens = ReadPackageTokens(spec, context);
         eos_ids_ = std::move(tokens.eos);
         bos_id_ = tokens.bos;
-        auto weights = RequireWeights(spec, context.model_info, context.model_path);
+        const auto gguf = RequireGguf(context.model_info, context.model_path, name);
 
         runtime_ = corelib::CorelibRuntime::GetOrCreate(utils::get_executable_directory());
         // Without NPU direct corelib still runs an 8-bit session, its attention
@@ -203,8 +185,8 @@ public:
             throw std::runtime_error(name + " core: an 8-bit KV cache needs NPU direct, "
                                             "which this corelib runs without");
         auto engine =
-            std::make_unique<CorelibModel>(spec.model, std::move(weights), runtime_, length,
-                                           kv_cache_);
+            std::make_unique<CorelibModel>(spec.model, std::vector<std::filesystem::path>{gguf},
+                                           runtime_, length, kv_cache_);
         engine->clear_context();
         engine_ = std::move(engine);
     }

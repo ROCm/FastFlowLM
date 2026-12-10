@@ -194,30 +194,6 @@ void TestWithoutACatalogGgufTwoInTheDirectoryAreRefused() {
                     "exactly one");
 }
 
-void TestASpecsWeightFilesAreLoadedTogetherInItsOrder() {
-    Runtime r;
-    Package p({"text.onnx", "embedding.onnx", "engram.onnx", "stray.gguf"});
-    auto spec = Spec();
-    spec.weight_files = {"text.onnx", "embedding.onnx", "engram.onnx"};
-    auto backend = flm::core::Factory(spec)(
-        Context(p, 4096, nlohmann::ordered_json::array({"text.onnx", "stray.gguf"})));
-    TEST_REQUIRE(WeightLoads() == 1);
-    TEST_REQUIRE((fake_corelib::GetState().model_paths ==
-                  std::vector<std::string>{(p.root / "text.onnx").string(),
-                                           (p.root / "embedding.onnx").string(),
-                                           (p.root / "engram.onnx").string()}));
-}
-
-void TestASpecsMissingWeightFileIsNamedBeforeTheWeightsAreOpened() {
-    Runtime r;
-    Package p({"text.onnx", "embedding.onnx"});
-    auto spec = Spec();
-    spec.weight_files = {"text.onnx", "embedding.onnx", "engram.onnx"};
-    RequireContains(RequireThrows([&] { (void)flm::core::Factory(spec)(Context(p, 4096)); }),
-                    "engram.onnx");
-    TEST_REQUIRE(WeightLoads() == 0);
-}
-
 void TestTheBackendReportsWhatTheSpecStates() {
     Runtime r;
     Package p({"m.gguf"});
@@ -400,8 +376,6 @@ int main() {
     RUN(TestACatalogNamingTwoGgufsIsRefused);
     RUN(TestWithoutACatalogGgufTheDirectorysOnlyOneIsLoaded);
     RUN(TestWithoutACatalogGgufTwoInTheDirectoryAreRefused);
-    RUN(TestASpecsWeightFilesAreLoadedTogetherInItsOrder);
-    RUN(TestASpecsMissingWeightFileIsNamedBeforeTheWeightsAreOpened);
     RUN(TestTheBackendReportsWhatTheSpecStates);
     RUN(TestWithoutSpecEosIdsThePackagesAreRead);
     RUN(TestAMissingTokenizerConfigIsNamedBeforeTheWeightsAreOpened);

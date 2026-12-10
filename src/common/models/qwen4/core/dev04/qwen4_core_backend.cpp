@@ -8,9 +8,8 @@
 
 namespace flm::qwen4 {
 
-/// \note The package is amd's ONNX export, read as corelib reads it: text.onnx
-///       with embedding.onnx and engram.onnx (the n-gram table), each with its
-///       .data beside it; vision.onnx is left out, as corelib runs no vision.
+/// \note The GGUF is amd's ONNX export converted by corelib's OnnxToGguf.py:
+///       Q4_0 matrices, an F16 embedding and the FP8 n-gram table.
 /// \note The linear-attention and n-gram conv state can neither rewind nor
 ///       skip, so going back is a snapshot restore at the checkpoint and a
 ///       replay anywhere else.
@@ -21,7 +20,6 @@ flm::backend::BackendFactory core_factory() {
         .context_rule = "1.." + std::to_string(kCoreContextLimit),
         // <|im_end|>, <|endoftext|>
         .eos_ids = {248046, 248044},
-        .weight_files = {"text.onnx", "embedding.onnx", "engram.onnx"},
     });
 }
 

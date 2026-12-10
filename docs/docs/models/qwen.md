@@ -122,7 +122,7 @@ The same corelib path runs every `-core` tag:
 | `qwen3.5-core:4b` / `9b` | AMD `Q4_G128` | 262144 | 32768 |
 | `qwen3.6-moe-core:35b-a3b` | AMD `Q4_G32` | 262144 | 262144 |
 | `qwen3.8-core:27b` | AMD `Q4_G128`, on the NPU | 262144 | 32768 |
-| `qwen4-core:35b-a3b` | AMD's public ONNX export (int4 group 32, FP8 n-gram table), text only | 262144 | 32768 |
+| `qwen4-core:35b-a3b` | AMD `Q4_0` GGUF (from its ONNX export; FP8 n-gram table), text only | 262144 | 32768 |
 | `gemma4-it-core:e2b` / `e4b` | AMD `Q4_G32` | 131072 | 65536 |
 | `phi4-mini-it-core:4b` | AMD `Q4_G128` | 131072 | 131072 |
 | `llama3.2-core:1b` / `3b`, `llama3.1-core:8b` | `Q8_0`, refit to group 64 | 131072 | 131072 |
