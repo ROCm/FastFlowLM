@@ -4,8 +4,10 @@ name: TMP NPU memory-cap probe (DO NOT MERGE)
 # map on a self-hosted Windows NPU runner, to check the claim that Windows
 # limits NPU-mappable memory to about half of RAM, and records the relevant
 # registry values and driver versions. Delete this file and
-# .github/script/ci/tmp_npu_mem_probe/ once the results are collected; the
-# pull request that adds them is closed, never merged.
+# src/tests/tmp_npu_mem_probe/ once the results are collected; the pull
+# request that adds them is closed, never merged. (The source lives under
+# src/tests/ so Build and Test's change detection does not start the full
+# NPU/HIPEP/dev-kit run for this PR.)
 #
 # STRICTLY READ-ONLY on the runner: it reads system information and the
 # registry (Get-ItemProperty only), and the probe allocates buffer objects in
@@ -22,7 +24,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/tmp-npu-memory-probe.yml
-      - .github/script/ci/tmp_npu_mem_probe/**
+      - src/tests/tmp_npu_mem_probe/**
 
 permissions:
   contents: read
@@ -34,8 +36,10 @@ concurrency:
 jobs:
   build-probe:
     name: Build probe
-    # Only this repository's branches; the NPU job below is self-hosted.
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    # Only this repository's probe branch; the NPU job below is self-hosted.
+    if: >-
+      ${{ github.event.pull_request.head.repo.full_name == github.repository
+      && github.head_ref == 'ci/tmp-windows-npu-memory-probe' }}
     runs-on: windows-2025-vs2026
     timeout-minutes: 30
     steps:
@@ -69,7 +73,7 @@ jobs:
           cl /nologo /std:c++17 /EHsc /O2 /MT /W3 `
             /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DDISABLE_ABI_CHECK=1 `
             /I C:\dev\XRT\src\runtime_src\core\include `
-            .github\script\ci\tmp_npu_mem_probe\npu_mem_probe.cpp `
+            src\tests\tmp_npu_mem_probe\npu_mem_probe.cpp `
             /Fo:out\ /Fe:out\npu_mem_probe.exe `
             /link C:\dev\xrtNPUfromDLL\xrt_coreutil.lib dxcore.lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -88,11 +92,13 @@ jobs:
     # on Build and Test's NPU_TRUSTED list (see its npu-gate).
     if: >-
       ${{ github.event.pull_request.head.repo.full_name == github.repository
+      && github.head_ref == 'ci/tmp-windows-npu-memory-probe'
       && contains(fromJSON('["zaneni6", "michyu-amd", "tawei-amd", "alfxu-amd", "shdu-amd"]'), github.event.pull_request.user.login)
       && contains(fromJSON('["zaneni6", "michyu-amd", "tawei-amd", "alfxu-amd", "shdu-amd"]'), github.triggering_actor) }}
     # The same labels as Build and Test's Windows NPU test jobs.
     runs-on: [self-hosted, windows, x64, npu, sweep]
-    timeout-minutes: 15
+    # Backstop only; Measure has its own 10-minute limit so Summary still runs.
+    timeout-minutes: 20
     steps:
       - name: Download probe
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -149,6 +155,13 @@ jobs:
             Where-Object { $_.DeviceClass -eq 'COMPUTEACCELERATOR' -or $_.DeviceName -match 'NPU|IPU|XDNA|Neural' } |
             Format-List DeviceName, DeviceClass, DriverVersion, DriverDate, Manufacturer, InfName, DeviceID
 
+          # Read-only: a leftover flm from an earlier job can hold NPU memory
+          # and lower the measured cap. Listed, never killed.
+          Write-Host "`n== flm processes (stale ones would lower the result)"
+          $flm = Get-Process -Name flm, flm-real -ErrorAction SilentlyContinue
+          if ($flm) { $flm | Format-Table -AutoSize Id, ProcessName, Path, WorkingSet64, StartTime }
+          else { "(none)" }
+
           $smi = Get-Command xrt-smi -ErrorAction SilentlyContinue
           if (-not $smi) { $smi = Get-Item "$env:SystemRoot\System32\AMD\xrt-smi.exe" -ErrorAction SilentlyContinue }
           if ($smi) {
@@ -170,6 +183,8 @@ jobs:
       # FLM allocates its weights (xrt::ext::bo), then as host-only xrt::bo.
       - name: Measure NPU-allocatable memory
         id: measure
+        # Own timeout so the job-level one stays a backstop and Summary runs.
+        timeout-minutes: 10
         shell: powershell
         run: |
           # Continue: Windows PowerShell turns native stderr lines into error
@@ -179,9 +194,15 @@ jobs:
           if (Test-Path $log) { Remove-Item $log }
           foreach ($mode in @('ext', 'host_only')) {
             Write-Host "`n===== mode=$mode ====="
-            .\probe\npu_mem_probe.exe --mode $mode --chunk-mb 256 --min-chunk-mb 16 --time-limit-s 240 2>&1 |
+            .\probe\npu_mem_probe.exe --mode $mode --chunk-mb 256 --min-chunk-mb 16 --time-limit-s 200 2>&1 |
               Tee-Object -FilePath $log -Append
-            Write-Host "exit code: $LASTEXITCODE"
+            $rc = $LASTEXITCODE
+            Write-Host "exit code: $rc"
+            if ($rc -ne 0) {
+              Write-Host "::warning::probe mode=$mode exited with $rc (measurement failed, not a cap)"
+              # Tee-Object, as above, so the file keeps a single encoding.
+              "NOTE: mode=$mode probe exit code $rc" | Tee-Object -FilePath $log -Append | Out-Null
+            }
           }
           exit 0
 
@@ -195,6 +216,9 @@ jobs:
             Where-Object { $_.DeviceClass -eq 'COMPUTEACCELERATOR' -or $_.DeviceName -match 'NPU|IPU|XDNA|Neural' } |
             Select-Object -First 1
           $mm = "HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\MemoryManager"
+          $flm = Get-Process -Name flm, flm-real -ErrorAction SilentlyContinue
+          $flmText = if ($flm) { ($flm | ForEach-Object { "$($_.ProcessName) pid $($_.Id)" }) -join ', ' } else { 'none' }
+          $installed = (Get-CimInstance Win32_PhysicalMemory | Measure-Object -Property Capacity -Sum).Sum
           $mmText = if (Test-Path $mm) {
             ((Get-ItemProperty $mm).PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' } |
               ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ', '
@@ -206,14 +230,16 @@ jobs:
             "| | |",
             "|---|---|",
             "| Windows | $($cv.ProductName) $($cv.DisplayVersion) build $($cv.CurrentBuild).$($cv.UBR) |",
-            ("| RAM (visible) | {0:N2} GiB |" -f ($cs.TotalPhysicalMemory / 1GB)),
+            ("| RAM (visible to Windows; RESULT % uses this) | {0:N2} GiB |" -f ($cs.TotalPhysicalMemory / 1GB)),
+            ("| RAM (installed DIMMs) | {0:N2} GiB |" -f ($installed / 1GB)),
             "| NPU driver | $($drv.DeviceName) $($drv.DriverVersion) |",
             "| MemoryManager key | $mmText |",
+            "| flm processes at summary time | $flmText |",
             "",
             '```'
           )
           if (Test-Path probe-results.txt) {
-            $lines += Get-Content probe-results.txt | Where-Object { $_ -match '^(RESULT|NOTE)|budget\[|REPORTED' }
+            $lines += Get-Content probe-results.txt | Where-Object { $_ -match '^(RESULT|NOTE)|\]\s+#\d+ "|budget\[|REPORTED' -and $_ -notmatch '^\[dxcore:after_free\]' }
           } else {
             $lines += "(no probe output)"
           }

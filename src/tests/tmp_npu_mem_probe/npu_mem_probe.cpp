@@ -21,7 +21,7 @@
 ///
 /// Modes:
 ///   ext        xrt::ext::bo(device, size): what FLM uses for weights.
-///   host_only  xrt::bo(device, size, XRT_BO_FLAGS_HOST_ONLY, 0).
+///   host_only  xrt::bo(device, size, xrt::bo::flags::host_only, 0).
 ///
 /// Usage: npu_mem_probe [--mode ext|host_only] [--chunk-mb N] [--min-chunk-mb N]
 ///                      [--max-ram-frac F] [--min-free-mb N] [--time-limit-s N]
@@ -218,7 +218,9 @@ bool parse(int argc, char** argv, Args& a) {
 
 std::unique_ptr<xrt::bo> alloc_one(const xrt::device& dev, const std::string& mode, uint64_t sz) {
     if (mode == "ext") return std::make_unique<xrt::ext::bo>(dev, size_t(sz));
-    return std::make_unique<xrt::bo>(dev, size_t(sz), XRT_BO_FLAGS_HOST_ONLY, 0u);
+    // Typed flags so the xrt::device overload is chosen, not the deprecated
+    // xclDeviceHandle one via implicit conversion.
+    return std::make_unique<xrt::bo>(dev, size_t(sz), xrt::bo::flags::host_only, 0u);
 }
 
 }  // namespace
@@ -314,7 +316,14 @@ int main(int argc, char** argv) {
     report_dxcore("after_free");
 
     const double pct = ram0.total ? 100.0 * double(total) / double(ram0.total) : 0.0;
-    std::printf("RESULT mode=%s status=ok measured_gib=%.2f ram_gib=%.2f pct_of_ram=%.1f stop=%s seconds=%.1f last_error=\"%s\"\n",
+    if (total == 0) {
+        // Not a cap of 0: the very first allocation never succeeded (wrong
+        // overload, NPU busy, XRT error...). Report it as a failure.
+        std::printf("RESULT mode=%s status=alloc_failed measured_gib=n/a visible_ram_gib=%.2f stop=%s seconds=%.1f last_error=\"%s\"\n",
+                    args.mode.c_str(), gib(ram0.total), stop_reason.c_str(), elapsed, last_error.c_str());
+        return 3;
+    }
+    std::printf("RESULT mode=%s status=ok measured_gib=%.2f visible_ram_gib=%.2f pct_of_visible_ram=%.1f stop=%s seconds=%.1f last_error=\"%s\"\n",
                 args.mode.c_str(), gib(total), gib(ram0.total), pct, stop_reason.c_str(), elapsed, last_error.c_str());
     if (stop_reason == "safety_cap" || stop_reason == "low_free_ram" || stop_reason == "time_limit")
         std::printf("NOTE: stopped by the probe's own limit (%s), so the driver cap is at least %.2f GiB, not exactly that.\n",
