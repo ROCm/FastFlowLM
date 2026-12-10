@@ -232,6 +232,7 @@ std::pair<std::string, std::string> Whisper::generate(whisper_task_type_t task, 
         }
         
         // A full window is followed by one that starts at its last timestamp,
+        // or at the first of its last two timestamps in a row (openai-whisper),
         // so text after that timestamp would be decoded twice. Hold it, with
         // the timestamp that opens it, until a timestamp closes it, and drop
         // both if none does.
@@ -268,7 +269,7 @@ std::pair<std::string, std::string> Whisper::generate(whisper_task_type_t task, 
                     pending.clear();
                     emit(ts);
                 }
-                last_time_stamp = last_idx;
+                last_time_stamp = _is_time_stemp(prev_idx) ? prev_idx : last_idx;
                 window_time_stamp = last_idx;
             }
          
