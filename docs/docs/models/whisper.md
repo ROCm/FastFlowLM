@@ -183,10 +183,12 @@ for segment in resp.segments:
 **How a window is decoded**: greedy first. A window whose text repeats itself (compression ratio above 2.4), whose
 average log probability is below -1.0, or that has a segment of 8 s or more with almost no text (fewer than 4 bytes
 per second) is decoded again at temperature 0.2, 0.4, ... 1.0 until it passes; the last try is kept. A window that
-looks silent (`no_speech_prob` above 0.6 and average log probability at or below -1.0) gives no text. The random
-draws are seeded by the window's position in the audio, so the same file gives the same text every time. A full
-window is followed by one that starts at its last timestamp; it starts at the window's end instead when the 5 s or
-more after that timestamp are near-digital silence (every sample below about -72 dBFS).
+looks silent (`no_speech_prob` above 0.6 and average log probability at or below -1.0) is decoded once more at
+temperature 0.2 (and on, as above); it gives no text only if it still looks silent, or its text is empty or only
+bracketed notes such as `[audio from video]`. The random draws are seeded by the window's position in the audio, so
+the same file gives the same text every time. A full window is followed by one that starts at its last timestamp; it
+starts at the window's end instead when the 5 s or more after that timestamp are near-digital silence (every sample
+below about -72 dBFS).
 
 **Example 2**: Open WebUI
 

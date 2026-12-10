@@ -205,7 +205,9 @@ std::pair<std::string, std::string> Whisper::generate(whisper_task_type_t task, 
         record.decoder_steps = decode.steps;
         record.attempts = 1;
         const int language_token = decode.language;
-        for (size_t k = 0; k < std::size(whisper_window::kTemperatures) && this->_needs_fallback(decode); k++) {
+        const bool silent_at_greedy = whisper_window::is_silent(decode.avg_logprob(), decode.no_speech_prob);
+        for (size_t k = 0; k < std::size(whisper_window::kTemperatures) &&
+                           ((k == 0 && silent_at_greedy) || this->_needs_fallback(decode)); k++) {
             const uint64_t seed = uint64_t(current_idx) * 8 + k + 1;
             decode = this->_decode_window(prompt_tokens, language_token, task_token, enable_time_stamp, whisper_window::kTemperatures[k], seed);
             record.decoder_steps += decode.steps;
@@ -218,7 +220,11 @@ std::pair<std::string, std::string> Whisper::generate(whisper_task_type_t task, 
         record.no_speech_prob = decode.no_speech_prob;
         record.tokens = decode.tokens;
 
-        if (whisper_window::is_silent(record.avg_logprob, record.no_speech_prob)) {
+        bool silent = whisper_window::is_silent(record.avg_logprob, record.no_speech_prob);
+        if (silent_at_greedy && !silent) {
+            silent = whisper_window::is_annotation_only(decode.text);
+        }
+        if (silent) {
             record.skipped = true;
             this->windows.push_back(std::move(record));
             if (l_this_round < WINDOW_SAMPLES){
@@ -400,6 +406,7 @@ Whisper::WindowDecode Whisper::_decode_window(const std::vector<int>& prompt_tok
         }
     }
     decode.compression_ratio = whisper_window::compression_ratio(text);
+    decode.text = text;
     return decode;
 }
 

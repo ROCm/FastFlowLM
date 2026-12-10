@@ -109,6 +109,18 @@ void test_rest_of_window_is_skipped_only_when_long_and_quiet() {
     TEST_REQUIRE(!whisper_window::skip_rest_of_window(word_at_the_end.data(), 472000, rate));
 }
 
+void test_annotation_only_text_counts_as_no_text() {
+    TEST_REQUIRE(whisper_window::is_annotation_only(""));
+    TEST_REQUIRE(whisper_window::is_annotation_only("  "));
+    TEST_REQUIRE(whisper_window::is_annotation_only("["));
+    TEST_REQUIRE(whisper_window::is_annotation_only(" [audio from video]"));
+    TEST_REQUIRE(whisper_window::is_annotation_only(" (music) [BLANK_AUDIO] "));
+    TEST_REQUIRE(whisper_window::is_annotation_only(" [unclosed note"));
+    TEST_REQUIRE(!whisper_window::is_annotation_only(" you"));
+    TEST_REQUIRE(!whisper_window::is_annotation_only(" [Music] During the war, the states formed a government."));
+    TEST_REQUIRE(!whisper_window::is_annotation_only(" Thank you. (laughs)"));
+}
+
 }  // namespace
 
 int main() {
@@ -121,6 +133,7 @@ int main() {
     RunTest(test_a_segment_takes_its_window_numbers_and_tokens, "a segment takes its window's numbers and tokens");
     RunTest(test_quiet_audio_is_below_minus_72_dbfs, "quiet audio: every sample below 2^-12 (about -72 dBFS)");
     RunTest(test_rest_of_window_is_skipped_only_when_long_and_quiet, "the rest of a window is skipped only when >= 5 s and quiet");
+    RunTest(test_annotation_only_text_counts_as_no_text, "bracketed notes only, or nothing, count as no text");
     if (FailureCount() > 0) return 1;
     std::cout << "PASS all whisper window tests\n";
     return 0;

@@ -124,6 +124,28 @@ inline bool skip_rest_of_window(const float* rest, size_t count, int sample_rate
     return count >= kQuietRestMinSeconds * sample_rate && is_quiet(rest, count);
 }
 
+/// \brief Nothing but bracketed notes such as "[audio from video]" or "(music)", an unclosed one included, or no text
+inline bool is_annotation_only(const std::string& text) {
+    std::string outside;
+    char closing = 0;
+    for (char c : text) {
+        if (closing != 0) {
+            if (c == closing) {
+                closing = 0;
+            }
+            continue;
+        }
+        if (c == '[') {
+            closing = ']';
+        } else if (c == '(') {
+            closing = ')';
+        } else {
+            outside += c;
+        }
+    }
+    return strip(outside).empty();
+}
+
 /// \brief The window a segment starting at this time came from: the last decoded window starting at or before it
 inline const Record* window_at(const std::vector<Record>& windows, double start) {
     const Record* found = nullptr;

@@ -113,6 +113,7 @@ private:
         float compression_ratio = 0.0f;
         int steps = 0;
         int language = -1;
+        std::string text;
         float avg_logprob() const { return float(sum_logprob / (scored_tokens + (reached_eot ? 0 : 1))); }
     };
 
