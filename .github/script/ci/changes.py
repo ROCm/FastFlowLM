@@ -432,8 +432,9 @@ DEVKIT_DLL_NO_BUILD = re.compile(
 # staged or swapped for them (devkit_xclbin_plan.py maps them to no unit);
 # devkit-static still runs (devkit_catalog) for the copyright-notice check of
 # an added file. Only C/C++ sources: host.mk is parsed by make bitstream and
-# -includes host/*.d. minicpm_ocr/vision_overlay/ is left out: its bitstream
-# recipe writes and compares host/op_configs.hpp and host/overlay_layout.hpp.
+# -includes host/*.d. minicpm_ocr/vision_overlay/, MiniCPM_V_Q80/vision_overlay/,
+# MiniCPM_V_Q80/vision_overlay2/ and MiniCPM_V_Q80/prefill_overlay/ are left out: their bitstream recipes write and
+# compare host/op_configs.hpp and host/overlay_layout.hpp.
 # The regex is the shape; xclbin_no_bitstream() also requires host/ or
 # visualize.py to sit directly in the deepest build unit (build_units.json)
 # holding the file, so a unit named host, or a host/ inside a unit's kernel
@@ -441,7 +442,7 @@ DEVKIT_DLL_NO_BUILD = re.compile(
 XCLBIN = "flm-dev-kit/FLM_Xclbin/"
 BUILD_UNITS = f"{XCLBIN}build_units.json"
 XCLBIN_NO_BITSTREAM = re.compile(
-    r"^flm-dev-kit/FLM_Xclbin/(?!minicpm_ocr/vision_overlay/)(?:[^/]+/)+"
+    r"^flm-dev-kit/FLM_Xclbin/(?!minicpm_ocr/vision_overlay/|MiniCPM_V_Q80/vision_overlay2?/|MiniCPM_V_Q80/prefill_overlay/)(?:[^/]+/)+"
     r"(?:host/(?:[^/]+/)*[^/]+\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx|inl)|visualize\.py)$")
 
 
@@ -612,6 +613,7 @@ ENGINES = {
     ("minicpm_v_4_7", "minicpm_v"):          ("minicpm-v-4.7",),
     ("minicpm_v_4_7_moe", "minicpm_v_moe"): ("minicpm-v-4.7-moe",),
     ("minicpm_v_4_7_bf16", "minicpm_v_bf16"): ("minicpm-v-4.7-bf16",),
+    ("minicpm_v_4_7_q80", "minicpm_v_q80"):   ("minicpm-v-4.7-q80",),
     ("minicpm_ocr",):                        ("minicpm-ocr",),
     ("minicpm5_moe", "minicpm5"):            ("minicpm5",),
     # qwen4-dflash2 is the same engine and frontend with a draft package.

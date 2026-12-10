@@ -19,6 +19,7 @@
 #include "AutoModel/modeling_minicpm_v.hpp"
 #include "AutoModel/modeling_minicpm_v_moe.hpp"
 #include "AutoModel/modeling_minicpm_v_bf16.hpp"
+#include "AutoModel/modeling_minicpm_v_q80.hpp"
 #include "AutoModel/modeling_nanbeige.hpp"
 #include "AutoModel/modeling_phi4.hpp"
 #include "AutoModel/modeling_qwen2.hpp"
@@ -84,6 +85,7 @@ void register_builtin_frontends(FrontendRegistry& registry) {
     Register<MiniCPM_V>(registry, "minicpm-v-4.7");
     Register<MiniCPM_V_MOE>(registry, "minicpm-v-4.7-moe");
     Register<MiniCPM_V_BF16>(registry, "minicpm-v-4.7-bf16");
+    Register<MiniCPM_V_Q80>(registry, "minicpm-v-4.7-q80");
     Register<MiniCPM_OCR>(registry, "minicpm-ocr");
     Register<Qwen3_5_Omni>(registry, "qwen3.5-omni");
     Register<Qwen3_6_MOE>(registry, "qwen3.6-moe");

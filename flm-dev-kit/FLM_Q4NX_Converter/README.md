@@ -838,6 +838,22 @@ Notes: a GGUF that carries an MTP block (`nextn_predict_layers` > 0) has it drop
 (only the Qwen3.8 converter keeps it, under `model.mtp.*`).  The Qwen3.5/3.6 vision output is written as `model.q4nx`;
 convert it into its own folder (the engine reads it as `vision_weight.q4nx`).
 
+## MiniCPM-V-4.7-1B Q8_0 (`-f minicpm-v-4.7-1b-q80`)
+
+```bash
+python convert.py -i MiniCPM-V-4.7-1B-BF16.gguf -o out/ -f minicpm-v-4.7-1b-q80   # BF16 GGUF, no llama-quantize
+```
+
+- Source: the same BF16 GGUF as `-f minicpm-v-4.7-1b-bf16`. `MiniCPM_V_1B_Q80` (`q4nx/models/minicpm_v_q80.py`) lets
+  the bf16 converter build every tensor, then quantizes the ones `configs/minicpm_v_1b_q80.json` marks `Q8_0`: every
+  language Linear (q incl. gate, k, v, o, z, qkv, ssm_out, up, gate, down) and `lm_head` (zero-padded to 248,320 rows).
+  The embedding, norms, ssm_a/dt/conv1d and ssm_alpha/beta (+ `.bf16` twins) are byte-identical to the bf16 package.
+- Quantizer (not gguf-py `quantize`): per 32 weights `d = bf16(amax / 127)` first, then `q = round_half_even(w / d)`
+  clamped to +-127; an all-zero group is d = 0, q = 0. The int8 values are computed against the stored bf16 scale.
+- Layout: I8 `[rows/32, cols/256, 8704]`, one `q80_block_t` per 32 x 256 chunk: 256 bf16 scales `scales[g*32 + r]`,
+  then 8,192 int8 `qs[c*32 + r]` (column major). The lm_head uses the same blocks.
+- `-f minicpm-v-4.7-1b-q80` is the only way in: auto-detection still maps this GGUF to the Q4 `MINICPM_V_1B`.
+
 ## Known Issues
 - The converter outputs either Q4_0 or Q4_1 quantization format based on the setting in config files for each model. Input GGUF files can use other quantization formats — the converter will dequantize and re-quantize automatically, though this may introduce additional quantization error.
 - For GPT-OSS:20B models, the converter currently uses the original `model.embed_tokens.weight` from the safetensors from OpenAI due to issues with Q4_1 quantization (from our experience, Q4_1 quantization messes up the quantization of the embedding layer for this model). 

@@ -361,7 +361,7 @@ bool builtin_frontend_requires_builtin_engine(std::string_view family) {
     // dereference an unchecked dynamic_cast of it.
     return family == "qwen3.6-moe" || family == "minicpm-v-4.7" ||
            family == "minicpm-v-4.7-moe" || family == "minicpm-v-4.7-bf16" ||
-           family == "gemma4-12b";
+           family == "minicpm-v-4.7-q80" || family == "gemma4-12b";
 }
 
 FrontendRegistry::FrontendRegistry() {

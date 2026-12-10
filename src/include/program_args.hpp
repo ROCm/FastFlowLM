@@ -65,6 +65,7 @@ struct program_args_t {
     // for serve command
     std::string host = "127.0.0.1";
     size_t max_socket_connections = 10;
+    bool socket_given = false;  // --socket / -s on the command line
     size_t max_npu_queue = 10;
     int max_loaded_models = 1;  // serve: at most one chat engine per device
     bool allow_request_half_close = false;

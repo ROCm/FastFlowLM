@@ -165,7 +165,7 @@ flm serve llama3.2:1b --q-len 20
 Set the maximum number of concurrent socket connections to control network resource usage.  
 👉 *Recommended:* set sockets **equal to or greater than** the queue length.  
 
-- **Default:** 10  
+- **Default:** 10 (serving `minicpm-v-4.7-q80`, whose requests run in batches: 2 x batch + 2 + `--q-len`, 28 by default)  
 - **Change with:** `--socket` (or `-s`)  
 
 To change it at launch, in PowerShell, run:

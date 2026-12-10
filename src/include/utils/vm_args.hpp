@@ -215,6 +215,7 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
                   .positional(pos_desc)
                   .run(), vm);
         po::notify(vm);
+        parsed_args.socket_given = !vm["socket"].defaulted();
 
         // -a / -e take a model tag, or the legacy 0 / 1 (off / the default model)
         auto resolve_model_arg = [](const std::string& arg, bool& enabled, std::string& tag) {

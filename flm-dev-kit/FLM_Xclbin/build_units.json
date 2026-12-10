@@ -615,6 +615,74 @@
         "xclbins-MiniCPM_V_BF16_vision_mm_p"
       ]
     },
+    "MiniCPM_V_Q80/bfp16_mm": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_Q80_bfp16_mm"
+      ]
+    },
+    "MiniCPM_V_Q80/decoding": {
+      "model_types": [
+        "QWEN3_5_08B_Q80_SL"
+      ],
+      "artifacts": [
+        "xclbins-MiniCPM_V_Q80_decoding_QWEN3_5_08B_Q80_SL"
+      ]
+    },
+    "MiniCPM_V_Q80/decoding_batch": {
+      "model_types": [
+        "QWEN3_5_08B_Q80_SL",
+        "QWEN3_5_08B_Q80_SL_B5",
+        "QWEN3_5_08B_Q80_SL_B8"
+      ],
+      "artifacts": [
+        "xclbins-MiniCPM_V_Q80_decoding_batch_QWEN3_5_08B_Q80_SL",
+        "xclbins-MiniCPM_V_Q80_decoding_batch_QWEN3_5_08B_Q80_SL_B5",
+        "xclbins-MiniCPM_V_Q80_decoding_batch_QWEN3_5_08B_Q80_SL_B8"
+      ]
+    },
+    "MiniCPM_V_Q80/gated_attention_prefill_chunked": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_Q80_gated_attention_prefill_chunked"
+      ]
+    },
+    "MiniCPM_V_Q80/prefill_overlay": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_Q80_prefill_overlay"
+      ]
+    },
+    "MiniCPM_V_Q80/vision_attn_kv": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_Q80_vision_attn_kv"
+      ]
+    },
+    "MiniCPM_V_Q80/vision_mm_p": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_Q80_vision_mm_p"
+      ]
+    },
+    "MiniCPM_V_Q80/vision_mm_p2": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_Q80_vision_mm_p2"
+      ]
+    },
+    "MiniCPM_V_Q80/vision_overlay": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_Q80_vision_overlay"
+      ]
+    },
+    "MiniCPM_V_Q80/vision_overlay2": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_Q80_vision_overlay2"
+      ]
+    },
     "Nanbeige/prefill_attention": {
       "model_types": [],
       "artifacts": [

@@ -101,6 +101,9 @@ public:
     ///       and 64 KB per token): it keeps its own checkpoint for a conversation that continues and uses a head slot
     ///       when another conversation ran in between.
     bool boundary_only = false;
+    /// \brief the next request (one _prefix_insert) saves no end-of-prompt snapshot: set by a model for a request it knows will not be
+    ///        continued; cleared when read
+    bool skip_end_once = false;
     /// \brief limits while --prefix-cache-mb / --prefix-slots stay at their defaults (0 = the global defaults)
     size_t default_mib = 0;
     size_t default_slots = 0;

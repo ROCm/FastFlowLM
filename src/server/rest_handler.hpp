@@ -38,6 +38,7 @@ using json = nlohmann::ordered_json;
 
 // Forward declaration
 struct CancellationToken;
+namespace minicpm_v_q80_batch { class batcher; }
 class chat_sink;
 
 ///@brief Stream callback type for sending streaming responses
@@ -130,6 +131,11 @@ public:
                              std::shared_ptr<CancellationToken> cancellation_token = nullptr);
     /// Called under admission, outside an exclusive turn. Inspects published records only.
     Target warm_chat_target(const json& request);
+    /// \brief FLM_MINICPM_V_BATCH: slots asked for (>= 2 turns the batch path on)
+    static int minicpm_v_batch_slots();
+    /// \brief FLM_MINICPM_V_BATCH: the device a chat may share with other batched chats, or none (it then takes an
+    ///        exclusive turn as today). Called under admission like warm_chat_target; inspects published records only.
+    std::optional<Target> batch_lease_target(const json& request);
     void handle_openai_chat_completion(json request,
                                       std::function<void(const json&)> send_response,
                                       StreamResponseCallback send_streaming_response,
@@ -139,7 +145,8 @@ public:
                                       bool preflighted = false,
                                       const std::string& preflight_effort_param = "",
                                       const std::string& routed_rule = "",
-                                      std::function<void(const std::string&)> set_route_header = nullptr);
+                                      std::function<void(const std::string&)> set_route_header = nullptr,
+                                      bool batched = false);
     void handle_anthropic_messages(const json& request, std::function<void(const json&)> send_response,
                                    StreamResponseCallback send_streaming_response,
                                    std::shared_ptr<CancellationToken> cancellation_token);
@@ -190,6 +197,9 @@ private:
         PromptCache prompt_cache;
         /// \brief this slot's prompt renderer and tokenizer for /tokenize, /detokenize and /apply-template; null when unsupported
         std::shared_ptr<DiagnosticFrontend> diagnostic;
+        /// \brief FLM_MINICPM_V_BATCH: made by the first batched request; declared last so it goes before the engine
+        std::mutex batch_mutex;
+        std::shared_ptr<minicpm_v_q80_batch::batcher> batch;
     };
     ChatModel* ensure_model_loaded(const std::string& model_tag,
                              const std::string& request_backend = "", std::string* refusal = nullptr,
@@ -233,7 +243,7 @@ private:
                        const std::string& effort_param = "reasoning_effort", int thinking_budget = 0,
                        bool use_source_paths = false, Target target = Target::exclusive,
                        bool allow_pull = true, bool report_canonical_tag = false,
-                       const std::function<void()>& on_before_begin = nullptr);
+                       const std::function<void()>& on_before_begin = nullptr, bool batched = false);
 
 
     flm_rt::device* npu_device_inst;
