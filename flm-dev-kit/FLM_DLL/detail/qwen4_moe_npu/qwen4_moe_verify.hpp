@@ -39,6 +39,8 @@ public:
     void moe_begin(int il, const float* x, int T) override;
     bool lm_begin(const float* head, int T, std::vector<std::pair<int, int>>& host_rows) override;
     void lm_end(int T, float* logits) override;
+    bool proj_begin(bool out, int il, const float* x, int T, std::vector<std::pair<int, int>>& host_rows) override;
+    void proj_end(bool out, int il, int T, float* y) override;
     /// \brief end the resident run (before any other run on the NPU: a decode token, a prefill pass)
     void idle() override;
 

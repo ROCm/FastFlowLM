@@ -807,6 +807,28 @@ bool in_proj_unpacked(mm_backend* mm, int il, const float* x, int T, std::initia
     return true;
 }
 
+/// \brief y[T][n] = mm's in_proj (out: out_proj) of x[T][the parts' K] (the stacked parts), its host_rows on the host
+///        meanwhile when mm shares it
+void proj_mm(mm_backend* mm, bool out, int il, const float* x, int T, float* y, int n, std::initializer_list<qmat> parts) {
+    std::vector<std::pair<int, int>> hr;
+    if (!mm->proj_begin(out, il, x, T, hr)) {
+        if (out) mm->out_proj(il, x, T, y);
+        else mm->in_proj(il, x, T, y);
+        return;
+    }
+    std::vector<mm_job> jobs;
+    for (const auto& [r0, r1] : hr) {
+        int off = 0;
+        for (const qmat& w : parts) {
+            const int a = std::max(r0, off), b = std::min(r1, off + w.N);
+            if (a < b) jobs.push_back({w.rows((a - off) / QROWS, b - a), x, w.K, T, y + a, n});
+            off += w.N;
+        }
+    }
+    qmm(jobs);
+    mm->proj_end(out, il, T, y);
+}
+
 /// \brief a hyper-connection mixer over T tokens: x[T][D] = the mixed stream, inj[T][HC] = the scatter logits
 ///        (none for the head mixer); be (single token only) or mm (a pass of T): the backend for its two products
 void hc_mix(state& st, const hc_mixer& m, float* res, int T, float* x, float* inj, int il = -1, bool ffn = false,
@@ -1387,7 +1409,7 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
         // q | gate, k, v written
     } else if (be || mm) {
         float* const y = s.buf(state::SC_Y, (size_t)T * IN_ATTN);
-        decode_mm("in_proj", il, [&](float* p) { be ? be->in_proj(il, x, p) : mm->in_proj(il, x, T, p); },
+        decode_mm("in_proj", il, [&](float* p) { be ? be->in_proj(il, x, p) : proj_mm(mm, false, il, x, T, p, IN_ATTN, {L.q, L.k, L.v}); },
                   {{L.q, x, 0}, {L.k, x, 2 * QD}, {L.v, x, 2 * QD + KVD}}, y, IN_ATTN, T);
         unpack_rows(qf, y, T, IN_ATTN, 0, 2 * QD);
         unpack_rows(kk, y, T, IN_ATTN, 2 * QD, KVD);
@@ -1563,7 +1585,7 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
     sp.lap("at_core");
     trace("attn_o", il, o, QD, T);
     if (be || mm)
-        decode_mm("out_proj", il, [&](float* p) { be ? be->out_proj(il, o, p) : mm->out_proj(il, o, T, p); },
+        decode_mm("out_proj", il, [&](float* p) { be ? be->out_proj(il, o, p) : proj_mm(mm, true, il, o, T, p, D, {L.o}); },
                   {{L.o, o, 0}}, out, D, T);
     else qmm1(L.o, o, T, out);
     sp.lap("at_out");
@@ -1817,7 +1839,7 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
         // q k v, z, alpha, beta written
     } else if (bk || mm) {
         float* const y = s.buf(state::SC_Y, (size_t)T * IN_GDN);
-        decode_mm("in_proj", il, [&](float* p) { bk ? bk->in_proj(il, x, p) : mm->in_proj(il, x, T, p); },
+        decode_mm("in_proj", il, [&](float* p) { bk ? bk->in_proj(il, x, p) : proj_mm(mm, false, il, x, T, p, IN_GDN, {L.qkv, L.z, L.alpha, L.beta}); },
                   {{L.qkv, x, 0}, {L.z, x, GCONV_CH}, {L.alpha, x, GCONV_CH + GVD}, {L.beta, x, GCONV_CH + GVD + GV_H}}, y, IN_GDN, T);
         unpack_rows(qkv, y, T, IN_GDN, 0, GCONV_CH);
         unpack_rows(z, y, T, IN_GDN, GCONV_CH, GVD);
@@ -1858,7 +1880,7 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
     if (!fused) gate(0, T);
     sp.lap("gd_gate");
     if (bk || mm)
-        decode_mm("out_proj", il, [&](float* p) { bk ? bk->out_proj(il, o, p) : mm->out_proj(il, o, T, p); },
+        decode_mm("out_proj", il, [&](float* p) { bk ? bk->out_proj(il, o, p) : proj_mm(mm, true, il, o, T, p, D, {L.ssm_out}); },
                   {{L.ssm_out, o, 0}}, out, D, T);
     else qmm1(L.ssm_out, o, T, out);
     sp.lap("gd_out");

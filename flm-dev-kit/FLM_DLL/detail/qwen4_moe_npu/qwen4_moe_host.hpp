@@ -278,6 +278,10 @@ public:
     ///        into logits[T][VOCAB]
     virtual bool lm_begin(const float* head, int T, std::vector<std::pair<int, int>>& host_rows) { (void)head; (void)T; (void)host_rows; return false; }
     virtual void lm_end(int T, float* logits) { (void)T; (void)logits; }
+    /// \brief in_proj (out: out_proj) shared with the host the same way: host_rows of y[T][IN_GDN or IN_ATTN] (out:
+    ///        [T][D]; the stacked matrices' rows) by the host meanwhile; proj_end() puts the device's rows into y
+    virtual bool proj_begin(bool out, int il, const float* x, int T, std::vector<std::pair<int, int>>& host_rows) { (void)out; (void)il; (void)x; (void)T; (void)host_rows; return false; }
+    virtual void proj_end(bool out, int il, int T, float* y) { (void)out; (void)il; (void)T; (void)y; }
 };
 
 /// \brief a pass's inputs beside the token ids (model::run / forward)

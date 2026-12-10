@@ -90,9 +90,11 @@ float silu(float v) { return v / (1.0f + std::exp(-std::clamp(v, -80.0f, 80.0f))
 /// \brief a decode round (npu_decode::units) as the verify runs it
 struct round_t {
     int U = 0, S = 1, nc = 0, nb = 0, G = 0, xu = 0;
+    int Gs = 0;   // a channel's groups in the weights and the rows (0: G; more: the device runs the first G of them)
     size_t base = 0, w_ch = 0;
     bool pk = true;
 
+    int gs() const { return Gs ? Gs : G; }
     int rows() const { return 16 * U; }
     int K() const { return S * nc * 256; }
     int cps() const { return CH / S; }
@@ -174,6 +176,13 @@ struct npu_verify8::Impl {
     uint64_t d_lm = 0;
     pphase lm_p;
     clk::time_point lm_t0;
+    // Q4M_VIN_PCT=p (default 60; 0 or 100: off): in_proj's first p% of every channel's groups on the device (in_gs,
+    // in_as), the rest on the host meanwhile; Q4M_VOUT_PCT (default 50) out_proj's (out_s)
+    round_t in_gs, in_as, out_s;
+    bool in_split = false, out_split = false;
+    pphase pj_p;
+    clk::time_point pj_t0;
+    const round_t& proj_round(bool o, int il) const { return o ? out_s : is_attn(il) ? in_as : in_gs; }
     uint32_t pst_seq = 0;
     uint16_t pst_pk[8] = {};
     static constexpr uint16_t PST_PK = 1u << 1 | 1u << 3;
@@ -491,7 +500,7 @@ struct npu_verify8::Impl {
                 const float* Y = reinterpret_cast<const float*>(b + ych(c));
                 for (int g = 0; g < r.G; g++)
                     for (int bb = 0; bb < r.nb; bb++) {
-                        const int u = ((c % r.cps()) * r.G + g) * r.nb + bb;
+                        const int u = ((c % r.cps()) * r.gs() + g) * r.nb + bb;
                         if (16 * u >= n) continue;
                         const float* src = Y + (size_t)(TOK * g + t) * Y_UNIT + 16 * bb;
                         float* dst = yt + 16 * u;
@@ -569,6 +578,26 @@ npu_verify8::npu_verify8(npu_xclbin_manager& mgr, const std::string& xclbin, npu
             P.lm.G = g;
             P.lm_G = r.G;
         }
+    }
+    {
+        auto pct = [](const char* k, int d) {
+            const char* e = std::getenv(k);
+            return e ? std::atoi(e) : d;
+        };
+        // the first p% of r's groups (at least one), or r itself when r does not split
+        auto part = [&](const round_t& r, int p) {
+            round_t s = r;
+            if (p <= 0 || p >= 100 || r.S != 1 || (16 * r.nb) % QROWS) return s;
+            s.G = std::max(1, (r.G * p + 50) / 100);
+            s.Gs = r.G;
+            return s;
+        };
+        const int pi = pct("Q4M_VIN_PCT", 60);
+        P.in_gs = part(P.in_g, pi);
+        P.in_as = part(P.in_a, pi);
+        P.in_split = P.in_gs.G < P.in_g.G && P.in_as.G < P.in_a.G;
+        P.out_s = part(P.out, pct("Q4M_VOUT_PCT", 50));
+        P.out_split = P.out_s.G < P.out.G;
     }
 
     int xu = X_UNITS_D, yu = E_YU;
@@ -768,6 +797,34 @@ void npu_verify8::out_proj(int il, const float* o, int T, float* out) {
     const auto t0 = clk::now();
     P.dense(P.out, P.d_lbo[il], P_OUT, o, P.out.K(), T, out, D);
     P.pf[P_OUT].total_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+}
+
+bool npu_verify8::proj_begin(bool out, int il, const float* x, int T, std::vector<std::pair<int, int>>& host_rows) {
+    Impl& P = *p_;
+    if (!(out ? P.out_split : P.in_split) || T > MAX_T) return false;
+    const round_t& r = P.proj_round(out, il);
+    P.pj_t0 = clk::now();
+    P.pj_p = P.dense_issue(r, P.d_lbo[il], x, r.K(), T);
+    P.pf[out ? P_OUT : P_IN].iss_ms += Impl::ms_since(P.pj_t0);
+    // channel c's rows from 16 nb (c Gs + G) on
+    const int span = 16 * r.nb, n = out ? D : is_attn(il) ? IN_ATTN : IN_GDN;
+    host_rows.clear();
+    for (int c = 0; c < CH; c++) {
+        const int r0 = span * (c * r.Gs + r.G), r1 = std::min(span * (c + 1) * r.Gs, n);
+        if (r0 < r1) host_rows.emplace_back(r0, r1);
+    }
+    return true;
+}
+
+void npu_verify8::proj_end(bool out, int il, int T, float* y) {
+    Impl& P = *p_;
+    const round_t& r = P.proj_round(out, il);
+    const prof_cat cat = out ? P_OUT : P_IN;
+    P.finish(P.pj_p, cat, (double)CH * r.G * r.nc * r.nb * UNIT, P.pj_t0);
+    const auto t2 = clk::now();
+    P.dense_read(r, T, y, out ? D : is_attn(il) ? IN_ATTN : IN_GDN);
+    P.pf[cat].rd_ms += Impl::ms_since(t2);
+    P.pf[cat].total_ms += Impl::ms_since(P.pj_t0);
 }
 
 void npu_verify8::moe(int il, const float* x, int T, const int* top, const float* topw, const float* sgate, float* out) {
