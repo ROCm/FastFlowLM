@@ -13,7 +13,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import changes  # noqa: E402
-from npu_test.plan import NON_CHAT_FAMILIES, PR_CHAT, WHISPER_FAMILIES, Model, Plan  # noqa: E402
+from npu_test.plan import NON_CHAT_FAMILIES, PR_CHAT, TRANSCRIBE_FAMILIES, Model, Plan  # noqa: E402
 from npu_test.suites import serving  # noqa: E402
 
 
@@ -44,7 +44,7 @@ class Tables(unittest.TestCase):
     def test_whisper_models_are_not_expected_in_v1_models(self):
         """The serving suite leaves them out of /v1/models by catalog name."""
         for model_id, entry in real_catalog().items():
-            if changes.family_of(entry) in WHISPER_FAMILIES:
+            if changes.family_of(entry) in TRANSCRIBE_FAMILIES:
                 with self.subTest(model=model_id):
                     self.assertIn(model_id.split(":")[0], serving.NOT_LISTED)
 
@@ -75,6 +75,23 @@ def plan(tier="pr", families=(), **kw) -> Plan:
 
 
 class Required(unittest.TestCase):
+    def test_transcription_models_join_the_whisper_list_not_chat(self):
+        """A transcription-only model (TRANSCRIBE_FAMILIES) is the server's
+        -a model: the asr suite's whisper list, never chat or asr_chat."""
+        cat = {m.id: m for m in (
+            Model(id="qwen3:0.6b", family="qwen3", size=0.6e9),
+            Model(id="whisper-v3:turbo", family="whisper-v3", size=0.6e9, asr=True),
+            Model(id="cohere-transcribe2:nano", family="cohere-transcribe2", size=0.9e9, asr=True),
+            Model(id="gemma4-it:e2b", family="gemma4e", size=3e9, asr=True),
+        )}
+        for tier in ("pr", "full"):
+            with self.subTest(tier=tier):
+                p = Plan(cat, tier, ["cohere-transcribe2"])
+                self.assertIn("cohere-transcribe2:nano", p.suite("whisper"))
+                self.assertNotIn("cohere-transcribe2:nano", p.suite("asr_chat"))
+                self.assertNotIn("cohere-transcribe2:nano", p.chat())
+        self.assertNotIn("cohere-transcribe2:nano", Plan(cat, "pr", []).suite("whisper"))
+
     def test_dflash_tags_join_the_api_suite_when_touched(self):
         bolt = plan(families=["gemma4e-dflash"])
         self.assertIn("nemotron3.5-bolt-dflash:e4b", bolt.suite("api"))
@@ -167,8 +184,8 @@ def whisper_plan(tier="pr", families=(), **kw) -> Plan:
 
 class Whisper(unittest.TestCase):
     def test_every_whisper_family_is_not_chat(self):
-        self.assertEqual(WHISPER_FAMILIES, {"whisper-v3", "whisper"})
-        self.assertLessEqual(WHISPER_FAMILIES, NON_CHAT_FAMILIES)
+        self.assertLessEqual({"whisper-v3", "whisper"}, TRANSCRIBE_FAMILIES)
+        self.assertLessEqual(TRANSCRIBE_FAMILIES, NON_CHAT_FAMILIES)
 
     def test_a_new_whisper_model_goes_to_the_whisper_suite_only(self):
         for tier in ("install", "pr", "full"):

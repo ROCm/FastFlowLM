@@ -1,4 +1,4 @@
-"""Whisper through /v1/audio/transcriptions, and chat models fed audio.
+"""Transcription models (Whisper, Cohere Transcribe) through /v1/audio/transcriptions, and chat models fed audio.
 
 Runs the FLEURS evaluation set in assets/asr_eval/ and scores it: WER per set
 (CER for ja and zh) against human transcripts, NFKC-normalised, each file's
@@ -33,8 +33,7 @@ from collections import Counter
 from pathlib import Path
 
 from ..client import HttpError, is_timeout
-from ..harness import FAIL, Result, ServerGone, expect, skip, warn
-from ..server import ServerError
+from ..harness import ServerGone, expect, skip, warn
 
 NAME = "asr"
 DESCRIPTION = "Whisper transcription accuracy and features, and chat models fed audio"
@@ -67,8 +66,6 @@ INSTALL_CLIPS = 2
 # A sanity bound that holds on every platform (main is at 8-10% on en-short),
 # so a broken decoder fails even when no expected.json row is given.
 EN_SHORT_MAX_WER = 0.5
-# The model expected.json's rates were measured on.
-EXPECTED_MODEL = "whisper-v3:turbo"
 ARABIC_DIACRITICS = re.compile("[\u064b-\u065f\u0670\u06d6-\u06ed]")
 
 
@@ -481,10 +478,8 @@ class WhisperRun:
         key = self.ctx.asr_expected_key
         if not key or not self.results["items"]:
             return
-        if self.model != EXPECTED_MODEL:
-            with self.case("wer-expected"):
-                skip(f"expected.json holds {EXPECTED_MODEL}'s rates, not {self.model}'s")
-            return
+        if self.ctx.plan.model(self.model).family != "whisper-v3":
+            return  # expected.json holds Whisper's rates; the others' are saved, not judged
         with self.case("wer-expected") as case:
             platforms = json.loads(self.ctx.asset("asr_eval/expected.json")
                                    .read_text(encoding="utf-8"))["platforms"]
@@ -602,11 +597,6 @@ def run_chat(ctx, models: list[str], clips: list[dict]) -> None:
 
 # -- entry point --------------------------------------------------------------
 
-def server_name(model: str) -> str:
-    # The log file is named after the server; ':' is not allowed in Windows file names.
-    return f"{NAME}-{model.replace(':', '-')}"
-
-
 def run(ctx) -> None:
     whisper = ctx.plan.suite("whisper")
     chat = ctx.plan.suite("asr_chat")
@@ -618,16 +608,22 @@ def run(ctx) -> None:
     print(f"[asr] {len(items)} of {len(all_items)} clips, expected rates: "
           f"{getattr(ctx, 'asr_expected_key', '') or 'none'}", flush=True)
 
-    for model in whisper:
-        # The ASR sidecar loads the -a model only and answers every request with it,
-        # whatever the request's model field says: one server per Whisper model.
-        try:
-            with ctx.server(server_name(model), ["-a", model]) as server:
-                WhisperRun(ctx, server, model, items, all_items).run()
-        except ServerError as exc:
-            ctx.record(Result(NAME, "server-start", FAIL, model, str(exc)))
-        except ServerGone as exc:
-            ctx.not_attempted(NAME, [model], str(exc))
+    # -a 1 loads the Whisper sidecar, which serves every Whisper tag; any other
+    # transcription model is the server's ASR model by its own tag.
+    groups = [(["-a", "1"], [m for m in whisper if ctx.plan.model(m).family == "whisper-v3"])]
+    groups += [(["-a", m], [m]) for m in whisper if ctx.plan.model(m).family != "whisper-v3"]
+    for args, models in groups:
+        if not models:
+            continue
+        name = "asr" if args[1] == "1" else "asr-" + re.sub(r"[^\w.-]", "_", args[1])
+        with ctx.server(name, args) as server:
+            for index, model in enumerate(models):
+                try:
+                    WhisperRun(ctx, server, model, items, all_items).run()
+                except ServerGone as exc:
+                    # This model's remaining cases are lost too.
+                    ctx.not_attempted(NAME, models[index:], str(exc))
+                    break
     if chat:
         clips = [i for i in all_items if i["set"] == "en-short"][:CHAT_CLIPS]
         run_chat(ctx, chat, clips)
