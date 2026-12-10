@@ -108,6 +108,7 @@ def main():
     emit_ranges("IS_ALPHA", ranges(str.isalpha))
     emit_ranges("IS_DIGIT", ranges(str.isdigit))
     emit_ranges("IS_SPACE", ranges(str.isspace))
+    emit_ranges("IS_PRINTABLE", ranges(str.isprintable))
     print("static const Valued DECIMAL[] = {")
     rs = valued(lambda c: unicodedata.decimal(c) if c.isdecimal() else None)
     for i in range(0, len(rs), 6):

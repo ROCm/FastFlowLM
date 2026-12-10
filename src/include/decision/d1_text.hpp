@@ -37,6 +37,8 @@ bool is_alpha(char32_t c);
 bool is_digit(char32_t c);
 bool is_decimal(char32_t c);
 bool is_space(char32_t c);
+/// str.isprintable (what repr() writes as itself)
+bool is_printable(char32_t c);
 inline bool is_word(char32_t c) { return c == U'_' || is_alnum(c); }
 /// unicodedata.decimal(c), -1 when `c` is no decimal digit.
 int decimal_value(char32_t c);

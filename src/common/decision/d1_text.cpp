@@ -138,6 +138,7 @@ bool is_alnum(char32_t c) { return in_ranges(IS_ALNUM, c); }
 bool is_alpha(char32_t c) { return in_ranges(IS_ALPHA, c); }
 bool is_digit(char32_t c) { return in_ranges(IS_DIGIT, c); }
 bool is_space(char32_t c) { return in_ranges(IS_SPACE, c); }
+bool is_printable(char32_t c) { return in_ranges(IS_PRINTABLE, c); }
 bool is_decimal(char32_t c) { return decimal_value(c) >= 0; }
 
 int decimal_value(char32_t c) {
