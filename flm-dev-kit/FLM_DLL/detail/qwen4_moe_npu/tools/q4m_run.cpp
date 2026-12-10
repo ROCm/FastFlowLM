@@ -112,8 +112,11 @@ void time_verify8(model& m, const std::string& key, const std::vector<int>& ids,
                   const std::function<void()>& clear_profile, FILE* out) {
     using clk = std::chrono::steady_clock;
     const auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    // Q4M_V8_NAT=1: the block is the prompt's own last 8 tokens (teacher-forced text) instead of the reversed tail
+    const bool nat = std::getenv("Q4M_V8_NAT") && std::atoi(std::getenv("Q4M_V8_NAT")) && ids.size() > 8;
+    const size_t np = nat ? ids.size() - 8 : ids.size();
     m.reset();
-    m.run(ids.data(), (int)ids.size(), nullptr);
+    m.run(ids.data(), (int)np, nullptr);
     snapshot snap;
     const auto ts = clk::now();
     m.save(snap, m.position());
@@ -121,7 +124,7 @@ void time_verify8(model& m, const std::string& key, const std::vector<int>& ids,
     if (clear_profile) clear_profile();   // the prompt's prefill is not part of the profile
     std::vector<float> head(8 * (size_t)D), logits(8 * (size_t)VOCAB), one(VOCAB);
     std::vector<int> blk(8);
-    for (int i = 0; i < 8; ++i) blk[i] = ids[ids.size() - 1 - i];
+    for (int i = 0; i < 8; ++i) blk[i] = nat ? ids[np + i] : ids[ids.size() - 1 - i];
     double fwd = 0, lmh = 0, rb = 0, dec = 0;
     const auto put_rows = [&](const std::string& k, const float* lgs) {   // as write_logits writes them
         std::vector<int> idx(VOCAB);
@@ -133,7 +136,7 @@ void time_verify8(model& m, const std::string& key, const std::vector<int>& ids,
             const float lse = mx + (float)std::log(s);
             std::iota(idx.begin(), idx.end(), 0);
             std::partial_sort(idx.begin(), idx.begin() + 100, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
-            std::fprintf(out, "%s %zu", k.c_str(), ids.size() + j);
+            std::fprintf(out, "%s %zu", k.c_str(), np + j);
             for (int q = 0; q < 100; ++q) std::fprintf(out, " %d:%.6f", idx[q], lg[idx[q]] - lse);
             std::fprintf(out, "\n");
         }
