@@ -36,6 +36,17 @@ namespace cpu_func {
         }
     }
 
+    // x[0, D) += a, as _residual_add does
+    inline void _add_row(bf16* x, const bf16* a, int D){
+        int i = 0;
+        for (; i + 16 <= D; i += 16) {
+            __m512 s = _mm512_add_ps(bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(a + i))),
+                                     bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(x + i))));
+            _mm256_storeu_si256((__m256i*)(x + i), f32o_bf16_512(s));
+        }
+        for (; i < D; i++) x[i] = static_cast<bf16>(static_cast<float>(a[i]) + static_cast<float>(x[i]));
+    }
+
     // one row of _rms_norm
     inline void _rms_norm_row(bf16* y_row, const bf16* x_row, const bf16* w_ptr, int D){
         const int simd_width = 16;

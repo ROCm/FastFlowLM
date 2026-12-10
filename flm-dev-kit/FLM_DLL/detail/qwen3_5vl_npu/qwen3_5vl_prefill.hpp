@@ -99,15 +99,27 @@ struct qwen3_5vl_common_buffers{
         }
         *last = used;
     }
-    /// acc16: the rms norm of rows [0, L) of residual into xh and xq, each 8 rows packed while in cache
-    void norm_pack(const bf16* residual, const bf16* w, int L, uint32_t D) {
+    /// acc16: the rms norm of rows [0, L) of residual into xh and xq, each 8 rows packed while in cache.
+    /// add: residual += add first, row by row in the same pass (the block's output); keep_xh = false: xh is
+    /// scratch (only xq is read afterwards, as by the MLP)
+    void norm_pack(bf16* residual, const bf16* w, int L, uint32_t D, const bf16* add = nullptr, bool keep_xh = true) {
         const int groups = (L + 7) / 8;
-        memset(xh.data() + (size_t)L * D, 0, (size_t)(8 * groups - L) * D * sizeof(bf16));
-        #pragma omp parallel for num_threads(qwen3_5vl_acc16::PACK_THREADS) schedule(static)
-        for (int g = 0; g < groups; g++) {
-            for (int l = 8 * g; l < std::min(L, 8 * g + 8); l++)
-                cpu_func::_rms_norm_row(xh.data() + (size_t)l * D, residual + (size_t)l * D, w, D);
-            qwen3_5vl_acc16::pack_group(xq.data() + g * qwen3_5vl_acc16::x_bytes(8, D), xh.data() + (size_t)8 * g * D, D);
+        if (keep_xh) memset(xh.data() + (size_t)L * D, 0, (size_t)(8 * groups - L) * D * sizeof(bf16));
+        #pragma omp parallel num_threads(qwen3_5vl_acc16::PACK_THREADS)
+        {
+            std::vector<bf16> tmp(keep_xh ? 0 : (size_t)8 * D);
+            #pragma omp for schedule(static)
+            for (int g = 0; g < groups; g++) {
+                bf16* h = keep_xh ? xh.data() + (size_t)8 * g * D : tmp.data();
+                const int n = std::min(L - 8 * g, 8);
+                for (int r = 0; r < n; r++) {
+                    bf16* x = residual + (size_t)(8 * g + r) * D;
+                    if (add) cpu_func::_add_row(x, add + (size_t)(8 * g + r) * D, D);
+                    cpu_func::_rms_norm_row(h + (size_t)r * D, x, w, D);
+                }
+                if (!keep_xh && n < 8) memset(h + (size_t)n * D, 0, (size_t)(8 - n) * D * sizeof(bf16));
+                qwen3_5vl_acc16::pack_group(xq.data() + g * qwen3_5vl_acc16::x_bytes(8, D), h, D);
+            }
         }
         const size_t used = qwen3_5vl_acc16::x_bytes((size_t)groups * 8, D);
         xq.sync_range_to_device_exact(0, used);
@@ -685,6 +697,8 @@ struct qwen3_5vl_prefill_context{
 
     std::unique_ptr<qwen3_5vl_attn_block_prefill_context> attn_block;
     bool pad_only_clear = std::getenv("QWEN35_NO_GEMM_FUSE") == nullptr;
+    // acc16: the post-attention residual add inside the norm's pack pass; QWEN35_NO_NORM_FUSE=1 keeps them apart
+    bool fuse_norm = std::getenv("QWEN35_NO_NORM_FUSE") == nullptr;
     std::unique_ptr<qwen3_5vl_linear_block_prefill_context> linear_block;
     std::unique_ptr<qwen3_5vl_mlp_prefill_context> mlp;
 
@@ -834,11 +848,14 @@ struct qwen3_5vl_prefill_context{
             PREFILL_PROF_TICK("layer:linear_block_total");
         }
 
-        cpu_func::_residual_add(residual, block_output, residual, residual.size());
-
-        if (common_bufs.acc16) {
+        if (common_bufs.acc16 && fuse_norm) {
+            // the residual add in the norm's pass; rows [L, padded) of the residual are never read
+            common_bufs.norm_pack(residual.data(), rms_weights.data() + desc->D, L, desc->D, block_output.data(), false);
+        } else if (common_bufs.acc16) {
+            cpu_func::_residual_add(residual, block_output, residual, residual.size());
             common_bufs.norm_pack(residual.data(), rms_weights.data() + desc->D, L, desc->D);
         } else {
+            cpu_func::_residual_add(residual, block_output, residual, residual.size());
             cpu_func::_rms_norm(common_bufs.x, residual, rms_weights.data() + desc->D, desc->D, L, 0, 0);
 
             common_bufs.x.sync_to_device();
@@ -848,7 +865,14 @@ struct qwen3_5vl_prefill_context{
         auto mlp_out = mlp->forward(L, all_proj_weights, rms_weights);
         PREFILL_PROF_TICK("layer:mlp_block_total");
 
-        cpu_func::_residual_add(residual, mlp_out, residual, residual.size());
+        if (common_bufs.acc16 && fuse_norm) {
+            #pragma omp parallel for num_threads(qwen3_5vl_acc16::PACK_THREADS) schedule(static)
+            for (int g = 0; g < (L + 7) / 8; g++)
+                for (int l = 8 * g; l < std::min(L, 8 * g + 8); l++)
+                    cpu_func::_add_row(residual.data() + (size_t)l * desc->D, mlp_out.data() + (size_t)l * desc->D, desc->D);
+        } else {
+            cpu_func::_residual_add(residual, mlp_out, residual, residual.size());
+        }
 
         return residual;
     }
