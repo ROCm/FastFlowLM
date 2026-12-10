@@ -217,6 +217,18 @@ void qwen3_5vl_npu::Impl::spec_load(buffer<u8>& lm_head_q80) {
         return warn(ex.what());
     }
     s.taps.assign((size_t)qwen35_spec::TAP_WINDOW * qwen35_spec::NTAP * qwen35_spec::D, 0);
+    // the prompt's prime on the prefill's mm_acc16 context (qwen3_5vl_prime.hpp); QWEN35_PRIME_8ROW=1: 8 rows at a time
+    if (const char* e = std::getenv("QWEN35_PRIME_MIN_ROWS")) s.prime_min_rows = std::max(1, std::atoi(e));
+    if (const char* e = std::getenv("QWEN35_PRIME_CHECK")) s.prime_check = std::strcmp(e, "0") != 0;
+    const char* p8 = std::getenv("QWEN35_PRIME_8ROW");
+    if (this->pctx && this->pctx->common_bufs.acc16 && !(p8 && p8[0] == '1')) {
+        try {
+            auto pr = std::make_unique<qwen3_5vl_prime>();
+            if (pr->init(this->pctx->gemm_app_manager, *s.df)) s.prime = std::move(pr);
+        } catch (const std::exception& ex) {
+            header_print_r("WARNING", std::string("qwen3.5: the drafter's prompt prime stays on 8-row runs (") + ex.what() + ")");
+        }
+    }
     header_print("FLM", "DFlash2 drafter loaded from " << dir << " (" << head_rows << "-token draft head, verify of 8 on the NPU)");
 }
 #else
@@ -241,16 +253,39 @@ void qwen3_5vl_npu::Impl::spec_taps(int layer_idx, const bf16* hs, int L_in, int
         s.tap_hi = pos0 + L_in;
         s.tap_lo = std::max(s.tap_lo, s.tap_hi - qwen35_spec::TAP_WINDOW);
         s.prime_pending = true;
+#if !defined(FLM_USE_HRX)
+        if (s.prime) s.prime->lo = s.prime->hi = 0;   // spec_prime() makes the new rows
+#endif
         // a prompt: a new reply
         s.reply_cycles = s.reply_tokens = 0;
         s.reply_off = false;
     }
 }
 
+void qwen3_5vl_npu::Impl::spec_prime(int L_in, int pos0) {
+#if !defined(FLM_USE_HRX)
+    if (!this->spec || !this->spec->prime || this->spec->df_broken) return;
+    qwen35_spec& s = *this->spec;
+    const int hi = pos0 + L_in, lo = std::max(s.tap_lo, pos0);
+    if (s.tap_hi != hi || hi - lo < s.prime_min_rows) return;
+    try {
+        s.prime->run(*s.df, [&s](int pos) { return (const uint16_t*)s.tap_row(pos); }, lo, hi);
+    } catch (const std::exception& ex) {
+        header_print_r("WARNING", std::string("qwen3.5: the drafter's prompt prime failed, 8-row runs from now on (") + ex.what() + ")");
+        s.prime.reset();
+    }
+#else
+    (void)L_in; (void)pos0;
+#endif
+}
+
 void qwen3_5vl_npu::Impl::spec_forget(int L, bool reset) {
     if (!this->spec) return;
     qwen35_spec& s = *this->spec;
     s.kv_host_ok = false;
+#if !defined(FLM_USE_HRX)
+    if (s.prime) s.prime->lo = s.prime->hi = 0;
+#endif
     s.tap_lo = s.tap_hi = std::max(0, L);
     if (reset) {
         s.df_reset_pending = true;
@@ -361,13 +396,47 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
                 const int from = std::max(have, s.tap_lo);
                 if (from > have) s.df->restart(from);
                 ext_rows = pos - from;
+                // the prompt's rows primed on the prefill context: those of [mid, pos), 8-row runs for the rest
+                qwen3_5vl_prime* pr = s.prime && s.prime->hi == pos && s.prime->lo < pos ? s.prime.get() : nullptr;
+                const int mid = pr ? std::max(from, pr->lo) : pos;
                 s.ext.resize((size_t)ext_rows * NTAP * D);
                 for (int p = from; p < pos; p++) {
                     const uint16_t* src = s.tap_row(p);
                     float* dst = s.ext.data() + (size_t)(p - from) * NTAP * D;
                     for (int i = 0; i < NTAP * D; i++) dst[i] = bf_bits(src[i]);
                 }
-                s.df->extend(from, ext_rows, s.ext.data());
+                if (mid > from) s.df->extend(from, mid - from, s.ext.data());
+                if (pr) {
+                    s.df->extend_kv(mid, pos - mid, [pr, mid](int t) { return pr->row(mid + t); });
+                    if (s.prime_check) {
+                        // DIAG: the 8-row prime of the same rows, K / V compared per layer
+                        constexpr int NL = qwen35_dflash2::KV_ROW / 2048, KVD = 1024;
+                        std::vector<float> keep((size_t)(pos - mid) * NL * 2 * KVD);
+                        for (int p = mid; p < pos; p++)
+                            for (int l = 0; l < NL; l++)
+                                for (int v = 0; v < 2; v++)
+                                    std::memcpy(&keep[(((size_t)(p - mid) * NL + l) * 2 + v) * KVD], s.df->ctx_row(l, p, v), KVD * 4);
+                        s.df->extend(mid, pos - mid, s.ext.data() + (size_t)(mid - from) * NTAP * D);
+                        for (int l = 0; l < NL; l++)
+                            for (int v = 0; v < 2; v++) {
+                                double dd = 0, nn = 0, mx = 0;
+                                for (int p = mid; p < pos; p++) {
+                                    const float* a = &keep[(((size_t)(p - mid) * NL + l) * 2 + v) * KVD];
+                                    const float* b = s.df->ctx_row(l, p, v);
+                                    for (int i = 0; i < KVD; i++) {
+                                        dd += (double)(a[i] - b[i]) * (a[i] - b[i]);
+                                        nn += (double)b[i] * b[i];
+                                        mx = std::max(mx, (double)std::fabs(a[i] - b[i]));
+                                    }
+                                }
+                                std::printf("[prime-check] rows %d layer %d %s rel_rms %.4f max_abs %.4f\n", pos - mid, l, v ? "V" : "K",
+                                            std::sqrt(dd / std::max(nn, 1e-30)), mx);
+                            }
+                        // keep the prime's rows (what the drafter runs on without the check)
+                        s.df->extend_kv(mid, pos - mid, [pr, mid](int t) { return pr->row(mid + t); });
+                    }
+                    pr->lo = pr->hi = 0;
+                }
             } else {
                 // tokens ran without taps (one-token decode): the drafter starts over at the anchor
                 s.df->restart(pos);

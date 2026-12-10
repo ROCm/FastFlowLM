@@ -34,6 +34,7 @@
 #include "buffer.hpp"
 #include "npu_utils/npu_utils.hpp"
 #include "qwen3_5vl_launch.hpp"
+#include "qwen3_5vl_prime.hpp"
 #include "speculate/dflash2_draft.hpp"
 #include "speculate/dflash2_matmul.hpp"
 #include "typedef.hpp"
@@ -140,6 +141,9 @@ struct qwen35_spec {
     int attn_pos = -1, attn_gidx = -1;      ///< the position the attention sequence and the rope rows were made for
     std::vector<buffer<bf16>> rope;         ///< per attention layer: | cos|sin per row | q_norm | k_norm |
     std::unique_ptr<q35v::lm8> lm;
+    std::unique_ptr<qwen3_5vl_prime> prime;   ///< the prompt prime on the prefill mm context (null: 8 rows at a time)
+    int prime_min_rows = 64;                  ///< QWEN35_PRIME_MIN_ROWS: shorter prompts prime 8 rows at a time
+    bool prime_check = false;                 ///< QWEN35_PRIME_CHECK=1: DIAG, compare with the 8-row prime
     buffer<bf16> xbo;                       ///< 7 slots of R x D
 #endif
     bool ready = false;

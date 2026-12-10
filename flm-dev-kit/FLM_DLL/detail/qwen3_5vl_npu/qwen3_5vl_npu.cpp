@@ -482,6 +482,8 @@ buffer<bf16> qwen3_5vl_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* 
         // );
         // exit(0);
     }
+    // the drafter's k / v rows of the prompt while the array holds the mm overlay
+    spec_prime(L_in, this->current_context_length);
 
     buffer<bf16> predict = hidden_states_2d[L_in - 1];
     this->lm_head_weights.sync_to_device();

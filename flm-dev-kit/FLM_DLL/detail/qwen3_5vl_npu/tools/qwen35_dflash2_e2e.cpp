@@ -140,7 +140,9 @@ int main(int argc, char** argv) {
         // ---- plain
         e.clear_context();
         std::vector<int> ids = pr.ids;
+        t = clk::now();
         auto l = e.prefill(ids);
+        std::printf("   prefill %d tok %.1f ms\n", P, 1e3 * since(t));
         const int V = (int)l.size();
         int tok = 0;
         for (int c = 1; c < V; c++) if (float(l[c]) > float(l[tok])) tok = c;
