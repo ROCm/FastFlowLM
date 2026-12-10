@@ -12,6 +12,7 @@ add_npu_test(
     SOURCES
         "${CMAKE_SOURCE_DIR}/../../common/whisper/modeling_whisper.cpp"
         "${CMAKE_SOURCE_DIR}/../../common/whisper/modeling_whisper_audio.cpp"
+        "${CMAKE_SOURCE_DIR}/../../include/lodepng/lodepng.cpp"
 )
 
 # Configure runtime linking to support both static Boost and dynamic tokenizers_cpp
