@@ -235,7 +235,7 @@ class WhisperRun:
         text = body.get("text") or ""
         # Whisper's first timestamp opens its window (0 s); other models time
         # the first word, which may follow seconds of silence
-        whisper = self.ctx.plan.model(self.model).family == "whisper-v3"
+        whisper = self.ctx.plan.model(self.model).family in ("whisper-v3", "whisper")
         problems = {
             ("verbose_json", "duration is the clip length"):
                 not isinstance(body.get("duration"), (int, float))

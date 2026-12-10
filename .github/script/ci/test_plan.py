@@ -44,7 +44,7 @@ class Tables(unittest.TestCase):
     def test_whisper_models_are_not_expected_in_v1_models(self):
         """The serving suite leaves them out of /v1/models by catalog name."""
         for model_id, entry in real_catalog().items():
-            if changes.family_of(entry) in TRANSCRIBE_FAMILIES:
+            if changes.family_of(entry) in {"whisper-v3", "whisper"}:
                 with self.subTest(model=model_id):
                     self.assertIn(model_id.split(":")[0], serving.NOT_LISTED)
 
