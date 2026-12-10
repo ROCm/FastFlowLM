@@ -142,6 +142,13 @@ struct npu_verify8::Impl {
     }
 
     round_t hcd_a, hcu_a, hcd_f, hcu_f, shgu, shd, out, in_g, in_a;
+    // Q4M_HCD_SPLIT=S (> 2, default 8; 0: off): the mHC down weights once more, in S column splits (a channel's x 8 tokens x 8192 / S
+    // instead of / 2), mixer m (2 il + ffn; the head's 2 NL) at d_hcs + m hcs_bytes
+    round_t hcs;
+    bool hc_split = false;
+    std::unique_ptr<buffer<u8>> hcbuf;
+    uint64_t d_hcs = 0;
+    size_t hcs_bytes = 0;
     // io: proj headers (S xu units) at H_P, the experts' header at H_E, y at YD (channel c at c YCH units), the routed
     // waves' two y areas at YE, then the command block, the sink's header and y, the capture's header
     size_t H_P = 0, H_E = 0, YD = 0, YE = 0, P_CMD = 0, P_SINK_HDR = 0, P_SINK_Y = 0, C_HDR = 0;
@@ -468,9 +475,27 @@ npu_verify8::npu_verify8(npu_xclbin_manager& mgr, const std::string& xclbin, npu
     if (P.hcd_a.K() != HCD || P.hcu_a.K() != HC_RANK || P.shgu.K() != D || P.shd.K() != SFF || P.out.K() != std::max(GVD, QD) || P.in_g.K() != D
         || P.in_a.K() != D || P.in_g.rows() < IN_GDN || P.in_a.rows() < IN_ATTN)
         throw std::runtime_error("qwen4_moe verify: the decode's rounds have other shapes");
+    {
+        const char* e = std::getenv("Q4M_HCD_SPLIT");
+        const int S = e ? std::atoi(e) : 8;
+        if (S > P.hcd_a.S) {
+            const npu_decode::dense_units u = dec.hc_down_split(S);
+            round_t& r = P.hcs;
+            r.U = u.U; r.S = u.S; r.nc = u.nc; r.nb = u.nb; r.G = u.G;
+            r.base = 0; r.w_ch = u.w_ch; r.pk = false;
+            r.xu = (X_OFF + r.nc * 256 * 2 * TOK + UNIT - 1) / UNIT;
+            if (r.K() != HCD || r.rows() != HC_RANK || CH % r.S) throw std::runtime_error("qwen4_moe verify: the split mHC down round");
+            P.hcs_bytes = (size_t)CH * r.w_ch;
+            P.hcbuf = P.bo((2 * NL + 1) * P.hcs_bytes);
+            #pragma omp parallel for schedule(dynamic)
+            for (int m = 0; m < 2 * NL + 1; m++) dec.pack_hc_down(S, m / 2, m % 2, P.hcbuf->data() + m * P.hcs_bytes);
+            P.hcbuf->sync_to_device();
+            P.hc_split = true;
+        }
+    }
 
     int xu = X_UNITS_D, yu = E_YU;
-    for (const round_t* r : {&P.hcd_a, &P.hcu_a, &P.hcd_f, &P.hcu_f, &P.shgu, &P.shd, &P.out, &P.in_g, &P.in_a}) {
+    for (const round_t* r : {&P.hcd_a, &P.hcu_a, &P.hcd_f, &P.hcu_f, &P.shgu, &P.shd, &P.out, &P.in_g, &P.in_a, &P.hcs}) {
         xu = std::max(xu, r->S * r->xu);
         yu = std::max(yu, r->yu());
     }
@@ -510,6 +535,11 @@ npu_verify8::npu_verify8(npu_xclbin_manager& mgr, const std::string& xclbin, npu
         P.d_gu.push_back(a[2]);
         P.d_dn.push_back(a[3]);
     }
+    if (P.hc_split) {
+        P.capture(*P.hcbuf, *P.dummy, *P.dummy, a);
+        if (a[0] != P.d_io) throw std::runtime_error("qwen4_moe verify: the io buffer's captured address differs");
+        P.d_hcs = a[1];
+    }
     P.pst_run = P.a_pst->create_run(*P.io, *P.dummy);
     std::fprintf(stderr, "qwen4_moe verify: io %llx, %d header units, y %d units per channel, setup %.1f s\n", (unsigned long long)P.d_io, xu, yu,
                  std::chrono::duration<double>(clk::now() - t0).count());
@@ -531,7 +561,8 @@ void npu_verify8::hc(int il, int mixer, const float* xn, int T, float* gate) {
     const round_t &down = f ? P.hcd_f : P.hcd_a, &up = f ? P.hcu_f : P.hcu_a;
     const uint64_t wa = mixer == 2 ? P.d_head : P.d_lbo[il];
     float lo[TOK * HC_RANK];
-    P.dense(down, wa, P_HC, xn, HCD, T, lo, HC_RANK);
+    if (P.hc_split) P.dense(P.hcs, P.d_hcs + (size_t)(mixer == 2 ? 2 * NL : 2 * il + f) * P.hcs_bytes, P_HC, xn, HCD, T, lo, HC_RANK);
+    else P.dense(down, wa, P_HC, xn, HCD, T, lo, HC_RANK);
     for (int i = 0; i < T * HC_RANK; i++) lo[i] = silu(lo[i]);
     P.dense(up, wa, P_HC, lo, HC_RANK, T, gate, HCD);
     P.pf[P_HC].total_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();

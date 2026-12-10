@@ -56,6 +56,10 @@ public:
         int U = 0, S = 1, nc = 0, nb = 0, G = 0;
     };
     dense_units units(product p) const;
+    /// \brief an mHC down round planned with S column splits (the verify's: fewer x bytes per channel), base 0
+    dense_units hc_down_split(int S) const;
+    /// \brief layer il's mixer (0 attn, 1 ffn; il == NL: the head's) down weights as hc_down_split(S) at dst
+    void pack_hc_down(int S, int il, int mixer, uint8_t* dst) const;
     /// \brief layer il's dense weights (il == NL: the head mixer's, at HCD_A and HCU_A)
     buffer<uint8_t>& dense_buffer(int il);
     /// \brief layer il's routed experts: expert e's gate | up units at e expert_gate_up_bytes(), [h 2][g 8][cb 8][gate,
