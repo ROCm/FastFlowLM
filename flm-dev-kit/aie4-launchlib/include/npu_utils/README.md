@@ -64,3 +64,11 @@ compiled against a header that does not match its package hangs or returns NaN.
 
 Replaced (2026-10-29) the earlier npu_utils (LOAD_PDI images, `npu_sequence`
 of register writes, ELF writer; git history before that date) and `npu_apps`.
+
+`npu_plan` (2026-12-09): a pass whose calls are known only at run time but come again (the vision tower of one crop
+layout). After `build()`: `npu_plan plan(npu); plan.add(runlist); plan.add(dynamic_app, {bos}); ...`, then
+`execute()` / `wait()` again and again: one submit, no host work a run. `clear()` empties it for another set of
+calls and keeps the xrt::run objects (a new one costs ~80 us, a bind ~10 us). A dynamic call right after a dynamic call of
+the same program is a `rerun` (both apps made with `create_dynamic_app(meta, true)`). A run that is first in a submit or run 8 of a 24-run
+XRT chain must reset the array: a dynamic call does it there (its cold kernel), a runlist's run must be a resetting
+one, so fuse each runlist into one run (`set_chain_group`).

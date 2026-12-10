@@ -41,6 +41,10 @@
 // call resets the array and loads its program itself, so they come in any
 // order; the list is filled, run and cleared again per use.
 //
+// A pass whose calls are known only at run time but come again (the vision tower of a crop layout) goes in an
+// npu_plan: built runlists and calls of dynamic apps put together once, after build(), into ONE submit that is kept
+// and run again and again. A dynamic call right after one of the same program runs only its sequence (rerun).
+//
 // Everything is declared before build(): a new app or runlist afterwards needs
 // a new manager. Implemented on the launch library (aie4-launchlib/launchlib/include/launch), which
 // nothing above this layer names.
@@ -100,6 +104,7 @@ private:
   friend class npu_app_manager;
   friend class npu_runlist;
   friend class npu_dynamic_list;
+  friend class npu_plan;
   npu_app(const npu_app_manager *manager, size_t index) : manager_(manager), index_(index) {}
   const npu_app_manager *manager_ = nullptr;
   size_t index_ = 0;
@@ -136,6 +141,7 @@ public:
 
 private:
   friend class npu_app_manager;
+  friend class npu_plan;
   struct call {
     size_t app;
     std::vector<xrt::bo> buffers;
@@ -143,6 +149,7 @@ private:
   struct grouped_run {
     size_t kernel = 0;
     std::vector<xrt::bo> buffers;
+    bool restart = false; // the kernel resets the array: it needs nothing of the run before it
   };
   npu_runlist(npu_app_manager &manager, std::string name) : manager_(manager), name_(std::move(name)) {}
 
@@ -254,6 +261,73 @@ private:
   std::vector<std::deque<cached_run>> runs_; // [app]: made on first need, kept
 };
 
+/// Calls put together after build() and kept: whole built runlists and calls of dynamic apps, in order, as one
+/// submit (or a few in order, like npu_runlist). Fill it once for a set of calls, then run it again and again: a run
+/// costs no host work. clear() empties it for another set of calls; the xrt::run objects are kept and used again
+/// (making one costs ~80 us, binding its buffers ~10 us). A dynamic call right after a dynamic call of the same
+/// program runs only its sequence when both apps were made with `plan_rerun`; else it resets the array and loads its
+/// program.
+/// Every run that is first in a submit or run 8 of one of XRT's 24-run chains must reset the array (chain_hang_run):
+/// a dynamic call does it there; a run of a built runlist must be one that resets (a runlist's first run; fuse a
+/// runlist into one run with set_chain_group), else add() throws.
+class npu_plan {
+public:
+  explicit npu_plan(npu_app_manager &manager) : manager_(manager) {}
+  npu_plan(const npu_plan &) = delete;
+  npu_plan &operator=(const npu_plan &) = delete;
+
+  /// Append every run of the built `runlist`.
+  void add(const npu_runlist &runlist);
+  /// Append a call of `app` (a dynamic app) on `buffers`.
+  void add(const npu_app &app, std::span<const xrt::bo> buffers);
+  void add(const npu_app &app, const std::vector<xrt::bo> &buffers) { add(app, std::span<const xrt::bo>(buffers)); }
+  /// Drop the calls (not while it runs).
+  void clear() {
+    for (size_t i = 0; i < list_count_; ++i)
+      lists_[i].reset();
+    list_count_ = in_last_ = run_count_ = 0;
+    std::fill(used_.begin(), used_.end(), 0);
+    rerun_program_.clear();
+  }
+
+  void execute() {
+    if (list_count_ == 0)
+      throw std::logic_error("npu_utils: empty plan");
+    detail::submit_log::get().execute("plan", run_count_);
+    // several lists run in order: each waits for the one before it
+    for (size_t index = 0; index + 1 < list_count_; ++index) {
+      lists_[index].execute();
+      lists_[index].wait();
+    }
+    lists_[list_count_ - 1].execute();
+  }
+  void wait() {
+    try {
+      lists_[list_count_ - 1].wait();
+    } catch (const std::exception &e) {
+      detail::submit_log::get().fail("plan", e.what());
+      throw;
+    }
+    detail::submit_log::get().done("plan");
+  }
+  size_t run_count() const { return run_count_; }
+
+private:
+  /// The place of the next run: a new list when the last one is full. True: the run there must reset the array.
+  bool next_place();
+  /// A run of kernel `kernel` (a kept one, or a new one), appended to the last list.
+  xrt::run &append(size_t kernel);
+
+  npu_app_manager &manager_;
+  std::deque<xrt::runlist> lists_;
+  size_t list_count_ = 0;     // lists of the calls now
+  size_t in_last_ = 0;        // runs in lists_[list_count_ - 1]
+  size_t run_count_ = 0;
+  std::vector<std::deque<xrt::run>> runs_; // [kernel]: made on first need, kept (an xrt::runlist keeps references)
+  std::vector<size_t> used_;               // [kernel]: runs taken by the calls now
+  std::string rerun_program_;              // the program of the last run when a rerun may follow it, else empty
+};
+
 class npu_app_manager {
 public:
   /// `package_dir`: the apps' array programs (one folder each). `max_runs`: the
@@ -274,8 +348,15 @@ public:
 
   /// A new app of op metadata `meta` (the manager keeps it: seq_gen reads it at build()).
   npu_app create_app(std::unique_ptr<npu_metadata> meta) { return add_app(std::move(meta), false); }
-  /// A new app for npu_dynamic_list calls.
-  npu_app create_dynamic_app(std::unique_ptr<npu_metadata> meta) { return add_app(std::move(meta), true); }
+  /// A new app for npu_dynamic_list and npu_plan calls. `plan_rerun` (the metadata sets rerun): also the kernel of
+  /// its sequence alone, which an npu_plan takes for a call right after a call of the same program.
+  npu_app create_dynamic_app(std::unique_ptr<npu_metadata> meta, bool plan_rerun = false) {
+    if (plan_rerun && !meta->rerun)
+      throw std::invalid_argument("npu_utils: plan_rerun needs a metadata with rerun");
+    const npu_app app = add_app(std::move(meta), true);
+    apps_.back().plan_rerun = plan_rerun;
+    return app;
+  }
 
   /// The runlist `name`, made on first use.
   npu_runlist &runlist(const std::string &name) {
@@ -330,11 +411,14 @@ private:
   friend class npu_app;
   friend class npu_runlist;
   friend class npu_dynamic_list;
+  friend class npu_plan;
   struct app_entry {
     std::string name; // a{index}_{program, '/' as '_'}: its kernels' names in the ELF
     std::unique_ptr<npu_metadata> meta;
     bool dynamic = false;
     size_t dynamic_kernel = 0; // its cold kernel, after build()
+    bool plan_rerun = false;   // a dynamic app: it has a kernel of its sequence alone (npu_plan)
+    size_t rerun_kernel = 0;   // that kernel, after build()
   };
 
   npu_app add_app(std::unique_ptr<npu_metadata> meta, bool dynamic) {
@@ -505,7 +589,7 @@ private:
           steps.push_back({plan_step(rl, i, i == g_start && restart, resident, plan), std::move(grp.arg_maps[i - g_start])});
         kernel_idx = plan.intern_group(std::move(steps));
       }
-      rl.grouped_runs_.push_back({kernel_idx, std::move(grp.buffers)});
+      rl.grouped_runs_.push_back({kernel_idx, std::move(grp.buffers), restart});
       g_start = grp.end;
     }
   }
@@ -519,6 +603,13 @@ private:
       const size_t cfg_idx = plan.list.configs.size();
       plan.list.configs.push_back(std::move(config));
       entry.dynamic_kernel = plan.fused ? plan.intern_group({{cfg_idx, {}}}, plan.list.configs[cfg_idx].name) : cfg_idx;
+      if (!entry.plan_rerun)
+        continue;
+      launch::Config again = launch::rerun(entry.meta->program, "rerun_" + entry.name);
+      again.sequence = entry.name;
+      const size_t again_idx = plan.list.configs.size();
+      plan.list.configs.push_back(std::move(again));
+      entry.rerun_kernel = plan.fused ? plan.intern_group({{again_idx, {}}}, plan.list.configs[again_idx].name) : again_idx;
     }
   }
 
@@ -603,6 +694,57 @@ inline void npu_runlist::wait() {
     throw;
   }
   detail::submit_log::get().done(name_);
+}
+
+inline bool npu_plan::next_place() {
+  if (!manager_.built_)
+    throw std::logic_error("npu_utils: a plan is filled after build()");
+  if (list_count_ == 0 || in_last_ == manager_.max_runs_) {
+    if (list_count_ == lists_.size())
+      lists_.emplace_back(manager_.context_);
+    ++list_count_;
+    in_last_ = 0;
+  }
+  return in_last_ == 0 || in_last_ % xrt_chain_runs == chain_hang_run;
+}
+
+inline xrt::run &npu_plan::append(size_t kernel) {
+  if (runs_.empty()) {
+    runs_.resize(manager_.kernels_.size());
+    used_.assign(manager_.kernels_.size(), 0);
+  }
+  if (used_[kernel] == runs_[kernel].size())
+    runs_[kernel].emplace_back(manager_.kernels_[kernel]).set_arg(detail::kPacketArg, manager_.packets_);
+  xrt::run &run = runs_[kernel][used_[kernel]++];
+  lists_[list_count_ - 1].add(run);
+  ++in_last_;
+  ++run_count_;
+  return run;
+}
+
+inline void npu_plan::add(const npu_runlist &runlist) {
+  for (const npu_runlist::grouped_run &grouped : runlist.grouped_runs_) {
+    if (next_place() && !grouped.restart)
+      throw std::logic_error(std::format("npu_utils: plan run {}: a run of runlist '{}' that does not reset the array is at a "
+                                         "place that must (fuse the runlist into one run: set_chain_group)",
+                                         run_count_, runlist.name()));
+    xrt::run &run = append(grouped.kernel);
+    for (size_t i = 0; i < grouped.buffers.size(); ++i)
+      run.set_arg((int)(detail::kFirstBufferArg + i), grouped.buffers[i]);
+  }
+  rerun_program_.clear();
+}
+
+inline void npu_plan::add(const npu_app &app, std::span<const xrt::bo> buffers) {
+  const npu_app_manager::app_entry &entry = manager_.apps_[manager_.index_of(app)];
+  if (!entry.dynamic)
+    throw std::logic_error("npu_utils: plan call of '" + entry.name + "' needs create_dynamic_app");
+  const bool must_reset = next_place();
+  const bool again = !must_reset && entry.plan_rerun && rerun_program_ == entry.meta->program;
+  xrt::run &run = append(again ? entry.rerun_kernel : entry.dynamic_kernel);
+  for (size_t i = 0; i < buffers.size(); ++i)
+    run.set_arg((int)(detail::kFirstBufferArg + i), buffers[i]);
+  rerun_program_ = entry.plan_rerun ? entry.meta->program : "";
 }
 
 inline npu_dynamic_list::cached_run &npu_dynamic_list::take_run(const npu_app &app) {
