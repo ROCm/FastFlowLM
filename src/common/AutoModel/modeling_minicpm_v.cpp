@@ -10,14 +10,13 @@
 #include "AutoModel/backend_contract.hpp"
 #include "models/minicpm_v_4_7/flm/aie2p/minicpm_v_4_7_npu.hpp"
 
-#include <chrono>
 #include <cstdlib>
 #include <fstream>
-#include <iomanip>
+#include <memory>
 
 
 /************              MiniCPM_V family            **************/
-MiniCPM_V::MiniCPM_V(flm_rt::device* npu_device_inst) : AutoModel(npu_device_inst, "MiniCPM_V") {}
+MiniCPM_V::MiniCPM_V(flm_rt::device* npu_device_inst) : BatchChatModel(npu_device_inst, "MiniCPM_V") {}
 
 void MiniCPM_V::load_model(std::string model_path, json model_info, int default_context_length, bool enable_preemption, const std::string& backend) {
     this->_shared_load_backend(model_path, model_info, default_context_length, enable_preemption, backend);
@@ -527,150 +526,30 @@ std::string MiniCPM_V::decode(chat_meta_info_t& meta_info, int length_limit, std
     return result;
 }
 
-size_t MiniCPM_V::batch_rows() const {
-    return this->backend_ && this->backend_id() == flm::backend::kOgaHipepBackendId ? this->backend_->batch_rows() : 0;
-}
-
-void MiniCPM_V::generate_batch(std::vector<chat_batch_turn_t>& turns, int length_limit, std::function<bool()> is_cancelled) {
-    this->_shared_guard_poisoned();
-    const size_t most = this->batch_rows();
-    if (most == 0) {
-        throw ModelRequestError(400, false, "MiniCPM-V runs a batch of conversations on the oga-hipep backend only");
+bool MiniCPM_V::render_batch_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& input, batch_prompt& out) {
+    // The pictures stay with the conversation until its batch has run.
+    auto rendered = std::make_shared<rendered_prompt>();
+    if (!this->render_prompt(meta_info, input, *rendered)) {
+        return false;
     }
+    out.tokens = std::move(rendered->tokens);
+    out.pictures = rendered->layouts.size();
+    // the pictures as insert() gives them to the engine
+    const bool oga = this->backend_id() == flm::backend::kOgaHipepBackendId;
+    const bool has_images = oga ? !rendered->oga_vision.images.empty() : !rendered->image_payload.images.empty();
+    out.payload = !has_images ? nullptr
+                : oga ? static_cast<void*>(&rendered->oga_vision) : static_cast<void*>(&rendered->image_payload);
+    out.payload_owner = std::move(rendered);
     // The generation prompt ends in "<think>\n" (2 tokens) or, with thinking off, "<think>\n\n</think>\n\n" (4). insert()
     // holds them back for the next turn's prompt cache; a batch keeps nothing for a next turn and prefills them.
-    const size_t think_trim = this->enable_think ? 2 : 4;
-    constexpr size_t kTailTokens = 32; // what _begin_turn reads
-    // Every conversation is rendered before any runs, so one that cannot run refuses them all.
-    std::vector<rendered_prompt> prompts(turns.size());
-    for (size_t i = 0; i < turns.size(); i++) {
-        chat_meta_info_t& meta = turns[i].meta_info;
-        if (meta.continue_final_message || meta.constraint || meta.ignore_eos || meta.min_tokens > 0 || meta.logprobs_top_n >= 0) {
-            throw ModelRequestError(400, false, "A batch takes no continued message, constraint, ignore_eos, min_tokens or logprobs");
-        }
-        if (!this->render_prompt(meta, turns[i].input, prompts[i]) || prompts[i].tokens.size() <= think_trim) {
-            throw ModelRequestError(400, false, "Conversation " + std::to_string(i) + " of the batch cannot run" +
-                                                    (meta.error_message.empty() ? std::string() : ": " + meta.error_message));
-        }
-        const std::vector<int>& tokens = prompts[i].tokens;
-        this->_shared_validate_capacity(tokens.size(), turns[i].input.requested_max_new_tokens);
-        // as insert() reports a prompt: without the generation prompt's think tokens
-        const size_t shown = tokens.size() - think_trim;
-        meta.prompt_tokens = (int)shown;
-        meta.cached_prompt_tokens = 0;
-        meta.generated_tokens = 0;
-        this->_begin_turn(meta, std::vector<int>(tokens.begin() + (shown > kTailTokens ? shown - kTailTokens : 0), tokens.begin() + shown));
-        turns[i].text.clear();
-    }
-
-    // The rows of a batch are prompts of one length. Each batch takes the first conversation not run yet and the next ones
-    // of its length, so conversations given in an order that puts equal lengths together run in that order.
-    std::vector<char> taken(turns.size(), 0);
-    for (size_t first = 0; first < turns.size(); first++) {
-        if (taken[first]) {
-            continue;
-        }
-        if (is_cancelled()) {
-            for (size_t i = first; i < turns.size(); i++) {
-                if (!taken[i]) turns[i].meta_info.stop_reason = CANCEL_DETECTED;
-            }
-            return;
-        }
-        std::vector<size_t> members;
-        for (size_t i = first; i < turns.size() && members.size() < most; i++) {
-            if (!taken[i] && prompts[i].tokens.size() == prompts[first].tokens.size()) {
-                members.push_back(i);
-                taken[i] = 1;
-            }
-        }
-        try {
-            this->run_batch_rows(turns, prompts, members, length_limit, is_cancelled);
-        } catch (const ModelRequestError&) {
-            throw;
-        } catch (...) {
-            this->fail_inference();
+    out.held_back = this->enable_think ? 2 : 4;
+    if (this->enable_think && out.tokens.size() >= 2) {
+        // Echo the opening tag so the output parser enters reasoning mode.
+        for (size_t i = out.tokens.size() - 2; i < out.tokens.size(); i++) {
+            out.reply_start += this->tokenizer->run_time_decoder(out.tokens[i]);
         }
     }
-}
-
-void MiniCPM_V::run_batch_rows(std::vector<chat_batch_turn_t>& turns, std::vector<rendered_prompt>& prompts,
-                               const std::vector<size_t>& members, int length_limit, const std::function<bool()>& is_cancelled) {
-    struct row_state {
-        std::vector<int> reply;
-        stop_reason_t reason = EOT_DETECTED;
-        std::chrono::steady_clock::time_point end;
-    };
-    const size_t length = prompts[members.front()].tokens.size();
-    // Some backends refuse to decode past a limit of their own, below MAX_L.
-    const uint32_t decode_cap = this->decode_cap();
-    std::vector<flm::backend::BatchRow> rows;
-    // The model's sampling for every row, each with a penalty window and a random sequence of its own.
-    std::vector<Sampler> samplers;
-    std::vector<row_state> state(members.size());
-    rows.reserve(members.size());
-    samplers.reserve(members.size());
-    size_t pictures = 0;
-    for (const size_t member : members) {
-        rendered_prompt& prompt = prompts[member];
-        pictures += prompt.layouts.size();
-        rows.push_back({std::move(prompt.tokens),
-                        prompt.oga_vision.images.empty() ? nullptr : static_cast<void*>(&prompt.oga_vision)});
-        samplers.push_back(*this->sampler);
-        samplers.back().reset_penalties();
-        samplers.back().set_seed(this->sampler->rng_());
-    }
-
-    // As decode() ends a turn, in its order. The rows are at one position, so the cap ends them together.
-    const flm::backend::BatchPick pick = [&](std::size_t row, const float* logits, std::size_t count) -> std::optional<int> {
-        if (count < static_cast<std::size_t>(samplers[row].in_features)) {
-            throw std::runtime_error("Backend returned fewer logits than the frontend vocabulary");
-        }
-        row_state& s = state[row];
-        chat_meta_info_t& meta = turns[members[row]].meta_info;
-        const int token = samplers[row].sample(logits, nullptr, nullptr);
-        s.reply.push_back(token);
-        meta.generated_tokens++;
-        if (this->is_eos(token)) {
-            s.reason = EOT_DETECTED; // not run by the engine, as decode() leaves it on OGA
-        } else if (length_limit > 0 && meta.generated_tokens >= length_limit) {
-            s.reason = MAX_LENGTH_REACHED;
-        } else if (length + (size_t)meta.generated_tokens - 1 >= decode_cap) {
-            s.reason = MAX_LENGTH_REACHED;
-        } else if (is_cancelled()) {
-            s.reason = CANCEL_DETECTED;
-        } else {
-            return token;
-        }
-        s.end = std::chrono::steady_clock::now();
-        return std::nullopt;
-    };
-
-    const auto start = std::chrono::steady_clock::now();
-    const flm::backend::BatchTimes times = this->backend_->run_batch(rows, pick);
-
-    int generated = 0;
-    for (size_t row = 0; row < members.size(); row++) {
-        chat_batch_turn_t& turn = turns[members[row]];
-        const row_state& s = state[row];
-        std::string& text = turn.text;
-        if (this->enable_think) {
-            // Echo the opening tag so the output parser enters reasoning mode.
-            for (size_t i = length - 2; i < length; i++) text += this->tokenizer->run_time_decoder(rows[row].tokens[i]);
-        }
-        for (const int token : s.reply) {
-            if (this->is_normal_token(token)) text += this->tokenizer->run_time_decoder(token); // filter out special tokens
-        }
-        const uint64_t until_end = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(s.end - start).count();
-        turn.meta_info.prefill_duration = times.prefill;
-        turn.meta_info.decoding_duration = until_end > times.prefill ? until_end - times.prefill : 0;
-        turn.meta_info.stop_reason = s.reason;
-        generated += turn.meta_info.generated_tokens;
-        this->print_raw_output(text);
-        prompts[members[row]] = rendered_prompt{}; // the pictures of a conversation that has run
-    }
-    header_print("FLM", "Batch of " << members.size() << " conversation(s) of " << length << " prompt tokens, " << pictures
-                            << " picture(s) in all: prefill " << std::fixed << std::setprecision(3) << times.prefill / 1e9
-                            << " s, decode " << times.decode / 1e9 << " s for " << generated << " tokens");
+    return true;
 }
 
 std::string MiniCPM_V::generate_with_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& input, int length_limit, std::ostream& os) {

@@ -20,6 +20,7 @@
 
 #pragma once
 #include "AutoModel/automodel.hpp"
+#include "AutoModel/chat_batch.hpp"
 #include "image/image_reader.hpp"
 #include "image_process_utils/imageproc.hpp"
 #include "models/minicpm_v_4_7/flm/aie2p/minicpm_v_4_7_npu.hpp"
@@ -48,7 +49,11 @@ struct minicpm_v_vision_geometry_t {
 };
 
 /************              MiniCPM_V            **************/
-class MiniCPM_V : public AutoModel {
+/// \note A BatchChatModel: the class states how one conversation of a batch is rendered
+///       (render_batch_prompt), and that is all it has of a batch. It runs one only on a backend
+///       registered with BackendFeature::kChatBatch, which is oga-hipep; on the NPU it is an
+///       AutoModel like any other, and insert() and generate() are the same code on both.
+class MiniCPM_V : public BatchChatModel {
 private:
 
     bool enable_think = false;
@@ -97,10 +102,9 @@ private:
     /// \brief Read the request's pictures, render the chat template and expand the placeholders
     /// \return false for a request that cannot run, with meta_info.error_message when it has one to give
     bool render_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& input, rendered_prompt& out);
-    /// \brief Run the conversations `members` names, whose prompts have one length, as the rows of one batch
-    /// \param prompts as render_prompt left them, the generation prompt included; the members' are used up
-    void run_batch_rows(std::vector<chat_batch_turn_t>& turns, std::vector<rendered_prompt>& prompts,
-                        const std::vector<size_t>& members, int length_limit, const std::function<bool()>& is_cancelled);
+    /// \brief A conversation of a batch: render_prompt's result, the generation prompt's think tokens
+    ///        included, which a batch prefills and insert() holds back
+    bool render_batch_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& input, batch_prompt& out) override;
 
     /// \brief Clear the conversation and throw after a failed inference
     [[noreturn]] void fail_inference();
@@ -113,11 +117,6 @@ public:
     void load_model(std::string model_path, json model_inf, int default_context_length = -1, bool enable_preemption = false, const std::string& backend = "") override;
     bool insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::function<bool()> is_cancelled = [] { return false; }) override;
     std::string generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled = [] { return false; }) override;
-    /// \note On oga-hipep only: the NPU engine runs one conversation.
-    size_t batch_rows() const override;
-    /// \note Conversations whose prompts have one length run as the rows of one batch, at most batch_rows() of them;
-    ///       the rest run in batches of their own, one after the other.
-    void generate_batch(std::vector<chat_batch_turn_t>& turns, int length_limit, std::function<bool()> is_cancelled = [] { return false; }) override;
     std::string generate_with_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& input, int length_limit, std::ostream& os = std::cout) override;
     std::string apply_chat_template(nlohmann::ordered_json& messages, nlohmann::ordered_json tools = nlohmann::ordered_json::object(), bool continue_final_message = false) override;
 

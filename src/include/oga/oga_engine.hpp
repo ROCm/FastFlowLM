@@ -111,11 +111,14 @@ public:
     ///        pixels: OGA shapes the empty image features of a text prompt by the image batch,
     ///        and with none it drops the batch dimension that a 3-D image_features input needs
     /// \param slots how many generators to keep (SlotsWithin at the current max_length)
+    /// \param batch whether RunBatch may run: stated by whoever builds the engine, for a package
+    ///        a batch was run with. An engine built without it runs one conversation per
+    ///        generator and nothing else, whatever the package looks like.
     OgaEngine(std::shared_ptr<const OgaApi> api, OgaApi::Owned<OgaModel> model,
               std::string display_name, std::uint32_t vocab_size,
               std::uint32_t context_limit, std::uint32_t max_length,
               std::optional<OgaVisionConfig> vision = std::nullopt, bool empty_image_batch = false,
-              OgaSlotLimits slots = {});
+              OgaSlotLimits slots = {}, bool batch = false);
     ~OgaEngine() override;
 
     std::uint32_t max_length() const { return max_length_; }
@@ -160,10 +163,12 @@ public:
     ///        tokens in `ids`, or null when it has none. A staged image prompt
     ///        ignores this and consumes the processor inputs instead.
     buffer<bf16> prefill(std::vector<int>& ids, void* payload = nullptr) override;
-    /// \brief the most rows RunBatch takes; 0 when this OGA or this package runs no batch
-    /// \note Only a kPackedPatches package: MiniCPM-V's inputs are the ones a batch was run
-    ///       with on hip-ep. Every row holds a generator's memory, so the slot budget bounds
-    ///       the rows too.
+    /// \brief the most rows RunBatch takes; 0 when the engine runs no batch
+    /// \note It runs none unless it was built for batches (the constructor's `batch`), this OGA
+    ///       has the three calls a batch needs, and the package's images, when it has a vision
+    ///       model, go in the kPackedPatches layout: the only image inputs that are shaped for
+    ///       several rows. Every row holds a generator's memory, so the slot budget bounds the
+    ///       rows too.
     std::size_t batch_limit() const noexcept;
     /// \brief Run prompts of one length as the rows of one generator, each to its end.
     /// \note The generator lasts for the call: it takes no slot and leaves the conversations
@@ -318,6 +323,8 @@ private:
     std::uint32_t max_length_;
     std::optional<OgaVisionConfig> vision_;
     bool empty_image_batch_ = false;
+    /// \brief whether the engine was built to run batches (batch_limit)
+    bool batch_ = false;
     bool rewinds_ = false;
     /// \brief whether a new generator runs a prompt's first token on its own
     /// \note Set once a first run gives all-zero logits, as Laguna 2.1's does on OGA 0.19 with

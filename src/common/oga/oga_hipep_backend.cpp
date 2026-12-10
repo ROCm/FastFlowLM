@@ -3,6 +3,7 @@
 /// \file oga_hipep_backend.cpp
 #include "oga/oga_hipep_backend.hpp"
 
+#include "AutoModel/batch_backend.hpp"
 #include "oga/oga_api.hpp"
 #include "oga/oga_engine.hpp"
 #include "oga_runtime_install.hpp"
@@ -332,9 +333,10 @@ std::optional<FileVersion> ReadHipEpMinimum(const std::filesystem::path& root,
     return version;
 }
 
-class OgaHipepBackend final : public flm::backend::ModelBackend {
+class OgaHipepBackend : public flm::backend::ModelBackend {
 public:
-    explicit OgaHipepBackend(const flm::backend::BackendContext& context) {
+    /// \param batch whether the engine is built to run batches (OgaHipepBatchBackend)
+    explicit OgaHipepBackend(const flm::backend::BackendContext& context, bool batch = false) {
         const std::filesystem::path root(context.model_path);
         const auto hipep_minimum = ReadHipEpMinimum(root, context.model_info);
         const auto graph_capture = context.model_info.find("oga_disable_graph_capture");
@@ -390,7 +392,7 @@ public:
         const OgaSlotLimits limits = SlotLimits(context, per_position);
         engine_ = std::make_unique<OgaEngine>(api_, std::move(model), name, genai.vocab_size,
                                               genai.context_length, length, genai.vision,
-                                              genai.empty_image_batch, limits);
+                                              genai.empty_image_batch, limits, batch);
         const std::size_t slots = engine_->slot_limit();
         std::ostringstream text;
         text << "OGA generators: up to " << slots << " conversation(s) kept";
@@ -422,16 +424,9 @@ public:
     bool matches_token_prefixes() const override { return true; }
     std::optional<std::vector<int>> forced_eos_ids() const override { return eos_ids_; }
     std::optional<int> forced_bos_id() const override { return bos_id_; }
-    std::size_t batch_rows() const override { return engine_->batch_limit(); }
-    flm::backend::BatchTimes run_batch(const std::vector<flm::backend::BatchRow>& rows,
-                                       const flm::backend::BatchPick& pick) override {
-        std::vector<OgaBatchRow> batch;
-        batch.reserve(rows.size());
-        for (const flm::backend::BatchRow& row : rows)
-            batch.push_back({row.tokens, static_cast<const OgaVisionInput*>(row.payload)});
-        const OgaBatchTimes times = engine_->RunBatch(batch, pick);
-        return {static_cast<std::uint64_t>(times.prefill.count()), static_cast<std::uint64_t>(times.decode.count())};
-    }
+
+protected:
+    OgaEngine& oga() const { return *engine_; }
 
 private:
     std::vector<int> eos_ids_;
@@ -440,11 +435,35 @@ private:
     std::unique_ptr<OgaEngine> engine_;
 };
 
+/// \brief the backend of a family registered with BackendFeature::kChatBatch
+/// \note A class of its own, so the backend of every other family is OgaHipepBackend as it
+///       was before batches: no batch interface, and an engine that refuses to run one.
+class OgaHipepBatchBackend final : public OgaHipepBackend, public flm::backend::BatchBackend {
+public:
+    explicit OgaHipepBatchBackend(const flm::backend::BackendContext& context)
+        : OgaHipepBackend(context, /*batch=*/true) {}
+
+    /// \note 0 when the installed hip-ep's OGA lacks a call a batch needs
+    std::size_t batch_rows() const override { return oga().batch_limit(); }
+    flm::backend::BatchTimes run_batch(const std::vector<flm::backend::BatchRow>& rows,
+                                       const flm::backend::BatchPick& pick) override {
+        std::vector<OgaBatchRow> batch;
+        batch.reserve(rows.size());
+        for (const flm::backend::BatchRow& row : rows)
+            batch.push_back({row.tokens, static_cast<const OgaVisionInput*>(row.payload)});
+        const OgaBatchTimes times = oga().RunBatch(batch, pick);
+        return {static_cast<std::uint64_t>(times.prefill.count()), static_cast<std::uint64_t>(times.decode.count())};
+    }
+};
+
 }  // namespace
 
 flm::backend::BackendFactory hipep_factory() {
     return [](const flm::backend::BackendContext& context)
                -> std::unique_ptr<flm::backend::ModelBackend> {
+        // what the family's registration states, which the registry hands on
+        if (context.traits.features.has(flm::backend::BackendFeature::kChatBatch))
+            return std::make_unique<OgaHipepBatchBackend>(context);
         return std::make_unique<OgaHipepBackend>(context);
     };
 }

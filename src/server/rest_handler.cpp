@@ -36,6 +36,7 @@
 #include <cstdio>
 #include <cstring>
 #include "AutoModel/context_length.hpp"
+#include "AutoModel/chat_batch.hpp"
 #include "AutoModel/modeling_gpt_oss.hpp"
 #include "AutoModel/modeling_hy_memory.hpp"
 #include "AutoModel/modeling_inkling2.hpp"
@@ -3188,12 +3189,30 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
     }
 }
 
+std::optional<std::string> RestHandler::backend_lacking(const std::string& model_tag, const std::string& request_backend,
+                                                        flm::backend::BackendFeature feature) {
+    if (model_tag == "model-faker") return std::nullopt; // the model that is loaded: nothing to resolve
+    try {
+        // as ensure_model_loaded resolves it
+        const auto plan = resolve_model_load(supported_models.rectify_model_tag(model_tag), supported_models,
+                                             request_backend.empty() ? backend : request_backend);
+        const auto traits = flm::backend::BackendRegistry::instance().traits(plan.family, plan.selection.backend,
+                                                                             plan.selection.provider);
+        if (!traits.features.has(feature)) return plan.selection.backend;
+    } catch (const std::exception&) {
+        // a tag or a backend that does not resolve is ensure_model_loaded's to report
+    }
+    return std::nullopt;
+}
+
 ///@brief Run the conversations of a request's `batch_messages` together
 ///@note An FLM extension of Chat Completions. `batch_messages` is an array of `messages` arrays, each a
 ///      conversation of its own: none sees another, nor the conversation the server holds, which a batch
 ///      leaves as it is. The request's other fields apply to every conversation. The reply is one
 ///      chat.completion whose choice i answers conversation i and carries that conversation's `usage`.
-///      Which conversations run as one batch is the model's to decide (AutoModel::generate_batch).
+///      Which conversations run as one batch is the model's to decide (BatchChatModel::generate_batch).
+///@note A backend feature (BackendFeature::kChatBatch): a model whose backend was registered without it
+///      is refused with HTTP 400 before it is loaded, so such a request loads and unloads nothing.
 ///      Not streamed, and without tools, response_format, logprobs, continue_final_message, ignore_eos
 ///      or min_tokens: the request is refused when it asks for one.
 ///@param request the request, in the Chat Completions shape but for `batch_messages`
@@ -3248,6 +3267,14 @@ void RestHandler::run_chat_batch(const json& request, std::function<void(const j
             fail(model_load_failed_error(model, {}));
             return;
         }
+        auto unsupported = [&](const std::string& backend_id) {
+            bad_request("'batch_messages' is not supported by " + model + " on backend '" + backend_id + "'", "batch_messages");
+        };
+        // Before the model is loaded: a backend without batches is not touched by a request for one.
+        if (const auto lacking = backend_lacking(model, request_backend, flm::backend::BackendFeature::kChatBatch)) {
+            unsupported(*lacking);
+            return;
+        }
         std::vector<json> conversations(batch.begin(), batch.end());
         for (size_t i = 0; i < conversations.size(); i++) {
             if (auto error = validate_chat_media(conversations[i])) {
@@ -3268,15 +3295,16 @@ void RestHandler::run_chat_batch(const json& request, std::function<void(const j
         }
         auto& auto_chat_engine = chat->engine;
         auto load_end_time = time_utils::now();
-        // Before the request's settings reach the model: a model that runs no batch is left as it was.
-        if (auto_chat_engine->batch_rows() == 0) {
-            bad_request("'batch_messages' is not supported by " + model + " on backend '" + auto_chat_engine->backend_id() + "'",
-                        "batch_messages");
+        // Before the request's settings reach the model: a model that runs no batch is left as it was. The backend
+        // states the feature, but what is installed may still lack it (an OGA without the calls a batch needs).
+        auto* const batch_engine = dynamic_cast<BatchChatModel*>(auto_chat_engine.get());
+        if (!batch_engine || batch_engine->batch_rows() == 0) {
+            unsupported(auto_chat_engine->backend_id());
             return;
         }
         std::optional<std::string> resolved_effort;
         std::string effort_error;
-        if (!resolve_chat_reasoning_effort(request, false, false, false, resolved_effort, effort_error, effort_param)) {
+        if (!resolve_chat_reasoning_effort(request, false, false, false, resolved_effort, effort_error)) {
             bad_request(effort_error, effort_param);
             return;
         }
@@ -3330,7 +3358,7 @@ void RestHandler::run_chat_batch(const json& request, std::function<void(const j
         header_print("FLM", "Start a batch of " << turns.size() << " conversation(s)...");
         const auto batch_start_time = time_utils::now();
         try {
-            auto_chat_engine->generate_batch(turns, length_limit, [&] { return cancellation_token->cancelled(); });
+            batch_engine->generate_batch(turns, length_limit, [&] { return cancellation_token->cancelled(); });
         } catch (const ModelRequestError& error) {
             fail(model_error(error));
             if (error.session_cleared()) {

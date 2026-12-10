@@ -26,13 +26,11 @@
 #include "nlohmann/json.hpp"
 
 #include <cstddef>
-#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -64,29 +62,12 @@ struct BackendContext {
     ///       that keeps conversations itself (oga-hipep) reads them here.
     int prefix_slots = -1;
     int prefix_cache_mb = -1;
-};
-
-/// \brief one conversation of a batch (ModelBackend::run_batch)
-struct BatchRow {
-    /// \brief its whole prompt
-    std::vector<int> tokens;
-    /// \brief what the engine's prefill() takes with these tokens, or null
-    void* payload = nullptr;
-};
-
-/// \brief chooses the token a row of a batch goes on with
-/// \param row its index in the batch
-/// \param logits the logits after the row's last token, valid during the call
-/// \param count how many there are: the engine's vocabulary
-/// \return the token, or nothing to end the row, which is then asked no more
-using BatchPick = std::function<std::optional<int>(std::size_t row, const float* logits, std::size_t count)>;
-
-/// \brief what a batch took, in nanoseconds
-struct BatchTimes {
-    /// \brief the prompts of every row
-    std::uint64_t prefill = 0;
-    /// \brief everything after the prompts
-    std::uint64_t decode = 0;
+    /// \brief the traits this backend was registered with for the family
+    /// \note Filled in by BackendRegistry::create, whatever the caller left here,
+    ///       so a factory reads what its registration states (a feature, say)
+    ///       from the registration itself and the two cannot disagree. A factory
+    ///       called directly, as tests do, sees what the caller put here.
+    BackendTraits traits;
 };
 
 /// \brief one engine plus every rule for driving it
@@ -178,17 +159,6 @@ public:
     ///       packages (Gemma 4) omit. Whether the package has a BOS at all is
     ///       still the file's statement.
     virtual std::optional<int> forced_bos_id() const { return std::nullopt; }
-
-    /// \brief the most conversations run_batch() takes as the rows of one batch; 0 when
-    ///        the engine runs none
-    virtual std::size_t batch_rows() const { return 0; }
-
-    /// \brief Run prompts of one length together, each row to the end `pick` gives it
-    /// \note The batch is its own: it leaves the conversation the engine holds as it is.
-    /// \throws std::logic_error from a backend whose batch_rows() is 0
-    virtual BatchTimes run_batch(const std::vector<BatchRow>& /*rows*/, const BatchPick& /*pick*/) {
-        throw std::logic_error("backend '" + id() + "' runs no batch");
-    }
 };
 
 using BackendFactory =

@@ -157,17 +157,6 @@ inline std::optional<int> normalize_requested_max_new_tokens(
 	return requested.has_value() && *requested > 0 ? requested : std::nullopt;
 }
 
-/// \brief One conversation of a batch (AutoModel::generate_batch)
-struct chat_batch_turn_t {
-	/// \brief the conversation, as insert() takes it
-	lm_uniform_input_t input;
-	/// \brief the request and, once the batch ran, its usage and stop reason, as insert() and generate() leave them
-	/// \note prefill_duration is the batch's: the prompts run together. decoding_duration ends with the turn's last token.
-	chat_meta_info_t meta_info;
-	/// \brief the reply, as generate() returns it
-	std::string text;
-};
-
 using json = nlohmann::ordered_json;
 
 class AutoModel {
@@ -778,22 +767,6 @@ public:
 	/// \param is_system_prompt the is system prompt
 	/// \return true if the tokens are inserted successfully, false otherwise
 	virtual bool insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::function<bool()> is_cancelled = [] { return false; }) = 0;
-
-	/// \brief The most conversations generate_batch() runs together; below 2 the model runs no batch
-	virtual size_t batch_rows() const {
-		return 0;
-	}
-	/// \brief Run independent conversations together, each as insert() and generate() run one
-	/// \param turns the conversations; each gets its reply and its meta_info
-	/// \param length_limit the most tokens one reply may have, 0 for no limit of its own
-	/// \note A batch is not a turn of the conversation the model holds: it reads none of it and
-	///       leaves it as it is. The sampling of the model applies to every row, each with a
-	///       penalty history of its own. No constraint, no logprobs.
-	/// \throws ModelRequestError 400 when a conversation cannot run; then none has
-	virtual void generate_batch(std::vector<chat_batch_turn_t>& turns, int length_limit, std::function<bool()> is_cancelled = [] { return false; }) {
-		(void)turns; (void)length_limit; (void)is_cancelled;
-		throw ModelRequestError(400, false, "This model does not run a batch of conversations");
-	}
 
 	/// \brief Generate the tokens with prompt
 	virtual std::string generate_with_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& input, int length_limit, std::ostream& os = std::cout) = 0;

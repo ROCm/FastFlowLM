@@ -5,6 +5,7 @@
 /// \note The OGA C API is a fake defined here: it records every call and
 ///       answers GetLogits with values that describe the generator's own
 ///       token sequence, so a test can tell which state the logits came from.
+#include "AutoModel/batch_backend.hpp"
 #include "oga/oga_api.hpp"
 #include "oga/oga_engine.hpp"
 #include "oga/oga_hipep_backend.hpp"
@@ -603,10 +604,12 @@ std::shared_ptr<const flm::oga::OgaApi> FakeApiIn(std::filesystem::path bin) {
 std::unique_ptr<flm::oga::OgaEngine> ConstructOn(std::shared_ptr<const flm::oga::OgaApi> api,
                                                  std::uint32_t max_length = 32,
                                                  std::uint32_t context_limit = 64,
-                                                 std::optional<flm::oga::OgaVisionConfig> vision = std::nullopt) {
+                                                 std::optional<flm::oga::OgaVisionConfig> vision = std::nullopt,
+                                                 bool batch = false) {
     flm::oga::OgaApi::Owned<OgaModel> model(new OgaModel, {&FakeDestroyModel});
     return std::make_unique<flm::oga::OgaEngine>(std::move(api), std::move(model), "Test", kVocab,
-                                                 context_limit, max_length, std::move(vision));
+                                                 context_limit, max_length, std::move(vision), false,
+                                                 flm::oga::OgaSlotLimits{}, batch);
 }
 
 /// \brief a fresh fake and an engine over an OGA of `version`
@@ -1602,9 +1605,10 @@ flm::oga::OgaVisionConfig PackedConfig() {
     return config;
 }
 
+/// \note Built for batches, as the backend of a family registered with BackendFeature::kChatBatch builds it.
 std::unique_ptr<flm::oga::OgaEngine> MakePackedEngine(flm::oga::FileVersion version = {0, 19, 0, 0}) {
     g_fake = FakeOga{};
-    return ConstructOn(FakeApi(FakeSymbols(), {"test", {}, version}), 64, 128, PackedConfig());
+    return ConstructOn(FakeApi(FakeSymbols(), {"test", {}, version}), 64, 128, PackedConfig(), /*batch=*/true);
 }
 
 /// \brief a view of `h` x `w` patches whose values count up from `first`: patch, then channel, row and column
@@ -1847,7 +1851,8 @@ void TestABatchOfTextRowsRunsWithoutViews() {
     g_fake = FakeOga{};
     flm::oga::OgaApi::Owned<OgaModel> model(new OgaModel, {&FakeDestroyModel});
     flm::oga::OgaEngine with_empty(FakeApi(FakeSymbols(), {"test", {}, {0, 19, 0, 0}}), std::move(model), "Test",
-                                   kVocab, 128, 64, PackedConfig(), /*empty_image_batch=*/true);
+                                   kVocab, 128, 64, PackedConfig(), /*empty_image_batch=*/true,
+                                   flm::oga::OgaSlotLimits{}, /*batch=*/true);
     replies.assign(3, {});
     with_empty.RunBatch(rows, count_up);
     TEST_REQUIRE(g_fake.appends.empty());
@@ -1909,22 +1914,32 @@ void TestABatchStopsAtTheMaximumLength() {
     TEST_REQUIRE(g_fake.generators_live == 0);
 }
 
-void TestOnlyAPackedPackageOnAnOgaWithTheBatchCallsRunsABatch() {
+void TestOnlyAnEngineBuiltForBatchesOnAnOgaWithTheBatchCallsRunsABatch() {
     const flm::oga::OgaBatchPick end = [](std::size_t, const float*, std::size_t) { return std::optional<int>(); };
+    const auto batch_oga = [] { return FakeApi(FakeSymbols(), {"test", {}, {0, 19, 0, 0}}); };
+    const auto refuses = [&](flm::oga::OgaEngine& engine) {
+        TEST_REQUIRE(engine.batch_limit() == 0);
+        RequireContains(RequireThrows<std::runtime_error>([&] { engine.RunBatch({{{1, 2}, nullptr}}, end); }),
+                        "does not run a batch");
+        TEST_REQUIRE(g_fake.generators_created == 0);
+    };
     // an OGA without one of the three calls a batch needs
     for (const char* missing : {"OgaGeneratorParamsSetSearchBool", "OgaGenerator_GenerateNextToken", "OgaGenerator_SetLogits"}) {
         g_fake = FakeOga{};
         auto symbols = FakeSymbols();
         symbols.erase(missing);
-        auto engine = ConstructOn(FakeApi(symbols, {"test", {}, {0, 19, 0, 0}}), 64, 128, PackedConfig());
-        TEST_REQUIRE(engine->batch_limit() == 0);
-        RequireContains(RequireThrows<std::runtime_error>([&] { engine->RunBatch({{{1, 2}, nullptr}}, end); }),
-                        "does not run a batch");
-        TEST_REQUIRE(g_fake.generators_created == 0);
+        refuses(*ConstructOn(FakeApi(symbols, {"test", {}, {0, 19, 0, 0}}), 64, 128, PackedConfig(), /*batch=*/true));
     }
-    // a package of text, and one whose images go as patch rows
-    TEST_REQUIRE(MakeEngine()->batch_limit() == 0);
-    TEST_REQUIRE(MakeVisionEngine({0, 19, 0, 0})->batch_limit() == 0);
+    // An engine that was not built for batches runs none, whatever its package and its OGA: the
+    // engine of every family that is not registered for them.
+    g_fake = FakeOga{};
+    refuses(*ConstructOn(batch_oga(), 64, 128));
+    refuses(*ConstructOn(batch_oga(), 64, 128, VisionConfig()));
+    refuses(*ConstructOn(batch_oga(), 64, 128, PackedConfig()));
+    // Built for them: a package of text runs rows, and one whose images go as patch rows does not,
+    // as only the packed inputs are shaped for several rows.
+    TEST_REQUIRE(ConstructOn(batch_oga(), 64, 128, std::nullopt, /*batch=*/true)->batch_limit() == 8);
+    refuses(*ConstructOn(batch_oga(), 64, 128, VisionConfig(), /*batch=*/true));
 
     // the rows share the slots' budget: 64 positions of 1 byte each are a row
     g_fake = FakeOga{};
@@ -1934,7 +1949,7 @@ void TestOnlyAPackedPackageOnAnOgaWithTheBatchCallsRunsABatch() {
         limits.budget_bytes = budget;
         limits.bytes_per_position = 1;
         return flm::oga::OgaEngine(FakeApi(FakeSymbols(), {"test", {}, {0, 19, 0, 0}}), std::move(model), "Test",
-                                   kVocab, 128, 64, PackedConfig(), false, limits).batch_limit();
+                                   kVocab, 128, 64, PackedConfig(), false, limits, /*batch=*/true).batch_limit();
     };
     TEST_REQUIRE(limit_with(0) == 1);
     TEST_REQUIRE(limit_with(3 * 64 + 63) == 3);
@@ -3313,6 +3328,47 @@ void TestAMiniCpmPackageMustStateItsImageGeometry() {
     RequireContains(refused(no_token), "has a vision model but does not state image_token_id");
 }
 
+void TestOnlyABackendRegisteredForBatchesHasTheBatchInterface() {
+    using flm::backend::BackendFeature;
+    // a backend states no feature unless its registration names one
+    TEST_REQUIRE(!flm::backend::BackendTraits{}.features.has(BackendFeature::kChatBatch));
+    TEST_REQUIRE(!flm::oga::hipep_traits().features.has(BackendFeature::kChatBatch));
+    TEST_REQUIRE(flm::oga::hipep_traits(BackendFeature::kChatBatch).features.has(BackendFeature::kChatBatch));
+
+    g_fake = FakeOga{};
+    auto api = flm::oga::OgaApi::GetOrCreateWith(
+        [] { return FakeApi(FakeSymbols(), {"test", {}, {0, 19, 0, 0}}); });
+    MiniCpmPackageDir package;
+    // Registered without the feature, the same package on the same OGA gets a backend with no
+    // batch interface: a frontend finds nothing to run a batch with.
+    auto plain = flm::oga::hipep_factory()(package.Context(64));
+    TEST_REQUIRE(dynamic_cast<flm::backend::BatchBackend*>(plain.get()) == nullptr);
+    plain.reset();
+
+    // the traits of the registration, as BackendRegistry::create gives them to the factory
+    auto registered = package.Context(64);
+    registered.traits = flm::oga::hipep_traits(BackendFeature::kChatBatch);
+    auto backend = flm::oga::hipep_factory()(registered);
+    auto* batch = dynamic_cast<flm::backend::BatchBackend*>(backend.get());
+    TEST_REQUIRE(batch != nullptr);
+    TEST_REQUIRE(batch->batch_rows() >= 1);
+    // one row of text, which goes on with 9 and ends when it is asked again
+    int asked = 0;
+    batch->run_batch({{{1, 2}, nullptr}}, [&](std::size_t row, const float*, std::size_t count) -> std::optional<int> {
+        TEST_REQUIRE(row == 0);
+        TEST_REQUIRE(count == kVocab);
+        return asked++ ? std::optional<int>() : std::optional<int>(9);
+    });
+    TEST_REQUIRE(asked == 2);
+    TEST_REQUIRE(g_fake.last_batch_size == 1.0);
+    TEST_REQUIRE(g_fake.generated == (std::vector<Tokens>{{9}}));
+    // the batch's generator is gone, and the backend is the one conversation's as before
+    TEST_REQUIRE(g_fake.generators_live == 0);
+    std::vector<int> text{1, 2};
+    backend->engine().prefill(text);
+    TEST_REQUIRE(g_fake.generators_live == 1);
+}
+
 void TestAnotherPhi3vPackageRunsText() {
     g_fake = FakeOga{};
     auto api = flm::oga::OgaApi::GetOrCreateWith([] { return FakeApi(); });
@@ -3808,7 +3864,7 @@ int main(int argc, char** argv) {
     RUN(TestABatchOfTextRowsRunsWithoutViews);
     RUN(TestBatchRowsMustBePromptsOfOneLength);
     RUN(TestABatchStopsAtTheMaximumLength);
-    RUN(TestOnlyAPackedPackageOnAnOgaWithTheBatchCallsRunsABatch);
+    RUN(TestOnlyAnEngineBuiltForBatchesOnAnOgaWithTheBatchCallsRunsABatch);
     RUN(TestFloatToHalfRoundsToNearestEven);
     RUN(TestAFreshApiAfterFullReleaseWorksAgain);
     RUN(TestTheEpLibraryIsRegisteredUnderTheNameOgaLooksUp);
@@ -3875,6 +3931,7 @@ int main(int argc, char** argv) {
     RUN(TestTheBackendRunsAMiniCpmPackagesViews);
     RUN(TestAMiniCpmPackageMustStateItsImageGeometry);
     RUN(TestAnotherPhi3vPackageRunsText);
+    RUN(TestOnlyABackendRegisteredForBatchesHasTheBatchInterface);
     RUN(TestAGemma3PackageGivesItsTextAnEmptyImageBatch);
     RUN(TestABackendOnOga019KeepsItsStateOnRestore);
     RUN(TestTheBackendSaysHowToGetHipep);

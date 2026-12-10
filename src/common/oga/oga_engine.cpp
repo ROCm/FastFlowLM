@@ -194,7 +194,7 @@ OgaEngine::OgaEngine(std::shared_ptr<const OgaApi> api, OgaApi::Owned<OgaModel> 
                      std::string display_name, std::uint32_t vocab_size,
                      std::uint32_t context_limit, std::uint32_t max_length,
                      std::optional<OgaVisionConfig> vision, bool empty_image_batch,
-                     OgaSlotLimits slots)
+                     OgaSlotLimits slots, bool batch)
     : api_(std::move(api)),
       display_name_(std::move(display_name)),
       vocab_size_(vocab_size),
@@ -202,6 +202,7 @@ OgaEngine::OgaEngine(std::shared_ptr<const OgaApi> api, OgaApi::Owned<OgaModel> 
       max_length_(max_length),
       vision_(std::move(vision)),
       empty_image_batch_(empty_image_batch),
+      batch_(batch),
       limits_(slots),
       model_(std::move(model)) {
     if (!api_ || !model_) throw std::invalid_argument("OGA engine needs an API and a model");
@@ -253,10 +254,12 @@ buffer<bf16> OgaEngine::prefill(std::vector<int>& ids, void* payload) {
 }
 
 std::size_t OgaEngine::batch_limit() const noexcept {
+    if (!batch_) return 0;
     const OgaFunctions& f = api_->functions();
     if (!f.generator_params_set_search_bool || !f.generator_generate_next_token || !f.generator_set_logits)
         return 0;
-    if (!vision_ || vision_->layout != OgaVisionLayout::kPackedPatches) return 0;
+    // SetInputs shapes the kPackedPatches inputs for several rows, and no other image inputs
+    if (vision_ && vision_->layout != OgaVisionLayout::kPackedPatches) return 0;
     if (!limits_.bytes_per_position) return kMostBatchRows;
     const std::uint64_t row_bytes = limits_.bytes_per_position * max_length_;
     return static_cast<std::size_t>(
