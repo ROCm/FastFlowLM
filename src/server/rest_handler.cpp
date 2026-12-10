@@ -47,6 +47,7 @@
 #include "AutoModel/modeling_qwen3_asr.hpp"
 #include "AutoModel/modeling_qwen3_5vl.hpp"
 #include "whisper/transcript_format.hpp"
+#include "whisper/language_table.hpp"
 #include <sstream>
 #include <iostream>
 #include <thread>
@@ -3264,7 +3265,12 @@ void RestHandler::handle_cohere_transcription(const json& request, const std::st
                 if (!s.words.empty()) seg["words"] = words_json(s.words);
                 segments_json.push_back(seg);
             }
-            response = {{"task", "transcribe"}, {"language", r.language}, {"duration", r.duration}, {"text", r.text},
+            // the language as OpenAI (and the Whisper path) report it: its lower-case English name; "" when detected
+            std::string language_name = r.language.empty() ? "" : langmap::to_language_name("<|" + r.language + "|>");
+            if (language_name == "Unknown") language_name = r.language;
+            std::transform(language_name.begin(), language_name.end(), language_name.begin(),
+                           [](unsigned char c) { return (char)std::tolower(c); });
+            response = {{"task", "transcribe"}, {"language", language_name}, {"duration", r.duration}, {"text", r.text},
                         {"segments", segments_json}, {"model", answer_model}};
             if (!r.words.empty()) response["words"] = words_json(r.words);
         }
