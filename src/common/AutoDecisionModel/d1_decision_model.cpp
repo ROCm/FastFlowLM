@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 #include <sstream>
 
 #include "AutoDecisionModel/auto_decision_model.hpp"   // DecisionReply
@@ -471,6 +472,25 @@ DecisionReply D1DecisionModel::system_one(const std::string& raw_body) {
         return reply;
     }
     try {
+        // the server is strict where the package is lenient: a field it would skip (a d3-style "images", say) must
+        // not be answered without
+        if (body.is_object()) {
+            static const std::set<std::string> known = {"state",         "questions",     "media",   "model",
+                                                        "score_readout", "abstain_below", "set_size"};
+            for (const auto& [key, value] : body.members) {
+                if (known.count(key)) continue;
+                std::string detail = "unknown field " + key + " (fields: state, questions, media, model, score_readout, "
+                                     "abstain_below, set_size)";
+                if (key == "images" || key == "image" || key == "audio" || key == "audios" || key == "video") {
+                    detail += "; pictures and audio go in media: [{\"type\": \"image\", \"data\": ...}]";
+                }
+                throw d1::RequestError(detail);
+            }
+            const PyValue* questions = body.get("questions");
+            if (questions && questions->is_object() && questions->members.empty()) {
+                throw d1::RequestError("questions needs at least one question");
+            }
+        }
         const d1::Request request = contract_->parse(body);
         // each media item: its processor inputs, and its markup with the placeholder expanded
         std::map<std::pair<int, size_t>, Picture> pictures;
