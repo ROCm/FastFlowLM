@@ -284,11 +284,24 @@ ModelDownloader::ModelStatus ModelDownloader::check_model_compatibility(const st
             throw std::runtime_error(
                 "Failed to open model config: " + config_path.string());
         }
-        const auto config = nlohmann::json::parse(config_file);
+        // An interrupted download can leave an empty or truncated config.json.
+        // That is one broken model, not a reason to fail every caller (flm list
+        // walks all of them): report it as outdated so a plain pull replaces it.
+        const auto config = nlohmann::json::parse(config_file, nullptr, /*allow_exceptions=*/false);
+        if (!config.is_object()) {
+            // Silent in sub-process mode: Lemonade on Windows reads `flm list
+            // --json` with stderr merged into stdout.
+            if (!sub_process_mode) {
+                std::cerr << "[WARNING]  Model config " << config_path.string()
+                          << " is empty or corrupt; run `flm pull " << new_model_tag
+                          << "` to repair it." << std::endl;
+            }
+            return ModelStatus::Outdated;
+        }
         const auto version = config.find("flm_version");
         flm_version = version == config.end() || version->is_null()
             ? std::string("0.0.0")
-            : version->get<std::string>();
+            : version->is_string() ? version->get<std::string>() : std::string();
     }
     // An incomplete local config can be observed during a pull. Do not compare
     // uninitialized components or overflow when checking such an installation.
