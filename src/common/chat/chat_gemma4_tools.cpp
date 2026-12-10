@@ -91,6 +91,14 @@ nlohmann::ordered_json gemma4_template_messages(nlohmann::ordered_json messages)
 
 nlohmann::ordered_json gemma4_tool_responses(nlohmann::ordered_json messages) {
     using json = nlohmann::ordered_json;
+    // The Gemma4 vision templates read images from role:tool turns. Folding an
+    // image-bearing result into tool_responses would lose its image tokens.
+    for (const auto& message : messages) {
+        if (message.value("role", "") == "tool" && message.contains("images") &&
+            message.at("images").is_array() && !message.at("images").empty()) {
+            return messages;
+        }
+    }
     json converted_messages = json::array();
 
     size_t i = 0;

@@ -694,6 +694,12 @@ public:
 	virtual bool supports_continue_final_message() const {
 		return false;
 	}
+	/// Whether this loaded frontend renders tool-message images and passes their pixels to the backend.
+	/// Off by default: accepting an image at the HTTP boundary must never silently drop it in a model.
+	virtual bool supports_tool_images() const { return false; }
+	/// Single-turn KV engines may still accept a complete conversation in each
+	/// request when insert() rebuilds the prompt from that history.
+	virtual bool supports_replayed_history() const { return false; }
 
 	/// \brief Prepare the benchmark
 	/// \param text the text to benchmark

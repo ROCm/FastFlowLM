@@ -278,6 +278,7 @@ void Gemma4e::load_model(std::string model_path, json model_info, int default_co
 
     this->enable_tool = (model_info["size"] > 800000000)? true : false;
     this->accepts_images = model_info.value("vlm", false);
+    this->tool_images_verified = model_info.value("tool_images", false);
     this->accepts_audio = model_info.value("asr", false);
 
     sampler_config config;
@@ -658,6 +659,12 @@ bool Gemma4e::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std
         // gemma4_message was already built above, in the same pass that
         // decoded images/audio.
         templated_text = this->apply_chat_template(gemma4_message, input.tools, meta_info.continue_final_message);
+        // The NPU package template leaves a completed tool response inside the
+        // previous model turn. Resume a model turn before decoding its answer.
+        if (this->backend_id() != flm::backend::kOgaHipepBackendId && tool_images_verified &&
+            !gemma4_message.empty() && gemma4_message.back().value("role", "") == "tool") {
+            templated_text += "<|turn>model\n";
+        }
     }
     else if (!input.prompt.empty()) { // a pure text, usually from the cli
         nlohmann::ordered_json messages;

@@ -2226,6 +2226,9 @@ void test_gemma4_tool_responses() {
     CHECK(merged.size() == 2);
     CHECK(merged[1]["tool_calls"][0]["function"]["arguments"] == "{\"a\":1}");
     CHECK(merged[1]["tool_responses"][0]["name"] == "f");
+    json image_turn = turn("{}", "Image returned");
+    image_turn[2]["images"] = json::array({"image-base64"});
+    CHECK(gemma4_tool_responses(image_turn) == image_turn);
     // arguments that are a JSON string, even one holding an object, are not an object
     bool threw = false;
     try {

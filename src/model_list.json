@@ -306,6 +306,7 @@
                     "vision_weight.q4nx"
                 ],
                 "vlm": true,
+                "tool_images": true,
                 "default_context_length": 32768,
                 "max_prefill_len": 4096,
                 "details": {
@@ -324,6 +325,7 @@
         },
         "qwen3vl-flash": {
             "4b": {
+                "tools": true,
                 "supported_platforms": ["aie2p"],
                 "name": "Qwen3-VL-4B-Instruct-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/Qwen3-VL-4B-Instruct-NPU2",
@@ -339,6 +341,7 @@
                     "vision_weight.q4nx"
                 ],
                 "vlm": true,
+                "tool_images": true,
                 "default_context_length": 1024,
                 "max_prefill_len": 1024,
                 "details": {
@@ -375,6 +378,7 @@
                     "chat_template.jinja"
                 ],
                 "vlm": true,
+                "tool_images": true,
                 "asr": true,
                 "default_context_length": 32768,
                 "max_prefill_len": 4096,
@@ -863,6 +867,7 @@
                     "chat_template.jinja"
                 ],
                 "vlm": true,
+                "tool_images": true,
                 "default_context_length": 32768,
                 "max_prefill_len": 4096,
                 "details": {
@@ -3154,6 +3159,7 @@
                 },
                 "flm_min_version": "1.0.14",
                 "vlm": true,
+                "tool_images": true,
                 "files": [
                     "chat_template.jinja",
                     "config.json",
