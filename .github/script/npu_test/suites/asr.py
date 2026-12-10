@@ -7,7 +7,7 @@ set, plus a pooled rate over every set. Around that it checks feature groups:
 
     verbose_json     segments ordered, inside the clip, non-empty, joining into
                      the text; duration equal to the clip length
-    timestamp_rules  segments never overlap; the first starts within 1 s
+    timestamp_rules  segments never overlap; Whisper's first starts within 1 s
     window_tail      no phrase repeated across 30 s window boundaries
     language         forcing the language is honoured; unknown codes rejected
     prompt           a prompt naming proper nouns does not hurt and helps them
@@ -233,6 +233,9 @@ class WhisperRun:
         """Tallies the verbose_json and timestamp_rules problems of one response."""
         segments = body.get("segments") or []
         text = body.get("text") or ""
+        # Whisper's first timestamp opens its window (0 s); other models time
+        # the first word, which may follow seconds of silence
+        whisper = self.ctx.plan.model(self.model).family == "whisper-v3"
         problems = {
             ("verbose_json", "duration is the clip length"):
                 not isinstance(body.get("duration"), (int, float))
@@ -251,7 +254,7 @@ class WhisperRun:
             ("timestamp_rules", "segments never overlap"):
                 any(b["start"] < a["end"] - 0.005 for a, b in zip(segments, segments[1:])),
             ("timestamp_rules", "first segment starts within 1 s"):
-                bool(segments) and segments[0]["start"] > 1.0,
+                whisper and bool(segments) and segments[0]["start"] > 1.0,
         }
         for key, bad in problems.items():
             self.segment_failures[key] += bool(bad)
