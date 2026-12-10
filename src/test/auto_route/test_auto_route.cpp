@@ -654,9 +654,9 @@ void test_wp57_per_candidate_context_fit() {
     dev.warm_gpu_tag = "qwen3.5-oga-hipep:9b";
     dev.default_tag = "qwen3.5:4b";
 
-    // 1. Estimated output-budget check: input fits 2048 alone, fails once max_tokens=64 is requested.
+    // 1. Requested output-budget parsing (matches output_budget precedence) & Estimated fallback preservation.
     {
-        const auto c4 = make_candidate("qwen3.5:4b", "npu", "4B", true, false, true, true, 2048, true, true, true);
+        auto c4 = make_candidate("qwen3.5:4b", "npu", "4B", true, false, true, true, 2048, true, true, true);
         ojson req = {
             {"messages", ojson::array({ojson{{"role", "user"}, {"content", std::string(8040, 'a')}}})},
             {"max_tokens", 64},
@@ -664,13 +664,23 @@ void test_wp57_per_candidate_context_fit() {
         const auto sig = extract_request_signals(req, false);
         CHECK(sig.requested_output_tokens == 64);
         CHECK(sig.estimated_prompt_tokens <= 2048);
+        // Estimated fallback preserves baseline prompt-only check (e.g. cold model with client default max_tokens=4096).
+        CHECK(select_route(sig, std::nullopt, {c4}, dev, settings).ok);
+        // Exact check enforces input + requested output budget (offered 34 < requested 64 -> excluded).
+        c4.context_fit = CandidateContextFit{ContextCheckSource::Exact, 2014, offered_output_tokens({2014, 4, 4, 2048, 2048, false}), ""};
         CHECK(!select_route(sig, std::nullopt, {c4}, dev, settings).ok);
-        // Same request with max_completion_tokens when max_tokens absent.
+        // Same request with max_completion_tokens when max_tokens absent, and max_tokens=0 does not fall through.
         ojson req_comp = {
-            {"messages", ojson::array({ojson{{"role", "user"}, {"content", std::string(8040, 'a')}}})},
+            {"messages", ojson::array({ojson{{"role", "user"}, {"content", "hi"}}})},
             {"max_completion_tokens", 64},
         };
         CHECK(extract_request_signals(req_comp, false).requested_output_tokens == 64);
+        ojson req_zero = {
+            {"messages", ojson::array({ojson{{"role", "user"}, {"content", "hi"}}})},
+            {"max_tokens", 0},
+            {"max_completion_tokens", 64},
+        };
+        CHECK(!extract_request_signals(req_zero, false).requested_output_tokens.has_value());
     }
 
     // 2. Backend boundary arithmetic: one token below, at, and above NPU & OGA limits.

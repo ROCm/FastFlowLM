@@ -212,7 +212,6 @@ private:
                                 flm::route::DeviceState& device_state,
                                 std::vector<std::shared_ptr<DiagnosticFrontend>>* diagnostics_out = nullptr);
     flm::route::CandidateContextFit evaluate_candidate_context_fit(
-        const flm::route::Candidate& candidate,
         const std::shared_ptr<DiagnosticFrontend>& diag,
         const json& request,
         const json& effective_tools,

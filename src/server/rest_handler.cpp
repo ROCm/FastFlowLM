@@ -1906,6 +1906,11 @@ std::optional<chat_error> preflight_openai_chat(json& request, ChatPreflight& ou
     return std::nullopt;
 }
 
+bool family_reads_template_think(std::string_view family) {
+    return family == "qwen3" || family == "qwen3.5" || family == "qwen3.5-dflash2" ||
+           family == "minicpm5" || family == "qwen4" || family == "qwen4-dflash2";
+}
+
 bool catalog_family_checks(const json& request, const nlohmann::json& info, const std::string& effort_param,
                            std::string& error_message, std::string& error_param) {
     const std::string family = info.contains("details") && info["details"].is_object()
@@ -1919,9 +1924,7 @@ bool catalog_family_checks(const json& request, const nlohmann::json& info, cons
         error_param = effort_param;
         return false;
     }
-    const bool reads_template_think = (family == "qwen3" || family == "qwen3.5" || family == "qwen3.5-dflash2" ||
-                                       family == "minicpm5" || family == "qwen4" || family == "qwen4-dflash2");
-    if (reads_template_think && has_value(request, "chat_template_kwargs")) {
+    if (family_reads_template_think(family) && has_value(request, "chat_template_kwargs")) {
         std::optional<bool> override_think;
         if (!chat_thinking_override_from_openai(request, override_think, error_message)) {
             error_param = request.at("chat_template_kwargs").is_object()
@@ -2004,13 +2007,11 @@ json candidate_evaluation_to_json(const flm::route::CandidateEvaluation& ev) {
 }  // namespace
 
 flm::route::CandidateContextFit RestHandler::evaluate_candidate_context_fit(
-    const flm::route::Candidate& candidate,
     const std::shared_ptr<DiagnosticFrontend>& diag,
     const json& request,
     const json& effective_tools,
     bool continue_final,
     const flm::route::RequestSignals& signals) const {
-    (void)candidate;
     flm::route::CandidateContextFit fit;
     if (signals.has_image || signals.has_audio) {
         fit.source = flm::route::ContextCheckSource::Estimated;
@@ -2027,7 +2028,6 @@ flm::route::CandidateContextFit RestHandler::evaluate_candidate_context_fit(
         auto& renderer = *diag->renderer;
         if (continue_final && (renderer.single_turn || !renderer.supports_continue_final_message())) {
             fit.source = flm::route::ContextCheckSource::Unknown;
-            fit.rejection_deficit = "continue_final_message";
             return fit;
         }
         renderer.configure_parameter("enable_think", diag->default_think);
@@ -2038,7 +2038,6 @@ flm::route::CandidateContextFit RestHandler::evaluate_candidate_context_fit(
         std::string err_msg;
         if (!resolve_chat_reasoning_effort(request, is_inkling, is_gpt_oss, is_hy_memory, resolved_effort, err_msg)) {
             fit.source = flm::route::ContextCheckSource::Unknown;
-            fit.rejection_deficit = "reasoning_effort";
             return fit;
         }
         std::optional<bool> nested_think;
@@ -2048,7 +2047,6 @@ flm::route::CandidateContextFit RestHandler::evaluate_candidate_context_fit(
             dynamic_cast<Qwen4*>(&renderer) != nullptr) {
             if (!chat_thinking_override_from_openai(request, nested_think, err_msg)) {
                 fit.source = flm::route::ContextCheckSource::Unknown;
-                fit.rejection_deficit = "thinking_override";
                 return fit;
             }
         }
@@ -2065,10 +2063,10 @@ flm::route::CandidateContextFit RestHandler::evaluate_candidate_context_fit(
         }
 
         // Apply the same media-field cleanup as run_chat_turn (drops null/empty legacy images/audios keys).
+        // Defer client-side 400 validation errors to run_chat_turn instead of turning them into 404.
         json validated_messages = request.at("messages");
         if (validate_chat_media(validated_messages, /*use_source_paths=*/false).has_value()) {
             fit.source = flm::route::ContextCheckSource::Unknown;
-            fit.rejection_deficit = "prompt_incompatible";
             return fit;
         }
 
@@ -2079,7 +2077,6 @@ flm::route::CandidateContextFit RestHandler::evaluate_candidate_context_fit(
                                              continue_final, this->raw_rgb8_limits, /*use_source_paths=*/false,
                                              normalized_messages, nullptr, norm_err, norm_param)) {
             fit.source = flm::route::ContextCheckSource::Unknown;
-            fit.rejection_deficit = "prompt_incompatible";
             return fit;
         }
 
@@ -2206,7 +2203,7 @@ bool RestHandler::evaluate_auto_route(
     for (std::size_t i = 0; i < candidates.size(); ++i) {
         const auto diag = (i < candidate_diags.size()) ? candidate_diags[i] : nullptr;
         candidates[i].context_fit = evaluate_candidate_context_fit(
-            candidates[i], diag, request, effective_tools, continue_final, out.signals);
+            diag, request, effective_tools, continue_final, out.signals);
     }
 
     std::vector<flm::route::Candidate> eligible;
@@ -2877,8 +2874,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             pre_is_inkling = (family == "inkling-2" || family == "inkling-2-dflash2");
             pre_is_gpt_oss = (family == "gpt-oss");
             pre_is_hy_memory = (family == "hy-memory");
-            pre_reads_template_think = (family == "qwen3" || family == "qwen3.5" || family == "qwen3.5-dflash2" ||
-                                        family == "minicpm5" || family == "qwen4" || family == "qwen4-dflash2");
+            pre_reads_template_think = family_reads_template_think(family);
             if (thinking_budget > 0) {
                 bool supported = false;
                 if (family == "qwen3") {
