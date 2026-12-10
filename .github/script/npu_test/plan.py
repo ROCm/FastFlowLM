@@ -83,8 +83,12 @@ PR_CHAT = {
     "qwen2vl": "qwen2.5vl-it:3b",
 }
 
+# Transcription-only families: the server's ASR model (-a), tested through
+# /v1/audio/transcriptions by the asr suite's "whisper" list.
+TRANSCRIBE_FAMILIES = {"whisper-v3", "cohere-transcribe2"}
+
 # Families that are not chat models; each has its own suite (r2t2: asr_chat).
-NON_CHAT_FAMILIES = {"embed-gemma", "d3", "whisper-v3", "r2t2"}
+NON_CHAT_FAMILIES = {"embed-gemma", "d3", "r2t2"} | TRANSCRIBE_FAMILIES
 
 # Backends that run their models on the GPU rather than the NPU. Only a run
 # that asks for one (--backend) tests its models.
@@ -176,7 +180,7 @@ SUITE_MODELS = {
     "whisper": {
         "install": ["whisper-v3:turbo"],
         "pr": ["whisper-v3:turbo"],
-        "full": None,  # every whisper-v3 model
+        "full": None,  # every model of TRANSCRIBE_FAMILIES
     },
 }
 
@@ -355,18 +359,18 @@ class Plan:
         if listed is None:  # full tier: derive from the catalog
             listed = {
                 "asr_chat": [m.id for m in self.catalog.values()
-                             if m.asr and m.family != "whisper-v3"],
+                             if m.asr and m.family not in TRANSCRIBE_FAMILIES],
                 "embedding": self._family("embed-gemma"),
                 "decision": self._family("d3"),
-                "whisper": self._family("whisper-v3"),
+                "whisper": [m.id for m in self.catalog.values() if m.family in TRANSCRIBE_FAMILIES],
             }[name]
         extra = []
         if self.tier == "install":
             extra = {
-                "asr_chat": self._added(lambda m: m.asr and m.family != "whisper-v3"),
+                "asr_chat": self._added(lambda m: m.asr and m.family not in TRANSCRIBE_FAMILIES),
                 "decision": self._added(lambda m: m.family == "d3"),
                 "embedding": self._added(lambda m: m.family == "embed-gemma"),
-                "whisper": self._added(lambda m: m.family == "whisper-v3"),
+                "whisper": self._added(lambda m: m.family in TRANSCRIBE_FAMILIES),
             }.get(name, [])
         elif self.tier == "pr":
             extra = {
@@ -374,10 +378,10 @@ class Plan:
                     "gemma4e-dflash",
                     "gemma4e-dflash-flash",
                 }),
-                "asr_chat": self._touched(lambda m: m.asr and m.family != "whisper-v3"),
+                "asr_chat": self._touched(lambda m: m.asr and m.family not in TRANSCRIBE_FAMILIES),
                 "decision": self._touched(lambda m: m.family == "d3"),
                 "embedding": self._touched(lambda m: m.family == "embed-gemma"),
-                "whisper": self._touched(lambda m: m.family == "whisper-v3"),
+                "whisper": self._touched(lambda m: m.family in TRANSCRIBE_FAMILIES),
             }.get(name, [])
         return self._known(list(listed) + extra)
 

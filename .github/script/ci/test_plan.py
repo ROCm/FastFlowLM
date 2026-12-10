@@ -67,6 +67,23 @@ def plan(tier="pr", families=(), **kw) -> Plan:
 
 
 class Required(unittest.TestCase):
+    def test_transcription_models_join_the_whisper_list_not_chat(self):
+        """A transcription-only model (TRANSCRIBE_FAMILIES) is the server's
+        -a model: the asr suite's whisper list, never chat or asr_chat."""
+        cat = {m.id: m for m in (
+            Model(id="qwen3:0.6b", family="qwen3", size=0.6e9),
+            Model(id="whisper-v3:turbo", family="whisper-v3", size=0.6e9, asr=True),
+            Model(id="cohere-transcribe2:nano", family="cohere-transcribe2", size=0.9e9, asr=True),
+            Model(id="gemma4-it:e2b", family="gemma4e", size=3e9, asr=True),
+        )}
+        for tier in ("pr", "full"):
+            with self.subTest(tier=tier):
+                p = Plan(cat, tier, ["cohere-transcribe2"])
+                self.assertIn("cohere-transcribe2:nano", p.suite("whisper"))
+                self.assertNotIn("cohere-transcribe2:nano", p.suite("asr_chat"))
+                self.assertNotIn("cohere-transcribe2:nano", p.chat())
+        self.assertNotIn("cohere-transcribe2:nano", Plan(cat, "pr", []).suite("whisper"))
+
     def test_dflash_tags_join_the_api_suite_when_touched(self):
         bolt = plan(families=["gemma4e-dflash"])
         self.assertIn("nemotron3.5-bolt-dflash:e4b", bolt.suite("api"))

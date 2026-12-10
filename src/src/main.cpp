@@ -665,7 +665,7 @@ static int run_flm(int argc, char* argv[]) {
     std::string exe_dir = utils::get_executable_directory();
     std::string config_path;
     try {
-        config_path = utils::find_model_list();
+        config_path = utils::find_model_list(parsed_args.json_output);
         // header_print("FLM", "Fetching models from: " + config_path);
     }
     catch (const std::exception& e) {
