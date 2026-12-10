@@ -1602,18 +1602,45 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
 
 /// \brief the router: top[t][k] = the top 8 experts of token t, topw their renormalized softmax weights
 void route(const layer_weights& L, const float* x, int T, int* top, float* topw) {
-    // logits[t][e] = sum_d x[t][d] router[d][e]
+    // logits[t][e] = sum_d x[t][d] router[d][e]. A pass of many tokens: RB tokens x 64 experts at a time, every router
+    // row read and widened once for the RB tokens (the same sums, d in order; Q4M_ROUTE_BLK=0: token by token)
+    constexpr int RB = 4, EB = 4;   // tokens, 16-expert vectors
+    static const bool blk = [] { const char* e = std::getenv("Q4M_ROUTE_BLK"); return !e || std::atoi(e) != 0; }();
+    std::vector<float> lgs(blk && T >= 2 * RB ? (size_t)T * NE : 0);
+    if (!lgs.empty())
+        par_for((T + RB - 1) / RB, [&](int b) {
+            const int t0 = b * RB, nt = std::min(RB, T - t0);
+            for (int e0 = 0; e0 < NE / 16; e0 += EB) {
+                __m512 acc[RB][EB];
+                for (int i = 0; i < RB; i++)
+                    for (int e = 0; e < EB; e++) acc[i][e] = _mm512_setzero_ps();
+                for (int d = 0; d < D; d++) {
+                    const u16* r = L.router + (size_t)d * NE + e0 * 16;
+                    __m512 rv[EB];
+                    for (int e = 0; e < EB; e++) rv[e] = load_bf16x16(r + e * 16);
+                    for (int i = 0; i < RB; i++) {
+                        const __m512 xv = _mm512_set1_ps(x[(size_t)(t0 + std::min(i, nt - 1)) * D + d]);
+                        for (int e = 0; e < EB; e++) acc[i][e] = _mm512_fmadd_ps(xv, rv[e], acc[i][e]);
+                    }
+                }
+                for (int i = 0; i < nt; i++)
+                    for (int e = 0; e < EB; e++) _mm512_storeu_ps(&lgs[(size_t)(t0 + i) * NE + (e0 + e) * 16], acc[i][e]);
+            }
+        });
     par_for(T, [&](int t) {
-        __m512 acc[NE / 16];
-        for (int e = 0; e < NE / 16; e++) acc[e] = _mm512_setzero_ps();
-        const float* xt = x + (size_t)t * D;
-        for (int d = 0; d < D; d++) {
-            const __m512 xv = _mm512_set1_ps(xt[d]);
-            const u16* r = L.router + (size_t)d * NE;
-            for (int e = 0; e < NE / 16; e++) acc[e] = _mm512_fmadd_ps(xv, load_bf16x16(r + e * 16), acc[e]);
-        }
         float lg[NE];
-        for (int e = 0; e < NE / 16; e++) _mm512_storeu_ps(lg + e * 16, acc[e]);
+        if (!lgs.empty()) std::memcpy(lg, &lgs[(size_t)t * NE], sizeof(lg));
+        else {
+            __m512 acc[NE / 16];
+            for (int e = 0; e < NE / 16; e++) acc[e] = _mm512_setzero_ps();
+            const float* xt = x + (size_t)t * D;
+            for (int d = 0; d < D; d++) {
+                const __m512 xv = _mm512_set1_ps(xt[d]);
+                const u16* r = L.router + (size_t)d * NE;
+                for (int e = 0; e < NE / 16; e++) acc[e] = _mm512_fmadd_ps(xv, load_bf16x16(r + e * 16), acc[e]);
+            }
+            for (int e = 0; e < NE / 16; e++) _mm512_storeu_ps(lg + e * 16, acc[e]);
+        }
         float mx = lg[0];
         for (int e = 1; e < NE; e++) mx = std::max(mx, lg[e]);
         float p[NE], sum = 0.0f;
@@ -1896,8 +1923,10 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, bool c
     if (mm) mm->begin();
     // a decode pass: the PLE products on the side thread during layer 0 (1K decode: 0.73 ms per token off the host
     // path); a pass that throws waits for its side job (these or gdn_block's) before the ids go away
+    // and a pass on the NPU's products too (2K prefill: ~135 ms beside layer 0; Q4M_PLE_SIDE_PF=0: inline)
     static const bool side_off = std::getenv("Q4M_PLE_SIDE") && std::atoi(std::getenv("Q4M_PLE_SIDE")) == 0;
-    const bool posted = be && PLE_LAYER > 0 && !side_off;
+    static const bool side_pf_off = std::getenv("Q4M_PLE_SIDE_PF") && std::atoi(std::getenv("Q4M_PLE_SIDE_PF")) == 0;
+    const bool posted = (be || (mm && !side_pf_off)) && PLE_LAYER > 0 && !side_off;
     struct side_guard {
         state* s;
         ~side_guard() {

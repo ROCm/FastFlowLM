@@ -132,6 +132,24 @@ void use_elf_writer(npu_app& a) {
 #endif
 }
 
+/// \brief an experts' run's commands, written in Q4M_SEQ_SPLIT slices (default 8; 0 or 1: one thread);
+///        Q4M_SEQ_CHECK=1 compares every split sequence with the one-thread one
+void gen_expert_seq(npu_sequence* seq, int& configured, const std::vector<ov::dq_job>& jobs, uint32_t Din, int act) {
+    static const int parts = [] { const char* e = std::getenv("Q4M_SEQ_SPLIT"); return e ? std::atoi(e) : 8; }();
+    static const bool check = [] { const char* e = std::getenv("Q4M_SEQ_CHECK"); return e && std::atoi(e) != 0; }();
+    const int from = configured;
+    ov::gen_dq_seq_split(seq, configured, jobs, Din, ov::DQ_FMT_Q4K, act, parts);
+    if (!check) return;
+    npu_sequence ref(device_npu2, false);
+    int c = from;
+    ov::gen_dq_seq(&ref, c, jobs, Din, ov::DQ_FMT_Q4K, act);
+    const std::pair<uint32_t*, size_t> a = seq->dump(), b = ref.dump();
+    const bool same = a.second == b.second && std::equal(a.first, a.first + a.second, b.first);
+    static int n = 0;
+    if (!same || ++n % 40 == 1) std::fprintf(stderr, "qwen4_moe prefill: split sequence %s (%zu words)\n", same ? "identical" : "DIFFERS", a.second);
+    if (!same) throw std::runtime_error("qwen4_moe prefill: split sequence differs");
+}
+
 }  // namespace
 
 struct npu_prefill::Impl {
@@ -156,27 +174,41 @@ struct npu_prefill::Impl {
         const auto t0 = clk::now();
         to_bf16(b.data(), ld, src, n, T, rows);
         const auto t1 = clk::now();
-        b.sync_range_to_device_exact(0, (size_t)rows * ld * sizeof(u16));
+        sync_pieces((size_t)rows * ld * sizeof(u16), [&](size_t o, size_t n) { b.sync_range_to_device_exact(o, n); });
         conv_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
         sync_ms += ms_since(t1);
     }
     /// \brief dst[T][n] = the first n columns of b[rows][ld], synced from the device
     void get(float* dst, int n, buffer<u16>& b, size_t ld, int T, int rows) {
         const auto t0 = clk::now();
-        b.sync_range_from_device_exact(0, (size_t)rows * ld * sizeof(u16));
+        sync_pieces((size_t)rows * ld * sizeof(u16), [&](size_t o, size_t n) { b.sync_range_from_device_exact(o, n); });
         const auto t1 = clk::now();
         from_bf16(dst, n, b.data(), ld, T);
         sync_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
         conv_ms += ms_since(t1);
     }
+    /// \brief f(offset, bytes) over [0, bytes): a large range in page-aligned pieces on the pool (a sync is one serial
+    ///        cache flush in the driver; the experts' x and y are ~80 MB a layer). Q4M_PSYNC=0: one piece
+    template <typename F>
+    static void sync_pieces(size_t bytes, F&& f) {
+        static const bool on = [] { const char* e = std::getenv("Q4M_PSYNC"); return !e || std::atoi(e) != 0; }();
+        constexpr size_t MIN = (size_t)4 << 20, PAGE = 4096;
+        constexpr int PIECES = 8;
+        if (!on || bytes < MIN) return f((size_t)0, bytes);
+        const size_t step = (bytes / PIECES + PAGE - 1) / PAGE * PAGE;
+        par_for(PIECES, [&](int i) {
+            const size_t a = (size_t)i * step, e = std::min(bytes, a + step);
+            if (a < e) f(a, e - a);
+        });
+    }
     void sync_to(buffer<u16>& b, size_t elems) {
         const auto t0 = clk::now();
-        b.sync_range_to_device_exact(0, elems * sizeof(u16));
+        sync_pieces(elems * sizeof(u16), [&](size_t o, size_t n) { b.sync_range_to_device_exact(o, n); });
         sync_ms += ms_since(t0);
     }
     void sync_from(buffer<u16>& b, size_t elems) {
         const auto t0 = clk::now();
-        b.sync_range_from_device_exact(0, elems * sizeof(u16));
+        sync_pieces(elems * sizeof(u16), [&](size_t o, size_t n) { b.sync_range_from_device_exact(o, n); });
         sync_ms += ms_since(t0);
     }
 
@@ -272,7 +304,7 @@ struct npu_prefill::Impl {
         return std::async(std::launch::async, [&a, &jobs, Din, act] {
             const auto t0 = clk::now();
             int c = after(ov::OP_DQ);
-            ov::gen_dq_seq(a.seq(), c, jobs, Din, ov::DQ_FMT_Q4K, act);
+            gen_expert_seq(a.seq(), c, jobs, Din, act);
             const double gen = ms_since(t0);
             a.update_ctrl_seq();
             return std::make_pair(gen, ms_since(t0));
@@ -291,7 +323,7 @@ struct npu_prefill::Impl {
         if (from != after(ov::OP_DQ)) {
             const auto t0 = clk::now();
             int c = from;
-            ov::gen_dq_seq(a.seq(), c, jobs, Din, ov::DQ_FMT_Q4K, act);
+            gen_expert_seq(a.seq(), c, jobs, Din, act);
             gen_ms += ms_since(t0);
             a.update_ctrl_seq();
             seq_ms += ms_since(t0);
@@ -482,29 +514,54 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
     // their runs are made while the NPU runs the shared expert and the gate | up (both runs follow dequant_mm runs)
     std::future<std::pair<double, double>> cgu = Impl::expert_cmds(*P.exp_gu, jgu, D, ov::DQ_ACT_GLU), cdn = Impl::expert_cmds(*P.exp_dn, jdn, FF, 0);
 
+    buffer<u16>& xe = P.ensure(P.xe, (size_t)RE * D);
+    buffer<u16>& gu = P.ensure(P.ye_gu, (size_t)RE * FF);
+    buffer<u16>& dn = P.ensure(P.ye_dn, (size_t)RE * D);
+    // the experts' x (gathered by expert, padded) and its sync; on sh_worker while the NPU runs the shared expert
+    // (Q4M_MOE_OVL=0: after it)
+    auto gather = [&] {
+        const auto tg = clk::now();
+        par_for(T * TOPK, [&](int i) { std::memcpy(xe.data() + (size_t)slot[i] * D, x.data() + (size_t)(i / TOPK) * D, D * sizeof(u16)); });
+        for (int e = 0; e < NE; e++)
+            if (cnt[e]) std::memset(xe.data() + (size_t)(row0[e] + cnt[e]) * D, 0, (size_t)(row0[e + 1] - row0[e] - cnt[e]) * D * sizeof(u16));
+        P.conv_ms += ms_since(tg);
+        P.sync_to(xe, (size_t)RE * D);
+    };
+    static const bool ovl = [] { const char* e = std::getenv("Q4M_MOE_OVL"); return !e || std::atoi(e) != 0; }();
+    struct worker_guard {   // joins the worker on unwind
+        side_thread& w;
+        bool armed = false;
+        void wait() { armed = false; w.wait(); }
+        ~worker_guard() {
+            if (armed) try { w.wait(); } catch (...) {}
+        }
+    } wg{P.sh_worker};
+    if (ovl) {
+        wg.armed = true;
+        P.sh_worker.post(gather);
+    }
+
     // the shared expert: gate | up with the fused GLU, then down on its y
     buffer<u8>& w = P.dec->dense_buffer(il);
     P.dense(P_SH, npu_decode::SH_GU, w, T, D, true, 1, x, sh, SFF, 2.0 * T * D * 2 * SFF);
     P.dense(P_SH, npu_decode::SH_D, w, T, SFF, false, 1, sh, sd, D, 2.0 * T * SFF * D);
+    if (ovl) {
+        wg.wait();
+        // the shared expert's y is final: read it in while the experts run
+        wg.armed = true;
+        P.sh_worker.post([&] { P.sync_from(sd, (size_t)R * D); });
+    } else gather();
 
-    buffer<u16>& xe = P.ensure(P.xe, (size_t)RE * D);
-    buffer<u16>& gu = P.ensure(P.ye_gu, (size_t)RE * FF);
-    buffer<u16>& dn = P.ensure(P.ye_dn, (size_t)RE * D);
-    auto tg = clk::now();
-    par_for(T * TOPK, [&](int i) { std::memcpy(xe.data() + (size_t)slot[i] * D, x.data() + (size_t)(i / TOPK) * D, D * sizeof(u16)); });
-    for (int e = 0; e < NE; e++)
-        if (cnt[e]) std::memset(xe.data() + (size_t)(row0[e] + cnt[e]) * D, 0, (size_t)(row0[e + 1] - row0[e] - cnt[e]) * D * sizeof(u16));
-    P.conv_ms += ms_since(tg);
-    P.sync_to(xe, (size_t)RE * D);
     const double eops = 2.0 * T * TOPK * D * FF;
     P.run(P_EGU, 2 * eops, [&](int from) -> npu_app& { return P.expert_app(*P.exp_gu, cgu, jgu, D, ov::DQ_ACT_GLU, from); }, gu, xe,
           P.dec->experts_gate_up(il));
     P.run(P_EDN, eops, [&](int from) -> npu_app& { return P.expert_app(*P.exp_dn, cdn, jdn, FF, 0, from); }, dn, gu,
           P.dec->experts_down(il));
-    P.sync_from(sd, (size_t)R * D);
+    if (ovl) wg.wait();
+    else P.sync_from(sd, (size_t)R * D);
     P.sync_from(dn, (size_t)RE * D);
 
-    tg = clk::now();
+    auto tg = clk::now();
     par_for(T, [&](int t) {
         float* o = out + (size_t)t * D;
         const u16* s = sd.data() + (size_t)t * D;

@@ -12,9 +12,12 @@
 #pragma once
 #include <algorithm>
 #include <cassert>
+#include <climits>
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 #include "npu_utils/npu_utils.hpp"
 
@@ -305,7 +308,10 @@ struct dq_job {
 ///       computes group 8 j + c; a pass's columns past the job's groups read group 0 and write their y to the padding
 ///       columns (y_pitch).
 /// @param configured the op the array is set up for; updated to OP_DQ
-inline void gen_dq_seq(npu_sequence* seq, int& configured, const std::vector<dq_job>& jobs, uint32_t Din, int fmt, int act) {
+/// @param rb, re, ends a slice of the commands (gen_dq_seq_split): only the rounds [rb, re) (with the waits and the
+///        re-arms before them), the head when ends & 1, the tail when ends & 2; *rounds: the run's rounds
+inline void gen_dq_seq(npu_sequence* seq, int& configured, const std::vector<dq_job>& jobs, uint32_t Din, int fmt, int act,
+                       int rb = 0, int re = INT32_MAX, int ends = 3, int* rounds = nullptr) {
     static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
     static constexpr uint32_t desired_k = 512;   // kernel/dq/common.hpp NPU_K_TILE
     const bool glu = act == DQ_ACT_GLU;
@@ -332,31 +338,38 @@ inline void gen_dq_seq(npu_sequence* seq, int& configured, const std::vector<dq_
 
     seq->clear_cmds();
     const bool switched = configured != OP_DQ;
-    if (switched) gen_switch(seq);
     configured = OP_DQ;
     uint32_t cur_m = geo[order[0]].m;
-    if (glu) rtm_rearm(seq, cur_m, RTM_Y_GLU); else if (cur_m != 128) rtm_rearm(seq, cur_m, RTM_Y_PLAIN);
-    // every core computes one m x 64 tile per round
-    gen_dispatch(seq, OP_DQ, calls, switched, COLS,
-                 {{RTP_DQ_K_DIV_K, (uint32_t)K_div_k}, {RTP_DQ_M, cur_m / 16}, {RTP_DQ_ACT, (uint32_t)act}, {RTP_DQ_FMT, (uint32_t)fmt}});
+    if (ends & 1) {
+        if (switched) gen_switch(seq);
+        if (glu) rtm_rearm(seq, cur_m, RTM_Y_GLU); else if (cur_m != 128) rtm_rearm(seq, cur_m, RTM_Y_PLAIN);
+        // every core computes one m x 64 tile per round
+        gen_dispatch(seq, OP_DQ, calls, switched, COLS,
+                     {{RTP_DQ_K_DIV_K, (uint32_t)K_div_k}, {RTP_DQ_M, cur_m / 16}, {RTP_DQ_ACT, (uint32_t)act}, {RTP_DQ_FMT, (uint32_t)fmt}});
+    }
 
     // a round's y rows are written when the round after it has been issued: at most
     // two rounds in flight, each BD set (round % 2) reused only once its round is out
     int round = 0, outstanding = 0;
+    bool em = true;   // this slice writes the round's commands
     auto wait_round = [&] {
-        for (int r = 0; r < 4; r++) {
-            seq->npu_dma_wait(IT[r], S2MM, it_channel_0);
-            seq->npu_dma_wait(IT[r + 4], S2MM, it_channel_0);
-        }
+        if (em)
+            for (int r = 0; r < 4; r++) {
+                seq->npu_dma_wait(IT[r], S2MM, it_channel_0);
+                seq->npu_dma_wait(IT[r + 4], S2MM, it_channel_0);
+            }
         outstanding--;
     };
     for (int k : order) {
         const dq_job& job = jobs[k];
         const uint32_t m = geo[k].m;
         if (m != cur_m) {
+            em = round >= rb && round < re;
             while (outstanding > 0) wait_round();
-            set_core_m(seq, m);
-            rtm_rearm(seq, m, glu ? RTM_Y_GLU : RTM_Y_PLAIN);
+            if (em) {
+                set_core_m(seq, m);
+                rtm_rearm(seq, m, glu ? RTM_Y_GLU : RTM_Y_PLAIN);
+            }
             cur_m = m;
         }
         const uint32_t passes = (groups[k] + 7) / 8;
@@ -365,6 +378,11 @@ inline void gen_dq_seq(npu_sequence* seq, int& configured, const std::vector<dq_
         const uint32_t reps = job.w.fmt == DQ_FMT_Q4K && groups[k] % 8 == 0 && passes < 64 ? passes : 1;
         for (uint32_t i = 0; i < geo[k].blocks; i++) {
             for (uint32_t j = 0; j < passes; j += reps, round++) {
+                em = round >= rb && round < re;
+                if (!em) {
+                    if (++outstanding == 2) wait_round();
+                    continue;
+                }
                 const int bd_offset = (round % 2) * 8;
                 const uint32_t row = job.row + i * m * 4;
                 const size_t y_offset = job.y_off + (size_t)row * job.y_pitch + j * pass_cols;
@@ -396,10 +414,57 @@ inline void gen_dq_seq(npu_sequence* seq, int& configured, const std::vector<dq_
             }
         }
     }
+    if (rounds) *rounds = round;
+    em = (ends & 2) != 0;
     while (outstanding > 0) wait_round();
     // leave the switch's configuration behind (the cores get m with every run)
-    if (glu) rtm_rearm(seq, 128, RTM_Y_RESTORE); else if (cur_m != 128) rtm_rearm(seq, 128, RTM_Y_PLAIN);
+    if (em) {
+        if (glu) rtm_rearm(seq, 128, RTM_Y_RESTORE); else if (cur_m != 128) rtm_rearm(seq, 128, RTM_Y_PLAIN);
+    }
     seq->cmds2seq();
+}
+
+/// @brief gen_dq_seq written as `parts` slices of its rounds on as many threads, joined into one sequence (the same
+///        words: each slice's commands without its 4-word header, the header counting them all)
+inline void gen_dq_seq_split(npu_sequence* seq, int& configured, const std::vector<dq_job>& jobs, uint32_t Din, int fmt, int act,
+                             int parts) {
+    int rounds = 0;
+    {
+        int c = configured;
+        npu_sequence probe(device_npu2, false);   // counts the rounds; writes only the head
+        gen_dq_seq(&probe, c, jobs, Din, fmt, act, 0, 0, 0, &rounds);
+    }
+    if (parts < 2 || rounds < 2 * parts) {
+        gen_dq_seq(seq, configured, jobs, Din, fmt, act);
+        return;
+    }
+    std::vector<std::unique_ptr<npu_sequence>> part;
+    for (int p = 0; p < parts; p++) part.push_back(std::make_unique<npu_sequence>(device_npu2, false));
+    std::vector<std::thread> th;
+    const int from = configured;
+    for (int p = 0; p < parts; p++)
+        th.emplace_back([&, p] {
+            int c = from;
+            const int rb = (int)((int64_t)rounds * p / parts), re = (int)((int64_t)rounds * (p + 1) / parts);
+            gen_dq_seq(part[p].get(), c, jobs, Din, fmt, act, rb, re, (p == 0 ? 1 : 0) | (p == parts - 1 ? 2 : 0));
+        });
+    for (std::thread& t : th) t.join();
+    configured = OP_DQ;
+    std::vector<uint32_t> words;
+    uint32_t count = 0, lines = 4;
+    size_t total = 4;
+    for (auto& s : part) total += s->dump().second - 4;
+    words.reserve(total);
+    for (int p = 0; p < parts; p++) {
+        const std::pair<uint32_t*, size_t> d = part[p]->dump();
+        if (p == 0) words.insert(words.end(), d.first, d.first + 4);
+        count += d.first[2];
+        lines += (uint32_t)d.second - 4;
+        words.insert(words.end(), d.first + 4, d.first + d.second);
+    }
+    words[2] = count;
+    words[3] = lines << 2;
+    seq->from_vector(words);
 }
 
 /// @brief register writes of one switch (for reporting)
