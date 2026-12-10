@@ -13,7 +13,6 @@ Whisper::Whisper(flm_rt::device* npu_device_inst){
     time_stamp = 0;
     audio_buffer.clear();
     fft_400 = std::make_unique<FFT400>();
-    mel_feature = buffer<bf16>(128 * 3000);
     this->profiler_list.resize(PROFILER_TYPE_NUM);
     for (size_t i = 0; i < PROFILER_TYPE_NUM; i++) {
         this->profiler_list[i] = profiler();
@@ -31,6 +30,9 @@ void Whisper::load_model(std::string model_path, nlohmann::ordered_json model_in
 
     this->lm_config = std::make_unique<Whisper_Config>();
     this->lm_config->from_pretrained(this->model_path);
+    const int n_mels = this->lm_config->get("num_mel_bins", 128);
+    this->mel_filters = whisper_mel_filters(n_mels, FS, FFT400::N);
+    this->mel_feature = buffer<bf16>(n_mels * 3000);
     
     this->whisper_engine = std::make_unique<whisper_npu>(*this->lm_config, this->npu.get(), 448);
     std::unique_ptr<Q4NX> q4nx = std::make_unique<Q4NX>(this->model_path);

@@ -29,6 +29,7 @@
 #include "tokenizer/tokenizer.hpp"
 #include "modules/sampler.hpp"
 #include "whisper/language_table.hpp"
+#include "whisper/mel_filters.hpp"
 
 class FFT400 {
 public:
@@ -96,6 +97,7 @@ private:
 	time_utils::time_with_unit last_prefill_time;
     std::vector<float> audio_buffer;
     buffer<bf16> mel_feature;
+    WhisperMelFilters mel_filters;
     float time_stamp;
 
     std::string model_path;
