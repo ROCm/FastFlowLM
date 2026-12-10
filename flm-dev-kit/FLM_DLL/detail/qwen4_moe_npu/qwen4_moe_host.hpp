@@ -259,6 +259,9 @@ public:
     virtual void out_take(int s, int il, int T, float* out) { (void)s; (void)il; (void)T; (void)out; }
     /// \brief out[T][D] = sum_k topw[t][k] experts top[t][k] (x[t]) + sgate[t] shared(x[t]); top, topw: [T][TOPK]
     virtual void moe(int il, const float* x, int T, const int* top, const float* topw, const float* sgate, float* out) = 0;
+    /// \brief optional: start moe()'s first device step (the shared expert), so that the caller's routing overlaps it;
+    ///        the next call must be moe() of the same il, x and T
+    virtual void moe_begin(int il, const float* x, int T) { (void)il; (void)x; (void)T; }
 };
 
 /// \brief a pass's inputs beside the token ids (model::run / forward)

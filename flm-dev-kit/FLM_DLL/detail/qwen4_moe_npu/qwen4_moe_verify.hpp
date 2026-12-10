@@ -34,6 +34,7 @@ public:
     void in_proj(int il, const float* x, int T, float* y) override;
     void out_proj(int il, const float* o, int T, float* out) override;
     void moe(int il, const float* x, int T, const int* top, const float* topw, const float* sgate, float* out) override;
+    void moe_begin(int il, const float* x, int T) override;
     /// \brief end the resident run (before any other run on the NPU: a decode token, a prefill pass)
     void idle() override;
 

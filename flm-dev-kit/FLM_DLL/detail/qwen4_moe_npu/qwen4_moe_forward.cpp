@@ -1844,6 +1844,7 @@ void moe_block(const layer_weights& L, int il, const float* x, int T, float* out
     sp.start();
     std::vector<int> top((size_t)T * TOPK);
     std::vector<float> topw((size_t)T * TOPK);
+    if (mm) mm->moe_begin(il, x, T);   // the shared expert runs while the host routes
     route(L, x, T, top.data(), topw.data());
     sp.lap("moe_route");
     if (T == 8 && std::getenv("Q4M_ROUTE_STATS")) {  // distinct experts of an 8-token pass, per layer

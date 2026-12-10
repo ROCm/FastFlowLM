@@ -161,6 +161,10 @@ struct npu_verify8::Impl {
     npu_app *a_cap = nullptr, *a_pst = nullptr;
     run_t pst_run;
     bool pst_on = false;
+    // moe_begin(): the shared expert's gate | up phase in flight, of layer sh_il
+    int sh_il = -1;
+    pphase sh_p;
+    clk::time_point sh_t0;
     uint32_t pst_seq = 0;
     uint16_t pst_pk[8] = {};
     static constexpr uint16_t PST_PK = 1u << 1 | 1u << 3;
@@ -611,7 +615,11 @@ void npu_verify8::moe(int il, const float* x, int T, const int* top, const float
     // the shared expert: gate | up, h = silu(gate) up, down; out = sgate down (the first wave starts before out is read)
     {
         std::vector<float> gu((size_t)T * 2 * SFF), h((size_t)T * SFF);
-        P.dense(P.shgu, P.d_lbo[il], P_SH, x, D, T, gu.data(), 2 * SFF);
+        if (P.sh_il == il) {
+            P.sh_il = -1;
+            P.finish(P.sh_p, P_SH, (double)CH * P.shgu.w_ch, P.sh_t0);
+            P.dense_read(P.shgu, T, gu.data(), 2 * SFF);
+        } else P.dense(P.shgu, P.d_lbo[il], P_SH, x, D, T, gu.data(), 2 * SFF);
         for (int t = 0; t < T; t++)
             for (int i = 0; i < SFF; i++) h[(size_t)t * SFF + i] = silu(gu[(size_t)t * 2 * SFF + i]) * gu[(size_t)t * 2 * SFF + SFF + i];
         const auto ts = clk::now();
@@ -652,6 +660,17 @@ void npu_verify8::moe(int il, const float* x, int T, const int* top, const float
             }
     }
     P.pf[P_EXP].total_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+}
+
+void npu_verify8::moe_begin(int il, const float* x, int T) {
+    Impl& P = *p_;
+    if (T > MAX_T) throw std::runtime_error("qwen4_moe verify: a pass of more than 8 tokens");
+    // Q4M_MOE_BEGIN=0: the shared expert starts in moe(), after the routing
+    static const bool on = !std::getenv("Q4M_MOE_BEGIN") || std::atoi(std::getenv("Q4M_MOE_BEGIN")) != 0;
+    if (!on) return;
+    P.sh_t0 = clk::now();
+    P.sh_p = P.dense_issue(P.shgu, P.d_lbo[il], x, D, T);
+    P.sh_il = il;
 }
 
 void npu_verify8::print_profile(int passes) {
