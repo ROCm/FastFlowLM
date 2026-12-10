@@ -34,6 +34,7 @@ from pathlib import Path
 
 from ..client import HttpError, is_timeout
 from ..harness import ServerGone, expect, skip, warn
+from ..plan import WHISPER_FAMILIES
 
 NAME = "asr"
 DESCRIPTION = "Whisper transcription accuracy and features, and chat models fed audio"
@@ -235,7 +236,7 @@ class WhisperRun:
         text = body.get("text") or ""
         # Whisper's first timestamp opens its window (0 s); other models time
         # the first word, which may follow seconds of silence
-        whisper = self.ctx.plan.model(self.model).family in ("whisper-v3", "whisper")
+        whisper = self.ctx.plan.model(self.model).family in WHISPER_FAMILIES
         problems = {
             ("verbose_json", "duration is the clip length"):
                 not isinstance(body.get("duration"), (int, float))

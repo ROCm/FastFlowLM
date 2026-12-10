@@ -13,7 +13,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import changes  # noqa: E402
-from npu_test.plan import NON_CHAT_FAMILIES, PR_CHAT, TRANSCRIBE_FAMILIES, Model, Plan  # noqa: E402
+from npu_test.plan import NON_CHAT_FAMILIES, PR_CHAT, TRANSCRIBE_FAMILIES, WHISPER_FAMILIES, Model, Plan  # noqa: E402
 from npu_test.suites import serving  # noqa: E402
 
 
@@ -44,7 +44,7 @@ class Tables(unittest.TestCase):
     def test_whisper_models_are_not_expected_in_v1_models(self):
         """The serving suite leaves them out of /v1/models by catalog name."""
         for model_id, entry in real_catalog().items():
-            if changes.family_of(entry) in {"whisper-v3", "whisper"}:
+            if changes.family_of(entry) in WHISPER_FAMILIES:
                 with self.subTest(model=model_id):
                     self.assertIn(model_id.split(":")[0], serving.NOT_LISTED)
 
@@ -184,7 +184,8 @@ def whisper_plan(tier="pr", families=(), **kw) -> Plan:
 
 class Whisper(unittest.TestCase):
     def test_every_whisper_family_is_not_chat(self):
-        self.assertLessEqual({"whisper-v3", "whisper"}, TRANSCRIBE_FAMILIES)
+        self.assertEqual(WHISPER_FAMILIES, {"whisper-v3", "whisper"})
+        self.assertLessEqual(WHISPER_FAMILIES, TRANSCRIBE_FAMILIES)
         self.assertLessEqual(TRANSCRIBE_FAMILIES, NON_CHAT_FAMILIES)
 
     def test_a_new_whisper_model_goes_to_the_whisper_suite_only(self):
@@ -202,17 +203,17 @@ class Whisper(unittest.TestCase):
                 p = whisper_plan(tier)
                 self.assertEqual(p.suite("whisper"), ["whisper-v3:turbo"])
                 self.assertNotIn("whisper:medium", p.chat())
-        self.assertEqual(whisper_plan().chat(), ["gemma4-it:e2b", "qwen3:0.6b"])
+        self.assertEqual(sorted(whisper_plan().chat()), ["gemma4-it:e2b", "qwen3:0.6b"])
 
     def test_touching_the_whisper_family_adds_its_models(self):
         p = whisper_plan(families=["whisper"])
-        self.assertEqual(p.suite("whisper"), ["whisper-v3:turbo", "whisper:medium"])
+        self.assertEqual(sorted(p.suite("whisper")), ["whisper-v3:turbo", "whisper:medium"])
 
     def test_full_tests_every_whisper_model_and_no_whisper_through_chat(self):
         p = whisper_plan("full")
-        self.assertEqual(p.suite("whisper"), ["whisper-v3:turbo", "whisper:medium"])
-        self.assertEqual(p.suite("asr_chat"), ["gemma4-it:e2b", "r2t2:1.7b"])
-        self.assertEqual(p.chat(), ["qwen3:0.6b", "gemma4-it:e2b"])
+        self.assertEqual(sorted(p.suite("whisper")), ["whisper-v3:turbo", "whisper:medium"])
+        self.assertEqual(sorted(p.suite("asr_chat")), ["gemma4-it:e2b", "r2t2:1.7b"])
+        self.assertEqual(sorted(p.chat()), ["gemma4-it:e2b", "qwen3:0.6b"])
 
     def test_models_option_never_chats_with_whisper(self):
         p = whisper_plan(only_models=["whisper:medium", "qwen3:0.6b"])

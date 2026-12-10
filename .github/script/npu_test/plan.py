@@ -85,7 +85,10 @@ PR_CHAT = {
 
 # Transcription-only families: the server's ASR model (-a), tested through
 # /v1/audio/transcriptions by the asr suite's "whisper" list.
-TRANSCRIBE_FAMILIES = {"whisper-v3", "whisper", "cohere-transcribe2"}
+# Whisper models: whisper-v3 (large-v3 turbo) and whisper (the original sizes,
+# whisper:medium). Same set as flm::is_whisper_family in the app.
+WHISPER_FAMILIES = {"whisper-v3", "whisper"}
+TRANSCRIBE_FAMILIES = WHISPER_FAMILIES | {"cohere-transcribe2"}
 
 # Families that are not chat models; each has its own suite (r2t2: asr_chat).
 NON_CHAT_FAMILIES = {"embed-gemma", "d3", "r2t2"} | TRANSCRIBE_FAMILIES
