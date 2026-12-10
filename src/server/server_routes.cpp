@@ -10,6 +10,32 @@
 #include "device_load.hpp"
 #include "rest_handler.hpp"
 
+#include <cstdlib>
+#include <string_view>
+#include <utility>
+
+namespace {
+/// \brief serving a minicpm-v-4.7-q80 family model (under any tag): parallel shots (8 slots), the one-parse chat body
+///        and vision groups of 8 are on unless the caller set FLM_MINICPM_V_BATCH / FLM_MINICPM_V_PARSE_ONCE /
+///        FLM_MINICPM_V_VISION_AHEAD; any other model keeps today's defaults (all off)
+void minicpm_v_q80_serve_defaults(const model_list& models, const std::string& model_tag) {
+    const nlohmann::json info = models.get_model_info(model_tag).second;
+    const std::string family = info.value("details", nlohmann::json::object()).value("family", std::string());
+    if (family != "minicpm-v-4.7-q80") return;
+    const std::pair<const char*, const char*> defaults[] = {{"FLM_MINICPM_V_BATCH", "8"},
+                                                              {"FLM_MINICPM_V_PARSE_ONCE", "1"},
+                                                              {"FLM_MINICPM_V_VISION_AHEAD", "8"}};
+    for (const auto& [name, value] : defaults) {
+        if (std::getenv(name) != nullptr) continue;
+#ifdef _WIN32
+        _putenv_s(name, value);
+#else
+        setenv(name, value, 0);
+#endif
+    }
+}
+}  // namespace
+
 ///@brief create lm server
 ///@param models the model list
 ///@param downloader the downloader
@@ -18,6 +44,15 @@
 ///@return the server
 std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader& downloader, program_args_t& args,
                                             flm_rt::device* npu_device) {
+    minicpm_v_q80_serve_defaults(models, args.model_tag);
+    if (const int slots = RestHandler::minicpm_v_batch_slots(); slots >= 2 && !args.socket_given) {
+        // one connection for every request the server may hold: the batch's shared leases plus the waiting queue
+        const size_t wanted = static_cast<size_t>(2 * slots + 2) + args.max_npu_queue;
+        if (args.max_socket_connections < wanted) {
+            args.max_socket_connections = wanted;
+            header_print("FLM", "FLM_MINICPM_V_BATCH: up to " << wanted << " socket connections (--socket to change)");
+        }
+    }
     auto server = std::make_unique<WebServer>(args.host, args.port, args.cors);
     server->set_allow_request_half_close(args.allow_request_half_close);
     server->set_idle_timeout(std::chrono::seconds(args.idle_timeout));
@@ -34,6 +69,11 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
         [host_ptr](std::function<void()> task) { return host_ptr->post_turn_work(std::move(task)); },
     });
     server->set_chat_classifier([rest_handler](const json& body) { return rest_handler->warm_chat_target(body); });
+    if (const int slots = RestHandler::minicpm_v_batch_slots(); slots >= 2) {
+        // a waiting request preps its prompt while the slots decode: room for two of them per slot, and two more
+        server->set_chat_batch([rest_handler](const json& body) { return rest_handler->batch_lease_target(body); },
+                               static_cast<unsigned>(2 * slots + 2));
+    }
     if (args.auto_model) {
         server->set_chat_prepare([rest_handler](WebServer::ChatRequestState& chat,
                                                 const std::shared_ptr<CancellationToken>& token,
@@ -268,7 +308,7 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
             rest_handler->handle_openai_chat_completion(std::move(chat.body), send_response, send_streaming_response,
                                                        cancellation_token, chat.target, chat.auto_routed,
                                                        chat.preflighted, chat.effort_param, chat.routed_rule,
-                                                       std::move(set_route_header));
+                                                       std::move(set_route_header), chat.batched);
         });
 
     server->register_handler("POST", "/v1/messages",
