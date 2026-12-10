@@ -878,7 +878,7 @@ std::optional<json> RestHandler::chat_model_error(const std::string& model_tag) 
             ? info["details"].value("family", std::string()) : std::string();
         if (flm::route::allows_direct_chat_model(caps.completion, family)) return std::nullopt;
         std::string message;
-        if (family == "d3") {
+        if (family == "d3" || family == "d1") {
             message = "Model '" + tag + "' is a decision model, not a chat model; use POST /v1/systemone.";
         } else if (family == "whisper-v3" || family == "cohere-transcribe2") {
             message = "Model '" + tag + "' is a transcription model, not a chat model; use POST /v1/audio/transcriptions.";

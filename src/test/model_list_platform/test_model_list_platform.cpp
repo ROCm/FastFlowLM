@@ -1047,7 +1047,7 @@ void test_every_shipped_entry_has_a_capability_record() {
                 TEST_REQUIRE(record.audio && !record.completion && !record.tools);
                 continue;
             }
-            if (kind == "d3") {
+            if (kind == "d3" || kind == "d1") {
                 TEST_REQUIRE(words.empty());
                 continue;
             }
