@@ -1,11 +1,12 @@
 /// \file test_cli_switches.cpp
 /// \brief --think, --tools, --auto-model and --timestamps on the command line: what parse_options accepts and
-///        refuses; and the timed segment lines flm run --timestamps prints
+///        refuses; the timed segment lines flm run --timestamps prints; and how /input sorts a file (audio, UTF-8 text)
 /// \note parse_options needs Boost program_options, so this test builds only where Boost is installed (CI installs it).
 #include "program_args.hpp"
 #include "utils/vm_args.hpp"
 #include "../phi4_core/test_support.hpp"
 #include "../../runner/segment_printer.hpp"
+#include "../../runner/input_file.hpp"
 
 #include <initializer_list>
 #include <optional>
@@ -196,6 +197,34 @@ void test_streamed_lines_match_the_whole_transcript() {
     TEST_REQUIRE(expected.find("[00:25.000 --> 00:30.000]  end\n") != std::string::npos);
 }
 
+void test_input_audio_by_extension() {
+    for (const char* name : {"a.wav", "a.flac", "a.mp3", "a.ogg", "a.oga", "a.opus", "a.webm", "a.mka", "a.aiff",
+                             "a.m4a", "C:\\clips\\A.FLAC", "/tmp/x.y/clip.Opus"}) {
+        TEST_REQUIRE(cli_input::is_audio_file(name));
+    }
+    for (const char* name : {"notes.txt", "a.wav.txt", "wavfile", "dir.flac/readme", "a.jpg", "a.", ".mp3x", ""}) {
+        TEST_REQUIRE(!cli_input::is_audio_file(name));
+    }
+    TEST_REQUIRE(cli_input::extension("/a.b/c") == "");
+    TEST_REQUIRE(cli_input::extension("Clip.WAV") == "wav");
+}
+
+void test_input_text_must_be_utf8() {
+    TEST_REQUIRE(cli_input::is_utf8(""));
+    TEST_REQUIRE(cli_input::is_utf8("plain ascii\n"));
+    TEST_REQUIRE(cli_input::is_utf8("caf\xC3\xA9 \xE4\xB8\xAD \xF0\x9F\x98\x80"));
+    TEST_REQUIRE(cli_input::is_utf8("\xEF\xBB\xBFwith a BOM"));
+    TEST_REQUIRE(cli_input::is_utf8(std::string("nul\0inside", 11)));
+    TEST_REQUIRE(!cli_input::is_utf8(std::string("fLaC\x00\x00\x00\x22\x12\x00\x12\x00\xFF", 13)));
+    TEST_REQUIRE(!cli_input::is_utf8("\x80 stray continuation"));
+    TEST_REQUIRE(!cli_input::is_utf8("cut \xE4\xB8"));
+    TEST_REQUIRE(!cli_input::is_utf8("\xC0\xAF overlong"));
+    TEST_REQUIRE(!cli_input::is_utf8("\xE0\x80\xAF overlong"));
+    TEST_REQUIRE(!cli_input::is_utf8("\xED\xA0\x80 surrogate"));
+    TEST_REQUIRE(!cli_input::is_utf8("\xF4\x90\x80\x80 above U+10FFFF"));
+    TEST_REQUIRE(!cli_input::is_utf8("latin-1 caf\xE9"));
+}
+
 }  // namespace
 
 int main() {
@@ -212,6 +241,8 @@ int main() {
     RunTest(test_plain_text_drops_only_the_time_stamps, "the plain text drops only the timestamps");
     RunTest(test_segments_print_once_the_next_one_starts, "a segment prints once the next one starts");
     RunTest(test_streamed_lines_match_the_whole_transcript, "streamed lines match the whole transcript's segments");
+    RunTest(test_input_audio_by_extension, "/input sends every decoder format (and .m4a) to the audio path");
+    RunTest(test_input_text_must_be_utf8, "/input takes a text file only when it is UTF-8");
     if (FailureCount() > 0) return 1;
     std::cout << "PASS all cli switch tests\n";
     return 0;

@@ -558,7 +558,7 @@ flm run gemma3:4b --asr whisper-v3:turbo  # Load Whisper (whisper-large-v3-turbo
 flm run gemma3:4b --asr whisper:medium    # The same with whisper-medium (smaller, slower per token).
 ```
 
-Then `/input clip.mp3 <follow-up prompt>` (`.wav`, `.mp3`, `.ogg` with Vorbis or Opus; AAC in `.m4a` is not decoded) prints the transcript after `Audio content:` and sends it to the LLM with your prompt.
+Then `/input clip.mp3 <follow-up prompt>` (`.wav`, `.flac`, `.mp3`, `.ogg` or `.opus` with Vorbis, Opus or FLAC, `.webm` with Opus; AAC in `.m4a` is not decoded, flm prints why and the session goes on) prints the transcript after `Audio content:` and sends it to the LLM with your prompt.
 
 Add `--timestamps` to print the transcript as timed segments instead, like the openai-whisper CLI (`MM:SS.mmm`, with hours from one hour on):
 ```shell

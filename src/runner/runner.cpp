@@ -15,6 +15,7 @@
 #ifndef FLM_NO_AUDIO
 #include "segment_printer.hpp"
 #endif
+#include "input_file.hpp"
 #include <iostream>
 #include <sstream>
 #include <filesystem>
@@ -298,7 +299,7 @@ void Runner::run() {
                     uniformed_input.images.push_back(filename);
                     uniformed_input.image_payload_types.push_back(FILE_NAME);
                 }
-                else if (filename.find(".wav") != std::string::npos || filename.find(".mp3") != std::string::npos || filename.find(".ogg") != std::string::npos || filename.find(".m4a") != std::string::npos) {
+                else if (cli_input::is_audio_file(filename)) {
 #ifndef FLM_NO_AUDIO
                     if (this->asr_supported) {
                         // gemma4 process
@@ -312,7 +313,13 @@ void Runner::run() {
                             header_print("FLM", "Please check if the file exists and is readable.");
                             continue;
                         }
-                        this->whisper_engine->load_audio(filename);
+                        try {
+                            this->whisper_engine->load_audio(filename);
+                        }
+                        catch (const Whisper::undecodable_audio& e) {
+                            header_print("FLM", "Error: " << e.what());
+                            continue;
+                        }
                         std::pair<std::string, std::string> audio_result;
                         if (this->timestamps) {
                             std::cout << "Audio content:" << std::endl;
@@ -342,18 +349,11 @@ void Runner::run() {
                 }
                 else{
 #ifdef _WIN32
-                    std::wifstream file(utf8_to_wstring(filename));
-                    if (!file.is_open()) {
-                        header_print("FLM", "Error: Could not open file: " << filename);
-                        header_print("FLM", "Please check if the file exists and is readable.");
-                        continue;
-                    }
-                    file.imbue(std::locale(file.getloc(), new std::codecvt_utf8<wchar_t>));  // treat file content as UTF-8
-                    std::wstring file_content_original((std::istreambuf_iterator<wchar_t>(file)), std::istreambuf_iterator<wchar_t>());
-                    std::string file_content = utf8conv.to_bytes(file_content_original);
-                    file.close();
+                    const std::filesystem::path file_path = utf8_to_wstring(filename);
+                    std::ifstream file(file_path);
 #else
                     std::ifstream file(filename);
+#endif
                     if (!file.is_open()) {
                         header_print("FLM", "Error: Could not open file: " << filename);
                         header_print("FLM", "Please check if the file exists and is readable.");
@@ -361,7 +361,10 @@ void Runner::run() {
                     }
                     std::string file_content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
                     file.close();
-#endif
+                    if (!cli_input::is_utf8(file_content)) {
+                        header_print("FLM", "Error: " << filename << " is not UTF-8 text. /input reads text files, images (.jpg, .jpeg, .png) and audio (.wav, .flac, .mp3, .ogg, .opus, .webm)");
+                        continue;
+                    }
                     input = file_content + "\n";
                     std::cout << std::endl;
                 }
