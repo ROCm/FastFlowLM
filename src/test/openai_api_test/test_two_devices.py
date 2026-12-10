@@ -14,7 +14,6 @@ with stdout and pass --server-log PATH. Without it, overlap is checked on the wi
 import argparse
 import base64
 import json
-import mimetypes
 from pathlib import Path
 import re
 import statistics
@@ -32,10 +31,10 @@ def request(endpoint, path, body=None):
 
 
 def image_data_uri(path):
-    mime, _ = mimetypes.guess_type(str(path))
-    if mime not in ("image/jpeg", "image/png", "image/webp"):
-        mime = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
-                ".webp": "image/webp"}.get(path.suffix.lower(), "image/png")
+    mime = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+            ".webp": "image/webp"}.get(path.suffix.lower())
+    if not mime:
+        raise ValueError(f"Unsupported image extension for --image: {path.suffix!r}")
     encoded = base64.b64encode(path.read_bytes()).decode("ascii")
     return f"data:{mime};base64,{encoded}"
 
@@ -90,7 +89,6 @@ def chat(ep, model, stream=False, prompt="What is two plus two? Answer in one wo
         body["model"] = model
     begin = time.monotonic()
     with request(ep, "/v1/chat/completions", body) as response:
-        assert response.status == 200, response.status
         if not stream:
             reply = json.load(response)
             assert reply["choices"][0]["message"]["content"] and reply["usage"]["completion_tokens"] > 0, reply

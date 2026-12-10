@@ -760,20 +760,18 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
         auto& registry = flm::frontend::FrontendRegistry::instance();
         const auto provider = registry.generation_provider(plan.family, plan.info.value("frontend_provider", std::string()));
         const long long effective_ctx = flm::context_length_for(plan.info, ctx_length);
-        const long long calibrated_max_ctx =
-            plan.info.value("residency_max_ctx_len", plan.info.value("default_context_length", 0LL));
+        const long long default_ctx = plan.info.value("default_context_length", 0LL);
         const flm::residency::SettingsEligibility elig{
             .max_loaded_models = max_loaded_models,
             .builtin_frontend = provider == flm::backend::kBuiltinProviderId,
             .builtin_backend = plan.selection.provider == flm::backend::kBuiltinProviderId,
             .has_device = !flm::backend::device_for_backend(plan.selection.backend).empty(),
             .effective_ctx = effective_ctx,
-            .calibrated_max_ctx = calibrated_max_ctx,
+            .default_ctx = default_ctx,
             .prefix_slots = prefix_slots,
             .prefix_cache_mb = prefix_cache_mb,
             .prefix_min_gain = prefix_min_gain,
             .prefill_chunk_len_arg = prefill_chunk_len_arg,
-            .img_pre_resize = img_pre_resize,
         };
         std::uint64_t peak = 0;
         if (flm::residency::settings_calibrated(elig)) {
@@ -798,8 +796,9 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
         evict_chat(index);
         if (chat_models[peer]) {
             const auto available = available_host_mib();
-            if (const auto* reason = flm::residency::fallback_reason(
-                    available, peak, chat_models[peer]->calibrated, incoming_group, chat_models[peer]->residency_group)) {
+            const bool peer_ok = chat_models[peer]->calibrated &&
+                                 flm::residency::peers_compatible(incoming_group, chat_models[peer]->residency_group);
+            if (const auto* reason = flm::residency::fallback_reason(available, peak, peer_ok)) {
                 header_print("INFO", "Unloading idle " << chat_models[peer]->tag << ": " << reason);
                 evict_chat(peer);
             }

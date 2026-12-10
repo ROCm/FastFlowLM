@@ -1911,7 +1911,7 @@
             "4b": {
                 "supported_platforms": ["aie2p"],
                 "name": "Gemma3-4B-NPU2",
-                "residency_peak_mib": {"flm": 11264},
+                "residency_peak_mib": {"flm": 13312},
                 "residency_group": "gemma3",
                 "url": "https://huggingface.co/FastFlowLM/Gemma3-4B-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma3-4B-NPU2/tree/main",
