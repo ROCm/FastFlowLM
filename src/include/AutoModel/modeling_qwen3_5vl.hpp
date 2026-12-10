@@ -109,6 +109,7 @@ protected:
 
 public:
     Qwen3_5VL(flm_rt::device* npu_device_inst);
+    std::unique_ptr<AutoModel> make_prompt_renderer() const override;
 
     void load_model(std::string model_path, json model_inf, int default_context_length = -1, bool enable_preemption = false, const std::string& backend = "") override;
     //void toggle_enable_think() override;
@@ -139,6 +140,12 @@ public:
     }
     bool tools_enabled() const override {
         return this->enable_tool;
+    }
+    size_t prompt_trim_tokens(bool continue_final_message) const override {
+        return (continue_final_message || this->qwen4_template_) ? 0 : (this->enable_think ? 2 : 4);
+    }
+    size_t generate_engine_lead(bool continue_final_message) const override {
+        return (continue_final_message || this->qwen4_template_) ? 0 : 4;
     }
 
     /// \brief Configure a parameter with type-erased value
