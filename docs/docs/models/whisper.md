@@ -54,8 +54,12 @@ Full speed, accuracy and memory tables: [Whisper benchmarks](/docs/benchmarks/wh
 - **Tool Calling Support:** No
 - **Base Model:** [openai/whisper-medium](https://huggingface.co/openai/whisper-medium) (769M parameters, 24 encoder and
   24 decoder layers, 80 mel bins), weights in Q4_1 like `whisper-v3:turbo`
+- **Package:** [`Whisper-Medium-NPU2`](https://huggingface.co/FastFlowLM/Whisper-Medium-NPU2) (565 MiB; mirror on
+  [ModelScope](https://modelscope.cn/models/amd/Whisper-Medium-NPU2)). `flm pull whisper:medium` downloads it
+- **Languages:** the 99 languages of openai/whisper-medium; `language` and `prompt` work as with `whisper-v3:turbo`
 - **Max Context Length:** NA
 - **Default Context Length:** NA
+- **FastFlowLM:** 1.0.16 or later
 
 Measured on Ryzen AI 9 HX 370 (Strix Point), same FLEURS set as `whisper-v3:turbo` (84 files, 7 languages):
 
@@ -71,6 +75,25 @@ Measured on Ryzen AI 9 HX 370 (Strix Point), same FLEURS set as `whisper-v3:turb
 file about 2.3 times as long as with turbo. Its accuracy matches the original model in full precision (pooled
 10.00 % on the same files). Use it with
 `--asr whisper:medium` / `-a whisper:medium` in every command below.
+
+🧪 **Smoke test** (server mode, any short English recording):
+
+```shell
+flm serve --asr whisper:medium
+curl http://127.0.0.1:52625/v1/audio/transcriptions -F file=@clip.mp3 -F model=whisper -F response_format=verbose_json
+```
+
+Expected: the transcript, with segments that carry `start`/`end`, `avg_logprob`, `compression_ratio` and
+`no_speech_prob`.
+
+📝 **Note:**
+
+- Long audio is decoded like openai-whisper (FLM v1.0.16 or later, both Whisper models): a 30 s window whose text
+  repeats (compression ratio above 2.4), whose average log-probability is below -1.0, or that skips speech is
+  decoded again at temperature 0.2 to 1.0 with a fixed seed, so the same audio always gives the same text.
+- Audio FLM cannot decode (for example AAC/M4A) gets HTTP 415 with the reason.
+- `flm run ... --timestamps` prints the transcript of `/input <audio>` as `[mm:ss.mmm --> mm:ss.mmm]` lines.
+- A text-only build (`-DFLM_ENABLE_AUDIO=OFF`) has no Whisper models.
 
 ▶️ Run with FastFlowLM in PowerShell:  
 

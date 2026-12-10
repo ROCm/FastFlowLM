@@ -25,7 +25,7 @@ has_children: true
 - [LiquidAI/LFM](lfm/)
 - [Phi](phi/)
 - [Nanbeige](nanbeige/)
-- [Whisper](whisper/)
+- [Whisper](whisper/) (`whisper:medium` FLM v1.0.16 or later)
 - [EmbeddingGemma](embeddinggemma/)
 - [Decision 3.0 (d3)](d3/)
 - [SmolVLA](smolvla/)
