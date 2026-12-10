@@ -9,6 +9,15 @@
     "vision_common"
   ],
   "engines": {
+    "cohere_asr_npu": {
+      "families": [
+        "cohere-transcribe2"
+      ],
+      "models": [
+        "cohere-transcribe2:nano"
+      ],
+      "uses": []
+    },
     "d3_npu": {
       "families": [
         "d3"
@@ -248,6 +257,15 @@
       ],
       "models": [
         "minicpm-v-4.7:1b"
+      ],
+      "uses": []
+    },
+    "minicpm_v_4_7_q80_npu": {
+      "families": [
+        "minicpm-v-4.7-q80"
+      ],
+      "models": [
+        "minicpm-v-4.7-q80:1b"
       ],
       "uses": []
     },

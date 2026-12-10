@@ -55,10 +55,15 @@
 /// \brief entry points an OGA may lack; OgaFunctions holds null for each one it does not export
 /// \note OGA 0.17 exports no OgaGenerator_SnapshotState. The image-processor
 ///       entries are optional so a text-only API still resolves; a prompt that
-///       stages images checks them and names the one that is missing.
+///       stages images checks them and names the one that is missing. Without the
+///       three a batch needs (a search flag, OgaGenerator_GenerateNextToken and
+///       OgaGenerator_SetLogits) the engine runs no batch (OgaEngine::batch_limit).
 #define FLM_OGA_OPTIONAL_FUNCTIONS(X)                                              \
     X(generator_snapshot_state, OgaGenerator_SnapshotState)                        \
     X(generator_rewind_to, OgaGenerator_RewindTo)                                  \
+    X(generator_params_set_search_bool, OgaGeneratorParamsSetSearchBool)           \
+    X(generator_generate_next_token, OgaGenerator_GenerateNextToken)               \
+    X(generator_set_logits, OgaGenerator_SetLogits)                                \
     X(load_images_from_buffers, OgaLoadImagesFromBuffers)                          \
     X(destroy_images, OgaDestroyImages)                                            \
     X(create_multimodal_processor, OgaCreateMultiModalProcessor)                   \

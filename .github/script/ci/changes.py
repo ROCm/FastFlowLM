@@ -431,8 +431,9 @@ DEVKIT_DLL_NO_BUILD = re.compile(
 # staged or swapped for them (devkit_xclbin_plan.py maps them to no unit);
 # devkit-static still runs (devkit_catalog) for the copyright-notice check of
 # an added file. Only C/C++ sources: host.mk is parsed by make bitstream and
-# -includes host/*.d. minicpm_ocr/vision_overlay/ is left out: its bitstream
-# recipe writes and compares host/op_configs.hpp and host/overlay_layout.hpp.
+# -includes host/*.d. minicpm_ocr/vision_overlay/, MiniCPM_V_Q80/vision_overlay/,
+# MiniCPM_V_Q80/vision_overlay2/ and MiniCPM_V_Q80/prefill_overlay/ are left out: their bitstream recipes write and
+# compare host/op_configs.hpp and host/overlay_layout.hpp.
 # The regex is the shape; xclbin_no_bitstream() also requires host/ or
 # visualize.py to sit directly in the deepest build unit (build_units.json)
 # holding the file, so a unit named host, or a host/ inside a unit's kernel
@@ -440,7 +441,7 @@ DEVKIT_DLL_NO_BUILD = re.compile(
 XCLBIN = "flm-dev-kit/FLM_Xclbin/"
 BUILD_UNITS = f"{XCLBIN}build_units.json"
 XCLBIN_NO_BITSTREAM = re.compile(
-    r"^flm-dev-kit/FLM_Xclbin/(?!minicpm_ocr/vision_overlay/)(?:[^/]+/)+"
+    r"^flm-dev-kit/FLM_Xclbin/(?!minicpm_ocr/vision_overlay/|MiniCPM_V_Q80/vision_overlay2?/|MiniCPM_V_Q80/prefill_overlay/)(?:[^/]+/)+"
     r"(?:host/(?:[^/]+/)*[^/]+\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx|inl)|visualize\.py)$")
 
 
@@ -611,6 +612,7 @@ ENGINES = {
     ("minicpm_v_4_7", "minicpm_v"):          ("minicpm-v-4.7",),
     ("minicpm_v_4_7_moe", "minicpm_v_moe"): ("minicpm-v-4.7-moe",),
     ("minicpm_v_4_7_bf16", "minicpm_v_bf16"): ("minicpm-v-4.7-bf16",),
+    ("minicpm_v_4_7_q80", "minicpm_v_q80"):   ("minicpm-v-4.7-q80",),
     ("minicpm_ocr",):                        ("minicpm-ocr",),
     ("minicpm5_moe", "minicpm5"):            ("minicpm5",),
     # qwen4-dflash2 is the same engine and frontend with a draft package.
@@ -641,6 +643,8 @@ ENGINES = {
     # r2t2 (Confucius4-R2T2) runs on the qwen3_asr engine; qwen3_asr_stream is
     # its streaming frontend.
     ("qwen3_asr", "qwen3_asr_stream"):       ("r2t2",),
+    # Cohere Transcribe 2: its engine and its server frontend (src/common/cohere_asr).
+    ("cohere_asr",):                         ("cohere-transcribe2",),
     # A frontend with no engine library: its families run on oga-hipep alone.
     ("template_chat",):                      ("laguna", "nemotron-h", "step3.5"),
     # Built but registered for no catalog family.
@@ -669,6 +673,7 @@ FRONTEND_FAMILIES = {
 # Subsystems outside the per-engine layout, each serving one family.
 SUBSYSTEMS = (
     ("whisper engine", r"src/(common|include)/whisper/", ("whisper-v3",)),
+    ("cohere_asr frontend", r"src/(common|include)/cohere_asr/", ("cohere-transcribe2",)),
     ("embedding engine", r"src/(common|include)/AutoEmbeddingModel/|src/include/embedding_model\.hpp$",
      ("embed-gemma",)),
     ("decision engine", r"src/(common|include)/(decision|AutoDecisionModel)/"
@@ -676,8 +681,9 @@ SUBSYSTEMS = (
     # src/detail builds the gemma4e engine from source; gemma4e_flash
     # includes it.
     ("gemma4e engine source", r"src/detail/", ("gemma4e", "gemma4e-flash")),
-    # An oga-hipep header that the qwen3.5 frontend includes in every package.
-    ("header the qwen3.5 frontend includes", r"src/include/oga/oga_vision\.hpp$", ("qwen3.5",)),
+    # An oga-hipep header that the qwen3.5 and minicpm-v-4.7 frontends include in every package.
+    ("header the qwen3.5 and minicpm-v-4.7 frontends include", r"src/include/oga/oga_vision\.hpp$",
+     ("qwen3.5", "minicpm-v-4.7")),
 )
 
 # The oga-hipep backend, in the Windows XRT package only, runs on the GPU the

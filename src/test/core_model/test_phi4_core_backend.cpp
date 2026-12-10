@@ -87,7 +87,7 @@ void TestAContextPastTheLimitIsRefusedBeforeTheWeightsAreOpened() {
     RequireContains(RequireThrows<std::out_of_range>(
                         [&] { (void)flm::phi4::core_factory()(Context(p, flm::phi4::kCoreContextLimit + 1)); }),
                     "1..131072");
-    TEST_REQUIRE(fake_corelib::GetState().call_counts["ryzenai_corelib_create_model_from_path"] == 0);
+    TEST_REQUIRE(fake_corelib::GetState().call_counts["ryzenai_corelib_create_model_from_paths"] == 0);
 }
 
 }  // namespace
