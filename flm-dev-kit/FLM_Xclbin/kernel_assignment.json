@@ -619,8 +619,11 @@
       "kernels": {
         "attn.xclbin": "xclbins-generic_prefill_attention_attention_DH_128_GQA_1_4",
         "dequant.xclbin": "xclbins-Dequant_Q4_0_w128x512",
+        "dspark.xclbin": "xclbins-Inkling2_dflash2_layer",
         "layer.xclbin": "xclbins-LiquidAI_lfm3_npu_bin_LFM3_1_7B",
-        "mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GENERIC"
+        "lm_head_8.xclbin": "xclbins-LiquidAI_lfm3_lm_head_8_LFM3_1_7B",
+        "mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GENERIC",
+        "verify.xclbin": "xclbins-LiquidAI_lfm3_verify_decoding_LFM3_1_7B"
       }
     },
     "phi4-mini-it:4b": {

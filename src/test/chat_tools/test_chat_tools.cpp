@@ -2236,6 +2236,24 @@ void test_gemma4_tool_responses() {
     CHECK(threw);
 }
 
+
+// A tool turn whose text the template closes with no new model turn stays open for the model
+void test_gemma4_continue_tool_turn() {
+    std::printf("gemma4 prompt keeps a tool turn open after the assistant's text\n");
+    const std::string head = "<|turn>user\nList the files.<turn|>\n<|turn>model\n<|tool_call>call:ls{p:<|\"|>.<|\"|>}<tool_call|>"
+                             "<|tool_response>response:ls{value:<|\"|>a.txt<|\"|>}<tool_response|>";
+    // the assistant's text after its tool responses, closed: the turn end goes
+    CHECK_EQ(gemma4_continue_tool_turn(head + "Let me look.<turn|>\n"), head + "Let me look.");
+    // no text after the responses (Nemotron's template), the usual generation prompt, and a later
+    // closed user turn are left as they are
+    CHECK_EQ(gemma4_continue_tool_turn(head + "<turn|>\n"), head + "<turn|>\n");
+    CHECK_EQ(gemma4_continue_tool_turn(head), head);
+    const std::string user = head + "Done.<turn|>\n<|turn>user\nok<turn|>\n";
+    CHECK_EQ(gemma4_continue_tool_turn(user), user);
+    CHECK_EQ(gemma4_continue_tool_turn(user + "<|turn>model\n"), user + "<|turn>model\n");
+    CHECK_EQ(gemma4_continue_tool_turn("<|turn>user\nhi<turn|>\n"), "<|turn>user\nhi<turn|>\n");
+}
+
 } // namespace
 
 int main() {
@@ -2276,6 +2294,7 @@ int main() {
     test_inkling();
     test_penalty_free_spans();
     test_gemma4_template_messages();
+    test_gemma4_continue_tool_turn();
     test_gemma4_tool_responses();
     if (failures) {
         std::printf("%d check(s) failed\n", failures);

@@ -45,6 +45,20 @@ model_list open_stock() { return open_catalog("aie2p", {"flm"}); }
 /// \brief the catalog as a corelib build on the next generation reads it
 model_list open_core() { return open_catalog("dev04", {"flm", "core"}); }
 
+void test_lfm3_dspark_shares_the_base_package() {
+    auto models = open_stock();
+    const std::string tag = "lfm3-dspark:1.7b";
+    const std::string base = "lfm3:1.7b";
+    const auto info = models.get_model_info(tag).second;
+    TEST_REQUIRE(models.get_base_model(tag) == base);
+    TEST_REQUIRE(models.get_load_path(tag) == models.get_model_path(base));
+    TEST_REQUIRE(info.at("draft_model_path") == models.get_model_path(tag));
+    TEST_REQUIRE(info.at("xclbin_folder") == "LFM3-1.7B-NPU2");
+    TEST_REQUIRE(info.at("details").at("family") == "lfm3-dspark");
+    TEST_REQUIRE(!models.get_base_model(base));
+    TEST_REQUIRE(!open_core().is_model_supported(tag));
+}
+
 nlohmann::json read_json(const char* path) {
     std::ifstream stream(path);
     TEST_REQUIRE(stream.is_open());
@@ -1298,6 +1312,8 @@ int main() {
     RunTest(test_platform_helpers, "platform helpers");
     RunTest(test_shipped_catalog_is_well_formed,
             "shipped catalog is well formed");
+    RunTest(test_lfm3_dspark_shares_the_base_package,
+            "LFM3 DSpark shares base weights and kernels");
     RunTest(test_every_shipped_entry_has_a_capability_record,
             "every shipped entry has a capability record");
     RunTest(test_the_openai_listing_describes_the_source_in_use,

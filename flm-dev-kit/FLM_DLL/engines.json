@@ -178,10 +178,12 @@
     },
     "lfm3_npu": {
       "families": [
-        "lfm3"
+        "lfm3",
+        "lfm3-dspark"
       ],
       "models": [
-        "lfm3:1.7b"
+        "lfm3:1.7b",
+        "lfm3-dspark:1.7b"
       ],
       "uses": []
     },

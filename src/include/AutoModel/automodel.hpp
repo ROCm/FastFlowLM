@@ -397,8 +397,17 @@ protected:
 	void _shared_validate_capacity(std::size_t rendered_tokens, std::optional<int> requested) const;
 	buffer<bf16> _chunked_insert(chat_meta_info_t& meta_info, std::vector<int>& tokens, std::function<bool()> is_cancelled = [] { return false; }, void* payload = nullptr, int first_len_run = 0);
 	std::string _shared_generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled = [] { return false; });
+	/// \brief Use the normal streaming loop with an optional batched decoder.
+	/// \note The callback can decline with an empty result. It stops at EOS or the token budget
+	///       and leaves only its final sample pending in the engine.
+	std::string _shared_generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os,
+	                            std::function<bool()> is_cancelled,
+	                            const std::function<std::vector<int>(int, int)>& decode_batch);
 
 	/// \brief asked by _shared_generate after every decoded token; true ends the reply as a length stop
+	/// \note When _shared_generate runs with a decode_batch callback, this hook is only consulted at
+	///       batch boundaries after the committed batch drains; models requiring per-token stop checks
+	///       must not combine _stop_generation() with decode_batch.
 	virtual bool _stop_generation(const chat_meta_info_t& meta_info) const { (void)meta_info; return false; }
 
 	/// \brief Render the chat template for a request
