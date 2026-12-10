@@ -12,6 +12,9 @@
 #include "inkling_filter.hpp"
 #include "AutoEmbeddingModel/all_embedding_model.hpp"
 #include "build_features.hpp"
+#ifndef FLM_NO_AUDIO
+#include "segment_printer.hpp"
+#endif
 #include <iostream>
 #include <sstream>
 #include <filesystem>
@@ -42,7 +45,7 @@ std::map<std::string, runner_cmd_t> cmd_map = {
 Runner::Runner(model_list& supported_models, ModelDownloader& downloader, program_args_t& args,
                flm_rt::device* npu_device)
     : tag(args.model_tag), modelscope(args.modelscope), asr(args.asr), asr_tag(args.asr_tag),
-      embed(args.embed), supported_models(supported_models), downloader(downloader),
+      timestamps(args.timestamps), embed(args.embed), supported_models(supported_models), downloader(downloader),
       npu_device_inst(npu_device), power_mode(args.power_mode), preemption(args.preemption),
       backend(args.backend), img_pre_resize(args.img_pre_resize) {
 
@@ -134,6 +137,9 @@ Runner::Runner(model_list& supported_models, ModelDownloader& downloader, progra
         else {
             header_print("FLM", "The loaded model (" + this->tag + ") already supports ASR. No additional ASR model is needed.");
         }
+    }
+    if (this->timestamps && !this->whisper_engine) {
+        header_print("Warning", "--timestamps is ignored: only a Whisper ASR model (-a whisper-v3:turbo or -a whisper:medium) gives timed segments");
     }
 #else
     if (this->asr) {
@@ -307,10 +313,21 @@ void Runner::run() {
                             continue;
                         }
                         this->whisper_engine->load_audio(filename);
-                        std::cout << "Audio content: " << std::flush;
-                        std::pair<std::string, std::string> audio_result = this->whisper_engine->generate(Whisper::whisper_task_type_t::e_transcribe, true, false, std::cout);
-                        audio_context = audio_result.first;
-                        std::cout << std::endl;
+                        std::pair<std::string, std::string> audio_result;
+                        if (this->timestamps) {
+                            std::cout << "Audio content:" << std::endl;
+                            transcript::SegmentPrinter segment_printer(std::cout, this->whisper_engine->audio_duration());
+                            std::ostream segment_stream(&segment_printer);
+                            audio_result = this->whisper_engine->generate(Whisper::whisper_task_type_t::e_transcribe, true, true, segment_stream);
+                            segment_printer.finish();
+                            audio_context = transcript::strip_time_stamps(audio_result.first);
+                        }
+                        else {
+                            std::cout << "Audio content: " << std::flush;
+                            audio_result = this->whisper_engine->generate(Whisper::whisper_task_type_t::e_transcribe, true, false, std::cout);
+                            audio_context = audio_result.first;
+                            std::cout << std::endl;
+                        }
                         input = "Audio content (" + audio_result.second + "): " + audio_context + "\n";
                     }
                     else {

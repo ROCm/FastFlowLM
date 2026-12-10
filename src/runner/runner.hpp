@@ -55,6 +55,7 @@ class Runner {
         bool asr;
         std::string asr_tag;
         bool asr_supported;
+        bool timestamps;
         bool embed;
         model_list supported_models;
         ModelDownloader& downloader;

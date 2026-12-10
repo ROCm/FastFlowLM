@@ -557,6 +557,19 @@ See [Raw RGB Images](https://fastflowlm.com/docs/instructions/server/raw_rgb_ima
 flm run gemma3:4b --asr whisper-v3:turbo  # Load Whisper (whisper-large-v3-turbo) in the background and load the LLM (gemma3:4b) concurrently.
 ```
 
+Then `/input clip.mp3 <follow-up prompt>` (`.wav`, `.mp3`, `.ogg`, `.m4a`) prints the transcript after `Audio content:` and sends it to the LLM with your prompt.
+
+Add `--timestamps` to print the transcript as timed segments instead, like the openai-whisper CLI (`MM:SS.mmm`, with hours from one hour on):
+```shell
+flm run gemma3:4b --asr whisper:medium --timestamps
+```
+```text
+Audio content:
+[00:00.000 --> 00:04.200]  The first sentence.
+[00:04.200 --> 00:07.900]  The second sentence.
+```
+Each line shows up when the next segment starts; the last one when the clip is done. The LLM still gets the plain text, without times. `--timestamps` works only with `flm run` and a Whisper `--asr` model (`whisper-v3:turbo`, `whisper:medium`). A model that takes audio by itself (Gemma 4, `r2t2:1.7b`) has no segments: there the flag is ignored, with a one-line warning at start-up. A text-only build (`FLM_ENABLE_AUDIO=OFF`) refuses the flag. For timed segments from the server, ask `/v1/audio/transcriptions` for `response_format` `verbose_json`, `srt` or `vtt`.
+
 #### Server mode
 ```shell
 flm serve gemma3:4b --asr whisper-v3:turbo  # Background-load Whisper and initialize the LLM (gemma3:4b) concurrently.
