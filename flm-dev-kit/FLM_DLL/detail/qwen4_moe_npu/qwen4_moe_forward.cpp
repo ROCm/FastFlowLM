@@ -231,6 +231,77 @@ void mm_tile(float* y, int ldy, const float* tile, int K, const float* x, int ld
     }
 }
 
+/// \brief mm_tile() of one row block with the weights decoded in registers, not through the tile (a few tokens: the
+///        tile's store and reload cost more than the products): the same values, summed in the same order
+template <int NT, bool Q4K>
+void mm_direct(float* y, int ldy, const qmat& w, int rb, const float* x, int ldx) {
+    __m512 acc[NT][2];
+    for (int i = 0; i < NT; i++) acc[i][0] = acc[i][1] = _mm512_setzero_ps();
+    for (int cb = 0; cb < w.col_blocks(); cb++) {
+        const u8* blk = w.block(rb, cb);
+        const float* xb = x + (size_t)cb * QCOLS;
+        __m512 sc[2], mn[2];
+        __m512 S0, S1, M0, M1;
+        if constexpr (Q4K) {
+            const u16* S = reinterpret_cast<const u16*>(blk + 4608);
+            const u16* M = reinterpret_cast<const u16*>(blk + 4672);
+            S0 = load_bf16x16(S), S1 = load_bf16x16(S + 16), M0 = load_bf16x16(M), M1 = load_bf16x16(M + 16);
+        }
+        for (int g = 0; g < 8; g++) {
+            if constexpr (Q4K) {
+                const __m128i* sp = reinterpret_cast<const __m128i*>(blk + g * 32);
+                const __m128i* mp = reinterpret_cast<const __m128i*>(blk + 256 + g * 32);
+                sc[0] = _mm512_mul_ps(S0, _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(sp))));
+                sc[1] = _mm512_mul_ps(S1, _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(sp + 1))));
+                mn[0] = _mm512_mul_ps(M0, _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(mp))));
+                mn[1] = _mm512_mul_ps(M1, _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(mp + 1))));
+            } else {
+                const u16* d = reinterpret_cast<const u16*>(blk);
+                sc[0] = load_bf16x16(d + g * 32);
+                sc[1] = load_bf16x16(d + g * 32 + 16);
+            }
+            for (int c = g * 32; c < g * 32 + 32; c++) {
+                __m512 w0, w1;
+                if constexpr (Q4K) {
+                    const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 512 + c * 16));
+                    const __m128i lo = _mm_and_si128(b, _mm_set1_epi8(0x0F));
+                    const __m128i hi = _mm_and_si128(_mm_srli_epi16(b, 4), _mm_set1_epi8(0x0F));
+                    w0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_unpacklo_epi8(lo, hi))), sc[0], mn[0]);
+                    w1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_unpackhi_epi8(lo, hi))), sc[1], mn[1]);
+                } else {
+                    const __m128i* p = reinterpret_cast<const __m128i*>(blk + 512 + c * 32);
+                    w0 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(p))), sc[0]);
+                    w1 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(p + 1))), sc[1]);
+                }
+                for (int i = 0; i < NT; i++) {
+                    const __m512 xv = _mm512_set1_ps(xb[(size_t)i * ldx + c]);
+                    acc[i][0] = _mm512_fmadd_ps(xv, w0, acc[i][0]);
+                    acc[i][1] = _mm512_fmadd_ps(xv, w1, acc[i][1]);
+                }
+            }
+        }
+    }
+    for (int i = 0; i < NT; i++) {
+        _mm512_storeu_ps(y + (size_t)i * ldy, acc[i][0]);
+        _mm512_storeu_ps(y + (size_t)i * ldy + 16, acc[i][1]);
+    }
+}
+
+template <bool Q4K>
+void mm_direct_t(float* y, int ldy, const qmat& w, int rb, const float* x, int ldx, int T) {
+    switch (T) {
+        case 8: mm_direct<8, Q4K>(y, ldy, w, rb, x, ldx); break;
+        case 7: mm_direct<7, Q4K>(y, ldy, w, rb, x, ldx); break;
+        case 6: mm_direct<6, Q4K>(y, ldy, w, rb, x, ldx); break;
+        case 5: mm_direct<5, Q4K>(y, ldy, w, rb, x, ldx); break;
+        case 4: mm_direct<4, Q4K>(y, ldy, w, rb, x, ldx); break;
+        case 3: mm_direct<3, Q4K>(y, ldy, w, rb, x, ldx); break;
+        case 2: mm_direct<2, Q4K>(y, ldy, w, rb, x, ldx); break;
+        case 1: mm_direct<1, Q4K>(y, ldy, w, rb, x, ldx); break;
+        default: break;
+    }
+}
+
 /// \brief one matmul of a batch: y[T][w.N] (row stride ldy) = x[T][w.K] (row stride ldx) W^T
 struct mm_job {
     qmat w;
@@ -291,10 +362,17 @@ void qmm(const std::vector<mm_job>& jobs_in) {
         for (int rb = 0; rb < jobs[j].w.row_blocks(); rb++) work.emplace_back(j, rb);
     }
     if (work.empty()) return;
+    // Q4M_QMM_DIRECT=0: every job through the tile
+    static const bool direct = [] { const char* e = std::getenv("Q4M_QMM_DIRECT"); return !e || std::atoi(e) != 0; }();
     par_dynamic((int64_t)work.size(), [&](int64_t i, int) {
-        float* const tile = qmm_tile(kmax);
         const mm_job& jb = jobs[work[i].first];
         const int rb = work[i].second;
+        if (direct && jb.T <= 8) {
+            if (jb.w.fmt == qfmt::q4k) mm_direct_t<true>(jb.y + (size_t)rb * QROWS, jb.ldy, jb.w, rb, jb.x, jb.ldx, jb.T);
+            else mm_direct_t<false>(jb.y + (size_t)rb * QROWS, jb.ldy, jb.w, rb, jb.x, jb.ldx, jb.T);
+            return;
+        }
+        float* const tile = qmm_tile(kmax);
         for (int cb = 0; cb < jb.w.col_blocks(); cb++) decode_block(tile + (size_t)cb * QCOLS * QROWS, jb.w.block(rb, cb), jb.w.fmt);
         mm_tile(jb.y + (size_t)rb * QROWS, jb.ldy, tile, jb.w.K, jb.x, jb.ldx, jb.T);
     });
