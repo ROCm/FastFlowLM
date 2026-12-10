@@ -896,7 +896,7 @@ class q4_proj_engine:
         self.main_mt = proj_assemble_weight_x(MTs[1], ctx, model_config)
         
         
-    def route(self):
+    def route(self, connect_x_broadcast: bool = True):
         # connect IT to MT
         for i in range(len(self.MTs)):
             connect_port(self.ITs[i].MM2S[0], self.MTs[i].S2MM[4])
@@ -907,10 +907,11 @@ class q4_proj_engine:
             for j in range(len(self.CTs[i])):
                 connect_port(self.MTs[i].MM2S[j], self.CTs[i][j].S2MM[1])
 
-        # connect x broadcast to all CTs
-        for i in range(len(self.CTs)):
-            for j in range(len(self.CTs[i])):
-                connect_port(self.main_mt.x_out, self.CTs[i][j].S2MM[0])
+        # connect x broadcast to all CTs (disabled when lora_a_tile sits inline on x_out)
+        if connect_x_broadcast:
+            for i in range(len(self.CTs)):
+                for j in range(len(self.CTs[i])):
+                    connect_port(self.main_mt.x_out, self.CTs[i][j].S2MM[0])
 
         # collect y from two columns to each pure assemble mt
         for i in range(len(self.proj_cores)):
