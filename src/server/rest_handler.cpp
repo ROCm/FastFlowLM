@@ -3637,6 +3637,10 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
         send_response(response);
         //this->whisper_engine->clear_context();
     }
+    catch (const Whisper::undecodable_audio& e) {
+        // as the Cohere path: 415 with the decoder's reason
+        send_response({{"error", {{"message", e.what()}, {"type", "invalid_request_error"}, {"code", 415}}}});
+    }
     catch (const std::exception& e) {
         send_response(ExceptionResponse(e));
     }

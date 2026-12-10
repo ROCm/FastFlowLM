@@ -23,6 +23,9 @@
 #include "buffer.hpp"
 #include "tensor_2d.hpp"
 #include "audio/audio_reader.hpp"
+#include "audio/audio_decoder.hpp"
+#include <fstream>
+#include <iterator>
 #include <immintrin.h>  // For AVX intrinsics
 
 // Decoding, downmix and resampling go through AudioReader. Whisper expects
@@ -30,14 +33,15 @@
 // through 16-bit PCM exactly as the previous FFmpeg path did (swresample's
 // float -> s16 conversion, then s16 / 32768), so Whisper sees the same input
 // it always has.
-static std::vector<float> load_whisper_audio(AudioReader& reader, const uint8_t* data, size_t size,
-                                             const std::string& what) {
+static std::vector<float> load_whisper_audio(const std::vector<uint8_t>& bytes) {
     constexpr int TARGET_SAMPLE_RATE = 16000;
+    AudioReader reader;
     audio_data_t audio;
-    const bool ok = data ? reader.load_audio_from_memory(data, size, audio, TARGET_SAMPLE_RATE, MonoDownmixMode::MEAN)
-                         : reader.load_audio(what, audio, TARGET_SAMPLE_RATE, MonoDownmixMode::MEAN);
-    if (!ok) {
-        throw std::runtime_error("Could not decode audio " + what);
+    if (!reader.load_audio_from_memory(bytes.data(), bytes.size(), audio, TARGET_SAMPLE_RATE, MonoDownmixMode::MEAN)) {
+        std::string reason;
+        audio::probe_audio_file(bytes.data(), bytes.size(), reason);
+        throw Whisper::undecodable_audio("the audio file could not be decoded: " +
+                                         (reason.empty() ? std::string("unknown reason") : reason));
     }
     for (float& s : audio.samples) {
         const long q = std::lrint(s * 32768.0f);
@@ -47,13 +51,16 @@ static std::vector<float> load_whisper_audio(AudioReader& reader, const uint8_t*
 }
 
 std::vector<float> Whisper::_load_audio(std::string& filename) {
-    AudioReader reader;
-    return load_whisper_audio(reader, nullptr, 0, filename);
+    std::ifstream file(filename, std::ios::binary);
+    if (!file.is_open()) {
+        throw undecodable_audio("could not open the audio file " + filename);
+    }
+    const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    return load_whisper_audio(bytes);
 }
 
 std::vector<float> Whisper::_load_audio(std::vector<uint8_t>& audio_data) {
-    AudioReader reader;
-    return load_whisper_audio(reader, audio_data.data(), audio_data.size(), "data");
+    return load_whisper_audio(audio_data);
 }
 
 static float hann_window[400] = {

@@ -207,6 +207,11 @@ public:
         e_transcribe = 1
     } whisper_task_type_t;
 
+    /// the audio is in no format the audio decoder reads; what() gives the decoder's reason (the server answers 415)
+    struct undecodable_audio : std::invalid_argument {
+        using std::invalid_argument::invalid_argument;
+    };
+
     Whisper(flm_rt::device* npu_device_inst);
 
     void load_model(std::string model_path, nlohmann::ordered_json model_inf, bool enable_preemption = false);

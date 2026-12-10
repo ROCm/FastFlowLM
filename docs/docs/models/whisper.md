@@ -170,6 +170,9 @@ the duration and timed segments. As in openai-whisper, every segment carries the
 decoded in: `seek` (the window start, in 10 ms steps), `temperature`, `avg_logprob`, `compression_ratio` and
 `no_speech_prob`, plus its own `tokens` (the timestamp tokens around the text included).
 
+**Audio formats**: WAV, FLAC, MP3, Ogg (Vorbis, Opus, FLAC) and WebM/Matroska (Opus). A file that cannot be decoded
+(empty, not audio, AAC in `.m4a`) is answered with HTTP 415 and the decoder's reason.
+
 ```python
 with open("audio.mp3", "rb") as f:
     resp = client.audio.transcriptions.create(model="whisper-v3", file=f, response_format="verbose_json")
