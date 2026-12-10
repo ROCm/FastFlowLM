@@ -864,6 +864,13 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
 std::optional<json> RestHandler::generation_model_error(const std::string& model_tag) {
     if (model_tag == "model-faker") return std::nullopt;
     const auto tag = supported_models.rectify_model_tag(model_tag);
+#ifdef FLM_NO_AUDIO
+    if (supported_models.is_audio_model_left_out(tag)) {
+        return json{{"error", {{"message", "Model '" + tag + "' is a speech-to-text model: " + flm::kNoAudioMessage},
+                               {"type", "invalid_request_error"},
+                               {"param", "model"}, {"code", 400}}}};
+    }
+#endif
     if (!supported_models.is_model_supported(tag)) return UnknownModelResponse(model_tag);
     if (is_embedding_model(supported_models.get_model_info(tag).second)) {
         return json{{"error", {{"message", "Model '" + tag + "' is an embedding model, not a generation model."},
@@ -1340,6 +1347,14 @@ void RestHandler::handle_chat(const json& request,
             return;
         }
         nlohmann::ordered_json messages = request.at("messages");
+#ifdef FLM_NO_AUDIO
+        for (const auto& message : messages) {
+            if (message.is_object() && has_value(message, "audios") && !message.at("audios").empty()) {
+                send_response(OllamaErrorResponse(flm::error_model::make_error(400, flm::kNoAudioMessage, "messages")));
+                return;
+            }
+        }
+#endif
         bool stream = request.value("stream", false);
         std::string model = request.value("model", current_chat_tag());
         const std::string request_backend = request.value("backend", std::string());
@@ -1492,6 +1507,9 @@ void RestHandler::handle_version(const json& request,
     std::string version = __FLM_VERSION__;
     
     json response = {{"version", version}};
+#ifdef FLM_NO_AUDIO
+    response["audio"] = false;
+#endif
     send_response(response);
 }
 

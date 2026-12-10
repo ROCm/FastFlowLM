@@ -10,6 +10,7 @@
 #include "runner.hpp"
 #include "server.hpp"
 #include "model_list.hpp"
+#include "build_features.hpp"
 #include "AutoModel/model_backend.hpp"
 #include "AutoModel/model_frontend.hpp"
 #include "AutoModel/local_model_entry.hpp"
@@ -630,11 +631,19 @@ static int run_flm(int argc, char* argv[]) {
     }
 
     if (parsed_args.command == "version") {
+#ifdef FLM_NO_AUDIO
+        if (parsed_args.json_output) {
+            std::cout << "{ \"version\": \"" << __FLM_VERSION__ << "\", \"audio\": false }" << std::endl;
+        } else {
+            std::cout << "FLM v" << __FLM_VERSION__ << " (text-only build: no audio)" << std::endl;
+        }
+#else
         if (parsed_args.json_output) {
             std::cout << "{ \"version\": \"" << __FLM_VERSION__ << "\" }" << std::endl;
         } else {
             std::cout << "FLM v" << __FLM_VERSION__ << std::endl;
         }
+#endif
         return 0;
     }
 
@@ -753,6 +762,12 @@ static int run_flm(int argc, char* argv[]) {
 
     if (parsed_args.command == "run" || parsed_args.command == "serve" || parsed_args.command == "pull" || parsed_args.command == "remove" || parsed_args.command == "check" || parsed_args.command == "bench") {
         parsed_args.model_tag = availble_models.rectify_model_tag(parsed_args.model_tag);
+#ifdef FLM_NO_AUDIO
+        if (availble_models.is_audio_model_left_out(parsed_args.model_tag)) {
+            header_print("ERROR", parsed_args.model_tag << " is a speech-to-text model, not in this build: " << flm::kNoAudioMessage);
+            return 1;
+        }
+#endif
       if (parsed_args.model_tag != "model-faker" && (!availble_models.is_model_supported(parsed_args.model_tag))) {
             header_print("ERROR", "Model not found: " << parsed_args.model_tag << "; Please check with `flm list` and try again.");
             return 1;
@@ -765,6 +780,12 @@ static int run_flm(int argc, char* argv[]) {
             auto [resolved_tag, info] = availble_models.get_model_info(tag);
             return info.value("details", nlohmann::json::object()).value("family", std::string());
         };
+#ifdef FLM_NO_AUDIO
+        if (parsed_args.asr) {
+            header_print("ERROR", "--asr: " << flm::kNoAudioMessage);
+            return 1;
+        }
+#endif
         if (parsed_args.asr) {
             if (!availble_models.is_model_supported(parsed_args.asr_tag)) {
                 header_print("ERROR", "ASR model not found: " << parsed_args.asr_tag << "; Please check with `flm list` and try again.");

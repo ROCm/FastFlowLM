@@ -291,6 +291,8 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
             std::function<void(const json&, bool)> send_streaming_response,
             std::shared_ptr<HttpSession> session,
             std::shared_ptr<CancellationToken> cancellation_token) {
+                json request_json;
+#ifndef FLM_NO_AUDIO
                 std::map<std::string, MultipartPart> parts;
                 try {
                     parts = parse_multipart(req);
@@ -299,7 +301,6 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
                         400, std::string("the request must be multipart/form-data with a \"file\" field: ") + e.what()));
                     return;
                 }
-                json request_json;
                 request_json["model"] = parts["model"].content;
                 request_json["file"] = parts["file"].content;
                 for (const char* field : {"language", "prompt", "response_format", "stream", "chunk_size_ms", "lookahead_ms", "unfixed_token_num"}) {
@@ -308,6 +309,7 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
                         request_json[field] = it->second.content;
                     }
                 }
+#endif
                 rest_handler->handle_openai_audio_transcriptions(request_json, send_response, send_streaming_response, cancellation_token);
         });
 
