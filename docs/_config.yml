@@ -207,6 +207,8 @@ docs_nav:
         url: "/docs/benchmarks/hy-memory_results/"
       - label: MiniCPM-V 4.7
         url: "/docs/benchmarks/minicpm-v-4.7_results/"
+      - label: MiniCPM-OCR
+        url: "/docs/benchmarks/minicpm-ocr_results/"
       - label: MiniCPM5
         url: "/docs/benchmarks/minicpm5_results/"
       - label: Nemotron Bolt
