@@ -38,8 +38,9 @@ inline constexpr int RTP_ACT_BITS = mm_img::RTP_ACT_BITS, RTP_TILES_BITS = mm_im
                      ACT_GELU = mm_img::ACT_GELU, ACT_SILU = mm_img::ACT_SILU, ACT_SIGMOID = mm_img::ACT_SIGMOID; // iron/mm_design.py
 inline constexpr float GELU_CLAMP = 3.7f;
 inline constexpr int GELU_DEGREE = 5;
-inline constexpr float GELU_Q[GELU_DEGREE + 1] = {0.398722247f,  -0.065562836f, 0.009000842f,
-                                                  -0.000802722f, 4.0061059e-05f, -8.3324317e-07f};
+// s(+-GELU_CLAMP) = 1 / 0 pinned (asm/gen_mm_xr_gelu_asm.py): no leak past the clamp
+inline constexpr float GELU_Q[GELU_DEGREE + 1] = {3.9788795105e-01f,  -6.4352570457e-02f, 8.5074235447e-03f,
+                                                  -7.2033339386e-04f, 3.4023527585e-05f,  -6.7189269684e-07f};
 inline constexpr int LANES = 32;                 // fp32 lanes of a GELU vector
 inline constexpr int ROWS = 64, N_TILE = 64;     // a tile (the MMAC tile of the leaf)
 inline constexpr int ROW_VECS = N_TILE / LANES;

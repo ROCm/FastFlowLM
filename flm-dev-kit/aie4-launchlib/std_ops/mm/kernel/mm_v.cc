@@ -14,7 +14,7 @@ inline constexpr int LANES = 32;
 inline constexpr int ROWS = 64, N_TILE = 64;
 inline constexpr int GELU_BATCH = 4;
 inline constexpr int GELU_BATCHES = (ROWS * (N_TILE / LANES)) / GELU_BATCH; // 32 exact
-inline constexpr float GELU_Q5 = -8.3324317e-07f;
+inline constexpr float GELU_Q5 = -6.7189269684e-07f;
 
 alignas(128) static float gelu_q5[LANES];
 

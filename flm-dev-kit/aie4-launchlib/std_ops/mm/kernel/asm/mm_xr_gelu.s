@@ -13,11 +13,11 @@ mm_xr_gelu:
 	movx	r8, #794
 	movxm	r17, #0xc06ccccd
 	movxm	r18, #0x406ccccd
-	movxm	r0, #0x3828073c
-	movxm	r1, #0xba526dc3
-	movxm	r2, #0x3c137845
-	movxm	r3, #0xbd8645cf
-	movxm	r4, #0x3ecc2553
+	movxm	r0, #0x380eb47c
+	movxm	r1, #0xba3cd4c1
+	movxm	r2, #0x3c0b62b8
+	movxm	r3, #0xbd83cb48
+	movxm	r4, #0x3ecbb7f8
 	movxm	r6, #0x3f000000
 	movxm	ls, #mm_xr_gelu_loop
 	movxm	le, #mm_xr_gelu_lend

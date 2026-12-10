@@ -7,8 +7,10 @@ Function (C ABI):
     extern "C" void mm_xr_gelu(const float *sums /*p0*/, bfloat16 *y /*p1*/, const float *q5_vec /*p2*/,
                                float *scratch /*p3*/, int batches /*r0*/);
 y = bf16(GELU(sums)) for 4 x `batches` vectors of 32 fp32 (128 vectors = 32 batches exact; sums: 128 B/vec, y: 64 B/vec).
-Degree-5 Chebyshev polynomial on [-3.7, 3.7]: xc = min(max(x, lo), hi); u = xc*xc; p = q5; p = q_k + u*p for k = 4..0;
-s = 0.5 + xc*p; y = x*s (N(0,1) rel 3.56e-4, cos 0.9999999 — 5x below bf16 floor).
+Degree-5 polynomial on [-3.7, 3.7]: xc = min(max(x, lo), hi); u = xc*xc; p = q5; p = q_k + u*p for k = 4..0;
+s = 0.5 + xc*p; y = x*s. Least squares fit of the tanh GELU gate with s(3.7) = 1 pinned (so s(-3.7) = 0): past the
+clamp y is x or 0 exactly (an unpinned fit leaks s(-3.7) = 6e-4, -6e-4 * |x| on big negative inputs: SigLIP's outlier
+channels pull the MiniCPM-V image logits to cos 0.989). Max |y err| 1.6e-3 on |x| <= 4.
 `q5_vec` (p2) points to one 32-float vector of q5 (128 B aligned); all other constants (lo, hi, q4..q0, 0.5) are loaded
 as immediate scalar constants via movxm in the prolog. `scratch` is unused (xc stashed in cmal0..3). batches >= GEN (4).
 
@@ -27,14 +29,14 @@ DEG = 5
 II, GEN = int(os.environ.get("VM_GELU_II", 40)), 4
 
 CLAMP = 3.7
-# Exact fp32 Chebyshev degree-5 coefficients on [-3.7, 3.7]
+# Degree-5 coefficients on [-3.7, 3.7], s(+-3.7) = 1 / 0 pinned
 Q = [
-    0.3987222466677134,    # q0
-    -0.06556283575551089,  # q1
-    0.009000842008561931,  # q2
-    -0.0008027219842771889,# q3
-    4.0061058898991066e-05,# q4
-    -8.332431667401642e-07,# q5 (loaded via vldb [p2, #0])
+    3.9788795105e-01,   # q0
+    -6.4352570457e-02,  # q1
+    8.5074235447e-03,   # q2
+    -7.2033339386e-04,  # q3
+    3.4023527585e-05,   # q4
+    -6.7189269684e-07,  # q5 (loaded via vldb [p2, #0])
 ]
 
 
