@@ -9,7 +9,9 @@
 #include "avx512_util.hpp"
 #include "gemma4e_audio.hpp"
 #include "embedding_q8_0.hpp"
+#include "gemma4e_lora_adapter.hpp"
 #include "gemma4e_prefill.hpp"
+#include <unordered_map>
 
 struct gemma4e_flash::Impl{
     /// @brief constexprs
@@ -120,6 +122,33 @@ struct gemma4e_flash::Impl{
     int current_context_length;
 
     int checkpoint_context_length;
+
+    // Gemma4-E4B LoRA / resident multi-LoRA state (lazily initialized on first adapter load)
+    npu_app_manager* lora_layer_app_manager = nullptr;
+    npu_app lora_layer_pre_load;
+    flm_rt::runlist lora_layers_run;
+    std::unordered_map<uint64_t, npu_app> lora_layer_apps;
+
+    struct resident_lora_slot {
+        std::string id;
+        std::unique_ptr<gemma4e_lora_adapter> adapter;
+    };
+    std::vector<resident_lora_slot> resident_lora_slots;
+    std::string active_lora_id;
+    gemma4e_lora_adapter* active_lora = nullptr;
+
+    static uint64_t _lora_app_key(gemma4e_layer_type_t type, int rank_blocks, uint32_t enable_mask) {
+        return (static_cast<uint64_t>(static_cast<uint32_t>(type)) << 40) |
+               (static_cast<uint64_t>(static_cast<uint32_t>(rank_blocks)) << 32) |
+               static_cast<uint64_t>(enable_mask);
+    }
+    void _ensure_lora_xclbin();
+    npu_app& _get_lora_app(gemma4e_layer_type_t type, int rank_blocks, uint32_t enable_mask);
+    void load_lora_adapter(const std::string& path);
+    void register_lora_adapter(const std::string& id, const std::string& path);
+    bool select_lora_adapter(const std::string& id);
+    std::string active_lora_adapter() const;
+    std::vector<resident_lora_info> resident_lora_adapters() const;
 
     /// @brief  initialize the qwen_npu
     /// @param config

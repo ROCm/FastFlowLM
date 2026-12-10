@@ -1,3 +1,5 @@
+<!-- Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved. -->
+
 # FastFlowLM LoRA Packages
 
 Convert a Hugging Face PEFT LoRA adapter into the FastFlowLM NPU package format

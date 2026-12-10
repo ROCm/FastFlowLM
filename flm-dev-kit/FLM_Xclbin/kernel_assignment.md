@@ -491,6 +491,7 @@ the sliding-window CU, so the array is never reconfigured mid-layer.
 | `audio_conv1d.xclbin` | `xclbins-Gemma4_conv1d_prefill` | Peano |
 | `fused_prefill.xclbin` | `xclbins-Gemma4_fused_prefill` | Peano |
 | `layer.xclbin` | `xclbins-Gemma4_decoding_GEMMA4_E4B` | Peano |
+| `layer_lora.xclbin` | `xclbins-Gemma4_decoding_GEMMA4_E4B_LORA` | Peano |
 | `lm_head.xclbin` | `xclbins-Gemma4_lm_head_npu_bin_GEMMA4_E4B` | Peano |
 | `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_GEMMA4_E4B-VISION-ATTENTION` | Peano |
 | `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM` | Peano |

@@ -15,6 +15,9 @@
 /// them in rather than redefining them: the application builds one
 /// gemma4e_image_payload_t and hands it to either engine.
 #pragma once
+#include <string>
+#include <vector>
+#include "lora/lora_types.hpp"
 #include "models/gemma4e/flm/aie2p/gemma4e_npu.hpp"
 
 class gemma4e_flash : public causal_lm{
@@ -65,6 +68,15 @@ public:
 
     int checkpoint() override;
     int restore() override;
+
+    // Gemma4-E4B LoRA / resident multi-LoRA controls
+    void load_lora_adapter(const std::string& path);
+    void register_lora_adapter(const std::string& id, const std::string& path);
+    /// \brief Select a resident adapter by ID; empty ID selects Base.
+    /// \return true when the active selection changed.
+    bool select_lora_adapter(const std::string& id);
+    std::string active_lora_adapter() const;
+    std::vector<resident_lora_info> resident_lora_adapters() const;
 
     // parameters for vision preprocessing in Gemma4e
     unsigned int GEMMA4E_VISION_MAX_POSITION_EMBEDDINGS;

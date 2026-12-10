@@ -357,6 +357,14 @@ public:
     /// \brief Single-turn (every insert() starts over), so the server rejects
     ///        continue_final_message for it; Gemma4e's true is not inherited.
     bool supports_continue_final_message() const override { return false; }
+
+    bool supports_lora() const override;
+    bool supports_resident_lora() const override;
+    void load_lora_adapter(const std::string& path) override;
+    void register_lora_adapter(const std::string& id, const std::string& path) override;
+    bool select_lora_adapter(const std::string& id) override;
+    std::string active_lora_adapter() const override;
+    std::vector<resident_lora_info> resident_lora_adapters() const override;
 };
 
 
