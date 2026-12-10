@@ -1763,10 +1763,14 @@ void route(const layer_weights& L, const float* x, int T, int* top, float* topw)
     constexpr int RB = 4, EB = 4;   // tokens, 16-expert vectors
     static const bool blk = [] { const char* e = std::getenv("Q4M_ROUTE_BLK"); return !e || std::atoi(e) != 0; }();
     std::vector<float> lgs(blk && T >= 2 * RB ? (size_t)T * NE : 0);
+    // parts: a block of RB tokens x a block of EB vectors (Q4M_ROUTE_SPLIT=0: a part per token block, every expert)
+    static const bool split = [] { const char* e = std::getenv("Q4M_ROUTE_SPLIT"); return !e || std::atoi(e) != 0; }();
+    constexpr int NEB = NE / 16 / EB;
     if (!lgs.empty())
-        par_for((T + RB - 1) / RB, [&](int b) {
-            const int t0 = b * RB, nt = std::min(RB, T - t0);
-            for (int e0 = 0; e0 < NE / 16; e0 += EB) {
+        par_for((T + RB - 1) / RB * (split ? NEB : 1), [&](int p) {
+            const int b = split ? p / NEB : p, t0 = b * RB, nt = std::min(RB, T - t0);
+            const int e_lo = split ? p % NEB * EB : 0, e_hi = split ? e_lo + EB : NE / 16;
+            for (int e0 = e_lo; e0 < e_hi; e0 += EB) {
                 __m512 acc[RB][EB];
                 for (int i = 0; i < RB; i++)
                     for (int e = 0; e < EB; e++) acc[i][e] = _mm512_setzero_ps();
