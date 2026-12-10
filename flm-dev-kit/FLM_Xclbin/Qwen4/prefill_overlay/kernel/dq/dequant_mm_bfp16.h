@@ -33,6 +33,8 @@ static constexpr int W_REGION_BYTES = 32 * 2 * W_TILE_BYTES; // one n pair, all 
 
 static constexpr int XC_BYTES = 16 * 2 * W_TILE_BYTES; // one x chunk (16 rows x 128 k) as bfp16 A tiles
 static constexpr int XC2_BYTES = 2 * XC_BYTES;         // both chunks of a 256 k slice
+static constexpr int XB_BYTES = XC_BYTES;              // dqx: one DMA buffer of the x ring
+static constexpr int XB_RING = 3;
 
 // bf16 x chunk -> bfp16 A tiles, [k8][A0, A1], converted once and then used by all four 2x2 blocks
 static inline __attribute__((always_inline)) void
@@ -83,6 +85,51 @@ mm_aie_bfp16(float *__restrict y_group, const uint8 *__restrict xc, const uint8 
                     c01 = mac_8x8_8x8T(a0, b1, c01);
                     c10 = mac_8x8_8x8T(a1, b0, c10);
                     c11 = mac_8x8_8x8T(a1, b1, c11);
+                }
+            }
+            aie::store_v(y0, c00.template to_vector<float>());
+            aie::store_v(y0 + 64, c01.template to_vector<float>());
+            aie::store_v(y1, c10.template to_vector<float>());
+            aie::store_v(y1 + 64, c11.template to_vector<float>());
+        }
+    }
+}
+
+// mm_aie_bfp16 with the two x chunks wherever they are (the dqx op's x ring): the same MMULs in the same order
+template <bool FIRST>
+static inline __attribute__((always_inline)) void
+mm_aie_bfp16_x2(float *__restrict y_group, const uint8 *__restrict xc0, const uint8 *__restrict xc1,
+                const uint8 *__restrict w_slice0, const uint8 *__restrict w_slice1) {
+    for (int s = 0; s < 2; s++) {
+        const uint8 *w_slice = s == 0 ? w_slice0 : w_slice1;
+        for (int pair = 0; pair < 2; pair++) {
+            float *y0 = y_group + (4 * s + 2 * pair) * 64;
+            float *y1 = y0 + 8 * 64;
+            aie::accum<accfloat, 64> c00, c01, c10, c11;
+            if constexpr (FIRST) {
+                c00 = aie::zeros<accfloat, 64>(); c01 = aie::zeros<accfloat, 64>();
+                c10 = aie::zeros<accfloat, 64>(); c11 = aie::zeros<accfloat, 64>();
+            } else {
+                c00 = aie::accum<accfloat, 64>(aie::load_v<64>(y0)); c01 = aie::accum<accfloat, 64>(aie::load_v<64>(y0 + 64));
+                c10 = aie::accum<accfloat, 64>(aie::load_v<64>(y1)); c11 = aie::accum<accfloat, 64>(aie::load_v<64>(y1 + 64));
+            }
+            aie::block_vector_input_buffer_stream<bfp16ebs8, 64> ws((const bfp16ebs8 *)(w_slice + pair * W_REGION_BYTES));
+            for (int v = 0; v < 2; v++) {
+                aie::block_vector_input_buffer_stream<bfp16ebs8, 64> xs((const bfp16ebs8 *)(v == 0 ? xc0 : xc1));
+                AIE_PREPARE_FOR_PIPELINING
+                AIE_LOOP_RANGE(8, 8)
+                for (int k = 0; k < 8; k++) {
+#pragma clang loop unroll(full)
+                    for (int u = 0; u < 2; u++) {
+                        auto a0 = xs.pop();
+                        auto a1 = xs.pop();
+                        auto b0 = ws.pop();
+                        auto b1 = ws.pop();
+                        c00 = mac_8x8_8x8T(a0, b0, c00);
+                        c01 = mac_8x8_8x8T(a0, b1, c01);
+                        c10 = mac_8x8_8x8T(a1, b0, c10);
+                        c11 = mac_8x8_8x8T(a1, b1, c11);
+                    }
                 }
             }
             aie::store_v(y0, c00.template to_vector<float>());
@@ -214,10 +261,14 @@ static inline __attribute__((always_inline)) void pair_sync() {
 // Weight buffers qw0 / qw1 (even tile) each carry 2 consumer credits, one per core.
 //   Q4_K: qw0 = slice 0's 32 row unit, qw1 = slice 1's; the core of half H dequantises rows 16 H .. 16 H + 15.
 //   Q8_0: two rounds per k slice, round s = slice s: qw0 = rows 0-15 (the even core), qw1 = rows 16-31 (the odd).
-template <bool EVEN>
+//
+// XB (the dqx op): x arrives already as bfp16 A tiles (host/xbfp.hpp), one 2304 B chunk per DMA buffer in a ring
+// of XB_RING at x_ping; an m16 group holds both its chunks while it multiplies, the third buffer fills meanwhile.
+// A call's chunk count is no multiple of 3, so the ring position lives on in *ring (reset at a switch).
+template <bool EVEN, bool XB = false>
 static inline void dequant_mm_body(bf16 *y_ping, bf16 *y_pong, bf16 *x_ping, bf16 *x_pong,
                                    uint8 *qw0, uint8 *qw1, uint8 *w_s0, uint8 *w_s1, uint8 *xc,
-                                   float *y_acc, int *K_div_k, int *rtp_activate) {
+                                   float *y_acc, int *K_div_k, int *rtp_activate, int *ring = nullptr) {
     // Rows per core row (K_div_k[1], in 16 row groups) and the weight format (K_div_k[3]) are read once the first
     // weights of the call have arrived. Every conversion of this call rounds to nearest even (the design's default
     // mode, floor, biases each of them downwards); the mode is put back before the call returns.
@@ -261,6 +312,20 @@ static inline void dequant_mm_body(bf16 *y_ping, bf16 *y_pong, bf16 *x_ping, bf1
                 int mr = ((volatile int *)K_div_k)[1];
                 m_div_m_slice = ((unsigned)(mr - 1) < (unsigned)(NPU_M_TILE / m_slice)) ? mr : NPU_M_TILE / m_slice;
             }
+            if constexpr (XB) {
+                int xi = *ring;
+                for (int i = 0; i < m_div_m_slice; i++){
+                    _lock_acquire(x_cons_lock, 2);
+                    const uint8 *x0 = (const uint8 *)x_ping + xi * XB_BYTES;
+                    xi = xi == XB_RING - 1 ? 0 : xi + 1;
+                    const uint8 *x1 = (const uint8 *)x_ping + xi * XB_BYTES;
+                    xi = xi == XB_RING - 1 ? 0 : xi + 1;
+                    if (k == 0 && j == 0) mm_aie_bfp16_x2<true>(y_acc + i * m_slice * NPU_N_TILE, x0, x1, w_s0, w_s1);
+                    else mm_aie_bfp16_x2<false>(y_acc + i * m_slice * NPU_N_TILE, x0, x1, w_s0, w_s1);
+                    _lock_release(x_prod_lock, 2);
+                }
+                *ring = xi;
+            } else
             for (int i = 0; i < m_div_m_slice; i++){
                 // the two 128 k chunks of this m16 group arrive back to back; each DMA buffer is
                 // released as soon as it is converted, so the next chunk streams in during the multiply
