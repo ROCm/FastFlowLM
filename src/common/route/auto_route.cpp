@@ -235,18 +235,27 @@ RequestSignals extract_request_signals(const ojson& request, bool tools_effectiv
     sig.estimated_prompt_tokens = text_tokens + framing_tokens + media_tokens;
     sig.prompt_tokens_exact = false;
 
-    auto read_positive_int = [&](const char* key) -> std::optional<long long> {
+    auto read_budget_key = [&](const char* key, bool& present) -> std::optional<long long> {
         const auto it = request.find(key);
-        if (it != request.end() && it->is_number_integer()) {
+        if (it == request.end() || it->is_null()) {
+            present = false;
+            return std::nullopt;
+        }
+        present = true;
+        if (it->is_number_integer()) {
             const long long v = it->get<long long>();
             if (v > 0) return v;
         }
         return std::nullopt;
     };
-    if (auto budget = read_positive_int("max_tokens")) {
+    bool has_max_tokens = false;
+    if (auto budget = read_budget_key("max_tokens", has_max_tokens)) {
         sig.requested_output_tokens = budget;
-    } else if (auto comp_budget = read_positive_int("max_completion_tokens")) {
-        sig.requested_output_tokens = comp_budget;
+    } else if (!has_max_tokens) {
+        bool has_comp = false;
+        if (auto comp_budget = read_budget_key("max_completion_tokens", has_comp)) {
+            sig.requested_output_tokens = comp_budget;
+        }
     }
     return sig;
 }
@@ -467,6 +476,7 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
     bool missing_tools = false;
     bool missing_multi_turn = false;
     bool missing_context = false;
+    bool missing_prompt_incompatible = false;
     bool any_exact_context_miss = false;
     bool any_estimated_context_miss = false;
     const long long req_out = signals.requested_output_tokens.value_or(0);
@@ -507,6 +517,7 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
             ctx_source = fit.source;
             if (!fit.rejection_deficit.empty()) {
                 deficits.push_back(fit.rejection_deficit);
+                missing_prompt_incompatible = true;
             } else if (fit.source == ContextCheckSource::Exact) {
                 eval_prompt_tokens = fit.prompt_tokens;
                 eval_max_output_tokens = fit.max_output_tokens;
@@ -517,12 +528,13 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
                 }
                 if (!ctx_ok) any_exact_context_miss = true;
             } else if (c.context_length > 0) {
+                // Preserve baseline estimated fallback semantics for cold/media/unsupported candidates.
                 const long long est_prompt = fit.prompt_tokens.value_or(signals.estimated_prompt_tokens);
-                ctx_ok = (est_prompt + req_out) <= c.context_length;
+                ctx_ok = est_prompt <= c.context_length;
                 if (!ctx_ok) any_estimated_context_miss = true;
             }
         } else if (c.context_length > 0) {
-            ctx_ok = (signals.estimated_prompt_tokens + req_out) <= c.context_length;
+            ctx_ok = signals.estimated_prompt_tokens <= c.context_length;
             if (!ctx_ok) any_estimated_context_miss = true;
         }
         if (!ctx_ok) {
@@ -562,11 +574,12 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
     if (signals.has_audio && missing_audio) reqs.push_back("audio");
     if (signals.has_tools && missing_tools) reqs.push_back("tools");
     if (missing_multi_turn) reqs.push_back("multi-turn chat (assistant history or continue_final_message)");
+    if (missing_prompt_incompatible) reqs.push_back("compatible prompt tokens");
     if (missing_context) {
         if (any_exact_context_miss && !any_estimated_context_miss) {
             reqs.push_back("context capacity for rendered prompt and requested output");
         } else {
-            reqs.push_back("context >= " + std::to_string(signals.estimated_prompt_tokens + req_out) + " estimated tokens");
+            reqs.push_back("context >= " + std::to_string(signals.estimated_prompt_tokens) + " estimated tokens");
         }
     }
     if (!reqs.empty()) {
