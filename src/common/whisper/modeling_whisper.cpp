@@ -30,6 +30,9 @@ void Whisper::load_model(std::string model_path, nlohmann::ordered_json model_in
 
     this->lm_config = std::make_unique<Whisper_Config>();
     this->lm_config->from_pretrained(this->model_path);
+    if (const std::string xclbin_folder = model_info.value("xclbin_folder", std::string()); !xclbin_folder.empty()) {
+        this->lm_config->model_name = xclbin_folder;
+    }
     const int n_mels = this->lm_config->get("num_mel_bins", 128);
     this->mel_filters = whisper_mel_filters(n_mels, FS, FFT400::N);
     this->mel_feature = buffer<bf16>(n_mels * 3000);
