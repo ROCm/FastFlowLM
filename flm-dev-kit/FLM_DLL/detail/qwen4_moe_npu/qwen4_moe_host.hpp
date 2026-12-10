@@ -27,6 +27,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "nlohmann/json.hpp"
@@ -104,6 +105,8 @@ struct qmat {
 
 /// \brief y[T][ldy] (w.N columns) = x[T][w.K] W^T on the host pool (the drafter's matrices share the format)
 void qmm_host(const qmat& w, const float* x, int T, float* y, int ldy);
+/// \brief out[r] = std::max_element's index in row r of l[rows][n] (the first of equal maxima), on the host pool
+void argmax_rows(const float* l, int rows, int n, int* out);
 
 // ---- weights (pointers into the mapped file)
 /// \brief one hyper-connection mixer (hc_attn, hc_ffn, hc_head)
@@ -270,6 +273,11 @@ public:
     /// \brief optional: start moe()'s first device step (the shared expert), so that the caller's routing overlaps it;
     ///        the next call must be moe() of the same il, x and T
     virtual void moe_begin(int il, const float* x, int T) { (void)il; (void)x; (void)T; }
+    /// \brief lm_head of head[T][D] shared with the host: lm_begin() starts the device's part (false: no such path) and
+    ///        tells the row ranges [first, second) the host computes meanwhile; lm_end() waits and puts the device's rows
+    ///        into logits[T][VOCAB]
+    virtual bool lm_begin(const float* head, int T, std::vector<std::pair<int, int>>& host_rows) { (void)head; (void)T; (void)host_rows; return false; }
+    virtual void lm_end(int T, float* logits) { (void)T; (void)logits; }
 };
 
 /// \brief a pass's inputs beside the token ids (model::run / forward)

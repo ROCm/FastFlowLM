@@ -125,8 +125,8 @@ void put_x8(u8* dst, const float* x, int T, size_t ld, int col0, int ncols) {
         }
 }
 
-enum prof_cat { P_HC, P_HCU, P_IN, P_OUT, P_SH, P_EXP, P_N };
-const char* const PROF_NAME[P_N] = {"hc", "hc_up", "in_proj", "out_proj", "shared", "experts"};
+enum prof_cat { P_HC, P_HCU, P_IN, P_OUT, P_SH, P_EXP, P_LM, P_N };
+const char* const PROF_NAME[P_N] = {"hc", "hc_up", "in_proj", "out_proj", "shared", "experts", "lm_head"};
 
 }  // namespace
 
@@ -167,6 +167,13 @@ struct npu_verify8::Impl {
     pphase sh_p;
     clk::time_point sh_t0;
     clk::time_point hc_t0;   // hc_begin()
+    // Q4M_VLM_G=g (default 56 of the decode's 162; 0: off): lm_head's first g groups of every channel on the device (lm,
+    // its header's G = g; lm_G: the decode's, the channels' row stride), the rest on the host meanwhile
+    round_t lm;
+    int lm_G = 0;
+    uint64_t d_lm = 0;
+    pphase lm_p;
+    clk::time_point lm_t0;
     uint32_t pst_seq = 0;
     uint16_t pst_pk[8] = {};
     static constexpr uint16_t PST_PK = 1u << 1 | 1u << 3;
@@ -553,8 +560,19 @@ npu_verify8::npu_verify8(npu_xclbin_manager& mgr, const std::string& xclbin, npu
         }
     }
 
+    {
+        const char* e = std::getenv("Q4M_VLM_G");
+        const round_t r = round_of(dec, npu_decode::LM, true);
+        const int g = std::min(e ? std::atoi(e) : 56, r.G);
+        if (g > 0 && r.S == 1 && r.K() == D && (16 * r.nb) % QROWS == 0 && r.rows() >= VOCAB) {
+            P.lm = r;
+            P.lm.G = g;
+            P.lm_G = r.G;
+        }
+    }
+
     int xu = X_UNITS_D, yu = E_YU;
-    for (const round_t* r : {&P.hcd_a, &P.hcu_a, &P.hcd_f, &P.hcu_f, &P.shgu, &P.shd, &P.out, &P.in_g, &P.in_a, &P.hcs}) {
+    for (const round_t* r : {&P.hcd_a, &P.hcu_a, &P.hcd_f, &P.hcu_f, &P.shgu, &P.shd, &P.out, &P.in_g, &P.in_a, &P.hcs, &P.lm}) {
         xu = std::max(xu, r->S * r->xu);
         yu = std::max(yu, r->yu());
     }
@@ -598,6 +616,11 @@ npu_verify8::npu_verify8(npu_xclbin_manager& mgr, const std::string& xclbin, npu
         P.capture(*P.hcbuf, *P.dummy, *P.dummy, a);
         if (a[0] != P.d_io) throw std::runtime_error("qwen4_moe verify: the io buffer's captured address differs");
         P.d_hcs = a[1];
+    }
+    if (P.lm_G) {
+        P.capture(dec.dense_buffer(NL + 1), *P.dummy, *P.dummy, a);
+        if (a[0] != P.d_io) throw std::runtime_error("qwen4_moe verify: the io buffer's captured address differs");
+        P.d_lm = a[1];
     }
     P.pst_run = P.a_pst->create_run(*P.io, *P.dummy);
     std::fprintf(stderr, "qwen4_moe verify: io %llx, %d header units, y %d units per channel, setup %.1f s\n", (unsigned long long)P.d_io, xu, yu,
@@ -871,6 +894,54 @@ void npu_verify8::moe_begin(int il, const float* x, int T) {
     P.sh_p = P.dense_issue(P.shgu, P.d_lbo[il], x, D, T);
     P.pf[P_SH].iss_ms += Impl::ms_since(P.sh_t0);
     P.sh_il = il;
+}
+
+bool npu_verify8::lm_begin(const float* head, int T, std::vector<std::pair<int, int>>& host_rows) {
+    Impl& P = *p_;
+    if (!P.lm_G || T > MAX_T) return false;
+    P.lm_t0 = clk::now();
+    P.lm_p = P.dense_issue(P.lm, P.d_lm, head, D, T);
+    P.pf[P_LM].iss_ms += Impl::ms_since(P.lm_t0);
+    // channel c's rows from 16 nb (c lm_G + G) on
+    const int span = 16 * P.lm.nb;
+    host_rows.clear();
+    for (int c = 0; c < CH; c++) {
+        const int r0 = span * (c * P.lm_G + P.lm.G), r1 = std::min(span * (c + 1) * P.lm_G, VOCAB);
+        if (r0 < r1) host_rows.emplace_back(r0, r1);
+    }
+    return true;
+}
+
+void npu_verify8::lm_end(int T, float* logits) {
+    Impl& P = *p_;
+    const round_t& r = P.lm;
+    P.finish(P.lm_p, P_LM, (double)CH * r.G * r.nc * r.nb * UNIT, P.lm_t0);
+    const auto t2 = clk::now();
+    u8* b = P.io->data();
+    // y unit 8 g + t of channel c: token t's rows 16 ((c lm_G + g) nb + bb) + i
+    auto tok = [&](int t) {
+        for (int c = 0; c < CH; c++) {
+            const float* Y = reinterpret_cast<const float*>(b + P.ych(c));
+            for (int g = 0; g < r.G; g++)
+                for (int bb = 0; bb < r.nb; bb++) {
+                    const int u = (c * P.lm_G + g) * r.nb + bb;
+                    if (16 * u >= VOCAB) continue;
+                    std::memcpy(logits + (size_t)t * VOCAB + 16 * u, Y + (size_t)(TOK * g + t) * Y_UNIT + 16 * bb, 16 * sizeof(float));
+                }
+        }
+    };
+    const int nt = std::max(1, Impl::rd_threads());
+    #pragma omp parallel num_threads(nt)
+    {
+        #pragma omp for schedule(static)
+        for (int c = 0; c < CH; c++) flush_lines(b + P.ych(c), (size_t)r.yu() * Y_BYTES);
+        #pragma omp for schedule(static)
+        for (int t = 0; t < T; t++) tok(t);
+    }
+    P.pf[P_LM].rd_ms += Impl::ms_since(t2);
+    // a cycle's last device product either way (the verify's, then the draft's): no resident run left polling
+    P.pst_end();
+    P.pf[P_LM].total_ms += Impl::ms_since(P.lm_t0);
 }
 
 void npu_verify8::print_profile(int passes) {

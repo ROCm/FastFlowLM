@@ -12,6 +12,8 @@
 ///        MoE:       softmax over 256 experts, top 8 renormalized, SiLU-GLU; shared expert * sigmoid(gate . x)
 #include <algorithm>
 #include <atomic>
+#include <bit>
+#include <limits>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -2093,6 +2095,37 @@ struct host_prof {
 
 void qmm_host(const qmat& w, const float* x, int T, float* y, int ldy) { qmm({{w, x, w.K, T, y, ldy}}); }
 
+void argmax_rows(const float* l, int rows, int n, int* out) {
+    // P parts per row: each part's maximum and its first index, then the parts in order (a later part wins only above)
+    constexpr int P = 4;
+    const int part = (n / P + 15) & ~15;
+    std::vector<float> pm((size_t)rows * P);
+    std::vector<int> pi((size_t)rows * P);
+    par_dynamic((int64_t)rows * P, [&](int64_t i, int) {
+        const float* r = l + (size_t)(i / P) * n;
+        const int b = (int)(i % P) * part, e = std::min(n, b + part);
+        float m = std::numeric_limits<float>::lowest();
+        int j = b;
+        __m512 mv = _mm512_set1_ps(m);
+        for (; j + 16 <= e; j += 16) mv = _mm512_max_ps(mv, _mm512_loadu_ps(r + j));
+        m = _mm512_reduce_max_ps(mv);
+        for (; j < e; j++) m = std::max(m, r[j]);
+        int at = b;
+        for (j = b; j + 16 <= e; j += 16)
+            if (const __mmask16 k = _mm512_cmp_ps_mask(_mm512_loadu_ps(r + j), _mm512_set1_ps(m), _CMP_EQ_OQ)) { at = j + std::countr_zero((unsigned)k); break; }
+        if (j + 16 > e)
+            for (at = j; at < e && r[at] != m; at++) {}
+        pm[i] = b < e ? m : std::numeric_limits<float>::lowest();
+        pi[i] = b < e ? at : n;
+    });
+    for (int t = 0; t < rows; t++) {
+        int best = t * P;
+        for (int p = 1; p < P; p++)
+            if (pm[(size_t)t * P + p] > pm[best]) best = t * P + p;
+        out[t] = pi[best];
+    }
+}
+
 void model::spec_begin() { s_->spec.armed = true; }
 
 void model::spec_commit(int keep) {
@@ -2284,6 +2317,15 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, bool c
 void model::lm_head(const float* head, int T, float* logits) const {
     if (be_ && T == 1) {
         decode_mm("lm_head", NL, [&](float* y) { be_->lm_head(head, y); }, {{w_->lm_head, head, 0}}, logits, VOCAB);
+        return;
+    }
+    // a verify's or a draft's rows: the device's part (a prefix of each of its channels' rows) beside the host's
+    std::vector<std::pair<int, int>> hr;
+    if (vb_ && T <= 8 && vb_->lm_begin(head, T, hr)) {
+        std::vector<mm_job> jobs;
+        for (const auto& [r0, r1] : hr) jobs.push_back({w_->lm_head.rows(r0 / QROWS, r1 - r0), head, D, T, logits + r0, VOCAB});
+        qmm(jobs);
+        vb_->lm_end(T, logits);
         return;
     }
     qmm1(w_->lm_head, head, T, logits);

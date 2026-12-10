@@ -1088,7 +1088,7 @@ size_t npu_decode::weight_bytes() const { return p_->weight_bytes; }
 
 npu_decode::dense_units npu_decode::units(product p) const {
     const Impl& P = *p_;
-    const round_t* const r[] = {&P.hcd_a, &P.hcu_a, &P.hcd_f, &P.hcu_f, &P.shgu, &P.shd, &P.out, &P.in_g, &P.in_a};
+    const round_t* const r[] = {&P.hcd_a, &P.hcu_a, &P.hcd_f, &P.hcu_f, &P.shgu, &P.shd, &P.out, &P.in_g, &P.in_a, &P.lmr};
     const round_t& q = *r[p];
     dense_units u;
     u.base = q.w_off;
@@ -1120,7 +1120,7 @@ void npu_decode::pack_hc_down(int S, int il, int mixer, uint8_t* dst) const {
     pack(plan(HC_RANK, HCD, 0, 0, S), {q}, dst, 1.0f / HC);
 }
 
-buffer<u8>& npu_decode::dense_buffer(int il) { return il == NL ? *p_->head : *p_->lbo.at(il); }
+buffer<u8>& npu_decode::dense_buffer(int il) { return il == NL + 1 ? *p_->lm : il == NL ? *p_->head : *p_->lbo.at(il); }
 buffer<u8>& npu_decode::experts_gate_up(int il) {
     auto& p = p_->gu.at(il);
     if (!p) throw std::runtime_error("qwen4_moe npu: layer " + std::to_string(il) + " routed gate/up experts run on host");

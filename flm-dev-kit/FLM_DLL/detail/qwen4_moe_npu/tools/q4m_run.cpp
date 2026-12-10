@@ -236,7 +236,7 @@ void run_spec(model& m, q4m_dflash2::drafter& dr, const std::string& key, const 
         t_fwd += ms(t1, clk::now());
         m.lm_head(head.data(), 8, logits.data());
         int g[8];
-        for (int j = 0; j < 8; ++j) g[j] = argmax(&logits[(size_t)j * VOCAB]);
+        q4m::argmax_rows(logits.data(), 8, VOCAB, g);
         if (hash_logits) {   // Q4M_SPEC_HASH=1: FNV-1a of the cycle's 8 rows of logits (bit-exactness across builds)
             uint64_t hv = 1469598103934665603ull;
             for (const unsigned char c : std::string_view(reinterpret_cast<const char*>(logits.data()), logits.size() * sizeof(float)))
