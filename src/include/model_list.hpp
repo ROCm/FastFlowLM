@@ -281,6 +281,8 @@ class model_list {
             bool audio = false;        ///< takes audio
             bool thinking = false;     ///< can reason before it answers
             bool embedding = false;    ///< returns embeddings
+            bool lora = false;         ///< supports loading a LoRA adapter
+            bool resident_lora = false;///< supports per-request resident multi-LoRA selection
             long long context_length = 0;   ///< tokens; 0 when the entry names none
 
             /// \brief the capabilities in Ollama's words, completion first
@@ -337,6 +339,8 @@ class model_list {
             record.vision = flag(model_info, "vlm");
             record.audio = flag(model_info, "asr");
             record.thinking = flag(details, "think") || flag(details, "think_toggleable");
+            record.lora = flag(model_info, "lora");
+            record.resident_lora = flag(model_info, "resident_lora");
             record.context_length = flm::context_length_for(model_info, ctx_length);
             return record;
         }
@@ -505,6 +509,35 @@ class model_list {
 
         bool is_model_supported(const std::string& tag) {
             return all_tags.find(tag) != all_tags.end();
+        }
+
+        /// \brief whether the resolved catalog tag declares LoRA adapter support
+        bool supports_lora(const std::string& tag) {
+            const std::string resolved = this->rectify_model_tag(tag);
+            if (!this->is_model_supported(resolved)) return false;
+            return capabilities_of(this->get_model_info(resolved).second).lora;
+        }
+
+        /// \brief whether the resolved catalog tag declares resident multi-LoRA support
+        bool supports_resident_lora(const std::string& tag) {
+            const std::string resolved = this->rectify_model_tag(tag);
+            if (!this->is_model_supported(resolved)) return false;
+            return capabilities_of(this->get_model_info(resolved).second).resident_lora;
+        }
+
+        /// \brief sorted tags in this catalog that support LoRA (or resident multi-LoRA)
+        std::vector<std::string> lora_supported_models(bool resident_only = false) {
+            std::vector<std::string> out;
+            for (const auto& [model_type, model_subset] : this->config["models"].items()) {
+                for (const auto& [size, entry] : model_subset.items()) {
+                    const auto caps = capabilities_of(entry);
+                    if (resident_only ? caps.resident_lora : caps.lora) {
+                        out.push_back(model_type + ":" + size);
+                    }
+                }
+            }
+            std::sort(out.begin(), out.end());
+            return out;
         }
 
         /// \brief add one model that lives in a folder the user named
