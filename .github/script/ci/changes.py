@@ -632,7 +632,7 @@ ENGINES = {
     ("inkling2",):                           ("inkling-2", "inkling-2-dflash2"),
     ("gpt_oss",):                            ("gpt-oss",),
     ("lfm2",):                               ("lfm2", "lfm2.5-tk"),
-    ("lfm3",):                               ("lfm3",),
+    ("lfm3",):                               ("lfm3", "lfm3-dspark"),
     ("nanbeige",):                           ("nanbeige",),
     ("phi4",):                               ("phi4",),
     ("gemma_embedding",):                    ("embed-gemma",),
@@ -641,6 +641,8 @@ ENGINES = {
     # r2t2 (Confucius4-R2T2) runs on the qwen3_asr engine; qwen3_asr_stream is
     # its streaming frontend.
     ("qwen3_asr", "qwen3_asr_stream"):       ("r2t2",),
+    # Cohere Transcribe 2: its engine and its server frontend (src/common/cohere_asr).
+    ("cohere_asr",):                         ("cohere-transcribe2",),
     # A frontend with no engine library: its families run on oga-hipep alone.
     ("template_chat",):                      ("laguna", "nemotron-h", "step3.5"),
     # Built but registered for no catalog family.
@@ -669,6 +671,7 @@ FRONTEND_FAMILIES = {
 # Subsystems outside the per-engine layout, each serving one family.
 SUBSYSTEMS = (
     ("whisper engine", r"src/(common|include)/whisper/", ("whisper-v3",)),
+    ("cohere_asr frontend", r"src/(common|include)/cohere_asr/", ("cohere-transcribe2",)),
     ("embedding engine", r"src/(common|include)/AutoEmbeddingModel/|src/include/embedding_model\.hpp$",
      ("embed-gemma",)),
     ("decision engine", r"src/(common|include)/(decision|AutoDecisionModel)/"

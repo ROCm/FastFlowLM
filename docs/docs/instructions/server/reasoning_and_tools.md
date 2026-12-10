@@ -304,7 +304,7 @@ On `/v1/chat/completions`, `reasoning_effort` accepts the seven OpenAI levels (`
 
 | `reasoning_effort` | On/off thinking models (Qwen3, Qwen3.5, Gemma4, MiniCPM, LFM3, …) | `gpt-oss` | `hy-memory` | `inkling-2`, `inkling-2-dflash2` |
 |---|---|---|---|---|
-| `none` | thinking off | **HTTP 400** (cannot turn reasoning off) | `no_think` | `none` |
+| `none` | thinking off | `low` (it cannot turn reasoning off, so it reasons as little as it can) | `no_think` | `none` |
 | `minimal` | thinking on (`low`) | `low` | `low` | `minimal` |
 | `low` | thinking on (`low`) | `low` | `low` | `low` |
 | `medium` | thinking on (`medium`) | `medium` | `high` | `medium` |

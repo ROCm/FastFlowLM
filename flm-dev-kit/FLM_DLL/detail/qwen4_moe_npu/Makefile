@@ -33,12 +33,21 @@ DEBUG_LEVEL ?= 0
 VERBOSE ?= 0
 
 TARGET = $(LIB_DIR)/libqwen4_moe_npu.so
+QUANT_BIN = $(BIN_DIR)/qwen4_q4nx_quantizer
 
+ifeq ($(origin CXX),default)
 CXX := g++-13
+endif
 include ../../flags.mk
 CXX_FLAGS := -std=c++20 -fPIC -Wall -O3 -fopenmp
 CXX_FLAGS += $(FLM_MARCH) -ffast-math
+HAS_AVX512VNNI := $(shell $(CXX) -mavx512vnni -x c++ -E /dev/null >/dev/null 2>&1 && echo 1 || echo 0)
+ifeq ($(HAS_AVX512VNNI),1)
+CXX_FLAGS += -mavx512vnni
+endif
+ifneq ($(findstring clang,$(CXX)),clang)
 CXX_FLAGS += -fmax-errors=1
+endif
 CXX_FLAGS += -I../../include
 CXX_FLAGS += -I../q4nx
 CXX_FLAGS += -I../../../aie2p-launchlib/launchlib/include
@@ -119,11 +128,15 @@ harness: directories
 		qwen4_moe_decode.cpp qwen4_moe_prefill.cpp qwen4_moe_verify.cpp \
 		speculate/dflash2_draft.cpp $(LDFLAGS)
 
+# tools/qwen4_q4nx_quantizer.cpp converts a GGUF or safetensors checkpoint to model.q4nx (no engine library)
+quantizer: directories
+	$(CXX) $(filter-out -MMD -MP -fPIC -ffast-math,$(CXX_FLAGS)) -I. -o $(QUANT_BIN) tools/qwen4_q4nx_quantizer.cpp
+
 clean:
 	rm -rf $(BUILD_DIR)
 
 -include $(DEPS)
-.PHONY: all clean directories harness
+.PHONY: all clean directories harness quantizer
 
 else
 

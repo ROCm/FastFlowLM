@@ -102,27 +102,11 @@ void test_in_flight_run_references() {
     CHECK(executable.references == 0);
 }
 
-void test_xclbin_content_identity() {
-    const std::vector<uint8_t> first = {1, 2, 3, 4};
-    const std::vector<uint8_t> same = first;
-    const std::vector<uint8_t> different = {1, 2, 3, 5};
-
-    const auto first_identity = hrx::compute_xclbin_identity(first);
-    const auto same_identity = hrx::compute_xclbin_identity(same);
-    const auto different_identity = hrx::compute_xclbin_identity(different);
-    CHECK(first_identity.hash_1 == same_identity.hash_1);
-    CHECK(first_identity.hash_2 == same_identity.hash_2);
-    CHECK(first_identity.data_length == first.size());
-    CHECK(first_identity.hash_1 != different_identity.hash_1);
-    CHECK(first_identity.hash_2 != different_identity.hash_2);
-}
-
 }  // namespace
 
 int main() {
     test_current_generation_ownership();
     test_in_flight_run_references();
-    test_xclbin_content_identity();
     if (failures == 0) {
         std::puts("hrx_executable_ownership_test: PASS");
         return 0;

@@ -7,19 +7,35 @@
 #include <vector>
 
 namespace {
-/// \brief Rewrite the nullable types in a JSON schema and in the schemas it holds
+/// \brief Rewrite the list and nullable types in a JSON schema and in the schemas it holds, as the
+///        template upper-cases a type and minja cannot do that to a list
+/// \param items the schema is an array's items, whose type the template may write as a list
 /// \note Only the schemas whose type the template upper-cases are followed, so literal values
 ///       such as an enum's are left alone
-void write_nullable_types(nlohmann::ordered_json& schema) {
+void write_nullable_types(nlohmann::ordered_json& schema, bool items = false) {
     if (!schema.is_object()) {
         return;
     }
-    // [T, "null"] -> T, nullable: true
+    // [T] -> T, [T, "null"] -> T, nullable: true; of a union only the first type is written,
+    // the grammar still takes any of them. An items type may stay a union: the template writes
+    // a list there type by type.
     auto type = schema.find("type");
-    if (type != schema.end() && type->is_array() && type->size() == 2 &&
-        ((*type)[0] == "null") != ((*type)[1] == "null")) {
-        *type = (*type)[0] == "null" ? (*type)[1] : (*type)[0];
-        schema["nullable"] = true;
+    if (type != schema.end() && type->is_array()) {
+        nlohmann::ordered_json first = "null";
+        size_t types = 0;
+        bool nullable = false;
+        for (const auto& name : *type) {
+            if (name == "null") {
+                nullable = true;
+            } else if (name.is_string()) {
+                types++;
+                if (first == "null") first = name;
+            }
+        }
+        if (!items || types <= 1) {
+            *type = first;
+            if (nullable && first != "null") schema["nullable"] = true;
+        }
     }
     if (schema.contains("properties") && schema["properties"].is_object()) {
         for (auto& property : schema["properties"]) {
@@ -29,7 +45,7 @@ void write_nullable_types(nlohmann::ordered_json& schema) {
     // an object without properties has its other keys rendered as parameters, additionalProperties among them
     for (const char* key : {"items", "additionalProperties"}) {
         if (schema.contains(key)) {
-            write_nullable_types(schema[key]);
+            write_nullable_types(schema[key], std::string(key) == "items");
         }
     }
 }
@@ -171,4 +187,26 @@ nlohmann::ordered_json gemma4_tool_responses(nlohmann::ordered_json messages) {
     }
 
     return converted_messages;
+}
+
+std::string gemma4_continue_tool_turn(std::string prompt) {
+    static const std::string turn_end = "<turn|>\n";
+    static const std::string response_end = "<tool_response|>";
+    if (prompt.size() < turn_end.size() ||
+        prompt.compare(prompt.size() - turn_end.size(), turn_end.size(), turn_end) != 0) {
+        return prompt;
+    }
+    const size_t response = prompt.rfind(response_end);
+    if (response == std::string::npos) {
+        return prompt;
+    }
+    const size_t text_begin = response + response_end.size();
+    const size_t text_end = prompt.size() - turn_end.size();
+    // only the assistant's own text after its tool responses, in the same turn
+    if (text_end <= text_begin || prompt.find("<|turn>", text_begin) != std::string::npos ||
+        prompt.find("<turn|>", text_begin) != text_end) {
+        return prompt;
+    }
+    prompt.resize(text_end);
+    return prompt;
 }

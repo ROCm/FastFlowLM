@@ -6,6 +6,8 @@
 #include "qwen4_moe_host.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -180,11 +182,30 @@ hc_mixer load_mixer(const q4nx_file& f, const std::string& p, bool inject) {
 }  // namespace
 
 void model::load(const std::string& q4nx_path, const std::string& table_dir) {
+    *w_ = weights{};
+    *ple_ = ple_table{};
+    imatrix_.reset();
+    located_ = 0;
     file_ = std::make_unique<q4nx_file>();
     q4nx_file& f = *file_;
     f.open(q4nx_path);
     if (f.meta("architecture") != "qwen4exp")
         throw std::runtime_error("qwen4_moe: " + q4nx_path + " is a " + f.meta("architecture") + " model, not qwen4exp");
+
+    int fmt_counts[10] = {};
+    int n_host_layers = 0;
+
+    // Optional offline imatrix collector (`FLM_QWEN4_DUMP_IMATRIX=/path/to/imatrix.bin`)
+    if (const char* im_path = std::getenv("FLM_QWEN4_DUMP_IMATRIX"); im_path && im_path[0] != '\0') {
+        imatrix_ = std::make_unique<imatrix_collector>();
+        imatrix_->active = true;
+        imatrix_->out_path = im_path;
+        for (int il = 0; il < NL; ++il) {
+            imatrix_->up_gate_sq[il].assign(D, 0.0);
+            imatrix_->down_sq[il].assign((size_t)NE * FF, 0.0);
+            imatrix_->down_cnt[il].assign(NE, 0);
+        }
+    }
 
     weights& w = *w_;
     w.embed = f.bf16("model.embed_tokens.weight", {VOCAB, D});
@@ -224,9 +245,64 @@ void model::load(const std::string& q4nx_path, const std::string& table_dir) {
         const std::string m = p + "mlp.";
         L.router = f.bf16(p + "moe_router.weight", {D, NE});
         L.shexp_gate = f.bf16(p + "shared_expert_gate.weight", {D});
-        L.gate_exps = f.q(m + "gate_exps_proj.weight", qfmt::q4k, NE * FF, D);
-        L.up_exps = f.q(m + "up_exps_proj.weight", qfmt::q4k, NE * FF, D);
-        L.down_exps = f.q(m + "down_exps_proj.weight", qfmt::q4k, NE * D, FF);
+
+        static constexpr vnni::MoeWeightFmt HOST_FMTS[] = {
+            vnni::MoeWeightFmt::Q3_A32,  vnni::MoeWeightFmt::Q2_A32,
+            vnni::MoeWeightFmt::IQ1_S,   vnni::MoeWeightFmt::IQ1_M,
+            vnni::MoeWeightFmt::IQ2_XXS, vnni::MoeWeightFmt::IQ2_XS,
+            vnni::MoeWeightFmt::IQ2_S,   vnni::MoeWeightFmt::IQ3_XXS,
+            vnni::MoeWeightFmt::IQ3_S,
+        };
+        auto detect_host_fmt = [&](const std::string& stem) -> vnni::MoeWeightFmt {
+            vnni::MoeWeightFmt found = vnni::MoeWeightFmt::NONE;
+            for (vnni::MoeWeightFmt fmt : HOST_FMTS) {
+                if (f.has(stem + vnni::moe_fmt_suffix(fmt))) {
+                    if (found != vnni::MoeWeightFmt::NONE) {
+                        throw std::runtime_error("qwen4_moe: layer " + std::to_string(il) +
+                                                 " has multiple host formats for " + stem);
+                    }
+                    found = fmt;
+                }
+            }
+            return found;
+        };
+
+        const vnni::MoeWeightFmt u_fmt = detect_host_fmt(m + "up_exps_proj");
+        const vnni::MoeWeightFmt g_fmt = detect_host_fmt(m + "gate_exps_proj");
+        const vnni::MoeWeightFmt d_fmt = detect_host_fmt(m + "down_exps_proj");
+        const bool any_host = (u_fmt != vnni::MoeWeightFmt::NONE ||
+                               g_fmt != vnni::MoeWeightFmt::NONE ||
+                               d_fmt != vnni::MoeWeightFmt::NONE);
+        if (any_host) {
+            if (u_fmt == vnni::MoeWeightFmt::NONE || g_fmt == vnni::MoeWeightFmt::NONE || d_fmt == vnni::MoeWeightFmt::NONE) {
+                throw std::runtime_error("qwen4_moe: layer " + std::to_string(il) +
+                                         " has partial pre-quantized host experts (up=" + vnni::moe_fmt_name(u_fmt) +
+                                         ", gate=" + vnni::moe_fmt_name(g_fmt) + ", down=" + vnni::moe_fmt_name(d_fmt) + ")");
+            }
+            // Zero-copy mmap bind of pre-quantized experts (0 ms conversion, 0 extra RAM copy)
+            auto& hm = L.host_moe;
+            hm.up_fmt   = u_fmt;
+            hm.gate_fmt = g_fmt;
+            hm.down_fmt = d_fmt;
+            hm.up_row_bytes   = static_cast<size_t>(D / 256) * vnni::moe_fmt_block_bytes(u_fmt);
+            hm.gate_row_bytes = static_cast<size_t>(D / 256) * vnni::moe_fmt_block_bytes(g_fmt);
+            hm.dn_row_bytes   = static_cast<size_t>(FF / 256) * vnni::moe_fmt_block_bytes(d_fmt);
+            hm.up_exp_bytes   = static_cast<size_t>(FF) * hm.up_row_bytes;
+            hm.gate_exp_bytes = static_cast<size_t>(FF) * hm.gate_row_bytes;
+            hm.dn_exp_bytes   = static_cast<size_t>(D) * hm.dn_row_bytes;
+            hm.up_raw   = f.raw_u8(m + "up_exps_proj" + vnni::moe_fmt_suffix(u_fmt), static_cast<size_t>(NE) * hm.up_exp_bytes);
+            hm.gate_raw = f.raw_u8(m + "gate_exps_proj" + vnni::moe_fmt_suffix(g_fmt), static_cast<size_t>(NE) * hm.gate_exp_bytes);
+            hm.down_raw = f.raw_u8(m + "down_exps_proj" + vnni::moe_fmt_suffix(d_fmt), static_cast<size_t>(NE) * hm.dn_exp_bytes);
+            vnni::validate_host_moe_dims(hm, D, FF);
+            fmt_counts[static_cast<uint8_t>(u_fmt)]++;
+            fmt_counts[static_cast<uint8_t>(g_fmt)]++;
+            fmt_counts[static_cast<uint8_t>(d_fmt)]++;
+            n_host_layers++;
+        } else {
+            L.gate_exps = f.q(m + "gate_exps_proj.weight", qfmt::q4k, NE * FF, D);
+            L.up_exps = f.q(m + "up_exps_proj.weight", qfmt::q4k, NE * FF, D);
+            L.down_exps = f.q(m + "down_exps_proj.weight", qfmt::q4k, NE * D, FF);
+        }
         L.sh_gate = f.q(m + "share_gate_exps_proj.weight", qfmt::q80, SFF, D);
         L.sh_up = f.q(m + "share_up_exps_proj.weight", qfmt::q80, SFF, D);
         L.sh_down = f.q(m + "share_down_exps_proj.weight", qfmt::q80, D, SFF);
@@ -238,6 +314,23 @@ void model::load(const std::string& q4nx_path, const std::string& table_dir) {
             L.ple_norm_key = f.f32(e + "norm_key.weight", {HCD});
             L.ple_norm_query = f.f32(e + "norm_query.weight", {HCD});
             L.ple_norm_conv = f.f32(e + "norm_conv.weight", {HCD});
+        }
+    }
+
+    if (n_host_layers > 0) {
+        vnni::require_host_moe_cpu_support();
+        std::string breakdown;
+        for (int fi = 1; fi <= 9; ++fi) {
+            if (fmt_counts[fi] > 0) {
+                if (!breakdown.empty()) breakdown += ", ";
+                breakdown += std::to_string(fmt_counts[fi]) + " " + vnni::moe_fmt_name(static_cast<vnni::MoeWeightFmt>(fi));
+            }
+        }
+        std::fprintf(stderr, "qwen4_moe: host-VNNI MoE active (%d layers, pre-quantized mmap tensors: %s)\n",
+                     n_host_layers, breakdown.c_str());
+        if (imatrix_ && imatrix_->active) {
+            std::fprintf(stderr, "[QWEN4_IMATRIX] WARNING: disabling imatrix collection on pre-quantized Host-MoE model (use base Q4_K model for calibration)\n");
+            imatrix_->active = false;
         }
     }
 

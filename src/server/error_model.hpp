@@ -185,6 +185,13 @@ inline ErrorValue prefill_error(int error_code, const std::string& error_message
     return ErrorValue{status, default_type_for(status), msg};
 }
 
+/// The message for a model that failed to load: "Failed to load <model> model: <reason>", or the
+/// legacy "Failed to load <model> model!" when no reason is known. The reason is the one the server log shows.
+inline std::string load_failed_message(const std::string& model, const std::string& reason) {
+    const std::string prefix = "Failed to load " + model + " model";
+    return reason.empty() ? prefix + "!" : prefix + ": " + reason;
+}
+
 /// Format one mid-stream error frame (OpenAI SSE data event or Ollama NDJSON line).
 inline std::string stream_error_frame(Protocol protocol, const ErrorValue& err) {
     const std::string payload = dump_json(body_for(protocol, err));

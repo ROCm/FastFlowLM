@@ -51,6 +51,17 @@ endif()
 file(GLOB SOURCES
     "*.cpp"
 )
+set(SPEC_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/verify/lfm3_verify.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/speculate/dspark_draft.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/speculate/dspark_matmul.cpp
+)
+list(APPEND SOURCES ${SPEC_SOURCES})
+if(MSVC)
+    set_source_files_properties(${SPEC_SOURCES} PROPERTIES COMPILE_OPTIONS /fp:precise)
+else()
+    set_source_files_properties(${SPEC_SOURCES} PROPERTIES COMPILE_OPTIONS -fno-fast-math)
+endif()
 
 # Only include the specific headers needed for lfm3_npu
 set(HEADERS
@@ -93,8 +104,11 @@ target_compile_definitions(lfm3_npu PUBLIC
 
 # Enhanced compiler options for AVX2
 target_compile_options(lfm3_npu PUBLIC
-    $<$<BOOL:${MSVC}>:/arch:AVX512 /O2 /fp:fast>
-    $<$<NOT:$<BOOL:${MSVC}>>:-mavx512f -mavx512vl -mavx512bw -mavx512dq -mfma -O2>
+    $<$<BOOL:${MSVC}>:/arch:AVX512 /O2 /fp:fast /openmp>
+    $<$<NOT:$<BOOL:${MSVC}>>:-mavx512f -mavx512vl -mavx512bw -mavx512dq -mfma -O2 -fopenmp>
+)
+target_link_options(lfm3_npu PUBLIC
+    $<$<NOT:$<BOOL:${MSVC}>>:-fopenmp>
 )
 
 # HRX uses the dynamic CRT, the same one as flm and hrx. std::codecvt::id

@@ -8,6 +8,8 @@
 /// \note LFM3 (conv + sliding-window + full attention, sandwich norm, per-head attention gate).
 ///       Stages run on the host unless an NPU stage is enabled (see detail/lfm3_npu/README.md).
 #pragma once
+#include <functional>
+#include <span>
 #include "lm_config.hpp"
 #include "npu_utils/npu_utils.hpp"
 #include "tensor_utils/q4_npu_eXpress.hpp"
@@ -67,6 +69,24 @@ public:
     int get_current_context_length() override;
     int checkpoint() override;
     int restore() override;
+
+    /// \brief Load DSpark weights before prefill.
+    void load_dspark(const std::string& package_dir);
+    bool supports_speculation() const override;
+    uint64_t last_speculation_prime_us() const override;
+    using causal_lm::speculate;
+    /// \brief Verify a draft block and commit the samples chosen from its target logits.
+    /// \note An empty chooser selects argmax. The final returned token is still pending.
+    std::vector<int> speculate(int anchor, int max_tokens, std::span<const int> stop_tokens,
+                               const std::function<int(int, buffer<bf16>&)>& choose = {});
+    /// \brief Run the target's final norm and projection on 8 hidden rows.
+    buffer<bf16> run_lm_head_8(const buffer<bf16>& hidden, bool on_npu);
+    /// \brief Force and commit up to eight input tokens for verify-layer diagnostics.
+    buffer<bf16> verify8_forward(const int* ids, int rows);
+    /// \brief Repeat representative verify layers from the same cache state.
+    void verify8_hammer(const int* ids, int count);
+    /// \brief Generate up to max_tokens after the pending anchor. The final output remains pending.
+    std::vector<int> speculate_greedy(int anchor, int max_tokens, int eos_token_id);
 
     // ---- saved states (see flm_state_api.h) --------------------------------
     // A state holds the K-1 conv history rows of every convolution layer (not rewindable: valid at exactly the length it
