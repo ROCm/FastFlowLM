@@ -11,6 +11,7 @@ This section reports the performance on NPU with FastFlowLM (FLM).
 
 > **Note:** 
 > - Results are based on the FastFlowLM release that adds LFM3-1.7B (v1.0.11).
+> - `lfm3-dspark:1.7b` was measured with v1.0.16, the first release that supports it, on Test System 2 below.
 > - Under FLM's default NPU power mode (Performance)  
 > - Prefill and every decoder layer (conv, sliding-window attention, full attention) and the LM head run on the NPU.
 > - Newer versions may deliver improved performance.
@@ -28,6 +29,25 @@ AMD Ryzen™ AI MAX+ PRO 395 (Strix Halo) with 128 GB DRAM; performance is compa
 | **Model**        | **HW**       | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
 |------------------|--------------------|--------:|--------:|--------:|--------:|---------:|---------:|
 | **LFM3-1.7B**  | XDNA2    | 41	|40	|39	|36	|31	|24|
+
+---
+
+### 🚀 DSpark draft: decode speed against `lfm3:1.7b` (TPS, greedy, 256 new tokens, thinking on)
+
+`lfm3-dspark:1.7b` is the same model decoded with a [DSpark draft](https://fastflowlm.com/docs/models/lfm/#-model-card-liquidailfm3-17b-with-a-dspark-draft) (FLM v1.0.16 or later). Both columns ran on Test System 2, one request at a time, mean of 2 runs.
+
+**Test System 2:** AMD Ryzen™ AI MAX+ 395 (Strix Halo) with 64 GB DRAM, Windows 11, "High performance" power plan.
+
+| **Prompt** | **`lfm3:1.7b`** | **`lfm3-dspark:1.7b`** | **Speedup** |
+|---|--------:|--------:|--------:|
+| Open chat | 42.3 | 50.7 | 1.20x |
+| Code | 42.3 | 74.2 | 1.75x |
+| Word problem 1 | 42.1 | 59.7 | 1.42x |
+| Word problem 2 | 42.3 | 118.4 | 2.80x |
+| Math | 42.4 | 120.0 | 2.83x |
+| **Mean** | **42.3** | **84.6** | **2.00x** |
+
+Answers the draft predicts poorly (open prose, explanations, translation) gain least, and fall back to one token at a time when the draft stops paying for its step. `flm bench` shows no gain: its synthetic prompt rarely accepts drafts.
 
 ---
 
