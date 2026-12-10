@@ -3784,6 +3784,68 @@
             "sha256": "d0883072e01861ed0b2d47be3c16c36a8e81c224c7ffaa310c6558fb3f932b05"
         }
     ],
+    "qwen4-core:35b-a3b": [
+        {
+            "type": "file",
+            "path": "text.onnx",
+            "size": 1169877,
+            "sha256": "798986f5f4dc3df1bf46238f04b19b3060529dbacc2bacf6d633e051590fb949"
+        },
+        {
+            "type": "file",
+            "path": "text.onnx.data",
+            "size": 19632291840,
+            "sha256": "ea14a21cba3b018d5f70052a23a302ae42f35f7491924d700ad9068a8489a8bd"
+        },
+        {
+            "type": "file",
+            "path": "embedding.onnx",
+            "size": 1959,
+            "sha256": "a82dd2aeb113dfc0d3b674ab7497145dcaca8755dc37f0f2564896b727b82082"
+        },
+        {
+            "type": "file",
+            "path": "embedding.onnx.data",
+            "size": 1017184256,
+            "sha256": "0a1a8a929a51bf7a482e885cc1b48617b5c2ccb3a18509966328191784651a4d"
+        },
+        {
+            "type": "file",
+            "path": "engram.onnx",
+            "size": 2644,
+            "sha256": "d4e471a511c3143126501d468909394c75ea1de6c8d05a3dbe02cf0daba15248"
+        },
+        {
+            "type": "file",
+            "path": "engram.onnx.data",
+            "size": 20480524288,
+            "sha256": "251e8b96542e84c17201038a222ce0533cebb319dba856fe5a50a705dad9449d"
+        },
+        {
+            "type": "file",
+            "path": "tokenizer.json",
+            "size": 19989333,
+            "sha256": "95bbd27bbff91cec7d83027eaaa25b4c79ecbd7eb71a59a8866daca8923cc6e9"
+        },
+        {
+            "type": "file",
+            "path": "tokenizer_config.json",
+            "size": 2642,
+            "sha256": "c26597c374e282db572639e0030585b700a95743c05c61890b531fa52f2912cd"
+        },
+        {
+            "type": "file",
+            "path": "config.json",
+            "size": 3831,
+            "sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba"
+        },
+        {
+            "type": "file",
+            "path": "chat_template.jinja",
+            "size": 11670,
+            "sha256": "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f"
+        }
+    ],
     "qwen3.6-moe-core:35b-a3b": [
         {
             "type": "file",

@@ -3465,6 +3465,53 @@
             ]
         }
     },
+        "qwen4-core": {
+            "35b-a3b": {
+                "tools": true,
+                "supported_platforms": [
+                    "dev04"
+                ],
+                "name": "Qwen4-35B-A3B",
+                "url": "https://huggingface.co/amd/Qwen4-35B-A3B-fp16-ve-fp16-int4-rtn-gs32/resolve/ddd740721c058a6cb261f39b37251c7f224fc874",
+                "file_url": "https://huggingface.co/api/models/amd/Qwen4-35B-A3B-fp16-ve-fp16-int4-rtn-gs32/tree/ddd740721c058a6cb261f39b37251c7f224fc874",
+                "size": 41151182340,
+                "default_context_length": 32768,
+                "max_prefill_len": 4096,
+                "details": {
+                    "family": "qwen4",
+                    "think": true,
+                    "think_toggleable": true,
+                    "parameter_size": "35B-A3B",
+                    "quantization_level": "INT4 RTN group-32, FP8 engram"
+                },
+                "flm_min_version": "1.0.16",
+                "vlm": false,
+                "files": [
+                    "text.onnx",
+                    "text.onnx.data",
+                    "embedding.onnx",
+                    "embedding.onnx.data",
+                    "engram.onnx",
+                    "engram.onnx.data",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "config.json",
+                    "chat_template.jinja"
+                ],
+                "file_sources": {
+                    "config.json": {
+                        "url": "https://huggingface.co/Qwen/Qwen4-35B-A3B",
+                        "revision": "849378c8db0d4537b7c6731738147378729d8920"
+                    }
+                },
+                "footprint": 21.2,
+                "model_info_key": "qwen4-core:35b-a3b",
+                "label": [
+                    "reasoning",
+                    "tool-calling"
+                ]
+            }
+        },
         "qwen3.8-core":     {
         "27b": {
             "tools": true,

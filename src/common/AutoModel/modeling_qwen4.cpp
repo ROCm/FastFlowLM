@@ -40,7 +40,9 @@ void Qwen4::load_model(std::string model_path, json model_info, int default_cont
     }
     // The engine cuts a speculative block after its first stop token (qwen4-dflash2), so it needs the list is_eos() tests
     if (auto* engine = dynamic_cast<qwen4_moe_npu*>(this->lm_engine)) engine->set_stop_tokens(this->eos_token_ids);
-    _prefix_attach(lm_engine, qwen4_moe_state_api(lm_engine), qwen4_moe_npu::image_token_id);
+    // the core engine keeps no prefix slots: the slot state API is the NPU2 engine's
+    const bool core = this->backend_id() == flm::backend::kCoreBackendId;
+    _prefix_attach(lm_engine, core ? nullptr : qwen4_moe_state_api(lm_engine), qwen4_moe_npu::image_token_id);
 }
 
 std::string Qwen4::apply_chat_template(nlohmann::ordered_json& messages, nlohmann::ordered_json tools, bool continue_final_message) {
@@ -62,6 +64,15 @@ bool Qwen4::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::
     if (input.messages.empty() && input.prompt.empty()) {
         header_print("WARNING", "No messages or prompt provided");
         return false;
+    }
+    if (this->backend_id() == flm::backend::kCoreBackendId) {
+        bool has_image = !input.images.empty();
+        for (const auto& item : input.messages) {
+            if (item.contains("images") && !item["images"].empty()) has_image = true;
+        }
+        if (has_image)
+            throw ModelRequestError(400, false,
+                "Qwen4 on backend 'core' runs text only; this request has images");
     }
     qwen4_moe_image_payload_t image_payload;
     image_payload.num_images = 0;
@@ -117,7 +128,8 @@ bool Qwen4::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::
     std::vector<int> tokens;
     std::vector<size_t> image_token_counts;
     const qwen4_moe_npu* eng = reinterpret_cast<qwen4_moe_npu*>(this->lm_engine);
-    const int merge = static_cast<int>(eng->QWEN4_MOE_IMAGE_MERGE_SIZE);
+    // read only with images: the core engine is no qwen4_moe_npu and refused them above
+    const int merge = image_payload.images.empty() ? 1 : static_cast<int>(eng->QWEN4_MOE_IMAGE_MERGE_SIZE);
     tokens.reserve(rendered.size());
     for (int id : rendered) {
         if (id != qwen4_moe_npu::image_token_id || image_token_counts.size() >= image_payload.images.size()) {

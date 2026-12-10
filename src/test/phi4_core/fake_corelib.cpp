@@ -213,11 +213,16 @@ struct TypedFake<Tag, Result (*)(Args...)> {
             const char* model = std::get<1>(arguments);
             state.kernel_bundles.emplace_back(model ? model : "");
             return Status(Tag::name);
-        } else if constexpr (std::is_same_v<Tag, create_model_from_path_tag>) {
+        } else if constexpr (std::is_same_v<Tag, create_model_from_paths_tag>) {
             const auto status = Status(Tag::name);
             state.model_names.emplace_back(std::get<0>(arguments) ? std::get<0>(arguments) : "");
-            state.model_path = std::get<1>(arguments) ? std::get<1>(arguments) : "";
-            auto* out = std::get<2>(arguments);
+            const char* const* paths = std::get<1>(arguments);
+            state.model_paths.clear();
+            for (std::size_t i = 0; paths && i < std::get<2>(arguments); ++i)
+                state.model_paths.emplace_back(paths[i] ? paths[i] : "");
+            state.model_path = state.model_paths.empty() ? "" : state.model_paths.front();
+            state.model_options_given = std::get<3>(arguments) != nullptr;
+            auto* out = std::get<4>(arguments);
             if (out) *out = status == ryzenai_corelib_status_success ? NewObject("model") : nullptr;
             return status;
         } else if constexpr (std::is_same_v<Tag, model_create_session_tag>) {

@@ -31,6 +31,10 @@ struct BackendSpec {
     /// \brief report tokenizer_config.json's bos_token as the BOS id, for a
     ///        package that names the token but not its id (Gemma 4)
     bool read_bos = false;
+    /// \brief the package files corelib reads, in the order it takes them, for
+    ///        a model held in several (an ONNX export's graphs, their .data
+    ///        found beside them); empty means the package's one GGUF
+    std::vector<std::string> weight_files;
 };
 
 /// \brief a factory building the core backend `spec` describes

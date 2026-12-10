@@ -458,9 +458,11 @@ struct PreferredSourceFixture {
 
 void TestShippedCoreEntriesPullWhatCorelibDefaultsTo() {
     // corelib's own variants: AMD's Q4 file and no public fallback, but for the
-    // four that AMD ships no Q4 of, which stay on their public Q8_0.
+    // four that AMD ships no Q4 of, which stay on their public Q8_0, and
+    // Qwen4-35B-A3B, whose variant is AMD's public ONNX export.
     const std::set<std::string> public_q8 = {
         "qwen3-core:0.6b", "llama3.2-core:1b", "llama3.2-core:3b", "llama3.1-core:8b"};
+    const std::set<std::string> public_amd_export = {"qwen4-core:35b-a3b"};
     const auto catalog = ReadJson(FLM_SOURCE_DIR "/model_list.json");
     const auto all_info = ReadJson(FLM_SOURCE_DIR "/model_info.json");
     std::set<std::string> amd;
@@ -489,6 +491,12 @@ void TestShippedCoreEntriesPullWhatCorelibDefaultsTo() {
             if (public_q8.contains(tag)) {
                 TEST_REQUIRE(!from_amd);
                 TEST_REQUIRE(quantization.starts_with("Q8_0"));
+                continue;
+            }
+            if (public_amd_export.contains(tag)) {
+                TEST_REQUIRE(from_amd);
+                TEST_REQUIRE(!entry.value("use_hf_token", false));
+                TEST_REQUIRE(quantization.starts_with("INT4"));
                 continue;
             }
             amd.insert(tag);
