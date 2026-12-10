@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <type_traits>
 
 struct Bind {
   unsigned arg = 0; // the call's buffer
@@ -76,6 +77,20 @@ inline void shim_linear(npu_utils::npu_sequence &seq, npu_utils::shim_channel ch
                         int packet_id = -1) {
   shim_copy(seq, channel, bd, type, buffer, offset, {1, 1, 1, count}, {0, 0, 0, 1}, token, packet_id);
 }
+
+/// A bool in the packet_id place is a bug: it is not a "push" flag (there is
+/// none here), and `false` would become packet id 0. These make it a compile
+/// error instead.
+template <class PacketId>
+  requires std::is_same_v<PacketId, bool>
+void shim_copy(npu_utils::npu_sequence &seq, npu_utils::shim_channel channel, uint32_t bd, Dtype type,
+               const Bind &buffer, uint32_t offset, std::array<uint32_t, 4> sizes,
+               std::array<uint32_t, 4> strides, bool token, PacketId packet_id) = delete;
+
+template <class PacketId>
+  requires std::is_same_v<PacketId, bool>
+void shim_linear(npu_utils::npu_sequence &seq, npu_utils::shim_channel channel, uint32_t bd, Dtype type,
+                 const Bind &buffer, uint32_t offset, uint32_t count, bool token, PacketId packet_id) = delete;
 
 /// The word forms of shim_copy and shim_linear (Dtype::word).
 inline void shim_copy(npu_utils::npu_sequence &seq, npu_utils::shim_channel channel, uint32_t bd, const Bind &buffer,
