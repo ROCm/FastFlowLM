@@ -105,6 +105,7 @@ void register_builtin_frontends(FrontendRegistry& registry) {
     Register<LFM2>(registry, "lfm2");
     Register<LFM2_5_TK>(registry, "lfm2.5-tk");
     Register<LFM3>(registry, "lfm3");
+    Register<LFM3>(registry, "lfm3-dspark");
     Register<MiniCPM5>(registry, "minicpm5");
     Register<Qwen4>(registry, "qwen4");
     Register<Qwen4>(registry, "qwen4-dflash2");   // the same frontend; it speculates when the engine loaded the drafter

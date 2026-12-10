@@ -639,8 +639,11 @@
       "kernels": {
         "attn.xclbin": "xclbins-generic_prefill_attention_attention_DH_128_GQA_1_4",
         "dequant.xclbin": "xclbins-Dequant_Q4_0_w128x512",
+        "dspark.xclbin": "xclbins-Inkling2_dflash2_layer",
         "layer.xclbin": "xclbins-LiquidAI_lfm3_npu_bin_LFM3_1_7B",
-        "mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GENERIC"
+        "lm_head_8.xclbin": "xclbins-LiquidAI_lfm3_lm_head_8_LFM3_1_7B",
+        "mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GENERIC",
+        "verify.xclbin": "xclbins-LiquidAI_lfm3_verify_decoding_LFM3_1_7B"
       }
     },
     "phi4-mini-it:4b": {
@@ -676,6 +679,14 @@
         "layer.xclbin": "xclbins-generic_decoding_layer_QWEN3_ASR_1_7B_MIX",
         "prefill.xclbin": "xclbins-dequant_mm_mix_bfp16",
         "r2t2.switches": "xclbins-r2t2_switches"
+      }
+    },
+    "cohere-transcribe2:nano": {
+      "folder": "Cohere-Transcribe-2.0-Nano-NPU2",
+      "kernels": {
+        "audio_gemm.xclbin": "xclbins-bfp16_gemm",
+        "cohere_enc.switches": "xclbins-cohere_asr_encoder_switches",
+        "cohere_enc.xclbin": "xclbins-cohere_asr_encoder_switches"
       }
     },
     "whisper-v3:turbo": {

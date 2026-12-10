@@ -7,6 +7,7 @@
 #include "lfm3_model_def.hpp"
 #include "lfm3_prefill.hpp"
 #include "lfm3_npu_sequence.hpp"
+#include "verify/lfm3_verify.hpp"
 #include "utils/kv_rows_state.hpp"
 
 struct lfm3_npu::Impl {
@@ -25,6 +26,26 @@ struct lfm3_npu::Impl {
     int checkpoint();
     int restore();
 
+    std::unique_ptr<lfm3_dspark::speculation> spec;
+    void load_dspark(const std::string& package_dir);
+    buffer<bf16> run_lm_head_8(const buffer<bf16>& hidden, bool on_npu);
+    bool can_verify_block() const;
+    void verify_embeddings(const int* ids, int rows, uint16_t* x) const;
+    void verify_target_layer(uint32_t li, uint16_t* x, lfm3_dspark::verify_workspace& work);
+    void verify_target_hidden(const int* ids, int rows, uint16_t* x);
+    buffer<bf16> verify_target_block(const int* ids, int rows);
+    void finish_verify_target(int keep);
+    buffer<bf16> verify8_forward(const int* ids, int rows);
+    void verify8_hammer(const int* ids, int count);
+    std::vector<int> speculate(int anchor, int max_tokens, std::span<const int> stop_tokens,
+                               const std::function<int(int, buffer<bf16>&)>& choose);
+    bool begin_dspark_taps(int rows);
+    static int dspark_tap_slot(int layer);
+    void record_dspark_tap(int slot, const uint16_t* values, int rows);
+    void rewind_dspark_taps(int length);
+    void save_dspark_taps(hybrid_engine_state& state) const;
+    void restore_dspark_taps(const hybrid_engine_state& state);
+
     kv_row_layout kv_layout() const;
     std::unique_ptr<hybrid_engine_state> new_state();
     int read_state(hybrid_engine_state& state, int kv_from);
@@ -40,6 +61,8 @@ struct lfm3_npu::Impl {
     buffer<bf16> prefill_npu_pass(const int* ids, int n, bool want_logits);
     /// LFM3_DUMP_DIR support: residual rows (n x D) after layer `li`, first call only
     void dump_layer(int li, const uint16_t* rows, int n);
+    static const char* decode_dump_dir();
+    void dump_decode_layer(const char* dir, int li, const uint16_t* rows, int n);
 
     /// \brief Runs `n` tokens through the model starting at position `ctx` and advances the context.
     /// \return logits of the last token when `want_logits`, else an empty buffer

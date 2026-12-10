@@ -7,6 +7,9 @@
 #include "utils/utils.hpp"
 #include "metrices.hpp"
 
+#include <cstdlib>
+#include <cstring>
+
 /************              LFM3 family            **************/
 LFM3::LFM3(flm_rt::device* npu_device_inst) : AutoModel(npu_device_inst, "LFM3") {}
 
@@ -78,7 +81,38 @@ bool LFM3::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::f
 }
 
 std::string LFM3::generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled) {
+    auto* engine = dynamic_cast<lfm3_npu*>(this->lm_engine);
+    const char* disabled = std::getenv("FLM_DISABLE_SPECULATION");
+    // The streaming logprob aligner expects one sample to be recorded at a time.
+    if (engine && engine->supports_speculation() && meta_info.logprobs_top_n < 0 &&
+        (!disabled || std::strcmp(disabled, "1") != 0)) {
+        return this->_speculative_generate(*engine, meta_info, length_limit, os, std::move(is_cancelled));
+    }
     return this->_shared_generate(meta_info, length_limit, os, is_cancelled);
+}
+
+std::string LFM3::_speculative_generate(lfm3_npu& engine, chat_meta_info_t& meta_info, int length_limit,
+                                       std::ostream& os, std::function<bool()> is_cancelled) {
+    const bool greedy = this->sampler->top_k == 1;
+    const bool penalties = !this->sampler->penalties_paused && this->sampler->repeat_last_n != 0 &&
+        (this->sampler->rep_penalty != 1.0f || this->sampler->freq_penalty != 0.0f || this->sampler->pre_penalty != 0.0f);
+    const auto stops = meta_info.ignore_eos ? std::span<const int>{} : std::span<const int>(this->eos_token_ids);
+    auto sample = [&](int row, buffer<bf16>& logits) {
+        this->profiler_list[SAMPLING_TIME].start();
+        const int token = this->_sample(logits, meta_info, row);
+        this->profiler_list[SAMPLING_TIME].stop(1);
+        return token;
+    };
+    return this->_shared_generate(meta_info, length_limit, os, std::move(is_cancelled), [&](int anchor, int budget) {
+        if (!greedy || penalties || meta_info.constraint || this->_eos_masked(meta_info, 0))
+            return engine.speculate(anchor, budget, stops, sample);
+        auto tokens = engine.speculate(anchor, budget, stops);
+        if (!tokens.empty()) {
+            meta_info.insert_sample_pending = false;
+            for (int token : tokens) this->sampler->ring_buffer_update_sparse(token);
+        }
+        return tokens;
+    });
 }
 
 std::string LFM3::generate_with_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& input, int length_limit, std::ostream& os) {
