@@ -15,6 +15,7 @@ Qwen3VL::Qwen3VL(flm_rt::device* npu_device_inst) : AutoModel(npu_device_inst, "
 
 void Qwen3VL::load_model(std::string model_path, json model_info, int default_context_length, bool enable_preemption, const std::string& backend) {
     this->_shared_load_backend(model_path, model_info, default_context_length, enable_preemption, backend);
+    this->tool_images_verified = model_info.value("tool_images", false) && model_info.value("vlm", false);
     this->setup_tokenizer(model_path);
     this->sampler.reset();
 

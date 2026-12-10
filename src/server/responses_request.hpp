@@ -46,6 +46,30 @@ inline std::string text_parts(const json& parts, const std::string& field,
     return text;
 }
 
+inline json text_or_image_parts(const json& parts, const std::string& field) {
+    if (!parts.is_array()) throw request_error(field, "expected an array");
+    json content = json::array();
+    std::string text;
+    bool has_image = false;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        const auto path = field + "[" + std::to_string(i) + "].";
+        const auto& type = member(parts[i], "type", path, json::value_t::string);
+        if (type == "input_text") {
+            const auto& value = member(parts[i], "text", path, json::value_t::string);
+            text += value.get_ref<const std::string&>();
+            content.push_back({{"type", "text"}, {"text", value}});
+        } else if (type == "input_image") {
+            const auto& url = member(parts[i], "image_url", path, json::value_t::string);
+            content.push_back({{"type", "image_url"}, {"_source_path", path + "image_url"},
+                               {"image_url", {{"url", url}}}});
+            has_image = true;
+        } else {
+            throw request_error(path + "type", "expected input_text or input_image");
+        }
+    }
+    return has_image ? content : json(text);
+}
+
 inline json to_chat_request(const json& req) {
     if (!req.is_object()) throw request_error("body", "expected an object");
     // null means unset for every optional field; only a value that asks for server state is refused.
@@ -153,12 +177,13 @@ inline json to_chat_request(const json& req) {
                     throw request_error(p + "role", "expected outstanding function results first");
                 if (!item.contains("content")) throw request_error(p + "content", "missing message content");
                 const auto& c = item["content"];
-                const auto text = c.is_string() ? c.get<std::string>() :
-                    text_parts(c, p + "content", role == "assistant" ? "output_text" : "input_text", role == "assistant");
-                if (waiting_for_results) assistant()["content"].get_ref<std::string&>() += text;
+                const json content = c.is_string() ? json(c.get<std::string>()) :
+                    role == "user" ? text_or_image_parts(c, p + "content") :
+                    json(text_parts(c, p + "content", role == "assistant" ? "output_text" : "input_text", role == "assistant"));
+                if (waiting_for_results) assistant()["content"].get_ref<std::string&>() += content.get<std::string>();
                 else if (role == "assistant" && !messages.empty() && messages.back().contains("reasoning_content") &&
-                    messages.back()["content"] == "") messages.back()["content"] = text;
-                else messages.push_back({{"role",role},{"content",text}});
+                    messages.back()["content"] == "") messages.back()["content"] = content;
+                else messages.push_back({{"role",role},{"content",content}});
             } else if (type == "reasoning") {
                 if (receiving_results) throw request_error(p + "type", "expected outstanding function results first");
                 if (provided(item, "encrypted_content"))
@@ -191,7 +216,7 @@ inline json to_chat_request(const json& req) {
                     if (!item.contains("output")) throw request_error(p + "output", "missing function output");
                     const auto& out = item["output"];
                     messages.push_back({{"role","tool"},{"tool_call_id",id},{"content",out.is_string() ?
-                        out.get<std::string>() : text_parts(out, p + "output", "input_text")}});
+                        json(out.get<std::string>()) : text_or_image_parts(out, p + "output")}});
                 }
             } else throw request_error(p + "type", "unsupported input item");
         }

@@ -24,6 +24,7 @@
 /************              Qwen3VL_4b            **************/
 class Qwen3VL : public AutoModel {
 private:
+    bool tool_images_verified = false;
 
     void setup_tokenizer(std::string model_path);
 
@@ -87,6 +88,7 @@ public:
     std::string generate_with_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& input, int length_limit, std::ostream& os = std::cout) override;
     std::string apply_chat_template(nlohmann::ordered_json& messages, nlohmann::ordered_json tools = nlohmann::ordered_json::object(), bool continue_final_message = false) override;
     bool supports_continue_final_message() const override { return true; }
+    bool supports_tool_images() const override { return tool_images_verified; }
     bool check_using_checkpint() {
 		return false;
 	}
@@ -191,6 +193,8 @@ protected:
 public:
     Qwen3VL_Flash(flm_rt::device* npu_device_inst) : Qwen3VL(npu_device_inst) { single_turn = true; }
 
+    bool supports_replayed_history() const override { return true; }
+
     bool insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::function<bool()> is_cancelled = [] { return false; }) override;
     std::string generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled = [] { return false; }) override;
     std::string generate_with_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& input, int length_limit, std::ostream& os = std::cout) override;
@@ -200,11 +204,9 @@ public:
     ///        kept past this would restore zeroed rows on the next request.
     void clear_context() override;
 
-    /// \brief Apply the chat template without tools — qwen3vl_flash does not
-    ///        support tool calling, so the tools argument is always dropped.
+    /// \brief Reuse Qwen3VL's chat template for tools as well as images.
     std::string apply_chat_template(nlohmann::ordered_json& messages, nlohmann::ordered_json tools = nlohmann::ordered_json::object(), bool continue_final_message = false) override {
-        nlohmann::ordered_json no_tools = nlohmann::ordered_json::object();
-        return Qwen3VL::apply_chat_template(messages, no_tools, continue_final_message);
+        return Qwen3VL::apply_chat_template(messages, tools, continue_final_message);
     }
 
     /// \brief Single-turn: insert() rebuilds the prompt and never continues a message

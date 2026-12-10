@@ -751,6 +751,40 @@ int main(int argc, char* argv[]) {
                 {"type":"function_call_output","call_id":"call_A","output":"sun"}
             ]})");
         const auto messages = flm::responses::to_chat_request(history).at("messages");
+        const auto image_history = flm::responses::to_chat_request(json::parse(R"({
+            "model":"m", "input":[
+                {"role":"user","content":"Read the image"},
+                {"type":"function_call","name":"read_image","call_id":"call_image","arguments":"{}"},
+                {"type":"function_call_output","call_id":"call_image","output":[
+                    {"type":"input_text","text":"Result: "},
+                    {"type":"input_image","image_url":"data:image/png;base64,AAAA"}
+                ]}
+            ]})")).at("messages");
+        failures += check("image tool result keeps role and call ID",
+                          image_history.back().at("role").get<std::string>() + ":" +
+                          image_history.back().at("tool_call_id").get<std::string>(), "tool:call_image");
+        failures += check("image tool result keeps text and image parts",
+                          image_history.back().at("content").dump(),
+                          R"([{"type":"text","text":"Result: "},{"type":"image_url","_source_path":"input[2].output[1].image_url","image_url":{"url":"data:image/png;base64,AAAA"}}])");
+        const auto user_image = flm::responses::to_chat_request(json::parse(R"({
+            "model":"m", "input":[{"role":"user","content":[
+                {"type":"input_text","text":"What color?"},
+                {"type":"input_image","image_url":"data:image/png;base64,AAAA"}
+            ]}]
+        })")).at("messages");
+        failures += check("Responses user image uses chat image content",
+                          user_image.at(0).at("content").dump(),
+                          R"([{"type":"text","text":"What color?"},{"type":"image_url","_source_path":"input[0].content[1].image_url","image_url":{"url":"data:image/png;base64,AAAA"}}])");
+        try {
+            flm::responses::to_chat_request(json::parse(R"({
+                "model":"m", "input":[
+                    {"type":"function_call","name":"read_image","call_id":"call_image","arguments":"{}"},
+                    {"type":"function_call_output","call_id":"call_image","output":[{"type":"input_audio","data":"x"}]}
+                ]})"));
+            failures += check("unsupported tool media is rejected", "accepted", "rejected");
+        } catch (const flm::responses::request_error& e) {
+            failures += check("unsupported tool media names its field", e.param, "input[1].output[0].type");
+        }
         failures += check("instructions", messages.at(0).at("content").get<std::string>(), "Be brief.");
         failures += check("user input", messages.at(1).at("content").get<std::string>(), "Both places?");
         std::vector<std::string> calls, results;

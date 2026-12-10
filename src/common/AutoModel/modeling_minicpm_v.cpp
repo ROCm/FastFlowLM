@@ -23,6 +23,7 @@ void MiniCPM_V::load_model(std::string model_path, json model_info, int default_
 
     // The shipped template renders tools in the same XML format as Qwen3.5.
     this->enable_tool = true;
+    this->tool_images_verified = model_info.value("tool_images", false) && model_info.value("vlm", false);
 
     // The model card's recommended instruct-mode sampling (openbmb/MiniCPM-V-4.7-1B README;
     // generation_config.json sets none), as the MoE loader. Callers that send no sampling

@@ -338,6 +338,7 @@ static std::optional<chat_error> validate_chat_media(json& messages, bool use_so
         if (!message.is_object()) continue;  // message structure is checked separately
         const std::string message_param = "messages[" + std::to_string(m) + "]";
         const bool is_user = message.contains("role") && message.at("role") == "user";
+        const bool accepts_image_parts = is_user || (message.contains("role") && message.at("role") == "tool");
         auto content = message.find("content");
         if (content != message.end() && content->is_array()) {
             for (size_t c = 0; c < content->size(); ++c) {
@@ -356,8 +357,8 @@ static std::optional<chat_error> validate_chat_media(json& messages, bool use_so
                         }
                         return fallback;
                     };
-                    if (!is_user)
-                        return invalid(image_param(path + ".image_url"), "images are only supported in user messages");
+                    if (!accepts_image_parts)
+                        return invalid(image_param(path + ".image_url"), "images are only supported in user or tool messages");
                     auto image = part.find("image_url");
                     if (image == part.end() || !image->is_object())
                         return invalid(image_param(path + ".image_url"), "'image_url' must be an object");
@@ -2627,7 +2628,7 @@ void RestHandler::handle_openai_responses(const json& request,
     flm::responses::sink sink(request, std::move(send_response), std::move(send_streaming_response));
     try {
         run_chat_turn(flm::responses::to_chat_request(request), sink, cancellation_token,
-                      /*discard_failed_stream_tail=*/false);
+                      /*discard_failed_stream_tail=*/false, "reasoning_effort", 0, true);
     } catch (const flm::responses::request_error& e) {
         sink.on_error({400, "invalid_request_error", e.what(), e.param, std::nullopt});
     }
@@ -2755,6 +2756,22 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             sink.on_error(*error);
             return;
         }
+        std::optional<std::string> tool_image_param;
+        for (size_t m = 0; m < current_messages.size() && !tool_image_param; ++m) {
+            const auto& message = current_messages[m];
+            if (!message.is_object() || !message.contains("role") || message.at("role") != "tool" ||
+                !message.contains("content") || !message.at("content").is_array()) continue;
+            const auto& content = message.at("content");
+            for (size_t c = 0; c < content.size(); ++c) {
+                if (content[c].is_object() && content[c].contains("type") && content[c].at("type") == "image_url") {
+                    tool_image_param = use_source_paths && content[c].contains("_source_path") &&
+                        content[c].at("_source_path").is_string() ?
+                        content[c].at("_source_path").get<std::string>() :
+                        "messages[" + std::to_string(m) + "].content[" + std::to_string(c) + "].image_url";
+                    break;
+                }
+            }
+        }
 
         auto load_start_time = time_utils::now();
         std::string refusal;
@@ -2813,6 +2830,10 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             return;
         }
         auto& auto_chat_engine = chat->engine;
+        if (tool_image_param && !auto_chat_engine->supports_tool_images()) {
+            bad_request("the loaded model/backend does not support tool images", *tool_image_param);
+            return;
+        }
         auto load_end_time = time_utils::now();
         if (logprobs_top_n >= 0 && !auto_chat_engine->supports_logprobs()) {
             bad_request("logprobs is not supported by " + model);
@@ -2963,9 +2984,9 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
         meta_info.thinking_budget = thinking_budget;
         bool can_use_prompt_cache = false;
         if (auto_chat_engine->single_turn) {
-            // reject multi-turn requests: any assistant message in the history
-            // means the caller is trying to continue a prior turn, which this
-            // model cannot support.
+            // Most single-turn engines cannot replay conversation history.
+            // Qwen3VL Flash resets its KV state and prefills the full request,
+            // so an explicit history is valid while cross-request KV reuse is not.
             bool has_assistant_msg = false;
             for (const auto& msg : current_messages) {
                 if (msg.value("role", "") == "assistant") {
@@ -2973,7 +2994,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
                     break;
                 }
             }
-            if (has_assistant_msg) {
+            if (has_assistant_msg && !auto_chat_engine->supports_replayed_history()) {
                 header_print("Warning", "Single-turn model received multi-turn request (assistant messages detected). Rejecting.");
                 bad_request("This model only supports single-turn requests. Multi-turn conversation history (assistant messages) is not allowed.");
                 return;

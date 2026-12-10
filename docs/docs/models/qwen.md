@@ -242,7 +242,7 @@ The `-r` option determines the image's height:
 
 - **Type:** Image-Text-to-Text
 - **Think:** No
-- **Tool Calling Support:** No  
+- **Tool Calling Support:** Yes (including tool-result images; the full history is re-prefilled within 1k tokens)
 - **Base Model:** [Qwen/Qwen3-VL-4B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct)
 - **Quantization:** Q4_1
 - **Max Context Length:** 1k tokens  
@@ -259,9 +259,9 @@ flm run qwen3vl-flash:4b
 - Same checkpoint as `qwen3vl-it:4b`, served by a different engine. Prefill runs on a single fused NPU overlay instead of swapping between the matmul and attention overlays every layer, which cuts time-to-first-token on short prompts.
 - **Prefill speed: ~350 tokens/s** at a 128-token prompt — the short-prompt case Flash is tuned for.
 - **Decode speed is unchanged.** Flash only changes how prefill runs, so generation tokens/s matches `qwen3vl-it:4b` — see the [Qwen3 benchmarks](https://fastflowlm.com/docs/benchmarks/qwen3_results/).
-- **Single-turn.** Every request starts from a clean KV state — earlier turns are not carried over. A system prompt is the one exception: it is pinned on first use and reused on later requests, so it is not re-prefilled on every call.
+- **Single-turn KV state.** Every request resets to the pinned system prefix or a clean state. An explicit assistant/tool history can be sent again and is re-prefilled within the fixed 1k-token context.
 - **Context length is fixed at 1k tokens.** Context-length overrides are ignored for this model.
-- **Tool calling is not supported.** Any tools passed with the request are dropped.
+- **Tool calling and tool-result images are supported.** A tool result must follow the matching assistant call. The model can generate a call, receive an image from that tool and answer from it.
 - **Images are always downscaled to a 256 px longer side** to fit the short context. The `--img-pre-resize` / `-r` option is ignored. Images already smaller than 256 px keep their original resolution.
 - **Example usage:** [Flash models in server mode](https://fastflowlm.com/docs/instructions/server/openapi/#-example-flash-models-single-turn-pinned-system-prompt)
 
