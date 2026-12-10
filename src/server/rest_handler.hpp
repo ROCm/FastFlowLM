@@ -234,6 +234,19 @@ private:
                        bool use_source_paths = false, Target target = Target::exclusive,
                        bool allow_pull = true, bool report_canonical_tag = false,
                        const std::function<void()>& on_before_begin = nullptr);
+    /// \brief Run the conversations of a Chat Completions request's `batch_messages` together and send
+    ///        one chat.completion with a choice for each
+    /// \note An exclusive turn: warm_chat_target() never gives a batch a device of its own.
+    void run_chat_batch(const json& request, std::function<void(const json&)> send_response,
+                        std::shared_ptr<CancellationToken> cancellation_token,
+                        const std::string& effort_param = "reasoning_effort");
+    /// \brief The backend a model would be loaded on, when that backend was registered without `feature`
+    /// \note Read from the catalog and the backend registry (BackendTraits::features): nothing is loaded
+    ///       and nothing is unloaded, so a request for a feature the backend lacks leaves the server as it was.
+    /// \return nothing when the backend states the feature, or when the tag cannot be resolved, which
+    ///         loading the model reports
+    std::optional<std::string> backend_lacking(const std::string& model_tag, const std::string& request_backend,
+                                               flm::backend::BackendFeature feature);
 
 
     flm_rt::device* npu_device_inst;
