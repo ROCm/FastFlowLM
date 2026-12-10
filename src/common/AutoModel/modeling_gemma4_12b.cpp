@@ -86,25 +86,12 @@ std::string Gemma4_12B::apply_chat_template(nlohmann::ordered_json& messages, nl
     opt.polyfill_tool_responses = false;
     opt.polyfill_object_arguments = false;
 
-    // The template raises if tool_calls[].function.arguments is a string, but OpenAI-style
-    // clients send it serialized. Deserialize it here (what polyfill_object_arguments would do).
-    nlohmann::ordered_json normalized = messages;
-    for (auto& message : normalized) {
-        if (!message.is_object() || !message.contains("tool_calls")) continue;
-        for (auto& tool_call : message["tool_calls"]) {
-            if (!tool_call.is_object() || !tool_call.contains("function")) continue;
-            auto& function = tool_call["function"];
-            if (!function.is_object() || !function.contains("arguments")) continue;
-            auto& arguments = function["arguments"];
-            if (!arguments.is_string()) continue;
-            auto raw = arguments.get<std::string>();
-            if (raw.empty()) {
-                arguments = nlohmann::ordered_json::object();
-                continue;
-            }
-            auto parsed = nlohmann::ordered_json::parse(raw, nullptr, /* allow_exceptions= */ false);
-            if (parsed.is_object()) arguments = parsed;
-        }
+    // OpenAI-style clients send tool call arguments serialized; the template renders only an object
+    nlohmann::ordered_json normalized;
+    try {
+        normalized = gemma4_template_messages(messages);
+    } catch (const std::invalid_argument& e) {
+        throw ModelRequestError(400, false, e.what(), "invalid_request_error");
     }
 
     minja::chat_template_inputs inputs;
@@ -113,7 +100,9 @@ std::string Gemma4_12B::apply_chat_template(nlohmann::ordered_json& messages, nl
     inputs.extra_context["enable_thinking"] = this->enable_think;
     if (!tools.empty())
         inputs.tools = gemma4_template_tools(tools);
-    return this->_render_chat_template(inputs, continue_final_message, opt);
+    std::string prompt = this->_render_chat_template(inputs, continue_final_message, opt);
+    // a continued message is the client's own text; anything else may end on a tool turn closed too early
+    return continue_final_message ? prompt : gemma4_continue_tool_turn(std::move(prompt));
 }
 
 bool Gemma4_12B::_continue_verbatim(std::vector<int>& tokens, std::optional<int> requested_max_new_tokens,
@@ -206,6 +195,7 @@ bool Gemma4_12B::_continue_verbatim(std::vector<int>& tokens, std::optional<int>
 
 bool Gemma4_12B::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::function<bool()> is_cancelled) {
     this->feed_empty_thought_ = false;
+    this->turn_end_trim_ = 0;
     this->profiler_list[TKOEN_ENCODE_TIME].start();
     std::string templated_text;
 
@@ -565,7 +555,12 @@ bool Gemma4_12B::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, 
     static_assert(eoc_token_id == flm::kGemma4ChannelEnd);
     static_assert(thought_token_id == flm::kGemma4ThoughtToken);
     static_assert(new_line_token_id == flm::kGemma4NewlineToken);
-    const size_t slot_trim = flm::gemma4_empty_thought_trim(this->enable_think, meta_info.continue_final_message, tokens);
+    static_assert(turn_end_token_id == flm::kGemma4TurnEnd);
+    // The two tails are exclusive: the channel, or a tool result followed by the turn end the template writes
+    // after a reply with text and tool calls. The latter is cut so the checkpoint is a prefix of the next prompt.
+    this->turn_end_trim_ = flm::gemma4_tool_turn_end_trim(this->enable_think, meta_info.continue_final_message, tokens);
+    size_t slot_trim = flm::gemma4_empty_thought_trim(this->enable_think, meta_info.continue_final_message, tokens) +
+                             this->turn_end_trim_;
     if (image_payload.num_images == 0 && audio_payload.num_audios == 0 && !modal_tokens &&
         this->_prefix_slot_mode(meta_info, tokens.size(), slot_trim)) {
         checkpoint_his.clear();
@@ -579,6 +574,11 @@ bool Gemma4_12B::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, 
     const bool continued = meta_info.restore_allowed && !modal_tokens &&
                            this->backend_id() == flm::backend::kOgaHipepBackendId &&
                            this->_continue_verbatim(tokens, input.requested_max_new_tokens, rendered);
+    if (continued) {
+        // the tokens are now the engine's own history, not the rendered prompt, so its tail is not the template's turn end
+        slot_trim -= this->turn_end_trim_;
+        this->turn_end_trim_ = 0;
+    }
 
     // The legacy checkpoint keeps only the rings: it relies on the global rows still being the ones it was taken with. A slot request
     // overwrites them, so it drops the checkpoint's token history, and the in-place path below then has nothing to restore.
@@ -705,18 +705,30 @@ std::string Gemma4_12B::generate(chat_meta_info_t& meta_info, int length_limit, 
     // did not itself end with the channel.
     if (this->feed_empty_thought_) {
         this->feed_empty_thought_ = false;
-        // The four forwards below write rows total_tokens..total_tokens+3, so the
+        const size_t turn_end = this->turn_end_trim_;
+        this->turn_end_trim_ = 0;
+        // The forwards below write rows total_tokens..total_tokens+3 (+2 for the turn end insert() cut), so the
         // prompt has to leave room for them: past the engine's KV window they
         // corrupt it for every later request.
-        if (this->total_tokens + 4 > this->MAX_L) {
+        if (this->total_tokens + 4 + turn_end > this->MAX_L) {
             header_print("WARNING", "Max length reached, stopping generation...");
             meta_info.stop_reason = MAX_LENGTH_REACHED;
             return result;
         }
-        this->token_history.push_back(boc_token_id);
-        this->profiler_list[DECODING_TIME].start();
         // fed for the KV cache only, it never reaches the output
         this->_skip_insert_sample(meta_info);
+        if (turn_end > 0) {
+            // `<turn|>\n`, which the template wrote after the tool result and insert() left out of the checkpoint
+            for (const int t : {turn_end_token_id, new_line_token_id}) {
+                this->token_history.push_back(t);
+                this->profiler_list[DECODING_TIME].start();
+                this->lm_engine->forward(t);
+                this->profiler_list[DECODING_TIME].stop(1);
+            }
+            this->total_tokens += static_cast<int>(turn_end);
+        }
+        this->token_history.push_back(boc_token_id);
+        this->profiler_list[DECODING_TIME].start();
         this->lm_engine->forward(boc_token_id);
         this->profiler_list[DECODING_TIME].stop(1);
         token_str = this->tokenizer->run_time_decoder(boc_token_id);

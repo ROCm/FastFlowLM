@@ -51,6 +51,17 @@ endif()
 file(GLOB SOURCES CONFIGURE_DEPENDS
     "*.cpp"
 )
+set(SPEC_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/verify/lfm3_verify.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/speculate/dspark_draft.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/speculate/dspark_matmul.cpp
+)
+list(APPEND SOURCES ${SPEC_SOURCES})
+if(MSVC)
+    set_source_files_properties(${SPEC_SOURCES} PROPERTIES COMPILE_OPTIONS /fp:precise)
+else()
+    set_source_files_properties(${SPEC_SOURCES} PROPERTIES COMPILE_OPTIONS -fno-fast-math)
+endif()
 
 # Only include the specific headers needed for lfm3_npu
 set(HEADERS
@@ -98,7 +109,10 @@ target_compile_definitions(lfm3_npu PUBLIC
 find_package(OpenMP)
 target_compile_options(lfm3_npu PUBLIC
     $<$<BOOL:${MSVC}>:/arch:AVX512 /O2 /fp:fast /openmp>
-    $<$<NOT:$<BOOL:${MSVC}>>:-mavx512f -mavx512vl -mavx512bw -mavx512dq -mfma -O2>
+    $<$<NOT:$<BOOL:${MSVC}>>:-mavx512f -mavx512vl -mavx512bw -mavx512dq -mfma -O2 -fopenmp>
+)
+target_link_options(lfm3_npu PUBLIC
+    $<$<NOT:$<BOOL:${MSVC}>>:-fopenmp>
 )
 if(OpenMP_CXX_FOUND AND NOT MSVC)
     target_link_libraries(lfm3_npu PUBLIC OpenMP::OpenMP_CXX)

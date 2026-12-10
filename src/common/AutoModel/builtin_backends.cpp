@@ -105,8 +105,10 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<lfm2_npu>(registry, "lfm2");
     RegisterFlm<lfm2_npu>(registry, "lfm2.5-tk");
     RegisterFlm<lfm3_npu>(registry, "lfm3");
+    RegisterFlm<lfm3_npu>(registry, "lfm3-dspark");
     RegisterFlm<minicpm5_moe_npu>(registry, "minicpm5");
     RegisterFlm<qwen4_moe_npu>(registry, "qwen4");
+    RegisterFlm<qwen4_moe_npu>(registry, "qwen4-dflash2");   // the same engine; the draft package turns the DFlash2 drafter on
     RegisterFlm<nanbeige_npu>(registry, "nanbeige");
     RegisterFlm<phi4_npu>(registry, "phi4");
 

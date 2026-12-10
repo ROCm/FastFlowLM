@@ -155,8 +155,7 @@ private:
         if (rebuild) {
             uint32_t new_ordinal = 0;
             hrx_executable_t replacement = hrx::build_executable(
-                this->context->xclbin_bytes(),
-                this->context->xclbin_identity(), control_words,
+                this->context->xclbin_bytes(), control_words,
                 control_word_count, &new_ordinal);
             if (!replacement) return nullptr;
             current_executable.replace(replacement, revision, new_ordinal);

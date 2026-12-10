@@ -182,6 +182,16 @@ jobs:
             -I src/include -I "$inc" \
             src/tests/hrx_exe_key_test.cpp -o /tmp/hrx_exe_key_test
           /tmp/hrx_exe_key_test
+          # hrx::Runtime::shutdown() (#792) against a fake HRX: once with Runtime::get()'s static exported, as
+          # in flm, and once without, where shutdown() must refuse.
+          g++ -std=c++17 -O2 -Wall -Wextra -rdynamic \
+            -I src/include -I "$inc" \
+            src/tests/hrx_runtime_shutdown_test.cpp -o /tmp/hrx_runtime_shutdown_test
+          /tmp/hrx_runtime_shutdown_test
+          g++ -std=c++17 -O2 -Wall -Wextra -DEXPECT_UNSUPPORTED \
+            -I src/include -I "$inc" \
+            src/tests/hrx_runtime_shutdown_test.cpp -o /tmp/hrx_runtime_shutdown_test_unexported
+          /tmp/hrx_runtime_shutdown_test_unexported
 
   # Tool calling (src/common/chat): the output parser on what models write, and the decoding grammar
   # against the calls the chat templates render. CPU only, no NPU.
@@ -306,6 +316,21 @@ jobs:
           cmake --build build-http-guard -j"$(nproc)"
           ctest --test-dir build-http-guard --output-on-failure
 
+  # Finding model_list.json: FLM_CONFIG_PATH is honoured, and `--json` commands do not announce it on stderr (a
+  # caller that merges stderr into stdout must still read one JSON document). CPU only.
+  model-list-path:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the model list path test
+        run: |
+          cmake -S src/test/model_list_path -B build-model-list-path -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-model-list-path -j"$(nproc)"
+          ctest --test-dir build-model-list-path --output-on-failure
+
   # Model catalog (WP-36): platform and backend filtering, the sweep of the shipped src/model_list.json, and
   # the capability record that GET /v1/models reports (tools, vision, thinking, context length). CPU only.
   model-catalog:
@@ -320,6 +345,22 @@ jobs:
           cmake -S src/test/model_list_platform -B build-model-catalog -DCMAKE_BUILD_TYPE=Release
           cmake --build build-model-catalog -j"$(nproc)"
           ctest --test-dir build-model-catalog --output-on-failure
+
+  # An empty or corrupt model config.json (an interrupted download) reads as needing a re-pull for that model
+  # only, with a warning on stderr; `flm list` keeps listing the rest. Downloader status logic only, no NPU.
+  model-config-tolerance:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the model config tolerance test
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev
+          cmake -S src/test/model_config_tolerance -B build-model-config-tolerance -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-model-config-tolerance -j"$(nproc)"
+          ctest --test-dir build-model-config-tolerance --output-on-failure
 
   # Local OGA model folders (--model-dir/--family): the catalog entry built from an OGA package folder, its tag, the
   # refusal messages, and model_list taking the entry. CPU only; the real-package check is opt-in by env.

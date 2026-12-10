@@ -90,6 +90,7 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass(const int* ids, int n, bool want_l
     };
 
     std::vector<uint16_t> g((size_t)n * nh);
+    const bool capture_taps = begin_dspark_taps(n);
     for (uint32_t li = 0; li < desc.num_hidden_layers; li++) {
         lfm3_layer_weights& w = layers[li];
         const bool attn = w.is_attn();
@@ -219,10 +220,15 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass(const int* ids, int n, bool want_l
         T.tick("down_gemm");
         check("down", li, w.w2, rows(P.hid, I), I, rows(P.o, D), D);
         rms_norm_residual_rows(res, rows(P.o, D), u16p(w.post_ffn_norm.data()), n, D, desc.eps);
+        if (capture_taps) {
+            const int slot = dspark_tap_slot(li);
+            if (slot >= 0) record_dspark_tap(slot, res, n);
+        }
         dump_layer(li, res, n);
         T.tick("post2+res(host)");
     }
     this->ctx += n;
+    if (capture_taps) spec->tap_length = ctx;
     note_context();
     if (!want_logits) { T.print(n); return buffer<bf16>(); }
 

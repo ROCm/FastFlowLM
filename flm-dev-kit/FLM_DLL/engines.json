@@ -9,6 +9,15 @@
     "vision_common"
   ],
   "engines": {
+    "cohere_asr_npu": {
+      "families": [
+        "cohere-transcribe2"
+      ],
+      "models": [
+        "cohere-transcribe2:nano"
+      ],
+      "uses": []
+    },
     "d3_npu": {
       "families": [
         "d3"
@@ -169,10 +178,12 @@
     },
     "lfm3_npu": {
       "families": [
-        "lfm3"
+        "lfm3",
+        "lfm3-dspark"
       ],
       "models": [
-        "lfm3:1.7b"
+        "lfm3:1.7b",
+        "lfm3-dspark:1.7b"
       ],
       "uses": []
     },
@@ -200,10 +211,13 @@
     },
     "qwen4_moe_npu": {
       "families": [
-        "qwen4"
+        "qwen4",
+        "qwen4-dflash2"
       ],
       "models": [
-        "qwen4:35b-a3b"
+        "qwen4:35b-a3b",
+        "qwen4-dflash2:35b-a3b",
+        "qwen4-lowmem:35b-a3b"
       ],
       "uses": []
     },

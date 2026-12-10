@@ -263,6 +263,8 @@ buffer<bf16> lfm3_npu::Impl::decode_token(int id) {
         prof_seqgen += ms(tg0, clk::now());
     }
 
+    const bool capture_taps = begin_dspark_taps(1);
+    const auto* dump_dir = decode_dump_dir();
     for (uint32_t li = 0; li < desc.num_hidden_layers; li++) {
         const auto t0 = clk::now();
         const lfm3_layer_weights& w = layers[li];
@@ -386,6 +388,17 @@ buffer<bf16> lfm3_npu::Impl::decode_token(int id) {
             dev_valid = false;
             decode_stats_ms_host += ms(t0, clk::now());
         }
+        if (capture_taps) {
+            const int slot = dspark_tap_slot(li);
+            if (slot >= 0) {
+                need_host();
+                record_dspark_tap(slot, x.data(), 1);
+            }
+        }
+        if (dump_dir) {
+            need_host();
+            dump_decode_layer(dump_dir, li, x.data(), 1);
+        }
     }
 
     // lm_head on the NPU; update_ctrl_seq() after lm_head avoids HRX driver/DMA contention that stalls lm_head
@@ -395,6 +408,7 @@ buffer<bf16> lfm3_npu::Impl::decode_token(int id) {
     static const bool seq_overlap = std::getenv("LFM3_SEQ_OVERLAP") != nullptr;
     lm_run.start();
     ctx += 1;
+    if (capture_taps) spec->tap_length = ctx;
     note_context();
     decode_stats_tokens++;
     if (!seq_overlap) flm::npu::wait_for_completion(lm_run, "lfm3 lm_head");

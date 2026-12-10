@@ -75,8 +75,11 @@ product's (--suites, --product-families, --new-models) and the dev kit's
 (devkit_overlay.select_tests: the families of the staged engines, the
 staged kernels' models, required): suites, hrx-suites (less api and
 serving, as .github/actions/detect-changes gives them), families, required
-(the new models and the staged kernels' catalog models; with
---require-all, the dev-kit full refresh, every NPU catalog model). When
+(the new models and the staged kernels' catalog models; when every engine
+is staged, also the smallest model of each engine the pr tier loads no
+model of, unpicked_engine_models; with --require-all, the dev-kit full
+refresh, every NPU catalog model) and hrx-required (the same for the HRX
+jobs: the unpicked models go to the jobs of the runtimes staged). When
 something is staged, suites and hrx-suites are never empty: flm links
 every engine at start-up, so any chat run loads a staged engine.
 
@@ -97,8 +100,9 @@ count as tested (devkit_swap.py TEST_JOBS).
 
 Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
 staged (true when any file is staged), suites, hrx-suites, families,
-required, count. A Markdown summary goes to $GITHUB_STEP_SUMMARY. Exit 1 on
-an error (nothing written then), 2 on bad arguments. Standard library only.
+required, hrx-required, count. A Markdown summary goes to
+$GITHUB_STEP_SUMMARY. Exit 1 on an error (nothing written then), 2 on bad
+arguments. Standard library only.
 """
 
 from __future__ import annotations
@@ -120,6 +124,9 @@ import changes  # noqa: E402
 import devkit_check  # noqa: E402
 import devkit_overlay  # noqa: E402
 import devkit_swap  # noqa: E402
+
+sys.path.insert(0, str(HERE.parent))
+from npu_test.plan import NON_CHAT_FAMILIES, PR_CHAT, SUITE_MODELS  # noqa: E402
 
 REPO_ROOT = HERE.parents[2]
 MANIFEST_SCHEMA = 2
@@ -312,6 +319,63 @@ def hrx_suites(suites: str) -> str:
     return ",".join(s for s in csv(suites) if s not in HRX_SKIP)
 
 
+def pr_tier_models(catalog: dict, pr_chat: Optional[dict] = None, suite_models: Optional[dict] = None,
+                   non_chat: Optional[set] = None) -> set:
+    """The models npu_test's pr tier loads when no family is touched and no
+    model required (the product test jobs when every engine is staged):
+    PR_CHAT's picks, the smallest model of a chat family PR_CHAT does not
+    list, and every suite's fixed pr list (SUITE_MODELS)."""
+    pr_chat = PR_CHAT if pr_chat is None else pr_chat
+    suite_models = SUITE_MODELS if suite_models is None else suite_models
+    non_chat = NON_CHAT_FAMILIES if non_chat is None else non_chat
+    out = {m for m in pr_chat.values() if m}
+    unlisted: dict[str, list] = {}
+    for model_id, entry in catalog.items():
+        family = changes.family_of(entry)
+        if family and family not in pr_chat and family not in non_chat:
+            unlisted.setdefault(family, []).append((_size(catalog, model_id), model_id))
+    out |= {min(models)[1] for models in unlisted.values()}
+    for lists in suite_models.values():
+        out |= set((lists or {}).get("pr") or [])
+    return out & set(catalog)
+
+
+def _size(catalog: dict, model_id: str) -> float:
+    entry = catalog.get(model_id)
+    value = entry.get("size") if isinstance(entry, dict) else None
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else float("inf")
+
+
+def unpicked_engine_models(catalog: dict, engines: changes.DevkitEngines, units: list[str],
+                           loaded: Optional[set] = None) -> list[str]:
+    """When every engine is staged (a shared header, say), the product tests
+    get no families (devkit_overlay.select_tests) and load only the pr
+    tier's models (pr_tier_models, the default for loaded): none of a family
+    PR_CHAT gives None, nor r2t2, which no suite lists. An engine none of
+    whose models (engines.json "models", else its families' NPU catalog
+    models) is among them, such as minicpm-v-4.7-moe's, would then be staged
+    and swapped with no test loading it. The smallest of each such engine's
+    models (a draft package counting its base_model's size), so that each
+    staged engine is loaded once."""
+    loaded = pr_tier_models(catalog) if loaded is None else loaded
+
+    def total(model_id: str) -> float:
+        # A draft package (base_model) is pulled with its base: count both.
+        base = catalog[model_id].get("base_model")
+        return _size(catalog, model_id) + (_size(catalog, base) if isinstance(base, str) and base else 0)
+
+    out = []
+    for unit in units:
+        entry = engines.engines.get(unit) or {}
+        own = [m for m in entry.get("models") or [] if m in catalog]
+        if not own:
+            fams = engines.families(unit)
+            own = sorted(m for m, e in catalog.items() if changes.family_of(e) in fams)
+        if own and not loaded & set(own):
+            out.append(min((total(m), m) for m in own)[1])
+    return sorted(set(out))
+
+
 def select(plan: Plan, catalog: dict, engines: changes.DevkitEngines, families: set, every: bool,
            units: list[str], kernel_models: list[str], args) -> None:
     test_families = set(families) if every else families | {f for u in units for f in engines.families(u)}
@@ -321,6 +385,15 @@ def select(plan: Plan, catalog: dict, engines: changes.DevkitEngines, families: 
     sel, notes = devkit_overlay.select_tests(catalog, families, every, kernel_models, new_models,
                                              test_families)
     plan.notes += notes
+    required = csv(sel["required"])
+    unpicked = [m for m in unpicked_engine_models(catalog, engines, units) if m not in required] if every else []
+    runtimes = set(csv(args.runtimes))
+    if unpicked:
+        plan.notes.append("every engine is staged; the pr tier loads no model of these engines, so each is "
+                          f"required once ({', '.join(sorted(runtimes))} jobs): {', '.join(unpicked)}")
+    # The XRT jobs (required) and the HRX jobs (hrx-required): an engine
+    # staged for one runtime only (devkit_runtimes) is tested there only.
+    by_runtime = {rt: required + (unpicked if rt in runtimes else []) for rt in ("xrt", "hrx")}
     staged = any(plan.files.values())
     suites = union_suites(args.suites, sel["suites"], staged)
     hrx = hrx_suites(suites) or ("chat" if staged else "")
@@ -330,7 +403,8 @@ def select(plan: Plan, catalog: dict, engines: changes.DevkitEngines, families: 
         "suites": suites,
         "hrx-suites": hrx,
         "families": ",".join(fams),
-        "required": sel["required"],
+        "required": ",".join(by_runtime["xrt"]),
+        "hrx-required": ",".join(by_runtime["hrx"]),
         "count": str(sum(len(v) for v in plan.files.values())),
     }
 
@@ -434,7 +508,8 @@ def summary(plan: Plan) -> str:
     if plan.outputs:
         o = plan.outputs
         lines.append(f"- Product tests: suites `{o['suites']}` (HRX `{o['hrx-suites'] or 'none'}`); families "
-                     f"`{o['families'] or 'one model per family (pr tier)'}`; required `{o['required'] or 'none'}`")
+                     f"`{o['families'] or 'one model per family (pr tier)'}`; required `{o['required'] or 'none'}` "
+                     f"(HRX `{o['hrx-required'] or 'none'}`)")
     return "\n".join(lines) + "\n"
 
 

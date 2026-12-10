@@ -258,6 +258,39 @@
                 "footprint": 3.6
             }
         },
+        "cohere-transcribe2": {
+            "nano": {
+                "supported_platforms": ["aie2p"],
+                "name": "Cohere-Transcribe-2.0-Nano-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/Cohere-Transcribe-2.0-Nano-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Cohere-Transcribe-2.0-Nano-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/Cohere-Transcribe-2.0-Nano-NPU2",
+                "modified_at": "2026-12-09T00:00:00Z",
+                "size": 915605677,
+                "flm_min_version": "1.0.16",
+                "default_context_length": 4096,
+                "files": [
+                    "config.json",
+                    "model.safetensors",
+                    "tokenizer.json",
+                    "alignment_tokenizer/tokenizer.json"
+                ],
+                "vlm": false,
+                "asr": true,
+                "details": {
+                    "format": "safetensors",
+                    "family": "cohere-transcribe2",
+                    "think": false,
+                    "parameter_size": "0.5B",
+                    "quantization_level": "BF16"
+                },
+                "label": [
+                    "audio",
+                    "transcription"
+                ],
+                "footprint": 1.2
+            }
+        },
         "nanbeige4.1": {
             "3b": {
                 "supported_platforms": ["aie2p"],
@@ -360,11 +393,11 @@
                 "tools": true,
                 "supported_platforms": ["aie2p"],
                 "name": "Gemma4-E2B-IT-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Gemma4-E2B-IT-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma4-E2B-IT-NPU2/tree/main",
-                "ms_url": "https://modelscope.cn/models/amd/Gemma4-E2B-IT-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/Gemma4-E2B-IT-NPU2/resolve/flm_1.0.16",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma4-E2B-IT-NPU2/tree/flm_1.0.16",
+                "ms_url": "https://modelscope.cn/models/amd/Gemma4-E2B-IT-NPU2/resolve/flm_1.0.16",
                 "size": 2000000000,
-                "flm_min_version": "0.9.43",
+                "flm_min_version": "1.0.16",
                 "files": [
                     "config.json",
                     "model.q4nx",
@@ -399,11 +432,11 @@
                 "tools": true,
                 "supported_platforms": ["aie2p"],
                 "name": "Gemma4-E4B-IT-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Gemma4-E4B-IT-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma4-E4B-IT-NPU2/tree/main",
-                "ms_url": "https://modelscope.cn/models/amd/Gemma4-E4B-IT-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/Gemma4-E4B-IT-NPU2/resolve/flm_1.0.16",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma4-E4B-IT-NPU2/tree/flm_1.0.16",
+                "ms_url": "https://modelscope.cn/models/amd/Gemma4-E4B-IT-NPU2/resolve/flm_1.0.16",
                 "size": 4000000000,
-                "flm_min_version": "0.9.43",
+                "flm_min_version": "1.0.16",
                 "files": [
                     "config.json",
                     "model.q4nx",
@@ -438,11 +471,11 @@
                 "tools": true,
                 "supported_platforms": ["aie2p"],
                 "name": "Gemma4-12B-IT-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Gemma4-12B-IT-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma4-12B-IT-NPU2/tree/main",
-                "ms_url": "https://modelscope.cn/models/amd/Gemma4-12B-IT-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/Gemma4-12B-IT-NPU2/resolve/flm_1.0.16",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma4-12B-IT-NPU2/tree/flm_1.0.16",
+                "ms_url": "https://modelscope.cn/models/amd/Gemma4-12B-IT-NPU2/resolve/flm_1.0.16",
                 "size": 12000000000,
-                "flm_min_version": "1.0.4",
+                "flm_min_version": "1.0.16",
                 "files": [
                     "config.json",
                     "model.q4nx",
@@ -591,11 +624,11 @@
             "e2b": {
                 "supported_platforms": ["aie2p"],
                 "name": "Gemma4-E2B-IT-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Gemma4-E2B-IT-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma4-E2B-IT-NPU2/tree/main",
-                "ms_url": "https://modelscope.cn/models/amd/Gemma4-E2B-IT-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/Gemma4-E2B-IT-NPU2/resolve/flm_1.0.16",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma4-E2B-IT-NPU2/tree/flm_1.0.16",
+                "ms_url": "https://modelscope.cn/models/amd/Gemma4-E2B-IT-NPU2/resolve/flm_1.0.16",
                 "size": 2000000000,
-                "flm_min_version": "0.9.43",
+                "flm_min_version": "1.0.16",
                 "files": [
                     "config.json",
                     "model.q4nx",
@@ -629,11 +662,11 @@
             "e4b": {
                 "supported_platforms": ["aie2p"],
                 "name": "Gemma4-E4B-IT-NPU2",
-                "url": "https://huggingface.co/FastFlowLM/Gemma4-E4B-IT-NPU2",
-                "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma4-E4B-IT-NPU2/tree/main",
-                "ms_url": "https://modelscope.cn/models/amd/Gemma4-E4B-IT-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/Gemma4-E4B-IT-NPU2/resolve/flm_1.0.16",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma4-E4B-IT-NPU2/tree/flm_1.0.16",
+                "ms_url": "https://modelscope.cn/models/amd/Gemma4-E4B-IT-NPU2/resolve/flm_1.0.16",
                 "size": 4000000000,
-                "flm_min_version": "0.9.43",
+                "flm_min_version": "1.0.16",
                 "files": [
                     "config.json",
                     "model.q4nx",
@@ -1147,6 +1180,84 @@
                 "footprint": 25.0
             }
         },
+        "qwen4-lowmem": {
+            "35b-a3b": {
+                "supported_platforms": ["aie2p"],
+                "tools": true,
+                "name": "Qwen4-35B-A3B-lowmem-NPU2",
+                "xclbin_folder": "Qwen4-35B-A3B-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/Qwen4-35B-A3B-lowmem-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen4-35B-A3B-lowmem-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/Qwen4-35B-A3B-lowmem-NPU2",
+                "modified_at": "2026-12-08T00:00:00Z",
+                "size": 38440288618,
+                "flm_min_version": "1.0.16",
+                "default_context_length": 131072,
+                "max_prefill_len": 4096,
+                "files": [
+                    "config.json",
+                    "model.q4nx",
+                    "Qwen4-35B-A3B-engram-Q8_0.gguf_file",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "vision_weight.q4nx",
+                    "chat_template.jinja"
+                ],
+                "vlm": true,
+                "asr": false,
+                "details": {
+                    "format": "NPU2",
+                    "family": "qwen4",
+                    "think": true,
+                    "think_toggleable": true,
+                    "parameter_size": "35B-A3B",
+                    "quantization_level": "IQ3_XXS"
+                },
+                "label": [
+                    "vision",
+                    "reasoning",
+                    "tool-calling"
+                ],
+                "footprint": 16.0
+            }
+        },
+        "qwen4-dflash2": {
+            "35b-a3b": {
+                "supported_platforms": ["aie2p"],
+                "name": "Qwen4-35B-A3B-DFlash2-NPU2",
+                "base_model": "qwen4:35b-a3b",
+                "xclbin_folder": "Qwen4-35B-A3B-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/Qwen4-35B-A3B-DFlash2-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen4-35B-A3B-DFlash2-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/Qwen4-35B-A3B-DFlash2-NPU2",
+                "size": 425047571,
+                "flm_min_version": "1.0.16",
+                "files": [
+                    "config.json",
+                    "dflash_weight.q4nx"
+                ],
+                "vlm": true,
+                "asr": false,
+                "tools": true,
+                "default_context_length": 131072,
+                "max_prefill_len": 4096,
+                "details": {
+                    "format": "NPU2",
+                    "family": "qwen4-dflash2",
+                    "think": true,
+                    "think_toggleable": true,
+                    "parameter_size": "35B-A3B+0.5B",
+                    "quantization_level": "Q4_K"
+                },
+                "label": [
+                    "vision",
+                    "reasoning",
+                    "tool-calling",
+                    "speculative"
+                ],
+                "footprint": 25.6
+            }
+        },
         "lfm2": {
             "1.2b": {
                 "supported_platforms": ["aie2p"],
@@ -1294,6 +1405,41 @@
                     "tool-calling"
                 ],
                 "footprint": 1.5
+            }
+        },
+        "lfm3-dspark": {
+            "1.7b": {
+                "tools": true,
+                "supported_platforms": ["aie2p"],
+                "name": "LFM3-1.7B-DSpark-NPU2",
+                "base_model": "lfm3:1.7b",
+                "xclbin_folder": "LFM3-1.7B-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/LFM3-1.7B-DSpark-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/LFM3-1.7B-DSpark-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/LFM3-1.7B-DSpark-NPU2",
+                "size": 241232910,
+                "flm_min_version": "1.0.16",
+                "files": [
+                    "config.json",
+                    "dspark_weight.q4nx"
+                ],
+                "vlm": false,
+                "default_context_length": 32768,
+                "max_prefill_len": 4096,
+                "details": {
+                    "format": "NPU2",
+                    "family": "lfm3-dspark",
+                    "think": true,
+                    "think_toggleable": true,
+                    "parameter_size": "1.7B+0.3B",
+                    "quantization_level": "Q4_0"
+                },
+                "label": [
+                    "reasoning",
+                    "tool-calling",
+                    "speculative"
+                ],
+                "footprint": 2.0
             }
         },
         "lfm2.5-tk": {
@@ -1833,7 +1979,7 @@
                 "name": "Medgemma-4B-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/medgemma-4b-it-NPU2/resolve/main",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/medgemma-4b-it-NPU2/tree/main",
-                "ms_url": "https://modelscope.cn/models/amd/Medgemma-4B-NPU2",
+                "ms_url": "https://modelscope.cn/models/amd/medgemma-4b-it-NPU2",
                 "modified_at": "2025-05-30T00:00:00Z",
                 "size": 4000000000,
                 "default_context_length": 65536,
@@ -1866,7 +2012,7 @@
                 "name": "Medgemma-1.5-4B-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/medgemma-1.5-4b-it-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/medgemma-1.5-4b-it-NPU2/tree/main",
-                "ms_url": "https://modelscope.cn/models/amd/Medgemma-1.5-4B-NPU2",
+                "ms_url": "https://modelscope.cn/models/amd/medgemma-1.5-4b-it-NPU2",
                 "modified_at": "2025-05-30T00:00:00Z",
                 "size": 4000000000,
                 "default_context_length": 65536,
@@ -2355,7 +2501,7 @@
             "url": "https://huggingface.co/amd/gemma-4-E2B-it-Q4_G32-GGUF/resolve/cccdcfeae91175e7e5e64c41900b5e6a986148e6",
             "file_url": "https://huggingface.co/api/models/amd/gemma-4-E2B-it-Q4_G32-GGUF/tree/cccdcfeae91175e7e5e64c41900b5e6a986148e6",
             "use_hf_token": true,
-            "size": 6889739655,
+            "size": 6889725762,
             "default_context_length": 65536,
             "max_prefill_len": 4096,
             "details": {
@@ -2376,19 +2522,19 @@
             "file_sources": {
                 "tokenizer.json": {
                     "url": "https://huggingface.co/google/gemma-4-E2B-it",
-                    "revision": "3e22461f65e89153144f8adb70e3b8c2cc9845a7"
+                    "revision": "4adf15748de9e1a0097b6274cee9c15836c41c37"
                 },
                 "tokenizer_config.json": {
                     "url": "https://huggingface.co/google/gemma-4-E2B-it",
-                    "revision": "3e22461f65e89153144f8adb70e3b8c2cc9845a7"
+                    "revision": "4adf15748de9e1a0097b6274cee9c15836c41c37"
                 },
                 "config.json": {
                     "url": "https://huggingface.co/google/gemma-4-E2B-it",
-                    "revision": "3e22461f65e89153144f8adb70e3b8c2cc9845a7"
+                    "revision": "4adf15748de9e1a0097b6274cee9c15836c41c37"
                 },
                 "chat_template.jinja": {
                     "url": "https://huggingface.co/google/gemma-4-E2B-it",
-                    "revision": "3e22461f65e89153144f8adb70e3b8c2cc9845a7"
+                    "revision": "4adf15748de9e1a0097b6274cee9c15836c41c37"
                 }
             },
             "footprint": 6.92,
@@ -2408,7 +2554,7 @@
             "url": "https://huggingface.co/amd/gemma-4-E4B-it-Q4_G32-GGUF/resolve/1aeafabf9fb3f92c6858e506d56881bf78e55243",
             "file_url": "https://huggingface.co/api/models/amd/gemma-4-E4B-it-Q4_G32-GGUF/tree/1aeafabf9fb3f92c6858e506d56881bf78e55243",
             "use_hf_token": true,
-            "size": 9771106246,
+            "size": 9771093048,
             "default_context_length": 65536,
             "max_prefill_len": 4096,
             "details": {
@@ -2429,19 +2575,19 @@
             "file_sources": {
                 "tokenizer.json": {
                     "url": "https://huggingface.co/google/gemma-4-E4B-it",
-                    "revision": "ee0ef6023621cff504d758262d4e04895a5af4a2"
+                    "revision": "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c"
                 },
                 "tokenizer_config.json": {
                     "url": "https://huggingface.co/google/gemma-4-E4B-it",
-                    "revision": "ee0ef6023621cff504d758262d4e04895a5af4a2"
+                    "revision": "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c"
                 },
                 "config.json": {
                     "url": "https://huggingface.co/google/gemma-4-E4B-it",
-                    "revision": "ee0ef6023621cff504d758262d4e04895a5af4a2"
+                    "revision": "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c"
                 },
                 "chat_template.jinja": {
                     "url": "https://huggingface.co/google/gemma-4-E4B-it",
-                    "revision": "ee0ef6023621cff504d758262d4e04895a5af4a2"
+                    "revision": "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c"
                 }
             },
             "footprint": 9.74,
@@ -2734,6 +2880,54 @@
                     "vision.onnx.data"
                 ],
                 "file_sources": {},
+                "label": [
+                    "vision",
+                    "reasoning",
+                    "tool-calling"
+                ]
+            }
+        },
+        "qwen4-oga-hipep": {
+            "35b-a3b": {
+                "tools": true,
+                "name": "Qwen4-35B-A3B-fp16-ve-fp16-int4-rtn-gs32",
+                "oga_disable_graph_capture": true,
+                "url": "https://huggingface.co/amd/Qwen4-35B-A3B-fp16-ve-fp16-int4-rtn-gs32/resolve/ddd740721c058a6cb261f39b37251c7f224fc874",
+                "file_url": "https://huggingface.co/api/models/amd/Qwen4-35B-A3B-fp16-ve-fp16-int4-rtn-gs32/tree/ddd740721c058a6cb261f39b37251c7f224fc874",
+                "size": 42049039787,
+                "default_context_length": 32768,
+                "max_prefill_len": 4096,
+                "details": {
+                    "family": "qwen3.5",
+                    "think": true,
+                    "parameter_size": "35B-A3B",
+                    "quantization_level": "INT4 RTN group-32, QMoE experts, FP8 engram, fp16 activations"
+                },
+                "flm_min_version": "1.0.15",
+                "vlm": true,
+                "files": [
+                    "chat_template.jinja",
+                    "config.json",
+                    "embedding.onnx",
+                    "embedding.onnx.data",
+                    "engram.onnx",
+                    "engram.onnx.data",
+                    "genai_config.json",
+                    "processor_config.json",
+                    "runtime_compatibility.json",
+                    "text.onnx",
+                    "text.onnx.data",
+                    "tokenizer_config.json",
+                    "tokenizer.json",
+                    "vision.onnx",
+                    "vision.onnx.data"
+                ],
+                "file_sources": {
+                    "config.json": {
+                        "url": "https://huggingface.co/Qwen/Qwen4-35B-A3B",
+                        "revision": "849378c8db0d4537b7c6731738147378729d8920"
+                    }
+                },
                 "label": [
                     "vision",
                     "reasoning",

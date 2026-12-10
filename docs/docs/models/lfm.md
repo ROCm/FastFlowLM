@@ -127,6 +127,21 @@ flm run lfm2.5-tk:1.2b
 flm run lfm3:1.7b
 ```
 
+With the DSpark draft package and kernels installed, select the speculative variant.
+
+```powershell
+flm run lfm3-dspark:1.7b
+```
+
+The DSpark tag shares the base model's weights and tokenizer (~2.0 GiB total
+footprint with the draft weights). It uses eight-row verification within the
+first 16,384 tokens and single-token decoding beyond that window. Host tap
+buffers add 16 KiB per token (up to 256 MiB at the 16,384-token window), and
+prefix-cache snapshots grow from ~22 KiB to ~38 KiB per row so fewer turns fit
+in the same cache budget. Short replies with a long uncached draft prefix and
+requests for token logprobs also use single-token decoding. Set
+`FLM_DISABLE_SPECULATION=1` to compare with single-token decoding on the same tag.
+
 ℹ️ Released under the [LFM Open License v1.0](https://huggingface.co/LiquidAI/LFM3-1.7B/blob/main/LICENSE) (commercial use is limited by company revenue: check it before deploying).
 
 ---

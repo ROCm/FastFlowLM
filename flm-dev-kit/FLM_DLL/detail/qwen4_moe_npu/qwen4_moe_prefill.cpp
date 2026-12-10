@@ -148,6 +148,8 @@ struct npu_prefill::Impl {
 
     struct prof { long runs = 0; double run_ms = 0, prep_ms = 0, total_ms = 0, ops = 0; } pf[P_N];
     double seq_ms = 0, gen_ms = 0, moe_ms = 0, conv_ms = 0, sync_ms = 0;
+    // persistent worker overlapping NPU shared expert with host VNNI routed experts (declared last so it joins before any other member is destroyed)
+    side_thread sh_worker;
 
     /// \brief b[rows][ld] = src[T][n] as bf16 (zero padded), synced to the device
     void put(buffer<u16>& b, size_t ld, const float* src, int n, int T, int rows) {
@@ -411,6 +413,44 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
     buffer<u16>& sh = P.ensure(P.ya, (size_t)R * SFF);
     buffer<u16>& sd = P.ensure(P.yb, (size_t)R * D);
     P.put(x, D, xin, D, T, R);
+
+    const layer_weights& L = P.dec->host_weights().layer[il];
+    if (L.host_moe.valid()) {
+        // Overlap NPU Q8_0 shared expert (SH_GU + SH_D + sync_from) on persistent `sh_worker`
+        // with host AVX-512BW VNNI routed experts (disjoint buffers/state; guard joins on unwind).
+        buffer<u8>& w = P.dec->dense_buffer(il);
+        P.sh_worker.post([&] {
+            P.dense(P_SH, npu_decode::SH_GU, w, T, D, true, 1, x, sh, SFF, 2.0 * T * D * 2 * SFF);
+            P.dense(P_SH, npu_decode::SH_D, w, T, SFF, false, 1, sh, sd, D, 2.0 * T * SFF * D);
+            P.sync_from(sd, (size_t)R * D);
+        });
+        struct sh_guard {
+            side_thread& w;
+            bool waited = false;
+            ~sh_guard() {
+                if (!waited) {
+                    try { w.wait(); } catch (...) {}
+                }
+            }
+        } guard{P.sh_worker};
+
+        std::vector<float> routed((size_t)T * D);
+        vnni::eval_host_moe_batch(routed.data(), xin, top, topw, L.host_moe, T, D, FF, NE, TOPK);
+        guard.waited = true;
+        P.sh_worker.wait();
+
+        const auto tg = clk::now();
+        par_for(T, [&](int t) {
+            float* o = out + (size_t)t * D;
+            const u16* s = sd.data() + (size_t)t * D;
+            const float* r = routed.data() + (size_t)t * D;
+            const float sg = sgate[t];
+            for (int d = 0; d < D; d++) o[d] = sg * bf2f(s[d]) + r[d];
+        });
+        P.conv_ms += ms_since(tg);
+        P.moe_ms += ms_since(t0);
+        return;
+    }
 
     // the routed experts: tokens grouped by expert, each expert's rows padded to the rows its job computes
     std::vector<int> cnt(NE, 0), row0(NE + 1, 0), slot((size_t)T * TOPK);

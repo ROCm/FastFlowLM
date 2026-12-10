@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "nlohmann/json.hpp"
+#include "qwen4_moe_vnni.hpp"
 #include "tensor_utils/mapped_file.hpp"
 
 namespace q4m {
@@ -101,6 +102,9 @@ struct qmat {
     qmat rows(int rb0, int n) const { return {fmt, n, K, block(rb0, 0)}; }
 };
 
+/// \brief y[T][ldy] (w.N columns) = x[T][w.K] W^T on the host pool (the drafter's matrices share the format)
+void qmm_host(const qmat& w, const float* x, int T, float* y, int ldy);
+
 // ---- weights (pointers into the mapped file)
 /// \brief one hyper-connection mixer (hc_attn, hc_ffn, hc_head)
 struct hc_mixer {
@@ -138,6 +142,7 @@ struct layer_weights {
     const u16* shexp_gate = nullptr; // bf16 [D]
     qmat gate_exps, up_exps;         // Q4_K [NE FF] x D
     qmat down_exps;                  // Q4_K [NE D] x FF
+    vnni::LayerHostMoe host_moe;     // Optional pre-quantized Q3_A32_256 / Q2_A32_256 host-VNNI experts (zero-copy mmap)
     qmat sh_gate, sh_up;             // Q8_0 [SFF] x D
     qmat sh_down;                    // Q8_0 [D] x SFF
     // n-gram block (layer PLE_LAYER)
@@ -228,6 +233,8 @@ public:
     virtual ~mm_backend() = default;
     /// \brief a pass starts: the device may have run something else since the last one
     virtual void begin() {}
+    /// \brief a pass on another backend follows: end anything resident on the device
+    virtual void idle() {}
     /// \brief gate[T][HCD] = up . silu(down . xn[T][HCD] / HC) (mixer as in mv_backend::hc)
     virtual void hc(int il, int mixer, const float* xn, int T, float* gate) = 0;
     /// \brief hc without the fp32 copies: the caller writes xn as bf16 to hc_x(T)[T][HCD] (nullptr: no such path; the
@@ -308,6 +315,14 @@ public:
     int load(const snapshot& in);
     /// \brief put back only the rows a snapshot holds (under another snapshot that keeps the rest); returns its length or -1
     int load_rows(const snapshot& in);
+    /// \brief a speculative block: the next forward() keeps the recurrent state it starts from (the delta states, the
+    ///        conv ring, the PLE history) and records what its tokens add; spec_commit(keep) then keeps the block's first
+    ///        keep tokens (1 .. T), as if only they had run. Instead of save() + load() + forward() of the kept tokens.
+    void spec_begin();
+    void spec_commit(int keep);
+    /// \brief drop the speculative block (or an armed one) whole: the sequence is the one before it (a pass that
+    ///        failed, or a chooser that threw)
+    void spec_cancel();
 
     using inputs = pass_inputs;
 
@@ -320,9 +335,20 @@ public:
     void set_chunk(int n);
 
     /// \brief one pass of T tokens appended to the sequence: head[T][D] = the head mixer's output (lm_head's input)
-    void forward(const int* ids, int T, float* head, const inputs& in = {});
+    /// \param collect_im when true and `FLM_QWEN4_DUMP_IMATRIX` is active on a Q4_K model, record MoE activation importance
+    void forward(const int* ids, int T, float* head, const inputs& in = {}, bool collect_im = false);
     /// \brief logits[T][VOCAB] = lm_head(head[T][D])
     void lm_head(const float* head, int T, float* logits) const;
+    /// \brief optional activation-importance (`imatrix`) calibration collector (`FLM_QWEN4_DUMP_IMATRIX`)
+    struct imatrix_collector {
+        bool active = false;
+        std::string out_path;
+        uint64_t tokens_seen = 0;
+        std::vector<double> up_gate_sq[NL];  // [D]
+        std::vector<double> down_sq[NL];     // [NE * FF] per-expert SwiGLU importance
+        std::vector<uint64_t> down_cnt[NL];  // [NE] token hits per expert
+    };
+    imatrix_collector* imatrix() const { return imatrix_.get(); }
 
     /// \brief the input row of a token: embed[id] (every stream starts as it)
     void embed_token(int id, float* out) const;
@@ -335,15 +361,27 @@ public:
     void set_backend(mv_backend* be) { be_ = be; }
     /// \brief passes of T > 1 tokens take their matrix products from be (null: the host); Q4M_NPU_CHECK as above
     void set_prefill_backend(mm_backend* be) { mm_ = be; }
+    /// \brief the backend of the passes of 2 .. 8 tokens (a speculative block's verify); null: the prefill backend's
+    void set_verify_backend(mm_backend* be) { vb_ = be; }
+
+    /// \brief DFlash2 taps: while a sink is set, forward() writes, for every token t of the pass and k < N_TAP, the hidden
+    ///        state of layer TAP_LAYERS[k] (layer TAP_LAYERS[k] + 1's attention mix of the 4 residual streams, as the draft was
+    ///        trained) to sink[(t * N_TAP + k) * D .. +D); the caller sizes it for the pass (nullptr: off)
+    void set_tap_sink(float* sink) { tap_ = sink; }
+    static constexpr int N_TAP = 5;
+    static constexpr int TAP_LAYERS[N_TAP] = {19, 23, 27, 31, 35};
 
     struct state;   // caches + the sequence position
 private:
+    float* tap_ = nullptr;
     std::unique_ptr<q4nx_file> file_;
     std::unique_ptr<weights> w_;
     std::unique_ptr<ple_table> ple_;
     std::unique_ptr<state> s_;
+    std::unique_ptr<imatrix_collector> imatrix_;
     mv_backend* be_ = nullptr;
     mm_backend* mm_ = nullptr;
+    mm_backend* vb_ = nullptr;
     int located_ = 0;
 };
 

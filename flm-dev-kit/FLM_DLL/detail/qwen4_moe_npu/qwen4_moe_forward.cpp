@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <immintrin.h>
 #include <stdexcept>
 #include <type_traits>
@@ -377,6 +378,18 @@ struct model::state {
     // layer PLE_LAYER: its conv's input of position p at p % PLE_HIST
     std::vector<float> ple_hist;               // [PLE_HIST][HCD]
 
+    // a speculative pass (model::spec_begin): the recurrent state above stays as the pass found it; the pass records
+    // its rows here, and the delta states it ends with (spec_commit keeps all T tokens: swapped in)
+    struct spec_pass {
+        bool armed = false, on = false;
+        int P0 = 0, T = 0, next0 = 0;          // next0: next_pos before the pass
+        std::vector<float> qkv[NL];           // [T][GCONV_CH]: the raw q, k, v (the conv ring's rows)
+        std::vector<float> c[NL];              // [T][GCONV_CH]: the conv'd q, k, v (the delta rule's input)
+        std::vector<float> al[NL], be[NL];     // [T][GV_H]
+        std::vector<float> ssm[NL];            // the delta states after all T tokens
+        std::vector<float> ple_nrm;            // [T][HCD]: the PLE history's rows
+    } spec;
+
     // a pass's work buffers, not sequence state: grown to the largest pass and kept (a fresh 64 MB vector per block
     // costs its page faults every time), never cleared; every user writes what it reads
     enum { SC_RES, SC_X, SC_OUT, SC_XN, SC_GATE, SC_Y, SC_A, SC_B, SC_C, SC_D, SC_O, SC_N };
@@ -392,6 +405,7 @@ struct model::state {
     void clear() {
         tokens.clear();
         next_pos = 0;
+        spec.armed = spec.on = false;
         for (int il = 0; il < NL; il++) {
             std::fill(conv[il].begin(), conv[il].end(), 0.0f);
             std::fill(ssm[il].begin(), ssm[il].end(), 0.0f);
@@ -401,7 +415,52 @@ struct model::state {
 };
 
 model::model() : w_(std::make_unique<weights>()), ple_(std::make_unique<ple_table>()), s_(std::make_unique<state>()) {}
-model::~model() = default;
+model::~model() {
+    try {
+        if (imatrix_ && imatrix_->active && imatrix_->tokens_seen > 0 && !imatrix_->out_path.empty()) {
+            std::ofstream ofs(imatrix_->out_path, std::ios::binary | std::ios::trunc);
+            if (!ofs) {
+                std::fprintf(stderr, "[QWEN4_IMATRIX] ERROR: cannot open %s for writing\n", imatrix_->out_path.c_str());
+                return;
+            }
+            // Magic IMT2 (0x32544D49): per-layer up_gate [D] + per-expert down [NE * FF]
+            const uint32_t hdr[6] = {
+                0x32544D49u, (uint32_t)NL, (uint32_t)D, (uint32_t)FF, (uint32_t)NE,
+                (uint32_t)std::min<uint64_t>(imatrix_->tokens_seen, 0xFFFFFFFFull)
+            };
+            ofs.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+            std::vector<float> norm_ug(D), norm_dn((size_t)NE * FF);
+            for (int il = 0; il < NL; ++il) {
+                double m_ug = 0.0;
+                for (int d = 0; d < D; ++d) m_ug += imatrix_->up_gate_sq[il][d];
+                m_ug = (m_ug > 1e-12) ? (m_ug / D) : 1.0;
+                for (int d = 0; d < D; ++d) norm_ug[d] = (float)std::min(100.0, imatrix_->up_gate_sq[il][d] / m_ug);
+                for (int e = 0; e < NE; ++e) {
+                    const double* src = imatrix_->down_sq[il].data() + (size_t)e * FF;
+                    float* dst = norm_dn.data() + (size_t)e * FF;
+                    double m_dn = 0.0;
+                    for (int i = 0; i < FF; ++i) m_dn += src[i];
+                    if (imatrix_->down_cnt[il][e] > 0 && m_dn > 1e-12) {
+                        const double mean = m_dn / FF;
+                        for (int i = 0; i < FF; ++i) dst[i] = (float)std::min(100.0, src[i] / mean);
+                    } else {
+                        for (int i = 0; i < FF; ++i) dst[i] = 1.0f;
+                    }
+                }
+                ofs.write(reinterpret_cast<const char*>(norm_ug.data()), norm_ug.size() * sizeof(float));
+                ofs.write(reinterpret_cast<const char*>(norm_dn.data()), norm_dn.size() * sizeof(float));
+            }
+            ofs.flush();
+            if (ofs) {
+                std::fprintf(stderr, "[QWEN4_IMATRIX] Saved IMT2 %s (%d layers, %d experts/layer, %llu tokens)\n",
+                             imatrix_->out_path.c_str(), NL, NE, (unsigned long long)imatrix_->tokens_seen);
+            } else {
+                std::fprintf(stderr, "[QWEN4_IMATRIX] ERROR: failed writing %s (disk full or I/O error)\n",
+                             imatrix_->out_path.c_str());
+            }
+        }
+    } catch (...) {}
+}
 
 int model::max_length() const { return s_->max_len; }
 int model::position() const { return (int)s_->tokens.size(); }
@@ -504,6 +563,7 @@ int model::load(const snapshot& in) {
     for (int il = 0; il < NL && fits; il++)
         fits = s.conv[il].size() == in.conv[il].size() && s.ssm[il].size() == in.ssm[il].size();
     if (!fits || this->load_rows(in) < 0) return -1;
+    s.spec.armed = s.spec.on = false;
     s.tokens = in.tokens;
     s.next_pos = in.next_pos;
     for (int il = 0; il < NL; il++) {
@@ -840,8 +900,10 @@ void ple_block(const layer_weights& L, const ple_table& tab, state& s, const int
             rt[c] += gated[c] + silu(acc);
         }
     }, T > 1);
-    // the history: the normed rows of the last PLE_HIST positions (read above, so written after)
-    for (int t = std::max(0, T - PLE_HIST); t < T; t++)
+    // the history: the normed rows of the last PLE_HIST positions (read above, so written after; a speculative pass's
+    // by spec_commit)
+    if (s.spec.on) s.spec.ple_nrm.assign(nrm.begin(), nrm.end());
+    else for (int t = std::max(0, T - PLE_HIST); t < T; t++)
         std::memcpy(s.ple_hist.data() + (size_t)((P0 + t) % PLE_HIST) * HCD, nrm.data() + (size_t)t * HCD, HCD * sizeof(float));
     sp.lap("ple_mix");
 }
@@ -1351,6 +1413,74 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
 }
 
 /// \brief gated delta net
+/// \brief the delta rule of v head j over T tokens on its state S (in place): S *= exp(g); d = (v - S^T k) beta;
+///        S += k d^T; o = S^T q / sqrt(128). One sweep of S per token: token t's update and read-out, then token t + 1's
+///        decay and S^T k (the same operations on every element, in the same order, as a sweep for each; spec_commit
+///        replays a block's first tokens with it). c: [T][GCONV_CH] conv'd q, k, v; al, be: [T][GV_H]; o (if not null):
+///        [T][GVD]
+void delta_head(const layer_weights& L, int j, float* S, const float* c, const float* al, const float* be, int T, float* o) {
+    const float qscale = 1.0f / std::sqrt((float)GDH);
+    constexpr int NV = GDH / 16;
+    auto key = [&](int t) { return c + (size_t)t * GCONV_CH + GQKD + (j / 2) * GDH; };
+    auto decay = [&](int t) { return std::exp(softplus(al[(size_t)t * GV_H + j] + L.dt_bias[j]) * L.ssm_a[j]); };
+    __m512 mem[NV];
+    for (int e = 0; e < NV; e++) mem[e] = _mm512_setzero_ps();
+    {
+        const float* k = key(0);
+        const __m512 dv = _mm512_set1_ps(decay(0));
+        for (int i = 0; i < GDH; i++) {
+            float* Si = S + (size_t)i * GDH;
+            const __m512 ki = _mm512_set1_ps(k[i]);
+            for (int e = 0; e < NV; e++) {
+                const __m512 sv = _mm512_mul_ps(_mm512_loadu_ps(Si + e * 16), dv);
+                _mm512_storeu_ps(Si + e * 16, sv);
+                mem[e] = _mm512_fmadd_ps(ki, sv, mem[e]);
+            }
+        }
+    }
+    for (int t = 0; t < T; t++) {
+        const float* ct = c + (size_t)t * GCONV_CH;
+        const float* q = ct + (j / 2) * GDH;
+        const float* k = ct + GQKD + (j / 2) * GDH;
+        const float* v = ct + 2 * GQKD + j * GDH;
+        const __m512 bv = _mm512_set1_ps(sigmoid(be[(size_t)t * GV_H + j]));
+        __m512 d[NV], acc[NV];
+        for (int e = 0; e < NV; e++) {
+            d[e] = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(v + e * 16), mem[e]), bv);
+            acc[e] = _mm512_setzero_ps();
+        }
+        if (t + 1 < T) {
+            const float* kn = key(t + 1);
+            const __m512 dn = _mm512_set1_ps(decay(t + 1));
+            for (int e = 0; e < NV; e++) mem[e] = _mm512_setzero_ps();
+            for (int i = 0; i < GDH; i++) {
+                float* Si = S + (size_t)i * GDH;
+                const __m512 ki = _mm512_set1_ps(k[i]), qi = _mm512_set1_ps(q[i] * qscale), kni = _mm512_set1_ps(kn[i]);
+                for (int e = 0; e < NV; e++) {
+                    const __m512 sv = _mm512_fmadd_ps(ki, d[e], _mm512_loadu_ps(Si + e * 16));
+                    acc[e] = _mm512_fmadd_ps(qi, sv, acc[e]);
+                    const __m512 sn = _mm512_mul_ps(sv, dn);
+                    _mm512_storeu_ps(Si + e * 16, sn);
+                    mem[e] = _mm512_fmadd_ps(kni, sn, mem[e]);
+                }
+            }
+        } else {
+            for (int i = 0; i < GDH; i++) {
+                float* Si = S + (size_t)i * GDH;
+                const __m512 ki = _mm512_set1_ps(k[i]), qi = _mm512_set1_ps(q[i] * qscale);
+                for (int e = 0; e < NV; e++) {
+                    const __m512 sv = _mm512_fmadd_ps(ki, d[e], _mm512_loadu_ps(Si + e * 16));
+                    _mm512_storeu_ps(Si + e * 16, sv);
+                    acc[e] = _mm512_fmadd_ps(qi, sv, acc[e]);
+                }
+            }
+        }
+        if (!o) continue;
+        float* ot = o + (size_t)t * GVD + j * GDH;
+        for (int e = 0; e < NV; e++) _mm512_storeu_ps(ot + e * 16, acc[e]);
+    }
+}
+
 void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, float* out, mv_backend* bk, mm_backend* mm) {
     const int P0 = (int)s.tokens.size();
     sub_prof& sp = sub(T);
@@ -1409,8 +1539,10 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
             for (int ch = 0; ch < CH; ch++) ct[ch] += bf2f(wj[ch]) * xj[ch];
         }
     }, T > 1);
-    // the ring: the raw q, k, v of the last GCONV - 1 positions (read above, so written after)
-    for (int t = std::max(0, T - (GCONV - 1)); t < T; t++)
+    // the ring: the raw q, k, v of the last GCONV - 1 positions (read above, so written after; a speculative pass's
+    // by spec_commit)
+    if (s.spec.on) s.spec.qkv[il].assign(qkv, qkv + (size_t)T * CH);
+    else for (int t = std::max(0, T - (GCONV - 1)); t < T; t++)
         std::memcpy(ring + (size_t)((P0 + t) % (GCONV - 1)) * CH, qkv + (size_t)t * CH, CH * sizeof(float));
     trace("qkv", il, qkv, CH, T);
     trace("conv_raw", il, c, CH, T);
@@ -1426,73 +1558,25 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
         }
     }, T > 1);
     trace("conv", il, c, CH, T);
+    if (s.spec.on) {
+        s.spec.c[il].assign(c, c + (size_t)T * CH);
+        s.spec.al[il] = al;
+        s.spec.be[il] = be;
+        s.spec.ssm[il].resize(s.ssm[il].size());
+    }
     sp.lap("gd_silu_l2");
 
-    // the delta rule, one v head per work item: S *= exp(g); d = (v - S^T k) beta; S += k d^T; o = S^T q / sqrt(128).
-    // One sweep of S per token: token t's update and read-out, then token t + 1's decay and S^T k (the same operations
-    // on every element, in the same order, as a sweep for each)
+    // the delta rule, one v head per work item
     float* const o = s.buf(state::SC_O, (size_t)T * GVD);
-    const float qscale = 1.0f / std::sqrt((float)GDH);
     auto vhead = [&](int j) {
-        float* S = s.ssm[il].data() + (size_t)j * GDH * GDH;
-        constexpr int NV = GDH / 16;
-        auto key = [&](int t) { return c + (size_t)t * GCONV_CH + GQKD + (j / 2) * GDH; };
-        auto decay = [&](int t) { return std::exp(softplus(al[(size_t)t * GV_H + j] + L.dt_bias[j]) * L.ssm_a[j]); };
-        __m512 mem[NV];
-        for (int e = 0; e < NV; e++) mem[e] = _mm512_setzero_ps();
-        {
-            const float* k = key(0);
-            const __m512 dv = _mm512_set1_ps(decay(0));
-            for (int i = 0; i < GDH; i++) {
-                float* Si = S + (size_t)i * GDH;
-                const __m512 ki = _mm512_set1_ps(k[i]);
-                for (int e = 0; e < NV; e++) {
-                    const __m512 sv = _mm512_mul_ps(_mm512_loadu_ps(Si + e * 16), dv);
-                    _mm512_storeu_ps(Si + e * 16, sv);
-                    mem[e] = _mm512_fmadd_ps(ki, sv, mem[e]);
-                }
-            }
+        const size_t h = (size_t)j * GDH * GDH;
+        float* S = s.ssm[il].data() + h;
+        if (s.spec.on) {   // the state stays: the head works on the pass's copy
+            float* Sp = s.spec.ssm[il].data() + h;
+            std::memcpy(Sp, S, (size_t)GDH * GDH * sizeof(float));
+            S = Sp;
         }
-        for (int t = 0; t < T; t++) {
-            const float* ct = c + (size_t)t * GCONV_CH;
-            const float* q = ct + (j / 2) * GDH;
-            const float* k = ct + GQKD + (j / 2) * GDH;
-            const float* v = ct + 2 * GQKD + j * GDH;
-            const __m512 bv = _mm512_set1_ps(sigmoid(be[(size_t)t * GV_H + j]));
-            __m512 d[NV], acc[NV];
-            for (int e = 0; e < NV; e++) {
-                d[e] = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(v + e * 16), mem[e]), bv);
-                acc[e] = _mm512_setzero_ps();
-            }
-            if (t + 1 < T) {
-                const float* kn = key(t + 1);
-                const __m512 dn = _mm512_set1_ps(decay(t + 1));
-                for (int e = 0; e < NV; e++) mem[e] = _mm512_setzero_ps();
-                for (int i = 0; i < GDH; i++) {
-                    float* Si = S + (size_t)i * GDH;
-                    const __m512 ki = _mm512_set1_ps(k[i]), qi = _mm512_set1_ps(q[i] * qscale), kni = _mm512_set1_ps(kn[i]);
-                    for (int e = 0; e < NV; e++) {
-                        const __m512 sv = _mm512_fmadd_ps(ki, d[e], _mm512_loadu_ps(Si + e * 16));
-                        acc[e] = _mm512_fmadd_ps(qi, sv, acc[e]);
-                        const __m512 sn = _mm512_mul_ps(sv, dn);
-                        _mm512_storeu_ps(Si + e * 16, sn);
-                        mem[e] = _mm512_fmadd_ps(kni, sn, mem[e]);
-                    }
-                }
-            } else {
-                for (int i = 0; i < GDH; i++) {
-                    float* Si = S + (size_t)i * GDH;
-                    const __m512 ki = _mm512_set1_ps(k[i]), qi = _mm512_set1_ps(q[i] * qscale);
-                    for (int e = 0; e < NV; e++) {
-                        const __m512 sv = _mm512_fmadd_ps(ki, d[e], _mm512_loadu_ps(Si + e * 16));
-                        _mm512_storeu_ps(Si + e * 16, sv);
-                        acc[e] = _mm512_fmadd_ps(qi, sv, acc[e]);
-                    }
-                }
-            }
-            float* ot = o + (size_t)t * GVD + j * GDH;
-            for (int e = 0; e < NV; e++) _mm512_storeu_ps(ot + e * 16, acc[e]);
-        }
+        delta_head(L, j, S, c, al.data(), be.data(), T, o);
     };
     if (T > 1) par_for(GV_H, vhead);
     else {
@@ -1548,7 +1632,22 @@ void route(const layer_weights& L, const float* x, int T, int* top, float* topw)
 
 /// \brief routed experts (top 8 of 256, renormalized softmax weights) + the gated shared expert; be (single token) or
 ///        mm (a pass of T, the router and the shared expert's gate on the host): the backend
-void moe_block(const layer_weights& L, int il, const float* x, int T, float* out, mv_backend* be, mm_backend* mm) {
+void moe_block(const layer_weights& L, int il, const float* x, int T, float* out, mv_backend* be, mm_backend* mm,
+               model::imatrix_collector* im = nullptr, bool collect_im = false) {
+    // Collect imatrix strictly when requested by a prompt-prefill caller and on Q4_K (non-Host-MoE) layers,
+    // avoiding generated decode tokens (including 1-token final chunks of multi-token prefills being dropped).
+    const bool do_im = (collect_im && im && im->active && !L.host_moe.valid());
+    if (do_im) {
+        double* ug = im->up_gate_sq[il].data();
+        for (int t = 0; t < T; ++t) {
+            const float* xt = x + (size_t)t * D;
+            for (int d = 0; d < D; ++d) { const double v = xt[d]; ug[d] += v * v; }
+        }
+        if (il == 0) im->tokens_seen += (uint64_t)T;
+        // Collect exact down_proj SwiGLU input variances on host path when imatrix is active
+        be = nullptr;
+        mm = nullptr;
+    }
     if (be) {
         be->moe(il, x, out);
         if (npu_checking()) {
@@ -1564,6 +1663,12 @@ void moe_block(const layer_weights& L, int il, const float* x, int T, float* out
     std::vector<float> topw((size_t)T * TOPK);
     route(L, x, T, top.data(), topw.data());
     sp.lap("moe_route");
+    if (T == 8 && std::getenv("Q4M_ROUTE_STATS")) {  // distinct experts of an 8-token pass, per layer
+        bool seen[NE] = {};
+        int u = 0;
+        for (int i = 0; i < T * TOPK; i++) u += !seen[top[i]] && (seen[top[i]] = true);
+        std::fprintf(stderr, "route8 layer %d unique %d\n", il, u);
+    }
     if (mm) {
         std::vector<float> sgate(T);
         par_for(T, [&](int t) { sgate[t] = sigmoid(dot_bf16(L.shexp_gate, x + (size_t)t * D, D)); });
@@ -1574,6 +1679,24 @@ void moe_block(const layer_weights& L, int il, const float* x, int T, float* out
             moe_block(L, il, x, T, ref.data(), nullptr, nullptr);
             npu_check("moe", il, out, ref.data(), T * D);
         }
+        return;
+    }
+    if (L.host_moe.valid()) {
+        std::vector<float> routed((size_t)T * D);
+        vnni::eval_host_moe_batch(routed.data(), x, top.data(), topw.data(), L.host_moe, T, D, FF, NE, TOPK);
+        std::vector<float> sg((size_t)T * SFF), su((size_t)T * SFF), sd((size_t)T * D);
+        std::vector<mm_job> jobs = {{L.sh_gate, x, D, T, sg.data(), SFF}, {L.sh_up, x, D, T, su.data(), SFF}};
+        qmm(jobs);
+        for (size_t i = 0; i < sg.size(); i++) sg[i] = silu(sg[i]) * su[i];
+        jobs = {{L.sh_down, sg.data(), SFF, T, sd.data(), D}};
+        qmm(jobs);
+        par_for(T, [&](int t) {
+            float* o = out + (size_t)t * D;
+            const float* st = sd.data() + (size_t)t * D;
+            const float* rt = routed.data() + (size_t)t * D;
+            const float sgate = sigmoid(dot_bf16(L.shexp_gate, x + (size_t)t * D, D));
+            for (int d = 0; d < D; d++) o[d] = sgate * st[d] + rt[d];
+        });
         return;
     }
 
@@ -1602,6 +1725,20 @@ void moe_block(const layer_weights& L, int il, const float* x, int T, float* out
     jobs.push_back({L.sh_up, x, D, T, su.data(), SFF});
     qmm(jobs);
     for (size_t i = 0; i < g.size(); i++) g[i] = silu(g[i]) * u[i];
+    if (do_im) {
+        double* dn_sq = im->down_sq[il].data();
+        uint64_t* dn_cnt = im->down_cnt[il].data();
+        for (int e = 0; e < NE; ++e) {
+            const int r0 = first[e], r1 = first[e + 1];
+            if (r0 == r1) continue;
+            double* dst = dn_sq + (size_t)e * FF;
+            dn_cnt[e] += (uint64_t)(r1 - r0);
+            for (int r = r0; r < r1; ++r) {
+                const float* gr = g.data() + (size_t)r * FF;
+                for (int i = 0; i < FF; ++i) { const double v = gr[i]; dst[i] += v * v; }
+            }
+        }
+    }
     for (size_t i = 0; i < sg.size(); i++) sg[i] = silu(sg[i]) * su[i];
 
     jobs.clear();
@@ -1660,7 +1797,55 @@ struct host_prof {
 
 }  // namespace
 
-void model::forward(const int* ids, int T, float* head, const inputs& in) {
+void qmm_host(const qmat& w, const float* x, int T, float* y, int ldy) { qmm({{w, x, w.K, T, y, ldy}}); }
+
+void model::spec_begin() { s_->spec.armed = true; }
+
+void model::spec_commit(int keep) {
+    state& s = *s_;
+    state::spec_pass& sp = s.spec;
+    if (!sp.on) throw std::runtime_error("qwen4_moe: spec_commit without a speculative pass");
+    if (keep < 1 || keep > sp.T) throw std::runtime_error("qwen4_moe: spec_commit keeps " + std::to_string(keep) + " of " + std::to_string(sp.T));
+    sp.on = false;
+    const int P0 = sp.P0;
+    // the delta states: the pass's when it keeps every token, else its first keep tokens replayed on the state it found
+    // (the pass's operations, in its order: the same values)
+    if (keep == sp.T) {
+        for (int il = 0; il < NL; il++)
+            if (!is_attn(il)) std::swap(s.ssm[il], sp.ssm[il]);
+    } else {
+        par_for((int64_t)NL * GV_H, [&](int64_t i) {
+            const int il = (int)(i / GV_H), j = (int)(i % GV_H);
+            if (is_attn(il)) return;
+            delta_head(w_->layer[il], j, s.ssm[il].data() + (size_t)j * GDH * GDH, sp.c[il].data(), sp.al[il].data(), sp.be[il].data(),
+                       keep, nullptr);
+        });
+    }
+    // the conv rings and the PLE history: the rows of the last kept positions
+    for (int il = 0; il < NL; il++)
+        if (!is_attn(il))
+            for (int t = std::max(0, keep - (GCONV - 1)); t < keep; t++)
+                std::memcpy(s.conv[il].data() + (size_t)((P0 + t) % (GCONV - 1)) * GCONV_CH, sp.qkv[il].data() + (size_t)t * GCONV_CH,
+                            GCONV_CH * sizeof(float));
+    for (int t = std::max(0, keep - PLE_HIST); t < keep; t++)
+        std::memcpy(s.ple_hist.data() + (size_t)((P0 + t) % PLE_HIST) * HCD, sp.ple_nrm.data() + (size_t)t * HCD, HCD * sizeof(float));
+    // the rest is rows past the kept length (keys, values, indexer keys, positions), which every reader ignores, and the
+    // pools they completed, which the pass that completes them again rewrites
+    s.tokens.resize((size_t)P0 + keep);
+    s.next_pos = s.pos[(size_t)(P0 + keep - 1) * 3] + 1;
+}
+
+void model::spec_cancel() {
+    state& s = *s_;
+    s.spec.armed = false;
+    if (!s.spec.on) return;
+    // the recurrent state is the one the pass found; its rows are past the length again
+    s.spec.on = false;
+    s.tokens.resize((size_t)s.spec.P0);
+    s.next_pos = s.spec.next0;
+}
+
+void model::forward(const int* ids, int T, float* head, const inputs& in, bool collect_im) {
     static host_prof hp1, hpn;
     host_prof& hp = T == 1 ? hp1 : hpn;
     const bool prof = host_prof::on();
@@ -1668,12 +1853,18 @@ void model::forward(const int* ids, int T, float* head, const inputs& in) {
     auto lap = [&](int k) { if (prof) hp.lap(k); };
     state& s = *s_;
     const weights& w = *w_;
+    if (s.spec.on) spec_commit(s.spec.T);   // a speculative pass not committed: keep it whole
     const int P0 = (int)s.tokens.size();
     if (P0 + T > s.max_len)
         throw std::runtime_error("qwen4_moe: " + std::to_string(P0 + T) + " tokens exceed the max length " + std::to_string(s.max_len));
     for (int t = 0; t < T; t++)
         if (ids[t] < 0 || ids[t] >= VOCAB) throw std::runtime_error("qwen4_moe: token id out of range");
 
+    s.spec.on = s.spec.armed;
+    s.spec.armed = false;
+    s.spec.P0 = P0;
+    s.spec.T = T;
+    s.spec.next0 = s.next_pos;
     // the pass's positions (rope reads them from the state)
     int* const pos = s.pos.data() + (size_t)P0 * 3;
     for (int t = 0; t < T; t++)
@@ -1699,8 +1890,9 @@ void model::forward(const int* ids, int T, float* head, const inputs& in) {
     }, T > 1);
     auto tr = [&](const char* what, int il, const float* v, int n) { trace(what, il, v, n, T); };
     mv_backend* const be = T == 1 ? be_ : nullptr;
-    mm_backend* const mm = T > 1 ? mm_ : nullptr;
+    mm_backend* const mm = T > 1 ? (T <= 8 && vb_ ? vb_ : mm_) : nullptr;
     if (be_ && T > 1) be_->idle();
+    if (vb_ && mm != vb_) vb_->idle();
     if (mm) mm->begin();
     // a decode pass: the PLE products on the side thread during layer 0 (1K decode: 0.73 ms per token off the host
     // path); a pass that throws waits for its side job (these or gdn_block's) before the ids go away
@@ -1712,6 +1904,20 @@ void model::forward(const int* ids, int T, float* head, const inputs& in) {
             try { s->side.wait(); } catch (...) {}
         }
     } guard{&s};
+    // Release reusable Host-MoE prefill scratch (up to 128 MiB at T=2048) when a prefill pass ends
+    // so low-RAM hosts do not keep it resident across decode/idle.
+    bool any_host_moe = false;
+    if (T > 1) {
+        for (int il = 0; il < NL; ++il) {
+            if (w.layer[il].host_moe.valid()) { any_host_moe = true; break; }
+        }
+    }
+    struct moe_scratch_guard {
+        bool active;
+        ~moe_scratch_guard() {
+            if (active) vnni::release_host_moe_batch_scratch();
+        }
+    } scratch_guard{any_host_moe};
     if (posted) s.side.post([&] { ple_products(w.layer[PLE_LAYER], *ple_, s, ids, T); });
     for (int il = 0; il < NL; il++) {
         const layer_weights& L = w.layer[il];
@@ -1721,6 +1927,13 @@ void model::forward(const int* ids, int T, float* head, const inputs& in) {
             lap(host_prof::PLE);
         }
         hc_mix(s, L.hc_attn, res, T, x, inj.data(), il, false, be, mm);
+        // DFlash2 taps: the hidden state of layer TAP_LAYERS[k] is the next layer's learned attention mix of the 4 streams
+        // (the mean of the streams loses about 30% of the acceptance length)
+        if (tap_)
+            for (int k = 0; k < N_TAP; k++)
+                if (TAP_LAYERS[k] + 1 == il)
+                    for (int t = 0; t < T; t++)
+                        std::memcpy(tap_ + ((size_t)t * N_TAP + k) * D, x + (size_t)t * D, D * sizeof(float));
         tr("mix_a", il, x, D);
         tr("inj_a", il, inj.data(), HC);
         lap(host_prof::MIX_A);
@@ -1734,7 +1947,7 @@ void model::forward(const int* ids, int T, float* head, const inputs& in) {
         hc_mix(s, L.hc_ffn, res, T, x, inj.data(), il, true, be, mm);
         tr("mix_f", il, x, D);
         lap(host_prof::MIX_F);
-        moe_block(L, il, x, T, out, be, mm);
+        moe_block(L, il, x, T, out, be, mm, imatrix_.get(), collect_im);
         tr("moe", il, out, D);
         lap(host_prof::MOE);
         hc_combine(res, out, inj.data(), T);
@@ -1742,6 +1955,9 @@ void model::forward(const int* ids, int T, float* head, const inputs& in) {
         lap(host_prof::COMB_F);
     }
     hc_mix(s, w.hc_head, res, T, head, nullptr, -1, false, be, mm);
+    // the verify's last product: end its resident run, as a decode token does (a run left polling through the host's
+    // draft and the server's work between cycles outlived the driver's wait on Windows)
+    if (vb_ && mm == vb_) vb_->idle();
     lap(host_prof::HEAD);
     if (prof) hp.pass(T);
     sub(T).print();
@@ -1760,11 +1976,12 @@ void model::lm_head(const float* head, int T, float* logits) const {
 void model::run(const int* ids, int n, float* logits, const inputs& in) {
     std::vector<float> head;
     inputs pass = in;
+    const bool collect_im = (n > 1);
     for (int i = 0; i < n; i += s_->chunk) {
         const int T = std::min(s_->chunk, n - i);
         head.resize((size_t)T * D);
         pass.next = i + T == n ? in.next : -1;
-        forward(ids + i, T, head.data(), pass);
+        forward(ids + i, T, head.data(), pass, collect_im);
         if (pass.pos) pass.pos += (size_t)T * 3;
         if (pass.rows) pass.rows += (size_t)std::count(ids + i, ids + i + T, IMAGE_ID) * D;
         if (logits && i + T == n) lm_head(head.data() + (size_t)(T - 1) * D, 1, logits);
@@ -1774,10 +1991,11 @@ void model::run(const int* ids, int n, float* logits, const inputs& in) {
 void model::run_all(const int* ids, int n, const std::function<void(int, const float*)>& each) {
     constexpr int LM_ROWS = 64;   // logits rows per lm_head pass (64 x VOCAB fp32 = 64 MB)
     std::vector<float> head, logits;
+    const bool collect_im = (n > 1 && s_->chunk > 1);
     for (int i = 0; i < n; i += s_->chunk) {
         const int T = std::min(s_->chunk, n - i);
         head.resize((size_t)T * D);
-        forward(ids + i, T, head.data());
+        forward(ids + i, T, head.data(), {}, collect_im);
         for (int r = 0; r < T; r += LM_ROWS) {
             const int m = std::min(LM_ROWS, T - r);
             logits.resize((size_t)m * VOCAB);

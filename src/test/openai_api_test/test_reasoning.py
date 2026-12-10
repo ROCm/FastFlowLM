@@ -143,13 +143,14 @@ def expect_stream_effort_400(s: flm_api.StreamResult, label: str) -> None:
 
 @case
 def reasoning_effort_none(api: Api) -> None:
-    """reasoning_effort "none" turns thinking off like think=false (or 400 on gpt-oss)."""
-    body = api.body(user(PROMPT), max_tokens=128, reasoning_effort="none")
+    """reasoning_effort "none" turns thinking off like think=false. gpt-oss cannot turn it off, so it
+    answers at its lowest level, "low", instead of refusing the request."""
+    body = api.body(user(PROMPT), max_tokens=THINK_BUDGET if is_gpt_oss(api) else 128, reasoning_effort="none")
     del body["think"]
-    if is_gpt_oss(api):
-        expect_effort_400(api.post(body), "gpt-oss reasoning_effort='none'")
-        return
     msg = flm_api.check_message_contract(api.ok(body))
+    if is_gpt_oss(api):
+        expect(bool(msg.get("reasoning_content")), "gpt-oss reasoning_effort=none returned no reasoning_content")
+        return
     if not api.always_thinks:
         expect("reasoning_content" not in msg, "reasoning_effort=none still returned reasoning_content")
 
@@ -191,12 +192,12 @@ def reasoning_effort_error_leaves_no_state(api: Api) -> None:
     expect_effort_400(api.post(effort_body(api, "bogus", max_tokens=64)),
                       "reasoning_effort='bogus' state check")
     if not is_gpt_oss(api):
-        # Cross-model refusal: gpt-oss + "none" must fail 400 before unloading api.model.
-        cross = effort_body(api, "none", max_tokens=64)
+        # Cross-model refusal: a level only Hy-Memory takes must fail 400 for gpt-oss before unloading api.model.
+        cross = effort_body(api, "no_think", max_tokens=64)
         cross["model"] = "gpt-oss:20b"
         resp = api.post(cross)
         if resp.status != 404:
-            expect_effort_400(resp, "cross-model gpt-oss reasoning_effort='none'")
+            expect_effort_400(resp, "cross-model gpt-oss reasoning_effort='no_think'")
             expect(loaded_models(api) == loaded_before,
                    f"refused cross-model request changed loaded model: {loaded_before!r} -> {loaded_models(api)!r}")
     after = flm_api.check_message_contract(api.ok(default))
@@ -219,16 +220,18 @@ def think_switch_is_per_request(api: Api) -> None:
 def reads_nested_switch(api: Api) -> bool:
     """Whether this model is declared to read chat_template_kwargs.enable_thinking.
 
-    FLM_TEST_NESTED_THINKING=on or off declares it; unset, the Qwen3.5 and MiniCPM5 packages are taken
-    to read it.
+    FLM_TEST_NESTED_THINKING=on or off declares it; unset, the Qwen3, Qwen3.5, MiniCPM5 and Qwen4 packages are
+    taken to read it.
     """
     declared = os.environ.get("FLM_TEST_NESTED_THINKING", "").lower()
     if declared in ("on", "off"):
         return declared == "on"
     family = loaded_family(api)
     if family is not None:
-        return family in ("qwen3.5", "minicpm5")
-    return "qwen3.5" in api.model.lower() or "minicpm5" in api.model.lower()
+        return family in ("qwen3", "qwen3.5", "minicpm5", "qwen4", "qwen4-dflash2")
+    model = api.model.lower()
+    return (model.startswith(("qwen3:", "qwen3-core:", "qwen4:", "qwen4-dflash2:")) or "qwen3.5" in model
+            or "minicpm5" in model)
 
 
 _families: dict[str, str | None] = {}
@@ -288,7 +291,7 @@ def nested_body(api: Api, enable_thinking, **fields) -> dict:
 def nested_thinking_switch(api: Api) -> None:
     """chat_template_kwargs.enable_thinking is think: on gives reasoning_content, off gives none.
 
-    Only the Qwen3.5 and MiniCPM5 packages read it; on any other model the field is ignored and this skips.
+    Only the Qwen3, Qwen3.5 and MiniCPM5 packages read it; on any other model the field is ignored and this skips.
     """
     skip_always_thinking(api)
     on = api.ok(nested_body(api, True))["message"]
@@ -507,13 +510,8 @@ def openrouter_errors(api: Api) -> None:
             expect(err["type"] == "invalid_request_error" and err["param"] == param, repr(err))
             if stream:
                 expect(not result.chunks, "unexpected SSE before validation")
-    # A native `none` as well makes this safe to run even on an older server:
-    # gpt-oss refuses it before loading. The alias must keep its original error path.
-    cross = {**default, "model": "gpt-oss:20b", "reasoning": {"enabled": False}, "reasoning_effort": "none"}
-    resp = api.post(cross)
-    if resp.status != 404:  # the catalog can omit the model on unsupported hardware
-        expect(resp.status == 400 and resp.body["error"]["param"] == "reasoning.enabled", repr(resp.body))
-        expect("reasoning.enabled" in resp.error_message(), resp.error_message())
+    # A malformed alias for another model is refused before that model loads, under the alias's own name.
+    cross = {**default, "model": "gpt-oss:20b"}
     malformed = api.stream({**cross, "reasoning": {"enabled": "false"}})
     expect(malformed.status == 400 and not malformed.chunks and
            malformed.error["error"]["param"] == "reasoning.enabled", repr(malformed.error))

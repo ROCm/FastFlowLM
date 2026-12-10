@@ -2285,6 +2285,42 @@ void TestAutoInstallStopsWhenDownloadReturnsFalse() {
     TEST_REQUIRE(!std::filesystem::exists(fixture.final_dir()));
 }
 
+void TestDownloadFailureFallsBackOnlyForModelsWithoutAHigherMinimum() {
+    RuntimeInstallFixture fixture;
+    const auto installed = fixture.local.path / "hip-ep" / "older";
+    MakePackage(installed);
+    std::filesystem::copy_file("C:\\Windows\\System32\\version.dll", installed / "bin" / "hipgpu.dll",
+                               std::filesystem::copy_options::overwrite_existing);
+
+    const flm::oga::FileVersion preferred{99, 0, 0, 0};
+    fixture.release.minimum_ep_version = preferred;
+    auto hooks = fixture.Hooks();
+    hooks.download = [&](const download_utils::DownloadRequest&, std::function<void(double)>) {
+        ++fixture.downloads;
+        return false;
+    };
+
+    const auto fallback = flm::oga::EnsureHipEpPackageForTest(fixture.environment(), hooks);
+    TEST_REQUIRE(fallback.bin == installed / "bin");
+    TEST_REQUIRE(fixture.downloads == 1);
+
+    const auto compatible = flm::oga::EnsureHipEpPackageForTest(
+        fixture.environment(), hooks, flm::oga::kLegacyHipEpVersion);
+    TEST_REQUIRE(compatible.bin == installed / "bin");
+    TEST_REQUIRE(fixture.downloads == 2);
+
+    const auto error = RequireThrows<std::runtime_error>(
+        [&] { flm::oga::EnsureHipEpPackageForTest(fixture.environment(), hooks, preferred); });
+    RequireContains(error, "failed to download hip-ep");
+    RequireContains(error, "older than 99.0.0");
+    TEST_REQUIRE(fixture.downloads == 3);
+
+    const auto explicit_error = RequireThrows<std::runtime_error>(
+        [&] { flm::oga::EnsureHipEpPackageForTest(fixture.environment(installed), hooks, preferred); });
+    RequireContains(explicit_error, "older than 99.0.0");
+    TEST_REQUIRE(fixture.downloads == 3);
+}
+
 void TestAutoInstallRejectsAnArchiveWithTheWrongHash() {
     RuntimeInstallFixture fixture;
     auto hooks = fixture.Hooks();
@@ -3245,6 +3281,7 @@ int main(int argc, char** argv) {
     RUN(TestAutoInstallRepairsABrokenManagedRuntime);
     RUN(TestAutoInstallFailsWhenTheDownloaderNeedsAnAliasThatDoesNotExist);
     RUN(TestAutoInstallStopsWhenDownloadReturnsFalse);
+    RUN(TestDownloadFailureFallsBackOnlyForModelsWithoutAHigherMinimum);
     RUN(TestAutoInstallRejectsAnArchiveWithTheWrongHash);
     RUN(TestAutoInstallCleansFailedExtractionAndCanRetry);
     RUN(TestAutoInstallRejectsAnInvalidExtractedLayoutWithoutPromotingIt);

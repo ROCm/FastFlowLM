@@ -337,6 +337,8 @@ class Cli(unittest.TestCase):
     def test_engine_paths(self):
         cases = {
             "src/include/AutoModel/modeling_lfm2.hpp": {"lfm2", "lfm2.5-tk"},
+            "src/common/AutoModel/modeling_lfm3.cpp": {"lfm3", "lfm3-dspark"},
+            "src/lib/hrx/liblfm3_npu.so": {"lfm3", "lfm3-dspark"},
             "src/common/AutoModel/modeling_qwen3vl_image.cpp": {"qwen3vl", "qwen3vl-flash"},
             # One file, two frontends: Gemma4e_DFlash and Gemma4e_DFlash_Flash.
             "src/common/AutoModel/modeling_gemma4e_dflash.cpp": {"gemma4e-dflash", "gemma4e-dflash-flash"},
@@ -1192,7 +1194,7 @@ class DevKitFamilies(unittest.TestCase):
         del base["engines"]["lfm3_npu"]
         git = FakeGit(base={changes.DEVKIT_ENGINES: json.dumps(base)})
         d = changes.decide([changes.DEVKIT_ENGINES], git, None, changes.DevkitEngines.parse(json.dumps(head)))
-        self.assertEqual(d.devkit_families, {"qwen2", "lfm3"})
+        self.assertEqual(d.devkit_families, {"qwen2", "lfm3", "lfm3-dspark"})
         # Without the base to compare with: every family.
         d = changes.decide([changes.DEVKIT_ENGINES], None, None, changes.DevkitEngines.parse(json.dumps(head)))
         self.assertEqual(d.devkit_families, self.all)
@@ -1245,7 +1247,7 @@ class Prebuilts(unittest.TestCase):
             "src/lib/hrx/libhy_mem_npu.so": {"hy-memory"},
             "src/lib/xrt/inkling2_npu.dll": {"inkling-2", "inkling-2-dflash2"},
             "src/lib/hrx/libminicpm5_moe_npu.so": {"minicpm5"},
-            "src/lib/xrt/qwen4_moe_npu.dll": {"qwen4"},
+            "src/lib/xrt/qwen4_moe_npu.dll": {"qwen4", "qwen4-dflash2"},
         }
         for path, expected in cases.items():
             with self.subTest(path=path):

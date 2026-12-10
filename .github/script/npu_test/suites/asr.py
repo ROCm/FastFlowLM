@@ -1,4 +1,4 @@
-"""Whisper through /v1/audio/transcriptions, and chat models fed audio.
+"""Transcription models (Whisper, Cohere Transcribe) through /v1/audio/transcriptions, and chat models fed audio.
 
 Runs the FLEURS evaluation set in assets/asr_eval/ and scores it: WER per set
 (CER for ja and zh) against human transcripts, NFKC-normalised, each file's
@@ -7,7 +7,7 @@ set, plus a pooled rate over every set. Around that it checks feature groups:
 
     verbose_json     segments ordered, inside the clip, non-empty, joining into
                      the text; duration equal to the clip length
-    timestamp_rules  segments never overlap; the first starts within 1 s
+    timestamp_rules  segments never overlap; Whisper's first starts within 1 s
     window_tail      no phrase repeated across 30 s window boundaries
     language         forcing the language is honoured; unknown codes rejected
     prompt           a prompt naming proper nouns does not hurt and helps them
@@ -233,6 +233,9 @@ class WhisperRun:
         """Tallies the verbose_json and timestamp_rules problems of one response."""
         segments = body.get("segments") or []
         text = body.get("text") or ""
+        # Whisper's first timestamp opens its window (0 s); other models time
+        # the first word, which may follow seconds of silence
+        whisper = self.ctx.plan.model(self.model).family == "whisper-v3"
         problems = {
             ("verbose_json", "duration is the clip length"):
                 not isinstance(body.get("duration"), (int, float))
@@ -251,7 +254,7 @@ class WhisperRun:
             ("timestamp_rules", "segments never overlap"):
                 any(b["start"] < a["end"] - 0.005 for a, b in zip(segments, segments[1:])),
             ("timestamp_rules", "first segment starts within 1 s"):
-                bool(segments) and segments[0]["start"] > 1.0,
+                whisper and bool(segments) and segments[0]["start"] > 1.0,
         }
         for key, bad in problems.items():
             self.segment_failures[key] += bool(bad)
@@ -478,6 +481,8 @@ class WhisperRun:
         key = self.ctx.asr_expected_key
         if not key or not self.results["items"]:
             return
+        if self.ctx.plan.model(self.model).family != "whisper-v3":
+            return  # expected.json holds Whisper's rates; the others' are saved, not judged
         with self.case("wer-expected") as case:
             platforms = json.loads(self.ctx.asset("asr_eval/expected.json")
                                    .read_text(encoding="utf-8"))["platforms"]
@@ -606,15 +611,21 @@ def run(ctx) -> None:
     print(f"[asr] {len(items)} of {len(all_items)} clips, expected rates: "
           f"{getattr(ctx, 'asr_expected_key', '') or 'none'}", flush=True)
 
-    if whisper:
-        # -a 1 loads the ASR sidecar, which serves every Whisper tag.
-        with ctx.server("asr", ["-a", "1"]) as server:
-            for index, model in enumerate(whisper):
+    # -a 1 loads the Whisper sidecar, which serves every Whisper tag; any other
+    # transcription model is the server's ASR model by its own tag.
+    groups = [(["-a", "1"], [m for m in whisper if ctx.plan.model(m).family == "whisper-v3"])]
+    groups += [(["-a", m], [m]) for m in whisper if ctx.plan.model(m).family != "whisper-v3"]
+    for args, models in groups:
+        if not models:
+            continue
+        name = "asr" if args[1] == "1" else "asr-" + re.sub(r"[^\w.-]", "_", args[1])
+        with ctx.server(name, args) as server:
+            for index, model in enumerate(models):
                 try:
                     WhisperRun(ctx, server, model, items, all_items).run()
                 except ServerGone as exc:
                     # This model's remaining cases are lost too.
-                    ctx.not_attempted(NAME, whisper[index:], str(exc))
+                    ctx.not_attempted(NAME, models[index:], str(exc))
                     break
     if chat:
         clips = [i for i in all_items if i["set"] == "en-short"][:CHAT_CLIPS]
