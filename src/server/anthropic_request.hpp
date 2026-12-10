@@ -79,7 +79,8 @@ inline json tool_result_content(const json& content, const std::string& p, std::
     json parts = json::array();
     std::string joined_text;
     bool has_image = false;
-    bool last_text = false;
+    size_t run_length = 0;
+    bool run_has_text = false;
     for (size_t i = 0; i < content.size(); ++i) {
         const auto at = at_index(p,i);
         const auto& b = content[i];
@@ -89,11 +90,17 @@ inline json tool_result_content(const json& content, const std::string& p, std::
             if (i) joined_text += "\n";
             const auto value = text(b,"text",at);
             joined_text += value;
-            parts.push_back({{"type","text"},{"text",(last_text && (!has_image || !value.empty()) ? "\n" : "") + value},{"_source_path",at+".text"}});
-            last_text = true;
+            // After an image, defer leading blank lines until a real caption arrives. This keeps
+            // all its separators, without turning empty results into an unsupported Gemma layout.
+            const size_t breaks = !has_image || run_has_text ? (run_length ? 1 : 0) :
+                                  value.empty() ? 0 : run_length;
+            parts.push_back({{"type","text"},{"text",std::string(breaks, '\n') + value},{"_source_path",at+".text"}});
+            ++run_length;
+            run_has_text |= !value.empty();
         } else if (type == "image") {
             parts.push_back(image_block(b,at,first_image,true));
-            last_text = false;
+            run_length = 0;
+            run_has_text = false;
             has_image = true;
         } else throw request_error(at+".type","only text or image supported here");
     }

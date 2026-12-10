@@ -539,6 +539,8 @@ Use a typed `image_url` part instead of `tool.images`. Include the original assi
 
 This Chat shape is an FLM extension. `qwen3vl-it:4b` (regular NPU) preserves the order of text and images. `gemma4-it:e2b` (NPU) accepts images alone or text followed by images; nonempty text after an image returns HTTP 400. Both accept inline PNG, JPEG and WebP. Other packages/backends reject tool images rather than dropping the image or changing its role. For a parallel call, return one result per ID; the results may arrive in any order.
 
+All results in a batch containing an image must be text or inline images; tool audio is not supported in that batch. On Gemma, a text-only sibling such as `{"n":7}` is sent to the template as the text the tool returned. Earlier all-text batches keep their structured JSON rendering on replay.
+
 Chat `auto` and `/v1/route` filter on tool images anywhere in the submitted history and on their layout even without a new `tools` list. If no installed package fits, `auto` returns 404. To keep a tool workflow on the same model, name that model from its first turn.
 
 ## ⚡ Example: Flash Models (Single-Turn, Pinned System Prompt)

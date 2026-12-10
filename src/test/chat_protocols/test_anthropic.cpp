@@ -39,6 +39,21 @@ int test_anthropic() {
     blocks.insert(blocks.begin()+2,json{{"type","text"},{"text","caption"}});
     const auto separated_parts = convert(separated).chat["messages"][3]["content"];
     check(separated_parts[1]["text"]=="\n" && separated_parts[2]["text"]=="\ncaption", "image keeps adjacent text block newlines");
+    auto after_image = [&](std::initializer_list<std::string> lines) {
+        auto input = json::array({blocks.back()});
+        for (const auto& line : lines) input.push_back({{"type","text"},{"text",line}});
+        std::string first;
+        return tool_result_content(input, "content", first);
+    };
+    auto caption = after_image({"", "first", "", "second", ""});
+    std::string joined;
+    for (const auto& part : caption) if (part["type"] == "text") joined += part["text"].get<std::string>();
+    check(joined == "\nfirst\n\nsecond\n", "image does not consume blank caption lines");
+    auto layout = [&](const json& parts) {
+        return flm::chat::tool_image_request(json::array({{{"role","tool"},{"content",parts}}}), true);
+    };
+    check(layout(caption).trailing_text == "content[2].text", "report first real caption block, not an empty one");
+    check(layout(after_image({"", ""})).trailing_text.empty(), "empty caption blocks do not restrict image layout");
     image_result["messages"][0]["content"]="What color is the returned image?";
     check(convert(image_result).first_image=="messages[2].content[1].content[1]", "tool-only image capability path");
     check(r.chat["tool_choice"]=="required" && r.chat["parallel_tool_calls"]==false,"tool choice");

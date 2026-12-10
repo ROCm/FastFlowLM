@@ -570,12 +570,12 @@ bool Gemma4e::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std
                 }
             }
 
-            nlohmann::ordered_json newItem = {
-                {"role", message.value("role", "user")},
-                {"content", newContent}
-            };
-            if (tool_result && message.contains("tool_call_id")) newItem["tool_call_id"] = message["tool_call_id"];
-            gemma4_message.push_back(std::move(newItem));
+            // The template resolves tool images from the caller's tool_calls, even when the
+            // caller carries audio and therefore also had to be rebuilt from processed media.
+            nlohmann::ordered_json row = {{"role", message.value("role", "user")}, {"content", std::move(newContent)}};
+            if (row["role"] == "assistant" && message.contains("tool_calls")) row["tool_calls"] = message["tool_calls"];
+            if (tool_result && message.contains("tool_call_id")) row["tool_call_id"] = message["tool_call_id"];
+            gemma4_message.push_back(std::move(row));
         }
         header_print("FLM", "Total images: " << total_images);
     }

@@ -768,6 +768,15 @@ int main(int argc, char* argv[]) {
         expect_binding_error(json::array({batch[0],batch[1],batch[1]}), "messages[2].tool_call_id");
         expect_binding_error(json::array({batch[0],batch[1]}), "messages[0].tool_calls[1].id");
         expect_binding_error(json::array({batch[0],{{"role","user"},{"content","later"}},batch[1]}), "messages[2].tool_call_id");
+        auto mixed = batch;
+        mixed[2]["content"] = json::array({{{"type","input_audio"},{"input_audio",{{"data","AA=="}}}}});
+        expect_binding_error(mixed, "messages[2].content[0].type");
+        mixed = batch;
+        mixed[2]["audios"] = {"AA=="};
+        expect_binding_error(mixed, "messages[2].audios");
+        mixed = batch;
+        mixed[0]["tool_responses"] = json::array({{{"name","f"},{"response","inline"}}});
+        expect_binding_error(mixed, "messages[0].tool_responses");
         auto pure_text = json::array({batch[0],batch[2]});
         failures += check("text-only incomplete batch unchanged", flm::chat::order_parallel_tool_results(pure_text, {}, true) ? "rejected" : "kept", "kept");
         json normalized = {{"role","tool"},{"tool_call_id","A"},{"images",{"abcd","efgh"}},

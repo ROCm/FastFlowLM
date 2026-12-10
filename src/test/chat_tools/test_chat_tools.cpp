@@ -2281,6 +2281,17 @@ void test_gemma4_image_turn_boundaries() {
         old_turn.push_back(call);
         old_turn.push_back(image);
         CHECK(render(old_turn).starts_with(old_prompt));
+        auto parallel = call;
+        parallel["tool_calls"].push_back({{"id","B"},{"function",{{"name","status"},{"arguments",json::object()}}}});
+        const json text = {{"role","tool"},{"tool_call_id","B"},{"content",R"({"n":7})"}};
+        json mixed = json::array({user, parallel, text, image});  // reverse arrival order
+        CHECK(!flm::chat::order_parallel_tool_results(mixed));
+        const auto mixed_prompt = render(mixed);
+        const auto slot = mixed_prompt.find("<|image|>");
+        const auto sibling = mixed_prompt.find(R"(response:status{value:<|"|>{"n":7}<|"|>})");
+        CHECK(slot != std::string::npos && sibling != std::string::npos && slot < sibling);
+        mixed.push_back(reply);
+        CHECK(render(mixed).starts_with(mixed_prompt + "BLUE"));
         const auto prefix = render(history);
         CHECK(prefix.ends_with("<|image|>checking<turn|>\n<|turn>model\n"));
         CHECK(render(replay).starts_with(prefix + "BLUE"));

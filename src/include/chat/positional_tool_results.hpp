@@ -17,6 +17,26 @@ struct tool_history_error {
     std::string message;
 };
 
+// In a native image batch even the siblings must be representable. In particular, Gemma
+// renders tool audio before the caller's own audio, whereas the payload is in message order.
+inline std::optional<tool_history_error> image_batch_result_error(const nlohmann::ordered_json& row,
+                                                                  const std::string& path) {
+    const auto audio = row.find("audios");
+    if (audio != row.end() && !audio->empty())
+        return tool_history_error{path + ".audios", "Image-bearing tool batches accept only text and inline images"};
+    const auto parts = row.find("content");
+    if (parts == row.end() || parts->is_null() || parts->is_string()) return std::nullopt;
+    if (!parts->is_array()) return tool_history_error{path + ".content", "Expected text or a list of tool result parts"};
+    for (std::size_t i = 0; i < parts->size(); ++i) {
+        const auto& part = (*parts)[i];
+        const auto type = part.find("type");
+        if (type == part.end() || (*type != "text" && *type != "image_url"))
+            return tool_history_error{path + ".content[" + std::to_string(i) + "].type",
+                                      "Image-bearing tool batches accept only text and inline images"};
+    }
+    return std::nullopt;
+}
+
 /// \brief Order each multi-call assistant turn's contiguous results. Discard the request copy on error.
 inline std::optional<tool_history_error> order_parallel_tool_results(
     nlohmann::ordered_json& messages, const std::vector<std::size_t>& original_indices = {},
@@ -50,6 +70,9 @@ inline std::optional<tool_history_error> order_parallel_tool_results(
         auto path = [&](std::size_t m) {
             return "messages[" + std::to_string(original_indices.empty() ? m : original_indices[m]) + "]";
         };
+        if (image_batches_only && assistant.contains("tool_responses") && !assistant["tool_responses"].empty())
+            return tool_history_error{path(i) + ".tool_responses",
+                                      "Send separate tool results; embedded tool_responses would hide the image results"};
         auto call_path = [&](std::size_t j) {
             return path(i) + ".tool_calls[" + std::to_string(j) + "].id";
         };
@@ -69,6 +92,9 @@ inline std::optional<tool_history_error> order_parallel_tool_results(
                 return tool_history_error{path(r) + ".tool_call_id",
                     pos == positions.end() ? "Result must identify a tool call in the preceding assistant turn"
                                            : "Duplicate result for this tool call"};
+            }
+            if (image_batches_only) {
+                if (auto err = image_batch_result_error(messages[r], path(r))) return err;
             }
             results[pos->second] = std::move(messages[r]);
         }

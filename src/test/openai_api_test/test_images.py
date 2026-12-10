@@ -321,6 +321,35 @@ def tool_image_binding_and_replay(api: Api) -> None:
 
 
 @case
+def gemma_tool_image_from_audio_caller(api: Api) -> None:
+    """Rebuilding an audio-bearing caller must not detach the following tool result."""
+    if api.model != "gemma4-it:e2b":
+        raise flm_api.Skip("requires Gemma E2B audio and tool-image support")
+    samples = bytes(16000 * 2)  # one second of mono PCM16 silence
+    wav = (b"RIFF" + struct.pack("<I", len(samples) + 36) + b"WAVEfmt " +
+           struct.pack("<IHHIIHH", 16, 1, 1, 16000, 32000, 2, 16) + b"data" +
+           struct.pack("<I", len(samples)) + samples)
+    messages = [{"role": "user", "content": "Name only the dominant color in the camera result."},
+                {"role": "assistant", "content": [{"type": "input_audio", "input_audio": {"data": b64(wav), "format": "wav"}}],
+                 "tool_calls": [{"type": "function", "id": "cam", "function": {"name": "camera", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "cam", "content": [image_part(data_url(RED_PNG))]}]
+    # This caller's audio is valid. Tool audio in the same image batch is not: the
+    # package would place that audio before the caller's audio in the token stream.
+    mixed_call = dict(messages[1], tool_calls=messages[1]["tool_calls"] + [dict(messages[1]["tool_calls"][0], id="other")])
+    audio_result = {"role":"tool", "tool_call_id":"other", "content":messages[1]["content"]}
+    expect_400(api, [messages[0], mixed_call, messages[2], audio_result], "only text and inline images",
+               param="messages[3].content[0].type")
+    expect_400(api, [messages[0], mixed_call, messages[2], dict(audio_result, content="", audios=[b64(wav)])],
+               "only text and inline images", param="messages[3].audios")
+    shadow = dict(messages[1], tool_responses=[{"name":"other", "response":"shadow"}])
+    expect_400(api, [messages[0], shadow, messages[2]], "embedded tool_responses", param="messages[1].tool_responses")
+    red = answer(api, messages)
+    messages[-1]["content"] = [image_part(data_url(BLUE_PNG))]
+    blue = answer(api, messages)
+    expect(red_blue(red, blue), f"audio-bearing caller lost its tool images: {red!r}, {blue!r}")
+
+
+@case
 def tool_image_generated_call(api: Api) -> None:
     if api.model not in TOOL_IMAGE_MODELS:
         raise flm_api.Skip("requires a tool-image model package")
