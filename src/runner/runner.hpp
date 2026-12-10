@@ -72,6 +72,7 @@ class Runner {
         bool preemption;
         /// \brief the --backend value, empty when the flag was not given
         std::string backend;
+        std::string lora_adapter_path;
         int img_pre_resize;
         // CLI instance for interactive input
         CLIWide cli;
