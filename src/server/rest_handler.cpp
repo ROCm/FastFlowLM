@@ -31,6 +31,7 @@
 #include "chat/chat_gemma4_tools.hpp"
 #include "chat/positional_tool_results.hpp"
 #include "utils/log_privacy.hpp"
+#include "utils/flm_profile.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -45,6 +46,8 @@
 #include "AutoModel/modeling_qwen3.hpp"
 #include "AutoModel/modeling_minicpm_v.hpp"
 #include "AutoModel/modeling_minicpm_v_bf16.hpp"
+#include "AutoModel/modeling_minicpm_v_q80.hpp"
+#include "AutoModel/minicpm_v_q80_batch.hpp"
 #include "AutoModel/modeling_qwen3_asr.hpp"
 #include "AutoModel/modeling_qwen3_5vl.hpp"
 #include "whisper/transcript_format.hpp"
@@ -1852,6 +1855,38 @@ RestHandler::Target RestHandler::warm_chat_target(const json& request) {
     return Target::exclusive;
 }
 
+int RestHandler::minicpm_v_batch_slots() {
+    return minicpm_v_q80_batch::requested_slots();
+}
+
+std::optional<RestHandler::Target> RestHandler::batch_lease_target(const json& request) {
+    if (minicpm_v_batch_slots() < 2 || !request.is_object()) return std::nullopt;
+    const auto model = request.find("model");
+    if (model == request.end() || !model->is_string() || *model == "model-faker") return std::nullopt;
+    // what the batch path does not do: such a request takes an exclusive turn, as today
+    static const char* const serial_only[] = {
+        "tools", "tool_choice", "parallel_tool_calls", "response_format", "logprobs", "top_logprobs", "ignore_eos",
+        "min_tokens", "continue_final_message", "n", "backend", "prefix", "add_generation_prompt",
+    };
+    for (const char* key : serial_only) {
+        const auto it = request.find(key);
+        if (it != request.end() && !it->is_null()) return std::nullopt;
+    }
+    const auto messages = request.find("messages");
+    if (messages == request.end() || !messages->is_array() || messages->empty() || !messages->back().is_object() ||
+        messages->back().value("role", std::string()) != "user") {
+        return std::nullopt;
+    }
+    const auto tag = supported_models.rectify_model_tag(model->get_ref<const std::string&>());
+    // as warm_chat_target: the coordinator excludes publication/eviction while classifying
+    for (const auto& record : chat_models) {
+        if (!record || record->tag != tag || record->parallel_target != Target::npu) continue;
+        if (dynamic_cast<MiniCPM_V_Q80*>(record->engine.get()) == nullptr) continue;
+        return Target::npu;
+    }
+    return std::nullopt;
+}
+
 static bool resolve_chat_reasoning_effort(const json& request, bool is_inkling, bool is_gpt_oss,
                                           bool is_hy_memory, std::optional<std::string>& resolved_effort,
                                           std::string& error);
@@ -2393,7 +2428,8 @@ void RestHandler::handle_openai_chat_completion(json request,
                                                bool auto_routed, bool preflighted,
                                                const std::string& preflight_effort_param,
                                                const std::string& routed_rule,
-                                               std::function<void(const std::string&)> set_route_header) {
+                                               std::function<void(const std::string&)> set_route_header,
+                                               bool batched) {
     openai_chat_sink sink(send_response, send_streaming_response, stream_include_usage(request));
     std::string effort_param = preflight_effort_param.empty() ? std::string("reasoning_effort") : preflight_effort_param;
     const bool batch = has_value(request, "batch_messages");
@@ -2442,8 +2478,9 @@ void RestHandler::handle_openai_chat_completion(json request,
         run_chat_batch(request, send_response, cancellation_token, effort_param);
         return;
     }
+    flm_prof::point("rest.chat_begin");
     run_chat_turn(request, sink, cancellation_token, /*discard_failed_stream_tail=*/true, effort_param, 0, false,
-                  target, /*allow_pull=*/!auto_routed, /*report_canonical_tag=*/auto_routed, on_before_begin);
+                  target, /*allow_pull=*/!auto_routed, /*report_canonical_tag=*/auto_routed, on_before_begin, batched);
 }
 
 /// \brief Validate and resolve `reasoning_effort` for a Chat Completions request.
@@ -2629,7 +2666,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
                                 bool discard_failed_stream_tail, const std::string& effort_param,
                                 int thinking_budget, bool use_source_paths, Target target,
                                 bool allow_pull, bool report_canonical_tag,
-                                const std::function<void()>& on_before_begin) {
+                                const std::function<void()>& on_before_begin, bool batched) {
     failed_turn_closes sink(protocol_sink, cancellation_token);
     auto bad_request = [&sink](const std::string& message, const std::string& param = std::string()) {
         sink.on_error({400, "invalid_request_error", message, param, std::nullopt});
@@ -2850,6 +2887,51 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             }
         }
 
+        // FLM_MINICPM_V_BATCH: this request shares the model with other batched ones. Everything it does with the
+        // model up to handing its job over happens under the batch's host lock; the NPU thread does the rest.
+        std::shared_ptr<minicpm_v_q80_batch::batcher> batch;
+        std::unique_lock<std::mutex> batch_host_lock;
+        std::shared_ptr<minicpm_v_q80_batch::job> batch_job;
+        struct batch_job_wait {
+            std::shared_ptr<minicpm_v_q80_batch::job>& job;
+            // the shared lease ends when this handler returns: never before the NPU thread is done with the job
+            ~batch_job_wait() {
+                if (!job) return;
+                job->abandoned.store(true);
+                std::unique_lock<std::mutex> lock(job->mutex);
+                job->cv.wait(lock, [this] { return job->done; });
+            }
+        } batch_job_waiter{batch_job};
+        if (batched) {
+            auto* model_q80 = dynamic_cast<MiniCPM_V_Q80*>(auto_chat_engine.get());
+            if (model_q80 == nullptr) {
+                sink.on_error({500, "server_error", "The batch path needs the MiniCPM-V-4.7 Q8_0 model", "", std::nullopt});
+                return;
+            }
+            {
+                std::lock_guard lock(chat->batch_mutex);
+                if (!chat->batch) {
+                    chat->batch = std::make_shared<minicpm_v_q80_batch::batcher>(
+                        *model_q80, minicpm_v_batch_slots(), [chat] { chat->prompt_cache.reset(); });
+                }
+                batch = chat->batch;
+            }
+            batch_host_lock = batch->lock_host();
+        }
+        // the serial path's clears; a batched request never touches the engine, the NPU thread clears its slot
+        auto drop_context = [&] {
+            if (batched) return;
+            auto_chat_engine->clear_context();
+            chat->prompt_cache.reset();
+        };
+        auto drop_prompt_cache = [&] {
+            if (!batched) chat->prompt_cache.reset();
+        };
+        auto context_length = [&] {
+            if (batched) return batch_job ? batch_job->context_tokens : 0;
+            return auto_chat_engine->get_current_context_length();
+        };
+
         configure_chat_engine_parameters(*auto_chat_engine, request, /*signed_penalties=*/true, nested_think, resolved_effort);
         apply_sampling_request(*auto_chat_engine, request);
 
@@ -2865,8 +2947,10 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
         {
             // raw RGB8 frames only go to MiniCPM-V; any other model gets a clear 400 rather than a dropped image
             const bool takes_raw = dynamic_cast<MiniCPM_V*>(auto_chat_engine.get()) != nullptr ||
-                                   dynamic_cast<MiniCPM_V_BF16*>(auto_chat_engine.get()) != nullptr;
+                                   dynamic_cast<MiniCPM_V_BF16*>(auto_chat_engine.get()) != nullptr ||
+                                   dynamic_cast<MiniCPM_V_Q80*>(auto_chat_engine.get()) != nullptr;
             std::string raw_error;
+            flm_prof::scope prof_normalize("rest.normalize_raw");
             current_messages = normalize_template(current_messages, takes_raw ? &raw_rgb8 : nullptr, &raw_error, this->raw_rgb8_limits, use_source_paths);
             if (!raw_error.empty()) {
                 bad_request(raw_error);
@@ -2915,7 +2999,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
                 return;
             }
         }
-        else {
+        else if (!batched) {
             // A model switch needs no case of its own: ensure_model_loaded
             // resets the cache whenever it replaces the engine, so the first
             // request on a new engine is a miss.
@@ -2974,6 +3058,10 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             bad_request(e.what());
             return;
         }
+        if (batched && meta_info.constraint) {
+            sink.on_error({500, "server_error", "The batch path cannot apply a decoding constraint", "", std::nullopt});
+            return;
+        }
         // tool markup is only a tool call when the request offered tools
         chat_parse_options parse_options;
         parse_options.tools = &tools;
@@ -3010,7 +3098,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             end.decoding_duration = meta_info.decoding_duration;
             if (generated || stream) {
                 // a turn cancelled before it began reports its usage only on a stream
-                end.context_tokens = auto_chat_engine->get_current_context_length();
+                end.context_tokens = context_length();
                 end.context_capacity = auto_chat_engine->get_max_length();
             }
             end.prefix_cache = meta_info.prefix_cache.valid ? &meta_info.prefix_cache : nullptr;
@@ -3022,6 +3110,65 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
                 last_chat = *pending_last_chat;
             }
         }
+        // insert() and generate(), or the batch's: prepare under the host lock, then the NPU thread runs the job
+        auto do_insert = [&]() -> bool {
+            if (!batched) {
+                return auto_chat_engine->insert(meta_info, uniformed_input, [&] { return cancellation_token->cancelled(); });
+            }
+            auto job = std::make_shared<minicpm_v_q80_batch::job>();
+            {
+                std::unique_lock<std::mutex> host = std::move(batch_host_lock);
+                if (!static_cast<MiniCPM_V_Q80*>(auto_chat_engine.get())->batch_prepare(meta_info, uniformed_input, *job)) {
+                    return false;
+                }
+            }
+            job->length_limit = length_limit;
+            minicpm_v_q80_batch::job* raw_job = job.get();
+            job->is_cancelled = [cancellation_token, raw_job] {
+                return cancellation_token->cancelled() || raw_job->abandoned.load();
+            };
+            batch_job = job;
+            batch->submit(job);
+            if (job->wait_admitted()) {
+                meta_info.prefill_duration = job->prefill_ns;
+                return true;
+            }
+            std::lock_guard lock(job->mutex);
+            if (job->reason == CANCEL_DETECTED) {
+                meta_info.stop_reason = CANCEL_DETECTED;
+                return false;
+            }
+            if (job->error_session_cleared) {
+                throw ModelRequestError(job->error_code, true, job->error_message);
+            }
+            meta_info.stop_reason = ERROR_DETECTED;
+            meta_info.error_message = job->error_message;
+            meta_info.error_code = job->error_code;
+            return false;
+        };
+        auto do_generate = [&](std::ostream& os) -> std::string {
+            if (!batched) {
+                return auto_chat_engine->generate(meta_info, length_limit, os, [&] { return cancellation_token->cancelled(); });
+            }
+            std::string result, text;
+            std::vector<int> ids;
+            while (batch_job->take(ids)) {
+                for (int id : ids) {
+                    if (!batch->text(id, text)) continue;
+                    os << text << std::flush;
+                    result += text;
+                }
+                ids.clear();
+            }
+            std::lock_guard lock(batch_job->mutex);
+            if (batch_job->error_code != 0) {
+                throw ModelRequestError(batch_job->error_code, batch_job->error_session_cleared, batch_job->error_message);
+            }
+            meta_info.stop_reason = batch_job->reason;
+            meta_info.generated_tokens = batch_job->generated_tokens;
+            meta_info.decoding_duration = batch_job->decode_ns;
+            return result;
+        };
         const std::string& reply_model = report_canonical_tag ? chat->tag : model;
         if (stream){
             if (on_before_begin) on_before_begin();
@@ -3033,33 +3180,29 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
 
             header_print("FLM", "Start prefill...");
             try {
-                bool success = auto_chat_engine->insert(meta_info, uniformed_input, [&] { return cancellation_token->cancelled(); });
+                bool success = do_insert();
                 if (!success) {
                     if (meta_info.stop_reason == CANCEL_DETECTED || cancellation_token->cancelled()) {
                         meta_info.stop_reason = CANCEL_DETECTED;
                         header_print("❌ ", "Prefill Cancelled!");
                         sink.on_end(turn_end(ostream.finish(), false));
-                        auto_chat_engine->clear_context();
-                        chat->prompt_cache.reset();
+                        drop_context();
                         return;
                     }
 
                     sink.on_error(prefill_failed_error(meta_info));
-                    auto_chat_engine->clear_context();
-                    chat->prompt_cache.reset();
+                    drop_context();
                     return;
                 }
             } catch (const ModelRequestError& error) {
                 sink.on_error(model_error(error));
                 if (error.session_cleared()) {
-                    auto_chat_engine->clear_context();
-                    chat->prompt_cache.reset();
+                    drop_context();
                 }
                 return;
             } catch (const std::exception& e) {
                 sink.on_error(engine_exception_error(e));
-                auto_chat_engine->clear_context();
-                chat->prompt_cache.reset();
+                drop_context();
                 return;
             }
             chat_turn_start start;
@@ -3090,7 +3233,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
                 sink.on_start(start);
                 header_print("FLM", "Start generating...");
                 generating = true;
-                auto_chat_engine->generate(meta_info, length_limit, ostream, [&] { return cancellation_token->cancelled(); });
+                do_generate(ostream);
                 generating = false;
                 if (trace_decode) {
                     std::fprintf(stderr, "\nflm.test_decode_end model=%s tokens=%d cancelled=%d\n", chat->tag.c_str(),
@@ -3098,17 +3241,16 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
                 }
             } catch (const ModelRequestError& error) {
                 sink.on_error(model_error(error));
-                if (error.session_cleared()) chat->prompt_cache.reset();
+                if (error.session_cleared()) drop_prompt_cache();
                 return;
             } catch (const std::exception& e) {
-                auto_chat_engine->clear_context();
-                chat->prompt_cache.reset();
+                drop_context();
                 sink.on_error(engine_exception_error(e));
                 return;
             }
             if (meta_info.stop_reason == CANCEL_DETECTED) {
                 header_print("❌ ", "Generation Cancelled!");
-                chat->prompt_cache.reset();
+                drop_prompt_cache();
             }
 
             try {
@@ -3123,7 +3265,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
                 header_print("ERROR", std::string("Finishing the stream failed: ") + e.what());
                 sink.on_error(engine_exception_error(e));
             }
-            log_request_summary(meta_info, auto_chat_engine->get_current_context_length(), auto_chat_engine->get_max_length());
+            log_request_summary(meta_info, context_length(), auto_chat_engine->get_max_length());
         }
         else {
             if (on_before_begin) on_before_begin();
@@ -3137,34 +3279,33 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             std::ostream& out = lstream ? static_cast<std::ostream&>(*lstream) : nstream;
             std::string response_text;
             header_print("FLM", "Start prefill...");
+            flm_prof::point("rest.pre_insert");
+            const auto prof_insert_start = flm_prof::now();
             try {
-                bool success = auto_chat_engine->insert(meta_info, uniformed_input, [&] { return cancellation_token->cancelled(); });
+                bool success = do_insert();
+                flm_prof::since("rest.insert", prof_insert_start);
                 if (!success) {
                     if (meta_info.stop_reason == CANCEL_DETECTED || cancellation_token->cancelled()) {
                         meta_info.stop_reason = CANCEL_DETECTED;
                         header_print("❌ ", "Prefill Cancelled!");
                         const chat_msg no_message;  // end.message points at it
                         sink.on_end(turn_end(no_message, false));
-                        auto_chat_engine->clear_context();
-                        chat->prompt_cache.reset();
+                        drop_context();
                         return;
                     }
                     sink.on_error(prefill_failed_error(meta_info));
-                    auto_chat_engine->clear_context();
-                    chat->prompt_cache.reset();
+                    drop_context();
                     return;
                 }
             } catch (const ModelRequestError& error) {
                 sink.on_error(model_error(error));
                 if (error.session_cleared()) {
-                    auto_chat_engine->clear_context();
-                    chat->prompt_cache.reset();
+                    drop_context();
                 }
                 return;
             } catch (const std::exception& e) {
                 sink.on_error(engine_exception_error(e));
-                auto_chat_engine->clear_context();
-                chat->prompt_cache.reset();
+                drop_context();
                 return;
             }
             chat_turn_start start;
@@ -3175,23 +3316,24 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             }
             sink.on_start(start);
             header_print("FLM", "Start generating...");
+            const auto prof_generate_start = flm_prof::now();
             try {
-                response_text = auto_chat_engine->generate(meta_info, length_limit, out, [&] { return cancellation_token->cancelled(); });
+                response_text = do_generate(out);
                 out.flush();
+                flm_prof::since("rest.generate", prof_generate_start);
             } catch (const ModelRequestError& error) {
                 sink.on_error(model_error(error));
                 if (error.session_cleared()) {
-                    auto_chat_engine->clear_context();
-                    chat->prompt_cache.reset();
+                    drop_context();
                 }
                 return;
             } catch (const std::exception& e) {
                 sink.on_error(engine_exception_error(e));
-                auto_chat_engine->clear_context();
-                chat->prompt_cache.reset();
+                drop_context();
                 return;
             }
             // A character the generation stopped partway through can never be finished
+            const auto prof_finish_start = flm_prof::now();
             response_text = sanitize_utf8(response_text);
             chat_msg message = chat_parse(spec, output_prefill() + response_text, false, parse_options);
             for (chat_tool_call& call : message.tool_calls) {
@@ -3200,10 +3342,11 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             const chat_turn_end end = turn_end(message, true);
             if (meta_info.stop_reason == CANCEL_DETECTED) {
                 header_print("❌ ", "Generation Cancelled!");
-                chat->prompt_cache.reset();
+                drop_prompt_cache();
             }
-            log_request_summary(meta_info, auto_chat_engine->get_current_context_length(), auto_chat_engine->get_max_length());
+            log_request_summary(meta_info, context_length(), auto_chat_engine->get_max_length());
             sink.on_end(end);
+            flm_prof::since("rest.finish", prof_finish_start, "tokens=" + std::to_string(meta_info.generated_tokens));
         }
 
     } catch (const std::exception& e) {
