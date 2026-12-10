@@ -726,8 +726,30 @@ def candidate_context_fit_tool_history(api: Api) -> None:
                 if not row.get("warm"):
                     expect(row.get("context_check") != "exact", f"cold peer {tag} copied exact count: {row}")
 
+    # Check preview state isolation BEFORE issuing any Chat turns (Chat may update default_model/caches).
     expect(ps_models(api) == ps_before and health_model(api) == health_before,
            f"context-fit previews mutated resident state: {ps_before}/{health_before} -> {ps_models(api)}/{health_model(api)}")
+
+    # Reconcile 4-ID preview exact counts with real named and auto Chat execution (SOL-06 / HYDROGEN-3).
+    st4_auto, _, chat4_auto = call(api, "POST", CHAT, archive_payload(4, model="auto"))
+    expect(st4_auto == 200 and chat4_auto.get("model") in cands4, f"4-ID auto chat failed: {st4_auto} {chat4_auto}")
+    for tag in sorted(t for t in residents if t.startswith("qwen3.5") and t in cands4):
+        st_n, _, chat_n = call(api, "POST", CHAT, archive_payload(4, model=tag))
+        expect(st_n == 200 and chat_n.get("model") == tag, f"4-ID named chat failed on {tag}: {st_n} {chat_n}")
+        pt = (chat_n.get("usage") or {}).get("prompt_tokens")
+        expect(isinstance(pt, int) and cands4[tag]["prompt_tokens"] - 4 == pt,
+               f"4-ID count mismatch on {tag}: preview={cands4[tag]['prompt_tokens']} vs usage={pt}")
+
+    # Mixed-fit boundary check when both calibrated Qwen3.5 backends are warm at ctx==2048.
+    if {"qwen3.5:4b", "qwen3.5-oga-hipep:9b"} <= set(residents) and all((c.get("context_length") or 0) == 2048 for c in cands4.values()):
+        st_mf_p, _, mf_prev = call(api, "POST", ROUTE, archive_payload(365, model="auto", max_tokens=8))
+        expect(st_mf_p == 200 and mf_prev.get("model") == "qwen3.5:4b", f"mixed-fit preview wrong: {st_mf_p} {mf_prev}")
+        mf_cands = {c["id"]: c for c in mf_prev.get("candidates") or []}
+        expect(mf_cands["qwen3.5:4b"].get("eligible") and not mf_cands["qwen3.5-oga-hipep:9b"].get("eligible"), str(mf_cands))
+        st_mf_gpu, _, _ = call(api, "POST", CHAT, archive_payload(365, model="qwen3.5-oga-hipep:9b", max_tokens=8))
+        expect(st_mf_gpu == 400, f"expected named GPU 400 on 365-ID fixture, got {st_mf_gpu}")
+        st_mf_chat, _, mf_chat = call(api, "POST", CHAT, archive_payload(365, model="auto", max_tokens=8))
+        expect(st_mf_chat == 200 and mf_chat.get("model") == "qwen3.5:4b", f"mixed-fit auto chat failed: {st_mf_chat} {mf_chat}")
 
 
 CASES = flm_api.collect(globals())

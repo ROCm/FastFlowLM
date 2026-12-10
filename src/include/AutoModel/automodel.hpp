@@ -565,6 +565,12 @@ public:
 		return 0;
 	}
 
+	/// \brief Whether a text-only encoded prompt passes this frontend's token admission rules
+	virtual bool validate_text_prompt_tokens(const std::vector<int>& tokens) const {
+		(void)tokens;
+		return true;
+	}
+
 	/// \brief Show the model info
 	/// \return the model info
 	virtual std::string show_model_info();

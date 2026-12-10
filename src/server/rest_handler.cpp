@@ -1919,10 +1919,9 @@ bool catalog_family_checks(const json& request, const nlohmann::json& info, cons
         error_param = effort_param;
         return false;
     }
-    const auto reasoning = request.find("reasoning");
-    const bool has_reasoning_budget = reasoning != request.end() && reasoning->is_object() &&
-                                      has_value(*reasoning, "max_tokens");
-    if (has_reasoning_budget && family == "qwen3.5") {
+    const bool reads_template_think = (family == "qwen3" || family == "qwen3.5" || family == "qwen3.5-dflash2" ||
+                                       family == "minicpm5" || family == "qwen4" || family == "qwen4-dflash2");
+    if (reads_template_think && has_value(request, "chat_template_kwargs")) {
         std::optional<bool> override_think;
         if (!chat_thinking_override_from_openai(request, override_think, error_message)) {
             error_param = request.at("chat_template_kwargs").is_object()
@@ -1934,8 +1933,8 @@ bool catalog_family_checks(const json& request, const nlohmann::json& info, cons
 }
 
 bool prepare_chat_messages_for_model(
-    AutoModel& model, const json& raw_messages, bool positional_tool_results,
-    bool active_tool_reasoning, bool continue_final,
+    AutoModel& model, const json& validated_messages, const json& original_messages,
+    bool positional_tool_results, bool active_tool_reasoning, bool continue_final,
     const raw_rgb8_limits_t& raw_limits, bool use_source_paths,
     json& out_messages, std::vector<std::shared_ptr<const raw_rgb8_batch_t>>* raw_rgb8_out,
     std::string& error_message, std::string& error_param) {
@@ -1944,7 +1943,7 @@ bool prepare_chat_messages_for_model(
     std::vector<size_t> original_indices;
     try {
         out_messages = flm::chat::normalize_messages(
-            raw_messages, model.message_roles(),
+            validated_messages, model.message_roles(),
             (positional_tool_results || active_tool_reasoning) ? &original_indices : nullptr);
     } catch (const flm::chat::message_error& e) {
         error_message = e.what();
@@ -1965,7 +1964,7 @@ bool prepare_chat_messages_for_model(
         return false;
     }
     if (active_tool_reasoning) {
-        flm::chat::apply_active_tool_reasoning(out_messages, raw_messages, original_indices);
+        flm::chat::apply_active_tool_reasoning(out_messages, original_messages, original_indices);
     }
     if (positional_tool_results) {
         if (auto error = flm::chat::order_parallel_tool_results(out_messages, original_indices)) {
@@ -2011,17 +2010,16 @@ flm::route::CandidateContextFit RestHandler::evaluate_candidate_context_fit(
     const json& effective_tools,
     bool continue_final,
     const flm::route::RequestSignals& signals) const {
+    (void)candidate;
     flm::route::CandidateContextFit fit;
     if (signals.has_image || signals.has_audio) {
         fit.source = flm::route::ContextCheckSource::Estimated;
         fit.prompt_tokens = signals.estimated_prompt_tokens;
-        fit.detail = "media";
         return fit;
     }
     if (!diag || !diag->renderer || !diag->tokenizer || diag->max_length <= 0) {
         fit.source = flm::route::ContextCheckSource::Estimated;
         fit.prompt_tokens = signals.estimated_prompt_tokens;
-        fit.detail = candidate.warm ? "unsupported_frontend" : "cold";
         return fit;
     }
     try {
@@ -2029,8 +2027,7 @@ flm::route::CandidateContextFit RestHandler::evaluate_candidate_context_fit(
         auto& renderer = *diag->renderer;
         if (continue_final && (renderer.single_turn || !renderer.supports_continue_final_message())) {
             fit.source = flm::route::ContextCheckSource::Unknown;
-            fit.fits = false;
-            fit.detail = "continue_final_unsupported";
+            fit.rejection_deficit = "continue_final_message";
             return fit;
         }
         renderer.configure_parameter("enable_think", diag->default_think);
@@ -2041,8 +2038,7 @@ flm::route::CandidateContextFit RestHandler::evaluate_candidate_context_fit(
         std::string err_msg;
         if (!resolve_chat_reasoning_effort(request, is_inkling, is_gpt_oss, is_hy_memory, resolved_effort, err_msg)) {
             fit.source = flm::route::ContextCheckSource::Unknown;
-            fit.fits = false;
-            fit.detail = "reasoning_effort_incompatible";
+            fit.rejection_deficit = "reasoning_effort";
             return fit;
         }
         std::optional<bool> nested_think;
@@ -2052,8 +2048,7 @@ flm::route::CandidateContextFit RestHandler::evaluate_candidate_context_fit(
             dynamic_cast<Qwen4*>(&renderer) != nullptr) {
             if (!chat_thinking_override_from_openai(request, nested_think, err_msg)) {
                 fit.source = flm::route::ContextCheckSource::Unknown;
-                fit.fits = false;
-                fit.detail = "thinking_override_invalid";
+                fit.rejection_deficit = "thinking_override";
                 return fit;
             }
         }
@@ -2069,38 +2064,51 @@ flm::route::CandidateContextFit RestHandler::evaluate_candidate_context_fit(
             renderer.configure_parameter("enable_think", *nested_think);
         }
 
+        // Apply the same media-field cleanup as run_chat_turn (drops null/empty legacy images/audios keys).
+        json validated_messages = request.at("messages");
+        if (validate_chat_media(validated_messages, /*use_source_paths=*/false).has_value()) {
+            fit.source = flm::route::ContextCheckSource::Unknown;
+            fit.rejection_deficit = "prompt_incompatible";
+            return fit;
+        }
+
         json normalized_messages;
         std::string norm_err, norm_param;
-        if (!prepare_chat_messages_for_model(renderer, request.at("messages"),
+        if (!prepare_chat_messages_for_model(renderer, validated_messages, request.at("messages"),
                                              diag->positional_tool_results, diag->active_tool_reasoning,
                                              continue_final, this->raw_rgb8_limits, /*use_source_paths=*/false,
                                              normalized_messages, nullptr, norm_err, norm_param)) {
             fit.source = flm::route::ContextCheckSource::Unknown;
-            fit.fits = false;
-            fit.detail = "message_normalization_failed";
+            fit.rejection_deficit = "prompt_incompatible";
             return fit;
         }
 
         const std::string rendered = renderer.apply_chat_template(normalized_messages, effective_tools, continue_final);
-        const long long rendered_tokens = static_cast<long long>(diag->tokenizer->encode(rendered).size());
+        const std::vector<int> tokens = diag->tokenizer->encode(rendered);
+        if (!renderer.validate_text_prompt_tokens(tokens)) {
+            fit.source = flm::route::ContextCheckSource::Unknown;
+            fit.rejection_deficit = "prompt_incompatible";
+            return fit;
+        }
+        const long long rendered_tokens = static_cast<long long>(tokens.size());
+        const long long engine_lead = static_cast<long long>(renderer.generate_engine_lead(continue_final));
+        const bool is_oga = (diag->backend_id == flm::backend::kOgaHipepBackendId);
         flm::route::ContextCapacityInput cap_in;
         cap_in.rendered_tokens = rendered_tokens;
         cap_in.trim_tokens = static_cast<long long>(renderer.prompt_trim_tokens(continue_final));
-        cap_in.engine_lead = static_cast<long long>(renderer.generate_engine_lead(continue_final));
+        cap_in.engine_lead = engine_lead;
         cap_in.max_length = diag->max_length;
         cap_in.decode_cap = diag->decode_cap;
-        cap_in.cap_uses_rendered_tokens = (diag->backend_id == flm::backend::kOgaHipepBackendId);
+        cap_in.cap_uses_rendered_tokens = is_oga;
+        cap_in.first_token_from_prefill = (!is_oga && engine_lead == 0);
         const long long offered = flm::route::offered_output_tokens(cap_in);
-        const long long required_output = signals.requested_output_tokens.value_or(1);
 
         fit.source = flm::route::ContextCheckSource::Exact;
         fit.prompt_tokens = rendered_tokens;
         fit.max_output_tokens = offered;
-        fit.fits = (offered >= required_output);
         return fit;
     } catch (const std::exception&) {
         fit.source = flm::route::ContextCheckSource::Unknown;
-        fit.detail = "diagnostic_error";
         return fit;
     }
 }
@@ -2119,8 +2127,47 @@ bool RestHandler::evaluate_auto_route(
     std::vector<std::shared_ptr<DiagnosticFrontend>> candidate_diags;
     collect_route_snapshot(request_backend, candidates, out.device_state, &candidate_diags);
 
-    // Validate catalog-determinable reasoning compatibility before calling d3 or loading.
-    if (has_value(request, "reasoning_effort") || has_value(request, "reasoning")) {
+    // Preserve baseline request-wide complexity estimate when a public-diagnostic resident (Qwen3) is warm,
+    // without advertising it as exact or substituting it for per-candidate capacity checks.
+    if (!out.signals.has_image && !out.signals.has_audio) {
+        std::shared_ptr<DiagnosticFrontend> complexity_diag;
+        for (const auto& d : candidate_diags) {
+            if (d && d->public_diagnostics && d->tokenizer) {
+                complexity_diag = d;
+                break;
+            }
+        }
+        if (complexity_diag) {
+            try {
+                std::lock_guard lock(complexity_diag->mutex);
+                std::string all_text;
+                for (const auto& m : request.at("messages")) {
+                    if (!m.is_object()) continue;
+                    const auto c = m.find("content");
+                    if (c != m.end() && c->is_string()) all_text += c->get_ref<const std::string&>();
+                    else if (c != m.end() && c->is_array()) {
+                        for (const auto& p : *c) {
+                            if (p.is_object() && p.value("type", "") == "text" && p.contains("text") && p["text"].is_string())
+                                all_text += p["text"].get_ref<const std::string&>();
+                        }
+                    }
+                }
+                if (!effective_tools.empty()) all_text += effective_tools.dump();
+                if (!all_text.empty()) {
+                    out.signals.estimated_prompt_tokens =
+                        static_cast<long long>(complexity_diag->tokenizer->encode(all_text).size()) +
+                        static_cast<long long>(request.at("messages").size() * 4);
+                    out.signals.prompt_tokens_exact = false;
+                }
+            } catch (const std::exception&) {
+                // Keep bounded heuristic estimate when resident tokenizer fails.
+            }
+        }
+    }
+
+    // Validate catalog-determinable reasoning and chat_template_kwargs compatibility before calling d3 or loading.
+    if (has_value(request, "reasoning_effort") || has_value(request, "reasoning") ||
+        has_value(request, "chat_template_kwargs")) {
         std::vector<flm::route::Candidate> compatible;
         std::vector<std::shared_ptr<DiagnosticFrontend>> compatible_diags;
         std::string last_err, last_param;
@@ -2406,13 +2453,14 @@ void RestHandler::handle_openai_route(const json& raw_request,
             }
             flm::route::DeviceState dev;
             collect_device_state(dev);
-            const auto signals = flm::route::extract_request_signals(request, !preflight.tools.empty());
+            auto signals = flm::route::extract_request_signals(request, !preflight.tools.empty());
+            // Keep named/default preview eligibility on baseline prompt-only estimated semantics (WP-57 scope is `model: "auto"`).
+            signals.requested_output_tokens.reset();
             const auto caps = model_list::capabilities_of(info, ctx_length);
             const std::string device = std::string(flm::backend::device_for_backend(sel.backend));
             const std::string family = info.contains("details") && info["details"].is_object()
                 ? info["details"].value("family", std::string()) : std::string();
             bool warm = false;
-            std::shared_ptr<DiagnosticFrontend> matched_diag;
             {
                 std::lock_guard lock(model_info_mutex);
                 for (const auto& rec : chat_models) {
@@ -2420,7 +2468,6 @@ void RestHandler::handle_openai_route(const json& raw_request,
                         rec->selection.backend == sel.backend &&
                         rec->selection.provider == sel.provider) {
                         warm = true;
-                        matched_diag = rec->diagnostic;
                         break;
                     }
                 }
@@ -2442,8 +2489,6 @@ void RestHandler::handle_openai_route(const json& raw_request,
             cand.context_length = caps.context_length;
             cand.installed = true;
             cand.warm = warm;
-            cand.context_fit = evaluate_candidate_context_fit(
-                cand, matched_diag, request, preflight.tools, preflight.continue_final, signals);
 
             std::vector<flm::route::Candidate> eligible;
             std::vector<flm::route::CandidateEvaluation> evals;
@@ -2470,7 +2515,15 @@ void RestHandler::handle_openai_route(const json& raw_request,
                     {"decision_fallback_reason", preview_reason},
                 }},
                 {"decision", nullptr},
-                {"candidates", json::array({candidate_evaluation_to_json(evals[0])})},
+                {"candidates", json::array({{
+                    {"id", canon},
+                    {"device", device},
+                    {"backend", sel.backend},
+                    {"parameter_size", cand.parameter_size_raw},
+                    {"context_length", caps.context_length},
+                    {"warm", warm},
+                    {"eligible", true},
+                }})},
                 {"device_state", build_device_state_json(dev)},
             };
             send_response(reply);
@@ -2984,8 +3037,9 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
 
         std::vector<std::shared_ptr<const raw_rgb8_batch_t>> raw_rgb8;
         {
+            const json validated_messages = std::move(current_messages);
             std::string norm_err, norm_param;
-            if (!prepare_chat_messages_for_model(*auto_chat_engine, request.at("messages"),
+            if (!prepare_chat_messages_for_model(*auto_chat_engine, validated_messages, request.at("messages"),
                                                  chat->positional_tool_results, chat->active_tool_reasoning,
                                                  continue_final, this->raw_rgb8_limits, use_source_paths,
                                                  current_messages, &raw_rgb8, norm_err, norm_param)) {

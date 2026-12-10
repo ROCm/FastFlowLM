@@ -693,6 +693,10 @@ void test_wp57_per_candidate_context_fit() {
         // OGA Qwen3.5 9B think=true: prefill+lead guard catches rendered=2046 (prefill=2044, 2044+4>=2048 -> 0).
         CHECK(offered_output_tokens({2045, 2, 4, 2048, 2047, true}) == 2);
         CHECK(offered_output_tokens({2046, 2, 4, 2048, 2047, true}) == 0);
+        // SOL-02: NPU continue_final / qwen4 (_shared_generate, first_token_from_prefill=true):
+        // rendered=2047, MAX_L=2048 offers 2 tokens (prefill sample + 1 decode forward); rendered=2048 offers 0.
+        CHECK(offered_output_tokens({2047, 0, 0, 2048, 2048, false, true}) == 2);
+        CHECK(offered_output_tokens({2048, 0, 0, 2048, 2048, false, true}) == 0);
     }
 
     // Helper for 4-ID and 640-ID tool-history fixtures matching wire format (arguments as JSON string).
@@ -723,8 +727,8 @@ void test_wp57_per_candidate_context_fit() {
         auto c9 = make_candidate("qwen3.5-oga-hipep:9b", "gpu", "9B", true, false, true, true, 2048, true, true, false);
 
         const auto sig4 = extract_request_signals(make_tool_history_req(4, 8), true);
-        c4.context_fit = CandidateContextFit{ContextCheckSource::Exact, 337, offered_output_tokens({337, 4, 4, 2048, 2048, false}), std::nullopt, ""};
-        c9.context_fit = CandidateContextFit{ContextCheckSource::Exact, 345, offered_output_tokens({345, 4, 4, 2048, 2047, true}), std::nullopt, ""};
+        c4.context_fit = CandidateContextFit{ContextCheckSource::Exact, 337, offered_output_tokens({337, 4, 4, 2048, 2048, false}), ""};
+        c9.context_fit = CandidateContextFit{ContextCheckSource::Exact, 345, offered_output_tokens({345, 4, 4, 2048, 2047, true}), ""};
         const auto r4 = select_route(sig4, std::nullopt, {c4, c9}, dev, settings);
         CHECK(r4.ok && r4.evaluations.size() == 2 && r4.evaluations[0].eligible && r4.evaluations[1].eligible);
         CHECK(r4.evaluations[0].context_source == ContextCheckSource::Exact && r4.evaluations[0].prompt_tokens == 337);
@@ -733,8 +737,8 @@ void test_wp57_per_candidate_context_fit() {
         const auto sig640 = extract_request_signals(make_tool_history_req(640, 8), true);
         // Heuristic alone is well below 2048 (~711 tokens), proving exact per-candidate counts drive exclusion.
         CHECK(sig640.estimated_prompt_tokens < 2048);
-        c4.context_fit = CandidateContextFit{ContextCheckSource::Exact, 3415, offered_output_tokens({3415, 4, 4, 2048, 2048, false}), std::nullopt, ""};
-        c9.context_fit = CandidateContextFit{ContextCheckSource::Exact, 3423, offered_output_tokens({3423, 4, 4, 2048, 2047, true}), std::nullopt, ""};
+        c4.context_fit = CandidateContextFit{ContextCheckSource::Exact, 3415, offered_output_tokens({3415, 4, 4, 2048, 2048, false}), ""};
+        c9.context_fit = CandidateContextFit{ContextCheckSource::Exact, 3423, offered_output_tokens({3423, 4, 4, 2048, 2047, true}), ""};
         const auto r640 = select_route(sig640, std::nullopt, {c4, c9}, dev, settings);
         CHECK(!r640.ok);
         CHECK(r640.error_message.find("estimated tokens") == std::string::npos);
@@ -746,8 +750,8 @@ void test_wp57_per_candidate_context_fit() {
     {
         auto c4 = make_candidate("qwen3.5:4b", "npu", "4B", true, false, true, true, 2048, true, true, true);
         auto c9 = make_candidate("qwen3.5-oga-hipep:9b", "gpu", "9B", true, false, true, true, 2048, true, true, false);
-        c4.context_fit = CandidateContextFit{ContextCheckSource::Exact, 2036, offered_output_tokens({2036, 4, 4, 2048, 2048, false}), std::nullopt, ""};
-        c9.context_fit = CandidateContextFit{ContextCheckSource::Exact, 2044, offered_output_tokens({2044, 4, 4, 2048, 2047, true}), std::nullopt, ""};
+        c4.context_fit = CandidateContextFit{ContextCheckSource::Exact, 2036, offered_output_tokens({2036, 4, 4, 2048, 2048, false}), ""};
+        c9.context_fit = CandidateContextFit{ContextCheckSource::Exact, 2044, offered_output_tokens({2044, 4, 4, 2048, 2047, true}), ""};
 
         // Without max_tokens (needs >= 1): NPU offers 12, GPU offers 3 -> BOTH fit.
         RequestSignals no_budget;
@@ -776,18 +780,19 @@ void test_wp57_per_candidate_context_fit() {
         // even when exact rendered tokens exceed 512 on both candidates.
         auto c4_med = c4;
         auto c9_med = c9;
-        c4_med.context_fit = CandidateContextFit{ContextCheckSource::Exact, 900, 1148, std::nullopt, ""};
-        c9_med.context_fit = CandidateContextFit{ContextCheckSource::Exact, 908, 1139, std::nullopt, ""};
+        c4_med.context_fit = CandidateContextFit{ContextCheckSource::Exact, 900, 1148, ""};
+        c9_med.context_fit = CandidateContextFit{ContextCheckSource::Exact, 908, 1139, ""};
         const auto rules_sep = select_route(no_budget, std::nullopt, {c4_med, c9_med}, dev, settings, "no_decision_model");
         CHECK(rules_sep.ok && rules_sep.model == "qwen3.5:4b" && rules_sep.rule == "rules-only");
     }
 
-    // 5. Cold / unsupported / media candidates stay Estimated/Unknown and never copy a warm peer's exact count.
+    // 5. Cold / unsupported / media candidates stay Estimated/Unknown and never copy a warm peer's exact count;
+    //    candidate-specific non-context rejections (e.g. image placeholder in text-only turn) never misreport context_length.
     {
         auto warm_npu = make_candidate("qwen3.5:4b", "npu", "4B", true, false, true, true, 2048, true, true, true);
         auto cold_gpu = make_candidate("qwen3.5-oga-hipep:9b", "gpu", "9B", true, false, true, true, 2048, true, false, false);
-        warm_npu.context_fit = CandidateContextFit{ContextCheckSource::Exact, 2500, 0, false, ""};
-        cold_gpu.context_fit = CandidateContextFit{ContextCheckSource::Estimated, 400, std::nullopt, std::nullopt, "cold"};
+        warm_npu.context_fit = CandidateContextFit{ContextCheckSource::Exact, 2500, 0, ""};
+        cold_gpu.context_fit = CandidateContextFit{ContextCheckSource::Estimated, 400, std::nullopt, ""};
         RequestSignals sig;
         sig.estimated_prompt_tokens = 400;
         sig.requested_output_tokens = 8;
@@ -799,13 +804,22 @@ void test_wp57_per_candidate_context_fit() {
 
         // Unknown exact count on media/error never advertises exact.
         auto media_npu = warm_npu;
-        media_npu.context_fit = CandidateContextFit{ContextCheckSource::Unknown, std::nullopt, std::nullopt, std::nullopt, "media"};
+        media_npu.context_fit = CandidateContextFit{ContextCheckSource::Unknown, std::nullopt, std::nullopt, ""};
         RequestSignals media_sig;
         media_sig.has_image = true;
         media_sig.estimated_prompt_tokens = 300;
         const auto rm = select_route(media_sig, std::nullopt, {media_npu}, dev, settings);
         CHECK(rm.ok && rm.evaluations[0].context_source == ContextCheckSource::Unknown);
         CHECK(!rm.evaluations[0].prompt_tokens.has_value());
+
+        // Non-context candidate rejection removes only that candidate without blaming context_length.
+        auto bad_npu = warm_npu;
+        bad_npu.context_fit = CandidateContextFit{ContextCheckSource::Unknown, std::nullopt, std::nullopt, "prompt_incompatible"};
+        const auto rp = select_route(sig, std::nullopt, {bad_npu, cold_gpu}, dev, settings);
+        CHECK(rp.ok && rp.model == "qwen3.5-oga-hipep:9b");
+        CHECK(rp.evaluations[0].rejected_reason == "missing:prompt_incompatible");
+        const auto rp_only = select_route(sig, std::nullopt, {bad_npu}, dev, settings);
+        CHECK(!rp_only.ok && rp_only.error_message.find("estimated tokens") == std::string::npos);
     }
 }
 

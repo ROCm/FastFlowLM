@@ -68,6 +68,7 @@ struct ContextCapacityInput {
     long long max_length = 0;
     long long decode_cap = 0;
     bool cap_uses_rendered_tokens = false;
+    bool first_token_from_prefill = false;  ///< true on _shared_generate NPU path (continue_final/qwen4)
 };
 
 /// \brief Exact output tokens offered by a backend before hitting its context cap or truncation guard.
@@ -81,15 +82,15 @@ inline long long offered_output_tokens(const ContextCapacityInput& in) {
         return in.rendered_tokens < cap ? (cap - in.rendered_tokens) : 0;
     }
     const long long effective_used = prefill + in.engine_lead;
-    return effective_used < cap ? (cap - effective_used) : 0;
+    if (effective_used >= cap) return 0;
+    return (cap - effective_used) + (in.first_token_from_prefill ? 1 : 0);
 }
 
 struct CandidateContextFit {
     ContextCheckSource source = ContextCheckSource::Estimated;
     std::optional<long long> prompt_tokens;
     std::optional<long long> max_output_tokens;
-    std::optional<bool> fits;
-    std::string detail;
+    std::string rejection_deficit;  ///< non-empty for candidate-specific non-context rejections (e.g. "prompt_incompatible")
 };
 
 enum class Difficulty { Easy, Medium, Hard };
