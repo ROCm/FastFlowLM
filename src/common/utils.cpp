@@ -19,14 +19,16 @@
 
 namespace utils {
 
-std::string find_model_list() {
+std::string find_model_list(bool quiet) {
     std::string install_prefix = CMAKE_INSTALL_PREFIX;
 
     // 1. Check FLM_CONFIG_PATH environment variable
     const char* env_path = std::getenv("FLM_CONFIG_PATH");
     if (env_path && *env_path) {
         if (std::filesystem::exists(env_path)) {
-            std::cerr << "[FLM]  Using custom model list path: " << env_path << std::endl;
+            if (!quiet) {
+                std::cerr << "[FLM]  Using custom model list path: " << env_path << std::endl;
+            }
             return env_path;
         }
     }
