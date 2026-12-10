@@ -247,7 +247,7 @@ What the text-only build leaves out:
 
 - the audio decoders: libopus, libogg and libvorbis (not downloaded, built or linked) and dr_wav / dr_flac / dr_mp3
 - pocketfft (the FFT behind the audio features) and all audio feature code
-- the speech-to-text models Whisper (`whisper-v3:turbo`, `whisper:medium`) and Qwen3-ASR (`r2t2`): their code, their engine libraries (`libwhisper_npu.so`, `libqwen3_asr_npu.so`) and their NPU kernels are not installed
+- the speech-to-text models Whisper (`whisper-v3:turbo`, `whisper:medium`), Qwen3-ASR (`r2t2`) and Cohere Transcribe (`cohere-transcribe2:nano`): their code, their engine libraries (`libwhisper_npu.so`, `libqwen3_asr_npu.so`, `libcohere_asr_npu.so`) and their NPU kernels are not installed
 - loading FFmpeg at run time for video input (`FLM_VIDEO_FFMPEG` is forced `OFF`): flm never opens libavformat or libavcodec
 
 What still works: every text model, image input, embeddings, and the d3 decision models (frame lists; encoded videos are refused). Gemma 4 and Nemotron 3.5 Bolt keep text and image input and lose only audio input.

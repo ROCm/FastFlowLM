@@ -70,6 +70,23 @@ class CheckTextOnlyTest(unittest.TestCase):
         self.assertIn("Whisper-Medium-NPU2", result.stdout)
         self.assertIn("Confucius4-R2T2-NPU2", result.stdout)
 
+    def test_cohere_transcribe_parts_fail(self):
+        self.put("bin/flm")
+        self.put("lib/libcohere_asr_npu.so")
+        self.put("share/flm/xclbins/Cohere-Transcribe-2.0-Nano-NPU2/cohere_enc.xclbin")
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("lib/libcohere_asr_npu.so", result.stdout)
+        self.assertIn("Cohere-Transcribe-2.0-Nano-NPU2", result.stdout)
+
+    def test_cohere_windows_import_name_fails(self):
+        self.put("bin/flm.exe", b"MZ\x00\x00cohere_asr_npu.dll\x00KERNEL32.dll\x00")
+        self.put("bin/cohere_asr_npu.dll")
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("audio strings", result.stdout)
+        self.assertIn("bin/cohere_asr_npu.dll", result.stdout)
+
     def test_windows_import_name_fails(self):
         self.put("bin/flm.exe", b"MZ\x00\x00whisper_npu.dll\x00KERNEL32.dll\x00")
         result = self.run_check()

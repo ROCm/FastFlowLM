@@ -150,7 +150,7 @@ public:
                                       std::function<void(const json&)> send_response,
                                       StreamResponseCallback send_streaming_response,
                                       std::shared_ptr<CancellationToken> cancellation_token = nullptr);
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
+#ifndef FLM_NO_AUDIO
     /// \brief /v1/audio/transcriptions on Cohere Transcribe (-a cohere-transcribe2:...): the same formats as Whisper's
     void handle_cohere_transcription(const json& request, const std::string& response_format, bool stream,
                                      std::function<void(const json&)> send_response,
@@ -249,7 +249,7 @@ private:
     flm::frontend::FrontendPtr asr_sidecar_engine;
     std::string asr_sidecar_tag;
     int asr_sidecar_prefill_chunk = -1;
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
+#ifndef FLM_NO_AUDIO
     /// \brief the --asr model when it is Cohere Transcribe (cohere-transcribe2:...): answers every transcription
     std::unique_ptr<CohereASR> cohere_asr_engine;
     std::string cohere_asr_tag;

@@ -36,10 +36,11 @@ void test_speech_to_text_models_are_left_out() {
             ++left_out;
         }
     }
-    TEST_REQUIRE(left_out >= 3);
+    TEST_REQUIRE(left_out >= 4);
     TEST_REQUIRE(models.is_audio_model_left_out("whisper-v3:turbo"));
     TEST_REQUIRE(models.is_audio_model_left_out("whisper:medium"));
     TEST_REQUIRE(models.is_audio_model_left_out("r2t2"));
+    TEST_REQUIRE(models.is_audio_model_left_out("cohere-transcribe2:nano"));
     TEST_REQUIRE(!models.is_audio_model_left_out("llama3.2:1b"));
     TEST_REQUIRE(models.is_model_supported("llama3.2:1b"));
     TEST_REQUIRE(models.is_model_supported("embed-gemma:300m"));

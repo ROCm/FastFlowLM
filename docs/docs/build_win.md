@@ -124,8 +124,8 @@ cmake --preset windows-vs18 -DFLM_ENABLE_OGA_HIPEP=ON   # VS 2026; use windows-d
 cmake --build build --config Release --parallel
 ```
 
-For a build without any audio code (no audio decoders, no FFT, no Whisper or
-Qwen3-ASR, no run-time FFmpeg loading), use the `windows-text-only` preset,
+For a build without any audio code (no audio decoders, no FFT, no Whisper,
+Qwen3-ASR or Cohere Transcribe, no run-time FFmpeg loading), use the `windows-text-only` preset,
 which is `windows-ninja` with `FLM_ENABLE_AUDIO=OFF`. It builds into
 `src\build_text_only`:
 

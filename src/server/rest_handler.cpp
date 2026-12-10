@@ -3223,7 +3223,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
     }
 }
 
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
+#ifndef FLM_NO_AUDIO
 ///@brief /v1/audio/transcriptions on Cohere Transcribe (-a cohere-transcribe2:...), with the Whisper path's formats:
 ///       json {model, text}; text; verbose_json {task, language, duration, text, segments, words, model}; srt; vtt. With
 ///       stream, the OpenAI transcription events: one transcript.text.delta per segment as each chunk (<= 35 s) is done
@@ -3355,13 +3355,11 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
         }
         // Segments need the timestamps; json and text are the same transcript without them.
         const bool timed = response_format == "verbose_json" || response_format == "srt" || response_format == "vtt";
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
         if (this->cohere_asr_engine) {
             // -a cohere-transcribe2:...: it answers every transcription, whatever the model name
             handle_cohere_transcription(request, response_format, stream, send_response, send_streaming_response, cancellation_token);
             return;
         }
-#endif
         // A model that transcribes by itself (r2t2) answers when it is the one asked for; any other model name is served by
         // the Whisper sidecar (--asr 1), as before.
         Qwen3_ASR* self_asr = nullptr;

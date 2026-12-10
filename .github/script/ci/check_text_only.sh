@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Fail if a text-only flm build (FLM_ENABLE_AUDIO=OFF) carries audio code: audio
-# decoders, FFT, the FFmpeg loader, Whisper or Qwen3-ASR code, libraries or kernels.
+# decoders, FFT, the FFmpeg loader, Whisper, Qwen3-ASR or Cohere Transcribe code,
+# libraries or kernels.
 #
 # Usage: check_text_only.sh <prefix>
 #   <prefix> holds bin/flm (cmake --install), flm-real or flm (portable), or
@@ -43,9 +44,9 @@ fail() {
     status=1
 }
 
-symbol_re='(^| )(opus_|ogg_|vorbis_|ov_open|ov_read|drwav|drmp3|drflac|ma_dr_|fftw_|fftwf_|av(format|codec|util)_|sws_scale)|pocketfft|Whisper::|whisper_npu|Qwen3_ASR|qwen3_asr_npu|AudioReader::load|audio::(decode|probe)_audio_file|audioproc'
-string_re='libopus|libvorbis|libogg|Xiph\.Org|dr_wav|dr_mp3|dr_flac|pocketfft|fftw|libavformat|libavcodec|libswscale|avformat_|avcodec_|sws_getContext|FLM_FFMPEG_DIR|whisper_npu|qwen3_asr_npu|Whisper-V3-Turbo-NPU2|Whisper-Medium-NPU2'
-needed_re='^lib(opus|ogg|vorbis|vorbisfile|vorbisenc|fftw3[a-z_]*|av(format|codec|util|filter|device)|sw(scale|resample)|whisper_npu|qwen3_asr_npu)[.]so'
+symbol_re='(^| )(opus_|ogg_|vorbis_|ov_open|ov_read|drwav|drmp3|drflac|ma_dr_|fftw_|fftwf_|av(format|codec|util)_|sws_scale)|pocketfft|Whisper::|whisper_npu|Qwen3_ASR|qwen3_asr_npu|CohereASR|cohere_asr_npu|AudioReader::load|audio::(decode|probe)_audio_file|audioproc'
+string_re='libopus|libvorbis|libogg|Xiph\.Org|dr_wav|dr_mp3|dr_flac|pocketfft|fftw|libavformat|libavcodec|libswscale|avformat_|avcodec_|sws_getContext|FLM_FFMPEG_DIR|whisper_npu|qwen3_asr_npu|cohere_asr_npu|Whisper-V3-Turbo-NPU2|Whisper-Medium-NPU2|Cohere-Transcribe-[0-9A-Za-z.-]*NPU2'
+needed_re='^lib(opus|ogg|vorbis|vorbisfile|vorbisenc|fftw3[a-z_]*|av(format|codec|util|filter|device)|sw(scale|resample)|whisper_npu|qwen3_asr_npu|cohere_asr_npu)[.]so'
 
 echo "binary: $bin"
 
@@ -82,19 +83,19 @@ if [ "$elf" = true ]; then
 fi
 
 hits=$(find "$prefix" \( -type f -o -type l \) -printf '%P\n' |
-       grep -E '(^|/)lib(whisper_npu|qwen3_asr_npu|opus|ogg|vorbis[a-z]*|fftw3[a-z_]*|av(format|codec|util)|sw(scale|resample))[.](so|a)|(^|/)(whisper_npu|qwen3_asr_npu)[.](dll|lib)$')
+       grep -E '(^|/)lib(whisper_npu|qwen3_asr_npu|cohere_asr_npu|opus|ogg|vorbis[a-z]*|fftw3[a-z_]*|av(format|codec|util)|sw(scale|resample))[.](so|a)|(^|/)(whisper_npu|qwen3_asr_npu|cohere_asr_npu)[.](dll|lib)$')
 if [ -n "$hits" ]; then
     fail "audio libraries in the install tree:"
     echo "$hits"
 fi
 
-hits=$(find "$prefix" -type d \( -iname 'Whisper-*' -o -iname 'Confucius4-R2T2-*' \) -printf '%P\n')
+hits=$(find "$prefix" -type d \( -iname 'Whisper-*' -o -iname 'Confucius4-R2T2-*' -o -iname 'Cohere-Transcribe-*' \) -printf '%P\n')
 if [ -n "$hits" ]; then
     fail "audio model kernels (xclbins) in the install tree:"
     echo "$hits"
 fi
 
 if [ "$status" -eq 0 ]; then
-    echo "OK: no audio decoders, FFT, FFmpeg loader, Whisper or Qwen3-ASR code, libraries or kernels in $prefix"
+    echo "OK: no audio decoders, FFT, FFmpeg loader, Whisper, Qwen3-ASR or Cohere Transcribe code, libraries or kernels in $prefix"
 fi
 exit "$status"

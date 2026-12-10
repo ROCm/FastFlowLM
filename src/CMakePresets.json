@@ -55,7 +55,7 @@
     {
       "name": "linux-text-only",
       "displayName": "Linux Text-only",
-      "description": "Linux build without audio: no audio decoders, FFT, Whisper or Qwen3-ASR, no run-time FFmpeg loading (FLM_ENABLE_AUDIO=OFF)",
+      "description": "Linux build without audio: no audio decoders, FFT, Whisper, Qwen3-ASR or Cohere Transcribe, no run-time FFmpeg loading (FLM_ENABLE_AUDIO=OFF)",
       "inherits": "linux-default",
       "binaryDir": "${sourceDir}/build_text_only",
       "cacheVariables": {
@@ -123,7 +123,7 @@
     {
       "name": "windows-text-only",
       "displayName": "Windows Text-only",
-      "description": "windows-ninja without audio: no audio decoders, FFT, Whisper or Qwen3-ASR, no run-time FFmpeg loading (FLM_ENABLE_AUDIO=OFF)",
+      "description": "windows-ninja without audio: no audio decoders, FFT, Whisper, Qwen3-ASR or Cohere Transcribe, no run-time FFmpeg loading (FLM_ENABLE_AUDIO=OFF)",
       "inherits": "windows-ninja",
       "binaryDir": "${sourceDir}/build_text_only",
       "cacheVariables": {
