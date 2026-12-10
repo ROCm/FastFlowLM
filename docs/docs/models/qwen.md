@@ -840,6 +840,51 @@ The `-r` option determines the image's height:
 
 ---
 
+## 🧩 Model Card: [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) with a DFlash 2 draft
+
+- **Type:** Image-Text-to-Text, with speculative decoding
+- **What it is:** the same model as [`qwen4:35b-a3b`](#-model-card-qwen4-35b-a3b), decoded with a DFlash 2 draft. The draft reads features of the main model's layers, writes a block of 7 tokens in one pass and picks one coherent path through its top candidates; the NPU checks all 7 (and the last token) in one 8-row pass
+- **Speed:** 2.1x the decode speed of `qwen4:35b-a3b` on average over five thinking-mode prompts (31.4 against 14.9 tokens per second), from 1.2x to 2.7x per prompt (math and step-by-step answers gain most, open chat least; [benchmarks](https://fastflowlm.com/docs/benchmarks/qwen4_results/))
+- **Think / Tool Calling / Vision / Prefix cache:** as `qwen4:35b-a3b`
+- **Packages:** two downloads. The main weights are the `qwen4:35b-a3b` package (`Qwen4-35B-A3B-NPU2`); the draft is [`Qwen4-35B-A3B-DFlash2-NPU2`](https://huggingface.co/FastFlowLM/Qwen4-35B-A3B-DFlash2-NPU2) (405 MiB). `flm pull qwen4-dflash2:35b-a3b` downloads whichever is missing
+- **Draft:** about 0.5B parameters, Q4_K, run on the CPU; it adds about 0.5 GB of memory
+- **Max Context Length:** 128k tokens, as `qwen4:35b-a3b`
+- **Default Context Length:** 128k tokens ([change default](https://fastflowlm.com/docs/instructions/cli/#-change-default-context-length-max))
+- **FastFlowLM:** 1.0.16 or later
+
+▶️ Run with FastFlowLM in PowerShell:
+
+```powershell
+flm run qwen4-dflash2:35b-a3b
+```
+
+▶️ Serve with FastFlowLM in PowerShell:
+
+```powershell
+flm serve qwen4-dflash2:35b-a3b
+```
+
+🧪 **Smoke test** (a predictable answer, long enough for many speculative steps):
+
+```shell
+flm run qwen4-dflash2:35b-a3b
+>>> Write a Python function that checks whether a number is prime.
+```
+
+Expected: a correct function, decoding about twice as fast as with `qwen4:35b-a3b`.
+
+📝 **Note:**
+
+- Every step drafts 7 tokens and checks them together; the model keeps the longest prefix it agrees with plus one token of its own. Drafted tokens are compared with the token the model samples at that position, so the reply follows the request's sampling parameters; a greedy request compares them with the model's top token.
+- Greedy output can differ from `qwen4:35b-a3b` at near-ties: the NPU checks 8 positions in one pass, which rounds differently from decoding one token at a time.
+- An adaptive guard keeps unpredictable answers (open prose, image descriptions) at about the speed of `qwen4:35b-a3b`: when the draft is accepted too rarely to pay for a step, the model decodes one token at a time and probes the draft again now and then. `FLM_DFLASH_GUARD=0` in the environment switches the guard off.
+- The draft sees the last 2048 tokens of the conversation. The server mode prefix cache saves and restores the draft's state with the prompt.
+- `FLM_DISABLE_SPECULATION=1` in the environment decodes without the draft: the tag then behaves like `qwen4:35b-a3b`.
+- Image input, the context length and the image-resize options work as on `qwen4:35b-a3b` (`-r`).
+- `flm remove qwen4-dflash2:35b-a3b` removes only the draft package; `qwen4:35b-a3b` stays installed.
+
+---
+
 ## 🧩 Model Card: [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), low-memory package
 
 - **Type:** Image-Text-to-Text
