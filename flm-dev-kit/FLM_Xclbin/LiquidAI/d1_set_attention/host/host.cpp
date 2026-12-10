@@ -57,7 +57,7 @@ int main(int argc, char **argv) {
     const int MODE = vm["Mode"].as<int>();
 
     // Must match `lq` in kernel/common.h and `lq` in iron/attn_aie.py.
-    const int KERNEL_LQ = 16;
+    const int KERNEL_LQ = 32;
 
     const int d = 128;
     const int HEADS = vm["Heads"].as<int>();
@@ -157,24 +157,14 @@ int main(int argc, char **argv) {
 
     buffer<bf16> o_0 = app_0.create_bo_buffer<bf16>(O_VOLUME);
     buffer<bf16> q_0 = app_0.create_bo_buffer<bf16>(Q_VOLUME);
-    buffer<bf16> kv_0 = app_0.create_bo_buffer<bf16>(K_VOLUME + V_VOLUME);
+    buffer<uint8_t> kv_0 = app_0.create_bo_buffer<uint8_t>(d1_kv_bytes(KV_HEADS, MAX_L));
 
     // q keeps the host layout as is.
     q_0.copy_from(q_host.data(), Q_VOLUME);
     q_0.sync_to_device();
 
-    // kv is chunked: K for kv heads 0-3, K for kv heads 4-7, then the same two
-    // chunks for V. Each chunk is [MAX_L][KV_HEADS_PER_CHUNK * d].
-    const size_t chunk_stride = (size_t)MAX_L * KV_HEADS_PER_CHUNK * d;
-    const size_t v_base = (size_t)KV_CACHE_SIZE / 2;
-    for (int c = 0; c < KV_CHUNKS; c++) {
-        for (int l = 0; l < MAX_L; l++) {
-            const size_t src = (size_t)l * DK + (size_t)c * KV_HEADS_PER_CHUNK * d;
-            const size_t dst = (size_t)c * chunk_stride + (size_t)l * KV_HEADS_PER_CHUNK * d;
-            memcpy(kv_0.data() + dst, k_host.data() + src, KV_HEADS_PER_CHUNK * d * sizeof(bf16));
-            memcpy(kv_0.data() + v_base + dst, v_host.data() + src, KV_HEADS_PER_CHUNK * d * sizeof(bf16));
-        }
-    }
+    // kv in bfp16 tiles, the kernel's operands (d1_pack_kv)
+    d1_pack_kv(kv_0.data(), (const uint16_t*)k_host.data(), (const uint16_t*)v_host.data(), KV_HEADS, d, MAX_L);
     kv_0.sync_to_device();
 
     time_utils::time_with_unit npu_time = {0.0, "us"};

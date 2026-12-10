@@ -2,7 +2,7 @@
 // Portions of this file consist of AI-generated content.
 
 /// \file d1_npu.cpp
-/// \brief d1_npu: the d1 prompt pass. Rows: every sequence starts at a 128-aligned row and takes ceil128(n) rows;
+/// \brief d1_npu: the d1 prompt pass. Rows: every sequence starts at a 256-aligned row and takes ceil256(n) rows (the attention round);
 ///        the total is padded to 512 (the matmul's round). The linears run on the NPU in chunks of at most
 ///        CHUNK rows (mm.xclbin, bf16 weights packed to bfp16 tiles at load); attention runs per sequence
 ///        (attn.xclbin: the set mask on full layers, the 256 window on sliding layers); the host keeps the fp32
@@ -15,13 +15,16 @@
 #include "d1_attn_seq.hpp"
 #include "d1_launch.hpp"
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <list>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -104,8 +107,9 @@ struct stage_timer {
     }
 };
 
-void load_bf16(Q4NX& q4nx, buffer<bf16>& b, const std::string& name, size_t n) {
-    q4nx.load_weights(b, name);
+void load_bf16(SafeTensors& st, buffer<bf16>& b, const std::string& name, size_t n) {
+    if (!st.has_tensor(name)) throw std::runtime_error("d1_npu: missing tensor " + name);
+    st.load_weights(b, name);
     if (b.size() != n)
         throw std::runtime_error("d1_npu: tensor " + name + " has " + std::to_string(b.size()) + " elements, expected " + std::to_string(n));
 }
@@ -119,7 +123,8 @@ std::vector<float> to_f32(const buffer<bf16>& b) {
 
 } // namespace
 
-enum d1_mm_kind { MM_QKV, MM_CONV_IN, MM_O, MM_GLU, MM_DOWN };
+enum d1_mm_kind { MM_QKV, MM_CONV_IN, MM_O, MM_GLU, MM_DOWN,
+                  V_PATCH, V_QKV, V_CONV_IN, V_O, V_GLU, V_DOWN, V_P1, V_P2 };   // V_: the vision tower
 
 struct d1_npu::Impl {
     LM_Config config;
@@ -150,6 +155,7 @@ struct d1_npu::Impl {
     buffer<bf16> y_in, y_o;             // matmul outputs of one chunk: [CHUNK][6144], [CHUNK][D]
     buffer<uint8_t> hid;                // the GLU's bfp16 hidden channels of one chunk
     buffer<bf16> q, o, kv;              // attention: q / o [rows][heads x 128]; per sequence K [Lp][512] then V [Lp][512]
+    buffer<uint8_t> kvp;                // the attention's K / V: per sequence d1_attn::pack_kv of kv, at byte 1152 r0
 
     // host
     std::vector<float> X;               // residual fp32 [rows][D]
@@ -199,6 +205,7 @@ struct d1_npu::Impl {
         q = bo_maker.create_bo_buffer<bf16>(c * NH * DH);
         o = bo_maker.create_bo_buffer<bf16>(c * NH * DH);
         kv = bo_maker.create_bo_buffer<bf16>(c * 2 * NKV * DH);
+        kvp = bo_maker.create_bo_buffer<uint8_t>(d1_attn::kv_bytes((int)c));
         X.assign(c * D, 0.0f);
         H.assign(c * D, 0);
         BX.assign(c * D, 0.0f);
@@ -295,20 +302,16 @@ struct d1_npu::Impl {
             case MM_O:       d1_acc16::gen_mm(a.seq(), rows, D, D, 0, 0, 0); break;
             case MM_GLU:     d1_acc16::gen_mm(a.seq(), rows, D, 2 * I, 0, 0, 5); break;
             case MM_DOWN:    d1_acc16::gen_mm(a.seq(), rows, I, D, 0, 0, 0, 0, 0, true); break;
+            case V_PATCH:    d1_acc16::gen_mm(a.seq(), rows, 1536, 1024, 0, 0, 0); break;
+            case V_QKV:      d1_acc16::gen_mm(a.seq(), rows, 1024, 2048, 0, 0, 0); break;
+            case V_CONV_IN:  d1_acc16::gen_mm(a.seq(), rows, 1024, 3072, 0, 0, 0); break;
+            case V_O:        d1_acc16::gen_mm(a.seq(), rows, 1024, 1024, 0, 0, 0); break;
+            case V_GLU:      d1_acc16::gen_mm(a.seq(), rows, 1024, 5120, 0, 0, 5); break;
+            case V_DOWN:     d1_acc16::gen_mm(a.seq(), rows, 2560, 1024, 0, 0, 0, 0, 0, true); break;
+            case V_P1:       d1_acc16::gen_mm(a.seq(), rows, 4096, 4096, 0, 0, 0); break;
+            case V_P2:       d1_acc16::gen_mm(a.seq(), rows, 4096, 2048, 0, 0, 0); break;
         }
         return a;
-    }
-
-    /// rows [c0, c0 + rows) of xp through w into y (y at element 0: one chunk)
-    void mm(int kind, buffer<uint8_t>& w, bytes& y, uint32_t c0, uint32_t rows) {
-        npu_app& a = mm_app(kind, rows);
-        if (kind == MM_DOWN) {
-            a(y, hid, w);
-        } else {
-            const size_t off = d1_acc16::x_bytes(c0, D);
-            xp.sync_range_to_device_exact(off, d1_acc16::x_bytes(rows, D));
-            a(y, bound_arg{&xp, off}, w);
-        }
     }
 
     npu_app& attn_app(uint32_t Lp, bool sliding, const d1_attn::set_pack* set) {
@@ -348,7 +351,7 @@ struct d1_npu::Impl {
             const int n = (int)s.ids.size();
             if (n < 1 || n > max_len) throw std::invalid_argument("d1_npu: sequence length out of range");
             seq_rows& sr = S[b];
-            sr.r0 = R; sr.n = (uint32_t)n; sr.Lp = (uint32_t)((n + 127) / 128 * 128);
+            sr.r0 = R; sr.n = (uint32_t)n; sr.Lp = (uint32_t)((n + d1_attn::ROWS - 1) / d1_attn::ROWS * d1_attn::ROWS);
             sr.set.n = n;
             if (s.edges.empty()) {
                 sr.set.ng = 1; sr.set.e[0] = 0; sr.set.e[1] = n;
@@ -362,8 +365,9 @@ struct d1_npu::Impl {
                     sr.set.e[g] = s.edges[g];
                 }
             }
-            if (s.embeds && (s.embed_pos < 0 || s.embed_rows < 0 || s.embed_pos + s.embed_rows > n))
-                throw std::invalid_argument("d1_npu: embedding rows out of range");
+            for (const d1_embed_span& e : s.embeds)
+                if (!e.data || e.pos < 0 || e.rows < 0 || e.pos + e.rows > n)
+                    throw std::invalid_argument("d1_npu: embedding rows out of range");
             R += sr.Lp;
             longest = std::max(longest, n);
         }
@@ -377,72 +381,59 @@ struct d1_npu::Impl {
         auto real = [&](uint32_t r) { return row_seq[r] >= 0 && (uint32_t)row_pos[r] < S[row_seq[r]].n; };
         const int nt = host_threads();
 
-        // embeddings
+        // embeddings: the token's row, or a media row
+        std::vector<const uint16_t*> src(Rp, nullptr);
+        for (size_t b = 0; b < S.size(); b++) {
+            const d1_sequence& s = seqs[b];
+            for (uint32_t p = 0; p < S[b].n; p++) src[S[b].r0 + p] = u16p(emb.data()) + (size_t)s.ids[p] * D;
+            for (const d1_embed_span& e : s.embeds)
+                for (int p = 0; p < e.rows; p++) src[S[b].r0 + e.pos + p] = u16p(e.data) + (size_t)p * D;
+        }
         #pragma omp parallel for num_threads(nt) schedule(static)
         for (int r = 0; r < (int)Rp; r++) {
             float* x = &X[(size_t)r * D];
-            if (!real(r)) { std::fill(x, x + D, 0.0f); continue; }
-            const d1_sequence& s = seqs[row_seq[r]];
-            const int p = row_pos[r];
-            const uint16_t* src;
-            if (s.embeds && p >= s.embed_pos && p < s.embed_pos + s.embed_rows)
-                src = u16p(s.embeds) + (size_t)(p - s.embed_pos) * D;
-            else
-                src = u16p(emb.data()) + (size_t)s.ids[p] * D;
-            for (uint32_t i = 0; i < D; i++) x[i] = bf2f(src[i]);
+            if (!src[r]) { std::fill(x, x + D, 0.0f); continue; }
+            for (uint32_t i = 0; i < D; i++) x[i] = bf2f(src[r][i]);
         }
         // H = norm(X) of layer 0, packed
         norm_pack(Rp, real, layers[0].op_norm);
         T.tick("embed+norm");
 
+        // every layer's steps, then the pipeline over them
+        const std::vector<part> P = parts_of(Rp);
+        std::vector<step> steps;
         for (uint32_t l = 0; l < layers.size(); l++) {
             layer& L = layers[l];
-            const bool last = l + 1 == layers.size();
-            if (L.kind == lfm3_block_kind::conv) conv_mixer(L, S, Rp, row_seq, row_pos, real, nt);
-            else attn_mixer(L, S, Rp, row_seq, row_pos, real, nt);
-            // o / out_proj, post-mixer norm + residual + ffn norm
-            for (uint32_t c0 = 0; c0 < Rp; c0 += CHUNK) {
-                const uint32_t rows = std::min(CHUNK, Rp - c0);
-                mm(MM_O, L.w_o, y_o, c0, rows);
-                y_o.sync_range_from_device_exact(0, (size_t)rows * D * 2);
-                T.tick(L.kind == lfm3_block_kind::conv ? "mm_o" : "mm_o_attn");
-                #pragma omp parallel for num_threads(nt) schedule(static)
-                for (int g = 0; g < (int)rows / 8; g++) {
-                    for (uint32_t r = c0 + 8 * g; r < c0 + 8 * g + 8; r++) {
-                        uint16_t* h = &H[(size_t)r * D];
-                        if (!real(r)) { std::fill(h, h + D, (uint16_t)0); continue; }
-                        float* x = &X[(size_t)r * D];
-                        add_norm_bf(x, u16p(y_o.data()) + (size_t)(r - c0) * D, L.post_op_norm.data(), D, desc.eps);
-                        norm_f32_to_bf(h, x, L.ffn_norm.data(), D, desc.eps);
-                    }
-                    d1_acc16::pack_group(xp.data() + d1_acc16::x_bytes(c0 + 8 * g, D), &H[(size_t)(c0 + 8 * g) * D], D, D);
-                }
-                T.tick("post_mix");
+            const std::vector<float>* next = l + 1 == layers.size() ? nullptr : &layers[l + 1].op_norm;
+            const bool conv = L.kind == lfm3_block_kind::conv;
+            if (conv) {
+                for (const part& pt : P)
+                    steps.push_back({[this, &L, pt]() { return mm_start(MM_CONV_IN, L, pt); },
+                                     [this, &L, pt, &row_pos, &real, nt]() { conv_host(L, pt, row_pos, real, nt); },
+                                     "mm_in", "conv"});
+            } else {
+                const int kind = L.kind == lfm3_block_kind::full_attention ? 0 : 1;
+                for (const part& pt : P)
+                    steps.push_back({[this, &L, pt]() { return mm_start(MM_QKV, L, pt); },
+                                     [this, &L, pt, &S, &row_seq, &row_pos, kind, nt]() { qk_host(L, pt, S, row_seq, row_pos, kind, nt); },
+                                     "mm_qkv", "qk_rope_gate"});
+                step a{[this, &S, kind]() { attention(S, kind); return std::vector<npu_run>(); }, nullptr,
+                       kind == 0 ? "attn_set" : "attn_swa", nullptr};
+                a.barrier = true;
+                steps.push_back(std::move(a));
+                for (const part& pt : P)
+                    steps.push_back({nullptr, [this, pt, &real, nt]() { o_gate_host(pt, real, nt); }, nullptr, "o_gate"});
             }
-            // feed forward
-            for (uint32_t c0 = 0; c0 < Rp; c0 += CHUNK) {
-                const uint32_t rows = std::min(CHUNK, Rp - c0);
-                mm(MM_GLU, L.w_glu, hid, c0, rows);
-                T.tick("mm_glu");
-                mm(MM_DOWN, L.w_down, y_o, c0, rows);
-                y_o.sync_range_from_device_exact(0, (size_t)rows * D * 2);
-                T.tick("mm_down");
-                const std::vector<float>* next = last ? nullptr : &layers[l + 1].op_norm;
-                #pragma omp parallel for num_threads(nt) schedule(static)
-                for (int g = 0; g < (int)rows / 8; g++) {
-                    for (uint32_t r = c0 + 8 * g; r < c0 + 8 * g + 8; r++) {
-                        uint16_t* h = &H[(size_t)r * D];
-                        if (!real(r)) { std::fill(h, h + D, (uint16_t)0); continue; }
-                        float* x = &X[(size_t)r * D];
-                        add_norm_bf(x, u16p(y_o.data()) + (size_t)(r - c0) * D, L.post_ffn_norm.data(), D, desc.eps);
-                        if (next) norm_f32_to_bf(h, x, next->data(), D, desc.eps);
-                    }
-                    if (next)
-                        d1_acc16::pack_group(xp.data() + d1_acc16::x_bytes(c0 + 8 * g, D), &H[(size_t)(c0 + 8 * g) * D], D, D);
-                }
-                T.tick("post_ffn");
-            }
+            for (const part& pt : P)
+                steps.push_back({[this, &L, pt]() { return mm_start(MM_O, L, pt); },
+                                 [this, &L, pt, &real, nt]() { post_host(pt, &L.ffn_norm, L.post_op_norm, real, nt); },
+                                 conv ? "mm_o" : "mm_o_attn", "post_mix"});
+            for (const part& pt : P)
+                steps.push_back({[this, &L, pt]() { return mm_start(MM_GLU, L, pt); },
+                                 [this, &L, pt, next, &real, nt]() { post_host(pt, next, L.post_ffn_norm, real, nt); },
+                                 "mm_ffn", "post_ffn"});
         }
+        pipeline(steps, P.size());
 
         std::vector<std::vector<buffer<bf16>>> out(seqs.size());
         for (size_t b = 0; b < seqs.size(); b++) {
@@ -474,98 +465,176 @@ struct d1_npu::Impl {
         }
     }
 
-    template <typename F>
-    void conv_mixer(layer& L, const std::vector<seq_rows>& S, uint32_t Rp, const std::vector<int>& row_seq,
-                    const std::vector<int>& row_pos, F&& real, int nt) {
-        const uint32_t W = 3 * D;
-        for (uint32_t c0 = 0; c0 < Rp; c0 += CHUNK) {
-            const uint32_t rows = std::min(CHUNK, Rp - c0);
-            mm(MM_CONV_IN, L.w_in, y_in, c0, rows);
-            y_in.sync_range_from_device_exact(0, (size_t)rows * W * 2);
-            T.tick("mm_in");
-            const uint16_t* y = u16p(y_in.data());
-            // B * x
-            #pragma omp parallel for num_threads(nt) schedule(static)
-            for (int i = 0; i < (int)rows; i++) {
-                const uint32_t r = c0 + i;
-                if (!real(r)) continue;
-                const uint16_t* row = y + (size_t)i * W;
-                float* bx = &BX[(size_t)r * D];
-                for (uint32_t d = 0; d < D; d += 16)
-                    _mm512_storeu_ps(bx + d, _mm512_mul_ps(ld_bf(row + d), ld_bf(row + 2 * D + d)));
-            }
-            // causal conv over the sequence (zero before its start), times C, packed
-            #pragma omp parallel for num_threads(nt) schedule(static)
-            for (int g = 0; g < (int)rows / 8; g++) {
-                for (uint32_t r = c0 + 8 * g; r < c0 + 8 * g + 8; r++) {
-                    uint16_t* h = &H[(size_t)r * D];
-                    if (!real(r)) { std::fill(h, h + D, (uint16_t)0); continue; }
-                    const int p = row_pos[r];
-                    const uint16_t* C = y + (size_t)(r - c0) * W + D;
-                    for (uint32_t d = 0; d < D; d += 16) {
-                        __m512 acc = _mm512_setzero_ps();
-                        for (int k = 0; k < 7; k++) {
-                            const int t = p - 6 + k;
-                            if (t < 0) continue;
-                            acc = _mm512_fmadd_ps(_mm512_loadu_ps(&L.taps[(size_t)k * D + d]),
-                                                  _mm512_loadu_ps(&BX[(size_t)(r - 6 + k) * D + d]), acc);
-                        }
-                        st_bf(h + d, _mm512_mul_ps(acc, ld_bf(C + d)));
-                    }
-                }
-                d1_acc16::pack_group(xp.data() + d1_acc16::x_bytes(c0 + 8 * g, D), &H[(size_t)(c0 + 8 * g) * D], D, D);
-            }
-            T.tick("conv");
+    // ---- the pipeline ----
+    // The rows go in parts of whole 512-row rounds, at most CHUNK / 2 rows each and an even number of them when
+    // there are two or more; part p's matmul outputs sit at row (p % 2) CHUNK / 2 of y_in / y_o / hid. A step is
+    // the matmul(s) of one part, started and not waited, and the host stage that follows them on that part. The
+    // next step's matmul (another part: other rows, the other output half) starts before this step's host stage,
+    // so the NPU works while the host does. Rows are independent everywhere but in the attention, a barrier step
+    // (every part's q / k / v first), and the conv, which reads the 6 rows before a part from the part before it.
+#if defined(FLM_USE_HRX)
+    using npu_run = hrx::run;
+#else
+    using npu_run = xrt::run;
+#endif
+    struct part { uint32_t r0, rows, y0; };
+    struct step {
+        std::function<std::vector<npu_run>()> npu;   // starts the matmul(s); empty: none
+        std::function<void()> host;                  // after they completed; empty: none
+        const char* npu_name;                        // profile names (the wait, the host stage)
+        const char* host_name;
+        bool barrier = false;                        // npu needs every earlier host stage
+    };
+
+    std::vector<part> parts_of(uint32_t Rp) {
+        const uint32_t blocks = Rp / 512, n = blocks >= 2 ? 2 * ((Rp + CHUNK - 1) / CHUNK) : 1;
+        std::vector<part> P;
+        for (uint32_t p = 0; p < n; p++) {
+            const uint32_t b0 = blocks * p / n, b1 = blocks * (p + 1) / n;
+            P.push_back({512 * b0, 512 * (b1 - b0), (p % 2) * (CHUNK / 2)});
         }
-        (void)S; (void)row_seq;
+        return P;
     }
 
+    /// start the part's matmul: x rows from xp, y at the part's output row; MM_GLU also starts MM_DOWN after it
+    std::vector<npu_run> mm_start(int kind, layer& L, const part& pt) {
+        std::vector<npu_run> runs;
+        const size_t off = d1_acc16::x_bytes(pt.r0, D);
+        xp.sync_range_to_device_exact(off, d1_acc16::x_bytes(pt.rows, D));
+        const bound_arg x{&xp, off};
+        if (kind == MM_GLU) {
+            const bound_arg h{&hid, d1_acc16::hid_bytes(pt.y0, I)};
+            runs.push_back(mm_app(MM_GLU, pt.rows).create_run(h, x, L.w_glu));
+            runs.back().start();
+            runs.push_back(mm_app(MM_DOWN, pt.rows).create_run(bound_arg{&y_o, (size_t)pt.y0 * D * 2}, h, L.w_down));
+            runs.back().start();
+            return runs;
+        }
+        const uint32_t W = kind == MM_O ? D : kind == MM_QKV ? NH * DH + 2 * NKV * DH : 3 * D;
+        buffer<bf16>& y = kind == MM_O ? y_o : y_in;
+        buffer<uint8_t>& w = kind == MM_O ? L.w_o : L.w_in;
+        runs.push_back(mm_app(kind, pt.rows).create_run(bound_arg{&y, (size_t)pt.y0 * W * 2}, x, w));
+        runs.back().start();
+        return runs;
+    }
+
+    void pipeline(std::vector<step>& steps, size_t nparts) {
+        static const bool serial = [] { const char* e = std::getenv("D1_NO_OVERLAP"); return e && e[0] == '1'; }();
+        std::vector<npu_run> cur, next;
+        if (!steps.empty() && steps[0].npu) cur = steps[0].npu();
+        for (size_t j = 0; j < steps.size(); j++) {
+            for (npu_run& r : cur) flm::npu::wait_for_completion(r, "d1_npu matmul");
+            cur.clear();
+            if (steps[j].npu_name) T.tick(steps[j].npu_name);
+            const bool has_next = j + 1 < steps.size() && steps[j + 1].npu;
+            const bool early = has_next && !serial && nparts > 1 && !steps[j + 1].barrier;
+            if (early) next = steps[j + 1].npu();
+            if (steps[j].host) { steps[j].host(); T.tick(steps[j].host_name); }
+            if (has_next && !early) next = steps[j + 1].npu();
+            cur = std::move(next);
+            next.clear();
+        }
+    }
+
+    /// in_proj rows of a conv layer: B * x, the causal conv over the sequence (zero before its start), times C, packed
     template <typename F>
-    void attn_mixer(layer& L, const std::vector<seq_rows>& S, uint32_t Rp, const std::vector<int>& row_seq,
-                    const std::vector<int>& row_pos, F&& real, int nt) {
+    void conv_host(layer& L, const part& pt, const std::vector<int>& row_pos, F&& real, int nt) {
+        const uint32_t W = 3 * D;
+        y_in.sync_range_from_device_exact((size_t)pt.y0 * W * 2, (size_t)pt.rows * W * 2);
+        const uint16_t* y = u16p(y_in.data()) + (size_t)pt.y0 * W;
+        const uint32_t c0 = pt.r0;
+        #pragma omp parallel for num_threads(nt) schedule(static)
+        for (int i = 0; i < (int)pt.rows; i++) {
+            const uint32_t r = c0 + i;
+            if (!real(r)) continue;
+            const uint16_t* row = y + (size_t)i * W;
+            float* bx = &BX[(size_t)r * D];
+            for (uint32_t d = 0; d < D; d += 16)
+                _mm512_storeu_ps(bx + d, _mm512_mul_ps(ld_bf(row + d), ld_bf(row + 2 * D + d)));
+        }
+        #pragma omp parallel for num_threads(nt) schedule(static)
+        for (int g = 0; g < (int)pt.rows / 8; g++) {
+            for (uint32_t r = c0 + 8 * g; r < c0 + 8 * g + 8; r++) {
+                uint16_t* h = &H[(size_t)r * D];
+                if (!real(r)) { std::fill(h, h + D, (uint16_t)0); continue; }
+                const int p = row_pos[r];
+                const uint16_t* C = y + (size_t)(r - c0) * W + D;
+                for (uint32_t d = 0; d < D; d += 16) {
+                    __m512 acc = _mm512_setzero_ps();
+                    for (int k = 0; k < 7; k++) {
+                        const int t = p - 6 + k;
+                        if (t < 0) continue;
+                        acc = _mm512_fmadd_ps(_mm512_loadu_ps(&L.taps[(size_t)k * D + d]),
+                                              _mm512_loadu_ps(&BX[(size_t)(r - 6 + k) * D + d]), acc);
+                    }
+                    st_bf(h + d, _mm512_mul_ps(acc, ld_bf(C + d)));
+                }
+            }
+            d1_acc16::pack_group(xp.data() + d1_acc16::x_bytes(c0 + 8 * g, D), &H[(size_t)(c0 + 8 * g) * D], D, D);
+        }
+    }
+
+    /// qkv rows of an attention layer: q / k norm + RoPE, v, the gate. K / V of sequence b at kv element 2 r0 DK
+    /// (K [Lp][DK], then V [Lp][DK])
+    void qk_host(layer& L, const part& pt, const std::vector<seq_rows>& S, const std::vector<int>& row_seq,
+                 const std::vector<int>& row_pos, int kind, int nt) {
         const uint32_t DQ = NH * DH, DK = NKV * DH, W = DQ + 2 * DK;
-        const int kind = L.kind == lfm3_block_kind::full_attention ? 0 : 1;
         uint16_t* qh = u16p(q.data());
         uint16_t* kvh = u16p(kv.data());
-        // K / V of sequence b at kv element 2 r0 DK (K [Lp][DK], then V [Lp][DK])
-        for (uint32_t c0 = 0; c0 < Rp; c0 += CHUNK) {
-            const uint32_t rows = std::min(CHUNK, Rp - c0);
-            mm(MM_QKV, L.w_in, y_in, c0, rows);
-            y_in.sync_range_from_device_exact(0, (size_t)rows * W * 2);
-            T.tick("mm_qkv");
-            const uint16_t* y = u16p(y_in.data());
-            #pragma omp parallel for num_threads(nt) schedule(static)
-            for (int i = 0; i < (int)rows; i++) {
-                const uint32_t r = c0 + i;
-                const int b = row_seq[r];
-                uint16_t* qr = qh + (size_t)r * DQ;
-                if (b < 0) { std::fill(qr, qr + DQ, (uint16_t)0); continue; }
-                const seq_rows& s = S[b];
-                const int p = row_pos[r];
-                uint16_t* kr = kvh + (size_t)2 * s.r0 * DK + (size_t)p * DK;
-                uint16_t* vr = kr + (size_t)s.Lp * DK;
-                if ((uint32_t)p >= s.n) {
-                    std::fill(qr, qr + DQ, (uint16_t)0);
-                    std::fill(kr, kr + DK, (uint16_t)0);
-                    std::fill(vr, vr + DK, (uint16_t)0);
-                    continue;
-                }
-                const uint16_t* row = y + (size_t)i * W;
-                const float* cs = &rope_cos[kind][(size_t)p * 64];
-                const float* sn = &rope_sin[kind][(size_t)p * 64];
-                for (uint32_t h = 0; h < NH; h++) norm_rope_head(qr + h * DH, row + h * DH, L.q_norm.data(), cs, sn, desc.eps);
-                for (uint32_t h = 0; h < NKV; h++) norm_rope_head(kr + h * DH, row + DQ + h * DH, L.k_norm.data(), cs, sn, desc.eps);
-                std::memcpy(vr, row + DQ + DK, DK * 2);
-                // the gate reads the mixer's normed input
-                const uint16_t* hr = &H[(size_t)r * D];
-                for (uint32_t h = 0; h < NH; h++) G[(size_t)r * NH + h] = sigmoidf(dot_bf_f32(hr, &L.gate[(size_t)h * D], D));
+        y_in.sync_range_from_device_exact((size_t)pt.y0 * W * 2, (size_t)pt.rows * W * 2);
+        const uint16_t* y = u16p(y_in.data()) + (size_t)pt.y0 * W;
+        #pragma omp parallel for num_threads(nt) schedule(static)
+        for (int i = 0; i < (int)pt.rows; i++) {
+            const uint32_t r = pt.r0 + i;
+            const int b = row_seq[r];
+            uint16_t* qr = qh + (size_t)r * DQ;
+            if (b < 0) { std::fill(qr, qr + DQ, (uint16_t)0); continue; }
+            const seq_rows& s = S[b];
+            const int p = row_pos[r];
+            uint16_t* kr = kvh + (size_t)2 * s.r0 * DK + (size_t)p * DK;
+            uint16_t* vr = kr + (size_t)s.Lp * DK;
+            if ((uint32_t)p >= s.n) {
+                std::fill(qr, qr + DQ, (uint16_t)0);
+                std::fill(kr, kr + DK, (uint16_t)0);
+                std::fill(vr, vr + DK, (uint16_t)0);
+                continue;
             }
-            T.tick("qk_rope_gate");
+            const uint16_t* row = y + (size_t)i * W;
+            const float* cs = &rope_cos[kind][(size_t)p * 64];
+            const float* sn = &rope_sin[kind][(size_t)p * 64];
+            for (uint32_t h = 0; h < NH; h++) norm_rope_head(qr + h * DH, row + h * DH, L.q_norm.data(), cs, sn, desc.eps);
+            for (uint32_t h = 0; h < NKV; h++) norm_rope_head(kr + h * DH, row + DQ + h * DH, L.k_norm.data(), cs, sn, desc.eps);
+            std::memcpy(vr, row + DQ + DK, DK * 2);
+            // the gate reads the mixer's normed input
+            const uint16_t* hr = &H[(size_t)r * D];
+            for (uint32_t h = 0; h < NH; h++) G[(size_t)r * NH + h] = sigmoidf(dot_bf_f32(hr, &L.gate[(size_t)h * D], D));
         }
+    }
+
+    /// K / V of every sequence into kvp
+    void pack_seqs(const std::vector<seq_rows>& S) {
+        const uint32_t DK = NKV * DH;
+        std::vector<std::pair<int, int>> jobs;   // (sequence, 16-key block)
+        for (int b = 0; b < (int)S.size(); b++)
+            for (int k = 0; k < (int)S[b].Lp / 16; k++) jobs.emplace_back(b, k);
+        const uint16_t* kvh = u16p(kv.data());
+        #pragma omp parallel for num_threads(host_threads()) schedule(static)
+        for (int j = 0; j < (int)jobs.size(); j++) {
+            const seq_rows& s = S[jobs[j].first];
+            const uint16_t* k = kvh + (size_t)2 * s.r0 * DK;
+            d1_attn::pack_kv(kvp.data() + d1_attn::kv_bytes((int)s.r0), k, k + (size_t)s.Lp * DK, (int)s.Lp,
+                             jobs[j].second, jobs[j].second + 1);
+        }
+    }
+
+    /// the attention of every sequence (kind 0 the set mask, 1 the sliding window), o synced back
+    void attention(const std::vector<seq_rows>& S, int kind) {
+        const uint32_t DQ = NH * DH, DK = NKV * DH;
         uint32_t R = 0;
         for (auto& s : S) R = std::max(R, s.r0 + s.Lp);
         q.sync_range_to_device_exact(0, (size_t)R * DQ * 2);
-        kv.sync_range_to_device_exact(0, (size_t)R * 2 * DK * 2);
+        pack_seqs(S);
+        kvp.sync_range_to_device_exact(0, d1_attn::kv_bytes((int)R));
         T.tick("attn_sync");
 #if !defined(FLM_USE_HRX)
         // on the switches the sequences' runs go into windows (cold_mm, mm_then_attn, runs, attn_then_mm) of at
@@ -576,13 +645,11 @@ struct d1_npu::Impl {
             if (hops[0].runs.empty()) return;
             ll.window(mm_mgr, hops, "attn_then_mm");
             hops[0].runs.clear();
-            T.tick(kind == 0 ? "attn_set" : "attn_swa");
         };
 #endif
         for (const seq_rows& s : S) {
             npu_app& a = attn_app(s.Lp, kind == 1, &s.set);
-            T.tick("attn_seq");
-            const bound_arg ob{&o, (size_t)s.r0 * DQ * 2}, qb{&q, (size_t)s.r0 * DQ * 2}, kb{&kv, (size_t)2 * s.r0 * DK * 2};
+            const bound_arg ob{&o, (size_t)s.r0 * DQ * 2}, qb{&q, (size_t)s.r0 * DQ * 2}, kb{&kvp, d1_attn::kv_bytes((int)s.r0)};
 #if !defined(FLM_USE_HRX)
             if (ll.ready) {
                 hops[0].runs.push_back(a.create_run(ob, qb, kb));
@@ -591,16 +658,22 @@ struct d1_npu::Impl {
             }
 #endif
             a(ob, qb, kb);
-            T.tick(kind == 0 ? "attn_set" : "attn_swa");
         }
 #if !defined(FLM_USE_HRX)
         flush();
 #endif
         o.sync_range_from_device_exact(0, (size_t)R * DQ * 2);
+    }
+
+    /// the part's attention output times its gate, packed
+    template <typename F>
+    void o_gate_host(const part& pt, F&& real, int nt) {
+        const uint32_t DQ = NH * DH;
         const uint16_t* oh = u16p(o.data());
         #pragma omp parallel for num_threads(nt) schedule(static)
-        for (int g = 0; g < (int)Rp / 8; g++) {
-            for (uint32_t r = 8u * g; r < 8u * g + 8; r++) {
+        for (int g = 0; g < (int)pt.rows / 8; g++) {
+            const uint32_t r8 = pt.r0 + 8 * g;
+            for (uint32_t r = r8; r < r8 + 8; r++) {
                 uint16_t* h = &H[(size_t)r * D];
                 if (!real(r)) { std::fill(h, h + D, (uint16_t)0); continue; }
                 for (uint32_t hd = 0; hd < NH; hd++) {
@@ -609,9 +682,570 @@ struct d1_npu::Impl {
                         st_bf(h + hd * DH + i, _mm512_mul_ps(ld_bf(oh + (size_t)r * DQ + hd * DH + i), gv));
                 }
             }
-            d1_acc16::pack_group(xp.data() + d1_acc16::x_bytes(8 * g, D), &H[(size_t)8 * g * D], D, D);
+            d1_acc16::pack_group(xp.data() + d1_acc16::x_bytes(r8, D), &H[(size_t)r8 * D], D, D);
         }
-        T.tick("o_gate");
+    }
+
+    /// X += norm(y_o rows) (weight post), then the next matmul's x = norm(X) (weight next; none: the last layer)
+    template <typename F>
+    void post_host(const part& pt, const std::vector<float>* next, const std::vector<float>& post, F&& real, int nt) {
+        y_o.sync_range_from_device_exact((size_t)pt.y0 * D * 2, (size_t)pt.rows * D * 2);
+        const uint16_t* y = u16p(y_o.data()) + (size_t)pt.y0 * D;
+        #pragma omp parallel for num_threads(nt) schedule(static)
+        for (int g = 0; g < (int)pt.rows / 8; g++) {
+            const uint32_t r8 = pt.r0 + 8 * g;
+            for (uint32_t r = r8; r < r8 + 8; r++) {
+                uint16_t* h = &H[(size_t)r * D];
+                if (!real(r)) { std::fill(h, h + D, (uint16_t)0); continue; }
+                float* x = &X[(size_t)r * D];
+                add_norm_bf(x, y + (size_t)(r - pt.r0) * D, post.data(), D, desc.eps);
+                if (next) norm_f32_to_bf(h, x, next->data(), D, desc.eps);
+            }
+            if (next) d1_acc16::pack_group(xp.data() + d1_acc16::x_bytes(r8, D), &H[(size_t)r8 * D], D, D);
+        }
+    }
+
+    // ---- the vision tower (LFM3-VL) and its projector ----
+    // The patches of one call's images sit back to back (each image has a multiple of 4), padded to 512 rows. The
+    // linears run on the NPU like the backbone's; the host keeps the fp32 residual and does the norms, the gated
+    // 3 x 3 depthwise conv (on the raster grid), q / k norm + axial RoPE, LayerNorm, GELU and the biases. The
+    // attention (bidirectional per image, 16 heads x 64 over 8 KV heads) runs on the set kernel with one question
+    // over every patch: a call holds 4 KV heads (zero-padded to 128; q scaled by sqrt(2) for the kernel's
+    // 1 / sqrt(128)), its 16 q slots the 8 q heads of those KV heads twice, over the first and the second half of
+    // the patches, so 2 calls per image and layer.
+    struct vis_layer {
+        bool attn = false;
+        buffer<uint8_t> w_in, w_o, w_glu, w_down;
+        std::vector<float> op_norm, ffn_norm, q_norm, k_norm;   // q_norm carries the sqrt(2)
+        std::vector<float> taps;                                // conv: [9][VD] (tap ky * 3 + kx)
+    };
+    static constexpr uint32_t VD = 1024, VNH = 16, VNKV = 8, VHD = 64, VI = 2560, VPATCH = 1536, VMERGED = 4096,
+                              VPROJ = 4096;
+    static constexpr float VEPS = 1e-5f, VLN_EPS = 1e-6f;
+    static constexpr size_t VIS_GROUP = 16384;   // patches per tower call
+    std::vector<vis_layer> vis;
+    buffer<uint8_t> vw_patch, vw_p1, vw_p2;
+    std::vector<float> v_emb_norm, v_ln_w, v_ln_b, v_b1, v_b2, v_inv;
+    size_t v_cap = 0, v_xcap = 0, v_qcap = 0, v_kvcap = 0;
+    buffer<uint8_t> vxp;                // bfp16 x of the current matmul
+    buffer<bf16> vq, vo, vkv;           // attention calls
+    buffer<uint8_t> vkvp;               // vkv packed (d1_attn::pack_kv per call), at byte 9 / 8 of vkv's
+    std::vector<float> VX, VB;          // residual, conv B * x [rows][VD]
+    std::vector<uint16_t> VH, VC, VS;   // bf16 [rows][VD]: matmul x / conv C; staging [rows][<= 4096]
+    std::vector<uint16_t> VQ, VK, VV;   // normed + roped q [rows][VD], k / v [rows][512]
+    std::list<set_entry> vattn_apps;
+
+    void load_vision(const std::string& path) {
+        if (!std::filesystem::exists(path)) throw std::runtime_error("d1_npu: no vision weights at " + path);
+        SafeTensors st(path);
+        auto f32 = [&](const std::string& name, size_t n) {
+            buffer<bf16> b;
+            load_bf16(st, b, name, n);
+            return to_f32(b);
+        };
+        auto bf = [&](const std::string& name, size_t n) {
+            buffer<bf16> b;
+            load_bf16(st, b, name, n);
+            return b;
+        };
+        auto pack = [&](buffer<uint8_t>& dst, uint32_t Din, uint32_t Dout, auto&& w) {
+            dst = bo_maker.create_bo_buffer<uint8_t>(d1_acc16::w16_bytes(Din, Dout));
+            d1_acc16::pack_w16(dst.data(), w, Din, Dout);
+            dst.sync_to_device();
+        };
+        auto pack_one = [&](buffer<uint8_t>& dst, uint32_t Din, uint32_t Dout, const std::string& name) {
+            buffer<bf16> w = bf(name, (size_t)Din * Dout);
+            pack(dst, Din, Dout, [&](uint32_t r, uint32_t k) { return u16p(w.data()) + (size_t)r * Din + k; });
+        };
+        const std::string t = "model.vision_tower.";
+        pack_one(vw_patch, VPATCH, VD, t + "patchifier.weight");
+        v_emb_norm = f32(t + "embedding_norm.weight", VD);
+        std::vector<vis_layer> L;
+        for (int l = 0; st.has_tensor(t + "layers." + std::to_string(l) + ".operator_norm.weight"); l++) {
+            const std::string p = t + "layers." + std::to_string(l) + ".";
+            vis_layer v;
+            v.op_norm = f32(p + "operator_norm.weight", VD);
+            v.ffn_norm = f32(p + "ffn_norm.weight", VD);
+            v.attn = st.has_tensor(p + "self_attn.q_proj.weight");
+            if (v.attn) {
+                const size_t DQ = (size_t)VNH * VHD, DK = (size_t)VNKV * VHD;
+                buffer<bf16> wq = bf(p + "self_attn.q_proj.weight", DQ * VD);
+                buffer<bf16> wk = bf(p + "self_attn.k_proj.weight", DK * VD);
+                buffer<bf16> wv = bf(p + "self_attn.v_proj.weight", DK * VD);
+                pack(v.w_in, VD, (uint32_t)(DQ + 2 * DK), [&](uint32_t r, uint32_t k) {
+                    const uint16_t* m = r < DQ ? u16p(wq.data()) : r < DQ + DK ? u16p(wk.data()) : u16p(wv.data());
+                    const size_t rr = r < DQ ? r : r < DQ + DK ? r - DQ : r - DQ - DK;
+                    return m + rr * VD + k;
+                });
+                pack_one(v.w_o, (uint32_t)DQ, VD, p + "self_attn.out_proj.weight");
+                v.q_norm = f32(p + "self_attn.q_layernorm.weight", VHD);
+                for (float& w : v.q_norm) w *= std::sqrt(2.0f);
+                v.k_norm = f32(p + "self_attn.k_layernorm.weight", VHD);
+            } else {
+                pack_one(v.w_in, VD, 3 * VD, p + "conv.in_proj.weight");
+                pack_one(v.w_o, VD, VD, p + "conv.out_proj.weight");
+                const std::vector<float> c = f32(p + "conv.spatial_conv.weight", (size_t)VD * 9);
+                v.taps.resize((size_t)9 * VD);
+                for (uint32_t d = 0; d < VD; d++)
+                    for (int k = 0; k < 9; k++) v.taps[(size_t)k * VD + d] = c[(size_t)d * 9 + k];
+            }
+            buffer<bf16> w1 = bf(p + "feed_forward.w1.weight", (size_t)VI * VD);
+            buffer<bf16> w3 = bf(p + "feed_forward.w3.weight", (size_t)VI * VD);
+            pack(v.w_glu, VD, 2 * VI, [&](uint32_t r, uint32_t k) {
+                const auto [is_gate, ch] = d1_acc16::glu_row(r);
+                return u16p(is_gate ? w1.data() : w3.data()) + (size_t)ch * VD + k;
+            });
+            pack_one(v.w_down, VI, VD, p + "feed_forward.w2.weight");
+            L.push_back(std::move(v));
+        }
+        if (L.empty()) throw std::runtime_error("d1_npu: no vision tower layers in " + path);
+        const std::string m = "model.multi_modal_projector.";
+        v_ln_w = f32(m + "layer_norm.weight", VD);
+        v_ln_b = f32(m + "layer_norm.bias", VD);
+        pack_one(vw_p1, VMERGED, VPROJ, m + "linear_1.weight");
+        v_b1 = f32(m + "linear_1.bias", VPROJ);
+        pack_one(vw_p2, VPROJ, D, m + "linear_2.weight");
+        v_b2 = f32(m + "linear_2.bias", D);
+        // axial RoPE: 16 frequencies per axis; pair (i, i + 32) turns by h f_i (i < 16) or w f_(i - 16)
+        v_inv.resize(16);
+        for (int i = 0; i < 16; i++) v_inv[i] = (float)(1.0 / std::pow(1e6, (double)(2 * i) / 32.0));
+        if (I < VI) throw std::runtime_error("d1_npu: hidden buffer too small for the vision FFN");
+        vis = std::move(L);
+    }
+
+    void vis_grow(size_t rows, size_t tok_rows) {
+        if (rows > v_cap) {
+            v_cap = rows;
+            VX.assign(rows * VD, 0.0f);
+            VB.assign(rows * VD, 0.0f);
+            VH.assign(rows * VD, 0);
+            VC.assign(rows * VD, 0);
+            VQ.assign(rows * VD, 0);
+            VK.assign(rows * VNKV * VHD, 0);
+            VV.assign(rows * VNKV * VHD, 0);
+        }
+        const size_t xb = std::max(d1_acc16::x_bytes(rows, VPATCH), d1_acc16::x_bytes(tok_rows, VMERGED));
+        if (xb > v_xcap) {
+            v_xcap = xb;
+            vxp = bo_maker.create_bo_buffer<uint8_t>(xb);
+        }
+        const size_t sb = std::max(rows * VPATCH, tok_rows * VMERGED);
+        if (VS.size() < sb) VS.assign(sb, 0);
+    }
+
+    /// rows [c0, c0 + rows) of vxp (Din columns) through w into y_in, or for V_GLU into hid
+    void vmm(int kind, buffer<uint8_t>& w, uint32_t Din, uint32_t c0, uint32_t rows) {
+        npu_app& a = mm_app(kind, rows);
+        if (kind == V_DOWN) {
+            a(y_in, hid, w);
+            return;
+        }
+        const size_t off = d1_acc16::x_bytes(c0, Din);
+        vxp.sync_range_to_device_exact(off, d1_acc16::x_bytes(rows, Din));
+        if (kind == V_GLU) a(hid, bound_arg{&vxp, off}, w);
+        else a(y_in, bound_arg{&vxp, off}, w);
+    }
+
+    /// rows [0, Rp) of `src` (bf16 [rows][Din]) packed into vxp
+    void vis_pack(const uint16_t* src, uint32_t Din, uint32_t Rp) {
+        #pragma omp parallel for num_threads(host_threads()) schedule(static)
+        for (int g = 0; g < (int)Rp / 8; g++)
+            d1_acc16::pack_group(vxp.data() + d1_acc16::x_bytes(8 * g, Din), src + (size_t)8 * g * Din, Din, Din);
+    }
+
+    /// VH = bf16(rmsnorm(VX)) of rows [0, R), zero after; packed
+    void vis_norm_pack(uint32_t R, uint32_t Rp, const std::vector<float>& w) {
+        #pragma omp parallel for num_threads(host_threads()) schedule(static)
+        for (int r = 0; r < (int)Rp; r++) {
+            uint16_t* h = &VH[(size_t)r * VD];
+            if ((uint32_t)r < R) norm_f32_to_bf(h, &VX[(size_t)r * VD], w.data(), VD, VEPS);
+            else std::fill(h, h + VD, (uint16_t)0);
+        }
+        vis_pack(VH.data(), VD, Rp);
+    }
+
+    /// VX[r] += the chunk's y_in rows (r < R)
+    void vis_residual(uint32_t c0, uint32_t rows, uint32_t R) {
+        y_in.sync_range_from_device_exact(0, (size_t)rows * VD * 2);
+        const uint16_t* y = u16p(y_in.data());
+        #pragma omp parallel for num_threads(host_threads()) schedule(static)
+        for (int i = 0; i < (int)rows; i++) {
+            if (c0 + i >= R) continue;
+            float* x = &VX[(size_t)(c0 + i) * VD];
+            const uint16_t* yr = y + (size_t)i * VD;
+            for (uint32_t d = 0; d < VD; d += 16) _mm512_storeu_ps(x + d, _mm512_add_ps(_mm512_loadu_ps(x + d), ld_bf(yr + d)));
+        }
+    }
+
+    npu_app& vattn_app(int n, uint32_t Lh, uint32_t Lp) {
+        std::vector<int> key = {n, (int)Lh, (int)Lp};
+        for (auto it = vattn_apps.begin(); it != vattn_apps.end(); ++it)
+            if (it->key == key) {
+                vattn_apps.splice(vattn_apps.begin(), vattn_apps, it);
+                return vattn_apps.front().app;
+            }
+        if (vattn_apps.size() >= 32) vattn_apps.pop_back();
+        vattn_apps.push_front(set_entry{key, attn_mgr->create_app()});
+        npu_app& a = vattn_apps.front().app;
+        d1_attn::set_pack set;
+        set.n = n; set.ng = 0; set.e[0] = n;
+        d1_attn::gen_seq(a.seq(), 0, Lh, (int)Lp, 0, false, &set);
+        return a;
+    }
+
+    struct vis_img { uint32_t r0, n, gh, gw, Lh, Lp; size_t q0, kv0; };
+
+    /// one tower + projector call over images (back to back): each image's tokens, and its tower output
+    void vis_group(const std::vector<d1_image>& imgs, const std::vector<size_t>& idx, std::vector<buffer<bf16>>& out,
+                   std::vector<std::vector<float>>* tower) {
+        const int nt = host_threads();
+        std::vector<vis_img> V;
+        uint32_t R = 0;
+        size_t q_el = 0, kv_el = 0;
+        for (size_t j : idx) {
+            vis_img v;
+            v.gh = (uint32_t)imgs[j].grid_h; v.gw = (uint32_t)imgs[j].grid_w;
+            v.r0 = R; v.n = v.gh * v.gw;
+            v.Lp = (v.n + 127) / 128 * 128;
+            v.Lh = ((v.n + 1) / 2 + d1_attn::ROWS - 1) / d1_attn::ROWS * d1_attn::ROWS;
+            v.q0 = q_el; v.kv0 = kv_el;
+            q_el += (size_t)2 * v.Lh * 2048;
+            kv_el += (size_t)2 * 2 * v.Lp * 512;
+            R += v.n;
+            V.push_back(v);
+        }
+        const uint32_t Rp = (R + 511) / 512 * 512, T4 = R / 4, Tp = (T4 + 511) / 512 * 512;
+        vis_grow(Rp, Tp);
+        if (q_el > v_qcap) { v_qcap = q_el; vq = bo_maker.create_bo_buffer<bf16>(q_el); vo = bo_maker.create_bo_buffer<bf16>(q_el); }
+        if (kv_el > v_kvcap) {
+            v_kvcap = kv_el;
+            vkv = bo_maker.create_bo_buffer<bf16>(kv_el);
+            vkvp = bo_maker.create_bo_buffer<uint8_t>(kv_el * 9 / 8);
+        }
+        // per row: image, raster position, RoPE cos / sin [32]
+        std::vector<int> row_img(Rp, -1), row_h(Rp, 0), row_w(Rp, 0);
+        std::vector<float> rc((size_t)R * 32), rs((size_t)R * 32);
+        for (size_t b = 0; b < V.size(); b++) {
+            const vis_img& v = V[b];
+            #pragma omp parallel for num_threads(nt) schedule(static)
+            for (int p = 0; p < (int)v.n; p++) {
+                const uint32_t blk = (uint32_t)p / 4;
+                const uint32_t h = 2 * (blk / (v.gw / 2)) + ((uint32_t)p % 4) / 2, w = 2 * (blk % (v.gw / 2)) + (uint32_t)p % 2;
+                const uint32_t r = v.r0 + p;
+                row_img[r] = (int)b; row_h[r] = (int)h; row_w[r] = (int)w;
+                for (int i = 0; i < 32; i++) {
+                    const float a = (float)(i < 16 ? h : w) * v_inv[i % 16];
+                    rc[(size_t)r * 32 + i] = std::cos(a);
+                    rs[(size_t)r * 32 + i] = std::sin(a);
+                }
+            }
+        }
+        auto vrow = [](const vis_img& v, uint32_t h, uint32_t w) {
+            return v.r0 + ((h / 2) * (v.gw / 2) + w / 2) * 4 + (h % 2) * 2 + w % 2;
+        };
+
+        // patch embedding + embedding norm
+        {
+            uint16_t* P = VS.data();
+            for (size_t b = 0; b < V.size(); b++)
+                std::memcpy(P + (size_t)V[b].r0 * VPATCH, imgs[idx[b]].patches, (size_t)V[b].n * VPATCH * 2);
+            std::fill(P + (size_t)R * VPATCH, P + (size_t)Rp * VPATCH, (uint16_t)0);
+            vis_pack(P, VPATCH, Rp);
+        }
+        T.tick("v_prep");
+        for (uint32_t c0 = 0; c0 < Rp; c0 += CHUNK) {
+            const uint32_t rows = std::min(CHUNK, Rp - c0);
+            vmm(V_PATCH, vw_patch, VPATCH, c0, rows);
+            y_in.sync_range_from_device_exact(0, (size_t)rows * VD * 2);
+            const uint16_t* y = u16p(y_in.data());
+            #pragma omp parallel for num_threads(nt) schedule(static)
+            for (int i = 0; i < (int)rows; i++) {
+                float* x = &VX[(size_t)(c0 + i) * VD];
+                if (c0 + i >= R) { std::fill(x, x + VD, 0.0f); continue; }
+                // fp32 normalize, bf16 round, then the weight (the reference's RMSNorm)
+                const uint16_t* yr = y + (size_t)i * VD;
+                const __m512 r = _mm512_set1_ps(1.0f / std::sqrt(sum_sq_bf(yr, VD) / (float)VD + VEPS));
+                for (uint32_t d = 0; d < VD; d += 16) {
+                    uint16_t tmp[16];
+                    st_bf(tmp, _mm512_mul_ps(ld_bf(yr + d), r));
+                    st_bf(tmp, _mm512_mul_ps(ld_bf(tmp), _mm512_loadu_ps(&v_emb_norm[d])));
+                    _mm512_storeu_ps(x + d, ld_bf(tmp));
+                }
+            }
+        }
+        T.tick("v_patch");
+
+        for (vis_layer& L : vis) {
+            vis_norm_pack(R, Rp, L.op_norm);
+            T.tick("v_norm");
+            if (!L.attn) {
+                // in_proj -> B * x (fp32) and C
+                for (uint32_t c0 = 0; c0 < Rp; c0 += CHUNK) {
+                    const uint32_t rows = std::min(CHUNK, Rp - c0);
+                    vmm(V_CONV_IN, L.w_in, VD, c0, rows);
+                    y_in.sync_range_from_device_exact(0, (size_t)rows * 3 * VD * 2);
+                    T.tick("v_mm_in");
+                    const uint16_t* y = u16p(y_in.data());
+                    #pragma omp parallel for num_threads(nt) schedule(static)
+                    for (int i = 0; i < (int)rows; i++) {
+                        if (c0 + i >= R) continue;
+                        const uint16_t* row = y + (size_t)i * 3 * VD;
+                        float* bx = &VB[(size_t)(c0 + i) * VD];
+                        for (uint32_t d = 0; d < VD; d += 16)
+                            _mm512_storeu_ps(bx + d, _mm512_mul_ps(ld_bf(row + d), ld_bf(row + 2 * VD + d)));
+                        std::memcpy(&VC[(size_t)(c0 + i) * VD], row + VD, VD * 2);
+                    }
+                }
+                // 3 x 3 depthwise conv over each image's grid (zero outside), times C
+                #pragma omp parallel for num_threads(nt) schedule(static)
+                for (int r = 0; r < (int)Rp; r++) {
+                    uint16_t* h = &VH[(size_t)r * VD];
+                    if (row_img[r] < 0) { std::fill(h, h + VD, (uint16_t)0); continue; }
+                    const vis_img& v = V[row_img[r]];
+                    const int y0 = row_h[r], x0 = row_w[r];
+                    const float* nb[9];
+                    for (int k = 0; k < 9; k++) {
+                        const int yy = y0 + k / 3 - 1, xx = x0 + k % 3 - 1;
+                        nb[k] = yy < 0 || xx < 0 || yy >= (int)v.gh || xx >= (int)v.gw ? nullptr
+                                : &VB[(size_t)vrow(v, (uint32_t)yy, (uint32_t)xx) * VD];
+                    }
+                    const uint16_t* C = &VC[(size_t)r * VD];
+                    for (uint32_t d = 0; d < VD; d += 16) {
+                        __m512 acc = _mm512_setzero_ps();
+                        for (int k = 0; k < 9; k++)
+                            if (nb[k]) acc = _mm512_fmadd_ps(_mm512_loadu_ps(&L.taps[(size_t)k * VD + d]), _mm512_loadu_ps(nb[k] + d), acc);
+                        st_bf(h + d, _mm512_mul_ps(acc, ld_bf(C + d)));
+                    }
+                }
+                vis_pack(VH.data(), VD, Rp);
+                T.tick("v_conv");
+            } else {
+                vis_attention(L, V, R, Rp, row_img, rc, rs);
+            }
+            for (uint32_t c0 = 0; c0 < Rp; c0 += CHUNK) {
+                const uint32_t rows = std::min(CHUNK, Rp - c0);
+                vmm(V_O, L.w_o, VD, c0, rows);
+                vis_residual(c0, rows, R);
+            }
+            T.tick("v_mm_o");
+            vis_norm_pack(R, Rp, L.ffn_norm);
+            for (uint32_t c0 = 0; c0 < Rp; c0 += CHUNK) {
+                const uint32_t rows = std::min(CHUNK, Rp - c0);
+                vmm(V_GLU, L.w_glu, VD, c0, rows);
+                vmm(V_DOWN, L.w_down, VI, c0, rows);
+                vis_residual(c0, rows, R);
+            }
+            T.tick("v_ffn");
+        }
+        if (tower)
+            for (size_t b = 0; b < V.size(); b++)
+                (*tower)[idx[b]].assign(VX.begin() + (size_t)V[b].r0 * VD, VX.begin() + (size_t)(V[b].r0 + V[b].n) * VD);
+
+        // projector: LayerNorm per patch, a merge block's 4 patches per token, linear_1 + GELU, linear_2
+        uint16_t* P = VS.data();
+        #pragma omp parallel for num_threads(nt) schedule(static)
+        for (int r = 0; r < (int)Tp * 4; r++) {
+            uint16_t* o = P + (size_t)r * VD;
+            if ((uint32_t)r >= R) { std::fill(o, o + VD, (uint16_t)0); continue; }
+            const float* x = &VX[(size_t)r * VD];
+            float mean = 0, var = 0;
+            for (uint32_t d = 0; d < VD; d++) mean += x[d];
+            mean /= VD;
+            for (uint32_t d = 0; d < VD; d++) var += (x[d] - mean) * (x[d] - mean);
+            const float inv = 1.0f / std::sqrt(var / VD + VLN_EPS);
+            for (uint32_t d = 0; d < VD; d++) o[d] = f2bf((x[d] - mean) * inv * v_ln_w[d] + v_ln_b[d]);
+        }
+        vis_pack(P, VMERGED, Tp);
+        T.tick("v_ln");
+        for (uint32_t c0 = 0; c0 < Tp; c0 += CHUNK) {
+            const uint32_t rows = std::min(CHUNK, Tp - c0);
+            vmm(V_P1, vw_p1, VMERGED, c0, rows);
+            y_in.sync_range_from_device_exact(0, (size_t)rows * VPROJ * 2);
+            const uint16_t* y = u16p(y_in.data());
+            // GELU(linear_1 + b1) rewrites this chunk's rows of vxp (linear_2 has the same Din)
+            #pragma omp parallel for num_threads(nt) schedule(static)
+            for (int i = 0; i < (int)rows; i++) {
+                uint16_t* o = P + (size_t)(c0 + i) * VPROJ;
+                for (uint32_t d = 0; d < VPROJ; d++) {
+                    const float v = c0 + i < T4 ? bf2f(f2bf(bf2f(y[(size_t)i * VPROJ + d]) + v_b1[d])) : 0.0f;
+                    o[d] = f2bf(0.5f * v * (1.0f + std::erf(v * 0.70710678118654752f)));
+                }
+            }
+            #pragma omp parallel for num_threads(nt) schedule(static)
+            for (int g = 0; g < (int)rows / 8; g++)
+                d1_acc16::pack_group(vxp.data() + d1_acc16::x_bytes(c0 + 8 * g, VPROJ), P + (size_t)(c0 + 8 * g) * VPROJ, VPROJ, VPROJ);
+        }
+        T.tick("v_p1");
+        for (size_t b = 0; b < V.size(); b++) out[idx[b]] = buffer<bf16>((size_t)(V[b].n / 4) * D);
+        for (uint32_t c0 = 0; c0 < Tp; c0 += CHUNK) {
+            const uint32_t rows = std::min(CHUNK, Tp - c0);
+            vmm(V_P2, vw_p2, VPROJ, c0, rows);
+            y_in.sync_range_from_device_exact(0, (size_t)rows * D * 2);
+            const uint16_t* y = u16p(y_in.data());
+            for (size_t b = 0; b < V.size(); b++) {
+                const uint32_t t0 = V[b].r0 / 4, tn = V[b].n / 4;
+                uint16_t* ob = u16p(out[idx[b]].data());
+                const uint32_t lo = std::max(t0, c0), hi = std::min(t0 + tn, c0 + rows);
+                #pragma omp parallel for num_threads(nt) schedule(static)
+                for (int t = (int)lo; t < (int)hi; t++) {
+                    const uint16_t* yr = y + (size_t)(t - c0) * D;
+                    uint16_t* orow = ob + (size_t)(t - t0) * D;
+                    for (uint32_t d = 0; d < D; d += 16) st_bf(orow + d, _mm512_add_ps(ld_bf(yr + d), _mm512_loadu_ps(&v_b2[d])));
+                }
+            }
+        }
+        T.tick("v_p2");
+    }
+
+    void vis_attention(vis_layer& L, const std::vector<vis_img>& V, uint32_t R, uint32_t Rp, const std::vector<int>& row_img,
+                       const std::vector<float>& rc, const std::vector<float>& rs) {
+        const int nt = host_threads();
+        const uint32_t DQ = VNH * VHD, DK = VNKV * VHD;
+        // q / k: rmsnorm per head (fp32, bf16 round, weight), then RoPE over the pairs (i, i + 32)
+        auto norm_rope = [&](uint16_t* y, const uint16_t* x, const float* w, const float* cs, const float* sn) {
+            float a[64];
+            float ss = 0;
+            for (int i = 0; i < 64; i++) { a[i] = bf2f(x[i]); ss += a[i] * a[i]; }
+            const float r = 1.0f / std::sqrt(ss / 64.0f + VEPS);
+            for (int i = 0; i < 64; i++) a[i] = bf2f(f2bf(bf2f(f2bf(a[i] * r)) * w[i]));
+            for (int i = 0; i < 32; i++) {
+                y[i] = f2bf(a[i] * cs[i] - a[i + 32] * sn[i]);
+                y[i + 32] = f2bf(a[i + 32] * cs[i] + a[i] * sn[i]);
+            }
+        };
+        for (uint32_t c0 = 0; c0 < Rp; c0 += CHUNK) {
+            const uint32_t rows = std::min(CHUNK, Rp - c0);
+            vmm(V_QKV, L.w_in, VD, c0, rows);
+            y_in.sync_range_from_device_exact(0, (size_t)rows * (DQ + 2 * DK) * 2);
+            T.tick("v_mm_qkv");
+            const uint16_t* y = u16p(y_in.data());
+            #pragma omp parallel for num_threads(nt) schedule(static)
+            for (int i = 0; i < (int)rows; i++) {
+                const uint32_t r = c0 + i;
+                if (r >= R) continue;
+                const uint16_t* row = y + (size_t)i * (DQ + 2 * DK);
+                const float* cs = &rc[(size_t)r * 32];
+                const float* sn = &rs[(size_t)r * 32];
+                for (uint32_t h = 0; h < VNH; h++) norm_rope(&VQ[(size_t)r * DQ + h * VHD], row + h * VHD, L.q_norm.data(), cs, sn);
+                for (uint32_t h = 0; h < VNKV; h++) norm_rope(&VK[(size_t)r * DK + h * VHD], row + DQ + h * VHD, L.k_norm.data(), cs, sn);
+                std::memcpy(&VV[(size_t)r * DK], row + DQ + DK, DK * 2);
+            }
+        }
+        // call c of an image holds KV heads 4 c + s in slots s; q slot 4 s + 2 half + t is q head 2 (4 c + s) + t
+        // at patch half Lh + row
+        uint16_t* qh = u16p(vq.data());
+        uint16_t* kh = u16p(vkv.data());
+        for (const vis_img& v : V) {
+            #pragma omp parallel for num_threads(nt) schedule(static)
+            for (int ci = 0; ci < (int)(2 * v.Lh); ci++) {
+                const uint32_t c = (uint32_t)ci / v.Lh, i = (uint32_t)ci % v.Lh;
+                uint16_t* qr = qh + v.q0 + ((size_t)c * v.Lh + i) * 2048;
+                std::fill(qr, qr + 2048, (uint16_t)0);
+                for (uint32_t s = 0; s < 4; s++)
+                    for (uint32_t half = 0; half < 2; half++) {
+                        const uint32_t p = half * v.Lh + i;
+                        if (p >= v.n) continue;
+                        for (uint32_t t = 0; t < 2; t++)
+                            std::memcpy(qr + (4 * s + 2 * half + t) * 128, &VQ[(size_t)(v.r0 + p) * DQ + (2 * (4 * c + s) + t) * VHD], VHD * 2);
+                    }
+            }
+            #pragma omp parallel for num_threads(nt) schedule(static)
+            for (int cp = 0; cp < (int)(2 * v.Lp); cp++) {
+                const uint32_t c = (uint32_t)cp / v.Lp, p = (uint32_t)cp % v.Lp;
+                uint16_t* kr = kh + v.kv0 + (size_t)c * 2 * v.Lp * 512 + (size_t)p * 512;
+                uint16_t* vr = kr + (size_t)v.Lp * 512;
+                std::fill(kr, kr + 512, (uint16_t)0);
+                std::fill(vr, vr + 512, (uint16_t)0);
+                if (p >= v.n) continue;
+                for (uint32_t s = 0; s < 4; s++) {
+                    std::memcpy(kr + s * 128, &VK[(size_t)(v.r0 + p) * DK + (4 * c + s) * VHD], VHD * 2);
+                    std::memcpy(vr + s * 128, &VV[(size_t)(v.r0 + p) * DK + (4 * c + s) * VHD], VHD * 2);
+                }
+            }
+        }
+        const size_t q_el = V.back().q0 + (size_t)2 * V.back().Lh * 2048, kv_el = V.back().kv0 + (size_t)4 * V.back().Lp * 512;
+        vq.sync_range_to_device_exact(0, q_el * 2);
+        {
+            std::vector<std::array<uint32_t, 3>> jobs;   // (image, call, 16-key block)
+            for (uint32_t b = 0; b < V.size(); b++)
+                for (uint32_t c = 0; c < 2; c++)
+                    for (uint32_t k = 0; k < V[b].Lp / 16; k++) jobs.push_back({b, c, k});
+            #pragma omp parallel for num_threads(nt) schedule(static)
+            for (int j = 0; j < (int)jobs.size(); j++) {
+                const vis_img& v = V[jobs[j][0]];
+                const size_t e = v.kv0 + (size_t)jobs[j][1] * 2 * v.Lp * 512;
+                d1_attn::pack_kv(vkvp.data() + e * 9 / 8, kh + e, kh + e + (size_t)v.Lp * 512, (int)v.Lp,
+                                 (int)jobs[j][2], (int)jobs[j][2] + 1);
+            }
+        }
+        vkvp.sync_range_to_device_exact(0, kv_el * 9 / 8);
+        T.tick("v_qk_rope");
+#if !defined(FLM_USE_HRX)
+        std::vector<d1_launch::hop> hops(1);
+        hops[0].to = "mm_then_attn";
+        auto flush = [&]() {
+            if (hops[0].runs.empty()) return;
+            ll.window(mm_mgr, hops, "attn_then_mm");
+            hops[0].runs.clear();
+        };
+#endif
+        for (const vis_img& v : V)
+            for (uint32_t c = 0; c < 2; c++) {
+                npu_app& a = vattn_app((int)v.n, v.Lh, v.Lp);
+                const size_t qo = (v.q0 + (size_t)c * v.Lh * 2048) * 2;
+                const bound_arg ob{&vo, qo}, qb{&vq, qo}, kb{&vkvp, (v.kv0 + (size_t)c * 2 * v.Lp * 512) * 9 / 8};
+#if !defined(FLM_USE_HRX)
+                if (ll.ready) {
+                    hops[0].runs.push_back(a.create_run(ob, qb, kb));
+                    if (hops[0].runs.size() == 16) flush();
+                    continue;
+                }
+#endif
+                a(ob, qb, kb);
+            }
+#if !defined(FLM_USE_HRX)
+        flush();
+#endif
+        vo.sync_range_from_device_exact(0, q_el * 2);
+        T.tick("v_attn");
+        const uint16_t* oh = u16p(vo.data());
+        #pragma omp parallel for num_threads(nt) schedule(static)
+        for (int r = 0; r < (int)Rp; r++) {
+            uint16_t* h = &VH[(size_t)r * VD];
+            if (row_img[r] < 0) { std::fill(h, h + VD, (uint16_t)0); continue; }
+            const vis_img& v = V[row_img[r]];
+            const uint32_t p = r - v.r0, half = p >= v.Lh, i = p - half * v.Lh;
+            for (uint32_t hq = 0; hq < VNH; hq++) {
+                const uint32_t k = hq / 2, c = k / 4, s = k % 4, t = hq % 2;
+                std::memcpy(h + hq * VHD, oh + v.q0 + ((size_t)c * v.Lh + i) * 2048 + (4 * s + 2 * half + t) * 128, VHD * 2);
+            }
+        }
+        vis_pack(VH.data(), VD, Rp);
+        T.tick("v_o_gather");
+    }
+
+    std::vector<buffer<bf16>> encode_images(const std::vector<d1_image>& imgs, std::vector<std::vector<float>>* tower) {
+        if (vis.empty()) throw std::runtime_error("d1_npu: the vision tower is not loaded");
+        for (const d1_image& im : imgs)
+            if (!im.patches || im.grid_h < 2 || im.grid_w < 2 || im.grid_h % 2 || im.grid_w % 2 ||
+                (size_t)im.grid_h * im.grid_w > VIS_GROUP)
+                throw std::invalid_argument("d1_npu: bad image grid");
+        std::vector<buffer<bf16>> out(imgs.size());
+        if (tower) tower->assign(imgs.size(), {});
+        d1_array_lock array(ll.ready);
+        T.start();
+        size_t patches = 0, n = 0;
+        std::vector<size_t> group;
+        for (size_t j = 0; j < imgs.size(); j++) {
+            const size_t np = (size_t)imgs[j].grid_h * imgs[j].grid_w;
+            if (!group.empty() && n + np > VIS_GROUP) { vis_group(imgs, group, out, tower); group.clear(); n = 0; }
+            group.push_back(j);
+            n += np;
+            patches += np;
+        }
+        if (!group.empty()) vis_group(imgs, group, out, tower);
+        T.print((int)patches, (int)patches / 4);
+        return out;
     }
 };
 
@@ -635,3 +1269,8 @@ buffer<bf16> d1_npu::encode(const std::vector<int>& ids, void* payload) {
 int d1_npu::max_length() { return _impl->max_len; }
 int d1_npu::hidden_size() { return (int)_impl->D; }
 const bf16* d1_npu::embedding_row(int id) const { return _impl->emb.data() + (size_t)id * _impl->D; }
+void d1_npu::load_vision(const std::string& path) { _impl->load_vision(path); }
+bool d1_npu::has_vision() const { return !_impl->vis.empty(); }
+std::vector<buffer<bf16>> d1_npu::encode_images(const std::vector<d1_image>& images, std::vector<std::vector<float>>* tower) {
+    return _impl->encode_images(images, tower);
+}

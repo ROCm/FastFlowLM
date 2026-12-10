@@ -8,9 +8,9 @@
 #include "common.h"
 #include <math.h>
 
-// exp(s - max) fused with the 16x16 -> 8x8x4 reordering that _attn_fv/calculate_l
+// exp(s - max) fused with the 16x16 -> 8x8x4 reordering that s_to_bfp / fv_bfp / calculate_l
 // expect, so S is read and written once instead of twice.
-// S is [8 K sub-chunks][lq q rows][lk], and _attn_qk emits it as NG stacked
+// S is [8 K sub-chunks][lq q rows][lk], and qk_bfp emits it as NG stacked
 // copies of the same 256-element pattern, so we walk it 256 elements at a time.
 void apply_softmax_and_reorder(
     bf16*__restrict pS,
@@ -140,6 +140,14 @@ void apply_set_mask_and_get_max(
     const int* hi,
     int pointer_block_inner_k_current
 ){
+    if (pointer_block_inner_k_current + lk <= S) {
+        for (int i = 0; i < lq; i += 4) {
+            aie::store_v(m, aie::max(aie::load_v<64>(m), aie::load_v<64>(pS)));
+            pS += 4 * lk;
+            m += 4 * lk;
+        }
+        return;
+    }
     alignas(aie::vector_decl_align) int idx_buf[16];
     for (int z = 0; z < 16; z++) idx_buf[z] = z;
     aie::vector<int, lk> key_vec = aie::add(aie::broadcast<int, lk>(pointer_block_inner_k_current), aie::load_v<16>(idx_buf));
@@ -238,177 +246,6 @@ void calculate_y(float* y, float* c) {
     }
 }
 
-template <typename T_in, typename T_out, unsigned rowA, unsigned colA, unsigned colB, unsigned r, unsigned s, unsigned t>
-void _attn_fv(T_out *__restrict pY, T_in *__restrict pS, T_in *__restrict pV) {
-    using MMUL = aie::mmul<r, s, t, T_in, T_in, accauto>;
-
-    // load S and reorder s from 16 x 16 to 8 x 8 x 4
-    aie::vector<T_in, 64> S0 = aie::load_v<64>(pS);
-    aie::vector<T_in, 64> S1 = aie::load_v<64>(pS + 64);
-    aie::vector<T_in, 64> S2 = aie::load_v<64>(pS + 128);
-    aie::vector<T_in, 64> S3 = aie::load_v<64>(pS + 192);
-
-    T_out *__restrict pY1 = pY;
-    T_out *__restrict pY2 = pY + colB * MMUL::size_C;
-
-    for (unsigned j = 0; j < colB; j += 2)
-    {
-        T_in *__restrict pV1 = pV + j * MMUL::size_B * colA;
-        T_in *__restrict pV2 = pV + (j + 1) * MMUL::size_B * colA;
-
-        aie::vector<T_in, MMUL::size_B> V0 = aie::load_v<MMUL::size_B>(pV1);
-        pV1 += MMUL::size_B;
-        aie::vector<T_in, MMUL::size_B> V1 = aie::load_v<MMUL::size_B>(pV2);
-        pV2 += MMUL::size_B;
-
-        aie::vector<T_out, MMUL::size_C> acc_Y00 = aie::load_v<MMUL::size_C>(pY1);
-        aie::vector<T_out, MMUL::size_C> acc_Y01 = aie::load_v<MMUL::size_C>(pY1 + MMUL::size_C);
-        aie::vector<T_out, MMUL::size_C> acc_Y10 = aie::load_v<MMUL::size_C>(pY2);
-        aie::vector<T_out, MMUL::size_C> acc_Y11 = aie::load_v<MMUL::size_C>(pY2 + MMUL::size_C);
-
-        MMUL Y00(acc_Y00);
-        MMUL Y01(acc_Y01);
-        MMUL Y10(acc_Y10);
-        MMUL Y11(acc_Y11);
-
-        Y00.mac(S0, V0);
-        Y01.mac(S0, V1);
-        Y10.mac(S2, V0);
-        Y11.mac(S2, V1);
-
-        V0 = aie::load_v<MMUL::size_B>(pV1);
-        pV1 += MMUL::size_B;
-        V1 = aie::load_v<MMUL::size_B>(pV2);
-        pV2 += MMUL::size_B;
-
-        Y00.mac(S1, V0);
-        Y01.mac(S1, V1);
-        Y10.mac(S3, V0);
-        Y11.mac(S3, V1);
-
-        aie::store_v(pY1, Y00.template to_vector<T_out>());
-        pY1 += MMUL::size_C;
-        aie::store_v(pY1, Y01.template to_vector<T_out>());
-        pY1 += MMUL::size_C;
-        aie::store_v(pY2, Y10.template to_vector<T_out>());
-        pY2 += MMUL::size_C;
-        aie::store_v(pY2, Y11.template to_vector<T_out>());
-        pY2 += MMUL::size_C;
-    }
-}
-
-template <typename T_in, typename T_out, unsigned rowA, unsigned colA, unsigned colB, unsigned r, unsigned s, unsigned t>
-void _attn_qk(T_out *__restrict pS, T_in *__restrict pQ, T_in *__restrict pK) {
-    using MMUL = aie::mmul<r, s, t, T_in, T_in, accauto>;
-
-    for (unsigned z = 0; z < rowA; z += 2){
-        T_out *__restrict pS1 = pS + (z * colB + 0) * MMUL::size_C;
-        T_out *__restrict pS2 = pS + ((z + 1) * colB + 0) * MMUL::size_C;
-
-        for (unsigned j = 0; j < colB; j += 2){
-            const T_in *__restrict pQ1 = pQ + (z * colA + 0) * MMUL::size_A;
-            const T_in *__restrict pQ2 = pQ + ((z + 1) * colA + 0) * MMUL::size_A;
-            const T_in *__restrict pK1 = pK + (0 * colB + j) * MMUL::size_B;
-            const T_in *__restrict pK2 = pK + (0 * colB + (j + 1)) * MMUL::size_B;
-
-#if defined(__chess__)
-            aie::vector<T_in, MMUL::size_A> Q0 = aie::load_v<MMUL::size_A>(pQ1);
-            pQ1 += MMUL::size_A;
-            aie::vector<T_in, MMUL::size_A> Q1 = aie::load_v<MMUL::size_A>(pQ2);
-            pQ2 += MMUL::size_A;
-            aie::vector<T_in, MMUL::size_B> K00 = aie::load_v<MMUL::size_B>(pK1);
-            aie::vector<T_in, MMUL::size_B> K0 = aie::transpose(K00, 8, 8);
-            pK1 += MMUL::size_B * colB;
-            aie::vector<T_in, MMUL::size_B> K01 = aie::load_v<MMUL::size_B>(pK2);
-            aie::vector<T_in, MMUL::size_B> K1 = aie::transpose(K01, 8, 8);
-            pK2 += MMUL::size_B * colB;
-
-            aie::vector<T_out, MMUL::size_C> acc_C00 = aie::zeros<T_out, MMUL::size_C>(); 
-            aie::vector<T_out, MMUL::size_C> acc_C01 = aie::zeros<T_out, MMUL::size_C>();
-            aie::vector<T_out, MMUL::size_C> acc_C10 = aie::zeros<T_out, MMUL::size_C>();
-            aie::vector<T_out, MMUL::size_C> acc_C11 = aie::zeros<T_out, MMUL::size_C>();
-
-            MMUL C00(acc_C00);
-            MMUL C01(acc_C01);
-            MMUL C10(acc_C10);
-            MMUL C11(acc_C11);
-
-            C00.mac(Q0, K0);
-            C01.mac(Q0, K1);
-            C10.mac(Q1, K0);
-            C11.mac(Q1, K1);
-
-            for (unsigned i = 1; i < colA; ++i){
-                Q0 = aie::load_v<MMUL::size_A>(pQ1);
-                pQ1 += MMUL::size_A;
-                Q1 = aie::load_v<MMUL::size_A>(pQ2);
-                pQ2 += MMUL::size_A;
-                K00 = aie::load_v<MMUL::size_B>(pK1);
-                K0 = aie::transpose(K00, 8, 8);
-                pK1 += MMUL::size_B * colB;
-                K01 = aie::load_v<MMUL::size_B>(pK2);
-                K1 = aie::transpose(K01, 8, 8);
-                pK2 += MMUL::size_B * colB;
-
-                C00.mac(Q0, K0);
-                C01.mac(Q0, K1);
-                C10.mac(Q1, K0);
-                C11.mac(Q1, K1);
-            }
-#else
-            // Peano-only: run the 4 accumulators as two K-passes instead of one
-            // 4-accumulator loop. Xilinx/llvm-aie#1066: this loop is
-            // register-footprint-bound (~9 of 12 X regs live), which is what stops
-            // the post-pipeliner from overlapping iterations. Each pass keeps only
-            // Q0/Q1 and ONE K operand live. Every accumulator still sees exactly the
-            // same MAC sequence in the same order, so the result is bit-identical.
-            aie::vector<T_out, MMUL::size_C> zc = aie::zeros<T_out, MMUL::size_C>();
-            MMUL C00(zc); MMUL C01(zc); MMUL C10(zc); MMUL C11(zc);
-            {   // pass 1: C00, C10  <- K0
-                const T_in *__restrict qa = pQ1;
-                const T_in *__restrict qb = pQ2;
-                const T_in *__restrict ka = pK1;
-                for (unsigned i = 0; i < colA; ++i){
-                    aie::vector<T_in, MMUL::size_A> A0 = aie::load_v<MMUL::size_A>(qa); qa += MMUL::size_A;
-                    aie::vector<T_in, MMUL::size_A> A1 = aie::load_v<MMUL::size_A>(qb); qb += MMUL::size_A;
-                    aie::vector<T_in, MMUL::size_B> B0 = aie::transpose(aie::load_v<MMUL::size_B>(ka), 8, 8); ka += MMUL::size_B * colB;
-                    C00.mac(A0, B0);
-                    C10.mac(A1, B0);
-                }
-            }
-            {   // pass 2: C01, C11  <- K1
-                const T_in *__restrict qa = pQ1;
-                const T_in *__restrict qb = pQ2;
-                const T_in *__restrict kb = pK2;
-                for (unsigned i = 0; i < colA; ++i){
-                    aie::vector<T_in, MMUL::size_A> A0 = aie::load_v<MMUL::size_A>(qa); qa += MMUL::size_A;
-                    aie::vector<T_in, MMUL::size_A> A1 = aie::load_v<MMUL::size_A>(qb); qb += MMUL::size_A;
-                    aie::vector<T_in, MMUL::size_B> B1 = aie::transpose(aie::load_v<MMUL::size_B>(kb), 8, 8); kb += MMUL::size_B * colB;
-                    C01.mac(A0, B1);
-                    C11.mac(A1, B1);
-                }
-            }
-#endif
-            auto mout0 = aie::interleave_zip(C00.template to_vector<T_out>(), C01.template to_vector<T_out>(), 8);
-            auto mout1 = aie::interleave_zip(C10.template to_vector<T_out>(), C11.template to_vector<T_out>(), 8);
-
-            auto mout2 = aie::mul(mout0.first, (T_out)scale).template to_vector<T_out>(0);
-            auto mout3 = aie::mul(mout0.second, (T_out)scale).template to_vector<T_out>(0);
-            auto mout4 = aie::mul(mout1.first, (T_out)scale).template to_vector<T_out>(0);
-            auto mout5 = aie::mul(mout1.second, (T_out)scale).template to_vector<T_out>(0);
-
-            aie::store_v(pS1, mout2);
-            pS1 += MMUL::size_C;
-            aie::store_v(pS1, mout3);
-            pS1 += MMUL::size_C;
-            aie::store_v(pS2, mout4);
-            pS2 += MMUL::size_C;
-            aie::store_v(pS2, mout5);
-            pS2 += MMUL::size_C;
-        }
-    }
-}
-
 void scale_div_aie(bf16* o, bf16 *l, float *y) {
     constexpr int vec_factor = 64;
 
@@ -430,4 +267,79 @@ void scale_div_aie(bf16* o, bf16 *l, float *y) {
     aie::accum<accfloat, vec_factor> AL00 = aie::mul(Y00_acc.template to_vector<bf16>(), LL00);
     aie::store_v(o, AL00.template to_vector<bf16>());
 }
+
+// Native bfp16 qk / fv. A bf16 aie::mmul under AIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16 converts both
+// operands to bfp16 on every mac (and transposes B first): 2 conversions per 8x8x8 mac. Here every operand
+// tile is converted once into a bfp16 buffer (72 B tiles) and the macs read it directly. The tiles and the
+// order of the macs are the ones the emulated mmul uses, so the scores and the output do not change.
+static constexpr int BFP_TILE = 72;
+
+static inline aie::accum<accfloat, 64> bf_acc(const bf16 *p) {
+    return aie::accum<accfloat, 64>(aie::load_v<64>(p));
+}
+
+// q (this core's lq x dh, tiles [z lq/8][i dh/8]) -> [zp lq/16][i dh/8][r 2] bfp16 A tiles
+static __attribute__((noinline)) void q_to_bfp(uint8_t *__restrict qb, const bf16 *__restrict q) {
+    aie::block_vector_output_buffer_stream<bfp16ebs8, 64> o((bfp16ebs8 *)qb);
+    for (int zp = 0; zp < lq / 16; zp++)
+        for (int i = 0; i < dh / 8; i++) {
+            o << ::to_v64bfp16ebs8(bf_acc(q + ((2 * zp) * (dh / 8) + i) * 64));
+            o << ::to_v64bfp16ebs8(bf_acc(q + ((2 * zp + 1) * (dh / 8) + i) * 64));
+        }
+}
+
+// K / V arrive from the host as bfp16 tiles (d1_attn::pack_kv): per 16-key block K as [i dh/8][j lk/8] tiles of
+// [key][dh] (the transposed B operand of mac_8x8_8x8T), then V as [j dh/8][kb lk/8] tiles of [dh][key].
+
+// S of one K sub-chunk (lq/16 groups of 4 reordered tiles) -> bfp16 A tiles, same order
+static __attribute__((noinline)) void s_to_bfp(uint8_t *__restrict sb, const bf16 *__restrict s) {
+    aie::block_vector_output_buffer_stream<bfp16ebs8, 64> o((bfp16ebs8 *)sb);
+    for (int t = 0; t < (lq / 16) * 4; t++)
+        o << ::to_v64bfp16ebs8(bf_acc(s + t * 64));
+}
+
+static __attribute__((noinline)) void qk_bfp(bf16 *__restrict pS, const uint8_t *__restrict qb, const uint8_t *__restrict kb) {
+    for (int zp = 0; zp < lq / 16; zp++) {
+        aie::accum<accfloat, 64> c00 = aie::zeros<accfloat, 64>(), c01 = c00, c10 = c00, c11 = c00;
+        aie::block_vector_input_buffer_stream<bfp16ebs8, 64> qs((const bfp16ebs8 *)(qb + zp * (dh / 8) * 2 * BFP_TILE));
+        aie::block_vector_input_buffer_stream<bfp16ebs8, 64> ks((const bfp16ebs8 *)kb);
+        for (int i = 0; i < dh / 8; i++) {
+            auto a0 = qs.pop(); auto a1 = qs.pop();
+            auto b0 = ks.pop(); auto b1 = ks.pop();
+            c00 = mac_8x8_8x8T(a0, b0, c00); c01 = mac_8x8_8x8T(a0, b1, c01);
+            c10 = mac_8x8_8x8T(a1, b0, c10); c11 = mac_8x8_8x8T(a1, b1, c11);
+        }
+        auto mout0 = aie::interleave_zip(c00.template to_vector<bf16>(), c01.template to_vector<bf16>(), 8);
+        auto mout1 = aie::interleave_zip(c10.template to_vector<bf16>(), c11.template to_vector<bf16>(), 8);
+        bf16 *p1 = pS + (2 * zp) * 2 * 64;
+        bf16 *p2 = p1 + 2 * 64;
+        aie::store_v(p1,      aie::mul(mout0.first,  (bf16)scale).template to_vector<bf16>(0));
+        aie::store_v(p1 + 64, aie::mul(mout0.second, (bf16)scale).template to_vector<bf16>(0));
+        aie::store_v(p2,      aie::mul(mout1.first,  (bf16)scale).template to_vector<bf16>(0));
+        aie::store_v(p2 + 64, aie::mul(mout1.second, (bf16)scale).template to_vector<bf16>(0));
+    }
+}
+
+// y[16 rows of group g][dh] += S tiles (4, bfp16) x V block (bfp16, [j][kb])
+static __attribute__((noinline)) void fv_bfp(float *__restrict pY, const uint8_t *__restrict sb, const uint8_t *__restrict vb) {
+    aie::block_vector_input_buffer_stream<bfp16ebs8, 64> ss((const bfp16ebs8 *)sb);
+    auto s0 = ss.pop(); auto s1 = ss.pop(); auto s2 = ss.pop(); auto s3 = ss.pop();
+    aie::block_vector_input_buffer_stream<bfp16ebs8, 64> vs((const bfp16ebs8 *)vb);
+    float *__restrict pY1 = pY;
+    float *__restrict pY2 = pY + (dh / 8) * 64;
+    for (int j = 0; j < dh / 8; j += 2) {
+        auto v00 = vs.pop(); auto v01 = vs.pop(); auto v10 = vs.pop(); auto v11 = vs.pop();
+        aie::accum<accfloat, 64> y00, y01, y10, y11;
+        y00.from_vector(aie::load_v<64>(pY1)); y01.from_vector(aie::load_v<64>(pY1 + 64));
+        y10.from_vector(aie::load_v<64>(pY2)); y11.from_vector(aie::load_v<64>(pY2 + 64));
+        y00 = mac_8x8_8x8T(s0, v00, y00); y01 = mac_8x8_8x8T(s0, v10, y01);
+        y10 = mac_8x8_8x8T(s2, v00, y10); y11 = mac_8x8_8x8T(s2, v10, y11);
+        y00 = mac_8x8_8x8T(s1, v01, y00); y01 = mac_8x8_8x8T(s1, v11, y01);
+        y10 = mac_8x8_8x8T(s3, v01, y10); y11 = mac_8x8_8x8T(s3, v11, y11);
+        aie::store_v(pY1, y00.template to_vector<float>()); aie::store_v(pY1 + 64, y01.template to_vector<float>());
+        aie::store_v(pY2, y10.template to_vector<float>()); aie::store_v(pY2 + 64, y11.template to_vector<float>());
+        pY1 += 128; pY2 += 128;
+    }
+}
+
 #endif

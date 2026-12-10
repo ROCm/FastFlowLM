@@ -24,11 +24,11 @@ def flow_arch():
     total_cols = 8
     total_rows = 4
     d = 128
-    lq = 16
+    lq = 32
     lk = 16
     lk_mt = 128
-    lq_mt = 64
-    lq_ct = 32
+    lq_mt = 128
+    lq_ct = 64
 
     q_dtype = np.dtype[bfloat16]
     k_dtype = np.dtype[bfloat16]
@@ -43,9 +43,10 @@ def flow_arch():
 
             mctx = mlir_context()
             q_ty = mctx.data_ty('q_ty', (lq_ct, d), q_dtype)
-            in_ty = mctx.data_ty('in_ty', (lk, d), k_dtype) 
+            # K / V come in host-packed bfp16: a 16-key block is 32 tiles of 72 B (9 B per 8 values), held as bf16
+            in_ty = mctx.data_ty('in_ty', (lk, d * 9 // 16), k_dtype)
             q_mem_ty = mctx.data_ty('q_mem_ty', (lq_mt * 2, d), q_dtype)
-            in_mem_ty = mctx.data_ty('in_mem_ty', (lk_mt * 2, d), k_dtype)
+            in_mem_ty = mctx.data_ty('in_mem_ty', (lk_mt * 2, d * 9 // 16), k_dtype)
 
             o_ty = mctx.data_ty('o_ty', (64, ), o_dtype)
             o_mem_ty = mctx.data_ty('o_mem_ty', (lq * 4, d), o_dtype)

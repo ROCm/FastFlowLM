@@ -87,11 +87,14 @@ void passThrough_aie(T_in *restrict in, T_out *restrict out) {
 
 
 
-constexpr int lq = 16;
+constexpr int lq = 32;
 constexpr int lk = 16;
 constexpr int dh = 128;
 
 const float scale = 0.08838834764831843f;
+
+// 8 / log2(e): a running max this far below the true one scales the probabilities by at most 2^8
+constexpr bf16 lazy_thr = (bf16)5.5f;
 
 constexpr bf16 exp_scale = (bf16)1.4426950408889634f;
 

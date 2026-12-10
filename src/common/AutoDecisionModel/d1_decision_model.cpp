@@ -14,6 +14,8 @@
 #include <sstream>
 
 #include "AutoDecisionModel/auto_decision_model.hpp"   // DecisionReply
+#include "AutoDecisionModel/decision_image.hpp"
+#include "decision/d3_contract.hpp"                    // smart_resize, data URLs, base64
 #include "models/d1/flm/aie2p/d1_npu.hpp"
 #include "tensor_utils/q4_npu_eXpress.hpp"
 #include "tokenizer/tokenizer.hpp"
@@ -130,11 +132,108 @@ void D1DecisionModel::load_model(const std::string& model_path, bool enable_pree
         engine_->load_weights(q4nx);
     }
     hidden_ = engine_->hidden_size();
+
+    // pictures: the vision tower's weights, and the processor the package records (the one this host code is)
+    if (fs::exists(root / "vision_weight.q4nx")) {
+        namespace di = flm::decision_image;
+        const auto pc = nlohmann::json::parse(read_text(root / "processor_config.json"));
+        const auto& ip = pc.at("image_processor");
+        const bool same = ip.value("patch_size", 0) == di::PATCH_SIZE && ip.value("merge_size", 0) == di::MERGE_SIZE &&
+                          ip.value("temporal_patch_size", 0) == di::TEMPORAL_PATCH_SIZE && ip.value("resample", 0) == 3 &&
+                          ip.value("do_convert_rgb", false) && ip.value("do_resize", false) && ip.value("do_rescale", false) &&
+                          ip.value("do_normalize", false) &&
+                          std::fabs(ip.value("rescale_factor", 0.0) - 1.0 / 255.0) < 1e-12 &&
+                          ip.value("image_mean", std::vector<double>{}) == std::vector<double>{0.5, 0.5, 0.5} &&
+                          ip.value("image_std", std::vector<double>{}) == std::vector<double>{0.5, 0.5, 0.5} &&
+                          pc.value("vision_markers", true) && pc.value("image_token", std::string()) == "<|image|>";
+        if (!same) throw std::runtime_error("processor_config.json: an image processor this build does not run");
+        min_pixels_ = ip.at("size").at("shortest_edge").get<int>();
+        max_pixels_ = ip.at("size").at("longest_edge").get<int>();
+        const auto cfg_json = nlohmann::json::parse(read_text(root / "config.json"));
+        vision_max_pixels_ = cfg_json.value("d1_vision_max_pixels", vision_max_pixels_);
+        const auto image = tokenizer_->encode("<|image|>");
+        if (image.size() != 1 || tokenizer_->encode("<|vision_start|>").size() != 1 ||
+            tokenizer_->encode("<|vision_end|>").size() != 1) {
+            throw std::runtime_error("tokenizer.json: the picture markup tokens are not single tokens");
+        }
+        image_token_ = image[0];
+        engine_->load_vision((root / "vision_weight.q4nx").string());
+        vision_ = true;
+    }
     header_print("FLM", "Decision model ready: " << tag_ << ", set size " << contract_->config().set_size
-                 << ", max input " << MAX_INPUT_TOKENS << " tokens a sequence");
+                 << ", max input " << MAX_INPUT_TOKENS << " tokens a sequence" << (vision_ ? ", pictures" : ""));
 }
 
-d1::Logits D1DecisionModel::score(const d1::Plan& plan) {
+D1DecisionModel::Picture D1DecisionModel::picture(const d1::Media& m) {
+    namespace di = flm::decision_image;
+    if (!m.value.is_string()) {
+        throw d1::RequestError("a picture is a file path or base64 data (a data: URL), not " +
+                               (m.value.is_object() ? std::string("a dict") : d1::py_repr(m.value)));
+    }
+    const std::string& text = m.value.text;
+    std::string file;
+    try {
+        if (text.compare(0, 5, "data:") == 0) {
+            std::string payload;
+            flm::d3::split_data_url(text, "image", payload);
+            file = flm::d3::decode_base64(payload, MAX_IMAGE_BYTES);
+        } else if (m.source == "data") {
+            file = flm::d3::decode_base64(text, MAX_IMAGE_BYTES);
+        } else {
+            std::error_code ec;
+            const auto size = std::filesystem::file_size(text, ec);
+            if (ec) throw d1::RequestError("cannot open the picture " + text);
+            if (size > static_cast<unsigned long long>(MAX_IMAGE_BYTES)) {
+                throw d1::RequestError("the picture " + text + " has " + std::to_string(size) + " bytes; at most " +
+                                       std::to_string(MAX_IMAGE_BYTES) + " are read");
+            }
+            file = read_text(text);
+        }
+    } catch (const flm::d3::ContractError& e) {
+        throw d1::RequestError(std::string("a picture's data: ") + e.what());
+    } catch (const std::runtime_error& e) {
+        if (dynamic_cast<const d1::RequestError*>(&e)) throw;
+        throw d1::RequestError("cannot open the picture " + text);
+    }
+    image_data_t rgb;
+    if (!image_reader_.load_image_bytes(file, rgb)) {
+        throw d1::RequestError("the picture could not be decoded (send PNG, JPEG or WebP)");
+    }
+    struct Recycle {
+        ImageReader& r;
+        image_data_t& im;
+        ~Recycle() { r.recycle(im); }
+    } recycle{image_reader_, rgb};
+    const long long pixels = static_cast<long long>(rgb.width) * rgb.height;
+    if (pixels > MAX_IMAGE_SOURCE_PIXELS) {
+        throw d1::RequestError("the picture has " + std::to_string(pixels) + " pixels; at most " +
+                               std::to_string(MAX_IMAGE_SOURCE_PIXELS) + " are accepted");
+    }
+    // media.cap_pixels: at most d1_vision_max_pixels, bicubic, each side int(side * scale)
+    image_data_t capped;
+    Recycle recycle_capped{image_reader_, capped};
+    const image_data_t* src = &rgb;
+    if (pixels > vision_max_pixels_) {
+        const double scale = std::sqrt(static_cast<double>(vision_max_pixels_) / static_cast<double>(pixels));
+        const int w = std::max(1, static_cast<int>(rgb.width * scale)), h = std::max(1, static_cast<int>(rgb.height * scale));
+        const std::vector<uint8_t> px = di::pil_resize_bicubic(rgb.pixels.data(), rgb.width, rgb.height, w, h);
+        if (!image_reader_.from_rgb8(px.data(), h, w, capped)) throw d1::ContractError("could not cap a picture");
+        src = &capped;
+    }
+    // the processor: smart_resize to a multiple of 32, then the patches
+    Picture p;
+    try {
+        const auto [h, w] = flm::d3::smart_resize(src->height, src->width, di::PATCH_SIZE * di::MERGE_SIZE, min_pixels_, max_pixels_);
+        p.grid_h = h / di::PATCH_SIZE;
+        p.grid_w = w / di::PATCH_SIZE;
+    } catch (const flm::d3::ContractError& e) {
+        throw d1::RequestError(e.what());
+    }
+    if (!di::preprocess_image(*src, p.grid_h, p.grid_w, p.patches)) throw d1::ContractError("could not prepare a picture");
+    return p;
+}
+
+d1::Logits D1DecisionModel::score(const d1::Plan& plan, const MediaMap& media) {
     const size_t D = static_cast<size_t>(hidden_);
     // per sequence: the engine rows it returns (slot positions, and the state positions a read points over)
     std::vector<d1_sequence> seqs(plan.seqs.size());
@@ -155,6 +254,19 @@ d1::Logits D1DecisionModel::score(const d1::Plan& plan) {
             }
         }
         e.edges.push_back(static_cast<int>(q.question.size()));
+        // media rows: each item's markup holds one run of its token, in the order of q.media
+        size_t at = 0;
+        for (const auto& ref : q.media) {
+            const auto hit = media.find({ref.question, ref.index});
+            if (hit == media.end()) throw d1::ContractError("a media item without its rows");
+            const MediaRows& m = hit->second;
+            while (at < q.ids.size() && q.ids[at] != m.token) at++;
+            size_t end = at;
+            while (end < q.ids.size() && q.ids[end] == m.token) end++;
+            if (static_cast<int>(end - at) != m.rows) throw d1::ContractError("a media item's markup does not hold its rows");
+            e.embeds.push_back({static_cast<int>(at), m.rows, m.data});
+            at = end;
+        }
     }
     for (const auto& slot : plan.slots) {
         auto& rows = row_of.at(slot.seq);
@@ -236,8 +348,18 @@ DecisionReply D1DecisionModel::system_one(const std::string& raw_body) {
     }
     try {
         const d1::Request request = contract_->parse(body);
-        const auto markup = [](const d1::MediaRef&, const d1::Media& m) -> std::string {
-            throw d1::RequestError("this build of " + std::string("d1-omni:2b") + " does not read " + m.type + " yet");
+        // each media item: its processor inputs, and its markup with the placeholder expanded
+        std::map<std::pair<int, size_t>, Picture> pictures;
+        const auto markup = [&](const d1::MediaRef& ref, const d1::Media& m) -> std::string {
+            if (m.type != "image" || !vision_) {
+                throw d1::RequestError("this build of " + tag_ + " does not read " + m.type + " yet");
+            }
+            Picture p = picture(m);
+            const int rows = p.grid_h * p.grid_w / 4;
+            pictures[{ref.question, ref.index}] = std::move(p);
+            std::string text = "<|vision_start|>";
+            for (int i = 0; i < rows; i++) text += "<|image|>";
+            return text + "<|vision_end|>";
         };
         const d1::Plan plan = contract_->plan(request, markup);
         for (const auto& s : plan.seqs) {
@@ -249,7 +371,17 @@ DecisionReply D1DecisionModel::system_one(const std::string& raw_body) {
         d1::Logits logits;
         {
             std::lock_guard<std::mutex> lock(turn_);
-            logits = score(plan);
+            // the pictures once a request, whatever sequences hold them
+            std::vector<d1_image> images;
+            for (const auto& [ref, p] : pictures) images.push_back({p.grid_h, p.grid_w, p.patches.data()});
+            std::vector<buffer<bf16>> features;
+            if (!images.empty()) features = engine_->encode_images(images);
+            MediaMap media;
+            size_t i = 0;
+            for (const auto& [ref, p] : pictures) {
+                media[ref] = {image_token_, p.grid_h * p.grid_w / 4, features[i++].data()};
+            }
+            logits = score(plan, media);
         }
         reply.body = to_json(contract_->answers(request, plan, logits));
     } catch (const d1::RequestError& e) {
@@ -260,7 +392,7 @@ DecisionReply D1DecisionModel::system_one(const std::string& raw_body) {
 }
 
 nlohmann::json D1DecisionModel::modalities() const {
-    return nlohmann::json::array({"text"});
+    return vision_ ? nlohmann::json::array({"text", "image"}) : nlohmann::json::array({"text"});
 }
 
 std::vector<std::string> D1DecisionModel::question_types() const {
@@ -279,6 +411,11 @@ void D1DecisionModel::warmup() {
         s.ids.assign(static_cast<size_t>(n), 32);
         s.edges = {n / 2, n * 3 / 4, n};
         auto warm = engine_->encode_rows({s});
+        (void)warm;
+    }
+    if (vision_) {   // the vision tower's kernels, one small picture
+        std::vector<bf16> patches(static_cast<size_t>(16 * 16) * flm::decision_image::PATCH_DIM, bf16(0.0f));
+        auto warm = engine_->encode_images({d1_image{16, 16, patches.data()}});
         (void)warm;
     }
 }

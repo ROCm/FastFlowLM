@@ -9,11 +9,20 @@
 ///        for the application-side readout.
 #pragma once
 #include <memory>
+#include <string>
 #include <vector>
 #include "lm_config.hpp"
 #include "npu_utils/npu_utils.hpp"
 #include "tensor_utils/q4_npu_eXpress.hpp"
 #include "decision_model.hpp"
+
+/// Input embedding rows that replace the token embedding (media): rows [pos, pos + rows) of a sequence, bf16
+/// [rows][hidden_size()]; not copied, must outlive the call
+struct d1_embed_span {
+    int pos = 0;
+    int rows = 0;
+    const bf16* data = nullptr;
+};
 
 /// One sequence of a d1 pass
 struct d1_sequence {
@@ -21,13 +30,16 @@ struct d1_sequence {
     /// question edges: question g (1-based) owns tokens [edges[g - 1], edges[g]); edges[0] = the state length,
     /// edges.back() <= ids.size(); at most 16 questions. Empty: one question over the whole sequence (bidirectional).
     std::vector<int> edges;
-    /// input embedding rows that replace the token embedding (media): rows [embed_pos, embed_pos + embed_rows) of
-    /// the sequence, bf16 [embed_rows][hidden_size()]; not copied, must outlive the call
-    int embed_pos = 0;
-    int embed_rows = 0;
-    const bf16* embeds = nullptr;
+    std::vector<d1_embed_span> embeds; ///< media rows, not overlapping
     /// rows to return (positions in the sequence); empty: the last token only
     std::vector<int> rows;
+};
+
+/// One image for the vision tower: its patches as the LFM3-VL image processor lays them out
+struct d1_image {
+    int grid_h = 0, grid_w = 0;        ///< patch grid (both even): grid_h x grid_w patches of 16 x 16 pixels
+    /// bf16 [grid_h x grid_w][1536] (3 channels x 2 frames x 16 x 16), merge-block order (2 x 2 blocks, block-major)
+    const bf16* patches = nullptr;
 };
 
 class d1_npu : public decision_model {
@@ -53,6 +65,14 @@ public:
 
     /// the token embedding row of `id` (bf16 [hidden_size()]), for callers that build media rows
     const bf16* embedding_row(int id) const;
+
+    /// load the vision tower and projector (the package's vision_weight.q4nx); throws on a missing file or tensor
+    void load_vision(const std::string& path);
+    bool has_vision() const;
+    /// per image its grid_h x grid_w / 4 image-token rows, bf16 [tokens][hidden_size()]; `tower` (optional, checks)
+    /// receives each image's tower output, float32 [patches][1024]
+    std::vector<buffer<bf16>> encode_images(const std::vector<d1_image>& images,
+                                            std::vector<std::vector<float>>* tower = nullptr);
 
     struct Impl;
 private:

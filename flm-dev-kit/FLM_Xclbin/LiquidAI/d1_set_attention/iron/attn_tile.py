@@ -306,6 +306,8 @@ def attn_memtile_odd(tile: tile_with_location, mctx: mlir_context):
     lk = mctx.lk
     lq = mctx.lq
     d = mctx.d
+    # K (S2MM 0) and V (S2MM 1) of lk_mt keys, host-packed bfp16 (bf16 elements); passed on as they are
+    kv_half = lk_mt * d * 9 // 16
 
     in_buffer_0 = aie.buffer(tile = mt, datatype = in_mem_ty, name = f"in_0_{mt_row}_{mt_col}")
     in_buffer_1 = aie.buffer(tile = mt, datatype = in_mem_ty, name = f"in_1_{mt_row}_{mt_col}")
@@ -327,13 +329,13 @@ def attn_memtile_odd(tile: tile_with_location, mctx: mlir_context):
         
         with block[1]:
             lock_acquire(in_prod_lock, 1)
-            aie.dma_bd(in_buffer_0, offset = 0, len = lk_mt * d, dimensions = [(lk_mt // lk, lk * d), (lk, 8), (16, 128), (8, 1)])
+            aie.dma_bd(in_buffer_0, offset = 0, len = kv_half)
             lock_release(in_cons_lock, 1)
             aie.next_bd(block[2])
         
         with block[2]:
             lock_acquire(in_prod_lock, 1)
-            aie.dma_bd(in_buffer_1, offset = 0, len = lk_mt * d, dimensions = [(lk_mt // lk, lk * d), (lk, 8), (16, 128), (8, 1)])
+            aie.dma_bd(in_buffer_1, offset = 0, len = kv_half)
             lock_release(in_cons_lock, 1)
             aie.next_bd(block[1])
         
@@ -342,13 +344,13 @@ def attn_memtile_odd(tile: tile_with_location, mctx: mlir_context):
         
         with block[4]:
             lock_acquire(in_prod_lock, 1)
-            aie.dma_bd(in_buffer_0, offset = lk_mt * d, len = lk_mt * d, dimensions = [(lk_mt // lk, lk * d), (lk, 8), (16, 128), (8, 1)])
+            aie.dma_bd(in_buffer_0, offset = kv_half, len = kv_half)
             lock_release(in_cons_lock, 1)
             aie.next_bd(block[5])
         
         with block[5]:
             lock_acquire(in_prod_lock, 1)
-            aie.dma_bd(in_buffer_1, offset = lk_mt * d, len = lk_mt * d, dimensions = [(lk_mt // lk, lk * d), (lk, 8), (16, 128), (8, 1)])
+            aie.dma_bd(in_buffer_1, offset = kv_half, len = kv_half)
             lock_release(in_cons_lock, 1)
             aie.next_bd(block[4])
         
@@ -357,13 +359,13 @@ def attn_memtile_odd(tile: tile_with_location, mctx: mlir_context):
         
         with block[7]:
             lock_acquire(in_cons_lock, 2)
-            aie.dma_bd(in_buffer_0, offset = 0, len = 2 * lk_mt * d, dimensions = [(2 * lk_mt // lk, lk * d), (lk, d), (d, 1)])
+            aie.dma_bd(in_buffer_0, offset = 0, len = 2 * kv_half)
             lock_release(in_prod_lock, 2)
             aie.next_bd(block[8])
             
         with block[8]:
             lock_acquire(in_cons_lock, 2)
-            aie.dma_bd(in_buffer_1, offset = 0, len = 2 * lk_mt * d, dimensions = [(2 * lk_mt // lk, lk * d), (lk, d), (d, 1)])
+            aie.dma_bd(in_buffer_1, offset = 0, len = 2 * kv_half)
             lock_release(in_prod_lock, 2)
             aie.next_bd(block[7])
         

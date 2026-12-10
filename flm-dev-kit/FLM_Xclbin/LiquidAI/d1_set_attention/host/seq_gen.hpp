@@ -2,7 +2,52 @@
 // Portions of this file consist of AI-generated content.
 
 #pragma once
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
 #include "npu_utils/npu_utils.hpp"
+
+/// K / V travel in bfp16, the kernel's mmul operands: per KV head and 16-key block 32 tiles of 72 B (8 x 8 values,
+/// per 8 one exponent byte + 8 int8). K tile 2 i + j holds keys 8 j .. x dims 8 i .. as [key][dim], V tile 2 i + j
+/// the same values as [dim][key]. Layout: K [head][block][2304 B], then V the same.
+static constexpr int D1_KV_BLOCK_BYTES = 32 * 72;
+inline size_t d1_kv_bytes(int kv_heads, int MAX_L) { return (size_t)2 * kv_heads * (MAX_L / 16) * D1_KV_BLOCK_BYTES; }
+
+/// 8 bf16 (bits) -> one bfp16 block: the largest exponent, 8 int8 mantissas rounded to nearest even
+inline void d1_pack8(const uint16_t* src, uint8_t* d) {
+    uint32_t e = 0;
+    for (int i = 0; i < 8; i++) e = std::max<uint32_t>(e, (src[i] >> 7) & 0xFF);
+    memset(d, 0, 9);
+    if (e < 6) return;
+    d[0] = (uint8_t)e;
+    for (int i = 0; i < 8; i++) {
+        uint32_t u = (uint32_t)src[i] << 16;
+        float x;
+        memcpy(&x, &u, 4);
+        const float q = std::nearbyint(std::ldexp(x, 133 - (int)e));
+        d[1 + i] = (uint8_t)(int8_t)std::max(-128.0f, std::min(127.0f, q));
+    }
+}
+
+/// K [MAX_L][kv_heads x dh] and V the same (bf16 bits) into dst (d1_kv_bytes)
+inline void d1_pack_kv(uint8_t* dst, const uint16_t* k, const uint16_t* v, int kv_heads, int dh, int MAX_L) {
+    const size_t v_off = (size_t)kv_heads * (MAX_L / 16) * D1_KV_BLOCK_BYTES;
+    std::vector<uint16_t> col(8);
+    for (int h = 0; h < kv_heads; h++)
+        for (int b = 0; b < MAX_L / 16; b++) {
+            uint8_t* kd = dst + ((size_t)h * (MAX_L / 16) + b) * D1_KV_BLOCK_BYTES;
+            uint8_t* vd = kd + v_off;
+            for (int key = 0; key < 16; key++)
+                for (int i = 0; i < dh / 8; i++)
+                    d1_pack8(k + (size_t)(16 * b + key) * dh * kv_heads + h * dh + 8 * i,
+                             kd + (2 * i + key / 8) * 72 + (key % 8) * 9);
+            for (int dim = 0; dim < dh; dim++)
+                for (int j = 0; j < 2; j++) {
+                    for (int key = 0; key < 8; key++) col[key] = v[(size_t)(16 * b + 8 * j + key) * dh * kv_heads + h * dh + dim];
+                    d1_pack8(col.data(), vd + (2 * (dim / 8) + j) * 72 + (dim % 8) * 9);
+                }
+        }
+}
 
 /// d1 set packing of one row, [state][q1]..[qN]: question g owns tokens [e[g], e[g + 1]), e[0] = S (the state
 /// length), e[ng] <= n. Every token sees the state, the state sees every token, a question token its own question.
@@ -53,16 +98,9 @@ void gen_seq_1_4(
     // Core-local byte offsets of the RTP buffers, read off the linker map
     // (build/bitstream/from_iron/core_0_2.elf.map, symbols *_attn_core_2_0, minus
     // the 0x70000 own-memory base). They move whenever a core buffer changes
-    // size, so they are tabulated per supported `lq`.
-    int l_begin_mha_address, l_end_mha_address, window_size_address;
-    if (lc == 16) {
-        l_begin_mha_address = 0x3C00; l_end_mha_address = 0x6200; window_size_address = 0x9080;
-    } else if (lc == 32) {
-        l_begin_mha_address = 0xF080; l_end_mha_address = 0x2080; window_size_address = 0xF0A0;
-    } else {
-        assert(false && "no RTP address table for this lq");
-        return;
-    }
+    // size. The kernel is built for lq = 32 only (kernel/common.h).
+    if (lc != 32) throw std::runtime_error("d1_set_attention: RTP addresses are known for lq = 32 only");
+    const int l_begin_mha_address = 0xE980, l_end_mha_address = 0x1980, window_size_address = 0xE9A0;
     for (int row = 2; row < 6; row++){
         for (int col = 0; col < 8; col++){
             npu_tiles tile = get_tile(row, col);
@@ -125,28 +163,27 @@ void gen_seq_1_4(
                 );
             } // cu
 
-            int kv_head_offset = head;
-            int kv_chunk_offset = kv_head_offset / Num_of_d_in_KV_cache;
-            int kv_head_offset_in_chunk = kv_head_offset % Num_of_d_in_KV_cache;
-            
-            size_t k_offset = kv_chunk_offset * MAX_L * DH * Num_of_d_in_KV_cache + kv_head_offset_in_chunk * DH + kv_begin * DH * Num_of_d_in_KV_cache;
+            // packed K / V (d1_pack_kv): kv_begin and kv_length are whole 16-key blocks
+            assert(kv_begin % 16 == 0 && kv_length % 128 == 0);
+            const uint32_t blk_words = D1_KV_BLOCK_BYTES / 4, head_words = (uint32_t)(MAX_L / 16) * blk_words;
+            const uint32_t k_word = head * head_words + kv_begin / 16 * blk_words;
+            const uint32_t v_word = k_word + (uint32_t)(Heads / 4) * head_words;
             seq->npu_dma_memcpy_nd(
-                2, 2,
+                4, 2,
                 MM2S, IT[1][1],
                 (npu_bd_id)(bd_offset + 3), it_channel_0,
-                {0, 0, 0, (uint32_t)k_offset},
-                {1, (uint32_t)kv_length / 128, (uint32_t)128, (uint32_t)(DH)},
-                {0, (uint32_t)128 * DH * Num_of_d_in_KV_cache, (uint32_t)DH * Num_of_d_in_KV_cache, 1},
+                {0, 0, 0, k_word},
+                {1, (uint32_t)kv_length / 128, 8, blk_words},
+                {0, 8 * blk_words, blk_words, 1},
                 -1, 0, false
             );
-            size_t v_offset = kv_chunk_offset * MAX_L * DH * Num_of_d_in_KV_cache + kv_head_offset_in_chunk * DH + kv_begin * DH * Num_of_d_in_KV_cache + KV_CACHE_SIZE / 2;
             seq->npu_dma_memcpy_nd(
-                2, 2,
+                4, 2,
                 MM2S, IT[1][1],
                 (npu_bd_id)(bd_offset + 4), it_channel_1,
-                {0, 0, 0, (uint32_t)v_offset},
-                {1, (uint32_t)kv_length / 128, (uint32_t)128, (uint32_t)(DH)},
-                {0, (uint32_t)128 * DH * Num_of_d_in_KV_cache, (uint32_t)DH * Num_of_d_in_KV_cache, 1},
+                {0, 0, 0, v_word},
+                {1, (uint32_t)kv_length / 128, 8, blk_words},
+                {0, 8 * blk_words, blk_words, 1},
                 -1, 0, false
             );
             if (round > 0){

@@ -29,6 +29,11 @@ extern "C" {
         const int row, 
         const int col
     ){
+        // Round to nearest even on every fp32 -> bf16 / bfp16 conversion (S, exp, P and V into the bfp16 mmul,
+        // 1/l, the output). The hardware default truncates, which biases every stage downward: on the
+        // 2976-patch vision attention the output came out ~0.6 % small, compounding over the tower. The
+        // previous mode is restored on exit, since the mode is per-core state shared with the matmul app.
+        const aie::rounding_mode prev_rnd = aie::swap_rounding(aie::rounding_mode::conv_even);
         // Force into .data (file-backed) rather than .bss: these persistent
         // ping-pong toggles must start false, but Peano's CDO loader does not
         // reliably zero a .bss tail (FileSiz<MemSiz PT_LOAD), which would leave
@@ -72,6 +77,11 @@ extern "C" {
             zero_vectorized<float, lq * dh>(y);
 
             _lock_acquire(q_cons_lock);
+            // bfp16 scratch in the q rows of the other core column, which this core never reads: the Q tiles,
+            // then the S tiles of one K sub-chunk. K and V arrive in bfp16 already (the host packs them).
+            uint8_t *qb = (uint8_t *)(q + (1 - col) * lq * dh);
+            uint8_t *sb = qb + (lq / 8) * (dh / 8) * BFP_TILE;
+            q_to_bfp(qb, q + col * lq * dh);
             // apply softmax
             offset = L_begin_buffer[0] / (8 * lq);
             // determine lq
@@ -110,8 +120,8 @@ extern "C" {
                     pointer_block_inner_k_current = pointer_block_k + block_location * 16;
                     _lock_acquire(in_cons_lock);
                     is_in_ping = !is_in_ping;
-                    bf16 *k = is_in_ping ? in_ping : in_pong;
-                    _attn_qk<bf16, bf16, lq/8, dh/8, lk/8, 8, 8, 8>(s + j * lq * lk, q + col * lq * dh, k);
+                    const uint8_t *k = (const uint8_t *)(is_in_ping ? in_ping : in_pong);
+                    qk_bfp(s + j * lq * lk, qb, k);
                     _lock_release(in_prod_lock);
                     if (set_mode)
                         apply_set_mask_and_get_max(s + j * lq * lk, m, set_S, set_lo, set_hi, pointer_block_inner_k_current);
@@ -123,19 +133,32 @@ extern "C" {
                     bf16 vm = aie::reduce_max(m_vec);
                     *(new_m_local + j) = (bf16)vm;
                 }
+                // Lazy rescale: keep the running max while no row's max grows by more than 2^8 in exp2 terms
+                // (lazy_thr score units). The probabilities then stay below 256, which bf16 / bfp16 hold at the
+                // same relative precision, and l and y skip the correction (an emulated fp32 multiply of all of y).
+                // The result is the same softmax; only the reference point of the exponent differs.
+                const aie::vector<bf16, lq> pm_vec = aie::load_v<lq>(prev_m_local);
+                const bool lazy = aie::gt(aie::load_v<lq>(new_m_local),
+                                          aie::add(pm_vec, aie::broadcast<bf16, lq>(lazy_thr))).empty();
+                if (lazy) {
+                    aie::store_v(new_m_local, pm_vec);
+                    aie::store_v(c, one);
+                } else {
+                    calculate_c(c, prev_m_local, new_m_local);
+                }
                 apply_softmax_and_reorder(s, new_m_local);
-                calculate_c(c, prev_m_local, new_m_local);
                 calculate_l(l, c, s);
-                calculate_y(y, c);
+                // y is still zero in the first block
+                if (!lazy && block_idx > 0)
+                    calculate_y(y, c);
                 for (int j = 0; j < 8; j++){
                     _lock_acquire(in_cons_lock);
                     is_in_ping = !is_in_ping;
-                    bf16 *v = is_in_ping ? in_ping : in_pong;
-                    // _attn_fv covers 16 q rows (2 row-blocks) per call.
-                    for (int g = 0; g < lq / 16; g++){
-                        _attn_fv<bf16, float, lq/8, lk/8, dh/8, 8, 8, 8>(
-                            y + g * 16 * dh, s + (j * (lq / 16) + g) * 256, v);
-                    }
+                    const uint8_t *v = (const uint8_t *)(is_in_ping ? in_ping : in_pong);
+                    s_to_bfp(sb, s + j * (lq / 16) * 256);
+                    // fv_bfp covers 16 q rows (2 row-blocks) per call.
+                    for (int g = 0; g < lq / 16; g++)
+                        fv_bfp(y + g * 16 * dh, sb + g * 4 * BFP_TILE, v);
                     _lock_release(in_prod_lock);
                 }
                 aie::vector<bf16, lq> prev_m_local_vec = aie::load_v<lq>(new_m_local);
@@ -160,5 +183,6 @@ extern "C" {
             L_div_l = L_end_buffer[0] / (8 * lq);
             L_div_l -= offset;
         } while (i < L_div_l);
+        aie::set_rounding(prev_rnd);
     }
 }
