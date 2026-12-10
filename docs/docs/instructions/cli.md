@@ -578,15 +578,17 @@ See the ASR guide [here](https://fastflowlm.com/docs/models/whisper/)
 ### 🧭 Decision Model (System One)
 
 `--decision <tag>` loads a decision model (`d3:lite`) next to the chat model, or alone, and serves `POST /v1/systemone`
-(text and images, up to 32,768 input tokens per question; FastFlowLM 1.0.11 or later).
+(text and images, up to 32,768 input tokens per question; FastFlowLM 1.0.11 or later). `d1-omni:2b` also reads audio
+clips and spoken questions (32,768 input tokens per question set; FastFlowLM 1.0.16 or later).
 Decision models run in **Server Mode only** (`flm run d3:lite` prints how to serve it).
 
 ```shell
 flm serve --decision d3:lite                 # decision model only
 flm serve qwen3.5:4b --decision d3:lite      # next to a chat model
+flm serve --decision d1-omni:2b              # text, pictures and audio
 ```
 
-See the d3 guide [here](https://fastflowlm.com/docs/models/d3/)
+See the d3 guide [here](https://fastflowlm.com/docs/models/d3/) and the d1 guide [here](https://fastflowlm.com/docs/models/d1/)
 
 ---
 

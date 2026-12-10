@@ -141,6 +141,8 @@ docs_nav:
         url: "/docs/models/embeddinggemma/"
       - label: Decision 3.0 (d3)
         url: "/docs/models/d3/"
+      - label: Decision d1 (d1-omni)
+        url: "/docs/models/d1/"
       - label: SmolVLA
         url: "/docs/models/smolvla/"
       - label: Hy-MT2
@@ -189,6 +191,8 @@ docs_nav:
         url: "/docs/benchmarks/gpt-oss_results/"
       - label: Decision 3.0 (d3)
         url: "/docs/benchmarks/d3_results/"
+      - label: Decision d1 (d1-omni)
+        url: "/docs/benchmarks/d1_results/"
       - label: LiquidAI/LFM2
         url: "/docs/benchmarks/lfm2_results/"
       - label: LiquidAI/LFM3
