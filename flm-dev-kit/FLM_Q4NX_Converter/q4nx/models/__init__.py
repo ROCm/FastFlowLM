@@ -34,6 +34,7 @@ from .dflash import DFlash
 from .qwen38_dflash2 import Qwen38DFlash2
 from .inkling2_dflash2 import Inkling2DFlash2
 from .lfm3_dspark import LFM3DSpark
+from .d1_omni import D1Omni
 from .qwen3_asr import Qwen3ASR
 from .inkling2 import Inkling2Loop
 from .minicpm5 import MiniCPM5MoE

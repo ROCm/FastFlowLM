@@ -626,6 +626,14 @@
         "verify.xclbin": "xclbins-LiquidAI_lfm3_verify_decoding_LFM3_1_7B"
       }
     },
+    "d1-omni:2b": {
+      "folder": "D1-Omni-2B-NPU2",
+      "kernels": {
+        "attn.xclbin": "xclbins-LiquidAI_d1_set_attention",
+        "d1.switches": "xclbins-LiquidAI_d1_switches",
+        "mm.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT_W16"
+      }
+    },
     "phi4-mini-it:4b": {
       "folder": "Phi4-mini-Instruct-NPU2",
       "kernels": {

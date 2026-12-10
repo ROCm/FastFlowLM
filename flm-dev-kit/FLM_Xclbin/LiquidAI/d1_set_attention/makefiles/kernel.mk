@@ -5,6 +5,7 @@
 #
 # Copyright (C) 2024, Advanced Micro Devices, Inc.
 # Portions of this file consist of AI-generated content.
+# Portions of this file consist of AI-generated content.
 # Created by Alfred
 
 # Kernel stuff
