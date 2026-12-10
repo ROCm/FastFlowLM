@@ -8,6 +8,9 @@
 #include "nlohmann/json.hpp"
 #include "npu_utils/npu_utils.hpp"
 #include "tensor_utils/safe_tensors.hpp"
+#if !defined(FLM_USE_HRX)
+#include "launch/txn/elf.hpp"
+#endif
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -269,10 +272,14 @@ public:
             }
         }
         if (!fallback.empty()) {
+            const uint32_t n = static_cast<uint32_t>(fallback.size());
+            // Bucket into fixed fallback sizes so npu_ops stays bounded without running 4096 scalar ops.
+            const uint32_t padded = n <= 64u ? 64u : (n <= 256u ? 256u : (n <= 2048u ? 2048u : 4096u));
+            std::fill(x.data() + n, x.data() + padded, bf16(0.f));
+            std::fill(aux.data() + n, aux.data() + padded, bf16(0.f));
             x.sync_to_device();
             aux.sync_to_device();
-            const uint32_t n = static_cast<uint32_t>(fallback.size());
-            ops.run(mtp_op::gelu_mul, n, n, x, aux, y);
+            ops.run(mtp_op::gelu_mul, padded, padded, x, aux, y);
             y.sync_from_device();
             for (size_t i = 0; i < fallback.size(); ++i)
                 output[fallback[i]] = y[i];
@@ -315,7 +322,8 @@ public:
         const uint32_t width = (length + 255) / 256 * 256;
         const uint32_t per_head = (score_rows + width) * d;
 
-        auto& cache = cache_[d == 256 ? 0 : 1];
+        const uint32_t slot = d == 256 ? 0 : 1;
+        auto& cache = cache_[slot];
         if (cache.storage != kv.storage) {
             auto* weights = cache.weights.data();
             std::fill(weights, weights + 4 * per_head, bf16(0.f));
@@ -323,15 +331,15 @@ public:
             for (uint32_t head = 0; head < 4; ++head) {
                 const uint32_t kvhead = head / 2; // 4 Q heads share 2 KV heads (GQA 2:1)
                 for (uint32_t tok = 0; tok < length; ++tok) {
-                    const uint32_t slot = (kv.first_slot + tok) % kv.capacity;
+                    const uint32_t kv_slot = (kv.first_slot + tok) % kv.capacity;
                     for (uint32_t col = 0; col < d; ++col) {
                         const uint64_t k_idx =
                             (uint64_t(tok / 32) * (d / 256) + col / 256) * 8192 + (col % 256) * 32 + tok % 32;
                         const uint64_t v_idx =
                             (uint64_t(col / 32) * (width / 256) + tok / 256) * 8192 + (tok % 256) * 32 + col % 32;
-                        weights[uint64_t(head) * per_head + k_idx] = src[(uint64_t(slot) * 2 + kvhead) * d + col];
+                        weights[uint64_t(head) * per_head + k_idx] = src[(uint64_t(kv_slot) * 2 + kvhead) * d + col];
                         weights[uint64_t(head) * per_head + score_rows * d + v_idx] =
-                            src[kv.v_offset_elements + (uint64_t(slot) * 2 + kvhead) * d + col];
+                            src[kv.v_offset_elements + (uint64_t(kv_slot) * 2 + kvhead) * d + col];
                     }
                 }
             }
@@ -339,10 +347,19 @@ public:
             cache.storage = kv.storage;
         }
 
-        auto& app = apps_[{length, d}];
+        auto& app = apps_[slot];
         if (!app) {
             app = std::make_unique<npu_app>(manager_->create_app());
+#if !defined(FLM_USE_HRX)
+            // Sequence length changes each cycle; direct ELF emission is ~7x faster than aiebu.
+            app->set_elf_writer([](const uint32_t* w, size_t n) {
+                return launch::txn::to_elf(std::vector<uint32_t>(w, w + n));
+            });
+#endif
+        }
+        if (app_lengths_[slot] != length) {
             auto* seq = app->seq();
+            seq->clear_cmds();
             for (uint32_t head = 0; head < 4; ++head) {
                 const auto tile = get_tile(2, head);
                 const auto shim = get_tile(0, head);
@@ -359,6 +376,8 @@ public:
             }
             for (uint32_t head = 0; head < 4; ++head)
                 seq->npu_dma_wait(get_tile(0, head), S2MM, it_channel_0);
+            seq->cmds2seq();
+            app_lengths_[slot] = length;
         }
 
         std::fill(input_.data(), input_.data() + input_.size(), bf16(0.f));
@@ -379,7 +398,8 @@ private:
     std::array<uint32_t, 4> rtp_;
     buffer<bf16> input_, output_;
     std::array<cache_entry, 2> cache_;
-    std::map<std::pair<uint32_t, uint32_t>, std::unique_ptr<npu_app>> apps_;
+    std::array<std::unique_ptr<npu_app>, 2> apps_;
+    std::array<uint32_t, 2> app_lengths_{0, 0};
 };
 
 std::vector<bf16> vec_add(const std::vector<bf16>& a, const std::vector<bf16>& b) {

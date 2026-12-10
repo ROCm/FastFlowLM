@@ -52,7 +52,7 @@ struct mtp_prefix {
     shared_kv_view full;
 };
 
-/// \brief Copy a target KV producer's token-major planes into an immutable assistant snapshot.
+/// \brief Synchronize and copy a target KV producer's active token-major planes into an immutable assistant snapshot.
 inline shared_kv_view snapshot_kv(buffer<bf16>& source, uint32_t length, uint32_t source_base, uint32_t source_v_offset,
                                   bool sliding) {
     const uint32_t capacity = sliding ? 512 : kMaxAssistantContext;
@@ -62,6 +62,14 @@ inline shared_kv_view snapshot_kv(buffer<bf16>& source, uint32_t length, uint32_
     auto storage = std::make_shared<buffer<bf16>>(uint64_t(capacity) * width * 2);
     const uint32_t first = length - valid;
     const uint32_t value_offset = capacity * width;
+    if (valid > 0) {
+        const size_t row_bytes = size_t(width) * sizeof(bf16);
+        const size_t src_first = size_t(first - source_base);
+        const size_t range_bytes = size_t(valid) * row_bytes;
+        source.sync_range_from_device_exact(src_first * row_bytes, range_bytes);
+        source.sync_range_from_device_exact(size_t(source_v_offset) * sizeof(bf16) + src_first * row_bytes,
+                                            range_bytes);
+    }
     for (uint32_t pos = first; pos < length; ++pos) {
         const uint32_t dst = sliding ? pos % capacity : pos;
         const uint32_t src = pos - source_base;
@@ -119,8 +127,6 @@ template <class Target> mtp_prefix capture_mtp_prefix(Target& target) {
 
     auto& swa = target.kv_caches[target.last_swa_kv_cache_layer_idx];
     auto& full = target.kv_caches[target.last_global_kv_cache_layer_idx];
-    swa.sync_from_device();
-    full.sync_from_device();
 
     prefix.sliding = snapshot_kv(swa, length, target.swa_base, target.swa_buffer_elems() / 2, true);
     prefix.full = snapshot_kv(full, length, 0, target.kv_layout().v_offset, false);

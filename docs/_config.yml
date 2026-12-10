@@ -123,6 +123,8 @@ docs_nav:
         url: "/docs/models/qwen/"
       - label: Gemma
         url: "/docs/models/gemma/"
+      - label: Gemma 4 MTP
+        url: "/docs/models/gemma4-mtp/"
       - label: MedGemma
         url: "/docs/models/medgemma/"
       - label: TranslateGemma
