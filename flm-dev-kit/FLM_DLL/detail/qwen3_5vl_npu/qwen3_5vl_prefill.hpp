@@ -153,21 +153,25 @@ struct qwen3_5vl_common_buffers{
         }
     }
     /// fill_pack_rows of the gated norm (qwen3_5vl_acc16::gated_pack_row) of rows [r0, r1) of x and gate ([.][D]),
-    /// heads of hd values normed with w (bf16 [hd])
+    /// heads of hd values normed with w (bf16 [hd]). Columns [c0, c1) only (c1 = 0: D; multiples of hd), x then
+    /// holding just those columns of each row, xs apart (0: D)
     void fill_pack_gated_rows(buffer<u8>& dst, int r0, int r1, uint32_t D, const bf16* x, const bf16* gate,
-                              const bf16* w, uint32_t hd) {
+                              const bf16* w, uint32_t hd, uint32_t c0 = 0, uint32_t c1 = 0, size_t xs = 0) {
+        if (c1 == 0) c1 = D;
+        if (xs == 0) xs = D;
         alignas(64) float wf[256];
         for (uint32_t i = 0; i < hd; i++) wf[i] = (float)w[i];
         const int g0 = r0 / 8, g1 = (r1 + 7) / 8;
         const size_t gb = qwen3_5vl_acc16::x_bytes(8, D);
         #pragma omp parallel for num_threads(qwen3_5vl_acc16::PACK_THREADS) schedule(static)
         for (int g = g0; g < g1; g++) {
-            uint8_t* d = dst.data() + g * gb;
+            uint8_t* d = dst.data() + g * gb + (size_t)c0 / 8 * qwen3_5vl_acc16::TILE_BYTES;
             const int n = std::min(r1 - 8 * g, 8);
             for (int r = 0; r < n; r++)
-                qwen3_5vl_acc16::gated_pack_row(d, r, x + (size_t)(8 * g + r) * D, gate + (size_t)(8 * g + r) * D, wf, D, hd);
+                qwen3_5vl_acc16::gated_pack_row(d, r, x + (size_t)(8 * g + r) * xs, gate + (size_t)(8 * g + r) * D + c0,
+                                                wf, c1 - c0, hd);
             for (int r = n; r < 8; r++)
-                for (uint32_t kt = 0; kt < D / 8; kt++) memset(d + kt * qwen3_5vl_acc16::TILE_BYTES + r * 9, 0, 9);
+                for (uint32_t kt = 0; kt < (c1 - c0) / 8; kt++) memset(d + kt * qwen3_5vl_acc16::TILE_BYTES + r * 9, 0, 9);
         }
     }
     void flush_pack(buffer<u8>& dst, int L, uint32_t D) {
@@ -244,6 +248,13 @@ struct qwen3_5vl_linear_block_prefill_context{
     // the pipelined gated norm as one pass per row straight into the bfp16 pack (bit-exact); QWEN35_NO_GN_FUSE=1 keeps
     // the copy + norm + pack_group path
     bool gn_fuse = std::getenv("QWEN35_NO_GN_FUSE") == nullptr;
+    // conv mm path: the delta net writes after_mix head group major (one block per 8 heads, the order it computes
+    // them in) and the host gated norms + packs each group while the array computes the next ones; the last group
+    // goes chunk by chunk ahead of the o projection runs. QWEN35_NO_GN_OVERLAP=1 keeps the norm after the window.
+    bool gn_overlap = std::getenv("QWEN35_NO_GN_OVERLAP") == nullptr;
+    // the L and layout the delta net sequence was made for
+    int dn_L = -1;
+    bool dn_gm = false;
     std::vector<npu_app> o_chunk;
     npu_app_manager* o_mgr;
     // defer_o: the chunk runs are left started in o_pending, x unsynced (the caller waits them chunk by chunk)
@@ -296,20 +307,6 @@ struct qwen3_5vl_linear_block_prefill_context{
             // the constructor's zero fill leaves dirty cache lines: flushed now, a late eviction would land on the NPU's
             // output
             qkv.sync_to_device(); conv_qkv.sync_to_device(); gate.sync_to_device();
-        }
-        if (L_old != L) {
-            generate_gate_delta_net_prefill_sequence(
-                *deltanet.seq(),
-                8, 4,
-                desc->linear_num_v_heads/desc->linear_num_qk_heads, desc->linear_num_v_heads,
-                128, //TODO: configute it
-                L, (L + 127) / 128 * 128,
-                desc->Linear_DQ/desc->linear_num_qk_heads, desc->Linear_DK/desc->linear_num_qk_heads, desc->Linear_DV/desc->linear_num_v_heads,
-                0,
-                // because kvcache is used to store (conv_kernel_size-1) )* (Linear_DQ + Linear_DK + Linear_DV)
-                ((desc->conv_kernel_size - 1) * (desc->Linear_DQKV) ) /2,
-                (L_padded * desc->linear_num_v_heads)
-            );
         }
         L_padded_old = L_padded;
         L_old = L;
@@ -366,6 +363,27 @@ struct qwen3_5vl_linear_block_prefill_context{
             }
             taps = &it->second;
         }
+        const uint32_t hd_v = desc->Linear_DV / desc->linear_num_v_heads;
+        // 8: the delta net's columns, one head each per transaction
+        const bool gm = gn_overlap && use_conv_mm && pipe && gn_fuse && !o_chunk.empty() && hd_v % 16 == 0
+            && hd_v <= 256 && desc->linear_num_v_heads % 8 == 0;
+        if (dn_L != L || dn_gm != gm) {
+            generate_gate_delta_net_prefill_sequence(
+                *deltanet.seq(),
+                8, 4,
+                desc->linear_num_v_heads/desc->linear_num_qk_heads, desc->linear_num_v_heads,
+                128, //TODO: configute it
+                L, (L + 127) / 128 * 128,
+                desc->Linear_DQ/desc->linear_num_qk_heads, desc->Linear_DK/desc->linear_num_qk_heads, desc->Linear_DV/desc->linear_num_v_heads,
+                0,
+                // because kvcache is used to store (conv_kernel_size-1) )* (Linear_DQ + Linear_DK + Linear_DV)
+                ((desc->conv_kernel_size - 1) * (desc->Linear_DQKV) ) /2,
+                (L_padded * desc->linear_num_v_heads),
+                gm
+            );
+            dn_L = L;
+            dn_gm = gm;
+        }
 
         if (use_conv_mm) {
             // x rows L .. L + 2 repeat the last 3, so the conv mm's raw output rows there are the next conv state; the
@@ -384,7 +402,8 @@ struct qwen3_5vl_linear_block_prefill_context{
             host_alpha_beta();
             PREFILL_PROF_TICK("linear:alpha_beta(overlapped)");
             rl.wait();
-            common_bufs->gate.sync_from_device();
+            // gm: the gate is first read by the gated norm, so it is synced under the delta net instead
+            if (!gm) common_bufs->gate.sync_from_device();
             PREFILL_PROF_TICK("linear:g+conv_mm+alpha_beta");
         } else if (overlap) {
             // alpha / beta on the host while the array runs the qkv projection, the conv state swap while it runs the z
@@ -464,6 +483,71 @@ struct qwen3_5vl_linear_block_prefill_context{
             static const bool nocold = [] { const char* e = std::getenv("QWEN35_PROF_NOCOLD"); return e && e[0] == '1'; }();
             cold = !nocold;
 #endif
+            if (gm) {
+                // group t of G (heads 8t ..) is the block of Lp rows x gw at t * Lp * gw of after_mix. Group t is done
+                // once every column has started writing group t + 1: on each column's output channel the group's o
+                // and state transfers finish before the next group's first o transfer, whose first two values (row
+                // 0 of each head) overwrite a sentinel the delta net never writes (two all-ones NaNs). The last
+                // group, or any once the runlist is done, waits for the runlist.
+                const uint32_t G = desc->linear_num_v_heads / 8, gw = 8 * hd_v, DV = desc->Linear_DV;
+                const size_t Lp = (size_t)(L + 127) / 128 * 128, gsz = Lp * gw;
+                bf16* am = common_bufs->after_mix.data();
+                const uint32_t S = 0xFFFFFFFFu;
+                for (uint32_t t = 1; t < G; t++) {
+                    for (uint32_t c = 0; c < 8; c++) memcpy(am + t * gsz + c * hd_v, &S, sizeof(S));
+                    common_bufs->after_mix.sync_range_to_device_exact(t * gsz * sizeof(bf16), gw * sizeof(bf16));
+                }
+                xrt::runlist rl = ll->submit(gemm_mgr, hops, sw_from_gdn.c_str(), cold);
+                common_bufs->gate.sync_range_from_device_exact(0, (size_t)L * DV * sizeof(bf16));
+                const bf16* w = ssm_weights.data() + desc->get_linear_ssm_norm_offset() / sizeof(bf16);
+                bf16* gate_rows = common_bufs->gate.data();
+                bool done = false;
+                for (uint32_t t = 0; t + 1 < G; t++) {
+                    for (uint32_t spin = 0; !done; spin++) {
+                        common_bufs->after_mix.sync_range_from_device_exact((t + 1) * gsz * sizeof(bf16), gw * sizeof(bf16));
+                        bool all = true;
+                        for (uint32_t c = 0; c < 8 && all; c++) {
+                            uint32_t v;
+                            memcpy(&v, am + (t + 1) * gsz + c * hd_v, sizeof(v));
+                            all = v != S;
+                        }
+                        if (all) break;
+                        if (spin % 16 == 15 && rl.poll()) done = true;
+                        else _mm_pause();
+                    }
+                    common_bufs->after_mix.sync_range_from_device_exact(t * gsz * sizeof(bf16), (size_t)L * gw * sizeof(bf16));
+                    common_bufs->fill_pack_gated_rows(common_bufs->mixq, 0, L, DV, am + t * gsz, gate_rows, w, hd_v,
+                                                      t * gw, (t + 1) * gw, gw);
+                }
+                PREFILL_PROF_TICK("linear:gn_overlap(groups)");
+                rl.wait();
+                PREFILL_PROF_TICK("linear:conv_mm+deltanet");
+                const uint32_t t = G - 1;
+                common_bufs->after_mix.sync_range_from_device_exact(t * gsz * sizeof(bf16), (size_t)L * gw * sizeof(bf16));
+                const int R = (int)qwen3_5vl_acc16::ROUND_M, chunks = (L + R - 1) / R;
+                std::vector<qwen3_5vl_run> runs;
+                for (int c = 0; c < chunks; c++) {
+                    const int r0 = c * R, r1 = std::min(L, r0 + R);
+                    common_bufs->fill_pack_gated_rows(common_bufs->mixq, r0, r1, DV, am + t * gsz, gate_rows, w, hd_v,
+                                                      t * gw, DV, gw);
+                    common_bufs->flush_pack_rows(common_bufs->mixq, r0, r1, DV, c == chunks - 1);
+                    runs.push_back(o_chunk[c].create_run(common_bufs->x, common_bufs->mixq, proj_weights));
+                    runs.back().start();
+                }
+                // the conv state (the raw projection rows L .. L + 2) into the cache, behind the delta net's state
+                conv_qkv.sync_range_from_device_exact(qkv_tail_bytes, conv_state_bytes);
+                memcpy(cache.data(), (u8*)conv_qkv.data() + qkv_tail_bytes, conv_state_bytes);
+                cache.sync_range_to_device_exact(0, conv_state_bytes);
+                PREFILL_PROF_TICK("linear:gated_norm_fill");
+                if (defer_o) {
+                    o_pending = std::move(runs);
+                    return buffer<bf16>(common_bufs->x.data(), (size_t)L * desc->D);
+                }
+                for (auto& r : runs) flm::npu::wait_for_completion(r, "linear_o_proj");
+                common_bufs->x.sync_from_device();
+                PREFILL_PROF_TICK("linear:o_proj");
+                return buffer<bf16>(common_bufs->x.data(), (size_t)L * desc->D);
+            }
             ll->window(gemm_mgr, hops, sw_from_gdn.c_str(), cold);
             // the conv state (the raw projection rows L .. L + 2) into the cache, behind the delta net's state
             conv_qkv.sync_range_from_device_exact(qkv_tail_bytes, conv_state_bytes);
