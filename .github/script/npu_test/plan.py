@@ -94,7 +94,7 @@ WHISPER_FAMILIES = {"whisper-v3", "whisper"}
 TRANSCRIBE_FAMILIES = WHISPER_FAMILIES | {"cohere-transcribe2"}
 
 # Families that are not chat models; each has its own suite (r2t2: asr_chat).
-NON_CHAT_FAMILIES = {"embed-gemma", "d3", "r2t2"} | TRANSCRIBE_FAMILIES
+NON_CHAT_FAMILIES = {"embed-gemma", "d3", "d1", "r2t2"} | TRANSCRIBE_FAMILIES
 
 # Backends that run their models on the GPU rather than the NPU. Only a run
 # that asks for one (--backend) tests its models.
