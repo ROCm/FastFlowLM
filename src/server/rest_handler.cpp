@@ -22,7 +22,10 @@
 #include "protocol_responses.hpp"
 #include "anthropic_request.hpp"
 #include "protocol_anthropic.hpp"
+#ifndef FLM_NO_AUDIO
 #include "audio/audio_decoder.hpp"
+#endif
+#include "build_features.hpp"
 #include "image/image_reader.hpp"
 #include "image/raw_rgb8.hpp"
 #include "base64.hpp"
@@ -48,10 +51,14 @@
 #include "AutoModel/modeling_minicpm_v_bf16.hpp"
 #include "AutoModel/modeling_minicpm_v_q80.hpp"
 #include "AutoModel/minicpm_v_q80_batch.hpp"
+#ifndef FLM_NO_AUDIO
 #include "AutoModel/modeling_qwen3_asr.hpp"
+#endif
 #include "AutoModel/modeling_qwen3_5vl.hpp"
+#ifndef FLM_NO_AUDIO
 #include "whisper/transcript_format.hpp"
 #include "whisper/language_table.hpp"
+#endif
 #include <sstream>
 #include <iostream>
 #include <thread>
@@ -304,6 +311,11 @@ static bool validate_inline_image(std::string& url, ImageReader& reader, std::st
 /// @note Runs during pre-load validation, so each inline clip in the conversation history is base64-decoded
 ///       and probed on every turn before the model is loaded.
 static bool validate_inline_audio(const std::string& data, std::string& why) {
+#ifdef FLM_NO_AUDIO
+    (void)data;
+    why = flm::kNoAudioMessage;
+    return false;
+#else
     if (data.empty()) {
         why = "the audio data is empty";
         return false;
@@ -321,6 +333,7 @@ static bool validate_inline_audio(const std::string& data, std::string& why) {
         return false;
     }
     return audio::probe_audio_file(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), why);
+#endif
 }
 
 /// @brief Check inline Chat media before loading/configuring a model or merging adjacent turns.
@@ -624,13 +637,13 @@ RestHandler::RestHandler(model_list& models, ModelDownloader& downloader, progra
     embeddings_enabled = args.embed || embedding_only;
     if (embedding_only) ensure_embed_model_loaded(default_model_tag);
     // Initialize chat bot with default model
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
+#ifndef FLM_NO_AUDIO
     if (this->asr) {
         ensure_asr_model_loaded(args.asr_tag);
     }
 #else
     if (this->asr) {
-        header_print("Error", "ASR models are not supported in this build");
+        header_print("Error", flm::kNoAudioMessage);
     }
 #endif
     if (args.embed && !embedding_only) {
@@ -856,6 +869,13 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
 std::optional<json> RestHandler::generation_model_error(const std::string& model_tag) {
     if (model_tag == "model-faker") return std::nullopt;
     const auto tag = supported_models.rectify_model_tag(model_tag);
+#ifdef FLM_NO_AUDIO
+    if (supported_models.is_audio_model_left_out(tag)) {
+        return json{{"error", {{"message", "Model '" + tag + "' is a speech-to-text model: " + flm::kNoAudioMessage},
+                               {"type", "invalid_request_error"},
+                               {"param", "model"}, {"code", 400}}}};
+    }
+#endif
     if (!supported_models.is_model_supported(tag)) return UnknownModelResponse(model_tag);
     if (is_embedding_model(supported_models.get_model_info(tag).second)) {
         return json{{"error", {{"message", "Model '" + tag + "' is an embedding model, not a generation model."},
@@ -880,7 +900,7 @@ std::optional<json> RestHandler::chat_model_error(const std::string& model_tag) 
         std::string message;
         if (family == "d3") {
             message = "Model '" + tag + "' is a decision model, not a chat model; use POST /v1/systemone.";
-        } else if (family == "whisper-v3" || family == "cohere-transcribe2") {
+        } else if (flm::is_whisper_family(family) || family == "cohere-transcribe2") {
             message = "Model '" + tag + "' is a transcription model, not a chat model; use POST /v1/audio/transcriptions.";
         } else {
             message = "Model '" + tag + "' does not support chat completions.";
@@ -944,7 +964,7 @@ std::vector<std::string> validate_auto_model_config(const model_list& models, co
 ///@brief Ensure the asr model is loaded
 ///@param model_tag the model tag
 void RestHandler::ensure_asr_model_loaded(const std::string& model_tag) {
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
+#ifndef FLM_NO_AUDIO
     std::string ensure_tag = model_tag;
     const std::string asr_family = this->supported_models.get_model_info(ensure_tag).second
         .value("details", json::object()).value("family", std::string());
@@ -1010,7 +1030,8 @@ void RestHandler::ensure_asr_model_loaded(const std::string& model_tag) {
         exit(EXIT_FAILURE);
     }
 #else
-    throw std::runtime_error("ASR models are not supported in this build");
+    (void)model_tag;
+    throw std::runtime_error(flm::kNoAudioMessage);
 #endif
 }
 
@@ -1350,6 +1371,14 @@ void RestHandler::handle_chat(const json& request,
             return;
         }
         nlohmann::ordered_json messages = request.at("messages");
+#ifdef FLM_NO_AUDIO
+        for (const auto& message : messages) {
+            if (message.is_object() && has_value(message, "audios") && !message.at("audios").empty()) {
+                send_response(OllamaErrorResponse(flm::error_model::make_error(400, flm::kNoAudioMessage, "messages")));
+                return;
+            }
+        }
+#endif
         bool stream = request.value("stream", false);
         std::string model = request.value("model", current_chat_tag());
         const std::string request_backend = request.value("backend", std::string());
@@ -1502,6 +1531,9 @@ void RestHandler::handle_version(const json& request,
     std::string version = __FLM_VERSION__;
     
     json response = {{"version", version}};
+#ifdef FLM_NO_AUDIO
+    response["audio"] = false;
+#endif
     send_response(response);
 }
 
@@ -3354,7 +3386,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
     }
 }
 
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
+#ifndef FLM_NO_AUDIO
 ///@brief /v1/audio/transcriptions on Cohere Transcribe (-a cohere-transcribe2:...), with the Whisper path's formats:
 ///       json {model, text}; text; verbose_json {task, language, duration, text, segments, words, model}; srt; vtt. With
 ///       stream, the OpenAI transcription events: one transcript.text.delta per segment as each chunk (<= 35 s) is done
@@ -3708,6 +3740,12 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
                                         std::function<void(const json&)> send_response,
                                         StreamResponseCallback send_streaming_response,
                                         std::shared_ptr<CancellationToken> cancellation_token) {
+#ifdef FLM_NO_AUDIO
+    (void)request;
+    (void)send_streaming_response;
+    (void)cancellation_token;
+    send_response(flm::error_model::make_error(400, flm::kNoAudioMessage));
+#else
     try {
         if (!request.contains("file") || !request["file"].is_string()) {
             send_response({{"error", {{"message", "the request has no audio file (multipart field \"file\")"}, {"type", "invalid_request_error"}, {"code", 400}}}});
@@ -3734,13 +3772,11 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
         }
         // Segments need the timestamps; json and text are the same transcript without them.
         const bool timed = response_format == "verbose_json" || response_format == "srt" || response_format == "vtt";
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
         if (this->cohere_asr_engine) {
             // -a cohere-transcribe2:...: it answers every transcription, whatever the model name
             handle_cohere_transcription(request, response_format, stream, send_response, send_streaming_response, cancellation_token);
             return;
         }
-#endif
         // A model that transcribes by itself (r2t2) answers when it is the one asked for; any other model name is served by
         // the Whisper sidecar (--asr 1), as before.
         Qwen3_ASR* self_asr = nullptr;
@@ -3797,7 +3833,6 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
                                                      language_name, duration, [&] { return cancellation_token->cancelled(); });
                 transcript_log << std::endl;
             } else {
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
             this->whisper_engine->load_audio(audio_raw);
             header_print("FLM", "Transforming audio to text...");
             transcript_log << "Audio content: " << std::flush;
@@ -3806,9 +3841,15 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
             language_name = audio_result.second;
             duration = this->whisper_engine->audio_duration();
             transcript_log << std::endl;
-#else
-            throw std::runtime_error("ASR models are not supported in this build");
-#endif
+            int redone = 0, silent = 0, steps = 0, first_steps = 0;
+            for (const whisper_window::Record& window : this->whisper_engine->last_windows()) {
+                redone += window.attempts > 1;
+                silent += window.skipped;
+                steps += window.decoder_steps;
+                first_steps += window.first_attempt_steps;
+            }
+            header_print("FLM", "Whisper windows: " << this->whisper_engine->last_windows().size() << ", redone: " << redone
+                         << ", silent: " << silent << ", decoder steps: " << steps << " (first attempts: " << first_steps << ")");
             }
 
             if (response_format == "json") {
@@ -3829,23 +3870,24 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
                     response = transcript::to_vtt(segments);
                 }
                 else {
-                    // Whisper's decoder keeps no per-segment statistics: tokens,
-                    // avg_logprob, compression_ratio and no_speech_prob are
-                    // placeholders that no client filter drops a segment on.
+                    // As openai-whisper, a segment carries the numbers of the window it was decoded in.
+                    // r2t2 keeps no such numbers: zeros there, which no client filter drops a segment on.
                     json segments_json = json::array();
                     std::string text;
                     for (const transcript::Segment& segment : segments) {
+                        const whisper_window::Record* window =
+                            self_asr ? nullptr : whisper_window::window_at(this->whisper_engine->last_windows(), segment.start);
                         segments_json.push_back({
                             {"id", (int)segments_json.size()},
-                            {"seek", 0},
+                            {"seek", window ? (int)std::lround(window->start * 100) : 0},
                             {"start", segment.start},
                             {"end", segment.end},
                             {"text", segment.text},
-                            {"tokens", json::array()},
-                            {"temperature", 0.0},
-                            {"avg_logprob", 0.0},
-                            {"compression_ratio", 0.0},
-                            {"no_speech_prob", 0.0}
+                            {"tokens", window ? whisper_window::segment_tokens(*window, segment.start) : std::vector<int>()},
+                            {"temperature", window ? std::round(window->temperature * 10.0) / 10.0 : 0.0},
+                            {"avg_logprob", window ? (double)window->avg_logprob : 0.0},
+                            {"compression_ratio", window ? (double)window->compression_ratio : 0.0},
+                            {"no_speech_prob", window ? (double)window->no_speech_prob : 0.0}
                         });
                         text += segment.text;
                     }
@@ -3869,9 +3911,14 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
         send_response(response);
         //this->whisper_engine->clear_context();
     }
+    catch (const Whisper::undecodable_audio& e) {
+        // as the Cohere path: 415 with the decoder's reason
+        send_response({{"error", {{"message", e.what()}, {"type", "invalid_request_error"}, {"code", 415}}}});
+    }
     catch (const std::exception& e) {
         send_response(ExceptionResponse(e));
     }
+#endif
 }
 
 ///@brief Handle the openai completion request

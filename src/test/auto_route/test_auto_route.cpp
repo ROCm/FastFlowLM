@@ -580,6 +580,7 @@ void test_r2t2_direct_chat_and_auto_exclusion() {
     CHECK(allows_direct_chat_model(false, "r2t2"));
     CHECK(!allows_direct_chat_model(false, "d3"));
     CHECK(!allows_direct_chat_model(false, "whisper-v3"));
+    CHECK(!allows_direct_chat_model(false, "whisper"));
     CHECK(!allows_direct_chat_model(false, "embed-gemma"));
     CHECK(!allows_direct_chat_model(false, "other-non-chat"));
 

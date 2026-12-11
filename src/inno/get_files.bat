@@ -15,8 +15,10 @@ echo Copying model_list.json...
 copy "..\model_list.json" "model_list.json"
 copy "..\model_info.json" "model_info.json"
 
-REM Copy third-party license notices from repo root
-echo Copying THIRD_PARTY_NOTICES.txt...
+REM Copy the license texts and third-party license notices from repo root
+echo Copying license files...
 copy "..\..\THIRD_PARTY_NOTICES.txt" "THIRD_PARTY_NOTICES.txt"
+copy "..\..\LICENSE_RUNTIME.txt" "LICENSE_RUNTIME.txt"
+copy "..\..\LICENSE_BINARY.txt" "LICENSE_BINARY.txt"
 
 echo Done!

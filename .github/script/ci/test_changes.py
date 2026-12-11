@@ -351,7 +351,9 @@ class Cli(unittest.TestCase):
             "src/common/AutoEmbeddingModel/modeling_gemma_embedding.cpp": {"embed-gemma"},
             "src/common/decision/py_json.cpp": {"d3"},
             "src/test/d3_video/fixtures/h264.mp4": {"d3"},
-            "src/include/whisper/whisper_npu.hpp": {"whisper-v3"},
+            "src/include/whisper/whisper_npu.hpp": {"whisper-v3", "whisper"},
+            "src/lib/xrt/libwhisper_npu.so": {"whisper-v3", "whisper"},
+            "src/xclbins/Whisper-Medium-NPU2/whisper_head.xclbin": {"whisper"},
             # Shared by every engine: the pr tier's one model per engine covers it.
             "src/lib/xrt/libgemm.so": set(),
             "src/common/AutoModel/automodel.cpp": set(),
@@ -369,6 +371,7 @@ class Cli(unittest.TestCase):
 
     def test_asr_paths(self):
         for f in ("src/common/whisper/modeling_whisper.cpp", "src/xclbins/Whisper-V3-Turbo-NPU2/x",
+                  "src/xclbins/Whisper-Medium-NPU2/x",
                   "src/lib/hrx/libwhisper_npu.so", "src/common/AutoModel/modeling_gemma4e_audio.cpp",
                   "src/detail/gemma4e_npu/gemma4e_audio.cpp", "src/server/multipart.cpp",
                   ".github/script/npu_test/assets/asr_eval/expected.json"):
@@ -398,6 +401,7 @@ class Cli(unittest.TestCase):
     def test_suites_scoped_to_the_change(self):
         cases = {
             ("src/common/whisper/whisper.cpp",): "asr",
+            ("src/xclbins/Whisper-Medium-NPU2/whisper_head.xclbin",): "asr",
             (".github/script/npu_test/assets/asr_eval/manifest.json",): "asr",
             ("src/common/AutoDecisionModel/auto_decision_model.cpp",): "decision",
             (".github/script/npu_test/assets/d3_goldens.jsonl",): "decision",

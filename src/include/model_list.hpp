@@ -10,6 +10,8 @@
 #include "AutoModel/backend_contract.hpp"
 #include "AutoModel/context_length.hpp"
 #include "AutoModel/model_catalog_overlay.hpp"
+#include "whisper/whisper_family.hpp"
+#include "build_features.hpp"
 #include "nlohmann/json.hpp"
 #include <algorithm>
 #include <iostream>
@@ -250,7 +252,7 @@ class model_list {
             };
 
             for (const auto& [model_type, model_subset] : this->config["models"].items()) {
-                if (model_type == "whisper-v3") continue;
+                if (flm::is_whisper_family(model_type)) continue;
                 else if (model_type == "embed-gemma") continue;
                 else if (model_type == "d3") continue;   // decision models answer /v1/systemone only
                 for (const auto& [size, model_info] : model_subset.items()) {
@@ -326,7 +328,7 @@ class model_list {
                 record.embedding = true;
                 return record;
             }
-            if (family == "whisper-v3" || family == "r2t2" || family == "cohere-transcribe2") {   // transcription only
+            if (flm::is_transcription_only_family(family)) {
                 record.audio = true;
                 return record;
             }
@@ -382,7 +384,7 @@ class model_list {
             std::time_t now = std::time(nullptr);
 
             for (const auto& [model_type, model_subset] : this->config["models"].items()) {
-                if (model_type == "whisper-v3") continue;
+                if (flm::is_whisper_family(model_type)) continue;
                 else if (model_type == "embed-gemma") continue;
                 else if (model_type == "d3") continue;   // decision models answer /v1/systemone only
                 for (const auto& [size, catalog_entry] : model_subset.items()) {
@@ -507,6 +509,12 @@ class model_list {
             return all_tags.find(tag) != all_tags.end();
         }
 
+        /// \brief whether the tag (or bare family) names a speech-to-text model a text-only
+        ///        build (FLM_ENABLE_AUDIO=OFF) took out of the catalog
+        bool is_audio_model_left_out(const std::string& tag) const {
+            return this->audio_models_left_out_.count(this->cut_tag(tag)) != 0;
+        }
+
         /// \brief add one model that lives in a folder the user named
         /// \param model_type the part of the tag before ':'
         /// \param size the part of the tag after ':'
@@ -528,6 +536,10 @@ class model_list {
                 throw std::runtime_error("model tag already exists: " + tag);
             }
             const std::string family = entry.at("details").at("family").get<std::string>();
+            if constexpr (!flm::kBuildHasAudio) {
+                if (flm::is_transcription_only_family(family)) throw std::runtime_error(flm::kNoAudioMessage);
+                if (entry.contains("asr")) entry["asr"] = false;
+            }
             const std::string backend = entry.value(
                 flm::backend::kBackendKey, backend_for_family(model_type));
             const std::string provider = entry.value(
@@ -606,6 +618,8 @@ class model_list {
         /// \brief tags of the built-in catalog, before any overlay merged
         /// \note Empty when no overlay is installed.
         std::unordered_set<std::string> builtin_tags_;
+        /// \brief speech-to-text tags and families a text-only build took out
+        std::unordered_set<std::string> audio_models_left_out_;
 
         void merge_catalog_overlay(
             const flm::catalog::ModelCatalogOverlay& overlay,
@@ -807,6 +821,21 @@ class model_list {
                    backend_entry->second.end();
         }
 
+        /// \brief text-only build: drop a speech-to-text entry, or take the audio input off a chat entry
+        /// \return true if the entry has to go
+        bool leave_out_audio(const std::string& model_type, const std::string& tag, nlohmann::json& model_info) {
+            const auto details = model_info.find("details");
+            const bool has_family = details != model_info.end() && details->is_object() &&
+                                    details->contains("family") && details->at("family").is_string();
+            if (has_family && flm::is_transcription_only_family(details->at("family").get<std::string>())) {
+                this->audio_models_left_out_.insert(tag);
+                this->audio_models_left_out_.insert(model_type);
+                return true;
+            }
+            if (model_info.contains("asr")) model_info["asr"] = false;
+            return false;
+        }
+
         /// \brief Drop entries this build cannot run and materialize their
         ///        exact backend/provider selection.
         /// \note Shipped entries may use the legacy tag-based backend fallback;
@@ -821,6 +850,12 @@ class model_list {
 
                 for (auto& [size, model_info] : model_subset.items()) {
                     const std::string tag = model_type + ":" + size;
+                    if constexpr (!flm::kBuildHasAudio) {
+                        if (this->leave_out_audio(model_type, tag, model_info)) {
+                            unsupported_sizes.push_back(size);
+                            continue;
+                        }
+                    }
                     if (flm::catalog::model_kind(model_info) == flm::catalog::kEmbeddingModelKind) {
                         if (!entry_supports(model_info, tag)) unsupported_sizes.push_back(size);
                         else model_info.erase("supported_platforms");

@@ -12,30 +12,32 @@ class WhisperEncoder {
 private:
     /// @brief constexprs
 
-    static constexpr int hidden_size = WHISPER_D;
-    static constexpr int num_attention_heads = WHISPER_ENCODER_HEADS;
-    static constexpr int head_dim = 64;
-    static constexpr int num_key_value_heads = WHISPER_ENCODER_HEADS;
-    static constexpr int intermediate_size = WHISPER_ENCODER_FFN_D;
-    static constexpr int L = 1536;
-    static constexpr int D = hidden_size;
-    static constexpr int DQ = head_dim * num_attention_heads;
-    static constexpr int DK = head_dim * num_key_value_heads;
-    static constexpr int DV = head_dim * num_key_value_heads;
+    const WhisperDims dims;
+    const int hidden_size = dims.d_model;
+    const int num_attention_heads = dims.encoder_heads;
+    static constexpr int head_dim = WHISPER_HEAD_DIM;
+    const int num_key_value_heads = dims.encoder_heads;
+    const int intermediate_size = dims.encoder_ffn;
+    static constexpr int L = WHISPER_PADDED_FRAMES;
+    const int D = hidden_size;
+    const int DQ = head_dim * num_attention_heads;
+    const int DK = head_dim * num_key_value_heads;
+    const int DV = head_dim * num_key_value_heads;
 
-    static constexpr int num_hidden_layers = 32;//  WHISPER_ENCODER_LAYERS; debug
+    const int num_hidden_layers = dims.encoder_layers;
+    const int num_decoder_layers = dims.decoder_layers;
 
-    static constexpr size_t total_proj_weights =
-          (num_attention_heads * head_dim) * hidden_size
-        + (num_key_value_heads * head_dim) * hidden_size * 2
-        + hidden_size * hidden_size
-        + intermediate_size * hidden_size * 2;
-    static constexpr size_t weight_q_k_v_size = D * (DQ + DK + DV);
-    static constexpr size_t weight_o_size = D * DQ;
-    static constexpr size_t weight_up_size = D * intermediate_size;
-    static constexpr size_t weight_down_size = intermediate_size * D;
-    static constexpr size_t total_proj_weights_size = total_proj_weights * 5 / 8;
-    static constexpr size_t kv_cache_size = L * num_key_value_heads * head_dim * 2;
+    const size_t total_proj_weights =
+          (size_t)(num_attention_heads * head_dim) * hidden_size
+        + (size_t)(num_key_value_heads * head_dim) * hidden_size * 2
+        + (size_t)hidden_size * hidden_size
+        + (size_t)intermediate_size * hidden_size * 2;
+    const size_t weight_q_k_v_size = (size_t)D * (DQ + DK + DV);
+    const size_t weight_o_size = (size_t)D * DQ;
+    const size_t weight_up_size = (size_t)D * intermediate_size;
+    const size_t weight_down_size = (size_t)intermediate_size * D;
+    const size_t total_proj_weights_size = total_proj_weights * 5 / 8;
+    const size_t kv_cache_size = (size_t)L * num_key_value_heads * head_dim * 2;
 
     static constexpr int proj_y_group_id = 3;
     static constexpr int proj_x_group_id = 4;
@@ -110,185 +112,6 @@ private:
     }
     #endif
 
-    // ===================================================================================
-    //
-    //              Conv1d2: BLOCKED DIRECT CONVOLUTION
-    //
-    // ===================================================================================
-
-    /**
-    * @brief Applies 1D convolution with stride 2, kernel 3 using a direct, blocked AVX-512 implementation.
-    *
-    * This version introduces two key optimizations:
-    * 1. AVX-512 Intrinsics: Processes 16 output elements simultaneously, doubling the throughput of the AVX2 version.
-    * The `_mm512_*` intrinsics are used for all vector operations.
-    *
-    * 2. Cache Blocking (Tiling): The outer loop is restructured to compute a block of output channels (OC_BLOCK)
-    * at once. This significantly improves data reuse. For a given spatial window, the corresponding input data
-    * is loaded once from the de-interleaved streams and then reused for all output channels within the block.
-    * This drastically reduces the number of times we have to go to main memory for the input tensor, leading
-    * to much better cache performance.
-    *
-    * @param dest   Destination buffer (bf16)
-    * @param src    Source buffer (bf16)
-    * @param weight Weight buffer (bf16)
-    * @param bias   Bias buffer (bf16)
-    */
-    void apply_conv1d2_s2_k3(buffer<bf16>& dest, buffer<bf16>& src, buffer<bf16>& weight, buffer<bf16>& bias, int frames = 3000) {
-        const int L_in = frames;     // frames in src (conv1 output), channel-major with stride L_in
-        const int IC = 1280;
-        const int K  = 3;
-        const int OC = weight.size() / (IC * K);
-        const int stride = 2;
-        const int padding = 1;
-        const int L_out = (L_in + 2 * padding - K) / stride + 1;
-
-        // --- AVX-512 specific constants ---
-        const int simd_width = 16;
-        // --- Cache blocking parameter ---
-        // Process this many output channels at a time to improve input data reuse.
-        // Must be chosen to balance register pressure and cache benefits.
-        const int OC_BLOCK = 4;
-
-        // Assertions to ensure dimensions are valid
-        assert(dest.size() >= (size_t)OC * L_out);
-        assert((int)bias.size() == OC);
-        assert(weight.size() == OC * IC * K);
-
-        // --- Pointers to raw data ---
-        bf16* src_ptr  = src.data();
-        bf16* w_ptr    = weight.data();
-        bf16* dst_ptr  = dest.data();
-        bf16* bias_ptr = bias.data();
-
-        auto IDX_SRC = [&](int ic, int t) -> bf16& { return src_ptr[ic * L_in + t]; };
-        std::vector<float> weight_f(weight.size());
-        for (size_t idx = 0; idx < weight.size(); ++idx) {
-            weight_f[idx] = (float)w_ptr[idx];
-        }
-
-        auto IDX_W   = [&](int oc, int ic, int k) -> float { return weight_f[(oc * IC + ic) * K + k]; };
-        auto IDX_DST = [&](int oc, int t)  -> bf16& { return dst_ptr[oc * L_out + t]; };
-
-        // -----------------------------------------------------------------
-        // STEP 1: De-interleave source into even/odd fp32 streams for contiguous vector loads.
-        // This pre-processing step is kept from the original implementation as it simplifies
-        // the main vectorized loop by ensuring memory accesses are contiguous.
-        // -----------------------------------------------------------------
-        const int L_even = (L_in + 1) / 2;
-        const int L_odd  = L_in / 2;
-        std::vector<float> even(IC * L_even);
-        std::vector<float> odd (IC * L_odd );
-
-        #pragma omp parallel for schedule(static)
-        for (int ic = 0; ic < IC; ++ic) {
-            for (int e = 0; e < L_even; ++e) even[ic * L_even + e] = (2 * e < L_in) ? (float)IDX_SRC(ic, 2 * e) : 0.0f;
-            for (int o = 0; o < L_odd; ++o) odd[ic * L_odd + o] = (2 * o + 1 < L_in) ? (float)IDX_SRC(ic, 2 * o + 1) : 0.0f;
-        }
-        auto EVEN = [&](int ic, int e) -> float& { return even[ic * L_even + e]; };
-        auto ODD  = [&](int ic, int o) -> float& { return odd[ic * L_odd + o]; };
-
-        // Pre-convert biases to fp32
-        std::vector<float> bias_f(OC);
-        for(int i = 0; i < OC; ++i) bias_f[i] = (float)bias_ptr[i];
-
-        // -----------------------------------------------------------------
-        // STEP 2: Main computation loops with cache blocking
-        // Loop order: OC Blocks -> Spatial (t) -> IC
-        // -----------------------------------------------------------------
-        // Output-channel blocks are independent, so they run on all cores.
-        const int n_oc_blocks = OC / OC_BLOCK;
-        #pragma omp parallel for schedule(static)
-        for (int blk = 0; blk < n_oc_blocks; ++blk) {
-            const int oc = blk * OC_BLOCK;
-            // ---- Head (t = 0): Scalar computation due to left padding ----
-            {
-                const int t = 0;
-                float acc[OC_BLOCK];
-                for(int i=0; i<OC_BLOCK; ++i) acc[i] = bias_f[oc+i];
-
-                for (int ic = 0; ic < IC; ++ic) {
-                    float v1 = EVEN(ic, 0);
-                    float v2 = (L_odd > 0) ? ODD(ic, 0) : 0.0f;
-                    for(int i=0; i<OC_BLOCK; ++i) {
-                        acc[i] += v1 * IDX_W(oc + i, ic, 1);
-                        if (L_odd > 0) acc[i] += v2 * IDX_W(oc + i, ic, 2);
-                    }
-                }
-                for(int i=0; i<OC_BLOCK; ++i) IDX_DST(oc + i, t) = (bf16)acc[i];
-            }
-
-            // ---- Vector body: Process 16 spatial locations (t) at a time ----
-            int t = 1;
-            int t_end_vec = std::min({L_even, L_odd, L_odd + 1}) - simd_width;
-
-            for (; t <= t_end_vec; t += simd_width) {
-                __m512 acc[OC_BLOCK];
-                for(int i=0; i<OC_BLOCK; ++i) acc[i] = _mm512_set1_ps(bias_f[oc+i]);
-
-                for (int ic = 0; ic < IC; ++ic) {
-                    // Load input data ONCE. This is the key cache benefit.
-                    // This data will be reused for all OC_BLOCK channels.
-                    const __m512 x0 = _mm512_loadu_ps(&ODD(ic, t - 1));
-                    const __m512 x1 = _mm512_loadu_ps(&EVEN(ic, t));
-                    const __m512 x2 = _mm512_loadu_ps(&ODD(ic, t));
-
-                    // Perform FMA for each output channel in the block
-                    for(int i=0; i<OC_BLOCK; ++i) {
-                        const __m512 w0 = _mm512_set1_ps(IDX_W(oc + i, ic, 0));
-                        const __m512 w1 = _mm512_set1_ps(IDX_W(oc + i, ic, 1));
-                        const __m512 w2 = _mm512_set1_ps(IDX_W(oc + i, ic, 2));
-
-                        acc[i] = _mm512_fmadd_ps(x0, w0, acc[i]);
-                        acc[i] = _mm512_fmadd_ps(x1, w1, acc[i]);
-                        acc[i] = _mm512_fmadd_ps(x2, w2, acc[i]);
-                    }
-                }
-
-                // Store results for the block
-                for(int i=0; i<OC_BLOCK; ++i) {
-                    __m256i y_bf16 = fp32_to_bf16_avx512(acc[i]);
-                    _mm256_storeu_si256((__m256i*)&IDX_DST(oc + i, t), y_bf16);
-                }
-            }
-
-            // ---- Tail (remaining t): Scalar computation for the rest of the row ----
-            for (; t < L_out; ++t) {
-                float acc[OC_BLOCK];
-                for(int i=0; i<OC_BLOCK; ++i) acc[i] = bias_f[oc+i];
-
-                for (int ic = 0; ic < IC; ++ic) {
-                    float v0 = (t > 0 && t - 1 < L_odd) ? ODD(ic, t - 1) : 0.0f;
-                    float v1 = (t < L_even) ? EVEN(ic, t) : 0.0f;
-                    float v2 = (t < L_odd) ? ODD(ic, t) : 0.0f;
-                    for(int i=0; i<OC_BLOCK; ++i) {
-                        acc[i] += v0 * IDX_W(oc + i, ic, 0);
-                        acc[i] += v1 * IDX_W(oc + i, ic, 1);
-                        acc[i] += v2 * IDX_W(oc + i, ic, 2);
-                    }
-                }
-                for(int i=0; i<OC_BLOCK; ++i) IDX_DST(oc + i, t) = (bf16)acc[i];
-            }
-        }
-
-        // --- Final tail for any remaining output channels not fitting in a full block ---
-        for (int oc = n_oc_blocks * OC_BLOCK; oc < OC; ++oc) {
-            for (int t = 0; t < L_out; ++t) {
-                float acc = bias_f[oc];
-                for (int ic = 0; ic < IC; ++ic) {
-                    int base = t * stride - padding;
-                    for (int k=0; k<K; ++k) {
-                        int idx = base + k;
-                        if (idx >= 0 && idx < L_in) {
-                            acc += (float)IDX_SRC(ic, idx) * IDX_W(oc, ic, k);
-                        }
-                    }
-                }
-                IDX_DST(oc, t) = (bf16)acc;
-            }
-        }
-    }
-
     void apply_layernorm_avx(buffer<bf16>& dest, buffer<bf16>& src, buffer<bf16>& weight, buffer<bf16>& bias, float eps) {
         int total = src.size();
         assert(weight.size() == bias.size());
@@ -353,91 +176,6 @@ private:
                 float norm = (x_val - mean) * inv_std;
                 float y_val = norm * (float)weight[i] + (float)bias[i];
                 y_ptr[i] = bf16(y_val);
-            }
-        }
-    }
-
-    void apply_conv1d1_gemm(buffer<bf16>& dest, buffer<bf16>& src, buffer<bf16>& weight, buffer<bf16>& bias, int frames = 3000) {
-        const int src_stride = 3000;   // mel frames per channel in src
-        const int Length = frames;     // frames to convolve (zero padding after the last one)
-        const int kernel_size = 3;
-        const int padding = 1;
-        const int IC = 128;                                   // input channels (mel bins)
-        const int OC = weight.size() / (IC * kernel_size);     // output channels
-        const int L_out = Length + 2 * padding - kernel_size + 1;
-        const int simd_width = 8;
-
-        // ------------------------------------------------------------------
-        // Step 1: Preload weight to fp32, row-major [OC x (IC*K)]
-        // ------------------------------------------------------------------
-        const int kernel_dim = IC * kernel_size;
-        std::vector<__m256> W_fp32(OC * kernel_dim / simd_width);
-        for (int oc = 0; oc < OC; ++oc) {
-            for (int d = 0; d < kernel_dim; d += simd_width) {
-                __m128i w_bf16 = _mm_loadu_si128((const __m128i*)&weight[oc * kernel_dim + d]);
-                W_fp32[(oc * kernel_dim + d) / simd_width] = bf16o_fp32(w_bf16);
-            }
-        }
-
-        // ------------------------------------------------------------------
-        // Step 2: im2col transform of src → fp32 matrix
-        // Store row-major: [L_out x kernel_dim]
-        // Each row is a window of size kernel_dim (contiguous in memory)
-        // ------------------------------------------------------------------
-        std::vector<float> im2col((size_t)L_out * kernel_dim);
-        #pragma omp parallel for schedule(static)
-        for (int t = 0; t < L_out; ++t) {
-            float* row = &im2col[t * kernel_dim];
-            for (int ic = 0; ic < IC; ++ic) {
-                for (int k = 0; k < kernel_size; ++k) {
-                    int idx = t + k - padding;
-                    float val = 0.0f;
-                    if (idx >= 0 && idx < Length) {
-                        bf16 x_bf16 = src[ic * src_stride + idx];
-                        val = float(x_bf16);
-                    }
-                    row[ic * kernel_size + k] = val;
-                }
-            }
-        }
-
-        // ------------------------------------------------------------------
-        // Step 3: GEMM (OC x kernel_dim) * (kernel_dim x L_out) = OC x L_out
-        // ------------------------------------------------------------------
-        #pragma omp parallel for schedule(static)
-        for (int oc = 0; oc < OC; ++oc) {
-            float bias_f = (float)bias[oc];
-
-            for (int t = 0; t < L_out; ++t) {
-                __m256 acc = _mm256_setzero_ps();
-                const float* row = &im2col[t * kernel_dim];
-
-                int d = 0;
-                for (; d <= kernel_dim - simd_width; d += simd_width) {
-                    // Load 8 input values
-                    __m256 x_fp32 = _mm256_loadu_ps(&row[d]);
-
-                    // Load 8 weights (preconverted)
-                    __m256 w_fp32 = W_fp32[(oc * kernel_dim + d) / simd_width];
-
-                    // acc += x*w
-                    acc = _mm256_fmadd_ps(x_fp32, w_fp32, acc);
-                }
-
-                // Horizontal sum of acc
-                float sum = bias_f + hsum256(acc);
-
-                // Handle tail (if kernel_dim not multiple of 8)
-                for (; d < kernel_dim; ++d) {
-                    float x = row[d];
-                    float w = (float)weight[oc * kernel_dim + d];
-                    sum += x * w;
-                }
-
-                // Store back to dest (fp32 → bf16)
-                __m256 y = _mm256_set1_ps(sum);
-                __m128i y_bf16 = f32o_bf16(y);
-                dest[oc * L_out + t] = ((bf16*)&y_bf16)[0];
             }
         }
     }
@@ -601,100 +339,6 @@ private:
         }
     }
 
-    // Vectorized version with AVX512 for better performance
-    void transpose_zeropad_add_positional_embedding_avx512_vectorized(
-        buffer<bf16>& output_data,           // Output: (1536, 1280) with positional embeddings added
-        const buffer<bf16>& input_data,      // Input: (1280, 1500)
-        const buffer<bf16>& positional_embedding, // Positional embeddings: (1536, 1280)
-        const int input_height,              // 1280
-        const int input_width,               // 1500
-        const int output_height,             // 1536 (padded height)
-        const int output_width) {            // 1280
-
-        const size_t simd_width = 16; // AVX512 processes 16 floats at once
-        const size_t input_size = (size_t)input_height * input_width;
-        const size_t output_size = (size_t)output_height * output_width;
-
-        // Initialize output with zeros (zero-padding)
-        std::fill(output_data.begin(), output_data.end(), bf16(0.0f));
-
-        // Process in vectorized blocks
-        const int VECTOR_BLOCK_SIZE = 64; // Process 64 elements at a time
-
-        // Only process the transposed data (1500 rows), leave the rest zero-padded
-        const int transposed_height = input_width; // 1500 (after transpose)
-
-        for (int i = 0; i < transposed_height; ++i) {
-            for (int j_start = 0; j_start < input_height; j_start += VECTOR_BLOCK_SIZE) {
-                int j_end = std::min(j_start + VECTOR_BLOCK_SIZE, input_height);
-
-                // Process vectorized chunks
-                int j = j_start;
-                for (; j + simd_width <= j_end; j += simd_width) {
-                    // Load 16 input values (transposed)
-                    alignas(64) float input_vals[16];
-                    alignas(64) float embed_vals[16];
-
-                    for (int k = 0; k < 16; ++k) {
-                        const size_t input_idx = (size_t)(j + k) * input_width + i;
-                        const size_t embed_idx = (size_t)i * output_width + (j + k);
-
-                        input_vals[k] = float(input_data[input_idx]);
-                        embed_vals[k] = float(positional_embedding[embed_idx]);
-                    }
-
-                    // Load into AVX512 registers
-                    __m512 input_vec = _mm512_loadu_ps(input_vals);
-                    __m512 embed_vec = _mm512_loadu_ps(embed_vals);
-
-                    // Add: result = input + embedding
-                    __m512 result_vec = _mm512_add_ps(input_vec, embed_vec);
-
-                    // Store result (transposed back)
-                    alignas(64) float result_vals[16];
-                    _mm512_storeu_ps(result_vals, result_vec);
-
-                    for (int k = 0; k < 16; ++k) {
-                        const size_t output_idx = (size_t)i * output_width + (j + k);
-                        output_data[output_idx] = (bf16)result_vals[k];
-                    }
-                }
-
-                // Handle remaining elements
-                for (; j < j_end; ++j) {
-                    const size_t input_idx = (size_t)j * input_width + i;
-                    const size_t output_idx = (size_t)i * output_width + j;
-                    const size_t embed_idx = (size_t)i * output_width + j; // FIXED: Use padded_width
-
-                    float input_val = float(input_data[input_idx]);
-                    float embed_val = float(positional_embedding[embed_idx]);
-                    float result_val = input_val + embed_val;
-                    output_data[output_idx] = (bf16)result_val;
-                }
-            }
-        }
-    }
-
-    // Optimized version specifically for your dimensions (1280, 1500) -> (1536, 1280)
-    void transpose_zeropad_add_positional_embedding_1280x1500_avx512(
-        buffer<bf16>& output_data,           // Output: (out_rows, 1280) with positional embeddings added
-        const buffer<bf16>& input_data,      // Input: (1280, in_width)
-        const buffer<bf16>& positional_embedding, // Positional embeddings: (1536, 1280)
-        int in_width = 1500,
-        int out_rows = 1536) {
-
-        const int input_height = 1280;
-        const int input_width = in_width;
-        const int output_height = out_rows;
-        const int output_width = 1280;
-
-        // Use the vectorized version for optimal performance
-        transpose_zeropad_add_positional_embedding_avx512_vectorized(
-            output_data, input_data, positional_embedding,
-            input_height, input_width, output_height, output_width
-        );
-    }
-
     /**
     * @brief Highly optimized AVX-512 implementation for adding bias with advanced cache optimization.
     *
@@ -706,8 +350,8 @@ private:
     * 5. Better register utilization
     *
     * @param dest   Output buffer (bf16) - same size as src
-    * @param src    Input q projection matrix (bf16) - [1536, 1280]
-    * @param bias   Bias vector (bf16) - [1, 1280]
+    * @param src    Input q projection matrix (bf16) - [1536, D]
+    * @param bias   Bias vector (bf16) - [1, D]
     */
     void add_bias_optimized(buffer<bf16>& dest, buffer<bf16>& src, buffer<bf16>& bias, int rows = 1536) {
         const int ROWS = rows;
@@ -719,7 +363,7 @@ private:
 
         // Validate input dimensions
         assert(src.size() >= (size_t)ROWS * COLS);
-        assert(bias.size() == COLS);
+        assert(bias.size() == (size_t)COLS);
         assert(dest.size() >= (size_t)ROWS * COLS);
 
         // Get raw pointers
@@ -897,11 +541,7 @@ private:
     }
 
     void load_all_proj_weights(buffer<u8>& w, Q4NX& q4nx, int layer_idx){
-        const int DQ = 1280;
-        const int DK = 1280;
-        const int DV = 1280;
-        const int D = 1280;
-        const int INTERMEDIATE_SIZE = 5120;
+        const int INTERMEDIATE_SIZE = intermediate_size;
         u8* w_ptr = w.data();
         u8* w_ptr_end = w.end();
         {
@@ -989,8 +629,8 @@ private:
     buffer<bf16> weights_o;
     buffer<bf16> weights_up;
     buffer<bf16> weights_down;
-    // Per-layer cache of the dequantised bf16 weights (about 1.25 GB for 32
-    // layers), on by default; WHISPER_CACHE_DEQUANT=0 turns it off. Filled on the
+    // Per-layer cache of the dequantised bf16 weights (about 1.25 GB for turbo's
+    // 32 layers), on by default; WHISPER_CACHE_DEQUANT=0 turns it off. Filled on the
     // first encode; later encodes skip the dequant xclbin, which also saves two
     // xclbin switches per layer.
     bool cache_dequant = [] {
@@ -1002,8 +642,8 @@ private:
     std::vector<buffer<bf16>> cache_o = std::vector<buffer<bf16>>(num_hidden_layers);
     std::vector<buffer<bf16>> cache_up = std::vector<buffer<bf16>>(num_hidden_layers);
     std::vector<buffer<bf16>> cache_down = std::vector<buffer<bf16>>(num_hidden_layers);
-    std::vector<bool> kv_dequant_cached = std::vector<bool>(WHISPER_DECODER_LAYERS, false);
-    std::vector<buffer<bf16>> cache_kv = std::vector<buffer<bf16>>(WHISPER_DECODER_LAYERS);
+    std::vector<bool> kv_dequant_cached = std::vector<bool>(num_decoder_layers, false);
+    std::vector<buffer<bf16>> cache_kv = std::vector<buffer<bf16>>(num_decoder_layers);
 
     buffer<bf16> buf_q_o_d; // shared by q_proj, o_proj, down_proj
     buffer<bf16> buf_attn_output;
@@ -1061,9 +701,11 @@ private:
     void prepare_sequences();
 
     // conv front end on the NPU (see conv_front_end)
-    static constexpr int CONV1_K = 4 * 128;          // 4 frames x 128 mel bins (4th frame: zero weights)
-    static constexpr int CONV2_K = 3 * 1280;         // 3 frames x 1280 channels
-    static constexpr int CONV1_ROWS = 3072 + 4;      // conv1 rows read + padding rows
+    const int MEL = dims.mel_bins;
+    const int CONV1_K = dims.conv1_k();              // 3 frames x MEL, zero weights up to the 256 step
+    const int CONV2_K = 3 * hidden_size;             // 3 frames x D channels
+    static constexpr int CONV1_M = 3072;             // 3000 mel frames, padded to the matmul's 768-row step
+    static constexpr int CONV1_ROWS = CONV1_M + 4;   // conv1 rows read + padding rows
     npu_app conv1_mm, conv2_mm;
     buffer<bf16> conv1_x, conv1_w, conv2_x, conv2_w;
     std::vector<float> conv1_bias_f32, conv2_bias_f32;

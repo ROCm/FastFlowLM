@@ -1135,6 +1135,12 @@
         "xclbins-Whisper_whisper_lm_head_npu_bin"
       ]
     },
+    "Whisper/whisper_medium_lm_head_npu_bin": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Whisper_whisper_medium_lm_head_npu_bin"
+      ]
+    },
     "bfp16_gemm": {
       "model_types": [],
       "artifacts": [

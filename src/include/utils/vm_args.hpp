@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <vector>
 #include "program_args.hpp"
+#include "build_features.hpp"
 #include "route/auto_route.hpp"
 
 namespace arg_utils {
@@ -40,6 +41,7 @@ inline void print_help(po::options_description& general) {
     std::cout << "Examples:" << std::endl;
     std::cout << "\tflm run llama3.2:1b" << std::endl;
     std::cout << "\tflm run llama3.2:1b --asr whisper-v3:turbo" << std::endl;
+    std::cout << "\tflm run llama3.2:1b --asr whisper:medium --timestamps" << std::endl;
     std::cout << "\tflm run llama3.2:1b --modelscope 1" << std::endl;
     std::cout << "\tflm serve llama3.2:1b --pmode balanced" << std::endl;
     std::cout << "\tflm pull llama3.2:1b --force" << std::endl;
@@ -61,6 +63,7 @@ inline void print_help(po::options_description& general) {
     std::cout << "\tflm serve llama3.2:1b --embed embed-gemma:300m" << std::endl;
     std::cout << "\tflm serve --model-dir C:\\models\\Qwen3-VL-4B-NPU2 --family qwen3vl" << std::endl;
     std::cout << "\tflm serve -a whisper-v3:turbo" << std::endl;
+    std::cout << "\tflm serve -a whisper:medium" << std::endl;
     std::cout << "\tflm serve -e embed-gemma:300m" << std::endl;
     std::cout << "\tflm serve llama3.2:1b --modelscope 1" << std::endl;
     std::cout << "\tflm serve qwen3vl-it:4b --img-pre-resize 1" << std::endl;
@@ -89,7 +92,10 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
             ("pmode", po::value<std::string>(&parsed_args.power_mode)->default_value("performance"),
              "Set power mode: powersaver, balanced, performance, turbo")
             ("asr,a", po::value<std::string>(&asr_arg)->default_value("0"),
-             "ASR model to load: a model tag (e.g. whisper-v3:turbo), 1 = the default ASR model, 0 = none")
+             "ASR model to load: a model tag (e.g. whisper-v3:turbo, whisper:medium), 1 = the default ASR model (whisper-v3:turbo), 0 = none")
+            ("timestamps", po::bool_switch(&parsed_args.timestamps),
+             "Run with a Whisper --asr model: print the transcript of an /input audio file as timed segments, "
+             "\"[00:00.000 --> 00:03.420]  text\"; the chat model still gets the plain text")
             ("embed,e", po::value<std::string>(&embed_arg)->default_value("0"),
             "Embedding model to load: a model tag (e.g. embed-gemma:300m), 1 = the default embedding model, 0 = none")
             ("decision,d", po::value<std::string>(&parsed_args.decision)->default_value(""),
@@ -266,6 +272,15 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
                 std::cerr << "Error: " << list_error << "\n";
                 return false;
             }
+        }
+
+        if (parsed_args.timestamps && (parsed_args.command != "run" || vm.count("version"))) {
+            std::cerr << "Error: --timestamps is only supported with run" << std::endl;
+            return false;
+        }
+        if (parsed_args.timestamps && !flm::kBuildHasAudio) {
+            std::cerr << "Error: --timestamps: " << flm::kNoAudioMessage << std::endl;
+            return false;
         }
 
         if (parsed_args.dry_run && (parsed_args.command != "pull" || vm.count("version"))) {

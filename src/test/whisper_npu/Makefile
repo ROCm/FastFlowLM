@@ -25,6 +25,7 @@ SOURCES += ../../common/audio/audio_reader.cpp
 SOURCES += ../../common/audio/audio_decoder.cpp
 SOURCES += ../../common/audio/audio_resampler.cpp
 SOURCES += ../../common/whisper/modeling_whisper.cpp
+SOURCES += ../../include/lodepng/lodepng.cpp
 
 HEADERS += ../../include/llama/whisper_npu.hpp
 HEADERS += ../../include/llama/whisper_npu_sequence.hpp

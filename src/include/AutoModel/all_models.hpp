@@ -43,7 +43,7 @@ inline ModelLoadPlan resolve_model_load(const std::string& model_tag, model_list
         // These built-in non-generation families use the CLI fallback. Any
         // other unregistered family remains an error so a missing extension
         // cannot silently select another model.
-        if (family == "whisper-v3" || family == "d3") {
+        if (flm::is_whisper_family(family) || family == "d3") {
             header_print_r("ERROR", "Unsupported model family or non-llm: "
                                         << family);
             auto fallback = available_models.get_model_info("llama3.2:1b");

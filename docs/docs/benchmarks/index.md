@@ -34,7 +34,7 @@ Browse detailed NPU benchmark results for each major model family supported by F
 - [Nemotron Bolt](nemotron3.5-bolt_results/)
 - [Nemotron Bolt DFlash](nemotron3.5-bolt-dflash_results/)
 - [Flash Models](flash_results/)
-- [Whisper](whisper_results/)
+- [Whisper](whisper_results/) (`whisper:medium` v1.0.16 or later)
 - [Confucius4-R2T2](r2t2_results/)
 - [Cohere Transcribe 2](cohere-transcribe2_results/) (FLM v1.0.16 or later)
 - [Inkling](inkling_results/) (FLM v1.0.14 or later; `inkling-2-dflash2:mini` v1.0.15 or later)
