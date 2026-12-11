@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace flm::core {
 
@@ -58,16 +59,17 @@ enum class KvCache {
 inline constexpr std::uint32_t kPageRows = 4096;
 
 /// \brief one corelib model, its packed weights, and the tokens it holds
-/// \note Text only. corelib packs the weights from the file at construction,
+/// \note Text only. corelib packs the weights from the files at construction,
 ///       which is the slow part of a load; the KV cache is sized once, at the
 ///       capacity corelib rounds `max_length` up to.
 class CorelibModel final : public causal_lm {
 public:
-    /// \param weights the file corelib packs the weights from
+    /// \param weights the files corelib packs the weights from, the model's own
+    ///        first: one GGUF, or an ONNX export's graphs
     /// \param max_length positions this engine may run: 1..spec.context_limit
     /// \param kv_cache every session's, those a longer context recreates too,
     ///        so a snapshot restores into a session of its own layout
-    CorelibModel(ModelSpec spec, std::filesystem::path weights,
+    CorelibModel(ModelSpec spec, std::vector<std::filesystem::path> weights,
                  std::shared_ptr<corelib::CorelibRuntime> runtime,
                  std::uint32_t max_length, KvCache kv_cache = KvCache::kBf16);
     ~CorelibModel() override;

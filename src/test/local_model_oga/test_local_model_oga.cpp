@@ -382,6 +382,54 @@ void test_a_folder_of_another_format_is_not_an_oga_package() {
     RequireContains(message, "genai_config.json");
 }
 
+/// \brief a package whose vision model has the type `type` and names image_processor.json as its processor config
+void make_package_naming_an_image_processor(const fs::path& root, const std::string& type) {
+    write_file(root / "genai_config.json", nlohmann::json{
+        {"model", {
+            {"type", type},
+            {"context_length", 262144},
+            {"decoder", {{"filename", "decoder/model.onnx"}}},
+            {"embedding", {{"filename", "embedding/model.onnx"}}},
+            {"vision", {{"filename", "vision_encoder/model.onnx"}, {"config_filename", "image_processor.json"}}}}},
+        {"search", {{"max_length", 4096}}}}.dump());
+    write_file(root / "config.json", "{}");
+    write_file(root / "tokenizer.json", "tokenizer");
+    write_file(root / "preprocessor_config.json", "{}");
+    write_file(root / "decoder" / "model.onnx", "graph");
+    write_file(root / "decoder" / "model.onnx.data", "0123456789");
+    write_file(root / "embedding" / "model.onnx", "graph");
+    write_file(root / "vision_encoder" / "model.onnx", "graph");
+}
+
+/// \brief a MiniCPM-V package is a phi3v one without the image processor config its genai_config.json names
+void test_a_phi3v_package_need_not_ship_its_image_processor_config() {
+    TempFolder folder("MiniCPM-V-4.7-1B-hipep");
+    make_package_naming_an_image_processor(folder.path, "phi3v");
+    const auto local = flm::catalog::build_local_model_entry(folder.path, "minicpm-v-4.7", "aie2p");
+    TEST_REQUIRE(local.tag == "minicpm-v-4.7-1b-hipep-oga-hipep:local");
+    TEST_REQUIRE(local.entry.at("vlm") == true);
+    TEST_REQUIRE(local.entry.at("default_context_length") == 4096);
+    // preprocessor_config.json is what the MiniCPM-V frontend preprocesses the pictures by
+    const std::set<std::string> expected = {
+        "genai_config.json", "config.json", "tokenizer.json", "preprocessor_config.json",
+        "decoder/model.onnx", "decoder/model.onnx.data", "embedding/model.onnx", "vision_encoder/model.onnx"};
+    TEST_REQUIRE(files_of(local.entry) == expected);
+
+    // a package that does ship the file has it listed
+    write_file(folder.path / "image_processor.json", "{}");
+    auto with_config = expected;
+    with_config.insert("image_processor.json");
+    TEST_REQUIRE(files_of(flm::catalog::build_local_model_entry(folder.path, "minicpm-v-4.7", "aie2p").entry) ==
+                 with_config);
+
+    // a package of a type whose pictures OGA's processor prepares must have the config it names
+    TempFolder other("other-type");
+    make_package_naming_an_image_processor(other.path, "gemma4_unified");
+    RequireContains(RequireThrows<std::runtime_error>([&] {
+        flm::catalog::build_local_model_entry(other.path, "gemma4e", "aie2p");
+    }), "image_processor.json");
+}
+
 /// \brief opt-in: a real package against the shipped entry of the same model
 /// \note FLM_TEST_LOCAL_MODEL_DIR is the folder, FLM_TEST_LOCAL_MODEL_TAG the
 ///       shipped tag it should agree with (e.g. qwen3.8-oga-hipep:27b); the
@@ -436,6 +484,8 @@ int main() {
             "model_list checks the platform an entry names");
     RunTest(test_a_folder_of_another_format_is_not_an_oga_package,
             "a folder of another format is not an OGA package");
+    RunTest(test_a_phi3v_package_need_not_ship_its_image_processor_config,
+            "a phi3v package need not ship its image processor config");
     RunTest(test_a_real_package_matches_the_shipped_entry,
             "a real package matches the shipped entry");
     std::cout << "All local OGA model tests passed\n";

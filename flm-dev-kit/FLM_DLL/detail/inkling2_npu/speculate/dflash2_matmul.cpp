@@ -32,7 +32,6 @@
 #include <immintrin.h>
 #include <omp.h>
 
-#if !defined(FLM_USE_HRX)
 namespace dflash2 {
 namespace {
 constexpr int UNIT = 4736, X_OFF = 128, YU = 96, NCH = 16, OP_PROJ8 = 8, OP_GEMMB = 11, OP_ATTN = 13, KMAX = 3072;
@@ -47,6 +46,11 @@ void f2bf64(const float* x, uint16_t* d, float s = 1.0f) {
     }
 }
 
+#if defined(FLM_USE_HRX)
+ert_cmd_state wait_run(flm_rt::run& run, int /*ms*/) {
+    return run.wait();
+}
+#else
 // A run that does not complete leaves cores stalled; tearing its hw context down right away can wedge amdxdna
 ert_cmd_state wait_run(xrt::run& run, int ms) {
     ert_cmd_state st = ERT_CMD_STATE_TIMEOUT;
@@ -76,6 +80,7 @@ ert_cmd_state wait_run(xrt::run& run, int ms) {
     }
     return st;
 }
+#endif
 
 // bfp16ebs8 block of 8 values: exponent byte, 8 int8 mantissas (value = q 2^(e - 133)); e < 6 is a zero block
 void enc8(const float* v, uint8_t* blk) {
@@ -141,8 +146,8 @@ struct npu_matmul::impl {
     long long n_attn = 0;
     // one run object per (executable, weight offset), restarted every time: building it (and the sub-buffer of the
     // offset) costs more than the run's own submission
-    std::map<std::pair<const npu_app*, size_t>, xrt::run> runs;
-    xrt::run& run_for(npu_app& a, buffer<uint8_t>& o, buffer<uint8_t>& w, size_t off) {
+    std::map<std::pair<const npu_app*, size_t>, flm_rt::run> runs;
+    flm_rt::run& run_for(npu_app& a, buffer<uint8_t>& o, buffer<uint8_t>& w, size_t off) {
         auto it = runs.find({&a, off});
         if (it == runs.end()) it = runs.emplace(std::make_pair(&a, off), a.create_run(o, bound_arg{&w, off})).first;
         return it->second;
@@ -304,11 +309,18 @@ void npu_matmul::commit() {
         }
     }
     s.wt.sync_to_device();
+#if defined(FLM_USE_HRX)
+    // Eagerly flush the entire weights BO so sub-range offset bindings work regardless of dispatch order
+    hrx::hrx_report(hrx_buffer_flush_range(s.wt.bo().handle(), 0, s.wt.bo().size()), "dflash2 wt commit flush");
+#endif
     if (s.a_layers) {
         s.a_io = s.app.create_bo_buffer<uint8_t>((size_t)NCH * A_YU * YU * 4);
         s.a_wt = s.app.create_bo_buffer<uint8_t>((size_t)s.a_layers * NCH * A_CU * UNIT);
         std::memset(s.a_wt.data(), 0, s.a_wt.size());
         s.a_wt.sync_to_device();
+#if defined(FLM_USE_HRX)
+        hrx::hrx_report(hrx_buffer_flush_range(s.a_wt.bo().handle(), 0, s.a_wt.bo().size()), "dflash2 a_wt commit flush");
+#endif
         s.a_vm.assign((size_t)s.a_layers * A_RING * A_KVD, 0.0f);
         s.a_dirty.assign((size_t)s.a_layers * NCH * A_CU, 0);
         s.a_gdirty.assign((size_t)s.a_layers * A_RING / 8, 0);
@@ -438,10 +450,10 @@ void npu_matmul::attn_ctx(int layer, const float* Q, int T, float qscale, int a,
         for (int c = 0; c < NCH; c++) seq->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
         seq->cmds2seq();
     }
-    xrt::run& run = s.run_for(it->second, s.a_io, s.a_wt, (size_t)layer * NCH * A_CU * UNIT);
+    flm_rt::run& run = s.run_for(it->second, s.a_io, s.a_wt, (size_t)layer * NCH * A_CU * UNIT);
     run.start();
     if (wait_run(run, 5000) != ERT_CMD_STATE_COMPLETED) throw std::runtime_error("dflash2 npu: attention run did not complete");
-    s.a_io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, (size_t)NCH * yc * 4, 0);
+    s.a_io.sync_range_from_device_exact(0, (size_t)NCH * yc * 4);
     const float* y = (const float*)s.a_io.data();
     for (int g = 0; g < 8; g++)
         for (int hl = 0; hl < 4; hl++)
@@ -531,11 +543,11 @@ void npu_matmul::run(int id, const float* X, int T, float* Y, int ldy) {
         seq->cmds2seq();
     }
     const auto t2 = std::chrono::steady_clock::now();
-    xrt::run& run = s.run_for(it->second, s.io, s.wt, mx.off);
+    flm_rt::run& run = s.run_for(it->second, s.io, s.wt, mx.off);
     run.start();
     if (wait_run(run, 5000) != ERT_CMD_STATE_COMPLETED) throw std::runtime_error("dflash2 npu: run did not complete");
     const auto t2s = std::chrono::steady_clock::now();
-    s.io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, mx.y_units * YU * 4 * NCH, 0);
+    s.io.sync_range_from_device_exact(0, mx.y_units * YU * 4 * NCH);
     // y: [channel][slice][pair][half] units, [row 8][token 8]; partial sums over the slices
     const auto t3 = std::chrono::steady_clock::now();
     if (s.counting) {
@@ -611,11 +623,11 @@ void npu_matmul::run_q4k(int id, const float* X, int T, float* Y, int ldy) {
         seq->cmds2seq();
     }
     const auto t2 = std::chrono::steady_clock::now();
-    xrt::run& run = s.run_for(it->second, s.io, s.wt, mx.off);
+    flm_rt::run& run = s.run_for(it->second, s.io, s.wt, mx.off);
     run.start();
     if (wait_run(run, 5000) != ERT_CMD_STATE_COMPLETED) throw std::runtime_error("dflash2 npu: Q4_K run did not complete");
     const auto t2s = std::chrono::steady_clock::now();
-    s.io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, mx.y_units * YU * 4 * NCH, 0);
+    s.io.sync_range_from_device_exact(0, mx.y_units * YU * 4 * NCH);
     const auto t3 = std::chrono::steady_clock::now();
     const float* y = (const float*)s.io.data();
     for (int t = 0; t < T; t++) std::memset(Y + (size_t)t * ldy, 0, (size_t)mx.N * 4);
@@ -648,33 +660,3 @@ void npu_matmul::run_q4k(int id, const float* X, int T, float* Y, int ldy) {
 }
 
 }  // namespace dflash2
-#else   // FLM_USE_HRX: the runs below are XRT runs; the drafter has no NPU backend there (the engine does not speculate)
-namespace dflash2 {
-struct npu_matmul::impl {};
-npu_matmul::npu_matmul(npu_xclbin_manager*, const std::string&) { throw std::runtime_error("dflash2: no NPU backend on HRX"); }
-npu_matmul::~npu_matmul() = default;
-int npu_matmul::add(const std::vector<part>&, int) { return -1; }
-void npu_matmul::commit() {}
-void npu_matmul::run(int, const float*, int, float*, int) {}
-void npu_matmul::run_q4k(int, const float*, int, float*, int) {}
-void npu_matmul::attn_init(int) {}
-bool npu_matmul::has_attention() const { return false; }
-void npu_matmul::attn_store(int, int, const float*, const float*) {}
-void npu_matmul::attn_flush() {}
-void npu_matmul::attn_reset() {}
-void npu_matmul::attn_ctx(int, const float*, int, float, int, int, float*, float*, float*) {}
-npu_matmul::matrix_stats npu_matmul::stats(int) const { return {}; }
-void npu_matmul::reset_stats() {}
-void npu_matmul::count_stats(bool) {}
-int npu_matmul::matrices() const { return 0; }
-double npu_matmul::seconds_attn() const { return 0; }
-long long npu_matmul::attn_runs() const { return 0; }
-double npu_matmul::attn_run_bytes() const { return 0; }
-double npu_matmul::seconds() const { return 0; }
-double npu_matmul::seconds_prep() const { return 0; }
-double npu_matmul::seconds_seq() const { return 0; }
-double npu_matmul::seconds_dev() const { return 0; }
-long long npu_matmul::runs() const { return 0; }
-double npu_matmul::weight_bytes() const { return 0; }
-}  // namespace dflash2
-#endif   // !FLM_USE_HRX

@@ -139,8 +139,9 @@ def stream_matches_nonstream_tools(api: Api) -> None:
 # (qwen2.5-it-oga-hipep:14b, qwen3.8-oga-hipep:27b).
 EXACT_RETRY_FAMILIES = ("qwen2", "qwen3.5")
 # These do not yet: Gemma3 on a text-only prompt, Gemma4e (gemma4-it-oga-hipep:26b-a4b) with thinking
-# off. An exact retry there replays the prompt (cached_tokens 0). Follow-up of WP-33.
-EXACT_RETRY_MISSING_FAMILIES = ("gemma3", "gemma4e")
+# off, MiniCPM-V 4.7 (minicpm-v-4.7-oga-hipep:1b). An exact retry there replays the prompt
+# (cached_tokens 0). Follow-up of WP-33.
+EXACT_RETRY_MISSING_FAMILIES = ("gemma3", "gemma4e", "minicpm-v-4.7")
 # Not known either way: the cases have not run on a model of these families.
 EXACT_RETRY_UNVERIFIED_FAMILIES = ("gemma4-12b", "gpt-oss", "laguna", "nemotron-h", "step3.5")
 # check_exact_retry_families.py (CPU CI) holds the three lists to the catalog: every family with an

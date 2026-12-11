@@ -69,6 +69,7 @@ Source: "minicpm_v_4_7_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "minicpm_ocr_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "minicpm_v_4_7_moe_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "minicpm_v_4_7_bf16_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "minicpm_v_4_7_q80_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "qwen3_5_omni_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "qwen3_6_moe_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "qwen3_8mtp_npu.dll"; DestDir: "{app}"; Flags: ignoreversion

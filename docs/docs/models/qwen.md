@@ -111,7 +111,7 @@ flm run qwen3:8b
 - **Backend:** `core` — one engine for all four sizes. The GGUF's own metadata selects the size and is cross-checked against it.
 - **Source format:** GGUF, read directly by corelib. With a Hugging Face token that can read AMD's private repositories (`HF_TOKEN`, or `hf auth login`), `flm pull` fetches AMD's 4-bit file, which packs exactly as it is; without one, a tag below on an AMD file cannot be pulled, as corelib's own runner has no public fallback either. Only Qwen3-0.6B and Llama, which AMD ships no 4-bit file of, pull a public `Q8_0`, requantized to 4-bit groups on every load, which is lossy; corelib refuses `Q8_0` for Qwen3.5, Qwen3.6, Gemma 4 and Phi-4-mini.
 - **Context:** each tag's limit is the most corelib runs that model at; the default is lower where corelib or our own runs found answers going wrong past it. Over-capacity requests are rejected with HTTP 400 before any work reaches the device.
-- **Availability:** developer build against corelib 0.134.0 — see [Phi-4 on the core backend](phi.md).
+- **Availability:** developer build against corelib 0.232.0 — see [Phi-4 on the core backend](phi.md).
 
 The same corelib path runs every `-core` tag:
 
@@ -122,6 +122,7 @@ The same corelib path runs every `-core` tag:
 | `qwen3.5-core:4b` / `9b` | AMD `Q4_G128` | 262144 | 32768 |
 | `qwen3.6-moe-core:35b-a3b` | AMD `Q4_G32` | 262144 | 262144 |
 | `qwen3.8-core:27b` | AMD `Q4_G128`, on the NPU | 262144 | 32768 |
+| `qwen4-core:35b-a3b` | AMD `Q4_0` GGUF (from its ONNX export; FP8 n-gram table), text only | 262144 | 32768 |
 | `gemma4-it-core:e2b` / `e4b` | AMD `Q4_G32` | 131072 | 65536 |
 | `phi4-mini-it-core:4b` | AMD `Q4_G128` | 131072 | 131072 |
 | `llama3.2-core:1b` / `3b`, `llama3.1-core:8b` | `Q8_0`, refit to group 64 | 131072 | 131072 |
@@ -129,7 +130,7 @@ The same corelib path runs every `-core` tag:
 
 Every model's attention is paged: corelib keeps the KV cache in 4096-token pages and grows it a page at a time, so a large context costs memory only as a conversation fills it. Raise the context with `--ctx-len` (`-c`), up to the limit.
 
-FastFlowLM sends a long prompt in chunks of `max_prefill_len` (4096) tokens that end on multiples of 4096 counted from the start of the conversation, not from the start of the turn, so every chunk after a turn's first starts on a page boundary, where corelib runs a whole page as one pass. Llama, Qwen3, Phi-4-mini and Gemma 4 run a later turn together with the earlier tokens of the page it starts in. Qwen3.5, Qwen3.6, Qwen3.8 and LFM2.5 carry recurrent state and continue from where they are; going back to the last checkpoint restores a snapshot, which copies the filled KV pages into host memory, and going back anywhere else replays the conversation.
+FastFlowLM sends a long prompt in chunks of `max_prefill_len` (4096) tokens that end on multiples of 4096 counted from the start of the conversation, not from the start of the turn, so every chunk after a turn's first starts on a page boundary, where corelib runs a whole page as one pass. Llama, Qwen3, Phi-4-mini and Gemma 4 run a later turn together with the earlier tokens of the page it starts in. Qwen3.5, Qwen3.6, Qwen3.8, Qwen4 and LFM2.5 carry recurrent state and continue from where they are; going back to the last checkpoint restores a snapshot, which copies the filled KV pages into host memory, and going back anywhere else replays the conversation.
 
 Known limits, each corelib's (its `docs/known-problems.md` names them):
 
@@ -837,6 +838,51 @@ The `-r` option determines the image's height:
 - The multi-token prediction head of the base model is not part of the package.
 - Image understanding adapts to image size. Use lower-resolution images (720p or below) unless high resolution is required (e.g. OCR on small text).
 - Video understanding is not supported yet.
+
+---
+
+## 🧩 Model Card: [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) with a DFlash 2 draft
+
+- **Type:** Image-Text-to-Text, with speculative decoding
+- **What it is:** the same model as [`qwen4:35b-a3b`](#-model-card-qwen4-35b-a3b), decoded with a DFlash 2 draft. The draft reads features of the main model's layers, writes a block of 7 tokens in one pass and picks one coherent path through its top candidates; the NPU checks all 7 (and the last token) in one 8-row pass
+- **Speed:** 2.1x the decode speed of `qwen4:35b-a3b` on average over five thinking-mode prompts (31.4 against 14.9 tokens per second), from 1.2x to 2.7x per prompt (math and step-by-step answers gain most, open chat least; [benchmarks](https://fastflowlm.com/docs/benchmarks/qwen4_results/))
+- **Think / Tool Calling / Vision / Prefix cache:** as `qwen4:35b-a3b`
+- **Packages:** two downloads. The main weights are the `qwen4:35b-a3b` package (`Qwen4-35B-A3B-NPU2`); the draft is [`Qwen4-35B-A3B-DFlash2-NPU2`](https://huggingface.co/FastFlowLM/Qwen4-35B-A3B-DFlash2-NPU2) (405 MiB). `flm pull qwen4-dflash2:35b-a3b` downloads whichever is missing
+- **Draft:** about 0.5B parameters, Q4_K, run on the CPU; it adds about 0.5 GB of memory
+- **Max Context Length:** 128k tokens, as `qwen4:35b-a3b`
+- **Default Context Length:** 128k tokens ([change default](https://fastflowlm.com/docs/instructions/cli/#-change-default-context-length-max))
+- **FastFlowLM:** 1.0.16 or later
+
+▶️ Run with FastFlowLM in PowerShell:
+
+```powershell
+flm run qwen4-dflash2:35b-a3b
+```
+
+▶️ Serve with FastFlowLM in PowerShell:
+
+```powershell
+flm serve qwen4-dflash2:35b-a3b
+```
+
+🧪 **Smoke test** (a predictable answer, long enough for many speculative steps):
+
+```shell
+flm run qwen4-dflash2:35b-a3b
+>>> Write a Python function that checks whether a number is prime.
+```
+
+Expected: a correct function, decoding about twice as fast as with `qwen4:35b-a3b`.
+
+📝 **Note:**
+
+- Every step drafts 7 tokens and checks them together; the model keeps the longest prefix it agrees with plus one token of its own. Drafted tokens are compared with the token the model samples at that position, so the reply follows the request's sampling parameters; a greedy request compares them with the model's top token.
+- Greedy output can differ from `qwen4:35b-a3b` at near-ties: the NPU checks 8 positions in one pass, which rounds differently from decoding one token at a time.
+- An adaptive guard keeps unpredictable answers (open prose, image descriptions) at about the speed of `qwen4:35b-a3b`: when the draft is accepted too rarely to pay for a step, the model decodes one token at a time and probes the draft again now and then. `FLM_DFLASH_GUARD=0` in the environment switches the guard off.
+- The draft sees the last 2048 tokens of the conversation. The server mode prefix cache saves and restores the draft's state with the prompt.
+- `FLM_DISABLE_SPECULATION=1` in the environment decodes without the draft: the tag then behaves like `qwen4:35b-a3b`.
+- Image input, the context length and the image-resize options work as on `qwen4:35b-a3b` (`-r`).
+- `flm remove qwen4-dflash2:35b-a3b` removes only the draft package; `qwen4:35b-a3b` stays installed.
 
 ---
 

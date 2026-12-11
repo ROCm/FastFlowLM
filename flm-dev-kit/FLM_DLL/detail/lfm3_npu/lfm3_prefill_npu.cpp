@@ -89,6 +89,7 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass(const int* ids, int n, bool want_l
         std::fprintf(stderr, "verify layer %2d %-10s cos=%.6f\n", li, what, dot / std::sqrt(na * nb + 1e-30));
     };
 
+    std::vector<uint16_t> g((size_t)n * nh);
     const bool capture_taps = begin_dspark_taps(n);
     for (uint32_t li = 0; li < desc.num_hidden_layers; li++) {
         lfm3_layer_weights& w = layers[li];
@@ -98,7 +99,7 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass(const int* ids, int n, bool want_l
         T.tick("other");
         P.dequant_start(w.proj, attn);
         uint16_t* xr = rows(P.x, D);
-        for (int t = 0; t < n; t++) rms_norm_vec(&xr[(size_t)t * D], &res[(size_t)t * D], u16p(w.operator_norm.data()), D, desc.eps);
+        rms_norm_rows(xr, res, u16p(w.operator_norm.data()), n, D, desc.eps);
         P.x.sync_to_device();
         T.tick("norm1(host)");
         P.dequant_wait();
@@ -117,7 +118,6 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass(const int* ids, int n, bool want_l
             check("k_proj", li, w.k_proj, xr, D, rows(P.k, DK), DK);
             check("v_proj", li, w.v_proj, xr, D, rows(P.v, DK), DK);
             // gate = bf16(sigmoid(bf16(h . Wg))), from the same normed input
-            std::vector<uint16_t> g((size_t)n * nh);
             matmul_dense(g.data(), nh, u16p(w.gate_proj.data()), nh, D, xr, D, n);
             for (auto& v : g) v = f2bf(sigmoidf(bf2f(v)));
             uint16_t* qr = rows(P.q, DQ);
@@ -128,17 +128,18 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass(const int* ids, int n, bool want_l
             const bool on_npu = w.kind == lfm3_block_kind::sliding_attention ? stage_attn_swa : stage_attn_full;
             uint16_t* mr = rows(P.mixer_out, DQ);
             if (on_npu) {
-                P.q.sync_to_device();
                 kv_cache[li].sync_to_device();
                 const int window = w.kind == lfm3_block_kind::sliding_attention ? (int)desc.sliding_window : 0;
                 npu_app& app = P.attention_app(s, window);
                 app(P.mixer_out, P.q, kv_cache[li]);
                 P.mixer_out.sync_from_device();
+                #pragma omp parallel for num_threads(host_threads()) schedule(static) if(n >= 16)
                 for (int t = 0; t < n; t++)                         // per-head output gate
                     for (int hd = 0; hd < nh; hd++) {
-                        const float gv = bf2f(g[(size_t)t * nh + hd]);
+                        const __m512 vgv = _mm512_set1_ps(bf2f(g[(size_t)t * nh + hd]));
                         uint16_t* p = &mr[(size_t)t * DQ + (size_t)hd * desc.DH];
-                        for (int d = 0; d < (int)desc.DH; d++) p[d] = f2bf(bf2f(p[d]) * gv);
+                        for (int d = 0; d < (int)desc.DH; d += 16)
+                            f32_to_bf16_16(p + d, _mm512_mul_ps(bf16_to_f32_16(p + d), vgv));
                     }
                 if (verify && li <= 22) {   // the kernel's attention (after the gate) against the host attention on the same q / cache
                     std::vector<uint16_t> ref((size_t)n * DQ);
@@ -177,16 +178,12 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass(const int* ids, int n, bool want_l
                 check(name, 0, W, rows(P.mixer_out, DQ), DQ, rows(P.o, D), D);
             }
         }
-        // Host work on a device-written buffer goes to a scratch copy, never in place: a dirty host cache line left in P.o would be
-        // written back over the next kernel's output at the following sync_from_device().
-        std::vector<uint16_t> post((size_t)n * D);
-        const uint16_t* orow = rows(P.o, D);
-        for (int t = 0; t < n; t++) rms_norm_vec(&post[(size_t)t * D], &orow[(size_t)t * D], u16p(w.post_operator_norm.data()), D, desc.eps);
-        residual_add(res, post.data(), (size_t)n * D);
+        // Fused post-norm + residual directly into host `res` (never writes to device-owned P.o).
+        rms_norm_residual_rows(res, rows(P.o, D), u16p(w.post_operator_norm.data()), n, D, desc.eps);
         T.tick("post1+res(host)");
 
         // 3. FFN
-        for (int t = 0; t < n; t++) rms_norm_vec(&xr[(size_t)t * D], &res[(size_t)t * D], u16p(w.ffn_norm.data()), D, desc.eps);
+        rms_norm_rows(xr, res, u16p(w.ffn_norm.data()), n, D, desc.eps);
         P.x.sync_to_device();
         P.w_up.sync_to_device();
         P.up_proj(P.up, P.x, P.w_up);
@@ -210,11 +207,7 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass(const int* ids, int n, bool want_l
         }
         {   // hid = bf16(gate * up) over the whole padded buffer, like the LFM2 engine
             const size_t cnt = (size_t)s.L_padded * I;
-            uint16_t* h = u16p(P.hid.data());
-            const uint16_t* gt = u16p(P.gate.data());
-            const uint16_t* up = u16p(P.up.data());
-            #pragma omp parallel for num_threads(host_threads()) schedule(static)
-            for (long i = 0; i < (long)cnt; i++) h[i] = f2bf(bf2f(gt[i]) * bf2f(up[i]));
+            mul_bf16_array(u16p(P.hid.data()), u16p(P.gate.data()), u16p(P.up.data()), cnt);
         }
         P.hid.sync_to_device();
         T.tick("gate*up(host)");
@@ -226,9 +219,7 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass(const int* ids, int n, bool want_l
         P.o.sync_from_device();
         T.tick("down_gemm");
         check("down", li, w.w2, rows(P.hid, I), I, rows(P.o, D), D);
-        orow = rows(P.o, D);
-        for (int t = 0; t < n; t++) rms_norm_vec(&post[(size_t)t * D], &orow[(size_t)t * D], u16p(w.post_ffn_norm.data()), D, desc.eps);
-        residual_add(res, post.data(), (size_t)n * D);
+        rms_norm_residual_rows(res, rows(P.o, D), u16p(w.post_ffn_norm.data()), n, D, desc.eps);
         if (capture_taps) {
             const int slot = dspark_tap_slot(li);
             if (slot >= 0) record_dspark_tap(slot, res, n);

@@ -50,6 +50,19 @@ PHOTO_PROMPT = "Describe this image in one sentence."
 ANSWER_TOKENS = 64
 TURN_TOKENS = 128
 THINKING_TOKENS = 1024
+# On the pr tier, the cases that pass on reasoning alone (stream-two-turns,
+# non-stream) give such a model this much instead: they check the stream,
+# the second turn and usage, not the answer, and the full 1024 made
+# nanbeige's two turns the slowest case of every job (about 90 s). The
+# answer case keeps THINKING_TOKENS, since it needs the content after the
+# reasoning; the full tier keeps it everywhere.
+PR_REASONING_ONLY_TOKENS = 256
+
+# Families whose vision-photo case runs on the full tier, and on a pull
+# request that touches them, only. Their large models take about 20 s per
+# photo, and vision and vision-stale (which tests their own image-hash code)
+# still run on every pull request.
+PR_NO_PHOTO_FAMILIES = {"qwen3.8-mtp", "qwen3.6-moe"}
 
 # lfm2-trans is LFM2-2.6B-Transcript, a meeting-transcript summarizer with
 # its own input format, not a translator; plan.Model.translation matches it
@@ -64,11 +77,15 @@ def run(ctx) -> None:
     models = ctx.plan.chat()
     if not models:
         return
+    # The reject-model checks test the server's routing, not the loaded
+    # engine: on the pr tier they run with the first text model and the first
+    # vision model only (the full tier runs them with every model).
+    rejected: set = set()
     try:
         with ctx.server("chat") as server:
             for index, model_id in enumerate(models):
                 try:
-                    _model_cases(ctx, server, ctx.plan.model(model_id))
+                    _model_cases(ctx, server, ctx.plan.model(model_id), rejected)
                 except ServerGone as exc:
                     ctx.not_attempted(NAME, models[index + 1:], str(exc))
                     raise
@@ -108,7 +125,7 @@ def _reject_non_generation_models(ctx, server, model_id) -> None:
                     expect(after == before, f"rejected tag unloaded {before!r}")
 
 
-def _model_cases(ctx, server, model) -> None:
+def _model_cases(ctx, server, model, rejected: set) -> None:
     client = server.client
     # A model that crashed the server once is likely to again; its remaining
     # cases are dropped to leave the restart budget for the other models.
@@ -120,9 +137,11 @@ def _model_cases(ctx, server, model) -> None:
     thinks = model.always_thinks
     translator = model.translation and not model.id.startswith(OFF_FORMAT_PREFIXES)
 
-    def chat(messages, max_tokens, stream=True):
+    reasoning_only = PR_REASONING_ONLY_TOKENS if ctx.tier == "pr" else THINKING_TOKENS
+
+    def chat(messages, max_tokens, stream=True, thinking=THINKING_TOKENS):
         return client.chat(model.id, messages, stream=stream, think=False,
-                           max_tokens=THINKING_TOKENS if thinks else max_tokens, **GREEDY)
+                           max_tokens=thinking if thinks else max_tokens, **GREEDY)
 
     def check_reply(reply, what):
         expect(reply.finish_reason, f"{what}: no finish_reason")
@@ -153,20 +172,23 @@ def _model_cases(ctx, server, model) -> None:
 
     if crashed():
         return
-    _reject_non_generation_models(ctx, server, model.id)
+    kind = "vision" if model.vlm else "text"
+    if ctx.tier != "pr" or kind not in rejected:
+        rejected.add(kind)
+        _reject_non_generation_models(ctx, server, model.id)
 
     with ctx.case(NAME, "stream-two-turns", model.id, server) as case:
         turns = ([_translate_prompt(model.id, t) for t in TRANSLATE_TURNS] if translator
                  else list(TURNS))
         messages = [{"role": "user", "content": turns[0]}]
-        first = chat(messages, TURN_TOKENS)
+        first = chat(messages, TURN_TOKENS, thinking=reasoning_only)
         case.data["turn1"] = _timing(first)
         check_reply(first, "turn 1")
         if model.single_turn:
             skip("turn 1 passed; turn 2 not sent to a single-turn model")
         messages += [{"role": "assistant", "content": first.content or first.reasoning[:500]},
                      {"role": "user", "content": turns[1]}]
-        second = chat(messages, TURN_TOKENS)
+        second = chat(messages, TURN_TOKENS, thinking=reasoning_only)
         case.data["turn2"] = _timing(second)
         check_reply(second, "turn 2")
         case.data["cached_tokens"] = second.cached_tokens
@@ -185,7 +207,8 @@ def _model_cases(ctx, server, model) -> None:
     with ctx.case(NAME, "non-stream", model.id, server) as case:
         prompt = (_translate_prompt(model.id, TRANSLATE_TEXT) if translator
                   else NON_STREAM_PROMPT)
-        reply = chat([{"role": "user", "content": prompt}], TURN_TOKENS, stream=False)
+        reply = chat([{"role": "user", "content": prompt}], TURN_TOKENS, stream=False,
+                     thinking=reasoning_only)
         case.data.update(_timing(reply))
         check_reply(reply, "non-stream")
         usage = reply.usage
@@ -276,6 +299,9 @@ def _model_cases(ctx, server, model) -> None:
     if crashed():
         return
     with ctx.case(NAME, "vision-photo", model.id, server) as case:
+        if (ctx.tier == "pr" and model.family in PR_NO_PHOTO_FAMILIES
+                and model.family not in ctx.plan.families):
+            skip("pr tier: the photo case of this family runs nightly (vision and vision-stale ran)")
         reply = chat([_image_message(ctx.asset(PHOTO), PHOTO_PROMPT)], TURN_TOKENS)
         case.data.update(_timing(reply), content=reply.content[:200])
         check_reply(reply, "photo")
