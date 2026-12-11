@@ -250,7 +250,11 @@ bool gemma4e_dflash_flash::Impl::draft_ready() const {
     if (!(S.draft_loaded && !S.env_off && this->current_context_length > 0 &&
           (int)S.ids.size() == this->current_context_length &&
           this->current_context_length + kBlock <= this->MAX_L)) return false;
-    if (S.guard_off || !this->verify_fused_ready()) return true;
+    // A seeded request always speculates. The guard decides from measured times, which vary from run to run and carry over
+    // between requests, and from the acceptance rate, which depends on how much of the prompt the draft saw (cold vs prefix-cache
+    // hit). Either would change which steps go through a verify row and which through a plain step. The two round differently,
+    // so a near-tie could then sample a different token, and the same seed would not give the same text.
+    if (S.guard_off || S.guard_deterministic || !this->verify_fused_ready()) return true;
     // Adaptive guard. A verify cycle costs about 114 + 0.0024*ctx ms, a plain step about 75 + 0.0022*ctx ms (both fitted on the Bolt E4B
     // measurements of FLM_Xclbin/Gemma4/verify_decoding/notes/e2e_results.md, verify with K/V read once per verify), so a cycle that yields AL
     // tokens only pays off when AL > t_cycle / t_plain: about 1.5 at 1k to 1.4 at 16k. The running mean of AL (reset per request, optimistic start)
@@ -258,13 +262,8 @@ bool gemma4e_dflash_flash::Impl::draft_ready() const {
     // Costs: measured running means of this session when available (cycle = draft start .. commit end, plain = one forward()), the
     // fitted model otherwise. Measuring keeps the guard right when the verify gets faster (or slower) than the fit.
     const double ctx = this->current_context_length;
-    // A seeded request uses the fitted costs only. The measured times carry over from earlier requests and vary from run to run,
-    // so they would change which steps speculate. A verify row and a plain step round differently, so a near-tie could then
-    // sample a different token, and the same seed would not give the same text. ema_al and plain_since are reset per request
-    // (spec_cold) and depend only on the tokens.
-    const bool measured = !S.guard_deterministic;
-    const double t_plain = measured && S.ema_t_plain > 0 ? S.ema_t_plain : 75.0 + 0.0022 * ctx;
-    const double t_cycle = measured && S.ema_t_cycle > 0 ? S.ema_t_cycle : 114.0 + 0.0024 * ctx;
+    const double t_plain = S.ema_t_plain > 0 ? S.ema_t_plain : 75.0 + 0.0022 * ctx;
+    const double t_cycle = S.ema_t_cycle > 0 ? S.ema_t_cycle : 114.0 + 0.0024 * ctx;
     return S.ema_al * t_plain >= 0.95 * t_cycle || S.plain_since >= 48;     // 5% below break-even tolerated: n_keep per cycle is very noisy (1..8)
 }
 
