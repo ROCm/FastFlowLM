@@ -746,7 +746,7 @@ ASR_WORDS = re.compile(r"audio|transcri|whisper|multipart|speech|\basr\b|\bwav\b
 
 
 # The npu_test suites, in run order; "all" when a change is not scoped.
-SUITES = ("chat", "serving", "prefix_cache", "api", "embedding", "decision", "asr", "shutdown")
+SUITES = ("chat", "serving", "prefix_cache", "api", "embedding", "rerank", "decision", "asr", "shutdown")
 
 # Test-side files that matter to one suite only. Anything else in npu_test
 # (the client, server, harness, plan) runs every suite.
@@ -755,6 +755,7 @@ TEST_SCOPES = (
     (r"\.github/script/npu_test/console\.py$", {"shutdown"}),
     (r"\.github/script/npu_test/assets/d3_goldens[^/]*\.jsonl$", {"decision"}),
     (r"\.github/script/npu_test/assets/(vision/|test_image1\.jpg$)", {"chat"}),
+    (r"src/test/openai_api_test/test_rerank\.py$", {"rerank"}),
     (r"src/test/(openai_api_test|openai_usage)/", {"api"}),
     # The Gemma4-open bundle and its NPU tests run with chat (the model-
     # extension contracts are OUTSIDE_BUILD_AND_TEST: cpu-tests.yml).
@@ -771,6 +772,8 @@ def family_suites(families: Iterable[str], catalog: dict[str, dict]) -> set:
             out.add("decision")
         elif fam == "embed-gemma":
             out.add("embedding")
+        elif fam == "qwen3-reranker":
+            out.add("rerank")
         elif fam in ("whisper-v3", "whisper"):
             out.add("asr")
         else:

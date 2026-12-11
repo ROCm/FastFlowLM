@@ -407,6 +407,9 @@ class Cli(unittest.TestCase):
             (".github/script/npu_test/assets/d3_goldens.jsonl",): "decision",
             (".github/script/npu_test/suites/serving.py",): "serving",
             ("src/test/openai_api_test/test_errors.py",): "api",
+            # The rerank suite runs test_rerank.py, which run_all.py leaves out.
+            ("src/test/openai_api_test/test_rerank.py",): "rerank",
+            (".github/script/npu_test/suites/rerank.py",): "rerank",
             ("src/lib/xrt/libqwen3_npu.so",): "chat,prefix_cache",
             # The oga-hipep backend alone runs no NPU suite, only Test Windows HIPEP.
             ("src/common/oga/oga_hipep_backend.cpp",): "none",
@@ -435,6 +438,9 @@ class Cli(unittest.TestCase):
         for files, expected in cases.items():
             with self.subTest(files=files):
                 self.assertEqual(cli("--files", *files)["suites"], expected)
+
+    def test_a_reranking_family_runs_the_rerank_suite(self):
+        self.assertEqual(changes.family_suites({"qwen3-reranker"}, {}), {"rerank"})
 
     def test_oga_hipep_code_runs_only_hipep(self):
         out = cli("--files", "src/common/oga/oga_engine.cpp", "src/test/oga_hipep/test_oga_hipep.cpp")

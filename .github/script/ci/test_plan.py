@@ -92,6 +92,28 @@ class Required(unittest.TestCase):
                 self.assertNotIn("cohere-transcribe2:nano", p.chat())
         self.assertNotIn("cohere-transcribe2:nano", Plan(cat, "pr", []).suite("whisper"))
 
+    def test_reranking_models_join_the_rerank_suite_not_chat(self):
+        """A reranking model is served alone and tested by the rerank suite:
+        never by chat, on a pull request only when its family is touched or
+        it is added, and always on the full tier. No such model, no run."""
+        cat = {m.id: m for m in (
+            Model(id="qwen3:0.6b", family="qwen3", size=0.6e9),
+            Model(id="qwen3-reranker:8b", family="qwen3-reranker", size=8e9),
+        )}
+        for tier in ("install", "pr", "full"):
+            with self.subTest(tier=tier):
+                self.assertNotIn("qwen3-reranker:8b", Plan(cat, tier, ["qwen3-reranker"]).chat())
+        self.assertEqual(Plan(cat, "pr", []).suite("rerank"), [])
+        self.assertEqual(Plan(cat, "install", []).suite("rerank"), [])
+        self.assertEqual(Plan(cat, "pr", ["qwen3-reranker"]).suite("rerank"), ["qwen3-reranker:8b"])
+        self.assertEqual(Plan(cat, "pr", [], required=["qwen3-reranker:8b"]).suite("rerank"), ["qwen3-reranker:8b"])
+        self.assertEqual(Plan(cat, "install", [], required=["qwen3-reranker:8b"]).suite("rerank"),
+                         ["qwen3-reranker:8b"])
+        self.assertEqual(Plan(cat, "full", []).suite("rerank"), ["qwen3-reranker:8b"])
+        for tier in ("install", "pr", "full"):
+            with self.subTest(tier=tier):
+                self.assertEqual(plan(tier, families=["qwen3-reranker"]).suite("rerank"), [])
+
     def test_dflash_tags_join_the_api_suite_when_touched(self):
         bolt = plan(families=["gemma4e-dflash"])
         self.assertIn("nemotron3.5-bolt-dflash:e4b", bolt.suite("api"))

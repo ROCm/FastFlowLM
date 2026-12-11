@@ -259,8 +259,9 @@ class RunAllParser:
     next marker line (or the end of output) closes it.
     """
 
-    def __init__(self, ctx, model: str, server, *, case_prefix: str = ""):
+    def __init__(self, ctx, model: str, server, *, case_prefix: str = "", suite: str = NAME):
         self.ctx = ctx
+        self.suite = suite
         self.model = model
         self.server = server
         self.case_prefix = case_prefix
@@ -276,7 +277,7 @@ class RunAllParser:
         if m:
             self.flush()
             mark, name, seconds, detail = m.groups()
-            self._pending = Result(NAME, f"{self.case_prefix}{name}", STATUS[mark], self.model,
+            self._pending = Result(self.suite, f"{self.case_prefix}{name}", STATUS[mark], self.model,
                                    (detail or "").strip(), float(seconds or 0))
             if "cannot reach the server" in self._pending.detail and self.server.died(grace=3):
                 # Every later case would fail the same way; the crash is the
