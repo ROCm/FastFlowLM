@@ -269,6 +269,10 @@ struct qwen3_5vl_linear_block_prefill_context{
     // (z_start), so the array has work queued while the host norms the last chunk; the window projects the rest.
     // QWEN35_NO_Z_AHEAD=1 projects all rows in the window.
     bool z_ahead = std::getenv("QWEN35_NO_Z_AHEAD") == nullptr;
+    // z_last: the last chunk's too, started before its alpha / beta, so the array is not idle while the host makes
+    // them (its padding rows' z, from x rows the window's tail repeat rewrites, is never read). QWEN35_NO_Z_LAST=1:
+    // the window projects it.
+    bool z_last = std::getenv("QWEN35_NO_Z_LAST") == nullptr;
     std::vector<npu_app> z_chunk;
     std::vector<qwen3_5vl_run> z_pending;
     const void* z_for = nullptr;
@@ -308,10 +312,10 @@ struct qwen3_5vl_linear_block_prefill_context{
     }
 
     /// start the z projection of 512-row chunk c of the layer keyed ssm_weights (rows normed in xq); chunks in order
-    /// from 0, never the last. False (nothing started) where the window path will not take it.
+    /// from 0 (the last only with z_last). False (nothing started) where the window path will not take it.
     bool z_start(int c, int L, buffer<u8>& proj_weights, buffer<bf16>& ssm_weights) {
         const int R = (int)qwen3_5vl_acc16::ROUND_M, L_padded = (L + R - 1) / R * R;
-        if (!z_ahead || !use_size(L_padded) || (c + 1) * R >= L || !merge_ok(L)) return false;
+        if (!z_ahead || !use_size(L_padded) || (!z_last && (c + 1) * R >= L) || !merge_ok(L)) return false;
         if (c == 0) { z_pending.clear(); z_for = ssm_weights.data(); z_L = L; }
         if (z_for != ssm_weights.data() || z_L != L || (int)z_pending.size() != c) return false;
         z_chunk_app(c);
