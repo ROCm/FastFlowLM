@@ -20,6 +20,8 @@ ifneq (${GDN_CHUNK_MODE},0)
 # the chunked core reuses its buffers in place as float and as bf16
 PEANOWRAP2P_FLAGS += -fno-strict-aliasing
 endif
+# extra kernel defines for experiments, e.g. KERNEL_PEANO_EXTRA="-DGDN_TRI_V2=0" (kill switches in kernel/gdn_chunked.h)
+PEANOWRAP2P_FLAGS += ${KERNEL_PEANO_EXTRA}
 
 # Build kernels
 ${KERNEL_O_DIR}/%.o: ${HOME_DIR}/kernel/%.cc ${KERNEL_HEADERS}
