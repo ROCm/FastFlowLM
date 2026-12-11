@@ -267,7 +267,7 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
             std::shared_ptr<CancellationToken> cancellation_token) {
                 json request_json;
                 if (!req.body().empty()) {
-                    request_json = json::parse(req.body());
+                    request_json = take_request_body(req, session);
                 }
                 rest_handler->handle_rerank(request_json, send_response,
                     [&] { return cancellation_token && cancellation_token->cancelled(); });
