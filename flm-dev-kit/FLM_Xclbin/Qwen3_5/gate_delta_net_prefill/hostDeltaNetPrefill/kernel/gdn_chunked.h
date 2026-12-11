@@ -75,6 +75,24 @@
 #if GDN_QK_TILES && !GDN_MMUL
 #error "GDN_QK_TILES needs GDN_MMUL"
 #endif
+// 1 = the decay rows D_i by a suffix-product scan over the lanes inside the A / P loop (rows independent, 4 products
+// deep), 0 = the running product d_i = d_{i-1} alpha_i (16 products deep). Same products, other order.
+#ifndef GDN_DSCAN
+#define GDN_DSCAN 0
+#endif
+// row pairs per iteration of the A / P loop (the loop is not software-pipelined: unrolling gives the scheduler
+// independent chains to interleave)
+#ifndef GDN_AP_UNROLL
+#define GDN_AP_UNROLL 1
+#endif
+// 1 = the A / P products (beta D, D / sqrt(DK), KK o ., QK o .) as 2-limb x 2-limb (3 MACs, ~16 bits: A and P are
+// stored as hi + lo bf16 anyway), 0 = 3-limb triangular (6 MACs, fp32-exact). The running product D stays exact.
+#ifndef GDN_AP_LOW
+#define GDN_AP_LOW 0
+#endif
+#if GDN_AP_LOW && GDN_DSCAN
+#error "GDN_AP_LOW needs GDN_DSCAN 0"
+#endif
 
 namespace gdn_chunk {
 
@@ -516,8 +534,16 @@ inline __attribute__((always_inline)) void block(const bfloat16* __restrict Q, c
         l3(SC_ALPHA, LB_DC, 3);
         l3(SC_BETA, LB_BETA, 3);
 
-        // D_i rows into gdn_y (free until pass 1): d_i = d_{i-1} alpha_i, lane i set to 1, lanes j > i stay 0
         const v16 one16 = aie::broadcast<float, 16>(1.0f);
+#if GDN_DSCAN
+        // alpha_{j+1} on lane j of both 16-lane halves (lane 15: 1)
+        const vf a2 = [&] {
+            const v16 a1 = aie::shuffle_down_fill(aie::load_v<16>(gdn_sc + SC_ALPHA), one16, 1);
+            return aie::concat(a1, a1);
+        }();
+        const vbf b1 = aie::broadcast<bfloat16, 32>(1.0f), b0 = aie::zeros<bfloat16, 32>();
+#else
+        // D_i rows into gdn_y (free until pass 1): d_i = d_{i-1} alpha_i, lane i set to 1, lanes j > i stay 0
         v16 d = aie::zeros<float, 16>();
         for (int i = 0; i < C; i++) {
             const bf16_limb::limbs3<16> al{bc16(gdn_lb[LB_DC * C + i]), bc16(gdn_lb[(LB_DC + 1) * C + i]),
@@ -527,12 +553,50 @@ inline __attribute__((always_inline)) void block(const bfloat16* __restrict Q, c
             aie::store_v(gdn_y + 16 * i, d);
         }
         aie::store_v(gdn_sc + SC_DC, d);                       // dC_i = D_{C-1,i}
+#endif
 
         // A = KK o (beta_i D_i), P = QK o (D_i / sqrt(DK)), two rows at a time, split in place as [hi | lo]
         const bf16_limb::limbs3<32> sl = bf16_limb::split_f32_3(aie::broadcast<float, 32>(inv_sqrt_DH));
         AIE_LOOP_RANGE(C / 2, C / 2)
+        AIE_LOOP_UNROLL(GDN_AP_UNROLL)
         for (int p = 0; p < C / 2; p++) {
+#if GDN_DSCAN
+            // rows i = 2p, 2p + 1 (one per 16-lane half) into gdn_y (free until pass 1): row i starts as alpha_{j+1}
+            // on lanes j < i and 1 elsewhere; r_j *= r_{j+s} (lanes past the half read 1) for s = 1, 2, 4, 8 leaves
+            // D_{i,j} = alpha_{j+1} .. alpha_i, 1 on lane i; lanes j > i are then set to 0.
+            const unsigned lo0 = (1u << (2 * p)) - 1, lo1 = (2u << (2 * p)) - 1;
+            vf r = aie::select(aie::broadcast<float, 32>(1.0f), a2, aie::mask<32>::from_uint32(lo0 | (lo1 << 16)));
+            AIE_LOOP_UNROLL_FULL
+            for (int k = 0; k < 4; k++) {
+                const int s = 1 << k;
+                const aie::mask<32> top = aie::mask<32>::from_uint32(((1u << s) - 1) << (16 - s));
+                auto sh = [&](vbf x, vbf fill) { return aie::select(aie::shuffle_down_fill(x, fill, s), fill, top); };
+                const bf16_limb::limbs3<32> l = bf16_limb::split_f32_3(r);
+                const bf16_limb::limbs3<32> h{sh(l.l0, b1), sh(l.l1, b0), sh(l.l2, b0)};
+                r = bf16_limb::mac_limbs3_tri(aie::zeros<accfloat, 32>(), l, h).template to_vector<float>();
+            }
+            const unsigned le0 = (2u << (2 * p)) - 1, le1 = (4u << (2 * p)) - 1;
+            r = aie::select(aie::zeros<float, 32>(), r, aie::mask<32>::from_uint32(le0 | (le1 << 16)));
+            aie::store_v(gdn_y + 32 * p, r);
+            const bf16_limb::limbs3<32> dl = bf16_limb::split_f32_3(r);
+#elif GDN_AP_LOW
+            const vf d2 = aie::load_v<32>(gdn_y + 32 * p);
+#else
             const bf16_limb::limbs3<32> dl = bf16_limb::split_f32_3(aie::load_v<32>(gdn_y + 32 * p));
+#endif
+#if GDN_AP_LOW
+            // x y ~ x0 y0 + x0 y1 + x1 y0 on 2-limb splits
+            auto mul2 = [](std::pair<vbf, vbf> x, std::pair<vbf, vbf> y) {
+                acc32 r = aie::mul(x.second, y.first);
+                r = aie::mac(r, x.first, y.second);
+                return aie::mac(r, x.first, y.first).template to_vector<float>();
+            };
+            const auto dp = bf16_limb::split_f32(d2);
+            const vf db = mul2(dp, {bc2(LB_BETA, 2 * p), bc2(LB_BETA + 1, 2 * p)});
+            const vf ds = mul2(dp, {sl.l0, sl.l1});
+            const vf a = mul2(bf16_limb::split_f32(aie::load_v<32>(gdn_a + 32 * p)), bf16_limb::split_f32(db));
+            const vf q = mul2(bf16_limb::split_f32(aie::load_v<32>(gdn_p + 32 * p)), bf16_limb::split_f32(ds));
+#else
             const bf16_limb::limbs3<32> bl{bc2(LB_BETA, 2 * p), bc2(LB_BETA + 1, 2 * p), bc2(LB_BETA + 2, 2 * p)};
             vf db = bf16_limb::mac_limbs3_tri(aie::zeros<accfloat, 32>(), dl, bl).template to_vector<float>();
             vf ds = bf16_limb::mac_limbs3_tri(aie::zeros<accfloat, 32>(), dl, sl).template to_vector<float>();
@@ -542,9 +606,13 @@ inline __attribute__((always_inline)) void block(const bfloat16* __restrict Q, c
             vf q = bf16_limb::mac_limbs3_tri(aie::zeros<accfloat, 32>(),
                                              bf16_limb::split_f32_3(aie::load_v<32>(gdn_p + 32 * p)),
                                              bf16_limb::split_f32_3(ds)).template to_vector<float>();
+#endif
             store_hilo(reinterpret_cast<bfloat16*>(gdn_a) + 64 * p, a);
             store_hilo(reinterpret_cast<bfloat16*>(gdn_p) + 64 * p, q);
         }
+#if GDN_DSCAN
+        aie::store_v(gdn_sc + SC_DC, aie::load_v<16>(gdn_y + 16 * (C - 1)));   // dC_i = D_{C-1,i}
+#endif
 
         // E_i = alpha_0 .. alpha_i = alpha_0 D_{i,0}, beta E, E / sqrt(DK)
         alignas(64) float e_raw[16];
