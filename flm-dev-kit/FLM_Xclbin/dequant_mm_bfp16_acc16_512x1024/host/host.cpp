@@ -192,6 +192,149 @@ static int chain_test(const std::string& xclbin, uint32_t L, uint32_t Din, uint3
     return pass ? 0 : 1;
 }
 
+// act 6 (SHARE): projection + causal conv1d (4 taps, history rows -3..-1) + silu, l2 per 128 channels for the
+// first l2r x 1024 channels; L rows, L % 512 in 1 .. 509 (x rows L .. L + 2 repeat rows L - 3 .. L - 1, so output
+// rows L .. L + 2 must be the raw projection of rows L - 3 .. L - 1)
+static int conv_test(const std::string& xclbin, uint32_t L, uint32_t Din, uint32_t Dout, uint32_t l2r, int iters) {
+    if (L < 3 || L % 512 == 0 || L % 512 > 509) { printf("act 6 needs L %% 512 in 1 .. 509 and L >= 3\n"); return 1; }
+    const uint32_t rows = (L + 511) / 512 * 512, valid = L - (rows - 512);
+    printf("dequant_mm acc16 act 6 conv: L %u (rows %u, valid %u) Din %u Dout %u l2 rounds %u\n", L, rows, valid, Din, Dout, l2r);
+    std::mt19937 rng(1);
+    std::normal_distribution<float> wdist(0.f, 0.02f), xdist(0.f, 1.f), tdist(0.f, 0.4f);
+    std::vector<bf16> w((size_t)Dout * Din), wd((size_t)Dout * Din), x((size_t)rows * Din);
+    for (auto& v : w) v = bf16(wdist(rng));
+    for (auto& v : x) v = bf16(xdist(rng));
+    for (uint32_t k = 0; k < Din; k += 97) for (uint32_t l = 0; l < rows; l++) x[(size_t)l * Din + k] = bf16(20.f * xdist(rng));
+    for (uint32_t l = L; l < L + 3; l++) memcpy(&x[(size_t)l * Din], &x[(size_t)(l - 3) * Din], Din * sizeof(bf16));
+    std::vector<uint8_t> wq(q4_k_block::BYTES * (size_t)Dout / 32 * Din / 256);
+    q4_k_quantize_pack(wq.data(), wd.data(), w.data(), Dout, Din);
+    std::vector<bf16> tap((size_t)4 * Dout), hist((size_t)3 * Dout);
+    for (auto& v : tap) v = bf16(tdist(rng));
+    for (auto& v : hist) v = bf16(xdist(rng));
+
+    xrt::device dev(0);
+    npu_xclbin_manager mgr(npu_device::device_npu2, &dev, false);
+    npu_app_manager* mm = mgr.register_xclbin(xclbin);
+    npu_app app = mm->create_app();
+    acc16::gen_dequant_mm_conv(app.seq(), rows, valid, Din, Dout, l2r, 0, 0, 0);
+    buffer<bf16> yb = app.create_bo_buffer<bf16>((size_t)rows * Dout);
+    buffer<uint8_t> xb = app.create_bo_buffer<uint8_t>(acc16::x_bytes(rows, Din));
+    buffer<uint8_t> wb = app.create_bo_buffer<uint8_t>(wq.size());
+    buffer<uint8_t> tb = app.create_bo_buffer<uint8_t>(acc16::conv_tap_bytes(Dout));
+    device_layout(wb.data(), wq.data(), Dout, Din);
+    std::vector<uint8_t> xq(acc16::x_bytes(rows, Din));
+    acc16::acc16_pack_x(xq.data(), x.data(), rows, Din);
+    memcpy(xb.data(), xq.data(), xq.size());
+    memset(tb.data(), 0, tb.size());
+    for (uint32_t rn = 0; rn < Dout / 1024; rn++)
+        for (uint32_t c = 0; c < 8; c++)
+            for (uint32_t r = 0; r < 4; r++) {
+                bf16* p = (bf16*)(tb.data() + acc16::conv_tap_offset(rn, c, r));
+                const uint32_t ch0 = 1024 * rn + 128 * c + 64 * (r % 2);
+                for (uint32_t t = 0; t < 8; t++)
+                    for (uint32_t n = 0; n < 8; n++) {
+                        const uint32_t ch = ch0 + 8 * t + n;
+                        for (uint32_t j = 0; j < 4; j++) p[(t * 4 + j) * 8 + n] = bf16(0.5f * (float)tap[(size_t)j * Dout + ch]);
+                        if (r < 2)
+                            for (uint32_t h = 0; h < 3; h++) p[256 + (t * 3 + h) * 8 + n] = hist[(size_t)h * Dout + ch];
+                    }
+            }
+    yb.memset(bf16(-777.f));
+    wb.sync_to_device(); xb.sync_to_device(); yb.sync_to_device(); tb.sync_to_device();
+
+    ert_cmd_state st = app(yb, xb, wb, tb);
+    if (st != ERT_CMD_STATE_COMPLETED) { printf("run state %d: FAILED\n", (int)st); suspect("acc16 act 6 run did not complete"); return 1; }
+    yb.sync_from_device();
+    std::vector<bf16> y1(yb.data(), yb.data() + yb.size());
+
+    std::vector<float> xf((size_t)(L + 3) * Din), p((size_t)(L + 3) * Dout), ref((size_t)L * Dout);
+    for (uint32_t l = 0; l < L + 3; l++)
+        for (uint32_t k = 0; k < Din; k++)
+            xf[(size_t)l * Din + k] = acc16::unpack_value(xq.data() + ((size_t)(l / 8) * (Din / 8) + k / 8) * acc16::TILE_BYTES + (l % 8) * 9, k % 8);
+#pragma omp parallel for
+    for (uint32_t l = 0; l < L + 3; l++)
+        for (uint32_t n = 0; n < Dout; n++) {
+            float s = 0;
+            const float* a = &xf[(size_t)l * Din];
+            const bf16* b = &wd[(size_t)n * Din];
+            for (uint32_t k = 0; k < Din; k++) s += a[k] * (float)b[k];
+            p[(size_t)l * Dout + n] = (float)bf16(s);
+        }
+#pragma omp parallel for
+    for (uint32_t l = 0; l < L; l++)
+        for (uint32_t n = 0; n < Dout; n++) {
+            float s = 0;
+            for (int j = 0; j < 4; j++) {
+                const int src = (int)l - 3 + j;
+                const float v = src < 0 ? (float)hist[(size_t)(src + 3) * Dout + n] : p[(size_t)src * Dout + n];
+                s += (float)tap[(size_t)j * Dout + n] * v;
+            }
+            ref[(size_t)l * Dout + n] = s / (1.0f + std::exp(-s));
+        }
+#pragma omp parallel for
+    for (uint32_t l = 0; l < L; l++)
+        for (uint32_t h = 0; h < l2r * 8; h++) {
+            float* r = &ref[(size_t)l * Dout + 128 * h];
+            double ss = 0;
+            for (int i = 0; i < 128; i++) ss += (double)r[i] * r[i];
+            const float sc = 1.0f / std::sqrt((float)ss + 1e-6f);
+            for (int i = 0; i < 128; i++) r[i] *= sc;
+        }
+    err_stats e, eraw;
+    size_t unwritten = 0;
+    for (uint32_t l = 0; l < L; l++)
+        for (uint32_t n = 0; n < Dout; n++) {
+            const float y = (float)yb[(size_t)l * Dout + n];
+            if (y == -777.f) unwritten++;
+            e.add(y, ref[(size_t)l * Dout + n]);
+        }
+    for (uint32_t l = L; l < L + 3; l++)
+        for (uint32_t n = 0; n < Dout; n++) eraw.add((float)yb[(size_t)l * Dout + n], p[(size_t)(l - 3) * Dout + n]);
+    e.print("conv out");
+    eraw.print("raw rows L..L+2 vs projection of L-3..L-1");
+    // worst row block per 64 rows x 1024 channels (localises a broken core / round)
+    {
+        double worst = 0; uint32_t wl = 0, wn = 0;
+        for (uint32_t l0 = 0; l0 < L; l0 += 64)
+            for (uint32_t n0 = 0; n0 < Dout; n0 += 64) {
+                double se = 0, sr = 0;
+                for (uint32_t l = l0; l < std::min(L, l0 + 64); l++)
+                    for (uint32_t n = n0; n < n0 + 64; n++) {
+                        const float y = (float)yb[(size_t)l * Dout + n], r = ref[(size_t)l * Dout + n];
+                        se += (double)(y - r) * (y - r); sr += (double)r * r;
+                    }
+                const double rel = std::sqrt(se / std::max(sr, 1e-30));
+                if (rel > worst) { worst = rel; wl = l0; wn = n0; }
+            }
+        printf("worst 64x64 block: rows %u.. ch %u.. rel %.4f\n", wl, wn, worst);
+    }
+    if (unwritten) printf("unwritten outputs %zu\n", unwritten);
+    for (int i = 0; i < 6; i++) {
+        const size_t l = i == 0 ? 0 : i == 1 ? 256 : i == 2 ? 512 : i == 3 ? L - 1 : i == 4 ? 3 : 255, n = i * 1361 % Dout;
+        if (l < L) printf("  y[%zu][%zu] npu %.4f ref %.4f\n", l, n, (float)yb[l * Dout + n], ref[l * Dout + n]);
+    }
+    bool pass = e.bad == 0 && unwritten == 0 && e.rel() < 0.03 && eraw.rel() < 0.03;
+
+    std::vector<double> t;
+    for (int i = 0; i < iters; i++) {
+        auto a = clk::now();
+        st = app(yb, xb, wb, tb);
+        auto b = clk::now();
+        if (st != ERT_CMD_STATE_COMPLETED) { printf("run state %d: FAILED\n", (int)st); suspect("acc16 act 6 timing run did not complete"); return 1; }
+        t.push_back(std::chrono::duration<double, std::micro>(b - a).count());
+    }
+    if (!t.empty()) {
+        yb.sync_from_device();
+        const bool same = memcmp(y1.data(), yb.data(), (size_t)(L + 3) * Dout * sizeof(bf16)) == 0;
+        if (!same) pass = false;
+        std::sort(t.begin(), t.end());
+        printf("time med %.1f us min %.1f us  -> %.2f TOPS (min); repeat output %s\n", t[t.size() / 2], t.front(),
+               2.0 * rows * Din * Dout / t.front() / 1e6, same ? "identical" : "DIFFERS");
+    }
+    printf("%s\n", pass ? "PASSED" : "FAILED");
+    return pass ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     const std::string xclbin = argc > 1 ? argv[1] : "build/xclbins/dequant_mm.xclbin";
     const uint32_t L = argc > 2 ? atoi(argv[2]) : 512;
@@ -203,6 +346,7 @@ int main(int argc, char** argv) {
     g_share = xclbin.find("SHARE") != std::string::npos;
     if (g_share) printf("SHARE build\n");
     if (act == 5) return chain_test(xclbin, L, Din, Dout, argc > 8 ? atoi(argv[8]) : 2560, iters);
+    if (act == 6) return conv_test(xclbin, L, Din, Dout, argc > 7 ? atoi(argv[7]) : 4, iters);
     printf("dequant_mm acc16%s: L %u Din %u Dout %u act %d\n", w16 ? " w16" : "", L, Din, Dout, act);
 
     std::mt19937 rng(1);

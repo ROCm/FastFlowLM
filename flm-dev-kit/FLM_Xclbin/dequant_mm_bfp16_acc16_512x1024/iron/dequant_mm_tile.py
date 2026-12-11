@@ -26,6 +26,7 @@ X1_ADDR = 10240          # -> 12544
 Y_ACC_ADDR = 12544       # bf16 [m8 16][n8 16][64] = 32 KB -> 45312
 W_ADDR = 45312           # 4 half regions [kt 16][n8 4] of bfp16 tiles = 18432 B -> 63744
 TAB_B_ADDR = 63744       # the other table of the ping-pong pair -> 64768
+HX_ADDR = 64768          # SHARE: act 6 conv history hand-over (hU / hL), addressed by the kernel -> 65536
 # VISION: no qw / dequant tables, bf16 x chunks (4 KB); the RTPs stay where the text build has them
 V_BTAB_ADDR = 2048       # the biases in the y_acc lane order, bf16 [16][64] = 2 KB -> 4096
 V_X0_ADDR = 5504         # one m8 x 256 k chunk of bf16 = 4096 B -> 9600
@@ -188,6 +189,8 @@ def dequant_mm_share_col(tiles, mctx: mlir_context):
     PARTNER = (1, 0, 3, 2)
     QW_OTHER = (0, 2, 1, 3)
     bufs = [_pinned_buffers(mctx, t.tile, t.row, t.col) for t in tiles]   # y_acc, w, x_0, x_1, qw, tab_a, tab_b
+    for t in tiles:
+        aie.buffer(tile = t.tile, datatype = mctx.hx_ty, name = f"hx_{t.row}_{t.col}", address = HX_ADDR)
     for r, t in enumerate(tiles):
         qw_credits = 2 if r in (1, 2) else 1
         locks = dict(

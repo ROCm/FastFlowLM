@@ -65,6 +65,8 @@ CONV_T=${PREFILL_CONV_T:-16}
 APPS=mm,conv,gdn,gdn0,attn
 PKG_APPS=()
 PAIRS=mm:conv,conv:gdn,gdn:mm,mm:attn,attn:mm,conv:gdn0,gdn0:mm
+# share: the mm's act 6 does conv1d in the qkv projection, then the engine switches straight into the delta net
+if [ "$VARIANT" = share ]; then PAIRS=$PAIRS,mm:gdn,mm:gdn0; fi
 if [ "$CONV_T" -gt 1 ]; then
     (export CONV_T; build_one convb Qwen3_5/conv1d_prefill conv_aie.py "" "CONV_T=$CONV_T")
     APPS=$APPS,convb

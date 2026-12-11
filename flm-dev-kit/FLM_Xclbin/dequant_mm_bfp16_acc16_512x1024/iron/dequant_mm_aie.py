@@ -71,6 +71,8 @@ def flow_arch(mode):
 
             # dequant scale / min tables of one group (ping-pong pair), [8][64] bf16
             mctx.data_ty('tab_ty', (8 * 64,), np.dtype[bfloat16])
+            # SHARE act 6: the conv history hand-over of a column (hU / hL, kernel/dequant_mm_share.h)
+            mctx.data_ty('hx_ty', (768,), np.dtype[np.uint8])
             # vision: the biases of the 16 n8 tiles in the y_acc lane order, [16][64] bf16
             mctx.data_ty('btab_ty', (16 * 64,), np.dtype[bfloat16])
             if vision:

@@ -15,6 +15,7 @@
 ///        The vision encoder's vision_mm_acc16.xclbin (the unit's MODEL_TYPE VISION) is at the end: pack_w16, gen_mm_w16.
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -28,7 +29,8 @@ namespace qwen3_5vl_acc16 {
 
 // RTP addresses (build/xclbins/rtp_addresses.txt of the unit; the same on every core row)
 static constexpr uint32_t K_DIV_K_ADDR = 5376;   // Din / 256
-static constexpr uint32_t ACT_ADDR     = 5440;   // 0 none, 1 silu, 2 gelu, 3 GLU, 4 x sigmoid(1.702 x), 5 GLU -> bfp16 x
+static constexpr uint32_t ACT_ADDR     = 5440;   // 0 none, 1 silu, 2 gelu, 3 GLU, 4 x sigmoid(1.702 x), 5 GLU -> bfp16 x,
+                                                 // 6 conv1d (SHARE, gen_mm_conv)
 
 static constexpr uint32_t ROUND_M = 512, ROUND_N = 1024, K_SLICE = 256;
 static constexpr uint32_t TILE_BYTES = 72;
@@ -48,9 +50,9 @@ inline const int PACK_THREADS = [] {
 /// 16 consecutive bf16 values -> two bfp16 blocks (9 B each) at d0 and d1. Per 8 values the largest biased exponent
 /// e, mantissas round(v x 2^(133 - e)) saturated to int8 (round to nearest even); a block with e < 6 is zero.
 /// Bit-exact with the unit's acc16::pack_block.
-inline void pack16(const uint16_t* src, uint8_t* d0, uint8_t* d1) {
+/// pack16u: the same from the 16 values as fp32 bit patterns whose low 16 bits are zero (bf16 << 16)
+inline void pack16u(__m512i u, uint8_t* d0, uint8_t* d1) {
     const __m512i e_min = _mm512_set1_epi32(6), e_mask = _mm512_set1_epi32(0xFF), bias = _mm512_set1_epi32(260);
-    const __m512i u = _mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)src)), 16);
     __m512i e = _mm512_and_si512(_mm512_srli_epi32(u, 23), e_mask);
     // the largest exponent of each 8 lanes
     e = _mm512_max_epu32(e, _mm512_shuffle_epi32(e, _MM_PERM_CDAB));
@@ -68,6 +70,34 @@ inline void pack16(const uint16_t* src, uint8_t* d0, uint8_t* d1) {
     memcpy(d0 + 1, m, 8);
     d1[0] = (uint8_t)ev[8];
     memcpy(d1 + 1, m + 8, 8);
+}
+inline void pack16(const uint16_t* src, uint8_t* d0, uint8_t* d1) {
+    pack16u(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)src)), 16), d0, d1);
+}
+
+/// row r (< 8) of the 8-row group at dst (x_bytes(8, Din)) = the gated norm of x (bf16 [Din]): per head of hd values
+/// (hd a multiple of 16, at most 256) y = x w / rms(x), out = bf16(y gate), w (fp32 [hd]) the norm weight. One pass,
+/// in registers; bit-exact with memcpy + cpu_func::_gated_norm (the same sum order, divide and truncation) + pack_group.
+inline void gated_pack_row(uint8_t* dst, uint32_t r, const bf16* x, const bf16* gate, const float* w, uint32_t Din,
+                           uint32_t hd) {
+    const __m512i hi = _mm512_set1_epi32((int)0xFFFF0000);
+    const uint16_t* xs = (const uint16_t*)x;
+    const uint16_t* gs = (const uint16_t*)gate;
+    uint8_t* d = dst + r * 9;
+    __m512 xv[16];
+    for (uint32_t h0 = 0; h0 < Din; h0 += hd) {
+        __m512 s = _mm512_setzero_ps();
+        for (uint32_t i = 0; i < hd / 16; i++) {
+            xv[i] = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(xs + h0 + 16 * i)));
+            s = _mm512_fmadd_ps(xv[i], xv[i], s);
+        }
+        const __m512 rms = _mm512_set1_ps(sqrtf(_mm512_reduce_add_ps(s) / (float)hd + 1e-6f));
+        for (uint32_t i = 0; i < hd / 16; i++, d += 2 * TILE_BYTES) {
+            const __m512 y = _mm512_div_ps(_mm512_mul_ps(_mm512_loadu_ps(w + 16 * i), xv[i]), rms);
+            const __m512 g = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(gs + h0 + 16 * i)));
+            pack16u(_mm512_and_si512(_mm512_castps_si512(_mm512_mul_ps(y, g)), hi), d, d + TILE_BYTES);
+        }
+    }
 }
 
 /// 8 rows of x (bf16 [8][Din], row major) -> their x_bytes(8, Din) bytes of the x operand (Din a multiple of 16)
@@ -244,6 +274,108 @@ inline void gen_mm(npu_sequence* seq, const uint32_t rows, const uint32_t Din, s
         }
     }
     for (uint32_t c = 0; c < 8; c++) seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
+    seq->cmds2seq();
+}
+
+// ---- act 6 of mm_acc16s.xclbin: projection + causal conv1d (4 taps) + silu (+ per-128-channel l2 norm) ----
+//   y[l, n] = silu(sum_j tap[j][n] p[l - 3 + j, n]), p = x . w (rows -3 .. -1: the history in arg 3); for
+//   n < 1024 l2_rounds every 128 channels then times 1 / sqrt(sum of squares + 1e-6)
+//   arg 3: per round n and core column c (channels 1024 rn + 128 c ..) a cell of CONV_TAP_CELL bytes: 4 rows of
+//   CONV_TAP_ROW, row r for core row r (channels + 64 (r % 2) .., 64): taps [t 8][tap 4][n 8] bf16 times 0.5 (512 B),
+//   then rows 0 / 1 only: the history rows -3 .. -1 [t 8][row 3][n 8] bf16 (384 B); conv_tap_offset
+// rows: a multiple of 512; valid (1 .. 509): the rows of the last 512; output rows valid .. valid + 2 of the last
+// round keep p raw (the conv state, when x rows there repeat the last 3 valid rows). Din of 256, Dout of 1024.
+static constexpr uint32_t CONV_TAP_ROW = 1184, CONV_TAP_CELL = 4 * CONV_TAP_ROW + 12;
+inline size_t conv_tap_bytes(uint32_t Dout) { return (size_t)Dout / 128 * CONV_TAP_CELL; }
+inline size_t conv_tap_offset(uint32_t rn, uint32_t c, uint32_t r) { return ((size_t)rn * 8 + c) * CONV_TAP_CELL + (size_t)r * CONV_TAP_ROW; }
+
+/// can act 6 compute L rows (Dout channels, the first 1024 l2_rounds normed)
+inline bool supports_conv(uint32_t L, uint32_t Din, uint32_t Dout, uint32_t l2_rounds) {
+    return L >= 3 && L % ROUND_M >= 1 && L % ROUND_M <= ROUND_M - 3 && Din % K_SLICE == 0 && Dout % ROUND_N == 0
+        && l2_rounds <= Dout / ROUND_N;
+}
+
+/// arg 3's taps (or with hist, the history rows -3 .. -1 instead): tap bf16 [4][Dout], hist bf16 [3][Dout]
+inline void conv_fill(uint8_t* dst, const bf16* tap, const bf16* hist, uint32_t Dout) {
+    for (uint32_t rn = 0; rn < Dout / ROUND_N; rn++)
+        for (uint32_t c = 0; c < 8; c++)
+            for (uint32_t r = 0; r < (hist ? 2u : 4u); r++) {
+                bf16* p = (bf16*)(dst + conv_tap_offset(rn, c, r));
+                const uint32_t ch0 = ROUND_N * rn + 128 * c + 64 * (r % 2);
+                for (uint32_t t = 0; t < 8; t++)
+                    for (uint32_t n = 0; n < 8; n++) {
+                        const uint32_t ch = ch0 + 8 * t + n;
+                        if (hist)
+                            for (uint32_t h = 0; h < 3; h++) p[256 + (t * 3 + h) * 8 + n] = hist[(size_t)h * Dout + ch];
+                        else
+                            for (uint32_t j = 0; j < 4; j++) p[(t * 4 + j) * 8 + n] = bf16(0.5f * (float)tap[(size_t)j * Dout + ch]);
+                    }
+            }
+}
+
+/// rows a multiple of 512, valid = the rows of the last 512 (supports_conv); offsets in bytes (w, x, taps) /
+/// elements (y, row pitch Dout). Rounds n outer, m inner (the conv runs down the rows of the same channels).
+inline void gen_mm_conv(npu_sequence* seq, const uint32_t rows, const uint32_t valid, const uint32_t Din,
+                        const uint32_t Dout, const uint32_t l2_rounds, const size_t w_offset, const size_t y_offset,
+                        const size_t tap_offset, const size_t x_offset = 0) {
+    static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
+    assert(rows % ROUND_M == 0 && rows > 0 && valid >= 1 && valid <= ROUND_M - 3);
+    assert(Din % K_SLICE == 0 && Dout % ROUND_N == 0 && l2_rounds <= Dout / ROUND_N);
+    assert(w_offset % 4 == 0 && x_offset % 4 == 0 && y_offset % 2 == 0 && tap_offset % 4 == 0);
+    const uint32_t slices = Din / K_SLICE;
+    const uint32_t pair_words = 2 * QW_BLOCK_WORDS;
+    const uint32_t pair_all_k = slices * pair_words;
+    const uint32_t x_row8_words = Din / 8 * TILE_BYTES / 4;
+    const uint32_t rounds_m = rows / ROUND_M, rounds_n = Dout / ROUND_N;
+    const uint32_t row_words = CONV_TAP_ROW / 4;
+
+    seq->clear_cmds();
+    for (int row = 2; row < 6; row++)
+        for (uint32_t col = 0; col < 8; col++) {
+            seq->rtp_write(get_tile(row, col), K_DIV_K_ADDR, slices);
+            seq->rtp_write(get_tile(row, col), K_DIV_K_ADDR + 4, 0);   // the call counter
+            seq->rtp_write(get_tile(row, col), ACT_ADDR, 6);
+            seq->rtp_write(get_tile(row, col), ACT_ADDR + 4, rounds_m);
+            seq->rtp_write(get_tile(row, col), ACT_ADDR + 8, valid);
+            seq->rtp_write(get_tile(row, col), ACT_ADDR + 12, l2_rounds);
+        }
+
+    uint32_t round = 0;
+    for (uint32_t rn = 0; rn < rounds_n; rn++)
+        for (uint32_t rm = 0; rm < rounds_m; rm++) {
+            const uint32_t bd_offset = (round % 2) * 8;
+            const npu_bd_id y_bd = npu_bd_id(0 + bd_offset), x_bd = npu_bd_id(1 + bd_offset), w_bd = npu_bd_id(2 + bd_offset);
+            const npu_bd_id t_bd = npu_bd_id(3 + bd_offset);
+            for (uint32_t c = 0; c < 8; c++) {
+                const uint32_t w_word = (uint32_t)(w_offset / 4) + (16 * rn + 2 * c) * pair_all_k;
+                seq->npu_dma_memcpy_nd(4, 2, MM2S, IT[c], w_bd, it_channel_1,
+                    {0, 0, 0, w_word}, {slices, 2, 4, pair_words / 4}, {pair_words, pair_all_k, pair_words / 4, 1},
+                    -1, 0, false, aggressive_cache);
+                const uint32_t a = c / 2, ycol = ROUND_N * rn + 256 * a;
+                const uint32_t y_elem = (uint32_t)y_offset + (ROUND_M * rm + 256 * (c % 2)) * Dout + ycol;
+                seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[c], y_bd, it_channel_0,
+                    {0, 0, 0, y_elem}, {1, 1, 256, 256}, {0, 0, Dout, 1}, -1, 0, true);
+            }
+            for (uint32_t i = 0; i < 4; i++) {
+                const uint32_t x_word = (uint32_t)(x_offset / 4) + (64 * rm + 32 * (i / 2) + i % 2) * x_row8_words;
+                seq->npu_dma_memcpy_nd(4, 1, MM2S, IT[2 * i], x_bd, it_channel_0,
+                    {0, 0, 0, x_word}, {1, slices, 16, 32 * TILE_BYTES / 4}, {0, 32 * TILE_BYTES / 4, 2 * x_row8_words, 1});
+            }
+            // the taps after the weights on the same channel, one slice of 4 blocks (block r = 4 shifted copies of
+            // row r: no zero strides); at most one round's taps queued behind its weights
+            if (round > 0)
+                for (uint32_t c = 0; c < 8; c++) seq->npu_dma_wait(IT[c], MM2S, it_channel_1);
+            for (uint32_t c = 0; c < 8; c++) {
+                const uint32_t t_word = (uint32_t)((tap_offset + conv_tap_offset(rn, c, 0)) / 4);
+                seq->npu_dma_memcpy_nd(4, 3, MM2S, IT[c], t_bd, it_channel_1,
+                    {0, 0, 0, t_word}, {1, 4, 4, row_words}, {0, row_words, 1, 1}, -1, 0, true);
+            }
+            if (round > 0)
+                for (uint32_t c = 0; c < 8; c++) seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
+            round++;
+        }
+    for (uint32_t c = 0; c < 8; c++) seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
+    for (uint32_t c = 0; c < 8; c++) seq->npu_dma_wait(IT[c], MM2S, it_channel_1);
     seq->cmds2seq();
 }
 

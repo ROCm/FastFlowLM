@@ -503,8 +503,20 @@ buffer<bf16> qwen3_5vl_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* 
 #ifdef QWEN35_DECODE_PROF
     auto vp3 = DP_NOW();
 #endif
-    get_logits(predict);
-    this->set_context_length(this->current_context_length + L_in, input_idx[L_in * 3 - 1] + 1);
+    // the decode setup for the new length (~2.7 ms on the host) while lm_head runs, as forward() does;
+    // QWEN35_NO_LM_OVERLAP=1 runs them one after the other
+    static const bool lm_serial = std::getenv("QWEN35_NO_LM_OVERLAP") != nullptr;
+    if (lm_serial) {
+        get_logits(predict);
+        this->set_context_length(this->current_context_length + L_in, input_idx[L_in * 3 - 1] + 1);
+    } else {
+        memcpy(this->x.data(), predict.data(), desc.D * sizeof(bf16));
+        this->x.sync_to_device();
+        this->lm_head_start();
+        this->set_context_length(this->current_context_length + L_in, input_idx[L_in * 3 - 1] + 1);
+        this->lm_head_wait();
+        this->logits.sync_from_device();
+    }
 #ifdef QWEN35_DECODE_PROF
     printf("PREFPROF L %d encode %.0f embed %.0f layers %.0f lm_head %.0f total %.0f us\n", L_in, DP_US(vp0, vp1),
            DP_US(vp1, vp2), DP_US(vp2, vp3), DP_US(vp3, DP_NOW()), DP_US(vp0, DP_NOW()));

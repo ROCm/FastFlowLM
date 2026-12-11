@@ -128,7 +128,8 @@ struct qwen3_5vl_launch {
     };
     std::map<std::string, Sw> sw;
 
-    /// @brief one hop of a window: the switch into a guest, then the guest's runs
+    /// @brief one hop of a window: the switch into a guest, then the guest's runs (to null: no switch, runs of the
+    ///        app the array is in, e.g. mm right after cold_mm)
     struct hop {
         const char* to;
         std::vector<xrt::run> runs;
@@ -233,28 +234,29 @@ struct qwen3_5vl_launch {
     ///        mm's own state whatever ran on the array since the last one (it sets the lanes the control packets
     ///        rely on).
     template <class Mgr>
-    void window(Mgr* mgr, std::vector<hop>& hops, const char* back) {
-        submit(mgr, hops, back).wait();
+    void window(Mgr* mgr, std::vector<hop>& hops, const char* back, bool cold = true) {
+        submit(mgr, hops, back, cold).wait();
     }
 
     /// @brief window() without the wait: the submitted runlist, for the caller to wait on
     template <class Mgr>
-    xrt::runlist submit(Mgr* mgr, std::vector<hop>& hops, const char* back) {
-        xrt::runlist rl = build(mgr, hops, back);
+    xrt::runlist submit(Mgr* mgr, std::vector<hop>& hops, const char* back, bool cold = true) {
+        xrt::runlist rl = build(mgr, hops, back, cold);
         rl.execute();
         return rl;
     }
 
-    /// @brief the window's runlist, not started; one whose runs keep their arguments can be executed again
+    /// @brief the window's runlist, not started; one whose runs keep their arguments can be executed again.
+    ///        cold false (profiling only): no cold_mm, the array must still be in mm from the previous window
     template <class Mgr>
-    xrt::runlist build(Mgr* mgr, std::vector<hop>& hops, const char* back) {
+    xrt::runlist build(Mgr* mgr, std::vector<hop>& hops, const char* back, bool cold = true) {
         xrt::runlist rl = mgr->create_runlist();
-        rl.add(make_run(names[0]));
+        if (cold) rl.add(make_run(names[0]));
         for (hop& h : hops) {
-            rl.add(make_run(h.to));
+            if (h.to) rl.add(make_run(h.to));
             for (xrt::run& r : h.runs) rl.add(r);
         }
-        rl.add(make_run(back));
+        if (back) rl.add(make_run(back));   // null: the window stays in mm
         return rl;
     }
 #endif

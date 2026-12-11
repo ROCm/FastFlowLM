@@ -18,6 +18,10 @@ endif
 # SHARE: the text build with each Q4_K block dequantised once per column (cores split n)
 ifeq ($(MODEL_TYPE),SHARE)
 KERNEL_ARGS += -DACC16_SHARE=1
+# the act 6 history buffer takes the last free 768 B of each core's memory: no room for jump tables in .rodata
+ifneq ($(ENABLE_CHESSCC),1)
+KERNEL_ARGS += -fno-jump-tables
+endif
 endif
 
 ITERATION ?= 1
