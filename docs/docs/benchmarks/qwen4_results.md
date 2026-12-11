@@ -39,14 +39,14 @@ AMD Ryzen™ AI MAX+ PRO 395 (Strix Halo) with 128 GB DRAM; performance is compa
 
 | **Prompt** | **`qwen4:35b-a3b`** | **`qwen4-dflash2:35b-a3b`** | **Speedup** | **Accepted per step (of 7)** |
 |---|--------:|--------:|--------:|--------:|
-| Open chat | 14.57 | 17.1 | 1.17x | 1.8 |
-| Code | 14.75 | 23.8 | 1.61x | 2.4 |
-| Word problem 1 | 14.89 | 55.6 | 3.73x | 5.9 |
-| Word problem 2 | 15.15 | 42.0 | 2.77x | 4.7 |
-| Math | 14.65 | 45.1 | 3.08x | 4.5 |
-| **Mean** | **14.80** | **36.7** | **2.48x** | |
+| Open chat | 14.57 | 22.8 | 1.56x | 1.7 |
+| Code | 14.75 | 27.6 | 1.87x | 2.3 |
+| Word problem 1 | 14.89 | 55.2 | 3.71x | 5.9 |
+| Word problem 2 | 15.15 | 45.7 | 3.02x | 4.7 |
+| Math | 14.65 | 48.8 | 3.33x | 4.5 |
+| **Mean** | **14.80** | **40.0** | **2.70x** | |
 
-One speculative step (the draft plus the NPU check of 8 positions) takes about 127 ms, against about 68 ms for a plain token. When the draft predicts poorly (open chat, parts of the code answer), the adaptive guard decodes those tokens plainly, so such answers run at about the plain speed or a little above it.
+One speculative step (the draft plus the NPU check of 8 positions) takes about 127 ms, against about 68 ms for a plain token. A step pays off once it commits about 2 tokens; when the draft predicts worse than that, the adaptive guard decodes plainly, so no answer runs below the plain speed. Over a wider mix of 27 prompts (math, code, chat, writing, Chinese and Japanese, translation, tools, thinking off, long documents) the mean is 28.5 against 14.8 TPS, 1.14x to 3.7x per prompt.
 
 ---
 
