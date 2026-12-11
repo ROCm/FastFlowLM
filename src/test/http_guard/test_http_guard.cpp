@@ -319,7 +319,7 @@ void test_engine_routes_take_npu_queue() {
 
     const std::set<std::string> engine = {"handle_generate", "handle_chat", "handle_embeddings",
         "handle_openai_chat_completion", "handle_openai_responses", "handle_anthropic_messages", "handle_openai_completion", "handle_openai_audio_transcriptions",
-        "handle_systemone"};
+        "handle_systemone", "handle_rerank"};
     // Routes that optionally acquire a non-blocking exclusive decision turn without globally queueing on the NPU.
     const std::set<std::string> optional_decision = {"handle_openai_route"};
     const std::set<std::string> no_engine = {"handle_show", "handle_ps", "handle_models", "model_inventory", "health", "prompt_diagnostic",
@@ -375,6 +375,8 @@ void test_engine_routes_take_npu_queue() {
     CHECK(engine_routes >= 9);
     CHECK(requires_npu_access("POST", "/api/embeddings"));
     CHECK(requires_npu_access("POST", "/v1/messages"));
+    CHECK(requires_npu_access("POST", "/v1/rerank"));
+    CHECK(requires_npu_access("POST", "/api/rerank"));
     CHECK(!requires_npu_access("POST", "/v1/route"));
     CHECK(!requires_npu_access("POST", "/v1/messages/count_tokens"));
     CHECK(!requires_npu_access("GET", "/api/embeddings"));
@@ -576,6 +578,22 @@ void test_required_fields() {
     CHECK(!validate_embeddings(ojson{{"model", "m"}, {"input", ojson{{"title", "t"}, {"text", "a"}}}}));
     CHECK(!validate_embeddings(ojson{{"model", "m"}, {"input", "a"}}));
     CHECK(!validate_embeddings(ojson{{"model", "m"}, {"input", ojson::array({"a", "b"})}}));
+
+    const ojson docs = ojson::array({"a", ojson{{"text", "b"}}});
+    CHECK(is_400_for(validate_rerank(ojson{{"documents", docs}}), "query"));
+    CHECK(is_400_for(validate_rerank(ojson{{"query", 1}, {"documents", docs}}), "query"));
+    CHECK(is_400_for(validate_rerank(ojson{{"query", "q"}}), "documents"));
+    CHECK(is_400_for(validate_rerank(ojson{{"query", "q"}, {"documents", ojson::array()}}), "documents"));
+    CHECK(is_400_for(validate_rerank(ojson{{"query", "q"}, {"documents", ojson::array({"a", 2})}}), "documents"));
+    CHECK(is_400_for(validate_rerank(ojson{{"query", "q"}, {"documents", ojson::array({ojson{{"title", "t"}}})}}), "documents"));
+    CHECK(is_400_for(validate_rerank(ojson{{"query", "q"}, {"documents", docs}, {"model", 1}}), "model"));
+    CHECK(is_400_for(validate_rerank(ojson{{"query", "q"}, {"documents", docs}, {"top_n", 0}}), "top_n"));
+    CHECK(is_400_for(validate_rerank(ojson{{"query", "q"}, {"documents", docs}, {"top_n", -1}}), "top_n"));
+    CHECK(is_400_for(validate_rerank(ojson{{"query", "q"}, {"documents", docs}, {"top_n", 1.5}}), "top_n"));
+    CHECK(is_400_for(validate_rerank(ojson{{"query", "q"}, {"documents", docs}, {"return_documents", "yes"}}), "return_documents"));
+    CHECK(!validate_rerank(ojson{{"query", "q"}, {"documents", docs}}));
+    CHECK(!validate_rerank(ojson{{"query", "q"}, {"documents", docs}, {"model", "m"}, {"instruction", "i"},
+                                 {"top_n", 5}, {"return_documents", true}}));
 
     CHECK(is_400_for(validate_cancel_request_id(ojson{{"request_id", 123}}), "request_id"));
     CHECK(!validate_cancel_request_id(ojson{{"request_id", "req_1"}}));

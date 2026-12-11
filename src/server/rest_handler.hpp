@@ -19,6 +19,7 @@
 #endif
 #include "AutoEmbeddingModel/all_embedding_model.hpp"
 #include "AutoDecisionModel/auto_decision_model.hpp"
+class Qwen3_Reranker;
 #include "model_list.hpp"
 #include "chat/chat_parser.hpp"
 #include "chat/chat_stream.hpp"
@@ -69,6 +70,10 @@ public:
                           std::function<void(const json&)> send_response,
                           EmbeddingPolicy policy,
                           std::function<bool()> cancelled = [] { return false; });
+
+    void handle_rerank(const json& request,
+                       std::function<void(const json&)> send_response,
+                       std::function<bool()> cancelled = [] { return false; });
     
 
     void handle_models(const json& request,
@@ -233,6 +238,7 @@ private:
                              std::function<void(AutoRouteOutcome, bool)> on_complete);
     void ensure_asr_model_loaded(const std::string& model_tag);
     void ensure_embed_model_loaded(const std::string& model_tag);
+    void ensure_rerank_model_loaded(const std::string& model_tag);
     void ensure_decision_model_loaded(const std::string& model_tag);
     void configure_chat_engine_parameters(AutoModel& engine, const json& request, bool signed_penalties,
                                           std::optional<bool> nested_think = std::nullopt,
@@ -281,6 +287,12 @@ private:
     std::string current_embedding_tag;
     std::mutex embedding_mutex;
     bool embeddings_enabled = false;
+    /// \brief the served reranking model (flm serve <rerank tag>); rerank_engine views rerank_frontend
+    flm::frontend::FrontendPtr rerank_frontend;
+    Qwen3_Reranker* rerank_engine = nullptr;
+    std::string current_rerank_tag;
+    std::mutex rerank_mutex;
+    bool reranking_enabled = false;
     model_list& supported_models;
     ModelDownloader& downloader;
     std::mutex model_info_mutex;
