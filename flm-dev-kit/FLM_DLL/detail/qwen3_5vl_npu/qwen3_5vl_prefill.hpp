@@ -903,6 +903,14 @@ struct qwen3_5vl_attn_block_prefill_context{
     // fills the cache (and its bfp16 tiles) under q, ropes and converts q under z. QWEN35_NO_KV_FIRST=1: one q / k / v run
     bool kv_first = std::getenv("QWEN35_NO_KV_FIRST") == nullptr;
     npu_app kvf_proj, qf_proj;
+    // late_flush (kv_first, attnc, switches): the host's q / k rows of qkv flushed under the attention window, which
+    // reads attnc's own copies, instead of before it. QWEN35_NO_QKV_LATE_FLUSH=1: before
+#if !defined(FLM_USE_HRX)
+    bool late_flush = std::getenv("QWEN35_NO_QKV_LATE_FLUSH") == nullptr;
+#else
+    bool late_flush = false;
+#endif
+    bool qkv_flush_late = false;
 
     // control-packet switches (qwen3_5vl_launch.hpp): attention runs as a guest in the mm context; null without them
     qwen3_5vl_launch* ll;
@@ -1170,7 +1178,9 @@ struct qwen3_5vl_attn_block_prefill_context{
                     cpu_func::_rope_rms_batch(q_rows, desc->DQ, input_idx, L, desc->num_heads, q_norm_weight, desc->RoPE_DIM, desc->DH, desc->inv_freq, host_threads);
                 }
                 // q for attention; k was written on the host too, flushed before the array writes this bo again
-                qkv.sync_to_device();
+                // (late_flush: attnc reads its own copies, so under the attention window)
+                qkv_flush_late = late_flush && attnc && ll;
+                if (!qkv_flush_late) qkv.sync_to_device();
                 if (attnc) prepare_attnc(layer_idx, q_rows.data(), cache, L_begin, L, L_padded, false, qf);
                 PREFILL_PROF_TICK("attn:q_host");
                 flm::npu::wait_for_completion(g_run, "g_run");
@@ -1248,6 +1258,8 @@ struct qwen3_5vl_attn_block_prefill_context{
                 hops[0].runs.push_back(mha.create_run(common_bufs->after_mix, q_bo, cache));
             }
             xrt::runlist rl = ll->submit(gemm_mgr, hops, attnc ? "attnc_then_mm" : "attn_then_mm");
+            if (qkv_flush_late) qkv.sync_to_device();
+            qkv_flush_late = false;
             if (ov) sigmoid_g();
             rl.wait();
         } else
