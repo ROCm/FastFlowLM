@@ -25,10 +25,14 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <cstdlib>
+#endif
 
 namespace flm::oga {
 namespace {
@@ -402,7 +406,13 @@ void EndProcessIfHipEpLoaded(unsigned int code) {
     std::cout.flush();
     std::cerr.flush();
     std::fflush(nullptr);
+#ifdef _WIN32
     TerminateProcess(GetCurrentProcess(), code);
+#else
+    // Like TerminateProcess: exit now, without running atexit handlers or destroying statics
+    // that the loaded hip-ep package may still use.
+    std::_Exit(static_cast<int>(code));
+#endif
 }
 
 }  // namespace flm::oga

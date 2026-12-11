@@ -1,5 +1,9 @@
 // Copyright (c) 2026 Advanced Micro Devices, Inc.
 
+// Windows only: the hip-ep installer (LOCALAPPDATA, tar via CreateProcess). Linux uses
+// oga_runtime_install_linux.cpp under $XDG_DATA_HOME/hip-ep (or HIPEP_PKG_ROOT).
+#ifdef _WIN32
+
 #include "oga_runtime_install.hpp"
 
 #include "utils/debug_utils.hpp"
@@ -784,3 +788,5 @@ bool UninstallHipEpPackage(const PackageEnvironment& environment, const HipEpIns
 }
 
 }  // namespace flm::oga
+
+#endif  // _WIN32

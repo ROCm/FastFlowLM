@@ -116,8 +116,8 @@ endif()
 # found and loaded when such a model is first loaded.
 option(FLM_ENABLE_OGA_HIPEP
        "Add the oga-hipep backend: OGA models on the GPU through an installed hip-ep" OFF)
-if(FLM_ENABLE_OGA_HIPEP AND (NOT WIN32 OR FLM_USE_HRX))
-    message(FATAL_ERROR "FLM_ENABLE_OGA_HIPEP is supported only on Windows XRT builds (FLM_USE_HRX=OFF)")
+if(FLM_ENABLE_OGA_HIPEP AND FLM_USE_HRX)
+    message(FATAL_ERROR "FLM_ENABLE_OGA_HIPEP is supported only on XRT builds (FLM_USE_HRX=OFF), on Windows and Linux")
 endif()
 
 if(FLM_USE_HRX)
@@ -344,14 +344,22 @@ if(FLM_ENABLE_CORE)
 endif()
 
 if(FLM_ENABLE_OGA_HIPEP)
+    # Each installer file compiles only on its own platform (Windows: oga_runtime_install.cpp,
+    # Linux: oga_runtime_install_linux.cpp), so both are listed here.
     target_sources(flm PRIVATE
         "${CMAKE_SOURCE_DIR}/common/oga/oga_api.cpp"
         "${CMAKE_SOURCE_DIR}/common/oga/oga_runtime_install.cpp"
+        "${CMAKE_SOURCE_DIR}/common/oga/oga_runtime_install_linux.cpp"
         "${CMAKE_SOURCE_DIR}/common/oga/oga_engine.cpp"
         "${CMAKE_SOURCE_DIR}/common/oga/oga_hipep_backend.cpp")
     target_compile_definitions(flm PRIVATE FLM_ENABLE_OGA_HIPEP=1)
-    # version.lib: the hip-ep package is checked by onnxruntime-genai.dll's file version.
-    target_link_libraries(flm PRIVATE version)
+    if(WIN32)
+        # version.lib: the hip-ep package is checked by onnxruntime-genai.dll's file version.
+        target_link_libraries(flm PRIVATE version)
+    else()
+        # dlopen/dlsym load the hip-ep package's shared libraries.
+        target_link_libraries(flm PRIVATE ${CMAKE_DL_LIBS})
+    endif()
 endif()
 
 # ———————————————————————————————————————————————
@@ -694,7 +702,8 @@ endif()
 # Link your custom libraries (these may still be DLLs if no static versions available)
 target_link_libraries(flm PRIVATE flm_xgrammar)
 
-if(FLM_ENABLE_OGA_HIPEP)
+if(FLM_ENABLE_OGA_HIPEP AND WIN32)
+    # MSVC-only delay-load of the engine DLLs. Linux loads hip-ep at run time with dlopen.
     # Prebuilt engines export STL data that cannot be delay-loaded. Resolve it
     # from the MSVC runtime before searching those import libraries.
     target_link_libraries(flm PRIVATE "$<IF:$<CONFIG:Debug>,msvcprtd,msvcprt>" delayimp)
