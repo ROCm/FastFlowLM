@@ -149,6 +149,8 @@ struct qwen3_5vl_npu::Impl{
     void spec_load(buffer<u8>& lm_head_q80);
     bool spec_make_verify();
     void spec_taps(int layer_idx, const bf16* hs, int L_in, int pos0);
+    /// the drafter reads this layer's prefill output (spec_taps)
+    bool spec_tapped(int layer_idx);
     void spec_prime(int L_in, int pos0);
     void spec_forget(int L, bool reset);
     /// waits for the commit job and brings the decode sequence up to the context length:

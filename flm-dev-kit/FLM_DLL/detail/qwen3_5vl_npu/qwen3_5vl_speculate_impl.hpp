@@ -239,6 +239,11 @@ void qwen3_5vl_npu::Impl::spec_load(buffer<u8>&) {
 }
 #endif
 
+bool qwen3_5vl_npu::Impl::spec_tapped(int layer_idx) {
+    return this->spec && std::find(qwen35_spec::TAP_LAYER, qwen35_spec::TAP_LAYER + qwen35_spec::NTAP, layer_idx)
+        != qwen35_spec::TAP_LAYER + qwen35_spec::NTAP;
+}
+
 void qwen3_5vl_npu::Impl::spec_taps(int layer_idx, const bf16* hs, int L_in, int pos0) {
     if (!this->spec) return;
     qwen35_spec& s = *this->spec;

@@ -476,9 +476,15 @@ buffer<bf16> qwen3_5vl_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* 
     auto vp2 = DP_NOW();
 #endif
     time_utils::time_point start = time_utils::now();
+    // only the last row of the last layer's output reaches lm_head: that layer's rows from the last 512-row chunk on
+    // (its K / V rows all written; not when the drafter taps it). QWEN35_NO_LAST_TRUNC=1 computes every row
+    static const bool no_last_trunc = std::getenv("QWEN35_NO_LAST_TRUNC") != nullptr;
+    const int last_layer = desc.num_hidden_layers - 1;
+    const int last_from = no_last_trunc || spec_tapped(last_layer) ? 0 : (L_in - 1) / 512 * 512;
     for (int layer_idx = 0; layer_idx < desc.num_hidden_layers; layer_idx++) {
         auto ret = pctx->forward(layer_idx, hidden_states, L_in, proj_weights[layer_idx], rms_weights[layer_idx], rope_rms_weights[layer_idx], kv_caches[layer_idx], input_idx, alpha_proj_cpu[layer_idx], beta_proj_cpu[layer_idx], this->current_context_length,
-                                 layer_idx + 1 < desc.num_hidden_layers ? rms_weights[layer_idx + 1].data() : nullptr);
+                                 layer_idx + 1 < desc.num_hidden_layers ? rms_weights[layer_idx + 1].data() : nullptr,
+                                 layer_idx == last_layer ? last_from : 0);
         // the drafter's taps: hidden_states holds this layer's output
         spec_taps(layer_idx, hidden_states.data(), L_in, this->current_context_length);
 
