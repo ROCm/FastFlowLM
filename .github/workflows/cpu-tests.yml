@@ -509,6 +509,21 @@ jobs:
           cmake --build build-sampler -j"$(nproc)"
           ctest --test-dir build-sampler --output-on-failure
 
+  # Whisper's per-window fallback rules (src/include/whisper/window_record.hpp): compression ratio, the sparse-segment
+  # trigger, the fallback and no-speech decisions, and the verbose_json window lookup. CPU only.
+  whisper-window:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the Whisper window tests
+        run: |
+          cmake -S src/test/whisper_window -B build-whisper-window -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-whisper-window -j"$(nproc)"
+          ctest --test-dir build-whisper-window --output-on-failure
+
   # image_raw (src/include/image/raw_rgb8.hpp): request parsing, the --allow-raw-path file read (confined to the
   # directory, also against a link swapped in mid-request), and the request log that keeps frame data out
   # (src/include/utils/json_log.hpp). CPU only.

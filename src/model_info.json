@@ -7818,5 +7818,37 @@
             "xetHash": "97b28bf035857e1d2c9ada24810a7a02c9044d586e7174a322c4861a87f9ae61",
             "path": "vision_weight.q4nx"
         }
+    ],
+    "whisper:medium": [
+        {
+            "type": "file",
+            "oid": "202b24923400246a95667a58a65cec2fe5777209",
+            "size": 2018,
+            "path": "config.json"
+        },
+        {
+            "type": "file",
+            "oid": "eed6783059e1996d7be6280f32f266c379740f33",
+            "size": 592229000,
+            "lfs": {
+                "oid": "28bfd14f391a0bd4f4c241ff0590beef307b682b03634b641c61614729a1a1c6",
+                "size": 592229000,
+                "pointerSize": 134
+            },
+            "xetHash": "c74693f9c8fb7036edd49a3fd9dfb6b207b2c136b64a2e6a7ac2b6ff38a61d34",
+            "path": "model.q4nx"
+        },
+        {
+            "type": "file",
+            "oid": "1e95340ff836fad1b5932e800fb7b8c5e6d78a74",
+            "size": 2480466,
+            "path": "tokenizer.json"
+        },
+        {
+            "type": "file",
+            "oid": "349a5885c853c2312a8f83913fdeae1c887d2812",
+            "size": 282743,
+            "path": "tokenizer_config.json"
+        }
     ]
 }

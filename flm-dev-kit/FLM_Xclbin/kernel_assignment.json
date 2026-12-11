@@ -747,6 +747,16 @@
         "whisper_head.xclbin": "xclbins-Whisper_whisper_lm_head_npu_bin"
       }
     },
+    "whisper:medium": {
+      "folder": "Whisper-Medium-NPU2",
+      "kernels": {
+        "decoder_mv.xclbin": "xclbins-Whisper_decoder_mv_dequant_mv",
+        "encoder_attn.xclbin": "xclbins-Whisper_encoder_attention_888",
+        "encoder_dequant.xclbin": "xclbins-Whisper_encoder_dequant",
+        "encoder_mm.xclbin": "xclbins-Whisper_encoder_MM",
+        "whisper_head.xclbin": "xclbins-Whisper_whisper_medium_lm_head_npu_bin"
+      }
+    },
     "embed-gemma:300m": {
       "folder": "Embedding-Gemma-300M-NPU2",
       "kernels": {

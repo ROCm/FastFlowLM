@@ -1029,6 +1029,19 @@ package's RTP addresses built in (the lock's `xclbins-cohere_asr_encoder_switche
 | `encoder_mm.xclbin` | `xclbins-Whisper_encoder_MM` | Peano |
 | `whisper_head.xclbin` | `xclbins-Whisper_whisper_lm_head_npu_bin` | Peano |
 
+#### `whisper:medium` → `Whisper-Medium-NPU2`
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `decoder_mv.xclbin` | `xclbins-Whisper_decoder_mv_dequant_mv` | Peano |
+| `encoder_attn.xclbin` | `xclbins-Whisper_encoder_attention_888` | Peano |
+| `encoder_dequant.xclbin` | `xclbins-Whisper_encoder_dequant` | Peano |
+| `encoder_mm.xclbin` | `xclbins-Whisper_encoder_MM` | Peano |
+| `whisper_head.xclbin` | `xclbins-Whisper_whisper_medium_lm_head_npu_bin` | Peano |
+
+The four encoder/decoder kernels are turbo's, unchanged: they take every shape from the host sequences and
+RTPs. Only the LM head has the hidden size built in, so medium has its own copy of that unit (K = 1024).
+
 ### EmbeddingGemma
 
 #### `embed-gemma:300m` → `Embedding-Gemma-300M-NPU2`

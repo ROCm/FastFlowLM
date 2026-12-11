@@ -13,7 +13,7 @@
 #include <mutex>
 
 #include "AutoModel/all_models.hpp"
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
+#ifndef FLM_NO_AUDIO
 #include "whisper/modeling_whisper.hpp"
 #include "cohere_asr/modeling_cohere_asr.hpp"
 #endif
@@ -157,7 +157,7 @@ public:
                                       std::function<void(const json&)> send_response,
                                       StreamResponseCallback send_streaming_response,
                                       std::shared_ptr<CancellationToken> cancellation_token = nullptr);
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
+#ifndef FLM_NO_AUDIO
     /// \brief /v1/audio/transcriptions on Cohere Transcribe (-a cohere-transcribe2:...): the same formats as Whisper's
     void handle_cohere_transcription(const json& request, const std::string& response_format, bool stream,
                                      std::function<void(const json&)> send_response,
@@ -265,14 +265,14 @@ private:
     std::size_t last_chat = 0;
     int max_loaded_models = 1;
     std::unique_ptr<AutoDecisionModel> decision_engine;
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
+#ifndef FLM_NO_AUDIO
     std::unique_ptr<Whisper> whisper_engine;
 #endif
     /// \brief the --asr model when it is an r2t2 (Qwen3-ASR) one: a second engine beside the chat model, used only for transcription
     flm::frontend::FrontendPtr asr_sidecar_engine;
     std::string asr_sidecar_tag;
     int asr_sidecar_prefill_chunk = -1;
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
+#ifndef FLM_NO_AUDIO
     /// \brief the --asr model when it is Cohere Transcribe (cohere-transcribe2:...): answers every transcription
     std::unique_ptr<CohereASR> cohere_asr_engine;
     std::string cohere_asr_tag;

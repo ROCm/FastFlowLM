@@ -2030,6 +2030,38 @@
                 "footprint": 0.61
             }
         },
+        "whisper": {
+            "medium": {
+                "supported_platforms": ["aie2p"],
+                "name": "Whisper-Medium-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/Whisper-Medium-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Whisper-Medium-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/Whisper-Medium-NPU2",
+                "size": 800000000,
+                "flm_min_version": "1.0.16",
+                "files": [
+                    "config.json",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "model.q4nx"
+                ],
+                "asr": true,
+                "default_context_length": 448,
+                "details": {
+                    "format": "NPU2",
+                    "family": "whisper",
+                    "think": false,
+                    "parameter_size": "0.8B",
+                    "quantization_level": "Q4_1"
+                },
+                "label":[
+                    "audio",
+                    "realtime-transcription",
+                    "transcription"
+                ],
+                "footprint": 0.5
+            }
+        },
         "gemma3": {
             "1b": {
                 "supported_platforms": ["aie2p"],
