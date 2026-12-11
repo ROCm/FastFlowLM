@@ -73,6 +73,8 @@ std::string Gemma4e::_speculative_loop(Engine* engine, chat_meta_info_t& meta_in
     // draft_ready() is asked per cycle below: the engine's adaptive guard (it turns speculation off while it cannot win and re-probes
     // later) and the headroom check change from cycle to cycle, so only the static conditions are fixed for the whole turn.
     const bool spec_enabled = engine != nullptr && dflash_env_enabled() && engine->supports_speculation();
+    // A seeded request must give the same text every time: the engine's guard then decides from the tokens, not from timings.
+    if (engine != nullptr) engine->set_deterministic_guard(this->seeded_request());
     const int SPEC_MAX_DRAFT = 7;
     const int vocab = engine != nullptr ? engine->vocab_size() : 0;
     if (spec_enabled) {

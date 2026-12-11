@@ -2883,9 +2883,9 @@
                 "residency_peak_mib": {"oga-hipep": 16384},
                 "active_tool_reasoning": true,
                 "positional_tool_results": true,
-                "url": "https://huggingface.co/amd/Qwen3.5-9B_gpuep_1.0_gpu_128/resolve/f3a9b4aeb60a42542cc4fec561e1f1095e427483",
-                "file_url": "https://huggingface.co/api/models/amd/Qwen3.5-9B_gpuep_1.0_gpu_128/tree/f3a9b4aeb60a42542cc4fec561e1f1095e427483",
-                "size": 7491571939,
+                "url": "https://huggingface.co/amd/Qwen3.5-9B_gpuep_1.0_gpu_128/resolve/418a4b049e1e8591a08cd556b3c5e05eca3c4d0a",
+                "file_url": "https://huggingface.co/api/models/amd/Qwen3.5-9B_gpuep_1.0_gpu_128/tree/418a4b049e1e8591a08cd556b3c5e05eca3c4d0a",
+                "size": 7491571940,
                 "default_context_length": 32768,
                 "max_prefill_len": 4096,
                 "details": {
@@ -2920,9 +2920,9 @@
             "35b-a3b": {
                 "tools": true,
                 "name": "Qwen3.5-35B-A3B_gpuep_1.0_gpu_128",
-                "url": "https://huggingface.co/amd/Qwen3.5-35B-A3B_gpuep_1.0_gpu_128/resolve/3fd220727224e8894e0a896346720d041d049fe9",
-                "file_url": "https://huggingface.co/api/models/amd/Qwen3.5-35B-A3B_gpuep_1.0_gpu_128/tree/3fd220727224e8894e0a896346720d041d049fe9",
-                "size": 22090435356,
+                "url": "https://huggingface.co/amd/Qwen3.5-35B-A3B_gpuep_1.0_gpu_128/resolve/bf190450232fc9274dee317d7cb189b82f908198",
+                "file_url": "https://huggingface.co/api/models/amd/Qwen3.5-35B-A3B_gpuep_1.0_gpu_128/tree/bf190450232fc9274dee317d7cb189b82f908198",
+                "size": 22090435357,
                 "default_context_length": 32768,
                 "max_prefill_len": 4096,
                 "details": {
@@ -2957,9 +2957,9 @@
             "122b-a10b": {
                 "tools": true,
                 "name": "Qwen3.5-122B-A10B_gpuep_1.0_gpu_128",
-                "url": "https://huggingface.co/amd/Qwen3.5-122B-A10B_gpuep_1.0_gpu_128/resolve/586488aec4bfb4d20d6a5bf1c4ccd4a7400c736a",
-                "file_url": "https://huggingface.co/api/models/amd/Qwen3.5-122B-A10B_gpuep_1.0_gpu_128/tree/586488aec4bfb4d20d6a5bf1c4ccd4a7400c736a",
-                "size": 71789309753,
+                "url": "https://huggingface.co/amd/Qwen3.5-122B-A10B_gpuep_1.0_gpu_128/resolve/602501174094dce5ec409ad7dbff7c45daf24f9c",
+                "file_url": "https://huggingface.co/api/models/amd/Qwen3.5-122B-A10B_gpuep_1.0_gpu_128/tree/602501174094dce5ec409ad7dbff7c45daf24f9c",
+                "size": 71789309754,
                 "default_context_length": 32768,
                 "max_prefill_len": 4096,
                 "details": {
@@ -2996,9 +2996,9 @@
             "27b": {
                 "tools": true,
                 "name": "Qwen3.6-27B_gpuep_1.0_gpu_128",
-                "url": "https://huggingface.co/amd/Qwen3.6-27B_gpuep_1.0_gpu_128/resolve/8375cbdb48eedc8d4d32c5dac2d1154fb0b31bd0",
-                "file_url": "https://huggingface.co/api/models/amd/Qwen3.6-27B_gpuep_1.0_gpu_128/tree/8375cbdb48eedc8d4d32c5dac2d1154fb0b31bd0",
-                "size": 17965202975,
+                "url": "https://huggingface.co/amd/Qwen3.6-27B_gpuep_1.0_gpu_128/resolve/79d974a2e0da6e18b9aa5a0d338454906407ec5f",
+                "file_url": "https://huggingface.co/api/models/amd/Qwen3.6-27B_gpuep_1.0_gpu_128/tree/79d974a2e0da6e18b9aa5a0d338454906407ec5f",
+                "size": 17965202976,
                 "default_context_length": 32768,
                 "max_prefill_len": 4096,
                 "details": {
@@ -3033,9 +3033,9 @@
             "35b-a3b": {
                 "tools": true,
                 "name": "Qwen3.6-35B-A3B_gpuep_1.0_gpu_128",
-                "url": "https://huggingface.co/amd/Qwen3.6-35B-A3B_gpuep_1.0_gpu_128/resolve/061f05d3b6bd2350b274e11c3bc7975251732269",
-                "file_url": "https://huggingface.co/api/models/amd/Qwen3.6-35B-A3B_gpuep_1.0_gpu_128/tree/061f05d3b6bd2350b274e11c3bc7975251732269",
-                "size": 22090435475,
+                "url": "https://huggingface.co/amd/Qwen3.6-35B-A3B_gpuep_1.0_gpu_128/resolve/8d7dfcab94a3ade07dbf8dd66ae4f4a2a224538f",
+                "file_url": "https://huggingface.co/api/models/amd/Qwen3.6-35B-A3B_gpuep_1.0_gpu_128/tree/8d7dfcab94a3ade07dbf8dd66ae4f4a2a224538f",
+                "size": 22099353556,
                 "default_context_length": 32768,
                 "max_prefill_len": 4096,
                 "details": {
@@ -3120,9 +3120,9 @@
             "27b": {
                 "tools": true,
                 "name": "Qwen3.8-27B_gpuep_1.0_gpu_128",
-                "url": "https://huggingface.co/amd/Qwen3.8-27B_gpuep_1.0_gpu_128/resolve/e133613183b5774ce91108a7954ec5f222388a9a",
-                "file_url": "https://huggingface.co/api/models/amd/Qwen3.8-27B_gpuep_1.0_gpu_128/tree/e133613183b5774ce91108a7954ec5f222388a9a",
-                "size": 16874950402,
+                "url": "https://huggingface.co/amd/Qwen3.8-27B_gpuep_1.0_gpu_128/resolve/fd3ab873c78ee314ccdecbe14b3f260dde18f8f4",
+                "file_url": "https://huggingface.co/api/models/amd/Qwen3.8-27B_gpuep_1.0_gpu_128/tree/fd3ab873c78ee314ccdecbe14b3f260dde18f8f4",
+                "size": 16883868483,
                 "default_context_length": 32768,
                 "max_prefill_len": 4096,
                 "details": {
@@ -3159,9 +3159,9 @@
             "125b-a6b": {
                 "tools": true,
                 "name": "Qwen3.8-Flash-Next_gpuep_1.0_gpu_128",
-                "url": "https://huggingface.co/amd/Qwen3.8-Flash-Next_gpuep_1.0_gpu_128/resolve/52f7f5d1c5184c47146cdb2cc92814c8e46c2ebe",
-                "file_url": "https://huggingface.co/api/models/amd/Qwen3.8-Flash-Next_gpuep_1.0_gpu_128/tree/52f7f5d1c5184c47146cdb2cc92814c8e46c2ebe",
-                "size": 124000514569,
+                "url": "https://huggingface.co/amd/Qwen3.8-Flash-Next_gpuep_1.0_gpu_128/resolve/088d3ba5726768d2d58c75609caa61997a9435e0",
+                "file_url": "https://huggingface.co/api/models/amd/Qwen3.8-Flash-Next_gpuep_1.0_gpu_128/tree/088d3ba5726768d2d58c75609caa61997a9435e0",
+                "size": 124000514570,
                 "default_context_length": 32768,
                 "max_prefill_len": 4096,
                 "details": {
@@ -3207,9 +3207,9 @@
                 "label": ["tool-calling"],
                 "name": "Qwen2.5-14B-Instruct_gpuep_1.0_gpu_128",
                 "positional_tool_results": true,
-                "url": "https://huggingface.co/amd/Qwen2.5-14B-Instruct_gpuep_1.0_gpu_128/resolve/efc1134c0ea60c296e823237b8c43fbdd4ab3c04",
-                "file_url": "https://huggingface.co/api/models/amd/Qwen2.5-14B-Instruct_gpuep_1.0_gpu_128/tree/efc1134c0ea60c296e823237b8c43fbdd4ab3c04",
-                "size": 8849120893,
+                "url": "https://huggingface.co/amd/Qwen2.5-14B-Instruct_gpuep_1.0_gpu_128/resolve/392fea4141201059ff463061fba92d08b2d6fc9e",
+                "file_url": "https://huggingface.co/api/models/amd/Qwen2.5-14B-Instruct_gpuep_1.0_gpu_128/tree/392fea4141201059ff463061fba92d08b2d6fc9e",
+                "size": 8849120894,
                 "default_context_length": 32768,
                 "max_prefill_len": 4096,
                 "details": {
@@ -3236,9 +3236,9 @@
         "qwen2.5-coder-it-oga-hipep": {
             "14b": {
                 "name": "Qwen2.5-Coder-14B-Instruct_gpuep_1.0_gpu_128",
-                "url": "https://huggingface.co/amd/Qwen2.5-Coder-14B-Instruct_gpuep_1.0_gpu_128/resolve/895046fa2d396914012b7e561990510334a252b7",
-                "file_url": "https://huggingface.co/api/models/amd/Qwen2.5-Coder-14B-Instruct_gpuep_1.0_gpu_128/tree/895046fa2d396914012b7e561990510334a252b7",
-                "size": 8849120893,
+                "url": "https://huggingface.co/amd/Qwen2.5-Coder-14B-Instruct_gpuep_1.0_gpu_128/resolve/43c4d5b37868fe24b4c0ed74209bc337ff8295fa",
+                "file_url": "https://huggingface.co/api/models/amd/Qwen2.5-Coder-14B-Instruct_gpuep_1.0_gpu_128/tree/43c4d5b37868fe24b4c0ed74209bc337ff8295fa",
+                "size": 8849120894,
                 "default_context_length": 32768,
                 "max_prefill_len": 4096,
                 "details": {
@@ -3265,9 +3265,9 @@
         "gemma3-oga-hipep": {
             "4b": {
                 "name": "Gemma3-4B-it_gpuep_1.0_gpu_128",
-                "url": "https://huggingface.co/amd/Gemma3-4B-it_gpuep_1.0_gpu_128/resolve/2c900e07cf2b9e2f20dcebfda02202885e26843f",
-                "file_url": "https://huggingface.co/api/models/amd/Gemma3-4B-it_gpuep_1.0_gpu_128/tree/2c900e07cf2b9e2f20dcebfda02202885e26843f",
-                "size": 4354661282,
+                "url": "https://huggingface.co/amd/Gemma3-4B-it_gpuep_1.0_gpu_128/resolve/95ad0ea5250a8b138b49c359207b7236631ac0cd",
+                "file_url": "https://huggingface.co/api/models/amd/Gemma3-4B-it_gpuep_1.0_gpu_128/tree/95ad0ea5250a8b138b49c359207b7236631ac0cd",
+                "size": 4354661283,
                 "default_context_length": 32768,
                 "max_prefill_len": 4096,
                 "details": {
@@ -3308,9 +3308,9 @@
             "12b": {
                 "tools": true,
                 "name": "Gemma-4-12B-it_gpuep_1.0_gpu_128",
-                "url": "https://huggingface.co/amd/Gemma-4-12B-it_gpuep_1.0_gpu_128/resolve/adc217f3ae0f54bd55aa049845f132c6706ba9d9",
-                "file_url": "https://huggingface.co/api/models/amd/Gemma-4-12B-it_gpuep_1.0_gpu_128/tree/adc217f3ae0f54bd55aa049845f132c6706ba9d9",
-                "size": 9446605606,
+                "url": "https://huggingface.co/amd/Gemma-4-12B-it_gpuep_1.0_gpu_128/resolve/ff913511bdc8a69c7da818986f52fda1f5ea366f",
+                "file_url": "https://huggingface.co/api/models/amd/Gemma-4-12B-it_gpuep_1.0_gpu_128/tree/ff913511bdc8a69c7da818986f52fda1f5ea366f",
+                "size": 9446605607,
                 "default_context_length": 32768,
                 "max_prefill_len": 4096,
                 "details": {
@@ -3354,9 +3354,9 @@
             "26b-a4b": {
                 "tools": true,
                 "name": "Gemma-4-26B-A4B-it_gpuep_1.0_gpu_128",
-                "url": "https://huggingface.co/amd/Gemma-4-26B-A4B-it_gpuep_1.0_gpu_128/resolve/66d30d3b4ae7fd9301c7f603356feb855a63f628",
-                "file_url": "https://huggingface.co/api/models/amd/Gemma-4-26B-A4B-it_gpuep_1.0_gpu_128/tree/66d30d3b4ae7fd9301c7f603356feb855a63f628",
-                "size": 16554791874,
+                "url": "https://huggingface.co/amd/Gemma-4-26B-A4B-it_gpuep_1.0_gpu_128/resolve/90175f6a4de4b95274dc1634b8b0b72a625439c1",
+                "file_url": "https://huggingface.co/api/models/amd/Gemma-4-26B-A4B-it_gpuep_1.0_gpu_128/tree/90175f6a4de4b95274dc1634b8b0b72a625439c1",
+                "size": 16554791875,
                 "default_context_length": 32768,
                 "max_prefill_len": 4096,
                 "details": {
@@ -3444,9 +3444,9 @@
         "gpt-oss-oga-hipep": {
             "120b": {
                 "name": "GPT-OSS-120B_gpuep_1.0_gpu_128",
-                "url": "https://huggingface.co/amd/GPT-OSS-120B_gpuep_1.0_gpu_128/resolve/6872e7be72e258754a7ee723dc52d84aec5db960",
-                "file_url": "https://huggingface.co/api/models/amd/GPT-OSS-120B_gpuep_1.0_gpu_128/tree/6872e7be72e258754a7ee723dc52d84aec5db960",
-                "size": 69317428853,
+                "url": "https://huggingface.co/amd/GPT-OSS-120B_gpuep_1.0_gpu_128/resolve/5637ba99d4d5e956162e018b8ff52ed178468ebe",
+                "file_url": "https://huggingface.co/api/models/amd/GPT-OSS-120B_gpuep_1.0_gpu_128/tree/5637ba99d4d5e956162e018b8ff52ed178468ebe",
+                "size": 68487283730,
                 "default_context_length": 32768,
                 "max_prefill_len": 4096,
                 "details": {
@@ -3560,9 +3560,9 @@
             "30b-a3b": {
                 "name": "Nemotron-3.5-Lightning-30B-A3B-BF16_gpuep_1.0_gpu_128",
                 "positional_tool_results": true,
-                "url": "https://huggingface.co/amd/Nemotron-3.5-Lightning-30B-A3B-BF16_gpuep_1.0_gpu_128/resolve/320be095510cfb4ba9b115c834913eac1a8f0630",
-                "file_url": "https://huggingface.co/api/models/amd/Nemotron-3.5-Lightning-30B-A3B-BF16_gpuep_1.0_gpu_128/tree/320be095510cfb4ba9b115c834913eac1a8f0630",
-                "size": 17782500699,
+                "url": "https://huggingface.co/amd/Nemotron-3.5-Lightning-30B-A3B-BF16_gpuep_1.0_gpu_128/resolve/1608e277061db46d0a8ff78ee7ec2bbf7b6027fc",
+                "file_url": "https://huggingface.co/api/models/amd/Nemotron-3.5-Lightning-30B-A3B-BF16_gpuep_1.0_gpu_128/tree/1608e277061db46d0a8ff78ee7ec2bbf7b6027fc",
+                "size": 17782500700,
                 "default_context_length": 32768,
                 "max_prefill_len": 4096,
                 "details": {

@@ -589,6 +589,20 @@ void TestRequestSettingsInModelFieldsFallBackToTheLoadedValues() {
     TEST_REQUIRE(model->image_budget() == loaded_budget);
 }
 
+void TestASeededRequestIsMarkedUntilTheNextRequest() {
+    // #1356: a seeded request makes the DFlash/MTP engines speculate on a fixed schedule. The flag must be set by set_seed()
+    // and cleared by restore_request_settings() (which starts every request), so it never reaches a later unseeded request.
+    TempPackage package;
+    FactoryScope scope;
+    auto model = MakeGemma4eWithStubEngineForTest(package);
+    model->save_request_settings();
+    TEST_REQUIRE(!model->seeded_request());
+    model->set_seed(1234);
+    TEST_REQUIRE(model->seeded_request());
+    model->restore_request_settings();
+    TEST_REQUIRE(!model->seeded_request());
+}
+
 void TestTopKOfZeroOrMinusOneTurnsTopKOff() {
     TempPackage package(PackageOptions{/*bos_token_id=*/std::nullopt, /*eos_token_id=*/std::nullopt, /*vocab_size=*/32});
     FactoryScope scope;
@@ -621,6 +635,7 @@ int main() {
              "TestTextGenerationNeverAsksForEngineConfig");
     RunTest(TestRequestSettingsInModelFieldsFallBackToTheLoadedValues,
              "TestRequestSettingsInModelFieldsFallBackToTheLoadedValues");
+    RunTest(TestASeededRequestIsMarkedUntilTheNextRequest, "TestASeededRequestIsMarkedUntilTheNextRequest");
     RunTest(TestTopKOfZeroOrMinusOneTurnsTopKOff, "TestTopKOfZeroOrMinusOneTurnsTopKOff");
     RunTest(TestATextOnlyEntryRefusesImagesBeforeTheEngine,
              "TestATextOnlyEntryRefusesImagesBeforeTheEngine");
