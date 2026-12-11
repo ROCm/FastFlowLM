@@ -845,7 +845,7 @@ The `-r` option determines the image's height:
 
 - **Type:** Image-Text-to-Text, with speculative decoding
 - **What it is:** the same model as [`qwen4:35b-a3b`](#-model-card-qwen4-35b-a3b), decoded with a DFlash 2 draft. The draft reads features of the main model's layers, writes a block of 7 tokens in one pass and picks one coherent path through its top candidates; the NPU checks all 7 (and the last token) in one 8-row pass
-- **Speed:** 2.1x the decode speed of `qwen4:35b-a3b` on average over five thinking-mode prompts (31.4 against 14.9 tokens per second), from 1.2x to 2.7x per prompt (math and step-by-step answers gain most, open chat least; [benchmarks](https://fastflowlm.com/docs/benchmarks/qwen4_results/))
+- **Speed:** 2.5x the decode speed of `qwen4:35b-a3b` on average over five thinking-mode prompts (36.7 against 14.8 tokens per second), from 1.2x to 3.7x per prompt (math and step-by-step answers gain most, open chat least; [benchmarks](https://fastflowlm.com/docs/benchmarks/qwen4_results/))
 - **Think / Tool Calling / Vision / Prefix cache:** as `qwen4:35b-a3b`
 - **Packages:** two downloads. The main weights are the `qwen4:35b-a3b` package (`Qwen4-35B-A3B-NPU2`); the draft is [`Qwen4-35B-A3B-DFlash2-NPU2`](https://huggingface.co/FastFlowLM/Qwen4-35B-A3B-DFlash2-NPU2) (405 MiB). `flm pull qwen4-dflash2:35b-a3b` downloads whichever is missing
 - **Draft:** about 0.5B parameters, Q4_K, run on the CPU; it adds about 0.5 GB of memory
