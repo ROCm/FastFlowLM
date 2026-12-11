@@ -135,7 +135,7 @@ static int chain_test(const std::string& xclbin, uint32_t L, uint32_t Din, uint3
     size_t unwritten = 0;
     for (size_t i = 0; i < yr.size(); i++) {
         const float y = (float)yb[i];
-        if (y == -777.f) unwritten++;
+        if (y == (float)bf16(-777.f)) unwritten++;
         ey.add(y, yr[i]);
         ee.add(y, ye[i]);
     }
@@ -285,7 +285,7 @@ static int conv_test(const std::string& xclbin, uint32_t L, uint32_t Din, uint32
     for (uint32_t l = 0; l < L; l++)
         for (uint32_t n = 0; n < Dout; n++) {
             const float y = (float)yb[(size_t)l * Dout + n];
-            if (y == -777.f) unwritten++;
+            if (y == (float)bf16(-777.f)) unwritten++;
             e.add(y, ref[(size_t)l * Dout + n]);
         }
     for (uint32_t l = L; l < L + 3; l++)
@@ -435,7 +435,7 @@ int main(int argc, char** argv) {
             max_err = std::max(max_err, std::fabs(y - r)); max_ref = std::max(max_ref, std::fabs(r));
         }
     for (size_t i = 0; i < (size_t)L * Dout && first_bad == SIZE_MAX; i++)
-        if ((float)yb[i] == -777.f) first_bad = i;
+        if ((float)yb[i] == (float)bf16(-777.f)) first_bad = i;
     const double rel = std::sqrt(se / sr), cos = dot / std::sqrt(sr * sy);
     printf("rel_l2 %.5f  cos %.7f  max_err %.4f (max |ref| %.3f)  nonfinite %zu\n", rel, cos, max_err, max_ref, bad);
     if (first_bad != SIZE_MAX) printf("unwritten output at row %zu col %zu\n", first_bad / Dout, first_bad % Dout);
@@ -452,6 +452,10 @@ int main(int argc, char** argv) {
         std::vector<float> R((size_t)L * Dout);
 #pragma omp parallel for
         for (uint32_t l = 0; l < L; l++) for (uint32_t n = 0; n < Dout; n++) R[(size_t)l * Dout + n] = ref(l, n);
+        if (const char* f = getenv("ACC16_REF_DUMP")) {   // float32 reference, L x Dout
+            FILE* fp = fopen(f, "wb");
+            if (fp) { fwrite(R.data(), 4, R.size(), fp); fclose(fp); }
+        }
         auto tile_err = [&](uint32_t g, uint32_t t, uint32_t rg, uint32_t rt) {
             double e = 0, s = 0;
             for (int i = 0; i < 8; i++) for (int j = 0; j < 8; j++) {
@@ -466,7 +470,7 @@ int main(int argc, char** argv) {
         for (uint32_t g = 0; g < G; g++)
             for (uint32_t t = 0; t < T; t++) {
                 char c = 'x';
-                if ((float)yb[(size_t)(8 * g) * Dout + 8 * t] == -777.f) c = 'u';
+                if ((float)yb[(size_t)(8 * g) * Dout + 8 * t] == (float)bf16(-777.f)) c = 'u';
                 else if (tile_err(g, t, g, t) < 0.05) c = '.';
                 else {
                     for (uint32_t rg = 0; rg < G && c == 'x'; rg++)
