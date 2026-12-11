@@ -348,7 +348,7 @@ BENCH_CI = re.compile(
 # they can: cpu-tests.yml builds and runs the src/test and src/tests
 # programs it lists (oga_hipep through oga_hipep_tests.ps1),
 # pr-security-scan.yml reads the scan configs, smolvla-package.yml tests
-# itself, text-only-build.yml builds the text-only presets. The rest run on
+# itself. The rest run on
 # a schedule or dispatch (build-container.yml, which
 # builds the root Dockerfile into the image the Linux builds pull; the weekly
 # scan; auto-label.yml, on new issues and pull requests; release.yml, which
@@ -367,7 +367,7 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
     r"|\.github/(dependabot\.yml|actionlint\.yaml)$"
     r"|\.github/scan_tools_configs/"
     r"|\.github/workflows/(smolvla-package|cpu-tests|pr-security-scan|weekly-security-scan|auto-label"
-    r"|build-container|release|signing-test|text-only-build)\.yml$"
+    r"|build-container|release|signing-test)\.yml$"
     r"|\.github/script/ci/(test_[^/]*\.py|check_internal_refs\.py|merge_reports\.py|oga_hipep_tests\.ps1)$"
     r"|\.github/script/npu_test/tools/(build_asr_eval|make_vision_assets)\.py$"
     r"|\.github/script/npu_test/assets/(test_audio\.mp3|test_image2\.jpg)$"

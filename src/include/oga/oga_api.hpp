@@ -100,7 +100,12 @@ bool AtLeast(FileVersion version, FileVersion minimum);
 inline constexpr const char* kAmdGpuProviderName = "AMDGPUExecutionProvider";
 
 /// \brief the EP library of a hip-ep package, registered under kAmdGpuProviderName
+#ifdef _WIN32
 inline constexpr const char* kAmdGpuProviderLibrary = "hipgpu.dll";
+#else
+// The Linux hip-ep package ships the same EP entry points (CreateEpFactories) as libhipgpu.so.
+inline constexpr const char* kAmdGpuProviderLibrary = "libamdgpu-ep.so";
+#endif
 
 /// \brief one place a hip-ep package may be, in the order they are tried
 struct PackageCandidate {
