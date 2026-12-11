@@ -9,13 +9,15 @@ xclbin whose ops the host switches without a context switch (forked from the Min
                    the xclbin that runs.
     variant dq   : base + dequant_mm_bfp16_rtm2_glu_512x512x512's locks, chains
                    and routes (weights in the decode unit order, see kernel/dq/q4_core.h)
+    variant dqx  : dq with x streamed as bfp16 A tiles (host/xbfp.hpp): 1.78x fewer x bytes, no
+                   conversion in the cores
 
 The op variants are never run. aiecc --aie-generate-txn dumps their load-time
 configuration, tools/extract_txn2.py turns it into host/op_configs.hpp, and the
 host writes one op's configuration into the base xclbin when the op changes
 (stream switches, BDs, lock values, chain starts).
 
-    python3 overlay_aie.py base | dq
+    python3 overlay_aie.py base | dq | dqx
 """
 import sys
 import numpy as np
@@ -81,11 +83,12 @@ def flow_arch(variant):
             if variant == "base":
                 return
 
-            if variant == "dq":
+            if variant in ("dq", "dqx"):
+                xbfp = variant == "dqx"
                 for c in range(COLS):
                     for r in range(0, ROWS, 2):
-                        dq_core_pair(ct_arena[r][c], ct_arena[r + 1][c], CT[r][c].tile, CT[r + 1][c].tile)
-                    dq_memtile(mt_arena[c], MT[c].tile)
+                        dq_core_pair(ct_arena[r][c], ct_arena[r + 1][c], CT[r][c].tile, CT[r + 1][c].tile, xbfp)
+                    dq_memtile(mt_arena[c], MT[c].tile, xbfp)
                 # w: shim -> mem S2MM 5 -> mem MM2S 2 -> the even cores of the column
                 for c in range(COLS):
                     connect_dma(IT[c], MT[c], 1, 5)

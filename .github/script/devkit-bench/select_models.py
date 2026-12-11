@@ -26,7 +26,7 @@ devkit-bench.yml, or a dispatched run's artifacts) and this checkout:
 
 Only models the NPU catalog (src/model_list.json, aie2p, not oga-hipep)
 lists are benched, and not the families flm bench and the chat benches
-cannot measure (NOT_BENCHED: embedding, ASR, the d3 decision models);
+cannot measure (NOT_BENCHED: embedding, ASR, the d3 and d1 decision models);
 SmolVLA is no catalog model. A model is "vlm" (DocVQA too) when
 kernel_assignment.json says so. Models over a cap are reported, not benched.
 

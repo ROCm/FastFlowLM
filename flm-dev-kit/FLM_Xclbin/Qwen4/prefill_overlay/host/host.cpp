@@ -198,6 +198,8 @@ struct dq_case {
     overlay::dq_weights w;
     buffer<u8>* wbo = nullptr;     // weights
     buffer<bf16>* xbo = nullptr;   // x [LMAX..][Din]
+    buffer<u8>* xbb = nullptr;     // dqx: xbo in the xbfp.hpp layout, xb_nb blocks per k tile
+    uint32_t xb_nb = 0;
     // output column n: row a (plain), silu(row a) * row b (GLU) of W (K columns, scaled by ds)
     const qm* m = nullptr;
     const qm* m2 = nullptr;        // GLU up, if not m
@@ -208,6 +210,7 @@ struct dq_case {
     overlay::dq_job job(uint32_t row, uint32_t rows, size_t y_off = 0) const {
         overlay::dq_job j;
         j.row = row; j.rows = rows; j.groups = groups; j.y_off = y_off; j.y_pitch = pitch; j.w = w;
+        j.xb_off = (size_t)(row / 16) * overlay::XB_BLOCK; j.xb_nb = xb_nb;
         return j;
     }
     double truth(const bf16* x, uint32_t n) const {
@@ -260,7 +263,8 @@ int main(int argc, char** argv) {
     desc.add_options()("iters,i", po::value<int>()->default_value(20), "timing iterations")
         ("soak", po::value<int>()->default_value(200), "soak dispatches per case")
         ("experts", po::value<int>()->default_value(NE), "experts in the timed layer (weights of 8 repeated)")
-        ("quick", po::bool_switch()->default_value(false), "checks only: no soak, no timing");
+        ("quick", po::bool_switch()->default_value(false), "checks only: no soak, no timing")
+        ("xbfp", po::bool_switch()->default_value(false), "the dqx op (x as bfp16 A tiles), checked bit for bit against dq first");
     po::variables_map vm;
     po::store(po::parse_command_line(argc, argv, desc), vm);
     po::notify(vm);
@@ -268,6 +272,8 @@ int main(int argc, char** argv) {
     const int SOAK = vm["soak"].as<int>();
     const int NEX = std::max(8, vm["experts"].as<int>());
     const bool QUICK = vm["quick"].as<bool>();
+    const bool XB = vm["xbfp"].as<bool>();
+    const int OPX = XB ? overlay::OP_DQX : overlay::OP_DQ;   // the op the array is left in by the checks' runs
     std::cout << std::fixed;
 
     xrt::device device(0);
@@ -329,6 +335,31 @@ int main(int argc, char** argv) {
     // x per width, rows to LMAX (and the expert batches' rows), N(0, 1); K 256: zero past 256
     const uint32_t XROWS = 3 * LMAX;
     std::vector<std::unique_ptr<buffer<bf16>>> xs;
+    std::vector<std::unique_ptr<buffer<u8>>> xbs;
+    std::map<buffer<bf16>*, buffer<u8>*> xb_of;   // dqx: each x in the xbfp.hpp layout
+    auto pack_x = [&](buffer<bf16>& b, uint32_t rows, uint32_t Din) {
+        xbs.push_back(std::make_unique<buffer<u8>>(first.create_bo_buffer<u8>(overlay::xbfp_bytes(Din, rows / 16))));
+        overlay::xbfp_pack((const uint16_t*)b.data(), rows, Din, Din, rows / 16, xbs.back()->data());
+        xbs.back()->sync_to_device();
+        xb_of[&b] = xbs.back().get();
+        return xbs.back().get();
+    };
+    // dqx with many jobs (the experts): each job's rows packed on their own (NB = its dq_rows / 16), one after another,
+    // so no k-tile stride exceeds the shim's; returns the buffer and sets the jobs' xb_off / xb_nb
+    auto pack_jobs = [&](buffer<bf16>& b, uint32_t Din, std::vector<overlay::dq_job>& jobs) {
+        size_t bytes = 0;
+        for (const auto& j : jobs) bytes += overlay::xbfp_bytes(Din, overlay::dq_rows(j.rows) / 16);
+        xbs.push_back(std::make_unique<buffer<u8>>(first.create_bo_buffer<u8>(bytes)));
+        size_t off = 0;
+        for (auto& j : jobs) {
+            const uint32_t nb = overlay::dq_rows(j.rows) / 16;
+            overlay::xbfp_pack((const uint16_t*)b.data() + (size_t)j.row * Din, j.rows, Din, Din, nb, xbs.back()->data() + off);
+            j.xb_off = off; j.xb_nb = nb;
+            off += overlay::xbfp_bytes(Din, nb);
+        }
+        xbs.back()->sync_to_device();
+        return xbs.back().get();
+    };
     auto x_of = [&](uint32_t Din, uint32_t valid, uint32_t seed) {
         xs.push_back(std::make_unique<buffer<bf16>>(first.create_bo_buffer<bf16>((size_t)XROWS * Din)));
         buffer<bf16>& b = *xs.back();
@@ -336,6 +367,7 @@ int main(int argc, char** argv) {
         std::normal_distribution<float> nd(0.0f, 1.0f);
         for (size_t i = 0; i < b.size(); i++) b[i] = i % Din < valid ? bf16(nd(rng)) : bf16(0.0f);
         b.sync_to_device();
+        pack_x(b, XROWS, Din);
         return &b;
     };
     buffer<bf16>* x2048 = x_of(D, D, 1);
@@ -353,6 +385,7 @@ int main(int argc, char** argv) {
                    buffer<bf16>* xbo, const qm* m, const qm* m2, int off_a, int off_b, float ds) {
         dq_case c;
         c.name = name; c.fmt = fmt; c.act = act; c.Din = Din; c.Dy = Dy; c.groups = groups; c.w = w; c.wbo = wbo; c.xbo = xbo;
+        c.xbb = xb_of.at(xbo); c.xb_nb = XROWS / 16;
         c.m = m; c.m2 = m2; c.off_a = off_a; c.off_b = off_b; c.ds = ds;
         c.pitch = pitch_of(groups, act == overlay::DQ_ACT_GLU);
         cases.push_back(c);
@@ -380,26 +413,56 @@ int main(int argc, char** argv) {
     bool pass = true;
     int cfg = -1;
 
-    auto make = [&](int from, const dq_case& c, std::vector<overlay::dq_job> jobs) {
+    auto make = [&](int from, const dq_case& c, std::vector<overlay::dq_job> jobs, int xb = -1) {
         auto app = std::make_unique<npu_app>(ovl->create_app());
         int f = from;
-        overlay::gen_dq_seq(app->seq(), f, jobs, c.Din, c.fmt, c.act);
+        overlay::gen_dq_seq(app->seq(), f, jobs, c.Din, c.fmt, c.act, xb < 0 ? XB : xb != 0);
         return app;
     };
-    auto run = [&](npu_app& app, const dq_case& c, buffer<bf16>& yb) {
+    auto run = [&](npu_app& app, const dq_case& c, buffer<bf16>& yb, int xb = -1) {
         std::fill(yb.data(), yb.data() + yb.size(), SENTINEL);
         yb.sync_to_device();
         ert_cmd_state st;
-        try { st = app(yb, *c.xbo, *c.wbo); } catch (const std::exception& e) { std::cout << "[run] " << c.name << ": " << e.what() << std::endl; return false; }
+        try { st = (xb < 0 ? XB : xb != 0) ? app(yb, *c.xbb, *c.wbo) : app(yb, *c.xbo, *c.wbo); }
+        catch (const std::exception& e) { std::cout << "[run] " << c.name << ": " << e.what() << std::endl; return false; }
         yb.sync_from_device();
         return st == ERT_CMD_STATE_COMPLETED;
     };
+
+    // ---- 0. dqx: bit for bit the dq op's output (each run from a full switch: dq <-> dqx) ----
+    if (XB) {
+        for (const dq_case& c : cases)
+            for (uint32_t rows : {(uint32_t)LMAX, 200u}) {
+                auto a = make(-1, c, {c.job(0, rows)}, 0), b = make(-1, c, {c.job(0, rows)}, 1);
+                const bool st = run(*a, c, y2, 0) && run(*b, c, y, 1);
+                const size_t bad = st ? rows_differing(y.data(), y2.data(), 0, overlay::dq_rows(rows), c.pitch, c.pitch) : rows;
+                const bool ok = st && bad == 0;
+                std::cout << "[dqx] " << std::left << std::setw(42) << c.name << " rows " << std::setw(5) << rows << " rows != dq " << bad
+                          << (ok ? "  OK" : "  FAIL") << std::endl;
+                pass &= ok;
+            }
+        if (!pass) { std::cout << "[dqx] FAILED" << std::endl; return 1; }
+    }
+    // DQ_SWTIME=1: what a switch costs: a 64-row out run with no switch, from the other op, from an unknown state
+    if (getenv("DQ_SWTIME")) {
+        const dq_case& c = cases[6];
+        for (int xb : {0, 1}) {
+            auto same = make(xb ? overlay::OP_DQX : overlay::OP_DQ, c, {c.job(0, 64)}, xb);
+            auto other = make(xb ? overlay::OP_DQ : overlay::OP_DQX, c, {c.job(0, 64)}, xb);
+            auto full = make(-1, c, {c.job(0, 64)}, xb);
+            auto go1 = [&](npu_app& a) { if (xb) a(y, *c.xbb, *c.wbo); else a(y, *c.xbo, *c.wbo); };
+            go1(*full);   // the array in this op first: `same` does not switch
+            const double t0 = time_us([&] { go1(*same); }, 50), t1 = time_us([&] { go1(*other); }, 50), t2 = time_us([&] { go1(*full); }, 50);
+            std::cout << "[swtime] " << (xb ? "dqx" : "dq ") << " no switch " << t0 << " us, from the other op " << t1 << " us, full " << t2
+                      << " us" << std::endl;
+        }
+    }
 
     // ---- 1. cases x row counts ---------------------------------------------------------
     std::vector<std::vector<std::unique_ptr<npu_app>>> apps(cases.size());
     std::vector<std::vector<bf16>> ref(cases.size());
     for (size_t ci = 0; ci < cases.size(); ci++)
-        for (uint32_t rows : rowsets) apps[ci].push_back(make(overlay::OP_DQ, cases[ci], {cases[ci].job(0, rows)}));
+        for (uint32_t rows : rowsets) apps[ci].push_back(make(OPX, cases[ci], {cases[ci].job(0, rows)}));
     {
         // a full switch (fresh xclbin) first
         auto sw = make(-1, cases[6], {cases[6].job(0, LMAX)});
@@ -451,7 +514,7 @@ int main(int argc, char** argv) {
     for (int k = 0; k < 2; k++) {
         const dq_case& c = cases[k];
         std::vector<uint32_t> at;
-        auto app = make(overlay::OP_DQ, c, batch(c, k == 0, at));
+        auto app = make(OPX, c, batch(c, k == 0, at));
         bool ok = run(*app, c, y);
         size_t bad = 0, gaps = 0;
         double e_max = 0;
@@ -459,7 +522,7 @@ int main(int argc, char** argv) {
         for (int e = 0; e < NB && ok; e++) {
             overlay::dq_job j = c.job(0, LMAX);
             j.w.base = e * (k == 0 ? GU_E : DN_E);
-            auto single = make(overlay::OP_DQ, c, {j});
+            auto single = make(OPX, c, {j});
             ok &= run(*single, c, y2);
             bad += rows_differing(y.data(), y2.data(), at[e], ex_rows[e], c.pitch, c.Dy);
             const uint32_t end = at[e] + ex_rows[e], next = e + 1 < NB ? at[e + 1] : XROWS;
@@ -508,7 +571,7 @@ int main(int argc, char** argv) {
     for (size_t ci = 0; ci < cases.size(); ci++) {
         const dq_case& c = cases[ci];
         npu_app& a = *apps[ci].back();
-        t2k[ci] = time_us([&] { a(y, *c.xbo, *c.wbo); }, ITERS);
+        t2k[ci] = XB ? time_us([&] { a(y, *c.xbb, *c.wbo); }, ITERS) : time_us([&] { a(y, *c.xbo, *c.wbo); }, ITERS);
         const double macs = 2.0 * LMAX * c.Din * (c.glu() ? 2 * c.Dy : c.Dy);
         std::cout << "[speed] " << std::left << std::setw(42) << c.name << " 2048 rows " << std::setw(6) << t2k[ci] << " us  "
                   << std::setprecision(2) << macs / t2k[ci] / 1e6 << " TOPS" << std::setprecision(0) << std::endl;
@@ -539,11 +602,40 @@ int main(int argc, char** argv) {
         buffer<bf16> ey = first.create_bo_buffer<bf16>((size_t)row * D);
         for (size_t i = 0; i < ex.size(); i++) ex[i] = (*x2048)[i % x2048->size()];
         ex.sync_to_device();
-        auto ga = make(overlay::OP_DQ, cases[0], gj), da = make(overlay::OP_DQ, cases[1], dj);
-        const double tg = time_us([&] { (*ga)(eh, ex, gub); }, ITERS);
-        const double td = time_us([&] { (*da)(ey, eh, dnb); }, ITERS);
+        for (size_t i = 0; i < eh.size(); i++) eh[i] = (*x512)[i % x512->size()];
+        eh.sync_to_device();
+        // dqx: the experts' x of the timed runs packed (the timing reads them only)
+        buffer<u8>* exb = pack_jobs(ex, D, gj);
+        buffer<u8>* ehb = pack_jobs(eh, FF, dj);
+        auto ga = make(OPX, cases[0], gj), da = make(OPX, cases[1], dj);
+        auto go = [&](npu_app& a, buffer<bf16>& y_, buffer<bf16>& x_, buffer<u8>* xb_, buffer<u8>& w_) {
+            if (XB) a(y_, *xb_, w_); else a(y_, x_, w_);
+        };
+        const double tg = time_us([&] { go(*ga, eh, ex, exb, gub); }, ITERS);
+        const double td = time_us([&] { go(*da, ey, eh, ehb, dnb); }, ITERS);
         std::cout << "[speed] experts, 2048 tokens x top " << TOPK << " over " << used << " experts (" << row << " computed rows): gate|up "
                   << tg << " us, down " << td << " us" << std::endl;
+        // per expert time against its row count (64 experts of r rows each in one run)
+        for (int r : {16, 32, 64, 96, 128, 192, 256}) {
+            if (!getenv("DQ_SWEEP")) break;
+            std::vector<overlay::dq_job> sg, sd;
+            uint32_t rr = 0;
+            for (int e = 0; e < 64; e++) {
+                overlay::dq_job g = cases[0].job(rr, r), d = cases[1].job(rr, r);
+                g.w.base = e * GU_E;
+                d.w.base = e * DN_E;
+                sg.push_back(g);
+                sd.push_back(d);
+                rr += overlay::dq_rows(r);
+            }
+            if (rr > row) break;
+            buffer<u8>* sxb = pack_jobs(ex, D, sg);
+            buffer<u8>* shb = pack_jobs(eh, FF, sd);
+            auto sga = make(OPX, cases[0], sg), sda = make(OPX, cases[1], sd);
+            const double a1 = time_us([&] { go(*sga, eh, ex, sxb, gub); }, ITERS), a2 = time_us([&] { go(*sda, ey, eh, shb, dnb); }, ITERS);
+            std::cout << "[sweep] rows " << r << " (" << overlay::dq_rows(r) << "): gate|up " << std::setprecision(1) << a1 / 64
+                      << " us/expert, down " << a2 / 64 << std::setprecision(0) << std::endl;
+        }
         // a layer: 2 mHC mixers, in_proj, out, shared expert, experts
         const double hc = 2 * (t2k[2] + t2k[3]);
         const double dense_g = hc + t2k[7] + t2k[6] + t2k[4] + t2k[5], dense_a = hc + t2k[8] + t2k[6] + t2k[4] + t2k[5];
