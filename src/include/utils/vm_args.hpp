@@ -7,10 +7,12 @@
 #pragma once
 
 #include <boost/program_options.hpp>
+#include <filesystem>
 #include <iostream>
 #include <string>
 #include <algorithm>
 #include <vector>
+#include "lora/resident_config.hpp"
 #include "program_args.hpp"
 #include "route/auto_route.hpp"
 
@@ -41,6 +43,7 @@ inline void print_help(po::options_description& general) {
     std::cout << "\tflm run llama3.2:1b" << std::endl;
     std::cout << "\tflm run llama3.2:1b --asr whisper-v3:turbo" << std::endl;
     std::cout << "\tflm run llama3.2:1b --modelscope 1" << std::endl;
+    std::cout << "\tflm run gemma4e-flash:e4b --lora-adapter /path/to/converted-adapter" << std::endl;
     std::cout << "\tflm serve llama3.2:1b --pmode balanced" << std::endl;
     std::cout << "\tflm pull llama3.2:1b --force" << std::endl;
     std::cout << "\tflm pull llama3.2:1b --modelscope 1" << std::endl;
@@ -182,6 +185,10 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
              "Host on a loopback bind (reverse proxies); \"*\" turns that check off too")
             ("preemption", po::value<bool>(&parsed_args.preemption)->default_value(false),
              "Enable preemption")
+            ("lora-adapter", po::value<std::string>(&parsed_args.lora_adapter_path)->default_value(""),
+             "Load a converted LoRA adapter directory (for run/serve commands)")
+            ("lora-adapters", po::value<std::string>(&parsed_args.lora_adapters_config)->default_value(""),
+             "Load a JSON configuration of resident LoRA adapters for per-request selection (serve only)")
             ("prompt,i", po::value<std::string>(&parsed_args.input_file_name)->default_value(""),
              "Direct file input")
             ("bench-iterations", po::value<int>(&parsed_args.iterations)->default_value(2),
@@ -271,6 +278,31 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
         if (parsed_args.dry_run && (parsed_args.command != "pull" || vm.count("version"))) {
             std::cerr << "Error: --dry-run is only supported with pull" << std::endl;
             return false;
+        }
+
+        if (!parsed_args.lora_adapter_path.empty() && !parsed_args.lora_adapters_config.empty()) {
+            std::cerr << "Error: --lora-adapter and --lora-adapters are mutually exclusive" << std::endl;
+            return false;
+        }
+        if (!parsed_args.lora_adapters_config.empty()) {
+            if (parsed_args.command != "serve" || vm.count("version")) {
+                std::cerr << "Error: --lora-adapters is only supported with serve" << std::endl;
+                return false;
+            }
+            read_resident_lora_config(parsed_args.lora_adapters_config);
+        }
+        if (!parsed_args.lora_adapter_path.empty()) {
+            if ((parsed_args.command != "run" && parsed_args.command != "serve") || vm.count("version")) {
+                std::cerr << "Error: --lora-adapter is only supported with the run and serve commands" << std::endl;
+                return false;
+            }
+            const std::filesystem::path adapter_path(parsed_args.lora_adapter_path);
+            std::error_code path_error;
+            if (!std::filesystem::is_directory(adapter_path, path_error) || path_error) {
+                std::cerr << "Error: LoRA adapter path must be an existing directory: "
+                          << parsed_args.lora_adapter_path << std::endl;
+                return false;
+            }
         }
 
         for (const auto& [name, unit] : std::initializer_list<std::pair<const char*, const char*>>{

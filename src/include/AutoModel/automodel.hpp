@@ -25,6 +25,7 @@
 #include "utils/log_privacy.hpp"
 #include "image/raw_rgb8.hpp"
 #include "causal_lm.hpp"
+#include "lora/lora_types.hpp"
 #include "prefix_slot_cache.hpp"
 #include "prompt_reuse.hpp"
 #include "lm_config.hpp"
@@ -693,6 +694,42 @@ public:
 	///       must start from the sample insert() made rather than feed a preamble.
 	virtual bool supports_continue_final_message() const {
 		return false;
+	}
+
+	/// \brief Whether this model supports loading a single LoRA adapter
+	virtual bool supports_lora() const {
+		return false;
+	}
+
+	/// \brief Whether this model supports resident multi-LoRA adapters with per-request selection
+	virtual bool supports_resident_lora() const {
+		return false;
+	}
+
+	/// \brief Load a single converted LoRA adapter directory
+	virtual void load_lora_adapter(const std::string& /*path*/) {
+		throw std::invalid_argument("This model does not support LoRA adapters");
+	}
+
+	/// \brief Register a resident converted LoRA adapter under a request-facing alias
+	virtual void register_lora_adapter(const std::string& /*id*/, const std::string& /*path*/) {
+		throw std::invalid_argument("This model does not support resident LoRA adapters");
+	}
+
+	/// \brief Select a resident LoRA adapter by ID; empty ID selects Base.
+	/// \return true when the active selection changed (callers must clear cached prompt state)
+	virtual bool select_lora_adapter(const std::string& /*id*/) {
+		throw std::invalid_argument("This model does not support per-request LoRA selection");
+	}
+
+	/// \brief Active resident LoRA ID, or empty when Base is active
+	virtual std::string active_lora_adapter() const {
+		return {};
+	}
+
+	/// \brief Registered resident LoRA adapters and their device footprints
+	virtual std::vector<resident_lora_info> resident_lora_adapters() const {
+		return {};
 	}
 
 	/// \brief Prepare the benchmark

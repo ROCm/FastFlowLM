@@ -86,9 +86,10 @@ private:
 
     bool enable_think = false;
     bool enable_tool = false;
-    // the catalog entry's "vlm" and "asr": a text-only entry's engine has no vision or audio tower
+    // the catalog entry's "vlm", "asr", and "lora" flags
     bool accepts_images = false;
     bool accepts_audio = false;
+    bool accepts_lora = false;
     void setup_tokenizer(std::string model_path);
     
     // Image processing functionality
@@ -168,6 +169,9 @@ protected:
 
     /// \brief the saved-state table of the engine behind this wrapper (nullptr: the context cache stays off)
     virtual const flm_state_api* engine_state_api() const;
+
+    /// \brief Clear wrapper-owned conversation and prefix-cache state after a LoRA weight change.
+    virtual void _reset_lora_context();
 
     /// \brief the DFlash speculative decode loop (sample-and-compare, D11), shared by Gemma4e_DFlash and Gemma4e_DFlash_Flash.
     /// \tparam Engine gemma4e_dflash or gemma4e_dflash_flash (same speculation API, unrelated types)
@@ -282,6 +286,14 @@ public:
 
 		return false;
 	}
+
+    bool supports_lora() const override;
+    bool supports_resident_lora() const override;
+    void load_lora_adapter(const std::string& path) override;
+    void register_lora_adapter(const std::string& id, const std::string& path) override;
+    bool select_lora_adapter(const std::string& id) override;
+    std::string active_lora_adapter() const override;
+    std::vector<resident_lora_info> resident_lora_adapters() const override;
 };
 
 
@@ -320,6 +332,7 @@ private:
 
 protected:
     gemma4e_engine_config_t engine_config() const override;
+    void _reset_lora_context() override;
 
 public:
     Gemma4e_Flash(flm_rt::device* npu_device_inst) : Gemma4e(npu_device_inst) {

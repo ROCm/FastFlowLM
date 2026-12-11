@@ -33,16 +33,17 @@ from gate_layer_embedding import gate_layer_embedding
 from per_layer_input_merge import proj_layer_merge, proj_layer_up
 from RoPE import RoPE, SWA_RoPE
 from attn import attn_column
+from lora_a_tile import lora_a_combo
 # from Gemma4.decoding.iron.bf16_proj_engine import AB_tile
 from utils import dma_port, connect_port
 
-def flow_arch(model_type: str = "QWEN3_5_4B"):
+def flow_arch(model_type: str = "QWEN3_5_4B", enable_lora: bool = False):
     dev = aie.AIEDevice.npu2
     total_cols = 8
     total_rows = 4
 
     model_config = get_model_config(model_type)
-    print(f"// model_config: {model_config}")
+    print(f"// model_config: {model_config}, enable_lora: {enable_lora}")
     with mlir_mod_ctx() as mctx:
         @aie.device(dev)
         def device_body():
@@ -61,6 +62,7 @@ def flow_arch(model_type: str = "QWEN3_5_4B"):
             proj_layer_merge_core = proj_layer_merge(CT[1][5], ctx, model_config, stack_size = 1024 * 4)
             proj_layer_up_core = proj_layer_up(CT[0][5], ctx, model_config, stack_size = 1024 * 4)
             glu = glu_tile(CT[1][3], ctx, model_config, stack_size = 4 * 1024, link_with = model_config.glu_link_with)
+            lora_a_core = lora_a_combo(CT[2][4], CT[3][4], ctx, model_config, stack_size = 4 * 1024) if enable_lora else None
 
             # aux_mt = aux_memtile(MT[3], ctx, model_config)
 
@@ -113,10 +115,19 @@ def flow_arch(model_type: str = "QWEN3_5_4B"):
             connect_port(IT[3].MM2S[1], rms_core.W_in, pkt_id = it1_pkt_id.to_rms, keep_pkt_header = False)
             connect_port(IT[3].MM2S[0], rope_core.ROPE_in, pkt_id = it1_pkt_id.to_rope, keep_pkt_header = False)
             connect_port(IT[3].MM2S[1], swa_rope_core.ROPE_in, pkt_id = it1_pkt_id.to_rope, keep_pkt_header = False)
+            if lora_a_core is not None:
+                connect_port(IT[3].MM2S[0], lora_a_core.a_in_lo, pkt_id = it1_pkt_id.to_lora_a, keep_pkt_header = False)
+                connect_port(IT[3].MM2S[1], lora_a_core.a_in_hi, pkt_id = it1_pkt_id.to_lora_a, keep_pkt_header = False)
 
             connect_port(rms_core.Y_out, proj_engine.X_in, pkt_id = rms_pkt_id.to_proj, keep_pkt_header = False)
 
-            proj_engine.route()
+            proj_engine.route(connect_x_broadcast = (lora_a_core is None))
+            if lora_a_core is not None:
+                connect_port(proj_engine.main_mt.x_out, lora_a_core.x_in_lo)
+                connect_port(proj_engine.main_mt.x_out, lora_a_core.x_in_hi)
+                for col_cts in proj_engine.CTs:
+                    for ct in col_cts:
+                        connect_port(lora_a_core.x_out, ct.S2MM[0])
 
             connect_port(proj_engine.Y_out, glu.Up_Gate_in, pkt_id = proj_pkt_id.to_glu, keep_pkt_header = False)
             connect_port(proj_engine.Y_out, rms_core.X_in, pkt_id = proj_pkt_id.to_rms, keep_pkt_header = False)
@@ -171,9 +182,11 @@ def flow_arch(model_type: str = "QWEN3_5_4B"):
 
 if __name__ == "__main__":
     model_type = "LLAMA_3_2_1B"
-    if len(sys.argv) != 2:
-        print("Usage: python flowArch_aie.py <model_type>, Options: LLAMA_3_2_1B, LLAMA_3_2_3B, LLAMA_3_1_8B")
+    enable_lora = False
+    if len(sys.argv) < 2:
+        print("Usage: python layer_aie.py <model_type> [lora]")
         print("Use default model type: LLAMA_3_2_1B")
     else:
         model_type = sys.argv[1]
-    flow_arch(model_type)
+        enable_lora = len(sys.argv) >= 3 and sys.argv[2] == "lora"
+    flow_arch(model_type, enable_lora=enable_lora)

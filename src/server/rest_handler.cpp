@@ -590,7 +590,16 @@ RestHandler::RestHandler(model_list& models, ModelDownloader& downloader, progra
                          flm_rt::device* npu_device)
     : npu_device_inst(npu_device), power_mode(args.power_mode), supported_models(models),
       downloader(downloader), default_model_tag(args.model_tag), modelscope(args.modelscope),
-      asr(args.asr), img_pre_resize(args.img_pre_resize), preemption(args.preemption), backend(args.backend) {
+      asr(args.asr), img_pre_resize(args.img_pre_resize), preemption(args.preemption),
+      backend(args.backend), lora_adapter_path(args.lora_adapter_path),
+      lora_adapters_config(args.lora_adapters_config) {
+
+    if (!lora_adapters_config.empty()) {
+        resident_lora_cfg = read_resident_lora_config(lora_adapters_config);
+        default_lora_id = resident_lora_cfg->default_id;
+    } else if (!lora_adapter_path.empty()) {
+        default_lora_id = "default";
+    }
 
     if (args.ctx_length != -1) {
         this->ctx_length = args.ctx_length >= 512 ? args.ctx_length : 512;
@@ -619,6 +628,9 @@ RestHandler::RestHandler(model_list& models, ModelDownloader& downloader, progra
     this->raw_rgb8_limits.max_bytes = (size_t)std::max(args.max_raw_mb, 1) * 1024 * 1024;
 
     default_model_tag = supported_models.rectify_model_tag(default_model_tag);
+    if (default_model_tag == "model-faker" && (!lora_adapter_path.empty() || resident_lora_cfg)) {
+        throw std::invalid_argument("LoRA startup flags require an explicit startup model tag");
+    }
     const bool embedding_only = supported_models.is_model_supported(default_model_tag) &&
         is_embedding_model(supported_models.get_model_info(default_model_tag).second);
     embeddings_enabled = args.embed || embedding_only;
@@ -654,6 +666,9 @@ RestHandler::RestHandler(model_list& models, ModelDownloader& downloader, progra
         }
         if (!ensure_model_loaded(default_model_tag)) {
             header_print("Error", "Failed to load default model: " + default_model_tag);
+            if (!lora_adapter_path.empty() || !lora_adapters_config.empty()) {
+                throw std::runtime_error("Failed to initialize model with LoRA: " + default_model_tag);
+            }
         }
     }
 }
@@ -695,6 +710,20 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
     const auto& requested_backend = request_backend.empty() ? backend : request_backend;
     try {
         auto plan = resolve_model_load(supported_models.rectify_model_tag(model_tag), supported_models, requested_backend);
+        if (resident_lora_cfg && !supported_models.supports_resident_lora(plan.tag)) {
+            if (refusal) {
+                *refusal = "Model '" + plan.tag + "' does not support resident LoRA adapters configured on this server";
+            }
+            if (refusal_status) *refusal_status = 400;
+            return nullptr;
+        }
+        if (!lora_adapter_path.empty() && !supported_models.supports_lora(plan.tag)) {
+            if (refusal) {
+                *refusal = "Model '" + plan.tag + "' does not support the LoRA adapter configured on this server";
+            }
+            if (refusal_status) *refusal_status = 400;
+            return nullptr;
+        }
         auto slot = [&] { return flm::residency::slot_for(max_loaded_models, flm::backend::device_for_backend(plan.selection.backend)); };
         auto hit = [&]() -> ChatModel* {
             auto index = slot();
@@ -802,6 +831,25 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
             engine->set_prefix_limits(prefix_cache_mb, prefix_slots, prefix_min_gain);
             const auto start = std::chrono::steady_clock::now();
             engine->load_model(path, plan.info, ctx_length, preemption, plan.selection.backend);
+            if (!lora_adapter_path.empty()) {
+                engine->load_lora_adapter(lora_adapter_path);
+            } else if (resident_lora_cfg) {
+                for (const auto& [adapter_id, adapter_dir] : resident_lora_cfg->adapters) {
+                    engine->register_lora_adapter(adapter_id, adapter_dir);
+                }
+                const std::size_t budget_bytes = resident_lora_cfg->max_resident_mb * 1024ULL * 1024ULL;
+                std::size_t total_bytes = 0;
+                for (const auto& entry : engine->resident_lora_adapters()) {
+                    total_bytes += entry.device_bytes;
+                }
+                if (total_bytes > budget_bytes) {
+                    const double actual_mb = static_cast<double>(total_bytes) / (1024.0 * 1024.0);
+                    throw std::runtime_error(
+                        "Resident LoRA adapters require " + std::to_string(static_cast<std::size_t>(actual_mb + 0.5)) +
+                        " MiB, exceeding max_resident_mb (" + std::to_string(resident_lora_cfg->max_resident_mb) + " MiB)");
+                }
+                engine->select_lora_adapter(default_lora_id);
+            }
             report_load_time(start);
             return engine;
         };
@@ -810,6 +858,10 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
             evict_chat(peer);
         });
         record->engine->save_request_settings();
+        if (record->engine->supports_resident_lora()) {
+            record->active_lora = record->engine->active_lora_adapter();
+            record->resident_lora = record->engine->resident_lora_adapters();
+        }
         const auto id = record->engine->backend_id();
         record->calibrated = peak && id == plan.selection.backend;
         record->positional_tool_results = record->positional_tool_results && id == flm::backend::kOgaHipepBackendId;
@@ -1196,6 +1248,39 @@ void RestHandler::handle_show(const json& request,
     }
 }
 
+std::optional<std::string> RestHandler::select_request_lora(ChatModel& chat, const json& request) {
+    const bool explicit_field = request.contains("lora_adapter");
+    if (!resident_lora_cfg && lora_adapter_path.empty() && !explicit_field) {
+        return std::nullopt;
+    }
+    std::string id = default_lora_id;
+    if (explicit_field) {
+        const auto& value = request.at("lora_adapter");
+        if (value.is_null()) {
+            id.clear();
+        } else if (value.is_string() && !value.get<std::string>().empty()) {
+            id = value.get<std::string>();
+        } else {
+            return "lora_adapter must be a nonempty ID string or null for Base";
+        }
+    }
+    try {
+        if (chat.engine->select_lora_adapter(id)) {
+            {
+                std::lock_guard lock(model_info_mutex);
+                chat.active_lora = id;
+            }
+            chat.prompt_cache.reset();
+            generate_context_id = 0;
+            chat_context_id = 0;
+            last_question.clear();
+        }
+    } catch (const std::invalid_argument& e) {
+        return std::string(e.what());
+    }
+    return std::nullopt;
+}
+
 ///@brief Handle the generate request
 ///@param request the request
 ///@param send_response the send response
@@ -1230,6 +1315,10 @@ void RestHandler::handle_generate(const json& request,
         }
         auto& auto_chat_engine = chat->engine;
         auto load_end_time = time_utils::now();
+        if (auto lora_err = select_request_lora(*chat, request)) {
+            send_response(OllamaErrorResponse(flm::error_model::make_error(400, *lora_err, "lora_adapter")));
+            return;
+        }
         // It takes no settings, but must not run with what an earlier chat request set
         auto_chat_engine->restore_request_settings();
       
@@ -1369,6 +1458,10 @@ void RestHandler::handle_chat(const json& request,
         }
         auto& auto_chat_engine = chat->engine;
         auto load_end_time = time_utils::now();
+        if (auto lora_err = select_request_lora(*chat, request)) {
+            send_response(OllamaErrorResponse(flm::error_model::make_error(400, *lora_err, "lora_adapter")));
+            return;
+        }
        
         configure_chat_engine_parameters(*auto_chat_engine, request, /*signed_penalties=*/false);
 
@@ -1677,6 +1770,32 @@ json RestHandler::model_inventory(std::string_view target) {
             // A partial, malformed, or vanished package is not usable. Keep the other entries visible.
         }
         row["installed"] = installed;
+        if (supported_models.supports_lora(tag)) {
+            json lora_meta = {
+                {"supported", true},
+                {"resident_supported", supported_models.supports_resident_lora(tag)},
+            };
+            std::lock_guard lock(model_info_mutex);
+            for (const auto& slot : chat_models) {
+                if (!slot || slot->tag != tag || !slot->engine || !slot->engine->supports_resident_lora()) continue;
+                lora_meta["active_adapter"] = slot->active_lora.empty() ? json(nullptr) : json(slot->active_lora);
+                lora_meta["default_adapter"] = default_lora_id.empty() ? json(nullptr) : json(default_lora_id);
+                json resident = json::array();
+                for (const auto& item : slot->resident_lora) {
+                    resident.push_back({
+                        {"id", item.id},
+                        {"rank", item.adapter.rank},
+                        {"alpha", item.adapter.alpha},
+                        {"use_rslora", item.adapter.use_rslora},
+                        {"components", item.adapter.components},
+                        {"device_mb", static_cast<double>(item.device_bytes) / (1024.0 * 1024.0)},
+                    });
+                }
+                lora_meta["resident_adapters"] = std::move(resident);
+                break;
+            }
+            row["flm_lora"] = std::move(lora_meta);
+        }
         if (!id.empty()) return row;
     }
     if (!raw_id.empty()) return UnknownModelResponse(raw_id);
@@ -2827,6 +2946,8 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
         if (!chat) {
             if (refusal_status == 404) {
                 sink.on_error({404, "invalid_request_error", refusal, "model", std::nullopt});
+            } else if (refusal_status == 400) {
+                sink.on_error({400, "invalid_request_error", refusal, "model", std::nullopt});
             } else {
                 sink.on_error(model_load_failed_error(model, refusal));
             }
@@ -2836,6 +2957,10 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
         auto load_end_time = time_utils::now();
         if (logprobs_top_n >= 0 && !auto_chat_engine->supports_logprobs()) {
             bad_request("logprobs is not supported by " + model);
+            return;
+        }
+        if (auto lora_err = select_request_lora(*chat, request)) {
+            bad_request(*lora_err, "lora_adapter");
             return;
         }
         if (continue_final && (auto_chat_engine->single_turn || !auto_chat_engine->supports_continue_final_message())) {
@@ -3911,6 +4036,10 @@ void RestHandler::handle_openai_completion(const json& request,
             return;
         }
         auto& auto_chat_engine = chat->engine;
+        if (auto lora_err = select_request_lora(*chat, request)) {
+            send_response(flm::error_model::make_error(400, *lora_err, "lora_adapter"));
+            return;
+        }
         // This shares the engine with /v1/chat/completions and replaces the
         // conversation in it, so the chat cache no longer describes it.
         chat->prompt_cache.reset();

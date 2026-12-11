@@ -810,6 +810,36 @@ static int run_flm(int argc, char* argv[]) {
         parsed_args.model_tag = "model-faker"; // Use default tag
     }
 
+    if ((parsed_args.command == "run" || parsed_args.command == "serve") &&
+        (!parsed_args.lora_adapter_path.empty() || !parsed_args.lora_adapters_config.empty())) {
+        const auto supported = availble_models.lora_supported_models(!parsed_args.lora_adapters_config.empty());
+        std::string supported_list;
+        for (size_t i = 0; i < supported.size(); ++i) {
+            if (i > 0) supported_list += ", ";
+            supported_list += supported[i];
+        }
+        const std::string supported_hint = supported_list.empty()
+            ? "No models in the active catalog enable LoRA support."
+            : "Models with LoRA support on this build: " + supported_list;
+
+        if (parsed_args.model_tag == "model-faker") {
+            header_print("ERROR", "LoRA startup flags require an explicit startup model tag on `flm serve <model_tag>`. " << supported_hint);
+            return 1;
+        }
+        if (!parsed_args.lora_adapters_config.empty() &&
+            !availble_models.supports_resident_lora(parsed_args.model_tag)) {
+            header_print("ERROR", "Model '" << parsed_args.model_tag
+                                  << "' does not support resident LoRA adapters (--lora-adapters). " << supported_hint);
+            return 1;
+        }
+        if (!parsed_args.lora_adapter_path.empty() &&
+            !availble_models.supports_lora(parsed_args.model_tag)) {
+            header_print("ERROR", "Model '" << parsed_args.model_tag
+                                  << "' does not support LoRA adapters. " << supported_hint);
+            return 1;
+        }
+    }
+
 #ifndef _WIN32
     // Raise memlock limit to accommodate the model being loaded
     if ((parsed_args.command == "run" || parsed_args.command == "serve" || parsed_args.command == "bench")) {

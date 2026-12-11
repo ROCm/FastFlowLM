@@ -256,7 +256,7 @@ Rejected with HTTP 400 (`invalid_request_error`), for streaming requests too:
 | `stop`, `logit_bias`, `user` | Ignored, as above. `stop` sequences are not applied. |
 | An `options` object (Ollama style) on a `/v1` endpoint | Ignored. Put sampling fields at the top level of the request. |
 | A sampling field outside its range or of the wrong JSON type, such as `"temperature": "0.7"` | HTTP 400 naming the field in `error.param`. On Chat Completions, `top_logprobs` must be an integer from 0 through 20 and requires `logprobs: true`. |
-| A malformed `messages`, `reasoning_effort`, `tool_choice`, `parallel_tool_calls`, `response_format`, `logprobs`, `top_logprobs`, `seed`, `repeat_last_n` or `continue_final_message` | Rejected with HTTP 400 and `"type": "invalid_request_error"` before anything is generated, for streaming requests too. |
+| A malformed `messages`, `reasoning_effort`, `tool_choice`, `parallel_tool_calls`, `response_format`, `logprobs`, `top_logprobs`, `seed`, `repeat_last_n`, `continue_final_message` or `lora_adapter` | Rejected with HTTP 400 and `"type": "invalid_request_error"` before anything is generated, for streaming requests too. |
 
 FLM's own extensions to the OpenAI request, all top-level fields (`extra_body` in the OpenAI SDK):
 
@@ -266,6 +266,7 @@ FLM's own extensions to the OpenAI request, all top-level fields (`extra_body` i
 | `top_k`, `repetition_penalty` | [Sampling Fields](#️-sampling-fields) |
 | `repeat_last_n` | [The Penalty Window](#-the-penalty-window) |
 | `backend` | [Choose an Execution Backend](https://fastflowlm.com/docs/instructions/cli/#-choose-an-execution-backend) |
+| `lora_adapter` | [Multi-LoRA Per-Request Adapter Selection](https://fastflowlm.com/docs/instructions/server/openapi/#-example-multi-lora-per-request-adapter-selection) |
 | `continue_final_message` (vLLM's name) | [Continuing an Assistant Message](#-continuing-an-assistant-message-continue_final_message) |
 
 ---

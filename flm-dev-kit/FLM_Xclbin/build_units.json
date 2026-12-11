@@ -230,11 +230,13 @@
     "Gemma4/decoding": {
       "model_types": [
         "GEMMA4_E2B",
-        "GEMMA4_E4B"
+        "GEMMA4_E4B",
+        "GEMMA4_E4B_LORA"
       ],
       "artifacts": [
         "xclbins-Gemma4_decoding_GEMMA4_E2B",
-        "xclbins-Gemma4_decoding_GEMMA4_E4B"
+        "xclbins-Gemma4_decoding_GEMMA4_E4B",
+        "xclbins-Gemma4_decoding_GEMMA4_E4B_LORA"
       ]
     },
     "Gemma4/fused_prefill": {

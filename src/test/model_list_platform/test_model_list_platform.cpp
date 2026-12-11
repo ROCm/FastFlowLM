@@ -1272,6 +1272,27 @@ void test_shipped_catalog_is_well_formed() {
     TEST_REQUIRE(catalog.at("models").contains("phi4-mini-it-core"));
 }
 
+void test_lora_catalog_capabilities() {
+    auto aie2p = open_stock();
+    TEST_REQUIRE(aie2p.supports_lora("gemma4-it:e4b"));
+    TEST_REQUIRE(aie2p.supports_resident_lora("gemma4-it:e4b"));
+    TEST_REQUIRE(aie2p.supports_lora("gemma4e-flash:e4b"));
+    TEST_REQUIRE(aie2p.supports_resident_lora("gemma4e-flash:e4b"));
+    TEST_REQUIRE(!aie2p.supports_lora("gemma4-it:e2b"));
+    TEST_REQUIRE(!aie2p.supports_lora("gemma4e-flash:e2b"));
+    TEST_REQUIRE(!aie2p.supports_lora("nemotron3.5-bolt:e4b"));
+    TEST_REQUIRE(!aie2p.supports_lora("llama3.2:1b"));
+    TEST_REQUIRE(!aie2p.supports_resident_lora("llama3.2:1b"));
+    const std::vector<std::string> expected{"gemma4-it:e4b", "gemma4e-flash:e4b"};
+    TEST_REQUIRE(aie2p.lora_supported_models() == expected);
+    TEST_REQUIRE(aie2p.lora_supported_models(/*resident_only=*/true) == expected);
+
+    auto dev04 = open_catalog("dev04", {"flm", "core"});
+    TEST_REQUIRE(!dev04.supports_lora("gemma4-it:e4b"));
+    TEST_REQUIRE(!dev04.supports_lora("gemma4e-flash:e4b"));
+    TEST_REQUIRE(dev04.lora_supported_models().empty());
+}
+
 }  // namespace
 
 int main() {
@@ -1320,6 +1341,8 @@ int main() {
             "the OpenAI listing describes the source in use");
     RunTest(test_the_openai_listing_reports_capabilities,
             "the OpenAI listing reports capabilities");
+    RunTest(test_lora_catalog_capabilities,
+            "LoRA catalog capability gating");
     std::cout << "All model_list platform tests passed\n";
     return 0;
 }

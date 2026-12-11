@@ -7,6 +7,7 @@
  *  \version 0.9.24
  */
 #pragma once
+#include "lora/resident_config.hpp"
 #include <array>
 #include <atomic>
 #include <optional>
@@ -194,6 +195,8 @@ private:
         bool positional_tool_results = false;
         bool active_tool_reasoning = false;
         bool calibrated = false;
+        std::string active_lora;
+        std::vector<resident_lora_info> resident_lora;
         PromptCache prompt_cache;
         /// \brief this slot's prompt renderer and tokenizer for /tokenize, /detokenize and /apply-template; null when unsupported
         std::shared_ptr<DiagnosticFrontend> diagnostic;
@@ -237,6 +240,8 @@ private:
     void configure_chat_engine_parameters(AutoModel& engine, const json& request, bool signed_penalties,
                                           std::optional<bool> nested_think = std::nullopt,
                                           const std::optional<std::string>& reasoning_effort = std::nullopt);
+    /// \brief Apply per-request LoRA selection when configured or requested; returns an HTTP 400 message on error.
+    std::optional<std::string> select_request_lora(ChatModel& chat, const json& request);
     /// \brief Run one chat turn, whatever protocol asked for it, and report it to the sink
     void run_chat_turn(const json& request, chat_sink& sink,
                        std::shared_ptr<CancellationToken> cancellation_token, bool discard_failed_stream_tail,
@@ -304,6 +309,10 @@ private:
     bool preemption;
     /// \brief the --backend value, empty when the flag was not given
     std::string backend;
+    std::string lora_adapter_path;
+    std::string lora_adapters_config;
+    std::string default_lora_id;
+    std::optional<resident_lora_config> resident_lora_cfg;
     bool auto_model_enabled = false;
     std::vector<std::string> auto_model_allowlist;
     RouteHooks route_hooks_;

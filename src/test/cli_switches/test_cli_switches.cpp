@@ -5,6 +5,8 @@
 #include "utils/vm_args.hpp"
 #include "../phi4_core/test_support.hpp"
 
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <optional>
 #include <string>
@@ -125,6 +127,129 @@ void test_auto_model_flags() {
     }
 }
 
+void test_lora_flags_and_resident_config() {
+    namespace fs = std::filesystem;
+    const fs::path tmp = fs::temp_directory_path() / "flm_test_cli_lora";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp / "adapter_a");
+    fs::create_directories(tmp / "adapter_b");
+    fs::create_directories(tmp / "adapter_c");
+    const fs::path regular_file = tmp / "not_a_dir.txt";
+    {
+        std::ofstream(regular_file) << "x";
+    }
+
+    auto write_json = [&](const std::string& name, const nlohmann::json& j) {
+        const fs::path p = tmp / name;
+        std::ofstream(p) << j.dump(2);
+        return p.string();
+    };
+
+    const std::string dir_a = (tmp / "adapter_a").string();
+    const std::string valid_cfg = write_json("valid.json", {
+        {"max_resident_mb", 1024},
+        {"default", nullptr},
+        {"adapters", {
+            {{"id", "a"}, {"path", "adapter_a"}},
+            {{"id", "b"}, {"path", "adapter_b"}},
+            {{"id", "c"}, {"path", "adapter_c"}},
+        }}
+    });
+
+    // Valid --lora-adapter on run and serve.
+    {
+        program_args_t args;
+        TEST_REQUIRE(parse({"flm", "run", "gemma4e-flash:e4b", "--lora-adapter", dir_a.c_str()}, args));
+        TEST_REQUIRE(args.lora_adapter_path == dir_a);
+    }
+    {
+        program_args_t args;
+        TEST_REQUIRE(parse({"flm", "serve", "gemma4e-flash:e4b", "--lora-adapter", dir_a.c_str()}, args));
+        TEST_REQUIRE(args.lora_adapter_path == dir_a);
+    }
+    // Missing path or non-directory rejected.
+    {
+        program_args_t args;
+        const std::string missing = (tmp / "does_not_exist").string();
+        TEST_REQUIRE(!parse({"flm", "run", "gemma4e-flash:e4b", "--lora-adapter", missing.c_str()}, args));
+    }
+    {
+        program_args_t args;
+        const std::string file_str = regular_file.string();
+        TEST_REQUIRE(!parse({"flm", "run", "gemma4e-flash:e4b", "--lora-adapter", file_str.c_str()}, args));
+    }
+    // Non-run/serve commands refuse --lora-adapter.
+    for (const char* cmd : {"list", "pull", "bench", "validate", "version"}) {
+        program_args_t args;
+        TEST_REQUIRE(!parse({"flm", cmd, "--lora-adapter", dir_a.c_str()}, args));
+    }
+
+    // Valid --lora-adapters (3 adapters, relative paths, default: null, custom max_resident_mb).
+    {
+        program_args_t args;
+        TEST_REQUIRE(parse({"flm", "serve", "gemma4e-flash:e4b", "--lora-adapters", valid_cfg.c_str()}, args));
+        const auto parsed = read_resident_lora_config(valid_cfg);
+        TEST_REQUIRE(parsed.adapters.size() == 3);
+        TEST_REQUIRE(parsed.default_id.empty());
+        TEST_REQUIRE(parsed.max_resident_mb == 1024);
+        TEST_REQUIRE(parsed.adapters[0].first == "a");
+        TEST_REQUIRE(fs::path(parsed.adapters[0].second) == (tmp / "adapter_a").lexically_normal());
+    }
+    // Omitting default selects the first adapter; max_resident_mb uses default.
+    {
+        const std::string def_cfg = write_json("def.json", {
+            {"adapters", {{{"id", "first"}, {"path", "adapter_a"}}}}
+        });
+        const auto parsed = read_resident_lora_config(def_cfg);
+        TEST_REQUIRE(parsed.default_id == "first");
+        TEST_REQUIRE(parsed.max_resident_mb == kDefaultMaxResidentLoraMb);
+    }
+    // Up to kMaxResidentLoraAdapters (16) accepted; 17 rejected.
+    {
+        nlohmann::json list16 = nlohmann::json::array();
+        for (std::size_t i = 0; i < kMaxResidentLoraAdapters; ++i) {
+            list16.push_back({{"id", "a" + std::to_string(i)}, {"path", "adapter_a"}});
+        }
+        const std::string cfg16 = write_json("cfg16.json", {{"adapters", list16}});
+        TEST_REQUIRE(read_resident_lora_config(cfg16).adapters.size() == kMaxResidentLoraAdapters);
+
+        list16.push_back({{"id", "overflow"}, {"path", "adapter_a"}});
+        const std::string cfg17 = write_json("cfg17.json", {{"adapters", list16}});
+        program_args_t args;
+        TEST_REQUIRE(!parse({"flm", "serve", "gemma4e-flash:e4b", "--lora-adapters", cfg17.c_str()}, args));
+    }
+    // Mutual exclusion and serve-only restriction.
+    {
+        program_args_t args;
+        TEST_REQUIRE(!parse({"flm", "serve", "gemma4e-flash:e4b",
+                             "--lora-adapter", dir_a.c_str(),
+                             "--lora-adapters", valid_cfg.c_str()}, args));
+    }
+    for (const char* cmd : {"run", "list", "pull", "bench", "validate", "version"}) {
+        program_args_t args;
+        TEST_REQUIRE(!parse({"flm", cmd, "--lora-adapters", valid_cfg.c_str()}, args));
+    }
+    // Malformed configs rejected: empty adapters, duplicate IDs, unknown default, non-positive max_resident_mb.
+    const std::vector<nlohmann::json> bad_configs = {
+        {{"adapters", nlohmann::json::array()}},
+        {{"adapters", {{{"id", "dup"}, {"path", "adapter_a"}}, {{"id", "dup"}, {"path", "adapter_b"}}}}},
+        {{"adapters", {{{"id", ""}, {"path", "adapter_a"}}}}},
+        {{"default", "missing"}, {"adapters", {{{"id", "a"}, {"path", "adapter_a"}}}}},
+        {{"default", ""}, {"adapters", {{{"id", "a"}, {"path", "adapter_a"}}}}},
+        {{"max_resident_mb", 0}, {"adapters", {{{"id", "a"}, {"path", "adapter_a"}}}}},
+        {{"max_resident_mb", -128}, {"adapters", {{{"id", "a"}, {"path", "adapter_a"}}}}},
+        {{"adapters", {{{"id", "a"}, {"path", "missing_sub_dir"}}}}},
+    };
+    for (std::size_t i = 0; i < bad_configs.size(); ++i) {
+        const std::string bad_path = write_json("bad_" + std::to_string(i) + ".json", bad_configs[i]);
+        program_args_t args;
+        TEST_REQUIRE(!parse({"flm", "serve", "gemma4e-flash:e4b", "--lora-adapters", bad_path.c_str()}, args));
+    }
+
+    fs::remove_all(tmp, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -136,6 +261,7 @@ int main() {
     RunTest(test_on_and_off_are_taken_into_the_overrides, "--think on and --tools off become the overrides");
     RunTest(test_without_the_flags_the_template_decides, "without the flags the template decides");
     RunTest(test_auto_model_flags, "--auto-model and --auto-models parse and validation");
+    RunTest(test_lora_flags_and_resident_config, "--lora-adapter and --lora-adapters parse and validation");
     if (FailureCount() > 0) return 1;
     std::cout << "PASS all cli switch tests\n";
     return 0;

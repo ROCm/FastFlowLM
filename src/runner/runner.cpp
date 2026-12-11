@@ -45,7 +45,7 @@ Runner::Runner(model_list& supported_models, ModelDownloader& downloader, progra
     : tag(args.model_tag), modelscope(args.modelscope), asr(args.asr), asr_tag(args.asr_tag),
       embed(args.embed), supported_models(supported_models), downloader(downloader),
       npu_device_inst(npu_device), power_mode(args.power_mode), preemption(args.preemption),
-      backend(args.backend), img_pre_resize(args.img_pre_resize) {
+      backend(args.backend), lora_adapter_path(args.lora_adapter_path), img_pre_resize(args.img_pre_resize) {
 
     if (args.ctx_length != -1) {
         this->ctx_length = args.ctx_length >= 512 ? args.ctx_length : 512;
@@ -74,6 +74,9 @@ Runner::Runner(model_list& supported_models, ModelDownloader& downloader, progra
     try {
         const auto load_started = std::chrono::steady_clock::now();
         this->auto_chat_engine->load_model(this->supported_models.get_load_path(new_tag), model_info, this->ctx_length, this->preemption, this->backend);
+        if (!this->lora_adapter_path.empty()) {
+            this->auto_chat_engine->load_lora_adapter(this->lora_adapter_path);
+        }
         report_load_time(load_started);
     }
     catch (const std::exception& e) {
@@ -450,6 +453,10 @@ void Runner::cmd_load(std::vector<std::string>& input_list) {
 
     if (model_name != this->tag) {
         this->tag = model_name;
+        if (!this->lora_adapter_path.empty()) {
+            header_print("FLM", "Switching model; clearing startup LoRA adapter.");
+            this->lora_adapter_path.clear();
+        }
 
         auto_chat_engine.reset();
         if(model_name=="gpt-oss:20b")

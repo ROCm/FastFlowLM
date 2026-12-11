@@ -59,6 +59,7 @@ Each entry keeps the OpenAI fields (`id`, `object`, `created`, `owned_by`) and t
 | `architecture.input_modalities` | `text`, plus `image` and `audio` when the model takes them. A transcription-only model lists `audio` alone and has no `completion`. |
 | `architecture.output_modalities` | `text` for a chat model, `embeddings` for an embedding model. |
 | `supported_parameters` | `tools` and `tool_choice` for models with `tools`; `reasoning` for models with `thinking`. Chat Completions accepts `reasoning.effort` and `reasoning.enabled` as well as the native `reasoning_effort` and `think` fields. Chat Completions accepts `reasoning.max_tokens` as an enable hint only. It does not enforce a reasoning-token budget or hide reasoning output. Some models cannot turn reasoning off. See [Reasoning, Tool Calls & Streaming](https://fastflowlm.com/docs/instructions/server/reasoning_and_tools/). |
+| `flm_lora` | Present on LoRA-capable models (currently `gemma4-it:e4b` and `gemma4e-flash:e4b`). Reports `supported` and `resident_supported`, and when the model is loaded also includes `active_adapter`, `default_adapter`, and `resident_adapters` (`id`, `rank`, `alpha`, `use_rslora`, `components`, `device_mb`). |
 
 The capability words are the ones Ollama uses; `context_length`, `architecture` and `supported_parameters` are the names OpenRouter uses for an OpenAI-style model list. All of them are read from one record per model, so they never disagree with each other.
 

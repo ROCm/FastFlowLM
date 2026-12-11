@@ -8,8 +8,11 @@
 # Created by Alfred
 
 # Kernel stuff
-KERNEL_O_DIR := build/$(MODEL_TYPE)/kernels
+KERNEL_O_DIR := build/$(BUILD_NAME)/kernels
 KERNEL_SRCS := $(wildcard ${HOME_DIR}/kernels/*.cc)
+ifneq ($(ENABLE_LORA),1)
+KERNEL_SRCS := $(filter-out ${HOME_DIR}/kernels/lora_a_tile.cc,$(KERNEL_SRCS))
+endif
 KERNEL_OBJS := $(patsubst ${HOME_DIR}/kernels/%.cc, ${KERNEL_O_DIR}/%.o, $(KERNEL_SRCS))
 KERNEL_HEADERS := $(wildcard ${HOME_DIR}/kernels/*.h)
 

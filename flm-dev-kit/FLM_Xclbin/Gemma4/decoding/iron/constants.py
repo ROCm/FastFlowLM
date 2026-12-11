@@ -22,6 +22,7 @@ class rms_pkt_id(IntEnum):
 class it1_pkt_id(IntEnum):
     to_rms  = 0
     to_rope = 1
+    to_lora_a = 3
 
 
 class ModelArch(IntEnum):

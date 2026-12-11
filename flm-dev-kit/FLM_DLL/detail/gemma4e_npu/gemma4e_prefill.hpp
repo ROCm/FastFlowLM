@@ -12,6 +12,8 @@
 #include "gemma4e_npu_sequence.hpp"
 #include "gemma4e_cpu_functions.hpp"
 #include "gemma4e_image.hpp"
+#include "gemma4e_lora_adapter.hpp"
+#include "gemma4e_lora_prefill_cpu.hpp"
 #include "mmRuntimeSequence.hpp"
 #include "utils/error_measure.hpp"
 #include "gemma4e_bfp_gemm.hpp"
@@ -303,6 +305,7 @@ struct gemma4e_attn_block_prefill_context {
     ///                      qkv_weights / o_weights are then not used); when null they run on the bf16 gemms
     /// @param proj_weights  the layer's packed projection weights, read by the block-float kernel
     void forward(
+        int layer_idx,
         const gemma4e_prefill_shape& s,
         gemma4e_layer_type_t type,
         buffer<bf16>& qkv_weights,
@@ -310,15 +313,17 @@ struct gemma4e_attn_block_prefill_context {
         buffer<bf16>& kv_cache,
         buffer<bf16>& q_norm,
         buffer<bf16>& k_norm,
+        const gemma4e_lora_adapter* lora,
+        gemma4e_lora_prefill_scratch* lora_scratch,
         SafeTensors* reference,
         gemma4e_bfp::gemma4e_bfp_block* bfp = nullptr,
         buffer<u8>* proj_weights = nullptr
     ) {
         if (is_swa_layer(type)) {
-            _forward_swa(s, type, qkv_weights, o_weights, kv_cache, q_norm, k_norm, reference, bfp, proj_weights);
+            _forward_swa(layer_idx, s, type, qkv_weights, o_weights, kv_cache, q_norm, k_norm, lora, lora_scratch, reference, bfp, proj_weights);
         }
         else {
-            _forward_global(s, type, qkv_weights, o_weights, kv_cache, q_norm, k_norm, reference, bfp, proj_weights);
+            _forward_global(layer_idx, s, type, qkv_weights, o_weights, kv_cache, q_norm, k_norm, lora, lora_scratch, reference, bfp, proj_weights);
         }
     }
 
@@ -351,13 +356,17 @@ struct gemma4e_attn_block_prefill_context {
     );
 
 private:
-    void _forward_swa(const gemma4e_prefill_shape& s, gemma4e_layer_type_t type,
+    void _forward_swa(int layer_idx, const gemma4e_prefill_shape& s, gemma4e_layer_type_t type,
                       buffer<bf16>& qkv_weights, buffer<bf16>& o_weights, buffer<bf16>& kv_cache,
-                      buffer<bf16>& q_norm, buffer<bf16>& k_norm, SafeTensors* reference,
+                      buffer<bf16>& q_norm, buffer<bf16>& k_norm,
+                      const gemma4e_lora_adapter* lora, gemma4e_lora_prefill_scratch* lora_scratch,
+                      SafeTensors* reference,
                       gemma4e_bfp::gemma4e_bfp_block* bfp, buffer<u8>* proj_weights);
-    void _forward_global(const gemma4e_prefill_shape& s, gemma4e_layer_type_t type,
+    void _forward_global(int layer_idx, const gemma4e_prefill_shape& s, gemma4e_layer_type_t type,
                          buffer<bf16>& qkv_weights, buffer<bf16>& o_weights, buffer<bf16>& kv_cache,
-                         buffer<bf16>& q_norm, buffer<bf16>& k_norm, SafeTensors* reference,
+                         buffer<bf16>& q_norm, buffer<bf16>& k_norm,
+                         const gemma4e_lora_adapter* lora, gemma4e_lora_prefill_scratch* lora_scratch,
+                         SafeTensors* reference,
                          gemma4e_bfp::gemma4e_bfp_block* bfp, buffer<u8>* proj_weights);
 };
 
@@ -372,8 +381,8 @@ struct gemma4e_mlp_prefill_context {
 
     int L_padded_old = -1;
 
-    npu_app gate_proj, up_proj, down_proj;
-    npu_app gate_skip_proj, up_skip_proj, down_skip_proj;
+    npu_app gate_proj, gate_linear_proj, up_proj, down_proj;
+    npu_app gate_skip_proj, gate_skip_linear_proj, up_skip_proj, down_skip_proj;
 
     gemma4e_mlp_prefill_context(
         gemma4e_desc* desc,
@@ -383,9 +392,11 @@ struct gemma4e_mlp_prefill_context {
     ) : desc(desc), gemm_seq_gen(gemm_seq_gen), bufs(bufs)
     {
         this->gate_proj = gemm_app_manager->create_app();
+        this->gate_linear_proj = gemm_app_manager->create_app();
         this->up_proj = gemm_app_manager->create_app();
         this->down_proj = gemm_app_manager->create_app();
         this->gate_skip_proj = gemm_app_manager->create_app();
+        this->gate_skip_linear_proj = gemm_app_manager->create_app();
         this->up_skip_proj = gemm_app_manager->create_app();
         this->down_skip_proj = gemm_app_manager->create_app();
     }
@@ -398,6 +409,8 @@ struct gemma4e_mlp_prefill_context {
         const uint32_t I = desc->INTERMEDIATE_SIZE;
         gemm_seq_gen->generate_seq(this->gate_proj.seq(), s.L_padded, D, I, 0,
             false, Gemm::GeLU, 0);
+        gemm_seq_gen->generate_seq(this->gate_linear_proj.seq(), s.L_padded, D, I, 0,
+            false, Gemm::NO_Activation, 0);
         gemm_seq_gen->generate_seq(this->up_proj.seq(), s.L_padded, D, I, 0,
             false, Gemm::NO_Activation, 0);
         gemm_seq_gen->generate_seq(this->down_proj.seq(), s.L_padded, I, D, 0,
@@ -405,6 +418,8 @@ struct gemma4e_mlp_prefill_context {
 
         gemm_seq_gen->generate_seq(this->gate_skip_proj.seq(), s.L_padded, D, I * 2, 0,
             false, Gemm::GeLU, 0);
+        gemm_seq_gen->generate_seq(this->gate_skip_linear_proj.seq(), s.L_padded, D, I * 2, 0,
+            false, Gemm::NO_Activation, 0);
         gemm_seq_gen->generate_seq(this->up_skip_proj.seq(), s.L_padded, D, I * 2, 0,
             false, Gemm::NO_Activation, 0);
         gemm_seq_gen->generate_seq(this->down_skip_proj.seq(), s.L_padded, I * 2, D, 0,
@@ -415,11 +430,14 @@ struct gemma4e_mlp_prefill_context {
     /// @brief Runs the mlp of one layer, hidden_state_buffer in and out.
     /// @param bfp           when set, gate/up/down run on the block-float kernel straight from `proj_weights`
     void forward(
+        int layer_idx,
         const gemma4e_prefill_shape& s,
         bool double_wide,
         buffer<bf16>& gate_weights,
         buffer<bf16>& up_weights,
         buffer<bf16>& down_weights,
+        const gemma4e_lora_adapter* lora,
+        gemma4e_lora_prefill_scratch* lora_scratch,
         SafeTensors* reference,
         gemma4e_layer_type_t type = e_gemma4e_swa_layer,
         gemma4e_bfp::gemma4e_bfp_block* bfp = nullptr,
@@ -482,6 +500,7 @@ struct gemma4e_prefill_context {
     std::unique_ptr<gemma4e_attn_block_prefill_context> attn_block;
     std::unique_ptr<gemma4e_mlp_prefill_context> mlp;
     std::unique_ptr<gemma4e_pli_prefill_context> pli;
+    gemma4e_lora_prefill_scratch lora_scratch;
 
     /// The "tail" block set: same buffers and caches, sequences for a geometry of one attention chunk. Once the layers
     /// that own a kv cache are done, only the last token still matters (the shared layers fill no cache and the logits
@@ -670,6 +689,7 @@ struct gemma4e_prefill_context {
         buffer<bf16>& pli_gate_up_weights,
         buffer<bf16>& kv_cache,
         float layer_scale,
+        const gemma4e_lora_adapter* lora,
         SafeTensors* reference
     );
 

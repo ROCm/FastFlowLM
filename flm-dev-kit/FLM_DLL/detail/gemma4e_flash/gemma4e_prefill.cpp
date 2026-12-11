@@ -9,12 +9,15 @@
 // ---------------------------------------------------------------------------
 
 void gemma4e_attn_block_prefill_context::_forward_swa(
+    int layer_idx,
     const gemma4e_prefill_shape& s,
     gemma4e_layer_type_t type,
     buffer<u8>& proj_weights,
     buffer<bf16>& kv_cache,
     buffer<bf16>& q_norm,
     buffer<bf16>& k_norm,
+    const gemma4e_lora_adapter* lora,
+    gemma4e_lora_prefill_scratch* lora_scratch,
     SafeTensors* reference
 ){
     const bool is_skip = is_skip_layer(type);
@@ -24,8 +27,20 @@ void gemma4e_attn_block_prefill_context::_forward_swa(
     const int SWA_DV = desc->SWA_DV;
 
     PREFILL_PROF_INIT();
-    q_proj[type](bufs->q_buffer, bufs->hidden_state_buffer, proj_weights);
-    bufs->q_buffer.sync_from_device();
+    const bool q_lora = lora && lora->proj_enabled(layer_idx, LORA_PROJ_Q);
+    const bool k_lora = !is_skip && lora && lora->proj_enabled(layer_idx, LORA_PROJ_K);
+    const bool v_lora = !is_skip && lora && lora->proj_enabled(layer_idx, LORA_PROJ_V);
+    if (q_lora) {
+        auto run_q = q_proj[type].create_run(bufs->q_buffer, bufs->hidden_state_buffer, proj_weights);
+        run_q.start();
+        lora_scratch->compute(*lora, layer_idx, LORA_PROJ_Q, bufs->hidden_state_buffer.data(), s.L_offset, s.L_effective);
+        flm::npu::wait_for_completion(run_q, "run_q");
+        bufs->q_buffer.sync_from_device();
+        gemma4e_lora_prefill_scratch::add_delta_inplace(bufs->q_buffer.data(), lora_scratch->delta_buf, SWA_DQ, s.L_offset, s.L_effective);
+    } else {
+        q_proj[type](bufs->q_buffer, bufs->hidden_state_buffer, proj_weights);
+        bufs->q_buffer.sync_from_device();
+    }
     PREFILL_PROF_TICK("attn:q_proj");
 
     DEBUG_BLOCK(2,
@@ -47,16 +62,28 @@ void gemma4e_attn_block_prefill_context::_forward_swa(
 
         gemma4e_cpu_func::_rope_rms_batch(bufs->q_buffer.data(), SWA_DQ, s.L_offset, s.L_begin, s.L_effective, q_norm.data(), type, desc->get_DH(type));
         bufs->q_buffer.sync_to_device();
+        if (k_lora) {
+            lora_scratch->compute(*lora, layer_idx, LORA_PROJ_K, bufs->hidden_state_buffer.data(), s.L_offset, s.L_effective);
+        }
 
         flm::npu::wait_for_completion(run_k, "run_k");
         bufs->k_buffer.sync_from_device();
+        if (k_lora) {
+            gemma4e_lora_prefill_scratch::add_delta_inplace(bufs->k_buffer.data(), lora_scratch->delta_buf, SWA_DK, s.L_offset, s.L_effective);
+        }
         auto run_v = v_proj[type].create_run(bufs->v_buffer, bufs->hidden_state_buffer, proj_weights);
         run_v.start();
         gemma4e_cpu_func::_rope_rms_batch(bufs->k_buffer.data(), SWA_DK, s.L_offset, s.L_begin, s.L_effective, k_norm.data(), type, desc->get_DH(type));
         bufs->k_buffer.sync_to_device();
+        if (v_lora) {
+            lora_scratch->compute(*lora, layer_idx, LORA_PROJ_V, bufs->hidden_state_buffer.data(), s.L_offset, s.L_effective);
+        }
         flm::npu::wait_for_completion(run_v, "run_v");
 
         bufs->v_buffer.sync_from_device();
+        if (v_lora) {
+            gemma4e_lora_prefill_scratch::add_delta_inplace(bufs->v_buffer.data(), lora_scratch->delta_buf, SWA_DV, s.L_offset, s.L_effective);
+        }
         gemma4e_cpu_func::_rms_norm_batch(bufs->v_buffer.data(), bufs->v_buffer.data(), nullptr, SWA_DV, SWA_DV, s.L_effective, s.L_offset, s.L_offset);
         bufs->v_buffer.sync_to_device();
     }
@@ -100,8 +127,17 @@ void gemma4e_attn_block_prefill_context::_forward_swa(
         print_error_metrics(get_error_metrics(attn_out_valid, attn_out_valid_ref), "SWA Attention Output Error: ");
     )
 
-    this->o_proj[type](bufs->hidden_state_buffer, bufs->attn_out_buffer, proj_weights);
-    bufs->hidden_state_buffer.sync_from_device();
+    if (lora && lora->proj_enabled(layer_idx, LORA_PROJ_O)) {
+        auto run_o = this->o_proj[type].create_run(bufs->hidden_state_buffer, bufs->attn_out_buffer, proj_weights);
+        run_o.start();
+        lora_scratch->compute(*lora, layer_idx, LORA_PROJ_O, bufs->attn_out_buffer.data(), s.L_offset, s.L_effective);
+        flm::npu::wait_for_completion(run_o, "run_o");
+        bufs->hidden_state_buffer.sync_from_device();
+        gemma4e_lora_prefill_scratch::add_delta_inplace(bufs->hidden_state_buffer.data(), lora_scratch->delta_buf, D, s.L_offset, s.L_effective);
+    } else {
+        this->o_proj[type](bufs->hidden_state_buffer, bufs->attn_out_buffer, proj_weights);
+        bufs->hidden_state_buffer.sync_from_device();
+    }
     PREFILL_PROF_TICK("attn:o_proj");
 
     DEBUG_BLOCK(2,
@@ -114,12 +150,15 @@ void gemma4e_attn_block_prefill_context::_forward_swa(
 }
 
 void gemma4e_attn_block_prefill_context::_forward_global(
+    int layer_idx,
     const gemma4e_prefill_shape& s,
     gemma4e_layer_type_t type,
     buffer<u8>& proj_weights,
     buffer<bf16>& kv_cache,
     buffer<bf16>& q_norm,
     buffer<bf16>& k_norm,
+    const gemma4e_lora_adapter* lora,
+    gemma4e_lora_prefill_scratch* lora_scratch,
     SafeTensors* reference
 ){
     const bool is_skip = is_skip_layer(type);
@@ -129,8 +168,20 @@ void gemma4e_attn_block_prefill_context::_forward_global(
     const int DV = desc->DV;
 
     PREFILL_PROF_INIT();
-    q_proj[type](bufs->q_buffer, bufs->hidden_state_buffer, proj_weights);
-    bufs->q_buffer.sync_from_device();
+    const bool q_lora = lora && lora->proj_enabled(layer_idx, LORA_PROJ_Q);
+    const bool k_lora = !is_skip && lora && lora->proj_enabled(layer_idx, LORA_PROJ_K);
+    const bool v_lora = !is_skip && lora && lora->proj_enabled(layer_idx, LORA_PROJ_V);
+    if (q_lora) {
+        auto run_q = q_proj[type].create_run(bufs->q_buffer, bufs->hidden_state_buffer, proj_weights);
+        run_q.start();
+        lora_scratch->compute(*lora, layer_idx, LORA_PROJ_Q, bufs->hidden_state_buffer.data(), s.L_offset, s.L_effective);
+        flm::npu::wait_for_completion(run_q, "run_q");
+        bufs->q_buffer.sync_from_device();
+        gemma4e_lora_prefill_scratch::add_delta_inplace(bufs->q_buffer.data(), lora_scratch->delta_buf, DQ, s.L_offset, s.L_effective);
+    } else {
+        q_proj[type](bufs->q_buffer, bufs->hidden_state_buffer, proj_weights);
+        bufs->q_buffer.sync_from_device();
+    }
     PREFILL_PROF_TICK("attn:q_proj");
 
     DEBUG_BLOCK(2,
@@ -149,16 +200,28 @@ void gemma4e_attn_block_prefill_context::_forward_global(
         run_k.start();
         gemma4e_cpu_func::_rope_rms_batch(bufs->q_buffer.data(), DQ, s.L_offset, s.L_begin, s.L_effective, q_norm.data(), type, desc->get_DH(type));
         bufs->q_buffer.sync_to_device();
+        if (k_lora) {
+            lora_scratch->compute(*lora, layer_idx, LORA_PROJ_K, bufs->hidden_state_buffer.data(), s.L_offset, s.L_effective);
+        }
         flm::npu::wait_for_completion(run_k, "run_k");
         bufs->k_buffer.sync_from_device();
+        if (k_lora) {
+            gemma4e_lora_prefill_scratch::add_delta_inplace(bufs->k_buffer.data(), lora_scratch->delta_buf, DK, s.L_offset, s.L_effective);
+        }
 
         auto run_v = v_proj[type].create_run(bufs->v_buffer, bufs->hidden_state_buffer, proj_weights);
         run_v.start();
         gemma4e_cpu_func::_rope_rms_batch(bufs->k_buffer.data(), DK, s.L_offset, s.L_begin, s.L_effective, k_norm.data(), type, desc->get_DH(type));
         bufs->k_buffer.sync_to_device();
+        if (v_lora) {
+            lora_scratch->compute(*lora, layer_idx, LORA_PROJ_V, bufs->hidden_state_buffer.data(), s.L_offset, s.L_effective);
+        }
         flm::npu::wait_for_completion(run_v, "run_v");
 
         bufs->v_buffer.sync_from_device();
+        if (v_lora) {
+            gemma4e_lora_prefill_scratch::add_delta_inplace(bufs->v_buffer.data(), lora_scratch->delta_buf, DV, s.L_offset, s.L_effective);
+        }
         gemma4e_cpu_func::_rms_norm_batch(bufs->v_buffer.data(), bufs->v_buffer.data(), nullptr, DV, DV, s.L_effective, s.L_offset, s.L_offset);
         bufs->v_buffer.sync_to_device();
     }
@@ -205,8 +268,17 @@ void gemma4e_attn_block_prefill_context::_forward_global(
         print_error_metrics(get_error_metrics(attn_out_valid, attn_out_valid_ref), "Attention Output Error: ");
     )
 
-    this->o_proj[type](bufs->hidden_state_buffer, bufs->attn_out_buffer, proj_weights);
-    bufs->hidden_state_buffer.sync_from_device();
+    if (lora && lora->proj_enabled(layer_idx, LORA_PROJ_O)) {
+        auto run_o = this->o_proj[type].create_run(bufs->hidden_state_buffer, bufs->attn_out_buffer, proj_weights);
+        run_o.start();
+        lora_scratch->compute(*lora, layer_idx, LORA_PROJ_O, bufs->attn_out_buffer.data(), s.L_offset, s.L_effective);
+        flm::npu::wait_for_completion(run_o, "run_o");
+        bufs->hidden_state_buffer.sync_from_device();
+        gemma4e_lora_prefill_scratch::add_delta_inplace(bufs->hidden_state_buffer.data(), lora_scratch->delta_buf, D, s.L_offset, s.L_effective);
+    } else {
+        this->o_proj[type](bufs->hidden_state_buffer, bufs->attn_out_buffer, proj_weights);
+        bufs->hidden_state_buffer.sync_from_device();
+    }
     PREFILL_PROF_TICK("attn:o_proj");
 
     DEBUG_BLOCK(2,
@@ -339,36 +411,76 @@ void gemma4e_attn_block_prefill_context::sync_sliding_kv_cache(
 // ---------------------------------------------------------------------------
 
 void gemma4e_mlp_prefill_context::forward(
+    int layer_idx,
     const gemma4e_prefill_shape& s,
     gemma4e_layer_type_t type,
     buffer<u8>& proj_weights,
+    const gemma4e_lora_adapter* lora,
+    gemma4e_lora_prefill_scratch* lora_scratch,
     SafeTensors* reference
 ){
     // a double-wide layer is the same three dispatches over twice the mlp width
     const int t = int(type);
     const int I = (int)desc->get_intermediate_size(type);
+    const bool up_en = lora && lora->proj_enabled(layer_idx, LORA_PROJ_UP);
+    const bool gate_en = lora && lora->proj_enabled(layer_idx, LORA_PROJ_GATE);
+    const bool down_en = lora && lora->proj_enabled(layer_idx, LORA_PROJ_DOWN);
 
     PREFILL_PROF_INIT();
     bufs->hidden_state_buffer.sync_to_device();
-    // up first, then gate: the two write disjoint 512-column slabs of the same
-    // band, and the array has already applied gelu to the gate slabs.
-    this->upgate_proj[t][0](bufs->upgate_buffer, bufs->hidden_state_buffer, proj_weights);
-    this->upgate_proj[t][1](bufs->upgate_buffer, bufs->hidden_state_buffer, proj_weights);
-    bufs->upgate_buffer.sync_from_device();
-    PREFILL_PROF_TICK("mlp:up+gate_proj");
+    if (up_en || gate_en) {
+        auto run_up = this->upgate_proj[t][0].create_run(bufs->upgate_buffer, bufs->hidden_state_buffer, proj_weights);
+        run_up.start();
+        if (up_en) {
+            lora_scratch->compute(*lora, layer_idx, LORA_PROJ_UP, bufs->hidden_state_buffer.data(), s.L_offset, s.L_effective);
+        }
+        flm::npu::wait_for_completion(run_up, "run_up");
 
-    static_assert(gemma4e_desc::UP_GATE_OUTDIM_REORDER == 512,
-        "one fused-gemm j step covers 512 output columns; the up/gate interleave "
-        "period must match or the strided split lands mid-slab");
-    // over all L_padded rows, not L_in: the real tokens start at row L_offset,
-    // and the padding rows still feed the down gemm.
-    gemma4e_cpu_func::_glu_mul(bufs->hid_buffer.data(), bufs->upgate_buffer.data(),
-        s.L_padded, I, gemma4e_desc::UP_GATE_OUTDIM_REORDER);
+        auto run_gate = (gate_en ? this->upgate_proj_gate_linear[t] : this->upgate_proj[t][1])
+                            .create_run(bufs->upgate_buffer, bufs->hidden_state_buffer, proj_weights);
+        run_gate.start();
+        if (gate_en) {
+            lora_scratch->compute(*lora, layer_idx, LORA_PROJ_GATE, bufs->hidden_state_buffer.data(), s.L_offset, s.L_effective);
+        }
+        flm::npu::wait_for_completion(run_gate, "run_gate");
+        bufs->upgate_buffer.sync_from_device();
+        PREFILL_PROF_TICK("mlp:up+gate_proj");
+
+        lora_scratch->glu_mul_with_lora(
+            bufs->hid_buffer.data(), bufs->upgate_buffer.data(),
+            s.L_padded, s.L_offset, s.L_effective, I, gemma4e_desc::UP_GATE_OUTDIM_REORDER,
+            up_en, gate_en
+        );
+    } else {
+        // up first, then gate: the two write disjoint 512-column slabs of the same
+        // band, and the array has already applied gelu to the gate slabs.
+        this->upgate_proj[t][0](bufs->upgate_buffer, bufs->hidden_state_buffer, proj_weights);
+        this->upgate_proj[t][1](bufs->upgate_buffer, bufs->hidden_state_buffer, proj_weights);
+        bufs->upgate_buffer.sync_from_device();
+        PREFILL_PROF_TICK("mlp:up+gate_proj");
+
+        static_assert(gemma4e_desc::UP_GATE_OUTDIM_REORDER == 512,
+            "one fused-gemm j step covers 512 output columns; the up/gate interleave "
+            "period must match or the strided split lands mid-slab");
+        // over all L_padded rows, not L_in: the real tokens start at row L_offset,
+        // and the padding rows still feed the down gemm.
+        gemma4e_cpu_func::_glu_mul(bufs->hid_buffer.data(), bufs->upgate_buffer.data(),
+            s.L_padded, I, gemma4e_desc::UP_GATE_OUTDIM_REORDER);
+    }
     bufs->hid_buffer.sync_to_device();
     PREFILL_PROF_TICK("mlp:glu_mul");
 
-    this->down_proj[t](bufs->hidden_state_buffer, bufs->hid_buffer, proj_weights);
-    bufs->hidden_state_buffer.sync_from_device();
+    if (down_en) {
+        auto run_down = this->down_proj[t].create_run(bufs->hidden_state_buffer, bufs->hid_buffer, proj_weights);
+        run_down.start();
+        lora_scratch->compute(*lora, layer_idx, LORA_PROJ_DOWN, bufs->hid_buffer.data(), s.L_offset, s.L_effective);
+        flm::npu::wait_for_completion(run_down, "run_down");
+        bufs->hidden_state_buffer.sync_from_device();
+        gemma4e_lora_prefill_scratch::add_delta_inplace(bufs->hidden_state_buffer.data(), lora_scratch->delta_buf, desc->D, s.L_offset, s.L_effective);
+    } else {
+        this->down_proj[t](bufs->hidden_state_buffer, bufs->hid_buffer, proj_weights);
+        bufs->hidden_state_buffer.sync_from_device();
+    }
     PREFILL_PROF_TICK("mlp:down_proj");
 
     DEBUG_BLOCK(2,
@@ -481,6 +593,7 @@ void gemma4e_prefill_context::forward(
     buffer<bf16>& pli_gate_up_weights,
     buffer<bf16>& kv_cache,
     float layer_scale,
+    const gemma4e_lora_adapter* lora,
     SafeTensors* reference
 ){
     const int D = desc->D;
@@ -514,7 +627,7 @@ void gemma4e_prefill_context::forward(
         print_error_metrics(get_error_metrics(norm_valid, norm_valid_ref), "Input LayerNorm Error: ");
     )
 
-    this->attn_block->forward(s, type, proj_weights, kv_cache, q_norm, k_norm, reference);
+    this->attn_block->forward(layer_idx, s, type, proj_weights, kv_cache, q_norm, k_norm, lora, &this->lora_scratch, reference);
     PREFILL_PROF_TICK("layer:attn_block_total");
 
     gemma4e_cpu_func::_rms_norm_batch(bufs.hidden_state_buffer.data(), bufs.hidden_state_buffer.data(), post_attention_layernorm_weight.data(), D, D, s.L_effective, s.L_offset, s.L_offset);
@@ -542,7 +655,7 @@ void gemma4e_prefill_context::forward(
         print_error_metrics(get_error_metrics(pre_ffn_norm_valid, pre_ffn_norm_valid_ref), "Pre-FFN LayerNorm Error: ");
     )
 
-    this->mlp->forward(s, type, proj_weights, reference);
+    this->mlp->forward(layer_idx, s, type, proj_weights, lora, &this->lora_scratch, reference);
     PREFILL_PROF_TICK("layer:mlp_block_total");
 
     gemma4e_cpu_func::_rms_norm_batch(bufs.hidden_state_buffer.data(), bufs.hidden_state_buffer.data(), post_feedforward_layernorm_weight.data(), D, D, s.L_effective, s.L_offset, s.L_offset);
