@@ -32,9 +32,15 @@ MT_ARENA_BYTES = 402688
 RTP_WORDS = 32
 RTP = dict(op=0, calls=1, switched=2,      # dispatcher
            dq_k_div_k=4, dq_m=5, dq_act=6, # dequant_mm (the kernel reads m at k_div_k + 1)
-           dq_fmt=7)                       # weight format, 0 Q4_K / 1 Q8_0 (k_div_k + 3)
+           dq_fmt=7,                       # weight format, 0 Q4_K / 1 Q8_0 (k_div_k + 3)
+           dqx_ring=9)                     # dqx: the core's x ring position (core-owned, reset at a switch)
 
-OPS = dict(none=0, dq=1)
+# dqx = dq with x streamed as bfp16 A tiles: a ring of XB_RING chunks of XB_BYTES (16 rows x 128 k) at x0,
+# inside dq's x0 / x1
+XB_BYTES = 2304
+XB_RING = 3
+
+OPS = dict(none=0, dq=1, dqx=2)
 OP_LOCK = 15          # core lock the dispatcher waits on; the host sets it to 1
 
 
@@ -50,6 +56,8 @@ def check():
         assert all(v % 64 == 0 for v in d.values()), d
     assert RTP["dq_m"] == RTP["dq_k_div_k"] + 1
     assert RTP["dq_fmt"] == RTP["dq_k_div_k"] + 3
+    for d in (CT_DQ_E, CT_DQ_O):
+        assert d["x0"] + XB_RING * XB_BYTES <= d["y_acc"] and XB_BYTES % 64 == 0
 
 
 def header():
@@ -65,6 +73,8 @@ def header():
     for k, v in OPS.items():
         L.append(f"constexpr int OP_{k.upper()} = {v};")
     L.append(f"constexpr int OP_LOCK = {OP_LOCK};")
+    L.append(f"constexpr int OVL_XB_BYTES = {XB_BYTES};")
+    L.append(f"constexpr int OVL_XB_RING = {XB_RING};")
     return "\n".join(L) + "\n"
 
 

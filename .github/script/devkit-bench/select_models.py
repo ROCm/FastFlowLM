@@ -26,7 +26,7 @@ devkit-bench.yml, or a dispatched run's artifacts) and this checkout:
 
 Only models the NPU catalog (src/model_list.json, aie2p, not oga-hipep)
 lists are benched, and not the families flm bench and the chat benches
-cannot measure (NOT_BENCHED: embedding, ASR, the d3 decision models);
+cannot measure (NOT_BENCHED: embedding, ASR, the d3 and d1 decision models);
 SmolVLA is no catalog model. A model is "vlm" (DocVQA too) when
 kernel_assignment.json says so. Models over a cap are reported, not benched.
 
@@ -51,7 +51,7 @@ PR_CAP = 4
 # took ~1050 runner-minutes over 49 models per runtime. 16 a night, on
 # two runtimes four at a time, is about four hours.
 NIGHTLY_CAP = 16
-NOT_BENCHED = {"embed-gemma", "whisper-v3", "cohere-transcribe2", "r2t2", "d3"}
+NOT_BENCHED = {"embed-gemma", "whisper-v3", "whisper", "cohere-transcribe2", "r2t2", "d3", "d1"}
 MODEL_ID = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 
 

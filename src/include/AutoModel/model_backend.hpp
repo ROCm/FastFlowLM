@@ -62,6 +62,12 @@ struct BackendContext {
     ///       that keeps conversations itself (oga-hipep) reads them here.
     int prefix_slots = -1;
     int prefix_cache_mb = -1;
+    /// \brief the traits this backend was registered with for the family
+    /// \note Filled in by BackendRegistry::create, whatever the caller left here,
+    ///       so a factory reads what its registration states (a feature, say)
+    ///       from the registration itself and the two cannot disagree. A factory
+    ///       called directly, as tests do, sees what the caller put here.
+    BackendTraits traits;
 };
 
 /// \brief one engine plus every rule for driving it

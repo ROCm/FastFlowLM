@@ -30,6 +30,7 @@
 #include <memory>
 #include <numeric>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "../qwen4_moe_host.hpp"
@@ -111,8 +112,11 @@ void time_verify8(model& m, const std::string& key, const std::vector<int>& ids,
                   const std::function<void()>& clear_profile, FILE* out) {
     using clk = std::chrono::steady_clock;
     const auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    // Q4M_V8_NAT=1: the block is the prompt's own last 8 tokens (teacher-forced text) instead of the reversed tail
+    const bool nat = std::getenv("Q4M_V8_NAT") && std::atoi(std::getenv("Q4M_V8_NAT")) && ids.size() > 8;
+    const size_t np = nat ? ids.size() - 8 : ids.size();
     m.reset();
-    m.run(ids.data(), (int)ids.size(), nullptr);
+    m.run(ids.data(), (int)np, nullptr);
     snapshot snap;
     const auto ts = clk::now();
     m.save(snap, m.position());
@@ -120,7 +124,7 @@ void time_verify8(model& m, const std::string& key, const std::vector<int>& ids,
     if (clear_profile) clear_profile();   // the prompt's prefill is not part of the profile
     std::vector<float> head(8 * (size_t)D), logits(8 * (size_t)VOCAB), one(VOCAB);
     std::vector<int> blk(8);
-    for (int i = 0; i < 8; ++i) blk[i] = ids[ids.size() - 1 - i];
+    for (int i = 0; i < 8; ++i) blk[i] = nat ? ids[np + i] : ids[ids.size() - 1 - i];
     double fwd = 0, lmh = 0, rb = 0, dec = 0;
     const auto put_rows = [&](const std::string& k, const float* lgs) {   // as write_logits writes them
         std::vector<int> idx(VOCAB);
@@ -132,7 +136,7 @@ void time_verify8(model& m, const std::string& key, const std::vector<int>& ids,
             const float lse = mx + (float)std::log(s);
             std::iota(idx.begin(), idx.end(), 0);
             std::partial_sort(idx.begin(), idx.begin() + 100, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
-            std::fprintf(out, "%s %zu", k.c_str(), ids.size() + j);
+            std::fprintf(out, "%s %zu", k.c_str(), np + j);
             for (int q = 0; q < 100; ++q) std::fprintf(out, " %d:%.6f", idx[q], lg[idx[q]] - lse);
             std::fprintf(out, "\n");
         }
@@ -200,6 +204,7 @@ void run_spec(model& m, q4m_dflash2::drafter& dr, const std::string& key, const 
     static const bool snap_rb = std::getenv("Q4M_SPEC_SNAPSHOT") && std::atoi(std::getenv("Q4M_SPEC_SNAPSHOT")) != 0;
     // Q4M_SPEC_CHECK=1: after every commit, the recurrent state against the old rollback's (max |a - b| / max |b|)
     static const bool check = std::getenv("Q4M_SPEC_CHECK") && std::atoi(std::getenv("Q4M_SPEC_CHECK")) != 0;
+    static const bool hash_logits = std::getenv("Q4M_SPEC_HASH") && std::atoi(std::getenv("Q4M_SPEC_HASH")) != 0;
     snapshot kept, ref;
     double worst[3] = {};
     const auto rel = [](const std::vector<float>& a, const std::vector<float>& b) {
@@ -234,7 +239,13 @@ void run_spec(model& m, q4m_dflash2::drafter& dr, const std::string& key, const 
         t_fwd += ms(t1, clk::now());
         m.lm_head(head.data(), 8, logits.data());
         int g[8];
-        for (int j = 0; j < 8; ++j) g[j] = argmax(&logits[(size_t)j * VOCAB]);
+        q4m::argmax_rows(logits.data(), 8, VOCAB, g);
+        if (hash_logits) {   // Q4M_SPEC_HASH=1: FNV-1a of the cycle's 8 rows of logits (bit-exactness across builds)
+            uint64_t hv = 1469598103934665603ull;
+            for (const unsigned char c : std::string_view(reinterpret_cast<const char*>(logits.data()), logits.size() * sizeof(float)))
+                hv = (hv ^ c) * 1099511628211ull;
+            std::printf("  cycle %d logits %016llx\n", cycles, (unsigned long long)hv);
+        }
         int n = 0;
         while (n < 7 && d[n] == g[n]) ++n;
         const auto t2 = clk::now();

@@ -2,9 +2,9 @@
 
 #include <ryzenai/corelib.h>
 
-#if RYZENAI_CORELIB_VERSION_MAJOR != 0 || RYZENAI_CORELIB_VERSION_MINOR != 134 || \
+#if RYZENAI_CORELIB_VERSION_MAJOR != 0 || RYZENAI_CORELIB_VERSION_MINOR != 232 || \
     RYZENAI_CORELIB_VERSION_PATCH != 0
-#error "FastFlowLM requires ryzenai-corelib headers exactly 0.134.0"
+#error "FastFlowLM requires ryzenai-corelib headers exactly 0.232.0"
 #endif
 
 #include <atomic>
@@ -44,7 +44,7 @@
     X(model_get_metadata, ryzenai_corelib_model_get_metadata)                      \
     X(model_run, ryzenai_corelib_model_run)                                        \
     X(model_reset, ryzenai_corelib_model_reset)                                    \
-    X(create_model_from_path, ryzenai_corelib_create_model_from_path)              \
+    X(create_model_from_paths, ryzenai_corelib_create_model_from_paths)            \
     X(model_create_session, ryzenai_corelib_model_create_session)                  \
     X(model_state_save, ryzenai_corelib_model_state_save)                          \
     X(model_state_restore, ryzenai_corelib_model_state_restore)                    \

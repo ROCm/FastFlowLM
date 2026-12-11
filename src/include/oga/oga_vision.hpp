@@ -2,8 +2,8 @@
 
 /// \file oga_vision.hpp
 /// \brief The images a prefill hands an OGA engine
-/// \note Standard C++ only: the Qwen3.5 frontend builds these in every build,
-///       with or without the OGA backend.
+/// \note Standard C++ only: the Qwen3.5 and MiniCPM-V frontends build these in
+///       every build, with or without the OGA backend.
 #pragma once
 
 #include <bit>
@@ -12,7 +12,13 @@
 
 namespace flm::oga {
 
+/// \brief config.json's model_type of a MiniCPM-V 4.7 package
+/// \note OGA has no image processor for it and calls the package phi3v, so this is what
+///       tells the backend to run its vision model and the frontend to preprocess for it.
+inline constexpr const char* kMiniCpmVModelType = "minicpmv4_7";
+
 /// \brief one image, preprocessed for the vision model
+/// \note MiniCPM-V: one view of a picture, which is the whole picture or a slice of it.
 struct OgaImage {
     std::int64_t grid_t = 1;
     std::int64_t grid_h = 0;

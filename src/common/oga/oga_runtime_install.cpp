@@ -43,13 +43,18 @@ constexpr std::string_view kMarkerOwner = "FastFlowLM";
 constexpr std::uint64_t kInstallSafetyMargin = 64ULL * 1024ULL * 1024ULL;
 
 const HipEpRuntimeRelease& BuiltInRelease() {
+    // hip-ep v0.5.5 is the first release with ROCm/hip-ep#1877 (the one-row batch MatMul fold and
+    // the GEMM family reuse that the MiniCPM-V batch path is measured with). Its hipgpu.dll states
+    // 0.5.4.0, as that of v0.5.4 does, so the minimum stays 0.5.4: a minimum of 0.5.5 would refuse
+    // this very package. An installed 0.5.4 is therefore used as it is, and the version below
+    // names the install folder (flm-0.5.5), which is how the two are told apart on disk.
     static const HipEpRuntimeRelease release{
-        "0.5.4",
-        "amdgpu-0.5.4.zip",
-        "https://github.com/ROCm/hip-ep/releases/download/v0.5.4/amdgpu-0.5.4.zip",
-        155192475ULL,
-        369345326ULL,
-        "eb9096d8fa88a34902544dbc2949791a6e067e10a3b065b532885079d4e1fa7d",
+        "0.5.5",
+        "amdgpu-0.5.5.zip",
+        "https://github.com/ROCm/hip-ep/releases/download/v0.5.5/amdgpu-0.5.5.zip",
+        155251582ULL,
+        369553542ULL,
+        "575d5c092e71a257179344362c170bb20a0004d1ef94b14bda70e9677845002b",
         FileVersion{0, 5, 4, 0},
     };
     return release;

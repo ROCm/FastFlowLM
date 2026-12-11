@@ -66,6 +66,9 @@ PR_CHAT = {
     "minicpm-v-4.7-bf16": None,  # 3 GB unquantized package, the only model of its engine; runs when the change touches it
     "minicpm-v-4.7-q80": None,  # 3 GB Q8_0 package, the only model of its engine; runs when the change touches it
     "qwen4": None,            # 45 GB, the only model of its engine; runs when the change touches it
+    # The qwen4 engine with a 425 MB draft that needs the same 45 GB package;
+    # runs when the change touches it, as the qwen3.5/qwen3.8 dflash2 ones do.
+    "qwen4-dflash2": None,
     "lfm2": "lfm2:1.2b",
     "lfm3": "lfm3:1.7b",
     "lfm2.5-tk": "lfm2.5-tk:1.2b",
@@ -85,7 +88,10 @@ PR_CHAT = {
 
 # Transcription-only families: the server's ASR model (-a), tested through
 # /v1/audio/transcriptions by the asr suite's "whisper" list.
-TRANSCRIBE_FAMILIES = {"whisper-v3", "cohere-transcribe2"}
+# Whisper models: whisper-v3 (large-v3 turbo) and whisper (the original sizes,
+# whisper:medium). Same set as flm::is_whisper_family in the app.
+WHISPER_FAMILIES = {"whisper-v3", "whisper"}
+TRANSCRIBE_FAMILIES = WHISPER_FAMILIES | {"cohere-transcribe2"}
 
 # Families that are not chat models; each has its own suite (r2t2: asr_chat).
 NON_CHAT_FAMILIES = {"embed-gemma", "d3", "r2t2"} | TRANSCRIBE_FAMILIES
@@ -163,8 +169,11 @@ SUITE_MODELS = {
     # always tested; these are the chat models with an audio encoder.
     "asr_chat": {
         "install": [],
-        # 12b has its own audio front end, separate from the e2b/e4b one.
-        "pr": ["gemma4-it:e2b", "gemma4-it:e4b", "nemotron3.5-bolt:e4b", "gemma4-it:12b"],
+        # 12b has its own audio front end, separate from the e2b/e4b one. e4b
+        # keeps the e4b-shaped kernels covered (the chat suite picks e2b);
+        # nemotron3.5-bolt:e4b, the same engine, front end and shape, runs
+        # nightly and when its family is touched.
+        "pr": ["gemma4-it:e2b", "gemma4-it:e4b", "gemma4-it:12b"],
         "full": None,  # every catalog model with asr=true, Whisper aside
     },
     "embedding": {
@@ -183,6 +192,18 @@ SUITE_MODELS = {
         "full": None,  # every model of TRANSCRIBE_FAMILIES
     },
 }
+
+# The api suite on the pr tier: one of its two models per OS, instead of both
+# OSes repeating both (about 6 minutes per XRT job). Most api tests run with
+# either model, so they still run on both OSes. Those a model gates run on one
+# OS per pull request and on both nightly (the full tier keeps every model):
+# Windows takes qwen3:0.6b, whose gated cases (messages_pr_budget reading the
+# server log, the qwen3 /health and /tokenize alias, openrouter_effort, the
+# nested thinking switch) touch OS-dependent file and HTTP handling; Linux
+# takes gemma4-it:e2b, whose gated cases are image decoding (test_images, the
+# image-input listing). A Plan with no host_os (the unit tests) or a run that
+# names its models (--models) keeps the full pr list.
+API_PR_BY_OS = {"linux": ["gemma4-it:e2b"], "windows": ["qwen3:0.6b"]}
 
 INSTALL_CHAT = ["qwen3:0.6b"]
 
@@ -261,7 +282,7 @@ def load_catalog(flm_bin: str,
 class Plan:
     def __init__(self, catalog: dict[str, Model], tier: str, families: list[str],
                  only_models: list[str] | None = None, backend: str = "",
-                 required: list[str] | None = None):
+                 required: list[str] | None = None, host_os: str = ""):
         if tier not in TIERS:
             raise ValueError(f"unknown tier {tier!r}")
         if backend and backend not in GPU_BACKENDS:
@@ -275,6 +296,9 @@ class Plan:
         # run the entries with new weights (hipep_models): tested on every
         # tier, even past --models, and downloaded whatever their size.
         self.required = list(required or [])
+        # "linux" or "windows" on a CI run (run.py), else empty: picks the pr
+        # tier's api model (API_PR_BY_OS).
+        self.host_os = host_os
         # Models no suite tests: ones the run could not pull (Context.pull), or
         # larger than the runner holds (--max-model-gb).
         self.unavailable: set[str] = set()
@@ -356,6 +380,9 @@ class Plan:
             return self.chat()
         table = SUITE_MODELS[name]
         listed = table[self.tier]
+        if (name == "api" and self.tier == "pr" and self.host_os in API_PR_BY_OS
+                and not self.only_models):
+            listed = API_PR_BY_OS[self.host_os]
         if listed is None:  # full tier: derive from the catalog
             listed = {
                 "asr_chat": [m.id for m in self.catalog.values()

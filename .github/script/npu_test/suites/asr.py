@@ -18,8 +18,10 @@ only warn: window_tail because main's HRX build loops on long-form audio,
 language and quiet_log because main never required them.
 
 The eval set is chosen by tier: install sends 2 en-short clips and skips the
-groups that cost extra requests; pr sends every en-short clip and the first 3
-of every other set; full (or --asr-full) sends all 84.
+groups that cost extra requests; pr sends every en-short clip, the en-long
+clips and the first 3 of one FLEURS set (PR_SETS), which also bounds the
+forced-language checks to that language; full (or --asr-full, which a change
+to speech-recognition code sets) sends all 84.
 """
 
 from __future__ import annotations
@@ -34,6 +36,7 @@ from pathlib import Path
 
 from ..client import HttpError, is_timeout
 from ..harness import ServerGone, expect, skip, warn
+from ..plan import WHISPER_FAMILIES
 
 NAME = "asr"
 DESCRIPTION = "Whisper transcription accuracy and features, and chat models fed audio"
@@ -62,6 +65,11 @@ POOLED_TOLERANCE = 0.02
 SET_TOLERANCE = 0.05
 SET_CHECK_MIN_FILES = 10
 PR_CLIPS_PER_SET = 3
+# The sets the pr tier sends besides en-short, PR_CLIPS_PER_SET clips each.
+# zh-fleurs keeps one non-English language (and its forced-language check)
+# and the character error rate; the other FLEURS languages and en-longform
+# run on the full tier and on a change to speech recognition (--asr-full).
+PR_SETS = ("en-long", "zh-fleurs")
 INSTALL_CLIPS = 2
 # A sanity bound that holds on every platform (main is at 8-10% on en-short),
 # so a broken decoder fails even when no expected.json row is given.
@@ -149,7 +157,7 @@ def select_items(manifest_items: list[dict], tier: str, full: bool) -> list[dict
         if tier == "install":
             keep = name == "en-short" and taken[name] < INSTALL_CLIPS
         else:
-            keep = name == "en-short" or taken[name] < PR_CLIPS_PER_SET
+            keep = name == "en-short" or (name in PR_SETS and taken[name] < PR_CLIPS_PER_SET)
         if keep:
             taken[name] += 1
             out.append(item)
@@ -235,7 +243,7 @@ class WhisperRun:
         text = body.get("text") or ""
         # Whisper's first timestamp opens its window (0 s); other models time
         # the first word, which may follow seconds of silence
-        whisper = self.ctx.plan.model(self.model).family == "whisper-v3"
+        whisper = self.ctx.plan.model(self.model).family in WHISPER_FAMILIES
         problems = {
             ("verbose_json", "duration is the clip length"):
                 not isinstance(body.get("duration"), (int, float))
