@@ -12,7 +12,8 @@ GitHub-hosted runner.
     resolve.py find-build    --repo R --head-sha S [--run-id N] [--ref R]
                              [--wait-minutes 200] --plan-out plan.json
                              [--artifacts-out artifacts.json]
-    resolve.py find-baseline --repo R
+    resolve.py find-baseline --repo R [--out baseline.json]
+    resolve.py fetch-baseline --repo R --ref SHA --out baseline.json
     resolve.py plan          --plan plan.json [--artifacts artifacts.json]
                              --mode pr|nightly|refresh|dispatch
                              [--runtimes lin-xrt,lin-hrx] [--models a,b]
@@ -43,25 +44,32 @@ devkit-xclbins is there. A run that built neither engines nor kernels has
 nothing of the dev kit to bench. Outputs run-id, ok, head-sha and reason;
 the run's artifact list goes to --artifacts-out.
 
-find-baseline finds the newest unexpired devkit-bench-baseline artifact
-uploaded by a scheduled run on main of this repository (Build and Test's,
-or devkit-bench.yml's before it was called from there) that completed
-(success, or failure: see baseline_run_ok), not a fork's or a branch's run
-with the same workflow name. Outputs baseline-run-id ("" when there is
-none).
+find-baseline reads the baseline from the ci-baselines branch
+(devkit-bench/baseline.json at the branch's commit, which it outputs as
+baseline-ref, writing the file to --out), which devkit-bench-baseline.yml
+alone writes. Without the branch it falls back to the newest unexpired
+devkit-bench-baseline artifact uploaded by a scheduled run on main of this
+repository (Build and Test's, or devkit-bench.yml's before it was called
+from there) that completed (success, or failure: see baseline_run_ok), not a
+fork's or a branch's run with the same workflow name. Outputs
+baseline-source (branch, artifact or ""), baseline-ref, baseline-run-id and
+baseline-sha. fetch-baseline writes the branch's file at a given commit, so
+the report job compares with exactly what resolve read.
 
 plan reads the plan (validated field by field), picks the models
 (select_models.py) and builds the bench matrix: one entry per runtime and
 model, with the package, dev-kit libraries and kernels that runtime's
 overlay takes. A runtime whose package or libraries did not build, or
 (dispatch, with --artifacts) whose artifacts expired, is left out with a
-reason. Nightly, the bench runs only if dev-kit engine or kernel source
-changed since the commit the latest baseline benched (changes.py
-devkit_bench between the two), or with no baseline; otherwise the previous
-baseline stands. A dispatch benches regardless (it was asked for); only a
-dispatch with --no-force and no --models follows the nightly rule. The
-dev-kit full refresh (refresh) benches the whole assigned set, uncapped,
-every engine overlaid, whatever changed.
+reason. Nightly, the bench runs only if main changed what it measures
+since the commit the latest baseline benched (source_changed: dev-kit engine or
+kernel source, or the dev-kit binaries and HRX runtime main ships), or with
+no baseline; otherwise the previous one stands. A dispatch benches
+regardless (it was asked for); only a dispatch with --no-force and no
+--models follows the nightly rule. The dev-kit full refresh (refresh)
+benches the whole assigned set, uncapped, every engine overlaid, whatever
+changed; --models assigned selects the same set for a dispatch (a
+baseline dispatch).
 Outputs bench, matrix, docvqa, head-sha, reason, and a summary on
 $GITHUB_STEP_SUMMARY.
 
@@ -71,12 +79,15 @@ Standard library only.
 from __future__ import annotations
 
 import argparse
+import base64
+import http.client
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -94,6 +105,13 @@ BENCH_WORKFLOW = ".github/workflows/devkit-bench.yml"
 # artifacts last 90 days).
 BASELINE_WORKFLOWS = (BUILD_WORKFLOW, BENCH_WORKFLOW)
 BASELINE_ARTIFACT = "devkit-bench-baseline"
+# The baseline's home: a data branch only devkit-bench-baseline.yml writes
+# (with the dev-kit swap App's token; a ruleset holds everyone else off).
+BASELINE_BRANCH = "ci-baselines"
+BASELINE_PATH = "devkit-bench/baseline.json"
+# What main ships of the dev kit besides its source: a nightly benches when
+# any of these changed since the baseline's commit (source_changed).
+SHIPPED_DEVKIT = re.compile(r"^(src/lib/|src/xclbins/|hrx-integration/)")
 MAIN_REF = "refs/heads/main"
 SHA = re.compile(r"^[0-9a-f]{40}$")
 REPO = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
@@ -173,10 +191,12 @@ def run_matches(run: dict, *, repo: str, head_sha: str) -> bool:
 
 
 def main_push_run(run: dict, *, repo: str) -> bool:
-    """Whether a run is this repository's Build and Test push run on main
-    (whatever its commit: see find_build_ok)."""
+    """Whether a run is this repository's Build and Test run of main, a push
+    or the nightly (whatever its commit: see find_build_ok). The nightly
+    builds every portable package, which a push run often does not: it is
+    the run a baseline dispatch benches."""
     return (run.get("path") == BUILD_WORKFLOW and _full_name(run.get("repository")) == repo
-            and _full_name(run.get("head_repository")) == repo and run.get("event") == "push"
+            and _full_name(run.get("head_repository")) == repo and run.get("event") in ("push", "schedule")
             and run.get("head_branch") == "main" and SHA.match(str(run.get("head_sha") or "")) is not None)
 
 
@@ -423,14 +443,24 @@ def load_maps(repo_root: Path, ref: str = "") -> tuple[dict, "select_models.chan
 
 
 def source_changed(repo_root: Path, base: str, head: str) -> tuple[bool, str]:
-    """changes.py devkit_bench between two commits."""
-    proc = subprocess.run([sys.executable, str(repo_root / ".github/script/ci/changes.py"),
-                           "--repo", str(repo_root), "--base", base, "--head", head],
+    """Whether main changed what the benches measure between two of its
+    commits: dev-kit engine or kernel source (changes.is_bench_source), or
+    the dev-kit binaries and HRX runtime it ships (SHIPPED_DEVKIT). Not
+    changes.py's devkit_bench: on main a swap commit commits what was built,
+    so after_swap finds nothing to stage, and the nightly would bench only
+    when the newest dev-kit change came after the newest swap."""
+    proc = subprocess.run(["git", "-C", str(repo_root), "diff", "--name-only", "--no-renames", base, head],
                           capture_output=True, text=True)
-    out = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
-    if proc.returncode != 0 or "devkit_bench" not in out:
-        return True, "change detection failed: benching"
-    return out["devkit_bench"] == "true", out.get("summary", "")
+    if proc.returncode != 0:
+        return True, f"git diff {base[:10]}..{head[:10]} failed: benching"
+    units = select_models.changes.load_build_units(repo_root)
+    files = [f for f in proc.stdout.splitlines() if f]
+    hit = next((f for f in files if select_models.changes.is_bench_source(f, units) or SHIPPED_DEVKIT.match(f)),
+               None)
+    if hit is None:
+        return False, "no dev-kit source, binary or HRX runtime change"
+    more = sum(1 for f in files if select_models.changes.is_bench_source(f, units) or SHIPPED_DEVKIT.match(f)) - 1
+    return True, f"{hit}" + (f" and {more} more" if more else "") + " changed"
 
 
 # ── Commands ─────────────────────────────────────────────────────────────────
@@ -528,7 +558,101 @@ def cmd_find_build(args) -> int:
     return 0
 
 
+class BaselineUnreadable(Exception):
+    """The ci-baselines branch could not be read (not: it is not there)."""
+
+
+def _baseline_get(path: str, params: Optional[dict] = None):
+    """api_get for the baseline: None on a 404, retried on any other
+    failure (5xx, a rate limit, a dropped connection), then
+    BaselineUnreadable: only a missing branch or file means no baseline."""
+    for attempt in range(3):
+        try:
+            return api_get(path, params)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None
+            err = exc
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            err = exc
+        time.sleep(5 * (attempt + 1))
+    raise BaselineUnreadable(f"{path}: {err}")
+
+
+def fetch_branch_baseline(repo: str, ref: str) -> Optional[bytes]:
+    """BASELINE_PATH at ref (a commit of BASELINE_BRANCH) through the
+    contents and blobs API; None when it is not there, BaselineUnreadable
+    when it cannot be read."""
+    meta = _baseline_get(f"repos/{repo}/contents/{BASELINE_PATH}", {"ref": ref})
+    if not isinstance(meta, dict) or not isinstance(meta.get("sha"), str):
+        return None
+    blob = _baseline_get(f"repos/{repo}/git/blobs/{meta['sha']}")
+    try:
+        return base64.b64decode(blob["content"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise BaselineUnreadable(f"{BASELINE_PATH} at {ref[:10]}: {exc}") from exc
+
+
+def write_baseline_file(data: bytes, out: str) -> None:
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
+    Path(out).write_bytes(data)
+
+
+def cmd_fetch_baseline(args) -> int:
+    """The baseline at --ref (a commit find-baseline named), for the report
+    job. --required (a run that writes the next baseline): a baseline that
+    cannot be read fails, so the next is never built on nothing."""
+    if not SHA.match(args.ref):
+        print("::error::--ref must be a full commit id")
+        return 2
+    try:
+        data = fetch_branch_baseline(args.repo, args.ref)
+    except BaselineUnreadable as exc:
+        data, why = None, f"cannot read {BASELINE_PATH} at {args.ref[:10]} ({exc})"
+    else:
+        why = f"no {BASELINE_PATH} at {args.ref[:10]}"
+    if data is None:
+        if args.required:
+            print(f"::error::{why}: the next baseline is not built on nothing")
+            return 1
+        print(f"::warning::{why}: compared with nothing")
+        return 0
+    write_baseline_file(data, args.out)
+    return 0
+
+
 def cmd_find_baseline(args) -> int:
+    """The baseline: BASELINE_BRANCH's (source branch, ref its commit), else
+    the newest baseline artifact of a scheduled run on main (source artifact,
+    run-id its run), else none. With --out, the branch's file is written
+    there (the artifact's is downloaded by the workflow). Only a missing
+    branch falls back to the artifact: a branch that cannot be read fails
+    with --required (the nightly gate and a baseline run need the branch's),
+    else gives no baseline (a pull request is then compared with nothing)."""
+    try:
+        branch = _baseline_get(f"repos/{args.repo}/branches/{BASELINE_BRANCH}")
+        ref = ((branch or {}).get("commit") or {}).get("sha") if isinstance(branch, dict) else ""
+        data = fetch_branch_baseline(args.repo, ref) if SHA.match(ref or "") else None
+    except BaselineUnreadable as exc:
+        if args.required:
+            print(f"::error::cannot read the {BASELINE_BRANCH} branch: {exc}")
+            return 1
+        print(f"::warning::cannot read the {BASELINE_BRANCH} branch ({exc}): compared with nothing")
+        write_outputs({"baseline-source": "", "baseline-ref": "", "baseline-sha": "", "baseline-run-id": ""})
+        return 0
+    if data is not None:
+        try:
+            parsed = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            parsed = {}
+        parsed = parsed if isinstance(parsed, dict) else {}
+        if args.out:
+            write_baseline_file(data, args.out)
+        sha = parsed.get("sha") if isinstance(parsed.get("sha"), str) and SHA.match(parsed["sha"]) else ""
+        run_id = parsed.get("run_id")
+        write_outputs({"baseline-source": "branch", "baseline-ref": ref, "baseline-sha": sha,
+                       "baseline-run-id": str(run_id) if isinstance(run_id, int) and run_id > 0 else ""})
+        return 0
     data = api_get(f"repos/{args.repo}/actions/artifacts", {"name": BASELINE_ARTIFACT, "per_page": 30})
     artifacts = data.get("artifacts") or []
     runs: dict[int, dict] = {}
@@ -537,7 +661,8 @@ def cmd_find_baseline(args) -> int:
         if isinstance(run_id, int) and run_id not in runs and not a.get("expired"):
             runs[run_id] = api_get(f"repos/{args.repo}/actions/runs/{run_id}")
     found = pick_baseline(artifacts, runs, args.repo)
-    write_outputs({"baseline-run-id": str(found["run_id"]) if found else "",
+    write_outputs({"baseline-source": "artifact" if found else "", "baseline-ref": "",
+                   "baseline-run-id": str(found["run_id"]) if found else "",
                    "baseline-sha": (found or {}).get("head_sha") or ""})
     return 0
 
@@ -560,11 +685,16 @@ def cmd_plan(args) -> int:
 
     notes = []
     requested = [m.strip() for m in args.models.split(",") if m.strip()]
+    # "assigned": every benchable model of the kernel assignment, as the
+    # full refresh selects (a baseline dispatch), uncapped.
+    every_assigned = requested == ["assigned"]
+    if every_assigned:
+        requested = []
     # A pull request benches because its change is source (Build and Test's
     # changes devkit-bench); the nightly only when the source changed since
     # the baseline. A dispatch was asked for: it benches unless it opted
     # out of force and named no models.
-    if args.mode == "nightly" or (args.mode == "dispatch" and not force and not requested):
+    if args.mode == "nightly" or (args.mode == "dispatch" and not force and not requested and not every_assigned):
         base = ""
         if args.baseline and Path(args.baseline).is_file():
             try:
@@ -612,7 +742,9 @@ def cmd_plan(args) -> int:
         except (OSError, ValueError) as exc:
             write_outputs({**no, "reason": f"cannot read the catalog or dev-kit maps: {exc}"})
             return 1
-    if requested:
+    if every_assigned:
+        mode = "refresh"
+    elif requested:
         mode = "dispatch"
     elif args.mode == "dispatch":
         # Which families and kernels the build changed is not known here.
@@ -679,6 +811,13 @@ def main(argv=None) -> int:
     p.add_argument("--artifacts-out", default="")
     p = sub.add_parser("find-baseline")
     p.add_argument("--repo", required=True)
+    p.add_argument("--out", default="", help="write the branch's baseline.json here")
+    p.add_argument("--required", action="store_true", help="fail when the branch cannot be read")
+    p = sub.add_parser("fetch-baseline")
+    p.add_argument("--repo", required=True)
+    p.add_argument("--ref", required=True, help="the commit of the baseline branch find-baseline named")
+    p.add_argument("--out", required=True)
+    p.add_argument("--required", action="store_true", help="fail without the baseline (a run writing the next)")
     p = sub.add_parser("plan")
     p.add_argument("--plan", required=True)
     p.add_argument("--artifacts", default="", help="another run's artifact list (dispatch)")
@@ -695,7 +834,7 @@ def main(argv=None) -> int:
     p.add_argument("--repo-root", default=str(HERE.parents[2]))
     args = ap.parse_args(argv)
     return {"write-plan": cmd_write_plan, "find-build": cmd_find_build, "find-baseline": cmd_find_baseline,
-            "plan": cmd_plan}[args.cmd](args)
+            "fetch-baseline": cmd_fetch_baseline, "plan": cmd_plan}[args.cmd](args)
 
 
 if __name__ == "__main__":

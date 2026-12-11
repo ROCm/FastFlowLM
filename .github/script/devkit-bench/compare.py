@@ -176,7 +176,7 @@ def compare_acc(pr: dict, base: Optional[dict]) -> dict:
     delta = None if old is None else round(pr["score"] - old, 2)
     warnings = []
     if delta is not None and delta < -ACC_WARN_POINTS:
-        warnings.append(f"{delta:+.1f} points vs the nightly baseline (over {ACC_WARN_POINTS:g})")
+        warnings.append(f"{delta:+.1f} points vs the baseline (over {ACC_WARN_POINTS:g})")
     return {"score": pr["score"], "baseline": old, "delta": delta, "notes": acc_notes(pr, base),
             "warnings": warnings}
 

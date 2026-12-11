@@ -1,0 +1,216 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+
+name: Dev-kit bench baseline
+
+# Publishes the dev-kit bench baseline to the ci-baselines branch
+# (devkit-bench/baseline.json), which devkit-bench.yml compares every bench
+# with. Rules: .github/script/devkit-bench/publish_baseline.py.
+#
+#   push to main    the push brought in a dev-kit swap commit (a merged
+#                   pull request whose binaries were swapped in): that
+#                   swap's Build and Test run benched those binaries, so its
+#                   devkit-bench-result-* artifacts update the numbers of
+#                   the models it benched
+#   workflow_run    a scheduled Build and Test (the nightly) or a Dev-kit
+#                   Bench dispatch on main completed and left a
+#                   devkit-bench-baseline artifact: merged in, number by
+#                   number, the newer run winning
+#   dispatch        republish one of those: a main commit (its swap) or a
+#                   run id (its devkit-bench-baseline artifact)
+#
+# check decides with the read-only token; publish alone holds the App's
+# token (environment devkit-auto-swap, main only; contents: write, which
+# the ci-baselines ruleset lets the App alone use). publish runs main's
+# script on artifacts it only parses. Publishes are not cancelled: each
+# merges into the branch under the blob sha lock, so none is lost.
+#
+# zizmor's dangerous-triggers flags every workflow_run; check accepts only
+# this repository's runs on main (a scheduled Build and Test or a Dev-kit
+# Bench dispatch), and publish runs main's script, parsing artifacts as numbers.
+on:  # zizmor: ignore[dangerous-triggers] runs main's code only on main's runs; artifacts parsed as data
+  push:
+    branches: [main]
+  workflow_run:
+    workflows: ["Build and Test", "Dev-kit Bench"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: A commit on main whose dev-kit swap's bench results to publish
+        type: string
+        default: ""
+      run-id:
+        description: Or a run id (nightly Build and Test or Dev-kit Bench dispatch on main) whose devkit-bench-baseline artifact to publish
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: devkit-bench-baseline-${{ github.event_name }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: >-
+      github.repository == 'ROCm/FastFlowLM' &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        contains(fromJSON('["success","failure"]'), github.event.workflow_run.conclusion) &&
+        ((github.event.workflow_run.name == 'Build and Test' && github.event.workflow_run.event == 'schedule') ||
+         (github.event.workflow_run.name == 'Dev-kit Bench' && github.event.workflow_run.event == 'workflow_dispatch'))))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      what: ${{ steps.decide.outputs.what }}
+      run-id: ${{ steps.decide.outputs.run-id }}
+      tested: ${{ steps.decide.outputs.tested }}
+      pr: ${{ steps.decide.outputs.pr }}
+      source: ${{ steps.decide.outputs.source }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: main
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Decide
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+          WR_ID: ${{ github.event.workflow_run.id }}
+          WR_NAME: ${{ github.event.workflow_run.name }}
+          IN_COMMIT: ${{ inputs.commit }}
+          IN_RUN: ${{ inputs.run-id }}
+        run: |
+          set -euo pipefail
+          out() { echo "$1=$2" >> "$GITHUB_OUTPUT"; }
+          script=.github/script/devkit-bench/publish_baseline.py
+          # An API error fails the job: it is not "nothing to publish".
+          has_baseline() {
+            gh api "repos/${REPO}/actions/runs/$1/artifacts?name=devkit-bench-baseline" \
+              --jq '[.artifacts[] | select(.expired | not)] | length'
+          }
+          # find-swap writes its outputs. The trailers are text any author
+          # can write, so the run they name must be a Build and Test run of
+          # this repository (no fork) of the tested commit: the one
+          # devkit_swap.py fetch took the binaries from.
+          swap() {
+            python3 "$script" find-swap --repo "$REPO" --before "$1" --after "$2" > /tmp/swap.txt
+            cat /tmp/swap.txt
+            if ! grep -qx 'found=true' /tmp/swap.txt; then out what none; return; fi
+            run_id="$(sed -n 's/^run-id=//p' /tmp/swap.txt)"
+            tested="$(sed -n 's/^tested=//p' /tmp/swap.txt)"
+            run="$(gh api "repos/${REPO}/actions/runs/${run_id}" \
+              --jq '[.path, .repository.full_name, .head_repository.full_name, .head_sha] | join("|")')"
+            if [ "$run" != ".github/workflows/build-and-test.yml|${REPO}|${REPO}|${tested}" ]; then
+              echo "::warning::the swap trailers name run ${run_id} (${run}), not a Build and Test run of ${tested} in ${REPO}: not published"
+              out what none; return
+            fi
+            out what swap
+          }
+          case "$EVENT" in
+            push)
+              [ "$REF" = refs/heads/main ] || { out what none; exit 0; }
+              swap "$BEFORE" "$AFTER" ;;
+            workflow_run)
+              if [ "$(has_baseline "$WR_ID")" -gt 0 ]; then
+                out what baseline; out run-id "$WR_ID"
+                if [ "$WR_NAME" = "Build and Test" ]; then out source nightly; else out source dispatch; fi
+              else
+                echo "run $WR_ID left no devkit-bench-baseline artifact: nothing to publish"
+                out what none
+              fi ;;
+            workflow_dispatch)
+              [ "$REF" = refs/heads/main ] || { echo "::error::dispatch on main only"; exit 1; }
+              if [ -n "$IN_COMMIT" ]; then
+                [[ "$IN_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit: a full sha"; exit 1; }
+                git merge-base --is-ancestor "$IN_COMMIT" HEAD || { echo "::error::not on main"; exit 1; }
+                swap "$(git rev-parse "${IN_COMMIT}^1" 2>/dev/null || echo "")" "$IN_COMMIT"
+              elif [[ "$IN_RUN" =~ ^[0-9]+$ ]]; then
+                run="$(gh api "repos/${REPO}/actions/runs/${IN_RUN}" \
+                  --jq '[.head_branch, .name, .event, .head_repository.full_name] | join("|")')"
+                case "$run" in
+                  "main|Build and Test|schedule|${REPO}") out source nightly ;;
+                  "main|Dev-kit Bench|workflow_dispatch|${REPO}") out source dispatch ;;
+                  *) echo "::error::run ${IN_RUN} ($run) is not a nightly or a Dev-kit Bench dispatch on main"; exit 1 ;;
+                esac
+                [ "$(has_baseline "$IN_RUN")" -gt 0 ] || { echo "::error::run ${IN_RUN} has no devkit-bench-baseline artifact"; exit 1; }
+                out what baseline; out run-id "$IN_RUN"
+              else
+                echo "::error::give commit or run-id"; exit 1
+              fi ;;
+          esac
+
+  publish:
+    needs: check
+    if: needs.check.outputs.what == 'swap' || needs.check.outputs.what == 'baseline'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: devkit-auto-swap
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: main
+          sparse-checkout: .github/script/devkit-bench
+          persist-credentials: false
+
+      - name: Download the swap run's bench results
+        if: needs.check.outputs.what == 'swap'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: devkit-bench-result-*
+          path: ${{ runner.temp }}/results
+          run-id: ${{ needs.check.outputs.run-id }}
+          github-token: ${{ github.token }}
+        continue-on-error: true
+
+      - name: Download the run's baseline
+        if: needs.check.outputs.what == 'baseline'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: devkit-bench-baseline
+          path: ${{ runner.temp }}/baseline
+          run-id: ${{ needs.check.outputs.run-id }}
+          github-token: ${{ github.token }}
+
+      - name: App token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.DEVKIT_SWAP_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DEVKIT_SWAP_APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          WHAT: ${{ needs.check.outputs.what }}
+          RUN_ID: ${{ needs.check.outputs.run-id }}
+          TESTED: ${{ needs.check.outputs.tested }}
+          PR: ${{ needs.check.outputs.pr }}
+          SOURCE: ${{ needs.check.outputs.source }}
+        run: |
+          set -euo pipefail
+          script=.github/script/devkit-bench/publish_baseline.py
+          if [ "$WHAT" = swap ]; then
+            mkdir -p "${RUNNER_TEMP}/results"
+            python3 "$script" publish --repo "$REPO" --results "${RUNNER_TEMP}/results" \
+              --swap-run "$RUN_ID" --tested "$TESTED" --pr "$PR"
+          else
+            python3 "$script" publish --repo "$REPO" --baseline "${RUNNER_TEMP}/baseline/baseline.json" \
+              --run-id "$RUN_ID" --source "$SOURCE"
+          fi
