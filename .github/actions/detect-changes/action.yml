@@ -176,7 +176,7 @@ runs:
         suites="${SUITES:-all}"
         [ "${EVENT}" = "pull_request" ] || [ "${EVENT}" = "push" ] || suites=all
         if [ "${suites}" = "all" ]; then
-          hrx="chat,prefix_cache,embedding,decision,asr"
+          hrx="chat,prefix_cache,embedding,rerank,decision,asr"
         else
           hrx=$(echo "${suites}" | tr ',' '\n' | { grep -vxE 'api|serving|none' || true; } | paste -sd, -)
         fi
