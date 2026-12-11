@@ -821,6 +821,10 @@ struct qwen3_5vl_attn_block_prefill_context{
     npu_app qkv_proj;
     buffer<bf16> qkv;
     bool fuse = std::getenv("QWEN35_NO_GEMM_FUSE") == nullptr;
+    // kv_first (fused, acc16): k / v, then q, then z queued as three runs into the same qkv / g; the host ropes k and
+    // fills the cache (and its bfp16 tiles) under q, ropes and converts q under z. QWEN35_NO_KV_FIRST=1: one q / k / v run
+    bool kv_first = std::getenv("QWEN35_NO_KV_FIRST") == nullptr;
+    npu_app kvf_proj, qf_proj;
 
     // control-packet switches (qwen3_5vl_launch.hpp): attention runs as a guest in the mm context; null without them
     qwen3_5vl_launch* ll;
@@ -861,6 +865,8 @@ struct qwen3_5vl_attn_block_prefill_context{
         this->g_proj = gemm_app_manager->create_app();
         this->o_proj = gemm_app_manager->create_app();
         this->qkv_proj = gemm_app_manager->create_app();
+        this->kvf_proj = gemm_app_manager->create_app();
+        this->qf_proj = gemm_app_manager->create_app();
 
         this->mha = mha_app_manager->create_app();
         const char* no_c = std::getenv("QWEN35_NO_ATTN_BFP16");
@@ -884,9 +890,10 @@ struct qwen3_5vl_attn_block_prefill_context{
 
     /// q / K / V^T tiles of layer li for this chunk and the attnc sequence; the host has the chunk's K and V rows
     /// in the cache (fill_kv_cache)
-    void prepare_attnc(int li, const bf16* q_rows, buffer<bf16>& cache, int L_begin, int L, int L_padded) {
+    /// (kv false: the caller ran at.update_kv already)
+    void prepare_attnc(int li, const bf16* q_rows, buffer<bf16>& cache, int L_begin, int L, int L_padded, bool kv = true) {
         at.convert_q(mha_c, q_rows, L, L_padded, host_threads);
-        at.update_kv(mha_c, li, cache, L_begin, L, L_padded, host_threads);
+        if (kv) at.update_kv(mha_c, li, cache, L_begin, L, L_padded, host_threads);
         if (mha_c_L_begin != L_begin || mha_c_L_padded != L_padded || mha_c_kv_rows != at.kv_rows) {
             seq_gen->gen_mha_engine_seq_bfp16(mha_c.seq(), L_begin, L_padded, at.kv_rows);
             mha_c_L_begin = L_begin;
@@ -912,6 +919,9 @@ struct qwen3_5vl_attn_block_prefill_context{
                 seq_gen->gen_dequant_mm_512(this->qkv_proj.seq(), L_padded, desc->D,
                     {{desc->DQ, 0}, {desc->DK, rows * desc->DQ}, {desc->DV, rows * (desc->DQ + desc->DK)}},
                     desc->get_attn_q_offset(), 0);
+                seq_gen->gen_dequant_mm_512(this->kvf_proj.seq(), L_padded, desc->D,
+                    {{desc->DK, rows * desc->DQ}, {desc->DV, rows * (desc->DQ + desc->DK)}}, desc->get_attn_k_offset(), 0);
+                seq_gen->gen_dequant_mm_512(this->qf_proj.seq(), L_padded, desc->D, {{desc->DQ, 0}}, desc->get_attn_q_offset(), 0);
                 qkv = this->qkv_proj.create_bo_buffer<bf16>(rows * (desc->DQ + desc->DK + desc->DV));
                 qkv.sync_to_device();
             } else {
@@ -964,23 +974,58 @@ struct qwen3_5vl_attn_block_prefill_context{
             buffer<bf16> q_rows(qkv.data(), rows * desc->DQ);
             buffer<bf16> k_rows(qkv.data() + rows * desc->DQ, rows * desc->DK);
             buffer<bf16> v_rows(qkv.data() + rows * (desc->DQ + desc->DK), rows * desc->DV);
+            if (kv_first && common_bufs->acc16) {
+                auto kv_run = kvf_proj.create_run(qkv, common_bufs->xq, proj_weights);
+                auto q_run = qf_proj.create_run(qkv, common_bufs->xq, proj_weights);
+                auto g_run = g_proj.create_run(g, common_bufs->xq, proj_weights);
+                kv_run.start();
+                q_run.start();
+                g_run.start();
+                flm::npu::wait_for_completion(kv_run, "kv_run");
+                qkv.sync_range_from_device_exact(rows * desc->DQ * sizeof(bf16), rows * (desc->DK + desc->DV) * sizeof(bf16));
+                PREFILL_PROF_TICK("attn:kv");
+                cpu_func::_rope_rms_batch(k_rows, desc->DK, input_idx, L, desc->num_kv_heads, k_norm_weight, desc->RoPE_DIM, desc->DH, desc->inv_freq, host_threads);
+                fill_kv_cache(k_rows, v_rows, cache, L_begin, L, true);
+                if (attnc) at.update_kv(mha_c, layer_idx, cache, L_begin, L, L_padded, host_threads);
+                PREFILL_PROF_TICK("attn:kv_host");
+                flm::npu::wait_for_completion(q_run, "q_run");
+                qkv.sync_range_from_device_exact(0, rows * desc->DQ * sizeof(bf16));
+                PREFILL_PROF_TICK("attn:q_wait");
+                cpu_func::_rope_rms_batch(q_rows, desc->DQ, input_idx, L, desc->num_heads, q_norm_weight, desc->RoPE_DIM, desc->DH, desc->inv_freq, host_threads);
+                // q for attention; k was written on the host too, flushed before the array writes this bo again
+                qkv.sync_to_device();
+                if (attnc) prepare_attnc(layer_idx, q_rows.data(), cache, L_begin, L, L_padded, false);
+                PREFILL_PROF_TICK("attn:q_host");
+                flm::npu::wait_for_completion(g_run, "g_run");
+                g.sync_from_device();
+                if (!ov) sigmoid_g();
+                PREFILL_PROF_TICK("attn:qkvg_proj");
+                PREFILL_PROF_TICK("attn:fill_kv_cache");
+            } else {
             common_bufs->mm_x([&](auto& xb) { return qkv_proj(qkv, xb, proj_weights); });
             qkv.sync_from_device();
+            PREFILL_PROF_TICK("attn:qkv");
 
             auto g_run = common_bufs->mm_x([&](auto& xb) { return g_proj.create_run(g, xb, proj_weights); });
             g_run.start();
             cpu_func::_rope_rms_batch(q_rows, desc->DQ, input_idx, L, desc->num_heads, q_norm_weight, desc->RoPE_DIM, desc->DH, desc->inv_freq, host_threads);
             cpu_func::_rope_rms_batch(k_rows, desc->DK, input_idx, L, desc->num_kv_heads, k_norm_weight, desc->RoPE_DIM, desc->DH, desc->inv_freq, host_threads);
+            PREFILL_PROF_TICK("attn:rope");
             // q for attention; k was written on the host too, flushed before the array writes this bo again
             qkv.sync_to_device();
+            PREFILL_PROF_TICK("attn:qkv_flush");
             fill_kv_cache(k_rows, v_rows, cache, L_begin, L, true);
+            PREFILL_PROF_TICK("attn:kv_fill");
             if (attnc) prepare_attnc(layer_idx, q_rows.data(), cache, L_begin, L, L_padded);
+            PREFILL_PROF_TICK("attn:attnc_prep");
             flm::npu::wait_for_completion(g_run, "g_run");
+            PREFILL_PROF_TICK("attn:g_wait");
             g.sync_from_device();
             // the host only reads g here, so no flush (ov: under the attention window)
             if (!ov) sigmoid_g();
             PREFILL_PROF_TICK("attn:qkvg_proj");
             PREFILL_PROF_TICK("attn:fill_kv_cache");
+            }
         } else {
         common_bufs->mm_x([&](auto& xb) { return q_proj(q, xb, proj_weights); });
 
