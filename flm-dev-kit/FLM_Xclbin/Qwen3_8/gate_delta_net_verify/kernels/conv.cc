@@ -6,6 +6,29 @@
 #include "flm_rsqrt.h"
 // #include "lut_based_ops.h"
 
+// silu in _conv: 1 = bf16 reciprocal of 1 + exp(-x) (exp(-x) is a bf16 exp2
+// already), 0 = the fp32 reciprocal, emulated lane by lane and ~1.5x the loop.
+// (A tanh form is slower still, and 1 + tanh cancels for negative x.)
+// Qwen3.5-4B defaults to 1 (KLD-checked); Qwen3.8-27B keeps 0 until it is
+// checked too.
+#ifndef CONV_SILU_MODE
+#if MODEL_TYPE == QWEN3_5_4B
+#define CONV_SILU_MODE 1
+#else
+#define CONV_SILU_MODE 0
+#endif
+#endif
+
+// q/k l2 norm: 1 = l2_norm_split (q scale folded in), 0 = l2_norm + scale_q.
+// Same per-model defaults as CONV_SILU_MODE.
+#ifndef CONV_L2_MODE
+#if MODEL_TYPE == QWEN3_5_4B
+#define CONV_L2_MODE 1
+#else
+#define CONV_L2_MODE 0
+#endif
+#endif
+
 void l2_norm(
     bf16 *restrict y
 ){
@@ -61,6 +84,46 @@ void l2_norm(
         it_x_1 += 2 * vector_size;
         it_y_0 += 2 * vector_size;
         it_y_1 += 2 * vector_size;
+    }
+}
+
+// l2_norm with the 1/rms scale (times `post`, the q scale or 1) split into a
+// bf16 hi + lo pair: two bf16 MACs per vector instead of the emulated
+// fp32 x fp32 multiply, ~16 mantissa bits of scale, one rounding to bf16.
+template<bool SCALE>
+void l2_norm_split(
+    bf16 *restrict y
+){
+    constexpr int vector_size = 16;
+    constexpr int F = L_V_HEAD_DIM / (2 * vector_size);
+
+    aie::accum<accfloat, vector_size> sum_squares_0 = aie::zeros<accfloat>();
+    aie::accum<accfloat, vector_size> sum_squares_1 = aie::zeros<accfloat>();
+    for (int i = 0; i < F; i++){
+        sum_squares_0 = aie::mac_square(sum_squares_0, aie::load_v<vector_size>(y + 2 * i * vector_size));
+        sum_squares_1 = aie::mac_square(sum_squares_1, aie::load_v<vector_size>(y + (2 * i + 1) * vector_size));
+    }
+    float sum = aie::reduce_add(aie::add(sum_squares_0.template to_vector<float>(),
+                                         sum_squares_1.template to_vector<float>()));
+    float s = flm_rsqrt(sum + 1e-6f);
+    if constexpr (SCALE) s = s * LINEAR_ATTN_SCALE;
+    const bfloat16 s_hi = (bfloat16)s;
+    const bfloat16 s_lo = (bfloat16)(s - (float)s_hi);
+    const aie::vector<bf16, vector_size> v_hi = aie::broadcast<bf16, vector_size>(s_hi);
+    const aie::vector<bf16, vector_size> v_lo = aie::broadcast<bf16, vector_size>(s_lo);
+
+    // Two independent vectors per pass: one alone is a load-mul-mac-store chain
+    // of mostly empty bundles.
+    for (int i = 0; i < F; i++){
+        bf16 *p = y + 2 * i * vector_size;
+        aie::vector<bf16, vector_size> x0 = aie::load_v<vector_size>(p);
+        aie::vector<bf16, vector_size> x1 = aie::load_v<vector_size>(p + vector_size);
+        aie::accum<accfloat, vector_size> a0 = aie::mul(x0, v_hi);
+        aie::accum<accfloat, vector_size> a1 = aie::mul(x1, v_hi);
+        a0 = aie::mac(a0, x0, v_lo);
+        a1 = aie::mac(a1, x1, v_lo);
+        aie::store_v(p, a0.template to_vector<bf16>());
+        aie::store_v(p + vector_size, a1.template to_vector<bf16>());
     }
 }
 
@@ -121,9 +184,9 @@ static inline void _copy_head(bf16 *restrict dst, const bf16 *restrict src)
 }
 
 void _conv(
-    bf16* x,
-    bf16* w,
-    bf16* y
+    bf16* restrict x,
+    bf16* restrict w,
+    bf16* restrict y
 ){
     constexpr int vec_size = 16;
 
@@ -191,10 +254,19 @@ void _conv(
         y_exp_acc_b.from_vector(y_exp_b);
         y_exp_acc_a = aie::add(y_exp_acc_a, vec_one);
         y_exp_acc_b = aie::add(y_exp_acc_b, vec_one);
+#if CONV_SILU_MODE == 1
+        // 1 / (1 + e) in bf16: e is a bf16 exp2 already, so this keeps the
+        // same relative precision without the lane-wise fp32 reciprocal.
+        aie::vector<bf16, vec_size> inv_y_a = aie::inv(y_exp_acc_a.template to_vector<bf16>());
+        aie::vector<bf16, vec_size> inv_y_b = aie::inv(y_exp_acc_b.template to_vector<bf16>());
+        aie::accum<accfloat, vec_size> silu_y_f32_a = aie::mul(inv_y_a, y_vec_a);
+        aie::accum<accfloat, vec_size> silu_y_f32_b = aie::mul(inv_y_b, y_vec_b);
+#else
         aie::vector<float, vec_size> inv_y_a = aie::inv(y_exp_acc_a.template to_vector<float>());
         aie::vector<float, vec_size> inv_y_b = aie::inv(y_exp_acc_b.template to_vector<float>());
         aie::accum<accfloat, vec_size> silu_y_f32_a = aie::mul(inv_y_a, y_vec_f32_a);
         aie::accum<accfloat, vec_size> silu_y_f32_b = aie::mul(inv_y_b, y_vec_f32_b);
+#endif
 
         aie::store_v(y_a, silu_y_f32_a.template to_vector<bf16>());
         aie::store_v(y_b, silu_y_f32_b.template to_vector<bf16>());
@@ -254,8 +326,12 @@ void conv(
             bf16* w_using = is_w_ping ? w_ping : w_pong;
 #if !defined(SKIP_CONV)  // timing experiment: locks only
             _conv(x_using, w_using, q_ptr + i * L_V_HEAD_DIM);
+#if CONV_L2_MODE == 1
+            l2_norm_split<true>(q_ptr + i * L_V_HEAD_DIM);
+#else
             l2_norm(q_ptr + i * L_V_HEAD_DIM);
             scale_q(q_ptr + i * L_V_HEAD_DIM);
+#endif
 #endif
             _lock_release(x_prod_lock);
             _lock_release(w_prod_lock);
@@ -270,7 +346,11 @@ void conv(
             bf16* w_using = is_w_ping ? w_ping : w_pong;
 #if !defined(SKIP_CONV)
             _conv(x_using, w_using, k_ptr + i * L_V_HEAD_DIM);
+#if CONV_L2_MODE == 1
+            l2_norm_split<false>(k_ptr + i * L_V_HEAD_DIM);
+#else
             l2_norm(k_ptr + i * L_V_HEAD_DIM);
+#endif
 #endif
             _lock_release(x_prod_lock);
             _lock_release(w_prod_lock);
